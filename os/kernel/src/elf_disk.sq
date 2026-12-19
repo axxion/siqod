@@ -506,26 +506,6 @@ w+=1
 ok(())
 }
 }
-fn name_matches_entry(sec:Bytes,off:Int,name:Str)->Bool{
-if name.byte_len()==0 or name.byte_len()>16{
-return false
-}
-var i=0
-while i<16{
-let b=sec.byte_at(off+i)
-if i<name.byte_len(){
-if b!=name.byte_at(i){
-return false
-}
-}else{
-if b!=0{
-return false
-}
-}
-i+=1
-}
-true
-}
 /// Return the 4 KiB PT physical address for `pd_i` inside `pd_u`, allocating and zeroing a new PT page on first use.
 fn ensure_pt_page(mut pm:buddy.BuddyPmm,pd_u:Ptr[U64],pd_i:Int)->Res[U64,Str]!unsafe{
 unsafe{
@@ -546,8 +526,11 @@ ok(pt_pa)
 /// Supports multiple 2 MiB PT windows and maps stack + `USER_IPC_VA` strictly above all ELF segments.
 pub fn load_elf_from_phys(mut pm:buddy.BuddyPmm,base_pml4:U64,hhdm_pdpt:U64,hhdm_va:U64,raw_pa:U64,elf_len:Int,ipc_pa:U64)->Res[(U64,U64,U64),Str]!unsafe{
 unsafe{
-if raw_pa==0 or elf_len<64 or elf_len>BIG_ELF_MAX{
-return err("ELF_TOO_LARGE: invalid ELF physical buffer size")
+if raw_pa==0 or elf_len<64{
+return err("ELF_BAD_HEADER: invalid ELF physical buffer size")
+}
+if elf_len>BIG_ELF_MAX{
+return err("ELF_TOO_LARGE: binary exceeds 8 MiB limit")
 }
 let hdr_len=if elf_len<4096{elf_len}else{4096}
 let raw_ptr:Ptr[U8]=Ptr.from_addr(raw_pa)
@@ -559,11 +542,11 @@ hi+=1
 }
 let img=match elf_loader.parse_elf64_headers(hdr_bytes,elf_len.to[U64]()){
 ok(im)=>im
-err(e)=>return err("ELF_BAD_HEADER: {e}")
+err(e)=>return err(if e.starts_with("ELF_TOO_LARGE"){e}else{"ELF_BAD_HEADER: {e}"})
 }
 let plan=match elf_loader.plan_elf_mappings(img){
 ok(pl)=>pl
-err(e)=>return err("ELF_OVERLAP_OR_RANGE: {e}")
+err(e)=>return err(if e.starts_with("ELF_TOO_LARGE"){e}else{"ELF_OVERLAP_OR_RANGE: {e}"})
 }
 match elf_loader.plan_clear_of_reserved(plan,USER_STACK_IPC_BASE){
 ok(_)=>{}
@@ -643,9 +626,10 @@ pt_u.offset(pml4.pt_idx(page_va)).write(pml4.make_leaf_entry(frame,perms,false)?
 p+=1
 }
 }
-let stack_base:U64=USER_STACK_TOP-16384
+let stack_pages:U64=if elf_len>524288{8}else{4}
+let stack_base:U64=USER_STACK_TOP-stack_pages*4096
 var sk:U64=0
-while sk<4{
+while sk<stack_pages{
 let sf=match buddy.alloc(mut pm,0){
 ok(pa)=>pa
 err(_)=>return err("ELF_OOM: stack frame allocation failed")
@@ -669,33 +653,9 @@ pub const BIG_ELF_MAX:Int=8388608
 pub fn probe_named_elf_order(bar0:U64,dma_pa:U64,hdr_pa:U64,prog_name:Str)->Res[Int,Str]!ring0!unsafe{
 unsafe{
 let dir_sec=virtio_blk_sector_io(bar0,dma_pa,DIR_SECTOR,false,Bytes.of([]))?
-if dir_sec.byte_at(0)!=0x53 or dir_sec.byte_at(1)!=0x51 or dir_sec.byte_at(2)!=0x44 or dir_sec.byte_at(3)!=0x49 or dir_sec.byte_at(4)!=0x52 or dir_sec.byte_at(5)!=0x30 or dir_sec.byte_at(6)!=0x30 or dir_sec.byte_at(7)!=0x31{
-return err("disk sector 32 missing SQDIR001 directory header")
-}
-let count=dir_sec.u32_le(8).unwrap()
-if count<=0 or count>15{
-return err("invalid SQDIR001 entry count")
-}
-var start_sec:U64=0
-var elf_len:Int=0
-var found=false
-var e=0
-while e<count{
-let off=32+e*32
-if name_matches_entry(dir_sec,off,prog_name){
-start_sec=dir_sec.u32_le(off+16).unwrap().to[U64]()
-elf_len=dir_sec.u32_le(off+20).unwrap()
-found=true
-break
-}
-e+=1
-}
-if not found or elf_len<64{
-return err("ELF_NOT_FOUND: program not in SQDIR001")
-}
-if elf_len>BIG_ELF_MAX{
-return err("ELF_TOO_LARGE: binary exceeds 8 MiB limit")
-}
+let entry=elf_loader.parse_sqdir_lookup(dir_sec,prog_name)?
+let start_sec=entry.0
+let elf_len=entry.1
 let nraw=if elf_len<4096{(elf_len+511)/512}else{8}
 var rs=0
 while rs<nraw{
@@ -712,11 +672,18 @@ hi+=1
 }
 let img=match elf_loader.parse_elf64_headers(hdr_bytes,elf_len.to[U64]()){
 ok(im)=>im
-err(e)=>return err("ELF_BAD_HEADER: {e}")
+err(e)=>return err(if e.starts_with("ELF_TOO_LARGE"){e}else{"ELF_BAD_HEADER: {e}"})
+}
+if elf_len>524288{
+for seg in img.segments{
+if(seg.vaddr&511)!=0 or(seg.offset&511)!=0{
+return err("ELF_UNALIGNED: ELF segment not sector aligned")
+}
+}
 }
 let plan=match elf_loader.plan_elf_mappings(img){
 ok(pl)=>pl
-err(e)=>return err("ELF_OVERLAP_OR_RANGE: {e}")
+err(e)=>return err(if e.starts_with("ELF_TOO_LARGE"){e}else{"ELF_OVERLAP_OR_RANGE: {e}"})
 }
 match elf_loader.plan_clear_of_reserved(plan,USER_STACK_IPC_BASE){
 ok(_)=>{}
@@ -745,11 +712,11 @@ hi+=1
 }
 let img=match elf_loader.parse_elf64_headers(hdr_bytes,elf_len.to[U64]()){
 ok(im)=>im
-err(e)=>return err("ELF_BAD_HEADER: {e}")
+err(e)=>return err(if e.starts_with("ELF_TOO_LARGE"){e}else{"ELF_BAD_HEADER: {e}"})
 }
 let plan=match elf_loader.plan_elf_mappings(img){
 ok(pl)=>pl
-err(e)=>return err("ELF_OVERLAP_OR_RANGE: {e}")
+err(e)=>return err(if e.starts_with("ELF_TOO_LARGE"){e}else{"ELF_OVERLAP_OR_RANGE: {e}"})
 }
 match elf_loader.plan_clear_of_reserved(plan,USER_STACK_IPC_BASE){
 ok(_)=>{}
@@ -792,33 +759,9 @@ ok(())
 pub fn load_named_elf_from_disk(mut pm:buddy.BuddyPmm,base_pml4:U64,hhdm_pdpt:U64,hhdm_va:U64,bar0:U64,dma_pa:U64,prog_name:Str,ipc_pa:U64)->Res[(U64,U64,U64),Str]!ring0!unsafe{
 unsafe{
 let dir_sec=virtio_blk_sector_io(bar0,dma_pa,DIR_SECTOR,false,Bytes.of([]))?
-if dir_sec.byte_at(0)!=0x53 or dir_sec.byte_at(1)!=0x51 or dir_sec.byte_at(2)!=0x44 or dir_sec.byte_at(3)!=0x49 or dir_sec.byte_at(4)!=0x52 or dir_sec.byte_at(5)!=0x30 or dir_sec.byte_at(6)!=0x30 or dir_sec.byte_at(7)!=0x31{
-return err("disk sector 32 missing SQDIR001 directory header")
-}
-let count=dir_sec.u32_le(8).unwrap()
-if count<=0 or count>15{
-return err("invalid SQDIR001 entry count")
-}
-var start_sec:U64=0
-var elf_len:Int=0
-var found=false
-var e=0
-while e<count{
-let off=32+e*32
-if name_matches_entry(dir_sec,off,prog_name){
-start_sec=dir_sec.u32_le(off+16).unwrap().to[U64]()
-elf_len=dir_sec.u32_le(off+20).unwrap()
-found=true
-break
-}
-e+=1
-}
-if not found or elf_len<64{
-return err("ELF_NOT_FOUND: program not in SQDIR001")
-}
-if elf_len>BIG_ELF_MAX{
-return err("ELF_TOO_LARGE: binary exceeds 8 MiB limit")
-}
+let entry=elf_loader.parse_sqdir_lookup(dir_sec,prog_name)?
+let start_sec=entry.0
+let elf_len=entry.1
 let nsec=(elf_len+511)/512
 // 9.750 + 9.805: a program above 512 KiB is not staged whole in the slice: only its first 4 KiB (the headers) is read here and each page of a segment is read from the disk into its own frame (`stream_seg_page`)
 let big=elf_len>524288
@@ -829,7 +772,13 @@ err(_)=>return err("ELF_OOM: staging buffer allocation failed")
 let nraw=if big{if elf_len<4096{nsec}else{8}}else{nsec}
 var rs=0
 while rs<nraw{
-virtio_blk_read_sector_into(bar0,dma_pa,start_sec+rs.to[U64](),raw_pa+rs.to[U64]()*512)?
+match virtio_blk_read_sector_into(bar0,dma_pa,start_sec+rs.to[U64](),raw_pa+rs.to[U64]()*512){
+ok(_)=>{}
+err(e)=>{
+let _=buddy.free(mut pm,raw_pa)
+return err(e)
+}
+}
 rs+=1
 }
 let hdr_len=if elf_len<4096{elf_len}else{4096}
@@ -844,14 +793,14 @@ let img=match elf_loader.parse_elf64_headers(hdr_bytes,elf_len.to[U64]()){
 ok(im)=>im
 err(e)=>{
 let _=buddy.free(mut pm,raw_pa)
-return err("ELF_BAD_HEADER: {e}")
+return err(if e.starts_with("ELF_TOO_LARGE"){e}else{"ELF_BAD_HEADER: {e}"})
 }
 }
 let plan=match elf_loader.plan_elf_mappings(img){
 ok(pl)=>pl
 err(e)=>{
 let _=buddy.free(mut pm,raw_pa)
-return err("ELF_OVERLAP_OR_RANGE: {e}")
+return err(if e.starts_with("ELF_TOO_LARGE"){e}else{"ELF_OVERLAP_OR_RANGE: {e}"})
 }
 }
 match elf_loader.plan_clear_of_reserved(plan,USER_STACK_IPC_BASE){
@@ -950,7 +899,14 @@ err(e)=>{let _=buddy.free(mut pm,raw_pa)
 return err(e)}
 }
 let pt_u:Ptr[U64]=Ptr.from_addr(pt_pa)
-pt_u.offset(pml4.pt_idx(page_va)).write(pml4.make_leaf_entry(frame,perms,false)?)
+let leaf=match pml4.make_leaf_entry(frame,perms,false){
+ok(v)=>v
+err(e)=>{
+let _=buddy.free(mut pm,raw_pa)
+return err(e)
+}
+}
+pt_u.offset(pml4.pt_idx(page_va)).write(leaf)
 p+=1
 }
 }

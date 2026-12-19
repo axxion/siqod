@@ -950,12 +950,16 @@ b.finish().text().unwrap_or("")
 fn esp_slot_for(name:Str)->Int{
 if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else if name=="ui_demo"{14}else if name=="display_srv"{15}else if name=="win_client"{16}else if name=="desktop_srv"{17}else if name=="desktop_cli"{18}else if name=="agent_gate_demo"{19}else if name=="agent_a"{20}else if name=="agent_b"{21}else if name=="agent_sup"{22}else if name=="notify_srv"{23}else if name=="notify_cli"{24}else{-1}
 }
+fn esp_name_for(slot:Int)->Str{
+if slot==0{"init"}else if slot==1{"shell"}else if slot==2{"ls"}else if slot==3{"cat"}else if slot==4{"echo"}else if slot==5{"wc"}else if slot==6{"grep"}else if slot==7{"ping"}else if slot==8{"dns"}else if slot==9{"tcp"}else if slot==10{"sec_bad"}else if slot==11{"hello"}else if slot==12{"sec_nocap"}else if slot==13{"sec_ro"}else if slot==14{"ui_demo"}else if slot==15{"display_srv"}else if slot==16{"win_client"}else if slot==17{"desktop_srv"}else if slot==18{"desktop_cli"}else if slot==19{"agent_gate_demo"}else if slot==20{"agent_a"}else if slot==21{"agent_b"}else if slot==22{"agent_sup"}else if slot==23{"notify_srv"}else if slot==24{"notify_cli"}else{""}
+}
 /// Pre-ExitBootServices ESP ELF loader (R35-a1): reads `\SQDIR001\<name>.elf` into LOADER_DATA pages.
+/// Table layout: 25 slots x 3 U64s (`pa`, `sz`, `status`) so rejected files are never silently skipped.
 fn preload_esp_elfs()->Ptr[U64]!unsafe{
 unsafe{
-let tbl:Ptr[U64]=Ptr.alloc(50)
+let tbl:Ptr[U64]=Ptr.alloc(75)
 var k=0
-while k<50{
+while k<75{
 tbl.offset(k).write(0)
 k+=1
 }
@@ -963,10 +967,17 @@ let names=["init","shell","ls","cat","echo","wc","grep","ping","dns","tcp","sec_
 var idx=0
 while idx<names.len(){
 let nm=names[idx]
+let base=idx*3
 match uefi.read_file("\\SQDIR001\\{nm}.elf"){
 ok(bs)=>{
 let sz=bs.len()
-if sz>=64 and sz<=elf_disk.BIG_ELF_MAX{
+let st=elf_loader.classify_esp_file_size(sz)
+if st!=elf_loader.ESP_STATUS_LOADED{
+tbl.offset(base+0).write(0)
+tbl.offset(base+1).write(sz.to[U64]())
+tbl.offset(base+2).write(st)
+print("[WARN] ESP_ELF_SKIP prog={nm} sz={sz} reason={elf_loader.esp_skip_reason(st)}")
+}else{
 let npages=(sz+4095)/4096
 match uefi.allocate_pages(npages,uefi.LOADER_DATA){
 ok(pa)=>{
@@ -976,10 +987,16 @@ while j<sz{
 dst.offset(j).write(bs[j])
 j+=1
 }
-tbl.offset(idx*2).write(pa)
-tbl.offset(idx*2+1).write(sz.to[U64]())
+tbl.offset(base+0).write(pa)
+tbl.offset(base+1).write(sz.to[U64]())
+tbl.offset(base+2).write(elf_loader.ESP_STATUS_LOADED)
 }
-err(_)=>{}
+err(_)=>{
+tbl.offset(base+0).write(0)
+tbl.offset(base+1).write(sz.to[U64]())
+tbl.offset(base+2).write(elf_loader.ESP_STATUS_OOM)
+print("[WARN] ESP_ELF_SKIP prog={nm} sz={sz} reason={elf_loader.esp_skip_reason(elf_loader.ESP_STATUS_OOM)}")
+}
 }
 }
 }
@@ -1024,10 +1041,12 @@ return err("ELF_NOT_FOUND: ESP_MISSING_ELF")
 }
 unsafe{
 let tbl:Ptr[U64]=Ptr.from_addr(esp_tbl_addr)
-let pa=tbl.offset(slot*2).read()
-let sz=tbl.offset(slot*2+1).read().to[Int]()
-if pa==0 or sz<64{
-return err("ELF_NOT_FOUND: ESP_MISSING_ELF")
+let base=slot*3
+let pa=tbl.offset(base+0).read()
+let sz=tbl.offset(base+1).read().to[Int]()
+let st=tbl.offset(base+2).read()
+if st!=elf_loader.ESP_STATUS_LOADED or pa==0 or sz<64{
+return err(elf_loader.esp_skip_reason(st))
 }
 elf_disk.probe_elf_order_phys(pa,sz)
 }
@@ -1051,14 +1070,16 @@ return err(e)
 }
 let slot=esp_slot_for(prog_name)
 if slot<0 or esp_tbl_addr==0{
-return err("ESP_MISSING_ELF")
+return err("ELF_NOT_FOUND: ESP_MISSING_ELF")
 }
 unsafe{
 let tbl:Ptr[U64]=Ptr.from_addr(esp_tbl_addr)
-let pa=tbl.offset(slot*2).read()
-let sz=tbl.offset(slot*2+1).read().to[Int]()
-if pa==0 or sz<64{
-return err("ESP_MISSING_ELF")
+let base=slot*3
+let pa=tbl.offset(base+0).read()
+let sz=tbl.offset(base+1).read().to[Int]()
+let st=tbl.offset(base+2).read()
+if st!=elf_loader.ESP_STATUS_LOADED or pa==0 or sz<64{
+return err(elf_loader.esp_skip_reason(st))
 }
 elf_disk.load_elf_from_phys(mut pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,pa,sz,ipc_pa)
 }
@@ -1269,6 +1290,11 @@ h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
 return write_len
 }
 let prog_name=read_phys_str(ipc_pa+64,l0.to[Int]())
+if not elf_loader.is_valid_prog_name(prog_name){
+com1_println("ELF_LOAD_ERR prog_len={l0} reason=ELF_BAD_HEADER: invalid program name")
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
+return write_len
+}
 let old_cr3=gs.offset(GS_OLD_CR3).read_volatile()
 let kern_cr3=gs.offset(GS_KERN_CR3).read_volatile()
 let hhdm_pdpt=gs.offset(GS_HHDM_PDPT).read_volatile()
@@ -2844,6 +2870,15 @@ let slice_pool_base=buddy.alloc(mut pm,13).unwrap()
 let vdev=discover_virtio_blk()
 let virtio_bdf=vdev.0
 let virtio_bar0=vdev.1
+var esp_i=0
+while esp_i<25{
+let esp_st=esp_tbl.offset(esp_i*3+2).read()
+if esp_st>=2{
+let esp_sz=esp_tbl.offset(esp_i*3+1).read()
+log_both(fb_state,"[WARN] ESP_ELF_SKIP prog={esp_name_for(esp_i)} sz={esp_sz} reason={elf_loader.esp_skip_reason(esp_st)}")
+}
+esp_i+=1
+}
 if virtio_bar0==0{
 if esp_tbl.offset(0).read()==0{
 log_both(fb_state,"[ERR] ESP_MISSING_ELF:\\SQDIR001\\init.elf (no virtio-blk and no ESP init)")

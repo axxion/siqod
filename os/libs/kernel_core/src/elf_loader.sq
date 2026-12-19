@@ -16,6 +16,13 @@ pub const ERR_CODE_TOO_LARGE:Int=-27
 pub const ERR_CODE_OVERLAP:Int=-22
 pub const ERR_CODE_BAD_HEADER:Int=-8
 pub const ERR_CODE_OOM:Int=-12
+pub const MAX_MAPPED_PAGES:U64=(MAX_ELF_BYTES-524288)/4096
+pub const ESP_STATUS_ABSENT:U64=0
+pub const ESP_STATUS_LOADED:U64=1
+pub const ESP_STATUS_TOO_SMALL:U64=2
+pub const ESP_STATUS_TOO_LARGE:U64=3
+pub const ESP_STATUS_OOM:U64=4
+pub const SQDIR_SECTOR:U64=32
 @derive(Eq,Show)
 pub struct LoadSegment{
 pub vaddr:U64
@@ -67,6 +74,9 @@ pub fn parse_elf64_headers(bs:List[U8],file_len:U64)->Res[Elf64Image,Str]{
 if bs.len()<64 or file_len<64{
 return err("ELF shorter than 64-byte header")
 }
+if file_len>MAX_ELF_BYTES{
+return err("ELF_TOO_LARGE: binary exceeds 8 MiB limit")
+}
 if bs[0]!=0x7F or bs[1]!=0x45 or bs[2]!=0x4C or bs[3]!=0x46{
 return err("invalid ELF magic")
 }
@@ -76,19 +86,33 @@ return err("not a 64-bit ELF")
 if bs[5]!=ELF_DATA_LE{
 return err("not a little-endian ELF")
 }
+if bs[6]!=1{
+return err("unsupported ELF ident version")
+}
 let e_type=r16(bs,16)?
-if e_type!=ET_EXEC and e_type!=ET_DYN{
-return err("unsupported ELF type (expected ET_EXEC or ET_DYN)")
+if e_type!=ET_EXEC{
+return err("unsupported ELF type (expected ET_EXEC)")
 }
 let e_machine=r16(bs,18)?
 if e_machine!=EM_X86_64{
 return err("unsupported ELF machine (expected EM_X86_64)")
 }
+let e_version=r32(bs,20)?
+if e_version!=1{
+return err("unsupported ELF version")
+}
 let e_entry=r64(bs,24)?
 let e_phoff=r64(bs,32)?
+let e_ehsize=r16(bs,52)?.to[Int]()
 let e_phentsize=r16(bs,54)?.to[Int]()
 let e_phnum=r16(bs,56)?.to[Int]()
-if e_phentsize<56{
+if e_ehsize!=64{
+return err("invalid ELF header size")
+}
+if e_phoff<64{
+return err("ELF program header table overlaps ELF header")
+}
+if e_phentsize!=56{
 return err("invalid ELF program header entry size")
 }
 if e_phnum==0 or e_phnum>64{
@@ -393,6 +417,10 @@ let seg_end=(raw_end+4095)&~4095
 if seg_end<=seg_start{
 return err("ELF segment empty after page rounding")
 }
+let seg_pages=(seg_end-seg_start)/4096
+if pages.len().to[U64]()+seg_pages>MAX_MAPPED_PAGES{
+return err("ELF_TOO_LARGE: mapped segments exceed 8 MiB process slice")
+}
 var va=seg_start
 while va<seg_end{
 if have_last and va<=last_va{
@@ -504,6 +532,101 @@ return err("ELF segment reaches the reserved stack/IPC pages of the window")
 }
 ok(())
 }
+/// Validate a Ring 3 program name for `SQDIR001` / ESP lookup: strictly 1..16 ASCII `[A-Za-z0-9_-]`.
+/// Rejects empty, overlong, path separators (`/`, `\`), `..`, NUL/control bytes, and non-ASCII/Unicode.
+pub fn is_valid_prog_name(name:Str)->Bool{
+let n=name.byte_len()
+if n==0 or n>16{
+return false
+}
+var i=0
+while i<n{
+let b=name.byte_at(i)
+let ok_ch=(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==95 or b==45
+if not ok_ch{
+return false
+}
+i+=1
+}
+true
+}
+/// Classify an ESP `\SQDIR001\<name>.elf` file size for `preload_esp_elfs` so no file is ever silently skipped.
+pub fn classify_esp_file_size(sz:Int)->U64{
+if sz<64{
+ESP_STATUS_TOO_SMALL
+}else if sz.to[U64]()>MAX_ELF_BYTES{
+ESP_STATUS_TOO_LARGE
+}else{
+ESP_STATUS_LOADED
+}
+}
+/// Human-readable diagnostic / error string for a non-loaded ESP preload slot.
+pub fn esp_skip_reason(status:U64)->Str{
+if status==ESP_STATUS_TOO_SMALL{
+"ELF_BAD_HEADER: ESP file smaller than 64-byte ELF header"
+}else if status==ESP_STATUS_TOO_LARGE{
+"ELF_TOO_LARGE: ESP file exceeds 8 MiB limit"
+}else if status==ESP_STATUS_OOM{
+"ELF_OOM: UEFI allocate_pages failed"
+}else{
+"ELF_NOT_FOUND: ESP_MISSING_ELF"
+}
+}
+fn sqdir_name_matches(sec:Bytes,off:Int,name:Str)->Bool{
+let n=name.byte_len()
+var i=0
+while i<16{
+let b=sec.byte_at(off+i)
+if i<n{
+if b!=name.byte_at(i){
+return false
+}
+}else{
+if b!=0{
+return false
+}
+}
+i+=1
+}
+true
+}
+/// Parse a 512-byte `SQDIR001` directory sector and look up `prog_name`.
+/// Returns `(start_sec, elf_len)` after validating magic, name, entry count, sector bounds, and size limits.
+pub fn parse_sqdir_lookup(dir_sec:Bytes,prog_name:Str)->Res[(U64,Int),Str]{
+if dir_sec.len()<512{
+return err("disk sector 32 missing SQDIR001 directory header")
+}
+if dir_sec.byte_at(0)!=0x53 or dir_sec.byte_at(1)!=0x51 or dir_sec.byte_at(2)!=0x44 or dir_sec.byte_at(3)!=0x49 or dir_sec.byte_at(4)!=0x52 or dir_sec.byte_at(5)!=0x30 or dir_sec.byte_at(6)!=0x30 or dir_sec.byte_at(7)!=0x31{
+return err("disk sector 32 missing SQDIR001 directory header")
+}
+if not is_valid_prog_name(prog_name){
+return err("ELF_BAD_HEADER: invalid program name")
+}
+let count=dir_sec.u32_le(8).ok_or("truncated SQDIR001 header")?
+if count<=0 or count>15{
+return err("invalid SQDIR001 entry count")
+}
+var e=0
+while e<count{
+let off=32+e*32
+if sqdir_name_matches(dir_sec,off,prog_name){
+let start_sec=dir_sec.u32_le(off+16).ok_or("truncated SQDIR001 entry")?.to[U64]()
+let elf_len=dir_sec.u32_le(off+20).ok_or("truncated SQDIR001 entry")?
+if start_sec<=SQDIR_SECTOR{
+return err("ELF_BAD_HEADER: invalid SQDIR001 start sector")
+}
+if elf_len<64{
+return err("ELF_BAD_HEADER: ELF shorter than 64-byte header")
+}
+if elf_len.to[U64]()>MAX_ELF_BYTES{
+return err("ELF_TOO_LARGE: binary exceeds 8 MiB limit")
+}
+return ok((start_sec,elf_len))
+}
+e+=1
+}
+err("ELF_NOT_FOUND: program not in SQDIR001")
+}
 test"plan_clear_of_reserved rejects a program that reaches the stack and IPC pages at the top of the window"{
 let img=parse_elf64(build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R)).unwrap()
 let plan=plan_elf_mappings(img).unwrap()
@@ -513,4 +636,227 @@ assert plan_clear_of_reserved(plan,0x8000403000).is_ok()
 let big=parse_elf64(build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x80005F0000,PF_R|PF_W)).unwrap()
 let bp=plan_elf_mappings(big).unwrap()
 assert plan_clear_of_reserved(bp,0x8000580000).is_err()
+}
+test"repro ELF-F01..F05: strict e_phentsize, e_ehsize, e_phoff, versions, ET_DYN, and bounded plan_elf_mappings"{
+// ELF-F01: e_phentsize > 56 MUST be rejected (build with 2*64=128 bytes of phdr table so buffer bounds pass)
+var f01=build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R|PF_W)
+// extend buffer so e_phoff + 2*64 <= len, and set e_phentsize=64, e_phnum=1 (so phdr 0 is still valid!)
+f01[54]=64
+f01[56]=1
+assert parse_elf64(f01).is_err()
+// ELF-F02: e_ehsize != 64 MUST be rejected
+var f02a=build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R|PF_W)
+f02a[52]=0
+assert parse_elf64(f02a).is_err()
+var f02b=build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R|PF_W)
+f02b[52]=128
+assert parse_elf64(f02b).is_err()
+// ELF-F03: EI_VERSION != 1 and e_version != 1 MUST be rejected
+var f03a=build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R|PF_W)
+f03a[6]=0
+assert parse_elf64(f03a).is_err()
+var f03b=build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R|PF_W)
+f03b[20]=2
+assert parse_elf64(f03b).is_err()
+// ELF-F04: ET_DYN MUST be rejected (loader does not relocate PIE)
+var f04=build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R|PF_W)
+f04[16]=3
+assert parse_elf64(f04).is_err()
+// ELF-F05: plan_elf_mappings MUST reject oversized memsz (> 8 MiB slice) in O(1) without OOM
+var f05=build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R|PF_W)
+// Patch PHDR 1 (at offset 64+56=120) p_memsz (at +40 = 160) to 0x02000000 (32 MiB)
+f05[160]=0
+f05[161]=0
+f05[162]=0
+f05[163]=2
+let img05=parse_elf64(f05).unwrap()
+assert plan_elf_mappings(img05).is_err()
+// ELF-F02b: e_phoff < 64 (overlapping ELF header) MUST be rejected
+var f02c=build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R|PF_W)
+f02c[32]=8
+assert parse_elf64(f02c).is_err()
+// Boundary file_len in parse_elf64_headers: 8 MiB ok, 8 MiB+1 err, 0 and 63 err
+let valid_hdr=build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R|PF_W)
+assert parse_elf64_headers(valid_hdr,0).is_err()
+assert parse_elf64_headers(valid_hdr,63).is_err()
+assert parse_elf64_headers(valid_hdr,524287).is_ok()
+assert parse_elf64_headers(valid_hdr,524288).is_ok()
+assert parse_elf64_headers(valid_hdr,524289).is_ok()
+assert parse_elf64_headers(valid_hdr,8388607).is_ok()
+assert parse_elf64_headers(valid_hdr,8388608).is_ok()
+assert parse_elf64_headers(valid_hdr,8388609).is_err()
+}
+fn build_sqdir_sector(name:Str,start_sec:U32,elf_len:U32,count:U32)->Bytes{
+var b:List[Int]=[0x53,0x51,0x44,0x49,0x52,0x30,0x30,0x31]
+b.push((count&0xFF).to[Int]())
+b.push(((count>>8)&0xFF).to[Int]())
+b.push(((count>>16)&0xFF).to[Int]())
+b.push(((count>>24)&0xFF).to[Int]())
+var z=0
+while z<20{
+b.push(0)
+z+=1
+}
+var i=0
+while i<16{
+if i<name.byte_len(){
+b.push(name.byte_at(i))
+}else{
+b.push(0)
+}
+i+=1
+}
+b.push((start_sec&0xFF).to[Int]())
+b.push(((start_sec>>8)&0xFF).to[Int]())
+b.push(((start_sec>>16)&0xFF).to[Int]())
+b.push(((start_sec>>24)&0xFF).to[Int]())
+b.push((elf_len&0xFF).to[Int]())
+b.push(((elf_len>>8)&0xFF).to[Int]())
+b.push(((elf_len>>16)&0xFF).to[Int]())
+b.push(((elf_len>>24)&0xFF).to[Int]())
+var pad=0
+while pad<8+14*32{
+b.push(0)
+pad+=1
+}
+Bytes.of(b)
+}
+test"ELF-F06/F07/F08: ESP preload boundaries, SQDIR001 validation, and program name sanitization"{
+// ESP size classification: no silent skips on 0, <64, or >8 MiB
+assert classify_esp_file_size(0)==ESP_STATUS_TOO_SMALL
+assert classify_esp_file_size(63)==ESP_STATUS_TOO_SMALL
+assert classify_esp_file_size(64)==ESP_STATUS_LOADED
+assert classify_esp_file_size(524287)==ESP_STATUS_LOADED
+assert classify_esp_file_size(524288)==ESP_STATUS_LOADED
+assert classify_esp_file_size(524289)==ESP_STATUS_LOADED
+assert classify_esp_file_size(8388607)==ESP_STATUS_LOADED
+assert classify_esp_file_size(8388608)==ESP_STATUS_LOADED
+assert classify_esp_file_size(8388609)==ESP_STATUS_TOO_LARGE
+assert esp_skip_reason(ESP_STATUS_TOO_SMALL).starts_with("ELF_BAD_HEADER")
+assert esp_skip_reason(ESP_STATUS_TOO_LARGE).starts_with("ELF_TOO_LARGE")
+assert esp_skip_reason(ESP_STATUS_OOM).starts_with("ELF_OOM")
+assert esp_skip_reason(ESP_STATUS_ABSENT).starts_with("ELF_NOT_FOUND")
+// Program name sanitization: valid ASCII vs outside \SQDIR001, traversal, overlong, Unicode
+assert is_valid_prog_name("init")
+assert is_valid_prog_name("desktop_cli")
+assert is_valid_prog_name("agent_gate_demo")
+assert is_valid_prog_name("a123456789012345")
+assert not is_valid_prog_name("")
+assert not is_valid_prog_name("a1234567890123456")
+assert not is_valid_prog_name("very_long_program_name_exceeding_sixteen_bytes_by_a_lot")
+assert not is_valid_prog_name("../init")
+assert not is_valid_prog_name("\\EFI\\BOOT")
+assert not is_valid_prog_name("\\SQDIR001\\init")
+assert not is_valid_prog_name("/etc/passwd")
+assert not is_valid_prog_name("init.elf")
+assert not is_valid_prog_name("çğöşü")
+assert not is_valid_prog_name("init🚀")
+assert not is_valid_prog_name("init bad")
+// SQDIR001 lookup boundary & error classification
+let sec_ok=build_sqdir_sector("desktop_cli",33,8388608,1)
+let r_ok=parse_sqdir_lookup(sec_ok,"desktop_cli").unwrap()
+assert r_ok.0==33 and r_ok.1==8388608
+// Zero-sized file -> ELF_BAD_HEADER (NOT ELF_NOT_FOUND!)
+let sec_zero=build_sqdir_sector("init",33,0,1)
+match parse_sqdir_lookup(sec_zero,"init"){
+err(e)=>assert e.starts_with("ELF_BAD_HEADER")
+ok(_)=>assert false
+}
+// 63-byte file -> ELF_BAD_HEADER
+let sec_small=build_sqdir_sector("init",33,63,1)
+match parse_sqdir_lookup(sec_small,"init"){
+err(e)=>assert e.starts_with("ELF_BAD_HEADER")
+ok(_)=>assert false
+}
+// 8 MiB + 1 -> ELF_TOO_LARGE
+let sec_big=build_sqdir_sector("init",33,8388609,1)
+match parse_sqdir_lookup(sec_big,"init"){
+err(e)=>assert e.starts_with("ELF_TOO_LARGE")
+ok(_)=>assert false
+}
+// start_sec <= 32 (overlaps cas_fs or SQDIR001) -> ELF_BAD_HEADER
+let sec_bad_lba=build_sqdir_sector("init",32,4096,1)
+match parse_sqdir_lookup(sec_bad_lba,"init"){
+err(e)=>assert e.starts_with("ELF_BAD_HEADER")
+ok(_)=>assert false
+}
+// Bad count (0 or 16) rejected
+assert parse_sqdir_lookup(build_sqdir_sector("init",33,4096,0),"init").is_err()
+assert parse_sqdir_lookup(build_sqdir_sector("init",33,4096,16),"init").is_err()
+// Missing program -> ELF_NOT_FOUND
+match parse_sqdir_lookup(sec_ok,"missing"){
+err(e)=>assert e.starts_with("ELF_NOT_FOUND")
+ok(_)=>assert false
+}
+// Non-SQDIR001 / truncated sector preserves foreign-disk prefix
+match parse_sqdir_lookup(Bytes.of([0,1,2,3]),"init"){
+err(e)=>assert e.starts_with("disk sector 32 missing SQDIR001")
+ok(_)=>assert false
+}
+}
+test"fuzz: 20000 mutated ELF64 headers across boundary sizes never panic or violate loader invariants"{
+let tmpl=build_test_elf(0x8000401000,0x8000401000,PF_R|PF_X,0x8000402000,PF_R|PF_W)
+let sizes:List[U64]=[0,63,64,524287,524288,524289,8388607,8388608,8388609]
+var buf=tmpl
+var s:U64=0x9E3779B97F4A7C15
+var i=0
+while i<20000{
+s=s^(s<<13)
+s=s^(s>>7)
+s=s^(s<<17)
+let pos=(s%tmpl.len().to[U64]()).to[Int]()
+let old=buf[pos]
+buf[pos]=((s>>8)&0xFF).to[U8]()
+let flen=sizes[(s%sizes.len().to[U64]()).to[Int]()]
+match parse_elf64_headers(buf,flen){
+ok(img)=>{
+assert flen>=64 and flen<=MAX_ELF_BYTES
+assert not img.is_pie
+for seg in img.segments{
+assert not(seg.writable and seg.executable)
+assert seg.vaddr>=4096 and seg.vaddr<USER_ADDR_LIMIT
+}
+match plan_elf_mappings(img){
+ok(plan)=>{
+assert plan.len().to[U64]()<=MAX_MAPPED_PAGES
+let _=plan_clear_of_reserved(plan,USER_STACK_IPC_BASE)
+let mapped=plan_mapped_bytes(plan)
+let ord=slice_order_for_elf(flen,mapped).unwrap()
+assert ord>=9 and ord<=11
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+if(i&1)==0{
+buf[pos]=old
+}
+i+=1
+}
+}
+test"fuzz: 5000 mutated SQDIR001 directory sectors never panic parse_sqdir_lookup"{
+let base=build_sqdir_sector("desktop_cli",33,524289,1).to_list()
+var buf=base
+var s:U64=0xD1B54A32D192ED03
+var i=0
+while i<5000{
+s=s^(s<<13)
+s=s^(s>>7)
+s=s^(s<<17)
+let pos=(s%512).to[Int]()
+let old=buf[pos]
+buf[pos]=((s>>16)&0xFF).to[Int]()
+match parse_sqdir_lookup(Bytes.of(buf),"desktop_cli"){
+ok(res)=>{
+assert res.0>SQDIR_SECTOR
+assert res.1>=64 and res.1.to[U64]()<=MAX_ELF_BYTES
+}
+err(_)=>{}
+}
+if(i&3)==0{
+buf[pos]=old
+}
+i+=1
+}
 }
