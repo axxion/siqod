@@ -2515,7 +2515,7 @@ Ge=>true
 _=>false
 }
 }
-fn analyze(f:sir.Func,order:List[Int],fuse_float:Bool)->Facts{
+fn analyze(f:sir.Func,order:List[Int],fuse_float:Bool,x86:Bool)->Facts{
 let nv=f.values.len()
 var has_imm:List[Bool]=[]
 var imm:List[Int]=[]
@@ -2604,10 +2604,25 @@ if not blk.insts.is_empty()and blk.insts[blk.insts.len()-1]==c and uses[c]==1{
 match f.values[c].def{
 DInst(i)=>{
 match i{
-IBin(op,x,_)=>{
+IBin(op,x,y0)=>{
 if is_compare(op){
 match class_of(f.ty(x)).unwrap_or(Class.ClsInt(types.IntTy.I64)){
-ClsInt(_)=>elided.set(c,true)
+ClsInt(_)=>{
+elided.set(c,true)
+// 9.43: `(p & k) == 0` and `!= 0` with the `and` made just before and used only here are one `test p, k` (x86-64).
+if x86 and(op==sir.SBin.Eq or op==sir.SBin.Ne)and blk.insts.len()>=2 and blk.insts[blk.insts.len()-2]==x and uses[x]==1{
+match f.values[x].def{
+DInst(IBin(And,p,k))=>{
+if has_imm[k]and imm[k]>0 and imm[k]<=2147483647 and not has_imm[p]{
+if has_imm[y0]and imm[y0]==0{
+elided.set(x,true)
+}
+}
+}
+_=>{}
+}
+}
+}
 ClsFloat=>{
 // x86-64: an ordering comparison of floats branches on the flags of `ucomisd` (unordered is false in
 // every one of them); `==` and `!=` need two flags and are made into a value.
@@ -2989,6 +3004,17 @@ hi:Int
 ok:Int
 fail:Int
 }
+// 9.17: a diamond that selects values (`select_plan`): the join block, what each side passes to it, and which of the parameters differ.
+struct SelectPlan{
+j:Int
+ta:List[Int]
+ea:List[Int]
+diff:List[Int]
+base_else:Bool
+// The arm blocks that are not emitted (or -1): the constants of the base side are still made where `select_branch` is.
+at:Int
+ae:Int
+}
 struct Gen{
 // 9.739: per call of a function that returns a plain aggregate in registers: the values that take its parts (`pair.cap`) and their slots; whether `pair.retn` has put the return registers of this block.
 caps:Map[Int,List[(Int,Int)]]
@@ -3029,6 +3055,8 @@ imm:List[Int]
 elided:List[Bool]
 // 9.67: blocks that end in the first of two tests that make one range test (`range_plan`).
 ranges:Map[Int,RangeTest]
+// 9.17: blocks that end in a diamond of two arms without code, made into conditional moves (`select_plan`).
+select:Map[Int,SelectPlan]
 cold:List[(Int,Cold)]
 // With the runtime: its entry points and helpers, and the code shared between functions.
 use_rt:Bool
@@ -3632,7 +3660,7 @@ DParam(_,_)=>{}
 self.done=[]
 self.order=layout_order(f)
 self.unique=unique_updates(f,self.order)
-let facts=analyze(f,self.order,not self.a.rv)
+let facts=analyze(f,self.order,not self.a.rv,not self.a.rv and not self.a.arm)
 self.has_imm=facts.has_imm
 self.imm=facts.imm
 var elided=facts.elided
@@ -4083,6 +4111,7 @@ headers.push(s)
 }
 }
 order=self.range_plan(order,headers)
+order=self.select_plan(order,headers)
 for i in 0..order.len(){
 let b=order[i]
 let next=if i+1<order.len(){order[i+1]}else{-1}
@@ -4742,6 +4771,13 @@ return
 }
 none=>{}
 }
+match self.select.get(b){
+some(sp)=>{
+self.select_branch(sp,c,next)
+return
+}
+none=>{}
+}
 let cond=self.branch_cond(c)
 self.branch(cond,t,ta,e,ea,next)
 }
@@ -4939,6 +4975,308 @@ out.push(b)
 }
 out
 }
+// 9.17: a block that ends in a branch whose two sides only pass values to one block (each side is that block itself, or a block of its own
+// that holds nothing but constants, has no other way in and jumps to it) is a diamond that selects: the parameters of the join that get
+// different values on the two sides are `cmov`s on the flags of the test, after the moves of the side that is the base, instead of a
+// jump to one arm and moves. Nothing in an arm is computed, so nothing is speculated; what changes is a branch that mispredicts into
+// two moves that do not (`if a > b {a} else {b}`, `if c {1} else {0}`, a running maximum). x86-64 and AArch64 (`csel`): the
+// RISC-V translation compares at the branch. A side whose block is made empty this way is not emitted.
+fn select_arm(self,x:Int,xa:List[Int],count:Map[Int,Int],headers:List[Int],gone:List[Bool])->Opt[(Int,List[Int],Int)]{
+let blk=self.f.blocks[x]
+if x==0 or not blk.params.is_empty()or not xa.is_empty()or headers.contains(x)or self.rets.contains(x)or count.get(x).unwrap_or(0)!=1 or gone[x]{
+return some((x,xa,-1))
+}
+for v in blk.insts{
+if not self.has_imm[v]{
+return some((x,xa,-1))
+}
+}
+match blk.term{
+some(TJump(j,args))=>some((j,args,x))
+_=>some((x,xa,-1))
+}
+}
+// Is the value `p` passed on a back edge (to a block at or before the edge's own block in the code)? A selected value that is carried round a
+// loop makes the next test wait for the `cmov`: a branch that is predicted (a running maximum, a clamp of the position of an interpreter) costs
+// nothing on that chain and a `cmov` costs two cycles an iteration (`dispatch` in `bench/perf/scaled` ran 19% slower), so these stay branches.
+fn carried(self,p:Int,order:List[Int])->Bool{
+var pos:Map[Int,Int]=Map.new()
+for i in 0..order.len(){
+let _q=pos.insert(order[i],i)
+}
+for blk in order{
+match self.f.blocks[blk].term{
+some(TJump(t,args))=>{
+if args.contains(p)and pos.get(t).unwrap_or(1000000000)<=pos.get(blk).unwrap_or(0){
+return true
+}
+}
+some(TBranch(_,t,ta,e,ea))=>{
+if ta.contains(p)and pos.get(t).unwrap_or(1000000000)<=pos.get(blk).unwrap_or(0){
+return true
+}
+if ea.contains(p)and pos.get(e).unwrap_or(1000000000)<=pos.get(blk).unwrap_or(0){
+return true
+}
+}
+_=>{}
+}
+}
+false
+}
+fn select_plan(mut self,order:List[Int],headers:List[Int])->List[Int]{
+self.select=Map.new()
+if self.profiling or self.a.rv or order.len()<3{
+return order
+}
+var count:Map[Int,Int]=Map.new()
+for b in order{
+for s in sir.term_successors(self.f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
+let _p=count.insert(s,count.get(s).unwrap_or(0)+1)
+}
+}
+var gone:List[Bool]=[]
+for _b in 0..self.f.blocks.len(){
+gone.push(false)
+}
+var any=false
+for b in order{
+if gone[b]or self.ranges.contains(b)or headers.contains(b)or(b==0 and self.leaf.is_some()){
+continue
+}
+match self.f.blocks[b].term{
+some(TBranch(c,t,ta,e,ea))=>{
+if self.has_imm[c]{
+continue
+}
+// A comparison of floats branches on other flags (`fcompare`); the test of an integer or of a boolean is one `cmp` or `test`.
+if self.elided[c]{
+match self.f.values[c].def{
+DInst(IBin(_,x,_))=>{
+match self.class(x){
+ClsInt(_)=>{}
+_=>continue
+}
+}
+_=>continue
+}
+}
+let sa=match self.select_arm(t,ta,count,headers,gone){
+some(x)=>x
+none=>(t,ta,-1)
+}
+let sb=match self.select_arm(e,ea,count,headers,gone){
+some(x)=>x
+none=>(e,ea,-1)
+}
+if sa.0!=sb.0 or sa.0==b{
+continue
+}
+let j=sa.0
+// The edge to the join is a back edge (the join is a loop header at or before this block): the select is the loop-carried value itself.
+var jpos=-1
+var bpos=-1
+for i in 0..order.len(){
+if order[i]==j{
+jpos=i
+}
+if order[i]==b{
+bpos=i
+}
+}
+if jpos>=0 and jpos<=bpos{
+continue
+}
+let pa=sa.1
+let pb=sb.1
+var params:List[Int]=[]
+var ret_k=-1
+if self.rets.contains(j){
+ret_k=self.rets.get(j).unwrap_or(0)
+params=[]
+}else{
+params=self.f.blocks[j].params
+}
+if ret_k<0 and(pa.len()!=params.len()or pb.len()!=params.len()){
+continue
+}
+if ret_k>=0 and(pa.len()<=ret_k or pb.len()<=ret_k){
+continue
+}
+var diff:List[Int]=[]
+var n=params.len()
+if ret_k>=0{
+n=pa.len()
+}
+for i in 0..n{
+if ret_k>=0 and i!=ret_k{
+continue
+}
+let x=pa[i]
+let y=pb[i]
+let same=x==y or(self.has_imm[x]and self.has_imm[y]and self.imm[x]==self.imm[y]and self.class(x)==self.class(y))
+if not same{
+diff.push(i)
+}
+}
+if diff.is_empty()or diff.len()>3{
+continue
+}
+var ok=true
+for i in diff{
+if self.class(pa[i])!=self.class(pb[i]){
+ok=false
+}
+match self.class(pa[i]){
+ClsInt(_)=>{}
+_=>ok=false
+}
+if ret_k<0{
+match self.loc[params[i]]{
+LocReg(_)=>{}
+_=>ok=false
+}
+}
+}
+if ok and ret_k<0{
+for i in diff{
+if self.carried(params[i],order){
+ok=false
+}
+}
+}
+if not ok{
+continue
+}
+// The base side is the one whose moves come first; the other side's values must still be where they were after them.
+var dests:List[Loc]=[]
+if ret_k>=0{
+dests.push(Loc.LocReg(RAX))
+}else{
+for p in params{
+dests.push(self.loc[p])
+}
+}
+var base_else=true
+var found=false
+for round in 0..2{
+if found{
+break
+}
+let other=if round==0{pa}else{pb}
+// The base side's own constants are made into their places first: nothing the other side still needs may live there.
+var places:List[Loc]=[]
+for d in dests{
+places.push(d)
+}
+let base_arm=if round==0{sb.2}else{sa.2}
+if base_arm>=0{
+for v in self.f.blocks[base_arm].insts{
+if not self.elided[v]{
+places.push(self.loc[v])
+}
+}
+}
+var clash=false
+for i in diff{
+if not self.has_imm[other[i]]{
+let l=self.loc[other[i]]
+for d in places{
+if d==l{
+clash=true
+}
+}
+}
+}
+if not clash{
+found=true
+base_else=round==0
+}
+}
+if not found{
+continue
+}
+let _p=self.select.insert(b,SelectPlan{j:j,ta:pa,ea:pb,diff:diff,base_else:base_else,at:sa.2,ae:sb.2})
+any=true
+if sa.2>=0{
+gone[sa.2]=true
+}
+if sb.2>=0{
+gone[sb.2]=true
+}
+}
+_=>{}
+}
+}
+if not any{
+return order
+}
+var out:List[Int]=[]
+for b in order{
+if not gone[b]{
+out.push(b)
+}
+}
+out
+}
+fn select_branch(mut self,sp:SelectPlan,c:Int,next:Int){
+var cond=self.branch_cond(c)
+if cond>=TEST_ZERO{
+let r=(cond-TEST_ZERO)>>1
+let zero=cond&1==0
+self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,r,0)
+cond=if zero{x64.CC_E}else{x64.CC_NE}
+}
+// `cond` holds on the `ta` side. The base side is moved first; the cmov takes the other side's value when the condition says the other side.
+let base=if sp.base_else{sp.ea}else{sp.ta}
+let other=if sp.base_else{sp.ta}else{sp.ea}
+let cc=if sp.base_else{cond}else{cond^1}
+let ret=self.rets.contains(sp.j)
+let base_arm=if sp.base_else{sp.ae}else{sp.at}
+if base_arm>=0{
+for v in self.f.blocks[base_arm].insts{
+if not self.elided[v]{
+match self.f.values[v].def{
+DInst(i)=>self.inst(v,i)
+DParam(_,_)=>{}
+}
+}
+}
+}
+var rk=0
+if ret{
+rk=self.rets.get(sp.j).unwrap_or(0)
+self.into(RAX,base[rk])
+}else{
+self.edge(sp.j,base)
+}
+let params=self.f.blocks[sp.j].params
+for i in sp.diff{
+var d=RAX
+if not ret{
+match self.loc[params[i]]{
+LocReg(r)=>d=r
+_=>{}
+}
+}
+let o=other[i]
+var sr=SCRATCH
+if not self.has_imm[o]{
+match self.loc[o]{
+LocReg(r)=>sr=r
+_=>self.into(SCRATCH,o)
+}
+}else{
+self.into(SCRATCH,o)
+}
+self.a.cmov(cc,x64.Size.B64,d,sr)
+}
+if ret{
+self.epilogue()
+}else if sp.j!=next{
+self.a.jmp(self.blocks.get(sp.j).unwrap_or(0))
+}
+}
 // The code of a range test: `lea t,[x-lo]; cmp t,hi-lo; jbe`.
 fn range_branch(mut self,rt:RangeTest,next:Int){
 let r=self.src(rt.x,RAX)
@@ -5025,6 +5363,16 @@ self.switch_search(r,cs,m,hi,d,false)
 self.a.bind(left)
 self.switch_search(r,cs,lo,m,d,fall)
 }
+// The mask of an `and` that `analyze` left out because a comparison with zero tests it (9.43), or -1.
+fn test_mask(self,x:Int)->Int{
+if not self.elided[x]or self.has_imm[x]{
+return -1
+}
+match self.f.values[x].def{
+DInst(IBin(And,_,k))=>self.imm[k]
+_=>-1
+}
+}
 // The condition code of a branch on `c` (a comparison used only by the branch is made here, on the flags).
 fn branch_cond(mut self,c:Int)->Int{
 var cond=x64.CC_NE
@@ -5042,7 +5390,17 @@ Eq=>1
 Ne=>0
 _=> -1
 }
-if eq>=0 and self.has_imm[y] and self.imm[y]==0 and self.const_reg(y)<0{
+if eq>=0 and self.has_imm[y] and self.imm[y]==0 and self.test_mask(x)>=0{
+// 9.43: the `and` before was left out: `test p, k`.
+match self.f.values[x].def{
+DInst(IBin(_,p,k))=>{
+let pr=self.src(p,RAX)
+self.a.test_ri(x64.Size.B64,pr,self.imm[k])
+cond=if eq==1{x64.CC_E}else{x64.CC_NE}
+}
+_=>{}
+}
+}else if eq>=0 and self.has_imm[y] and self.imm[y]==0 and self.const_reg(y)<0{
 cond=test_zero(self.src(x,RAX),eq==1)
 }else{
 cond=self.compare(op,x,y,int_signed(it))
@@ -5643,6 +6001,9 @@ if self.has_imm[y]and self.imm[y]>=-2147483648 and self.imm[y]<=2147483647{
 let xr=self.src(x,w)
 if flags{
 self.a.imul_rri(x64.Size.B64,w,xr,self.imm[y])
+}else if not self.a.arm and not self.a.rv and(self.imm[y]==3 or self.imm[y]==5 or self.imm[y]==9){
+// 9.43: a product that needs no flag (proved in range, or a narrow type checked afterwards) by 3, 5 or 9 is one `lea` (latency 1, not 3).
+self.a.lea(w,x64.mem_indexed(xr,xr,self.imm[y]-1,0))
 }else{
 self.a.mul_rri(x64.Size.B64,w,xr,self.imm[y])
 }
@@ -13513,7 +13874,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new()}
+var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new()}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
