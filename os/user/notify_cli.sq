@@ -1,0 +1,152 @@
+// Phase 19 (9.777) Ring 3 Notification/IPC Client (`--target x86_64-none --base 0x8000400000`).
+// Invoked by `notify_srv` with a 5-word binary argument block at `IPC+256`:
+//   [0] mode: 1=coalesce signals, 2=bound signal + ep_send, 3=ep_take_reply, 4=forged/stale cap negative suite
+//   [1..4] h0..h3 capability handles
+const IPC:U64=0x0000008000FF0000
+const OP_NTF_SIGNAL:U64=42
+const OP_NTF_WAIT:U64=43
+const OP_NTF_DERIVE:U64=45
+const OP_NTF_REVOKE:U64=46
+const OP_EP_SEND:U64=48
+const OP_EP_TAKE_REPLY:U64=50
+const WAKE_REPLY:U64=3
+const EAGAIN:U64=0xFFFFFFFFFFFFFFF5
+const EACCES:U64=0xFFFFFFFFFFFFFFF3
+const ERR_DEAD:U64=0xFFFFFFFFFFFFFF91
+fn ipc_call(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+@arena(1048576)
+fn main()!unsafe!io{
+var mode:U64=0
+var h0:U64=0
+var h1:U64=0
+var h2:U64=0
+unsafe{
+let ap:Ptr[U64]=Ptr.from_addr(IPC+256)
+mode=ap.offset(0).read_volatile()
+h0=ap.offset(1).read_volatile()
+h1=ap.offset(2).read_volatile()
+h2=ap.offset(3).read_volatile()
+}
+if mode==1{
+// Coalesce badges 0x01 | 0x04 | 0x80; attempt extra bits in arg_badge on badged h2 (must be ignored)
+if ipc_call(OP_NTF_SIGNAL,h0,0)!=0{
+proc.exit(11)
+}
+if ipc_call(OP_NTF_SIGNAL,h1,0)!=0{
+proc.exit(12)
+}
+if ipc_call(OP_NTF_SIGNAL,h0,0)!=0{
+proc.exit(13)
+}
+if ipc_call(OP_NTF_SIGNAL,h2,0xFFFF)!=0{
+proc.exit(14)
+}
+proc.exit(0)
+}
+if mode==2{
+// Signal bound notification (h0) AND send 4-register IPC call (h1) + verify backpressure
+if ipc_call(OP_NTF_SIGNAL,h0,0)!=0{
+proc.exit(21)
+}
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(0x1111)
+dp.offset(1).write_volatile(0x2222)
+dp.offset(2).write_volatile(0x3333)
+dp.offset(3).write_volatile(0x4444)
+}
+if ipc_call(OP_EP_SEND,h1,0)!=0{
+proc.exit(22)
+}
+// Second send before server consumes MUST return EAGAIN
+if ipc_call(OP_EP_SEND,h1,0)!=EAGAIN{
+proc.exit(23)
+}
+proc.exit(0)
+}
+if mode==3{
+// Collect 4-register reply from ep_reply_recv
+if ipc_call(OP_EP_TAKE_REPLY,h0,0)!=WAKE_REPLY{
+proc.exit(31)
+}
+var r0:U64=0
+var r1:U64=0
+var r2:U64=0
+var r3:U64=0
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+r0=dp.offset(0).read_volatile()
+r1=dp.offset(1).read_volatile()
+r2=dp.offset(2).read_volatile()
+r3=dp.offset(3).read_volatile()
+}
+if r0!=0xAAAA or r1!=0xBBBB or r2!=0xCCCC or r3!=0xDDDD{
+proc.exit(32)
+}
+// Second collect must return EAGAIN
+if ipc_call(OP_EP_TAKE_REPLY,h0,0)!=EAGAIN{
+proc.exit(33)
+}
+proc.exit(0)
+}
+if mode==4{
+// Negative security suite:
+// h0 = signal-only badged (0x08) handle owned by this client
+// h1 = parent server's own notification handle (cross-PID theft attempt)
+// h2 = client handle to an already-revoked notification (stale object epoch)
+// 1. Forged unused slot
+let forged:U64=(1<<32)|60
+if ipc_call(OP_NTF_SIGNAL,forged,1)!=EACCES{
+proc.exit(41)
+}
+// 2. Wrong generation on h0
+let slot=h0&0xFFFFFFFF
+let gen=h0>>32
+let bad_gen:U64=((gen+1)<<32)|slot
+if ipc_call(OP_NTF_SIGNAL,bad_gen,1)!=EACCES{
+proc.exit(42)
+}
+// 3. Zero generation on h0
+if ipc_call(OP_NTF_SIGNAL,slot,1)!=EACCES{
+proc.exit(43)
+}
+// 4. Cross-PID handle theft (h1 belongs to parent PID 8)
+if ipc_call(OP_NTF_SIGNAL,h1,1)!=EACCES{
+proc.exit(44)
+}
+if ipc_call(OP_NTF_WAIT,h1,0)!=EACCES{
+proc.exit(45)
+}
+// 5. Insufficient rights on signal-only handle h0 (cannot wait or revoke)
+if ipc_call(OP_NTF_WAIT,h0,0)!=EACCES{
+proc.exit(46)
+}
+if ipc_call(OP_NTF_REVOKE,h0,0)!=EACCES{
+proc.exit(47)
+}
+// 6. Badge forgery: cannot re-badge an already badged handle
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(0xFF)
+dp.offset(1).write_volatile(0)
+}
+if ipc_call(OP_NTF_DERIVE,h0,1)!=EACCES{
+proc.exit(48)
+}
+// 7. Revoked/stale object epoch handle -> ERR_DEAD
+if ipc_call(OP_NTF_SIGNAL,h2,0)!=ERR_DEAD{
+proc.exit(49)
+}
+proc.exit(0)
+}
+proc.exit(99)
+}

@@ -38,6 +38,7 @@ use pkg.surface_live
 use pkg.sched_live
 use pkg.agent_live
 use cas_fs.vfs
+use pkg.notify
 use hw_model.pic_apic
 // Distinct isa-debug-exit codes (`qemu-exit: 2*v + 1`):
 const EXIT_PASS_BOOT1:U8=24
@@ -199,6 +200,9 @@ const GS_SCHED_TMP_RSP:Int=405
 const GS_SCHED_TMP_CS:Int=406
 const GS_DISPLAY_GEN:Int=407
 const GS_AGENT_PA:Int=408
+// GS_* table (index into the global-state block of 512 U64): 0..255 core, 256..399 per-pid stacks/saves, 400..407 scheduler stage 1 + display gen,
+// 408 agent gate state page, 409 notification table (2 pages). Every constant above 399 must stay unique.
+const GS_NOTIFY_TBL_PA:Int=409
 const PSTACK_BASE:Int=256
 const PSTACK_STRIDE:Int=14
 const SLICE_BYTES:U64=2097152
@@ -944,18 +948,18 @@ b.finish().text().unwrap_or("")
 }
 }
 fn esp_slot_for(name:Str)->Int{
-if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else if name=="ui_demo"{14}else if name=="display_srv"{15}else if name=="win_client"{16}else if name=="desktop_srv"{17}else if name=="desktop_cli"{18}else if name=="agent_gate_demo"{19}else if name=="agent_a"{20}else if name=="agent_b"{21}else if name=="agent_sup"{22}else{-1}
+if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else if name=="ui_demo"{14}else if name=="display_srv"{15}else if name=="win_client"{16}else if name=="desktop_srv"{17}else if name=="desktop_cli"{18}else if name=="agent_gate_demo"{19}else if name=="agent_a"{20}else if name=="agent_b"{21}else if name=="agent_sup"{22}else if name=="notify_srv"{23}else if name=="notify_cli"{24}else{-1}
 }
 /// Pre-ExitBootServices ESP ELF loader (R35-a1): reads `\SQDIR001\<name>.elf` into LOADER_DATA pages.
 fn preload_esp_elfs()->Ptr[U64]!unsafe{
 unsafe{
-let tbl:Ptr[U64]=Ptr.alloc(46)
+let tbl:Ptr[U64]=Ptr.alloc(50)
 var k=0
-while k<46{
+while k<50{
 tbl.offset(k).write(0)
 k+=1
 }
-let names=["init","shell","ls","cat","echo","wc","grep","ping","dns","tcp","sec_bad","hello","sec_nocap","sec_ro","ui_demo","display_srv","win_client","desktop_srv","desktop_cli","agent_gate_demo","agent_a","agent_b","agent_sup"]
+let names=["init","shell","ls","cat","echo","wc","grep","ping","dns","tcp","sec_bad","hello","sec_nocap","sec_ro","ui_demo","display_srv","win_client","desktop_srv","desktop_cli","agent_gate_demo","agent_a","agent_b","agent_sup","notify_srv","notify_cli"]
 var idx=0
 while idx<names.len(){
 let nm=names[idx]
@@ -1064,14 +1068,23 @@ elf_disk.load_elf_from_phys(mut pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,pa,sz,ip
 fn derive_child_cspace(gs:Ptr[U64],parent_pid:U64,child_pid:U64,prog_name:Str)->Bool!unsafe{
 cspace_clear_pid(gs,child_pid)
 let is_shell=prog_name=="shell"
-let drv:U64=if is_shell or prog_name=="sec_bad"or prog_name=="display_srv"or prog_name=="desktop_srv"or prog_name=="agent_gate_demo"or prog_name=="agent_sup"or prog_name=="agent_a"{16}else{0}
+let drv:U64=if is_shell or prog_name=="sec_bad"or prog_name=="display_srv"or prog_name=="desktop_srv"or prog_name=="agent_gate_demo"or prog_name=="agent_sup"or prog_name=="agent_a"or prog_name=="notify_srv"{16}else{0}
 // Every child needs console write (must be derivable from parent)
 if not cspace_has_derivable(gs,parent_pid,cspace.KIND_CONSOLE,2|drv){
 return false
 }
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_CONSOLE,0,2|drv)
-// Leaf sandboxes (`sec_nocap`, `hello`, `sec_ro`): console-only! Zero FS/NET/EXEC/INPUT/FB!
-if prog_name=="sec_nocap"or prog_name=="hello"or prog_name=="sec_ro"{
+// Leaf sandboxes (`sec_nocap`, `hello`, `sec_ro`, `notify_cli`): console-only! Zero FS/NET/EXEC/INPUT/FB!
+if prog_name=="sec_nocap"or prog_name=="hello"or prog_name=="sec_ro"or prog_name=="notify_cli"{
+return true
+}
+// Phase 19 `notify_srv`: console (with derive for notify_cli) + EXEC ONLY! Zero FS/NET/FB/INPUT!
+if prog_name=="notify_srv"{
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_EXEC,4){
+cspace_clear_pid(gs,child_pid)
+return false
+}
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_EXEC,0,4)
 return true
 }
 // Phase 14a `ui_demo`: console + write-only FB capability (NO derive) + read-only INPUT (ZERO FS/NET/EXEC!)
@@ -1860,6 +1873,13 @@ h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
 return write_len
 }
 }
+// Phase 19 (9.777): Badged notifications, bound notification, and reply_recv with absolute deadline (ops 41..50; 39 and 40 are AgentAuditRead and AgentAdmin)
+if op>=41 and op<=50{
+let pm32=gs.offset(GS_PM_TMR_32BIT).read_volatile()!=0
+let rc=notify.dispatch_doorbell(gs.offset(GS_NOTIFY_TBL_PA).read_volatile(),cur_pid,ipc_pa,gs.offset(GS_HPET_BASE).read_volatile(),gs.offset(GS_PM_TMR_PORT).read_volatile(),pm32,gs.offset(GS_TICK_FALLBACK))
+h.offset(1).write_volatile(rc)
+return write_len
+}
 // Synchronous ops (1, 2, 3, 5, 6, 7, 8, 9, 10, or unknown op) — R4-F-016: allocate slice for call duration and always free
 let slice_base=gs.offset(GS_SLICE_BASE).read_volatile()
 let bm_sync=gs.offset(GS_SLICE_BITMAP).read_volatile()
@@ -2391,6 +2411,7 @@ gs.offset(GS_DISPLAY_PID).write_volatile(0)
 gs.offset(GS_DISPLAY_GEN).write_volatile(0)
 }
 release_pid_surfaces(gs,cur_pid,true)
+notify.cleanup_pid(gs.offset(GS_NOTIFY_TBL_PA).read_volatile(),cur_pid)
 cspace_clear_pid(gs,cur_pid)
 gs.offset(GS_CUR_PID).write_volatile(p_pid)
 gs.offset(GS_CUR_EXEC_ID).write_volatile(gs.offset(base.wrap_add(13)).read_volatile())
@@ -3051,6 +3072,9 @@ gs_block.offset(GS_DISPLAY_PID).write(0)
 gs_block.offset(GS_DISPLAY_GEN).write(0)
 gs_block.offset(GS_CLIP_PA).write(clip_pa)
 gs_block.offset(GS_AGENT_PA).write(agent_pa)
+let notify_tbl_pa=buddy.alloc(mut pm,1).unwrap()
+notify.init_table(notify_tbl_pa)
+gs_block.offset(GS_NOTIFY_TBL_PA).write(notify_tbl_pa)
 if ps2_present{
 let _=ui_live.init_ps2_mouse_safe()
 }

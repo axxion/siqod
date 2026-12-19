@@ -1,0 +1,566 @@
+// Phase 19 (R52 Kernel Stage 2, 9.777): Ring 0 notifications with badges, bound notification,
+// and `reply_recv` with absolute deadlines over the Phase 6 doorbell (ops 41..50).
+// Shares exact flat 8 KiB (1024 x U64) layout and ABI constants with `kernel_core.notify`.
+// All state-machine operations are `!noalloc !nopanic`; independent of `GS_SCHED_LIVE_ACTIVE`.
+use kernel_core.notify as kn
+use pkg.ui_live
+use pkg.acpi_live
+const MAX_WAIT_MS:U64=2000
+const MAX_PROCS_U:U64=16
+const MAX_NOTIF_U:U64=16
+const MAX_EP_U:U64=16
+const MAX_HANDLES_U:U64=64
+/// Total `!noalloc !nopanic` conversion for validated `u < 64`.
+fn u64_to_small_int(u:U64)->Int!noalloc!nopanic{
+var acc:Int=0
+if(u&1)!=0{
+acc=acc.wrap_add(1)
+}
+if(u&2)!=0{
+acc=acc.wrap_add(2)
+}
+if(u&4)!=0{
+acc=acc.wrap_add(4)
+}
+if(u&8)!=0{
+acc=acc.wrap_add(8)
+}
+if(u&16)!=0{
+acc=acc.wrap_add(16)
+}
+if(u&32)!=0{
+acc=acc.wrap_add(32)
+}
+acc
+}
+/// Total `!noalloc !nopanic` conversion for validated `0 <= n < 64`.
+fn small_int_to_u64(n:Int)->U64!noalloc!nopanic{
+var acc:U64=0
+if(n&1)!=0{
+acc=acc|1
+}
+if(n&2)!=0{
+acc=acc|2
+}
+if(n&4)!=0{
+acc=acc|4
+}
+if(n&8)!=0{
+acc=acc|8
+}
+if(n&16)!=0{
+acc=acc|16
+}
+if(n&32)!=0{
+acc=acc|32
+}
+acc
+}
+/// Zero-initialize the 8 KiB (2-page) notification/endpoint state table and seed generation/epoch to 1.
+pub fn init_table(tbl_pa:U64)!unsafe!noalloc!nopanic{
+if tbl_pa==0{
+return
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(tbl_pa)
+var i=0
+while i<kn.TBL_WORDS{
+p.offset(i).write_volatile(0)
+i=i.wrap_add(1)
+}
+p.offset(kn.HDR_NEXT_GEN).write_volatile(1)
+p.offset(kn.HDR_NEXT_EPOCH).write_volatile(1)
+}
+}
+fn mint_handle(p:Ptr[U64],owner_pid:U64,kind:U64,obj_id:U64,obj_epoch:U64,rights:U64,badge:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+var slot=1
+while slot<kn.MAX_HANDLES{
+let o=kn.h_off(slot)
+if p.offset(o.wrap_add(kn.H_ACTIVE)).read_volatile()==0{
+let gen=p.offset(kn.HDR_NEXT_GEN).read_volatile()
+p.offset(kn.HDR_NEXT_GEN).write_volatile(gen.wrap_add(1))
+p.offset(o.wrap_add(kn.H_ACTIVE)).write_volatile(1)
+p.offset(o.wrap_add(kn.H_GEN)).write_volatile(gen)
+p.offset(o.wrap_add(kn.H_OWNER_PID)).write_volatile(owner_pid)
+p.offset(o.wrap_add(kn.H_KIND)).write_volatile(kind)
+p.offset(o.wrap_add(kn.H_OBJ_ID)).write_volatile(obj_id)
+p.offset(o.wrap_add(kn.H_OBJ_EPOCH)).write_volatile(obj_epoch)
+p.offset(o.wrap_add(kn.H_RIGHTS)).write_volatile(rights)
+p.offset(o.wrap_add(kn.H_BADGE)).write_volatile(badge)
+return kn.encode_handle(small_int_to_u64(slot),gen)
+}
+slot=slot.wrap_add(1)
+}
+kn.IPC2_ERR_ENOSPC
+}
+}
+/// Validate a handle against owner PID, generation, kind, required rights, and live object epoch.
+/// Returns the validated handle slot (`1..63`) on success, or `IPC2_ERR_EACCES` / `IPC2_ERR_DEAD` on failure.
+fn resolve_handle(p:Ptr[U64],caller_pid:U64,h:U64,req_kind:U64,req_right:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+if caller_pid==0 or caller_pid>=MAX_PROCS_U{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_EACCES
+}
+let slot_u=h&0xFFFFFFFF
+let gen=h>>32
+if slot_u==0 or slot_u>=MAX_HANDLES_U or gen==0{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_EACCES
+}
+let slot=u64_to_small_int(slot_u)
+let o=kn.h_off(slot)
+if p.offset(o.wrap_add(kn.H_ACTIVE)).read_volatile()==0 or p.offset(o.wrap_add(kn.H_GEN)).read_volatile()!=gen or p.offset(o.wrap_add(kn.H_OWNER_PID)).read_volatile()!=caller_pid{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_EACCES
+}
+let kind=p.offset(o.wrap_add(kn.H_KIND)).read_volatile()
+if req_kind!=kn.HK_NONE and kind!=req_kind{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_EACCES
+}
+let rights=p.offset(o.wrap_add(kn.H_RIGHTS)).read_volatile()
+if(rights&req_right)!=req_right{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_EACCES
+}
+let obj_id=p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()
+let h_ep=p.offset(o.wrap_add(kn.H_OBJ_EPOCH)).read_volatile()
+if kind==kn.HK_NOTIF{
+if obj_id==0 or obj_id>=MAX_NOTIF_U{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_EACCES
+}
+let no=kn.ntf_off(u64_to_small_int(obj_id))
+if p.offset(no.wrap_add(kn.NTF_STATE)).read_volatile()==kn.NS_FREE or p.offset(no.wrap_add(kn.NTF_EPOCH)).read_volatile()!=h_ep{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_DEAD
+}
+}else if kind==kn.HK_EP{
+if obj_id==0 or obj_id>=MAX_EP_U{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_EACCES
+}
+let eo=kn.ep_off(u64_to_small_int(obj_id))
+if p.offset(eo.wrap_add(kn.EP_STATE)).read_volatile()==kn.EP_FREE or p.offset(eo.wrap_add(kn.EP_EPOCH)).read_volatile()!=h_ep{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_DEAD
+}
+}else{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_EACCES
+}
+slot_u
+}
+}
+fn ntf_create(p:Ptr[U64],caller_pid:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+if caller_pid==0 or caller_pid>=MAX_PROCS_U{
+return kn.IPC2_ERR_EACCES
+}
+var id=1
+while id<kn.MAX_NOTIF{
+let no=kn.ntf_off(id)
+if p.offset(no.wrap_add(kn.NTF_STATE)).read_volatile()==kn.NS_FREE{
+let ep=p.offset(kn.HDR_NEXT_EPOCH).read_volatile()
+p.offset(kn.HDR_NEXT_EPOCH).write_volatile(ep.wrap_add(1))
+p.offset(no.wrap_add(kn.NTF_STATE)).write_volatile(kn.NS_IDLE)
+p.offset(no.wrap_add(kn.NTF_WORD)).write_volatile(0)
+p.offset(no.wrap_add(kn.NTF_EPOCH)).write_volatile(ep)
+p.offset(no.wrap_add(kn.NTF_BOUND_PID)).write_volatile(0)
+p.offset(no.wrap_add(kn.NTF_OWNER_PID)).write_volatile(caller_pid)
+let h=mint_handle(p,caller_pid,kn.HK_NOTIF,small_int_to_u64(id),ep,kn.R_NTF_ALL,0)
+if kn.is_err(h){
+p.offset(no.wrap_add(kn.NTF_STATE)).write_volatile(kn.NS_FREE)
+}
+return h
+}
+id=id.wrap_add(1)
+}
+kn.IPC2_ERR_ENOSPC
+}
+}
+fn cap_derive(p:Ptr[U64],caller_pid:U64,h:U64,new_rights:U64,new_badge:U64,raw_target_pid:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+let slot_u=resolve_handle(p,caller_pid,h,kn.HK_NONE,0)
+if kn.is_err(slot_u){
+return slot_u
+}
+let o=kn.h_off(u64_to_small_int(slot_u))
+let cur_rights=p.offset(o.wrap_add(kn.H_RIGHTS)).read_volatile()
+let cur_badge=p.offset(o.wrap_add(kn.H_BADGE)).read_volatile()
+let kind=p.offset(o.wrap_add(kn.H_KIND)).read_volatile()
+let obj_id=p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()
+let obj_ep=p.offset(o.wrap_add(kn.H_OBJ_EPOCH)).read_volatile()
+if new_rights==0 or(new_rights&~cur_rights)!=0{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_EACCES
+}
+if cur_badge!=0 and new_badge!=cur_badge{
+p.offset(kn.HDR_DENIED_COUNT).write_volatile(p.offset(kn.HDR_DENIED_COUNT).read_volatile().wrap_add(1))
+return kn.IPC2_ERR_EACCES
+}
+let tgt=if raw_target_pid==0{caller_pid}else if raw_target_pid==kn.TARGET_NEXT_CHILD{caller_pid.wrap_add(1)}else{raw_target_pid}
+if tgt==0 or tgt>=MAX_PROCS_U{
+return kn.IPC2_ERR_EINVAL
+}
+let eff_badge=if kind==kn.HK_NOTIF{if cur_badge!=0{cur_badge}else{new_badge}}else{0}
+mint_handle(p,tgt,kind,obj_id,obj_ep,new_rights,eff_badge)
+}
+}
+fn ntf_signal(p:Ptr[U64],caller_pid:U64,h:U64,arg_badge:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+let slot_u=resolve_handle(p,caller_pid,h,kn.HK_NOTIF,kn.R_SIGNAL)
+if kn.is_err(slot_u){
+return slot_u
+}
+let o=kn.h_off(u64_to_small_int(slot_u))
+let obj_id=p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()
+let h_badge=p.offset(o.wrap_add(kn.H_BADGE)).read_volatile()
+let eff_badge=if h_badge!=0{h_badge}else{arg_badge}
+if eff_badge==0{
+return kn.IPC2_ERR_EINVAL
+}
+let no=kn.ntf_off(u64_to_small_int(obj_id))
+let cur_w=p.offset(no.wrap_add(kn.NTF_WORD)).read_volatile()
+p.offset(no.wrap_add(kn.NTF_WORD)).write_volatile(cur_w|eff_badge)
+p.offset(no.wrap_add(kn.NTF_STATE)).write_volatile(kn.NS_ACTIVE)
+p.offset(kn.HDR_SIGNAL_COUNT).write_volatile(p.offset(kn.HDR_SIGNAL_COUNT).read_volatile().wrap_add(1))
+kn.IPC2_OK
+}
+}
+fn ntf_wait_once(p:Ptr[U64],caller_pid:U64,h:U64,dst:Ptr[U64])->U64!unsafe!noalloc!nopanic{
+unsafe{
+let slot_u=resolve_handle(p,caller_pid,h,kn.HK_NOTIF,kn.R_WAIT)
+if kn.is_err(slot_u){
+return slot_u
+}
+let o=kn.h_off(u64_to_small_int(slot_u))
+let obj_id=p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()
+let no=kn.ntf_off(u64_to_small_int(obj_id))
+if p.offset(no.wrap_add(kn.NTF_STATE)).read_volatile()==kn.NS_ACTIVE{
+let word=p.offset(no.wrap_add(kn.NTF_WORD)).read_volatile()
+if word!=0{
+p.offset(no.wrap_add(kn.NTF_WORD)).write_volatile(0)
+p.offset(no.wrap_add(kn.NTF_STATE)).write_volatile(kn.NS_IDLE)
+p.offset(kn.HDR_DELIVER_COUNT).write_volatile(p.offset(kn.HDR_DELIVER_COUNT).read_volatile().wrap_add(1))
+dst.offset(0).write_volatile(word)
+return kn.WAKE_NTF
+}
+}
+kn.IPC2_ERR_EAGAIN
+}
+}
+fn ntf_bind(p:Ptr[U64],caller_pid:U64,h:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+if caller_pid==0 or caller_pid>=MAX_PROCS_U{
+return kn.IPC2_ERR_EACCES
+}
+let p_idx=kn.PROC_BNTF_BASE.wrap_add(u64_to_small_int(caller_pid))
+if h==0{
+let old=p.offset(p_idx).read_volatile()
+if old>0 and old<MAX_NOTIF_U{
+let no=kn.ntf_off(u64_to_small_int(old))
+if p.offset(no.wrap_add(kn.NTF_BOUND_PID)).read_volatile()==caller_pid{
+p.offset(no.wrap_add(kn.NTF_BOUND_PID)).write_volatile(0)
+}
+}
+p.offset(p_idx).write_volatile(0)
+return kn.IPC2_OK
+}
+let slot_u=resolve_handle(p,caller_pid,h,kn.HK_NOTIF,kn.R_BIND)
+if kn.is_err(slot_u){
+return slot_u
+}
+let o=kn.h_off(u64_to_small_int(slot_u))
+let obj_id=p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()
+let no=kn.ntf_off(u64_to_small_int(obj_id))
+if p.offset(p_idx).read_volatile()!=0 or p.offset(no.wrap_add(kn.NTF_BOUND_PID)).read_volatile()!=0{
+return kn.IPC2_ERR_EBUSY
+}
+p.offset(p_idx).write_volatile(obj_id)
+p.offset(no.wrap_add(kn.NTF_BOUND_PID)).write_volatile(caller_pid)
+kn.IPC2_OK
+}
+}
+fn ep_create(p:Ptr[U64],caller_pid:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+if caller_pid==0 or caller_pid>=MAX_PROCS_U{
+return kn.IPC2_ERR_EACCES
+}
+var id=1
+while id<kn.MAX_EP{
+let eo=kn.ep_off(id)
+if p.offset(eo.wrap_add(kn.EP_STATE)).read_volatile()==kn.EP_FREE{
+let ep=p.offset(kn.HDR_NEXT_EPOCH).read_volatile()
+p.offset(kn.HDR_NEXT_EPOCH).write_volatile(ep.wrap_add(1))
+p.offset(eo.wrap_add(kn.EP_STATE)).write_volatile(kn.EP_ACTIVE)
+p.offset(eo.wrap_add(kn.EP_EPOCH)).write_volatile(ep)
+p.offset(eo.wrap_add(kn.EP_OWNER_PID)).write_volatile(caller_pid)
+p.offset(eo.wrap_add(kn.EP_HAS_MSG)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_SENDER_PID)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_MSG0)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_MSG1)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_MSG2)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_MSG3)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_HAS_REPLY)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_REPLY0)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_REPLY1)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_REPLY2)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_REPLY3)).write_volatile(0)
+let h=mint_handle(p,caller_pid,kn.HK_EP,small_int_to_u64(id),ep,kn.R_EP_ALL,0)
+if kn.is_err(h){
+p.offset(eo.wrap_add(kn.EP_STATE)).write_volatile(kn.EP_FREE)
+}
+return h
+}
+id=id.wrap_add(1)
+}
+kn.IPC2_ERR_ENOSPC
+}
+}
+fn ep_send(p:Ptr[U64],caller_pid:U64,h:U64,dp:Ptr[U64])->U64!unsafe!noalloc!nopanic{
+unsafe{
+let slot_u=resolve_handle(p,caller_pid,h,kn.HK_EP,kn.R_SEND)
+if kn.is_err(slot_u){
+return slot_u
+}
+let o=kn.h_off(u64_to_small_int(slot_u))
+let obj_id=p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()
+let eo=kn.ep_off(u64_to_small_int(obj_id))
+if p.offset(eo.wrap_add(kn.EP_HAS_MSG)).read_volatile()!=0{
+return kn.IPC2_ERR_EAGAIN
+}
+p.offset(eo.wrap_add(kn.EP_HAS_MSG)).write_volatile(1)
+p.offset(eo.wrap_add(kn.EP_SENDER_PID)).write_volatile(caller_pid)
+p.offset(eo.wrap_add(kn.EP_MSG0)).write_volatile(dp.offset(0).read_volatile())
+p.offset(eo.wrap_add(kn.EP_MSG1)).write_volatile(dp.offset(1).read_volatile())
+p.offset(eo.wrap_add(kn.EP_MSG2)).write_volatile(dp.offset(2).read_volatile())
+p.offset(eo.wrap_add(kn.EP_MSG3)).write_volatile(dp.offset(3).read_volatile())
+p.offset(eo.wrap_add(kn.EP_HAS_REPLY)).write_volatile(0)
+kn.IPC2_OK
+}
+}
+fn ep_reply_recv_once(p:Ptr[U64],caller_pid:U64,h:U64,apply_reply:Bool,dp:Ptr[U64])->U64!unsafe!noalloc!nopanic{
+unsafe{
+let slot_u=resolve_handle(p,caller_pid,h,kn.HK_EP,kn.R_RECV)
+if kn.is_err(slot_u){
+return slot_u
+}
+let o=kn.h_off(u64_to_small_int(slot_u))
+let obj_id=p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()
+let eo=kn.ep_off(u64_to_small_int(obj_id))
+if apply_reply and dp.offset(0).read_volatile()!=0{
+p.offset(eo.wrap_add(kn.EP_HAS_REPLY)).write_volatile(1)
+p.offset(eo.wrap_add(kn.EP_REPLY0)).write_volatile(dp.offset(1).read_volatile())
+p.offset(eo.wrap_add(kn.EP_REPLY1)).write_volatile(dp.offset(2).read_volatile())
+p.offset(eo.wrap_add(kn.EP_REPLY2)).write_volatile(dp.offset(3).read_volatile())
+p.offset(eo.wrap_add(kn.EP_REPLY3)).write_volatile(dp.offset(4).read_volatile())
+}
+// 1. Check caller's bound notification first (exact R52 `do_recv` order)
+let bntf=p.offset(kn.PROC_BNTF_BASE.wrap_add(u64_to_small_int(caller_pid))).read_volatile()
+if bntf>0 and bntf<MAX_NOTIF_U{
+let no=kn.ntf_off(u64_to_small_int(bntf))
+if p.offset(no.wrap_add(kn.NTF_STATE)).read_volatile()==kn.NS_ACTIVE{
+let word=p.offset(no.wrap_add(kn.NTF_WORD)).read_volatile()
+if word!=0{
+p.offset(no.wrap_add(kn.NTF_WORD)).write_volatile(0)
+p.offset(no.wrap_add(kn.NTF_STATE)).write_volatile(kn.NS_IDLE)
+p.offset(kn.HDR_DELIVER_COUNT).write_volatile(p.offset(kn.HDR_DELIVER_COUNT).read_volatile().wrap_add(1))
+dp.offset(0).write_volatile(word)
+dp.offset(1).write_volatile(0)
+dp.offset(2).write_volatile(0)
+dp.offset(3).write_volatile(0)
+return kn.WAKE_NTF
+}
+}
+}
+// 2. Check endpoint message
+if p.offset(eo.wrap_add(kn.EP_HAS_MSG)).read_volatile()!=0{
+let m0=p.offset(eo.wrap_add(kn.EP_MSG0)).read_volatile()
+let m1=p.offset(eo.wrap_add(kn.EP_MSG1)).read_volatile()
+let m2=p.offset(eo.wrap_add(kn.EP_MSG2)).read_volatile()
+let m3=p.offset(eo.wrap_add(kn.EP_MSG3)).read_volatile()
+p.offset(eo.wrap_add(kn.EP_HAS_MSG)).write_volatile(0)
+p.offset(kn.HDR_DELIVER_COUNT).write_volatile(p.offset(kn.HDR_DELIVER_COUNT).read_volatile().wrap_add(1))
+dp.offset(0).write_volatile(m0)
+dp.offset(1).write_volatile(m1)
+dp.offset(2).write_volatile(m2)
+dp.offset(3).write_volatile(m3)
+return kn.WAKE_MSG
+}
+kn.IPC2_ERR_EAGAIN
+}
+}
+fn ep_take_reply(p:Ptr[U64],caller_pid:U64,h:U64,dp:Ptr[U64])->U64!unsafe!noalloc!nopanic{
+unsafe{
+let slot_u=resolve_handle(p,caller_pid,h,kn.HK_EP,kn.R_SEND)
+if kn.is_err(slot_u){
+return slot_u
+}
+let o=kn.h_off(u64_to_small_int(slot_u))
+let obj_id=p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()
+let eo=kn.ep_off(u64_to_small_int(obj_id))
+if p.offset(eo.wrap_add(kn.EP_HAS_REPLY)).read_volatile()==0{
+return kn.IPC2_ERR_EAGAIN
+}
+dp.offset(0).write_volatile(p.offset(eo.wrap_add(kn.EP_REPLY0)).read_volatile())
+dp.offset(1).write_volatile(p.offset(eo.wrap_add(kn.EP_REPLY1)).read_volatile())
+dp.offset(2).write_volatile(p.offset(eo.wrap_add(kn.EP_REPLY2)).read_volatile())
+dp.offset(3).write_volatile(p.offset(eo.wrap_add(kn.EP_REPLY3)).read_volatile())
+p.offset(eo.wrap_add(kn.EP_HAS_REPLY)).write_volatile(0)
+kn.WAKE_REPLY
+}
+}
+fn cap_revoke(p:Ptr[U64],caller_pid:U64,h:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+let slot_u=resolve_handle(p,caller_pid,h,kn.HK_NONE,kn.R_REVOKE)
+if kn.is_err(slot_u){
+return slot_u
+}
+let o=kn.h_off(u64_to_small_int(slot_u))
+let kind=p.offset(o.wrap_add(kn.H_KIND)).read_volatile()
+let obj_id=p.offset(o.wrap_add(kn.H_OBJ_ID)).read_volatile()
+let new_ep=p.offset(kn.HDR_NEXT_EPOCH).read_volatile()
+p.offset(kn.HDR_NEXT_EPOCH).write_volatile(new_ep.wrap_add(1))
+if kind==kn.HK_NOTIF{
+let no=kn.ntf_off(u64_to_small_int(obj_id))
+let bpid=p.offset(no.wrap_add(kn.NTF_BOUND_PID)).read_volatile()
+if bpid>0 and bpid<MAX_PROCS_U{
+let pidx=kn.PROC_BNTF_BASE.wrap_add(u64_to_small_int(bpid))
+if p.offset(pidx).read_volatile()==obj_id{
+p.offset(pidx).write_volatile(0)
+}
+}
+p.offset(no.wrap_add(kn.NTF_STATE)).write_volatile(kn.NS_FREE)
+p.offset(no.wrap_add(kn.NTF_WORD)).write_volatile(0)
+p.offset(no.wrap_add(kn.NTF_BOUND_PID)).write_volatile(0)
+p.offset(no.wrap_add(kn.NTF_EPOCH)).write_volatile(new_ep)
+}else if kind==kn.HK_EP{
+let eo=kn.ep_off(u64_to_small_int(obj_id))
+p.offset(eo.wrap_add(kn.EP_STATE)).write_volatile(kn.EP_FREE)
+p.offset(eo.wrap_add(kn.EP_HAS_MSG)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_HAS_REPLY)).write_volatile(0)
+p.offset(eo.wrap_add(kn.EP_EPOCH)).write_volatile(new_ep)
+}
+p.offset(o.wrap_add(kn.H_ACTIVE)).write_volatile(0)
+kn.IPC2_OK
+}
+}
+/// Clean up all handles owned by `pid` and unbind its bound notification on process exit/fault.
+pub fn cleanup_pid(tbl_pa:U64,pid:U64)!unsafe!noalloc!nopanic{
+if tbl_pa==0 or pid==0 or pid>=MAX_PROCS_U{
+return
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(tbl_pa)
+let p_idx=kn.PROC_BNTF_BASE.wrap_add(u64_to_small_int(pid))
+let bntf=p.offset(p_idx).read_volatile()
+if bntf>0 and bntf<MAX_NOTIF_U{
+let no=kn.ntf_off(u64_to_small_int(bntf))
+if p.offset(no.wrap_add(kn.NTF_BOUND_PID)).read_volatile()==pid{
+p.offset(no.wrap_add(kn.NTF_BOUND_PID)).write_volatile(0)
+}
+}
+p.offset(p_idx).write_volatile(0)
+var slot=1
+while slot<kn.MAX_HANDLES{
+let o=kn.h_off(slot)
+if p.offset(o.wrap_add(kn.H_ACTIVE)).read_volatile()!=0 and p.offset(o.wrap_add(kn.H_OWNER_PID)).read_volatile()==pid{
+p.offset(o.wrap_add(kn.H_ACTIVE)).write_volatile(0)
+}
+slot=slot.wrap_add(1)
+}
+}
+}
+/// Wait until absolute `deadline_ms` using HPET/PM timer (bounded to `MAX_WAIT_MS` so Ring 0 never hangs).
+fn wait_until_deadline(p:Ptr[U64],deadline_ms:U64,hpet_base:U64,pm_port:U64,pm_32:Bool,fallback_slot:Ptr[U64])->U64!ring0!unsafe{
+if deadline_ms==kn.NO_DEADLINE{
+return kn.IPC2_ERR_EAGAIN
+}
+let now0=ui_live.read_clock_tick_ms(hpet_base,pm_port,fallback_slot)
+if now0>=deadline_ms{
+unsafe{
+p.offset(kn.HDR_TIMEOUT_COUNT).write_volatile(p.offset(kn.HDR_TIMEOUT_COUNT).read_volatile().wrap_add(1))
+}
+return kn.IPC2_ERR_TIMEDOUT
+}
+let rem0=deadline_ms.wrap_sub(now0)
+if rem0>MAX_WAIT_MS{
+return kn.IPC2_ERR_EINVAL
+}
+var guard=0
+while guard<500{
+let cur=ui_live.read_clock_tick_ms(hpet_base,pm_port,fallback_slot)
+if cur>=deadline_ms{
+unsafe{
+p.offset(kn.HDR_TIMEOUT_COUNT).write_volatile(p.offset(kn.HDR_TIMEOUT_COUNT).read_volatile().wrap_add(1))
+}
+return kn.IPC2_ERR_TIMEDOUT
+}
+let rem=deadline_ms.wrap_sub(cur)
+let step=if rem>5{5}else{rem}
+acpi_live.delay_us(hpet_base,pm_port.to[U16](),pm_32,step.wrap_mul(1000))
+guard=guard.wrap_add(1)
+}
+unsafe{
+p.offset(kn.HDR_TIMEOUT_COUNT).write_volatile(p.offset(kn.HDR_TIMEOUT_COUNT).read_volatile().wrap_add(1))
+}
+kn.IPC2_ERR_TIMEDOUT
+}
+/// Dispatch Phase 19 doorbell ops (41..50) on `ipc_pa`. Returns the result code written to `IPC+8`.
+pub fn dispatch_doorbell(tbl_pa:U64,cur_pid:U64,ipc_pa:U64,hpet_base:U64,pm_port:U64,pm_32:Bool,fallback_slot:Ptr[U64])->U64!ring0!unsafe{
+if tbl_pa==0 or ipc_pa==0{
+return kn.IPC2_ERR_EINVAL
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(tbl_pa)
+let h:Ptr[U64]=Ptr.from_addr(ipc_pa)
+let dp:Ptr[U64]=Ptr.from_addr(ipc_pa.wrap_add(64))
+let op=h.offset(0).read_volatile()
+let l0=h.offset(2).read_volatile()
+let l1=h.offset(3).read_volatile()
+if op==kn.OP_NTF_CREATE{
+return ntf_create(p,cur_pid)
+}
+if op==kn.OP_NTF_SIGNAL{
+return ntf_signal(p,cur_pid,l0,l1)
+}
+if op==kn.OP_NTF_WAIT{
+let rc=ntf_wait_once(p,cur_pid,l0,dp)
+if rc!=kn.IPC2_ERR_EAGAIN{
+return rc
+}
+return wait_until_deadline(p,l1,hpet_base,pm_port,pm_32,fallback_slot)
+}
+if op==kn.OP_NTF_BIND{
+return ntf_bind(p,cur_pid,l0)
+}
+if op==kn.OP_NTF_DERIVE{
+let new_badge=dp.offset(0).read_volatile()
+let target_pid=dp.offset(1).read_volatile()
+return cap_derive(p,cur_pid,l0,l1,new_badge,target_pid)
+}
+if op==kn.OP_NTF_REVOKE{
+return cap_revoke(p,cur_pid,l0)
+}
+if op==kn.OP_EP_CREATE{
+return ep_create(p,cur_pid)
+}
+if op==kn.OP_EP_SEND{
+return ep_send(p,cur_pid,l0,dp)
+}
+if op==kn.OP_EP_REPLY_RECV{
+let rc=ep_reply_recv_once(p,cur_pid,l0,true,dp)
+if rc!=kn.IPC2_ERR_EAGAIN{
+return rc
+}
+return wait_until_deadline(p,l1,hpet_base,pm_port,pm_32,fallback_slot)
+}
+if op==kn.OP_EP_TAKE_REPLY{
+return ep_take_reply(p,cur_pid,l0,dp)
+}
+kn.IPC2_ERR_EINVAL
+}
+}

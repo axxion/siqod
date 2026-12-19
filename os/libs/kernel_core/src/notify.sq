@@ -1,0 +1,628 @@
+// Phase 19 (R52 Kernel Stage 2, 9.777): Pure host model and shared ABI/layout for
+// badged notifications, bound notifications, and `reply_recv` with absolute deadlines.
+// Flat fixed-size table layout (1024 U64 words = 8 KiB = 2 pages) shared verbatim with Ring 0 `notify.sq`.
+pub const TBL_WORDS:Int=1024
+pub const MAX_NOTIF:Int=16
+pub const MAX_EP:Int=16
+pub const MAX_PROCS:Int=16
+pub const MAX_HANDLES:Int=64
+// Header offsets [0..15]
+pub const HDR_NEXT_GEN:Int=0
+pub const HDR_NEXT_EPOCH:Int=1
+pub const HDR_SIGNAL_COUNT:Int=2
+pub const HDR_DELIVER_COUNT:Int=3
+pub const HDR_TIMEOUT_COUNT:Int=4
+pub const HDR_DENIED_COUNT:Int=5
+// Notification table [16..111]: 16 slots x 6 words
+pub const NTF_BASE:Int=16
+pub const NTF_STRIDE:Int=6
+pub const NTF_STATE:Int=0
+pub const NTF_WORD:Int=1
+pub const NTF_EPOCH:Int=2
+pub const NTF_BOUND_PID:Int=3
+pub const NTF_OWNER_PID:Int=4
+pub const NS_FREE:U64=0
+pub const NS_IDLE:U64=1
+pub const NS_ACTIVE:U64=2
+// Endpoint table [112..335]: 16 slots x 14 words
+pub const EP_BASE:Int=112
+pub const EP_STRIDE:Int=14
+pub const EP_STATE:Int=0
+pub const EP_EPOCH:Int=1
+pub const EP_OWNER_PID:Int=2
+pub const EP_HAS_MSG:Int=3
+pub const EP_SENDER_PID:Int=4
+pub const EP_MSG0:Int=5
+pub const EP_MSG1:Int=6
+pub const EP_MSG2:Int=7
+pub const EP_MSG3:Int=8
+pub const EP_HAS_REPLY:Int=9
+pub const EP_REPLY0:Int=10
+pub const EP_REPLY1:Int=11
+pub const EP_REPLY2:Int=12
+pub const EP_REPLY3:Int=13
+pub const EP_FREE:U64=0
+pub const EP_ACTIVE:U64=1
+// Per-process bound notification table [336..351]: 16 words
+pub const PROC_BNTF_BASE:Int=336
+// Handle table [352..863]: 64 slots x 8 words
+pub const H_BASE:Int=352
+pub const H_STRIDE:Int=8
+pub const H_ACTIVE:Int=0
+pub const H_GEN:Int=1
+pub const H_OWNER_PID:Int=2
+pub const H_KIND:Int=3
+pub const H_OBJ_ID:Int=4
+pub const H_OBJ_EPOCH:Int=5
+pub const H_RIGHTS:Int=6
+pub const H_BADGE:Int=7
+pub const HK_NONE:U64=0
+pub const HK_NOTIF:U64=1
+pub const HK_EP:U64=2
+// Rights bitmask
+pub const R_SIGNAL:U64=1
+pub const R_WAIT:U64=2
+pub const R_BIND:U64=4
+pub const R_SEND:U64=1
+pub const R_RECV:U64=2
+pub const R_REVOKE:U64=8
+pub const R_NTF_ALL:U64=15
+pub const R_EP_ALL:U64=11
+// Doorbell opcodes (41..50; 39 and 40 are AgentGate AgentAuditRead and AgentAdmin)
+pub const OP_NTF_CREATE:U64=41
+pub const OP_NTF_SIGNAL:U64=42
+pub const OP_NTF_WAIT:U64=43
+pub const OP_NTF_BIND:U64=44
+pub const OP_NTF_DERIVE:U64=45
+pub const OP_NTF_REVOKE:U64=46
+pub const OP_EP_CREATE:U64=47
+pub const OP_EP_SEND:U64=48
+pub const OP_EP_REPLY_RECV:U64=49
+pub const OP_EP_TAKE_REPLY:U64=50
+// Wakeup tags and error codes
+pub const IPC2_OK:U64=0
+pub const WAKE_MSG:U64=1
+pub const WAKE_NTF:U64=2
+pub const WAKE_REPLY:U64=3
+pub const IPC2_ERR_BASE:U64=0xFFFFFFFFFFFFFF00
+pub const IPC2_ERR_EAGAIN:U64=0xFFFFFFFFFFFFFFF5
+pub const IPC2_ERR_EACCES:U64=0xFFFFFFFFFFFFFFF3
+pub const IPC2_ERR_EBUSY:U64=0xFFFFFFFFFFFFFFF0
+pub const IPC2_ERR_EINVAL:U64=0xFFFFFFFFFFFFFFEA
+pub const IPC2_ERR_ENOSPC:U64=0xFFFFFFFFFFFFFFE4
+pub const IPC2_ERR_TIMEDOUT:U64=0xFFFFFFFFFFFFFF92
+pub const IPC2_ERR_DEAD:U64=0xFFFFFFFFFFFFFF91
+pub const NO_DEADLINE:U64=0xFFFFFFFFFFFFFFFF
+pub const TARGET_NEXT_CHILD:U64=0xFFFFFFFF
+/// Returns true if `rc` is a negative IPC2 error code.
+pub fn is_err(rc:U64)->Bool!noalloc!nopanic{
+rc>=IPC2_ERR_BASE
+}
+/// Encode `(slot, gen)` into a 64-bit capability handle (`gen << 32 | slot`).
+pub fn encode_handle(slot:U64,gen:U64)->U64!noalloc!nopanic{
+(gen<<32)|(slot&0xFFFFFFFF)
+}
+/// Decode a 64-bit capability handle into `(slot, gen)`.
+pub fn decode_handle(h:U64)->(U64,U64)!noalloc!nopanic{
+(h&0xFFFFFFFF,h>>32)
+}
+pub fn ntf_off(id:Int)->Int!noalloc!nopanic{
+NTF_BASE.wrap_add(id.wrap_mul(NTF_STRIDE))
+}
+pub fn ep_off(id:Int)->Int!noalloc!nopanic{
+EP_BASE.wrap_add(id.wrap_mul(EP_STRIDE))
+}
+pub fn h_off(slot:Int)->Int!noalloc!nopanic{
+H_BASE.wrap_add(slot.wrap_mul(H_STRIDE))
+}
+/// Pure host model wrapping the exact 1024-word table layout used by Ring 0.
+pub struct NotifyModel{
+pub w:List[U64]
+}
+@derive(Eq,Show)
+pub struct RecvResult{
+pub status:U64
+pub d0:U64
+pub d1:U64
+pub d2:U64
+pub d3:U64
+}
+pub fn new_model()->NotifyModel{
+var ws:List[U64]=[]
+var i=0
+while i<TBL_WORDS{
+ws.push(0)
+i+=1
+}
+ws[HDR_NEXT_GEN]=1
+ws[HDR_NEXT_EPOCH]=1
+NotifyModel{w:ws}
+}
+fn mint_handle(mut m:NotifyModel,owner_pid:U64,kind:U64,obj_id:U64,obj_epoch:U64,rights:U64,badge:U64)->U64{
+var slot=1
+while slot<MAX_HANDLES{
+let o=h_off(slot)
+if m.w[o+H_ACTIVE]==0{
+let gen=m.w[HDR_NEXT_GEN]
+m.w[HDR_NEXT_GEN]=gen.wrap_add(1)
+m.w[o+H_ACTIVE]=1
+m.w[o+H_GEN]=gen
+m.w[o+H_OWNER_PID]=owner_pid
+m.w[o+H_KIND]=kind
+m.w[o+H_OBJ_ID]=obj_id
+m.w[o+H_OBJ_EPOCH]=obj_epoch
+m.w[o+H_RIGHTS]=rights
+m.w[o+H_BADGE]=badge
+return encode_handle(slot.to[U64](),gen)
+}
+slot+=1
+}
+IPC2_ERR_ENOSPC
+}
+/// Resolve a handle for `caller_pid`, checking active flag, generation, owner, kind, rights, and live object epoch.
+/// Returns `(IPC2_OK, obj_id, badge, h_slot)` on success, or `(ERR_*, 0, 0, 0)` on failure.
+fn resolve_handle(mut m:NotifyModel,caller_pid:U64,h:U64,req_kind:U64,req_right:U64)->(U64,U64,U64,Int){
+if caller_pid==0 or caller_pid>=MAX_PROCS.to[U64](){
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return(IPC2_ERR_EACCES,0,0,0)
+}
+let dec=decode_handle(h)
+let slot=dec.0.to[Int]()
+let gen=dec.1
+if slot<=0 or slot>=MAX_HANDLES or gen==0{
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return(IPC2_ERR_EACCES,0,0,0)
+}
+let o=h_off(slot)
+if m.w[o+H_ACTIVE]==0 or m.w[o+H_GEN]!=gen or m.w[o+H_OWNER_PID]!=caller_pid{
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return(IPC2_ERR_EACCES,0,0,0)
+}
+let kind=m.w[o+H_KIND]
+if req_kind!=HK_NONE and kind!=req_kind{
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return(IPC2_ERR_EACCES,0,0,0)
+}
+let rights=m.w[o+H_RIGHTS]
+if(rights&req_right)!=req_right{
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return(IPC2_ERR_EACCES,0,0,0)
+}
+let obj_id=m.w[o+H_OBJ_ID]
+let h_ep=m.w[o+H_OBJ_EPOCH]
+if kind==HK_NOTIF{
+if obj_id==0 or obj_id>=MAX_NOTIF.to[U64](){
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return(IPC2_ERR_EACCES,0,0,0)
+}
+let no=ntf_off(obj_id.to[Int]())
+if m.w[no+NTF_STATE]==NS_FREE or m.w[no+NTF_EPOCH]!=h_ep{
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return(IPC2_ERR_DEAD,0,0,0)
+}
+}else if kind==HK_EP{
+if obj_id==0 or obj_id>=MAX_EP.to[U64](){
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return(IPC2_ERR_EACCES,0,0,0)
+}
+let eo=ep_off(obj_id.to[Int]())
+if m.w[eo+EP_STATE]==EP_FREE or m.w[eo+EP_EPOCH]!=h_ep{
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return(IPC2_ERR_DEAD,0,0,0)
+}
+}else{
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return(IPC2_ERR_EACCES,0,0,0)
+}
+(IPC2_OK,obj_id,m.w[o+H_BADGE],slot)
+}
+/// Create a new notification object owned by `caller_pid` and return its root handle.
+pub fn ntf_create(mut m:NotifyModel,caller_pid:U64)->U64{
+if caller_pid==0 or caller_pid>=MAX_PROCS.to[U64](){
+return IPC2_ERR_EACCES
+}
+var id=1
+while id<MAX_NOTIF{
+let no=ntf_off(id)
+if m.w[no+NTF_STATE]==NS_FREE{
+let ep=m.w[HDR_NEXT_EPOCH]
+m.w[HDR_NEXT_EPOCH]=ep.wrap_add(1)
+m.w[no+NTF_STATE]=NS_IDLE
+m.w[no+NTF_WORD]=0
+m.w[no+NTF_EPOCH]=ep
+m.w[no+NTF_BOUND_PID]=0
+m.w[no+NTF_OWNER_PID]=caller_pid
+let h=mint_handle(mut m,caller_pid,HK_NOTIF,id.to[U64](),ep,R_NTF_ALL,0)
+if is_err(h){
+m.w[no+NTF_STATE]=NS_FREE
+}
+return h
+}
+id+=1
+}
+IPC2_ERR_ENOSPC
+}
+/// Derive an attenuated (and optionally badged) handle for a notification or endpoint.
+/// If the source handle already carries a non-zero badge, the derived handle MUST keep that exact badge (no badge forgery).
+pub fn cap_derive(mut m:NotifyModel,caller_pid:U64,h:U64,new_rights:U64,new_badge:U64,raw_target_pid:U64)->U64{
+let r=resolve_handle(mut m,caller_pid,h,HK_NONE,0)
+if is_err(r.0){
+return r.0
+}
+let slot=r.3
+let o=h_off(slot)
+let cur_rights=m.w[o+H_RIGHTS]
+let cur_badge=m.w[o+H_BADGE]
+let kind=m.w[o+H_KIND]
+let obj_id=m.w[o+H_OBJ_ID]
+let obj_ep=m.w[o+H_OBJ_EPOCH]
+if new_rights==0 or(new_rights&~cur_rights)!=0{
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return IPC2_ERR_EACCES
+}
+if cur_badge!=0 and new_badge!=cur_badge{
+m.w[HDR_DENIED_COUNT]=m.w[HDR_DENIED_COUNT].wrap_add(1)
+return IPC2_ERR_EACCES
+}
+let tgt=if raw_target_pid==0{caller_pid}else if raw_target_pid==TARGET_NEXT_CHILD{caller_pid.wrap_add(1)}else{raw_target_pid}
+if tgt==0 or tgt>=MAX_PROCS.to[U64](){
+return IPC2_ERR_EINVAL
+}
+let eff_badge=if kind==HK_NOTIF{if cur_badge!=0{cur_badge}else{new_badge}}else{0}
+mint_handle(mut m,tgt,kind,obj_id,obj_ep,new_rights,eff_badge)
+}
+/// Signal a notification: never blocks, never allocates; ORs the effective badge into `NTF_WORD`.
+/// If the handle is badged (`h.badge != 0`), its minted badge is forced (caller cannot forge another badge).
+pub fn ntf_signal(mut m:NotifyModel,caller_pid:U64,h:U64,arg_badge:U64)->U64{
+let r=resolve_handle(mut m,caller_pid,h,HK_NOTIF,R_SIGNAL)
+if is_err(r.0){
+return r.0
+}
+let eff_badge=if r.2!=0{r.2}else{arg_badge}
+if eff_badge==0{
+return IPC2_ERR_EINVAL
+}
+let no=ntf_off(r.1.to[Int]())
+m.w[no+NTF_WORD]=m.w[no+NTF_WORD]|eff_badge
+m.w[no+NTF_STATE]=NS_ACTIVE
+m.w[HDR_SIGNAL_COUNT]=m.w[HDR_SIGNAL_COUNT].wrap_add(1)
+IPC2_OK
+}
+/// Wait on a notification with an absolute deadline (`NO_DEADLINE` for none).
+/// Active notifications deliver and clear the coalesced badge word immediately; never drops pending bits.
+pub fn ntf_wait(mut m:NotifyModel,caller_pid:U64,h:U64,deadline_ms:U64,now_ms:U64)->RecvResult{
+let r=resolve_handle(mut m,caller_pid,h,HK_NOTIF,R_WAIT)
+if is_err(r.0){
+return RecvResult{status:r.0,d0:0,d1:0,d2:0,d3:0}
+}
+let no=ntf_off(r.1.to[Int]())
+if m.w[no+NTF_STATE]==NS_ACTIVE and m.w[no+NTF_WORD]!=0{
+let word=m.w[no+NTF_WORD]
+m.w[no+NTF_WORD]=0
+m.w[no+NTF_STATE]=NS_IDLE
+m.w[HDR_DELIVER_COUNT]=m.w[HDR_DELIVER_COUNT].wrap_add(1)
+return RecvResult{status:WAKE_NTF,d0:word,d1:0,d2:0,d3:0}
+}
+if deadline_ms!=NO_DEADLINE and now_ms>=deadline_ms{
+m.w[HDR_TIMEOUT_COUNT]=m.w[HDR_TIMEOUT_COUNT].wrap_add(1)
+return RecvResult{status:IPC2_ERR_TIMEDOUT,d0:0,d1:0,d2:0,d3:0}
+}
+RecvResult{status:IPC2_ERR_EAGAIN,d0:0,d1:0,d2:0,d3:0}
+}
+/// Bind a notification to `caller_pid` (one bound notification per process/thread, R52 rule).
+/// Passing `h == 0` unbinds any currently bound notification.
+pub fn ntf_bind(mut m:NotifyModel,caller_pid:U64,h:U64)->U64{
+if caller_pid==0 or caller_pid>=MAX_PROCS.to[U64](){
+return IPC2_ERR_EACCES
+}
+let p_idx=PROC_BNTF_BASE+caller_pid.to[Int]()
+if h==0{
+let old=m.w[p_idx]
+if old>0 and old<MAX_NOTIF.to[U64](){
+let no=ntf_off(old.to[Int]())
+if m.w[no+NTF_BOUND_PID]==caller_pid{
+m.w[no+NTF_BOUND_PID]=0
+}
+}
+m.w[p_idx]=0
+return IPC2_OK
+}
+let r=resolve_handle(mut m,caller_pid,h,HK_NOTIF,R_BIND)
+if is_err(r.0){
+return r.0
+}
+let obj_id=r.1
+let no=ntf_off(obj_id.to[Int]())
+if m.w[p_idx]!=0 or m.w[no+NTF_BOUND_PID]!=0{
+return IPC2_ERR_EBUSY
+}
+m.w[p_idx]=obj_id
+m.w[no+NTF_BOUND_PID]=caller_pid
+IPC2_OK
+}
+/// Create an IPC endpoint owned by `caller_pid` and return its root handle.
+pub fn ep_create(mut m:NotifyModel,caller_pid:U64)->U64{
+if caller_pid==0 or caller_pid>=MAX_PROCS.to[U64](){
+return IPC2_ERR_EACCES
+}
+var id=1
+while id<MAX_EP{
+let eo=ep_off(id)
+if m.w[eo+EP_STATE]==EP_FREE{
+let ep=m.w[HDR_NEXT_EPOCH]
+m.w[HDR_NEXT_EPOCH]=ep.wrap_add(1)
+m.w[eo+EP_STATE]=EP_ACTIVE
+m.w[eo+EP_EPOCH]=ep
+m.w[eo+EP_OWNER_PID]=caller_pid
+m.w[eo+EP_HAS_MSG]=0
+m.w[eo+EP_SENDER_PID]=0
+m.w[eo+EP_MSG0]=0
+m.w[eo+EP_MSG1]=0
+m.w[eo+EP_MSG2]=0
+m.w[eo+EP_MSG3]=0
+m.w[eo+EP_HAS_REPLY]=0
+m.w[eo+EP_REPLY0]=0
+m.w[eo+EP_REPLY1]=0
+m.w[eo+EP_REPLY2]=0
+m.w[eo+EP_REPLY3]=0
+let h=mint_handle(mut m,caller_pid,HK_EP,id.to[U64](),ep,R_EP_ALL,0)
+if is_err(h){
+m.w[eo+EP_STATE]=EP_FREE
+}
+return h
+}
+id+=1
+}
+IPC2_ERR_ENOSPC
+}
+/// Post a 4-register control-plane call message to an endpoint (backpressure: returns `ERR_EAGAIN` if full).
+pub fn ep_send(mut m:NotifyModel,caller_pid:U64,h:U64,m0:U64,m1:U64,m2:U64,m3:U64)->U64{
+let r=resolve_handle(mut m,caller_pid,h,HK_EP,R_SEND)
+if is_err(r.0){
+return r.0
+}
+let eo=ep_off(r.1.to[Int]())
+if m.w[eo+EP_HAS_MSG]!=0{
+return IPC2_ERR_EAGAIN
+}
+m.w[eo+EP_HAS_MSG]=1
+m.w[eo+EP_SENDER_PID]=caller_pid
+m.w[eo+EP_MSG0]=m0
+m.w[eo+EP_MSG1]=m1
+m.w[eo+EP_MSG2]=m2
+m.w[eo+EP_MSG3]=m3
+m.w[eo+EP_HAS_REPLY]=0
+IPC2_OK
+}
+/// Combined `reply_recv` with absolute deadline (R52 `do_reply` + `do_recv` semantics):
+/// 1. If `has_reply != 0`, delivers `(r0..r3)` as the reply on the endpoint.
+/// 2. Checks the caller's bound notification first (`WAKE_NTF` + coalesced badge word).
+/// 3. Checks the endpoint for a pending call message (`WAKE_MSG` + `(m0..m3)`).
+/// 4. If neither is ready and `now_ms >= deadline_ms`, returns `IPC2_ERR_TIMEDOUT`; else `IPC2_ERR_EAGAIN`.
+pub fn ep_reply_recv(mut m:NotifyModel,caller_pid:U64,h:U64,has_reply:Bool,r0:U64,r1:U64,r2:U64,r3:U64,deadline_ms:U64,now_ms:U64)->RecvResult{
+let r=resolve_handle(mut m,caller_pid,h,HK_EP,R_RECV)
+if is_err(r.0){
+return RecvResult{status:r.0,d0:0,d1:0,d2:0,d3:0}
+}
+let eo=ep_off(r.1.to[Int]())
+if has_reply{
+m.w[eo+EP_HAS_REPLY]=1
+m.w[eo+EP_REPLY0]=r0
+m.w[eo+EP_REPLY1]=r1
+m.w[eo+EP_REPLY2]=r2
+m.w[eo+EP_REPLY3]=r3
+}
+// Bound notification checked first (exact R52 `do_recv` order)
+let bntf=m.w[PROC_BNTF_BASE+caller_pid.to[Int]()]
+if bntf>0 and bntf<MAX_NOTIF.to[U64](){
+let no=ntf_off(bntf.to[Int]())
+if m.w[no+NTF_STATE]==NS_ACTIVE and m.w[no+NTF_WORD]!=0{
+let word=m.w[no+NTF_WORD]
+m.w[no+NTF_WORD]=0
+m.w[no+NTF_STATE]=NS_IDLE
+m.w[HDR_DELIVER_COUNT]=m.w[HDR_DELIVER_COUNT].wrap_add(1)
+return RecvResult{status:WAKE_NTF,d0:word,d1:0,d2:0,d3:0}
+}
+}
+// Endpoint message checked next
+if m.w[eo+EP_HAS_MSG]!=0{
+let m0=m.w[eo+EP_MSG0]
+let m1=m.w[eo+EP_MSG1]
+let m2=m.w[eo+EP_MSG2]
+let m3=m.w[eo+EP_MSG3]
+m.w[eo+EP_HAS_MSG]=0
+m.w[HDR_DELIVER_COUNT]=m.w[HDR_DELIVER_COUNT].wrap_add(1)
+return RecvResult{status:WAKE_MSG,d0:m0,d1:m1,d2:m2,d3:m3}
+}
+if deadline_ms!=NO_DEADLINE and now_ms>=deadline_ms{
+m.w[HDR_TIMEOUT_COUNT]=m.w[HDR_TIMEOUT_COUNT].wrap_add(1)
+return RecvResult{status:IPC2_ERR_TIMEDOUT,d0:0,d1:0,d2:0,d3:0}
+}
+RecvResult{status:IPC2_ERR_EAGAIN,d0:0,d1:0,d2:0,d3:0}
+}
+/// Client collects the 4-register reply left by `ep_reply_recv`.
+pub fn ep_take_reply(mut m:NotifyModel,caller_pid:U64,h:U64)->RecvResult{
+let r=resolve_handle(mut m,caller_pid,h,HK_EP,R_SEND)
+if is_err(r.0){
+return RecvResult{status:r.0,d0:0,d1:0,d2:0,d3:0}
+}
+let eo=ep_off(r.1.to[Int]())
+if m.w[eo+EP_HAS_REPLY]==0{
+return RecvResult{status:IPC2_ERR_EAGAIN,d0:0,d1:0,d2:0,d3:0}
+}
+let r0=m.w[eo+EP_REPLY0]
+let r1=m.w[eo+EP_REPLY1]
+let r2=m.w[eo+EP_REPLY2]
+let r3=m.w[eo+EP_REPLY3]
+m.w[eo+EP_HAS_REPLY]=0
+RecvResult{status:WAKE_REPLY,d0:r0,d1:r1,d2:r2,d3:r3}
+}
+/// O(1) revocation by epoch bump: invalidates the target notification or endpoint and all derived handles.
+pub fn cap_revoke(mut m:NotifyModel,caller_pid:U64,h:U64)->U64{
+let r=resolve_handle(mut m,caller_pid,h,HK_NONE,R_REVOKE)
+if is_err(r.0){
+return r.0
+}
+let slot=r.3
+let o=h_off(slot)
+let kind=m.w[o+H_KIND]
+let obj_id=r.1
+let new_ep=m.w[HDR_NEXT_EPOCH]
+m.w[HDR_NEXT_EPOCH]=new_ep.wrap_add(1)
+if kind==HK_NOTIF{
+let no=ntf_off(obj_id.to[Int]())
+let bpid=m.w[no+NTF_BOUND_PID]
+if bpid>0 and bpid<MAX_PROCS.to[U64](){
+if m.w[PROC_BNTF_BASE+bpid.to[Int]()]==obj_id{
+m.w[PROC_BNTF_BASE+bpid.to[Int]()]=0
+}
+}
+m.w[no+NTF_STATE]=NS_FREE
+m.w[no+NTF_WORD]=0
+m.w[no+NTF_BOUND_PID]=0
+m.w[no+NTF_EPOCH]=new_ep
+}else if kind==HK_EP{
+let eo=ep_off(obj_id.to[Int]())
+m.w[eo+EP_STATE]=EP_FREE
+m.w[eo+EP_HAS_MSG]=0
+m.w[eo+EP_HAS_REPLY]=0
+m.w[eo+EP_EPOCH]=new_ep
+}
+m.w[o+H_ACTIVE]=0
+IPC2_OK
+}
+/// Cleanup on process exit: unbind any notification bound to `pid` and invalidate all handles owned by `pid`.
+pub fn cleanup_pid(mut m:NotifyModel,pid:U64){
+if pid==0 or pid>=MAX_PROCS.to[U64](){
+return
+}
+let p_idx=PROC_BNTF_BASE+pid.to[Int]()
+let bntf=m.w[p_idx]
+if bntf>0 and bntf<MAX_NOTIF.to[U64](){
+let no=ntf_off(bntf.to[Int]())
+if m.w[no+NTF_BOUND_PID]==pid{
+m.w[no+NTF_BOUND_PID]=0
+}
+}
+m.w[p_idx]=0
+var slot=1
+while slot<MAX_HANDLES{
+let o=h_off(slot)
+if m.w[o+H_ACTIVE]!=0 and m.w[o+H_OWNER_PID]==pid{
+m.w[o+H_ACTIVE]=0
+}
+slot+=1
+}
+}
+test"badge coalescing (OR) and pending notification never lost"{
+var m=new_model()
+let srv:U64=8
+let cli:U64=9
+let nh=ntf_create(mut m,srv)
+assert not is_err(nh)
+let h1=cap_derive(mut m,srv,nh,R_SIGNAL,0x01,cli)
+let h2=cap_derive(mut m,srv,nh,R_SIGNAL,0x04,cli)
+let h3=cap_derive(mut m,srv,nh,R_SIGNAL,0x80,cli)
+assert not is_err(h1)and not is_err(h2)and not is_err(h3)
+// Signal multiple times before receiver waits; badges OR-coalesce and are never lost
+assert ntf_signal(mut m,cli,h1,0)==IPC2_OK
+assert ntf_signal(mut m,cli,h2,0)==IPC2_OK
+assert ntf_signal(mut m,cli,h1,0)==IPC2_OK
+assert ntf_signal(mut m,cli,h3,0)==IPC2_OK
+let r1=ntf_wait(mut m,srv,nh,100,10)
+assert r1.status==WAKE_NTF and r1.d0==0x85
+// Second wait sees cleared word and times out when now >= deadline
+let r2=ntf_wait(mut m,srv,nh,100,100)
+assert r2.status==IPC2_ERR_TIMEDOUT
+// Wait before deadline returns EAGAIN (would block)
+let r3=ntf_wait(mut m,srv,nh,200,100)
+assert r3.status==IPC2_ERR_EAGAIN
+}
+test"bound notification delivers notification and IPC message in single reply_recv loop"{
+var m=new_model()
+let srv:U64=8
+let cli:U64=9
+let nh=ntf_create(mut m,srv)
+let ep=ep_create(mut m,srv)
+assert ntf_bind(mut m,srv,nh)==IPC2_OK
+// Second bind rejected with EBUSY
+let nh2=ntf_create(mut m,srv)
+assert ntf_bind(mut m,srv,nh2)==IPC2_ERR_EBUSY
+let h_sig=cap_derive(mut m,srv,nh,R_SIGNAL,0x20,cli)
+let h_send=cap_derive(mut m,srv,ep,R_SEND,0,cli)
+// Client posts both a notification and an IPC call
+assert ntf_signal(mut m,cli,h_sig,0)==IPC2_OK
+assert ep_send(mut m,cli,h_send,0x1111,0x2222,0x3333,0x4444)==IPC2_OK
+// Backpressure: second send before server receives returns EAGAIN
+assert ep_send(mut m,cli,h_send,9,9,9,9)==IPC2_ERR_EAGAIN
+// Single reply_recv receives bound notification first, then IPC message
+let r1=ep_reply_recv(mut m,srv,ep,false,0,0,0,0,500,10)
+assert r1.status==WAKE_NTF and r1.d0==0x20
+let r2=ep_reply_recv(mut m,srv,ep,false,0,0,0,0,500,10)
+assert r2.status==WAKE_MSG and r2.d0==0x1111 and r2.d1==0x2222 and r2.d2==0x3333 and r2.d3==0x4444
+// Server replies and waits with expired deadline -> reply delivered + TIMEDOUT
+let r3=ep_reply_recv(mut m,srv,ep,true,0xAAAA,0xBBBB,0xCCCC,0xDDDD,500,500)
+assert r3.status==IPC2_ERR_TIMEDOUT
+// Client collects reply
+let rep=ep_take_reply(mut m,cli,h_send)
+assert rep.status==WAKE_REPLY and rep.d0==0xAAAA and rep.d1==0xBBBB and rep.d2==0xCCCC and rep.d3==0xDDDD
+assert ep_take_reply(mut m,cli,h_send).status==IPC2_ERR_EAGAIN
+}
+test"forged, stale, wrong-owner, wrong-right, badge-forged, and revoked handles rejected"{
+var m=new_model()
+let srv:U64=8
+let cli:U64=9
+let nh=ntf_create(mut m,srv)
+let h_sig=cap_derive(mut m,srv,nh,R_SIGNAL,0x08,cli)
+// 1. Forged handle (unused slot)
+assert ntf_signal(mut m,cli,encode_handle(60,1),1)==IPC2_ERR_EACCES
+// 2. Wrong generation
+let dec=decode_handle(h_sig)
+assert ntf_signal(mut m,cli,encode_handle(dec.0,dec.1+1),1)==IPC2_ERR_EACCES
+assert ntf_signal(mut m,cli,encode_handle(dec.0,0),1)==IPC2_ERR_EACCES
+// 3. Cross-PID handle theft (cli uses srv's handle)
+assert ntf_signal(mut m,cli,nh,1)==IPC2_ERR_EACCES
+assert ntf_wait(mut m,cli,nh,100,0).status==IPC2_ERR_EACCES
+// 4. Insufficient right (signal-only handle cannot wait or revoke)
+assert ntf_wait(mut m,cli,h_sig,100,0).status==IPC2_ERR_EACCES
+assert cap_revoke(mut m,cli,h_sig)==IPC2_ERR_EACCES
+// 5. Badge forgery (cannot re-badge an already badged handle)
+assert cap_derive(mut m,cli,h_sig,R_SIGNAL,0xFF,cli)==IPC2_ERR_EACCES
+// 6. Badged handle ignores caller's arg_badge (cannot forge extra bits)
+assert ntf_signal(mut m,cli,h_sig,0xFF)==IPC2_OK
+let w=ntf_wait(mut m,srv,nh,100,0)
+assert w.status==WAKE_NTF and w.d0==0x08
+// 7. O(1) epoch revocation invalidates ALL derived handles at once
+assert cap_revoke(mut m,srv,nh)==IPC2_OK
+assert ntf_signal(mut m,cli,h_sig,0)==IPC2_ERR_DEAD
+assert ntf_wait(mut m,srv,nh,100,0).status==IPC2_ERR_EACCES
+// 8. cleanup_pid invalidates handles of exiting process
+let ep=ep_create(mut m,srv)
+let h_send=cap_derive(mut m,srv,ep,R_SEND,0,cli)
+cleanup_pid(mut m,cli)
+assert ep_send(mut m,cli,h_send,1,2,3,4)==IPC2_ERR_EACCES
+}
+prop"OR badge coalescing equals exact bitwise OR of all signaled badges"(b1:U64,b2:U64,b3:U64){
+let x1=if b1==0{1}else{b1}
+let x2=if b2==0{2}else{b2}
+let x3=if b3==0{4}else{b3}
+var m=new_model()
+let nh=ntf_create(mut m,8)
+assert ntf_signal(mut m,8,nh,x1)==IPC2_OK
+assert ntf_signal(mut m,8,nh,x2)==IPC2_OK
+assert ntf_signal(mut m,8,nh,x3)==IPC2_OK
+let r=ntf_wait(mut m,8,nh,NO_DEADLINE,0)
+assert r.status==WAKE_NTF
+assert r.d0==(x1|x2|x3)
+}
+prop"absolute deadline expires iff now >= deadline when idle"(dl:U64,now:U64){
+let d=if dl==NO_DEADLINE{dl-1}else{dl}
+var m=new_model()
+let ep=ep_create(mut m,8)
+let r=ep_reply_recv(mut m,8,ep,false,0,0,0,0,d,now)
+if now>=d{
+assert r.status==IPC2_ERR_TIMEDOUT
+}else{
+assert r.status==IPC2_ERR_EAGAIN
+}
+}

@@ -1,0 +1,212 @@
+// Phase 19 (9.777) Ring 3 Notification/IPC Server (`--target x86_64-none --base 0x8000400000`).
+// Verifies live in QEMU+OVMF (with passive scheduler GS_SCHED_LIVE_ACTIVE == 0):
+//   1. Badge coalescing (OR) & pending notification never lost (`NOTIFY_COALESCE_OR_OK`)
+//   2. Bound notification delivering both notification and IPC in single `reply_recv` (`NOTIFY_BOUND_REPLY_RECV_OK`)
+//   3. Absolute deadline timeout against real monotonic clock (`NOTIFY_DEADLINE_TIMEOUT_OK`)
+//   4. Forged / stale / cross-PID / insufficient-right / badge-forged / revoked capability rejection (`NOTIFY_CAP_REJECT_OK`)
+const IPC:U64=0x0000008000FF0000
+const OP_EXEC:U64=4
+const OP_CLOCK_TICK:U64=15
+const OP_NTF_CREATE:U64=41
+const OP_NTF_WAIT:U64=43
+const OP_NTF_BIND:U64=44
+const OP_NTF_DERIVE:U64=45
+const OP_NTF_REVOKE:U64=46
+const OP_EP_CREATE:U64=47
+const OP_EP_REPLY_RECV:U64=49
+const R_SIGNAL:U64=1
+const R_SEND:U64=1
+const TARGET_NEXT_CHILD:U64=0xFFFFFFFF
+const WAKE_MSG:U64=1
+const WAKE_NTF:U64=2
+const ERR_BASE:U64=0xFFFFFFFFFFFFFF00
+const EACCES:U64=0xFFFFFFFFFFFFFFF3
+const EBUSY:U64=0xFFFFFFFFFFFFFFF0
+const TIMEDOUT:U64=0xFFFFFFFFFFFFFF92
+fn write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_call(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn derive_child(h:U64,rights:U64,badge:U64)->U64!unsafe!io{
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(badge)
+dp.offset(1).write_volatile(TARGET_NEXT_CHILD)
+}
+ipc_call(OP_NTF_DERIVE,h,rights)
+}
+fn run_cli(mode:U64,h0:U64,h1:U64,h2:U64)->U64!unsafe!io{
+write_str(64,"notify_cli")
+unsafe{
+let ap:Ptr[U64]=Ptr.from_addr(IPC+256)
+ap.offset(0).write_volatile(mode)
+ap.offset(1).write_volatile(h0)
+ap.offset(2).write_volatile(h1)
+ap.offset(3).write_volatile(h2)
+ap.offset(4).write_volatile(0)
+}
+ipc_call(OP_EXEC,10,40)
+}
+@arena(1048576)
+fn main()!unsafe!io{
+// 1. Badge coalescing (OR) + pending notification not lost
+let ntf=ipc_call(OP_NTF_CREATE,0,0)
+if ntf>=ERR_BASE{
+proc.exit(51)
+}
+let c1=derive_child(ntf,R_SIGNAL,0x01)
+let c2=derive_child(ntf,R_SIGNAL,0x04)
+let c3=derive_child(ntf,R_SIGNAL,0x80)
+if c1>=ERR_BASE or c2>=ERR_BASE or c3>=ERR_BASE{
+proc.exit(52)
+}
+if run_cli(1,c1,c2,c3)!=0{
+proc.exit(53)
+}
+let now1=ipc_call(OP_CLOCK_TICK,0,0)
+if ipc_call(OP_NTF_WAIT,ntf,now1+100)!=WAKE_NTF{
+proc.exit(54)
+}
+var badge1:U64=0
+unsafe{
+badge1=Ptr.from_addr(IPC+64).offset(0).read_volatile()
+}
+if badge1!=0x85{
+proc.exit(55)
+}
+// Word must now be cleared; immediate expired wait returns TIMEDOUT
+if ipc_call(OP_NTF_WAIT,ntf,now1)!=TIMEDOUT{
+proc.exit(56)
+}
+io.print("NOTIFY_COALESCE_OR_OK")
+// 2. Bound notification + single reply_recv loop delivering both notification and IPC
+let ep=ipc_call(OP_EP_CREATE,0,0)
+if ep>=ERR_BASE{
+proc.exit(61)
+}
+if ipc_call(OP_NTF_BIND,ntf,0)!=0{
+proc.exit(62)
+}
+// Second bind on same process MUST fail with EBUSY
+let ntf_extra=ipc_call(OP_NTF_CREATE,0,0)
+if ntf_extra>=ERR_BASE or ipc_call(OP_NTF_BIND,ntf_extra,0)!=EBUSY{
+proc.exit(63)
+}
+let _=ipc_call(OP_NTF_REVOKE,ntf_extra,0)
+let h_sig=derive_child(ntf,R_SIGNAL,0x20)
+let h_send=derive_child(ep,R_SEND,0)
+if h_sig>=ERR_BASE or h_send>=ERR_BASE{
+proc.exit(64)
+}
+if run_cli(2,h_sig,h_send,0)!=0{
+proc.exit(65)
+}
+// First reply_recv delivers bound notification (WAKE_NTF, badge 0x20)
+let now2=ipc_call(OP_CLOCK_TICK,0,0)
+unsafe{
+Ptr.from_addr(IPC+64).offset(0).write_volatile(0)
+}
+if ipc_call(OP_EP_REPLY_RECV,ep,now2+100)!=WAKE_NTF{
+proc.exit(66)
+}
+var badge2:U64=0
+unsafe{
+badge2=Ptr.from_addr(IPC+64).offset(0).read_volatile()
+}
+if badge2!=0x20{
+proc.exit(67)
+}
+// Second reply_recv delivers endpoint IPC message (WAKE_MSG, 0x1111..0x4444)
+unsafe{
+Ptr.from_addr(IPC+64).offset(0).write_volatile(0)
+}
+if ipc_call(OP_EP_REPLY_RECV,ep,now2+100)!=WAKE_MSG{
+proc.exit(68)
+}
+var m0:U64=0
+var m1:U64=0
+var m2:U64=0
+var m3:U64=0
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+m0=dp.offset(0).read_volatile()
+m1=dp.offset(1).read_volatile()
+m2=dp.offset(2).read_volatile()
+m3=dp.offset(3).read_volatile()
+}
+if m0!=0x1111 or m1!=0x2222 or m2!=0x3333 or m3!=0x4444{
+proc.exit(69)
+}
+// Third reply_recv posts 4-register reply (0xAAAA..0xDDDD) and times out at immediate deadline
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(1)
+dp.offset(1).write_volatile(0xAAAA)
+dp.offset(2).write_volatile(0xBBBB)
+dp.offset(3).write_volatile(0xCCCC)
+dp.offset(4).write_volatile(0xDDDD)
+}
+if ipc_call(OP_EP_REPLY_RECV,ep,now2)!=TIMEDOUT{
+proc.exit(70)
+}
+let h_send2=derive_child(ep,R_SEND,0)
+if h_send2>=ERR_BASE or run_cli(3,h_send2,0,0)!=0{
+proc.exit(71)
+}
+io.print("NOTIFY_BOUND_REPLY_RECV_OK")
+// 3. Absolute deadline timeout against real monotonic clock
+let t0=ipc_call(OP_CLOCK_TICK,0,0)
+unsafe{
+Ptr.from_addr(IPC+64).offset(0).write_volatile(0)
+}
+if ipc_call(OP_EP_REPLY_RECV,ep,t0+30)!=TIMEDOUT{
+proc.exit(72)
+}
+let t1=ipc_call(OP_CLOCK_TICK,0,0)
+if t1<t0+30{
+proc.exit(73)
+}
+if ipc_call(OP_NTF_WAIT,ntf,t1+20)!=TIMEDOUT{
+proc.exit(74)
+}
+let t2=ipc_call(OP_CLOCK_TICK,0,0)
+if t2<t1+20{
+proc.exit(75)
+}
+io.print("NOTIFY_DEADLINE_TIMEOUT_OK")
+// 4. Forged / stale / cross-PID / insufficient-right / badge-forged / revoked capability rejection
+let h_sig_bad=derive_child(ntf,R_SIGNAL,0x08)
+let ntf_rev=ipc_call(OP_NTF_CREATE,0,0)
+let h_rev_cli=derive_child(ntf_rev,R_SIGNAL,0x02)
+if h_sig_bad>=ERR_BASE or ntf_rev>=ERR_BASE or h_rev_cli>=ERR_BASE{
+proc.exit(81)
+}
+if ipc_call(OP_NTF_REVOKE,ntf_rev,0)!=0{
+proc.exit(82)
+}
+if ipc_call(OP_NTF_WAIT,ntf_rev,0)!=EACCES{
+proc.exit(83)
+}
+if run_cli(4,h_sig_bad,ntf,h_rev_cli)!=0{
+proc.exit(84)
+}
+io.print("NOTIFY_CAP_REJECT_OK")
+io.print("PHASE19_NOTIFY_IPC_OK")
+proc.exit(0)
+}
