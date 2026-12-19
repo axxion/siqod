@@ -1499,8 +1499,9 @@ fn a_module_imports_only_the_page_functions_its_code_calls() {
             assert_eq!(o.status, 2, "{file} under {ceiling}: {}{}", o.stdout, o.stderr);
             assert!(format!("{}{}", o.stdout, o.stderr).contains("refused (effects)") && format!("{}{}", o.stdout, o.stderr).contains("`!web`"), "{file} under {ceiling}: {}{}", o.stdout, o.stderr);
         }
-        let o = common::siq_in(dirx, &["run", file, "--ceiling", "web"]);
-        assert!(!format!("{}{}", o.stdout, o.stderr).contains("refused (effects)"), "{file} under web: {}{}", o.stdout, o.stderr);
+        // `async` is an effect of the ceiling (9.724) and `web_http.get` waits for its answer through a task, so a page that makes the request is let through by `web,async`.
+        let o = common::siq_in(dirx, &["run", file, "--ceiling", "web,async"]);
+        assert!(!format!("{}{}", o.stdout, o.stderr).contains("refused (effects)"), "{file} under web,async: {}{}", o.stdout, o.stderr);
     }
     for d in [&site, &dir, &dir2, &dir3] {
         let _ = std::fs::remove_dir_all(d);
