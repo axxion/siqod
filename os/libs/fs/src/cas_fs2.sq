@@ -572,15 +572,37 @@ dev.write_blocks(label_start(h.ring,h.nblocks,1),hb)?
 dev.write_blocks(label_start(h.ring,h.nblocks,3),hb)?
 dev.flush()
 }
-/// How many blocks at the end of a device are searched for a header copy when L0 and L1 are lost (a device that grew keeps its
-/// labels where the formatted size put them).
-const HDR_SCAN_WINDOW:Int=8192
+/// True when the first blocks of the device show a v2 store: the signpost in block 0, or an uberblock sector in the slots of L0.
+/// Only then is the whole device searched for a header copy (see `read_header`): a blank disk or a v1 image costs a few reads.
+fn v2_evidence[D:block_dev.BlockDevice](dev:D)->Bool{
+match dev.read_block(0){
+ok(b)=>{
+if b.slice(0,8)==SIGNPOST.to_bytes(){
+return true
+}
+}
+err(_)=>{}
+}
+var i=LEGACY_BLOCKS+1
+while i<LEGACY_BLOCKS+1+64 and i<dev.block_count(){
+match dev.read_block(i){
+ok(b)=>{
+if has_ub_magic(b){
+return true
+}
+}
+err(_)=>{}
+}
+i+=1
+}
+false
+}
 fn has_hdr_magic(blk:Bytes)->Bool{
 blk.len()==block_dev.BLOCK_SIZE and blk.slice(0,8)==HDR_MAGIC.to_bytes()
 }
 /// The header of a device: `(header, number of valid copies)`. L0 first. If it is bad the ring size and the formatted size are
 /// not known, and the other copies are looked for in turn: L1 (its place does not depend on the size of the device), L2 and L3
-/// at the size the device has now, and, for a device that grew since the format, the last `HDR_SCAN_WINDOW` blocks (a block that is
+/// at the size the device has now, and, for a device that grew since the format and shows a v2 store (`v2_evidence`), the whole device from its end (a block that is
 /// a valid header AND lies where that header says a label is). The recorded size of the header found rules, whatever the device has now.
 /// A read error with no valid copy is `io:`.
 fn read_header[D:block_dev.BlockDevice](dev:D,knob:Int)->Res[(Hdr,Int),Str]{
@@ -632,10 +654,9 @@ c+=1
 phase+=1
 }
 }
-if found.is_none(){
+if found.is_none() and v2_evidence(dev){
 var p=nbc-1
-let lowest=if nbc>HDR_SCAN_WINDOW{nbc-HDR_SCAN_WINDOW}else{0}
-while p>=lowest and found.is_none(){
+while p>=0 and found.is_none(){
 match dev.read_block(p){
 ok(blk)=>{
 if has_hdr_magic(blk){
@@ -1087,7 +1108,13 @@ var ci=0
 while ci<sc.cands.len() and not(sc.cands[ci].u.gen==u.gen and sc.cands[ci].u.root_hash==u.root_hash){
 ci+=1
 }
-fs.chain_fork=not chain_ok(dev,h,sc.cands,links,ci,mut cm,mut rm,knob)?
+// information only: a root that cannot be read leaves the candidate unjudged, it never changes what the mount returns
+match chain_ok(dev,h,sc.cands,links,ci,mut cm,mut rm,knob){
+ok(good)=>{
+fs.chain_fork=not good
+}
+err(_)=>{}
+}
 return ok(fs)
 }
 err(e)=>{
@@ -1330,7 +1357,8 @@ need+=blocks_needed(e.byte_len)
 }
 }
 let ib=blocks_needed(20+v1.entries.len()*180)+1
-if nf0+need+ib+2*ib+4<=meta_top(n,nb){
+// after the move the free blocks must pay for deleting every file (`delete_reserve`), as every later put leaves them
+if nf0+need+ib+2*ib+4+delete_reserve(v1.entries)<=meta_top(n,nb){
 ring=n
 }
 }
