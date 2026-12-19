@@ -1,0 +1,292 @@
+// R53-C: PartitionGate-enforced staged block device and full-disk gated window for `cas_fs2`.
+// Every write is checked against `hw_model.partition_gate` before updating the buffer or emitting a
+// disk op; every `cas_fs2` flush barrier is recorded in order so kernel drivers (VirtIO-blk, AHCI,
+// NVMe) replay `[data+roots] -> HW FLUSH -> [L0,L2] -> HW FLUSH -> [L1,L3] -> HW FLUSH` faithfully.
+use std.bytebuf
+use hw_model.partition_gate
+use pkg.block_dev
+use pkg.cas_fs2
+use pkg.sim_dev
+use pkg.vfs
+pub const FS2_WINDOW_SECTORS:Int=128
+pub enum DiskOp{
+Write(Int,Bytes)
+Flush
+}
+pub struct GatedStagedDev{
+pub gate:partition_gate.PartitionGate
+pub blocks:List[Bytes]
+pub ops:List[DiskOp]
+pub read_only:Bool
+pub flush_count:Int
+}
+pub fn new_gated_staged(gate:partition_gate.PartitionGate,blocks:List[Bytes],read_only:Bool)->Res[GatedStagedDev,Str]{
+if blocks.len()==0{
+return err("arg: gated staged device requires at least one block")
+}
+var i=0
+while i<blocks.len(){
+if blocks[i].len()!=block_dev.BLOCK_SIZE{
+return err("arg: gated staged device block must be 512 bytes")
+}
+i+=1
+}
+if not read_only{
+if not gate.active or not partition_gate.gate_holds_fs(gate,blocks.len().to[U64]()){
+return err("compat: PartitionGate does not approve write window")
+}
+}
+ok(GatedStagedDev{gate:gate,blocks:blocks,ops:[],read_only:read_only,flush_count:0})
+}
+pub fn clear_ops(mut dev:GatedStagedDev){
+dev.ops=[]
+}
+pub fn write_op_count(ops:List[DiskOp])->Int{
+var n=0
+for op in ops{
+match op{
+DiskOp.Write(_,_)=>n+=1
+DiskOp.Flush=>{}
+}
+}
+n
+}
+pub fn flush_op_count(ops:List[DiskOp])->Int{
+var n=0
+for op in ops{
+match op{
+DiskOp.Write(_,_)=>{}
+DiskOp.Flush=>n+=1
+}
+}
+n
+}
+/// True iff every byte of every block in `blocks` is zero.
+pub fn all_blocks_zero(blocks:List[Bytes])->Bool{
+var i=0
+while i<blocks.len(){
+let blk=blocks[i]
+var j=0
+while j<blk.len(){
+if blk.byte_at(j)!=0{
+return false
+}
+j+=1
+}
+i+=1
+}
+true
+}
+impl block_dev.BlockDevice for GatedStagedDev{
+fn block_count(self)->Int{
+self.blocks.len()
+}
+fn info(self)->block_dev.DevInfo{
+let fl=if self.read_only{block_dev.FLAG_VOLATILE_CACHE|block_dev.FLAG_READ_ONLY}else{block_dev.FLAG_VOLATILE_CACHE}
+block_dev.DevInfo{block_size:block_dev.BLOCK_SIZE,block_count:self.blocks.len(),flags:fl}
+}
+fn read_block(self,idx:Int)->Res[Bytes,Str]{
+if idx<0 or idx>=self.blocks.len(){
+return err("arg: gated read index out of range")
+}
+ok(self.blocks[idx])
+}
+fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]{
+if self.read_only{
+return err("compat: gated device is read-only")
+}
+if not self.gate.active{
+return err("compat: PartitionGate is inactive")
+}
+if idx<0 or idx>=self.blocks.len(){
+return err("arg: gated write index out of range")
+}
+if data.len()!=block_dev.BLOCK_SIZE{
+return err("arg: gated write requires 512 bytes")
+}
+let lba=self.gate.first_lba.wrap_add(idx.to[U64]())
+if lba<self.gate.first_lba or not partition_gate.gate_allows_write(self.gate,lba,1){
+return err("compat: write outside PartitionGate window refused")
+}
+self.blocks[idx]=data
+self.ops.push(DiskOp.Write(idx,data))
+ok(())
+}
+fn sync(mut self)->Res[(),Str]{
+if self.read_only{
+return err("compat: gated device is read-only")
+}
+self.ops.push(DiskOp.Flush)
+self.flush_count+=1
+ok(())
+}
+}
+/// Replay recorded `GatedStagedDev.ops` onto a full-disk `SimBlockDevice` through `PartitionGate`.
+pub fn replay_ops_to_sim(mut disk:sim_dev.SimBlockDevice,gate:partition_gate.PartitionGate,ops:List[DiskOp])->Res[(),Str]{
+if not gate.active{
+return err("compat: PartitionGate is inactive")
+}
+for op in ops{
+match op{
+DiskOp.Write(idx,data)=>{
+if idx<0{
+return err("arg: negative sector index in op log")
+}
+let lba=gate.first_lba.wrap_add(idx.to[U64]())
+if lba<gate.first_lba or not partition_gate.gate_allows_write(gate,lba,1){
+return err("compat: replay write outside PartitionGate window refused")
+}
+disk.write_block(lba.to[Int](),data)?
+}
+DiskOp.Flush=>{
+disk.flush()?
+}
+}
+}
+ok(())
+}
+/// Full-disk `SimBlockDevice` wrapped by `PartitionGate` for host crash-consistency testing.
+pub struct GatedSimWindow{
+pub disk:sim_dev.SimBlockDevice
+pub gate:partition_gate.PartitionGate
+pub window_blocks:Int
+pub read_only:Bool
+}
+pub fn new_gated_sim_window(disk:sim_dev.SimBlockDevice,gate:partition_gate.PartitionGate,window_blocks:Int,read_only:Bool)->Res[GatedSimWindow,Str]{
+if window_blocks<=0{
+return err("arg: window_blocks must be positive")
+}
+let end_lba=gate.first_lba.wrap_add(window_blocks.to[U64]()).wrap_sub(1)
+if end_lba<gate.first_lba or end_lba>=disk.block_count().to[U64](){
+return err("arg: gated sim window exceeds disk size")
+}
+if not read_only{
+if not gate.active or not partition_gate.gate_holds_fs(gate,window_blocks.to[U64]()){
+return err("compat: PartitionGate does not approve sim window")
+}
+}
+ok(GatedSimWindow{disk:disk,gate:gate,window_blocks:window_blocks,read_only:read_only})
+}
+impl block_dev.BlockDevice for GatedSimWindow{
+fn block_count(self)->Int{
+self.window_blocks
+}
+fn info(self)->block_dev.DevInfo{
+let fl=if self.read_only{block_dev.FLAG_VOLATILE_CACHE|block_dev.FLAG_READ_ONLY}else{block_dev.FLAG_VOLATILE_CACHE}
+block_dev.DevInfo{block_size:block_dev.BLOCK_SIZE,block_count:self.window_blocks,flags:fl}
+}
+fn read_block(self,idx:Int)->Res[Bytes,Str]{
+if idx<0 or idx>=self.window_blocks{
+return err("arg: gated sim read out of range")
+}
+let lba=self.gate.first_lba.wrap_add(idx.to[U64]())
+self.disk.read_block(lba.to[Int]())
+}
+fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]{
+if self.read_only{
+return err("compat: gated sim window is read-only")
+}
+if not self.gate.active{
+return err("compat: PartitionGate is inactive")
+}
+if idx<0 or idx>=self.window_blocks{
+return err("arg: gated sim write out of range")
+}
+let lba=self.gate.first_lba.wrap_add(idx.to[U64]())
+if lba<self.gate.first_lba or not partition_gate.gate_allows_write(self.gate,lba,1){
+return err("compat: gated sim write outside PartitionGate window refused")
+}
+self.disk.write_block(lba.to[Int](),data)
+}
+fn write_blocks(mut self,lba_rel:Int,data:Bytes)->Res[(),Str]{
+if self.read_only{
+return err("compat: gated sim window is read-only")
+}
+if not self.gate.active{
+return err("compat: PartitionGate is inactive")
+}
+if data.len()%block_dev.BLOCK_SIZE!=0{
+return err("arg: write_blocks needs a whole number of 512-byte blocks")
+}
+let n=data.len()/block_dev.BLOCK_SIZE
+if lba_rel<0 or n<=0 or lba_rel+n>self.window_blocks{
+return err("arg: gated sim write_blocks out of range")
+}
+let abs_lba=self.gate.first_lba.wrap_add(lba_rel.to[U64]())
+if abs_lba<self.gate.first_lba or not partition_gate.gate_allows_write(self.gate,abs_lba,n.to[U64]()){
+return err("compat: gated sim write_blocks outside PartitionGate window refused")
+}
+self.disk.write_blocks(abs_lba.to[Int](),data)
+}
+fn sync(mut self)->Res[(),Str]{
+if self.read_only{
+return err("compat: gated sim window is read-only")
+}
+self.disk.flush()
+}
+fn flush(mut self)->Res[(),Str]{
+if self.read_only{
+return err("compat: gated sim window is read-only")
+}
+self.disk.flush()
+}
+}
+/// Thin VFS wrappers over `cas_fs2` with strict path normalization.
+pub fn vfs2_write[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2,cwd:Str,path:Str,data:Bytes)->Res[Bytes,Str]{
+let norm=vfs.vfs_normalize_path(cwd,path)?
+cas_fs2.put_file(mut dev,mut fs,norm,data)
+}
+pub fn vfs2_read[D:block_dev.BlockDevice](dev:D,fs:cas_fs2.Fs2,cwd:Str,path:Str)->Res[Bytes,Str]{
+let norm=vfs.vfs_normalize_path(cwd,path)?
+cas_fs2.read_file(dev,fs,norm)
+}
+pub fn vfs2_delete[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2,cwd:Str,path:Str)->Res[(),Str]{
+let norm=vfs.vfs_normalize_path(cwd,path)?
+cas_fs2.delete_file(mut dev,mut fs,norm)
+}
+pub fn vfs2_ls(fs:cas_fs2.Fs2)->List[Str]{
+cas_fs2.list_files(fs)
+}
+fn zero_blocks(n:Int)->List[Bytes]{
+var b=bytebuf.new()
+var j=0
+while j<block_dev.BLOCK_SIZE{
+b.push(0)
+j+=1
+}
+let z=b.finish()
+var out:List[Bytes]=[]
+var i=0
+while i<n{
+out.push(z)
+i+=1
+}
+out
+}
+test"GatedStagedDev records exact cas_fs2 barrier order and enforces PartitionGate and read-only"{
+let gate=partition_gate.PartitionGate{first_lba:4096,last_lba:4096+127,active:true}
+var dev=new_gated_staged(gate,zero_blocks(128),false).unwrap()
+assert all_blocks_zero(dev.blocks)
+var fs=cas_fs2.format(mut dev).unwrap()
+assert not all_blocks_zero(dev.blocks)
+assert flush_op_count(dev.ops)>=6
+assert write_op_count(dev.ops)>0
+clear_ops(mut dev)
+let _=vfs2_write(mut dev,mut fs,"/","hello.txt","casfs2-staged".to_bytes()).unwrap()
+// cas_fs2 commit protocol has exactly 3 flush barriers: [B,A,M] F [L0,L2] F [L1,L3] F
+assert flush_op_count(dev.ops)==3
+assert vfs2_read(dev,fs,"/","/hello.txt").unwrap()=="casfs2-staged".to_bytes()
+assert vfs2_ls(fs)==["hello.txt"]
+// Read-only staged device refuses writes and emits zero ops
+var ro=new_gated_staged(gate,dev.blocks,true).unwrap()
+var ro_fs=cas_fs2.mount(ro).unwrap()
+assert vfs2_read(ro,ro_fs,"/","hello.txt").unwrap()=="casfs2-staged".to_bytes()
+assert vfs2_write(mut ro,mut ro_fs,"/","x.txt","nope".to_bytes()).is_err()
+assert ro.ops.len()==0
+// Inactive gate refuses construction for rw
+let bad_gate=partition_gate.PartitionGate{first_lba:4096,last_lba:4096+127,active:false}
+assert new_gated_staged(bad_gate,zero_blocks(128),false).is_err()
+// Out-of-bounds write refused
+assert dev.write_block(128,zero_blocks(1)[0]).is_err()
+assert dev.write_block(-1,zero_blocks(1)[0]).is_err()
+}

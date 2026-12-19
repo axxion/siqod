@@ -1,0 +1,306 @@
+// R53-C: Kernel VFS storage bridge connecting `cas_fs2` (v2) behind `PartitionGate` and real
+// VirtIO-blk cache flush (`VIRTIO_BLK_T_FLUSH`), with read-only fallback (`ro_compat`, salvage,
+// legacy v1 inside GPT) and raw 32-sector `mkdisk.sh` compatibility.
+use std.bytebuf
+use cas_fs.block_dev
+use cas_fs.cas_fs
+use cas_fs.cas_fs2
+use cas_fs.gated_dev
+use hw_model.partition_gate
+use pkg.elf_disk
+fn read_bytes_at(phys:U64,len:Int)->Bytes!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(phys)
+var b=bytebuf.new()
+var i=0
+while i<len{
+b.push(p.offset(i).read_volatile().to[Int]())
+i+=1
+}
+b.finish()
+}
+}
+fn write_bytes_at(phys:U64,bs:Bytes)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(phys)
+var i=0
+while i<bs.len(){
+p.offset(i).write_volatile(bs.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+pub fn bytes_to_u8_list(b:Bytes)->List[U8]{
+var out:List[U8]=[]
+var i=0
+while i<b.len(){
+out.push(b.byte_at(i).to[U8]())
+i+=1
+}
+out
+}
+/// Determine the approved write window for VirtIO-blk via `partition_gate` ONLY.
+/// Any disk with MBR/GPT metadata must pass `gate_from_gpt`; raw shortcut is allowed only when
+/// sectors 0..1 carry no MBR/GPT signature and sector 32 has `SQDIR001`.
+pub fn virtio_fs_gate(bar0:U64,dma_pa:U64)->Res[partition_gate.PartitionGate,Str]!ring0!unsafe{
+let sec0=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,0,false,Bytes.of([]))?)
+let lba1=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,1,false,Bytes.of([]))?)
+if partition_gate.has_mbr_or_gpt_signature(sec0,lba1){
+let geo=partition_gate.gpt_entry_geometry(lba1)?
+var entries:List[U8]=[]
+var k=0
+while k<geo.1{
+let sec=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,geo.0+k.to[U64](),false,Bytes.of([]))?)
+for b in sec{
+entries.push(b)
+}
+k+=1
+}
+let g=partition_gate.gate_from_gpt(sec0,lba1,entries,geo.2)?
+if not partition_gate.gate_holds_fs(g,elf_disk.FS_SECTOR_COUNT.to[U64]()){
+return err("gate: CASFS partition smaller than the file system")
+}
+return ok(g)
+}
+let dir=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,elf_disk.DIR_SECTOR,false,Bytes.of([]))?)
+partition_gate.gate_raw_siqod_image(dir)
+}
+fn replay_virtio_ops(bar0:U64,dma_pa:U64,gate:partition_gate.PartitionGate,ops:List[gated_dev.DiskOp])->Res[(),Str]!ring0!unsafe{
+for op in ops{
+match op{
+gated_dev.DiskOp.Write(idx,data)=>{
+let lba=gate.first_lba+idx.to[U64]()
+if not partition_gate.gate_allows_write(gate,lba,1){
+return err("eacces: write outside PartitionGate window refused")
+}
+let _=elf_disk.virtio_blk_sector_io(bar0,dma_pa,lba,true,data)?
+}
+gated_dev.DiskOp.Flush=>{
+elf_disk.virtio_blk_flush(bar0,dma_pa)?
+}
+}
+}
+ok(())
+}
+fn read_virtio_window(bar0:U64,dma_pa:U64,base:U64,count:Int)->Res[List[Bytes],Str]!ring0!unsafe{
+var blocks:List[Bytes]=[]
+var s=0
+while s<count{
+blocks.push(elf_disk.virtio_blk_sector_io(bar0,dma_pa,base+s.to[U64](),false,Bytes.of([]))?)
+s+=1
+}
+ok(blocks)
+}
+fn ram_open_v1(dma_pa:U64)->Res[(block_dev.FaultMemBlockDev,cas_fs.CasFs),Str]!unsafe{
+var dev=block_dev.new_mem_dev(elf_disk.FS_SECTOR_COUNT)?
+unsafe{
+var s=0
+while s<elf_disk.FS_SECTOR_COUNT{
+dev.blocks[s]=read_bytes_at(dma_pa+s.to[U64]()*512,512)
+s+=1
+}
+}
+match cas_fs.mount(dev){
+ok(fs)=>ok((dev,fs))
+err(e)=>{
+if partition_gate.may_format(e,true)and gated_dev.all_blocks_zero(dev.blocks){
+let fs=cas_fs.format(mut dev)?
+ok((dev,fs))
+}else{
+err(e)
+}
+}
+}
+}
+fn raw_v1_open(bar0:U64,dma_pa:U64,gate:partition_gate.PartitionGate)->Res[(block_dev.FaultMemBlockDev,cas_fs.CasFs),Str]!ring0!unsafe{
+var dev=block_dev.new_mem_dev(elf_disk.FS_SECTOR_COUNT)?
+var s=0
+while s<elf_disk.FS_SECTOR_COUNT{
+dev.blocks[s]=elf_disk.virtio_blk_sector_io(bar0,dma_pa,gate.first_lba+s.to[U64](),false,Bytes.of([]))?
+s+=1
+}
+match cas_fs.mount(dev){
+ok(fs)=>ok((dev,fs))
+err(e)=>{
+let all_blank=gated_dev.all_blocks_zero(dev.blocks)
+if partition_gate.may_format(e,true)and all_blank{
+let fs=cas_fs.format(mut dev)?
+ok((dev,fs))
+}else if not all_blank and partition_gate.may_format(e,true){
+err("nonblank: refusing to format non-zero non-cas_fs partition")
+}else{
+err(e)
+}
+}
+}
+}
+fn raw_v1_flush(dev:block_dev.FaultMemBlockDev,bar0:U64,dma_pa:U64,limit_blk:Int,gate:partition_gate.PartitionGate)->Res[(),Str]!ring0!unsafe{
+var s=0
+let n=if limit_blk<elf_disk.FS_SECTOR_COUNT{limit_blk}else{elf_disk.FS_SECTOR_COUNT}
+while s<n{
+let lba=gate.first_lba+s.to[U64]()
+if not partition_gate.gate_allows_write(gate,lba,1){
+return err("eacces: write outside PartitionGate window refused")
+}
+let _=elf_disk.virtio_blk_sector_io(bar0,dma_pa,lba,true,dev.blocks[s])?
+s+=1
+}
+elf_disk.virtio_blk_flush(bar0,dma_pa)
+}
+/// List files on the active storage backend (`cas_fs2` on GPT CASFS, `cas_fs` v1 on raw image/RAM).
+pub fn fs_ls_live(bar0:U64,dma_pa:U64)->Res[List[Str],Str]!ring0!unsafe{
+if bar0==0{
+let pair=ram_open_v1(dma_pa)?
+return ok(cas_fs.list_files(pair.1))
+}
+let gate=match virtio_fs_gate(bar0,dma_pa){
+ok(g)=>g
+err(_)=>return ok([])
+}
+if partition_gate.gate_holds_fs(gate,gated_dev.FS2_WINDOW_SECTORS.to[U64]()){
+let blocks=read_virtio_window(bar0,dma_pa,gate.first_lba,gated_dev.FS2_WINDOW_SECTORS)?
+let dev=gated_dev.new_gated_staged(gate,blocks,true)?
+match cas_fs2.mount(dev){
+ok(fs2)=>return ok(cas_fs2.list_files(fs2))
+err(e)=>{
+let k=block_dev.err_kind(e)
+if k==block_dev.K_NOFS{
+return ok([])
+}
+if k==block_dev.K_COMPAT{
+match cas_fs.mount(dev){
+ok(fs1)=>return ok(cas_fs.list_files(fs1))
+err(_)=>return err(e)
+}
+}
+if k==block_dev.K_IO{
+match cas_fs2.mount_salvage(dev){
+ok(fs2)=>return ok(cas_fs2.list_files(fs2))
+err(_)=>return err(e)
+}
+}
+return err(e)
+}
+}
+}
+let pair=raw_v1_open(bar0,dma_pa,gate)?
+ok(cas_fs.list_files(pair.1))
+}
+/// Read a normalized file path from the active storage backend (read-only fallback on `ro_compat`, salvage, or v1).
+pub fn fs_read_live(bar0:U64,dma_pa:U64,norm_path:Str)->Res[Bytes,Str]!ring0!unsafe{
+if bar0==0{
+let pair=ram_open_v1(dma_pa)?
+return match cas_fs.read_file(pair.0,pair.1,norm_path){
+ok(d)=>ok(d)
+err(_)=>err("enoent: file not found")
+}
+}
+let gate=match virtio_fs_gate(bar0,dma_pa){
+ok(g)=>g
+err(_)=>return err("enoent: no approved disk window")
+}
+if partition_gate.gate_holds_fs(gate,gated_dev.FS2_WINDOW_SECTORS.to[U64]()){
+let blocks=read_virtio_window(bar0,dma_pa,gate.first_lba,gated_dev.FS2_WINDOW_SECTORS)?
+let dev=gated_dev.new_gated_staged(gate,blocks,true)?
+match cas_fs2.mount(dev){
+ok(fs2)=>{
+return match cas_fs2.read_file(dev,fs2,norm_path){
+ok(d)=>ok(d)
+err(_)=>err("enoent: file not found")
+}
+}
+err(e)=>{
+let k=block_dev.err_kind(e)
+if k==block_dev.K_NOFS{
+return err("enoent: no cas_fs2 mounted")
+}
+if k==block_dev.K_COMPAT{
+match cas_fs.mount(dev){
+ok(fs1)=>{
+return match cas_fs.read_file(dev,fs1,norm_path){
+ok(d)=>ok(d)
+err(_)=>err("enoent: file not found")
+}
+}
+err(_)=>return err(e)
+}
+}
+if k==block_dev.K_IO{
+match cas_fs2.mount_salvage(dev){
+ok(fs2)=>{
+return match cas_fs2.read_file(dev,fs2,norm_path){
+ok(d)=>ok(d)
+err(_)=>err("enoent: file not found")
+}
+}
+err(_)=>return err(e)
+}
+}
+return err(e)
+}
+}
+}
+let pair=raw_v1_open(bar0,dma_pa,gate)?
+match cas_fs.read_file(pair.0,pair.1,norm_path){
+ok(d)=>ok(d)
+err(_)=>err("enoent: file not found")
+}
+}
+/// Write a normalized file path to the active storage backend through `PartitionGate` and hardware flush.
+pub fn fs_write_live(bar0:U64,dma_pa:U64,norm_path:Str,data:Bytes)->Res[(),Str]!ring0!unsafe{
+if bar0==0{
+let pair=ram_open_v1(dma_pa)?
+var dev=pair.0
+var fs=pair.1
+let _=cas_fs.put_file(mut dev,mut fs,norm_path,data)?
+let n=if fs.next_free_block<elf_disk.FS_SECTOR_COUNT{fs.next_free_block}else{elf_disk.FS_SECTOR_COUNT}
+unsafe{
+var s=0
+while s<n{
+write_bytes_at(dma_pa+s.to[U64]()*512,dev.blocks[s])
+s+=1
+}
+}
+return ok(())
+}
+let gate=match virtio_fs_gate(bar0,dma_pa){
+ok(g)=>g
+err(_)=>return err("eacces: PartitionGate refused disk; write blocked")
+}
+if partition_gate.gate_holds_fs(gate,gated_dev.FS2_WINDOW_SECTORS.to[U64]()){
+let blocks=read_virtio_window(bar0,dma_pa,gate.first_lba,gated_dev.FS2_WINDOW_SECTORS)?
+var staged=gated_dev.new_gated_staged(gate,blocks,false)?
+match cas_fs2.mount_rw(mut staged){
+ok(fs2_in)=>{
+var fs2=fs2_in
+if fs2.ro{
+return err("eacces: cas_fs2 mounted read-only")
+}
+let _=cas_fs2.put_file(mut staged,mut fs2,norm_path,data)?
+replay_virtio_ops(bar0,dma_pa,gate,staged.ops)?
+return ok(())
+}
+err(e)=>{
+let all_blank=gated_dev.all_blocks_zero(blocks)
+if partition_gate.may_format(e,true)and all_blank{
+var fs2=cas_fs2.format(mut staged)?
+let _=cas_fs2.put_file(mut staged,mut fs2,norm_path,data)?
+replay_virtio_ops(bar0,dma_pa,gate,staged.ops)?
+return ok(())
+}
+if block_dev.err_kind(e)==block_dev.K_COMPAT and cas_fs.mount(staged).is_ok(){
+return err("eacces: v1 partition is read-only under cas_fs2 driver")
+}
+if not all_blank and partition_gate.may_format(e,true){
+return err("eacces: nonblank: refusing to format non-zero non-cas_fs2 partition")
+}
+return err(e)
+}
+}
+}
+let pair=raw_v1_open(bar0,dma_pa,gate)?
+var dev=pair.0
+var fs=pair.1
+let _=cas_fs.put_file(mut dev,mut fs,norm_path,data)?
+raw_v1_flush(dev,bar0,dma_pa,fs.next_free_block,gate)
+}

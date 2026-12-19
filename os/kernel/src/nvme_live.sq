@@ -7,6 +7,8 @@ use hw_model.nvme
 use hw_model.partition_gate
 use cas_fs.block_dev
 use cas_fs.cas_fs
+use cas_fs.cas_fs2
+use cas_fs.gated_dev
 use pkg.pci_live
 use pkg.acpi_live
 struct NvmeCtx{
@@ -200,6 +202,23 @@ j+=1
 ok(out.finish())
 }
 }
+/// Issue a real NVMe NVM `Flush` (opcode 0x00) command on I/O SQ QID=1.
+fn nvme_flush(mut ctx:NvmeCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+let cid=ctx.next_cid
+ctx.next_cid=ctx.next_cid.wrap_add(1)
+let sqe=nvme.NvmeSqe{
+opcode:nvme.NVME_NVM_FLUSH,
+cid:cid,
+nsid:1,
+prp1:0,
+prp2:0,
+cdw10:0,
+cdw11:0,
+cdw12:0,
+}
+let _=submit_and_poll(mut ctx,false,sqe,acpi_sum)?
+ok(())
+}
 /// P0 + P5: Probe PCI for an NVMe controller (class 01:08:02).
 /// READ-ONLY BY DEFAULT: identifies controller + namespace, validates LBA size, reads sector 0.
 /// Only runs the `cas_fs` write test inside the CASFS partition the `partition_gate` approves (dedicated GUID; a disk with another OS or any foreign partition is never approved; no model string).
@@ -349,7 +368,68 @@ if not gate_ok{
 shutdown_nvme(bar0,acpi_sum)
 return ok("NVME_RO_PROBE_OK model={model} nsze={nsze} lba={lba_bytes} gate=none")
 }
-// The window is a CASFS partition; its file-system sectors must still be blank: a probe never overwrites existing data
+// R53-C: Prefer `cas_fs2` behind PartitionGate + real NVMe Flush when the CASFS partition holds 128+ sectors.
+if partition_gate.gate_holds_fs(gate,gated_dev.FS2_WINDOW_SECTORS.to[U64]()){
+var blocks:List[Bytes]=[]
+var rs=0
+while rs<gated_dev.FS2_WINDOW_SECTORS{
+blocks.push(nvme_rw_sector(mut ctx,gate.first_lba+rs.to[U64](),false,bytebuf.new().finish(),acpi_sum)?)
+rs+=1
+}
+var staged=gated_dev.new_gated_staged(gate,blocks,false)?
+match cas_fs2.mount(staged){
+ok(mounted)=>{
+shutdown_nvme(bar0,acpi_sum)
+match cas_fs2.read_file(staged,mounted,"/etc/nvme"){
+ok(got)=>{
+if got=="nvme-casfs2-ok".to_bytes(){
+return ok("NVME_CASFS2_PERSIST_OK gen={mounted.generation} copies={mounted.copies} model={model} nsze={nsze} lba={lba_bytes}")
+}
+return ok("NVME_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model} nsze={nsze} lba={lba_bytes}")
+}
+err(_)=>return ok("NVME_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model} nsze={nsze} lba={lba_bytes}")
+}
+}
+err(me)=>{
+if not(partition_gate.may_format(me,true)and gated_dev.all_blocks_zero(blocks)){
+shutdown_nvme(bar0,acpi_sum)
+return ok("NVME_RO_PROBE_OK model={model} nsze={nsze} lba={lba_bytes} gate=casfs nonblank")
+}
+var fs2=cas_fs2.format(mut staged)?
+let _=cas_fs2.put_file(mut staged,mut fs2,"/etc/nvme","nvme-casfs2-ok".to_bytes())?
+for op in staged.ops{
+match op{
+gated_dev.DiskOp.Write(idx,data)=>{
+let lba=gate.first_lba+idx.to[U64]()
+if not partition_gate.gate_allows_write(gate,lba,1){
+shutdown_nvme(bar0,acpi_sum)
+return err("NVME_GATE_REFUSED_WRITE")
+}
+let _=nvme_rw_sector(mut ctx,lba,true,data,acpi_sum)?
+}
+gated_dev.DiskOp.Flush=>{
+nvme_flush(mut ctx,acpi_sum)?
+}
+}
+}
+var cold_blocks:List[Bytes]=[]
+var cs=0
+while cs<gated_dev.FS2_WINDOW_SECTORS{
+cold_blocks.push(nvme_rw_sector(mut ctx,gate.first_lba+cs.to[U64](),false,bytebuf.new().finish(),acpi_sum)?)
+cs+=1
+}
+shutdown_nvme(bar0,acpi_sum)
+let cold=gated_dev.new_gated_staged(gate,cold_blocks,true)?
+let mounted=cas_fs2.mount(cold)?
+let got=cas_fs2.read_file(cold,mounted,"/etc/nvme")?
+if got!="nvme-casfs2-ok".to_bytes(){
+return err("NVMe live cas_fs2 readback mismatch")
+}
+return ok("NVME_CASFS_OK casfs2=ok flush=nvm gen={mounted.generation} model={model} nsze={nsze} lba={lba_bytes}")
+}
+}
+}
+// Fallback for small (32..127 sector) blank CASFS partitions: v1 cas_fs
 var blank=true
 var bs=0
 while bs<32{
@@ -379,6 +459,7 @@ return err("NVME_GATE_REFUSED_WRITE")
 let _=nvme_rw_sector(mut ctx,lba,true,mem.blocks[s],acpi_sum)?
 s+=1
 }
+nvme_flush(mut ctx,acpi_sum)?
 var cold=block_dev.new_mem_dev(32)?
 s=0
 while s<32{

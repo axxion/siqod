@@ -1,0 +1,453 @@
+// R53-C: Full-disk PartitionGate + `cas_fs2` crash-consistency and safety tests over `SimBlockDevice`.
+// Verifies:
+//  (1) Heavy writes + power cuts (cache loss, reordering, tears, shorn sectors) inside a GPT CASFS
+//      partition NEVER modify a single byte outside the PartitionGate window (MBR, GPT, ESP,
+//      trailing sentinel, backup GPT remain 100% byte-identical).
+//  (2) Staged op-log replay (`GatedStagedDev` -> `replay_ops_to_sim`) preserves exact barrier order
+//      and crash consistency at every op cut.
+//  (3) Safe behavior on foreign GPT partitions, legacy/hybrid MBR, raw non-SiqodOS disk, non-blank
+//      foreign FS inside CASFS partition, v1+v2 coexistence (interrupted upgrade), `ro_compat`
+//      read-only fallback, `io:` salvage read-only fallback, and `corrupt:` no-format guard.
+use std.bytebuf
+use hw_model.partition_gate
+use pkg.block_dev
+use pkg.cas_fs
+use pkg.cas_fs2
+use pkg.crash_test
+use pkg.gated_dev
+use pkg.sim_dev
+const DISK_SECTORS:Int=256
+const ESP_FIRST:Int=34
+const ESP_LAST:Int=63
+const CAS_FIRST:Int=64
+const CAS_LAST:Int=191
+const CAS_LEN:Int=128
+struct FailReadDev{
+blocks:List[Bytes]
+fail_lba:Int
+}
+impl block_dev.BlockDevice for FailReadDev{
+fn block_count(self)->Int{
+self.blocks.len()
+}
+fn read_block(self,idx:Int)->Res[Bytes,Str]{
+if idx==self.fail_lba{
+return err("io: injected bad sector read error")
+}
+if idx<0 or idx>=self.blocks.len(){
+return err("arg: out of range")
+}
+ok(self.blocks[idx])
+}
+fn write_block(mut self,idx:Int,data:Bytes)->Res[(),Str]{
+if idx<0 or idx>=self.blocks.len(){
+return err("arg: out of range")
+}
+self.blocks[idx]=data
+ok(())
+}
+fn sync(mut self)->Res[(),Str]{
+ok(())
+}
+}
+fn u8_list_to_bytes(xs:List[U8])->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<xs.len(){
+b.push(xs[i].to[Int]())
+i+=1
+}
+b.finish()
+}
+fn bytes_to_u8_list(bs:Bytes)->List[U8]{
+var out:List[U8]=[]
+var i=0
+while i<bs.len(){
+out.push(bs.byte_at(i).to[U8]())
+i+=1
+}
+out
+}
+fn put_u32_le(mut xs:List[U8],off:Int,v:U64){
+xs[off]=(v&0xFF).to[U8]()
+xs[off+1]=((v>>8)&0xFF).to[U8]()
+xs[off+2]=((v>>16)&0xFF).to[U8]()
+xs[off+3]=((v>>24)&0xFF).to[U8]()
+}
+fn put_u64_le(mut xs:List[U8],off:Int,v:U64){
+put_u32_le(mut xs,off,v&0xFFFFFFFF)
+put_u32_le(mut xs,off+4,(v>>32)&0xFFFFFFFF)
+}
+fn zero_u8_list(n:Int)->List[U8]{
+var out:List[U8]=[]
+var i=0
+while i<n{
+out.push(0.to[U8]())
+i+=1
+}
+out
+}
+fn make_gpt_entry(type_guid:List[U8],id_byte:U8,first:U64,last:U64)->List[U8]{
+var e=zero_u8_list(128)
+var i=0
+while i<16{
+e[i]=type_guid[i]
+i+=1
+}
+e[16]=id_byte
+put_u64_le(mut e,32,first)
+put_u64_le(mut e,40,last)
+e
+}
+/// Build a 256-sector full GPT disk in `SimBlockDevice`:
+///   LBA 0: protective MBR
+///   LBA 1: GPT header
+///   LBA 2..33: 128 GPT entries (ESP 34..63, CASFS 64..191, optional foreign Windows 192..210)
+///   LBA 34..63: ESP filled with non-zero sentinel bytes
+///   LBA 64..191: blank CASFS partition (128 sectors)
+///   LBA 192..255: trailing sentinel bytes
+fn build_gpt_sim_disk(seed:Int,include_foreign:Bool)->(sim_dev.SimBlockDevice,List[Bytes]){
+var disk=sim_dev.new_sim(DISK_SECTORS,sim_dev.cfg_cache(seed)).unwrap()
+var mbr=zero_u8_list(512)
+mbr[446+4]=0xEE.to[U8]()
+put_u32_le(mut mbr,446+8,1)
+put_u32_le(mut mbr,446+12,(DISK_SECTORS-1).to[U64]())
+mbr[510]=0x55.to[U8]()
+mbr[511]=0xAA.to[U8]()
+disk.write_block(0,u8_list_to_bytes(mbr)).unwrap()
+var entries=zero_u8_list(128*128)
+let e_esp=make_gpt_entry(partition_gate.esp_type_guid(),1.to[U8](),ESP_FIRST.to[U64](),ESP_LAST.to[U64]())
+let e_cas=make_gpt_entry(partition_gate.casfs_type_guid(),2.to[U8](),CAS_FIRST.to[U64](),CAS_LAST.to[U64]())
+var j=0
+while j<128{
+entries[j]=e_esp[j]
+entries[128+j]=e_cas[j]
+j+=1
+}
+if include_foreign{
+let win_guid:List[U8]=[0xA2.to[U8](),0xA0.to[U8](),0xD0.to[U8](),0xEB.to[U8](),0xE5.to[U8](),0xB9.to[U8](),0x33.to[U8](),0x44.to[U8](),0x87.to[U8](),0xC0.to[U8](),0x68.to[U8](),0xB6.to[U8](),0xB7.to[U8](),0x26.to[U8](),0x99.to[U8](),0xC7.to[U8]()]
+let e_win=make_gpt_entry(win_guid,3.to[U8](),192,210)
+j=0
+while j<128{
+entries[256+j]=e_win[j]
+j+=1
+}
+}
+let ecrc=partition_gate.crc32_range(entries,0,128*128,-1)
+var hdr=zero_u8_list(512)
+let sig=[0x45,0x46,0x49,0x20,0x50,0x41,0x52,0x54]
+var si=0
+while si<8{
+hdr[si]=sig[si].to[U8]()
+si+=1
+}
+put_u32_le(mut hdr,8,0x00010000)
+put_u32_le(mut hdr,12,92)
+put_u64_le(mut hdr,24,1)
+put_u64_le(mut hdr,32,(DISK_SECTORS-1).to[U64]())
+put_u64_le(mut hdr,40,34)
+put_u64_le(mut hdr,48,(DISK_SECTORS-34).to[U64]())
+put_u64_le(mut hdr,72,2)
+put_u32_le(mut hdr,80,128)
+put_u32_le(mut hdr,84,128)
+put_u32_le(mut hdr,88,ecrc)
+let hcrc=partition_gate.crc32_range(hdr,0,92,16)
+put_u32_le(mut hdr,16,hcrc)
+disk.write_block(1,u8_list_to_bytes(hdr)).unwrap()
+var es=0
+while es<32{
+var sb=bytebuf.new()
+var k=0
+while k<512{
+sb.push(entries[es*512+k].to[Int]())
+k+=1
+}
+disk.write_block(2+es,sb.finish()).unwrap()
+es+=1
+}
+var lba=ESP_FIRST
+while lba<=ESP_LAST{
+var sb=bytebuf.new()
+var k=0
+while k<512{
+sb.push((lba*37+k*13+7)&0xFF)
+k+=1
+}
+disk.write_block(lba,sb.finish()).unwrap()
+lba+=1
+}
+lba=192
+while lba<DISK_SECTORS{
+var sb=bytebuf.new()
+var k=0
+while k<512{
+sb.push((lba*53+k*17+19)&0xFF)
+k+=1
+}
+disk.write_block(lba,sb.finish()).unwrap()
+lba+=1
+}
+disk.flush().unwrap()
+var snap:List[Bytes]=[]
+var i=0
+while i<DISK_SECTORS{
+snap.push(disk.read_block(i).unwrap())
+i+=1
+}
+(disk,snap)
+}
+fn parse_gate_from_sim(disk:sim_dev.SimBlockDevice)->Res[partition_gate.PartitionGate,Str]{
+let sec0=bytes_to_u8_list(disk.read_block(0)?)
+let lba1=bytes_to_u8_list(disk.read_block(1)?)
+if partition_gate.has_mbr_or_gpt_signature(sec0,lba1){
+let geo=partition_gate.gpt_entry_geometry(lba1)?
+var entries:List[U8]=[]
+var k=0
+while k<geo.1{
+let sec=bytes_to_u8_list(disk.read_block((geo.0+k.to[U64]()).to[Int]())?)
+for b in sec{
+entries.push(b)
+}
+k+=1
+}
+return partition_gate.gate_from_gpt(sec0,lba1,entries,geo.2)
+}
+let dir=bytes_to_u8_list(disk.read_block(32)?)
+partition_gate.gate_raw_siqod_image(dir)
+}
+fn assert_outside_window_intact(disk:sim_dev.SimBlockDevice,snap:List[Bytes]){
+var lba=0
+while lba<DISK_SECTORS{
+if lba<CAS_FIRST or lba>CAS_LAST{
+assert disk.read_block(lba).unwrap()==snap[lba]
+}
+lba+=1
+}
+}
+fn assert_img_outside_window_intact(img:List[Bytes],snap:List[Bytes]){
+var lba=0
+while lba<DISK_SECTORS{
+if lba<CAS_FIRST or lba>CAS_LAST{
+assert img[lba]==snap[lba]
+}
+lba+=1
+}
+}
+fn slice_window_mem(img:List[Bytes],first:Int,len:Int)->block_dev.FaultMemBlockDev{
+var win=block_dev.new_mem_dev(len).unwrap()
+var i=0
+while i<len{
+win.blocks[i]=img[first+i]
+i+=1
+}
+win
+}
+fn observe_fs2[D:block_dev.BlockDevice](dev:D,fs:cas_fs2.Fs2)->List[crash_test.Obs]{
+var names=cas_fs2.list_files(fs)
+names.sort()
+var out:List[crash_test.Obs]=[]
+for n in names{
+out.push(crash_test.Obs{name:n,data:some(cas_fs2.read_file(dev,fs,n).unwrap())})
+}
+out
+}
+test"R53-C gated cas_fs2 power-cut crash injection preserves P1-P4 and leaves all foreign/GPT/ESP sectors byte-identical"{
+var seed=1
+while seed<=2{
+let built=build_gpt_sim_disk(seed*101,false)
+let disk=built.0
+let snap=built.1
+let gate=parse_gate_from_sim(disk).unwrap()
+assert gate.first_lba==CAS_FIRST.to[U64]()and gate.last_lba==CAS_LAST.to[U64]()
+var win=gated_dev.new_gated_sim_window(disk,gate,CAS_LEN,false).unwrap()
+var fs=cas_fs2.format_with(mut win,4,5).unwrap()
+win.disk.record=true
+var states:List[List[crash_test.Obs]]=[]
+states.push(observe_fs2(win,fs))
+let payloads=["alpha-v1","beta-v1","alpha-v2-updated","gamma-v3"]
+let names=["a.txt","b.txt","a.txt","c.txt"]
+var op=0
+while op<names.len(){
+let _=cas_fs2.put_file(mut win,mut fs,names[op],payloads[op].to_bytes()).unwrap()
+states.push(observe_fs2(win,fs))
+op+=1
+}
+let _=cas_fs2.delete_file(mut win,mut fs,"b.txt").unwrap()
+states.push(observe_fs2(win,fs))
+assert_outside_window_intact(win.disk,snap)
+let cfg=sim_dev.cfg_cache(seed*101)
+var ev=0
+while ev<win.disk.snaps.len(){
+let sn=win.disk.snaps[ev]
+let img=sim_dev.crash_image(sn.durable,sn.pending,seed*1000+ev*7,cfg)
+assert_img_outside_window_intact(img,snap)
+let part=slice_window_mem(img,CAS_FIRST,CAS_LEN)
+let mounted=cas_fs2.mount(part).unwrap()
+let obs=observe_fs2(part,mounted)
+var matched=false
+for st in states{
+if st==obs{
+matched=true
+}
+}
+assert matched
+ev+=1
+}
+let last_sn=win.disk.snaps[win.disk.snaps.len()-1]
+let final_part=slice_window_mem(sim_dev.crash_image(last_sn.durable,last_sn.pending,seed*99,cfg),CAS_FIRST,CAS_LEN)
+let final_fs=cas_fs2.mount(final_part).unwrap()
+assert observe_fs2(final_part,final_fs)==states[states.len()-1]
+seed+=1
+}
+}
+test"R53-C GatedStagedDev op-log replay preserves cas_fs2 crash consistency and foreign-sector isolation"{
+let built=build_gpt_sim_disk(777,false)
+var disk=built.0
+let snap=built.1
+let gate=parse_gate_from_sim(disk).unwrap()
+var blocks:List[Bytes]=[]
+var i=0
+while i<CAS_LEN{
+blocks.push(disk.read_block(CAS_FIRST+i).unwrap())
+i+=1
+}
+assert gated_dev.all_blocks_zero(blocks)
+var staged=gated_dev.new_gated_staged(gate,blocks,false).unwrap()
+var fs=cas_fs2.format_with(mut staged,4,5).unwrap()
+let _=gated_dev.vfs2_write(mut staged,mut fs,"/","init.cfg","boot-v1".to_bytes()).unwrap()
+disk.record=true
+gated_dev.replay_ops_to_sim(mut disk,gate,staged.ops).unwrap()
+assert_outside_window_intact(disk,snap)
+var blocks2:List[Bytes]=[]
+i=0
+while i<CAS_LEN{
+blocks2.push(disk.read_block(CAS_FIRST+i).unwrap())
+i+=1
+}
+var staged2=gated_dev.new_gated_staged(gate,blocks2,false).unwrap()
+var fs2=cas_fs2.mount_rw(mut staged2).unwrap()
+assert gated_dev.vfs2_read(staged2,fs2,"/","init.cfg").unwrap()=="boot-v1".to_bytes()
+let _=gated_dev.vfs2_write(mut staged2,mut fs2,"/","init.cfg","boot-v2".to_bytes()).unwrap()
+let pre_snaps=disk.snaps.len()
+gated_dev.replay_ops_to_sim(mut disk,gate,staged2.ops).unwrap()
+assert_outside_window_intact(disk,snap)
+let cfg=sim_dev.cfg_cache(777)
+var ev=pre_snaps
+while ev<disk.snaps.len(){
+let sn=disk.snaps[ev]
+let img=sim_dev.crash_image(sn.durable,sn.pending,ev*31+5,cfg)
+assert_img_outside_window_intact(img,snap)
+let part=slice_window_mem(img,CAS_FIRST,CAS_LEN)
+let m=cas_fs2.mount(part).unwrap()
+let v=cas_fs2.read_file(part,m,"init.cfg").unwrap()
+assert v=="boot-v1".to_bytes()or v=="boot-v2".to_bytes()
+ev+=1
+}
+let last_sn=disk.snaps[disk.snaps.len()-1]
+let fin=slice_window_mem(sim_dev.crash_image(last_sn.durable,last_sn.pending,999,cfg),CAS_FIRST,CAS_LEN)
+let fm=cas_fs2.mount(fin).unwrap()
+assert cas_fs2.read_file(fin,fm,"init.cfg").unwrap()=="boot-v2".to_bytes()
+}
+test"R53-C negative safety: foreign GPT, hybrid MBR, raw disk, non-blank CASFS, v1+v2 coexistence, ro_compat, salvage, corrupt"{
+// 1. Foreign GPT partition beside CASFS -> PartitionGate refuses, zero writes
+let f_built=build_gpt_sim_disk(11,true)
+assert parse_gate_from_sim(f_built.0).is_err()
+// 2. Hybrid/Legacy MBR (second MBR entry non-zero) -> PartitionGate refuses
+let h_built=build_gpt_sim_disk(12,false)
+var h_disk=h_built.0
+var h_mbr=bytes_to_u8_list(h_disk.read_block(0).unwrap())
+h_mbr[446+16+4]=0x83.to[U8]()
+h_disk.write_block(0,u8_list_to_bytes(h_mbr)).unwrap()
+assert parse_gate_from_sim(h_disk).is_err()
+// 3. Raw disk without GPT and without SQDIR001 -> refused
+let raw=sim_dev.new_sim(64,sim_dev.cfg_ideal(13)).unwrap()
+assert parse_gate_from_sim(raw).is_err()
+// 4. Non-blank foreign filesystem bytes inside a CASFS-GUID partition -> never formatted
+let nb_built=build_gpt_sim_disk(14,false)
+var nb_disk=nb_built.0
+let nb_gate=parse_gate_from_sim(nb_disk).unwrap()
+var ext4_like=zero_u8_list(512)
+ext4_like[0]=0x53.to[U8]()
+ext4_like[1]=0xEF.to[U8]()
+nb_disk.write_block(CAS_FIRST+2,u8_list_to_bytes(ext4_like)).unwrap()
+nb_disk.flush().unwrap()
+var nb_blocks:List[Bytes]=[]
+var i=0
+while i<CAS_LEN{
+nb_blocks.push(nb_disk.read_block(CAS_FIRST+i).unwrap())
+i+=1
+}
+let nb_dev=gated_dev.new_gated_staged(nb_gate,nb_blocks,true).unwrap()
+let nb_err=cas_fs2.mount(nb_dev).unwrap_err()
+assert partition_gate.may_format(nb_err,true)
+assert not gated_dev.all_blocks_zero(nb_blocks)
+// 5. v1 image inside CASFS partition -> cas_fs2 returns compat:, v1 read-only fallback reads it;
+//    upgrade turns it into v2 in place while outside-window bytes remain byte-identical
+let up_built=build_gpt_sim_disk(15,false)
+let up_disk=up_built.0
+let up_gate=parse_gate_from_sim(up_disk).unwrap()
+var up_win=gated_dev.new_gated_sim_window(up_disk,up_gate,CAS_LEN,false).unwrap()
+var v1=cas_fs.format(mut up_win).unwrap()
+let _=cas_fs.put_file(mut up_win,mut v1,"legacy.txt","from-v1".to_bytes()).unwrap()
+let v1_err=cas_fs2.mount(up_win).unwrap_err()
+assert block_dev.err_kind(v1_err)==block_dev.K_COMPAT
+assert not partition_gate.may_format(v1_err,true)
+let v1_ro=cas_fs.mount(up_win).unwrap()
+assert cas_fs.read_file(up_win,v1_ro,"legacy.txt").unwrap()=="from-v1".to_bytes()
+let v2_up=cas_fs2.upgrade(mut up_win).unwrap()
+assert cas_fs2.read_file(up_win,v2_up,"legacy.txt").unwrap()=="from-v1".to_bytes()
+assert_outside_window_intact(up_win.disk,up_built.1)
+// 6. ro_compat read-only fallback: unknown ro_compat bit mounts read-only and refuses writes
+var ro_dev=block_dev.new_mem_dev(128).unwrap()
+var ro_fs=cas_fs2.format_with(mut ro_dev,4,5).unwrap()
+let _=cas_fs2.put_file(mut ro_dev,mut ro_fs,"ro.txt","read-only-data".to_bytes()).unwrap()
+var c=0
+while c<4{
+let hlba=cas_fs2.label_start(4,128,c)
+var hb=ro_dev.blocks[hlba].to_buf()
+let _=hb.set(48,1.to[U8]())
+let body=hb.to_bytes().slice(0,480)
+let sealed=Bytes.join_all([body,hash.sha256_bytes(body)])
+ro_dev.blocks[hlba]=sealed
+c+=1
+}
+var ro_mounted=cas_fs2.mount(ro_dev).unwrap()
+assert ro_mounted.ro
+assert cas_fs2.read_file(ro_dev,ro_mounted,"ro.txt").unwrap()=="read-only-data".to_bytes()
+let ro_w=cas_fs2.put_file(mut ro_dev,mut ro_mounted,"w.txt","nope".to_bytes()).unwrap_err()
+assert block_dev.err_kind(ro_w)==block_dev.K_COMPAT
+// 7. Read error (io:) on uberblock copy -> normal mount refuses with io: (never formats!), salvage mounts read-only
+var io_mem=block_dev.new_mem_dev(128).unwrap()
+var io_fs=cas_fs2.format_with(mut io_mem,4,5).unwrap()
+let _=cas_fs2.put_file(mut io_mem,mut io_fs,"salv.txt","ok-salvage".to_bytes()).unwrap()
+let ub0_lba=cas_fs2.slot_lba(4,128,0,io_fs.live_slot)
+var fail_dev=FailReadDev{blocks:io_mem.blocks,fail_lba:ub0_lba}
+let io_err=cas_fs2.mount(fail_dev).unwrap_err()
+assert block_dev.err_kind(io_err)==block_dev.K_IO
+assert not partition_gate.may_format(io_err,true)
+var salv=cas_fs2.mount_salvage(fail_dev).unwrap()
+assert salv.ro
+assert cas_fs2.read_file(fail_dev,salv,"salv.txt").unwrap()=="ok-salvage".to_bytes()
+assert cas_fs2.put_file(mut fail_dev,mut salv,"x.txt","no".to_bytes()).is_err()
+// 8. Corrupt both root index copies -> corrupt:, may_format is false (never formats!)
+var cor=block_dev.new_mem_dev(128).unwrap()
+let cor_fs=cas_fs2.format_with(mut cor,4,5).unwrap()
+block_dev.corrupt_bit(mut cor,cor_fs.root_a,0).unwrap()
+block_dev.corrupt_bit(mut cor,cor_fs.root_b,0).unwrap()
+let cor_err=cas_fs2.mount(cor).unwrap_err()
+assert block_dev.err_kind(cor_err)==block_dev.K_CORRUPT
+assert not partition_gate.may_format(cor_err,true)
+// And if all uberblocks are wiped with non-zero bytes, mount returns nofs: but all_blocks_zero is false (never formats!)
+c=0
+while c<4{
+var s=0
+while s<4{
+cor.blocks[cas_fs2.slot_lba(4,128,c,s)]=cor.blocks[0]
+s+=1
+}
+c+=1
+}
+let wiped_err=cas_fs2.mount(cor).unwrap_err()
+assert block_dev.err_kind(wiped_err)==block_dev.K_NOFS
+assert not gated_dev.all_blocks_zero(cor.blocks)
+}

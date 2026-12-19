@@ -257,6 +257,172 @@ j+=1
 ok(out.finish())
 }
 }
+/// Issue a real VirtIO-blk cache flush (`VIRTIO_BLK_T_FLUSH = 4`, 2-descriptor chain) when the
+/// device advertises `VIRTIO_BLK_F_FLUSH` (feature bit 9). Supports both Modern MMIO and Legacy I/O.
+pub fn virtio_blk_flush(bar0_u64:U64,dma_pa:U64)->Res[(),Str]!ring0!unsafe{
+if bar0_u64>=0x10000{
+unsafe{
+let cfg:Ptr[U64]=Ptr.from_addr(bar0_u64)
+let common=cfg.offset(0).read()
+let notify_base=cfg.offset(1).read()
+let notify_mult=cfg.offset(2).read()
+var z:U64=0
+while z<4{
+zero_page(dma_pa+z*4096)
+z+=1
+}
+let p_status:Ptr[U8]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DEV_STATUS)
+let p_dev_sel:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DEV_FEAT_SEL)
+let p_dev_f:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DEV_FEAT)
+let p_df_sel:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DRV_FEAT_SEL)
+let p_df:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DRV_FEAT)
+let p_qsel:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_SELECT)
+let p_qsz:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_SIZE)
+let p_qen:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_ENABLE)
+let p_qnoff:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_NOTIFY_OFF)
+let p_qdesc:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DESC)
+let p_qdrv:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DRIVER)
+let p_qdev:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DEVICE)
+p_status.write_volatile(0)
+p_status.write_volatile(virtio_pci_cap.VIRTIO_STATUS_ACK|virtio_pci_cap.VIRTIO_STATUS_DRIVER)
+p_dev_sel.write_volatile(0)
+let dev_f0=p_dev_f.read_volatile()
+if(dev_f0&0x00000200)==0{
+p_status.write_volatile(0)
+return ok(())
+}
+p_df_sel.write_volatile(0)
+p_df.write_volatile(0x00000200)
+p_df_sel.write_volatile(1)
+p_df.write_volatile(virtio_pci_cap.VIRTIO_F_VERSION_1_HI)
+p_status.write_volatile(virtio_pci_cap.VIRTIO_STATUS_ACK|virtio_pci_cap.VIRTIO_STATUS_DRIVER|virtio_pci_cap.VIRTIO_STATUS_FEATURES_OK)
+if(p_status.read_volatile()&virtio_pci_cap.VIRTIO_STATUS_FEATURES_OK)==0{
+p_status.write_volatile(0)
+return err("io: virtio-blk modern flush FEATURES_OK rejected")
+}
+p_qsel.write_volatile(0)
+p_qsz.write_volatile(16)
+let avail_pa=dma_pa+0x1000
+let used_pa=dma_pa+0x2000
+let hdr_pa=dma_pa+0x3000
+let sts_pa=dma_pa+0x3240
+p_qdesc.write_volatile(dma_pa)
+p_qdrv.write_volatile(avail_pa)
+p_qdev.write_volatile(used_pa)
+let qnoff=p_qnoff.read_volatile().to[U64]()
+p_qen.write_volatile(1)
+p_status.write_volatile(virtio_pci_cap.VIRTIO_STATUS_ACK|virtio_pci_cap.VIRTIO_STATUS_DRIVER|virtio_pci_cap.VIRTIO_STATUS_FEATURES_OK|virtio_pci_cap.VIRTIO_STATUS_DRIVER_OK)
+let h_t:Ptr[U32]=Ptr.from_addr(hdr_pa)
+let h_r:Ptr[U32]=Ptr.from_addr(hdr_pa+4)
+let h_s:Ptr[U64]=Ptr.from_addr(hdr_pa+8)
+h_t.write_volatile(4)
+h_r.write_volatile(0)
+h_s.write_volatile(0)
+let st_p:Ptr[U8]=Ptr.from_addr(sts_pa)
+st_p.write_volatile(0xFF)
+let d0a:Ptr[U64]=Ptr.from_addr(dma_pa)
+let d0l:Ptr[U32]=Ptr.from_addr(dma_pa+8)
+let d0f:Ptr[U16]=Ptr.from_addr(dma_pa+12)
+let d0n:Ptr[U16]=Ptr.from_addr(dma_pa+14)
+d0a.write_volatile(hdr_pa)
+d0l.write_volatile(16)
+d0f.write_volatile(1)
+d0n.write_volatile(1)
+let d1a:Ptr[U64]=Ptr.from_addr(dma_pa+16)
+let d1l:Ptr[U32]=Ptr.from_addr(dma_pa+24)
+let d1f:Ptr[U16]=Ptr.from_addr(dma_pa+28)
+let d1n:Ptr[U16]=Ptr.from_addr(dma_pa+30)
+d1a.write_volatile(sts_pa)
+d1l.write_volatile(1)
+d1f.write_volatile(2)
+d1n.write_volatile(0)
+let rslot:Ptr[U16]=Ptr.from_addr(avail_pa+4)
+rslot.write_volatile(0)
+let aidx:Ptr[U16]=Ptr.from_addr(avail_pa+2)
+aidx.write_volatile(1)
+let doorbell:Ptr[U16]=Ptr.from_addr(notify_base+qnoff*notify_mult)
+doorbell.write_volatile(0)
+let used_idx_p:Ptr[U16]=Ptr.from_addr(used_pa+2)
+var spins=0
+while used_idx_p.read_volatile()!=1 and spins<5000000{
+x86.pause()
+spins+=1
+}
+let st=st_p.read_volatile()
+p_status.write_volatile(0)
+if st!=0{
+return err("io: virtio-blk modern flush failed")
+}
+return ok(())
+}
+}
+unsafe{
+let bar0=bar0_u64.to[U16]()
+var z:U64=0
+while z<4{
+zero_page(dma_pa+z*4096)
+z+=1
+}
+x86.out8(bar0+0x12,0)
+x86.out8(bar0+0x12,3)
+let dev_f=x86.in32(bar0+0x00)
+if(dev_f&0x00000200)==0{
+x86.out8(bar0+0x12,0)
+return ok(())
+}
+x86.out32(bar0+0x04,0x00000200)
+x86.out16(bar0+0x0E,0)
+let qsize=x86.in16(bar0+0x0C).to[U64]()
+let qlay=virtqueue.virtq_layout(qsize.to[Int](),12288)?
+let used_off=qlay.used_off.to[U64]()
+x86.out32(bar0+0x08,(dma_pa>>12).to[U32]())
+x86.out8(bar0+0x12,7)
+let hdr_pa=dma_pa+0x3000
+let sts_pa=dma_pa+0x3240
+let avail_pa=dma_pa+qlay.avail_off.to[U64]()
+let used_idx_p:Ptr[U16]=Ptr.from_addr(dma_pa+used_off+2)
+let h_t:Ptr[U32]=Ptr.from_addr(hdr_pa)
+let h_r:Ptr[U32]=Ptr.from_addr(hdr_pa+4)
+let h_s:Ptr[U64]=Ptr.from_addr(hdr_pa+8)
+h_t.write_volatile(4)
+h_r.write_volatile(0)
+h_s.write_volatile(0)
+let st_p:Ptr[U8]=Ptr.from_addr(sts_pa)
+st_p.write_volatile(0xFF)
+let d0a:Ptr[U64]=Ptr.from_addr(dma_pa)
+let d0l:Ptr[U32]=Ptr.from_addr(dma_pa+8)
+let d0f:Ptr[U16]=Ptr.from_addr(dma_pa+12)
+let d0n:Ptr[U16]=Ptr.from_addr(dma_pa+14)
+d0a.write_volatile(hdr_pa)
+d0l.write_volatile(16)
+d0f.write_volatile(1)
+d0n.write_volatile(1)
+let d1a:Ptr[U64]=Ptr.from_addr(dma_pa+16)
+let d1l:Ptr[U32]=Ptr.from_addr(dma_pa+24)
+let d1f:Ptr[U16]=Ptr.from_addr(dma_pa+28)
+let d1n:Ptr[U16]=Ptr.from_addr(dma_pa+30)
+d1a.write_volatile(sts_pa)
+d1l.write_volatile(1)
+d1f.write_volatile(2)
+d1n.write_volatile(0)
+let rslot:Ptr[U16]=Ptr.from_addr(avail_pa+4)
+rslot.write_volatile(0)
+let aidx:Ptr[U16]=Ptr.from_addr(avail_pa+2)
+aidx.write_volatile(1)
+x86.out16(bar0+0x10,0)
+var spins=0
+while used_idx_p.read_volatile()!=1 and spins<5000000{
+x86.pause()
+spins+=1
+}
+let st=st_p.read_volatile()
+x86.out8(bar0+0x12,0)
+if st!=0{
+return err("io: virtio-blk legacy flush failed")
+}
+ok(())
+}
+}
 fn virtio_blk_read_sector_into(bar0_u64:U64,dma_pa:U64,sector:U64,dst_pa:U64)->Res[(),Str]!ring0!unsafe{
 if bar0_u64>=0x10000{
 let _=virtio_blk_modern_io(bar0_u64,dma_pa,sector,false,Bytes.of([]),dst_pa)?

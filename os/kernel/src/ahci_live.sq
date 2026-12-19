@@ -7,6 +7,8 @@ use hw_model.ahci
 use hw_model.partition_gate
 use cas_fs.block_dev
 use cas_fs.cas_fs
+use cas_fs.cas_fs2
+use cas_fs.gated_dev
 use pkg.pci_live
 use pkg.acpi_live
 struct AhciCtx{
@@ -142,6 +144,59 @@ out.push(dp.offset(j).read_volatile().to[Int]())
 j+=1
 }
 ok(out.finish())
+}
+}
+/// Issue a real ATA `FLUSH CACHE EXT` (0xEA) non-data command on the AHCI port.
+fn ahci_flush_ext(ctx:AhciCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+unsafe{
+let pbase=ctx.abar+ahci.port_reg_offset(ctx.port_idx,0)
+var ms:U64=0
+while(r32(pbase+ahci.AHCI_PX_TFD)&0x88)!=0 and ms<500{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
+}
+var ci=0
+while ci<64{
+w32(ctx.ctbl_pa+(ci.to[U64]()*4),0)
+ci+=1
+}
+let fis=ahci.encode_fis_h2d(ahci.ATA_CMD_FLUSH_EXT,0,0)
+let fp:Ptr[U8]=Ptr.from_addr(ctx.ctbl_pa)
+var fi=0
+while fi<20{
+fp.offset(fi).write_volatile(fis[fi])
+fi+=1
+}
+// Non-data H2D FIS: CFL=5 dwords, W=0, PRDTL=0
+w32(ctx.clb_pa+0x00,5)
+w32(ctx.clb_pa+0x04,0)
+w32(ctx.clb_pa+0x08,(ctx.ctbl_pa&0xFFFFFFFF).to[U32]())
+w32(ctx.clb_pa+0x0C,((ctx.ctbl_pa>>32)&0xFFFFFFFF).to[U32]())
+w32(pbase+ahci.AHCI_PX_IS,0xFFFFFFFF)
+w32(pbase+ahci.AHCI_PX_CI,1)
+ms=0
+while(r32(pbase+ahci.AHCI_PX_CI)&1)!=0 and ms<1000{
+var inner=0
+while inner<200 and(r32(pbase+ahci.AHCI_PX_CI)&1)!=0{
+if(r32(pbase+ahci.AHCI_PX_IS)&0x78000000)!=0{
+return err("io: AHCI_FLUSH_PORT_ERR")
+}
+x86.pause()
+inner+=1
+}
+if(r32(pbase+ahci.AHCI_PX_CI)&1)==0{
+break
+}
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
+}
+if(r32(pbase+ahci.AHCI_PX_CI)&1)!=0{
+return err("io: AHCI_FLUSH_TIMEOUT")
+}
+if(r32(pbase+ahci.AHCI_PX_TFD)&1)!=0{
+return err("io: AHCI_FLUSH_TFD_ERR")
+}
+ok(())
 }
 }
 /// P0 + P5: Probe all PCI AHCI controllers (01:06:01). READ-ONLY by default:
@@ -294,7 +349,84 @@ p+=1
 continue
 }
 }
-// The window is a CASFS partition; its file-system sectors must still be blank: a probe never overwrites existing data
+// R53-C: Prefer `cas_fs2` behind PartitionGate + real ATA FLUSH CACHE EXT when the CASFS partition holds 128+ sectors.
+if partition_gate.gate_holds_fs(gate,gated_dev.FS2_WINDOW_SECTORS.to[U64]()){
+var blocks:List[Bytes]=[]
+var rs=0
+var read_ok=true
+while rs<gated_dev.FS2_WINDOW_SECTORS and read_ok{
+match ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,gate.first_lba+rs.to[U64](),false,bytebuf.new().finish(),acpi_sum){
+ok(b)=>blocks.push(b)
+err(_)=>read_ok=false
+}
+rs+=1
+}
+if not read_ok{
+stop_port_timed(pbase,acpi_sum)
+if ro_marker==""{
+ro_marker="AHCI_RO_PROBE_OK model={model} gate=casfs io_err"
+}
+p+=1
+continue
+}
+var staged=gated_dev.new_gated_staged(gate,blocks,false)?
+match cas_fs2.mount(staged){
+ok(mounted)=>{
+stop_port_timed(pbase,acpi_sum)
+match cas_fs2.read_file(staged,mounted,"/etc/ahci"){
+ok(got)=>{
+if got=="ahci-casfs2-ok".to_bytes(){
+return ok("AHCI_CASFS2_PERSIST_OK gen={mounted.generation} copies={mounted.copies} model={model}")
+}
+return ok("AHCI_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model}")
+}
+err(_)=>return ok("AHCI_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model}")
+}
+}
+err(me)=>{
+if not(partition_gate.may_format(me,true)and gated_dev.all_blocks_zero(blocks)){
+stop_port_timed(pbase,acpi_sum)
+if ro_marker==""{
+ro_marker="AHCI_RO_PROBE_OK model={model} gate=casfs nonblank"
+}
+p+=1
+continue
+}
+var fs2=cas_fs2.format(mut staged)?
+let _=cas_fs2.put_file(mut staged,mut fs2,"/etc/ahci","ahci-casfs2-ok".to_bytes())?
+for op in staged.ops{
+match op{
+gated_dev.DiskOp.Write(idx,data)=>{
+let lba=gate.first_lba+idx.to[U64]()
+if not partition_gate.gate_allows_write(gate,lba,1){
+stop_port_timed(pbase,acpi_sum)
+return err("AHCI_GATE_REFUSED_WRITE")
+}
+let _=ahci_exec_cmd(ctx,ahci.ATA_CMD_WRITE_DMA_EXT,lba,true,data,acpi_sum)?
+}
+gated_dev.DiskOp.Flush=>{
+ahci_flush_ext(ctx,acpi_sum)?
+}
+}
+}
+var cold_blocks:List[Bytes]=[]
+var cs=0
+while cs<gated_dev.FS2_WINDOW_SECTORS{
+cold_blocks.push(ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,gate.first_lba+cs.to[U64](),false,bytebuf.new().finish(),acpi_sum)?)
+cs+=1
+}
+stop_port_timed(pbase,acpi_sum)
+let cold=gated_dev.new_gated_staged(gate,cold_blocks,true)?
+let mounted=cas_fs2.mount(cold)?
+let got=cas_fs2.read_file(cold,mounted,"/etc/ahci")?
+if got!="ahci-casfs2-ok".to_bytes(){
+return err("AHCI live cas_fs2 readback mismatch")
+}
+return ok("AHCI_CASFS_OK casfs2=ok flush=ext gen={mounted.generation} model={model}")
+}
+}
+}
+// Fallback for small (32..127 sector) blank CASFS partitions: v1 cas_fs
 var blank=true
 var bs=0
 while bs<32{
@@ -334,6 +466,7 @@ return err("AHCI_GATE_REFUSED_WRITE")
 let _=ahci_exec_cmd(ctx,ahci.ATA_CMD_WRITE_DMA_EXT,lba,true,mem.blocks[s],acpi_sum)?
 s+=1
 }
+ahci_flush_ext(ctx,acpi_sum)?
 var cold=block_dev.new_mem_dev(32)?
 s=0
 while s<32{
