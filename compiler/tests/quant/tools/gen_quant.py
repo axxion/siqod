@@ -4,6 +4,8 @@
 
     python3 tools/gen_quant.py small > expected_small.txt
     python3 tools/gen_quant.py full > expected_full.txt
+    python3 tools/gen_quant.py kernels > expected_kernels.txt
+    python3 tools/gen_quant.py kernels_small > expected_kernels_small.txt
     python3 tools/gen_quant.py --error        # the error of `exp` against 60-digit decimals and the exact dot products
 
 Python floats are IEEE doubles without a fused multiply-add. An `F32` operation is the double operation rounded once to single (`f32`: `struct` rounds to nearest even; for `+ - * / sqrt`
@@ -392,9 +394,26 @@ def error_report():
     print(f"q8 dot: error against the exact sum of 16 blocks, relative to the sum of the absolute terms: {worst_dot:.3e} (the bound for 16 sequential F32 additions and 2 products is {17 * 2.0 ** -24:.3e})")
 
 
+def kernels(n):
+    """The lines of `quant_cases.sq kernels` (n rows of 1 to 7 blocks of each format; see the comment there): the model is the scalar loop, so there are no mismatches."""
+    bodies = [0, 0, 0, 1, 2, 3]
+    akinds = [0, 0, 1, 2]
+    for g in (8, 2):
+        out = []
+        for i in range(n):
+            nb = 1 + i % 7
+            scales = 1 if i % 5 == 0 else 0
+            w = make_w(g, 1, nb * 32, 5000 + i, scales, bodies[(i // 3) % 6])
+            a = make_act(akinds[(i // 7) % 4], nb * 32, 6000 + i)
+            out.append(dot(g, w, 0, a, nb))
+        print(f"kernels {'q8' if g == 8 else 'q4'} {n} mismatches 0 out {digest(out)}")
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(newline="\n")
     if len(sys.argv) > 1 and sys.argv[1] == "--error":
         error_report()
+    elif len(sys.argv) > 1 and sys.argv[1] in ("kernels", "kernels_small"):
+        kernels(10000 if sys.argv[1] == "kernels" else 1000)
     else:
         lines(len(sys.argv) > 1 and sys.argv[1] == "full")

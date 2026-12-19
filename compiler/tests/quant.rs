@@ -51,6 +51,16 @@ fn the_cases_are_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 9.820b: the vector kernels (`U8x16.dot_i8`, `I32x4.sum`) against the loops of the contract on 1,000 random rows of each format, and the digest of the results against the model of `tools/gen_quant.py`.
+#[test]
+fn the_vector_kernels_equal_the_loops_on_the_interpreter() {
+    let dir = package("quant-kernels-interp");
+    let o = common::siq_in(&dir, &["run", "src/quant_cases.sq", "--", "kernels_small"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert_lines(&o.stdout, "interpreter", "kernels_small");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_laws_and_the_known_values_hold() {
     let dir = package("quant-props");
@@ -72,6 +82,10 @@ fn the_cases_are_the_same_natively_for_every_number_of_threads() {
         assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
         assert_lines(&common::text(&ran.stdout), &format!("native, {threads} threads"), "full");
     }
+    // The vector kernels equal the loops on 10,000 random rows of each format (the line also holds the digest the model gives).
+    let ran = common::output_within(Command::new(&exe).arg("kernels").current_dir(&dir)).unwrap();
+    assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "kernels");
+    assert_lines(&common::text(&ran.stdout), "native kernels", "kernels");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -103,6 +117,10 @@ fn the_cases_are_the_same_on_wasm() {
             let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).arg("full").output().unwrap();
             assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
             assert_lines(&common::text(&ran.stdout), "wasm", "full");
+            // On wasm the kernels are the scalar loops (no vectors there): the same digests, so the model agrees with both.
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).arg("kernels").output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_lines(&common::text(&ran.stdout), "wasm kernels", "kernels");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

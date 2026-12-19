@@ -9,6 +9,7 @@
 //   (round to nearest even) and read back as the `F32` the dot product uses (the stored one, as ggml does). `x` must be finite.
 // - A block of a dot product: `isum` = the sum over the 32 elements of `w * a`, an exact integer (at most 2^19 in size), `s = wd * ad` (two scales read from `F16`, one `F32` product), `t = F32(isum) * s`
 //   (one product; `F32(isum)` is exact because |isum| < 2^24), and the row is `acc = acc + t` over the blocks in index order from `acc = 0.0`. Nothing else is summed in another order.
+//   The integer sum is exact, so how it is made does not matter (9.820b: `U8x16.dot_i8` and `I32x4.sum` where the target has vectors, the loops `dot_q8_scalar` and `dot_q4_scalar` elsewhere): the `F32` steps above are one code for both.
 // - Rows of a matrix are independent, so a split of the rows over threads (`matvec`: parts of `ROW_CHUNK` rows by `task.par_map`) cannot change a bit.
 // - `rmsnorm`: `ss` = the sum of `x[i] * x[i]` in index order (one rounded product, one rounded sum each), `r = 1 / sqrt(ss / n + eps)`, `y[i] = (x[i] * r) * w[i]`. `softmax`: `m` the greatest, `e[i] = exp(x[i] - m)`,
 //   `s` = the sum of the `e[i]` in index order, `y[i] = e[i] / s`. `silu(x) = x / (1 + exp(-x))`; `gelu(x) = 0.5 * x * (1 + tanh(u))` with `u = 0.7978845608028654 * (x + 0.044715 * x * x * x)` (the `F32`
@@ -43,6 +44,7 @@ pub d:Buf[F32]
 pub q:Buf[I8]
 }
 // The `F32` of a half-precision code (0 to 65535), exact; the same value as `fp.Fp16.decode`, without the call into the generic conversion.
+@inline
 fn half(code:Int)->F32!noalloc{
 let sign=(code>>15)&1
 let e=(code>>10)&31
@@ -130,8 +132,60 @@ cols/32*18
 }
 }
 /// The dot product of the `Q8_0` row that starts at byte `at` of `w` (`blocks` blocks) with the first `blocks` blocks of `a`, in the order of the contract. The caller keeps the row and the activation
-/// inside their bytes (`matvec` checks it); outside them a trap tells it.
+/// inside their bytes (`matvec` checks it); outside them a trap tells it. The integer sum of a block is made by `U8x16.dot_i8` (two 16-byte products and one sum of the lanes) where the target has vectors
+/// (every target but WebAssembly) and by the loop of `dot_q8_scalar` elsewhere: the same bits, the block order and the `F32` steps being the same code.
 pub fn dot_q8(w:Bytes,at:Int,a:quant.Act,blocks:Int)->F32{
+if Int.simd_ok(){
+let aq=a.q
+let ad=a.d
+var acc:F32=0.0
+for b in 0..blocks{
+let o=at+b*34
+let wd=quant.half(w.byte_at(o)|(w.byte_at(o+1)<<8))
+let qa=b*32
+let t=U8x16.load(w,o+2).dot_i8(U8x16.load_buf(aq,qa)).wrap_add(U8x16.load(w,o+18).dot_i8(U8x16.load_buf(aq,qa+16)))
+let isum=t.sum()
+let s:F32=wd*ad[b]
+acc=acc+isum.to[F32]()*s
+}
+acc
+}else{
+quant.dot_q8_scalar(w,at,a,blocks)
+}
+}
+/// The same for a `Q4_0` row (18 bytes a block). The nibbles are made bytes by `&` and `wrap_sub` (a vector has no shift): the low ones minus 8, the high ones as `16 * (hi - 8)` (`(v & 0xF0) - 0x80`), whose
+/// product sum is 16 times the true one, exactly, and is shifted down once per block after the lanes are added.
+pub fn dot_q4(w:Bytes,at:Int,a:quant.Act,blocks:Int)->F32{
+if Int.simd_ok(){
+let aq=a.q
+let ad=a.d
+let m15=U8x16.splat(15)
+let m240=U8x16.splat(240)
+let e8=U8x16.splat(8)
+let e128=U8x16.splat(128)
+var acc:F32=0.0
+for b in 0..blocks{
+let o=at+b*18
+let wd=quant.half(w.byte_at(o)|(w.byte_at(o+1)<<8))
+let qa=b*32
+let v=U8x16.load(w,o+2)
+let lo=(v&m15).wrap_sub(e8).dot_i8(U8x16.load_buf(aq,qa))
+let hi=(v&m240).wrap_sub(e128).dot_i8(U8x16.load_buf(aq,qa+16))
+let l2=lo.wrap_add(lo)
+let l4=l2.wrap_add(l2)
+let l8=l4.wrap_add(l4)
+let t=l8.wrap_add(l8).wrap_add(hi)
+let isum=t.sum()>>4
+let s:F32=wd*ad[b]
+acc=acc+isum.to[F32]()*s
+}
+acc
+}else{
+quant.dot_q4_scalar(w,at,a,blocks)
+}
+}
+/// The reference loop of `dot_q8`: element by element, in `Int`. Kept as the oracle of the vector kernel (and what runs on WebAssembly); the same bits as `dot_q8`.
+pub fn dot_q8_scalar(w:Bytes,at:Int,a:quant.Act,blocks:Int)->F32{
 let aq=a.q
 let ad=a.d
 var acc:F32=0.0
@@ -149,8 +203,8 @@ acc=acc+isum.to[F32]()*s
 }
 acc
 }
-/// The same for a `Q4_0` row (18 bytes a block).
-pub fn dot_q4(w:Bytes,at:Int,a:quant.Act,blocks:Int)->F32{
+/// The reference loop of `dot_q4` (see `dot_q8_scalar`).
+pub fn dot_q4_scalar(w:Bytes,at:Int,a:quant.Act,blocks:Int)->F32{
 let aq=a.q
 let ad=a.d
 var acc:F32=0.0

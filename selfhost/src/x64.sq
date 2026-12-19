@@ -2095,6 +2095,91 @@ self.vop(Vop.VEq,Pk.PkB,tmp,src)
 self.vop(Vop.VEq,Pk.PkD,dst,dst)
 self.vop(Vop.VXor,Pk.PkD,dst,tmp)
 }
+// The signed-byte dot product of two vectors (`U8x16.dot_i8`, 9.820b): `dst` = the four 32-bit lanes, lane `k` the sum of `a[i] * b[i]` over `i` in `2k`, `2k+1`, `2k+8`, `2k+9`
+// (`a` is `dst`, `b` is `src`, both read as signed bytes; |lane| is at most 4 * 128 * 128). `src`, `t1` and `t2` are overwritten. x86-64 (SSE2): the bytes widened to words
+// (`punpck` with itself, then `psraw 8`), `pmaddwd` on the low halves and on the high halves, the two added. AArch64: `smull` and `smull2` on the halves, `saddlp` and `sadalp`
+// into one register, the same lanes. No saturation anywhere.
+pub fn vdot_i8(mut self,dst:Int,src:Int,t1:Int,t2:Int){
+if self.rv{
+self.rv_vdot_i8(dst,src)
+return
+}
+if self.arm{
+let d=a64.fpr(dst)
+let s=a64.fpr(src)
+let u=a64.fpr(t1)
+let v=a64.fpr(t2)
+self.word(a64.simd3(237027328,u,d,s))
+self.word(a64.simd_pairs(false,v,u))
+self.word(a64.simd3(1310769152,u,d,s))
+self.word(a64.simd_pairs(true,v,u))
+self.word(a64.simd3(1319115776,d,v,v))
+return
+}
+self.movaps_rr(t1,dst)
+self.punpckbw(false,t1)
+self.psraw(t1,8)
+self.movaps_rr(t2,src)
+self.punpckbw(false,t2)
+self.psraw(t2,8)
+self.pmaddwd(t1,t2)
+self.punpckbw(true,dst)
+self.psraw(dst,8)
+self.punpckbw(true,src)
+self.psraw(src,8)
+self.pmaddwd(dst,src)
+self.vop(Vop.VAdd,Pk.PkD,dst,t1)
+}
+// `dst` (a general register) = the exact sum of the four signed 32-bit lanes of `src` (`I32x4.sum`, 9.820b); `src` and the two scratch registers are overwritten. x86-64 (SSE2): the lanes widened to
+// 64 bits (the sign from `psrad 31`, interleaved), the two halves added, the two lanes added; AArch64: `saddlv`; RISC-V: shifts.
+pub fn vsum_i32(mut self,dst:Int,src:Int,t1:Int,t2:Int){
+if self.rv{
+self.rv_vsum_i32(dst,src)
+return
+}
+if self.arm{
+self.word(a64.simd_saddlv(a64.fpr(t1),a64.fpr(src)))
+self.word(a64.fmov_gen(false,a64.gpr(dst),a64.fpr(t1)))
+return
+}
+self.movaps_rr(t1,src)
+self.psrad(t1,31)
+self.movaps_rr(t2,src)
+self.punpckdq(false,src,t1)
+self.punpckdq(true,t2,t1)
+self.vop(Vop.VAdd,Pk.PkQ,src,t2)
+self.pshufd(t2,src,238)
+self.vop(Vop.VAdd,Pk.PkQ,src,t2)
+self.movq_rx(dst,src)
+}
+fn rv_vsum_i32(mut self,dst:Int,src:Int){
+let d=rv64.gpr(dst)
+self.rv_kill(d)
+self.word(rv64.fmv_to_int(true,rv64.T0,src))
+self.word(rv64.fmv_to_int(true,rv64.T1,16+src))
+self.word(rv64.slli(rv64.T2,rv64.T0,32))
+self.word(rv64.srai(rv64.T2,rv64.T2,32))
+self.word(rv64.srai(rv64.T0,rv64.T0,32))
+self.word(rv64.add(rv64.T2,rv64.T2,rv64.T0))
+self.word(rv64.slli(rv64.T0,rv64.T1,32))
+self.word(rv64.srai(rv64.T0,rv64.T0,32))
+self.word(rv64.add(rv64.T2,rv64.T2,rv64.T0))
+self.word(rv64.srai(rv64.T1,rv64.T1,32))
+self.word(rv64.add(d,rv64.T2,rv64.T1))
+}
+// x86-64 only: the bytes of the low (or high) half of `r` each doubled into a word (`punpcklbw r, r`, `punpckhbw r, r`).
+fn punpckbw(mut self,high:Bool,r:Int){
+self.emit(102,false,false,[15,if high{104}else{96}],r,Rm.RReg(r),false,0)
+}
+// x86-64 only: the 16-bit lanes of `dst` shifted right, arithmetically, by `n` (`psraw`).
+fn psraw(mut self,dst:Int,n:Int){
+self.emit(102,false,false,[15,113],4,Rm.RReg(dst),false,1)
+self.byte(n)
+}
+// x86-64 only: `dst` = the products of the signed 16-bit lanes of `dst` and `src`, adjacent pairs added into 32-bit lanes (`pmaddwd`).
+fn pmaddwd(mut self,dst:Int,src:Int){
+self.emit(102,false,false,[15,245],dst,Rm.RReg(src),false,0)
+}
 // x86-64 only (the other targets move lanes of a list one at a time): `dst` = the two floats of the low half of `src` as
 // doubles.
 pub fn cvtps2pd(mut self,dst:Int,src:Int){
@@ -4916,6 +5001,48 @@ if k>0{
 self.word(rv64.slli(rv64.T2,rv64.T2,k))
 }
 self.word(rv64.or_(d,d,rv64.T2))
+}
+}
+// `vdot_i8` on RISC-V (no vector unit: the two 64-bit halves of each vector live in two registers): every product of two signed bytes by shifts and `mul`, each lane summed in `F2`
+// (the second lane of a half shifted 32 bits up before it is added, so the first lane is cut to 32 bits first).
+fn rv_vdot_i8(mut self,dst:Int,src:Int){
+self.word(rv64.fmv_to_int(true,rv64.T0,dst))
+self.word(rv64.fmv_to_int(true,rv64.T1,16+dst))
+self.word(rv64.fmv_to_int(true,rv64.T2,src))
+self.word(rv64.fmv_to_int(true,rv64.T3,16+src))
+let acc=rv64.F2
+let ea=rv64.T4
+let eb=rv64.F1
+for h in 0..2{
+self.word(rv64.addi(acc,rv64.ZERO,0))
+for m in 0..2{
+let k=2*h+m
+for q in 0..4{
+let i=if q<2{2*k+q}else{2*k+8+q-2}
+let ra=if i<8{rv64.T0}else{rv64.T1}
+let rb=if i<8{rv64.T2}else{rv64.T3}
+let sh=56-8*(i%8)
+if sh>0{
+self.word(rv64.slli(ea,ra,sh))
+self.word(rv64.srai(ea,ea,56))
+self.word(rv64.slli(eb,rb,sh))
+self.word(rv64.srai(eb,eb,56))
+}else{
+self.word(rv64.srai(ea,ra,56))
+self.word(rv64.srai(eb,rb,56))
+}
+self.word(rv64.mul(ea,ea,eb))
+if m==1{
+self.word(rv64.slli(ea,ea,32))
+}
+self.word(rv64.add(acc,acc,ea))
+}
+if m==0{
+self.word(rv64.slli(acc,acc,32))
+self.word(rv64.srli(acc,acc,32))
+}
+}
+self.word(rv64.fmv_from_int(true,16*h+dst,acc))
 }
 }
 fn rv_nosimd(mut self){
