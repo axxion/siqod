@@ -326,8 +326,9 @@ fn a_simulated_test_may_not_touch_the_real_world_unless_allowed() {
     // Allowed, it passes; without --sim there is nothing to refuse.
     let ok = sim(&dir, "leak.sq", &["--filter", "reads a file", "--sim-allow", "fs", "--sim-runs", "3"]);
     assert_eq!(ok.status, 0, "{}{}", ok.stdout, ok.stderr);
+    // (A plain `siq test` runs the test in a directory of its own, where `secret.txt` is not: the test fails there, and nothing is refused as a touch of the real world.)
     let plain = siq_in(&dir, &["test", "leak.sq", "--filter", "reads a file"]);
-    assert_eq!(plain.status, 0, "{}{}", plain.stdout, plain.stderr);
+    assert!(!plain.stdout.contains("touched the real") && !plain.stderr.contains("touched the real"), "{}{}", plain.stdout, plain.stderr);
     // The other effects.
     let other = common::program(
         "other.sq",

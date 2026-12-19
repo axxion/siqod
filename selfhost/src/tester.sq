@@ -186,7 +186,76 @@ err(_)=>""
 }
 }
 // Runs one test or property of the program on `it`, with what it printed.
-fn run_one(mut it:interp.Interp,file:Str,t:lower.TestInfo,dir:Str)->Ran!time!fs{
+// `p` as a path from the root: a path with a root is as it is, the others are put after the current directory.
+fn absolute(p:Str)->Str!unsafe!ffi{
+if p.starts_with("/")or p.starts_with("\\")or(p.byte_len()>=2 and p.byte_slice(1,2)==":"){
+return p
+}
+let here=build.cwd().replace("\\","/")
+let rest=if p.starts_with("./"){p.byte_slice(2,p.byte_len())}else{p}
+if rest=="."or rest==""{here}else{"{here}/{rest}"}
+}
+// The directory of the package whose tests run (the root of the package, or the directory of the file), as a path from the root: the tests find their files there (`SIQ_PACKAGE_DIR`).
+fn package_dir(file:Str)->Str!fs!unsafe!ffi{
+absolute(benchcli.base_of(file))
+}
+// Takes `path` away with all that is in it. A link (a symbolic link or a junction) is taken away and not followed: what it leads to is not the test's.
+fn remove_tree(path:Str)!fs{
+match fs.list_dir(path){
+ok(names)=>{
+for n in names{
+let child="{path}/{n}"
+let linked=match fs.is_link(child){
+ok(b)=>b
+err(_)=>false
+}
+if linked{
+let _l=fs.remove(child)
+}else{
+match fs.metadata(child){
+ok(m)=>{
+if m.is_dir{
+remove_tree(child)
+}else{
+let _f=fs.remove(child)
+}
+}
+err(_)=>{
+let _f=fs.remove(child)
+}
+}
+}
+}
+}
+err(_)=>{}
+}
+let _d=fs.remove(path)
+}
+// A name for the directory of one test run on the interpreter: in the temporary directory of the system, never made until a test uses a relative path.
+fn scratch_name()->Str!env!net!unsafe!time{
+let root=if env.get("TEMP")!=none{env.get("TEMP").unwrap_or("")}else if env.get("TMP")!=none{env.get("TMP").unwrap_or("")}else{env.get("TMPDIR").unwrap_or("/tmp")}
+let bytes=net.sys_random(8)
+var tag=""
+for i in 0..bytes.len(){
+let h=bytes[i].hex()
+tag="{tag}{if h.byte_len()<2{"0"}else{""}}{h}"
+}
+"{root.replace("\\","/")}/siq-test-{time.unix_millis()}-{tag}"
+}
+fn run_one(mut it:interp.Interp,file:Str,t:lower.TestInfo,dir:Str)->Ran!time!fs!env!net!unsafe!ffi{
+// The test runs in a working directory of its own (see `host.rooted`), taken away when it ends.
+let saved=it.host
+let cwd=scratch_name()
+it.host=host.rooted(saved,cwd,package_dir(file))
+let r=run_one_plain(mut it,file,t,dir)
+it.host=saved
+if fs.exists(cwd){
+remove_tree(cwd)
+}
+r
+}
+// `run_one` without a directory of its own: `--sim` runs on a simulated world, and what it lets through to the real one (`--sim-allow`) is the process's own directory, as before.
+fn run_one_plain(mut it:interp.Interp,file:Str,t:lower.TestInfo,dir:Str)->Ran!time!fs{
 let _before=take_output(mut it)
 var r=run_one_raw(mut it,file,t,dir)
 r.out=take_output(mut it)
@@ -428,6 +497,7 @@ not t.is_prop and not t.is_fuzz and not t.is_bench
 struct NJob{
 exe:Str
 work:Str
+pkg:Str
 windows:Bool
 nums:List[Int]
 next:Atomic[Int]
@@ -438,21 +508,29 @@ fn quoted(s:Str)->Str{
 fn le32(b:Bytes,at:Int)->Int{
 b.byte_at(at)|(b.byte_at(at+1)<<8)|(b.byte_at(at+2)<<16)|(b.byte_at(at+3)<<24)
 }
-// Runs test `num` in a child process and reads the counters it wrote.
+// Runs test `num` in a child process and reads the counters it wrote. The child's working directory is a new empty directory of its own (`cwd-NUM` in the directory of the run), taken away with all that is in it when
+// the test is over, and `SIQ_PACKAGE_DIR` names the directory of the package, where the files of the test are: the files a test makes with a relative name are its own, not those of the package or of another run.
+// Every path the child is given is a path from the root (it is started in another directory).
 fn native_one(j:NJob,num:Int)->NRun!fs!unsafe!ffi!time!env!proc{
 let start=time.now()
-let out="{j.work}/cov-{num}.bin"
-let sout="{j.work}/cov-{num}.out"
-let serr="{j.work}/cov-{num}.err"
+let work=absolute(j.work)
+let exe=absolute(j.exe)
+let out="{work}/cov-{num}.bin"
+let sout="{work}/cov-{num}.out"
+let serr="{work}/cov-{num}.err"
+let cwd="{work}/cwd-{num}"
+remove_tree(cwd)
+let cwd_made=fs.create_dir(cwd).is_ok()
 let _gone=fs.remove(out)
 // The program is started directly, without a shell (`direct.sq`); the shell with its redirections stays as the way out when that is not possible.
 var status=0
 var said=""
 var printed=""
-var line="{quoted(j.exe)} --test {num} --out {quoted(out)} < {if j.windows{"NUL"}else{"/dev/null"}} > {quoted(sout)} 2> {quoted(serr)}"
+let go=if not cwd_made{""}else if j.windows{"cd /d {quoted(cwd)} && set \"SIQ_PACKAGE_DIR={j.pkg}\" && "}else{"cd '{cwd.replace("'","'\\''")}' && SIQ_PACKAGE_DIR='{j.pkg.replace("'","'\\''")}' "}
+var line="{go}{quoted(exe)} --test {num} --out {quoted(out)} < {if j.windows{"NUL"}else{"/dev/null"}} > {quoted(sout)} 2> {quoted(serr)}"
 var refused=""
-var launched="started directly, with no shell, as `{quoted(j.exe)} --test {num} --out {quoted(out)}`"
-match direct.capture(j.exe,["--test","{num}","--out",out],j.windows){
+var launched="started directly, with no shell, in `{cwd}`, as `{quoted(exe)} --test {num} --out {quoted(out)}`"
+match direct.capture_in(exe,["--test","{num}","--out",out],[("SIQ_PACKAGE_DIR",j.pkg)],false,if cwd_made{cwd}else{""},j.windows){
 ok(c)=>{
 status=c.status
 said=c.err.trim()
@@ -500,6 +578,7 @@ err(_)=>{}
 let _a=fs.remove(out)
 let _b=fs.remove(sout)
 let _c=fs.remove(serr)
+remove_tree(cwd)
 // A Windows status below zero is a number of the system (0xC0000005 is an access violation, 0xC00000FD a stack that ran out): its hex form is what a crash report names.
 let shown=if j.windows and status<0{"{status} (0x{(status+4294967296).hex()})"}else{"{status}"}
 let crashed=status!=0 and said=="" and printed=="" and (if j.windows{status<0}else{status==-1})
@@ -596,7 +675,7 @@ var nums:List[Int]=[]
 for id in ids{
 nums.push(number.get(id).unwrap_or(-1))
 }
-let job=NJob{exe:exe,work:scratch,windows:target==codegen.TARGET_WINDOWS,nums:nums,next:Atomic.new(0)}
+let job=NJob{exe:exe,work:scratch,pkg:package_dir(main_path),windows:target==codegen.TARGET_WINDOWS,nums:nums,next:Atomic.new(0)}
 let ran_native=native_children(job,ids.len(),jobs)
 var it=interp.new_runner(p.0,p.1,host.capturing(host.make([],false)))
 it.src=some(src)
@@ -854,7 +933,7 @@ var crashed_native=0
 var crash_text=""
 let inside=run_dir!=""and exe=="{run_dir}/siq-test{ext}"
 if ready{
-let job=NJob{exe:exe,work:run_dir,windows:target==codegen.TARGET_WINDOWS,nums:nums,next:Atomic.new(0)}
+let job=NJob{exe:exe,work:run_dir,pkg:package_dir(main_path),windows:target==codegen.TARGET_WINDOWS,nums:nums,next:Atomic.new(0)}
 ran_native=native_children(job,ids.len(),jobs)
 for k in 0..ids.len(){
 match ran_native.get(k){
@@ -1069,7 +1148,7 @@ _=>{}
 fn run_sim_one(mut it:interp.Interp,mut it2:interp.Interp,file:Str,t:lower.TestInfo,dir:Str,base:host.Host,seeds:List[Int],o:SimOpts)->Ran!time!fs{
 it.host=base
 if t.is_fuzz or t.is_prop{
-return run_one(mut it,file,t,dir)
+return run_one_plain(mut it,file,t,dir)
 }
 let mode=if t.sim_off{"off"}else if t.sim_once and t.sim_clean{"once, clean"}else if t.sim_once{"once"}else if t.sim_clean{"clean"}else{""}
 if t.sim_off{
@@ -1089,7 +1168,7 @@ it.keep_on=kd!=""
 it.kept_fs=[]
 let w=simhost.make(base,s,keep,o.allow,t.sim_clean,o.race)
 it.host=w.host
-let r=run_one(mut it,file,t,dir)
+let r=run_one_plain(mut it,file,t,dir)
 it.host=base
 it.keep_on=false
 if kd!=""{
@@ -1109,7 +1188,7 @@ let _w=fs.append_text(o.trace,"{head}{body}")
 if o.verify{
 let w2=simhost.make(base,s,true,o.allow,t.sim_clean,o.race)
 it2.host=w2.host
-let r2=run_one(mut it2,file,t,dir)
+let r2=run_one_plain(mut it2,file,t,dir)
 it2.host=base
 let why=not_the_same(w,w2,r,r2)
 if why!=""{
@@ -1127,7 +1206,7 @@ it2.keep_on=true
 it2.kept_fs=[]
 let wk=simhost.make(base,s,false,o.allow,t.sim_clean,o.race)
 it2.host=wk.host
-let _again=run_one(mut it2,file,t,dir)
+let _again=run_one_plain(mut it2,file,t,dir)
 it2.host=base
 it2.keep_on=false
 write_kept(it2.left_fs(),kept)

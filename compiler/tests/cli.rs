@@ -2115,3 +2115,46 @@ fn a_runaway_recursion_prints_a_short_trace() {
     assert!(full.stderr.lines().count() > 1000, "{} lines", full.stderr.lines().count());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T10-14: a test runs in a working directory of its own (an empty scratch directory, taken away after it), on the interpreter and with `--native`: the files it makes with a relative name are not in the package, two
+/// runs at once do not meet, and the package is `env.get("SIQ_PACKAGE_DIR")`.
+#[test]
+fn a_test_runs_in_a_working_directory_of_its_own() {
+    let dir = scratch("test-cwd");
+    write(&dir, "siq.toml", "[package]\nname = \"cwd\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n");
+    write(&dir, "fixture.txt", "from the package");
+    write(
+        &dir,
+        "src/main.sq",
+        "use std.fs\nuse std.env\nfn main() {\n    print(\"main\")\n}\n\
+         test \"writes a relative file and reads it back\" {\n    var k = 0\n    while k < 40 {\n        let token = \"{k}-{env.get(\"SIQ_PACKAGE_DIR\").unwrap_or(\"?\").len()}\"\n        fs.write_text(\"probe_rel.txt\", token).unwrap()\n        var s = 0\n        while s < 20000 {\n            s += 1\n        }\n        assert fs.read_text(\"probe_rel.txt\").unwrap() == token\n        k += 1\n    }\n    fs.create_dir(\"sub\").unwrap()\n    fs.write_text(\"sub/a.txt\", \"x\").unwrap()\n}\n\
+         test \"the package is where SIQ_PACKAGE_DIR says\" {\n    let root = env.get(\"SIQ_PACKAGE_DIR\").unwrap()\n    assert fs.read_text(\"{root}/fixture.txt\").unwrap() == \"from the package\"\n    assert not fs.exists(\"fixture.txt\")\n    assert not fs.exists(\"probe_rel.txt\")\n}\n",
+    );
+    for flags in [vec!["test"], vec!["test", "--native"]] {
+        // two runs at the same time, in the same package
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let d = dir.clone();
+                let f: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+                std::thread::spawn(move || {
+                    let args: Vec<&str> = f.iter().map(|s| s.as_str()).collect();
+                    siq(&d, &args)
+                })
+            })
+            .collect();
+        for h in handles {
+            let o = h.join().unwrap();
+            assert_eq!(o.status, 0, "{flags:?}: {}\n{}", o.stdout, o.stderr);
+            assert!(o.stdout.contains("2 passed, 0 failed"), "{flags:?}: {}", o.stdout);
+        }
+        assert!(!dir.join("probe_rel.txt").exists() && !dir.join("sub").exists(), "{flags:?}: a test left its files in the package");
+    }
+    // nothing of the runs is left in the temporary directory or beside the program
+    if let Ok(rd) = std::fs::read_dir(dir.join("target/native-test")) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            assert!(n.starts_with("siq-test-"), "left behind: {n}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
