@@ -432,7 +432,14 @@ run_case() {
         if [ "$expect_mode" != "headless-nokbd" ]; then sleep 0.3; fi
         printf "screendump %s\n" "$ppm"
         sleep 0.3
-        if [ "$expect_mode" = "headless-nokbd" ] || [ "$expect_mode" = "hub-kbd" ]; then
+        if [ "$expect_mode" = "headless-nokbd" ]; then
+          # The screendump above is taken at KBD_NONE; quit only once the shell has printed its marker (or the guest powered itself off
+          # with exit 80, which ends QEMU and makes the writes below harmless). A fixed delay here raced the shell start-up.
+          wait_for_pattern "$log" "SHELL_READY" 900 || true
+          sleep 0.3
+          printf "quit\n"
+          sleep 0.5
+        elif [ "$expect_mode" = "hub-kbd" ]; then
           printf "quit\n"
           sleep 0.5
         else
