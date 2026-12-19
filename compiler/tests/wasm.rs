@@ -18,6 +18,9 @@ fn corpus() -> Vec<PathBuf> {
         here.sort();
         files.extend(here);
     }
+    // `lib/regex_kernel.sq` prints whether the interpreter's regex kernel is on (`kernel 1` there, `kernel 0` on `wasm` and natively: they have none), so
+    // it differs from the interpreter on that first line by design; `tests/regex_kernel.rs` (`the_same_digest_on_wasm`) runs it on `wasm` and compares the rest.
+    files.retain(|p| p.file_name().is_none_or(|n| n != "regex_kernel.sq"));
     files
 }
 
