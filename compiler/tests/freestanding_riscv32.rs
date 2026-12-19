@@ -1,4 +1,4 @@
-//! The `freestanding-riscv32` target, the chip toolchain (`docs/mcu-design.md`, 9.454): programs of integers (`Int` as two words), `Bool`
+//! The `freestanding-riscv32` target, the chip toolchain (`docs/mcu-design.md`, 9.454): programs of integers (`Int` as two words, the narrow types as one), `Bool`
 //! and text constants with no heap become an ELF32 for the `virt` machine of QEMU (`qemu-system-riscv32 -machine virt -bios none -kernel`), end it with their
 //! status (the test finisher) and write what they print and the message of a trap to its UART. The programs of `freestanding32/` give the status and the text the
 //! interpreter gives. The image checks run everywhere; the runs are skipped where there is no `qemu-system-riscv32`.
@@ -86,6 +86,28 @@ const FRAME: &str = include_str!("freestanding32/frame.sq");
 const NOALLOC: &str = include_str!("freestanding32/noalloc.sq");
 const TEXT: &str = include_str!("freestanding32/text.sq");
 const STACKARGS: &str = include_str!("freestanding32/stackargs.sq");
+const NARROW: &str = include_str!("freestanding32/narrow.sq");
+
+/// The narrow integer types: name, width, signed.
+const NARROW_TYPES: [(&str, u32, bool); 6] = [("I8", 8, true), ("U8", 8, false), ("I16", 16, true), ("U16", 16, false), ("I32", 32, true), ("U32", 32, false)];
+
+/// `narrow.sq` for one type.
+fn narrow_program(ty: &str, bits: u32, signed: bool) -> String {
+    let (lo, hi, off): (i64, i64, i64) = if signed { (-(1 << (bits - 1)), (1 << (bits - 1)) - 1, 1 << (bits - 1)) } else { (0, (1i64 << bits) - 1, 0) };
+    let neg = if signed { "r=mix(r,(-a).to[Int]())" } else { "r=mix(r,0)" };
+    let hsub = if signed { "(ha-hb)" } else { "((ha+hb)-hb)" };
+    NARROW
+        .replace("HSUB", hsub)
+        .replace("TY", ty)
+        .replace("BITS", &bits.to_string())
+        .replace("MASK", &((1i64 << bits) - 1).to_string())
+        .replace("OFF", &off.to_string())
+        .replace("LO", &format!("({lo})"))
+        .replace("HI", &hi.to_string())
+        .replace("NEG", neg)
+        .replace("SQ", &(1i64 << ((bits - 1) / 2)).to_string())
+}
+
 /// ELF32, little endian, RISC-V, a read-and-execute segment at the start of the RAM of the machine entered at its first word and a read-only one after it for the
 /// texts, no segment writable, no flags (soft float, no compressed instructions written), and the symbol table of the functions.
 #[test]
@@ -128,7 +150,8 @@ fn the_image_is_an_elf32_for_riscv() {
 /// The image is only the instructions of the I and M extensions: `objdump` (when there is one that knows RISC-V) decodes every word, with no atomic or float instruction.
 #[test]
 fn the_code_is_rv32im_only() {
-    let images = vec![build(EDGE.replace("BYTE", "0").as_str()), build(TEXT), build(STACKARGS)];
+    let mut images = vec![build(EDGE.replace("BYTE", "0").as_str()), build(TEXT), build(STACKARGS)];
+    images.extend(NARROW_TYPES.iter().map(|&(t, b, s)| build(&narrow_program(t, b, s))));
     for image in images {
         let p_off = word(&image, 52 + 4, 4) as usize;
         let filesz = word(&image, 52 + 16, 4) as usize;
@@ -179,6 +202,24 @@ fn text_and_stack_arguments_equal_the_interpreter() {
     same_as_interpreter("stack arguments", STACKARGS);
 }
 
+/// Every operation of every narrow integer type (one word each) on random values and on the edges of the type, and the conversions between the types, give the
+/// interpreter's 64-bit digest, written as 16 hexadecimal digits.
+#[test]
+fn narrow_integers_equal_the_interpreter() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv32");
+        return;
+    }
+    for (ty, bits, signed) in NARROW_TYPES {
+        let src = narrow_program(ty, bits, signed);
+        let (status, uart) = boot(&build(&src));
+        let (out, trap, istatus) = interpreted_run(&src);
+        assert_eq!((trap, istatus), (None, 0), "{ty}");
+        assert_eq!(out.trim().len(), 16, "{ty}: a digest of 16 digits: {out}");
+        assert_eq!((status, uart), (0, out), "{ty}");
+    }
+}
+
 /// A trap writes its message to the UART and ends the machine with 101, as the other targets do; the messages are the interpreter's, numbers included.
 #[test]
 fn traps_end_the_machine_with_101_and_a_message() {
@@ -211,6 +252,43 @@ fn traps_end_the_machine_with_101_and_a_message() {
     same_as_interpreter("byte_at", src);
     let src = "fn main()->Int{\nlet s=\"abc\"\nvar i=0\nwhile i<7{\ni+=1\n}\ns.byte_at(i-8)\n}\n";
     same_as_interpreter("byte_at negative", src);
+}
+
+/// The narrow types trap as the interpreter does: an overflow names the type, a conversion that does not fit names the number and the type, a shift names its count
+/// and the width, a division by zero is the same.
+#[test]
+fn narrow_integers_trap_like_the_interpreter() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv32");
+        return;
+    }
+    let mut cases: Vec<(String, String)> = Vec::new();
+    for (ty, bits, signed) in NARROW_TYPES {
+        let (lo, hi): (i64, i64) = if signed { (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) } else { (0, (1i64 << bits) - 1) };
+        let prelude = format!(
+            "fn zero(n:Int)->Int{{\nvar i=0\nwhile i<n{{\ni+=1\n}}\ni-n\n}}\nfn main()->Int{{\nlet z=zero(5)\nlet mx=({hi}+z).to[{ty}]()\nlet mn=({lo}+z).to[{ty}]()\nlet one=(1+z).to[{ty}]()\nlet zt=z.to[{ty}]()\n"
+        );
+        let mut bodies: Vec<String> = vec!["(mx+one).to[Int]()".into(), "(mn-one).to[Int]()".into(), "(mx*(one+one)).to[Int]()".into(), format!("({}+z).to[{ty}]().to[Int]()", hi + 1), format!("({}+z).to[{ty}]().to[Int]()", lo - 1)];
+        if signed {
+            bodies.push("(-mn).to[Int]()".into());
+            bodies.push("(mn/((z-1).to[".to_string() + ty + "]())).to[Int]()");
+        }
+        if ty == "I8" || ty == "U32" {
+            bodies.push(format!("(mx<<(z+{bits})).to[Int]()"));
+            bodies.push("(mx>>(z-1)).to[Int]()".into());
+            bodies.push("(mx/zt).to[Int]()".into());
+            bodies.push("(mx%zt).to[Int]()".into());
+        }
+        for body in bodies {
+            cases.push((format!("{ty} {body}"), format!("{prelude}{body}\n}}\n")));
+        }
+    }
+    for (name, src) in cases {
+        let (_, trap, istatus) = interpreted_run(&src);
+        assert_eq!(istatus, 101, "{name}: the interpreter traps");
+        same_as_interpreter(&name, &src);
+        assert!(trap.is_some(), "{name}");
+    }
 }
 
 /// Recursion that outgrows the stack traps (101 and a message) instead of writing over the code.

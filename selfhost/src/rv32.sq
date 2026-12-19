@@ -3,13 +3,14 @@
 //
 // This is not the x86-64 translation of `rv64.sq`: `Int` is 64 bits, so an `Int` here is a pair of 32-bit words (low word in the lower register or the
 // lower address) and every operation is written out for the pair, with the traps of the other targets (overflow of `+ - * / neg`, a shift outside 0 to
-// 63, a division by zero).  A text is a pair too (address, length): a text
+// 63, a division by zero). The narrow integer types (`I8 I16 I32 U8 U16 U32`) are one word each, always in canonical form (sign-extended for the signed
+// types, zero-extended for the unsigned ones), with the range check and the messages of the interpreter. A text is a pair too (address, length): a text
 // constant lives in the read-only part of the image, and nothing can build another, so there is nothing to free. What is supported: integers, `Bool`,
-// text constants (`print`, `io.write`, `Str.byte_len`, `Str.byte_at`), comparisons, calls, branches, loops, `proc.exit`.
+// text constants (`print`, `io.write`, `Str.byte_len`, `Str.byte_at`), conversions with `to`, comparisons, calls, branches, loops, `proc.exit`.
 // Everything else is refused with a line that names it.
 //
 // Calling convention: the ilp32 convention of the RISC-V psABI. A value of two words (an `Int`, a text) travels in an aligned pair of argument registers
-// (a0:a1, a2:a3, a4:a5, a6:a7, the low word in the lower one), a word (`Bool`) in one; the result is in a0 (a0:a1 for two words).
+// (a0:a1, a2:a3, a4:a5, a6:a7, the low word in the lower one), a word (`Bool`, a narrow integer) in one; the result is in a0 (a0:a1 for two words).
 // What does not fit the eight registers goes on the stack at the bottom of the frame of the caller (a word in 4 bytes, two words in 8 aligned bytes).
 // Nothing uses the saved registers, so nothing needs saving but `ra`.
 //
@@ -60,6 +61,7 @@ fn kind_of(t:types.Ty)->Int{
 match t{
 TInt(I64)=>K_PAIR
 TInt(U64)=>K_BAD
+TInt(_)=>K_WORD
 TBool=>K_WORD
 TStr=>K_STR
 TUnit=>K_NONE
@@ -73,6 +75,32 @@ if k==K_PAIR or k==K_STR{2}else if k==K_WORD{1}else{0}
 // A value of two words (an `Int`, or a text: its address and its length).
 fn two(k:Int)->Bool{
 k==K_PAIR or k==K_STR
+}
+// The width of a narrow integer type (8, 16 or 32 bits; 0 for any other type), and whether it is signed. A narrow value is one word, always in its canonical form: sign-extended for the signed types, zero-extended for the unsigned ones.
+fn nbits(t:types.Ty)->Int{
+match t{
+TInt(I8)=>8
+TInt(U8)=>8
+TInt(I16)=>16
+TInt(U16)=>16
+TInt(I32)=>32
+TInt(U32)=>32
+_=>0
+}
+}
+fn nsigned(t:types.Ty)->Bool{
+match t{
+TInt(I8)=>true
+TInt(I16)=>true
+TInt(I32)=>true
+_=>false
+}
+}
+fn iname(t:types.Ty)->Str{
+match t{
+TInt(it)=>types.int_name(it)
+_=>"?"
+}
 }
 struct Gen{
 cx:tyctx.Cx
@@ -1003,6 +1031,61 @@ let skip=self.cold(f3,a,b)
 self.nthrow(stub,lo,hi)
 self.bind(skip)
 }
+// Whether every value of the integer type `st` is one of `dt` (both narrow, or `st` narrow and `dt` an `Int`).
+fn widens(st:types.Ty,dt:types.Ty)->Bool{
+let sb=nbits(st)
+let db=nbits(dt)
+if db==0{
+return true
+}
+if sb==0{
+return false
+}
+if db>sb{
+return nsigned(dt)or not nsigned(st)
+}
+db==sb and nsigned(dt)==nsigned(st)
+}
+// `to`: a conversion between integer types, with the trap of the other targets (`N does not fit in T`).
+fn convert(mut self,f:sir.Func,v:Int,x:Int){
+let st=f.values[x].ty
+let dt=f.values[v].ty
+let ssg=if self.kind[x]==K_PAIR{true}else{nsigned(st)}
+if self.kind[x]==K_PAIR{
+self.ld_pair(T0,T1,x)
+}else{
+self.ld_word(T0,x)
+if ssg{
+self.p(rv64.srai(T1,T0,31))
+}else{
+self.p(rv64.addi(T1,X0,0))
+}
+}
+let db=nbits(dt)
+if db>0 and not Gen.widens(st,dt){
+let stub=self.ntrap("%1 does not fit in {iname(dt)}")
+if nsigned(dt){
+self.p(rv64.srai(T2,T0,31))
+self.throw_if(rv64.BNE,T1,T2,stub,T0,T1)
+if db<32{
+self.p(rv64.slli(T2,T0,32-db))
+self.p(rv64.srai(T2,T2,32-db))
+self.throw_if(rv64.BNE,T2,T0,stub,T0,T1)
+}
+}else{
+self.throw_if(rv64.BNE,T1,X0,stub,T0,T1)
+if db<32{
+self.p(rv64.srli(T2,T0,db))
+self.throw_if(rv64.BNE,T2,X0,stub,T0,T1)
+}
+}
+}
+if self.kind[v]==K_PAIR{
+self.st_pair(v,T0,T1)
+}else{
+self.st_word(v,T0)
+}
+}
 // The runtime functions the target has: ending the machine, writing a text to the UART, the length and the bytes of a text, the conversions between the integer types.
 fn builtin(mut self,f:sir.Func,v:Int,name:Str,args:List[Int]){
 if name=="proc.exit"and args.len()==1 and self.kind[args[0]]==K_PAIR{
@@ -1041,6 +1124,8 @@ self.bind(inside)
 self.p(rv64.add(T4,T0,T2))
 self.p(rv64.load(4,T4,T4,0))
 self.st_pair(v,T4,X0)
+}else if name.ends_with(".to")and args.len()==1 and(self.kind[args[0]]==K_PAIR or nbits(f.values[args[0]].ty)>0)and(self.kind[v]==K_PAIR or nbits(f.values[v].ty)>0){
+self.convert(f,v,args[0])
 }else{
 self.refuse("calls the runtime function `{name}`")
 }
@@ -1084,8 +1169,14 @@ self.st_word(v,A0)
 }
 fn un(mut self,v:Int,op:sir.SUn,x:Int){
 let k=self.kind[x]
+let xt=self.funcs[self.cur].values[x].ty
+let nb=nbits(xt)
 match op{
 Neg=>{
+if nb>0{
+self.neg_narrow(v,x,xt)
+return
+}
 if k!=K_PAIR{
 self.refuse("negates something that is not an `Int`")
 return
@@ -1108,6 +1199,16 @@ self.p(rv64.xori(T0,T0,1))
 self.st_word(v,T0)
 }
 BitNot=>{
+if nb>0{
+self.ld_word(T0,x)
+self.p(rv64.xori(T0,T0,-1))
+if nb<32 and not nsigned(xt){
+self.p(rv64.slli(T0,T0,32-nb))
+self.p(rv64.srli(T0,T0,32-nb))
+}
+self.st_word(v,T0)
+return
+}
 if k!=K_PAIR{
 self.refuse("complements something that is not an `Int`")
 return
@@ -1117,6 +1218,37 @@ self.p(rv64.xori(T0,T0,-1))
 self.p(rv64.xori(T1,T1,-1))
 self.st_pair(v,T0,T1)
 }
+}
+}
+// `-x` of a narrow integer: a trap unless the result fits (an unsigned number has a negation only for 0).
+fn neg_narrow(mut self,v:Int,x:Int,t:types.Ty){
+let nb=nbits(t)
+let ovf=self.trap("integer overflow: does not fit in {iname(t)}")
+self.ld_word(T0,x)
+if not nsigned(t){
+self.br(rv64.BNE,T0,X0,ovf)
+self.st_word(v,T0)
+return
+}
+if nb==32{
+self.p(rv64.lui(T2,524288))
+self.br(rv64.BEQ,T0,T2,ovf)
+self.p(rv64.sub(T4,X0,T0))
+}else{
+self.p(rv64.sub(T4,X0,T0))
+self.fit(T4,nb,true,ovf)
+}
+self.st_word(v,T4)
+}
+// A trap unless the word `r` is a value of the narrow type of `bits` bits (below 32) and the signedness `sg`: its canonical form is itself.
+fn fit(mut self,r:Int,bits:Int,sg:Bool,ovf:Int){
+if sg{
+self.p(rv64.slli(T5,r,32-bits))
+self.p(rv64.srai(T5,T5,32-bits))
+self.br(rv64.BNE,T5,r,ovf)
+}else{
+self.p(rv64.srli(T5,r,bits))
+self.br(rv64.BNE,T5,X0,ovf)
 }
 }
 fn helper_call(mut self,v:Int,which:Int,x:Int,y:Int,mode:Int){
@@ -1132,6 +1264,11 @@ self.st_pair(v,A0,A1)
 }
 fn bin(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
 let k=self.kind[x]
+let xt=self.funcs[self.cur].values[x].ty
+if k==K_WORD and nbits(xt)>0{
+self.bin_narrow(v,op,x,y,xt)
+return
+}
 if k==K_WORD{
 self.bin_word(v,op,x,y)
 return
@@ -1231,6 +1368,152 @@ self.p(rv64.and_(T4,T4,A7))
 self.p(rv64.or_(T4,T4,A6))
 if inv{
 self.p(rv64.xori(T4,T4,1))
+}
+self.st_word(v,T4)
+}
+// An operation on two narrow integers of the type `t`, with the traps of the other targets: the result is checked against the range of the type, a division by zero or `MIN / -1` traps, a shift outside 0 to width - 1 traps (the count is any integer; a shift left drops the bits above the width).
+fn bin_narrow(mut self,v:Int,op:sir.SBin,x:Int,y:Int,t:types.Ty){
+let bits=nbits(t)
+let sg=nsigned(t)
+match op{
+Shl=>{
+self.shift_narrow(v,x,y,t,true)
+return
+}
+Shr=>{
+self.shift_narrow(v,x,y,t,false)
+return
+}
+_=>{}
+}
+self.ld_word(T0,x)
+self.ld_word(T2,y)
+let ovf=self.trap("integer overflow: does not fit in {iname(t)}")
+match op{
+Add=>{
+self.p(rv64.add(T4,T0,T2))
+if bits<32{
+self.fit(T4,bits,sg,ovf)
+}else if sg{
+self.p(rv64.xor(T5,T0,T4))
+self.p(rv64.xor(T6,T2,T4))
+self.p(rv64.and_(T5,T5,T6))
+self.br(rv64.BLT,T5,X0,ovf)
+}else{
+self.br(rv64.BLTU,T4,T0,ovf)
+}
+}
+Sub=>{
+if bits==32 and not sg{
+self.br(rv64.BLTU,T0,T2,ovf)
+self.p(rv64.sub(T4,T0,T2))
+}else{
+self.p(rv64.sub(T4,T0,T2))
+if bits<32{
+self.fit(T4,bits,sg,ovf)
+}else{
+self.p(rv64.xor(T5,T0,T2))
+self.p(rv64.xor(T6,T0,T4))
+self.p(rv64.and_(T5,T5,T6))
+self.br(rv64.BLT,T5,X0,ovf)
+}
+}
+}
+Mul=>{
+if bits<32{
+self.p(rv64.mul(T4,T0,T2))
+self.fit(T4,bits,sg,ovf)
+}else if sg{
+self.p(rv64.mulh(T5,T0,T2))
+self.p(rv64.mul(T4,T0,T2))
+self.p(rv64.srai(T6,T4,31))
+self.br(rv64.BNE,T5,T6,ovf)
+}else{
+self.p(rv64.mulhu(T5,T0,T2))
+self.br(rv64.BNE,T5,X0,ovf)
+self.p(rv64.mul(T4,T0,T2))
+}
+}
+Div=>{
+let zero=self.trap("division by zero")
+self.br(rv64.BEQ,T2,X0,zero)
+if not sg{
+self.p(rv64.divu(T4,T0,T2))
+}else if bits<32{
+self.p(rv64.div(T4,T0,T2))
+self.fit(T4,bits,true,ovf)
+}else{
+let fine=self.label()
+self.p(rv64.addi(T5,T2,1))
+self.br(rv64.BNE,T5,X0,fine)
+self.p(rv64.lui(T5,524288))
+self.br(rv64.BEQ,T0,T5,ovf)
+self.bind(fine)
+self.p(rv64.div(T4,T0,T2))
+}
+}
+Rem=>{
+let zero=self.trap("division by zero")
+self.br(rv64.BEQ,T2,X0,zero)
+if sg{
+self.p(rv64.rem(T4,T0,T2))
+}else{
+self.p(rv64.remu(T4,T0,T2))
+}
+}
+And=>self.p(rv64.and_(T4,T0,T2))
+Or=>self.p(rv64.or_(T4,T0,T2))
+Xor=>self.p(rv64.xor(T4,T0,T2))
+Eq=>{
+self.p(rv64.xor(T4,T0,T2))
+self.p(rv64.sltiu(T4,T4,1))
+}
+Ne=>{
+self.p(rv64.xor(T4,T0,T2))
+self.p(rv64.sltu(T4,X0,T4))
+}
+Lt=>self.p(if sg{rv64.slt(T4,T0,T2)}else{rv64.sltu(T4,T0,T2)})
+Gt=>self.p(if sg{rv64.slt(T4,T2,T0)}else{rv64.sltu(T4,T2,T0)})
+Le=>{
+self.p(if sg{rv64.slt(T4,T2,T0)}else{rv64.sltu(T4,T2,T0)})
+self.p(rv64.xori(T4,T4,1))
+}
+Ge=>{
+self.p(if sg{rv64.slt(T4,T0,T2)}else{rv64.sltu(T4,T0,T2)})
+self.p(rv64.xori(T4,T4,1))
+}
+Shl=>{}
+Shr=>{}
+}
+self.st_word(v,T4)
+}
+// `x << y` (`left`) or `x >> y` of a narrow integer: the count is an `Int` (two words) or a word, a trap unless it is 0 to width - 1.
+fn shift_narrow(mut self,v:Int,x:Int,y:Int,t:types.Ty,left:Bool){
+let bits=nbits(t)
+let sg=nsigned(t)
+let stub=self.ntrap("shift by %1 is out of range for a {bits}-bit integer")
+self.ld_word(T0,x)
+if self.kind[y]==K_PAIR{
+self.ld_pair(T2,T3,y)
+}else{
+self.ld_word(T2,y)
+if nsigned(self.funcs[self.cur].values[y].ty){
+self.p(rv64.srai(T3,T2,31))
+}else{
+self.p(rv64.addi(T3,X0,0))
+}
+}
+self.throw_if(rv64.BNE,T3,X0,stub,T2,T3)
+self.p(rv64.sltiu(T5,T2,bits))
+self.throw_if(rv64.BEQ,T5,X0,stub,T2,T3)
+if left{
+self.p(rv64.rop(0,1,T4,T0,T2))
+if bits<32{
+self.p(rv64.slli(T4,T4,32-bits))
+self.p(if sg{rv64.srai(T4,T4,32-bits)}else{rv64.srli(T4,T4,32-bits)})
+}
+}else{
+self.p(if sg{rv64.rop(32,5,T4,T0,T2)}else{rv64.rop(0,5,T4,T0,T2)})
 }
 self.st_word(v,T4)
 }
