@@ -27,7 +27,7 @@ What it does not give: bytes by allocation site or by type. The allocator counts
 | file write and the rest | 4,894 | 13.0% | 1,461 | 0 |
 | total | 37,443 | | | 2,269 peak |
 
-Reading: the front end (through ownership) is 25 percent of the time and 940 MiB; the middle (lower, optimize, reference counts) 36 percent; codegen 12 percent. The peak is not where the live set is largest: 1.4 GiB are live when codegen ends, and the last two stages add 800 MiB of transient copies of the image, which is a `List[Int]` of 35.4 million elements (8 bytes a byte: 283 MiB a copy). The last row is mostly the operating system: writing the 35 MB executable (`fwrite` and `fclose`) takes 4.3 s here by itself, measured apart from the compiler. A second run on a quieter moment took 29.6 s with the same shape.
+Reading: the front end (through ownership) is 25 percent of the time and 940 MiB; the middle (lower, optimize, reference counts) 36 percent; codegen 12 percent. The peak is not where the live set is largest: 1.4 GiB are live when codegen ends, and the last two stages add 800 MiB of transient copies of the image, which is a `List[Int]` of 35.4 million elements (8 bytes a byte: 283 MiB a copy). The last row is mostly the operating system: the write of the 35 MB executable is one `WriteFile` call (the library's `write_at`; there is no chunking and no flush per write) and takes 0.4 to 1.2 s on a quiet disk, up to 5 s while other builds write, and copying the same file with `cp` takes 1.0 to 2.1 s here (see the section on the image as bytes below). A second run on a quieter moment took 29.6 s with the same shape.
 
 `siq check` of the compiler (new code, 8.2 s): load, lex, parse 15%, link library text 21%, resolve 5%, typeck 30%, effects 14%, bounds 7%, ownership 4%, releases 3%; 955 MiB peak, 327 MiB of it held after parsing the compiler's 143,909 lines (2.4 KB a source line).
 
@@ -61,7 +61,7 @@ The stage table gives the live set: 325 MiB parse, 190 library text, 64 resolve,
 - The library is parsed again in every compile: `link library text` is 41 MiB of the 87 MiB of `siq check examples/kvstore`, and 90 to 250 ms of a ten-line program.
 - Side tables of the type checker keyed by source position (`typeck.Ck`: `expr_types`, `uses`, `method_targets`, `method_modes`, `try_convs`, `closures`: `Map[Int,...]`, one entry per expression or name), 316 MiB.
 - `sir.Func` (values, instructions, blocks: 681,844 values, 628,141 instructions, 136,166 blocks in the self-build) and the optimizer's copies of them.
-- The output as `List[Int]`, a word a byte (`codegen`, `pe.link`, `elf`, `macho`).
+- The output as `List[Int]`, a word a byte (`codegen`, `pe.link`, `elf`, `macho`): done, 9.806 (the section on the image as bytes).
 
 | idea from the outside report | what the data says (estimates, upper bounds) |
 |---|---|
@@ -70,16 +70,46 @@ The stage table gives the live set: 325 MiB parse, 190 library text, 64 resolve,
 | drop the syntax tree after SIR | the tree, the tokens and the library text are about 520 MiB of the 1.4 GiB live at codegen (37 percent): a peak of about 1.7 GiB instead of 2.27. An attempt to let go of the function bodies of `cx.items` before codegen changed neither the held nor the peak (2,265 against 2,269 MiB): the tree is held by something else (the loader's result, the lowering tuple). It needs a holder analysis first. |
 | free per-phase data earlier | the typeck tables (316 MiB) are dead after the checks; same holder question. |
 | share identical strings and types | not measured: there is no count of type nodes. |
-| image as bytes, not words | the two last stages add 800 MiB of transient copies of a 283 MiB list: with `Bytes` (1 byte a byte) the peak falls to about 1.5 GiB (a third), and the write loop 8 times smaller. Largest single saving of the peak, low risk. |
+| image as bytes, not words | done (9.806): the peak of the self-build fell from 2,269 to 1,392 MiB, outputs byte for byte the same (the section below). |
 | finer size classes (9.734) | 54 percent of the small heap is padding and headers (`performance.md`): about 270 MiB of 1.1 GiB. |
 | function-level parallel codegen | per-function codegen is 12 percent of the self-build wall time (4.5 s of 37): at most 4 s saved on 8 cores. The optimizer (27 percent) is the larger target, and the front end (28 percent) is not per function. |
 | export-data summaries, query-based incremental | the front end of the compiler is 9.3 s of 37 and `check` is 8 s: an incremental `check` that redoes only changed functions and their users is the way to the section 14 row; nothing smaller reaches it. |
+
+## The image as bytes (item 9.806)
+
+The code the compiler emits and the executable it links were `List[Int]`: a word a byte, 283 MiB for the 35.4 MB image of the compiler, and several copies at once. The audit of every place the image is a list or is copied (`selfhost/src`):
+
+| place | what it did | now |
+|---|---|---|
+| `x64.Asm.code`, filled byte by byte by every emitter (x86-64, AArch64 and RISC-V all go through `Asm`) | a `List[Int]` that doubles: at 2^25 elements the list reallocated to 512 MiB, so `codegen: runtime, traces` peaked at 1,737 MiB with 268 MiB of growth | `bytes.ByteVec`, a `Buf[U8]` with a length that doubles: 35 MB, 64 MB at most while it grows |
+| `pe.link`, `elf.link_*`, `macho.link`: `var image=code` and the first patch | a copy of the whole list (283 MiB), and the output list `o` grew by doubling beside it (up to 512 MiB) | one patched copy of the packed code (35 MB) and one output buffer made at its final size (`ByteVec.vec_room`), handed over as `Bytes` without a copy |
+| `pe.guid`, the UUID and the page hashes of `macho.link` | `sha256.hash(List)` copies the list and pads it | `std.crypto.sha256` of `Bytes` (same digest) |
+| `write_output` and `write_beside` | `Bytes.of(list)` (35 MB) after the list | take `Bytes`; `executable*` return `Bytes` |
+| wasm, Android and iOS images, `elf.rebase` | small | kept as they were behind a conversion (`Bytes.of`, `to_list`): the Android and iOS builds hand a list to the apk and bundle writers |
+
+The writer path: `siq build` writes the file beside the output and renames it (`write_beside`: one `File.write_at` of the whole `Bytes`, which is one `WriteFile` of up to 1 GiB on Windows and one `pwrite64` loop elsewhere). It never was per element or per small chunk. The 4.3 s of the first measurement was the operating system while other builds were writing: a new stage row, `write the output file` (`timing.WRITE`), now shows it apart from the gaps of the compiler. Measured on this box (shared, other builds writing): 1.2 s in the self-build at its quietest, 4.2 to 6.2 s in five interleaved runs on a loaded disk; a 30-line program that writes the same 35 MB with the same `write_at` took 0.4 to 1.0 s at the quiet moment and 3 to 6 s in the loaded one, and `cp` of the file 1.0 to 2.1 s. So the write is the disk and the virus scanner, not the compiler: nothing in it is per element or per chunk, and the bytes written cannot be fewer (the output is the same). The "under one second" the plan hoped for holds on a quiet disk only.
+
+Measured (Windows, `siq build --stats` of the compiler by itself; the compiler built from the tree before and after, the same sources, outputs identical):
+
+| | before (List[Int]) | after (ByteVec) |
+|---|---:|---:|
+| peak resident | 2,269 MiB | 1,392 MiB |
+| held after codegen emit | 1,424 MiB | 1,256 MiB |
+| `codegen: runtime, traces`, peak growth | 268 MiB | 0 |
+| `link, write`, peak growth | 532 MiB | 0 |
+| `link, write` (time, minimum of 5 interleaved runs, box busy) | 621 ms | 367 ms |
+| `codegen: emit` (minimum of 5) | 2,266 ms | 2,409 ms |
+| total (minimum of 5, runs vary 31.8 to 85 s with the load of the box) | 31.8 s | 30.6 s |
+
+The peak is now at `reference counts` (1,392 MiB, before the code is generated): what is left is the live set of the front end and the middle (9.809).
+
+Identical outputs: 45 files of the matrix (`hello`, `nbody`, `fasta`, `regex_redux` and `examples/kvstore` for Windows, Linux x86-64, Linux AArch64, macOS and wasm; `-g` for four targets with the program database; `--lib` for the DLL, the shared object and the dynamic library; `freestanding`, `linux-riscv64`, `freestanding-riscv64`, `uefi-x86_64`, `x86_64-none` with `-g` and `--base`; Android x86-64 and AArch64 executables; iOS device and simulator executables), and the compiler itself for Windows, Linux x86-64, Linux AArch64 and macOS: the SHA-256 of every file is the same from the compiler built before and after. Stages 1, 2 and 3 of the new tree (stage 1 built by the previous compiler, `bin/siq.exe`) have one hash, and a Linux compiler built from the tree builds the same Linux, AArch64, macOS and `-g` images as the one built from the old tree (checked under WSL, where the host differs from Windows only in the paths the debug information names).
 
 ## Plan, ranked by the data (each item has a gate a run can answer)
 
 1. **Library without re-parsing (9.805).** `link library text` is 21 percent of `siq check` of the compiler, 47 percent of the memory of a small program and the floor of every compile (90 to 250 ms). Parse and check only the library modules a program reaches, or keep the parsed library in a cache keyed by the hash of its text. Gate: `siq check` of hello world under 60 ms (Linux, quiet) and `link library text` under 10 MiB for `examples/kvstore`.
    *Done in part (2026-12-19).* The library text is no longer parsed whole: `stdlink.sq` keeps a library function or inherent method only when its name is written by the program, by a kept part of the library, or is in `stdroots.sq` (the names the compiler calls itself, held current by `compiler/tests/std_roots.rs`), and parses the module with the rest turned into blanks (the offsets stay, so spans, diagnostics and docs are those of the whole text). The ranges come from a map per module that `siq stdsrc` writes into `stdsrc.sq` (`stdindex.sq`), so a compile does not parse to find them. A program with errors is checked again against the whole library (the near-name notes), and `--std DIR`, `api` and completion see all of it. Options 2 (lazy parsing) and 3 (a serialised tree) were not needed for the time gate: a serialised tree allocates the same nodes and cannot cut the memory, and the checks after the parse (resolve, typeck, effects, ownership) are 75 percent of what a small program costs, which only leaving functions out cuts. Measured on this Windows box (busy, minimum of 7 to 9 interleaved runs, process CPU time): hello world check 78 to 31 ms, kvstore 328 to 219 ms; `link library text` grew 14.1 to 10.2 MiB (hello) and 41.5 to 28.8 MiB (kvstore); the peak of kvstore 87.5 to 60.1 MiB. Open: the memory gate (10 MiB) needs a closure keyed by type for the `impl` blocks of `core` (the numeric families, SIMD, `Shared`, `Buf`, `Ptr` are about a third of `core`) and fewer names shared across modules; the compiler's own check names the whole library in the strings of `stdsrc.sq`, so it leaves nothing out.
-2. **The image as `Bytes` (9.806).** Peak 2,269 to under 1,600 MiB for the self-build, outputs identical. Gate: `siq build --stats` of the compiler peak under 1,600 MiB and stage 2 equal to stage 3.
+2. **The image as bytes (9.806), done.** Peak 2,269 to 1,392 MiB for the self-build, outputs identical, stage 2 equal to stage 3 (the section on the image as bytes).
 3. **Type checker and name lookup (9.807).** Typeck is 30 percent of `check` now; `item_pkg` and `module_of` still test `contains(".")` on every item, and `stdlink.mentions` scans the whole program text once for each of about 150 library names (7 percent of the profile after the first two fixes). Gate: `siq check` of the compiler under 5 s on this machine, no row of the profile above 10 percent but typeck.
 4. **Optimizer time (9.808, with the optimizer's own owner).** 27 percent of the self-build (7.8 to 10 s) and the second largest memory growth; profile it as this item profiled the effect check (look for a copy per node first). Gate: `siq build` of the compiler under 40 s with outputs equal.
 5. **Live bytes by type in the allocator, then drop the tree (9.809).** Count live bytes by size class and by the type tag in a program built for it, answer which holder keeps the syntax tree and the typeck tables, and let them go after lowering. Gate: a table of the top 15 types by live bytes at the peak in this file, and a peak of the self-build under 1.5 GiB. After this, per-function content-hashed caching of the checks (9.121 owns the per-file cache) is the route to the section 14 row: the target is a one-line edit of `selfhost/src` checked in under 2 s, or the row is rewritten with the measured rate (244 microseconds a line before this change, 62 after for `check`) and an incremental target a test holds.

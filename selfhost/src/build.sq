@@ -70,7 +70,7 @@ return err(["error[E0218]: `{im.1}` comes from `{im.0}`, which is not a library 
 }
 }
 match elf.link_android(n.a.code,n.entry,n.a.relocs,n.data_size,imports,arm,shared,"lib{name}.so",exports,debug,n.debug){
-ok(bytes)=>ok((bytes,built.1))
+ok(bytes)=>ok((bytes.to_list(),built.1))
 err(e)=>err([e])
 }
 }
@@ -103,7 +103,7 @@ for im in n.imports{
 imports.push(im)
 }
 match macho.link(n.a.code,n.entry,n.a.relocs,n.data_size,imports,debug,n.debug,macho.ios(sim),seal,n.cstrings,none){
-ok(bytes)=>ok((bytes,built.1))
+ok(bytes)=>ok((bytes.to_list(),built.1))
 err(e)=>err([e])
 }
 }
@@ -436,35 +436,29 @@ c.free()
 status
 }
 }
-/// Write `bytes` (values 0 to 255) to the file `path`. A directory at `path` is never removed (`false`); the output of `siq build` goes through `write_output`.
-pub fn write_bytes(path:Str,bytes:List[Int])->Bool!unsafe!ffi!fs{
+/// Write `bytes` to the file `path`, in one write. A directory at `path` is never removed (`false`); the output of `siq build` goes through `write_output`.
+pub fn write_bytes(path:Str,bytes:Bytes)->Bool!unsafe!ffi!fs{
 if fs.exists(path)and not is_file_at(path){
 return false
 }
 // A new file: macOS keeps the code signature of a file it has run and kills the process when the
 // file is rewritten in place.
 let _gone=fs.remove(path)
-unsafe{
-let n=bytes.len()
-let buf:Ptr[U8]=Ptr.alloc(if n>0{n}else{1})
-for i in 0..n{
-buf.offset(i).write(bytes[i].to[U8]())
+let o=fs.OpenOptions{read:false,write:true,append:false,create:true,truncate:true,create_new:false,private:false}
+match fs.open_with(path,o){
+ok(f)=>{
+var good=true
+if bytes.len()>0{
+good=f.write_at(0,bytes).is_ok()
 }
-let name=path.to_c()
-let mode="wb".to_c()
-let file=fopen(name,mode)
-var good=not file.is_null()
-if good{
-let wrote=fwrite(buf,1,n.to[U64](),file)
-good=wrote==n.to[U64]()
-let closed=fclose(file)
-good=good and closed==0
+f.close().is_ok()and good
 }
-name.free()
-mode.free()
-buf.free()
-good
+err(_)=>false
 }
+}
+/// `write_bytes` of a list of byte values (0 to 255).
+pub fn write_list(path:Str,bytes:List[Int])->Bool!unsafe!ffi!fs{
+write_bytes(path,Bytes.of(bytes))
 }
 /// The place of the last separator (`/` or `\\`) of a path that is not its first byte, or -1.
 fn last_sep(path:Str)->Int{
@@ -646,16 +640,16 @@ assert check_output("\\\\?\\C:\\{deep}p.exe",true)==""
 test"an output is written beside the old file and renamed over it; a directory is kept"{
 with fs=fs.memory(){
 let _d=fs.create_dir("adir")
-assert write_output_on("adir",[1,2],false,false)=="cannot write `adir`: it is a directory"
+assert write_output_on("adir",Bytes.of([1,2]),false,false)=="cannot write `adir`: it is a directory"
 assert fs.exists("adir")
-assert write_output_on("out/deep/p.bin",[1,2,3],false,false)==""
+assert write_output_on("out/deep/p.bin",Bytes.of([1,2,3]),false,false)==""
 assert fs.read_bytes("out/deep/p.bin").unwrap().to_list()==[1,2,3]
-assert write_output_on("out/deep/p.bin",[9],false,false)==""
+assert write_output_on("out/deep/p.bin",Bytes.of([9]),false,false)==""
 assert fs.read_bytes("out/deep/p.bin").unwrap().to_list()==[9]
 assert fs.list_dir("out/deep").unwrap()==["p.bin"]
-assert write_output_on("victim.exe.",[1],false,true).contains("ends in a dot or a space")
+assert write_output_on("victim.exe.",Bytes.of([1]),false,true).contains("ends in a dot or a space")
 assert not fs.exists("victim.exe.")and not fs.exists("victim.exe")
-assert write_output_on("new/dir/NUL",[1],false,true)!=""
+assert write_output_on("new/dir/NUL",Bytes.of([1]),false,true)!=""
 assert not fs.exists("new")
 }
 }
@@ -669,14 +663,14 @@ long="{long}z"
 let path="keep/a/b/{long}"
 let parents=make_parents_made(path)
 assert parents.0==""and parents.1==["keep/a","keep/a/b"]
-assert write_beside(path,[1],false)!=""
+assert write_beside(path,Bytes.of([1]),false)!=""
 remove_made(parents.1)
 assert fs.exists("keep")and not fs.exists("keep/a")
 assert fs.list_dir("keep").unwrap().is_empty()
 // A directory that is not empty stays.
 let more=make_parents_made("keep/c/d/f.bin")
 assert more.1==["keep/c","keep/c/d"]
-assert write_beside("keep/c/other.bin",[1],false)==""
+assert write_beside("keep/c/other.bin",Bytes.of([1]),false)==""
 remove_made(more.1)
 assert fs.exists("keep/c")and not fs.exists("keep/c/d")
 }
@@ -791,12 +785,11 @@ i=end
 // A name beside `path` that is not used, made and written whole, made executable when `exec`, and renamed over `path`: the file that is there is replaced in one step, and it stays whole
 // when anything fails on the way. A new file in either case, as macOS needs (it keeps the code signature of a file it has run and kills the process when the file is rewritten in place).
 // "" when it went well, else why not.
-fn write_beside(path:Str,bytes:List[Int],exec:Bool)->Str!unsafe!ffi!fs!env{
+fn write_beside(path:Str,data:Bytes,exec:Bool)->Str!unsafe!ffi!fs!env{
 let cut=last_sep(path)
 let dir=if cut<0{""}else{path.byte_slice(0,cut+1)}
 let base=path.byte_slice(dir.byte_len(),path.byte_len())
 let failed="cannot write `{path}`: permission denied or a read-only place"
-let data=Bytes.of(bytes)
 var tries=0
 while tries<100{
 let tmp="{dir}.{base}.{tries}.tmp"
@@ -833,10 +826,10 @@ return failed
 /// Writes the output of a build: `path` is judged (`check_output`) before anything is touched, a directory there is kept (`it is a directory`), the missing directories it names are made,
 /// and the bytes go to a file beside it that is renamed over it, so that the file that was there is replaced whole or stays; when nothing was written the directories this call made are
 /// taken away again (each only if empty). "" when written, else the message.
-pub fn write_output(path:Str,bytes:List[Int],exec:Bool)->Str!unsafe!ffi!fs!env{
+pub fn write_output(path:Str,bytes:Bytes,exec:Bool)->Str!unsafe!ffi!fs!env{
 write_output_on(path,bytes,exec,host_windows())
 }
-fn write_output_on(path:Str,bytes:List[Int],exec:Bool,windows:Bool)->Str!unsafe!ffi!fs!env{
+fn write_output_on(path:Str,bytes:Bytes,exec:Bool,windows:Bool)->Str!unsafe!ffi!fs!env{
 let why=check_output(path,windows)
 if why!=""{
 return why
@@ -884,16 +877,16 @@ fail(why)
 /// `TARGET_WASM`, a WebAssembly module).
 // The executable, the warnings and, for Windows with `debug`, the program database the executable
 // names `pdb_name`.
-pub fn executable(path:Str,stddir:Str,target:Int,check_leaks:Bool,debug:Bool,pdb_name:Str,passes:Int)->Res[(List[Int],Str,List[Int]),List[Str]]!fs!net!env!stdio{
+pub fn executable(path:Str,stddir:Str,target:Int,check_leaks:Bool,debug:Bool,pdb_name:Str,passes:Int)->Res[(Bytes,Str,List[Int]),List[Str]]!fs!net!env!stdio{
 executable_in(path,stddir,target,check_leaks,debug,pdb_name,passes,passes&opt.BENCH!=0)
 }
 /// `executable`, and with `all` the modules of a package that nothing imports too (`siq bench` and `siq fuzz --native` run the blocks
 /// of every module).
-pub fn executable_in(path:Str,stddir:Str,target:Int,check_leaks:Bool,debug:Bool,pdb_name:Str,passes0:Int,all:Bool)->Res[(List[Int],Str,List[Int]),List[Str]]!fs!net!env!stdio{
+pub fn executable_in(path:Str,stddir:Str,target:Int,check_leaks:Bool,debug:Bool,pdb_name:Str,passes0:Int,all:Bool)->Res[(Bytes,Str,List[Int]),List[Str]]!fs!net!env!stdio{
 executable_timed(path,stddir,target,check_leaks,debug,pdb_name,passes0,all,timing.off())
 }
 /// `executable_in` with the stages marked on `tm` (`siq build --time-passes`).
-pub fn executable_timed(path:Str,stddir:Str,target:Int,check_leaks:Bool,debug:Bool,pdb_name:Str,passes0:Int,all:Bool,tm:timing.Timer)->Res[(List[Int],Str,List[Int]),List[Str]]!fs!net!env!stdio{
+pub fn executable_timed(path:Str,stddir:Str,target:Int,check_leaks:Bool,debug:Bool,pdb_name:Str,passes0:Int,all:Bool,tm:timing.Timer)->Res[(Bytes,Str,List[Int]),List[Str]]!fs!net!env!stdio{
 let regs=regs_on(passes0)
 let ub=unchecked_bits(target,check_leaks,regs,passes0)?
 refuse_vec_mutants(passes0)?
@@ -947,7 +940,7 @@ ok(t)=>t
 err(e)=>return err([e])
 }
 return match wasm.module(p.1,p.0,m,check_leaks,rt_text){
-ok(bytes)=>ok((bytes,warnings,[]))
+ok(bytes)=>ok((Bytes.of(bytes),warnings,[]))
 err(e)=>err(e)
 }
 }
@@ -973,7 +966,7 @@ imports.push(im)
 }
 let dylib=if lib{some(macho.Dylib{install:with_extension(pdb_name,"dylib"),exports:n.exports})}else{none}
 return match macho.link(n.a.code,n.entry,n.a.relocs,n.data_size,imports,debug,n.debug,macho.macos(),none,-1,dylib){
-ok(bytes)=>ok((bytes,warnings,[]))
+ok(bytes)=>ok((bytes.to_bytes(),warnings,[]))
 err(e)=>err([e])
 }
 }
@@ -995,11 +988,11 @@ var db:List[Int]=[]
 if debug{
 var sections:List[Int]=[]
 for k in pe.SECTIONS_AT..pe.SECTIONS_AT+(if lib{pe.SECTIONS_DLL}else{pe.SECTIONS})*40{
-sections.push(exe[k])
+sections.push(exe.at(k))
 }
 db=pdb.msf(pdb.streams(n.debug,n.a.code.len(),sections,pe.guid(n.a.code)))
 }
-ok((exe,warnings,db))
+ok((exe.to_bytes(),warnings,db))
 }
 err(e)=>err([e])
 }
@@ -1012,14 +1005,14 @@ var image=bytes
 if debug{
 elf.add_debug_for(mut image,n.entry,n.a.code.len(),n.debug,false,false)
 }
-ok((image,warnings,[]))
+ok((image.to_bytes(),warnings,[]))
 }
 err(e)=>err([e])
 }
 }
 if target==codegen.TARGET_UEFI_X86_64{
 return match pe.link_efi(n.a.code,n.a.relocs,n.entry,n.data_size){
-ok(image)=>ok((image,warnings,[]))
+ok(image)=>ok((image.to_bytes(),warnings,[]))
 err(e)=>err([e])
 }
 }
@@ -1041,7 +1034,7 @@ var image=bytes
 if debug and not lib{
 elf.add_debug_for(mut image,n.entry,n.a.code.len(),n.debug,arm,target==codegen.TARGET_LINUX_RISCV64)
 }
-ok((image,warnings,[]))
+ok((image.to_bytes(),warnings,[]))
 }
 err(e)=>err([e])
 }
@@ -1190,7 +1183,7 @@ if b.1!=""{
 io.eprint(b.1.trim())
 }
 let mode=kind==ANDROID_EXE
-let why=write_output(out,b.0,mode)
+let why=write_output(out,Bytes.of(b.0),mode)
 if why!=""{
 fail(why)
 }
@@ -1254,7 +1247,7 @@ if b.1!=""{
 io.eprint(b.1.trim())
 }
 if exe{
-let why=write_output(out,b.0,true)
+let why=write_output(out,Bytes.of(b.0),true)
 if why!=""{
 fail(why)
 }
@@ -1262,10 +1255,10 @@ fail(why)
 let _made=fs.create_dir(out)
 let _signed=fs.create_dir("{out}/_CodeSignature")
 let program="{out}/{app}"
-if not(write_bytes(program,b.0)and make_executable(program)and write_bytes("{out}/Info.plist",ios.utf8(info))and write_bytes("{out}/_CodeSignature/CodeResources",ios.utf8(resources))){
+if not(write_list(program,b.0)and make_executable(program)and write_list("{out}/Info.plist",ios.utf8(info))and write_list("{out}/_CodeSignature/CodeResources",ios.utf8(resources))){
 fail("cannot write `{out}`")
 }
-if not sign.1.is_empty() and not write_bytes("{out}/embedded.mobileprovision",profile){
+if not sign.1.is_empty() and not write_list("{out}/embedded.mobileprovision",profile){
 fail("cannot write `{out}`")
 }
 }
@@ -1273,7 +1266,7 @@ io.eprint("wrote {out} ({b.0.len()} bytes)")
 if not sign.1.is_empty(){
 // The signature a device accepts is made with the private key of a certificate in the keychain: `codesign`'s work.
 let rights=if out.ends_with(".app"){"{out.byte_slice(0,out.byte_len()-4)}.entitlements"}else{"{out}.entitlements"}
-if not write_bytes(rights,ios.utf8(entitlements)){
+if not write_list(rights,ios.utf8(entitlements)){
 fail("cannot write `{rights}`")
 }
 let identity=if sign.2.is_empty(){"IDENTITY"}else{sign.2}
@@ -1548,6 +1541,7 @@ let why=write_output(out,bytes,true)
 if why!=""{
 fail(why)
 }
+ts.0.lap(timing.WRITE)
 io.eprint("wrote {out} ({bytes.len()} bytes)")
 if timed{
 ts.0.lap(timing.OTHER)
@@ -1557,7 +1551,7 @@ if web{
 web_files(out,std_dir(std_given))
 }
 if target==codegen.TARGET_WINDOWS and debug{
-let why=write_output(pdb_path,built.2,false)
+let why=write_output(pdb_path,Bytes.of(built.2),false)
 if why!=""{
 fail(why)
 }
