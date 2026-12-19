@@ -42,6 +42,7 @@ pub entries:List[U64]
 }
 @derive(Eq,Show)
 pub struct FadtInfo{
+pub fadt_revision:U8
 pub pm_tmr_blk:U32
 pub pm_tmr_32bit:Bool
 pub iapc_boot_arch:U16
@@ -170,8 +171,12 @@ if etype==0{
 if elen<8{
 return err("truncated Local APIC entry")
 }
+let apic_id=bs[off+3]
 let eflags=uefi_mem.read_u32_le(bs,off+4)?
-lapics.push(LocalApic{acpi_cpu_id:bs[off+2],apic_id:bs[off+3],enabled:(eflags&1)!=0})
+// ACPI 6.5 §5.2.12.2: 0xFF is the broadcast xAPIC ID and never a valid processor APIC ID
+if apic_id!=0xFF{
+lapics.push(LocalApic{acpi_cpu_id:bs[off+2],apic_id:apic_id,enabled:(eflags&1)!=0})
+}
 }else if etype==1{
 if elen<12{
 return err("truncated I/O APIC entry")
@@ -197,7 +202,7 @@ return err("truncated x2APIC entry")
 }
 let xid=uefi_mem.read_u32_le(bs,off+4)?
 let xflags=uefi_mem.read_u32_le(bs,off+8)?
-if(xflags&1)!=0{
+if(xflags&1)!=0 and xid!=0xFFFFFFFF{
 x2s.push(xid)
 }
 }
@@ -228,6 +233,30 @@ off+=8
 }
 ok(XsdtInfo{entries:entries})
 }
+/// Parse and validate an ACPI RSDT ("RSDT") table returning 32-bit physical pointers widened to U64.
+/// Used on ACPI 1.0 systems (RSDP revision 0) or when XSDT is absent.
+pub fn parse_rsdt(bs:List[U8])->Res[XsdtInfo,Str]{
+if bs.len()<36{
+return err("RSDT shorter than 36-byte header")
+}
+if not match_ascii(bs,0,"RSDT"){
+return err("invalid RSDT signature")
+}
+let total_len=uefi_mem.read_u32_le(bs,4)?.to[Int]()
+if total_len<36 or total_len>bs.len()or((total_len-36)&3)!=0{
+return err("invalid RSDT length")
+}
+if acpi_checksum(bs,0,total_len)?!=0{
+return err("invalid RSDT checksum")
+}
+var entries:List[U64]=[]
+var off=36
+while off<total_len{
+entries.push(uefi_mem.read_u32_le(bs,off)?.to[U64]())
+off+=4
+}
+ok(XsdtInfo{entries:entries})
+}
 /// Parse and validate an ACPI FADT ("FACP") table for PM Timer I/O port and Reset register.
 pub fn parse_fadt(bs:List[U8])->Res[FadtInfo,Str]{
 if bs.len()<116{
@@ -243,6 +272,7 @@ return err("invalid FADT length")
 if acpi_checksum(bs,0,total_len)?!=0{
 return err("invalid FADT checksum")
 }
+let fadt_rev=bs[8]
 let pm_tmr=uefi_mem.read_u32_le(bs,76)?
 let iapc_arch=read_u16_le(bs,109)?
 let flags=uefi_mem.read_u32_le(bs,112)?
@@ -253,7 +283,7 @@ if total_len>=129{
 rst_addr=uefi_mem.read_u64_le(bs,120)?
 rst_val=bs[128]
 }
-ok(FadtInfo{pm_tmr_blk:pm_tmr,pm_tmr_32bit:is_32bit,iapc_boot_arch:iapc_arch,reset_reg_addr:rst_addr,reset_value:rst_val})
+ok(FadtInfo{fadt_revision:fadt_rev,pm_tmr_blk:pm_tmr,pm_tmr_32bit:is_32bit,iapc_boot_arch:iapc_arch,reset_reg_addr:rst_addr,reset_value:rst_val})
 }
 /// P8: Parse ACPI VT-d DMAR ("DMAR") table and extract DRHD register base addresses.
 pub fn parse_dmar(bs:List[U8])->Res[DmarInfo,Str]{
@@ -511,4 +541,89 @@ dmar[59]=0xFE
 fix_checksum(mut dmar,9,dmar.len())
 let dinfo=parse_dmar(dmar).unwrap()
 assert dinfo.host_addr_width==38 and dinfo.drhd_bases.len()==1 and dinfo.drhd_bases[0]==0xFED90000
+}
+test"G7: acpi rsdp rev 0, rsdt fallback, fadt rev 1 vs rev 3, and madt x2apic + invalid broadcast ids"{
+// RSDP revision 0 (20 bytes, ACPI 1.0 -> xsdt_addr == 0, rsdt_addr != 0)
+var rsdp0:List[U8]=[]
+var i=0
+while i<20{
+rsdp0.push(0)
+i+=1
+}
+let sig="RSD PTR "
+i=0
+while i<8{
+rsdp0[i]=sig.byte_at(i).to[U8]()
+i+=1
+}
+rsdp0[15]=0 // revision 0
+rsdp0[16]=0x00
+rsdp0[17]=0x10
+rsdp0[18]=0xFE
+rsdp0[19]=0x07 // rsdt_addr = 0x07FE1000
+fix_checksum(mut rsdp0,8,20)
+let r0=parse_rsdp(rsdp0).unwrap()
+assert r0.revision==0 and r0.rsdt_addr==0x07FE1000 and r0.xsdt_addr==0
+// RSDT with 2 32-bit entries
+var rsdt=make_sdt_header("RSDT",36+8)
+rsdt[36]=0x00
+rsdt[37]=0x20
+rsdt[38]=0xFE
+rsdt[39]=0x07
+rsdt[40]=0x00
+rsdt[41]=0x30
+rsdt[42]=0xFE
+rsdt[43]=0x07
+fix_checksum(mut rsdt,9,rsdt.len())
+let rinfo=parse_rsdt(rsdt).unwrap()
+assert rinfo.entries.len()==2 and rinfo.entries[0]==0x07FE2000 and rinfo.entries[1]==0x07FE3000
+var bad_rsdt=rsdt
+bad_rsdt[36]=1
+assert parse_rsdt(bad_rsdt).is_err()
+// FADT rev 1 (ACPI 1.0 PIIX4: iapc_boot_arch=0) vs rev 3 (ACPI 2.0+ Q35: iapc_boot_arch=0x2)
+var f1=make_sdt_header("FACP",116)
+f1[8]=1
+f1[76]=0x08
+f1[77]=0xB0
+fix_checksum(mut f1,9,f1.len())
+let fi1=parse_fadt(f1).unwrap()
+assert fi1.fadt_revision==1 and fi1.iapc_boot_arch==0 and fi1.pm_tmr_blk==0xB008
+var f3=make_sdt_header("FACP",132)
+f3[8]=3
+f3[109]=0x02
+fix_checksum(mut f3,9,f3.len())
+let fi3=parse_fadt(f3).unwrap()
+assert fi3.fadt_revision==3 and fi3.iapc_boot_arch==2
+// MADT with valid xAPIC, invalid broadcast 0xFF, valid x2APIC (id=256), and invalid 0xFFFFFFFF x2APIC
+var madt=make_sdt_header("APIC",44+8+8+16+16)
+madt[39]=0xFE
+// Entry 0: valid xAPIC id=0, enabled=1
+madt[44]=0
+madt[45]=8
+madt[46]=0
+madt[47]=0
+madt[48]=1
+// Entry 1: invalid broadcast xAPIC id=0xFF, enabled=1 (must be ignored)
+madt[52]=0
+madt[53]=8
+madt[54]=1
+madt[55]=0xFF
+madt[56]=1
+// Entry 2: valid x2APIC id=0x100, enabled=1
+madt[60]=9
+madt[61]=16
+madt[65]=0x01 // id = 256
+madt[68]=1
+// Entry 3: invalid broadcast x2APIC id=0xFFFFFFFF, enabled=1 (must be ignored)
+madt[76]=9
+madt[77]=16
+madt[80]=0xFF
+madt[81]=0xFF
+madt[82]=0xFF
+madt[83]=0xFF
+madt[84]=1
+fix_checksum(mut madt,9,madt.len())
+let m=parse_madt(madt).unwrap()
+assert m.local_apics.len()==1 and m.local_apics[0].apic_id==0
+assert m.x2apic_ids.len()==1 and m.x2apic_ids[0]==256
 }
