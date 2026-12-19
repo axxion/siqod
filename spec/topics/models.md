@@ -35,7 +35,7 @@ mmap.read_copy(path)?                  // the file read whole: the same type, sa
 ```
 
 - `Region` is a part of a map with the same reads, relative to itself and checked against its own size: the tensors of a model are regions, never copies. Copies of a `Mapped` and its regions are the same map.
-- Windows: `CreateFileMapping` and `MapViewOfFile` (read-only; the file is opened with every share mode), Linux and macOS: `mmap(PROT_READ, MAP_PRIVATE)`. The pages are read when touched. A `Mapped` of an empty file is empty.
+- Windows: `CreateFileMapping` and `MapViewOfFile` (read-only; the file is opened with every share mode), Linux and macOS: `mmap(PROT_READ, MAP_PRIVATE)`. `map` opens a handle of its own and closes it: `fs` reads of the file do not touch the map. The pages are read when touched. A `Mapped` of an empty file is empty.
 - No destructor runs when the last copy goes: `close()` it (or `with`); an unclosed map lives until the program ends. After `close` every read is `none` (also for the copies, regions and a `Mapped` over bytes); close when no task is reading.
 - The interpreter and `fs.memory()` have no system file to map: the file is read into memory (at most `mmap.COPY_LIMIT`, 256 MiB, else `Other(path, "file too big ...")`); `is_os_map()` tells. Android, iOS and RISC-V Linux do the same for now. WebAssembly has no files: `map` answers `Other(path, "not supported here ...")`, kind `Unsupported`; the parsers over `Bytes` build there and for `x86_64-none`.
 - A Linux program that uses this module is a dynamic executable (it binds `open`, `mmap`); other programs stay static.
