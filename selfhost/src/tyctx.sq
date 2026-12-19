@@ -93,6 +93,18 @@ pub fns:Map[Str,FnSig]
 pub consts:Map[Str,Opt[types.Ty]]
 pub traits:Map[Str,TraitDef]
 pub impls:List[ImplDef]
+// The positions in `impls` of the impls whose target has each head (`head`), in order: a lookup by type reads these, not every impl of the program for each use (9.794).
+pub by_head:Map[Str,List[Int]]
+// The same by trait name, for the impls of a trait.
+pub by_trait:Map[Str,List[Int]]
+// The names of the methods that have an integer parameter of their own (`const_method`).
+pub const_methods:Set[Str]
+// The first method called NAME of impl I, by "I.NAME".
+pub method_at:Map[Str,Int]
+// The position in the `items` of its `impl` item of each method, by "ITEM.NAME" (the last of that name): a call that resolved to a method finds it here, not by reading the impl's items.
+pub impl_fn_at:Map[Str,Int]
+// The keys of `impl_fn_at` that two methods of one impl have.
+pub impl_fn_dup:Set[Str]
 // Traits implemented through `@derive(...)`, by adt index.
 pub derives:Map[Int,List[Str]]
 // The integer parameters (`const N: Int`) of a struct or enum, by adt index and position (8.7); an adt without one is not in it.
@@ -141,8 +153,12 @@ pub contain:Bool
 pub census:Bool
 // 9.794 (`effects.reaches_raw`): whether a function of the program reaches a raw primitive, by key, one table for every walker of the effect check (a walker is made for each function, so a table of its own was filled again by each of them: the search ran once for every function that calls another). The answer depends on the program only, so the walkers share it.
 pub raw_memo:Shared[Map[Str,Bool]]
+// What `Walker.bypass` found for each library function it has judged, in the order of the handler modules.
+pub bypass_memo:Shared[Map[Str,List[Str]]]
 // 9.794 (`module_of`): the answer for a name and the module being read (`cur`), by "cur|name". It read every item of the program for each type path (a quarter of `siq check` of the compiler); the items are set twice by `collect` and the table is made again each time.
 pub module_memo:Shared[Map[Str,Opt[Str]]]
+// The `use` items of `items` by the name they bring in (the alias, or the last name of the path), in order: `module_scan` asks it for a name and reads those, not every item for each name (9.794).
+pub use_by_alias:Map[Str,List[Int]]
 // 5.12w1 (`siq build --lib`): the program is a shared library: its roots are the `@export(c)` functions, it has no `main`, and its entry is the loader's (`DllMain`).
 pub lib:Bool
 // 9.725 (private in public): while a signature, a public field or a constant of a `pub` item is lowered, a type written in it that the other packages cannot name
@@ -221,7 +237,7 @@ c_layout:none,
 var by_name:Map[Str,Int]=Map.new()
 by_name.insert("Opt",0)
 by_name.insert("Res",1)
-Cx{adts:[opt,res],adt_by_name:by_name,fns:Map.new(),consts:Map.new(),traits:Map.new(),impls:[],derives:Map.new(),adt_consts:Map.new(),aliases:Map.new(),findings:[],naked_spans:[],naked_ok:[],prelude_findings:[],items:[],dyn_refs:[],dyn_args:Map.new(),prelude_impls:0,cur:none,flat_lists:false,unchecked:0,no_regret:false,agg_mut:0,layout_code:0,layout_stack:0,layout_heap:0,layout_fn:"",layout_hdr:0,contain:false,census:false,raw_memo:Shared.new(Map.new()),module_memo:Shared.new(Map.new()),lib:false,watch:false,watch_priv:false,watch_what:"",watch_seen:[]}
+Cx{adts:[opt,res],adt_by_name:by_name,fns:Map.new(),consts:Map.new(),traits:Map.new(),impls:[],by_head:Map.new(),by_trait:Map.new(),const_methods:Set.new(),method_at:Map.new(),impl_fn_at:Map.new(),impl_fn_dup:Set.new(),derives:Map.new(),adt_consts:Map.new(),aliases:Map.new(),findings:[],naked_spans:[],naked_ok:[],prelude_findings:[],items:[],dyn_refs:[],dyn_args:Map.new(),prelude_impls:0,cur:none,flat_lists:false,unchecked:0,no_regret:false,agg_mut:0,layout_code:0,layout_stack:0,layout_heap:0,layout_fn:"",layout_hdr:0,contain:false,census:false,raw_memo:Shared.new(Map.new()),bypass_memo:Shared.new(Map.new()),module_memo:Shared.new(Map.new()),use_by_alias:Map.new(),lib:false,watch:false,watch_priv:false,watch_what:"",watch_seen:[]}
 }
 // ------------------------------------------------------------------ queries
 pub struct CLayout{
@@ -385,6 +401,84 @@ none=>none
 }
 }
 // The outermost type constructor, as text.
+/// The positions in `impls` of the impls for a target whose head is `head`.
+/// The first method called `name` of impl `i`.
+pub fn method_of(self,i:Int,name:Str)->Opt[FnSig]{
+if self.method_at.is_empty(){
+for m in self.impls[i].methods{
+if m.name==name{
+return some(m)
+}
+}
+return none
+}
+match self.method_at.get("{i}.{name}"){
+some(k)=>some(self.impls[i].methods[k])
+none=>none
+}
+}
+/// The items of the impl `at` (item `d`) that may be the method `name`: the one the index names, or all of them where two have the name or the index has none.
+pub fn impl_items_named(self,at:Int,d:ast.ImplDecl,name:Str)->List[ast.Item]{
+if self.impl_fn_at.is_empty(){
+return d.items
+}
+let k="{at}.{name}"
+if self.impl_fn_dup.contains(k){
+return d.items
+}
+match self.impl_fn_at.get(k){
+some(ix)=>[d.items[ix]]
+none=>[]
+}
+}
+/// The position among the items of the impl `at` (item `d`) of its last method called `name`.
+pub fn impl_fn_pos(self,at:Int,d:ast.ImplDecl,name:Str)->Opt[Int]{
+if self.impl_fn_at.is_empty(){
+var r:Opt[Int]=none
+for k in 0..d.items.len(){
+match d.items[k].kind{
+Fn(f)=>{
+if f.name.name==name{
+r=some(k)
+}
+}
+_=>{}
+}
+}
+return r
+}
+self.impl_fn_at.get("{at}.{name}")
+}
+pub fn impls_of_trait(self,tr:Str)->List[Int]{
+if self.by_trait.is_empty(){
+var out:List[Int]=[]
+for i in 0..self.impls.len(){
+if self.impls[i].trait_==some(tr){
+out.push(i)
+}
+}
+return out
+}
+match self.by_trait.get(tr){
+some(l)=>l
+none=>[]
+}
+}
+pub fn impls_for(self,head:Str)->List[Int]{
+if self.by_head.is_empty(){
+var out:List[Int]=[]
+for i in 0..self.impls.len(){
+if self.head(self.impls[i].target)==some(head){
+out.push(i)
+}
+}
+return out
+}
+match self.by_head.get(head){
+some(l)=>l
+none=>[]
+}
+}
 pub fn head(self,t:types.Ty)->Opt[Str]{
 match t{
 TAdt(id,_)=>some("adt{id}")
@@ -457,18 +551,70 @@ let _q=m.insert(key,r)
 })
 r
 }
+fn index_uses(mut self){
+var by:Map[Str,List[Int]]=Map.new()
+var fns:Map[Str,Int]=Map.new()
+var dups:Set[Str]=Set.new()
+for i in 0..self.items.len(){
+match self.items[i].kind{
+Impl(d)=>{
+for k in 0..d.items.len(){
+match d.items[k].kind{
+Fn(f)=>{
+let fk="{i}.{f.name.name}"
+if fns.contains(fk){
+let _r=dups.insert(fk)
+}
+let _q=fns.insert(fk,k)
+}
+_=>{}
+}
+}
+}
+Use(u)=>{
+let als=match u.alias{
+some(a)=>a.name
+none=>u.path[u.path.len()-1].name
+}
+var l=match by.get(als){
+some(x)=>x
+none=>[]
+}
+l.push(i)
+let _p=by.insert(als,l)
+}
+_=>{}
+}
+}
+self.use_by_alias=by
+self.impl_fn_at=fns
+self.impl_fn_dup=dups
+}
 fn module_scan(self,name:Str)->Opt[Str]{
 if self.cur==some(name)and stdlink.modules_known().contains(name){
 return some(name)
 }
 let in_lib=match self.cur{
-some(c)=>not c.contains(".")
+some(c)=>ast.no_dot(c)
 none=>false
 }
+let at=if self.use_by_alias.is_empty(){
+var every:List[Int]=[]
+for k in 0..self.items.len(){
+every.push(k)
+}
+every
+}else{
+match self.use_by_alias.get(name){
+some(l)=>l
+none=>return none
+}
+}
 for pass in 0..2{
-for item in self.items{
+for ix in at{
+let item=self.items[ix]
 let lib_item=match item.origin{
-some(o)=>not o.contains(".")
+some(o)=>ast.no_dot(o)
 none=>false
 }
 if pass==0 and lib_item!=in_lib{
@@ -819,6 +965,28 @@ self.watch=false
 }
 _=>{}
 }
+}
+match self.head(target){
+some(h)=>{
+var at=match self.by_head.get(h){
+some(l)=>l
+none=>[]
+}
+at.push(self.impls.len())
+let _p=self.by_head.insert(h,at)
+}
+none=>{}
+}
+match trait_{
+some(tn)=>{
+var at=match self.by_trait.get(tn){
+some(l)=>l
+none=>[]
+}
+at.push(self.impls.len())
+let _p=self.by_trait.insert(tn,at)
+}
+none=>{}
 }
 self.impls.push(ImplDef{generics:generics,trait_:trait_,trait_args:trait_args,target:target,methods:methods,item:item,lo:span.lo,hi:span.hi})
 }
@@ -1539,7 +1707,7 @@ continue
 }
 // The standard library extends the built-in types.
 let from_std=match self.items[im.item].origin{
-some(o)=>not o.contains(".")
+some(o)=>ast.no_dot(o)
 none=>false
 }
 var local_type=from_std
@@ -1747,6 +1915,7 @@ pub fn collect(prelude:List[ast.Item],program:List[ast.Item])->Cx{
 var cx=new_cx()
 cx.items=prelude
 cx.module_memo=Shared.new(Map.new())
+cx.index_uses()
 cx.declare()
 cx.define()
 cx.cur=none
@@ -1766,11 +1935,29 @@ cx.adts.set(i,types.AdtDef{name:a.name,generics:a.generics,kind:a.kind,item:none
 cx.prelude_impls=cx.impls.len()
 cx.items=program
 cx.module_memo=Shared.new(Map.new())
+cx.index_uses()
 cx.declare()
 cx.define()
 cx.cur=none
 cx.check_recursive_structs()
 cx.check_impls()
+var cm:Set[Str]=Set.new()
+var mat:Map[Str,Int]=Map.new()
+for ii in 0..cx.impls.len(){
+let im=cx.impls[ii]
+for mi in 0..im.methods.len(){
+let m=im.methods[mi]
+let mk="{ii}.{m.name}"
+if not mat.contains(mk){
+let _q=mat.insert(mk,mi)
+}
+if m.generics.any(|g|g.is_const){
+let _p=cm.insert(m.name)
+}
+}
+}
+cx.const_methods=cm
+cx.method_at=mat
 cx
 }
 fn sig_line(cx:Cx,sig:FnSig)->Str{
