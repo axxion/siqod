@@ -1963,3 +1963,21 @@ fn a_package_with_a_dependency_builds_and_runs() {
     assert_eq!(text(&common::run_exe(&exe, &[]).stdout), want);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A runaway recursion on the interpreter prints a short trace (the first and the last ten frames and one line for the rest, with the
+/// frames that repeat in it), not one line for each of the thousands of frames; `SIQ_TRACE_FULL=1` prints them all.
+#[test]
+fn a_runaway_recursion_prints_a_short_trace() {
+    let dir = scratch("trace-short");
+    std::fs::write(dir.join("r.sq"), "fn down(n: Int) -> Int {\n    down(n + 1) + 1\n}\nfn main() {\n    print(down(0))\n}\n").unwrap();
+    let o = siq(&dir, &["run", "r.sq"]);
+    assert_eq!(o.status, 101, "{}", o.stderr);
+    let lines: Vec<&str> = o.stderr.lines().collect();
+    assert!(lines.len() <= 40, "{} lines of trace:\n{}", lines.len(), o.stderr);
+    assert!(lines[0].starts_with("error: stack overflow"), "{}", o.stderr);
+    assert!(lines.iter().any(|l| l.starts_with("  in ... ") && l.contains("more frames, the same 1 repeating (down at r.sq:2:")), "{}", o.stderr);
+    assert!(lines.last().unwrap().starts_with("  in main at r.sq:5:"), "{}", o.stderr);
+    let full = common::siq_in_env(&dir, &["run", "r.sq"], "SIQ_TRACE_FULL", std::ffi::OsStr::new("1"));
+    assert!(full.stderr.lines().count() > 1000, "{} lines", full.stderr.lines().count());
+    let _ = std::fs::remove_dir_all(&dir);
+}
