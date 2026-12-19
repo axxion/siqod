@@ -1,0 +1,174 @@
+// The acceptance of `std.quant` (9.819): known answers of the fused `Q8_0` and `Q4_0` dot products, `matvec`, `rmsnorm`, `softmax`, `exp`, `silu` and `gelu`. Every line is a digest of
+// the bits of the results; `tools/gen_quant.py` writes the same lines from a Python model of the contract (`struct` rounds to `F32`, integers are exact) and `expected_*.txt` hold them.
+// `siq run src/quant_cases.sq -- small` or the executable with `small` or `full`: the same lines on the interpreter, natively (any `SIQ_THREADS`) and on wasm.
+use std.quant
+use std.hash
+fn lcg(mut s:Int)->Int{
+s=s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(s>>32)&0xFFFFFFFF
+}
+fn edges()->List[Int]{
+[0x0000,0x0001,0x03FF,0x0400,0x7BFF,0x8000,0xBC00,0xFBFF,0x3C00,0x8001,0x0200,0x5640]
+}
+fn hex(b:Bytes)->Str{
+hash.sha256_bytes(b).hex()
+}
+// The bytes of `rows` x `cols` blocks of `ggml`: scales (0: ordinary, 1: the edge list in turn), bodies (0: random, 1: the lowest values, 2: the highest, 3: alternating).
+fn make_w(ggml:Int,rows:Int,cols:Int,seed:Int,scales:Int,body:Int)->Bytes{
+var s=seed
+var out:List[Int]=[]
+let nb=rows*cols/32
+let eg=edges()
+for b in 0..nb{
+let r1=lcg(mut s)
+var code=0
+if scales==0{
+let e=8+((r1>>1)%15)
+code=((r1&1)<<15)|(e<<10)|((r1>>5)&1023)
+}else{
+code=eg[b%eg.len()]
+}
+out.push(code&255)
+out.push(code>>8)
+let nbytes=if ggml==8{32}else{16}
+for j in 0..nbytes{
+let r=lcg(mut s)&255
+var v=r
+if body==1{
+v=if ggml==8{128}else{0}
+}else if body==2{
+v=if ggml==8{127}else{255}
+}else if body==3{
+v=if ggml==8{if j%2==0{128}else{127}}else{if j%2==0{15}else{240}}
+}
+out.push(v)
+}
+}
+Bytes.of(out)
+}
+fn floats(n:Int,seed:Int)->Buf[F32]{
+var s=seed
+var x:Buf[F32]=Buf.new(n)
+let gains:List[F32]=[1.0,0.001,1000.0,0.0625,30000.0]
+for i in 0..n{
+let r=lcg(mut s)
+let v:F32=((r%20001)-10000).to[F32]()*0.001
+x[i]=v*gains[((i/32)*7+seed)%5]
+}
+x
+}
+// An activation: 0 floats quantised, 1 raw `Q8_0` blocks with ordinary scales, 2 extreme values (-128 and 127 in turn per block) with the scale 0x7BFF, 3 zeros.
+fn make_act(kind:Int,n:Int,seed:Int)->quant.Act{
+if kind==0{
+return quant.quantize_q8(floats(n,seed))
+}
+if kind==3{
+return quant.quantize_q8(Buf.new(n))
+}
+var s=seed
+var out:List[Int]=[]
+for b in 0..n/32{
+let r1=lcg(mut s)
+var code=0x7BFF
+if kind==1{
+let e=8+((r1>>1)%15)
+code=((r1&1)<<15)|(e<<10)|((r1>>5)&1023)
+}
+out.push(code&255)
+out.push(code>>8)
+for j in 0..32{
+let r=lcg(mut s)&255
+if kind==1{
+out.push(r)
+}else{
+out.push(if (b+j)%2==0{128}else{127})
+}
+}
+}
+quant.act_from_q8(Bytes.of(out),n).unwrap()
+}
+fn bits_of(x:F32)->Int{
+x.bits()
+}
+fn case(name:Str,ggml:Int,rows:Int,cols:Int,seed:Int,scales:Int,body:Int,akind:Int)!async{
+let w=make_w(ggml,rows,cols,seed,scales,body)
+let a=make_act(akind,cols,seed+1)
+let par=quant.matvec(ggml,w,rows,cols,a).unwrap()
+let seq=quant.matvec_seq(ggml,w,rows,cols,a).unwrap()
+let ad=hex(Bytes.join_all([a.d.to_bytes(),a.q.to_bytes()]))
+print("case {name} {if ggml==8{"q8"}else{"q4"}} {rows}x{cols} w {hex(w)} act {ad} out {quant.digest(par)} first {bits_of(par[0])} last {bits_of(par[rows-1])} same {par==seq}")
+}
+fn exp_inputs(n:Int)->Buf[F32]{
+var s=777
+var x:Buf[F32]=Buf.new(n)
+for i in 0..n{
+let r=lcg(mut s)
+if i%4==0{
+x[i]=((r%2000001)-1000000).to[F32]()*0.000001
+}else{
+x[i]=((r%260001)-130000).to[F32]()*0.001
+}
+}
+x
+}
+fn mapped(x:Buf[F32],kind:Int)->Buf[F32]{
+var y:Buf[F32]=Buf.new(x.len())
+for i in 0..x.len(){
+y[i]=if kind==0{quant.exp(x[i])}else if kind==1{quant.silu(x[i])}else{quant.gelu(x[i])}
+}
+y
+}
+fn vec_in(n:Int,seed:Int,span:Int)->Buf[F32]{
+var s=seed
+var x:Buf[F32]=Buf.new(n)
+for i in 0..n{
+x[i]=((lcg(mut s)%(2*span+1))-span).to[F32]()*0.01
+}
+x
+}
+fn main()!async{
+let full=args().len()>0 and args()[0]=="full"
+let big=if full{4099}else{197}
+let bigc=if full{512}else{256}
+let nexp=if full{20000}else{2000}
+case("one",8,1,32,1,0,0,0)
+case("one",2,1,32,2,0,0,0)
+case("odd",8,7,96,3,0,0,0)
+case("odd",2,7,96,4,0,0,0)
+case("edge_scales_raw_act",8,5,128,5,1,0,1)
+case("edge_scales_raw_act",2,5,128,6,1,0,1)
+case("edge_scales_float_act",8,12,64,7,1,0,0)
+case("edge_scales_float_act",2,12,64,8,1,0,0)
+case("lowest",8,4,64,9,0,1,2)
+case("highest",8,4,64,10,0,2,2)
+case("alternating",8,4,64,11,0,3,2)
+case("lowest",2,4,64,12,0,1,2)
+case("highest",2,4,64,13,0,2,2)
+case("alternating",2,4,64,14,0,3,2)
+case("lowest_edge",8,6,64,15,1,1,2)
+case("highest_edge",2,6,64,16,1,2,2)
+case("zero_act",8,3,64,17,0,0,3)
+case("zero_act",2,3,64,18,0,0,3)
+case("big",8,big,bigc,19,0,0,0)
+case("big",2,big,bigc,20,0,0,0)
+// exp: the digest of many inputs over the whole range and the values at the edges.
+let xs=exp_inputs(nexp)
+print("exp {nexp} in {quant.digest(xs)} out {quant.digest(mapped(xs,0))}")
+let sp:Buf[F32]=Buf.of([0.0,-0.0,1.0,-1.0,0.5,-103.97,-103.0,-87.5,88.7228,88.73,89.0,1.0e-30,-1.0e-30,100.0,-200.0,709.0])
+print("exp specials {quant.digest(sp)} {quant.digest(mapped(sp,0))} {bits_of(quant.exp(1.0))} {bits_of(quant.exp(-1.0))} {bits_of(quant.exp(0.5))}")
+let ys=vec_in(nexp,31,2500)
+print("silu {quant.digest(ys)} {quant.digest(mapped(ys,1))}")
+print("gelu {quant.digest(ys)} {quant.digest(mapped(ys,2))}")
+// softmax and rmsnorm.
+for (n,span) in [(1,500),(5,500),(64,2000),(1000,2000),(257,100000)]{
+let v=vec_in(n,40+n,span)
+print("softmax {n} {quant.digest(v)} {quant.digest(quant.softmax(v))}")
+}
+for n in [1,7,32,96,1000]{
+let v=vec_in(n,50+n,3000)
+let w=vec_in(n,60+n,300)
+print("rmsnorm {n} {quant.digest(v)} {quant.digest(w)} {quant.digest(quant.rmsnorm(v,w,0.00001))}")
+}
+let dg:Buf[F32]=Buf.of([1.0,-2.0,0.5,0.0/0.0,-0.0])
+print("digest {quant.digest(dg)} {quant.digest(Buf.new(0))}")
+}

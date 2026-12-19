@@ -1,0 +1,269 @@
+// The laws and the hand-written cases of `std.quant` (9.819): `siq test src/quant_props.sq`.
+use std.quant
+use std.fp
+use std.gguf
+fn lcg(mut s:Int)->Int{
+s=s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(s>>32)&0xFFFFFFFF
+}
+// `blocks` Q8_0 blocks (34 bytes) with scale `code` and the 32 values `q(j)`.
+fn q8_block(code:Int,q:List[Int])->List[Int]{
+var out=[code&255,code>>8]
+for v in q{
+out.push(if v<0{v+256}else{v})
+}
+out
+}
+fn random_q8(blocks:Int,seed:Int)->Bytes{
+var s=seed
+var out:List[Int]=[]
+for _ in 0..blocks{
+let r=lcg(mut s)
+let code=((r&1)<<15)|((10+(r>>1)%10)<<10)|((r>>5)&1023)
+out.push(code&255)
+out.push(code>>8)
+for _ in 0..32{
+out.push(lcg(mut s)&255)
+}
+}
+Bytes.of(out)
+}
+fn random_q4(blocks:Int,seed:Int)->Bytes{
+var s=seed
+var out:List[Int]=[]
+for _ in 0..blocks{
+let r=lcg(mut s)
+let code=((r&1)<<15)|((10+(r>>1)%10)<<10)|((r>>5)&1023)
+out.push(code&255)
+out.push(code>>8)
+for _ in 0..16{
+out.push(lcg(mut s)&255)
+}
+}
+Bytes.of(out)
+}
+fn floats(n:Int,seed:Int)->Buf[F32]{
+var s=seed
+var x:Buf[F32]=Buf.new(n)
+for i in 0..n{
+x[i]=((lcg(mut s)%20001)-10000).to[F32]()*0.001
+}
+x
+}
+test"the half-precision reader is the library's for every code"{
+var bad=0
+for c in 0..65536{
+if quant.half_to_f32(c).bits()!=fp.Fp16.decode(c).bits(){
+bad+=1
+}
+}
+assert bad==0
+assert quant.half_to_f32(0x3C00)==1.0 and quant.half_to_f32(0xBC00)==-1.0 and quant.half_to_f32(0x7BFF)==65504.0 and quant.half_to_f32(0x0001).bits()==0x33800000
+}
+test"the halves of a number round half away from zero, as the contract says"{
+let a:F32=2.5
+let b:F32=-2.5
+let c:F32=0.5
+let d:F32=-0.5
+let e:F32=1.5
+assert a.round()==3.0 and b.round()==-3.0 and c.round()==1.0 and d.round()==-1.0 and e.round()==2.0
+let fa:Float=2.5
+let fb:Float=-0.5
+assert fa.round()==3.0 and fb.round()==-1.0
+}
+test"the constants of exp: ln 2 in two parts, the first exact for a whole number up to 2^12"{
+// the low 20 bits of the mantissa of LN2_HI are zero: 32 significant bits, so k * LN2_HI needs at most 44 for |k| < 2^12
+assert quant.LN2_HI.bits()&1048575==0
+assert quant.LN2_HI+quant.LN2_LO==0.6931471805599453
+assert quant.LN2_LO>0.0 and quant.LN2_LO<2.0e-10
+assert quant.LOG2E*0.6931471805599453>0.9999999999999998 and quant.LOG2E*0.6931471805599453<1.0000000000000002
+}
+test"exp at the points that are known"{
+assert quant.exp(0.0)==1.0 and quant.exp(-0.0)==1.0
+assert quant.exp(1.0).bits()==0x402DF854 and quant.exp(-1.0).bits()==0x3EBC5AB2
+assert quant.exp(-104.0)==0.0 and quant.exp(-1000.0)==0.0 and quant.exp(-1.0/0.0)==0.0
+assert quant.exp(89.0)==1.0/0.0 and quant.exp(1.0/0.0)==1.0/0.0
+let nan=0.0/0.0
+let r=quant.exp(nan)
+assert r!=r
+// the largest and the least results: e^88.7228 is the largest F32, e^-103.28 is the half of the least subnormal
+assert quant.exp(88.7228)>3.40e38 and quant.exp(88.7228)<=3.4028235e38
+assert quant.exp(-103.0).bits()==1
+}
+test"exp is monotone and e^x e^-x is 1 within three parts in ten million"{
+var prev:F32=0.0
+var x:F32=-30.0
+var bad=0
+var worst:F32=0.0
+for _ in 0..6000{
+let e=quant.exp(x)
+if e<prev{
+bad+=1
+}
+prev=e
+let p=e*quant.exp(-x)
+let d=(p-1.0).abs()
+if d>worst{
+worst=d
+}
+x=x+0.01
+}
+assert bad==0
+assert worst<3.0e-7
+}
+test"a dot product by hand: the integer part is exact and the scales multiply once"{
+// Q8_0: weights 1..32, scale 1.0; activation all 1, scale 0.5: isum = 528, 528 * 0.5
+let w=Bytes.of(q8_block(0x3C00,[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]))
+let a=quant.act_from_q8(Bytes.of(q8_block(0x3800,[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1])),32).unwrap()
+assert quant.dot_q8(w,0,a,1)==264.0
+// two blocks: the second with weight -128 everywhere against activation -128: 32 * 16384 = 524288, scale 2 * 2
+let w2=Bytes.of(q8_block(0x3C00,[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]).plus(q8_block(0x4000,[-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128])))
+let a2=quant.act_from_q8(Bytes.of(q8_block(0x3C00,[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]).plus(q8_block(0x4000,[-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128,-128]))),64).unwrap()
+assert quant.dot_q8(w2,0,a2,2)==32.0+524288.0*4.0
+// Q4_0: byte j has the low nibble of element j and the high nibble of element j + 16: nibbles 0 and 15 give -8 and +7
+var q4:List[Int]=[0x00,0x3C]
+for _ in 0..16{
+q4.push(0xF0)
+}
+let a3=quant.act_from_q8(Bytes.of(q8_block(0x3C00,[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2])),32).unwrap()
+// elements 0 to 15: -8 * 1 each, 16 to 31: +7 * 2 each: -128 + 224
+assert quant.dot_q4(Bytes.of(q4),0,a3,1)==96.0
+}
+test"the layout is the one std.gguf dequantises: the fused dot equals the dot of the dequantised numbers"{
+for fmt in [8,2]{
+let rows=9
+let cols=128
+let w=if fmt==8{random_q8(rows*cols/32,5)}else{random_q4(rows*cols/32,6)}
+let x=floats(cols,7)
+let a=quant.quantize_q8(x)
+let wf=gguf.dequantize(fmt,w,rows*cols).unwrap()
+let got=quant.matvec(fmt,w,rows,cols,a).unwrap()
+for r in 0..rows{
+var s:Float=0.0
+var mag:Float=0.0
+for c in 0..cols{
+let t=wf[r*cols+c].to[Float]()*(a.q[c].to[Int]().to[F32]()*a.d[c/32]).to[Float]()
+s+=t
+mag+=t.abs()
+}
+assert (got[r].to[Float]()-s).abs()<=mag*2.0e-6
+}
+}
+}
+test"matvec is the same on every split of the rows, and on all the threads as on one"{
+for fmt in [8,2]{
+let rows=203
+let cols=96
+let w=if fmt==8{random_q8(rows*cols/32,11)}else{random_q4(rows*cols/32,12)}
+let a=quant.quantize_q8(floats(cols,13))
+let par=quant.matvec(fmt,w,rows,cols,a).unwrap()
+let seq=quant.matvec_seq(fmt,w,rows,cols,a).unwrap()
+assert par==seq and par.len()==rows
+let rb=quant.row_bytes(fmt,cols)
+for r in [0,1,31,32,33,64,202]{
+assert par[r].bits()==(if fmt==8{quant.dot_q8(w,r*rb,a,3)}else{quant.dot_q4(w,r*rb,a,3)}).bits()
+}
+}
+}
+test"matvec says what is wrong with its arguments"{
+let a=quant.quantize_q8(floats(64,1))
+let w=random_q8(8,2)
+assert quant.matvec(8,w,4,64,a).is_ok()
+assert quant.matvec(8,w,5,64,a).is_err()
+assert quant.matvec(8,w,4,32,a).is_err()
+assert quant.matvec(9,w,4,64,a).is_err()
+assert quant.matvec(8,w,4,63,a).is_err()
+assert quant.matvec(8,w,-1,64,a).is_err()
+assert quant.matvec(8,w,0,64,a).unwrap().len()==0
+assert quant.matvec_seq(2,w,4,64,a).is_ok() and quant.matvec_seq(2,w,8,64,a).is_err()
+assert quant.row_bytes(8,64)==68 and quant.row_bytes(2,64)==36 and quant.row_bytes(3,64)==0 and quant.row_bytes(8,33)==0
+}
+test"an activation from bytes needs whole blocks and enough of them"{
+let b=random_q8(2,3)
+assert quant.act_from_q8(b,64).is_some()
+assert quant.act_from_q8(b,63).is_none()
+assert quant.act_from_q8(b,96).is_none()
+assert quant.act_from_q8(b,-32).is_none()
+assert quant.act_from_q8(Bytes.of([]),0).unwrap().n==0
+}
+test"quantising keeps every value within half a step, and the scale is the one stored"{
+let x=floats(256,9)
+let a=quant.quantize_q8(x)
+assert a.n==256 and a.d.len()==8 and a.q.len()==256
+for b in 0..8{
+// the stored scale is an F16 value
+assert quant.half_to_f32(fp.Fp16.encode(a.d[b],0,0)).bits()==a.d[b].bits()
+for j in 0..32{
+let v=a.q[b*32+j].to[Int]()
+assert v>=-127 and v<=127
+let back=v.to[F32]()*a.d[b]
+assert (back-x[b*32+j]).abs()<=a.d[b]*0.51+1.0e-6
+}
+}
+// all zeros: scale 0 and values 0
+let z=quant.quantize_q8(Buf.new(32))
+assert z.d[0]==0.0 and z.q[5].to[Int]()==0
+}
+test"a block too large for an F16 scale has the scale infinity and the dot product says so"{
+var x:Buf[F32]=Buf.new(32)
+x[3]=10000000.0
+x[4]=-3.0
+let a=quant.quantize_q8(x)
+assert a.d[0]==1.0/0.0
+assert a.q[3].to[Int]()==127
+let one=Bytes.of(q8_block(0x3C00,[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]))
+let zero=Bytes.of(q8_block(0x0000,[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]))
+assert quant.dot_q8(one,0,a,1)==1.0/0.0
+let r=quant.dot_q8(zero,0,a,1)
+assert r!=r
+}
+test"softmax sums to one, orders as its input, and is steady for big numbers"{
+let x:Buf[F32]=Buf.of([1.0,2.0,3.0,-4.0,0.0])
+let y=quant.softmax(x)
+var s:F32=0.0
+for v in y{
+s=s+v
+}
+assert (s-1.0).abs()<2.0e-7
+assert y[2]>y[1] and y[1]>y[0] and y[0]>y[4] and y[4]>y[3]
+let big:Buf[F32]=Buf.of([1000.0,1001.0,999.0])
+let z=quant.softmax(big)
+assert (z[0]+z[1]+z[2]-1.0).abs()<2.0e-7 and z[1]>z[0]
+let one=quant.softmax(Buf.of([5.0]))
+assert one[0]==1.0 and quant.softmax(Buf.new(0)).len()==0
+let flat=quant.softmax(Buf.of([2.0,2.0,2.0,2.0]))
+assert flat[0]==0.25 and flat[3]==0.25
+}
+test"rmsnorm gives a vector of root mean square one when the weights are one"{
+let n=96
+let x=floats(n,21)
+var w:Buf[F32]=Buf.new(n)
+w.fill(1.0)
+let y=quant.rmsnorm(x,w,0.0)
+var ss:F32=0.0
+for v in y{
+ss=ss+v*v
+}
+assert (ss/96.0-1.0).abs()<1.0e-5
+var w2:Buf[F32]=Buf.new(n)
+w2.fill(2.0)
+let y2=quant.rmsnorm(x,w2,0.0)
+for i in 0..n{
+assert y2[i]==y[i]*2.0
+}
+}
+test"silu and gelu at their known points"{
+assert quant.silu(0.0)==0.0 and quant.gelu(0.0)==0.0
+assert (quant.silu(1.0)-0.7310586).abs()<2.0e-7
+assert (quant.gelu(1.0)-0.8411920).abs()<2.0e-7
+assert quant.gelu(30.0)==30.0 and quant.gelu(-30.0)==0.0 or quant.gelu(-30.0)==-0.0
+assert quant.silu(-200.0)==0.0 and quant.silu(100.0)==100.0
+}
+test"the digest of logits is the SHA-256 of the little-endian bit patterns"{
+assert quant.digest(Buf.of([1.0,2.0]))=="b9c80b5adeca450753a16950c3cc655d271f7bef7a485bc83f112b72fef21d37"
+assert quant.digest(Buf.new(0))=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+// a NaN of any sign is one pattern
+let n1=0.0/0.0
+let n2=-(0.0/0.0)
+assert quant.digest(Buf.of([n1]))==quant.digest(Buf.of([n2]))
+}

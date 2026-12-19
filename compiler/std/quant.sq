@@ -1,0 +1,315 @@
+// quant (9.819, topic `quant`): the arithmetic of a quantised model run as a contract of bits. A weight row in the `Q8_0` or `Q4_0` blocks of `std.gguf` is dotted with an activation
+// vector quantised to `Q8_0` without ever making the weights floats; every operation is one of `+ - * /` and `sqrt` on `F32` or `Float` (each rounded once, no fused multiply-add: the language
+// has none unless a program writes `F32.fma`), the integers are exact, and the order of every sum is fixed below, so the bits are the same on the interpreter, every native target (x86-64 and
+// AArch64), wasm, and for any number of threads. `exp` is an own series with a range reduction (the libm of a platform may differ in the last bit); `softmax`, `silu` and `gelu` use it.
+//
+// THE CONTRACT (a change of any line below changes bits and is a new version of the module):
+// - A block is 32 elements. `Q8_0`: 34 bytes, an `F16` scale `d` then 32 `i8`. `Q4_0`: 18 bytes, `d` then 16 bytes; element `j` (0 to 15) is the low nibble of byte `j` minus 8, element `j + 16` the high one minus 8.
+// - `quantize_q8(x)`: per block `amax` = the greatest `|x|`, `d = amax / 127` (`F32`), `id = 1 / d` (0 when `d` is 0), `q = round(x * id)` (halves away from zero) kept in -127 to 127, the scale stored as `F16`
+//   (round to nearest even) and read back as the `F32` the dot product uses (the stored one, as ggml does). `x` must be finite.
+// - A block of a dot product: `isum` = the sum over the 32 elements of `w * a`, an exact integer (at most 2^19 in size), `s = wd * ad` (two scales read from `F16`, one `F32` product), `t = F32(isum) * s`
+//   (one product; `F32(isum)` is exact because |isum| < 2^24), and the row is `acc = acc + t` over the blocks in index order from `acc = 0.0`. Nothing else is summed in another order.
+// - Rows of a matrix are independent, so a split of the rows over threads (`matvec`: parts of `ROW_CHUNK` rows by `task.par_map`) cannot change a bit.
+// - `rmsnorm`: `ss` = the sum of `x[i] * x[i]` in index order (one rounded product, one rounded sum each), `r = 1 / sqrt(ss / n + eps)`, `y[i] = (x[i] * r) * w[i]`. `softmax`: `m` the greatest, `e[i] = exp(x[i] - m)`,
+//   `s` = the sum of the `e[i]` in index order, `y[i] = e[i] / s`. `silu(x) = x / (1 + exp(-x))`; `gelu(x) = 0.5 * x * (1 + tanh(u))` with `u = 0.7978845608028654 * (x + 0.044715 * x * x * x)` (the `F32`
+//   operations in that order) and `tanh(u) = (e - 1) / (e + 1)`, `e = exp(2 * u)` for `u` in -10 to 10 (-1 and 1 outside).
+// - `exp(x)`: for `x` at or below -103.97 it is 0.0, at or above 88.73 it is `inf`; else in `Float`: `k` = `x * log2(e)` rounded to a whole number (halves away from zero), `r = (x - k * quant.LN2_HI) - k * quant.LN2_LO`
+//   (`LN2_HI` has 32 significant bits, so `k * LN2_HI` is exact), `p` = the Taylor polynomial of `e^r` to degree 13 by Horner, the result `p * 2^k` rounded once to `F32` (subnormals are kept). Measured against 60-digit
+//   decimal values (`tools/gen_quant.py --error`, 20,000 points of the whole range and a grid): every one of 17,660 normal results is the correctly rounded `F32` (the largest relative error, 5.95e-8, is the half
+//   ulp of the worst point), and the 1,163 subnormal ones are within 0.4998 of the least subnormal: the error is the rounding and nothing else. That is a measurement, not a proof of correct rounding.
+// - Scales: a block whose `amax` is above `127 * 65504` has an `F16` scale of infinity; a dot product with it is `inf` (or NaN for a weight scale of 0), as in ggml; keep activations below that. A NaN in `x` is 0.
+use std.fp
+use std.hash
+/// The elements of a block (both formats).
+pub const BLOCK:Int=32
+/// The bytes of a `Q8_0` block.
+pub const Q8_BYTES:Int=34
+/// The bytes of a `Q4_0` block.
+pub const Q4_BYTES:Int=18
+/// The ggml type code of `Q8_0` (the one `std.gguf` uses).
+pub const Q8_0:Int=8
+/// The ggml type code of `Q4_0`.
+pub const Q4_0:Int=2
+/// The rows a task of `matvec` takes at a time (the result does not depend on it).
+pub const ROW_CHUNK:Int=32
+/// The constants of `exp` (see the contract): `log2(e)`, and `ln 2` as a sum of two doubles, the first with 32 significant bits so that `k * LN2_HI` is exact.
+pub const LOG2E:Float=1.4426950408889634
+pub const LN2_HI:Float=0.6931471803691238
+pub const LN2_LO:Float=1.9082149292705877e-10
+/// An activation vector in `Q8_0`: `n` elements (a multiple of 32), the scale of each block as the `F32` read from its `F16`, and the `n` values `i8`.
+pub struct Act{
+pub n:Int
+pub d:Buf[F32]
+pub q:Buf[I8]
+}
+// The `F32` of a half-precision code (0 to 65535), exact; the same value as `fp.Fp16.decode`, without the call into the generic conversion.
+fn half(code:Int)->F32!noalloc{
+let sign=(code>>15)&1
+let e=(code>>10)&31
+let m=code&1023
+let mag:F32=if e==0{
+m.to[F32]()*5.960464477539063e-8
+}else if e==31{
+F32.from_bits(2139095040|(m<<13))
+}else{
+F32.from_bits(((e+112)<<23)|(m<<13))
+}
+if sign==1{-mag}else{mag}
+}
+/// The `F32` of the half-precision number whose 16 bits are `code` (exact).
+pub fn half_to_f32(code:Int)->F32!noalloc{
+quant.half(code&65535)
+}
+// One quantised value of a block: round half away from zero, kept in -127 to 127 (a NaN is 0).
+fn qround(p:F32)->Int!noalloc{
+if p!=p{
+0
+}else if p>=127.0{
+127
+}else if p<=-127.0{
+-127
+}else{
+p.round().to[Int]()
+}
+}
+/// `x` (a multiple of 32 elements) quantised to `Q8_0` by the rule in the contract. Panics when the length is not a multiple of 32.
+pub fn quantize_q8(x:Buf[F32])->quant.Act{
+let n=x.len()
+if n%32!=0{
+panic("quant.quantize_q8: the length must be a multiple of 32")
+}
+let nb=n/32
+var d:Buf[F32]=Buf.new(nb)
+var q:Buf[I8]=Buf.new(n)
+for b in 0..nb{
+var amax:F32=0.0
+for j in 0..32{
+let v=x[b*32+j].abs()
+if v>amax{
+amax=v
+}
+}
+let dd:F32=amax/127.0
+let id:F32=if dd!=0.0{1.0/dd}else{0.0}
+let code=fp.Fp16.encode(dd,0,0)
+d[b]=quant.half(code)
+for j in 0..32{
+q[b*32+j]=quant.qround(x[b*32+j]*id).to[I8]()
+}
+}
+quant.Act{n:n,d:d,q:q}
+}
+/// The activation held by the `Q8_0` blocks in `data` (34 bytes a block, `n` elements, `n` a multiple of 32); `none` when `n` is not a multiple of 32 or the bytes are too few.
+pub fn act_from_q8(data:Bytes,n:Int)->Opt[quant.Act]{
+if n<0 or n%32!=0 or n/32*34>data.len(){
+return none
+}
+let nb=n/32
+var d:Buf[F32]=Buf.new(nb)
+var q:Buf[I8]=Buf.new(n)
+for b in 0..nb{
+d[b]=quant.half(data.byte_at(b*34)|(data.byte_at(b*34+1)<<8))
+for j in 0..32{
+let v=data.byte_at(b*34+2+j)
+q[b*32+j]=(if v>=128{v-256}else{v}).to[I8]()
+}
+}
+some(quant.Act{n:n,d:d,q:q})
+}
+/// The bytes of a row of `cols` elements (a multiple of 32) in the format `ggml` (`Q8_0` or `Q4_0`), 0 for another format or a bad `cols`.
+pub fn row_bytes(ggml:Int,cols:Int)->Int{
+if cols<0 or cols%32!=0{
+return 0
+}
+if ggml==8{
+cols/32*34
+}else if ggml==2{
+cols/32*18
+}else{
+0
+}
+}
+/// The dot product of the `Q8_0` row that starts at byte `at` of `w` (`blocks` blocks) with the first `blocks` blocks of `a`, in the order of the contract. The caller keeps the row and the activation
+/// inside their bytes (`matvec` checks it); outside them a trap tells it.
+pub fn dot_q8(w:Bytes,at:Int,a:quant.Act,blocks:Int)->F32{
+let aq=a.q
+let ad=a.d
+var acc:F32=0.0
+for b in 0..blocks{
+let o=at+b*34
+let wd=quant.half(w.byte_at(o)|(w.byte_at(o+1)<<8))
+var isum=0
+let qa=b*32
+let p=o+2
+for j in 0..32{
+isum=isum.wrap_add((((w.byte_at(p+j))^128).wrap_sub(128)).wrap_mul(aq[qa+j].to[Int]()))
+}
+let s:F32=wd*ad[b]
+acc=acc+isum.to[F32]()*s
+}
+acc
+}
+/// The same for a `Q4_0` row (18 bytes a block).
+pub fn dot_q4(w:Bytes,at:Int,a:quant.Act,blocks:Int)->F32{
+let aq=a.q
+let ad=a.d
+var acc:F32=0.0
+for b in 0..blocks{
+let o=at+b*18
+let wd=quant.half(w.byte_at(o)|(w.byte_at(o+1)<<8))
+var isum=0
+let qa=b*32
+let p=o+2
+for j in 0..16{
+let v=w.byte_at(p+j)
+isum=isum.wrap_add((((v&15).wrap_sub(8)).wrap_mul(aq[qa+j].to[Int]())).wrap_add(((v>>4).wrap_sub(8)).wrap_mul(aq[qa+j+16].to[Int]())))
+}
+let s:F32=wd*ad[b]
+acc=acc+isum.to[F32]()*s
+}
+acc
+}
+// Rows `lo` to `hi` of the matrix as one buffer.
+fn rows_of(ggml:Int,w:Bytes,rb:Int,a:quant.Act,lo:Int,hi:Int)->Buf[F32]{
+var out:Buf[F32]=Buf.new(hi-lo)
+let blocks=a.n/32
+for r in lo..hi{
+out[r-lo]=if ggml==8{quant.dot_q8(w,r*rb,a,blocks)}else{quant.dot_q4(w,r*rb,a,blocks)}
+}
+out
+}
+/// `rows` x `cols` matrix in `ggml` (`Q8_0` or `Q4_0`; the bytes of `std.gguf`, row after row) times the activation `a` (`cols` elements): the `rows` dot products, on all the threads (parts of `ROW_CHUNK`
+/// rows by `task.par_map`; the bits do not depend on the threads). An `Err` text for another format, a `cols` that is not a multiple of 32, a vector of another length or too few bytes.
+pub fn matvec(ggml:Int,w:Bytes,rows:Int,cols:Int,a:quant.Act)->Res[Buf[F32],Str]!async{
+let rb=quant.row_bytes(ggml,cols)
+if rb==0{
+return err("quant.matvec: format {ggml} (Q8_0 is 8, Q4_0 is 2) and a `cols` of {cols} (a multiple of 32) are not usable")
+}
+if rows<0 or a.n!=cols{
+return err("quant.matvec: the vector has {a.n} elements, the matrix {cols} columns")
+}
+if rows*rb>w.len(){
+return err("quant.matvec: {rows} rows of {cols} need {rows*rb} bytes, {w.len()} given")
+}
+var starts:List[Int]=[]
+var r=0
+while r<rows{
+starts.push(r)
+r+=quant.ROW_CHUNK
+}
+let parts=task.par_map(starts,|lo|quant.rows_of(ggml,w,rb,a,lo,if lo+quant.ROW_CHUNK<rows{lo+quant.ROW_CHUNK}else{rows}))
+var out:Buf[F32]=Buf.new(rows)
+for i in 0..parts.len(){
+out.copy_from(starts[i],parts[i],0,parts[i].len())
+}
+ok(out)
+}
+/// `matvec` on one thread (no `!async`: the same bits, for a caller that cannot use tasks).
+pub fn matvec_seq(ggml:Int,w:Bytes,rows:Int,cols:Int,a:quant.Act)->Res[Buf[F32],Str]{
+let rb=quant.row_bytes(ggml,cols)
+if rb==0{
+return err("quant.matvec: format {ggml} (Q8_0 is 8, Q4_0 is 2) and a `cols` of {cols} (a multiple of 32) are not usable")
+}
+if rows<0 or a.n!=cols{
+return err("quant.matvec: the vector has {a.n} elements, the matrix {cols} columns")
+}
+if rows*rb>w.len(){
+return err("quant.matvec: {rows} rows of {cols} need {rows*rb} bytes, {w.len()} given")
+}
+ok(quant.rows_of(ggml,w,rb,a,0,rows))
+}
+/// The SHA-256 of the little-endian `F32` bit patterns of `xs` (a NaN as 0x7FC00000), as 64 hex digits: the digest of a vector of logits for a replay log.
+pub fn digest(xs:Buf[F32])->Str{
+hash.sha256_bytes(xs.to_bytes()).hex()
+}
+/// `e^x` by the series of the contract (see the head of the module): the same bits everywhere, a relative error of at most 6.0e-8.
+pub fn exp(x:F32)->F32!noalloc{
+if x!=x{
+return x
+}
+if x<=-103.97{
+return 0.0
+}
+if x>=88.73{
+return F32.from_bits(2139095040)
+}
+let xf=x.to[Float]()
+let t=xf*quant.LOG2E
+let kf=t.round()
+let k=kf.to[Int]()
+let r=(xf-kf*quant.LN2_HI)-kf*quant.LN2_LO
+var p:Float=1.0/6227020800.0
+p=p*r+1.0/479001600.0
+p=p*r+1.0/39916800.0
+p=p*r+1.0/3628800.0
+p=p*r+1.0/362880.0
+p=p*r+1.0/40320.0
+p=p*r+1.0/5040.0
+p=p*r+1.0/720.0
+p=p*r+1.0/120.0
+p=p*r+1.0/24.0
+p=p*r+1.0/6.0
+p=p*r+0.5
+p=p*r+1.0
+p=p*r+1.0
+let scale=Float.from_bits((k+1023)<<52)
+(p*scale).to[F32]()
+}
+/// `x / (1 + exp(-x))`.
+pub fn silu(x:F32)->F32!noalloc{
+x/(1.0+quant.exp(-x))
+}
+/// The tanh form of GELU (see the contract).
+pub fn gelu(x:F32)->F32!noalloc{
+let u:F32=0.7978845608028654*(x+0.044715*x*x*x)
+let th:F32=if u>=10.0{
+1.0
+}else if u<=-10.0{
+-1.0
+}else{
+let e=quant.exp(2.0*u)
+(e-1.0)/(e+1.0)
+}
+0.5*x*(1.0+th)
+}
+/// RMS normalisation: `(x[i] * r) * w[i]` with `r = 1 / sqrt(sum(x[i] * x[i]) / n + eps)` (the sum in index order). `w` and `x` must have the same length (else a panic).
+pub fn rmsnorm(x:Buf[F32],w:Buf[F32],eps:F32)->Buf[F32]{
+let n=x.len()
+if w.len()!=n{
+panic("quant.rmsnorm: the weights and the vector differ in length")
+}
+var ss:F32=0.0
+for i in 0..n{
+ss=ss+x[i]*x[i]
+}
+let r:F32=1.0/(ss/n.to[F32]()+eps).sqrt()
+var y:Buf[F32]=Buf.new(n)
+for i in 0..n{
+y[i]=(x[i]*r)*w[i]
+}
+y
+}
+/// Softmax: `exp(x[i] - max) / sum` (the sum in index order). An empty vector gives an empty one.
+pub fn softmax(x:Buf[F32])->Buf[F32]{
+let n=x.len()
+var y:Buf[F32]=Buf.new(n)
+if n==0{
+return y
+}
+var m=x[0]
+for i in 1..n{
+if x[i]>m{
+m=x[i]
+}
+}
+var s:F32=0.0
+for i in 0..n{
+let e=quant.exp(x[i]-m)
+y[i]=e
+s=s+e
+}
+for i in 0..n{
+y[i]=y[i]/s
+}
+y
+}
