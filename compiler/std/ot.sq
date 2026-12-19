@@ -1,0 +1,1183 @@
+// OpenType and TrueType fonts (ISO/IEC 14496-22, the OpenType 1.9 specification): a reader that never copies and never trusts. `open` checks the table directory
+// of an sfnt file (TrueType `0x00010000`, `OTTO`, `true`, or a collection `ttcf`, with `open_index`) and the tables a glyph lookup needs, and keeps only integers:
+// the offsets and lengths of the tables. The lookups after that read the bytes in place: `glyph_for` (`cmap` formats 0, 4, 6, 12 and 13), `advance` and `lsb`
+// (`hmtx`), `glyph_class` and the ligature carets (`GDEF`), `kern_pair` (the `kern` feature of `GPOS`, pair adjustment, formats 1 and 2). Integer arithmetic only,
+// so the same numbers on every target; the lookups are `!noalloc` (the compiler checks it) and none of them traps whatever the bytes are: every read is checked
+// against the length of its table, and a structure that does not fit reads as absent (glyph 0, class 0, no kern). No function recurses; every count that a loop
+// follows is bounded by the length of its table or by a constant below. Nothing is written about glyph outlines or shaping here (`GSUB`, marks, scripts: later).
+/// Why a font could not be opened: the table (`sfnt` for the file's own directory), the offset in the file where it was found and what was wrong.
+@derive(Eq,Show)
+pub struct Err{
+pub table:Str
+pub offset:Int
+pub why:Str
+}
+impl ot.Err{
+/// The error as one line: `cmap at 1234: ...`.
+pub fn text(self)->Str{
+"{self.table} at {self.offset}: {self.why}"
+}
+}
+/// An opened font: the file and the places of its tables (private), and the numbers every user wants.
+pub struct Font{
+data:Bytes
+/// Which font of a collection this is (0 for a single font file).
+pub index:Int
+/// Whether the outlines are CFF (`OTTO`), not TrueType.
+pub is_cff:Bool
+/// `head`: the design grid (16 to 16384), the box around every glyph, and the format of `loca` (0 short, 1 long).
+pub units_per_em:Int
+pub x_min:Int
+pub y_min:Int
+pub x_max:Int
+pub y_max:Int
+pub loc_format:Int
+/// `maxp`: the number of glyphs; a glyph number from 0 to one less.
+pub num_glyphs:Int
+/// `hhea`: the line metrics in design units (`descender` is below the baseline, so usually negative).
+pub ascender:Int
+pub descender:Int
+pub line_gap:Int
+/// `OS/2` when it has the fields (else everything here is 0 and `has_os2` is false): the typographic metrics, the Windows ones, the heights of `x` and of
+/// capitals (version 2 and later; 0 before) and the weight (400 regular, 700 bold).
+pub has_os2:Bool
+pub typo_ascender:Int
+pub typo_descender:Int
+pub typo_line_gap:Int
+pub win_ascent:Int
+pub win_descent:Int
+pub x_height:Int
+pub cap_height:Int
+pub weight_class:Int
+/// `cmap`: the format of the subtable `glyph_for` reads (0, 4, 6, 12 or 13).
+pub cmap_format:Int
+num_hm:Int
+hm_off:Int
+hm_end:Int
+cm_end:Int
+cm_sub:Int
+nm_off:Int
+nm_end:Int
+gd_off:Int
+gd_end:Int
+gd_class:Int
+gd_attach:Int
+gd_lig:Int
+gd_mark:Int
+gd_sets:Int
+gp_end:Int
+kern_subs:List[Int]
+kern_lk:List[Int]
+tag_list:List[Int]
+off_list:List[Int]
+len_list:List[Int]
+}
+// What no count may pass: the tables of a directory, the records of a `cmap`, the lookups, subtables and names a walk visits.
+const MAX_TABLES:Int=4096
+const MAX_CMAP_RECORDS:Int=512
+const MAX_LOOKUPS:Int=256
+const MAX_SUBTABLES:Int=1024
+const MAX_NAME_CHARS:Int=256
+// A value no `ValueRecord` field can have (they are 16 bits).
+const NONE:Int=1000000
+// ---- reads: every one checks the table's end (`end`, and the file's) and answers -1 when the bytes are not there ----
+fn r8(d:Bytes,end:Int,i:Int)->Int!noalloc{
+if i<0 or i>=end or i>=d.len(){
+-1
+}else{
+d.byte_at(i)
+}
+}
+fn r16(d:Bytes,end:Int,i:Int)->Int!noalloc{
+if i<0 or i+2>end or i+2>d.len(){
+-1
+}else{
+d.byte_at(i)*256+d.byte_at(i+1)
+}
+}
+fn r32(d:Bytes,end:Int,i:Int)->Int!noalloc{
+if i<0 or i+4>end or i+4>d.len(){
+-1
+}else{
+((d.byte_at(i)*256+d.byte_at(i+1))*256+d.byte_at(i+2))*256+d.byte_at(i+3)
+}
+}
+// The signed number of a 16-bit read that did not fail.
+fn s16(v:Int)->Int!noalloc{
+if v>=32768{
+v-65536
+}else{
+v
+}
+}
+/// The four bytes of a tag as one number: `ot.tag("cmap")` (a text of another length is 0).
+pub fn tag(s:Str)->Int{
+let b=s.to_bytes()
+if b.len()!=4{
+return 0
+}
+((b[0]*256+b[1])*256+b[2])*256+b[3]
+}
+/// The text of a tag number (four characters; one that is not printable shows as `?`).
+pub fn tag_text(t:Int)->Str{
+var s=""
+for k in 0..4{
+let c=(t>>(8*(3-k)))&255
+s=s+if c>=32 and c<127{Char.from_code(c).to_str()}else{"?"}
+}
+s
+}
+fn imax(a:Int,b:Int)->Int!noalloc{
+if a>b{
+a
+}else{
+b
+}
+}
+fn bad(table:Str,offset:Int,why:Str)->ot.Err{
+ot.Err{table:table,offset:offset,why:why}
+}
+// ---- the shared parts of the layout tables: Coverage and ClassDef ----
+// The position of `g` in a Coverage table (format 1: a sorted list of glyphs; format 2: sorted ranges), or -1.
+fn coverage_index(d:Bytes,end:Int,off:Int,g:Int)->Int!noalloc{
+let fmt=ot.r16(d,end,off)
+let n=ot.r16(d,end,off+2)
+if n<=0 or g<0{
+return-1
+}
+var lo=0
+var hi=n
+if fmt==1{
+while lo<hi{
+let mid=(lo+hi)>>1
+let v=ot.r16(d,end,off+4+2*mid)
+if v<0{
+return-1
+}
+if v==g{
+return mid
+}
+if v<g{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+return-1
+}
+if fmt==2{
+while lo<hi{
+let mid=(lo+hi)>>1
+let at=off+4+6*mid
+let s=ot.r16(d,end,at)
+let e=ot.r16(d,end,at+2)
+let ci=ot.r16(d,end,at+4)
+if s<0 or e<0 or ci<0{
+return-1
+}
+if g<s{
+hi=mid
+}else if g>e{
+lo=mid+1
+}else{
+return ci+g-s
+}
+}
+}
+-1
+}
+// The class of `g` in a ClassDef (format 1: a run of classes from a first glyph; format 2: sorted ranges), 0 when it is in none or the table is bad.
+fn class_of(d:Bytes,end:Int,off:Int,g:Int)->Int!noalloc{
+if off<=0 or g<0{
+return 0
+}
+let fmt=ot.r16(d,end,off)
+if fmt==1{
+let first=ot.r16(d,end,off+2)
+let n=ot.r16(d,end,off+4)
+if first<0 or n<0 or g<first or g>=first+n{
+return 0
+}
+return ot.imax(0,ot.r16(d,end,off+6+2*(g-first)))
+}
+if fmt==2{
+let n=ot.r16(d,end,off+2)
+var lo=0
+var hi=n
+while lo<hi{
+let mid=(lo+hi)>>1
+let at=off+4+6*mid
+let s=ot.r16(d,end,at)
+let e=ot.r16(d,end,at+2)
+let c=ot.r16(d,end,at+4)
+if s<0 or e<0 or c<0{
+return 0
+}
+if g<s{
+hi=mid
+}else if g>e{
+lo=mid+1
+}else{
+return c
+}
+}
+}
+0
+}
+// Whether a Coverage table at `off` fits (its header and its array), and a ClassDef.
+fn coverage_ok(d:Bytes,end:Int,off:Int)->Bool{
+let fmt=ot.r16(d,end,off)
+let n=ot.r16(d,end,off+2)
+if n<0{
+return false
+}
+if fmt==1{
+return off+4+2*n<=end
+}
+if fmt==2{
+return off+4+6*n<=end
+}
+false
+}
+fn classdef_ok(d:Bytes,end:Int,off:Int)->Bool{
+let fmt=ot.r16(d,end,off)
+if fmt==1{
+let n=ot.r16(d,end,off+4)
+return n>=0 and off+6+2*n<=end
+}
+if fmt==2{
+let n=ot.r16(d,end,off+2)
+return n>=0 and off+4+6*n<=end
+}
+false
+}
+// ---- the file: sfnt or collection header, and the table directory ----
+struct Dir{
+base:Int
+is_cff:Bool
+tags:List[Int]
+offs:List[Int]
+lens:List[Int]
+}
+// The directory of font number `index`: the offsets and lengths of its tables, each checked against the file.
+fn sfnt_dir(data:Bytes,index:Int)->Res[ot.Dir,ot.Err]{
+let n=data.len()
+if n<12{
+return err(ot.bad("sfnt",0,"the file is shorter than a table directory"))
+}
+var base=0
+var version=ot.r32(data,n,0)
+if version==0x74746366{
+let v=ot.r32(data,n,4)
+if v!=0x00010000 and v!=0x00020000{
+return err(ot.bad("ttcf",4,"the collection version is not 1.0 or 2.0"))
+}
+let count=ot.r32(data,n,8)
+if count<1 or count>65536 or 12+4*count>n{
+return err(ot.bad("ttcf",8,"the number of fonts does not fit the file"))
+}
+if index<0 or index>=count{
+return err(ot.bad("ttcf",8,"font {index} of a collection of {count}"))
+}
+base=ot.r32(data,n,12+4*index)
+if base<12+4*count or base+12>n{
+return err(ot.bad("ttcf",12+4*index,"the offset of the font is inside the header or past the file"))
+}
+version=ot.r32(data,n,base)
+}else if index!=0{
+return err(ot.bad("sfnt",0,"a file that is not a collection has one font, not {index}"))
+}
+if version!=0x00010000 and version!=0x4F54544F and version!=0x74727565{
+return err(ot.bad("sfnt",base,"the version is not TrueType, `OTTO` or `true`"))
+}
+let count=ot.r16(data,n,base+4)
+if count<1 or count>ot.MAX_TABLES{
+return err(ot.bad("sfnt",base+4,"{count} tables"))
+}
+if base+12+16*count>n{
+return err(ot.bad("sfnt",base+4,"the directory runs past the file"))
+}
+var tags:List[Int]=[]
+var offs:List[Int]=[]
+var lens:List[Int]=[]
+for k in 0..count{
+let at=base+12+16*k
+let t=ot.r32(data,n,at)
+let o=ot.r32(data,n,at+8)
+let l=ot.r32(data,n,at+12)
+if o+l>n{
+return err(ot.bad(ot.tag_text(t),at+8,"the table runs past the file (offset {o}, length {l}, file {n})"))
+}
+tags.push(t)
+offs.push(o)
+lens.push(l)
+}
+ok(ot.Dir{base:base,is_cff:version==0x4F54544F,tags:tags,offs:offs,lens:lens})
+}
+fn find_in(tags:List[Int],t:Int)->Int{
+for k in 0..tags.len(){
+if tags[k]==t{
+return k
+}
+}
+-1
+}
+// The place of a table that must be there with at least `min` bytes: its number in the directory.
+fn need(dir:ot.Dir,name:Str,min:Int)->Res[Int,ot.Err]{
+let k=ot.find_in(dir.tags,ot.tag(name))
+if k<0{
+return err(ot.bad(name,0,"the table is missing"))
+}
+if dir.lens[k]<min{
+return err(ot.bad(name,dir.offs[k],"the table has {dir.lens[k]} bytes, fewer than the {min} it needs"))
+}
+ok(k)
+}
+/// How many fonts the file holds: 1 for an sfnt file, the number of fonts of a collection, 0 for anything else.
+pub fn count(data:Bytes)->Int{
+let t=ot.r32(data,data.len(),0)
+if t==0x74746366{
+let c=ot.r32(data,data.len(),8)
+return if c>=1 and c<=65536{c}else{0}
+}
+if t==0x00010000 or t==0x4F54544F or t==0x74727565{
+1
+}else{
+0
+}
+}
+/// Opens a font file (the first font of a collection).
+pub fn open(data:Bytes)->Res[ot.Font,ot.Err]{
+ot.open_index(data,0)
+}
+/// Opens font number `index` of a collection (0 for a file that is one font).
+pub fn open_index(data:Bytes,index:Int)->Res[ot.Font,ot.Err]{
+let dir=ot.sfnt_dir(data,index)?
+let hd=ot.need(dir,"head",54)?
+let hh=ot.need(dir,"hhea",36)?
+let mp=ot.need(dir,"maxp",6)?
+let hm=ot.need(dir,"hmtx",4)?
+let cm=ot.need(dir,"cmap",4)?
+let ho=dir.offs[hd]
+let he=ho+dir.lens[hd]
+if ot.r32(data,he,ho+12)!=0x5F0F3CF5{
+return err(ot.bad("head",ho+12,"the magic number is wrong"))
+}
+let upem=ot.r16(data,he,ho+18)
+if upem<16 or upem>16384{
+return err(ot.bad("head",ho+18,"{upem} units per em"))
+}
+let loc=ot.r16(data,he,ho+50)
+if loc>1{
+return err(ot.bad("head",ho+50,"the format of loca is {loc}"))
+}
+let mo=dir.offs[mp]
+let me=mo+dir.lens[mp]
+let mver=ot.r32(data,me,mo)
+if mver!=0x00005000 and mver!=0x00010000{
+return err(ot.bad("maxp",mo,"the version is not 0.5 or 1.0"))
+}
+if mver==0x00010000 and dir.lens[mp]<32{
+return err(ot.bad("maxp",mo,"a version 1.0 table has 32 bytes"))
+}
+let glyphs=ot.r16(data,me,mo+4)
+if glyphs<1{
+return err(ot.bad("maxp",mo+4,"no glyphs"))
+}
+let io=dir.offs[hh]
+let ie=io+dir.lens[hh]
+let nhm=ot.r16(data,ie,io+34)
+if nhm<1{
+return err(ot.bad("hhea",io+34,"no horizontal metrics"))
+}
+let xo=dir.offs[hm]
+if dir.lens[hm]<4*nhm{
+return err(ot.bad("hmtx",xo,"{dir.lens[hm]} bytes for {nhm} metrics"))
+}
+let co=dir.offs[cm]
+let ce=co+dir.lens[cm]
+let sub=ot.pick_cmap(data,co,ce)?
+// OS/2, when it has the fields
+var has2=false
+var typo_a=0
+var typo_d=0
+var typo_g=0
+var win_a=0
+var win_d=0
+var xh=0
+var ch=0
+var wt=0
+let k2=ot.find_in(dir.tags,ot.tag("OS/2"))
+if k2>=0 and dir.lens[k2]>=78{
+let oo=dir.offs[k2]
+let oe=oo+dir.lens[k2]
+has2=true
+wt=ot.r16(data,oe,oo+4)
+typo_a=ot.s16(ot.r16(data,oe,oo+68))
+typo_d=ot.s16(ot.r16(data,oe,oo+70))
+typo_g=ot.s16(ot.r16(data,oe,oo+72))
+win_a=ot.r16(data,oe,oo+74)
+win_d=ot.r16(data,oe,oo+76)
+if ot.r16(data,oe,oo)>=2 and dir.lens[k2]>=90{
+xh=ot.s16(ot.r16(data,oe,oo+86))
+ch=ot.s16(ot.r16(data,oe,oo+88))
+}
+}
+var nmo=0
+var nme=0
+let kn=ot.find_in(dir.tags,ot.tag("name"))
+if kn>=0 and dir.lens[kn]>=6{
+nmo=dir.offs[kn]
+nme=nmo+dir.lens[kn]
+}
+// GDEF
+var gdo=0
+var gde=0
+var gcl=0
+var gat=0
+var glg=0
+var gmk=0
+var gst=0
+let kg=ot.find_in(dir.tags,ot.tag("GDEF"))
+if kg>=0{
+gdo=dir.offs[kg]
+gde=gdo+dir.lens[kg]
+if dir.lens[kg]<12 or ot.r16(data,gde,gdo)!=1{
+return err(ot.bad("GDEF",gdo,"the table is short or its major version is not 1"))
+}
+let minor=ot.r16(data,gde,gdo+2)
+let hdr=if minor>=3{18}else if minor==2{14}else{12}
+if dir.lens[kg]<hdr{
+return err(ot.bad("GDEF",gdo,"the header of version 1.{minor} has {hdr} bytes"))
+}
+gcl=ot.gdef_part(data,gdo,gde,4,1)?
+gat=ot.gdef_part(data,gdo,gde,6,3)?
+glg=ot.gdef_part(data,gdo,gde,8,4)?
+gmk=ot.gdef_part(data,gdo,gde,10,1)?
+if minor>=2{
+gst=ot.gdef_part(data,gdo,gde,12,5)?
+}
+}
+// GPOS: the subtables of the `kern` feature
+var subs:List[Int]=[]
+var lks:List[Int]=[]
+var gpe=0
+let kp=ot.find_in(dir.tags,ot.tag("GPOS"))
+if kp>=0{
+let go=dir.offs[kp]
+gpe=go+dir.lens[kp]
+let got=ot.collect_kern(data,go,gpe)?
+subs=got.0
+lks=got.1
+}
+ok(ot.Font{data:data,index:index,is_cff:dir.is_cff,units_per_em:upem,x_min:ot.s16(ot.r16(data,he,ho+36)),y_min:ot.s16(ot.r16(data,he,ho+38)),x_max:ot.s16(ot.r16(data,he,ho+40)),y_max:ot.s16(ot.r16(data,he,ho+42)),loc_format:loc,num_glyphs:glyphs,ascender:ot.s16(ot.r16(data,ie,io+4)),descender:ot.s16(ot.r16(data,ie,io+6)),line_gap:ot.s16(ot.r16(data,ie,io+8)),has_os2:has2,typo_ascender:typo_a,typo_descender:typo_d,typo_line_gap:typo_g,win_ascent:win_a,win_descent:win_d,x_height:xh,cap_height:ch,weight_class:wt,cmap_format:ot.r16(data,ce,sub),num_hm:nhm,hm_off:xo,hm_end:xo+dir.lens[hm],cm_end:ce,cm_sub:sub,nm_off:nmo,nm_end:nme,gd_off:gdo,gd_end:gde,gd_class:gcl,gd_attach:gat,gd_lig:glg,gd_mark:gmk,gd_sets:gst,gp_end:gpe,kern_subs:subs,kern_lk:lks,tag_list:dir.tags,off_list:dir.offs,len_list:dir.lens})
+}
+// A part of GDEF: the offset field at `at` of the header (0: not there), checked to fit; `kind` is 1 ClassDef, 3 AttachList, 4 LigCaretList, 5 MarkGlyphSetsDef.
+// Gives the place in the file, or 0.
+fn gdef_part(d:Bytes,go:Int,ge:Int,at:Int,kind:Int)->Res[Int,ot.Err]{
+let rel=ot.r16(d,ge,go+at)
+if rel==0{
+return ok(0)
+}
+let p=go+rel
+if rel<0 or p>=ge{
+return err(ot.bad("GDEF",go+at,"the offset {rel} is past the table"))
+}
+if kind==1 and not ot.classdef_ok(d,ge,p){
+return err(ot.bad("GDEF",p,"a ClassDef that does not fit"))
+}
+if kind==3 or kind==4{
+let cov=ot.r16(d,ge,p)
+let n=ot.r16(d,ge,p+2)
+if cov<=0 or n<0 or p+4+2*n>ge or p+cov>=ge or not ot.coverage_ok(d,ge,p+cov){
+return err(ot.bad("GDEF",p,"a list whose Coverage or offsets do not fit"))
+}
+}
+if kind==5{
+let n=ot.r16(d,ge,p+2)
+if ot.r16(d,ge,p)!=1 or n<0 or p+4+4*n>ge{
+return err(ot.bad("GDEF",p,"a set list whose offsets do not fit"))
+}
+}
+ok(p)
+}
+// The subtable of `cmap` that `glyph_for` reads: of the records whose format is known and whose tables fit, the best for text (full Unicode first).
+fn pick_cmap(d:Bytes,co:Int,ce:Int)->Res[Int,ot.Err]{
+let n=ot.r16(d,ce,co+2)
+if n<1 or n>ot.MAX_CMAP_RECORDS or co+4+8*n>ce{
+return err(ot.bad("cmap",co+2,"{n} encoding records"))
+}
+var best=-1
+var best_score=-1
+for k in 0..n{
+let at=co+4+8*k
+let plat=ot.r16(d,ce,at)
+let enc=ot.r16(d,ce,at+2)
+let sub=co+ot.r32(d,ce,at+4)
+let fmt=ot.r16(d,ce,sub)
+if sub<=co or not ot.cmap_ok(d,ce,sub,fmt){
+continue
+}
+var score=if plat==3 and enc==10{100}else if plat==0 and(enc==4 or enc==6){95}else if plat==0 and enc==3{80}else if plat==3 and enc==1{75}else if plat==0{60}else if plat==1 and enc==0{40}else if plat==3 and enc==0{30}else{10}
+if fmt==12{
+score+=20
+}
+if score>best_score{
+best_score=score
+best=sub
+}
+}
+if best<0{
+return err(ot.bad("cmap",co,"no subtable of format 0, 4, 6, 12 or 13 that fits"))
+}
+ok(best)
+}
+// Whether a subtable of a known format has all its arrays inside the table.
+fn cmap_ok(d:Bytes,ce:Int,s:Int,fmt:Int)->Bool{
+if fmt==0{
+return s+262<=ce
+}
+if fmt==4{
+let x2=ot.r16(d,ce,s+6)
+return x2>=2 and x2%2==0 and s+16+4*x2<=ce
+}
+if fmt==6{
+let c=ot.r16(d,ce,s+8)
+return c>=0 and s+10+2*c<=ce
+}
+if fmt==12 or fmt==13{
+let g=ot.r32(d,ce,s+12)
+return g>=0 and s+16+12*g<=ce
+}
+false
+}
+// ---- the lookups of a font ----
+impl ot.Font{
+/// The glyph of a code point (a Unicode scalar value), or 0, the `.notdef` glyph, when the font has none: a binary search, no allocation.
+pub fn glyph_for(self,cp:Int)->Int!noalloc{
+if cp<0 or cp>1114111{
+return 0
+}
+let d=self.data
+let e=self.cm_end
+let s=self.cm_sub
+var g=0
+if self.cmap_format==4{
+if cp>65535{
+return 0
+}
+let sc=ot.r16(d,e,s+6)>>1
+var lo=0
+var hi=sc
+while lo<hi{
+let mid=(lo+hi)>>1
+if ot.r16(d,e,s+14+2*mid)<cp{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+if lo>=sc{
+return 0
+}
+let starts=s+16+2*sc
+let start=ot.r16(d,e,starts+2*lo)
+if start<0 or start>cp{
+return 0
+}
+let delta=ot.r16(d,e,starts+2*sc+2*lo)
+let ro_at=starts+4*sc+2*lo
+let ro=ot.r16(d,e,ro_at)
+if delta<0 or ro<0{
+return 0
+}
+if ro==0{
+g=(cp+delta)&65535
+}else{
+let v=ot.r16(d,e,ro_at+ro+2*(cp-start))
+g=if v>0{(v+delta)&65535}else{0}
+}
+}else if self.cmap_format==12 or self.cmap_format==13{
+let n=ot.r32(d,e,s+12)
+var lo=0
+var hi=n
+while lo<hi{
+let mid=(lo+hi)>>1
+if ot.r32(d,e,s+16+12*mid+4)<cp{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+if lo>=n{
+return 0
+}
+let at=s+16+12*lo
+let start=ot.r32(d,e,at)
+let first=ot.r32(d,e,at+8)
+if start<0 or start>cp or first<0{
+return 0
+}
+g=if self.cmap_format==12{first+cp-start}else{first}
+}else if self.cmap_format==6{
+let first=ot.r16(d,e,s+6)
+let n=ot.r16(d,e,s+8)
+if first<0 or cp<first or cp-first>=n{
+return 0
+}
+g=ot.imax(0,ot.r16(d,e,s+10+2*(cp-first)))
+}else if self.cmap_format==0{
+if cp<256{
+g=ot.imax(0,ot.r8(d,e,s+6+cp))
+}
+}
+if g>=self.num_glyphs{
+0
+}else{
+g
+}
+}
+/// The advance width of a glyph in design units (0 for a glyph number the font does not have): the last advance of `hmtx` serves the glyphs after it.
+pub fn advance(self,g:Int)->Int!noalloc{
+if g<0 or g>=self.num_glyphs{
+return 0
+}
+let i=if g<self.num_hm{g}else{self.num_hm-1}
+ot.imax(0,ot.r16(self.data,self.hm_end,self.hm_off+4*i))
+}
+/// The left side bearing of a glyph in design units (negative to the left of the origin; 0 when `hmtx` is cut short).
+pub fn lsb(self,g:Int)->Int!noalloc{
+if g<0 or g>=self.num_glyphs{
+return 0
+}
+let at=if g<self.num_hm{self.hm_off+4*g+2}else{self.hm_off+4*self.num_hm+2*(g-self.num_hm)}
+let v=ot.r16(self.data,self.hm_end,at)
+if v<0{
+0
+}else{
+ot.s16(v)
+}
+}
+/// The number of tables in the font's directory.
+pub fn table_count(self)->Int{
+self.tag_list.len()
+}
+/// The place of a table in the file, `(offset, length)`, when the font has it (`f.table_range("GSUB")`).
+pub fn table_range(self,name:Str)->Opt[(Int,Int)]{
+let k=ot.find_in(self.tag_list,ot.tag(name))
+if k<0{
+none
+}else{
+some((self.off_list[k],self.len_list[k]))
+}
+}
+/// The tags of the tables, in directory order.
+pub fn table_tags(self)->List[Str]{
+self.tag_list.map(|t|ot.tag_text(t))
+}
+/// The family name (name ID 1) and the subfamily (ID 2) in the first language the font has, or "".
+pub fn family(self)->Str{
+self.name_text(1)
+}
+pub fn subfamily(self)->Str{
+self.name_text(2)
+}
+fn name_text(self,id:Int)->Str{
+let d=self.data
+let e=self.nm_end
+let o=self.nm_off
+if o==0{
+return""
+}
+let n=ot.r16(d,e,o+2)
+let so=o+ot.r16(d,e,o+4)
+if n<1 or o+6+12*n>e{
+return""
+}
+var best=-1
+var best_score=0
+for k in 0..n{
+let at=o+6+12*k
+if ot.r16(d,e,at+6)!=id{
+continue
+}
+let plat=ot.r16(d,e,at)
+let enc=ot.r16(d,e,at+2)
+let lang=ot.r16(d,e,at+4)
+let score=if plat==3 and(enc==1 or enc==10){if lang==1033{40}else{30}}else if plat==0{20}else if plat==1 and enc==0{10}else{0}
+if score>best_score{
+best_score=score
+best=at
+}
+}
+if best<0{
+return""
+}
+let len=ot.r16(d,e,best+8)
+let from=so+ot.r16(d,e,best+10)
+if len<0 or from<so or from+len>e{
+return""
+}
+var s=""
+var chars=0
+if ot.r16(d,e,best)==1{
+for j in 0..len{
+if chars>=ot.MAX_NAME_CHARS{
+break
+}
+let b=ot.r8(d,e,from+j)
+s=s+if b>=32 and b<127{Char.from_code(b).to_str()}else{"?"}
+chars+=1
+}
+return s
+}
+var j=0
+while j+1<len and chars<ot.MAX_NAME_CHARS{
+var c=ot.r16(d,e,from+j)
+j+=2
+if c>=55296 and c<56320 and j+1<len{
+let low=ot.r16(d,e,from+j)
+if low>=56320 and low<57344{
+c=65536+((c-55296)<<10)+(low-56320)
+j+=2
+}
+}
+s=s+if c>=32 and c<=1114111 and not(c>=55296 and c<57344){Char.from_code(c).to_str()}else{"?"}
+chars+=1
+}
+s
+}
+/// `GDEF` GlyphClassDef: 0 none or unknown, 1 base, 2 ligature, 3 mark, 4 component.
+pub fn glyph_class(self,g:Int)->Int!noalloc{
+if self.gd_class==0{
+return 0
+}
+let c=ot.class_of(self.data,self.gd_end,self.gd_class,g)
+if c>4{
+0
+}else{
+c
+}
+}
+/// `GDEF` MarkAttachClassDef: the class of a mark (0 when it has none).
+pub fn mark_attach_class(self,g:Int)->Int!noalloc{
+ot.class_of(self.data,self.gd_end,self.gd_mark,g)
+}
+/// `GDEF` MarkGlyphSetsDef: how many sets, and whether set `set` has the glyph.
+pub fn mark_set_count(self)->Int!noalloc{
+if self.gd_sets==0{
+0
+}else{
+ot.imax(0,ot.r16(self.data,self.gd_end,self.gd_sets+2))
+}
+}
+pub fn in_mark_set(self,set:Int,g:Int)->Bool!noalloc{
+if self.gd_sets==0 or set<0 or set>=self.mark_set_count(){
+return false
+}
+let rel=ot.r32(self.data,self.gd_end,self.gd_sets+4+4*set)
+if rel<=0 or self.gd_sets+rel>=self.gd_end{
+return false
+}
+ot.coverage_index(self.data,self.gd_end,self.gd_sets+rel,g)>=0
+}
+// The LigGlyph table of a glyph, or -1.
+fn lig_glyph(self,g:Int)->Int!noalloc{
+let l=self.gd_lig
+if l==0{
+return-1
+}
+let cov=ot.r16(self.data,self.gd_end,l)
+let ci=ot.coverage_index(self.data,self.gd_end,l+cov,g)
+let n=ot.r16(self.data,self.gd_end,l+2)
+if cov<=0 or ci<0 or ci>=n{
+return-1
+}
+let rel=ot.r16(self.data,self.gd_end,l+4+2*ci)
+if rel<=0 or l+rel>=self.gd_end{
+-1
+}else{
+l+rel
+}
+}
+// The CaretValue table `i` of a glyph, or -1: its format must be 1, 2 or 3 and its device table (format 3) must start inside `GDEF`.
+fn caret_at(self,g:Int,i:Int)->Int!noalloc{
+let lg=self.lig_glyph(g)
+if lg<0 or i<0{
+return-1
+}
+let n=ot.r16(self.data,self.gd_end,lg)
+if i>=n{
+return-1
+}
+let rel=ot.r16(self.data,self.gd_end,lg+2+2*i)
+if rel<=0 or lg+rel>=self.gd_end{
+return-1
+}
+let cv=lg+rel
+let fmt=ot.r16(self.data,self.gd_end,cv)
+if fmt<1 or fmt>3 or ot.r16(self.data,self.gd_end,cv+2)<0{
+return-1
+}
+if fmt==3{
+let dev=ot.r16(self.data,self.gd_end,cv+4)
+if dev<0 or(dev>0 and cv+dev+6>self.gd_end){
+return-1
+}
+}
+cv
+}
+/// `GDEF` LigCaretList: the number of caret positions inside a ligature glyph (0 when it has none), the format of caret `i` (1 a coordinate, 2 a contour point,
+/// 3 a coordinate with a device table that is skipped; 0 when there is no such caret) and its value (the coordinate in design units, or the point number).
+pub fn lig_caret_count(self,g:Int)->Int!noalloc{
+let lg=self.lig_glyph(g)
+if lg<0{
+0
+}else{
+ot.imax(0,ot.r16(self.data,self.gd_end,lg))
+}
+}
+pub fn lig_caret_format(self,g:Int,i:Int)->Int!noalloc{
+let cv=self.caret_at(g,i)
+if cv<0{
+0
+}else{
+ot.r16(self.data,self.gd_end,cv)
+}
+}
+pub fn lig_caret_value(self,g:Int,i:Int)->Int!noalloc{
+let cv=self.caret_at(g,i)
+if cv<0{
+return 0
+}
+let v=ot.r16(self.data,self.gd_end,cv+2)
+if ot.r16(self.data,self.gd_end,cv)==2{
+v
+}else{
+ot.s16(v)
+}
+}
+/// `GDEF` AttachList: the number of attachment points of a glyph and point `i` (a contour point number); 0 and -1 when there are none.
+pub fn attach_point_count(self,g:Int)->Int!noalloc{
+let p=self.attach_of(g)
+if p<0{
+0
+}else{
+ot.imax(0,ot.r16(self.data,self.gd_end,p))
+}
+}
+pub fn attach_point(self,g:Int,i:Int)->Int!noalloc{
+let p=self.attach_of(g)
+if p<0 or i<0 or i>=self.attach_point_count(g){
+-1
+}else{
+ot.r16(self.data,self.gd_end,p+2+2*i)
+}
+}
+fn attach_of(self,g:Int)->Int!noalloc{
+let a=self.gd_attach
+if a==0{
+return-1
+}
+let cov=ot.r16(self.data,self.gd_end,a)
+let ci=ot.coverage_index(self.data,self.gd_end,a+cov,g)
+let n=ot.r16(self.data,self.gd_end,a+2)
+if cov<=0 or ci<0 or ci>=n{
+return-1
+}
+let rel=ot.r16(self.data,self.gd_end,a+4+2*ci)
+if rel<=0 or a+rel>=self.gd_end{
+-1
+}else{
+a+rel
+}
+}
+/// Whether the font has any `kern` pair adjustment for Latin text, and how many subtables hold them.
+pub fn kern_subtables(self)->Int{
+self.kern_subs.len()
+}
+/// The horizontal change of the advance of `left` when `right` follows it, in design units (negative brings them closer): the `kern` feature of the `latn`
+/// script (else `DFLT`), pair adjustment lookups, formats 1 and 2. In a lookup the first subtable that holds the pair gives its value; the lookups add. 0 when
+/// the font has no adjustment for the pair. No allocation; integer arithmetic.
+pub fn kern_pair(self,left:Int,right:Int)->Int!noalloc{
+self.kern_field(left,right,0)
+}
+/// The XPlacement the same lookups give to `left` (0 when none): the shift of the glyph's origin, not of its advance.
+pub fn kern_placement(self,left:Int,right:Int)->Int!noalloc{
+self.kern_field(left,right,1)
+}
+fn kern_field(self,left:Int,right:Int,field:Int)->Int!noalloc{
+var total=0
+var done=-1
+let n=self.kern_subs.len()
+var i=0
+while i<n{
+let lk=self.kern_lk.get(i).unwrap_or(-2)
+if lk!=done{
+let v=ot.pair_value(self.data,self.gp_end,self.kern_subs.get(i).unwrap_or(0),left,right,field)
+if v!=ot.NONE{
+total+=v
+done=lk
+}
+}
+i+=1
+}
+total
+}
+}
+// The size in bytes of a ValueRecord of a format (one 16-bit field for each of the low eight bits).
+fn value_size(f:Int)->Int!noalloc{
+var n=0
+var b=f&255
+while b>0{
+n+=b&1
+b=b>>1
+}
+2*n
+}
+// Where in a ValueRecord of format `f` is the field `field` (0 XAdvance, 1 XPlacement): its byte offset, or -1 when the format has no such field.
+fn value_at(f:Int,field:Int)->Int!noalloc{
+if field==1{
+return if f&1!=0{0}else{-1}
+}
+if f&4==0{
+return-1
+}
+2*((f&1)+((f>>1)&1))
+}
+// The value of the field for the pair in a PairPos subtable, or ot.NONE when the subtable does not hold the pair (format 1: the second glyph is not in the
+// first's set; format 2: the first glyph is not covered or a class is out of the matrix).
+fn pair_value(d:Bytes,end:Int,sub:Int,l:Int,r:Int,field:Int)->Int!noalloc{
+let fmt=ot.r16(d,end,sub)
+let cov=ot.r16(d,end,sub+2)
+let f1=ot.r16(d,end,sub+4)
+let f2=ot.r16(d,end,sub+6)
+if cov<=0 or f1<0 or f2<0{
+return ot.NONE
+}
+let ci=ot.coverage_index(d,end,sub+cov,l)
+if ci<0{
+return ot.NONE
+}
+let s1=ot.value_size(f1)
+let s2=ot.value_size(f2)
+let at=ot.value_at(f1,field)
+if fmt==1{
+let n=ot.r16(d,end,sub+8)
+if ci>=n{
+return ot.NONE
+}
+let rel=ot.r16(d,end,sub+10+2*ci)
+if rel<=0{
+return ot.NONE
+}
+let ps=sub+rel
+let cnt=ot.r16(d,end,ps)
+let rec=2+s1+s2
+var lo=0
+var hi=cnt
+while lo<hi{
+let mid=(lo+hi)>>1
+let g2=ot.r16(d,end,ps+2+rec*mid)
+if g2<0{
+return ot.NONE
+}
+if g2==r{
+if at<0{
+return 0
+}
+let v=ot.r16(d,end,ps+2+rec*mid+2+at)
+return if v<0{ot.NONE}else{ot.s16(v)}
+}
+if g2<r{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+return ot.NONE
+}
+if fmt==2{
+let o1=ot.r16(d,end,sub+8)
+let o2=ot.r16(d,end,sub+10)
+let n1=ot.r16(d,end,sub+12)
+let n2=ot.r16(d,end,sub+14)
+if o1<=0 or o2<=0 or n1<=0 or n2<=0{
+return ot.NONE
+}
+let c1=ot.class_of(d,end,sub+o1,l)
+let c2=ot.class_of(d,end,sub+o2,r)
+if c1>=n1 or c2>=n2{
+return ot.NONE
+}
+if at<0{
+return 0
+}
+let v=ot.r16(d,end,sub+16+(c1*n2+c2)*(s1+s2)+at)
+return if v<0{ot.NONE}else{ot.s16(v)}
+}
+ot.NONE
+}
+// ---- GPOS: which subtables kern ----
+// Whether a PairPos subtable fits: gives "" or what is wrong.
+fn pairpos_check(d:Bytes,end:Int,sub:Int)->Str{
+let fmt=ot.r16(d,end,sub)
+let cov=ot.r16(d,end,sub+2)
+let f1=ot.r16(d,end,sub+4)
+let f2=ot.r16(d,end,sub+6)
+if(fmt!=1 and fmt!=2)or cov<=0 or f1<0 or f2<0 or f1>255 or f2>255{
+return"not a pair adjustment of format 1 or 2 with a known value format"
+}
+if sub+cov>=end or not ot.coverage_ok(d,end,sub+cov){
+return"the Coverage does not fit"
+}
+if fmt==1{
+let n=ot.r16(d,end,sub+8)
+if n<0 or sub+10+2*n>end{
+return"the pair sets do not fit"
+}
+return""
+}
+let o1=ot.r16(d,end,sub+8)
+let o2=ot.r16(d,end,sub+10)
+let n1=ot.r16(d,end,sub+12)
+let n2=ot.r16(d,end,sub+14)
+if o1<=0 or o2<=0 or sub+o1>=end or sub+o2>=end or n1<0 or n2<0{
+return"the class tables are missing"
+}
+if not ot.classdef_ok(d,end,sub+o1)or not ot.classdef_ok(d,end,sub+o2){
+return"a ClassDef does not fit"
+}
+if sub+16+n1*n2*(ot.value_size(f1)+ot.value_size(f2))>end{
+return"the class matrix does not fit"
+}
+""
+}
+// The subtables of the `kern` feature, as places in the file with the number of the lookup each belongs to, both lists in the order the lookups apply.
+fn collect_kern(d:Bytes,gp:Int,ge:Int)->Res[(List[Int],List[Int]),ot.Err]{
+var e1:List[Int]=[]
+var e2:List[Int]=[]
+if ge-gp<10 or ot.r16(d,ge,gp)!=1{
+return err(ot.bad("GPOS",gp,"the table is short or its major version is not 1"))
+}
+let sl=ot.r16(d,ge,gp+4)
+let fl=ot.r16(d,ge,gp+6)
+let ll=ot.r16(d,ge,gp+8)
+if sl<=0 or fl<=0 or ll<=0 or gp+sl+2>ge or gp+fl+2>ge or gp+ll+2>ge{
+return err(ot.bad("GPOS",gp+4,"the script, feature or lookup list is past the table"))
+}
+let slo=gp+sl
+let flo=gp+fl
+let llo=gp+ll
+// the script: `latn`, else `DFLT`
+let ns=ot.r16(d,ge,slo)
+if ns<0 or slo+2+6*ns>ge{
+return err(ot.bad("GPOS",slo,"the script records do not fit"))
+}
+var script=-1
+var found=0
+for k in 0..ns{
+let t=ot.r32(d,ge,slo+2+6*k)
+let rank=if t==0x6C61746E{2}else if t==0x44464C54{1}else{0}
+if rank>found{
+let rel=ot.r16(d,ge,slo+2+6*k+4)
+if rel>0{
+found=rank
+script=slo+rel
+}
+}
+}
+if script<0{
+return ok((e1,e2))
+}
+let dl=ot.r16(d,ge,script)
+if dl<0 or script+dl+6>ge{
+return err(ot.bad("GPOS",script,"the Script table does not fit"))
+}
+if dl==0{
+return ok((e1,e2))
+}
+let lang=script+dl
+let nf=ot.r16(d,ge,lang+4)
+if nf<0 or lang+6+2*nf>ge{
+return err(ot.bad("GPOS",lang,"the feature indexes of the language system do not fit"))
+}
+let nfeat=ot.r16(d,ge,flo)
+if nfeat<0 or flo+2+6*nfeat>ge{
+return err(ot.bad("GPOS",flo,"the feature records do not fit"))
+}
+// the lookup indexes of the `kern` features, in a sorted list without repeats
+var idx:List[Int]=[]
+var visited=0
+var j=-1
+while j<nf{
+let fi=if j<0{ot.r16(d,ge,lang+2)}else{ot.r16(d,ge,lang+6+2*j)}
+j+=1
+if fi<0 or fi>=nfeat or ot.r32(d,ge,flo+2+6*fi)!=0x6B65726E{
+continue
+}
+let ft=flo+ot.r16(d,ge,flo+2+6*fi+4)
+let nl=ot.r16(d,ge,ft+2)
+if nl<0 or ft+4+2*nl>ge{
+return err(ot.bad("GPOS",ft,"the lookup indexes of a feature do not fit"))
+}
+for q in 0..nl{
+visited+=1
+if visited>ot.MAX_LOOKUPS{
+return err(ot.bad("GPOS",ft,"more than {ot.MAX_LOOKUPS} lookups listed by the kern feature"))
+}
+let li=ot.r16(d,ge,ft+4+2*q)
+if idx.contains(li){
+continue
+}
+var at=0
+while at<idx.len()and idx[at]<li{
+at+=1
+}
+idx.insert(at,li)
+}
+}
+let nl=ot.r16(d,ge,llo)
+if nl<0 or llo+2+2*nl>ge{
+return err(ot.bad("GPOS",llo,"the lookup offsets do not fit"))
+}
+var subs:List[Int]=[]
+var lks:List[Int]=[]
+for li in idx{
+if li>=nl{
+return err(ot.bad("GPOS",llo,"lookup {li} of {nl}"))
+}
+let lo=llo+ot.r16(d,ge,llo+2+2*li)
+let lt=ot.r16(d,ge,lo)
+let ns2=ot.r16(d,ge,lo+4)
+if lt<0 or ns2<0 or lo+6+2*ns2>ge{
+return err(ot.bad("GPOS",lo,"the Lookup table does not fit"))
+}
+if lt!=2 and lt!=9{
+continue
+}
+for q in 0..ns2{
+if subs.len()>=ot.MAX_SUBTABLES{
+return err(ot.bad("GPOS",lo,"more than {ot.MAX_SUBTABLES} subtables of the kern lookups"))
+}
+var sub=lo+ot.r16(d,ge,lo+6+2*q)
+if lt==9{
+let ext=sub
+if ot.r16(d,ge,ext)!=1 or ot.r16(d,ge,ext+2)!=2{
+return err(ot.bad("GPOS",ext,"an extension subtable that is not format 1 for a pair adjustment"))
+}
+sub=ext+ot.r32(d,ge,ext+4)
+}
+if sub>=ge{
+return err(ot.bad("GPOS",lo,"a subtable offset past the table"))
+}
+let why=ot.pairpos_check(d,ge,sub)
+if why!=""{
+return err(ot.bad("GPOS",sub,why))
+}
+subs.push(sub)
+lks.push(li)
+}
+}
+ok((subs,lks))
+}

@@ -1,0 +1,517 @@
+// `std.ot` (`siq test src/ot_cases.sq` from `compiler/tests/ot`): fonts made byte by byte (`src/fontgen.sq`) and read back, the four fonts that ship with the repository (`fonts/`, copied by
+// `compiler/tests/ot.rs`) against the numbers an independent reader (`tools/oracle.py`, plain `struct`) gave, and hostile input: a cut at every byte, counts and offsets that point nowhere,
+// `0xFF` over each table, and a seeded fuzz of 5,000 changes. Every one must give a font or a typed error, never a trap, and a lookup on what opened must answer without one.
+use std.ot
+use std.time
+use pkg.fontgen
+use pkg.probe
+// A generator of numbers for the tests (a linear congruential generator of 64 bits; not for anything else).
+struct Gen{
+s:Int
+}
+impl Gen{
+fn next(mut self)->Int{
+self.s=self.s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(self.s>>33)&2147483647
+}
+fn below(mut self,n:Int)->Int{
+self.next()%n
+}
+}
+fn open_ok(xs:List[Int])->ot.Font{
+match ot.open(Bytes.of(xs)){
+ok(f)=>f
+err(e)=>panic("a font that should open did not: {e.text()}")
+}
+}
+fn open_err(xs:List[Int])->ot.Err{
+match ot.open(Bytes.of(xs)){
+ok(_)=>panic("a font that should not open did")
+err(e)=>e
+}
+}
+// The checksum of a whole run over every pair of ASCII glyphs, and of all code points, as `tools/oracle.py` computes them.
+fn ascii_glyphs(f:ot.Font)->List[Int]{
+var gs:List[Int]=[]
+for c in 32..127{
+gs.push(f.glyph_for(c))
+}
+gs
+}
+fn hash(xs:List[Int])->Int{
+var x=7
+for v in xs{
+x=(x*131+(v&4294967295))%1000000007
+}
+x
+}
+test"a built font: the numbers of its tables"{
+let f=open_ok(fontgen.font())
+assert f.index==0
+assert not f.is_cff
+assert f.units_per_em==1000
+assert f.num_glyphs==9
+assert f.loc_format==0
+assert(f.x_min,f.y_min,f.x_max,f.y_max)==(-50,-200,1000,900)
+assert(f.ascender,f.descender,f.line_gap)==(800,-200,90)
+assert f.has_os2
+assert(f.typo_ascender,f.typo_descender,f.typo_line_gap,f.win_ascent,f.win_descent)==(750,-250,10,900,300)
+assert(f.x_height,f.cap_height,f.weight_class)==(500,700,400)
+assert f.family()=="Test Sans"
+assert f.subfamily()=="Bold"
+assert f.table_count()==9
+assert f.table_tags()==["GDEF","GPOS","OS/2","cmap","head","hhea","hmtx","maxp","name"]
+assert f.table_range("nope").is_none()
+assert f.table_range("maxp").unwrap().1==6
+}
+test"cmap: format 12 is chosen, and the code points of each format"{
+let f=open_ok(fontgen.font())
+assert f.cmap_format==12
+assert(f.glyph_for(65),f.glyph_for(66),f.glyph_for(67))==(1,2,3)
+assert(f.glyph_for(64),f.glyph_for(68),f.glyph_for(97))==(0,0,0)
+assert(f.glyph_for(0x1F600),f.glyph_for(0x1F601),f.glyph_for(0x1F602),f.glyph_for(0x1F603))==(6,7,8,0)
+assert(f.glyph_for(-1),f.glyph_for(0x110000),f.glyph_for(0x7FFFFFFF))==(0,0,0)
+let g=open_ok(fontgen.sfnt([("cmap",fontgen.cmap([(3,1,fontgen.cmap4())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",fontgen.hmtx(9)),("maxp",fontgen.maxp(9))]))
+assert g.cmap_format==4
+assert(g.glyph_for(65),g.glyph_for(66),g.glyph_for(67),g.glyph_for(68))==(1,2,3,0)
+assert(g.glyph_for(97),g.glyph_for(98),g.glyph_for(99),g.glyph_for(96))==(4,5,0,0)
+assert(g.glyph_for(0xFFFF),g.glyph_for(0x10000),g.glyph_for(0x1F600),g.glyph_for(0))==(0,0,0,0)
+let h=open_ok(fontgen.sfnt([("cmap",fontgen.cmap([(1,0,fontgen.cmap0())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",fontgen.hmtx(9)),("maxp",fontgen.maxp(9))]))
+assert h.cmap_format==0
+assert(h.glyph_for(65),h.glyph_for(66),h.glyph_for(67),h.glyph_for(256))==(1,2,0,0)
+let s=open_ok(fontgen.sfnt([("cmap",fontgen.cmap([(0,3,fontgen.cmap6())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",fontgen.hmtx(9)),("maxp",fontgen.maxp(9))]))
+assert s.cmap_format==6
+assert(s.glyph_for(0x2F),s.glyph_for(0x30),s.glyph_for(0x31),s.glyph_for(0x32),s.glyph_for(0x33))==(0,3,2,1,0)
+let m=open_ok(fontgen.sfnt([("cmap",fontgen.cmap([(0,6,fontgen.cmap13())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",fontgen.hmtx(9)),("maxp",fontgen.maxp(9))]))
+assert m.cmap_format==13
+assert(m.glyph_for(0x4DFF),m.glyph_for(0x4E00),m.glyph_for(0x4E08),m.glyph_for(0x4E10),m.glyph_for(0x4E11))==(0,2,2,2,0)
+// a subtable that does not fit is passed over for one that does; a glyph past `maxp` is the missing glyph
+let broken=fontgen.ws([4,60,0,0xFFFE,0,0,0])
+let p=open_ok(fontgen.sfnt([("cmap",fontgen.cmap([(3,10,broken),(3,1,fontgen.cmap4())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",fontgen.hmtx(9)),("maxp",fontgen.maxp(4))]))
+assert p.cmap_format==4
+assert(p.glyph_for(65),p.glyph_for(67),p.glyph_for(97))==(1,3,0)
+}
+test"hmtx: the last advance serves the glyphs after it, side bearings go on"{
+let f=open_ok(fontgen.font())
+assert(f.advance(0),f.advance(1),f.advance(2),f.advance(3),f.advance(8))==(500,600,700,700,700)
+assert(f.lsb(0),f.lsb(1),f.lsb(2),f.lsb(3),f.lsb(8))==(10,20,30,5,10)
+assert(f.advance(9),f.advance(-1),f.lsb(9),f.lsb(-1),f.advance(65535))==(0,0,0,0,0)
+// a table cut short after the long metrics reads 0 for the bearings that are not there
+let hm=fontgen.hmtx(3)
+let g=open_ok(fontgen.sfnt([("cmap",fontgen.cmap([(3,1,fontgen.cmap4())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",hm),("maxp",fontgen.maxp(9))]))
+assert(g.advance(8),g.lsb(2),g.lsb(5))==(700,30,0)
+// a negative side bearing
+var neg=fontgen.hmtx(9)
+fontgen.poke(mut neg,2,-7)
+let n=open_ok(fontgen.sfnt([("cmap",fontgen.cmap([(3,1,fontgen.cmap4())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",neg),("maxp",fontgen.maxp(9))]))
+assert n.lsb(0)==-7
+}
+test"name: UTF-16 with a surrogate pair, the Mac form, absent"{
+let f=open_ok(fontgen.sfnt([("cmap",fontgen.cmap([(3,1,fontgen.cmap4())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",fontgen.hmtx(9)),("maxp",fontgen.maxp(9)),("name",fontgen.name_table("Tést \u{1F600}","Reg"))]))
+assert f.family()=="Tést \u{1F600}"
+assert f.subfamily()=="Reg"
+let g=open_ok(fontgen.sfnt([("cmap",fontgen.cmap([(3,1,fontgen.cmap4())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",fontgen.hmtx(9)),("maxp",fontgen.maxp(9))]))
+assert g.family()==""
+assert not g.has_os2
+assert(g.typo_ascender,g.cap_height,g.weight_class)==(0,0,0)
+}
+test"GDEF: classes, mark attach classes, mark sets, ligature carets, attach points"{
+let f=open_ok(fontgen.font())
+assert(f.glyph_class(0),f.glyph_class(1),f.glyph_class(2),f.glyph_class(3),f.glyph_class(4),f.glyph_class(5),f.glyph_class(6))==(0,1,1,2,3,4,0)
+assert(f.glyph_class(-1),f.glyph_class(65535))==(0,0)
+assert(f.mark_attach_class(3),f.mark_attach_class(4),f.mark_attach_class(5),f.mark_attach_class(6))==(0,2,1,0)
+assert f.mark_set_count()==2
+assert(f.in_mark_set(0,4),f.in_mark_set(0,5),f.in_mark_set(1,4),f.in_mark_set(1,5),f.in_mark_set(2,4),f.in_mark_set(-1,4))==(true,false,true,true,false,false)
+assert f.lig_caret_count(3)==3
+assert(f.lig_caret_format(3,0),f.lig_caret_value(3,0))==(1,250)
+assert(f.lig_caret_format(3,1),f.lig_caret_value(3,1))==(2,7)
+assert(f.lig_caret_format(3,2),f.lig_caret_value(3,2))==(3,-20)
+assert(f.lig_caret_format(3,3),f.lig_caret_value(3,3),f.lig_caret_count(1),f.lig_caret_format(1,0))==(0,0,0,0)
+assert(f.attach_point_count(1),f.attach_point(1,0),f.attach_point(1,1),f.attach_point(1,2),f.attach_point_count(2))==(2,3,9,-1,0)
+// without GDEF everything is absent
+let g=open_ok(fontgen.sfnt([("cmap",fontgen.cmap([(3,1,fontgen.cmap4())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",fontgen.hmtx(9)),("maxp",fontgen.maxp(9))]))
+assert(g.glyph_class(1),g.mark_attach_class(4),g.mark_set_count(),g.lig_caret_count(3),g.attach_point_count(1))==(0,0,0,0,0)
+// a ClassDef of format 1 and one of format 2 over a gap
+let c1=fontgen.classdef1(2,[1,0,3,2])
+let c2=fontgen.classdef2([(2,3,1),(10,12,4),(20,20,3)])
+let hdr=fontgen.u32(0x00010000)
+let gd=hdr+fontgen.u16(12)+fontgen.u16(0)+fontgen.u16(0)+fontgen.u16(0)+c1
+let h=open_ok(fontgen.sfnt([("GDEF",gd),("cmap",fontgen.cmap([(3,1,fontgen.cmap4())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",fontgen.hmtx(9)),("maxp",fontgen.maxp(9))]))
+assert(h.glyph_class(1),h.glyph_class(2),h.glyph_class(3),h.glyph_class(4),h.glyph_class(5),h.glyph_class(6))==(0,1,0,3,2,0)
+let gd2=hdr+fontgen.u16(12)+fontgen.u16(0)+fontgen.u16(0)+fontgen.u16(0)+c2
+let i=open_ok(fontgen.sfnt([("GDEF",gd2),("cmap",fontgen.cmap([(3,1,fontgen.cmap4())])),("head",fontgen.head(1000)),("hhea",fontgen.hhea(3)),("hmtx",fontgen.hmtx(9)),("maxp",fontgen.maxp(9))]))
+assert(i.glyph_class(1),i.glyph_class(2),i.glyph_class(3),i.glyph_class(4),i.glyph_class(10),i.glyph_class(12),i.glyph_class(13),i.glyph_class(20),i.glyph_class(21))==(0,1,1,0,4,4,0,3,0)
+}
+test"GPOS kern: pair sets, classes, an extension lookup, the first subtable of a lookup wins, lookups add"{
+let f=open_ok(fontgen.font())
+assert f.kern_subtables()==3
+// (1,2): -50 from the pair set (the class subtable would say 99) plus -5 of the extension lookup
+assert f.kern_pair(1,2)==-55
+assert f.kern_pair(1,3)==-30
+// (1,4): not in the pair set, so the class subtable: class 1 of glyph 1 with class 2 of glyph 4
+assert f.kern_pair(1,4)==-77
+assert(f.kern_pair(2,2),f.kern_placement(2,2))==(-12,-1)
+assert(f.kern_pair(1,1),f.kern_pair(2,4),f.kern_pair(3,2),f.kern_pair(0,0))==(0,0,0,0)
+assert f.kern_placement(1,2)==0
+assert(f.kern_pair(-1,2),f.kern_pair(1,-5),f.kern_pair(65535,65535))==(0,0,0)
+// DFLT is used when there is no latn; another script alone gives no kerning; no GPOS none
+let d=open_ok(fontgen.sfnt(fontgen.tables("DFLT")))
+assert d.kern_pair(1,2)==-55
+let a=open_ok(fontgen.sfnt(fontgen.tables("arab")))
+assert(a.kern_pair(1,2),a.kern_subtables())==(0,0)
+var t=fontgen.tables("latn")
+t=t.filter(|x|x.0!="GPOS")
+let n=open_ok(fontgen.sfnt(t))
+assert(n.kern_pair(1,2),n.kern_subtables())==(0,0)
+}
+test"a collection: font count, font index, offsets into the header"{
+let a=fontgen.font()
+let b=fontgen.sfnt([("cmap",fontgen.cmap([(3,1,fontgen.cmap4())])),("head",fontgen.head(2048)),("hhea",fontgen.hhea(3)),("hmtx",fontgen.hmtx(9)),("maxp",fontgen.maxp(9))])
+let c=fontgen.ttc([a,b])
+let d=Bytes.of(c)
+assert ot.count(d)==2
+assert ot.count(Bytes.of(a))==1
+assert ot.count("hello, world".to_bytes())==0
+assert ot.count(Bytes.of([]))==0
+let f0=ot.open(d).unwrap()
+assert(f0.index,f0.units_per_em,f0.glyph_for(0x1F601),f0.kern_pair(1,2))==(0,1000,7,-55)
+let f1=ot.open_index(d,1).unwrap()
+assert(f1.index,f1.units_per_em,f1.glyph_for(97),f1.kern_pair(1,2))==(1,2048,4,0)
+assert ot.open_index(d,2).is_err()
+assert ot.open_index(d,-1).is_err()
+assert ot.open_index(Bytes.of(a),1).is_err()
+// the first font's offset points at the header itself, or into the list of offsets, or past the end
+for off in[0,4,12,16,19,d.len(),d.len()+100,4294967295]{
+var x=c
+x[12]=(off>>24)&255
+x[13]=(off>>16)&255
+x[14]=(off>>8)&255
+x[15]=off&255
+match ot.open(Bytes.of(x)){
+ok(_)=>panic("the offset {off} opened")
+err(e)=>assert e.table=="ttcf"
+}
+}
+// a collection that lists a thousand fonts in a file of a few bytes
+var big=fontgen.tag4("ttcf")+fontgen.u32(65536)+fontgen.u32(1000)+fontgen.u32(16)+fontgen.u32(0)
+assert ot.open(Bytes.of(big)).is_err()
+var wrong=c
+wrong[5]=3
+assert ot.open(Bytes.of(wrong)).is_err()
+}
+test"errors name the table and the offset"{
+let good=fontgen.font()
+// the file
+assert open_err([0,1,0,0]).table=="sfnt"
+assert open_err(fontgen.sfnt_v(0x12345678,fontgen.tables("latn"))).why.contains("version")
+// a table that is missing
+for name in["head","hhea","maxp","hmtx","cmap"]{
+let t=fontgen.tables("latn").filter(|x|x.0!=name)
+let e=open_err(fontgen.sfnt(t))
+assert e.table==name
+assert e.why.contains("missing")
+}
+// a table past the end of the file: the offset of its entry is given
+let e=open_err(good[0..good.len()-40])
+assert e.why.contains("past the file")
+// head: the magic, the grid, the format of loca
+var h=fontgen.head(1000)
+h[12]=0
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="head"{("head",h)}else{x}))).table=="head"
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="head"{("head",fontgen.head(0))}else{x}))).table=="head"
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="head"{("head",fontgen.head(16385))}else{x}))).why.contains("units per em")
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="maxp"{("maxp",fontgen.maxp(0))}else{x}))).table=="maxp"
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="hhea"{("hhea",fontgen.hhea(0))}else{x}))).table=="hhea"
+// hmtx shorter than its long metrics, cmap with no record that fits, a GDEF with a wrong major version
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="hhea"{("hhea",fontgen.hhea(500))}else{x}))).table=="hmtx"
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="cmap"{("cmap",fontgen.cmap([(3,1,[0,9,0,0])]))}else{x}))).table=="cmap"
+var gd=fontgen.gdef()
+gd[1]=2
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="GDEF"{("GDEF",gd)}else{x}))).table=="GDEF"
+// every error has a text
+assert e.text().contains(e.table)
+}
+test"hostile GPOS and GDEF: counts that reach past the table are errors, not loops"{
+// the Coverage of the first pair subtable claims 65535 glyphs
+var gp=fontgen.gpos("latn")
+let cov_at=gp.len()-1
+var found=-1
+for i in 0..gp.len()-6{
+if gp[i]==0 and gp[i+1]==1 and gp[i+2]==0 and gp[i+3]==1 and gp[i+4]==0 and gp[i+5]==1 and found<0{
+found=i
+}
+}
+assert found>=0
+assert cov_at>0
+var big=gp
+fontgen.poke(mut big,found+2,65535)
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="GPOS"{("GPOS",big)}else{x}))).table=="GPOS"
+// a ScriptList with 65520 scripts, a FeatureList with 65520 features, a LookupList with 65520 lookups
+for at in[4,6,8]{
+var g2=gp
+let list=g2[at]*256+g2[at+1]
+fontgen.poke(mut g2,list,0xFFF0)
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="GPOS"{("GPOS",g2)}else{x}))).table=="GPOS"
+}
+// a GDEF whose LigCaretList says 65535 glyphs and whose offsets point at itself
+var gd=fontgen.gdef()
+let ll=gd[8]*256+gd[9]
+fontgen.poke(mut gd,ll+2,65535)
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="GDEF"{("GDEF",gd)}else{x}))).table=="GDEF"
+// 0xFF over the whole of each table, one at a time
+let base=fontgen.tables("latn")
+for k in 0..base.len(){
+let t=base.map(|x|if x.0==base[k].0{(x.0,x.1.map(|_|255))}else{x})
+match ot.open(Bytes.of(fontgen.sfnt(t))){
+ok(f)=>{
+assert probe.probe(f)>=0
+}
+err(e)=>assert e.table.len()>0
+}
+}
+// a cmap of format 4 with 32767 segments in a table of 100 bytes, and one of format 12 with 4 billion groups
+var c4=fontgen.cmap4()
+fontgen.poke(mut c4,6,65534)
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="cmap"{("cmap",fontgen.cmap([(3,1,c4)]))}else{x}))).table=="cmap"
+var c12=fontgen.cmap12()
+c12[12]=255
+c12[13]=255
+c12[14]=255
+c12[15]=255
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|x|if x.0=="cmap"{("cmap",fontgen.cmap([(3,10,c12)]))}else{x}))).table=="cmap"
+}
+test"the loops of a lookup are bounded: a class matrix and an extension that point at themselves"{
+// an extension lookup whose subtable is another extension (not a pair adjustment): refused
+var gp=fontgen.gpos("latn")
+var at=-1
+let pat=[0,1,0,2,0,0,0,8,0,1]
+for i in 0..gp.len()-10{
+if gp[i..i+10]==pat and at<0{
+at=i
+}
+}
+assert at>=0
+var x=gp
+fontgen.poke(mut x,at+2,9)
+assert open_err(fontgen.sfnt(fontgen.tables("latn").map(|t|if t.0=="GPOS"{("GPOS",x)}else{t}))).table=="GPOS"
+var y=gp
+fontgen.poke(mut y,at+4,0)
+fontgen.poke(mut y,at+6,0)
+// the extension offset 0 makes the subtable its own extension header: whatever that reads as, it is read once, and the font opens or is refused
+match ot.open(Bytes.of(fontgen.sfnt(fontgen.tables("latn").map(|t|if t.0=="GPOS"{("GPOS",y)}else{t})))){
+ok(f)=>assert probe.probe(f)>=0
+err(e)=>assert e.table=="GPOS"
+}
+}
+test"a cut at every byte of a built font gives a typed error or a font, and a font that opened is read"{
+let tabs=fontgen.tables("latn")
+let whole=fontgen.sfnt(tabs)
+var last=0
+var pos=12+16*tabs.len()
+for t in tabs{
+pos=pos+t.1.len()
+last=pos
+pos=pos+(4-t.1.len()%4)%4
+}
+var opened=0
+for n in 0..whole.len(){
+match ot.open(Bytes.of(whole[0..n])){
+ok(f)=>{
+opened+=1
+assert n>=last
+assert probe.probe(f)>=0
+}
+err(e)=>{
+assert n<last
+assert e.table.len()>0
+}
+}
+}
+assert opened==whole.len()-last
+// the same for a collection
+let c=fontgen.ttc([whole,fontgen.sfnt(fontgen.tables("DFLT"))])
+for n in 0..c.len(){
+match ot.open_index(Bytes.of(c[0..n]),1){
+ok(f)=>assert probe.probe(f)>=0
+err(e)=>assert e.table.len()>0
+}
+}
+}
+// A change to a copy of the font: a byte, a 16-bit or 32-bit number set to a hard value, a stretch of 0xFF, a cut.
+fn mutate(base:List[Int],g:mut Gen,focus:Int)->List[Int]{
+var x=base
+let rounds=1+g.below(4)
+for _r in 0..rounds{
+if x.len()<8{
+return x
+}
+let lo=if focus>=0 and g.below(4)>0{focus}else{0}
+let at=lo+g.below(min(x.len()-lo,if focus>=0{4096}else{x.len()}))
+let kind=g.below(6)
+if kind==0{
+x[at]=g.below(256)
+}else if kind==1{
+let v=[0,1,2,0xFFFF,0x8000,0x7FFF,0xFFFE,x.len()&65535][g.below(8)]
+if at+1<x.len(){
+fontgen.poke(mut x,at,v)
+}
+}else if kind==2{
+let v=[0,0xFFFFFFFF,0x80000000,0x7FFFFFFF,x.len()][g.below(5)]
+if at+3<x.len(){
+x[at]=(v>>24)&255
+x[at+1]=(v>>16)&255
+x[at+2]=(v>>8)&255
+x[at+3]=v&255
+}
+}else if kind==3{
+let n=1+g.below(32)
+for k in at..min(at+n,x.len()){
+x[k]=255
+}
+}else if kind==4{
+x=x[0..max(8,at)]
+}else{
+x[at]=x[at]^(1<<g.below(8))
+}
+}
+x
+}
+test"a seeded fuzz of 5,000 changes: a font or a typed error, never a trap, and quickly"{
+let base=fontgen.font()
+let coll=fontgen.ttc([base,fontgen.sfnt(fontgen.tables("DFLT"))])
+var g=Gen{s:20261219}
+let start=time.now()
+var worst=0
+var opened=0
+var refused=0
+for i in 0..5000{
+let src=if i%5==0{coll}else{base}
+let x=mutate(src,mut g,-1)
+let t0=time.now()
+match ot.open_index(Bytes.of(x),i%2){
+ok(f)=>{
+opened+=1
+assert probe.probe(f)>=0
+}
+err(e)=>{
+refused+=1
+assert e.table.len()>0
+}
+}
+worst=max(worst,time.elapsed(t0).millis())
+}
+let total=time.elapsed(start).millis()
+assert worst<2000
+assert total<240000
+assert opened>100
+assert refused>100
+print("fuzz: {opened} opened, {refused} refused, worst {worst} ms, total {total} ms")
+}
+// ---- the fonts of the repository ----
+fn real(name:Str)->ot.Font{
+let d=fs.read_bytes("fonts/{name}").unwrap()
+match ot.open(d){
+ok(f)=>f
+err(e)=>panic("{name}: {e.text()}")
+}
+}
+fn all_codes(f:ot.Font)->List[Int]{
+var gs:List[Int]=[]
+for c in 0..65536{
+gs.push(f.glyph_for(c))
+}
+gs
+}
+fn advances(f:ot.Font)->List[Int]{
+var a:List[Int]=[]
+for g in 0..f.num_glyphs{
+a.push(f.advance(g))
+}
+a
+}
+fn kern_all(f:ot.Font)->List[Int]{
+let gs=ascii_glyphs(f)
+var k:List[Int]=[]
+for a in gs{
+for b in gs{
+k.push(f.kern_pair(a,b))
+}
+}
+k
+}
+test"the Inter faces of std.ui against an independent reader"{
+let r=real("Inter-Regular-subset.ttf")
+assert(r.units_per_em,r.num_glyphs,r.cmap_format,r.kern_subtables(),r.is_cff)==(2048,569,4,4,false)
+assert r.family()=="OsSans"
+assert r.subfamily()=="Regular"
+assert(r.ascender,r.descender)==(1984,-494)
+assert r.glyph_for(65)==1
+assert r.glyph_for(86)==135
+assert r.advance(1)==1413
+assert r.kern_pair(1,135)==-140
+let t=ascii_glyphs(r)
+assert r.kern_pair(t[84-32],t[111-32])==-160
+assert r.kern_pair(1,t[84-32])==-174
+assert hash(t)==982448821
+assert hash(t.map(|g|r.advance(g)))==372653081
+assert hash(kern_all(r))==115508811
+assert hash(all_codes(r))==565759697
+assert hash(advances(r))==74697190
+assert r.glyph_class(1)==0
+assert r.mark_set_count()==0
+assert r.table_range("GDEF").is_none()
+assert r.table_range("glyf").is_some()
+let s=real("Inter-SemiBold-subset.ttf")
+assert(s.units_per_em,s.num_glyphs,s.family())==(2048,569,"OsSans SemiBold")
+assert s.advance(1)==1490
+assert s.kern_pair(1,135)==-154
+assert hash(t.map(|g|s.advance(g)))==763392808
+assert hash(kern_all(s))==991429990
+assert hash(all_codes(s))==565759697
+assert hash(advances(s))==809218891
+}
+test"the Noto Sans faces of std.ui against an independent reader"{
+let n=real("NotoSans-Regular-subset.ttf")
+assert(n.units_per_em,n.num_glyphs,n.cmap_format,n.kern_subtables())==(1000,528,4,3)
+assert(n.glyph_for(65),n.glyph_for(86),n.advance(34),n.kern_pair(34,55))==(34,55,639,-40)
+let t=ascii_glyphs(n)
+assert n.kern_pair(t[84-32],t[111-32])==-70
+assert hash(t)==99410471
+assert hash(t.map(|g|n.advance(g)))==322163655
+assert hash(kern_all(n))==268795991
+assert hash(all_codes(n))==356336345
+assert hash(advances(n))==16927174
+// more glyphs than long metrics (524 of 528)
+assert n.advance(527)==n.advance(523)
+let h=real("NotoSansHebrew-Regular-subset.ttf")
+assert(h.units_per_em,h.num_glyphs,h.kern_subtables())==(1000,34,0)
+assert(h.glyph_for(65),h.glyph_for(0x5D0)>0,h.kern_pair(1,2))==(0,true,0)
+assert hash(ascii_glyphs(h))==430100726
+assert hash(all_codes(h))==660459549
+assert hash(advances(h))==173387392
+}
+test"the faces of the repository, cut at 40 places and changed 400 times, never trap"{
+var g=Gen{s:77}
+for name in["Inter-Regular-subset.ttf","NotoSansHebrew-Regular-subset.ttf"]{
+let d=fs.read_bytes("fonts/{name}").unwrap()
+let whole=d.len()
+for _k in 0..40{
+let n=g.below(whole)
+match ot.open(d[0..n]){
+ok(f)=>assert probe.probe(f)>=0
+err(e)=>assert e.table.len()>0
+}
+}
+var base:List[Int]=[]
+for i in 0..whole{
+base.push(d.byte_at(i))
+}
+for _i in 0..200{
+let x=mutate(base,mut g,0)
+match ot.open(Bytes.of(x)){
+ok(f)=>assert probe.probe(f)>=0
+err(e)=>assert e.table.len()>0
+}
+}
+}
+}
