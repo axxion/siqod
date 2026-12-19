@@ -117,8 +117,7 @@ fn jobs_spread_over_the_cores() {
     assert!(ok, "four jobs took more than three times one on {cores} cores (alone ms, four ms): {seen:?}");
 }
 
-/// The example: while four jobs of about 60 ms run, the work of every frame of the loop stays under 16 ms (up to three tries: a machine
-/// that is busy with other tests may take a frame away), and the chunks are the same as on any target.
+/// The example: while four jobs of about 60 ms run, the work of every frame of the loop stays under 16 ms (up to eight tries, stopping at the first that is clean: a machine busy with other tests can take a frame away from a run, at twice the cores in busy processes the worst frame of a run was 0.2 to 330 ms where an idle machine gives 0.2 ms, but a frame that calls the job takes 60 ms in every run), and the chunks are the same as on any target.
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn the_frame_loop_of_the_example_stays_under_a_frame() {
@@ -126,7 +125,7 @@ fn the_frame_loop_of_the_example_stays_under_a_frame() {
     let exe = native("background_worker", &src);
     let mut last = String::new();
     let mut ok = false;
-    for _ in 0..3 {
+    for _ in 0..8 {
         let o = common::run_limited(Command::new(&exe), 60);
         assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
         last = lines(&o.stdout);

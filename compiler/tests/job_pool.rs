@@ -213,8 +213,7 @@ fn a_pool_needs_no_close_to_run() {
     }
 }
 
-/// The example: 100 chunks of terrain on a pool while a 16 ms frame loop draws; the work of every frame stays under 16 ms (up to three tries:
-/// a machine busy with other tests may take a frame away), and the chunks are the same as on any target.
+/// The example: 100 chunks of terrain on a pool while a 16 ms frame loop draws; the work of every frame stays under 16 ms (up to eight tries, stopping at the first that is clean: a machine busy with other tests can take a frame away from a run, at twice the cores in busy processes the worst frame of a run was 0.2 to 330 ms where an idle machine gives 0.2 ms, but a frame that calls the job takes 60 ms in every run), and the chunks are the same as on any target.
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn the_frame_loop_of_the_example_stays_under_a_frame() {
@@ -222,7 +221,7 @@ fn the_frame_loop_of_the_example_stays_under_a_frame() {
     let exe = native("chunk_queue", &src);
     let mut last = String::new();
     let mut ok = false;
-    for _ in 0..3 {
+    for _ in 0..8 {
         let o = common::run_limited(Command::new(&exe), 120);
         assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
         last = lines(&o.stdout);

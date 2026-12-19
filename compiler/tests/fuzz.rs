@@ -685,7 +685,13 @@ fn build_driver() -> PathBuf {
     for f in files_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("std")) {
         let name = f.file_name().unwrap().to_string_lossy().to_string();
         if name == "tls.sq" {
-            let mut t = std::fs::read_to_string(&f).unwrap().replace("\nfn parse_cert(", "\npub fn parse_cert(").replace("\nfn verify_chain(", "\npub fn verify_chain(");
+            // (`Cert` and `PubKey` too: a `pub` function may not name a private type in its signature, E0537; every edit must land,
+            // or the driver would be built against something else than it was written for)
+            let mut t = std::fs::read_to_string(&f).unwrap();
+            for (from, to) in [("\nfn parse_cert(", "\npub fn parse_cert("), ("\nfn verify_chain(", "\npub fn verify_chain("), ("\nstruct Cert{", "\npub struct Cert{"), ("\nstruct PubKey{", "\npub struct PubKey{")] {
+                assert!(t.contains(from), "std/tls.sq has no `{}` any more: the fuzz harness must follow it", from.trim());
+                t = t.replacen(from, to, 1);
+            }
             t.push_str(&std::fs::read_to_string(tests_dir().join("fuzz/hooks_tls.sq")).unwrap());
             std::fs::write(std_copy.join(&name), t).unwrap();
         } else if name == "http.sq" {
