@@ -2752,7 +2752,8 @@ free_int.push(r)
 }
 }
 // 9.424: on x86-64 xmm15 is the twelfth (taken last, so that a function that needs eleven or fewer is as it was).
-var free_f:List[Int]=if x86{[15,2,3,4,5,6,7,8,9,10,11,12]}else{[2,3,4,5,6,7,8,9,10,11,12]}
+// 9.814 AArch64: d24 to d31 (the numbers 24 to 31, which `fpr` leaves as they are) are caller-saved and were never used; they are taken last, and never by a vector pair.
+var free_f:List[Int]=if x86{[15,2,3,4,5,6,7,8,9,10,11,12]}else if arm{[31,30,29,28,27,26,25,24,2,3,4,5,6,7,8,9,10,11,12]}else{[2,3,4,5,6,7,8,9,10,11,12]}
 // AArch64: floats live across calls take d8-d15, whose low halves callees keep (popped from the end).
 var free_cf:List[Int]=[]
 if arm{
@@ -2767,7 +2768,7 @@ if a.0<iv.start{
 match a.2{
 LocReg(r)=>free_int.push(r)
 LocXmm(x)=>{
-if x>=16{
+if x>=16 and x<24{
 free_cf.push(x)
 }else{
 free_f.push(x)
@@ -2845,7 +2846,7 @@ k=j
 if k>=0{
 match active[k].2{
 LocXmm(x)=>{
-if x<16{
+if x<16 or x>=24{
 let _gone=active.remove(k)
 got=some(Loc.LocXmm(x))
 }
@@ -2858,7 +2859,7 @@ HLike(u)=>{
 match loc[u]{
 LocXmm(x)=>{
 let k=free_index(free_f,x)
-if k>=0 and x<16{
+if k>=0 and(x<16 or x>=24){
 let _gone=free_f.remove(k)
 got=some(Loc.LocXmm(x))
 }
@@ -2876,9 +2877,21 @@ if got!=none{
 // The xmm registers are caller-saved: floats live across calls go to the stack (AArch64: to d8-d15;
 // vectors need all 128 bits, which callees do not keep).
 if not iv.crosses_call{
+if iv.wide and arm{
+// A vector pair is kept in the low registers: the checker of the registers numbers the upper halves from them.
+var k=free_f.len()
+while k>0{
+k-=1
+if free_f[k]<24{
+got=some(Loc.LocXmm(free_f.remove(k)))
+break
+}
+}
+}else{
 match free_f.pop(){
 some(x)=>got=some(Loc.LocXmm(x))
 none=>{}
+}
 }
 }else if not iv.wide{
 match free_cf.pop(){
@@ -2922,7 +2935,7 @@ var ok_=false
 if a.0>iv.stop{
 match a.2{
 LocReg(r)=>ok_=not iv.is_float and(not iv.crosses_call or callee.contains(r))
-LocXmm(x)=>ok_=iv.is_float and(not iv.crosses_call or(x>=16 and not iv.wide))
+LocXmm(x)=>ok_=iv.is_float and(not iv.crosses_call or(x>=16 and x<24 and not iv.wide))
 LocStack(_)=>ok_=false
 LocXmmS(_)=>ok_=false
 }
@@ -2956,7 +2969,7 @@ used_callee.push(r)
 }
 }
 LocXmm(x)=>{
-if x>=16 and not used_f.contains(x){
+if x>=16 and x<24 and not used_f.contains(x){
 used_f.push(x)
 }
 }
@@ -3747,7 +3760,7 @@ keep_g.push(r)
 }
 }
 LocXmm(x)=>{
-if x<16 and not keep_x.contains(x){
+if(x<16 or x>=24)and not keep_x.contains(x){
 keep_x.push(x)
 }
 if v<nv{
@@ -5318,7 +5331,13 @@ let l=runtime.pool_label(mut self.a,mut self.st,x.bits())
 self.a.movsd_load(w,x64.Mem.MLabel(l))
 }
 }else if self.a.arm{
+if x.bits()==0 or a64.fmov_imm(0,x.bits())>=0{
 self.a.movsd_const(w,x.bits())
+}else{
+// 9.814: one load from the pool at the end of the code (as on x86-64), not a `mov` and three `movk` and a `fmov` at every use.
+let l=runtime.pool_label(mut self.a,mut self.st,x.bits())
+self.a.movsd_load(w,x64.Mem.MLabel(l))
+}
 }else{
 self.a.mov_ri(RAX,x.bits())
 self.a.movq_xr(w,RAX)
@@ -5929,6 +5948,25 @@ if w>=0 and xr>=0 and yr>=0{
 self.a.sse_sd3(arith,w,xr,yr)
 return
 }
+// 9.814: an operand that is on the stack (or a constant) is loaded into a scratch register and the operation is still the three-operand form: no copy of `x` into
+// d0 and no copy of the result out of it when the result has a register.
+var rx=xr
+if rx<0{
+self.fload(0,x)
+rx=0
+}
+var ry=yr
+if ry<0{
+self.fload(1,y)
+ry=1
+}
+if w>=0{
+self.a.sse_sd3(arith,w,rx,ry)
+}else{
+self.a.sse_sd3(arith,0,rx,ry)
+self.fstore(v,0)
+}
+return
 }
 var single=false
 var ra=0
@@ -10018,7 +10056,7 @@ self.a.movzx_rr(B8,RAX,RAX)
 self.store(v,RAX)
 }
 "math.sqrt"=>{
-if not self.a.arm and not self.a.rv{
+if not self.a.rv{
 var s=self.xmm_of(args[0])
 if s<0{
 self.fload(0,args[0])
