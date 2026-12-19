@@ -299,3 +299,103 @@ fn the_rename_of_a_name_that_is_named_from_outside_is_a_guess() {
     let after = common::siq_in(&pkg, &["run"]);
     assert_eq!((after.status, after.stdout.as_str()), (0, "2\n"), "{}", after.stderr);
 }
+
+fn syntax_codes(json: &str) -> usize {
+    codes_of(json).iter().filter(|c| c.starts_with("E00") || c.starts_with("E01")).count()
+}
+
+/// The patch of a diagnostic of a `--json` check (offset, length, text of each edit), applied to `src` from the last edit to the first.
+fn apply(src: &str, fixes: &[(usize, usize, String)]) -> String {
+    let mut edits = fixes.to_vec();
+    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut text = src.to_string();
+    for (at, len, with) in edits {
+        text.replace_range(at..at + len, &with);
+    }
+    text
+}
+
+/// T10-17: a patch marked `safe` is applied alone (no other patch, no second round) and the result is read again: it has no more lexer and parser errors (`E00xx`, `E01xx`) than the program had before (a patch for such an error may
+/// leave others of the same kind, as the repair of one `<` of a series does). The class that was missed: the first patch of `if let .. else if let ..` still held an `if let`, the patch of `(a +\n b).to_string()` put a line break in a string literal (E0002).
+#[test]
+fn a_safe_patch_alone_leaves_no_syntax_error() {
+    let dir = common::scratch("fix-alone");
+    let mut names: Vec<_> = std::fs::read_dir(common::root().join("compiler/tests/diag")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "sq")).collect();
+    names.sort();
+    let mut patches = 0;
+    for p in names {
+        let src = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(dir.join("p.sq"), &src).unwrap();
+        let o = common::siq_in(&dir, &["check", "--json", "p.sq"]);
+        let Some(v) = common::json::parse(o.stdout.trim()) else { continue };
+        let before = syntax_codes(&o.stdout);
+        for d in v.as_array().unwrap().iter().flat_map(|f| f.get("diagnostics").and_then(|d| d.as_array()).unwrap_or(&[]).iter()) {
+            if d.get("safe") != Some(&common::json::Value::Bool(true)) {
+                continue;
+            }
+            let fixes: Vec<(usize, usize, String)> = d
+                .get("fix")
+                .and_then(|f| f.as_array())
+                .unwrap_or(&[])
+                .iter()
+                .map(|f| (f.get("offset").and_then(|x| x.as_i64()).unwrap() as usize, f.get("len").and_then(|x| x.as_i64()).unwrap() as usize, f.get("with").and_then(|x| x.as_str()).unwrap().to_string()))
+                .collect();
+            if fixes.is_empty() {
+                continue;
+            }
+            let code = d.get("code").and_then(|c| c.as_str()).unwrap_or("");
+            let text = apply(&src, &fixes);
+            std::fs::write(dir.join("p.sq"), &text).unwrap();
+            let after = common::siq_in(&dir, &["check", "--json", "p.sq"]);
+            let n = syntax_codes(&after.stdout);
+            assert!(n <= before, "{}: the safe patch of {code} leaves {n} syntax errors (had {before}):\n{text}\n{}", p.display(), after.stdout);
+            patches += 1;
+        }
+    }
+    assert!(patches > 20, "only {patches} safe patches were tried");
+}
+
+/// T10-17: the first patch of `if let .. else if let ..` is a whole `match` of the chain (the nested `if let` is in it as a `match`), alone: it leaves a program with no finding, which prints what the chain meant.
+#[test]
+fn the_first_patch_of_an_else_if_let_chain_is_whole_in_itself() {
+    let dir = common::scratch("fix-else-if-let");
+    for (file, want) in [("e0100_else_if_let.sq", "1\n"), ("e0100_else_if_after_condition.sq", "1\n")] {
+        let src = std::fs::read_to_string(common::root().join("compiler/tests/diag").join(file)).unwrap();
+        std::fs::write(dir.join("p.sq"), &src).unwrap();
+        let o = common::siq_in(&dir, &["check", "--json", "p.sq"]);
+        let v = common::json::parse(o.stdout.trim()).unwrap();
+        let d = &v.as_array().unwrap()[0].get("diagnostics").and_then(|d| d.as_array()).unwrap()[0];
+        assert_eq!(d.get("code").and_then(|c| c.as_str()), Some("E0100"));
+        let fixes: Vec<(usize, usize, String)> = d
+            .get("fix")
+            .and_then(|f| f.as_array())
+            .unwrap()
+            .iter()
+            .map(|f| (f.get("offset").and_then(|x| x.as_i64()).unwrap() as usize, f.get("len").and_then(|x| x.as_i64()).unwrap() as usize, f.get("with").and_then(|x| x.as_str()).unwrap().to_string()))
+            .collect();
+        let text = apply(&src, &fixes);
+        assert!(!text.contains("if let"), "{file}: the patch still has an `if let`:\n{text}");
+        std::fs::write(dir.join("p.sq"), &text).unwrap();
+        let after = common::siq_in(&dir, &["check", "p.sq"]);
+        assert!(after.status == 0 && !after.stderr.contains("error") && !after.stderr.contains("warning"), "{file}: {}\n{text}", after.stderr);
+        let ran = run(&dir, "p.sq");
+        assert_eq!(ran, (0, want.to_string()), "{file}:\n{text}");
+    }
+}
+
+/// T10-17: the patch of `x.to_string()` is certain when the receiver is on one line (`"{x}"`), and a guess when it spans lines: the quote and the brace around a receiver on two lines is a string with a line break in it.
+#[test]
+fn a_to_string_patch_with_a_receiver_on_several_lines_is_a_guess() {
+    let dir = common::scratch("fix-to-string-lines");
+    let one = "fn main() {\n    let s = (1 + 2).to_string()\n    print(s)\n}\n";
+    std::fs::write(dir.join("p.sq"), one).unwrap();
+    let o = common::siq_in(&dir, &["check", "--json", "p.sq"]);
+    assert!(o.stdout.contains("\"safe\":true"), "{}", o.stdout);
+    let multi = "fn main() {\n    let s = (1 +\n        2).to_string()\n    print(s)\n}\n";
+    std::fs::write(dir.join("p.sq"), multi).unwrap();
+    let o = common::siq_in(&dir, &["check", "--json", "p.sq"]);
+    assert!(o.stdout.contains("E0425") && !o.stdout.contains("\"safe\":true"), "{}", o.stdout);
+    // `siq fix` leaves it alone, and `siq fix --all` is the guess
+    let f = common::siq_in(&dir, &["fix", "p.sq"]);
+    assert_eq!(std::fs::read_to_string(dir.join("p.sq")).unwrap(), multi, "{}{}", f.stdout, f.stderr);
+}
