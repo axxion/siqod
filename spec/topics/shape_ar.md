@@ -1,6 +1,6 @@
-# Topic: shape_ar (Arabic joining, mark order and features before the font: `std.shape_ar`)
+# Topic: shape_ar (Arabic shaping: joining, mark order, the stages of `GSUB`: `std.shape_ar`)
 
-`std.shape_ar` is the part of Arabic shaping that needs no font: for a run of code points it gives each character its contextual form (`isol`, `init`, `medi`, `fina`; for Syriac alaph `med2`, `fin2`, `fin3`), puts the marks of a cluster in the order UAX #53 asks for, finds the lam-alef pairs, and says which OpenType features each character takes. Integers only, one pass, the same answers on the interpreter, native and `wasm`. Nothing is substituted or positioned here (`GSUB` and `GPOS` come next in the shaping plan, `docs/tasks.md` 9.815), and no font is read (`siq topic ot`).
+`std.shape_ar` shapes Arabic. Without a font: for a run of code points each character's contextual form (`isol`, `init`, `medi`, `fina`; for Syriac alaph `med2`, `fin2`, `fin3`), the marks of a cluster in the order UAX #53 asks for, the lam-alef pairs, and the OpenType features each character takes. With one (`shape_font`, below): glyphs from the `GSUB` of the font (`siq topic ot`). Integers only; the same answers on every target. Positions (`GPOS`) are step 4 of the plan, `docs/tasks.md` 9.815.
 
 ```siqod run
 use std.shape_ar
@@ -66,7 +66,7 @@ feature_mask(info, options)   masks(info, lo, hi, options, mut out)   feature_na
 
 ## What `info` holds
 
-Bits 0 to 2: the form (0 none, 1 isol, 2 init, 3 medi, 4 fina, 5 med2, 6 fin2, 7 fin3). Then `JOINS_PREV` 8, `JOINS_NEXT` 16, `LAM` 32 and `ALEF` 64 (the joining group), and `LAM_ALEF_LAM` 128 and `LAM_ALEF_ALEF` 256 on the two characters of a pair: a character of group Lam followed, past transparent marks, by one of group Alef. Step 3 forms the ligature (`rlig`); the pair is only reported.
+Bits 0 to 2: the form (0 none, 1 isol, 2 init, 3 medi, 4 fina, 5 med2, 6 fin2, 7 fin3). Then `JOINS_PREV` 8, `JOINS_NEXT` 16, `LAM` 32 and `ALEF` 64 (the joining group), and `LAM_ALEF_LAM` 128 and `LAM_ALEF_ALEF` 256 on the two characters of a pair: a character of group Lam followed, past transparent marks, by one of group Alef. The pair is only reported (`rlig` forms it).
 
 ## The joining rules (Unicode 16 chapter 9, in logical order)
 
@@ -77,12 +77,25 @@ Bits 0 to 2: the form (0 none, 1 isol, 2 init, 3 medi, 4 fina, 5 med2, 6 fin2, 7
 
 ## Marks
 
-`reorder_marks` sorts each run of marks (combining class not 0) by class, stably, with the modifier combining marks first, those below before those above: U+0654, 0655, 0658, 06DC, 06E3, 06E7, 06E8, 08CA, 08CB, 08CD to 08CF, 08D3, 08F3. So `alef fatha hamza-above` becomes `alef hamza-above fatha`, and canonically equal spellings give one order. U+08D9 counts as a mark below (its class is a recorded mistake). A starter ends a run, so ZWJ, ZWNJ and CGJ keep marks apart. Classes are those of `std.unicode` (Unicode 15.0) plus the 12 code points 16.0 added (U+0897 pepet and others, in the table). A run longer than 64 is left as it is. This rule is a reading of UAX #53 that was not checked against its text (it is not in this tree): in particular a modifier mark that follows a non-modifier mark of the same class (`base U+0316 U+0655`) also moves to the front, where another reading moves only those at the start of their class. The HarfBuzz vectors of step 3 settle it; until then a test pins this behaviour.
+`reorder_marks` puts each run of marks (combining class not 0) in the order of UAX #53 (AMTRA): by class, stably, the shadda first; then the modifier combining marks (U+0654, 0655, 0658, 06DC, 06E3, 06E7, 06E8, 08CA, 08CB, 08CD to 08CF, 08D3, 08F3) that begin the marks of class 230, then those that begin the marks of class 220, in front of everything. So `alef fatha hamza-above` is `alef hamza-above fatha`, `beh fatha shadda` is `beh shadda fatha`, and canonically equal spellings give one order. A modifier mark behind another mark of its class stays. U+08D9 counts as a mark below (its class is a recorded mistake). A starter ends a run, so ZWJ, ZWNJ and CGJ keep marks apart. Classes: `std.unicode` (15.0) plus the 12 code points of 16.0; a run longer than 64 stays.
 
-## Features (data for step 3)
+## Shaping with a font
 
-`feature_mask` gives bit k for the k-th tag of `feature_names()`: `locl ccmp isol fina fin2 fin3 medi med2 init rlig calt rclt liga dlig cswh mset curs kern mark mkmk`, the order they apply in (`locl` and `ccmp` together first, then the forms, then `rlig`, `calt`, `liga`; then the `GPOS` ones). Every character takes `locl ccmp rlig calt rclt liga kern mark mkmk`, the feature of its form, `curs` if it joins a neighbour; `dlig cswh` with `OPT_DISCRETIONARY` (1), `mset` with `OPT_LEGACY` (2). `locl` depends on the language system; `med2 fin2 fin3` are of `syrc`, the others of `arab`. This order is that of the Arabic shaping notes of OpenType as read for this module; the pages in this tree do not state it.
+```
+shape_font(font, cps, lang, options) -> Res[Shaped, ot.Err]     Shaped{gid, cl, fallback}: glyphs in logical order, each with its cluster
+stage_spec(options)                                              the stages as `ot.gsub_plan` takes them
+```
+
+`font` is an `ot.Font` (`siq topic ot`), `lang` the tag of a language system (`ot.tag("URD ")`) or 0. The steps: composites (U+0622 to U+0626, 06C0, 06C2, 06D3) are split when the font lacks the glyph and made from a letter and the mark after it when it has it; marks are ordered; joining forms; characters become glyphs; then the stages of `GSUB`, each a pass over the whole run, a stage's lookups in the order of the lookup list (once each), only on glyphs whose character takes the feature: `rvrn`; `rtla` `rtlm`; `ccmp` `locl` (one stage); `isol`, `fina`, `fin2`, `fin3`, `medi`, `med2`, `init` (one stage each); `rlig`; `calt`; `liga` `clig` `mset` `rclt` `abvm` `blwm`. `cswh` and `dlig` only with `OPT_DISCRETIONARY`. A font with none of `isol fina medi init` gets the Presentation Forms after `rlig`: each letter takes the glyph of the form it has (U+FE70 to FEFF, FB50 and on, from the table `fb_table`), lam and alef become the lam-alef glyph (isolated or final) if the font has U+FEF5 to FEFC. Joiners and other default ignorable characters end as the glyph of the space (as nothing if the font has none; `OPT_KEEP_IGNORABLES` 4 keeps their glyphs).
+
+Clusters: `cl[i]` is the index in `cps` of the first character the glyph stands for; they never decrease; a ligature takes the least of its parts, marks that were reordered share one. `OPT_GRAPHEME_CLUSTERS` 8 gives a mark or joiner the cluster of the character before it (cluster level 0). An `Err` names the table that did not fit or a lookup past its work limit; nothing traps.
+
+Checked against a reference shaper on two faces (`docs/arabic-validation.md`): 3,920 records (vocalised, Persian, Urdu, Kurdish, Latin and digits, ZWJ, ZWNJ, language tags, each stage off in turn) give its glyph ids and clusters, except one sequence it composes where UAX #53 says not to (32 records). Not checked: `locl`, `isol`, `calt`, `liga` (the faces do not use them), a lam-alef ligature (neither face has one). Not done: `stch`, the required feature of a language system, 3-letter and shadda-vowel Presentation Form ligatures, feature variations.
+
+## Features (data)
+
+`feature_mask` gives bit k for the k-th tag of `feature_names()`: `locl ccmp isol fina fin2 fin3 medi med2 init rlig calt rclt liga dlig cswh mset curs kern mark mkmk`. Every character takes `locl ccmp rlig calt rclt liga kern mark mkmk`, the feature of its form, `curs` if it joins a neighbour; `dlig cswh` with `OPT_DISCRETIONARY` (1), `mset` with `OPT_LEGACY` (2). The bit order is not the order of application: the stages above are. `locl` depends on the language system; `med2 fin2 fin3` are of `syrc`.
 
 ## Cost
 
-Measured natively (x64): a text of 1 MB of Arabic takes 43 ms to `shape`, 21 ms of it `analyze`, 1 ms for the masks; no allocation (`siq profile --allocs` counts the same for 10 and 400,000 rounds); five passes over 5,000,000 code points (10 MB) of one letter, one mark, alternating, non-scalars and a 2,000,000-mark run take 1.4 s. A program that uses it is 22,528 bytes larger natively and 20,035 on wasm.
+Measured natively (x64): 1 MB of Arabic takes 43 ms to `shape` (21 ms `analyze`, 1 ms the masks); the functions without a font allocate nothing (`siq profile --allocs`); a program that uses them is 22,528 bytes larger natively and 20,035 on wasm.

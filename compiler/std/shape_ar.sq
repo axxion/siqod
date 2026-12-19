@@ -1,6 +1,6 @@
 // Arabic shaping, the part before the font (9.815 step 2; Unicode 16.0.0 chapter 9, ArabicShaping.txt, the OpenType Arabic and Syriac shaping notes): the joining type and group of a
 // code point, the contextual form of each character of a run (isol, init, medi, fina, and for Syriac alaph med2, fin2, fin3) from one forward pass, the order of the marks of a cluster
-// (UAX #53: the modifier combining marks nearest the base), and the OpenType features each character takes in the order the Arabic shaping notes give (data only: `GSUB` is step 3).
+// (UAX #53: the modifier combining marks nearest the base), and the OpenType features each character takes (as a mask), and, with a font, the glyphs of the `GSUB` stages (`shape_font`, 9.815 step 3).
 // Pure Siqod on a table of `std.shape_ar_data` read in place, integers only, so the same answers on every target. The functions that run over text are `!noalloc`: they read a
 // `List[Int]` of code points and write into lists the caller made; a value that is not a Unicode scalar is a non-joining character, never a trap. Nothing here reads a font.
 //
@@ -8,6 +8,7 @@
 // JOINS_PREV (8), JOINS_NEXT (16), LAM (32) and ALEF (64) for the joining group of the character, and LAM_ALEF_LAM (128) and LAM_ALEF_ALEF (256) on the two characters of a pair in
 // which a lam is followed, past transparent marks, by an alef: the pair `rlig` forms a ligature of in step 3 (nothing is merged here).
 use std.unicode
+use std.ot
 /// Joining_Type numbers: U 0 (non-joining), T 1 (transparent), R 2 (right-joining), L 3 (left-joining), D 4 (dual-joining), C 5 (join-causing).
 pub const JT_U:Int=0
 pub const JT_T:Int=1
@@ -37,7 +38,7 @@ pub const LAM:Int=32
 pub const ALEF:Int=64
 pub const LAM_ALEF_LAM:Int=128
 pub const LAM_ALEF_ALEF:Int=256
-/// The features of a mask, in the order they apply (bit 0 first): the `GSUB` features, then those of `GPOS`: `feature_name(k)` is the tag of bit `k`.
+/// The features of a mask (bit 0 first): the `GSUB` features, then those of `GPOS`; `feature_name(k)` is the tag of bit `k`. The bit order is not the order of application: `shape_font` runs the stages of `stage_spec`.
 pub const F_LOCL:Int=1
 pub const F_CCMP:Int=2
 pub const F_ISOL:Int=4
@@ -289,21 +290,54 @@ return shape_ar.dg(t,lo*6+4)*64+shape_ar.dg(t,lo*6+5)
 }
 0
 }
-// The sort key of a mark: the modifier combining marks below first, those above next, then the other marks by combining class.
-fn mark_key(c:Int)->Int!noalloc{
-let m=shape_ar.mcm_class(c)
-if m==220{
-0
-}else if m==230{
-1
+// The rank of a mark in the canonical order of the shapers (the shadda moves to 27, the vowels from 27 to 32 go one up).
+fn canon_rank(c:Int)->Int!noalloc{
+let k=shape_ar.mark_class(c)
+if c==1617{
+27
+}else if k>=27 and k<=32{
+k+1
 }else{
-shape_ar.mark_class(c)+2
+k
 }
 }
-/// Puts the marks of each run of marks (characters whose combining class is not 0) of `cs` in the order UAX #53 gives: canonical order by combining class, except that the modifier combining marks go first, those below before those above
-/// (`U+0654`, `U+0655`, `U+0658`, `U+06DC`, `U+06E3`, `U+06E7`, `U+06E8`, `U+08CA` to `U+08CB`, `U+08CD` to `U+08CF`, `U+08D3`, `U+08F3`), so that a fatha, shadda or sukun is drawn further from the letter than a hamza, and canonically
-/// equivalent spellings come out the same. The sort is stable. A starter ends a run, and so do ZWJ, ZWNJ and CGJ (they have combining class 0), which is how they keep marks apart. A run longer than `MAX_MARK_RUN` is left as it is.
-/// Returns the number of runs it changed.
+// While a run of marks is sorted, a modifier mark that begins the marks of its class carries this flag (a bit no code point uses).
+const LEAD:Int=4194304
+// The sort key of a mark (with the flag): the modifier marks that begin the marks of class 220, those that begin the marks of class 230, the shadda, the others by combining class.
+fn mark_key(v:Int)->Int!noalloc{
+let c=v&4194303
+if v>=4194304{
+if shape_ar.mark_class(c)==220{
+0
+}else{
+1
+}
+}else if c==1617{
+2
+}else{
+shape_ar.mark_class(c)+3
+}
+}
+// `x` with the flag when it is a modifier mark and every mark of its class in `cs[i..a]` (those before it in the run) is one too: it then begins the marks of its class.
+fn lead_flag(cs:List[Int],i:Int,a:Int,x:Int)->Int!noalloc{
+let m=shape_ar.mcm_class(x)
+if m==0{
+return x
+}
+var k=i
+while k<a{
+let c=cs[k]&4194303
+if shape_ar.mark_class(c)==m and shape_ar.mcm_class(c)!=m{
+return x
+}
+k+=1
+}
+x|shape_ar.LEAD
+}
+/// Puts the marks of each run of marks (characters whose combining class is not 0) of `cs` in the order UAX #53 gives (AMTRA): canonical order by combining class, the shadda first, then the modifier combining marks
+/// (`U+0654`, `U+0655`, `U+0658`, `U+06DC`, `U+06E3`, `U+06E7`, `U+06E8`, `U+08CA` to `U+08CB`, `U+08CD` to `U+08CF`, `U+08D3`, `U+08F3`) that begin the marks of class 230 and then those that begin the marks of class 220
+/// ahead of everything, so that a fatha, shadda or sukun is drawn further from the letter than a hamza, and canonically equivalent spellings come out the same. The sort is stable. A starter ends a run, and so do ZWJ,
+/// ZWNJ and CGJ (they have combining class 0), which is how they keep marks apart. A run longer than `MAX_MARK_RUN` is left as it is. Returns the number of runs it changed.
 pub fn reorder_marks(mut cs:List[Int])->Int!noalloc{
 let n=cs.len()
 var changed=0
@@ -319,9 +353,10 @@ j+=1
 }
 if j-i>1 and j-i<=shape_ar.MAX_MARK_RUN{
 var moved=false
+cs[i]=shape_ar.lead_flag(cs,i,i,cs[i])
 var a=i+1
 while a<j{
-let x=cs[a]
+let x=shape_ar.lead_flag(cs,i,a,cs[a])
 let kx=shape_ar.mark_key(x)
 var b=a-1
 while b>=i and shape_ar.mark_key(cs[b])>kx{
@@ -331,6 +366,9 @@ moved=true
 }
 cs[b+1]=x
 a+=1
+}
+for k in i..j{
+cs[k]=cs[k]&4194303
 }
 if moved{
 changed+=1
@@ -355,8 +393,8 @@ ns[k]
 }
 }
 /// The features a character takes, as a mask (`F_*`), from its `info`. Every character takes `locl`, `ccmp`, `rlig`, `calt`, `rclt`, `liga`, `kern`, `mark` and `mkmk`, `dlig` and `cswh` with `OPT_DISCRETIONARY`, `mset` with `OPT_LEGACY`;
-/// the form feature of its form (`isol`, `init`, `medi`, `fina`, `med2`, `fin2`, `fin3`); `curs` when it joins a neighbour. The order is that of the bits: `locl` and `ccmp` first, then the forms in the order `isol fina fin2 fin3 medi med2 init`,
-/// then `rlig`, `calt` and `rclt`, `liga`, the discretionary ones, then the positioning features. `locl` depends on the language system of the text (`URD`, `SND`, `ARA`, ...), the three features `med2`, `fin2` and `fin3` are
+/// the form feature of its form (`isol`, `init`, `medi`, `fina`, `med2`, `fin2`, `fin3`); `curs` when it joins a neighbour. The bits are `locl`, `ccmp`, the forms `isol fina fin2 fin3 medi med2 init`,
+/// `rlig`, `calt`, `rclt`, `liga`, the discretionary ones, then the positioning features. `locl` depends on the language system of the text (`URD`, `SND`, `ARA`, ...), the three features `med2`, `fin2` and `fin3` are
 /// of the `syrc` script only, the others are those of `arab`; a font decides which of them it has.
 pub fn feature_mask(info:Int,options:Int)->Int!noalloc{
 var m=1|2|512|1024|2048|4096|131072|262144|524288
@@ -413,4 +451,340 @@ return -1
 }
 shape_ar.reorder_marks(mut cs)
 shape_ar.analyze(cs,mut out)
+}
+
+// ---- the font: normalization, glyphs, the stages of `GSUB`, the fallback (9.815 step 3) ----
+/// Options of `shape_font` (with `OPT_DISCRETIONARY` and `OPT_LEGACY` of `feature_mask`; `mset` is always on, as in the shapers of the platforms): keep the joiners and the other default ignorable characters as glyphs.
+pub const OPT_KEEP_IGNORABLES:Int=4
+/// With `OPT_GRAPHEME_CLUSTERS` the clusters follow the grapheme clusters, as in cluster level 0 of the shapers of the platforms: a mark or ZWJ belongs to the cluster of the character before it. Without it each character has its
+/// own cluster (level 1), except where marks were put in another order or a ligature was made.
+pub const OPT_GRAPHEME_CLUSTERS:Int=8
+// A mask bit every glyph has, for the features that apply to all (`rvrn`, `rtla`, `rtlm`, `abvm`, `blwm`).
+const B_ALL:Int=1073741824
+/// What `shape_font` gives: the glyph numbers in logical order (the first glyph is the one of the first character; a right-to-left line is drawn from the last), and for each glyph its cluster: the index in the
+/// text of the first character it stands for (cluster level 1: the clusters never decrease, a ligature takes the least cluster of its parts, the marks of a letter and the glyphs a character was split into share its cluster).
+pub struct Shaped{
+pub gid:List[Int]
+pub cl:List[Int]
+/// Whether the presentation forms of the font were used for the joining forms, because the font has none of `isol`, `fina`, `medi`, `init`.
+pub fallback:Bool
+}
+// The presentation forms of the Arabic letters U+0621 to U+06D3: records of five numbers of four hexadecimal digits (the letter, then its isolated, initial, medial and final form; 0 for none), from the
+// decompositions of Unicode 16 that name one of the four forms (`tools/gen_arabic_fb.py`).
+fn fb_table()->Str{
+"0621FE800000000000000622FE8100000000FE820623FE8300000000FE840624FE8500000000FE860625FE8700000000FE880626FE89FE8BFE8CFE8A0627FE8D00000000FE8E0628FE8FFE91FE92FE900629FE9300000000FE94062AFE95FE97FE98FE96062BFE99FE9BFE9CFE9A062CFE9DFE9FFEA0FE9E062DFEA1FEA3FEA4FEA2062EFEA5FEA7FEA8FEA6062FFEA900000000FEAA0630FEAB00000000FEAC0631FEAD00000000FEAE0632FEAF00000000FEB00633FEB1FEB3FEB4FEB20634FEB5FEB7FEB8FEB60635FEB9FEBBFEBCFEBA0636FEBDFEBFFEC0FEBE0637FEC1FEC3FEC4FEC20638FEC5FEC7FEC8FEC60639FEC9FECBFECCFECA063AFECDFECFFED0FECE0641FED1FED3FED4FED20642FED5FED7FED8FED60643FED9FEDBFEDCFEDA0644FEDDFEDFFEE0FEDE0645FEE1FEE3FEE4FEE20646FEE5FEE7FEE8FEE60647FEE9FEEBFEECFEEA0648FEED00000000FEEE0649FEEFFBE8FBE9FEF0064AFEF1FEF3FEF4FEF20671FB5000000000FB510677FBDD0000000000000679FB66FB68FB69FB67067AFB5EFB60FB61FB5F067BFB52FB54FB55FB53067EFB56FB58FB59FB57067FFB62FB64FB65FB630680FB5AFB5CFB5DFB5B0683FB76FB78FB79FB770684FB72FB74FB75FB730686FB7AFB7CFB7DFB7B0687FB7EFB80FB81FB7F0688FB8800000000FB89068CFB8400000000FB85068DFB8200000000FB83068EFB8600000000FB870691FB8C00000000FB8D0698FB8A00000000FB8B06A4FB6AFB6CFB6DFB6B06A6FB6EFB70FB71FB6F06A9FB8EFB90FB91FB8F06ADFBD3FBD5FBD6FBD406AFFB92FB94FB95FB9306B1FB9AFB9CFB9DFB9B06B3FB96FB98FB99FB9706BAFB9E00000000FB9F06BBFBA0FBA2FBA3FBA106BEFBAAFBACFBADFBAB06C0FBA400000000FBA506C1FBA6FBA8FBA9FBA706C5FBE000000000FBE106C6FBD900000000FBDA06C7FBD700000000FBD806C8FBDB00000000FBDC06C9FBE200000000FBE306CBFBDE00000000FBDF06CCFBFCFBFEFBFFFBFD06D0FBE4FBE6FBE7FBE506D2FBAE00000000FBAF06D3FBB000000000FBB1"
+}
+fn hex4(t:Str,at:Int)->Int!noalloc{
+var v=0
+for k in 0..4{
+let b=t.byte_at(at+k)
+v=v*16+if b>=65{b-55}else{b-48}
+}
+v
+}
+// The presentation form of the letter `c` in `form` (1 isol, 2 init, 3 medi, 4 fina), or 0.
+fn presentation(c:Int,form:Int)->Int!noalloc{
+if form<1 or form>4 or c<1569 or c>1747{
+return 0
+}
+let t=shape_ar.fb_table()
+var lo=0
+var hi=t.byte_len()/20
+while lo<hi{
+let m=(lo+hi)>>1
+let v=shape_ar.hex4(t,m*20)
+if v==c{
+return shape_ar.hex4(t,m*20+4*form)
+}
+if v<c{
+lo=m+1
+}else{
+hi=m
+}
+}
+0
+}
+// The composites of Arabic letters with one mark: the letter, the base and the mark (U+0622 to U+0626, U+06C0, U+06C2, U+06D3).
+fn decomp(c:Int)->(Int,Int){
+if c==1570{
+(1575,1619)
+}else if c==1571{
+(1575,1620)
+}else if c==1572{
+(1608,1620)
+}else if c==1573{
+(1575,1621)
+}else if c==1574{
+(1610,1620)
+}else if c==1728{
+(1749,1620)
+}else if c==1730{
+(1729,1620)
+}else if c==1747{
+(1746,1620)
+}else{
+(0,0)
+}
+}
+fn comp_of(base:Int,mark:Int)->Int{
+for c in [1570,1571,1572,1573,1574,1728,1730,1747]{
+let d=shape_ar.decomp(c)
+if d.0==base and d.1==mark{
+return c
+}
+}
+0
+}
+// Whether a character extends the cluster of the one before it: a mark (general category M) and ZWJ (not ZWNJ: the reference files keep it in a cluster of its own).
+fn continues(c:Int)->Bool{
+if c==8205{
+return true
+}
+if c<768 or c>1114111 or (c>=55296 and c<57344){
+return false
+}
+unicode.is_mark(Char.from_code(c))
+}
+// Whether a character is one the shaper does not show: 1 for ZWJ, 3 for ZWNJ, 2 for the other default ignorable ones (the bidi marks, the word joiner, the Arabic letter mark, CGJ, variation selectors, BOM).
+fn ignorable(c:Int)->Int{
+if c==8205{
+1
+}else if c==8204{
+3
+}else if c==8203 or c==8206 or c==8207 or (c>=8234 and c<=8238) or (c>=8288 and c<=8292) or (c>=8294 and c<=8297) or c==1564 or c==847 or c==65279 or (c>=65024 and c<=65039){
+2
+}else{
+0
+}
+}
+// The marks of each run in the order UAX #53 gives (as `reorder_marks`), with the clusters carried along; the run takes the least cluster of its characters.
+fn reorder_with(mut cs:List[Int],mut cl:List[Int]){
+let n=cs.len()
+var i=0
+while i<n{
+if shape_ar.mark_class(cs[i])==0{
+i+=1
+continue
+}
+var j=i+1
+while j<n and shape_ar.mark_class(cs[j])!=0{
+j+=1
+}
+if j-i>1 and j-i<=shape_ar.MAX_MARK_RUN{
+// the canonical order of the run comes first in the shapers that this follows (the shadda ranks as class 27, below the vowels): a run that was out of it counts as moved even when the marks come back
+var moved=false
+for k in i..j-1{
+if shape_ar.canon_rank(cs[k])>shape_ar.canon_rank(cs[k+1]){
+moved=true
+}
+}
+cs[i]=shape_ar.lead_flag(cs,i,i,cs[i])
+var a=i+1
+while a<j{
+let x=shape_ar.lead_flag(cs,i,a,cs[a])
+let xc=cl[a]
+let kx=shape_ar.mark_key(x)
+var b=a-1
+while b>=i and shape_ar.mark_key(cs[b])>kx{
+cs[b+1]=cs[b]
+cl[b+1]=cl[b]
+b-=1
+moved=true
+}
+cs[b+1]=x
+cl[b+1]=xc
+a+=1
+}
+for k in i..j{
+cs[k]=cs[k]&4194303
+}
+if moved{
+var m=cl[i]
+for k in i..j{
+if cl[k]<m{
+m=cl[k]
+}
+}
+for k in i..j{
+cl[k]=m
+}
+}
+}
+i=j
+}
+}
+/// The tags (as numbers) and bits of the stages of Arabic shaping, as `ot.gsub_plan` takes them: `rvrn`; `rtla` and `rtlm`; `ccmp` with `locl`; `isol`, `fina`, `fin2`, `fin3`, `medi`, `med2`, `init` one stage each;
+/// `rlig`; `calt`; `liga` with `clig`, `mset`, `rclt`, `abvm`, `blwm` (and `dlig`, `cswh` when asked).
+pub fn stage_spec(options:Int)->List[Int]{
+shape_ar.stage_spec_off(options,[])
+}
+/// `stage_spec` without the features whose tags are in `off` (a stage that loses all its features stays, empty: the stages after it keep their numbers).
+pub fn stage_spec_off(options:Int,off:List[Str])->List[Int]{
+var s:List[Int]=[]
+let all=shape_ar.B_ALL
+let rows:List[(Str,Int)]=[("rvrn",all),("",0),("rtla",all),("rtlm",all),("",0),("ccmp",2),("locl",1),("",0),("isol",4),("",0),("fina",8),("",0),("fin2",16),("",0),("fin3",32),("",0),("medi",64),("",0),("med2",128),("",0),("init",256),("",0),("rlig",512),("",0),("calt",1024),("",0),("liga",4096),("clig",4096),("mset",32768),("rclt",2048),("abvm",all),("blwm",all)]
+for r in rows{
+if r.0==""{
+s.push(-1)
+}else if off.contains(r.0){
+}else{
+s.push(ot.tag(r.0))
+s.push(r.1)
+}
+}
+if options&1!=0{
+s.push(ot.tag("dlig"))
+s.push(8192)
+s.push(ot.tag("cswh"))
+s.push(16384)
+}
+s.push(-1)
+s
+}
+/// Shapes the code points `cps` (one run of Arabic text in logical order) with the glyph substitutions of the font: the marks are put in the order of UAX #53, a letter and a mark the font has as one
+/// character are composed and one it lacks is split, each character gets its joining form, the characters become glyphs, the stages run (the features in the order of `stage_spec`; `lang` is the tag of the
+/// language system, `ot.tag("URD ")`, or 0 for the default one), and when the font has none of `isol`, `fina`, `medi`, `init` the Presentation Forms of Unicode do the joining after `rlig`, lam-alef ligatures
+/// included. The joiners and other default ignorable characters end as the glyph of the space, or as nothing when the font has none (`OPT_KEEP_IGNORABLES` keeps their own glyphs). Positions are not
+/// computed here. An `Err` says which table of the font did not fit, or that a lookup went past its work limit; a font that is not Arabic gives glyphs and no joining. Never traps.
+pub fn shape_font(f:ot.Font,cps:List[Int],lang:Int,options:Int)->Res[shape_ar.Shaped,ot.Err]{
+shape_ar.shape_font_off(f,cps,lang,options,[])
+}
+/// `shape_font` with the features whose tags are in `off` switched off (`["ccmp"]`), to see what each stage does.
+pub fn shape_font_off(f:ot.Font,cps:List[Int],lang:Int,options:Int,off:List[Str])->Res[shape_ar.Shaped,ot.Err]{
+// 1 decomposition of the composites the font lacks
+var cs:List[Int]=[]
+var cl:List[Int]=[]
+for i in 0..cps.len(){
+let c=cps[i]
+let d=shape_ar.decomp(c)
+if d.0!=0 and f.glyph_for(c)==0 and f.glyph_for(d.0)!=0{
+cs.push(d.0)
+cl.push(i)
+cs.push(d.1)
+cl.push(i)
+}else{
+cs.push(c)
+cl.push(i)
+}
+}
+if options&8!=0{
+for k in 1..cs.len(){
+if shape_ar.continues(cs[k]){
+cl[k]=cl[k-1]
+}
+}
+}
+// 2 the order of the marks, 3 the composition of a letter and the mark next to it
+shape_ar.reorder_with(mut cs,mut cl)
+var k=0
+while k+1<cs.len(){
+let c=shape_ar.comp_of(cs[k],cs[k+1])
+if c!=0 and f.glyph_for(c)!=0{
+cs[k]=c
+if cl[k+1]<cl[k]{
+cl[k]=cl[k+1]
+}
+cs.remove(k+1)
+cl.remove(k+1)
+}
+k+=1
+}
+// 4 joining, masks and glyphs
+var info=cs.map(|_| 0)
+shape_ar.analyze(cs,mut info)
+let script=ot.tag("arab")
+let opts=(options&3)|2
+var buf=ot.GBuf{gid:[],cl:[],mask:[],cls:[],zw:[]}
+for i in 0..cs.len(){
+let c=cs[i]
+let g=f.glyph_for(c)
+let ig=shape_ar.ignorable(c)
+let cls=if f.has_class_defs(){f.glyph_class(g)}else if shape_ar.mark_class(c)!=0{3}else{1}
+buf.push(g,cl[i],shape_ar.feature_mask(info[i],opts)|shape_ar.B_ALL,cls,ig)
+}
+let plan=f.gsub_plan(script,lang,shape_ar.stage_spec_off(options,off))?
+let use_fallback=not(f.gsub_has(script,lang,ot.tag("isol")) or f.gsub_has(script,lang,ot.tag("fina")) or f.gsub_has(script,lang,ot.tag("medi")) or f.gsub_has(script,lang,ot.tag("init")))
+var fb=false
+for s in 0..plan.stages{
+f.gsub_apply(plan,s,mut buf)?
+if s==10 and use_fallback{
+fb=true
+shape_ar.fallback(f,cs,cl,info,mut buf)
+}
+}
+// 5 the joiners and the other ignorable characters, clusters that never decrease
+let space=f.glyph_for(32)
+var out=shape_ar.Shaped{gid:[],cl:[],fallback:fb}
+var last=0
+for i in 0..buf.len(){
+if buf.zw[i]!=0 and options&4==0{
+if space==0{
+continue
+}
+out.gid.push(space)
+}else{
+out.gid.push(buf.gid[i])
+}
+let c=if buf.cl[i]<last{last}else{buf.cl[i]}
+out.cl.push(c)
+last=c
+}
+ok(out)
+}
+// The joining by Presentation Forms: every glyph that is still the glyph of its character takes the glyph of the form the character has, when the font has it, and a lam and the alef after it become the
+// lam-alef ligature (U+FEF5 to U+FEFC: isolated when the lam does not join the letter before it, final when it does). Returns whether anything changed.
+fn fallback(f:ot.Font,cs:List[Int],cl:List[Int],info:List[Int],mut buf:ot.GBuf)->Bool{
+var changed=false
+// the character of each glyph: the first character of its cluster whose own glyph the glyph still is
+var chr:List[Int]=[]
+for i in 0..buf.len(){
+var at=-1
+for j in 0..cs.len(){
+if cl[j]==buf.cl[i] and f.glyph_for(cs[j])==buf.gid[i]{
+at=j
+break
+}
+}
+chr.push(at)
+}
+for i in 0..buf.len(){
+let j=chr[i]
+if j<0{
+continue
+}
+let form=info[j]&7
+let p=shape_ar.presentation(cs[j],form)
+if p!=0 and f.glyph_for(p)!=0{
+buf.gid[i]=f.glyph_for(p)
+changed=true
+}
+}
+// lam-alef
+var i=0
+while i<buf.len(){
+let j=chr[i]
+if j>=0 and cs[j]==1604 and info[j]&128!=0{
+var k=i+1
+while k<buf.len() and (buf.cls[k]==3 or buf.zw[k]!=0){
+k+=1
+}
+if k<buf.len() and chr[k]>=0 and info[chr[k]]&256!=0{
+let a=cs[chr[k]]
+let base=if a==1570{65269}else if a==1571{65271}else if a==1573{65273}else if a==1575{65275}else{0}
+if base!=0{
+let lig=f.glyph_for(base+if info[j]&8!=0{1}else{0})
+if lig!=0{
+buf.merge(i,k+1)
+buf.gid[i]=lig
+buf.cls[i]=2
+buf.drop_at(k)
+chr.remove(k)
+changed=true
+}
+}
+}
+}
+i+=1
+}
+changed
 }

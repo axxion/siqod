@@ -41,6 +41,16 @@ fn the_cases_pass_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// T0: the 66 sequences of `t0.txt` (joining forms and the order of marks, written from the Unicode Character Database by `tools/gen_t0.py`, which shares no code with the shaper).
+#[test]
+fn t0_the_joining_forms_and_the_marks_of_66_sequences() {
+    let dir = package("shape-ar-t0");
+    let o = common::siq_in(&dir, &["test", "src/t0.sq"]);
+    assert_eq!(o.status, 0, "{}\n{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn the_cases_and_the_property_tests_pass_natively() {
