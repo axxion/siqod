@@ -42,3 +42,7 @@ sum of 1000: 871.689 ns/op (min 866.855, p95 901.524, mad 2.090; 2296 x 199); 0.
 - `--json` prints `{"benches": [{name, median_ns, min_ns, p95_ns, mad_ns, mean_ns, iters, samples, allocs_per_op, bytes_per_op, instructions_per_op, cycles_per_op, branch_misses_per_op, cache_misses_per_op, ipc (each `null` where the system has none), baseline_ns?, change_pct?, verdict?, verdict_by?, time_verdict?, baseline_instructions_per_op?, instructions_change_pct?}], "regressions": N}`.
 
 To find out *where* a whole program spends its time rather than how long a function takes, use `siq profile` (`siq topic profile`).
+
+## A distribution, not one number (`std.hist`)
+
+`hist.new()` is a log-linear histogram of non-negative `Int`s (latencies in ns, sizes): `h.record(v)` allocates nothing (about 6 ns), `h.percentile(p)` is the nearest-rank value at percentile `p`, taken as the top of its bucket: never below the true value and above it by less than `hist.width(5, v)` (exact below 32, then at most 1/32 of the value; `hist.with_bits(b)` for 1/2^b, b up to 10). One histogram a thread, then `a.merge(b)` in any order (or `hist.merge_all(list)`) gives the histogram of everything. `h.count()`, `min`, `max`, `sum`, `mean`, `buckets()` and `h.sketch(rows, width)` (text humps, so two modes show as two) say the rest.

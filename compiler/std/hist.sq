@@ -1,0 +1,240 @@
+// hist (9.78): a log-linear histogram of non-negative whole numbers (latencies in nanoseconds, sizes in bytes), the shape of HdrHistogram. The counters are one fixed
+// `Buf[Int]` made by `new`, so `record` allocates nothing and takes a few instructions; a histogram per thread is `merge`d into one at the end, in any order, with the
+// same result. A value below `2^bits` has a counter of its own (exact); above it every power of two is cut into `2^bits` equal buckets, so a bucket is at most
+// `1 / 2^bits` of its values wide (3.1 percent at the default 5 bits, 0.1 percent at 10): the same relative error from one nanosecond to many years.
+/// A histogram of non-negative `Int` values: counters for the buckets, the count, the sum, the least and the greatest value seen.
+pub struct Hist{
+priv bits:Int
+priv counts:Buf[Int]
+priv n:Int
+priv total:Int
+priv lo:Int
+priv hi:Int
+}
+/// The precision of `new`: 5 bits, 32 buckets to a power of two, 1,888 counters (15 KiB), a bucket at most 1/32 of its values wide.
+pub const DEFAULT_BITS:Int=5
+// The counter of `v` (not below 0) for `bits`: below `2^bits` the value itself, above it `shift * 2^bits + (v >> shift)` where `shift` keeps the top `bits + 1` bits.
+fn index(bits:Int,v:Int)->Int!noalloc{
+let sub=1<<bits
+if v<sub{
+return v
+}
+let shift=63-v.leading_zeros()-bits
+shift*sub+(v>>shift)
+}
+// The least value of counter `i`.
+fn low(bits:Int,i:Int)->Int!noalloc{
+let sub=1<<bits
+if i<sub{
+return i
+}
+let shift=i/sub-1
+(sub+i%sub)<<shift
+}
+// The greatest value of counter `i`.
+fn high(bits:Int,i:Int)->Int!noalloc{
+let sub=1<<bits
+if i<sub{
+return i
+}
+let shift=i/sub-1
+((sub+i%sub)<<shift)+((1<<shift)-1)
+}
+/// An empty histogram with the default precision (`DEFAULT_BITS`).
+pub fn new()->hist.Hist{
+hist.with_bits(5)
+}
+/// An empty histogram with `bits` bits of precision (1 to 10): `2^bits` buckets to every power of two, `(64 - bits) * 2^bits` counters in all. Panics outside 1 to 10.
+pub fn with_bits(bits:Int)->hist.Hist{
+if bits<1 or bits>10{
+panic("hist.with_bits: the precision must be 1 to 10 bits")
+}
+hist.Hist{bits:bits,counts:Buf.new((64-bits)<<bits),n:0,total:0,lo:0,hi:0}
+}
+/// The width of the bucket that holds `v` (a histogram of `bits` bits): the most a percentile of values in that bucket can be above the true value. At most `v >> bits`
+/// for `v >= 2^bits`, and 1 (exact) below that. A negative `v` counts as 0.
+pub fn width(bits:Int,v:Int)->Int{
+let x=if v<0{0}else{v}
+let i=hist.index(bits,x)
+hist.high(bits,i)-hist.low(bits,i)+1
+}
+impl hist.Hist{
+/// Counts the value `v` (a negative one is counted as 0). No allocation: the signature says `!noalloc`, which the compiler checks.
+pub fn record(mut self,v:Int)!noalloc{
+self.record_n(v,1)
+}
+/// Counts `k` times the value `v` (nothing for `k <= 0`).
+pub fn record_n(mut self,v:Int,k:Int)!noalloc{
+if k<=0{
+return
+}
+let x=if v<0{0}else{v}
+let i=hist.index(self.bits,x)
+self.counts[i]+=k
+if self.n==0{
+self.lo=x
+self.hi=x
+}else{
+if x<self.lo{
+self.lo=x
+}
+if x>self.hi{
+self.hi=x
+}
+}
+self.n+=k
+self.total=self.total.wrap_add(x.wrap_mul(k))
+}
+/// The number of values counted.
+pub fn count(self)->Int{
+self.n
+}
+/// The least value counted (0 when there is none).
+pub fn min(self)->Int{
+self.lo
+}
+/// The greatest value counted (0 when there is none).
+pub fn max(self)->Int{
+self.hi
+}
+/// The sum of the values (wrapping at 2^64, so the same in every order of recording and merging).
+pub fn sum(self)->Int{
+self.total
+}
+/// The mean as `sum / count` (0.0 when there is none); meaningless if the sum wrapped.
+pub fn mean(self)->Float{
+if self.n==0{0.0}else{self.total.to[Float]()/self.n.to[Float]()}
+}
+/// The bits of precision.
+pub fn bits(self)->Int{
+self.bits
+}
+/// The value at percentile `p` (0 to 100, read to six decimals; more or less than that is the greatest or the least value): the `r`-th smallest value of the `count`
+/// values with `r = ceil(p / 100 * count)` (at least 1), taken as the top of its bucket and limited to `min` and `max`. So it is never below the true value and above it by less than
+/// the width of its bucket (`hist.width`): exact for values below `2^bits`, within `1 / 2^bits` of the value above, and the 100th percentile is `max`. 0 for an empty histogram.
+pub fn percentile(self,p:Float)->Int{
+if self.n==0{
+return 0
+}
+if not(p>0.0){
+return self.lo
+}
+if p>=100.0{
+return self.hi
+}
+let pm=(p*1000000.0).round().to[Int]()
+let d=100000000
+// ceil(n * pm / d) without overflow for any n.
+let rank0=(self.n/d)*pm+((self.n%d)*pm+d-1)/d
+let rank=if rank0<1{1}else if rank0>self.n{self.n}else{rank0}
+var seen=0
+var i=0
+while i<self.counts.len(){
+seen+=self.counts[i]
+if seen>=rank{
+let top=hist.high(self.bits,i)
+return if top>self.hi{self.hi}else if top<self.lo{self.lo}else{top}
+}
+i+=1
+}
+self.hi
+}
+/// Adds the counts of `o` to this histogram (both of the same precision, else a panic). It is commutative and associative: merging the histograms of the threads in any order gives
+/// one result, equal to what a single histogram would hold had it recorded every value.
+pub fn merge(mut self,o:hist.Hist){
+if o.bits!=self.bits{
+panic("hist.merge: the histograms have different precisions ({self.bits} and {o.bits} bits)")
+}
+if o.n==0{
+return
+}
+for i in 0..self.counts.len(){
+self.counts[i]+=o.counts[i]
+}
+if self.n==0{
+self.lo=o.lo
+self.hi=o.hi
+}else{
+if o.lo<self.lo{
+self.lo=o.lo
+}
+if o.hi>self.hi{
+self.hi=o.hi
+}
+}
+self.n+=o.n
+self.total=self.total.wrap_add(o.total)
+}
+/// Forgets every value.
+pub fn clear(mut self){
+for i in 0..self.counts.len(){
+self.counts[i]=0
+}
+self.n=0
+self.total=0
+self.lo=0
+self.hi=0
+}
+/// The buckets that hold something, by value: `(lowest value, highest value, count)`.
+pub fn buckets(self)->List[(Int,Int,Int)]{
+var out:List[(Int,Int,Int)]=[]
+for i in 0..self.counts.len(){
+if self.counts[i]>0{
+out.push((hist.low(self.bits,i),hist.high(self.bits,i),self.counts[i]))
+}
+}
+out
+}
+/// A text sketch of the shape, from the least to the greatest value: at most `rows` lines (consecutive buckets share a line), each `low .. high count |####`, the bar
+/// `width` characters for the fullest line. Empty lines between the humps stay, so two modes show as two humps. `(empty)` for an empty histogram.
+pub fn sketch(self,rows:Int,width:Int)->Str{
+if self.n==0{
+return "(empty)"
+}
+let first=hist.index(self.bits,self.lo)
+let last=hist.index(self.bits,self.hi)
+let k=last-first+1
+let r=if rows<1{1}else{rows}
+let per=(k+r-1)/r
+let lines=(k+per-1)/per
+var cs:List[Int]=[]
+var los:List[Int]=[]
+var his:List[Int]=[]
+var most=1
+for j in 0..lines{
+let a=first+j*per
+let b=if a+per-1<last{a+per-1}else{last}
+var c=0
+for i in a..b+1{
+c+=self.counts[i]
+}
+cs.push(c)
+let l=hist.low(self.bits,a)
+let h=hist.high(self.bits,b)
+los.push(if l<self.lo{self.lo}else{l})
+his.push(if h>self.hi{self.hi}else{h})
+if c>most{
+most=c
+}
+}
+let wl="{self.hi}".len()
+let wc="{most}".len()
+var out:List[Str]=[]
+for j in 0..lines{
+let bar=if cs[j]==0{0}else{(cs[j]*width+most-1)/most}
+out.push("{"{los[j]}".pad_left(wl)} .. {"{his[j]}".pad_left(wl)} {"{cs[j]}".pad_left(wc)} |{"#".repeat(bar)}")
+}
+out.join("\n")
+}
+}
+/// The histogram that holds what every histogram of `parts` holds (all of the same precision; a new default one when the list is empty): the results of the threads put together.
+pub fn merge_all(parts:List[hist.Hist])->hist.Hist{
+if parts.len()==0{
+return hist.new()
+}
+var out=hist.with_bits(parts[0].bits)
+for p in parts{
+out.merge(p)
+}
+out
+}
