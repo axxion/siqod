@@ -361,6 +361,10 @@ fn soft_f32_routines_are_written_only_when_used() {
     for (name, wanted) in [("__f32mul", true), ("__f32pack", true), ("__f32fromi", true), ("__f32toi", true), ("__f32add", false), ("__f32div", false), ("__f32sqrt", false), ("__f32cmp", false)] {
         assert_eq!(has_symbol(&image, name), wanted, "{name}");
     }
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv32 (the symbol checks above ran)");
+        return;
+    }
     same_as_interpreter("multiply", src);
 }
 
