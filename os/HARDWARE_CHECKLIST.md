@@ -108,7 +108,7 @@ Before booting on physical hardware, check which matrix row in `os/HARDWARE_MATR
 | High core count & multi-socket SMP (1..8 CPUs, sparse MADT APIC IDs) | `M01`, `M03`, `M18`, `M19`, `M20`, `M28` | `SMP_NCORE_ATOMIC_OK cpus=N` matches logical CPUs |
 | Low RAM (256 MiB), 3–4 GiB PCI hole split, and >4 GiB RAM (up to 16 GiB) | `M21`, `M22`, `M23` | `MEM_SUMMARY` shows `above4g_pages>0` on >3–4 GiB machines; `<0x9F000` trampoline & `<4G` CR3/DMA |
 | Missing HPET or RTC quirks (laptops / older boards) | `M24`, `M25` | `ACPI_HPET_BASE=0x0` falls back to `ACPI_PM_TMR` and completes `LAPIC_CALIB_OK` |
-| ACPI FADT Rev 1 (`IAPC_BOOT_ARCH=0`) vs Rev 2+ PS/2-less UEFI (`i8042=off`) | `M17`, `M20`, `M25`, `M26`, `M29` | Modern PS/2-less PCs log `I8042_ABSENT_ACPI` (never hang on port `0x64`); legacy ACPI 1.0 boards still probe PS/2 safely |
+| ACPI FADT Rev 1 (`IAPC_BOOT_ARCH=0`) vs Rev 3+ PS/2-less UEFI (`i8042=off`) | `M17`, `M20`, `M25`, `M26`, `M29` | Modern PS/2-less PCs log `I8042_ABSENT_ACPI` (never hang on port `0x64`); legacy ACPI 1.0 boards still probe PS/2 safely |
 | xAPIC-only vs x2APIC & RSDP v0 / missing XSDT | `M27`, `M28`, `boot_parse` unit tests | `XAPIC_OK` or `X2APIC_OK` + RSDT fallback when XSDT is absent |
 | UEFI GOP resolutions (`640x480`..`2560x1600`) & minimal GOP mode tables | `M30`, `M31`, `M32` | Stage banner and `std.ui` render cleanly across tiny, high-res, and few-mode displays |
 | USB keyboard alongside mouse/tablet on earlier ports | `M06`, `M11`, `M12`, `M33`, `M34` | Multi-port xHCI enumeration skips non-keyboard ports and binds `XHCI_HID_KBD_OK` (with `\SQDIR001\XHCI.ON`) |
