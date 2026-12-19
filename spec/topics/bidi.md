@@ -66,3 +66,7 @@ A program that calls `bidi_class` carries about 16 KB, `bidi_levels` 45 KB (`bid
 ## Checked against
 
 The Rust crate `unicode-bidi` 0.3.18 (Unicode 16.0.0: the class of every code point but 3,970 unassigned ones it has no default for, and 360,000 random texts of every class, with the base direction automatic, left to right and right to left, brackets, isolates, overrides and nesting past 125), Chrome's layout (ICU: the visual order of 6,000 texts; it differs in 16 texts nested over 70 deep and in the pairs of U+2329 and U+232A), and cases written by hand. The crate puts the paired brackets of `a א RLI ا PDI ( 1 )` on the wrong side (it looks for the strong type before a bracket only in its own level run, not in the isolating run sequence): UAX #9, ICU and this module agree. The official BidiTest.txt and BidiCharacterTest.txt were not on the machine.
+
+## After the order
+
+The forms of Arabic letters (initial, medial, final, isolated), the order of the marks above and below them and the features a shaper asks of a font are `siq topic shape_ar` (`std.shape_ar`); they are computed on the logical text, before this algorithm reorders a line.
