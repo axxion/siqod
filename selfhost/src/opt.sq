@@ -816,6 +816,24 @@ changed=true
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"elem_cse")
 }
+if cell_fwd(mut f){
+changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"cell_fwd")
+}
+if cell_sink(mut f){
+changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"cell_sink")
+}
+if cell_promote(mut f){
+changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"cell_promote")
+}
 }
 }
 if passes&LOOP!=0{
@@ -858,17 +876,18 @@ let _u=unswitch_loops(mut f)
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"unswitch")
 }
-if settled and passes&LOOP!=0 and passes&WASM==0 and version_blocks(mut f){
-more=true
-}
-if not settled and passes&LOOP!=0 and passes&WASM==0{
-let _b=version_blocks(mut f)
-}
+// 9.814: the loops first: a loop that `version_loops` can take gets one test before it, and its body is not a block of its own that tests at every pass (`nested_inplace`).
 if settled and passes&LOOP!=0 and passes&WASM==0 and version_loops(mut f,vec_ok){
 more=true
 }
 if not settled and passes&LOOP!=0 and passes&WASM==0{
 let _v=version_loops(mut f,vec_ok)
+}
+if settled and passes&LOOP!=0 and passes&WASM==0 and version_blocks(mut f){
+more=true
+}
+if not settled and passes&LOOP!=0 and passes&WASM==0{
+let _b=version_blocks(mut f)
 }
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"version")
@@ -3969,6 +3988,834 @@ if changed{
 apply(mut f,rep)
 }
 changed
+}
+// 9.814: the cell `xs[r][c]` (`r` and `c` constants) of a list of lists of numbers that a read `index_unchecked(index_unchecked(xs, r), c)` gives: the value that the
+// last `List.put2u` of the chain of `xs` stored there (a store of another cell, with constants that differ, is stepped over; a store that is not of constants stops the
+// walk), as (the list that the walk ended at, that value) or, when no store of the chain is of this cell, (that list, -1); (-1, -1) when the walk cannot say.
+fn cell_resolve(f:sir.Func,rep:List[Int],l0:Int,r:Int,c:Int)->(Int,Int){
+var l=find(rep,l0)
+for _s in 0..4096{
+match inst_of(f,l){
+some(IBuiltin(name,a))=>{
+if name=="List.put2u"and a.len()==4{
+match kint(f,find(rep,a[1])){
+some(rr)=>{
+match kint(f,find(rep,a[2])){
+some(cc)=>{
+if rr==r and cc==c{
+return(l,find(rep,a[3]))
+}
+l=find(rep,a[0])
+continue
+}
+none=>return(-1,-1)
+}
+}
+none=>return(-1,-1)
+}
+}
+}
+_=>{}
+}
+break
+}
+(l,-1)
+}
+// 9.814: within a block of the copy that a guard lets through (`index_unchecked` for the rows and the elements, `List.put2u` for the stores: the list and the rows have one
+// owner each, so two rows with different constant indexes are two objects and a store in place changes the cell it names and no other), a read of a cell that an earlier
+// store of the block wrote is the stored value, and a read of a cell that an earlier read of the block gave (of the list that the chain started from, with only stores to other
+// cells between) is that value: the row is not taken again and the element is not loaded again. Any instruction that is not a constant, an operation of numbers, a read or a
+// store of this kind ends what the block knows. The reads that no one uses any more are taken out.
+fn cell_fwd(mut f:sir.Func)->Bool{
+let nv=f.values.len()
+var rep=identity(nv)
+var changed=false
+for b in 0..f.blocks.len(){
+var avail:List[(Int,Int,Int,Int)]=[]
+for v in f.blocks[b].insts{
+let inst=match inst_of(f,v){
+some(i)=>i
+none=>continue
+}
+var quiet=false
+match inst{
+IConst(_)=>quiet=true
+IBin(_,_,_)=>quiet=true
+IUn(_,_)=>quiet=true
+IBuiltin(name,a)=>{
+quiet=name=="index_unchecked"or name=="List.put2u"or name=="index"or name=="len"or name=="List.len"or name.starts_with("math.")or name.starts_with("Float.")or name=="F32.sqrt"
+if name=="index_unchecked"and a.len()==2 and flat_scalar(f.ty(v)){
+match inst_of(f,find(rep,a[0])){
+some(IBuiltin(n2,a2))=>{
+if n2=="index_unchecked"and a2.len()==2 and list2_ty(f.ty(find(rep,a2[0]))){
+match kint(f,find(rep,a2[1])){
+some(r)=>{
+match kint(f,find(rep,a[1])){
+some(c)=>{
+let res=cell_resolve(f,rep,a2[0],r,c)
+if res.1>=0{
+if f.ty(res.1)==f.ty(v){
+rep.set(v,res.1)
+changed=true
+}
+}else if res.0>=0{
+var hit=-1
+for e in avail{
+if e.0==res.0 and e.1==r and e.2==c{
+hit=e.3
+}
+}
+if hit>=0{
+if f.ty(hit)==f.ty(v){
+rep.set(v,hit)
+changed=true
+}
+}else{
+avail.push((res.0,r,c,v))
+}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+if not quiet{
+avail=[]
+}
+}
+}
+if changed{
+apply(mut f,rep)
+// The row loads and the element loads that nothing uses any more (they cannot trap and change nothing).
+for _pass in 0..3{
+let uses=use_counts(f)
+var any=false
+for b in 0..f.blocks.len(){
+var keep:List[Int]=[]
+for v in f.blocks[b].insts{
+var dead=false
+match inst_of(f,v){
+some(IBuiltin(name,a))=>{
+dead=name=="index_unchecked"and a.len()==2 and uses[v]==0
+}
+_=>{}
+}
+if dead{
+any=true
+}else{
+keep.push(v)
+}
+}
+if keep.len()!=f.blocks[b].insts.len(){
+f.blocks[b].insts=keep
+}
+}
+if not any{
+break
+}
+}
+}
+changed
+}
+// 9.814: a block that stores to cells of a list of lists by constants (`List.put2u`: the copy that a guard lets through) and can neither trap nor do anything else (constants, operations that
+// cannot trap, `math.sqrt`, the reads and the stores themselves) keeps its stores for the end: a cell that is stored twice is stored once (the last value), and the stores come after
+// every read, so that a value that `cell_fwd` forwarded lives in a register and not in a row, and the row of a cell is looked up once for its store. The reads that are left (the
+// first read of a cell, which no store of the block precedes) take the row from the list that the first store took (the rows are the same objects in every version of the list).
+// A block that reads a cell after a store to it, stores with an index that is not a constant, or lets a version of the list go anywhere else than to the next store, the reads of
+// its rows or the end of the block, is left as it is.
+fn cell_sink(mut f:sir.Func)->Bool{
+let nb=f.blocks.len()
+var changed=false
+let uses=use_counts(f)
+for b in 0..nb{
+let insts=f.blocks[b].insts
+var puts:List[Int]=[]
+var ok=true
+for v in insts{
+match inst_of(f,v){
+some(IConst(_))=>{}
+some(IBuiltin(name,a))=>{
+if name=="List.put2u"and a.len()==4{
+puts.push(v)
+}else if not(name=="index_unchecked"or name=="math.sqrt"or name=="F32.sqrt"or name=="math.abs"or name=="Int.to"or is_pure(f,sir.Inst.IBuiltin(name,a))){
+ok=false
+}
+}
+some(i)=>{
+if not is_pure(f,i){
+ok=false
+}
+}
+none=>{}
+}
+if not ok{
+break
+}
+}
+if not ok or puts.is_empty(){
+continue
+}
+// The chain of stores: each takes the one before it, and a version is used by nothing else but the next store and the loads of rows (and the last by whatever follows).
+let root=find_arg0(f,puts[0])
+var members:List[Int]=[root]
+var good=true
+var rows:List[Int]=[]
+for v in insts{
+match inst_of(f,v){
+some(IBuiltin(name,a))=>{
+if name=="index_unchecked"and a.len()==2 and list2_ty(f.ty(a[0])){
+rows.push(v)
+}
+}
+_=>{}
+}
+}
+var prev=root
+var cells:List[(Int,Int)]=[]
+for k in 0..puts.len(){
+let a=arg_list(f,puts[k])
+if a[0]!=prev or kint(f,a[1]).is_none()or kint(f,a[2]).is_none(){
+good=false
+break
+}
+cells.push((kint(f,a[1]).unwrap_or(0),kint(f,a[2]).unwrap_or(0)))
+if k+1<puts.len(){
+var allowed=1
+for r in rows{
+if arg_list(f,r)[0]==puts[k]{
+allowed+=1
+}
+}
+if uses[puts[k]]!=allowed{
+good=false
+break
+}
+}
+members.push(puts[k])
+prev=puts[k]
+}
+if not good{
+continue
+}
+// The reads: a row is taken by a constant, and an element of it by a constant that no store of the block has written before.
+var stored:List[(Int,Int)]=[]
+var rowof:List[(Int,Int)]=[]
+for v in insts{
+match inst_of(f,v){
+some(IBuiltin(name,a))=>{
+if name=="List.put2u"{
+let k=pos_of(puts,v)
+stored.push(cells[k])
+}else if name=="index_unchecked"and a.len()==2{
+if list2_ty(f.ty(a[0])){
+match kint(f,a[1]){
+some(r)=>{
+if not members.contains(a[0]){
+good=false
+}
+rowof.push((v,r))
+}
+none=>good=false
+}
+}else{
+var rr=-1
+for e in rowof{
+if e.0==a[0]{
+rr=e.1
+}
+}
+match kint(f,a[1]){
+some(c)=>{
+if rr<0 or stored.contains((rr,c)){
+good=false
+}
+}
+none=>good=false
+}
+}
+}
+}
+_=>{}
+}
+}
+if not good{
+continue
+}
+// A row that is used by anything but a read of an element is not ours to move.
+for e in rowof{
+var n=0
+for v in insts{
+match inst_of(f,v){
+some(IBuiltin(name,a))=>{
+if name=="index_unchecked"and a.len()==2 and a[0]==e.0{
+n+=1
+}
+}
+_=>{}
+}
+}
+if uses[e.0]!=n{
+good=false
+}
+}
+if not good{
+continue
+}
+// Already as it would be made: the stores are the last instructions, each cell once, and the rows are taken from the first list.
+var tail=true
+var seen:List[(Int,Int)]=[]
+var at_end=false
+for v in insts{
+if puts.contains(v){
+at_end=true
+if seen.contains(cells[pos_of(puts,v)]){
+tail=false
+}
+seen.push(cells[pos_of(puts,v)])
+}else if at_end{
+// Between or after the stores: only what is not a read of the list.
+match inst_of(f,v){
+some(IBuiltin(name,_))=>{
+if name=="index_unchecked"{
+tail=false
+}
+}
+_=>{}
+}
+if seen.len()<puts.len(){
+tail=false
+}
+}
+}
+var rows_ok=true
+for r in rows{
+if arg_list(f,r)[0]!=root{
+rows_ok=false
+}
+}
+// One load of each row (a version of the list is as good as another for the pointer of a row: the rows stay where they are).
+var firstrow:List[(Int,Int)]=[]
+var duprows:List[Int]=[]
+var rep=identity(f.values.len())
+for r in rows{
+let rk=kint(f,arg_list(f,r)[1]).unwrap_or(-1)
+var hit=-1
+for e in firstrow{
+if e.0==rk{
+hit=e.1
+}
+}
+if hit>=0{
+rep.set(r,hit)
+duprows.push(r)
+}else{
+firstrow.push((rk,r))
+}
+}
+if tail and rows_ok and duprows.is_empty(){
+continue
+}
+// The last value of each cell, in the order of its last store.
+var order:List[Int]=[]
+for k in 0..puts.len(){
+var later=false
+for j in (k+1)..puts.len(){
+if cells[j]==cells[k]{
+later=true
+}
+}
+if not later{
+order.push(k)
+}
+}
+for r in rows{
+let a=arg_list(f,r)
+if a[0]!=root{
+f.values[r].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("index_unchecked",[root,a[1]]))
+}
+}
+let last=puts[puts.len()-1]
+let lt=f.ty(last)
+// After the last store that stood there and the last read of the block: every value that a store takes is made before it, and no read is left to take a row of the list.
+var pos=0
+for i in 0..insts.len(){
+if puts.contains(insts[i]){
+pos=i
+}else{
+match inst_of(f,insts[i]){
+some(IBuiltin(name,_))=>{
+if name=="index_unchecked"{
+pos=pos.max(i)
+}
+}
+_=>{}
+}
+}
+}
+var keep:List[Int]=[]
+var cur=root
+for i in 0..insts.len(){
+if not puts.contains(insts[i])and not duprows.contains(insts[i]){
+keep.push(insts[i])
+}
+if i==pos{
+for k in order{
+let a=arg_list(f,puts[k])
+let nv=f.values.len()
+f.values.push(sir.ValueData{ty:lt,def:sir.ValueDef.DInst(sir.Inst.IBuiltin("List.put2u",[cur,a[1],a[2],a[3]])),at:f.values[puts[k]].at})
+keep.push(nv)
+cur=nv
+}
+}
+}
+f.blocks[b].insts=keep
+while rep.len()<f.values.len(){
+rep.push(rep.len())
+}
+rep.set(last,cur)
+apply(mut f,rep)
+changed=true
+}
+changed
+}
+// 9.814: a loop of two blocks (a header that tests and a body that jumps back) whose body reads and stores cells `xs[r][c]` of one list of lists by constants and does nothing
+// else (`cell_sink` has put the stores at its end) keeps those cells in the parameters of the header: they are read before the loop from the list that enters it, the body takes
+// and gives them as numbers, and the stores are made once, on the edge that leaves the loop. The list stays a parameter of the loop and is consumed by the stores of that edge.
+// The rows were tested before the loop (`List.row_ok`, `List.row_fits`) and are the list's alone, so no other name reads or writes these cells while the loop runs; the body cannot
+// trap, so the cells in memory are not seen in a state that the loop has not reached. A header that holds anything but the test, a list that anything but the body, the header
+// and the edges into the loop uses, an edge into the loop that is not a jump, a loop with a store not at the end of its body: left as it is.
+fn cell_promote(mut f:sir.Func)->Bool{
+let nb0=f.blocks.len()
+var changed=false
+for h in 1..nb0{
+var t1=-1
+var a1:List[Int]=[]
+var t2=-1
+var a2:List[Int]=[]
+match f.blocks[h].term{
+some(TBranch(_,x,xa,y,ya))=>{
+t1=x
+a1=xa
+t2=y
+a2=ya
+}
+_=>continue
+}
+// The body: the one successor that is another block and jumps back to the header.
+var body=-1
+var exit_first=false
+for k in 0..2{
+let cand=if k==0{t1}else{t2}
+if cand==h or cand==0{
+continue
+}
+match f.blocks[cand].term{
+some(TJump(tt,_))=>{
+if tt==h and body<0{
+body=cand
+exit_first=k==1
+}
+}
+_=>{}
+}
+}
+if body<0{
+continue
+}
+let ex=if exit_first{t1}else{t2}
+let exargs=if exit_first{a1}else{a2}
+let bodyargs=if exit_first{a2}else{a1}
+if ex==body or ex==h or not bodyargs.is_empty(){
+continue
+}
+var hok=true
+for v in f.blocks[h].insts{
+match inst_of(f,v){
+some(i)=>{
+if not is_pure(f,i){
+hok=false
+}
+}
+none=>{}
+}
+}
+if not hok{
+continue
+}
+var jargs:List[Int]=[]
+match f.blocks[body].term{
+some(TJump(_,x))=>jargs=x
+_=>continue
+}
+if jargs.len()!=f.blocks[h].params.len(){
+continue
+}
+// The body.
+let insts=f.blocks[body].insts
+var puts:List[Int]=[]
+var rows:List[Int]=[]
+var elems:List[Int]=[]
+var bok=true
+for v in insts{
+match inst_of(f,v){
+some(IConst(_))=>{}
+some(IBuiltin(name,a))=>{
+if name=="List.put2u"and a.len()==4{
+puts.push(v)
+}else if name=="index_unchecked"and a.len()==2{
+if list2_ty(f.ty(a[0])){
+rows.push(v)
+}else{
+elems.push(v)
+}
+}else if not(name=="math.sqrt"or name=="F32.sqrt"or name=="math.abs"or name=="Int.to"or is_pure(f,sir.Inst.IBuiltin(name,a))){
+bok=false
+}
+}
+some(i)=>{
+if not is_pure(f,i){
+bok=false
+}
+}
+none=>{}
+}
+}
+if not bok or puts.is_empty(){
+continue
+}
+let p=find_arg0(f,puts[0])
+var pi=-1
+match f.values[p].def{
+DParam(pb,idx)=>{
+if pb==h{
+pi=idx
+}
+}
+_=>{}
+}
+if pi<0 or jargs[pi]!=puts[puts.len()-1]{
+continue
+}
+// The stores are the last instructions of the body and each takes the one before; the rows come from the list of the header.
+var good=true
+var prev=p
+var cells:List[(Int,Int)]=[]
+var stv:List[Int]=[]
+var sti:List[(Int,Int)]=[]
+for k in 0..puts.len(){
+let a=arg_list(f,puts[k])
+if a[0]!=prev{
+good=false
+break
+}
+match kint(f,a[1]){
+some(r)=>{
+match kint(f,a[2]){
+some(c)=>{
+if cells.contains((r,c)){
+good=false
+}
+cells.push((r,c))
+stv.push(a[3])
+sti.push((a[1],a[2]))
+}
+none=>good=false
+}
+}
+none=>good=false
+}
+prev=puts[k]
+}
+if not good{
+continue
+}
+var rowof:List[(Int,Int)]=[]
+for r in rows{
+let a=arg_list(f,r)
+match kint(f,a[1]){
+some(rk)=>rowof.push((r,rk))
+none=>good=false
+}
+if a[0]!=p{
+good=false
+}
+}
+var rd:List[(Int,Int,Int)]=[]
+for e in elems{
+let a=arg_list(f,e)
+var rk=-1
+for x in rowof{
+if x.0==a[0]{
+rk=x.1
+}
+}
+match kint(f,a[1]){
+some(c)=>{
+if rk<0{
+good=false
+}
+for x in rd{
+if x.0==rk and x.1==c{
+good=false
+}
+}
+rd.push((rk,c,e))
+}
+none=>good=false
+}
+if not flat_scalar(f.ty(e)){
+good=false
+}
+}
+if not good{
+continue
+}
+// No use of the list or of a row outside the body and the edges.
+let uses=use_counts(f)
+var inbody=0
+for v in insts{
+for u in sir.inst_uses(inst_of(f,v).unwrap_or(sir.Inst.IConst(sir.Const.KUnit))){
+if u==p{
+inbody+=1
+}
+}
+}
+var inhead=0
+match f.blocks[h].term{
+some(t)=>{
+for u in sir.term_uses(t){
+if u==p{
+inhead+=1
+}
+}
+}
+none=>{}
+}
+// (a use of the list further on, in the blocks that only the edge that leaves reaches, is given the list that the stores make)
+let outside=uses[p]-inbody-inhead
+for r in rows{
+var n=0
+for e in elems{
+if arg_list(f,e)[0]==r{
+n+=1
+}
+}
+if uses[r]!=n{
+good=false
+}
+}
+if not good{
+continue
+}
+// The edges into the header: jumps.
+let preds=f.preds()
+var entries:List[Int]=[]
+for q in preds[h]{
+if q==body{
+continue
+}
+match f.blocks[q].term{
+some(TJump(_,_))=>entries.push(q)
+_=>good=false
+}
+}
+if not good or entries.is_empty(){
+continue
+}
+// The cells: the ones that are read and the ones that are stored.
+var keys:List[(Int,Int)]=[]
+for x in rd{
+if not keys.contains((x.0,x.1)){
+keys.push((x.0,x.1))
+}
+}
+for c in cells{
+if not keys.contains(c){
+keys.push(c)
+}
+}
+let et=list_elem(f.ty(p))
+var cell_ty:types.Ty=types.Ty.TUnit
+match et{
+some(rt)=>{
+match list_elem(rt){
+some(t)=>cell_ty=t
+none=>good=false
+}
+}
+none=>good=false
+}
+if not good{
+continue
+}
+for k in 0..keys.len(){
+for x in rd{
+if x.0==keys[k].0 and x.1==keys[k].1 and f.ty(x.2)!=cell_ty{
+good=false
+}
+}
+for j in 0..cells.len(){
+if cells[j]==keys[k]and f.ty(stv[j])!=cell_ty{
+good=false
+}
+}
+}
+if not good{
+continue
+}
+// The parameters.
+var xs:List[Int]=[]
+for _k in keys{
+xs.push(f.add_param(h,cell_ty))
+}
+var rep=identity(f.values.len())
+for x in rd{
+for k in 0..keys.len(){
+if keys[k]==(x.0,x.1){
+rep.set(x.2,xs[k])
+}
+}
+}
+// The body: no reads of the list, no stores; the new arguments are the stored numbers and the cells that the body leaves as they were.
+var nargs=jargs
+nargs.set(pi,p)
+for k in 0..keys.len(){
+var v=xs[k]
+for j in 0..cells.len(){
+if cells[j]==keys[k]{
+v=stv[j]
+}
+}
+nargs.push(v)
+}
+var keep:List[Int]=[]
+for v in insts{
+if not puts.contains(v)and not rows.contains(v)and not elems.contains(v){
+keep.push(v)
+}
+}
+f.blocks[body].insts=keep
+f.blocks[body].term=some(sir.Term.TJump(h,nargs))
+// Before the loop: the cells of the list that enters it.
+for q in entries{
+var qargs:List[Int]=[]
+match f.blocks[q].term{
+some(TJump(_,x))=>qargs=x
+_=>{}
+}
+let lst=qargs[pi]
+var rowv:List[(Int,Int)]=[]
+for k in 0..keys.len(){
+var rv=-1
+for e in rowv{
+if e.0==keys[k].0{
+rv=e.1
+}
+}
+if rv<0{
+let ri=f.push(q,sir.Inst.IConst(sir.Const.KInt(keys[k].0)),types.Ty.TInt(types.IntTy.I64))
+rv=f.push(q,sir.Inst.IBuiltin("index_unchecked",[lst,ri]),et.unwrap_or(types.Ty.TUnit))
+rowv.push((keys[k].0,rv))
+}
+let ci=f.push(q,sir.Inst.IConst(sir.Const.KInt(keys[k].1)),types.Ty.TInt(types.IntTy.I64))
+let ev=f.push(q,sir.Inst.IBuiltin("index_unchecked",[rv,ci]),cell_ty)
+qargs.push(ev)
+}
+f.blocks[q].term=some(sir.Term.TJump(h,qargs))
+}
+// On the edge that leaves: the stores.
+let x=f.new_block()
+var cur=p
+for j in 0..cells.len(){
+var kk=0
+for k in 0..keys.len(){
+if keys[k]==cells[j]{
+kk=k
+}
+}
+let ri=f.push(x,sir.Inst.IConst(sir.Const.KInt(cells[j].0)),types.Ty.TInt(types.IntTy.I64))
+let ci=f.push(x,sir.Inst.IConst(sir.Const.KInt(cells[j].1)),types.Ty.TInt(types.IntTy.I64))
+cur=f.push(x,sir.Inst.IBuiltin("List.put2u",[cur,ri,ci,xs[kk]]),f.ty(p))
+}
+var exargs2:List[Int]=[]
+for a in exargs{
+exargs2.push(if a==p{cur}else{a})
+}
+f.blocks[x].term=some(sir.Term.TJump(ex,exargs2))
+var hes=edges(f.blocks[h].term.unwrap_or(sir.Term.TReturn(0)))
+if exit_first{
+hes.set(0,(x,[]))
+}else{
+hes.set(1,(x,[]))
+}
+f.blocks[h].term=some(with_edges(f.blocks[h].term.unwrap_or(sir.Term.TReturn(0)),hes))
+if outside>0{
+var mp=identity(f.values.len())
+mp.set(p,cur)
+for bb in 0..f.blocks.len(){
+if bb==body or bb==h or bb==x{
+continue
+}
+var entry=false
+for q in entries{
+if q==bb{
+entry=true
+}
+}
+if entry{
+continue
+}
+for v in f.blocks[bb].insts{
+match f.values[v].def{
+DInst(inst)=>f.values[v].def=sir.ValueDef.DInst(remap_inst(inst,mp))
+DParam(_,_)=>{}
+}
+}
+match f.blocks[bb].term{
+some(t)=>f.blocks[bb].term=some(remap_term(t,mp))
+none=>{}
+}
+}
+}
+while rep.len()<f.values.len(){
+rep.push(rep.len())
+}
+apply(mut f,rep)
+changed=true
+}
+changed
+}
+fn pos_of(xs:List[Int],v:Int)->Int{
+for i in 0..xs.len(){
+if xs[i]==v{
+return i
+}
+}
+-1
+}
+// The arguments of a builtin instruction (empty for another).
+fn arg_list(f:sir.Func,v:Int)->List[Int]{
+match inst_of(f,v){
+some(IBuiltin(_,a))=>a
+_=>[]
+}
+}
+fn find_arg0(f:sir.Func,v:Int)->Int{
+let a=arg_list(f,v)
+if a.is_empty(){
+-1
+}else{
+a[0]
+}
 }
 // ---------------------------------------------------------------------------------- cse
 // The code of an operator, for the key of a value.
