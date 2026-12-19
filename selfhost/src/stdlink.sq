@@ -634,6 +634,176 @@ i+=1
 }
 }
 }
+// The pattern a call `regex.compile(` takes when its argument is a plain string literal, as the bytes it makes (`at` is the place just after the `(`); none when it is anything else: a name, a
+// sum, a literal with an interpolation (`{`) or an escape this does not read, or a call with more than the literal.
+fn pattern_literal(t:Str,at:Int)->Opt[List[Int]]{
+let n=t.byte_len()
+var i=at
+while i<n and(t.byte_at(i)==32 or t.byte_at(i)==9 or t.byte_at(i)==10 or t.byte_at(i)==13){
+i+=1
+}
+if i>=n or t.byte_at(i)!=34{
+return none
+}
+i+=1
+var out:List[Int]=[]
+loop{
+if i>=n{
+return none
+}
+let b=t.byte_at(i)
+if b==34{
+break
+}
+if b==123{
+return none
+}
+if b==92{
+if i+1>=n{
+return none
+}
+let e=t.byte_at(i+1)
+if e==92 or e==34 or e==123{
+out.push(e)
+}else if e==110{
+out.push(10)
+}else if e==116{
+out.push(9)
+}else if e==114{
+out.push(13)
+}else{
+return none
+}
+i+=2
+}else{
+out.push(b)
+i+=1
+}
+}
+i+=1
+while i<n and(t.byte_at(i)==32 or t.byte_at(i)==9 or t.byte_at(i)==10 or t.byte_at(i)==13){
+i+=1
+}
+if i>=n or t.byte_at(i)!=41{
+return none
+}
+some(out)
+}
+// Whether a pattern needs the Unicode tables of `std.regex`: a property (`\p`, `\P`), or a group that sets flags (`(?i)`, `(?u:..)`, `(?-i)`; `(?:`, `(?P<name>` and `(?<name>` do not).
+fn pattern_needs_unicode(p:List[Int])->Bool{
+var i=0
+while i<p.len(){
+if p[i]==92{
+if i+1<p.len()and(p[i+1]==112 or p[i+1]==80){
+return true
+}
+i+=2
+continue
+}
+if p[i]==40 and i+1<p.len()and p[i+1]==63{
+if i+2>=p.len(){
+return true
+}
+let d=p[i+2]
+let plain=d==58 or(d==80 and i+3<p.len()and p[i+3]==60)or(d==60 and i+3<p.len()and p[i+3]!=61 and p[i+3]!=33)
+if not plain{
+return true
+}
+}
+i+=1
+}
+false
+}
+// Whether every call of `regex.compile` in `t` (the module `regex` is also written as one of `names`) takes a string literal of a pattern that needs no Unicode table.
+fn compiles_plain(t:Str,names:List[Str])->Bool{
+let n=t.byte_len()
+var from=0
+loop{
+let at=t.find_byte("compile",from)
+if at<0{
+return true
+}
+from=at+7
+if(at>0 and is_word_byte(t.byte_at(at-1)))or(from<n and is_word_byte(t.byte_at(from))){
+continue
+}
+// What is written before: `name .` (blanks allowed), the name of the module or one of the program's names for it.
+var j=at-1
+while j>=0 and(t.byte_at(j)==32 or t.byte_at(j)==9 or t.byte_at(j)==10 or t.byte_at(j)==13){
+j-=1
+}
+if j<0 or t.byte_at(j)!=46{
+continue
+}
+j-=1
+while j>=0 and(t.byte_at(j)==32 or t.byte_at(j)==9 or t.byte_at(j)==10 or t.byte_at(j)==13){
+j-=1
+}
+let hi=j+1
+while j>=0 and is_word_byte(t.byte_at(j)){
+j-=1
+}
+if not names.contains(t.byte_slice(j+1,hi)){
+continue
+}
+var m=from
+while m<n and(t.byte_at(m)==32 or t.byte_at(m)==9 or t.byte_at(m)==10 or t.byte_at(m)==13){
+m+=1
+}
+if m>=n or t.byte_at(m)!=40{
+return false
+}
+match pattern_literal(t,m+1){
+some(p)=>{
+if pattern_needs_unicode(p){
+return false
+}
+}
+none=>{
+return false
+}
+}
+}
+}
+// `all` with the constant `UNICODE` of `std.regex` set to 0 when no pattern the program (or another library module) compiles needs the Unicode tables: they are then not linked. One byte changes, so
+// every offset of the index stays right.
+fn without_unicode(all:Str,ranges:List[(Str,Int,Int)],scan:Str,user:List[ast.Item])->Str{
+var names=["regex"]
+for item in user{
+match item.kind{
+Use(u)=>{
+if u.path.len()==2 and u.path[0].name=="std"and u.path[1].name=="regex"{
+match u.alias{
+some(a)=>names.push(a.name)
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+var at=-1
+var others:List[Str]=[scan]
+for r in ranges{
+if r.0=="regex"{
+let k=all.find_byte("const UNICODE:Int=1\n",r.1)
+if k>=0 and k<r.2{
+at=k+18
+}
+}else{
+others.push(all.byte_slice(r.1,r.2))
+}
+}
+if at<0{
+return all
+}
+for t in others{
+if not compiles_plain(t,names){
+return all
+}
+}
+"{all.byte_slice(0,at)}0{all.byte_slice(at+1,all.byte_len())}"
+}
 fn shake_text(all:Str,ranges:List[(Str,Int,Int)],scan:Str,tested:Opt[Str],stddir:Str,user:List[ast.Item])->Str{
 // The nodes of every module with the offsets of `all`, the module of each, and where each module's nodes start in that list.
 var nodes:List[stdindex.Node]=[]
@@ -810,6 +980,10 @@ var all=parts.join("")
 let used=prelude_names(user,seen_scan)
 var findings:List[diag.Diag]=[]
 // What the program does not reach is blanked out before the parse (`shake`).
+// Also with `--std` (which keeps every function): the program built both ways is the same program.
+if shake and tested!=some("regex"){
+all=without_unicode(all,ranges,scan,user)
+}
 let source=if shake and stddir.is_empty(){shake_text(all,ranges,scan,tested,stddir,user)}else{all}
 for r in ranges{
 let name=r.0

@@ -102,3 +102,37 @@ fn the_sweep_agrees_with_python_and_perl_where_they_are_installed() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Finding F-006: the groups of a loop inside a loop over bodies that can be empty. Two threads that reach an op in one step with different sets of loops entered
+/// since the last character are not the same thread (one ends its loop at the next `Back`, the other goes round again), and the Pike VM, the matcher of the interpreter
+/// and the closure of the DFA used to merge them (they only knew whether a loop had been entered, not which). The expected lines are Python's `re` (and Perl's).
+const F006_SRC: &str = "use std.regex\nfn show(p: Str, t: Str) {\n    let r = regex.compile(p).unwrap()\n    for d in [false, true] {\n        let q = if d { r.with_dfa_from(0) } else { r }\n        match q.find(t) {\n            some(m) => {\n                var gs: List[Str] = []\n                for g in 1..q.groups {\n                    gs.push(\"[{m.group(g)}]\")\n                }\n                print(\"{m.start} {m.end} {gs.join(\" \")}\")\n            }\n            none => print(\"none\")\n        }\n    }\n}\nfn main() {\n    show(\"((?:a?)\\{2,})*\", \"a\")\n    show(\"((?:a?)\\{2,})*b\", \"ab\")\n    show(\"(\\\\.|(?:a\\{,2})\\{3,})*\", \"a\")\n    show(\"((?:(?:a?)\\{2,})\\{2,})*\", \"a\")\n    show(\"((?:a?)\\{2,})*?b\", \"ab\")\n    show(\"(((?:a?)\\{2,})*)+\", \"aa\")\n    show(\"((?:a|)\\{2,})*\", \"a\")\n    show(\"((?:a?)\\{2,})*\", \"aab\")\n    show(\"(a?)*\", \"a\")\n}\n";
+const F006_WANT: &str = "0 1 []\n0 1 []\n0 2 []\n0 2 []\n0 1 []\n0 1 []\n0 1 []\n0 1 []\n0 2 [a]\n0 2 [a]\n0 2 [] []\n0 2 [] []\n0 1 []\n0 1 []\n0 2 []\n0 2 []\n0 1 []\n0 1 []\n";
+
+#[test]
+fn a_loop_inside_a_loop_over_empty_bodies_keeps_the_groups_of_its_last_iteration_on_the_interpreter() {
+    let got = common::interp(F006_SRC).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
+    assert_eq!(lf(&got), F006_WANT);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn a_loop_inside_a_loop_over_empty_bodies_keeps_the_groups_of_its_last_iteration_natively() {
+    let exe = common::build_exe("regex_f006", F006_SRC, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    let out = common::run_exe(&exe, &[]);
+    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""));
+    assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), F006_WANT);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}
+
+#[test]
+fn a_loop_inside_a_loop_over_empty_bodies_keeps_the_groups_of_its_last_iteration_on_wasm() {
+    let Some(cmd) = wasm_runtime() else { return };
+    let bytes = common::build_target("regex_f006.sq", F006_SRC, "wasm", true).expect("it has a main").unwrap_or_else(|e| panic!("{e:?}"));
+    let dir = common::scratch("regex-f006-wasm");
+    let path = dir.join("regex_f006.wasm");
+    std::fs::write(&path, &bytes).unwrap();
+    let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&path).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), F006_WANT, "wasm: {}", String::from_utf8_lossy(&out.stderr));
+}
