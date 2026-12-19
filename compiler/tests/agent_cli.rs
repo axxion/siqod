@@ -278,3 +278,30 @@ fn the_agent_commands_print_the_same_bytes_in_another_directory_and_environment(
     }
     assert!(differing.is_empty(), "{}", differing.join("\n"));
 }
+
+/// A trap other than `assert` in a test (an `unwrap` of an error or of `none`, an `expect`, an index) names the place and the value it carries, as an
+/// assertion does: the tester of the first programs had a failure line with neither.
+#[test]
+fn a_trap_in_a_test_names_its_place() {
+    let src = "fn parse(s: Str) -> Res[Int, Str] {\n    if s == \"x\" { return err(\"bad input\") }\n    ok(1)\n}\n\
+               fn first(v: List[Int]) -> Opt[Int] {\n    if v.len() == 0 { return none }\n    some(v[0])\n}\n\
+               fn deep() -> Int {\n    parse(\"x\").unwrap()\n}\n\
+               test \"unwrap err\" {\n    let a = parse(\"x\").unwrap()\n    assert a == 1\n}\n\
+               test \"unwrap none\" {\n    let b = first([]).unwrap()\n    assert b == 1\n}\n\
+               test \"expect\" {\n    let b = parse(\"x\").expect(\"parse failed\")\n    assert b == 1\n}\n\
+               test \"in a helper\" {\n    assert deep() == 1\n}\n\
+               test \"index\" {\n    let v: List[Int] = []\n    assert v[3] == 1\n}\n";
+    let dir = common::program("t.sq", src);
+    let o = common::siq_in(&dir, &["test", "t.sq"]);
+    assert_eq!(o.status, 1);
+    for (name, msg, at) in [
+        ("unwrap err", "called `unwrap` on an error: bad input", "t.sq:13:"),
+        ("unwrap none", "called `unwrap` on `none`", "t.sq:17:"),
+        ("expect", "parse failed", "t.sq:21:"),
+        ("in a helper", "called `unwrap` on an error: bad input", "t.sq:10:"),
+        ("index", "index 3 out of bounds for length 0", "t.sq:29:"),
+    ] {
+        let head = format!("FAIL  t.sq \"{name}\": {msg}\n  at {at}");
+        assert!(o.stdout.contains(&head), "{name}: {}", o.stdout);
+    }
+}
