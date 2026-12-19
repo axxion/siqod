@@ -270,6 +270,10 @@ fn no_source_of_the_repository_holds_a_hidden_character() {
                 if p.to_string_lossy().replace('\\', "/").contains("tests/diag/") && (name.starts_with("e0008_") || name.starts_with("e0001_") || name.starts_with("byte_order_mark")) {
                     continue;
                 }
+                // the inputs of the fuzz campaign are kept byte for byte (a character inside a text is the input, see `lexeof.rs`)
+                if p.to_string_lossy().replace('\\', "/").contains("tests/lexeof/campaign/") {
+                    continue;
+                }
                 if let Ok(t) = std::fs::read_to_string(&p) {
                     if let Some(c) = t.chars().find(|c| hidden(*c)) {
                         out.push(format!("{}: U+{:04X}", p.display(), c as u32));
