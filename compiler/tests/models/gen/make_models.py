@@ -15,6 +15,9 @@ import os
 import struct
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
+import gen_kquant  # the independent K-quant reference (9.783)
+
 MASK = (1 << 64) - 1
 
 
@@ -417,7 +420,14 @@ def gguf_tensor(rng, ty, dims):
         return b''.join(struct.pack(fmt, x) for x in xs), [f32bits(float(x)) for x in xs]
     # layout only: random bytes of the right size
     nb = count // block * nbytes
-    return bytes(rng.below(256) for _ in range(nb)), None
+    data = bytes(rng.below(256) for _ in range(nb))
+    if ty in gen_kquant.DEQ:
+        # the K-quants: the independent reference of tools/gen_kquant.py (a translation of ggml's `dequantize_row_*`)
+        vals = []
+        for i in range(count // block):
+            vals += [gen_kquant.bits32(v) for v in gen_kquant.DEQ[ty](data[i * nbytes:(i + 1) * nbytes])]
+        return data, vals
+    return data, None
 
 
 def render_kv(t, v):

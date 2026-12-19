@@ -1,0 +1,159 @@
+// The pure part of the K-quant acceptance (9.783): the random and edge blocks of each type, their digests, the shared helpers (no file: a wasm program has none). `kquant_cases.sq` adds the hand-built blocks; `kquant_wasm.sq` is the program for wasm.
+use std.gguf
+fn lcg(mut s:Int)->Int{
+s=s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(s>>32)&0xFFFFFFFF
+}
+fn edges16()->List[Int]{
+[0x0000,0x0001,0x03FF,0x0400,0x7BFF,0x8000,0xBC00,0xFBFF,0x7C00,0xFC00,0x7E00,0xFE01]
+}
+fn edges32()->List[Int]{
+[0x00000000,0x00000001,0x007FFFFF,0x00800000,0x7F7FFFFF,0x80000000,0xBF800000,0x7F800000,0xFF800000,0x7FC00000,0xFFC00001,0x3F800000]
+}
+pub fn hex16(b:Int)->Str{
+((b>>32)&4294967295).hex().zfill(8)+(b&4294967295).hex().zfill(8)
+}
+pub fn hex8(b:Int)->Str{
+(b&4294967295).hex().zfill(8)
+}
+// (name, ggml code, bytes of a block, offsets of the scale fields, whether they are `F32`).
+pub fn names()->List[Str]{
+["Q2_K","Q3_K","Q4_K","Q5_K","Q6_K","Q8_K"]
+}
+fn code(i:Int)->Int{
+10+i
+}
+fn size(i:Int)->Int{
+[84,110,144,176,210,292][i]
+}
+fn fields(i:Int)->List[Int]{
+[[80,82],[108],[0,2],[0,2],[208],[0]][i]
+}
+fn pick(r:Int,wide:Bool)->Int{
+if r&15==0{
+let e=if wide{edges32()}else{edges16()}
+return e[(r>>4)%e.len()]
+}
+if wide{
+(((r>>8)&1)<<31)|((100+((r>>4)%50))<<23)|((r>>9)&0x7FFFFF)
+}else{
+(((r>>8)&1)<<15)|((5+((r>>4)%20))<<10)|((r>>9)&1023)
+}
+}
+fn put(mut bs:List[Int],off:Int,wide:Bool,c:Int){
+let n=if wide{4}else{2}
+for k in 0..n{
+bs[off+k]=(c>>(8*k))&255
+}
+}
+fn block_bytes(i:Int,mut g:Int)->List[Int]{
+var bs:List[Int]=[]
+for _k in 0..size(i){
+bs.push(lcg(mut g)&255)
+}
+for off in fields(i){
+let r=lcg(mut g)
+put(mut bs,off,i==5,pick(r,i==5))
+}
+bs
+}
+// The F32 bits of a block, a NaN as 0x7FC00000.
+pub fn words(i:Int,bs:List[Int])->List[Int]{
+let xs=gguf.dequantize(code(i),Bytes.of(bs),256).unwrap()
+var w:List[Int]=[]
+for k in 0..256{
+let b=xs[k].bits()&0xFFFFFFFF
+if (b&0x7F800000)==0x7F800000 and (b&0x7FFFFF)!=0{
+w.push(0x7FC00000)
+}else{
+w.push(b)
+}
+}
+w
+}
+pub fn fnv_step(h:Int,ws:List[Int])->Int{
+var x=h
+for w in ws{
+for k in 0..4{
+x=x^((w>>(8*k))&255)
+x=x.wrap_mul(1099511628211)
+}
+}
+x
+}
+struct Acc{
+h:Int
+nan:Int
+inf:Int
+first:List[Int]
+blocks:Int
+}
+fn acc_new()->Acc{
+Acc{h:0xCBF29CE484222325,nan:0,inf:0,first:[],blocks:0}
+}
+fn acc_add(mut a:Acc,ws:List[Int]){
+if a.first.len()==0{
+a.first=ws.take(4)
+}
+a.h=fnv_step(a.h,ws)
+for w in ws{
+if (w&0x7F800000)==0x7F800000{
+if (w&0x7FFFFF)!=0{
+a.nan+=1
+}else{
+a.inf+=1
+}
+}
+}
+a.blocks+=1
+}
+fn acc_line(label:Str,i:Int,a:Acc)->Str{
+"{label} {names()[i]} blocks={a.blocks} fnv={hex16(a.h)} nan={a.nan} inf={a.inf} first={a.first.map(|w|hex8(w)).join(" ")}"
+}
+pub fn random_line(i:Int,count:Int)->Str{
+var g=0x4B000000+code(i)
+var a=acc_new()
+for _b in 0..count{
+acc_add(mut a,words(i,block_bytes(i,mut g)))
+}
+acc_line("random",i,a)
+}
+pub fn edge_line(i:Int)->Str{
+var g=0x4E000000+code(i)
+var a=acc_new()
+let wide=i==5
+let pool=if wide{edges32()}else{edges16()}
+let n=pool.len()
+let fs=fields(i)
+for k in 0..n*n{
+var bs:List[Int]=[]
+for _j in 0..size(i){
+bs.push(lcg(mut g)&255)
+}
+for f in 0..fs.len(){
+put(mut bs,fs[f],wide,pool[if f==0{k/n}else{k%n}])
+}
+acc_add(mut a,words(i,bs))
+}
+acc_line("edges",i,a)
+}
+pub fn hex_bytes(s:Str)->List[Int]{
+var out:List[Int]=[]
+for i in 0..s.byte_len()/2{
+let hi=s.byte_at(2*i)
+let lo=s.byte_at(2*i+1)
+out.push((if hi>=97{hi-87}else{hi-48})*16+(if lo>=97{lo-87}else{lo-48}))
+}
+out
+}
+// The random and edge lines: 6 types of `count` random blocks, then every pair of edge scales.
+pub fn core_lines(count:Int)->List[Str]{
+var lines:List[Str]=[]
+for i in 0..6{
+lines.push(random_line(i,count))
+}
+for i in 0..6{
+lines.push(edge_line(i))
+}
+lines
+}

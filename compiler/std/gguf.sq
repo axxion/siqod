@@ -2,7 +2,7 @@
 // the magic `GGUF`, a version (2 or 3), the number of tensors and of metadata pairs, the pairs (a key and a typed value: numbers, text, arrays), the tensors' infos (name,
 // dimensions, ggml type, offset) and, from the next multiple of `general.alignment` (32 by default), the tensors' bytes. `parse` is pure Siqod over `Bytes` (the header);
 // `open` maps a file and gives a `Gguf` whose tensors are read from the map: raw (`Region`) or as numbers (`values`: F32, F16, BF16, F64, I8..I64, Q8_0, Q4_0, Q4_1, Q5_0
-// and Q5_1 are dequantised exactly as ggml's `dequantize_row_*`, in `F32`; the other quantisations are known by layout only).
+// and Q5_1 and the K-quants Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and Q8_K are dequantised exactly as ggml's `dequantize_row_*`, in `F32`; the IQ, TQ and MXFP4 types are known by layout only).
 use std.fp
 use std.mmap
 /// The header may be at most this long: 256 MiB (a vocabulary of 150,000 pieces is 3 MiB).
@@ -96,9 +96,9 @@ return some(gguf.TypeInfo{code:t.0,name:t.1,block:t.2,bytes:t.3})
 }
 none
 }
-/// Whether `values` can dequantise the type: F32, F16, BF16, F64, I8, I16, I32, I64, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1.
+/// Whether `values` can dequantise the type: F32, F16, BF16, F64, I8, I16, I32, I64, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K.
 pub fn can_dequantize(code:Int)->Bool{
-[0,1,2,3,6,7,8,24,25,26,27,28,30].contains(code)
+[0,1,2,3,6,7,8,10,11,12,13,14,15,24,25,26,27,28,30].contains(code)
 }
 /// Why a file was refused.
 @derive(Eq,Show)
@@ -603,6 +603,13 @@ self.file.close()
 /// `Q4_1`: 20 bytes (`d`, `m` as `F16`, 16 bytes `qs`): `(qs[j] & 15) * d + m` and `(qs[j] >> 4) * d + m` (the product rounded, then the sum); `Q5_0`: 22 bytes (`d`, the 4 bytes `qh`
 /// as a little-endian word, 16 bytes `qs`): the fifth bit of element `j` is bit `j` of `qh` and of element `j + 16` bit `j + 16`: `(((qs[j] & 15) | bit5 << 4) - 16) * d`;
 /// `Q5_1`: 24 bytes (`d`, `m`, `qh`, `qs`): `((qs[j] & 15) | bit5 << 4) * d + m`.
+/// The K-quants are 256 elements a block (ggml's `QK_K`), `d` and `dmin` exact `F16` (Q8_K: `d` an `F32`), one `F32` operation at a time in the order of the C source, no fused multiply-add:
+/// `Q2_K` (84 bytes: `scales[16]` with the scale in the low nibble and the minimum in the high one, `qs[64]` four 2-bit planes, `d` at 80, `dmin` at 82): `(d * (sc & 15)) * q - (dmin * (sc >> 4))`
+/// for group `g` of 16; `Q3_K` (110: `hmask[32]`, `qs[64]`, `scales[12]` of 6 bits for 16 groups, `d` at 108): `(d * (scale - 32)) * (low2 - (hmask bit ? 0 : 4))`, the mask bit `4n + j` for the
+/// 128-element half `n` and plane `j`; `Q4_K` (144: `d`, `dmin`, `scales[12]`, `qs[128]`) and `Q5_K` (176: with `qh[32]` at 16 and `qs` at 48, the fifth bit of the element of sub-block `s` is bit `s` of
+/// `qh[l]`): 8 sub-blocks of 32 with the 6-bit scale and minimum of `get_scale_min_k4`: `(d * sc) * q - (dmin * m)` (low nibbles of 32 bytes, then high nibbles); `Q6_K` (210: `ql[128]`, `qh[64]`,
+/// `scales[16]` as `i8`, `d` at 208): `((d * sc) * q)` with `q` of 6 bits minus 32, `d * sc` rounded first; `Q8_K` (292: `d` `F32`, `qs[256]` `i8`, `bsums[16]` unused): `d * q`. A NaN or infinite scale
+/// gives what `float` arithmetic gives (the sign and payload of a NaN are the machine's). The ggml type codes 10 to 15 of these are those of `type_info` and have not been checked against `ggml.h`.
 pub fn dequantize(ggml:Int,data:Bytes,n:Int)->Res[Buf[F32],gguf.Err]{
 let ti=match gguf.type_info(ggml){
 some(t)=>t
@@ -640,6 +647,124 @@ gguf.w32(d,i)|(gguf.w32(d,i.wrap_add(4))<<32)
 fn half(d:Bytes,i:Int)->F32!noalloc!nopanic{
 fp.Fp16.decode(gguf.w16(d,i))
 }
+// A signed byte of `data`, 0 outside it.
+fn s8(d:Bytes,i:Int)->Int!noalloc!nopanic{
+let v=gguf.b8(d,i)
+if v>=128{v-256}else{v}
+}
+// The scale and the minimum (6 bits each) of sub-block `j` (0..8) of a Q4_K or Q5_K block whose 12 bytes of scales start at `s`: ggml's `get_scale_min_k4`. Returns `sc | m << 8`.
+fn scale_min_k4(d:Bytes,s:Int,j:Int)->Int!noalloc!nopanic{
+if j<4{
+(gguf.b8(d,s.wrap_add(j))&63)|((gguf.b8(d,s.wrap_add(j+4))&63)<<8)
+}else{
+let a=gguf.b8(d,s.wrap_add(j+4))
+((a&15)|((gguf.b8(d,s.wrap_add(j-4))>>6)<<4))|(((a>>4)|((gguf.b8(d,s.wrap_add(j))>>6)<<4))<<8)
+}
+}
+// One K-quant block (256 elements) as ggml's `dequantize_row_*` (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K), every operation one `F32` operation in the order of the C source.
+fn dequant_kblock(ggml:Int,data:Bytes,at:Int,out:mut Buf[F32],o:Int,n:Int)!nopanic{
+if ggml==10{
+let d=gguf.half(data,at.wrap_add(80))
+let mn=gguf.half(data,at.wrap_add(82))
+for g in 0..16{
+let sc=gguf.b8(data,at.wrap_add(g))
+let dl=d*(sc&15).to[F32]()
+let ml=mn*(sc>>4).to[F32]()
+let nn=g>>3
+let j=(g>>1)&3
+let sub=g&1
+for l in 0..16{
+let e=nn*128+j*32+sub*16+l
+if o.wrap_add(e)<n{
+let q=(gguf.b8(data,at.wrap_add(16+nn*32+sub*16+l))>>(2*j))&3
+out.put(o.wrap_add(e),dl*q.to[F32]()-ml)
+}
+}
+}
+}else if ggml==11{
+let d=gguf.half(data,at.wrap_add(108))
+for g in 0..16{
+let lo=if g<8{gguf.b8(data,at.wrap_add(96+g))&15}else{gguf.b8(data,at.wrap_add(96+g-8))>>4}
+let hi=(gguf.b8(data,at.wrap_add(96+8+(g&3)))>>(2*(g>>2)))&3
+let dl=d*((lo|(hi<<4))-32).to[F32]()
+let nn=g>>3
+let j=(g>>1)&3
+let sub=g&1
+for l in 0..16{
+let e=nn*128+j*32+sub*16+l
+if o.wrap_add(e)<n{
+let low=(gguf.b8(data,at.wrap_add(32+nn*32+sub*16+l))>>(2*j))&3
+let hb=(gguf.b8(data,at.wrap_add(sub*16+l))>>(4*nn+j))&1
+let v=low-(if hb==1{0}else{4})
+out.put(o.wrap_add(e),dl*v.to[F32]())
+}
+}
+}
+}else if ggml==12 or ggml==13{
+let d=gguf.half(data,at)
+let mn=gguf.half(data,at.wrap_add(2))
+let qs=if ggml==12{16}else{48}
+for j in 0..4{
+let a=gguf.scale_min_k4(data,at.wrap_add(4),2*j)
+let b=gguf.scale_min_k4(data,at.wrap_add(4),2*j+1)
+let d1=d*(a&255).to[F32]()
+let m1=mn*(a>>8).to[F32]()
+let d2=d*(b&255).to[F32]()
+let m2=mn*(b>>8).to[F32]()
+for l in 0..32{
+let q=gguf.b8(data,at.wrap_add(qs+j*32+l))
+var lo=q&15
+var hi=q>>4
+if ggml==13{
+let h=gguf.b8(data,at.wrap_add(16+l))
+lo=lo+(if (h>>(2*j))&1==1{16}else{0})
+hi=hi+(if (h>>(2*j+1))&1==1{16}else{0})
+}
+if o.wrap_add(j*64+l)<n{
+out.put(o.wrap_add(j*64+l),d1*lo.to[F32]()-m1)
+}
+if o.wrap_add(j*64+32+l)<n{
+out.put(o.wrap_add(j*64+32+l),d2*hi.to[F32]()-m2)
+}
+}
+}
+}else if ggml==14{
+let d=gguf.half(data,at.wrap_add(208))
+for nn in 0..2{
+for l in 0..32{
+let is=l>>4
+let l0=gguf.b8(data,at.wrap_add(nn*64+l))
+let l1=gguf.b8(data,at.wrap_add(nn*64+l+32))
+let h=gguf.b8(data,at.wrap_add(128+nn*32+l))
+let q1=((l0&15)|(((h>>0)&3)<<4))-32
+let q2=((l1&15)|(((h>>2)&3)<<4))-32
+let q3=((l0>>4)|(((h>>4)&3)<<4))-32
+let q4=((l1>>4)|(((h>>6)&3)<<4))-32
+let sb=at.wrap_add(192+nn*8+is)
+let y=nn*128+l
+if o.wrap_add(y)<n{
+out.put(o.wrap_add(y),d*gguf.s8(data,sb).to[F32]()*q1.to[F32]())
+}
+if o.wrap_add(y+32)<n{
+out.put(o.wrap_add(y+32),d*gguf.s8(data,sb.wrap_add(2)).to[F32]()*q2.to[F32]())
+}
+if o.wrap_add(y+64)<n{
+out.put(o.wrap_add(y+64),d*gguf.s8(data,sb.wrap_add(4)).to[F32]()*q3.to[F32]())
+}
+if o.wrap_add(y+96)<n{
+out.put(o.wrap_add(y+96),d*gguf.s8(data,sb.wrap_add(6)).to[F32]()*q4.to[F32]())
+}
+}
+}
+}else if ggml==15{
+let d=F32.from_bits(gguf.w32(data,at))
+for e in 0..256{
+if o.wrap_add(e)<n{
+out.put(o.wrap_add(e),d*gguf.s8(data,at.wrap_add(4+e)).to[F32]())
+}
+}
+}
+}
 /// One block of the type `ggml` at byte `at` of `data` into `out` from element `o`, never past element `n` and never outside `data` (a byte that is not there reads 0; `out.put`
 /// ignores an index outside the buffer): no allocation of its own and no panic, whatever the arguments are. `dequantize` checks that the blocks are inside `data` first.
 pub fn dequant_block(ggml:Int,data:Bytes,at:Int,out:mut Buf[F32],o:Int,n:Int)!nopanic{
@@ -662,6 +787,8 @@ let v=gguf.w32(data,at)
 out.put(o,(if v>=2147483648{v-4294967296}else{v}).to[F32]())
 }else if ggml==27{
 out.put(o,gguf.w64(data,at).to[F32]())
+}else if ggml>=10 and ggml<=15{
+gguf.dequant_kblock(ggml,data,at,mut out,o,n)
 }else if ggml==8{
 let d=gguf.half(data,at)
 for j in 0..32{
