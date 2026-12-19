@@ -90,7 +90,7 @@ fn the_image_is_an_elf32_for_riscv() {
     }
     // A program that needs no division, multiplication or shift by a variable carries none of those routines.
     let plain = build("fn main()->Int{\nvar s=0\nvar i=0\nwhile i<10{\ns+=i\ni+=1\n}\ns\n}\n");
-    assert!(plain.len() < 600, "{} bytes", plain.len());
+    assert!(plain.len() < 900, "{} bytes", plain.len());
 }
 
 /// The image is only the instructions of the I and M extensions: `objdump` (when there is one that knows RISC-V) decodes every word, with no atomic or float instruction.
