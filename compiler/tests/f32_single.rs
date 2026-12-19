@@ -98,3 +98,18 @@ fn the_root_of_a_single_is_the_single_instruction() {
         assert!(!words(&img).any(|w| w & 0xFFF0007F == 0x5A000053), "RISC-V: a double root in the program of a single");
     }
 }
+
+/// 9.13: the negation of an `F32` is one `xorps`-class instruction on the single (a sign mask of 32 bits), not a widening, a 64-bit mask and a second narrowing.
+/// The program reads and negates the elements of a list; the same program on `Float` has the 64-bit mask (`movabs rax, 0x8000000000000000`), the `F32` one has none.
+#[test]
+fn the_negation_of_a_single_is_done_on_the_single() {
+    const NEG: &str = "fn f(a: List[F32], b: List[F32]) -> F32 {\n    var s: F32 = 0.0\n    for i in 0..a.len() {\n        s = s - (-a[i]) * b[i]\n    }\n    s\n}\nfn main() {\n    let a: List[F32] = [1.5, 2.5]\n    print(\"{f(a, a)}\")\n}\n";
+    let double_src = NEG.replace("F32", "Float");
+    let mask64 = [0x48u8, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0x80];
+    let count = |img: &[u8]| img.windows(10).filter(|w| **w == mask64).count();
+    if let (Some(Ok(single)), Some(Ok(double))) = (common::build_target("f32_neg", NEG, "linux", false), common::build_target("f64_neg", &double_src, "linux", false)) {
+        assert!(count(&double) > count(&single), "x86-64: the negation of an F32 still uses the 64-bit mask ({} against {})", count(&single), count(&double));
+    }
+    let want = common::interp_named("f32_neg.sq", NEG, &[], &[]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(want.trim(), "8.5");
+}
