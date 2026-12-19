@@ -1,0 +1,579 @@
+// Pure power-off / reset logic (no hardware access): the S5 sleep-type extraction from the DSDT bytes, the PM1 control
+// register value composer, the FADT reset register validity rule and the reboot method order.
+// Source of every rule below: ACPI Specification 6.5 (local copy, read with pdftotext):
+//   - 4.8.3.2.1 Table 4.13: PM1 control register: SCI_EN bit 0, SLP_TYPx bits 12:10 (3 bits), SLP_EN bit 13 (write only);
+//     OSPM writes SLP_TYPa to the A block and SLP_TYPb to the B block, all other bits keep the value they had (4.8.3.2.1 text, 4.8.3 "All other bit locations").
+//   - 4.8.3.6 Reset Register + 5.2.9 Table 5.9 offsets 116/128 + Table 5.10 flag bit 10 RESET_REG_SUP: the register is 8 bits wide
+//     (Register_Bit_Width 8, Register_Bit_Offset 0) in system I/O, system memory or PCI config space of bus 0.
+//   - 5.2.3.2 GAS and Table 5.2: PCI config address = device in bits 47:32, function in 31:16, offset in 15:0, upper word zero.
+//   - 7.4.2.6 and 16.1.7: S5 is entered by writing the \_S5 SLP_TYPa/b with SLP_EN to PM1a/PM1b_CNT.
+//   - 20.2.2 / 20.2.4 / 20.2.5.1: AML encodings used by the \_S5 scanner (NameOp 0x08, RootChar 0x5C, PackageOp 0x12, PkgLength,
+//     NumElements, ZeroOp 0x00, OneOp 0x01, BytePrefix 0x0A).
+// There is no AML interpreter in SiqodOS. The scanner only recognises the one fixed shape `Name(_S5_, Package(){a,b,...})` with small constants.
+pub const FLAG_RESET_REG_SUP:U32=0x400
+pub const FLAG_HW_REDUCED_ACPI:U32=0x100000
+pub const ASID_MEM:U8=0
+pub const ASID_IO:U8=1
+pub const ASID_PCI:U8=2
+pub const SLP_TYP_MASK:U16=0x1C00
+pub const SLP_EN:U16=0x2000
+@derive(Eq,Show)
+pub struct S5Types{
+pub typa:U8
+pub typb:U8
+}
+@derive(Eq,Show)
+pub struct S5Acc{
+pub hits:Int
+pub bad:Int
+pub typa:U8
+pub typb:U8
+pub conflict:Bool
+}
+pub fn s5_acc_new()->S5Acc{
+S5Acc{hits:0,bad:0,typa:0,typb:0,conflict:false}
+}
+/// True when the six bytes `p2 p1 c0 c1 c2 c3` are a NameOp (`08`) or NameOp + RootChar (`08 5C`) directly before the 4-byte name `_S5_`.
+pub fn s5_name_match(p2:U8,p1:U8,c0:U8,c1:U8,c2:U8,c3:U8)->Bool{
+if c0!=0x5F or c1!=0x53 or c2!=0x35 or c3!=0x5F{
+return false
+}
+p1==0x08 or(p1==0x5C and p2==0x08)
+}
+fn rd(bs:List[U8],i:Int,lim:Int)->Res[Int,Str]{
+if i<0 or i>=lim or i>=bs.len(){
+return err("S5_TRUNCATED")
+}
+ok(bs[i].to[Int]())
+}
+/// One `\_S5` package element: ZeroOp, OneOp or `BytePrefix nn` with nn <= 7 (a sleep type is a 3-bit field). Anything else is refused.
+fn s5_elem(bs:List[U8],pos:Int,lim:Int,end:Int)->Res[(Int,Int),Str]{
+if pos>=end{
+return err("S5_ELEM_OVERRUN")
+}
+let op=rd(bs,pos,lim)?
+if op==0{
+return ok((0,pos+1))
+}
+if op==1{
+return ok((1,pos+1))
+}
+if op==0x0A{
+if pos+1>=end{
+return err("S5_ELEM_OVERRUN")
+}
+let v=rd(bs,pos+1,lim)?
+if v>7{
+return err("S5_VALUE_RANGE")
+}
+return ok((v,pos+2))
+}
+err("S5_ELEM_KIND")
+}
+/// Decode the body that follows the name `_S5_` at index `at`: `PackageOp PkgLength NumElements elem elem ...`.
+/// `avail` is the number of table bytes from `at` to the end of the DSDT; `bs` may be a smaller window of those bytes (the kernel passes
+/// a 32-byte window): reads past `min(bs.len(), at+avail)` are refused, and the package must end inside the table.
+/// Needs NumElements >= 2 and returns the first two elements. Never indexes outside `bs`, never overflows.
+pub fn s5_parse_body(bs:List[U8],at:Int,avail:Int)->Res[S5Types,Str]{
+if at<0 or avail<0 or at>0x3FFFFFFF or avail>0x3FFFFFFF{
+return err("S5_RANGE")
+}
+let tbl_end=at+avail
+var lim=tbl_end
+if bs.len()<lim{
+lim=bs.len()
+}
+if rd(bs,at,lim)?!=0x12{
+return err("S5_NOT_PACKAGE")
+}
+let lead=rd(bs,at+1,lim)?
+let nfollow=(lead>>6)&3
+var plen=lead&0x3F
+if nfollow!=0{
+if(lead&0x30)!=0{
+return err("S5_PKGLEN_RESERVED")
+}
+plen=lead&0x0F
+var k=0
+while k<nfollow{
+let b=rd(bs,at+2+k,lim)?
+plen=plen|(b<<(4+8*k))
+k+=1
+}
+}
+let hdr=1+nfollow
+let pk_start=at+1
+let pk_end=pk_start+plen
+if plen<hdr+3{
+return err("S5_PKG_SHORT")
+}
+if pk_end>tbl_end{
+return err("S5_PKG_OVERRUN")
+}
+let n=rd(bs,pk_start+hdr,lim)?
+if n<2{
+return err("S5_FEW_ELEMENTS")
+}
+let a=s5_elem(bs,pk_start+hdr+1,lim,pk_end)?
+let b=s5_elem(bs,a.1,lim,pk_end)?
+ok(S5Types{typa:a.0.to[U8](),typb:b.0.to[U8]()})
+}
+/// Fold one candidate result into the accumulator. Rule: every `_S5_` preceded by NameOp counts; the answer is accepted only if
+/// all candidates decode and agree (identical duplicates are fine); one malformed or differing candidate makes the scan ambiguous.
+pub fn s5_acc_add(mut acc:S5Acc,r:Res[S5Types,Str]){
+match r{
+ok(t)=>{
+if acc.hits==0{
+acc.typa=t.typa
+acc.typb=t.typb
+}else if acc.typa!=t.typa or acc.typb!=t.typb{
+acc.conflict=true
+}
+acc.hits+=1
+}
+err(_)=>{
+acc.bad+=1
+}
+}
+}
+/// Final decision of a scan: `S5_NOT_FOUND` (no `Name(_S5_` at all), `S5_MALFORMED` (found, none decodes), `S5_AMBIGUOUS` (see `s5_acc_add`).
+pub fn s5_acc_result(acc:S5Acc)->Res[S5Types,Str]{
+if acc.hits==0{
+if acc.bad>0{
+return err("S5_MALFORMED")
+}
+return err("S5_NOT_FOUND")
+}
+if acc.conflict or acc.bad>0{
+return err("S5_AMBIGUOUS")
+}
+ok(S5Types{typa:acc.typa,typb:acc.typb})
+}
+/// Scan a whole DSDT byte string (host tests and fuzzing; the kernel scans in place and calls the same three functions per candidate).
+pub fn find_s5(bs:List[U8])->Res[S5Types,Str]{
+var acc=s5_acc_new()
+let n=bs.len()
+var i=0
+while i+4<=n{
+let p1:U8=if i>=1{bs[i-1]}else{0xFF}
+let p2:U8=if i>=2{bs[i-2]}else{0xFF}
+if s5_name_match(p2,p1,bs[i],bs[i+1],bs[i+2],bs[i+3]){
+s5_acc_add(mut acc,s5_parse_body(bs,i+4,n-(i+4)))
+}
+i+=1
+}
+s5_acc_result(acc)
+}
+/// PM1 control register value for a sleep request: bits 12:10 = `slp_typ`, bit 13 = SLP_EN if `enable`; every other bit keeps `cur`.
+pub fn pm1_compose(cur:U16,slp_typ:U8,enable:Bool)->U16{
+var v:U16=cur&0xC3FF
+v=v|((slp_typ.to[U16]()&7)<<10)
+if enable{
+v=v|SLP_EN
+}
+v
+}
+@derive(Eq,Show)
+pub struct Pm1Reg{
+pub present:Bool
+pub asid:U8
+pub addr:U64
+}
+/// A GAS address the kernel can touch: a 16-bit I/O port or a non-zero memory address.
+pub fn gas_addr_ok(asid:U8,addr:U64)->Bool{
+if asid==ASID_IO{
+return addr!=0 and addr<=0xFFFF
+}
+asid==ASID_MEM and addr!=0
+}
+/// Pick the PM1 control block: the extended GAS when it holds a usable address (spec: then the 32-bit field must be ignored), else the legacy block port.
+pub fn pick_pm1_ctl(x_asid:U8,x_addr:U64,legacy:U32)->Pm1Reg{
+if gas_addr_ok(x_asid,x_addr){
+return Pm1Reg{present:true,asid:x_asid,addr:x_addr}
+}
+if legacy!=0 and legacy<=0xFFFF{
+return Pm1Reg{present:true,asid:ASID_IO,addr:legacy.to[U64]()}
+}
+Pm1Reg{present:false,asid:0,addr:0}
+}
+/// PCI configuration space GAS address (bus 0, segment 0): `(device, function, offset)` or none if the reserved word is set or a field is out of range.
+pub fn pci_cfg_decode(addr:U64)->Opt[(U8,U8,U8)]{
+if(addr>>48)!=0{
+return none
+}
+let dev=(addr>>32)&0xFFFF
+let func=(addr>>16)&0xFFFF
+let off=addr&0xFFFF
+if dev>=32 or func>=8 or off>=256{
+return none
+}
+some((dev.to[U8](),func.to[U8](),off.to[U8]()))
+}
+/// FADT RESET_REG rule: RESET_REG_SUP (flags bit 10) set, 8-bit wide at bit offset 0, in I/O, memory or PCI config space of bus 0, with a usable address.
+pub fn reset_reg_usable(flags:U32,asid:U8,width:U8,bit_off:U8,addr:U64)->Bool{
+if(flags&FLAG_RESET_REG_SUP)==0 or width!=8 or bit_off!=0{
+return false
+}
+if asid==ASID_PCI{
+return pci_cfg_decode(addr).is_some()
+}
+gas_addr_ok(asid,addr)
+}
+/// Why the reset register is (not) used, for the boot log.
+pub fn reset_reg_reason(flags:U32,asid:U8,width:U8,bit_off:U8,addr:U64)->Str{
+if(flags&FLAG_RESET_REG_SUP)==0{
+return "no_sup_flag"
+}
+if reset_reg_usable(flags,asid,width,bit_off,addr){
+return "ok"
+}
+"bad_gas"
+}
+@derive(Eq,Show)
+pub enum RebootMethod{
+AcpiResetReg
+I8042
+Cf9
+TripleFault
+}
+pub fn reboot_method_name(m:RebootMethod)->Str{
+match m{
+AcpiResetReg=>"acpi_reset_reg"
+I8042=>"i8042"
+Cf9=>"cf9"
+TripleFault=>"triple_fault"
+}
+}
+/// Documented order of the reboot methods: (1) FADT RESET_REG if usable, (2) keyboard controller pulse (0xFE to port 0x64) only if an i8042 exists,
+/// (3) port 0xCF9 reset control, (4) triple fault as the last resort (never skipped, so the list is never empty).
+pub fn reboot_order(reset_usable:Bool,i8042_present:Bool)->List[RebootMethod]{
+var out:List[RebootMethod]=[]
+if reset_usable{
+out.push(RebootMethod.AcpiResetReg)
+}
+if i8042_present{
+out.push(RebootMethod.I8042)
+}
+out.push(RebootMethod.Cf9)
+out.push(RebootMethod.TripleFault)
+out
+}
+// ---- tests ----
+fn aml_s5(elems:List[U8],root:Bool)->List[U8]{
+var b:List[U8]=[]
+b.push(0x08)
+if root{
+b.push(0x5C)
+}
+b.push(0x5F)
+b.push(0x53)
+b.push(0x35)
+b.push(0x5F)
+b.push(0x12)
+// PkgLength (1 byte form) + NumElements + elements
+let count=elems.len()
+b.push((1+1+count).to[U8]())
+b.push(4)
+for e in elems{
+b.push(e)
+}
+b
+}
+test"s5: qemu style zero elements, real pc style byte constants, root char variant"{
+// QEMU: Name(_S5, Package(4){0,0,0,0}): 08 5F 53 35 5F 12 06 04 00 00 00 00
+let q=find_s5([0x10,0x20,0x08,0x5F,0x53,0x35,0x5F,0x12,0x06,0x04,0x00,0x00,0x00,0x00,0x99]).unwrap()
+assert q.typa==0 and q.typb==0
+// Firmware style: Name(_S5, Package(){0x05,0x05,0,0})
+let r=find_s5([0x08,0x5F,0x53,0x35,0x5F,0x12,0x08,0x04,0x0A,0x05,0x0A,0x05,0x00,0x00]).unwrap()
+assert r.typa==5 and r.typb==5
+// Different values for a and b, OneOp, root char
+let o=find_s5([0x08,0x5C,0x5F,0x53,0x35,0x5F,0x12,0x07,0x04,0x01,0x0A,0x07,0x00,0x00]).unwrap()
+assert o.typa==1 and o.typb==7
+// Four elements built through the helper
+let h=find_s5(aml_s5([0x0A,0x03,0x0A,0x06,0x00,0x00],false)).unwrap()
+assert h.typa==3 and h.typb==6
+}
+test"s5: not found, no NameOp, wrong shape and out of range values are refused"{
+assert find_s5([]).is_err()
+assert find_s5([0x5F,0x53,0x35,0x5F,0x12,0x06,0x04,0x00,0x00,0x00,0x00]).is_err()
+// name without NameOp in front
+assert find_s5([0x00,0x5F,0x53,0x35,0x5F,0x12,0x06,0x04,0x00,0x00,0x00,0x00]).is_err()
+// not a package (BufferOp 0x11)
+assert find_s5([0x08,0x5F,0x53,0x35,0x5F,0x11,0x06,0x04,0x00,0x00,0x00,0x00]).is_err()
+// value 8 does not fit the 3-bit SLP_TYP field
+assert find_s5([0x08,0x5F,0x53,0x35,0x5F,0x12,0x08,0x04,0x0A,0x08,0x0A,0x05,0x00,0x00]).is_err()
+// word constant is refused (WordPrefix 0x0B)
+assert find_s5([0x08,0x5F,0x53,0x35,0x5F,0x12,0x09,0x04,0x0B,0x05,0x00,0x0A,0x05,0x00]).is_err()
+// OnesOp
+assert find_s5([0x08,0x5F,0x53,0x35,0x5F,0x12,0x06,0x04,0xFF,0x00,0x00,0x00]).is_err()
+// NumElements 1
+assert find_s5([0x08,0x5F,0x53,0x35,0x5F,0x12,0x04,0x01,0x00,0x00]).is_err()
+// PkgLength lead byte with reserved bits set in the multi byte form
+assert find_s5([0x08,0x5F,0x53,0x35,0x5F,0x12,0x70,0x00,0x04,0x00,0x00,0x00,0x00]).is_err()
+// PkgLength claims more bytes than the table has
+assert find_s5([0x08,0x5F,0x53,0x35,0x5F,0x12,0x3F,0x04,0x00,0x00]).is_err()
+// elements spill out of the declared package
+assert find_s5([0x08,0x5F,0x53,0x35,0x5F,0x12,0x04,0x04,0x0A,0x05,0x0A,0x05]).is_err()
+}
+test"s5: reason strings and the ambiguity rule"{
+assert find_s5([1,2,3]).unwrap_err()=="S5_NOT_FOUND"
+assert find_s5([0x08,0x5F,0x53,0x35,0x5F,0x11]).unwrap_err()=="S5_MALFORMED"
+let a=aml_s5([0x00,0x00,0x00,0x00],false)
+let b=aml_s5([0x0A,0x05,0x0A,0x05],false)
+var two_same:List[U8]=[]
+for x in a{
+two_same.push(x)
+}
+two_same.push(0x30)
+for x in a{
+two_same.push(x)
+}
+// identical duplicates are accepted
+assert find_s5(two_same).unwrap()==S5Types{typa:0,typb:0}
+var two_diff:List[U8]=[]
+for x in a{
+two_diff.push(x)
+}
+two_diff.push(0x30)
+for x in b{
+two_diff.push(x)
+}
+assert find_s5(two_diff).unwrap_err()=="S5_AMBIGUOUS"
+// one good candidate plus one malformed candidate is ambiguous too
+var good_bad:List[U8]=[]
+for x in a{
+good_bad.push(x)
+}
+good_bad.push(0x30)
+for x in [0x08,0x5F,0x53,0x35,0x5F,0x12,0x03,0x01]{
+good_bad.push(x)
+}
+assert find_s5(good_bad).unwrap_err()=="S5_AMBIGUOUS"
+}
+test"s5: multi byte PkgLength and every truncation of a valid package"{
+// 2 byte PkgLength form (lead 0x40 | low nibble, then 1 byte): length 8 = 0x48 0x00? length is 0x0008 -> lead 0x48, follow 0x00
+let multi=[0x08,0x5F,0x53,0x35,0x5F,0x12,0x48,0x00,0x04,0x0A,0x05,0x0A,0x05,0x00,0x00]
+// PkgLength = 8 (0x08 low nibble) counts itself (2 bytes) + NumElements + 4 elements(6 bytes) = 9, so 8 is too short for all elements but fits the two used ones
+let m=find_s5(multi)
+assert m.is_ok()
+let full=[0x08,0x5F,0x53,0x35,0x5F,0x12,0x08,0x04,0x0A,0x05,0x0A,0x05,0x00,0x00]
+var cut=0
+while cut<full.len(){
+var t:List[U8]=[]
+var i=0
+while i<cut{
+t.push(full[i])
+i+=1
+}
+let r=find_s5(t)
+// every proper prefix that drops part of the declared package is refused, never a trap
+if cut<full.len(){
+assert r.is_err()
+}
+cut+=1
+}
+assert find_s5(full).is_ok()
+}
+test"s5_parse_body: window shorter than the table, table end enforced, extreme arguments"{
+let w=[0x12,0x08,0x04,0x0A,0x05,0x0A,0x05,0x00,0x00]
+assert s5_parse_body(w,0,9).unwrap()==S5Types{typa:5,typb:5}
+// the window is the whole readable range even if the table is longer
+assert s5_parse_body(w,0,1000).is_ok()
+// table ends before the package does
+assert s5_parse_body(w,0,5).is_err()
+assert s5_parse_body(w,-1,9).is_err()
+assert s5_parse_body(w,0,-1).is_err()
+assert s5_parse_body(w,100,9).is_err()
+assert s5_parse_body(w,0,0x7FFFFFFFFFFFFFFF).is_err()
+assert s5_parse_body(w,0x7FFFFFFFFFFFFFFF,5).is_err()
+assert s5_parse_body([],0,0).is_err()
+}
+test"pm1_compose writes SLP_TYP in 12:10 and SLP_EN at bit 13, and keeps every other bit"{
+assert pm1_compose(0x0001,5,false)==0x1401
+assert pm1_compose(0x0001,5,true)==0x3401
+assert pm1_compose(0x0000,0,true)==0x2000
+assert pm1_compose(0x0000,7,true)==0x3C00
+// old SLP_TYP and SLP_EN bits are cleared, SCI_EN (bit 0), bit 9 and reserved bits survive
+assert pm1_compose(0xFFFF,0,false)==0xC3FF
+assert pm1_compose(0x3C01,2,false)==0x0801
+// SLP_TYP is masked to 3 bits
+assert pm1_compose(0,0xFD,false)==0x1400
+var t:U8=0
+while t<8{
+let v=pm1_compose(0x0201,t,true)
+assert((v>>10)&7)==t.to[U16]()
+assert(v&SLP_EN)!=0
+assert(v&0x0201)==0x0201
+t+=1
+}
+}
+test"pick_pm1_ctl prefers a usable extended GAS and refuses unusable ports"{
+let x=pick_pm1_ctl(1,0x604,0xB004)
+assert x.present and x.addr==0x604 and x.asid==1
+let m=pick_pm1_ctl(0,0xFED1_0000,0xB004)
+assert m.addr==0xFED10000 and m.asid==0
+// extended field zero or unsupported space: legacy block
+assert pick_pm1_ctl(1,0,0xB004).addr==0xB004
+assert pick_pm1_ctl(2,0x1234,0xB004).addr==0xB004
+// port above 16 bits is no port
+assert pick_pm1_ctl(1,0x10000,0xB004).addr==0xB004
+assert not pick_pm1_ctl(1,0,0).present
+assert not pick_pm1_ctl(0,0,0x10000).present
+}
+test"reset register rule, PCI config decode and reboot order"{
+// q35: I/O 0xCF9, 8 bit, flag set
+assert reset_reg_usable(0x400,1,8,0,0xCF9)
+assert reset_reg_reason(0x400,1,8,0,0xCF9)=="ok"
+assert not reset_reg_usable(0,1,8,0,0xCF9)
+assert reset_reg_reason(0,1,8,0,0xCF9)=="no_sup_flag"
+assert not reset_reg_usable(0x400,1,16,0,0xCF9)
+assert not reset_reg_usable(0x400,1,8,1,0xCF9)
+assert not reset_reg_usable(0x400,1,8,0,0)
+assert not reset_reg_usable(0x400,1,8,0,0x10000)
+assert not reset_reg_usable(0x400,3,8,0,0x10)
+assert reset_reg_reason(0x400,3,8,0,0x10)=="bad_gas"
+assert reset_reg_usable(0x400,0,8,0,0xFED4_0000)
+// spec example: offset 0x23 of function 2 on device 7 -> 0x0000000700020023
+assert pci_cfg_decode(0x0000000700020023).unwrap()==(7,2,0x23)
+assert reset_reg_usable(0x400,2,8,0,0x0000000700020023)
+assert pci_cfg_decode(0x0001000700020023).is_none()
+assert pci_cfg_decode(0x0000002000020023).is_none()
+assert pci_cfg_decode(0x0000000700080023).is_none()
+assert pci_cfg_decode(0x0000000700020123).is_none()
+let full=reboot_order(true,true)
+assert full==[RebootMethod.AcpiResetReg,RebootMethod.I8042,RebootMethod.Cf9,RebootMethod.TripleFault]
+let none_reg=reboot_order(false,true)
+assert none_reg==[RebootMethod.I8042,RebootMethod.Cf9,RebootMethod.TripleFault]
+let bare=reboot_order(false,false)
+assert bare==[RebootMethod.Cf9,RebootMethod.TripleFault]
+assert reboot_order(true,false)==[RebootMethod.AcpiResetReg,RebootMethod.Cf9,RebootMethod.TripleFault]
+assert reboot_method_name(RebootMethod.TripleFault)=="triple_fault"
+assert reboot_method_name(RebootMethod.Cf9)=="cf9"
+assert reboot_method_name(RebootMethod.I8042)=="i8042"
+assert reboot_method_name(RebootMethod.AcpiResetReg)=="acpi_reset_reg"
+}
+fn lcg(x:U64)->U64{
+x.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+}
+fn fuzz_base(seed:U64)->List[U8]{
+// A DSDT-like byte string: header-ish bytes, filler that sometimes contains `_S5_` fragments, a real package.
+var b:List[U8]=[]
+var s=seed
+var i=0
+while i<36{
+s=lcg(s)
+b.push(((s>>33)&0xFF).to[U8]())
+i+=1
+}
+var f=0
+while f<24{
+s=lcg(s)
+let k=(s>>40)%7
+if k==0{
+b.push(0x08)
+b.push(0x5F)
+b.push(0x53)
+b.push(0x35)
+b.push(0x5F)
+}else if k==1{
+b.push(0x12)
+b.push(0x08)
+b.push(0x04)
+}else{
+b.push(((s>>33)&0xFF).to[U8]())
+}
+f+=1
+}
+for x in [0x08,0x5C,0x5F,0x53,0x35,0x5F,0x12,0x08,0x04,0x0A,0x05,0x0A,0x05,0x00,0x00]{
+b.push(x)
+}
+s=lcg(s)
+b.push(((s>>33)&0xFF).to[U8]())
+b
+}
+test"fuzz: 5000 mutated DSDT byte strings never trap, never read out of bounds, and any accepted type fits 3 bits"{
+var seed:U64=0x1234_5678_9ABC_DEF1
+var n=0
+var accepted=0
+while n<5000{
+seed=lcg(seed)
+var bs=fuzz_base(seed)
+// 1..6 mutations: byte replace, flip, insert, delete, truncate, splice of the name
+var m=0
+seed=lcg(seed)
+let nm=1+((seed>>40)%6).to[Int]()
+while m<nm{
+seed=lcg(seed)
+let kind=(seed>>40)%6
+let len=bs.len()
+if len>0{
+let pos=((seed>>8)%len.to[U64]()).to[Int]()
+if kind==0{
+bs[pos]=((seed>>20)&0xFF).to[U8]()
+}else if kind==1{
+bs[pos]=bs[pos]^(1<<((seed>>16)%8).to[U8]())
+}else if kind==2{
+var out:List[U8]=[]
+var i=0
+while i<len{
+if i==pos{
+out.push(((seed>>24)&0xFF).to[U8]())
+}
+out.push(bs[i])
+i+=1
+}
+bs=out
+}else if kind==3{
+var out:List[U8]=[]
+var i=0
+while i<len{
+if i!=pos{
+out.push(bs[i])
+}
+i+=1
+}
+bs=out
+}else if kind==4{
+var out:List[U8]=[]
+var i=0
+while i<pos{
+out.push(bs[i])
+i+=1
+}
+bs=out
+}else{
+// drop the 0x08 before an `_S5_` or damage the PkgLength byte
+if pos+6<len{
+bs[pos]=0x5F
+bs[pos+1]=0x53
+bs[pos+2]=0x35
+bs[pos+3]=0x5F
+bs[pos+4]=0x12
+bs[pos+5]=((seed>>28)&0xFF).to[U8]()
+}
+}
+}
+m+=1
+}
+match find_s5(bs){
+ok(t)=>{
+assert t.typa<=7 and t.typb<=7
+accepted+=1
+}
+err(_)=>{}
+}
+// the kernel-style windowed call with wild offsets and table sizes must not trap either
+seed=lcg(seed)
+let wat=((seed>>20)%64).to[Int]()-8
+let wav=((seed>>30)%80).to[Int]()-8
+match s5_parse_body(bs,wat,wav){
+ok(t)=>{
+assert t.typa<=7 and t.typb<=7
+}
+err(_)=>{}
+}
+n+=1
+}
+// the mutations leave a good share of strings intact: the scanner accepted some and refused many
+assert accepted>0 and accepted<5000
+}

@@ -48,6 +48,20 @@ pub pm_tmr_32bit:Bool
 pub iapc_boot_arch:U16
 pub reset_reg_addr:U64
 pub reset_value:U8
+pub flags:U32
+pub reset_asid:U8
+pub reset_width:U8
+pub reset_bit_off:U8
+pub dsdt_addr:U64
+pub smi_cmd:U32
+pub acpi_enable:U8
+pub pm1a_cnt_blk:U32
+pub pm1b_cnt_blk:U32
+pub pm1_cnt_len:U8
+pub x_pm1a_asid:U8
+pub x_pm1a_addr:U64
+pub x_pm1b_asid:U8
+pub x_pm1b_addr:U64
 }
 @derive(Eq,Show)
 pub struct DmarInfo{
@@ -257,6 +271,10 @@ off+=4
 }
 ok(XsdtInfo{entries:entries})
 }
+/// An all-zero FADT summary (no FADT found): no reset register, no PM1 control block, no DSDT.
+pub fn fadt_empty()->FadtInfo{
+FadtInfo{fadt_revision:0,pm_tmr_blk:0,pm_tmr_32bit:false,iapc_boot_arch:0,reset_reg_addr:0,reset_value:0,flags:0,reset_asid:0,reset_width:0,reset_bit_off:0,dsdt_addr:0,smi_cmd:0,acpi_enable:0,pm1a_cnt_blk:0,pm1b_cnt_blk:0,pm1_cnt_len:0,x_pm1a_asid:0,x_pm1a_addr:0,x_pm1b_asid:0,x_pm1b_addr:0}
+}
 /// Parse and validate an ACPI FADT ("FACP") table for PM Timer I/O port and Reset register.
 pub fn parse_fadt(bs:List[U8])->Res[FadtInfo,Str]{
 if bs.len()<116{
@@ -279,11 +297,44 @@ let flags=uefi_mem.read_u32_le(bs,112)?
 let is_32bit=(flags&0x100)!=0
 var rst_addr:U64=0
 var rst_val:U8=0
+var rst_asid:U8=0
+var rst_width:U8=0
+var rst_off:U8=0
 if total_len>=129{
+rst_asid=bs[116]
+rst_width=bs[117]
+rst_off=bs[118]
 rst_addr=uefi_mem.read_u64_le(bs,120)?
 rst_val=bs[128]
 }
-ok(FadtInfo{fadt_revision:fadt_rev,pm_tmr_blk:pm_tmr,pm_tmr_32bit:is_32bit,iapc_boot_arch:iapc_arch,reset_reg_addr:rst_addr,reset_value:rst_val})
+// Power fields (ACPI 6.5 Table 5.9): offsets 40 DSDT, 48 SMI_CMD, 52 ACPI_ENABLE, 64/68 PM1a/b_CNT_BLK, 89 PM1_CNT_LEN,
+// 140 X_DSDT (8 bytes), 172/184 X_PM1a/b_CNT_BLK (GAS: space id at +0, address at +4). A field is read only when the table is
+// long enough to hold it (an ACPI 1.0 FADT is 116 bytes); the 64-bit X_ fields win over the 32-bit ones when they are non-zero.
+var dsdt:U64=uefi_mem.read_u32_le(bs,40)?.to[U64]()
+if total_len>=148{
+let xd=uefi_mem.read_u64_le(bs,140)?
+if xd!=0{
+dsdt=xd
+}
+}
+let smi=uefi_mem.read_u32_le(bs,48)?
+let acpi_en=bs[52]
+let pm1a=uefi_mem.read_u32_le(bs,64)?
+let pm1b=uefi_mem.read_u32_le(bs,68)?
+let pm1_len=bs[89]
+var xa_asid:U8=0
+var xa_addr:U64=0
+var xb_asid:U8=0
+var xb_addr:U64=0
+if total_len>=184{
+xa_asid=bs[172]
+xa_addr=uefi_mem.read_u64_le(bs,176)?
+}
+if total_len>=196{
+xb_asid=bs[184]
+xb_addr=uefi_mem.read_u64_le(bs,188)?
+}
+ok(FadtInfo{fadt_revision:fadt_rev,pm_tmr_blk:pm_tmr,pm_tmr_32bit:is_32bit,iapc_boot_arch:iapc_arch,reset_reg_addr:rst_addr,reset_value:rst_val,flags:flags,reset_asid:rst_asid,reset_width:rst_width,reset_bit_off:rst_off,dsdt_addr:dsdt,smi_cmd:smi,acpi_enable:acpi_en,pm1a_cnt_blk:pm1a,pm1b_cnt_blk:pm1b,pm1_cnt_len:pm1_len,x_pm1a_asid:xa_asid,x_pm1a_addr:xa_addr,x_pm1b_asid:xb_asid,x_pm1b_addr:xb_addr})
 }
 /// P8: Parse ACPI VT-d DMAR ("DMAR") table and extract DRHD register base addresses.
 pub fn parse_dmar(bs:List[U8])->Res[DmarInfo,Str]{
@@ -626,4 +677,57 @@ fix_checksum(mut madt,9,madt.len())
 let m=parse_madt(madt).unwrap()
 assert m.local_apics.len()==1 and m.local_apics[0].apic_id==0
 assert m.x2apic_ids.len()==1 and m.x2apic_ids[0]==256
+}
+test"fadt power fields: legacy blocks, extended GAS and X_DSDT win when present, short tables leave them zero"{
+// ACPI 2.0+ style table (244 bytes): flags RESET_REG_SUP, reset reg I/O 0xCF9 value 0x0F, DSDT 0x7000, X_DSDT 0x1_0000_7000
+var f=make_sdt_header("FACP",244)
+f[8]=5
+f[40]=0x00
+f[41]=0x70
+f[48]=0xB2
+f[52]=0xF1
+f[64]=0x04
+f[65]=0xB0
+f[89]=2
+f[112]=0x00
+f[113]=0x04
+f[116]=1
+f[117]=8
+f[120]=0xF9
+f[121]=0x0C
+f[128]=0x0F
+f[140]=0x00
+f[141]=0x70
+f[144]=1
+f[172]=1
+f[173]=16
+f[176]=0x04
+f[177]=0x06
+fix_checksum(mut f,9,f.len())
+let i=parse_fadt(f).unwrap()
+assert i.flags==0x400 and i.reset_asid==1 and i.reset_width==8 and i.reset_bit_off==0
+assert i.reset_reg_addr==0xCF9 and i.reset_value==0x0F
+assert i.dsdt_addr==0x1_0000_7000
+assert i.smi_cmd==0xB2 and i.acpi_enable==0xF1
+assert i.pm1a_cnt_blk==0xB004 and i.pm1b_cnt_blk==0 and i.pm1_cnt_len==2
+assert i.x_pm1a_asid==1 and i.x_pm1a_addr==0x604 and i.x_pm1b_addr==0
+// X_DSDT zero: the 32-bit DSDT field is used
+f[144]=0
+f[142]=0
+f[141]=0
+f[140]=0
+fix_checksum(mut f,9,f.len())
+assert parse_fadt(f).unwrap().dsdt_addr==0x7000
+// ACPI 1.0 table (116 bytes): no reset register, no X_ fields, legacy PM1a only
+var o=make_sdt_header("FACP",116)
+o[8]=1
+o[40]=0x00
+o[41]=0x60
+o[64]=0x04
+o[65]=0xB0
+o[89]=2
+fix_checksum(mut o,9,o.len())
+let oi=parse_fadt(o).unwrap()
+assert oi.dsdt_addr==0x6000 and oi.pm1a_cnt_blk==0xB004 and oi.pm1_cnt_len==2
+assert oi.reset_reg_addr==0 and oi.reset_asid==0 and oi.x_pm1a_addr==0 and oi.x_pm1b_addr==0 and oi.flags==0
 }

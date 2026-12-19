@@ -1,0 +1,444 @@
+// Live Ring 0 power control: reboot and ACPI S5 power-off (R65 roadmap step 1).
+// Everything that can be decided without hardware lives in `boot_parse.power` (host tested); this file only reads the FADT facts and the DSDT
+// `_S5_` package once at boot (`init_state`), and on a doorbell request (ops 51 reboot, 52 power off; capability `KIND_POWER`) it
+//   1. makes storage durable (virtio-blk cache flush; the AHCI and NVMe probes flush and shut their controller down before they return, so
+//      no controller context is left to flush),
+//   2. masks interrupts and stops the other CPUs with an INIT broadcast,
+//   3. reboots with the documented method order, or enters S5 by writing SLP_TYPx | SLP_EN to PM1a/PM1b_CNT (ACPI 6.5 4.8.3.2.1, 16.1.7).
+// Not done (said honestly): `_PTS(5)` / `_GTS` are AML methods and are not run; there is no HW-reduced sleep-control path (refused with a marker);
+// the legacy SCI_EN=0 handover (SMI_CMD/ACPI_ENABLE) is attempted only just before S5 and only if SCI_EN reads 0.
+use std.x86
+use boot_parse.power
+use hw_model.pic_apic
+use pkg.acpi_live
+use pkg.elf_disk
+use pkg.fb_console
+use pkg.phase6_ipc
+const MAGIC:U64=0x504F5752
+const W_MAGIC:Int=0
+const W_S5_CODE:Int=1
+const W_TYPA:Int=2
+const W_TYPB:Int=3
+const W_PM1A_PRESENT:Int=4
+const W_PM1A_ASID:Int=5
+const W_PM1A_ADDR:Int=6
+const W_PM1B_PRESENT:Int=7
+const W_PM1B_ASID:Int=8
+const W_PM1B_ADDR:Int=9
+const W_RESET_USABLE:Int=10
+const W_RESET_ASID:Int=11
+const W_RESET_ADDR:Int=12
+const W_RESET_VALUE:Int=13
+const W_I8042:Int=14
+const W_CPUS:Int=15
+const W_SMI_CMD:Int=16
+const W_ACPI_ENABLE:Int=17
+const W_HPET:Int=18
+const W_PM_TMR:Int=19
+const W_PM_TMR32:Int=20
+const W_SKIP:Int=21
+/// Debug-exit value (QEMU exit status is `(v << 1) | 1`) used only when S5 cannot be entered; it differs from every success exit.
+const EXIT_POWEROFF_FALLBACK:U8=0x2F
+const MAX_DSDT_BYTES:Int=8388608
+const S5_OK:U64=0
+const S5_NOT_FOUND:U64=1
+const S5_MALFORMED:U64=2
+const S5_AMBIGUOUS:U64=3
+const S5_NO_DSDT:U64=4
+const S5_DSDT_BAD:U64=5
+const S5_HW_REDUCED:U64=6
+const S5_NO_PM1A:U64=7
+const S5_FORCED_TEST:U64=8
+fn s5_reason(code:U64)->Str{
+if code==S5_NOT_FOUND{"not_found"}else if code==S5_MALFORMED{"malformed"}else if code==S5_AMBIGUOUS{"ambiguous"}else if code==S5_NO_DSDT{"no_dsdt"}else if code==S5_DSDT_BAD{"dsdt_bad"}else if code==S5_HW_REDUCED{"hw_reduced"}else if code==S5_NO_PM1A{"no_pm1a"}else if code==S5_FORCED_TEST{"forced_test"}else{"unknown"}
+}
+fn com_put(b:U8)!ring0!unsafe{
+unsafe{
+var spins=0
+while(x86.in8(0x3FD)&32)==0 and spins<100000{
+x86.pause()
+spins+=1
+}
+x86.out8(0x3F8,b)
+}
+}
+/// One log line on COM1 (waits until the transmitter is completely empty, LSR bit 6, so the line survives an immediate reset or power cut) and on the framebuffer console.
+fn log_line(fb_addr:U64,s:Str)!ring0!unsafe{
+unsafe{
+var i=0
+while i<s.byte_len(){
+com_put(s.byte_at(i).to[U8]())
+i+=1
+}
+com_put(10)
+var spins=0
+while(x86.in8(0x3FD)&64)==0 and spins<200000{
+x86.pause()
+spins+=1
+}
+if fb_addr!=0{
+let st:Ptr[U64]=Ptr.from_addr(fb_addr)
+fb_console.fb_println(st,s)
+}
+}
+}
+fn rd32(pa:U64)->U32!unsafe{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(pa)
+p.read_volatile()
+}
+}
+/// Scan the DSDT in place (no copy of the table) for `Name(_S5_, Package(){...})`; every candidate goes through the host tested decoder in `boot_parse.power`.
+fn scan_dsdt(pa:U64)->(Res[power.S5Types,Str],Int,Bool)!unsafe{
+unsafe{
+if pa==0{
+return(err("no_dsdt"),0,false)
+}
+if rd32(pa)!=0x54445344{
+return(err("dsdt_bad"),0,false)
+}
+let len=rd32(pa+4).to[Int]()
+if len<36 or len>MAX_DSDT_BYTES{
+return(err("dsdt_bad"),len,false)
+}
+let base:Ptr[U8]=Ptr.from_addr(pa)
+var acc=power.s5_acc_new()
+var sum:U32=0
+var h=0
+while h<36{
+sum=sum.wrap_add(base.offset(h).read_volatile().to[U32]())
+h+=1
+}
+var i=36
+while i<len{
+let c0=base.offset(i).read_volatile()
+sum=sum.wrap_add(c0.to[U32]())
+if c0==0x5F and i+4<=len{
+let c1=base.offset(i+1).read_volatile()
+let c2=base.offset(i+2).read_volatile()
+let c3=base.offset(i+3).read_volatile()
+let p1:U8=base.offset(i-1).read_volatile()
+let p2:U8=if i>=2{base.offset(i-2).read_volatile()}else{0xFF}
+if power.s5_name_match(p2,p1,c0,c1,c2,c3){
+var w:List[U8]=[]
+let at=i+4
+var k=0
+while k<32 and at+k<len{
+w.push(base.offset(at+k).read_volatile())
+k+=1
+}
+power.s5_acc_add(mut acc,power.s5_parse_body(w,0,len-at))
+}
+}
+i+=1
+}
+(power.s5_acc_result(acc),len,(sum&0xFF)==0)
+}
+}
+fn name_of(asid:U64,addr:U64)->Str{
+if asid==1{"io:0x{addr.hex()}"}else if asid==0{"mem:0x{addr.hex()}"}else{"pci:0x{addr.hex()}"}
+}
+/// Boot-time: derive the power plan from the FADT facts and the DSDT, store it in the zeroed page `page_pa`, return one log line.
+/// `skip_methods` (test hook from an ESP flag file) makes the reboot sequence skip that many leading methods so the later fallbacks can be exercised; a value >= 100 forces the "S5 unknown" path.
+pub fn init_state(page_pa:U64,sum:acpi_live.AcpiSummary,i8042_present:Bool,skip_methods:Int)->Str!unsafe{
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(page_pa)
+var z=0
+while z<64{
+st.offset(z).write_volatile(0)
+z+=1
+}
+st.offset(W_MAGIC).write_volatile(MAGIC)
+st.offset(W_CPUS).write_volatile(sum.cpu_count.to[U64]())
+st.offset(W_HPET).write_volatile(sum.hpet_base)
+st.offset(W_PM_TMR).write_volatile(sum.pm_tmr_port.to[U64]())
+st.offset(W_PM_TMR32).write_volatile(if sum.pm_tmr_32bit{1}else{0})
+st.offset(W_I8042).write_volatile(if i8042_present{1}else{0})
+let force_unknown=skip_methods>=100
+st.offset(W_SKIP).write_volatile(if force_unknown{0}else{skip_methods.to[U64]()})
+if not sum.fadt_ok{
+st.offset(W_S5_CODE).write_volatile(S5_NO_PM1A)
+return "POWER_PLAN fadt=none s5=unknown(no_fadt) reset=none i8042={if i8042_present{1}else{0}}"
+}
+let f=sum.fadt
+let usable=power.reset_reg_usable(f.flags,f.reset_asid,f.reset_width,f.reset_bit_off,f.reset_reg_addr)
+st.offset(W_RESET_USABLE).write_volatile(if usable{1}else{0})
+st.offset(W_RESET_ASID).write_volatile(f.reset_asid.to[U64]())
+st.offset(W_RESET_ADDR).write_volatile(f.reset_reg_addr)
+st.offset(W_RESET_VALUE).write_volatile(f.reset_value.to[U64]())
+st.offset(W_SMI_CMD).write_volatile(f.smi_cmd.to[U64]())
+st.offset(W_ACPI_ENABLE).write_volatile(f.acpi_enable.to[U64]())
+let pa=power.pick_pm1_ctl(f.x_pm1a_asid,f.x_pm1a_addr,f.pm1a_cnt_blk)
+let pb=power.pick_pm1_ctl(f.x_pm1b_asid,f.x_pm1b_addr,f.pm1b_cnt_blk)
+st.offset(W_PM1A_PRESENT).write_volatile(if pa.present{1}else{0})
+st.offset(W_PM1A_ASID).write_volatile(pa.asid.to[U64]())
+st.offset(W_PM1A_ADDR).write_volatile(pa.addr)
+st.offset(W_PM1B_PRESENT).write_volatile(if pb.present{1}else{0})
+st.offset(W_PM1B_ASID).write_volatile(pb.asid.to[U64]())
+st.offset(W_PM1B_ADDR).write_volatile(pb.addr)
+let rr=power.reset_reg_reason(f.flags,f.reset_asid,f.reset_width,f.reset_bit_off,f.reset_reg_addr)
+let reset_loc=name_of(f.reset_asid.to[U64](),f.reset_reg_addr)
+let reset_txt=if usable{"{reset_loc}/0x{f.reset_value.hex()}"}else{"none({rr})"}
+let pm1a_txt=if pa.present{name_of(pa.asid.to[U64](),pa.addr)}else{"none"}
+let pm1b_txt=if pb.present{name_of(pb.asid.to[U64](),pb.addr)}else{"none"}
+let ps2=if i8042_present{1}else{0}
+if(f.flags&power.FLAG_HW_REDUCED_ACPI)!=0{
+st.offset(W_S5_CODE).write_volatile(S5_HW_REDUCED)
+return "POWER_PLAN s5=unknown(hw_reduced) reset={reset_txt} i8042={ps2} fadt_rev={f.fadt_revision}"
+}
+if not pa.present{
+st.offset(W_S5_CODE).write_volatile(S5_NO_PM1A)
+return "POWER_PLAN s5=unknown(no_pm1a) reset={reset_txt} i8042={ps2} fadt_rev={f.fadt_revision}"
+}
+let scan=scan_dsdt(f.dsdt_addr)
+let ck=if scan.2{"ok"}else{"bad"}
+match scan.0{
+ok(t)=>{
+st.offset(W_S5_CODE).write_volatile(if force_unknown{S5_FORCED_TEST}else{S5_OK})
+st.offset(W_TYPA).write_volatile(t.typa.to[U64]())
+st.offset(W_TYPB).write_volatile(t.typb.to[U64]())
+let forced=if force_unknown{" s5_forced_unknown=test_hook"}else{""}
+"POWER_PLAN s5=0x{t.typa.hex()}/0x{t.typb.hex()} pm1a={pm1a_txt} pm1b={pm1b_txt} reset={reset_txt} i8042={ps2} fadt_rev={f.fadt_revision} dsdt_len={scan.1} dsdt_cksum={ck}{forced}"
+}
+err(e)=>{
+let code=if e=="S5_NOT_FOUND"{S5_NOT_FOUND}else if e=="S5_MALFORMED"{S5_MALFORMED}else if e=="S5_AMBIGUOUS"{S5_AMBIGUOUS}else if e=="no_dsdt"{S5_NO_DSDT}else{S5_DSDT_BAD}
+st.offset(W_S5_CODE).write_volatile(code)
+"POWER_PLAN s5=unknown({s5_reason(code)}) pm1a={pm1a_txt} reset={reset_txt} i8042={ps2} fadt_rev={f.fadt_revision} dsdt_len={scan.1} dsdt_cksum={ck}"
+}
+}
+}
+}
+fn pm1_read(asid:U64,addr:U64)->U16!ring0!unsafe{
+unsafe{
+if asid==1{
+x86.in16(addr.to[U16]())
+}else{
+let p:Ptr[U16]=Ptr.from_addr(addr)
+p.read_volatile()
+}
+}
+}
+fn pm1_write(asid:U64,addr:U64,v:U16)!ring0!unsafe{
+unsafe{
+if asid==1{
+x86.out16(addr.to[U16](),v)
+}else{
+let p:Ptr[U16]=Ptr.from_addr(addr)
+p.write_volatile(v)
+}
+}
+}
+fn delay_ms(st:Ptr[U64],ms:Int)!ring0!unsafe{
+unsafe{
+var n=0
+while n<ms{
+acpi_live.delay_us(st.offset(W_HPET).read_volatile(),st.offset(W_PM_TMR).read_volatile().to[U16](),st.offset(W_PM_TMR32).read_volatile()!=0,1000)
+n+=1
+}
+}
+}
+/// Storage durability before the machine goes away. Only virtio-blk keeps a live controller context after boot; fs_live already flushes after every write, this is the final barrier.
+fn make_durable(fb_addr:U64,vblk_bar0:U64,vblk_dma:U64)!ring0!unsafe{
+unsafe{
+if vblk_bar0!=0{
+match elf_disk.virtio_blk_flush(vblk_bar0,vblk_dma){
+ok(_)=>log_line(fb_addr,"POWER_FLUSH virtio=ok")
+err(e)=>log_line(fb_addr,"POWER_FLUSH virtio=err({e})")
+}
+}else{
+log_line(fb_addr,"POWER_FLUSH virtio=none")
+}
+log_line(fb_addr,"POWER_FLUSH nvme=none ahci=none (boot probes flush, then shut the controller down)")
+}
+}
+/// INIT IPI to every other CPU (all-excluding-self shorthand, level assert); the parked application processors drop into wait-for-SIPI and stay there.
+fn stop_other_cpus(fb_addr:U64,ncpu:U64,lapic_base:U64,x2apic:Bool)!ring0!unsafe{
+unsafe{
+if ncpu<2{
+log_line(fb_addr,"POWER_CPUS_STOPPED n=0")
+return
+}
+if x2apic{
+x86.wrmsr(pic_apic.X2APIC_MSR_ICR,0x000C4500)
+}else{
+let icr_lo:Ptr[U32]=Ptr.from_addr(lapic_base+0x300)
+let icr_hi:Ptr[U32]=Ptr.from_addr(lapic_base+0x310)
+var spins=0
+while(icr_lo.read_volatile()&0x1000)!=0 and spins<100000{
+x86.pause()
+spins+=1
+}
+icr_hi.write_volatile(0)
+icr_lo.write_volatile(0x000C4500)
+}
+let stopped=ncpu-1
+log_line(fb_addr,"POWER_CPUS_STOPPED n={stopped}")
+}
+}
+fn pci_cfg_write8(dev:U8,func:U8,off:U8,v:U8)!ring0!unsafe{
+unsafe{
+let addr:U32=0x80000000|(dev.to[U32]()<<11)|(func.to[U32]()<<8)|(off.to[U32]()&0xFC)
+x86.out32(0xCF8,addr)
+x86.out8(0xCFC+(off.to[U16]()&3),v)
+}
+}
+fn write_reset_reg(st:Ptr[U64])!ring0!unsafe{
+unsafe{
+let asid=st.offset(W_RESET_ASID).read_volatile()
+let addr=st.offset(W_RESET_ADDR).read_volatile()
+let v=st.offset(W_RESET_VALUE).read_volatile().to[U8]()
+if asid==1{
+x86.out8(addr.to[U16](),v)
+}else if asid==0{
+let p:Ptr[U8]=Ptr.from_addr(addr)
+p.write_volatile(v)
+}else{
+match power.pci_cfg_decode(addr){
+some(t)=>pci_cfg_write8(t.0,t.1,t.2,v)
+none=>{}
+}
+}
+}
+}
+fn i8042_pulse()!ring0!unsafe{
+unsafe{
+var spins=0
+while(x86.in8(0x64)&2)!=0 and spins<200000{
+x86.pause()
+spins+=1
+}
+x86.out8(0x64,0xFE)
+}
+}
+fn cf9_reset(st:Ptr[U64])!ring0!unsafe{
+unsafe{
+x86.out8(0xCF9,0x02)
+delay_ms(st,1)
+x86.out8(0xCF9,0x06)
+}
+}
+fn triple_fault()!ring0!unsafe{
+unsafe{
+// A zero limit IDT: the next exception cannot be delivered, the double fault cannot either, the processor shuts down and the platform resets.
+x86.lidt(0,0)
+x86.ud2()
+}
+}
+fn power_off_fallback(fb_addr:U64,reason:Str)!ring0!unsafe{
+unsafe{
+log_line(fb_addr,"POWEROFF_S5_UNKNOWN reason={reason}")
+log_line(fb_addr,"POWEROFF_HALT it is now safe to turn off the power")
+x86.out8(0xF4,EXIT_POWEROFF_FALLBACK)
+while true{
+x86.cli()
+x86.hlt()
+}
+}
+}
+fn do_reboot(st:Ptr[U64],fb_addr:U64)!ring0!unsafe{
+unsafe{
+let order=power.reboot_order(st.offset(W_RESET_USABLE).read_volatile()!=0,st.offset(W_I8042).read_volatile()!=0)
+var skip=st.offset(W_SKIP).read_volatile().to[Int]()
+var idx=0
+while idx<order.len(){
+let m=order[idx]
+idx+=1
+if skip>0{
+skip-=1
+let sname=power.reboot_method_name(m)
+log_line(fb_addr,"REBOOT_METHOD_SKIPPED {sname} (test hook)")
+continue
+}
+let mname=power.reboot_method_name(m)
+log_line(fb_addr,"REBOOT_METHOD={mname}")
+// Printed before the write because nothing runs after a successful reset: it records that the method was issued; the harness confirms by exit or second boot.
+log_line(fb_addr,"REBOOT_RESET_OK method={mname}")
+match m{
+AcpiResetReg=>write_reset_reg(st)
+I8042=>i8042_pulse()
+Cf9=>cf9_reset(st)
+TripleFault=>triple_fault()
+}
+// ACPI 4.8.3.6: the system must reset immediately; spin and give a slow platform a bounded grace time before the next method.
+delay_ms(st,300)
+log_line(fb_addr,"REBOOT_METHOD_FAILED {mname}")
+}
+log_line(fb_addr,"REBOOT_ALL_METHODS_FAILED")
+while true{
+x86.cli()
+x86.hlt()
+}
+}
+}
+fn do_poweroff(st:Ptr[U64],fb_addr:U64)!ring0!unsafe{
+unsafe{
+let code=st.offset(W_S5_CODE).read_volatile()
+if code!=S5_OK{
+power_off_fallback(fb_addr,s5_reason(code))
+return
+}
+let typa=st.offset(W_TYPA).read_volatile().to[U8]()
+let typb=st.offset(W_TYPB).read_volatile().to[U8]()
+let a_asid=st.offset(W_PM1A_ASID).read_volatile()
+let a_addr=st.offset(W_PM1A_ADDR).read_volatile()
+let b_present=st.offset(W_PM1B_PRESENT).read_volatile()!=0
+let b_asid=st.offset(W_PM1B_ASID).read_volatile()
+let b_addr=st.offset(W_PM1B_ADDR).read_volatile()
+let cur_a=pm1_read(a_asid,a_addr)
+if(cur_a&1)==0{
+// Legacy mode (SCI_EN clear): hand the registers over with ACPI_ENABLE (ACPI 6.5 4.8.. "Legacy/ACPI select"), then poll SCI_EN.
+let smi=st.offset(W_SMI_CMD).read_volatile()
+let en=st.offset(W_ACPI_ENABLE).read_volatile()
+if smi!=0 and smi<=0xFFFF and en!=0{
+log_line(fb_addr,"POWEROFF_ACPI_ENABLE smi_cmd=0x{smi.hex()}")
+x86.out8(smi.to[U16](),en.to[U8]())
+var t=0
+while t<300 and(pm1_read(a_asid,a_addr)&1)==0{
+delay_ms(st,1)
+t+=1
+}
+}
+}
+let sci=pm1_read(a_asid,a_addr)&1
+let cur_a2=pm1_read(a_asid,a_addr)
+let cur_b2:U16=if b_present{pm1_read(b_asid,b_addr)}else{0}
+// Sleep type first with SLP_EN clear, then the same value with SLP_EN set (the order ACPICA uses); A block before B block.
+pm1_write(a_asid,a_addr,power.pm1_compose(cur_a2,typa,false))
+if b_present{
+pm1_write(b_asid,b_addr,power.pm1_compose(cur_b2,typb,false))
+}
+let a_txt=name_of(a_asid,a_addr)
+log_line(fb_addr,"POWEROFF_S5_OK typa=0x{typa.hex()} typb=0x{typb.hex()} sci_en={sci} pm1a={a_txt}")
+pm1_write(a_asid,a_addr,power.pm1_compose(cur_a2,typa,true))
+if b_present{
+pm1_write(b_asid,b_addr,power.pm1_compose(cur_b2,typb,true))
+}
+delay_ms(st,1000)
+log_line(fb_addr,"POWEROFF_S5_NO_EFFECT")
+power_off_fallback(fb_addr,"s5_no_effect")
+}
+}
+/// Doorbell body for ops 51 (`poweroff=false`: reboot) and 52 (power off). Runs under the kernel page tables; returns only if the power page was never set up.
+pub fn dispatch_doorbell(page_pa:U64,poweroff:Bool,vblk_bar0:U64,vblk_dma:U64,kern_cr3:U64,cur_cr3:U64,fb_addr:U64,lapic_base:U64,x2apic:Bool)->U64!ring0!unsafe{
+unsafe{
+if page_pa==0{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let st:Ptr[U64]=Ptr.from_addr(page_pa)
+if st.offset(W_MAGIC).read_volatile()!=MAGIC{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+x86.write_cr3(kern_cr3)
+log_line(fb_addr,if poweroff{"POWER_REQUEST kind=poweroff"}else{"POWER_REQUEST kind=reboot"})
+make_durable(fb_addr,vblk_bar0,vblk_dma)
+x86.cli()
+stop_other_cpus(fb_addr,st.offset(W_CPUS).read_volatile(),lapic_base,x2apic)
+if poweroff{
+do_poweroff(st,fb_addr)
+}else{
+do_reboot(st,fb_addr)
+}
+x86.write_cr3(cur_cr3)
+phase6_ipc.IPC_ERR_EINVAL
+}
+}

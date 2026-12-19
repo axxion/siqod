@@ -209,6 +209,7 @@ After `ExitBootServices`, the screen clears to the SiqodOS framebuffer console a
      - `UI_BAND_INERT_OK`
      - `UI_DESK_OK windows=2`
 4. Wait 5 minutes without rebooting if possible to confirm UEFI watchdog disarm (`uefi.set_watchdog(0)`).
+5. Power control (R65): type `reboot` (or `shutdown`) and press Enter. The kernel flushes the virtio-blk cache if one exists, stops the other CPUs and logs `POWER_REQUEST`, `POWER_FLUSH`, `POWER_CPUS_STOPPED`. `reboot` logs `REBOOT_METHOD=<acpi_reset_reg|i8042|cf9|triple_fault>` for each method it tries, in that order (the ACPI FADT reset register first, only if the FADT sets RESET_REG_SUP; the keyboard-controller pulse only if an i8042 exists; port 0xCF9; a triple fault last). `shutdown` enters ACPI S5 using the sleep types read from the DSDT `\_S5` package and logs `POWEROFF_S5_OK` just before the write; if the DSDT has no readable `\_S5` (`POWER_PLAN s5=unknown(...)` at boot) it logs `POWEROFF_S5_UNKNOWN`, prints `POWEROFF_HALT it is now safe to turn off the power` and halts, so hold the power button. The AML methods `_PTS` and `_GTS` are not run (there is no AML interpreter). Photograph the last lines if the machine does not go down.
 
 ### If Something Goes Wrong — What to Photograph
 

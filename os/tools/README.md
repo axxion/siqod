@@ -2,6 +2,12 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `phase20_power_test.sh` (Single-Command Reboot and ACPI S5 Power-Off Harness, R65 step 1)
+```sh
+bash os/tools/phase20_power_test.sh          # PHASE20_ONLY=q35_shutdown,pc_reboot selects scenarios
+```
+Boots the kernel and types `shutdown` / `reboot` into the shell (q35, pc, and q35 with `i8042=off` and an xHCI keyboard). `shutdown` must make QEMU quit by itself (status 0, no `-no-reboot`, one boot banner, marker `POWEROFF_S5_OK` printed before the exit); `reboot` with `-no-reboot` must end QEMU on the reset (`REBOOT_RESET_OK`) and without it a second boot must appear and answer. The ESP file `\SQDIR001\REBOOT.TST` is a test hook: a first byte `1`..`3` skips that many leading reboot methods so the i8042, port 0xCF9 and triple fault fallbacks really fire; `U` forces the "S5 unknown" path (marker `POWEROFF_S5_UNKNOWN`, debug-exit status 0x2F, QEMU 95). The kernel logs a `POWER_PLAN` line at boot with the S5 sleep types found in the DSDT, the PM1 control blocks and the reset register.
+
 ## `phase17_host_model_test.sh` (Host Model Harness; NOT a kernel scheduler test)
 Runs `siq test` of `os/libs/sched` (the scheduler and IPC STATE MACHINE, item 9.775, on a virtual clock) and then the Phase 14b display-server QEMU harness as a regression run:
 ```sh
