@@ -58,6 +58,7 @@ const CALLS: &str = include_str!("freestanding32/calls.sq");
 const ARITH: &str = include_str!("freestanding32/arith.sq");
 const EDGE: &str = include_str!("freestanding32/edge.sq");
 const FRAME: &str = include_str!("freestanding32/frame.sq");
+const NOALLOC: &str = include_str!("freestanding32/noalloc.sq");
 
 /// ELF32, little endian, RISC-V, one read-and-execute segment at the start of the RAM of the machine entered at its first word, no flags (soft float, no compressed
 /// instructions written), and the symbol table of the functions.
@@ -75,8 +76,8 @@ fn the_image_is_an_elf32_for_riscv() {
     assert_eq!((filesz, memsz, flags), (filesz, filesz, 5), "read and execute, never writable");
     assert_eq!(word(&image, 24, 4), vaddr, "entered at the first word");
     assert!(p_off as usize + filesz as usize <= image.len() && filesz % 4 == 0);
-    // `_start` begins with `lui sp, 0x80100`.
-    assert_eq!(word(&image, p_off as usize, 4), 0x8010_0137);
+    // `_start` begins with `lui sp, 0x80200`.
+    assert_eq!(word(&image, p_off as usize, 4), 0x8020_0137);
     // The section headers: null, .text, .symtab, .strtab, .shstrtab; in .strtab (the fourth) the names of the functions are in the string table.
     let (shoff, shnum, shstr) = (word(&image, 32, 4) as usize, word(&image, 48, 2), word(&image, 50, 2));
     assert_eq!((shnum, shstr), (5, 4));
@@ -122,7 +123,7 @@ fn programs_equal_the_interpreter() {
         eprintln!("skipped: no qemu-system-riscv32");
         return;
     }
-    let mut cases: Vec<(String, String)> = vec![("calls".into(), CALLS.into()), ("frame".into(), FRAME.into())];
+    let mut cases: Vec<(String, String)> = vec![("calls".into(), CALLS.into()), ("frame".into(), FRAME.into()), ("noalloc".into(), NOALLOC.into())];
     for k in 0..8 {
         cases.push((format!("arith byte {k}"), ARITH.replace("BYTE", &k.to_string())));
         cases.push((format!("edge byte {k}"), EDGE.replace("BYTE", &k.to_string())));
@@ -158,6 +159,18 @@ fn traps_end_the_machine_with_101_and_a_message() {
         assert_eq!((status, uart.as_str()), (101, format!("error: {message}\n").as_str()), "{body}");
         assert_eq!(interpreted(&src), 101, "{body}");
     }
+}
+
+/// Recursion that outgrows the stack traps (101 and a message) instead of writing over the code.
+#[test]
+fn deep_recursion_traps_instead_of_corrupting_the_image() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv32");
+        return;
+    }
+    let src = "fn down(n:Int)->Int{\nif n==0{\nreturn 0\n}\n1+down(n-1)\n}\nfn main()->Int{\ndown(10000000)&255\n}\n";
+    let (status, uart) = boot(&build(src));
+    assert_eq!((status, uart.as_str()), (101, "error: stack overflow: recursion too deep for the stack of the image\n"));
 }
 
 /// What the slice has not is refused with a line that names it, at build time, never miscompiled.
