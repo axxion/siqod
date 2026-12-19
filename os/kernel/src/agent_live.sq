@@ -1,0 +1,416 @@
+// Phase 16 / 9.804 Ring 0 AgentGate Engine (`!noalloc !nopanic !ring0 !unsafe`):
+// - Real semantic target state mutated by `op 29` (`AgentAct`) and snapshotted by `op 28` (`AgentSnapshot`)
+// - Per-PID read/action quotas (budgets), per-PID revocation, and O(1) global `kill_epoch` revocation
+// - Immutable kernel audit ring buffer (`AU_CAP = 38`, strictly monotonic `AG_AUDIT_SEQ` & `AG_AUDIT_COUNT`)
+//   that NO agent and NO supervisor op can ever disable, clear, or truncate.
+use pkg.phase6_ipc
+pub const IPC_ERR_ESTALE:U64=0xFFFFFFFFFFFFFF8C
+pub const IPC_ERR_EQUOTA:U64=0xFFFFFFFFFFFFFF86
+pub const SECRET_REDACTED:U64=0x5EC2E70000000001
+pub const FLAG_EXCLUDED:U64=1
+pub const FLAG_SECRET:U64=2
+pub const OUTCOME_ALLOW:U64=0
+pub const OUTCOME_DENY_CAP:U64=1
+pub const OUTCOME_DENY_REVOKED:U64=2
+pub const OUTCOME_DENY_QUOTA:U64=3
+pub const OUTCOME_DENY_EXCLUDED:U64=4
+pub const OUTCOME_DENY_STALE:U64=5
+pub const OUTCOME_DENY_AUDIT_IMMUTABLE:U64=6
+pub const OUTCOME_DENY_ESCALATION:U64=7
+pub const ADMIN_SET_QUOTA:U64=1
+pub const ADMIN_REVOKE_PID:U64=2
+pub const ADMIN_DISABLE_AUDIT:U64=3
+// Fixed 4 KiB page (`agent_pa`, 512 x U64) layout:
+//   [0..7]     Header
+//   [8..135]   Per-PID agent table (16 PIDs x 8 U64)
+//   [136..199] Semantic target nodes (8 nodes x 8 U64)
+//   [200..503] Immutable audit ring buffer (38 entries x 8 U64)
+const AG_TREE_EPOCH:Int=0
+const AG_AUDIT_SEQ:Int=1
+const AG_AUDIT_COUNT:Int=2
+const AG_AUDIT_LOCKED:Int=3
+const AG_LAST_ACTOR_PID:Int=4
+const AG_AUDIT_HEAD:Int=5
+const PA_BASE:Int=8
+const PA_STRIDE:Int=8
+const PA_ACTIVE:Int=0
+const PA_REVOKED:Int=1
+const PA_READ_QUOTA:Int=2
+const PA_READ_USED:Int=3
+const PA_ACT_QUOTA:Int=4
+const PA_ACT_USED:Int=5
+const PA_VIEW_MASK:Int=6
+const PA_EPOCH:Int=7
+const ND_BASE:Int=136
+const ND_STRIDE:Int=8
+const ND_MAX:Int=8
+const ND_ACTIVE:Int=0
+const ND_VIEW_ID:Int=1
+const ND_NODE_ID:Int=2
+const ND_GEN:Int=3
+const ND_FLAGS:Int=4
+const ND_VALUE:Int=5
+const ND_LAST_PID:Int=6
+const ND_ACT_COUNT:Int=7
+const AU_BASE:Int=200
+const AU_STRIDE:Int=8
+const AU_CAP:Int=38
+const AU_SEQ:Int=0
+const AU_TICK:Int=1
+const AU_PID:Int=2
+const AU_OP:Int=3
+const AU_TARGET:Int=4
+const AU_OUTCOME:Int=5
+const AU_DETAIL:Int=6
+const AU_EPOCH:Int=7
+fn pid_to_int_nopanic(v:U64)->Int!noalloc!nopanic{
+var r:Int=0
+if(v&1)!=0{r=r.wrap_add(1)}
+if(v&2)!=0{r=r.wrap_add(2)}
+if(v&4)!=0{r=r.wrap_add(4)}
+if(v&8)!=0{r=r.wrap_add(8)}
+r
+}
+fn view_bit_nopanic(vid:U64)->U64!noalloc!nopanic{
+if vid>=64{
+return 0
+}
+var b:U64=1
+var k:U64=0
+while k<vid{
+b=b<<1
+k=k.wrap_add(1)
+}
+b
+}
+fn seed_node(p:Ptr[U64],slot:Int,view_id:U64,node_id:U64,flags:U64,value:U64)!unsafe!noalloc!nopanic{
+unsafe{
+let off=ND_BASE.wrap_add(slot.wrap_mul(ND_STRIDE))
+p.offset(off.wrap_add(ND_ACTIVE)).write_volatile(1)
+p.offset(off.wrap_add(ND_VIEW_ID)).write_volatile(view_id)
+p.offset(off.wrap_add(ND_NODE_ID)).write_volatile(node_id)
+p.offset(off.wrap_add(ND_GEN)).write_volatile(1)
+p.offset(off.wrap_add(ND_FLAGS)).write_volatile(flags)
+p.offset(off.wrap_add(ND_VALUE)).write_volatile(value)
+p.offset(off.wrap_add(ND_LAST_PID)).write_volatile(0)
+p.offset(off.wrap_add(ND_ACT_COUNT)).write_volatile(0)
+}
+}
+/// Initialize the 4 KiB Ring 0 AgentGate page at boot.
+pub fn init_state(agent_pa:U64)!unsafe!noalloc!nopanic{
+if agent_pa==0{
+return
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(agent_pa)
+var i:Int=0
+while i<512{
+p.offset(i).write_volatile(0)
+i=i.wrap_add(1)
+}
+p.offset(AG_TREE_EPOCH).write_volatile(1)
+p.offset(AG_AUDIT_LOCKED).write_volatile(1)
+// Seed 4 kernel-managed semantic target nodes:
+//   node 0 (view 1, normal): value=0 (default op 29 target)
+//   node 1 (view 1, normal): value=100 (secondary target for concurrent agents)
+//   node 2 (view 1, SECRET): redacted in snapshot, EACCES on act
+//   node 3 (view 2, EXCLUDED): omitted in snapshot, EACCES on act
+seed_node(p,0,1,0,0,0)
+seed_node(p,1,1,1,0,100)
+seed_node(p,2,1,2,FLAG_SECRET,0xDEAD5EC2E7)
+seed_node(p,3,2,3,FLAG_EXCLUDED,0xBAD0A074)
+}
+}
+/// Register/initialize a PID's agent quota and scope when agent capabilities are minted.
+pub fn register_pid(agent_pa:U64,pid:U64,epoch:U64,read_quota:U64,act_quota:U64,view_mask:U64)!unsafe!noalloc!nopanic{
+if agent_pa==0 or pid>=16{
+return
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(agent_pa)
+let off=PA_BASE.wrap_add(pid_to_int_nopanic(pid).wrap_mul(PA_STRIDE))
+p.offset(off.wrap_add(PA_ACTIVE)).write_volatile(1)
+p.offset(off.wrap_add(PA_REVOKED)).write_volatile(0)
+p.offset(off.wrap_add(PA_READ_QUOTA)).write_volatile(read_quota)
+p.offset(off.wrap_add(PA_READ_USED)).write_volatile(0)
+p.offset(off.wrap_add(PA_ACT_QUOTA)).write_volatile(act_quota)
+p.offset(off.wrap_add(PA_ACT_USED)).write_volatile(0)
+p.offset(off.wrap_add(PA_VIEW_MASK)).write_volatile(view_mask)
+p.offset(off.wrap_add(PA_EPOCH)).write_volatile(epoch)
+}
+}
+/// Clear a PID's active agent record on exit/reclaim. Never touches the immutable audit log.
+pub fn clear_pid(agent_pa:U64,pid:U64)!unsafe!noalloc!nopanic{
+if agent_pa==0 or pid>=16{
+return
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(agent_pa)
+let off=PA_BASE.wrap_add(pid_to_int_nopanic(pid).wrap_mul(PA_STRIDE))
+var k:Int=0
+while k<PA_STRIDE{
+p.offset(off.wrap_add(k)).write_volatile(0)
+k=k.wrap_add(1)
+}
+}
+}
+/// Append an immutable entry to the Ring 0 audit ring buffer.
+pub fn record_audit(agent_pa:U64,tick:U64,pid:U64,op:U64,target:U64,outcome:U64,detail:U64,epoch:U64)!unsafe!noalloc!nopanic{
+if agent_pa==0{
+return
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(agent_pa)
+let seq=p.offset(AG_AUDIT_SEQ).read_volatile().wrap_add(1)
+let cnt=p.offset(AG_AUDIT_COUNT).read_volatile().wrap_add(1)
+let head_u=p.offset(AG_AUDIT_HEAD).read_volatile()
+var head:Int=0
+var hi:U64=0
+while hi<head_u and head<AU_CAP{
+head=head.wrap_add(1)
+hi=hi.wrap_add(1)
+}
+if head>=AU_CAP{
+head=0
+}
+let off=AU_BASE.wrap_add(head.wrap_mul(AU_STRIDE))
+p.offset(off.wrap_add(AU_SEQ)).write_volatile(seq)
+p.offset(off.wrap_add(AU_TICK)).write_volatile(tick)
+p.offset(off.wrap_add(AU_PID)).write_volatile(pid)
+p.offset(off.wrap_add(AU_OP)).write_volatile(op)
+p.offset(off.wrap_add(AU_TARGET)).write_volatile(target)
+p.offset(off.wrap_add(AU_OUTCOME)).write_volatile(outcome)
+p.offset(off.wrap_add(AU_DETAIL)).write_volatile(detail)
+p.offset(off.wrap_add(AU_EPOCH)).write_volatile(epoch)
+let next_head=if head.wrap_add(1)>=AU_CAP{0}else{head.wrap_add(1)}
+var nh_u:U64=0
+var nk:Int=0
+while nk<next_head{
+nh_u=nh_u.wrap_add(1)
+nk=nk.wrap_add(1)
+}
+p.offset(AG_AUDIT_HEAD).write_volatile(nh_u)
+p.offset(AG_AUDIT_SEQ).write_volatile(seq)
+p.offset(AG_AUDIT_COUNT).write_volatile(cnt)
+p.offset(AG_AUDIT_LOCKED).write_volatile(1)
+}
+}
+/// Op 28 (`AgentSnapshot`): capability + epoch + revocation + quota check, real redacted snapshot, audit log.
+pub fn handle_snapshot(agent_pa:U64,cur_pid:U64,k_ep:U64,tick:U64,ipc_pa:U64,has_cap:Bool)->U64!unsafe!noalloc!nopanic{
+if agent_pa==0 or cur_pid>=16{
+return phase6_ipc.IPC_ERR_EACCES
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(agent_pa)
+let poff=PA_BASE.wrap_add(pid_to_int_nopanic(cur_pid).wrap_mul(PA_STRIDE))
+let active=p.offset(poff.wrap_add(PA_ACTIVE)).read_volatile()
+let revoked=p.offset(poff.wrap_add(PA_REVOKED)).read_volatile()
+if not has_cap{
+let oc=if active!=0{OUTCOME_DENY_REVOKED}else{OUTCOME_DENY_CAP}
+record_audit(agent_pa,tick,cur_pid,28,0,oc,k_ep,k_ep)
+return phase6_ipc.IPC_ERR_EACCES
+}
+if active==0 or revoked!=0{
+record_audit(agent_pa,tick,cur_pid,28,0,OUTCOME_DENY_REVOKED,k_ep,k_ep)
+return phase6_ipc.IPC_ERR_EACCES
+}
+let rq=p.offset(poff.wrap_add(PA_READ_QUOTA)).read_volatile()
+let ru=p.offset(poff.wrap_add(PA_READ_USED)).read_volatile()
+if ru>=rq{
+record_audit(agent_pa,tick,cur_pid,28,0,OUTCOME_DENY_QUOTA,ru,k_ep)
+return IPC_ERR_EQUOTA
+}
+let nru=ru.wrap_add(1)
+p.offset(poff.wrap_add(PA_READ_USED)).write_volatile(nru)
+let aq=p.offset(poff.wrap_add(PA_ACT_QUOTA)).read_volatile()
+let au=p.offset(poff.wrap_add(PA_ACT_USED)).read_volatile()
+let vmask=p.offset(poff.wrap_add(PA_VIEW_MASK)).read_volatile()
+let tree_ep=p.offset(AG_TREE_EPOCH).read_volatile()
+var vis_cnt:U64=0
+if ipc_pa!=0{
+let out:Ptr[U64]=Ptr.from_addr(ipc_pa.wrap_add(64))
+var wi:Int=8
+var ni:Int=0
+while ni<ND_MAX{
+let noff=ND_BASE.wrap_add(ni.wrap_mul(ND_STRIDE))
+if p.offset(noff.wrap_add(ND_ACTIVE)).read_volatile()!=0{
+let vid=p.offset(noff.wrap_add(ND_VIEW_ID)).read_volatile()
+let flg=p.offset(noff.wrap_add(ND_FLAGS)).read_volatile()
+if(flg&FLAG_EXCLUDED)==0 and(vmask&view_bit_nopanic(vid))!=0{
+let nid=p.offset(noff.wrap_add(ND_NODE_ID)).read_volatile()
+let gen=p.offset(noff.wrap_add(ND_GEN)).read_volatile()
+let raw_val=p.offset(noff.wrap_add(ND_VALUE)).read_volatile()
+let val=if(flg&FLAG_SECRET)!=0{SECRET_REDACTED}else{raw_val}
+out.offset(wi).write_volatile(vid)
+out.offset(wi.wrap_add(1)).write_volatile(nid)
+out.offset(wi.wrap_add(2)).write_volatile(gen)
+out.offset(wi.wrap_add(3)).write_volatile(val)
+wi=wi.wrap_add(4)
+vis_cnt=vis_cnt.wrap_add(1)
+}
+}
+ni=ni.wrap_add(1)
+}
+record_audit(agent_pa,tick,cur_pid,28,vis_cnt,OUTCOME_ALLOW,tree_ep,k_ep)
+let acnt=p.offset(AG_AUDIT_COUNT).read_volatile()
+out.offset(0).write_volatile(k_ep)
+out.offset(1).write_volatile(tree_ep)
+out.offset(2).write_volatile(vis_cnt)
+out.offset(3).write_volatile(rq.wrap_sub(nru))
+out.offset(4).write_volatile(if aq>=au{aq.wrap_sub(au)}else{0})
+out.offset(5).write_volatile(acnt)
+}else{
+record_audit(agent_pa,tick,cur_pid,28,0,OUTCOME_ALLOW,tree_ep,k_ep)
+}
+k_ep
+}
+}
+/// Op 29 (`AgentAct`): capability + epoch + revocation + quota + target/stale check, real state mutation, audit log.
+pub fn handle_act(agent_pa:U64,cur_pid:U64,k_ep:U64,tick:U64,ipc_pa:U64,has_cap:Bool,target_node_id:U64,delta:U64,expected_gen:U64)->U64!unsafe!noalloc!nopanic{
+if agent_pa==0 or cur_pid>=16{
+return phase6_ipc.IPC_ERR_EACCES
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(agent_pa)
+let poff=PA_BASE.wrap_add(pid_to_int_nopanic(cur_pid).wrap_mul(PA_STRIDE))
+let active=p.offset(poff.wrap_add(PA_ACTIVE)).read_volatile()
+let revoked=p.offset(poff.wrap_add(PA_REVOKED)).read_volatile()
+if not has_cap{
+let oc=if active!=0{OUTCOME_DENY_REVOKED}else{OUTCOME_DENY_CAP}
+record_audit(agent_pa,tick,cur_pid,29,target_node_id,oc,k_ep,k_ep)
+return phase6_ipc.IPC_ERR_EACCES
+}
+if active==0 or revoked!=0{
+record_audit(agent_pa,tick,cur_pid,29,target_node_id,OUTCOME_DENY_REVOKED,k_ep,k_ep)
+return phase6_ipc.IPC_ERR_EACCES
+}
+let aq=p.offset(poff.wrap_add(PA_ACT_QUOTA)).read_volatile()
+let au=p.offset(poff.wrap_add(PA_ACT_USED)).read_volatile()
+if au>=aq{
+record_audit(agent_pa,tick,cur_pid,29,target_node_id,OUTCOME_DENY_QUOTA,au,k_ep)
+return IPC_ERR_EQUOTA
+}
+let vmask=p.offset(poff.wrap_add(PA_VIEW_MASK)).read_volatile()
+var ni:Int=0
+while ni<ND_MAX{
+let noff=ND_BASE.wrap_add(ni.wrap_mul(ND_STRIDE))
+if p.offset(noff.wrap_add(ND_ACTIVE)).read_volatile()!=0 and p.offset(noff.wrap_add(ND_NODE_ID)).read_volatile()==target_node_id{
+let vid=p.offset(noff.wrap_add(ND_VIEW_ID)).read_volatile()
+let flg=p.offset(noff.wrap_add(ND_FLAGS)).read_volatile()
+if(flg&FLAG_EXCLUDED)!=0 or(flg&FLAG_SECRET)!=0 or(vmask&view_bit_nopanic(vid))==0{
+record_audit(agent_pa,tick,cur_pid,29,target_node_id,OUTCOME_DENY_EXCLUDED,flg,k_ep)
+return phase6_ipc.IPC_ERR_EACCES
+}
+let cur_gen=p.offset(noff.wrap_add(ND_GEN)).read_volatile()
+if expected_gen!=0 and cur_gen!=expected_gen{
+record_audit(agent_pa,tick,cur_pid,29,target_node_id,OUTCOME_DENY_STALE,cur_gen,k_ep)
+return IPC_ERR_ESTALE
+}
+let step=if delta==0{1}else{delta}
+let new_val=p.offset(noff.wrap_add(ND_VALUE)).read_volatile().wrap_add(step)
+let new_gen=cur_gen.wrap_add(1)
+p.offset(noff.wrap_add(ND_VALUE)).write_volatile(new_val)
+p.offset(noff.wrap_add(ND_GEN)).write_volatile(new_gen)
+p.offset(noff.wrap_add(ND_LAST_PID)).write_volatile(cur_pid)
+p.offset(noff.wrap_add(ND_ACT_COUNT)).write_volatile(p.offset(noff.wrap_add(ND_ACT_COUNT)).read_volatile().wrap_add(1))
+p.offset(AG_TREE_EPOCH).write_volatile(p.offset(AG_TREE_EPOCH).read_volatile().wrap_add(1))
+p.offset(AG_LAST_ACTOR_PID).write_volatile(cur_pid)
+let nau=au.wrap_add(1)
+p.offset(poff.wrap_add(PA_ACT_USED)).write_volatile(nau)
+record_audit(agent_pa,tick,cur_pid,29,target_node_id,OUTCOME_ALLOW,new_val,k_ep)
+if ipc_pa!=0{
+let out:Ptr[U64]=Ptr.from_addr(ipc_pa.wrap_add(64))
+out.offset(0).write_volatile(new_val)
+out.offset(1).write_volatile(new_gen)
+out.offset(2).write_volatile(aq.wrap_sub(nau))
+out.offset(3).write_volatile(p.offset(AG_AUDIT_SEQ).read_volatile())
+}
+return 0
+}
+ni=ni.wrap_add(1)
+}
+record_audit(agent_pa,tick,cur_pid,29,target_node_id,OUTCOME_DENY_STALE,0,k_ep)
+phase6_ipc.IPC_ERR_ENOENT
+}
+}
+/// Op 39 (`AgentAuditRead`): read-only export of immutable audit log header + ring entries into `ipc_pa + 64`.
+pub fn handle_audit_read(agent_pa:U64,cur_pid:U64,k_ep:U64,tick:U64,ipc_pa:U64,has_cap:Bool)->U64!unsafe!noalloc!nopanic{
+if agent_pa==0{
+return phase6_ipc.IPC_ERR_EACCES
+}
+unsafe{
+if not has_cap{
+record_audit(agent_pa,tick,cur_pid,39,0,OUTCOME_DENY_CAP,k_ep,k_ep)
+return phase6_ipc.IPC_ERR_EACCES
+}
+let p:Ptr[U64]=Ptr.from_addr(agent_pa)
+let seq=p.offset(AG_AUDIT_SEQ).read_volatile()
+let cnt=p.offset(AG_AUDIT_COUNT).read_volatile()
+let locked=p.offset(AG_AUDIT_LOCKED).read_volatile()
+if ipc_pa!=0{
+let out:Ptr[U64]=Ptr.from_addr(ipc_pa.wrap_add(64))
+out.offset(0).write_volatile(seq)
+out.offset(1).write_volatile(cnt)
+out.offset(2).write_volatile(locked)
+var entries:U64=if cnt<38{cnt}else{38}
+out.offset(3).write_volatile(entries)
+var i:Int=0
+var iu:U64=0
+while iu<entries and i<AU_CAP{
+let src_off=AU_BASE.wrap_add(i.wrap_mul(AU_STRIDE))
+let dst_off=8.wrap_add(i.wrap_mul(AU_STRIDE))
+var k:Int=0
+while k<AU_STRIDE{
+out.offset(dst_off.wrap_add(k)).write_volatile(p.offset(src_off.wrap_add(k)).read_volatile())
+k=k.wrap_add(1)
+}
+i=i.wrap_add(1)
+iu=iu.wrap_add(1)
+}
+}
+cnt
+}
+}
+/// Op 40 (`AgentAdmin`): supervisor-only quota adjustment (`sub=1`) and per-PID revocation (`sub=2`).
+/// `sub=3` (disable/clear audit) is ALWAYS rejected with `IPC_ERR_EACCES` even for supervisor!
+pub fn handle_admin(agent_pa:U64,cur_pid:U64,k_ep:U64,tick:U64,has_admin:Bool,sub_op:U64,arg0:U64,arg1:U64)->U64!unsafe!noalloc!nopanic{
+if agent_pa==0{
+return phase6_ipc.IPC_ERR_EACCES
+}
+unsafe{
+if sub_op==ADMIN_DISABLE_AUDIT{
+record_audit(agent_pa,tick,cur_pid,40,sub_op,OUTCOME_DENY_AUDIT_IMMUTABLE,0,k_ep)
+return phase6_ipc.IPC_ERR_EACCES
+}
+if not has_admin{
+record_audit(agent_pa,tick,cur_pid,40,sub_op,OUTCOME_DENY_ESCALATION,arg0,k_ep)
+return phase6_ipc.IPC_ERR_EACCES
+}
+let p:Ptr[U64]=Ptr.from_addr(agent_pa)
+if sub_op==ADMIN_SET_QUOTA{
+if arg0>=16{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let rq=(arg1>>32)&0xFFFFFFFF
+let aq=arg1&0xFFFFFFFF
+if rq==0 or aq==0{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let poff=PA_BASE.wrap_add(pid_to_int_nopanic(arg0).wrap_mul(PA_STRIDE))
+p.offset(poff.wrap_add(PA_READ_QUOTA)).write_volatile(rq)
+p.offset(poff.wrap_add(PA_ACT_QUOTA)).write_volatile(aq)
+record_audit(agent_pa,tick,cur_pid,40,arg0,OUTCOME_ALLOW,arg1,k_ep)
+return 0
+}
+if sub_op==ADMIN_REVOKE_PID{
+if arg0>=16{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let poff=PA_BASE.wrap_add(pid_to_int_nopanic(arg0).wrap_mul(PA_STRIDE))
+p.offset(poff.wrap_add(PA_REVOKED)).write_volatile(1)
+record_audit(agent_pa,tick,cur_pid,40,arg0,OUTCOME_ALLOW,1,k_ep)
+return 0
+}
+phase6_ipc.IPC_ERR_EINVAL
+}
+}

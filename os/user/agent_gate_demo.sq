@@ -104,19 +104,56 @@ fill_rect(fb_va,stride,16,4,96,16,pack_rgb(COLOR_AGENT_BADGE,fmt))
 // Client tries to draw at y=10 (< 24) -> clipped to y=24..119
 fill_rect(fb_va,stride,16,TRUSTED_BAR_H,96,96,pack_rgb(COLOR_CLIENT_BOX,fmt))
 io.print("AGENT_BAR_CLIP_OK")
-// 3. Verify AgentReadCap (op 28) & AgentActCap (op 29) succeed BEFORE kill_epoch bump
+// 3. Verify AgentReadCap (op 28) & AgentActCap (op 29) perform real snapshot + real state mutation + audit log
 let ep0=ipc_call(30,0,0)
+if ep0==EACCES or ep0==0{
+proc.exit(94)
+}
 if ipc_call(28,0,0)!=ep0{
 proc.exit(94)
 }
-if ipc_call(29,0,0)!=0{
+var vis0:U64=0
+var val0_before:U64=999
+var secret_val:U64=0
+unsafe{
+let sp:Ptr[U64]=Ptr.from_addr(IPC+64)
+vis0=sp.offset(2).read_volatile()
+val0_before=sp.offset(8+3).read_volatile()
+secret_val=sp.offset(8+8+3).read_volatile()
+}
+// Excluded view 2 omitted (only 3 visible nodes in view 1) and Secret node 2 redacted
+if vis0!=3 or secret_val!=0x5EC2E70000000001{
+proc.exit(94)
+}
+// Real op 29 action mutates node 0 value by +1 and bumps gen
+if ipc_call(29,0,1)!=0{
 proc.exit(95)
 }
+var val0_after:U64=0
+unsafe{
+val0_after=Ptr.from_addr(IPC+64).offset(0).read_volatile()
+}
+if val0_after!=val0_before+1{
+proc.exit(95)
+}
+// Unprivileged agent MUST NOT be able to bump global kill_epoch (op 31 -> EACCES)
+if ipc_call(31,0,0)!=EACCES{
+proc.exit(97)
+}
+// Immutable audit log MUST be locked (1) and record our ops
+let acnt=ipc_call(39,0,0)
+var alocked:U64=0
+unsafe{
+alocked=Ptr.from_addr(IPC+64).offset(2).read_volatile()
+}
+if acnt==EACCES or acnt<3 or alocked!=1{
+proc.exit(98)
+}
 io.print("AGENT_SNAPSHOT_AND_ACT_OK")
-// 4. Wait up to ~200ms for Ring 0 F12 hardware kill-switch (via INPUT_POLL draining 8042); fallback to op 31
+// 4. Wait up to ~600ms for Ring 0 F12 hardware kill-switch (via INPUT_POLL draining 8042)
 var ep_now=ep0
 var tries=0
-while ep_now==ep0 and tries<20{
+while ep_now==ep0 and tries<60{
 let _=ipc_call(14,0,0)
 ep_now=ipc_call(30,0,0)
 if ep_now==ep0{
@@ -124,11 +161,8 @@ let _=ipc_call(16,10,0)
 }
 tries+=1
 }
-if ep_now==ep0{
-ep_now=ipc_call(31,0,0)
-}
-// 5. After kill_epoch bump, BOTH AgentReadCap (op 28) AND AgentActCap (op 29) MUST return EACCES!
-if ep_now>ep0 and ipc_call(28,0,0)==EACCES and ipc_call(29,0,0)==EACCES{
+// 5. After hardware F12 kill_epoch bump, ep_now > ep0 (and NOT EACCES!) and BOTH op 28 & op 29 MUST return EACCES!
+if ep_now!=EACCES and ep_now>ep0 and ipc_call(28,0,0)==EACCES and ipc_call(29,0,0)==EACCES{
 io.print("AGENT_KILL_EPOCH_REVOKED_OK")
 }else{
 proc.exit(96)

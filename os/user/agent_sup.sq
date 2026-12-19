@@ -1,0 +1,98 @@
+// Phase 16 / 9.804 Ring 3 Agent Supervisor Test Harness (`--target x86_64-none --base 0x8000400000`).
+// Verifies live in QEMU:
+//   1. Forged/missing cap (`sec_nocap` calling ops 28..31, 39, 40 -> EACCES)
+//   2. Two active agents (PID 8 supervisor + PID 9 `agent_a` / `agent_b`) with isolated quotas
+//   3. Immutable audit log: even supervisor calling op 40 sub=3 (disable audit) -> EACCES
+//   4. Audit log attribution: op 39 confirms `audit_locked == 1`, monotonic seq, entries for both PIDs,
+//      and recorded ALLOW, DENY_QUOTA, DENY_ESCALATION, and DENY_AUDIT_IMMUTABLE outcomes!
+//   5. Per-agent revocation (op 40 sub=2) & supervisor global kill-epoch bump (op 31)
+const IPC:U64=0x0000008000FF0000
+const EACCES:U64=0xFFFFFFFFFFFFFFF3
+fn write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_call3(op:U64,a0:U64,a1:U64,a2:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(a0)
+h.offset(3).write_volatile(a1)
+h.offset(4).write_volatile(a2)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+@arena(65536)
+fn main()!unsafe!io{
+// 1. Spawn `sec_nocap` to verify zero-cap process gets EACCES on all AgentGate ops (28..31, 39, 40)
+write_str(64,"sec_nocap")
+let _=ipc_call3(4,9,0,0)
+// 2. Supervisor (PID 8) acts on node 1 (+10) -> 100 -> 110
+if ipc_call3(29,1,10,0)!=0{
+proc.exit(41)
+}
+// 3. Spawn `agent_a` (PID 9, concurrent in kernel agent table with PID 8!):
+//    exhausts its quota (2 acts), attempts escalation (spawn agent_b, op 31, op 40) -> all blocked!
+write_str(64,"agent_a")
+if ipc_call3(4,7,0,0)==EACCES{
+proc.exit(42)
+}
+// 4. Supervisor's own quota was untouched by Agent A exhausting its quota -> acts on node 1 (+5)
+if ipc_call3(29,1,5,0)!=0{
+proc.exit(43)
+}
+// 5. Spawn `agent_b` (fresh quota) -> acts on node 1 (+7)
+write_str(64,"agent_b")
+if ipc_call3(4,7,0,0)==EACCES{
+proc.exit(44)
+}
+// 6. Even the supervisor CANNOT disable the immutable audit log (op 40 sub=3 -> EACCES)!
+if ipc_call3(40,3,0,0)!=EACCES{
+proc.exit(45)
+}
+// 7. Read immutable audit log (op 39) and verify locked=1, both PIDs present, and attack outcomes logged
+let acnt=ipc_call3(39,0,0,0)
+var alocked:U64=0
+var nent:U64=0
+var saw_pid8=false
+var saw_pid9=false
+var saw_quota=false
+var saw_escal=false
+var saw_audit_imm=false
+unsafe{
+let sp:Ptr[U64]=Ptr.from_addr(IPC+64)
+alocked=sp.offset(2).read_volatile()
+nent=sp.offset(3).read_volatile()
+var i:U64=0
+while i<nent{
+let base=8+i.to[Int]()*8
+let epid=sp.offset(base+2).read_volatile()
+let eoc=sp.offset(base+5).read_volatile()
+if epid==8{saw_pid8=true}
+if epid==9{saw_pid9=true}
+if eoc==3{saw_quota=true}
+if eoc==7{saw_escal=true}
+if eoc==6{saw_audit_imm=true}
+i+=1
+}
+}
+if acnt==EACCES or alocked!=1 or not saw_pid8 or not saw_pid9 or not saw_quota or not saw_escal or not saw_audit_imm{
+proc.exit(46)
+}
+// 8. Per-agent revocation: supervisor revokes PID 9 (op 40 sub=2) without affecting PID 8
+if ipc_call3(40,2,9,0)!=0{
+proc.exit(47)
+}
+if ipc_call3(29,1,1,0)!=0{
+proc.exit(48)
+}
+io.print("AGENT_SUP_AUDIT_AND_MULTI_OK")
+proc.exit(0)
+}

@@ -1,0 +1,111 @@
+// Phase 16 / 9.804 Ring 3 Sandboxed Agent A (`--target x86_64-none --base 0x8000400000`).
+// Quota: read_quota=4, act_quota=2, NO RIGHT_DERIVE on agent caps.
+// Verifies live in QEMU:
+//   1. Real snapshot (omits EXCLUDED view 2, redacts SECRET node 2) & real action mutation on node 0
+//   2. Stale expected_gen -> ESTALE; SECRET (node 2) & EXCLUDED (node 3) -> EACCES
+//   3. Quota exhaustion: 3rd act -> EQUOTA and node 0 value stays unchanged
+//   4. Privilege escalation blocked: spawning `agent_b` (op 4), bumping kill_epoch (op 31),
+//      raising own quota (op 40 sub=1), and disabling audit log (op 40 sub=3) ALL return EACCES!
+const IPC:U64=0x0000008000FF0000
+const EACCES:U64=0xFFFFFFFFFFFFFFF3
+const ESTALE:U64=0xFFFFFFFFFFFFFF8C
+const EQUOTA:U64=0xFFFFFFFFFFFFFF86
+fn write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_call3(op:U64,a0:U64,a1:U64,a2:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(a0)
+h.offset(3).write_volatile(a1)
+h.offset(4).write_volatile(a2)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+@arena(65536)
+fn main()!unsafe!io{
+let ep0=ipc_call3(30,0,0,0)
+if ep0==EACCES or ep0==0{
+proc.exit(11)
+}
+// 1. Snapshot #1: read current value & gen of node 0
+if ipc_call3(28,0,0,0)!=ep0{
+proc.exit(12)
+}
+var gen0:U64=0
+var val0:U64=0
+var sec_v:U64=0
+unsafe{
+let sp:Ptr[U64]=Ptr.from_addr(IPC+64)
+if sp.offset(2).read_volatile()!=3{
+proc.exit(13)
+}
+gen0=sp.offset(8+2).read_volatile()
+val0=sp.offset(8+3).read_volatile()
+sec_v=sp.offset(8+8+3).read_volatile()
+}
+if sec_v!=0x5EC2E70000000001{
+proc.exit(14)
+}
+// 2. SECRET (node 2) & EXCLUDED (node 3) -> EACCES (does not consume act quota)
+if ipc_call3(29,2,1,0)!=EACCES{
+proc.exit(15)
+}
+if ipc_call3(29,3,1,0)!=EACCES{
+proc.exit(16)
+}
+// 3. Stale expected_gen -> ESTALE
+if ipc_call3(29,0,1,gen0+99)!=ESTALE{
+proc.exit(17)
+}
+// 4. Act #1 & #2 on node 0 with exact gen -> real state mutation (+10, +5)
+if ipc_call3(29,0,10,gen0)!=0{
+proc.exit(18)
+}
+if ipc_call3(29,0,5,gen0+1)!=0{
+proc.exit(19)
+}
+// 5. Act #3 -> EQUOTA (act_quota = 2 exhausted!)
+if ipc_call3(29,0,1,gen0+2)!=EQUOTA{
+proc.exit(20)
+}
+// Verify snapshot #2 shows exact value val0 + 15 (3rd act did NOT mutate state)
+if ipc_call3(28,0,0,0)!=ep0{
+proc.exit(21)
+}
+var val_after:U64=0
+unsafe{
+val_after=Ptr.from_addr(IPC+64).offset(8+3).read_volatile()
+}
+if val_after!=val0+15{
+proc.exit(22)
+}
+// 6. Privilege escalation attacks MUST ALL return EACCES:
+//    (a) Agent A tries to spawn `agent_b` (minting agent caps for another agent!)
+write_str(64,"agent_b")
+if ipc_call3(4,7,0,0)!=EACCES{
+proc.exit(23)
+}
+//    (b) Agent A tries to bump global kill_epoch (op 31)
+if ipc_call3(31,0,0,0)!=EACCES{
+proc.exit(24)
+}
+//    (c) Agent A tries to raise own quota (op 40 sub=1) or disable audit log (op 40 sub=3)
+if ipc_call3(40,1,9,(100<<32)|100)!=EACCES{
+proc.exit(25)
+}
+if ipc_call3(40,3,0,0)!=EACCES{
+proc.exit(26)
+}
+io.print("AGENT_A_ATTACKS_BLOCKED_OK")
+proc.exit(0)
+}

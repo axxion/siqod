@@ -53,7 +53,7 @@ echo "[1/4] Building Ring 3 ELF64s (including agent_gate_demo & desktop_cli) and
   --target x86_64-none --base 0x8000400000 \
   -o "$(to_compiler_path "$TMP/init.elf")" || exit 11
 
-for prog in shell sec_bad hello_user sec_nocap sec_ro desktop_cli agent_gate_demo; do
+for prog in shell sec_bad hello_user sec_nocap sec_ro desktop_cli agent_gate_demo agent_a agent_b agent_sup; do
   "$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/user/${prog}.sq")" \
     --target x86_64-none --base 0x8000400000 \
     -o "$(to_compiler_path "$TMP/${prog}.elf")" || exit 11
@@ -67,11 +67,12 @@ bash "$REPO_ROOT/os/tools/mkdisk.sh" "$TMP/disk.img" \
   "init=$TMP/init.elf" "shell=$TMP/shell.elf" \
   "sec_bad=$TMP/sec_bad.elf" "hello=$TMP/hello_user.elf" \
   "sec_nocap=$TMP/sec_nocap.elf" "sec_ro=$TMP/sec_ro.elf" \
-  "desktop_cli=$TMP/desktop_cli.elf" "agent_gate_demo=$TMP/agent_gate_demo.elf" || exit 11
+  "desktop_cli=$TMP/desktop_cli.elf" "agent_gate_demo=$TMP/agent_gate_demo.elf" \
+  "agent_a=$TMP/agent_a.elf" "agent_b=$TMP/agent_b.elf" "agent_sup=$TMP/agent_sup.elf" || exit 11
 
 mkdir -p "$TMP/esp/EFI/BOOT" "$TMP/esp/SQDIR001"
 cp "$TMP/KERNELX64.EFI" "$TMP/esp/EFI/BOOT/BOOTX64.EFI"
-for name in init shell sec_bad hello_user sec_nocap sec_ro desktop_cli agent_gate_demo; do
+for name in init shell sec_bad hello_user sec_nocap sec_ro desktop_cli agent_gate_demo agent_a agent_b agent_sup; do
   dst_name="$name"
   [ "$name" = "hello_user" ] && dst_name="hello"
   cp "$TMP/${name}.elf" "$TMP/esp/SQDIR001/${dst_name}.elf"
@@ -154,11 +155,13 @@ QPID=$!
 exec 8<"$TMP/mon.out"
 {
   wait_for_ready_count "$LOG" 1 || { echo "WARN: timeout waiting for SHELL_READY #1" >&2; }
+  send_cmd_line "run agent_sup"
+  wait_for_ready_count "$LOG" 2 || { echo "WARN: timeout waiting for SHELL_READY #2" >&2; }
   send_cmd_line "run agent_gate_demo"
-  sleep 0.15
+  sleep 0.25
   # Hardware Ring 0 kill-switch hotkey (F12 -> scancode 0x58)
   printf "sendkey f12\n"
-  wait_for_ready_count "$LOG" 2 || true
+  wait_for_ready_count "$LOG" 3 || true
   printf "screendump %s\n" "$PPM"
   sleep 0.4
   send_cmd_line "exit 24"
@@ -180,7 +183,12 @@ if [ "$RC" -ne 49 ]; then
   exit 20
 fi
 
-echo "[3/4] Verifying serial markers (F3 normal-exit reclaim + AgentGate + Ring 0 kill_epoch revoke)..."
+echo "[3/4] Verifying serial markers (F3 normal-exit reclaim + AgentGate 9.804 attacks & audit + Ring 0 F12 kill_epoch revoke)..."
+check_line "$LOG" "FS_SCOPED_CAP_ENFORCED_OK" 21
+check_line "$LOG" "SEC_NOCAP_DENIED_OK" 21
+check_line "$LOG" "AGENT_A_ATTACKS_BLOCKED_OK" 21
+check_line "$LOG" "AGENT_B_ISOLATED_OK" 21
+check_line "$LOG" "AGENT_SUP_AUDIT_AND_MULTI_OK" 21
 check_line "$LOG" "GRANT_RO_NON_DISPLAY_EACCES_OK" 21
 check_line "$LOG" "F3_CLIENT_NORMAL_EXIT" 21
 check_line "$LOG" "F3_NORMAL_EXIT_RECLAIM_OK" 22

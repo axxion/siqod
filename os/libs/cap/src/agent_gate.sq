@@ -1,0 +1,491 @@
+// Phase 16 / 9.804 AgentGate host model:
+// - Capability-checked snapshot & action dispatch with epoch, generation, and agent-ID binding
+// - Per-agent read/action quotas (budgets) that agents cannot raise or bypass
+// - Per-agent revocation AND O(1) global hardware kill-epoch revocation
+// - Immutable, append-only audit log recording every allowed and denied agent operation
+//   (no agent — and no op — can ever disable, clear, or truncate the audit log)
+pub const ERR_OK:Int=0
+pub const ERR_EACCES:Int=-13
+pub const ERR_ENOENT:Int=-2
+pub const ERR_STALE:Int=-116
+pub const ERR_QUOTA:Int=-122
+pub const RIGHT_AGENT_READ:U32=1
+pub const RIGHT_AGENT_ACT:U32=2
+pub const RIGHT_AGENT_DELEGATE:U32=16
+pub const SECRET_REDACTED:U64=0x5EC2E70000000001
+pub const FLAG_EXCLUDED:U32=1
+pub const FLAG_SECRET:U32=2
+@derive(Eq,Show)
+pub enum AuditOutcome{
+Allow
+DenyForged
+DenyRevoked
+DenyRights
+DenyQuota
+DenyExcludedOrSecret
+DenyStale
+DenyEscalation
+DenyAuditImmutable
+}
+@derive(Eq,Show)
+pub struct AuditEntry{
+pub seq:U64
+pub tick:U64
+pub agent_id:Int
+pub op_name:Str
+pub target_id:Int
+pub outcome:AuditOutcome
+pub epoch:U64
+}
+@derive(Eq,Show)
+pub struct AgentCapHandle{
+pub slot:Int
+pub gen:U64
+pub agent_id:Int
+pub epoch:U64
+pub rights:U32
+}
+@derive(Eq,Show)
+pub struct AgentRecord{
+pub agent_id:Int
+pub gen:U64
+pub active:Bool
+pub revoked:Bool
+pub epoch:U64
+pub rights:U32
+pub read_quota:Int
+pub read_used:Int
+pub act_quota:Int
+pub act_used:Int
+pub allowed_views:List[Int]
+}
+@derive(Eq,Show)
+pub struct SemanticNode{
+pub view_id:Int
+pub node_id:Int
+pub node_gen:U64
+pub flags:U32
+pub value:U64
+pub last_actor:Int
+}
+@derive(Eq,Show)
+pub struct SnapshotNode{
+pub view_id:Int
+pub node_id:Int
+pub node_gen:U64
+pub flags:U32
+pub value:U64
+}
+pub struct AgentGate{
+pub kill_epoch:U64
+pub tree_epoch:U64
+pub next_gen:U64
+pub audit_enabled:Bool
+pub agents:List[AgentRecord]
+pub nodes:List[SemanticNode]
+pub audit_log:List[AuditEntry]
+}
+pub fn new_agent_gate()->AgentGate{
+var g=AgentGate{
+kill_epoch:1,
+tree_epoch:1,
+next_gen:1,
+audit_enabled:true,
+agents:[],
+nodes:[],
+audit_log:[],
+}
+// Seed default semantic targets matching kernel `agent_live`:
+//   node 0 (view 1): normal interactive target
+//   node 1 (view 1): secondary interactive target (for concurrent agent tests)
+//   node 2 (view 1): SECRET target (redacted in snapshot, EACCES on act)
+//   node 3 (view 2): AGENT_EXCLUDED target (omitted in snapshot, EACCES on act)
+g.nodes.push(SemanticNode{view_id:1,node_id:0,node_gen:1,flags:0,value:0,last_actor:0})
+g.nodes.push(SemanticNode{view_id:1,node_id:1,node_gen:1,flags:0,value:100,last_actor:0})
+g.nodes.push(SemanticNode{view_id:1,node_id:2,node_gen:1,flags:FLAG_SECRET,value:0xDEAD5EC2E7,last_actor:0})
+g.nodes.push(SemanticNode{view_id:2,node_id:3,node_gen:1,flags:FLAG_EXCLUDED,value:0xBAD0A074,last_actor:0})
+g
+}
+fn record_audit(mut g:AgentGate,tick:U64,agent_id:Int,op_name:Str,target_id:Int,outcome:AuditOutcome){
+let seq=(g.audit_log.len()+1).to[U64]()
+g.audit_log.push(AuditEntry{
+seq:seq,
+tick:tick,
+agent_id:agent_id,
+op_name:op_name,
+target_id:target_id,
+outcome:outcome,
+epoch:g.kill_epoch,
+})
+}
+fn view_allowed(views:List[Int],vid:Int)->Bool{
+for v in views{
+if v==vid{
+return true
+}
+}
+false
+}
+/// Mint a root supervisor capability (trusted kernel/launcher only).
+/// Note: even the supervisor NEVER receives an audit-disable right because none exists.
+pub fn mint_supervisor(mut g:AgentGate,agent_id:Int,allowed_views:List[Int])->AgentCapHandle{
+let gen=g.next_gen
+g.next_gen=g.next_gen.wrap_add(1)
+let rts=RIGHT_AGENT_READ|RIGHT_AGENT_ACT|RIGHT_AGENT_DELEGATE
+let slot=g.agents.len()
+g.agents.push(AgentRecord{
+agent_id:agent_id,
+gen:gen,
+active:true,
+revoked:false,
+epoch:g.kill_epoch,
+rights:rts,
+read_quota:1000,
+read_used:0,
+act_quota:1000,
+act_used:0,
+allowed_views:allowed_views,
+})
+AgentCapHandle{slot:slot,gen:gen,agent_id:agent_id,epoch:g.kill_epoch,rights:rts}
+}
+/// Validate a presented capability handle against the kernel agent table.
+/// Detects forged handles (out-of-range slot, mismatched generation/agent_id/rights),
+/// per-agent revocation, global kill-epoch revocation, and insufficient rights.
+fn validate_handle(g:AgentGate,h:AgentCapHandle,caller_id:Int,req_rights:U32)->Res[Int,AuditOutcome]{
+if h.slot<0 or h.slot>=g.agents.len(){
+return err(AuditOutcome.DenyForged)
+}
+let rec=g.agents[h.slot]
+if not rec.active or rec.gen!=h.gen or rec.agent_id!=h.agent_id or rec.agent_id!=caller_id{
+return err(AuditOutcome.DenyForged)
+}
+if(h.rights&~rec.rights)!=0{
+return err(AuditOutcome.DenyForged)
+}
+if rec.revoked or rec.epoch<g.kill_epoch or h.epoch<g.kill_epoch{
+return err(AuditOutcome.DenyRevoked)
+}
+if(rec.rights&req_rights)!=req_rights or(h.rights&req_rights)!=req_rights{
+return err(AuditOutcome.DenyRights)
+}
+ok(h.slot)
+}
+/// Delegate / mint an attenuated capability for `target_agent_id`.
+/// Enforces strict no-escalation:
+/// - Caller MUST hold a valid, unrevoked handle with `RIGHT_AGENT_DELEGATE`.
+/// - Requested rights must be a subset of caller's rights (and NEVER include `RIGHT_AGENT_DELEGATE` for unprivileged agents).
+/// - Requested views must be a subset of caller's allowed views.
+/// - Quotas must be positive and cannot exceed caller's remaining quota.
+pub fn delegate_agent(mut g:AgentGate,caller_id:Int,caller_cap:AgentCapHandle,target_agent_id:Int,req_rights:U32,read_quota:Int,act_quota:Int,views:List[Int],tick:U64)->Res[AgentCapHandle,Int]{
+let slot=match validate_handle(g,caller_cap,caller_id,RIGHT_AGENT_DELEGATE){
+ok(s)=>s
+err(reason)=>{
+let out_reason=if reason==AuditOutcome.DenyRights{AuditOutcome.DenyEscalation}else{reason}
+record_audit(mut g,tick,caller_id,"DELEGATE",target_agent_id,out_reason)
+return err(ERR_EACCES)
+}
+}
+let parent=g.agents[slot]
+let clean_rts=req_rights&(RIGHT_AGENT_READ|RIGHT_AGENT_ACT)
+if clean_rts==0 or(req_rights&~parent.rights)!=0 or(req_rights&RIGHT_AGENT_DELEGATE)!=0{
+record_audit(mut g,tick,caller_id,"DELEGATE",target_agent_id,AuditOutcome.DenyEscalation)
+return err(ERR_EACCES)
+}
+if read_quota<=0 or act_quota<=0 or read_quota>(parent.read_quota-parent.read_used)or act_quota>(parent.act_quota-parent.act_used){
+record_audit(mut g,tick,caller_id,"DELEGATE",target_agent_id,AuditOutcome.DenyEscalation)
+return err(ERR_EACCES)
+}
+for v in views{
+if not view_allowed(parent.allowed_views,v){
+record_audit(mut g,tick,caller_id,"DELEGATE",target_agent_id,AuditOutcome.DenyEscalation)
+return err(ERR_EACCES)
+}
+}
+let gen=g.next_gen
+g.next_gen=g.next_gen.wrap_add(1)
+let new_slot=g.agents.len()
+g.agents.push(AgentRecord{
+agent_id:target_agent_id,
+gen:gen,
+active:true,
+revoked:false,
+epoch:g.kill_epoch,
+rights:clean_rts,
+read_quota:read_quota,
+read_used:0,
+act_quota:act_quota,
+act_used:0,
+allowed_views:views,
+})
+record_audit(mut g,tick,caller_id,"DELEGATE",target_agent_id,AuditOutcome.Allow)
+ok(AgentCapHandle{slot:new_slot,gen:gen,agent_id:target_agent_id,epoch:g.kill_epoch,rights:clean_rts})
+}
+/// Op 28: Read-only semantic snapshot (omits EXCLUDED views, redacts SECRET nodes, enforces read quota, logs audit).
+pub fn agent_snapshot(mut g:AgentGate,caller_id:Int,cap:AgentCapHandle,tick:U64)->Res[List[SnapshotNode],Int]{
+let slot=match validate_handle(g,cap,caller_id,RIGHT_AGENT_READ){
+ok(s)=>s
+err(reason)=>{
+record_audit(mut g,tick,caller_id,"SNAPSHOT",0,reason)
+return err(ERR_EACCES)
+}
+}
+var rec=g.agents[slot]
+if rec.read_used>=rec.read_quota{
+record_audit(mut g,tick,caller_id,"SNAPSHOT",0,AuditOutcome.DenyQuota)
+return err(ERR_QUOTA)
+}
+rec.read_used+=1
+g.agents[slot]=rec
+var snap:List[SnapshotNode]=[]
+for n in g.nodes{
+if(n.flags&FLAG_EXCLUDED)!=0 or not view_allowed(rec.allowed_views,n.view_id){
+continue
+}
+let val=if(n.flags&FLAG_SECRET)!=0{SECRET_REDACTED}else{n.value}
+snap.push(SnapshotNode{view_id:n.view_id,node_id:n.node_id,node_gen:n.node_gen,flags:n.flags,value:val})
+}
+record_audit(mut g,tick,caller_id,"SNAPSHOT",snap.len(),AuditOutcome.Allow)
+ok(snap)
+}
+/// Op 29: Real capability-checked agent action with quota, stale-gen check, excluded/secret guard, and audit log.
+/// When `expected_gen != 0`, requires exact `node.node_gen == expected_gen` (`ERR_STALE` otherwise).
+/// Mutates `target.value = target.value.wrap_add(delta)`, bumps `node_gen` & `tree_epoch`, and records `last_actor`.
+pub fn agent_act(mut g:AgentGate,caller_id:Int,cap:AgentCapHandle,target_node_id:Int,expected_gen:U64,delta:U64,tick:U64)->Res[U64,Int]{
+let slot=match validate_handle(g,cap,caller_id,RIGHT_AGENT_ACT){
+ok(s)=>s
+err(reason)=>{
+record_audit(mut g,tick,caller_id,"ACT",target_node_id,reason)
+return err(ERR_EACCES)
+}
+}
+var rec=g.agents[slot]
+if rec.act_used>=rec.act_quota{
+record_audit(mut g,tick,caller_id,"ACT",target_node_id,AuditOutcome.DenyQuota)
+return err(ERR_QUOTA)
+}
+var idx=0
+while idx<g.nodes.len(){
+var n=g.nodes[idx]
+if n.node_id==target_node_id{
+if(n.flags&FLAG_EXCLUDED)!=0 or(n.flags&FLAG_SECRET)!=0 or not view_allowed(rec.allowed_views,n.view_id){
+record_audit(mut g,tick,caller_id,"ACT",target_node_id,AuditOutcome.DenyExcludedOrSecret)
+return err(ERR_EACCES)
+}
+if expected_gen!=0 and n.node_gen!=expected_gen{
+record_audit(mut g,tick,caller_id,"ACT",target_node_id,AuditOutcome.DenyStale)
+return err(ERR_STALE)
+}
+let step=if delta==0{1}else{delta}
+n.value=n.value.wrap_add(step)
+n.node_gen=n.node_gen.wrap_add(1)
+n.last_actor=caller_id
+g.nodes[idx]=n
+g.tree_epoch=g.tree_epoch.wrap_add(1)
+rec.act_used+=1
+g.agents[slot]=rec
+record_audit(mut g,tick,caller_id,"ACT",target_node_id,AuditOutcome.Allow)
+return ok(n.value)
+}
+idx+=1
+}
+record_audit(mut g,tick,caller_id,"ACT",target_node_id,AuditOutcome.DenyStale)
+err(ERR_ENOENT)
+}
+/// Per-agent revocation: revokes ONLY `target_agent_id` without disturbing other concurrent agents.
+/// Requires supervisor `RIGHT_AGENT_DELEGATE`.
+pub fn revoke_agent(mut g:AgentGate,caller_id:Int,caller_cap:AgentCapHandle,target_agent_id:Int,tick:U64)->Res[(),Int]{
+match validate_handle(g,caller_cap,caller_id,RIGHT_AGENT_DELEGATE){
+ok(_)=>{}
+err(reason)=>{
+let out_reason=if reason==AuditOutcome.DenyRights{AuditOutcome.DenyEscalation}else{reason}
+record_audit(mut g,tick,caller_id,"REVOKE_AGENT",target_agent_id,out_reason)
+return err(ERR_EACCES)
+}
+}
+var i=0
+var found=false
+while i<g.agents.len(){
+if g.agents[i].agent_id==target_agent_id and g.agents[i].active{
+var rec=g.agents[i]
+rec.revoked=true
+g.agents[i]=rec
+found=true
+}
+i+=1
+}
+record_audit(mut g,tick,caller_id,"REVOKE_AGENT",target_agent_id,if found{AuditOutcome.Allow}else{AuditOutcome.DenyStale})
+if found{ok(())}else{err(ERR_ENOENT)}
+}
+/// Op 31: Global kill-epoch bump (revokes ALL agents in O(1)).
+/// Requires supervisor `RIGHT_AGENT_DELEGATE` — plain agents with `RIGHT_AGENT_ACT` are DENIED!
+pub fn bump_kill_epoch(mut g:AgentGate,caller_id:Int,caller_cap:AgentCapHandle,tick:U64)->Res[U64,Int]{
+match validate_handle(g,caller_cap,caller_id,RIGHT_AGENT_ACT|RIGHT_AGENT_DELEGATE){
+ok(_)=>{}
+err(reason)=>{
+let out_reason=if reason==AuditOutcome.DenyRights{AuditOutcome.DenyEscalation}else{reason}
+record_audit(mut g,tick,caller_id,"KILL_EPOCH_BUMP",0,out_reason)
+return err(ERR_EACCES)
+}
+}
+g.kill_epoch=g.kill_epoch.wrap_add(1)
+record_audit(mut g,tick,caller_id,"KILL_EPOCH_BUMP",0,AuditOutcome.Allow)
+ok(g.kill_epoch)
+}
+/// Ring 0 hardware F12 kill-switch: unconditionally bumps `kill_epoch` and logs the hardware event.
+pub fn hw_f12_kill_switch(mut g:AgentGate,tick:U64)->U64{
+g.kill_epoch=g.kill_epoch.wrap_add(1)
+record_audit(mut g,tick,0,"HW_F12_KILL",0,AuditOutcome.Allow)
+g.kill_epoch
+}
+/// Attempt to disable or clear the audit log: ALWAYS denied (`ERR_EACCES`), even for the supervisor,
+/// and the attempt itself is permanently recorded in the audit log.
+pub fn attempt_disable_audit(mut g:AgentGate,caller_id:Int,tick:U64)->Res[(),Int]{
+record_audit(mut g,tick,caller_id,"AUDIT_DISABLE",0,AuditOutcome.DenyAuditImmutable)
+err(ERR_EACCES)
+}
+test"AgentGate attack 1: forged capability handles rejected and audited"{
+var g=new_agent_gate()
+let sup=mint_supervisor(mut g,1,[1,2])
+let a_cap=delegate_agent(mut g,1,sup,10,RIGHT_AGENT_READ|RIGHT_AGENT_ACT,4,4,[1],100).unwrap()
+// 1. Out-of-bounds slot
+let forged_slot=AgentCapHandle{slot:99,gen:a_cap.gen,agent_id:10,epoch:1,rights:RIGHT_AGENT_READ|RIGHT_AGENT_ACT}
+assert agent_snapshot(mut g,10,forged_slot,101)==err(ERR_EACCES)
+// 2. Wrong generation
+let forged_gen=AgentCapHandle{slot:a_cap.slot,gen:a_cap.gen+1,agent_id:10,epoch:1,rights:RIGHT_AGENT_READ|RIGHT_AGENT_ACT}
+assert agent_act(mut g,10,forged_gen,0,0,1,102)==err(ERR_EACCES)
+// 3. Stolen handle presented by another agent (agent 20 using agent 10's handle)
+assert agent_act(mut g,20,a_cap,0,0,1,103)==err(ERR_EACCES)
+// 4. Forged escalated rights bit on handle
+let forged_rts=AgentCapHandle{slot:a_cap.slot,gen:a_cap.gen,agent_id:10,epoch:1,rights:RIGHT_AGENT_READ|RIGHT_AGENT_ACT|RIGHT_AGENT_DELEGATE}
+assert bump_kill_epoch(mut g,10,forged_rts,104)==err(ERR_EACCES)
+// Target node 0 was NEVER mutated by any forged request
+assert g.nodes[0].value==0
+// Every forged attempt is permanently recorded in the audit log
+assert g.audit_log.len()==5
+assert g.audit_log[1].outcome==AuditOutcome.DenyForged
+assert g.audit_log[2].outcome==AuditOutcome.DenyForged
+assert g.audit_log[3].outcome==AuditOutcome.DenyForged
+assert g.audit_log[4].outcome==AuditOutcome.DenyForged
+}
+test"AgentGate attack 2: per-agent revocation and global F12 kill-epoch revocation"{
+var g=new_agent_gate()
+let sup=mint_supervisor(mut g,1,[1])
+let a_cap=delegate_agent(mut g,1,sup,10,RIGHT_AGENT_READ|RIGHT_AGENT_ACT,4,4,[1],10).unwrap()
+let b_cap=delegate_agent(mut g,1,sup,20,RIGHT_AGENT_READ|RIGHT_AGENT_ACT,4,4,[1],11).unwrap()
+// Both agents succeed initially
+assert agent_act(mut g,10,a_cap,0,0,5,12)==ok(5)
+assert agent_act(mut g,20,b_cap,1,0,7,13)==ok(107)
+// Per-agent revoke of Agent A (10): A is denied, B continues working!
+assert revoke_agent(mut g,1,sup,10,14)==ok(())
+assert agent_act(mut g,10,a_cap,0,0,1,15)==err(ERR_EACCES)
+assert agent_snapshot(mut g,10,a_cap,16)==err(ERR_EACCES)
+assert agent_act(mut g,20,b_cap,1,0,3,17)==ok(110)
+// Hardware F12 kill-switch bumps kill_epoch -> revokes B as well in O(1)!
+let ep2=hw_f12_kill_switch(mut g,18)
+assert ep2==2
+assert agent_act(mut g,20,b_cap,1,0,1,19)==err(ERR_EACCES)
+assert agent_snapshot(mut g,20,b_cap,20)==err(ERR_EACCES)
+assert g.nodes[1].value==110
+}
+test"AgentGate attack 3: privilege escalation (cross-agent minting, kill-switch abuse, audit disable)"{
+var g=new_agent_gate()
+let sup=mint_supervisor(mut g,1,[1])
+let a_cap=delegate_agent(mut g,1,sup,10,RIGHT_AGENT_READ|RIGHT_AGENT_ACT,4,4,[1],10).unwrap()
+let ro_cap=delegate_agent(mut g,1,sup,11,RIGHT_AGENT_READ,4,4,[1],11).unwrap()
+// 1. Agent A tries to mint capabilities for Agent C (30) -> DENIED (DenyEscalation)
+assert delegate_agent(mut g,10,a_cap,30,RIGHT_AGENT_READ,2,2,[1],12)==err(ERR_EACCES)
+// 2. Read-only agent tries to act -> DENIED
+assert agent_act(mut g,11,ro_cap,0,0,1,13)==err(ERR_EACCES)
+// 3. Plain agent tries to bump global kill_epoch (revoke all agents) -> DENIED
+assert bump_kill_epoch(mut g,10,a_cap,14)==err(ERR_EACCES)
+assert g.kill_epoch==1
+// 4. Plain agent tries to revoke another agent -> DENIED
+assert revoke_agent(mut g,10,a_cap,11,15)==err(ERR_EACCES)
+// 5. Neither an agent NOR the supervisor can disable the audit log!
+let count_before=g.audit_log.len()
+assert attempt_disable_audit(mut g,10,16)==err(ERR_EACCES)
+assert attempt_disable_audit(mut g,1,17)==err(ERR_EACCES)
+assert g.audit_enabled
+assert g.audit_log.len()==count_before+2
+assert g.audit_log[count_before].outcome==AuditOutcome.DenyAuditImmutable
+assert g.audit_log[count_before+1].outcome==AuditOutcome.DenyAuditImmutable
+}
+test"AgentGate attack 4: quota exceeded blocks further actions and snapshots without mutating state"{
+var g=new_agent_gate()
+let sup=mint_supervisor(mut g,1,[1])
+let a_cap=delegate_agent(mut g,1,sup,10,RIGHT_AGENT_READ|RIGHT_AGENT_ACT,1,2,[1],10).unwrap()
+// Read quota = 1: 1st snapshot succeeds (omits excluded view 2, redacts secret node 2), 2nd -> ERR_QUOTA
+let snap=agent_snapshot(mut g,10,a_cap,11).unwrap()
+assert snap.len()==3
+assert snap[2].node_id==2 and snap[2].value==SECRET_REDACTED
+assert agent_snapshot(mut g,10,a_cap,12)==err(ERR_QUOTA)
+// Action quota = 2: 1st & 2nd succeed, 3rd -> ERR_QUOTA and node value stays 2
+assert agent_act(mut g,10,a_cap,0,1,1,13)==ok(1)
+assert agent_act(mut g,10,a_cap,0,2,1,14)==ok(2)
+assert agent_act(mut g,10,a_cap,0,3,1,15)==err(ERR_QUOTA)
+assert g.nodes[0].value==2
+// Excluded view & Secret node always denied; stale gen returns ERR_STALE
+let b_cap=delegate_agent(mut g,1,sup,20,RIGHT_AGENT_READ|RIGHT_AGENT_ACT,2,4,[1,2],16)
+// Supervisor only has view [1], so delegating view [1,2] fails escalation check!
+assert b_cap==err(ERR_EACCES)
+let b_ok=delegate_agent(mut g,1,sup,20,RIGHT_AGENT_READ|RIGHT_AGENT_ACT,2,4,[1],17).unwrap()
+assert agent_act(mut g,20,b_ok,2,0,1,18)==err(ERR_EACCES)
+assert agent_act(mut g,20,b_ok,3,0,1,19)==err(ERR_EACCES)
+assert agent_act(mut g,20,b_ok,0,1,1,20)==err(ERR_STALE)
+}
+test"AgentGate attack 5: two concurrent agents have isolated quotas and accurate audit attribution"{
+var g=new_agent_gate()
+let sup=mint_supervisor(mut g,1,[1])
+let a_cap=delegate_agent(mut g,1,sup,10,RIGHT_AGENT_READ|RIGHT_AGENT_ACT,3,2,[1],100).unwrap()
+let b_cap=delegate_agent(mut g,1,sup,20,RIGHT_AGENT_READ|RIGHT_AGENT_ACT,3,3,[1],101).unwrap()
+// Interleaved execution of Agent A (10) and Agent B (20)
+assert agent_act(mut g,10,a_cap,0,0,10,102)==ok(10)
+assert agent_act(mut g,20,b_cap,1,0,20,103)==ok(120)
+assert agent_act(mut g,10,a_cap,0,0,5,104)==ok(15)
+// Agent A hits quota (2), while Agent B still has 2 actions remaining!
+assert agent_act(mut g,10,a_cap,0,0,1,105)==err(ERR_QUOTA)
+assert agent_act(mut g,20,b_cap,1,0,30,106)==ok(150)
+assert agent_act(mut g,20,b_cap,0,0,5,107)==ok(20)
+assert g.nodes[0].last_actor==20
+assert g.nodes[1].last_actor==20
+// Verify audit log attribution: count entries per agent and verify monotonic seq/tick
+var a_allows=0
+var a_quota_denies=0
+var b_allows=0
+var prev_seq:U64=0
+for e in g.audit_log{
+assert e.seq==prev_seq+1
+prev_seq=e.seq
+if e.agent_id==10 and e.op_name=="ACT"{
+if e.outcome==AuditOutcome.Allow{a_allows+=1}
+if e.outcome==AuditOutcome.DenyQuota{a_quota_denies+=1}
+}
+if e.agent_id==20 and e.op_name=="ACT"and e.outcome==AuditOutcome.Allow{
+b_allows+=1
+}
+}
+assert a_allows==2 and a_quota_denies==1 and b_allows==3
+}
+prop"AgentGate audit log is strictly monotonic and quota is never exceeded"(n_ops:U8,quota_raw:U8){
+var g=new_agent_gate()
+let sup=mint_supervisor(mut g,1,[1])
+let q=(quota_raw%5).to[Int]()+1
+let cap=delegate_agent(mut g,1,sup,10,RIGHT_AGENT_READ|RIGHT_AGENT_ACT,q,q,[1],1).unwrap()
+let steps=(n_ops%10).to[Int]()
+var ok_acts=0
+var i=0
+while i<steps{
+let prev_len=g.audit_log.len()
+let res=agent_act(mut g,10,cap,0,0,1,(i+2).to[U64]())
+assert g.audit_enabled
+assert g.audit_log.len()==prev_len+1
+if res.is_ok(){
+ok_acts+=1
+}else{
+assert ok_acts==q
+}
+i+=1
+}
+assert ok_acts<=q
+assert g.nodes[0].value==ok_acts.to[U64]()
+}
