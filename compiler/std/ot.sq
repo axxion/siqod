@@ -4,7 +4,8 @@
 // (`hmtx`), `glyph_class` and the ligature carets (`GDEF`), `kern_pair` (the `kern` feature of `GPOS`, pair adjustment, formats 1 and 2). Integer arithmetic only,
 // so the same numbers on every target; the lookups are `!noalloc` (the compiler checks it) and none of them traps whatever the bytes are: every read is checked
 // against the length of its table, and a structure that does not fit reads as absent (glyph 0, class 0, no kern). No function recurses; every count that a loop
-// follows is bounded by the length of its table or by a constant below. Nothing is written about glyph outlines or shaping here (`GSUB`, marks, scripts: later).
+// follows is bounded by the length of its table or by a constant below. After `open` come `GSUB` (`gsub_plan`, `gsub_apply`: the substitutions of a run of glyphs) and `GPOS` (`gpos_plan`, `gpos_start`, `gpos_apply`, `gpos_finish`: advances and offsets in design units),
+// both over an `ot.GBuf`; the scripts' own rules (joining, the order of features) are the shapers', `std.shape_ar` for Arabic. Nothing here reads glyph outlines.
 /// Why a font could not be opened: the table (`sfnt` for the file's own directory), the offset in the file where it was found and what was wrong.
 @derive(Eq,Show)
 pub struct Err{
@@ -1163,8 +1164,12 @@ return err(ot.bad("GPOS",lo,"more than {ot.MAX_SUBTABLES} subtables of the kern 
 var sub=lo+ot.r16(d,ge,lo+6+2*q)
 if lt==9{
 let ext=sub
-if ot.r16(d,ge,ext)!=1 or ot.r16(d,ge,ext+2)!=2{
-return err(ot.bad("GPOS",ext,"an extension subtable that is not format 1 for a pair adjustment"))
+let et=ot.r16(d,ge,ext+2)
+if ot.r16(d,ge,ext)!=1 or et<1 or et>8{
+return err(ot.bad("GPOS",ext,"an extension subtable that is not format 1 for a lookup type from 1 to 8"))
+}
+if et!=2{
+continue
 }
 sub=ext+ot.r32(d,ge,ext+4)
 }
@@ -1189,13 +1194,47 @@ const MAX_NEST:Int=6
 const MAX_SEQ:Int=256
 /// A run of glyphs for `GSUB`, in logical order: the glyph numbers, the cluster each belongs to (a number the caller chose, usually the index of the first character), the feature mask each takes part
 /// in (a lookup applies to the glyphs whose mask has one of the bits of its stage), the `GDEF` class of each (0 none, 1 base, 2 ligature, 3 mark, 4 component; the caller gives it for a font with no class
-/// definitions) and a flag for the joiners and other ignorable characters (`zw` 1: a ZWJ, which neither a ligature nor a context passes, as the Arabic features ask; 3: a ZWNJ, which a ligature does not pass and a context does; 2: any other ignorable character, passed always; 0 none).
+/// definitions) and a flag for the joiners and other ignorable characters (`zw` 1: a ZWJ and 3: a ZWNJ, which neither a ligature nor the input of a context passes and the backtrack and lookahead of a context do, as the Arabic features ask; 2: any other ignorable character, passed always; 0 none).
 pub struct GBuf{
 pub gid:List[Int]
 pub cl:List[Int]
 pub mask:List[Int]
 pub cls:List[Int]
 pub zw:List[Int]
+/// What the substitutions leave for the positioning lookups, kept as the reference shaper does: for each glyph `lp`, a number with the id of the ligature it belongs to (bits 5 to 7), bit 4 when the glyph IS a ligature (bits 0 to 3 then its number
+/// of components; else the component of the ligature a mark sits on), and bit 12 when the glyph came from a multiple substitution (`ot.lig_id`, `ot.lig_comp`); `ser` counts the ids given out in the run.
+pub lp:List[Int]
+pub ser:Int
+/// Positions, filled by `gpos_start` once the substitutions are done (empty before): advance and offset of each glyph in design units, then what `GPOS` attaches (`at` the distance to the glyph attached to, 0 none, `ty` 1 mark 2 cursive).
+pub xa:List[Int]
+pub ya:List[Int]
+pub xo:List[Int]
+pub yo:List[Int]
+pub at:List[Int]
+pub ty:List[Int]
+}
+/// An empty run.
+pub fn gbuf()->ot.GBuf{
+ot.GBuf{gid:[],cl:[],mask:[],cls:[],zw:[],lp:[],ser:0,xa:[],ya:[],xo:[],yo:[],at:[],ty:[]}
+}
+/// The ligature id of a glyph's `lp` (0 for none), and the component of the ligature the glyph sits on (0 for a glyph that is itself a ligature or has none).
+pub fn lig_id(p:Int)->Int!noalloc{
+(p>>5)&7
+}
+pub fn lig_comp(p:Int)->Int!noalloc{
+if p&16!=0{
+0
+}else{
+p&15
+}
+}
+// The number of components a glyph stands for: those of a ligature, else 1.
+fn lig_num(p:Int)->Int!noalloc{
+if p&16!=0{
+p&15
+}else{
+1
+}
 }
 impl ot.GBuf{
 /// The number of glyphs.
@@ -1204,6 +1243,15 @@ self.gid.len()
 }
 /// Adds a glyph at the end.
 pub fn push(mut self,g:Int,cl:Int,mask:Int,cls:Int,zw:Int){
+if self.xa.len()==self.gid.len(){
+self.xa.push(0)
+self.ya.push(0)
+self.xo.push(0)
+self.yo.push(0)
+self.at.push(0)
+self.ty.push(0)
+}
+self.lp.push(0)
 self.gid.push(g)
 self.cl.push(cl)
 self.mask.push(mask)
@@ -1212,6 +1260,15 @@ self.zw.push(zw)
 }
 /// Puts a glyph in at `at`.
 pub fn put(mut self,at:Int,g:Int,cl:Int,mask:Int,cls:Int,zw:Int){
+if self.xa.len()==self.gid.len(){
+self.xa.insert(at,0)
+self.ya.insert(at,0)
+self.xo.insert(at,0)
+self.yo.insert(at,0)
+self.at.insert(at,0)
+self.ty.insert(at,0)
+}
+self.lp.insert(at,0)
 self.gid.insert(at,g)
 self.cl.insert(at,cl)
 self.mask.insert(at,mask)
@@ -1220,6 +1277,15 @@ self.zw.insert(at,zw)
 }
 /// Takes the glyph at `i` out.
 pub fn drop_at(mut self,i:Int){
+if self.xa.len()==self.gid.len(){
+self.xa.remove(i)
+self.ya.remove(i)
+self.xo.remove(i)
+self.yo.remove(i)
+self.at.remove(i)
+self.ty.remove(i)
+}
+self.lp.remove(i)
 self.gid.remove(i)
 self.cl.remove(i)
 self.mask.remove(i)
@@ -1286,6 +1352,11 @@ ge:Int
 ll:Int
 fl:Int
 mset:Int
+// GPOS: whether the lookups are positioning lookups, the direction of the run, the mask the lookup applies to and whether it passes a ZWJ by itself
+pos:Bool
+rtl:Bool
+lmask:Int
+azj:Bool
 }
 impl ot.Font{
 /// Whether the font has a `GDEF` glyph class definition (else a shaper gives the classes itself).
@@ -1297,6 +1368,10 @@ self.gd_class!=0
 /// the chosen language system lists for its features (the required feature too), once each, in the order of the lookup list, each with the bits of all the features of the stage that list it. A font with no
 /// `GSUB` gives a plan with empty stages. An `Err` says which part of the table does not fit (a count or an offset past the table, a lookup index past the lookup list, more than 4,096 lookups).
 pub fn gsub_plan(self,script:Int,lang:Int,spec:List[Int])->Res[ot.GPlan,ot.Err]{
+self.layout_plan("GSUB",script,lang,spec)
+}
+// The plan of a run for the layout table `table` (`GSUB` or `GPOS`): see `gsub_plan`.
+fn layout_plan(self,table:Str,script:Int,lang:Int,spec:List[Int])->Res[ot.GPlan,ot.Err]{
 var stages=0
 for v in spec{
 if v==-1{
@@ -1307,7 +1382,7 @@ var empty:List[Int]=[]
 for _ in 0..stages+1{
 empty.push(0)
 }
-let rg=match self.table_range("GSUB"){
+let rg=match self.table_range(table){
 some(r)=>r
 none=>return ok(ot.GPlan{stages:stages,ll:0,ge:0,st_start:empty,lk_off:[],lk_mask:[]})
 }
@@ -1315,20 +1390,20 @@ let d=self.data
 let go=rg.0
 let ge=go+rg.1
 if rg.1<10 or ot.r16(d,ge,go)!=1{
-return err(ot.bad("GSUB",go,"the table is short or its major version is not 1"))
+return err(ot.bad(table,go,"the table is short or its major version is not 1"))
 }
 let sl=ot.r16(d,ge,go+4)
 let fl=ot.r16(d,ge,go+6)
 let ll=ot.r16(d,ge,go+8)
 if sl<=0 or fl<=0 or ll<=0 or go+sl+2>ge or go+fl+2>ge or go+ll+2>ge{
-return err(ot.bad("GSUB",go+4,"the script, feature or lookup list is past the table"))
+return err(ot.bad(table,go+4,"the script, feature or lookup list is past the table"))
 }
 let slo=go+sl
 let flo=go+fl
 let llo=go+ll
 let ns=ot.r16(d,ge,slo)
 if ns<0 or slo+2+6*ns>ge{
-return err(ot.bad("GSUB",slo,"the script records do not fit"))
+return err(ot.bad(table,slo,"the script records do not fit"))
 }
 var script_at=-1
 var rank=0
@@ -1345,11 +1420,11 @@ script_at=slo+rel
 }
 let nfeat=ot.r16(d,ge,flo)
 if nfeat<0 or flo+2+6*nfeat>ge{
-return err(ot.bad("GSUB",flo,"the feature records do not fit"))
+return err(ot.bad(table,flo,"the feature records do not fit"))
 }
 let nl=ot.r16(d,ge,llo)
 if nl<0 or llo+2+2*nl>ge{
-return err(ot.bad("GSUB",llo,"the lookup offsets do not fit"))
+return err(ot.bad(table,llo,"the lookup offsets do not fit"))
 }
 var keys:List[Int]=[]
 var masks:List[Int]=[]
@@ -1357,7 +1432,7 @@ if script_at>=0{
 let dl=ot.r16(d,ge,script_at)
 let nlang=ot.r16(d,ge,script_at+2)
 if dl<0 or nlang<0 or script_at+4+6*nlang>ge{
-return err(ot.bad("GSUB",script_at,"the Script table does not fit"))
+return err(ot.bad(table,script_at,"the Script table does not fit"))
 }
 var lsys=-1
 if lang!=0{
@@ -1376,7 +1451,7 @@ lsys=script_at+dl
 if lsys>=0{
 let nf=ot.r16(d,ge,lsys+4)
 if nf<0 or lsys+6+2*nf>ge{
-return err(ot.bad("GSUB",lsys,"the feature indexes of the language system do not fit"))
+return err(ot.bad(table,lsys,"the feature indexes of the language system do not fit"))
 }
 let req=ot.r16(d,ge,lsys+2)
 var visited=0
@@ -1391,7 +1466,7 @@ let tag=ot.r32(d,ge,flo+2+6*fi)
 let ft=flo+ot.r16(d,ge,flo+2+6*fi+4)
 let nlk=ot.r16(d,ge,ft+2)
 if nlk<0 or ft+4+2*nlk>ge{
-return err(ot.bad("GSUB",ft,"the lookup indexes of a feature do not fit"))
+return err(ot.bad(table,ft,"the lookup indexes of a feature do not fit"))
 }
 var q=0
 var stage=0
@@ -1409,11 +1484,11 @@ let bit=spec[q+1]
 for z in 0..nlk{
 visited+=1
 if visited>ot.MAX_PLAN_LOOKUPS{
-return err(ot.bad("GSUB",ft,"more than {ot.MAX_PLAN_LOOKUPS} lookups listed by the features of the run"))
+return err(ot.bad(table,ft,"more than {ot.MAX_PLAN_LOOKUPS} lookups listed by the features of the run"))
 }
 let li=ot.r16(d,ge,ft+4+2*z)
 if li<0 or li>=nl{
-return err(ot.bad("GSUB",ft,"lookup {li} of {nl}"))
+return err(ot.bad(table,ft,"lookup {li} of {nl}"))
 }
 let key=stage*1048576+li
 var at=0
@@ -1446,7 +1521,7 @@ cur+=1
 let li=keys[t]&1048575
 let lo=llo+ot.r16(d,ge,llo+2+2*li)
 if lo+6>ge or lo<=llo{
-return err(ot.bad("GSUB",llo,"the Lookup table {li} does not fit"))
+return err(ot.bad(table,llo,"the Lookup table {li} does not fit"))
 }
 lk_off.push(lo)
 lk_mask.push(masks[t])
@@ -1486,10 +1561,17 @@ ok(st.applied)
 // Whether the glyph at `i` is passed over by a lookup with flags `fl` and mark filtering set `ms`: by class (ignore bases, ligatures, marks), by the mark filtering set or the mark attachment type; and, in a
 // context (`zw`), a joiner.
 fn g_skip(self,buf:ot.GBuf,i:Int,fl:Int,ms:Int,zw:Bool)->Bool{
-let c=buf.cls[i]
 if buf.zw[i]==2{
 return true
 }
+if self.g_cskip(buf,i,fl,ms){
+return true
+}
+zw and(buf.zw[i]==3 or buf.zw[i]==1)
+}
+// The part of `g_skip` that is about the class of the glyph: the ignore flags, the mark filtering set and the mark attachment type.
+fn g_cskip(self,buf:ot.GBuf,i:Int,fl:Int,ms:Int)->Bool{
+let c=buf.cls[i]
 if c==3{
 if fl&8!=0{
 return true
@@ -1509,20 +1591,21 @@ return true
 }else if c==2 and fl&4!=0{
 return true
 }
-zw and buf.zw[i]==3
+false
 }
 // The next glyph after `i` that is not passed over (the length of the buffer when there is none), and the previous one (-1).
-fn g_next(self,buf:ot.GBuf,i:Int,cx:ot.GCtx,zw:Bool)->Int{
+// For a positioning lookup `ctxm` says the glyphs are the backtrack or lookahead of a rule (a ZWJ is passed there, in the input only when the lookup passes it by itself).
+fn g_next(self,buf:ot.GBuf,i:Int,cx:ot.GCtx,zw:Bool,ctxm:Bool)->Int{
 var j=i+1
 let n=buf.len()
-while j<n and self.g_skip(buf,j,cx.fl,cx.mset,zw){
+while j<n and(if cx.pos{self.p_skip(buf,j,cx.fl,cx.mset,cx,ctxm)}else{self.g_skip(buf,j,cx.fl,cx.mset,zw)}){
 j+=1
 }
 j
 }
 fn g_prev(self,buf:ot.GBuf,i:Int,cx:ot.GCtx)->Int{
 var j=i-1
-while j>=0 and self.g_skip(buf,j,cx.fl,cx.mset,true){
+while j>=0 and(if cx.pos{self.p_skip(buf,j,cx.fl,cx.mset,cx,true)}else{self.g_skip(buf,j,cx.fl,cx.mset,true)}){
 j-=1
 }
 j
@@ -1557,7 +1640,7 @@ return[]
 }
 var k=1
 while k<cnt{
-let j=self.g_next(buf,mp[k-1],cx,true)
+let j=self.g_next(buf,mp[k-1],cx,false,false)
 if j>=buf.len()or not self.g_test(cx,mode,arr,aux,k-kofs,buf.gid[j]){
 return[]
 }
@@ -1573,7 +1656,7 @@ return false
 }
 var p=from
 for t in 0..cnt{
-p=if back{self.g_prev(buf,p,cx)}else{self.g_next(buf,p,cx,true)}
+p=if back{self.g_prev(buf,p,cx)}else{self.g_next(buf,p,cx,true,true)}
 if p<0 or p>=buf.len()or not self.g_test(cx,mode,arr,aux,t,buf.gid[p]){
 return false
 }
@@ -1648,7 +1731,13 @@ if fl<0 or ns<=0 or lo<=cx.ll{
 return
 }
 let ms=if fl&16!=0{ot.r16(d,cx.ge,lo+6+2*ns)}else{0}
-let c2=ot.GCtx{ge:cx.ge,ll:cx.ll,fl:fl,mset:ms}
+let c2=ot.GCtx{ge:cx.ge,ll:cx.ll,fl:fl,mset:ms,pos:cx.pos,rtl:cx.rtl,lmask:cx.lmask,azj:cx.azj}
+if cx.pos{
+if not self.g_cskip(buf,p,fl,ms){
+self.p_at(c2,lo,p,depth,mut buf,mut st)
+}
+return
+}
 if self.g_skip(buf,p,fl,ms,false){
 return
 }
@@ -1725,7 +1814,7 @@ if lt<1 or lt>8 or fl<0 or ns<=0{
 return
 }
 let ms=if fl&16!=0{ot.r16(d,ge,lo+6+2*ns)}else{0}
-let cx=ot.GCtx{ge:ge,ll:ll,fl:fl,mset:ms}
+let cx=ot.GCtx{ge:ge,ll:ll,fl:fl,mset:ms,pos:false,rtl:false,lmask:mask,azj:false}
 var i=0
 if lt==8{
 i=buf.len()-1
@@ -1822,10 +1911,16 @@ let cl=buf.cl[i]
 let mk=buf.mask[i]
 let zw=buf.zw[i]
 let cls=buf.cls[i]
+let lp0=buf.lp[i]
 self.g_set(mut buf,i,ot.r16(d,cx.ge,sq+2))
+if n>1{
+// the parts of one glyph: component numbers (when it is not in a ligature already) and the mark of the multiple substitution
+buf.lp[i]=if ot.lig_id(lp0)==0{4096}else{lp0|4096}
+}
 for t in 1..n{
 let g=ot.r16(d,cx.ge,sq+2+2*t)
 buf.put(i+t,g,cl,mk,if self.gd_class!=0{self.glyph_class(g)}else{cls},zw)
+buf.lp[i+t]=if ot.lig_id(lp0)==0{4096+(t&15)}else{lp0|4096}
 }
 i+n
 }
@@ -1868,7 +1963,7 @@ var mp:List[Int]=[i]
 var ok=true
 var k=1
 while k<cc{
-let j=self.g_next(buf,mp[k-1],cx,false)
+let j=self.g_next(buf,mp[k-1],cx,false,false)
 if j>=buf.len()or buf.gid[j]!=ot.r16(d,cx.ge,lg+4+2*(k-1)){
 ok=false
 break
@@ -1880,8 +1975,70 @@ if not ok{
 continue
 }
 buf.merge(i,mp[cc-1]+1)
+if cc==1{
 self.g_set(mut buf,i,glyph)
-if self.gd_class==0{
+buf.zw[i]=0
+return i+1
+}
+// a base and marks, or marks alone, that ligate stay a base or a mark; the others make a ligature with an id, and the marks between and after the parts take its components
+var base_lig=buf.cls[i]==1
+var mark_lig=buf.cls[i]==3
+var total=ot.lig_num(buf.lp[i])
+for t in 1..cc{
+if buf.cls[mp[t]]!=3{
+base_lig=false
+mark_lig=false
+}
+total+=ot.lig_num(buf.lp[mp[t]])
+}
+let is_lig=not base_lig and not mark_lig
+var id=0
+if is_lig{
+while id==0{
+id=buf.ser&7
+buf.ser+=1
+}
+}
+var last_id=ot.lig_id(buf.lp[i])
+var last_num=ot.lig_num(buf.lp[i])
+var so_far=last_num
+if is_lig{
+buf.lp[i]=id*32+16+(total&15)
+}else{
+buf.lp[i]=buf.lp[i]&61439
+}
+for t in 1..cc{
+if is_lig{
+for q in mp[t-1]+1..mp[t]{
+var comp=ot.lig_comp(buf.lp[q])
+if comp==0{
+comp=last_num
+}
+let nc=so_far-last_num+if comp<last_num{comp}else{last_num}
+buf.lp[q]=id*32+(nc&15)
+}
+}
+last_id=ot.lig_id(buf.lp[mp[t]])
+last_num=ot.lig_num(buf.lp[mp[t]])
+so_far+=last_num
+}
+if not mark_lig and last_id!=0{
+var q=mp[cc-1]+1
+while q<buf.len(){
+if ot.lig_id(buf.lp[q])!=last_id{
+break
+}
+let comp=ot.lig_comp(buf.lp[q])
+if comp==0{
+break
+}
+let nc=so_far-last_num+if comp<last_num{comp}else{last_num}
+buf.lp[q]=id*32+(nc&15)
+q+=1
+}
+}
+self.g_set(mut buf,i,glyph)
+if is_lig and self.gd_class==0{
 buf.cls[i]=2
 }
 buf.zw[i]=0
@@ -2098,5 +2255,653 @@ return-1
 }
 self.g_set(mut buf,i,ng)
 i
+}
+}
+// ---- GPOS: the positions of a run (9.815 step 4) ----
+/// The bit of a `spec` entry (with the bit of the glyphs) that says the feature passes a ZWJ by itself: a lookup listed by such a feature does not skip a ZWJ between the glyphs it relates (`mark`, `mkmk` in Arabic). The glyph masks never have it.
+pub const POS_MANUAL_JOINERS:Int=268435456
+// What a chain of attachments may be followed for (the reference stops at a nesting of 64).
+const MAX_CHAIN:Int=65
+// The coordinate of an Anchor table on one axis (0 x, 1 y) in design units: formats 1, 2 and 3 (the contour point and the device tables are not used); a format it does not know is the origin; NONE when the table does not fit.
+fn anchor_at(d:Bytes,end:Int,a:Int,axis:Int)->Int{
+let fmt=ot.r16(d,end,a)
+if fmt<0{
+return ot.NONE
+}
+if fmt<1 or fmt>3{
+return 0
+}
+let v=ot.r16(d,end,a+2+2*axis)
+if v<0{
+ot.NONE
+}else{
+ot.s16(v)
+}
+}
+// The reverse of a chain of cursive attachments that begins at `i`, when `i` gets a new parent: every link of the chain now points the other way and carries the cross offset of the link it replaces.
+fn p_reverse(mut buf:ot.GBuf,i:Int,new_parent:Int){
+let n=buf.len()
+var from:List[Int]=[]
+var chains:List[Int]=[]
+var types:List[Int]=[]
+var ended=false
+var cur=i
+while from.len()<n+1{
+let chain=buf.at[cur]
+let ty=buf.ty[cur]
+if chain==0 or ty&2==0{
+ended=true
+break
+}
+buf.at[cur]=0
+from.push(cur)
+chains.push(chain)
+types.push(ty)
+let j=cur+chain
+if j==new_parent or j<0 or j>=n{
+break
+}
+cur=j
+}
+let m=from.len()
+var k=m
+while k>0{
+k-=1
+if k==m-1 and not ended{
+continue
+}
+let a=from[k]
+let j=a+chains[k]
+buf.yo[j]=0-buf.yo[a]
+buf.at[j]=0-chains[k]
+buf.ty[j]=types[k]
+}
+}
+impl ot.Font{
+/// The plan of a run for `GPOS`: `gsub_plan` for the positioning table (the same `spec`, the same choice of script and language system, once each, in the order of the lookup list). Positioning is one stage: `spec` is
+/// `tag, bit, ..., -1` for it. A font with no `GPOS` gives a plan with an empty stage.
+pub fn gpos_plan(self,script:Int,lang:Int,spec:List[Int])->Res[ot.GPlan,ot.Err]{
+self.layout_plan("GPOS",script,lang,spec)
+}
+/// Begins the positions of a run: the advance of each glyph from `hmtx`, the other numbers 0, no attachments. Call it after the substitutions (`gsub_apply` and what the shaper does to the glyphs) and before `gpos_apply`.
+pub fn gpos_start(self,mut buf:ot.GBuf){
+let n=buf.len()
+buf.xa=[]
+buf.ya=[]
+buf.xo=[]
+buf.yo=[]
+buf.at=[]
+buf.ty=[]
+for i in 0..n{
+buf.xa.push(self.advance(buf.gid[i]))
+buf.ya.push(0)
+buf.xo.push(0)
+buf.yo.push(0)
+buf.at.push(0)
+buf.ty.push(0)
+}
+}
+/// Applies the lookups of stage `stage` of a `GPOS` plan to a run begun by `gpos_start`, one lookup after the other over the whole run: single, pair, cursive, mark to base, mark to ligature, mark to mark, context and
+/// chained context (the nested lookups are positioning lookups) and extension lookups, with the flags, the classes of `GDEF` and the mark filtering sets as in `gsub_apply`; `rtl` is the direction of the run (the order of
+/// the glyphs in `buf` is the logical one). Every number is an integer in design units. Returns how many subtables acted. A structure that does not fit inside a subtable only makes that subtable not apply; a plan
+/// that does not fit, or work past the limit of 300 steps per glyph and lookup, is an `Err`. The offsets of attached glyphs are not final until `gpos_finish`.
+pub fn gpos_apply(self,plan:ot.GPlan,stage:Int,rtl:Bool,mut buf:ot.GBuf)->Res[Int,ot.Err]{
+if stage<0 or stage>=plan.stages or plan.ll==0{
+return ok(0)
+}
+let n0=buf.len()
+if buf.xa.len()!=n0 or buf.lp.len()!=n0{
+return err(ot.bad("GPOS",0,"the positions of the run were not begun (`gpos_start`)"))
+}
+let first=plan.st_start[stage]
+let last=plan.st_start[stage+1]
+var st=ot.GState{ops:0,max_ops:20000+300*(n0+8)*(last-first+1),max_len:n0,applied:0,over:false}
+for k in first..last{
+self.p_run(plan.ll,plan.ge,plan.lk_off[k],plan.lk_mask[k],rtl,mut buf,mut st)
+if st.over{
+return err(ot.bad("GPOS",plan.lk_off[k],"the work of a stage went past its limit"))
+}
+self.p_bake(mut buf)
+}
+ok(st.applied)
+}
+/// Ends the positions: gives each attached glyph (a mark, or a glyph joined by a cursive connection) the offset of the glyph it is attached to, and the advances between them (`rtl` as in `gpos_apply`). Whatever a shaper
+/// changes in the advances (marks with no width, the joiners) it changes before this call. After it `at` and `ty` are 0.
+pub fn gpos_finish(self,rtl:Bool,mut buf:ot.GBuf){
+let n=buf.len()
+if buf.xa.len()!=n or buf.at.len()!=n{
+return
+}
+for i in 0..n{
+if buf.at[i]!=0{
+self.p_propagate(i,rtl,mut buf)
+}
+}
+}
+// Settles the vertical offsets of attached glyphs when a lookup is done, as the reference shaper's results show it does: a glyph attached (to a base, a ligature, a mark, or by a cursive connection) takes the vertical offset of
+// the glyph it is attached to as that glyph is then, once (bit 4 of `ty`); what a later lookup does to the other glyph does not move it. The horizontal offsets wait for `gpos_finish`, which has the advances.
+fn p_bake(self,mut buf:ot.GBuf){
+let n=buf.len()
+for i in 0..n{
+if buf.at[i]==0 or buf.ty[i]&4!=0{
+continue
+}
+var path:List[Int]=[]
+var cur=i
+while path.len()<ot.MAX_CHAIN{
+let chain=buf.at[cur]
+if chain==0 or buf.ty[cur]&4!=0{
+break
+}
+let j=cur+chain
+if j<0 or j>=n or path.contains(cur){
+break
+}
+path.push(cur)
+cur=j
+}
+var k=path.len()
+while k>0{
+k-=1
+let a=path[k]
+let b=a+buf.at[a]
+buf.yo[a]=buf.yo[a]+buf.yo[b]
+buf.ty[a]=buf.ty[a]|4
+}
+}
+}
+// The offsets of the glyph `i` with those of the chain of glyphs it is attached to: the glyph at the end of the chain first.
+fn p_propagate(self,i:Int,rtl:Bool,mut buf:ot.GBuf){
+let n=buf.len()
+var from:List[Int]=[]
+var to:List[Int]=[]
+var cur=i
+while from.len()<ot.MAX_CHAIN{
+let chain=buf.at[cur]
+if chain==0{
+break
+}
+buf.at[cur]=0
+let j=cur+chain
+if j<0 or j>=n{
+break
+}
+from.push(cur)
+to.push(j)
+cur=j
+}
+var k=from.len()
+while k>0{
+k-=1
+let a=from[k]
+let b=to[k]
+if buf.ty[a]&3==1{
+var x=buf.xo[a]+buf.xo[b]
+var y=buf.yo[a]
+if buf.ty[a]&4==0{
+y=y+buf.yo[b]
+}
+if b<a{
+if rtl{
+for q in b+1..a+1{
+x=x+buf.xa[q]
+y=y+buf.ya[q]
+}
+}else{
+for q in b..a{
+x=x-buf.xa[q]
+y=y-buf.ya[q]
+}
+}
+}
+buf.xo[a]=x
+buf.yo[a]=y
+}else if buf.ty[a]&4==0{
+buf.yo[a]=buf.yo[a]+buf.yo[b]
+}
+}
+}
+// One lookup over the whole run, forward.
+fn p_run(self,ll:Int,ge:Int,lo:Int,mask:Int,rtl:Bool,mut buf:ot.GBuf,mut st:ot.GState){
+let d=self.data
+let lt=ot.r16(d,ge,lo)
+let fl=ot.r16(d,ge,lo+2)
+let ns=ot.r16(d,ge,lo+4)
+if lt<1 or lt>9 or fl<0 or ns<=0{
+return
+}
+let ms=if fl&16!=0{ot.r16(d,ge,lo+6+2*ns)}else{0}
+let lm=mask-(mask&ot.POS_MANUAL_JOINERS)
+let cx=ot.GCtx{ge:ge,ll:ll,fl:fl,mset:ms,pos:true,rtl:rtl,lmask:lm,azj:mask&ot.POS_MANUAL_JOINERS==0}
+var i=0
+while i<buf.len()and not st.over{
+if buf.mask[i]&lm==0 or self.g_cskip(buf,i,fl,ms){
+i+=1
+continue
+}
+let r=self.p_at(cx,lo,i,0,mut buf,mut st)
+if r>i{
+i=r
+}else{
+i+=1
+}
+}
+}
+// Whether the glyph at `i` is passed over when a positioning lookup looks for the glyph next to another: by class and flags, a ZWNJ and any other ignorable always, a ZWJ when the lookup does not pass it by itself or in a context.
+fn p_skip(self,buf:ot.GBuf,i:Int,fl:Int,ms:Int,cx:ot.GCtx,ctxm:Bool)->Bool{
+let z=buf.zw[i]
+if z==2 or z==3 or(z==1 and(cx.azj or ctxm)){
+return true
+}
+self.g_cskip(buf,i,fl,ms)
+}
+// The next glyph after `i` that the lookup looks at (the length of the run when there is none: a glyph that is not passed over but is not in the lookup's mask ends the search), and the previous one (-1).
+fn p_next(self,buf:ot.GBuf,i:Int,fl:Int,ms:Int,cx:ot.GCtx)->Int{
+let n=buf.len()
+var j=i+1
+while j<n{
+if not self.p_skip(buf,j,fl,ms,cx,false){
+if buf.mask[j]&cx.lmask==0{
+return n
+}
+return j
+}
+j+=1
+}
+n
+}
+fn p_prev(self,buf:ot.GBuf,i:Int,fl:Int,ms:Int,cx:ot.GCtx)->Int{
+var j=i-1
+while j>=0{
+if not self.p_skip(buf,j,fl,ms,cx,false){
+if buf.mask[j]&cx.lmask==0{
+return-1
+}
+return j
+}
+j-=1
+}
+-1
+}
+// The first subtable of the lookup at `lo` that acts on the glyph at `i`: the glyph that follows what it did (what the lookup goes on from), or -1.
+fn p_at(self,cx:ot.GCtx,lo:Int,i:Int,depth:Int,mut buf:ot.GBuf,mut st:ot.GState)->Int{
+let d=self.data
+let lt=ot.r16(d,cx.ge,lo)
+let ns=ot.r16(d,cx.ge,lo+4)
+if lt<1 or lt>9 or ns<=0{
+return-1
+}
+for q in 0..ns{
+if q>=ot.MAX_SUBTABLES{
+break
+}
+st.ops+=1
+if st.ops>st.max_ops{
+st.over=true
+return-1
+}
+let rel=ot.r16(d,cx.ge,lo+6+2*q)
+if rel<=0{
+break
+}
+var sub=lo+rel
+var ty=lt
+if lt==9{
+if ot.r16(d,cx.ge,sub)!=1{
+continue
+}
+ty=ot.r16(d,cx.ge,sub+2)
+let eo=ot.r32(d,cx.ge,sub+4)
+if eo<=0 or ty<1 or ty>8{
+continue
+}
+sub=sub+eo
+}
+if sub>=cx.ge{
+continue
+}
+var r=-1
+if ty==1{
+r=self.p_single(cx,sub,i,mut buf)
+}else if ty==2{
+r=self.p_pair(cx,sub,i,mut buf)
+}else if ty==3{
+r=self.p_cursive(cx,sub,i,mut buf)
+}else if ty>=4 and ty<=6{
+r=self.p_attach(cx,sub,i,ty,mut buf)
+}else if ty==7{
+r=self.g_context(cx,sub,i,depth,mut buf,mut st)
+}else{
+r=self.g_chain(cx,sub,i,depth,mut buf,mut st)
+}
+if r>=0{
+st.applied+=1
+return r
+}
+if st.over{
+return-1
+}
+}
+-1
+}
+// Adds the ValueRecord at `vr` (format `f`: bit 1 XPlacement, 2 YPlacement, 4 XAdvance, 8 YAdvance, then four bits for device tables, whose fields are skipped) to the position of glyph `i`. The runs are horizontal, where the
+// reference shaper does not apply YAdvance (it is the advance of vertical text), so it is read past and not added. False when the record does not fit.
+fn p_value(self,cx:ot.GCtx,vr:Int,f:Int,i:Int,mut buf:ot.GBuf)->Bool{
+if f==0{
+return true
+}
+let d=self.data
+if vr<0 or vr+ot.value_size(f)>cx.ge{
+return false
+}
+var at=vr
+if f&1!=0{
+buf.xo[i]=buf.xo[i]+ot.s16(ot.r16(d,cx.ge,at))
+at+=2
+}
+if f&2!=0{
+buf.yo[i]=buf.yo[i]+ot.s16(ot.r16(d,cx.ge,at))
+at+=2
+}
+if f&4!=0{
+buf.xa[i]=buf.xa[i]+ot.s16(ot.r16(d,cx.ge,at))
+}
+true
+}
+// Type 1: one ValueRecord for every covered glyph (format 1) or one for each (format 2).
+fn p_single(self,cx:ot.GCtx,sub:Int,i:Int,mut buf:ot.GBuf)->Int{
+let d=self.data
+let fmt=ot.r16(d,cx.ge,sub)
+let cov=ot.r16(d,cx.ge,sub+2)
+let f=ot.r16(d,cx.ge,sub+4)
+if cov<=0 or f<0 or f>255{
+return-1
+}
+let ci=ot.coverage_index(d,cx.ge,sub+cov,buf.gid[i])
+if ci<0{
+return-1
+}
+var vr=-1
+if fmt==1{
+vr=sub+6
+}else if fmt==2{
+if ci>=ot.r16(d,cx.ge,sub+6){
+return-1
+}
+vr=sub+8+ci*ot.value_size(f)
+}
+if vr<0 or not self.p_value(cx,vr,f,i,mut buf){
+return-1
+}
+i+1
+}
+// Type 2: the pair of the glyph and the next one the lookup looks at. When the second glyph has a record of its own the search goes on after it, else from it.
+fn p_pair(self,cx:ot.GCtx,sub:Int,i:Int,mut buf:ot.GBuf)->Int{
+let d=self.data
+let fmt=ot.r16(d,cx.ge,sub)
+let cov=ot.r16(d,cx.ge,sub+2)
+let f1=ot.r16(d,cx.ge,sub+4)
+let f2=ot.r16(d,cx.ge,sub+6)
+if cov<=0 or f1<0 or f2<0 or f1>255 or f2>255{
+return-1
+}
+let ci=ot.coverage_index(d,cx.ge,sub+cov,buf.gid[i])
+if ci<0{
+return-1
+}
+let j=self.p_next(buf,i,cx.fl,cx.mset,cx)
+if j>=buf.len(){
+return-1
+}
+let s1=ot.value_size(f1)
+let s2=ot.value_size(f2)
+var r1=-1
+if fmt==1{
+if ci>=ot.r16(d,cx.ge,sub+8){
+return-1
+}
+let rel=ot.r16(d,cx.ge,sub+10+2*ci)
+if rel<=0{
+return-1
+}
+let ps=sub+rel
+let cnt=ot.r16(d,cx.ge,ps)
+let rec=2+s1+s2
+var lo=0
+var hi=cnt
+while lo<hi{
+let mid=(lo+hi)>>1
+let g2=ot.r16(d,cx.ge,ps+2+rec*mid)
+if g2<0{
+return-1
+}
+if g2==buf.gid[j]{
+r1=ps+2+rec*mid+2
+break
+}
+if g2<buf.gid[j]{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+}else if fmt==2{
+let o1=ot.r16(d,cx.ge,sub+8)
+let o2=ot.r16(d,cx.ge,sub+10)
+let n1=ot.r16(d,cx.ge,sub+12)
+let n2=ot.r16(d,cx.ge,sub+14)
+if o1<=0 or o2<=0 or n1<=0 or n2<=0{
+return-1
+}
+let c1=ot.class_of(d,cx.ge,sub+o1,buf.gid[i])
+let c2=ot.class_of(d,cx.ge,sub+o2,buf.gid[j])
+if c1>=n1 or c2>=n2{
+return-1
+}
+r1=sub+16+(c1*n2+c2)*(s1+s2)
+}
+if r1<0 or r1+s1+s2>cx.ge{
+return-1
+}
+self.p_value(cx,r1,f1,i,mut buf)
+self.p_value(cx,r1+s1,f2,j,mut buf)
+if f2!=0{
+j+1
+}else{
+j
+}
+}
+// Type 3: the glyph's entry anchor meets the exit anchor of the glyph before it the lookup looks at. Which of the two is the parent depends on the flag `RightToLeft`.
+fn p_cursive(self,cx:ot.GCtx,sub:Int,i:Int,mut buf:ot.GBuf)->Int{
+let d=self.data
+if ot.r16(d,cx.ge,sub)!=1{
+return-1
+}
+let cov=ot.r16(d,cx.ge,sub+2)
+let cnt=ot.r16(d,cx.ge,sub+4)
+if cov<=0 or cnt<=0{
+return-1
+}
+let ci=ot.coverage_index(d,cx.ge,sub+cov,buf.gid[i])
+if ci<0 or ci>=cnt{
+return-1
+}
+let entry=ot.r16(d,cx.ge,sub+6+4*ci)
+if entry<=0{
+return-1
+}
+let p=self.p_prev(buf,i,cx.fl,cx.mset,cx)
+if p<0{
+return-1
+}
+let cp=ot.coverage_index(d,cx.ge,sub+cov,buf.gid[p])
+if cp<0 or cp>=cnt{
+return-1
+}
+let exit=ot.r16(d,cx.ge,sub+6+4*cp+2)
+if exit<=0{
+return-1
+}
+let ex=ot.anchor_at(d,cx.ge,sub+exit,0)
+let ey=ot.anchor_at(d,cx.ge,sub+exit,1)
+let nx=ot.anchor_at(d,cx.ge,sub+entry,0)
+let ny=ot.anchor_at(d,cx.ge,sub+entry,1)
+if ex==ot.NONE or ey==ot.NONE or nx==ot.NONE or ny==ot.NONE{
+return-1
+}
+if cx.rtl{
+let dd=ex+buf.xo[p]
+buf.xa[p]=buf.xa[p]-dd
+buf.xo[p]=buf.xo[p]-dd
+buf.xa[i]=nx+buf.xo[i]
+}else{
+buf.xa[p]=ex+buf.xo[p]
+let dd=nx+buf.xo[i]
+buf.xa[i]=buf.xa[i]-dd
+buf.xo[i]=buf.xo[i]-dd
+}
+var child=p
+var parent=i
+var yoff=ny-ey
+if cx.fl&1==0{
+child=i
+parent=p
+yoff=0-yoff
+}
+ot.p_reverse(mut buf,child,parent)
+buf.ty[child]=2
+buf.at[child]=parent-child
+buf.yo[child]=yoff
+if buf.at[parent]==0-buf.at[child]{
+buf.at[parent]=0
+buf.yo[parent]=0
+}
+i+1
+}
+// The base a mark attaches to in a mark-to-base lookup: the nearest glyph before `i` that is not a mark, except that a glyph which is a later part of a multiple substitution is passed over, for the part before it, when this
+// subtable's base Coverage (at `cov`) does not have it.
+fn p_base(self,buf:ot.GBuf,i:Int,cx:ot.GCtx,cov:Int)->Int{
+var j=i-1
+while j>=0{
+if not self.p_skip(buf,j,8,0,cx,false){
+if buf.mask[j]&cx.lmask==0{
+return-1
+}
+let p=buf.lp[j]
+if p&4096==0 or ot.lig_comp(p)==0 or(j>0 and ot.lig_id(p)!=ot.lig_id(buf.lp[j-1]))or ot.coverage_index(self.data,cx.ge,cov,buf.gid[j])>=0{
+return j
+}
+}
+j-=1
+}
+-1
+}
+// Types 4, 5 and 6 (`kind`): the mark at `i` goes to the anchor of the base, of a component of the ligature, or of the mark before it. They share a layout: mark Coverage, base Coverage, the number of mark classes, the mark array and
+// the array of bases, ligatures or marks. The base is the nearest glyph before the mark that is not a mark (types 4 and 5) or is a mark the lookup's own flags do not skip (type 6).
+fn p_attach(self,cx:ot.GCtx,sub:Int,i:Int,kind:Int,mut buf:ot.GBuf)->Int{
+let d=self.data
+if ot.r16(d,cx.ge,sub)!=1{
+return-1
+}
+let mc=ot.r16(d,cx.ge,sub+2)
+let bc=ot.r16(d,cx.ge,sub+4)
+let cc=ot.r16(d,cx.ge,sub+6)
+let ma=ot.r16(d,cx.ge,sub+8)
+let ba=ot.r16(d,cx.ge,sub+10)
+if mc<=0 or bc<=0 or cc<0 or ma<=0 or ba<=0{
+return-1
+}
+let mi=ot.coverage_index(d,cx.ge,sub+mc,buf.gid[i])
+if mi<0{
+return-1
+}
+var p=-1
+if kind==6{
+p=self.p_prev(buf,i,cx.fl&65521,cx.mset,cx)
+}else if kind==4{
+p=self.p_base(buf,i,cx,sub+bc)
+}else{
+p=self.p_prev(buf,i,8,0,cx)
+}
+if p<0{
+return-1
+}
+if kind==6{
+// marks of the same base, of the same component of a ligature, or one of them is a ligature itself
+if buf.cls[p]!=3{
+return-1
+}
+let id1=ot.lig_id(buf.lp[i])
+let id2=ot.lig_id(buf.lp[p])
+let c1=ot.lig_comp(buf.lp[i])
+let c2=ot.lig_comp(buf.lp[p])
+var good=false
+if id1==id2{
+good=id1==0 or c1==c2
+}else{
+good=(id1!=0 and c1==0)or(id2!=0 and c2==0)
+}
+if not good{
+return-1
+}
+}
+let bi=ot.coverage_index(d,cx.ge,sub+bc,buf.gid[p])
+if bi<0{
+return-1
+}
+let arr0=sub+ba
+let nb=ot.r16(d,cx.ge,arr0)
+if bi>=nb{
+return-1
+}
+var arr=arr0
+var row=arr0+2+2*cc*bi
+if kind==5{
+let rel=ot.r16(d,cx.ge,arr0+2+2*bi)
+if rel<=0{
+return-1
+}
+arr=arr0+rel
+let comps=ot.r16(d,cx.ge,arr)
+if comps<=0{
+return-1
+}
+var comp=comps-1
+let mark_comp=ot.lig_comp(buf.lp[i])
+if ot.lig_id(buf.lp[p])!=0 and ot.lig_id(buf.lp[p])==ot.lig_id(buf.lp[i])and mark_comp>0{
+comp=if mark_comp<comps{mark_comp}else{comps}-1
+}
+row=arr+2+2*cc*comp
+}
+let marr=sub+ma
+if mi>=ot.r16(d,cx.ge,marr){
+return-1
+}
+let mrec=marr+2+4*mi
+let klass=ot.r16(d,cx.ge,mrec)
+let manc=ot.r16(d,cx.ge,mrec+2)
+if klass<0 or manc<0 or klass>=cc{
+return-1
+}
+let goff=ot.r16(d,cx.ge,row+2*klass)
+if goff<=0{
+return-1
+}
+var mx=0
+var my=0
+if manc>0{
+mx=ot.anchor_at(d,cx.ge,marr+manc,0)
+my=ot.anchor_at(d,cx.ge,marr+manc,1)
+}
+let bx=ot.anchor_at(d,cx.ge,arr+goff,0)
+let by=ot.anchor_at(d,cx.ge,arr+goff,1)
+if mx==ot.NONE or my==ot.NONE or bx==ot.NONE or by==ot.NONE{
+return-1
+}
+buf.xo[i]=bx-mx
+buf.yo[i]=by-my
+buf.ty[i]=1
+buf.at[i]=p-i
+i+1
 }
 }
