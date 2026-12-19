@@ -138,6 +138,19 @@ cv:List[Int]
 // The label of the text of a `Str` constant (-1: the value is no text constant).
 strl:List[Int]
 blab:List[Int]
+// Where a value lives: its first register and, for two words, its second (-1: in its slot of the frame). The registers are the saved ones (s0 to s11): a call keeps them, the function that uses one saves it.
+rg:List[Int]
+rg2:List[Int]
+// How many times a value is read, and whether it is a comparison that the branch ending its block uses alone (the branch tests the register the comparison left, nothing is stored).
+uses:List[Int]
+fused:List[Bool]
+// The saved registers the function uses and where it keeps them.
+saved:List[Int]
+savoff:Int
+// The first and last position of the life of each value (the order of the code), and whether the registers cannot be given out in this function.
+ist:List[Int]
+ien:List[Int]
+noregs:Bool
 // The bytes of outgoing arguments on the stack the function needs.
 outb:Int
 frame:Int
@@ -227,9 +240,18 @@ return
 self.li(T6,delta&M32)
 self.p(rv64.add(SP,SP,T6))
 }
+// `rd` = `rs` (nothing when they are the same register).
+fn mvr(mut self,rd:Int,rs:Int){
+if rd!=rs{
+self.p(rv64.addi(rd,rs,0))
+}
+}
 // The pair of value `v` into `lo` and `hi`.
 fn ld_pair(mut self,lo:Int,hi:Int,v:Int){
-if self.strl[v]>=0{
+if self.rg[v]>=0{
+self.mvr(lo,self.rg[v])
+self.mvr(hi,self.rg2[v])
+}else if self.strl[v]>=0{
 self.la(lo,self.strl[v])
 self.li(hi,self.cv[v])
 }else if self.isc[v]{
@@ -242,18 +264,67 @@ self.mem(false,hi,self.off[v]+4)
 }
 }
 fn ld_word(mut self,r:Int,v:Int){
-if self.isc[v]{
+if self.rg[v]>=0{
+self.mvr(r,self.rg[v])
+}else if self.isc[v]{
 self.li(r,self.cv[v]&M32)
 }else{
 self.mem(false,r,self.off[v])
 }
 }
 fn st_pair(mut self,v:Int,lo:Int,hi:Int){
+if self.rg[v]>=0{
+self.mvr(self.rg[v],lo)
+self.mvr(self.rg2[v],hi)
+}else{
 self.mem(true,lo,self.off[v])
 self.mem(true,hi,self.off[v]+4)
 }
+}
 fn st_word(mut self,v:Int,r:Int){
+if self.rg[v]>=0{
+self.mvr(self.rg[v],r)
+}else{
 self.mem(true,r,self.off[v])
+}
+}
+// The registers an operation reads value `v` from: its own when it lives in registers, else the temporaries it is loaded into. And the registers it writes its result to: its own, else the temporaries it is stored from (`fin_pair`, `fin_word`).
+fn src_pair(mut self,v:Int,tl:Int,th:Int)->(Int,Int){
+if self.rg[v]>=0{
+return(self.rg[v],self.rg2[v])
+}
+self.ld_pair(tl,th,v)
+(tl,th)
+}
+fn src_word(mut self,v:Int,t:Int)->Int{
+if self.rg[v]>=0{
+return self.rg[v]
+}
+self.ld_word(t,v)
+t
+}
+fn dst_pair(self,v:Int,tl:Int,th:Int)->(Int,Int){
+if self.rg[v]>=0{
+return(self.rg[v],self.rg2[v])
+}
+(tl,th)
+}
+fn dst_word(self,v:Int,t:Int)->Int{
+if self.rg[v]>=0{
+return self.rg[v]
+}
+t
+}
+fn fin_pair(mut self,v:Int,lo:Int,hi:Int){
+if self.rg[v]<0{
+self.st_pair(v,lo,hi)
+}
+}
+// A comparison that its branch uses alone is not stored: the branch reads the register.
+fn fin_word(mut self,v:Int,r:Int){
+if self.rg[v]<0 and not self.fused[v]{
+self.st_word(v,r)
+}
 }
 // The label of the stub that reports `msg` and ends the machine.
 fn trap(mut self,msg:Str)->Int{
@@ -612,6 +683,17 @@ self.neg_pair(A2,A3)
 self.bind(lb)
 // Restoring division of the magnitudes: n = a1:a0, d = a3:a2, quotient a5:a4, remainder t1:t0, a count in t2; the mode moves to a7.
 self.p(rv64.addi(A7,A4,0))
+// Two magnitudes of 32 bits (the usual case): one hardware division, no loop.
+let slow=self.label()
+let lfin=self.label()
+self.p(rv64.or_(T0,A1,A3))
+self.br(rv64.BNE,T0,X0,slow)
+self.p(rv64.divu(A4,A0,A2))
+self.p(rv64.remu(T0,A0,A2))
+self.p(rv64.addi(A5,X0,0))
+self.p(rv64.addi(T1,X0,0))
+self.jmp(lfin)
+self.bind(slow)
 self.p(rv64.addi(A4,X0,0))
 self.p(rv64.addi(A5,X0,0))
 self.p(rv64.addi(T0,X0,0))
@@ -644,6 +726,7 @@ self.p(rv64.ori(A4,A4,1))
 self.bind(lskip)
 self.p(rv64.addi(T2,T2,-1))
 self.br(rv64.BNE,T2,X0,lop)
+self.bind(lfin)
 self.br(rv64.BNE,A7,X0,lr)
 self.p(rv64.addi(A0,A4,0))
 self.p(rv64.addi(A1,A5,0))
@@ -765,9 +848,198 @@ self.jmp(self.blab[b])
 }
 fn epilogue(mut self){
 let fr=self.frame
+for k in 0..self.saved.len(){
+self.mem(false,self.saved[k],self.savoff+4*k)
+}
 self.mem(false,RA,fr-4)
 self.sp_add(fr)
 self.p(rv64.ret())
+}
+// A read of value `x` at position `at`.
+fn touch(mut self,x:Int,at:Int){
+self.uses.set(x,self.uses[x]+1)
+if not self.isc[x]{
+if self.ien[x]<at{
+self.ien.set(x,at)
+}
+if self.ist[x]>at{
+self.noregs=true
+}
+}
+}
+// The registers of the function: each value of one or two words that is not a constant lives from its definition to its last read (the order of the code), a value that lives into a loop to the end of the loop, a block parameter from the first jump that sets it; the values are given the saved registers by a linear scan, the others stay in the frame. A comparison that the branch ending its block reads alone needs none.
+fn allocate(mut self,f:sir.Func){
+let nv=f.values.len()
+var pos=0
+var bstart:List[Int]=[]
+var tpos:List[Int]=[]
+for b in f.blocks{
+bstart.push(pos)
+for p in b.params{
+self.ist.set(p,pos)
+self.ien.set(p,pos)
+}
+pos+=1
+for i in b.insts{
+if not self.isc[i]{
+self.ist.set(i,pos)
+self.ien.set(i,pos)
+}
+pos+=1
+}
+tpos.push(pos)
+pos+=1
+}
+var loops:List[(Int,Int)]=[]
+for bi in 0..f.blocks.len(){
+let b=f.blocks[bi]
+var at=bstart[bi]
+for i in b.insts{
+at+=1
+match f.values[i].def{
+DInst(inst)=>{
+for x in operands_of(inst){
+self.touch(x,at)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match b.term{
+some(t)=>{
+match t{
+TJump(tb,args)=>{
+for a in args{
+self.touch(a,tpos[bi])
+}
+for p in f.blocks[tb].params{
+if self.ist[p]>tpos[bi]{
+self.ist.set(p,tpos[bi])
+}
+}
+if tb<=bi{
+loops.push((bstart[tb],tpos[bi]))
+}
+}
+TBranch(c,tb,targs,fb,fargs)=>{
+self.touch(c,tpos[bi])
+for a in targs{
+self.touch(a,tpos[bi])
+}
+for a in fargs{
+self.touch(a,tpos[bi])
+}
+for p in f.blocks[tb].params{
+if self.ist[p]>tpos[bi]{
+self.ist.set(p,tpos[bi])
+}
+}
+for p in f.blocks[fb].params{
+if self.ist[p]>tpos[bi]{
+self.ist.set(p,tpos[bi])
+}
+}
+if tb<=bi{
+loops.push((bstart[tb],tpos[bi]))
+}
+if fb<=bi{
+loops.push((bstart[fb],tpos[bi]))
+}
+}
+TSwitch(x,cases,d)=>{
+self.touch(x,tpos[bi])
+for c in cases{
+if c.1<=bi{
+loops.push((bstart[c.1],tpos[bi]))
+}
+}
+if d<=bi{
+loops.push((bstart[d],tpos[bi]))
+}
+}
+TReturn(x)=>self.touch(x,tpos[bi])
+TTrap(_,_)=>{}
+TUnreachable=>{}
+}
+// A comparison read by the branch of its block and nothing else.
+match t{
+TBranch(c,_,_,_,_)=>{
+if self.uses[c]==1 and not b.insts.is_empty()and b.insts[b.insts.len()-1]==c and self.kind[c]==K_WORD{
+match f.values[c].def{
+DInst(IBin(op,_,_))=>{
+if is_compare(op){
+self.fused.set(c,true)
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+// A value that lives into a loop lives to its end.
+var changed=true
+while changed{
+changed=false
+for l in loops{
+for v in 0..nv{
+if self.ist[v]>=0 and self.ist[v]<l.0 and self.ien[v]>=l.0 and self.ien[v]<l.1{
+self.ien.set(v,l.1)
+changed=true
+}
+}
+}
+}
+if self.noregs{
+return
+}
+var byp:List[List[Int]]=[]
+for _k in 0..pos+1{
+byp.push([])
+}
+for v in 0..nv{
+if self.ist[v]>=0 and not self.fused[v]and(self.kind[v]==K_WORD or two(self.kind[v])){
+byp[self.ist[v]].push(v)
+}
+}
+var free:List[Int]=[27,26,25,24,23,22,21,20,19,18,9,8]
+var active:List[Int]=[]
+for p in 0..pos{
+var keep:List[Int]=[]
+for a in active{
+if self.ien[a]<p{
+free.push(self.rg[a])
+if self.rg2[a]>=0{
+free.push(self.rg2[a])
+}
+}else{
+keep.push(a)
+}
+}
+active=keep
+for v in byp[p]{
+let need=if self.kind[v]==K_WORD{1}else{2}
+if free.len()>=need{
+let r=free.pop().unwrap_or(0)
+self.rg.set(v,r)
+if not self.saved.contains(r){
+self.saved.push(r)
+}
+if need==2{
+let r2=free.pop().unwrap_or(0)
+self.rg2.set(v,r2)
+if not self.saved.contains(r2){
+self.saved.push(r2)
+}
+}
+active.push(v)
+}
+}
+}
 }
 fn function(mut self,fid:Int){
 let f=self.funcs[fid]
@@ -778,12 +1050,26 @@ self.kind=[]
 self.isc=[]
 self.cv=[]
 self.strl=[]
+self.rg=[]
+self.rg2=[]
+self.uses=[]
+self.fused=[]
+self.saved=[]
+self.ist=[]
+self.ien=[]
+self.noregs=false
 for _k in 0..nv{
 self.off.push(0)
 self.kind.push(K_NONE)
 self.isc.push(false)
 self.cv.push(0)
 self.strl.push(-1)
+self.rg.push(-1)
+self.rg2.push(-1)
+self.uses.push(0)
+self.fused.push(false)
+self.ist.push(-1)
+self.ien.push(-1)
 }
 for k in 0..nv{
 let kd=kind_of(f.values[k].ty)
@@ -824,8 +1110,7 @@ _=>{}
 }
 }
 self.outb=out
-// Slots for what the blocks hold; constants own none.
-var at=out
+// What the blocks hold; constants own no place. The slots come after the registers are given out.
 var words=0
 for b in f.blocks{
 var pw=0
@@ -834,8 +1119,6 @@ if self.kind[p]==K_BAD{
 self.refuse("has a block parameter of type `{self.cx.show(f.values[p].ty)}`")
 return
 }
-self.off.set(p,at)
-at+=words_of(self.kind[p])*4
 pw+=words_of(self.kind[p])
 }
 if pw>words{
@@ -870,10 +1153,7 @@ return
 }
 }
 }
-DInst(_)|DParam(_,_)=>{
-self.off.set(i,at)
-at+=words_of(self.kind[i])*4
-}
+DInst(_)|DParam(_,_)=>{}
 }
 }
 }
@@ -887,8 +1167,27 @@ if kind_of(f.ret)==K_BAD{
 self.refuse("returns `{self.cx.show(f.ret)}`")
 return
 }
+self.allocate(f)
+// The slots of the values that live in memory (after the room for the arguments of the calls), the area for the parallel moves, the saved registers, the return address.
+var at=out
+for b in f.blocks{
+for p in b.params{
+if self.rg[p]<0{
+self.off.set(p,at)
+at+=words_of(self.kind[p])*4
+}
+}
+for i in b.insts{
+if not self.isc[i]and self.rg[i]<0{
+self.off.set(i,at)
+at+=words_of(self.kind[i])*4
+}
+}
+}
 self.scratch=at
 at+=words*4
+self.savoff=at
+at+=self.saved.len()*4
 var frame=at+4
 frame=(frame+15)/16*16
 self.frame=frame
@@ -906,6 +1205,9 @@ let so=self.trap("stack overflow: recursion too deep for the stack of the image"
 self.p(rv64.lui(T6,STACK_LIMIT>>12))
 self.br(rv64.BLTU,SP,T6,so)
 self.mem(true,RA,frame-4)
+for k in 0..self.saved.len(){
+self.mem(true,self.saved[k],self.savoff+4*k)
+}
 var pk:List[Int]=[]
 for p in f.blocks[0].params{
 pk.push(self.kind[p])
@@ -955,9 +1257,10 @@ self.moves(b,args)
 self.goto(b)
 }
 TBranch(c,tb,targs,fb,fargs)=>{
-self.ld_word(T0,c)
+// A comparison that only this branch reads has left its result in t4.
+let r=if self.fused[c]{T4}else{self.src_word(c,T0)}
 let other=self.label()
-self.br(rv64.BEQ,T0,X0,other)
+self.br(rv64.BEQ,r,X0,other)
 self.moves(tb,targs)
 self.jmp(self.blab[tb])
 self.bind(other)
@@ -966,17 +1269,21 @@ self.goto(fb)
 }
 TSwitch(v,cases,d)=>{
 let pair=self.kind[v]==K_PAIR
+var lo=T0
+var hi=T1
 if pair{
-self.ld_pair(T0,T1,v)
+let q=self.src_pair(v,T0,T1)
+lo=q.0
+hi=q.1
 }else{
-self.ld_word(T0,v)
+lo=self.src_word(v,T0)
 }
 for c in cases{
 self.li(T2,c.0&M32)
-self.p(rv64.xor(T4,T0,T2))
+self.p(rv64.xor(T4,lo,T2))
 if pair{
 self.li(T3,(c.0>>32)&M32)
-self.p(rv64.xor(T5,T1,T3))
+self.p(rv64.xor(T5,hi,T3))
 self.p(rv64.or_(T4,T4,T5))
 }
 self.br(rv64.BEQ,T4,X0,self.blab[c.1])
@@ -1182,41 +1489,46 @@ self.refuse("negates something that is not an `Int`")
 return
 }
 let ovf=self.trap(MSG_OVERFLOW)
-self.ld_pair(T0,T1,x)
+let a=self.src_pair(x,T0,T1)
+let d=self.dst_pair(v,T4,A6)
 self.p(rv64.lui(T2,524288))
-self.p(rv64.xor(T3,T1,T2))
-self.p(rv64.or_(T3,T3,T0))
+self.p(rv64.xor(T3,a.1,T2))
+self.p(rv64.or_(T3,T3,a.0))
 self.br(rv64.BEQ,T3,X0,ovf)
-self.p(rv64.sub(T4,X0,T0))
-self.p(rv64.sltu(T5,X0,T0))
-self.p(rv64.sub(A6,X0,T1))
-self.p(rv64.sub(A6,A6,T5))
-self.st_pair(v,T4,A6)
+self.p(rv64.sub(T5,X0,a.0))
+self.p(rv64.sltu(T3,X0,a.0))
+self.p(rv64.sub(d.1,X0,a.1))
+self.p(rv64.sub(d.1,d.1,T3))
+self.mvr(d.0,T5)
+self.fin_pair(v,d.0,d.1)
 }
 Not=>{
-self.ld_word(T0,x)
-self.p(rv64.xori(T0,T0,1))
-self.st_word(v,T0)
+let a=self.src_word(x,T0)
+let d=self.dst_word(v,T4)
+self.p(rv64.xori(d,a,1))
+self.fin_word(v,d)
 }
 BitNot=>{
 if nb>0{
-self.ld_word(T0,x)
-self.p(rv64.xori(T0,T0,-1))
+let a=self.src_word(x,T0)
+let d=self.dst_word(v,T4)
+self.p(rv64.xori(d,a,-1))
 if nb<32 and not nsigned(xt){
-self.p(rv64.slli(T0,T0,32-nb))
-self.p(rv64.srli(T0,T0,32-nb))
+self.p(rv64.slli(d,d,32-nb))
+self.p(rv64.srli(d,d,32-nb))
 }
-self.st_word(v,T0)
+self.fin_word(v,d)
 return
 }
 if k!=K_PAIR{
 self.refuse("complements something that is not an `Int`")
 return
 }
-self.ld_pair(T0,T1,x)
-self.p(rv64.xori(T0,T0,-1))
-self.p(rv64.xori(T1,T1,-1))
-self.st_pair(v,T0,T1)
+let a=self.src_pair(x,T0,T1)
+let d=self.dst_pair(v,T4,T5)
+self.p(rv64.xori(d.0,a.0,-1))
+self.p(rv64.xori(d.1,a.1,-1))
+self.fin_pair(v,d.0,d.1)
 }
 }
 }
@@ -1224,21 +1536,24 @@ self.st_pair(v,T0,T1)
 fn neg_narrow(mut self,v:Int,x:Int,t:types.Ty){
 let nb=nbits(t)
 let ovf=self.trap("integer overflow: does not fit in {iname(t)}")
-self.ld_word(T0,x)
+let a=self.src_word(x,T0)
+let d=self.dst_word(v,T4)
 if not nsigned(t){
-self.br(rv64.BNE,T0,X0,ovf)
-self.st_word(v,T0)
+self.br(rv64.BNE,a,X0,ovf)
+self.mvr(d,a)
+self.fin_word(v,d)
 return
 }
 if nb==32{
 self.p(rv64.lui(T2,524288))
-self.br(rv64.BEQ,T0,T2,ovf)
-self.p(rv64.sub(T4,X0,T0))
+self.br(rv64.BEQ,a,T2,ovf)
+self.p(rv64.sub(d,X0,a))
 }else{
-self.p(rv64.sub(T4,X0,T0))
+self.p(rv64.sub(T4,X0,a))
 self.fit(T4,nb,true,ovf)
+self.mvr(d,T4)
 }
-self.st_word(v,T4)
+self.fin_word(v,d)
 }
 // A trap unless the word `r` is a value of the narrow type of `bits` bits (below 32) and the signedness `sg`: its canonical form is itself.
 fn fit(mut self,r:Int,bits:Int,sg:Bool,ovf:Int){
@@ -1280,96 +1595,139 @@ return
 match op{
 Add=>{
 let ovf=self.trap(MSG_OVERFLOW)
-self.ld_pair(T0,T1,x)
-self.ld_pair(T2,T3,y)
-self.p(rv64.add(T4,T0,T2))
-self.p(rv64.sltu(A6,T4,T0))
-self.p(rv64.add(T5,T1,T3))
-self.p(rv64.add(T5,T5,A6))
-self.p(rv64.xor(A7,T1,T5))
-self.p(rv64.xor(T6,T3,T5))
+let a=self.src_pair(x,T0,T1)
+let b=self.src_pair(y,T2,T3)
+let d=self.dst_pair(v,T4,T5)
+self.p(rv64.add(d.0,a.0,b.0))
+self.p(rv64.sltu(A6,d.0,a.0))
+self.p(rv64.add(d.1,a.1,b.1))
+self.p(rv64.add(d.1,d.1,A6))
+self.p(rv64.xor(A7,a.1,d.1))
+self.p(rv64.xor(T6,b.1,d.1))
 self.p(rv64.and_(A7,A7,T6))
 self.br(rv64.BLT,A7,X0,ovf)
-self.st_pair(v,T4,T5)
+self.fin_pair(v,d.0,d.1)
 }
 Sub=>{
 let ovf=self.trap(MSG_OVERFLOW)
-self.ld_pair(T0,T1,x)
-self.ld_pair(T2,T3,y)
-self.p(rv64.sub(T4,T0,T2))
-self.p(rv64.sltu(A6,T0,T2))
-self.p(rv64.sub(T5,T1,T3))
-self.p(rv64.sub(T5,T5,A6))
-self.p(rv64.xor(A7,T1,T3))
-self.p(rv64.xor(T6,T1,T5))
+let a=self.src_pair(x,T0,T1)
+let b=self.src_pair(y,T2,T3)
+let d=self.dst_pair(v,T4,T5)
+self.p(rv64.sub(d.0,a.0,b.0))
+self.p(rv64.sltu(A6,a.0,b.0))
+self.p(rv64.sub(d.1,a.1,b.1))
+self.p(rv64.sub(d.1,d.1,A6))
+self.p(rv64.xor(A7,a.1,b.1))
+self.p(rv64.xor(T6,a.1,d.1))
 self.p(rv64.and_(A7,A7,T6))
 self.br(rv64.BLT,A7,X0,ovf)
-self.st_pair(v,T4,T5)
+self.fin_pair(v,d.0,d.1)
 }
 Mul=>self.helper_call(v,0,x,y,-1)
 Div=>self.helper_call(v,1,x,y,0)
 Rem=>self.helper_call(v,1,x,y,1)
-And=>{
-self.ld_pair(T0,T1,x)
-self.ld_pair(T2,T3,y)
-self.p(rv64.and_(T0,T0,T2))
-self.p(rv64.and_(T1,T1,T3))
-self.st_pair(v,T0,T1)
+And=>self.pair_logic(v,x,y,0)
+Or=>self.pair_logic(v,x,y,1)
+Xor=>self.pair_logic(v,x,y,2)
+Shl=>{
+if self.isc[y]and self.cv[y]>=0 and self.cv[y]<64{
+self.shift_const(v,x,self.cv[y],true)
+}else{
+self.helper_call(v,2,x,y,-1)
 }
-Or=>{
-self.ld_pair(T0,T1,x)
-self.ld_pair(T2,T3,y)
-self.p(rv64.or_(T0,T0,T2))
-self.p(rv64.or_(T1,T1,T3))
-self.st_pair(v,T0,T1)
 }
-Xor=>{
-self.ld_pair(T0,T1,x)
-self.ld_pair(T2,T3,y)
-self.p(rv64.xor(T0,T0,T2))
-self.p(rv64.xor(T1,T1,T3))
-self.st_pair(v,T0,T1)
+Shr=>{
+if self.isc[y]and self.cv[y]>=0 and self.cv[y]<64{
+self.shift_const(v,x,self.cv[y],false)
+}else{
+self.helper_call(v,3,x,y,-1)
 }
-Shl=>self.helper_call(v,2,x,y,-1)
-Shr=>self.helper_call(v,3,x,y,-1)
-Eq=>{
-self.ld_pair(T0,T1,x)
-self.ld_pair(T2,T3,y)
-self.p(rv64.xor(T4,T0,T2))
-self.p(rv64.xor(T5,T1,T3))
-self.p(rv64.or_(T4,T4,T5))
-self.p(rv64.sltiu(T4,T4,1))
-self.st_word(v,T4)
 }
-Ne=>{
-self.ld_pair(T0,T1,x)
-self.ld_pair(T2,T3,y)
-self.p(rv64.xor(T4,T0,T2))
-self.p(rv64.xor(T5,T1,T3))
-self.p(rv64.or_(T4,T4,T5))
-self.p(rv64.sltu(T4,X0,T4))
-self.st_word(v,T4)
-}
+Eq=>self.pair_eq(v,x,y,false)
+Ne=>self.pair_eq(v,x,y,true)
 Lt=>self.less(v,x,y,false)
 Gt=>self.less(v,y,x,false)
 Le=>self.less(v,y,x,true)
 Ge=>self.less(v,x,y,true)
 }
 }
+// `x << k` (`left`) or `x >> k` (arithmetic) of an `Int` by a constant 0 to 63: no trap, no routine.
+fn shift_const(mut self,v:Int,x:Int,k:Int,left:Bool){
+let a=self.src_pair(x,T0,T1)
+let d=self.dst_pair(v,T4,T5)
+if k==0{
+self.mvr(d.0,a.0)
+self.mvr(d.1,a.1)
+}else if left{
+if k<32{
+self.p(rv64.srli(T6,a.0,32-k))
+self.p(rv64.slli(d.1,a.1,k))
+self.p(rv64.or_(d.1,d.1,T6))
+self.p(rv64.slli(d.0,a.0,k))
+}else{
+self.p(rv64.slli(d.1,a.0,k-32))
+self.p(rv64.addi(d.0,X0,0))
+}
+}else{
+if k<32{
+self.p(rv64.slli(T6,a.1,32-k))
+self.p(rv64.srli(d.0,a.0,k))
+self.p(rv64.or_(d.0,d.0,T6))
+self.p(rv64.srai(d.1,a.1,k))
+}else{
+self.p(rv64.srai(d.0,a.1,k-32))
+self.p(rv64.srai(d.1,a.1,31))
+}
+}
+self.fin_pair(v,d.0,d.1)
+}
+// `and`, `or` and `xor` (`which` 0, 1, 2) of two `Int`s.
+fn pair_logic(mut self,v:Int,x:Int,y:Int,which:Int){
+let a=self.src_pair(x,T0,T1)
+let b=self.src_pair(y,T2,T3)
+let d=self.dst_pair(v,T4,T5)
+if which==0{
+self.p(rv64.and_(d.0,a.0,b.0))
+self.p(rv64.and_(d.1,a.1,b.1))
+}else if which==1{
+self.p(rv64.or_(d.0,a.0,b.0))
+self.p(rv64.or_(d.1,a.1,b.1))
+}else{
+self.p(rv64.xor(d.0,a.0,b.0))
+self.p(rv64.xor(d.1,a.1,b.1))
+}
+self.fin_pair(v,d.0,d.1)
+}
+// `x == y` of two `Int`s, or with `ne` `x != y`.
+fn pair_eq(mut self,v:Int,x:Int,y:Int,ne:Bool){
+let a=self.src_pair(x,T0,T1)
+let b=self.src_pair(y,T2,T3)
+let d=self.dst_word(v,T4)
+self.p(rv64.xor(T5,a.0,b.0))
+self.p(rv64.xor(A6,a.1,b.1))
+self.p(rv64.or_(T5,T5,A6))
+if ne{
+self.p(rv64.sltu(d,X0,T5))
+}else{
+self.p(rv64.sltiu(d,T5,1))
+}
+self.fin_word(v,d)
+}
 // `x < y` of two `Int`s, or with `inv` the opposite (`x >= y`): the high words signed, then the low ones unsigned.
 fn less(mut self,v:Int,x:Int,y:Int,inv:Bool){
-self.ld_pair(T0,T1,x)
-self.ld_pair(T2,T3,y)
-self.p(rv64.slt(A6,T1,T3))
-self.p(rv64.xor(A7,T1,T3))
+let a=self.src_pair(x,T0,T1)
+let b=self.src_pair(y,T2,T3)
+let d=self.dst_word(v,T4)
+self.p(rv64.slt(A6,a.1,b.1))
+self.p(rv64.xor(A7,a.1,b.1))
 self.p(rv64.sltiu(A7,A7,1))
-self.p(rv64.sltu(T4,T0,T2))
-self.p(rv64.and_(T4,T4,A7))
-self.p(rv64.or_(T4,T4,A6))
+self.p(rv64.sltu(T5,a.0,b.0))
+self.p(rv64.and_(T5,T5,A7))
+self.p(rv64.or_(d,T5,A6))
 if inv{
-self.p(rv64.xori(T4,T4,1))
+self.p(rv64.xori(d,d,1))
 }
-self.st_word(v,T4)
+self.fin_word(v,d)
 }
 // An operation on two narrow integers of the type `t`, with the traps of the other targets: the result is checked against the range of the type, a division by zero or `MIN / -1` traps, a shift outside 0 to width - 1 traps (the count is any integer; a shift left drops the bits above the width).
 fn bin_narrow(mut self,v:Int,op:sir.SBin,x:Int,y:Int,t:types.Ty){
@@ -1386,158 +1744,193 @@ return
 }
 _=>{}
 }
-self.ld_word(T0,x)
-self.ld_word(T2,y)
+let a=self.src_word(x,T0)
+let b=self.src_word(y,T2)
+let d=self.dst_word(v,T4)
 let ovf=self.trap("integer overflow: does not fit in {iname(t)}")
 match op{
 Add=>{
-self.p(rv64.add(T4,T0,T2))
 if bits<32{
+self.p(rv64.add(T4,a,b))
 self.fit(T4,bits,sg,ovf)
+self.mvr(d,T4)
 }else if sg{
-self.p(rv64.xor(T5,T0,T4))
-self.p(rv64.xor(T6,T2,T4))
+self.p(rv64.add(d,a,b))
+self.p(rv64.xor(T5,a,d))
+self.p(rv64.xor(T6,b,d))
 self.p(rv64.and_(T5,T5,T6))
 self.br(rv64.BLT,T5,X0,ovf)
 }else{
-self.br(rv64.BLTU,T4,T0,ovf)
+self.p(rv64.add(d,a,b))
+self.br(rv64.BLTU,d,a,ovf)
 }
 }
 Sub=>{
 if bits==32 and not sg{
-self.br(rv64.BLTU,T0,T2,ovf)
-self.p(rv64.sub(T4,T0,T2))
-}else{
-self.p(rv64.sub(T4,T0,T2))
-if bits<32{
+self.br(rv64.BLTU,a,b,ovf)
+self.p(rv64.sub(d,a,b))
+}else if bits<32{
+self.p(rv64.sub(T4,a,b))
 self.fit(T4,bits,sg,ovf)
+self.mvr(d,T4)
 }else{
-self.p(rv64.xor(T5,T0,T2))
-self.p(rv64.xor(T6,T0,T4))
+self.p(rv64.sub(d,a,b))
+self.p(rv64.xor(T5,a,b))
+self.p(rv64.xor(T6,a,d))
 self.p(rv64.and_(T5,T5,T6))
 self.br(rv64.BLT,T5,X0,ovf)
 }
 }
-}
 Mul=>{
 if bits<32{
-self.p(rv64.mul(T4,T0,T2))
+self.p(rv64.mul(T4,a,b))
 self.fit(T4,bits,sg,ovf)
+self.mvr(d,T4)
 }else if sg{
-self.p(rv64.mulh(T5,T0,T2))
-self.p(rv64.mul(T4,T0,T2))
-self.p(rv64.srai(T6,T4,31))
+self.p(rv64.mulh(T5,a,b))
+self.p(rv64.mul(d,a,b))
+self.p(rv64.srai(T6,d,31))
 self.br(rv64.BNE,T5,T6,ovf)
 }else{
-self.p(rv64.mulhu(T5,T0,T2))
+self.p(rv64.mulhu(T5,a,b))
 self.br(rv64.BNE,T5,X0,ovf)
-self.p(rv64.mul(T4,T0,T2))
+self.p(rv64.mul(d,a,b))
 }
 }
 Div=>{
 let zero=self.trap("division by zero")
-self.br(rv64.BEQ,T2,X0,zero)
+self.br(rv64.BEQ,b,X0,zero)
 if not sg{
-self.p(rv64.divu(T4,T0,T2))
+self.p(rv64.divu(d,a,b))
 }else if bits<32{
-self.p(rv64.div(T4,T0,T2))
+self.p(rv64.div(T4,a,b))
 self.fit(T4,bits,true,ovf)
+self.mvr(d,T4)
 }else{
 let fine=self.label()
-self.p(rv64.addi(T5,T2,1))
+self.p(rv64.addi(T5,b,1))
 self.br(rv64.BNE,T5,X0,fine)
 self.p(rv64.lui(T5,524288))
-self.br(rv64.BEQ,T0,T5,ovf)
+self.br(rv64.BEQ,a,T5,ovf)
 self.bind(fine)
-self.p(rv64.div(T4,T0,T2))
+self.p(rv64.div(d,a,b))
 }
 }
 Rem=>{
 let zero=self.trap("division by zero")
-self.br(rv64.BEQ,T2,X0,zero)
+self.br(rv64.BEQ,b,X0,zero)
 if sg{
-self.p(rv64.rem(T4,T0,T2))
+self.p(rv64.rem(d,a,b))
 }else{
-self.p(rv64.remu(T4,T0,T2))
+self.p(rv64.remu(d,a,b))
 }
 }
-And=>self.p(rv64.and_(T4,T0,T2))
-Or=>self.p(rv64.or_(T4,T0,T2))
-Xor=>self.p(rv64.xor(T4,T0,T2))
+And=>self.p(rv64.and_(d,a,b))
+Or=>self.p(rv64.or_(d,a,b))
+Xor=>self.p(rv64.xor(d,a,b))
 Eq=>{
-self.p(rv64.xor(T4,T0,T2))
-self.p(rv64.sltiu(T4,T4,1))
+self.p(rv64.xor(T5,a,b))
+self.p(rv64.sltiu(d,T5,1))
 }
 Ne=>{
-self.p(rv64.xor(T4,T0,T2))
-self.p(rv64.sltu(T4,X0,T4))
+self.p(rv64.xor(T5,a,b))
+self.p(rv64.sltu(d,X0,T5))
 }
-Lt=>self.p(if sg{rv64.slt(T4,T0,T2)}else{rv64.sltu(T4,T0,T2)})
-Gt=>self.p(if sg{rv64.slt(T4,T2,T0)}else{rv64.sltu(T4,T2,T0)})
+Lt=>self.p(if sg{rv64.slt(d,a,b)}else{rv64.sltu(d,a,b)})
+Gt=>self.p(if sg{rv64.slt(d,b,a)}else{rv64.sltu(d,b,a)})
 Le=>{
-self.p(if sg{rv64.slt(T4,T2,T0)}else{rv64.sltu(T4,T2,T0)})
-self.p(rv64.xori(T4,T4,1))
+self.p(if sg{rv64.slt(d,b,a)}else{rv64.sltu(d,b,a)})
+self.p(rv64.xori(d,d,1))
 }
 Ge=>{
-self.p(if sg{rv64.slt(T4,T0,T2)}else{rv64.sltu(T4,T0,T2)})
-self.p(rv64.xori(T4,T4,1))
+self.p(if sg{rv64.slt(d,a,b)}else{rv64.sltu(d,a,b)})
+self.p(rv64.xori(d,d,1))
 }
 Shl=>{}
 Shr=>{}
 }
-self.st_word(v,T4)
+self.fin_word(v,d)
 }
 // `x << y` (`left`) or `x >> y` of a narrow integer: the count is an `Int` (two words) or a word, a trap unless it is 0 to width - 1.
 fn shift_narrow(mut self,v:Int,x:Int,y:Int,t:types.Ty,left:Bool){
 let bits=nbits(t)
 let sg=nsigned(t)
 let stub=self.ntrap("shift by %1 is out of range for a {bits}-bit integer")
-self.ld_word(T0,x)
+let a=self.src_word(x,T0)
+var c=T2
+var ch=T3
 if self.kind[y]==K_PAIR{
-self.ld_pair(T2,T3,y)
+let q=self.src_pair(y,T2,T3)
+c=q.0
+ch=q.1
 }else{
-self.ld_word(T2,y)
+c=self.src_word(y,T2)
 if nsigned(self.funcs[self.cur].values[y].ty){
-self.p(rv64.srai(T3,T2,31))
+self.p(rv64.srai(T3,c,31))
 }else{
 self.p(rv64.addi(T3,X0,0))
 }
 }
-self.throw_if(rv64.BNE,T3,X0,stub,T2,T3)
-self.p(rv64.sltiu(T5,T2,bits))
-self.throw_if(rv64.BEQ,T5,X0,stub,T2,T3)
+let d=self.dst_word(v,T4)
+self.throw_if(rv64.BNE,ch,X0,stub,c,ch)
+self.p(rv64.sltiu(T5,c,bits))
+self.throw_if(rv64.BEQ,T5,X0,stub,c,ch)
 if left{
-self.p(rv64.rop(0,1,T4,T0,T2))
+self.p(rv64.rop(0,1,d,a,c))
 if bits<32{
-self.p(rv64.slli(T4,T4,32-bits))
-self.p(if sg{rv64.srai(T4,T4,32-bits)}else{rv64.srli(T4,T4,32-bits)})
+self.p(rv64.slli(d,d,32-bits))
+self.p(if sg{rv64.srai(d,d,32-bits)}else{rv64.srli(d,d,32-bits)})
 }
 }else{
-self.p(if sg{rv64.rop(32,5,T4,T0,T2)}else{rv64.rop(0,5,T4,T0,T2)})
+self.p(if sg{rv64.rop(32,5,d,a,c)}else{rv64.rop(0,5,d,a,c)})
 }
-self.st_word(v,T4)
+self.fin_word(v,d)
 }
 fn bin_word(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
-self.ld_word(T0,x)
-self.ld_word(T2,y)
+let a=self.src_word(x,T0)
+let b=self.src_word(y,T2)
+let d=self.dst_word(v,T4)
 match op{
-And=>self.p(rv64.and_(T4,T0,T2))
-Or=>self.p(rv64.or_(T4,T0,T2))
-Xor=>self.p(rv64.xor(T4,T0,T2))
+And=>self.p(rv64.and_(d,a,b))
+Or=>self.p(rv64.or_(d,a,b))
+Xor=>self.p(rv64.xor(d,a,b))
 Eq=>{
-self.p(rv64.xor(T4,T0,T2))
-self.p(rv64.sltiu(T4,T4,1))
+self.p(rv64.xor(T5,a,b))
+self.p(rv64.sltiu(d,T5,1))
 }
 Ne=>{
-self.p(rv64.xor(T4,T0,T2))
-self.p(rv64.sltu(T4,X0,T4))
+self.p(rv64.xor(T5,a,b))
+self.p(rv64.sltu(d,X0,T5))
 }
 _=>{
 self.refuse("orders `Bool` values or does arithmetic on them")
 return
 }
 }
-self.st_word(v,T4)
+self.fin_word(v,d)
+}
+}
+// The values an instruction reads.
+fn operands_of(inst:sir.Inst)->List[Int]{
+match inst{
+IBin(_,x,y)=>[x,y]
+IUn(_,x)=>[x]
+ICall(_,a)=>a
+IBuiltin(_,a)=>a
+IDup(x)=>[x]
+IDrop(x)=>[x]
+_=>[]
+}
+}
+fn is_compare(op:sir.SBin)->Bool{
+match op{
+Eq=>true
+Ne=>true
+Lt=>true
+Le=>true
+Gt=>true
+Ge=>true
+_=>false
 }
 }
 // The functions `main` reaches, in order of their index: `ICall` is the only edge (a closure or an indirect call is refused when its function is written).
@@ -1698,7 +2091,7 @@ o
 }
 /// The ELF32 image of the program whose `main` is function `main` of `funcs`, or the lines that say what the slice cannot do.
 pub fn module(cx:tyctx.Cx,funcs:List[sir.Func],main:Int)->Res[bytes.ByteVec,List[Str]]{
-var g=Gen{cx:cx,funcs:funcs,w:[],labels:[],fix:[],flabel:[],msgs:[],mstub:[],ntmpl:[],nstub:[],texts:[],tlab:[],l_exit:0,l_trapmsg:0,l_puts:0,l_putdec:0,l_mul:0,l_div:0,l_shl:0,l_sar:0,errs:[],used:[false,false,false,false,false,false],cur:0,off:[],kind:[],isc:[],cv:[],strl:[],blab:[],outb:0,frame:0,scratch:0,bnext:0,syms:[]}
+var g=Gen{cx:cx,funcs:funcs,w:[],labels:[],fix:[],flabel:[],msgs:[],mstub:[],ntmpl:[],nstub:[],texts:[],tlab:[],l_exit:0,l_trapmsg:0,l_puts:0,l_putdec:0,l_mul:0,l_div:0,l_shl:0,l_sar:0,errs:[],used:[false,false,false,false,false,false],cur:0,off:[],kind:[],isc:[],cv:[],strl:[],blab:[],rg:[],rg2:[],uses:[],fused:[],saved:[],savoff:0,ist:[],ien:[],noregs:false,outb:0,frame:0,scratch:0,bnext:0,syms:[]}
 let alive=reachable(funcs,[main])
 for _k in 0..funcs.len(){
 let l=g.label()
