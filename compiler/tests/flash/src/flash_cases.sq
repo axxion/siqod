@@ -74,14 +74,14 @@ var i=0
 while i<v.len(){
 let p=util.unhex(v[i])
 let f=util.unhex(v[i+1])
-assert flash.slip_encode(p)==f
+assert flash.slip_encode(p)==ok(f)
 assert flash.slip_verify(f)==ok(())
 assert flash.slip_decode(f)==ok(p)
 i+=2
 }
 }
 test"SLIP escapes 0xC0 and 0xDB"{
-assert flash.slip_encode(util.unhex("c0db0102")).hex()=="c0dbdcdbdd0102c0"
+assert flash.slip_encode(util.unhex("c0db0102")).unwrap().hex()=="c0dbdcdbdd0102c0"
 assert flash.slip_decode(util.unhex("c0dbdcdbdd0102c0"))==ok(util.unhex("c0db0102"))
 }
 test"SLIP decoding refuses what is not one frame"{
@@ -686,7 +686,7 @@ test"SLIP: random payloads come back, and a stream of frames splits into them"{
 var r=util.Rng.new(5)
 for _i in 0..300{
 let p=r.bytes(1+r.below(200))
-let f=flash.slip_encode(p)
+let f=flash.slip_encode(p).unwrap()
 assert flash.slip_decode(f)==ok(p)
 assert flash.slip_verify(f)==ok(())
 }
@@ -695,7 +695,7 @@ var all=Bytes.of([])
 for _i in 0..20{
 let p=r.bytes(1+r.below(40))
 ps.push(p)
-all=all.plus(flash.slip_encode(p))
+all=all.plus(flash.slip_encode(p).unwrap())
 }
 let st=flash.slip_split(all).unwrap()
 assert st.frames==ps
@@ -777,5 +777,122 @@ assert img.segments==segs
 assert img.length==b.len()
 assert img.header.hash_appended==round%2
 assert img.checksum==flash.esp_image_checksum(segs,0xEF)
+}
+}
+// ------------------------------------------------------------------------------------------ round 10 (T10-05 to T10-09) and the texts of the errors
+fn e14_block(addr:Int,no:Int,count:Int,v:Int)->flash.Uf2Block{
+flash.Uf2Block{flags:flash.UF2_FAMILY_PRESENT,addr:addr,block_no:no,num_blocks:count,family:flash.UF2_FAMILY_RP2040,payload:util.pat(256,v),md5:none,tags:[]}
+}
+test"E14: the sector that may be partial is the one of the highest address, not of the last block of the file"{
+// 16 blocks of the sector at 0x10001000, then one block of the sector at 0x10000000 placed last in the file
+var blocks:List[flash.Uf2Block]=[]
+for i in 0..16{
+blocks.push(e14_block(0x10001000+i*256,i,17,1+i))
+}
+blocks.push(e14_block(0x10000000,16,17,99))
+let file=flash.uf2_encode(blocks).unwrap()
+assert flash.rp2040_uf2_check(file,true)==err(flash.Err.Uf2PartialSector(0x10000000))
+// the same blocks in address order are refused the same way
+var ordered:List[flash.Uf2Block]=[e14_block(0x10000000,0,17,99)]
+for i in 0..16{
+ordered.push(e14_block(0x10001000+i*256,i+1,17,1+i))
+}
+assert flash.rp2040_uf2_check(flash.uf2_encode(ordered).unwrap(),true)==err(flash.Err.Uf2PartialSector(0x10000000))
+// a partial sector that is the highest is still fine, wherever it is in the file
+var top:List[flash.Uf2Block]=[e14_block(0x10001000,0,17,7)]
+for i in 0..16{
+top.push(e14_block(0x10000000+i*256,i+1,17,1+i))
+}
+assert flash.rp2040_uf2_check(flash.uf2_encode(top).unwrap(),true).is_ok()
+var top2:List[flash.Uf2Block]=[]
+for i in 0..16{
+top2.push(e14_block(0x10000000+i*256,i,17,1+i))
+}
+top2.push(e14_block(0x10001000,16,17,7))
+assert flash.rp2040_uf2_check(flash.uf2_encode(top2).unwrap(),true).is_ok()
+}
+test"SLIP: an empty payload is refused at the encoder, where its frame could not be read back"{
+assert flash.slip_encode(Bytes.of([]))==err(flash.Err.SlipEmptyFrame)
+// the frame it would have made is refused by every reader, so encoder and readers agree
+let c0c0=util.unhex("c0c0")
+assert flash.slip_verify(c0c0)==err(flash.Err.SlipEmptyFrame)
+assert flash.slip_decode(c0c0)==err(flash.Err.SlipEmptyFrame)
+assert flash.slip_split(c0c0).unwrap().frames.len()==0
+// every request and response frame has at least its header, so none is refused
+let req=flash.Request{op:flash.OP_SYNC,checksum:0,data:Bytes.of([])}
+assert flash.request_frame(req).is_ok()
+}
+test"a response made by response_packet is one response_parse takes: status is 0 or 1"{
+for st in[2,3,255,256,-1,1000]{
+let r=flash.Response{op:flash.OP_SYNC,value:0,data:Bytes.of([]),status:st,error:0}
+assert flash.response_packet(r,flash.Loader.Rom)==err(flash.Err.BadStatus(st))
+assert flash.response_packet(r,flash.Loader.Stub)==err(flash.Err.BadStatus(st))
+}
+for st in[0,1]{
+let r=flash.Response{op:flash.OP_SYNC,value:7,data:Bytes.of([1,2]),status:st,error:3}
+for ld in[flash.Loader.Rom,flash.Loader.Stub]{
+let p=flash.response_packet(r,ld).unwrap()
+assert flash.response_parse(p,ld)==ok(r)
+}
+}
+}
+fn with_magic(m:Int)->flash.EspHeader{
+var h=esp_header(0)
+h.magic=m
+h
+}
+test"esp_image_write refuses a magic byte, a chip id or a checksum seed that does not fit its field, and never cuts it"{
+let h=esp_header(0)
+let big=flash.EspRules{magic:999,chip_id:5,checksum_seed:0xEF,max_segments:16}
+assert flash.esp_image_write(with_magic(999),[],big)==err(flash.Err.ByteRange(999))
+assert flash.esp_image_write(h,[],big)==err(flash.Err.ByteRange(999))
+assert flash.esp_image_write(with_magic(-1),[],rules())==err(flash.Err.ByteRange(-1))
+assert flash.esp_image_write(h,[],flash.EspRules{magic:0xE9,chip_id:5,checksum_seed:300,max_segments:16})==err(flash.Err.ByteRange(300))
+assert flash.esp_image_write(h,[],flash.EspRules{magic:0xE9,chip_id:70000,checksum_seed:0xEF,max_segments:16}).is_err()
+// every magic 0 to 255 written is the magic parsed
+for m in[0,1,0xE9,255]{
+let rl=flash.EspRules{magic:m,chip_id:5,checksum_seed:0xEF,max_segments:16}
+let b=flash.esp_image_write(with_magic(m),[],rl).unwrap()
+assert b.byte_at(0)==m
+assert flash.esp_image_parse(b,rl).is_ok()
+}
+}
+test"partition tables and UF2 sectors: sizes that would overflow are an error, never a trap"{
+let top=9223372036854775807
+let big=top-4095
+let a=flash.PartEntry{name:"a",ptype:1,subtype:2,offset:big,size:big,encrypted:false,readonly:false}
+assert flash.part_table_fits([a],4096)==err(flash.Err.PartBeyond(top))
+let b=flash.PartEntry{name:"b",ptype:1,subtype:2,offset:4096,size:4096,encrypted:false,readonly:false}
+assert flash.part_table_validate([a,b],0).is_ok()
+let c=flash.PartEntry{name:"c",ptype:1,subtype:2,offset:big-4096*3,size:big,encrypted:false,readonly:false}
+assert flash.part_table_validate([c,a],0)==err(flash.Err.PartOverlap(0,1))
+assert flash.part_table_validate([b],top-4095)==err(flash.Err.PartInTable(4096))
+assert flash.part_table_validate([b],top)==err(flash.Err.PartOffset(top))
+// ordinary tables are as before
+let ok1=flash.PartEntry{name:"app",ptype:0,subtype:0x10,offset:0x10000,size:0x100000,encrypted:false,readonly:false}
+assert flash.part_table_fits([ok1],0x110000).is_ok()
+assert flash.part_table_fits([ok1],0x10FFFF)==err(flash.Err.PartBeyond(0x110000))
+let neg=flash.PartEntry{name:"n",ptype:1,subtype:2,offset:-5,size:10,encrypted:false,readonly:false}
+assert flash.part_table_fits([neg],100)==err(flash.Err.PartOffset(-5))
+let s=flash.Segment{addr:0,data:util.pat(1,1)}
+assert flash.uf2_from_segments([s],1,4,top-3)==err(flash.Err.Uf2Payload(top-3))
+assert flash.uf2_from_segments([s],1,4,4294967296+4).is_err()
+assert flash.uf2_from_segments([s],1,4,4096).is_ok()
+}
+test"every error has a text that says what is required; EspShort and Uf2File say how much"{
+assert flash.Err.EspShort(3).text()=="an ESP image needs at least 24 bytes (its header), got 3"
+assert flash.Err.Uf2File(511).text()=="a UF2 file must be a non-zero multiple of 512 bytes long (one block is 512 bytes), got 511"
+assert flash.Err.Uf2Size(500).text()=="a UF2 block must be exactly 512 bytes, got 500"
+let all=[flash.Err.SlipEmpty,flash.Err.SlipNoStart,flash.Err.SlipNoEnd,flash.Err.SlipEmptyFrame,flash.Err.SlipStray(1),flash.Err.SlipBadEscape(2),flash.Err.SlipTruncatedEscape,flash.Err.TooLong(70000),flash.Err.WordRange(1),flash.Err.ByteRange(300),
+flash.Err.PacketShort(3),flash.Err.BadDirection(9),flash.Err.SizeMismatch(4,5),flash.Err.StatusMissing(1),flash.Err.BadStatus(2),flash.Err.Failed(2,7),flash.Err.OpMismatch(2,3),flash.Err.StubEncrypted,flash.Err.BodyLength(5),flash.Err.Md5Answer,
+flash.Err.BlockSize(0),flash.Err.Uf2Size(1),flash.Err.Uf2Magic(0),flash.Err.Uf2Magic(1),flash.Err.Uf2Magic(2),flash.Err.Uf2Flags(8),flash.Err.Uf2Payload(3),flash.Err.Uf2Unaligned(2),flash.Err.Uf2BlockNo(5,2),flash.Err.Uf2Tags(4),flash.Err.Uf2Unsupported("x"),
+flash.Err.Uf2File(1),flash.Err.Uf2Sequence(1,2),flash.Err.Uf2Count(3,4),flash.Err.Uf2MixedFamily,flash.Err.Uf2Overlap(16),flash.Err.Uf2Family(0),flash.Err.Uf2Family(5),flash.Err.Uf2NotRp2040Payload(128),flash.Err.Uf2Range(0),flash.Err.Uf2MixedKind,
+flash.Err.Uf2PartialSector(0x10000000),flash.Err.Uf2Empty,flash.Err.Boot2Size(3),flash.Err.Boot2Crc(1,2),flash.Err.Boot2Missing,flash.Err.EspShort(3),flash.Err.EspMagic(1),flash.Err.EspSegments(99),flash.Err.EspChip(1),flash.Err.EspRevision,
+flash.Err.EspHashFlag(2),flash.Err.EspSegmentCut(24),flash.Err.EspTail(30),flash.Err.EspChecksum(1,2),flash.Err.EspHash,flash.Err.PartCount(96),flash.Err.PartOffset(1),flash.Err.PartAppAlign(1),flash.Err.PartName(16),flash.Err.PartType(300),
+flash.Err.PartSubtype(300),flash.Err.PartInTable(0),flash.Err.PartOverlap(0,1),flash.Err.PartBeyond(9),flash.Err.Todo("x")]
+for e in all{
+let t=e.text()
+assert t.len()>10
+assert not t.contains("Err.")
 }
 }
