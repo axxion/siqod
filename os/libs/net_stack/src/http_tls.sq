@@ -45,7 +45,7 @@ let p=if path.byte_len()==0{"/"}else{path}
 "GET {p} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: SiqodOS/1.0\r\nConnection: close\r\n\r\n".to_bytes()
 }
 fn bytes_slice(b:Bytes,start:Int,len:Int)->Bytes{
-if start<0 or len<=0 or start+len>b.len(){
+if start<0 or len<=0 or start>b.len() or len>b.len()-start{
 return Bytes.of([])
 }
 var out=bytebuf.new()
@@ -88,6 +88,17 @@ i+=1
 }
 acc
 }
+fn hex_digit_value(c:Int)->Int{
+if c>=48 and c<=57{
+c-48
+}else if c>=97 and c<=102{
+c-87
+}else{
+-1
+}
+}
+// Decodes a chunked body. Every size is checked against the rest of the response after each digit (a size above it is
+// malformed, so the accumulator can never overflow), the sums are written as subtractions, and the CRLF after each chunk is required.
 fn decode_chunked(raw:Bytes)->Res[Bytes,Str]{
 var out=bytebuf.new()
 var pos=0
@@ -100,27 +111,36 @@ if line_end+1>=raw.len(){
 return err("HTTP chunked: missing CRLF")
 }
 var csz=0
+var digits=0
 var k=pos
 while k<line_end{
 let c=ascii_lower_byte(raw.byte_at(k))
 if c==59 or c==32{
 break
 }
-if c>=48 and c<=57{
-csz=csz*16+(c-48)
-}else if c>=97 and c<=102{
-csz=csz*16+(c-87)
-}else{
+let hv=hex_digit_value(c)
+if hv<0{
 return err("HTTP chunked: invalid hex digit")
 }
+csz=csz*16+hv
+digits+=1
+if csz>raw.len(){
+return err("HTTP chunked: chunk size exceeds the response")
+}
 k+=1
+}
+if digits==0{
+return err("HTTP chunked: empty chunk size")
 }
 pos=line_end+2
 if csz==0{
 return ok(out.finish())
 }
-if pos+csz+2>raw.len(){
+if csz>raw.len()-pos or raw.len()-pos-csz<2{
 return err("HTTP chunked: truncated chunk")
+}
+if raw.byte_at(pos+csz)!=13 or raw.byte_at(pos+csz+1)!=10{
+return err("HTTP chunked: missing CRLF after chunk data")
 }
 out.put_bytes(bytes_slice(raw,pos,csz))
 pos+=csz+2
@@ -1077,4 +1097,26 @@ assert verify_chain_against_roots([Bytes.of([0x30,0x00])],[],"10.0.2.2").is_err(
 // IPv4 literal parser checks
 assert parse_ipv4_literal("10.0.2.2").is_some()
 assert parse_ipv4_literal("example.com").is_none()
+}
+test"T12-03: chunked sizes that overflow, run past the response or lack the CRLF are errors, never a trap"{
+let h="HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+// 24 hex digits: the old accumulator overflowed Int
+assert parse_http_response("{h}FFFFFFFFFFFFFFFFFFFFFFFF\r\n".to_bytes()).is_err()
+// 16 digits, Int.max: the old `pos+csz+2` overflowed
+assert parse_http_response("{h}7FFFFFFFFFFFFFFF\r\nabc".to_bytes()).is_err()
+assert parse_http_response("{h}7FFFFFFFFFFFFFFF\r\n".to_bytes()).is_err()
+assert parse_http_response("{h}FFFFFFFFFFFFFFFF\r\nabc".to_bytes()).is_err()
+// a size above the rest of the response
+assert parse_http_response("{h}10\r\nabc\r\n".to_bytes()).is_err()
+// no CRLF after the chunk data
+assert parse_http_response("{h}5\r\nhelloXX0\r\n\r\n".to_bytes()).is_err()
+assert parse_http_response("{h}5\r\nhello".to_bytes()).is_err()
+// no size at all, or a bad digit
+assert parse_http_response("{h}\r\nhello\r\n".to_bytes()).is_err()
+assert parse_http_response("{h}g\r\nhello\r\n".to_bytes()).is_err()
+// valid bodies: several chunks, an extension, upper case hex, leading zeros
+let ok1=parse_http_response("{h}5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_bytes()).unwrap()
+assert ok1.body.text().unwrap()=="hello world"
+let ok2=parse_http_response("{h}A;ext=1\r\n0123456789\r\n0000000000000000000005\r\nhello\r\n0\r\n\r\n".to_bytes()).unwrap()
+assert ok2.body.text().unwrap()=="0123456789hello"
 }

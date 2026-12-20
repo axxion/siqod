@@ -66,7 +66,7 @@ let d=v&0xFF
 "{a}.{b}.{c}.{d}"
 }
 fn bytes_slice(b:Bytes,start:Int,len:Int)->Bytes{
-if start<0 or len<=0 or start+len>b.len(){
+if start<0 or len<=0 or start>b.len() or len>b.len()-start{
 return Bytes.of([])
 }
 var out=bytebuf.new()
@@ -230,6 +230,17 @@ i+=1
 }
 -1
 }
+fn hex_digit_value(c:Int)->Int{
+if c>=48 and c<=57{
+c-48
+}else if c>=97 and c<=102{
+c-87
+}else{
+-1
+}
+}
+// Every size is checked against the rest of the response after each digit (so the accumulator cannot overflow), the sums are
+// subtractions, and the CRLF after each chunk is required. Same rules as `net_stack.http_tls.decode_chunked`.
 fn decode_chunked(raw:Bytes)->Res[Bytes,Str]{
 var out=bytebuf.new()
 var pos=0
@@ -242,27 +253,36 @@ if le+1>=raw.len(){
 return err("chunked:no_crlf")
 }
 var csz=0
+var digits=0
 var k=pos
 while k<le{
 let c=ascii_lower(raw.byte_at(k))
 if c==59 or c==32{
 break
 }
-if c>=48 and c<=57{
-csz=csz*16+(c-48)
-}else if c>=97 and c<=102{
-csz=csz*16+(c-87)
-}else{
+let hv=hex_digit_value(c)
+if hv<0{
 return err("chunked:bad_hex")
 }
+csz=csz*16+hv
+digits+=1
+if csz>raw.len(){
+return err("chunked:too_big")
+}
 k+=1
+}
+if digits==0{
+return err("chunked:no_size")
 }
 pos=le+2
 if csz==0{
 return ok(out.finish())
 }
-if pos+csz+2>raw.len(){
+if csz>raw.len()-pos or raw.len()-pos-csz<2{
 return err("chunked:trunc")
+}
+if raw.byte_at(pos+csz)!=13 or raw.byte_at(pos+csz+1)!=10{
+return err("chunked:no_crlf_after_data")
 }
 out.put_bytes(bytes_slice(raw,pos,csz))
 pos+=csz+2
@@ -1106,4 +1126,20 @@ proc.exit(2)
 }
 }
 }
+}
+test"T12-03: chunked sizes that overflow, run past the response or lack the CRLF are errors, never a trap"{
+let h="HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+assert parse_http("{h}FFFFFFFFFFFFFFFFFFFFFFFF\r\n".to_bytes()).is_err()
+assert parse_http("{h}7FFFFFFFFFFFFFFF\r\nabc".to_bytes()).is_err()
+assert parse_http("{h}7FFFFFFFFFFFFFFF\r\n".to_bytes()).is_err()
+assert parse_http("{h}FFFFFFFFFFFFFFFF\r\nabc".to_bytes()).is_err()
+assert parse_http("{h}10\r\nabc\r\n".to_bytes()).is_err()
+assert parse_http("{h}5\r\nhelloXX0\r\n\r\n".to_bytes()).is_err()
+assert parse_http("{h}5\r\nhello".to_bytes()).is_err()
+assert parse_http("{h}\r\nhello\r\n".to_bytes()).is_err()
+assert parse_http("{h}g\r\nhello\r\n".to_bytes()).is_err()
+let ok1=parse_http("{h}5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_bytes()).unwrap()
+assert ok1.1.text().unwrap()=="hello world"
+let ok2=parse_http("{h}A;ext=1\r\n0123456789\r\n0000000000000000000005\r\nhello\r\n0\r\n\r\n".to_bytes()).unwrap()
+assert ok2.1.text().unwrap()=="0123456789hello"
 }
