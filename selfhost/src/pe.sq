@@ -7,6 +7,7 @@
 // follow the code in `.text`, then the functions' unwind information (`unwind`), so that debuggers walk
 // the stack.
 use pkg.x64
+use pkg.a64
 use pkg.bytes
 use pkg.runtime
 use pkg.sha256
@@ -175,6 +176,27 @@ o
 // of the program database (or empty) and `dbg` the functions it describes. With a `dll_name` (5.12w1) the image is a DLL of that name: `IMAGE_FILE_DLL`, `entry` is `DllMain`,
 // `exports` are its functions (name, offset in the code), absolute addresses in the code are recorded in `.reloc` (the loader adds the difference of the base), the image base is a DLL's.
 pub fn link(code:bytes.ByteVec,relocs:List[x64.Reloc],entry:Int,imports:List[(Str,List[Str])],data_bytes:Int,pdb:Str,dbg:dwarf.Debug,dll_name:Str,exports:List[(Str,Int)])->Res[bytes.ByteVec,Str]{
+link_for(false,code,relocs,entry,imports,data_bytes,pdb,dbg,dll_name,exports)
+}
+/// The instruction `w` at the RVA `p` with the AArch64 page relocation (`PAGE21`, `PAGEOFF12`) to the RVA `target` filled in (the image base is a multiple of 64 KiB, so pages of RVAs are pages of addresses).
+fn arm_fixup(w:Int,kind:Int,p:Int,target:Int)->Res[Int,Str]{
+if kind==x64.PAGE21{
+let pages=(target>>12)-(p>>12)
+return ok(w|(a64.adr(true,0,pages)&2147483647))
+}
+if kind==x64.PAGEOFF12{
+// A load or store scales the offset by its access size; `add` does not.
+let shift=if w&989855744==956301312{w>>30}else{0}
+let lo=target&4095
+if lo%(1<<shift)!=0{
+return err("misaligned page offset")
+}
+return ok(w|((lo>>shift)<<10))
+}
+err("only AArch64 page relocations apply to an AArch64 image")
+}
+/// `link` for x86-64 or, with `arm`, AArch64 (`--target windows-arm64`, machine type 0xAA64): the code is the translation of the x86-64 generator's, whose references are `adrp` pairs to the data section and to the import address table, resolved here from the RVAs.
+pub fn link_for(arm:Bool,code:bytes.ByteVec,relocs:List[x64.Reloc],entry:Int,imports:List[(Str,List[Str])],data_bytes:Int,pdb:Str,dbg:dwarf.Debug,dll_name:Str,exports:List[(Str,Int)])->Res[bytes.ByteVec,Str]{
 let dll=dll_name!=""
 let nsec=if dll{SECTIONS_DLL}else{SECTIONS}
 let base_addr=if dll{DLL_IMAGE_BASE}else{IMAGE_BASE}
@@ -202,7 +224,8 @@ var idata:List[Int]=[]
 let idt_size=(ndll+1)*20
 // Lookup and address tables: one u64 per function plus a terminator, per DLL.
 var ilt_offs:List[Int]=[]
-var off=idt_size
+// The tables start on a multiple of 8 (an AArch64 `ldr` of a slot takes its offset in the page in units of 8); an x86-64 image keeps its bytes.
+var off=if arm{align(idt_size,8)}else{idt_size}
 for imp in imports{
 ilt_offs.push(off)
 off+=(imp.1.len()+1)*8
@@ -242,7 +265,7 @@ bytes.put32(mut idata,0)
 bytes.put32(mut idata,idata_rva+dll_name_offs[d])
 bytes.put32(mut idata,idata_rva+iat_offs[d])
 }
-bytes.resize(mut idata,idt_size)
+bytes.resize(mut idata,if arm{align(idt_size,8)}else{idt_size})
 for _table in 0..2{
 for d in 0..ndll{
 for n in fn_name_offs[d]{
@@ -281,7 +304,12 @@ return err("unknown import symbol {r.sym}")
 }
 target=sym_rva[r.sym]
 }
-if r.kind==x64.REL32{
+if arm{
+let p=text_rva+r.offset
+let w=image.at(r.offset)|(image.at(r.offset+1)<<8)|(image.at(r.offset+2)<<16)|(image.at(r.offset+3)<<24)
+let fixed=arm_fixup(w,r.kind,p,target+r.addend)?
+image.patch32(r.offset,fixed)
+}else if r.kind==x64.REL32{
 let p=text_rva+r.offset
 let v=target+r.addend-p
 if not bytes.fits_i32(v){
@@ -329,7 +357,7 @@ o.push(80)
 o.push(69)
 o.push(0)
 o.push(0)
-o.put16(34404)
+o.put16(if arm{43620}else{34404})
 o.put16(nsec)
 o.put32(0)
 o.put32(0)

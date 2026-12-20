@@ -208,6 +208,8 @@ fixups:List[(Int,Int,Int)]
 pub relocs:List[Reloc]
 // Translate into AArch64.
 pub arm:Bool
+// With `arm`, the code is the Windows x86-64 runtime translated for Windows on ARM64 (5.8): a call of an import keeps the Win64 argument registers (rcx, rdx, r8, r9, the rest at [rsp+32]) and is made with the AAPCS64 ones.
+pub winarm:Bool
 // Translate into RISC-V (RV64); `arm` stays false: the code generator emits the x86-64 forms.
 pub rv:Bool
 // RISC-V: what the last flag-setting instruction stands for (`FK_`): its kind, size, the registers or the
@@ -267,7 +269,7 @@ const LAST_MOV=3
 const LAST_SETCC=4
 const LAST_PUSH_PAIR=5
 pub fn new_asm()->Asm{
-Asm{code:bytes.vec(),labels:[],fixups:[],relocs:[],arm:false,rv:false,fk:0,fsz:Size.B64,fa:0,fb:0,fbi:false,fdbl:true,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:"",sp_off:0,last:LAST_NONE,last_a:0,last_b:0,last_c:0,t2_mem:(-1,0,0),arm_consts:[],pop_start:-1,pop_start_off:0,pop_end:0,stubs:[],cold_dups:[],trace:false,pushes:[],pops:[]}
+Asm{code:bytes.vec(),labels:[],fixups:[],relocs:[],arm:false,winarm:false,rv:false,fk:0,fsz:Size.B64,fa:0,fb:0,fbi:false,fdbl:true,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:"",sp_off:0,last:LAST_NONE,last_a:0,last_b:0,last_c:0,t2_mem:(-1,0,0),arm_consts:[],pop_start:-1,pop_start_off:0,pop_end:0,stubs:[],cold_dups:[],trace:false,pushes:[],pops:[]}
 }
 fn low(r:Int)->Int{
 r&7
@@ -3426,9 +3428,75 @@ self.word(a64.ret(a64.LR))
 }
 // `call [m]`: an import slot is a C function, called with `sp` set from x28 (16-byte aligned) and
 // its result moved to rax; any other slot holds generated code.
+// Windows on ARM64 (5.8): x18 is the address of the thread environment block, a register the runtime never uses otherwise. `r` = the word at `disp` in it.
+pub fn teb_load(mut self,r:Int,disp:Int){
+self.word(a64.ldst_imm(3,false,1,a64.gpr(r),18,disp>>3))
+}
+// `r` = the word at `disp` of the block, in the array of words that starts there, at index `idx`.
+pub fn teb_load_idx(mut self,r:Int,idx:Int,disp:Int){
+self.word(a64.addsub_rr(true,0,false,a64.T0,18,a64.gpr(idx),0,3))
+self.word(a64.ldst_imm(3,false,1,a64.gpr(r),a64.T0,disp>>3))
+}
+// `r` = the address of the thread environment block.
+pub fn teb_addr(mut self,r:Int){
+self.word(a64.logic_rr(true,1,false,a64.gpr(r),a64.ZR,18,0,0))
+}
+// The first instructions of a function the system calls with the Win64 arguments of the x86-64 runtime (a thread routine, the exception filter): the system gives them in
+// x0 to x3, and the runtime reads rcx, rdx, r8 and r9. `x28` and `x30`, which the system expects to be kept, are saved on its stack and `x28` becomes the stack the runtime uses.
+// `pretend` is for a function that expects to be called by an x86-64 `call`: a word of the stack is taken for the return address.
+pub fn win_callback_entry(mut self,pretend:Bool){
+// stp x28, x30, [sp, #-16]!
+self.word(a64.stp_pre(a64.SP,a64.LR,a64.ZR,-16))
+self.c_entry()
+self.word(a64.logic_rr(true,1,false,a64.gpr(R8),a64.ZR,2,0,0))
+self.word(a64.logic_rr(true,1,false,a64.gpr(R9),a64.ZR,3,0,0))
+self.word(a64.logic_rr(true,1,false,a64.gpr(RCX),a64.ZR,0,0,0))
+self.word(a64.logic_rr(true,1,false,a64.gpr(RDX),a64.ZR,1,0,0))
+if pretend{
+self.alu_ri(ALU_SUB,Size.B64,RSP,8)
+}
+}
+// The return of such a function with the result in rax: the saved `x28` and `x30` come back.
+pub fn win_callback_leave(mut self){
+self.arm_sync()
+self.word(a64.logic_rr(true,1,false,0,a64.ZR,a64.gpr(RAX),0,0))
+// ldp x28, x30, [sp], #16
+self.word(a64.ldp_post(a64.SP,a64.LR,a64.ZR,16))
+self.word(a64.ret(a64.LR))
+}
+// Windows on ARM64 (5.8): the call of an import made as the Win64 code of the runtime asks for it. The arguments are in rcx, rdx, r8 and r9 and the fifth to eighth at
+// [rsp+32] to [rsp+56]; AAPCS64 takes them in x0 to x7. A Win64 callee keeps rsi and rdi (x1 and x0 here, which an AAPCS64 callee may change): both are kept on the stack
+// below x28 for the call, and the result moves from x0 to rax. A call of more than eight arguments is not made this way (`CreateProcessW` has ten): its caller takes the
+// stack words itself (`arm_win_call_big`).
+fn arm_win_call(mut self,m:Mem){
+self.arm_sync()
+self.arm_ldst(Size.B64,false,1,a64.T0,m)
+// stp x0, x1, [x28, #-16]!
+self.word(a64.stp_pre(a64.gpr(RDI),a64.gpr(RSI),a64.SP,-16))
+// x17 = r8, x9 = r9, then x0 = rcx, x1 = rdx, x2 = r8, x3 = r9
+self.word(a64.logic_rr(true,1,false,a64.T1,a64.ZR,a64.gpr(R8),0,0))
+self.word(a64.logic_rr(true,1,false,a64.T2,a64.ZR,a64.gpr(R9),0,0))
+self.word(a64.logic_rr(true,1,false,0,a64.ZR,a64.gpr(RCX),0,0))
+self.word(a64.logic_rr(true,1,false,1,a64.ZR,a64.gpr(RDX),0,0))
+self.word(a64.logic_rr(true,1,false,2,a64.ZR,a64.T1,0,0))
+self.word(a64.logic_rr(true,1,false,3,a64.ZR,a64.T2,0,0))
+// ldp x4, x5, [x28, #48]; ldp x6, x7, [x28, #64] (the words at [rsp+32] and after it, 16 below where they were)
+self.word(a64.ldst_pair(1,4,5,a64.SP,48))
+self.word(a64.ldst_pair(1,6,7,a64.SP,64))
+// and sp, x28, #-16
+self.word(a64.logic_ri(true,0,a64.ZR,a64.SP,(1,60,59)))
+self.word(a64.branch_reg(true,a64.T0))
+self.word(a64.logic_rr(true,1,false,a64.gpr(RAX),a64.ZR,0,0,0))
+// ldp x0, x1, [x28], #16
+self.word(a64.ldp_post(a64.gpr(RDI),a64.gpr(RSI),a64.SP,16))
+}
 fn arm_call_m(mut self,m:Mem){
 match m{
 MSym(s)=>{
+if s<DATA_SYM and self.winarm{
+self.arm_win_call(m)
+return
+}
 if s<DATA_SYM{
 self.arm_sync()
 // and sp, x28, #-16
