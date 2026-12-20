@@ -351,6 +351,104 @@ pub is_float:Bool
 pub wide:Bool
 pub crosses_call:Bool
 pub hints:List[Hint]
+// SP.6b: indices into `calls` that this value actually crosses (empty when park is off or > 8 calls),
+// weighted def+use cost (`10^loop_depth`, cold block = 1), and whether parking is legal for this value.
+pub cross:List[Int]
+pub wt:Int
+pub can_park:Bool
+}
+// SP.6b: exact crossing results and weights for parking decisions.
+pub struct CrossInfo{
+pub crosses:List[Bool]
+pub cross_list:List[List[Int]]
+pub can_park:List[Bool]
+pub call_vals:List[Int]
+pub call_wt:List[Int]
+pub val_wt:List[Int]
+}
+// Block execution weights for SP.6b cost model: `10^min(loop_depth, 6)`, and 1 for cold (trapping/unreachable) blocks.
+fn pow10_capped(d:Int)->Int{
+var w=1
+var k=if d>6{6}else{d}
+while k>0{
+w=w*10
+k-=1
+}
+w
+}
+fn block_weights(f:sir.Func,order:List[Int])->List[Int]{
+let nb=f.blocks.len()
+var idx:List[Int]=[]
+var preds:List[List[Int]]=[]
+var latches:List[List[Int]]=[]
+var mark:List[Int]=[]
+var depth:List[Int]=[]
+for _b in 0..nb{
+idx.push(-1)
+preds.push([])
+latches.push([])
+mark.push(-1)
+depth.push(0)
+}
+for k in 0..order.len(){
+idx.set(order[k],k)
+}
+var loops=0
+for b in order{
+for t in sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
+preds[t].push(b)
+if idx[t]<=idx[b]{
+if latches[t].is_empty(){
+loops+=1
+}
+latches[t].push(b)
+}
+}
+}
+if loops>0 and loops*order.len()<=4000000{
+var id=0
+for h in order{
+if latches[h].is_empty(){
+continue
+}
+mark.set(h,id)
+var work:List[Int]=[]
+var members:List[Int]=[h]
+for l in latches[h]{
+if mark[l]!=id{
+mark.set(l,id)
+work.push(l)
+members.push(l)
+}
+}
+while not work.is_empty(){
+let x=work.pop().unwrap_or(0)
+for p in preds[x]{
+if mark[p]!=id{
+mark.set(p,id)
+work.push(p)
+members.push(p)
+}
+}
+}
+let plain=(h==order[0])or(mark[order[0]]!=id)
+if plain{
+for x in members{
+depth.set(x,depth[x]+1)
+}
+}
+id+=1
+}
+}
+var wt:List[Int]=[]
+for b in 0..nb{
+let cold=match f.blocks[b].term.unwrap_or(sir.Term.TUnreachable){
+TTrap(_,_)|TUnreachable=>true
+_=>false
+}
+wt.push(if cold{1}else{pow10_capped(depth[b])})
+}
+wt
 }
 // A register the allocator prefers for a value, tried in order: the register of an operand that dies at
 // the instruction defining the value, an argument register of the calling convention, or the register
@@ -504,7 +602,11 @@ out
 // a call that is the last read of the value does not cross it. `start_of`/`stop_of` are the hulls; the result is false for a value whose hull holds no call.
 // Work over `EXACT_BUDGET` steps leaves the remaining values as the hull says (crossing).
 const EXACT_BUDGET:Int=30000000
+const MAX_PARK_CALLS:Int=8
 pub fn exact_crossing(ci:CallInfo,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]],start_of:List[Int],stop_of:List[Int])->List[Bool]{
+exact_crossing_ex(ci,f,order,elided,extra,start_of,stop_of,false).crosses
+}
+pub fn exact_crossing_ex(ci:CallInfo,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]],start_of:List[Int],stop_of:List[Int],want_list:Bool)->CrossInfo{
 let nv=f.values.len()
 let nb=f.blocks.len()
 var pos_start:List[Int]=[]
@@ -521,8 +623,11 @@ for _v in 0..nv{
 def_pos.push(-1)
 def_blk.push(-1)
 }
+let bwt=if want_list{block_weights(f,order)}else{[]}
 var calls:List[Int]=[]
 var call_blk:List[Int]=[]
+var call_vals:List[Int]=[]
+var call_wt:List[Int]=[]
 var p=0
 for b in order{
 pos_start.set(b,p)
@@ -537,6 +642,10 @@ def_blk.set(v,b)
 if ci.is_call[v]{
 calls.push(p)
 call_blk.push(b)
+if want_list{
+call_vals.push(v)
+call_wt.push(bwt[b])
+}
 }
 p+=2
 }
@@ -548,6 +657,10 @@ preds[t].push(b)
 }
 var res:List[Bool]=[]
 var cand:List[Bool]=[]
+var cross_list:List[List[Int]]=[]
+var can_park:List[Bool]=[]
+var val_wt:List[Int]=[]
+var inside_op:List[Bool]=[]
 var any=false
 for v in 0..nv{
 var hit=false
@@ -566,12 +679,18 @@ hit=lo<calls.len()and calls[lo]<stop_of[v]
 }
 cand.push(hit)
 res.push(hit)
+if want_list{
+cross_list.push([])
+can_park.push(false)
+val_wt.push(if def_blk[v]>=0{bwt[def_blk[v]]}else{0})
+inside_op.push(false)
+}
 if hit{
 any=true
 }
 }
 if not any{
-return res
+return CrossInfo{crosses:res,cross_list:cross_list,can_park:can_park,call_vals:call_vals,call_wt:call_wt,val_wt:val_wt}
 }
 // The reads of the candidates: (block, position); a read at the end of a block is a read of its terminator.
 var uses:List[List[(Int,Int)]]=[]
@@ -579,12 +698,20 @@ for _v in 0..nv{
 uses.push([])
 }
 for b in order{
+let bw=if want_list{bwt[b]}else{0}
 for v in f.blocks[b].insts{
 match f.values[v].def{
 DInst(i)=>{
+let ins=ci.after[v]!=0
 for u in sir.inst_uses(i){
 if cand[u]{
 uses[u].push((b,def_pos[v]+ci.after[v]))
+if want_list{
+val_wt.set(u,val_wt[u]+bw)
+if ins{
+inside_op.set(u,true)
+}
+}
 }
 }
 match extra.get(v){
@@ -592,6 +719,12 @@ some(xs)=>{
 for u in xs{
 if cand[u]{
 uses[u].push((b,def_pos[v]))
+if want_list{
+val_wt.set(u,val_wt[u]+bw)
+if ins{
+inside_op.set(u,true)
+}
+}
 }
 }
 }
@@ -604,6 +737,9 @@ DParam(_,_)=>{}
 for u in sir.term_uses(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
 if cand[u]{
 uses[u].push((b,pos_end[b]))
+if want_list{
+val_wt.set(u,val_wt[u]+bw)
+}
 }
 }
 }
@@ -666,31 +802,61 @@ hi=mid
 }
 }
 var across=false
+var clist:List[Int]=[]
+var too_many=false
 var k=lo
-while k<calls.len()and calls[k]<stop_of[v]and not across{
+while k<calls.len()and calls[k]<stop_of[v]and(want_list or not across){
 budget-=1
 let c=calls[k]
 let b=call_blk[k]
+var hit_k=false
 if b==db and def_pos[v]>c{
 // Defined after the call in this block: only a read between the two (before the definition, in a loop) is live over it.
 for u in uses[v]{
 if u.0==b and u.1>c and u.1<def_pos[v]{
-across=true
+hit_k=true
 }
 }
 }else if(use_mark[b]==v and use_max[b]>c)or out_mark[b]==v{
+hit_k=true
+}
+if hit_k{
 across=true
+if want_list{
+// Skip elided call instructions (e.g. fused flat structs that emit no code).
+if not elided[call_vals[k]]{
+if clist.len()>=MAX_PARK_CALLS{
+too_many=true
+break
+}
+clist.push(k)
+}
+}
 }
 k+=1
 }
 res.set(v,across)
+if want_list and across and not too_many and not inside_op[v]and not clist.is_empty(){
+cross_list.set(v,clist)
+can_park.set(v,true)
 }
-// What the budget did not reach stays as the hull says.
-res
+}
+// What the budget did not reach stays as the hull says (and `can_park` stays false).
+CrossInfo{crosses:res,cross_list:cross_list,can_park:can_park,call_vals:call_vals,call_wt:call_wt,val_wt:val_wt}
 }
 // The live intervals, sorted by start, and the positions of calls (9.333: liveness on bit sets, one word of 62 values at a time, now in `live.sq`).
 // `intervals_scan` is the version with a list of `Bool` for each block that this replaced: `--verify-regs` makes both and compares them.
+pub struct IntervalsResult{
+pub ivs:List[Interval]
+pub calls:List[Int]
+pub call_vals:List[Int]
+pub call_wt:List[Int]
+}
 pub fn intervals(ci:CallInfo,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]])->(List[Interval],List[Int]){
+let r=intervals_ex(ci,f,order,elided,extra,false)
+(r.ivs,r.calls)
+}
+pub fn intervals_ex(ci:CallInfo,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]],want_park:Bool)->IntervalsResult{
 let nv=f.values.len()
 let hl=live.hulls(f,order,ci.is_call,ci.after,extra)
 let calls=hl.calls
@@ -698,8 +864,9 @@ let def_pos=hl.def_pos
 let start_of=hl.start_of
 let stop_of=hl.stop_of
 let hs=hints(f,order)
-let none_iv=Interval{value:0,start:0,stop:0,is_float:false,wide:false,crosses_call:false,hints:[]}
-let exact=exact_crossing(ci,f,order,elided,extra,start_of,stop_of)
+let none_iv=Interval{value:0,start:0,stop:0,is_float:false,wide:false,crosses_call:false,hints:[],cross:[],wt:0,can_park:false}
+let ex=exact_crossing_ex(ci,f,order,elided,extra,start_of,stop_of,want_park)
+let exact=ex.crosses
 var made:List[Interval]=[]
 var keys:List[Int]=[]
 for v in 0..nv{
@@ -722,14 +889,17 @@ hi=mid
 }
 let crosses=lo<calls.len()and calls[lo]<stop and exact[v]
 let wide=types.vector_lane(f.values[v].ty).is_some()
-made.push(Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty)or wide,wide:wide,crosses_call:crosses,hints:hs[v]})
+let cl=if want_park and crosses{ex.cross_list[v]}else{[]}
+let wt=if want_park{ex.val_wt[v]}else{0}
+let cp=want_park and crosses and ex.can_park[v]
+made.push(Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty)or wide,wide:wide,crosses_call:crosses,hints:hs[v],cross:cl,wt:wt,can_park:cp})
 keys.push(start*4294967296+v)
 }
 var out:List[Interval]=[]
 for k in keys.sorted(){
 out.push(made[k%4294967296])
 }
-(out,calls)
+IntervalsResult{ivs:out,calls:calls,call_vals:ex.call_vals,call_wt:ex.call_wt}
 }
 // Whether two lists of intervals are the same (`--verify-regs`: the first difference, or an empty text).
 pub fn intervals_differ(a:List[Interval],b:List[Interval])->Str{
@@ -921,12 +1091,12 @@ crosses=true
 crosses=false
 }
 let wide=types.vector_lane(f.values[v].ty).is_some()
-made.insert(v,Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty)or wide,wide:wide,crosses_call:crosses,hints:hs[v]})
+made.insert(v,Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty)or wide,wide:wide,crosses_call:crosses,hints:hs[v],cross:[],wt:0,can_park:false})
 keys.push(start*4294967296+v)
 }
 var out:List[Interval]=[]
 for k in keys.sorted(){
-out.push(made.get(k%4294967296).unwrap_or(Interval{value:0,start:0,stop:0,is_float:false,wide:false,crosses_call:false,hints:[]}))
+out.push(made.get(k%4294967296).unwrap_or(Interval{value:0,start:0,stop:0,is_float:false,wide:false,crosses_call:false,hints:[],cross:[],wt:0,can_park:false}))
 }
 (out,calls)
 }
@@ -949,17 +1119,27 @@ pub saved:List[Int]
 pub slots:Int
 // AArch64: the callee-saved float registers used (d8-d15, as xmm16-23).
 pub saved_f:List[Int]
+// SP.6b: parked values as (value_id, frame_slot), in deterministic allocation order.
+pub park:List[(Int,Int)]
 }
 // Linear scan. Returns the location of every value, the callee-saved registers used and the frame
 // slots; AArch64 also the callee-saved float registers used.
 pub fn allocate(ivs:List[Interval],nv:Int,arm:Bool,x86:Bool,reserve:List[Int])->Alloc{
+allocate_with_park(ivs,nv,arm,x86,reserve,false,[],-1)
+}
+// Linear scan with optional SP.6b parking of call-crossing values in caller-saved registers.
+pub fn allocate_with_park(ivs:List[Interval],nv:Int,arm:Bool,x86:Bool,reserve:List[Int],park_on:Bool,call_wt:List[Int],park_limit:Int)->Alloc{
 let caller=caller_saved(arm)
 let callee=callee_saved(arm)
 var loc:List[Loc]=[]
+var is_parked:List[Bool]=[]
 for _v in 0..nv{
 loc.push(Loc.LocStack(0))
+is_parked.push(false)
 }
 var slots=0
+var park_list:List[(Int,Int)]=[]
+var parked_n=0
 // (end, value, loc, crosses_call, wide)
 var active:List[(Int,Int,Loc,Bool,Bool)]=[]
 var free_int:List[Int]=[]
@@ -1144,17 +1324,78 @@ some(k)=>got=some(Loc.LocReg(free_int.remove(k)))
 none=>{}
 }
 }
+// SP.6b: when callee-saved registers are exhausted for a call-crossing value, park it in a free
+// caller-saved register if saving/reloading around each crossed call is cheaper than a frame slot.
+if got==none and park_on and iv.crosses_call and iv.can_park and not iv.cross.is_empty()and iv.cross.len()<=MAX_PARK_CALLS and(park_limit<0 or parked_n<park_limit){
+var c_park=0
+for ck in iv.cross{
+c_park+=call_wt[ck]
+}
+c_park=c_park*2
+if c_park<iv.wt{
+if not iv.is_float{
+var ppick:Opt[Int]=none
+for k in 0..free_int.len(){
+if ppick==none and caller.contains(free_int[k]){
+ppick=some(k)
+}
+}
+match ppick{
+some(k)=>{
+let r=free_int.remove(k)
+let ps=slots
+slots+=1
+park_list.push((iv.value,ps))
+is_parked.set(iv.value,true)
+parked_n+=1
+got=some(Loc.LocReg(r))
+}
+none=>{}
+}
+}else{
+var xgot:Opt[Int]=none
+if iv.wide and arm{
+var k=free_f.len()
+while k>0{
+k-=1
+if free_f[k]<24{
+xgot=some(free_f.remove(k))
+break
+}
+}
+}else{
+match free_f.pop(){
+some(x)=>xgot=some(x)
+none=>{}
+}
+}
+match xgot{
+some(x)=>{
+let n=if iv.wide{2}else{1}
+let ps=slots
+slots+=n
+park_list.push((iv.value,ps))
+is_parked.set(iv.value,true)
+parked_n+=1
+got=some(Loc.LocXmm(x))
+}
+none=>{}
+}
+}
+}
+}
 var l=Loc.LocStack(0)
 match got{
 some(x)=>l=x
 none=>{
 // Spill whichever compatible active interval ends last, if it outlives this one.
+// Never evict an already-parked value (its park slot and entry are committed).
 var victim:Opt[Int]=none
 var best=-1
 for k in 0..active.len(){
 let a=active[k]
 var ok_=false
-if a.0>iv.stop{
+if a.0>iv.stop and not is_parked[a.1]{
 match a.2{
 LocReg(r)=>ok_=not iv.is_float and(not iv.crosses_call or callee.contains(r))
 LocXmm(x)=>ok_=iv.is_float and(not iv.crosses_call or(x>=16 and x<24 and not iv.wide))
@@ -1200,5 +1441,5 @@ LocXmmS(_)|LocStack(_)=>{}
 loc.set(iv.value,l)
 active.push((iv.stop,iv.value,l,iv.crosses_call,iv.wide))
 }
-Alloc{loc:loc,saved:used_callee.sorted(),slots:slots,saved_f:used_f.sorted()}
+Alloc{loc:loc,saved:used_callee.sorted(),slots:slots,saved_f:used_f.sorted(),park:park_list}
 }

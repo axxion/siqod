@@ -2054,6 +2054,15 @@ rc_epi:List[List[Int]]
 rc_kind:List[Int]
 rc_idx:List[Int]
 rc_wide:List[Bool]
+// SP.6b: park-around-call controls and per-function state.
+park_on:Bool
+park_limit:Int
+park_used:Int
+park_fn:Str
+park_mut:Int
+park_at_call:Map[Int,List[(Int,Int)]]
+rc_plan_pending:Opt[regcheck.Plan]
+rc_call_steps:Map[Int,List[regcheck.CallStep]]
 // The (list, index) pairs of the `index` operations of the block so far: the list value has this length for good, so a
 // `List.set` of the same pair needs no bounds check.
 checked:List[(Int,Int)]
@@ -2479,7 +2488,8 @@ self.store(v,w)
 fn string_label(mut self,s:Str)->Int{
 runtime.str_label(mut self.a,mut self.st,s)
 }
-// Hand the answer of the allocator to the register allocation checker (`regcheck.sq`) and keep what it finds.
+// Hand the answer of the allocator to the register allocation checker (`regcheck.sq`).
+// Stored in `rc_plan_pending` and checked at the end of `emit_function` so `call_steps` recorded during emission are included (SP.6b).
 fn rc_plan(mut self,f:sir.Func,al:regalloc.Alloc,nv:Int,wanted:List[(Int,Int)],extra:Map[Int,List[Int]]){
 var call:List[Bool]=[]
 var inside:List[Bool]=[]
@@ -2492,8 +2502,8 @@ var c=false
 var ins=false
 match f.values[v].def{
 DInst(i)=>{
-c=inst_is_call(self.cx,f,i)
-ins=inst_call_inside(self.cx,f,i)
+c=not self.elided[v]and inst_is_call(self.cx,f,i)
+ins=not self.elided[v]and inst_call_inside(self.cx,f,i)
 }
 DParam(_,_)=>{}
 }
@@ -2516,10 +2526,8 @@ _=>{}
 self.rc_kind=kind
 self.rc_idx=idx
 self.rc_wide=wide
-let plan=regcheck.Plan{f:f,order:self.order,elided:self.elided,extra:extra,call:call,inside:inside,kind:kind,idx:idx,flt:flt,wide:wide,arm:self.a.arm,rv:self.a.rv,fscratch:self.fs(),slots:al.slots,saved:al.saved,saved_f:al.saved_f,keep_g:self.keep_g,keep_x:self.keep_x,reserve:if self.ec_on{[R8,R9]}else{[]},consts:consts,park:[],call_steps:Map.new()}
-for m in regcheck.check(plan){
-self.rc_errs.push(m)
-}
+self.rc_call_steps=Map.new()
+self.rc_plan_pending=some(regcheck.Plan{f:f,order:self.order,elided:self.elided,extra:extra,call:call,inside:inside,kind:kind,idx:idx,flt:flt,wide:wide,arm:self.a.arm,rv:self.a.rv,fscratch:self.fs(),slots:al.slots,saved:al.saved,saved_f:al.saved_f,keep_g:self.keep_g,keep_x:self.keep_x,reserve:if self.ec_on{[R8,R9]}else{[]},consts:consts,park:al.park,call_steps:Map.new()})
 }
 // Open a function: allocate registers and emit the prologue.
 fn begin(mut self,f:sir.Func){
@@ -2595,20 +2603,22 @@ _=>{}
 self.elided=elided
 self.tm.lap(timing.CG_ANALYZE)
 let ci=call_info(self.cx,f)
-let iv_calls=regalloc.intervals(ci,f,self.order,self.elided,extra)
+let fn_park=self.park_on and(self.park_fn==""or self.park_fn==f.name)
+let rem_limit=if self.park_limit<0{-1}else if self.park_used>=self.park_limit{0}else{self.park_limit-self.park_used}
+let ivr=regalloc.intervals_ex(ci,f,self.order,self.elided,extra,fn_park)
 self.tm.lap(timing.CG_INTERVALS)
 if self.rc_on{
 // The checker also makes the intervals the old way and compares: they must be the same.
 let ref=regalloc.intervals_scan(ci,f,self.order,self.elided,extra)
-let d=regalloc.intervals_differ(iv_calls.0,ref.0)
+let d=regalloc.intervals_differ(ivr.ivs,ref.0)
 if d!=""{
 self.rc_errs.push("internal error: register allocation: the intervals of `{f.name}` differ from the reference ones: {d}")
 }
-if iv_calls.1!=ref.1{
+if ivr.calls!=ref.1{
 self.rc_errs.push("internal error: register allocation: the call positions of `{f.name}` differ from the reference ones")
 }
 }
-var ivs=iv_calls.0
+var ivs=ivr.ivs
 // AArch64: the constants of loops live in registers from the entry on, as values after the others.
 let nv=f.values.len()
 let ends_at=block_ends(f,self.order)
@@ -2619,7 +2629,7 @@ wanted=loop_constants(f,self.order,self.has_imm,self.imm)
 for k in 0..wanted.len(){
 let stop=ends_at[wanted[k].1]
 var crosses=false
-for c in iv_calls.1{
+for c in ivr.calls{
 if c<stop{
 crosses=true
 }
@@ -2630,11 +2640,33 @@ if at==ivs.len()and ivs[j].start>0{
 at=j
 }
 }
-ivs.insert(at,regalloc.Interval{value:nv+k,start:0,stop:stop,is_float:false,wide:false,crosses_call:crosses,hints:[]})
+ivs.insert(at,regalloc.Interval{value:nv+k,start:0,stop:stop,is_float:false,wide:false,crosses_call:crosses,hints:[],cross:[],wt:0,can_park:false})
 }
 self.ec_on=elem_cache_worth(f,self.order,self.elided)
-let al=regalloc.allocate(ivs,nv+wanted.len(),self.a.arm,not(self.a.arm or self.a.rv),if self.ec_on{[R8,R9]}else{[]})
+let al=regalloc.allocate_with_park(ivs,nv+wanted.len(),self.a.arm,not(self.a.arm or self.a.rv),if self.ec_on{[R8,R9]}else{[]},fn_park,ivr.call_wt,rem_limit)
 self.tm.lap(timing.CG_ALLOC)
+self.park_at_call=Map.new()
+if fn_park and not al.park.is_empty(){
+self.park_used+=al.park.len()
+var iv_cross:List[List[Int]]=[]
+for _v in 0..nv{
+iv_cross.push([])
+}
+for iv in ivs{
+if iv.value<nv{
+iv_cross.set(iv.value,iv.cross)
+}
+}
+for pk in al.park{
+let pv=pk.0
+for ck in iv_cross[pv]{
+let cv=ivr.call_vals[ck]
+var cur=self.park_at_call.get(cv).unwrap_or([])
+cur.push(pk)
+self.park_at_call.insert(cv,cur)
+}
+}
+}
 var consts:List[(Int,Int,Int)]=[]
 for k in 0..wanted.len(){
 match al.loc[nv+k]{
@@ -3084,6 +3116,17 @@ CoFused(kind,args,e,fw,result,back)=>self.fused_slow(kind,args,e,fw,result,back)
 }
 }
 if self.rc_on{
+match self.rc_plan_pending{
+some(pl0)=>{
+var pl=pl0
+pl.call_steps=self.rc_call_steps
+for m in regcheck.check(pl){
+self.rc_errs.push(m)
+}
+}
+none=>{}
+}
+self.rc_plan_pending=none
 let msg=regcheck.check_frame(self.f.name,self.saved,self.frameless,self.rc_pro,self.rc_epi,RBP)
 if msg!=""{
 self.rc_errs.push(msg)
@@ -3638,7 +3681,50 @@ DInst(i)=>{
 if not self.ec.is_empty()and not keeps_elem_ptrs(i){
 self.ec=[]
 }
+match self.park_at_call.get(v){
+some(pks)=>{
+var steps:List[regcheck.CallStep]=[]
+for pk in pks{
+let dst=Loc.LocStack(pk.1)
+let src=self.loc[pk.0]
+let mv=self.mv(pk.0)
+if self.park_mut!=1{
+self.mov_kind(dst,src,mv)
+if self.rc_on{
+steps.push(regcheck.CallStep.CSMov(rc_move(dst,src,mv==Mv.MvV)))
+}
+}
+}
 self.inst(v,i)
+if self.rc_on{
+let ret=match self.class(v){
+ClsFloat=>(1,0)
+ClsVec(_)=>(1,0)
+ClsInt(_)=>(0,RAX)
+}
+steps.push(regcheck.CallStep.CSCall(ret.0,ret.1))
+if not self.elided[v]{
+let rloc=if ret.0==1{Loc.LocXmm(0)}else{Loc.LocReg(RAX)}
+steps.push(regcheck.CallStep.CSRet(rc_move(self.loc[v],rloc,self.mv(v)==Mv.MvV)))
+}
+}
+for pk in pks{
+let dst=self.loc[pk.0]
+let src=Loc.LocStack(pk.1)
+let mv=self.mv(pk.0)
+if self.park_mut!=2{
+self.mov_kind(dst,src,mv)
+if self.rc_on{
+steps.push(regcheck.CallStep.CSMov(rc_move(dst,src,mv==Mv.MvV)))
+}
+}
+}
+if self.rc_on{
+self.rc_call_steps.insert(v,steps)
+}
+}
+none=>self.inst(v,i)
+}
 }
 DParam(_,_)=>{}
 }
@@ -12896,7 +12982,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new()}
+var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new()}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
@@ -13341,6 +13427,26 @@ g.a.winarm=true
 g.tm=tm
 g.rc_on=regs
 g.a.trace=regs
+g.park_on=env.get("SIQ_PARK").unwrap_or("")=="1"
+let plim=env.get("SIQ_PARK_LIMIT").unwrap_or("")
+if plim!=""{
+var acc=0
+var ok_lim=true
+for bi in 0..plim.byte_len(){
+let ch=plim.byte_at(bi)
+if ch>=48 and ch<=57{
+acc=acc*10+(ch-48)
+}else{
+ok_lim=false
+}
+}
+if ok_lim{
+g.park_limit=acc
+}
+}
+g.park_fn=env.get("SIQ_PARK_FN").unwrap_or("")
+let pmut=env.get("SIQ_PARK_MUTANT").unwrap_or("")
+g.park_mut=if pmut=="no_save"{1}else if pmut=="no_reload"{2}else{0}
 g.waits=waits_for_wake(wanted)
 for _k in 0..funcs.len(){
 let l=g.a.new_label()
