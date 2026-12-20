@@ -103,7 +103,7 @@ KERNEL_EFI="$IMG_TMP/BOOTX64.EFI"
 "$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/kernel")" \
   --target uefi-x86_64 \
   -o "$(to_compiler_path "$KERNEL_EFI")" >/dev/null || { echo "FAIL: kernel build" >&2; exit 12; }
-# I1: the A/B launcher stub; scenario S1 installs the A/B layout with it (the other scenarios keep the single image layout)
+# I1: the A/B launcher stub: every scenario installs the A/B layout with it (the installer refuses to install without `--stub` or `--single-image`)
 STUB_EFI="$IMG_TMP/STUB.EFI"
 "$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/boot_stub")" \
   --target uefi-x86_64 \
@@ -627,6 +627,7 @@ echo "  [PASS] S0b empty target refused"
 E512="$IMG_TMP/empty_512.img"
 E512_W="$(to_compiler_path "$E512")"
 K_W="$(to_compiler_path "$KERNEL_EFI")"
+STUB_W="$(to_compiler_path "$STUB_EFI")"
 ELFS_W="$(to_compiler_path "$ELF_DIR")"
 if run_installer plan "$E512_W" >/dev/null 2>&1; then
   echo "FAIL: S1 empty disk should refuse without --allow-empty-disk" >&2
@@ -635,12 +636,28 @@ fi
 P_E512="$(run_installer plan "$E512_W" --allow-empty-disk 2>&1)" || { echo "FAIL: S1 plan failed" >&2; printf '%s\n' "$P_E512" >&2; exit 21; }
 ID_E512="$(extract_disk_id "$P_E512")"
 E512_BEFORE="$(sha256sum "$E512" | awk '{print $1}')"
-if run_installer install "$E512_W" --yes --confirm-id wrong-id --allow-empty-disk --kernel "$K_W" >/dev/null 2>&1; then
+if run_installer install "$E512_W" --yes --confirm-id wrong-id --allow-empty-disk --kernel "$K_W" --stub "$STUB_W" >/dev/null 2>&1; then
   echo "FAIL: S1 wrong confirm-id must refuse" >&2
   exit 21
 fi
 [ "$(sha256sum "$E512" | awk '{print $1}')" = "$E512_BEFORE" ] || { echo "FAIL: S1 modified bytes on wrong confirm-id" >&2; exit 21; }
-STUB_W="$(to_compiler_path "$STUB_EFI")"
+# an install without `--stub` and without `--single-image` is refused before a byte is written
+if run_installer install "$E512_W" --yes --confirm-id "$ID_E512" --allow-empty-disk --kernel "$K_W" >/dev/null 2>&1; then
+  echo "FAIL: S1 install without --stub or --single-image must be refused" >&2
+  exit 21
+fi
+[ "$(sha256sum "$E512" | awk '{print $1}')" = "$E512_BEFORE" ] || { echo "FAIL: S1 modified bytes on an install that was refused for its layout" >&2; exit 21; }
+# the old layout stays available on request: a copy of the empty disk gets BOOTX64.EFI as the kernel itself
+cp "$E512" "$IMG_TMP/empty_512_single.img"
+SINGLE_W="$(to_compiler_path "$IMG_TMP/empty_512_single.img")"
+OUT_SINGLE="$(run_installer install "$SINGLE_W" --yes --confirm-id "$ID_E512" --allow-empty-disk --kernel "$K_W" --single-image --elf-dir "$ELFS_W" 2>&1)" || {
+  echo "FAIL: S1 --single-image install failed" >&2; printf '%s\n' "$OUT_SINGLE" >&2; exit 21
+}
+VOUT_SINGLE="$(run_installer verify "$SINGLE_W" 2>&1)" || { echo "FAIL: S1 --single-image verify failed" >&2; exit 21; }
+if printf '%s\n' "$VOUT_SINGLE" | grep -Fq "ab_layout"; then
+  echo "FAIL: S1 --single-image install reported the A/B layout" >&2; exit 21
+fi
+rm -f "$IMG_TMP/empty_512_single.img"
 OUT_E512="$(run_installer install "$E512_W" --yes --confirm-id "$ID_E512" --allow-empty-disk --kernel "$K_W" --stub "$STUB_W" --elf-dir "$ELFS_W" 2>&1)" || {
   echo "FAIL: S1 install failed" >&2; printf '%s\n' "$OUT_E512" >&2; exit 21
 }
@@ -656,7 +673,7 @@ MSR_SHA0="$(sha_range "$WIN" $((69632 * 512)) $((2048 * 512)))"
 NTFS_SHA0="$(sha_range "$WIN" $((71680 * 512)) $((8192 * 512)))"
 P_WIN="$(run_installer plan "$WIN_W" 2>&1)" || { echo "FAIL: S2 plan failed" >&2; printf '%s\n' "$P_WIN" >&2; exit 22; }
 ID_WIN="$(extract_disk_id "$P_WIN")"
-OUT_WIN="$(run_installer install "$WIN_W" --yes --confirm-id "$ID_WIN" --kernel "$K_W" --elf-dir "$ELFS_W" 2>&1)" || {
+OUT_WIN="$(run_installer install "$WIN_W" --yes --confirm-id "$ID_WIN" --kernel "$K_W" --stub "$STUB_W" --elf-dir "$ELFS_W" 2>&1)" || {
   echo "FAIL: S2 install failed" >&2; printf '%s\n' "$OUT_WIN" >&2; exit 22
 }
 printf '%s\n' "$OUT_WIN" | grep -Fq "INSTALL_OK" || { echo "FAIL: S2 missing INSTALL_OK" >&2; exit 22; }
@@ -672,7 +689,7 @@ EXT4_SHA0="$(sha_range "$LIN" $((69632 * 512)) $((8192 * 512)))"
 SWAP_SHA0="$(sha_range "$LIN" $((77824 * 512)) $((2048 * 512)))"
 P_LIN="$(run_installer plan "$LIN_W" 2>&1)" || { echo "FAIL: S3 plan failed" >&2; printf '%s\n' "$P_LIN" >&2; exit 23; }
 ID_LIN="$(extract_disk_id "$P_LIN")"
-OUT_LIN="$(run_installer install "$LIN_W" --yes --confirm-id "$ID_LIN" --kernel "$K_W" --elf-dir "$ELFS_W" 2>&1)" || {
+OUT_LIN="$(run_installer install "$LIN_W" --yes --confirm-id "$ID_LIN" --kernel "$K_W" --stub "$STUB_W" --elf-dir "$ELFS_W" 2>&1)" || {
   echo "FAIL: S3 install failed" >&2; printf '%s\n' "$OUT_LIN" >&2; exit 23
 }
 printf '%s\n' "$OUT_LIN" | grep -Fq "INSTALL_OK" || { echo "FAIL: S3 missing INSTALL_OK" >&2; exit 23; }
@@ -688,7 +705,7 @@ COR_SHA0="$(sha256sum "$COR" | awk '{print $1}')"
 if run_installer plan "$COR_W" >/dev/null 2>&1; then
   echo "FAIL: S4 corrupt GPT must be refused" >&2; exit 24
 fi
-if run_installer install "$COR_W" --yes --confirm-id any --kernel "$K_W" >/dev/null 2>&1; then
+if run_installer install "$COR_W" --yes --confirm-id any --kernel "$K_W" --stub "$STUB_W" >/dev/null 2>&1; then
   echo "FAIL: S4 install on corrupt GPT must be refused" >&2; exit 24
 fi
 [ "$(sha256sum "$COR" | awk '{print $1}')" = "$COR_SHA0" ] || { echo "FAIL: S4 corrupt GPT modified!" >&2; exit 24; }
@@ -701,7 +718,7 @@ FULL_SHA0="$(sha256sum "$FULL" | awk '{print $1}')"
 if run_installer plan "$FULL_W" >/dev/null 2>&1; then
   echo "FAIL: S5 full disk must be refused" >&2; exit 25
 fi
-if run_installer install "$FULL_W" --yes --confirm-id any --kernel "$K_W" >/dev/null 2>&1; then
+if run_installer install "$FULL_W" --yes --confirm-id any --kernel "$K_W" --stub "$STUB_W" >/dev/null 2>&1; then
   echo "FAIL: S5 install on full disk must be refused" >&2; exit 25
 fi
 [ "$(sha256sum "$FULL" | awk '{print $1}')" = "$FULL_SHA0" ] || { echo "FAIL: S5 full disk modified!" >&2; exit 25; }
@@ -716,7 +733,7 @@ if run_installer plan "$TWO_W" >/dev/null 2>&1; then
 fi
 P_TWO="$(run_installer plan "$TWO_W" --esp-part 1 2>&1)" || { echo "FAIL: S6 plan --esp-part 1 failed" >&2; printf '%s\n' "$P_TWO" >&2; exit 26; }
 ID_TWO="$(extract_disk_id "$P_TWO")"
-OUT_TWO="$(run_installer install "$TWO_W" --esp-part 1 --yes --confirm-id "$ID_TWO" --kernel "$K_W" --elf-dir "$ELFS_W" 2>&1)" || {
+OUT_TWO="$(run_installer install "$TWO_W" --esp-part 1 --yes --confirm-id "$ID_TWO" --kernel "$K_W" --stub "$STUB_W" --elf-dir "$ELFS_W" 2>&1)" || {
   echo "FAIL: S6 install failed" >&2; printf '%s\n' "$OUT_TWO" >&2; exit 26
 }
 printf '%s\n' "$OUT_TWO" | grep -Fq "INSTALL_OK" || { echo "FAIL: S6 missing INSTALL_OK" >&2; exit 26; }
@@ -731,7 +748,7 @@ FKN_FOR_SHA0="$(sha_range "$FKN" $((66816 * 4096)) $((1024 * 4096)))"
 P_FKN="$(run_installer plan "$FKN_W" 2>&1)" || { echo "FAIL: S7 4Kn plan failed" >&2; printf '%s\n' "$P_FKN" >&2; exit 27; }
 printf '%s\n' "$P_FKN" | grep -Fq "sector_size   : 4096 bytes" || { echo "FAIL: S7 did not auto-detect 4096B sector size" >&2; printf '%s\n' "$P_FKN" >&2; exit 27; }
 ID_FKN="$(extract_disk_id "$P_FKN")"
-OUT_FKN="$(run_installer install "$FKN_W" --yes --confirm-id "$ID_FKN" --kernel "$K_W" --elf-dir "$ELFS_W" 2>&1)" || {
+OUT_FKN="$(run_installer install "$FKN_W" --yes --confirm-id "$ID_FKN" --kernel "$K_W" --stub "$STUB_W" --elf-dir "$ELFS_W" 2>&1)" || {
   echo "FAIL: S7 4Kn install failed" >&2; printf '%s\n' "$OUT_FKN" >&2; exit 27
 }
 printf '%s\n' "$OUT_FKN" | grep -Fq "INSTALL_OK" || { echo "FAIL: S7 missing INSTALL_OK" >&2; exit 27; }

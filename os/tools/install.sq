@@ -1,8 +1,9 @@
 // Non-destructive SiqodOS installer (host tool, R67 step 7).
 //
 //   siq run os/tools/install.sq -- plan <IMAGE> [options]
-//   siq run os/tools/install.sq -- install <IMAGE> --yes --confirm-id <DISK_ID> --kernel <KERNEL.EFI> [--stub <STUB.EFI>] [options]
-//   (with `--stub` the A/B layout of I1: the stub is BOOTX64.EFI, the kernel is SLOT_A, SLOT_B and RECOVERY.EFI, plus BOOTSTATE)
+//   siq run os/tools/install.sq -- install <IMAGE> --yes --confirm-id <DISK_ID> --kernel <KERNEL.EFI> (--stub <STUB.EFI> | --single-image) [options]
+//   (`--stub`: the A/B layout of I1, the stub is BOOTX64.EFI, the kernel is SLOT_A, SLOT_B and RECOVERY.EFI, plus BOOTSTATE;
+//    `--single-image`: the old layout, BOOTX64.EFI is the kernel itself, for a first test where the chain start is not wanted)
 //   siq run os/tools/install.sq -- verify <IMAGE> [options]
 //
 // Default command when no subcommand is given: `plan` (strictly read-only; writes nothing).
@@ -2213,7 +2214,7 @@ text=text+"elf={ef.name} bytes={ef.data.len()} sha256={esha}\n"
 }
 text.to_bytes()
 }
-/// The installer of the single image layout (`BOOTX64.EFI` is the kernel): `execute_install_ab` without a launcher stub.
+/// The installer of the single image layout (`--single-image`: `BOOTX64.EFI` is the kernel): `execute_install_ab` without a launcher stub.
 fn execute_install(mut d:Disk,opts:PlanOptions,yes:Bool,confirm_id:Str,kernel_bytes:Bytes,elf_files:List[PayloadFile])->Res[InstallResult,Str]!fs{
 execute_install_ab(mut d,opts,yes,confirm_id,kernel_bytes,elf_files,Bytes.of([]))
 }
@@ -2570,7 +2571,7 @@ some(v)
 fn print_usage()!stdio{
 print("Usage:")
 print("  install.sq [plan] <IMAGE> [--sector-size 512|4096] [--esp-part N] [--casfs-mib N] [--allow-empty-disk]")
-print("  install.sq install <IMAGE> --yes --confirm-id <ID> --kernel <BOOTX64.EFI> [--stub <STUB.EFI>] [--elf-dir <DIR>] [--sector-size 512|4096] [--esp-part N] [--casfs-mib N] [--allow-empty-disk]")
+print("  install.sq install <IMAGE> --yes --confirm-id <ID> --kernel <KERNEL.EFI> (--stub <STUB.EFI> | --single-image) [--elf-dir <DIR>] [--sector-size 512|4096] [--esp-part N] [--casfs-mib N] [--allow-empty-disk]")
 print("  install.sq verify <IMAGE> [--sector-size 512|4096] [--esp-part N]")
 print("Note: Only image files are supported in this version; raw device paths are refused.")
 }
@@ -2594,6 +2595,7 @@ var yes=false
 var confirm_id=""
 var kernel_path=""
 var stub_path=""
+var single_image=false
 var elf_dir=""
 var allow_empty=false
 var sector_size=0
@@ -2613,6 +2615,9 @@ idx+=2
 }else if a=="--kernel"and idx+1<argv.len(){
 kernel_path=argv[idx+1]
 idx+=2
+}else if a=="--single-image"{
+single_image=true
+idx+=1
 }else if a=="--stub"and idx+1<argv.len(){
 stub_path=argv[idx+1]
 idx+=2
@@ -2734,6 +2739,14 @@ err(e)=>{
 print("ERR: cannot read kernel {kernel_path}: {e.text()}")
 return 1
 }
+}
+if stub_path.is_empty()and not single_image{
+print("ERR: install writes the A/B layout (the launcher stub, both kernel slots, the recovery image and BOOTSTATE): give --stub <STUB.EFI>; --single-image writes the old layout in which BOOTX64.EFI is the kernel itself (no slots, no fallback, no recovery start)")
+return 2
+}
+if not stub_path.is_empty()and single_image{
+print("ERR: --stub and --single-image exclude each other")
+return 2
 }
 var stub_bytes=Bytes.of([])
 if not stub_path.is_empty(){
@@ -3007,7 +3020,7 @@ assert ir.ok_install
 let vr=verify_disk(d,0,0).unwrap()
 assert vr.ok_verify
 }
-test"I1: the A/B layout (stub, slots, recovery image, BOOTSTATE) is installed on an empty disk and on a shared ESP, and verify checks it"{
+test"I1: the A/B layout (stub, slots, recovery image, BOOTSTATE) is installed on an empty disk and verify checks it; a launcher without an MZ header is refused"{
 // the 256 bytes of a fresh BOOTSTATE are the ones `make_esp_image.sh` writes (the hash was made by the other implementation)
 let bs=default_bootstate_bytes()
 assert bs.len()==256
@@ -3030,6 +3043,46 @@ assert seen_ab
 var d2=disk_from_buf(Buf.new(42*ONE_MIB),true)
 let p2=build_plan(d2,default_opts(true)).unwrap()
 assert execute_install_ab(mut d2,default_opts(true),true,p2.disk_id,make_fake_kernel(),[],"not a pe image, but long enough to pass the size check xxxxxxxxxxxxxxxxxxxxxxxx".to_bytes()).is_err()
+}
+test"I1: the A/B layout on a shared ESP (Windows-like disk): foreign partitions and foreign ESP files stay byte-identical, only \\EFI\\Siqod\\ is written, verify reports the layout"{
+var d=disk_from_buf(Buf.new(48*ONE_MIB),true)
+write_test_gpt(mut d,512,7,[
+(guid_esp(),2048,69631,"EFI system partition"),
+(guid_msr(),69632,71679,"Microsoft reserved"),
+(guid_ms_data(),71680,79871,"Basic data partition")
+])
+build_foreign_esp_with_files(mut d,2048,67584,512,[
+("BOOT","BOOTX64.EFI","FAKE_WINDOWS_BOOT_FALLBACK".to_bytes()),
+("MICROSOFT","BOOTMGFW.EFI","FAKE_WINDOWS_BOOTMGFW_BINARY_1234567890".to_bytes())
+])
+fill_pattern(mut d,69632*512,2048*512,17)
+fill_pattern(mut d,71680*512,8192*512,99)
+let msr_before=disk_sha256_range(d,69632*512,2048*512).unwrap()
+let ntfs_before=disk_sha256_range(d,71680*512,8192*512).unwrap()
+let p=build_plan(d,default_opts(false)).unwrap()
+assert p.ready
+assert p.esp_action=="use-existing"
+let ir=execute_install_ab(mut d,default_opts(false),true,p.disk_id,make_fake_kernel(),[],make_fake_kernel()).unwrap()
+assert ir.ok_install
+assert disk_sha256_range(d,69632*512,2048*512).unwrap()==msr_before
+assert disk_sha256_range(d,71680*512,8192*512).unwrap()==ntfs_before
+let vr=verify_disk(d,0,0).unwrap()
+assert vr.ok_verify
+var seen_ab=false
+for l in vr.lines{
+if l.starts_with("ab_layout"){
+seen_ab=true
+}
+}
+assert seen_ab
+assert ir.part_hashes.len()==2
+assert ir.esp_file_hashes.len()==2
+for r in ir.part_hashes{
+assert r.ok_match
+}
+for r in ir.esp_file_hashes{
+assert r.ok_match
+}
 }
 test"empty disk check: non-zero after 1 MiB is refused even with --allow-empty-disk"{
 var d=disk_from_buf(Buf.new(42*ONE_MIB),true)
