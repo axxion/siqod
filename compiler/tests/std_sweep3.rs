@@ -174,3 +174,34 @@ fn the_table_names_only_sites_the_program_has() {
         assert!(src.contains(&format!("site == \"{site}\"")), "no site {site}");
     }
 }
+
+/// The library is linked by what a program names (`stdlink.sq` keeps a module's functions by the names it writes and the edges between modules), so a module that
+/// calls another one has to have it in its row. A program that names one module and nothing else must still link: each module that now calls `math.area_len`, `sdf.count`
+/// or `texc`'s own level count is checked alone (the cases above name `gpu` and `png` too and would not see a missing edge).
+#[test]
+fn each_changed_module_links_when_it_is_the_only_one_a_program_names() {
+    let alone: [(&str, &str); 16] = [
+        ("texc", "let _a = texc.decode_bc1(Bytes.of([]), 1, 1)\n    let _b = texc.mips(Bytes.of([1]), 1, 1, 1, 1)"),
+        ("gpu", "let _a = gpu.level_bytes(gpu.Format.R8, 1, 1)\n    let _b = gpu.level_size(4, 1)"),
+        ("sdf", "let _a = sdf.Sdf.Sphere(1.0).sample_serial(vec.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 1.0, 1, 1, 1)"),
+        ("surf", "let _a = surf.surfels_serial(sdf.Sdf.Sphere(1.0), 0.5, 1)"),
+        ("png", "let _a = png.Image.new(1, 1)"),
+        ("plane", "let _a: plane.Plane[U8] = plane.Plane.new(1, 1, 1)\n    let _b = plane.bands(10, 3)"),
+        ("sprite", "let _a = sprite.Frame.new(1, 1)"),
+        ("light", "let _a = light.to_image(Buf.new(1), 1, 1)"),
+        ("lightgpu", "let _a = lightgpu.noise_width(1)"),
+        ("audio", "let _a = audio.wav_bytes(44100, 1, Buf.new(1))"),
+        ("ogg", "let _a = ogg.decode_pcm(Bytes.of([]))"),
+        ("glyph", "let _a = glyph.range(1, 2)"),
+        ("gpusort", "let _a = gpusort.tiles(1)"),
+        ("compress", "let _a = compress.inflate_max(Bytes.of([]), 1)"),
+        ("asset", "let _a = asset.Index { head: asset.Head { major: 1, minor: 1, flags: 1, header_len: 1, index_len: 1, index_crc: 1, total_len: 1, hash: Bytes.of([]) }, entries: [], frames: [], meta: Map.new() }.frames_in(1, 1)"),
+        ("ot", "var g = ot.gbuf()\n    g.merge(0, 1)"),
+    ];
+    for (module, body) in alone {
+        let extra = if module == "sdf" || module == "surf" { "use std.vec\n" } else { "" };
+        let src = format!("use std.{module}\n{extra}pub fn main() !async {{\n    {body}\n}}\n");
+        let (ok, diagnostics) = common::check(&src);
+        assert!(ok, "a program that names only std.{module} does not compile:\n{diagnostics}\n{src}");
+    }
+}
