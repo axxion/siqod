@@ -1,0 +1,517 @@
+// WASI `wasi_snapshot_preview1` subset host with capability-gated imports and
+// an in-memory read-only virtual filesystem for preopened directories.
+use pkg.types
+use pkg.mem
+use pkg.host
+// WASI preview1 errno constants.
+pub const ERRNO_SUCCESS:Int=0
+pub const ERRNO_ACCES:Int=2
+pub const ERRNO_BADF:Int=8
+pub const ERRNO_INVAL:Int=28
+pub const ERRNO_ISDIR:Int=31
+pub const ERRNO_NOENT:Int=44
+pub const ERRNO_NOSYS:Int=52
+pub const ERRNO_NOTDIR:Int=54
+pub const ERRNO_ROFS:Int=69
+pub const ERRNO_NOTCAPABLE:Int=76
+const PREOPENTYPE_DIR:Int=0
+const CLOCKID_REALTIME:Int=0
+const CLOCKID_MONOTONIC:Int=1
+// Open descriptor entry for preopened directories and read-only files.
+pub enum FdEntry{
+PreopenDir{mount:Str}
+ReadFile{data:Bytes,pos:Int}
+}
+pub struct WasiHost{
+pub args:List[Str]
+pub env:List[Str]
+pub stdin:Bytes
+pub stdin_pos:Int
+pub stdout_bytes:List[U8]
+pub stderr_bytes:List[U8]
+pub realtime_ns:Int
+pub monotonic_ns:Int
+pub rng_state:Int
+pub rng_fixed:Opt[Bytes]
+pub rng_pos:Int
+pub vfs:Map[Str,Bytes]
+pub fds:Map[Int,FdEntry]
+pub next_fd:Int
+}
+pub fn wasi_new(args:List[Str],env:List[Str],stdin:Bytes,realtime_ns:Int,monotonic_ns:Int,rng_seed:Int)->WasiHost{
+let seed=if rng_seed==0{0x9E3779B97F4A7C15}else{rng_seed}
+WasiHost{
+args:args,
+env:env,
+stdin:stdin,
+stdin_pos:0,
+stdout_bytes:[],
+stderr_bytes:[],
+realtime_ns:realtime_ns,
+monotonic_ns:monotonic_ns,
+rng_state:seed,
+rng_fixed:none,
+rng_pos:0,
+vfs:Map.new(),
+fds:Map.new(),
+next_fd:3
+}
+}
+impl WasiHost{
+pub fn add_preopen_dir(mut self,mount:Str)->Int{
+let fd=self.next_fd
+self.next_fd=self.next_fd.wrap_add(1)
+self.fds.insert(fd,FdEntry.PreopenDir{mount:mount})
+fd
+}
+// Registers a preopened directory only if `Cap.FsPreopen(mount)` is present in `caps`.
+pub fn add_preopen_dir_checked(mut self,mount:Str,caps:host.CapSet)->Res[Int,types.WasmErr]{
+if not caps.has(host.Cap.FsPreopen(mount)){
+return err(types.WasmErr.MissingCapability("missing FsPreopen capability for {mount}"))
+}
+ok(self.add_preopen_dir(mount))
+}
+pub fn add_vfs_file(mut self,full_path:Str,content:Bytes){
+self.vfs.insert(full_path,content)
+}
+pub fn set_rng_bytes(mut self,data:Bytes){
+self.rng_fixed=some(data)
+self.rng_pos=0
+}
+pub fn stdout_str(self)->Str{
+var buf:Buf[U8]=Buf.new(self.stdout_bytes.len())
+var i=0
+while i<self.stdout_bytes.len(){
+buf.put(i,self.stdout_bytes.at(i,0))
+i=i.wrap_add(1)
+}
+buf.to_bytes().text().unwrap_or("")
+}
+pub fn stderr_str(self)->Str{
+var buf:Buf[U8]=Buf.new(self.stderr_bytes.len())
+var i=0
+while i<self.stderr_bytes.len(){
+buf.put(i,self.stderr_bytes.at(i,0))
+i=i.wrap_add(1)
+}
+buf.to_bytes().text().unwrap_or("")
+}
+fn next_rand_byte(mut self)->U8{
+match self.rng_fixed{
+some(fixed)=>{
+if not fixed.is_empty(){
+let idx=self.rng_pos%fixed.len()
+self.rng_pos=self.rng_pos.wrap_add(1)
+return fixed.get(idx).unwrap_or(0).to[U8]()
+}
+}
+none=>{}
+}
+// Deterministic SplitMix64 step.
+self.rng_state=self.rng_state.wrap_add(0x9E3779B97F4A7C15)
+var z=self.rng_state
+z=(z^(z>>30)).wrap_mul(0xBF58476D1CE4E5B9)
+z=(z^(z>>27)).wrap_mul(0x94D049BB133111EB)
+z=z^(z>>31)
+(z&255).to[U8]()
+}
+}
+fn arg_i32(args:List[types.Val],idx:Int)->Res[Int,types.Trap]{
+match args.get(idx){
+some(v)=>match v{
+I32(x)=>ok(x&4294967295)
+_=>err(types.Trap.HostTrap("expected i32 host argument"))
+}
+none=>err(types.Trap.HostTrap("missing host argument"))
+}
+}
+fn arg_i64(args:List[types.Val],idx:Int)->Res[Int,types.Trap]{
+match args.get(idx){
+some(v)=>match v{
+I64(x)=>ok(x)
+_=>err(types.Trap.HostTrap("expected i64 host argument"))
+}
+none=>err(types.Trap.HostTrap("missing host argument"))
+}
+}
+fn sanitize_rel_path(rel:Str)->Opt[Str]{
+if rel.is_empty(){
+return none
+}
+if rel.starts_with("/")or rel.contains("\\"){
+return none
+}
+for seg in rel.split("/"){
+if seg==".."{
+return none
+}
+}
+for i in 0..rel.byte_len(){
+if rel.byte_at(i)==0{
+return none
+}
+}
+some(rel)
+}
+fn join_vfs_path(mount:Str,rel:Str)->Str{
+if mount=="/"{
+"/{rel}"
+}else if mount.ends_with("/"){
+"{mount}{rel}"
+}else{
+"{mount}/{rel}"
+}
+}
+fn ret_errno(e:Int)->Res[List[types.Val],types.Trap]{
+ok([types.Val.I32(e&4294967295)])
+}
+impl host.Host for WasiHost{
+fn resolve_import(self,module:Str,name:Str)->Opt[host.HostImportSpec]{
+if module!="wasi_snapshot_preview1"{
+return none
+}
+let i32=types.ValType.I32
+let i64=types.ValType.I64
+match name{
+"fd_write"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i32,i32,i32],results:[i32]},
+required_cap:host.Cap.StdioWrite
+})
+"fd_read"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i32,i32,i32],results:[i32]},
+required_cap:host.Cap.StdioRead
+})
+"args_sizes_get"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i32],results:[i32]},
+required_cap:host.Cap.Args
+})
+"args_get"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i32],results:[i32]},
+required_cap:host.Cap.Args
+})
+"environ_sizes_get"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i32],results:[i32]},
+required_cap:host.Cap.Environ
+})
+"environ_get"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i32],results:[i32]},
+required_cap:host.Cap.Environ
+})
+"clock_time_get"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i64,i32],results:[i32]},
+required_cap:host.Cap.Clock
+})
+"poll_oneoff"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i32,i32,i32],results:[i32]},
+required_cap:host.Cap.Clock
+})
+"random_get"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i32],results:[i32]},
+required_cap:host.Cap.Random
+})
+"proc_exit"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32],results:[]},
+required_cap:host.Cap.ProcExit
+})
+"fd_close"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32],results:[i32]},
+required_cap:host.Cap.FsRead
+})
+"fd_prestat_get"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i32],results:[i32]},
+required_cap:host.Cap.FsRead
+})
+"fd_prestat_dir_name"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i32,i32],results:[i32]},
+required_cap:host.Cap.FsRead
+})
+"path_open"=>some(host.HostImportSpec{
+sig:types.FuncType{params:[i32,i32,i32,i32,i32,i64,i64,i32,i32],results:[i32]},
+required_cap:host.Cap.FsRead
+})
+_=>none
+}
+}
+fn call_import(mut self,module:Str,name:Str,args:List[types.Val],mut memory:Opt[mem.Memory])->Res[List[types.Val],types.Trap]{
+if module!="wasi_snapshot_preview1"{
+return err(types.Trap.HostTrap("unknown host module"))
+}
+if name=="proc_exit"{
+let code=arg_i32(args,0)?
+return err(types.Trap.ProcExit(code))
+}
+var m=match memory{
+some(mm)=>mm
+none=>return err(types.Trap.HostTrap("WASI call requires linear memory"))
+}
+let res=match name{
+"fd_write"=>{
+let fd=arg_i32(args,0)?
+let iovs_ptr=arg_i32(args,1)?
+let iovs_len=arg_i32(args,2)?
+let nwritten_ptr=arg_i32(args,3)?
+if fd!=1 and fd!=2{
+ret_errno(ERRNO_BADF)
+}else{
+var total=0
+var i=0
+while i<iovs_len{
+let base=iovs_ptr.wrap_add(i.wrap_mul(8))
+let buf_ptr=m.load_u32_le(base,0)?
+let buf_len=m.load_u32_le(base,4)?
+let chunk=m.read_bytes(buf_ptr,buf_len)?
+var k=0
+while k<chunk.len(){
+let b=chunk.get(k).unwrap_or(0).to[U8]()
+if fd==1{
+self.stdout_bytes.push(b)
+}else{
+self.stderr_bytes.push(b)
+}
+k=k.wrap_add(1)
+}
+total=total.wrap_add(buf_len)
+i=i.wrap_add(1)
+}
+m.store_u32_le(nwritten_ptr,0,total)?
+ret_errno(ERRNO_SUCCESS)
+}
+}
+"fd_read"=>{
+let fd=arg_i32(args,0)?
+let iovs_ptr=arg_i32(args,1)?
+let iovs_len=arg_i32(args,2)?
+let nread_ptr=arg_i32(args,3)?
+if fd==0{
+var total=0
+var i=0
+while i<iovs_len{
+let base=iovs_ptr.wrap_add(i.wrap_mul(8))
+let buf_ptr=m.load_u32_le(base,0)?
+let buf_len=m.load_u32_le(base,4)?
+let avail=self.stdin.len().wrap_sub(self.stdin_pos)
+let to_read=if buf_len<avail{buf_len}else{avail}
+if to_read>0{
+m.write_slice(buf_ptr,self.stdin,self.stdin_pos,to_read)?
+self.stdin_pos=self.stdin_pos.wrap_add(to_read)
+total=total.wrap_add(to_read)
+}
+i=i.wrap_add(1)
+}
+m.store_u32_le(nread_ptr,0,total)?
+ret_errno(ERRNO_SUCCESS)
+}else{
+match self.fds.get(fd){
+some(entry)=>match entry{
+PreopenDir{mount:_}=>ret_errno(ERRNO_ISDIR)
+ReadFile{data,pos}=>{
+var cur=pos
+var total=0
+var i=0
+while i<iovs_len{
+let base=iovs_ptr.wrap_add(i.wrap_mul(8))
+let buf_ptr=m.load_u32_le(base,0)?
+let buf_len=m.load_u32_le(base,4)?
+let avail=data.len().wrap_sub(cur)
+let to_read=if buf_len<avail{buf_len}else{avail}
+if to_read>0{
+m.write_slice(buf_ptr,data,cur,to_read)?
+cur=cur.wrap_add(to_read)
+total=total.wrap_add(to_read)
+}
+i=i.wrap_add(1)
+}
+self.fds.insert(fd,FdEntry.ReadFile{data:data,pos:cur})
+m.store_u32_le(nread_ptr,0,total)?
+ret_errno(ERRNO_SUCCESS)
+}
+}
+none=>ret_errno(ERRNO_BADF)
+}
+}
+}
+"args_sizes_get"=>{
+let argc_ptr=arg_i32(args,0)?
+let buf_size_ptr=arg_i32(args,1)?
+var total=0
+for a in self.args{
+total=total.wrap_add(a.byte_len().wrap_add(1))
+}
+m.store_u32_le(argc_ptr,0,self.args.len())?
+m.store_u32_le(buf_size_ptr,0,total)?
+ret_errno(ERRNO_SUCCESS)
+}
+"args_get"=>{
+let argv_ptr=arg_i32(args,0)?
+let mut_buf=arg_i32(args,1)?
+var cur_buf=mut_buf
+var i=0
+while i<self.args.len(){
+let s=self.args.at(i,"")
+m.store_u32_le(argv_ptr.wrap_add(i.wrap_mul(4)),0,cur_buf)?
+let bs=s.to_bytes()
+m.write_bytes(cur_buf,bs)?
+cur_buf=cur_buf.wrap_add(bs.len())
+m.store_u8(cur_buf,0,0)?
+cur_buf=cur_buf.wrap_add(1)
+i=i.wrap_add(1)
+}
+ret_errno(ERRNO_SUCCESS)
+}
+"environ_sizes_get"=>{
+let cnt_ptr=arg_i32(args,0)?
+let buf_size_ptr=arg_i32(args,1)?
+var total=0
+for e in self.env{
+total=total.wrap_add(e.byte_len().wrap_add(1))
+}
+m.store_u32_le(cnt_ptr,0,self.env.len())?
+m.store_u32_le(buf_size_ptr,0,total)?
+ret_errno(ERRNO_SUCCESS)
+}
+"environ_get"=>{
+let env_ptr=arg_i32(args,0)?
+var cur_buf=arg_i32(args,1)?
+var i=0
+while i<self.env.len(){
+let s=self.env.at(i,"")
+m.store_u32_le(env_ptr.wrap_add(i.wrap_mul(4)),0,cur_buf)?
+let bs=s.to_bytes()
+m.write_bytes(cur_buf,bs)?
+cur_buf=cur_buf.wrap_add(bs.len())
+m.store_u8(cur_buf,0,0)?
+cur_buf=cur_buf.wrap_add(1)
+i=i.wrap_add(1)
+}
+ret_errno(ERRNO_SUCCESS)
+}
+"clock_time_get"=>{
+let clock_id=arg_i32(args,0)?
+let _precision=arg_i64(args,1)?
+let time_ptr=arg_i32(args,2)?
+if clock_id==CLOCKID_REALTIME{
+m.store_u64_le(time_ptr,0,self.realtime_ns)?
+ret_errno(ERRNO_SUCCESS)
+}else if clock_id==CLOCKID_MONOTONIC{
+m.store_u64_le(time_ptr,0,self.monotonic_ns)?
+ret_errno(ERRNO_SUCCESS)
+}else{
+ret_errno(ERRNO_INVAL)
+}
+}
+"poll_oneoff"=>{
+let _in_ptr=arg_i32(args,0)?
+let _out_ptr=arg_i32(args,1)?
+let _nsub=arg_i32(args,2)?
+let nevents_ptr=arg_i32(args,3)?
+m.store_u32_le(nevents_ptr,0,0)?
+ret_errno(ERRNO_SUCCESS)
+}
+"random_get"=>{
+let buf_ptr=arg_i32(args,0)?
+let buf_len=arg_i32(args,1)?
+let _=m.check_range(buf_ptr,0,buf_len)?
+var i=0
+while i<buf_len{
+let b=self.next_rand_byte()
+m.store_u8(buf_ptr.wrap_add(i),0,b.to[Int]())?
+i=i.wrap_add(1)
+}
+ret_errno(ERRNO_SUCCESS)
+}
+"fd_close"=>{
+let fd=arg_i32(args,0)?
+if self.fds.contains(fd){
+let _=self.fds.remove(fd)
+ret_errno(ERRNO_SUCCESS)
+}else{
+ret_errno(ERRNO_BADF)
+}
+}
+"fd_prestat_get"=>{
+let fd=arg_i32(args,0)?
+let buf_ptr=arg_i32(args,1)?
+match self.fds.get(fd){
+some(entry)=>match entry{
+PreopenDir{mount}=>{
+m.store_u32_le(buf_ptr,0,PREOPENTYPE_DIR)?
+m.store_u32_le(buf_ptr,4,mount.byte_len())?
+ret_errno(ERRNO_SUCCESS)
+}
+ReadFile{data:_,pos:_}=>ret_errno(ERRNO_BADF)
+}
+none=>ret_errno(ERRNO_BADF)
+}
+}
+"fd_prestat_dir_name"=>{
+let fd=arg_i32(args,0)?
+let path_ptr=arg_i32(args,1)?
+let path_len=arg_i32(args,2)?
+match self.fds.get(fd){
+some(entry)=>match entry{
+PreopenDir{mount}=>{
+let bs=mount.to_bytes()
+if path_len<bs.len(){
+ret_errno(ERRNO_INVAL)
+}else{
+m.write_bytes(path_ptr,bs)?
+ret_errno(ERRNO_SUCCESS)
+}
+}
+ReadFile{data:_,pos:_}=>ret_errno(ERRNO_BADF)
+}
+none=>ret_errno(ERRNO_BADF)
+}
+}
+"path_open"=>{
+let dir_fd=arg_i32(args,0)?
+let _dirflags=arg_i32(args,1)?
+let path_ptr=arg_i32(args,2)?
+let path_len=arg_i32(args,3)?
+let oflags=arg_i32(args,4)?
+let rights_base=arg_i64(args,5)?
+let _rights_inh=arg_i64(args,6)?
+let _fdflags=arg_i32(args,7)?
+let opened_fd_ptr=arg_i32(args,8)?
+// Read-only VFS: reject create/excl/trunc flags and write rights (FD_WRITE = 64).
+if(oflags&13)!=0 or(rights_base&64)!=0{
+ret_errno(ERRNO_ROFS)
+}else{
+match self.fds.get(dir_fd){
+some(entry)=>match entry{
+PreopenDir{mount}=>{
+let raw=m.read_bytes(path_ptr,path_len)?
+match raw.text(){
+some(rel)=>{
+match sanitize_rel_path(rel){
+some(clean)=>{
+let full=join_vfs_path(mount,clean)
+match self.vfs.get(full){
+some(content)=>{
+let new_fd=self.next_fd
+self.next_fd=self.next_fd.wrap_add(1)
+self.fds.insert(new_fd,FdEntry.ReadFile{data:content,pos:0})
+m.store_u32_le(opened_fd_ptr,0,new_fd)?
+ret_errno(ERRNO_SUCCESS)
+}
+none=>ret_errno(ERRNO_NOENT)
+}
+}
+none=>ret_errno(ERRNO_NOTCAPABLE)
+}
+}
+none=>ret_errno(ERRNO_INVAL)
+}
+}
+ReadFile{data:_,pos:_}=>ret_errno(ERRNO_NOTDIR)
+}
+none=>ret_errno(ERRNO_BADF)
+}
+}
+}
+_=>err(types.Trap.HostTrap("unimplemented WASI import"))
+}
+memory=some(m)
+res
+}
+}

@@ -1,0 +1,242 @@
+// Safe byte readers and x86-64 ModRM/SIB/displacement decoder.
+// Every function here is !nopanic and enforces the 15-byte x86-64 limit.
+use pkg.types
+pub struct ModRmRes{
+pub reg:Int
+pub reg_raw:Int
+pub mod_bits:Int
+pub rm_raw:Int
+pub is_mem:Bool
+pub rm_reg:Int
+pub mem:types.MemOp
+pub next_pos:Int
+}
+// Compute the exclusive upper bound for reading bytes of an instruction starting at `start`.
+pub fn insn_limit(code:Bytes,start:Int)->Int!nopanic{
+let n=code.len()
+let max_end=start.wrap_add(types.MAX_INSN_LEN)
+if max_end<n{max_end}else{n}
+}
+// Read one unsigned byte at `pos`, distinguishing TooLong (>15 bytes) from Truncated (EOF).
+pub fn read_u8(code:Bytes,start:Int,pos:Int)->Res[Int,types.DecodeErr]!nopanic{
+if pos.wrap_sub(start)>=types.MAX_INSN_LEN{
+return err(types.DecodeErr.TooLong)
+}
+match code.get(pos){
+some(b)=>ok(b)
+none=>err(types.DecodeErr.Truncated)
+}
+}
+pub fn read_i8(code:Bytes,start:Int,pos:Int)->Res[Int,types.DecodeErr]!nopanic{
+let b=match read_u8(code,start,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+if b>=128{ok(b.wrap_sub(256))}else{ok(b)}
+}
+pub fn read_u16(code:Bytes,start:Int,pos:Int)->Res[Int,types.DecodeErr]!nopanic{
+let b0=match read_u8(code,start,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let b1=match read_u8(code,start,pos.wrap_add(1)){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+ok(b0|(b1<<8))
+}
+pub fn read_i16(code:Bytes,start:Int,pos:Int)->Res[Int,types.DecodeErr]!nopanic{
+let v=match read_u16(code,start,pos){
+ok(x)=>x
+err(e)=>{return err(e)}
+}
+if v>=32768{ok(v.wrap_sub(65536))}else{ok(v)}
+}
+pub fn read_u32(code:Bytes,start:Int,pos:Int)->Res[Int,types.DecodeErr]!nopanic{
+let b0=match read_u8(code,start,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let b1=match read_u8(code,start,pos.wrap_add(1)){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let b2=match read_u8(code,start,pos.wrap_add(2)){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let b3=match read_u8(code,start,pos.wrap_add(3)){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+ok(b0|(b1<<8)|(b2<<16)|(b3<<24))
+}
+pub fn read_i32(code:Bytes,start:Int,pos:Int)->Res[Int,types.DecodeErr]!nopanic{
+let v=match read_u32(code,start,pos){
+ok(x)=>x
+err(e)=>{return err(e)}
+}
+if v>=2147483648{ok(v.wrap_sub(4294967296))}else{ok(v)}
+}
+pub fn read_i64(code:Bytes,start:Int,pos:Int)->Res[Int,types.DecodeErr]!nopanic{
+let lo=match read_u32(code,start,pos){
+ok(x)=>x
+err(e)=>{return err(e)}
+}
+let hi=match read_u32(code,start,pos.wrap_add(4)){
+ok(x)=>x
+err(e)=>{return err(e)}
+}
+ok(lo|(hi<<32))
+}
+// Decode a ModRM byte plus optional SIB and displacement in 64-bit mode.
+// `mem_size` is the memory operand size in bytes (0 if unsized, e.g. LEA).
+pub fn decode_modrm(code:Bytes,start:Int,pos:Int,p:types.Prefixes,mem_size:Int)->Res[ModRmRes,types.DecodeErr]!nopanic{
+let b=match read_u8(code,start,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+var cur=pos.wrap_add(1)
+let mod_bits=(b>>6)&3
+let reg_raw=(b>>3)&7
+let rm_raw=b&7
+let reg=reg_raw|types.rex_r(p)
+let addr_size=if p.addr_size{32}else{64}
+let empty_mem=types.MemOp{
+seg:p.seg,
+base:types.BASE_NONE,
+index:types.INDEX_NONE,
+scale:1,
+disp:0,
+disp_size:0,
+addr_size:addr_size,
+size:mem_size
+}
+if mod_bits==3{
+let rm_reg=rm_raw|types.rex_b(p)
+return ok(ModRmRes{
+reg:reg,
+reg_raw:reg_raw,
+mod_bits:mod_bits,
+rm_raw:rm_raw,
+is_mem:false,
+rm_reg:rm_reg,
+mem:empty_mem,
+next_pos:cur
+})
+}
+var base=types.BASE_NONE
+var index=types.INDEX_NONE
+var scale=1
+var disp=0
+var disp_size=0
+if rm_raw==4{
+// SIB byte follows.
+let sib=match read_u8(code,start,cur){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+cur=cur.wrap_add(1)
+let ss=(sib>>6)&3
+let idx_raw=(sib>>3)&7
+let base_raw=sib&7
+scale=if ss==0{1}else if ss==1{2}else if ss==2{4}else{8}
+let idx_ext=idx_raw|types.rex_x(p)
+if idx_ext!=4{
+index=idx_ext
+}
+if base_raw==5 and mod_bits==0{
+base=types.BASE_NONE
+disp=match read_i32(code,start,cur){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+disp_size=4
+cur=cur.wrap_add(4)
+}else{
+base=base_raw|types.rex_b(p)
+if mod_bits==1{
+disp=match read_i8(code,start,cur){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+disp_size=1
+cur=cur.wrap_add(1)
+}else if mod_bits==2{
+disp=match read_i32(code,start,cur){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+disp_size=4
+cur=cur.wrap_add(4)
+}
+}
+}else if mod_bits==0 and rm_raw==5{
+// RIP/EIP-relative addressing.
+base=types.BASE_RIP
+disp=match read_i32(code,start,cur){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+disp_size=4
+cur=cur.wrap_add(4)
+}else{
+base=rm_raw|types.rex_b(p)
+if mod_bits==1{
+disp=match read_i8(code,start,cur){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+disp_size=1
+cur=cur.wrap_add(1)
+}else if mod_bits==2{
+disp=match read_i32(code,start,cur){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+disp_size=4
+cur=cur.wrap_add(4)
+}
+}
+let mem=types.MemOp{
+seg:p.seg,
+base:base,
+index:index,
+scale:scale,
+disp:disp,
+disp_size:disp_size,
+addr_size:addr_size,
+size:mem_size
+}
+ok(ModRmRes{
+reg:reg,
+reg_raw:reg_raw,
+mod_bits:mod_bits,
+rm_raw:rm_raw,
+is_mem:true,
+rm_reg:0,
+mem:mem,
+next_pos:cur
+})
+}
+pub fn rm_as_gpr(m:ModRmRes,bits:Int,has_rex:Bool)->types.Operand!nopanic{
+if m.is_mem{
+types.op_mem(m.mem)
+}else{
+types.reg_gpr(bits,m.rm_reg,has_rex)
+}
+}
+pub fn rm_as_vec(m:ModRmRes,is_ymm:Bool)->types.Operand!nopanic{
+if m.is_mem{
+types.op_mem(m.mem)
+}else{
+types.reg_vec(is_ymm,m.rm_reg)
+}
+}
+pub fn rm_as_mmx(m:ModRmRes)->types.Operand!nopanic{
+if m.is_mem{
+types.op_mem(m.mem)
+}else{
+types.reg_mmx(m.rm_reg)
+}
+}

@@ -1,0 +1,1330 @@
+// Virtual Memory AddressSpace: sorted VMA table, page table model, mmap/munmap/mprotect/brk/mremap/madvise,
+// top-down ASLR placement, demand paging, stack growth with guard rule, and COW fork.
+// All runtime operations are `!nopanic` and overflow-checked.
+use pkg.types
+use pkg.frames
+pub const ASLR_MAX_PAGES:U64=256
+pub struct AddressSpace{
+pub limits:types.VmLimits
+pub brk_start:U64
+pub brk_current:U64
+pub mapped_bytes:U64
+pub vma_count:Int
+pub vma_cap:Int
+pub vma_start:Buf[U64]
+pub vma_end:Buf[U64]
+pub vma_attr:Buf[U64]
+pub vma_kind:Buf[U64]
+pub vma_file_id:Buf[Int]
+pub vma_file_off:Buf[U64]
+pub pte_count:Int
+pub pte_cap:Int
+pub pte_va:Buf[U64]
+pub pte_phys:Buf[U64]
+pub pte_flags:Buf[U64]
+}
+/// Construct an empty `AddressSpace` with the given limits.
+pub fn new_address_space(limits:types.VmLimits)->Res[AddressSpace,types.VmError]{
+if limits.max_vmas<=0 or limits.max_frames<=0{
+return err(types.VmError.InvalidArg)
+}
+if not types.is_page_aligned(limits.user_min)or not types.is_page_aligned(limits.user_max)or not types.is_page_aligned(limits.brk_start)or not types.is_page_aligned(limits.mmap_top){
+return err(types.VmError.Unaligned)
+}
+if limits.user_min>=limits.user_max or limits.brk_start<limits.user_min or limits.brk_start>limits.user_max or limits.mmap_top<limits.user_min or limits.mmap_top>limits.user_max{
+return err(types.VmError.OutOfBounds)
+}
+let vc=limits.max_vmas
+let pc=limits.max_frames
+ok(AddressSpace{limits:limits,brk_start:limits.brk_start,brk_current:limits.brk_start,mapped_bytes:0,vma_count:0,vma_cap:vc,vma_start:Buf.new(vc),vma_end:Buf.new(vc),vma_attr:Buf.new(vc),vma_kind:Buf.new(vc),vma_file_id:Buf.new(vc),vma_file_off:Buf.new(vc),pte_count:0,pte_cap:pc,pte_va:Buf.new(pc),pte_phys:Buf.new(pc),pte_flags:Buf.new(pc)})
+}
+fn encode_vma_attr(perm:types.Perm,shared:Bool,guard:Bool)->U64!nopanic{
+var a=types.perm_to_bits(perm)
+if shared{
+a=a|types.ATTR_SHARED
+}
+if guard{
+a=a|types.ATTR_GUARD
+}
+a
+}
+fn vma_at_unchecked(aspace:AddressSpace,idx:Int)->types.Vma!nopanic{
+let attr=aspace.vma_attr.at(idx,0)
+let k=aspace.vma_kind.at(idx,0)
+let kind=if k==types.KIND_FILE{
+types.VmaKind.File{file_id:aspace.vma_file_id.at(idx,0),offset:aspace.vma_file_off.at(idx,0)}
+}else if k==types.KIND_STACK{
+types.VmaKind.Stack
+}else if k==types.KIND_HEAP{
+types.VmaKind.Heap
+}else{
+types.VmaKind.Anon
+}
+types.Vma{start:aspace.vma_start.at(idx,0),end:aspace.vma_end.at(idx,0),perm:types.perm_from_bits(attr),kind:kind,shared:(attr&types.ATTR_SHARED)!=0,guard:(attr&types.ATTR_GUARD)!=0}
+}
+fn vma_put(mut aspace:AddressSpace,idx:Int,v:types.Vma)!nopanic{
+aspace.vma_start.put(idx,v.start)
+aspace.vma_end.put(idx,v.end)
+aspace.vma_attr.put(idx,encode_vma_attr(v.perm,v.shared,v.guard))
+match v.kind{
+Anon=>{
+aspace.vma_kind.put(idx,types.KIND_ANON)
+aspace.vma_file_id.put(idx,0)
+aspace.vma_file_off.put(idx,0)
+}
+File{file_id,offset}=>{
+aspace.vma_kind.put(idx,types.KIND_FILE)
+aspace.vma_file_id.put(idx,file_id)
+aspace.vma_file_off.put(idx,offset)
+}
+Stack=>{
+aspace.vma_kind.put(idx,types.KIND_STACK)
+aspace.vma_file_id.put(idx,0)
+aspace.vma_file_off.put(idx,0)
+}
+Heap=>{
+aspace.vma_kind.put(idx,types.KIND_HEAP)
+aspace.vma_file_id.put(idx,0)
+aspace.vma_file_off.put(idx,0)
+}
+}
+}
+fn vma_copy_slot(mut aspace:AddressSpace,src:Int,dst:Int)!nopanic{
+aspace.vma_start.put(dst,aspace.vma_start.at(src,0))
+aspace.vma_end.put(dst,aspace.vma_end.at(src,0))
+aspace.vma_attr.put(dst,aspace.vma_attr.at(src,0))
+aspace.vma_kind.put(dst,aspace.vma_kind.at(src,0))
+aspace.vma_file_id.put(dst,aspace.vma_file_id.at(src,0))
+aspace.vma_file_off.put(dst,aspace.vma_file_off.at(src,0))
+}
+fn vma_insert_at(mut aspace:AddressSpace,idx:Int,v:types.Vma)->Res[(),types.VmError]!nopanic{
+if aspace.vma_count>=aspace.vma_cap{
+return err(types.VmError.TooManyVmas)
+}
+if idx<0 or idx>aspace.vma_count{
+return err(types.VmError.InvalidArg)
+}
+var i=aspace.vma_count
+while i>idx{
+let prev=i.wrap_sub(1)
+vma_copy_slot(mut aspace,prev,i)
+i=prev
+}
+vma_put(mut aspace,idx,v)
+aspace.vma_count=aspace.vma_count.wrap_add(1)
+ok(())
+}
+fn vma_remove_at(mut aspace:AddressSpace,idx:Int)!nopanic{
+if idx<0 or idx>=aspace.vma_count{
+return
+}
+var i=idx
+let last=aspace.vma_count.wrap_sub(1)
+while i<last{
+let next=i.wrap_add(1)
+vma_copy_slot(mut aspace,next,i)
+i=next
+}
+aspace.vma_count=last
+}
+/// Return the VMA at index `idx` (0 <= idx < vma_count).
+pub fn get_vma(aspace:AddressSpace,idx:Int)->Opt[types.Vma]!nopanic{
+if idx<0 or idx>=aspace.vma_count{
+return none
+}
+some(vma_at_unchecked(aspace,idx))
+}
+/// Binary search: smallest VMA index `i` such that `vma[i].end > addr`, or `vma_count`.
+pub fn vma_lower_bound(aspace:AddressSpace,addr:U64)->Int!nopanic{
+var lo=0
+var hi=aspace.vma_count
+while lo<hi{
+let mid=lo.wrap_add(hi.wrap_sub(lo)/2)
+if aspace.vma_end.at(mid,0)<=addr{
+lo=mid.wrap_add(1)
+}else{
+hi=mid
+}
+}
+lo
+}
+/// Binary search for the VMA index containing `addr`, or `-1` if unmapped.
+pub fn find_vma_index(aspace:AddressSpace,addr:U64)->Int!nopanic{
+let idx=vma_lower_bound(aspace,addr)
+if idx<aspace.vma_count{
+let s=aspace.vma_start.at(idx,0)
+let e=aspace.vma_end.at(idx,0)
+if addr>=s and addr<e{
+return idx
+}
+}
+-1
+}
+/// Look up the VMA containing `addr`.
+pub fn find_vma(aspace:AddressSpace,addr:U64)->Opt[types.Vma]!nopanic{
+let idx=find_vma_index(aspace,addr)
+if idx<0{
+return none
+}
+some(vma_at_unchecked(aspace,idx))
+}
+/// True iff any existing VMA overlaps `[start, end)`.
+pub fn range_overlaps(aspace:AddressSpace,start:U64,end:U64)->Bool!nopanic{
+if start>=end{
+return false
+}
+let idx=vma_lower_bound(aspace,start)
+if idx<aspace.vma_count and aspace.vma_start.at(idx,0)<end{
+return true
+}
+false
+}
+/// Coalesce all adjacent mergeable VMAs in one linear pass.
+fn coalesce_all(mut aspace:AddressSpace)!nopanic{
+if aspace.vma_count<=1{
+return
+}
+var write_idx=0
+var read_idx=1
+while read_idx<aspace.vma_count{
+let a=vma_at_unchecked(aspace,write_idx)
+let b=vma_at_unchecked(aspace,read_idx)
+if types.vmas_can_merge(a,b){
+aspace.vma_end.put(write_idx,b.end)
+}else{
+write_idx=write_idx.wrap_add(1)
+if write_idx!=read_idx{
+vma_copy_slot(mut aspace,read_idx,write_idx)
+}
+}
+read_idx=read_idx.wrap_add(1)
+}
+aspace.vma_count=write_idx.wrap_add(1)
+}
+fn recompute_mapped_bytes(mut aspace:AddressSpace)!nopanic{
+var total:U64=0
+var i=0
+while i<aspace.vma_count{
+let len=aspace.vma_end.at(i,0).wrap_sub(aspace.vma_start.at(i,0))
+total=total.wrap_add(len)
+i=i.wrap_add(1)
+}
+aspace.mapped_bytes=total
+}
+fn advance_vma_kind(kind:types.VmaKind,delta:U64)->types.VmaKind!nopanic{
+match kind{
+File{file_id,offset}=>types.VmaKind.File{file_id:file_id,offset:offset.wrap_add(delta)}
+Anon|Stack|Heap=>kind
+}
+}
+// ---- Sorted Page Table Model ----
+fn pte_lower_bound(aspace:AddressSpace,page_va:U64)->Int!nopanic{
+var lo=0
+var hi=aspace.pte_count
+while lo<hi{
+let mid=lo.wrap_add(hi.wrap_sub(lo)/2)
+if aspace.pte_va.at(mid,0)<page_va{
+lo=mid.wrap_add(1)
+}else{
+hi=mid
+}
+}
+lo
+}
+fn pte_from_flags(phys:U64,flags:U64)->types.Pte!nopanic{
+types.Pte{phys:phys,perm:types.perm_from_bits(flags),cow:(flags&types.PTE_COW)!=0}
+}
+fn pte_to_flags(perm:types.Perm,cow:Bool)->U64!nopanic{
+var f=types.perm_to_bits(perm)
+if cow{
+f=f|types.PTE_COW
+}
+f
+}
+/// Look up the page table entry for `va` (rounded down to 4 KiB page).
+pub fn lookup_pte(aspace:AddressSpace,va:U64)->Opt[types.Pte]!nopanic{
+let page_va=types.page_floor(va)
+let idx=pte_lower_bound(aspace,page_va)
+if idx<aspace.pte_count and aspace.pte_va.at(idx,0)==page_va{
+return some(pte_from_flags(aspace.pte_phys.at(idx,0),aspace.pte_flags.at(idx,0)))
+}
+none
+}
+fn pte_set(mut aspace:AddressSpace,page_va:U64,phys:U64,perm:types.Perm,cow:Bool)->Res[(),types.VmError]!nopanic{
+let idx=pte_lower_bound(aspace,page_va)
+let flags=pte_to_flags(perm,cow)
+if idx<aspace.pte_count and aspace.pte_va.at(idx,0)==page_va{
+aspace.pte_phys.put(idx,phys)
+aspace.pte_flags.put(idx,flags)
+return ok(())
+}
+if aspace.pte_count>=aspace.pte_cap{
+return err(types.VmError.QuotaExceeded)
+}
+var i=aspace.pte_count
+while i>idx{
+let prev=i.wrap_sub(1)
+aspace.pte_va.put(i,aspace.pte_va.at(prev,0))
+aspace.pte_phys.put(i,aspace.pte_phys.at(prev,0))
+aspace.pte_flags.put(i,aspace.pte_flags.at(prev,0))
+i=prev
+}
+aspace.pte_va.put(idx,page_va)
+aspace.pte_phys.put(idx,phys)
+aspace.pte_flags.put(idx,flags)
+aspace.pte_count=aspace.pte_count.wrap_add(1)
+ok(())
+}
+/// Unmap all resident PTEs in `[start, end)` and decrement their frame refcounts in `mem`.
+fn pte_unmap_range(mut aspace:AddressSpace,mut mem:frames.PhysMem,start:U64,end:U64)->Int!nopanic{
+if start>=end or aspace.pte_count==0{
+return 0
+}
+let first=pte_lower_bound(aspace,start)
+if first>=aspace.pte_count{
+return 0
+}
+var read_idx=first
+var write_idx=first
+var removed=0
+while read_idx<aspace.pte_count{
+let va=aspace.pte_va.at(read_idx,0)
+if va>=start and va<end{
+let phys=aspace.pte_phys.at(read_idx,0)
+let _r=frames.dec_ref(mut mem,phys)
+removed=removed.wrap_add(1)
+}else{
+if write_idx!=read_idx{
+aspace.pte_va.put(write_idx,va)
+aspace.pte_phys.put(write_idx,aspace.pte_phys.at(read_idx,0))
+aspace.pte_flags.put(write_idx,aspace.pte_flags.at(read_idx,0))
+}
+write_idx=write_idx.wrap_add(1)
+}
+read_idx=read_idx.wrap_add(1)
+}
+aspace.pte_count=write_idx
+removed
+}
+/// Update permissions on resident PTEs in `[start, end)`.
+/// Preserves the COW read-only trap: a COW page stays non-writable until a write fault copies/promotes it.
+fn pte_update_perm_range(mut aspace:AddressSpace,start:U64,end:U64,new_perm:types.Perm)!nopanic{
+if start>=end or aspace.pte_count==0{
+return
+}
+var idx=pte_lower_bound(aspace,start)
+while idx<aspace.pte_count{
+let va=aspace.pte_va.at(idx,0)
+if va>=end{
+break
+}
+let old_flags=aspace.pte_flags.at(idx,0)
+let was_cow=(old_flags&types.PTE_COW)!=0
+let eff_perm=if was_cow{
+types.Perm{read:new_perm.read,write:false,exec:new_perm.exec}
+}else{
+new_perm
+}
+aspace.pte_flags.put(idx,pte_to_flags(eff_perm,was_cow))
+idx=idx.wrap_add(1)
+}
+}
+/// Relocate all resident PTEs in `[old_start, old_end)` to `new_start + (va - old_start)`.
+/// Preserves sorted order of `pte_va` without allocating or changing frame refcounts.
+fn pte_move_range(mut aspace:AddressSpace,old_start:U64,old_end:U64,new_start:U64)!nopanic{
+if old_start==new_start or old_start>=old_end or aspace.pte_count==0{
+return
+}
+// Step 1: rewrite VAs for all entries in [old_start, old_end).
+var idx=pte_lower_bound(aspace,old_start)
+while idx<aspace.pte_count{
+let va=aspace.pte_va.at(idx,0)
+if va>=old_end{
+break
+}
+let rel=va.wrap_sub(old_start)
+aspace.pte_va.put(idx,new_start.wrap_add(rel))
+idx=idx.wrap_add(1)
+}
+// Step 2: restore sorted order via insertion sort (PTEs are nearly sorted: one moved block).
+var i=1
+while i<aspace.pte_count{
+let key_va=aspace.pte_va.at(i,0)
+let key_phys=aspace.pte_phys.at(i,0)
+let key_flags=aspace.pte_flags.at(i,0)
+var j=i
+while j>0 and aspace.pte_va.at(j.wrap_sub(1),0)>key_va{
+let prev=j.wrap_sub(1)
+aspace.pte_va.put(j,aspace.pte_va.at(prev,0))
+aspace.pte_phys.put(j,aspace.pte_phys.at(prev,0))
+aspace.pte_flags.put(j,aspace.pte_flags.at(prev,0))
+j=prev
+}
+aspace.pte_va.put(j,key_va)
+aspace.pte_phys.put(j,key_phys)
+aspace.pte_flags.put(j,key_flags)
+i=i.wrap_add(1)
+}
+}
+// ---- Top-Down Free Range Search (Linux-style with injectable ASLR) ----
+fn scan_top_down(aspace:AddressSpace,len:U64,floor_addr:U64,ceil_addr:U64)->Opt[U64]!nopanic{
+if len==0 or floor_addr>=ceil_addr{
+return none
+}
+if ceil_addr.wrap_sub(floor_addr)<len{
+return none
+}
+var cand_end=ceil_addr
+var i=aspace.vma_count
+while i>0{
+i=i.wrap_sub(1)
+let vs=aspace.vma_start.at(i,0)
+let ve=aspace.vma_end.at(i,0)
+if vs>=cand_end{
+continue
+}
+if ve<cand_end{
+let gap_lo=if ve>floor_addr{ve}else{floor_addr}
+if cand_end>gap_lo and cand_end.wrap_sub(gap_lo)>=len{
+return some(cand_end.wrap_sub(len))
+}
+}
+if vs<cand_end{
+cand_end=vs
+}
+if cand_end<=floor_addr{
+return none
+}
+}
+if cand_end>floor_addr and cand_end.wrap_sub(floor_addr)>=len{
+return some(cand_end.wrap_sub(len))
+}
+none
+}
+/// Find a free page-aligned range of `len` bytes top-down below `limits.mmap_top`,
+/// applying injectable ASLR randomness from `aslr`.
+pub fn find_free_range_top_down[R:frames.AslrSource](aspace:AddressSpace,mut aslr:R,len:U64)->Opt[U64]!nopanic{
+if len==0 or not types.is_page_aligned(len){
+return none
+}
+let top=aspace.limits.mmap_top
+let floor=aspace.limits.user_min
+if top<=floor or top.wrap_sub(floor)<len{
+return none
+}
+let avail_pages=top.wrap_sub(floor).wrap_sub(len)>>12
+let max_aslr=if avail_pages<ASLR_MAX_PAGES{avail_pages}else{ASLR_MAX_PAGES}
+let shift_pages=if max_aslr>0{aslr.next_offset_pages(max_aslr)}else{0}
+let shifted_top=top.wrap_sub(shift_pages.wrap_mul(types.PAGE_4K))
+match scan_top_down(aspace,len,floor,shifted_top){
+some(a)=>some(a)
+none=>{
+// Fallback to full range [floor, top) so ASLR jitter never causes a spurious ENOMEM.
+scan_top_down(aspace,len,floor,top)
+}
+}
+}
+// ---- Core VMA Operations ----
+/// Compute overlap byte count and extra VMA splits caused by unmapping `[start, end)`.
+fn unmap_impact(aspace:AddressSpace,start:U64,end:U64)->(U64,Int)!nopanic{
+var overlap_bytes:U64=0
+var vma_delta=0
+var i=vma_lower_bound(aspace,start)
+while i<aspace.vma_count{
+let vs=aspace.vma_start.at(i,0)
+let ve=aspace.vma_end.at(i,0)
+if vs>=end{
+break
+}
+let ov_s=if vs>start{vs}else{start}
+let ov_e=if ve<end{ve}else{end}
+if ov_e>ov_s{
+overlap_bytes=overlap_bytes.wrap_add(ov_e.wrap_sub(ov_s))
+if vs<start and end<ve{
+// Punching a hole splits 1 VMA into 2.
+vma_delta=vma_delta.wrap_add(1)
+}else if vs>=start and ve<=end{
+// Fully covered VMA is removed.
+vma_delta=vma_delta.wrap_sub(1)
+}
+}
+i=i.wrap_add(1)
+}
+(overlap_bytes,vma_delta)
+}
+fn munmap_vmas_only(mut aspace:AddressSpace,start:U64,end:U64)->Res[(),types.VmError]!nopanic{
+let impact=unmap_impact(aspace,start,end)
+if aspace.vma_count.wrap_add(impact.1)>aspace.vma_cap{
+return err(types.VmError.TooManyVmas)
+}
+var i=vma_lower_bound(aspace,start)
+while i<aspace.vma_count{
+let vs=aspace.vma_start.at(i,0)
+let ve=aspace.vma_end.at(i,0)
+if vs>=end{
+break
+}
+if vs>=start and ve<=end{
+// Full removal
+vma_remove_at(mut aspace,i)
+}else if vs<start and end<ve{
+// Interior split: left = [vs, start), right = [end, ve)
+let orig=vma_at_unchecked(aspace,i)
+let right_kind=advance_vma_kind(orig.kind,end.wrap_sub(vs))
+let right=types.Vma{start:end,end:ve,perm:orig.perm,kind:right_kind,shared:orig.shared,guard:orig.guard}
+aspace.vma_end.put(i,start)
+vma_insert_at(mut aspace,i.wrap_add(1),right)?
+break
+}else if vs<start{
+// Trim right tail: [vs, start)
+aspace.vma_end.put(i,start)
+i=i.wrap_add(1)
+}else{
+// Trim left head: [end, ve)
+let orig=vma_at_unchecked(aspace,i)
+let new_kind=advance_vma_kind(orig.kind,end.wrap_sub(vs))
+vma_put(mut aspace,i,types.Vma{start:end,end:ve,perm:orig.perm,kind:new_kind,shared:orig.shared,guard:orig.guard})
+i=i.wrap_add(1)
+}
+}
+recompute_mapped_bytes(mut aspace)
+ok(())
+}
+/// Unmap `[addr, addr + page_ceil(len))`, splitting/trimming/removing VMAs and freeing PTEs.
+pub fn munmap(mut aspace:AddressSpace,mut mem:frames.PhysMem,addr:U64,len:U64)->Res[Int,types.VmError]!nopanic{
+if len==0{
+return err(types.VmError.InvalidArg)
+}
+if not types.is_page_aligned(addr){
+return err(types.VmError.Unaligned)
+}
+let aligned_len=match types.page_ceil(len){
+some(v)=>v
+none=>return err(types.VmError.Overflow)
+}
+let end=match types.checked_add_u64(addr,aligned_len){
+some(e)=>e
+none=>return err(types.VmError.Overflow)
+}
+if addr<aspace.limits.user_min or end>aspace.limits.user_max{
+return err(types.VmError.OutOfBounds)
+}
+// Validate VMA split capacity BEFORE mutating PTEs or VMAs.
+let impact=unmap_impact(aspace,addr,end)
+if aspace.vma_count.wrap_add(impact.1)>aspace.vma_cap{
+return err(types.VmError.TooManyVmas)
+}
+let unmapped_pages=pte_unmap_range(mut aspace,mut mem,addr,end)
+munmap_vmas_only(mut aspace,addr,end)?
+coalesce_all(mut aspace)
+ok(unmapped_pages)
+}
+/// Map a new VMA of `len` bytes (rounded up to 4 KiB) with `perm`, `flags`, and `kind`.
+/// Supports `MAP_FIXED`, top-down ASLR placement, `MAP_POPULATE`, guard pages, and W^X enforcement.
+pub fn mmap[R:frames.AslrSource,S:frames.PageSource](mut aspace:AddressSpace,mut mem:frames.PhysMem,mut aslr:R,mut src:S,addr_hint:U64,len:U64,perm:types.Perm,flags:types.MmapFlags,kind:types.VmaKind)->Res[U64,types.VmError]!nopanic{
+if len==0{
+return err(types.VmError.InvalidArg)
+}
+if aspace.limits.wx_enforce and perm.write and perm.exec{
+return err(types.VmError.WxViolation)
+}
+match kind{
+File{file_id:_,offset}=>{
+if not types.is_page_aligned(offset){
+return err(types.VmError.Unaligned)
+}
+}
+Anon|Stack|Heap=>{}
+}
+let aligned_len=match types.page_ceil(len){
+some(v)=>v
+none=>return err(types.VmError.Overflow)
+}
+// Choose base address.
+var base:U64=0
+if flags.fixed{
+if not types.is_page_aligned(addr_hint){
+return err(types.VmError.Unaligned)
+}
+let end=match types.checked_add_u64(addr_hint,aligned_len){
+some(e)=>e
+none=>return err(types.VmError.Overflow)
+}
+if addr_hint<aspace.limits.user_min or end>aspace.limits.user_max{
+return err(types.VmError.OutOfBounds)
+}
+base=addr_hint
+}else{
+var used_hint=false
+if addr_hint!=0 and types.is_page_aligned(addr_hint){
+match types.checked_add_u64(addr_hint,aligned_len){
+some(end)=>{
+if addr_hint>=aspace.limits.user_min and end<=aspace.limits.user_max and not range_overlaps(aspace,addr_hint,end){
+base=addr_hint
+used_hint=true
+}
+}
+none=>{}
+}
+}
+if not used_hint{
+match find_free_range_top_down(aspace,mut aslr,aligned_len){
+some(a)=>base=a
+none=>return err(types.VmError.NoMem)
+}
+}
+}
+let end=base.wrap_add(aligned_len)
+// Check memory and VMA count limits BEFORE mutating state.
+let impact=if flags.fixed{unmap_impact(aspace,base,end)}else{(0,0)}
+let new_mapped=aspace.mapped_bytes.wrap_sub(impact.0)
+match types.checked_add_u64(new_mapped,aligned_len){
+some(total)=>{
+if total>aspace.limits.max_bytes{
+return err(types.VmError.QuotaExceeded)
+}
+}
+none=>return err(types.VmError.Overflow)
+}
+let after_unmap_vmas=aspace.vma_count.wrap_add(impact.1)
+if after_unmap_vmas.wrap_add(1)>aspace.vma_cap{
+return err(types.VmError.TooManyVmas)
+}
+if flags.fixed{
+let _u=pte_unmap_range(mut aspace,mut mem,base,end)
+munmap_vmas_only(mut aspace,base,end)?
+}
+let ins_idx=vma_lower_bound(aspace,base)
+let eff_perm=if flags.guard{types.perm_none()}else{perm}
+let new_vma=types.Vma{start:base,end:end,perm:eff_perm,kind:kind,shared:flags.shared,guard:flags.guard}
+vma_insert_at(mut aspace,ins_idx,new_vma)?
+recompute_mapped_bytes(mut aspace)
+coalesce_all(mut aspace)
+// MAP_POPULATE: eagerly fault every page; roll back cleanly on failure.
+if flags.populate and not flags.guard and(eff_perm.read or eff_perm.write or eff_perm.exec){
+let access=if eff_perm.write{types.Access.Write}else if eff_perm.exec{types.Access.Exec}else{types.Access.Read}
+var cur=base
+while cur<end{
+match fault(mut aspace,mut mem,mut src,cur,access){
+Mapped{phys:_}|AlreadyValid{phys:_}|CowCopied{phys:_}|CowPromoted{phys:_}|StackGrown{phys:_}=>{}
+OutOfMemory{error}=>{
+let _rb=munmap(mut aspace,mut mem,base,aligned_len)
+return err(error)
+}
+SegFault{reason:_}=>{
+let _rb=munmap(mut aspace,mut mem,base,aligned_len)
+return err(types.VmError.PermissionDenied)
+}
+}
+cur=cur.wrap_add(types.PAGE_4K)
+}
+}
+ok(base)
+}
+/// Change protection permissions on `[addr, addr + page_ceil(len))`.
+/// Splits boundary VMAs as needed, updates resident PTEs (preserving COW), and merges adjacent equal VMAs.
+pub fn mprotect(mut aspace:AddressSpace,addr:U64,len:U64,new_perm:types.Perm)->Res[(),types.VmError]!nopanic{
+if len==0{
+return err(types.VmError.InvalidArg)
+}
+if not types.is_page_aligned(addr){
+return err(types.VmError.Unaligned)
+}
+if aspace.limits.wx_enforce and new_perm.write and new_perm.exec{
+return err(types.VmError.WxViolation)
+}
+let aligned_len=match types.page_ceil(len){
+some(v)=>v
+none=>return err(types.VmError.Overflow)
+}
+let end=match types.checked_add_u64(addr,aligned_len){
+some(e)=>e
+none=>return err(types.VmError.Overflow)
+}
+if addr<aspace.limits.user_min or end>aspace.limits.user_max{
+return err(types.VmError.OutOfBounds)
+}
+// Verify complete contiguous VMA coverage and count required splits atomically.
+var cur=addr
+var i=vma_lower_bound(aspace,addr)
+var splits=0
+while cur<end{
+if i>=aspace.vma_count{
+return err(types.VmError.NoMem)
+}
+let vs=aspace.vma_start.at(i,0)
+let ve=aspace.vma_end.at(i,0)
+if vs>cur{
+return err(types.VmError.NoMem)
+}
+if(aspace.vma_attr.at(i,0)&types.ATTR_GUARD)!=0{
+return err(types.VmError.PermissionDenied)
+}
+if vs<addr{
+splits=splits.wrap_add(1)
+}
+if ve>end{
+splits=splits.wrap_add(1)
+}
+cur=if ve<end{ve}else{end}
+i=i.wrap_add(1)
+}
+if aspace.vma_count.wrap_add(splits)>aspace.vma_cap{
+return err(types.VmError.TooManyVmas)
+}
+// Apply splits and permission updates.
+var idx=vma_lower_bound(aspace,addr)
+while idx<aspace.vma_count{
+let vs=aspace.vma_start.at(idx,0)
+let ve=aspace.vma_end.at(idx,0)
+if vs>=end{
+break
+}
+if vs<addr{
+// Split left: [vs, addr) keeps old perm, [addr, ve) moves to idx+1
+let orig=vma_at_unchecked(aspace,idx)
+let right_kind=advance_vma_kind(orig.kind,addr.wrap_sub(vs))
+let right=types.Vma{start:addr,end:ve,perm:orig.perm,kind:right_kind,shared:orig.shared,guard:orig.guard}
+aspace.vma_end.put(idx,addr)
+vma_insert_at(mut aspace,idx.wrap_add(1),right)?
+idx=idx.wrap_add(1)
+continue
+}
+if ve>end{
+// Split right: [vs, end) gets new_perm, [end, ve) keeps old perm
+let orig=vma_at_unchecked(aspace,idx)
+let right_kind=advance_vma_kind(orig.kind,end.wrap_sub(vs))
+let right=types.Vma{start:end,end:ve,perm:orig.perm,kind:right_kind,shared:orig.shared,guard:orig.guard}
+aspace.vma_end.put(idx,end)
+aspace.vma_attr.put(idx,encode_vma_attr(new_perm,orig.shared,orig.guard))
+vma_insert_at(mut aspace,idx.wrap_add(1),right)?
+break
+}
+// Fully inside [addr, end)
+let orig=vma_at_unchecked(aspace,idx)
+aspace.vma_attr.put(idx,encode_vma_attr(new_perm,orig.shared,orig.guard))
+idx=idx.wrap_add(1)
+}
+pte_update_perm_range(mut aspace,addr,end,new_perm)
+coalesce_all(mut aspace)
+ok(())
+}
+/// Adjust the program break (`brk`). Passing `new_brk == 0` queries the current break.
+pub fn brk(mut aspace:AddressSpace,mut mem:frames.PhysMem,new_brk:U64)->Res[U64,types.VmError]!nopanic{
+if new_brk==0{
+return ok(aspace.brk_current)
+}
+if new_brk<aspace.brk_start or new_brk>aspace.limits.user_max{
+return err(types.VmError.OutOfBounds)
+}
+let old_end=match types.page_ceil(aspace.brk_current){
+some(v)=>v
+none=>return err(types.VmError.Overflow)
+}
+let new_end=match types.page_ceil(new_brk){
+some(v)=>v
+none=>return err(types.VmError.Overflow)
+}
+if new_end>old_end{
+let grow=new_end.wrap_sub(old_end)
+if range_overlaps(aspace,old_end,new_end){
+return err(types.VmError.Overlap)
+}
+match types.checked_add_u64(aspace.mapped_bytes,grow){
+some(total)=>{
+if total>aspace.limits.max_bytes{
+return err(types.VmError.QuotaExceeded)
+}
+}
+none=>return err(types.VmError.Overflow)
+}
+let ins_idx=vma_lower_bound(aspace,old_end)
+let v=types.Vma{start:old_end,end:new_end,perm:types.perm_rw(),kind:types.VmaKind.Heap,shared:false,guard:false}
+vma_insert_at(mut aspace,ins_idx,v)?
+recompute_mapped_bytes(mut aspace)
+coalesce_all(mut aspace)
+}else if new_end<old_end{
+let _u=munmap(mut aspace,mut mem,new_end,old_end.wrap_sub(new_end))?
+}
+aspace.brk_current=new_brk
+ok(aspace.brk_current)
+}
+/// Resize or move an existing mapping `[old_addr, old_addr + page_ceil(old_len))` to `page_ceil(new_len)`.
+pub fn mremap[R:frames.AslrSource](mut aspace:AddressSpace,mut mem:frames.PhysMem,mut aslr:R,old_addr:U64,old_len:U64,new_len:U64,may_move:Bool)->Res[U64,types.VmError]!nopanic{
+if old_len==0 or new_len==0{
+return err(types.VmError.InvalidArg)
+}
+if not types.is_page_aligned(old_addr){
+return err(types.VmError.Unaligned)
+}
+let old_aligned=match types.page_ceil(old_len){
+some(v)=>v
+none=>return err(types.VmError.Overflow)
+}
+let new_aligned=match types.page_ceil(new_len){
+some(v)=>v
+none=>return err(types.VmError.Overflow)
+}
+let old_end=match types.checked_add_u64(old_addr,old_aligned){
+some(e)=>e
+none=>return err(types.VmError.Overflow)
+}
+let idx=find_vma_index(aspace,old_addr)
+if idx<0{
+return err(types.VmError.NotMapped)
+}
+let vma=vma_at_unchecked(aspace,idx)
+if old_end>vma.end or vma.guard{
+return err(types.VmError.InvalidArg)
+}
+if new_aligned==old_aligned{
+return ok(old_addr)
+}
+if new_aligned<old_aligned{
+let trim_start=old_addr.wrap_add(new_aligned)
+let trim_len=old_aligned.wrap_sub(new_aligned)
+let _u=munmap(mut aspace,mut mem,trim_start,trim_len)?
+return ok(old_addr)
+}
+// Growing: new_aligned > old_aligned
+let grow=new_aligned.wrap_sub(old_aligned)
+match types.checked_add_u64(aspace.mapped_bytes,grow){
+some(total)=>{
+if total>aspace.limits.max_bytes{
+return err(types.VmError.QuotaExceeded)
+}
+}
+none=>return err(types.VmError.Overflow)
+}
+// Try in-place expansion if old_end is at the VMA's end and the extension range is free.
+if old_end==vma.end{
+match types.checked_add_u64(old_end,grow){
+some(new_end)=>{
+if new_end<=aspace.limits.user_max and not range_overlaps(aspace,old_end,new_end){
+aspace.vma_end.put(idx,new_end)
+recompute_mapped_bytes(mut aspace)
+coalesce_all(mut aspace)
+return ok(old_addr)
+}
+}
+none=>{}
+}
+}
+if not may_move{
+return err(types.VmError.NoMem)
+}
+// Move to a new top-down range.
+let new_addr=match find_free_range_top_down(aspace,mut aslr,new_aligned){
+some(a)=>a
+none=>return err(types.VmError.NoMem)
+}
+let impact=unmap_impact(aspace,old_addr,old_end)
+if aspace.vma_count.wrap_add(impact.1).wrap_add(1)>aspace.vma_cap{
+return err(types.VmError.TooManyVmas)
+}
+let moved_kind=advance_vma_kind(vma.kind,old_addr.wrap_sub(vma.start))
+let moved_vma=types.Vma{start:new_addr,end:new_addr.wrap_add(new_aligned),perm:vma.perm,kind:moved_kind,shared:vma.shared,guard:vma.guard}
+// Relocate resident PTEs without freeing their physical frames.
+pte_move_range(mut aspace,old_addr,old_end,new_addr)
+munmap_vmas_only(mut aspace,old_addr,old_end)?
+let ins_idx=vma_lower_bound(aspace,new_addr)
+vma_insert_at(mut aspace,ins_idx,moved_vma)?
+recompute_mapped_bytes(mut aspace)
+coalesce_all(mut aspace)
+ok(new_addr)
+}
+/// Apply memory advice to `[addr, addr + page_ceil(len))`.
+/// `Advice.DontNeed` zaps resident PTEs in private mappings (freeing frames via zero-on-free)
+/// while keeping the VMAs intact; shared mappings are left resident.
+pub fn madvise(mut aspace:AddressSpace,mut mem:frames.PhysMem,addr:U64,len:U64,advice:types.Advice)->Res[Int,types.VmError]!nopanic{
+if len==0{
+return err(types.VmError.InvalidArg)
+}
+if not types.is_page_aligned(addr){
+return err(types.VmError.Unaligned)
+}
+let aligned_len=match types.page_ceil(len){
+some(v)=>v
+none=>return err(types.VmError.Overflow)
+}
+let end=match types.checked_add_u64(addr,aligned_len){
+some(e)=>e
+none=>return err(types.VmError.Overflow)
+}
+if addr<aspace.limits.user_min or end>aspace.limits.user_max{
+return err(types.VmError.OutOfBounds)
+}
+match advice{
+Normal|WillNeed=>ok(0)
+DontNeed=>{
+var zapped=0
+var i=vma_lower_bound(aspace,addr)
+while i<aspace.vma_count{
+let vs=aspace.vma_start.at(i,0)
+let ve=aspace.vma_end.at(i,0)
+if vs>=end{
+break
+}
+let is_shared=(aspace.vma_attr.at(i,0)&types.ATTR_SHARED)!=0
+if not is_shared{
+let s=if vs>addr{vs}else{addr}
+let e=if ve<end{ve}else{end}
+if e>s{
+zapped=zapped.wrap_add(pte_unmap_range(mut aspace,mut mem,s,e))
+}
+}
+i=i.wrap_add(1)
+}
+ok(zapped)
+}
+}
+}
+// ---- Demand Paging, Stack Growth, and COW Fault Handler ----
+/// Handle a page fault at `addr` for `access` (`Read`, `Write`, or `Exec`).
+/// Resolves demand-zero anon/heap/stack pages, file-backed pages via `PageSource`,
+/// downward stack growth under the guard-page rule, and COW copy/promote on write faults.
+pub fn fault[S:frames.PageSource](mut aspace:AddressSpace,mut mem:frames.PhysMem,mut src:S,addr:U64,access:types.Access)->types.FaultResult!nopanic{
+if addr<aspace.limits.user_min or addr>=aspace.limits.user_max{
+return types.FaultResult.SegFault{reason:types.FaultReason.Unmapped}
+}
+let page_va=types.page_floor(addr)
+let idx=find_vma_index(aspace,page_va)
+if idx<0{
+// Check downward stack growth against the next higher VMA.
+let next_idx=vma_lower_bound(aspace,page_va)
+if next_idx<aspace.vma_count and aspace.vma_kind.at(next_idx,0)==types.KIND_STACK{
+let svma=vma_at_unchecked(aspace,next_idx)
+if svma.guard{
+return types.FaultResult.SegFault{reason:types.FaultReason.GuardPage}
+}
+if not types.perm_allows(svma.perm,access){
+return types.FaultResult.SegFault{reason:types.FaultReason.PermissionDenied}
+}
+let new_stack_size=svma.end.wrap_sub(page_va)
+if new_stack_size>aspace.limits.max_stack_bytes{
+return types.FaultResult.SegFault{reason:types.FaultReason.StackOverflow}
+}
+let guard_bytes=match types.checked_mul_u64(aspace.limits.stack_guard_pages,types.PAGE_4K){
+some(g)=>g
+none=>return types.FaultResult.SegFault{reason:types.FaultReason.StackGuardViolation}
+}
+var min_allowed=match types.checked_add_u64(aspace.limits.user_min,guard_bytes){
+some(m)=>m
+none=>return types.FaultResult.SegFault{reason:types.FaultReason.StackGuardViolation}
+}
+if next_idx>0{
+let prev_end=aspace.vma_end.at(next_idx.wrap_sub(1),0)
+match types.checked_add_u64(prev_end,guard_bytes){
+some(m)=>{
+if m>min_allowed{
+min_allowed=m
+}
+}
+none=>return types.FaultResult.SegFault{reason:types.FaultReason.StackGuardViolation}
+}
+}
+if page_va<min_allowed{
+return types.FaultResult.SegFault{reason:types.FaultReason.StackGuardViolation}
+}
+let grow_bytes=svma.start.wrap_sub(page_va)
+match types.checked_add_u64(aspace.mapped_bytes,grow_bytes){
+some(total)=>{
+if total>aspace.limits.max_bytes{
+return types.FaultResult.OutOfMemory{error:types.VmError.QuotaExceeded}
+}
+}
+none=>return types.FaultResult.OutOfMemory{error:types.VmError.Overflow}
+}
+if aspace.pte_count>=aspace.pte_cap{
+return types.FaultResult.OutOfMemory{error:types.VmError.QuotaExceeded}
+}
+let phys=match frames.alloc_zeroed(mut mem){
+ok(p)=>p
+err(e)=>return types.FaultResult.OutOfMemory{error:e}
+}
+match pte_set(mut aspace,page_va,phys,svma.perm,false){
+ok(_)=>{
+aspace.vma_start.put(next_idx,page_va)
+aspace.mapped_bytes=aspace.mapped_bytes.wrap_add(grow_bytes)
+return types.FaultResult.StackGrown{phys:phys}
+}
+err(e)=>{
+let _d=frames.dec_ref(mut mem,phys)
+return types.FaultResult.OutOfMemory{error:e}
+}
+}
+}
+return types.FaultResult.SegFault{reason:types.FaultReason.Unmapped}
+}
+let vma=vma_at_unchecked(aspace,idx)
+if vma.guard{
+return types.FaultResult.SegFault{reason:types.FaultReason.GuardPage}
+}
+if not types.perm_allows(vma.perm,access){
+return types.FaultResult.SegFault{reason:types.FaultReason.PermissionDenied}
+}
+match lookup_pte(aspace,page_va){
+some(pte)=>{
+match access{
+Write=>{
+if pte.cow{
+let rc=frames.refcount(mem,pte.phys)
+if rc<=1{
+// Sole owner left: promote in-place without copying.
+let _s=pte_set(mut aspace,page_va,pte.phys,vma.perm,false)
+return types.FaultResult.CowPromoted{phys:pte.phys}
+}
+// Shared COW frame: allocate a private copy and release reference to the old frame.
+let new_phys=match frames.alloc_zeroed(mut mem){
+ok(p)=>p
+err(e)=>return types.FaultResult.OutOfMemory{error:e}
+}
+match frames.copy_frame_bytes(mut mem,pte.phys,new_phys){
+ok(_)=>{
+let _s=pte_set(mut aspace,page_va,new_phys,vma.perm,false)
+let _d=frames.dec_ref(mut mem,pte.phys)
+return types.FaultResult.CowCopied{phys:new_phys}
+}
+err(e)=>{
+let _d=frames.dec_ref(mut mem,new_phys)
+return types.FaultResult.OutOfMemory{error:e}
+}
+}
+}
+}
+Read|Exec=>{}
+}
+if types.perm_allows(pte.perm,access){
+types.FaultResult.AlreadyValid{phys:pte.phys}
+}else{
+types.FaultResult.SegFault{reason:types.FaultReason.PermissionDenied}
+}
+}
+none=>{
+if aspace.pte_count>=aspace.pte_cap{
+return types.FaultResult.OutOfMemory{error:types.VmError.QuotaExceeded}
+}
+let phys=match vma.kind{
+File{file_id,offset}=>{
+let delta=page_va.wrap_sub(vma.start)
+let foff=match types.checked_add_u64(offset,delta){
+some(o)=>o
+none=>return types.FaultResult.OutOfMemory{error:types.VmError.Overflow}
+}
+match frames.alloc_from_source(mut mem,mut src,file_id,foff){
+ok(p)=>p
+err(e)=>return types.FaultResult.OutOfMemory{error:e}
+}
+}
+Anon|Stack|Heap=>{
+match frames.alloc_zeroed(mut mem){
+ok(p)=>p
+err(e)=>return types.FaultResult.OutOfMemory{error:e}
+}
+}
+}
+match pte_set(mut aspace,page_va,phys,vma.perm,false){
+ok(_)=>types.FaultResult.Mapped{phys:phys}
+err(e)=>{
+let _d=frames.dec_ref(mut mem,phys)
+types.FaultResult.OutOfMemory{error:e}
+}
+}
+}
+}
+}
+// ---- Fork (Copy-on-Write Clone) and Process Exit Reclamation ----
+/// Copy `parent` into a pre-allocated empty `child` with Copy-on-Write sharing (`!nopanic`).
+/// All writable private resident pages in both `parent` and `child` become read-only + COW;
+/// shared mappings remain writable and shared; every shared frame's refcount is incremented.
+pub fn clone_cow_into(mut parent:AddressSpace,mut child:AddressSpace,mut mem:frames.PhysMem)->Res[(),types.VmError]!nopanic{
+if child.vma_count!=0 or child.pte_count!=0{
+return err(types.VmError.InvalidArg)
+}
+if parent.vma_count>child.vma_cap or parent.pte_count>child.pte_cap{
+return err(types.VmError.QuotaExceeded)
+}
+child.limits=parent.limits
+child.brk_start=parent.brk_start
+child.brk_current=parent.brk_current
+child.mapped_bytes=parent.mapped_bytes
+child.vma_count=parent.vma_count
+var i=0
+while i<parent.vma_count{
+child.vma_start.put(i,parent.vma_start.at(i,0))
+child.vma_end.put(i,parent.vma_end.at(i,0))
+child.vma_attr.put(i,parent.vma_attr.at(i,0))
+child.vma_kind.put(i,parent.vma_kind.at(i,0))
+child.vma_file_id.put(i,parent.vma_file_id.at(i,0))
+child.vma_file_off.put(i,parent.vma_file_off.at(i,0))
+i=i.wrap_add(1)
+}
+var p=0
+while p<parent.pte_count{
+let va=parent.pte_va.at(p,0)
+let phys=parent.pte_phys.at(p,0)
+var flags=parent.pte_flags.at(p,0)
+let vidx=find_vma_index(parent,va)
+var make_cow=false
+if vidx>=0{
+let attr=parent.vma_attr.at(vidx,0)
+let is_shared=(attr&types.ATTR_SHARED)!=0
+// Mark every private resident page COW (including currently-RO ones) so a later
+// `mprotect(RW)` cannot mutate a frame still shared with the forked sibling.
+if not is_shared{
+make_cow=true
+}
+}
+if make_cow{
+flags=(flags&~types.PERM_WRITE)|types.PTE_COW
+parent.pte_flags.put(p,flags)
+}
+match frames.inc_ref(mut mem,phys){
+ok(_)=>{
+child.pte_va.put(p,va)
+child.pte_phys.put(p,phys)
+child.pte_flags.put(p,flags)
+child.pte_count=p.wrap_add(1)
+}
+err(e)=>{
+// Roll back already-incremented child PTEs so no frame leaks.
+let _u=release_all(mut child,mut mem)
+return err(e)
+}
+}
+p=p.wrap_add(1)
+}
+ok(())
+}
+/// Fork `parent` into a new `AddressSpace` with Copy-on-Write sharing.
+pub fn clone_cow(mut parent:AddressSpace,mut mem:frames.PhysMem)->Res[AddressSpace,types.VmError]{
+var child=new_address_space(parent.limits)?
+clone_cow_into(mut parent,mut child,mut mem)?
+ok(child)
+}
+/// Release all VMAs and resident frames of `aspace` back to `mem` (Zero-on-Free).
+/// Returns the number of unmapped resident pages.
+pub fn release_all(mut aspace:AddressSpace,mut mem:frames.PhysMem)->Int!nopanic{
+var freed=0
+var i=0
+while i<aspace.pte_count{
+let phys=aspace.pte_phys.at(i,0)
+let _r=frames.dec_ref(mut mem,phys)
+freed=freed.wrap_add(1)
+i=i.wrap_add(1)
+}
+aspace.pte_count=0
+aspace.vma_count=0
+aspace.mapped_bytes=0
+aspace.brk_current=aspace.brk_start
+freed
+}
+/// Write a byte at virtual address `va` (faulting in / COW-copying if needed).
+pub fn write_byte[S:frames.PageSource](mut aspace:AddressSpace,mut mem:frames.PhysMem,mut src:S,va:U64,val:U8)->Res[(),types.VmError]!nopanic{
+let phys=match fault(mut aspace,mut mem,mut src,va,types.Access.Write){
+Mapped{phys:p}=>p
+CowCopied{phys:p}=>p
+CowPromoted{phys:p}=>p
+StackGrown{phys:p}=>p
+AlreadyValid{phys:p}=>p
+SegFault{reason:_}=>return err(types.VmError.PermissionDenied)
+OutOfMemory{error}=>return err(error)
+}
+let off=types.u64_to_int(va&types.PAGE_MASK)
+frames.write_frame_byte(mut mem,phys,off,val)
+}
+/// Read a byte at virtual address `va` (faulting in if needed).
+pub fn read_byte[S:frames.PageSource](mut aspace:AddressSpace,mut mem:frames.PhysMem,mut src:S,va:U64)->Res[U8,types.VmError]!nopanic{
+let phys=match fault(mut aspace,mut mem,mut src,va,types.Access.Read){
+Mapped{phys:p}=>p
+CowCopied{phys:p}=>p
+CowPromoted{phys:p}=>p
+StackGrown{phys:p}=>p
+AlreadyValid{phys:p}=>p
+SegFault{reason:_}=>return err(types.VmError.PermissionDenied)
+OutOfMemory{error}=>return err(error)
+}
+let off=types.u64_to_int(va&types.PAGE_MASK)
+frames.read_frame_byte(mem,phys,off)
+}
+// ---- Generic `FrameAlloc` (including `mm.buddy.BuddyPmm`) Integration ----
+/// Demand-fault a page using an external `FrameAlloc` (such as `frames.BuddyFrameAlloc`).
+pub fn fault_with_alloc[A:frames.FrameAlloc,S:frames.PageSource](mut aspace:AddressSpace,mut mem:frames.PhysMem,mut alloc:A,mut src:S,addr:U64,access:types.Access)->types.FaultResult{
+if addr<aspace.limits.user_min or addr>=aspace.limits.user_max{
+return types.FaultResult.SegFault{reason:types.FaultReason.Unmapped}
+}
+let page_va=types.page_floor(addr)
+let idx=find_vma_index(aspace,page_va)
+if idx<0{
+return types.FaultResult.SegFault{reason:types.FaultReason.Unmapped}
+}
+let vma=vma_at_unchecked(aspace,idx)
+if vma.guard{
+return types.FaultResult.SegFault{reason:types.FaultReason.GuardPage}
+}
+if not types.perm_allows(vma.perm,access){
+return types.FaultResult.SegFault{reason:types.FaultReason.PermissionDenied}
+}
+match lookup_pte(aspace,page_va){
+some(pte)=>{
+match access{
+Write=>{
+if pte.cow{
+let rc=frames.refcount(mem,pte.phys)
+if rc<=1{
+let _s=pte_set(mut aspace,page_va,pte.phys,vma.perm,false)
+return types.FaultResult.CowPromoted{phys:pte.phys}
+}
+let new_phys=match frames.alloc_via(mut mem,mut alloc){
+ok(p)=>p
+err(e)=>return types.FaultResult.OutOfMemory{error:e}
+}
+match frames.copy_frame_bytes(mut mem,pte.phys,new_phys){
+ok(_)=>{
+let _s=pte_set(mut aspace,page_va,new_phys,vma.perm,false)
+let _d=frames.dec_ref_via(mut mem,mut alloc,pte.phys)
+return types.FaultResult.CowCopied{phys:new_phys}
+}
+err(e)=>{
+let _d=frames.dec_ref_via(mut mem,mut alloc,new_phys)
+return types.FaultResult.OutOfMemory{error:e}
+}
+}
+}
+}
+Read|Exec=>{}
+}
+if types.perm_allows(pte.perm,access){
+types.FaultResult.AlreadyValid{phys:pte.phys}
+}else{
+types.FaultResult.SegFault{reason:types.FaultReason.PermissionDenied}
+}
+}
+none=>{
+if aspace.pte_count>=aspace.pte_cap{
+return types.FaultResult.OutOfMemory{error:types.VmError.QuotaExceeded}
+}
+let phys=match frames.alloc_via(mut mem,mut alloc){
+ok(p)=>p
+err(e)=>return types.FaultResult.OutOfMemory{error:e}
+}
+match vma.kind{
+File{file_id,offset}=>{
+let delta=page_va.wrap_sub(vma.start)
+let foff=match types.checked_add_u64(offset,delta){
+some(o)=>o
+none=>{
+let _d=frames.dec_ref_via(mut mem,mut alloc,phys)
+return types.FaultResult.OutOfMemory{error:types.VmError.Overflow}
+}
+}
+let fidx=frames.phys_to_index(mem,phys)
+let base_off=fidx.wrap_mul(mem.frame_bytes)
+match src.read_page(file_id,foff,mut mem.ram,base_off,mem.frame_bytes){
+ok(_)=>{}
+err(e)=>{
+let _d=frames.dec_ref_via(mut mem,mut alloc,phys)
+return types.FaultResult.OutOfMemory{error:e}
+}
+}
+}
+Anon|Stack|Heap=>{}
+}
+match pte_set(mut aspace,page_va,phys,vma.perm,false){
+ok(_)=>types.FaultResult.Mapped{phys:phys}
+err(e)=>{
+let _d=frames.dec_ref_via(mut mem,mut alloc,phys)
+types.FaultResult.OutOfMemory{error:e}
+}
+}
+}
+}
+}
+/// Release all frames of `aspace` back to an external `FrameAlloc` (Zero-on-Free).
+pub fn release_all_with_alloc[A:frames.FrameAlloc](mut aspace:AddressSpace,mut mem:frames.PhysMem,mut alloc:A)->Int{
+var freed=0
+var i=0
+while i<aspace.pte_count{
+let phys=aspace.pte_phys.at(i,0)
+let _r=frames.dec_ref_via(mut mem,mut alloc,phys)
+freed=freed.wrap_add(1)
+i=i.wrap_add(1)
+}
+aspace.pte_count=0
+aspace.vma_count=0
+aspace.mapped_bytes=0
+aspace.brk_current=aspace.brk_start
+freed
+}
+// ---- Structural Invariant Checker ----
+/// Verify all VMA and page-table structural invariants.
+/// Returns `0` when all invariants hold, or a non-zero diagnostic code:
+/// 1: count out of capacity bounds
+/// 2: VMA alignment / start>=end / out of user bounds
+/// 3: VMA overlap or out-of-order
+/// 4: adjacent mergeable VMAs were not coalesced
+/// 5: mapped_bytes mismatch or exceeds max_bytes
+/// 6: PTE alignment or out-of-order
+/// 7: PTE outside any non-guard VMA
+/// 8: COW PTE is still marked writable
+/// 9: W^X violation when wx_enforce is true
+pub fn check_invariants(aspace:AddressSpace)->Int!nopanic{
+if aspace.vma_count<0 or aspace.vma_count>aspace.vma_cap or aspace.pte_count<0 or aspace.pte_count>aspace.pte_cap{
+return 1
+}
+var sum_bytes:U64=0
+var i=0
+while i<aspace.vma_count{
+let v=vma_at_unchecked(aspace,i)
+if v.start>=v.end or not types.is_page_aligned(v.start)or not types.is_page_aligned(v.end){
+return 2
+}
+if v.start<aspace.limits.user_min or v.end>aspace.limits.user_max{
+return 2
+}
+if aspace.limits.wx_enforce and v.perm.write and v.perm.exec{
+return 9
+}
+if i>0{
+let prev=vma_at_unchecked(aspace,i.wrap_sub(1))
+if prev.end>v.start{
+return 3
+}
+if types.vmas_can_merge(prev,v){
+return 4
+}
+}
+sum_bytes=sum_bytes.wrap_add(v.end.wrap_sub(v.start))
+i=i.wrap_add(1)
+}
+if sum_bytes!=aspace.mapped_bytes or sum_bytes>aspace.limits.max_bytes{
+return 5
+}
+var p=0
+while p<aspace.pte_count{
+let va=aspace.pte_va.at(p,0)
+if not types.is_page_aligned(va){
+return 6
+}
+if p>0 and aspace.pte_va.at(p.wrap_sub(1),0)>=va{
+return 6
+}
+let vidx=find_vma_index(aspace,va)
+if vidx<0{
+return 7
+}
+let attr=aspace.vma_attr.at(vidx,0)
+if(attr&types.ATTR_GUARD)!=0{
+return 7
+}
+let flags=aspace.pte_flags.at(p,0)
+if(flags&types.PTE_COW)!=0 and(flags&types.PERM_WRITE)!=0{
+return 8
+}
+if aspace.limits.wx_enforce and(flags&types.PERM_WRITE)!=0 and(flags&types.PERM_EXEC)!=0{
+return 9
+}
+p=p.wrap_add(1)
+}
+0
+}

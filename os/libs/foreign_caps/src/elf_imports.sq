@@ -1,0 +1,1097 @@
+// ELF64 (ET_EXEC / ET_DYN) import parser and static x86-64 syscall scanner.
+// Pure, standalone parser over raw `Bytes`: resolves `PT_LOAD`, `PT_INTERP`, and `PT_DYNAMIC`
+// (`DT_NEEDED`, `DT_SYMTAB`, `DT_STRTAB`, `DT_HASH`, `DT_GNU_HASH`, `DT_RELA`, `DT_JMPREL`,
+// `DT_VERSYM`, `DT_VERNEED`), falling back to a heuristic x86-64 `syscall` pattern scan when no
+// dynamic symbol table is present.
+pub const ET_EXEC:Int=2
+pub const ET_DYN:Int=3
+pub const EM_X86_64:Int=62
+pub const EM_AARCH64:Int=183
+pub const EM_RISCV:Int=243
+pub const PT_LOAD:Int=1
+pub const PT_DYNAMIC:Int=2
+pub const PT_INTERP:Int=3
+pub const PF_X:Int=1
+pub const PF_W:Int=2
+pub const PF_R:Int=4
+const SHT_DYNSYM:Int=11
+const DT_NULL:Int=0
+const DT_NEEDED:Int=1
+const DT_PLTRELSZ:Int=2
+const DT_HASH:Int=4
+const DT_STRTAB:Int=5
+const DT_SYMTAB:Int=6
+const DT_RELA:Int=7
+const DT_RELASZ:Int=8
+const DT_RELAENT:Int=9
+const DT_STRSZ:Int=10
+const DT_SYMENT:Int=11
+const DT_PLTREL:Int=20
+const DT_JMPREL:Int=23
+const DT_VERSYM:Int=0x6ffffff0
+const DT_VERNEED:Int=0x6ffffffe
+const DT_VERNEEDNUM:Int=0x6fffffff
+const DT_GNU_HASH:Int=0x6ffffef5
+// Defensive caps to prevent unbounded work or allocation on malformed inputs.
+const MAX_PHDRS:Int=2048
+const MAX_SHDRS:Int=16384
+const MAX_DYN_ENTRIES:Int=4096
+const MAX_SYMS:Int=262144
+const MAX_RELOCS:Int=262144
+const MAX_STR_LEN:Int=4096
+const MAX_VERNEED:Int=1024
+const MAX_SYSCALL_NR:Int=512
+@derive(Eq,Show)
+pub enum ElfBinding{
+Local
+Global
+Weak
+Other(Int)
+}
+@derive(Eq,Show)
+pub enum ElfSymType{
+NoType
+Object
+Func
+Ifunc
+Other(Int)
+}
+@derive(Eq,Show)
+pub struct ElfSegment{
+pub vaddr:Int
+pub offset:Int
+pub filesz:Int
+pub memsz:Int
+pub flags:Int
+}
+@derive(Eq,Show)
+pub struct ElfImportSymbol{
+pub name:Str
+pub version:Str
+pub binding:ElfBinding
+pub sym_type:ElfSymType
+pub via_rela:Bool
+pub via_jmprel:Bool
+}
+@derive(Eq,Show)
+pub struct ElfReloc{
+pub offset:Int
+pub sym_index:Int
+pub rel_type:Int
+pub addend:Int
+pub is_jmprel:Bool
+}
+@derive(Eq,Show)
+pub struct ElfSyscall{
+pub file_offset:Int
+pub number:Int
+pub name:Str
+}
+@derive(Eq,Show)
+pub struct ElfInfo{
+pub elf_type:Int
+pub machine:Int
+pub entry:Int
+pub interp:Opt[Str]
+pub needed:List[Str]
+pub imports:List[ElfImportSymbol]
+pub relocs:List[ElfReloc]
+pub is_static:Bool
+pub syscalls:List[ElfSyscall]
+pub load_segments:List[ElfSegment]
+}
+fn read_u8(b:Bytes,off:Int)->Opt[Int]!nopanic{
+if off<0{
+return none
+}
+b.get(off)
+}
+fn read_u16(b:Bytes,off:Int)->Opt[Int]!nopanic{
+if off<0{
+return none
+}
+let b0=b.get(off)?
+let b1=b.get(off.wrap_add(1))?
+some(b0|(b1<<8))
+}
+fn read_u32(b:Bytes,off:Int)->Opt[Int]!nopanic{
+if off<0{
+return none
+}
+let b0=b.get(off)?
+let b1=b.get(off.wrap_add(1))?
+let b2=b.get(off.wrap_add(2))?
+let b3=b.get(off.wrap_add(3))?
+some(b0|(b1<<8)|(b2<<16)|(b3<<24))
+}
+fn read_i64(b:Bytes,off:Int)->Opt[Int]!nopanic{
+if off<0{
+return none
+}
+let lo=read_u32(b,off)?
+let hi=read_u32(b,off.wrap_add(4))?
+some(lo|(hi<<32))
+}
+fn safe_add(a:Int,b:Int)->Opt[Int]!nopanic{
+if a<0 or b<0{
+return none
+}
+let s=a.wrap_add(b)
+if s<a{
+return none
+}
+some(s)
+}
+fn safe_mul(a:Int,b:Int)->Opt[Int]!nopanic{
+if a<0 or b<0{
+return none
+}
+if a==0 or b==0{
+return some(0)
+}
+let p=a.wrap_mul(b)
+if p<0{
+return none
+}
+match p.checked_div(a){
+some(q)=>{
+if q!=b{
+return none
+}
+}
+none=>return none
+}
+some(p)
+}
+/// Read a NUL-terminated ASCII/UTF-8 string from `b` starting at `off`, bounded by `limit`.
+fn read_cstr(b:Bytes,off:Int,limit:Int)->Opt[Str]{
+if off<0 or off>=b.len()or limit<=off{
+return none
+}
+let hi=min(limit,b.len())
+var end=off
+let max_end=min(hi,off.wrap_add(MAX_STR_LEN))
+while end<max_end{
+match b.get(end){
+some(0)=>break
+some(_)=>end=end.wrap_add(1)
+none=>return none
+}
+}
+if end>=hi{
+// No NUL terminator within table bounds.
+return none
+}
+if end==off{
+return some("")
+}
+b.slice(off,end).text()
+}
+/// Translate a virtual address to a file offset using `PT_LOAD` segments.
+fn vaddr_to_offset(segs:List[ElfSegment],vaddr:Int,file_len:Int)->Opt[Int]!nopanic{
+if vaddr<0{
+return none
+}
+for i in 0..segs.len(){
+let s=segs[i]
+if vaddr>=s.vaddr{
+let delta=vaddr.wrap_sub(s.vaddr)
+if delta>=0 and delta<s.filesz{
+match safe_add(s.offset,delta){
+some(fo)=>{
+if fo>=0 and fo<file_len{
+return some(fo)
+}
+}
+none=>{}
+}
+}
+}
+}
+none
+}
+fn binding_from_info(info:Int)->ElfBinding!nopanic{
+let b=(info>>4)&15
+if b==0{
+ElfBinding.Local
+}else if b==1{
+ElfBinding.Global
+}else if b==2{
+ElfBinding.Weak
+}else{
+ElfBinding.Other(b)
+}
+}
+fn sym_type_from_info(info:Int)->ElfSymType!nopanic{
+let t=info&15
+if t==0{
+ElfSymType.NoType
+}else if t==1{
+ElfSymType.Object
+}else if t==2{
+ElfSymType.Func
+}else if t==10{
+ElfSymType.Ifunc
+}else{
+ElfSymType.Other(t)
+}
+}
+/// Determine symbol count from `DT_GNU_HASH` when `DT_HASH` is absent.
+fn gnu_hash_sym_count(b:Bytes,off:Int)->Opt[Int]!nopanic{
+let nbuckets=read_u32(b,off)?
+let symoffset=read_u32(b,off.wrap_add(4))?
+let bloom_size=read_u32(b,off.wrap_add(8))?
+if nbuckets<=0 or nbuckets>MAX_SYMS or bloom_size<=0 or bloom_size>MAX_SYMS or symoffset<0 or symoffset>MAX_SYMS{
+return none
+}
+let bloom_bytes=safe_mul(bloom_size,8)?
+let buckets_off=safe_add(safe_add(off,16)?,bloom_bytes)?
+let buckets_bytes=safe_mul(nbuckets,4)?
+let chains_off=safe_add(buckets_off,buckets_bytes)?
+if chains_off>b.len(){
+return none
+}
+var max_sym=0
+var i=0
+while i<nbuckets{
+let bo=buckets_off.wrap_add(i.wrap_mul(4))
+let idx=read_u32(b,bo)?
+if idx>max_sym{
+max_sym=idx
+}
+i=i.wrap_add(1)
+}
+if max_sym<symoffset{
+return some(symoffset)
+}
+var cur=max_sym
+var steps=0
+while steps<MAX_SYMS{
+let delta=cur.wrap_sub(symoffset)
+if delta<0{
+return none
+}
+let co=safe_add(chains_off,safe_mul(delta,4)?)?
+let entry=read_u32(b,co)?
+if(entry&1)!=0{
+return some(cur.wrap_add(1))
+}
+cur=cur.wrap_add(1)
+steps=steps.wrap_add(1)
+}
+none
+}
+/// Parse `DT_VERNEED` chain into a map from version index (`vna_other & 0x7FFF`) to version name.
+fn parse_verneed(b:Bytes,verneed_off:Int,verneed_num:Int,strtab_off:Int,strsz:Int)->Map[Int,Str]{
+var out:Map[Int,Str]=Map.new()
+let str_limit=match safe_add(strtab_off,strsz){
+some(lim)=>min(lim,b.len())
+none=>return out
+}
+var cur=verneed_off
+let count=min(verneed_num,MAX_VERNEED)
+var i=0
+while i<count{
+if cur<0 or cur.wrap_add(16)>b.len(){
+break
+}
+let vn_cnt=read_u16(b,cur.wrap_add(2)).unwrap_or(0)
+let vn_aux=read_u32(b,cur.wrap_add(8)).unwrap_or(0)
+let vn_next=read_u32(b,cur.wrap_add(12)).unwrap_or(0)
+var aux_cur=cur.wrap_add(vn_aux)
+let aux_limit=min(vn_cnt,MAX_VERNEED)
+var j=0
+while j<aux_limit{
+if aux_cur<0 or aux_cur.wrap_add(16)>b.len(){
+break
+}
+let vna_other=read_u16(b,aux_cur.wrap_add(6)).unwrap_or(0)&0x7FFF
+let vna_name=read_u32(b,aux_cur.wrap_add(8)).unwrap_or(0)
+let vna_next=read_u32(b,aux_cur.wrap_add(12)).unwrap_or(0)
+match safe_add(strtab_off,vna_name){
+some(no)=>{
+match read_cstr(b,no,str_limit){
+some(s)=>{
+if not s.is_empty(){
+out.insert(vna_other,s)
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+if vna_next==0{
+break
+}
+let next_aux=aux_cur.wrap_add(vna_next)
+if next_aux<=aux_cur{
+break
+}
+aux_cur=next_aux
+j=j.wrap_add(1)
+}
+if vn_next==0{
+break
+}
+let next_cur=cur.wrap_add(vn_next)
+if next_cur<=cur{
+break
+}
+cur=next_cur
+i=i.wrap_add(1)
+}
+out
+}
+/// Parse an `Elf64_Rela` table at `off` of byte size `sz` and entry size `ent`.
+fn parse_rela_table(b:Bytes,off:Int,sz:Int,ent:Int,is_jmprel:Bool,mut relocs:List[ElfReloc],mut seen:Map[Int,Bool]){
+if off<0 or sz<=0 or ent<24{
+return
+}
+let max_bytes=min(sz,b.len().wrap_sub(off))
+if max_bytes<24{
+return
+}
+let count=min(max_bytes/ent,MAX_RELOCS)
+var i=0
+while i<count{
+let at=off.wrap_add(i.wrap_mul(ent))
+let r_offset=match read_i64(b,at){
+some(v)=>v
+none=>break
+}
+let r_info=match read_i64(b,at.wrap_add(8)){
+some(v)=>v
+none=>break
+}
+let r_addend=match read_i64(b,at.wrap_add(16)){
+some(v)=>v
+none=>break
+}
+let sym_idx=(r_info>>32)&0xFFFFFFFF
+let rel_type=r_info&0xFFFFFFFF
+relocs.push(ElfReloc{offset:r_offset,sym_index:sym_idx,rel_type:rel_type,addend:r_addend,is_jmprel:is_jmprel})
+if sym_idx>0{
+seen.insert(sym_idx,true)
+}
+i=i.wrap_add(1)
+}
+}
+/// Map common Linux x86-64 syscall numbers to canonical names (Linux `arch/x86/entry/syscalls/syscall_64.tbl`).
+pub fn linux_x86_64_syscall_name(nr:Int)->Str!nopanic{
+match nr{
+0=>"read"
+1=>"write"
+2=>"open"
+3=>"close"
+4=>"stat"
+5=>"fstat"
+6=>"lstat"
+7=>"poll"
+8=>"lseek"
+9=>"mmap"
+10=>"mprotect"
+11=>"munmap"
+12=>"brk"
+13=>"rt_sigaction"
+14=>"rt_sigprocmask"
+16=>"ioctl"
+17=>"pread64"
+18=>"pwrite64"
+19=>"readv"
+20=>"writev"
+21=>"access"
+22=>"pipe"
+23=>"select"
+24=>"sched_yield"
+25=>"mremap"
+28=>"madvise"
+32=>"dup"
+33=>"dup2"
+35=>"nanosleep"
+39=>"getpid"
+41=>"socket"
+42=>"connect"
+43=>"accept"
+44=>"sendto"
+45=>"recvfrom"
+46=>"sendmsg"
+47=>"recvmsg"
+48=>"shutdown"
+49=>"bind"
+50=>"listen"
+51=>"getsockname"
+52=>"getpeername"
+53=>"socketpair"
+54=>"setsockopt"
+55=>"getsockopt"
+56=>"clone"
+57=>"fork"
+58=>"vfork"
+59=>"execve"
+60=>"exit"
+61=>"wait4"
+62=>"kill"
+63=>"uname"
+72=>"fcntl"
+78=>"getdents"
+79=>"getcwd"
+80=>"chdir"
+82=>"rename"
+83=>"mkdir"
+84=>"rmdir"
+85=>"creat"
+86=>"link"
+87=>"unlink"
+88=>"symlink"
+89=>"readlink"
+90=>"chmod"
+92=>"chown"
+96=>"gettimeofday"
+101=>"ptrace"
+102=>"getuid"
+104=>"getgid"
+107=>"geteuid"
+108=>"getegid"
+131=>"sigaltstack"
+157=>"prctl"
+158=>"arch_prctl"
+186=>"gettid"
+202=>"futex"
+217=>"getdents64"
+218=>"set_tid_address"
+228=>"clock_gettime"
+230=>"clock_nanosleep"
+231=>"exit_group"
+232=>"epoll_wait"
+233=>"epoll_ctl"
+257=>"openat"
+258=>"mkdirat"
+262=>"newfstatat"
+263=>"unlinkat"
+268=>"fchmodat"
+269=>"faccessat"
+270=>"pselect6"
+271=>"ppoll"
+281=>"epoll_pwait"
+288=>"accept4"
+291=>"epoll_create1"
+292=>"dup3"
+293=>"pipe2"
+302=>"prlimit64"
+318=>"getrandom"
+319=>"memfd_create"
+332=>"statx"
+435=>"clone3"
+_=>"syscall_unknown"
+}
+}
+/// Heuristic static scanner: find `syscall` (`0F 05`) in executable `PT_LOAD` segments and look back
+/// up to 24 bytes for the closest `mov eax, imm32` (`B8 imm32`), `mov rax, imm32` (`48 C7 C0 imm32`),
+/// or `xor eax, eax` (`31 C0` / `33 C0`). Stops lookback at `ret` (`C3`) or a prior `syscall`.
+pub fn scan_x86_64_syscalls(b:Bytes,segs:List[ElfSegment])->List[ElfSyscall]{
+var out:List[ElfSyscall]=[]
+for si in 0..segs.len(){
+let seg=segs[si]
+if(seg.flags&PF_X)==0 or seg.filesz<=1 or seg.offset<0{
+continue
+}
+let start=seg.offset
+let end=min(seg.offset.wrap_add(seg.filesz),b.len())
+if start>=end{
+continue
+}
+var pos=start
+while pos.wrap_add(1)<end{
+let b0=b.get(pos).unwrap_or(-1)
+let b1=b.get(pos.wrap_add(1)).unwrap_or(-1)
+if b0==0x0F and b1==0x05{
+// Look backwards for the nearest syscall-number load into eax/rax.
+let win_start=max(start,pos.wrap_sub(24))
+var found_nr=-1
+var k=pos.wrap_sub(1)
+while k>=win_start{
+let bk=b.get(k).unwrap_or(-1)
+// Stop at `ret` or a prior `syscall` so we do not cross basic-block boundaries naively.
+if bk==0xC3{
+break
+}
+if bk==0x05 and k>win_start and b.get(k.wrap_sub(1)).unwrap_or(-1)==0x0F{
+break
+}
+// `mov eax, imm32` => B8 imm32 (5 bytes ending before `pos`)
+if bk==0xB8 and k.wrap_add(5)<=pos{
+let imm=read_u32(b,k.wrap_add(1)).unwrap_or(-1)
+if imm>=0 and imm<=MAX_SYSCALL_NR{
+found_nr=imm
+break
+}
+}
+// `mov rax, imm32` => 48 C7 C0 imm32 (7 bytes)
+if bk==0x48 and k.wrap_add(7)<=pos and b.get(k.wrap_add(1)).unwrap_or(-1)==0xC7 and b.get(k.wrap_add(2)).unwrap_or(-1)==0xC0{
+let imm=read_u32(b,k.wrap_add(3)).unwrap_or(-1)
+if imm>=0 and imm<=MAX_SYSCALL_NR{
+found_nr=imm
+break
+}
+}
+// `xor eax, eax` => 31 C0 or 33 C0 (2 bytes -> syscall 0 = read)
+if(bk==0x31 or bk==0x33)and k.wrap_add(2)<=pos and b.get(k.wrap_add(1)).unwrap_or(-1)==0xC0{
+found_nr=0
+break
+}
+k=k.wrap_sub(1)
+}
+if found_nr>=0{
+out.push(ElfSyscall{file_offset:pos,number:found_nr,name:linux_x86_64_syscall_name(found_nr)})
+}
+pos=pos.wrap_add(2)
+}else{
+pos=pos.wrap_add(1)
+}
+}
+}
+out
+}
+/// Find the symbol count from `SHT_DYNSYM` section header if present and valid.
+fn shdr_dynsym_count(b:Bytes,shoff:Int,shentsize:Int,shnum:Int)->Opt[Int]!nopanic{
+if shoff<=0 or shentsize<64 or shnum<=0 or shnum>MAX_SHDRS{
+return none
+}
+var i=0
+while i<shnum{
+let at=safe_add(shoff,safe_mul(i,shentsize)?)?
+if safe_add(at,64).unwrap_or(b.len().wrap_add(1))>b.len(){
+return none
+}
+let sh_type=read_u32(b,at.wrap_add(4))?
+if sh_type==SHT_DYNSYM{
+let sh_size=read_i64(b,at.wrap_add(32))?
+let sh_entsize=read_i64(b,at.wrap_add(56))?
+if sh_size>0 and sh_entsize>=24{
+return some(sh_size/sh_entsize)
+}
+}
+i=i.wrap_add(1)
+}
+none
+}
+/// Parse an ELF64 (`ET_EXEC` or `ET_DYN`, little-endian) binary image.
+/// Returns `err(...)` on invalid headers or out-of-bounds structures; never panics.
+pub fn parse_elf64(b:Bytes)->Res[ElfInfo,Str]{
+if b.len()<64{
+return err("ELF64 image shorter than 64-byte header")
+}
+let m0=read_u8(b,0).unwrap_or(-1)
+let m1=read_u8(b,1).unwrap_or(-1)
+let m2=read_u8(b,2).unwrap_or(-1)
+let m3=read_u8(b,3).unwrap_or(-1)
+if m0!=0x7F or m1!=69 or m2!=76 or m3!=70{
+return err("invalid ELF magic")
+}
+let ei_class=read_u8(b,4).unwrap_or(-1)
+if ei_class!=2{
+return err("unsupported ELF class (expected ELF64)")
+}
+let ei_data=read_u8(b,5).unwrap_or(-1)
+if ei_data!=1{
+return err("unsupported ELF endianness (expected little-endian)")
+}
+let elf_type=read_u16(b,16).unwrap_or(-1)
+if elf_type!=ET_EXEC and elf_type!=ET_DYN{
+return err("unsupported ELF type (expected ET_EXEC or ET_DYN)")
+}
+let machine=read_u16(b,18).unwrap_or(0)
+let entry=read_i64(b,24).unwrap_or(0)
+let phoff=read_i64(b,32).unwrap_or(-1)
+let shoff=read_i64(b,40).unwrap_or(0)
+let phentsize=read_u16(b,54).unwrap_or(0)
+let phnum=read_u16(b,56).unwrap_or(0)
+let shentsize=read_u16(b,58).unwrap_or(0)
+let shnum=read_u16(b,60).unwrap_or(0)
+if phnum<0 or phnum>MAX_PHDRS{
+return err("invalid ELF program header count")
+}
+if phnum>0{
+if phentsize<56 or phoff<0{
+return err("invalid ELF program header table geometry")
+}
+let ph_bytes=match safe_mul(phnum,phentsize){
+some(v)=>v
+none=>return err("ELF program header table size overflow")
+}
+let ph_end=match safe_add(phoff,ph_bytes){
+some(v)=>v
+none=>return err("ELF program header table offset overflow")
+}
+if ph_end>b.len(){
+return err("ELF program header table extends past end of file")
+}
+}
+var load_segments:List[ElfSegment]=[]
+var interp:Opt[Str]=none
+var dyn_off=-1
+var dyn_filesz=0
+var pi=0
+while pi<phnum{
+let at=phoff.wrap_add(pi.wrap_mul(phentsize))
+let p_type=read_u32(b,at).unwrap_or(0)
+let p_flags=read_u32(b,at.wrap_add(4)).unwrap_or(0)
+let p_offset=read_i64(b,at.wrap_add(8)).unwrap_or(-1)
+let p_vaddr=read_i64(b,at.wrap_add(16)).unwrap_or(-1)
+let p_filesz=read_i64(b,at.wrap_add(32)).unwrap_or(-1)
+let p_memsz=read_i64(b,at.wrap_add(40)).unwrap_or(-1)
+if p_offset<0 or p_filesz<0 or p_memsz<0{
+return err("negative ELF program header field")
+}
+let seg_end=match safe_add(p_offset,p_filesz){
+some(v)=>v
+none=>return err("ELF segment file range overflow")
+}
+if p_filesz>0 and seg_end>b.len(){
+return err("ELF segment extends past end of file")
+}
+if p_type==PT_LOAD{
+if p_memsz<p_filesz{
+return err("ELF PT_LOAD memsz smaller than filesz")
+}
+load_segments.push(ElfSegment{vaddr:p_vaddr,offset:p_offset,filesz:p_filesz,memsz:p_memsz,flags:p_flags})
+}else if p_type==PT_DYNAMIC{
+dyn_off=p_offset
+dyn_filesz=p_filesz
+}else if p_type==PT_INTERP and p_filesz>0{
+interp=read_cstr(b,p_offset,seg_end)
+}
+pi=pi.wrap_add(1)
+}
+var needed:List[Str]=[]
+var imports:List[ElfImportSymbol]=[]
+var relocs:List[ElfReloc]=[]
+var has_dynamic_syms=false
+if dyn_off>=0 and dyn_filesz>=16{
+var needed_offs:List[Int]=[]
+var strtab_vaddr=-1
+var strsz=0
+var symtab_vaddr=-1
+var syment=24
+var hash_vaddr=-1
+var gnu_hash_vaddr=-1
+var rela_vaddr=-1
+var relasz=0
+var relaent=24
+var jmprel_vaddr=-1
+var pltrelsz=0
+var pltrel_kind=DT_RELA
+var versym_vaddr=-1
+var verneed_vaddr=-1
+var verneed_num=0
+let max_dyn=min(dyn_filesz/16,MAX_DYN_ENTRIES)
+var di=0
+while di<max_dyn{
+let at=dyn_off.wrap_add(di.wrap_mul(16))
+let tag=read_i64(b,at).unwrap_or(0)
+let val=read_i64(b,at.wrap_add(8)).unwrap_or(0)
+if tag==DT_NULL{
+break
+}else if tag==DT_NEEDED{
+needed_offs.push(val)
+}else if tag==DT_STRTAB{
+strtab_vaddr=val
+}else if tag==DT_STRSZ{
+strsz=val
+}else if tag==DT_SYMTAB{
+symtab_vaddr=val
+}else if tag==DT_SYMENT{
+syment=val
+}else if tag==DT_HASH{
+hash_vaddr=val
+}else if tag==DT_GNU_HASH{
+gnu_hash_vaddr=val
+}else if tag==DT_RELA{
+rela_vaddr=val
+}else if tag==DT_RELASZ{
+relasz=val
+}else if tag==DT_RELAENT{
+relaent=val
+}else if tag==DT_JMPREL{
+jmprel_vaddr=val
+}else if tag==DT_PLTRELSZ{
+pltrelsz=val
+}else if tag==DT_PLTREL{
+pltrel_kind=val
+}else if tag==DT_VERSYM{
+versym_vaddr=val
+}else if tag==DT_VERNEED{
+verneed_vaddr=val
+}else if tag==DT_VERNEEDNUM{
+verneed_num=val
+}
+di=di.wrap_add(1)
+}
+let strtab_off=if strtab_vaddr>=0{vaddr_to_offset(load_segments,strtab_vaddr,b.len()).unwrap_or(-1)}else{-1}
+if strtab_off>=0 and strsz>0{
+let str_limit=match safe_add(strtab_off,strsz){
+some(lim)=>min(lim,b.len())
+none=>b.len()
+}
+for ni in 0..needed_offs.len(){
+let noff=needed_offs[ni]
+match safe_add(strtab_off,noff){
+some(off)=>{
+match read_cstr(b,off,str_limit){
+some(lib)=>{
+if not lib.is_empty(){
+needed.push(lib)
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+var rela_syms:Map[Int,Bool]=Map.new()
+var jmprel_syms:Map[Int,Bool]=Map.new()
+if rela_vaddr>=0 and relasz>0{
+match vaddr_to_offset(load_segments,rela_vaddr,b.len()){
+some(ro)=>parse_rela_table(b,ro,relasz,if relaent>=24{relaent}else{24},false,mut relocs,mut rela_syms)
+none=>{}
+}
+}
+if jmprel_vaddr>=0 and pltrelsz>0 and pltrel_kind==DT_RELA{
+match vaddr_to_offset(load_segments,jmprel_vaddr,b.len()){
+some(jo)=>parse_rela_table(b,jo,pltrelsz,24,true,mut relocs,mut jmprel_syms)
+none=>{}
+}
+}
+let symtab_off=if symtab_vaddr>=0{vaddr_to_offset(load_segments,symtab_vaddr,b.len()).unwrap_or(-1)}else{-1}
+if symtab_off>=0 and syment>=24{
+var nsyms=0
+if hash_vaddr>=0{
+match vaddr_to_offset(load_segments,hash_vaddr,b.len()){
+some(ho)=>{
+nsyms=read_u32(b,ho.wrap_add(4)).unwrap_or(0)
+}
+none=>{}
+}
+}
+if nsyms<=0 and gnu_hash_vaddr>=0{
+match vaddr_to_offset(load_segments,gnu_hash_vaddr,b.len()){
+some(gho)=>{
+nsyms=gnu_hash_sym_count(b,gho).unwrap_or(0)
+}
+none=>{}
+}
+}
+if nsyms<=0{
+nsyms=shdr_dynsym_count(b,shoff,shentsize,shnum).unwrap_or(0)
+}
+// Also ensure `nsyms` covers the highest symbol index referenced by relocations.
+for ri in 0..relocs.len(){
+let idx=relocs[ri].sym_index
+if idx>=nsyms and idx<MAX_SYMS{
+nsyms=idx.wrap_add(1)
+}
+}
+let avail=b.len().wrap_sub(symtab_off)/syment
+let capped_syms=min(min(nsyms,avail),MAX_SYMS)
+if capped_syms>0{
+has_dynamic_syms=true
+}
+let versym_off=if versym_vaddr>=0{vaddr_to_offset(load_segments,versym_vaddr,b.len()).unwrap_or(-1)}else{-1}
+let ver_map=if verneed_vaddr>=0 and verneed_num>0{
+match vaddr_to_offset(load_segments,verneed_vaddr,b.len()){
+some(vo)=>parse_verneed(b,vo,verneed_num,strtab_off,strsz)
+none=>Map.new()
+}
+}else{
+Map.new()
+}
+var si=1
+while si<capped_syms{
+let sat=symtab_off.wrap_add(si.wrap_mul(syment))
+let st_name=read_u32(b,sat).unwrap_or(0)
+let st_info=read_u8(b,sat.wrap_add(4)).unwrap_or(0)
+let st_shndx=read_u16(b,sat.wrap_add(6)).unwrap_or(0)
+let via_r=rela_syms.contains(si)
+let via_j=jmprel_syms.contains(si)
+// Undefined symbols (`SHN_UNDEF == 0`) are external imports.
+if st_shndx==0 and st_name>0{
+match safe_add(strtab_off,st_name){
+some(no)=>{
+match read_cstr(b,no,str_limit){
+some(name)=>{
+if not name.is_empty(){
+var ver=""
+if versym_off>=0{
+match read_u16(b,versym_off.wrap_add(si.wrap_mul(2))){
+some(vidx)=>{
+let masked=vidx&0x7FFF
+if masked>=2{
+ver=ver_map.get(masked).unwrap_or("")
+}
+}
+none=>{}
+}
+}
+imports.push(ElfImportSymbol{name:name,version:ver,binding:binding_from_info(st_info),sym_type:sym_type_from_info(st_info),via_rela:via_r,via_jmprel:via_j})
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+si=si.wrap_add(1)
+}
+}
+}
+}
+let is_static=not has_dynamic_syms and needed.is_empty()
+let syscalls=if is_static and machine==EM_X86_64{
+scan_x86_64_syscalls(b,load_segments)
+}else{
+[]
+}
+ok(ElfInfo{elf_type:elf_type,machine:machine,entry:entry,interp:interp,needed:needed,imports:imports,relocs:relocs,is_static:is_static,syscalls:syscalls,load_segments:load_segments})
+}
+fn test_put_u16(mut buf:Buf[U8],off:Int,v:Int){
+let _=buf.put_u16_le(off,v)
+}
+fn test_put_u32(mut buf:Buf[U8],off:Int,v:Int){
+let _=buf.put_u32_le(off,v)
+}
+fn test_put_i64(mut buf:Buf[U8],off:Int,v:Int){
+let _=buf.put_i64_le(off,v)
+}
+fn test_put_str(mut buf:Buf[U8],off:Int,s:Str){
+let sb=s.to_bytes()
+for i in 0..sb.len(){
+buf.put(off+i,sb.get(i).unwrap_or(0).to[U8]())
+}
+buf.put(off+sb.len(),0)
+}
+/// Build a minimal valid ELF64 dynamic image with `PT_LOAD`, `PT_INTERP`, and `PT_DYNAMIC`.
+fn build_test_dynamic_elf(use_gnu_hash:Bool)->Bytes{
+var img:Buf[U8]=Buf.new(4096)
+// ELF64 header
+img.put(0,0x7F)
+img.put(1,69)
+img.put(2,76)
+img.put(3,70)
+img.put(4,2)
+img.put(5,1)
+img.put(6,1)
+test_put_u16(mut img,16,ET_DYN)
+test_put_u16(mut img,18,EM_X86_64)
+test_put_u32(mut img,20,1)
+test_put_i64(mut img,24,0x1000)
+test_put_i64(mut img,32,64)
+test_put_u16(mut img,52,64)
+test_put_u16(mut img,54,56)
+test_put_u16(mut img,56,3)
+// Phdr 0: PT_LOAD (maps whole 4096 bytes at vaddr 0)
+let p0=64
+test_put_u32(mut img,p0,PT_LOAD)
+test_put_u32(mut img,p0+4,PF_R|PF_X)
+test_put_i64(mut img,p0+8,0)
+test_put_i64(mut img,p0+16,0)
+test_put_i64(mut img,p0+24,0)
+test_put_i64(mut img,p0+32,4096)
+test_put_i64(mut img,p0+40,4096)
+test_put_i64(mut img,p0+48,4096)
+// Phdr 1: PT_INTERP at 0x200
+let p1=64+56
+test_put_u32(mut img,p1,PT_INTERP)
+test_put_u32(mut img,p1+4,PF_R)
+test_put_i64(mut img,p1+8,0x200)
+test_put_i64(mut img,p1+16,0x200)
+test_put_i64(mut img,p1+24,0x200)
+test_put_i64(mut img,p1+32,32)
+test_put_i64(mut img,p1+40,32)
+test_put_i64(mut img,p1+48,1)
+test_put_str(mut img,0x200,"/lib64/ld-linux-x86-64.so.2")
+// Phdr 2: PT_DYNAMIC at 0x300
+let p2=64+112
+test_put_u32(mut img,p2,PT_DYNAMIC)
+test_put_u32(mut img,p2+4,PF_R|PF_W)
+test_put_i64(mut img,p2+8,0x300)
+test_put_i64(mut img,p2+16,0x300)
+test_put_i64(mut img,p2+24,0x300)
+test_put_i64(mut img,p2+32,256)
+test_put_i64(mut img,p2+40,256)
+test_put_i64(mut img,p2+48,8)
+// String table at 0x500: \0 libc.so.6\0 openat\0 socket\0 GLIBC_2.4\0
+let strtab=0x500
+let off_libc=1
+test_put_str(mut img,strtab+off_libc,"libc.so.6")
+let off_openat=11
+test_put_str(mut img,strtab+off_openat,"openat")
+let off_socket=18
+test_put_str(mut img,strtab+off_socket,"socket")
+let off_ver=25
+test_put_str(mut img,strtab+off_ver,"GLIBC_2.4")
+// Symtab at 0x600: 3 symbols (0=null, 1=openat Global Func, 2=socket Weak Func)
+let symtab=0x600
+// sym 1
+test_put_u32(mut img,symtab+24,off_openat)
+img.put(symtab+24+4,(1<<4)|2)
+test_put_u16(mut img,symtab+24+6,0)
+// sym 2
+test_put_u32(mut img,symtab+48,off_socket)
+img.put(symtab+48+4,(2<<4)|2)
+test_put_u16(mut img,symtab+48+6,0)
+// Hash or GNU_HASH at 0x700
+let hash_off=0x700
+if use_gnu_hash{
+// nbuckets=1, symoffset=3, bloom_size=1, bloom_shift=6, bloom[0]=0, bucket[0]=0
+test_put_u32(mut img,hash_off,1)
+test_put_u32(mut img,hash_off+4,3)
+test_put_u32(mut img,hash_off+8,1)
+test_put_u32(mut img,hash_off+12,6)
+}else{
+// nbucket=1, nchain=3
+test_put_u32(mut img,hash_off,1)
+test_put_u32(mut img,hash_off+4,3)
+}
+// JMPREL (1 entry referencing sym 1) at 0x780
+let jmprel=0x780
+test_put_i64(mut img,jmprel,0x900)
+test_put_i64(mut img,jmprel+8,(1<<32)|7)
+test_put_i64(mut img,jmprel+16,0)
+// VERSYM at 0x7C0: [0, 2, 2]
+let versym=0x7C0
+test_put_u16(mut img,versym,0)
+test_put_u16(mut img,versym+2,2)
+test_put_u16(mut img,versym+4,2)
+// VERNEED at 0x800: 1 verneed + 1 vernaux (vna_other = 2 -> GLIBC_2.4)
+let verneed=0x800
+test_put_u16(mut img,verneed,1)
+test_put_u16(mut img,verneed+2,1)
+test_put_u32(mut img,verneed+4,off_libc)
+test_put_u32(mut img,verneed+8,16)
+test_put_u32(mut img,verneed+12,0)
+test_put_u32(mut img,verneed+16,0)
+test_put_u16(mut img,verneed+20,0)
+test_put_u16(mut img,verneed+22,2)
+test_put_u32(mut img,verneed+24,off_ver)
+test_put_u32(mut img,verneed+28,0)
+// Dynamic entries at 0x300
+var d=0x300
+let entries=[
+(DT_NEEDED,off_libc),
+(DT_STRTAB,strtab),
+(DT_STRSZ,128),
+(DT_SYMTAB,symtab),
+(DT_SYMENT,24),
+(if use_gnu_hash{DT_GNU_HASH}else{DT_HASH},hash_off),
+(DT_JMPREL,jmprel),
+(DT_PLTRELSZ,24),
+(DT_PLTREL,DT_RELA),
+(DT_VERSYM,versym),
+(DT_VERNEED,verneed),
+(DT_VERNEEDNUM,1),
+(DT_NULL,0)
+]
+for e in entries{
+test_put_i64(mut img,d,e.0)
+test_put_i64(mut img,d+8,e.1)
+d+=16
+}
+img.to_bytes()
+}
+test"elf64 dynamic imports with DT_HASH and versions"{
+let b=build_test_dynamic_elf(false)
+let info=parse_elf64(b).unwrap()
+assert info.elf_type==ET_DYN
+assert not info.is_static
+assert info.interp==some("/lib64/ld-linux-x86-64.so.2")
+assert info.needed==["libc.so.6"]
+assert info.imports.len()==2
+assert info.imports[0].name=="openat"
+assert info.imports[0].version=="GLIBC_2.4"
+assert info.imports[0].binding==ElfBinding.Global
+assert info.imports[0].via_jmprel
+assert info.imports[1].name=="socket"
+assert info.imports[1].binding==ElfBinding.Weak
+}
+test"elf64 dynamic imports with DT_GNU_HASH only"{
+let b=build_test_dynamic_elf(true)
+let info=parse_elf64(b).unwrap()
+assert info.imports.len()==2
+assert info.imports[0].name=="openat"
+assert info.imports[1].name=="socket"
+}
+test"elf64 static syscall scanner"{
+var img:Buf[U8]=Buf.new(512)
+img.put(0,0x7F)
+img.put(1,69)
+img.put(2,76)
+img.put(3,70)
+img.put(4,2)
+img.put(5,1)
+img.put(6,1)
+test_put_u16(mut img,16,ET_EXEC)
+test_put_u16(mut img,18,EM_X86_64)
+test_put_u32(mut img,20,1)
+test_put_i64(mut img,24,0x400100)
+test_put_i64(mut img,32,64)
+test_put_u16(mut img,52,64)
+test_put_u16(mut img,54,56)
+test_put_u16(mut img,56,1)
+// PT_LOAD executable
+test_put_u32(mut img,64,PT_LOAD)
+test_put_u32(mut img,68,PF_R|PF_X)
+test_put_i64(mut img,72,0)
+test_put_i64(mut img,80,0x400000)
+test_put_i64(mut img,88,0x400000)
+test_put_i64(mut img,96,512)
+test_put_i64(mut img,104,512)
+test_put_i64(mut img,112,4096)
+// Code at 0x100:
+// mov eax, 257 (openat); syscall
+img.put(0x100,0xB8)
+test_put_u32(mut img,0x101,257)
+img.put(0x105,0x0F)
+img.put(0x106,0x05)
+// xor eax, eax (read=0); syscall
+img.put(0x107,0x31)
+img.put(0x108,0xC0)
+img.put(0x109,0x0F)
+img.put(0x10A,0x05)
+// mov rax, 318 (getrandom); syscall
+img.put(0x10B,0x48)
+img.put(0x10C,0xC7)
+img.put(0x10D,0xC0)
+test_put_u32(mut img,0x10E,318)
+img.put(0x112,0x0F)
+img.put(0x113,0x05)
+let info=parse_elf64(img.to_bytes()).unwrap()
+assert info.is_static
+assert info.syscalls.len()==3
+assert info.syscalls[0].name=="openat"
+assert info.syscalls[1].name=="read"
+assert info.syscalls[2].name=="getrandom"
+}
+test"elf64 rejects malformed headers"{
+assert parse_elf64("".to_bytes()).is_err()
+assert parse_elf64("not an elf binary at all".to_bytes()).is_err()
+var bad_class:Buf[U8]=Buf.new(64)
+bad_class.put(0,0x7F)
+bad_class.put(1,69)
+bad_class.put(2,76)
+bad_class.put(3,70)
+bad_class.put(4,1)
+assert parse_elf64(bad_class.to_bytes()).is_err()
+}
+prop"parse_elf64 never panics on arbitrary byte lists"(xs:List[Int]){
+var buf:Buf[U8]=Buf.new(xs.len())
+for i in 0..xs.len(){
+buf.put(i,(xs[i]&255).to[U8]())
+}
+let _r=parse_elf64(buf.to_bytes())
+}
+fuzz"parse_elf64 never traps"(data:Bytes){
+let _r=parse_elf64(data)
+}

@@ -1,0 +1,1360 @@
+// Iterative, fuel-metered WebAssembly interpreter.
+// Supports MVP + sign-extension + multi-value + bulk-memory + reference-types.
+// All runtime faults return `Trap` values instead of panicking.
+use pkg.types
+use pkg.num
+use pkg.mem
+use pkg.host
+pub struct Table{
+pub elem_type:types.ValType
+pub elems:List[types.Val]
+pub max:Opt[Int]
+}
+pub struct GlobalInst{
+pub ty:types.GlobalType
+pub val:types.Val
+}
+struct Label{
+is_loop:Bool
+branch_pc:Int
+arity:Int
+stack_height:Int
+}
+struct Frame{
+code_idx:Int
+pc:Int
+locals:List[types.Val]
+stack_base:Int
+label_base:Int
+arity:Int
+}
+pub struct ImportFuncRef{
+pub module:Str
+pub name:Str
+pub type_idx:Int
+}
+pub struct Instance{
+pub module:types.Module
+pub limits:types.Limits
+pub num_imported_funcs:Int
+imported_funcs:List[ImportFuncRef]
+pub memory:Opt[mem.Memory]
+pub tables:List[Table]
+pub globals:List[GlobalInst]
+pub elems:List[List[types.Val]]
+pub datas:List[Bytes]
+pub fuel:Int
+pub instructions_executed:Int
+}
+fn eval_const_expr(expr:List[types.Instr],globals:List[GlobalInst])->Res[types.Val,types.WasmErr]{
+let ins=match expr.get(0){
+some(i)=>i
+none=>return err(types.WasmErr.Instantiate("empty const expr"))
+}
+match ins{
+I32Const(v)=>ok(types.Val.I32(num.mask32(v)))
+I64Const(v)=>ok(types.Val.I64(v))
+F32Const(v)=>ok(types.Val.F32(num.mask32(v)))
+F64Const(v)=>ok(types.Val.F64(v))
+RefNull(rt)=>ok(types.default_val(rt))
+RefFunc(fidx)=>ok(types.Val.FuncRef(fidx))
+GlobalGet(gidx)=>{
+match globals.get(gidx){
+some(g)=>ok(g.val)
+none=>err(types.WasmErr.Instantiate("global.get out of bounds in const expr"))
+}
+}
+_=>err(types.WasmErr.Instantiate("invalid instruction in const expr"))
+}
+}
+fn block_arities(m:types.Module,bt:types.BlockType)->(Int,Int){
+match bt{
+Empty=>(0,0)
+Val(_)=>(0,1)
+TypeIdx(idx)=>{
+match m.types.get(idx){
+some(ft)=>(ft.params.len(),ft.results.len())
+none=>(0,0)
+}
+}
+}
+}
+fn pop_i32(mut stack:List[types.Val])->Res[Int,types.Trap]{
+match stack.pop(){
+some(v)=>match v{
+I32(x)=>ok(num.mask32(x))
+_=>err(types.Trap.HostTrap("stack type mismatch: expected i32"))
+}
+none=>err(types.Trap.HostTrap("stack underflow"))
+}
+}
+fn pop_i64(mut stack:List[types.Val])->Res[Int,types.Trap]{
+match stack.pop(){
+some(v)=>match v{
+I64(x)=>ok(x)
+_=>err(types.Trap.HostTrap("stack type mismatch: expected i64"))
+}
+none=>err(types.Trap.HostTrap("stack underflow"))
+}
+}
+fn pop_f32(mut stack:List[types.Val])->Res[Int,types.Trap]{
+match stack.pop(){
+some(v)=>match v{
+F32(x)=>ok(num.mask32(x))
+_=>err(types.Trap.HostTrap("stack type mismatch: expected f32"))
+}
+none=>err(types.Trap.HostTrap("stack underflow"))
+}
+}
+fn pop_f64(mut stack:List[types.Val])->Res[Int,types.Trap]{
+match stack.pop(){
+some(v)=>match v{
+F64(x)=>ok(x)
+_=>err(types.Trap.HostTrap("stack type mismatch: expected f64"))
+}
+none=>err(types.Trap.HostTrap("stack underflow"))
+}
+}
+fn pop_any(mut stack:List[types.Val])->Res[types.Val,types.Trap]{
+match stack.pop(){
+some(v)=>ok(v)
+none=>err(types.Trap.HostTrap("stack underflow"))
+}
+}
+fn func_sig_of(inst:Instance,func_idx:Int)->Opt[types.FuncType]{
+if func_idx<0{
+return none
+}
+let tidx=if func_idx<inst.num_imported_funcs{
+match inst.imported_funcs.get(func_idx){
+some(im)=>im.type_idx
+none=>return none
+}
+}else{
+let def_idx=func_idx.wrap_sub(inst.num_imported_funcs)
+match inst.module.func_types.get(def_idx){
+some(t)=>t
+none=>return none
+}
+}
+inst.module.types.get(tidx)
+}
+pub fn instantiate[H:host.Host](m:types.Module,lim:types.Limits,caps:host.CapSet,mut h:H)->Res[Instance,types.WasmErr]{
+var imported_funcs:List[ImportFuncRef]=[]
+for im in m.imports{
+match im.kind{
+Func(tidx)=>{
+let expected_sig=match m.types.get(tidx){
+some(s)=>s
+none=>return err(types.WasmErr.Validate("import type index out of bounds"))
+}
+let spec=match h.resolve_import(im.module,im.name){
+some(sp)=>sp
+none=>return err(types.WasmErr.MissingImport("missing import {im.module}.{im.name}"))
+}
+if spec.sig!=expected_sig{
+return err(types.WasmErr.ImportTypeMismatch("import signature mismatch for {im.module}.{im.name}"))
+}
+if not caps.has(spec.required_cap){
+return err(types.WasmErr.MissingCapability("missing capability {spec.required_cap} for {im.module}.{im.name}"))
+}
+imported_funcs.push(ImportFuncRef{module:im.module,name:im.name,type_idx:tidx})
+}
+types.ImportKind.Table(_)|types.ImportKind.Mem(_)|types.ImportKind.Global(_)=>return err(types.WasmErr.Instantiate("only function imports are supported"))
+}
+}
+var memory:Opt[mem.Memory]=none
+if not m.memories.is_empty(){
+let ml=match m.memories.get(0){
+some(x)=>x
+none=>types.MemLimits{min:0,max:none}
+}
+if ml.min>lim.max_memory_pages{
+return err(types.WasmErr.LimitExceeded("initial memory pages exceed limit"))
+}
+memory=some(mem.mem_new(ml.min,ml.max))
+}
+var tables:List[Table]=[]
+for tt in m.tables{
+if tt.limits.min>lim.max_table_elems{
+return err(types.WasmErr.LimitExceeded("initial table size exceeds limit"))
+}
+var elems:List[types.Val]=[]
+let def=types.default_val(tt.elem_type)
+for _i in 0..tt.limits.min{
+elems.push(def)
+}
+tables.push(Table{elem_type:tt.elem_type,elems:elems,max:tt.limits.max})
+}
+var globals:List[GlobalInst]=[]
+for g in m.globals{
+let v=eval_const_expr(g.init,globals)?
+globals.push(GlobalInst{ty:g.ty,val:v})
+}
+// Initialize element segments.
+var runtime_elems:List[List[types.Val]]=[]
+for es in m.elems{
+var vals:List[types.Val]=[]
+for expr in es.init{
+vals.push(eval_const_expr(expr,globals)?)
+}
+match es.mode{
+Active{table_idx,offset}=>{
+let off_val=eval_const_expr(offset,globals)?
+let off=match off_val{
+I32(x)=>num.mask32(x)
+_=>return err(types.WasmErr.Instantiate("element offset must be i32"))
+}
+let tbl=match tables.get(table_idx){
+some(t)=>t
+none=>return err(types.WasmErr.Instantiate("active element table out of bounds"))
+}
+if off.wrap_add(vals.len())>tbl.elems.len(){
+return err(types.WasmErr.Instantiate("active element segment out of table bounds"))
+}
+var t_elems=tbl.elems
+var k=0
+while k<vals.len(){
+t_elems.set(off.wrap_add(k),vals.at(k,types.default_val(tbl.elem_type)))
+k=k.wrap_add(1)
+}
+tables.set(table_idx,Table{elem_type:tbl.elem_type,elems:t_elems,max:tbl.max})
+// Active segments are dropped after instantiation.
+runtime_elems.push([])
+}
+Passive=>runtime_elems.push(vals)
+Declarative=>runtime_elems.push([])
+}
+}
+// Initialize data segments.
+var runtime_datas:List[Bytes]=[]
+for ds in m.datas{
+match ds.mode{
+Active{mem_idx:_,offset}=>{
+let off_val=eval_const_expr(offset,globals)?
+let off=match off_val{
+I32(x)=>num.mask32(x)
+_=>return err(types.WasmErr.Instantiate("data offset must be i32"))
+}
+match memory{
+some(mm)=>{
+var m2=mm
+match m2.write_bytes(off,ds.bytes){
+ok(_)=>{memory=some(m2)}
+err(_)=>return err(types.WasmErr.Instantiate("active data segment out of memory bounds"))
+}
+}
+none=>return err(types.WasmErr.Instantiate("active data segment without memory"))
+}
+// Active segments are dropped after instantiation.
+runtime_datas.push("".to_bytes())
+}
+Passive=>runtime_datas.push(ds.bytes)
+}
+}
+var inst=Instance{
+module:m,
+limits:lim,
+num_imported_funcs:imported_funcs.len(),
+imported_funcs:imported_funcs,
+memory:memory,
+tables:tables,
+globals:globals,
+elems:runtime_elems,
+datas:runtime_datas,
+fuel:lim.default_fuel,
+instructions_executed:0
+}
+match inst.module.start{
+some(sidx)=>{
+match call_func_idx(mut inst,mut h,sidx,[]){
+ok(_)=>{}
+err(tr)=>return err(types.WasmErr.Instantiate("start function trapped: {tr}"))
+}
+}
+none=>{}
+}
+ok(inst)
+}
+pub fn find_export_func(inst:Instance,name:Str)->Opt[Int]{
+for ex in inst.module.exports{
+if ex.name==name{
+match ex.kind{
+types.ExportKind.Func=>return some(ex.idx)
+types.ExportKind.Table|types.ExportKind.Mem|types.ExportKind.Global=>{}
+}
+}
+}
+none
+}
+pub fn call_export[H:host.Host](mut inst:Instance,mut h:H,name:Str,args:List[types.Val])->Res[List[types.Val],types.Trap]{
+match find_export_func(inst,name){
+some(fidx)=>call_func_idx(mut inst,mut h,fidx,args)
+none=>err(types.Trap.HostTrap("export function not found: {name}"))
+}
+}
+fn do_branch(mut stack:List[types.Val],mut labels:List[Label],mut frames:List[Frame],depth:Int)->Res[Bool,types.Trap]{
+let cur_idx=frames.len().wrap_sub(1)
+let cur=frames.at(cur_idx,Frame{code_idx:0,pc:0,locals:[],stack_base:0,label_base:0,arity:0})
+let num_labels=labels.len().wrap_sub(cur.label_base)
+if depth==num_labels{
+// Branch to function level == return.
+var rets:List[types.Val]=[]
+var k=0
+while k<cur.arity{
+rets.push(pop_any(mut stack)?)
+k=k.wrap_add(1)
+}
+while stack.len()>cur.stack_base{
+let _=stack.pop()
+}
+var r=rets.len()
+while r>0{
+r=r.wrap_sub(1)
+stack.push(rets.at(r,types.Val.I32(0)))
+}
+while labels.len()>cur.label_base{
+let _=labels.pop()
+}
+let _=frames.pop()
+return ok(true)
+}
+if depth<0 or depth>num_labels{
+return err(types.Trap.HostTrap("invalid branch depth"))
+}
+let target_idx=labels.len().wrap_sub(1).wrap_sub(depth)
+let lbl=labels.at(target_idx,Label{is_loop:false,branch_pc:0,arity:0,stack_height:0})
+var vals:List[types.Val]=[]
+var k=0
+while k<lbl.arity{
+vals.push(pop_any(mut stack)?)
+k=k.wrap_add(1)
+}
+while stack.len()>lbl.stack_height{
+let _=stack.pop()
+}
+var r=vals.len()
+while r>0{
+r=r.wrap_sub(1)
+stack.push(vals.at(r,types.Val.I32(0)))
+}
+let keep_labels=if lbl.is_loop{target_idx.wrap_add(1)}else{target_idx}
+while labels.len()>keep_labels{
+let _=labels.pop()
+}
+frames.set(cur_idx,Frame{
+code_idx:cur.code_idx,
+pc:lbl.branch_pc,
+locals:cur.locals,
+stack_base:cur.stack_base,
+label_base:cur.label_base,
+arity:cur.arity
+})
+ok(false)
+}
+pub fn call_func_idx[H:host.Host](mut inst:Instance,mut h:H,func_idx:Int,args:List[types.Val])->Res[List[types.Val],types.Trap]{
+let sig=match func_sig_of(inst,func_idx){
+some(s)=>s
+none=>return err(types.Trap.UndefinedElement)
+}
+if args.len()!=sig.params.len(){
+return err(types.Trap.HostTrap("argument count mismatch"))
+}
+var pi=0
+while pi<args.len(){
+let av=args.at(pi,types.Val.I32(0))
+let pt=sig.params.at(pi,types.ValType.I32)
+if types.val_type_of(av)!=pt{
+return err(types.Trap.HostTrap("argument type mismatch"))
+}
+pi=pi.wrap_add(1)
+}
+// Direct host call if imported.
+if func_idx<inst.num_imported_funcs{
+let im=match inst.imported_funcs.get(func_idx){
+some(x)=>x
+none=>return err(types.Trap.UndefinedElement)
+}
+var mem_opt=inst.memory
+let res=h.call_import(im.module,im.name,args,mut mem_opt)
+inst.memory=mem_opt
+return res
+}
+let code_idx=func_idx.wrap_sub(inst.num_imported_funcs)
+let body=match inst.module.codes.get(code_idx){
+some(b)=>b
+none=>return err(types.Trap.UndefinedElement)
+}
+var init_locals:List[types.Val]=[]
+for a in args{
+init_locals.push(a)
+}
+for lt in body.locals{
+init_locals.push(types.default_val(lt))
+}
+var stack:List[types.Val]=[]
+var labels:List[Label]=[]
+var frames:List[Frame]=[Frame{
+code_idx:code_idx,
+pc:0,
+locals:init_locals,
+stack_base:0,
+label_base:0,
+arity:sig.results.len()
+}]
+while not frames.is_empty(){
+if inst.fuel<=0{
+return err(types.Trap.OutOfFuel)
+}
+inst.fuel=inst.fuel.wrap_sub(1)
+inst.instructions_executed=inst.instructions_executed.wrap_add(1)
+let f_idx=frames.len().wrap_sub(1)
+let cur=frames.at(f_idx,Frame{code_idx:0,pc:0,locals:[],stack_base:0,label_base:0,arity:0})
+let cur_body=match inst.module.codes.get(cur.code_idx){
+some(b)=>b
+none=>return err(types.Trap.UndefinedElement)
+}
+let ins=match cur_body.code.get(cur.pc){
+some(i)=>i
+none=>return err(types.Trap.Unreachable)
+}
+let next_pc=cur.pc.wrap_add(1)
+// Advance PC before executing, branches/calls/returns overwrite as needed.
+frames.set(f_idx,Frame{
+code_idx:cur.code_idx,
+pc:next_pc,
+locals:cur.locals,
+stack_base:cur.stack_base,
+label_base:cur.label_base,
+arity:cur.arity
+})
+match ins{
+Unreachable=>return err(types.Trap.Unreachable)
+Nop=>{}
+Block(bt,end_pc)=>{
+let(in_n,out_n)=block_arities(inst.module,bt)
+labels.push(Label{
+is_loop:false,
+branch_pc:end_pc.wrap_add(1),
+arity:out_n,
+stack_height:stack.len().wrap_sub(in_n)
+})
+}
+Loop(bt,_end_pc)=>{
+let(in_n,_out_n)=block_arities(inst.module,bt)
+labels.push(Label{
+is_loop:true,
+branch_pc:next_pc,
+arity:in_n,
+stack_height:stack.len().wrap_sub(in_n)
+})
+}
+If(bt,else_pc,end_pc)=>{
+let cond=pop_i32(mut stack)?
+let(in_n,out_n)=block_arities(inst.module,bt)
+if cond!=0{
+labels.push(Label{
+is_loop:false,
+branch_pc:end_pc.wrap_add(1),
+arity:out_n,
+stack_height:stack.len().wrap_sub(in_n)
+})
+}else if else_pc>=0{
+labels.push(Label{
+is_loop:false,
+branch_pc:end_pc.wrap_add(1),
+arity:out_n,
+stack_height:stack.len().wrap_sub(in_n)
+})
+frames.set(f_idx,Frame{
+code_idx:cur.code_idx,
+pc:else_pc.wrap_add(1),
+locals:cur.locals,
+stack_base:cur.stack_base,
+label_base:cur.label_base,
+arity:cur.arity
+})
+}else{
+frames.set(f_idx,Frame{
+code_idx:cur.code_idx,
+pc:end_pc.wrap_add(1),
+locals:cur.locals,
+stack_base:cur.stack_base,
+label_base:cur.label_base,
+arity:cur.arity
+})
+}
+}
+Else(end_pc)=>{
+let _=labels.pop()
+frames.set(f_idx,Frame{
+code_idx:cur.code_idx,
+pc:end_pc.wrap_add(1),
+locals:cur.locals,
+stack_base:cur.stack_base,
+label_base:cur.label_base,
+arity:cur.arity
+})
+}
+End=>{
+if labels.len()>cur.label_base{
+let _=labels.pop()
+}else{
+// Function body finished.
+let _=frames.pop()
+}
+}
+Br(depth)=>{
+let _=do_branch(mut stack,mut labels,mut frames,depth)?
+}
+BrIf(depth)=>{
+let cond=pop_i32(mut stack)?
+if cond!=0{
+let _=do_branch(mut stack,mut labels,mut frames,depth)?
+}
+}
+BrTable(targets,def)=>{
+let idx=pop_i32(mut stack)?
+let depth=if idx>=0 and idx<targets.len(){
+targets.at(idx,def)
+}else{
+def
+}
+let _=do_branch(mut stack,mut labels,mut frames,depth)?
+}
+Return=>{
+let depth=labels.len().wrap_sub(cur.label_base)
+let _=do_branch(mut stack,mut labels,mut frames,depth)?
+}
+Call(callee_idx)=>{
+let csig=match func_sig_of(inst,callee_idx){
+some(s)=>s
+none=>return err(types.Trap.UndefinedElement)
+}
+var cargs:List[types.Val]=[]
+var k=0
+while k<csig.params.len(){
+cargs.push(pop_any(mut stack)?)
+k=k.wrap_add(1)
+}
+cargs.reverse()
+if callee_idx<inst.num_imported_funcs{
+let im=match inst.imported_funcs.get(callee_idx){
+some(x)=>x
+none=>return err(types.Trap.UndefinedElement)
+}
+var mem_opt=inst.memory
+let hres=h.call_import(im.module,im.name,cargs,mut mem_opt)?
+inst.memory=mem_opt
+for rv in hres{
+stack.push(rv)
+}
+}else{
+if frames.len()>=inst.limits.max_call_depth{
+return err(types.Trap.CallStackExhausted)
+}
+let ccode_idx=callee_idx.wrap_sub(inst.num_imported_funcs)
+let cbody=match inst.module.codes.get(ccode_idx){
+some(b)=>b
+none=>return err(types.Trap.UndefinedElement)
+}
+for lt in cbody.locals{
+cargs.push(types.default_val(lt))
+}
+frames.push(Frame{
+code_idx:ccode_idx,
+pc:0,
+locals:cargs,
+stack_base:stack.len(),
+label_base:labels.len(),
+arity:csig.results.len()
+})
+}
+}
+CallIndirect(expected_tidx,table_idx)=>{
+let elem_idx=pop_i32(mut stack)?
+let tbl=match inst.tables.get(table_idx){
+some(t)=>t
+none=>return err(types.Trap.OutOfBoundsTableAccess)
+}
+let entry=match tbl.elems.get(elem_idx){
+some(v)=>v
+none=>return err(types.Trap.UndefinedElement)
+}
+let callee_idx=match entry{
+FuncRef(fi)=>{
+if fi<0{
+return err(types.Trap.UninitializedElement)
+}
+fi
+}
+_=>return err(types.Trap.UninitializedElement)
+}
+let expected_sig=match inst.module.types.get(expected_tidx){
+some(s)=>s
+none=>return err(types.Trap.IndirectCallTypeMismatch)
+}
+let actual_sig=match func_sig_of(inst,callee_idx){
+some(s)=>s
+none=>return err(types.Trap.UndefinedElement)
+}
+if expected_sig!=actual_sig{
+return err(types.Trap.IndirectCallTypeMismatch)
+}
+var cargs:List[types.Val]=[]
+var k=0
+while k<actual_sig.params.len(){
+cargs.push(pop_any(mut stack)?)
+k=k.wrap_add(1)
+}
+cargs.reverse()
+if callee_idx<inst.num_imported_funcs{
+let im=match inst.imported_funcs.get(callee_idx){
+some(x)=>x
+none=>return err(types.Trap.UndefinedElement)
+}
+var mem_opt=inst.memory
+let hres=h.call_import(im.module,im.name,cargs,mut mem_opt)?
+inst.memory=mem_opt
+for rv in hres{
+stack.push(rv)
+}
+}else{
+if frames.len()>=inst.limits.max_call_depth{
+return err(types.Trap.CallStackExhausted)
+}
+let ccode_idx=callee_idx.wrap_sub(inst.num_imported_funcs)
+let cbody=match inst.module.codes.get(ccode_idx){
+some(b)=>b
+none=>return err(types.Trap.UndefinedElement)
+}
+for lt in cbody.locals{
+cargs.push(types.default_val(lt))
+}
+frames.push(Frame{
+code_idx:ccode_idx,
+pc:0,
+locals:cargs,
+stack_base:stack.len(),
+label_base:labels.len(),
+arity:actual_sig.results.len()
+})
+}
+}
+RefNull(rt)=>stack.push(types.default_val(rt))
+RefIsNull=>{
+let v=pop_any(mut stack)?
+let is_n=match v{
+FuncRef(i)=>i<0
+ExternRef(i)=>i<0
+_=>false
+}
+stack.push(types.Val.I32(num.bool_i32(is_n)))
+}
+RefFunc(fidx)=>stack.push(types.Val.FuncRef(fidx))
+Drop=>{
+let _=pop_any(mut stack)?
+}
+Select|SelectTyped(_)=>{
+let c=pop_i32(mut stack)?
+let v2=pop_any(mut stack)?
+let v1=pop_any(mut stack)?
+stack.push(if c!=0{v1}else{v2})
+}
+LocalGet(idx)=>{
+let v=cur.locals.at(idx,types.Val.I32(0))
+stack.push(v)
+}
+LocalSet(idx)=>{
+let v=pop_any(mut stack)?
+var ls=cur.locals
+ls.set(idx,v)
+frames.set(f_idx,Frame{
+code_idx:cur.code_idx,
+pc:next_pc,
+locals:ls,
+stack_base:cur.stack_base,
+label_base:cur.label_base,
+arity:cur.arity
+})
+}
+LocalTee(idx)=>{
+let v=pop_any(mut stack)?
+stack.push(v)
+var ls=cur.locals
+ls.set(idx,v)
+frames.set(f_idx,Frame{
+code_idx:cur.code_idx,
+pc:next_pc,
+locals:ls,
+stack_base:cur.stack_base,
+label_base:cur.label_base,
+arity:cur.arity
+})
+}
+GlobalGet(idx)=>{
+match inst.globals.get(idx){
+some(g)=>stack.push(g.val)
+none=>return err(types.Trap.HostTrap("global index out of bounds"))
+}
+}
+GlobalSet(idx)=>{
+let v=pop_any(mut stack)?
+match inst.globals.get(idx){
+some(g)=>inst.globals.set(idx,GlobalInst{ty:g.ty,val:v})
+none=>return err(types.Trap.HostTrap("global index out of bounds"))
+}
+}
+TableGet(tidx)=>{
+let idx=pop_i32(mut stack)?
+let tbl=match inst.tables.get(tidx){
+some(t)=>t
+none=>return err(types.Trap.OutOfBoundsTableAccess)
+}
+match tbl.elems.get(idx){
+some(v)=>stack.push(v)
+none=>return err(types.Trap.OutOfBoundsTableAccess)
+}
+}
+TableSet(tidx)=>{
+let val=pop_any(mut stack)?
+let idx=pop_i32(mut stack)?
+let tbl=match inst.tables.get(tidx){
+some(t)=>t
+none=>return err(types.Trap.OutOfBoundsTableAccess)
+}
+if idx<0 or idx>=tbl.elems.len(){
+return err(types.Trap.OutOfBoundsTableAccess)
+}
+var es=tbl.elems
+es.set(idx,val)
+inst.tables.set(tidx,Table{elem_type:tbl.elem_type,elems:es,max:tbl.max})
+}
+TableInit(eidx,tidx)=>{
+let n=pop_i32(mut stack)?
+let s=pop_i32(mut stack)?
+let d=pop_i32(mut stack)?
+let tbl=match inst.tables.get(tidx){
+some(t)=>t
+none=>return err(types.Trap.OutOfBoundsTableAccess)
+}
+let seg=match inst.elems.get(eidx){
+some(e)=>e
+none=>return err(types.Trap.OutOfBoundsTableAccess)
+}
+if s.wrap_add(n)>seg.len()or d.wrap_add(n)>tbl.elems.len(){
+return err(types.Trap.OutOfBoundsTableAccess)
+}
+var es=tbl.elems
+var i=0
+while i<n{
+es.set(d.wrap_add(i),seg.at(s.wrap_add(i),types.default_val(tbl.elem_type)))
+i=i.wrap_add(1)
+}
+inst.tables.set(tidx,Table{elem_type:tbl.elem_type,elems:es,max:tbl.max})
+}
+ElemDrop(eidx)=>{
+if eidx>=0 and eidx<inst.elems.len(){
+inst.elems.set(eidx,[])
+}
+}
+TableCopy(dst_t,src_t)=>{
+let n=pop_i32(mut stack)?
+let s=pop_i32(mut stack)?
+let d=pop_i32(mut stack)?
+let dt=match inst.tables.get(dst_t){
+some(t)=>t
+none=>return err(types.Trap.OutOfBoundsTableAccess)
+}
+let st=match inst.tables.get(src_t){
+some(t)=>t
+none=>return err(types.Trap.OutOfBoundsTableAccess)
+}
+if s.wrap_add(n)>st.elems.len()or d.wrap_add(n)>dt.elems.len(){
+return err(types.Trap.OutOfBoundsTableAccess)
+}
+var es=dt.elems
+if d<=s or dst_t!=src_t{
+var i=0
+while i<n{
+es.set(d.wrap_add(i),st.elems.at(s.wrap_add(i),types.default_val(dt.elem_type)))
+i=i.wrap_add(1)
+}
+}else{
+var i=n
+while i>0{
+i=i.wrap_sub(1)
+es.set(d.wrap_add(i),st.elems.at(s.wrap_add(i),types.default_val(dt.elem_type)))
+}
+}
+inst.tables.set(dst_t,Table{elem_type:dt.elem_type,elems:es,max:dt.max})
+}
+TableGrow(tidx)=>{
+let n=pop_i32(mut stack)?
+let init_v=pop_any(mut stack)?
+let tbl=match inst.tables.get(tidx){
+some(t)=>t
+none=>return err(types.Trap.OutOfBoundsTableAccess)
+}
+let old_len=tbl.elems.len()
+let new_len=old_len.wrap_add(n)
+var ok_grow=new_len>=old_len and new_len<=inst.limits.max_table_elems
+match tbl.max{
+some(mx)=>{
+if new_len>mx{ok_grow=false}
+}
+none=>{}
+}
+if not ok_grow{
+stack.push(types.Val.I32(4294967295))
+}else{
+var es=tbl.elems
+for _i in 0..n{
+es.push(init_v)
+}
+inst.tables.set(tidx,Table{elem_type:tbl.elem_type,elems:es,max:tbl.max})
+stack.push(types.Val.I32(old_len))
+}
+}
+TableSize(tidx)=>{
+let tbl=match inst.tables.get(tidx){
+some(t)=>t
+none=>return err(types.Trap.OutOfBoundsTableAccess)
+}
+stack.push(types.Val.I32(tbl.elems.len()))
+}
+TableFill(tidx)=>{
+let n=pop_i32(mut stack)?
+let v=pop_any(mut stack)?
+let d=pop_i32(mut stack)?
+let tbl=match inst.tables.get(tidx){
+some(t)=>t
+none=>return err(types.Trap.OutOfBoundsTableAccess)
+}
+if d.wrap_add(n)>tbl.elems.len(){
+return err(types.Trap.OutOfBoundsTableAccess)
+}
+var es=tbl.elems
+var i=0
+while i<n{
+es.set(d.wrap_add(i),v)
+i=i.wrap_add(1)
+}
+inst.tables.set(tidx,Table{elem_type:tbl.elem_type,elems:es,max:tbl.max})
+}
+// Memory loads
+I32Load(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I32(m.load_u32_le(addr,off)?))
+}
+I64Load(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I64(m.load_u64_le(addr,off)?))
+}
+F32Load(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.F32(m.load_u32_le(addr,off)?))
+}
+F64Load(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.F64(m.load_u64_le(addr,off)?))
+}
+I32Load8S(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I32(num.i32_extend8_s(m.load_u8(addr,off)?)))
+}
+I32Load8U(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I32(m.load_u8(addr,off)?))
+}
+I32Load16S(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I32(num.i32_extend16_s(m.load_u16_le(addr,off)?)))
+}
+I32Load16U(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I32(m.load_u16_le(addr,off)?))
+}
+I64Load8S(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I64(num.i64_extend8_s(m.load_u8(addr,off)?)))
+}
+I64Load8U(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I64(m.load_u8(addr,off)?))
+}
+I64Load16S(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I64(num.i64_extend16_s(m.load_u16_le(addr,off)?)))
+}
+I64Load16U(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I64(m.load_u16_le(addr,off)?))
+}
+I64Load32S(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I64(num.i64_extend32_s(m.load_u32_le(addr,off)?)))
+}
+I64Load32U(_,off)=>{
+let addr=pop_i32(mut stack)?
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I64(m.load_u32_le(addr,off)?))
+}
+// Memory stores
+I32Store(_,off)=>{
+let val=pop_i32(mut stack)?
+let addr=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.store_u32_le(addr,off,val)?
+inst.memory=some(m)
+}
+I64Store(_,off)=>{
+let val=pop_i64(mut stack)?
+let addr=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.store_u64_le(addr,off,val)?
+inst.memory=some(m)
+}
+F32Store(_,off)=>{
+let val=pop_f32(mut stack)?
+let addr=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.store_u32_le(addr,off,val)?
+inst.memory=some(m)
+}
+F64Store(_,off)=>{
+let val=pop_f64(mut stack)?
+let addr=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.store_u64_le(addr,off,val)?
+inst.memory=some(m)
+}
+I32Store8(_,off)=>{
+let val=pop_i32(mut stack)?
+let addr=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.store_u8(addr,off,val)?
+inst.memory=some(m)
+}
+I32Store16(_,off)=>{
+let val=pop_i32(mut stack)?
+let addr=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.store_u16_le(addr,off,val)?
+inst.memory=some(m)
+}
+I64Store8(_,off)=>{
+let val=pop_i64(mut stack)?
+let addr=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.store_u8(addr,off,val)?
+inst.memory=some(m)
+}
+I64Store16(_,off)=>{
+let val=pop_i64(mut stack)?
+let addr=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.store_u16_le(addr,off,val)?
+inst.memory=some(m)
+}
+I64Store32(_,off)=>{
+let val=pop_i64(mut stack)?
+let addr=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.store_u32_le(addr,off,val)?
+inst.memory=some(m)
+}
+MemorySize(_)=>{
+let m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+stack.push(types.Val.I32(m.pages))
+}
+MemoryGrow(_)=>{
+let delta=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+let old=m.grow(delta,inst.limits.max_memory_pages)
+inst.memory=some(m)
+stack.push(types.Val.I32(old))
+}
+MemoryInit(didx,_)=>{
+let n=pop_i32(mut stack)?
+let s=pop_i32(mut stack)?
+let d=pop_i32(mut stack)?
+let seg=match inst.datas.get(didx){
+some(b)=>b
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)
+}
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.write_slice(d,seg,s,n)?
+inst.memory=some(m)
+}
+DataDrop(didx)=>{
+if didx>=0 and didx<inst.datas.len(){
+inst.datas.set(didx,"".to_bytes())
+}
+}
+MemoryCopy(_,_)=>{
+let n=pop_i32(mut stack)?
+let s=pop_i32(mut stack)?
+let d=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.copy_within(d,s,n)?
+inst.memory=some(m)
+}
+MemoryFill(_)=>{
+let n=pop_i32(mut stack)?
+let v=pop_i32(mut stack)?
+let d=pop_i32(mut stack)?
+var m=match inst.memory{some(x)=>x
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)}
+m.fill_range(d,v,n)?
+inst.memory=some(m)
+}
+// Constants
+I32Const(v)=>stack.push(types.Val.I32(num.mask32(v)))
+I64Const(v)=>stack.push(types.Val.I64(v))
+F32Const(v)=>stack.push(types.Val.F32(num.mask32(v)))
+F64Const(v)=>stack.push(types.Val.F64(v))
+// i32 comparisons
+I32Eqz=>stack.push(types.Val.I32(num.bool_i32(pop_i32(mut stack)?==0)))
+I32Eq=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a==b)))}
+I32Ne=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a!=b)))}
+I32LtS=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(num.sext32(a)<num.sext32(b))))}
+I32LtU=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a<b)))}
+I32GtS=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(num.sext32(a)>num.sext32(b))))}
+I32GtU=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a>b)))}
+I32LeS=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(num.sext32(a)<=num.sext32(b))))}
+I32LeU=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a<=b)))}
+I32GeS=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(num.sext32(a)>=num.sext32(b))))}
+I32GeU=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a>=b)))}
+// i64 comparisons
+I64Eqz=>stack.push(types.Val.I32(num.bool_i32(pop_i64(mut stack)?==0)))
+I64Eq=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a==b)))}
+I64Ne=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a!=b)))}
+I64LtS=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a<b)))}
+I64LtU=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(num.u64_lt(a,b))))}
+I64GtS=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a>b)))}
+I64GtU=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(num.u64_gt(a,b))))}
+I64LeS=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a<=b)))}
+I64LeU=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(num.u64_le(a,b))))}
+I64GeS=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(a>=b)))}
+I64GeU=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I32(num.bool_i32(num.u64_ge(a,b))))}
+// f32 comparisons
+F32Eq=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.I32(num.f32_eq(a,b)))}
+F32Ne=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.I32(num.f32_ne(a,b)))}
+F32Lt=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.I32(num.f32_lt(a,b)))}
+F32Gt=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.I32(num.f32_gt(a,b)))}
+F32Le=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.I32(num.f32_le(a,b)))}
+F32Ge=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.I32(num.f32_ge(a,b)))}
+// f64 comparisons
+F64Eq=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.I32(num.f64_eq(a,b)))}
+F64Ne=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.I32(num.f64_ne(a,b)))}
+F64Lt=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.I32(num.f64_lt(a,b)))}
+F64Gt=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.I32(num.f64_gt(a,b)))}
+F64Le=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.I32(num.f64_le(a,b)))}
+F64Ge=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.I32(num.f64_ge(a,b)))}
+// i32 arithmetic & bitwise
+I32Clz=>stack.push(types.Val.I32(num.i32_clz(pop_i32(mut stack)?)))
+I32Ctz=>stack.push(types.Val.I32(num.i32_ctz(pop_i32(mut stack)?)))
+I32Popcnt=>stack.push(types.Val.I32(num.i32_popcnt(pop_i32(mut stack)?)))
+I32Add=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.mask32(a.wrap_add(b))))}
+I32Sub=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.mask32(a.wrap_sub(b))))}
+I32Mul=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.mask32(a.wrap_mul(b))))}
+I32DivS=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.i32_div_s(a,b)?))}
+I32DivU=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.i32_div_u(a,b)?))}
+I32RemS=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.i32_rem_s(a,b)?))}
+I32RemU=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.i32_rem_u(a,b)?))}
+I32And=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(a&b))}
+I32Or=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(a|b))}
+I32Xor=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(a^b))}
+I32Shl=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.shl32(a,b)))}
+I32ShrS=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.shr32_s(a,b)))}
+I32ShrU=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.shr32_u(a,b)))}
+I32Rotl=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.rotl32(a,b)))}
+I32Rotr=>{let b=pop_i32(mut stack)?
+let a=pop_i32(mut stack)?
+stack.push(types.Val.I32(num.rotr32(a,b)))}
+// i64 arithmetic & bitwise
+I64Clz=>stack.push(types.Val.I64(pop_i64(mut stack)?.leading_zeros()))
+I64Ctz=>stack.push(types.Val.I64(pop_i64(mut stack)?.trailing_zeros()))
+I64Popcnt=>stack.push(types.Val.I64(pop_i64(mut stack)?.popcount()))
+I64Add=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(a.wrap_add(b)))}
+I64Sub=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(a.wrap_sub(b)))}
+I64Mul=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(a.wrap_mul(b)))}
+I64DivS=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(num.i64_div_s(a,b)?))}
+I64DivU=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(num.i64_div_u(a,b)?))}
+I64RemS=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(num.i64_rem_s(a,b)?))}
+I64RemU=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(num.i64_rem_u(a,b)?))}
+I64And=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(a&b))}
+I64Or=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(a|b))}
+I64Xor=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(a^b))}
+I64Shl=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(num.shl64(a,b)))}
+I64ShrS=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(num.shr64_s(a,b)))}
+I64ShrU=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(num.shr64_u(a,b)))}
+I64Rotl=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(num.rotl64(a,b)))}
+I64Rotr=>{let b=pop_i64(mut stack)?
+let a=pop_i64(mut stack)?
+stack.push(types.Val.I64(num.rotr64(a,b)))}
+// f32 arithmetic
+F32Abs=>stack.push(types.Val.F32(num.f32_abs(pop_f32(mut stack)?)))
+F32Neg=>stack.push(types.Val.F32(num.f32_neg(pop_f32(mut stack)?)))
+F32Ceil=>stack.push(types.Val.F32(num.f32_ceil(pop_f32(mut stack)?)))
+F32Floor=>stack.push(types.Val.F32(num.f32_floor(pop_f32(mut stack)?)))
+F32Trunc=>stack.push(types.Val.F32(num.f32_trunc(pop_f32(mut stack)?)))
+F32Nearest=>stack.push(types.Val.F32(num.f32_nearest(pop_f32(mut stack)?)))
+F32Sqrt=>stack.push(types.Val.F32(num.f32_sqrt(pop_f32(mut stack)?)))
+F32Add=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.F32(num.f32_add(a,b)))}
+F32Sub=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.F32(num.f32_sub(a,b)))}
+F32Mul=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.F32(num.f32_mul(a,b)))}
+F32Div=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.F32(num.f32_div(a,b)))}
+F32Min=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.F32(num.f32_min(a,b)))}
+F32Max=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.F32(num.f32_max(a,b)))}
+F32Copysign=>{let b=pop_f32(mut stack)?
+let a=pop_f32(mut stack)?
+stack.push(types.Val.F32(num.f32_copysign(a,b)))}
+// f64 arithmetic
+F64Abs=>stack.push(types.Val.F64(num.f64_abs(pop_f64(mut stack)?)))
+F64Neg=>stack.push(types.Val.F64(num.f64_neg(pop_f64(mut stack)?)))
+F64Ceil=>stack.push(types.Val.F64(num.f64_ceil(pop_f64(mut stack)?)))
+F64Floor=>stack.push(types.Val.F64(num.f64_floor(pop_f64(mut stack)?)))
+F64Trunc=>stack.push(types.Val.F64(num.f64_trunc(pop_f64(mut stack)?)))
+F64Nearest=>stack.push(types.Val.F64(num.f64_nearest(pop_f64(mut stack)?)))
+F64Sqrt=>stack.push(types.Val.F64(num.f64_sqrt(pop_f64(mut stack)?)))
+F64Add=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.F64(num.f64_add(a,b)))}
+F64Sub=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.F64(num.f64_sub(a,b)))}
+F64Mul=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.F64(num.f64_mul(a,b)))}
+F64Div=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.F64(num.f64_div(a,b)))}
+F64Min=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.F64(num.f64_min(a,b)))}
+F64Max=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.F64(num.f64_max(a,b)))}
+F64Copysign=>{let b=pop_f64(mut stack)?
+let a=pop_f64(mut stack)?
+stack.push(types.Val.F64(num.f64_copysign(a,b)))}
+// Conversions & sign-extensions
+I32WrapI64=>stack.push(types.Val.I32(num.mask32(pop_i64(mut stack)?)))
+I32TruncF32S=>stack.push(types.Val.I32(num.i32_trunc_f32_s(pop_f32(mut stack)?)?))
+I32TruncF32U=>stack.push(types.Val.I32(num.i32_trunc_f32_u(pop_f32(mut stack)?)?))
+I32TruncF64S=>stack.push(types.Val.I32(num.i32_trunc_f64_s(pop_f64(mut stack)?)?))
+I32TruncF64U=>stack.push(types.Val.I32(num.i32_trunc_f64_u(pop_f64(mut stack)?)?))
+I64ExtendI32S=>stack.push(types.Val.I64(num.sext32(pop_i32(mut stack)?)))
+I64ExtendI32U=>stack.push(types.Val.I64(pop_i32(mut stack)?))
+I64TruncF32S=>stack.push(types.Val.I64(num.i64_trunc_f32_s(pop_f32(mut stack)?)?))
+I64TruncF32U=>stack.push(types.Val.I64(num.i64_trunc_f32_u(pop_f32(mut stack)?)?))
+I64TruncF64S=>stack.push(types.Val.I64(num.i64_trunc_f64_s(pop_f64(mut stack)?)?))
+I64TruncF64U=>stack.push(types.Val.I64(num.i64_trunc_f64_u(pop_f64(mut stack)?)?))
+F32ConvertI32S=>stack.push(types.Val.F32(num.f32_convert_i32_s(pop_i32(mut stack)?)))
+F32ConvertI32U=>stack.push(types.Val.F32(num.f32_convert_i32_u(pop_i32(mut stack)?)))
+F32ConvertI64S=>stack.push(types.Val.F32(num.f32_convert_i64_s(pop_i64(mut stack)?)))
+F32ConvertI64U=>stack.push(types.Val.F32(num.f32_convert_i64_u(pop_i64(mut stack)?)))
+F32DemoteF64=>stack.push(types.Val.F32(num.f32_demote_f64(pop_f64(mut stack)?)))
+F64ConvertI32S=>stack.push(types.Val.F64(num.f64_convert_i32_s(pop_i32(mut stack)?)))
+F64ConvertI32U=>stack.push(types.Val.F64(num.f64_convert_i32_u(pop_i32(mut stack)?)))
+F64ConvertI64S=>stack.push(types.Val.F64(num.f64_convert_i64_s(pop_i64(mut stack)?)))
+F64ConvertI64U=>stack.push(types.Val.F64(num.f64_convert_i64_u(pop_i64(mut stack)?)))
+F64PromoteF32=>stack.push(types.Val.F64(num.f64_promote_f32(pop_f32(mut stack)?)))
+I32ReinterpretF32=>stack.push(types.Val.I32(pop_f32(mut stack)?))
+I64ReinterpretF64=>stack.push(types.Val.I64(pop_f64(mut stack)?))
+F32ReinterpretI32=>stack.push(types.Val.F32(pop_i32(mut stack)?))
+F64ReinterpretI64=>stack.push(types.Val.F64(pop_i64(mut stack)?))
+I32Extend8S=>stack.push(types.Val.I32(num.i32_extend8_s(pop_i32(mut stack)?)))
+I32Extend16S=>stack.push(types.Val.I32(num.i32_extend16_s(pop_i32(mut stack)?)))
+I64Extend8S=>stack.push(types.Val.I64(num.i64_extend8_s(pop_i64(mut stack)?)))
+I64Extend16S=>stack.push(types.Val.I64(num.i64_extend16_s(pop_i64(mut stack)?)))
+I64Extend32S=>stack.push(types.Val.I64(num.i64_extend32_s(pop_i64(mut stack)?)))
+I32TruncSatF32S=>stack.push(types.Val.I32(num.i32_trunc_sat_f32_s(pop_f32(mut stack)?)))
+I32TruncSatF32U=>stack.push(types.Val.I32(num.i32_trunc_sat_f32_u(pop_f32(mut stack)?)))
+I32TruncSatF64S=>stack.push(types.Val.I32(num.i32_trunc_sat_f64_s(pop_f64(mut stack)?)))
+I32TruncSatF64U=>stack.push(types.Val.I32(num.i32_trunc_sat_f64_u(pop_f64(mut stack)?)))
+I64TruncSatF32S=>stack.push(types.Val.I64(num.i64_trunc_sat_f32_s(pop_f32(mut stack)?)))
+I64TruncSatF32U=>stack.push(types.Val.I64(num.i64_trunc_sat_f32_u(pop_f32(mut stack)?)))
+I64TruncSatF64S=>stack.push(types.Val.I64(num.i64_trunc_sat_f64_s(pop_f64(mut stack)?)))
+I64TruncSatF64U=>stack.push(types.Val.I64(num.i64_trunc_sat_f64_u(pop_f64(mut stack)?)))
+}
+if stack.len()>inst.limits.max_stack_depth{
+return err(types.Trap.CallStackExhausted)
+}
+}
+ok(stack)
+}

@@ -1,0 +1,391 @@
+// epoll (level-triggered, edge-triggered EPOLLET, EPOLLONESHOT; no EPOLLEXCLUSIVE),
+// eventfd (normal & EFD_SEMAPHORE), and timerfd (one-shot & periodic on virtual clock),
+// all built on top of fdtable.FileObj.poll().
+use std.bytebuf
+use pkg.errno
+use pkg.fdtable
+// eventfd flags.
+pub const EFD_SEMAPHORE:Int=1
+pub const EFD_NONBLOCK:Int=errno.O_NONBLOCK
+pub const EFD_CLOEXEC:Int=errno.O_CLOEXEC
+pub const EVENTFD_MAX:Int=0x7FFFFFFFFFFFFFFE
+// timerfd flags.
+pub const TFD_NONBLOCK:Int=errno.O_NONBLOCK
+pub const TFD_CLOEXEC:Int=errno.O_CLOEXEC
+pub const TFD_TIMER_ABSTIME:Int=1
+// epoll constants (Linux x86-64).
+pub const EPOLL_CLOEXEC:Int=errno.O_CLOEXEC
+pub const EPOLL_CTL_ADD:Int=1
+pub const EPOLL_CTL_DEL:Int=2
+pub const EPOLL_CTL_MOD:Int=3
+pub const EPOLLIN:Int=errno.POLLIN
+pub const EPOLLPRI:Int=errno.POLLPRI
+pub const EPOLLOUT:Int=errno.POLLOUT
+pub const EPOLLERR:Int=errno.POLLERR
+pub const EPOLLHUP:Int=errno.POLLHUP
+pub const EPOLLRDHUP:Int=errno.POLLRDHUP
+pub const EPOLLEXCLUSIVE:Int=1<<28
+pub const EPOLLONESHOT:Int=1<<30
+pub const EPOLLET:Int=1<<31
+/// Linux eventfd implementing FileObj.
+pub struct EventFd{
+pub counter:Int
+pub semaphore:Bool
+}
+impl EventFd{
+pub fn new(initval:Int,flags:Int)->Res[EventFd,Int]{
+if initval<0 or initval>EVENTFD_MAX{
+return err(errno.EINVAL)
+}
+let allowed=EFD_SEMAPHORE|EFD_NONBLOCK|EFD_CLOEXEC
+if(flags&(~allowed))!=0{
+return err(errno.EINVAL)
+}
+ok(EventFd{counter:initval,semaphore:(flags&EFD_SEMAPHORE)!=0})
+}
+pub fn signal(mut self,add:Int)->Res[Int,Int]{
+if add<0 or add==-1{
+return err(errno.EINVAL)
+}
+if add>EVENTFD_MAX-self.counter{
+return err(errno.EAGAIN)
+}
+self.counter+=add
+ok(self.counter)
+}
+}
+impl fdtable.FileObj for EventFd{
+fn kind(self)->fdtable.FileKind{
+fdtable.FileKind.EventFd
+}
+fn read(mut self,max_len:Int,_offset:Int,_nonblock:Bool)->fdtable.ReadRes{
+if max_len<8{
+return fdtable.ReadRes.Err(errno.EINVAL)
+}
+if self.counter==0{
+return fdtable.ReadRes.WouldBlock
+}
+let val=if self.semaphore{
+self.counter-=1
+1
+}else{
+let v=self.counter
+self.counter=0
+v
+}
+var bb=bytebuf.new()
+bb.put_i64_le(val)
+fdtable.ReadRes.Data(bb.finish())
+}
+fn write(mut self,data:Bytes,_offset:Int,_nonblock:Bool)->fdtable.WriteRes{
+if data.len()<8{
+return fdtable.WriteRes.Err(errno.EINVAL)
+}
+let val=match data.i64_le(0){
+some(v)=>v
+none=>return fdtable.WriteRes.Err(errno.EINVAL)
+}
+if val<0{
+return fdtable.WriteRes.Err(errno.EINVAL)
+}
+if val>EVENTFD_MAX-self.counter{
+return fdtable.WriteRes.WouldBlock
+}
+self.counter+=val
+fdtable.WriteRes.Written(8)
+}
+fn poll(self)->Int{
+var m=0
+if self.counter>0{
+m=m|errno.POLLIN
+}
+if self.counter<EVENTFD_MAX{
+m=m|errno.POLLOUT
+}
+m
+}
+}
+/// Linux timerfd implementing FileObj, driven by a virtual monotonic clock (nanoseconds).
+pub struct TimerFd{
+pub armed:Bool
+pub next_expiry_ns:Int
+pub interval_ns:Int
+pub expirations:Int
+}
+impl TimerFd{
+pub fn new(flags:Int)->Res[TimerFd,Int]{
+let allowed=TFD_NONBLOCK|TFD_CLOEXEC
+if(flags&(~allowed))!=0{
+return err(errno.EINVAL)
+}
+ok(TimerFd{armed:false,next_expiry_ns:0,interval_ns:0,expirations:0})
+}
+/// timerfd_settime(2): arm (initial_ns > 0) or disarm (initial_ns == 0) the timer.
+pub fn settime(mut self,initial_ns:Int,interval_ns:Int,flags:Int,now_ns:Int)->Res[Bool,Int]{
+if initial_ns<0 or interval_ns<0{
+return err(errno.EINVAL)
+}
+if(flags&(~TFD_TIMER_ABSTIME))!=0{
+return err(errno.EINVAL)
+}
+self.expirations=0
+if initial_ns==0{
+self.armed=false
+self.next_expiry_ns=0
+self.interval_ns=0
+return ok(false)
+}
+self.armed=true
+self.interval_ns=interval_ns
+if(flags&TFD_TIMER_ABSTIME)!=0{
+self.next_expiry_ns=initial_ns
+}else{
+self.next_expiry_ns=now_ns+initial_ns
+}
+// If an absolute time is already in the past, fire immediately on advance.
+if self.next_expiry_ns<=now_ns{
+self.advance(now_ns)
+}
+ok(true)
+}
+/// Advance virtual clock to `now_ns` and accumulate any expirations.
+pub fn advance(mut self,now_ns:Int){
+if not self.armed or now_ns<self.next_expiry_ns{
+return
+}
+if self.interval_ns>0{
+let fires=1+(now_ns-self.next_expiry_ns)/self.interval_ns
+self.expirations+=fires
+self.next_expiry_ns+=fires*self.interval_ns
+}else{
+self.expirations+=1
+self.armed=false
+}
+}
+}
+impl fdtable.FileObj for TimerFd{
+fn kind(self)->fdtable.FileKind{
+fdtable.FileKind.TimerFd
+}
+fn read(mut self,max_len:Int,_offset:Int,_nonblock:Bool)->fdtable.ReadRes{
+if max_len<8{
+return fdtable.ReadRes.Err(errno.EINVAL)
+}
+if self.expirations==0{
+return fdtable.ReadRes.WouldBlock
+}
+let count=self.expirations
+self.expirations=0
+var bb=bytebuf.new()
+bb.put_i64_le(count)
+fdtable.ReadRes.Data(bb.finish())
+}
+fn write(mut self,_data:Bytes,_offset:Int,_nonblock:Bool)->fdtable.WriteRes{
+fdtable.WriteRes.Err(errno.EINVAL)
+}
+fn poll(self)->Int{
+if self.expirations>0{
+errno.POLLIN
+}else{
+0
+}
+}
+}
+/// One registered interest entry inside an Epoll instance.
+@derive(Eq,Show)
+pub struct EpollEntry{
+pub fd:Int
+pub events:Int
+pub data:Int
+pub armed:Bool
+pub last_mask:Int
+}
+@derive(Eq,Show)
+pub struct EpollEvent{
+pub fd:Int
+pub events:Int
+pub data:Int
+}
+@derive(Eq,Show)
+pub enum EpollWaitOutcome{
+Events(List[EpollEvent])
+Blocked(Opt[Int])
+Err(Int)
+}
+/// Linux epoll instance supporting level-triggered, EPOLLET, and EPOLLONESHOT
+/// (without EPOLLEXCLUSIVE), built over FileObj.poll().
+pub struct Epoll{
+pub entries:Map[Int,EpollEntry]
+pub ready_hint:Bool
+}
+impl Epoll{
+pub fn create1(flags:Int)->Res[Epoll,Int]{
+if(flags&(~EPOLL_CLOEXEC))!=0{
+return err(errno.EINVAL)
+}
+ok(Epoll{entries:Map.new(),ready_hint:false})
+}
+/// epoll_ctl(2): ADD, MOD, or DEL a target fd. Rejects EPOLLEXCLUSIVE with EINVAL.
+pub fn ctl(mut self,op:Int,target_fd:Int,events:Int,data:Int)->Res[Int,Int]{
+if target_fd<0{
+return err(errno.EBADF)
+}
+if(events&EPOLLEXCLUSIVE)!=0{
+return err(errno.EINVAL)
+}
+if op==EPOLL_CTL_ADD{
+if self.entries.contains(target_fd){
+return err(errno.EEXIST)
+}
+self.entries.insert(target_fd,EpollEntry{
+fd:target_fd,
+events:events,
+data:data,
+armed:true,
+last_mask:0
+})
+return ok(0)
+}
+if op==EPOLL_CTL_MOD{
+if not self.entries.contains(target_fd){
+return err(errno.ENOENT)
+}
+// MOD re-arms EPOLLONESHOT and resets edge state so currently-ready fds fire.
+self.entries.insert(target_fd,EpollEntry{
+fd:target_fd,
+events:events,
+data:data,
+armed:true,
+last_mask:0
+})
+return ok(0)
+}
+if op==EPOLL_CTL_DEL{
+match self.entries.remove(target_fd){
+some(_)=>return ok(0)
+none=>return err(errno.ENOENT)
+}
+}
+err(errno.EINVAL)
+}
+/// epoll_wait(2): polls every registered fd via `fdt.poll(pool, fd)` (FileObj.poll()).
+pub fn wait(
+mut self,
+fdt:fdtable.FdTable,
+pool:fdtable.OfdPool,
+max_events:Int,
+timeout_ms:Int,
+now_ms:Int
+)->EpollWaitOutcome{
+if max_events<=0{
+return EpollWaitOutcome.Err(errno.EINVAL)
+}
+var out:List[EpollEvent]=[]
+let fds=self.entries.keys()
+for fd in fds{
+let entry=match self.entries.get(fd){
+some(e)=>e
+none=>continue
+}
+let raw=fdt.poll(pool,fd)
+if(raw&errno.POLLNVAL)!=0{
+// Target fd was closed; remove stale watch entry.
+let _=self.entries.remove(fd)
+continue
+}
+// Linux epoll always reports EPOLLERR and EPOLLHUP even if not requested.
+let interest=(entry.events&(EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP))|EPOLLERR|EPOLLHUP
+let active=raw&interest
+let is_et=(entry.events&EPOLLET)!=0
+let is_oneshot=(entry.events&EPOLLONESHOT)!=0
+var updated=entry
+if not entry.armed{
+updated.last_mask=active
+self.entries.insert(fd,updated)
+continue
+}
+let triggered=if is_et{
+// Edge-triggered: fire only on 0 -> 1 transitions of any active bit.
+(active&(~entry.last_mask))!=0
+}else{
+active!=0
+}
+if triggered and out.len()<max_events{
+out.push(EpollEvent{fd:fd,events:active,data:entry.data})
+updated.last_mask=active
+if is_oneshot{
+updated.armed=false
+}
+self.entries.insert(fd,updated)
+}else{
+// Always track downward transitions so ET can re-trigger when bits rise again.
+if is_et{
+if not triggered{
+updated.last_mask=active
+}
+}else{
+updated.last_mask=active
+}
+self.entries.insert(fd,updated)
+}
+}
+self.ready_hint=not out.is_empty()
+if not out.is_empty(){
+return EpollWaitOutcome.Events(out)
+}
+if timeout_ms==0{
+return EpollWaitOutcome.Events([])
+}
+if timeout_ms>0{
+return EpollWaitOutcome.Blocked(some(now_ms+timeout_ms))
+}
+EpollWaitOutcome.Blocked(none)
+}
+/// Refresh ready_hint by polling all entries without consuming edge/oneshot state
+/// (for nested epoll_wait / poll() on an epoll fd).
+pub fn refresh_ready_hint(mut self,fdt:fdtable.FdTable,pool:fdtable.OfdPool)->Bool{
+var any_ready=false
+for fd in self.entries.keys(){
+match self.entries.get(fd){
+some(entry)=>{
+if entry.armed{
+let raw=fdt.poll(pool,fd)
+if(raw&errno.POLLNVAL)==0{
+let interest=(entry.events&(EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP))|EPOLLERR|EPOLLHUP
+let active=raw&interest
+let is_et=(entry.events&EPOLLET)!=0
+if is_et{
+if(active&(~entry.last_mask))!=0{
+any_ready=true
+}
+}else if active!=0{
+any_ready=true
+}
+}
+}
+}
+none=>{}
+}
+}
+self.ready_hint=any_ready
+any_ready
+}
+}
+impl fdtable.FileObj for Epoll{
+fn kind(self)->fdtable.FileKind{
+fdtable.FileKind.Epoll
+}
+fn read(mut self,_max_len:Int,_offset:Int,_nonblock:Bool)->fdtable.ReadRes{
+fdtable.ReadRes.Err(errno.EINVAL)
+}
+fn write(mut self,_data:Bytes,_offset:Int,_nonblock:Bool)->fdtable.WriteRes{
+fdtable.WriteRes.Err(errno.EINVAL)
+}
+fn poll(self)->Int{
+if self.ready_hint{
+errno.POLLIN
+}else{
+0
+}
+}
+}

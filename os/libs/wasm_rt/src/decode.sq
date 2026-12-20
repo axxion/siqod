@@ -1,0 +1,877 @@
+// Binary decoder for WebAssembly 1.0 + sign-extension + multi-value + bulk-memory + reference-types.
+// Rejects malformed binaries and limit violations with `Err(WasmErr)` without panicking.
+use pkg.types
+use pkg.leb
+fn section_order(id:Int)->Opt[Int]!nopanic{
+match id{
+1=>some(1)
+2=>some(2)
+3=>some(3)
+4=>some(4)
+5=>some(5)
+6=>some(6)
+7=>some(7)
+8=>some(8)
+9=>some(9)
+12=>some(10)
+10=>some(11)
+11=>some(12)
+_=>none
+}
+}
+fn decode_valtype(b:Int)->Res[types.ValType,types.WasmErr]{
+match b{
+0x7F=>ok(types.ValType.I32)
+0x7E=>ok(types.ValType.I64)
+0x7D=>ok(types.ValType.F32)
+0x7C=>ok(types.ValType.F64)
+0x70=>ok(types.ValType.FuncRef)
+0x6F=>ok(types.ValType.ExternRef)
+_=>err(types.WasmErr.Decode("invalid value type"))
+}
+}
+fn decode_reftype(b:Int)->Res[types.ValType,types.WasmErr]{
+match b{
+0x70=>ok(types.ValType.FuncRef)
+0x6F=>ok(types.ValType.ExternRef)
+_=>err(types.WasmErr.Decode("invalid reference type"))
+}
+}
+fn decode_limits(mut r:leb.Reader,max_bound:Int)->Res[types.MemLimits,types.WasmErr]{
+let flag=r.read_u8()?
+if flag==0{
+let min=r.read_u32()?
+if min>max_bound{
+return err(types.WasmErr.Validate("limits minimum exceeds maximum bound"))
+}
+ok(types.MemLimits{min:min,max:none})
+}else if flag==1{
+let min=r.read_u32()?
+let max=r.read_u32()?
+if min>max{
+return err(types.WasmErr.Validate("limits minimum greater than maximum"))
+}
+if min>max_bound or max>max_bound{
+return err(types.WasmErr.Validate("limits exceed maximum bound"))
+}
+ok(types.MemLimits{min:min,max:some(max)})
+}else{
+err(types.WasmErr.Decode("invalid limits flag"))
+}
+}
+fn decode_table_type(mut r:leb.Reader)->Res[types.TableType,types.WasmErr]{
+let et=decode_reftype(r.read_u8()?)?
+let lim=decode_limits(mut r,4294967295)?
+ok(types.TableType{elem_type:et,limits:lim})
+}
+fn decode_global_type(mut r:leb.Reader)->Res[types.GlobalType,types.WasmErr]{
+let vt=decode_valtype(r.read_u8()?)?
+let m=r.read_u8()?
+if m!=0 and m!=1{
+return err(types.WasmErr.Decode("invalid global mutability"))
+}
+ok(types.GlobalType{val_type:vt,mutable:m==1})
+}
+fn decode_blocktype(mut r:leb.Reader)->Res[types.BlockType,types.WasmErr]{
+let first=match r.peek_u8(){
+some(b)=>b
+none=>return err(types.WasmErr.Decode("unexpected EOF in blocktype"))
+}
+if first==0x40{
+let _=r.read_u8()?
+return ok(types.BlockType.Empty)
+}
+if first==0x7F or first==0x7E or first==0x7D or first==0x7C or first==0x70 or first==0x6F{
+let b=r.read_u8()?
+let vt=decode_valtype(b)?
+return ok(types.BlockType.Val(vt))
+}
+let idx=r.read_s33()?
+if idx<0{
+return err(types.WasmErr.Decode("invalid negative blocktype"))
+}
+ok(types.BlockType.TypeIdx(idx))
+}
+fn decode_memarg(mut r:leb.Reader)->Res[(Int,Int),types.WasmErr]{
+let align=r.read_u32()?
+let offset=r.read_u32()?
+ok((align,offset))
+}
+// Structured block tracker for patching jump targets during expression decode.
+struct OpenBlock{
+kind:Int // 0 = Block, 1 = Loop, 2 = If
+bt:types.BlockType
+open_pc:Int
+else_pc:Int
+}
+fn decode_expr(mut r:leb.Reader,lim:types.Limits)->Res[List[types.Instr],types.WasmErr]{
+var code:List[types.Instr]=[]
+var blocks:List[OpenBlock]=[]
+loop{
+if code.len()>=lim.max_code_instrs{
+return err(types.WasmErr.LimitExceeded("function instruction limit exceeded"))
+}
+let op=r.read_u8()?
+match op{
+0x00=>code.push(types.Instr.Unreachable)
+0x01=>code.push(types.Instr.Nop)
+0x02=>{
+let bt=decode_blocktype(mut r)?
+if blocks.len()>=lim.max_stack_depth{
+return err(types.WasmErr.LimitExceeded("block nesting depth exceeded"))
+}
+let pc=code.len()
+blocks.push(OpenBlock{kind:0,bt:bt,open_pc:pc,else_pc:-1})
+code.push(types.Instr.Block(bt,-1))
+}
+0x03=>{
+let bt=decode_blocktype(mut r)?
+if blocks.len()>=lim.max_stack_depth{
+return err(types.WasmErr.LimitExceeded("block nesting depth exceeded"))
+}
+let pc=code.len()
+blocks.push(OpenBlock{kind:1,bt:bt,open_pc:pc,else_pc:-1})
+code.push(types.Instr.Loop(bt,-1))
+}
+0x04=>{
+let bt=decode_blocktype(mut r)?
+if blocks.len()>=lim.max_stack_depth{
+return err(types.WasmErr.LimitExceeded("block nesting depth exceeded"))
+}
+let pc=code.len()
+blocks.push(OpenBlock{kind:2,bt:bt,open_pc:pc,else_pc:-1})
+code.push(types.Instr.If(bt,-1,-1))
+}
+0x05=>{
+if blocks.is_empty(){
+return err(types.WasmErr.Decode("unexpected else outside if"))
+}
+let top_idx=blocks.len().wrap_sub(1)
+let top=blocks.at(top_idx,OpenBlock{kind:0,bt:types.BlockType.Empty,open_pc:0,else_pc:-1})
+if top.kind!=2 or top.else_pc>=0{
+return err(types.WasmErr.Decode("unexpected else"))
+}
+let pc=code.len()
+blocks.set(top_idx,OpenBlock{kind:top.kind,bt:top.bt,open_pc:top.open_pc,else_pc:pc})
+code.push(types.Instr.Else(-1))
+}
+0x0B=>{
+let end_pc=code.len()
+code.push(types.Instr.End)
+if blocks.is_empty(){
+return ok(code)
+}
+match blocks.pop(){
+some(b)=>{
+if b.kind==0{
+code.set(b.open_pc,types.Instr.Block(b.bt,end_pc))
+}else if b.kind==1{
+code.set(b.open_pc,types.Instr.Loop(b.bt,end_pc))
+}else{
+code.set(b.open_pc,types.Instr.If(b.bt,b.else_pc,end_pc))
+if b.else_pc>=0{
+code.set(b.else_pc,types.Instr.Else(end_pc))
+}
+}
+}
+none=>return ok(code)
+}
+}
+0x0C=>{
+let l=r.read_u32()?
+code.push(types.Instr.Br(l))
+}
+0x0D=>{
+let l=r.read_u32()?
+code.push(types.Instr.BrIf(l))
+}
+0x0E=>{
+let n=r.read_u32()?
+if n>lim.max_code_instrs{
+return err(types.WasmErr.LimitExceeded("br_table target count exceeded"))
+}
+var targets:List[Int]=[]
+for _i in 0..n{
+targets.push(r.read_u32()?)
+}
+let def=r.read_u32()?
+code.push(types.Instr.BrTable(targets,def))
+}
+0x0F=>code.push(types.Instr.Return)
+0x10=>{
+let idx=r.read_u32()?
+code.push(types.Instr.Call(idx))
+}
+0x11=>{
+let type_idx=r.read_u32()?
+let table_idx=r.read_u32()?
+code.push(types.Instr.CallIndirect(type_idx,table_idx))
+}
+0x1A=>code.push(types.Instr.Drop)
+0x1B=>code.push(types.Instr.Select)
+0x1C=>{
+let n=r.read_u32()?
+if n>lim.max_stack_depth{
+return err(types.WasmErr.LimitExceeded("select type vector too large"))
+}
+var ts:List[types.ValType]=[]
+for _i in 0..n{
+ts.push(decode_valtype(r.read_u8()?)?)
+}
+code.push(types.Instr.SelectTyped(ts))
+}
+0x20=>code.push(types.Instr.LocalGet(r.read_u32()?))
+0x21=>code.push(types.Instr.LocalSet(r.read_u32()?))
+0x22=>code.push(types.Instr.LocalTee(r.read_u32()?))
+0x23=>code.push(types.Instr.GlobalGet(r.read_u32()?))
+0x24=>code.push(types.Instr.GlobalSet(r.read_u32()?))
+0x25=>code.push(types.Instr.TableGet(r.read_u32()?))
+0x26=>code.push(types.Instr.TableSet(r.read_u32()?))
+0x28=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I32Load(a,o))
+}
+0x29=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I64Load(a,o))
+}
+0x2A=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.F32Load(a,o))
+}
+0x2B=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.F64Load(a,o))
+}
+0x2C=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I32Load8S(a,o))
+}
+0x2D=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I32Load8U(a,o))
+}
+0x2E=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I32Load16S(a,o))
+}
+0x2F=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I32Load16U(a,o))
+}
+0x30=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I64Load8S(a,o))
+}
+0x31=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I64Load8U(a,o))
+}
+0x32=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I64Load16S(a,o))
+}
+0x33=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I64Load16U(a,o))
+}
+0x34=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I64Load32S(a,o))
+}
+0x35=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I64Load32U(a,o))
+}
+0x36=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I32Store(a,o))
+}
+0x37=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I64Store(a,o))
+}
+0x38=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.F32Store(a,o))
+}
+0x39=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.F64Store(a,o))
+}
+0x3A=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I32Store8(a,o))
+}
+0x3B=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I32Store16(a,o))
+}
+0x3C=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I64Store8(a,o))
+}
+0x3D=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I64Store16(a,o))
+}
+0x3E=>{
+let(a,o)=decode_memarg(mut r)?
+code.push(types.Instr.I64Store32(a,o))
+}
+0x3F=>{
+let m=r.read_u8()?
+if m!=0{
+return err(types.WasmErr.Decode("zero byte expected after memory.size"))
+}
+code.push(types.Instr.MemorySize(0))
+}
+0x40=>{
+let m=r.read_u8()?
+if m!=0{
+return err(types.WasmErr.Decode("zero byte expected after memory.grow"))
+}
+code.push(types.Instr.MemoryGrow(0))
+}
+0x41=>code.push(types.Instr.I32Const(r.read_i32()?&4294967295))
+0x42=>code.push(types.Instr.I64Const(r.read_i64()?))
+0x43=>code.push(types.Instr.F32Const(r.read_u32_le()?))
+0x44=>code.push(types.Instr.F64Const(r.read_u64_le()?))
+0x45=>code.push(types.Instr.I32Eqz)
+0x46=>code.push(types.Instr.I32Eq)
+0x47=>code.push(types.Instr.I32Ne)
+0x48=>code.push(types.Instr.I32LtS)
+0x49=>code.push(types.Instr.I32LtU)
+0x4A=>code.push(types.Instr.I32GtS)
+0x4B=>code.push(types.Instr.I32GtU)
+0x4C=>code.push(types.Instr.I32LeS)
+0x4D=>code.push(types.Instr.I32LeU)
+0x4E=>code.push(types.Instr.I32GeS)
+0x4F=>code.push(types.Instr.I32GeU)
+0x50=>code.push(types.Instr.I64Eqz)
+0x51=>code.push(types.Instr.I64Eq)
+0x52=>code.push(types.Instr.I64Ne)
+0x53=>code.push(types.Instr.I64LtS)
+0x54=>code.push(types.Instr.I64LtU)
+0x55=>code.push(types.Instr.I64GtS)
+0x56=>code.push(types.Instr.I64GtU)
+0x57=>code.push(types.Instr.I64LeS)
+0x58=>code.push(types.Instr.I64LeU)
+0x59=>code.push(types.Instr.I64GeS)
+0x5A=>code.push(types.Instr.I64GeU)
+0x5B=>code.push(types.Instr.F32Eq)
+0x5C=>code.push(types.Instr.F32Ne)
+0x5D=>code.push(types.Instr.F32Lt)
+0x5E=>code.push(types.Instr.F32Gt)
+0x5F=>code.push(types.Instr.F32Le)
+0x60=>code.push(types.Instr.F32Ge)
+0x61=>code.push(types.Instr.F64Eq)
+0x62=>code.push(types.Instr.F64Ne)
+0x63=>code.push(types.Instr.F64Lt)
+0x64=>code.push(types.Instr.F64Gt)
+0x65=>code.push(types.Instr.F64Le)
+0x66=>code.push(types.Instr.F64Ge)
+0x67=>code.push(types.Instr.I32Clz)
+0x68=>code.push(types.Instr.I32Ctz)
+0x69=>code.push(types.Instr.I32Popcnt)
+0x6A=>code.push(types.Instr.I32Add)
+0x6B=>code.push(types.Instr.I32Sub)
+0x6C=>code.push(types.Instr.I32Mul)
+0x6D=>code.push(types.Instr.I32DivS)
+0x6E=>code.push(types.Instr.I32DivU)
+0x6F=>code.push(types.Instr.I32RemS)
+0x70=>code.push(types.Instr.I32RemU)
+0x71=>code.push(types.Instr.I32And)
+0x72=>code.push(types.Instr.I32Or)
+0x73=>code.push(types.Instr.I32Xor)
+0x74=>code.push(types.Instr.I32Shl)
+0x75=>code.push(types.Instr.I32ShrS)
+0x76=>code.push(types.Instr.I32ShrU)
+0x77=>code.push(types.Instr.I32Rotl)
+0x78=>code.push(types.Instr.I32Rotr)
+0x79=>code.push(types.Instr.I64Clz)
+0x7A=>code.push(types.Instr.I64Ctz)
+0x7B=>code.push(types.Instr.I64Popcnt)
+0x7C=>code.push(types.Instr.I64Add)
+0x7D=>code.push(types.Instr.I64Sub)
+0x7E=>code.push(types.Instr.I64Mul)
+0x7F=>code.push(types.Instr.I64DivS)
+0x80=>code.push(types.Instr.I64DivU)
+0x81=>code.push(types.Instr.I64RemS)
+0x82=>code.push(types.Instr.I64RemU)
+0x83=>code.push(types.Instr.I64And)
+0x84=>code.push(types.Instr.I64Or)
+0x85=>code.push(types.Instr.I64Xor)
+0x86=>code.push(types.Instr.I64Shl)
+0x87=>code.push(types.Instr.I64ShrS)
+0x88=>code.push(types.Instr.I64ShrU)
+0x89=>code.push(types.Instr.I64Rotl)
+0x8A=>code.push(types.Instr.I64Rotr)
+0x8B=>code.push(types.Instr.F32Abs)
+0x8C=>code.push(types.Instr.F32Neg)
+0x8D=>code.push(types.Instr.F32Ceil)
+0x8E=>code.push(types.Instr.F32Floor)
+0x8F=>code.push(types.Instr.F32Trunc)
+0x90=>code.push(types.Instr.F32Nearest)
+0x91=>code.push(types.Instr.F32Sqrt)
+0x92=>code.push(types.Instr.F32Add)
+0x93=>code.push(types.Instr.F32Sub)
+0x94=>code.push(types.Instr.F32Mul)
+0x95=>code.push(types.Instr.F32Div)
+0x96=>code.push(types.Instr.F32Min)
+0x97=>code.push(types.Instr.F32Max)
+0x98=>code.push(types.Instr.F32Copysign)
+0x99=>code.push(types.Instr.F64Abs)
+0x9A=>code.push(types.Instr.F64Neg)
+0x9B=>code.push(types.Instr.F64Ceil)
+0x9C=>code.push(types.Instr.F64Floor)
+0x9D=>code.push(types.Instr.F64Trunc)
+0x9E=>code.push(types.Instr.F64Nearest)
+0x9F=>code.push(types.Instr.F64Sqrt)
+0xA0=>code.push(types.Instr.F64Add)
+0xA1=>code.push(types.Instr.F64Sub)
+0xA2=>code.push(types.Instr.F64Mul)
+0xA3=>code.push(types.Instr.F64Div)
+0xA4=>code.push(types.Instr.F64Min)
+0xA5=>code.push(types.Instr.F64Max)
+0xA6=>code.push(types.Instr.F64Copysign)
+0xA7=>code.push(types.Instr.I32WrapI64)
+0xA8=>code.push(types.Instr.I32TruncF32S)
+0xA9=>code.push(types.Instr.I32TruncF32U)
+0xAA=>code.push(types.Instr.I32TruncF64S)
+0xAB=>code.push(types.Instr.I32TruncF64U)
+0xAC=>code.push(types.Instr.I64ExtendI32S)
+0xAD=>code.push(types.Instr.I64ExtendI32U)
+0xAE=>code.push(types.Instr.I64TruncF32S)
+0xAF=>code.push(types.Instr.I64TruncF32U)
+0xB0=>code.push(types.Instr.I64TruncF64S)
+0xB1=>code.push(types.Instr.I64TruncF64U)
+0xB2=>code.push(types.Instr.F32ConvertI32S)
+0xB3=>code.push(types.Instr.F32ConvertI32U)
+0xB4=>code.push(types.Instr.F32ConvertI64S)
+0xB5=>code.push(types.Instr.F32ConvertI64U)
+0xB6=>code.push(types.Instr.F32DemoteF64)
+0xB7=>code.push(types.Instr.F64ConvertI32S)
+0xB8=>code.push(types.Instr.F64ConvertI32U)
+0xB9=>code.push(types.Instr.F64ConvertI64S)
+0xBA=>code.push(types.Instr.F64ConvertI64U)
+0xBB=>code.push(types.Instr.F64PromoteF32)
+0xBC=>code.push(types.Instr.I32ReinterpretF32)
+0xBD=>code.push(types.Instr.I64ReinterpretF64)
+0xBE=>code.push(types.Instr.F32ReinterpretI32)
+0xBF=>code.push(types.Instr.F64ReinterpretI64)
+0xC0=>code.push(types.Instr.I32Extend8S)
+0xC1=>code.push(types.Instr.I32Extend16S)
+0xC2=>code.push(types.Instr.I64Extend8S)
+0xC3=>code.push(types.Instr.I64Extend16S)
+0xC4=>code.push(types.Instr.I64Extend32S)
+0xD0=>code.push(types.Instr.RefNull(decode_reftype(r.read_u8()?)?))
+0xD1=>code.push(types.Instr.RefIsNull)
+0xD2=>code.push(types.Instr.RefFunc(r.read_u32()?))
+0xFC=>{
+let sub=r.read_u32()?
+match sub{
+0=>code.push(types.Instr.I32TruncSatF32S)
+1=>code.push(types.Instr.I32TruncSatF32U)
+2=>code.push(types.Instr.I32TruncSatF64S)
+3=>code.push(types.Instr.I32TruncSatF64U)
+4=>code.push(types.Instr.I64TruncSatF32S)
+5=>code.push(types.Instr.I64TruncSatF32U)
+6=>code.push(types.Instr.I64TruncSatF64S)
+7=>code.push(types.Instr.I64TruncSatF64U)
+8=>{
+let data_idx=r.read_u32()?
+let mem_idx=r.read_u8()?
+if mem_idx!=0{
+return err(types.WasmErr.Decode("zero byte expected in memory.init"))
+}
+code.push(types.Instr.MemoryInit(data_idx,0))
+}
+9=>code.push(types.Instr.DataDrop(r.read_u32()?))
+10=>{
+let d=r.read_u8()?
+let s=r.read_u8()?
+if d!=0 or s!=0{
+return err(types.WasmErr.Decode("zero bytes expected in memory.copy"))
+}
+code.push(types.Instr.MemoryCopy(0,0))
+}
+11=>{
+let m=r.read_u8()?
+if m!=0{
+return err(types.WasmErr.Decode("zero byte expected in memory.fill"))
+}
+code.push(types.Instr.MemoryFill(0))
+}
+12=>{
+let elem_idx=r.read_u32()?
+let table_idx=r.read_u32()?
+code.push(types.Instr.TableInit(elem_idx,table_idx))
+}
+13=>code.push(types.Instr.ElemDrop(r.read_u32()?))
+14=>{
+let dst=r.read_u32()?
+let src=r.read_u32()?
+code.push(types.Instr.TableCopy(dst,src))
+}
+15=>code.push(types.Instr.TableGrow(r.read_u32()?))
+16=>code.push(types.Instr.TableSize(r.read_u32()?))
+17=>code.push(types.Instr.TableFill(r.read_u32()?))
+_=>return err(types.WasmErr.Decode("unsupported 0xFC sub-opcode"))
+}
+}
+_=>return err(types.WasmErr.Decode("illegal or unsupported opcode"))
+}
+}
+}
+fn decode_func_idx_inits(mut r:leb.Reader,lim:types.Limits)->Res[List[List[types.Instr]],types.WasmErr]{
+let n=r.read_u32()?
+if n>lim.max_table_elems{
+return err(types.WasmErr.LimitExceeded("element segment too large"))
+}
+var out:List[List[types.Instr]]=[]
+for _i in 0..n{
+let fidx=r.read_u32()?
+out.push([types.Instr.RefFunc(fidx),types.Instr.End])
+}
+ok(out)
+}
+fn decode_expr_inits(mut r:leb.Reader,lim:types.Limits)->Res[List[List[types.Instr]],types.WasmErr]{
+let n=r.read_u32()?
+if n>lim.max_table_elems{
+return err(types.WasmErr.LimitExceeded("element segment too large"))
+}
+var out:List[List[types.Instr]]=[]
+for _i in 0..n{
+out.push(decode_expr(mut r,lim)?)
+}
+ok(out)
+}
+pub fn decode_module(bytes:Bytes,lim:types.Limits)->Res[types.Module,types.WasmErr]{
+if bytes.len()>lim.max_module_bytes{
+return err(types.WasmErr.LimitExceeded("module size exceeds limit"))
+}
+var r=leb.reader_new(bytes)
+if r.remaining()<8{
+return err(types.WasmErr.Decode("module shorter than 8-byte header"))
+}
+let magic=r.read_u32_le()?
+if magic!=0x6D736100{
+return err(types.WasmErr.Decode("invalid wasm magic header"))
+}
+let version=r.read_u32_le()?
+if version!=1{
+return err(types.WasmErr.Decode("unsupported wasm binary version"))
+}
+var types_sec:List[types.FuncType]=[]
+var imports_sec:List[types.ImportDef]=[]
+var func_types_sec:List[Int]=[]
+var tables_sec:List[types.TableType]=[]
+var memories_sec:List[types.MemLimits]=[]
+var globals_sec:List[types.GlobalDef]=[]
+var exports_sec:List[types.ExportDef]=[]
+var start_sec:Opt[Int]=none
+var elems_sec:List[types.ElemSeg]=[]
+var data_count_sec:Opt[Int]=none
+var codes_sec:List[types.FuncBody]=[]
+var datas_sec:List[types.DataSeg]=[]
+var last_order=0
+while not r.is_eof(){
+let sec_id=r.read_u8()?
+let sec_size=r.read_u32()?
+if sec_size>r.remaining(){
+return err(types.WasmErr.Decode("section size exceeds remaining binary"))
+}
+let sec_start=r.pos
+let sec_end=sec_start.wrap_add(sec_size)
+var sr=leb.reader_slice(bytes,sec_start,sec_end)
+r.skip(sec_size)?
+if sec_id==0{
+// Custom section: validate UTF-8 name, then ignore payload.
+let _name=sr.read_name()?
+continue
+}
+let ord=match section_order(sec_id){
+some(o)=>o
+none=>return err(types.WasmErr.Decode("unknown section id"))
+}
+if ord<=last_order{
+return err(types.WasmErr.Decode("out-of-order or duplicate section"))
+}
+last_order=ord
+match sec_id{
+1=>{
+let n=sr.read_u32()?
+if n>lim.max_types{
+return err(types.WasmErr.LimitExceeded("type count exceeds limit"))
+}
+for _i in 0..n{
+let tag=sr.read_u8()?
+if tag!=0x60{
+return err(types.WasmErr.Decode("expected 0x60 functype tag"))
+}
+let np=sr.read_u32()?
+if np>lim.max_locals{
+return err(types.WasmErr.LimitExceeded("too many function parameters"))
+}
+var params:List[types.ValType]=[]
+for _j in 0..np{
+params.push(decode_valtype(sr.read_u8()?)?)
+}
+let nr=sr.read_u32()?
+if nr>lim.max_stack_depth{
+return err(types.WasmErr.LimitExceeded("too many function results"))
+}
+var results:List[types.ValType]=[]
+for _j in 0..nr{
+results.push(decode_valtype(sr.read_u8()?)?)
+}
+types_sec.push(types.FuncType{params:params,results:results})
+}
+}
+2=>{
+let n=sr.read_u32()?
+if n>lim.max_imports{
+return err(types.WasmErr.LimitExceeded("import count exceeds limit"))
+}
+for _i in 0..n{
+let mod_name=sr.read_name()?
+let field_name=sr.read_name()?
+let kind_b=sr.read_u8()?
+let kind=match kind_b{
+0=>types.ImportKind.Func(sr.read_u32()?)
+1=>types.ImportKind.Table(decode_table_type(mut sr)?)
+2=>types.ImportKind.Mem(decode_limits(mut sr,65536)?)
+3=>types.ImportKind.Global(decode_global_type(mut sr)?)
+_=>return err(types.WasmErr.Decode("invalid import descriptor"))
+}
+imports_sec.push(types.ImportDef{module:mod_name,name:field_name,kind:kind})
+}
+}
+3=>{
+let n=sr.read_u32()?
+if n>lim.max_funcs{
+return err(types.WasmErr.LimitExceeded("function count exceeds limit"))
+}
+for _i in 0..n{
+func_types_sec.push(sr.read_u32()?)
+}
+}
+4=>{
+let n=sr.read_u32()?
+if n>lim.max_tables{
+return err(types.WasmErr.LimitExceeded("table count exceeds limit"))
+}
+for _i in 0..n{
+tables_sec.push(decode_table_type(mut sr)?)
+}
+}
+5=>{
+let n=sr.read_u32()?
+if n>lim.max_memories{
+return err(types.WasmErr.LimitExceeded("memory count exceeds limit"))
+}
+for _i in 0..n{
+memories_sec.push(decode_limits(mut sr,65536)?)
+}
+}
+6=>{
+let n=sr.read_u32()?
+if n>lim.max_globals{
+return err(types.WasmErr.LimitExceeded("global count exceeds limit"))
+}
+for _i in 0..n{
+let gt=decode_global_type(mut sr)?
+let init=decode_expr(mut sr,lim)?
+globals_sec.push(types.GlobalDef{ty:gt,init:init})
+}
+}
+7=>{
+let n=sr.read_u32()?
+if n>lim.max_exports{
+return err(types.WasmErr.LimitExceeded("export count exceeds limit"))
+}
+for _i in 0..n{
+let name=sr.read_name()?
+let kb=sr.read_u8()?
+let kind=match kb{
+0=>types.ExportKind.Func
+1=>types.ExportKind.Table
+2=>types.ExportKind.Mem
+3=>types.ExportKind.Global
+_=>return err(types.WasmErr.Decode("invalid export kind"))
+}
+let idx=sr.read_u32()?
+exports_sec.push(types.ExportDef{name:name,kind:kind,idx:idx})
+}
+}
+8=>{
+start_sec=some(sr.read_u32()?)
+}
+9=>{
+let n=sr.read_u32()?
+if n>lim.max_elems{
+return err(types.WasmErr.LimitExceeded("element segment count exceeds limit"))
+}
+for _i in 0..n{
+let flags=sr.read_u32()?
+match flags{
+0=>{
+let offset=decode_expr(mut sr,lim)?
+let init=decode_func_idx_inits(mut sr,lim)?
+elems_sec.push(types.ElemSeg{elem_type:types.ValType.FuncRef,mode:types.ElemMode.Active{table_idx:0,offset:offset},init:init})
+}
+1=>{
+let ek=sr.read_u8()?
+if ek!=0{
+return err(types.WasmErr.Decode("expected elemkind 0x00"))
+}
+let init=decode_func_idx_inits(mut sr,lim)?
+elems_sec.push(types.ElemSeg{elem_type:types.ValType.FuncRef,mode:types.ElemMode.Passive,init:init})
+}
+2=>{
+let tidx=sr.read_u32()?
+let offset=decode_expr(mut sr,lim)?
+let ek=sr.read_u8()?
+if ek!=0{
+return err(types.WasmErr.Decode("expected elemkind 0x00"))
+}
+let init=decode_func_idx_inits(mut sr,lim)?
+elems_sec.push(types.ElemSeg{elem_type:types.ValType.FuncRef,mode:types.ElemMode.Active{table_idx:tidx,offset:offset},init:init})
+}
+3=>{
+let ek=sr.read_u8()?
+if ek!=0{
+return err(types.WasmErr.Decode("expected elemkind 0x00"))
+}
+let init=decode_func_idx_inits(mut sr,lim)?
+elems_sec.push(types.ElemSeg{elem_type:types.ValType.FuncRef,mode:types.ElemMode.Declarative,init:init})
+}
+4=>{
+let offset=decode_expr(mut sr,lim)?
+let init=decode_expr_inits(mut sr,lim)?
+elems_sec.push(types.ElemSeg{elem_type:types.ValType.FuncRef,mode:types.ElemMode.Active{table_idx:0,offset:offset},init:init})
+}
+5=>{
+let rt=decode_reftype(sr.read_u8()?)?
+let init=decode_expr_inits(mut sr,lim)?
+elems_sec.push(types.ElemSeg{elem_type:rt,mode:types.ElemMode.Passive,init:init})
+}
+6=>{
+let tidx=sr.read_u32()?
+let offset=decode_expr(mut sr,lim)?
+let rt=decode_reftype(sr.read_u8()?)?
+let init=decode_expr_inits(mut sr,lim)?
+elems_sec.push(types.ElemSeg{elem_type:rt,mode:types.ElemMode.Active{table_idx:tidx,offset:offset},init:init})
+}
+7=>{
+let rt=decode_reftype(sr.read_u8()?)?
+let init=decode_expr_inits(mut sr,lim)?
+elems_sec.push(types.ElemSeg{elem_type:rt,mode:types.ElemMode.Declarative,init:init})
+}
+_=>return err(types.WasmErr.Decode("invalid element segment flags"))
+}
+}
+}
+12=>{
+let cnt=sr.read_u32()?
+if cnt>lim.max_datas{
+return err(types.WasmErr.LimitExceeded("data count exceeds limit"))
+}
+data_count_sec=some(cnt)
+}
+10=>{
+let n=sr.read_u32()?
+if n!=func_types_sec.len(){
+return err(types.WasmErr.Decode("function and code section lengths differ"))
+}
+for _i in 0..n{
+let body_size=sr.read_u32()?
+if body_size>sr.remaining(){
+return err(types.WasmErr.Decode("code body exceeds section size"))
+}
+let b_start=sr.pos
+let b_end=b_start.wrap_add(body_size)
+var br=leb.reader_slice(bytes,b_start,b_end)
+sr.skip(body_size)?
+let n_groups=br.read_u32()?
+var locals:List[types.ValType]=[]
+for _g in 0..n_groups{
+let cnt=br.read_u32()?
+let vt=decode_valtype(br.read_u8()?)?
+if locals.len().wrap_add(cnt)>lim.max_locals or cnt>lim.max_locals{
+return err(types.WasmErr.LimitExceeded("local count exceeds limit"))
+}
+for _k in 0..cnt{
+locals.push(vt)
+}
+}
+let code=decode_expr(mut br,lim)?
+if not br.is_eof(){
+return err(types.WasmErr.Decode("trailing bytes in function body"))
+}
+codes_sec.push(types.FuncBody{locals:locals,code:code})
+}
+}
+11=>{
+let n=sr.read_u32()?
+if n>lim.max_datas{
+return err(types.WasmErr.LimitExceeded("data segment count exceeds limit"))
+}
+for _i in 0..n{
+let flags=sr.read_u32()?
+match flags{
+0=>{
+let offset=decode_expr(mut sr,lim)?
+let len=sr.read_u32()?
+let payload=sr.read_bytes(len)?
+datas_sec.push(types.DataSeg{mode:types.DataMode.Active{mem_idx:0,offset:offset},bytes:payload})
+}
+1=>{
+let len=sr.read_u32()?
+let payload=sr.read_bytes(len)?
+datas_sec.push(types.DataSeg{mode:types.DataMode.Passive,bytes:payload})
+}
+2=>{
+let mem_idx=sr.read_u32()?
+let offset=decode_expr(mut sr,lim)?
+let len=sr.read_u32()?
+let payload=sr.read_bytes(len)?
+datas_sec.push(types.DataSeg{mode:types.DataMode.Active{mem_idx:mem_idx,offset:offset},bytes:payload})
+}
+_=>return err(types.WasmErr.Decode("invalid data segment flags"))
+}
+}
+}
+_=>return err(types.WasmErr.Decode("unexpected section id"))
+}
+if not sr.is_eof(){
+return err(types.WasmErr.Decode("trailing bytes in section"))
+}
+}
+if func_types_sec.len()!=codes_sec.len(){
+return err(types.WasmErr.Decode("function and code section lengths differ"))
+}
+match data_count_sec{
+some(dc)=>{
+if dc!=datas_sec.len(){
+return err(types.WasmErr.Decode("data count section does not match data section length"))
+}
+}
+none=>{}
+}
+ok(types.Module{
+types:types_sec,
+imports:imports_sec,
+func_types:func_types_sec,
+tables:tables_sec,
+memories:memories_sec,
+globals:globals_sec,
+exports:exports_sec,
+start:start_sec,
+elems:elems_sec,
+data_count:data_count_sec,
+codes:codes_sec,
+datas:datas_sec
+})
+}

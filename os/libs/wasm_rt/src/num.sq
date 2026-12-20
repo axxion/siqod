@@ -1,0 +1,592 @@
+// `!nopanic` bit-exact WebAssembly numeric operations (i32, i64, f32, f64, sign-extension,
+// trapping & saturating float-to-int conversions, and WebAssembly NaN canonicalization rules).
+use pkg.types
+const MASK32:Int=4294967295
+const SIGN32:Int=2147483648
+const SIGN64:Int=-9223372036854775807-1
+const ABS64_MASK:Int=9223372036854775807
+const F32_EXP_MASK:Int=2139095040
+const F32_CANON_NAN:Int=2143289344
+const F64_EXP_MASK:Int=9218868437227405312
+const F64_CANON_NAN:Int=9221120237041090560
+pub fn mask32(x:Int)->Int!noalloc!nopanic{
+x&MASK32
+}
+pub fn sext32(x:Int)->Int!noalloc!nopanic{
+let v=x&MASK32
+if(v&SIGN32)!=0{v|(-1<<32)}else{v}
+}
+pub fn bool_i32(b:Bool)->Int!noalloc!nopanic{
+if b{1}else{0}
+}
+// Barrel shifters using only constant shift amounts so they are compiler-proven `!nopanic`.
+pub fn shl32(x:Int,k:Int)->Int!noalloc!nopanic{
+var v=x&MASK32
+let s=k&31
+if(s&1)!=0{v=(v<<1)&MASK32}
+if(s&2)!=0{v=(v<<2)&MASK32}
+if(s&4)!=0{v=(v<<4)&MASK32}
+if(s&8)!=0{v=(v<<8)&MASK32}
+if(s&16)!=0{v=(v<<16)&MASK32}
+v
+}
+pub fn shr32_u(x:Int,k:Int)->Int!noalloc!nopanic{
+var v=x&MASK32
+let s=k&31
+if(s&1)!=0{v=v>>1}
+if(s&2)!=0{v=v>>2}
+if(s&4)!=0{v=v>>4}
+if(s&8)!=0{v=v>>8}
+if(s&16)!=0{v=v>>16}
+v&MASK32
+}
+pub fn shr32_s(x:Int,k:Int)->Int!noalloc!nopanic{
+var v=sext32(x)
+let s=k&31
+if(s&1)!=0{v=v>>1}
+if(s&2)!=0{v=v>>2}
+if(s&4)!=0{v=v>>4}
+if(s&8)!=0{v=v>>8}
+if(s&16)!=0{v=v>>16}
+v&MASK32
+}
+pub fn rotl32(x:Int,k:Int)->Int!noalloc!nopanic{
+let s=k&31
+if s==0{return x&MASK32}
+let v=x&MASK32
+(shl32(v,s)|shr32_u(v,32.wrap_sub(s)))&MASK32
+}
+pub fn rotr32(x:Int,k:Int)->Int!noalloc!nopanic{
+let s=k&31
+if s==0{return x&MASK32}
+let v=x&MASK32
+(shr32_u(v,s)|shl32(v,32.wrap_sub(s)))&MASK32
+}
+pub fn shl64(x:Int,k:Int)->Int!noalloc!nopanic{
+var v=x
+let s=k&63
+if(s&1)!=0{v=v<<1}
+if(s&2)!=0{v=v<<2}
+if(s&4)!=0{v=v<<4}
+if(s&8)!=0{v=v<<8}
+if(s&16)!=0{v=v<<16}
+if(s&32)!=0{v=v<<32}
+v
+}
+pub fn shr64_s(x:Int,k:Int)->Int!noalloc!nopanic{
+var v=x
+let s=k&63
+if(s&1)!=0{v=v>>1}
+if(s&2)!=0{v=v>>2}
+if(s&4)!=0{v=v>>4}
+if(s&8)!=0{v=v>>8}
+if(s&16)!=0{v=v>>16}
+if(s&32)!=0{v=v>>32}
+v
+}
+pub fn shr64_u(x:Int,k:Int)->Int!noalloc!nopanic{
+let s=k&63
+if s==0{return x}
+// First shift by 1 clearing the sign bit, then shift remaining s-1 arithmetically (non-negative).
+var v=(x>>1)&ABS64_MASK
+let r=s.wrap_sub(1)
+if(r&1)!=0{v=v>>1}
+if(r&2)!=0{v=v>>2}
+if(r&4)!=0{v=v>>4}
+if(r&8)!=0{v=v>>8}
+if(r&16)!=0{v=v>>16}
+if(r&32)!=0{v=v>>32}
+v
+}
+pub fn rotl64(x:Int,k:Int)->Int!noalloc!nopanic{
+let s=k&63
+if s==0{return x}
+shl64(x,s)|shr64_u(x,64.wrap_sub(s))
+}
+pub fn rotr64(x:Int,k:Int)->Int!noalloc!nopanic{
+let s=k&63
+if s==0{return x}
+shr64_u(x,s)|shl64(x,64.wrap_sub(s))
+}
+// i32 bit counts and arithmetic
+pub fn i32_clz(x:Int)->Int!noalloc!nopanic{
+let v=x&MASK32
+if v==0{32}else{v.leading_zeros().wrap_sub(32)}
+}
+pub fn i32_ctz(x:Int)->Int!noalloc!nopanic{
+let v=x&MASK32
+if v==0{32}else{63.wrap_sub((v&(0.wrap_sub(v))).leading_zeros())}
+}
+pub fn i32_popcnt(x:Int)->Int!noalloc!nopanic{
+(x&MASK32).popcount()
+}
+pub fn i32_div_s(a:Int,b:Int)->Res[Int,types.Trap]!nopanic{
+let sa=sext32(a)
+let sb=sext32(b)
+if sb==0{
+return err(types.Trap.IntegerDivideByZero)
+}
+if sa==-2147483648 and sb==-1{
+return err(types.Trap.IntegerOverflow)
+}
+match sa.checked_div(sb){
+some(q)=>ok(q&MASK32)
+none=>err(types.Trap.IntegerOverflow)
+}
+}
+pub fn i32_div_u(a:Int,b:Int)->Res[Int,types.Trap]!nopanic{
+let ua=a&MASK32
+let ub=b&MASK32
+if ub==0{
+return err(types.Trap.IntegerDivideByZero)
+}
+match ua.checked_div(ub){
+some(q)=>ok(q&MASK32)
+none=>err(types.Trap.IntegerDivideByZero)
+}
+}
+pub fn i32_rem_s(a:Int,b:Int)->Res[Int,types.Trap]!nopanic{
+let sa=sext32(a)
+let sb=sext32(b)
+if sb==0{
+return err(types.Trap.IntegerDivideByZero)
+}
+if sa==-2147483648 and sb==-1{
+return ok(0)
+}
+match sa.checked_div(sb){
+some(q)=>ok(sa.wrap_sub(q.wrap_mul(sb))&MASK32)
+none=>ok(0)
+}
+}
+pub fn i32_rem_u(a:Int,b:Int)->Res[Int,types.Trap]!nopanic{
+let ua=a&MASK32
+let ub=b&MASK32
+if ub==0{
+return err(types.Trap.IntegerDivideByZero)
+}
+match ua.checked_div(ub){
+some(q)=>ok(ua.wrap_sub(q.wrap_mul(ub))&MASK32)
+none=>err(types.Trap.IntegerDivideByZero)
+}
+}
+// i64 unsigned comparison and div/rem
+pub fn u64_lt(a:Int,b:Int)->Bool!noalloc!nopanic{
+(a^SIGN64)<(b^SIGN64)
+}
+pub fn u64_le(a:Int,b:Int)->Bool!noalloc!nopanic{
+(a^SIGN64)<=(b^SIGN64)
+}
+pub fn u64_gt(a:Int,b:Int)->Bool!noalloc!nopanic{
+(a^SIGN64)>(b^SIGN64)
+}
+pub fn u64_ge(a:Int,b:Int)->Bool!noalloc!nopanic{
+(a^SIGN64)>=(b^SIGN64)
+}
+pub fn i64_div_s(a:Int,b:Int)->Res[Int,types.Trap]!nopanic{
+if b==0{
+return err(types.Trap.IntegerDivideByZero)
+}
+if a==SIGN64 and b==-1{
+return err(types.Trap.IntegerOverflow)
+}
+match a.checked_div(b){
+some(q)=>ok(q)
+none=>err(types.Trap.IntegerOverflow)
+}
+}
+pub fn i64_rem_s(a:Int,b:Int)->Res[Int,types.Trap]!nopanic{
+if b==0{
+return err(types.Trap.IntegerDivideByZero)
+}
+if a==SIGN64 and b==-1{
+return ok(0)
+}
+match a.checked_div(b){
+some(q)=>ok(a.wrap_sub(q.wrap_mul(b)))
+none=>ok(0)
+}
+}
+fn u64_divrem(a:Int,b:Int)->Res[(Int,Int),types.Trap]!nopanic{
+if b==0{
+return err(types.Trap.IntegerDivideByZero)
+}
+if b<0{
+if u64_lt(a,b){
+return ok((0,a))
+}
+return ok((1,a.wrap_sub(b)))
+}
+if a>=0{
+match a.checked_div(b){
+some(q)=>return ok((q,a.wrap_sub(q.wrap_mul(b))))
+none=>return err(types.Trap.IntegerDivideByZero)
+}
+}
+let half_a=shr64_u(a,1)
+let q_half=match half_a.checked_div(b){
+some(q)=>q
+none=>return err(types.Trap.IntegerDivideByZero)
+}
+let q0=q_half<<1
+let r0=a.wrap_sub(q0.wrap_mul(b))
+if not u64_lt(r0,b){
+ok((q0.wrap_add(1),r0.wrap_sub(b)))
+}else{
+ok((q0,r0))
+}
+}
+pub fn i64_div_u(a:Int,b:Int)->Res[Int,types.Trap]!nopanic{
+let(q,_)=u64_divrem(a,b)?
+ok(q)
+}
+pub fn i64_rem_u(a:Int,b:Int)->Res[Int,types.Trap]!nopanic{
+let(_,r)=u64_divrem(a,b)?
+ok(r)
+}
+// Sign-extension instructions (0xC0..0xC4)
+pub fn i32_extend8_s(x:Int)->Int!noalloc!nopanic{
+let b=x&255
+let s=if(b&128)!=0{b|(-1<<8)}else{b}
+s&MASK32
+}
+pub fn i32_extend16_s(x:Int)->Int!noalloc!nopanic{
+let h=x&65535
+let s=if(h&32768)!=0{h|(-1<<16)}else{h}
+s&MASK32
+}
+pub fn i64_extend8_s(x:Int)->Int!noalloc!nopanic{
+let b=x&255
+if(b&128)!=0{b|(-1<<8)}else{b}
+}
+pub fn i64_extend16_s(x:Int)->Int!noalloc!nopanic{
+let h=x&65535
+if(h&32768)!=0{h|(-1<<16)}else{h}
+}
+pub fn i64_extend32_s(x:Int)->Int!noalloc!nopanic{
+sext32(x)
+}
+// IEEE-754 f32 helpers (canonical NaN propagation per WebAssembly Core Spec §4.3.3).
+pub fn is_f32_nan(bits:Int)->Bool!noalloc!nopanic{
+(bits&2147483647)>F32_EXP_MASK
+}
+fn canon_f32(f:F32)->Int!noalloc!nopanic{
+let b=f.bits()&MASK32
+if is_f32_nan(b){F32_CANON_NAN}else{b}
+}
+pub fn f32_abs(b:Int)->Int!noalloc!nopanic{b&2147483647}
+pub fn f32_neg(b:Int)->Int!noalloc!nopanic{(b^SIGN32)&MASK32}
+pub fn f32_copysign(a:Int,b:Int)->Int!noalloc!nopanic{(a&2147483647)|(b&SIGN32)}
+pub fn f32_eq(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(F32.from_bits(a)==F32.from_bits(b))}
+pub fn f32_ne(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(F32.from_bits(a)!=F32.from_bits(b))}
+pub fn f32_lt(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(F32.from_bits(a)<F32.from_bits(b))}
+pub fn f32_gt(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(F32.from_bits(a)>F32.from_bits(b))}
+pub fn f32_le(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(F32.from_bits(a)<=F32.from_bits(b))}
+pub fn f32_ge(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(F32.from_bits(a)>=F32.from_bits(b))}
+pub fn f32_ceil(b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(b){return F32_CANON_NAN}
+let r=F32.from_bits(b).ceil()
+let rb=canon_f32(r)
+if(rb&2147483647)==0 and(b&SIGN32)!=0{SIGN32}else{rb}
+}
+pub fn f32_floor(b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(b){return F32_CANON_NAN}
+let r=F32.from_bits(b).floor()
+let rb=canon_f32(r)
+if(rb&2147483647)==0 and(b&SIGN32)!=0{SIGN32}else{rb}
+}
+pub fn f32_trunc(b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(b){return F32_CANON_NAN}
+let r=F32.from_bits(b).trunc()
+let rb=canon_f32(r)
+if(rb&2147483647)==0 and(b&SIGN32)!=0{SIGN32}else{rb}
+}
+pub fn f32_nearest(b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(b){return F32_CANON_NAN}
+let r=F32.from_bits(b).round_half_even()
+let rb=canon_f32(r)
+if(rb&2147483647)==0 and(b&SIGN32)!=0{SIGN32}else{rb}
+}
+pub fn f32_sqrt(b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(b){return F32_CANON_NAN}
+if(b&2147483647)==0{return b&MASK32}
+if(b&SIGN32)!=0{return F32_CANON_NAN}
+canon_f32(F32.from_bits(b).sqrt())
+}
+pub fn f32_add(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(a)or is_f32_nan(b){return F32_CANON_NAN}
+canon_f32(F32.from_bits(a)+F32.from_bits(b))
+}
+pub fn f32_sub(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(a)or is_f32_nan(b){return F32_CANON_NAN}
+canon_f32(F32.from_bits(a)-F32.from_bits(b))
+}
+pub fn f32_mul(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(a)or is_f32_nan(b){return F32_CANON_NAN}
+canon_f32(F32.from_bits(a)*F32.from_bits(b))
+}
+pub fn f32_div(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(a)or is_f32_nan(b){return F32_CANON_NAN}
+canon_f32(F32.from_bits(a)/F32.from_bits(b))
+}
+pub fn f32_min(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(a)or is_f32_nan(b){return F32_CANON_NAN}
+if(a&2147483647)==0 and(b&2147483647)==0{return(a|b)&MASK32}
+if F32.from_bits(a)<F32.from_bits(b){a&MASK32}else{b&MASK32}
+}
+pub fn f32_max(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(a)or is_f32_nan(b){return F32_CANON_NAN}
+if(a&2147483647)==0 and(b&2147483647)==0{return(a&b)&MASK32}
+if F32.from_bits(a)>F32.from_bits(b){a&MASK32}else{b&MASK32}
+}
+// IEEE-754 f64 helpers
+pub fn is_f64_nan(bits:Int)->Bool!noalloc!nopanic{
+(bits&ABS64_MASK)>F64_EXP_MASK
+}
+fn canon_f64(f:Float)->Int!noalloc!nopanic{
+let b=f.bits()
+if is_f64_nan(b){F64_CANON_NAN}else{b}
+}
+pub fn f64_abs(b:Int)->Int!noalloc!nopanic{b&ABS64_MASK}
+pub fn f64_neg(b:Int)->Int!noalloc!nopanic{b^SIGN64}
+pub fn f64_copysign(a:Int,b:Int)->Int!noalloc!nopanic{(a&ABS64_MASK)|(b&SIGN64)}
+pub fn f64_eq(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(Float.from_bits(a)==Float.from_bits(b))}
+pub fn f64_ne(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(Float.from_bits(a)!=Float.from_bits(b))}
+pub fn f64_lt(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(Float.from_bits(a)<Float.from_bits(b))}
+pub fn f64_gt(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(Float.from_bits(a)>Float.from_bits(b))}
+pub fn f64_le(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(Float.from_bits(a)<=Float.from_bits(b))}
+pub fn f64_ge(a:Int,b:Int)->Int!noalloc!nopanic{bool_i32(Float.from_bits(a)>=Float.from_bits(b))}
+pub fn f64_ceil(b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(b){return F64_CANON_NAN}
+let rb=canon_f64(Float.from_bits(b).ceil())
+if(rb&ABS64_MASK)==0 and(b&SIGN64)!=0{SIGN64}else{rb}
+}
+pub fn f64_floor(b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(b){return F64_CANON_NAN}
+let rb=canon_f64(Float.from_bits(b).floor())
+if(rb&ABS64_MASK)==0 and(b&SIGN64)!=0{SIGN64}else{rb}
+}
+pub fn f64_trunc(b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(b){return F64_CANON_NAN}
+let rb=canon_f64(Float.from_bits(b).trunc())
+if(rb&ABS64_MASK)==0 and(b&SIGN64)!=0{SIGN64}else{rb}
+}
+pub fn f64_nearest(b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(b){return F64_CANON_NAN}
+let rb=canon_f64(Float.from_bits(b).round_half_even())
+if(rb&ABS64_MASK)==0 and(b&SIGN64)!=0{SIGN64}else{rb}
+}
+pub fn f64_sqrt(b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(b){return F64_CANON_NAN}
+if(b&ABS64_MASK)==0{return b}
+if(b&SIGN64)!=0{return F64_CANON_NAN}
+canon_f64(Float.from_bits(b).sqrt_or(Float.nan()))
+}
+pub fn f64_add(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(a)or is_f64_nan(b){return F64_CANON_NAN}
+canon_f64(Float.from_bits(a)+Float.from_bits(b))
+}
+pub fn f64_sub(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(a)or is_f64_nan(b){return F64_CANON_NAN}
+canon_f64(Float.from_bits(a)-Float.from_bits(b))
+}
+pub fn f64_mul(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(a)or is_f64_nan(b){return F64_CANON_NAN}
+canon_f64(Float.from_bits(a)*Float.from_bits(b))
+}
+pub fn f64_div(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(a)or is_f64_nan(b){return F64_CANON_NAN}
+canon_f64(Float.from_bits(a)/Float.from_bits(b))
+}
+pub fn f64_min(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(a)or is_f64_nan(b){return F64_CANON_NAN}
+if(a&ABS64_MASK)==0 and(b&ABS64_MASK)==0{return a|b}
+if Float.from_bits(a)<Float.from_bits(b){a}else{b}
+}
+pub fn f64_max(a:Int,b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(a)or is_f64_nan(b){return F64_CANON_NAN}
+if(a&ABS64_MASK)==0 and(b&ABS64_MASK)==0{return a&b}
+if Float.from_bits(a)>Float.from_bits(b){a}else{b}
+}
+// Conversions
+pub fn i32_trunc_f32_s(b:Int)->Res[Int,types.Trap]!nopanic{
+if is_f32_nan(b){return err(types.Trap.InvalidConversionToInteger)}
+let t=F32.from_bits(b).to[Float]().trunc()
+if t<-2147483648.0 or t>=2147483648.0{
+return err(types.Trap.IntegerOverflow)
+}
+ok(t.to_int_or(0)&MASK32)
+}
+pub fn i32_trunc_f32_u(b:Int)->Res[Int,types.Trap]!nopanic{
+if is_f32_nan(b){return err(types.Trap.InvalidConversionToInteger)}
+let t=F32.from_bits(b).to[Float]().trunc()
+if t<0.0 or t>=4294967296.0{
+return err(types.Trap.IntegerOverflow)
+}
+ok(t.to_int_or(0)&MASK32)
+}
+pub fn i32_trunc_f64_s(b:Int)->Res[Int,types.Trap]!nopanic{
+if is_f64_nan(b){return err(types.Trap.InvalidConversionToInteger)}
+let t=Float.from_bits(b).trunc()
+if t<-2147483648.0 or t>=2147483648.0{
+return err(types.Trap.IntegerOverflow)
+}
+ok(t.to_int_or(0)&MASK32)
+}
+pub fn i32_trunc_f64_u(b:Int)->Res[Int,types.Trap]!nopanic{
+if is_f64_nan(b){return err(types.Trap.InvalidConversionToInteger)}
+let t=Float.from_bits(b).trunc()
+if t<0.0 or t>=4294967296.0{
+return err(types.Trap.IntegerOverflow)
+}
+ok(t.to_int_or(0)&MASK32)
+}
+pub fn i64_trunc_f32_s(b:Int)->Res[Int,types.Trap]!nopanic{
+if is_f32_nan(b){return err(types.Trap.InvalidConversionToInteger)}
+let t=F32.from_bits(b).to[Float]().trunc()
+if t<-9223372036854775808.0 or t>=9223372036854775808.0{
+return err(types.Trap.IntegerOverflow)
+}
+if t==-9223372036854775808.0{return ok(SIGN64)}
+ok(t.to_int_or(0))
+}
+pub fn i64_trunc_f32_u(b:Int)->Res[Int,types.Trap]!nopanic{
+if is_f32_nan(b){return err(types.Trap.InvalidConversionToInteger)}
+let t=F32.from_bits(b).to[Float]().trunc()
+if t<0.0 or t>=18446744073709551616.0{
+return err(types.Trap.IntegerOverflow)
+}
+if t>=9223372036854775808.0{
+ok((t-9223372036854775808.0).to_int_or(0)|SIGN64)
+}else{
+ok(t.to_int_or(0))
+}
+}
+pub fn i64_trunc_f64_s(b:Int)->Res[Int,types.Trap]!nopanic{
+if is_f64_nan(b){return err(types.Trap.InvalidConversionToInteger)}
+let t=Float.from_bits(b).trunc()
+if t<-9223372036854775808.0 or t>=9223372036854775808.0{
+return err(types.Trap.IntegerOverflow)
+}
+if t==-9223372036854775808.0{return ok(SIGN64)}
+ok(t.to_int_or(0))
+}
+pub fn i64_trunc_f64_u(b:Int)->Res[Int,types.Trap]!nopanic{
+if is_f64_nan(b){return err(types.Trap.InvalidConversionToInteger)}
+let t=Float.from_bits(b).trunc()
+if t<0.0 or t>=18446744073709551616.0{
+return err(types.Trap.IntegerOverflow)
+}
+if t>=9223372036854775808.0{
+ok((t-9223372036854775808.0).to_int_or(0)|SIGN64)
+}else{
+ok(t.to_int_or(0))
+}
+}
+// Saturating float-to-int truncations (0xFC 0..7)
+pub fn i32_trunc_sat_f32_s(b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(b){return 0}
+let t=F32.from_bits(b).to[Float]().trunc()
+if t<=-2147483648.0{return SIGN32}
+if t>=2147483647.0{return 2147483647}
+t.to_int_or(0)&MASK32
+}
+pub fn i32_trunc_sat_f32_u(b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(b){return 0}
+let t=F32.from_bits(b).to[Float]().trunc()
+if t<=0.0{return 0}
+if t>=4294967295.0{return MASK32}
+t.to_int_or(0)&MASK32
+}
+pub fn i32_trunc_sat_f64_s(b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(b){return 0}
+let t=Float.from_bits(b).trunc()
+if t<=-2147483648.0{return SIGN32}
+if t>=2147483647.0{return 2147483647}
+t.to_int_or(0)&MASK32
+}
+pub fn i32_trunc_sat_f64_u(b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(b){return 0}
+let t=Float.from_bits(b).trunc()
+if t<=0.0{return 0}
+if t>=4294967295.0{return MASK32}
+t.to_int_or(0)&MASK32
+}
+pub fn i64_trunc_sat_f32_s(b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(b){return 0}
+let t=F32.from_bits(b).to[Float]().trunc()
+if t<=-9223372036854775808.0{return SIGN64}
+if t>=9223372036854775808.0{return ABS64_MASK}
+t.to_int_or(0)
+}
+pub fn i64_trunc_sat_f32_u(b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(b){return 0}
+let t=F32.from_bits(b).to[Float]().trunc()
+if t<=0.0{return 0}
+if t>=18446744073709551616.0{return-1}
+if t>=9223372036854775808.0{
+(t-9223372036854775808.0).to_int_or(0)|SIGN64
+}else{
+t.to_int_or(0)
+}
+}
+pub fn i64_trunc_sat_f64_s(b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(b){return 0}
+let t=Float.from_bits(b).trunc()
+if t<=-9223372036854775808.0{return SIGN64}
+if t>=9223372036854775808.0{return ABS64_MASK}
+t.to_int_or(0)
+}
+pub fn i64_trunc_sat_f64_u(b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(b){return 0}
+let t=Float.from_bits(b).trunc()
+if t<=0.0{return 0}
+if t>=18446744073709551616.0{return-1}
+if t>=9223372036854775808.0{
+(t-9223372036854775808.0).to_int_or(0)|SIGN64
+}else{
+t.to_int_or(0)
+}
+}
+// Int-to-float and float-to-float conversions
+pub fn f32_convert_i32_s(x:Int)->Int!noalloc!nopanic{
+sext32(x).to[F32]().bits()&MASK32
+}
+pub fn f32_convert_i32_u(x:Int)->Int!noalloc!nopanic{
+(x&MASK32).to[F32]().bits()&MASK32
+}
+pub fn f32_convert_i64_s(x:Int)->Int!noalloc!nopanic{
+x.to[F32]().bits()&MASK32
+}
+pub fn f32_convert_i64_u(x:Int)->Int!noalloc!nopanic{
+if x>=0{
+return x.to[F32]().bits()&MASK32
+}
+// Exact round-to-nearest-even via sticky bit in LSB before multiplying by 2.
+let hi=shr64_u(x,1)|(x&1)
+(hi.to[F32]()*2.0.to[F32]()).bits()&MASK32
+}
+pub fn f32_demote_f64(b:Int)->Int!noalloc!nopanic{
+if is_f64_nan(b){return F32_CANON_NAN}
+canon_f32(Float.from_bits(b).to[F32]())
+}
+pub fn f64_convert_i32_s(x:Int)->Int!noalloc!nopanic{
+sext32(x).to[Float]().bits()
+}
+pub fn f64_convert_i32_u(x:Int)->Int!noalloc!nopanic{
+(x&MASK32).to[Float]().bits()
+}
+pub fn f64_convert_i64_s(x:Int)->Int!noalloc!nopanic{
+x.to[Float]().bits()
+}
+pub fn f64_convert_i64_u(x:Int)->Int!noalloc!nopanic{
+if x>=0{
+return x.to[Float]().bits()
+}
+let hi=shr64_u(x,1)|(x&1)
+(hi.to[Float]()*2.0).bits()
+}
+pub fn f64_promote_f32(b:Int)->Int!noalloc!nopanic{
+if is_f32_nan(b){return F64_CANON_NAN}
+canon_f64(F32.from_bits(b).to[Float]())
+}

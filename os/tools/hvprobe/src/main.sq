@@ -1,0 +1,460 @@
+// Minimal UEFI x86-64 hardware virtualization probe (AMD-V / SVM and Intel VT-x / VMX).
+// Inspects CPUID leaves, reads VM_CR / IA32_FEATURE_CONTROL / EFER MSRs with a #GP-safe
+// IDT handler, tests toggling EFER.SVME, and (when SVME succeeds) tests writing a
+// 4 KiB-aligned page address to VM_HSAVE_PA without executing VMRUN.
+use std.serial
+use std.uefi
+use std.x86
+use std.x86_traps
+const MSR_IA32_FEATURE_CONTROL:U32=0x0000003A
+const MSR_IA32_EFER:U32=0xC0000080
+const MSR_IA32_GS_BASE:U32=0xC0000101
+const MSR_AMD_VM_CR:U32=0xC0010114
+const MSR_AMD_VM_HSAVE_PA:U32=0xC0010117
+const EFER_SVME:U64=0x1000
+// Per-probe GS scratch layout (U64 offsets in bytes):
+//   0: armed (1 while inside safe_rdmsr/safe_wrmsr, 0 otherwise)
+//   8: faulted (set to 1 by #GP handler when a guarded MSR instruction traps)
+//  16: err_code (error code pushed by CPU on #GP)
+//  24: fault_rip (RIP of the faulting instruction)
+const GS_ARMED:U64=0
+const GS_FAULTED:U64=8
+const GS_ERR_CODE:U64=16
+const GS_FAULT_RIP:U64=24
+/// General Protection Fault (#GP, vector 13) handler.
+/// When an MSR probe is armed and the faulting instruction is `rdmsr` (`0F 32`) or
+/// `wrmsr` (`0F 30`), records the fault in the GS scratch area and skips the 2-byte
+/// instruction so the probe can report #GP cleanly without hanging or triple-faulting.
+@interrupt(13)
+fn gp_handler(f:Ptr[x86.InterruptFrame],code:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let armed=x86.gs_read(GS_ARMED)
+let rip=x86.frame_rip(f)
+if armed==1{
+let p0:Ptr[U8]=Ptr.from_addr(rip)
+let p1:Ptr[U8]=Ptr.from_addr(rip.wrap_add(1))
+let b0=p0.read()
+let b1=p1.read()
+if b0==0x0F and(b1==0x30 or b1==0x32){
+x86.gs_write(GS_ARMED,0)
+x86.gs_write(GS_FAULTED,1)
+x86.gs_write(GS_ERR_CODE,code)
+x86.gs_write(GS_FAULT_RIP,rip)
+x86.frame_set_rip(f,rip.wrap_add(2))
+return
+}
+}
+serial.newline()
+serial.put(35)
+serial.put(71)
+serial.put(80)
+serial.put(32)
+serial.put(99)
+serial.put(111)
+serial.put(100)
+serial.put(101)
+serial.put(61)
+serial.hex(code)
+serial.put(32)
+serial.put(114)
+serial.put(105)
+serial.put(112)
+serial.put(61)
+serial.hex(rip)
+serial.newline()
+x86.out8(0xF4,0x21)
+while true{
+x86.cli()
+x86.hlt()
+}
+}
+}
+fn safe_rdmsr(msr:U32)->U64!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.gs_write(GS_FAULTED,0)
+x86.gs_write(GS_ERR_CODE,0)
+x86.gs_write(GS_FAULT_RIP,0)
+x86.gs_write(GS_ARMED,1)
+let val=x86.rdmsr(msr)
+x86.gs_write(GS_ARMED,0)
+val
+}
+}
+fn safe_wrmsr(msr:U32,val:U64)->Bool!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.gs_write(GS_FAULTED,0)
+x86.gs_write(GS_ERR_CODE,0)
+x86.gs_write(GS_FAULT_RIP,0)
+x86.gs_write(GS_ARMED,1)
+x86.wrmsr(msr,val)
+x86.gs_write(GS_ARMED,0)
+x86.gs_read(GS_FAULTED)==0
+}
+}
+fn msr_faulted()->Bool!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.gs_read(GS_FAULTED)!=0
+}
+}
+fn msr_err_code()->U64!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.gs_read(GS_ERR_CODE)
+}
+}
+fn put_u32_ascii(w:U32)!ring0!unsafe!noalloc{
+var i:U32=0
+while i<4{
+let b=((w>>(i*8))&255).to[U8]()
+if b>=32 and b<=126{
+serial.put(b)
+}else{
+serial.put(46)
+}
+i=i.wrap_add(1)
+}
+}
+fn bit_u32(v:U32,n:U32)->U64!noalloc{
+((v>>n)&1).to[U64]()
+}
+fn bit_u64(v:U64,n:U64)->U64!noalloc{
+(v>>n)&1
+}
+fn write_hex64(v:U64)!ring0!unsafe!noalloc{
+serial.write("0x")
+serial.hex(v)
+}
+fn write_hex32(v:U32)!ring0!unsafe!noalloc{
+serial.write("0x")
+var shift:U32=28
+var more=true
+while more{
+let d=((v>>shift)&15).to[U8]()
+serial.put(if d<10{d.wrap_add(48)}else{d.wrap_add(55)})
+if shift==0{
+more=false
+}else{
+shift=shift.wrap_sub(4)
+}
+}
+}
+fn main()!ring0!unsafe{
+unsafe{
+serial.init()
+serial.write("\n=== HVPROBE START ===\n")
+// Allocate one 4 KiB-aligned page via UEFI Boot Services before ExitBootServices
+// so it can be used for the VM_HSAVE_PA write probe if EFER.SVME succeeds.
+let hsave_res=uefi.allocate_pages(1,uefi.LOADER_DATA)
+var hsave_pa:U64=0
+match hsave_res{
+ok(addr)=>{
+hsave_pa=addr
+let p:Ptr[U64]=Ptr.from_addr(addr)
+var zi:Int=0
+while zi<512{
+p.offset(zi).write(0)
+zi+=1
+}
+serial.write("hsave_page_pa=")
+write_hex64(hsave_pa)
+serial.write(" aligned_4k=")
+serial.dec(if(hsave_pa&0xFFF)==0{1}else{0})
+serial.newline()
+}
+err(st)=>{
+serial.write("hsave_page_alloc=ERR status=")
+write_hex64(st.code)
+serial.newline()
+}
+}
+// Allocate IDT, GS scratch area, and CPUID buffer before ExitBootServices.
+let idt=x86.Idt.new()
+let gs_buf:Ptr[U64]=Ptr.alloc(8)
+var gi:Int=0
+while gi<8{
+gs_buf.offset(gi).write(0)
+gi+=1
+}
+let cpuid_buf:Ptr[U32]=Ptr.alloc(4)
+// Exit UEFI Boot Services so firmware timers cannot interrupt our minimal IDT.
+let exit_res=uefi.exit_boot_services()
+match exit_res{
+ok(_)=>{
+serial.write("exit_boot_services=OK\n")
+}
+err(st)=>{
+serial.write("exit_boot_services=ERR status=")
+write_hex64(st.code)
+serial.newline()
+}
+}
+x86.cli()
+x86.wrmsr(MSR_IA32_GS_BASE,gs_buf.addr())
+x86_traps.install(idt)
+idt.set(13,x86.handler_addr(gp_handler),x86.read_cs(),0,x86.GATE_INTERRUPT,0)
+idt.load()
+serial.write("idt_gp_handler=INSTALLED\n")
+// 1. CPUID leaf 0: vendor and max standard leaf.
+x86.cpuid_at(0,0,cpuid_buf)
+let c0_eax=cpuid_buf.read()
+let c0_ebx=cpuid_buf.offset(1).read()
+let c0_ecx=cpuid_buf.offset(2).read()
+let c0_edx=cpuid_buf.offset(3).read()
+serial.write("cpuid.0.max_std=")
+write_hex32(c0_eax)
+serial.write(" vendor=")
+put_u32_ascii(c0_ebx)
+put_u32_ascii(c0_edx)
+put_u32_ascii(c0_ecx)
+serial.newline()
+let is_amd=c0_ebx==0x68747541 and c0_edx==0x69746E65 and c0_ecx==0x444D4163
+let is_intel=c0_ebx==0x756E6547 and c0_edx==0x49656E69 and c0_ecx==0x6C65746E
+// 2. CPUID leaf 1: VMX (ECX[5]) and Hypervisor Present (ECX[31]).
+x86.cpuid_at(1,0,cpuid_buf)
+let c1_eax=cpuid_buf.read()
+let c1_ecx=cpuid_buf.offset(2).read()
+let vmx=bit_u32(c1_ecx,5)
+let hv_present=bit_u32(c1_ecx,31)
+serial.write("cpuid.1.eax=")
+write_hex32(c1_eax)
+serial.write(" ecx=")
+write_hex32(c1_ecx)
+serial.write(" vmx=")
+serial.dec(vmx)
+serial.write(" hypervisor=")
+serial.dec(hv_present)
+serial.newline()
+if hv_present==1{
+x86.cpuid_at(0x40000000,0,cpuid_buf)
+let chv_eax=cpuid_buf.read()
+let chv_ebx=cpuid_buf.offset(1).read()
+let chv_ecx=cpuid_buf.offset(2).read()
+let chv_edx=cpuid_buf.offset(3).read()
+serial.write("cpuid.40000000.max=")
+write_hex32(chv_eax)
+serial.write(" hv_vendor=")
+put_u32_ascii(chv_ebx)
+put_u32_ascii(chv_ecx)
+put_u32_ascii(chv_edx)
+serial.newline()
+}
+// 3. CPUID extended leaves: 0x80000000, 0x80000001 (SVM ECX[2]), 0x8000000A (SVM features).
+x86.cpuid_at(0x80000000,0,cpuid_buf)
+let max_ext=cpuid_buf.read()
+serial.write("cpuid.80000000.max_ext=")
+write_hex32(max_ext)
+serial.newline()
+var svm:U64=0
+if max_ext>=0x80000001{
+x86.cpuid_at(0x80000001,0,cpuid_buf)
+let ce1_ecx=cpuid_buf.offset(2).read()
+let ce1_edx=cpuid_buf.offset(3).read()
+svm=bit_u32(ce1_ecx,2)
+serial.write("cpuid.80000001.ecx=")
+write_hex32(ce1_ecx)
+serial.write(" edx=")
+write_hex32(ce1_edx)
+serial.write(" svm=")
+serial.dec(svm)
+serial.newline()
+}
+if max_ext>=0x8000000A{
+x86.cpuid_at(0x8000000A,0,cpuid_buf)
+let cea_eax=cpuid_buf.read()
+let cea_ebx=cpuid_buf.offset(1).read()
+let cea_edx=cpuid_buf.offset(3).read()
+serial.write("cpuid.8000000A.eax=")
+write_hex32(cea_eax)
+serial.write(" rev=")
+serial.dec((cea_eax&0xFF).to[U64]())
+serial.write(" nasid=")
+serial.dec(cea_ebx.to[U64]())
+serial.write(" edx=")
+write_hex32(cea_edx)
+serial.newline()
+serial.write("svm_feat: np=")
+serial.dec(bit_u32(cea_edx,0))
+serial.write(" lbr_virt=")
+serial.dec(bit_u32(cea_edx,1))
+serial.write(" svml=")
+serial.dec(bit_u32(cea_edx,2))
+serial.write(" nrips=")
+serial.dec(bit_u32(cea_edx,3))
+serial.write(" tsc_rate=")
+serial.dec(bit_u32(cea_edx,4))
+serial.write(" vmcb_clean=")
+serial.dec(bit_u32(cea_edx,5))
+serial.write(" flush_by_asid=")
+serial.dec(bit_u32(cea_edx,6))
+serial.write(" decode_assists=")
+serial.dec(bit_u32(cea_edx,7))
+serial.write(" pause_filter=")
+serial.dec(bit_u32(cea_edx,10))
+serial.write(" avic=")
+serial.dec(bit_u32(cea_edx,13))
+serial.write(" v_vmsave_vmload=")
+serial.dec(bit_u32(cea_edx,15))
+serial.write(" vgif=")
+serial.dec(bit_u32(cea_edx,16))
+serial.write(" gmet=")
+serial.dec(bit_u32(cea_edx,17))
+serial.write(" vnmi=")
+serial.dec(bit_u32(cea_edx,25))
+serial.newline()
+}else{
+serial.write("cpuid.8000000A=UNSUPPORTED\n")
+}
+// 4. Intel IA32_FEATURE_CONTROL (MSR 0x3A) — read safely on all CPUs to observe behavior.
+let fc=safe_rdmsr(MSR_IA32_FEATURE_CONTROL)
+if msr_faulted(){
+serial.write("msr.IA32_FEATURE_CONTROL=GP code=")
+write_hex64(msr_err_code())
+serial.newline()
+}else{
+serial.write("msr.IA32_FEATURE_CONTROL=")
+write_hex64(fc)
+serial.write(" lock=")
+serial.dec(bit_u64(fc,0))
+serial.write(" vmx_in_smx=")
+serial.dec(bit_u64(fc,1))
+serial.write(" vmx_out_smx=")
+serial.dec(bit_u64(fc,2))
+serial.newline()
+}
+// 5. AMD VM_CR (MSR 0xC0010114) — read safely on all CPUs to observe behavior.
+let vmcr=safe_rdmsr(MSR_AMD_VM_CR)
+if msr_faulted(){
+serial.write("msr.VM_CR=GP code=")
+write_hex64(msr_err_code())
+serial.newline()
+}else{
+serial.write("msr.VM_CR=")
+write_hex64(vmcr)
+serial.write(" lock=")
+serial.dec(bit_u64(vmcr,3))
+serial.write(" svmdis=")
+serial.dec(bit_u64(vmcr,4))
+serial.newline()
+}
+// 6. Read EFER, attempt to enable EFER.SVME (bit 12), verify, test VM_HSAVE_PA, and restore.
+var svme_enabled=false
+let orig_efer=safe_rdmsr(MSR_IA32_EFER)
+if msr_faulted(){
+serial.write("msr.EFER.before=GP code=")
+write_hex64(msr_err_code())
+serial.newline()
+}else{
+serial.write("msr.EFER.before=")
+write_hex64(orig_efer)
+serial.write(" svme=")
+serial.dec(bit_u64(orig_efer,12))
+serial.newline()
+let target_efer=orig_efer|EFER_SVME
+if safe_wrmsr(MSR_IA32_EFER,target_efer){
+let after_efer=safe_rdmsr(MSR_IA32_EFER)
+if msr_faulted(){
+serial.write("msr.EFER.readback=GP code=")
+write_hex64(msr_err_code())
+serial.newline()
+}else{
+let bit_set=bit_u64(after_efer,12)
+serial.write("msr.EFER.set_svme=OK after=")
+write_hex64(after_efer)
+serial.write(" svme=")
+serial.dec(bit_set)
+serial.newline()
+if bit_set==1{
+svme_enabled=true
+}
+}
+}else{
+serial.write("msr.EFER.set_svme=GP code=")
+write_hex64(msr_err_code())
+serial.newline()
+}
+// 7. If SVME is enabled and we have a 4 KiB-aligned page, test VM_HSAVE_PA write/readback/restore.
+if svme_enabled and hsave_pa!=0 and(hsave_pa&0xFFF)==0{
+let orig_hsave=safe_rdmsr(MSR_AMD_VM_HSAVE_PA)
+let have_orig_hsave=not msr_faulted()
+if have_orig_hsave{
+serial.write("msr.VM_HSAVE_PA.before=")
+write_hex64(orig_hsave)
+serial.newline()
+}else{
+serial.write("msr.VM_HSAVE_PA.before=GP code=")
+write_hex64(msr_err_code())
+serial.newline()
+}
+if safe_wrmsr(MSR_AMD_VM_HSAVE_PA,hsave_pa){
+let rb=safe_rdmsr(MSR_AMD_VM_HSAVE_PA)
+if msr_faulted(){
+serial.write("msr.VM_HSAVE_PA.readback=GP code=")
+write_hex64(msr_err_code())
+serial.newline()
+}else{
+serial.write("msr.VM_HSAVE_PA.write=OK readback=")
+write_hex64(rb)
+serial.write(" match=")
+serial.dec(if rb==hsave_pa{1}else{0})
+serial.newline()
+}
+if have_orig_hsave{
+if safe_wrmsr(MSR_AMD_VM_HSAVE_PA,orig_hsave){
+serial.write("msr.VM_HSAVE_PA.restore=OK\n")
+}else{
+serial.write("msr.VM_HSAVE_PA.restore=GP code=")
+write_hex64(msr_err_code())
+serial.newline()
+}
+}
+}else{
+serial.write("msr.VM_HSAVE_PA.write=GP code=")
+write_hex64(msr_err_code())
+serial.newline()
+}
+}else{
+serial.write("msr.VM_HSAVE_PA=SKIPPED\n")
+}
+// Restore EFER to its original value (turns SVME back off if it was off).
+if svme_enabled{
+if safe_wrmsr(MSR_IA32_EFER,orig_efer){
+let restored=safe_rdmsr(MSR_IA32_EFER)
+if msr_faulted(){
+serial.write("msr.EFER.restore_readback=GP code=")
+write_hex64(msr_err_code())
+serial.newline()
+}else{
+serial.write("msr.EFER.restore=OK after=")
+write_hex64(restored)
+serial.write(" svme=")
+serial.dec(bit_u64(restored,12))
+serial.newline()
+}
+}else{
+serial.write("msr.EFER.restore=GP code=")
+write_hex64(msr_err_code())
+serial.newline()
+}
+}
+}
+serial.write("summary: is_amd=")
+serial.dec(if is_amd{1}else{0})
+serial.write(" is_intel=")
+serial.dec(if is_intel{1}else{0})
+serial.write(" vmx=")
+serial.dec(vmx)
+serial.write(" svm=")
+serial.dec(svm)
+serial.write(" svme_ok=")
+serial.dec(if svme_enabled{1}else{0})
+serial.newline()
+serial.write("=== HVPROBE DONE ===\n")
+// Exit cleanly in QEMU (-device isa-debug-exit,iobase=0xf4,iosize=0x04 -> status 33)
+// and fall back to UEFI shutdown / halt on real hardware or without isa-debug-exit.
+x86.out8(0xF4,0x10)
+let _=uefi.reset_system(uefi.RESET_SHUTDOWN,0)
+while true{
+x86.cli()
+x86.hlt()
+}
+}
+}

@@ -1,0 +1,1150 @@
+// 2-byte x86-64 opcode map decoder (0F xx, and VEX map 1).
+// Covers GP, system, CET, MMX, SSE/SSE2/SSE3, and AVX map-1 instructions.
+// All functions are !nopanic.
+use pkg.types
+use pkg.modrm
+use pkg.mnemonic
+fn eff_pp(p:types.Prefixes)->Int!nopanic{
+if p.has_vex{
+p.vex_pp
+}else if p.rep{
+2
+}else if p.repne{
+3
+}else if p.op_size{
+1
+}else{
+0
+}
+}
+fn vec_bits(p:types.Prefixes)->Int!nopanic{
+if p.has_vex and p.vex_l{256}else{128}
+}
+fn mn_with_vex(p:types.Prefixes,base_mn:Int)->Int!nopanic{
+if p.has_vex{mnemonic.vex_mn(base_mn)}else{base_mn}
+}
+// Helper for standard SSE/AVX binary (or VEX 3-operand) vector instructions: dst=reg, [src1=vvvv], src2=rm.
+fn dec_vec_bin(code:Bytes,start:Int,pos:Int,p:types.Prefixes,op:Int,base_mn:Int,has_nds:Bool,mem_bytes:Int)->Res[types.Insn,types.DecodeErr]!nopanic{
+let is_ymm=p.has_vex and p.vex_l
+let mb=if is_ymm and mem_bytes==16{32}else{mem_bytes}
+let m=match modrm.decode_modrm(code,start,pos,p,mb){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_sub(start)
+let mn=mn_with_vex(p,base_mn)
+let bits=vec_bits(p)
+let dst=types.reg_vec(is_ymm,m.reg)
+let src2=modrm.rm_as_vec(m,is_ymm)
+if p.has_vex and has_nds{
+let src1=types.reg_vec(is_ymm,p.vex_vvvv)
+return ok(types.make_insn3(len,p,types.OpcodeMap.Map0F,op,mn,bits,dst,src1,src2))
+}
+ok(types.make_insn2(len,p,types.OpcodeMap.Map0F,op,mn,bits,dst,src2))
+}
+// Helper for SSE/MMX/AVX integer packed instructions: 66 or VEX -> XMM/YMM, no-prefix -> MMX.
+fn dec_simd_int(code:Bytes,start:Int,pos:Int,p:types.Prefixes,op:Int,base_mn:Int,has_nds:Bool)->Res[types.Insn,types.DecodeErr]!nopanic{
+if p.has_vex{
+return dec_vec_bin(code,start,pos,p,op,base_mn,has_nds,16)
+}
+if p.op_size{
+return dec_vec_bin(code,start,pos,p,op,base_mn,false,16)
+}
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+ok(types.make_insn2(m.next_pos.wrap_sub(start),p,types.OpcodeMap.Map0F,op,base_mn,64,types.reg_mmx(m.reg_raw),modrm.rm_as_mmx(m)))
+}
+// Helper for SSE/AVX instructions with imm8: dst=reg, [src1=vvvv], src2=rm, imm8.
+fn dec_vec_imm8(code:Bytes,start:Int,pos:Int,p:types.Prefixes,op:Int,base_mn:Int,has_nds:Bool,mem_bytes:Int)->Res[types.Insn,types.DecodeErr]!nopanic{
+let is_ymm=p.has_vex and p.vex_l
+let mb=if is_ymm and mem_bytes==16{32}else{mem_bytes}
+let m=match modrm.decode_modrm(code,start,pos,p,mb){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let imm=match modrm.read_u8(code,start,m.next_pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_add(1).wrap_sub(start)
+let mn=mn_with_vex(p,base_mn)
+let bits=vec_bits(p)
+let dst=types.reg_vec(is_ymm,m.reg)
+let src2=modrm.rm_as_vec(m,is_ymm)
+let imm_op=types.op_imm(imm,8)
+if p.has_vex and has_nds{
+let src1=types.reg_vec(is_ymm,p.vex_vvvv)
+return ok(types.make_insn4(len,p,types.OpcodeMap.Map0F,op,mn,bits,dst,src1,src2,imm_op))
+}
+ok(types.make_insn3(len,p,types.OpcodeMap.Map0F,op,mn,bits,dst,src2,imm_op))
+}
+fn decode_group6(code:Bytes,start:Int,pos:Int,p:types.Prefixes)->Res[types.Insn,types.DecodeErr]!nopanic{
+let m=match modrm.decode_modrm(code,start,pos,p,2){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=match m.reg_raw{
+0=>mnemonic.MN_SLDT
+1=>mnemonic.MN_STR
+2=>mnemonic.MN_LLDT
+3=>mnemonic.MN_LTR
+4=>mnemonic.MN_VERR
+5=>mnemonic.MN_VERW
+_=>mnemonic.MN_UNKNOWN
+}
+if mn==mnemonic.MN_UNKNOWN{return err(types.DecodeErr.InvalidModrm)}
+let bits=if m.is_mem{16}else{types.op_size_default32(p)}
+ok(types.make_insn1(m.next_pos.wrap_sub(start),p,types.OpcodeMap.Map0F,0x00,mn,bits,modrm.rm_as_gpr(m,bits,p.has_rex)))
+}
+fn decode_group7(code:Bytes,start:Int,pos:Int,p:types.Prefixes)->Res[types.Insn,types.DecodeErr]!nopanic{
+let m=match modrm.decode_modrm(code,start,pos,p,0){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_sub(start)
+let map=types.OpcodeMap.Map0F
+if not m.is_mem{
+let b=(m.mod_bits<<6)|(m.reg_raw<<3)|m.rm_raw
+let mn=match b{
+0xC1=>mnemonic.MN_VMCALL
+0xC2=>mnemonic.MN_VMLAUNCH
+0xC3=>mnemonic.MN_VMRESUME
+0xC4=>mnemonic.MN_VMXOFF
+0xC8=>mnemonic.MN_MONITOR
+0xC9=>mnemonic.MN_MWAIT
+0xCA=>mnemonic.MN_CLAC
+0xCB=>mnemonic.MN_STAC
+0xD0=>mnemonic.MN_XGETBV
+0xD1=>mnemonic.MN_XSETBV
+0xD5=>mnemonic.MN_XEND
+0xD6=>mnemonic.MN_XTEST
+0xEA=>if p.rep{mnemonic.MN_SAVEPREVSSP}else{mnemonic.MN_UNKNOWN}
+0xEE=>mnemonic.MN_RDPKRU
+0xEF=>mnemonic.MN_WRPKRU
+0xF8=>mnemonic.MN_SWAPGS
+0xF9=>mnemonic.MN_RDTSCP
+_=>mnemonic.MN_UNKNOWN
+}
+if mn!=mnemonic.MN_UNKNOWN{
+return ok(types.make_insn0(len,p,map,0x01,mn,0))
+}
+if m.reg_raw==4{
+let bits=types.op_size_default32(p)
+return ok(types.make_insn1(len,p,map,0x01,mnemonic.MN_SMSW,bits,modrm.rm_as_gpr(m,bits,p.has_rex)))
+}
+if m.reg_raw==6{
+return ok(types.make_insn1(len,p,map,0x01,mnemonic.MN_LMSW,16,modrm.rm_as_gpr(m,16,p.has_rex)))
+}
+return err(types.DecodeErr.InvalidModrm)
+}
+let mn=match m.reg_raw{
+0=>mnemonic.MN_SGDT
+1=>mnemonic.MN_SIDT
+2=>mnemonic.MN_LGDT
+3=>mnemonic.MN_LIDT
+4=>mnemonic.MN_SMSW
+5=>if p.rep{mnemonic.MN_RSTORSSP}else{mnemonic.MN_UNKNOWN}
+6=>mnemonic.MN_LMSW
+7=>mnemonic.MN_INVLPG
+_=>mnemonic.MN_UNKNOWN
+}
+if mn==mnemonic.MN_UNKNOWN{return err(types.DecodeErr.InvalidModrm)}
+ok(types.make_insn1(len,p,map,0x01,mn,0,types.op_mem(m.mem)))
+}
+fn decode_group15(code:Bytes,start:Int,pos:Int,p:types.Prefixes)->Res[types.Insn,types.DecodeErr]!nopanic{
+let m=match modrm.decode_modrm(code,start,pos,p,0){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_sub(start)
+let map=types.OpcodeMap.Map0F
+if not m.is_mem{
+if p.rep and m.reg_raw<=3{
+let bits=if types.rex_w(p){64}else{32}
+let mn=match m.reg_raw{
+0=>mnemonic.MN_RDFSBASE
+1=>mnemonic.MN_RDGSBASE
+2=>mnemonic.MN_WRFSBASE
+_=>mnemonic.MN_WRGSBASE
+}
+return ok(types.make_insn1(len,p,map,0xAE,mn,bits,types.reg_gpr(bits,m.rm_reg,p.has_rex)))
+}
+if p.rep and m.reg_raw==5{
+let bits=if types.rex_w(p){64}else{32}
+let mn=if bits==64{mnemonic.MN_INCSSPQ}else{mnemonic.MN_INCSSPD}
+return ok(types.make_insn1(len,p,map,0xAE,mn,bits,types.reg_gpr(bits,m.rm_reg,p.has_rex)))
+}
+if m.reg_raw==5{return ok(types.make_insn0(len,p,map,0xAE,mnemonic.MN_LFENCE,0))}
+if m.reg_raw==6{return ok(types.make_insn0(len,p,map,0xAE,mnemonic.MN_MFENCE,0))}
+if m.reg_raw==7{return ok(types.make_insn0(len,p,map,0xAE,mnemonic.MN_SFENCE,0))}
+return err(types.DecodeErr.InvalidModrm)
+}
+if p.has_vex{
+if m.reg_raw==2{return ok(types.make_insn1(len,p,map,0xAE,mnemonic.MN_VLDMXCSR,32,types.op_mem(m.mem)))}
+if m.reg_raw==3{return ok(types.make_insn1(len,p,map,0xAE,mnemonic.MN_VSTMXCSR,32,types.op_mem(m.mem)))}
+return err(types.DecodeErr.InvalidModrm)
+}
+let mn=match m.reg_raw{
+0=>mnemonic.MN_FXSAVE
+1=>mnemonic.MN_FXRSTOR
+2=>mnemonic.MN_LDMXCSR
+3=>mnemonic.MN_STMXCSR
+4=>mnemonic.MN_XSAVE
+5=>mnemonic.MN_XRSTOR
+6=>if p.op_size{mnemonic.MN_CLWB}else{mnemonic.MN_XSAVEOPT}
+_=>if p.op_size{mnemonic.MN_CLFLUSHOPT}else{mnemonic.MN_CLFLUSH}
+}
+ok(types.make_insn1(len,p,map,0xAE,mn,0,types.op_mem(m.mem)))
+}
+pub fn decode_0f(code:Bytes,start:Int,pos:Int,p:types.Prefixes,op:Int)->Res[types.Insn,types.DecodeErr]!nopanic{
+let op32=types.op_size_default32(p)
+let map=types.OpcodeMap.Map0F
+let pp=eff_pp(p)
+let is_ymm=p.has_vex and p.vex_l
+// 0x00..0x0F: System & misc
+if op==0x00{return decode_group6(code,start,pos,p)}
+if op==0x01{return decode_group7(code,start,pos,p)}
+if op==0x02 or op==0x03{
+let m=match modrm.decode_modrm(code,start,pos,p,2){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=if op==0x02{mnemonic.MN_LAR}else{mnemonic.MN_LSL}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn,op32,types.reg_gpr(op32,m.reg,p.has_rex),modrm.rm_as_gpr(m,if m.is_mem{16}else{op32},p.has_rex)))
+}
+if op==0x05{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_SYSCALL,0))}
+if op==0x06{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_CLTS,0))}
+if op==0x07{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_SYSRET,0))}
+if op==0x08{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_INVD,0))}
+if op==0x09{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_WBINVD,0))}
+if op==0x0B{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_UD2,0))}
+if op==0x0D{
+let m=match modrm.decode_modrm(code,start,pos,p,1){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=if m.reg_raw==1{mnemonic.MN_PREFETCHW}else{mnemonic.MN_NOP}
+return ok(types.make_insn1(m.next_pos.wrap_sub(start),p,map,op,mn,8,modrm.rm_as_gpr(m,8,p.has_rex)))
+}
+// 0x10..0x17: SSE/AVX FP moves
+if op==0x10 or op==0x11{
+let base_mn=match pp{
+0=>mnemonic.MN_MOVUPS
+1=>mnemonic.MN_MOVUPD
+2=>mnemonic.MN_MOVSS
+_=>mnemonic.MN_MOVSD
+}
+let mb=if pp==2{4}else if pp==3{8}else if is_ymm{32}else{16}
+let m=match modrm.decode_modrm(code,start,pos,p,mb){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_sub(start)
+let mn=mn_with_vex(p,base_mn)
+let bits=if pp==2{32}else if pp==3{64}else{vec_bits(p)}
+let r_op=types.reg_vec(is_ymm,m.reg)
+let rm_op=modrm.rm_as_vec(m,is_ymm)
+if p.has_vex and not m.is_mem and(pp==2 or pp==3){
+let v_op=types.reg_vec(false,p.vex_vvvv)
+if op==0x10{
+return ok(types.make_insn3(len,p,map,op,mn,bits,r_op,v_op,rm_op))
+}
+return ok(types.make_insn3(len,p,map,op,mn,bits,rm_op,v_op,r_op))
+}
+if op==0x10{
+return ok(types.make_insn2(len,p,map,op,mn,bits,r_op,rm_op))
+}
+return ok(types.make_insn2(len,p,map,op,mn,bits,rm_op,r_op))
+}
+if op==0x12 or op==0x13{
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_sub(start)
+let r_op=types.reg_vec(is_ymm,m.reg)
+let rm_op=modrm.rm_as_vec(m,is_ymm)
+if op==0x13{
+let base_mn=if pp==1{mnemonic.MN_MOVLPD}else{mnemonic.MN_MOVLPS}
+return ok(types.make_insn2(len,p,map,op,mn_with_vex(p,base_mn),64,rm_op,r_op))
+}
+if pp==2{
+return ok(types.make_insn2(len,p,map,op,mn_with_vex(p,mnemonic.MN_MOVSLDUP),vec_bits(p),r_op,rm_op))
+}
+if pp==3{
+return ok(types.make_insn2(len,p,map,op,mn_with_vex(p,mnemonic.MN_MOVDDUP),vec_bits(p),r_op,rm_op))
+}
+let base_mn=if pp==1{
+mnemonic.MN_MOVLPD
+}else if m.is_mem{
+mnemonic.MN_MOVLPS
+}else{
+mnemonic.MN_MOVHLPS
+}
+if p.has_vex{
+return ok(types.make_insn3(len,p,map,op,mn_with_vex(p,base_mn),128,r_op,types.reg_vec(false,p.vex_vvvv),rm_op))
+}
+return ok(types.make_insn2(len,p,map,op,base_mn,64,r_op,rm_op))
+}
+if op==0x14 or op==0x15{
+let base_mn=if op==0x14{
+if pp==1{mnemonic.MN_UNPCKLPD}else{mnemonic.MN_UNPCKLPS}
+}else{
+if pp==1{mnemonic.MN_UNPCKHPD}else{mnemonic.MN_UNPCKHPS}
+}
+return dec_vec_bin(code,start,pos,p,op,base_mn,true,16)
+}
+if op==0x16 or op==0x17{
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_sub(start)
+let r_op=types.reg_vec(is_ymm,m.reg)
+let rm_op=modrm.rm_as_vec(m,is_ymm)
+if op==0x17{
+let base_mn=if pp==1{mnemonic.MN_MOVHPD}else{mnemonic.MN_MOVHPS}
+return ok(types.make_insn2(len,p,map,op,mn_with_vex(p,base_mn),64,rm_op,r_op))
+}
+if pp==2{
+return ok(types.make_insn2(len,p,map,op,mn_with_vex(p,mnemonic.MN_MOVSHDUP),vec_bits(p),r_op,rm_op))
+}
+let base_mn=if pp==1{
+mnemonic.MN_MOVHPD
+}else if m.is_mem{
+mnemonic.MN_MOVHPS
+}else{
+mnemonic.MN_MOVLHPS
+}
+if p.has_vex{
+return ok(types.make_insn3(len,p,map,op,mn_with_vex(p,base_mn),128,r_op,types.reg_vec(false,p.vex_vvvv),rm_op))
+}
+return ok(types.make_insn2(len,p,map,op,base_mn,64,r_op,rm_op))
+}
+// 0x18..0x1F: PREFETCH, ENDBR64/32, multi-byte NOPs
+if op==0x18{
+let m=match modrm.decode_modrm(code,start,pos,p,1){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=if m.is_mem{
+match m.reg_raw{
+0=>mnemonic.MN_PREFETCHNTA
+1=>mnemonic.MN_PREFETCHT0
+2=>mnemonic.MN_PREFETCHT1
+3=>mnemonic.MN_PREFETCHT2
+_=>mnemonic.MN_NOP
+}
+}else{
+mnemonic.MN_NOP
+}
+return ok(types.make_insn1(m.next_pos.wrap_sub(start),p,map,op,mn,8,modrm.rm_as_gpr(m,8,p.has_rex)))
+}
+if op>=0x19 and op<=0x1F{
+if op==0x1E and p.rep{
+let peek=match modrm.read_u8(code,start,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+if peek==0xFA{
+return ok(types.make_insn0(pos.wrap_add(1).wrap_sub(start),p,map,op,mnemonic.MN_ENDBR64,0))
+}
+if peek==0xFB{
+return ok(types.make_insn0(pos.wrap_add(1).wrap_sub(start),p,map,op,mnemonic.MN_ENDBR32,0))
+}
+if(peek&0xF8)==0xC8{
+let bits=if types.rex_w(p){64}else{32}
+let mn=if bits==64{mnemonic.MN_RDSSPQ}else{mnemonic.MN_RDSSPD}
+let ridx=(peek&7)|types.rex_b(p)
+return ok(types.make_insn1(pos.wrap_add(1).wrap_sub(start),p,map,op,mn,bits,types.reg_gpr(bits,ridx,p.has_rex)))
+}
+}
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn1(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_NOP,op32,modrm.rm_as_gpr(m,op32,p.has_rex)))
+}
+// 0x20..0x23: MOV CR/DR
+if op>=0x20 and op<=0x23{
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let gpr=types.reg_gpr(64,m.rm_reg,p.has_rex)
+let sys_r=if op==0x20 or op==0x22{types.reg_cr(m.reg)}else{types.reg_dr(m.reg)}
+let len=m.next_pos.wrap_sub(start)
+if op==0x20 or op==0x21{
+return ok(types.make_insn2(len,p,map,op,mnemonic.MN_MOV,64,gpr,sys_r))
+}
+return ok(types.make_insn2(len,p,map,op,mnemonic.MN_MOV,64,sys_r,gpr))
+}
+// 0x28..0x2F: MOVAPS/APD, CVT*, MOVNTPS/PD, UCOMISS/SD, COMISS/SD
+if op==0x28 or op==0x29{
+let base_mn=if pp==1{mnemonic.MN_MOVAPD}else{mnemonic.MN_MOVAPS}
+let m=match modrm.decode_modrm(code,start,pos,p,if is_ymm{32}else{16}){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_sub(start)
+let r_op=types.reg_vec(is_ymm,m.reg)
+let rm_op=modrm.rm_as_vec(m,is_ymm)
+if op==0x28{
+return ok(types.make_insn2(len,p,map,op,mn_with_vex(p,base_mn),vec_bits(p),r_op,rm_op))
+}
+return ok(types.make_insn2(len,p,map,op,mn_with_vex(p,base_mn),vec_bits(p),rm_op,r_op))
+}
+if op==0x2A{
+let gbits=if types.rex_w(p){64}else{32}
+if pp==2 or pp==3{
+let base_mn=if pp==2{mnemonic.MN_CVTSI2SS}else{mnemonic.MN_CVTSI2SD}
+let m=match modrm.decode_modrm(code,start,pos,p,gbits>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_sub(start)
+let dst=types.reg_vec(false,m.reg)
+let src=modrm.rm_as_gpr(m,gbits,p.has_rex)
+if p.has_vex{
+return ok(types.make_insn3(len,p,map,op,mn_with_vex(p,base_mn),gbits,dst,types.reg_vec(false,p.vex_vvvv),src))
+}
+return ok(types.make_insn2(len,p,map,op,base_mn,gbits,dst,src))
+}
+let base_mn=if pp==1{mnemonic.MN_CVTPI2PD}else{mnemonic.MN_CVTPI2PS}
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,base_mn,128,types.reg_vec(false,m.reg),modrm.rm_as_mmx(m)))
+}
+if op==0x2B{
+let base_mn=if pp==1{mnemonic.MN_MOVNTPD}else{mnemonic.MN_MOVNTPS}
+let m=match modrm.decode_modrm(code,start,pos,p,if is_ymm{32}else{16}){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn_with_vex(p,base_mn),vec_bits(p),modrm.rm_as_vec(m,is_ymm),types.reg_vec(is_ymm,m.reg)))
+}
+if op==0x2C or op==0x2D{
+let gbits=if types.rex_w(p){64}else{32}
+if pp==2 or pp==3{
+let base_mn=if op==0x2C{
+if pp==2{mnemonic.MN_CVTTSS2SI}else{mnemonic.MN_CVTTSD2SI}
+}else{
+if pp==2{mnemonic.MN_CVTSS2SI}else{mnemonic.MN_CVTSD2SI}
+}
+let m=match modrm.decode_modrm(code,start,pos,p,if pp==2{4}else{8}){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn_with_vex(p,base_mn),gbits,types.reg_gpr(gbits,m.reg,p.has_rex),modrm.rm_as_vec(m,false)))
+}
+let base_mn=if op==0x2C{
+if pp==1{mnemonic.MN_CVTTPD2PI}else{mnemonic.MN_CVTTPS2PI}
+}else{
+if pp==1{mnemonic.MN_CVTPD2PI}else{mnemonic.MN_CVTPS2PI}
+}
+let m=match modrm.decode_modrm(code,start,pos,p,if pp==1{16}else{8}){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,base_mn,64,types.reg_mmx(m.reg_raw),modrm.rm_as_vec(m,false)))
+}
+if op==0x2E or op==0x2F{
+let base_mn=if op==0x2E{
+if pp==1{mnemonic.MN_UCOMISD}else{mnemonic.MN_UCOMISS}
+}else{
+if pp==1{mnemonic.MN_COMISD}else{mnemonic.MN_COMISS}
+}
+return dec_vec_bin(code,start,pos,p,op,base_mn,false,if pp==1{8}else{4})
+}
+// 0x30..0x35: MSR, RDTSC, SYSENTER/SYSEXIT
+if op==0x30{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_WRMSR,0))}
+if op==0x31{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_RDTSC,0))}
+if op==0x32{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_RDMSR,0))}
+if op==0x33{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_RDPMC,0))}
+if op==0x34{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_SYSENTER,0))}
+if op==0x35{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_SYSEXIT,0))}
+// 0x40..0x4F: CMOVcc (non-VEX) or VEX opmask logic (0x41..0x4B)
+if op>=0x40 and op<=0x4F{
+if p.has_vex{
+let m=match modrm.decode_modrm(code,start,pos,p,0){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_sub(start)
+let kdst=types.reg_gpr(64,m.reg&7,false)
+let ksrc1=types.reg_gpr(64,p.vex_vvvv&7,false)
+let ksrc2=types.reg_gpr(64,m.rm_reg&7,false)
+let is_q=p.vex_w
+let is_66=p.vex_pp==1
+if op==0x41{
+let mn=if is_66{if is_q{mnemonic.MN_KANDD}else{mnemonic.MN_KANDB}}else{if is_q{mnemonic.MN_KANDQ}else{mnemonic.MN_KANDW}}
+return ok(types.make_insn3(len,p,map,op,mn,64,kdst,ksrc1,ksrc2))
+}
+if op==0x42{
+let mn=if is_66{if is_q{mnemonic.MN_KANDND}else{mnemonic.MN_KANDNB}}else{if is_q{mnemonic.MN_KANDNQ}else{mnemonic.MN_KANDNW}}
+return ok(types.make_insn3(len,p,map,op,mn,64,kdst,ksrc1,ksrc2))
+}
+if op==0x44{
+let mn=if is_66{if is_q{mnemonic.MN_KNOTD}else{mnemonic.MN_KNOTB}}else{if is_q{mnemonic.MN_KNOTQ}else{mnemonic.MN_KNOTW}}
+return ok(types.make_insn2(len,p,map,op,mn,64,kdst,ksrc2))
+}
+if op==0x45{
+let mn=if is_66{if is_q{mnemonic.MN_KORD}else{mnemonic.MN_KORB}}else{if is_q{mnemonic.MN_KORQ}else{mnemonic.MN_KORW}}
+return ok(types.make_insn3(len,p,map,op,mn,64,kdst,ksrc1,ksrc2))
+}
+if op==0x46{
+let mn=if is_66{if is_q{mnemonic.MN_KXNORD}else{mnemonic.MN_KXNORB}}else{if is_q{mnemonic.MN_KXNORQ}else{mnemonic.MN_KXNORW}}
+return ok(types.make_insn3(len,p,map,op,mn,64,kdst,ksrc1,ksrc2))
+}
+if op==0x47{
+let mn=if is_66{if is_q{mnemonic.MN_KXORD}else{mnemonic.MN_KXORB}}else{if is_q{mnemonic.MN_KXORQ}else{mnemonic.MN_KXORW}}
+return ok(types.make_insn3(len,p,map,op,mn,64,kdst,ksrc1,ksrc2))
+}
+if op==0x4A{
+let mn=if is_66{if is_q{mnemonic.MN_KADDD}else{mnemonic.MN_KADDB}}else{if is_q{mnemonic.MN_KADDQ}else{mnemonic.MN_KADDW}}
+return ok(types.make_insn3(len,p,map,op,mn,64,kdst,ksrc1,ksrc2))
+}
+if op==0x4B{
+let mn=if is_66{mnemonic.MN_KUNPCKBW}else if is_q{mnemonic.MN_KUNPCKDQ}else{mnemonic.MN_KUNPCKWD}
+return ok(types.make_insn3(len,p,map,op,mn,64,kdst,ksrc1,ksrc2))
+}
+return err(types.DecodeErr.InvalidOpcode)
+}
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=mnemonic.MN_CMOVO.wrap_add(op&15)
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn,op32,types.reg_gpr(op32,m.reg,p.has_rex),modrm.rm_as_gpr(m,op32,p.has_rex)))
+}
+// 0x50..0x5F: SSE/AVX FP math & logic
+if op==0x50{
+let base_mn=if pp==1{mnemonic.MN_MOVMSKPD}else{mnemonic.MN_MOVMSKPS}
+let m=match modrm.decode_modrm(code,start,pos,p,0){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn_with_vex(p,base_mn),32,types.reg_gpr(32,m.reg,p.has_rex),modrm.rm_as_vec(m,is_ymm)))
+}
+if op==0x51{
+let base_mn=match pp{
+0=>mnemonic.MN_SQRTPS
+1=>mnemonic.MN_SQRTPD
+2=>mnemonic.MN_SQRTSS
+_=>mnemonic.MN_SQRTSD
+}
+let mb=if pp==2{4}else if pp==3{8}else{16}
+return dec_vec_bin(code,start,pos,p,op,base_mn,pp==2 or pp==3,mb)
+}
+if op==0x52 or op==0x53{
+let base_mn=if op==0x52{
+if pp==2{mnemonic.MN_RSQRTSS}else{mnemonic.MN_RSQRTPS}
+}else{
+if pp==2{mnemonic.MN_RCPSS}else{mnemonic.MN_RCPPS}
+}
+return dec_vec_bin(code,start,pos,p,op,base_mn,pp==2,if pp==2{4}else{16})
+}
+if op>=0x54 and op<=0x57{
+let base_mn=if op==0x54{
+if pp==1{mnemonic.MN_ANDPD}else{mnemonic.MN_ANDPS}
+}else if op==0x55{
+if pp==1{mnemonic.MN_ANDNPD}else{mnemonic.MN_ANDNPS}
+}else if op==0x56{
+if pp==1{mnemonic.MN_ORPD}else{mnemonic.MN_ORPS}
+}else{
+if pp==1{mnemonic.MN_XORPD}else{mnemonic.MN_XORPS}
+}
+return dec_vec_bin(code,start,pos,p,op,base_mn,true,16)
+}
+if op>=0x58 and op<=0x5F{
+let base_mn=if op==0x58{
+match pp{0=>mnemonic.MN_ADDPS
+1=>mnemonic.MN_ADDPD
+2=>mnemonic.MN_ADDSS
+_=>mnemonic.MN_ADDSD}
+}else if op==0x59{
+match pp{0=>mnemonic.MN_MULPS
+1=>mnemonic.MN_MULPD
+2=>mnemonic.MN_MULSS
+_=>mnemonic.MN_MULSD}
+}else if op==0x5A{
+match pp{0=>mnemonic.MN_CVTPS2PD
+1=>mnemonic.MN_CVTPD2PS
+2=>mnemonic.MN_CVTSS2SD
+_=>mnemonic.MN_CVTSD2SS}
+}else if op==0x5B{
+match pp{0=>mnemonic.MN_CVTDQ2PS
+1=>mnemonic.MN_CVTPS2DQ
+_=>mnemonic.MN_CVTTPS2DQ}
+}else if op==0x5C{
+match pp{0=>mnemonic.MN_SUBPS
+1=>mnemonic.MN_SUBPD
+2=>mnemonic.MN_SUBSS
+_=>mnemonic.MN_SUBSD}
+}else if op==0x5D{
+match pp{0=>mnemonic.MN_MINPS
+1=>mnemonic.MN_MINPD
+2=>mnemonic.MN_MINSS
+_=>mnemonic.MN_MINSD}
+}else if op==0x5E{
+match pp{0=>mnemonic.MN_DIVPS
+1=>mnemonic.MN_DIVPD
+2=>mnemonic.MN_DIVSS
+_=>mnemonic.MN_DIVSD}
+}else{
+match pp{0=>mnemonic.MN_MAXPS
+1=>mnemonic.MN_MAXPD
+2=>mnemonic.MN_MAXSS
+_=>mnemonic.MN_MAXSD}
+}
+let has_nds=if op==0x5B{false}else if op==0x5A{pp==2 or pp==3}else{true}
+let mb=if pp==2{4}else if pp==3{8}else{16}
+return dec_vec_bin(code,start,pos,p,op,base_mn,has_nds,mb)
+}
+// 0x60..0x6D: Packed integer unpack, pack, compare
+if op>=0x60 and op<=0x6D{
+let base_mn=match op{
+0x60=>mnemonic.MN_PUNPCKLBW
+0x61=>mnemonic.MN_PUNPCKLWD
+0x62=>mnemonic.MN_PUNPCKLDQ
+0x63=>mnemonic.MN_PACKSSWB
+0x64=>mnemonic.MN_PCMPGTB
+0x65=>mnemonic.MN_PCMPGTW
+0x66=>mnemonic.MN_PCMPGTD
+0x67=>mnemonic.MN_PACKUSWB
+0x68=>mnemonic.MN_PUNPCKHBW
+0x69=>mnemonic.MN_PUNPCKHWD
+0x6A=>mnemonic.MN_PUNPCKHDQ
+0x6B=>mnemonic.MN_PACKSSDW
+0x6C=>mnemonic.MN_PUNPCKLQDQ
+_=>mnemonic.MN_PUNPCKHQDQ
+}
+return dec_simd_int(code,start,pos,p,op,base_mn,true)
+}
+// 0x6E: MOVD/MOVQ xmm/mm, r/m32/64; 0x7E: MOVD/MOVQ r/m32/64, xmm/mm (or F3: MOVQ xmm, xmm/m64)
+if op==0x6E{
+let gbits=if types.rex_w(p){64}else{32}
+let base_mn=if gbits==64{mnemonic.MN_MOVQ}else{mnemonic.MN_MOVD}
+let m=match modrm.decode_modrm(code,start,pos,p,gbits>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let dst=if p.has_vex or p.op_size{types.reg_vec(false,m.reg)}else{types.reg_mmx(m.reg_raw)}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn_with_vex(p,base_mn),gbits,dst,modrm.rm_as_gpr(m,gbits,p.has_rex)))
+}
+if op==0x6F or op==0x7F{
+if pp==2 or pp==1 or p.has_vex{
+let base_mn=if pp==2{mnemonic.MN_MOVDQU}else{mnemonic.MN_MOVDQA}
+let m=match modrm.decode_modrm(code,start,pos,p,if is_ymm{32}else{16}){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let r_op=types.reg_vec(is_ymm,m.reg)
+let rm_op=modrm.rm_as_vec(m,is_ymm)
+if op==0x6F{
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn_with_vex(p,base_mn),vec_bits(p),r_op,rm_op))
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn_with_vex(p,base_mn),vec_bits(p),rm_op,r_op))
+}
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let r_op=types.reg_mmx(m.reg_raw)
+let rm_op=modrm.rm_as_mmx(m)
+if op==0x6F{
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_MOVQ,64,r_op,rm_op))
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_MOVQ,64,rm_op,r_op))
+}
+// 0x70: PSHUFD/PSHUFHW/PSHUFLW/PSHUFW imm8
+if op==0x70{
+let base_mn=match pp{
+1=>mnemonic.MN_PSHUFD
+2=>mnemonic.MN_PSHUFHW
+3=>mnemonic.MN_PSHUFLW
+_=>mnemonic.MN_PSHUFW
+}
+if pp==0 and not p.has_vex{
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let imm=match modrm.read_u8(code,start,m.next_pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn3(m.next_pos.wrap_add(1).wrap_sub(start),p,map,op,base_mn,64,types.reg_mmx(m.reg_raw),modrm.rm_as_mmx(m),types.op_imm(imm,8)))
+}
+return dec_vec_imm8(code,start,pos,p,op,base_mn,false,16)
+}
+// 0x71, 0x72, 0x73: Group 12/13/14 packed shift by imm8
+if op>=0x71 and op<=0x73{
+let m=match modrm.decode_modrm(code,start,pos,p,0){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let imm=match modrm.read_u8(code,start,m.next_pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let base_mn=if op==0x71{
+match m.reg_raw{2=>mnemonic.MN_PSRLW
+4=>mnemonic.MN_PSRAW
+6=>mnemonic.MN_PSLLW
+_=>mnemonic.MN_UNKNOWN}
+}else if op==0x72{
+match m.reg_raw{2=>mnemonic.MN_PSRLD
+4=>mnemonic.MN_PSRAD
+6=>mnemonic.MN_PSLLD
+_=>mnemonic.MN_UNKNOWN}
+}else{
+match m.reg_raw{2=>mnemonic.MN_PSRLQ
+3=>mnemonic.MN_PSRLDQ
+6=>mnemonic.MN_PSLLQ
+7=>mnemonic.MN_PSLLDQ
+_=>mnemonic.MN_UNKNOWN}
+}
+if base_mn==mnemonic.MN_UNKNOWN{return err(types.DecodeErr.InvalidModrm)}
+let len=m.next_pos.wrap_add(1).wrap_sub(start)
+let imm_op=types.op_imm(imm,8)
+if p.has_vex{
+let dst=types.reg_vec(is_ymm,p.vex_vvvv)
+let src=types.reg_vec(is_ymm,m.rm_reg)
+return ok(types.make_insn3(len,p,map,op,mn_with_vex(p,base_mn),vec_bits(p),dst,src,imm_op))
+}
+if p.op_size{
+return ok(types.make_insn2(len,p,map,op,base_mn,128,types.reg_vec(false,m.rm_reg),imm_op))
+}
+return ok(types.make_insn2(len,p,map,op,base_mn,64,types.reg_mmx(m.rm_raw),imm_op))
+}
+// 0x74..0x76: PCMPEQB/W/D
+if op>=0x74 and op<=0x76{
+let base_mn=if op==0x74{mnemonic.MN_PCMPEQB}else if op==0x75{mnemonic.MN_PCMPEQW}else{mnemonic.MN_PCMPEQD}
+return dec_simd_int(code,start,pos,p,op,base_mn,true)
+}
+// 0x77: EMMS / VZEROUPPER / VZEROALL
+if op==0x77{
+let mn=if p.has_vex{
+if p.vex_l{mnemonic.MN_VZEROALL}else{mnemonic.MN_VZEROUPPER}
+}else{
+mnemonic.MN_EMMS
+}
+return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mn,0))
+}
+// 0x7C, 0x7D: HADDPS/PD, HSUBPS/PD
+if op==0x7C or op==0x7D{
+let base_mn=if op==0x7C{
+if pp==3{mnemonic.MN_HADDPS}else{mnemonic.MN_HADDPD}
+}else{
+if pp==3{mnemonic.MN_HSUBPS}else{mnemonic.MN_HSUBPD}
+}
+return dec_vec_bin(code,start,pos,p,op,base_mn,true,16)
+}
+// 0x7E: MOVD/MOVQ
+if op==0x7E{
+if pp==2{
+return dec_vec_bin(code,start,pos,p,op,mnemonic.MN_MOVQ,false,8)
+}
+let gbits=if types.rex_w(p){64}else{32}
+let base_mn=if gbits==64{mnemonic.MN_MOVQ}else{mnemonic.MN_MOVD}
+let m=match modrm.decode_modrm(code,start,pos,p,gbits>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let src=if p.has_vex or p.op_size{types.reg_vec(false,m.reg)}else{types.reg_mmx(m.reg_raw)}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn_with_vex(p,base_mn),gbits,modrm.rm_as_gpr(m,gbits,p.has_rex),src))
+}
+// 0x80..0x8F: Jcc rel32 (or rel16 with 66h)
+if op>=0x80 and op<=0x8F{
+let mn=mnemonic.MN_JO.wrap_add(op&15)
+if p.op_size and not types.rex_w(p){
+let d=match modrm.read_i16(code,start,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn1(pos.wrap_add(2).wrap_sub(start),p,map,op,mn,16,types.op_rel(d,16)))
+}
+let d=match modrm.read_i32(code,start,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn1(pos.wrap_add(4).wrap_sub(start),p,map,op,mn,64,types.op_rel(d,32)))
+}
+// 0x90..0x9F: SETcc (non-VEX) or VEX opmask kmov/kortest/ktest (0x90..0x99)
+if op>=0x90 and op<=0x9F{
+if p.has_vex{
+let mb=if p.vex_pp==1{if p.vex_w{4}else{1}}else{if p.vex_w{8}else{2}}
+let m=match modrm.decode_modrm(code,start,pos,p,mb){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_sub(start)
+let gbits=if p.vex_w{64}else{32}
+if op==0x90 or op==0x91{
+let mn=if p.vex_pp==1{if p.vex_w{mnemonic.MN_KMOVD}else{mnemonic.MN_KMOVB}}else{if p.vex_w{mnemonic.MN_KMOVQ}else{mnemonic.MN_KMOVW}}
+let kreg=types.reg_gpr(64,m.reg&7,false)
+let rm_op=if m.is_mem{types.op_mem(m.mem)}else{types.reg_gpr(64,m.rm_reg&7,false)}
+if op==0x90{
+return ok(types.make_insn2(len,p,map,op,mn,mb<<3,kreg,rm_op))
+}
+return ok(types.make_insn2(len,p,map,op,mn,mb<<3,rm_op,kreg))
+}
+if op==0x92 or op==0x93{
+let mn=if p.vex_pp==3{if p.vex_w{mnemonic.MN_KMOVQ}else{mnemonic.MN_KMOVD}}else if p.vex_pp==1{mnemonic.MN_KMOVB}else{mnemonic.MN_KMOVW}
+let r1=types.reg_gpr(gbits,m.reg,true)
+let r2=types.reg_gpr(gbits,m.rm_reg,true)
+return ok(types.make_insn2(len,p,map,op,mn,gbits,r1,r2))
+}
+if op==0x98 or op==0x99{
+let mn=if op==0x98{
+if p.vex_pp==1{if p.vex_w{mnemonic.MN_KORTESTD}else{mnemonic.MN_KORTESTB}}else{if p.vex_w{mnemonic.MN_KORTESTQ}else{mnemonic.MN_KORTESTW}}
+}else{
+if p.vex_pp==1{if p.vex_w{mnemonic.MN_KTESTD}else{mnemonic.MN_KTESTB}}else{if p.vex_w{mnemonic.MN_KTESTQ}else{mnemonic.MN_KTESTW}}
+}
+return ok(types.make_insn2(len,p,map,op,mn,mb<<3,types.reg_gpr(64,m.reg&7,false),types.reg_gpr(64,m.rm_reg&7,false)))
+}
+return err(types.DecodeErr.InvalidOpcode)
+}
+let m=match modrm.decode_modrm(code,start,pos,p,1){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=mnemonic.MN_SETO.wrap_add(op&15)
+return ok(types.make_insn1(m.next_pos.wrap_sub(start),p,map,op,mn,8,modrm.rm_as_gpr(m,8,p.has_rex)))
+}
+// 0xA0..0xAF
+if op==0xA0{return ok(types.make_insn1(pos.wrap_sub(start),p,map,op,mnemonic.MN_PUSH,64,types.reg_sreg(4)))}
+if op==0xA1{return ok(types.make_insn1(pos.wrap_sub(start),p,map,op,mnemonic.MN_POP,64,types.reg_sreg(4)))}
+if op==0xA2{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_CPUID,0))}
+if op==0xA3 or op==0xAB or op==0xB3 or op==0xBB{
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=if op==0xA3{mnemonic.MN_BT}else if op==0xAB{mnemonic.MN_BTS}else if op==0xB3{mnemonic.MN_BTR}else{mnemonic.MN_BTC}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn,op32,modrm.rm_as_gpr(m,op32,p.has_rex),types.reg_gpr(op32,m.reg,p.has_rex)))
+}
+if op==0xA4 or op==0xAC{
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let imm=match modrm.read_u8(code,start,m.next_pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=if op==0xA4{mnemonic.MN_SHLD}else{mnemonic.MN_SHRD}
+return ok(types.make_insn3(m.next_pos.wrap_add(1).wrap_sub(start),p,map,op,mn,op32,modrm.rm_as_gpr(m,op32,p.has_rex),types.reg_gpr(op32,m.reg,p.has_rex),types.op_imm(imm,8)))
+}
+if op==0xA5 or op==0xAD{
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=if op==0xA5{mnemonic.MN_SHLD}else{mnemonic.MN_SHRD}
+return ok(types.make_insn3(m.next_pos.wrap_sub(start),p,map,op,mn,op32,modrm.rm_as_gpr(m,op32,p.has_rex),types.reg_gpr(op32,m.reg,p.has_rex),types.reg_gpr(8,1,false)))
+}
+if op==0xA8{return ok(types.make_insn1(pos.wrap_sub(start),p,map,op,mnemonic.MN_PUSH,64,types.reg_sreg(5)))}
+if op==0xA9{return ok(types.make_insn1(pos.wrap_sub(start),p,map,op,mnemonic.MN_POP,64,types.reg_sreg(5)))}
+if op==0xAA{return ok(types.make_insn0(pos.wrap_sub(start),p,map,op,mnemonic.MN_RSM,0))}
+if op==0xAE{return decode_group15(code,start,pos,p)}
+if op==0xAF{
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_IMUL,op32,types.reg_gpr(op32,m.reg,p.has_rex),modrm.rm_as_gpr(m,op32,p.has_rex)))
+}
+// 0xB0..0xBF
+if op==0xB0 or op==0xB1{
+let bits=if op==0xB0{8}else{op32}
+let m=match modrm.decode_modrm(code,start,pos,p,bits>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_CMPXCHG,bits,modrm.rm_as_gpr(m,bits,p.has_rex),types.reg_gpr(bits,m.reg,p.has_rex)))
+}
+if op==0xB2 or op==0xB4 or op==0xB5{
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=if op==0xB2{mnemonic.MN_LSS}else if op==0xB4{mnemonic.MN_LFS}else{mnemonic.MN_LGS}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn,op32,types.reg_gpr(op32,m.reg,p.has_rex),types.op_mem(m.mem)))
+}
+if op==0xB6 or op==0xB7 or op==0xBE or op==0xBF{
+let src_bits=if op==0xB6 or op==0xBE{8}else{16}
+let mn=if op==0xB6 or op==0xB7{mnemonic.MN_MOVZX}else{mnemonic.MN_MOVSX}
+let m=match modrm.decode_modrm(code,start,pos,p,src_bits>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn,op32,types.reg_gpr(op32,m.reg,p.has_rex),modrm.rm_as_gpr(m,src_bits,p.has_rex)))
+}
+if op==0xB8 and p.rep{
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_POPCNT,op32,types.reg_gpr(op32,m.reg,p.has_rex),modrm.rm_as_gpr(m,op32,p.has_rex)))
+}
+if op==0xB9{
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_UD1,op32,types.reg_gpr(op32,m.reg,p.has_rex),modrm.rm_as_gpr(m,op32,p.has_rex)))
+}
+if op==0xBA{
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=match m.reg_raw{
+4=>mnemonic.MN_BT
+5=>mnemonic.MN_BTS
+6=>mnemonic.MN_BTR
+7=>mnemonic.MN_BTC
+_=>mnemonic.MN_UNKNOWN
+}
+if mn==mnemonic.MN_UNKNOWN{return err(types.DecodeErr.InvalidModrm)}
+let imm=match modrm.read_u8(code,start,m.next_pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_add(1).wrap_sub(start),p,map,op,mn,op32,modrm.rm_as_gpr(m,op32,p.has_rex),types.op_imm(imm,8)))
+}
+if op==0xBC or op==0xBD{
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let mn=if op==0xBC{
+if p.rep{mnemonic.MN_TZCNT}else{mnemonic.MN_BSF}
+}else{
+if p.rep{mnemonic.MN_LZCNT}else{mnemonic.MN_BSR}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn,op32,types.reg_gpr(op32,m.reg,p.has_rex),modrm.rm_as_gpr(m,op32,p.has_rex)))
+}
+// 0xC0..0xCF
+if op==0xC0 or op==0xC1{
+let bits=if op==0xC0{8}else{op32}
+let m=match modrm.decode_modrm(code,start,pos,p,bits>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_XADD,bits,modrm.rm_as_gpr(m,bits,p.has_rex),types.reg_gpr(bits,m.reg,p.has_rex)))
+}
+if op==0xC2{
+let base_mn=match pp{
+0=>mnemonic.MN_CMPPS
+1=>mnemonic.MN_CMPPD
+2=>mnemonic.MN_CMPSS
+_=>mnemonic.MN_CMPSD
+}
+let mb=if pp==2{4}else if pp==3{8}else{16}
+return dec_vec_imm8(code,start,pos,p,op,base_mn,true,mb)
+}
+if op==0xC3{
+let bits=if types.rex_w(p){64}else{32}
+let m=match modrm.decode_modrm(code,start,pos,p,bits>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_MOVNTI,bits,types.op_mem(m.mem),types.reg_gpr(bits,m.reg,p.has_rex)))
+}
+if op==0xC4{
+// PINSRW
+let m=match modrm.decode_modrm(code,start,pos,p,2){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let imm=match modrm.read_u8(code,start,m.next_pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_add(1).wrap_sub(start)
+let src=modrm.rm_as_gpr(m,if m.is_mem{16}else{32},p.has_rex)
+let imm_op=types.op_imm(imm,8)
+if p.has_vex{
+return ok(types.make_insn4(len,p,map,op,mn_with_vex(p,mnemonic.MN_PINSRW),128,types.reg_vec(false,m.reg),types.reg_vec(false,p.vex_vvvv),src,imm_op))
+}
+let dst=if p.op_size{types.reg_vec(false,m.reg)}else{types.reg_mmx(m.reg_raw)}
+return ok(types.make_insn3(len,p,map,op,mnemonic.MN_PINSRW,if p.op_size{128}else{64},dst,src,imm_op))
+}
+if op==0xC5{
+// PEXTRW reg, xmm/mm, imm8
+let m=match modrm.decode_modrm(code,start,pos,p,0){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let imm=match modrm.read_u8(code,start,m.next_pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_add(1).wrap_sub(start)
+let src=if p.has_vex or p.op_size{types.reg_vec(false,m.rm_reg)}else{types.reg_mmx(m.rm_raw)}
+return ok(types.make_insn3(len,p,map,op,mn_with_vex(p,mnemonic.MN_PEXTRW),32,types.reg_gpr(32,m.reg,p.has_rex),src,types.op_imm(imm,8)))
+}
+if op==0xC6{
+let base_mn=if pp==1{mnemonic.MN_SHUFPD}else{mnemonic.MN_SHUFPS}
+return dec_vec_imm8(code,start,pos,p,op,base_mn,true,16)
+}
+if op==0xC7{
+let m=match modrm.decode_modrm(code,start,pos,p,if types.rex_w(p){16}else{8}){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let len=m.next_pos.wrap_sub(start)
+if not m.is_mem{
+if m.reg_raw==6{
+return ok(types.make_insn1(len,p,map,op,mnemonic.MN_RDRAND,op32,types.reg_gpr(op32,m.rm_reg,p.has_rex)))
+}
+if m.reg_raw==7{
+return ok(types.make_insn1(len,p,map,op,mnemonic.MN_RDSEED,op32,types.reg_gpr(op32,m.rm_reg,p.has_rex)))
+}
+return err(types.DecodeErr.InvalidModrm)
+}
+if m.reg_raw==1{
+let mn=if types.rex_w(p){mnemonic.MN_CMPXCHG16B}else{mnemonic.MN_CMPXCHG8B}
+return ok(types.make_insn1(len,p,map,op,mn,if types.rex_w(p){128}else{64},types.op_mem(m.mem)))
+}
+return err(types.DecodeErr.InvalidModrm)
+}
+if op>=0xC8 and op<=0xCF{
+let idx=(op&7)|types.rex_b(p)
+let bits=if types.rex_w(p){64}else{32}
+return ok(types.make_insn1(pos.wrap_sub(start),p,map,op,mnemonic.MN_BSWAP,bits,types.reg_gpr(bits,idx,p.has_rex)))
+}
+// 0xD0..0xFF: SSE/SSE2/SSE3/AVX packed integer & FP
+if op==0xD0{
+let base_mn=if pp==3{mnemonic.MN_ADDSUBPS}else{mnemonic.MN_ADDSUBPD}
+return dec_vec_bin(code,start,pos,p,op,base_mn,true,16)
+}
+if op==0xD6{
+if pp==1 or p.has_vex{
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn_with_vex(p,mnemonic.MN_MOVQ),64,modrm.rm_as_vec(m,false),types.reg_vec(false,m.reg)))
+}
+if pp==2{
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_MOVQ2DQ,128,types.reg_vec(false,m.reg),modrm.rm_as_mmx(m)))
+}
+if pp==3{
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_MOVDQ2Q,64,types.reg_mmx(m.reg_raw),modrm.rm_as_vec(m,false)))
+}
+return err(types.DecodeErr.InvalidOpcode)
+}
+if op==0xD7{
+let m=match modrm.decode_modrm(code,start,pos,p,0){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let src=if p.has_vex or p.op_size{types.reg_vec(is_ymm,m.rm_reg)}else{types.reg_mmx(m.rm_raw)}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn_with_vex(p,mnemonic.MN_PMOVMSKB),32,types.reg_gpr(32,m.reg,p.has_rex),src))
+}
+if op==0xE6{
+let base_mn=match pp{
+1=>mnemonic.MN_CVTTPD2DQ
+2=>mnemonic.MN_CVTDQ2PD
+_=>mnemonic.MN_CVTPD2DQ
+}
+return dec_vec_bin(code,start,pos,p,op,base_mn,false,16)
+}
+if op==0xE7{
+if p.has_vex or p.op_size{
+let m=match modrm.decode_modrm(code,start,pos,p,if is_ymm{32}else{16}){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mn_with_vex(p,mnemonic.MN_MOVNTDQ),vec_bits(p),types.op_mem(m.mem),types.reg_vec(is_ymm,m.reg)))
+}
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_MOVNTQ,64,types.op_mem(m.mem),types.reg_mmx(m.reg_raw)))
+}
+if op==0xF0{
+return dec_vec_bin(code,start,pos,p,op,mnemonic.MN_LDDQU,false,16)
+}
+if op==0xF7{
+if p.has_vex or p.op_size{
+return dec_vec_bin(code,start,pos,p,op,mnemonic.MN_MASKMOVDQU,false,16)
+}
+let m=match modrm.decode_modrm(code,start,pos,p,8){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_MASKMOVQ,64,types.reg_mmx(m.reg_raw),modrm.rm_as_mmx(m)))
+}
+if op==0xFF{
+let m=match modrm.decode_modrm(code,start,pos,p,op32>>3){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return ok(types.make_insn2(m.next_pos.wrap_sub(start),p,map,op,mnemonic.MN_UD0,op32,types.reg_gpr(op32,m.reg,p.has_rex),modrm.rm_as_gpr(m,op32,p.has_rex)))
+}
+let simd_mn=match op{
+0xD1=>mnemonic.MN_PSRLW
+0xD2=>mnemonic.MN_PSRLD
+0xD3=>mnemonic.MN_PSRLQ
+0xD4=>mnemonic.MN_PADDQ
+0xD5=>mnemonic.MN_PMULLW
+0xD8=>mnemonic.MN_PSUBUSB
+0xD9=>mnemonic.MN_PSUBUSW
+0xDA=>mnemonic.MN_PMINUB
+0xDB=>mnemonic.MN_PAND
+0xDC=>mnemonic.MN_PADDUSB
+0xDD=>mnemonic.MN_PADDUSW
+0xDE=>mnemonic.MN_PMAXUB
+0xDF=>mnemonic.MN_PANDN
+0xE0=>mnemonic.MN_PAVGB
+0xE1=>mnemonic.MN_PSRAW
+0xE2=>mnemonic.MN_PSRAD
+0xE3=>mnemonic.MN_PAVGW
+0xE4=>mnemonic.MN_PMULHUW
+0xE5=>mnemonic.MN_PMULHW
+0xE8=>mnemonic.MN_PSUBSB
+0xE9=>mnemonic.MN_PSUBSW
+0xEA=>mnemonic.MN_PMINSW
+0xEB=>mnemonic.MN_POR
+0xEC=>mnemonic.MN_PADDSB
+0xED=>mnemonic.MN_PADDSW
+0xEE=>mnemonic.MN_PMAXSW
+0xEF=>mnemonic.MN_PXOR
+0xF1=>mnemonic.MN_PSLLW
+0xF2=>mnemonic.MN_PSLLD
+0xF3=>mnemonic.MN_PSLLQ
+0xF4=>mnemonic.MN_PMULUDQ
+0xF5=>mnemonic.MN_PMADDWD
+0xF6=>mnemonic.MN_PSADBW
+0xF8=>mnemonic.MN_PSUBB
+0xF9=>mnemonic.MN_PSUBW
+0xFA=>mnemonic.MN_PSUBD
+0xFB=>mnemonic.MN_PSUBQ
+0xFC=>mnemonic.MN_PADDB
+0xFD=>mnemonic.MN_PADDW
+0xFE=>mnemonic.MN_PADDD
+_=>mnemonic.MN_UNKNOWN
+}
+if simd_mn!=mnemonic.MN_UNKNOWN{
+return dec_simd_int(code,start,pos,p,op,simd_mn,true)
+}
+err(types.DecodeErr.InvalidOpcode)
+}

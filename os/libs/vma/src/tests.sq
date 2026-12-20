@@ -1,0 +1,566 @@
+// Comprehensive unit, split/merge table, COW fork, buddy integration, property, and `--sim` tests for `vma`.
+use std.sim
+use pkg.types
+use pkg.frames
+use pkg.space
+fn make_space(max_vmas:Int,max_frames:Int,wx:Bool)->space.AddressSpace{
+var lim=types.default_limits()
+lim.max_vmas=max_vmas
+lim.max_frames=max_frames
+lim.wx_enforce=wx
+space.new_address_space(lim).unwrap()
+}
+// ---- 1. Split & Merge Tables ----
+test"munmap punch-hole splits anon and file VMAs with exact file offset adjustment"{
+var mem=frames.new_phys_mem(0x100000,64,64).unwrap()
+var aspace=make_space(32,64,false)
+var aslr=frames.no_aslr()
+var src=frames.new_mock_file_source()
+// Map 5 pages of a file starting at offset 0x2000
+let fbase=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00100000,types.PAGE_4K*5,types.perm_ro(),types.flags_private(),types.VmaKind.File{file_id:3,offset:0x2000}).unwrap()
+assert fbase==0x00100000
+assert aspace.vma_count==1
+// Fault page 0, page 2, and page 4
+let b0=space.read_byte(mut aspace,mut mem,mut src,fbase+0).unwrap()
+let _b2=space.read_byte(mut aspace,mut mem,mut src,fbase+types.PAGE_4K*2).unwrap()
+let b4=space.read_byte(mut aspace,mut mem,mut src,fbase+types.PAGE_4K*4).unwrap()
+assert b0==frames.mock_file_byte(3,0x2000,0)
+assert b4==frames.mock_file_byte(3,0x6000,0)
+assert aspace.pte_count==3
+assert mem.used_frames==3
+// Punch a 2-page hole at pages [1, 3) -> splits into [0, 1) and [3, 5)
+let unmapped=space.munmap(mut aspace,mut mem,fbase+types.PAGE_4K,types.PAGE_4K*2).unwrap()
+assert unmapped==1
+assert aspace.vma_count==2
+assert aspace.pte_count==2
+assert mem.used_frames==2
+assert space.check_invariants(aspace)==0
+let left=space.get_vma(aspace,0).unwrap()
+let right=space.get_vma(aspace,1).unwrap()
+assert left.start==0x00100000 and left.end==0x00101000
+assert right.start==0x00103000 and right.end==0x00105000
+assert right.kind==types.VmaKind.File{file_id:3,offset:0x5000}
+// Faulting page 3 (start of right half) must read file offset 0x5000
+let b3=space.read_byte(mut aspace,mut mem,mut src,fbase+types.PAGE_4K*3).unwrap()
+assert b3==frames.mock_file_byte(3,0x5000,0)
+// Left-trim and right-trim
+let _u1=space.munmap(mut aspace,mut mem,0x00103000,types.PAGE_4K).unwrap()
+let right2=space.get_vma(aspace,1).unwrap()
+assert right2.start==0x00104000 and right2.end==0x00105000
+assert right2.kind==types.VmaKind.File{file_id:3,offset:0x6000}
+let _f=space.release_all(mut aspace,mut mem)
+assert mem.used_frames==0 and frames.total_refcount_sum(mem)==0
+}
+test"mprotect split and merge table for anon and file VMAs"{
+var mem=frames.new_phys_mem(0x100000,64,64).unwrap()
+var aspace=make_space(32,64,false)
+var aslr=frames.no_aslr()
+var src=frames.new_zero_source()
+// 4-page RW anon VMA
+let base=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00200000,types.PAGE_4K*4,types.perm_rw(),types.flags_private(),types.VmaKind.Anon).unwrap()
+assert aspace.vma_count==1
+// Middle 2 pages -> RO: splits into 3 VMAs (RW, RO, RW)
+space.mprotect(mut aspace,base+types.PAGE_4K,types.PAGE_4K*2,types.perm_ro()).unwrap()
+assert aspace.vma_count==3
+assert space.get_vma(aspace,0).unwrap().perm==types.perm_rw()
+assert space.get_vma(aspace,1).unwrap().perm==types.perm_ro()
+assert space.get_vma(aspace,2).unwrap().perm==types.perm_rw()
+assert space.check_invariants(aspace)==0
+// Change middle 2 pages back to RW -> merges back into 1 VMA
+space.mprotect(mut aspace,base+types.PAGE_4K,types.PAGE_4K*2,types.perm_rw()).unwrap()
+assert aspace.vma_count==1
+assert space.get_vma(aspace,0).unwrap().start==base
+assert space.get_vma(aspace,0).unwrap().end==base+types.PAGE_4K*4
+assert space.check_invariants(aspace)==0
+// Split left half to RX, then right half to RX -> merges into 1 RX VMA
+space.mprotect(mut aspace,base,types.PAGE_4K*2,types.perm_rx()).unwrap()
+assert aspace.vma_count==2
+space.mprotect(mut aspace,base+types.PAGE_4K*2,types.PAGE_4K*2,types.perm_rx()).unwrap()
+assert aspace.vma_count==1
+assert space.get_vma(aspace,0).unwrap().perm==types.perm_rx()
+// mprotect across unmapped hole must fail atomically with NoMem
+assert space.mprotect(mut aspace,base+types.PAGE_4K*3,types.PAGE_4K*2,types.perm_ro())==err(types.VmError.NoMem)
+assert aspace.vma_count==1
+assert space.get_vma(aspace,0).unwrap().perm==types.perm_rx()
+// Adjacent File VMAs with non-contiguous offsets must NOT merge
+let f1=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00300000,types.PAGE_4K,types.perm_ro(),types.flags_private(),types.VmaKind.File{file_id:1,offset:0}).unwrap()
+let f2=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00301000,types.PAGE_4K,types.perm_ro(),types.flags_private(),types.VmaKind.File{file_id:1,offset:0x5000}).unwrap()
+assert f1==0x00300000 and f2==0x00301000
+assert aspace.vma_count==3
+assert space.check_invariants(aspace)==0
+let _f=space.release_all(mut aspace,mut mem)
+assert mem.used_frames==0
+}
+// ---- 2. brk, mremap, madvise, ASLR, MAP_FIXED, MAP_POPULATE ----
+test"brk grow, shrink, zero-on-free, and overlap rejection"{
+var mem=frames.new_phys_mem(0x100000,64,64).unwrap()
+var aspace=make_space(32,64,false)
+var aslr=frames.no_aslr()
+var src=frames.new_zero_source()
+let b0=space.brk(mut aspace,mut mem,0).unwrap()
+assert b0==types.DEFAULT_BRK_START
+// Below brk_start rejected
+assert space.brk(mut aspace,mut mem,b0-1)==err(types.VmError.OutOfBounds)
+// Grow by 2.5 pages -> maps 3 pages
+let b1=space.brk(mut aspace,mut mem,b0+types.PAGE_4K*2+100).unwrap()
+assert b1==b0+types.PAGE_4K*2+100
+assert aspace.vma_count==1
+assert aspace.mapped_bytes==types.PAGE_4K*3
+// Write to page 2
+space.write_byte(mut aspace,mut mem,mut src,b0+types.PAGE_4K*2,0x77).unwrap()
+assert mem.used_frames==1
+// Place a blocking VMA right after page 3 so further growth fails with Overlap
+let _blk=space.mmap(mut aspace,mut mem,mut aslr,mut src,b0+types.PAGE_4K*3,types.PAGE_4K,types.perm_ro(),types.flags_private(),types.VmaKind.Anon).unwrap()
+assert space.brk(mut aspace,mut mem,b0+types.PAGE_4K*4)==err(types.VmError.Overlap)
+// Shrink back to 1 page -> unmaps page 2 with zero-on-free
+let b2=space.brk(mut aspace,mut mem,b0+128).unwrap()
+assert b2==b0+128
+assert mem.used_frames==0
+assert mem.scrubbed_frames==1
+assert space.check_invariants(aspace)==0
+let _f=space.release_all(mut aspace,mut mem)
+}
+test"mremap shrink, in-place grow, blocked grow, and move preserving resident bytes"{
+var mem=frames.new_phys_mem(0x100000,64,64).unwrap()
+var aspace=make_space(32,64,false)
+var aslr=frames.no_aslr()
+var src=frames.new_zero_source()
+let base=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00100000,types.PAGE_4K*2,types.perm_rw(),types.flags_private(),types.VmaKind.Anon).unwrap()
+space.write_byte(mut aspace,mut mem,mut src,base+5,0xAB).unwrap()
+space.write_byte(mut aspace,mut mem,mut src,base+types.PAGE_4K+7,0xCD).unwrap()
+assert mem.used_frames==2
+// In-place grow to 3 pages
+let g1=space.mremap(mut aspace,mut mem,mut aslr,base,types.PAGE_4K*2,types.PAGE_4K*3,false).unwrap()
+assert g1==base
+assert space.get_vma(aspace,0).unwrap().end==base+types.PAGE_4K*3
+// Block immediately above base + 3*PAGE_4K
+let _blk=space.mmap(mut aspace,mut mem,mut aslr,mut src,base+types.PAGE_4K*3,types.PAGE_4K,types.perm_ro(),types.flags_private(),types.VmaKind.Anon).unwrap()
+// Grow without may_move fails
+assert space.mremap(mut aspace,mut mem,mut aslr,base,types.PAGE_4K*3,types.PAGE_4K*5,false)==err(types.VmError.NoMem)
+// Grow with may_move relocates top-down and preserves both resident pages!
+let moved=space.mremap(mut aspace,mut mem,mut aslr,base,types.PAGE_4K*3,types.PAGE_4K*5,true).unwrap()
+assert moved!=base
+assert space.check_invariants(aspace)==0
+assert mem.used_frames==2
+assert space.read_byte(mut aspace,mut mem,mut src,moved+5).unwrap()==0xAB
+assert space.read_byte(mut aspace,mut mem,mut src,moved+types.PAGE_4K+7).unwrap()==0xCD
+// Shrink from 5 pages to 1 page -> frees page 1
+let shrunk=space.mremap(mut aspace,mut mem,mut aslr,moved,types.PAGE_4K*5,types.PAGE_4K,false).unwrap()
+assert shrunk==moved
+assert mem.used_frames==1
+assert space.read_byte(mut aspace,mut mem,mut src,moved+5).unwrap()==0xAB
+let _f=space.release_all(mut aspace,mut mem)
+assert mem.used_frames==0
+}
+test"top-down placement, injectable ASLR, MAP_FIXED, and MAP_POPULATE rollback on OOM"{
+var mem=frames.new_phys_mem(0x100000,8,64).unwrap()
+var aspace=make_space(32,16,false)
+var fixed_aslr=frames.FixedAslr{offset_pages:17}
+var src=frames.new_zero_source()
+// Fixed ASLR shifts top-down placement by exactly 17 pages
+let a1=space.mmap(mut aspace,mut mem,mut fixed_aslr,mut src,0,types.PAGE_4K*2,types.perm_rw(),types.flags_private(),types.VmaKind.Anon).unwrap()
+assert a1==types.DEFAULT_MMAP_TOP-17*types.PAGE_4K-2*types.PAGE_4K
+// Two LCG ASLR seeds produce distinct valid placements
+var lcg1=frames.new_lcg_aslr(101)
+var lcg2=frames.new_lcg_aslr(202)
+let p1=space.find_free_range_top_down(aspace,mut lcg1,types.PAGE_4K).unwrap()
+let p2=space.find_free_range_top_down(aspace,mut lcg2,types.PAGE_4K).unwrap()
+assert p1!=p2 and types.is_page_aligned(p1)and types.is_page_aligned(p2)
+// MAP_POPULATE succeeds when enough frames exist
+var pop_flags=types.flags_private()
+pop_flags.populate=true
+let pop_base=space.mmap(mut aspace,mut mem,mut fixed_aslr,mut src,0x00100000,types.PAGE_4K*3,types.perm_rw(),pop_flags,types.VmaKind.Anon).unwrap()
+assert mem.used_frames==3
+assert aspace.pte_count==3
+// MAP_FIXED replaces overlapping range and frees its frames
+let rep=space.mmap(mut aspace,mut mem,mut fixed_aslr,mut src,pop_base,types.PAGE_4K*2,types.perm_ro(),types.flags_fixed(),types.VmaKind.Anon).unwrap()
+assert rep==pop_base
+assert mem.used_frames==1
+// MAP_POPULATE with OOM mid-way rolls back completely (zero leaked frames)
+mem.fail_after=mem.alloc_calls+2
+let oom_res=space.mmap(mut aspace,mut mem,mut fixed_aslr,mut src,0x00200000,types.PAGE_4K*4,types.perm_rw(),pop_flags,types.VmaKind.Anon)
+assert oom_res==err(types.VmError.NoMem)
+assert mem.used_frames==1
+assert space.find_vma(aspace,0x00200000).is_none()
+assert space.check_invariants(aspace)==0
+let _f=space.release_all(mut aspace,mut mem)
+assert mem.used_frames==0
+}
+test"madvise DONTNEED zaps private pages with zero-on-free but preserves shared pages"{
+var mem=frames.new_phys_mem(0x100000,32,64).unwrap()
+var aspace=make_space(32,32,false)
+var aslr=frames.no_aslr()
+var src=frames.new_zero_source()
+let priv_addr=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00100000,types.PAGE_4K*2,types.perm_rw(),types.flags_private(),types.VmaKind.Anon).unwrap()
+let sh_addr=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00200000,types.PAGE_4K,types.perm_rw(),types.flags_shared(),types.VmaKind.Anon).unwrap()
+space.write_byte(mut aspace,mut mem,mut src,priv_addr+10,0xFE).unwrap()
+space.write_byte(mut aspace,mut mem,mut src,sh_addr+10,0x99).unwrap()
+assert mem.used_frames==2
+// DONTNEED on private mapping zaps PTE and scrubs frame, keeping VMA
+let z1=space.madvise(mut aspace,mut mem,priv_addr,types.PAGE_4K*2,types.Advice.DontNeed).unwrap()
+assert z1==1
+assert mem.used_frames==1
+assert mem.scrubbed_frames==1
+assert space.find_vma(aspace,priv_addr).is_some()
+// Next read faults a fresh zeroed page (must be 0, not 0xFE)
+assert space.read_byte(mut aspace,mut mem,mut src,priv_addr+10).unwrap()==0
+// DONTNEED on shared mapping leaves page resident
+let z2=space.madvise(mut aspace,mut mem,sh_addr,types.PAGE_4K,types.Advice.DontNeed).unwrap()
+assert z2==0
+assert space.read_byte(mut aspace,mut mem,mut src,sh_addr+10).unwrap()==0x99
+let _f=space.release_all(mut aspace,mut mem)
+assert mem.used_frames==0
+}
+// ---- 3. Stack Growth, Guard Page, Permissions, and W^X ----
+test"stack growth enforces guard page rule and max_stack_bytes"{
+var mem=frames.new_phys_mem(0x100000,64,64).unwrap()
+var lim=types.default_limits()
+lim.max_stack_bytes=types.PAGE_4K*4
+lim.stack_guard_pages=2
+var aspace=space.new_address_space(lim).unwrap()
+var aslr=frames.no_aslr()
+var src=frames.new_zero_source()
+// Map initial 1-page stack at [0x00105000, 0x00106000)
+let stack_base=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00105000,types.PAGE_4K,types.perm_rw(),types.flags_private(),types.VmaKind.Stack).unwrap()
+assert stack_base==0x00105000
+// Map a lower VMA at [0x00101000, 0x00102000) -> with 2 guard pages, stack cannot go below 0x00104000
+let _below=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00101000,types.PAGE_4K,types.perm_ro(),types.flags_private(),types.VmaKind.Anon).unwrap()
+// Fault 1 page below stack (0x00104010) -> valid StackGrown!
+match space.fault(mut aspace,mut mem,mut src,0x00104010,types.Access.Write){
+StackGrown{phys:_}=>{}
+Mapped{phys:_}|CowCopied{phys:_}|CowPromoted{phys:_}|AlreadyValid{phys:_}|SegFault{reason:_}|OutOfMemory{error:_}=>assert false
+}
+assert space.find_vma(aspace,0x00104000).unwrap().start==0x00104000
+// Fault at 0x00103000 violates 2-page guard gap above 0x00102000 -> StackGuardViolation!
+assert space.fault(mut aspace,mut mem,mut src,0x00103000,types.Access.Write)==types.FaultResult.SegFault{reason:types.FaultReason.StackGuardViolation}
+// Remove lower VMA and test max_stack_bytes (4 pages: [0x00102000, 0x00106000) ok, 0x00101000 overflows)
+let _u=space.munmap(mut aspace,mut mem,0x00101000,types.PAGE_4K).unwrap()
+assert space.fault(mut aspace,mut mem,mut src,0x00101000,types.Access.Write)==types.FaultResult.SegFault{reason:types.FaultReason.StackOverflow}
+// Explicit guard VMA rejects all accesses
+let gaddr=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00200000,types.PAGE_4K,types.perm_rw(),types.flags_guard(),types.VmaKind.Anon).unwrap()
+assert space.fault(mut aspace,mut mem,mut src,gaddr,types.Access.Read)==types.FaultResult.SegFault{reason:types.FaultReason.GuardPage}
+assert space.check_invariants(aspace)==0
+let _f=space.release_all(mut aspace,mut mem)
+assert mem.used_frames==0
+}
+test"permissions, W^X enforcement, and PageSource failure handling"{
+var mem=frames.new_phys_mem(0x100000,32,64).unwrap()
+var aspace=make_space(32,32,true)
+var aslr=frames.no_aslr()
+var src=frames.new_mock_file_source()
+src.fail_file_id=99
+// W^X blocks RWX mmap and RWX mprotect
+assert space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00100000,types.PAGE_4K,types.perm_rwx(),types.flags_private(),types.VmaKind.Anon)==err(types.VmError.WxViolation)
+let ro=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00100000,types.PAGE_4K,types.perm_ro(),types.flags_private(),types.VmaKind.Anon).unwrap()
+assert space.mprotect(mut aspace,ro,types.PAGE_4K,types.perm_rwx())==err(types.VmError.WxViolation)
+// Write/Exec on RO page -> SegFault(PermissionDenied)
+assert space.fault(mut aspace,mut mem,mut src,ro,types.Access.Write)==types.FaultResult.SegFault{reason:types.FaultReason.PermissionDenied}
+assert space.fault(mut aspace,mut mem,mut src,ro,types.Access.Exec)==types.FaultResult.SegFault{reason:types.FaultReason.PermissionDenied}
+// Failing PageSource returns OutOfMemory(PageSourceFailed) and leaks 0 frames
+let badf=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00200000,types.PAGE_4K,types.perm_ro(),types.flags_private(),types.VmaKind.File{file_id:99,offset:0}).unwrap()
+assert space.fault(mut aspace,mut mem,mut src,badf,types.Access.Read)==types.FaultResult.OutOfMemory{error:types.VmError.PageSourceFailed}
+assert mem.used_frames==0
+let _f=space.release_all(mut aspace,mut mem)
+}
+// ---- 4. COW Fork, Write Isolation, mprotect-over-COW, and Zero-Leak ----
+test"fork clone_cow shares frames, isolates private writes, promotes sole owner, shares MAP_SHARED, and leaks zero frames"{
+var mem=frames.new_phys_mem(0x100000,64,64).unwrap()
+var parent=make_space(32,64,false)
+var aslr=frames.no_aslr()
+var src=frames.new_zero_source()
+let priv_va=space.mmap(mut parent,mut mem,mut aslr,mut src,0x00100000,types.PAGE_4K,types.perm_rw(),types.flags_private(),types.VmaKind.Anon).unwrap()
+let sh_va=space.mmap(mut parent,mut mem,mut aslr,mut src,0x00200000,types.PAGE_4K,types.perm_rw(),types.flags_shared(),types.VmaKind.Anon).unwrap()
+let ro_va=space.mmap(mut parent,mut mem,mut aslr,mut src,0x00300000,types.PAGE_4K,types.perm_rw(),types.flags_private(),types.VmaKind.Anon).unwrap()
+space.write_byte(mut parent,mut mem,mut src,priv_va+3,0xAA).unwrap()
+space.write_byte(mut parent,mut mem,mut src,sh_va+3,0x55).unwrap()
+space.write_byte(mut parent,mut mem,mut src,ro_va+3,0x11).unwrap()
+space.mprotect(mut parent,ro_va,types.PAGE_4K,types.perm_ro()).unwrap()
+assert mem.used_frames==3
+let orig_priv_phys=space.lookup_pte(parent,priv_va).unwrap().phys
+let orig_ro_phys=space.lookup_pte(parent,ro_va).unwrap().phys
+// Fork!
+var child=space.clone_cow(mut parent,mut mem).unwrap()
+assert space.check_invariants(parent)==0
+assert space.check_invariants(child)==0
+assert mem.used_frames==3
+assert frames.refcount(mem,orig_priv_phys)==2
+assert frames.refcount(mem,orig_ro_phys)==2
+assert space.lookup_pte(parent,priv_va).unwrap().cow
+assert space.lookup_pte(child,priv_va).unwrap().cow
+assert not space.lookup_pte(parent,sh_va).unwrap().cow
+// Child writes to private page -> CowCopied!
+match space.fault(mut child,mut mem,mut src,priv_va+3,types.Access.Write){
+CowCopied{phys:p}=>{
+assert p!=orig_priv_phys
+frames.write_frame_byte(mut mem,p,3,0xBB).unwrap()
+}
+Mapped{phys:_}|CowPromoted{phys:_}|StackGrown{phys:_}|AlreadyValid{phys:_}|SegFault{reason:_}|OutOfMemory{error:_}=>assert false
+}
+assert mem.used_frames==4
+assert frames.refcount(mem,orig_priv_phys)==1
+assert space.read_byte(mut parent,mut mem,mut src,priv_va+3).unwrap()==0xAA
+assert space.read_byte(mut child,mut mem,mut src,priv_va+3).unwrap()==0xBB
+// Parent now writes to private page -> CowPromoted (sole owner, no extra frame allocated!)
+match space.fault(mut parent,mut mem,mut src,priv_va+3,types.Access.Write){
+CowPromoted{phys:p}=>{
+assert p==orig_priv_phys
+frames.write_frame_byte(mut mem,p,3,0xCC).unwrap()
+}
+Mapped{phys:_}|CowCopied{phys:_}|StackGrown{phys:_}|AlreadyValid{phys:_}|SegFault{reason:_}|OutOfMemory{error:_}=>assert false
+}
+assert mem.used_frames==4
+assert space.read_byte(mut parent,mut mem,mut src,priv_va+3).unwrap()==0xCC
+assert space.read_byte(mut child,mut mem,mut src,priv_va+3).unwrap()==0xBB
+// Shared page write in child is visible to parent
+space.write_byte(mut child,mut mem,mut src,sh_va+3,0x66).unwrap()
+assert space.read_byte(mut parent,mut mem,mut src,sh_va+3).unwrap()==0x66
+// mprotect(RW) on formerly-RO private page shared across fork must STILL COW-copy!
+space.mprotect(mut parent,ro_va,types.PAGE_4K,types.perm_rw()).unwrap()
+assert space.lookup_pte(parent,ro_va).unwrap().cow
+space.write_byte(mut parent,mut mem,mut src,ro_va+3,0x22).unwrap()
+assert space.read_byte(mut parent,mut mem,mut src,ro_va+3).unwrap()==0x22
+assert space.read_byte(mut child,mut mem,mut src,ro_va+3).unwrap()==0x11
+// Release both processes -> zero leaks, all frames scrubbed!
+let _f1=space.release_all(mut parent,mut mem)
+let _f2=space.release_all(mut child,mut mem)
+assert mem.used_frames==0
+assert frames.total_refcount_sum(mem)==0
+assert mem.scrubbed_frames==5
+}
+// ---- 5. FrameAlloc Integration: mm.buddy.BuddyPmm and FakeFrameAlloc ----
+test"FrameAlloc integration with mm.buddy.BuddyPmm and COW zero-leak coalescing"{
+var buddy_alloc=frames.new_buddy_alloc(0x200000,5).unwrap()
+var mem=frames.new_phys_mem(0x200000,32,64).unwrap()
+var parent=make_space(32,32,false)
+var aslr=frames.no_aslr()
+var src=frames.new_mock_file_source()
+let va=space.mmap(mut parent,mut mem,mut aslr,mut src,0x00100000,types.PAGE_4K*2,types.perm_rw(),types.flags_private(),types.VmaKind.File{file_id:5,offset:0}).unwrap()
+match space.fault_with_alloc(mut parent,mut mem,mut buddy_alloc,mut src,va,types.Access.Write){
+Mapped{phys:p}=>{
+assert frames.read_frame_byte(mem,p,0).unwrap()==frames.mock_file_byte(5,0,0)
+frames.write_frame_byte(mut mem,p,0,0xDD).unwrap()
+}
+CowCopied{phys:_}|CowPromoted{phys:_}|StackGrown{phys:_}|AlreadyValid{phys:_}|SegFault{reason:_}|OutOfMemory{error:_}=>assert false
+}
+assert buddy_alloc.pm.used_pages==1
+var child=space.clone_cow(mut parent,mut mem).unwrap()
+match space.fault_with_alloc(mut child,mut mem,mut buddy_alloc,mut src,va,types.Access.Write){
+CowCopied{phys:p}=>{
+assert frames.read_frame_byte(mem,p,0).unwrap()==0xDD
+frames.write_frame_byte(mut mem,p,0,0xEE).unwrap()
+}
+Mapped{phys:_}|CowPromoted{phys:_}|StackGrown{phys:_}|AlreadyValid{phys:_}|SegFault{reason:_}|OutOfMemory{error:_}=>assert false
+}
+assert buddy_alloc.pm.used_pages==2
+let _f1=space.release_all_with_alloc(mut parent,mut mem,mut buddy_alloc)
+let _f2=space.release_all_with_alloc(mut child,mut mem,mut buddy_alloc)
+assert buddy_alloc.pm.used_pages==0
+assert buddy_alloc.pm.free_lists[5].len()==1
+assert buddy_alloc.pm.scrubbed_frames==2
+assert mem.used_frames==0
+}
+test"FakeFrameAlloc fault injection returns OutOfMemory cleanly with zero leaks"{
+var fake=frames.new_fake_alloc(0x300000,8).unwrap()
+frames.fake_alloc_set_fail_after(mut fake,1)
+var mem=frames.new_phys_mem(0x300000,8,64).unwrap()
+var aspace=make_space(16,8,false)
+var aslr=frames.no_aslr()
+var src=frames.new_zero_source()
+let va=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00100000,types.PAGE_4K*2,types.perm_rw(),types.flags_private(),types.VmaKind.Anon).unwrap()
+match space.fault_with_alloc(mut aspace,mut mem,mut fake,mut src,va,types.Access.Write){
+Mapped{phys:_}=>{}
+CowCopied{phys:_}|CowPromoted{phys:_}|StackGrown{phys:_}|AlreadyValid{phys:_}|SegFault{reason:_}|OutOfMemory{error:_}=>assert false
+}
+// Second page hits fail_after=1 -> OutOfMemory(NoMem)
+assert space.fault_with_alloc(mut aspace,mut mem,mut fake,mut src,va+types.PAGE_4K,types.Access.Write)==types.FaultResult.OutOfMemory{error:types.VmError.NoMem}
+let _f=space.release_all_with_alloc(mut aspace,mut mem,mut fake)
+assert fake.used==0 and fake.scrubbed==1
+}
+// ---- 6. Limits & Overflow Protection ----
+test"limits (max_vmas, max_bytes, max_frames) and U64 overflow checks never panic"{
+var mem=frames.new_phys_mem(0x100000,16,64).unwrap()
+var lim=types.default_limits()
+lim.max_vmas=2
+lim.max_bytes=types.PAGE_4K*4
+lim.max_frames=2
+var aspace=space.new_address_space(lim).unwrap()
+var aslr=frames.no_aslr()
+var src=frames.new_zero_source()
+// Overflow checks
+assert space.mmap(mut aspace,mut mem,mut aslr,mut src,0,U64.max_value(),types.perm_rw(),types.flags_private(),types.VmaKind.Anon)==err(types.VmError.Overflow)
+assert space.munmap(mut aspace,mut mem,0x00100000,U64.max_value())==err(types.VmError.Overflow)
+assert space.mprotect(mut aspace,0x00100000,U64.max_value(),types.perm_ro())==err(types.VmError.Overflow)
+// max_bytes exceeded
+assert space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00100000,types.PAGE_4K*5,types.perm_rw(),types.flags_private(),types.VmaKind.Anon)==err(types.VmError.QuotaExceeded)
+// Fill max_vmas = 2
+let a=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00100000,types.PAGE_4K*3,types.perm_rw(),types.flags_private(),types.VmaKind.Anon).unwrap()
+let _b=space.mmap(mut aspace,mut mem,mut aslr,mut src,0x00200000,types.PAGE_4K,types.perm_ro(),types.flags_private(),types.VmaKind.Anon).unwrap()
+assert aspace.vma_count==2
+// Punching a hole in `a` would require 3 VMAs -> TooManyVmas without mutating!
+assert space.munmap(mut aspace,mut mem,a+types.PAGE_4K,types.PAGE_4K)==err(types.VmError.TooManyVmas)
+assert aspace.vma_count==2
+// max_frames = 2 exceeded on 3rd page fault
+space.write_byte(mut aspace,mut mem,mut src,a,1).unwrap()
+space.write_byte(mut aspace,mut mem,mut src,a+types.PAGE_4K,2).unwrap()
+assert space.fault(mut aspace,mut mem,mut src,a+types.PAGE_4K*2,types.Access.Write)==types.FaultResult.OutOfMemory{error:types.VmError.QuotaExceeded}
+assert space.check_invariants(aspace)==0
+let _f=space.release_all(mut aspace,mut mem)
+assert mem.used_frames==0
+}
+// ---- 7. Property Tests (Random Sequences + Invariants + Frame Conservation) ----
+fn next_rng(s:Int)->Int{
+((s&0x7FFFFFFF)*1103515245+12345)&0x7FFFFFFF
+}
+prop"random mmap/munmap/mprotect/madvise/fault sequence preserves all VMA and frame invariants"(seed:Int){
+var mem=frames.new_phys_mem(0x100000,64,16).unwrap()
+var aspace=make_space(32,64,false)
+var aslr=frames.new_lcg_aslr(types.int_to_u64(seed&0x7FFFFFFF))
+var src=frames.new_zero_source()
+var s=seed
+let base_region:U64=0x00100000
+for _step in 0..36{
+s=next_rng(s)
+let op=(s>>16)&7
+let p_off=((s>>20)&15).to[U64]()
+let pages=(((s>>24)&3)+1).to[U64]()
+let addr=base_region+p_off*types.PAGE_4K
+let len=pages*types.PAGE_4K
+let perm_sel=(s>>12)&3
+let perm=if perm_sel==0{types.perm_ro()}else if perm_sel==1{types.perm_rw()}else if perm_sel==2{types.perm_rx()}else{types.perm_none()}
+if op==0 or op==1{
+// mmap (hinted or top-down)
+let hint=if op==0{addr}else{0}
+let _r=space.mmap(mut aspace,mut mem,mut aslr,mut src,hint,len,perm,types.flags_private(),types.VmaKind.Anon)
+}else if op==2{
+// MAP_FIXED overwrite
+let _r=space.mmap(mut aspace,mut mem,mut aslr,mut src,addr,len,perm,types.flags_fixed(),types.VmaKind.Anon)
+}else if op==3{
+let _r=space.munmap(mut aspace,mut mem,addr,len)
+}else if op==4{
+let _r=space.mprotect(mut aspace,addr,len,perm)
+}else if op==5{
+let _r=space.madvise(mut aspace,mut mem,addr,len,types.Advice.DontNeed)
+}else{
+// Fault a page
+let acc=if(s&1)==0{types.Access.Write}else{types.Access.Read}
+let _fr=space.fault(mut aspace,mut mem,mut src,addr,acc)
+}
+assert space.check_invariants(aspace)==0
+assert frames.live_frame_count(mem)==mem.used_frames
+assert frames.total_refcount_sum(mem)==aspace.pte_count
+}
+let _f=space.release_all(mut aspace,mut mem)
+assert mem.used_frames==0
+assert frames.total_refcount_sum(mem)==0
+}
+prop"random fork COW + interleaved parent/child writes and unmaps preserve refcounts and leak zero frames"(seed:Int){
+var mem=frames.new_phys_mem(0x100000,64,16).unwrap()
+var parent=make_space(32,64,false)
+var aslr=frames.no_aslr()
+var src=frames.new_zero_source()
+let base=space.mmap(mut parent,mut mem,mut aslr,mut src,0x00100000,types.PAGE_4K*6,types.perm_rw(),types.flags_private(),types.VmaKind.Anon).unwrap()
+// Fault 4 pages in parent before fork
+var k:U64=0
+while k<4{
+space.write_byte(mut parent,mut mem,mut src,base+k*types.PAGE_4K,types.int_to_u8_low(types.u64_to_int(k)+10)).unwrap()
+k+=1
+}
+var child=space.clone_cow(mut parent,mut mem).unwrap()
+var s=seed
+for _step in 0..24{
+s=next_rng(s)
+let is_child=((s>>16)&1)==1
+let op=(s>>17)&3
+let page=((s>>20)%6).to[U64]()
+let va=base+page*types.PAGE_4K
+if op==0 or op==1{
+if is_child{
+let _w=space.write_byte(mut child,mut mem,mut src,va,0x5A)
+}else{
+let _w=space.write_byte(mut parent,mut mem,mut src,va,0xA5)
+}
+}else if op==2{
+let perm=if(s&1)==0{types.perm_ro()}else{types.perm_rw()}
+if is_child{
+let _m=space.mprotect(mut child,va,types.PAGE_4K,perm)
+}else{
+let _m=space.mprotect(mut parent,va,types.PAGE_4K,perm)
+}
+}else{
+if is_child{
+let _d=space.madvise(mut child,mut mem,va,types.PAGE_4K,types.Advice.DontNeed)
+}else{
+let _d=space.madvise(mut parent,mut mem,va,types.PAGE_4K,types.Advice.DontNeed)
+}
+}
+assert space.check_invariants(parent)==0
+assert space.check_invariants(child)==0
+assert frames.live_frame_count(mem)==mem.used_frames
+assert frames.total_refcount_sum(mem)==parent.pte_count+child.pte_count
+}
+let _f1=space.release_all(mut parent,mut mem)
+let _f2=space.release_all(mut child,mut mem)
+assert mem.used_frames==0
+assert frames.total_refcount_sum(mem)==0
+}
+// ---- 8. Deterministic Simulation Test (`siq test --sim`) ----
+test"sim: multi-process VMA + COW + OOM fault-injection simulation leaks zero frames"{
+var mem=frames.new_phys_mem(0x100000,32,16).unwrap()
+var parent=make_space(32,32,false)
+var aslr=frames.new_lcg_aslr(types.int_to_u64(sim.pick(10000)+1))
+var src=frames.new_mock_file_source()
+let base=space.mmap(mut parent,mut mem,mut aslr,mut src,0,types.PAGE_4K*4,types.perm_rw(),types.flags_private(),types.VmaKind.Anon).unwrap()
+let fbase=space.mmap(mut parent,mut mem,mut aslr,mut src,0,types.PAGE_4K*2,types.perm_rw(),types.flags_private(),types.VmaKind.File{file_id:2,offset:0}).unwrap()
+// Fault initial pages
+for i in 0..3{
+let _w=space.write_byte(mut parent,mut mem,mut src,base+i.to[U64]()*types.PAGE_4K,0x33)
+}
+let _r=space.read_byte(mut parent,mut mem,mut src,fbase)
+var child=space.clone_cow(mut parent,mut mem).unwrap()
+for _step in 0..20{
+let pick_op=sim.pick(5)
+let target_child=sim.chance(2)
+let pg=sim.pick(4).to[U64]()
+let va=base+pg*types.PAGE_4K
+if pick_op==0{
+if target_child{
+let _w=space.write_byte(mut child,mut mem,mut src,va,0x7E)
+}else{
+let _w=space.write_byte(mut parent,mut mem,mut src,va,0xE7)
+}
+}else if pick_op==1{
+let perm=if sim.chance(2){types.perm_ro()}else{types.perm_rw()}
+if target_child{
+let _m=space.mprotect(mut child,va,types.PAGE_4K,perm)
+}else{
+let _m=space.mprotect(mut parent,va,types.PAGE_4K,perm)
+}
+}else if pick_op==2{
+if target_child{
+let _d=space.madvise(mut child,mut mem,va,types.PAGE_4K,types.Advice.DontNeed)
+}else{
+let _d=space.madvise(mut parent,mut mem,va,types.PAGE_4K,types.Advice.DontNeed)
+}
+}else if pick_op==3{
+if target_child{
+let _u=space.munmap(mut child,mut mem,va,types.PAGE_4K)
+}else{
+let _u=space.munmap(mut parent,mut mem,va,types.PAGE_4K)
+}
+}else{
+let _rd=if target_child{
+space.read_byte(mut child,mut mem,mut src,fbase+sim.pick(2).to[U64]()*types.PAGE_4K)
+}else{
+space.read_byte(mut parent,mut mem,mut src,fbase+sim.pick(2).to[U64]()*types.PAGE_4K)
+}
+}
+assert space.check_invariants(parent)==0
+assert space.check_invariants(child)==0
+assert frames.live_frame_count(mem)==mem.used_frames
+assert frames.total_refcount_sum(mem)==parent.pte_count+child.pte_count
+}
+let _f1=space.release_all(mut parent,mut mem)
+let _f2=space.release_all(mut child,mut mem)
+assert mem.used_frames==0
+assert frames.total_refcount_sum(mem)==0
+}

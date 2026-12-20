@@ -1,0 +1,464 @@
+// Physical frame allocator interface (`FrameAlloc`), `PageSource`, `AslrSource`,
+// and reference-counted `PhysMem` with Zero-on-Free scrubbing.
+use mm.buddy
+use pkg.types
+/// Physical frame allocator interface.
+/// Implemented by `BuddyFrameAlloc` (backed by `mm.buddy.BuddyPmm`) and `FakeFrameAlloc`.
+pub trait FrameAlloc{
+fn alloc_frame(mut self)->Res[U64,types.VmError]
+fn free_frame(mut self,phys:U64)->Res[(),types.VmError]
+fn total_frames(self)->Int
+fn used_frames(self)->Int
+fn scrubbed_frames(self)->Int
+}
+/// Adapter wrapping `mm.buddy.BuddyPmm` to implement `FrameAlloc`.
+pub struct BuddyFrameAlloc{
+pub pm:buddy.BuddyPmm
+}
+pub fn new_buddy_alloc(base_phys:U64,max_order:Int)->Res[BuddyFrameAlloc,types.VmError]{
+match buddy.new_buddy(base_phys,max_order){
+ok(pm)=>ok(BuddyFrameAlloc{pm:pm})
+err(_)=>err(types.VmError.InvalidArg)
+}
+}
+impl FrameAlloc for BuddyFrameAlloc{
+fn alloc_frame(mut self)->Res[U64,types.VmError]{
+match buddy.alloc(mut self.pm,0){
+ok(phys)=>ok(phys)
+err(_)=>err(types.VmError.NoMem)
+}
+}
+fn free_frame(mut self,phys:U64)->Res[(),types.VmError]{
+match buddy.free(mut self.pm,phys){
+ok(_)=>ok(())
+err(_)=>err(types.VmError.DoubleFree)
+}
+}
+fn total_frames(self)->Int{
+self.pm.total_pages
+}
+fn used_frames(self)->Int{
+self.pm.used_pages
+}
+fn scrubbed_frames(self)->Int{
+self.pm.scrubbed_frames
+}
+}
+/// Deterministic mock `FrameAlloc` with injectable OOM (`fail_after`) and Zero-on-Free counter.
+pub struct FakeFrameAlloc{
+pub base_phys:U64
+pub total:Int
+pub used:Int
+pub scrubbed:Int
+pub fail_after:Int
+pub alloc_calls:Int
+pub allocated:Buf[U8]
+}
+pub fn new_fake_alloc(base_phys:U64,total_frames:Int)->Res[FakeFrameAlloc,types.VmError]{
+if not types.is_page_aligned(base_phys)or total_frames<=0{
+return err(types.VmError.InvalidArg)
+}
+let flags:Buf[U8]=Buf.new(total_frames)
+ok(FakeFrameAlloc{base_phys:base_phys,total:total_frames,used:0,scrubbed:0,fail_after:-1,alloc_calls:0,allocated:flags})
+}
+pub fn fake_alloc_set_fail_after(mut a:FakeFrameAlloc,n:Int)!nopanic{
+a.fail_after=n
+}
+impl FrameAlloc for FakeFrameAlloc{
+fn alloc_frame(mut self)->Res[U64,types.VmError]{
+if self.fail_after>=0 and self.alloc_calls>=self.fail_after{
+return err(types.VmError.NoMem)
+}
+var i=0
+while i<self.total{
+if self.allocated.at(i,1)==0{
+self.allocated.put(i,1)
+self.used=self.used.wrap_add(1)
+self.alloc_calls=self.alloc_calls.wrap_add(1)
+let off=i.to[U64]().wrap_mul(types.PAGE_4K)
+return ok(self.base_phys.wrap_add(off))
+}
+i=i.wrap_add(1)
+}
+err(types.VmError.NoMem)
+}
+fn free_frame(mut self,phys:U64)->Res[(),types.VmError]{
+if phys<self.base_phys{
+return err(types.VmError.InvalidFrame)
+}
+let diff=phys.wrap_sub(self.base_phys)
+if not types.is_page_aligned(diff){
+return err(types.VmError.Unaligned)
+}
+let idx=(diff>>12).to[Int]()
+if idx<0 or idx>=self.total{
+return err(types.VmError.InvalidFrame)
+}
+if self.allocated.at(idx,0)==0{
+return err(types.VmError.DoubleFree)
+}
+self.allocated.put(idx,0)
+self.used=self.used.wrap_sub(1)
+self.scrubbed=self.scrubbed.wrap_add(1)
+ok(())
+}
+fn total_frames(self)->Int{
+self.total
+}
+fn used_frames(self)->Int{
+self.used
+}
+fn scrubbed_frames(self)->Int{
+self.scrubbed
+}
+}
+/// Injectable entropy source for ASLR top-down placement.
+pub trait AslrSource{
+fn next_offset_pages(mut self,max_pages:U64)->U64!nopanic
+}
+/// Fixed ASLR offset (0 disables ASLR for deterministic address layout tests).
+pub struct FixedAslr{
+pub offset_pages:U64
+}
+pub fn no_aslr()->FixedAslr!nopanic{
+FixedAslr{offset_pages:0}
+}
+fn bound_u64_pow2(v:U64,max_val:U64)->U64!nopanic{
+if max_val<=1{
+return 0
+}
+var p:U64=1
+while p<=(max_val>>1){
+p=p<<1
+}
+v&p.wrap_sub(1)
+}
+impl AslrSource for FixedAslr{
+fn next_offset_pages(mut self,max_pages:U64)->U64!nopanic{
+if max_pages==0{
+return 0
+}
+if self.offset_pages>=max_pages{
+bound_u64_pow2(self.offset_pages,max_pages)
+}else{
+self.offset_pages
+}
+}
+}
+/// Deterministic LCG-based ASLR entropy source.
+pub struct LcgAslr{
+pub state:U64
+}
+pub fn new_lcg_aslr(seed:U64)->LcgAslr!nopanic{
+LcgAslr{state:seed|1}
+}
+impl AslrSource for LcgAslr{
+fn next_offset_pages(mut self,max_pages:U64)->U64!nopanic{
+if max_pages==0{
+return 0
+}
+self.state=self.state.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+let v=self.state>>16
+bound_u64_pow2(v,max_pages)
+}
+}
+/// File-backed page provider interface for demand paging.
+/// Writes `len` bytes for `(file_id, offset)` into `dst[dst_off .. dst_off + len]`.
+pub trait PageSource{
+fn read_page(mut self,file_id:Int,offset:U64,mut dst:Buf[U8],dst_off:Int,len:Int)->Res[(),types.VmError]!nopanic
+}
+/// Trivial zero-only page source (for anonymous-only workloads).
+pub struct ZeroPageSource{
+pub reads:Int
+}
+pub fn new_zero_source()->ZeroPageSource!nopanic{
+ZeroPageSource{reads:0}
+}
+impl PageSource for ZeroPageSource{
+fn read_page(mut self,_file_id:Int,_offset:U64,mut dst:Buf[U8],dst_off:Int,len:Int)->Res[(),types.VmError]!nopanic{
+self.reads=self.reads.wrap_add(1)
+var i=0
+while i<len{
+dst.put(dst_off.wrap_add(i),0)
+i=i.wrap_add(1)
+}
+ok(())
+}
+}
+/// Deterministic mock file page provider.
+/// Each byte at `(file_id, offset + i)` is deterministically derived from
+/// `(file_id * 31 + (offset >> 12) * 7 + i) & 0xFF`, unless `file_id == fail_file_id`
+/// in which case it returns `Err(VmError.PageSourceFailed)`.
+pub struct MockFileSource{
+pub fail_file_id:Int
+pub read_count:Int
+}
+pub fn new_mock_file_source()->MockFileSource!nopanic{
+MockFileSource{fail_file_id:-1,read_count:0}
+}
+pub fn mock_file_byte(file_id:Int,offset:U64,byte_idx:Int)->U8!nopanic{
+let page=types.u64_to_int((offset>>12)&0xFFFF)
+let v=file_id.wrap_mul(31).wrap_add(page.wrap_mul(7)).wrap_add(byte_idx).wrap_add(1)
+types.int_to_u8_low(v)
+}
+impl PageSource for MockFileSource{
+fn read_page(mut self,file_id:Int,offset:U64,mut dst:Buf[U8],dst_off:Int,len:Int)->Res[(),types.VmError]!nopanic{
+if self.fail_file_id>=0 and file_id==self.fail_file_id{
+return err(types.VmError.PageSourceFailed)
+}
+self.read_count=self.read_count.wrap_add(1)
+var i=0
+while i<len{
+dst.put(dst_off.wrap_add(i),mock_file_byte(file_id,offset,i))
+i=i.wrap_add(1)
+}
+ok(())
+}
+}
+/// Reference-counted physical frame pool with simulated RAM and Zero-on-Free scrubbing.
+/// All runtime operations are `!nopanic`.
+pub struct PhysMem{
+pub base_phys:U64
+pub total_frames:Int
+pub used_frames:Int
+pub scrubbed_frames:Int
+pub frame_bytes:Int
+pub refcounts:Buf[Int]
+pub free_stack:Buf[Int]
+pub free_top:Int
+pub ram:Buf[U8]
+pub fail_after:Int
+pub alloc_calls:Int
+}
+/// Create a new `PhysMem` pool covering `total_frames` 4 KiB frames starting at `base_phys`.
+/// `frame_bytes` controls how many simulated payload bytes are stored per frame (e.g. 64 or 4096).
+pub fn new_phys_mem(base_phys:U64,total_frames:Int,frame_bytes:Int)->Res[PhysMem,types.VmError]{
+if not types.is_page_aligned(base_phys)or total_frames<=0 or frame_bytes<=0 or frame_bytes>4096{
+return err(types.VmError.InvalidArg)
+}
+let total_ram_bytes=total_frames*frame_bytes
+let refs:Buf[Int]=Buf.new(total_frames)
+var stack:Buf[Int]=Buf.new(total_frames)
+// Push in reverse so frame 0 is allocated first.
+var i=0
+while i<total_frames{
+stack.put(i,total_frames-1-i)
+i+=1
+}
+let ram:Buf[U8]=Buf.new(total_ram_bytes)
+ok(PhysMem{base_phys:base_phys,total_frames:total_frames,used_frames:0,scrubbed_frames:0,frame_bytes:frame_bytes,refcounts:refs,free_stack:stack,free_top:total_frames,ram:ram,fail_after:-1,alloc_calls:0})
+}
+/// Convert physical address to pool frame index, or `-1` if invalid/unaligned.
+pub fn phys_to_index(mem:PhysMem,phys:U64)->Int!nopanic{
+if phys<mem.base_phys{
+return-1
+}
+let diff=phys.wrap_sub(mem.base_phys)
+if not types.is_page_aligned(diff){
+return-1
+}
+let idx=types.u64_to_int(diff>>12)
+if idx<0 or idx>=mem.total_frames{
+return-1
+}
+idx
+}
+/// Convert pool frame index to physical address.
+pub fn index_to_phys(mem:PhysMem,idx:Int)->U64!nopanic{
+mem.base_phys.wrap_add(types.int_to_u64(idx).wrap_mul(types.PAGE_4K))
+}
+pub fn free_frames_count(mem:PhysMem)->Int!nopanic{
+mem.total_frames.wrap_sub(mem.used_frames)
+}
+/// Return the reference count of `phys` (0 if free or out of range).
+pub fn refcount(mem:PhysMem,phys:U64)->Int!nopanic{
+let idx=phys_to_index(mem,phys)
+if idx<0{
+return 0
+}
+mem.refcounts.at(idx,0)
+}
+/// Allocate one zero-filled physical frame with refcount = 1.
+pub fn alloc_zeroed(mut mem:PhysMem)->Res[U64,types.VmError]!nopanic{
+if mem.fail_after>=0 and mem.alloc_calls>=mem.fail_after{
+return err(types.VmError.NoMem)
+}
+if mem.free_top<=0{
+return err(types.VmError.NoMem)
+}
+let new_top=mem.free_top.wrap_sub(1)
+let idx=mem.free_stack.at(new_top,-1)
+if idx<0 or idx>=mem.total_frames{
+return err(types.VmError.InvalidFrame)
+}
+mem.free_top=new_top
+mem.refcounts.put(idx,1)
+mem.used_frames=mem.used_frames.wrap_add(1)
+mem.alloc_calls=mem.alloc_calls.wrap_add(1)
+// Ensure frame bytes are zeroed (belt-and-suspenders with zero-on-free).
+let base_off=idx.wrap_mul(mem.frame_bytes)
+var j=0
+while j<mem.frame_bytes{
+mem.ram.put(base_off.wrap_add(j),0)
+j=j.wrap_add(1)
+}
+ok(index_to_phys(mem,idx))
+}
+/// Allocate one frame and populate its simulated bytes from `PageSource`.
+pub fn alloc_from_source[S:PageSource](mut mem:PhysMem,mut src:S,file_id:Int,offset:U64)->Res[U64,types.VmError]!nopanic{
+let phys=match alloc_zeroed(mut mem){
+ok(p)=>p
+err(e)=>return err(e)
+}
+let idx=phys_to_index(mem,phys)
+let base_off=idx.wrap_mul(mem.frame_bytes)
+match src.read_page(file_id,offset,mut mem.ram,base_off,mem.frame_bytes){
+ok(_)=>ok(phys)
+err(e)=>{
+let _d=dec_ref(mut mem,phys)
+err(e)
+}
+}
+}
+/// Increment reference count of a live frame (used by `clone_cow`).
+pub fn inc_ref(mut mem:PhysMem,phys:U64)->Res[Int,types.VmError]!nopanic{
+let idx=phys_to_index(mem,phys)
+if idx<0{
+return err(types.VmError.InvalidFrame)
+}
+let cur=mem.refcounts.at(idx,0)
+if cur<=0{
+return err(types.VmError.InvalidFrame)
+}
+let next=cur.wrap_add(1)
+mem.refcounts.put(idx,next)
+ok(next)
+}
+/// Decrement reference count of a live frame; when it reaches 0, scrub all bytes
+/// (Zero-on-Free) and return the frame to the free stack.
+pub fn dec_ref(mut mem:PhysMem,phys:U64)->Res[Int,types.VmError]!nopanic{
+let idx=phys_to_index(mem,phys)
+if idx<0{
+return err(types.VmError.InvalidFrame)
+}
+let cur=mem.refcounts.at(idx,0)
+if cur<=0{
+return err(types.VmError.DoubleFree)
+}
+let next=cur.wrap_sub(1)
+mem.refcounts.put(idx,next)
+if next==0{
+// Zero-on-Free scrubbing before making the frame available again.
+let base_off=idx.wrap_mul(mem.frame_bytes)
+var j=0
+while j<mem.frame_bytes{
+mem.ram.put(base_off.wrap_add(j),0)
+j=j.wrap_add(1)
+}
+mem.scrubbed_frames=mem.scrubbed_frames.wrap_add(1)
+mem.used_frames=mem.used_frames.wrap_sub(1)
+mem.free_stack.put(mem.free_top,idx)
+mem.free_top=mem.free_top.wrap_add(1)
+}
+ok(next)
+}
+/// Copy all simulated payload bytes from `src_phys` to `dst_phys` (used on COW write fault).
+pub fn copy_frame_bytes(mut mem:PhysMem,src_phys:U64,dst_phys:U64)->Res[(),types.VmError]!nopanic{
+let sidx=phys_to_index(mem,src_phys)
+let didx=phys_to_index(mem,dst_phys)
+if sidx<0 or didx<0{
+return err(types.VmError.InvalidFrame)
+}
+let soff=sidx.wrap_mul(mem.frame_bytes)
+let doff=didx.wrap_mul(mem.frame_bytes)
+var j=0
+while j<mem.frame_bytes{
+let b=mem.ram.at(soff.wrap_add(j),0)
+mem.ram.put(doff.wrap_add(j),b)
+j=j.wrap_add(1)
+}
+ok(())
+}
+/// Read a byte at `byte_off` inside physical frame `phys`.
+pub fn read_frame_byte(mem:PhysMem,phys:U64,byte_off:Int)->Res[U8,types.VmError]!nopanic{
+let idx=phys_to_index(mem,phys)
+if idx<0 or byte_off<0 or byte_off>=mem.frame_bytes{
+return err(types.VmError.InvalidFrame)
+}
+ok(mem.ram.at(idx.wrap_mul(mem.frame_bytes).wrap_add(byte_off),0))
+}
+/// Write a byte at `byte_off` inside physical frame `phys`.
+pub fn write_frame_byte(mut mem:PhysMem,phys:U64,byte_off:Int,val:U8)->Res[(),types.VmError]!nopanic{
+let idx=phys_to_index(mem,phys)
+if idx<0 or byte_off<0 or byte_off>=mem.frame_bytes{
+return err(types.VmError.InvalidFrame)
+}
+mem.ram.put(idx.wrap_mul(mem.frame_bytes).wrap_add(byte_off),val)
+ok(())
+}
+/// Sum of all refcounts across the pool (for invariant / leak verification).
+pub fn total_refcount_sum(mem:PhysMem)->Int!nopanic{
+var sum=0
+var i=0
+while i<mem.total_frames{
+sum=sum.wrap_add(mem.refcounts.at(i,0))
+i=i.wrap_add(1)
+}
+sum
+}
+/// Count of frames with refcount > 0 (must equal `mem.used_frames`).
+pub fn live_frame_count(mem:PhysMem)->Int!nopanic{
+var cnt=0
+var i=0
+while i<mem.total_frames{
+if mem.refcounts.at(i,0)>0{
+cnt=cnt.wrap_add(1)
+}
+i=i.wrap_add(1)
+}
+cnt
+}
+/// Allocate a frame through any `FrameAlloc` (including `BuddyFrameAlloc`) and register it in `PhysMem`.
+pub fn alloc_via[A:FrameAlloc](mut mem:PhysMem,mut alloc:A)->Res[U64,types.VmError]{
+let phys=alloc.alloc_frame()?
+let idx=phys_to_index(mem,phys)
+if idx<0{
+let _f=alloc.free_frame(phys)
+return err(types.VmError.InvalidFrame)
+}
+mem.refcounts.put(idx,1)
+mem.used_frames=mem.used_frames.wrap_add(1)
+let base_off=idx.wrap_mul(mem.frame_bytes)
+var j=0
+while j<mem.frame_bytes{
+mem.ram.put(base_off.wrap_add(j),0)
+j=j.wrap_add(1)
+}
+ok(phys)
+}
+/// Decrement refcount and, when it reaches 0, scrub simulated RAM (Zero-on-Free)
+/// and return the frame to `alloc`.
+pub fn dec_ref_via[A:FrameAlloc](mut mem:PhysMem,mut alloc:A,phys:U64)->Res[Int,types.VmError]{
+let idx=phys_to_index(mem,phys)
+if idx<0{
+return err(types.VmError.InvalidFrame)
+}
+let cur=mem.refcounts.at(idx,0)
+if cur<=0{
+return err(types.VmError.DoubleFree)
+}
+let next=cur.wrap_sub(1)
+mem.refcounts.put(idx,next)
+if next==0{
+let base_off=idx.wrap_mul(mem.frame_bytes)
+var j=0
+while j<mem.frame_bytes{
+mem.ram.put(base_off.wrap_add(j),0)
+j=j.wrap_add(1)
+}
+mem.scrubbed_frames=mem.scrubbed_frames.wrap_add(1)
+mem.used_frames=mem.used_frames.wrap_sub(1)
+alloc.free_frame(phys)?
+}
+ok(next)
+}

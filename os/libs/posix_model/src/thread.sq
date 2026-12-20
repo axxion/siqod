@@ -1,0 +1,641 @@
+// Thread and process table model: clone() flag subset, tid/tgid, TLS FS_BASE,
+// set_tid_address with exit futex wake, exit vs exit_group, wait4/waitid zombie
+// lifecycle, kill/tgkill, and reference-counted shared FdTable/SigHand tables.
+use pkg.errno
+use pkg.fdtable
+use pkg.futex
+use pkg.signal
+// Linux clone(2) flags subset.
+pub const CLONE_VM:Int=0x00000100
+pub const CLONE_FS:Int=0x00000200
+pub const CLONE_FILES:Int=0x00000400
+pub const CLONE_SIGHAND:Int=0x00000800
+pub const CLONE_THREAD:Int=0x00010000
+pub const CLONE_SETTLS:Int=0x00080000
+pub const CLONE_PARENT_SETTID:Int=0x00100000
+pub const CLONE_CHILD_CLEARTID:Int=0x00200000
+pub const CLONE_CHILD_SETTID:Int=0x01000000
+// wait4 / waitid options and idtypes (Linux x86-64).
+pub const WNOHANG:Int=1
+pub const WEXITED:Int=4
+pub const WNOWAIT:Int=0x01000000
+pub const P_ALL:Int=0
+pub const P_PID:Int=1
+/// Encode normal exit status in Linux wait status format: `(code & 0xff) << 8`.
+pub fn w_exitcode(code:Int)->Int{
+(code&0xFF)<<8
+}
+/// Encode signal termination status in Linux wait status format: `sig & 0x7f`.
+pub fn w_termsig(sig:Int,core:Bool)->Int{
+let base=sig&0x7F
+if core{base|0x80}else{base}
+}
+@derive(Eq,Show)
+pub enum ThreadState{
+Runnable
+Blocked
+Stopped
+Dead
+}
+pub struct SharedFdTable{
+pub refcount:Int
+pub table:fdtable.FdTable
+}
+pub struct SharedSigHand{
+pub refcount:Int
+pub table:signal.SigHandTable
+}
+/// Individual execution thread (kernel task_struct).
+pub struct Thread{
+pub tid:Int
+pub tgid:Int
+pub state:ThreadState
+pub mm_id:Int
+pub fs_id:Int
+pub fd_table_id:Int
+pub sighand_id:Int
+pub fs_base:Int
+pub clear_child_tid:Opt[Int]
+pub sig_mask:Int
+pub pending:signal.PendingSignals
+pub altstack:signal.SigAltStack
+}
+/// Thread group (POSIX process) owning shared pending signals, parent/child links, and zombie state.
+pub struct ThreadGroup{
+pub tgid:Int
+pub ppid:Int
+pub live_tids:List[Int]
+pub shared_pending:signal.PendingSignals
+pub children:List[Int]
+pub is_zombie:Bool
+pub wait_status:Int
+}
+@derive(Eq,Show)
+pub enum WaitOutcome{
+Reaped(Int,Int)
+NoneReady
+Blocked
+Err(Int)
+}
+@derive(Eq,Show)
+pub struct ExitResult{
+pub woken_tids:List[Int]
+pub group_exited:Bool
+}
+/// System-wide thread/process table with reference-counted FdTables and SigHandTables.
+pub struct ThreadTable{
+pub next_tid:Int
+pub next_res_id:Int
+pub threads:Map[Int,Thread]
+pub groups:Map[Int,ThreadGroup]
+pub fd_tables:Map[Int,SharedFdTable]
+pub sighands:Map[Int,SharedSigHand]
+}
+impl ThreadTable{
+pub fn new()->ThreadTable{
+ThreadTable{
+next_tid:1,
+next_res_id:1,
+threads:Map.new(),
+groups:Map.new(),
+fd_tables:Map.new(),
+sighands:Map.new()
+}
+}
+/// Spawn PID 1 / TID 1 (init process).
+pub fn spawn_init(mut self)->Int{
+let tid=self.next_tid
+self.next_tid+=1
+let mm_id=self.alloc_res_id()
+let fs_id=self.alloc_res_id()
+let fdt_id=self.alloc_res_id()
+let sh_id=self.alloc_res_id()
+self.fd_tables.insert(fdt_id,SharedFdTable{refcount:1,table:fdtable.FdTable.with_default_limit()})
+self.sighands.insert(sh_id,SharedSigHand{refcount:1,table:signal.SigHandTable.new()})
+let th=Thread{
+tid:tid,
+tgid:tid,
+state:ThreadState.Runnable,
+mm_id:mm_id,
+fs_id:fs_id,
+fd_table_id:fdt_id,
+sighand_id:sh_id,
+fs_base:0,
+clear_child_tid:none,
+sig_mask:0,
+pending:signal.PendingSignals.new(),
+altstack:signal.SigAltStack.disabled()
+}
+let grp=ThreadGroup{
+tgid:tid,
+ppid:0,
+live_tids:[tid],
+shared_pending:signal.PendingSignals.new(),
+children:[],
+is_zombie:false,
+wait_status:0
+}
+self.threads.insert(tid,th)
+self.groups.insert(tid,grp)
+tid
+}
+fn alloc_res_id(mut self)->Int{
+let id=self.next_res_id
+self.next_res_id+=1
+id
+}
+fn inc_fdt(mut self,id:Int){
+match self.fd_tables.get(id){
+some(s)=>{
+var u=s
+u.refcount+=1
+self.fd_tables.insert(id,u)
+}
+none=>{}
+}
+}
+fn dec_fdt(mut self,id:Int,mut pool:fdtable.OfdPool){
+match self.fd_tables.get(id){
+some(s)=>{
+if s.refcount<=1{
+var tbl=s.table
+tbl.close_all(mut pool)
+let _=self.fd_tables.remove(id)
+}else{
+var u=s
+u.refcount-=1
+self.fd_tables.insert(id,u)
+}
+}
+none=>{}
+}
+}
+fn inc_sh(mut self,id:Int){
+match self.sighands.get(id){
+some(s)=>{
+var u=s
+u.refcount+=1
+self.sighands.insert(id,u)
+}
+none=>{}
+}
+}
+fn dec_sh(mut self,id:Int){
+match self.sighands.get(id){
+some(s)=>{
+if s.refcount<=1{
+let _=self.sighands.remove(id)
+}else{
+var u=s
+u.refcount-=1
+self.sighands.insert(id,u)
+}
+}
+none=>{}
+}
+}
+/// Linux clone(2) model with flag dependency validation, TLS FS_BASE,
+/// PARENT_SETTID, CHILD_SETTID, and CHILD_CLEARTID.
+pub fn clone(
+mut self,
+parent_tid:Int,
+flags:Int,
+child_tls:Int,
+parent_tidptr:Opt[Int],
+child_tidptr:Opt[Int],
+mut ftx:futex.FutexTable,
+mut pool:fdtable.OfdPool
+)->Res[Int,Int]{
+// Linux clone(2) invariants:
+// CLONE_THREAD requires CLONE_SIGHAND; CLONE_SIGHAND requires CLONE_VM.
+if(flags&CLONE_THREAD)!=0 and(flags&CLONE_SIGHAND)==0{
+return err(errno.EINVAL)
+}
+if(flags&CLONE_SIGHAND)!=0 and(flags&CLONE_VM)==0{
+return err(errno.EINVAL)
+}
+let parent=match self.threads.get(parent_tid){
+some(t)=>t
+none=>return err(errno.ESRCH)
+}
+let new_tid=self.next_tid
+self.next_tid+=1
+let child_mm=if(flags&CLONE_VM)!=0{
+parent.mm_id
+}else{
+self.alloc_res_id()
+}
+let child_fs=if(flags&CLONE_FS)!=0{
+parent.fs_id
+}else{
+self.alloc_res_id()
+}
+let child_fdt=if(flags&CLONE_FILES)!=0{
+self.inc_fdt(parent.fd_table_id)
+parent.fd_table_id
+}else{
+let fid=self.alloc_res_id()
+let cloned_tbl=match self.fd_tables.get(parent.fd_table_id){
+some(s)=>s.table.fork_clone(mut pool)
+none=>fdtable.FdTable.with_default_limit()
+}
+self.fd_tables.insert(fid,SharedFdTable{refcount:1,table:cloned_tbl})
+fid
+}
+let child_sh=if(flags&CLONE_SIGHAND)!=0{
+self.inc_sh(parent.sighand_id)
+parent.sighand_id
+}else{
+let sid=self.alloc_res_id()
+let cloned_sh=match self.sighands.get(parent.sighand_id){
+some(s)=>s.table.clone_table()
+none=>signal.SigHandTable.new()
+}
+self.sighands.insert(sid,SharedSigHand{refcount:1,table:cloned_sh})
+sid
+}
+let child_tls_base=if(flags&CLONE_SETTLS)!=0{
+child_tls
+}else{
+parent.fs_base
+}
+let clear_tid=if(flags&CLONE_CHILD_CLEARTID)!=0{
+child_tidptr
+}else{
+none
+}
+// Write TIDs into modeled futex memory if requested.
+if(flags&CLONE_PARENT_SETTID)!=0{
+match parent_tidptr{
+some(addr)=>ftx.store(futex.FutexKey.private_key(parent.mm_id,addr),new_tid)
+none=>{}
+}
+}
+if(flags&CLONE_CHILD_SETTID)!=0{
+match child_tidptr{
+some(addr)=>ftx.store(futex.FutexKey.private_key(child_mm,addr),new_tid)
+none=>{}
+}
+}
+let is_thread=(flags&CLONE_THREAD)!=0
+let child_tgid=if is_thread{parent.tgid}else{new_tid}
+let child=Thread{
+tid:new_tid,
+tgid:child_tgid,
+state:ThreadState.Runnable,
+mm_id:child_mm,
+fs_id:child_fs,
+fd_table_id:child_fdt,
+sighand_id:child_sh,
+fs_base:child_tls_base,
+clear_child_tid:clear_tid,
+sig_mask:parent.sig_mask,
+pending:signal.PendingSignals.new(),
+altstack:signal.SigAltStack.disabled()
+}
+self.threads.insert(new_tid,child)
+if is_thread{
+match self.groups.get(parent.tgid){
+some(g)=>{
+var ug=g
+ug.live_tids.push(new_tid)
+self.groups.insert(parent.tgid,ug)
+}
+none=>{}
+}
+}else{
+let new_grp=ThreadGroup{
+tgid:new_tid,
+ppid:parent.tgid,
+live_tids:[new_tid],
+shared_pending:signal.PendingSignals.new(),
+children:[],
+is_zombie:false,
+wait_status:0
+}
+self.groups.insert(new_tid,new_grp)
+match self.groups.get(parent.tgid){
+some(pg)=>{
+var upg=pg
+upg.children.push(new_tid)
+self.groups.insert(parent.tgid,upg)
+}
+none=>{}
+}
+}
+ok(new_tid)
+}
+/// set_tid_address(2): set clear_child_tid pointer and return caller's TID.
+pub fn set_tid_address(mut self,tid:Int,addr:Int)->Res[Int,Int]{
+match self.threads.get(tid){
+some(th)=>{
+var u=th
+u.clear_child_tid=if addr==0{none}else{some(addr)}
+self.threads.insert(tid,u)
+ok(tid)
+}
+none=>err(errno.ESRCH)
+}
+}
+/// Internal helper: clear_child_tid write + futex wake(1) + release resources for one thread.
+fn finish_one_thread(mut self,tid:Int,mut ftx:futex.FutexTable,mut pool:fdtable.OfdPool)->List[Int]{
+let th=match self.threads.remove(tid){
+some(t)=>t
+none=>return[]
+}
+let _=ftx.cancel_waiter(tid)
+var woken:List[Int]=[]
+match th.clear_child_tid{
+some(addr)=>{
+let key=futex.FutexKey.private_key(th.mm_id,addr)
+ftx.store(key,0)
+let wr=ftx.wake(key,1)
+woken=wr.woken
+}
+none=>{}
+}
+self.dec_fdt(th.fd_table_id,mut pool)
+self.dec_sh(th.sighand_id)
+woken
+}
+/// Transition a thread group to Zombie (reparenting orphans to init PID 1 and sending SIGCHLD).
+fn finalize_group(mut self,tgid:Int,wait_status:Int){
+let grp=match self.groups.get(tgid){
+some(g)=>g
+none=>return
+}
+// Reparent any remaining children to init (PID 1).
+if not grp.children.is_empty()and tgid!=1{
+for cpid in grp.children{
+match self.groups.get(cpid){
+some(cg)=>{
+var ucg=cg
+ucg.ppid=1
+self.groups.insert(cpid,ucg)
+}
+none=>{}
+}
+}
+match self.groups.get(1){
+some(init_g)=>{
+var uinit=init_g
+for cpid in grp.children{
+if not uinit.children.contains(cpid){
+uinit.children.push(cpid)
+}
+}
+self.groups.insert(1,uinit)
+}
+none=>{}
+}
+}
+var ug=grp
+ug.children=[]
+ug.live_tids=[]
+ug.is_zombie=true
+ug.wait_status=wait_status
+self.groups.insert(tgid,ug)
+// Notify parent with SIGCHLD.
+if grp.ppid>0{
+let _=self.kill(tgid,grp.ppid,signal.SIGCHLD)
+}
+}
+/// _exit / exit(2) for a single thread. Only turns the process into a Zombie
+/// when the last live thread of the thread group exits.
+pub fn exit_thread(mut self,tid:Int,exit_code:Int,mut ftx:futex.FutexTable,mut pool:fdtable.OfdPool)->Res[ExitResult,Int]{
+let tgid=match self.threads.get(tid){
+some(t)=>t.tgid
+none=>return err(errno.ESRCH)
+}
+let woken=self.finish_one_thread(tid,mut ftx,mut pool)
+let grp=match self.groups.get(tgid){
+some(g)=>g
+none=>return ok(ExitResult{woken_tids:woken,group_exited:true})
+}
+let remaining=grp.live_tids.filter(|t|t!=tid)
+if remaining.is_empty(){
+self.finalize_group(tgid,w_exitcode(exit_code))
+ok(ExitResult{woken_tids:woken,group_exited:true})
+}else{
+var ug=grp
+ug.live_tids=remaining
+self.groups.insert(tgid,ug)
+ok(ExitResult{woken_tids:woken,group_exited:false})
+}
+}
+/// exit_group(2): terminate every live thread in the caller's thread group.
+pub fn exit_group(mut self,tid:Int,wait_status:Int,mut ftx:futex.FutexTable,mut pool:fdtable.OfdPool)->Res[ExitResult,Int]{
+let tgid=match self.threads.get(tid){
+some(t)=>t.tgid
+none=>return err(errno.ESRCH)
+}
+let grp=match self.groups.get(tgid){
+some(g)=>g
+none=>return err(errno.ESRCH)
+}
+var all_woken:List[Int]=[]
+for member in grp.live_tids{
+let w=self.finish_one_thread(member,mut ftx,mut pool)
+for wt in w{
+all_woken.push(wt)
+}
+}
+self.finalize_group(tgid,wait_status)
+ok(ExitResult{woken_tids:all_woken,group_exited:true})
+}
+/// wait4(2): reap a zombie child process (target_pid == -1 for any child, > 0 for specific).
+pub fn wait4(mut self,parent_tid:Int,target_pid:Int,options:Int)->WaitOutcome{
+let parent_tgid=match self.threads.get(parent_tid){
+some(t)=>t.tgid
+none=>return WaitOutcome.Err(errno.ESRCH)
+}
+let pgrp=match self.groups.get(parent_tgid){
+some(g)=>g
+none=>return WaitOutcome.Err(errno.ESRCH)
+}
+var matched_any=false
+var reaped_pid=-1
+var reaped_status=0
+for cpid in pgrp.children{
+let matches=target_pid==-1 or cpid==target_pid
+if matches{
+matched_any=true
+match self.groups.get(cpid){
+some(cg)=>{
+if cg.is_zombie and reaped_pid==-1{
+reaped_pid=cpid
+reaped_status=cg.wait_status
+}
+}
+none=>{}
+}
+}
+}
+if not matched_any{
+return WaitOutcome.Err(errno.ECHILD)
+}
+if reaped_pid!=-1{
+let _=self.groups.remove(reaped_pid)
+var upg=pgrp
+upg.children=pgrp.children.filter(|c|c!=reaped_pid)
+self.groups.insert(parent_tgid,upg)
+return WaitOutcome.Reaped(reaped_pid,reaped_status)
+}
+if(options&WNOHANG)!=0{
+WaitOutcome.NoneReady
+}else{
+WaitOutcome.Blocked
+}
+}
+/// waitid(2): supports P_ALL / P_PID, WEXITED, WNOHANG, and WNOWAIT (peek without reaping).
+pub fn waitid(mut self,parent_tid:Int,idtype:Int,id:Int,options:Int)->WaitOutcome{
+if(options&WEXITED)==0{
+return WaitOutcome.Err(errno.EINVAL)
+}
+let target_pid=if idtype==P_ALL{
+-1
+}else if idtype==P_PID{
+id
+}else{
+return WaitOutcome.Err(errno.EINVAL)
+}
+if(options&WNOWAIT)==0{
+return self.wait4(parent_tid,target_pid,options&WNOHANG)
+}
+// WNOWAIT: inspect zombie without removing it.
+let parent_tgid=match self.threads.get(parent_tid){
+some(t)=>t.tgid
+none=>return WaitOutcome.Err(errno.ESRCH)
+}
+let pgrp=match self.groups.get(parent_tgid){
+some(g)=>g
+none=>return WaitOutcome.Err(errno.ESRCH)
+}
+var matched_any=false
+for cpid in pgrp.children{
+if target_pid==-1 or cpid==target_pid{
+matched_any=true
+match self.groups.get(cpid){
+some(cg)=>{
+if cg.is_zombie{
+return WaitOutcome.Reaped(cpid,cg.wait_status)
+}
+}
+none=>{}
+}
+}
+}
+if not matched_any{
+return WaitOutcome.Err(errno.ECHILD)
+}
+if(options&WNOHANG)!=0{
+WaitOutcome.NoneReady
+}else{
+WaitOutcome.Blocked
+}
+}
+/// kill(2): send a process-directed signal to thread group `target_tgid`.
+pub fn kill(mut self,sender_tgid:Int,target_tgid:Int,sig:Int)->Res[Bool,Int]{
+let grp=match self.groups.get(target_tgid){
+some(g)=>g
+none=>return err(errno.ESRCH)
+}
+if sig==0{
+return ok(true)
+}
+if not signal.is_valid_sig(sig){
+return err(errno.EINVAL)
+}
+if grp.is_zombie{
+// POSIX: kill() on a zombie succeeds silently without delivering.
+return ok(false)
+}
+var ug=grp
+let info=signal.SigInfo.simple(sig,sender_tgid,0)
+let added=ug.shared_pending.enqueue(info)?
+self.groups.insert(target_tgid,ug)
+// SIGCONT resumes any stopped threads in the group.
+if sig==signal.SIGCONT{
+for tid in grp.live_tids{
+match self.threads.get(tid){
+some(th)=>{
+if th.state==ThreadState.Stopped{
+var uth=th
+uth.state=ThreadState.Runnable
+self.threads.insert(tid,uth)
+}
+}
+none=>{}
+}
+}
+}
+ok(added)
+}
+/// tgkill(2): send a thread-directed signal to `target_tid` in `target_tgid`.
+pub fn tgkill(mut self,sender_tgid:Int,target_tgid:Int,target_tid:Int,sig:Int)->Res[Bool,Int]{
+let th=match self.threads.get(target_tid){
+some(t)=>t
+none=>return err(errno.ESRCH)
+}
+if th.tgid!=target_tgid{
+return err(errno.ESRCH)
+}
+if sig==0{
+return ok(true)
+}
+if not signal.is_valid_sig(sig){
+return err(errno.EINVAL)
+}
+var uth=th
+let info=signal.SigInfo.simple(sig,sender_tgid,0)
+let added=uth.pending.enqueue(info)?
+if sig==signal.SIGCONT and uth.state==ThreadState.Stopped{
+uth.state=ThreadState.Runnable
+}
+self.threads.insert(target_tid,uth)
+ok(added)
+}
+/// Dequeue next deliverable signal for `tid` (checks thread-directed first, then group-shared).
+pub fn dequeue_signal(mut self,tid:Int)->Opt[signal.SigInfo]{
+let th=match self.threads.get(tid){
+some(t)=>t
+none=>return none
+}
+var uth=th
+match uth.pending.dequeue_unmasked(uth.sig_mask){
+some(info)=>{
+self.threads.insert(tid,uth)
+return some(info)
+}
+none=>{}
+}
+match self.groups.get(th.tgid){
+some(g)=>{
+var ug=g
+match ug.shared_pending.dequeue_unmasked(uth.sig_mask){
+some(info)=>{
+self.groups.insert(th.tgid,ug)
+return some(info)
+}
+none=>none
+}
+}
+none=>none
+}
+}
+pub fn live_thread_count(self)->Int{
+self.threads.len()
+}
+pub fn zombie_count(self)->Int{
+var count=0
+for g in self.groups.values(){
+if g.is_zombie{
+count+=1
+}
+}
+count
+}
+pub fn active_fd_table_count(self)->Int{
+self.fd_tables.len()
+}
+}

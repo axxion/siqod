@@ -1,0 +1,186 @@
+// Top-level x86-64 instruction decoder.
+// Handles legacy prefixes, REX, VEX2/VEX3, EVEX detection, and 15-byte length enforcement.
+// All functions are !nopanic.
+use pkg.types
+use pkg.modrm
+use pkg.decode_1b
+use pkg.decode_0f
+use pkg.decode_0f38
+use pkg.decode_0f3a
+pub fn decode(code:Bytes,offset:Int)->Res[types.Insn,types.DecodeErr]!nopanic{
+let total=code.len()
+if total==0{
+return err(types.DecodeErr.Empty)
+}
+if offset<0 or offset>=total{
+return err(types.DecodeErr.OutOfBounds)
+}
+var p=types.empty_prefixes()
+var pos=offset
+var op=0
+loop{
+let b=match modrm.read_u8(code,offset,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+if b==0xF0{
+p.lock=true
+p.has_rex=false
+p.rex=0
+pos=pos.wrap_add(1)
+}else if b==0xF2{
+p.repne=true
+p.has_rex=false
+p.rex=0
+pos=pos.wrap_add(1)
+}else if b==0xF3{
+p.rep=true
+p.has_rex=false
+p.rex=0
+pos=pos.wrap_add(1)
+}else if b==0x66{
+p.op_size=true
+p.has_rex=false
+p.rex=0
+pos=pos.wrap_add(1)
+}else if b==0x67{
+p.addr_size=true
+p.has_rex=false
+p.rex=0
+pos=pos.wrap_add(1)
+}else if b==0x26{
+p.seg=types.SEG_ES
+p.has_rex=false
+p.rex=0
+pos=pos.wrap_add(1)
+}else if b==0x2E{
+p.seg=types.SEG_CS
+p.has_rex=false
+p.rex=0
+pos=pos.wrap_add(1)
+}else if b==0x36{
+p.seg=types.SEG_SS
+p.has_rex=false
+p.rex=0
+pos=pos.wrap_add(1)
+}else if b==0x3E{
+p.seg=types.SEG_DS
+p.has_rex=false
+p.rex=0
+pos=pos.wrap_add(1)
+}else if b==0x64{
+p.seg=types.SEG_FS
+p.has_rex=false
+p.rex=0
+pos=pos.wrap_add(1)
+}else if b==0x65{
+p.seg=types.SEG_GS
+p.has_rex=false
+p.rex=0
+pos=pos.wrap_add(1)
+}else if b>=0x40 and b<=0x4F{
+p.has_rex=true
+p.rex=b
+pos=pos.wrap_add(1)
+}else{
+op=b
+pos=pos.wrap_add(1)
+break
+}
+}
+// EVEX (AVX-512): recognized and reported as UnsupportedEvex.
+if op==0x62{
+return err(types.DecodeErr.UnsupportedEvex)
+}
+// 2-byte VEX (0xC5)
+if op==0xC5{
+if p.has_rex or p.lock or p.op_size or p.rep or p.repne{
+return err(types.DecodeErr.InvalidPrefix)
+}
+let b1=match modrm.read_u8(code,offset,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+pos=pos.wrap_add(1)
+p.has_vex=true
+p.vex_len=2
+p.vex_r=(b1&0x80)==0
+p.vex_x=false
+p.vex_b=false
+p.vex_w=false
+p.vex_vvvv=((b1>>3)&15)^15
+p.vex_l=(b1&4)!=0
+p.vex_pp=b1&3
+p.vex_mmmmm=1
+let vop=match modrm.read_u8(code,offset,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return decode_0f.decode_0f(code,offset,pos.wrap_add(1),p,vop)
+}
+// 3-byte VEX (0xC4)
+if op==0xC4{
+if p.has_rex or p.lock or p.op_size or p.rep or p.repne{
+return err(types.DecodeErr.InvalidPrefix)
+}
+let b1=match modrm.read_u8(code,offset,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+let b2=match modrm.read_u8(code,offset,pos.wrap_add(1)){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+pos=pos.wrap_add(2)
+let mmmmm=b1&0x1F
+if mmmmm<1 or mmmmm>3{
+return err(types.DecodeErr.InvalidPrefix)
+}
+p.has_vex=true
+p.vex_len=3
+p.vex_r=(b1&0x80)==0
+p.vex_x=(b1&0x40)==0
+p.vex_b=(b1&0x20)==0
+p.vex_mmmmm=mmmmm
+p.vex_w=(b2&0x80)!=0
+p.vex_vvvv=((b2>>3)&15)^15
+p.vex_l=(b2&4)!=0
+p.vex_pp=b2&3
+let vop=match modrm.read_u8(code,offset,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+pos=pos.wrap_add(1)
+if mmmmm==1{
+return decode_0f.decode_0f(code,offset,pos,p,vop)
+}
+if mmmmm==2{
+return decode_0f38.decode_0f38(code,offset,pos,p,vop)
+}
+return decode_0f3a.decode_0f3a(code,offset,pos,p,vop)
+}
+// 0F escape (2-byte and 3-byte maps)
+if op==0x0F{
+let op2=match modrm.read_u8(code,offset,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+pos=pos.wrap_add(1)
+if op2==0x38{
+let op3=match modrm.read_u8(code,offset,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return decode_0f38.decode_0f38(code,offset,pos.wrap_add(1),p,op3)
+}
+if op2==0x3A{
+let op3=match modrm.read_u8(code,offset,pos){
+ok(v)=>v
+err(e)=>{return err(e)}
+}
+return decode_0f3a.decode_0f3a(code,offset,pos.wrap_add(1),p,op3)
+}
+return decode_0f.decode_0f(code,offset,pos,p,op2)
+}
+decode_1b.decode_1byte(code,offset,pos,p,op)
+}

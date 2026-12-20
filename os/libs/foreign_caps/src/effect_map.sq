@@ -1,0 +1,276 @@
+// Data-driven mapping from foreign library symbols (glibc/musl/Linux syscalls and Win32/UCRT)
+// to Siqod capability/effect names (`spec/core.md` and `selfhost/src/manifest.sq`).
+// The mapping table lives in `data/symbol_effects.tsv` with header/spec citations and is embedded
+// at compile time so this package stays pure (`caps.allow = []`).
+// Fail-closed policy: any unknown symbol is reported as `Unknown` and never silently granted.
+use pkg.elf_imports
+use pkg.pe_imports
+// Embedded TSV mapping table with authoritative header/spec citations.
+const DEFAULT_TABLE_BYTES:Bytes=comptime embed("../data/symbol_effects.tsv")
+@derive(Eq,Show)
+pub enum RuleKind{
+Known
+Pure
+Ambiguous
+DynLoad
+}
+@derive(Eq,Show)
+pub struct EffectRule{
+pub pattern:Str
+pub kind:RuleKind
+pub effects:List[Str]
+pub source:Str
+}
+@derive(Eq,Show)
+pub struct EffectTable{
+pub exact:Map[Str,EffectRule]
+pub prefixes:List[(Str,EffectRule)]
+}
+@derive(Eq,Show)
+pub enum SymbolStatus{
+Known
+Pure
+Ambiguous
+DynamicLoad
+Unknown
+}
+@derive(Eq,Show)
+pub struct SymbolClassification{
+pub symbol:Str
+pub normalized:Str
+pub status:SymbolStatus
+pub effects:List[Str]
+pub source:Str
+}
+@derive(Eq,Show)
+pub struct Manifest{
+pub effects:List[Str]
+pub ambiguous_symbols:List[Str]
+pub unknown_symbols:List[Str]
+pub dynamic_loading_symbols:List[Str]
+pub has_dynamic_loading:Bool
+pub runtime_audit_required:Bool
+pub total_symbols:Int
+pub known_symbols:Int
+pub pure_symbols:Int
+pub unknown_ratio_bps:Int
+pub details:List[SymbolClassification]
+}
+/// Official Siqod capability names (`selfhost/src/manifest.sq`).
+pub fn siqod_effects()->List[Str]{
+["fs","net","env","env:args","proc","time","rand","stdio","io","async","alloc","unsafe","ffi","panic","ui","web","audio","gpu","ring0"]
+}
+fn parse_kind(s:Str)->RuleKind{
+if s=="pure"{
+RuleKind.Pure
+}else if s=="ambiguous"{
+RuleKind.Ambiguous
+}else if s=="dynload"{
+RuleKind.DynLoad
+}else{
+RuleKind.Known
+}
+}
+fn parse_effects(raw:Str)->List[Str]{
+let trimmed=raw.trim()
+if trimmed.is_empty()or trimmed=="-"{
+return[]
+}
+var out:List[Str]=[]
+for part in trimmed.split(","){
+let e=part.trim()
+if not e.is_empty(){
+out.push(e)
+}
+}
+out
+}
+/// Parse a TSV effect-mapping table (`pattern\tkind\teffects\tsource`).
+pub fn parse_table(tsv:Str)->EffectTable{
+var exact:Map[Str,EffectRule]=Map.new()
+var prefixes:List[(Str,EffectRule)]=[]
+for raw_line in tsv.lines(){
+let line=raw_line.trim()
+if line.is_empty()or line.starts_with("#"){
+continue
+}
+let cols=line.split("\t")
+if cols.len()<4{
+continue
+}
+let pat=cols[0].trim()
+let kind=parse_kind(cols[1].trim())
+let effs=parse_effects(cols[2])
+let src=cols[3].trim()
+let rule=EffectRule{pattern:pat,kind:kind,effects:effs,source:src}
+match pat.strip_suffix("*"){
+some(pref)=>{
+if not pref.is_empty(){
+prefixes.push((pref,rule))
+}
+}
+none=>{
+if not pat.is_empty(){
+exact.insert(pat,rule)
+}
+}
+}
+}
+EffectTable{exact:exact,prefixes:prefixes}
+}
+/// Load the built-in embedded symbol-to-effect table (`data/symbol_effects.tsv`).
+pub fn load_default_table()->EffectTable{
+parse_table(DEFAULT_TABLE_BYTES.text().unwrap_or(""))
+}
+/// Normalize a symbol name by stripping ELF `@VERSION` suffixes.
+fn normalize_symbol(sym:Str)->Str{
+match sym.find("@"){
+some(idx)=>sym.byte_slice(0,idx)
+none=>sym
+}
+}
+/// Classify a single symbol using exact match first, then longest prefix match.
+/// Unknown symbols are never silently allowed and return `SymbolStatus.Unknown`.
+pub fn classify(table:EffectTable,symbol:Str)->SymbolClassification{
+let norm=normalize_symbol(symbol)
+match table.exact.get(norm){
+some(r)=>return rule_to_classification(symbol,norm,r)
+none=>{}
+}
+// Longest prefix match among wildcard patterns (`Foo*`).
+var best_len=-1
+var best:Opt[EffectRule]=none
+for i in 0..table.prefixes.len(){
+let entry=table.prefixes[i]
+let pref=entry.0
+if norm.starts_with(pref)and pref.len()>best_len{
+best_len=pref.len()
+best=some(entry.1)
+}
+}
+match best{
+some(r)=>rule_to_classification(symbol,norm,r)
+none=>SymbolClassification{symbol:symbol,normalized:norm,status:SymbolStatus.Unknown,effects:[],source:"unknown (fail-closed)"}
+}
+}
+fn rule_to_classification(symbol:Str,norm:Str,r:EffectRule)->SymbolClassification{
+let st=match r.kind{
+Known=>SymbolStatus.Known
+Pure=>SymbolStatus.Pure
+Ambiguous=>SymbolStatus.Ambiguous
+DynLoad=>SymbolStatus.DynamicLoad
+}
+SymbolClassification{symbol:symbol,normalized:norm,status:st,effects:r.effects,source:r.source}
+}
+/// Derive a least-privilege Siqod capability `Manifest` from an import list using a custom table.
+pub fn manifest_with_table(table:EffectTable,imports:List[Str])->Manifest{
+let uniq=imports.sorted().unique()
+var effs:List[Str]=[]
+var ambiguous:List[Str]=[]
+var unknown:List[Str]=[]
+var dynload:List[Str]=[]
+var details:List[SymbolClassification]=[]
+var known_cnt=0
+var pure_cnt=0
+for sym in uniq{
+if sym.is_empty(){
+continue
+}
+let c=classify(table,sym)
+details.push(c)
+for e in c.effects{
+effs.push(e)
+}
+match c.status{
+Known=>known_cnt+=1
+Pure=>{
+known_cnt+=1
+pure_cnt+=1
+}
+Ambiguous=>{
+known_cnt+=1
+ambiguous.push(sym)
+}
+DynamicLoad=>{
+known_cnt+=1
+dynload.push(sym)
+}
+Unknown=>unknown.push(sym)
+}
+}
+let total=details.len()
+let unk_bps=if total>0{(unknown.len()*10000)/total}else{0}
+let has_dyn=not dynload.is_empty()
+let audit=has_dyn or not unknown.is_empty()or not ambiguous.is_empty()
+Manifest{effects:effs.sorted().unique(),ambiguous_symbols:ambiguous.sorted().unique(),unknown_symbols:unknown.sorted().unique(),dynamic_loading_symbols:dynload.sorted().unique(),has_dynamic_loading:has_dyn,runtime_audit_required:audit,total_symbols:total,known_symbols:known_cnt,pure_symbols:pure_cnt,unknown_ratio_bps:unk_bps,details:details}
+}
+/// Derive a least-privilege Siqod capability `Manifest` from an import list using the embedded table.
+pub fn manifest(imports:List[Str])->Manifest{
+manifest_with_table(load_default_table(),imports)
+}
+/// Derive a capability `Manifest` directly from parsed `ElfInfo` (dynamic imports + static syscalls).
+pub fn manifest_from_elf(info:elf_imports.ElfInfo)->Manifest{
+var syms:List[Str]=[]
+for imp in info.imports{
+syms.push(imp.name)
+}
+for sc in info.syscalls{
+syms.push(sc.name)
+}
+manifest(syms)
+}
+/// Derive a capability `Manifest` directly from a parsed `PeLoadPlan` (IDT + delay-load imports).
+pub fn manifest_from_pe(plan:pe_imports.PeLoadPlan)->Manifest{
+var syms:List[Str]=[]
+for slot in plan.iat_slots{
+syms.push(slot.symbol)
+}
+manifest(syms)
+}
+test"effect_map linux and windows core symbols"{
+let lm=manifest(["openat","read","clock_gettime","getenv","getrandom","pthread_create","mmap","fork","execve","socket","connect","memcpy"])
+assert lm.effects.contains("fs")
+assert lm.effects.contains("time")
+assert lm.effects.contains("env")
+assert lm.effects.contains("rand")
+assert lm.effects.contains("async")
+assert lm.effects.contains("alloc")
+assert lm.effects.contains("proc")
+assert lm.effects.contains("net")
+assert lm.unknown_symbols.is_empty()
+assert not lm.has_dynamic_loading
+assert not lm.runtime_audit_required
+let wm=manifest(["CreateFileW","ReadFile","WSAStartup","GetSystemTimeAsFileTime","CreateProcessW","VirtualAlloc","CreateThread","GetEnvironmentVariableW","BCryptGenRandom","D3D11CreateDevice","CreateDXGIFactory","waveOutOpen","XAudio2Create","GetRawInputData","XInputGetState"])
+assert wm.effects.contains("fs")
+assert wm.effects.contains("net")
+assert wm.effects.contains("time")
+assert wm.effects.contains("proc")
+assert wm.effects.contains("alloc")
+assert wm.effects.contains("async")
+assert wm.effects.contains("env")
+assert wm.effects.contains("rand")
+assert wm.effects.contains("gpu")
+assert wm.effects.contains("audio")
+assert wm.effects.contains("ui")
+assert wm.unknown_symbols.is_empty()
+}
+test"effect_map fail-closed unknown, ambiguous, and dynamic loading"{
+let m=manifest(["open","dlopen","LoadLibraryW","GetProcAddress","ioctl","completely_unknown_fn"])
+assert m.has_dynamic_loading
+assert m.runtime_audit_required
+assert m.effects.contains("ffi")
+assert m.effects.contains("fs")
+assert m.dynamic_loading_symbols.contains("dlopen")
+assert m.dynamic_loading_symbols.contains("LoadLibraryW")
+assert m.dynamic_loading_symbols.contains("GetProcAddress")
+assert m.ambiguous_symbols==["ioctl"]
+assert m.unknown_symbols==["completely_unknown_fn"]
+assert m.unknown_ratio_bps>0
+}
+test"effect_map pure symbols need no capabilities"{
+let m=manifest(["memcpy","strlen","strcmp","__stack_chk_fail","sin"])
+assert m.effects.is_empty()
+assert m.unknown_symbols.is_empty()
+assert not m.runtime_audit_required
+assert m.pure_symbols==5
+}

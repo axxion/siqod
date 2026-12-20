@@ -1,0 +1,366 @@
+// Linux futex wait-queue model: FUTEX_WAIT, FUTEX_WAKE, FUTEX_REQUEUE,
+// FUTEX_CMP_REQUEUE, FUTEX_WAIT_BITSET, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP,
+// private vs shared address keys, strict FIFO ordering, and virtual-clock timeouts.
+use pkg.errno
+pub const FUTEX_BITSET_MATCH_ANY:Int=0xFFFFFFFF
+// FUTEX_WAKE_OP operation codes (Linux uapi/linux/futex.h).
+pub const FUTEX_OP_SET:Int=0
+pub const FUTEX_OP_ADD:Int=1
+pub const FUTEX_OP_OR:Int=2
+pub const FUTEX_OP_ANDN:Int=3
+pub const FUTEX_OP_XOR:Int=4
+pub const FUTEX_OP_OPARG_SHIFT:Int=8
+// FUTEX_WAKE_OP comparison codes.
+pub const FUTEX_OP_CMP_EQ:Int=0
+pub const FUTEX_OP_CMP_NE:Int=1
+pub const FUTEX_OP_CMP_LT:Int=2
+pub const FUTEX_OP_CMP_LE:Int=3
+pub const FUTEX_OP_CMP_GT:Int=4
+pub const FUTEX_OP_CMP_GE:Int=5
+/// Encode the val3 argument for FUTEX_WAKE_OP identically to Linux's FUTEX_OP macro.
+pub fn encode_wake_op(op:Int,oparg:Int,cmp:Int,cmparg:Int)->Int{
+((op&0xF)<<28)|((cmp&0xF)<<24)|((oparg&0xFFF)<<12)|(cmparg&0xFFF)
+}
+fn sign_ext_12(v:Int)->Int{
+let masked=v&0xFFF
+if(masked&0x800)!=0{
+masked-0x1000
+}else{
+masked
+}
+}
+fn mask_u32(v:Int)->Int{
+v&0xFFFFFFFF
+}
+fn to_i32(v:Int)->Int{
+let u=v&0xFFFFFFFF
+if u>=0x80000000{
+u-0x100000000
+}else{
+u
+}
+}
+/// Futex address key distinguishing FUTEX_PRIVATE_FLAG (per-mm virtual address)
+/// from shared mappings (backing object/inode + offset).
+@derive(Eq,Ord,Show)
+pub struct FutexKey{
+pub is_shared:Bool
+pub space:Int
+pub addr:Int
+}
+impl FutexKey{
+pub fn private_key(mm_id:Int,addr:Int)->FutexKey{
+FutexKey{is_shared:false,space:mm_id,addr:addr}
+}
+pub fn shared_key(inode:Int,offset:Int)->FutexKey{
+FutexKey{is_shared:true,space:inode,addr:offset}
+}
+}
+/// One parked thread on a futex wait queue.
+@derive(Eq,Show)
+pub struct FutexWaiter{
+pub tid:Int
+pub bitset:Int
+pub deadline:Opt[Int]
+}
+@derive(Eq,Show)
+pub enum WaitOutcome{
+Parked
+Err(Int)
+}
+@derive(Eq,Show)
+pub struct WakeResult{
+pub count:Int
+pub woken:List[Int]
+}
+@derive(Eq,Show)
+pub struct RequeueResult{
+pub ret:Int
+pub woken:List[Int]
+pub requeued:Int
+}
+/// Modeled 32-bit atomic memory + FIFO futex wait queues.
+pub struct FutexTable{
+pub mem:Map[FutexKey,Int]
+pub queues:Map[FutexKey,List[FutexWaiter]]
+}
+impl FutexTable{
+pub fn new()->FutexTable{
+FutexTable{mem:Map.new(),queues:Map.new()}
+}
+/// Read the 32-bit futex word at key (defaults to 0 if never written).
+pub fn load(self,key:FutexKey)->Int{
+self.mem.get(key).unwrap_or(0)
+}
+/// Store a 32-bit futex word at key.
+pub fn store(mut self,key:FutexKey,val:Int){
+self.mem.insert(key,mask_u32(val))
+}
+/// Count of threads currently parked on a specific key.
+pub fn waiter_count(self,key:FutexKey)->Int{
+match self.queues.get(key){
+some(q)=>q.len()
+none=>0
+}
+}
+/// Total parked threads across all keys.
+pub fn total_waiters(self)->Int{
+var total=0
+for q in self.queues.values(){
+total+=q.len()
+}
+total
+}
+/// Check if tid is currently parked on any futex key.
+pub fn is_parked(self,tid:Int)->Bool{
+for q in self.queues.values(){
+for w in q{
+if w.tid==tid{
+return true
+}
+}
+}
+false
+}
+/// FUTEX_WAIT: atomically verify *key == expected; if equal, park with relative timeout.
+pub fn wait(mut self,tid:Int,key:FutexKey,expected:Int,rel_timeout:Opt[Int],now:Int)->WaitOutcome{
+let deadline=match rel_timeout{
+some(dt)=>{
+if dt<0{
+return WaitOutcome.Err(errno.EINVAL)
+}
+some(now+dt)
+}
+none=>none
+}
+self.wait_bitset(tid,key,expected,FUTEX_BITSET_MATCH_ANY,deadline,now)
+}
+/// FUTEX_WAIT_BITSET: atomically verify *key == expected; if equal, park with bitset and absolute deadline.
+pub fn wait_bitset(mut self,tid:Int,key:FutexKey,expected:Int,bitset:Int,abs_deadline:Opt[Int],now:Int)->WaitOutcome{
+if mask_u32(bitset)==0{
+return WaitOutcome.Err(errno.EINVAL)
+}
+if self.load(key)!=mask_u32(expected){
+return WaitOutcome.Err(errno.EAGAIN)
+}
+match abs_deadline{
+some(dl)=>{
+if dl<=now{
+return WaitOutcome.Err(errno.ETIMEDOUT)
+}
+}
+none=>{}
+}
+var q=self.queues.get(key).unwrap_or([])
+// Prevent duplicate enqueue of the same thread.
+for w in q{
+if w.tid==tid{
+return WaitOutcome.Err(errno.EINVAL)
+}
+}
+q.push(FutexWaiter{tid:tid,bitset:mask_u32(bitset),deadline:abs_deadline})
+self.queues.insert(key,q)
+WaitOutcome.Parked
+}
+/// FUTEX_WAKE: wake up to max_wake waiters on key in strict FIFO order.
+pub fn wake(mut self,key:FutexKey,max_wake:Int)->WakeResult{
+match self.wake_bitset(key,max_wake,FUTEX_BITSET_MATCH_ANY){
+ok(r)=>r
+err(_)=>WakeResult{count:0,woken:[]}
+}
+}
+/// FUTEX_WAKE_BITSET: wake up to max_wake waiters whose bitset intersects mask, in FIFO order.
+pub fn wake_bitset(mut self,key:FutexKey,max_wake:Int,bitset:Int)->Res[WakeResult,Int]{
+let mask=mask_u32(bitset)
+if mask==0{
+return err(errno.EINVAL)
+}
+if max_wake<=0{
+return ok(WakeResult{count:0,woken:[]})
+}
+let q=match self.queues.get(key){
+some(list)=>list
+none=>return ok(WakeResult{count:0,woken:[]})
+}
+var woken:List[Int]=[]
+var kept:List[FutexWaiter]=[]
+for w in q{
+if woken.len()<max_wake and(w.bitset&mask)!=0{
+woken.push(w.tid)
+}else{
+kept.push(w)
+}
+}
+if kept.is_empty(){
+let _=self.queues.remove(key)
+}else{
+self.queues.insert(key,kept)
+}
+ok(WakeResult{count:woken.len(),woken:woken})
+}
+/// FUTEX_REQUEUE: wake up to max_wake from key1, then move up to max_requeue remaining
+/// waiters to the tail of key2 (preserving FIFO order). Returns count woken.
+pub fn requeue(mut self,key1:FutexKey,max_wake:Int,max_requeue:Int,key2:FutexKey)->Res[RequeueResult,Int]{
+if max_wake<0 or max_requeue<0{
+return err(errno.EINVAL)
+}
+let q1=match self.queues.get(key1){
+some(list)=>list
+none=>return ok(RequeueResult{ret:0,woken:[],requeued:0})
+}
+var woken:List[Int]=[]
+var moved:List[FutexWaiter]=[]
+var kept:List[FutexWaiter]=[]
+for w in q1{
+if woken.len()<max_wake{
+woken.push(w.tid)
+}else if moved.len()<max_requeue{
+moved.push(w)
+}else{
+kept.push(w)
+}
+}
+if kept.is_empty(){
+let _=self.queues.remove(key1)
+}else{
+self.queues.insert(key1,kept)
+}
+if not moved.is_empty(){
+var q2=self.queues.get(key2).unwrap_or([])
+for w in moved{
+q2.push(w)
+}
+self.queues.insert(key2,q2)
+}
+ok(RequeueResult{ret:woken.len(),woken:woken,requeued:moved.len()})
+}
+/// FUTEX_CMP_REQUEUE: verify *key1 == expected, then wake max_wake and requeue max_requeue
+/// to key2. Per Linux futex(2), returns total (woken + requeued).
+pub fn cmp_requeue(mut self,key1:FutexKey,max_wake:Int,max_requeue:Int,key2:FutexKey,expected:Int)->Res[RequeueResult,Int]{
+if max_wake<0 or max_requeue<0{
+return err(errno.EINVAL)
+}
+if self.load(key1)!=mask_u32(expected){
+return err(errno.EAGAIN)
+}
+match self.requeue(key1,max_wake,max_requeue,key2){
+ok(r)=>ok(RequeueResult{ret:r.woken.len()+r.requeued,woken:r.woken,requeued:r.requeued})
+err(e)=>err(e)
+}
+}
+/// FUTEX_WAKE_OP: atomically apply encoded op to *key2, wake up to max_wake1 on key1,
+/// and if cmp(oldval, cmparg) holds, wake up to max_wake2 on key2.
+pub fn wake_op(mut self,key1:FutexKey,max_wake1:Int,max_wake2:Int,key2:FutexKey,op_encoded:Int)->Res[WakeResult,Int]{
+if max_wake1<0 or max_wake2<0{
+return err(errno.EINVAL)
+}
+let op_raw=(op_encoded>>28)&0xF
+let cmp=(op_encoded>>24)&0xF
+var oparg=sign_ext_12((op_encoded>>12)&0xFFF)
+let cmparg=sign_ext_12(op_encoded&0xFFF)
+let op=op_raw&7
+if(op_raw&FUTEX_OP_OPARG_SHIFT)!=0{
+oparg=1<<(oparg&31)
+}
+let oldval=self.load(key2)
+let newval=if op==FUTEX_OP_SET{
+mask_u32(oparg)
+}else if op==FUTEX_OP_ADD{
+mask_u32(oldval+oparg)
+}else if op==FUTEX_OP_OR{
+mask_u32(oldval|oparg)
+}else if op==FUTEX_OP_ANDN{
+mask_u32(oldval&(~oparg))
+}else if op==FUTEX_OP_XOR{
+mask_u32(oldval^oparg)
+}else{
+return err(errno.EINVAL)
+}
+let old_i32=to_i32(oldval)
+let cond=if cmp==FUTEX_OP_CMP_EQ{
+old_i32==cmparg
+}else if cmp==FUTEX_OP_CMP_NE{
+old_i32!=cmparg
+}else if cmp==FUTEX_OP_CMP_LT{
+old_i32<cmparg
+}else if cmp==FUTEX_OP_CMP_LE{
+old_i32<=cmparg
+}else if cmp==FUTEX_OP_CMP_GT{
+old_i32>cmparg
+}else if cmp==FUTEX_OP_CMP_GE{
+old_i32>=cmparg
+}else{
+return err(errno.EINVAL)
+}
+self.store(key2,newval)
+let r1=self.wake(key1,max_wake1)
+var all_woken=r1.woken
+if cond{
+let r2=self.wake(key2,max_wake2)
+for t in r2.woken{
+all_woken.push(t)
+}
+}
+ok(WakeResult{count:all_woken.len(),woken:all_woken})
+}
+/// Advance virtual clock to `now` and expire all waiters with deadline <= now.
+/// Returns list of timed-out tids (which should resume with ETIMEDOUT).
+pub fn tick_timeouts(mut self,now:Int)->List[Int]{
+var expired:List[Int]=[]
+let keys=self.queues.keys()
+for k in keys{
+match self.queues.get(k){
+some(q)=>{
+var kept:List[FutexWaiter]=[]
+for w in q{
+let timed_out=match w.deadline{
+some(dl)=>dl<=now
+none=>false
+}
+if timed_out{
+expired.push(w.tid)
+}else{
+kept.push(w)
+}
+}
+if kept.is_empty(){
+let _=self.queues.remove(k)
+}else{
+self.queues.insert(k,kept)
+}
+}
+none=>{}
+}
+}
+expired
+}
+/// Remove tid from whichever wait queue it is parked on (e.g. EINTR or thread exit).
+pub fn cancel_waiter(mut self,tid:Int)->Bool{
+let keys=self.queues.keys()
+for k in keys{
+match self.queues.get(k){
+some(q)=>{
+var found=false
+var kept:List[FutexWaiter]=[]
+for w in q{
+if w.tid==tid{
+found=true
+}else{
+kept.push(w)
+}
+}
+if found{
+if kept.is_empty(){
+let _=self.queues.remove(k)
+}else{
+self.queues.insert(k,kept)
+}
+return true
+}
+}
+none=>{}
+}
+}
+false
+}
+}

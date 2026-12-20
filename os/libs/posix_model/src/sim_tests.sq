@@ -1,0 +1,201 @@
+// Seeded deterministic single-threaded scheduler simulation for `siq test --sim`
+// (100 seeds): exercises interleaved thread/futex/pipe/signal/epoll/fdtable
+// workloads and enforces zero lost wakeups, zero zombie leaks, and zero fd/OFD leaks.
+use std.sim
+use std.bytebuf
+use pkg.errno
+use pkg.fdtable
+use pkg.pipe
+use pkg.futex
+use pkg.signal
+use pkg.thread
+use pkg.epoll
+fn u64_bytes(v:Int)->Bytes{
+var bb=bytebuf.new()
+bb.put_i64_le(v)
+bb.finish()
+}
+/// Integrated deterministic simulation:
+/// - Process 1 (init) forks a worker process with 2 threads sharing a futex word and a pipe.
+/// - Thread A (producer) writes messages to the pipe, bumps futex word, wakes Thread B, and sends SIGUSR1.
+/// - Thread B (consumer) blocks on futex when empty, reads pipe messages, handles SIGUSR1 via rt_sigframe/rt_sigreturn.
+/// - An epoll instance monitors an EventFd and a TimerFd driven by the virtual clock.
+/// - Under `siq test --sim`, `sim.pick` chooses which actor steps next at every tick (100 seeds).
+test"sim: 100-seed deterministic scheduler — no lost wakeups, no zombie leaks, no fd/OFD leaks"{
+var tt=thread.ThreadTable.new()
+var ftx=futex.FutexTable.new()
+var pool=fdtable.OfdPool.new()
+let init_tid=tt.spawn_init()
+let proc_tid=tt.clone(init_tid,0,0,none,none,mut ftx,mut pool).unwrap()
+let tflags=thread.CLONE_VM|thread.CLONE_FS|thread.CLONE_FILES|thread.CLONE_SIGHAND|thread.CLONE_THREAD|thread.CLONE_SETTLS|thread.CLONE_CHILD_CLEARTID
+let cons_tid=tt.clone(proc_tid,tflags,0x70001000,none,some(0x9000),mut ftx,mut pool).unwrap()
+let prod_tid=proc_tid
+let prod_th=tt.threads.get(prod_tid).unwrap()
+let mm_id=prod_th.mm_id
+let ftx_key=futex.FutexKey.private_key(mm_id,0x4000)
+ftx.store(ftx_key,0)
+// Register SIGUSR1 handler on the shared SigHandTable.
+match tt.sighands.get(prod_th.sighand_id){
+some(ssh)=>{
+var ussh=ssh
+let _=ussh.table.sigaction(signal.SIGUSR1,some(signal.SigAction{
+handler:0x405000,
+flags:signal.SA_SIGINFO|signal.SA_RESTORER,
+restorer:0x409000,
+mask:0
+}))
+tt.sighands.insert(prod_th.sighand_id,ussh)
+}
+none=>assert false
+}
+// Open EventFd and TimerFd in the process's shared FdTable and attach to Epoll.
+var ep=epoll.Epoll.create1(epoll.EPOLL_CLOEXEC).unwrap()
+var efd=-1
+var tfd=-1
+match tt.fd_tables.get(prod_th.fd_table_id){
+some(sf)=>{
+var usf=sf
+let ev=epoll.EventFd.new(0,epoll.EFD_NONBLOCK).unwrap()
+efd=usf.table.open(mut pool,ev.to[dyn fdtable.FileObj](),errno.O_RDWR|errno.O_NONBLOCK,false).unwrap()
+var tm=epoll.TimerFd.new(epoll.TFD_NONBLOCK).unwrap()
+let _=tm.settime(20,20,0,0).unwrap()
+tfd=usf.table.open(mut pool,tm.to[dyn fdtable.FileObj](),errno.O_RDONLY|errno.O_NONBLOCK,false).unwrap()
+assert ep.ctl(epoll.EPOLL_CTL_ADD,efd,epoll.EPOLLIN|epoll.EPOLLET,1)==ok(0)
+assert ep.ctl(epoll.EPOLL_CTL_ADD,tfd,epoll.EPOLLIN,2)==ok(0)
+tt.fd_tables.insert(prod_th.fd_table_id,usf)
+}
+none=>assert false
+}
+var p=pipe.Pipe.with_capacity(64)
+let target_msgs=8
+var produced=0
+var consumed=0
+var prod_done=false
+var cons_parked=false
+var sigs_handled=0
+var epoll_hits=0
+var now=0
+var steps=0
+while(not prod_done or consumed<target_msgs)and steps<400{
+steps+=1
+let choice=if sim.active(){sim.pick(4)}else{steps%4}
+if choice==0 and not prod_done{
+// Producer writes 8 bytes, bumps futex word, wakes consumer, signals eventfd & SIGUSR1.
+match p.write(prod_tid,"msg12345".to_bytes(),true){
+pipe.PipeWriteOutcome.Written(n,_)=>{
+assert n==8
+produced+=1
+ftx.store(ftx_key,produced)
+let wr=ftx.wake(ftx_key,1)
+if wr.woken.contains(cons_tid){
+cons_parked=false
+}
+// Signal EventFd.
+match tt.fd_tables.get(prod_th.fd_table_id){
+some(sf)=>{
+let _=sf.table.write(mut pool,efd,u64_bytes(1))
+}
+none=>{}
+}
+let _=tt.tgkill(proc_tid,proc_tid,cons_tid,signal.SIGUSR1)
+if produced>=target_msgs{
+prod_done=true
+let _=p.close_write()
+}
+}
+pipe.PipeWriteOutcome.WouldBlock=>{}
+pipe.PipeWriteOutcome.Blocked|pipe.PipeWriteOutcome.BrokenPipe|pipe.PipeWriteOutcome.Err(_)=>assert false
+}
+}else if choice==1 and not cons_parked{
+// Consumer delivers any pending signal via rt_sigframe + rt_sigreturn.
+match tt.dequeue_signal(cons_tid){
+some(sinfo)=>{
+let act=tt.sighands.get(prod_th.sighand_id).unwrap().table.get(sinfo.si_signo)
+var regs=signal.CpuRegs.zero()
+regs.rsp=0x7FFF8000
+regs.rip=0x401000
+let frame=signal.build_rt_sigframe(regs,signal.FpState.default(),sinfo,0,signal.SigAltStack.disabled(),act,0x409000).unwrap()
+assert frame.frame_base%16==8
+let back=signal.parse_rt_sigreturn(frame.stack_bytes,frame.frame_base,frame.uc_addr).unwrap()
+assert back.regs.rip==regs.rip and back.regs.rsp==regs.rsp
+sigs_handled+=1
+}
+none=>{}
+}
+// Consumer reads from pipe, or parks on futex if empty and producer not done.
+match p.read(cons_tid,8,true){
+pipe.PipeReadOutcome.Data(b,_)=>{
+assert b.len()==8
+consumed+=1
+}
+pipe.PipeReadOutcome.WouldBlock=>{
+if not prod_done{
+// Atomic check-and-park on current consumed count: if producer already bumped
+// ftx_key > consumed, wait returns EAGAIN (proving zero lost wakeups!).
+match ftx.wait(cons_tid,ftx_key,consumed,some(30),now){
+futex.WaitOutcome.Parked=>{
+cons_parked=true
+}
+futex.WaitOutcome.Err(e)=>{
+assert e==errno.EAGAIN
+}
+}
+}
+}
+pipe.PipeReadOutcome.Eof=>{
+assert prod_done and consumed==target_msgs
+}
+pipe.PipeReadOutcome.Blocked|pipe.PipeReadOutcome.Err(_)=>assert false
+}
+}else if choice==2{
+// Advance virtual clock and expire any futex timeouts.
+now+=10
+let timed_out=ftx.tick_timeouts(now)
+if timed_out.contains(cons_tid){
+cons_parked=false
+}
+}else{
+// Poll epoll instance on the shared FdTable.
+match tt.fd_tables.get(prod_th.fd_table_id){
+some(sf)=>{
+match ep.wait(sf.table,pool,4,0,now){
+epoll.EpollWaitOutcome.Events(evs)=>{
+if not evs.is_empty(){
+epoll_hits+=evs.len()
+let _=sf.table.read(mut pool,efd,8)
+}
+}
+epoll.EpollWaitOutcome.Blocked(_)|epoll.EpollWaitOutcome.Err(_)=>{}
+}
+}
+none=>{}
+}
+}
+}
+// Invariant: all messages produced and consumed (no lost wakeup / deadlock).
+assert prod_done
+assert produced==target_msgs
+assert consumed==target_msgs
+assert sigs_handled>=1
+assert epoll_hits>=1
+let _=p.close_read()
+assert p.is_dead()
+// Consumer exits via exit_thread -> wakes clear_child_tid futex if anyone joined.
+let join_key=futex.FutexKey.private_key(mm_id,0x9000)
+ftx.store(join_key,cons_tid)
+assert ftx.wait(prod_tid,join_key,cons_tid,none,now)==futex.WaitOutcome.Parked
+let ex_cons=tt.exit_thread(cons_tid,0,mut ftx,mut pool).unwrap()
+assert ex_cons.woken_tids==[prod_tid]
+assert ex_cons.group_exited==false
+// Producer exits the group -> closes all process fds, becomes Zombie, sends SIGCHLD to init.
+let ex_grp=tt.exit_group(prod_tid,thread.w_exitcode(0),mut ftx,mut pool).unwrap()
+assert ex_grp.group_exited==true
+assert tt.zombie_count()==1
+// Init reaps child -> zero zombies, zero fd/OFD leaks, zero futex waiters.
+assert tt.wait4(init_tid,proc_tid,0)==thread.WaitOutcome.Reaped(proc_tid,thread.w_exitcode(0))
+assert tt.zombie_count()==0
+assert tt.live_thread_count()==1
+assert tt.active_fd_table_count()==1
+assert pool.active_count()==0
+assert ftx.total_waiters()==0
+}

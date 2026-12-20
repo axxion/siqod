@@ -1,0 +1,196 @@
+// Bounded POSIX pipe model with 64 KiB default capacity, PIPE_BUF (4096 B)
+// write atomicity, EOF/EPIPE/SIGPIPE semantics, FIFO waiter lists, and poll().
+use std.bytebuf
+use pkg.errno
+pub const PIPE_DEFAULT_CAP:Int=65536
+pub const PIPE_BUF:Int=4096
+@derive(Eq,Show)
+pub enum PipeReadOutcome{
+Data(Bytes,List[Int])
+Eof
+WouldBlock
+Blocked
+Err(Int)
+}
+@derive(Eq,Show)
+pub enum PipeWriteOutcome{
+Written(Int,List[Int])
+WouldBlock
+Blocked
+BrokenPipe
+Err(Int)
+}
+/// Bounded ring-buffer pipe with open reader/writer refcounts and FIFO waiter queues.
+pub struct Pipe{
+pub cap:Int
+pub buf:Buf[U8]
+pub head:Int
+pub len:Int
+pub readers:Int
+pub writers:Int
+pub read_waiters:List[Int]
+pub write_waiters:List[Int]
+}
+impl Pipe{
+pub fn new()->Pipe{
+Pipe.with_capacity(PIPE_DEFAULT_CAP)
+}
+pub fn with_capacity(cap:Int)->Pipe{
+let c=if cap<1{1}else{cap}
+Pipe{
+cap:c,
+buf:Buf.new(c),
+head:0,
+len:0,
+readers:1,
+writers:1,
+read_waiters:[],
+write_waiters:[]
+}
+}
+pub fn buffered(self)->Int{
+self.len
+}
+pub fn free_space(self)->Int{
+self.cap-self.len
+}
+pub fn add_reader(mut self){
+self.readers+=1
+}
+pub fn add_writer(mut self){
+self.writers+=1
+}
+fn enqueue_unique(mut q:List[Int],tid:Int){
+if not q.contains(tid){
+q.push(tid)
+}
+}
+fn drain_waiters(mut q:List[Int])->List[Int]{
+let out=q
+q=[]
+out
+}
+/// Remove a waiter (e.g. on signal interruption or thread exit).
+pub fn cancel_waiter(mut self,tid:Int){
+self.read_waiters=self.read_waiters.filter(|t|t!=tid)
+self.write_waiters=self.write_waiters.filter(|t|t!=tid)
+}
+/// Read up to max_len bytes. Returns Data(bytes, woken_writers), Eof, WouldBlock, or Blocked.
+pub fn read(mut self,tid:Int,max_len:Int,nonblock:Bool)->PipeReadOutcome{
+if max_len<0{
+return PipeReadOutcome.Err(errno.EINVAL)
+}
+if max_len==0{
+return PipeReadOutcome.Data(Bytes.of([]),[])
+}
+if self.len>0{
+let n=min(max_len,self.len)
+var bb=bytebuf.new()
+for _i in 0..n{
+bb.push(self.buf[self.head].to[Int]())
+self.head=(self.head+1)%self.cap
+}
+self.len-=n
+// Waking writers lets blocked writers retry (including atomic <= PIPE_BUF writers).
+let woken=Pipe.drain_waiters(mut self.write_waiters)
+return PipeReadOutcome.Data(bb.finish(),woken)
+}
+if self.writers==0{
+return PipeReadOutcome.Eof
+}
+if nonblock{
+return PipeReadOutcome.WouldBlock
+}
+Pipe.enqueue_unique(mut self.read_waiters,tid)
+PipeReadOutcome.Blocked
+}
+/// Write bytes with POSIX PIPE_BUF atomicity and EPIPE/SIGPIPE when readers == 0.
+pub fn write(mut self,tid:Int,data:Bytes,nonblock:Bool)->PipeWriteOutcome{
+if self.readers==0{
+// POSIX: writing to a pipe with no readers fails with EPIPE and raises SIGPIPE.
+return PipeWriteOutcome.BrokenPipe
+}
+let dlen=data.len()
+if dlen==0{
+return PipeWriteOutcome.Written(0,[])
+}
+let free=self.free_space()
+if dlen<=PIPE_BUF{
+// Atomic write rule: either all dlen bytes fit, or write 0 bytes and block/EAGAIN.
+if free<dlen{
+if nonblock{
+return PipeWriteOutcome.WouldBlock
+}
+Pipe.enqueue_unique(mut self.write_waiters,tid)
+return PipeWriteOutcome.Blocked
+}
+self.push_bytes(data,dlen)
+let woken=Pipe.drain_waiters(mut self.read_waiters)
+return PipeWriteOutcome.Written(dlen,woken)
+}
+// Non-atomic (> PIPE_BUF): partial write allowed whenever free > 0.
+if free==0{
+if nonblock{
+return PipeWriteOutcome.WouldBlock
+}
+Pipe.enqueue_unique(mut self.write_waiters,tid)
+return PipeWriteOutcome.Blocked
+}
+let n=min(dlen,free)
+self.push_bytes(data,n)
+let woken=Pipe.drain_waiters(mut self.read_waiters)
+PipeWriteOutcome.Written(n,woken)
+}
+fn push_bytes(mut self,data:Bytes,n:Int){
+var tail=(self.head+self.len)%self.cap
+for i in 0..n{
+self.buf[tail]=data.byte_at(i).to[U8]()
+tail=(tail+1)%self.cap
+}
+self.len+=n
+}
+/// Close one read end. If last reader closes, wakes all blocked writers (they will get EPIPE).
+pub fn close_read(mut self)->List[Int]{
+if self.readers>0{
+self.readers-=1
+}
+if self.readers==0{
+return Pipe.drain_waiters(mut self.write_waiters)
+}
+[]
+}
+/// Close one write end. If last writer closes, wakes all blocked readers (they will observe EOF).
+pub fn close_write(mut self)->List[Int]{
+if self.writers>0{
+self.writers-=1
+}
+if self.writers==0{
+return Pipe.drain_waiters(mut self.read_waiters)
+}
+[]
+}
+/// Poll readiness for the read end of the pipe.
+pub fn poll_read(self)->Int{
+var m=0
+if self.len>0{
+m=m|errno.POLLIN
+}
+if self.writers==0{
+m=m|errno.POLLHUP
+}
+m
+}
+/// Poll readiness for the write end of the pipe.
+pub fn poll_write(self)->Int{
+if self.readers==0{
+return errno.POLLERR
+}
+if self.free_space()>0{
+return errno.POLLOUT
+}
+0
+}
+pub fn is_dead(self)->Bool{
+self.readers==0 and self.writers==0
+}
+}

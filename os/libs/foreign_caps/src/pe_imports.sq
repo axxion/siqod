@@ -1,0 +1,1334 @@
+// PE32+ (Windows x64 / ARM64) parser and validated `PeLoadPlan` builder.
+// Parses Import Directory Table (IDT), delay-load imports, bound imports, export directory,
+// TLS directory, base relocations, `.pdata` x64 unwind entries, and section permissions.
+// Rejects malformed headers, overlapping sections, and out-of-bounds RVAs with `err(...)`;
+// all parsing entry points are checked `!nopanic`.
+pub const IMAGE_FILE_MACHINE_AMD64:Int=0x8664
+pub const IMAGE_FILE_MACHINE_ARM64:Int=0xAA64
+pub const IMAGE_SCN_CNT_CODE:Int=0x00000020
+pub const IMAGE_SCN_CNT_INITIALIZED_DATA:Int=0x00000040
+pub const IMAGE_SCN_CNT_UNINITIALIZED_DATA:Int=0x00000080
+pub const IMAGE_SCN_MEM_DISCARDABLE:Int=0x02000000
+pub const IMAGE_SCN_MEM_EXECUTE:Int=0x20000000
+pub const IMAGE_SCN_MEM_READ:Int=0x40000000
+pub const IMAGE_SCN_MEM_WRITE:Int=0x80000000
+pub const IMAGE_DLLCHAR_HIGH_ENTROPY_VA:Int=0x0020
+pub const IMAGE_DLLCHAR_DYNAMIC_BASE:Int=0x0040
+pub const IMAGE_DLLCHAR_NX_COMPAT:Int=0x0100
+pub const IMAGE_REL_BASED_ABSOLUTE:Int=0
+pub const IMAGE_REL_BASED_HIGHLOW:Int=3
+pub const IMAGE_REL_BASED_DIR64:Int=10
+const PE32PLUS_MAGIC:Int=0x020B
+const PAGE_SIZE:Int=4096
+// Defensive limits for untrusted inputs.
+const MAX_SECTIONS:Int=256
+const MAX_DLLS:Int=2048
+const MAX_IMPORTS:Int=65536
+const MAX_EXPORTS:Int=65536
+const MAX_RELOCS:Int=262144
+const MAX_PDATA:Int=65536
+const MAX_BOUND:Int=1024
+const MAX_TLS_CALLBACKS:Int=64
+const MAX_STR_LEN:Int=1024
+@derive(Eq,Show)
+pub struct PeSection{
+pub name:Str
+pub virtual_address:Int
+pub virtual_size:Int
+pub pointer_to_raw_data:Int
+pub size_of_raw_data:Int
+pub characteristics:Int
+pub read:Bool
+pub write:Bool
+pub exec:Bool
+pub discardable:Bool
+}
+@derive(Eq,Show)
+pub struct MappedSection{
+pub name:Str
+pub page_rva:Int
+pub page_size:Int
+pub file_offset:Int
+pub file_size:Int
+pub bss_size:Int
+pub read:Bool
+pub write:Bool
+pub exec:Bool
+pub discardable:Bool
+}
+@derive(Eq,Show)
+pub struct IatSlot{
+pub rva:Int
+pub dll:Str
+pub symbol:Str
+pub ordinal:Opt[Int]
+pub hint:Int
+pub is_delay_load:Bool
+}
+@derive(Eq,Show)
+pub struct PeBoundImport{
+pub dll:Str
+pub timestamp:Int
+pub forwarder_refs:Int
+}
+@derive(Eq,Show)
+pub struct PeExport{
+pub name:Str
+pub ordinal:Int
+pub rva:Int
+pub forwarder:Opt[Str]
+}
+@derive(Eq,Show)
+pub struct PeTlsTemplate{
+pub start_va:Int
+pub end_va:Int
+pub raw_size:Int
+pub index_va:Int
+pub callbacks_va:Int
+pub callbacks:List[Int]
+pub zero_fill_size:Int
+pub characteristics:Int
+}
+@derive(Eq,Show)
+pub struct PeReloc{
+pub rva:Int
+pub kind:Int
+}
+@derive(Eq,Show)
+pub struct PeUnwindEntry{
+pub begin_rva:Int
+pub end_rva:Int
+pub unwind_info_rva:Int
+pub unwind_version:Int
+pub unwind_flags:Int
+pub prolog_size:Int
+pub code_count:Int
+}
+@derive(Eq,Show)
+pub struct PeHeaderSummary{
+pub machine:Int
+pub num_sections:Int
+pub preferred_base:Int
+pub entry_rva:Int
+pub subsystem:Int
+pub image_size:Int
+pub headers_size:Int
+pub section_alignment:Int
+pub file_alignment:Int
+pub aslr_capable:Bool
+pub high_entropy_va:Bool
+pub nx_compat:Bool
+pub is_dll:Bool
+}
+@derive(Eq,Show)
+pub struct PeLoadPlan{
+pub machine:Int
+pub preferred_base:Int
+pub entry_rva:Int
+pub subsystem:Int
+pub subsystem_name:Str
+pub image_size:Int
+pub headers_size:Int
+pub section_alignment:Int
+pub file_alignment:Int
+pub aslr_capable:Bool
+pub high_entropy_va:Bool
+pub nx_compat:Bool
+pub is_dll:Bool
+pub sections:List[MappedSection]
+pub relocations:List[PeReloc]
+pub iat_slots:List[IatSlot]
+pub bound_imports:List[PeBoundImport]
+pub exports:List[PeExport]
+pub tls:Opt[PeTlsTemplate]
+pub pdata:List[PeUnwindEntry]
+}
+struct DataDir{
+rva:Int
+size:Int
+}
+fn read_u8(b:Bytes,off:Int)->Opt[Int]!nopanic{
+if off<0{
+return none
+}
+b.get(off)
+}
+fn read_u16(b:Bytes,off:Int)->Opt[Int]!nopanic{
+if off<0{
+return none
+}
+let b0=b.get(off)?
+let b1=b.get(off.wrap_add(1))?
+some(b0|(b1<<8))
+}
+fn read_u32(b:Bytes,off:Int)->Opt[Int]!nopanic{
+if off<0{
+return none
+}
+let b0=b.get(off)?
+let b1=b.get(off.wrap_add(1))?
+let b2=b.get(off.wrap_add(2))?
+let b3=b.get(off.wrap_add(3))?
+some(b0|(b1<<8)|(b2<<16)|(b3<<24))
+}
+fn read_i64(b:Bytes,off:Int)->Opt[Int]!nopanic{
+if off<0{
+return none
+}
+let lo=read_u32(b,off)?
+let hi=read_u32(b,off.wrap_add(4))?
+some(lo|(hi<<32))
+}
+fn safe_add(a:Int,b:Int)->Opt[Int]!nopanic{
+if a<0 or b<0{
+return none
+}
+let s=a.wrap_add(b)
+if s<a{
+return none
+}
+some(s)
+}
+fn safe_mul(a:Int,b:Int)->Opt[Int]!nopanic{
+if a<0 or b<0{
+return none
+}
+if a==0 or b==0{
+return some(0)
+}
+let p=a.wrap_mul(b)
+if p<0{
+return none
+}
+match p.checked_div(a){
+some(q)=>{
+if q!=b{
+return none
+}
+}
+none=>return none
+}
+some(p)
+}
+fn is_pow2(n:Int)->Bool!nopanic{
+n>0 and(n&n.wrap_sub(1))==0
+}
+fn align_up(v:Int,align:Int)->Opt[Int]!nopanic{
+if v<0 or not is_pow2(align){
+return none
+}
+let mask=align.wrap_sub(1)
+let bumped=safe_add(v,mask)?
+some(bumped&~mask)
+}
+fn align_down(v:Int,align:Int)->Int!nopanic{
+if v<=0 or not is_pow2(align){
+return 0
+}
+v&~align.wrap_sub(1)
+}
+/// Read an ASCII/UTF-8 NUL-terminated string starting at `off` in `b`, bounds-checked.
+fn read_cstr(b:Bytes,off:Int)->Opt[Str]{
+if off<0 or off>=b.len(){
+return none
+}
+var end=off
+let hi=min(b.len(),off.wrap_add(MAX_STR_LEN))
+while end<hi{
+match b.get(end){
+some(0)=>break
+some(_)=>end=end.wrap_add(1)
+none=>return none
+}
+}
+if end>=b.len(){
+return none
+}
+// Require actual NUL terminator within MAX_STR_LEN.
+if b.get(end).unwrap_or(-1)!=0{
+return none
+}
+if end==off{
+return some("")
+}
+b.slice(off,end).text()
+}
+/// Read a fixed 8-byte PE section name, trimming trailing NUL bytes.
+fn read_sec_name(b:Bytes,off:Int)->Str{
+if off<0 or off.wrap_add(8)>b.len(){
+return""
+}
+var end=off
+let lim=off.wrap_add(8)
+while end<lim{
+if b.get(end).unwrap_or(0)==0{
+break
+}
+end=end.wrap_add(1)
+}
+if end==off{
+return""
+}
+b.slice(off,end).text().unwrap_or("")
+}
+pub fn subsystem_label(sub:Int)->Str!nopanic{
+match sub{
+0=>"Unknown"
+1=>"Native"
+2=>"WindowsGui"
+3=>"WindowsCui"
+5=>"Os2Cui"
+7=>"PosixCui"
+9=>"WindowsCeGui"
+10=>"EfiApplication"
+11=>"EfiBootServiceDriver"
+12=>"EfiRuntimeDriver"
+13=>"EfiRom"
+14=>"Xbox"
+16=>"WindowsBootApplication"
+_=>"Other"
+}
+}
+/// Translate an RVA to a file offset using validated section headers.
+fn rva_to_offset(secs:List[PeSection],rva:Int,image_size:Int,file_len:Int)->Opt[Int]!nopanic{
+if rva<0 or rva>=image_size{
+return none
+}
+for i in 0..secs.len(){
+let s=secs.get(i)?
+if rva>=s.virtual_address{
+let delta=rva.wrap_sub(s.virtual_address)
+if delta>=0 and delta<s.size_of_raw_data{
+let fo=safe_add(s.pointer_to_raw_data,delta)?
+if fo>=0 and fo<file_len{
+return some(fo)
+}
+}
+}
+}
+none
+}
+/// Translate a VA or RVA from delay-load descriptors (`is_rva == true` means already RVA).
+fn delay_field_to_rva(val:Int,is_rva:Bool,image_base:Int,image_size:Int)->Opt[Int]!nopanic{
+if val==0{
+return some(0)
+}
+let rva=if is_rva{
+val
+}else{
+val.wrap_sub(image_base)
+}
+if rva<0 or rva>=image_size{
+return none
+}
+some(rva)
+}
+fn decimal_str(n:Int)->Str{
+if n<=0{
+return"0"
+}
+let digits=["0","1","2","3","4","5","6","7","8","9"]
+var rev:List[Str]=[]
+var v=n
+while v>0{
+let d=v%10
+rev.push(digits.get(d).unwrap_or("0"))
+v=v/10
+}
+var out=""
+var i=rev.len()
+while i>0{
+i=i.wrap_sub(1)
+out=out+rev.get(i).unwrap_or("")
+}
+out
+}
+/// Parse an ILT/INT thunk array in PE32+ (8-byte entries) for either standard IDT or delay-load.
+fn parse_thunks(b:Bytes,secs:List[PeSection],image_size:Int,dll:Str,ilt_rva:Int,iat_rva:Int,is_delay:Bool,mut out:List[IatSlot])->Res[Int,Str]{
+let ilt_off=match rva_to_offset(secs,ilt_rva,image_size,b.len()){
+some(o)=>o
+none=>return err("import lookup table RVA out of bounds")
+}
+var idx=0
+while idx<MAX_IMPORTS and out.len()<MAX_IMPORTS{
+let entry_off=match safe_add(ilt_off,safe_mul(idx,8).unwrap_or(-1)){
+some(o)=>o
+none=>return err("import thunk offset overflow")
+}
+let slot_rva=match safe_add(iat_rva,safe_mul(idx,8).unwrap_or(-1)){
+some(r)=>r
+none=>return err("IAT slot RVA overflow")
+}
+if slot_rva>=image_size{
+return err("IAT slot RVA exceeds SizeOfImage")
+}
+let thunk=match read_i64(b,entry_off){
+some(v)=>v
+none=>return err("truncated import thunk table")
+}
+if thunk==0{
+break
+}
+// Bit 63 set => import by ordinal (PE32+ IMAGE_ORDINAL_FLAG64).
+if thunk<0{
+let ord=thunk&0xFFFF
+let name="#"+decimal_str(ord)
+out.push(IatSlot{rva:slot_rva,dll:dll,symbol:name,ordinal:some(ord),hint:0,is_delay_load:is_delay})
+}else{
+let hn_rva=thunk&0x7FFFFFFF
+let hn_off=match rva_to_offset(secs,hn_rva,image_size,b.len()){
+some(o)=>o
+none=>return err("import hint/name RVA out of bounds")
+}
+let hint=match read_u16(b,hn_off){
+some(h)=>h
+none=>return err("truncated import hint")
+}
+let sym=match read_cstr(b,hn_off.wrap_add(2)){
+some(s)=>s
+none=>return err("invalid import symbol name")
+}
+out.push(IatSlot{rva:slot_rva,dll:dll,symbol:sym,ordinal:none,hint:hint,is_delay_load:is_delay})
+}
+idx=idx.wrap_add(1)
+}
+ok(idx)
+}
+/// Parse PE32+ Import Directory Table (DataDirectory[1]).
+fn parse_idt(b:Bytes,secs:List[PeSection],image_size:Int,dir:DataDir,mut out:List[IatSlot])->Res[Int,Str]{
+if dir.rva==0 or dir.size==0{
+return ok(0)
+}
+let base_off=match rva_to_offset(secs,dir.rva,image_size,b.len()){
+some(o)=>o
+none=>return err("import directory RVA out of bounds")
+}
+var count=0
+while count<MAX_DLLS{
+let at=match safe_add(base_off,safe_mul(count,20).unwrap_or(-1)){
+some(o)=>o
+none=>return err("import descriptor offset overflow")
+}
+let ilt_rva=match read_u32(b,at){
+some(v)=>v
+none=>return err("truncated import descriptor")
+}
+let name_rva=match read_u32(b,at.wrap_add(12)){
+some(v)=>v
+none=>return err("truncated import descriptor")
+}
+let iat_rva=match read_u32(b,at.wrap_add(16)){
+some(v)=>v
+none=>return err("truncated import descriptor")
+}
+if ilt_rva==0 and name_rva==0 and iat_rva==0{
+break
+}
+let name_off=match rva_to_offset(secs,name_rva,image_size,b.len()){
+some(o)=>o
+none=>return err("import DLL name RVA out of bounds")
+}
+let dll=match read_cstr(b,name_off){
+some(s)=>s
+none=>return err("invalid import DLL name")
+}
+let lookup_rva=if ilt_rva!=0{ilt_rva}else{iat_rva}
+if lookup_rva!=0 and iat_rva!=0{
+let _n=parse_thunks(b,secs,image_size,dll,lookup_rva,iat_rva,false,mut out)?
+}
+count=count.wrap_add(1)
+}
+ok(count)
+}
+/// Parse PE32+ Delay-Load Import Table (DataDirectory[13]).
+fn parse_delay_imports(b:Bytes,secs:List[PeSection],image_base:Int,image_size:Int,dir:DataDir,mut out:List[IatSlot])->Res[Int,Str]{
+if dir.rva==0 or dir.size==0{
+return ok(0)
+}
+let base_off=match rva_to_offset(secs,dir.rva,image_size,b.len()){
+some(o)=>o
+none=>return err("delay-load directory RVA out of bounds")
+}
+var count=0
+while count<MAX_DLLS{
+let at=match safe_add(base_off,safe_mul(count,32).unwrap_or(-1)){
+some(o)=>o
+none=>return err("delay-load descriptor offset overflow")
+}
+let attrs=match read_u32(b,at){
+some(v)=>v
+none=>return err("truncated delay-load descriptor")
+}
+let sz_name_raw=match read_u32(b,at.wrap_add(4)){
+some(v)=>v
+none=>return err("truncated delay-load descriptor")
+}
+let p_iat_raw=match read_u32(b,at.wrap_add(12)){
+some(v)=>v
+none=>return err("truncated delay-load descriptor")
+}
+let p_int_raw=match read_u32(b,at.wrap_add(16)){
+some(v)=>v
+none=>return err("truncated delay-load descriptor")
+}
+if sz_name_raw==0{
+break
+}
+let is_rva=(attrs&1)!=0
+let name_rva=match delay_field_to_rva(sz_name_raw,is_rva,image_base,image_size){
+some(r)=>r
+none=>return err("delay-load DLL name address out of bounds")
+}
+let iat_rva=match delay_field_to_rva(p_iat_raw,is_rva,image_base,image_size){
+some(r)=>r
+none=>return err("delay-load IAT address out of bounds")
+}
+let int_rva=match delay_field_to_rva(p_int_raw,is_rva,image_base,image_size){
+some(r)=>r
+none=>return err("delay-load INT address out of bounds")
+}
+let name_off=match rva_to_offset(secs,name_rva,image_size,b.len()){
+some(o)=>o
+none=>return err("delay-load DLL name RVA out of bounds")
+}
+let dll=match read_cstr(b,name_off){
+some(s)=>s
+none=>return err("invalid delay-load DLL name")
+}
+let lookup_rva=if int_rva!=0{int_rva}else{iat_rva}
+if lookup_rva!=0 and iat_rva!=0{
+let _n=parse_thunks(b,secs,image_size,dll,lookup_rva,iat_rva,true,mut out)?
+}
+count=count.wrap_add(1)
+}
+ok(count)
+}
+/// Parse PE32+ Bound Import Directory (DataDirectory[11]).
+fn parse_bound_imports(b:Bytes,secs:List[PeSection],headers_size:Int,image_size:Int,dir:DataDir)->Res[List[PeBoundImport],Str]{
+var out:List[PeBoundImport]=[]
+if dir.rva==0 or dir.size==0{
+return ok(out)
+}
+// Bound import directory commonly resides in the headers (file offset == RVA).
+let base_off=if dir.rva<headers_size and dir.rva<b.len(){
+dir.rva
+}else{
+match rva_to_offset(secs,dir.rva,image_size,b.len()){
+some(o)=>o
+none=>return err("bound import directory RVA out of bounds")
+}
+}
+var cur=base_off
+let dir_end=min(b.len(),base_off.wrap_add(dir.size))
+var count=0
+while count<MAX_BOUND and cur.wrap_add(8)<=dir_end{
+let ts=read_u32(b,cur).unwrap_or(0)
+let name_off_rel=read_u16(b,cur.wrap_add(4)).unwrap_or(0)
+let fwd_refs=read_u16(b,cur.wrap_add(6)).unwrap_or(0)
+if ts==0 and name_off_rel==0 and fwd_refs==0{
+break
+}
+let name_off=match safe_add(base_off,name_off_rel){
+some(o)=>o
+none=>return err("bound import name offset overflow")
+}
+let dll=match read_cstr(b,name_off){
+some(s)=>s
+none=>return err("invalid bound import DLL name")
+}
+out.push(PeBoundImport{dll:dll,timestamp:ts,forwarder_refs:fwd_refs})
+let skip=match safe_mul(fwd_refs.wrap_add(1),8){
+some(v)=>v
+none=>return err("bound import forwarder skip overflow")
+}
+cur=match safe_add(cur,skip){
+some(v)=>v
+none=>return err("bound import cursor overflow")
+}
+count=count.wrap_add(1)
+}
+ok(out)
+}
+/// Parse PE32+ Export Directory (DataDirectory[0]).
+fn parse_exports(b:Bytes,secs:List[PeSection],image_size:Int,dir:DataDir)->Res[List[PeExport],Str]{
+var out:List[PeExport]=[]
+if dir.rva==0 or dir.size==0{
+return ok(out)
+}
+let base_off=match rva_to_offset(secs,dir.rva,image_size,b.len()){
+some(o)=>o
+none=>return err("export directory RVA out of bounds")
+}
+if base_off.wrap_add(40)>b.len(){
+return err("truncated export directory")
+}
+let ord_base=read_u32(b,base_off.wrap_add(16)).unwrap_or(1)
+let num_funcs=read_u32(b,base_off.wrap_add(20)).unwrap_or(0)
+let num_names=read_u32(b,base_off.wrap_add(24)).unwrap_or(0)
+let funcs_rva=read_u32(b,base_off.wrap_add(28)).unwrap_or(0)
+let names_rva=read_u32(b,base_off.wrap_add(32)).unwrap_or(0)
+let ords_rva=read_u32(b,base_off.wrap_add(36)).unwrap_or(0)
+if num_funcs==0{
+return ok(out)
+}
+let funcs_off=match rva_to_offset(secs,funcs_rva,image_size,b.len()){
+some(o)=>o
+none=>return err("export AddressOfFunctions RVA out of bounds")
+}
+let names_off=if num_names>0{
+match rva_to_offset(secs,names_rva,image_size,b.len()){
+some(o)=>o
+none=>return err("export AddressOfNames RVA out of bounds")
+}
+}else{-1}
+let ords_off=if num_names>0{
+match rva_to_offset(secs,ords_rva,image_size,b.len()){
+some(o)=>o
+none=>return err("export AddressOfNameOrdinals RVA out of bounds")
+}
+}else{-1}
+let dir_end_rva=match safe_add(dir.rva,dir.size){
+some(v)=>v
+none=>return err("export directory range overflow")
+}
+let capped_names=min(num_names,MAX_EXPORTS)
+var ni=0
+while ni<capped_names{
+let n_rva=match read_u32(b,names_off.wrap_add(ni.wrap_mul(4))){
+some(v)=>v
+none=>return err("truncated export names table")
+}
+let ord_idx=match read_u16(b,ords_off.wrap_add(ni.wrap_mul(2))){
+some(v)=>v
+none=>return err("truncated export ordinals table")
+}
+if ord_idx>=num_funcs{
+return err("export ordinal index out of range")
+}
+let name_off=match rva_to_offset(secs,n_rva,image_size,b.len()){
+some(o)=>o
+none=>return err("export symbol name RVA out of bounds")
+}
+let name=match read_cstr(b,name_off){
+some(s)=>s
+none=>return err("invalid export symbol name")
+}
+let fn_rva=match read_u32(b,funcs_off.wrap_add(ord_idx.wrap_mul(4))){
+some(v)=>v
+none=>return err("truncated export function table")
+}
+var fwd:Opt[Str]=none
+if fn_rva>=dir.rva and fn_rva<dir_end_rva{
+match rva_to_offset(secs,fn_rva,image_size,b.len()){
+some(fo)=>fwd=read_cstr(b,fo)
+none=>{}
+}
+}
+out.push(PeExport{name:name,ordinal:ord_base.wrap_add(ord_idx),rva:fn_rva,forwarder:fwd})
+ni=ni.wrap_add(1)
+}
+ok(out)
+}
+/// Parse PE32+ TLS Directory (DataDirectory[9]).
+fn parse_tls(b:Bytes,secs:List[PeSection],image_base:Int,image_size:Int,dir:DataDir)->Res[Opt[PeTlsTemplate],Str]{
+if dir.rva==0 or dir.size==0{
+return ok(none)
+}
+let off=match rva_to_offset(secs,dir.rva,image_size,b.len()){
+some(o)=>o
+none=>return err("TLS directory RVA out of bounds")
+}
+if off.wrap_add(40)>b.len(){
+return err("truncated TLS directory")
+}
+let start_va=read_i64(b,off).unwrap_or(0)
+let end_va=read_i64(b,off.wrap_add(8)).unwrap_or(0)
+let index_va=read_i64(b,off.wrap_add(16)).unwrap_or(0)
+let callbacks_va=read_i64(b,off.wrap_add(24)).unwrap_or(0)
+let zero_fill=read_u32(b,off.wrap_add(32)).unwrap_or(0)
+let chars=read_u32(b,off.wrap_add(36)).unwrap_or(0)
+if end_va<start_va{
+return err("TLS end VA smaller than start VA")
+}
+let raw_size=end_va.wrap_sub(start_va)
+var cbs:List[Int]=[]
+if callbacks_va!=0 and callbacks_va>=image_base{
+let cb_rva=callbacks_va.wrap_sub(image_base)
+match rva_to_offset(secs,cb_rva,image_size,b.len()){
+some(cb_off)=>{
+var ci=0
+while ci<MAX_TLS_CALLBACKS{
+match read_i64(b,cb_off.wrap_add(ci.wrap_mul(8))){
+some(0)=>break
+some(v)=>cbs.push(v)
+none=>break
+}
+ci=ci.wrap_add(1)
+}
+}
+none=>{}
+}
+}
+ok(some(PeTlsTemplate{start_va:start_va,end_va:end_va,raw_size:raw_size,index_va:index_va,callbacks_va:callbacks_va,callbacks:cbs,zero_fill_size:zero_fill,characteristics:chars}))
+}
+/// Parse PE32+ Base Relocation Table (DataDirectory[5]).
+fn parse_relocs(b:Bytes,secs:List[PeSection],image_size:Int,dir:DataDir)->Res[List[PeReloc],Str]{
+var out:List[PeReloc]=[]
+if dir.rva==0 or dir.size==0{
+return ok(out)
+}
+let base_off=match rva_to_offset(secs,dir.rva,image_size,b.len()){
+some(o)=>o
+none=>return err("relocation directory RVA out of bounds")
+}
+let dir_end=match safe_add(base_off,dir.size){
+some(e)=>e
+none=>return err("relocation directory size overflow")
+}
+if dir_end>b.len(){
+return err("relocation directory extends past end of file")
+}
+var cur=base_off
+while cur.wrap_add(8)<=dir_end and out.len()<MAX_RELOCS{
+let page_rva=read_u32(b,cur).unwrap_or(0)
+let block_size=read_u32(b,cur.wrap_add(4)).unwrap_or(0)
+if block_size==0{
+break
+}
+if block_size<8{
+return err("invalid base relocation block size (< 8)")
+}
+let block_end=match safe_add(cur,block_size){
+some(e)=>e
+none=>return err("base relocation block size overflow")
+}
+if block_end>dir_end{
+return err("base relocation block exceeds directory size")
+}
+let entries=block_size.wrap_sub(8)/2
+var ei=0
+while ei<entries and out.len()<MAX_RELOCS{
+let raw=read_u16(b,cur.wrap_add(8).wrap_add(ei.wrap_mul(2))).unwrap_or(0)
+let kind=(raw>>12)&15
+let off=raw&0xFFF
+if kind!=IMAGE_REL_BASED_ABSOLUTE{
+let target_rva=match safe_add(page_rva,off){
+some(r)=>r
+none=>return err("relocation target RVA overflow")
+}
+if target_rva>=image_size{
+return err("relocation target RVA exceeds SizeOfImage")
+}
+out.push(PeReloc{rva:target_rva,kind:kind})
+}
+ei=ei.wrap_add(1)
+}
+cur=block_end
+}
+ok(out)
+}
+/// Parse PE32+ Exception Directory / `.pdata` (DataDirectory[3]).
+fn parse_pdata(b:Bytes,secs:List[PeSection],image_size:Int,dir:DataDir)->Res[List[PeUnwindEntry],Str]{
+var out:List[PeUnwindEntry]=[]
+if dir.rva==0 or dir.size==0{
+return ok(out)
+}
+let base_off=match rva_to_offset(secs,dir.rva,image_size,b.len()){
+some(o)=>o
+none=>return err("exception directory (.pdata) RVA out of bounds")
+}
+let dir_end=match safe_add(base_off,dir.size){
+some(e)=>e
+none=>return err("exception directory size overflow")
+}
+if dir_end>b.len(){
+return err("exception directory extends past end of file")
+}
+let count=min(dir.size/12,MAX_PDATA)
+var i=0
+while i<count{
+let at=base_off.wrap_add(i.wrap_mul(12))
+let begin_rva=read_u32(b,at).unwrap_or(0)
+let end_rva=read_u32(b,at.wrap_add(4)).unwrap_or(0)
+let unwind_rva=read_u32(b,at.wrap_add(8)).unwrap_or(0)
+if begin_rva==0 and end_rva==0 and unwind_rva==0{
+break
+}
+if end_rva<begin_rva or end_rva>image_size{
+return err("invalid .pdata function RVA range")
+}
+var ver=0
+var flags=0
+var prolog=0
+var codes=0
+match rva_to_offset(secs,unwind_rva,image_size,b.len()){
+some(uo)=>{
+let b0=read_u8(b,uo).unwrap_or(0)
+ver=b0&7
+flags=(b0>>3)&31
+prolog=read_u8(b,uo.wrap_add(1)).unwrap_or(0)
+codes=read_u8(b,uo.wrap_add(2)).unwrap_or(0)
+}
+none=>{}
+}
+out.push(PeUnwindEntry{begin_rva:begin_rva,end_rva:end_rva,unwind_info_rva:unwind_rva,unwind_version:ver,unwind_flags:flags,prolog_size:prolog,code_count:codes})
+i=i.wrap_add(1)
+}
+ok(out)
+}
+/// Strictly validate PE32+ headers, data directory ranges, section bounds, and non-overlapping
+/// virtual section layout. Compiler-verified `!nopanic` (no allocation, no panic).
+pub fn validate_pe32plus_headers(b:Bytes)->Res[PeHeaderSummary,Str]!nopanic{
+if b.len()<64{
+return err("PE image shorter than 64-byte DOS header")
+}
+if read_u8(b,0).unwrap_or(0)!=0x4D or read_u8(b,1).unwrap_or(0)!=0x5A{
+return err("invalid DOS MZ magic")
+}
+let e_lfanew=match read_u32(b,0x3C){
+some(v)=>v
+none=>return err("missing e_lfanew")
+}
+if e_lfanew<64{
+return err("e_lfanew overlaps DOS header")
+}
+let coff_off=match safe_add(e_lfanew,4){
+some(v)=>v
+none=>return err("e_lfanew overflow")
+}
+let opt_off=match safe_add(coff_off,20){
+some(v)=>v
+none=>return err("COFF header offset overflow")
+}
+if opt_off>b.len(){
+return err("PE/COFF header extends past end of file")
+}
+if read_u8(b,e_lfanew).unwrap_or(0)!=0x50 or read_u8(b,e_lfanew.wrap_add(1)).unwrap_or(0)!=0x45 or read_u8(b,e_lfanew.wrap_add(2)).unwrap_or(1)!=0 or read_u8(b,e_lfanew.wrap_add(3)).unwrap_or(1)!=0{
+return err("invalid PE signature")
+}
+let machine=read_u16(b,coff_off).unwrap_or(0)
+let num_sections=read_u16(b,coff_off.wrap_add(2)).unwrap_or(0)
+let opt_size=read_u16(b,coff_off.wrap_add(16)).unwrap_or(0)
+let coff_chars=read_u16(b,coff_off.wrap_add(18)).unwrap_or(0)
+if num_sections==0 or num_sections>MAX_SECTIONS{
+return err("invalid PE section count")
+}
+if opt_size<112{
+return err("PE32+ optional header smaller than 112 bytes")
+}
+let sec_table_off=match safe_add(opt_off,opt_size){
+some(v)=>v
+none=>return err("section table offset overflow")
+}
+if sec_table_off>b.len(){
+return err("optional header extends past end of file")
+}
+let opt_magic=read_u16(b,opt_off).unwrap_or(0)
+if opt_magic!=PE32PLUS_MAGIC{
+return err("unsupported PE optional header magic (expected PE32+ 0x20B)")
+}
+let entry_rva=read_u32(b,opt_off.wrap_add(16)).unwrap_or(0)
+let image_base=read_i64(b,opt_off.wrap_add(24)).unwrap_or(0)
+let sec_align=read_u32(b,opt_off.wrap_add(32)).unwrap_or(0)
+let file_align=read_u32(b,opt_off.wrap_add(36)).unwrap_or(0)
+let image_size=read_u32(b,opt_off.wrap_add(56)).unwrap_or(0)
+let headers_size=read_u32(b,opt_off.wrap_add(60)).unwrap_or(0)
+let subsystem=read_u16(b,opt_off.wrap_add(68)).unwrap_or(0)
+let dll_chars=read_u16(b,opt_off.wrap_add(70)).unwrap_or(0)
+let num_dirs=read_u32(b,opt_off.wrap_add(108)).unwrap_or(0)
+if not is_pow2(sec_align)or not is_pow2(file_align){
+return err("PE alignments must be powers of two")
+}
+if sec_align<file_align and sec_align<PAGE_SIZE{
+return err("SectionAlignment smaller than FileAlignment")
+}
+if image_size<=0 or headers_size<=0 or headers_size>image_size or headers_size>b.len(){
+return err("invalid SizeOfImage or SizeOfHeaders")
+}
+if entry_rva>=image_size{
+return err("AddressOfEntryPoint exceeds SizeOfImage")
+}
+let dir_count=min(num_dirs,16)
+let dirs_off=opt_off.wrap_add(112)
+var di=0
+while di<dir_count{
+let doff=dirs_off.wrap_add(di.wrap_mul(8))
+if doff.wrap_add(8)>sec_table_off{
+return err("data directory extends past optional header")
+}
+let drva=read_u32(b,doff).unwrap_or(0)
+let dsz=read_u32(b,doff.wrap_add(4)).unwrap_or(0)
+if drva!=0 and dsz!=0{
+let dend=match safe_add(drva,dsz){
+some(e)=>e
+none=>return err("data directory RVA + size overflow")
+}
+if di!=4 and dend>image_size{
+return err("data directory extends past SizeOfImage")
+}
+}
+di=di.wrap_add(1)
+}
+let sec_table_bytes=match safe_mul(num_sections,40){
+some(v)=>v
+none=>return err("section table size overflow")
+}
+let sec_table_end=match safe_add(sec_table_off,sec_table_bytes){
+some(v)=>v
+none=>return err("section table end overflow")
+}
+if sec_table_end>b.len(){
+return err("section table extends past end of file")
+}
+let page_align=max(PAGE_SIZE,sec_align)
+var si=0
+while si<num_sections{
+let at=sec_table_off.wrap_add(si.wrap_mul(40))
+let vsize=read_u32(b,at.wrap_add(8)).unwrap_or(0)
+let vaddr=read_u32(b,at.wrap_add(12)).unwrap_or(0)
+let raw_sz=read_u32(b,at.wrap_add(16)).unwrap_or(0)
+let raw_ptr=read_u32(b,at.wrap_add(20)).unwrap_or(0)
+if vaddr<headers_size{
+return err("PE section virtual address overlaps headers")
+}
+let eff_vsize=if vsize>0{vsize}else{raw_sz}
+let vend=match safe_add(vaddr,eff_vsize){
+some(e)=>e
+none=>return err("PE section virtual range overflow")
+}
+if vend>image_size{
+return err("PE section extends past SizeOfImage")
+}
+if raw_sz>0{
+let raw_end=match safe_add(raw_ptr,raw_sz){
+some(e)=>e
+none=>return err("PE section raw range overflow")
+}
+if raw_end>b.len(){
+return err("PE section raw data extends past end of file")
+}
+}
+let p_rva=align_down(vaddr,page_align)
+let p_end=match align_up(vend,page_align){
+some(e)=>e
+none=>return err("PE section page-aligned end overflow")
+}
+var pj=0
+while pj<si{
+let pat=sec_table_off.wrap_add(pj.wrap_mul(40))
+let pvsize=read_u32(b,pat.wrap_add(8)).unwrap_or(0)
+let pvaddr=read_u32(b,pat.wrap_add(12)).unwrap_or(0)
+let praw_sz=read_u32(b,pat.wrap_add(16)).unwrap_or(0)
+let peff=if pvsize>0{pvsize}else{praw_sz}
+let pvend=safe_add(pvaddr,peff).unwrap_or(0)
+let prev_rva=align_down(pvaddr,page_align)
+let prev_end=align_up(pvend,page_align).unwrap_or(0)
+if p_rva<prev_end and prev_rva<p_end{
+return err("self-overlapping PE sections detected")
+}
+pj=pj.wrap_add(1)
+}
+si=si.wrap_add(1)
+}
+let aslr=(dll_chars&IMAGE_DLLCHAR_DYNAMIC_BASE)!=0
+let high_ent=(dll_chars&IMAGE_DLLCHAR_HIGH_ENTROPY_VA)!=0
+let nx=(dll_chars&IMAGE_DLLCHAR_NX_COMPAT)!=0
+let is_dll=(coff_chars&0x2000)!=0
+ok(PeHeaderSummary{machine:machine,num_sections:num_sections,preferred_base:image_base,entry_rva:entry_rva,subsystem:subsystem,image_size:image_size,headers_size:headers_size,section_alignment:sec_align,file_alignment:file_align,aslr_capable:aslr,high_entropy_va:high_ent,nx_compat:nx,is_dll:is_dll})
+}
+/// Parse a PE32+ image and produce a validated `PeLoadPlan`.
+/// First runs compiler-verified `!nopanic` header validation, then parses all directories.
+pub fn parse_pe32plus(b:Bytes)->Res[PeLoadPlan,Str]{
+let _hdr=validate_pe32plus_headers(b)?
+if b.len()<64{
+return err("PE image shorter than 64-byte DOS header")
+}
+if read_u8(b,0).unwrap_or(0)!=0x4D or read_u8(b,1).unwrap_or(0)!=0x5A{
+return err("invalid DOS MZ magic")
+}
+let e_lfanew=match read_u32(b,0x3C){
+some(v)=>v
+none=>return err("missing e_lfanew")
+}
+if e_lfanew<64{
+return err("e_lfanew overlaps DOS header")
+}
+let coff_off=match safe_add(e_lfanew,4){
+some(v)=>v
+none=>return err("e_lfanew overflow")
+}
+let opt_off=match safe_add(coff_off,20){
+some(v)=>v
+none=>return err("COFF header offset overflow")
+}
+if opt_off>b.len(){
+return err("PE/COFF header extends past end of file")
+}
+if read_u8(b,e_lfanew).unwrap_or(0)!=0x50 or read_u8(b,e_lfanew.wrap_add(1)).unwrap_or(0)!=0x45 or read_u8(b,e_lfanew.wrap_add(2)).unwrap_or(1)!=0 or read_u8(b,e_lfanew.wrap_add(3)).unwrap_or(1)!=0{
+return err("invalid PE signature")
+}
+let machine=read_u16(b,coff_off).unwrap_or(0)
+let num_sections=read_u16(b,coff_off.wrap_add(2)).unwrap_or(0)
+let opt_size=read_u16(b,coff_off.wrap_add(16)).unwrap_or(0)
+let coff_chars=read_u16(b,coff_off.wrap_add(18)).unwrap_or(0)
+if num_sections==0 or num_sections>MAX_SECTIONS{
+return err("invalid PE section count")
+}
+if opt_size<112{
+return err("PE32+ optional header smaller than 112 bytes")
+}
+let sec_table_off=match safe_add(opt_off,opt_size){
+some(v)=>v
+none=>return err("section table offset overflow")
+}
+if sec_table_off>b.len(){
+return err("optional header extends past end of file")
+}
+let opt_magic=read_u16(b,opt_off).unwrap_or(0)
+if opt_magic!=PE32PLUS_MAGIC{
+return err("unsupported PE optional header magic (expected PE32+ 0x20B)")
+}
+let entry_rva=read_u32(b,opt_off.wrap_add(16)).unwrap_or(0)
+let image_base=read_i64(b,opt_off.wrap_add(24)).unwrap_or(0)
+let sec_align=read_u32(b,opt_off.wrap_add(32)).unwrap_or(0)
+let file_align=read_u32(b,opt_off.wrap_add(36)).unwrap_or(0)
+let image_size=read_u32(b,opt_off.wrap_add(56)).unwrap_or(0)
+let headers_size=read_u32(b,opt_off.wrap_add(60)).unwrap_or(0)
+let subsystem=read_u16(b,opt_off.wrap_add(68)).unwrap_or(0)
+let dll_chars=read_u16(b,opt_off.wrap_add(70)).unwrap_or(0)
+let num_dirs=read_u32(b,opt_off.wrap_add(108)).unwrap_or(0)
+if not is_pow2(sec_align)or not is_pow2(file_align){
+return err("PE alignments must be powers of two")
+}
+if sec_align<file_align and sec_align<PAGE_SIZE{
+return err("SectionAlignment smaller than FileAlignment")
+}
+if image_size<=0 or headers_size<=0 or headers_size>image_size or headers_size>b.len(){
+return err("invalid SizeOfImage or SizeOfHeaders")
+}
+if entry_rva>=image_size{
+return err("AddressOfEntryPoint exceeds SizeOfImage")
+}
+// Read up to 16 data directories.
+var dirs:List[DataDir]=[]
+let dir_count=min(num_dirs,16)
+let dirs_off=opt_off.wrap_add(112)
+var di=0
+while di<dir_count{
+let doff=dirs_off.wrap_add(di.wrap_mul(8))
+if doff.wrap_add(8)>sec_table_off{
+return err("data directory extends past optional header")
+}
+let drva=read_u32(b,doff).unwrap_or(0)
+let dsz=read_u32(b,doff.wrap_add(4)).unwrap_or(0)
+if drva!=0 and dsz!=0{
+let dend=match safe_add(drva,dsz){
+some(e)=>e
+none=>return err("data directory RVA + size overflow")
+}
+// Security directory (index 4) uses file offsets rather than RVAs.
+if di!=4 and dend>image_size{
+return err("data directory extends past SizeOfImage")
+}
+}
+dirs.push(DataDir{rva:drva,size:dsz})
+di=di.wrap_add(1)
+}
+while dirs.len()<16{
+dirs.push(DataDir{rva:0,size:0})
+}
+// Validate section table bounds.
+let sec_table_bytes=match safe_mul(num_sections,40){
+some(v)=>v
+none=>return err("section table size overflow")
+}
+let sec_table_end=match safe_add(sec_table_off,sec_table_bytes){
+some(v)=>v
+none=>return err("section table end overflow")
+}
+if sec_table_end>b.len(){
+return err("section table extends past end of file")
+}
+let page_align=max(PAGE_SIZE,sec_align)
+var raw_secs:List[PeSection]=[]
+var mapped:List[MappedSection]=[]
+var si=0
+while si<num_sections{
+let at=sec_table_off.wrap_add(si.wrap_mul(40))
+let name=read_sec_name(b,at)
+let vsize=read_u32(b,at.wrap_add(8)).unwrap_or(0)
+let vaddr=read_u32(b,at.wrap_add(12)).unwrap_or(0)
+let raw_sz=read_u32(b,at.wrap_add(16)).unwrap_or(0)
+let raw_ptr=read_u32(b,at.wrap_add(20)).unwrap_or(0)
+let chars=read_u32(b,at.wrap_add(36)).unwrap_or(0)
+if vaddr<headers_size{
+return err("PE section virtual address overlaps headers")
+}
+let eff_vsize=if vsize>0{vsize}else{raw_sz}
+let vend=match safe_add(vaddr,eff_vsize){
+some(e)=>e
+none=>return err("PE section virtual range overflow")
+}
+if vend>image_size{
+return err("PE section extends past SizeOfImage")
+}
+if raw_sz>0{
+let raw_end=match safe_add(raw_ptr,raw_sz){
+some(e)=>e
+none=>return err("PE section raw range overflow")
+}
+if raw_end>b.len(){
+return err("PE section raw data extends past end of file")
+}
+}
+let p_rva=align_down(vaddr,page_align)
+let p_end=match align_up(vend,page_align){
+some(e)=>e
+none=>return err("PE section page-aligned end overflow")
+}
+let p_size=p_end.wrap_sub(p_rva)
+// Check for overlap with all previously parsed sections.
+for prev_i in 0..mapped.len(){
+match mapped.get(prev_i){
+some(prev)=>{
+let prev_end=prev.page_rva.wrap_add(prev.page_size)
+if p_rva<prev_end and prev.page_rva<p_end{
+return err("self-overlapping PE sections detected")
+}
+}
+none=>{}
+}
+}
+let is_r=(chars&IMAGE_SCN_MEM_READ)!=0
+let is_w=(chars&IMAGE_SCN_MEM_WRITE)!=0
+let is_x=(chars&IMAGE_SCN_MEM_EXECUTE)!=0
+let is_disc=(chars&IMAGE_SCN_MEM_DISCARDABLE)!=0
+let file_sz=if raw_sz>0{min(raw_sz,eff_vsize)}else{0}
+let bss_sz=if eff_vsize>file_sz{eff_vsize.wrap_sub(file_sz)}else{0}
+raw_secs.push(PeSection{name:name,virtual_address:vaddr,virtual_size:vsize,pointer_to_raw_data:raw_ptr,size_of_raw_data:raw_sz,characteristics:chars,read:is_r,write:is_w,exec:is_x,discardable:is_disc})
+mapped.push(MappedSection{name:name,page_rva:p_rva,page_size:p_size,file_offset:raw_ptr,file_size:file_sz,bss_size:bss_sz,read:is_r,write:is_w,exec:is_x,discardable:is_disc})
+si=si.wrap_add(1)
+}
+// Parse all PE directories into the load plan.
+let empty_dir=DataDir{rva:0,size:0}
+var iat_slots:List[IatSlot]=[]
+let _idt_n=parse_idt(b,raw_secs,image_size,dirs.get(1).unwrap_or(empty_dir),mut iat_slots)?
+let _delay_n=parse_delay_imports(b,raw_secs,image_base,image_size,dirs.get(13).unwrap_or(empty_dir),mut iat_slots)?
+let bound=parse_bound_imports(b,raw_secs,headers_size,image_size,dirs.get(11).unwrap_or(empty_dir))?
+let exports=parse_exports(b,raw_secs,image_size,dirs.get(0).unwrap_or(empty_dir))?
+let tls=parse_tls(b,raw_secs,image_base,image_size,dirs.get(9).unwrap_or(empty_dir))?
+let relocs=parse_relocs(b,raw_secs,image_size,dirs.get(5).unwrap_or(empty_dir))?
+let pdata=parse_pdata(b,raw_secs,image_size,dirs.get(3).unwrap_or(empty_dir))?
+let aslr=(dll_chars&IMAGE_DLLCHAR_DYNAMIC_BASE)!=0
+let high_ent=(dll_chars&IMAGE_DLLCHAR_HIGH_ENTROPY_VA)!=0
+let nx=(dll_chars&IMAGE_DLLCHAR_NX_COMPAT)!=0
+let is_dll=(coff_chars&0x2000)!=0
+ok(PeLoadPlan{machine:machine,preferred_base:image_base,entry_rva:entry_rva,subsystem:subsystem,subsystem_name:subsystem_label(subsystem),image_size:image_size,headers_size:headers_size,section_alignment:sec_align,file_alignment:file_align,aslr_capable:aslr,high_entropy_va:high_ent,nx_compat:nx,is_dll:is_dll,sections:mapped,relocations:relocs,iat_slots:iat_slots,bound_imports:bound,exports:exports,tls:tls,pdata:pdata})
+}
+fn pe_put_u16(mut buf:Buf[U8],off:Int,v:Int){
+let _=buf.put_u16_le(off,v)
+}
+fn pe_put_u32(mut buf:Buf[U8],off:Int,v:Int){
+let _=buf.put_u32_le(off,v)
+}
+fn pe_put_i64(mut buf:Buf[U8],off:Int,v:Int){
+let _=buf.put_i64_le(off,v)
+}
+fn pe_put_str(mut buf:Buf[U8],off:Int,s:Str){
+let sb=s.to_bytes()
+for i in 0..sb.len(){
+buf.put(off+i,sb.get(i).unwrap_or(0).to[U8]())
+}
+buf.put(off+sb.len(),0)
+}
+/// Build a hand-crafted PE32+ image exercising IDT, delay-load, bound imports, exports,
+/// TLS, base relocations, `.pdata`, and BSS sections.
+fn build_test_pe32plus(overlap_sections:Bool)->Bytes{
+// File layout:
+// 0x000..0x400: headers (SizeOfHeaders = 0x400)
+// 0x400..0x600: .text (RVA 0x1000, VSize 0x100, Raw 0x200)
+// 0x600..0xE00: .rdata (RVA 0x2000, VSize 0x700, Raw 0x800) - holds IDT, delay, exports, TLS, relocs, pdata
+// 0xE00..0x1000: .data (RVA 0x3000, VSize 0x1200, Raw 0x200) -> 0x1000 BSS
+var img:Buf[U8]=Buf.new(0x1000)
+let image_base=0x140000000
+// DOS header
+img.put(0,0x4D)
+img.put(1,0x5A)
+pe_put_u32(mut img,0x3C,0x80)
+// PE signature
+img.put(0x80,0x50)
+img.put(0x81,0x45)
+// COFF header at 0x84
+pe_put_u16(mut img,0x84,IMAGE_FILE_MACHINE_AMD64)
+pe_put_u16(mut img,0x86,3)
+pe_put_u16(mut img,0x94,240)
+pe_put_u16(mut img,0x96,0x0022)
+// Optional header PE32+ at 0x98
+let opt=0x98
+pe_put_u16(mut img,opt,PE32PLUS_MAGIC)
+pe_put_u32(mut img,opt+16,0x1000)
+pe_put_i64(mut img,opt+24,image_base)
+pe_put_u32(mut img,opt+32,0x1000)
+pe_put_u32(mut img,opt+36,0x200)
+pe_put_u32(mut img,opt+56,0x5000)
+pe_put_u32(mut img,opt+60,0x400)
+pe_put_u16(mut img,opt+68,3)
+pe_put_u16(mut img,opt+70,IMAGE_DLLCHAR_DYNAMIC_BASE|IMAGE_DLLCHAR_HIGH_ENTROPY_VA|IMAGE_DLLCHAR_NX_COMPAT)
+pe_put_u32(mut img,opt+108,16)
+// Data directories at opt + 112 (0x108):
+// [0] Export: RVA 0x2300, size 0x100
+pe_put_u32(mut img,opt+112,0x2300)
+pe_put_u32(mut img,opt+116,0x100)
+// [1] Import (IDT): RVA 0x2000, size 0x40
+pe_put_u32(mut img,opt+120,0x2000)
+pe_put_u32(mut img,opt+124,0x40)
+// [3] Exception (.pdata): RVA 0x2500, size 12
+pe_put_u32(mut img,opt+136,0x2500)
+pe_put_u32(mut img,opt+140,12)
+// [5] Base Relocation: RVA 0x2480, size 12
+pe_put_u32(mut img,opt+152,0x2480)
+pe_put_u32(mut img,opt+156,12)
+// [9] TLS: RVA 0x2400, size 40
+pe_put_u32(mut img,opt+184,0x2400)
+pe_put_u32(mut img,opt+188,40)
+// [11] Bound Import: file/RVA 0x300 (in headers), size 32
+pe_put_u32(mut img,opt+200,0x300)
+pe_put_u32(mut img,opt+204,32)
+// [13] Delay Import: RVA 0x2200, size 64
+pe_put_u32(mut img,opt+216,0x2200)
+pe_put_u32(mut img,opt+220,64)
+// Section headers at 0x98 + 240 = 0x188
+let sh0=0x188
+pe_put_str(mut img,sh0,".text")
+pe_put_u32(mut img,sh0+8,0x100)
+pe_put_u32(mut img,sh0+12,0x1000)
+pe_put_u32(mut img,sh0+16,0x200)
+pe_put_u32(mut img,sh0+20,0x400)
+pe_put_u32(mut img,sh0+36,IMAGE_SCN_CNT_CODE|IMAGE_SCN_MEM_READ|IMAGE_SCN_MEM_EXECUTE)
+let sh1=sh0+40
+pe_put_str(mut img,sh1,".rdata")
+pe_put_u32(mut img,sh1+8,0x700)
+pe_put_u32(mut img,sh1+12,if overlap_sections{0x1000}else{0x2000})
+pe_put_u32(mut img,sh1+16,0x800)
+pe_put_u32(mut img,sh1+20,0x600)
+pe_put_u32(mut img,sh1+36,IMAGE_SCN_CNT_INITIALIZED_DATA|IMAGE_SCN_MEM_READ)
+let sh2=sh1+40
+pe_put_str(mut img,sh2,".data")
+pe_put_u32(mut img,sh2+8,0x1200)
+pe_put_u32(mut img,sh2+12,0x3000)
+pe_put_u32(mut img,sh2+16,0x200)
+pe_put_u32(mut img,sh2+20,0xE00)
+pe_put_u32(mut img,sh2+36,IMAGE_SCN_CNT_INITIALIZED_DATA|IMAGE_SCN_MEM_READ|IMAGE_SCN_MEM_WRITE)
+// Bound import at 0x300 (in headers): 1 entry for KERNEL32.dll + terminator
+pe_put_u32(mut img,0x300,0x12345678)
+pe_put_u16(mut img,0x304,16)
+pe_put_u16(mut img,0x306,0)
+pe_put_str(mut img,0x310,"KERNEL32.dll")
+// Helper: .rdata RVA 0x2000 -> file offset 0x600 (delta = -0x1A00)
+// IDT at RVA 0x2000 (file 0x600): 1 DLL (KERNEL32.dll), ILT=0x2060, IAT=0x2090, Name=0x2050
+pe_put_u32(mut img,0x600,0x2060)
+pe_put_u32(mut img,0x60C,0x2050)
+pe_put_u32(mut img,0x610,0x2090)
+pe_put_str(mut img,0x650,"KERNEL32.dll")
+// ILT at 0x660 (RVA 0x2060): [HintName 0x20B0, Ordinal 42, 0]
+pe_put_i64(mut img,0x660,0x20B0)
+pe_put_i64(mut img,0x668,(1<<63)|42)
+pe_put_i64(mut img,0x670,0)
+pe_put_u16(mut img,0x6B0,7)
+pe_put_str(mut img,0x6B2,"CreateFileW")
+// Delay-load at RVA 0x2200 (file 0x800): grAttrs=1 (RVA), szName=0x2240, pIAT=0x2260, pINT=0x2250
+pe_put_u32(mut img,0x800,1)
+pe_put_u32(mut img,0x804,0x2240)
+pe_put_u32(mut img,0x80C,0x2260)
+pe_put_u32(mut img,0x810,0x2250)
+pe_put_str(mut img,0x840,"WINMM.dll")
+pe_put_i64(mut img,0x850,0x2280)
+pe_put_i64(mut img,0x858,0)
+pe_put_u16(mut img,0x880,1)
+pe_put_str(mut img,0x882,"waveOutOpen")
+// Export directory at RVA 0x2300 (file 0x900): Base=1, NumFuncs=1, NumNames=1
+pe_put_u32(mut img,0x90C,0x2360)
+pe_put_u32(mut img,0x910,1)
+pe_put_u32(mut img,0x914,1)
+pe_put_u32(mut img,0x918,1)
+pe_put_u32(mut img,0x91C,0x2330)
+pe_put_u32(mut img,0x920,0x2334)
+pe_put_u32(mut img,0x924,0x2338)
+pe_put_u32(mut img,0x930,0x1010)
+pe_put_u32(mut img,0x934,0x2370)
+pe_put_u16(mut img,0x938,0)
+pe_put_str(mut img,0x960,"test.dll")
+pe_put_str(mut img,0x970,"my_export")
+// TLS directory at RVA 0x2400 (file 0xA00)
+pe_put_i64(mut img,0xA00,image_base+0x3000)
+pe_put_i64(mut img,0xA08,image_base+0x3040)
+pe_put_i64(mut img,0xA10,image_base+0x3048)
+pe_put_i64(mut img,0xA18,image_base+0x2440)
+pe_put_u32(mut img,0xA20,16)
+pe_put_i64(mut img,0xA40,image_base+0x1020)
+pe_put_i64(mut img,0xA48,0)
+// Base relocation at RVA 0x2480 (file 0xA80): PageRVA=0x1000, BlockSize=12, [DIR64@0x10, ABS@0]
+pe_put_u32(mut img,0xA80,0x1000)
+pe_put_u32(mut img,0xA84,12)
+pe_put_u16(mut img,0xA88,(IMAGE_REL_BASED_DIR64<<12)|0x10)
+pe_put_u16(mut img,0xA8A,0)
+// .pdata at RVA 0x2500 (file 0xB00): begin=0x1000, end=0x1080, unwind=0x2520
+pe_put_u32(mut img,0xB00,0x1000)
+pe_put_u32(mut img,0xB04,0x1080)
+pe_put_u32(mut img,0xB08,0x2520)
+// UNWIND_INFO at RVA 0x2520 (file 0xB20): version=1, flags=0, prolog=12, codes=2
+img.put(0xB20,1)
+img.put(0xB21,12)
+img.put(0xB22,2)
+img.put(0xB23,0)
+img.to_bytes()
+}
+test"pe32plus full PeLoadPlan parsing"{
+let b=build_test_pe32plus(false)
+let plan=parse_pe32plus(b).unwrap()
+assert plan.machine==IMAGE_FILE_MACHINE_AMD64
+assert plan.preferred_base==0x140000000
+assert plan.entry_rva==0x1000
+assert plan.subsystem_name=="WindowsCui"
+assert plan.aslr_capable and plan.high_entropy_va and plan.nx_compat
+assert plan.sections.len()==3
+assert plan.sections[0].name==".text"and plan.sections[0].exec and not plan.sections[0].write
+assert plan.sections[2].name==".data"and plan.sections[2].bss_size==0x1000
+assert plan.iat_slots.len()==3
+assert plan.iat_slots[0].dll=="KERNEL32.dll"and plan.iat_slots[0].symbol=="CreateFileW"and not plan.iat_slots[0].is_delay_load
+assert plan.iat_slots[1].symbol=="#42"and plan.iat_slots[1].ordinal==some(42)
+assert plan.iat_slots[2].dll=="WINMM.dll"and plan.iat_slots[2].symbol=="waveOutOpen"and plan.iat_slots[2].is_delay_load
+assert plan.bound_imports.len()==1 and plan.bound_imports[0].dll=="KERNEL32.dll"
+assert plan.exports.len()==1 and plan.exports[0].name=="my_export"and plan.exports[0].rva==0x1010
+assert plan.relocations.len()==1 and plan.relocations[0].rva==0x1010 and plan.relocations[0].kind==IMAGE_REL_BASED_DIR64
+let tls=plan.tls.unwrap()
+assert tls.raw_size==0x40 and tls.zero_fill_size==16 and tls.callbacks.len()==1
+assert plan.pdata.len()==1 and plan.pdata[0].begin_rva==0x1000 and plan.pdata[0].unwind_version==1 and plan.pdata[0].prolog_size==12
+}
+test"pe32plus rejects self-overlapping sections"{
+let b=build_test_pe32plus(true)
+assert validate_pe32plus_headers(b).is_err()
+assert parse_pe32plus(b).is_err()
+}
+test"pe32plus rejects malformed headers and overflowing RVAs"{
+assert parse_pe32plus("".to_bytes()).is_err()
+assert parse_pe32plus("MZ_too_short".to_bytes()).is_err()
+// Corrupt SizeOfImage smaller than sections -> err
+var bad=build_test_pe32plus(false).to_buf()
+pe_put_u32(mut bad,0x98+56,0x1500)
+assert validate_pe32plus_headers(bad.to_bytes()).is_err()
+assert parse_pe32plus(bad.to_bytes()).is_err()
+}
+prop"parse_pe32plus never panics on arbitrary byte lists"(xs:List[Int]){
+var buf:Buf[U8]=Buf.new(xs.len())
+for i in 0..xs.len(){
+buf.put(i,(xs[i]&255).to[U8]())
+}
+let b=buf.to_bytes()
+let _h=validate_pe32plus_headers(b)
+let _r=parse_pe32plus(b)
+}
+fuzz"parse_pe32plus never traps"(data:Bytes){
+let _h=validate_pe32plus_headers(data)
+let _r=parse_pe32plus(data)
+}

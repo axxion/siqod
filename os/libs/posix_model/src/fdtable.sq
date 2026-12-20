@@ -1,0 +1,599 @@
+// Open file descriptor table (FdTable), shared Open File Descriptions (OfdPool),
+// and the abstract FileObj interface for regular files, pipes, sockets, eventfd,
+// epoll, and timerfd.
+use std.bytebuf
+use pkg.errno
+pub const DEFAULT_RLIMIT_NOFILE:Int=1024
+pub const SEEK_SET:Int=0
+pub const SEEK_CUR:Int=1
+pub const SEEK_END:Int=2
+@derive(Eq,Show)
+pub enum FileKind{
+Regular
+PipeRead
+PipeWrite
+Socket
+EventFd
+Epoll
+TimerFd
+}
+@derive(Eq,Show)
+pub enum ReadRes{
+Data(Bytes)
+Eof
+WouldBlock
+Err(Int)
+}
+@derive(Eq,Show)
+pub enum WriteRes{
+Written(Int)
+WouldBlock
+BrokenPipe
+Err(Int)
+}
+/// Abstract kernel file object interface implemented by every fd-backed resource.
+pub trait FileObj:Send{
+fn kind(self)->FileKind
+fn is_seekable(self)->Bool{
+false
+}
+fn size(self)->Int{
+0
+}
+fn read(mut self,max_len:Int,offset:Int,nonblock:Bool)->ReadRes
+fn write(mut self,data:Bytes,offset:Int,nonblock:Bool)->WriteRes
+fn poll(self)->Int
+}
+/// In-memory regular file implementing FileObj for seekable offset-sharing tests.
+pub struct MemFile{
+pub data:List[Int]
+}
+impl MemFile{
+pub fn new()->MemFile{
+MemFile{data:[]}
+}
+pub fn from_bytes(b:Bytes)->MemFile{
+var out:List[Int]=[]
+for i in 0..b.len(){
+out.push(b.byte_at(i))
+}
+MemFile{data:out}
+}
+}
+impl FileObj for MemFile{
+fn kind(self)->FileKind{
+FileKind.Regular
+}
+fn is_seekable(self)->Bool{
+true
+}
+fn size(self)->Int{
+self.data.len()
+}
+fn read(mut self,max_len:Int,offset:Int,_nonblock:Bool)->ReadRes{
+if max_len<0 or offset<0{
+return ReadRes.Err(errno.EINVAL)
+}
+if offset>=self.data.len()or max_len==0{
+return ReadRes.Eof
+}
+let end=min(self.data.len(),offset+max_len)
+var bb=bytebuf.new()
+for i in offset..end{
+bb.push(self.data[i])
+}
+ReadRes.Data(bb.finish())
+}
+fn write(mut self,data:Bytes,offset:Int,_nonblock:Bool)->WriteRes{
+if offset<0{
+return WriteRes.Err(errno.EINVAL)
+}
+// Zero-fill any hole between current EOF and write offset, matching POSIX lseek+write.
+while self.data.len()<offset{
+self.data.push(0)
+}
+for i in 0..data.len(){
+let pos=offset+i
+let b=data.byte_at(i)
+if pos<self.data.len(){
+self.data[pos]=b
+}else{
+self.data.push(b)
+}
+}
+WriteRes.Written(data.len())
+}
+fn poll(self)->Int{
+errno.POLLIN|errno.POLLOUT
+}
+}
+/// Simple bidirectional byte-stream socket stub implementing FileObj.
+pub struct StubSocket{
+pub rx:List[Int]
+pub tx:List[Int]
+pub peer_closed:Bool
+pub cap:Int
+}
+impl StubSocket{
+pub fn new(cap:Int)->StubSocket{
+StubSocket{rx:[],tx:[],peer_closed:false,cap:cap}
+}
+pub fn inject_rx(mut self,data:Bytes){
+for i in 0..data.len(){
+self.rx.push(data.byte_at(i))
+}
+}
+}
+impl FileObj for StubSocket{
+fn kind(self)->FileKind{
+FileKind.Socket
+}
+fn read(mut self,max_len:Int,_offset:Int,nonblock:Bool)->ReadRes{
+if max_len<0{
+return ReadRes.Err(errno.EINVAL)
+}
+if self.rx.len()==0{
+if self.peer_closed{
+return ReadRes.Eof
+}
+if nonblock{
+return ReadRes.WouldBlock
+}
+return ReadRes.WouldBlock
+}
+let n=min(max_len,self.rx.len())
+var bb=bytebuf.new()
+for i in 0..n{
+bb.push(self.rx[i])
+}
+var rest:List[Int]=[]
+for i in n..self.rx.len(){
+rest.push(self.rx[i])
+}
+self.rx=rest
+ReadRes.Data(bb.finish())
+}
+fn write(mut self,data:Bytes,_offset:Int,nonblock:Bool)->WriteRes{
+if self.peer_closed{
+return WriteRes.BrokenPipe
+}
+let free=self.cap-self.tx.len()
+if free<=0{
+if nonblock{
+return WriteRes.WouldBlock
+}
+return WriteRes.WouldBlock
+}
+let n=min(data.len(),free)
+for i in 0..n{
+self.tx.push(data.byte_at(i))
+}
+WriteRes.Written(n)
+}
+fn poll(self)->Int{
+var m=0
+if self.rx.len()>0{
+m=m|errno.POLLIN
+}
+if self.peer_closed{
+m=m|errno.POLLHUP|errno.POLLRDHUP
+}else if self.tx.len()<self.cap{
+m=m|errno.POLLOUT
+}
+m
+}
+}
+/// Shared Open File Description (OFD). Multiple fds (via dup/dup2/dup3 or fork)
+/// point to the same OFD, sharing status_flags and file offset.
+pub struct Ofd{
+pub id:Int
+pub refcount:Int
+pub status_flags:Int
+pub offset:Int
+pub obj:dyn FileObj
+}
+/// System-wide pool of Open File Descriptions, reference-counted across FdTables.
+pub struct OfdPool{
+pub next_id:Int
+pub ofds:Map[Int,Ofd]
+}
+impl OfdPool{
+pub fn new()->OfdPool{
+OfdPool{next_id:1,ofds:Map.new()}
+}
+pub fn create(mut self,obj:dyn FileObj,status_flags:Int)->Int{
+let id=self.next_id
+self.next_id+=1
+let ofd=Ofd{id:id,refcount:1,status_flags:status_flags,offset:0,obj:obj}
+self.ofds.insert(id,ofd)
+id
+}
+pub fn inc_ref(mut self,id:Int)->Bool{
+match self.ofds.get(id){
+some(ofd)=>{
+var updated=ofd
+updated.refcount+=1
+self.ofds.insert(id,updated)
+true
+}
+none=>false
+}
+}
+pub fn dec_ref(mut self,id:Int)->Bool{
+match self.ofds.get(id){
+some(ofd)=>{
+if ofd.refcount<=1{
+let _=self.ofds.remove(id)
+true
+}else{
+var updated=ofd
+updated.refcount-=1
+self.ofds.insert(id,updated)
+false
+}
+}
+none=>false
+}
+}
+pub fn active_count(self)->Int{
+self.ofds.len()
+}
+pub fn refcount(self,id:Int)->Int{
+match self.ofds.get(id){
+some(ofd)=>ofd.refcount
+none=>0
+}
+}
+pub fn get_offset(self,id:Int)->Opt[Int]{
+match self.ofds.get(id){
+some(ofd)=>some(ofd.offset)
+none=>none
+}
+}
+pub fn get_flags(self,id:Int)->Opt[Int]{
+match self.ofds.get(id){
+some(ofd)=>some(ofd.status_flags)
+none=>none
+}
+}
+}
+/// Per-fd slot inside a process's FdTable. fd_flags (FD_CLOEXEC) is per-descriptor,
+/// not shared across dup.
+@derive(Eq,Show)
+pub struct FdEntry{
+pub ofd_id:Int
+pub fd_flags:Int
+}
+/// Per-process (or CLONE_FILES-shared) file descriptor table.
+pub struct FdTable{
+pub rlimit_nofile:Int
+pub slots:Map[Int,FdEntry]
+}
+impl FdTable{
+pub fn new(rlimit_nofile:Int)->FdTable{
+let lim=if rlimit_nofile<0{0}else{rlimit_nofile}
+FdTable{rlimit_nofile:lim,slots:Map.new()}
+}
+pub fn with_default_limit()->FdTable{
+FdTable.new(DEFAULT_RLIMIT_NOFILE)
+}
+pub fn active_fd_count(self)->Int{
+self.slots.len()
+}
+pub fn get_entry(self,fd:Int)->Opt[FdEntry]{
+self.slots.get(fd)
+}
+/// Lowest available fd >= min_fd strictly below rlimit_nofile.
+fn alloc_fd(self,min_fd:Int)->Res[Int,Int]{
+if min_fd<0 or min_fd>=self.rlimit_nofile{
+return err(errno.EINVAL)
+}
+var fd=min_fd
+while fd<self.rlimit_nofile{
+if not self.slots.contains(fd){
+return ok(fd)
+}
+fd+=1
+}
+err(errno.EMFILE)
+}
+/// Allocate a new fd pointing to a newly created OFD.
+pub fn open(mut self,mut pool:OfdPool,obj:dyn FileObj,status_flags:Int,cloexec:Bool)->Res[Int,Int]{
+let fd=match self.alloc_fd(0){
+ok(n)=>n
+err(e)=>return err(e)
+}
+let ofd_id=pool.create(obj,status_flags)
+let fd_flags=if cloexec or(status_flags&errno.O_CLOEXEC)!=0{
+errno.FD_CLOEXEC
+}else{
+0
+}
+// Strip O_CLOEXEC from OFD status_flags; POSIX keeps CLOEXEC per-descriptor.
+match pool.ofds.get(ofd_id){
+some(ofd)=>{
+var updated=ofd
+updated.status_flags=status_flags&(~errno.O_CLOEXEC)
+pool.ofds.insert(ofd_id,updated)
+}
+none=>{}
+}
+self.slots.insert(fd,FdEntry{ofd_id:ofd_id,fd_flags:fd_flags})
+ok(fd)
+}
+/// Install an existing OFD into the lowest available fd (increments refcount).
+pub fn install_ofd(mut self,mut pool:OfdPool,ofd_id:Int,fd_flags:Int)->Res[Int,Int]{
+if not pool.ofds.contains(ofd_id){
+return err(errno.EBADF)
+}
+let fd=match self.alloc_fd(0){
+ok(n)=>n
+err(e)=>return err(e)
+}
+let _=pool.inc_ref(ofd_id)
+self.slots.insert(fd,FdEntry{ofd_id:ofd_id,fd_flags:fd_flags&errno.FD_CLOEXEC})
+ok(fd)
+}
+/// Close fd; returns ok(true) if the underlying OFD reached refcount 0 and was freed.
+pub fn close(mut self,mut pool:OfdPool,fd:Int)->Res[Bool,Int]{
+match self.slots.remove(fd){
+some(entry)=>ok(pool.dec_ref(entry.ofd_id))
+none=>err(errno.EBADF)
+}
+}
+/// Close every open fd in this table (used on process exit).
+pub fn close_all(mut self,mut pool:OfdPool){
+let fds=self.slots.keys()
+for fd in fds{
+let _=self.close(mut pool,fd)
+}
+}
+/// POSIX dup(oldfd): lowest available fd, FD_CLOEXEC cleared.
+pub fn dup(mut self,mut pool:OfdPool,oldfd:Int)->Res[Int,Int]{
+let entry=match self.slots.get(oldfd){
+some(e)=>e
+none=>return err(errno.EBADF)
+}
+let newfd=match self.alloc_fd(0){
+ok(n)=>n
+err(e)=>return err(e)
+}
+let _=pool.inc_ref(entry.ofd_id)
+self.slots.insert(newfd,FdEntry{ofd_id:entry.ofd_id,fd_flags:0})
+ok(newfd)
+}
+/// POSIX dup2(oldfd, newfd): no-op if oldfd == newfd and valid; closes newfd if open; clears FD_CLOEXEC.
+pub fn dup2(mut self,mut pool:OfdPool,oldfd:Int,newfd:Int)->Res[Int,Int]{
+let entry=match self.slots.get(oldfd){
+some(e)=>e
+none=>return err(errno.EBADF)
+}
+if newfd<0 or newfd>=self.rlimit_nofile{
+return err(errno.EBADF)
+}
+if oldfd==newfd{
+return ok(newfd)
+}
+if self.slots.contains(newfd){
+let _=self.close(mut pool,newfd)
+}
+let _=pool.inc_ref(entry.ofd_id)
+self.slots.insert(newfd,FdEntry{ofd_id:entry.ofd_id,fd_flags:0})
+ok(newfd)
+}
+/// Linux dup3(oldfd, newfd, flags): EINVAL if oldfd == newfd or unknown flags; sets FD_CLOEXEC from O_CLOEXEC.
+pub fn dup3(mut self,mut pool:OfdPool,oldfd:Int,newfd:Int,flags:Int)->Res[Int,Int]{
+if(flags&(~errno.O_CLOEXEC))!=0{
+return err(errno.EINVAL)
+}
+if oldfd==newfd{
+return err(errno.EINVAL)
+}
+let entry=match self.slots.get(oldfd){
+some(e)=>e
+none=>return err(errno.EBADF)
+}
+if newfd<0 or newfd>=self.rlimit_nofile{
+return err(errno.EBADF)
+}
+if self.slots.contains(newfd){
+let _=self.close(mut pool,newfd)
+}
+let _=pool.inc_ref(entry.ofd_id)
+let fd_flags=if(flags&errno.O_CLOEXEC)!=0{
+errno.FD_CLOEXEC
+}else{
+0
+}
+self.slots.insert(newfd,FdEntry{ofd_id:entry.ofd_id,fd_flags:fd_flags})
+ok(newfd)
+}
+/// POSIX fcntl(fd, cmd, arg) supporting F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_DUPFD, F_DUPFD_CLOEXEC.
+pub fn fcntl(mut self,mut pool:OfdPool,fd:Int,cmd:Int,arg:Int)->Res[Int,Int]{
+let entry=match self.slots.get(fd){
+some(e)=>e
+none=>return err(errno.EBADF)
+}
+if cmd==errno.F_GETFD{
+return ok(entry.fd_flags)
+}
+if cmd==errno.F_SETFD{
+self.slots.insert(fd,FdEntry{ofd_id:entry.ofd_id,fd_flags:arg&errno.FD_CLOEXEC})
+return ok(0)
+}
+if cmd==errno.F_GETFL{
+return match pool.ofds.get(entry.ofd_id){
+some(ofd)=>ok(ofd.status_flags)
+none=>err(errno.EBADF)
+}
+}
+if cmd==errno.F_SETFL{
+return match pool.ofds.get(entry.ofd_id){
+some(ofd)=>{
+// POSIX: F_SETFL ignores file access mode bits and updates O_NONBLOCK.
+let acc=ofd.status_flags&errno.O_ACCMODE
+let mutable_flags=arg&errno.O_NONBLOCK
+var updated=ofd
+updated.status_flags=acc|mutable_flags
+pool.ofds.insert(entry.ofd_id,updated)
+ok(0)
+}
+none=>err(errno.EBADF)
+}
+}
+if cmd==errno.F_DUPFD or cmd==errno.F_DUPFD_CLOEXEC{
+if arg<0 or arg>=self.rlimit_nofile{
+return err(errno.EINVAL)
+}
+let newfd=match self.alloc_fd(arg){
+ok(n)=>n
+err(e)=>return err(e)
+}
+let _=pool.inc_ref(entry.ofd_id)
+let fd_flags=if cmd==errno.F_DUPFD_CLOEXEC{
+errno.FD_CLOEXEC
+}else{
+0
+}
+self.slots.insert(newfd,FdEntry{ofd_id:entry.ofd_id,fd_flags:fd_flags})
+return ok(newfd)
+}
+err(errno.EINVAL)
+}
+/// Close all descriptors marked FD_CLOEXEC (execve semantics); returns closed fd numbers.
+pub fn exec_cloexec(mut self,mut pool:OfdPool)->List[Int]{
+let fds=self.slots.keys()
+var closed:List[Int]=[]
+for fd in fds{
+match self.slots.get(fd){
+some(entry)=>{
+if(entry.fd_flags&errno.FD_CLOEXEC)!=0{
+let _=self.close(mut pool,fd)
+closed.push(fd)
+}
+}
+none=>{}
+}
+}
+closed
+}
+/// Duplicate this table for fork(): child shares every OFD (offsets and status flags)
+/// and inherits per-fd FD_CLOEXEC flags.
+pub fn fork_clone(self,mut pool:OfdPool)->FdTable{
+var child=FdTable.new(self.rlimit_nofile)
+let fds=self.slots.keys()
+for fd in fds{
+match self.slots.get(fd){
+some(entry)=>{
+let _=pool.inc_ref(entry.ofd_id)
+child.slots.insert(fd,entry)
+}
+none=>{}
+}
+}
+child
+}
+/// Read via fd, respecting O_WRONLY, O_NONBLOCK, and shared OFD offset.
+pub fn read(self,mut pool:OfdPool,fd:Int,max_len:Int)->ReadRes{
+let entry=match self.slots.get(fd){
+some(e)=>e
+none=>return ReadRes.Err(errno.EBADF)
+}
+let ofd=match pool.ofds.get(entry.ofd_id){
+some(o)=>o
+none=>return ReadRes.Err(errno.EBADF)
+}
+let acc=ofd.status_flags&errno.O_ACCMODE
+if acc==errno.O_WRONLY{
+return ReadRes.Err(errno.EBADF)
+}
+let nonblock=(ofd.status_flags&errno.O_NONBLOCK)!=0
+var updated=ofd
+let res=updated.obj.read(max_len,updated.offset,nonblock)
+match res{
+ReadRes.Data(b)=>{
+if updated.obj.is_seekable(){
+updated.offset+=b.len()
+}
+pool.ofds.insert(entry.ofd_id,updated)
+ReadRes.Data(b)
+}
+ReadRes.Eof|ReadRes.WouldBlock|ReadRes.Err(_)=>{
+pool.ofds.insert(entry.ofd_id,updated)
+res
+}
+}
+}
+/// Write via fd, respecting O_RDONLY, O_NONBLOCK, and shared OFD offset.
+pub fn write(self,mut pool:OfdPool,fd:Int,data:Bytes)->WriteRes{
+let entry=match self.slots.get(fd){
+some(e)=>e
+none=>return WriteRes.Err(errno.EBADF)
+}
+let ofd=match pool.ofds.get(entry.ofd_id){
+some(o)=>o
+none=>return WriteRes.Err(errno.EBADF)
+}
+let acc=ofd.status_flags&errno.O_ACCMODE
+if acc==errno.O_RDONLY{
+return WriteRes.Err(errno.EBADF)
+}
+let nonblock=(ofd.status_flags&errno.O_NONBLOCK)!=0
+var updated=ofd
+let res=updated.obj.write(data,updated.offset,nonblock)
+match res{
+WriteRes.Written(n)=>{
+if updated.obj.is_seekable(){
+updated.offset+=n
+}
+pool.ofds.insert(entry.ofd_id,updated)
+WriteRes.Written(n)
+}
+WriteRes.WouldBlock|WriteRes.BrokenPipe|WriteRes.Err(_)=>{
+pool.ofds.insert(entry.ofd_id,updated)
+res
+}
+}
+}
+/// Seek on a seekable fd; updates the shared OFD offset.
+pub fn lseek(self,mut pool:OfdPool,fd:Int,offset:Int,whence:Int)->Res[Int,Int]{
+let entry=match self.slots.get(fd){
+some(e)=>e
+none=>return err(errno.EBADF)
+}
+let ofd=match pool.ofds.get(entry.ofd_id){
+some(o)=>o
+none=>return err(errno.EBADF)
+}
+if not ofd.obj.is_seekable(){
+return err(errno.ESPIPE)
+}
+let base=if whence==SEEK_SET{
+0
+}else if whence==SEEK_CUR{
+ofd.offset
+}else if whence==SEEK_END{
+ofd.obj.size()
+}else{
+return err(errno.EINVAL)
+}
+let next=base+offset
+if next<0{
+return err(errno.EINVAL)
+}
+var updated=ofd
+updated.offset=next
+pool.ofds.insert(entry.ofd_id,updated)
+ok(next)
+}
+/// Poll readiness bitmask via FileObj.poll().
+pub fn poll(self,pool:OfdPool,fd:Int)->Int{
+match self.slots.get(fd){
+some(entry)=>match pool.ofds.get(entry.ofd_id){
+some(ofd)=>ofd.obj.poll()
+none=>errno.POLLNVAL
+}
+none=>errno.POLLNVAL
+}
+}
+}

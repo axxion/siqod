@@ -1,0 +1,179 @@
+// WebAssembly linear memory backed by `Buf[U8]` with bounds-checked loads/stores,
+// bulk memory copy/fill, and page-limited growth.
+use pkg.types
+pub const PAGE_SIZE:Int=65536
+pub struct Memory{
+pub data:Buf[U8]
+pub pages:Int
+pub max_pages:Opt[Int]
+}
+pub fn mem_new(initial_pages:Int,max_pages:Opt[Int])->Memory{
+let p=if initial_pages<0{0}else{initial_pages}
+Memory{
+data:Buf.new(p.wrap_mul(PAGE_SIZE)),
+pages:p,
+max_pages:max_pages
+}
+}
+impl Memory{
+pub fn byte_len(self)->Int!nopanic{
+self.data.len()
+}
+pub fn check_range(self,addr:Int,offset:Int,width:Int)->Res[Int,types.Trap]!nopanic{
+if addr<0 or offset<0 or width<0{
+return err(types.Trap.OutOfBoundsMemoryAccess)
+}
+let ea=addr.wrap_add(offset)
+if ea<0 or ea.wrap_add(width)>self.data.len()or ea.wrap_add(width)<ea{
+return err(types.Trap.OutOfBoundsMemoryAccess)
+}
+ok(ea)
+}
+pub fn load_u8(self,addr:Int,offset:Int)->Res[Int,types.Trap]{
+let ea=self.check_range(addr,offset,1)?
+ok(self.data.at(ea,0).to[Int]())
+}
+pub fn load_u16_le(self,addr:Int,offset:Int)->Res[Int,types.Trap]{
+let ea=self.check_range(addr,offset,2)?
+let b0=self.data.at(ea,0).to[Int]()
+let b1=self.data.at(ea.wrap_add(1),0).to[Int]()
+ok(b0|(b1<<8))
+}
+pub fn load_u32_le(self,addr:Int,offset:Int)->Res[Int,types.Trap]{
+let ea=self.check_range(addr,offset,4)?
+let b0=self.data.at(ea,0).to[Int]()
+let b1=self.data.at(ea.wrap_add(1),0).to[Int]()
+let b2=self.data.at(ea.wrap_add(2),0).to[Int]()
+let b3=self.data.at(ea.wrap_add(3),0).to[Int]()
+ok(b0|(b1<<8)|(b2<<16)|(b3<<24))
+}
+pub fn load_u64_le(self,addr:Int,offset:Int)->Res[Int,types.Trap]{
+let ea=self.check_range(addr,offset,8)?
+let lo=self.load_u32_le(ea,0)?
+let hi=self.load_u32_le(ea,4)?
+ok(lo|(hi<<32))
+}
+pub fn store_u8(mut self,addr:Int,offset:Int,v:Int)->Res[(),types.Trap]{
+let ea=self.check_range(addr,offset,1)?
+self.data.put(ea,(v&255).to[U8]())
+ok(())
+}
+pub fn store_u16_le(mut self,addr:Int,offset:Int,v:Int)->Res[(),types.Trap]{
+let ea=self.check_range(addr,offset,2)?
+self.data.put(ea,(v&255).to[U8]())
+self.data.put(ea.wrap_add(1),((v>>8)&255).to[U8]())
+ok(())
+}
+pub fn store_u32_le(mut self,addr:Int,offset:Int,v:Int)->Res[(),types.Trap]{
+let ea=self.check_range(addr,offset,4)?
+self.data.put(ea,(v&255).to[U8]())
+self.data.put(ea.wrap_add(1),((v>>8)&255).to[U8]())
+self.data.put(ea.wrap_add(2),((v>>16)&255).to[U8]())
+self.data.put(ea.wrap_add(3),((v>>24)&255).to[U8]())
+ok(())
+}
+pub fn store_u64_le(mut self,addr:Int,offset:Int,v:Int)->Res[(),types.Trap]{
+let ea=self.check_range(addr,offset,8)?
+self.store_u32_le(ea,0,v)?
+self.store_u32_le(ea,4,v>>32)?
+ok(())
+}
+pub fn grow(mut self,delta:Int,hard_max_pages:Int)->Int{
+let d=delta&4294967295
+let new_pages=self.pages.wrap_add(d)
+if new_pages<self.pages or new_pages>65536 or new_pages>hard_max_pages{
+return 4294967295
+}
+match self.max_pages{
+some(mx)=>{
+if new_pages>mx{
+return 4294967295
+}
+}
+none=>{}
+}
+let old_pages=self.pages
+if d==0{
+return old_pages
+}
+var next:Buf[U8]=Buf.new(new_pages.wrap_mul(PAGE_SIZE))
+if self.data.len()>0{
+next.copy_from(0,self.data,0,self.data.len())
+}
+self.data=next
+self.pages=new_pages
+old_pages
+}
+pub fn copy_within(mut self,dst:Int,src:Int,len:Int)->Res[(),types.Trap]!nopanic{
+let d=dst&4294967295
+let s=src&4294967295
+let n=len&4294967295
+let _=self.check_range(d,0,n)?
+let _=self.check_range(s,0,n)?
+if n==0 or d==s{
+return ok(())
+}
+if d<s{
+var i=0
+while i<n{
+let b=self.data.at(s.wrap_add(i),0)
+self.data.put(d.wrap_add(i),b)
+i=i.wrap_add(1)
+}
+}else{
+var i=n
+while i>0{
+i=i.wrap_sub(1)
+let b=self.data.at(s.wrap_add(i),0)
+self.data.put(d.wrap_add(i),b)
+}
+}
+ok(())
+}
+pub fn fill_range(mut self,dst:Int,val:Int,len:Int)->Res[(),types.Trap]{
+let d=dst&4294967295
+let n=len&4294967295
+let _=self.check_range(d,0,n)?
+let b=(val&255).to[U8]()
+var i=0
+while i<n{
+self.data.put(d.wrap_add(i),b)
+i=i.wrap_add(1)
+}
+ok(())
+}
+pub fn write_slice(mut self,dst:Int,src:Bytes,src_off:Int,len:Int)->Res[(),types.Trap]{
+let d=dst&4294967295
+let s=src_off&4294967295
+let n=len&4294967295
+let _=self.check_range(d,0,n)?
+if s<0 or s.wrap_add(n)>src.len()or s.wrap_add(n)<s{
+return err(types.Trap.OutOfBoundsMemoryAccess)
+}
+var i=0
+while i<n{
+let b=match src.get(s.wrap_add(i)){
+some(v)=>v.to[U8]()
+none=>return err(types.Trap.OutOfBoundsMemoryAccess)
+}
+self.data.put(d.wrap_add(i),b)
+i=i.wrap_add(1)
+}
+ok(())
+}
+pub fn read_bytes(self,addr:Int,len:Int)->Res[Bytes,types.Trap]{
+let a=addr&4294967295
+let n=len&4294967295
+let _=self.check_range(a,0,n)?
+var out:Buf[U8]=Buf.new(n)
+var i=0
+while i<n{
+out.put(i,self.data.at(a.wrap_add(i),0))
+i=i.wrap_add(1)
+}
+ok(out.to_bytes())
+}
+pub fn write_bytes(mut self,addr:Int,data:Bytes)->Res[(),types.Trap]{
+self.write_slice(addr,data,0,data.len())
+}
+}

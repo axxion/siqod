@@ -1,0 +1,752 @@
+// POSIX/Linux signal delivery model and byte-exact x86-64 rt_sigframe /
+// rt_sigreturn codec verified against Linux x86-64 ABI headers.
+use std.bytebuf
+use pkg.errno
+// Standard signals (1..31) and real-time range (32..64).
+pub const SIGHUP:Int=1
+pub const SIGINT:Int=2
+pub const SIGQUIT:Int=3
+pub const SIGILL:Int=4
+pub const SIGTRAP:Int=5
+pub const SIGABRT:Int=6
+pub const SIGBUS:Int=7
+pub const SIGFPE:Int=8
+pub const SIGKILL:Int=9
+pub const SIGUSR1:Int=10
+pub const SIGSEGV:Int=11
+pub const SIGUSR2:Int=12
+pub const SIGPIPE:Int=13
+pub const SIGALRM:Int=14
+pub const SIGTERM:Int=15
+pub const SIGCHLD:Int=17
+pub const SIGCONT:Int=18
+pub const SIGSTOP:Int=19
+pub const SIGTSTP:Int=20
+pub const SIGTTIN:Int=21
+pub const SIGTTOU:Int=22
+pub const SIGRTMIN:Int=34
+pub const SIGRTMAX:Int=64
+pub const MAX_SIG:Int=64
+// Signal handler sentinels.
+pub const SIG_DFL:Int=0
+pub const SIG_IGN:Int=1
+// sigaction flags (Linux x86-64).
+pub const SA_NOCLDSTOP:Int=0x00000001
+pub const SA_NOCLDWAIT:Int=0x00000002
+pub const SA_SIGINFO:Int=0x00000004
+pub const SA_RESTORER:Int=0x04000000
+pub const SA_ONSTACK:Int=0x08000000
+pub const SA_RESTART:Int=0x10000000
+pub const SA_NODEFER:Int=0x40000000
+pub const SA_RESETHAND:Int=0x80000000
+// sigprocmask `how` values.
+pub const SIG_BLOCK:Int=0
+pub const SIG_UNBLOCK:Int=1
+pub const SIG_SETMASK:Int=2
+// sigaltstack flags and minimum size.
+pub const SS_ONSTACK:Int=1
+pub const SS_DISABLE:Int=2
+pub const MINSIGSTKSZ:Int=2048
+// x86-64 Linux rt_sigreturn syscall number and ABI constants.
+pub const SYS_RT_SIGRETURN:Int=15
+pub const X86_64_RED_ZONE:Int=128
+pub const RT_SIGFRAME_PRETCODE_OFF:Int=0
+pub const RT_SIGFRAME_UC_OFF:Int=8
+pub const RT_SIGFRAME_INFO_OFF:Int=312
+pub const RT_SIGFRAME_SIZE:Int=440
+pub const UCONTEXT_KERNEL_SIZE:Int=304
+pub const SIGINFO_SIZE:Int=128
+pub const FPSTATE_SIZE:Int=512
+pub const FPSTATE_ALIGN:Int=64
+// Offsets inside ucontext (verified against x86_64-linux-gnu headers).
+pub const UC_FLAGS_OFF:Int=0
+pub const UC_LINK_OFF:Int=8
+pub const UC_STACK_OFF:Int=16
+pub const UC_MCONTEXT_OFF:Int=40
+pub const UC_FPSTATE_PTR_OFF:Int=224
+pub const UC_SIGMASK_OFF:Int=296
+pub const RLIMIT_SIGPENDING:Int=1024
+/// Returns the 9-byte x86-64 __restore_rt trampoline: `mov $15, %rax; syscall`.
+pub fn restore_rt_trampoline()->Bytes{
+Bytes.of([0x48,0xC7,0xC0,0x0F,0x00,0x00,0x00,0x0F,0x05])
+}
+/// Bitmask bit for signal number 1..64.
+pub fn sig_bit(sig:Int)->Int{
+if sig<1 or sig>MAX_SIG{
+0
+}else{
+1<<(sig-1)
+}
+}
+/// Strip SIGKILL and SIGSTOP from a signal mask (POSIX: cannot be blocked).
+pub fn sanitize_mask(mask:Int)->Int{
+let unblockable=sig_bit(SIGKILL)|sig_bit(SIGSTOP)
+mask&(~unblockable)
+}
+pub fn is_valid_sig(sig:Int)->Bool{
+sig>=1 and sig<=MAX_SIG
+}
+pub fn is_rt_sig(sig:Int)->Bool{
+sig>=32 and sig<=MAX_SIG
+}
+pub fn is_uncatchable(sig:Int)->Bool{
+sig==SIGKILL or sig==SIGSTOP
+}
+pub fn is_stop_sig(sig:Int)->Bool{
+sig==SIGSTOP or sig==SIGTSTP or sig==SIGTTIN or sig==SIGTTOU
+}
+@derive(Eq,Show)
+pub enum DefaultAction{
+Terminate
+Core
+Ignore
+Stop
+Continue
+}
+/// POSIX/Linux default disposition for each signal number.
+pub fn default_action(sig:Int)->DefaultAction{
+if sig==SIGQUIT or sig==SIGILL or sig==SIGTRAP or sig==SIGABRT or sig==SIGBUS or sig==SIGFPE or sig==SIGSEGV{
+return DefaultAction.Core
+}
+if sig==SIGCHLD{
+return DefaultAction.Ignore
+}
+if sig==SIGCONT{
+return DefaultAction.Continue
+}
+if is_stop_sig(sig){
+return DefaultAction.Stop
+}
+DefaultAction.Terminate
+}
+@derive(Eq,Show)
+pub struct SigAction{
+pub handler:Int
+pub flags:Int
+pub restorer:Int
+pub mask:Int
+}
+impl SigAction{
+pub fn default()->SigAction{
+SigAction{handler:SIG_DFL,flags:0,restorer:0,mask:0}
+}
+}
+@derive(Eq,Show)
+pub struct SigAltStack{
+pub ss_sp:Int
+pub ss_flags:Int
+pub ss_size:Int
+}
+impl SigAltStack{
+pub fn disabled()->SigAltStack{
+SigAltStack{ss_sp:0,ss_flags:SS_DISABLE,ss_size:0}
+}
+pub fn is_enabled(self)->Bool{
+(self.ss_flags&SS_DISABLE)==0 and self.ss_size>=MINSIGSTKSZ
+}
+pub fn contains_sp(self,sp:Int)->Bool{
+self.is_enabled()and sp>=self.ss_sp and sp<self.ss_sp+self.ss_size
+}
+}
+@derive(Eq,Show)
+pub struct SigInfo{
+pub si_signo:Int
+pub si_errno:Int
+pub si_code:Int
+pub si_pid:Int
+pub si_uid:Int
+pub si_addr:Int
+pub si_value:Int
+}
+impl SigInfo{
+pub fn simple(sig:Int,pid:Int,uid:Int)->SigInfo{
+SigInfo{
+si_signo:sig,
+si_errno:0,
+si_code:0,
+si_pid:pid,
+si_uid:uid,
+si_addr:0,
+si_value:0
+}
+}
+pub fn fault(sig:Int,code:Int,addr:Int)->SigInfo{
+SigInfo{
+si_signo:sig,
+si_errno:0,
+si_code:code,
+si_pid:0,
+si_uid:0,
+si_addr:addr,
+si_value:0
+}
+}
+pub fn rt_value(sig:Int,pid:Int,uid:Int,val:Int)->SigInfo{
+SigInfo{
+si_signo:sig,
+si_errno:0,
+si_code:-1,
+si_pid:pid,
+si_uid:uid,
+si_addr:0,
+si_value:val
+}
+}
+}
+/// Process-wide signal disposition table (shared across CLONE_SIGHAND threads).
+pub struct SigHandTable{
+pub actions:Map[Int,SigAction]
+}
+impl SigHandTable{
+pub fn new()->SigHandTable{
+SigHandTable{actions:Map.new()}
+}
+pub fn get(self,sig:Int)->SigAction{
+self.actions.get(sig).unwrap_or(SigAction.default())
+}
+pub fn sigaction(mut self,sig:Int,new_act:Opt[SigAction])->Res[SigAction,Int]{
+if not is_valid_sig(sig){
+return err(errno.EINVAL)
+}
+let old=self.get(sig)
+match new_act{
+some(act)=>{
+if is_uncatchable(sig){
+return err(errno.EINVAL)
+}
+var clean=act
+clean.mask=sanitize_mask(act.mask)
+self.actions.insert(sig,clean)
+}
+none=>{}
+}
+ok(old)
+}
+pub fn clone_table(self)->SigHandTable{
+var copy=SigHandTable.new()
+for sig in self.actions.keys(){
+match self.actions.get(sig){
+some(act)=>copy.actions.insert(sig,act)
+none=>{}
+}
+}
+copy
+}
+/// Reset caught handlers to SIG_DFL on execve; SIG_IGN is preserved per POSIX.
+pub fn reset_on_exec(mut self){
+for sig in self.actions.keys(){
+match self.actions.get(sig){
+some(act)=>{
+if act.handler!=SIG_DFL and act.handler!=SIG_IGN{
+let _=self.actions.remove(sig)
+}
+}
+none=>{}
+}
+}
+}
+}
+/// Pending signal queue: coalesced bitmask for standard signals (1..31),
+/// ordered FIFO queue for real-time signals (32..64).
+pub struct PendingSignals{
+pub std_mask:Int
+pub std_info:Map[Int,SigInfo]
+pub rt_queue:List[SigInfo]
+}
+impl PendingSignals{
+pub fn new()->PendingSignals{
+PendingSignals{std_mask:0,std_info:Map.new(),rt_queue:[]}
+}
+pub fn pending_mask(self)->Int{
+var m=self.std_mask
+for info in self.rt_queue{
+m=m|sig_bit(info.si_signo)
+}
+m
+}
+pub fn is_empty(self)->Bool{
+self.std_mask==0 and self.rt_queue.is_empty()
+}
+/// Enqueue a signal. Standard signals coalesce; RT signals append in FIFO order up to RLIMIT_SIGPENDING.
+pub fn enqueue(mut self,info:SigInfo)->Res[Bool,Int]{
+let sig=info.si_signo
+if not is_valid_sig(sig){
+return err(errno.EINVAL)
+}
+// POSIX job-control cancellation rules: SIGCONT cancels pending stops, and vice versa.
+if sig==SIGCONT{
+self.remove_sig(SIGSTOP)
+self.remove_sig(SIGTSTP)
+self.remove_sig(SIGTTIN)
+self.remove_sig(SIGTTOU)
+}else if is_stop_sig(sig){
+self.remove_sig(SIGCONT)
+}
+if is_rt_sig(sig){
+if self.rt_queue.len()>=RLIMIT_SIGPENDING{
+return err(errno.EAGAIN)
+}
+self.rt_queue.push(info)
+return ok(true)
+}
+let bit=sig_bit(sig)
+if(self.std_mask&bit)!=0{
+return ok(false)
+}
+self.std_mask=self.std_mask|bit
+self.std_info.insert(sig,info)
+ok(true)
+}
+pub fn remove_sig(mut self,sig:Int){
+if is_rt_sig(sig){
+self.rt_queue=self.rt_queue.filter(|x|x.si_signo!=sig)
+}else{
+self.std_mask=self.std_mask&(~sig_bit(sig))
+let _=self.std_info.remove(sig)
+}
+}
+/// Dequeue the lowest-numbered unmasked pending signal (FIFO within the same RT signal).
+pub fn dequeue_unmasked(mut self,mask:Int)->Opt[SigInfo]{
+let effective=sanitize_mask(mask)
+let deliverable_std=self.std_mask&(~effective)
+if deliverable_std!=0{
+for sig in 1..32{
+let bit=sig_bit(sig)
+if(deliverable_std&bit)!=0{
+self.std_mask=self.std_mask&(~bit)
+let info=self.std_info.remove(sig).unwrap_or(SigInfo.simple(sig,0,0))
+return some(info)
+}
+}
+}
+// Real-time signals: lowest signal number first, FIFO within equal signal number.
+var best_idx=-1
+var best_sig=MAX_SIG+1
+for i in 0..self.rt_queue.len(){
+let s=self.rt_queue[i].si_signo
+if(effective&sig_bit(s))==0 and s<best_sig{
+best_sig=s
+best_idx=i
+}
+}
+if best_idx>=0{
+let chosen=self.rt_queue[best_idx]
+var next:List[SigInfo]=[]
+for i in 0..self.rt_queue.len(){
+if i!=best_idx{
+next.push(self.rt_queue[i])
+}
+}
+self.rt_queue=next
+return some(chosen)
+}
+none
+}
+}
+/// Update a thread's signal mask via SIG_BLOCK / SIG_UNBLOCK / SIG_SETMASK.
+pub fn apply_sigprocmask(cur_mask:Int,how:Int,set:Int)->Res[Int,Int]{
+if how==SIG_BLOCK{
+ok(sanitize_mask(cur_mask|set))
+}else if how==SIG_UNBLOCK{
+ok(sanitize_mask(cur_mask&(~set)))
+}else if how==SIG_SETMASK{
+ok(sanitize_mask(set))
+}else{
+err(errno.EINVAL)
+}
+}
+/// Validate and update sigaltstack. Returns previous stack or EINVAL/ENOMEM/EPERM.
+pub fn apply_sigaltstack(cur:SigAltStack,new_ss:Opt[SigAltStack],cur_sp:Int)->Res[(SigAltStack,SigAltStack),Int]{
+let on_stack=cur.contains_sp(cur_sp)
+var old_report=cur
+if on_stack{
+old_report.ss_flags=old_report.ss_flags|SS_ONSTACK
+}
+match new_ss{
+none=>ok((old_report,cur))
+some(ns)=>{
+if on_stack{
+return err(errno.EPERM)
+}
+if(ns.ss_flags&(~(SS_DISABLE|SS_ONSTACK)))!=0{
+return err(errno.EINVAL)
+}
+if(ns.ss_flags&SS_DISABLE)!=0{
+return ok((old_report,SigAltStack.disabled()))
+}
+if ns.ss_size<MINSIGSTKSZ{
+return err(errno.ENOMEM)
+}
+ok((old_report,SigAltStack{ss_sp:ns.ss_sp,ss_flags:0,ss_size:ns.ss_size}))
+}
+}
+}
+@derive(Eq,Show)
+pub enum DeliveryDisposition{
+Ignored
+Terminate(Int)
+CoreDump(Int)
+Stop(Int)
+Continue
+InvokeHandler{
+sig:Int
+handler:Int
+new_mask:Int
+restart_syscall:Bool
+use_siginfo:Bool
+use_altstack:Bool
+reset_handler:Bool
+}
+}
+/// Determine what happens when delivering `info` to a thread with `cur_mask` and `sighand`.
+pub fn resolve_delivery(mut sighand:SigHandTable,info:SigInfo,cur_mask:Int)->DeliveryDisposition{
+let sig=info.si_signo
+if sig==SIGKILL{
+return DeliveryDisposition.Terminate(sig)
+}
+if sig==SIGSTOP{
+return DeliveryDisposition.Stop(sig)
+}
+let act=sighand.get(sig)
+if act.handler==SIG_IGN{
+return DeliveryDisposition.Ignored
+}
+if act.handler==SIG_DFL{
+return match default_action(sig){
+DefaultAction.Terminate=>DeliveryDisposition.Terminate(sig)
+DefaultAction.Core=>DeliveryDisposition.CoreDump(sig)
+DefaultAction.Ignore=>DeliveryDisposition.Ignored
+DefaultAction.Stop=>DeliveryDisposition.Stop(sig)
+DefaultAction.Continue=>DeliveryDisposition.Continue
+}
+}
+// User handler: block act.mask, plus sig itself unless SA_NODEFER is set.
+var next_mask=cur_mask|act.mask
+if(act.flags&SA_NODEFER)==0{
+next_mask=next_mask|sig_bit(sig)
+}
+next_mask=sanitize_mask(next_mask)
+let reset=(act.flags&SA_RESETHAND)!=0
+if reset{
+let _=sighand.actions.remove(sig)
+}
+DeliveryDisposition.InvokeHandler{
+sig:sig,
+handler:act.handler,
+new_mask:next_mask,
+restart_syscall:(act.flags&SA_RESTART)!=0,
+use_siginfo:(act.flags&SA_SIGINFO)!=0,
+use_altstack:(act.flags&SA_ONSTACK)!=0,
+reset_handler:reset
+}
+}
+// ---- x86-64 rt_sigframe & rt_sigreturn byte-level ABI ----
+/// x86-64 general-purpose + control registers matching `struct sigcontext` / `mcontext_t.gregs`.
+@derive(Eq,Show)
+pub struct CpuRegs{
+pub r8:Int
+pub r9:Int
+pub r10:Int
+pub r11:Int
+pub r12:Int
+pub r13:Int
+pub r14:Int
+pub r15:Int
+pub rdi:Int
+pub rsi:Int
+pub rbp:Int
+pub rbx:Int
+pub rdx:Int
+pub rax:Int
+pub rcx:Int
+pub rsp:Int
+pub rip:Int
+pub eflags:Int
+pub cs:Int
+pub gs:Int
+pub fs:Int
+pub ss:Int
+pub err:Int
+pub trapno:Int
+pub oldmask:Int
+pub cr2:Int
+}
+impl CpuRegs{
+pub fn zero()->CpuRegs{
+CpuRegs{
+r8:0,r9:0,r10:0,r11:0,r12:0,r13:0,r14:0,r15:0,
+rdi:0,rsi:0,rbp:0,rbx:0,rdx:0,rax:0,rcx:0,rsp:0,
+rip:0,eflags:0x202,cs:0x33,gs:0,fs:0,ss:0x2B,
+err:0,trapno:0,oldmask:0,cr2:0
+}
+}
+}
+/// x86-64 FXSAVE / `struct _fpstate` header fields + 512-byte image.
+@derive(Eq,Show)
+pub struct FpState{
+pub cwd:Int
+pub swd:Int
+pub twd:Int
+pub fop:Int
+pub rip:Int
+pub rdp:Int
+pub mxcsr:Int
+pub mxcsr_mask:Int
+}
+impl FpState{
+pub fn default()->FpState{
+FpState{
+cwd:0x037F,
+swd:0,
+twd:0,
+fop:0,
+rip:0,
+rdp:0,
+mxcsr:0x1F80,
+mxcsr_mask:0xFFFF
+}
+}
+}
+@derive(Eq,Show)
+pub struct RtSigFrameResult{
+pub frame_base:Int
+pub uc_addr:Int
+pub info_addr:Int
+pub fpstate_addr:Int
+pub stack_bytes:Bytes
+pub handler_regs:CpuRegs
+}
+@derive(Eq,Show)
+pub struct RtSigReturnResult{
+pub regs:CpuRegs
+pub fp:FpState
+pub sigmask:Int
+pub altstack:SigAltStack
+}
+fn align_down(addr:Int,align:Int)->Int{
+addr-(addr%align)
+}
+fn put_zeros(mut bb:bytebuf.Builder,count:Int){
+for _i in 0..count{
+bb.push(0)
+}
+}
+/// Pure function that constructs the byte-exact x86-64 Linux `rt_sigframe` + 64-byte-aligned
+/// `_fpstate` region on the user stack and returns the handler entry registers.
+/// Layout from `frame_base` upward (increasing addresses):
+///   [0..8)     pretcode (`__restore_rt` pointer)
+///   [8..312)   ucontext (uc_flags, uc_link, uc_stack, uc_mcontext, uc_sigmask)
+///   [312..440) siginfo_t (128 bytes)
+///   [440..fp_rel) alignment padding
+///   [fp_rel..fp_rel+512) 64-byte aligned `_fpstate`
+pub fn build_rt_sigframe(
+regs:CpuRegs,
+fp:FpState,
+info:SigInfo,
+old_mask:Int,
+altstack:SigAltStack,
+action:SigAction,
+default_restorer:Int
+)->Res[RtSigFrameResult,Int]{
+let on_alt=altstack.contains_sp(regs.rsp)
+let use_alt=(action.flags&SA_ONSTACK)!=0 and altstack.is_enabled()and not on_alt
+let sp_top=if use_alt{
+altstack.ss_sp+altstack.ss_size
+}else{
+// Skip the 128-byte x86-64 SysV ABI red zone below the interrupted RSP.
+regs.rsp-X86_64_RED_ZONE
+}
+if sp_top<FPSTATE_SIZE+RT_SIGFRAME_SIZE+64{
+return err(errno.EFAULT)
+}
+let fpstate_addr=align_down(sp_top-FPSTATE_SIZE,FPSTATE_ALIGN)
+// Guarantee `frame_base % 16 == 8` so handler entry matches x86-64 `call` alignment
+// and `&uc = frame_base + 8` is 16-byte aligned.
+let frame_base=align_down(fpstate_addr-RT_SIGFRAME_SIZE,16)-8
+if use_alt and frame_base<altstack.ss_sp{
+return err(errno.EFAULT)
+}
+let uc_addr=frame_base+RT_SIGFRAME_UC_OFF
+let info_addr=frame_base+RT_SIGFRAME_INFO_OFF
+let restorer=if(action.flags&SA_RESTORER)!=0 and action.restorer!=0{
+action.restorer
+}else{
+default_restorer
+}
+var bb=bytebuf.new()
+// 1. pretcode at offset 0 (8 bytes)
+bb.put_i64_le(restorer)
+// 2. ucontext at offset 8 (304 bytes)
+// uc_flags (+0), uc_link (+8)
+bb.put_i64_le(0)
+bb.put_i64_le(0)
+// uc_stack (+16, 24 bytes: ss_sp, ss_flags i32, pad i32, ss_size)
+let ss_flags_out=if on_alt{
+altstack.ss_flags|SS_ONSTACK
+}else{
+altstack.ss_flags
+}
+bb.put_i64_le(altstack.ss_sp)
+bb.put_u32_le(ss_flags_out)
+bb.put_u32_le(0)
+bb.put_i64_le(altstack.ss_size)
+// uc_mcontext / struct sigcontext (+40, 256 bytes)
+bb.put_i64_le(regs.r8)
+bb.put_i64_le(regs.r9)
+bb.put_i64_le(regs.r10)
+bb.put_i64_le(regs.r11)
+bb.put_i64_le(regs.r12)
+bb.put_i64_le(regs.r13)
+bb.put_i64_le(regs.r14)
+bb.put_i64_le(regs.r15)
+bb.put_i64_le(regs.rdi)
+bb.put_i64_le(regs.rsi)
+bb.put_i64_le(regs.rbp)
+bb.put_i64_le(regs.rbx)
+bb.put_i64_le(regs.rdx)
+bb.put_i64_le(regs.rax)
+bb.put_i64_le(regs.rcx)
+bb.put_i64_le(regs.rsp)
+bb.put_i64_le(regs.rip)
+bb.put_i64_le(regs.eflags)
+// cs, gs, fs, ss (4 x u16 = 8 bytes = csgsfs)
+bb.put_u16_le(regs.cs)
+bb.put_u16_le(regs.gs)
+bb.put_u16_le(regs.fs)
+bb.put_u16_le(regs.ss)
+bb.put_i64_le(regs.err)
+bb.put_i64_le(regs.trapno)
+bb.put_i64_le(sanitize_mask(old_mask))
+bb.put_i64_le(regs.cr2)
+// fpstate pointer at ucontext + 224 (sigcontext + 184)
+bb.put_i64_le(fpstate_addr)
+// reserved1[8] (64 bytes)
+put_zeros(mut bb,64)
+// uc_sigmask at ucontext + 296 (8 bytes in kernel rt_sigframe)
+bb.put_i64_le(sanitize_mask(old_mask))
+// 3. siginfo_t at offset 312 (128 bytes)
+bb.put_u32_le(info.si_signo)
+bb.put_u32_le(info.si_errno)
+bb.put_u32_le(info.si_code)
+bb.put_u32_le(0)
+if info.si_addr!=0{
+bb.put_i64_le(info.si_addr)
+}else{
+bb.put_u32_le(info.si_pid)
+bb.put_u32_le(info.si_uid)
+}
+bb.put_i64_le(info.si_value)
+put_zeros(mut bb,SIGINFO_SIZE-32)
+// 4. Padding between end of rt_sigframe (440) and 64-byte aligned fpstate
+let pad=fpstate_addr-(frame_base+RT_SIGFRAME_SIZE)
+put_zeros(mut bb,pad)
+// 5. _fpstate (512 bytes)
+bb.put_u16_le(fp.cwd)
+bb.put_u16_le(fp.swd)
+bb.put_u16_le(fp.twd)
+bb.put_u16_le(fp.fop)
+bb.put_i64_le(fp.rip)
+bb.put_i64_le(fp.rdp)
+bb.put_u32_le(fp.mxcsr)
+bb.put_u32_le(fp.mxcsr_mask)
+put_zeros(mut bb,FPSTATE_SIZE-32)
+var hregs=regs
+hregs.rip=action.handler
+hregs.rsp=frame_base
+hregs.rdi=info.si_signo
+hregs.rsi=info_addr
+hregs.rdx=uc_addr
+hregs.rax=0
+ok(RtSigFrameResult{
+frame_base:frame_base,
+uc_addr:uc_addr,
+info_addr:info_addr,
+fpstate_addr:fpstate_addr,
+stack_bytes:bb.finish(),
+handler_regs:hregs
+})
+}
+fn read_i64(b:Bytes,off:Int)->Res[Int,Int]{
+match b.i64_le(off){
+some(v)=>ok(v)
+none=>err(errno.EFAULT)
+}
+}
+fn read_u32(b:Bytes,off:Int)->Res[Int,Int]{
+match b.u32_le(off){
+some(v)=>ok(v)
+none=>err(errno.EFAULT)
+}
+}
+fn read_u16(b:Bytes,off:Int)->Res[Int,Int]{
+match b.u16_le(off){
+some(v)=>ok(v)
+none=>err(errno.EFAULT)
+}
+}
+/// Restore registers, FpState, signal mask, and altstack from the user stack on
+/// `rt_sigreturn` (syscall 15). Note: after the handler executes `ret`, RSP has
+/// popped `pretcode` and points directly at `ucontext` (`rsp_at_sigreturn == uc_addr`).
+pub fn parse_rt_sigreturn(stack_bytes:Bytes,base_addr:Int,rsp_at_sigreturn:Int)->Res[RtSigReturnResult,Int]{
+let uc_off=rsp_at_sigreturn-base_addr
+if uc_off<0 or uc_off+UCONTEXT_KERNEL_SIZE>stack_bytes.len(){
+return err(errno.EFAULT)
+}
+let ss_sp=read_i64(stack_bytes,uc_off+UC_STACK_OFF)?
+let ss_flags=read_u32(stack_bytes,uc_off+UC_STACK_OFF+8)?
+let ss_size=read_i64(stack_bytes,uc_off+UC_STACK_OFF+16)?
+let mc=uc_off+UC_MCONTEXT_OFF
+let r8=read_i64(stack_bytes,mc+0)?
+let r9=read_i64(stack_bytes,mc+8)?
+let r10=read_i64(stack_bytes,mc+16)?
+let r11=read_i64(stack_bytes,mc+24)?
+let r12=read_i64(stack_bytes,mc+32)?
+let r13=read_i64(stack_bytes,mc+40)?
+let r14=read_i64(stack_bytes,mc+48)?
+let r15=read_i64(stack_bytes,mc+56)?
+let rdi=read_i64(stack_bytes,mc+64)?
+let rsi=read_i64(stack_bytes,mc+72)?
+let rbp=read_i64(stack_bytes,mc+80)?
+let rbx=read_i64(stack_bytes,mc+88)?
+let rdx=read_i64(stack_bytes,mc+96)?
+let rax=read_i64(stack_bytes,mc+104)?
+let rcx=read_i64(stack_bytes,mc+112)?
+let rsp=read_i64(stack_bytes,mc+120)?
+let rip=read_i64(stack_bytes,mc+128)?
+let eflags=read_i64(stack_bytes,mc+136)?
+let cs=read_u16(stack_bytes,mc+144)?
+let gs=read_u16(stack_bytes,mc+146)?
+let fs=read_u16(stack_bytes,mc+148)?
+let ss=read_u16(stack_bytes,mc+150)?
+let err_code=read_i64(stack_bytes,mc+152)?
+let trapno=read_i64(stack_bytes,mc+160)?
+let oldmask=read_i64(stack_bytes,mc+168)?
+let cr2=read_i64(stack_bytes,mc+176)?
+let fp_ptr=read_i64(stack_bytes,mc+184)?
+let uc_sigmask=sanitize_mask(read_i64(stack_bytes,uc_off+UC_SIGMASK_OFF)?)
+var fp=FpState.default()
+if fp_ptr!=0{
+let fp_off=fp_ptr-base_addr
+if fp_off<0 or fp_off+FPSTATE_SIZE>stack_bytes.len(){
+return err(errno.EFAULT)
+}
+fp=FpState{
+cwd:read_u16(stack_bytes,fp_off+0)?,
+swd:read_u16(stack_bytes,fp_off+2)?,
+twd:read_u16(stack_bytes,fp_off+4)?,
+fop:read_u16(stack_bytes,fp_off+6)?,
+rip:read_i64(stack_bytes,fp_off+8)?,
+rdp:read_i64(stack_bytes,fp_off+16)?,
+mxcsr:read_u32(stack_bytes,fp_off+24)?,
+mxcsr_mask:read_u32(stack_bytes,fp_off+28)?
+}
+}
+let regs=CpuRegs{
+r8:r8,r9:r9,r10:r10,r11:r11,r12:r12,r13:r13,r14:r14,r15:r15,
+rdi:rdi,rsi:rsi,rbp:rbp,rbx:rbx,rdx:rdx,rax:rax,rcx:rcx,rsp:rsp,
+rip:rip,eflags:eflags,cs:cs,gs:gs,fs:fs,ss:ss,
+err:err_code,trapno:trapno,oldmask:sanitize_mask(oldmask),cr2:cr2
+}
+let alt=SigAltStack{ss_sp:ss_sp,ss_flags:ss_flags&(~SS_ONSTACK),ss_size:ss_size}
+ok(RtSigReturnResult{regs:regs,fp:fp,sigmask:uc_sigmask,altstack:alt})
+}

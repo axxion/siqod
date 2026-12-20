@@ -1,0 +1,990 @@
+// WebAssembly module and instruction validator (Core Spec Appendix A algorithm).
+// Checks module index spaces, constant expressions, polymorphic operand stack typing,
+// structured control flow, alignments, mutability, declared function references, and limits.
+use pkg.types
+@derive(Eq)
+enum StackVal{
+Known(types.ValType)
+Unknown
+}
+fn is_num_type(t:types.ValType)->Bool!noalloc!nopanic{
+match t{
+I32=>true
+I64=>true
+F32=>true
+F64=>true
+FuncRef=>false
+ExternRef=>false
+}
+}
+struct CtrlFrame{
+is_loop:Bool
+is_if:Bool
+start_types:List[types.ValType]
+end_types:List[types.ValType]
+height:Int
+unreachable:Bool
+}
+struct ValCtx{
+types:List[types.FuncType]
+func_type_idxs:List[Int]
+tables:List[types.TableType]
+memories:List[types.MemLimits]
+globals:List[types.GlobalType]
+num_imported_globals:Int
+elems:List[types.ElemSeg]
+num_datas:Int
+has_data_count:Bool
+declared_funcs:Set[Int]
+lim:types.Limits
+}
+struct FnValidator{
+vals:List[StackVal]
+ctrls:List[CtrlFrame]
+max_stack:Int
+}
+fn label_types(f:CtrlFrame)->List[types.ValType]{
+if f.is_loop{f.start_types}else{f.end_types}
+}
+fn push_val(mut v:FnValidator,t:StackVal,lim:types.Limits)->Res[(),types.WasmErr]{
+v.vals.push(t)
+if v.vals.len()>v.max_stack{
+v.max_stack=v.vals.len()
+}
+if v.vals.len()>lim.max_stack_depth{
+return err(types.WasmErr.LimitExceeded("operand stack depth exceeds limit"))
+}
+ok(())
+}
+fn push_vals(mut v:FnValidator,ts:List[types.ValType],lim:types.Limits)->Res[(),types.WasmErr]{
+for t in ts{
+push_val(mut v,StackVal.Known(t),lim)?
+}
+ok(())
+}
+fn pop_val(mut v:FnValidator)->Res[StackVal,types.WasmErr]{
+if v.ctrls.is_empty(){
+return err(types.WasmErr.Validate("control stack underflow"))
+}
+let top=v.ctrls.at(v.ctrls.len().wrap_sub(1),CtrlFrame{is_loop:false,is_if:false,start_types:[],end_types:[],height:0,unreachable:false})
+if v.vals.len()==top.height{
+if top.unreachable{
+return ok(StackVal.Unknown)
+}
+return err(types.WasmErr.Validate("operand stack underflow"))
+}
+match v.vals.pop(){
+some(t)=>ok(t)
+none=>err(types.WasmErr.Validate("operand stack underflow"))
+}
+}
+fn pop_expect(mut v:FnValidator,expect:StackVal)->Res[StackVal,types.WasmErr]{
+let actual=pop_val(mut v)?
+match actual{
+Unknown=>ok(expect)
+Known(a)=>{
+match expect{
+Unknown=>ok(StackVal.Known(a))
+Known(e)=>{
+if a!=e{
+return err(types.WasmErr.Validate("type mismatch on operand stack"))
+}
+ok(StackVal.Known(a))
+}
+}
+}
+}
+}
+fn pop_vals(mut v:FnValidator,ts:List[types.ValType])->Res[(),types.WasmErr]{
+var i=ts.len()
+while i>0{
+i=i.wrap_sub(1)
+let t=match ts.get(i){
+some(vt)=>vt
+none=>return err(types.WasmErr.Validate("internal type list index error"))
+}
+let _=pop_expect(mut v,StackVal.Known(t))?
+}
+ok(())
+}
+fn push_ctrl(mut v:FnValidator,is_loop:Bool,is_if:Bool,in_ts:List[types.ValType],out_ts:List[types.ValType],lim:types.Limits)->Res[(),types.WasmErr]{
+if v.ctrls.len()>=lim.max_stack_depth{
+return err(types.WasmErr.LimitExceeded("control stack depth exceeds limit"))
+}
+let frame=CtrlFrame{
+is_loop:is_loop,
+is_if:is_if,
+start_types:in_ts,
+end_types:out_ts,
+height:v.vals.len(),
+unreachable:false
+}
+v.ctrls.push(frame)
+push_vals(mut v,in_ts,lim)
+}
+fn pop_ctrl(mut v:FnValidator)->Res[CtrlFrame,types.WasmErr]{
+if v.ctrls.is_empty(){
+return err(types.WasmErr.Validate("control stack underflow"))
+}
+let top=v.ctrls.at(v.ctrls.len().wrap_sub(1),CtrlFrame{is_loop:false,is_if:false,start_types:[],end_types:[],height:0,unreachable:false})
+pop_vals(mut v,top.end_types)?
+if v.vals.len()!=top.height{
+return err(types.WasmErr.Validate("extra values left on operand stack at block end"))
+}
+match v.ctrls.pop(){
+some(f)=>ok(f)
+none=>err(types.WasmErr.Validate("control stack underflow"))
+}
+}
+fn mark_unreachable(mut v:FnValidator)->Res[(),types.WasmErr]{
+if v.ctrls.is_empty(){
+return err(types.WasmErr.Validate("control stack underflow"))
+}
+let idx=v.ctrls.len().wrap_sub(1)
+let top=v.ctrls.at(idx,CtrlFrame{is_loop:false,is_if:false,start_types:[],end_types:[],height:0,unreachable:false})
+while v.vals.len()>top.height{
+let _=v.vals.pop()
+}
+v.ctrls.set(idx,CtrlFrame{
+is_loop:top.is_loop,
+is_if:top.is_if,
+start_types:top.start_types,
+end_types:top.end_types,
+height:top.height,
+unreachable:true
+})
+ok(())
+}
+fn block_type_sig(ctx:ValCtx,bt:types.BlockType)->Res[(List[types.ValType],List[types.ValType]),types.WasmErr]{
+match bt{
+Empty=>ok(([],[]))
+Val(vt)=>ok(([],[vt]))
+TypeIdx(idx)=>{
+match ctx.types.get(idx){
+some(ft)=>ok((ft.params,ft.results))
+none=>err(types.WasmErr.Validate("block type index out of bounds"))
+}
+}
+}
+}
+fn get_ctrl_at_depth(v:FnValidator,depth:Int)->Res[CtrlFrame,types.WasmErr]{
+if depth<0 or depth>=v.ctrls.len(){
+return err(types.WasmErr.Validate("branch label depth out of bounds"))
+}
+let idx=v.ctrls.len().wrap_sub(1).wrap_sub(depth)
+match v.ctrls.get(idx){
+some(f)=>ok(f)
+none=>err(types.WasmErr.Validate("branch label depth out of bounds"))
+}
+}
+fn check_mem_op(ctx:ValCtx,align:Int,max_align:Int)->Res[(),types.WasmErr]{
+if ctx.memories.is_empty(){
+return err(types.WasmErr.Validate("memory instruction requires a memory"))
+}
+if align<0 or align>max_align{
+return err(types.WasmErr.Validate("memory alignment exceeds natural width"))
+}
+ok(())
+}
+fn validate_const_expr(ctx:ValCtx,expr:List[types.Instr],expected:types.ValType)->Res[(),types.WasmErr]{
+// Constant expressions consist of a single constant instruction followed by End.
+if expr.len()!=2{
+return err(types.WasmErr.Validate("constant expression must contain exactly one instruction"))
+}
+let first=match expr.get(0){
+some(ins)=>ins
+none=>return err(types.WasmErr.Validate("empty constant expression"))
+}
+let second=match expr.get(1){
+some(ins)=>ins
+none=>return err(types.WasmErr.Validate("missing end in constant expression"))
+}
+match second{
+End=>{}
+_=>return err(types.WasmErr.Validate("constant expression must end with end"))
+}
+let actual=match first{
+I32Const(_)=>types.ValType.I32
+I64Const(_)=>types.ValType.I64
+F32Const(_)=>types.ValType.F32
+F64Const(_)=>types.ValType.F64
+RefNull(rt)=>rt
+RefFunc(fidx)=>{
+if fidx<0 or fidx>=ctx.func_type_idxs.len(){
+return err(types.WasmErr.Validate("ref.func index out of bounds in const expr"))
+}
+types.ValType.FuncRef
+}
+GlobalGet(gidx)=>{
+if gidx<0 or gidx>=ctx.num_imported_globals{
+return err(types.WasmErr.Validate("global.get in const expr must reference an imported global"))
+}
+match ctx.globals.get(gidx){
+some(gt)=>{
+if gt.mutable{
+return err(types.WasmErr.Validate("global.get in const expr must reference an immutable global"))
+}
+gt.val_type
+}
+none=>return err(types.WasmErr.Validate("global index out of bounds"))
+}
+}
+_=>return err(types.WasmErr.Validate("non-constant instruction in constant expression"))
+}
+if actual!=expected{
+return err(types.WasmErr.Validate("constant expression type mismatch"))
+}
+ok(())
+}
+fn collect_const_func_refs(expr:List[types.Instr],mut declared:Set[Int]){
+for ins in expr{
+match ins{
+RefFunc(fidx)=>declared.insert(fidx)
+_=>{}
+}
+}
+}
+fn validate_func_body(ctx:ValCtx,ft:types.FuncType,body:types.FuncBody)->Res[(),types.WasmErr]{
+var locals:List[types.ValType]=[]
+for p in ft.params{
+locals.push(p)
+}
+for l in body.locals{
+locals.push(l)
+}
+if locals.len()>ctx.lim.max_locals{
+return err(types.WasmErr.LimitExceeded("total locals exceed limit"))
+}
+var v=FnValidator{vals:[],ctrls:[],max_stack:0}
+push_ctrl(mut v,false,false,[],ft.results,ctx.lim)?
+for ins in body.code{
+match ins{
+Unreachable=>{
+mark_unreachable(mut v)?
+}
+Nop=>{}
+Block(bt,_)=>{
+let(in_ts,out_ts)=block_type_sig(ctx,bt)?
+pop_vals(mut v,in_ts)?
+push_ctrl(mut v,false,false,in_ts,out_ts,ctx.lim)?
+}
+Loop(bt,_)=>{
+let(in_ts,out_ts)=block_type_sig(ctx,bt)?
+pop_vals(mut v,in_ts)?
+push_ctrl(mut v,true,false,in_ts,out_ts,ctx.lim)?
+}
+If(bt,_,_)=>{
+let(in_ts,out_ts)=block_type_sig(ctx,bt)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+pop_vals(mut v,in_ts)?
+push_ctrl(mut v,false,true,in_ts,out_ts,ctx.lim)?
+}
+Else(_)=>{
+let frame=pop_ctrl(mut v)?
+if not frame.is_if{
+return err(types.WasmErr.Validate("else without matching if"))
+}
+push_ctrl(mut v,false,false,frame.start_types,frame.end_types,ctx.lim)?
+}
+End=>{
+let frame=pop_ctrl(mut v)?
+if frame.is_if{
+// An `if` without an `else` must have identical input and output types.
+if frame.start_types!=frame.end_types{
+return err(types.WasmErr.Validate("if without else must have matching param and result types"))
+}
+}
+if not v.ctrls.is_empty(){
+push_vals(mut v,frame.end_types,ctx.lim)?
+}
+}
+Br(depth)=>{
+let target=get_ctrl_at_depth(v,depth)?
+pop_vals(mut v,label_types(target))?
+mark_unreachable(mut v)?
+}
+BrIf(depth)=>{
+let target=get_ctrl_at_depth(v,depth)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let lt=label_types(target)
+pop_vals(mut v,lt)?
+push_vals(mut v,lt,ctx.lim)?
+}
+BrTable(targets,def)=>{
+let def_frame=get_ctrl_at_depth(v,def)?
+let def_ts=label_types(def_frame)
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+for t in targets{
+let tf=get_ctrl_at_depth(v,t)?
+let tts=label_types(tf)
+if tts.len()!=def_ts.len(){
+return err(types.WasmErr.Validate("br_table target arity mismatch"))
+}
+// Check target label types against current stack without consuming yet (peek-validate).
+var k=0
+while k<tts.len(){
+let a=tts.at(k,types.ValType.I32)
+let b=def_ts.at(k,types.ValType.I32)
+if a!=b{
+return err(types.WasmErr.Validate("br_table target type mismatch"))
+}
+k=k.wrap_add(1)
+}
+}
+pop_vals(mut v,def_ts)?
+mark_unreachable(mut v)?
+}
+Return=>{
+let root=match v.ctrls.get(0){
+some(f)=>f
+none=>return err(types.WasmErr.Validate("missing function control frame"))
+}
+pop_vals(mut v,root.end_types)?
+mark_unreachable(mut v)?
+}
+Call(fidx)=>{
+let tidx=match ctx.func_type_idxs.get(fidx){
+some(t)=>t
+none=>return err(types.WasmErr.Validate("call function index out of bounds"))
+}
+let callee=match ctx.types.get(tidx){
+some(sig)=>sig
+none=>return err(types.WasmErr.Validate("callee type index out of bounds"))
+}
+pop_vals(mut v,callee.params)?
+push_vals(mut v,callee.results,ctx.lim)?
+}
+CallIndirect(tidx,table_idx)=>{
+let tt=match ctx.tables.get(table_idx){
+some(t)=>t
+none=>return err(types.WasmErr.Validate("call_indirect table index out of bounds"))
+}
+if tt.elem_type!=types.ValType.FuncRef{
+return err(types.WasmErr.Validate("call_indirect table must have funcref element type"))
+}
+let callee=match ctx.types.get(tidx){
+some(sig)=>sig
+none=>return err(types.WasmErr.Validate("call_indirect type index out of bounds"))
+}
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+pop_vals(mut v,callee.params)?
+push_vals(mut v,callee.results,ctx.lim)?
+}
+RefNull(rt)=>{
+push_val(mut v,StackVal.Known(rt),ctx.lim)?
+}
+RefIsNull=>{
+let top=pop_val(mut v)?
+match top{
+Unknown=>{}
+Known(vt)=>{
+if vt!=types.ValType.FuncRef and vt!=types.ValType.ExternRef{
+return err(types.WasmErr.Validate("ref.is_null requires a reference type"))
+}
+}
+}
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+RefFunc(fidx)=>{
+if fidx<0 or fidx>=ctx.func_type_idxs.len(){
+return err(types.WasmErr.Validate("ref.func index out of bounds"))
+}
+if not ctx.declared_funcs.contains(fidx){
+return err(types.WasmErr.Validate("undeclared function reference"))
+}
+push_val(mut v,StackVal.Known(types.ValType.FuncRef),ctx.lim)?
+}
+Drop=>{
+let _=pop_val(mut v)?
+}
+Select=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let t1=pop_val(mut v)?
+let t2=pop_expect(mut v,t1)?
+match t2{
+Known(vt)=>{
+if not is_num_type(vt){
+return err(types.WasmErr.Validate("untyped select only supports numeric types"))
+}
+}
+Unknown=>{}
+}
+push_val(mut v,t2,ctx.lim)?
+}
+SelectTyped(ts)=>{
+if ts.len()!=1{
+return err(types.WasmErr.Validate("typed select must have arity 1"))
+}
+let vt=ts.at(0,types.ValType.I32)
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(vt))?
+let _=pop_expect(mut v,StackVal.Known(vt))?
+push_val(mut v,StackVal.Known(vt),ctx.lim)?
+}
+LocalGet(idx)=>{
+match locals.get(idx){
+some(vt)=>push_val(mut v,StackVal.Known(vt),ctx.lim)?
+none=>return err(types.WasmErr.Validate("local.get index out of bounds"))
+}
+}
+LocalSet(idx)=>{
+match locals.get(idx){
+some(vt)=>{
+let _=pop_expect(mut v,StackVal.Known(vt))?
+}
+none=>return err(types.WasmErr.Validate("local.set index out of bounds"))
+}
+}
+LocalTee(idx)=>{
+match locals.get(idx){
+some(vt)=>{
+let _=pop_expect(mut v,StackVal.Known(vt))?
+push_val(mut v,StackVal.Known(vt),ctx.lim)?
+}
+none=>return err(types.WasmErr.Validate("local.tee index out of bounds"))
+}
+}
+GlobalGet(idx)=>{
+match ctx.globals.get(idx){
+some(gt)=>push_val(mut v,StackVal.Known(gt.val_type),ctx.lim)?
+none=>return err(types.WasmErr.Validate("global.get index out of bounds"))
+}
+}
+GlobalSet(idx)=>{
+match ctx.globals.get(idx){
+some(gt)=>{
+if not gt.mutable{
+return err(types.WasmErr.Validate("global.set on immutable global"))
+}
+let _=pop_expect(mut v,StackVal.Known(gt.val_type))?
+}
+none=>return err(types.WasmErr.Validate("global.set index out of bounds"))
+}
+}
+TableGet(tidx)=>{
+let tt=match ctx.tables.get(tidx){
+some(t)=>t
+none=>return err(types.WasmErr.Validate("table.get index out of bounds"))
+}
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(tt.elem_type),ctx.lim)?
+}
+TableSet(tidx)=>{
+let tt=match ctx.tables.get(tidx){
+some(t)=>t
+none=>return err(types.WasmErr.Validate("table.set index out of bounds"))
+}
+let _=pop_expect(mut v,StackVal.Known(tt.elem_type))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+TableInit(eidx,tidx)=>{
+let tt=match ctx.tables.get(tidx){
+some(t)=>t
+none=>return err(types.WasmErr.Validate("table.init table index out of bounds"))
+}
+let es=match ctx.elems.get(eidx){
+some(e)=>e
+none=>return err(types.WasmErr.Validate("table.init elem index out of bounds"))
+}
+if tt.elem_type!=es.elem_type{
+return err(types.WasmErr.Validate("table.init element type mismatch"))
+}
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+ElemDrop(eidx)=>{
+if eidx<0 or eidx>=ctx.elems.len(){
+return err(types.WasmErr.Validate("elem.drop index out of bounds"))
+}
+}
+TableCopy(dst,src)=>{
+let td=match ctx.tables.get(dst){
+some(t)=>t
+none=>return err(types.WasmErr.Validate("table.copy dst table out of bounds"))
+}
+let ts=match ctx.tables.get(src){
+some(t)=>t
+none=>return err(types.WasmErr.Validate("table.copy src table out of bounds"))
+}
+if td.elem_type!=ts.elem_type{
+return err(types.WasmErr.Validate("table.copy table type mismatch"))
+}
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+TableGrow(tidx)=>{
+let tt=match ctx.tables.get(tidx){
+some(t)=>t
+none=>return err(types.WasmErr.Validate("table.grow index out of bounds"))
+}
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(tt.elem_type))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+TableSize(tidx)=>{
+if tidx<0 or tidx>=ctx.tables.len(){
+return err(types.WasmErr.Validate("table.size index out of bounds"))
+}
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+TableFill(tidx)=>{
+let tt=match ctx.tables.get(tidx){
+some(t)=>t
+none=>return err(types.WasmErr.Validate("table.fill index out of bounds"))
+}
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(tt.elem_type))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+I32Load(a,_)=>{
+check_mem_op(ctx,a,2)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+I64Load(a,_)=>{
+check_mem_op(ctx,a,3)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.I64),ctx.lim)?
+}
+F32Load(a,_)=>{
+check_mem_op(ctx,a,2)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.F32),ctx.lim)?
+}
+F64Load(a,_)=>{
+check_mem_op(ctx,a,3)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.F64),ctx.lim)?
+}
+I32Load8S(a,_)|I32Load8U(a,_)=>{
+check_mem_op(ctx,a,0)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+I32Load16S(a,_)|I32Load16U(a,_)=>{
+check_mem_op(ctx,a,1)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+I64Load8S(a,_)|I64Load8U(a,_)=>{
+check_mem_op(ctx,a,0)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.I64),ctx.lim)?
+}
+I64Load16S(a,_)|I64Load16U(a,_)=>{
+check_mem_op(ctx,a,1)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.I64),ctx.lim)?
+}
+I64Load32S(a,_)|I64Load32U(a,_)=>{
+check_mem_op(ctx,a,2)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.I64),ctx.lim)?
+}
+I32Store(a,_)=>{
+check_mem_op(ctx,a,2)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+I64Store(a,_)=>{
+check_mem_op(ctx,a,3)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+F32Store(a,_)=>{
+check_mem_op(ctx,a,2)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+F64Store(a,_)=>{
+check_mem_op(ctx,a,3)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F64))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+I32Store8(a,_)=>{
+check_mem_op(ctx,a,0)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+I32Store16(a,_)=>{
+check_mem_op(ctx,a,1)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+I64Store8(a,_)=>{
+check_mem_op(ctx,a,0)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+I64Store16(a,_)=>{
+check_mem_op(ctx,a,1)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+I64Store32(a,_)=>{
+check_mem_op(ctx,a,2)?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+MemorySize(_)=>{
+if ctx.memories.is_empty(){
+return err(types.WasmErr.Validate("memory.size requires a memory"))
+}
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+MemoryGrow(_)=>{
+if ctx.memories.is_empty(){
+return err(types.WasmErr.Validate("memory.grow requires a memory"))
+}
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+MemoryInit(didx,_)=>{
+if ctx.memories.is_empty(){
+return err(types.WasmErr.Validate("memory.init requires a memory"))
+}
+if not ctx.has_data_count{
+return err(types.WasmErr.Validate("memory.init requires data count section"))
+}
+if didx<0 or didx>=ctx.num_datas{
+return err(types.WasmErr.Validate("memory.init data index out of bounds"))
+}
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+DataDrop(didx)=>{
+if not ctx.has_data_count{
+return err(types.WasmErr.Validate("data.drop requires data count section"))
+}
+if didx<0 or didx>=ctx.num_datas{
+return err(types.WasmErr.Validate("data.drop index out of bounds"))
+}
+}
+MemoryCopy(_,_)|MemoryFill(_)=>{
+if ctx.memories.is_empty(){
+return err(types.WasmErr.Validate("bulk memory op requires a memory"))
+}
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+}
+I32Const(_)=>push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+I64Const(_)=>push_val(mut v,StackVal.Known(types.ValType.I64),ctx.lim)?
+F32Const(_)=>push_val(mut v,StackVal.Known(types.ValType.F32),ctx.lim)?
+F64Const(_)=>push_val(mut v,StackVal.Known(types.ValType.F64),ctx.lim)?
+I32Eqz|I32Clz|I32Ctz|I32Popcnt|I32Extend8S|I32Extend16S=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+I32Eq|I32Ne|I32LtS|I32LtU|I32GtS|I32GtU|I32LeS|I32LeU|I32GeS|I32GeU|I32Add|I32Sub|I32Mul|I32DivS|I32DivU|I32RemS|I32RemU|I32And|I32Or|I32Xor|I32Shl|I32ShrS|I32ShrU|I32Rotl|I32Rotr=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+I64Eqz|I32WrapI64=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+I64Eq|I64Ne|I64LtS|I64LtU|I64GtS|I64GtU|I64LeS|I64LeU|I64GeS|I64GeU=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+I64Clz|I64Ctz|I64Popcnt|I64Extend8S|I64Extend16S|I64Extend32S=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+push_val(mut v,StackVal.Known(types.ValType.I64),ctx.lim)?
+}
+I64Add|I64Sub|I64Mul|I64DivS|I64DivU|I64RemS|I64RemU|I64And|I64Or|I64Xor|I64Shl|I64ShrS|I64ShrU|I64Rotl|I64Rotr=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+push_val(mut v,StackVal.Known(types.ValType.I64),ctx.lim)?
+}
+F32Eq|F32Ne|F32Lt|F32Gt|F32Le|F32Ge=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F32))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+F64Eq|F64Ne|F64Lt|F64Gt|F64Le|F64Ge=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F64))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F64))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+F32Abs|F32Neg|F32Ceil|F32Floor|F32Trunc|F32Nearest|F32Sqrt=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F32))?
+push_val(mut v,StackVal.Known(types.ValType.F32),ctx.lim)?
+}
+F32Add|F32Sub|F32Mul|F32Div|F32Min|F32Max|F32Copysign=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F32))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F32))?
+push_val(mut v,StackVal.Known(types.ValType.F32),ctx.lim)?
+}
+F64Abs|F64Neg|F64Ceil|F64Floor|F64Trunc|F64Nearest|F64Sqrt=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F64))?
+push_val(mut v,StackVal.Known(types.ValType.F64),ctx.lim)?
+}
+F64Add|F64Sub|F64Mul|F64Div|F64Min|F64Max|F64Copysign=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F64))?
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F64))?
+push_val(mut v,StackVal.Known(types.ValType.F64),ctx.lim)?
+}
+I32TruncF32S|I32TruncF32U|I32ReinterpretF32|I32TruncSatF32S|I32TruncSatF32U=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F32))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+I32TruncF64S|I32TruncF64U|I32TruncSatF64S|I32TruncSatF64U=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F64))?
+push_val(mut v,StackVal.Known(types.ValType.I32),ctx.lim)?
+}
+I64ExtendI32S|I64ExtendI32U=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.I64),ctx.lim)?
+}
+I64TruncF32S|I64TruncF32U|I64TruncSatF32S|I64TruncSatF32U=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F32))?
+push_val(mut v,StackVal.Known(types.ValType.I64),ctx.lim)?
+}
+I64TruncF64S|I64TruncF64U|I64ReinterpretF64|I64TruncSatF64S|I64TruncSatF64U=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F64))?
+push_val(mut v,StackVal.Known(types.ValType.I64),ctx.lim)?
+}
+F32ConvertI32S|F32ConvertI32U|F32ReinterpretI32=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.F32),ctx.lim)?
+}
+F32ConvertI64S|F32ConvertI64U=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+push_val(mut v,StackVal.Known(types.ValType.F32),ctx.lim)?
+}
+F32DemoteF64=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F64))?
+push_val(mut v,StackVal.Known(types.ValType.F32),ctx.lim)?
+}
+F64ConvertI32S|F64ConvertI32U=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I32))?
+push_val(mut v,StackVal.Known(types.ValType.F64),ctx.lim)?
+}
+F64ConvertI64S|F64ConvertI64U|F64ReinterpretI64=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.I64))?
+push_val(mut v,StackVal.Known(types.ValType.F64),ctx.lim)?
+}
+F64PromoteF32=>{
+let _=pop_expect(mut v,StackVal.Known(types.ValType.F32))?
+push_val(mut v,StackVal.Known(types.ValType.F64),ctx.lim)?
+}
+}
+}
+if not v.ctrls.is_empty(){
+return err(types.WasmErr.Validate("unclosed control block in function body"))
+}
+ok(())
+}
+pub fn validate_module(m:types.Module,lim:types.Limits)->Res[(),types.WasmErr]{
+if m.func_types.len()!=m.codes.len(){
+return err(types.WasmErr.Validate("function and code section lengths differ"))
+}
+var func_type_idxs:List[Int]=[]
+var tables:List[types.TableType]=[]
+var memories:List[types.MemLimits]=[]
+var globals:List[types.GlobalType]=[]
+for im in m.imports{
+match im.kind{
+Func(tidx)=>{
+if tidx<0 or tidx>=m.types.len(){
+return err(types.WasmErr.Validate("imported function type index out of bounds"))
+}
+func_type_idxs.push(tidx)
+}
+Table(tt)=>{
+if tt.limits.min>lim.max_table_elems{
+return err(types.WasmErr.LimitExceeded("imported table min exceeds limit"))
+}
+tables.push(tt)
+}
+Mem(ml)=>{
+if ml.min>lim.max_memory_pages{
+return err(types.WasmErr.LimitExceeded("imported memory min exceeds limit"))
+}
+memories.push(ml)
+}
+Global(gt)=>{
+globals.push(gt)
+}
+}
+}
+let num_imported_globals=globals.len()
+for tidx in m.func_types{
+if tidx<0 or tidx>=m.types.len(){
+return err(types.WasmErr.Validate("defined function type index out of bounds"))
+}
+func_type_idxs.push(tidx)
+}
+if func_type_idxs.len()>lim.max_funcs{
+return err(types.WasmErr.LimitExceeded("total function count exceeds limit"))
+}
+for tt in m.tables{
+if tt.limits.min>lim.max_table_elems{
+return err(types.WasmErr.LimitExceeded("table min exceeds limit"))
+}
+tables.push(tt)
+}
+if tables.len()>lim.max_tables{
+return err(types.WasmErr.LimitExceeded("total table count exceeds limit"))
+}
+for ml in m.memories{
+if ml.min>lim.max_memory_pages{
+return err(types.WasmErr.LimitExceeded("memory min exceeds limit"))
+}
+memories.push(ml)
+}
+if memories.len()>1 or memories.len()>lim.max_memories{
+return err(types.WasmErr.Validate("multiple memories not supported"))
+}
+// Collect declared function references (exports, globals, element segments).
+var declared:Set[Int]=Set.new()
+for ex in m.exports{
+match ex.kind{
+Func=>declared.insert(ex.idx)
+Table|Mem|Global=>{}
+}
+}
+for g in m.globals{
+collect_const_func_refs(g.init,mut declared)
+}
+for es in m.elems{
+for init in es.init{
+collect_const_func_refs(init,mut declared)
+}
+}
+// Build validation context for globals first (globals can only see imported globals in init).
+var g_ctx=ValCtx{
+types:m.types,
+func_type_idxs:func_type_idxs,
+tables:tables,
+memories:memories,
+globals:globals,
+num_imported_globals:num_imported_globals,
+elems:m.elems,
+num_datas:m.datas.len(),
+has_data_count:m.data_count.is_some(),
+declared_funcs:declared,
+lim:lim
+}
+for g in m.globals{
+validate_const_expr(g_ctx,g.init,g.ty.val_type)?
+globals.push(g.ty)
+}
+if globals.len()>lim.max_globals{
+return err(types.WasmErr.LimitExceeded("total global count exceeds limit"))
+}
+let ctx=ValCtx{
+types:m.types,
+func_type_idxs:func_type_idxs,
+tables:tables,
+memories:memories,
+globals:globals,
+num_imported_globals:num_imported_globals,
+elems:m.elems,
+num_datas:m.datas.len(),
+has_data_count:m.data_count.is_some(),
+declared_funcs:declared,
+lim:lim
+}
+// Validate exports (bounds + unique names).
+var export_names:Set[Str]=Set.new()
+for ex in m.exports{
+if export_names.contains(ex.name){
+return err(types.WasmErr.Validate("duplicate export name"))
+}
+export_names.insert(ex.name)
+match ex.kind{
+Func=>{
+if ex.idx<0 or ex.idx>=func_type_idxs.len(){
+return err(types.WasmErr.Validate("exported function index out of bounds"))
+}
+}
+Table=>{
+if ex.idx<0 or ex.idx>=tables.len(){
+return err(types.WasmErr.Validate("exported table index out of bounds"))
+}
+}
+Mem=>{
+if ex.idx<0 or ex.idx>=memories.len(){
+return err(types.WasmErr.Validate("exported memory index out of bounds"))
+}
+}
+Global=>{
+if ex.idx<0 or ex.idx>=globals.len(){
+return err(types.WasmErr.Validate("exported global index out of bounds"))
+}
+}
+}
+}
+// Validate start function.
+match m.start{
+some(sidx)=>{
+let tidx=match func_type_idxs.get(sidx){
+some(t)=>t
+none=>return err(types.WasmErr.Validate("start function index out of bounds"))
+}
+let ft=match m.types.get(tidx){
+some(sig)=>sig
+none=>return err(types.WasmErr.Validate("start function type out of bounds"))
+}
+if not ft.params.is_empty()or not ft.results.is_empty(){
+return err(types.WasmErr.Validate("start function must have type [] -> []"))
+}
+}
+none=>{}
+}
+// Validate element segments.
+for es in m.elems{
+match es.mode{
+Active{table_idx,offset}=>{
+let tt=match tables.get(table_idx){
+some(t)=>t
+none=>return err(types.WasmErr.Validate("active element segment table out of bounds"))
+}
+if tt.elem_type!=es.elem_type{
+return err(types.WasmErr.Validate("active element segment type mismatch"))
+}
+validate_const_expr(ctx,offset,types.ValType.I32)?
+}
+Passive=>{}
+Declarative=>{}
+}
+for init in es.init{
+validate_const_expr(ctx,init,es.elem_type)?
+}
+}
+// Validate data segments.
+for ds in m.datas{
+match ds.mode{
+Active{mem_idx,offset}=>{
+if mem_idx<0 or mem_idx>=memories.len(){
+return err(types.WasmErr.Validate("active data segment memory out of bounds"))
+}
+validate_const_expr(ctx,offset,types.ValType.I32)?
+}
+Passive=>{}
+}
+}
+// Validate every defined function body.
+var fi=0
+while fi<m.codes.len(){
+let tidx=m.func_types.at(fi,0)
+let ft=match m.types.get(tidx){
+some(sig)=>sig
+none=>return err(types.WasmErr.Validate("function type index out of bounds"))
+}
+let body=match m.codes.get(fi){
+some(b)=>b
+none=>return err(types.WasmErr.Validate("missing function body"))
+}
+validate_func_body(ctx,ft,body)?
+fi=fi.wrap_add(1)
+}
+ok(())
+}

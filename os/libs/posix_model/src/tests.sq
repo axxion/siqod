@@ -1,0 +1,683 @@
+// Unit tests and property tests for fdtable, pipe, futex, signal, thread, and epoll.
+use std.bytebuf
+use pkg.errno
+use pkg.fdtable
+use pkg.pipe
+use pkg.futex
+use pkg.signal
+use pkg.thread
+use pkg.epoll
+// ---- Helpers ----
+fn repeat_byte(val:Int,count:Int)->Bytes{
+var bb=bytebuf.new()
+for _i in 0..count{
+bb.push(val)
+}
+bb.finish()
+}
+fn u64_le_bytes(v:Int)->Bytes{
+var bb=bytebuf.new()
+bb.put_i64_le(v)
+bb.finish()
+}
+fn lcg_next(mut state:Int)->Int{
+// Deterministic 31-bit LCG for property test step generation.
+state=(state*1103515245+12345)&0x7FFFFFFF
+state
+}
+// ---- 1. fdtable tests ----
+@sim(once)
+test"fdtable: lowest available fd, RLIMIT_NOFILE, dup/dup2/dup3, fcntl, CLOEXEC"{
+var pool=fdtable.OfdPool.new()
+var fdt=fdtable.FdTable.new(4)
+let fd0=fdt.open(mut pool,fdtable.MemFile.new().to[dyn fdtable.FileObj](),errno.O_RDWR,false).unwrap()
+let fd1=fdt.open(mut pool,fdtable.MemFile.new().to[dyn fdtable.FileObj](),errno.O_RDWR,true).unwrap()
+let fd2=fdt.open(mut pool,fdtable.MemFile.new().to[dyn fdtable.FileObj](),errno.O_RDWR,false).unwrap()
+assert fd0==0 and fd1==1 and fd2==2
+// Close fd1 and verify lowest-available rule reuses 1.
+assert fdt.close(mut pool,fd1).unwrap()==true
+let fd1_again=fdt.open(mut pool,fdtable.MemFile.new().to[dyn fdtable.FileObj](),errno.O_RDWR,false).unwrap()
+assert fd1_again==1
+// Fill to RLIMIT_NOFILE (4) and verify EMFILE.
+let fd3=fdt.dup(mut pool,fd0).unwrap()
+assert fd3==3
+assert fdt.open(mut pool,fdtable.MemFile.new().to[dyn fdtable.FileObj](),errno.O_RDWR,false)==err(errno.EMFILE)
+// dup2 onto same fd is a no-op; dup2 onto an open fd closes it and clears CLOEXEC.
+assert fdt.fcntl(mut pool,fd0,errno.F_SETFD,errno.FD_CLOEXEC)==ok(0)
+assert fdt.fcntl(mut pool,fd0,errno.F_GETFD,0)==ok(errno.FD_CLOEXEC)
+assert fdt.dup2(mut pool,fd0,fd0)==ok(fd0)
+assert fdt.dup2(mut pool,fd0,fd2)==ok(fd2)
+assert fdt.fcntl(mut pool,fd2,errno.F_GETFD,0)==ok(0)
+// dup3 rejects oldfd == newfd and unknown flags; sets FD_CLOEXEC from O_CLOEXEC.
+assert fdt.dup3(mut pool,fd0,fd0,0)==err(errno.EINVAL)
+assert fdt.dup3(mut pool,fd0,fd1_again,errno.O_NONBLOCK)==err(errno.EINVAL)
+assert fdt.dup3(mut pool,fd0,fd1_again,errno.O_CLOEXEC)==ok(fd1_again)
+assert fdt.fcntl(mut pool,fd1_again,errno.F_GETFD,0)==ok(errno.FD_CLOEXEC)
+// F_SETFL updates O_NONBLOCK on the shared OFD (visible via dup'd fd3) without changing access mode.
+assert fdt.fcntl(mut pool,fd0,errno.F_SETFL,errno.O_NONBLOCK|errno.O_RDONLY)==ok(0)
+let fl3=fdt.fcntl(mut pool,fd3,errno.F_GETFL,0).unwrap()
+assert(fl3&errno.O_NONBLOCK)!=0
+assert(fl3&errno.O_ACCMODE)==errno.O_RDWR
+// exec_cloexec closes fd0 and fd1_again (both have FD_CLOEXEC), keeping fd2 and fd3.
+let closed=fdt.exec_cloexec(mut pool)
+assert closed.len()==2
+assert fdt.active_fd_count()==2
+assert pool.active_count()==1
+fdt.close_all(mut pool)
+assert fdt.active_fd_count()==0
+assert pool.active_count()==0
+}
+@sim(once)
+test"fdtable: shared OFD offset across dup and fork_clone, access modes, and StubSocket"{
+var pool=fdtable.OfdPool.new()
+var parent=fdtable.FdTable.with_default_limit()
+let fd=parent.open(mut pool,fdtable.MemFile.new().to[dyn fdtable.FileObj](),errno.O_RDWR,false).unwrap()
+let dup_fd=parent.dup(mut pool,fd).unwrap()
+assert parent.write(mut pool,fd,"hello ".to_bytes())==fdtable.WriteRes.Written(6)
+assert parent.write(mut pool,dup_fd,"world".to_bytes())==fdtable.WriteRes.Written(5)
+// fork_clone shares the exact same OFD and offset (currently 11).
+var child=parent.fork_clone(mut pool)
+assert child.lseek(mut pool,fd,0,fdtable.SEEK_SET)==ok(0)
+// Parent immediately sees offset 0 and reads "hello world".
+assert parent.read(mut pool,dup_fd,11)==fdtable.ReadRes.Data("hello world".to_bytes())
+assert child.read(mut pool,fd,4)==fdtable.ReadRes.Eof
+// Access mode enforcement.
+let ro=parent.open(mut pool,fdtable.MemFile.from_bytes("abc".to_bytes()).to[dyn fdtable.FileObj](),errno.O_RDONLY,false).unwrap()
+assert parent.write(mut pool,ro,"x".to_bytes())==fdtable.WriteRes.Err(errno.EBADF)
+assert parent.read(mut pool,ro,3)==fdtable.ReadRes.Data("abc".to_bytes())
+// StubSocket FileObj.
+var sock=fdtable.StubSocket.new(16)
+sock.inject_rx("ping".to_bytes())
+let sfd=parent.open(mut pool,sock.to[dyn fdtable.FileObj](),errno.O_RDWR|errno.O_NONBLOCK,false).unwrap()
+assert(parent.poll(pool,sfd)&errno.POLLIN)!=0
+assert parent.read(mut pool,sfd,4)==fdtable.ReadRes.Data("ping".to_bytes())
+assert parent.read(mut pool,sfd,4)==fdtable.ReadRes.WouldBlock
+parent.close_all(mut pool)
+// Child still holds the forked OFD until child closes it.
+assert pool.active_count()==1
+child.close_all(mut pool)
+assert pool.active_count()==0
+}
+// ---- 2. pipe tests ----
+@sim(once)
+test"pipe: 64 KiB cap, PIPE_BUF atomicity, partial large writes, EOF and EPIPE"{
+var p=pipe.Pipe.new()
+assert p.cap==65536
+assert pipe.PIPE_BUF==4096
+// Fill pipe to cap - 2000 (63536 bytes).
+let big=repeat_byte(0x41,63536)
+assert p.write(1,big,true)==pipe.PipeWriteOutcome.Written(63536,[])
+assert p.free_space()==2000
+// Atomic <= PIPE_BUF write (4096 bytes) must NOT partially write when only 2000 bytes are free.
+let atomic_chunk=repeat_byte(0x42,4096)
+assert p.write(1,atomic_chunk,true)==pipe.PipeWriteOutcome.WouldBlock
+assert p.free_space()==2000
+assert p.write(1,atomic_chunk,false)==pipe.PipeWriteOutcome.Blocked
+assert p.write_waiters==[1]
+// Non-atomic > PIPE_BUF write (5000 bytes) partially writes the available 2000 bytes.
+let large_chunk=repeat_byte(0x43,5000)
+assert p.write(2,large_chunk,true)==pipe.PipeWriteOutcome.Written(2000,[])
+assert p.free_space()==0
+// Reading 4096 bytes wakes blocked writer 1 and makes space for atomic write.
+match p.read(3,4096,false){
+pipe.PipeReadOutcome.Data(b,woken)=>{
+assert b.len()==4096
+assert woken==[1]
+}
+_=>assert false
+}
+assert p.write(1,atomic_chunk,false)==pipe.PipeWriteOutcome.Written(4096,[])
+// Drain everything, block reader 4, then close writer -> wakes reader 4 and yields EOF.
+let _=p.read(3,65536,true)
+assert p.buffered()==0
+assert p.read(4,16,false)==pipe.PipeReadOutcome.Blocked
+let woken_eof=p.close_write()
+assert woken_eof==[4]
+assert p.read(4,16,false)==pipe.PipeReadOutcome.Eof
+assert(p.poll_read()&errno.POLLHUP)!=0
+// New pipe: close reader -> wakes blocked writer and yields BrokenPipe (EPIPE/SIGPIPE).
+var p2=pipe.Pipe.with_capacity(8)
+assert p2.write(1,"12345678".to_bytes(),true)==pipe.PipeWriteOutcome.Written(8,[])
+assert p2.write(2,"x".to_bytes(),false)==pipe.PipeWriteOutcome.Blocked
+let woken_epipe=p2.close_read()
+assert woken_epipe==[2]
+assert p2.write(2,"x".to_bytes(),false)==pipe.PipeWriteOutcome.BrokenPipe
+assert p2.poll_write()==errno.POLLERR
+}
+// ---- 3. futex tests ----
+@sim(once)
+test"futex: FIFO wake, private vs shared keys, requeue/cmp_requeue, bitset, wake_op, timeouts"{
+var ftx=futex.FutexTable.new()
+let k1=futex.FutexKey.private_key(1,0x1000)
+let k1_other_mm=futex.FutexKey.private_key(2,0x1000)
+let k2=futex.FutexKey.private_key(1,0x2000)
+let ksh=futex.FutexKey.shared_key(99,0x40)
+ftx.store(k1,10)
+// Mismatched expected value fails immediately with EAGAIN (no lost wakeup).
+assert ftx.wait(1,k1,9,none,0)==futex.WaitOutcome.Err(errno.EAGAIN)
+// Park 5 threads in FIFO order.
+for t in 1..=5{
+assert ftx.wait(t,k1,10,none,0)==futex.WaitOutcome.Parked
+}
+// Private key in another address space does not collide.
+assert ftx.wake(k1_other_mm,10).count==0
+assert ftx.waiter_count(k1)==5
+// CMP_REQUEUE mismatch returns EAGAIN without moving waiters.
+assert ftx.cmp_requeue(k1,1,2,k2,999)==err(errno.EAGAIN)
+// CMP_REQUEUE match wakes tid 1, requeues tid 2 and 3 to k2, returns 1+2 = 3.
+let rq=ftx.cmp_requeue(k1,1,2,k2,10).unwrap()
+assert rq.ret==3
+assert rq.woken==[1]
+assert rq.requeued==2
+assert ftx.wake(k2,10).woken==[2,3]
+assert ftx.wake(k1,10).woken==[4,5]
+// Shared key wakes across processes.
+ftx.store(ksh,7)
+assert ftx.wait(10,ksh,7,some(100),10)==futex.WaitOutcome.Parked
+assert ftx.wait(11,ksh,7,some(50),10)==futex.WaitOutcome.Parked
+// Advance clock to 60: tid 11 (deadline 60) times out; tid 10 (deadline 110) stays parked.
+assert ftx.tick_timeouts(60)==[11]
+assert ftx.wake(ksh,10).woken==[10]
+// Bitset wait/wake.
+assert ftx.wait_bitset(20,k1,10,0,none,0)==futex.WaitOutcome.Err(errno.EINVAL)
+assert ftx.wait_bitset(20,k1,10,0x01,none,0)==futex.WaitOutcome.Parked
+assert ftx.wait_bitset(21,k1,10,0x02,none,0)==futex.WaitOutcome.Parked
+assert ftx.wait_bitset(22,k1,10,0x03,none,0)==futex.WaitOutcome.Parked
+assert ftx.wake_bitset(k1,10,0x02).unwrap().woken==[21,22]
+assert ftx.wake_bitset(k1,10,0x01).unwrap().woken==[20]
+// FUTEX_WAKE_OP: ADD 5 to *k2 (currently 0 -> 5), compare oldval == 0 -> true -> wakes both k1 and k2.
+ftx.store(k2,0)
+assert ftx.wait(30,k1,10,none,0)==futex.WaitOutcome.Parked
+assert ftx.wait(31,k2,0,none,0)==futex.WaitOutcome.Parked
+let op=futex.encode_wake_op(futex.FUTEX_OP_ADD,5,futex.FUTEX_OP_CMP_EQ,0)
+let wop=ftx.wake_op(k1,1,1,k2,op).unwrap()
+assert ftx.load(k2)==5
+assert wop.woken==[30,31]
+assert ftx.total_waiters()==0
+}
+// ---- 4. signal & x86-64 rt_sigframe tests ----
+@sim(once)
+test"signal: uncatchable SIGKILL/SIGSTOP, masks, RT FIFO queue, SA flags, sigaltstack"{
+var sh=signal.SigHandTable.new()
+assert sh.sigaction(signal.SIGKILL,some(signal.SigAction{handler:0x401000,flags:0,restorer:0,mask:0}))==err(errno.EINVAL)
+assert sh.sigaction(signal.SIGSTOP,some(signal.SigAction{handler:signal.SIG_IGN,flags:0,restorer:0,mask:0}))==err(errno.EINVAL)
+// SIGKILL and SIGSTOP are silently stripped from signal masks.
+let m1=signal.apply_sigprocmask(0,signal.SIG_BLOCK,signal.sig_bit(signal.SIGKILL)|signal.sig_bit(signal.SIGSTOP)|signal.sig_bit(signal.SIGUSR1)).unwrap()
+assert(m1&signal.sig_bit(signal.SIGKILL))==0
+assert(m1&signal.sig_bit(signal.SIGSTOP))==0
+assert(m1&signal.sig_bit(signal.SIGUSR1))!=0
+// Standard signals coalesce; RT signals queue in FIFO order, lowest signal number delivered first.
+var pend=signal.PendingSignals.new()
+assert pend.enqueue(signal.SigInfo.simple(signal.SIGUSR1,1,0))==ok(true)
+assert pend.enqueue(signal.SigInfo.simple(signal.SIGUSR1,1,0))==ok(false)
+assert pend.enqueue(signal.SigInfo.rt_value(signal.SIGRTMIN+2,1,0,200))==ok(true)
+assert pend.enqueue(signal.SigInfo.rt_value(signal.SIGRTMIN,1,0,101))==ok(true)
+assert pend.enqueue(signal.SigInfo.rt_value(signal.SIGRTMIN,1,0,102))==ok(true)
+// With SIGUSR1 blocked, RT signals dequeue in order: SIGRTMIN(101), SIGRTMIN(102), SIGRTMIN+2(200).
+let d1=pend.dequeue_unmasked(m1).unwrap()
+assert d1.si_signo==signal.SIGRTMIN and d1.si_value==101
+let d2=pend.dequeue_unmasked(m1).unwrap()
+assert d2.si_signo==signal.SIGRTMIN and d2.si_value==102
+let d3=pend.dequeue_unmasked(m1).unwrap()
+assert d3.si_signo==signal.SIGRTMIN+2 and d3.si_value==200
+assert pend.dequeue_unmasked(m1)==none
+// Unblock SIGUSR1 -> now dequeues.
+let d4=pend.dequeue_unmasked(0).unwrap()
+assert d4.si_signo==signal.SIGUSR1
+// SA_RESETHAND resets handler to SIG_DFL; SA_NODEFER does not block sig during handler.
+let _=sh.sigaction(signal.SIGUSR2,some(signal.SigAction{
+handler:0x402000,
+flags:signal.SA_RESETHAND|signal.SA_NODEFER|signal.SA_RESTART,
+restorer:0x409000,
+mask:signal.sig_bit(signal.SIGTERM)
+})).unwrap()
+match signal.resolve_delivery(mut sh,signal.SigInfo.simple(signal.SIGUSR2,1,0),0){
+signal.DeliveryDisposition.InvokeHandler{sig,handler,new_mask,restart_syscall,reset_handler,..}=>{
+assert sig==signal.SIGUSR2
+assert handler==0x402000
+assert(new_mask&signal.sig_bit(signal.SIGUSR2))==0
+assert(new_mask&signal.sig_bit(signal.SIGTERM))!=0
+assert restart_syscall
+assert reset_handler
+}
+_=>assert false
+}
+assert sh.get(signal.SIGUSR2).handler==signal.SIG_DFL
+// sigaltstack validation.
+let too_small=signal.SigAltStack{ss_sp:0x700000,ss_flags:0,ss_size:512}
+assert signal.apply_sigaltstack(signal.SigAltStack.disabled(),some(too_small),0x800000)==err(errno.ENOMEM)
+let valid_ss=signal.SigAltStack{ss_sp:0x700000,ss_flags:0,ss_size:8192}
+let(_,active_ss)=signal.apply_sigaltstack(signal.SigAltStack.disabled(),some(valid_ss),0x800000).unwrap()
+// Trying to change altstack while executing on it fails with EPERM.
+assert signal.apply_sigaltstack(active_ss,some(signal.SigAltStack.disabled()),0x701000)==err(errno.EPERM)
+}
+@sim(once)
+test"signal: x86-64 rt_sigframe byte layout, alignment, red zone, and rt_sigreturn roundtrip"{
+// Verify __restore_rt trampoline bytes (`mov $15, %rax; syscall`).
+let tramp=signal.restore_rt_trampoline()
+assert tramp.len()==9
+assert tramp.byte_at(0)==0x48 and tramp.byte_at(3)==signal.SYS_RT_SIGRETURN
+assert tramp.byte_at(7)==0x0F and tramp.byte_at(8)==0x05
+var regs=signal.CpuRegs.zero()
+regs.r8=0x1111
+regs.r9=0x2222
+regs.r15=0x9999
+regs.rdi=0xAAAA
+regs.rsi=0xBBBB
+regs.rbp=0x7FFF0100
+regs.rax=0xDEAD
+regs.rsp=0x7FFF0008
+regs.rip=0x401234
+regs.eflags=0x246
+regs.cr2=0xBAD0
+var fp=signal.FpState.default()
+fp.mxcsr=0x1F84
+fp.rip=0x401230
+let info=signal.SigInfo.fault(signal.SIGSEGV,1,0xBAD0)
+let old_mask=signal.sig_bit(signal.SIGUSR1)|signal.sig_bit(signal.SIGTERM)
+let alt=signal.SigAltStack{ss_sp:0x600000,ss_flags:0,ss_size:16384}
+let act=signal.SigAction{
+handler:0x405000,
+flags:signal.SA_SIGINFO|signal.SA_RESTORER,
+restorer:0x409999,
+mask:0
+}
+let built=signal.build_rt_sigframe(regs,fp,info,old_mask,alt,act,0x408888).unwrap()
+// Alignment and red-zone invariants.
+assert built.frame_base%16==8
+assert built.uc_addr==built.frame_base+8
+assert built.uc_addr%16==0
+assert built.info_addr==built.frame_base+312
+assert built.fpstate_addr%64==0
+assert built.fpstate_addr+signal.FPSTATE_SIZE<=regs.rsp-signal.X86_64_RED_ZONE
+// Handler entry register convention.
+assert built.handler_regs.rip==0x405000
+assert built.handler_regs.rsp==built.frame_base
+assert built.handler_regs.rdi==signal.SIGSEGV
+assert built.handler_regs.rsi==built.info_addr
+assert built.handler_regs.rdx==built.uc_addr
+// Spot-check raw byte offsets verified against x86_64-linux-gnu headers.
+assert built.stack_bytes.i64_le(0)==some(0x409999)
+assert built.stack_bytes.i64_le(8+40+0)==some(0x1111)
+assert built.stack_bytes.i64_le(8+40+120)==some(regs.rsp)
+assert built.stack_bytes.i64_le(8+40+128)==some(regs.rip)
+assert built.stack_bytes.i64_le(8+224)==some(built.fpstate_addr)
+assert built.stack_bytes.i64_le(8+296)==some(old_mask)
+assert built.stack_bytes.u32_le(312)==some(signal.SIGSEGV)
+assert built.stack_bytes.i64_le(312+16)==some(0xBAD0)
+// rt_sigreturn: after handler executes `ret`, RSP = frame_base + 8 = uc_addr.
+let restored=signal.parse_rt_sigreturn(built.stack_bytes,built.frame_base,built.uc_addr).unwrap()
+assert restored.regs.r8==regs.r8
+assert restored.regs.r15==regs.r15
+assert restored.regs.rsp==regs.rsp
+assert restored.regs.rip==regs.rip
+assert restored.regs.eflags==regs.eflags
+assert restored.regs.cr2==regs.cr2
+assert restored.fp==fp
+assert restored.sigmask==old_mask
+assert restored.altstack==alt
+// SA_ONSTACK delivers frame onto altstack.
+let alt_act=signal.SigAction{
+handler:0x405000,
+flags:signal.SA_ONSTACK|signal.SA_RESTORER,
+restorer:0x409999,
+mask:0
+}
+let alt_frame=signal.build_rt_sigframe(regs,fp,info,old_mask,alt,alt_act,0x408888).unwrap()
+assert alt_frame.frame_base>=alt.ss_sp
+assert alt_frame.fpstate_addr+signal.FPSTATE_SIZE<=alt.ss_sp+alt.ss_size
+assert alt_frame.frame_base%16==8
+}
+// ---- 5. thread tests ----
+@sim(once)
+test"thread: clone flags, TLS FS_BASE, set_tid_address futex wake, exit vs exit_group, wait4/waitid"{
+var tt=thread.ThreadTable.new()
+var ftx=futex.FutexTable.new()
+var pool=fdtable.OfdPool.new()
+let init_tid=tt.spawn_init()
+// Invalid clone flag combinations rejected with EINVAL.
+assert tt.clone(init_tid,thread.CLONE_THREAD,0,none,none,mut ftx,mut pool)==err(errno.EINVAL)
+assert tt.clone(init_tid,thread.CLONE_SIGHAND,0,none,none,mut ftx,mut pool)==err(errno.EINVAL)
+// Fork a child process (separate mm/fd_table/sighand).
+let child_pid=tt.clone(init_tid,0,0,none,none,mut ftx,mut pool).unwrap()
+assert child_pid!=init_tid
+// Spawn a pthread inside child_pid with TLS and CHILD_CLEARTID.
+let pthread_flags=thread.CLONE_VM|thread.CLONE_FS|thread.CLONE_FILES|thread.CLONE_SIGHAND|thread.CLONE_THREAD|thread.CLONE_SETTLS|thread.CLONE_PARENT_SETTID|thread.CLONE_CHILD_SETTID|thread.CLONE_CHILD_CLEARTID
+let worker_tid=tt.clone(child_pid,pthread_flags,0x7F000000,some(0x5000),some(0x5004),mut ftx,mut pool).unwrap()
+let worker=tt.threads.get(worker_tid).unwrap()
+let child_th=tt.threads.get(child_pid).unwrap()
+assert worker.tgid==child_pid
+assert worker.mm_id==child_th.mm_id
+assert worker.fs_base==0x7F000000
+assert ftx.load(futex.FutexKey.private_key(child_th.mm_id,0x5000))==worker_tid
+assert ftx.load(futex.FutexKey.private_key(child_th.mm_id,0x5004))==worker_tid
+// Parent thread waits on worker's clear_child_tid futex (pthread_join pattern).
+let join_key=futex.FutexKey.private_key(child_th.mm_id,0x5004)
+assert ftx.wait(child_pid,join_key,worker_tid,none,0)==futex.WaitOutcome.Parked
+// Single-thread exit wakes joiner and does NOT turn the process into a zombie.
+let ex1=tt.exit_thread(worker_tid,0,mut ftx,mut pool).unwrap()
+assert ex1.woken_tids==[child_pid]
+assert ex1.group_exited==false
+assert ftx.load(join_key)==0
+assert tt.zombie_count()==0
+// exit_group terminates child process, turning it into a zombie and sending SIGCHLD to init.
+let ex2=tt.exit_group(child_pid,thread.w_exitcode(42),mut ftx,mut pool).unwrap()
+assert ex2.group_exited==true
+assert tt.zombie_count()==1
+let chld_sig=tt.dequeue_signal(init_tid).unwrap()
+assert chld_sig.si_signo==signal.SIGCHLD
+// waitid with WNOWAIT peeks without reaping; wait4 reaps and frees the zombie.
+assert tt.waitid(init_tid,thread.P_PID,child_pid,thread.WEXITED|thread.WNOWAIT)==thread.WaitOutcome.Reaped(child_pid,thread.w_exitcode(42))
+assert tt.zombie_count()==1
+assert tt.wait4(init_tid,child_pid,0)==thread.WaitOutcome.Reaped(child_pid,thread.w_exitcode(42))
+assert tt.zombie_count()==0
+assert tt.wait4(init_tid,-1,thread.WNOHANG)==thread.WaitOutcome.Err(errno.ECHILD)
+}
+@sim(once)
+test"thread: orphan reparenting to init (PID 1) and tgkill/kill delivery"{
+var tt=thread.ThreadTable.new()
+var ftx=futex.FutexTable.new()
+var pool=fdtable.OfdPool.new()
+let init_tid=tt.spawn_init()
+let parent_pid=tt.clone(init_tid,0,0,none,none,mut ftx,mut pool).unwrap()
+let grand_pid=tt.clone(parent_pid,0,0,none,none,mut ftx,mut pool).unwrap()
+// tgkill rejects mismatched tgid/tid with ESRCH.
+assert tt.tgkill(init_tid,parent_pid,grand_pid,signal.SIGUSR1)==err(errno.ESRCH)
+assert tt.tgkill(init_tid,grand_pid,grand_pid,signal.SIGUSR1)==ok(true)
+assert tt.dequeue_signal(grand_pid).unwrap().si_signo==signal.SIGUSR1
+// Parent exits before grandchild -> grandchild is reparented to init (PID 1).
+let _=tt.exit_group(parent_pid,thread.w_exitcode(1),mut ftx,mut pool).unwrap()
+assert tt.groups.get(grand_pid).unwrap().ppid==init_tid
+assert tt.wait4(init_tid,parent_pid,0)==thread.WaitOutcome.Reaped(parent_pid,thread.w_exitcode(1))
+// Grandchild exits -> init can reap it, leaving zero zombies.
+let _=tt.exit_group(grand_pid,thread.w_exitcode(7),mut ftx,mut pool).unwrap()
+assert tt.wait4(init_tid,grand_pid,0)==thread.WaitOutcome.Reaped(grand_pid,thread.w_exitcode(7))
+assert tt.zombie_count()==0
+assert tt.live_thread_count()==1
+assert pool.active_count()==0
+}
+@sim(once)
+test"futex: wake_op OPARG_SHIFT, OR/ANDN/XOR/SET, and false comparison branch"{
+var ftx=futex.FutexTable.new()
+let k1=futex.FutexKey.private_key(1,0x3000)
+let k2=futex.FutexKey.private_key(1,0x3004)
+ftx.store(k1,1)
+ftx.store(k2,0x04)
+assert ftx.wait(1,k1,1,none,0)==futex.WaitOutcome.Parked
+assert ftx.wait(2,k2,0x04,none,0)==futex.WaitOutcome.Parked
+// OR with (1 << 3) = 0x08 -> newval = 0x0C; cmp oldval(4) > 10 is FALSE -> only k1 woken!
+let op1=futex.encode_wake_op(futex.FUTEX_OP_OR|futex.FUTEX_OP_OPARG_SHIFT,3,futex.FUTEX_OP_CMP_GT,10)
+let r1=ftx.wake_op(k1,1,1,k2,op1).unwrap()
+assert ftx.load(k2)==0x0C
+assert r1.woken==[1]
+assert ftx.waiter_count(k2)==1
+// ANDN 0x04 -> newval = 0x08; cmp oldval(12) >= 12 is TRUE -> k2 woken!
+let op2=futex.encode_wake_op(futex.FUTEX_OP_ANDN,0x04,futex.FUTEX_OP_CMP_GE,12)
+let r2=ftx.wake_op(k1,1,1,k2,op2).unwrap()
+assert ftx.load(k2)==0x08
+assert r2.woken==[2]
+// XOR 0x0F -> 0x07, then SET 99 -> 99.
+let op3=futex.encode_wake_op(futex.FUTEX_OP_XOR,0x0F,futex.FUTEX_OP_CMP_NE,0)
+let _=ftx.wake_op(k1,0,0,k2,op3).unwrap()
+assert ftx.load(k2)==0x07
+let op4=futex.encode_wake_op(futex.FUTEX_OP_SET,99,futex.FUTEX_OP_CMP_EQ,7)
+let _=ftx.wake_op(k1,0,0,k2,op4).unwrap()
+assert ftx.load(k2)==99
+assert ftx.total_waiters()==0
+}
+// ---- 6. epoll / eventfd / timerfd tests ----
+@sim(once)
+test"epoll: level-triggered, edge-triggered (EPOLLET), EPOLLONESHOT, eventfd, timerfd"{
+var pool=fdtable.OfdPool.new()
+var fdt=fdtable.FdTable.with_default_limit()
+// EventFd (semaphore mode) and TimerFd (periodic).
+let efd_obj=epoll.EventFd.new(2,epoll.EFD_SEMAPHORE|epoll.EFD_NONBLOCK).unwrap()
+let efd=fdt.open(mut pool,efd_obj.to[dyn fdtable.FileObj](),errno.O_RDWR|errno.O_NONBLOCK,false).unwrap()
+var tfd_obj=epoll.TimerFd.new(epoll.TFD_NONBLOCK).unwrap()
+assert tfd_obj.settime(100,50,0,0)==ok(true)
+tfd_obj.advance(210)
+// 100, 150, 200 -> 3 expirations.
+assert tfd_obj.expirations==3
+let tfd=fdt.open(mut pool,tfd_obj.to[dyn fdtable.FileObj](),errno.O_RDONLY|errno.O_NONBLOCK,false).unwrap()
+var ep=epoll.Epoll.create1(epoll.EPOLL_CLOEXEC).unwrap()
+// EPOLLEXCLUSIVE is explicitly unsupported and rejected with EINVAL.
+assert ep.ctl(epoll.EPOLL_CTL_ADD,efd,epoll.EPOLLIN|epoll.EPOLLEXCLUSIVE,1)==err(errno.EINVAL)
+assert ep.ctl(epoll.EPOLL_CTL_ADD,efd,epoll.EPOLLIN|epoll.EPOLLET,100)==ok(0)
+assert ep.ctl(epoll.EPOLL_CTL_ADD,efd,epoll.EPOLLIN,100)==err(errno.EEXIST)
+assert ep.ctl(epoll.EPOLL_CTL_ADD,tfd,epoll.EPOLLIN|epoll.EPOLLONESHOT,200)==ok(0)
+// First wait: both efd (ET initial rising edge) and tfd (ONESHOT) report EPOLLIN.
+match ep.wait(fdt,pool,8,0,0){
+epoll.EpollWaitOutcome.Events(evs)=>assert evs.len()==2
+epoll.EpollWaitOutcome.Blocked(_)|epoll.EpollWaitOutcome.Err(_)=>assert false
+}
+// Second wait without draining: efd is ET (no new edge) and tfd is ONESHOT (disarmed) -> 0 events.
+assert ep.wait(fdt,pool,8,0,0)==epoll.EpollWaitOutcome.Events([])
+assert ep.wait(fdt,pool,8,50,10)==epoll.EpollWaitOutcome.Blocked(some(60))
+// Re-arm tfd via EPOLL_CTL_MOD -> fires again because expirations are still unread.
+assert ep.ctl(epoll.EPOLL_CTL_MOD,tfd,epoll.EPOLLIN|epoll.EPOLLONESHOT,200)==ok(0)
+match ep.wait(fdt,pool,8,0,0){
+epoll.EpollWaitOutcome.Events(evs)=>{
+assert evs.len()==1 and evs[0].fd==tfd and evs[0].data==200
+}
+epoll.EpollWaitOutcome.Blocked(_)|epoll.EpollWaitOutcome.Err(_)=>assert false
+}
+// Read timerfd -> gets 3 expirations, resets to 0.
+match fdt.read(mut pool,tfd,8){
+fdtable.ReadRes.Data(b)=>assert b.i64_le(0)==some(3)
+fdtable.ReadRes.Eof|fdtable.ReadRes.WouldBlock|fdtable.ReadRes.Err(_)=>assert false
+}
+assert fdt.read(mut pool,tfd,8)==fdtable.ReadRes.WouldBlock
+// Drain semaphore eventfd (2 reads of 1 each), wait once so ET observes 0, then write 5 -> ET re-triggers!
+match fdt.read(mut pool,efd,8){
+fdtable.ReadRes.Data(b)=>assert b.i64_le(0)==some(1)
+fdtable.ReadRes.Eof|fdtable.ReadRes.WouldBlock|fdtable.ReadRes.Err(_)=>assert false
+}
+match fdt.read(mut pool,efd,8){
+fdtable.ReadRes.Data(b)=>assert b.i64_le(0)==some(1)
+fdtable.ReadRes.Eof|fdtable.ReadRes.WouldBlock|fdtable.ReadRes.Err(_)=>assert false
+}
+assert fdt.read(mut pool,efd,8)==fdtable.ReadRes.WouldBlock
+assert ep.wait(fdt,pool,8,0,0)==epoll.EpollWaitOutcome.Events([])
+assert fdt.write(mut pool,efd,u64_le_bytes(5))==fdtable.WriteRes.Written(8)
+match ep.wait(fdt,pool,8,0,0){
+epoll.EpollWaitOutcome.Events(evs)=>{
+assert evs.len()==1 and evs[0].fd==efd and evs[0].data==100
+}
+epoll.EpollWaitOutcome.Blocked(_)|epoll.EpollWaitOutcome.Err(_)=>assert false
+}
+// Level-triggered mode: stays ready across repeated wait() calls until drained.
+assert ep.ctl(epoll.EPOLL_CTL_MOD,efd,epoll.EPOLLIN,100)==ok(0)
+assert ep.refresh_ready_hint(fdt,pool)==true
+assert(ep.poll()&errno.POLLIN)!=0
+match ep.wait(fdt,pool,8,0,0){
+epoll.EpollWaitOutcome.Events(evs)=>assert evs.len()==1
+epoll.EpollWaitOutcome.Blocked(_)|epoll.EpollWaitOutcome.Err(_)=>assert false
+}
+match ep.wait(fdt,pool,8,0,0){
+epoll.EpollWaitOutcome.Events(evs)=>assert evs.len()==1
+epoll.EpollWaitOutcome.Blocked(_)|epoll.EpollWaitOutcome.Err(_)=>assert false
+}
+fdt.close_all(mut pool)
+assert pool.active_count()==0
+}
+// ---- 7. Property tests ----
+prop"fdtable: random open/dup/dup2/dup3/fcntl/exec/close sequences never leak fds or OFDs"(seed:Int){
+var r=seed&0x7FFFFFFF
+var pool=fdtable.OfdPool.new()
+var fdt=fdtable.FdTable.new(12)
+for _step in 0..60{
+r=lcg_next(mut r)
+let op=r%7
+if op==0{
+let clo=(r/7)%2==1
+let _=fdt.open(mut pool,fdtable.MemFile.new().to[dyn fdtable.FileObj](),errno.O_RDWR,clo)
+}else if op==1{
+let fd=(r/7)%12
+let _=fdt.dup(mut pool,fd)
+}else if op==2{
+let a=(r/7)%12
+let b=(r/91)%12
+let _=fdt.dup2(mut pool,a,b)
+}else if op==3{
+let a=(r/7)%12
+let b=(r/91)%12
+let fl=if(r/13)%2==1{errno.O_CLOEXEC}else{0}
+let _=fdt.dup3(mut pool,a,b,fl)
+}else if op==4{
+let fd=(r/7)%12
+let _=fdt.close(mut pool,fd)
+}else if op==5{
+let fd=(r/7)%12
+let _=fdt.fcntl(mut pool,fd,errno.F_SETFL,errno.O_NONBLOCK)
+}else{
+let _=fdt.exec_cloexec(mut pool)
+}
+assert fdt.active_fd_count()<=12
+assert pool.active_count()<=fdt.active_fd_count()
+}
+fdt.close_all(mut pool)
+assert fdt.active_fd_count()==0
+assert pool.active_count()==0
+}
+prop"futex: random wait/wake/requeue/timeout sequences preserve FIFO and never lose wakeups"(seed:Int){
+var r=seed&0x7FFFFFFF
+var ftx=futex.FutexTable.new()
+let k1=futex.FutexKey.private_key(1,0x100)
+let k2=futex.FutexKey.private_key(1,0x200)
+ftx.store(k1,1)
+ftx.store(k2,1)
+var now=0
+var next_tid=1
+var expected_k1:List[Int]=[]
+for _step in 0..50{
+r=lcg_next(mut r)
+let op=r%5
+if op==0 or op==1{
+let tid=next_tid
+next_tid+=1
+let res=ftx.wait(tid,k1,1,none,now)
+assert res==futex.WaitOutcome.Parked
+expected_k1.push(tid)
+}else if op==2{
+let n=(r/5)%3+1
+let wr=ftx.wake(k1,n)
+let want=min(n,expected_k1.len())
+assert wr.count==want
+for i in 0..want{
+assert wr.woken[i]==expected_k1[i]
+}
+var rem:List[Int]=[]
+for i in want..expected_k1.len(){
+rem.push(expected_k1[i])
+}
+expected_k1=rem
+}else if op==3{
+let rq=ftx.requeue(k1,1,2,k2).unwrap()
+let dropped=rq.woken.len()+rq.requeued
+var rem:List[Int]=[]
+for i in dropped..expected_k1.len(){
+rem.push(expected_k1[i])
+}
+expected_k1=rem
+}else{
+now+=10
+let _=ftx.tick_timeouts(now)
+}
+assert ftx.waiter_count(k1)==expected_k1.len()
+}
+let _=ftx.wake(k1,1000)
+let _=ftx.wake(k2,1000)
+assert ftx.total_waiters()==0
+}
+prop"signal: rt_sigframe/rt_sigreturn roundtrip preserves arbitrary registers and masks"(seed:Int){
+var r=seed&0x7FFFFFFF
+var regs=signal.CpuRegs.zero()
+regs.r8=r
+r=lcg_next(mut r)
+regs.rax=r
+r=lcg_next(mut r)
+regs.rbx=r
+r=lcg_next(mut r)
+regs.rip=0x400000+(r%0x10000)
+regs.rsp=0x7FFF0000-((r%256)*8)
+let mask=signal.sanitize_mask(r)
+let sig=(r%30)+1
+let info=signal.SigInfo.simple(sig,10,0)
+let act=signal.SigAction{handler:0x410000,flags:signal.SA_SIGINFO,restorer:0,mask:0}
+let fp=signal.FpState.default()
+let alt=signal.SigAltStack.disabled()
+let frame=signal.build_rt_sigframe(regs,fp,info,mask,alt,act,0x420000).unwrap()
+assert frame.frame_base%16==8
+assert frame.fpstate_addr%64==0
+let ret=signal.parse_rt_sigreturn(frame.stack_bytes,frame.frame_base,frame.uc_addr).unwrap()
+assert ret.regs.r8==regs.r8
+assert ret.regs.rax==regs.rax
+assert ret.regs.rbx==regs.rbx
+assert ret.regs.rip==regs.rip
+assert ret.regs.rsp==regs.rsp
+assert ret.sigmask==mask
+}
+prop"thread: random fork/clone/exit/exit_group/wait4 trees leave zero zombies and zero fd/OFD leaks"(seed:Int){
+var r=seed&0x7FFFFFFF
+var tt=thread.ThreadTable.new()
+var ftx=futex.FutexTable.new()
+var pool=fdtable.OfdPool.new()
+let init_tid=tt.spawn_init()
+var live_procs:List[Int]=[]
+for _step in 0..35{
+r=lcg_next(mut r)
+let op=r%4
+if op==0 or live_procs.is_empty(){
+let c=tt.clone(init_tid,0,0,none,none,mut ftx,mut pool).unwrap()
+// Open an fd inside the child's table to verify cleanup on exit.
+let cth=tt.threads.get(c).unwrap()
+match tt.fd_tables.get(cth.fd_table_id){
+some(sf)=>{
+var usf=sf
+let _=usf.table.open(mut pool,fdtable.MemFile.new().to[dyn fdtable.FileObj](),errno.O_RDWR,false)
+tt.fd_tables.insert(cth.fd_table_id,usf)
+}
+none=>{}
+}
+live_procs.push(c)
+}else if op==1{
+// Spawn a sibling thread in an existing child process.
+let idx=(r/4)%live_procs.len()
+let p=live_procs[idx]
+let flags=thread.CLONE_VM|thread.CLONE_FILES|thread.CLONE_SIGHAND|thread.CLONE_THREAD
+let _=tt.clone(p,flags,0,none,none,mut ftx,mut pool)
+}else if op==2{
+// exit_group one child process.
+let idx=(r/4)%live_procs.len()
+let p=live_procs[idx]
+let _=tt.exit_group(p,thread.w_exitcode(0),mut ftx,mut pool)
+var next_live:List[Int]=[]
+for i in 0..live_procs.len(){
+if i!=idx{
+next_live.push(live_procs[i])
+}
+}
+live_procs=next_live
+}else{
+// Reap any zombie with WNOHANG.
+let _=tt.wait4(init_tid,-1,thread.WNOHANG)
+}
+}
+// Exit all remaining child processes and reap every zombie.
+for p in live_procs{
+let _=tt.exit_group(p,thread.w_exitcode(0),mut ftx,mut pool)
+}
+var guard=0
+while guard<100{
+guard+=1
+match tt.wait4(init_tid,-1,thread.WNOHANG){
+thread.WaitOutcome.Reaped(_,_)=>{}
+thread.WaitOutcome.NoneReady|thread.WaitOutcome.Blocked|thread.WaitOutcome.Err(_)=>break
+}
+}
+assert tt.zombie_count()==0
+assert tt.live_thread_count()==1
+assert tt.active_fd_table_count()==1
+assert pool.active_count()==0
+assert ftx.total_waiters()==0
+}
