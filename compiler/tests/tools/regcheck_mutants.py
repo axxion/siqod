@@ -25,59 +25,65 @@ MARK = "internal error: register allocation"
 # checker is expected to see it), `emitter` (a bug of an emitted instruction: out of the checker's reach, expected to survive) or `equiv`.
 MUTANTS = [
     ("m01", "a register is freed one position early", "alloc",
-     [("codegen.sq", "for a in active{\nif a.0<iv.start{", "for a in active{\nif a.0<=iv.start{")]),
+     [("regalloc.sq", "for a in active{\nif a.0<iv.start{", "for a in active{\nif a.0<=iv.start{")]),
     ("m02", "a spill slot is given out again while its value is live", "alloc",
-     [("codegen.sq", "slots+=n\nl=Loc.LocStack(slots-n)", "slots+=n\nl=Loc.LocStack(if slots>n{slots-n-1}else{slots-n})")]),
+     [("regalloc.sq", "slots+=n\nl=Loc.LocStack(slots-n)", "slots+=n\nl=Loc.LocStack(if slots>n{slots-n-1}else{slots-n})")]),
     ("m03", "no value is live across a call (the crossing test never holds)", "alloc",
-     [("codegen.sq", "if start<c and c<stop{\ncrosses=true", "if start<c and c<start{\ncrosses=true")]),
+     [("regalloc.sq", "if start<c and c<stop{\ncrosses=true", "if start<c and c<start{\ncrosses=true")]),
     ("m04", "r9 is missing from the call-clobber set (a value across a call may take it)", "alloc",
-     [("codegen.sq", "not crosses_call or callee.contains(r)\n", "not crosses_call or callee.contains(r)or r==9\n")]),
+     [("regalloc.sq", "not crosses_call or callee.contains(r)\n", "not crosses_call or callee.contains(r)or r==9\n")]),
     ("m05", "the callee-saved r12 is used and not recorded for the prologue", "alloc",
-     [("codegen.sq", "if callee.contains(r)and not used_callee.contains(r){", "if callee.contains(r)and r!=12 and not used_callee.contains(r){")]),
+     [("regalloc.sq", "if callee.contains(r)and not used_callee.contains(r){", "if callee.contains(r)and r!=12 and not used_callee.contains(r){")]),
     ("m06", "rdx, which division and multiplication clobber, is handed out", "alloc",
-     [("codegen.sq", "var free_int:List[Int]=[]\nfor r in caller{", "var free_int:List[Int]=[2]\nfor r in caller{")]),
+     [("regalloc.sq", "var free_int:List[Int]=[]\nfor r in caller{", "var free_int:List[Int]=[2]\nfor r in caller{")]),
     ("m07", "liveness at the end of a block is dropped (a value live around a loop is freed in it)", "alloc",
-     [("codegen.sq", "if live_out[b][v]{\nif pos_end[b]>stop{", "if live_out[b][v]and false{\nif pos_end[b]>stop{")]),
+     [("regalloc.sq", "if live_out[b][v]{\nif pos_end[b]>stop{", "if live_out[b][v]and false{\nif pos_end[b]>stop{")]),
     ("m08", "back edges are left out of the liveness dataflow", "alloc",
-     [("codegen.sq", "let row=live_in[s]\nfor k in 0..nv{\nif row[k]{\nout.set(k,true)", "let row=live_in[s]\nfor k in 0..nv{\nif row[k]and s>b{\nout.set(k,true)")]),
+     [("regalloc.sq", "let row=live_in[s]\nfor k in 0..nv{\nif row[k]{\nout.set(k,true)", "let row=live_in[s]\nfor k in 0..nv{\nif row[k]and s>b{\nout.set(k,true)")]),
     ("m09", "the result of `a - b` may take the register of b", "alloc",
-     [("codegen.sq", "Sub=>1\nMul=>1", "Sub=>2\nMul=>1")]),
+     [("regalloc.sq", "Sub=>1\nMul=>1", "Sub=>2\nMul=>1")]),
     ("m10", "the prologue does not push the last callee-saved register", "alloc",
      [("codegen.sq", "for r in self.saved{\nself.a.push(r)\ncfa+=8", "for r in self.saved{\nif r!=self.saved[self.saved.len()-1]{\nself.a.push(r)\n}\ncfa+=8")]),
     ("m11", "the epilogue does not restore rbx", "alloc",
      [("codegen.sq", "for r in self.saved.reversed(){\nself.a.pop(r)\n}", "for r in self.saved.reversed(){\nif r!=3{\nself.a.pop(r)\n}\n}")]),
     ("m12", "the parallel move takes a swap for two independent moves", "alloc",
-     [("codegen.sq", "if m.1==pending[i].0{\nblocked=true", "if m.1==pending[i].0 and pending.len()>2{\nblocked=true")]),
+     [("codegen.sq", "if same_reg(m.1,pending[i].0){\nblocked=true", "if same_reg(m.1,pending[i].0)and pending.len()>2{\nblocked=true")]),
     ("m13", "the last block parameter of an edge gets no move", "alloc",
      [("codegen.sq", "if i<args.len(){\nmoves.push((self.loc[params[i]]", "if i+1<args.len(){\nmoves.push((self.loc[params[i]]")]),
     ("m14", "r9, which the function allocates, is not saved around out-of-line calls", "alloc",
      [("codegen.sq", "if caller.contains(r)and not keep_g.contains(r){", "if caller.contains(r)and r!=9 and not keep_g.contains(r){")]),
     ("m15", "the registers the function reserves are handed out", "alloc",
-     [("codegen.sq", "for r in caller{\nif not reserve.contains(r){", "for r in caller{\nif true{")]),
+     [("regalloc.sq", "for r in caller{\nif not reserve.contains(r){", "for r in caller{\nif true{")]),
     ("m16", "the operands an allocating instruction reads after its call die at the call", "alloc",
-     [("codegen.sq", "let after=if inst_call_inside(cx,f,i){1}else{0}", "let after=if inst_call_inside(cx,f,i){0}else{0}")]),
+     [("codegen.sq", "let a=if inst_call_inside(cx,f,i){1}else{0}", "let a=if inst_call_inside(cx,f,i){0}else{0}")]),
     ("m17", "a result takes the register of an operand that is still live", "alloc",
-     [("codegen.sq", "if k<0 and active[j].1==u and active[j].0==iv.start{\nk=j\n}\n}\nif k>=0{\nmatch active[k].2{\nLocReg(r)=>{", "if k<0 and active[j].1==u and active[j].0>=iv.start{\nk=j\n}\n}\nif k>=0{\nmatch active[k].2{\nLocReg(r)=>{")]),
+     [("regalloc.sq", "if k<0 and active[j].1==u and active[j].0==iv.start{\nk=j\n}\n}\nif k>=0{\nmatch active[k].2{\nLocReg(r)=>{", "if k<0 and active[j].1==u and active[j].0>=iv.start{\nk=j\n}\n}\nif k>=0{\nmatch active[k].2{\nLocReg(r)=>{")]),
     ("m18", "a vector that lives in the frame gets one slot, not two", "alloc",
-     [("codegen.sq", "let n=if iv.wide{2}else{1}", "let n=1")]),
+     [("regalloc.sq", "let n=if iv.wide{2}else{1}", "let n=1")]),
     ("m19", "a cycle of moves is broken through r10, which holds the cached element", "alloc",
      [("codegen.sq", "let tmp=if kind==Mv.MvI{Loc.LocReg(SCRATCH)}", "let tmp=if kind==Mv.MvI{Loc.LocReg(R10)}")]),
     ("m22", "a value the terminator reads is dead one position early", "alloc",
-     [("codegen.sq", "uses[u].push(pos_end[b])", "uses[u].push(pos_end[b]-2)")]),
+     [("regalloc.sq", "uses[u].push(pos_end[b])", "uses[u].push(pos_end[b]-2)")]),
     ("m23", "a spill may take a caller-saved register for a value that lives across a call (equivalent: an interval that outlives one that spans a call spans it too, so it is in a callee-saved register already)", "equiv",
-     [("codegen.sq", "LocReg(r)=>ok_=not iv.is_float and(not iv.crosses_call or callee.contains(r))", "LocReg(r)=>ok_=not iv.is_float")]),
+     [("regalloc.sq", "LocReg(r)=>ok_=not iv.is_float and(not iv.crosses_call or callee.contains(r))", "LocReg(r)=>ok_=not iv.is_float")]),
     ("m24", "a float that lives across a call may take an xmm register", "alloc",
-     [("codegen.sq", "if not iv.crosses_call{\nmatch free_f.pop(){", "if true{\nmatch free_f.pop(){")]),
+     [("regalloc.sq", "if not iv.crosses_call{\nif iv.wide and arm{", "if true{\nif iv.wide and arm{")]),
     ("m26", "the result of a float subtraction may take the register of its second operand (9.422)", "alloc",
-     [("codegen.sq", "op==sir.SBin.Div){\nreuse[v].push(Hint.HReuse(x))\n}", "op==sir.SBin.Div){\nreuse[v].push(Hint.HReuse(y))\n}")]),
+     [("regalloc.sq", "op==sir.SBin.Div){\nreuse[v].push(Hint.HReuse(x))\n}", "op==sir.SBin.Div){\nreuse[v].push(Hint.HReuse(y))\n}")]),
     ("m27", "a float that lives across a call may take the register of its operand or of a block parameter (9.422)", "alloc",
-     [("codegen.sq", "if iv.is_float and not iv.crosses_call{\n// 9.422", "if iv.is_float{\n// 9.422")]),
+     [("regalloc.sq", "if iv.is_float and not iv.crosses_call{\n// 9.422", "if iv.is_float{\n// 9.422")]),
     ("m28", "the result of a vector operation may take the register of its second operand (9.422)", "alloc",
-     [("codegen.sq", "is_some(){\nreuse[v].push(Hint.HReuse(args[0]))", "is_some(){\nreuse[v].push(Hint.HReuse(args[1]))")]),
+     [("regalloc.sq", "is_some(){\nreuse[v].push(Hint.HReuse(args[0]))", "is_some(){\nreuse[v].push(Hint.HReuse(args[1]))")]),
     ("m29", "a float block parameter takes the register of its argument although another value holds it (the hint ignores that the register is taken)", "alloc",
-     [("codegen.sq", "let k=free_index(free_f,x)\nif k>=0 and x<16{\nlet _gone=free_f.remove(k)\ngot=some(Loc.LocXmm(x))", "let k=free_index(free_f,x)\nif x<16{\nif k>=0{\nlet _gone=free_f.remove(k)\n}\ngot=some(Loc.LocXmm(x))")]),
+     [("regalloc.sq", "let k=free_index(free_f,x)\nif k>=0 and(x<16 or x>=24){\nlet _gone=free_f.remove(k)\ngot=some(Loc.LocXmm(x))", "let k=free_index(free_f,x)\nif x<16 or x>=24{\nif k>=0{\nlet _gone=free_f.remove(k)\n}\ngot=some(Loc.LocXmm(x))")]),
     ("m30", "xmm15 is the scratch register of floats and of the cycles of parallel moves and is also handed out (9.424)", "alloc",
      [("codegen.sq", "if self.a.arm or self.a.rv{\n15\n}else{\n13\n}", "if self.a.arm or self.a.rv{\n15\n}else{\n15\n}")]),
+    ("p01", "parked value is not saved before the call (SP.6)", "park", []),
+    ("p02", "parked value is not reloaded after the call (SP.6)", "park", []),
+    ("p03", "parked value is reloaded into the wrong register (SP.6)", "park", []),
+    ("p04", "park slot is shared with another live value (SP.6)", "park", []),
+    ("p05", "parked value is reloaded before the call result move (SP.6)", "park", []),
+    ("p06", "parked value is saved after argument parallel moves (SP.6)", "park", []),
     ("m25", "the entry block's last parameter is not moved from its argument register (emitted code)", "emitter",
      [("codegen.sq", "some(src)=>moves.push((self.loc[params[i]],src,self.mv(params[i])))", "some(src)=>{\nif i+1<params.len(){\nmoves.push((self.loc[params[i]],src,self.mv(params[i])))\n}\n}")]),
     ("m20", "an out-of-line call path does not save its last register (emitted code)", "emitter",
@@ -127,6 +133,15 @@ def probe(exe, dst, selfhost):
 def mutant(seed, work, m):
     name, what, kind, edits = m
     dst = os.path.join(work, name)
+    if kind == "park":
+        script = os.path.join(ROOT, "compiler", "tests", "fuzz", "park_fuzz.py")
+        code, out, err = run([sys.executable, script, "--seed", seed, "--work", dst, "--mode", name])
+        text = out + err
+        shutil.rmtree(dst, ignore_errors=True)
+        if code == 0 and MARK in text:
+            line = [l for l in text.splitlines() if MARK in l][0]
+            return name, what, kind, "CAUGHT", line.strip()
+        return name, what, kind, "SURVIVED", text.strip()[:200]
     shutil.copytree(os.path.join(ROOT, "selfhost"), dst, ignore=shutil.ignore_patterns("target"))
     for file, old, new in edits:
         path = os.path.join(dst, "src", file)
@@ -199,9 +214,9 @@ def main(argv):
         for name, what, kind, verdict, detail in ex.map(lambda m: mutant(seed, work, m), chosen):
             counts[(kind, verdict)] = counts.get((kind, verdict), 0) + 1
             print(f"{name} {verdict:9} [{kind}] {what}: {detail}", flush=True)
-    seen = [m for m in chosen if m[2] == "alloc"]
-    caught = counts.get(("alloc", "CAUGHT"), 0)
-    print("summary: " + ", ".join(f"{k[0]} {k[1]} {n}" for k, n in sorted(counts.items())) + f"; the checker caught {caught} of {len(seen)} allocator mutants")
+    seen = [m for m in chosen if m[2] in ("alloc", "park")]
+    caught = counts.get(("alloc", "CAUGHT"), 0) + counts.get(("park", "CAUGHT"), 0)
+    print("summary: " + ", ".join(f"{k[0]} {k[1]} {n}" for k, n in sorted(counts.items())) + f"; the checker caught {caught} of {len(seen)} allocator+park mutants")
     return 0 if caught == len(seen) and not any(k[1] == "BROKEN" for k in counts) else 1
 
 

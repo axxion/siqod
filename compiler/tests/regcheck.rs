@@ -151,3 +151,32 @@ fn loop_shapes_have_the_old_intervals_and_the_interpreters_answers() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want);
 }
+
+/// Park-around-call verification (SP.6): valid parked plans pass with zero findings, all 6 park mutants
+/// (missing save, missing reload, wrong reload register, shared park slot, reload before result move,
+/// save after argument parallel moves) are caught, and 2,000 random park scenarios pass.
+#[test]
+fn park_checker_catches_all_six_mutants_and_passes_fuzz() {
+    let work = common::scratch("regcheck-park");
+    let script = common::root().join("compiler/tests/fuzz/park_fuzz.py");
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let o = std::process::Command::new(py)
+        .args([
+            script.to_str().unwrap(),
+            "--seed",
+            common::siq().to_str().unwrap(),
+            "--work",
+            work.to_str().unwrap(),
+            "--mode",
+            "all",
+        ])
+        .output()
+        .expect("failed to run park_fuzz.py");
+    let _ = std::fs::remove_dir_all(&work);
+    let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success(), "park_fuzz.py failed:\n{out}");
+    for m in ["p01", "p02", "p03", "p04", "p05", "p06"] {
+        assert!(out.contains(&format!("CAUGHT {m}: {MARK}")), "mutant {m} was not caught:\n{out}");
+    }
+    assert!(out.contains("OK all"), "unexpected output:\n{out}");
+}

@@ -16,7 +16,7 @@ use pkg.cabi
 use pkg.types
 use pkg.rc
 use pkg.opt
-use pkg.live
+use pkg.regalloc
 use pkg.runtime
 use pkg.sys
 use pkg.netsys
@@ -211,14 +211,6 @@ OpM(x64.Mem)
 }
 fn int_args()->List[Int]{
 [7,6,2,1,8,9]
-}
-// AArch64 has registers x86-64 lacks (`a64.gpr` past r15): x11-x15, which nothing else of the
-// translated code touches, and the callee-saved x24-x27.
-fn caller_saved(arm:Bool)->List[Int]{
-if arm{[6,7,8,9,16,17,18,19,20]}else{[6,7,8,9]}
-}
-fn callee_saved(arm:Bool)->List[Int]{
-if arm{[3,12,13,14,15,21,22,23,24]}else{[3,12,13,14,15]}
 }
 fn int_signed(t:types.IntTy)->Bool{
 match t{
@@ -975,614 +967,8 @@ IBuiltin(n,args)=>builtin_kind(cx,f,n,args)==2
 _=>false
 }
 }
-// ------------------------------------------------------------ block order
-// 9.423: the order the blocks are placed in, which is also the order of the positions the allocator's intervals are made from. It is the reverse
-// postorder of `rpo` with two changes for loops. (1) The blocks of a natural loop follow their header at once (in `rpo` the code after a loop
-// comes before the body, because the first target of a branch is visited first), so that the hull of a value that is live in the loop does not
-// take in the code after it: the accumulators of a loop of vectors were hulls over the stores that follow the loop, whose parameters then had no
-// register left, and the allocator spilled the accumulators, which end last. (2) A block with no parameters and no instructions that only jumps
-// (the edge that leaves a loop, made by the splitting of critical edges) is placed right after the block that branches to it, so that what its
-// jump reads (the loop parameters the exit edge passes on) is read before the body and not after it: its hull ends where the body reads it last,
-// the new value made from it takes its register, and the two are never live together. Every edge that is not a back edge still goes forward, so
-// every block follows the blocks that dominate it, as in `rpo`. A loop is left where `rpo` has it when a block of it has a predecessor outside it,
-// when it can be entered other than through its header, and when the code after it reads a value made in it other than through the arguments of an
-// edge that only jumps (`while i < n { acc += .. }` and then `acc` used: the hull of `acc` then ends in the middle of the body, because the code after the
-// loop comes before it, where after the body it would reach past the new value made from it); so is the whole function when the work would be more than
-// the sets cost.
-fn layout_order(f:sir.Func)->List[Int]{
-let rpo=f.rpo()
-let nb=f.blocks.len()
-var idx:List[Int]=[]
-var preds:List[List[Int]]=[]
-var latches:List[List[Int]]=[]
-var mark:List[Int]=[]
-var depth:List[Int]=[]
-for _b in 0..nb{
-idx.push(-1)
-preds.push([])
-latches.push([])
-mark.push(-1)
-depth.push(0)
-}
-for k in 0..rpo.len(){
-idx.set(rpo[k],k)
-}
-var loops=0
-for b in rpo{
-for t in sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
-preds[t].push(b)
-if idx[t]<=idx[b]{
-if latches[t].is_empty(){
-loops+=1
-}
-latches[t].push(b)
-}
-}
-}
-if loops==0 or loops*rpo.len()>4000000{
-return rpo
-}
-// Where each value is defined and the (value, block) pairs of its reads, those of a block that only jumps (an edge made by the splitting of critical
-// edges, moved below) left out: a loop whose values are read by the code after it, and not through the edge's arguments, keeps that code before its
-// body (`rpo`), where the hull of such a value ends in the middle of the body instead of after it.
-var def_blk:List[Int]=[]
-for _v in 0..f.values.len(){
-def_blk.push(-1)
-}
-for b in rpo{
-for v in f.blocks[b].params{
-def_blk.set(v,b)
-}
-for v in f.blocks[b].insts{
-def_blk.set(v,b)
-}
-}
-var uses_v:List[Int]=[]
-var uses_b:List[Int]=[]
-for b in rpo{
-let blk=f.blocks[b]
-var edge=false
-if b!=0 and blk.params.is_empty()and blk.insts.is_empty()and preds[b].len()==1{
-match blk.term.unwrap_or(sir.Term.TUnreachable){
-TJump(_,_)=>edge=true
-_=>{}
-}
-}
-if not edge{
-for v in blk.insts{
-match f.values[v].def{
-DInst(i)=>{
-for u in sir.inst_uses(i){
-uses_v.push(u)
-uses_b.push(b)
-}
-}
-DParam(_,_)=>{}
-}
-}
-for u in sir.term_uses(blk.term.unwrap_or(sir.Term.TUnreachable)){
-uses_v.push(u)
-uses_b.push(b)
-}
-}
-}
-if loops*(rpo.len()+uses_v.len())>8000000{
-return rpo
-}
-var order=rpo
-var id=0
-for h in rpo{
-if latches[h].is_empty(){
-continue
-}
-// The natural loop of `h`: the blocks that reach a latch without passing `h`.
-mark.set(h,id)
-var work:List[Int]=[]
-var members:List[Int]=[h]
-for l in latches[h]{
-if mark[l]!=id{
-mark.set(l,id)
-work.push(l)
-members.push(l)
-}
-}
-while not work.is_empty(){
-let x=work.pop().unwrap_or(0)
-for p in preds[x]{
-if mark[p]!=id{
-mark.set(p,id)
-work.push(p)
-members.push(p)
-}
-}
-}
-// One entry, the header: the entry block is not in the loop (unless it is the header) and no block but the header has a predecessor outside it.
-var plain=(h==rpo[0])or(mark[rpo[0]]!=id)
-for x in members{
-if x!=h{
-for p in preds[x]{
-if mark[p]!=id{
-plain=false
-}
-}
-}
-}
-if plain{
-for k in 0..uses_v.len(){
-let d=def_blk[uses_v[k]]
-if d>=0 and mark[d]==id and mark[uses_b[k]]!=id{
-plain=false
-}
-}
-}
-if plain{
-for x in members{
-depth.set(x,depth[x]+1)
-}
-// The blocks of the loop in their order, put after the header.
-var inside:List[Int]=[]
-var gap=false
-var seen_h=false
-for b in order{
-if b==h{
-seen_h=true
-}else if mark[b]==id{
-inside.push(b)
-}else if seen_h and inside.len()<members.len()-1{
-gap=true
-}
-}
-if gap{
-var out:List[Int]=[]
-for b in order{
-if b==h{
-out.push(b)
-for x in inside{
-out.push(x)
-}
-}else if mark[b]!=id{
-out.push(b)
-}
-}
-order=out
-}
-}
-id+=1
-}
-// The blocks that only jump out of a loop, right after the block that branches to them.
-var tramps:List[List[Int]]=[]
-var moved:List[Bool]=[]
-for _b in 0..nb{
-tramps.push([])
-moved.push(false)
-}
-var found=false
-for b in order{
-let blk=f.blocks[b]
-if b!=0 and blk.params.is_empty()and blk.insts.is_empty()and preds[b].len()==1{
-let p=preds[b][0]
-match blk.term.unwrap_or(sir.Term.TUnreachable){
-TJump(_,_)=>{
-if p!=b and depth[p]>depth[b]{
-tramps[p].push(b)
-moved.set(b,true)
-found=true
-}
-}
-_=>{}
-}
-}
-}
-if not found{
-return order
-}
-var out:List[Int]=[]
-for b in order{
-if not moved[b]{
-// A tramp may itself have a tramp after it (an exit of two loops at once, made in two steps): they are placed in turn.
-var stack:List[Int]=[b]
-while not stack.is_empty(){
-let x=stack.pop().unwrap_or(0)
-out.push(x)
-var k=tramps[x].len()
-while k>0{
-k-=1
-stack.push(tramps[x][k])
-}
-}
-}
-}
-out
-}
-// ------------------------------------------------------------ liveness and intervals
-struct Interval{
-value:Int
-start:Int
-stop:Int
-is_float:Bool
-// A SIMD vector: 16 bytes when it lives in the frame.
-wide:Bool
-crosses_call:Bool
-hints:List[Hint]
-}
-// A register the allocator prefers for a value, tried in order: the register of an operand that dies at
-// the instruction defining the value, an argument register of the calling convention, or the register
-// of a value (a block parameter and its incoming argument) when it is free.
-@derive(Eq)
-enum Hint{
-HReuse(Int)
-HReg(Int)
-HLike(Int)
-}
-fn int_class(t:types.Ty)->Bool{
-match class_of(t){
-some(ClsInt(_))=>true
-_=>false
-}
-}
-// A value that lives in an xmm register: a float or a SIMD vector.
-fn xmm_class(t:types.Ty)->Bool{
-is_float_ty(t)or types.vector_lane(t).is_some()
-}
-// The operations `vector` makes with `vbin`: two-address, the result computed in the register of the first operand.
-fn vector_binop(lane:types.Lane,op:Str)->Bool{
-if(op=="add"or op=="sub")and not types.lane_float(lane){
-return false
-}
-["add","sub","mul","div","wrap_add","wrap_sub","and","or","xor","min","max"].contains(op)
-}
-// 2: the result may take the register of either operand, 1: of the first one, 0: of neither.
-fn reuse_kind(op:sir.SBin)->Int{
-match op{
-Add=>2
-And=>2
-Or=>2
-Xor=>2
-Sub=>1
-Mul=>1
-_=>0
-}
-}
-// Register preferences per value: operands that die in two-address instructions, argument registers of
-// the calling convention, and block parameters with the arguments that flow into them.
-fn hints(f:sir.Func,order:List[Int])->List[List[Hint]]{
-let nv=f.values.len()
-var reuse:List[List[Hint]]=[]
-var abi:List[List[Hint]]=[]
-var like:List[List[Hint]]=[]
-for _v in 0..nv{
-reuse.push([])
-abi.push([])
-like.push([])
-}
-let params=f.blocks[0].params
-var ptys:List[types.Ty]=[]
-for p in params{
-ptys.push(f.ty(p))
-}
-let pslots=plan(ptys)
-for i in 0..params.len(){
-match pslots[i]{
-some(LocReg(r))=>{
-if int_class(f.ty(params[i])){
-abi[params[i]].push(Hint.HReg(r))
-}
-}
-_=>{}
-}
-}
-for b in order{
-for v in f.blocks[b].insts{
-match f.values[v].def{
-DInst(i)=>{
-match i{
-IBin(op,x,y)=>{
-let k=reuse_kind(op)
-if k>0 and int_class(f.ty(x)){
-reuse[v].push(Hint.HReuse(x))
-if k==2{
-reuse[v].push(Hint.HReuse(y))
-}
-}
-// 9.422: a float result is made in the register of the first operand (`fbin` computes in the result's register).
-if is_float_ty(f.ty(x))and is_float_ty(f.ty(v))and(op==sir.SBin.Add or op==sir.SBin.Sub or op==sir.SBin.Mul or op==sir.SBin.Div){
-reuse[v].push(Hint.HReuse(x))
-}
-}
-IUn(_,x)=>{
-if int_class(f.ty(x)){
-reuse[v].push(Hint.HReuse(x))
-}
-}
-// A list updated in place stays where it is.
-IBuiltin(name,args)=>{
-if name=="List.push"or name=="List.set"or name=="Buf.set"or name=="Array.set"or name=="Str.append"or name.starts_with("List.setfld")or name=="List.put2"or name=="List.put2u"or vstore_op(name){
-reuse[v].push(Hint.HReuse(args[0]))
-}
-// 9.720: the rounding of an `F32` that is a single already is a copy: in the register of its operand it is none.
-if name=="F32.round"{
-reuse[v].push(Hint.HReuse(args[0]))
-}
-// A 64-bit `wrap_add` or `wrap_sub` and the rotates are two-address operations.
-if(name=="Int.rotr32"or name=="Int.rotr64"or name=="Int.sys_bswap"or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub"))and args.len()>0 and int_class(f.ty(args[0])){
-reuse[v].push(Hint.HReuse(args[0]))
-if name.ends_with(".wrap_add")and args.len()>1 and int_class(f.ty(args[1])){
-reuse[v].push(Hint.HReuse(args[1]))
-}
-}
-// 9.422: a vector result of `vbin` is made in the register of the first operand.
-match vector_op(name){
-some(lo)=>{
-if vector_binop(lo.0,lo.1)and args.len()==2 and types.vector_lane(f.ty(args[0])).is_some(){
-reuse[v].push(Hint.HReuse(args[0]))
-}
-}
-none=>{}
-}
-}
-ICall(_,args)=>{
-var tys:List[types.Ty]=[]
-for a in args{
-tys.push(f.ty(a))
-}
-let slots=plan(tys)
-for k in 0..args.len(){
-match slots[k]{
-some(LocReg(r))=>{
-if int_class(f.ty(args[k])){
-abi[args[k]].push(Hint.HReg(r))
-}
-}
-_=>{}
-}
-}
-}
-_=>{}
-}
-}
-DParam(_,_)=>{}
-}
-}
-var edges:List[(Int,List[Int])]=[]
-match f.blocks[b].term.unwrap_or(sir.Term.TUnreachable){
-TJump(t,a)=>edges.push((t,a))
-TBranch(_,t,ta,e,ea)=>{
-edges.push((t,ta))
-edges.push((e,ea))
-}
-_=>{}
-}
-for ed in edges{
-let ps=f.blocks[ed.0].params
-var n=ps.len()
-if ed.1.len()<n{
-n=ed.1.len()
-}
-for k in 0..n{
-if int_class(f.ty(ps[k]))or xmm_class(f.ty(ps[k])){
-like[ps[k]].push(Hint.HLike(ed.1[k]))
-like[ed.1[k]].push(Hint.HLike(ps[k]))
-}
-}
-}
-}
-var out:List[List[Hint]]=[]
-for v in 0..nv{
-var h=reuse[v]
-for x in abi[v]{
-h.push(x)
-}
-for x in like[v]{
-h.push(x)
-}
-out.push(h)
-}
-out
-}
-// 9.663: whether a value is live across a call, exactly. The hull of a value (its first to its last position in the order of the blocks) can hold the call of a
-// block that the value does not live through: `s` of `for j in 0..n { s += .. }` is read by the `push(y, s)` of the block after the loop, which the order puts
-// before the body, so the call sits inside the hull of `s` and `s` was kept in a slot (a float has no callee-saved register) or in a callee-saved register.
-// A call crosses a value when the value is read after it in its block, or is live out of that block (a read that follows on some path without a new definition);
-// a call that is the last read of the value does not cross it. `start_of`/`stop_of` are the hulls; the result is false for a value whose hull holds no call.
-// Work over `EXACT_BUDGET` steps leaves the remaining values as the hull says (crossing).
-const EXACT_BUDGET:Int=30000000
-fn exact_crossing(cx:tyctx.Cx,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]],start_of:List[Int],stop_of:List[Int])->List[Bool]{
-let nv=f.values.len()
-let nb=f.blocks.len()
-var pos_start:List[Int]=[]
-var pos_end:List[Int]=[]
-var preds:List[List[Int]]=[]
-for _b in 0..nb{
-pos_start.push(0)
-pos_end.push(0)
-preds.push([])
-}
-var def_pos:List[Int]=[]
-var def_blk:List[Int]=[]
-var after:List[Int]=[]
-for _v in 0..nv{
-def_pos.push(-1)
-def_blk.push(-1)
-after.push(0)
-}
-var calls:List[Int]=[]
-var call_blk:List[Int]=[]
-var p=0
-for b in order{
-pos_start.set(b,p)
-for v in f.blocks[b].params{
-def_pos.set(v,p)
-def_blk.set(v,b)
-}
-p+=2
-for v in f.blocks[b].insts{
-def_pos.set(v,p)
-def_blk.set(v,b)
-match f.values[v].def{
-DInst(i)=>{
-if inst_is_call(cx,f,i){
-calls.push(p)
-call_blk.push(b)
-}
-if inst_call_inside(cx,f,i){
-after.set(v,1)
-}
-}
-DParam(_,_)=>{}
-}
-p+=2
-}
-pos_end.set(b,p)
-p+=2
-for t in sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
-preds[t].push(b)
-}
-}
-var res:List[Bool]=[]
-var cand:List[Bool]=[]
-var any=false
-for v in 0..nv{
-var hit=false
-if def_pos[v]>=0 and not elided[v]{
-var lo=0
-var hi=calls.len()
-while lo<hi{
-let mid=(lo+hi)/2
-if calls[mid]<=start_of[v]{
-lo=mid+1
-}else{
-hi=mid
-}
-}
-hit=lo<calls.len()and calls[lo]<stop_of[v]
-}
-cand.push(hit)
-res.push(hit)
-if hit{
-any=true
-}
-}
-if not any{
-return res
-}
-// The reads of the candidates: (block, position); a read at the end of a block is a read of its terminator.
-var uses:List[List[(Int,Int)]]=[]
-for _v in 0..nv{
-uses.push([])
-}
-for b in order{
-for v in f.blocks[b].insts{
-match f.values[v].def{
-DInst(i)=>{
-for u in sir.inst_uses(i){
-if cand[u]{
-uses[u].push((b,def_pos[v]+after[v]))
-}
-}
-match extra.get(v){
-some(xs)=>{
-for u in xs{
-if cand[u]{
-uses[u].push((b,def_pos[v]))
-}
-}
-}
-none=>{}
-}
-}
-DParam(_,_)=>{}
-}
-}
-for u in sir.term_uses(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
-if cand[u]{
-uses[u].push((b,pos_end[b]))
-}
-}
-}
-var in_mark:List[Int]=[]
-var out_mark:List[Int]=[]
-var use_mark:List[Int]=[]
-var use_max:List[Int]=[]
-for _b in 0..nb{
-in_mark.push(-1)
-out_mark.push(-1)
-use_mark.push(-1)
-use_max.push(-1)
-}
-var budget=EXACT_BUDGET
-for v in 0..nv{
-if not cand[v]{
-continue
-}
-if budget<=0{
-continue
-}
-budget-=uses[v].len()+1
-let db=def_blk[v]
-for u in uses[v]{
-if use_mark[u.0]!=v{
-use_mark[u.0]=v
-use_max[u.0]=u.1
-}else if u.1>use_max[u.0]{
-use_max[u.0]=u.1
-}
-}
-var work:List[Int]=[]
-for u in uses[v]{
-if(u.0!=db or def_pos[v]>=u.1)and in_mark[u.0]!=v{
-in_mark.set(u.0,v)
-work.push(u.0)
-}
-}
-while not work.is_empty(){
-let x=work.pop().unwrap_or(0)
-for q in preds[x]{
-budget-=1
-if out_mark[q]!=v{
-out_mark.set(q,v)
-if q!=db and in_mark[q]!=v{
-in_mark.set(q,v)
-work.push(q)
-}
-}
-}
-}
-var lo=0
-var hi=calls.len()
-while lo<hi{
-let mid=(lo+hi)/2
-if calls[mid]<=start_of[v]{
-lo=mid+1
-}else{
-hi=mid
-}
-}
-var across=false
-var k=lo
-while k<calls.len()and calls[k]<stop_of[v]and not across{
-budget-=1
-let c=calls[k]
-let b=call_blk[k]
-if b==db and def_pos[v]>c{
-// Defined after the call in this block: only a read between the two (before the definition, in a loop) is live over it.
-for u in uses[v]{
-if u.0==b and u.1>c and u.1<def_pos[v]{
-across=true
-}
-}
-}else if(use_mark[b]==v and use_max[b]>c)or out_mark[b]==v{
-across=true
-}
-k+=1
-}
-res.set(v,across)
-}
-// What the budget did not reach stays as the hull says.
-res
-}
-// The live intervals, sorted by start, and the positions of calls (9.333: liveness on bit sets, one word of 62 values at a time, now in `live.sq`).
-// `intervals_scan` is the version with a list of `Bool` for each block that this replaced: `--verify-regs` makes both and compares them.
-fn intervals(cx:tyctx.Cx,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]])->(List[Interval],List[Int]){
+// Per-value call facts for `regalloc.sq` (SP.6).
+fn call_info(cx:tyctx.Cx,f:sir.Func)->regalloc.CallInfo{
 let nv=f.values.len()
 var is_call:List[Bool]=[]
 var after:List[Int]=[]
@@ -1590,7 +976,8 @@ for v in 0..nv{
 match f.values[v].def{
 DInst(i)=>{
 is_call.push(inst_is_call(cx,f,i))
-after.push(if inst_call_inside(cx,f,i){1}else{0})
+let a=if inst_call_inside(cx,f,i){1}else{0}
+after.push(a)
 }
 DParam(_,_)=>{
 is_call.push(false)
@@ -1598,248 +985,7 @@ after.push(0)
 }
 }
 }
-let hl=live.hulls(f,order,is_call,after,extra)
-let calls=hl.calls
-let def_pos=hl.def_pos
-let start_of=hl.start_of
-let stop_of=hl.stop_of
-let hs=hints(f,order)
-let none_iv=Interval{value:0,start:0,stop:0,is_float:false,wide:false,crosses_call:false,hints:[]}
-let exact=exact_crossing(cx,f,order,elided,extra,start_of,stop_of)
-var made:List[Interval]=[]
-var keys:List[Int]=[]
-for v in 0..nv{
-if def_pos[v]<0 or elided[v]{
-made.push(none_iv)
-continue
-}
-let start=start_of[v]
-let stop=stop_of[v]
-// A call strictly between: the first call after `start` (the calls are in order) comes before `stop`.
-var lo=0
-var hi=calls.len()
-while lo<hi{
-let mid=(lo+hi)/2
-if calls[mid]<=start{
-lo=mid+1
-}else{
-hi=mid
-}
-}
-let crosses=lo<calls.len()and calls[lo]<stop and exact[v]
-let wide=types.vector_lane(f.values[v].ty).is_some()
-made.push(Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty)or wide,wide:wide,crosses_call:crosses,hints:hs[v]})
-keys.push(start*4294967296+v)
-}
-var out:List[Interval]=[]
-for k in keys.sorted(){
-out.push(made[k%4294967296])
-}
-(out,calls)
-}
-// Whether two lists of intervals are the same (`--verify-regs`: the first difference, or an empty text).
-fn intervals_differ(a:List[Interval],b:List[Interval])->Str{
-if a.len()!=b.len(){
-return "{a.len()} intervals against {b.len()}"
-}
-for k in 0..a.len(){
-let x=a[k]
-let y=b[k]
-if x.value!=y.value or x.start!=y.start or x.stop!=y.stop or x.is_float!=y.is_float or x.wide!=y.wide or x.crosses_call!=y.crosses_call or x.hints!=y.hints{
-return "the interval of v{x.value} ({x.start}..{x.stop}) against v{y.value} ({y.start}..{y.stop})"
-}
-}
-""
-}
-// The live intervals as they were made before 9.333: a list of `Bool` for each block, compared whole. Kept to check `intervals` (`--verify-regs`).
-// The live intervals, sorted by start, and the positions of calls.
-fn intervals_scan(cx:tyctx.Cx,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]])->(List[Interval],List[Int]){
-let nv=f.values.len()
-let nb=f.blocks.len()
-var pos_start:List[Int]=[]
-var pos_end:List[Int]=[]
-for _b in 0..nb{
-pos_start.push(0)
-pos_end.push(0)
-}
-var def_pos:List[Int]=[]
-for _v in 0..nv{
-def_pos.push(-1)
-}
-var calls:List[Int]=[]
-var p=0
-for b in order{
-pos_start.set(b,p)
-for v in f.blocks[b].params{
-def_pos.set(v,p)
-}
-p+=2
-for v in f.blocks[b].insts{
-def_pos.set(v,p)
-match f.values[v].def{
-DInst(i)=>{
-if inst_is_call(cx,f,i){
-calls.push(p)
-}
-}
-DParam(_,_)=>{}
-}
-p+=2
-}
-pos_end.set(b,p)
-p+=2
-}
-var uses:List[List[Int]]=[]
-for _v in 0..nv{
-uses.push([])
-}
-var gens:List[List[Int]]=[]
-var kills:List[Set[Int]]=[]
-for _b in 0..nb{
-gens.push([])
-kills.push(Set.new())
-}
-for b in order{
-var gen_:List[Int]=[]
-var kill:Set[Int]=Set.new()
-for v in f.blocks[b].params{
-kill.insert(v)
-}
-for v in f.blocks[b].insts{
-match f.values[v].def{
-DInst(i)=>{
-// Operands read after an internal call must survive it.
-let after=if inst_call_inside(cx,f,i){1}else{0}
-for u in sir.inst_uses(i){
-uses[u].push(def_pos[v]+after)
-if not kill.contains(u){
-gen_.push(u)
-}
-}
-// The operands of an element that is made where it is put (`rc.flat_fusions`) are read here.
-match extra.get(v){
-some(xs)=>{
-for u in xs{
-uses[u].push(def_pos[v])
-if not kill.contains(u){
-gen_.push(u)
-}
-}
-}
-none=>{}
-}
-}
-DParam(_,_)=>{}
-}
-kill.insert(v)
-}
-let tm=f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)
-for u in sir.term_uses(tm){
-uses[u].push(pos_end[b])
-if not kill.contains(u){
-gen_.push(u)
-}
-}
-gens.set(b,gen_)
-kills.set(b,kill)
-}
-var live_in:List[List[Bool]]=[]
-var live_out:List[List[Bool]]=[]
-for _b in 0..nb{
-var row:List[Bool]=[]
-for _v in 0..nv{
-row.push(false)
-}
-live_in.push(row)
-live_out.push(row)
-}
-var changed=true
-while changed{
-changed=false
-for b in order.reversed(){
-var out:List[Bool]=[]
-for _v in 0..nv{
-out.push(false)
-}
-for s in sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
-let row=live_in[s]
-for k in 0..nv{
-if row[k]{
-out.set(k,true)
-}
-}
-}
-var inn=out
-for k in kills[b].to_list(){
-inn.set(k,false)
-}
-for g in gens[b]{
-inn.set(g,true)
-}
-if inn!=live_in[b]or out!=live_out[b]{
-live_in.set(b,inn)
-live_out.set(b,out)
-changed=true
-}
-}
-}
-let hs=hints(f,order)
-var keys:List[Int]=[]
-var made:Map[Int,Interval]=Map.new()
-var starts:List[Int]=[]
-var stops:List[Int]=[]
-for v in 0..nv{
-var start=def_pos[v]
-var stop=start
-if def_pos[v]>=0 and not elided[v]{
-for u in uses[v]{
-if u>stop{
-stop=u
-}
-}
-for b in order{
-if live_in[b][v]{
-if pos_start[b]<start{
-start=pos_start[b]
-}
-}
-if live_out[b][v]{
-if pos_end[b]>stop{
-stop=pos_end[b]
-}
-}
-}
-}
-starts.push(start)
-stops.push(stop)
-}
-let exact_scan=exact_crossing(cx,f,order,elided,extra,starts,stops)
-for v in 0..nv{
-if def_pos[v]<0 or elided[v]{
-continue
-}
-let start=starts[v]
-let stop=stops[v]
-var crosses=false
-for c in calls{
-if start<c and c<stop{
-crosses=true
-}
-}
-if crosses and exact_scan[v]{
-crosses=true
-}else{
-crosses=false
-}
-let wide=types.vector_lane(f.values[v].ty).is_some()
-made.insert(v,Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty)or wide,wide:wide,crosses_call:crosses,hints:hs[v]})
-keys.push(start*4294967296+v)
-}
-var out:List[Interval]=[]
-for k in keys.sorted(){
-out.push(made.get(k%4294967296).unwrap_or(Interval{value:0,start:0,stop:0,is_float:false,wide:false,crosses_call:false,hints:[]}))
-}
-(out,calls)
+regalloc.CallInfo{is_call:is_call,after:after}
 }
 // Per block of `order` (by its index there), the position of its end in the numbering of `intervals`.
 fn block_ends(f:sir.Func,order:List[Int])->List[Int]{
@@ -2652,10 +1798,6 @@ _=>{}
 }
 Facts{has_imm:has_imm,imm:imm,elided:elided}
 }
-// Can a value that lives across calls (or not) be in this register?
-fn fits(crosses_call:Bool,r:Int,callee:List[Int])->Bool{
-not crosses_call or callee.contains(r)
-}
 // The register allocation checker's view of a location, and of a move.
 fn rc_move(dst:Loc,src:Loc,wide:Bool)->regcheck.Move{
 let d=rc_kind(dst)
@@ -2678,24 +1820,6 @@ LocXmm(x)=>b==Loc.LocXmmS(x)or b==a
 _=>a==b
 }
 }
-fn free_index(free:List[Int],r:Int)->Int{
-var k=-1
-for j in 0..free.len(){
-if k<0 and free[j]==r{
-k=j
-}
-}
-k
-}
-struct Alloc{
-loc:List[Loc]
-saved:List[Int]
-slots:Int
-// AArch64: the callee-saved float registers used (d8-d15, as xmm16-23).
-saved_f:List[Int]
-}
-// Linear scan. Returns the location of every value, the callee-saved registers used and the frame
-// slots; AArch64 also the callee-saved float registers used.
 // P.13b. The index value of a `List.fld.K` or `List.setfld.K` (an access that reads the element pointer of `xs[i]`).
 fn elem_access(i:sir.Inst)->Opt[Int]{
 match i{
@@ -2744,256 +1868,6 @@ DParam(_,_)=>{}
 }
 }
 false
-}
-fn allocate(ivs:List[Interval],nv:Int,arm:Bool,x86:Bool,reserve:List[Int])->Alloc{
-let caller=caller_saved(arm)
-let callee=callee_saved(arm)
-var loc:List[Loc]=[]
-for _v in 0..nv{
-loc.push(Loc.LocStack(0))
-}
-var slots=0
-// (end, value, loc, crosses_call, wide)
-var active:List[(Int,Int,Loc,Bool,Bool)]=[]
-var free_int:List[Int]=[]
-for r in caller{
-if not reserve.contains(r){
-free_int.push(r)
-}
-}
-for r in callee{
-if not reserve.contains(r){
-free_int.push(r)
-}
-}
-// 9.424: on x86-64 xmm15 is the twelfth (taken last, so that a function that needs eleven or fewer is as it was).
-// 9.814 AArch64: d24 to d31 (the numbers 24 to 31, which `fpr` leaves as they are) are caller-saved and were never used; they are taken last, and never by a vector pair.
-var free_f:List[Int]=if x86{[15,2,3,4,5,6,7,8,9,10,11,12]}else if arm{[31,30,29,28,27,26,25,24,2,3,4,5,6,7,8,9,10,11,12]}else{[2,3,4,5,6,7,8,9,10,11,12]}
-// AArch64: floats live across calls take d8-d15, whose low halves callees keep (popped from the end).
-var free_cf:List[Int]=[]
-if arm{
-free_cf=[23,22,21,20,19,18,17,16]
-}
-var used_callee:List[Int]=[]
-var used_f:List[Int]=[]
-for iv in ivs{
-var kept:List[(Int,Int,Loc,Bool,Bool)]=[]
-for a in active{
-if a.0<iv.start{
-match a.2{
-LocReg(r)=>free_int.push(r)
-LocXmm(x)=>{
-if x>=16 and x<24{
-free_cf.push(x)
-}else{
-free_f.push(x)
-}
-}
-LocStack(_)=>{}
-LocXmmS(_)=>{}
-}
-}else{
-kept.push(a)
-}
-}
-active=kept
-var got:Opt[Loc]=none
-if not iv.is_float{
-for h in iv.hints{
-if got==none{
-match h{
-HReuse(u)=>{
-var k=-1
-for j in 0..active.len(){
-if k<0 and active[j].1==u and active[j].0==iv.start{
-k=j
-}
-}
-if k>=0{
-match active[k].2{
-LocReg(r)=>{
-if fits(iv.crosses_call,r,callee){
-// The operand dies here: its register is the result's.
-let _gone=active.remove(k)
-got=some(Loc.LocReg(r))
-}
-}
-_=>{}
-}
-}
-}
-HReg(r)=>{
-let k=free_index(free_int,r)
-if k>=0 and fits(iv.crosses_call,r,callee){
-let _gone=free_int.remove(k)
-got=some(Loc.LocReg(r))
-}
-}
-HLike(u)=>{
-match loc[u]{
-LocReg(r)=>{
-let k=free_index(free_int,r)
-if k>=0 and fits(iv.crosses_call,r,callee){
-let _gone=free_int.remove(k)
-got=some(Loc.LocReg(r))
-}
-}
-_=>{}
-}
-}
-}
-}
-}
-}
-if iv.is_float and not iv.crosses_call{
-// 9.422: a float or a vector takes the register of the operand that dies here (the first of a two-address operation) or
-// the one of the value it is joined to by a block parameter.
-for h in iv.hints{
-if got==none{
-match h{
-HReuse(u)=>{
-var k=-1
-for j in 0..active.len(){
-if k<0 and active[j].1==u and active[j].0==iv.start{
-k=j
-}
-}
-if k>=0{
-match active[k].2{
-LocXmm(x)=>{
-if x<16 or x>=24{
-let _gone=active.remove(k)
-got=some(Loc.LocXmm(x))
-}
-}
-_=>{}
-}
-}
-}
-HLike(u)=>{
-match loc[u]{
-LocXmm(x)=>{
-let k=free_index(free_f,x)
-if k>=0 and(x<16 or x>=24){
-let _gone=free_f.remove(k)
-got=some(Loc.LocXmm(x))
-}
-}
-_=>{}
-}
-}
-HReg(_)=>{}
-}
-}
-}
-}
-if got!=none{
-}else if iv.is_float{
-// The xmm registers are caller-saved: floats live across calls go to the stack (AArch64: to d8-d15;
-// vectors need all 128 bits, which callees do not keep).
-if not iv.crosses_call{
-if iv.wide and arm{
-// A vector pair is kept in the low registers: the checker of the registers numbers the upper halves from them.
-var k=free_f.len()
-while k>0{
-k-=1
-if free_f[k]<24{
-got=some(Loc.LocXmm(free_f.remove(k)))
-break
-}
-}
-}else{
-match free_f.pop(){
-some(x)=>got=some(Loc.LocXmm(x))
-none=>{}
-}
-}
-}else if not iv.wide{
-match free_cf.pop(){
-some(x)=>got=some(Loc.LocXmm(x))
-none=>{}
-}
-}
-}else{
-var pick:Opt[Int]=none
-if iv.crosses_call{
-for k in 0..free_int.len(){
-if pick==none and callee.contains(free_int[k]){
-pick=some(k)
-}
-}
-}else{
-for k in 0..free_int.len(){
-if pick==none and caller.contains(free_int[k]){
-pick=some(k)
-}
-}
-if pick==none and not free_int.is_empty(){
-pick=some(0)
-}
-}
-match pick{
-some(k)=>got=some(Loc.LocReg(free_int.remove(k)))
-none=>{}
-}
-}
-var l=Loc.LocStack(0)
-match got{
-some(x)=>l=x
-none=>{
-// Spill whichever compatible active interval ends last, if it outlives this one.
-var victim:Opt[Int]=none
-var best=-1
-for k in 0..active.len(){
-let a=active[k]
-var ok_=false
-if a.0>iv.stop{
-match a.2{
-LocReg(r)=>ok_=not iv.is_float and(not iv.crosses_call or callee.contains(r))
-LocXmm(x)=>ok_=iv.is_float and(not iv.crosses_call or(x>=16 and x<24 and not iv.wide))
-LocStack(_)=>ok_=false
-LocXmmS(_)=>ok_=false
-}
-}
-// The last of equal ends wins, as `Iterator::max_by_key` does.
-if ok_ and a.0>=best{
-best=a.0
-victim=some(k)
-}
-}
-match victim{
-some(k)=>{
-let a=active[k]
-loc.set(a.1,Loc.LocStack(slots))
-active.set(k,(a.0,a.1,Loc.LocStack(slots),a.3,a.4))
-slots+=if a.4{2}else{1}
-l=a.2
-}
-none=>{
-let n=if iv.wide{2}else{1}
-slots+=n
-l=Loc.LocStack(slots-n)
-}
-}
-}
-}
-match l{
-LocReg(r)=>{
-if callee.contains(r)and not used_callee.contains(r){
-used_callee.push(r)
-}
-}
-LocXmm(x)=>{
-if x>=16 and x<24 and not used_f.contains(x){
-used_f.push(x)
-}
-}
-_=>{}
-}
-loc.set(iv.value,l)
-active.push((iv.stop,iv.value,l,iv.crosses_call,iv.wide))
-}
-Alloc{loc:loc,saved:used_callee.sorted(),slots:slots,saved_f:used_f.sorted()}
 }
 // ------------------------------------------------------------ emission
 // `x >= lo and x <= hi` as one test: `x - lo` is at most `hi - lo` as an unsigned number; to block `ok` when it is, else to `fail`.
@@ -3594,7 +2468,7 @@ fn string_label(mut self,s:Str)->Int{
 runtime.str_label(mut self.a,mut self.st,s)
 }
 // Hand the answer of the allocator to the register allocation checker (`regcheck.sq`) and keep what it finds.
-fn rc_plan(mut self,f:sir.Func,al:Alloc,nv:Int,wanted:List[(Int,Int)],extra:Map[Int,List[Int]]){
+fn rc_plan(mut self,f:sir.Func,al:regalloc.Alloc,nv:Int,wanted:List[(Int,Int)],extra:Map[Int,List[Int]]){
 var call:List[Bool]=[]
 var inside:List[Bool]=[]
 var kind:List[Int]=[]
@@ -3613,7 +2487,7 @@ DParam(_,_)=>{}
 }
 call.push(c)
 inside.push(ins)
-let l=rc_kind(al.loc[v])
+let l=regalloc.loc_kind(al.loc[v])
 kind.push(l.0)
 idx.push(l.1)
 let w=types.vector_lane(f.values[v].ty).is_some()
@@ -3630,7 +2504,7 @@ _=>{}
 self.rc_kind=kind
 self.rc_idx=idx
 self.rc_wide=wide
-let plan=regcheck.Plan{f:f,order:self.order,elided:self.elided,extra:extra,call:call,inside:inside,kind:kind,idx:idx,flt:flt,wide:wide,arm:self.a.arm,rv:self.a.rv,fscratch:self.fs(),slots:al.slots,saved:al.saved,saved_f:al.saved_f,keep_g:self.keep_g,keep_x:self.keep_x,reserve:if self.ec_on{[R8,R9]}else{[]},consts:consts}
+let plan=regcheck.Plan{f:f,order:self.order,elided:self.elided,extra:extra,call:call,inside:inside,kind:kind,idx:idx,flt:flt,wide:wide,arm:self.a.arm,rv:self.a.rv,fscratch:self.fs(),slots:al.slots,saved:al.saved,saved_f:al.saved_f,keep_g:self.keep_g,keep_x:self.keep_x,reserve:if self.ec_on{[R8,R9]}else{[]},consts:consts,park:[],call_steps:Map.new()}
 for m in regcheck.check(plan){
 self.rc_errs.push(m)
 }
@@ -3658,7 +2532,7 @@ DParam(_,_)=>{}
 }
 }
 self.done=[]
-self.order=layout_order(f)
+self.order=regalloc.layout_order(f)
 self.unique=unique_updates(f,self.order)
 let facts=analyze(f,self.order,not self.a.rv,not self.a.rv and not self.a.arm)
 self.has_imm=facts.has_imm
@@ -3701,12 +2575,13 @@ _=>{}
 }
 self.elided=elided
 self.tm.lap(timing.CG_ANALYZE)
-let iv_calls=intervals(self.cx,f,self.order,self.elided,extra)
+let ci=call_info(self.cx,f)
+let iv_calls=regalloc.intervals(ci,f,self.order,self.elided,extra)
 self.tm.lap(timing.CG_INTERVALS)
 if self.rc_on{
 // The checker also makes the intervals the old way and compares: they must be the same.
-let ref=intervals_scan(self.cx,f,self.order,self.elided,extra)
-let d=intervals_differ(iv_calls.0,ref.0)
+let ref=regalloc.intervals_scan(ci,f,self.order,self.elided,extra)
+let d=regalloc.intervals_differ(iv_calls.0,ref.0)
 if d!=""{
 self.rc_errs.push("internal error: register allocation: the intervals of `{f.name}` differ from the reference ones: {d}")
 }
@@ -3736,10 +2611,10 @@ if at==ivs.len()and ivs[j].start>0{
 at=j
 }
 }
-ivs.insert(at,Interval{value:nv+k,start:0,stop:stop,is_float:false,wide:false,crosses_call:crosses,hints:[]})
+ivs.insert(at,regalloc.Interval{value:nv+k,start:0,stop:stop,is_float:false,wide:false,crosses_call:crosses,hints:[]})
 }
 self.ec_on=elem_cache_worth(f,self.order,self.elided)
-let al=allocate(ivs,nv+wanted.len(),self.a.arm,not(self.a.arm or self.a.rv),if self.ec_on{[R8,R9]}else{[]})
+let al=regalloc.allocate(ivs,nv+wanted.len(),self.a.arm,not(self.a.arm or self.a.rv),if self.ec_on{[R8,R9]}else{[]})
 self.tm.lap(timing.CG_ALLOC)
 var consts:List[(Int,Int,Int)]=[]
 for k in 0..wanted.len(){
@@ -3766,21 +2641,23 @@ var loc:List[Loc]=[]
 for v in 0..nv{
 // 9.720: an `F32` in an xmm register is a single there (the register check above and the save of live registers read `al.loc`, which does not say so).
 match al.loc[v]{
+LocReg(r)=>loc.push(Loc.LocReg(r))
 LocXmm(x)=>{
 if f.ty(v)==types.Ty.TFloat(types.FloatTy.F32){
 loc.push(Loc.LocXmmS(x))
 }else{
-loc.push(al.loc[v])
+loc.push(Loc.LocXmm(x))
 }
 }
-_=>loc.push(al.loc[v])
+LocXmmS(x)=>loc.push(Loc.LocXmmS(x))
+LocStack(s)=>loc.push(Loc.LocStack(s))
 }
 }
 self.loc=loc
 var keep_g:List[Int]=[]
 var keep_x:List[Int]=[]
 var keep_wide=false
-let caller=caller_saved(self.a.arm)
+let caller=regalloc.caller_saved(self.a.arm)
 for v in 0..al.loc.len(){
 match al.loc[v]{
 LocReg(r)=>{

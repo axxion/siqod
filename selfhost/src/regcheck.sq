@@ -14,7 +14,9 @@
 //   the instruction is two-address (`add`, `and`, `or`, `xor` of either operand, `sub` and `mul` of the first, `neg` and `not`,
 //   the builtins that update their first operand);
 // - calls: a value that is live across a call (and the operands an instruction that calls reads again after it) is in a callee-saved
-//   register or a slot, never in a caller-saved register or an xmm register of the caller-saved kind;
+//   register or a slot, OR in a caller-saved register that is listed in `Plan.park` with a frame slot that no other live value
+//   uses across the call, with `mov slot <- r` recorded before argument moves and `mov r <- slot` recorded after the result move
+//   in `Plan.call_steps` (replayed symbolically);
 // - callee-saved registers: every one the function allocates is in `saved` (the registers the prologue pushes and the epilogue
 //   pops), `saved` holds nothing else, and the caller-saved registers an out-of-line call path saves (`keep_g`, `keep_x`) are all
 //   the ones the function allocates;
@@ -29,7 +31,6 @@
 // What it does not check: the emitted instruction bytes (that an instruction that is not a call leaves the allocatable registers
 // alone is a property of the emitter, which the differential tests exercise), and the table of calls it is given.
 use pkg.sir
-
 /// A move the code generator made or asked for: `dst <- src`, a location is (kind, index) with kind 0 a general register, 1 an
 /// xmm register and 2 a frame slot; `wide` moves 16 bytes (two slots).
 pub struct Move{
@@ -38,6 +39,17 @@ pub di:Int
 pub sk:Int
 pub si:Int
 pub wide:Bool
+}
+/// One step recorded around a call instruction for symbolic replay of parked values (SP.6).
+pub enum CallStep{
+/// A move emitted by `mov_kind` (save `slot <- reg` before the call, or reload `reg <- slot` after the call).
+CSMov(Move)
+/// The argument parallel moves before the call instruction.
+CSArgs(List[Move])
+/// The call instruction itself: clobbers all caller-saved registers and writes the return value into `(kind, idx)` (or `(-1, -1)` if void/elided).
+CSCall(Int,Int)
+/// The move of the call result from the return register into the destination of the call instruction.
+CSRet(Move)
 }
 /// The function and the answer of the allocator.
 pub struct Plan{
@@ -71,6 +83,10 @@ pub keep_x:List[Int]
 pub reserve:List[Int]
 // AArch64: (register, index in `order` of the last block that reads it).
 pub consts:List[(Int,Int)]
+// Parked values (SP.6): (value, frame slot) for values in caller-saved registers saved before and reloaded after calls.
+pub park:List[(Int,Int)]
+// Per call instruction value id: ordered steps emitted around the call (saves, arg moves, call, result move, reloads).
+pub call_steps:Map[Int,List[CallStep]]
 }
 const GP=0
 const XMM=1
@@ -131,7 +147,7 @@ cells(kind,idx,wide)
 }
 fn cell_name(c:Int)->Str{
 if c>=HIGH{
-return "the upper half of {cell_name(c-HIGH)}"
+return"the upper half of {cell_name(c-HIGH)}"
 }
 if c<XBASE{
 "r{c}"
@@ -233,10 +249,10 @@ fn cells_of(p:Plan,v:Int)->List[Int]{
 let k=p.kind[v]
 let i=p.idx[v]
 if i<0 or(k==GP and i>=XBASE)or(k==XMM and i>=XBASE)or(k==SLOT and i+(if p.wide[v]{2}else{1})>p.slots){
-return []
+return[]
 }
 if k<0 or k>SLOT{
-return []
+return[]
 }
 cells(k,i,p.wide[v])
 }
@@ -267,6 +283,160 @@ return true
 }
 }
 false
+}
+// Symbolic replay of the moves recorded around call `v` in block `b` for parked values (SP.6).
+fn check_call_park(p:Plan,b:Int,v:Int,parked:List[Int],park_slot:List[Int],holder:List[Int],ops:List[Int],steps:List[CallStep],mut rep:Rep){
+let f=p.f
+let name=f.name
+// 1. Check park slot interference with live-across values, other parked values, call operands, and the call result.
+var used_park:Map[Int,Int]=Map.new()
+for w in parked{
+let slot=park_slot[w]
+let pcs=cells(SLOT,slot,p.wide[w])
+for c in pcs{
+if holder[c]>=0 and holder[c]!=w{
+rep.add("internal error: register allocation: fn {name}: block b{b}: {show_val(f,w)} is parked in {cell_name(c)} across call v{v}, where {show_val(f,holder[c])} is also live")
+}
+match used_park.get(c){
+some(other)=>rep.add("internal error: register allocation: fn {name}: block b{b}: {show_val(f,w)} and {show_val(f,other)} share park {cell_name(c)} across call v{v}")
+none=>used_park.insert(c,w)
+}
+}
+for u in ops{
+if not p.elided[u]and u!=w{
+if overlap(pcs,cells_of(p,u)){
+rep.add("internal error: register allocation: fn {name}: block b{b}: {show_val(f,w)} is parked in slot {slot} across call v{v}, which holds call operand {show_val(f,u)}")
+}
+}
+}
+if not p.elided[v]and overlap(pcs,cells_of(p,v)){
+rep.add("internal error: register allocation: fn {name}: block b{b}: {show_val(f,w)} is parked in slot {slot} across call v{v}, which is the destination of call result {show_val(f,v)}")
+}
+}
+// 2. Replay the recorded steps on symbolic cell contents: initially cell `c` holds symbolic value `c`.
+let sym_ret=-100
+let sym_clob=-200
+var held:Map[Int,Int]=Map.new()
+// phase: 0 = before args/call, 1 = after args & before call, 2 = after call & before ret move, 3 = after ret move.
+var phase=0
+var saw_call=false
+var saw_ret=false
+for st in steps{
+match st{
+CSMov(m)=>{
+if phase==1{
+rep.add("internal error: register allocation: fn {name}: block b{b}: call v{v}: move `{show_move(m)}` emitted after argument parallel moves and before the call")
+}else if phase==2 and not p.elided[v]{
+rep.add("internal error: register allocation: fn {name}: block b{b}: call v{v}: reload `{show_move(m)}` emitted after the call and before the result move")
+}
+let ds=move_cells(m.dk,m.di,m.wide)
+let ss=move_cells(m.sk,m.si,m.wide)
+var vals:List[Int]=[]
+for s in ss{
+vals.push(held.get(s).unwrap_or(s))
+}
+for j in 0..ds.len(){
+held.insert(ds[j],vals[j])
+}
+}
+CSArgs(arg_moves)=>{
+if phase>=2{
+rep.add("internal error: register allocation: fn {name}: block b{b}: call v{v}: argument moves emitted after the call")
+}
+var writes:List[(Int,Int)]=[]
+for m in arg_moves{
+let ds=move_cells(m.dk,m.di,m.wide)
+let ss=move_cells(m.sk,m.si,m.wide)
+for j in 0..ds.len(){
+writes.push((ds[j],held.get(ss[j]).unwrap_or(ss[j])))
+}
+}
+for wr in writes{
+held.insert(wr.0,wr.1)
+}
+if phase<1{
+phase=1
+}
+}
+CSCall(rk,ri)=>{
+if saw_call{
+rep.add("internal error: register allocation: fn {name}: block b{b}: call v{v}: duplicate call step")
+}
+saw_call=true
+// Clobber every caller-saved GP and XMM register (and every XMM upper half).
+for r in 0..32{
+if not gp_callee(p.arm,r){
+held.insert(r,sym_clob)
+}
+}
+for x in 0..32{
+if not xmm_callee(p.arm,x){
+held.insert(XBASE+x,sym_clob)
+}
+held.insert(HIGH+XBASE+x,sym_clob)
+}
+if rk>=0 and not p.elided[v]{
+for c in move_cells(rk,ri,p.wide[v]){
+held.insert(c,sym_ret)
+}
+}
+phase=if p.elided[v]{3}else{2}
+}
+CSRet(m)=>{
+if not saw_call{
+rep.add("internal error: register allocation: fn {name}: block b{b}: call v{v}: result move emitted before the call")
+}
+saw_ret=true
+let ds=move_cells(m.dk,m.di,m.wide)
+let ss=move_cells(m.sk,m.si,m.wide)
+var vals:List[Int]=[]
+for s in ss{
+vals.push(held.get(s).unwrap_or(s))
+}
+for j in 0..ds.len(){
+held.insert(ds[j],vals[j])
+}
+phase=3
+}
+}
+}
+if not saw_call{
+rep.add("internal error: register allocation: fn {name}: block b{b}: call v{v}: recorded call steps are missing the call itself")
+return
+}
+if not p.elided[v]and not saw_ret{
+rep.add("internal error: register allocation: fn {name}: block b{b}: call v{v}: recorded call steps are missing the result move")
+}
+// 3. Verify every parked value was restored to its original symbolic content in its home register.
+for w in parked{
+let ws=move_cells(p.kind[w],p.idx[w],p.wide[w])
+for c in ws{
+if held.get(c).unwrap_or(c)!=c{
+rep.add("internal error: register allocation: fn {name}: block b{b}: parked {show_val(f,w)} in {loc_name(p,w)} was not preserved across call v{v}")
+}
+}
+}
+// 4. Verify no other value live across the call was clobbered by the park moves.
+for c in 0..holder.len(){
+let w=holder[c]
+if w>=0 and w!=v and not parked.contains(w){
+let ws=move_cells(p.kind[w],p.idx[w],p.wide[w])
+for mc in ws{
+if held.get(mc).unwrap_or(mc)!=mc{
+rep.add("internal error: register allocation: fn {name}: block b{b}: live {show_val(f,w)} in {cell_name(mc)} was clobbered around call v{v}")
+}
+}
+}
+}
+// 5. Verify the call result reached its destination intact.
+if not p.elided[v]{
+let vs=move_cells(p.kind[v],p.idx[v],p.wide[v])
+for c in vs{
+if held.get(c).unwrap_or(c)!=sym_ret{
+rep.add("internal error: register allocation: fn {name}: block b{b}: call result {show_val(f,v)} in {cell_name(c)} was overwritten or missing after call v{v}")
+}
+}
+}
 }
 /// The violations of the allocation of `p.f`, each one a message that starts with `internal error`; empty when the answer holds.
 pub fn check(p:Plan)->List[Str]{
@@ -317,6 +487,31 @@ rep.add("internal error: register allocation: fn {name}: {show_val(f,v)} lives i
 }
 }else{
 rep.add("internal error: register allocation: fn {name}: {show_val(f,v)} has no location")
+}
+}
+}
+// The domain of parked values (SP.6): each entry names a non-elided caller-saved value and a valid frame slot.
+var park_slot:List[Int]=[]
+for _v in 0..nv{
+park_slot.push(-1)
+}
+for pk in p.park{
+let pv=pk.0
+let ps=pk.1
+if pv<0 or pv>=nv{
+rep.add("internal error: register allocation: fn {name}: park entry names invalid value v{pv}")
+}else if p.elided[pv]{
+rep.add("internal error: register allocation: fn {name}: {show_val(f,pv)} is elided and cannot be parked")
+}else if park_slot[pv]>=0{
+rep.add("internal error: register allocation: fn {name}: {show_val(f,pv)} is listed twice in park")
+}else if not dangerous(p,pv){
+rep.add("internal error: register allocation: fn {name}: {show_val(f,pv)} lives in {loc_name(p,pv)} and does not need parking")
+}else{
+let n=if p.wide[pv]{2}else{1}
+if ps<0 or ps+n>p.slots{
+rep.add("internal error: register allocation: fn {name}: {show_val(f,pv)} is parked in slot {ps}, outside the frame of {p.slots} slots")
+}else{
+park_slot.set(pv,ps)
 }
 }
 }
@@ -439,18 +634,35 @@ rep.add("internal error: register allocation: fn {name}: block b{b}: the result 
 }
 }
 }
+var parked_here:List[Int]=[]
 if p.call[v]{
-for w in danger.to_list(){
+for w in danger.to_list().sorted(){
 if w!=v{
+if park_slot[w]>=0{
+parked_here.push(w)
+}else{
 rep.add("internal error: register allocation: fn {name}: block b{b}: {show_val(f,w)} is live across the call at v{v} and lives in {loc_name(p,w)}, which the call does not preserve")
+}
 }
 }
 }
 if p.inside[v]{
 for u in ops{
 if not p.elided[u]and dangerous(p,u){
+if park_slot[u]>=0{
+if not parked_here.contains(u){
+parked_here.push(u)
+}
+}else{
 rep.add("internal error: register allocation: fn {name}: block b{b}: {show_val(f,u)} is read after the call inside v{v} and lives in {loc_name(p,u)}, which the call does not preserve")
 }
+}
+}
+}
+if not parked_here.is_empty(){
+match p.call_steps.get(v){
+some(steps)=>check_call_park(p,b,v,parked_here,park_slot,holder,ops,steps,mut rep)
+none=>rep.add("internal error: register allocation: fn {name}: block b{b}: call v{v} has parked values live across it but no recorded save/reload moves")
 }
 }
 for c in cs{
@@ -459,6 +671,23 @@ holder.set(c,-1)
 }
 }
 danger.remove(v)
+}else if p.call[v]{
+var parked_here:List[Int]=[]
+for w in danger.to_list().sorted(){
+if w!=v{
+if park_slot[w]>=0{
+parked_here.push(w)
+}else{
+rep.add("internal error: register allocation: fn {name}: block b{b}: {show_val(f,w)} is live across the call at v{v} and lives in {loc_name(p,w)}, which the call does not preserve")
+}
+}
+}
+if not parked_here.is_empty(){
+match p.call_steps.get(v){
+some(steps)=>check_call_park(p,b,v,parked_here,park_slot,holder,ops,steps,mut rep)
+none=>rep.add("internal error: register allocation: fn {name}: block b{b}: call v{v} has parked values live across it but no recorded save/reload moves")
+}
+}
 }
 for u in ops{
 if not p.elided[u]{
@@ -601,17 +830,17 @@ let ds=move_cells(m.dk,m.di,m.wide)
 let ss=move_cells(m.sk,m.si,m.wide)
 for j in 0..ds.len(){
 if dsts.contains(ds[j])and held.get(ds[j]).unwrap_or(ds[j])!=ss[j]{
-return "internal error: register allocation: fn {name}: two moves of one parallel move write {cell_name(ds[j])}"
+return"internal error: register allocation: fn {name}: two moves of one parallel move write {cell_name(ds[j])}"
 }
 dsts.insert(ds[j])
 if held.get(ds[j]).unwrap_or(ds[j])!=ss[j]{
-return "internal error: register allocation: fn {name}: the parallel move `{show_move(m)}` leaves {cell_name(held.get(ds[j]).unwrap_or(ds[j]))} in {cell_name(ds[j])}, not the original {cell_name(ss[j])}"
+return"internal error: register allocation: fn {name}: the parallel move `{show_move(m)}` leaves {cell_name(held.get(ds[j]).unwrap_or(ds[j]))} in {cell_name(ds[j])}, not the original {cell_name(ss[j])}"
 }
 }
 }
 for c in written.to_list(){
 if not dsts.contains(c)and not scratch.contains(c)and not(c>=HIGH and scratch.contains(c-HIGH)){
-return "internal error: register allocation: fn {name}: a parallel move overwrites {cell_name(c)}, which is neither a destination nor a scratch register"
+return"internal error: register allocation: fn {name}: a parallel move overwrites {cell_name(c)}, which is neither a destination nor a scratch register"
 }
 }
 ""
@@ -626,7 +855,7 @@ for r in saved{
 want.push(r)
 }
 if pushed!=want{
-return "internal error: register allocation: fn {name}: the prologue pushes {pushed}, the allocation needs {want}"
+return"internal error: register allocation: fn {name}: the prologue pushes {pushed}, the allocation needs {want}"
 }
 var back:List[Int]=[]
 for r in saved.reversed(){
@@ -637,7 +866,7 @@ back.push(fp)
 }
 for e in popped{
 if e!=back{
-return "internal error: register allocation: fn {name}: an epilogue pops {e} (callee-saved registers and frame pointer), the prologue pushed {pushed}: it must restore {back}"
+return"internal error: register allocation: fn {name}: an epilogue pops {e} (callee-saved registers and frame pointer), the prologue pushed {pushed}: it must restore {back}"
 }
 }
 ""
