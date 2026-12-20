@@ -1,0 +1,283 @@
+// Host model of the kernel framebuffer console (`os/kernel/src/fb_console.sq`): the same cursor rules, the same cells, the same jump scrolling, drawn into a plain pixel list.
+// The kernel code cannot run on the host (it writes video memory by address), so this is the algorithm written once more, for tests: it shows that a boot log of any
+// length never READS the screen (`reads` stays 0: there is no read in the drawing code, `peek` is for tests and counts), that the screen is always what a fresh draw of the
+// cells would give, and what the old scroll (copy the screen up one line through reads) cost in reads. A pixel is `0x00RRGGBB`.
+use pkg.font8x16
+pub const BG:Int=0x00101824
+pub const FG:Int=0x00E6EEF8
+pub const MARGIN:Int=8
+pub const FLOOD_CELLS_640X480:U64=9838502845290129924
+pub const FLOOD_SCREEN_640X480:U64=13480948139075826481
+pub struct ConModel{
+pub w:Int
+pub h:Int
+pub stride:Int
+pub vram:List[Int]
+pub chars:List[Int]
+pub colors:List[Int]
+pub cols:Int
+pub rows:Int
+pub cx:Int
+pub cy:Int
+pub jumps:Int
+pub writes:Int
+pub reads:Int
+}
+pub fn new_model(w:Int,h:Int,stride:Int)->ConModel{
+let cols=(w-16)/8
+let rows=(h-16)/16
+var vram:List[Int]=[]
+var i=0
+while i<stride*h{
+vram.push(BG)
+i+=1
+}
+var chars:List[Int]=[]
+var colors:List[Int]=[]
+i=0
+while i<cols*rows{
+chars.push(0)
+colors.push(0)
+i+=1
+}
+ConModel{w:w,h:h,stride:stride,vram:vram,chars:chars,colors:colors,cols:cols,rows:rows,cx:MARGIN,cy:MARGIN,jumps:0,writes:0,reads:0}
+}
+fn vwrite(mut m:ConModel,x:Int,y:Int,px:Int){
+m.vram[y*m.stride+x]=px
+m.writes+=1
+}
+/// The only way to look at the screen, for tests: it counts. The drawing code below never calls it.
+pub fn peek(mut m:ConModel,x:Int,y:Int)->Int{
+m.reads+=1
+m.vram[y*m.stride+x]
+}
+fn glyph(mut m:ConModel,x:Int,y:Int,ch:Int,fg:Int,bg:Int){
+var r=0
+while r<16{
+let bits=font8x16.glyph8x16_row(ch,r).to[Int]()
+var c=0
+while c<8{
+let on=((bits>>(7-c))&1)!=0
+vwrite(mut m,x+c,y+r,if on{fg}else{bg})
+c+=1
+}
+r+=1
+}
+}
+fn clear_screen(mut m:ConModel){
+var y=0
+while y<m.h{
+var x=0
+while x<m.w{
+vwrite(mut m,x,y,BG)
+x+=1
+}
+y+=1
+}
+}
+fn redraw(mut m:ConModel){
+clear_screen(mut m)
+var row=0
+while row<m.rows{
+var col=0
+while col<m.cols{
+let i=row*m.cols+col
+let ch=m.chars[i]
+if ch!=0 and ch!=32{
+glyph(mut m,MARGIN+col*8,MARGIN+row*16,ch,m.colors[i],BG)
+}
+col+=1
+}
+row+=1
+}
+}
+fn scroll_jump(mut m:ConModel){
+var jump=m.rows/4
+if jump==0{
+jump=1
+}
+let keep=m.rows-jump
+let shift_by=jump*m.cols
+var i=0
+while i<keep*m.cols{
+m.chars[i]=m.chars[i+shift_by]
+m.colors[i]=m.colors[i+shift_by]
+i+=1
+}
+while i<m.rows*m.cols{
+m.chars[i]=0
+m.colors[i]=0
+i+=1
+}
+redraw(mut m)
+m.jumps+=1
+m.cy=MARGIN+keep*16
+}
+fn newline(mut m:ConModel){
+m.cx=MARGIN
+let ny=m.cy+16
+if ny+16>m.h-MARGIN{
+scroll_jump(mut m)
+}else{
+m.cy=ny
+}
+}
+pub fn put_char(mut m:ConModel,ch:Int,fg:Int){
+if ch==10{
+newline(mut m)
+return
+}
+if ch==13{
+return
+}
+if m.cx+8>m.w-MARGIN{
+newline(mut m)
+}
+let cx=m.cx
+let cy=m.cy
+glyph(mut m,cx,cy,ch,fg,BG)
+let col=(cx-MARGIN)/8
+let row=(cy-MARGIN)/16
+if col<m.cols and row<m.rows{
+m.chars[row*m.cols+col]=ch
+m.colors[row*m.cols+col]=fg
+}
+m.cx+=8
+}
+/// A line of text and its line feed, as the kernel's `fb_println`.
+pub fn println(mut m:ConModel,s:Str,fg:Int){
+var i=0
+while i<s.byte_len(){
+put_char(mut m,s.byte_at(i),fg)
+i+=1
+}
+put_char(mut m,10,fg)
+}
+/// FNV-1a over the pixels of the visible screen, row by row.
+pub fn fnv_screen(m:ConModel)->U64{
+var h:U64=0xcbf29ce484222325
+var y=0
+while y<m.h{
+var x=0
+while x<m.w{
+h=(h^m.vram[y*m.stride+x].to[U64]()).wrap_mul(0x100000001b3)
+x+=1
+}
+y+=1
+}
+h
+}
+/// FNV-1a over the cells (character, color, row by row): what the kernel prints after its flood so the two can be compared.
+pub fn fnv_cells(m:ConModel)->U64{
+var h:U64=0xcbf29ce484222325
+var i=0
+while i<m.cols*m.rows{
+h=(h^m.chars[i].to[U64]()).wrap_mul(0x100000001b3)
+h=(h^m.colors[i].to[U64]()).wrap_mul(0x100000001b3)
+i+=1
+}
+h
+}
+/// A fresh model with the same cells drawn at once: the screen a jump scroll or a redraw would give.
+pub fn fresh_from_cells(m:ConModel)->ConModel{
+var f=new_model(m.w,m.h,m.stride)
+f.chars=m.chars
+f.colors=m.colors
+redraw(mut f)
+f
+}
+/// The reads the old console made for `lines` lines of text on a screen `w` by `h`: each line past the last row copied the `h - 16` lines of pixels up by one, a 64-bit read of
+/// every pair of pixels (a stride of `w`).
+pub fn old_scroll_reads(w:Int,h:Int,lines:Int)->Int{
+let rows=(h-16)/16
+if lines<=rows{
+return 0
+}
+(lines-rows)*(h-16)*(w/2)
+}
+/// The flood the kernel test hook prints: line `n` is `FLOOD nnn` (three digits).
+pub fn flood_line(n:Int)->Str{
+"FLOOD {n/100}{(n/10)%10}{n%10}"
+}
+pub fn flood(mut m:ConModel,lines:Int){
+var n=0
+while n<lines{
+println(mut m,flood_line(n),FG)
+n+=1
+}
+}
+test"a short boot log does not scroll, its text is in the cells"{
+var m=new_model(256,160,256)
+println(mut m,"hello",FG)
+println(mut m,"world",FG)
+assert m.jumps==0
+assert m.chars[0]==104 and m.chars[4]==111
+assert m.chars[m.cols]==119
+assert m.cy==MARGIN+32
+}
+test"400 lines on 640x480: the screen is never read, the old scroll would have read millions of pixels"{
+var m=new_model(640,480,640)
+flood(mut m,400)
+assert m.reads==0
+// rows = 29: the quarter jump is 7 lines; the line feed that follows the 29th, 36th, ... line is the one that scrolls, so 400 lines scroll (400-29)/7+1 times
+assert m.rows==29
+assert m.jumps==(400-29)/7+1
+// the old console on a 1080p screen: 66 rows, every line past them copied 1064 lines of 960 pairs
+assert old_scroll_reads(1920,1080,400)==(400-66)*1064*960
+assert old_scroll_reads(1920,1080,40)==0
+// the last line sits one row above the cursor: FLOOD 399
+let row=(m.cy-MARGIN)/16-1
+assert m.chars[row*m.cols]==70
+assert m.chars[row*m.cols+6]==51
+assert m.chars[row*m.cols+7]==57
+assert m.chars[row*m.cols+8]==57
+assert m.chars[row*m.cols+9]==0
+// the checksums the kernel's flood hook prints and `os/tools/bootpath_test.sh` compares with the screendump (640x480, 400 lines)
+print("cells {fnv_cells(m)} screen {fnv_screen(m)}")
+assert fnv_cells(m)==FLOOD_CELLS_640X480
+assert fnv_screen(m)==FLOOD_SCREEN_640X480
+}
+test"the screen is always what a fresh draw of the cells gives (incremental draw == redraw), through every jump"{
+var m=new_model(192,128,192)
+var n=0
+while n<60{
+println(mut m,flood_line(n),FG)
+if n%11==0{
+let f=fresh_from_cells(m)
+assert fnv_screen(m)==fnv_screen(f)
+}
+n+=1
+}
+assert m.jumps>2
+let f=fresh_from_cells(m)
+assert fnv_screen(m)==fnv_screen(f)
+}
+test"a padded stride changes nothing visible"{
+var a=new_model(200,112,200)
+var b=new_model(200,112,232)
+flood(mut a,40)
+flood(mut b,40)
+assert fnv_screen(a)==fnv_screen(b)
+assert fnv_cells(a)==fnv_cells(b)
+}
+test"a long line wraps at the right margin and a carriage return draws nothing"{
+var m=new_model(160,96,160)
+// cols = 18, rows = 5
+assert m.cols==18 and m.rows==5
+var i=0
+while i<20{
+put_char(mut m,65,FG)
+i+=1
+}
+put_char(mut m,13,FG)
+assert m.chars[0]==65 and m.chars[17]==65
+assert m.chars[m.cols]==65 and m.chars[m.cols+1]==65
+assert m.chars[m.cols+2]==0
+}
+test"the smallest screens: one row of jump, no trap"{
+var m=new_model(64,64,64)
+flood(mut m,50)
+assert m.reads==0
+assert m.rows==3
+assert m.jumps>0
+}
