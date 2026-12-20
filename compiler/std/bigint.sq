@@ -5,6 +5,8 @@
 // the interpreter, every native target and `wasm`. `std.decimal` is built on it.
 const MASK:Int=0x3fffffff
 const BASE:Int=0x40000000
+// The digits a text is read in one quadratic step of (`parse_radix`); a longer one is halved.
+const PARSE_BLOCK:Int=1024
 const KARATSUBA:Int=40
 // 9.661: a number of 2^40 bits or more is `out of memory` on every back end (the limit of `siq topic bytes`), said before the result is built: 2^40 bits are 36,650,387,593 limbs (`MAX_LIMBS`).
 const MAX_LIMBS:Int=36650387593
@@ -402,6 +404,36 @@ out.push(acc)
 }
 bigint.make(false,bigint.mag_trim(out))
 }
+// The bit count of `base` when it is 2, 4, 8, 16 or 32, else 0.
+fn log2_of(base:Int)->Int{
+if base==2{1}else if base==4{2}else if base==8{3}else if base==16{4}else if base==32{5}else{0}
+}
+// The digits of `s` from byte `from` on, in a base of `bits` bits a digit, packed into limbs from the low end in one pass (a number of n digits costs n steps).
+fn parse_bits(s:Str,from:Int,neg:Bool,bits:Int)->Opt[bigint.Big]{
+var mag:List[Int]=[]
+var acc=0
+var have=0
+var j=s.byte_len()
+let base=1<<bits
+while j>from{
+j-=1
+let v=bigint.digit_value(s.byte_at(j))
+if v<0 or v>=base{
+return none
+}
+acc=acc|(v<<have)
+have+=bits
+if have>=30{
+mag.push(acc&bigint.MASK)
+acc=acc>>30
+have-=30
+}
+}
+if acc>0{
+mag.push(acc)
+}
+some(bigint.make(neg,bigint.mag_trim(mag)))
+}
 /// `s` read in `base` (2 to 36): an optional `+` or `-`, then one or more digits (letters of either case), nothing else.
 pub fn parse_radix(s:Str,base:Int)->Opt[bigint.Big]
 requires base>=2 and base<=36
@@ -416,21 +448,45 @@ i=1
 if i>=n{
 return none
 }
+let pow2=bigint.log2_of(base)
+if pow2>0{
+return bigint.parse_bits(s,i,neg,pow2)
+}
 var k=1
 var d=base
 while d*base<bigint.BASE{
 d*=base
 k+=1
 }
-var mag:List[Int]=[]
-var chunk=0
-var count=0
-while i<n{
-let v=bigint.digit_value(s.byte_at(i))
+for t in i..n{
+let v=bigint.digit_value(s.byte_at(t))
 if v<0 or v>=base{
 return none
 }
-chunk=chunk*base+v
+}
+if n-i<=bigint.PARSE_BLOCK{
+return some(bigint.make(neg,bigint.parse_school(s,i,n,base,k,d)))
+}
+// Past a block of digits: halve (the right part a block times a power of two long), so that the multiplications are Karatsuba's.
+var pows:List[List[Int]]=[]
+var p=[1]
+for _t in 0..bigint.PARSE_BLOCK{
+p=bigint.mag_mul_small(p,base,0)
+}
+pows.push(p)
+while(bigint.PARSE_BLOCK<<pows.len())<n-i{
+pows.push(bigint.mag_mul(pows[pows.len()-1],pows[pows.len()-1]))
+}
+some(bigint.make(neg,bigint.parse_halves(s,i,n,base,k,d,pows)))
+}
+// The digits `lo` to `hi` of `s` (all valid), `k` of them to a limb step `d`, a limb at a time: quadratic, for a block of digits.
+fn parse_school(s:Str,lo:Int,hi:Int,base:Int,k:Int,d:Int)->List[Int]{
+var mag:List[Int]=[]
+var chunk=0
+var count=0
+var i=lo
+while i<hi{
+chunk=chunk*base+bigint.digit_value(s.byte_at(i))
 count+=1
 if count==k{
 mag=bigint.mag_mul_small(mag,d,chunk)
@@ -442,7 +498,22 @@ i+=1
 if count>0{
 mag=bigint.mag_mul_small(mag,base**count,chunk)
 }
-some(bigint.make(neg,mag))
+mag
+}
+// The digits `lo` to `hi`: the left part times `base` to the length of the right one (`pows[j]` is `base^(PARSE_BLOCK*2^j)`), plus the right part.
+fn parse_halves(s:Str,lo:Int,hi:Int,base:Int,k:Int,d:Int,pows:List[List[Int]])->List[Int]{
+let n=hi-lo
+if n<=bigint.PARSE_BLOCK{
+return bigint.parse_school(s,lo,hi,base,k,d)
+}
+var j=0
+while(bigint.PARSE_BLOCK<<(j+1))<n{
+j+=1
+}
+let mid=hi-(bigint.PARSE_BLOCK<<j)
+let left=bigint.parse_halves(s,lo,mid,base,k,d,pows)
+let right=bigint.parse_halves(s,mid,hi,base,k,d,pows)
+bigint.mag_add(bigint.mag_mul(left,pows[j]),right)
 }
 /// `s` read in base 10: an optional sign and digits, nothing else (no spaces, no `_`).
 pub fn parse(s:Str)->Opt[bigint.Big]{

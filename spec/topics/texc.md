@@ -34,7 +34,7 @@ All take the texels as `Bytes` (rows from the top, no padding) and give the bloc
 ```
 texc.bc7(rgba, w, h, quality) -> Bytes     quality 0 fast, 1 good, 2 best
 texc.bc5(rg, w, h, quality) -> Bytes       rg: two bytes a texel, x then y (a tangent-space normal: rebuild z in the shader)
-texc.bc1(rgba, w, h, quality) -> Bytes     a texel with alpha under 128 is transparent black (three-colour blocks), alpha is dropped otherwise
+texc.bc1(rgba, w, h, quality) -> Bytes     a texel with alpha under 128 is transparent black (three-colour blocks), alpha is dropped otherwise; data shorter than w*h*4 and `levels` over the chain are panics
 texc.mips(src, w, h, ch, levels) -> List[Bytes]            the box-filtered chain, level 0 first (`ch` bytes a texel; the rule of `generate_mips`: 2 by 2 mean, rounded)
 texc.mips_bc7(rgba, w, h, levels, q) -> Bytes              the blocks of every level, level 0 first: what `write_image_mips` takes   (mips_bc5, mips_bc1 too)
 texc.decode_bc7/bc5/bc1(blocks, w, h) -> Bytes             RGBA (w*h*4), two channels (w*h*2), RGBA   texc.decode_bc7_block(b, at) -> 16 texels   texc.psnr(a, b) -> Float

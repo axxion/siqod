@@ -33,7 +33,7 @@ print(noise.hash2(10, 20, 1))
 hashes    hash1(x,seed) hash2(x,y,seed) hash3(x,y,z,seed) -> Int 0..4294967295 | unit2 unit3 -> Float 0.0..1.0
 value     value2(x,y,seed) value3(x,y,z,seed)      0.0..1.0, smooth random values on the integer lattice
 gradient  perlin2 perlin3 simplex2 simplex3        about -1.0..1.0, 0 on the lattice (perlin), no grid look (simplex)
-fractal   fbm2(x,y,seed,octaves) fbm3(x,y,z,seed,octaves)   octaves of perlin: x2 frequency, x0.5 amplitude, about -1..1
+fractal   fbm2(x,y,seed,octaves) fbm3(x,y,z,seed,octaves)   octaves (at most 64) of perlin: x2 frequency, x0.5 amplitude, about -1..1
           fbm2_with(x,y,seed,octaves,lacunarity,gain)  fbm3_with(...)
 voronoi   voronoi2(x,y,seed) voronoi3(x,y,z,seed) -> noise.Cell { dist edge id x y z }
 streams   noise.Mulberry32.new(seed) and noise.Rng64.new(seed): next_float() 0.0..1.0, below(n) 0..n, range(lo,hi), chance(p), gauss()

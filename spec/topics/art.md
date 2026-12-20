@@ -28,7 +28,7 @@ camera    art.camera(pitch_deg, dir, dirs, scale) (scale: art pixels per metre; 
 yaw       art.camera_yaw(pitch, yaw_deg, scale): any yaw (degrees clockwise from above; any number, art.norm_yaw wraps it; dirs 0)   cam.with_yaw(y)   art.fit_yaw(cam, bounds, margin) (holds it from every yaw)
           art.bake_yaw(cam, s, mats, look, yaw) -> Sprite !async: an exact re-bake, no blend. Yaw 360 k / dirs (dirs a power of 2) is direction k's sprite; yaw and yaw +- 360 are one sprite; `siq topic sprite` picks the nearest direction
           cam.nudge(dx, dy): the picture moved by pixels, the baked pivot with it: exact sub-pixel cels by re-baking (`sprite.draw_at` resamples one cel instead)
-materials art.Materials.new().set(id, r, g, b).glow(id, k).ground(id)   (ids of Sdf.material; colours 0 to 1; unset = grey)
+materials art.Materials.new().set(id, r, g, b).glow(id, k).ground(id)   (ids of Sdf.material, 0 to 65535; colours 0 to 1; unset = grey)
 picture   art.bake(cam, surfels, mats, look) -> Sprite !async   (= art.look(art.render(cam, surfels, mats), look))   art.bake_serial(..) look_serial render_serial
           art.render_mesh(cam, mesh, mats) -> Hi !async   (triangles with a z-buffer; also art.render_mesh_serial)
 batch     art.job(cam, surfels)   art.render_batch(jobs, mats) -> List[Hi] !async   art.bake_batch(jobs, mats, look) -> List[Sprite] !async (_serial too): each job's art.render / art.bake bytes, in order, at any thread count
