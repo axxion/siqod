@@ -92,3 +92,27 @@ fn the_fixed_tree_has_the_same_bits_on_webassembly() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(common::text(&o.stdout), golden(), "WebAssembly differs from the order of the definition");
 }
+
+#[test]
+fn vecx_tree_reduction_is_bit_equal_and_catches_mutant() {
+    let want = golden();
+    let vecx = common::build_exe("dot_tree_vecx", SRC, &["--opt=all,vecx", "--verify", "--verify-regs"])
+        .unwrap_or_else(|e| panic!("dot_tree vecx does not build:\n{e}"));
+    let o = common::run_exe(&vecx, &[]);
+    assert_eq!(common::text(&o.stdout), want, "vecx 2x F64x2 tree differs from the definition");
+    let dir = vecx.parent().unwrap().to_path_buf();
+    let sir = common::siq_in(&dir, &["sir", "dot_tree_vecx.sq", "--opt=all,vec,vecx"]);
+    assert_eq!(sir.status, 0, "{}", sir.stderr);
+    assert!(sir.stdout.contains("F64x2.load_unchecked.2") && sir.stdout.contains("F64x2.add"), "vecx must vectorize sum_tree/dot with 2x F64x2");
+    // Mutant: swaps a1 and a2 in the 2x F64x2 exit so merge order is (a0+a2)+(a1+a3).
+    let mdir = common::program("dot_tree_mut.sq", SRC);
+    let mexe = mdir.join("dot_tree_mut.exe");
+    let mexe_s = mexe.to_string_lossy().to_string();
+    let args = ["build", "dot_tree_mut.sq", "-o", mexe_s.as_str(), "--opt=all,vecx,vecmut_tree"];
+    let refused = common::siq_in(&mdir, &args);
+    assert_ne!(refused.status, 0, "vecmut_tree must be refused without SIQ_ALLOW_VEC_MUTANT");
+    let built = common::siq_in_env(&mdir, &args, "SIQ_ALLOW_VEC_MUTANT", std::ffi::OsStr::new("1"));
+    assert_eq!(built.status, 0, "{}{}", built.stdout, built.stderr);
+    let mo = common::run_exe(&mexe, &[]);
+    assert_ne!(common::text(&mo.stdout), want, "dot_tree golden did not catch vecmut_tree");
+}

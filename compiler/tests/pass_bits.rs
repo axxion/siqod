@@ -47,3 +47,19 @@ fn no_two_flags_of_the_passes_share_a_bit() {
     }
     assert!(count >= 40, "only {count} flags were found: the test no longer reads the constants");
 }
+
+/// A module that `opt.sq` uses cannot use `opt`, so `vecloop.sq` keeps its own copies of the bits it tests: they must be the bits of the same name in `opt.sq`.
+#[test]
+fn the_copies_of_the_bits_in_vecloop_are_those_of_opt() {
+    let opt: BTreeMap<String, u32> = flags("selfhost/src/opt.sq").into_iter().collect();
+    let text = std::fs::read_to_string(root().join("selfhost/src/vecloop.sq")).unwrap();
+    let mut seen = 0;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("const ") else { continue };
+        let Some((name, value)) = rest.split_once("=1<<") else { continue };
+        let bit: u32 = value.trim().parse().unwrap();
+        assert_eq!(opt.get(name), Some(&bit), "vecloop.sq: {name} is on bit {bit}, opt.sq has {:?}", opt.get(name));
+        seen += 1;
+    }
+    assert!(seen >= 5, "only {seen} copies were found");
+}

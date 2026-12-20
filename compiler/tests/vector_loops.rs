@@ -223,3 +223,125 @@ fn random_elementwise_bodies_are_bit_equal() {
     assert_eq!(run(&novec, &[]).stdout, want.stdout, "scalar native differs from the interpreter");
     assert_eq!(run(&vec, &[]).stdout, want.stdout, "vector native differs from the interpreter");
 }
+
+#[test]
+fn vecx_unroll_unique_neg_and_40_special_values_are_bit_equal() {
+    // 1. Existing 19-kernel corpus under `--opt=all,vec,vecx` with SIR + register verification.
+    let vecx = common::build_exe("vec_loops_vecx", SRC, &["--opt=all,vecx", "--verify", "--verify-regs"])
+        .unwrap_or_else(|e| panic!("vecx build failed:\n{e}"));
+    let dir = vecx.parent().unwrap().to_path_buf();
+    for seed in ["1", "7"] {
+        let want = common::siq_in(&dir, &["run", "vec_loops_vecx.sq", "--", "all", seed]);
+        assert_eq!(want.status, 0, "{}", want.stderr);
+        let got = run(&vecx, &["all", seed]);
+        assert_eq!(got.status, 0, "{}", got.stderr);
+        assert_eq!(got.stdout, want.stdout, "seed {seed}: vecx differs from interpreter");
+    }
+    // Check SIR emits hoisted List.unique and offset store_unique, and converges on --opt-again.
+    let sir1 = common::siq_in(&dir, &["sir", "vec_loops_vecx.sq", "--opt=all,vec,vecx"]);
+    assert_eq!(sir1.status, 0, "{}", sir1.stderr);
+    assert!(sir1.stdout.contains("List.unique"), "vecx must hoist List.unique");
+    assert!(sir1.stdout.contains("F64x2.store_unique.0") && sir1.stdout.contains("F64x2.store_unique.2"), "vecx must emit unrolled store_unique.0 and .2");
+    let sir2 = common::siq_in(&dir, &["sir", "vec_loops_vecx.sq", "--opt=all,vec,vecx", "--opt-again"]);
+    assert_eq!(sir2.status, 0, "{}", sir2.stderr);
+    assert_eq!(sir2.stdout, sir1.stdout, "second run of vecx passes changed SIR");
+
+    // 2. 40 special IEEE-754 values (NaNs, +/-0, subnormals, +/-inf, powers of 2, extremes) across lengths 0..70 and 10^6.
+    let special_src = r#"fn special40() -> List[Float] {
+    [
+        0.0, Float.from_bits(-9223372036854775807 - 1),
+        1.0, -1.0, 2.0, -2.0, 0.5, -0.5,
+        0.25, -0.25, 4.0, -4.0, 8.0, -8.0,
+        16.0, -16.0, 1024.0, -1024.0,
+        Float.from_bits(1), Float.from_bits((-9223372036854775807 - 1) | 1),
+        Float.from_bits(4503599627370495), Float.from_bits((-9223372036854775807 - 1) | 4503599627370495),
+        Float.from_bits(4503599627370496), Float.from_bits((-9223372036854775807 - 1) | 4503599627370496),
+        Float.from_bits(9218868437227405311), Float.from_bits(-2251799813685249),
+        Float.from_bits(9218868437227405312), Float.from_bits(-2251799813685248),
+        Float.from_bits(9221120237041090560), Float.from_bits(-1),
+        Float.from_bits(9221120237041090561), Float.from_bits(9221120237041090600),
+        1e-308, -1e-308, 1e308, -1e308,
+        1e-100, -1e-100, 1e100, -1e100
+    ]
+}
+fn fill_special(n: Int, shift: Int) -> List[Float] {
+    let sp = special40()
+    var out: List[Float] = []
+    for i in 0..n {
+        out.push(sp[(i + shift) % 40])
+    }
+    out
+}
+fn hash_bits(xs: List[Float]) -> Int {
+    var h = 1469598103934665603
+    for x in xs {
+        h = (h ^ x.bits()).wrap_mul(1099511628211)
+    }
+    h
+}
+fn k_saxpy(xs: List[Float], mut ys: List[Float], a: Float) {
+    for i in 0..ys.len() {
+        ys[i] = a * xs[i] + ys[i]
+    }
+}
+fn k_neg(xs: List[Float], mut ys: List[Float]) {
+    for i in 0..ys.len() {
+        ys[i] = -xs[i]
+    }
+}
+fn k_sub_div(xs: List[Float], mut ys: List[Float]) {
+    for i in 0..ys.len() {
+        ys[i] = (ys[i] - xs[i]) / 2.0
+    }
+}
+fn main() {
+    for n in 0..71 {
+        let xs = fill_special(n, 0)
+        var y1 = fill_special(n, 7)
+        let y1_alias = y1
+        k_saxpy(xs, mut y1, 0.5)
+        var y2 = fill_special(n, 13)
+        k_neg(xs, mut y2)
+        var y3 = fill_special(n, 19)
+        k_sub_div(xs, mut y3)
+        print("{n} {hash_bits(y1)} {hash_bits(y1_alias)} {hash_bits(y2)} {hash_bits(y3)} {xs.sum_tree().bits()} {xs.dot(y1_alias).bits()}")
+    }
+    // 10^6 length test for saxpy + neg + sum_tree + dot
+    let big_n = 1000000
+    let bx = fill_special(big_n, 0)
+    var by = fill_special(big_n, 11)
+    k_saxpy(bx, mut by, 0.25)
+    k_neg(bx, mut by)
+    print("big {hash_bits(by)} {bx.sum_tree().bits()} {bx.dot(by).bits()}")
+}
+"#;
+    let sp_vecx = common::build_exe("vecx_special40", special_src, &["--opt=all,vecx", "--verify", "--verify-regs"])
+        .unwrap_or_else(|e| panic!("special40 vecx build failed:\n{e}"));
+    let sp_novec = common::build_exe("vecx_special40_novec", special_src, &["--opt=all,novec"])
+        .unwrap_or_else(|e| panic!("special40 novec build failed:\n{e}"));
+    let o_vecx = run(&sp_vecx, &[]);
+    let o_novec = run(&sp_novec, &[]);
+    assert_eq!(o_vecx.status, 0, "{}", o_vecx.stderr);
+    assert_eq!(o_novec.status, 0, "{}", o_novec.stderr);
+    assert_eq!(o_vecx.stdout, o_novec.stdout, "40 special values: vecx differs from scalar novec");
+    assert_eq!(o_vecx.stdout.lines().count(), 72);
+}
+
+#[test]
+fn vecx_mutants_are_caught() {
+    let p = build("vec_loops_vecx_mut", SRC);
+    let want = interp(&p, "vec_loops_vecx_mut", &["all", "1"]);
+    // Unroll tail mutant: skips the 2-wide tail after the unrolled loop.
+    let unroll = build_mutant("vec_loops_unroll_mut", "--opt=all,vecx,vecmut_unroll");
+    let o = run(&unroll, &["all", "1"]);
+    assert_ne!(o.stdout, want.stdout, "the corpus did not catch vecmut_unroll");
+    // Existing tail and len mutants still caught under vecx.
+    let tail = build_mutant("vec_loops_vecx_tail", "--opt=all,vecx,vecmut_tail");
+    let ot = run(&tail, &["all", "1"]);
+    assert_ne!(ot.stdout, want.stdout, "the corpus did not catch vecmut_tail under vecx");
+    let len = build_mutant("vec_loops_vecx_len", "--opt=all,vecx,vecmut_len");
+    let right = interp(&p, "vec_loops_vecx_mut", &["trap", "zip_y", "9", "2"]);
+    assert_eq!(right.status, 101);
+    let ol = run(&len, &["trap", "zip_y", "9", "2"]);
+    assert!(ol.status != 101 || common::trap_message(&ol.stderr) != common::trap_message(&right.stderr), "the corpus did not catch vecmut_len under vecx: {}", ol.stderr);
+}
