@@ -4,6 +4,7 @@
 > - Do **not** write `siqodos.img` to any internal/system disk. Always verify the target USB stick's size and model before writing.
 > - **Disk Safety Status (P0 Complete):** Starting with Phase 13, SiqodOS NVMe, AHCI, and xHCI probes are **strictly READ-ONLY by default** on physical hardware (`NVME_RO_PROBE_OK`, `AHCI_RO_PROBE_OK`, `XHCI_RO_PROBE_OK`). A disk is written (and a `cas_fs` formatted) **only** inside a GPT partition of the dedicated SiqodOS CASFS type GUID (`SIQODOSCASFSPART`) on a disk that carries nothing but that partition and the ESP (the `PartitionGate`, `os/libs/hw_model/src/partition_gate.sq`); a disk with any other partition (another OS, data, an unknown type) is never approved, a model string or a marker file on the ESP approves nothing, and a probe never leaves PCI bus mastering switched on. There is no write opt-in file any more (`\SQDIR001\WRITE.OK` was retired).
 > - Even with P0 read-only guards active, **first-contact tests should still be run on a spare PC or with important internal disks unplugged/disabled in BIOS/UEFI** until you confirm `NVME_RO_PROBE_OK` / `AHCI_RO_PROBE_OK` on screen.
+> - **Laptop whose internal drive cannot be switched off in the firmware setup: put the empty file `\SQDIR001\NOSTOR.ON` on the stick.** The kernel then touches no NVMe, AHCI or virtio-blk controller (no register access, no reset, no bus mastering): `STORAGE_SKIPPED reason=NOSTOR.ON`, and the OS runs from the stick only. This is the documented default of the first real-PC run (`os/HARDWARE_BRINGUP.md` Section 4.2).
 
 Run these steps **only after** `bash os/tools/phase13_test.sh` passes under QEMU+OVMF.
 
@@ -12,7 +13,7 @@ Run these steps **only after** `bash os/tools/phase13_test.sh` passes under QEMU
 ## 10-Step First Real x86-64 PC Bring-Up Procedure
 
 ### 1. Safety Block First
-- Confirm the test PC holds **no irreplaceable data** (or unplug/disable internal NVMe/SATA drives in UEFI setup for the very first boot).
+- Confirm the test PC holds **no irreplaceable data** (or unplug/disable internal NVMe/SATA drives in UEFI setup for the very first boot; if the firmware cannot disable them, create `\SQDIR001\NOSTOR.ON` on the stick).
 - Verify the build you flashed is Phase 13+ (read-only probes by default; writes only inside the dedicated CASFS partition of a disk that holds nothing else but the ESP).
 
 ### 2. Pre-Flight UEFI Setup (Before Writing the USB Stick)
@@ -47,8 +48,8 @@ Read the fixed top-right **Stage Banner** and any red/amber `[ERR]` / `[WARN]` l
 | `STAGE 01/10 EARLY_IDT` | Early IDT / GOP init | Check if a red `FAULT` box appeared |
 | `STAGE 02/10 PCI_ENUM` | PCI bus 0..255 scan | Record last `pci:` line |
 | `STAGE 03/10 ACPI_WALK` | RSDP/XSDT/MADT/FADT/HPET/MCFG/DMAR | Check `ACPI_MADT_CPUS` & `ECAM_OK` |
-| `STAGE 04/10 NVME_PROBE` | Read-only NVMe Identify & sector 0 | Retry with NVMe disabled in BIOS if hung |
-| `STAGE 05/10 AHCI_PROBE` | Read-only AHCI BOHC/IDENTIFY/sector 0 | Check SATA mode is AHCI, not RAID |
+| `STAGE 04/10 NVME_PROBE` | Read-only NVMe Identify & sector 0 | Reboot with `\SQDIR001\NOSTOR.ON` on the stick (or NVMe disabled in BIOS) if hung; every wait of the probe is bounded (see "Device policy notes") |
+| `STAGE 05/10 AHCI_PROBE` | Read-only AHCI BOHC/IDENTIFY/sector 0 | Same; check SATA mode is AHCI, not RAID |
 | `STAGE 06/10 XHCI_PROBE` | Read-only xHCI cap/xECP inspection | Should never hang (no HCRST by default) |
 | `STAGE 07/10 APIC_CALIB` | x2APIC/xAPIC + 10 ms LAPIC calibration | Check HPET/PM timer values on screen |
 | `STAGE 08/10 NET_PROBE` | VirtIO-net (soft-fails as `NET_NONE` on PC) | Expected `[WARN] NET_NONE` on real PC |
@@ -115,3 +116,13 @@ Before booting on physical hardware, check which matrix row in `os/HARDWARE_MATR
 | USB keyboard behind an external USB hub | `M35` | Hub-attached keyboards are enumerated (route string, TT info) and log `XHCI_HID_KBD_OK ... route=0x<non-zero> hubs=1`; if a real hub misbehaves, plug the keyboard into a motherboard root port and read the `XHCI_ENUM_ERR step=` tag |
 | Headless / keyboard-less boot (no PS/2 and no USB keyboard) | `M36` | Logs `I8042_ABSENT_ACPI` and `[WARN] KBD_NONE` clearly, reaches `SHELL_READY` without hanging |
 | Foreign OS / data disks on NVMe, AHCI/SATA, or VirtIO | `M04`, `M05`, `M23`, `M37`, `M38` | `PartitionGate` denies writes (`gate=none`, zero bytes modified — SHA-256 unchanged) |
+| Laptop whose internal drive cannot be disabled | `devpolicy_test.sh S1/S2` | `NOSTOR.ON` -> `STORAGE_SKIPPED`, no controller access after the kernel banner (QEMU trace), all foreign disks byte-identical |
+
+---
+
+## Device policy notes (first real-PC blockers D3, D4, D7)
+
+### Storage skip (`NOSTOR.ON`) and bounded storage waits
+- `\SQDIR001\NOSTOR.ON` (also `NOSTOR.ON.txt`): `main.sq` neither scans for a virtio-blk device (that scan enables bus mastering) nor runs the NVMe and AHCI probes; `STORAGE_SKIPPED reason=NOSTOR.ON` is logged and the OS runs from the ESP (`ESP_ELF_LOAD_OK`). The PCI scan (`pci:` lines, `STORAGE_HIDDEN` hint) only reads configuration space. Without the file nothing changes.
+- Audit of every wait in the storage probes (`nvme_live.sq`, `ahci_live.sq`): all of them have an iteration or millisecond bound. Worst cases: NVMe `CSTS.RDY` waits used `CAP.TO` and could be 127.5 s each (twice per probe): now clamped to 10 s (`dev_policy.CTRL_WAIT_CAP_MS`); NVMe command wait 1 s; NVMe shutdown 200 ms; AHCI `BOHC` hand-off 100 ms (2 s with `BB`), port stop 2 x 500 ms, task-file wait 500 ms, command wait about 1 s per command, per port, per controller. A machine with many dead AHCI ports can therefore spend tens of seconds in the AHCI stage, but it cannot hang there.
+- `acpi_live.delay_us` is itself bounded by a guard of 200 million `pause` iterations per call. That bound exists for a timer that stops counting; one such call can take seconds, and a loop that calls it up to 1000 times would then take far too long. It is not a hang on any machine whose HPET or PM timer counts, and it was not changed here (every storage wait above is expressed in `delay_us` steps; if a real machine shows a stage that never ends with the timer values `ACPI_HPET_BASE`, `ACPI_PM_TMR` plausible, this is the place to look).

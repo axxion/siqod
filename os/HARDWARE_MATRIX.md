@@ -110,3 +110,22 @@ bash os/tools/matrix_test.sh --suite realpc --only M33,M34,M35,M36,M37,M38 --wor
 - **Caching of video memory (D8, reading only).** `FB_CACHE ... effective=<WC|UC|...>` reports the MTRR and PAT type of the framebuffer; no register is changed.
 
 Boot to `SHELL_READY` (QEMU TCG, 2 vCPUs, minimum of 3 runs, old console / new console, same compiler, shared host so noise of 0.1 s to 1 s): 800x600 3.51 / 3.50 s, 1920x1080 3.45 / 3.44 s, 2560x1600 3.57 / 3.62 s, virtio-vga 13.75 / 11.94 s. Under TCG a framebuffer read costs no more than a RAM read, so the time hardly moves; the old scroll would have read about 78 MB (800x600, 42 scrolls) and 57 MB (1080p, 7 scrolls) of video memory during that boot, the new console 0. The `GOP_*`, `FB_CACHE` and `SMP_TRAMP` lines are serial only: the desktop screendump tests (phases 14c and 16) look at the screen after the boot log has filled it and are sensitive to how many lines it holds.
+
+---
+
+## 7. Device-policy scenarios (`os/tools/devpolicy_test.sh`)
+
+These need ESP flag files, which the shipped image never contains, so they run from a copy of the staged ESP tree served as a FAT drive. Every attached foreign disk is hashed before and after.
+
+| ID | Machine | Flag files | What it proves |
+|---|---|---|---|
+| S1 | `q35` + foreign NVMe, AHCI (`ide.1`) and virtio-blk disks | `NOSTOR.ON` | `STORAGE_SKIPPED reason=NOSTOR.ON`, no `NVME_*`/`AHCI_*` probe marker, shell works from the ESP, disks byte-identical, and QEMU's own trace (NVMe MMIO, AHCI MMIO, virtio status writes, PCI config writes to those devices) shows **zero** accesses after the kernel banner |
+| S2 | same disks | none (control) | probes run (`NVME_RO_PROBE_OK`, `AHCI_RO_PROBE_OK`), the trace shows accesses after the banner (so S1's zero means something), disks byte-identical |
+| S3 | as S1, then `shutdown` | `NOSTOR.ON` | the power-off path touches no storage either (`POWER_FLUSH virtio=none`), trace still clean |
+
+```sh
+bash os/tools/devpolicy_test.sh                       # all scenarios (builds the staged ESP tree itself)
+bash os/tools/devpolicy_test.sh --only S1,S2          # storage skip and its control
+```
+
+The decision table of the keyboard path itself (every combination of FADT revision/bit, PS/2 probe result, flag files, controller vendor) is covered by host tests in `os/libs/hw_model/src/dev_policy.sq`; QEMU can only reach the silicon branch through `XHCI.TST`.

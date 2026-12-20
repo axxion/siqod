@@ -6,8 +6,9 @@ This guide walks through preparing, verifying, and booting SiqodOS on a real x86
 
 ## 1. Mandatory Safety Rules (Read Before Starting)
 
-1. **ALWAYS disable or physically disconnect all internal drives in BIOS/UEFI before booting.**
-   - Unplug internal NVMe/SATA drives or disable their M.2/SATA ports in UEFI Setup for your first real-PC test.
+1. **For the first real-PC boot, keep the kernel away from every storage controller: put the file `\SQDIR001\NOSTOR.ON` on the stick (Section 4.2), and where the firmware allows it also disable or disconnect the internal drives.**
+   - **Most laptops cannot switch the internal M.2/SATA drive off in UEFI Setup.** For them `NOSTOR.ON` is the safeguard: with it the kernel reads and writes no register of any NVMe, AHCI or virtio-blk controller, does not reset it and does not enable bus mastering on it (the log says `STORAGE_SKIPPED reason=NOSTOR.ON`), and the OS runs from the stick only. PCI configuration space is still read (the `pci:` lines), which touches no controller.
+   - Where it is possible, unplug internal NVMe/SATA drives or disable their M.2/SATA ports in UEFI Setup for your first real-PC test as well.
    - Even though SiqodOS probes NVMe, AHCI, and xHCI strictly **read-only** by default, physical isolation guarantees zero risk to your host operating system or personal data.
 2. **Understand the disk-write and ESP marker-file gates (current `origin/main`).**
    - **`\SQDIR001\WRITE.OK` and model-string gates have been REMOVED.** The kernel no longer reads `WRITE.OK` and no longer guesses QEMU vs. real hardware from drive model strings.
@@ -20,6 +21,7 @@ This guide walks through preparing, verifying, and booting SiqodOS on a real x86
 | Marker File (`\SQDIR001\...`) | Status in `origin/main` | Why / Effect |
 |---|---|---|
 | `WRITE.OK` | **REMOVED** (not read) | Replaced by `PartitionGate` structural GPT/GUID & `SQDIR001` verification. Do not create it anyway. |
+| `NOSTOR.ON` | **READ** (`dev_policy_live.sq`) | Present = no NVMe, AHCI or virtio-blk controller is touched at all (`STORAGE_SKIPPED reason=NOSTOR.ON`); the OS runs from the ESP only. Absent = the read-only storage probes run as before. **Put it on the stick for the first real-PC boot** (also accepted as `NOSTOR.ON.txt`, which is what a file manager that hides extensions makes). |
 | `XHCI.ON` | **STILL EXISTS** (`main.sq:2241`) | Absent = strictly read-only xHCI probe on non-QEMU silicon (`XHCI_RO_PROBE_OK ... bm=restored`), preserving BIOS SMM USB keyboard emulation. Present = runs `USBLEGSUP` handoff & live xHCI init. **Keep absent for first boot.** |
 | `STRICT.ON` | **STILL EXISTS** (`main.sq:2242`) | Absent = soft-fail warnings for missing VirtIO-net (`NET_NONE`), partial SMP (`SMP_PARTIAL`), or timer IRQ timeout (`SCHED_SKIPPED`). Present = hard `qemu_exit` failure on those conditions. **Keep absent for first boot.** |
 3. **NEVER use raw block-device writers (no Rufus, no Etcher, no `dd`, no `diskpart`).**
@@ -134,11 +136,16 @@ Complete every item **before** formatting or copying files to a USB flash drive:
        desktop_srv.elf
        desktop_cli.elf
    ```
-4. **Safety check:** Confirm that **NONE** of the following marker files exist inside `<USB_ROOT>\SQDIR001\`:
+4. **Create the storage-skip marker for the first real-PC boot** (an empty file; in PowerShell, with `E:` replaced by the verified USB drive letter, so that hidden file extensions cannot turn it into `NOSTOR.ON.txt`):
+   ```powershell
+   New-Item -ItemType File E:\SQDIR001\NOSTOR.ON
+   ```
+   It is not part of the generated image (the image never carries a flag file); you add it on the stick yourself.
+5. **Safety check:** Confirm that **NONE** of the following marker files exist inside `<USB_ROOT>\SQDIR001\`:
    - `XHCI.ON` (**MUST BE ABSENT** — still checked in `main.sq:2241`; keeps xHCI read-only to preserve BIOS USB keyboard emulation)
    - `STRICT.ON` (**MUST BE ABSENT** — still checked in `main.sq:2242`; allows offline boot without VirtIO-net)
    - `WRITE.OK` (**removed from kernel** — no longer read; `PartitionGate` governs all disk writes, keep absent anyway)
-5. **Integrity check:** Compare the SHA-256 of `<USB_ROOT>\EFI\BOOT\BOOTX64.EFI` against the `\EFI\BOOT\BOOTX64.EFI` line in `.\build\siqodos-esp.img.files.txt` (on Windows PowerShell, `Get-FileHash <USB_ROOT>\EFI\BOOT\BOOTX64.EFI -Algorithm SHA256`).
+6. **Integrity check:** Compare the SHA-256 of `<USB_ROOT>\EFI\BOOT\BOOTX64.EFI` against the `\EFI\BOOT\BOOTX64.EFI` line in `.\build\siqodos-esp.img.files.txt` (on Windows PowerShell, `Get-FileHash <USB_ROOT>\EFI\BOOT\BOOTX64.EFI -Algorithm SHA256`).
 6. Use **Safely Remove Hardware and Eject Media** before unplugging the USB drive.
 
 ---
@@ -147,7 +154,7 @@ Complete every item **before** formatting or copying files to a USB flash drive:
 
 1. Power on the target PC and enter **UEFI Setup** (typically `F2`, `Del`, `F10`, or `Esc`).
 2. Configure these settings:
-   - **Internal NVMe / SATA Drives:** **DISABLED** in UEFI Setup (or physically unplugged before powering on).
+   - **Internal NVMe / SATA Drives:** **DISABLED** in UEFI Setup or physically unplugged where that is possible; on a laptop that cannot do either, `NOSTOR.ON` (Section 4.2) keeps the kernel off the drive. **Do not change the SATA mode (AHCI / RAID / Intel RST / VMD).**
    - **Secure Boot:** **OFF / Disabled** (SiqodOS `BOOTX64.EFI` is unsigned).
    - **CSM / Legacy Boot:** **OFF / Disabled** (pure 64-bit UEFI mode).
    - **Fast Boot:** **OFF / Disabled** (ensures reliable USB detection and boot-menu access).
@@ -184,7 +191,7 @@ After `ExitBootServices`, the screen clears to the SiqodOS framebuffer console a
 | `STAGE 01/10 EARLY_IDT` | Early IDT and GOP console init | `[1 INFO] SiqodOS Phase 13 kernel up (RO probes + early IDT + <4G SMP + cap-checked)`, then, on the serial port only (the screen has a fixed number of lines and the desktop checks count on them), one `GOP_CAND` line per Graphics Output handle the firmware has (mode, stride, pixel format, why a handle is unusable), `GOP_CHOSEN idx=a/b ...` (which one the console draws on: a linear framebuffer, the console-out handle first, else the largest current mode; no mode is ever set), `FB_CACHE ... effective=WC` (or `UC`: video memory that is uncached is slow to write) |
 | `STAGE 02/10 PCI_ENUM` | PCI bus 0..255 enumeration | `pci:` lines listing host bridge, GPU, xHCI, NIC |
 | `STAGE 03/10 ACPI_WALK` | RSDP/XSDT/MADT/FADT/HPET/MCFG/DMAR | `ACPI_MADT_CPUS=...`, `ECAM_OK vid_did=0x...`, `MEM_SUMMARY ...` |
-| `STAGE 04/10 NVME_PROBE` | Read-only NVMe probe (`PartitionGate`) | Skipped if internal NVMe is disabled, or `NVME_RO_PROBE_OK ... gate=none bm=restored` |
+| `STAGE 04/10 NVME_PROBE` | Read-only NVMe probe (`PartitionGate`) | `STORAGE_SKIPPED reason=NOSTOR.ON` with the marker file (nothing is touched); skipped if internal NVMe is disabled; or `NVME_RO_PROBE_OK ... gate=none bm=restored` |
 | `STAGE 05/10 AHCI_PROBE` | Read-only AHCI probe (`PartitionGate`) | Skipped if internal SATA is disabled, or `AHCI_RO_PROBE_OK ... bm=restored` |
 | `STAGE 06/10 XHCI_PROBE` | Read-only xHCI probe | `XHCI_RO_PROBE_OK vid=0x... bar0=0x... bm=restored` or `KBD_PS2_FALLBACK_OK` |
 | `STAGE 07/10 APIC_CALIB` | x2APIC/xAPIC + LAPIC timer calibration | `LAPIC_CALIB_OK ticks_per_ms=...` |
