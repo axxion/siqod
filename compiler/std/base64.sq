@@ -11,6 +11,8 @@ base64.encode_bytes(s.to_bytes(),true)
 /// The Base64 text of bytes.
 pub fn encode_bytes(bytes:Bytes,url_safe:Bool)->Str{
 let abc=if url_safe{"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"}else{"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"}
+// Keep the alphabet as a local `Buf[U8]` so each lookup yields `U8` directly without per-byte `Int -> U8` range checks.
+let tbl:Buf[U8]=abc.to_bytes().to_buf()
 let n=bytes.len()
 let rest=n%3
 let whole=n-rest
@@ -18,29 +20,29 @@ var out:Buf[U8]=Buf.new(whole/3*4+(if rest==0{0}else if url_safe{rest+1}else{4})
 var i=0
 var o=0
 while i<whole{
-let w=(bytes[i]<<16)|(bytes[i+1]<<8)|bytes[i+2]
-out[o]=(abc.byte_at((w>>18)&63)&255).to[U8]()
-out[o+1]=(abc.byte_at((w>>12)&63)&255).to[U8]()
-out[o+2]=(abc.byte_at((w>>6)&63)&255).to[U8]()
-out[o+3]=(abc.byte_at(w&63)&255).to[U8]()
-i+=3
-o+=4
+let w=(bytes.byte_at(i)<<16)|(bytes.byte_at(i.wrap_add(1))<<8)|bytes.byte_at(i.wrap_add(2))
+out[o]=tbl[(w>>18)&63]
+out[o.wrap_add(1)]=tbl[(w>>12)&63]
+out[o.wrap_add(2)]=tbl[(w>>6)&63]
+out[o.wrap_add(3)]=tbl[w&63]
+i=i.wrap_add(3)
+o=o.wrap_add(4)
 }
 if rest==1{
-let w=bytes[i]<<16
-out[o]=(abc.byte_at((w>>18)&63)&255).to[U8]()
-out[o+1]=(abc.byte_at((w>>12)&63)&255).to[U8]()
+let w=bytes.byte_at(i)<<16
+out[o]=tbl[(w>>18)&63]
+out[o.wrap_add(1)]=tbl[(w>>12)&63]
 if not url_safe{
-out[o+2]=61
-out[o+3]=61
+out[o.wrap_add(2)]=61
+out[o.wrap_add(3)]=61
 }
 }else if rest==2{
-let w=(bytes[i]<<16)|(bytes[i+1]<<8)
-out[o]=(abc.byte_at((w>>18)&63)&255).to[U8]()
-out[o+1]=(abc.byte_at((w>>12)&63)&255).to[U8]()
-out[o+2]=(abc.byte_at((w>>6)&63)&255).to[U8]()
+let w=(bytes.byte_at(i)<<16)|(bytes.byte_at(i.wrap_add(1))<<8)
+out[o]=tbl[(w>>18)&63]
+out[o.wrap_add(1)]=tbl[(w>>12)&63]
+out[o.wrap_add(2)]=tbl[(w>>6)&63]
 if not url_safe{
-out[o+3]=61
+out[o.wrap_add(3)]=61
 }
 }
 out.to_bytes().text_unchecked()
@@ -61,11 +63,27 @@ some(s)=>ok(s)
 none=>err("the decoded bytes are not UTF-8 text")
 }
 }
-/// The bytes `text` encodes, when it is canonical Base64 (RFC 4648 sections 3.2, 3.3 and 3.5): the standard alphabet or the URL one, not a mixture of the two; no character outside the alphabet
-/// (white space too); `=` only at the end and exactly as many as complete the last group of four, or none (the form without padding that `encode_url` writes); a length that no bytes make (one character
-/// more than a multiple of four); and the unused bits of the last character zero (`QR==` is no encoding of `A`: only `QQ==` is). The error names the first bad byte or says what is wrong with the whole.
-/// A reader of files that people write (a PEM block with line breaks, a URI with a padding that is not complete) is `decode_bytes_lenient`.
-pub fn decode_bytes(text:Str)->Res[Bytes,Str]{
+// Local 256-entry reverse table for canonical Base64: bits 0..5 hold the 6-bit value, bit 24 marks `+`/`/` (standard), bit 25 marks `-`/`_` (URL),
+// and bit 26 marks any other byte (invalid or `=`). Placing flags at bit 24+ keeps `(v0 << 18) | (v1 << 12) | (v2 << 6) | v3` clean in bits 0..23
+// without masking each entry.
+fn make_dec_table()->Buf[Int]{
+var dec:Buf[Int]=Buf.new(256)
+dec.fill(67108864)
+for k in 0..26{
+dec[65+k]=k
+dec[97+k]=26+k
+}
+for k in 0..10{
+dec[48+k]=52+k
+}
+dec[43]=62|16777216
+dec[47]=63|16777216
+dec[45]=62|33554432
+dec[95]=63|33554432
+dec
+}
+// Exact byte-by-byte canonical validator used for short inputs and whenever the fast 4-byte loop flags an error, preserving exact error messages and positions.
+fn decode_bytes_slow(text:Str)->Res[Bytes,Str]{
 let classes="         !!  !                  !          n n odefghijklm   \"   0123456789:;<=>?@ABCDEFGHI    o JKLMNOPQRSTUVWXYZ[\\]^_`abc     "
 var out:Buf[U8]=Buf.new(text.byte_len()/4*3+3)
 var count=0
@@ -119,17 +137,142 @@ return err("Base64 text whose last character has bits that no byte uses set")
 }
 ok(out.slice(0,count).to_bytes())
 }
+/// The bytes `text` encodes, when it is canonical Base64 (RFC 4648 sections 3.2, 3.3 and 3.5): the standard alphabet or the URL one, not a mixture of the two; no character outside the alphabet
+/// (white space too); `=` only at the end and exactly as many as complete the last group of four, or none (the form without padding that `encode_url` writes); a length that no bytes make (one character
+/// more than a multiple of four); and the unused bits of the last character zero (`QR==` is no encoding of `A`: only `QQ==` is). The error names the first bad byte or says what is wrong with the whole.
+/// A reader of files that people write (a PEM block with line breaks, a URI with a padding that is not complete) is `decode_bytes_lenient`.
+pub fn decode_bytes(text:Str)->Res[Bytes,Str]{
+let n=text.byte_len()
+if n==0{
+return ok(Bytes.of([]))
+}
+if n<16{
+return base64.decode_bytes_slow(text)
+}
+var trail_pad=0
+if text.byte_at(n-1)==61{
+trail_pad=1
+if text.byte_at(n-2)==61{
+trail_pad=2
+}
+}
+let data_len=n-trail_pad
+let rem=data_len&3
+if rem==1 or(trail_pad>0 and(n&3)!=0){
+return base64.decode_bytes_slow(text)
+}
+let groups=data_len>>2
+let main_end=groups<<2
+let out_len=groups*3+(if rem==2{1}else if rem==3{2}else{0})
+let dec=base64.make_dec_table()
+var out:Buf[U8]=Buf.new(out_len)
+var i=0
+var o=0
+var flags=0
+while i<main_end{
+let v0=dec[text.byte_at(i)]
+let v1=dec[text.byte_at(i.wrap_add(1))]
+let v2=dec[text.byte_at(i.wrap_add(2))]
+let v3=dec[text.byte_at(i.wrap_add(3))]
+flags=flags|v0|v1|v2|v3
+let w=(v0<<18)|(v1<<12)|(v2<<6)|v3
+out[o]=((w>>16)&255).to[U8]()
+out[o.wrap_add(1)]=((w>>8)&255).to[U8]()
+out[o.wrap_add(2)]=(w&255).to[U8]()
+i=i.wrap_add(4)
+o=o.wrap_add(3)
+}
+var bad_tail=false
+if rem==2{
+let v0=dec[text.byte_at(i)]
+let v1=dec[text.byte_at(i.wrap_add(1))]
+flags=flags|v0|v1
+if(v1&15)!=0{
+bad_tail=true
+}
+out[o]=(((v0<<2)|((v1&63)>>4))&255).to[U8]()
+}else if rem==3{
+let v0=dec[text.byte_at(i)]
+let v1=dec[text.byte_at(i.wrap_add(1))]
+let v2=dec[text.byte_at(i.wrap_add(2))]
+flags=flags|v0|v1|v2
+if(v2&3)!=0{
+bad_tail=true
+}
+out[o]=(((v0<<2)|((v1&63)>>4))&255).to[U8]()
+out[o.wrap_add(1)]=(((v1<<4)|((v2&63)>>2))&255).to[U8]()
+}
+if(flags&67108864)!=0 or(flags&50331648)==50331648 or bad_tail{
+return base64.decode_bytes_slow(text)
+}
+ok(out.to_bytes())
+}
 /// The bytes `text` encodes, read as much as it can be: either alphabet (and both in one text), white space anywhere (a PEM block, a MIME body), the padding missing or incomplete, and the unused bits
 /// of the last character whatever they are. A character that is no Base64 and no white space, a character after the padding and a length that no bytes make are errors. `decode_bytes` is the
 /// canonical reader.
 pub fn decode_bytes_lenient(text:Str)->Res[Bytes,Str]{
+let n=text.byte_len()
+if n==0{
+return ok(Bytes.of([]))
+}
+if n>=16{
+// Fast path for clean unspaced input (common for tokens and payloads); any whitespace, padding in the middle, or error falls back to the lenient loop.
+var trail_pad=0
+if text.byte_at(n-1)==61{
+trail_pad=1
+if text.byte_at(n-2)==61{
+trail_pad=2
+}
+}
+let data_len=n-trail_pad
+let rem=data_len&3
+if rem!=1{
+let groups=data_len>>2
+let main_end=groups<<2
+let out_len=groups*3+(if rem==2{1}else if rem==3{2}else{0})
+let dec=base64.make_dec_table()
+var out:Buf[U8]=Buf.new(out_len)
+var i=0
+var o=0
+var flags=0
+while i<main_end{
+let v0=dec[text.byte_at(i)]
+let v1=dec[text.byte_at(i.wrap_add(1))]
+let v2=dec[text.byte_at(i.wrap_add(2))]
+let v3=dec[text.byte_at(i.wrap_add(3))]
+flags=flags|v0|v1|v2|v3
+let w=(v0<<18)|(v1<<12)|(v2<<6)|v3
+out[o]=((w>>16)&255).to[U8]()
+out[o.wrap_add(1)]=((w>>8)&255).to[U8]()
+out[o.wrap_add(2)]=(w&255).to[U8]()
+i=i.wrap_add(4)
+o=o.wrap_add(3)
+}
+if rem==2{
+let v0=dec[text.byte_at(i)]
+let v1=dec[text.byte_at(i.wrap_add(1))]
+flags=flags|v0|v1
+out[o]=(((v0<<2)|((v1&63)>>4))&255).to[U8]()
+}else if rem==3{
+let v0=dec[text.byte_at(i)]
+let v1=dec[text.byte_at(i.wrap_add(1))]
+let v2=dec[text.byte_at(i.wrap_add(2))]
+flags=flags|v0|v1|v2
+out[o]=(((v0<<2)|((v1&63)>>4))&255).to[U8]()
+out[o.wrap_add(1)]=(((v1<<4)|((v2&63)>>2))&255).to[U8]()
+}
+if(flags&67108864)==0{
+return ok(out.to_bytes())
+}
+}
+}
 let classes="         !!  !                  !          n n odefghijklm   \"   0123456789:;<=>?@ABCDEFGHI    o JKLMNOPQRSTUVWXYZ[\\]^_`abc     "
-var out:Buf[U8]=Buf.new(text.byte_len()/4*3+3)
+var out:Buf[U8]=Buf.new(n/4*3+3)
 var count=0
 var acc=0
 var bits=0
 var pad=0
-for i in 0..text.byte_len(){
+for i in 0..n{
 let b=text.byte_at(i)
 // One class per byte: 48 and above is the value plus 48, `!` is white space, `"` is padding, a space is no Base64.
 let t=if b<128{classes.byte_at(b)}else{32}
