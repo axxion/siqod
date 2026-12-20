@@ -114,7 +114,7 @@ return true
 }
 if arg0==3{
 // Invoke full Ring 0 panic screen + COM1 + persistent RAM record, then halt for PPM screendump
-crash_live.handle_ring0_panic_nopanic(gs.addr(),232,430,431,1,235,80,78,0xFFFF880000109999,0xFFFF880000110EE0,0x00000000DEADBEEF,x86.read_cr3(),0x42,x86.read_rflags(),0)
+crash_live.handle_ring0_panic_nopanic(gs.addr(),232,430,431,1,235,236,465,80,78,0xFFFF880000109999,0xFFFF880000110EE0,0x00000000DEADBEEF,x86.read_cr3(),0x42,x86.read_rflags(),0)
 while true{
 x86.cli()
 x86.hlt()
@@ -175,6 +175,7 @@ cp "$TMP/sec_nocap_test.elf" "$TMP/esp_test/SQDIR001/sec_nocap.elf"
 # the guest writes `\SQDIR001\BOOTLOG.TXT` into a `fat:rw:` directory; Profile B2 starts from a pristine copy (a directory left by an
 # aborted run made OVMF fail to load the image)
 cp -a "$TMP/esp_test" "$TMP/esp_test_b2"
+cp -a "$TMP/esp_test" "$TMP/esp_test_b3"
 
 cp "$OVMF_VARS" "$TMP/ovmf_vars.fd"
 
@@ -405,5 +406,98 @@ if grep -Fq -- "PREV_PANIC vec=#PN" "$SERIAL_B2" && grep -Fq -- "DMESG_PREV boot
 else
   echo "  PASS Profile B2 (PPM panic screen verified; note: QEMU OVMF system_reset did not preserve reserved RAM across reset — persistent RAM warm-reboot rotation is verified by host model tests in os/libs/klog/src/persist.sq)"
 fi
+
+# ---- Profile B3: the same panic screen on a VirtIO-GPU display (`GPU.ON`): the panic path must flush it to the host ----
+echo "      Profile B3 (Test/Fuzz): GOP-less VirtIO-GPU display (GPU.ON): panic screen reaches the host display (gpu_panic_flush_nopanic)..."
+SERIAL_B3="$TMP/serial_b3.log"
+PPM_B3="$TMP/panic_screen_gpu.ppm"
+: > "$SERIAL_B3"
+cp "$OVMF_VARS" "$TMP/ovmf_vars_b3.fd"
+: > "$TMP/esp_test_b3/SQDIR001/GPU.ON"
+(
+  if wait_for_pattern "$SERIAL_B3" "SHELL_READY" 1; then
+    sleep 0.15
+    send_cmd_line "panic3"
+  fi
+  if wait_for_pattern "$SERIAL_B3" "=== END KERNEL PANIC ===" 1; then
+    sleep 1.0
+    printf "screendump %s\n" "$PPM_B3"
+    sleep 1.0
+  fi
+  printf "quit\n"
+  sleep 3
+) | timeout "$QEMU_TIMEOUT" "$QEMU_BIN" \
+  -machine q35 -cpu qemu64,+smep,+smap -m 2048 -smp 2 \
+  -boot menu=off -vga none -device virtio-gpu-pci -display none -no-reboot -nic none \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+  -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+  -drive if=pflash,format=raw,file="$TMP/ovmf_vars_b3.fd" \
+  -drive format=raw,file="fat:rw:$TMP/esp_test_b3" \
+  -serial "file:$SERIAL_B3" \
+  -monitor stdio >/dev/null 2>&1 || true
+if ! grep -Fq "VIRTIO_GPU_2D_OK" "$SERIAL_B3"; then
+  echo "  FAIL Profile B3 (the VirtIO-GPU driver did not come up)"
+  exit 1
+fi
+python3 - "$PPM_B3" <<'PYEOF'
+import sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    data = f.read()
+assert data.startswith(b"P6\n"), "Not a P6 PPM"
+idx = 3
+tokens = []
+while len(tokens) < 3:
+    while idx < len(data) and data[idx] in b" \t\r\n":
+        idx += 1
+    if data[idx:idx+1] == b"#":
+        while idx < len(data) and data[idx] != 10:
+            idx += 1
+        continue
+    start = idx
+    while idx < len(data) and data[idx] not in b" \t\r\n":
+        idx += 1
+    tokens.append(int(data[start:idx]))
+idx += 1
+w, h, maxv = tokens
+rgb = data[idx:]
+assert len(rgb) >= w * h * 3, f"Truncated PPM: {len(rgb)} < {w*h*3}"
+
+hdr_red = 0
+hdr_white = 0
+hdr_yellow = 0
+body_bg = 0
+body_white = 0
+for y in range(48):
+    row_off = y * w * 3
+    for x in range(w):
+        r, g, b = rgb[row_off + x*3], rgb[row_off + x*3 + 1], rgb[row_off + x*3 + 2]
+        if (r, g, b) == (0x99, 0x1B, 0x1B):
+            hdr_red += 1
+        elif (r, g, b) == (0xFF, 0xFF, 0xFF):
+            hdr_white += 1
+        elif (r, g, b) == (0xFD, 0xE0, 0x47):
+            hdr_yellow += 1
+for y in range(56, min(h, 400)):
+    row_off = y * w * 3
+    for x in range(min(w, 600)):
+        r, g, b = rgb[row_off + x*3], rgb[row_off + x*3 + 1], rgb[row_off + x*3 + 2]
+        if (r, g, b) == (0x45, 0x0A, 0x0A):
+            body_bg += 1
+        elif (r, g, b) == (0xFF, 0xFF, 0xFF):
+            body_white += 1
+
+print(f"  PPM {w}x{h}: hdr_red={hdr_red} hdr_white={hdr_white} hdr_yellow={hdr_yellow} body_bg={body_bg} body_white={body_white}")
+assert hdr_red > 10000, f"Expected bright-red panic header bar, got {hdr_red}"
+assert hdr_white > 1000, f"Expected 2x white 'KERNEL PANIC' glyphs in header, got {hdr_white}"
+assert hdr_yellow > 150, f"Expected 2x yellow '#PN' vector glyphs in header, got {hdr_yellow}"
+assert body_bg > 50000, f"Expected dark-red panic backdrop, got {body_bg}"
+assert body_white > 1000, f"Expected white register/backtrace text in body, got {body_white}"
+PYEOF
+if [ $? -ne 0 ]; then
+  echo "  FAIL Profile B3 (the panic screen did not reach the VirtIO-GPU display: no flush)"
+  exit 1
+fi
+echo "  PASS Profile B3 (VirtIO-GPU: PPM panic screen verified after gpu_panic_flush_nopanic)"
 
 echo "H7_PANIC_DIAG_TEST_PASS"

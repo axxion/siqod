@@ -1,0 +1,711 @@
+// Live Ring 0 VirtIO 1.2 GPU 2D Driver (`os/kernel/src/gpu_live.sq`, VirtIO 1.2 §5.7).
+// Selected ONLY when UEFI GOP framebuffer is absent OR `\SQDIR001\GPU.ON` is present on the ESP.
+// Provides:
+//   - PCI discovery for vendor 0x1AF4, device 0x1050 (Modern VirtIO-GPU)
+//   - VirtIO 1.2 feature negotiation (`VIRTIO_F_VERSION_1`) and controlq (queue 0) setup
+//   - `GET_DISPLAY_INFO`, `RESOURCE_CREATE_2D`, `ATTACH_BACKING`, `SET_SCANOUT`,
+//     `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `DETACH_BACKING`, `RESOURCE_UNREF`
+//   - 2 MiB-aligned backing framebuffer compatible with `ui_live.fb_map_for_process` & `fb_console`
+//   - Clean surface recreation on resolution change (no resource leaks, rejects 0/oversized dims)
+use std.x86
+use mm.buddy
+use hw_model.virtio_pci_cap
+use hw_model.virtio_gpu
+use pkg.pci_live
+use pkg.fb_console
+use pkg.phase6_ipc
+use pkg.iommu_live
+const GPU_STATE_MAGIC:U64=0x5649525447505532
+const GPU_CTRL_QSIZE:U64=16
+const GPU_POLL_LIMIT:Int=5000000
+const PAGE_2M_MASK:U64=0x1FFFFF
+// Persistent 4 KiB state page (`gpu_state_pa`, U64 words):
+const GST_MAGIC:Int=0
+const GST_ACTIVE:Int=1
+const GST_COMMON_PA:Int=2
+const GST_NOTIFY_PA:Int=3
+const GST_NMULT:Int=4
+const GST_DEVICE_PA:Int=5
+const GST_CTRL_NOFF:Int=6
+const GST_VQ_PA:Int=7
+const GST_QSIZE:Int=8
+const GST_AVAIL_OFF:Int=9
+const GST_USED_OFF:Int=10
+const GST_AVAIL_IDX:Int=11
+const GST_LAST_USED:Int=12
+const GST_CMD_PA:Int=13
+const GST_FB_PA:Int=14
+const GST_FB_CAP_BYTES:Int=15
+const GST_WIDTH:Int=16
+const GST_HEIGHT:Int=17
+const GST_RES_ID:Int=18
+const GST_NEXT_RES_ID:Int=19
+const GST_SCANOUT_ID:Int=20
+const GST_PRESENT_CNT:Int=21
+const GST_RESIZE_CNT:Int=22
+const GST_BDF:Int=23
+fn zero_page(pa:U64)!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(pa)
+var i=0
+while i<512{
+p.offset(i).write_volatile(0)
+i+=1
+}
+}
+}
+fn put_desc(vq_pa:U64,idx:U64,addr:U64,len:U32,flags:U16,next:U16)!unsafe{
+unsafe{
+let base=vq_pa+idx*16
+let p_addr:Ptr[U64]=Ptr.from_addr(base)
+let p_len:Ptr[U32]=Ptr.from_addr(base+8)
+let p_flg:Ptr[U16]=Ptr.from_addr(base+12)
+let p_nxt:Ptr[U16]=Ptr.from_addr(base+14)
+p_addr.write_volatile(addr)
+p_len.write_volatile(len)
+p_flg.write_volatile(flags)
+p_nxt.write_volatile(next)
+}
+}
+/// Scan PCI buses 0..255 for VirtIO-GPU modern device (vendor 0x1AF4, device 0x1050).
+pub fn find_virtio_gpu_pci()->Opt[(U8,U8,U8)]!ring0!unsafe{
+var b=0
+while b<256{
+let bu=b.to[U8]()
+var d=0
+while d<32{
+let du=d.to[U8]()
+let id0=pci_live.pci_read32(bu,du,0,0x00)
+if(id0&0xFFFF)!=0xFFFF{
+let hdr0=((pci_live.pci_read32(bu,du,0,0x0C)>>16)&0xFF).to[U8]()
+let max_f=if(hdr0&0x80)!=0{8}else{1}
+var f=0
+while f<max_f{
+let fu=f.to[U8]()
+let idf=if f==0{id0}else{pci_live.pci_read32(bu,du,fu,0x00)}
+if idf==0x10501AF4{
+return some((bu,du,fu))
+}
+f+=1
+}
+}
+d+=1
+}
+b+=1
+}
+none
+}
+/// Execute one synchronous controlq command (request bytes -> response bytes) with bounded spin timeout.
+fn gpu_exec_cmd(st:Ptr[U64],req:List[U8],resp_len:Int)->Res[List[U8],Str]!ring0!unsafe{
+if req.len()==0 or req.len()>2048 or resp_len<virtio_gpu.CTRL_HDR_SIZE or resp_len>2048{
+return err("virtio-gpu: invalid controlq command/response length")
+}
+unsafe{
+let vq_pa=st.offset(GST_VQ_PA).read_volatile()
+let qsize=st.offset(GST_QSIZE).read_volatile()
+let avail_off=st.offset(GST_AVAIL_OFF).read_volatile()
+let used_off=st.offset(GST_USED_OFF).read_volatile()
+let cmd_pa=st.offset(GST_CMD_PA).read_volatile()
+let notify_pa=st.offset(GST_NOTIFY_PA).read_volatile()
+let nmult=st.offset(GST_NMULT).read_volatile()
+let ctrl_noff=st.offset(GST_CTRL_NOFF).read_volatile()
+let req_p:Ptr[U8]=Ptr.from_addr(cmd_pa)
+var i=0
+while i<req.len(){
+req_p.offset(i).write_volatile(req[i])
+i+=1
+}
+let resp_pa=cmd_pa+2048
+let resp_p:Ptr[U8]=Ptr.from_addr(resp_pa)
+i=0
+while i<resp_len{
+resp_p.offset(i).write_volatile(0)
+i+=1
+}
+// 2-descriptor chain: desc 0 = RO request, desc 1 = RW response
+put_desc(vq_pa,0,cmd_pa,req.len().to[U32](),1,1)
+put_desc(vq_pa,1,resp_pa,resp_len.to[U32](),2,0)
+let aidx=st.offset(GST_AVAIL_IDX).read_volatile()
+let slot=aidx%qsize
+let p_aring:Ptr[U16]=Ptr.from_addr(vq_pa+avail_off+4+slot*2)
+p_aring.write_volatile(0)
+let next_aidx=(aidx+1)&0xFFFF
+let p_aidx:Ptr[U16]=Ptr.from_addr(vq_pa+avail_off+2)
+p_aidx.write_volatile(next_aidx.to[U16]())
+st.offset(GST_AVAIL_IDX).write_volatile(next_aidx)
+let db:Ptr[U16]=Ptr.from_addr(notify_pa+ctrl_noff*nmult)
+db.write_volatile(0)
+let last_used=st.offset(GST_LAST_USED).read_volatile().to[U16]()
+let p_uidx:Ptr[U16]=Ptr.from_addr(vq_pa+used_off+2)
+var spins=0
+while p_uidx.read_volatile()==last_used and spins<GPU_POLL_LIMIT{
+x86.pause()
+spins+=1
+}
+if p_uidx.read_volatile()==last_used{
+return err("virtio-gpu: controlq response timeout")
+}
+let next_used=(last_used.to[U64]()+1)&0xFFFF
+st.offset(GST_LAST_USED).write_volatile(next_used)
+var out:List[U8]=[]
+i=0
+while i<resp_len{
+out.push(resp_p.offset(i).read_volatile())
+i+=1
+}
+ok(out)
+}
+}
+fn gpu_cmd_nodata(st:Ptr[U64],req:List[U8])->Res[(),Str]!ring0!unsafe{
+let raw=gpu_exec_cmd(st,req,virtio_gpu.CTRL_HDR_SIZE)?
+virtio_gpu.decode_nodata_resp(raw)
+}
+fn clear_fb_bg(fb_pa:U64,w:U32,h:U32)!unsafe{
+unsafe{
+let dst:Ptr[U32]=Ptr.from_addr(fb_pa)
+let total=w.to[U64]()*h.to[U64]()
+let bg=fb_console.COLOR_BG_U32
+var i:U64=0
+while i<total{
+dst.offset(i.to[Int]()).write_volatile(bg)
+i+=1
+}
+}
+}
+fn update_fb_state(fb_state_addr:U64,fb_pa:U64,w:U32,h:U32)!unsafe{
+if fb_state_addr==0{
+return
+}
+unsafe{
+let fbs:Ptr[U64]=Ptr.from_addr(fb_state_addr)
+fbs.offset(fb_console.FB_BASE).write_volatile(fb_pa)
+fbs.offset(fb_console.FB_WIDTH).write_volatile(w.to[U64]())
+fbs.offset(fb_console.FB_HEIGHT).write_volatile(h.to[U64]())
+fbs.offset(fb_console.FB_STRIDE).write_volatile(w.to[U64]())
+fbs.offset(fb_console.FB_FORMAT).write_volatile(1)
+fbs.offset(fb_console.FB_CX).write_volatile(fb_console.FB_MARGIN)
+fbs.offset(fb_console.FB_CY).write_volatile(fb_console.FB_MARGIN)
+}
+}
+/// Cleanly detach scanout, detach backing, and unref the active resource (prevents host resource leaks).
+fn teardown_active_resource(st:Ptr[U64])!ring0!unsafe{
+unsafe{
+let old_id=st.offset(GST_RES_ID).read_volatile().to[U32]()
+let sid=st.offset(GST_SCANOUT_ID).read_volatile().to[U32]()
+if old_id==0{
+return
+}
+let zero_r=virtio_gpu.GpuRect{x:0,y:0,width:0,height:0}
+match virtio_gpu.encode_set_scanout(sid,0,zero_r){
+ok(req)=>{let _=gpu_cmd_nodata(st,req)}
+err(_)=>{}
+}
+match virtio_gpu.encode_resource_detach_backing(old_id){
+ok(req)=>{let _=gpu_cmd_nodata(st,req)}
+err(_)=>{}
+}
+match virtio_gpu.encode_resource_unref(old_id){
+ok(req)=>{let _=gpu_cmd_nodata(st,req)}
+err(_)=>{}
+}
+st.offset(GST_RES_ID).write_volatile(0)
+}
+}
+/// Create a 2D B8G8R8X8 resource, attach backing memory, bind scanout, update `fb_state`, and flush.
+fn create_and_bind_surface(st:Ptr[U64],fb_state_addr:U64,w:U32,h:U32)->Res[U32,Str]!ring0!unsafe{
+unsafe{
+let fb_pa=st.offset(GST_FB_PA).read_volatile()
+let cap_bytes=st.offset(GST_FB_CAP_BYTES).read_volatile()
+let scanout_id=st.offset(GST_SCANOUT_ID).read_volatile().to[U32]()
+let bytes=virtio_gpu.validate_display_dims(w,h,cap_bytes)?
+var next_id=st.offset(GST_NEXT_RES_ID).read_volatile().to[U32]()
+if next_id==0{
+next_id=1
+}
+let res_id=next_id
+var adv=next_id.wrap_add(1)
+if adv==0{
+adv=1
+}
+st.offset(GST_NEXT_RES_ID).write_volatile(adv.to[U64]())
+let create_req=virtio_gpu.encode_resource_create_2d(res_id,virtio_gpu.FORMAT_B8G8R8X8_UNORM,w,h)?
+gpu_cmd_nodata(st,create_req)?
+let attach_req=virtio_gpu.encode_resource_attach_backing(res_id,[virtio_gpu.GpuMemEntry{addr:fb_pa,length:bytes.to[U32]()}])?
+match gpu_cmd_nodata(st,attach_req){
+ok(_)=>{}
+err(e)=>{
+match virtio_gpu.encode_resource_unref(res_id){
+ok(u)=>{let _=gpu_cmd_nodata(st,u)}
+err(_)=>{}
+}
+return err(e)
+}
+}
+let full_rect=virtio_gpu.GpuRect{x:0,y:0,width:w,height:h}
+let scan_req=virtio_gpu.encode_set_scanout(scanout_id,res_id,full_rect)?
+match gpu_cmd_nodata(st,scan_req){
+ok(_)=>{}
+err(e)=>{
+match virtio_gpu.encode_resource_detach_backing(res_id){
+ok(d)=>{let _=gpu_cmd_nodata(st,d)}
+err(_)=>{}
+}
+match virtio_gpu.encode_resource_unref(res_id){
+ok(u)=>{let _=gpu_cmd_nodata(st,u)}
+err(_)=>{}
+}
+return err(e)
+}
+}
+clear_fb_bg(fb_pa,w,h)
+st.offset(GST_RES_ID).write_volatile(res_id.to[U64]())
+st.offset(GST_WIDTH).write_volatile(w.to[U64]())
+st.offset(GST_HEIGHT).write_volatile(h.to[U64]())
+update_fb_state(fb_state_addr,fb_pa,w,h)
+let xfer_req=virtio_gpu.encode_transfer_to_host_2d(res_id,full_rect,0)?
+gpu_cmd_nodata(st,xfer_req)?
+let flush_req=virtio_gpu.encode_resource_flush(res_id,full_rect)?
+gpu_cmd_nodata(st,flush_req)?
+st.offset(GST_PRESENT_CNT).write_volatile(st.offset(GST_PRESENT_CNT).read_volatile().wrap_add(1))
+ok(res_id)
+}
+}
+/// Probe and initialize VirtIO-GPU 2D device.
+/// `fb_raw_pa` / `fb_raw_bytes` must provide at least 10 MiB so a 2 MiB-aligned 8.29+ MiB backing store fits.
+/// Returns `(log_line, gpu_state_pa)` on success.
+pub fn probe_and_init_gpu(mut pm:buddy.BuddyPmm,fb_state_addr:U64,fb_raw_pa:U64,fb_raw_bytes:U64)->Res[(Str,U64),Str]!ring0!unsafe{
+let bdf_opt=find_virtio_gpu_pci()
+let bdf=match bdf_opt{
+some(t)=>t
+none=>return err("virtio-gpu PCI device (1af4:1050) not found")
+}
+let bus=bdf.0
+let dev=bdf.1
+let func=bdf.2
+let aligned_fb=(fb_raw_pa+PAGE_2M_MASK)&~PAGE_2M_MASK
+let align_pad=aligned_fb-fb_raw_pa
+if fb_raw_pa==0 or fb_raw_bytes<=align_pad{
+return err("virtio-gpu: backing buffer too small")
+}
+let fb_cap=fb_raw_bytes-align_pad
+if fb_cap<virtio_gpu.MAX_FB_BYTES{
+return err("virtio-gpu: aligned backing buffer smaller than 1080p capacity")
+}
+let saved_cmd=pci_live.pci_cmd_save(bus,dev,func)
+let mptr=match pci_live.resolve_virtio_modern(bus,dev,func){
+ok(p)=>p
+err(e)=>{
+let _=pci_live.pci_cmd_restore(bus,dev,func,saved_cmd)
+return err(e)
+}
+}
+unsafe{
+let mp:Ptr[U64]=Ptr.from_addr(mptr)
+let common=mp.offset(0).read()
+let notify=mp.offset(1).read()
+let nmult=mp.offset(2).read()
+let device_pa=mp.offset(3).read()
+let p_df_sel:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DEV_FEAT_SEL)
+let p_df:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DEV_FEAT)
+let p_dr_sel:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DRV_FEAT_SEL)
+let p_dr:Ptr[U32]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DRV_FEAT)
+let p_st:Ptr[U8]=Ptr.from_addr(common+virtio_pci_cap.COMMON_DEV_STATUS)
+let p_qs:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_SELECT)
+let p_qsz:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_SIZE)
+let p_qen:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_ENABLE)
+let p_qnoff:Ptr[U16]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_NOTIFY_OFF)
+let p_qd:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DESC)
+let p_qr:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DRIVER)
+let p_qv:Ptr[U64]=Ptr.from_addr(common+virtio_pci_cap.COMMON_Q_DEVICE)
+// 1. Reset device
+p_st.write_volatile(0)
+var rspins=0
+while p_st.read_volatile()!=0 and rspins<100000{
+x86.pause()
+rspins+=1
+}
+// 2. ACK | DRIVER
+p_st.write_volatile(virtio_pci_cap.VIRTIO_STATUS_ACK|virtio_pci_cap.VIRTIO_STATUS_DRIVER)
+// 3. Negotiate VIRTIO_F_VERSION_1 (bit 32 = bit 0 of feature word 1)
+p_df_sel.write_volatile(1)
+let dev_feat_hi=p_df.read_volatile()
+if(dev_feat_hi&virtio_pci_cap.VIRTIO_F_VERSION_1_HI)==0{
+p_st.write_volatile(0)
+let _=pci_live.pci_cmd_restore(bus,dev,func,saved_cmd)
+return err("virtio-gpu: device does not advertise VIRTIO_F_VERSION_1")
+}
+p_dr_sel.write_volatile(0)
+p_dr.write_volatile(0)
+p_dr_sel.write_volatile(1)
+p_dr.write_volatile(virtio_pci_cap.VIRTIO_F_VERSION_1_HI)
+// 4. FEATURES_OK + verify readback
+let f_ok:U8=virtio_pci_cap.VIRTIO_STATUS_ACK|virtio_pci_cap.VIRTIO_STATUS_DRIVER|virtio_pci_cap.VIRTIO_STATUS_FEATURES_OK
+p_st.write_volatile(f_ok)
+if(p_st.read_volatile()&virtio_pci_cap.VIRTIO_STATUS_FEATURES_OK)==0{
+p_st.write_volatile(0)
+let _=pci_live.pci_cmd_restore(bus,dev,func,saved_cmd)
+return err("virtio-gpu: device rejected negotiated features")
+}
+// 5. Configure controlq (queue 0)
+p_qs.write_volatile(0)
+let max_q=p_qsz.read_volatile().to[U64]()
+if max_q<2{
+p_st.write_volatile(0)
+let _=pci_live.pci_cmd_restore(bus,dev,func,saved_cmd)
+return err("virtio-gpu: controlq size < 2")
+}
+let qsize:U64=if max_q>=GPU_CTRL_QSIZE{GPU_CTRL_QSIZE}else{max_q}
+p_qsz.write_volatile(qsize.to[U16]())
+let ctrl_noff=p_qnoff.read_volatile().to[U64]()
+let vq_pa=buddy.alloc(mut pm,0)?
+let cmd_pa=buddy.alloc(mut pm,0)?
+let state_pa=buddy.alloc(mut pm,0)?
+zero_page(vq_pa)
+zero_page(cmd_pa)
+// the queue, the command page and the backing buffer of the surface: reachable for the device through its own IOMMU domain when `IOMMU.ON` is set
+iommu_live.map_pci_dma(bus,dev,func,vq_pa,4096)
+iommu_live.map_pci_dma(bus,dev,func,cmd_pa,4096)
+iommu_live.map_pci_dma(bus,dev,func,aligned_fb,fb_cap)
+zero_page(state_pa)
+let avail_off=qsize*16
+let used_off=(avail_off+6+2*qsize+3)&~3
+p_qd.write_volatile(vq_pa)
+p_qr.write_volatile(vq_pa+avail_off)
+p_qv.write_volatile(vq_pa+used_off)
+p_qen.write_volatile(1)
+// 6. DRIVER_OK
+p_st.write_volatile(f_ok|virtio_pci_cap.VIRTIO_STATUS_DRIVER_OK)
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+st.offset(GST_MAGIC).write_volatile(GPU_STATE_MAGIC)
+st.offset(GST_ACTIVE).write_volatile(1)
+st.offset(GST_COMMON_PA).write_volatile(common)
+st.offset(GST_NOTIFY_PA).write_volatile(notify)
+st.offset(GST_NMULT).write_volatile(nmult)
+st.offset(GST_DEVICE_PA).write_volatile(device_pa)
+st.offset(GST_CTRL_NOFF).write_volatile(ctrl_noff)
+st.offset(GST_VQ_PA).write_volatile(vq_pa)
+st.offset(GST_QSIZE).write_volatile(qsize)
+st.offset(GST_AVAIL_OFF).write_volatile(avail_off)
+st.offset(GST_USED_OFF).write_volatile(used_off)
+st.offset(GST_AVAIL_IDX).write_volatile(0)
+st.offset(GST_LAST_USED).write_volatile(0)
+st.offset(GST_CMD_PA).write_volatile(cmd_pa)
+st.offset(GST_FB_PA).write_volatile(aligned_fb)
+st.offset(GST_FB_CAP_BYTES).write_volatile(fb_cap)
+st.offset(GST_RES_ID).write_volatile(0)
+st.offset(GST_NEXT_RES_ID).write_volatile(1)
+st.offset(GST_SCANOUT_ID).write_volatile(0)
+st.offset(GST_PRESENT_CNT).write_volatile(0)
+st.offset(GST_RESIZE_CNT).write_volatile(0)
+let bdf_u64=(bus.to[U64]()<<8)|(dev.to[U64]()<<3)|func.to[U64]()
+st.offset(GST_BDF).write_volatile(bdf_u64)
+// 7. Query GET_DISPLAY_INFO and bind initial scanout
+let di_raw=match gpu_exec_cmd(st,virtio_gpu.encode_get_display_info(),virtio_gpu.RESP_DISPLAY_INFO_SIZE){
+ok(r)=>r
+err(e)=>{
+st.offset(GST_ACTIVE).write_volatile(0)
+p_st.write_volatile(0)
+let _=pci_live.pci_cmd_restore(bus,dev,func,saved_cmd)
+return err(e)
+}
+}
+let modes=match virtio_gpu.decode_display_info(di_raw){
+ok(m)=>m
+err(e)=>{
+st.offset(GST_ACTIVE).write_volatile(0)
+p_st.write_volatile(0)
+let _=pci_live.pci_cmd_restore(bus,dev,func,saved_cmd)
+return err(e)
+}
+}
+let prim=match virtio_gpu.pick_primary_display(modes,fb_cap){
+ok(p)=>p
+err(e)=>{
+st.offset(GST_ACTIVE).write_volatile(0)
+p_st.write_volatile(0)
+let _=pci_live.pci_cmd_restore(bus,dev,func,saved_cmd)
+return err(e)
+}
+}
+st.offset(GST_SCANOUT_ID).write_volatile(prim.0.to[U64]())
+let res_id=match create_and_bind_surface(st,fb_state_addr,prim.1.width,prim.1.height){
+ok(rid)=>rid
+err(e)=>{
+st.offset(GST_ACTIVE).write_volatile(0)
+p_st.write_volatile(0)
+let _=pci_live.pci_cmd_restore(bus,dev,func,saved_cmd)
+return err(e)
+}
+}
+let msg="VIRTIO_GPU_2D_OK bdf={bus.hex()}:{dev.hex()}.{func.hex()} scanout={prim.0} mode={prim.1.width}x{prim.1.height} res={res_id} fb=0x{aligned_fb.hex()}"
+ok((msg,state_pa))
+}
+}
+/// Writes `v` as a little-endian 32 bit word at `pa`.
+fn put32_np(pa:U64,v:U32)!unsafe!noalloc!nopanic{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(pa)
+p.write_volatile(v)
+}
+}
+/// The low 32 bits of word `idx` of the state page (`!nopanic` allows no `to`: the word is read through a pointer of the narrower type).
+fn state_lo32_np(st:Ptr[U64],idx:Int)->U32!unsafe!noalloc!nopanic{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(st.offset(idx).addr())
+p.read_volatile()
+}
+}
+/// The low 16 bits of word `idx` of the state page.
+fn state_lo16_np(st:Ptr[U64],idx:Int)->U16!unsafe!noalloc!nopanic{
+unsafe{
+let p:Ptr[U16]=Ptr.from_addr(st.offset(idx).addr())
+p.read_volatile()
+}
+}
+/// Submits the request in the command page (`req_len` bytes) with a response of 24 bytes behind it on the control queue and polls for the
+/// completion (bounded). The same two-descriptor chain as `gpu_exec_cmd`, without a list and without a division (`qsize` is a power of two).
+fn gpu_submit_np(st:Ptr[U64],req_len:U32)->Bool!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let vq_pa=st.offset(GST_VQ_PA).read_volatile()
+let qsize=st.offset(GST_QSIZE).read_volatile()
+let avail_off=st.offset(GST_AVAIL_OFF).read_volatile()
+let used_off=st.offset(GST_USED_OFF).read_volatile()
+let cmd_pa=st.offset(GST_CMD_PA).read_volatile()
+let notify_pa=st.offset(GST_NOTIFY_PA).read_volatile()
+let nmult=st.offset(GST_NMULT).read_volatile()
+let ctrl_noff=st.offset(GST_CTRL_NOFF).read_volatile()
+if vq_pa==0 or cmd_pa==0 or qsize==0 or(qsize&(qsize.wrap_sub(1)))!=0{
+return false
+}
+let resp_pa=cmd_pa.wrap_add(2048)
+var i:U64=0
+while i<24{
+let rp:Ptr[U8]=Ptr.from_addr(resp_pa.wrap_add(i))
+rp.write_volatile(0)
+i=i.wrap_add(1)
+}
+let d0:Ptr[U64]=Ptr.from_addr(vq_pa)
+d0.write_volatile(cmd_pa)
+put32_np(vq_pa.wrap_add(8),req_len)
+let f0:Ptr[U16]=Ptr.from_addr(vq_pa.wrap_add(12))
+f0.write_volatile(1)
+let n0:Ptr[U16]=Ptr.from_addr(vq_pa.wrap_add(14))
+n0.write_volatile(1)
+let d1:Ptr[U64]=Ptr.from_addr(vq_pa.wrap_add(16))
+d1.write_volatile(resp_pa)
+put32_np(vq_pa.wrap_add(24),24)
+let f1:Ptr[U16]=Ptr.from_addr(vq_pa.wrap_add(28))
+f1.write_volatile(2)
+let n1:Ptr[U16]=Ptr.from_addr(vq_pa.wrap_add(30))
+n1.write_volatile(0)
+let aidx=st.offset(GST_AVAIL_IDX).read_volatile()
+let slot=aidx&(qsize.wrap_sub(1))
+let p_aring:Ptr[U16]=Ptr.from_addr(vq_pa.wrap_add(avail_off).wrap_add(4).wrap_add(slot.wrap_mul(2)))
+p_aring.write_volatile(0)
+let next_aidx=aidx.wrap_add(1)&0xFFFF
+st.offset(GST_AVAIL_IDX).write_volatile(next_aidx)
+let p_aidx:Ptr[U16]=Ptr.from_addr(vq_pa.wrap_add(avail_off).wrap_add(2))
+p_aidx.write_volatile(state_lo16_np(st,GST_AVAIL_IDX))
+let db:Ptr[U16]=Ptr.from_addr(notify_pa.wrap_add(ctrl_noff.wrap_mul(nmult)))
+db.write_volatile(0)
+let last_used=state_lo16_np(st,GST_LAST_USED)
+let p_uidx:Ptr[U16]=Ptr.from_addr(vq_pa.wrap_add(used_off).wrap_add(2))
+var spins:U64=0
+while p_uidx.read_volatile()==last_used and spins<5000000{
+x86.pause()
+spins=spins.wrap_add(1)
+}
+if p_uidx.read_volatile()==last_used{
+return false
+}
+st.offset(GST_LAST_USED).write_volatile(st.offset(GST_LAST_USED).read_volatile().wrap_add(1)&0xFFFF)
+let rt:Ptr[U32]=Ptr.from_addr(resp_pa)
+rt.read_volatile()==virtio_gpu.RESP_OK_NODATA
+}
+}
+/// Panic path (H7 with I6): shows the panic screen on a VirtIO-GPU display. The panic page is drawn into the RAM backing buffer, which the host
+/// shows only after `TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH`, so without this nothing of it is seen. `!noalloc !nopanic`: it builds both
+/// commands in place in the preallocated command page and uses the queue as it is. The caller has switched to the kernel page tables (the device
+/// registers are above the first GiB). Returns false when there is no active surface or the host did not answer; nothing else can be done then.
+pub fn gpu_panic_flush_nopanic(gpu_pa:U64)->Bool!ring0!unsafe!noalloc!nopanic{
+if gpu_pa==0{
+return false
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(gpu_pa)
+if st.offset(GST_MAGIC).read_volatile()!=GPU_STATE_MAGIC or st.offset(GST_ACTIVE).read_volatile()==0{
+return false
+}
+let res_id=state_lo32_np(st,GST_RES_ID)
+let w=state_lo32_np(st,GST_WIDTH)
+let h=state_lo32_np(st,GST_HEIGHT)
+let cmd_pa=st.offset(GST_CMD_PA).read_volatile()
+if res_id==0 or w==0 or h==0 or cmd_pa==0{
+return false
+}
+var i:U64=0
+while i<64{
+let zp:Ptr[U8]=Ptr.from_addr(cmd_pa.wrap_add(i))
+zp.write_volatile(0)
+i=i.wrap_add(1)
+}
+// TRANSFER_TO_HOST_2D: header (24), rect (16), offset (8), resource id (4), padding (4)
+put32_np(cmd_pa,virtio_gpu.CMD_TRANSFER_TO_HOST_2D)
+put32_np(cmd_pa.wrap_add(32),w)
+put32_np(cmd_pa.wrap_add(36),h)
+put32_np(cmd_pa.wrap_add(48),res_id)
+if not gpu_submit_np(st,56){
+return false
+}
+i=0
+while i<64{
+let zp2:Ptr[U8]=Ptr.from_addr(cmd_pa.wrap_add(i))
+zp2.write_volatile(0)
+i=i.wrap_add(1)
+}
+// RESOURCE_FLUSH: header (24), rect (16), resource id (4), padding (4)
+put32_np(cmd_pa,virtio_gpu.CMD_RESOURCE_FLUSH)
+put32_np(cmd_pa.wrap_add(32),w)
+put32_np(cmd_pa.wrap_add(36),h)
+put32_np(cmd_pa.wrap_add(40),res_id)
+gpu_submit_np(st,48)
+}
+}
+/// Present damaged rectangle `(x, y, w, h)` to the VirtIO-GPU host via `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH`.
+/// Must be called with kernel CR3 active (so MMIO BARs above 1 GiB are mapped).
+pub fn gpu_present(gpu_pa:U64,x:U64,y:U64,w:U64,h:U64)->Bool!ring0!unsafe{
+if gpu_pa==0{
+return false
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(gpu_pa)
+if st.offset(GST_MAGIC).read_volatile()!=GPU_STATE_MAGIC or st.offset(GST_ACTIVE).read_volatile()==0{
+return false
+}
+let res_id=st.offset(GST_RES_ID).read_volatile().to[U32]()
+let fb_w=st.offset(GST_WIDTH).read_volatile().to[U32]()
+let fb_h=st.offset(GST_HEIGHT).read_volatile().to[U32]()
+if res_id==0 or x>0xFFFFFFFF or y>0xFFFFFFFF or w>0xFFFFFFFF or h>0xFFFFFFFF{
+return false
+}
+let rect=virtio_gpu.GpuRect{x:x.to[U32](),y:y.to[U32](),width:w.to[U32](),height:h.to[U32]()}
+if virtio_gpu.validate_rect_in_bounds(rect,fb_w,fb_h).is_err(){
+return false
+}
+let off=((y*fb_w.to[U64]()+x)*4)
+let xfer=match virtio_gpu.encode_transfer_to_host_2d(res_id,rect,off){
+ok(r)=>r
+err(_)=>return false
+}
+if gpu_cmd_nodata(st,xfer).is_err(){
+return false
+}
+let fl=match virtio_gpu.encode_resource_flush(res_id,rect){
+ok(r)=>r
+err(_)=>return false
+}
+if gpu_cmd_nodata(st,fl).is_err(){
+return false
+}
+st.offset(GST_PRESENT_CNT).write_volatile(st.offset(GST_PRESENT_CNT).read_volatile().wrap_add(1))
+true
+}
+}
+/// Flush the entire active VirtIO-GPU framebuffer.
+pub fn gpu_present_full(gpu_pa:U64)->Bool!ring0!unsafe{
+if gpu_pa==0{
+return false
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(gpu_pa)
+if st.offset(GST_MAGIC).read_volatile()!=GPU_STATE_MAGIC or st.offset(GST_ACTIVE).read_volatile()==0{
+return false
+}
+let w=st.offset(GST_WIDTH).read_volatile()
+let h=st.offset(GST_HEIGHT).read_volatile()
+gpu_present(gpu_pa,0,0,w,h)
+}
+}
+/// Poll VirtIO-GPU display_info (or apply explicit `(req_w, req_h)` if non-zero) and recreate
+/// the 2D resource cleanly when dimensions change.
+/// Writes `[width, height, resized_flag, res_id]` (32 bytes) into `out_pa` if non-zero.
+/// Must be called with kernel CR3 active.
+pub fn gpu_poll_resize(gpu_pa:U64,fb_state_addr:U64,req_w:U64,req_h:U64,out_pa:U64)->U64!ring0!unsafe{
+if gpu_pa==0{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(gpu_pa)
+if st.offset(GST_MAGIC).read_volatile()!=GPU_STATE_MAGIC or st.offset(GST_ACTIVE).read_volatile()==0{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let dev_pa=st.offset(GST_DEVICE_PA).read_volatile()
+if dev_pa!=0{
+let p_ev:Ptr[U32]=Ptr.from_addr(dev_pa+virtio_gpu.GPU_CFG_EVENTS_READ)
+let ev=p_ev.read_volatile()
+if(ev&virtio_gpu.VIRTIO_GPU_EVENT_DISPLAY)!=0{
+let p_clr:Ptr[U32]=Ptr.from_addr(dev_pa+virtio_gpu.GPU_CFG_EVENTS_CLEAR)
+p_clr.write_volatile(virtio_gpu.VIRTIO_GPU_EVENT_DISPLAY)
+}
+}
+let cap_bytes=st.offset(GST_FB_CAP_BYTES).read_volatile()
+let cur_w=st.offset(GST_WIDTH).read_volatile().to[U32]()
+let cur_h=st.offset(GST_HEIGHT).read_volatile().to[U32]()
+var target_w:U32=cur_w
+var target_h:U32=cur_h
+if req_w==0 and req_h==0{
+let di_raw=match gpu_exec_cmd(st,virtio_gpu.encode_get_display_info(),virtio_gpu.RESP_DISPLAY_INFO_SIZE){
+ok(r)=>r
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+let modes=match virtio_gpu.decode_display_info(di_raw){
+ok(m)=>m
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+match virtio_gpu.pick_primary_display(modes,cap_bytes){
+ok(p)=>{
+target_w=p.1.width
+target_h=p.1.height
+}
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+}else{
+if req_w>0xFFFFFFFF or req_h>0xFFFFFFFF{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let rw=req_w.to[U32]()
+let rh=req_h.to[U32]()
+if virtio_gpu.validate_display_dims(rw,rh,cap_bytes).is_err(){
+return phase6_ipc.IPC_ERR_EINVAL
+}
+target_w=rw
+target_h=rh
+}
+var resized:U64=0
+if target_w!=cur_w or target_h!=cur_h{
+teardown_active_resource(st)
+match create_and_bind_surface(st,fb_state_addr,target_w,target_h){
+ok(_)=>{
+st.offset(GST_RESIZE_CNT).write_volatile(st.offset(GST_RESIZE_CNT).read_volatile().wrap_add(1))
+resized=1
+}
+err(_)=>{
+// Attempt to restore previous surface so display is not left dark
+let _=create_and_bind_surface(st,fb_state_addr,cur_w,cur_h)
+return phase6_ipc.IPC_ERR_EINVAL
+}
+}
+}
+let final_w=st.offset(GST_WIDTH).read_volatile()
+let final_h=st.offset(GST_HEIGHT).read_volatile()
+let final_rid=st.offset(GST_RES_ID).read_volatile()
+if out_pa!=0{
+let out:Ptr[U64]=Ptr.from_addr(out_pa)
+out.offset(0).write_volatile(final_w)
+out.offset(1).write_volatile(final_h)
+out.offset(2).write_volatile(resized)
+out.offset(3).write_volatile(final_rid)
+}
+32
+}
+}

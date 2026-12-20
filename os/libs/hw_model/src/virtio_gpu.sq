@@ -1,0 +1,679 @@
+// VirtIO 1.2 GPU 2D Device Protocol Model (VirtIO 1.2 Spec Section 5.7).
+// Pure, host-testable command/response codecs, geometry validation, mock device state machine
+// over SplitVirtqueue, resource leak tracking, and 10,000-iteration corrupt response fuzzing.
+use pkg.virtqueue
+pub const VIRTIO_PCI_VENDOR:U16=0x1AF4
+pub const VIRTIO_GPU_PCI_DEV:U16=0x1050
+// Device configuration space offsets (`struct virtio_gpu_config`, §5.7.4)
+pub const GPU_CFG_EVENTS_READ:U64=0x00
+pub const GPU_CFG_EVENTS_CLEAR:U64=0x04
+pub const GPU_CFG_NUM_SCANOUTS:U64=0x08
+pub const GPU_CFG_NUM_CAPSETS:U64=0x0C
+pub const VIRTIO_GPU_EVENT_DISPLAY:U32=1
+// 2D Control Queue command types (§5.7.6.7)
+pub const CMD_GET_DISPLAY_INFO:U32=0x0100
+pub const CMD_RESOURCE_CREATE_2D:U32=0x0101
+pub const CMD_RESOURCE_UNREF:U32=0x0102
+pub const CMD_SET_SCANOUT:U32=0x0103
+pub const CMD_RESOURCE_FLUSH:U32=0x0104
+pub const CMD_TRANSFER_TO_HOST_2D:U32=0x0105
+pub const CMD_RESOURCE_ATTACH_BACKING:U32=0x0106
+pub const CMD_RESOURCE_DETACH_BACKING:U32=0x0107
+// Control Queue response types (§5.7.6.7)
+pub const RESP_OK_NODATA:U32=0x1100
+pub const RESP_OK_DISPLAY_INFO:U32=0x1101
+pub const RESP_ERR_UNSPEC:U32=0x1200
+pub const RESP_ERR_OUT_OF_MEMORY:U32=0x1201
+pub const RESP_ERR_INVALID_SCANOUT_ID:U32=0x1202
+pub const RESP_ERR_INVALID_RESOURCE_ID:U32=0x1203
+pub const RESP_ERR_INVALID_CONTEXT_ID:U32=0x1204
+pub const RESP_ERR_INVALID_PARAMETER:U32=0x1205
+// Pixel formats (`enum virtio_gpu_formats`, §5.7.6.7)
+pub const FORMAT_B8G8R8A8_UNORM:U32=1
+pub const FORMAT_B8G8R8X8_UNORM:U32=2
+pub const FORMAT_R8G8B8X8_UNORM:U32=68
+// Protocol sizes and safe framebuffer bounds
+pub const MAX_SCANOUTS:Int=16
+pub const CTRL_HDR_SIZE:Int=24
+pub const DISPLAY_ONE_SIZE:Int=24
+pub const RESP_DISPLAY_INFO_SIZE:Int=408
+pub const MIN_DISPLAY_W:U32=64
+pub const MIN_DISPLAY_H:U32=64
+pub const MAX_DISPLAY_W:U32=1920
+pub const MAX_DISPLAY_H:U32=1080
+pub const MAX_FB_BYTES:U64=8294400
+@derive(Eq,Show)
+pub struct GpuRect{
+pub x:U32
+pub y:U32
+pub width:U32
+pub height:U32
+}
+@derive(Eq,Show)
+pub struct GpuCtrlHdr{
+pub cmd_type:U32
+pub flags:U32
+pub fence_id:U64
+pub ctx_id:U32
+pub ring_idx:U8
+}
+@derive(Eq,Show)
+pub struct GpuDisplayOne{
+pub rect:GpuRect
+pub enabled:Bool
+pub flags:U32
+}
+@derive(Eq,Show)
+pub struct GpuMemEntry{
+pub addr:U64
+pub length:U32
+}
+fn push_u32_le(mut out:List[U8],v:U32){
+out.push((v&0xFF).to[U8]())
+out.push(((v>>8)&0xFF).to[U8]())
+out.push(((v>>16)&0xFF).to[U8]())
+out.push(((v>>24)&0xFF).to[U8]())
+}
+fn push_u64_le(mut out:List[U8],v:U64){
+var i=0
+while i<8{
+out.push(((v>>(i*8).to[U64]())&0xFF).to[U8]())
+i+=1
+}
+}
+fn get_u32_le(bs:List[U8],off:Int)->U32{
+bs[off].to[U32]()|(bs[off+1].to[U32]()<<8)|(bs[off+2].to[U32]()<<16)|(bs[off+3].to[U32]()<<24)
+}
+fn get_u64_le(bs:List[U8],off:Int)->U64{
+var acc:U64=0
+var i=0
+while i<8{
+acc=acc|(bs[off+i].to[U64]()<<(i*8).to[U64]())
+i+=1
+}
+acc
+}
+/// Validate display dimensions against `[MIN_DISPLAY_W..MAX_DISPLAY_W] x [MIN_DISPLAY_H..MAX_DISPLAY_H]`
+/// and `max_bytes` backing store capacity. Returns total 32bpp byte size on success.
+pub fn validate_display_dims(w:U32,h:U32,max_bytes:U64)->Res[U64,Str]{
+if w==0 or h==0{
+return err("virtio-gpu: display dimension is zero")
+}
+if w<MIN_DISPLAY_W or h<MIN_DISPLAY_H{
+return err("virtio-gpu: display dimension below minimum 64x64")
+}
+if w>MAX_DISPLAY_W or h>MAX_DISPLAY_H{
+return err("virtio-gpu: display dimension exceeds maximum 1920x1080")
+}
+let bytes=w.to[U64]()*h.to[U64]()*4
+if bytes==0 or bytes>MAX_FB_BYTES or bytes>max_bytes{
+return err("virtio-gpu: framebuffer size exceeds backing store capacity")
+}
+ok(bytes)
+}
+/// Validate that rectangle `r` is non-empty and lies completely within `[0..fb_w) x [0..fb_h)` without overflow.
+pub fn validate_rect_in_bounds(r:GpuRect,fb_w:U32,fb_h:U32)->Res[(),Str]{
+if r.width==0 or r.height==0{
+return err("virtio-gpu: empty rectangle")
+}
+if fb_w==0 or fb_h==0 or r.x>=fb_w or r.y>=fb_h{
+return err("virtio-gpu: rectangle origin out of bounds")
+}
+if r.width>fb_w-r.x or r.height>fb_h-r.y{
+return err("virtio-gpu: rectangle extends past framebuffer bounds")
+}
+ok(())
+}
+/// Map a VirtIO-GPU response type to a human-readable error string.
+pub fn resp_error_str(resp_type:U32)->Str{
+if resp_type==RESP_ERR_UNSPEC{
+return"RESP_ERR_UNSPEC"
+}
+if resp_type==RESP_ERR_OUT_OF_MEMORY{
+return"RESP_ERR_OUT_OF_MEMORY"
+}
+if resp_type==RESP_ERR_INVALID_SCANOUT_ID{
+return"RESP_ERR_INVALID_SCANOUT_ID"
+}
+if resp_type==RESP_ERR_INVALID_RESOURCE_ID{
+return"RESP_ERR_INVALID_RESOURCE_ID"
+}
+if resp_type==RESP_ERR_INVALID_CONTEXT_ID{
+return"RESP_ERR_INVALID_CONTEXT_ID"
+}
+if resp_type==RESP_ERR_INVALID_PARAMETER{
+return"RESP_ERR_INVALID_PARAMETER"
+}
+"RESP_ERR_UNKNOWN(0x{resp_type.hex()})"
+}
+/// Encode a 24-byte `virtio_gpu_ctrl_hdr`.
+pub fn encode_ctrl_hdr(cmd_type:U32,flags:U32,fence_id:U64,ctx_id:U32)->List[U8]{
+var out:List[U8]=[]
+push_u32_le(mut out,cmd_type)
+push_u32_le(mut out,flags)
+push_u64_le(mut out,fence_id)
+push_u32_le(mut out,ctx_id)
+out.push(0)
+out.push(0)
+out.push(0)
+out.push(0)
+out
+}
+/// Encode `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` (24 bytes).
+pub fn encode_get_display_info()->List[U8]{
+encode_ctrl_hdr(CMD_GET_DISPLAY_INFO,0,0,0)
+}
+/// Encode `VIRTIO_GPU_CMD_RESOURCE_CREATE_2D` (40 bytes).
+pub fn encode_resource_create_2d(res_id:U32,format:U32,w:U32,h:U32)->Res[List[U8],Str]{
+if res_id==0{
+return err("virtio-gpu: resource_id must be non-zero")
+}
+let _=validate_display_dims(w,h,MAX_FB_BYTES)?
+var out=encode_ctrl_hdr(CMD_RESOURCE_CREATE_2D,0,0,0)
+push_u32_le(mut out,res_id)
+push_u32_le(mut out,format)
+push_u32_le(mut out,w)
+push_u32_le(mut out,h)
+ok(out)
+}
+/// Encode `VIRTIO_GPU_CMD_RESOURCE_UNREF` (32 bytes).
+pub fn encode_resource_unref(res_id:U32)->Res[List[U8],Str]{
+if res_id==0{
+return err("virtio-gpu: resource_id must be non-zero")
+}
+var out=encode_ctrl_hdr(CMD_RESOURCE_UNREF,0,0,0)
+push_u32_le(mut out,res_id)
+push_u32_le(mut out,0)
+ok(out)
+}
+/// Encode `VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING` (`32 + 16 * entries.len()` bytes).
+pub fn encode_resource_attach_backing(res_id:U32,entries:List[GpuMemEntry])->Res[List[U8],Str]{
+if res_id==0{
+return err("virtio-gpu: resource_id must be non-zero")
+}
+if entries.is_empty(){
+return err("virtio-gpu: attach_backing requires at least one memory entry")
+}
+var out=encode_ctrl_hdr(CMD_RESOURCE_ATTACH_BACKING,0,0,0)
+push_u32_le(mut out,res_id)
+push_u32_le(mut out,entries.len().to[U32]())
+for e in entries{
+if e.addr==0 or e.length==0{
+return err("virtio-gpu: invalid backing memory entry (zero addr or length)")
+}
+push_u64_le(mut out,e.addr)
+push_u32_le(mut out,e.length)
+push_u32_le(mut out,0)
+}
+ok(out)
+}
+/// Encode `VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING` (32 bytes).
+pub fn encode_resource_detach_backing(res_id:U32)->Res[List[U8],Str]{
+if res_id==0{
+return err("virtio-gpu: resource_id must be non-zero")
+}
+var out=encode_ctrl_hdr(CMD_RESOURCE_DETACH_BACKING,0,0,0)
+push_u32_le(mut out,res_id)
+push_u32_le(mut out,0)
+ok(out)
+}
+/// Encode `VIRTIO_GPU_CMD_SET_SCANOUT` (48 bytes). `res_id == 0` disables the scanout.
+pub fn encode_set_scanout(scanout_id:U32,res_id:U32,rect:GpuRect)->Res[List[U8],Str]{
+if scanout_id>=MAX_SCANOUTS.to[U32](){
+return err("virtio-gpu: scanout_id out of range")
+}
+if res_id!=0 and(rect.width==0 or rect.height==0){
+return err("virtio-gpu: active scanout requires non-empty rect")
+}
+var out=encode_ctrl_hdr(CMD_SET_SCANOUT,0,0,0)
+push_u32_le(mut out,rect.x)
+push_u32_le(mut out,rect.y)
+push_u32_le(mut out,rect.width)
+push_u32_le(mut out,rect.height)
+push_u32_le(mut out,scanout_id)
+push_u32_le(mut out,res_id)
+ok(out)
+}
+/// Encode `VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D` (56 bytes).
+pub fn encode_transfer_to_host_2d(res_id:U32,rect:GpuRect,offset:U64)->Res[List[U8],Str]{
+if res_id==0{
+return err("virtio-gpu: resource_id must be non-zero")
+}
+if rect.width==0 or rect.height==0{
+return err("virtio-gpu: transfer rect cannot be empty")
+}
+var out=encode_ctrl_hdr(CMD_TRANSFER_TO_HOST_2D,0,0,0)
+push_u32_le(mut out,rect.x)
+push_u32_le(mut out,rect.y)
+push_u32_le(mut out,rect.width)
+push_u32_le(mut out,rect.height)
+push_u64_le(mut out,offset)
+push_u32_le(mut out,res_id)
+push_u32_le(mut out,0)
+ok(out)
+}
+/// Encode `VIRTIO_GPU_CMD_RESOURCE_FLUSH` (48 bytes).
+pub fn encode_resource_flush(res_id:U32,rect:GpuRect)->Res[List[U8],Str]{
+if res_id==0{
+return err("virtio-gpu: resource_id must be non-zero")
+}
+if rect.width==0 or rect.height==0{
+return err("virtio-gpu: flush rect cannot be empty")
+}
+var out=encode_ctrl_hdr(CMD_RESOURCE_FLUSH,0,0,0)
+push_u32_le(mut out,rect.x)
+push_u32_le(mut out,rect.y)
+push_u32_le(mut out,rect.width)
+push_u32_le(mut out,rect.height)
+push_u32_le(mut out,res_id)
+push_u32_le(mut out,0)
+ok(out)
+}
+/// Decode a 24-byte `virtio_gpu_ctrl_hdr` from arbitrary bytes (never panics).
+pub fn decode_ctrl_hdr(raw:List[U8])->Res[GpuCtrlHdr,Str]{
+if raw.len()<CTRL_HDR_SIZE{
+return err("virtio-gpu: response shorter than 24-byte ctrl header")
+}
+ok(GpuCtrlHdr{
+cmd_type:get_u32_le(raw,0),
+flags:get_u32_le(raw,4),
+fence_id:get_u64_le(raw,8),
+ctx_id:get_u32_le(raw,16),
+ring_idx:raw[20],
+})
+}
+/// Decode a `RESP_OK_NODATA` response; returns descriptive `Err` on any device error or malformed payload.
+pub fn decode_nodata_resp(raw:List[U8])->Res[(),Str]{
+let hdr=decode_ctrl_hdr(raw)?
+if hdr.cmd_type==RESP_OK_NODATA{
+return ok(())
+}
+err("virtio-gpu: command failed with {resp_error_str(hdr.cmd_type)}")
+}
+/// Decode a 408-byte `VIRTIO_GPU_RESP_OK_DISPLAY_INFO` response into 16 scanout descriptors (never panics).
+pub fn decode_display_info(raw:List[U8])->Res[List[GpuDisplayOne],Str]{
+let hdr=decode_ctrl_hdr(raw)?
+if hdr.cmd_type!=RESP_OK_DISPLAY_INFO{
+return err("virtio-gpu: expected RESP_OK_DISPLAY_INFO, got {resp_error_str(hdr.cmd_type)}")
+}
+if raw.len()<RESP_DISPLAY_INFO_SIZE{
+return err("virtio-gpu: display_info response truncated")
+}
+var out:List[GpuDisplayOne]=[]
+var i=0
+while i<MAX_SCANOUTS{
+let off=CTRL_HDR_SIZE+i*DISPLAY_ONE_SIZE
+let r=GpuRect{
+x:get_u32_le(raw,off),
+y:get_u32_le(raw,off+4),
+width:get_u32_le(raw,off+8),
+height:get_u32_le(raw,off+12),
+}
+let en=get_u32_le(raw,off+16)!=0
+let fl=get_u32_le(raw,off+20)
+out.push(GpuDisplayOne{rect:r,enabled:en,flags:fl})
+i+=1
+}
+ok(out)
+}
+/// Pick the first enabled scanout with valid dimensions within `max_bytes`.
+pub fn pick_primary_display(modes:List[GpuDisplayOne],max_bytes:U64)->Res[(U32,GpuRect),Str]{
+var i=0
+while i<modes.len()and i<MAX_SCANOUTS{
+let m=modes[i]
+if m.enabled{
+let _=validate_display_dims(m.rect.width,m.rect.height,max_bytes)?
+return ok((i.to[U32](),m.rect))
+}
+i+=1
+}
+err("virtio-gpu: no enabled scanout in display_info")
+}
+// ---- Host-Testable Mock VirtIO-GPU 2D Device & Driver Lifecycle Model ----
+@derive(Eq,Show)
+pub struct MockResource{
+pub id:U32
+pub width:U32
+pub height:U32
+pub format:U32
+pub has_backing:Bool
+pub backing_addr:U64
+pub backing_len:U32
+}
+pub struct MockVirtioGpu{
+pub ctrl_vq:virtqueue.SplitVirtqueue
+pub display_w:U32
+pub display_h:U32
+pub display_enabled:Bool
+pub events_read:U32
+pub resources:List[MockResource]
+pub scanout0_res:U32
+pub scanout0_w:U32
+pub scanout0_h:U32
+pub transfers:Int
+pub flushes:Int
+pub inject_err:U32
+}
+pub fn new_mock_gpu(w:U32,h:U32,qsize:Int)->Res[MockVirtioGpu,Str]{
+let vq=virtqueue.new_virtqueue(qsize)?
+ok(MockVirtioGpu{
+ctrl_vq:vq,
+display_w:w,
+display_h:h,
+display_enabled:true,
+events_read:0,
+resources:[],
+scanout0_res:0,
+scanout0_w:0,
+scanout0_h:0,
+transfers:0,
+flushes:0,
+inject_err:0,
+})
+}
+fn find_res_idx(dev:MockVirtioGpu,res_id:U32)->Int{
+var i=0
+while i<dev.resources.len(){
+if dev.resources[i].id==res_id{
+return i
+}
+i+=1
+}
+-1
+}
+/// Simulate a host window resize: updates display_info dimensions and sets `VIRTIO_GPU_EVENT_DISPLAY`.
+pub fn mock_host_resize(mut dev:MockVirtioGpu,new_w:U32,new_h:U32){
+dev.display_w=new_w
+dev.display_h=new_h
+dev.events_read=dev.events_read|VIRTIO_GPU_EVENT_DISPLAY
+}
+/// Process one control command through the mock VirtIO-GPU device over `ctrl_vq`, returning response bytes.
+pub fn mock_exec_cmd(mut dev:MockVirtioGpu,req:List[U8],resp_cap:U32)->Res[List[U8],Str]{
+let _head=virtqueue.submit_chain(mut dev.ctrl_vq,[(0x10000,req.len().to[U32](),false),(0x20000,resp_cap,true)])?
+var resp:List[U8]=[]
+if dev.inject_err!=0{
+resp=encode_ctrl_hdr(dev.inject_err,0,0,0)
+}else{
+let hdr=decode_ctrl_hdr(req)?
+if hdr.cmd_type==CMD_GET_DISPLAY_INFO{
+resp=encode_ctrl_hdr(RESP_OK_DISPLAY_INFO,0,0,0)
+var i=0
+while i<MAX_SCANOUTS{
+if i==0 and dev.display_enabled{
+push_u32_le(mut resp,0)
+push_u32_le(mut resp,0)
+push_u32_le(mut resp,dev.display_w)
+push_u32_le(mut resp,dev.display_h)
+push_u32_le(mut resp,1)
+push_u32_le(mut resp,0)
+}else{
+var z=0
+while z<6{
+push_u32_le(mut resp,0)
+z+=1
+}
+}
+i+=1
+}
+}else if hdr.cmd_type==CMD_RESOURCE_CREATE_2D{
+if req.len()<40{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_PARAMETER,0,0,0)
+}else{
+let rid=get_u32_le(req,24)
+let fmt=get_u32_le(req,28)
+let w=get_u32_le(req,32)
+let h=get_u32_le(req,36)
+if rid==0 or find_res_idx(dev,rid)>=0 or w==0 or h==0{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_RESOURCE_ID,0,0,0)
+}else{
+dev.resources.push(MockResource{id:rid,width:w,height:h,format:fmt,has_backing:false,backing_addr:0,backing_len:0})
+resp=encode_ctrl_hdr(RESP_OK_NODATA,0,0,0)
+}
+}
+}else if hdr.cmd_type==CMD_RESOURCE_ATTACH_BACKING{
+if req.len()<48{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_PARAMETER,0,0,0)
+}else{
+let rid=get_u32_le(req,24)
+let idx=find_res_idx(dev,rid)
+if idx<0{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_RESOURCE_ID,0,0,0)
+}else{
+var r=dev.resources[idx]
+r.has_backing=true
+r.backing_addr=get_u64_le(req,32)
+r.backing_len=get_u32_le(req,40)
+dev.resources[idx]=r
+resp=encode_ctrl_hdr(RESP_OK_NODATA,0,0,0)
+}
+}
+}else if hdr.cmd_type==CMD_RESOURCE_DETACH_BACKING{
+if req.len()<32{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_PARAMETER,0,0,0)
+}else{
+let rid=get_u32_le(req,24)
+let idx=find_res_idx(dev,rid)
+if idx<0{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_RESOURCE_ID,0,0,0)
+}else{
+var r=dev.resources[idx]
+r.has_backing=false
+r.backing_addr=0
+r.backing_len=0
+dev.resources[idx]=r
+resp=encode_ctrl_hdr(RESP_OK_NODATA,0,0,0)
+}
+}
+}else if hdr.cmd_type==CMD_RESOURCE_UNREF{
+if req.len()<32{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_PARAMETER,0,0,0)
+}else{
+let rid=get_u32_le(req,24)
+let idx=find_res_idx(dev,rid)
+if idx<0{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_RESOURCE_ID,0,0,0)
+}else{
+if dev.scanout0_res==rid{
+dev.scanout0_res=0
+dev.scanout0_w=0
+dev.scanout0_h=0
+}
+let _=dev.resources.remove(idx)
+resp=encode_ctrl_hdr(RESP_OK_NODATA,0,0,0)
+}
+}
+}else if hdr.cmd_type==CMD_SET_SCANOUT{
+if req.len()<48{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_PARAMETER,0,0,0)
+}else{
+let w=get_u32_le(req,32)
+let h=get_u32_le(req,36)
+let sid=get_u32_le(req,40)
+let rid=get_u32_le(req,44)
+if sid!=0{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_SCANOUT_ID,0,0,0)
+}else if rid==0{
+dev.scanout0_res=0
+dev.scanout0_w=0
+dev.scanout0_h=0
+resp=encode_ctrl_hdr(RESP_OK_NODATA,0,0,0)
+}else{
+let idx=find_res_idx(dev,rid)
+if idx<0 or not dev.resources[idx].has_backing{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_RESOURCE_ID,0,0,0)
+}else{
+dev.scanout0_res=rid
+dev.scanout0_w=w
+dev.scanout0_h=h
+resp=encode_ctrl_hdr(RESP_OK_NODATA,0,0,0)
+}
+}
+}
+}else if hdr.cmd_type==CMD_TRANSFER_TO_HOST_2D{
+if req.len()<56{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_PARAMETER,0,0,0)
+}else{
+let rid=get_u32_le(req,48)
+let idx=find_res_idx(dev,rid)
+if idx<0 or not dev.resources[idx].has_backing{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_RESOURCE_ID,0,0,0)
+}else{
+dev.transfers+=1
+resp=encode_ctrl_hdr(RESP_OK_NODATA,0,0,0)
+}
+}
+}else if hdr.cmd_type==CMD_RESOURCE_FLUSH{
+if req.len()<48{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_PARAMETER,0,0,0)
+}else{
+let rid=get_u32_le(req,40)
+let idx=find_res_idx(dev,rid)
+if idx<0{
+resp=encode_ctrl_hdr(RESP_ERR_INVALID_RESOURCE_ID,0,0,0)
+}else{
+dev.flushes+=1
+resp=encode_ctrl_hdr(RESP_OK_NODATA,0,0,0)
+}
+}
+}else{
+resp=encode_ctrl_hdr(RESP_ERR_UNSPEC,0,0,0)
+}
+}
+let _=virtqueue.device_complete_one(mut dev.ctrl_vq,resp.len().to[U32]())?
+let _=virtqueue.pop_used(mut dev.ctrl_vq)?
+ok(resp)
+}
+test"virtio-gpu 2D command encoding, display_info, present, and resize without resource leak"{
+var dev=new_mock_gpu(800,600,16).unwrap()
+// 1. GET_DISPLAY_INFO
+let r_di=mock_exec_cmd(mut dev,encode_get_display_info(),RESP_DISPLAY_INFO_SIZE.to[U32]()).unwrap()
+let modes=decode_display_info(r_di).unwrap()
+let prim=pick_primary_display(modes,MAX_FB_BYTES).unwrap()
+assert prim.0==0 and prim.1.width==800 and prim.1.height==600
+// 2. RESOURCE_CREATE_2D + ATTACH_BACKING + SET_SCANOUT + TRANSFER + FLUSH
+let bytes1=validate_display_dims(800,600,MAX_FB_BYTES).unwrap()
+let c1=encode_resource_create_2d(1,FORMAT_B8G8R8X8_UNORM,800,600).unwrap()
+assert c1.len()==40
+decode_nodata_resp(mock_exec_cmd(mut dev,c1,24).unwrap()).unwrap()
+let a1=encode_resource_attach_backing(1,[GpuMemEntry{addr:0x4000000,length:bytes1.to[U32]()}]).unwrap()
+assert a1.len()==48
+decode_nodata_resp(mock_exec_cmd(mut dev,a1,24).unwrap()).unwrap()
+let s1=encode_set_scanout(0,1,GpuRect{x:0,y:0,width:800,height:600}).unwrap()
+assert s1.len()==48
+decode_nodata_resp(mock_exec_cmd(mut dev,s1,24).unwrap()).unwrap()
+let t1=encode_transfer_to_host_2d(1,GpuRect{x:10,y:20,width:100,height:50},((20*800+10)*4).to[U64]()).unwrap()
+assert t1.len()==56
+decode_nodata_resp(mock_exec_cmd(mut dev,t1,24).unwrap()).unwrap()
+let f1=encode_resource_flush(1,GpuRect{x:10,y:20,width:100,height:50}).unwrap()
+assert f1.len()==48
+decode_nodata_resp(mock_exec_cmd(mut dev,f1,24).unwrap()).unwrap()
+assert dev.resources.len()==1 and dev.scanout0_res==1 and dev.transfers==1 and dev.flushes==1
+// 3. Host resizes display to 1024x768 -> clean teardown of resource 1 + create resource 2 (zero leak!)
+mock_host_resize(mut dev,1024,768)
+assert(dev.events_read&VIRTIO_GPU_EVENT_DISPLAY)!=0
+dev.events_read=0
+let r_di2=mock_exec_cmd(mut dev,encode_get_display_info(),RESP_DISPLAY_INFO_SIZE.to[U32]()).unwrap()
+let prim2=pick_primary_display(decode_display_info(r_di2).unwrap(),MAX_FB_BYTES).unwrap()
+assert prim2.1.width==1024 and prim2.1.height==768
+decode_nodata_resp(mock_exec_cmd(mut dev,encode_set_scanout(0,0,GpuRect{x:0,y:0,width:0,height:0}).unwrap(),24).unwrap()).unwrap()
+decode_nodata_resp(mock_exec_cmd(mut dev,encode_resource_detach_backing(1).unwrap(),24).unwrap()).unwrap()
+decode_nodata_resp(mock_exec_cmd(mut dev,encode_resource_unref(1).unwrap(),24).unwrap()).unwrap()
+assert dev.resources.is_empty()
+let bytes2=validate_display_dims(1024,768,MAX_FB_BYTES).unwrap()
+decode_nodata_resp(mock_exec_cmd(mut dev,encode_resource_create_2d(2,FORMAT_B8G8R8X8_UNORM,1024,768).unwrap(),24).unwrap()).unwrap()
+decode_nodata_resp(mock_exec_cmd(mut dev,encode_resource_attach_backing(2,[GpuMemEntry{addr:0x4000000,length:bytes2.to[U32]()}]).unwrap(),24).unwrap()).unwrap()
+decode_nodata_resp(mock_exec_cmd(mut dev,encode_set_scanout(0,2,GpuRect{x:0,y:0,width:1024,height:768}).unwrap(),24).unwrap()).unwrap()
+assert dev.resources.len()==1 and dev.scanout0_res==2 and dev.scanout0_w==1024 and dev.scanout0_h==768
+assert dev.ctrl_vq.free_list.len()==16
+}
+test"virtio-gpu edge cases: error responses, zero/oversized screen, invalid rect, and bad ids"{
+// Dimension & rect bounds
+assert validate_display_dims(0,0,MAX_FB_BYTES).is_err()
+assert validate_display_dims(800,0,MAX_FB_BYTES).is_err()
+assert validate_display_dims(32,32,MAX_FB_BYTES).is_err()
+assert validate_display_dims(3840,2160,MAX_FB_BYTES).is_err()
+assert validate_display_dims(1920,1080,1048576).is_err()
+assert validate_display_dims(1920,1080,MAX_FB_BYTES).unwrap()==8294400
+assert validate_rect_in_bounds(GpuRect{x:0,y:0,width:0,height:10},800,600).is_err()
+assert validate_rect_in_bounds(GpuRect{x:790,y:0,width:20,height:10},800,600).is_err()
+assert validate_rect_in_bounds(GpuRect{x:0xFFFFFFF0,y:0,width:32,height:10},800,600).is_err()
+assert validate_rect_in_bounds(GpuRect{x:700,y:500,width:100,height:100},800,600).is_ok()
+// Invalid encoder arguments
+assert encode_resource_create_2d(0,FORMAT_B8G8R8X8_UNORM,800,600).is_err()
+assert encode_resource_attach_backing(1,[]).is_err()
+assert encode_resource_attach_backing(1,[GpuMemEntry{addr:0,length:4096}]).is_err()
+assert encode_set_scanout(16,1,GpuRect{x:0,y:0,width:800,height:600}).is_err()
+// Device error responses
+var dev=new_mock_gpu(800,600,8).unwrap()
+dev.inject_err=RESP_ERR_OUT_OF_MEMORY
+let r_oom=mock_exec_cmd(mut dev,encode_resource_create_2d(1,FORMAT_B8G8R8X8_UNORM,800,600).unwrap(),24).unwrap()
+assert decode_nodata_resp(r_oom).is_err()
+dev.inject_err=RESP_ERR_INVALID_PARAMETER
+let r_di_err=mock_exec_cmd(mut dev,encode_get_display_info(),RESP_DISPLAY_INFO_SIZE.to[U32]()).unwrap()
+assert decode_display_info(r_di_err).is_err()
+// Zero-sized or oversized display_info from host must be rejected by pick_primary_display
+dev.inject_err=0
+mock_host_resize(mut dev,0,0)
+let r_zero=mock_exec_cmd(mut dev,encode_get_display_info(),RESP_DISPLAY_INFO_SIZE.to[U32]()).unwrap()
+assert pick_primary_display(decode_display_info(r_zero).unwrap(),MAX_FB_BYTES).is_err()
+mock_host_resize(mut dev,4096,4096)
+let r_big=mock_exec_cmd(mut dev,encode_get_display_info(),RESP_DISPLAY_INFO_SIZE.to[U32]()).unwrap()
+assert pick_primary_display(decode_display_info(r_big).unwrap(),MAX_FB_BYTES).is_err()
+}
+test"fuzz: 10000 seeded corrupt virtio-gpu responses never panic decoders"{
+var seed:U64=0x5649525447505531
+var i=0
+var ok_nodata=0
+var ok_di=0
+var rejected=0
+while i<10000{
+// Deterministic xorshift64* PRNG
+seed=seed^(seed>>12)
+seed=seed^(seed<<25)
+seed=seed^(seed>>27)
+let v=seed.wrap_mul(0x2545F4914F6CDD1D)
+let mode=(v%5).to[Int]()
+let raw_len=if mode==0{
+(v>>8)%24
+}else if mode==1{
+24
+}else if mode==2{
+24+((v>>8)%384)
+}else if mode==3{
+408
+}else{
+408+((v>>8)%64)
+}
+var buf:List[U8]=[]
+var k:U64=0
+var cur=v
+while k<raw_len{
+cur=cur^(cur>>13)
+cur=cur^(cur<<7)
+cur=cur^(cur>>17)
+buf.push((cur&0xFF).to[U8]())
+k+=1
+}
+// Periodically inject valid response headers with fuzz payloads to exercise deep parsing
+if(i%7)==0 and buf.len()>=4{
+let t=if(i%14)==0{RESP_OK_NODATA}else{RESP_OK_DISPLAY_INFO}
+buf[0]=(t&0xFF).to[U8]()
+buf[1]=((t>>8)&0xFF).to[U8]()
+buf[2]=((t>>16)&0xFF).to[U8]()
+buf[3]=((t>>24)&0xFF).to[U8]()
+}
+match decode_nodata_resp(buf){
+ok(_)=>ok_nodata+=1
+err(_)=>rejected+=1
+}
+match decode_display_info(buf){
+ok(modes)=>{
+ok_di+=1
+let _=pick_primary_display(modes,MAX_FB_BYTES)
+}
+err(_)=>rejected+=1
+}
+i+=1
+}
+assert ok_nodata>0 and ok_di>0 and rejected>0
+}

@@ -165,6 +165,7 @@ After `ExitBootServices` any Ring 0 CPU exception (`#PF`, `#GP`, `#UD`, `#DF`) m
    - **`BT[00]` to `BT[15]`**: the call chain collected by walking the frame pointers (`RBP`).
    - **`KLOG:`**: the last kernel log lines before the panic.
 3. If the machine is reset without losing power (warm reboot) and starts SiqodOS again, `dmesg --prev` in the shell prints the log of the previous boot and the structured panic record (`PREV_PANIC ...` and `BT[...]`). After a power loss, or when the firmware clears the memory, it prints `DMESG_PREV_NONE`; a log whose signature or FNV-1a 64 checksum does not match is never trusted and is started again. Whether the firmware of a given machine keeps the reserved memory over a reset is not verified on real hardware (QEMU with OVMF did not keep it).
+4. With a VirtIO-GPU display (`GPU.ON`, virtual machines) the panic screen is drawn into a memory buffer that the host shows only after a flush; the panic path flushes it (`gpu_panic_flush_nopanic`, switching to the kernel page tables first), and `panic_diag_test.sh` checks the pixels on such a display.
 
 ### 3. The screen stays black (neither `[0 UEFI]` nor a panic screen)
 1. **Secure Boot and CSM**: Secure Boot must be off and CSM/Legacy must be off.

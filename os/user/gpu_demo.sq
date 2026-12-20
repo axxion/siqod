@@ -1,0 +1,189 @@
+// I6 Ring 3 VirtIO-GPU 2D Test Program (`--target x86_64-none --base 0x8000400000`).
+// Holds ONLY `KIND_FB` (RIGHT_WRITE, no derive) + console.
+// - Default mode: polls op 97 (`GET_DISPLAY_INFO`), maps FB via op 11/12, draws a deterministic
+//   4-region color pattern, flushes via op 13 (`TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH`).
+// - `resize` mode: tests negative edge cases (oversized 4096x4096 -> EINVAL), resizes live
+//   VirtIO-GPU surface via op 97 (destroying old resource & creating new 2D resource), re-maps FB,
+//   draws a distinct second pattern, and flushes via op 13.
+use std.bytebuf
+const IPC:U64=0x0000008000FF0000
+const EINVAL:U64=0xFFFFFFFFFFFFFFEA
+const COLOR_BG:U32=0x00102030
+const COLOR_RED:U32=0x00E02020
+const COLOR_GREEN:U32=0x0020D040
+const COLOR_BLUE:U32=0x002060F0
+const COLOR_GOLD:U32=0x00F0C010
+const COLOR_MAGENTA:U32=0x00D020D0
+const COLOR_CYAN:U32=0x0020D0D0
+fn ipc_call(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn pack_rgb(rgb:U32,fmt:U64)->U32{
+if fmt==0{
+let r=(rgb>>16)&0xFF
+let g=rgb&0x0000FF00
+let b=(rgb&0xFF)<<16
+return b|g|r
+}
+rgb
+}
+fn fill_rect(fb_va:U64,stride:U64,x0:U64,y0:U64,w:U64,h:U64,px:U32)!unsafe{
+unsafe{
+let dst:Ptr[U32]=Ptr.from_addr(fb_va)
+var y:U64=0
+while y<h{
+let row=(y0+y)*stride+x0
+var x:U64=0
+while x<w{
+dst.offset((row+x).to[Int]()).write_volatile(px)
+x+=1
+}
+y+=1
+}
+}
+}
+fn u64_to_str(v:U64)->Str{
+var b=bytebuf.new()
+if v==0{
+b.push(48)
+return b.finish().text().unwrap_or("0")
+}
+var digs:List[Int]=[]
+var x=v
+while x>0{
+digs.push((x%10).to[Int]()+48)
+x=x/10
+}
+var i=digs.len()-1
+while i>=0{
+b.push(digs[i])
+i-=1
+}
+b.finish().text().unwrap_or("0")
+}
+@arena(262144)
+fn main()!unsafe!io{
+var do_resize=false
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+let alen=h.offset(3).read_volatile()
+if alen==6{
+let a:Ptr[U8]=Ptr.from_addr(IPC+256)
+if a.offset(0).read_volatile()==114 and a.offset(1).read_volatile()==101{
+do_resize=true
+}
+}
+}
+// Query current GPU display info via op 97 (0, 0)
+let poll_rc=ipc_call(97,0,0)
+if poll_rc!=32{
+io.print("GPU_DEMO_ERR poll_rc={u64_to_str(poll_rc)}")
+proc.exit(81)
+}
+var cur_w:U64=0
+var cur_h:U64=0
+var res_id:U64=0
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(IPC+64)
+cur_w=p.offset(0).read_volatile()
+cur_h=p.offset(1).read_volatile()
+res_id=p.offset(3).read_volatile()
+}
+if do_resize{
+// Negative edge case: oversized 4096x4096 must be rejected with EINVAL
+if ipc_call(97,4096,4096)!=EINVAL{
+io.print("GPU_DEMO_ERR oversize_not_rejected")
+proc.exit(82)
+}
+// Negative edge case: 0x600 must be rejected with EINVAL
+if ipc_call(97,0,600)!=EINVAL{
+io.print("GPU_DEMO_ERR zero_w_not_rejected")
+proc.exit(83)
+}
+// Resize live VirtIO-GPU scanout to a different resolution
+let target_w:U64=if cur_w==800{1024}else{640}
+let target_h:U64=if cur_h==600{768}else{480}
+let rsz_rc=ipc_call(97,target_w,target_h)
+if rsz_rc!=32{
+io.print("GPU_DEMO_ERR resize_rc={u64_to_str(rsz_rc)}")
+proc.exit(84)
+}
+var nw:U64=0
+var nh:U64=0
+var rflag:U64=0
+var nrid:U64=0
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(IPC+64)
+nw=p.offset(0).read_volatile()
+nh=p.offset(1).read_volatile()
+rflag=p.offset(2).read_volatile()
+nrid=p.offset(3).read_volatile()
+}
+if nw!=target_w or nh!=target_h or rflag!=1 or nrid<=res_id{
+io.print("GPU_DEMO_ERR resize_mismatch")
+proc.exit(85)
+}
+res_id=nrid
+}
+// Query FB_INFO (op 11) and verify geometry matches
+let info_rc=ipc_call(11,0,0)
+if info_rc!=40{
+io.print("GPU_DEMO_ERR fb_info={u64_to_str(info_rc)}")
+proc.exit(86)
+}
+var fbw:U64=0
+var fbh:U64=0
+var stride:U64=0
+var fmt:U64=1
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(IPC+64)
+fbw=p.offset(0).read_volatile()
+fbh=p.offset(1).read_volatile()
+stride=p.offset(2).read_volatile()
+fmt=p.offset(3).read_volatile()
+}
+let fb_va=ipc_call(12,0,0)
+if fb_va==0 or fb_va>=0x0000800000000000{
+io.print("GPU_DEMO_ERR fb_map={u64_to_str(fb_va)}")
+proc.exit(87)
+}
+let bg_px=pack_rgb(COLOR_BG,fmt)
+fill_rect(fb_va,stride,0,0,fbw,fbh,bg_px)
+if not do_resize{
+// Pattern 1: Red (top-left), Green (top-right), Blue (bottom-left), Gold (center)
+fill_rect(fb_va,stride,40,40,160,120,pack_rgb(COLOR_RED,fmt))
+fill_rect(fb_va,stride,fbw-200,40,160,120,pack_rgb(COLOR_GREEN,fmt))
+fill_rect(fb_va,stride,40,fbh-160,160,120,pack_rgb(COLOR_BLUE,fmt))
+fill_rect(fb_va,stride,fbw/2-60,fbh/2-40,120,80,pack_rgb(COLOR_GOLD,fmt))
+}else{
+// Pattern 2 (post-resize): Magenta (top-left), Cyan (center)
+fill_rect(fb_va,stride,40,40,160,120,pack_rgb(COLOR_MAGENTA,fmt))
+fill_rect(fb_va,stride,fbw/2-60,fbh/2-40,120,80,pack_rgb(COLOR_CYAN,fmt))
+}
+// Submit full-frame damage (op 13) -> triggers TRANSFER_TO_HOST_2D + RESOURCE_FLUSH
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dp.offset(0).write_volatile(0)
+dp.offset(1).write_volatile(0)
+dp.offset(2).write_volatile(fbw)
+dp.offset(3).write_volatile(fbh)
+}
+let dmg_rc=ipc_call(13,0,0)
+if dmg_rc==EINVAL{
+io.print("GPU_DEMO_ERR fb_damage_einval")
+proc.exit(88)
+}
+if not do_resize{
+io.print("GPU_DEMO_DRAW_OK mode={u64_to_str(fbw)}x{u64_to_str(fbh)} res={u64_to_str(res_id)}")
+}else{
+io.print("GPU_DEMO_RESIZE_OK mode={u64_to_str(fbw)}x{u64_to_str(fbh)} res={u64_to_str(res_id)}")
+}
+proc.exit(0)
+}
