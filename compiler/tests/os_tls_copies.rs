@@ -33,11 +33,27 @@ fn fixtures(src: &str, hex_fn: &str) -> Vec<(String, String)> {
 fn the_certificate_fixtures_of_both_copies_are_the_same_bytes() {
     let lib = fixtures(&read("os/libs/net_stack/src/tls_fixtures.sq"), "hex_to_bytes");
     let user = fixtures(&read("os/user/httpget.sq"), "fx_hex_to_bytes");
-    assert!(lib.len() >= 18, "the fixtures of net_stack were not found: {}", lib.len());
+    assert!(lib.len() >= 24, "the fixtures of net_stack were not found: {}", lib.len());
     assert_eq!(lib, user, "os/user/httpget.sq and os/libs/net_stack/src/tls_fixtures.sq must carry the same certificates");
     for (name, hex) in &lib {
         assert!(hex.len() % 2 == 0 && hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{name} is not lower case hex");
     }
+}
+
+/// The text of `const VERDICT_TABLE:Str="..."`: what each copy must answer for the same chains, roots and times.
+fn verdict_table(src: &str) -> String {
+    let key = "const VERDICT_TABLE:Str=\"";
+    let at = src.find(key).unwrap_or_else(|| panic!("no VERDICT_TABLE"));
+    let rest = &src[at + key.len()..];
+    rest[..rest.find("\"\n").expect("end of VERDICT_TABLE")].to_string()
+}
+
+#[test]
+fn both_copies_assert_the_same_verdicts_for_the_same_chains() {
+    let lib = verdict_table(&read("os/libs/net_stack/src/cert_tests.sq"));
+    let user = verdict_table(&read("os/user/httpget.sq"));
+    assert_eq!(lib, user, "the verdict tables of net_stack and httpget differ");
+    assert!(lib.matches("\\n").count() >= 16 && lib.contains("under_pl0=err") && lib.contains("under_pl1=ok") && lib.contains("no_time=err"), "{lib}");
 }
 
 #[test]
