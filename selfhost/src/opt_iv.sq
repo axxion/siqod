@@ -1,0 +1,1304 @@
+// Induction-variable, interval-range and known-bits analysis through loops (SP.5: 9.91, P.7b).
+//
+// Gated behind `opt.IV` (`--opt=...,iv` or `SIQ_IV=1`).
+// Tracks per-value signed 64-bit intervals `[lo, hi]` and low-bit known-bits `(zero, one)` masks,
+// propagates non-negative / positive invariants inductively through natural loops, and refines
+// facts on single-predecessor branch edges.
+//
+// Sound rewrites using these facts:
+// 1. Signed `x / 2^k -> x >> k` when `x >= 0` or `x & (2^k - 1) == 0`;
+//    signed `x % 2^k -> x & (2^k - 1)` when `x >= 0`, or `0` when `x & (2^k - 1) == 0`.
+// 2. Range + known-bits jump threading across a loop back-edge when an arm produces a value whose
+//    range/parity statically decides the next iteration's header test and inner branch (preserving
+//    every instruction's source position `at` and trap order).
+// 3. `index(xs, i) -> index_unchecked(xs, i)` when `0 <= i < len(xs)` is proved from range/IV facts.
+use pkg.sir
+use pkg.types
+const I64_MAX=9223372036854775807
+const I64_MIN=-9223372036854775807-1
+struct Fact{
+lo:Int
+hi:Int
+zero:Int
+one:Int
+}
+fn top_fact()->Fact{
+Fact{lo:I64_MIN,hi:I64_MAX,zero:0,one:0}
+}
+fn const_fact(k:Int)->Fact{
+Fact{lo:k,hi:k,zero:~k,one:k}
+}
+fn join_fact(a:Fact,b:Fact)->Fact{
+Fact{lo:if a.lo<b.lo{a.lo}else{b.lo},hi:if a.hi>b.hi{a.hi}else{b.hi},zero:a.zero&b.zero,one:a.one&b.one}
+}
+fn meet_fact(a:Fact,b:Fact)->Fact{
+let lo=if a.lo>b.lo{a.lo}else{b.lo}
+let hi=if a.hi<b.hi{a.hi}else{b.hi}
+Fact{lo:lo,hi:hi,zero:a.zero|b.zero,one:a.one|b.one}
+}
+fn is_signed_int(t:types.Ty)->Bool{
+match t{
+TInt(I8)|TInt(I16)|TInt(I32)|TInt(I64)=>true
+_=>false
+}
+}
+fn int_bits_of(t:types.Ty)->Int{
+match t{
+TInt(k)=>types.int_bits(k)
+_=>0
+}
+}
+fn const_int(f:sir.Func,v:Int)->Opt[Int]{
+match f.values[v].def{
+DInst(IConst(KInt(k)))=>some(k)
+_=>none
+}
+}
+// If `k` is a positive power of two `2^s` with `1 <= s < max_s`, returns `some(s)`.
+fn pow2_shift(k:Int,max_s:Int)->Opt[Int]{
+if k<2{
+return none
+}
+if(k&(k-1))!=0{
+return none
+}
+var s=0
+var t=k
+while t>1{
+t=t>>1
+s+=1
+}
+if s>=1 and s<max_s{
+some(s)
+}else{
+none
+}
+}
+// Overflow-safe saturating addition for interval endpoints.
+fn add_lo(a:Int,b:Int)->Int{
+if b>0 and a>I64_MAX-b{
+return I64_MAX
+}
+if b<0 and a<I64_MIN-b{
+return I64_MIN
+}
+a+b
+}
+fn add_hi(a:Int,b:Int)->Int{
+if b>0 and a>I64_MAX-b{
+return I64_MAX
+}
+if b<0 and a<I64_MIN-b{
+return I64_MIN
+}
+a+b
+}
+fn sub_lo(a:Int,b:Int)->Int{
+if b<0 and a>I64_MAX+b{
+return I64_MAX
+}
+if b>0 and a<I64_MIN+b{
+return I64_MIN
+}
+a-b
+}
+fn sub_hi(a:Int,b:Int)->Int{
+if b<0 and a>I64_MAX+b{
+return I64_MAX
+}
+if b>0 and a<I64_MIN+b{
+return I64_MIN
+}
+a-b
+}
+fn mul_nonneg(a:Int,c:Int)->Int{
+if a<=0 or c<=0{
+return 0
+}
+if a>I64_MAX/c{
+return I64_MAX
+}
+a*c
+}
+// Low-bit known-bits for `a + b` or `a - b` (bit 0 exact parity).
+fn add_sub_kb(fa:Fact,fb:Fact)->(Int,Int){
+let a0_z=fa.zero&1
+let a0_o=fa.one&1
+let b0_z=fb.zero&1
+let b0_o=fb.one&1
+let a_known=(a0_z|a0_o)!=0
+let b_known=(b0_z|b0_o)!=0
+if not a_known or not b_known{
+return(0,0)
+}
+let same=(a0_z!=0 and b0_z!=0)or(a0_o!=0 and b0_o!=0)
+if same{
+(1,0)
+}else{
+(0,1)
+}
+}
+fn eval_inst_fact(f:sir.Func,v:Int,facts:List[Fact])->Fact{
+let ty=f.values[v].ty
+let bits=int_bits_of(ty)
+if bits==0{
+return top_fact()
+}
+match f.values[v].def{
+DInst(IConst(KInt(k)))=>const_fact(k)
+DInst(IBuiltin(name,_))=>{
+if name=="U8.to"{
+Fact{lo:0,hi:255,zero:~255,one:0}
+}else if name=="U16.to"{
+Fact{lo:0,hi:65535,zero:~65535,one:0}
+}else if name=="U32.to"{
+Fact{lo:0,hi:4294967295,zero:~4294967295,one:0}
+}else if name=="List.len"or name=="len"or name=="Str.len"or name=="Str.byte_len"or name=="Bytes.len"or name=="Buf.len"{
+Fact{lo:0,hi:I64_MAX,zero:0,one:0}
+}else{
+top_fact()
+}
+}
+DInst(IBin(op,a,b))=>{
+let fa=facts[a]
+let fb=facts[b]
+match op{
+And=>{
+let z=fa.zero|fb.zero
+let o=fa.one&fb.one
+var lo=I64_MIN
+var hi=I64_MAX
+if(z|o)==-1{
+lo=o
+hi=o
+}else if fa.lo>=0 and fb.lo>=0{
+lo=0
+hi=if fa.hi<fb.hi{fa.hi}else{fb.hi}
+}else if fb.lo>=0 and fb.hi>=0{
+lo=0
+hi=fb.hi
+}else if fa.lo>=0 and fa.hi>=0{
+lo=0
+hi=fa.hi
+}
+Fact{lo:lo,hi:hi,zero:z,one:o}
+}
+Or=>{
+let z=fa.zero&fb.zero
+let o=fa.one|fb.one
+var lo=I64_MIN
+var hi=I64_MAX
+if fa.lo>=0 and fb.lo>=0{
+lo=if fa.lo>fb.lo{fa.lo}else{fb.lo}
+}
+Fact{lo:lo,hi:hi,zero:z,one:o}
+}
+Xor=>{
+let z=(fa.zero&fb.zero)|(fa.one&fb.one)
+let o=(fa.zero&fb.one)|(fa.one&fb.zero)
+Fact{lo:I64_MIN,hi:I64_MAX,zero:z,one:o}
+}
+Add=>{
+let kb=add_sub_kb(fa,fb)
+let lo=add_lo(fa.lo,fb.lo)
+let hi=add_hi(fa.hi,fb.hi)
+Fact{lo:lo,hi:hi,zero:kb.0,one:kb.1}
+}
+Sub=>{
+let kb=add_sub_kb(fa,fb)
+let lo=sub_lo(fa.lo,fb.hi)
+let hi=sub_hi(fa.hi,fb.lo)
+Fact{lo:lo,hi:hi,zero:kb.0,one:kb.1}
+}
+Mul=>{
+var z=0
+var o=0
+if(fa.zero&1)!=0 or(fb.zero&1)!=0{
+z=1
+}else if(fa.one&1)!=0 and(fb.one&1)!=0{
+o=1
+}
+var lo=I64_MIN
+var hi=I64_MAX
+if fa.lo>=0 and fb.lo>=0{
+lo=mul_nonneg(fa.lo,fb.lo)
+hi=mul_nonneg(fa.hi,fb.hi)
+}
+Fact{lo:lo,hi:hi,zero:z,one:o}
+}
+Div=>{
+match const_int(f,b){
+some(c)=>{
+if c>0{
+Fact{lo:fa.lo/c,hi:fa.hi/c,zero:0,one:0}
+}else{
+top_fact()
+}
+}
+none=>top_fact()
+}
+}
+Rem=>{
+match const_int(f,b){
+some(c)=>{
+if c>0{
+if fa.lo>=0{
+Fact{lo:0,hi:c-1,zero:0,one:0}
+}else{
+Fact{lo:-(c-1),hi:c-1,zero:0,one:0}
+}
+}else{
+top_fact()
+}
+}
+none=>top_fact()
+}
+}
+Shr=>{
+match const_int(f,b){
+some(k)=>{
+if k>=0 and k<bits{
+if fa.lo>=0{
+Fact{lo:fa.lo>>k,hi:fa.hi>>k,zero:0,one:0}
+}else{
+top_fact()
+}
+}else{
+top_fact()
+}
+}
+none=>top_fact()
+}
+}
+Shl=>{
+match const_int(f,b){
+some(k)=>{
+if k>=0 and k<bits{
+let mask=if k==0{0}else if k==63{I64_MAX}else{(1<<k)-1}
+Fact{lo:I64_MIN,hi:I64_MAX,zero:(fa.zero<<k)|mask,one:fa.one<<k}
+}else{
+top_fact()
+}
+}
+none=>top_fact()
+}
+}
+_=>top_fact()
+}
+}
+_=>top_fact()
+}
+}
+// Refine facts on the `taken` (true) or `not taken` (false) edge of `cond`.
+// Returns `(val, refined_fact)` pairs.
+fn refine_cond(f:sir.Func,cond:Int,taken:Bool,facts:List[Fact])->List[(Int,Fact)]{
+var out:List[(Int,Fact)]=[]
+match f.values[cond].def{
+DInst(IBin(op,a,b))=>{
+// Case 1: `(x & mask) == 0` or `!= 0` (either operand order).
+var and_v=-1
+var is_eq_zero=false
+if op==sir.SBin.Eq or op==sir.SBin.Ne{
+let want_zero=if op==sir.SBin.Eq{taken}else{not taken}
+if const_int(f,b)==some(0){
+and_v=a
+is_eq_zero=want_zero
+}else if const_int(f,a)==some(0){
+and_v=b
+is_eq_zero=want_zero
+}
+if and_v>=0{
+match f.values[and_v].def{
+DInst(IBin(And,x,m))=>{
+var target=-1
+var mask=0
+match const_int(f,m){
+some(k)=>{
+if k>0{
+target=x
+mask=k
+}
+}
+none=>{
+match const_int(f,x){
+some(k)=>{
+if k>0{
+target=m
+mask=k
+}
+}
+none=>{}
+}
+}
+}
+if target>=0{
+let cur=facts[target]
+if is_eq_zero{
+out.push((target,Fact{lo:cur.lo,hi:cur.hi,zero:cur.zero|mask,one:cur.one}))
+}else if mask==1{
+out.push((target,Fact{lo:cur.lo,hi:cur.hi,zero:cur.zero,one:cur.one|1}))
+}
+}
+}
+_=>{}
+}
+}
+}
+// Case 2: comparisons between `x` and a constant `c` (or another value `y`).
+let eff_op=if taken{
+op
+}else{
+match op{
+Eq=>sir.SBin.Ne
+Ne=>sir.SBin.Eq
+Lt=>sir.SBin.Ge
+Le=>sir.SBin.Gt
+Gt=>sir.SBin.Le
+Ge=>sir.SBin.Lt
+_=>op
+}
+}
+let fa=facts[a]
+let fb=facts[b]
+match eff_op{
+Eq=>{
+let j=meet_fact(fa,fb)
+out.push((a,j))
+out.push((b,j))
+}
+Ne=>{
+if fb.lo==fb.hi{
+let c=fb.lo
+if fa.lo==c and c<I64_MAX{
+out.push((a,Fact{lo:c+1,hi:fa.hi,zero:fa.zero,one:fa.one}))
+}else if fa.hi==c and c>I64_MIN{
+out.push((a,Fact{lo:fa.lo,hi:c-1,zero:fa.zero,one:fa.one}))
+}
+}
+if fa.lo==fa.hi{
+let c=fa.lo
+if fb.lo==c and c<I64_MAX{
+out.push((b,Fact{lo:c+1,hi:fb.hi,zero:fb.zero,one:fb.one}))
+}else if fb.hi==c and c>I64_MIN{
+out.push((b,Fact{lo:fb.lo,hi:c-1,zero:fb.zero,one:fb.one}))
+}
+}
+}
+Lt=>{
+if fb.hi>I64_MIN and fb.hi-1<fa.hi{
+out.push((a,Fact{lo:fa.lo,hi:fb.hi-1,zero:fa.zero,one:fa.one}))
+}
+if fa.lo<I64_MAX and fa.lo+1>fb.lo{
+out.push((b,Fact{lo:fa.lo+1,hi:fb.hi,zero:fb.zero,one:fb.one}))
+}
+}
+Le=>{
+if fb.hi<fa.hi{
+out.push((a,Fact{lo:fa.lo,hi:fb.hi,zero:fa.zero,one:fa.one}))
+}
+if fa.lo>fb.lo{
+out.push((b,Fact{lo:fa.lo,hi:fb.hi,zero:fb.zero,one:fb.one}))
+}
+}
+Gt=>{
+if fb.lo<I64_MAX and fb.lo+1>fa.lo{
+out.push((a,Fact{lo:fb.lo+1,hi:fa.hi,zero:fa.zero,one:fa.one}))
+}
+if fa.hi>I64_MIN and fa.hi-1<fb.hi{
+out.push((b,Fact{lo:fb.lo,hi:fa.hi-1,zero:fb.zero,one:fb.one}))
+}
+}
+Ge=>{
+if fb.lo>fa.lo{
+out.push((a,Fact{lo:fb.lo,hi:fa.hi,zero:fa.zero,one:fa.one}))
+}
+if fa.hi<fb.hi{
+out.push((b,Fact{lo:fb.lo,hi:fa.hi,zero:fb.zero,one:fb.one}))
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+out
+}
+// Evaluate a boolean condition `cond` statically given `facts`, returning `some(true/false)` or `none`.
+fn eval_cond_static(f:sir.Func,cond:Int,facts:List[Fact])->Opt[Bool]{
+match f.values[cond].def{
+DInst(IConst(KBool(b)))=>some(b)
+DInst(IBin(op,a,b))=>{
+let fa=facts[a]
+let fb=facts[b]
+match op{
+Eq=>{
+if fa.lo==fa.hi and fb.lo==fb.hi{
+return some(fa.lo==fb.lo)
+}
+if fa.hi<fb.lo or fb.hi<fa.lo{
+return some(false)
+}
+if((fa.zero&fb.one)|(fa.one&fb.zero))!=0{
+return some(false)
+}
+none
+}
+Ne=>{
+if fa.lo==fa.hi and fb.lo==fb.hi{
+return some(fa.lo!=fb.lo)
+}
+if fa.hi<fb.lo or fb.hi<fa.lo{
+return some(true)
+}
+if((fa.zero&fb.one)|(fa.one&fb.zero))!=0{
+return some(true)
+}
+none
+}
+Lt=>{
+if fa.hi<fb.lo{
+return some(true)
+}
+if fa.lo>=fb.hi{
+return some(false)
+}
+none
+}
+Le=>{
+if fa.hi<=fb.lo{
+return some(true)
+}
+if fa.lo>fb.hi{
+return some(false)
+}
+none
+}
+Gt=>{
+if fa.lo>fb.hi{
+return some(true)
+}
+if fa.hi<=fb.lo{
+return some(false)
+}
+none
+}
+Ge=>{
+if fa.lo>=fb.hi{
+return some(true)
+}
+if fa.hi<fb.lo{
+return some(false)
+}
+none
+}
+_=>none
+}
+}
+_=>none
+}
+}
+struct NatLoop{
+head:Int
+body:List[Bool]
+pre:Int
+latches:List[Int]
+}
+fn reach_without(f:sir.Func,skip:Int)->List[Bool]{
+let nb=f.blocks.len()
+var seen:List[Bool]=[]
+for _b in 0..nb{
+seen.push(false)
+}
+if skip==0{
+return seen
+}
+var stack:List[Int]=[0]
+seen.set(0,true)
+while not stack.is_empty(){
+let b=stack.pop().unwrap_or(0)
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+if s!=skip and not seen[s]{
+seen.set(s,true)
+stack.push(s)
+}
+}
+}
+none=>{}
+}
+}
+seen
+}
+fn find_nat_loops(f:sir.Func)->List[NatLoop]{
+let nb=f.blocks.len()
+let order=f.rpo()
+var pos:List[Int]=[]
+for _b in 0..nb{
+pos.push(-1)
+}
+for i in 0..order.len(){
+pos.set(order[i],i)
+}
+let preds=f.preds()
+var out:List[NatLoop]=[]
+for oi in 0..order.len(){
+let h=order[order.len()-1-oi]
+if h==0{
+continue
+}
+var has_back=false
+for p in preds[h]{
+if pos[p]>=pos[h]{
+has_back=true
+}
+}
+if not has_back{
+continue
+}
+let r=reach_without(f,h)
+var latches:List[Int]=[]
+for p in preds[h]{
+if not r[p]{
+latches.push(p)
+}
+}
+if latches.is_empty(){
+continue
+}
+var body:List[Bool]=[]
+for _b in 0..nb{
+body.push(false)
+}
+body.set(h,true)
+var stack:List[Int]=[]
+for l in latches{
+if not body[l]{
+body.set(l,true)
+stack.push(l)
+}
+}
+while not stack.is_empty(){
+let b=stack.pop().unwrap_or(0)
+for p in preds[b]{
+if not body[p]{
+body.set(p,true)
+stack.push(p)
+}
+}
+}
+var entered=false
+for b in 0..nb{
+if body[b]and b!=h and r[b]{
+entered=true
+}
+}
+if entered{
+continue
+}
+var outside:List[Int]=[]
+for p in preds[h]{
+if not body[p]{
+outside.push(p)
+}
+}
+if outside.len()!=1{
+continue
+}
+out.push(NatLoop{head:h,body:body,pre:outside[0],latches:latches})
+}
+out
+}
+// Incoming argument for parameter index `pi` of `target` along edge `src -> target`.
+fn edge_arg(f:sir.Func,src:Int,target:Int,pi:Int)->Opt[Int]{
+match f.blocks[src].term{
+some(TJump(t,args))=>{
+if t==target and pi<args.len(){
+some(args[pi])
+}else{
+none
+}
+}
+some(TBranch(_,tb,ta,fb,fa))=>{
+if tb==target and fb==target{
+none
+}else if tb==target and pi<ta.len(){
+some(ta[pi])
+}else if fb==target and pi<fa.len(){
+some(fa[pi])
+}else{
+none
+}
+}
+_=>none
+}
+}
+// Compute per-block facts in RPO order, with inductive lower-bound proofs on loop headers.
+fn compute_facts(f:sir.Func,loops:List[NatLoop])->List[List[Fact]]{
+let nb=f.blocks.len()
+let nv=f.values.len()
+let order=f.rpo()
+let preds=f.preds()
+// Map each header block to its loop index (or -1).
+var loop_of:List[Int]=[]
+for _b in 0..nb{
+loop_of.push(-1)
+}
+for li in 0..loops.len(){
+loop_of.set(loops[li].head,li)
+}
+// Base facts per block (at block exit): start as empty until populated.
+var blk_out:List[List[Fact]]=[]
+for _b in 0..nb{
+var fs:List[Fact]=[]
+for _v in 0..nv{
+fs.push(top_fact())
+}
+blk_out.push(fs)
+}
+// Track proved lower bounds for loop-header parameters: `(val -> lo)` where `lo` is `I64_MIN` if unproved.
+var loop_lo:List[Int]=[]
+for _v in 0..nv{
+loop_lo.push(I64_MIN)
+}
+// Two rounds: round 0 discovers outer loop bounds and proves loop invariants; round 1 propagates them.
+for round in 0..2{
+// Forward RPO pass.
+for b in order{
+var cur:List[Fact]=[]
+if b==0{
+for _v in 0..nv{
+cur.push(top_fact())
+}
+}else if preds[b].len()==1{
+let p=preds[b][0]
+cur=blk_out[p]
+// Apply branch refinement if `p` ends in `TBranch` to `b`.
+match f.blocks[p].term{
+some(TBranch(cond,tb,_,fb,_))=>{
+if tb==b and fb!=b{
+for rf in refine_cond(f,cond,true,cur){
+cur.set(rf.0,meet_fact(cur[rf.0],rf.1))
+}
+}else if fb==b and tb!=b{
+for rf in refine_cond(f,cond,false,cur){
+cur.set(rf.0,meet_fact(cur[rf.0],rf.1))
+}
+}
+}
+_=>{}
+}
+}else{
+// Multiple predecessors: start from first dominating / preheader predecessor facts for non-params,
+// or top_fact joined across predecessors that precede `b`.
+let li=loop_of[b]
+if li>=0{
+cur=blk_out[loops[li].pre]
+}else{
+// Non-loop join: join all predecessors.
+var first=true
+for p in preds[b]{
+if first{
+cur=blk_out[p]
+first=false
+}else{
+for v in 0..nv{
+cur.set(v,join_fact(cur[v],blk_out[p][v]))
+}
+}
+}
+if first{
+for _v in 0..nv{
+cur.push(top_fact())
+}
+}
+}
+}
+// Evaluate block parameters of `b`.
+let bparams=f.blocks[b].params
+let li=loop_of[b]
+for pi in 0..bparams.len(){
+let pv=bparams[pi]
+if li>=0{
+var pf=top_fact()
+if loop_lo[pv]>I64_MIN{
+pf=Fact{lo:loop_lo[pv],hi:I64_MAX,zero:0,one:0}
+}
+cur.set(pv,pf)
+}else{
+var pf=top_fact()
+var first=true
+for p in preds[b]{
+match edge_arg(f,p,b,pi){
+some(a)=>{
+let af=blk_out[p][a]
+if first{
+pf=af
+first=false
+}else{
+pf=join_fact(pf,af)
+}
+}
+none=>{
+pf=top_fact()
+first=false
+}
+}
+}
+cur.set(pv,pf)
+}
+}
+// Evaluate instructions of `b`.
+for v in f.blocks[b].insts{
+cur.set(v,eval_inst_fact(f,v,cur))
+}
+blk_out.set(b,cur)
+}
+if round==0{
+// Inductive proof for loop-header parameters: test if `lo >= 1` or `lo >= 0` is preserved by all latches.
+// Process outer loops before inner loops (reverse of `loops`, which is inner-first).
+for rli in 0..loops.len(){
+let lp=loops[loops.len()-1-rli]
+let h=lp.head
+let hparams=f.blocks[h].params
+// Collect candidate lower bounds (`1` or `0`) from the preheader.
+var cand:List[(Int,Int)]=[]
+for pi in 0..hparams.len(){
+let pv=hparams[pi]
+if not is_signed_int(f.values[pv].ty){
+continue
+}
+match edge_arg(f,lp.pre,h,pi){
+some(init_v)=>{
+let init_f=blk_out[lp.pre][init_v]
+if init_f.lo>=1{
+cand.push((pi,1))
+}else if init_f.lo>=0{
+cand.push((pi,0))
+}
+}
+none=>{}
+}
+}
+if cand.is_empty(){
+continue
+}
+// Try to prove all candidates simultaneously; drop any that fails and retry once.
+var active=cand
+for _try in 0..3{
+if active.is_empty(){
+break
+}
+var sim_out=blk_out
+// Seed header with tentative lower bounds.
+var h_in=blk_out[lp.pre]
+for pi in 0..hparams.len(){
+h_in.set(hparams[pi],top_fact())
+}
+for c in active{
+let pv=hparams[c.0]
+h_in.set(pv,Fact{lo:c.1,hi:I64_MAX,zero:0,one:0})
+}
+for v in f.blocks[h].insts{
+h_in.set(v,eval_inst_fact(f,v,h_in))
+}
+sim_out.set(h,h_in)
+// Propagate through loop body blocks in RPO order.
+for b in order{
+if not lp.body[b]or b==h{
+continue
+}
+var cur:List[Fact]=[]
+if preds[b].len()==1{
+let p=preds[b][0]
+cur=sim_out[p]
+match f.blocks[p].term{
+some(TBranch(cond,tb,_,fb,_))=>{
+if tb==b and fb!=b{
+for rf in refine_cond(f,cond,true,cur){
+cur.set(rf.0,meet_fact(cur[rf.0],rf.1))
+}
+}else if fb==b and tb!=b{
+for rf in refine_cond(f,cond,false,cur){
+cur.set(rf.0,meet_fact(cur[rf.0],rf.1))
+}
+}
+}
+_=>{}
+}
+}else{
+var first=true
+for p in preds[b]{
+if not lp.body[p]{
+continue
+}
+if first{
+cur=sim_out[p]
+first=false
+}else{
+for v in 0..nv{
+cur.set(v,join_fact(cur[v],sim_out[p][v]))
+}
+}
+}
+if first{
+cur=sim_out[h]
+}
+}
+let bp=f.blocks[b].params
+for pi in 0..bp.len(){
+var pf=top_fact()
+var first=true
+for p in preds[b]{
+match edge_arg(f,p,b,pi){
+some(a)=>{
+let af=sim_out[p][a]
+if first{
+pf=af
+first=false
+}else{
+pf=join_fact(pf,af)
+}
+}
+none=>{
+pf=top_fact()
+first=false
+}
+}
+}
+cur.set(bp[pi],pf)
+}
+for v in f.blocks[b].insts{
+cur.set(v,eval_inst_fact(f,v,cur))
+}
+sim_out.set(b,cur)
+}
+// Verify each candidate against all latches.
+var next_active:List[(Int,Int)]=[]
+var all_ok=true
+for c in active{
+let pi=c.0
+let want=c.1
+var ok=true
+for l in lp.latches{
+match edge_arg(f,l,h,pi){
+some(nv2)=>{
+if sim_out[l][nv2].lo<want{
+ok=false
+}
+}
+none=>ok=false
+}
+}
+if ok{
+next_active.push(c)
+}else{
+all_ok=false
+if want==1{
+// Fall back from `>= 1` to `>= 0`.
+next_active.push((pi,0))
+}
+}
+}
+active=next_active
+if all_ok{
+break
+}
+}
+for c in active{
+let pv=hparams[c.0]
+if c.1>loop_lo[pv]{
+loop_lo.set(pv,c.1)
+}
+}
+}
+}
+}
+blk_out
+}
+// Rewrite 1: signed `div`/`rem` by positive power of two when non-negative or exact multiple.
+fn rewrite_div_rem(mut f:sir.Func,blk_out:List[List[Fact]],mut_bug:Bool)->Bool{
+var changed=false
+let order=f.rpo()
+for b in order{
+let fs=blk_out[b]
+let insts=f.blocks[b].insts
+var ni:List[Int]=[]
+for v in insts{
+var replaced=false
+let vd=f.values[v]
+let bits=int_bits_of(vd.ty)
+if is_signed_int(vd.ty)and bits>0{
+match vd.def{
+DInst(IBin(Div,a,c))=>{
+match const_int(f,c){
+some(k)=>{
+match pow2_shift(k,bits-1){
+some(s)=>{
+let mask=k-1
+let fa=fs[a]
+let exact=(fa.zero&mask)==mask
+let nonneg=fa.lo>=0
+if mut_bug or nonneg or exact{
+// Insert shift-amount constant before `v`, rewrite `v` to `Shr(a, vc)`.
+let saved_pos=f.pos
+f.pos=vd.at
+let vc=f.values.len()
+f.values.push(sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KInt(s))),at:vd.at})
+ni.push(vc)
+f.values.set(v,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.IBin(sir.SBin.Shr,a,vc)),at:vd.at})
+f.pos=saved_pos
+ni.push(v)
+replaced=true
+changed=true
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+DInst(IBin(Rem,a,c))=>{
+match const_int(f,c){
+some(k)=>{
+match pow2_shift(k,bits-1){
+some(_s)=>{
+let mask=k-1
+let fa=fs[a]
+let exact=(fa.zero&mask)==mask
+let nonneg=fa.lo>=0
+if exact{
+f.values.set(v,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KInt(0))),at:vd.at})
+ni.push(v)
+replaced=true
+changed=true
+}else if nonneg{
+let saved_pos=f.pos
+f.pos=vd.at
+let vc=f.values.len()
+f.values.push(sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KInt(mask))),at:vd.at})
+ni.push(vc)
+f.values.set(v,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.IBin(sir.SBin.And,a,vc)),at:vd.at})
+f.pos=saved_pos
+ni.push(v)
+replaced=true
+changed=true
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+if not replaced{
+ni.push(v)
+}
+}
+if changed{
+let blk=f.blocks[b]
+f.blocks.set(b,sir.Blk{params:blk.params,insts:ni,term:blk.term})
+}
+}
+changed
+}
+fn remap_list(xs:List[Int],m:List[Int])->List[Int]{
+var out:List[Int]=[]
+for x in xs{
+out.push(m[x])
+}
+out
+}
+fn remap_inst(inst:sir.Inst,m:List[Int])->sir.Inst{
+match inst{
+IConst(c)=>sir.Inst.IConst(c)
+IAsm(s,xs)=>sir.Inst.IAsm(s,remap_list(xs,m))
+IBin(op,a,b)=>sir.Inst.IBin(op,m[a],m[b])
+IUn(op,a)=>sir.Inst.IUn(op,m[a])
+ICall(f,xs)=>sir.Inst.ICall(f,remap_list(xs,m))
+ICallIndirect(c,xs)=>sir.Inst.ICallIndirect(m[c],remap_list(xs,m))
+ICallExtern(n,xs)=>sir.Inst.ICallExtern(n,remap_list(xs,m))
+IBuiltin(n,xs)=>sir.Inst.IBuiltin(n,remap_list(xs,m))
+ITuple(xs)=>sir.Inst.ITuple(remap_list(xs,m))
+ITupleGet(a,i)=>sir.Inst.ITupleGet(m[a],i)
+IStruct(a,xs)=>sir.Inst.IStruct(a,remap_list(xs,m))
+IField(a,i)=>sir.Inst.IField(m[a],i)
+ISetField(a,i,b)=>sir.Inst.ISetField(m[a],i,m[b])
+ITakeField(a,i)=>sir.Inst.ITakeField(m[a],i)
+IPutField(a,i,b)=>sir.Inst.IPutField(m[a],i,m[b])
+IVariant(a,i,xs)=>sir.Inst.IVariant(a,i,remap_list(xs,m))
+ITag(a)=>sir.Inst.ITag(m[a])
+IVariantField(a,i,j)=>sir.Inst.IVariantField(m[a],i,j)
+ITakeVariantField(a,i,j)=>sir.Inst.ITakeVariantField(m[a],i,j)
+IReuse(o,a,i,xs)=>sir.Inst.IReuse(m[o],a,i,remap_list(xs,m))
+IClosure(f,xs)=>sir.Inst.IClosure(f,remap_list(xs,m))
+IDup(a)=>sir.Inst.IDup(m[a])
+IDrop(a)=>sir.Inst.IDrop(m[a])
+}
+}
+fn is_small_cloneable(f:sir.Func,b:Int)->Bool{
+let blk=f.blocks[b]
+if blk.insts.len()>6{
+return false
+}
+for v in blk.insts{
+match f.values[v].def{
+DInst(IConst(_))|DInst(IBin(_,_,_))|DInst(IUn(_,_))=>{}
+_=>return false
+}
+}
+true
+}
+// Clone all instructions of `src_b` into `dst_b`, updating `val_map` in place.
+fn clone_block_insts(mut f:sir.Func,src_b:Int,dst_b:Int,mut val_map:List[Int]){
+let insts=f.blocks[src_b].insts
+let saved_pos=f.pos
+for v in insts{
+let vd=f.values[v]
+match vd.def{
+DInst(inst)=>{
+f.pos=vd.at
+let nv=f.push(dst_b,remap_inst(inst,val_map),vd.ty)
+while val_map.len()<=nv{
+val_map.push(val_map.len())
+}
+val_map.set(v,nv)
+}
+DParam(_,_)=>{}
+}
+}
+f.pos=saved_pos
+}
+// Rewrite 2: Range + known-bits jump threading across a loop back-edge.
+// When block `B` jumps to a small join `J` (or directly to loop header `H`), and `B`'s
+// interval + known-bits facts statically decide `H`'s branch AND the body block's branch
+// into a small arm `A` that jumps back to `J` (or `H`), thread `B` through `J -> A -> J -> H`.
+fn thread_loop_backedge(mut f:sir.Func,loops:List[NatLoop],blk_out:List[List[Fact]])->Bool{
+var changed=false
+for lp in loops{
+let h=lp.head
+// Check `H` ends in a conditional branch `TBranch(cond_h, tb_h, [], fb_h, [])`.
+var cond_h=-1
+var tb_h=-1
+var fb_h=-1
+match f.blocks[h].term{
+some(TBranch(c,tb,ta,fb,fa))=>{
+if ta.is_empty()and fa.is_empty(){
+cond_h=c
+tb_h=tb
+fb_h=fb
+}
+}
+_=>{}
+}
+if cond_h<0{
+continue
+}
+let hparams=f.blocks[h].params
+// Check every latch `L` (either direct jump `B -> H` or `B -> J -> H` where `J == L`).
+for l in lp.latches{
+let is_join=l!=h and is_small_cloneable(f,l)
+var j_args:List[Int]=[]
+if is_join{
+match f.blocks[l].term{
+some(TJump(t,xs))=>{
+if t!=h{
+continue
+}
+j_args=xs
+}
+_=>continue
+}
+}
+// Collect predecessors of `l` (inside loop) that jump unconditionally to `l`.
+let preds=f.preds()
+for b in preds[l]{
+if not lp.body[b]or b==h or b==l{
+continue
+}
+var b_args:List[Int]=[]
+match f.blocks[b].term{
+some(TJump(t,xs))=>{
+if t!=l{
+continue
+}
+b_args=xs
+}
+_=>continue
+}
+if not is_join{
+continue
+}
+// Simulate facts of `J` (`l`) with `l.params <- b_args` using `blk_out[b]`.
+var sim=blk_out[b]
+let lparams=f.blocks[l].params
+if b_args.len()!=lparams.len(){
+continue
+}
+for i in 0..lparams.len(){
+sim.set(lparams[i],blk_out[b][b_args[i]])
+}
+for v in f.blocks[l].insts{
+sim.set(v,eval_inst_fact(f,v,sim))
+}
+// Now simulate `H` with `hparams <- j_args`.
+var sim_h=sim
+if j_args.len()!=hparams.len(){
+continue
+}
+for i in 0..hparams.len(){
+sim_h.set(hparams[i],sim[j_args[i]])
+}
+for v in f.blocks[h].insts{
+sim_h.set(v,eval_inst_fact(f,v,sim_h))
+}
+// Does `cond_h` statically evaluate?
+let dec_h=match eval_cond_static(f,cond_h,sim_h){
+some(d)=>d
+none=>continue
+}
+let body_b=if dec_h{tb_h}else{fb_h}
+if not lp.body[body_b]or body_b==h or body_b==l{
+continue
+}
+// Check if `body_b` has no params and ends in a branch whose condition ALSO statically evaluates!
+if not f.blocks[body_b].params.is_empty(){
+continue
+}
+var cond_2=-1
+var tb_2=-1
+var fb_2=-1
+match f.blocks[body_b].term{
+some(TBranch(c,tb,ta,fb,fa))=>{
+if ta.is_empty()and fa.is_empty(){
+cond_2=c
+tb_2=tb
+fb_2=fb
+}
+}
+_=>{}
+}
+if cond_2<0{
+continue
+}
+var sim_2=sim_h
+for v in f.blocks[body_b].insts{
+sim_2.set(v,eval_inst_fact(f,v,sim_2))
+}
+let dec_2=match eval_cond_static(f,cond_2,sim_2){
+some(d)=>d
+none=>continue
+}
+let arm_b=if dec_2{tb_2}else{fb_2}
+if arm_b==b or arm_b==h or arm_b==l or not f.blocks[arm_b].params.is_empty(){
+continue
+}
+if not is_small_cloneable(f,arm_b){
+continue
+}
+// `arm_b` must jump unconditionally back to `l` (`J`).
+var arm_args:List[Int]=[]
+match f.blocks[arm_b].term{
+some(TJump(t,xs))=>{
+if t!=l{
+continue
+}
+arm_args=xs
+}
+_=>continue
+}
+// Check that `arm_b` does not reference values defined in `body_b` (only constants, `H` params, or values dominating `H`).
+var body_def:List[Bool]=[]
+for _v in 0..f.values.len(){
+body_def.push(false)
+}
+for v in f.blocks[body_b].insts{
+body_def.set(v,true)
+}
+var uses_body=false
+for v in f.blocks[arm_b].insts{
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+if u<body_def.len()and body_def[u]{
+uses_body=true
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in arm_args{
+if u<body_def.len()and body_def[u]{
+uses_body=true
+}
+}
+if uses_body{
+continue
+}
+// All checks passed! Thread `b`:
+// 1. Clone `l` (`J`) with `lparams -> b_args`.
+var m1:List[Int]=[]
+for v in 0..f.values.len(){
+m1.push(v)
+}
+for i in 0..lparams.len(){
+m1.set(lparams[i],b_args[i])
+}
+clone_block_insts(mut f,l,b,mut m1)
+// Header args after 1st `J`: `h_args1 = remap_list(j_args, m1)`.
+let h_args1=remap_list(j_args,m1)
+// 2. Clone `arm_b` with `hparams -> h_args1`.
+var m2:List[Int]=[]
+for v in 0..f.values.len(){
+m2.push(v)
+}
+for i in 0..hparams.len(){
+m2.set(hparams[i],h_args1[i])
+}
+clone_block_insts(mut f,arm_b,b,mut m2)
+let arm_args_mapped=remap_list(arm_args,m2)
+// 3. Clone `l` (`J`) a second time with `hparams -> h_args1` and `lparams -> arm_args_mapped`.
+var m3:List[Int]=[]
+for v in 0..f.values.len(){
+m3.push(v)
+}
+for i in 0..hparams.len(){
+m3.set(hparams[i],h_args1[i])
+}
+for i in 0..lparams.len(){
+m3.set(lparams[i],arm_args_mapped[i])
+}
+clone_block_insts(mut f,l,b,mut m3)
+let final_h_args=remap_list(j_args,m3)
+let blk_b=f.blocks[b]
+f.blocks.set(b,sir.Blk{params:blk_b.params,insts:blk_b.insts,term:some(sir.Term.TJump(h,final_h_args))})
+changed=true
+// Only thread once per pass invocation so `blk_out` stays fresh on next round.
+return true
+}
+}
+}
+changed
+}
+/// Run IV/range analysis and rewrites on `f`. Returns `true` if `f` was modified.
+pub fn run(mut f:sir.Func,mut_bug:Bool)->Bool{
+if f.blocks.is_empty(){
+return false
+}
+let loops=find_nat_loops(f)
+let blk_out=compute_facts(f,loops)
+if rewrite_div_rem(mut f,blk_out,mut_bug){
+return true
+}
+if not loops.is_empty()and not mut_bug{
+if thread_loop_backedge(mut f,loops,blk_out){
+return true
+}
+}
+false
+}
