@@ -1,9 +1,105 @@
-// Device policy decisions of the first-boot path, kept pure so they have host tests.
-// The live code (`nvme_live`, `main`, and later `xhci_live`, `ahci_live`) only reads the hardware and applies the answers.
+// Device policy decisions of the first-boot path, kept pure so they have host tests:
+//   - which flag files on the ESP (`\SQDIR001\XHCI.ON`, `XHCI.OFF`, `NOSTOR.ON`) switch the xHCI keyboard path and the storage probes,
+//   - when the xHCI keyboard path is enabled without a flag (no PS/2 controller),
+//   - the AHCI 64-bit DMA rule and the clamp on controller-announced timeouts.
+// The live code (`xhci_live`, `ahci_live`, `nvme_live`, `main`) only reads the hardware and applies the answers.
+use pkg.xhci
+
+/// IAPC_BOOT_ARCH bit 1: the FADT says an 8042-compatible keyboard controller exists.
+pub const IAPC_8042:U16=0x0002
+/// PCI vendor of the QEMU xHCI model: the emulator is trusted to take the live path without a flag (every matrix row relies on it).
+pub const VID_QEMU_XHCI:U16=0x1B36
+
+/// The outcome of the keyboard-path policy.
+/// `mode`: "on" (XHCI.ON), "off" (XHCI.OFF), "auto" (no flag). `live`: the live xHCI path is enabled by the policy.
+/// `off`: forced off, even for the QEMU model. `qemu_trusted`: the QEMU model may take the live path without `live` (false only under the `XHCI.TST` test hook, which makes the emulator behave like silicon so the auto branch can be exercised).
+@derive(Eq,Show)
+pub struct KbdPolicy{
+pub mode:Str
+pub live:Bool
+pub off:Bool
+pub qemu_trusted:Bool
+pub why:Str
+}
+/// True when the FADT (revision 3 or newer, where the field is defined) says there is no 8042.
+pub fn fadt_no_i8042(fadt_revision:U8,iapc_boot_arch:U16)->Bool{
+xhci.fadt_iapc_defined(fadt_revision)and(iapc_boot_arch&IAPC_8042)==0
+}
+/// The keyboard-path policy. `XHCI.OFF` wins over `XHCI.ON` (the safe side when both files are there).
+/// With no flag the xHCI path is enabled when the machine cannot have a PS/2 keyboard: the FADT says no 8042, or the 8042 probe found no controller.
+/// A machine with a PS/2 controller keeps today's behaviour: silicon is read only, the QEMU model is live.
+pub fn decide_kbd_policy(fadt_revision:U8,iapc_boot_arch:U16,ps2_present:Bool,flag_on:Bool,flag_off:Bool,flag_qemu_as_silicon:Bool)->KbdPolicy{
+let trusted=not flag_qemu_as_silicon
+if flag_off{
+return KbdPolicy{mode:"off",live:false,off:true,qemu_trusted:trusted,why:if flag_on{"xhci_off_wins"}else{"xhci_off"}}
+}
+if flag_on{
+return KbdPolicy{mode:"on",live:true,off:false,qemu_trusted:trusted,why:"xhci_on"}
+}
+if fadt_no_i8042(fadt_revision,iapc_boot_arch){
+return KbdPolicy{mode:"auto",live:true,off:false,qemu_trusted:trusted,why:"fadt_no_i8042"}
+}
+if not ps2_present{
+return KbdPolicy{mode:"auto",live:true,off:false,qemu_trusted:trusted,why:"no_ps2"}
+}
+KbdPolicy{mode:"auto",live:false,off:false,qemu_trusted:trusted,why:"ps2_present"}
+}
+/// Whether the controller with PCI vendor `vid` takes the live path (USBLEGSUP hand-off, reset, rings) under `p`.
+pub fn xhci_goes_live(p:KbdPolicy,vid:U16)->Bool{
+if p.off{
+return false
+}
+if p.live{
+return true
+}
+p.qemu_trusted and vid==VID_QEMU_XHCI
+}
+/// The decision line of the log: `KBD_POLICY ps2=1|0 xhci=auto|on|off live_by_policy=1|0 fadt_rev=n fadt_i8042=1|0|na why=...`.
+pub fn kbd_policy_line(p:KbdPolicy,ps2_present:Bool,fadt_revision:U8,iapc_boot_arch:U16)->Str{
+let ps2=if ps2_present{1}else{0}
+let lv=if p.live{1}else{0}
+let f=if not xhci.fadt_iapc_defined(fadt_revision){"na"}else if(iapc_boot_arch&IAPC_8042)!=0{"1"}else{"0"}
+"KBD_POLICY ps2={ps2} xhci={p.mode} live_by_policy={lv} fadt_rev={fadt_revision} fadt_i8042={f} why={p.why}"
+}
 /// Longest wait on a controller-announced timeout (NVMe `CAP.TO` can announce 127.5 s): a controller that hangs must not hold the boot for minutes.
 pub const CTRL_WAIT_CAP_MS:U64=10000
 pub fn clamp_ctrl_wait_ms(announced_ms:U64)->U64{
 if announced_ms>CTRL_WAIT_CAP_MS{CTRL_WAIT_CAP_MS}else{announced_ms}
+}
+test"D4: keyboard policy table (flags, FADT 8042 bit, PS/2 probe)"{
+// no flag, PS/2 present, FADT says 8042: unchanged behaviour (silicon read only, QEMU live)
+let a=decide_kbd_policy(3,2,true,false,false,false)
+assert a.mode=="auto" and not a.live and not a.off and a.why=="ps2_present"
+assert not xhci_goes_live(a,0x8086) and xhci_goes_live(a,VID_QEMU_XHCI)
+// FADT revision 3+ with bit 1 clear: automatic, even when the probe claims a controller
+let b=decide_kbd_policy(5,0,true,false,false,false)
+assert b.live and b.why=="fadt_no_i8042" and xhci_goes_live(b,0x8086)
+// FADT revision 1 or 2: bit 1 is undefined and must not enable anything by itself
+let c=decide_kbd_policy(2,0,true,false,false,false)
+assert not c.live and c.why=="ps2_present"
+let c1=decide_kbd_policy(1,0,true,false,false,false)
+assert not c1.live
+// no PS/2 controller answered, FADT silent (old revision): automatic
+let d=decide_kbd_policy(2,0,false,false,false,false)
+assert d.live and d.why=="no_ps2" and xhci_goes_live(d,0x1022)
+// XHCI.ON forces the path on, XHCI.OFF forces it off even for the QEMU model, OFF wins over ON
+let e=decide_kbd_policy(3,2,true,true,false,false)
+assert e.mode=="on" and xhci_goes_live(e,0x8086)
+let f=decide_kbd_policy(3,0,false,false,true,false)
+assert f.mode=="off" and f.off and not xhci_goes_live(f,0x8086) and not xhci_goes_live(f,VID_QEMU_XHCI)
+let g=decide_kbd_policy(3,2,true,true,true,false)
+assert g.mode=="off" and g.why=="xhci_off_wins" and not xhci_goes_live(g,VID_QEMU_XHCI)
+// the test hook makes the QEMU model behave like silicon, the automatic decision still applies
+let h=decide_kbd_policy(3,2,true,false,false,true)
+assert not xhci_goes_live(h,VID_QEMU_XHCI)
+let i=decide_kbd_policy(3,0,true,false,false,true)
+assert xhci_goes_live(i,VID_QEMU_XHCI)
+}
+test"D4: decision line"{
+let p=decide_kbd_policy(3,0,false,false,false,false)
+assert kbd_policy_line(p,false,3,0)=="KBD_POLICY ps2=0 xhci=auto live_by_policy=1 fadt_rev=3 fadt_i8042=0 why=fadt_no_i8042"
+let q=decide_kbd_policy(1,0,true,false,false,false)
+assert kbd_policy_line(q,true,1,0)=="KBD_POLICY ps2=1 xhci=auto live_by_policy=0 fadt_rev=1 fadt_i8042=na why=ps2_present"
 }
 test"D3: the controller-timeout clamp"{
 assert clamp_ctrl_wait_ms(2000)==2000 and clamp_ctrl_wait_ms(127500)==CTRL_WAIT_CAP_MS

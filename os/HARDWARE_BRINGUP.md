@@ -22,7 +22,9 @@ This guide walks through preparing, verifying, and booting SiqodOS on a real x86
 |---|---|---|
 | `WRITE.OK` | **REMOVED** (not read) | Replaced by `PartitionGate` structural GPT/GUID & `SQDIR001` verification. Do not create it anyway. |
 | `NOSTOR.ON` | **READ** (`dev_policy_live.sq`) | Present = no NVMe, AHCI or virtio-blk controller is touched at all (`STORAGE_SKIPPED reason=NOSTOR.ON`); the OS runs from the ESP only. Absent = the read-only storage probes run as before. **Put it on the stick for the first real-PC boot** (also accepted as `NOSTOR.ON.txt`, which is what a file manager that hides extensions makes). |
-| `XHCI.ON` | **STILL EXISTS** (`main.sq:2241`) | Absent = strictly read-only xHCI probe on non-QEMU silicon (`XHCI_RO_PROBE_OK ... bm=restored`), preserving BIOS SMM USB keyboard emulation. Present = runs `USBLEGSUP` handoff & live xHCI init. **Keep absent for first boot.** |
+| `XHCI.ON` | **STILL EXISTS** | Force-enable the live xHCI keyboard path (`USBLEGSUP` handoff, controller reset, HID boot keyboard). Without any flag the path is enabled **automatically only when the machine cannot have a PS/2 keyboard** (FADT revision 3+ says no 8042, or the 8042 probe finds no controller); a machine with a PS/2 controller keeps the read-only probe (`XHCI_RO_PROBE_OK ... bm=restored`), which leaves the BIOS USB keyboard emulation alone. The decision is logged as `KBD_POLICY ps2=.. xhci=auto\|on\|off ... why=..`. |
+| `XHCI.OFF` | **READ** | Force-disable the live xHCI path, also for the QEMU model; wins over `XHCI.ON`. Use it if the automatic path misbehaves on a PS/2-less machine (the keyboard is then missing: `KBD_NONE`). Also accepted as `XHCI.OFF.txt`. |
+| `XHCI.TST` | test hook | Makes the QEMU xHCI model behave like real silicon so the automatic decision can be tested (`os/tools/devpolicy_test.sh`). Never put it on a real stick. |
 | `STRICT.ON` | **STILL EXISTS** (`main.sq:2242`) | Absent = soft-fail warnings for missing VirtIO-net (`NET_NONE`), partial SMP (`SMP_PARTIAL`), or timer IRQ timeout (`SCHED_SKIPPED`). Present = hard `qemu_exit` failure on those conditions. **Keep absent for first boot.** |
 3. **NEVER use raw block-device writers (no Rufus, no Etcher, no `dd`, no `diskpart`).**
    - Modern UEFI firmware boots directly from a normal FAT32 USB drive containing `\EFI\BOOT\BOOTX64.EFI`.
@@ -142,7 +144,7 @@ Complete every item **before** formatting or copying files to a USB flash drive:
    ```
    It is not part of the generated image (the image never carries a flag file); you add it on the stick yourself.
 5. **Safety check:** Confirm that **NONE** of the following marker files exist inside `<USB_ROOT>\SQDIR001\`:
-   - `XHCI.ON` (**MUST BE ABSENT** — still checked in `main.sq:2241`; keeps xHCI read-only to preserve BIOS USB keyboard emulation)
+   - `XHCI.ON` (**keep absent** for the first boot; the keyboard path is chosen automatically, see the table above)
    - `STRICT.ON` (**MUST BE ABSENT** — still checked in `main.sq:2242`; allows offline boot without VirtIO-net)
    - `WRITE.OK` (**removed from kernel** — no longer read; `PartitionGate` governs all disk writes, keep absent anyway)
 6. **Integrity check:** Compare the SHA-256 of `<USB_ROOT>\EFI\BOOT\BOOTX64.EFI` against the `\EFI\BOOT\BOOTX64.EFI` line in `.\build\siqodos-esp.img.files.txt` (on Windows PowerShell, `Get-FileHash <USB_ROOT>\EFI\BOOT\BOOTX64.EFI -Algorithm SHA256`).
@@ -193,7 +195,7 @@ After `ExitBootServices`, the screen clears to the SiqodOS framebuffer console a
 | `STAGE 03/10 ACPI_WALK` | RSDP/XSDT/MADT/FADT/HPET/MCFG/DMAR | `ACPI_MADT_CPUS=...`, `ECAM_OK vid_did=0x...`, `MEM_SUMMARY ...` |
 | `STAGE 04/10 NVME_PROBE` | Read-only NVMe probe (`PartitionGate`) | `STORAGE_SKIPPED reason=NOSTOR.ON` with the marker file (nothing is touched); skipped if internal NVMe is disabled; or `NVME_RO_PROBE_OK ... gate=none bm=restored` |
 | `STAGE 05/10 AHCI_PROBE` | Read-only AHCI probe (`PartitionGate`) | Skipped if internal SATA is disabled, or `AHCI_RO_PROBE_OK ... bm=restored` |
-| `STAGE 06/10 XHCI_PROBE` | Read-only xHCI probe | `XHCI_RO_PROBE_OK vid=0x... bar0=0x... bm=restored` or `KBD_PS2_FALLBACK_OK` |
+| `STAGE 06/10 XHCI_PROBE` | i8042 probe, keyboard-path policy, every xHCI controller | `KBD_POLICY ps2=.. xhci=auto\|on\|off ... why=..`, then per controller `XHCI_CTRL n/m bdf=bb:dd.f vid=vvvv` followed by `XHCI_RO_PROBE_OK vid=0x... bar0=0x... bm=restored` or, for the controller that owns a keyboard, `XHCI_HID_KBD_OK ... bm=live_kbd ctrl=n`; then `KBD_PS2_FALLBACK_OK` or `[WARN] KBD_NONE` |
 | `STAGE 07/10 APIC_CALIB` | x2APIC/xAPIC + LAPIC timer calibration | `LAPIC_CALIB_OK ticks_per_ms=...` |
 | `STAGE 08/10 NET_PROBE` | VirtIO-net probe | `RNG_ENTROPY_OK`, then `[WARN] NET_NONE (no VirtIO-net found; continuing offline)` (expected on real PC) |
 | `STAGE 09/10 SMP_TEST` | `<0x9F000` trampoline + `<4G` CR3 SMP | `SMP_TRAMP pa=0x... vector=0x...` (serial only; a page the firmware gave below 0x9F000; there is no fixed fallback), then `SMP_NCORE_ATOMIC_OK cpus=...` (plus `SMP_4CORE_ATOMIC_OK` when `cpus<=16`), or `[WARN] SMP_PARTIAL`; `[WARN] SMP_SKIPPED reason=...` (`no_low_page`, `no_low_cr3`, `not_loader_data`, `tramp_nx`, ...) when the other processors are left parked on purpose |
@@ -223,6 +225,7 @@ After `ExitBootServices`, the screen clears to the SiqodOS framebuffer console a
 - **Red `FAULT #XX STG=0x...` box:** An early CPU exception occurred after `ExitBootServices` (`fb_draw_fault_nopanic` in `fb_console.sq`). Photograph the **entire red box** straight-on and in focus — vector `#XX`, stage `STG=0x...`, `RIP`, `CR2`, and `ERR` hex values are all needed for triage.
 - **Stuck / frozen boot:** Photograph the **full monitor** so both the **top-right Stage Banner** (`STAGE XX/10 ...`) and the **last 5–10 log lines** on the console are clearly legible.
 - **Garbled or skewed display / wrong resolution:** Photograph the entire screen edge-to-edge (shows GOP framebuffer width/height/stride behavior).
+- **`SHELL_READY` is shown but typing does nothing, and the `KBD_POLICY` line says `ps2=1`:** the machine has a PS/2 controller (real, or emulated by the firmware through SMM), so the xHCI path stayed read-only, and the firmware may stop emulating PS/2 once the kernel runs. Power off, put an empty `\SQDIR001\XHCI.ON` on the stick (a second boot, one change) and boot again; a USB keyboard on a root port is then driven directly (`XHCI_HID_KBD_OK`).
 - **Black screen or immediate reboot (<2 seconds):** Note exact elapsed seconds and photograph any brief `[0 UEFI]` text or firmware error message; try another video output (HDMI vs DisplayPort vs internal laptop panel) or another direct USB port.
 
 ---

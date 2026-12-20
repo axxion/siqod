@@ -17,7 +17,7 @@ Bu belge, gerçek x86-64 UEFI PC çeşitliliğini QEMU+OVMF altında **ağsız (
 
 ---
 
-## 2. Gerçek-PC Hazırlık Matrisi (`--suite realpc`, `M13`–`M38`, 26 Yeni Satır)
+## 2. Gerçek-PC Hazırlık Matrisi (`--suite realpc`, `M13`–`M40`, 28 Yeni Satır)
 
 Her satırda beklenen temel ölçütler:
 - Açılış: `[1 INFO] SiqodOS Phase 13 kernel up`
@@ -53,6 +53,14 @@ Her satırda beklenen temel ölçütler:
 | M36 | `q35,i8042=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `headless-nokbd` | `I8042_ABSENT_ACPI` + `[WARN] KBD_NONE` + `SHELL_READY` | **PASS** |
 | M37 | `q35` | `qemu64,+smep,+smap` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-virtio-foreign` | `ps2` | Yabancı GPT VirtIO diski: SHA-256 değişmez | **PASS** |
 | M38 | `q35` | `qemu64,+smep,+smap` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-nvme-foreign` | `ps2` | Yabancı GPT NVMe diski: `NVME_RO_PROBE_OK`, SHA-256 değişmez | **PASS** |
+| M39 | `q35,i8042=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci2-kbd2` | Two xHCI controllers, mouse on the first, keyboard on the SECOND: `XHCI_CTRL 2/2` + `XHCI_HID_KBD_OK ... ctrl=2` (no flag file, no PS/2) | **PASS** |
+| M40 | `pc` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci2-kbd2` | Same two controllers on a PS/2 machine (FADT rev 1): `ctrl=2` | **PASS** |
+
+> **QEMU/OVMF Sınırlamaları (dürüstlük notu):**
+> - **x2APIC MSR kipi (`M28`):** QEMU TCG (KVM olmadan) `CPUID.01H:ECX[21]` (`x2apic`) bitini öykünmez; `M28` QEMU TCG altında seyrek çok soketli MADT + xAPIC SMP-4'ü doğrular. x2APIC MADT girdi ayrıştırması ve geçersiz yayın ID (`0xFF` / `0xFFFFFFFF`) filtrelemesi `os/libs/boot_parse/src/acpi.sq` birim testleriyle doğrulanmıştır.
+> - **4K (`3840x2160`) doğrusal GOP (`M31`):** Ubuntu 24.04 OVMF 4M (`QemuVideoDxe`) doğrusal GOP tablosu en yüksek `2560x1600` çözünürlüğünü destekler (`3840x2160` EDID verildiğinde OVMF `1280x800`'e düşer; çekirdek her iki durumda da sorunsuz açılır). `M31` gerçek `2560x1600` (16 MiB tampon) GOP kipini `screendump` PPM ile doğrular.
+> - **ACPI RSDP v0 / XSDT yokluğu:** OVMF her zaman ACPI 2.0 RSDP+XSDT üretir; çekirdekteki `RSDT` yedeği (`acpi_live.sq`) ve `parse_rsdt` / `parse_rsdp(rev=0)` ayrıştırıcısı `boot_parse` birim testleriyle doğrulanmıştır.
+> - **USB Hub arkasında klavye (`M35`):** xHCI sürücüsü hub'ları numaralandırır (route string, TT bilgisi); `M35` hub arkasındaki klavyenin `XHCI_HID_KBD_OK ... route=0x<sıfırdan farklı>` ile bağlandığını ve `hubs=1` raporlandığını doğrular.
 
 > **QEMU/OVMF Sınırlamaları (dürüstlük notu):**
 > - **x2APIC MSR kipi (`M28`):** QEMU TCG (KVM olmadan) `CPUID.01H:ECX[21]` (`x2apic`) bitini öykünmez; `M28` QEMU TCG altında seyrek çok soketli MADT + xAPIC SMP-4'ü doğrular. x2APIC MADT girdi ayrıştırması ve geçersiz yayın ID (`0xFF` / `0xFFFFFFFF`) filtrelemesi `os/libs/boot_parse/src/acpi.sq` birim testleriyle doğrulanmıştır.
@@ -91,7 +99,7 @@ Her satırda beklenen temel ölçütler:
 # Kapı donanım matrisi (5 çekirdek satır):
 bash os/tools/matrix_test.sh --suite 12 --only M01,M03,M06,M11,M12 --work-dir "$(mktemp -d)"
 
-# Gerçek-PC hazırlık matrisi (26 yeni satır: M13..M38):
+# Gerçek-PC hazırlık matrisi (28 yeni satır: M13..M40):
 bash os/tools/matrix_test.sh --suite realpc --work-dir "$(mktemp -d)"
 
 # Tekil veya grup koşusu (örnek: USB ve yabancı diskler):
@@ -122,6 +130,13 @@ These need ESP flag files, which the shipped image never contains, so they run f
 | S1 | `q35` + foreign NVMe, AHCI (`ide.1`) and virtio-blk disks | `NOSTOR.ON` | `STORAGE_SKIPPED reason=NOSTOR.ON`, no `NVME_*`/`AHCI_*` probe marker, shell works from the ESP, disks byte-identical, and QEMU's own trace (NVMe MMIO, AHCI MMIO, virtio status writes, PCI config writes to those devices) shows **zero** accesses after the kernel banner |
 | S2 | same disks | none (control) | probes run (`NVME_RO_PROBE_OK`, `AHCI_RO_PROBE_OK`), the trace shows accesses after the banner (so S1's zero means something), disks byte-identical |
 | S3 | as S1, then `shutdown` | `NOSTOR.ON` | the power-off path touches no storage either (`POWER_FLUSH virtio=none`), trace still clean |
+| K1 | `q35,i8042=off`, two xHCI (mouse on 1, keyboard on 2) | none | keyboard found on controller 2 (`XHCI_CTRL 1/2`, `2/2`, `ctrl=2`), typed commands arrive through it |
+| K2 | as K1, then `shutdown` | none | power-off quiesce halts and resets the controller that owns the keyboard and clears its bus mastering (`POWER_XHCI halted=1 reset=1 inte=0 bm_off=1`) |
+| K3 | `q35,i8042=off`, one xHCI keyboard | `XHCI.TST` | automatic decision on silicon-like behaviour: `KBD_POLICY ps2=0 xhci=auto live_by_policy=1 why=fadt_no_i8042`, keyboard works without `XHCI.ON` |
+| K4 | `q35` (PS/2), xHCI keyboard | `XHCI.TST` | PS/2 machine unchanged: `live_by_policy=0 why=ps2_present`, `XHCI_RO_PROBE_OK`, `KBD_PS2_FALLBACK_OK` |
+| K5 | `q35,i8042=off`, xHCI keyboard | `XHCI.OFF` | forced off even for the QEMU model: `xhci=off`, `XHCI_RO_PROBE_OK`, `KBD_NONE`, boot continues |
+| K6 | `q35` (PS/2), xHCI keyboard | `XHCI.ON`, `XHCI.OFF` | `XHCI.OFF` wins (`why=xhci_off_wins`), typing through PS/2 |
+| K7 | `q35` (PS/2), xHCI keyboard | `XHCI.TST`, `XHCI.ON` | forced on: `xhci=on live_by_policy=1`, `XHCI_HID_KBD_OK` |
 
 ```sh
 bash os/tools/devpolicy_test.sh                       # all scenarios (builds the staged ESP tree itself)

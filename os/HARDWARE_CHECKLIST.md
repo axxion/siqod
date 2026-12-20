@@ -50,7 +50,7 @@ Read the fixed top-right **Stage Banner** and any red/amber `[ERR]` / `[WARN]` l
 | `STAGE 03/10 ACPI_WALK` | RSDP/XSDT/MADT/FADT/HPET/MCFG/DMAR | Check `ACPI_MADT_CPUS` & `ECAM_OK` |
 | `STAGE 04/10 NVME_PROBE` | Read-only NVMe Identify & sector 0 | Reboot with `\SQDIR001\NOSTOR.ON` on the stick (or NVMe disabled in BIOS) if hung; every wait of the probe is bounded (see "Device policy notes") |
 | `STAGE 05/10 AHCI_PROBE` | Read-only AHCI BOHC/IDENTIFY/sector 0 | Same; check SATA mode is AHCI, not RAID |
-| `STAGE 06/10 XHCI_PROBE` | Read-only xHCI cap/xECP inspection | Should never hang (no HCRST by default) |
+| `STAGE 06/10 XHCI_PROBE` | i8042 probe, `KBD_POLICY`, every xHCI controller (`XHCI_CTRL n/m`) | Photograph the `KBD_POLICY` and `XHCI_CTRL` lines; `XHCI.OFF` turns the live xHCI path off |
 | `STAGE 07/10 APIC_CALIB` | x2APIC/xAPIC + 10 ms LAPIC calibration | Check HPET/PM timer values on screen |
 | `STAGE 08/10 NET_PROBE` | VirtIO-net (soft-fails as `NET_NONE` on PC) | Expected `[WARN] NET_NONE` on real PC |
 | `STAGE 09/10 SMP_TEST` | `<0x9F000` trampoline + `<4G` CR3 SMP | Note `SMP_NCORE_ATOMIC_OK` or `SMP_PARTIAL` |
@@ -60,7 +60,7 @@ Read the fixed top-right **Stage Banner** and any red/amber `[ERR]` / `[WARN]` l
 1. **Boot A (Default Safe Mode):** Boot as built (`siqodos.img` written via `dd` or Rufus DD mode). Record all markers and photos.
 2. **Boot B (Keyboard Check):** At `SHELL_READY`, test typing `echo merhaba` and `ls` on the internal/PS/2 or USB keyboard; record which keyboard responds.
 3. **Boot C (Opt-In Probes — Only After A & B Are Recorded):**
-   - Add empty file `\SQDIR001\XHCI.ON` to test live xHCI USBLEGSUP handoff + scratchpads + Enable Slot.
+   - Add empty file `\SQDIR001\XHCI.ON` to force the live xHCI USBLEGSUP handoff + scratchpads + Enable Slot even where a PS/2 controller exists (on a machine without PS/2 the live path is already chosen automatically: `KBD_POLICY ... xhci=auto live_by_policy=1`; `XHCI.OFF` forbids it). If `SHELL_READY` shows but the keyboard is dead and `KBD_POLICY` says `ps2=1`, the firmware may have stopped emulating PS/2: put `XHCI.ON` on the stick and boot again.
    - There is no write opt-in file: a disk with real data on it is never approved by the `PartitionGate`.
 
 ### 7. Hardware Result Matrix (Record One Row Per Machine in `os/HARDWARE_LIST.md`)
@@ -98,7 +98,7 @@ Collect: (1) the three screen photos, (2) the saved hardware inventory text file
 
 ---
 
-## Real-PC Pre-Flight Risk Map (QEMU Matrix Coverage: `M01`–`M38`)
+## Real-PC Pre-Flight Risk Map (QEMU Matrix Coverage: `M01`–`M40`)
 
 Before booting on physical hardware, check which matrix row in `os/HARDWARE_MATRIX.md` exercises each real-PC risk and what to watch for:
 
@@ -112,10 +112,16 @@ Before booting on physical hardware, check which matrix row in `os/HARDWARE_MATR
 | ACPI FADT Rev 1 (`IAPC_BOOT_ARCH=0`) vs Rev 3+ PS/2-less UEFI (`i8042=off`) | `M17`, `M20`, `M25`, `M26`, `M29` | Modern PS/2-less PCs log `I8042_ABSENT_ACPI` (never hang on port `0x64`); legacy ACPI 1.0 boards still probe PS/2 safely |
 | xAPIC-only vs x2APIC & RSDP v0 / missing XSDT | `M27`, `M28`, `boot_parse` unit tests | `XAPIC_OK` or `X2APIC_OK` + RSDT fallback when XSDT is absent |
 | UEFI GOP resolutions (`640x480`..`2560x1600`) & minimal GOP mode tables | `M30`, `M31`, `M32` | Stage banner and `std.ui` render cleanly across tiny, high-res, and few-mode displays |
-| USB keyboard alongside mouse/tablet on earlier ports | `M06`, `M11`, `M12`, `M33`, `M34` | Multi-port xHCI enumeration skips non-keyboard ports and binds `XHCI_HID_KBD_OK` (with `\SQDIR001\XHCI.ON`) |
+| USB keyboard alongside mouse/tablet on earlier ports | `M06`, `M11`, `M12`, `M33`, `M34` | Multi-port xHCI enumeration skips non-keyboard ports and binds `XHCI_HID_KBD_OK` (automatic on a PS/2-less machine, or with `\SQDIR001\XHCI.ON`) |
+| Keyboard on the second of several xHCI controllers (chipset controller first, CPU controller second) | `M39`, `M40`, `devpolicy_test.sh K1/K2` | `XHCI_CTRL 1/2` ... `XHCI_CTRL 2/2`, `XHCI_HID_KBD_OK ... ctrl=2`; power-off quiesces the controller that owns the keyboard (`POWER_XHCI ... bm_off=1`) |
+| Keyboard path policy (no PS/2 -> xHCI automatically; `XHCI.OFF`; `XHCI.ON`) | `devpolicy_test.sh K3..K7`, `M26`, `M36` | `KBD_POLICY ps2=.. xhci=auto\|on\|off live_by_policy=.. why=..` |
+| Laptop whose internal drive cannot be disabled | `devpolicy_test.sh S1/S2` | `NOSTOR.ON` -> `STORAGE_SKIPPED`, no controller access after the kernel banner (QEMU trace), all foreign disks byte-identical |
+| AMD IOMMU (IVRS) | `devpolicy_test.sh A1` | `IVRS_PRESENT units=n parse=ok read=n enabled=n dma_protection=unknown policy=unchanged` |
 | USB keyboard behind an external USB hub | `M35` | Hub-attached keyboards are enumerated (route string, TT info) and log `XHCI_HID_KBD_OK ... route=0x<non-zero> hubs=1`; if a real hub misbehaves, plug the keyboard into a motherboard root port and read the `XHCI_ENUM_ERR step=` tag |
 | Headless / keyboard-less boot (no PS/2 and no USB keyboard) | `M36` | Logs `I8042_ABSENT_ACPI` and `[WARN] KBD_NONE` clearly, reaches `SHELL_READY` without hanging |
 | Foreign OS / data disks on NVMe, AHCI/SATA, or VirtIO | `M04`, `M05`, `M23`, `M37`, `M38` | `PartitionGate` denies writes (`gate=none`, zero bytes modified — SHA-256 unchanged) |
+| Keyboard on the second of several xHCI controllers (chipset controller first, CPU controller second) | `M39`, `M40`, `devpolicy_test.sh K1/K2` | `XHCI_CTRL 1/2` ... `XHCI_CTRL 2/2`, `XHCI_HID_KBD_OK ... ctrl=2`; power-off quiesces the controller that owns the keyboard (`POWER_XHCI ... bm_off=1`) |
+| Keyboard path policy (no PS/2 -> xHCI automatically; `XHCI.OFF`; `XHCI.ON`) | `devpolicy_test.sh K3..K7`, `M26`, `M36` | `KBD_POLICY ps2=.. xhci=auto\|on\|off live_by_policy=.. why=..` |
 | Laptop whose internal drive cannot be disabled | `devpolicy_test.sh S1/S2` | `NOSTOR.ON` -> `STORAGE_SKIPPED`, no controller access after the kernel banner (QEMU trace), all foreign disks byte-identical |
 
 ---
@@ -126,3 +132,9 @@ Before booting on physical hardware, check which matrix row in `os/HARDWARE_MATR
 - `\SQDIR001\NOSTOR.ON` (also `NOSTOR.ON.txt`): `main.sq` neither scans for a virtio-blk device (that scan enables bus mastering) nor runs the NVMe and AHCI probes; `STORAGE_SKIPPED reason=NOSTOR.ON` is logged and the OS runs from the ESP (`ESP_ELF_LOAD_OK`). The PCI scan (`pci:` lines, `STORAGE_HIDDEN` hint) only reads configuration space. Without the file nothing changes.
 - Audit of every wait in the storage probes (`nvme_live.sq`, `ahci_live.sq`): all of them have an iteration or millisecond bound. Worst cases: NVMe `CSTS.RDY` waits used `CAP.TO` and could be 127.5 s each (twice per probe): now clamped to 10 s (`dev_policy.CTRL_WAIT_CAP_MS`); NVMe command wait 1 s; NVMe shutdown 200 ms; AHCI `BOHC` hand-off 100 ms (2 s with `BB`), port stop 2 x 500 ms, task-file wait 500 ms, command wait about 1 s per command, per port, per controller. A machine with many dead AHCI ports can therefore spend tens of seconds in the AHCI stage, but it cannot hang there.
 - `acpi_live.delay_us` is itself bounded by a guard of 200 million `pause` iterations per call. That bound exists for a timer that stops counting; one such call can take seconds, and a loop that calls it up to 1000 times would then take far too long. It is not a hang on any machine whose HPET or PM timer counts, and it was not changed here (every storage wait above is expressed in `delay_us` steps; if a real machine shows a stage that never ends with the timer values `ACPI_HPET_BASE`, `ACPI_PM_TMR` plausible, this is the place to look).
+
+### Keyboard path (`KBD_POLICY`)
+- Every xHCI controller (PCI class `0C:03:30`, every bus/device/function) is tried in scan order until one has a HID boot keyboard; a controller without one is halted (`USBSTS.HCH` confirmed within 100 ms, else no further controller is tried because they share one DMA block) and its PCI command register restored before the next is opened. The power-off quiesce uses the PCI location stored in the keyboard state page, not "the first xHCI controller".
+- Automatic enabling: no flag file, and either the FADT (revision 3+) clears `IAPC_BOOT_ARCH` bit 1 or the i8042 probe finds no controller. A machine that has a PS/2 controller never enters the live xHCI path by itself. `XHCI.ON` forces it, `XHCI.OFF` forbids it (wins over `XHCI.ON`). The silicon branch of the decision is covered by host tests (`hw_model/src/dev_policy.sq`) and under QEMU only through the `XHCI.TST` hook (QEMU's xHCI model otherwise always takes the live path, which every matrix row relies on).
+- **How this avoids fighting the firmware's USB emulation (SMM):** the live path is the only one that takes ownership (`USBLEGSUP` OS-owned semaphore, wait for BIOS-owned to clear, SMI enables masked) and resets the controller. With a PS/2 controller present (real, or emulated by firmware through SMM) the controller is only read, so the BIOS keeps feeding keys through the emulated i8042; once the live path is taken (no PS/2 controller, or a forced `XHCI.ON`) the emulation stops, which is why `XHCI.ON` on a machine whose only keyboard is the firmware-emulated PS/2 one leaves it without a keyboard.
+- Root-port power: a controller with port power control (`HCCPARAMS1.PPC`) comes out of the reset with its ports off; the ports are now powered and the scan waits up to 150 ms for a device to show. Not testable under QEMU, only reviewed against xHCI 1.2 section 5.4.8.

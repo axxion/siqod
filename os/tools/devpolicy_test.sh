@@ -323,6 +323,62 @@ if selected S2; then
   check_trace "$CASE_DIR" some
 fi
 
+# ---- D4: keyboard path ------------------------------------------------------------------------------------------------------------
+# K1: two xHCI controllers, the keyboard is on the second; no PS/2 (FADT); only the keyboard of controller 2 can type the commands
+if selected K1; then
+  run_sc K1 "q35,i8042=off" "-" shell "-" 0 kbd2
+  expect_re "$CASE_LOG" "XHCI_CTRL 1/2 bdf="
+  expect_re "$CASE_LOG" "XHCI_CTRL 2/2 bdf="
+  expect_re "$CASE_LOG" "XHCI_HID_KBD_OK .* ctrl=2"
+  expect_in "$CASE_LOG" "KBD_POLICY ps2=0 xhci=auto"
+  expect_not_in "$CASE_LOG" "KBD_NONE"
+fi
+# K2: the same, then a shutdown: the quiesce turns bus mastering off on the controller that owns the keyboard (the second one)
+if selected K2; then
+  run_sc K2 "q35,i8042=off" "-" shutdown "-" 0 kbd2
+  expect_re "$CASE_LOG" "XHCI_HID_KBD_OK .* ctrl=2"
+  expect_re "$CASE_LOG" "POWER_XHCI halted=1 reset=1 inte=0 bm_off=1"
+fi
+# K3: automatic decision on "silicon" (test hook): no 8042 in the FADT -> xHCI without XHCI.ON
+if selected K3; then
+  run_sc K3 "q35,i8042=off" "XHCI.TST" shell "-" 0 kbd
+  expect_re "$CASE_LOG" "KBD_POLICY ps2=0 xhci=auto live_by_policy=1 .*why=fadt_no_i8042"
+  expect_in "$CASE_LOG" "XHCI_HID_KBD_OK"
+  expect_not_in "$CASE_LOG" "XHCI_RO_PROBE_OK"
+fi
+# K4: PS/2 present on "silicon": unchanged (xHCI only read, no keyboard warning). QEMU routes typed keys to the most recently added input device (the
+# USB keyboard), so with both devices present nothing can be typed into the PS/2 controller: the PS/2 typing itself is covered by the PS/2 matrix rows.
+if selected K4; then
+  run_sc K4 q35 "XHCI.TST" nokbd "-" 0 kbd
+  expect_re "$CASE_LOG" "KBD_POLICY ps2=1 xhci=auto live_by_policy=0 .*why=ps2_present"
+  expect_in "$CASE_LOG" "XHCI_RO_PROBE_OK"
+  expect_not_in "$CASE_LOG" "xhci=off"
+  expect_not_in "$CASE_LOG" "KBD_NONE"
+  expect_not_in "$CASE_LOG" "XHCI_HID_KBD_OK"
+fi
+# K5: XHCI.OFF on a machine without PS/2: forced off also for the QEMU model -> no keyboard, a clear warning, the boot goes on
+if selected K5; then
+  run_sc K5 "q35,i8042=off" "XHCI.OFF" nokbd "-" 0 kbd
+  expect_re "$CASE_LOG" "KBD_POLICY ps2=0 xhci=off"
+  expect_in "$CASE_LOG" "XHCI_RO_PROBE_OK"
+  expect_in "$CASE_LOG" "KBD_NONE"
+  expect_not_in "$CASE_LOG" "XHCI_HID_KBD_OK"
+fi
+# K6: XHCI.OFF wins over XHCI.ON, also for the QEMU model; the PS/2 machine has a keyboard (no KBD_NONE)
+if selected K6; then
+  run_sc K6 q35 "XHCI.ON XHCI.OFF" nokbd "-" 0 kbd
+  expect_re "$CASE_LOG" "KBD_POLICY ps2=1 xhci=off .*why=xhci_off_wins"
+  expect_in "$CASE_LOG" "XHCI_RO_PROBE_OK"
+  expect_not_in "$CASE_LOG" "XHCI_HID_KBD_OK"
+  expect_not_in "$CASE_LOG" "KBD_NONE"
+fi
+# K7: XHCI.ON forces the live path on silicon even with PS/2
+if selected K7; then
+  run_sc K7 q35 "XHCI.TST XHCI.ON" shell "-" 0 kbd
+  expect_re "$CASE_LOG" "KBD_POLICY ps2=1 xhci=on live_by_policy=1"
+  expect_in "$CASE_LOG" "XHCI_HID_KBD_OK"
+fi
+
 echo ""
 echo "=== devpolicy_test: ran $RAN scenarios, $FAILS failure(s) ==="
 [ "$FAILS" -eq 0 ] || exit 1

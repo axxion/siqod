@@ -8,7 +8,7 @@
 #   - GOP resolution: 640x480..3840x2160, VGA EDID & bochs-display (few/many GOP modes)
 #   - Storage       : esp-only, esp-virtio, esp-nvme-empty, esp-nvme-foreign,
 #                     esp-ahci-foreign, esp-virtio-foreign
-#   - Input         : ps2, xhci, xhci-kbd-mouse, xhci-tablet-kbd, xhci-hub-kbd, headless-nokbd
+#   - Input         : ps2, xhci, xhci-kbd-mouse, xhci-tablet-kbd, xhci-hub-kbd, xhci2-kbd2 (two controllers), headless-nokbd
 #   - Network       : offline (-nic none)
 #
 # Safety guarantees:
@@ -340,6 +340,10 @@ run_case() {
     xhci-hub-kbd)
       qemu_args+=( -device "qemu-xhci,id=xhci0" -device "usb-hub,bus=xhci0.0,port=1" -device "usb-kbd,bus=xhci0.0,port=1.1" )
       ;;
+    xhci2-kbd2)
+      # Two xHCI controllers: a mouse on the first, the keyboard on the SECOND (the controller scan must go past the first)
+      qemu_args+=( -device "qemu-xhci,id=x1" -device "usb-mouse,bus=x1.0" -device "qemu-xhci,id=x2" -device "usb-kbd,bus=x2.0" )
+      ;;
     *)
       echo "ERR: unknown input mode: $input" >&2
       exit 2 ;;
@@ -592,6 +596,12 @@ PYEOF
         notes+=("missing_apic_or_madt_cpus")
       fi
       ;;
+    two-xhci)
+      if ! grep -Eq "XHCI_HID_KBD_OK .*ctrl=2" "$log" || ! grep -Fq "XHCI_CTRL 2/2" "$log"; then
+        extra_ok=0
+        notes+=("missing_keyboard_on_second_xhci")
+      fi
+      ;;
     no-8042-xhci)
       if ! grep -Fq "I8042_ABSENT_ACPI" "$log" || ! grep -Fq "XHCI_HID_KBD_OK" "$log"; then
         extra_ok=0
@@ -704,7 +714,7 @@ if [ "$SUITE" = "expanded" ] || [ "$SUITE" = "all" ]; then
   run_case E08 pc  1024 4 1920x1080 esp-only         xhci
 fi
 
-# Real-PC Readiness Matrix (suite=realpc, 26 rows: M13..M38)
+# Real-PC Readiness Matrix (suite=realpc, 28 rows: M13..M40)
 if [ "$SUITE" = "realpc" ] || [ "$SUITE" = "all" ]; then
   # Group 1: CPU models (Haswell, Skylake-Client, EPYC, Nehalem, Conroe — SSE2-only / no AVX / no SMEP/SMAP)
   run_case M13 q35 2048 2 1024x768 esp-only ps2 "Haswell"
@@ -743,6 +753,10 @@ if [ "$SUITE" = "realpc" ] || [ "$SUITE" = "all" ]; then
   run_case M36 "q35,i8042=off" 1024 2 1024x768 esp-only headless-nokbd "qemu64,+smep,+smap" "2" "vga-edid" "headless-nokbd"
   run_case M37 q35 2048 2 1024x768 esp-virtio-foreign ps2
   run_case M38 q35 2048 2 1024x768 esp-nvme-foreign   ps2
+
+  # Group 7: two xHCI controllers, keyboard on the second (no PS/2 at all, and with PS/2 present)
+  run_case M39 "q35,i8042=off" 1024 2 1024x768 esp-only xhci2-kbd2 "qemu64,+smep,+smap" "2" "vga-edid" "two-xhci"
+  run_case M40 pc 1024 2 1024x768 esp-only xhci2-kbd2 "qemu64,+smep,+smap" "2" "vga-edid" "two-xhci"
 fi
 
 SUITE_ELAPSED=$(( $(date +%s) - SUITE_T0 ))

@@ -3,7 +3,7 @@
 //             USB 2.0 (§5.5.3, §9.4, §9.6), USB HID 1.11 (§4.1–§4.3, §7.2, §8.3),
 //             HID Usage Tables 1.4 (§10 Page 0x07).
 //
-// Safety rule: On non-QEMU physical hardware without `\SQDIR001\XHCI.ON`, runs strictly READ-ONLY
+// Safety rule: On non-QEMU physical hardware without `\SQDIR001\XHCI.ON` (or the automatic decision of `hw_model.dev_policy`: no PS/2 controller), runs strictly READ-ONLY
 // (`XHCI_RO_PROBE_OK ... bm=restored`) without enabling bus mastering or touching USBLEGSUP.
 // When live HID keyboard init succeeds, the controller stays running with DMA buffers from the
 // kernel buddy allocator and zero storage/disk access. On any failure or when no keyboard is
@@ -11,6 +11,7 @@
 use std.x86
 use mm.buddy
 use hw_model.xhci
+use hw_model.dev_policy
 use console_shell.ps2_kbd
 use console_shell.line_edit
 use pkg.pci_live
@@ -42,6 +43,8 @@ const ST_PREV_REP_LO:Int=16
 const ST_PREV_REP_HI:Int=17
 const ST_Q_HEAD:Int=18
 const ST_Q_COUNT:Int=19
+// PCI location of the controller that owns the keyboard: (bus<<16)|(dev<<8)|func, 0 = unknown (a controller can never sit at 00:00.0)
+const ST_BDF:Int=20
 const ST_Q_BASE:Int=24
 const ST_Q_CAP:U64=64
 const XHCI_KBD_MAGIC:U64=0x584843494B424431
@@ -455,34 +458,82 @@ spins+=1
 }
 none
 }
-/// P6: Probe PCI for xHCI (class 0C:03:30) and, when `xhci_opt_in` (`\SQDIR001\XHCI.ON`) or QEMU xHCI
-/// (`VID=0x1B36`), initialize the controller and HID boot keyboard polling driver.
-/// Returns `(status_msg, kbd_state_pa)` where `kbd_state_pa == 0` means PS/2 fallback.
-pub fn probe_and_init_xhci_kbd(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,xhci_opt_in:Bool,dma_base_low:U64)->Res[(Str,U64),Str]!ring0!unsafe{
-let found=match pci_live.find_pci_by_class(0x0C,0x03,0x30){
-some(bdf)=>bdf
-none=>return ok(("",0))
+/// P6 + D4: Probe EVERY PCI xHCI controller (class 0C:03:30, bus/device/function order) until one has a HID boot keyboard, and initialize that controller and the polling driver.
+/// A controller takes the live path (USBLEGSUP hand-off, reset, rings) when the keyboard-path policy `pol` (`XHCI.ON`, `XHCI.OFF`, automatic when there is no PS/2 controller) says so, or it is the QEMU model.
+/// Each controller gets a line `XHCI_CTRL n/m bdf=bb:dd.f vid=vvvv`. A controller without a keyboard is halted (confirmed, bounded) before the next one is tried, because they share one DMA block.
+/// Returns `(status_msg, kbd_state_pa)` where `kbd_state_pa == 0` means no live keyboard (PS/2 fallback).
+pub fn probe_and_init_xhci_kbd(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,pol:dev_policy.KbdPolicy,dma_base_low:U64)->Res[(Str,U64),Str]!ring0!unsafe{
+let ctrls=pci_live.find_all_pci_by_class(0x0C,0x03,0x30)
+if ctrls.len()==0{
+return ok(("",0))
 }
+var out=""
+var n=0
+var stuck=false
+while n<ctrls.len()and not stuck{
+let found=ctrls[n]
+n+=1
+let vid=(pci_live.pci_read32(found.0,found.1,found.2,0x00)&0xFFFF).to[U16]()
+let live=dev_policy.xhci_goes_live(pol,vid)
+let hdr="XHCI_CTRL {n}/{ctrls.len()} bdf={found.0.hex()}:{found.1.hex()}.{found.2.hex()} vid={vid.hex()}"
 let saved_cmd=pci_live.pci_cmd_save(found.0,found.1,found.2)
-let r=probe_xhci_found(mut pm,acpi_sum,xhci_opt_in,found,dma_base_low)
+let r=probe_xhci_found(mut pm,acpi_sum,pol,found,dma_base_low)
 match r{
 ok(res)=>{
-// Only restore PCI command register when live HID keyboard is NOT kept active!
-if res.1==0{
+if res.1!=0{
+// A live keyboard needs bus mastering (the controller writes events into our rings): it stays on and the marker says so; `quiesce` switches it off at power-off
+w64(res.1+(ST_BDF*8).to[U64](),(found.0.to[U64]()<<16)|(found.1.to[U64]()<<8)|found.2.to[U64]())
+return ok((join_nl(join_nl(out,hdr),"{res.0} bm=live_kbd ctrl={n}"),res.1))
+}
+// No keyboard behind this controller. One that was opened live must be confirmed halted before its DMA block is reused (xHCI 1.2 5.4.1: HCH within 16 ms)
+if live and not res.0.starts_with("[WARN]")and not halt_confirmed(found,acpi_sum){
+stuck=true
+}
 let restored=pci_live.pci_cmd_restore(found.0,found.1,found.2,saved_cmd)
 if not restored{
 return err("PCI_BM_RESTORE_FAILED")
 }
-return ok(("{res.0} bm=restored",0))
+out=join_nl(join_nl(out,hdr),"{res.0} bm=restored")
+if stuck{
+out=join_nl(out,"[WARN] XHCI_CTRL_NOT_HALTED n={n} (no further controller is tried)")
 }
-// A live keyboard needs bus mastering (the controller writes events into our rings): it stays on and the marker says so; `quiesce` switches it off at power-off
-ok(("{res.0} bm=live_kbd",res.1))
 }
 err(e)=>{
+if live and not halt_confirmed(found,acpi_sum){
+stuck=true
+}
 let _=pci_live.pci_cmd_restore(found.0,found.1,found.2,saved_cmd)
-err(e)
+if ctrls.len()==1{
+return err(e)
+}
+out=join_nl(join_nl(out,hdr),"[WARN] XHCI_CTRL_FAIL n={n} ({e})")
 }
 }
+}
+// No live keyboard on any controller: one line per controller
+ok((out,0))
+}
+fn join_nl(a:Str,b:Str)->Str{
+if a==""{b}else{"{a}\n{b}"}
+}
+/// Halts a controller the probe opened and confirms it: USBCMD.RS=0, USBSTS.HCH=1 within 100 ms (the spec allows 16 ms). False = it did not halt (or the register block is gone).
+fn halt_confirmed(found:(U8,U8,U8),acpi_sum:acpi_live.AcpiSummary)->Bool!ring0!unsafe{
+let bar0=pci_live.pci_read_bar(found.0,found.1,found.2,0)
+if bar0==0{
+return true
+}
+let cap0=r32(bar0+xhci.XHCI_CAP_CAPLENGTH)
+if cap0==0xFFFFFFFF{
+return true
+}
+let op=bar0+(cap0&0xFF).to[U64]()
+w32(op+xhci.XHCI_OP_USBCMD,r32(op+xhci.XHCI_OP_USBCMD)&~(xhci.XHCI_CMD_RS|4))
+var ms:U64=0
+while(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)==0 and ms<100{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
+}
+(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_HCH)!=0
 }
 /// Power-off / reboot hand-off: stop the controller the boot probe left running, so no DMA runs into the reset or the next boot stage.
 /// Order (xHCI 1.2 5.4.1): interrupts off (USBCMD.INTE, IMAN.IE of interrupter 0), USBCMD.RS=0, wait for USBSTS.HCH (the xHC halts within 16 ms),
@@ -516,7 +567,10 @@ acpi_live.delay_us(hpet,pm_port,pm32,1000)
 ms+=1
 }
 reset=(r32(op+xhci.XHCI_OP_USBCMD)&xhci.XHCI_CMD_HCRST)==0 and(r32(op+xhci.XHCI_OP_USBSTS)&xhci.XHCI_STS_CNR)==0
-match pci_live.find_pci_by_class(0x0C,0x03,0x30){
+let stored_bdf=r64(state_pa+(ST_BDF*8).to[U64]())
+// the controller that owns the keyboard (not the first one on the bus); an old state page without the field falls back to the first controller
+let kbd_ctrl:Opt[(U8,U8,U8)]=if stored_bdf!=0{some((((stored_bdf>>16)&0xFF).to[U8](),((stored_bdf>>8)&0xFF).to[U8](),(stored_bdf&0xFF).to[U8]()))}else{pci_live.find_pci_by_class(0x0C,0x03,0x30)}
+match kbd_ctrl{
 some(b)=>{
 let now=pci_live.pci_read32(b.0,b.1,b.2,0x04)
 pci_live.pci_write32(b.0,b.1,b.2,0x04,(now&0x0000FFFB))
@@ -530,20 +584,19 @@ w64(state_pa+(ST_ACTIVE*8).to[U64](),0)
 }
 /// Compatibility wrapper returning only the status message (for callers that don't wire live kbd).
 pub fn probe_and_init_xhci(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,xhci_opt_in:Bool)->Res[Str,Str]!ring0!unsafe{
-let r=probe_and_init_xhci_kbd(mut pm,acpi_sum,xhci_opt_in,0)?
+let r=probe_and_init_xhci_kbd(mut pm,acpi_sum,dev_policy.decide_kbd_policy(3,2,true,xhci_opt_in,false,false),0)?
 ok(r.0)
 }
-fn probe_xhci_found(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,xhci_opt_in:Bool,found:(U8,U8,U8),dma_base_low:U64)->Res[(Str,U64),Str]!ring0!unsafe{
+fn probe_xhci_found(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,pol:dev_policy.KbdPolicy,found:(U8,U8,U8),dma_base_low:U64)->Res[(Str,U64),Str]!ring0!unsafe{
 let id_word=pci_live.pci_read32(found.0,found.1,found.2,0x00)
 let vid=(id_word&0xFFFF).to[U16]()
-let is_qemu_xhci=vid==0x1B36
 let bar0=pci_live.pci_read_bar(found.0,found.1,found.2,0)
 if bar0==0{
 return err("XHCI_BAR0_ZERO")
 }
 // P6 (D3): Strictly READ-ONLY on non-QEMU silicon unless `\SQDIR001\XHCI.ON` is present.
-if not xhci_opt_in and not is_qemu_xhci{
-return ok(("XHCI_RO_PROBE_OK vid=0x{vid.hex()} bar0=0x{bar0.hex()}",0))
+if not dev_policy.xhci_goes_live(pol,vid){
+return ok(("XHCI_RO_PROBE_OK vid=0x{vid.hex()} bar0=0x{bar0.hex()}{if pol.off{" xhci=off"}else{""}}",0))
 }
 // VT-d DMAR safety gate: if ACPI DMAR is present, inspect each DRHD's VER_REG (+0x00) and
 // GSTS_REG (+0x1C, bit 31 = TES). Only proceed when every DRHD is cleanly readable and TES == 0;
@@ -694,6 +747,34 @@ var cmd_idx=0
 var cmd_cyc=true
 var ev_idx=0
 var ev_cyc=true
+// Root-port power (xHCI 1.2 5.4.8, HCCPARAMS1.PPC): a controller with port power control comes out of the reset with its ports off, so no device would show.
+// The ports are powered and the scan waits until a device shows on any port (bounded 150 ms); without PPC nothing changes.
+if(hccparams1&0x8)!=0{
+var qp=0
+while qp<max_ports{
+let qreg=op+xhci.XHCI_OP_PORTSC_BASE+(qp.to[U64]()*xhci.XHCI_OP_PORTSC_STRIDE)
+let qv=r32(qreg)
+if(qv&xhci.XHCI_PORTSC_PP)==0{
+w32(qreg,(qv&~xhci.XHCI_PORTSC_CHANGE_MASK)|xhci.XHCI_PORTSC_PP)
+}
+qp+=1
+}
+var pw_ms:U64=0
+var any_ccs=false
+while pw_ms<150 and not any_ccs{
+qp=0
+while qp<max_ports{
+if(r32(op+xhci.XHCI_OP_PORTSC_BASE+(qp.to[U64]()*xhci.XHCI_OP_PORTSC_STRIDE))&xhci.XHCI_PORTSC_CCS)!=0{
+any_ccs=true
+}
+qp+=1
+}
+if not any_ccs{
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+pw_ms+=1
+}
+}
+}
 // Step 3: Scan all root ports for connected devices, reset if needed, detect speed (xHCI 1.2 §4.3.1, §5.4.8)
 var connected=0
 var queue:List[UsbCandidate]=[]
