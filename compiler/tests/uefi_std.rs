@@ -68,6 +68,8 @@ struct State {
     keys: VecDeque<(u16, u16)>,
     not_ready_first: bool,
     gop: usize,
+    /// The handles `LocateHandleBuffer` finds for the Graphics Output Protocol (each answers `HandleProtocol` with `gop`).
+    gop_handles: Vec<usize>,
     loaded_image: usize,
     mode_set: Vec<usize>,
     /// (type, memory type, pages, address) of every `AllocatePages`.
@@ -270,6 +272,10 @@ extern "win64" fn service(a: usize, b: usize, c: usize, d: usize, e: usize, f: u
                     let li = st(|s| s.loaded_image);
                     w64(c, li as u64);
                     0
+                } else if g == guid(GOP_GUID) && st(|s| s.gop_handles.contains(&a)) {
+                    let gop = st(|s| s.gop);
+                    w64(c, gop as u64);
+                    0
                 } else if g == guid(SFS_GUID) && a == 0xD0D0 {
                     let sfs = st(|s| s.sfs);
                     w64(c, sfs as u64);
@@ -300,6 +306,21 @@ extern "win64" fn service(a: usize, b: usize, c: usize, d: usize, e: usize, f: u
             28 => {
                 st(|s| s.stalls.push(a));
                 0
+            }
+            // LocateHandleBuffer(SearchType, *Protocol, *SearchKey, *NoHandles, **Buffer)
+            36 => {
+                let g = bytes_at(b, 16);
+                let handles = st(|s| s.gop_handles.clone());
+                if a == 2 && g == guid(GOP_GUID) && !handles.is_empty() {
+                    let buf: Vec<u64> = handles.iter().map(|h| *h as u64).collect();
+                    let at = buf.as_ptr() as usize;
+                    std::mem::forget(buf);
+                    w64(d, handles.len() as u64);
+                    w64(e, at as u64);
+                    0
+                } else {
+                    NOT_FOUND as usize
+                }
             }
             // LocateProtocol(*Protocol, *Registration, **Interface)
             37 => {
@@ -1209,6 +1230,47 @@ io.print(\"reset returned {r}\")
     assert!(run.state.calls.iter().any(|(s, a)| *s == 16 && a[0] == 0xABCD));
     // ResetSystem(ResetType 2, ResetStatus 7).
     assert_eq!(run.state.resets, vec![(2, 7)]);
+}
+
+#[test]
+fn locate_handles_lists_every_graphics_handle_and_gop_of_reads_one() {
+    let src = "use std.uefi
+fn main()!unsafe{
+match uefi.locate_handles(uefi.gop_guid()){
+ok(hs)=>{
+io.print(\"{hs.len()} handles\")
+var i=0
+while i<hs.len(){
+match uefi.gop_of(hs[i]){
+ok(g)=>io.print(\"{hs[i]} {g.fb.width}x{g.fb.height} stride {g.fb.stride}\")
+err(e)=>io.print(\"{hs[i]} no gop {e}\")
+}
+i+=1
+}
+}
+err(e)=>io.print(\"none: {e}\")
+}
+match uefi.locate_handles(uefi.simple_file_system_guid()){
+ok(_)=>io.print(\"a file system?\")
+err(e)=>io.print(\"fs: {e}\")
+}
+match uefi.gop_of(77){
+ok(_)=>io.print(\"a gop on 77?\")
+err(e)=>io.print(\"77: {e}\")
+}
+}
+";
+    let mut setup = Setup::new();
+    setup.fb = Some((64, 48, 80, 1));
+    setup.state.gop_handles = vec![0x6001, 0x6002];
+    let run = boot_with(src, setup);
+    assert_eq!(run.status, 0, "{}", run.err);
+    assert_eq!(run.out, "2 handles\n24577 64x48 stride 80\n24578 64x48 stride 80\nfs: EFI_NOT_FOUND\n77: EFI_UNSUPPORTED\n");
+    // LocateHandleBuffer is slot 36 with SearchType ByProtocol (2) and no search key; the firmware's buffer is returned to the pool.
+    let loc: Vec<_> = run.state.calls.iter().filter(|(s, _)| *s == 36).collect();
+    assert_eq!(loc.len(), 2);
+    assert!(loc.iter().all(|(_, a)| a[0] == 2 && a[2] == 0));
+    assert_eq!(run.state.pool_frees.len(), 1, "the handle buffer is freed once");
 }
 
 #[test]
