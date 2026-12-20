@@ -1,0 +1,744 @@
+// xHCI 1.2 Ring Cursor, Shared Live Event-Ring Drain Engine, USB HID Boot Mouse Parser,
+// and Fault-Injection Controller Model (reproduces & verifies ring-index desync fixes).
+use pkg.xhci
+pub const RING_TRBS_DEFAULT:Int=64
+pub const RING_USABLE_DEFAULT:Int=63
+// xHCI 1.2 §6.4.5 Table 6-90 Completion Codes (complete set of key hardware/protocol codes)
+pub const TRB_CC_INVALID:U8=0
+pub const TRB_CC_DATA_BUFFER_ERROR:U8=2
+pub const TRB_CC_BABBLE_DETECTED:U8=3
+pub const TRB_CC_USB_TX_ERROR:U8=4
+pub const TRB_CC_TRB_ERROR:U8=5
+pub const TRB_CC_STALL_ERROR:U8=6
+pub const TRB_CC_RESOURCE_ERROR:U8=7
+pub const TRB_CC_BANDWIDTH_ERROR:U8=8
+pub const TRB_CC_NO_SLOTS_ERROR:U8=9
+pub const TRB_CC_SLOT_NOT_ENABLED:U8=11
+pub const TRB_CC_EP_NOT_ENABLED:U8=12
+pub const TRB_CC_RING_UNDERRUN:U8=14
+pub const TRB_CC_RING_OVERRUN:U8=15
+pub const TRB_CC_CONTEXT_STATE_ERROR:U8=19
+pub const TRB_CC_EVENT_RING_FULL:U8=21
+pub const TRB_CC_CMD_RING_STOPPED:U8=24
+pub const TRB_CC_CMD_ABORTED:U8=25
+pub const TRB_CC_STOPPED:U8=26
+pub const TRB_CC_STOPPED_LEN_INVALID:U8=27
+pub const TRB_CC_STOPPED_SHORT_PKT:U8=28
+pub const USB_PROTO_MOUSE:U8=2
+/// Explicit producer/consumer cursor for an xHCI TRB ring.
+/// Passed by `mut` across every command, EP0 transfer, and event poll so ring state
+/// is ALWAYS updated consistently on success, error completion, and timeout paths.
+@derive(Eq,Show)
+pub struct RingCursor{
+pub idx:Int
+pub cycle:Bool
+}
+pub fn new_ring_cursor()->RingCursor{
+RingCursor{idx:0,cycle:true}
+}
+/// Advance `c` by one TRB in a ring of `usable_trbs` entries.
+/// Returns `true` when `idx` wraps back to `0` (meaning `c.cycle` was toggled and
+/// a Link TRB at slot `usable_trbs` must be stamped with `not c.cycle`).
+pub fn cursor_advance(mut c:RingCursor,usable_trbs:Int)->Bool{
+let adv=xhci.ring_advance(c.idx,c.cycle,usable_trbs)
+let wrapped=adv.0==0 and usable_trbs>0
+c.idx=adv.0
+c.cycle=adv.1
+wrapped
+}
+// ---- USB HID 1.11 Boot Protocol Mouse Descriptor & Report Parser ----
+@derive(Eq,Show)
+pub struct HidMouseEndpoint{
+pub config_val:U8
+pub iface_num:U8
+pub ep_addr:U8
+pub ep_dci:U8
+pub max_packet:U16
+pub interval:U8
+}
+/// Parse a USB Configuration Descriptor buffer to locate a HID Boot Mouse interface
+/// (bInterfaceClass=3, bInterfaceSubClass=1, bInterfaceProtocol=2; USB HID 1.11 §4.1-§4.3)
+/// and its Interrupt IN endpoint descriptor (USB 2.0 §9.6.6).
+pub fn parse_hid_boot_mouse_from_config(desc:List[U8])->Res[HidMouseEndpoint,Str]{
+if desc.len()<9{
+return err("USB_CFG_TOO_SHORT")
+}
+if desc[0]<9 or desc[1]!=xhci.USB_DESC_CONFIGURATION{
+return err("USB_CFG_BAD_HEADER")
+}
+let total_len=desc[2].to[Int]()|(desc[3].to[Int]()<<8)
+if total_len<9{
+return err("USB_CFG_BAD_TOTAL_LEN")
+}
+let limit=if total_len<desc.len(){total_len}else{desc.len()}
+let cfg_val=desc[5]
+var off=0
+var in_hid_mouse=false
+var cur_iface:U8=0
+var steps=0
+while off<limit and steps<64{
+let blen=desc[off].to[Int]()
+if blen<2 or blen>limit-off{
+return err("USB_DESC_BAD_LEN")
+}
+let dtype=desc[off+1]
+if dtype==xhci.USB_DESC_INTERFACE{
+if blen<9{
+return err("USB_IFACE_TOO_SHORT")
+}
+let iclass=desc[off+5]
+let isub=desc[off+6]
+let iproto=desc[off+7]
+if iclass==xhci.USB_CLASS_HID and isub==xhci.USB_SUBCLASS_BOOT and iproto==USB_PROTO_MOUSE{
+in_hid_mouse=true
+cur_iface=desc[off+2]
+}else{
+in_hid_mouse=false
+}
+}else if dtype==xhci.USB_DESC_ENDPOINT and in_hid_mouse{
+if blen<7{
+return err("USB_EP_TOO_SHORT")
+}
+let ep_addr=desc[off+2]
+let bm_attr=desc[off+3]
+let max_pkt=(desc[off+4].to[U16]()|(desc[off+5].to[U16]()<<8))
+let interval=desc[off+6]
+let is_in=(ep_addr&0x80)!=0
+let ep_num=ep_addr&0x0F
+let is_intr=(bm_attr&0x03)==0x03
+if is_in and is_intr and ep_num>=1 and ep_num<=15 and max_pkt>=3 and max_pkt<=64{
+return ok(HidMouseEndpoint{
+config_val:cfg_val,
+iface_num:cur_iface,
+ep_addr:ep_addr,
+ep_dci:xhci.ep_dci(ep_num,true),
+max_packet:max_pkt,
+interval:interval,
+})
+}
+}
+off+=blen
+steps+=1
+}
+err("USB_HID_BOOT_MOUSE_NOT_FOUND")
+}
+/// Decoded 3-byte or 4-byte USB HID Boot Protocol Mouse report (USB HID 1.11 Appendix B.2).
+@derive(Eq,Show)
+pub struct HidMouseReport{
+pub buttons:U8
+pub dx:I32
+pub dy:I32
+pub wheel:I32
+}
+fn sign_ext_u8(b:U8)->I32{
+let v=b.to[I32]()
+if v>=128{v-256}else{v}
+}
+/// Decode a 3-byte `[buttons, dx, dy]` or 4-byte `[buttons, dx, dy, wheel]` HID boot mouse report.
+pub fn decode_hid_boot_mouse_report(report:List[U8])->Res[HidMouseReport,Str]{
+if report.len()<3{
+return err("HID_MOUSE_REPORT_SHORT")
+}
+let btns=report[0]&0x07
+let dx=sign_ext_u8(report[1])
+let dy=sign_ext_u8(report[2])
+let wheel:I32=if report.len()>=4{sign_ext_u8(report[3])}else{0}
+ok(HidMouseReport{buttons:btns,dx:dx,dy:dy,wheel:wheel})
+}
+// ---- Shared Live Event-Ring Drain Engine (used identically by xhci_live.sq and host fuzzer) ----
+@derive(Eq,Show)
+pub struct LiveDrainState{
+pub ring_base:U64
+pub ring_trbs:Int
+pub ev:RingCursor
+pub max_slots:U8
+pub max_drain:Int
+pub kbd_slot:U8
+pub kbd_dci:U8
+pub kbd_req_len:U32
+pub mouse_slot:U8
+pub mouse_dci:U8
+pub mouse_req_len:U32
+pub drained:Int
+pub rejected_trbs:Int
+pub error_completions:Int
+pub zero_len_transfers:Int
+pub ring_full_events:Int
+}
+/// Action returned by `live_drain_step` for the caller (kernel MMIO or host test harness).
+@derive(Eq,Show)
+pub enum DrainAction{
+StopEmpty
+StopBudget
+AbortMmioGone
+AbortBadState
+AdvanceOnly{erdp:U64}
+KbdTransfer{erdp:U64,parse_report:Bool,requeue:Bool,completion_code:U8,transferred:U32}
+MouseTransfer{erdp:U64,parse_report:Bool,requeue:Bool,completion_code:U8,transferred:U32}
+}
+/// True when a Transfer Event completion code indicates the endpoint is halted/unrecoverable
+/// and should NOT immediately have another Normal TRB queued without a Reset Endpoint.
+pub fn is_halted_completion_code(cc:U8)->Bool{
+cc==TRB_CC_STALL_ERROR or cc==TRB_CC_BABBLE_DETECTED or cc==TRB_CC_USB_TX_ERROR or cc==TRB_CC_TRB_ERROR or cc==TRB_CC_SLOT_NOT_ENABLED or cc==TRB_CC_EP_NOT_ENABLED
+}
+/// Single step of the live xHCI Event Ring drain loop.
+/// BOTH `os/kernel/src/xhci_live.sq` and the host fuzzer execute THIS EXACT FUNCTION.
+/// Handles:
+/// - All-0xFFFFFFFF MMIO-gone detection
+/// - Cycle-bit end-of-ring detection
+/// - Bounded drain budget (`max_drain`)
+/// - Strict TRB validation (`decode_event_trb_checked`)
+/// - ERDP bounds validation (`event_ring_erdp`)
+/// - Completion code classification (Success, Short Packet, Event Ring Full, Stall/Error)
+/// - Zero-length transfer detection (`residual >= req_len` -> `parse_report=false`)
+pub fn live_drain_step(mut st:LiveDrainState,d0:U32,d1:U32,d2:U32,d3:U32)->DrainAction{
+if st.ring_trbs<=0 or st.ring_trbs>4096 or st.ev.idx<0 or st.ev.idx>=st.ring_trbs{
+return DrainAction.AbortBadState
+}
+if st.max_drain<=0 or st.drained>=st.max_drain{
+return DrainAction.StopBudget
+}
+if d3==0xFFFFFFFF or(d0==0xFFFFFFFF and d1==0xFFFFFFFF and d2==0xFFFFFFFF and d3==0xFFFFFFFF){
+return DrainAction.AbortMmioGone
+}
+let cyc=(d3&1)!=0
+if cyc!=st.ev.cycle{
+return DrainAction.StopEmpty
+}
+let _=cursor_advance(mut st.ev,st.ring_trbs)
+st.drained+=1
+let erdp=match xhci.event_ring_erdp(xhci.EventRingModel{
+ring_base:st.ring_base,
+ring_trbs:st.ring_trbs,
+idx:st.ev.idx,
+cycle:st.ev.cycle,
+max_slots:st.max_slots,
+}){
+ok(e)=>e
+err(_)=>return DrainAction.AbortBadState
+}
+let ev=match xhci.decode_event_trb_checked(d0,d1,d2,d3,st.max_slots){
+ok(e)=>e
+err(_)=>{
+st.rejected_trbs+=1
+return DrainAction.AdvanceOnly{erdp:erdp}
+}
+}
+if ev.completion_code==TRB_CC_EVENT_RING_FULL{
+st.ring_full_events+=1
+st.error_completions+=1
+return DrainAction.AdvanceOnly{erdp:erdp}
+}
+if ev.trb_type!=xhci.TRB_TYPE_TRANSFER_EVENT{
+if ev.completion_code!=xhci.TRB_CC_SUCCESS and ev.completion_code!=xhci.TRB_CC_SHORT_PACKET{
+st.error_completions+=1
+}
+return DrainAction.AdvanceOnly{erdp:erdp}
+}
+let ep_id=((d3>>16)&0x1F).to[U8]()
+let residual=d2&0xFFFFFF
+let cc=ev.completion_code
+let cc_ok=cc==xhci.TRB_CC_SUCCESS or cc==xhci.TRB_CC_SHORT_PACKET
+if not cc_ok{
+st.error_completions+=1
+}
+let requeue=not is_halted_completion_code(cc)
+if st.kbd_slot!=0 and ev.slot_id==st.kbd_slot and ep_id==st.kbd_dci{
+let xferred:U32=if residual>=st.kbd_req_len{0}else{st.kbd_req_len-residual}
+if cc_ok and xferred==0{
+st.zero_len_transfers+=1
+}
+let parse_ok=cc_ok and xferred>=8
+return DrainAction.KbdTransfer{erdp:erdp,parse_report:parse_ok,requeue:requeue,completion_code:cc,transferred:xferred}
+}
+if st.mouse_slot!=0 and ev.slot_id==st.mouse_slot and ep_id==st.mouse_dci{
+let xferred:U32=if residual>=st.mouse_req_len{0}else{st.mouse_req_len-residual}
+if cc_ok and xferred==0{
+st.zero_len_transfers+=1
+}
+let parse_ok=cc_ok and xferred>=3
+return DrainAction.MouseTransfer{erdp:erdp,parse_report:parse_ok,requeue:requeue,completion_code:cc,transferred:xferred}
+}
+DrainAction.AdvanceOnly{erdp:erdp}
+}
+// ---- Fault-Injection xHCI Host Controller Model (for ring-desync reproduction & regression) ----
+struct XhciMockHc{
+cmd_ring:List[U32]
+ev_ring:List[U32]
+ep0_ring:List[U32]
+cmd_deq:RingCursor
+ev_enq:RingCursor
+ep0_deq:RingCursor
+next_slot:U8
+disabled_slots:List[U8]
+fail_cmd_type:U32
+fail_cmd_cc:U8
+fail_ep0_cc:U8
+inject_psc:Bool
+}
+fn zero_ring_dwords(n_trbs:Int)->List[U32]{
+var out:List[U32]=[]
+var i=0
+while i<n_trbs*4{
+out.push(0)
+i+=1
+}
+out
+}
+fn new_mock_hc()->XhciMockHc{
+XhciMockHc{
+cmd_ring:zero_ring_dwords(RING_TRBS_DEFAULT),
+ev_ring:zero_ring_dwords(RING_TRBS_DEFAULT),
+ep0_ring:zero_ring_dwords(RING_TRBS_DEFAULT),
+cmd_deq:new_ring_cursor(),
+ev_enq:new_ring_cursor(),
+ep0_deq:new_ring_cursor(),
+next_slot:1,
+disabled_slots:[],
+fail_cmd_type:0,
+fail_cmd_cc:0,
+fail_ep0_cc:0,
+inject_psc:false,
+}
+}
+fn ring_write(mut ring:List[U32],idx:Int,trb:List[U32]){
+let b=idx*4
+ring[b]=trb[0]
+ring[b+1]=trb[1]
+ring[b+2]=trb[2]
+ring[b+3]=trb[3]
+}
+fn hc_emit_event(mut hc:XhciMockHc,trb_type:U32,cc:U8,slot_id:U8,ep_id:U8){
+let flags:U32=(slot_id.to[U32]()<<24)|(ep_id.to[U32]()<<16)
+let trb=xhci.encode_trb(0x1000,(cc.to[U32]()<<24),trb_type,flags,hc.ev_enq.cycle)
+ring_write(mut hc.ev_ring,hc.ev_enq.idx,trb)
+let _=cursor_advance(mut hc.ev_enq,RING_TRBS_DEFAULT)
+}
+fn hc_ring_cmd_doorbell(mut hc:XhciMockHc){
+let b=hc.cmd_deq.idx*4
+let d3=hc.cmd_ring[b+3]
+let cyc=(d3&1)!=0
+if cyc!=hc.cmd_deq.cycle{
+// Driver wrote to a stale index behind cmd_deq: controller sees empty ring!
+return
+}
+let ttype=(d3>>10)&0x3F
+let slot_in=((d3>>24)&0xFF).to[U8]()
+let _=cursor_advance(mut hc.cmd_deq,RING_USABLE_DEFAULT)
+if hc.inject_psc{
+hc.inject_psc=false
+hc_emit_event(mut hc,xhci.TRB_TYPE_PORT_STATUS_CHG,xhci.TRB_CC_SUCCESS,0,0)
+}
+if hc.fail_cmd_type!=0 and ttype==hc.fail_cmd_type{
+let cc=hc.fail_cmd_cc
+hc.fail_cmd_type=0
+hc.fail_cmd_cc=0
+hc_emit_event(mut hc,xhci.TRB_TYPE_CMD_COMPLETION,cc,slot_in,0)
+return
+}
+if ttype==xhci.TRB_TYPE_ENABLE_SLOT{
+let sid=hc.next_slot
+hc.next_slot+=1
+hc_emit_event(mut hc,xhci.TRB_TYPE_CMD_COMPLETION,xhci.TRB_CC_SUCCESS,sid,0)
+}else if ttype==xhci.TRB_TYPE_DISABLE_SLOT{
+hc.disabled_slots.push(slot_in)
+hc_emit_event(mut hc,xhci.TRB_TYPE_CMD_COMPLETION,xhci.TRB_CC_SUCCESS,slot_in,0)
+}else{
+hc_emit_event(mut hc,xhci.TRB_TYPE_CMD_COMPLETION,xhci.TRB_CC_SUCCESS,slot_in,0)
+}
+}
+fn hc_ring_ep0_doorbell(mut hc:XhciMockHc,slot_id:U8){
+// Consume Setup (+ optional Data) + Status TRBs until IOC=1
+var consumed=0
+while consumed<4{
+let b=hc.ep0_deq.idx*4
+let d3=hc.ep0_ring[b+3]
+let cyc=(d3&1)!=0
+if cyc!=hc.ep0_deq.cycle{
+return
+}
+let ioc=(d3&xhci.TRB_FLAG_IOC)!=0
+let _=cursor_advance(mut hc.ep0_deq,RING_USABLE_DEFAULT)
+consumed+=1
+if ioc{
+if hc.fail_ep0_cc!=0{
+let cc=hc.fail_ep0_cc
+hc.fail_ep0_cc=0
+hc_emit_event(mut hc,xhci.TRB_TYPE_TRANSFER_EVENT,cc,slot_id,1)
+}else{
+hc_emit_event(mut hc,xhci.TRB_TYPE_TRANSFER_EVENT,xhci.TRB_CC_SUCCESS,slot_id,1)
+}
+return
+}
+}
+}
+fn mock_poll_event(hc:XhciMockHc,want_type:U32,mut ev:RingCursor)->Opt[xhci.XhciEvent]{
+var steps=0
+while steps<16{
+let b=ev.idx*4
+let d3=hc.ev_ring[b+3]
+let cyc=(d3&1)!=0
+if cyc!=ev.cycle{
+return none
+}
+let e=xhci.decode_event_trb(hc.ev_ring[b],hc.ev_ring[b+1],hc.ev_ring[b+2],d3)
+let _=cursor_advance(mut ev,RING_TRBS_DEFAULT)
+if e.trb_type==want_type{
+return some(e)
+}
+steps+=1
+}
+none
+}
+/// LEGACY BUGGY submit_cmd (exact mirror of pre-fix xhci_live.sq):
+/// discards updated cmd_idx/ev_idx when returning err!
+fn legacy_submit_cmd(mut hc:XhciMockHc,cmd_in:RingCursor,ev_in:RingCursor,trb_type:U32,slot_id:U8)->Res[(xhci.XhciEvent,RingCursor,RingCursor),Str]{
+var cmd=cmd_in
+var ev=ev_in
+let trb=xhci.encode_trb(0,0,trb_type,(slot_id.to[U32]()<<24),cmd.cycle)
+ring_write(mut hc.cmd_ring,cmd.idx,trb)
+let _=cursor_advance(mut cmd,RING_USABLE_DEFAULT)
+hc_ring_cmd_doorbell(mut hc)
+match mock_poll_event(hc,xhci.TRB_TYPE_CMD_COMPLETION,mut ev){
+some(e)=>{
+if e.completion_code!=xhci.TRB_CC_SUCCESS{
+// BUG: returns err without returning updated (cmd, ev)!
+return err("XHCI_CMD_ERR")
+}
+ok((e,cmd,ev))
+}
+none=>err("XHCI_CMD_TIMEOUT")
+}
+}
+/// FIXED submit_cmd: updates `mut cmd` and `mut ev` in place on ALL paths (ok, err, timeout).
+fn fixed_submit_cmd(mut hc:XhciMockHc,mut cmd:RingCursor,mut ev:RingCursor,trb_type:U32,slot_id:U8)->Res[xhci.XhciEvent,Str]{
+let trb=xhci.encode_trb(0,0,trb_type,(slot_id.to[U32]()<<24),cmd.cycle)
+ring_write(mut hc.cmd_ring,cmd.idx,trb)
+let _=cursor_advance(mut cmd,RING_USABLE_DEFAULT)
+hc_ring_cmd_doorbell(mut hc)
+match mock_poll_event(hc,xhci.TRB_TYPE_CMD_COMPLETION,mut ev){
+some(e)=>{
+if e.completion_code!=xhci.TRB_CC_SUCCESS{
+return err("XHCI_CMD_ERR")
+}
+ok(e)
+}
+none=>err("XHCI_CMD_TIMEOUT")
+}
+}
+/// FIXED ep0_control_xfer: updates `mut ep0` and `mut ev` in place on ALL paths.
+fn fixed_ep0_xfer(mut hc:XhciMockHc,mut ep0:RingCursor,mut ev:RingCursor,slot_id:U8)->Res[(),Str]{
+ring_write(mut hc.ep0_ring,ep0.idx,xhci.encode_setup_trb(0x80,6,0x0100,0,18,3,ep0.cycle))
+let _=cursor_advance(mut ep0,RING_USABLE_DEFAULT)
+ring_write(mut hc.ep0_ring,ep0.idx,xhci.encode_data_trb(0x8000,18,true,ep0.cycle))
+let _=cursor_advance(mut ep0,RING_USABLE_DEFAULT)
+ring_write(mut hc.ep0_ring,ep0.idx,xhci.encode_status_trb(false,ep0.cycle))
+let _=cursor_advance(mut ep0,RING_USABLE_DEFAULT)
+hc_ring_ep0_doorbell(mut hc,slot_id)
+match mock_poll_event(hc,xhci.TRB_TYPE_TRANSFER_EVENT,mut ev){
+some(e)=>{
+if e.completion_code!=xhci.TRB_CC_SUCCESS and e.completion_code!=xhci.TRB_CC_SHORT_PACKET{
+return err("XHCI_EP0_ERR")
+}
+ok(())
+}
+none=>err("XHCI_EP0_TIMEOUT")
+}
+}
+test"REPRO: legacy submit_cmd desyncs rings on Address Device error completion so Disable Slot fails"{
+var hc=new_mock_hc()
+hc.fail_cmd_type=xhci.TRB_TYPE_ADDRESS_DEVICE
+hc.fail_cmd_cc=TRB_CC_USB_TX_ERROR
+var cmd=new_ring_cursor()
+var ev=new_ring_cursor()
+// 1. Enable Slot succeeds -> slot 1, cmd.idx=1, ev.idx=1
+let es=legacy_submit_cmd(mut hc,cmd,ev,xhci.TRB_TYPE_ENABLE_SLOT,0).unwrap()
+let sid=es.0.slot_id
+cmd=es.1
+ev=es.2
+assert sid==1 and cmd.idx==1 and ev.idx==1
+// 2. Address Device fails with injected error completion (cc=4)
+let ad=legacy_submit_cmd(mut hc,cmd,ev,xhci.TRB_TYPE_ADDRESS_DEVICE,sid)
+assert ad.is_err()
+// BUG REPRODUCED: controller moved cmd_deq=2, ev_enq=2, but caller still has stale cmd.idx=1, ev.idx=1!
+assert hc.cmd_deq.idx==2 and hc.ev_enq.idx==2
+assert cmd.idx==1 and ev.idx==1
+// 3. Cleanup Disable Slot with stale cursors FAILS and NEVER disables slot 1!
+let ds=legacy_submit_cmd(mut hc,cmd,ev,xhci.TRB_TYPE_DISABLE_SLOT,sid)
+assert ds.is_err()
+assert hc.disabled_slots.len()==0
+}
+test"FIX: mut RingCursor keeps rings synchronized across Address Device error, EP0 STALL, and PSC events"{
+var hc=new_mock_hc()
+hc.fail_cmd_type=xhci.TRB_TYPE_ADDRESS_DEVICE
+hc.fail_cmd_cc=TRB_CC_USB_TX_ERROR
+hc.inject_psc=true
+var cmd=new_ring_cursor()
+var ev=new_ring_cursor()
+// 1. Port 1: Enable Slot succeeds (with interleaved PSC event consumed!)
+let es1=fixed_submit_cmd(mut hc,mut cmd,mut ev,xhci.TRB_TYPE_ENABLE_SLOT,0).unwrap()
+assert es1.slot_id==1 and cmd.idx==1 and ev.idx==2
+// 2. Port 1: Address Device fails with cc=4, yet cmd & ev cursors stay synchronized with HC!
+assert fixed_submit_cmd(mut hc,mut cmd,mut ev,xhci.TRB_TYPE_ADDRESS_DEVICE,1).is_err()
+assert cmd==hc.cmd_deq and ev==hc.ev_enq
+// 3. Cleanup Disable Slot(1) SUCCEEDS and frees slot 1!
+assert fixed_submit_cmd(mut hc,mut cmd,mut ev,xhci.TRB_TYPE_DISABLE_SLOT,1).is_ok()
+assert hc.disabled_slots.len()==1 and hc.disabled_slots[0]==1
+assert cmd==hc.cmd_deq and ev==hc.ev_enq
+// 4. Port 2: Enable Slot(2) + Address Device(2) succeed, then EP0 GET_DESCRIPTOR STALLs!
+let es2=fixed_submit_cmd(mut hc,mut cmd,mut ev,xhci.TRB_TYPE_ENABLE_SLOT,0).unwrap()
+assert es2.slot_id==2
+assert fixed_submit_cmd(mut hc,mut cmd,mut ev,xhci.TRB_TYPE_ADDRESS_DEVICE,2).is_ok()
+hc.fail_ep0_cc=TRB_CC_STALL_ERROR
+var ep0=new_ring_cursor()
+assert fixed_ep0_xfer(mut hc,mut ep0,mut ev,2).is_err()
+// Rings remain 100% synchronized after EP0 STALL!
+assert ep0==hc.ep0_deq and ev==hc.ev_enq
+// Cleanup Disable Slot(2) succeeds!
+assert fixed_submit_cmd(mut hc,mut cmd,mut ev,xhci.TRB_TYPE_DISABLE_SLOT,2).is_ok()
+assert hc.disabled_slots.len()==2 and hc.disabled_slots[1]==2
+// 5. Port 3 (healthy device) enumerates cleanly after both errors!
+let es3=fixed_submit_cmd(mut hc,mut cmd,mut ev,xhci.TRB_TYPE_ENABLE_SLOT,0).unwrap()
+assert es3.slot_id==3
+assert fixed_submit_cmd(mut hc,mut cmd,mut ev,xhci.TRB_TYPE_ADDRESS_DEVICE,3).is_ok()
+var ep0_3=new_ring_cursor()
+hc.ep0_deq=new_ring_cursor()
+assert fixed_ep0_xfer(mut hc,mut ep0_3,mut ev,3).is_ok()
+assert cmd==hc.cmd_deq and ev==hc.ev_enq and ep0_3==hc.ep0_deq
+}
+test"HID boot mouse descriptor parser and 3/4-byte report decoder"{
+// Valid 4-byte wheel mouse config descriptor (class=3, subclass=1, proto=2, EP 0x81, max_pkt=4)
+let good:List[U8]=[
+9,2,34,0,1,1,0,0xA0,50,
+9,4,0,0,1,3,1,2,0,
+9,0x21,0x11,1,0,1,0x22,52,0,
+7,5,0x81,0x03,4,0,10,
+]
+let ep=parse_hid_boot_mouse_from_config(good).unwrap()
+assert ep.config_val==1 and ep.iface_num==0 and ep.ep_addr==0x81 and ep.ep_dci==3 and ep.max_packet==4 and ep.interval==10
+// Keyboard (proto=1) is rejected by mouse parser
+let kbd:List[U8]=[
+9,2,25,0,1,1,0,0xA0,50,
+9,4,0,0,1,3,1,1,0,
+7,5,0x81,0x03,8,0,10,
+]
+assert parse_hid_boot_mouse_from_config(kbd).is_err()
+// Tablet (non-boot: subclass=0, proto=0) is rejected by boot mouse parser
+let tablet:List[U8]=[
+9,2,25,0,1,1,0,0xA0,50,
+9,4,0,0,1,3,0,0,0,
+7,5,0x81,0x03,6,0,10,
+]
+assert parse_hid_boot_mouse_from_config(tablet).is_err()
+// 3-byte boot mouse report: left button, dx=-5 (0xFB), dy=+12
+let r3=decode_hid_boot_mouse_report([0x01,0xFB,0x0C]).unwrap()
+assert r3.buttons==1 and r3.dx==-5 and r3.dy==12 and r3.wheel==0
+// 4-byte boot mouse report: right+middle buttons (0x06), dx=+3, dy=-1, wheel=-2 (0xFE)
+let r4=decode_hid_boot_mouse_report([0x06,0x03,0xFF,0xFE]).unwrap()
+assert r4.buttons==6 and r4.dx==3 and r4.dy==-1 and r4.wheel==-2
+// Short report (<3 bytes) rejected
+assert decode_hid_boot_mouse_report([0x01,0x02]).is_err()
+}
+fn lcg_next(s:U64)->U64{
+s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+}
+test"fuzz: live_drain_step over all 256 completion codes, zero-length transfers, ring wrap/overflow, and 3000 corrupt TRBs"{
+// 1. All 256 completion codes (0..=255) on both kbd and mouse Transfer Events
+var cc_i=0
+while cc_i<256{
+let cc=cc_i.to[U8]()
+var st=LiveDrainState{
+ring_base:0x202000,
+ring_trbs:64,
+ev:new_ring_cursor(),
+max_slots:32,
+max_drain:16,
+kbd_slot:2,
+kbd_dci:3,
+kbd_req_len:8,
+mouse_slot:1,
+mouse_dci:3,
+mouse_req_len:4,
+drained:0,
+rejected_trbs:0,
+error_completions:0,
+zero_len_transfers:0,
+ring_full_events:0,
+}
+let trb=xhci.encode_trb(0x207000,(cc.to[U32]()<<24),xhci.TRB_TYPE_TRANSFER_EVENT,(2<<24)|(3<<16),true)
+let act=live_drain_step(mut st,trb[0],trb[1],trb[2],trb[3])
+if cc==0{
+// cc=0 rejected by decode_event_trb_checked
+assert st.rejected_trbs==1
+match act{
+AdvanceOnly{erdp}=>{assert erdp==(0x202010|xhci.XHCI_ERDP_EHB)}
+_=>{assert false}
+}
+}else if cc==TRB_CC_EVENT_RING_FULL{
+assert st.ring_full_events==1 and st.error_completions==1
+match act{
+AdvanceOnly{erdp}=>{assert erdp==(0x202010|xhci.XHCI_ERDP_EHB)}
+_=>{assert false}
+}
+}else{
+match act{
+KbdTransfer{erdp,parse_report,requeue,completion_code,transferred}=>{
+assert erdp==(0x202010|xhci.XHCI_ERDP_EHB)
+assert completion_code==cc
+assert transferred==8
+if cc==xhci.TRB_CC_SUCCESS or cc==xhci.TRB_CC_SHORT_PACKET{
+assert parse_report and requeue
+}else{
+assert not parse_report
+assert requeue==(not is_halted_completion_code(cc))
+}
+}
+_=>{assert false}
+}
+}
+cc_i+=1
+}
+// 2. Zero-length transfer (residual == req_len) and short transfer (<3 for mouse, <8 for kbd) must NOT parse stale report
+var st_z=LiveDrainState{
+ring_base:0x202000,
+ring_trbs:64,
+ev:new_ring_cursor(),
+max_slots:32,
+max_drain:16,
+kbd_slot:2,
+kbd_dci:3,
+kbd_req_len:8,
+mouse_slot:1,
+mouse_dci:3,
+mouse_req_len:4,
+drained:0,
+rejected_trbs:0,
+error_completions:0,
+zero_len_transfers:0,
+ring_full_events:0,
+}
+let z_kbd=xhci.encode_trb(0x207000,(xhci.TRB_CC_SHORT_PACKET.to[U32]()<<24)|8,xhci.TRB_TYPE_TRANSFER_EVENT,(2<<24)|(3<<16),true)
+match live_drain_step(mut st_z,z_kbd[0],z_kbd[1],z_kbd[2],z_kbd[3]){
+KbdTransfer{erdp:_,parse_report,requeue,completion_code:_,transferred}=>{
+assert not parse_report and requeue and transferred==0
+}
+_=>{assert false}
+}
+assert st_z.zero_len_transfers==1
+// 3-byte mouse short packet (residual=1 out of 4 -> 3 bytes transferred) IS valid and parsed!
+let m_3b=xhci.encode_trb(0x207400,(xhci.TRB_CC_SHORT_PACKET.to[U32]()<<24)|1,xhci.TRB_TYPE_TRANSFER_EVENT,(1<<24)|(3<<16),true)
+match live_drain_step(mut st_z,m_3b[0],m_3b[1],m_3b[2],m_3b[3]){
+MouseTransfer{erdp:_,parse_report,requeue,completion_code:_,transferred}=>{
+assert parse_report and requeue and transferred==3
+}
+_=>{assert false}
+}
+// 0-byte mouse short packet (residual=4 out of 4 -> 0 bytes transferred) is NOT parsed!
+let z_mouse=xhci.encode_trb(0x207400,(xhci.TRB_CC_SHORT_PACKET.to[U32]()<<24)|4,xhci.TRB_TYPE_TRANSFER_EVENT,(1<<24)|(3<<16),true)
+match live_drain_step(mut st_z,z_mouse[0],z_mouse[1],z_mouse[2],z_mouse[3]){
+MouseTransfer{erdp:_,parse_report,requeue,completion_code:_,transferred}=>{
+assert not parse_report and requeue and transferred==0
+}
+_=>{assert false}
+}
+assert st_z.zero_len_transfers==2
+// 3. Ring wrap across idx 63 -> 0 and overflow budget cap (max_drain=16)
+var st_w=LiveDrainState{
+ring_base:0x202000,
+ring_trbs:64,
+ev:RingCursor{idx:62,cycle:true},
+max_slots:32,
+max_drain:16,
+kbd_slot:2,
+kbd_dci:3,
+kbd_req_len:8,
+mouse_slot:1,
+mouse_dci:3,
+mouse_req_len:4,
+drained:0,
+rejected_trbs:0,
+error_completions:0,
+zero_len_transfers:0,
+ring_full_events:0,
+}
+var wi=0
+while wi<20{
+let cur_cyc=st_w.ev.cycle
+let t=xhci.encode_trb(0x207000,(xhci.TRB_CC_SUCCESS.to[U32]()<<24),xhci.TRB_TYPE_TRANSFER_EVENT,(2<<24)|(3<<16),cur_cyc)
+let a=live_drain_step(mut st_w,t[0],t[1],t[2],t[3])
+if wi<16{
+match a{
+KbdTransfer{erdp:_,parse_report:_,requeue:_,completion_code:_,transferred:_}=>{}
+_=>{assert false}
+}
+}else{
+assert a==DrainAction.StopBudget
+}
+wi+=1
+}
+assert st_w.drained==16 and st_w.ev.idx==14 and not st_w.ev.cycle
+// 4. All-0xFFFFFFFF MMIO-gone aborts immediately without advancing ev
+var st_ff=st_w
+st_ff.drained=0
+assert live_drain_step(mut st_ff,0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF)==DrainAction.AbortMmioGone
+assert st_ff.ev==st_w.ev
+// 5. 3000 seeded corrupt TRB sequences across wrapping 16-entry rings
+var seed:U64=0xDEADBEEF13572468
+var iter=0
+while iter<3000{
+var st_f=LiveDrainState{
+ring_base:0x400000,
+ring_trbs:16,
+ev:RingCursor{idx:iter%16,cycle:(iter%2)==0},
+max_slots:32,
+max_drain:16,
+kbd_slot:2,
+kbd_dci:3,
+kbd_req_len:8,
+mouse_slot:1,
+mouse_dci:3,
+mouse_req_len:4,
+drained:0,
+rejected_trbs:0,
+error_completions:0,
+zero_len_transfers:0,
+ring_full_events:0,
+}
+var s=0
+while s<20{
+seed=lcg_next(seed)
+let d0=(seed>>32).to[U32]()
+seed=lcg_next(seed)
+let d1=(seed>>32).to[U32]()
+seed=lcg_next(seed)
+let d2=(seed>>32).to[U32]()
+seed=lcg_next(seed)
+let d3=(seed>>32).to[U32]()
+let act=live_drain_step(mut st_f,d0,d1,d2,d3)
+assert st_f.ev.idx>=0 and st_f.ev.idx<16
+assert st_f.drained<=16
+match act{
+StopEmpty=>{break}
+StopBudget=>{break}
+AbortMmioGone=>{break}
+AbortBadState=>{assert false}
+AdvanceOnly{erdp}=>{
+let addr=erdp&~xhci.XHCI_ERDP_EHB
+assert addr>=0x400000 and addr<0x400100 and(addr&0xF)==0
+}
+KbdTransfer{erdp,parse_report:_,requeue:_,completion_code:_,transferred}=>{
+let addr=erdp&~xhci.XHCI_ERDP_EHB
+assert addr>=0x400000 and addr<0x400100 and(addr&0xF)==0
+assert transferred<=8
+}
+MouseTransfer{erdp,parse_report:_,requeue:_,completion_code:_,transferred}=>{
+let addr=erdp&~xhci.XHCI_ERDP_EHB
+assert addr>=0x400000 and addr<0x400100 and(addr&0xF)==0
+assert transferred<=4
+}
+}
+s+=1
+}
+iter+=1
+}
+}
