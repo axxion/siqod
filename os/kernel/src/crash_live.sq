@@ -1,0 +1,772 @@
+// H7 Crash Diagnostics: persistent physical RAM klog (A/B dual-slot with FNV-1a64 checksum),
+// structured Ring 0 panic record (registers + bounds-checked 16-frame RBP backtrace + last klog lines),
+// `!noalloc !nopanic` COM1 + GOP panic screen emitter, and `dmesg` (`op 71`) handler.
+use std.bytebuf
+use std.uefi
+use std.x86
+use arch_x86.pml4
+use klog.persist
+use klog.bootlog
+use pkg.fb_console
+pub const DMESG_CHUNK_MAX:Int=3840
+pub const IPC_ERR_EINVAL:U64=0xFFFFFFFFFFFFFFEA
+fn u8_to_u64_np(b:U8)->U64!noalloc!nopanic{
+var acc:U64=0
+if(b&1)!=0{acc=acc|1}
+if(b&2)!=0{acc=acc|2}
+if(b&4)!=0{acc=acc|4}
+if(b&8)!=0{acc=acc|8}
+if(b&16)!=0{acc=acc|16}
+if(b&32)!=0{acc=acc|32}
+if(b&64)!=0{acc=acc|64}
+if(b&128)!=0{acc=acc|128}
+acc
+}
+fn u32_byte_to_u64_np(v:U32)->U64!noalloc!nopanic{
+var acc:U64=0
+if(v&1)!=0{acc=acc|1}
+if(v&2)!=0{acc=acc|2}
+if(v&4)!=0{acc=acc|4}
+if(v&8)!=0{acc=acc|8}
+if(v&16)!=0{acc=acc|16}
+if(v&32)!=0{acc=acc|32}
+if(v&64)!=0{acc=acc|64}
+if(v&128)!=0{acc=acc|128}
+acc
+}
+fn hex_nibble_u8_np(n:U64)->U8!noalloc!nopanic{
+let d=n&15
+if d==0{48}else if d==1{49}else if d==2{50}else if d==3{51}else if d==4{52}else if d==5{53}else if d==6{54}else if d==7{55}else if d==8{56}else if d==9{57}else if d==10{65}else if d==11{66}else if d==12{67}else if d==13{68}else if d==14{69}else{70}
+}
+fn dec_digit_u8_np(d:U64)->U8!noalloc!nopanic{
+if d==0{48}else if d==1{49}else if d==2{50}else if d==3{51}else if d==4{52}else if d==5{53}else if d==6{54}else if d==7{55}else if d==8{56}else{57}
+}
+fn com1_put_np(b:U8)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+var spins:U64=0
+while(x86.in8(0x3FD)&32)==0 and spins<100000{
+x86.pause()
+spins=spins.wrap_add(1)
+}
+x86.out8(0x3F8,b)
+}
+}
+fn com1_hex64_np(v:U64)!ring0!unsafe!noalloc!nopanic{
+com1_put_np(48)
+com1_put_np(120)
+var cur=v
+var i:U64=0
+while i<16{
+let nib=(cur>>60)&15
+com1_put_np(hex_nibble_u8_np(nib))
+cur=cur<<4
+i=i.wrap_add(1)
+}
+}
+fn com1_dec_small_np(v:U64)!ring0!unsafe!noalloc!nopanic{
+if v>=10{
+com1_put_np(49)
+com1_put_np(dec_digit_u8_np(v.wrap_sub(10)))
+}else{
+com1_put_np(dec_digit_u8_np(v))
+}
+}
+/// Safe 4-level kernel page table walk (`!noalloc !nopanic`) to verify a virtual address is mapped
+/// before reading during frame-pointer unwinding (prevents secondary `#PF` / `#DF` during panic).
+pub fn walk_kernel_page(cr3:U64,va:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+if not persist.is_canonical_va(va){
+return 0
+}
+let i4=(va>>39)&511
+let i3=(va>>30)&511
+let i2=(va>>21)&511
+let i1=(va>>12)&511
+let pml4_e:Ptr[U64]=Ptr.from_addr((cr3&pml4.ADDR_MASK).wrap_add(i4.wrap_mul(8)))
+let e4=pml4_e.read_volatile()
+if(e4&pml4.FLAG_PRESENT)==0{
+return 0
+}
+let pdpt_e:Ptr[U64]=Ptr.from_addr((e4&pml4.ADDR_MASK).wrap_add(i3.wrap_mul(8)))
+let e3=pdpt_e.read_volatile()
+if(e3&pml4.FLAG_PRESENT)==0{
+return 0
+}
+if(e3&pml4.FLAG_HUGE)!=0{
+return(e3&0x000FFFFFC0000000).wrap_add(va&0x3FFFFFFF)
+}
+let pd_e:Ptr[U64]=Ptr.from_addr((e3&pml4.ADDR_MASK).wrap_add(i2.wrap_mul(8)))
+let e2=pd_e.read_volatile()
+if(e2&pml4.FLAG_PRESENT)==0{
+return 0
+}
+if(e2&pml4.FLAG_HUGE)!=0{
+return(e2&0x000FFFFFFFE00000).wrap_add(va&0x1FFFFF)
+}
+let pt_e:Ptr[U64]=Ptr.from_addr((e2&pml4.ADDR_MASK).wrap_add(i1.wrap_mul(8)))
+let e1=pt_e.read_volatile()
+if(e1&pml4.FLAG_PRESENT)==0{
+return 0
+}
+(e1&pml4.ADDR_MASK).wrap_add(va&4095)
+}
+}
+/// Bounds-checked frame-pointer (`RBP`) walk collecting up to 16 return addresses (`!noalloc !nopanic`).
+pub fn capture_backtrace_nopanic(cr3:U64,start_rbp:U64,out_bt:Ptr[U64])->U64!unsafe!noalloc!nopanic{
+unsafe{
+var cur_rbp=start_rbp
+var cnt:U64=0
+while cnt<16{
+if cur_rbp==0 or(cur_rbp&7)!=0{
+break
+}
+if walk_kernel_page(cr3,cur_rbp)==0 or walk_kernel_page(cr3,cur_rbp.wrap_add(8))==0{
+break
+}
+let next_rbp=Ptr.from_addr(cur_rbp).read_volatile()
+let ret_rip=Ptr.from_addr(cur_rbp.wrap_add(8)).read_volatile()
+if ret_rip==0 or not persist.is_canonical_va(ret_rip){
+break
+}
+let idx:Int=if cnt==0{0}else if cnt==1{1}else if cnt==2{2}else if cnt==3{3}else if cnt==4{4}else if cnt==5{5}else if cnt==6{6}else if cnt==7{7}else if cnt==8{8}else if cnt==9{9}else if cnt==10{10}else if cnt==11{11}else if cnt==12{12}else if cnt==13{13}else if cnt==14{14}else{15}
+out_bt.offset(idx).write_volatile(ret_rip)
+cnt=cnt.wrap_add(1)
+if not persist.validate_frame_step(cur_rbp,next_rbp){
+break
+}
+cur_rbp=next_rbp
+}
+cnt
+}
+}
+fn read_cpu_id_nopanic(gs_addr:U64,lapic_idx:Int,x2_idx:Int)->U64!ring0!unsafe!noalloc!nopanic{
+unsafe{
+if gs_addr==0{
+return 0
+}
+let gs:Ptr[U64]=Ptr.from_addr(gs_addr)
+if gs.offset(x2_idx).read_volatile()!=0{
+return x86.rdmsr(0x802)
+}
+let lapic=gs.offset(lapic_idx).read_volatile()
+if lapic!=0{
+let id_reg:Ptr[U32]=Ptr.from_addr(lapic.wrap_add(0x20))
+return u32_byte_to_u64_np(id_reg.read_volatile()>>24)
+}
+0
+}
+}
+// ---- Live Ring 0 Persistent Klog (identical layout & checksum to `klog.persist`) ----
+fn zero_mem_u64_np(pa:U64,n_u64:U64)!unsafe!noalloc!nopanic{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(pa)
+var i:U64=0
+while i<n_u64{
+let dp:Ptr[U64]=Ptr.from_addr(p.addr().wrap_add(i.wrap_mul(8)))
+dp.write_volatile(0)
+i=i.wrap_add(1)
+}
+}
+}
+fn slot_checksum_live(slot_pa:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+var h=persist.FNV64_OFFSET
+var w:U64=0
+while w<16{
+if w!=7{
+let wp:Ptr[U64]=Ptr.from_addr(slot_pa.wrap_add(w.wrap_mul(8)))
+h=persist.fnv64_u64(h,wp.read_volatile())
+}
+w=w.wrap_add(1)
+}
+var p:U64=0
+let panic_base=slot_pa.wrap_add(128)
+while p<32{
+let pp:Ptr[U64]=Ptr.from_addr(panic_base.wrap_add(p.wrap_mul(8)))
+h=persist.fnv64_u64(h,pp.read_volatile())
+p=p.wrap_add(1)
+}
+var i:U64=0
+let ring_base=slot_pa.wrap_add(384)
+while i<3840{
+let rp:Ptr[U64]=Ptr.from_addr(ring_base.wrap_add(i.wrap_mul(8)))
+h=persist.fnv64_u64(h,rp.read_volatile())
+i=i.wrap_add(1)
+}
+h
+}
+}
+fn slot_valid_live(slot_pa:U64)->Bool!unsafe!noalloc!nopanic{
+unsafe{
+let sp:Ptr[U64]=Ptr.from_addr(slot_pa)
+if sp.offset(persist.SLOT_W_MAGIC).read_volatile()!=persist.SLOT_MAGIC{
+return false
+}
+let head=sp.offset(persist.SLOT_W_HEAD).read_volatile()
+let count=sp.offset(persist.SLOT_W_COUNT).read_volatile()
+let pvalid=sp.offset(persist.SLOT_W_PANIC_VALID).read_volatile()
+if head>=256 or count>256 or pvalid>1{
+return false
+}
+let pp:Ptr[U64]=Ptr.from_addr(slot_pa.wrap_add(128))
+if pp.offset(persist.P_W_BT_COUNT).read_volatile()>16{
+return false
+}
+sp.offset(persist.SLOT_W_CHECKSUM).read_volatile()==slot_checksum_live(slot_pa)
+}
+}
+fn init_empty_slot_live(slot_pa:U64,boot_seq:U64)!unsafe!noalloc!nopanic{
+unsafe{
+zero_mem_u64_np(slot_pa,3888)
+let sp:Ptr[U64]=Ptr.from_addr(slot_pa)
+sp.offset(persist.SLOT_W_MAGIC).write_volatile(persist.SLOT_MAGIC)
+sp.offset(persist.SLOT_W_BOOT_SEQ).write_volatile(boot_seq)
+sp.offset(persist.SLOT_W_HEAD).write_volatile(0)
+sp.offset(persist.SLOT_W_COUNT).write_volatile(0)
+sp.offset(persist.SLOT_W_DROPPED).write_volatile(0)
+sp.offset(persist.SLOT_W_NEXT_SEQ).write_volatile(1)
+sp.offset(persist.SLOT_W_PANIC_VALID).write_volatile(0)
+sp.offset(persist.SLOT_W_CHECKSUM).write_volatile(slot_checksum_live(slot_pa))
+}
+}
+fn write_header_live(base_pa:U64,active:U64,boot_seq:U64,prev_valid:U64)!unsafe!noalloc!nopanic{
+unsafe{
+let hp:Ptr[U64]=Ptr.from_addr(base_pa)
+hp.offset(persist.HDR_W_MAGIC).write_volatile(persist.HDR_MAGIC)
+hp.offset(persist.HDR_W_VERSION).write_volatile(persist.HDR_VERSION)
+hp.offset(persist.HDR_W_ACTIVE).write_volatile(active)
+hp.offset(persist.HDR_W_BOOT_SEQ).write_volatile(boot_seq)
+hp.offset(persist.HDR_W_PREV_VALID).write_volatile(prev_valid)
+hp.offset(persist.HDR_W_RES0).write_volatile(0)
+hp.offset(persist.HDR_W_RES1).write_volatile(0)
+hp.offset(persist.HDR_W_CHECKSUM).write_volatile(persist.header_checksum(persist.HDR_MAGIC,persist.HDR_VERSION,active,boot_seq,prev_valid,0,0))
+}
+}
+/// Validate reserved persistent klog region on boot; rotate A/B if intact, or wipe on cold/corrupt RAM.
+/// Returns `boot_seq | (1 << 63)` if previous boot was valid, else `boot_seq` (0 if `base_pa == 0`).
+pub fn init_persist_klog(base_pa:U64)->U64!unsafe!noalloc!nopanic{
+unsafe{
+if base_pa==0{
+return 0
+}
+let hp:Ptr[U64]=Ptr.from_addr(base_pa)
+let m=hp.offset(persist.HDR_W_MAGIC).read_volatile()
+let v=hp.offset(persist.HDR_W_VERSION).read_volatile()
+let act=hp.offset(persist.HDR_W_ACTIVE).read_volatile()
+let bseq=hp.offset(persist.HDR_W_BOOT_SEQ).read_volatile()
+let pv=hp.offset(persist.HDR_W_PREV_VALID).read_volatile()
+let r0=hp.offset(persist.HDR_W_RES0).read_volatile()
+let r1=hp.offset(persist.HDR_W_RES1).read_volatile()
+let hcs=hp.offset(persist.HDR_W_CHECKSUM).read_volatile()
+let hdr_ok=m==persist.HDR_MAGIC and v==persist.HDR_VERSION and(act==0 or act==1)and bseq>0 and pv<=1 and hcs==persist.header_checksum(m,v,act,bseq,pv,r0,r1)
+if hdr_ok{
+let act_off:U64=if act==0{64}else{32768}
+if slot_valid_live(base_pa.wrap_add(act_off)){
+let next_act:U64=if act==0{1}else{0}
+let next_off:U64=if next_act==0{64}else{32768}
+let next_seq=bseq.wrap_add(1)
+init_empty_slot_live(base_pa.wrap_add(next_off),next_seq)
+write_header_live(base_pa,next_act,next_seq,1)
+return next_seq|0x8000000000000000
+}
+}
+init_empty_slot_live(base_pa.wrap_add(64),1)
+init_empty_slot_live(base_pa.wrap_add(32768),0)
+write_header_live(base_pa,0,1,0)
+1
+}
+}
+/// Append one kernel log line into the active persistent ring slot and update its checksum.
+pub fn persist_append_line(base_pa:U64,s:Str)!unsafe{
+unsafe{
+if base_pa==0{
+return
+}
+let hp:Ptr[U64]=Ptr.from_addr(base_pa)
+let act=hp.offset(persist.HDR_W_ACTIVE).read_volatile()
+let s_off:U64=if act==0{64}else{32768}
+let slot_pa=base_pa.wrap_add(s_off)
+let sp:Ptr[U64]=Ptr.from_addr(slot_pa)
+var head=sp.offset(persist.SLOT_W_HEAD).read_volatile()
+var count=sp.offset(persist.SLOT_W_COUNT).read_volatile()
+var dropped=sp.offset(persist.SLOT_W_DROPPED).read_volatile()
+let next_seq=sp.offset(persist.SLOT_W_NEXT_SEQ).read_volatile()
+var idx:U64=0
+if count<256{
+idx=(head.wrap_add(count))&255
+count=count.wrap_add(1)
+}else{
+idx=head&255
+head=(head.wrap_add(1))&255
+dropped=dropped.wrap_add(1)
+}
+let line_pa=slot_pa.wrap_add(384).wrap_add(idx.wrap_mul(120))
+zero_mem_u64_np(line_pa,15)
+let n=if s.byte_len()>112{112}else{s.byte_len()}
+let lb:Ptr[U8]=Ptr.from_addr(line_pa)
+lb.offset(0).write_volatile((n&0xFF).to[U8]())
+lb.offset(1).write_volatile(((n>>8)&0xFF).to[U8]())
+var i=0
+while i<n{
+let c=s.byte_at(i)
+let safe_c=if c>=32 and c<=126{c}else{63}
+lb.offset(8+i).write_volatile(safe_c.to[U8]())
+i+=1
+}
+sp.offset(persist.SLOT_W_HEAD).write_volatile(head)
+sp.offset(persist.SLOT_W_COUNT).write_volatile(count)
+sp.offset(persist.SLOT_W_DROPPED).write_volatile(dropped)
+sp.offset(persist.SLOT_W_NEXT_SEQ).write_volatile(next_seq.wrap_add(1))
+sp.offset(persist.SLOT_W_CHECKSUM).write_volatile(slot_checksum_live(slot_pa))
+}
+}
+fn com1_emit_panic_header_np(v0:U8,v1:U8,stage:U64,cpu_id:U64,rip:U64,rsp:U64,cr2:U64,cr3:U64,err_code:U64,rflags:U64)!ring0!unsafe!noalloc!nopanic{
+// "=== KERNEL PANIC ===\n"
+com1_put_np(10)
+com1_put_np(61)
+com1_put_np(61)
+com1_put_np(61)
+com1_put_np(32)
+com1_put_np(75)
+com1_put_np(69)
+com1_put_np(82)
+com1_put_np(78)
+com1_put_np(69)
+com1_put_np(76)
+com1_put_np(32)
+com1_put_np(80)
+com1_put_np(65)
+com1_put_np(78)
+com1_put_np(73)
+com1_put_np(67)
+com1_put_np(32)
+com1_put_np(61)
+com1_put_np(61)
+com1_put_np(61)
+com1_put_np(10)
+// "PANIC_VEC=#XX STAGE=0x... CPU=0x...\n"
+com1_put_np(80)
+com1_put_np(65)
+com1_put_np(78)
+com1_put_np(73)
+com1_put_np(67)
+com1_put_np(95)
+com1_put_np(86)
+com1_put_np(69)
+com1_put_np(67)
+com1_put_np(61)
+com1_put_np(35)
+com1_put_np(v0)
+com1_put_np(v1)
+com1_put_np(32)
+com1_put_np(83)
+com1_put_np(84)
+com1_put_np(65)
+com1_put_np(71)
+com1_put_np(69)
+com1_put_np(61)
+com1_hex64_np(stage)
+com1_put_np(32)
+com1_put_np(67)
+com1_put_np(80)
+com1_put_np(85)
+com1_put_np(61)
+com1_hex64_np(cpu_id)
+com1_put_np(10)
+// "PANIC_REGS RIP=0x... RSP=0x... CR2=0x... CR3=0x... ERR=0x... RFLAGS=0x...\n"
+com1_put_np(80)
+com1_put_np(65)
+com1_put_np(78)
+com1_put_np(73)
+com1_put_np(67)
+com1_put_np(95)
+com1_put_np(82)
+com1_put_np(69)
+com1_put_np(71)
+com1_put_np(83)
+com1_put_np(32)
+com1_put_np(82)
+com1_put_np(73)
+com1_put_np(80)
+com1_put_np(61)
+com1_hex64_np(rip)
+com1_put_np(32)
+com1_put_np(82)
+com1_put_np(83)
+com1_put_np(80)
+com1_put_np(61)
+com1_hex64_np(rsp)
+com1_put_np(32)
+com1_put_np(67)
+com1_put_np(82)
+com1_put_np(50)
+com1_put_np(61)
+com1_hex64_np(cr2)
+com1_put_np(32)
+com1_put_np(67)
+com1_put_np(82)
+com1_put_np(51)
+com1_put_np(61)
+com1_hex64_np(cr3)
+com1_put_np(32)
+com1_put_np(69)
+com1_put_np(82)
+com1_put_np(82)
+com1_put_np(61)
+com1_hex64_np(err_code)
+com1_put_np(32)
+com1_put_np(82)
+com1_put_np(70)
+com1_put_np(76)
+com1_put_np(65)
+com1_put_np(71)
+com1_put_np(83)
+com1_put_np(61)
+com1_hex64_np(rflags)
+com1_put_np(10)
+}
+fn com1_emit_bt_and_tail_np(rec_pa:U64,slot_pa:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+if rec_pa!=0{
+let rp:Ptr[U64]=Ptr.from_addr(rec_pa)
+let bt_cnt=rp.offset(persist.P_W_BT_COUNT).read_volatile()
+// "PANIC_BT count=NN\n"
+com1_put_np(80)
+com1_put_np(65)
+com1_put_np(78)
+com1_put_np(73)
+com1_put_np(67)
+com1_put_np(95)
+com1_put_np(66)
+com1_put_np(84)
+com1_put_np(32)
+com1_put_np(99)
+com1_put_np(111)
+com1_put_np(117)
+com1_put_np(110)
+com1_put_np(116)
+com1_put_np(61)
+com1_dec_small_np(bt_cnt)
+com1_put_np(10)
+var bi:U64=0
+while bi<bt_cnt and bi<16{
+com1_put_np(66)
+com1_put_np(84)
+com1_put_np(91)
+com1_dec_small_np(bi)
+com1_put_np(93)
+com1_put_np(61)
+let fp:Ptr[U64]=Ptr.from_addr(rec_pa.wrap_add(96).wrap_add(bi.wrap_mul(8)))
+com1_hex64_np(fp.read_volatile())
+com1_put_np(10)
+bi=bi.wrap_add(1)
+}
+}
+if slot_pa!=0{
+// "PANIC_KLOG_TAIL:\n"
+com1_put_np(80)
+com1_put_np(65)
+com1_put_np(78)
+com1_put_np(73)
+com1_put_np(67)
+com1_put_np(95)
+com1_put_np(75)
+com1_put_np(76)
+com1_put_np(79)
+com1_put_np(71)
+com1_put_np(95)
+com1_put_np(84)
+com1_put_np(65)
+com1_put_np(73)
+com1_put_np(76)
+com1_put_np(58)
+com1_put_np(10)
+let sp:Ptr[U64]=Ptr.from_addr(slot_pa)
+let head=sp.offset(persist.SLOT_W_HEAD).read_volatile()
+let count=sp.offset(persist.SLOT_W_COUNT).read_volatile()
+let show_n:U64=if count>8{8}else{count}
+let start_i=count.wrap_sub(show_n)
+var k:U64=0
+while k<show_n{
+let idx=(head.wrap_add(start_i).wrap_add(k))&255
+let line_pa=slot_pa.wrap_add(384).wrap_add(idx.wrap_mul(120))
+let lb:Ptr[U8]=Ptr.from_addr(line_pa)
+let n_lo=u8_to_u64_np(lb.offset(0).read_volatile())
+let n_hi=u8_to_u64_np(lb.offset(1).read_volatile())
+let n_raw=n_lo|(n_hi<<8)
+let n:U64=if n_raw>112{112}else{n_raw}
+var j:U64=0
+while j<n{
+let bp:Ptr[U8]=Ptr.from_addr(line_pa.wrap_add(8).wrap_add(j))
+com1_put_np(bp.read_volatile())
+j=j.wrap_add(1)
+}
+com1_put_np(10)
+k=k.wrap_add(1)
+}
+}
+// "=== END KERNEL PANIC ===\n"
+com1_put_np(61)
+com1_put_np(61)
+com1_put_np(61)
+com1_put_np(32)
+com1_put_np(69)
+com1_put_np(78)
+com1_put_np(68)
+com1_put_np(32)
+com1_put_np(75)
+com1_put_np(69)
+com1_put_np(82)
+com1_put_np(78)
+com1_put_np(69)
+com1_put_np(76)
+com1_put_np(32)
+com1_put_np(80)
+com1_put_np(65)
+com1_put_np(78)
+com1_put_np(73)
+com1_put_np(67)
+com1_put_np(32)
+com1_put_np(61)
+com1_put_np(61)
+com1_put_np(61)
+com1_put_np(10)
+}
+}
+/// Full `!noalloc !nopanic` Ring 0 panic handler:
+/// 1. Records structured PanicRecord (regs + up to 16 bounds-checked RBP frames) into persistent RAM slot.
+/// 2. Emits full panic record + backtrace + last 8 klog lines to COM1 serial.
+/// 3. Draws large, readable GOP panic screen (`font8x16` + 2x scaled banner + regs + backtrace + last klog lines).
+pub fn handle_ring0_panic_nopanic(gs_addr:U64,fb_state_idx:Int,persist_idx:Int,in_prog_idx:Int,lapic_idx:Int,x2_idx:Int,v0:U8,v1:U8,rip:U64,rsp:U64,cr2:U64,cr3:U64,err_code:U64,rflags:U64,start_rbp:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.cli()
+var fb_addr:U64=0
+var persist_pa:U64=0
+var stage:U64=0
+if gs_addr!=0{
+let gs:Ptr[U64]=Ptr.from_addr(gs_addr)
+if gs.offset(in_prog_idx).read_volatile()!=0{
+return
+}
+gs.offset(in_prog_idx).write_volatile(1)
+fb_addr=gs.offset(fb_state_idx).read_volatile()
+persist_pa=gs.offset(persist_idx).read_volatile()
+if fb_addr!=0{
+stage=Ptr.from_addr(fb_addr).offset(fb_console.FB_STAGE).read_volatile()
+}
+}
+let cpu_id=read_cpu_id_nopanic(gs_addr,lapic_idx,x2_idx)
+var slot_pa:U64=0
+var rec_pa:U64=0
+if persist_pa!=0{
+let hp:Ptr[U64]=Ptr.from_addr(persist_pa)
+let act=hp.offset(persist.HDR_W_ACTIVE).read_volatile()
+let s_off:U64=if act==0{64}else{32768}
+slot_pa=persist_pa.wrap_add(s_off)
+rec_pa=slot_pa.wrap_add(128)
+zero_mem_u64_np(rec_pa,32)
+let rp:Ptr[U64]=Ptr.from_addr(rec_pa)
+rp.offset(persist.P_W_VEC0).write_volatile(u8_to_u64_np(v0))
+rp.offset(persist.P_W_VEC1).write_volatile(u8_to_u64_np(v1))
+rp.offset(persist.P_W_RIP).write_volatile(rip)
+rp.offset(persist.P_W_RSP).write_volatile(rsp)
+rp.offset(persist.P_W_CR2).write_volatile(cr2)
+rp.offset(persist.P_W_CR3).write_volatile(cr3)
+rp.offset(persist.P_W_ERR).write_volatile(err_code)
+rp.offset(persist.P_W_CPU_ID).write_volatile(cpu_id)
+rp.offset(persist.P_W_STAGE).write_volatile(stage)
+rp.offset(persist.P_W_RFLAGS).write_volatile(rflags)
+rp.offset(persist.P_W_REASON).write_volatile(0)
+let bt_out:Ptr[U64]=Ptr.from_addr(rec_pa.wrap_add(96))
+let bt_cnt=capture_backtrace_nopanic(cr3,start_rbp,bt_out)
+rp.offset(persist.P_W_BT_COUNT).write_volatile(bt_cnt)
+let sp:Ptr[U64]=Ptr.from_addr(slot_pa)
+sp.offset(persist.SLOT_W_PANIC_VALID).write_volatile(1)
+sp.offset(persist.SLOT_W_CHECKSUM).write_volatile(slot_checksum_live(slot_pa))
+}
+com1_emit_panic_header_np(v0,v1,stage,cpu_id,rip,rsp,cr2,cr3,err_code,rflags)
+com1_emit_bt_and_tail_np(rec_pa,slot_pa)
+if fb_addr!=0{
+let fb_st:Ptr[U64]=Ptr.from_addr(fb_addr)
+if rec_pa!=0{
+fb_console.fb_draw_panic_screen_nopanic(fb_st,rec_pa,slot_pa)
+}else{
+fb_console.fb_draw_fault_nopanic(fb_st,80,78,rip,cr2,err_code)
+}
+}
+}
+}
+/// Doorbell `op 71` (`IPC_DMESG`): format current (`arg0=0`) or previous (`arg0=1`) persistent klog
+/// (including structured panic record if present) and copy slice at byte offset `arg1` into `ipc_pa + 64`.
+pub fn handle_dmesg_op(base_pa:U64,ipc_pa:U64)->U64!unsafe{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(ipc_pa)
+let flags=h.offset(2).read_volatile()
+let byte_off=h.offset(3).read_volatile()
+if flags>1 or byte_off>65536{
+return IPC_ERR_EINVAL
+}
+let prev=flags==1
+var out_str="DMESG_UNAVAILABLE\n"
+if base_pa!=0{
+let hp:Ptr[U64]=Ptr.from_addr(base_pa)
+let act=hp.offset(persist.HDR_W_ACTIVE).read_volatile()
+let pv=hp.offset(persist.HDR_W_PREV_VALID).read_volatile()
+if prev and pv==0{
+out_str="DMESG_PREV_NONE\n"
+}else{
+let target:U64=if prev{if act==0{1}else{0}}else{act}
+let s_off:U64=if target==0{64}else{32768}
+let slot_pa=base_pa.wrap_add(s_off)
+if not slot_valid_live(slot_pa){
+out_str="DMESG_CORRUPT\n"
+}else{
+let sp:Ptr[U64]=Ptr.from_addr(slot_pa)
+let bseq=sp.offset(persist.SLOT_W_BOOT_SEQ).read_volatile()
+let dropped=sp.offset(persist.SLOT_W_DROPPED).read_volatile()
+let head=sp.offset(persist.SLOT_W_HEAD).read_volatile()
+let count=sp.offset(persist.SLOT_W_COUNT).read_volatile()
+let pvalid=sp.offset(persist.SLOT_W_PANIC_VALID).read_volatile()
+var b=bytebuf.new()
+let tag=if prev{"DMESG_PREV"}else{"DMESG_CUR"}
+b.put_text("{tag} boot_seq={bseq} dropped={dropped}\n")
+if pvalid!=0{
+let rp:Ptr[U64]=Ptr.from_addr(slot_pa.wrap_add(128))
+var vb=bytebuf.new()
+vb.push(rp.offset(persist.P_W_VEC0).read_volatile().to[Int]())
+vb.push(rp.offset(persist.P_W_VEC1).read_volatile().to[Int]())
+let vstr=vb.finish().text().unwrap_or("??")
+let stg=rp.offset(persist.P_W_STAGE).read_volatile()
+let cpu=rp.offset(persist.P_W_CPU_ID).read_volatile()
+let rip=rp.offset(persist.P_W_RIP).read_volatile()
+let rsp=rp.offset(persist.P_W_RSP).read_volatile()
+let cr2=rp.offset(persist.P_W_CR2).read_volatile()
+let cr3=rp.offset(persist.P_W_CR3).read_volatile()
+let errc=rp.offset(persist.P_W_ERR).read_volatile()
+b.put_text("PREV_PANIC vec=#{vstr} stage={stg} cpu={cpu} rip={persist.fmt_hex64(rip)} rsp={persist.fmt_hex64(rsp)} cr2={persist.fmt_hex64(cr2)} cr3={persist.fmt_hex64(cr3)} err={persist.fmt_hex64(errc)}\n")
+let bt_n=rp.offset(persist.P_W_BT_COUNT).read_volatile()
+var bi:U64=0
+while bi<bt_n and bi<16{
+let fp:Ptr[U64]=Ptr.from_addr(slot_pa.wrap_add(128).wrap_add(96).wrap_add(bi.wrap_mul(8)))
+b.put_text("BT[{bi}]={persist.fmt_hex64(fp.read_volatile())}\n")
+bi=bi.wrap_add(1)
+}
+}
+var i:U64=0
+while i<count and i<256{
+let idx=(head.wrap_add(i))&255
+let line_pa=slot_pa.wrap_add(384).wrap_add(idx.wrap_mul(120))
+let lb:Ptr[U8]=Ptr.from_addr(line_pa)
+let n_raw=lb.offset(0).read_volatile().to[Int]()|(lb.offset(1).read_volatile().to[Int]()<<8)
+let n=if n_raw>112{112}else{n_raw}
+var j=0
+while j<n{
+b.push(lb.offset(8+j).read_volatile().to[Int]())
+j+=1
+}
+b.push(10)
+i=i.wrap_add(1)
+}
+out_str=b.finish().text().unwrap_or("")
+}
+}
+}
+let total=out_str.byte_len()
+let off_i=byte_off.to[Int]()
+if off_i>=total{
+return 0
+}
+let rem=total-off_i
+let copy_n=if rem>DMESG_CHUNK_MAX{DMESG_CHUNK_MAX}else{rem}
+let dst:Ptr[U8]=Ptr.from_addr(ipc_pa.wrap_add(64))
+var k=0
+while k<copy_n{
+dst.offset(k).write_volatile(out_str.byte_at(off_i+k).to[U8]())
+k+=1
+}
+copy_n.to[U64]()
+}
+}
+// ---- Pre-ExitBootServices ESP Boot Log (`\SQDIR001\BOOTLOG.TXT` via std.uefi SimpleFileSystem) ----
+pub struct EspBootLog{
+pub initialized:Bool
+pub pos:Int
+pub ok_writes:Int
+pub err_writes:Int
+pub total_bytes:Int
+}
+pub fn esp_bootlog_new()->EspBootLog{
+EspBootLog{initialized:false,pos:0,ok_writes:0,err_writes:0,total_bytes:0}
+}
+/// Append one line to the single fixed ESP file `\SQDIR001\BOOTLOG.TXT` (64 KiB wrap-around).
+/// Closes the UEFI file handle after every write so UEFI SimpleFileSystem flushes dirty sectors immediately.
+/// Never aborts boot on failure: increments `err_writes` for post-exit reporting.
+pub fn esp_bootlog_write_line(mut bl:EspBootLog,line:Str)!unsafe{
+if not bootlog.is_allowed_esp_path(bootlog.BOOTLOG_PATH)or uefi.exited(){
+bl.err_writes+=1
+return
+}
+var data:List[U8]=[]
+var i=0
+while i<line.byte_len()and i<bootlog.BOOTLOG_MAX_BYTES{
+data.push(line.byte_at(i).to[U8]())
+i+=1
+}
+if data.is_empty(){
+return
+}
+let root=match uefi.open_volume(){
+ok(r)=>r
+err(_)=>{
+bl.err_writes+=1
+return
+}
+}
+let f=match root.open(bootlog.BOOTLOG_PATH,uefi.OPEN_CREATE){
+ok(fh)=>fh
+err(_)=>{
+let _=root.close()
+bl.err_writes+=1
+return
+}
+}
+if not bl.initialized{
+bl.pos=f.size().unwrap_or(0)
+bl.initialized=true
+}
+let off=bootlog.next_write_offset(bl.pos,data.len())
+let pos_ok=match f.set_position(off.to[U64]()){
+ok(_)=>true
+err(_)=>false
+}
+if not pos_ok{
+let _=f.close()
+let _=root.close()
+bl.err_writes+=1
+return
+}
+let wres=f.write(data)
+// UEFI 2.10 §13.5.3: Close() flushes all dirty cached file data to the ESP device.
+let c1=f.close()
+let c2=root.close()
+match wres{
+ok(n)=>{
+if c1.is_ok()and c2.is_ok(){
+bl.pos=bootlog.advance_pos(off,n)
+bl.ok_writes+=1
+bl.total_bytes+=n
+}else{
+bl.err_writes+=1
+}
+}
+err(_)=>{
+bl.err_writes+=1
+}
+}
+}
+pub fn esp_bootlog_stage(mut bl:EspBootLog,stage_num:Int,tag:Str)!unsafe{
+esp_bootlog_write_line(mut bl,bootlog.format_stage_line(stage_num,tag))
+}
+pub fn esp_bootlog_ebs_next(mut bl:EspBootLog)!unsafe{
+esp_bootlog_write_line(mut bl,bootlog.EBS_NEXT_LINE)
+}

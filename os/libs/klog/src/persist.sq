@@ -1,0 +1,570 @@
+// Persistent kernel log ring buffer and structured panic record (A/B dual-slot binary layout).
+// Pure host-testable model shared with Ring 0 (`os/kernel/src/crash_live.sq`).
+//
+// Physical RAM layout (64 KiB = 16 pages, reserved via UEFI EfiReservedMemoryType):
+//   Offset 0..63       : Global Header (8 x U64)
+//     [0] MAGIC        = 0x5349514B4C4F4731 ("SIQKLOG1")
+//     [1] VERSION      = 1
+//     [2] ACTIVE_SLOT  = 0 or 1
+//     [3] BOOT_SEQ     = monotonic boot counter (1, 2, ...)
+//     [4] PREV_VALID   = 0 or 1 (whether inactive slot holds a verified previous boot)
+//     [5] RESERVED0    = 0
+//     [6] RESERVED1    = 0
+//     [7] HDR_CHECKSUM = FNV-1a 64-bit over words [0..6]
+//   Offset 64..32767   : Slot 0 (32704 bytes)
+//   Offset 32768..65471: Slot 1 (32704 bytes)
+//
+// Each Slot layout (32704 bytes):
+//   +0..+127   : Slot Header (16 x U64)
+//     [0] SLOT_MAGIC   = 0x534951534C4F5431 ("SIQSLOT1")
+//     [1] BOOT_SEQ
+//     [2] LINE_HEAD    (0..LINE_CAP-1)
+//     [3] LINE_COUNT   (0..LINE_CAP)
+//     [4] LINE_DROPPED
+//     [5] NEXT_SEQ     (1-based monotonic line sequence)
+//     [6] PANIC_VALID  (0 or 1)
+//     [7] SLOT_CHECKSUM (FNV-1a 64-bit over slot header [0..6], panic record, and ring lines)
+//     [8..15] reserved (0)
+//   +128..+383 : Structured PanicRecord (32 x U64 = 256 bytes)
+//     [0] VEC0 (ASCII char 0, e.g. 'P', 'U', 'D', 'G')
+//     [1] VEC1 (ASCII char 1, e.g. 'F', 'D', 'P', 'N')
+//     [2] RIP
+//     [3] RSP
+//     [4] CR2
+//     [5] CR3
+//     [6] ERR_CODE
+//     [7] CPU_ID
+//     [8] STAGE
+//     [9] BT_COUNT (0..16)
+//     [10] RFLAGS
+//     [11] REASON_CODE
+//     [12..27] BT[0..15] (up to 16 return addresses from bounds-checked RBP walk)
+//     [28..31] reserved (0)
+//   +384..+31103 : Ring Log Lines (256 slots x 120 bytes = 30720 bytes)
+//     Each line slot (120 bytes):
+//       +0..+1 : length U16 LE (0..112)
+//       +2..+7 : reserved (0)
+//       +8..+119 : ASCII payload bytes (up to 112 bytes)
+use std.bytebuf
+pub const PERSIST_PAGES:Int=16
+pub const PERSIST_TOTAL_BYTES:Int=65536
+pub const PERSIST_PREF_PA:U64=0x02000000
+pub const HDR_MAGIC:U64=0x5349514B4C4F4731
+pub const HDR_VERSION:U64=1
+pub const SLOT_MAGIC:U64=0x534951534C4F5431
+pub const HDR_W_MAGIC:Int=0
+pub const HDR_W_VERSION:Int=1
+pub const HDR_W_ACTIVE:Int=2
+pub const HDR_W_BOOT_SEQ:Int=3
+pub const HDR_W_PREV_VALID:Int=4
+pub const HDR_W_RES0:Int=5
+pub const HDR_W_RES1:Int=6
+pub const HDR_W_CHECKSUM:Int=7
+pub const SLOT0_OFF:Int=64
+pub const SLOT1_OFF:Int=32768
+pub const SLOT_BYTES:Int=32704
+pub const SLOT_W_MAGIC:Int=0
+pub const SLOT_W_BOOT_SEQ:Int=1
+pub const SLOT_W_HEAD:Int=2
+pub const SLOT_W_COUNT:Int=3
+pub const SLOT_W_DROPPED:Int=4
+pub const SLOT_W_NEXT_SEQ:Int=5
+pub const SLOT_W_PANIC_VALID:Int=6
+pub const SLOT_W_CHECKSUM:Int=7
+pub const PANIC_OFF:Int=128
+pub const PANIC_WORDS:Int=32
+pub const P_W_VEC0:Int=0
+pub const P_W_VEC1:Int=1
+pub const P_W_RIP:Int=2
+pub const P_W_RSP:Int=3
+pub const P_W_CR2:Int=4
+pub const P_W_CR3:Int=5
+pub const P_W_ERR:Int=6
+pub const P_W_CPU_ID:Int=7
+pub const P_W_STAGE:Int=8
+pub const P_W_BT_COUNT:Int=9
+pub const P_W_RFLAGS:Int=10
+pub const P_W_REASON:Int=11
+pub const P_W_BT_BASE:Int=12
+pub const MAX_BT_FRAMES:Int=16
+pub const RING_OFF:Int=384
+pub const LINE_CAP:Int=256
+pub const LINE_STRIDE:Int=120
+pub const LINE_HDR_BYTES:Int=8
+pub const LINE_MAX_TEXT:Int=112
+pub const SLOT_USED_BYTES:Int=31104
+pub const FNV64_OFFSET:U64=0xCBF29CE484222325
+pub const FNV64_PRIME:U64=0x00000100000001B3
+pub const MAX_FRAME_STEP:U64=65536
+/// Single-byte FNV-1a 64-bit step (`!noalloc !nopanic`).
+pub fn fnv64_byte(h:U64,b:U64)->U64!noalloc!nopanic{
+(h^(b&0xFF)).wrap_mul(FNV64_PRIME)
+}
+/// Mix a 64-bit little-endian word into FNV-1a 64-bit hash (`!noalloc !nopanic`).
+pub fn fnv64_u64(h:U64,v:U64)->U64!noalloc!nopanic{
+var acc=fnv64_byte(h,v)
+acc=fnv64_byte(acc,v>>8)
+acc=fnv64_byte(acc,v>>16)
+acc=fnv64_byte(acc,v>>24)
+acc=fnv64_byte(acc,v>>32)
+acc=fnv64_byte(acc,v>>40)
+acc=fnv64_byte(acc,v>>48)
+fnv64_byte(acc,v>>56)
+}
+/// Compute header checksum over the 7 metadata words (`!noalloc !nopanic`).
+pub fn header_checksum(magic:U64,version:U64,active:U64,boot_seq:U64,prev_valid:U64,res0:U64,res1:U64)->U64!noalloc!nopanic{
+var h=FNV64_OFFSET
+h=fnv64_u64(h,magic)
+h=fnv64_u64(h,version)
+h=fnv64_u64(h,active)
+h=fnv64_u64(h,boot_seq)
+h=fnv64_u64(h,prev_valid)
+h=fnv64_u64(h,res0)
+fnv64_u64(h,res1)
+}
+/// Return byte offset of slot `slot_idx` (`0` or `1`) inside the 64 KiB persistent region (`!noalloc !nopanic`).
+pub fn slot_offset(slot_idx:U64)->Int!noalloc!nopanic{
+if slot_idx==0{SLOT0_OFF}else{SLOT1_OFF}
+}
+/// Validate one frame-pointer walk step (`!noalloc !nopanic`).
+/// Ensures alignment, strict upward stack growth (prevents loops/cycles), and bounded frame size.
+pub fn validate_frame_step(cur_rbp:U64,next_rbp:U64)->Bool!noalloc!nopanic{
+if cur_rbp==0 or next_rbp==0{
+return false
+}
+if(next_rbp&7)!=0{
+return false
+}
+if next_rbp<=cur_rbp{
+return false
+}
+next_rbp.wrap_sub(cur_rbp)<=MAX_FRAME_STEP
+}
+/// Check if an x86-64 virtual address is canonical (`!noalloc !nopanic`).
+pub fn is_canonical_va(va:U64)->Bool!noalloc!nopanic{
+if va==0{
+return false
+}
+va<=0x00007FFFFFFFFFFF or va>=0xFFFF800000000000
+}
+/// Format one 64-bit value as `0x` + 16 uppercase hex digits (host helper).
+pub fn fmt_hex64(v:U64)->Str{
+var b=bytebuf.new()
+b.push(48)
+b.push(120)
+var cur=v
+var i=0
+while i<16{
+let nib=((cur>>60)&15).to[Int]()
+let ch=if nib<10{48+nib}else{55+nib}
+b.push(ch)
+cur=cur<<4
+i+=1
+}
+b.finish().text().unwrap_or("0x0")
+}
+// ---- Host-side Buf[U8] Persistent Klog Model (mirrors exact byte layout of Ring 0 RAM) ----
+@derive(Eq,Show)
+pub struct PanicRecord{
+pub vec0:Int
+pub vec1:Int
+pub rip:U64
+pub rsp:U64
+pub cr2:U64
+pub cr3:U64
+pub err_code:U64
+pub cpu_id:U64
+pub stage:U64
+pub rflags:U64
+pub reason_code:U64
+pub backtrace:List[U64]
+}
+pub struct PersistStore{
+pub mem:Buf[U8]
+}
+pub fn new_raw_store(fill:U8)->PersistStore{
+var b=bytebuf.new()
+var i=0
+while i<PERSIST_TOTAL_BYTES{
+b.push(fill.to[Int]())
+i+=1
+}
+PersistStore{mem:b.finish().to_buf()}
+}
+fn read_u64(buf:Buf[U8],off:Int)->U64{
+let lo=buf.u32_le(off).unwrap_or(0).to[U64]()&0xFFFFFFFF
+let hi=buf.u32_le(off+4).unwrap_or(0).to[U64]()&0xFFFFFFFF
+lo|(hi<<32)
+}
+fn write_u64(mut buf:Buf[U8],off:Int,v:U64){
+let lo=(v&0xFFFFFFFF).to[Int]()
+let hi=((v>>32)&0xFFFFFFFF).to[Int]()
+let _=buf.put_u32_le(off,lo)
+let _=buf.put_u32_le(off+4,hi)
+}
+fn zero_range(mut buf:Buf[U8],off:Int,len:Int){
+var i=0
+while i<len{
+let _=buf.set(off+i,0)
+i+=1
+}
+}
+fn compute_slot_checksum(buf:Buf[U8],s_off:Int)->U64{
+var h=FNV64_OFFSET
+var w=0
+while w<16{
+if w!=SLOT_W_CHECKSUM{
+h=fnv64_u64(h,read_u64(buf,s_off+w*8))
+}
+w+=1
+}
+var p=0
+while p<PANIC_WORDS{
+h=fnv64_u64(h,read_u64(buf,s_off+PANIC_OFF+p*8))
+p+=1
+}
+var i=0
+let ring_words=(LINE_CAP*LINE_STRIDE)/8
+while i<ring_words{
+h=fnv64_u64(h,read_u64(buf,s_off+RING_OFF+i*8))
+i+=1
+}
+h
+}
+fn is_slot_valid(buf:Buf[U8],s_off:Int)->Bool{
+let magic=read_u64(buf,s_off+SLOT_W_MAGIC*8)
+if magic!=SLOT_MAGIC{
+return false
+}
+let head=read_u64(buf,s_off+SLOT_W_HEAD*8)
+let count=read_u64(buf,s_off+SLOT_W_COUNT*8)
+let pvalid=read_u64(buf,s_off+SLOT_W_PANIC_VALID*8)
+if head>=LINE_CAP.to[U64]()or count>LINE_CAP.to[U64]()or pvalid>1{
+return false
+}
+let bt_cnt=read_u64(buf,s_off+PANIC_OFF+P_W_BT_COUNT*8)
+if bt_cnt>MAX_BT_FRAMES.to[U64](){
+return false
+}
+let stored=read_u64(buf,s_off+SLOT_W_CHECKSUM*8)
+stored==compute_slot_checksum(buf,s_off)
+}
+fn init_empty_slot(mut buf:Buf[U8],s_off:Int,boot_seq:U64){
+zero_range(mut buf,s_off,SLOT_USED_BYTES)
+write_u64(mut buf,s_off+SLOT_W_MAGIC*8,SLOT_MAGIC)
+write_u64(mut buf,s_off+SLOT_W_BOOT_SEQ*8,boot_seq)
+write_u64(mut buf,s_off+SLOT_W_HEAD*8,0)
+write_u64(mut buf,s_off+SLOT_W_COUNT*8,0)
+write_u64(mut buf,s_off+SLOT_W_DROPPED*8,0)
+write_u64(mut buf,s_off+SLOT_W_NEXT_SEQ*8,1)
+write_u64(mut buf,s_off+SLOT_W_PANIC_VALID*8,0)
+let csum=compute_slot_checksum(buf,s_off)
+write_u64(mut buf,s_off+SLOT_W_CHECKSUM*8,csum)
+}
+fn write_header(mut buf:Buf[U8],active:U64,boot_seq:U64,prev_valid:U64){
+write_u64(mut buf,HDR_W_MAGIC*8,HDR_MAGIC)
+write_u64(mut buf,HDR_W_VERSION*8,HDR_VERSION)
+write_u64(mut buf,HDR_W_ACTIVE*8,active)
+write_u64(mut buf,HDR_W_BOOT_SEQ*8,boot_seq)
+write_u64(mut buf,HDR_W_PREV_VALID*8,prev_valid)
+write_u64(mut buf,HDR_W_RES0*8,0)
+write_u64(mut buf,HDR_W_RES1*8,0)
+let csum=header_checksum(HDR_MAGIC,HDR_VERSION,active,boot_seq,prev_valid,0,0)
+write_u64(mut buf,HDR_W_CHECKSUM*8,csum)
+}
+/// Boot-time initialization: validates magic + checksum; rotates A/B on warm reboot or zeroes on cold/corrupt boot.
+/// Returns `(boot_seq, prev_valid)`.
+pub fn boot_init(mut s:PersistStore)->(U64,Bool){
+let m=read_u64(s.mem,HDR_W_MAGIC*8)
+let v=read_u64(s.mem,HDR_W_VERSION*8)
+let act=read_u64(s.mem,HDR_W_ACTIVE*8)
+let bseq=read_u64(s.mem,HDR_W_BOOT_SEQ*8)
+let pv=read_u64(s.mem,HDR_W_PREV_VALID*8)
+let r0=read_u64(s.mem,HDR_W_RES0*8)
+let r1=read_u64(s.mem,HDR_W_RES1*8)
+let hcs=read_u64(s.mem,HDR_W_CHECKSUM*8)
+let hdr_ok=m==HDR_MAGIC and v==HDR_VERSION and(act==0 or act==1)and bseq>0 and pv<=1 and hcs==header_checksum(m,v,act,bseq,pv,r0,r1)
+if hdr_ok and is_slot_valid(s.mem,slot_offset(act)){
+let next_act:U64=if act==0{1}else{0}
+let next_seq=bseq.wrap_add(1)
+init_empty_slot(mut s.mem,slot_offset(next_act),next_seq)
+write_header(mut s.mem,next_act,next_seq,1)
+return(next_seq,true)
+}
+// Cold boot or corrupted memory: wipe both slots and start fresh at boot_seq = 1
+init_empty_slot(mut s.mem,SLOT0_OFF,1)
+init_empty_slot(mut s.mem,SLOT1_OFF,0)
+write_header(mut s.mem,0,1,0)
+(1,false)
+}
+/// Append one ASCII log line to the active slot and update slot checksum.
+pub fn append_line(mut s:PersistStore,line:Str){
+let act=read_u64(s.mem,HDR_W_ACTIVE*8)
+let s_off=slot_offset(act)
+var head=read_u64(s.mem,s_off+SLOT_W_HEAD*8).to[Int]()
+var count=read_u64(s.mem,s_off+SLOT_W_COUNT*8).to[Int]()
+var dropped=read_u64(s.mem,s_off+SLOT_W_DROPPED*8)
+let next_seq=read_u64(s.mem,s_off+SLOT_W_NEXT_SEQ*8)
+var idx=0
+if count<LINE_CAP{
+idx=(head+count)%LINE_CAP
+count+=1
+}else{
+idx=head
+head=(head+1)%LINE_CAP
+dropped=dropped.wrap_add(1)
+}
+let l_off=s_off+RING_OFF+idx*LINE_STRIDE
+zero_range(mut s.mem,l_off,LINE_STRIDE)
+let n=if line.byte_len()>LINE_MAX_TEXT{LINE_MAX_TEXT}else{line.byte_len()}
+let _=s.mem.set(l_off,(n&0xFF).to[U8]())
+let _=s.mem.set(l_off+1,((n>>8)&0xFF).to[U8]())
+var i=0
+while i<n{
+let c=line.byte_at(i)
+let safe_c=if c>=32 and c<=126{c}else{63}
+let _=s.mem.set(l_off+LINE_HDR_BYTES+i,safe_c.to[U8]())
+i+=1
+}
+write_u64(mut s.mem,s_off+SLOT_W_HEAD*8,head.to[U64]())
+write_u64(mut s.mem,s_off+SLOT_W_COUNT*8,count.to[U64]())
+write_u64(mut s.mem,s_off+SLOT_W_DROPPED*8,dropped)
+write_u64(mut s.mem,s_off+SLOT_W_NEXT_SEQ*8,next_seq.wrap_add(1))
+let csum=compute_slot_checksum(s.mem,s_off)
+write_u64(mut s.mem,s_off+SLOT_W_CHECKSUM*8,csum)
+}
+/// Store a structured panic record into the active slot and update slot checksum.
+pub fn record_panic(mut s:PersistStore,rec:PanicRecord){
+let act=read_u64(s.mem,HDR_W_ACTIVE*8)
+let s_off=slot_offset(act)
+let p_off=s_off+PANIC_OFF
+zero_range(mut s.mem,p_off,PANIC_WORDS*8)
+write_u64(mut s.mem,p_off+P_W_VEC0*8,rec.vec0.to[U64]())
+write_u64(mut s.mem,p_off+P_W_VEC1*8,rec.vec1.to[U64]())
+write_u64(mut s.mem,p_off+P_W_RIP*8,rec.rip)
+write_u64(mut s.mem,p_off+P_W_RSP*8,rec.rsp)
+write_u64(mut s.mem,p_off+P_W_CR2*8,rec.cr2)
+write_u64(mut s.mem,p_off+P_W_CR3*8,rec.cr3)
+write_u64(mut s.mem,p_off+P_W_ERR*8,rec.err_code)
+write_u64(mut s.mem,p_off+P_W_CPU_ID*8,rec.cpu_id)
+write_u64(mut s.mem,p_off+P_W_STAGE*8,rec.stage)
+let bt_n=if rec.backtrace.len()>MAX_BT_FRAMES{MAX_BT_FRAMES}else{rec.backtrace.len()}
+write_u64(mut s.mem,p_off+P_W_BT_COUNT*8,bt_n.to[U64]())
+write_u64(mut s.mem,p_off+P_W_RFLAGS*8,rec.rflags)
+write_u64(mut s.mem,p_off+P_W_REASON*8,rec.reason_code)
+var i=0
+while i<bt_n{
+write_u64(mut s.mem,p_off+(P_W_BT_BASE+i)*8,rec.backtrace[i])
+i+=1
+}
+write_u64(mut s.mem,s_off+SLOT_W_PANIC_VALID*8,1)
+let csum=compute_slot_checksum(s.mem,s_off)
+write_u64(mut s.mem,s_off+SLOT_W_CHECKSUM*8,csum)
+}
+/// Read chronological lines from either the current slot (`prev = false`) or previous boot slot (`prev = true`).
+pub fn read_lines(s:PersistStore,prev:Bool)->Res[List[Str],Str]{
+let act=read_u64(s.mem,HDR_W_ACTIVE*8)
+let pv=read_u64(s.mem,HDR_W_PREV_VALID*8)
+if prev and pv==0{
+return err("no previous boot log")
+}
+let target=if prev{if act==0{1}else{0}}else{act}
+let s_off=slot_offset(target)
+if not is_slot_valid(s.mem,s_off){
+return err("slot checksum invalid")
+}
+let head=read_u64(s.mem,s_off+SLOT_W_HEAD*8).to[Int]()
+let count=read_u64(s.mem,s_off+SLOT_W_COUNT*8).to[Int]()
+var out:List[Str]=[]
+var i=0
+while i<count{
+let idx=(head+i)%LINE_CAP
+let l_off=s_off+RING_OFF+idx*LINE_STRIDE
+let lo=s.mem.get(l_off).unwrap_or(0).to[Int]()
+let hi=s.mem.get(l_off+1).unwrap_or(0).to[Int]()
+let n_raw=lo|(hi<<8)
+let n=if n_raw>LINE_MAX_TEXT{LINE_MAX_TEXT}else{n_raw}
+var b=bytebuf.new()
+var j=0
+while j<n{
+b.push(s.mem.get(l_off+LINE_HDR_BYTES+j).unwrap_or(63).to[Int]())
+j+=1
+}
+out.push(b.finish().text().unwrap_or(""))
+i+=1
+}
+ok(out)
+}
+/// Read the structured panic record from current (`prev = false`) or previous (`prev = true`) boot slot.
+pub fn read_panic(s:PersistStore,prev:Bool)->Res[Opt[PanicRecord],Str]{
+let act=read_u64(s.mem,HDR_W_ACTIVE*8)
+let pv=read_u64(s.mem,HDR_W_PREV_VALID*8)
+if prev and pv==0{
+return err("no previous boot log")
+}
+let target=if prev{if act==0{1}else{0}}else{act}
+let s_off=slot_offset(target)
+if not is_slot_valid(s.mem,s_off){
+return err("slot checksum invalid")
+}
+if read_u64(s.mem,s_off+SLOT_W_PANIC_VALID*8)==0{
+return ok(none)
+}
+let p_off=s_off+PANIC_OFF
+let bt_n=read_u64(s.mem,p_off+P_W_BT_COUNT*8).to[Int]()
+var bt:List[U64]=[]
+var i=0
+while i<bt_n and i<MAX_BT_FRAMES{
+bt.push(read_u64(s.mem,p_off+(P_W_BT_BASE+i)*8))
+i+=1
+}
+ok(some(PanicRecord{
+vec0:read_u64(s.mem,p_off+P_W_VEC0*8).to[Int](),
+vec1:read_u64(s.mem,p_off+P_W_VEC1*8).to[Int](),
+rip:read_u64(s.mem,p_off+P_W_RIP*8),
+rsp:read_u64(s.mem,p_off+P_W_RSP*8),
+cr2:read_u64(s.mem,p_off+P_W_CR2*8),
+cr3:read_u64(s.mem,p_off+P_W_CR3*8),
+err_code:read_u64(s.mem,p_off+P_W_ERR*8),
+cpu_id:read_u64(s.mem,p_off+P_W_CPU_ID*8),
+stage:read_u64(s.mem,p_off+P_W_STAGE*8),
+rflags:read_u64(s.mem,p_off+P_W_RFLAGS*8),
+reason_code:read_u64(s.mem,p_off+P_W_REASON*8),
+backtrace:bt
+}))
+}
+/// Format human-readable `dmesg` or `dmesg --prev` text output.
+pub fn format_dmesg(s:PersistStore,prev:Bool)->Str{
+let act=read_u64(s.mem,HDR_W_ACTIVE*8)
+let pv=read_u64(s.mem,HDR_W_PREV_VALID*8)
+if prev and pv==0{
+return"DMESG_PREV_NONE\n"
+}
+let target=if prev{if act==0{1}else{0}}else{act}
+let s_off=slot_offset(target)
+if not is_slot_valid(s.mem,s_off){
+return"DMESG_CORRUPT\n"
+}
+let bseq=read_u64(s.mem,s_off+SLOT_W_BOOT_SEQ*8)
+let dropped=read_u64(s.mem,s_off+SLOT_W_DROPPED*8)
+var b=bytebuf.new()
+let tag=if prev{"DMESG_PREV"}else{"DMESG_CUR"}
+b.put_text("{tag} boot_seq={bseq} dropped={dropped}\n")
+match read_panic(s,prev){
+ok(some(p))=>{
+var vb=bytebuf.new()
+vb.push(p.vec0)
+vb.push(p.vec1)
+let vstr=vb.finish().text().unwrap_or("??")
+b.put_text("PREV_PANIC vec=#{vstr} stage={p.stage} cpu={p.cpu_id} rip={fmt_hex64(p.rip)} rsp={fmt_hex64(p.rsp)} cr2={fmt_hex64(p.cr2)} cr3={fmt_hex64(p.cr3)} err={fmt_hex64(p.err_code)}\n")
+var bi=0
+while bi<p.backtrace.len(){
+b.put_text("BT[{bi}]={fmt_hex64(p.backtrace[bi])}\n")
+bi+=1
+}
+}
+_=>{}
+}
+match read_lines(s,prev){
+ok(lines)=>{
+for ln in lines{
+b.put_text(ln)
+b.push(10)
+}
+}
+err(_)=>{}
+}
+b.finish().text().unwrap_or("")
+}
+test"cold boot on garbage RAM resets cleanly and reports no previous log"{
+var st=new_raw_store(0xA5)
+let init1=boot_init(mut st)
+assert init1.0==1 and not init1.1
+assert read_lines(st,false).unwrap().is_empty()
+assert read_lines(st,true).is_err()
+assert format_dmesg(st,true)=="DMESG_PREV_NONE\n"
+}
+test"warm reboot preserves previous boot log and structured panic record for dmesg --prev"{
+var st=new_raw_store(0xFF)
+let _=boot_init(mut st)
+append_line(mut st,"[1 INFO] SiqodOS boot 1")
+append_line(mut st,"[2 INFO] PCI scan ok")
+let prec=PanicRecord{
+vec0:80,vec1:70,
+rip:0xFFFF880000101234,rsp:0xFFFF880000110F00,
+cr2:0x0000000000000000,cr3:0x0000000001234000,
+err_code:2,cpu_id:0,stage:10,rflags:0x202,reason_code:14,
+backtrace:[0xFFFF880000101200,0xFFFF880000101100,0xFFFF880000101000]
+}
+record_panic(mut st,prec)
+// Simulate warm reboot: RAM contents survive intact
+let init2=boot_init(mut st)
+assert init2.0==2 and init2.1
+append_line(mut st,"[1 INFO] SiqodOS boot 2")
+// Current boot sees only boot 2
+let cur_lines=read_lines(st,false).unwrap()
+assert cur_lines.len()==1 and cur_lines[0]=="[1 INFO] SiqodOS boot 2"
+assert read_panic(st,false).unwrap().is_none()
+// Previous boot (`dmesg --prev`) sees boot 1 lines + structured panic record
+let prev_lines=read_lines(st,true).unwrap()
+assert prev_lines.len()==2 and prev_lines[0]=="[1 INFO] SiqodOS boot 1"
+let prev_p=read_panic(st,true).unwrap().unwrap()
+assert prev_p==prec
+let txt=format_dmesg(st,true)
+assert txt.contains("DMESG_PREV boot_seq=1")
+assert txt.contains("PREV_PANIC vec=#PF stage=10 cpu=0 rip=0xFFFF880000101234")
+assert txt.contains("BT[0]=0xFFFF880000101200")
+assert txt.contains("[2 INFO] PCI scan ok")
+}
+test"single-byte corruption in header or active slot is rejected and triggers clean reset"{
+var st=new_raw_store(0)
+let _=boot_init(mut st)
+append_line(mut st,"boot 1 ok")
+// Corrupt one byte in the active slot's line payload
+let corrupt_off=SLOT0_OFF+RING_OFF+LINE_HDR_BYTES
+let orig=st.mem.get(corrupt_off).unwrap()
+let _=st.mem.set(corrupt_off,orig^1)
+assert read_lines(st,false).is_err()
+// Warm reboot sees corrupted active slot -> resets cleanly instead of trusting garbage
+let init2=boot_init(mut st)
+assert init2.0==1 and not init2.1
+assert format_dmesg(st,true)=="DMESG_PREV_NONE\n"
+}
+test"ring wrap-around keeps exact last 256 lines and increments dropped count"{
+var st=new_raw_store(0)
+let _=boot_init(mut st)
+var i=0
+while i<300{
+append_line(mut st,"line-{i}")
+i+=1
+}
+let lines=read_lines(st,false).unwrap()
+assert lines.len()==256
+assert lines[0]=="line-44"
+assert lines[255]=="line-299"
+let txt=format_dmesg(st,false)
+assert txt.contains("dropped=44")
+}
+test"frame pointer walk validator rejects null, misaligned, cyclic, and oversized steps"{
+assert validate_frame_step(0xFFFF880000101000,0xFFFF880000101040)
+assert not validate_frame_step(0,0xFFFF880000101040)
+assert not validate_frame_step(0xFFFF880000101000,0)
+assert not validate_frame_step(0xFFFF880000101000,0xFFFF880000101003)
+assert not validate_frame_step(0xFFFF880000101040,0xFFFF880000101040)
+assert not validate_frame_step(0xFFFF880000101040,0xFFFF880000101000)
+assert not validate_frame_step(0xFFFF880000101000,0xFFFF880000120000)
+assert is_canonical_va(0xFFFF880000101000)
+assert is_canonical_va(0x0000000001000000)
+assert not is_canonical_va(0)
+assert not is_canonical_va(0x0001000000000000)
+}
+prop"persist store checksum always detects any single-bit flip in header"(bit_raw:U8){
+var st=new_raw_store(0)
+let _=boot_init(mut st)
+let byte_idx=(bit_raw.to[Int]()%64)
+let mask=1<<(bit_raw.to[Int]()%8)
+let cur=st.mem.get(byte_idx).unwrap()
+let _=st.mem.set(byte_idx,cur^(mask.to[U8]()))
+let init2=boot_init(mut st)
+assert init2.0==1 and not init2.1
+}

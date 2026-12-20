@@ -145,3 +145,29 @@ The DMA block of the AHCI probe comes from the kernel allocator and is above 4 G
 
 ### AMD IOMMU (IVRS)
 `IVRS` is parsed like `DMAR` (`boot_parse/src/acpi.sq`, `parse_ivrs`: IVinfo, IVHD blocks 0x10/0x11/0x40, IVMD counted) and reported once: `IVRS_PRESENT units=n parse=ok|bad read=n enabled=n dma_protection=unknown policy=unchanged`; `enabled` counts units whose `IOMMU_CTRL.IommuEn` (register offset 0x18, bit 0) is set in firmware (only a unit below 4 GiB with a 16 KiB-aligned base is read). Nothing is refused and the xHCI/NVMe policy is not changed: an enabled IOMMU means "DMA protection unknown". The AMD-Vi hardware behaviour (device table, page faults on our DMA) is not modelled; the Intel side is the VT-d gate of the xHCI path.
+
+## Black screen on the first boot: what to do (crash diagnostics)
+
+On a real PC without a serial cable or a USB-UART adapter the only thing to look at is the UEFI GOP screen. Use the list below to tell where the boot stopped.
+
+### 1. What is normal
+- **`[0 UEFI] SiqodOS Phase 13 pre-exit...`** (the UEFI text console): shown while the kernel, before `ExitBootServices`, loads the ESP programs and reserves the 64 KiB of memory for the persistent kernel log (`EfiReservedMemoryType`, else `EfiRuntimeServicesData`). It is replaced by the GOP screen after one to three seconds.
+- **A dark blue background and `STAGE 01/10` to `STAGE 10/10` at the top right**: the kernel is past `ExitBootServices` and draws into the linear GOP framebuffer.
+- **`PERSIST_KLOG_OK pa=0x... boot_seq=1 prev_valid=false`**: at the first cold boot there is no valid signature of an earlier log, so the log was started clean (`prev_valid=false` is the expected value after a cold boot).
+- **`[WARN] NET_NONE`** or **`[WARN] KBD_NONE`**: `NET_NONE` is normal on a PC without a supported network card; the shell (`SHELL_READY`) starts offline.
+
+### 2. A red `KERNEL PANIC #XX` screen (no serial cable)
+After `ExitBootServices` any Ring 0 CPU exception (`#PF`, `#GP`, `#UD`, `#DF`) makes the kernel, without allocating memory (`!noalloc !nopanic`), paint the whole screen dark red with a white `KERNEL PANIC #XX` heading in double size (16x32) at the top:
+1. **Photograph the whole screen** (heading, registers, `BACKTRACE` and the `KLOG` lines at the bottom must be readable).
+2. Write down:
+   - **The vector (`#PF`, `#GP`, `#UD`, `#DF`) and `STG=0x...`**: the boot stage that failed.
+   - **`RIP`, `RSP`, `CR2`, `CR3`, `ERR`, `CPU`**: the address of the failing instruction, the stack, the page-fault address and the CPU.
+   - **`BT[00]` to `BT[15]`**: the call chain collected by walking the frame pointers (`RBP`).
+   - **`KLOG:`**: the last kernel log lines before the panic.
+3. If the machine is reset without losing power (warm reboot) and starts SiqodOS again, `dmesg --prev` in the shell prints the log of the previous boot and the structured panic record (`PREV_PANIC ...` and `BT[...]`). After a power loss, or when the firmware clears the memory, it prints `DMESG_PREV_NONE`; a log whose signature or FNV-1a 64 checksum does not match is never trusted and is started again. Whether the firmware of a given machine keeps the reserved memory over a reset is not verified on real hardware (QEMU with OVMF did not keep it).
+
+### 3. The screen stays black (neither `[0 UEFI]` nor a panic screen)
+1. **Secure Boot and CSM**: Secure Boot must be off and CSM/Legacy must be off.
+2. **Try another display output**: some desktop GPUs give the UEFI GOP only to the first DisplayPort or HDMI output; on a laptop unplug the external monitor and use the internal panel.
+3. **A GOP without a linear framebuffer**: if `[0 UEFI]` shows and the screen then goes dark without a panic screen, the firmware may offer only a blit-only GOP mode. If the board has a COM1 header, attach a USB-UART at 115200 8N1 and read the serial output (`=== KERNEL PANIC ===` or the last `STAGE` line).
+4. **A fast reset (triple fault)**: if the screen goes dark within one or two seconds and the PC restarts by itself, the fault is during `ExitBootServices` or before the early IDT exists. Put the USB stick into another computer and read `\SQDIR001\BOOTLOG.TXT` on the ESP: its `STAGE 00/10 ...` lines and the `EBS_NEXT` mark show how far the kernel got before `ExitBootServices` (the file is limited to 64 KiB and wraps to the start). The file is written on the volume the kernel was loaded from and on no other disk. If `PREV_LOG_FOUND seq=...` shows in the serial output or in `dmesg` after a warm reboot, the persistent kernel log was kept in memory.

@@ -50,6 +50,9 @@ use pkg.power_live
 use pkg.fs_snap_live
 use pkg.drv_live
 use pkg.fs_live
+use pkg.crash_live
+use pkg.panic_hook
+use klog.persist
 use hw_model.pic_apic
 use hw_model.dev_policy
 // Distinct isa-debug-exit codes (`qemu-exit: 2*v + 1`):
@@ -226,6 +229,9 @@ const GS_NET_TX_RX_ERRS:Int=424
 // I4: network configuration table and the persistent 64 KiB network DMA block (GS 455..456; 455..459 are reserved for I4)
 const GS_NETCFG_PA:Int=455
 const GS_NET_TCP_PA:Int=456
+// H7 (GS 430..431; the range 440..444 of the clone collided with H6 `GS_DRV_*`): persistent klog physical address & panic re-entrancy guard
+const GS_PERSIST_KLOG_PA:Int=430
+const GS_PANIC_IN_PROGRESS:Int=431
 const PSTACK_BASE:Int=256
 const PSTACK_STRIDE:Int=14
 const SLICE_BYTES:U64=2097152
@@ -296,22 +302,26 @@ com1_put(s.byte_at(i).to[U8]())
 i+=1
 }
 com1_put(10)
+unsafe{
+let gs_k=x86.rdmsr(0xC0000102)
+let gs_addr=if gs_k!=0{gs_k}else{x86.rdmsr(0xC0000101)}
+if gs_addr!=0{
+let p_pa=Ptr.from_addr(gs_addr).offset(GS_PERSIST_KLOG_PA).read_volatile()
+if p_pa!=0{
+crash_live.persist_append_line(p_pa,s)
+}
+}
+}
 }
 fn log_both(fb_state:Ptr[U64],s:Str)!ring0!unsafe{
 com1_println(s)
 fb_console.fb_println(fb_state,s)
 }
-fn report_ring0_fault_nopanic(v0:Int,v1:Int,rip:U64,cr2:U64,err_code:U64)!ring0!unsafe!noalloc!nopanic{
+fn report_ring0_fault_nopanic(v0:U8,v1:U8,rip:U64,rsp:U64,cr2:U64,cr3:U64,err_code:U64,rflags:U64,start_rbp:U64)!ring0!unsafe!noalloc!nopanic{
 unsafe{
-let gs_addr=x86.rdmsr(0xC0000102)
-if gs_addr!=0{
-let gs:Ptr[U64]=Ptr.from_addr(gs_addr)
-let fb_addr=gs.offset(GS_FB_STATE).read_volatile()
-if fb_addr!=0{
-let fb_st:Ptr[U64]=Ptr.from_addr(fb_addr)
-fb_console.fb_draw_fault_nopanic(fb_st,v0,v1,rip,cr2,err_code)
-}
-}
+let gs_k=x86.rdmsr(0xC0000102)
+let gs_addr=if gs_k!=0{gs_k}else{x86.rdmsr(0xC0000101)}
+crash_live.handle_ring0_panic_nopanic(gs_addr,GS_FB_STATE,GS_PERSIST_KLOG_PA,GS_PANIC_IN_PROGRESS,GS_LAPIC_BASE,GS_X2APIC,v0,v1,rip,rsp,cr2,cr3,err_code,rflags,start_rbp)
 }
 }
 fn com1_tag_proc_fault_isolated()!ring0!unsafe!noalloc!nopanic{
@@ -856,7 +866,8 @@ unsafe{
 let f:Ptr[x86.InterruptFrame]=Ptr.from_addr(cur_rsp.wrap_add(128))
 let from_ring3=(x86.frame_cs(f)&3)==3
 if not from_ring3{
-report_ring0_fault_nopanic(80,70,x86.frame_rip(f),x86.read_cr2(),code)
+let saved_rbp=Ptr.from_addr(cur_rsp).offset(8).read_volatile()
+report_ring0_fault_nopanic(80,70,x86.frame_rip(f),x86.frame_rsp(f),x86.read_cr2(),x86.read_cr3(),code,x86.frame_rflags(f),saved_rbp)
 qemu_exit(EXIT_FAIL_RING0_FAULT)
 }
 let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000102))
@@ -1074,24 +1085,54 @@ tinit.write_volatile(150000)
 cur_rsp
 }
 }
-@interrupt(6)
-fn on_ud(f:Ptr[x86.InterruptFrame])!ring0!unsafe!noalloc!nopanic{
+@naked
+fn ud_isr()!ring0!unsafe!noalloc!nopanic{
 unsafe{
-report_ring0_fault_nopanic(85,68,x86.frame_rip(f),0,0)
+asm("push rax; push rbx; push rcx; push rdx; push rsi; push rdi; push rbp; push r8; push r9; push r10; push r11; push r12; push r13; push r14; push r15")
+asm("mov rdi, rsp; sub rsp, 8")
+asm("call on_ud_full")
+asm("ud2")
+}
+}
+fn on_ud_full(cur_rsp:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let f:Ptr[x86.InterruptFrame]=Ptr.from_addr(cur_rsp.wrap_add(120))
+let saved_rbp=Ptr.from_addr(cur_rsp).offset(8).read_volatile()
+report_ring0_fault_nopanic(85,68,x86.frame_rip(f),x86.frame_rsp(f),0,x86.read_cr3(),0,x86.frame_rflags(f),saved_rbp)
 qemu_exit(EXIT_FAIL_UD)
 }
 }
-@interrupt(8)
-fn on_df(f:Ptr[x86.InterruptFrame],code:U64)!ring0!unsafe!noalloc!nopanic{
+@naked
+fn df_isr()!ring0!unsafe!noalloc!nopanic{
 unsafe{
-report_ring0_fault_nopanic(68,70,x86.frame_rip(f),x86.read_cr2(),code)
+asm("push rax; push rbx; push rcx; push rdx; push rsi; push rdi; push rbp; push r8; push r9; push r10; push r11; push r12; push r13; push r14; push r15")
+asm("mov rdi, rsp; mov rsi, [rsp + 120]; sub rsp, 8")
+asm("call on_df_full")
+asm("ud2")
+}
+}
+fn on_df_full(cur_rsp:U64,code:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let f:Ptr[x86.InterruptFrame]=Ptr.from_addr(cur_rsp.wrap_add(128))
+let saved_rbp=Ptr.from_addr(cur_rsp).offset(8).read_volatile()
+report_ring0_fault_nopanic(68,70,x86.frame_rip(f),x86.frame_rsp(f),x86.read_cr2(),x86.read_cr3(),code,x86.frame_rflags(f),saved_rbp)
 qemu_exit(EXIT_FAIL_DF)
 }
 }
-@interrupt(13)
-fn on_gp(f:Ptr[x86.InterruptFrame],code:U64)!ring0!unsafe!noalloc!nopanic{
+@naked
+fn gp_isr()!ring0!unsafe!noalloc!nopanic{
 unsafe{
-report_ring0_fault_nopanic(71,80,x86.frame_rip(f),x86.read_cr2(),code)
+asm("push rax; push rbx; push rcx; push rdx; push rsi; push rdi; push rbp; push r8; push r9; push r10; push r11; push r12; push r13; push r14; push r15")
+asm("mov rdi, rsp; mov rsi, [rsp + 120]; sub rsp, 8")
+asm("call on_gp_full")
+asm("ud2")
+}
+}
+fn on_gp_full(cur_rsp:U64,code:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let f:Ptr[x86.InterruptFrame]=Ptr.from_addr(cur_rsp.wrap_add(128))
+let saved_rbp=Ptr.from_addr(cur_rsp).offset(8).read_volatile()
+report_ring0_fault_nopanic(71,80,x86.frame_rip(f),x86.frame_rsp(f),x86.read_cr2(),x86.read_cr3(),code,x86.frame_rflags(f),saved_rbp)
 qemu_exit(EXIT_FAIL_RING0_FAULT)
 }
 }
@@ -1482,10 +1523,11 @@ let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FS,cspace.OBJ_ANY,8)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_NET,cspace.OBJ_ANY,3|drv)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_EXEC,0,4|drv)
 if is_shell{
-if not cspace_has_derivable(gs,parent_pid,cspace.KIND_INPUT,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_FB,2|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_SURFACE,3|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_CLIPBOARD,3|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_AGENT_READ,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_AGENT_ACT,2|drv){
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_CONSOLE,1|2|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_INPUT,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_FB,2|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_SURFACE,3|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_CLIPBOARD,3|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_AGENT_READ,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_AGENT_ACT,2|drv){
 cspace_clear_pid(gs,child_pid)
 return false
 }
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_CONSOLE,0,1|2|drv)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_INPUT,0,1|drv)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FB,0,2|drv)
 // The shell is the user's launcher of the desktop: it holds the surface factory and the clipboard (with derive) so the servers it starts can be handed them
@@ -1534,6 +1576,17 @@ return syscall.ERR_EFAULT
 let h:Ptr[U64]=Ptr.from_addr(ipc_pa)
 let op=h.offset(0).read_volatile()
 let cur_pid=gs.offset(GS_CUR_PID).read_volatile()
+// H7 test/fuzz-only deliberate Ring 0 panic hook (compiled out in production: TEST_PANIC_OP_ENABLED == false)
+if panic_hook.TEST_PANIC_OP_ENABLED and op==72{
+if not cspace_has(gs,cur_pid,cspace.KIND_CONSOLE,0,1){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+let _=panic_hook.maybe_trigger_test_panic(gs,op,h.offset(2).read_volatile())
+h.offset(1).write_volatile(0)
+return write_len
+}
 // T2: Capability check via single source-of-truth `cspace.op_required(op)` table
 match cspace.op_required(op){
 ok(req)=>{
@@ -2461,6 +2514,12 @@ h.offset(1).write_volatile(rc)
 return write_len
 }
 }
+// H7: Persistent kernel log & panic record reader (`dmesg` / `dmesg --prev`, op 71)
+if op==71{
+let rc=crash_live.handle_dmesg_op(gs.offset(GS_PERSIST_KLOG_PA).read_volatile(),ipc_pa)
+h.offset(1).write_volatile(rc)
+return write_len
+}
 // Synchronous ops (1, 2, 3, 5, 6, 7, 8, 9, 10, or unknown op) — R4-F-016: allocate slice for call duration and always free
 let slice_base=gs.offset(GS_SLICE_BASE).read_volatile()
 let bm_sync=gs.offset(GS_SLICE_BITMAP).read_volatile()
@@ -3346,6 +3405,9 @@ uefi.disable_stack_check()
 let _=uefi.set_watchdog(0)
 // P3(d): Early UEFI ConOut banner before ExitBootServices (survives hangs during exit)
 print("[0 UEFI] SiqodOS Phase 13 pre-exit: loading ESP ELFs & reserving <0x9F000 trampoline + <4G CR3")
+// H7 follow-up: Pre-ExitBootServices ESP boot log (\SQDIR001\BOOTLOG.TXT, 64 KiB bounded, flushed per stage)
+var esp_bl=crash_live.esp_bootlog_new()
+crash_live.esp_bootlog_stage(mut esp_bl,0,"UEFI_PRE_EXIT")
 // P0/P1/P6: Optional ESP opt-in flags (default: physical disks READ-ONLY, xHCI READ-ONLY, soft-fail on silicon)
 let esp_flags=dev_policy_live.read_esp_flags()
 let flag_iommu_on=uefi.read_file("\\SQDIR001\\IOMMU.ON").is_ok()
@@ -3366,6 +3428,7 @@ let fb_hook_flood=match uefi.read_file("\\SQDIR001\\FB.TST"){
 ok(tb)=>tb.len()>0 and tb[0]==70
 err(_)=>false
 }
+crash_live.esp_bootlog_stage(mut esp_bl,0,"ESP_FLAGS_READ")
 // P4: Reserve AP trampoline below 0x9F000 (the firmware picks the page; no fixed fallback) and AP CR3 page below 4 GiB BEFORE ExitBootServices
 let tramp_pa=if smp_hook_nolow{
 0
@@ -3391,8 +3454,22 @@ let e1000e_dma_low=match uefi.allocate_pages_below(0xFFFFFFFF,20,uefi.LOADER_DAT
 ok(p)=>p
 err(_)=>0
 }
+// H7: Reserve 64 KiB (16 pages) as EfiReservedMemoryType (fallback EfiRuntimeServicesData) for persistent klog + panic record
+let persist_klog_pa=match uefi.allocate_pages_at(persist.PERSIST_PREF_PA,persist.PERSIST_PAGES,uefi.RESERVED_MEMORY){
+ok(p)=>p
+err(_)=>match uefi.allocate_pages_at(persist.PERSIST_PREF_PA,persist.PERSIST_PAGES,uefi.RUNTIME_SERVICES_DATA){
+ok(p)=>p
+err(_)=>match uefi.allocate_pages_below(0xFFFFFFFF,persist.PERSIST_PAGES,uefi.RUNTIME_SERVICES_DATA){
+ok(p)=>p
+err(_)=>0
+}
+}
+}
 // R35-a1: Preload `\SQDIR001\<name>.elf` from ESP before ExitBootServices (enables boot without virtio-blk!)
+crash_live.esp_bootlog_stage(mut esp_bl,0,"UEFI_MEM_RESERVE")
 let esp_tbl=preload_esp_elfs()
+crash_live.esp_bootlog_stage(mut esp_bl,0,"ESP_ELF_PRELOAD")
+crash_live.esp_bootlog_ebs_next(mut esp_bl)
 let bi=match uefi.exit_with_boot_info(){
 ok(b)=>b
 err(_)=>{
@@ -3424,12 +3501,25 @@ gs_block.offset(z).write(0)
 z+=1
 }
 gs_block.offset(GS_FB_STATE).write(fb_state.addr())
+gs_block.offset(GS_PERSIST_KLOG_PA).write(persist_klog_pa)
+let pk_init=crash_live.init_persist_klog(persist_klog_pa)
+let pk_seq=pk_init&0x7FFFFFFFFFFFFFFF
+let pk_prev=(pk_init&0x8000000000000000)!=0
 x86.wrmsr(0xC0000101,0)
 x86.wrmsr(0xC0000102,gs_block.addr())
+// the banner went to the serial port and the screen above, before the log existed; it is the first line of `dmesg` as well
+crash_live.persist_append_line(persist_klog_pa,boot_msg)
+com1_println("PERSIST_KLOG_OK pa=0x{persist_klog_pa.hex()} boot_seq={pk_seq} prev_valid={pk_prev}")
+if pk_prev{
+let prev_seq=if pk_seq>0{pk_seq.wrap_sub(1)}else{0}
+com1_println("PREV_LOG_FOUND seq={prev_seq}")
+}
+com1_println("ESP_BOOTLOG_STATUS ok={esp_bl.ok_writes} errs={esp_bl.err_writes} bytes={esp_bl.total_bytes}")
+fb_console.fb_set_stage(fb_state,1,"STAGE 01/10 EARLY_IDT")
 let early_idt=x86.Idt.new()
-early_idt.set(6,x86.handler_addr(on_ud),0x08,0,x86.GATE_INTERRUPT,0)
-early_idt.set(8,x86.handler_addr(on_df),0x08,0,x86.GATE_INTERRUPT,0)
-early_idt.set(13,x86.handler_addr(on_gp),0x08,0,x86.GATE_INTERRUPT,0)
+early_idt.set(6,x86.fn_addr(ud_isr),0x08,0,x86.GATE_INTERRUPT,0)
+early_idt.set(8,x86.fn_addr(df_isr),0x08,0,x86.GATE_INTERRUPT,0)
+early_idt.set(13,x86.fn_addr(gp_isr),0x08,0,x86.GATE_INTERRUPT,0)
 early_idt.set(14,x86.fn_addr(pf_isr),0x08,0,x86.GATE_INTERRUPT,0)
 early_idt.set(32,x86.fn_addr(sched_timer_isr),0x08,0,x86.GATE_INTERRUPT,0)
 early_idt.load()
@@ -3793,6 +3883,7 @@ gs_block.offset(PCB1_BASE+PCB_RFLAGS).write(user_frame.RFLAGS_USER_DEFAULT)
 // T2/T3: Lower `init` (PID 6) root capabilities from policy (zero silent drops!) + EXEC derivation root
 let p6_cs=policy.lower_effects([
 policy.EffectSpec.FsWrite("/dev/console"),
+policy.EffectSpec.FsRead("/dev/console"),
 policy.EffectSpec.FsRead("/"),
 policy.EffectSpec.FsWrite("/"),
 policy.EffectSpec.Net("*"),
@@ -3888,9 +3979,9 @@ ok(tpm)=>log_both(fb_state,"LAPIC_CALIB_OK ticks_per_ms={tpm}")
 err(e)=>log_both(fb_state,"[WARN] LAPIC calibration skipped: {e}")
 }
 let idt=x86.Idt.new()
-idt.set(6,x86.handler_addr(on_ud),0x08,0,x86.GATE_INTERRUPT,0)
-idt.set(8,x86.handler_addr(on_df),0x08,1,x86.GATE_INTERRUPT,0)
-idt.set(13,x86.handler_addr(on_gp),0x08,0,x86.GATE_INTERRUPT,0)
+idt.set(6,x86.fn_addr(ud_isr),0x08,0,x86.GATE_INTERRUPT,0)
+idt.set(8,x86.fn_addr(df_isr),0x08,1,x86.GATE_INTERRUPT,0)
+idt.set(13,x86.fn_addr(gp_isr),0x08,0,x86.GATE_INTERRUPT,0)
 idt.set(14,x86.fn_addr(pf_isr),0x08,0,x86.GATE_INTERRUPT,0)
 idt.set(32,x86.fn_addr(sched_timer_isr),0x08,0,x86.GATE_INTERRUPT,0)
 idt.load()
