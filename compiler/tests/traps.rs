@@ -443,7 +443,7 @@ fn test_output(flags: &[&str]) -> (i32, String) {
 fn a_trapping_test_fails_and_the_next_one_runs() {
     let (status, text) = test_output(&[]);
     assert_eq!(status, 1);
-    let want = "FAIL  p23_test_blocks.sq \"trap in spawned task, sibling continues\": index 7 out of bounds for length 3\nok    p23_test_blocks.sq \"second test still runs\"\nFAIL  p23_test_blocks.sq \"trap in plain test\": index 5 out of bounds for length 3\n  output:\n    plain trap\nok    p23_test_blocks.sq \"third test after plain trap\"\n\n2 passed, 2 failed\n";
+    let want = "FAIL  p23_test_blocks.sq \"trap in spawned task, sibling continues\": index 7 out of bounds for length 3\n  at p23_test_blocks.sq:5:6 (in boom)\nok    p23_test_blocks.sq \"second test still runs\"\nFAIL  p23_test_blocks.sq \"trap in plain test\": index 5 out of bounds for length 3\n  at p23_test_blocks.sq:5:6 (in boom)\n  output:\n    plain trap\nok    p23_test_blocks.sq \"third test after plain trap\"\n\n2 passed, 2 failed\n";
     assert_eq!(text, want);
     let (_, sim) = test_output(&["--sim"]);
     assert!(sim.contains("simulated with seed 1: run it again with `siq test --sim --seed 1`"), "{sim}");

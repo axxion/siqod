@@ -90,16 +90,16 @@ def run_limited(args, timeout, vmem_mib=None):
             out, err = p.communicate()
             return "timeout", time.perf_counter() - t0, 0.0, out, err
         return p.returncode, time.perf_counter() - t0, peak_mib(p), out, err
-    import resource
     import threading
 
-    def limit():
-        if vmem_mib:
-            resource.setrlimit(resource.RLIMIT_AS, (vmem_mib << 20, vmem_mib << 20))
+    # The address-space cap is set by a small program that execs the child (no `preexec_fn`: it is unsafe with threads, and a
+    # newer Python refuses what the system refuses in it). Only Linux has a working `RLIMIT_AS`: macOS answers EINVAL.
+    if vmem_mib and sys.platform.startswith("linux"):
+        args = [sys.executable, "-I", "-c", "import os, resource, sys\nm = int(sys.argv[1]) << 20\nresource.setrlimit(resource.RLIMIT_AS, (m, m))\nos.execv(sys.argv[2], sys.argv[2:])", str(vmem_mib)] + list(args)
 
     with tempfile.TemporaryFile() as fo, tempfile.TemporaryFile() as fe:
         t0 = time.perf_counter()
-        p = subprocess.Popen(args, stdout=fo, stderr=fe, preexec_fn=limit)
+        p = subprocess.Popen(args, stdout=fo, stderr=fe)
         timer = threading.Timer(timeout, p.kill)
         timer.start()
         _, st, ru = os.wait4(p.pid, 0)  # the resource usage of this child alone, not the largest of all children so far

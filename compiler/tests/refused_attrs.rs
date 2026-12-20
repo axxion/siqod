@@ -51,7 +51,8 @@ fn nothing_in_the_repository_uses_them() {
             let p = e.unwrap().path();
             let name = p.file_name().unwrap().to_string_lossy().to_string();
             if p.is_dir() {
-                if matches!(name.as_str(), "target" | ".git" | "node_modules") {
+                // `tests/diag/` holds one program for each code of the compiler, and the one of E0531 is the refused attribute itself.
+                if matches!(name.as_str(), "target" | ".git" | "node_modules") || (name == "diag" && dir.ends_with("tests")) {
                     continue;
                 }
                 walk(&p, hits);

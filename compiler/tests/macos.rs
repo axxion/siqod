@@ -123,6 +123,11 @@ fn programs_run_on_macos_like_on_the_interpreter() {
         if name == "background_worker" || name == "chunk_queue" {
             continue;
         }
+        // `regex_kernel.sq` prints whether the interpreter's regex kernel is on (`kernel 1` there, `kernel 0` in every built program, by design), so its first line differs
+        // from the interpreter's; `tests/regex_kernel.rs` (`the_same_digest_natively`) runs it on this target and compares the rest, as `wasm.rs` leaves it out for the same reason.
+        if name == "regex_kernel" {
+            continue;
+        }
         let Some(Ok(image)) = executable(&text, Target::MacOS, true) else { continue };
         let exe = dir.join(&name);
         std::fs::write(&exe, image).unwrap();

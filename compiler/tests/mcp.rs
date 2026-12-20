@@ -2403,6 +2403,13 @@ fn the_tool_answers_are_the_same_bytes_from_another_root_and_environment() {
 
 // ---------------------------------------------------------------- 4th outside review: 9.696 (links in a package), 9.697 (the depth of a chain), 9.698 (arguments)
 
+/// A refusal by the rule `link`: for a directory it is the rule itself, for a file of a package (which is built whole, 9.696) it is the rule `package` that holds the
+/// rule `link` of the package directory. (The package of this test is not named `pkg`: the manifest refuses that name as a library name, and a manifest that is refused is no package.)
+fn refused_for_a_link(got: &(String, bool), what: &str) {
+    let ok = got.1 && (got.0.starts_with("refused (link)") || (got.0.starts_with("refused (package): ") && got.0.contains("refused (link): the package directory")));
+    assert!(ok, "{what}: wanted a refusal for a link, got {:?}", got.0);
+}
+
 /// A package at `dir` named `name` with the dependencies `deps` (a line of the `[deps]` table each) and `src/lib.sq` (or `src/main.sq` when `main` is given).
 fn make_package(dir: &Path, name: &str, deps: &[String], src: &str, main: bool) {
     std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -2423,7 +2430,7 @@ fn a_link_inside_a_package_is_refused_for_a_file_of_it_as_for_the_directory() {
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("secret.txt"), "TOP SECRET DATA\n").unwrap();
     let embed = "fn main(){\nlet b=comptime embed(\"dirj/secret.txt\")\nprint(\"{b.len()} {b.text().unwrap_or(\"\")}\")\n}\n";
-    make_package(&root.join("pkg"), "pkg", &[], embed, true);
+    make_package(&root.join("pkg"), "linked", &[], embed, true);
     make_package(&root.join("clean"), "clean", &[], "fn main(){\nprint(\"clean\")\n}\n", true);
     std::fs::create_dir_all(root.join("loose/sub")).unwrap();
     std::fs::write(root.join("loose/x.sq"), embed).unwrap();
@@ -2440,12 +2447,12 @@ fn a_link_inside_a_package_is_refused_for_a_file_of_it_as_for_the_directory() {
         for (tool, args) in path_calls(p) {
             let got = c.tool(tool, &args);
             assert!(!got.0.contains("TOP SECRET"), "{p} with {tool}: the outside file was read: {:?}", got.0);
-            refused(&got, "link", &format!("{p} with {tool}"));
+            refused_for_a_link(&got, &format!("{p} with {tool}"));
         }
     }
     // The request of the review, byte for byte.
     let got = c.tool("run", "{\"path\":\"pkg/src/main.sq\"}");
-    refused(&got, "link", "the request of the review");
+    refused_for_a_link(&got, "the request of the review");
     // The clean package is served once the link is gone.
     std::fs::remove_dir(root.join("clean/assets/far")).unwrap();
     let (text, failed) = c.tool("run", "{\"path\":\"clean/src/main.sq\"}");

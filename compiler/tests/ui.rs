@@ -46,7 +46,7 @@ fn the_unit_tests_hold() {
 #[test]
 fn the_gallery_is_the_same_natively() {
     let dir = package("ui-native");
-    let exe = dir.join(if cfg!(windows) { "gallery.exe" } else { "gallery" });
+    let exe = dir.join(if cfg!(windows) { "gallery_app.exe" } else { "gallery_app" });
     let o = common::siq_in(&dir, &["build", "src/gallery.sq", "-o", &exe.to_string_lossy()]);
     assert_eq!(o.status, 0, "{}", o.stderr);
     let ran = std::process::Command::new(&exe).args(["check", "files"]).current_dir(&dir).output().unwrap();
