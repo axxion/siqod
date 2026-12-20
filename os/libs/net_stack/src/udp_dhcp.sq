@@ -1,5 +1,6 @@
 // UDP codec with IPv4 pseudo-header checksum (RFC 768)
-// and DHCP client state machine (RFC 2131: Discover -> Offer -> Request -> Ack).
+// and hardened DHCPv4 client state machine (RFC 2131: Discover -> Offer -> Request -> Ack/Nak,
+// retry/timeout, lease time, subnet/gateway/DNS options, bounded option parsing, spoof resistance).
 use std.bytebuf
 use pkg.eth_arp
 use pkg.ipv4_icmp
@@ -11,6 +12,9 @@ pub const DHCP_DISCOVER:U8=1
 pub const DHCP_OFFER:U8=2
 pub const DHCP_REQUEST:U8=3
 pub const DHCP_ACK:U8=5
+pub const DHCP_NAK:U8=6
+pub const DHCP_MAX_OPTIONS:Int=64
+pub const DHCP_DEFAULT_MAX_RETRIES:Int=4
 @derive(Eq,Show)
 pub struct UdpPacket{
 pub src_port:U16
@@ -72,6 +76,11 @@ pub chaddr:eth_arp.MacAddr
 pub msg_type:U8
 pub server_id:Opt[eth_arp.Ipv4Addr]
 pub requested_ip:Opt[eth_arp.Ipv4Addr]
+pub subnet_mask:Opt[eth_arp.Ipv4Addr]
+pub router:Opt[eth_arp.Ipv4Addr]
+pub dns_server:Opt[eth_arp.Ipv4Addr]
+pub lease_time_secs:Opt[U32]
+pub param_req_list:Bool
 }
 pub struct DhcpClient{
 pub state:DhcpState
@@ -80,9 +89,62 @@ pub xid:U32
 pub assigned_ip:Opt[eth_arp.Ipv4Addr]
 pub requested_ip:Opt[eth_arp.Ipv4Addr]
 pub server_ip:Opt[eth_arp.Ipv4Addr]
+pub subnet_mask:Opt[eth_arp.Ipv4Addr]
+pub gateway:Opt[eth_arp.Ipv4Addr]
+pub dns_server:Opt[eth_arp.Ipv4Addr]
+pub lease_secs:U32
+pub retries:Int
+pub max_retries:Int
 }
 pub fn new_dhcp_client(mac:eth_arp.MacAddr,xid:U32)->DhcpClient{
-DhcpClient{state:DhcpState.Init,mac:mac,xid:xid,assigned_ip:none,requested_ip:none,server_ip:none}
+DhcpClient{
+state:DhcpState.Init,
+mac:mac,
+xid:xid,
+assigned_ip:none,
+requested_ip:none,
+server_ip:none,
+subnet_mask:none,
+gateway:none,
+dns_server:none,
+lease_secs:0,
+retries:0,
+max_retries:DHCP_DEFAULT_MAX_RETRIES
+}
+}
+pub fn ipv4_to_u32(ip:eth_arp.Ipv4Addr)->U32{
+(ip.a.to[U32]()<<24)|(ip.b.to[U32]()<<16)|(ip.c.to[U32]()<<8)|ip.d.to[U32]()
+}
+pub fn u32_to_ipv4(v:U32)->eth_arp.Ipv4Addr{
+eth_arp.Ipv4Addr{
+a:((v>>24)&0xFF).to[U8](),
+b:((v>>16)&0xFF).to[U8](),
+c:((v>>8)&0xFF).to[U8](),
+d:(v&0xFF).to[U8]()
+}
+}
+/// Validate a contiguous IPv4 subnet mask (e.g. 255.255.255.0 -> ok(24)); rejects non-contiguous or /0 masks.
+pub fn mask_to_prefix_len(mask:eth_arp.Ipv4Addr)->Res[Int,Str]{
+let v=ipv4_to_u32(mask)
+if v==0{
+return err("zero subnet mask")
+}
+var bits=0
+var seen_zero=false
+var i=31
+while i>=0{
+let bit=(v>>i.to[U32]())&1
+if bit==1{
+if seen_zero{
+return err("non-contiguous subnet mask")
+}
+bits+=1
+}else{
+seen_zero=true
+}
+i-=1
+}
+ok(bits)
 }
 pub fn encode_dhcp(m:DhcpMessage)->Bytes{
 var b=bytebuf.new()
@@ -144,6 +206,56 @@ b.push(ip.d.to[Int]())
 }
 none=>{}
 }
+match m.subnet_mask{
+some(ip)=>{
+b.push(1)
+b.push(4)
+b.push(ip.a.to[Int]())
+b.push(ip.b.to[Int]())
+b.push(ip.c.to[Int]())
+b.push(ip.d.to[Int]())
+}
+none=>{}
+}
+match m.router{
+some(ip)=>{
+b.push(3)
+b.push(4)
+b.push(ip.a.to[Int]())
+b.push(ip.b.to[Int]())
+b.push(ip.c.to[Int]())
+b.push(ip.d.to[Int]())
+}
+none=>{}
+}
+match m.dns_server{
+some(ip)=>{
+b.push(6)
+b.push(4)
+b.push(ip.a.to[Int]())
+b.push(ip.b.to[Int]())
+b.push(ip.c.to[Int]())
+b.push(ip.d.to[Int]())
+}
+none=>{}
+}
+match m.lease_time_secs{
+some(ls)=>{
+b.push(51)
+b.push(4)
+b.put_u32_be(ls.to[Int]())
+}
+none=>{}
+}
+if m.param_req_list{
+// Option 55: Parameter Request List (1=Subnet Mask, 3=Router, 6=DNS, 51=Lease Time)
+b.push(55)
+b.push(4)
+b.push(1)
+b.push(3)
+b.push(6)
+b.push(51)
+}
 b.push(255) // End option
 b.finish()
 }
@@ -157,6 +269,15 @@ return err("DHCP packet exceeds 576-byte bound")
 let op=raw.byte_at(0).to[U8]()
 if op!=1 and op!=2{
 return err("invalid DHCP op")
+}
+let htype=raw.byte_at(1)
+let hlen=raw.byte_at(2)
+let hops=raw.byte_at(3)
+if htype!=1 or hlen!=6{
+return err("unsupported DHCP hardware type or length")
+}
+if hops>16{
+return err("DHCP hops exceeds RFC 2131 bound")
 }
 let cookie=raw.u32_be(236).unwrap().to[U32]()
 if cookie!=DHCP_MAGIC_COOKIE{
@@ -176,7 +297,12 @@ b5:raw.byte_at(33).to[U8]()
 var msg_type:U8=0
 var server_id:Opt[eth_arp.Ipv4Addr]=none
 var req_ip:Opt[eth_arp.Ipv4Addr]=none
+var subnet_mask:Opt[eth_arp.Ipv4Addr]=none
+var router:Opt[eth_arp.Ipv4Addr]=none
+var dns_server:Opt[eth_arp.Ipv4Addr]=none
+var lease_secs:Opt[U32]=none
 var pos=240
+var opt_count=0
 while pos<raw.len(){
 let code=raw.byte_at(pos)
 if code==255{
@@ -186,6 +312,10 @@ if code==0{
 pos+=1
 continue
 }
+opt_count+=1
+if opt_count>DHCP_MAX_OPTIONS{
+return err("DHCP option count exceeds bound")
+}
 if pos+1>=raw.len(){
 return err("truncated DHCP option length")
 }
@@ -193,54 +323,250 @@ let olen=raw.byte_at(pos+1)
 if pos+2+olen>raw.len(){
 return err("truncated DHCP option payload")
 }
-if code==53 and olen==1{
-msg_type=raw.byte_at(pos+2).to[U8]()
-}else if code==54 and olen==4{
+if code==53{
+if olen!=1{
+return err("invalid DHCP option 53 length")
+}
+let mt=raw.byte_at(pos+2).to[U8]()
+if msg_type!=0 and msg_type!=mt{
+return err("conflicting duplicate DHCP option 53")
+}
+msg_type=mt
+}else if code==54{
+if olen!=4{
+return err("invalid DHCP option 54 length")
+}
 server_id=some(eth_arp.Ipv4Addr{a:raw.byte_at(pos+2).to[U8](),b:raw.byte_at(pos+3).to[U8](),c:raw.byte_at(pos+4).to[U8](),d:raw.byte_at(pos+5).to[U8]()})
-}else if code==50 and olen==4{
+}else if code==50{
+if olen!=4{
+return err("invalid DHCP option 50 length")
+}
 req_ip=some(eth_arp.Ipv4Addr{a:raw.byte_at(pos+2).to[U8](),b:raw.byte_at(pos+3).to[U8](),c:raw.byte_at(pos+4).to[U8](),d:raw.byte_at(pos+5).to[U8]()})
+}else if code==1{
+if olen!=4{
+return err("invalid DHCP option 1 subnet mask length")
+}
+subnet_mask=some(eth_arp.Ipv4Addr{a:raw.byte_at(pos+2).to[U8](),b:raw.byte_at(pos+3).to[U8](),c:raw.byte_at(pos+4).to[U8](),d:raw.byte_at(pos+5).to[U8]()})
+}else if code==3{
+if olen<4 or(olen%4)!=0{
+return err("invalid DHCP option 3 router length")
+}
+router=some(eth_arp.Ipv4Addr{a:raw.byte_at(pos+2).to[U8](),b:raw.byte_at(pos+3).to[U8](),c:raw.byte_at(pos+4).to[U8](),d:raw.byte_at(pos+5).to[U8]()})
+}else if code==6{
+if olen<4 or(olen%4)!=0{
+return err("invalid DHCP option 6 DNS length")
+}
+dns_server=some(eth_arp.Ipv4Addr{a:raw.byte_at(pos+2).to[U8](),b:raw.byte_at(pos+3).to[U8](),c:raw.byte_at(pos+4).to[U8](),d:raw.byte_at(pos+5).to[U8]()})
+}else if code==51{
+if olen!=4{
+return err("invalid DHCP option 51 lease time length")
+}
+let ls=raw.u32_be(pos+2).unwrap().to[U32]()
+lease_secs=some(ls)
 }
 pos+=2+olen
 }
 if msg_type==0{
 return err("DHCP packet missing option 53 message type")
 }
-ok(DhcpMessage{op:op,xid:xid,yiaddr:yiaddr,siaddr:siaddr,chaddr:chaddr,msg_type:msg_type,server_id:server_id,requested_ip:req_ip})
+ok(DhcpMessage{
+op:op,
+xid:xid,
+yiaddr:yiaddr,
+siaddr:siaddr,
+chaddr:chaddr,
+msg_type:msg_type,
+server_id:server_id,
+requested_ip:req_ip,
+subnet_mask:subnet_mask,
+router:router,
+dns_server:dns_server,
+lease_time_secs:lease_secs,
+param_req_list:false
+})
+}
+fn build_discover(cli:DhcpClient)->Bytes{
+let zero_ip=eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
+encode_dhcp(DhcpMessage{
+op:1,
+xid:cli.xid,
+yiaddr:zero_ip,
+siaddr:zero_ip,
+chaddr:cli.mac,
+msg_type:DHCP_DISCOVER,
+server_id:none,
+requested_ip:none,
+subnet_mask:none,
+router:none,
+dns_server:none,
+lease_time_secs:none,
+param_req_list:true
+})
+}
+fn build_request(cli:DhcpClient,srv:eth_arp.Ipv4Addr,req_ip:eth_arp.Ipv4Addr)->Bytes{
+let zero_ip=eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
+encode_dhcp(DhcpMessage{
+op:1,
+xid:cli.xid,
+yiaddr:zero_ip,
+siaddr:srv,
+chaddr:cli.mac,
+msg_type:DHCP_REQUEST,
+server_id:some(srv),
+requested_ip:some(req_ip),
+subnet_mask:none,
+router:none,
+dns_server:none,
+lease_time_secs:none,
+param_req_list:true
+})
 }
 pub fn dhcp_start_discover(mut cli:DhcpClient)->Bytes{
 cli.state=DhcpState.Selecting
-let zero_ip=eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
-encode_dhcp(DhcpMessage{op:1,xid:cli.xid,yiaddr:zero_ip,siaddr:zero_ip,chaddr:cli.mac,msg_type:DHCP_DISCOVER,server_id:none,requested_ip:none})
+cli.retries=0
+cli.assigned_ip=none
+cli.requested_ip=none
+cli.server_ip=none
+cli.subnet_mask=none
+cli.gateway=none
+cli.dns_server=none
+cli.lease_secs=0
+build_discover(cli)
 }
-/// Feed an incoming DHCP Offer or Ack into the client state machine (F-021 hardened).
-/// Requires `op == 2` (BOOTREPLY), matching `xid` and `chaddr`, and in `Requesting`
-/// verifies Option 54/`siaddr` matches `server_ip` and `yiaddr` matches `requested_ip`.
+/// Handle a retransmission timeout in `Selecting` or `Requesting`.
+/// Returns the packet to retransmit, or `err` once `max_retries` is exhausted.
+pub fn dhcp_on_timeout(mut cli:DhcpClient)->Res[Bytes,Str]{
+if cli.state==DhcpState.Bound{
+return err("DHCP client already bound")
+}
+if cli.retries>=cli.max_retries{
+cli.state=DhcpState.Init
+return err("DHCP timeout: max retries exceeded")
+}
+cli.retries+=1
+match cli.state{
+Selecting=>ok(build_discover(cli))
+Requesting=>{
+match(cli.server_ip,cli.requested_ip){
+(some(srv),some(req))=>ok(build_request(cli,srv,req))
+_=>{
+cli.state=DhcpState.Selecting
+ok(build_discover(cli))
+}
+}
+}
+Init=>{
+cli.state=DhcpState.Selecting
+ok(build_discover(cli))
+}
+Bound=>err("DHCP client already bound")
+}
+}
+/// Feed an incoming DHCP Offer, Ack, or Nak into the client state machine (F-021 hardened).
+/// Requires `op == 2` (BOOTREPLY), matching `xid` and `chaddr`, valid unicast server/yiaddr/options,
+/// and in `Requesting` verifies Option 54/`siaddr` matches `server_ip` and `yiaddr` matches `requested_ip`.
 pub fn dhcp_on_packet(mut cli:DhcpClient,raw:Bytes)->Res[Opt[Bytes],Str]{
 let msg=decode_dhcp(raw)?
 if msg.op!=2 or msg.xid!=cli.xid or msg.chaddr!=cli.mac{
 return ok(none)
 }
-let zero_ip=eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
 match cli.state{
 Selecting=>{
 if msg.msg_type==DHCP_OFFER{
 let srv=msg.server_id.unwrap_or(msg.siaddr)
-if srv==zero_ip or not eth_arp.is_valid_unicast_ip(msg.yiaddr){
+if not eth_arp.is_valid_unicast_ip(srv)or not eth_arp.is_valid_unicast_ip(msg.yiaddr){
 return ok(none)
 }
+match msg.subnet_mask{
+some(m)=>{
+if mask_to_prefix_len(m).is_err(){
+return ok(none)
+}
+}
+none=>{}
+}
+match msg.router{
+some(gw)=>{
+if not eth_arp.is_valid_unicast_ip(gw){
+return ok(none)
+}
+}
+none=>{}
+}
+match msg.dns_server{
+some(dns)=>{
+if not eth_arp.is_valid_unicast_ip(dns){
+return ok(none)
+}
+}
+none=>{}
+}
+match msg.lease_time_secs{
+some(ls)=>{
+if ls==0{
+return ok(none)
+}
+}
+none=>{}
+}
 cli.state=DhcpState.Requesting
+cli.retries=0
 cli.server_ip=some(srv)
 cli.requested_ip=some(msg.yiaddr)
-let req=encode_dhcp(DhcpMessage{op:1,xid:cli.xid,yiaddr:zero_ip,siaddr:srv,chaddr:cli.mac,msg_type:DHCP_REQUEST,server_id:some(srv),requested_ip:some(msg.yiaddr)})
+cli.subnet_mask=msg.subnet_mask
+cli.gateway=msg.router
+cli.dns_server=msg.dns_server
+let req=build_request(cli,srv,msg.yiaddr)
 return ok(some(req))
 }
 }
 Requesting=>{
+if msg.msg_type==DHCP_NAK{
+let nak_srv=msg.server_id.unwrap_or(msg.siaddr)
+if some(nak_srv)==cli.server_ip{
+cli.state=DhcpState.Init
+cli.server_ip=none
+cli.requested_ip=none
+}
+return ok(none)
+}
 if msg.msg_type==DHCP_ACK{
 let ack_srv=msg.server_id.unwrap_or(msg.siaddr)
 if some(ack_srv)!=cli.server_ip or some(msg.yiaddr)!=cli.requested_ip{
 return ok(none)
 }
+match msg.subnet_mask{
+some(m)=>{
+if mask_to_prefix_len(m).is_err(){
+return ok(none)
+}
+cli.subnet_mask=some(m)
+}
+none=>{}
+}
+match msg.router{
+some(gw)=>{
+if not eth_arp.is_valid_unicast_ip(gw){
+return ok(none)
+}
+cli.gateway=some(gw)
+}
+none=>{}
+}
+match msg.dns_server{
+some(dns)=>{
+if not eth_arp.is_valid_unicast_ip(dns){
+return ok(none)
+}
+cli.dns_server=some(dns)
+}
+none=>{}
+}
+let ls=msg.lease_time_secs.unwrap_or(3600)
+if ls==0{
+return ok(none)
+}
+cli.lease_secs=ls
 cli.state=DhcpState.Bound
 cli.assigned_ip=some(msg.yiaddr)
 return ok(none)
@@ -253,6 +579,8 @@ ok(none)
 test"UDP pseudo-header checksum oracle and DHCP 4-way lease state machine"{
 let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
 let d_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+let dns_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:3}
+let mask=eth_arp.Ipv4Addr{a:255,b:255,c:255,d:0}
 let udp=UdpPacket{src_port:5000,dst_port:53,payload:"siqod".to_bytes()}
 let wire=encode_udp(s_ip,d_ip,udp).unwrap()
 assert decode_udp(s_ip,d_ip,wire).unwrap()==udp
@@ -260,50 +588,145 @@ assert decode_udp(s_ip,d_ip,wire).unwrap()==udp
 var bad=wire.to_buf()
 let _=bad.set(8,0xFF)
 assert decode_udp(s_ip,d_ip,bad.to_bytes()).is_err()
-// DHCP Discover -> Offer -> Request -> Ack -> Bound
+// DHCP Discover -> Offer -> Request -> Ack -> Bound with mask, gateway, DNS, lease
 let mac=eth_arp.MacAddr{b0:0x52,b1:0x54,b2:0x00,b3:0x12,b4:0x34,b5:0x56}
 var cli=new_dhcp_client(mac,0xAABBCCDD)
 let disc=dhcp_start_discover(mut cli)
 assert cli.state==DhcpState.Selecting
 assert decode_dhcp(disc).unwrap().msg_type==DHCP_DISCOVER
-let offer=encode_dhcp(DhcpMessage{op:2,xid:0xAABBCCDD,yiaddr:s_ip,siaddr:d_ip,chaddr:mac,msg_type:DHCP_OFFER,server_id:some(d_ip),requested_ip:none})
+let offer=encode_dhcp(DhcpMessage{op:2,xid:0xAABBCCDD,yiaddr:s_ip,siaddr:d_ip,chaddr:mac,msg_type:DHCP_OFFER,server_id:some(d_ip),requested_ip:none,subnet_mask:some(mask),router:some(d_ip),dns_server:some(dns_ip),lease_time_secs:some(86400),param_req_list:false})
 let req_wire=dhcp_on_packet(mut cli,offer).unwrap().unwrap()
 assert cli.state==DhcpState.Requesting
 assert decode_dhcp(req_wire).unwrap().msg_type==DHCP_REQUEST
-let ack=encode_dhcp(DhcpMessage{op:2,xid:0xAABBCCDD,yiaddr:s_ip,siaddr:d_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(d_ip),requested_ip:none})
+let ack=encode_dhcp(DhcpMessage{op:2,xid:0xAABBCCDD,yiaddr:s_ip,siaddr:d_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(d_ip),requested_ip:none,subnet_mask:some(mask),router:some(d_ip),dns_server:some(dns_ip),lease_time_secs:some(86400),param_req_list:false})
 assert dhcp_on_packet(mut cli,ack).unwrap().is_none()
 assert cli.state==DhcpState.Bound and cli.assigned_ip==some(s_ip)
+assert cli.subnet_mask==some(mask)and cli.gateway==some(d_ip)and cli.dns_server==some(dns_ip)and cli.lease_secs==86400
+assert mask_to_prefix_len(mask).unwrap()==24
+assert mask_to_prefix_len(eth_arp.Ipv4Addr{a:255,b:0,c:255,d:0}).is_err()
 // Malformed DHCP rejected cleanly
 assert decode_dhcp(Bytes.of([1,2,3,4])).is_err()
 }
-test"F-021: DHCP client rejects ACK from wrong server, wrong address, wrong MAC, or op=1"{
+test"F-021: DHCP client rejects spoofed OFFER/ACK, wrong server, wrong address, wrong MAC, op=1, zero lease, and handles timeout/NAK"{
 let mac=eth_arp.MacAddr{b0:0x52,b1:0x54,b2:0x00,b3:0x12,b4:0x34,b5:0x56}
 let other_mac=eth_arp.MacAddr{b0:0x02,b1:0x00,b2:0x00,b3:0x00,b4:0x00,b5:0x99}
 let offered_ip=eth_arp.Ipv4Addr{a:10,b:0,c:0,d:5}
 let srv_ip=eth_arp.Ipv4Addr{a:10,b:0,c:0,d:2}
 let rogue_ip=eth_arp.Ipv4Addr{a:10,b:0,c:0,d:66}
+let bcast_ip=eth_arp.Ipv4Addr{a:255,b:255,c:255,d:255}
 var cli=new_dhcp_client(mac,0x11223344)
 let _=dhcp_start_discover(mut cli)
-let offer=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_OFFER,server_id:some(srv_ip),requested_ip:none})
+// 0. Misleading OFFERs rejected before transition to Requesting
+let bcast_offer=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:bcast_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_OFFER,server_id:some(srv_ip),requested_ip:none,subnet_mask:none,router:none,dns_server:none,lease_time_secs:some(3600),param_req_list:false})
+assert dhcp_on_packet(mut cli,bcast_offer).unwrap().is_none()
+assert cli.state==DhcpState.Selecting
+let zero_lease_offer=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_OFFER,server_id:some(srv_ip),requested_ip:none,subnet_mask:none,router:none,dns_server:none,lease_time_secs:some(0),param_req_list:false})
+assert dhcp_on_packet(mut cli,zero_lease_offer).unwrap().is_none()
+assert cli.state==DhcpState.Selecting
+let bad_gw_offer=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_OFFER,server_id:some(srv_ip),requested_ip:none,subnet_mask:none,router:some(bcast_ip),dns_server:none,lease_time_secs:some(3600),param_req_list:false})
+assert dhcp_on_packet(mut cli,bad_gw_offer).unwrap().is_none()
+assert cli.state==DhcpState.Selecting
+// Retransmit timeout works up to max_retries then fails
+let _=dhcp_on_timeout(mut cli).unwrap()
+assert cli.retries==1 and cli.state==DhcpState.Selecting
+// Valid offer transitions to Requesting
+let offer=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_OFFER,server_id:some(srv_ip),requested_ip:none,subnet_mask:none,router:some(srv_ip),dns_server:none,lease_time_secs:some(3600),param_req_list:false})
 assert dhcp_on_packet(mut cli,offer).unwrap().is_some()
 assert cli.state==DhcpState.Requesting
 // 1. ACK from rogue server for rogue IP -> rejected
-let rogue_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:rogue_ip,siaddr:rogue_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(rogue_ip),requested_ip:none})
+let rogue_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:rogue_ip,siaddr:rogue_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(rogue_ip),requested_ip:none,subnet_mask:none,router:none,dns_server:none,lease_time_secs:some(3600),param_req_list:false})
 let _=dhcp_on_packet(mut cli,rogue_ack).unwrap()
 assert cli.state==DhcpState.Requesting and cli.assigned_ip.is_none()
 // 2. ACK from right server but wrong yiaddr -> rejected
-let wrong_ip_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:rogue_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none})
+let wrong_ip_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:rogue_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none,subnet_mask:none,router:none,dns_server:none,lease_time_secs:some(3600),param_req_list:false})
 let _=dhcp_on_packet(mut cli,wrong_ip_ack).unwrap()
 assert cli.state==DhcpState.Requesting
 // 3. ACK with op=1 or wrong chaddr -> rejected
-let bad_op_ack=encode_dhcp(DhcpMessage{op:1,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none})
+let bad_op_ack=encode_dhcp(DhcpMessage{op:1,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none,subnet_mask:none,router:none,dns_server:none,lease_time_secs:some(3600),param_req_list:false})
 let _=dhcp_on_packet(mut cli,bad_op_ack).unwrap()
 assert cli.state==DhcpState.Requesting
-let bad_mac_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:other_mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none})
+let bad_mac_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:other_mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none,subnet_mask:none,router:none,dns_server:none,lease_time_secs:some(3600),param_req_list:false})
 let _=dhcp_on_packet(mut cli,bad_mac_ack).unwrap()
 assert cli.state==DhcpState.Requesting
 // 4. Genuine matching ACK -> Bound
-let good_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none})
+let good_ack=encode_dhcp(DhcpMessage{op:2,xid:0x11223344,yiaddr:offered_ip,siaddr:srv_ip,chaddr:mac,msg_type:DHCP_ACK,server_id:some(srv_ip),requested_ip:none,subnet_mask:none,router:some(srv_ip),dns_server:none,lease_time_secs:some(7200),param_req_list:false})
 let _=dhcp_on_packet(mut cli,good_ack).unwrap()
-assert cli.state==DhcpState.Bound and cli.assigned_ip==some(offered_ip)
+assert cli.state==DhcpState.Bound and cli.assigned_ip==some(offered_ip)and cli.lease_secs==7200
+// 5. Timeout exhaustion test
+var cli2=new_dhcp_client(mac,0x55667788)
+let _=dhcp_start_discover(mut cli2)
+var r=0
+while r<DHCP_DEFAULT_MAX_RETRIES{
+assert dhcp_on_timeout(mut cli2).is_ok()
+r+=1
+}
+assert dhcp_on_timeout(mut cli2).is_err()
+assert cli2.state==DhcpState.Init
+}
+test"fault injection: 10000 seeded corrupted DHCP packets never panic or loop"{
+let mac=eth_arp.MacAddr{b0:0x52,b1:0x54,b2:0x00,b3:0x12,b4:0x34,b5:0x56}
+let s_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
+let d_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
+let dns_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:3}
+let mask=eth_arp.Ipv4Addr{a:255,b:255,c:255,d:0}
+let base_offer=encode_dhcp(DhcpMessage{op:2,xid:0xCAFEBABE,yiaddr:s_ip,siaddr:d_ip,chaddr:mac,msg_type:DHCP_OFFER,server_id:some(d_ip),requested_ip:none,subnet_mask:some(mask),router:some(d_ip),dns_server:some(dns_ip),lease_time_secs:some(86400),param_req_list:false})
+var seed:U64=0xD4C90001510D1234
+var i=0
+while i<10000{
+seed=seed.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+let mode=(seed>>56)&3
+var pkt=Bytes.of([])
+if mode==0{
+// Truncated or oversized random-length packet
+let sz=((seed>>40)&0x3FF).to[Int]()
+var b=bytebuf.new()
+var j=0
+while j<sz{
+seed=seed.wrap_mul(6364136223846793005).wrap_add(1)
+b.push(((seed>>48)&0xFF).to[Int]())
+j+=1
+}
+pkt=b.finish()
+}else if mode==1{
+// Mutate 1..4 bytes inside a structurally valid OFFER (headers, magic cookie, options)
+var buf=base_offer.to_buf()
+let nmut=1+((seed>>48)&3).to[Int]()
+var m=0
+while m<nmut{
+seed=seed.wrap_mul(6364136223846793005).wrap_add(1)
+let pos=((seed>>32).to[Int]())%base_offer.len()
+let val=((seed>>48)&0xFF).to[Int]()
+let _=buf.set(pos,val.to[U8]())
+m+=1
+}
+pkt=buf.to_bytes()
+}else if mode==2{
+// Valid 240-byte header + adversarial options tail (truncated lengths, 0-pad floods, 70+ options, len=255)
+var b=bytebuf.new()
+var j=0
+while j<240{
+b.push(base_offer.byte_at(j))
+j+=1
+}
+let extra=1+((seed>>44)&0xFF).to[Int]()
+j=0
+while j<extra{
+seed=seed.wrap_mul(6364136223846793005).wrap_add(1)
+b.push(((seed>>48)&0xFF).to[Int]())
+j+=1
+}
+pkt=b.finish()
+}else{
+// Truncate base_offer at arbitrary boundary
+let cut=((seed>>40).to[Int]())%(base_offer.len()+1)
+pkt=eth_arp.slice_bytes(base_offer,0,cut).unwrap_or(Bytes.of([]))
+}
+let _=decode_dhcp(pkt)
+// Feed to a fresh client with a DIFFERENT XID so no fuzzed packet can accidentally match & bind
+var cli=new_dhcp_client(mac,0x13579BDF)
+let _=dhcp_start_discover(mut cli)
+let _=dhcp_on_packet(mut cli,pkt)
+assert cli.state!=DhcpState.Bound
+i+=1
+}
 }

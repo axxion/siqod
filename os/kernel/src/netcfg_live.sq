@@ -1,0 +1,812 @@
+// Kernel network configuration table (`GS_NETCFG_PA`), persistent DHCP I/O over any `net_live.LiveNic` (VirtIO-net or e1000e),
+// persistent TCP stream session (`GS_NET_TCP_PA`), and test-only CA certificate reader.
+// Doorbell ops 85..90 (all capability-checked under KIND_NET in `main.sq` / `cspace.op_required`).
+use std.bytebuf
+use std.x86
+use mm.buddy
+use hw_model.virtqueue
+use kernel_core.syscall
+use net_stack.eth_arp
+use net_stack.ipv4_icmp
+use net_stack.udp_dhcp
+use net_stack.tcp
+use net_stack.rng
+use pkg.net_live
+use pkg.e1000e_live
+// Offsets (in U64 words) inside the 4 KiB `GS_NETCFG_PA` page:
+pub const NC_VALID:Int=0
+pub const NC_IP:Int=1
+pub const NC_MASK:Int=2
+pub const NC_GW:Int=3
+pub const NC_DNS:Int=4
+pub const NC_LEASE:Int=5
+pub const NC_GEN:Int=6
+pub const NC_MAC:Int=7
+pub const NC_TESTCA_PA:Int=8
+pub const NC_TESTCA_SZ:Int=9
+// Offsets (in U64 words) inside `tcp_pa + 12*4096` (page 12 of the 64 KiB persistent net DMA block):
+const TS_ACTIVE:Int=0
+const TS_BAR0:Int=1
+const TS_IS_MODERN:Int=2
+const TS_MOD_COMMON:Int=3
+const TS_MOD_NOTIFY:Int=4
+const TS_MOD_NMULT:Int=5
+const TS_MOD_RX_NOFF:Int=6
+const TS_MOD_TX_NOFF:Int=7
+const TS_HDR_LEN:Int=8
+const TS_MAC:Int=9
+const TS_RX_VQ:Int=10
+const TS_TX_VQ:Int=11
+const TS_RX_QSIZE:Int=12
+const TS_TX_QSIZE:Int=13
+const TS_RX_AOFF:Int=14
+const TS_TX_AOFF:Int=15
+const TS_RX_UOFF:Int=16
+const TS_TX_UOFF:Int=17
+const TS_RX_BUFS:Int=18
+const TS_TX_BUF:Int=19
+const TS_RX_AIDX:Int=20
+const TS_RX_LUSED:Int=21
+const TS_TX_AIDX:Int=22
+const TS_GW_MAC:Int=23
+const TS_CLI_IP:Int=24
+const TS_GW_IP:Int=25
+const TS_DST_IP:Int=26
+const TS_LPORT:Int=27
+const TS_DPORT:Int=28
+const TS_SND_NXT:Int=29
+const TS_SND_UNA:Int=30
+const TS_RCV_NXT:Int=31
+const TS_TCP_STATE:Int=32
+const TS_IP_ID:Int=33
+const TS_PEER_CLOSED:Int=34
+const TS_RX_HEAD:Int=35
+const TS_RX_TAIL:Int=36
+const TS_MODE:Int=37 // 1 = DHCP, 2 = TCP
+const TCP_STATE_OFF:U64=49152 // 12 * 4096
+const TCP_RXBUF_OFF:U64=53248 // 13 * 4096
+const TCP_RXBUF_CAP:Int=12288 // 3 * 4096
+const ERR_ENOENT:U64=0xFFFFFFFFFFFFFFFE
+const ERR_EAGAIN:U64=0xFFFFFFFFFFFFFFF5
+const ERR_EINVAL:U64=0xFFFFFFFFFFFFFFEA
+pub fn pack_mac(m:eth_arp.MacAddr)->U64{
+(m.b0.to[U64]()<<40)|(m.b1.to[U64]()<<32)|(m.b2.to[U64]()<<24)|(m.b3.to[U64]()<<16)|(m.b4.to[U64]()<<8)|m.b5.to[U64]()
+}
+pub fn unpack_mac(v:U64)->eth_arp.MacAddr{
+eth_arp.MacAddr{
+b0:((v>>40)&0xFF).to[U8](),
+b1:((v>>32)&0xFF).to[U8](),
+b2:((v>>24)&0xFF).to[U8](),
+b3:((v>>16)&0xFF).to[U8](),
+b4:((v>>8)&0xFF).to[U8](),
+b5:(v&0xFF).to[U8]()
+}
+}
+pub fn format_ipv4(v:U32)->Str{
+let a=(v>>24)&0xFF
+let b=(v>>16)&0xFF
+let c=(v>>8)&0xFF
+let d=v&0xFF
+"{a}.{b}.{c}.{d}"
+}
+pub fn init_netcfg(netcfg_pa:U64,testca_pa:U64,testca_sz:U64)!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(netcfg_pa)
+var i=0
+while i<32{
+p.offset(i).write_volatile(0)
+i+=1
+}
+p.offset(NC_TESTCA_PA).write_volatile(testca_pa)
+p.offset(NC_TESTCA_SZ).write_volatile(testca_sz)
+}
+}
+pub fn set_netcfg_mac(netcfg_pa:U64,mac:eth_arp.MacAddr)!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(netcfg_pa)
+p.offset(NC_MAC).write_volatile(pack_mac(mac))
+}
+}
+pub fn set_netcfg(netcfg_pa:U64,ip_u32:U32,mask_u32:U32,gw_u32:U32,dns_u32:U32,lease_secs:U32)->Bool!unsafe{
+let ip=udp_dhcp.u32_to_ipv4(ip_u32)
+let mask=udp_dhcp.u32_to_ipv4(mask_u32)
+let gw=udp_dhcp.u32_to_ipv4(gw_u32)
+if not eth_arp.is_valid_unicast_ip(ip)or not eth_arp.is_valid_unicast_ip(gw){
+return false
+}
+if udp_dhcp.mask_to_prefix_len(mask).is_err(){
+return false
+}
+if dns_u32!=0 and not eth_arp.is_valid_unicast_ip(udp_dhcp.u32_to_ipv4(dns_u32)){
+return false
+}
+if lease_secs==0{
+return false
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(netcfg_pa)
+p.offset(NC_IP).write_volatile(ip_u32.to[U64]())
+p.offset(NC_MASK).write_volatile(mask_u32.to[U64]())
+p.offset(NC_GW).write_volatile(gw_u32.to[U64]())
+p.offset(NC_DNS).write_volatile(dns_u32.to[U64]())
+p.offset(NC_LEASE).write_volatile(lease_secs.to[U64]())
+let g=p.offset(NC_GEN).read_volatile().wrap_add(1)
+p.offset(NC_GEN).write_volatile(g)
+p.offset(NC_VALID).write_volatile(1)
+}
+true
+}
+pub fn get_netcfg_addrs(netcfg_pa:U64)->Res[(eth_arp.Ipv4Addr,eth_arp.Ipv4Addr,eth_arp.Ipv4Addr,eth_arp.Ipv4Addr),Str]!unsafe{
+if netcfg_pa==0{
+return err("netcfg unavailable")
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(netcfg_pa)
+if p.offset(NC_VALID).read_volatile()==0{
+return err("network interface not configured")
+}
+let ip=udp_dhcp.u32_to_ipv4(p.offset(NC_IP).read_volatile().to[U32]())
+let mask=udp_dhcp.u32_to_ipv4(p.offset(NC_MASK).read_volatile().to[U32]())
+let gw=udp_dhcp.u32_to_ipv4(p.offset(NC_GW).read_volatile().to[U32]())
+let dns=udp_dhcp.u32_to_ipv4(p.offset(NC_DNS).read_volatile().to[U32]())
+ok((ip,mask,gw,dns))
+}
+}
+pub fn get_netcfg_host_str(netcfg_pa:U64,for_dns:Bool)->Str!unsafe{
+if netcfg_pa==0{
+return"*"
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(netcfg_pa)
+if p.offset(NC_VALID).read_volatile()==0{
+return"*"
+}
+let v=if for_dns{p.offset(NC_DNS).read_volatile().to[U32]()}else{p.offset(NC_GW).read_volatile().to[U32]()}
+if v==0{"*"}else{format_ipv4(v)}
+}
+}
+pub fn format_ip_status(netcfg_pa:U64)->Str!unsafe{
+match get_netcfg_addrs(netcfg_pa){
+ok(t)=>{
+let pfx=udp_dhcp.mask_to_prefix_len(t.1).unwrap_or(24)
+let ips=format_ipv4(udp_dhcp.ipv4_to_u32(t.0))
+let gws=format_ipv4(udp_dhcp.ipv4_to_u32(t.2))
+"IP_OK:{ips}/{pfx} gw={gws}"
+}
+err(_)=>"IP_UNCONFIGURED"
+}
+}
+fn save_vnet_state(st:Ptr[U64],n:net_live.LiveVirtioNet)!unsafe{
+unsafe{
+st.offset(TS_BAR0).write_volatile(n.bar0.to[U64]())
+st.offset(TS_IS_MODERN).write_volatile(if n.is_modern{1}else{0})
+st.offset(TS_MOD_COMMON).write_volatile(n.modern_common)
+st.offset(TS_MOD_NOTIFY).write_volatile(n.modern_notify)
+st.offset(TS_MOD_NMULT).write_volatile(n.modern_nmult)
+st.offset(TS_MOD_RX_NOFF).write_volatile(n.modern_rx_noff)
+st.offset(TS_MOD_TX_NOFF).write_volatile(n.modern_tx_noff)
+st.offset(TS_HDR_LEN).write_volatile(n.hdr_len.to[U64]())
+st.offset(TS_MAC).write_volatile(pack_mac(n.mac))
+st.offset(TS_RX_VQ).write_volatile(n.rx_vq)
+st.offset(TS_TX_VQ).write_volatile(n.tx_vq)
+st.offset(TS_RX_QSIZE).write_volatile(n.rx_qsize)
+st.offset(TS_TX_QSIZE).write_volatile(n.tx_qsize)
+st.offset(TS_RX_AOFF).write_volatile(n.rx_avail_off)
+st.offset(TS_TX_AOFF).write_volatile(n.tx_avail_off)
+st.offset(TS_RX_UOFF).write_volatile(n.rx_used_off)
+st.offset(TS_TX_UOFF).write_volatile(n.tx_used_off)
+st.offset(TS_RX_BUFS).write_volatile(n.rx_bufs)
+st.offset(TS_TX_BUF).write_volatile(n.tx_buf)
+st.offset(TS_RX_AIDX).write_volatile(n.rx_avail_idx.to[U64]())
+st.offset(TS_RX_LUSED).write_volatile(n.rx_last_used.to[U64]())
+st.offset(TS_TX_AIDX).write_volatile(n.tx_avail_idx.to[U64]())
+}
+}
+fn load_vnet_state(st:Ptr[U64])->Res[net_live.LiveVirtioNet,Str]!unsafe{
+unsafe{
+let bufs=st.offset(TS_RX_BUFS).read_volatile()
+var rx_model=virtqueue.new_virtqueue(4)?
+var i:U64=0
+while i<4{
+let _=virtqueue.submit_chain(mut rx_model,[(bufs+i*2048,2048,true)])?
+i+=1
+}
+ok(net_live.LiveVirtioNet{
+bar0:st.offset(TS_BAR0).read_volatile().to[U16](),
+is_modern:st.offset(TS_IS_MODERN).read_volatile()!=0,
+modern_common:st.offset(TS_MOD_COMMON).read_volatile(),
+modern_notify:st.offset(TS_MOD_NOTIFY).read_volatile(),
+modern_nmult:st.offset(TS_MOD_NMULT).read_volatile(),
+modern_rx_noff:st.offset(TS_MOD_RX_NOFF).read_volatile(),
+modern_tx_noff:st.offset(TS_MOD_TX_NOFF).read_volatile(),
+hdr_len:st.offset(TS_HDR_LEN).read_volatile().to[Int](),
+mac:unpack_mac(st.offset(TS_MAC).read_volatile()),
+rx_vq:st.offset(TS_RX_VQ).read_volatile(),
+tx_vq:st.offset(TS_TX_VQ).read_volatile(),
+rx_qsize:st.offset(TS_RX_QSIZE).read_volatile(),
+tx_qsize:st.offset(TS_TX_QSIZE).read_volatile(),
+rx_avail_off:st.offset(TS_RX_AOFF).read_volatile(),
+tx_avail_off:st.offset(TS_TX_AOFF).read_volatile(),
+rx_used_off:st.offset(TS_RX_UOFF).read_volatile(),
+tx_used_off:st.offset(TS_TX_UOFF).read_volatile(),
+rx_bufs:bufs,
+tx_buf:st.offset(TS_TX_BUF).read_volatile(),
+rx_avail_idx:st.offset(TS_RX_AIDX).read_volatile().to[U16](),
+rx_last_used:st.offset(TS_RX_LUSED).read_volatile().to[U16](),
+tx_avail_idx:st.offset(TS_TX_AIDX).read_volatile().to[U16](),
+rx_model:rx_model,
+resets:0
+})
+}
+}
+/// Keeps a `LiveNic` between two doorbell calls: VirtIO-net in the `TS_*` words, an e1000e in its own state page.
+fn nic_persist(st:Ptr[U64],nic:net_live.LiveNic)!unsafe{
+match nic{
+Virtio(n)=>save_vnet_state(st,n)
+E1000e(e)=>e1000e_live.save_e1000e(e)
+}
+}
+/// Takes up the `LiveNic` that `nic_persist` kept (a VirtIO-net is rebuilt from the `TS_*` words, an e1000e from its state page).
+fn nic_restore(st:Ptr[U64],kind:U64,handle:U64)->Res[net_live.LiveNic,Str]!unsafe{
+if kind==net_live.NIC_KIND_VIRTIO{
+return ok(net_live.LiveNic.Virtio(load_vnet_state(st)?))
+}
+if kind==net_live.NIC_KIND_E1000E{
+return ok(net_live.LiveNic.E1000e(e1000e_live.load_e1000e(handle)?))
+}
+err("no supported live NIC")
+}
+/// Opens the NIC from the start (a VirtIO-net is set up again in the persistent DMA block; an e1000e keeps its rings, set up at boot).
+fn nic_fresh(tcp_pa:U64,kind:U64,handle:U64)->Res[net_live.LiveNic,Str]!ring0!unsafe{
+if kind==net_live.NIC_KIND_VIRTIO{
+var tpm=buddy.new_buddy(tcp_pa,4).unwrap()
+return ok(net_live.LiveNic.Virtio(net_live.init_virtio_net(mut tpm,handle)?))
+}
+if kind==net_live.NIC_KIND_E1000E{
+return ok(net_live.LiveNic.E1000e(e1000e_live.load_e1000e(handle)?))
+}
+err("no supported live NIC")
+}
+fn read_bytes_ipc(phys:U64,len:Int)->Bytes!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(phys)
+var b=bytebuf.new()
+var i=0
+while i<len{
+b.push(p.offset(i).read_volatile().to[Int]())
+i+=1
+}
+b.finish()
+}
+}
+fn write_bytes_ipc(ipc_pa:U64,offset:Int,bs:Bytes)->Int!unsafe{
+let n=syscall.clamp_ipc_out(offset,bs.len())
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(ipc_pa+offset.to[U64]())
+var i=0
+while i<n{
+p.offset(i).write_volatile(bs.byte_at(i).to[U8]())
+i+=1
+}
+}
+n
+}
+fn rxbuf_push(tcp_pa:U64,st:Ptr[U64],data:Bytes)!unsafe{
+unsafe{
+let buf:Ptr[U8]=Ptr.from_addr(tcp_pa+TCP_RXBUF_OFF)
+var head=st.offset(TS_RX_HEAD).read_volatile().to[Int]()
+var tail=st.offset(TS_RX_TAIL).read_volatile().to[Int]()
+var i=0
+while i<data.len(){
+let next_tail=(tail+1)%TCP_RXBUF_CAP
+if next_tail==head{
+break
+}
+buf.offset(tail).write_volatile(data.byte_at(i).to[U8]())
+tail=next_tail
+i+=1
+}
+st.offset(TS_RX_TAIL).write_volatile(tail.to[U64]())
+}
+}
+fn rxbuf_avail(st:Ptr[U64])->Int!unsafe{
+unsafe{
+let head=st.offset(TS_RX_HEAD).read_volatile().to[Int]()
+let tail=st.offset(TS_RX_TAIL).read_volatile().to[Int]()
+if tail>=head{tail-head}else{TCP_RXBUF_CAP-head+tail}
+}
+}
+fn rxbuf_pop(tcp_pa:U64,st:Ptr[U64],max_len:Int)->Bytes!unsafe{
+unsafe{
+let buf:Ptr[U8]=Ptr.from_addr(tcp_pa+TCP_RXBUF_OFF)
+var head=st.offset(TS_RX_HEAD).read_volatile().to[Int]()
+let tail=st.offset(TS_RX_TAIL).read_volatile().to[Int]()
+var out=bytebuf.new()
+var n=0
+while head!=tail and n<max_len{
+out.push(buf.offset(head).read_volatile().to[Int]())
+head=(head+1)%TCP_RXBUF_CAP
+n+=1
+}
+st.offset(TS_RX_HEAD).write_volatile(head.to[U64]())
+out.finish()
+}
+}
+fn send_tcp_seg(mut nic:net_live.LiveNic,st:Ptr[U64],gw_mac:eth_arp.MacAddr,cli_ip:eth_arp.Ipv4Addr,dst_ip:eth_arp.Ipv4Addr,seg:tcp.TcpSegment)!ring0!unsafe{
+unsafe{
+let ip_id=st.offset(TS_IP_ID).read_volatile().to[U16]()
+st.offset(TS_IP_ID).write_volatile(ip_id.wrap_add(1).to[U64]())
+match tcp.encode_tcp(cli_ip,dst_ip,seg){
+ok(t)=>{
+match ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:ip_id,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_TCP,src:cli_ip,dst:dst_ip,payload:t}){
+ok(ip_p)=>{
+match eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:net_live.nic_mac(nic),ethertype:eth_arp.ETH_TYPE_IPV4,payload:ip_p}){
+ok(ef)=>{
+let _=net_live.nic_tx(mut nic,ef)
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+}
+}
+fn load_tcp_conn(st:Ptr[U64])->tcp.TcpConn!unsafe{
+unsafe{
+let cli_ip=udp_dhcp.u32_to_ipv4(st.offset(TS_CLI_IP).read_volatile().to[U32]())
+let dst_ip=udp_dhcp.u32_to_ipv4(st.offset(TS_DST_IP).read_volatile().to[U32]())
+let lport=st.offset(TS_LPORT).read_volatile().to[U16]()
+let dport=st.offset(TS_DPORT).read_volatile().to[U16]()
+var c=tcp.new_tcp_client_4tuple(cli_ip,lport,dst_ip,dport,st.offset(TS_SND_UNA).read_volatile().to[U32]())
+c.snd_nxt=st.offset(TS_SND_NXT).read_volatile().to[U32]()
+c.snd_una=st.offset(TS_SND_UNA).read_volatile().to[U32]()
+c.rcv_nxt=st.offset(TS_RCV_NXT).read_volatile().to[U32]()
+let st_code=st.offset(TS_TCP_STATE).read_volatile()
+c.state=if st_code==1{tcp.TcpState.Established}else if st_code==2{tcp.TcpState.CloseWait}else if st_code==3{tcp.TcpState.FinWait1}else{tcp.TcpState.Closed}
+c
+}
+}
+fn save_tcp_conn(st:Ptr[U64],c:tcp.TcpConn)!unsafe{
+unsafe{
+st.offset(TS_SND_NXT).write_volatile(c.snd_nxt.to[U64]())
+st.offset(TS_SND_UNA).write_volatile(c.snd_una.to[U64]())
+st.offset(TS_RCV_NXT).write_volatile(c.rcv_nxt.to[U64]())
+let code:U64=match c.state{
+Established=>1
+CloseWait=>2
+FinWait1=>3
+_=>0
+}
+st.offset(TS_TCP_STATE).write_volatile(code)
+if c.state==tcp.TcpState.CloseWait or c.state==tcp.TcpState.Closed or c.state==tcp.TcpState.TimeWait{
+st.offset(TS_PEER_CLOSED).write_volatile(1)
+}
+}
+}
+fn poll_dhcp_rx(mut nic:net_live.LiveNic,max_frames:Int,spins:Int)->Opt[Bytes]!ring0!unsafe{
+var t=0
+while t<max_frames{
+match net_live.nic_rx_poll(mut nic,spins){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_IPV4{
+match ipv4_icmp.decode_ipv4(ef.payload){
+ok(ip)=>{
+if ip.proto==ipv4_icmp.PROTO_UDP{
+match udp_dhcp.decode_udp(ip.src,ip.dst,ip.payload){
+ok(up)=>{
+if up.dst_port==udp_dhcp.DHCP_CLIENT_PORT{
+return some(up.payload)
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>return none
+}
+t+=1
+}
+none
+}
+/// Dispatch Phase 27 network doorbell ops 85..90.
+pub fn dispatch_net_ext(netcfg_pa:U64,tcp_pa:U64,net_kind:U64,net_handle:U64,ipc_pa:U64,op:U64,l0:U64,l1:U64)->U64!ring0!unsafe{
+if netcfg_pa==0 or tcp_pa==0{
+return ERR_EINVAL
+}
+unsafe{
+// Op 85: IPC_NETCFG_GET -> writes 8 U64s (valid, ip, mask, gw, dns, lease, gen, mac) to IPC+64
+if op==85{
+let nc:Ptr[U64]=Ptr.from_addr(netcfg_pa)
+// If MAC is not yet cached and a NIC is present, initialize briefly to capture MAC
+if nc.offset(NC_MAC).read_volatile()==0 and net_kind!=net_live.NIC_KIND_NONE and net_handle!=0{
+match nic_fresh(tcp_pa,net_kind,net_handle){
+ok(n)=>{
+nc.offset(NC_MAC).write_volatile(pack_mac(net_live.nic_mac(n)))
+let st:Ptr[U64]=Ptr.from_addr(tcp_pa+TCP_STATE_OFF)
+nic_persist(st,n)
+st.offset(TS_ACTIVE).write_volatile(1)
+st.offset(TS_MODE).write_volatile(1)
+}
+err(_)=>{}
+}
+}
+let dst:Ptr[U64]=Ptr.from_addr(ipc_pa+64)
+var i=0
+while i<8{
+dst.offset(i).write_volatile(nc.offset(i).read_volatile())
+i+=1
+}
+return 64
+}
+// Op 86: IPC_NETCFG_SET -> reads 5 U64s (ip, mask, gw, dns, lease) from IPC+256
+if op==86{
+let src:Ptr[U64]=Ptr.from_addr(ipc_pa+256)
+let ip_u32=src.offset(0).read_volatile().to[U32]()
+let mask_u32=src.offset(1).read_volatile().to[U32]()
+let gw_u32=src.offset(2).read_volatile().to[U32]()
+let dns_u32=src.offset(3).read_volatile().to[U32]()
+let lease_u32=src.offset(4).read_volatile().to[U32]()
+return if set_netcfg(netcfg_pa,ip_u32,mask_u32,gw_u32,dns_u32,lease_u32){0}else{ERR_EINVAL}
+}
+// Op 87: IPC_NET_DHCP_IO (l0=0: TX DHCP payload at IPC+256 len l1 then poll RX; l0=1: poll RX only; l0=2: read MAC)
+if op==87{
+if net_kind==net_live.NIC_KIND_NONE or net_handle==0{
+return ERR_EINVAL
+}
+let st:Ptr[U64]=Ptr.from_addr(tcp_pa+TCP_STATE_OFF)
+if l0==2{
+match nic_fresh(tcp_pa,net_kind,net_handle){
+ok(n)=>{
+nic_persist(st,n)
+st.offset(TS_ACTIVE).write_volatile(1)
+st.offset(TS_MODE).write_volatile(1)
+set_netcfg_mac(netcfg_pa,net_live.nic_mac(n))
+return pack_mac(net_live.nic_mac(n))
+}
+err(_)=>return ERR_EINVAL
+}
+}
+var nic=if st.offset(TS_ACTIVE).read_volatile()!=0 and st.offset(TS_MODE).read_volatile()==1{
+match nic_restore(st,net_kind,net_handle){
+ok(n)=>n
+err(_)=>return ERR_EINVAL
+}
+}else{
+match nic_fresh(tcp_pa,net_kind,net_handle){
+ok(n)=>{
+nic_persist(st,n)
+st.offset(TS_ACTIVE).write_volatile(1)
+st.offset(TS_MODE).write_volatile(1)
+set_netcfg_mac(netcfg_pa,net_live.nic_mac(n))
+n
+}
+err(_)=>return ERR_EINVAL
+}
+}
+if l0==0{
+if l1<240 or l1>576{
+return ERR_EINVAL
+}
+let payload=read_bytes_ipc(ipc_pa+256,l1.to[Int]())
+let zero_ip=eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
+let bcast_ip=eth_arp.Ipv4Addr{a:255,b:255,c:255,d:255}
+let u=match udp_dhcp.encode_udp(zero_ip,bcast_ip,udp_dhcp.UdpPacket{src_port:udp_dhcp.DHCP_CLIENT_PORT,dst_port:udp_dhcp.DHCP_SERVER_PORT,payload:payload}){
+ok(b)=>b
+err(_)=>return ERR_EINVAL
+}
+let ip_id=st.offset(TS_IP_ID).read_volatile().to[U16]()
+st.offset(TS_IP_ID).write_volatile(ip_id.wrap_add(1).to[U64]())
+let ip_p=match ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:ip_id,flags_frag:0,ttl:64,proto:ipv4_icmp.PROTO_UDP,src:zero_ip,dst:bcast_ip,payload:u}){
+ok(b)=>b
+err(_)=>return ERR_EINVAL
+}
+let ef=match eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:net_live.nic_mac(nic),ethertype:eth_arp.ETH_TYPE_IPV4,payload:ip_p}){
+ok(b)=>b
+err(_)=>return ERR_EINVAL
+}
+let _=net_live.nic_tx(mut nic,ef)
+}
+let rx_res=poll_dhcp_rx(mut nic,8,2000000)
+nic_persist(st,nic)
+match rx_res{
+some(resp)=>{
+let n=write_bytes_ipc(ipc_pa,64,resp)
+return n.to[U64]()
+}
+none=>return ERR_EAGAIN
+}
+}
+// Op 88: IPC_NET_TCP_OPEN (l0=dst_ip_u32 or 0 for gw, l1=dst_port)
+if op==88{
+if net_kind==net_live.NIC_KIND_NONE or net_handle==0 or l1==0 or l1>65535{
+return ERR_EINVAL
+}
+let cfg=match get_netcfg_addrs(netcfg_pa){
+ok(t)=>t
+err(_)=>return ERR_EINVAL
+}
+let cli_ip=cfg.0
+let gw_ip=cfg.2
+let dst_ip=if l0==0{gw_ip}else{udp_dhcp.u32_to_ipv4(l0.to[U32]())}
+let dst_port=l1.to[U16]()
+let st:Ptr[U64]=Ptr.from_addr(tcp_pa+TCP_STATE_OFF)
+var nic=match nic_fresh(tcp_pa,net_kind,net_handle){
+ok(n)=>n
+err(_)=>return ERR_EINVAL
+}
+let my_mac=net_live.nic_mac(nic)
+// Resolve gateway MAC via ARP
+let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:my_mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
+let _=net_live.nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap())
+var gw_mac=eth_arp.mac_broadcast()
+var got_mac=false
+var t=0
+while not got_mac and t<10{
+match net_live.nic_rx_poll(mut nic,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_ARP{
+match eth_arp.decode_arp(ef.payload){
+ok(ap)=>{
+if ap.oper==eth_arp.ARP_OP_REPLY and ap.spa==gw_ip{
+gw_mac=ap.sha
+got_mac=true
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+t+=1
+}
+if not got_mac{
+nic_persist(st,nic)
+return ERR_EINVAL
+}
+// 3-way TCP handshake with SipHash-2-4 ephemeral port + RFC 6528 ISN
+var r_tcp=net_live.init_net_rng()
+let lport=rng.ephemeral_port(mut r_tcp,cli_ip,dst_ip,dst_port)
+let isn=rng.tcp_isn(r_tcp,cli_ip,lport,dst_ip,dst_port,(x86.rdtsc()&0xFFFFFFFF).to[U32]())
+var conn=tcp.new_tcp_client_4tuple(cli_ip,lport,dst_ip,dst_port,isn)
+let syn=match tcp.tcp_connect(mut conn,0){
+ok(s)=>s
+err(_)=>return ERR_EINVAL
+}
+st.offset(TS_IP_ID).write_volatile(100)
+send_tcp_seg(mut nic,st,gw_mac,cli_ip,dst_ip,syn)
+var tick:U64=1
+while conn.state!=tcp.TcpState.Established and tick<20{
+match net_live.nic_rx_poll(mut nic,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_IPV4{
+match ipv4_icmp.decode_ipv4(ef.payload){
+ok(ip)=>{
+if ip.proto==ipv4_icmp.PROTO_TCP and ip.src==dst_ip{
+match tcp.decode_tcp(ip.src,ip.dst,ip.payload){
+ok(seg)=>{
+match tcp.tcp_on_segment_4tuple(mut conn,ip.src,ip.dst,seg,tick){
+some(rep)=>send_tcp_seg(mut nic,st,gw_mac,cli_ip,dst_ip,rep)
+none=>{}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>{}
+}
+tick+=1
+}
+if conn.state!=tcp.TcpState.Established{
+nic_persist(st,nic)
+st.offset(TS_ACTIVE).write_volatile(0)
+return ERR_EINVAL
+}
+nic_persist(st,nic)
+st.offset(TS_ACTIVE).write_volatile(1)
+st.offset(TS_MODE).write_volatile(2)
+st.offset(TS_GW_MAC).write_volatile(pack_mac(gw_mac))
+st.offset(TS_CLI_IP).write_volatile(udp_dhcp.ipv4_to_u32(cli_ip).to[U64]())
+st.offset(TS_GW_IP).write_volatile(udp_dhcp.ipv4_to_u32(gw_ip).to[U64]())
+st.offset(TS_DST_IP).write_volatile(udp_dhcp.ipv4_to_u32(dst_ip).to[U64]())
+st.offset(TS_LPORT).write_volatile(lport.to[U64]())
+st.offset(TS_DPORT).write_volatile(dst_port.to[U64]())
+st.offset(TS_PEER_CLOSED).write_volatile(0)
+st.offset(TS_RX_HEAD).write_volatile(0)
+st.offset(TS_RX_TAIL).write_volatile(0)
+save_tcp_conn(st,conn)
+return 0
+}
+// Op 89: IPC_NET_TCP_IO (l0=0: SEND len l1 from IPC+256; l0=1: RECV up to l1 into IPC+64; l0=2: CLOSE)
+if op==89{
+let st:Ptr[U64]=Ptr.from_addr(tcp_pa+TCP_STATE_OFF)
+if st.offset(TS_ACTIVE).read_volatile()==0 or st.offset(TS_MODE).read_volatile()!=2{
+return ERR_EINVAL
+}
+var nic=match nic_restore(st,net_kind,net_handle){
+ok(n)=>n
+err(_)=>return ERR_EINVAL
+}
+var conn=load_tcp_conn(st)
+let gw_mac=unpack_mac(st.offset(TS_GW_MAC).read_volatile())
+let cli_ip=conn.local_ip
+let dst_ip=conn.remote_ip
+if l0==0{
+// SEND
+if l1==0 or l1>1024 or conn.state!=tcp.TcpState.Established{
+return ERR_EINVAL
+}
+let data=read_bytes_ipc(ipc_pa+256,l1.to[Int]())
+let dseg=match tcp.tcp_send_data(mut conn,data,1){
+ok(s)=>s
+err(_)=>return ERR_EINVAL
+}
+send_tcp_seg(mut nic,st,gw_mac,cli_ip,dst_ip,dseg)
+// Pump RX until our segment is ACKed (also buffering any incoming peer data!)
+var tick:U64=2
+while conn.pending_tx.is_some()and tick<24{
+match net_live.nic_rx_poll(mut nic,1500000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_IPV4{
+match ipv4_icmp.decode_ipv4(ef.payload){
+ok(ip)=>{
+if ip.proto==ipv4_icmp.PROTO_TCP and ip.src==dst_ip{
+match tcp.decode_tcp(ip.src,ip.dst,ip.payload){
+ok(seg)=>{
+match tcp.tcp_on_segment_4tuple(mut conn,ip.src,ip.dst,seg,tick){
+some(rep)=>send_tcp_seg(mut nic,st,gw_mac,cli_ip,dst_ip,rep)
+none=>{}
+}
+if conn.recv_buf.len()>0{
+rxbuf_push(tcp_pa,st,conn.recv_buf)
+conn.recv_buf=Bytes.of([])
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>{
+match tcp.tcp_poll_timer(mut conn,tick){
+some(re)=>send_tcp_seg(mut nic,st,gw_mac,cli_ip,dst_ip,re)
+none=>{}
+}
+}
+}
+tick+=1
+}
+nic_persist(st,nic)
+save_tcp_conn(st,conn)
+return if conn.pending_tx.is_none(){l1}else{ERR_EAGAIN}
+}
+if l0==1{
+// RECV
+let want=if l1==0 or l1>3500{3500}else{l1.to[Int]()}
+if rxbuf_avail(st)==0 and st.offset(TS_PEER_CLOSED).read_volatile()==0{
+var polls=0
+while polls<12 and rxbuf_avail(st)<want and st.offset(TS_PEER_CLOSED).read_volatile()==0{
+let spin_lim=if rxbuf_avail(st)>0{200000}else{2000000}
+match net_live.nic_rx_poll(mut nic,spin_lim){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_IPV4{
+match ipv4_icmp.decode_ipv4(ef.payload){
+ok(ip)=>{
+if ip.proto==ipv4_icmp.PROTO_TCP and ip.src==dst_ip{
+match tcp.decode_tcp(ip.src,ip.dst,ip.payload){
+ok(seg)=>{
+match tcp.tcp_on_segment_4tuple(mut conn,ip.src,ip.dst,seg,polls.to[U64]()+1){
+some(rep)=>send_tcp_seg(mut nic,st,gw_mac,cli_ip,dst_ip,rep)
+none=>{}
+}
+if conn.recv_buf.len()>0{
+rxbuf_push(tcp_pa,st,conn.recv_buf)
+conn.recv_buf=Bytes.of([])
+}
+if conn.state==tcp.TcpState.CloseWait or conn.state==tcp.TcpState.Closed or conn.state==tcp.TcpState.TimeWait{
+st.offset(TS_PEER_CLOSED).write_volatile(1)
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>{
+if rxbuf_avail(st)>0{
+break
+}
+}
+}
+polls+=1
+}
+}
+nic_persist(st,nic)
+save_tcp_conn(st,conn)
+if rxbuf_avail(st)>0{
+let chunk=rxbuf_pop(tcp_pa,st,want)
+let n=write_bytes_ipc(ipc_pa,64,chunk)
+return n.to[U64]()
+}
+if st.offset(TS_PEER_CLOSED).read_volatile()!=0{
+return 0
+}
+return ERR_EAGAIN
+}
+if l0==2{
+// CLOSE
+match tcp.tcp_close(mut conn,1){
+ok(fseg)=>send_tcp_seg(mut nic,st,gw_mac,cli_ip,dst_ip,fseg)
+err(_)=>{}
+}
+// An e1000e keeps its ring positions in its state page: the FIN just sent moved them, and the next open reads them from there
+nic_persist(st,nic)
+st.offset(TS_ACTIVE).write_volatile(0)
+st.offset(TS_MODE).write_volatile(0)
+return 0
+}
+return ERR_EINVAL
+}
+// Op 90: IPC_NET_TEST_CA -> reads optional test-only CA cert DER from ESP slot 41
+if op==90{
+let nc:Ptr[U64]=Ptr.from_addr(netcfg_pa)
+let ca_pa=nc.offset(NC_TESTCA_PA).read_volatile()
+let ca_sz=nc.offset(NC_TESTCA_SZ).read_volatile().to[Int]()
+if ca_pa==0 or ca_sz<=0 or ca_sz>3800{
+return ERR_ENOENT
+}
+let src:Ptr[U8]=Ptr.from_addr(ca_pa)
+let dst:Ptr[U8]=Ptr.from_addr(ipc_pa+64)
+var i=0
+while i<ca_sz{
+dst.offset(i).write_volatile(src.offset(i).read_volatile())
+i+=1
+}
+return ca_sz.to[U64]()
+}
+ERR_EINVAL
+}
+}

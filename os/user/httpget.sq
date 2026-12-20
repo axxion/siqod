@@ -1,0 +1,1109 @@
+// SiqodOS Ring 3 HTTP/1.1 & TLS 1.3 HTTPS GET client (`--target x86_64-none --base 0x8000400000`).
+// Uses kernel `netcfg` (op 85) + persistent TCP stream (ops 88/89) + `std.crypto` TLS 1.3 with strict X.509 verification.
+// Modes (passed as shell arg):
+//   http <port> <path>          : plain HTTP/1.1 GET to configured gateway
+//   https <port> <path>         : TLS 1.3 HTTPS GET with production trust store (empty -> rejects untrusted certs)
+//   https-testca <port> <path>  : TLS 1.3 HTTPS GET trusting ONLY the test-harness CA in ESP slot 41 (op 90)
+//   https-badhost <port> <path> : TLS 1.3 HTTPS GET with test CA but wrong expected hostname (must fail cert verify)
+use std.bytebuf
+use std.crypto
+const IPC:U64=0x0000008000FF0000
+const ERR_EAGAIN:U64=0xFFFFFFFFFFFFFFF5
+const TLS_REC_CCS:Int=20
+const TLS_REC_ALERT:Int=21
+const TLS_REC_HANDSHAKE:Int=22
+const TLS_REC_APP:Int=23
+const TLS_HS_CLIENT_HELLO:Int=1
+const TLS_HS_SERVER_HELLO:Int=2
+const TLS_HS_NEW_SESSION_TICKET:Int=4
+const TLS_HS_ENC_EXT:Int=8
+const TLS_HS_CERTIFICATE:Int=11
+const TLS_HS_CERT_VERIFY:Int=15
+const TLS_HS_FINISHED:Int=20
+const TLS_SUITE_AES_128_GCM:Int=0x1301
+const TLS_SUITE_CHACHA20:Int=0x1303
+const PUBKEY_NONE:Int=0
+const PUBKEY_EC_P256:Int=1
+const PUBKEY_RSA:Int=2
+const PUBKEY_ED25519:Int=3
+fn ipc_call(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn ipc_write_bytes(off:U64,bs:Bytes)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<bs.len(){
+p.offset(i).write_volatile(bs.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_read_bytes(off:U64,len:Int)->Bytes!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var b=bytebuf.new()
+var i=0
+while i<len{
+b.push(p.offset(i).read_volatile().to[Int]())
+i+=1
+}
+b.finish()
+}
+}
+fn fmt_ip(v:U32)->Str{
+let a=(v>>24)&0xFF
+let b=(v>>16)&0xFF
+let c=(v>>8)&0xFF
+let d=v&0xFF
+"{a}.{b}.{c}.{d}"
+}
+fn bytes_slice(b:Bytes,start:Int,len:Int)->Bytes{
+if start<0 or len<=0 or start+len>b.len(){
+return Bytes.of([])
+}
+var out=bytebuf.new()
+var i=0
+while i<len{
+out.push(b.byte_at(start+i))
+i+=1
+}
+out.finish()
+}
+fn bytes_concat(a:Bytes,b:Bytes)->Bytes{
+var out=bytebuf.new()
+out.put_bytes(a)
+out.put_bytes(b)
+out.finish()
+}
+fn bytes_eq(a:Bytes,b:Bytes)->Bool{
+if a.len()!=b.len(){
+return false
+}
+var i=0
+while i<a.len(){
+if a.byte_at(i)!=b.byte_at(i){
+return false
+}
+i+=1
+}
+true
+}
+fn sha256_hex(data:Bytes)->Str{
+let d=crypto.sha256(data)
+let hex="0123456789abcdef"
+var b=bytebuf.new()
+var i=0
+while i<d.len(){
+let v=d.byte_at(i)
+b.push(hex.byte_at((v>>4)&0xF))
+b.push(hex.byte_at(v&0xF))
+i+=1
+}
+b.finish().text().unwrap_or("")
+}
+fn split_words(s:Str)->List[Str]{
+var out:List[Str]=[]
+var i=0
+let n=s.byte_len()
+while i<n{
+while i<n and s.byte_at(i)==32{
+i+=1
+}
+if i>=n{
+break
+}
+var b=bytebuf.new()
+while i<n and s.byte_at(i)!=32{
+b.push(s.byte_at(i))
+i+=1
+}
+out.push(b.finish().text().unwrap_or(""))
+}
+out
+}
+fn parse_uint(s:Str)->Int{
+var acc=0
+var i=0
+while i<s.byte_len(){
+let c=s.byte_at(i)
+if c<48 or c>57{
+break
+}
+acc=acc*10+(c-48)
+i+=1
+}
+acc
+}
+fn ascii_lower(c:Int)->Int{
+if c>=65 and c<=90{c+32}else{c}
+}
+fn ascii_eq_ci(a:Str,b:Str)->Bool{
+if a.byte_len()!=b.byte_len(){
+return false
+}
+var i=0
+while i<a.byte_len(){
+if ascii_lower(a.byte_at(i))!=ascii_lower(b.byte_at(i)){
+return false
+}
+i+=1
+}
+true
+}
+fn parse_ipv4_literal(host:Str)->Opt[Bytes]{
+var out=bytebuf.new()
+var parts=0
+var cur=0
+var digits=0
+var i=0
+while i<host.byte_len(){
+let c=host.byte_at(i)
+if c==46{
+if digits==0 or cur>255{
+return none
+}
+out.push(cur)
+parts+=1
+cur=0
+digits=0
+}else if c>=48 and c<=57{
+cur=cur*10+(c-48)
+digits+=1
+if digits>3 or cur>255{
+return none
+}
+}else{
+return none
+}
+i+=1
+}
+if digits==0 or cur>255 or parts!=3{
+return none
+}
+out.push(cur)
+some(out.finish())
+}
+// ---- TCP stream helpers over ops 88 / 89 ----
+fn tcp_send_all(data:Bytes)->Bool!unsafe!io{
+var off=0
+while off<data.len(){
+let clen=if data.len()-off>1024{1024}else{data.len()-off}
+let chunk=bytes_slice(data,off,clen)
+ipc_write_bytes(256,chunk)
+let rc=ipc_call(89,0,clen.to[U64]())
+if rc!=clen.to[U64](){
+return false
+}
+off+=clen
+}
+true
+}
+fn tcp_recv_chunk(max_len:Int)->(Int,Bytes)!unsafe!io{
+let rc=ipc_call(89,1,max_len.to[U64]())
+if rc==0{
+return(0,Bytes.of([]))
+}
+if rc==ERR_EAGAIN{
+return(-1,Bytes.of([]))
+}
+if rc>=0xFFFFFFFFFFFFFF00{
+return(-2,Bytes.of([]))
+}
+(rc.to[Int](),ipc_read_bytes(64,rc.to[Int]()))
+}
+// ---- HTTP/1.1 response parser ----
+fn find_crlfcrlf(raw:Bytes)->Int{
+var i=0
+while i+3<raw.len(){
+if raw.byte_at(i)==13 and raw.byte_at(i+1)==10 and raw.byte_at(i+2)==13 and raw.byte_at(i+3)==10{
+return i
+}
+i+=1
+}
+-1
+}
+fn decode_chunked(raw:Bytes)->Res[Bytes,Str]{
+var out=bytebuf.new()
+var pos=0
+while pos<raw.len(){
+var le=pos
+while le+1<raw.len()and not(raw.byte_at(le)==13 and raw.byte_at(le+1)==10){
+le+=1
+}
+if le+1>=raw.len(){
+return err("chunked:no_crlf")
+}
+var csz=0
+var k=pos
+while k<le{
+let c=ascii_lower(raw.byte_at(k))
+if c==59 or c==32{
+break
+}
+if c>=48 and c<=57{
+csz=csz*16+(c-48)
+}else if c>=97 and c<=102{
+csz=csz*16+(c-87)
+}else{
+return err("chunked:bad_hex")
+}
+k+=1
+}
+pos=le+2
+if csz==0{
+return ok(out.finish())
+}
+if pos+csz+2>raw.len(){
+return err("chunked:trunc")
+}
+out.put_bytes(bytes_slice(raw,pos,csz))
+pos+=csz+2
+}
+ok(out.finish())
+}
+fn parse_http(raw:Bytes)->Res[(Int,Bytes),Str]{
+let hend=find_crlfcrlf(raw)
+if hend<12{
+return err("http:no_hdr_end")
+}
+let hs=bytes_slice(raw,0,hend).text().unwrap_or("")
+if not hs.starts_with("HTTP/1."){
+return err("http:bad_status_line")
+}
+var sp=0
+while sp<hs.byte_len()and hs.byte_at(sp)!=32{
+sp+=1
+}
+if sp+4>hs.byte_len(){
+return err("http:short_status")
+}
+let status=parse_uint(bytes_slice(raw,sp+1,3).text().unwrap_or(""))
+let raw_body=bytes_slice(raw,hend+4,raw.len()-(hend+4))
+var lb=bytebuf.new()
+var i=0
+while i<hend{
+lb.push(ascii_lower(raw.byte_at(i)))
+i+=1
+}
+let hl=lb.finish().text().unwrap_or("")
+let body=if hl.contains("transfer-encoding: chunked")or hl.contains("transfer-encoding:chunked"){decode_chunked(raw_body)?}else{raw_body}
+ok((status,body))
+}
+// ---- Minimal ASN.1 DER / X.509 verifier ----
+struct DerEl{
+tag:Int
+vstart:Int
+vlen:Int
+next:Int
+}
+fn der_read(b:Bytes,pos:Int,end:Int)->Res[DerEl,Str]{
+if pos>=end or pos+1>=end{
+return err("der:eof")
+}
+let tag=b.byte_at(pos)
+let l0=b.byte_at(pos+1)
+var vs=pos+2
+var vl=0
+if l0<0x80{
+vl=l0
+}else{
+let nb=l0&0x7F
+if nb==0 or nb>3 or pos+2+nb>end{
+return err("der:len")
+}
+var i=0
+while i<nb{
+vl=(vl<<8)|b.byte_at(pos+2+i)
+i+=1
+}
+vs=pos+2+nb
+}
+if vs+vl>end{
+return err("der:bounds")
+}
+ok(DerEl{tag:tag,vstart:vs,vlen:vl,next:vs+vl})
+}
+struct CertInfo{
+der:Bytes
+tbs:Bytes
+sig_oid:Bytes
+sig_bytes:Bytes
+pk_kind:Int
+pk_ec_ed:Bytes
+pk_n:Bytes
+pk_e:Bytes
+dns_names:List[Str]
+ip_addrs:List[Bytes]
+cn:Str
+}
+fn oid_ec_pk()->Bytes{Bytes.of([0x2A,0x86,0x48,0xCE,0x3D,0x02,0x01])}
+fn oid_p256()->Bytes{Bytes.of([0x2A,0x86,0x48,0xCE,0x3D,0x03,0x01,0x07])}
+fn oid_rsa()->Bytes{Bytes.of([0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x01])}
+fn oid_ed25519()->Bytes{Bytes.of([0x2B,0x65,0x70])}
+fn oid_ecdsa_sha256()->Bytes{Bytes.of([0x2A,0x86,0x48,0xCE,0x3D,0x04,0x03,0x02])}
+fn oid_rsa_sha256()->Bytes{Bytes.of([0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x0B])}
+fn oid_san()->Bytes{Bytes.of([0x55,0x1D,0x11])}
+fn oid_cn()->Bytes{Bytes.of([0x55,0x04,0x03])}
+fn strip_zero(b:Bytes)->Bytes{
+if b.len()>1 and b.byte_at(0)==0{bytes_slice(b,1,b.len()-1)}else{b}
+}
+fn extract_cn(b:Bytes,start:Int,end:Int)->Str{
+var pos=start
+while pos<end{
+let rdn=match der_read(b,pos,end){
+ok(e)=>e
+err(_)=>return""
+}
+if rdn.tag==0x31{
+var sp=rdn.vstart
+let se=rdn.vstart+rdn.vlen
+while sp<se{
+let atv=match der_read(b,sp,se){
+ok(e)=>e
+err(_)=>break
+}
+if atv.tag==0x30{
+let o=match der_read(b,atv.vstart,atv.vstart+atv.vlen){
+ok(e)=>e
+err(_)=>break
+}
+if o.tag==0x06 and bytes_eq(bytes_slice(b,o.vstart,o.vlen),oid_cn()){
+match der_read(b,o.next,atv.vstart+atv.vlen){
+ok(v)=>return bytes_slice(b,v.vstart,v.vlen).text().unwrap_or("")
+err(_)=>{}
+}
+}
+}
+sp=atv.next
+}
+}
+pos=rdn.next
+}
+""
+}
+fn parse_x509(der:Bytes)->Res[CertInfo,Str]{
+let root=der_read(der,0,der.len())?
+if root.tag!=0x30{
+return err("x509:seq")
+}
+let rend=root.vstart+root.vlen
+let tbs_el=der_read(der,root.vstart,rend)?
+let tbs_raw=bytes_slice(der,root.vstart,tbs_el.next-root.vstart)
+let sa_el=der_read(der,tbs_el.next,rend)?
+let soid_el=der_read(der,sa_el.vstart,sa_el.vstart+sa_el.vlen)?
+let sig_oid=bytes_slice(der,soid_el.vstart,soid_el.vlen)
+let sv_el=der_read(der,sa_el.next,rend)?
+if sv_el.tag!=0x03 or sv_el.vlen<2 or der.byte_at(sv_el.vstart)!=0{
+return err("x509:sigbits")
+}
+let sig_bytes=bytes_slice(der,sv_el.vstart+1,sv_el.vlen-1)
+var pos=tbs_el.vstart
+let tend=tbs_el.vstart+tbs_el.vlen
+let f0=der_read(der,pos,tend)?
+if f0.tag==0xA0{
+pos=f0.next
+}
+let f_ser=der_read(der,pos,tend)?
+let f_alg=der_read(der,f_ser.next,tend)?
+let f_iss=der_read(der,f_alg.next,tend)?
+let f_val=der_read(der,f_iss.next,tend)?
+let f_sub=der_read(der,f_val.next,tend)?
+let f_spki=der_read(der,f_sub.next,tend)?
+let cn=extract_cn(der,f_sub.vstart,f_sub.vstart+f_sub.vlen)
+let spki_end=f_spki.vstart+f_spki.vlen
+let pk_alg=der_read(der,f_spki.vstart,spki_end)?
+let pk_bits=der_read(der,pk_alg.next,spki_end)?
+if pk_bits.tag!=0x03 or pk_bits.vlen<2 or der.byte_at(pk_bits.vstart)!=0{
+return err("x509:pkbits")
+}
+let pk_raw=bytes_slice(der,pk_bits.vstart+1,pk_bits.vlen-1)
+let pk_oid_el=der_read(der,pk_alg.vstart,pk_alg.vstart+pk_alg.vlen)?
+let pk_oid=bytes_slice(der,pk_oid_el.vstart,pk_oid_el.vlen)
+var pk_kind=PUBKEY_NONE
+var pk_ec_ed=Bytes.of([])
+var pk_n=Bytes.of([])
+var pk_e=Bytes.of([])
+if bytes_eq(pk_oid,oid_ec_pk()){
+let ce=der_read(der,pk_oid_el.next,pk_alg.vstart+pk_alg.vlen)?
+if bytes_eq(bytes_slice(der,ce.vstart,ce.vlen),oid_p256()){
+pk_kind=PUBKEY_EC_P256
+pk_ec_ed=pk_raw
+}
+}else if bytes_eq(pk_oid,oid_ed25519()){
+pk_kind=PUBKEY_ED25519
+pk_ec_ed=pk_raw
+}else if bytes_eq(pk_oid,oid_rsa()){
+let rs=der_read(pk_raw,0,pk_raw.len())?
+let rn=der_read(pk_raw,rs.vstart,rs.vstart+rs.vlen)?
+let re=der_read(pk_raw,rn.next,rs.vstart+rs.vlen)?
+pk_kind=PUBKEY_RSA
+pk_n=strip_zero(bytes_slice(pk_raw,rn.vstart,rn.vlen))
+pk_e=strip_zero(bytes_slice(pk_raw,re.vstart,re.vlen))
+}
+var dns_names:List[Str]=[]
+var ip_addrs:List[Bytes]=[]
+var epos=f_spki.next
+while epos<tend{
+let ef=der_read(der,epos,tend)?
+if ef.tag==0xA3{
+let eseq=der_read(der,ef.vstart,ef.vstart+ef.vlen)?
+var xp=eseq.vstart
+let xe=eseq.vstart+eseq.vlen
+while xp<xe{
+let ee=der_read(der,xp,xe)?
+if ee.tag==0x30{
+let eo=der_read(der,ee.vstart,ee.vstart+ee.vlen)?
+if bytes_eq(bytes_slice(der,eo.vstart,eo.vlen),oid_san()){
+var ve=der_read(der,eo.next,ee.vstart+ee.vlen)?
+if ve.tag==0x01{
+ve=der_read(der,ve.next,ee.vstart+ee.vlen)?
+}
+if ve.tag==0x04{
+let ss=der_read(der,ve.vstart,ve.vstart+ve.vlen)?
+var sp=ss.vstart
+let se=ss.vstart+ss.vlen
+while sp<se{
+let gn=der_read(der,sp,se)?
+if gn.tag==0x82{
+dns_names.push(bytes_slice(der,gn.vstart,gn.vlen).text().unwrap_or(""))
+}else if gn.tag==0x87{
+ip_addrs.push(bytes_slice(der,gn.vstart,gn.vlen))
+}
+sp=gn.next
+}
+}
+}
+}
+xp=ee.next
+}
+}
+epos=ef.next
+}
+ok(CertInfo{der:der,tbs:tbs_raw,sig_oid:sig_oid,sig_bytes:sig_bytes,pk_kind:pk_kind,pk_ec_ed:pk_ec_ed,pk_n:pk_n,pk_e:pk_e,dns_names:dns_names,ip_addrs:ip_addrs,cn:cn})
+}
+fn verify_cert_sig(cert:CertInfo,issuer:CertInfo)->Bool{
+if issuer.pk_kind==PUBKEY_EC_P256 and bytes_eq(cert.sig_oid,oid_ecdsa_sha256()){
+return crypto.ecdsa_verify(crypto.Curve.P256,issuer.pk_ec_ed,crypto.sha256(cert.tbs),cert.sig_bytes)
+}
+if issuer.pk_kind==PUBKEY_RSA and bytes_eq(cert.sig_oid,oid_rsa_sha256()){
+return crypto.rsa_verify(issuer.pk_n,issuer.pk_e,crypto.Hash.Sha256,false,crypto.sha256(cert.tbs),cert.sig_bytes)
+}
+if issuer.pk_kind==PUBKEY_ED25519 and bytes_eq(cert.sig_oid,oid_ed25519()){
+return crypto.ed25519_verify(issuer.pk_ec_ed,cert.tbs,cert.sig_bytes)
+}
+false
+}
+fn verify_cert_host(cert:CertInfo,host:Str)->Bool{
+match parse_ipv4_literal(host){
+some(ipb)=>{
+for a in cert.ip_addrs{
+if bytes_eq(a,ipb){
+return true
+}
+}
+if cert.dns_names.is_empty()and cert.ip_addrs.is_empty()and cert.cn==host{
+return true
+}
+false
+}
+none=>{
+for d in cert.dns_names{
+if ascii_eq_ci(d,host){
+return true
+}
+}
+if cert.dns_names.is_empty()and cert.ip_addrs.is_empty()and ascii_eq_ci(cert.cn,host){
+return true
+}
+false
+}
+}
+}
+fn verify_chain(ders:List[Bytes],roots:List[Bytes],host:Str)->Res[CertInfo,Str]{
+if roots.is_empty(){
+return err("empty_trust_store")
+}
+if ders.is_empty(){
+return err("empty_chain")
+}
+let leaf=parse_x509(ders[0])?
+if not verify_cert_host(leaf,host){
+return err("hostname_mismatch")
+}
+var proots:List[CertInfo]=[]
+for rd in roots{
+match parse_x509(rd){
+ok(pc)=>proots.push(pc)
+err(_)=>{}
+}
+}
+if proots.is_empty(){
+return err("no_valid_roots")
+}
+for r in proots{
+if bytes_eq(leaf.der,r.der)or verify_cert_sig(leaf,r){
+return ok(leaf)
+}
+}
+if ders.len()>=2{
+let inter=parse_x509(ders[1])?
+if verify_cert_sig(leaf,inter){
+for r in proots{
+if bytes_eq(inter.der,r.der)or verify_cert_sig(inter,r){
+return ok(leaf)
+}
+}
+}
+}
+err("untrusted_cert")
+}
+// ---- TLS 1.3 client ----
+fn hkdf_label(secret:Bytes,label:Str,ctx:Bytes,length:Int)->Bytes{
+let fl="tls13 {label}".to_bytes()
+var info=bytebuf.new()
+info.put_u16_be(length)
+info.push(fl.len())
+info.put_bytes(fl)
+info.push(ctx.len())
+info.put_bytes(ctx)
+crypto.hkdf_expand(crypto.Hash.Sha256,secret,info.finish(),length)
+}
+fn derive_sec(secret:Bytes,label:Str,th:Bytes)->Bytes{
+hkdf_label(secret,label,th,32)
+}
+fn make_nonce(iv:Bytes,seq:U64)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<12{
+var v=iv.byte_at(i)
+if i>=4{
+let sh=((11-i)*8).to[U64]()
+v=v^(((seq>>sh)&0xFF).to[Int]())
+}
+b.push(v)
+i+=1
+}
+b.finish()
+}
+fn rec_wrap(rt:Int,p:Bytes)->Bytes{
+var b=bytebuf.new()
+b.push(rt)
+b.push(3)
+b.push(3)
+b.put_u16_be(p.len())
+b.put_bytes(p)
+b.finish()
+}
+fn hs_wrap(ht:Int,p:Bytes)->Bytes{
+var b=bytebuf.new()
+b.push(ht)
+b.push((p.len()>>16)&0xFF)
+b.push((p.len()>>8)&0xFF)
+b.push(p.len()&0xFF)
+b.put_bytes(p)
+b.finish()
+}
+fn make_seed(salt:U64,n:Int)->Bytes{
+var b=bytebuf.new()
+var s=salt^0x510D715012345678
+var i=0
+while i<n{
+s=s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+b.push(((s>>48)&0xFF).to[Int]())
+i+=1
+}
+b.finish()
+}
+fn run_https_get(gw_ip_str:Str,verify_host:Str,port:Int,path:Str,roots:List[Bytes],tick_seed:U64)->Res[(Int,Bytes),Str]!unsafe!io{
+if ipc_call(88,0,port.to[U64]())!=0{
+return err("tcp_open_failed")
+}
+let rnd=make_seed(tick_seed,32)
+let priv_k=make_seed(tick_seed.wrap_add(0x9E3779B97F4A7C15),32)
+let sid=make_seed(tick_seed.wrap_add(0xBF58476D1CE4E5B9),32)
+let pub_k=crypto.x25519_base(priv_k)
+// Build ClientHello
+var exts=bytebuf.new()
+if verify_host.byte_len()>0 and parse_ipv4_literal(verify_host).is_none(){
+let hb=verify_host.to_bytes()
+exts.put_u16_be(0x0000)
+exts.put_u16_be(hb.len()+5)
+exts.put_u16_be(hb.len()+3)
+exts.push(0)
+exts.put_u16_be(hb.len())
+exts.put_bytes(hb)
+}
+exts.put_u16_be(0x002B)
+exts.put_u16_be(3)
+exts.push(2)
+exts.put_u16_be(0x0304)
+exts.put_u16_be(0x000A)
+exts.put_u16_be(4)
+exts.put_u16_be(2)
+exts.put_u16_be(0x001D)
+exts.put_u16_be(0x000D)
+exts.put_u16_be(10)
+exts.put_u16_be(8)
+exts.put_u16_be(0x0403)
+exts.put_u16_be(0x0804)
+exts.put_u16_be(0x0401)
+exts.put_u16_be(0x0807)
+exts.put_u16_be(0x0033)
+exts.put_u16_be(38)
+exts.put_u16_be(36)
+exts.put_u16_be(0x001D)
+exts.put_u16_be(32)
+exts.put_bytes(pub_k)
+let ext_b=exts.finish()
+var chb=bytebuf.new()
+chb.put_u16_be(0x0303)
+chb.put_bytes(rnd)
+chb.push(32)
+chb.put_bytes(sid)
+chb.put_u16_be(4)
+chb.put_u16_be(TLS_SUITE_AES_128_GCM)
+chb.put_u16_be(TLS_SUITE_CHACHA20)
+chb.push(1)
+chb.push(0)
+chb.put_u16_be(ext_b.len())
+chb.put_bytes(ext_b)
+let ch=hs_wrap(TLS_HS_CLIENT_HELLO,chb.finish())
+var tr=crypto.hasher(crypto.Hash.Sha256)
+tr.update(ch)
+if not tcp_send_all(rec_wrap(TLS_REC_HANDSHAKE,ch)){
+let _=ipc_call(89,2,0)
+return err("tcp_send_ch")
+}
+var state=0 // 0=SH, 1=EE, 2=Cert, 3=CV, 4=Fin, 5=Connected, 6=Closed
+var cipher=crypto.Cipher.Aes128Gcm
+var hs_secret=Bytes.of([])
+var c_hs_t=Bytes.of([])
+var s_hs_t=Bytes.of([])
+var read_key=crypto.aead(crypto.Cipher.Aes128Gcm,Bytes.of([0]*16))
+var read_iv=Bytes.of([])
+var read_seq:U64=0
+var reading_enc=false
+var write_key=crypto.aead(crypto.Cipher.Aes128Gcm,Bytes.of([0]*16))
+var write_iv=Bytes.of([])
+var write_seq:U64=0
+var leaf_opt:Opt[CertInfo]=none
+var in_buf=Bytes.of([])
+var hs_buf=Bytes.of([])
+var app_recv=Bytes.of([])
+var http_sent=false
+var idle_rounds=0
+while state!=6 and idle_rounds<40{
+let r=tcp_recv_chunk(3000)
+if r.0==-2{
+break
+}
+if r.0==0{
+break
+}
+if r.0==-1{
+idle_rounds+=1
+continue
+}
+idle_rounds=0
+in_buf=bytes_concat(in_buf,r.1)
+while in_buf.len()>=5{
+let rtype=in_buf.byte_at(0)
+let rlen=in_buf.u16_be(3).unwrap()
+if rlen>16640{
+let _=ipc_call(89,2,0)
+return err("tls_rec_len")
+}
+if in_buf.len()<5+rlen{
+break
+}
+let hdr=bytes_slice(in_buf,0,5)
+let pay=bytes_slice(in_buf,5,rlen)
+in_buf=bytes_slice(in_buf,5+rlen,in_buf.len()-(5+rlen))
+if rtype==TLS_REC_CCS{
+continue
+}
+if rtype==TLS_REC_ALERT and not reading_enc{
+let _=ipc_call(89,2,0)
+return err("tls_plain_alert")
+}
+var inner_type=rtype
+var content=pay
+if reading_enc{
+if rtype!=TLS_REC_APP{
+let _=ipc_call(89,2,0)
+return err("tls_not_app_rec")
+}
+let nonce=make_nonce(read_iv,read_seq)
+read_seq+=1
+let pl=match read_key.open(nonce,hdr,pay){
+some(p)=>p
+none=>{
+let _=ipc_call(89,2,0)
+return err("tls_aead_fail")
+}
+}
+var end=pl.len()
+while end>0 and pl.byte_at(end-1)==0{
+end-=1
+}
+if end==0{
+let _=ipc_call(89,2,0)
+return err("tls_empty_inner")
+}
+inner_type=pl.byte_at(end-1)
+content=bytes_slice(pl,0,end-1)
+}
+if inner_type==TLS_REC_ALERT{
+if content.len()>=2 and content.byte_at(1)==0{
+state=6
+break
+}
+let _=ipc_call(89,2,0)
+return err("tls_fatal_alert")
+}else if inner_type==TLS_REC_APP{
+if state!=5{
+let _=ipc_call(89,2,0)
+return err("tls_early_app")
+}
+app_recv=bytes_concat(app_recv,content)
+}else if inner_type==TLS_REC_HANDSHAKE{
+hs_buf=bytes_concat(hs_buf,content)
+while hs_buf.len()>=4{
+let ht=hs_buf.byte_at(0)
+let hlen=(hs_buf.byte_at(1)<<16)|(hs_buf.byte_at(2)<<8)|hs_buf.byte_at(3)
+if hs_buf.len()<4+hlen{
+break
+}
+let msg=bytes_slice(hs_buf,0,4+hlen)
+let body=bytes_slice(hs_buf,4,hlen)
+hs_buf=bytes_slice(hs_buf,4+hlen,hs_buf.len()-(4+hlen))
+if state==0{
+if ht!=TLS_HS_SERVER_HELLO or body.len()<38{
+let _=ipc_call(89,2,0)
+return err("tls_bad_sh")
+}
+let sidl=body.byte_at(34)
+var pos=35+sidl
+if pos+5>body.len(){
+let _=ipc_call(89,2,0)
+return err("tls_sh_trunc")
+}
+let suite=body.u16_be(pos).unwrap()
+if suite==TLS_SUITE_AES_128_GCM{
+cipher=crypto.Cipher.Aes128Gcm
+}else if suite==TLS_SUITE_CHACHA20{
+cipher=crypto.Cipher.ChaCha20Poly1305
+}else{
+let _=ipc_call(89,2,0)
+return err("tls_bad_suite")
+}
+pos+=3
+let etot=body.u16_be(pos).unwrap()
+pos+=2
+let eend=pos+etot
+if eend>body.len(){
+let _=ipc_call(89,2,0)
+return err("tls_sh_ext")
+}
+var got13=false
+var peer_pub=Bytes.of([])
+while pos+4<=eend{
+let et=body.u16_be(pos).unwrap()
+let el=body.u16_be(pos+2).unwrap()
+pos+=4
+if pos+el>eend{
+break
+}
+if et==0x002B and el==2 and body.u16_be(pos).unwrap()==0x0304{
+got13=true
+}else if et==0x0033 and el>=36 and body.u16_be(pos).unwrap()==0x001D and body.u16_be(pos+2).unwrap()==32{
+peer_pub=bytes_slice(body,pos+4,32)
+}
+pos+=el
+}
+if not got13 or peer_pub.len()!=32{
+let _=ipc_call(89,2,0)
+return err("tls_sh_missing_ks")
+}
+let shared=crypto.x25519(priv_k,peer_pub)
+if crypto.equal(shared,Bytes.of([0]*32)){
+let _=ipc_call(89,2,0)
+return err("tls_x25519_zero")
+}
+tr.update(msg)
+let th=tr.digest()
+let z32=Bytes.of([0]*32)
+let eh=crypto.sha256(Bytes.of([]))
+let early=crypto.hkdf_extract(crypto.Hash.Sha256,z32,z32)
+let drv=derive_sec(early,"derived",eh)
+hs_secret=crypto.hkdf_extract(crypto.Hash.Sha256,drv,shared)
+c_hs_t=derive_sec(hs_secret,"c hs traffic",th)
+s_hs_t=derive_sec(hs_secret,"s hs traffic",th)
+let ksz=cipher.key_size()
+read_key=crypto.aead(cipher,hkdf_label(s_hs_t,"key",Bytes.of([]),ksz))
+read_iv=hkdf_label(s_hs_t,"iv",Bytes.of([]),12)
+read_seq=0
+reading_enc=true
+write_key=crypto.aead(cipher,hkdf_label(c_hs_t,"key",Bytes.of([]),ksz))
+write_iv=hkdf_label(c_hs_t,"iv",Bytes.of([]),12)
+write_seq=0
+state=1
+}else if state==1{
+if ht!=TLS_HS_ENC_EXT{
+let _=ipc_call(89,2,0)
+return err("tls_exp_ee")
+}
+tr.update(msg)
+state=2
+}else if state==2{
+if ht!=TLS_HS_CERTIFICATE or body.len()<4{
+let _=ipc_call(89,2,0)
+return err("tls_exp_cert")
+}
+let cl=body.byte_at(0)
+var pos=1+cl
+if pos+3>body.len(){
+let _=ipc_call(89,2,0)
+return err("tls_cert_len")
+}
+let llen=(body.byte_at(pos)<<16)|(body.byte_at(pos+1)<<8)|body.byte_at(pos+2)
+pos+=3
+let lend=pos+llen
+if lend>body.len(){
+let _=ipc_call(89,2,0)
+return err("tls_cert_ovf")
+}
+var ders:List[Bytes]=[]
+while pos+3<=lend{
+let dlen=(body.byte_at(pos)<<16)|(body.byte_at(pos+1)<<8)|body.byte_at(pos+2)
+pos+=3
+if pos+dlen+2>lend{
+let _=ipc_call(89,2,0)
+return err("tls_cert_entry")
+}
+ders.push(bytes_slice(body,pos,dlen))
+pos+=dlen
+let exl=body.u16_be(pos).unwrap()
+pos+=2+exl
+}
+match verify_chain(ders,roots,verify_host){
+ok(lc)=>leaf_opt=some(lc)
+err(ce)=>{
+let _=ipc_call(89,2,0)
+return err("cert:{ce}")
+}
+}
+tr.update(msg)
+state=3
+}else if state==3{
+if ht!=TLS_HS_CERT_VERIFY or body.len()<4{
+let _=ipc_call(89,2,0)
+return err("tls_exp_cv")
+}
+let scheme=body.u16_be(0).unwrap()
+let slen=body.u16_be(2).unwrap()
+if 4+slen!=body.len(){
+let _=ipc_call(89,2,0)
+return err("tls_cv_len")
+}
+let sig=bytes_slice(body,4,slen)
+let leaf=leaf_opt.unwrap()
+let th=tr.digest()
+var cvb=bytebuf.new()
+var s=0
+while s<64{
+cvb.push(0x20)
+s+=1
+}
+cvb.put_text("TLS 1.3, server CertificateVerify")
+cvb.push(0)
+cvb.put_bytes(th)
+let tv=cvb.finish()
+var ok_sig=false
+if scheme==0x0403 and leaf.pk_kind==PUBKEY_EC_P256{
+ok_sig=crypto.ecdsa_verify(crypto.Curve.P256,leaf.pk_ec_ed,crypto.sha256(tv),sig)
+}else if scheme==0x0804 and leaf.pk_kind==PUBKEY_RSA{
+ok_sig=crypto.rsa_verify(leaf.pk_n,leaf.pk_e,crypto.Hash.Sha256,true,crypto.sha256(tv),sig)
+}else if scheme==0x0401 and leaf.pk_kind==PUBKEY_RSA{
+ok_sig=crypto.rsa_verify(leaf.pk_n,leaf.pk_e,crypto.Hash.Sha256,false,crypto.sha256(tv),sig)
+}else if scheme==0x0807 and leaf.pk_kind==PUBKEY_ED25519{
+ok_sig=crypto.ed25519_verify(leaf.pk_ec_ed,tv,sig)
+}
+if not ok_sig{
+let _=ipc_call(89,2,0)
+return err("cert:cv_sig_invalid")
+}
+tr.update(msg)
+state=4
+}else if state==4{
+if ht!=TLS_HS_FINISHED or body.len()!=32{
+let _=ipc_call(89,2,0)
+return err("tls_exp_fin")
+}
+let fk=hkdf_label(s_hs_t,"finished",Bytes.of([]),32)
+let exp=crypto.hmac(crypto.Hash.Sha256,fk,tr.digest())
+if not crypto.equal(exp,body){
+let _=ipc_call(89,2,0)
+return err("tls_fin_mismatch")
+}
+tr.update(msg)
+let th_sf=tr.digest()
+let eh=crypto.sha256(Bytes.of([]))
+let drv=derive_sec(hs_secret,"derived",eh)
+let master=crypto.hkdf_extract(crypto.Hash.Sha256,drv,Bytes.of([0]*32))
+let c_ap=derive_sec(master,"c ap traffic",th_sf)
+let s_ap=derive_sec(master,"s ap traffic",th_sf)
+// Send client Finished under handshake write key
+let cfk=hkdf_label(c_hs_t,"finished",Bytes.of([]),32)
+let cfin=hs_wrap(TLS_HS_FINISHED,crypto.hmac(crypto.Hash.Sha256,cfk,th_sf))
+var fin_in=bytebuf.new()
+fin_in.put_bytes(cfin)
+fin_in.push(TLS_REC_HANDSHAKE)
+let fin_pl=fin_in.finish()
+var fin_aad=bytebuf.new()
+fin_aad.push(TLS_REC_APP)
+fin_aad.push(3)
+fin_aad.push(3)
+fin_aad.put_u16_be(fin_pl.len()+16)
+let fin_rec=rec_wrap(TLS_REC_APP,write_key.seal(make_nonce(write_iv,write_seq),fin_aad.finish(),fin_pl))
+write_seq+=1
+// Switch to application traffic keys
+let ksz=cipher.key_size()
+read_key=crypto.aead(cipher,hkdf_label(s_ap,"key",Bytes.of([]),ksz))
+read_iv=hkdf_label(s_ap,"iv",Bytes.of([]),12)
+read_seq=0
+write_key=crypto.aead(cipher,hkdf_label(c_ap,"key",Bytes.of([]),ksz))
+write_iv=hkdf_label(c_ap,"iv",Bytes.of([]),12)
+write_seq=0
+state=5
+// Encrypt HTTP GET request under application write key
+let req_str="GET {path} HTTP/1.1\r\nHost: {gw_ip_str}\r\nUser-Agent: SiqodOS/1.0\r\nConnection: close\r\n\r\n"
+var req_in=bytebuf.new()
+req_in.put_bytes(req_str.to_bytes())
+req_in.push(TLS_REC_APP)
+let req_pl=req_in.finish()
+var req_aad=bytebuf.new()
+req_aad.push(TLS_REC_APP)
+req_aad.push(3)
+req_aad.push(3)
+req_aad.put_u16_be(req_pl.len()+16)
+let req_rec=rec_wrap(TLS_REC_APP,write_key.seal(make_nonce(write_iv,write_seq),req_aad.finish(),req_pl))
+write_seq+=1
+if not tcp_send_all(bytes_concat(fin_rec,req_rec)){
+let _=ipc_call(89,2,0)
+return err("tcp_send_fin_req")
+}
+http_sent=true
+}else if state==5{
+if ht!=TLS_HS_NEW_SESSION_TICKET{
+let _=ipc_call(89,2,0)
+return err("tls_post_hs")
+}
+}
+}
+}
+}
+}
+let _=ipc_call(89,2,0)
+if not http_sent or app_recv.len()==0{
+return err("tls_no_response")
+}
+parse_http(app_recv)
+}
+fn run_http_get(gw_ip_str:Str,port:Int,path:Str)->Res[(Int,Bytes),Str]!unsafe!io{
+if ipc_call(88,0,port.to[U64]())!=0{
+return err("tcp_open_failed")
+}
+let req="GET {path} HTTP/1.1\r\nHost: {gw_ip_str}\r\nUser-Agent: SiqodOS/1.0\r\nConnection: close\r\n\r\n".to_bytes()
+if not tcp_send_all(req){
+let _=ipc_call(89,2,0)
+return err("tcp_send_failed")
+}
+var resp=Bytes.of([])
+var idle=0
+while idle<30{
+let r=tcp_recv_chunk(3000)
+if r.0==-2 or r.0==0{
+break
+}
+if r.0==-1{
+idle+=1
+continue
+}
+idle=0
+resp=bytes_concat(resp,r.1)
+}
+let _=ipc_call(89,2,0)
+parse_http(resp)
+}
+@arena(2097152)
+fn main()!unsafe!io{
+unsafe{
+// Read CLI arg from IPC+256 BEFORE any IPC call overwrites IPC+256
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+let alen=h.offset(3).read_volatile().to[Int]()
+let arg_str=if alen>0 and alen<192{ipc_read_bytes(256,alen).text().unwrap_or("")}else{""}
+let toks=split_words(arg_str)
+let mode=if toks.len()>=1{toks[0]}else{"http"}
+let port=if toks.len()>=2{parse_uint(toks[1])}else{18081}
+let path=if toks.len()>=3{toks[2]}else{"/"}
+// Read live network config via op 85 (never hardcoded!)
+if ipc_call(85,0,0)!=64{
+io.print("HTTPGET_ERR:netcfg")
+proc.exit(1)
+}
+let nc:Ptr[U64]=Ptr.from_addr(IPC+64)
+if nc.offset(0).read_volatile()==0{
+io.print("HTTPGET_ERR:unconfigured")
+proc.exit(1)
+}
+let gw_u32=nc.offset(3).read_volatile().to[U32]()
+let gw_str=fmt_ip(gw_u32)
+if mode=="http"{
+match run_http_get(gw_str,port,path){
+ok(r)=>{
+let hex=sha256_hex(r.1)
+io.print("HTTP_GET_OK status={r.0} bytes={r.1.len()} sha256={hex}")
+proc.exit(0)
+}
+err(e)=>{
+io.print("HTTP_GET_ERR:{e}")
+proc.exit(2)
+}
+}
+}
+// HTTPS modes
+var roots:List[Bytes]=[]
+if mode=="https-testca"or mode=="https-badhost"{
+let ca_len=ipc_call(90,0,0)
+if ca_len>0 and ca_len<=3800{
+roots.push(ipc_read_bytes(64,ca_len.to[Int]()))
+}
+}
+let verify_host=if mode=="https-badhost"{"wrong.invalid"}else{gw_str}
+let tick=ipc_call(10,0,0)
+match run_https_get(gw_str,verify_host,port,path,roots,tick){
+ok(r)=>{
+let hex=sha256_hex(r.1)
+io.print("HTTPS_GET_OK status={r.0} bytes={r.1.len()} sha256={hex}")
+proc.exit(0)
+}
+err(e)=>{
+if e.starts_with("cert:"){
+io.print("HTTPS_CERT_ERR:{e}")
+}else{
+io.print("HTTPS_GET_ERR:{e}")
+}
+proc.exit(2)
+}
+}
+}
+}

@@ -676,6 +676,234 @@ tries+=1
 nic_close(nic)
 (arp_ok,icmp_ok,dhcp_ok)
 }
+/// Boot-time DHCP lease probe over any `LiveNic` returning `(arp_ok, icmp_ok, dhcp_ok, ip_u32, mask_u32, gw_u32, dns_u32, lease_secs, mac_u64)`.
+pub fn run_live_net_tests_with_lease_nic(mut pm:buddy.BuddyPmm,kind:U64,handle:U64)->(Bool,Bool,Bool,U32,U32,U32,U32,U32,U64)!ring0!unsafe{
+var nic=match open_live_nic(mut pm,kind,handle){
+ok(n)=>n
+err(_)=>return(false,false,false,0,0,0,0,0,0)
+}
+let r=lease_core(mut nic)
+nic_close(nic)
+r
+}
+fn lease_core(mut nic:LiveNic)->(Bool,Bool,Bool,U32,U32,U32,U32,U32,U64)!ring0!unsafe{
+let my_mac=nic_mac(nic)
+let mac_u64=(my_mac.b0.to[U64]()<<40)|(my_mac.b1.to[U64]()<<32)|(my_mac.b2.to[U64]()<<24)|(my_mac.b3.to[U64]()<<16)|(my_mac.b4.to[U64]()<<8)|my_mac.b5.to[U64]()
+let zero_ip=eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
+let bcast_ip=eth_arp.Ipv4Addr{a:255,b:255,c:255,d:255}
+// 1. DHCP 4-way Discover -> Offer -> Request -> Ack -> Bound
+var dhcp_ok=false
+var r_net=init_net_rng()
+let dhcp_xid=rng.dhcp_xid(mut r_net)
+var dhcp_cli=udp_dhcp.new_dhcp_client(my_mac,dhcp_xid)
+let disc=udp_dhcp.dhcp_start_discover(mut dhcp_cli)
+let disc_udp=udp_dhcp.encode_udp(zero_ip,bcast_ip,udp_dhcp.UdpPacket{src_port:udp_dhcp.DHCP_CLIENT_PORT,dst_port:udp_dhcp.DHCP_SERVER_PORT,payload:disc}).unwrap()
+let disc_ip=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:2,flags_frag:0,ttl:64,proto:ipv4_icmp.PROTO_UDP,src:zero_ip,dst:bcast_ip,payload:disc_udp}).unwrap()
+let disc_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:disc_ip}).unwrap()
+let _=nic_tx(mut nic,disc_eth)
+var tries=0
+while not dhcp_ok and tries<12{
+match nic_rx_poll(mut nic,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_IPV4{
+match ipv4_icmp.decode_ipv4(ef.payload){
+ok(ip)=>{
+if ip.proto==ipv4_icmp.PROTO_UDP{
+match udp_dhcp.decode_udp(ip.src,ip.dst,ip.payload){
+ok(up)=>{
+if up.dst_port==udp_dhcp.DHCP_CLIENT_PORT{
+match udp_dhcp.dhcp_on_packet(mut dhcp_cli,up.payload){
+ok(some(req_bytes))=>{
+let req_udp=udp_dhcp.encode_udp(zero_ip,bcast_ip,udp_dhcp.UdpPacket{src_port:udp_dhcp.DHCP_CLIENT_PORT,dst_port:udp_dhcp.DHCP_SERVER_PORT,payload:req_bytes}).unwrap()
+let req_ip=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:3,flags_frag:0,ttl:64,proto:ipv4_icmp.PROTO_UDP,src:zero_ip,dst:bcast_ip,payload:req_udp}).unwrap()
+let req_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:req_ip}).unwrap()
+let _=nic_tx(mut nic,req_eth)
+}
+ok(none)=>{
+if dhcp_cli.state==udp_dhcp.DhcpState.Bound and dhcp_cli.assigned_ip.is_some(){
+dhcp_ok=true
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+tries+=1
+}
+if not dhcp_ok{
+return(false,false,false,0,0,0,0,0,mac_u64)
+}
+let cli_ip=dhcp_cli.assigned_ip.unwrap()
+let mask_ip=dhcp_cli.subnet_mask.unwrap_or(eth_arp.Ipv4Addr{a:255,b:255,c:255,d:0})
+let gw_ip=dhcp_cli.gateway.unwrap_or(dhcp_cli.server_ip.unwrap_or(cli_ip))
+let dns_ip=dhcp_cli.dns_server.unwrap_or(eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0})
+// 2. ARP Request -> Reply using leased IP & gateway
+let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:my_mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
+let arp_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap()
+let _=nic_tx(mut nic,arp_eth)
+var arp_ok=false
+var gw_mac=eth_arp.mac_broadcast()
+tries=0
+while not arp_ok and tries<8{
+match nic_rx_poll(mut nic,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_ARP{
+match eth_arp.decode_arp(ef.payload){
+ok(ap)=>{
+if ap.oper==eth_arp.ARP_OP_REPLY and ap.spa==gw_ip{
+gw_mac=ap.sha
+arp_ok=true
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+tries+=1
+}
+// 3. ICMP Echo Ping -> Reply from leased gateway
+var icmp_ok=false
+if arp_ok{
+let icmp_req=ipv4_icmp.encode_icmp_echo(ipv4_icmp.IcmpEcho{icmp_type:ipv4_icmp.ICMP_ECHO_REQUEST,code:0,id:0x510D,seq:1,data:"siqod".to_bytes()})
+let ip_pkt=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:1,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_ICMP,src:cli_ip,dst:gw_ip,payload:icmp_req}).unwrap()
+let eth_pkt=eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ip_pkt}).unwrap()
+let _=nic_tx(mut nic,eth_pkt)
+tries=0
+while not icmp_ok and tries<8{
+match nic_rx_poll(mut nic,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_IPV4{
+match ipv4_icmp.decode_ipv4(ef.payload){
+ok(ip)=>{
+if ip.proto==ipv4_icmp.PROTO_ICMP and ip.src==gw_ip{
+match ipv4_icmp.decode_icmp_echo(ip.payload){
+ok(ic)=>{
+if ic.icmp_type==ipv4_icmp.ICMP_ECHO_REPLY and ic.id==0x510D and ic.seq==1 and ic.data=="siqod".to_bytes(){
+icmp_ok=true
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+tries+=1
+}
+}
+(arp_ok,icmp_ok,dhcp_ok,udp_dhcp.ipv4_to_u32(cli_ip),udp_dhcp.ipv4_to_u32(mask_ip),udp_dhcp.ipv4_to_u32(gw_ip),udp_dhcp.ipv4_to_u32(dns_ip),dhcp_cli.lease_secs,mac_u64)
+}
+/// Send an ICMP Echo Request to configured `gw_ip` using `cli_ip` and verify Echo Reply over any `LiveNic`.
+pub fn net_ping_cfg_nic(mut pm:buddy.BuddyPmm,kind:U64,handle:U64,cli_ip:eth_arp.Ipv4Addr,gw_ip:eth_arp.Ipv4Addr)->Bool!ring0!unsafe{
+var nic=match open_live_nic(mut pm,kind,handle){
+ok(n)=>n
+err(_)=>return false
+}
+let r=ping_core(mut nic,cli_ip,gw_ip)
+nic_close(nic)
+r
+}
+fn ping_core(mut nic:LiveNic,cli_ip:eth_arp.Ipv4Addr,gw_ip:eth_arp.Ipv4Addr)->Bool!ring0!unsafe{
+let my_mac=nic_mac(nic)
+let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:my_mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
+let _=nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap())
+var gw_mac=eth_arp.mac_broadcast()
+var got_mac=false
+var t=0
+while not got_mac and t<8{
+match nic_rx_poll(mut nic,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_ARP{
+match eth_arp.decode_arp(ef.payload){
+ok(ap)=>{
+if ap.oper==eth_arp.ARP_OP_REPLY and ap.spa==gw_ip{
+gw_mac=ap.sha
+got_mac=true
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+t+=1
+}
+if not got_mac{
+return false
+}
+let icmp_req=ipv4_icmp.encode_icmp_echo(ipv4_icmp.IcmpEcho{icmp_type:ipv4_icmp.ICMP_ECHO_REQUEST,code:0,id:0x510D,seq:1,data:"siqod".to_bytes()})
+let ip_pkt=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:1,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_ICMP,src:cli_ip,dst:gw_ip,payload:icmp_req}).unwrap()
+let _=nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ip_pkt}).unwrap())
+t=0
+while t<8{
+match nic_rx_poll(mut nic,2000000){
+some(raw)=>{
+match eth_arp.decode_eth(raw){
+ok(ef)=>{
+if ef.ethertype==eth_arp.ETH_TYPE_IPV4{
+match ipv4_icmp.decode_ipv4(ef.payload){
+ok(ip)=>{
+if ip.proto==ipv4_icmp.PROTO_ICMP and ip.src==gw_ip{
+match ipv4_icmp.decode_icmp_echo(ip.payload){
+ok(ic)=>{
+if ic.icmp_type==ipv4_icmp.ICMP_ECHO_REPLY and ic.id==0x510D and ic.seq==1 and ic.data=="siqod".to_bytes(){
+return true
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+none=>break
+}
+t+=1
+}
+false
+}
 pub fn run_live_net_tests(mut pm:buddy.BuddyPmm,bar0:U64)->(Bool,Bool,Bool)!ring0!unsafe{
 run_live_net_tests_nic(mut pm,NIC_KIND_VIRTIO,bar0)
 }
@@ -687,17 +915,16 @@ r.0 and r.1
 pub fn net_ping_gw(mut pm:buddy.BuddyPmm,bar0:U64)->Bool!ring0!unsafe{
 net_ping_gw_nic(mut pm,NIC_KIND_VIRTIO,bar0)
 }
-/// Resolve gateway MAC (`10.0.2.2`), send an RFC 1035 DNS A-record query to QEMU SLIRP DNS (`10.0.2.3:53`),
-/// and verify a valid DNS response (`QR=1`, matching TXID) arrives over UDP!
+/// Resolve gateway MAC, send an RFC 1035 DNS A-record query to `dns_ip:53`, and verify a valid DNS response (`QR=1`, matching TXID) arrives over UDP, over any `LiveNic`.
 pub fn net_dns_query_live_nic(mut pm:buddy.BuddyPmm,kind:U64,handle:U64)->Bool!ring0!unsafe{
+net_dns_query_cfg_nic(mut pm,kind,handle,eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15},eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2},eth_arp.Ipv4Addr{a:10,b:0,c:2,d:3})
+}
+pub fn net_dns_query_cfg_nic(mut pm:buddy.BuddyPmm,kind:U64,handle:U64,cli_ip:eth_arp.Ipv4Addr,gw_ip:eth_arp.Ipv4Addr,dns_ip:eth_arp.Ipv4Addr)->Bool!ring0!unsafe{
 var nic=match open_live_nic(mut pm,kind,handle){
 ok(n)=>n
 err(_)=>return false
 }
 let my_mac=nic_mac(nic)
-let cli_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
-let gw_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
-let dns_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:3}
 // 1. Resolve gateway MAC via ARP
 let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:my_mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
 if nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap()).is_err(){
@@ -786,13 +1013,14 @@ false
 pub fn net_dns_query_live(mut pm:buddy.BuddyPmm,bar0:U64)->Bool!ring0!unsafe{
 net_dns_query_live_nic(mut pm,NIC_KIND_VIRTIO,bar0)
 }
-/// Real TCP client over any `LiveNic` + `net_stack.tcp`:
-/// 3-way handshake -> send `payload` -> receive echoed bytes from `10.0.2.2:<port>` -> FIN close!
 pub fn net_tcp_echo_live_nic(mut pm:buddy.BuddyPmm,kind:U64,handle:U64,port:U16,payload:Bytes)->Res[Bytes,Str]!ring0!unsafe{
+net_tcp_echo_cfg_nic(mut pm,kind,handle,eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15},eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2},port,payload)
+}
+/// Real TCP client over any `LiveNic` + `net_stack.tcp` using configured `cli_ip` and `gw_ip`:
+/// 3-way handshake -> send `payload` -> receive echoed bytes from `<gw_ip>:<port>` -> FIN close!
+pub fn net_tcp_echo_cfg_nic(mut pm:buddy.BuddyPmm,kind:U64,handle:U64,cli_ip:eth_arp.Ipv4Addr,gw_ip:eth_arp.Ipv4Addr,port:U16,payload:Bytes)->Res[Bytes,Str]!ring0!unsafe{
 var nic=open_live_nic(mut pm,kind,handle)?
 let my_mac=nic_mac(nic)
-let cli_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
-let gw_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
 // 1. Resolve gateway MAC via ARP
 let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:my_mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
 match nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap()){

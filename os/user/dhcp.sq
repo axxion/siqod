@@ -1,0 +1,399 @@
+// SiqodOS Ring 3 DHCPv4 client (`--target x86_64-none --base 0x8000400000`).
+// Implements RFC 2131 4-way DISCOVER/OFFER/REQUEST/ACK with retries, timeouts, lease time,
+// bounded option parsing, spoofed OFFER/ACK rejection, and writes IP/mask/gateway/DNS to kernel `netcfg`.
+use std.bytebuf
+const IPC:U64=0x0000008000FF0000
+const ERR_EAGAIN:U64=0xFFFFFFFFFFFFFFF5
+const DHCP_MAGIC_COOKIE:U32=0x63825363
+const DHCP_DISCOVER:U8=1
+const DHCP_OFFER:U8=2
+const DHCP_REQUEST:U8=3
+const DHCP_ACK:U8=5
+const DHCP_NAK:U8=6
+const DHCP_MAX_OPTIONS:Int=64
+const DHCP_MAX_RETRIES:Int=4
+fn ipc_call(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn ipc_write_bytes(off:U64,bs:Bytes)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<bs.len(){
+p.offset(i).write_volatile(bs.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_read_bytes(off:U64,len:Int)->Bytes!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var b=bytebuf.new()
+var i=0
+while i<len{
+b.push(p.offset(i).read_volatile().to[Int]())
+i+=1
+}
+b.finish()
+}
+}
+fn is_valid_unicast_u32(ip:U32)->Bool{
+let a=(ip>>24)&0xFF
+if ip==0 or ip==0xFFFFFFFF or a==0 or a==127 or a>=224{
+return false
+}
+true
+}
+fn mask_valid(mask:U32)->Bool{
+if mask==0{
+return false
+}
+var seen_zero=false
+var i=31
+while i>=0{
+let bit=(mask>>i.to[U32]())&1
+if bit==1{
+if seen_zero{
+return false
+}
+}else{
+seen_zero=true
+}
+i-=1
+}
+true
+}
+fn fmt_ip(v:U32)->Str{
+let a=(v>>24)&0xFF
+let b=(v>>16)&0xFF
+let c=(v>>8)&0xFF
+let d=v&0xFF
+"{a}.{b}.{c}.{d}"
+}
+fn build_dhcp_pkt(xid:U32,mac:U64,msg_type:U8,srv_ip:U32,req_ip:U32)->Bytes{
+var b=bytebuf.new()
+b.push(1) // BOOTREQUEST
+b.push(1) // htype Ethernet
+b.push(6) // hlen 6
+b.push(0) // hops
+b.put_u32_be(xid.to[Int]())
+b.put_u16_be(0) // secs
+b.put_u16_be(0x8000) // broadcast flag
+b.put_u32_be(0) // ciaddr
+b.put_u32_be(0) // yiaddr
+b.put_u32_be(srv_ip.to[Int]()) // siaddr
+b.put_u32_be(0) // giaddr
+// chaddr (6-byte MAC)
+b.push(((mac>>40)&0xFF).to[Int]())
+b.push(((mac>>32)&0xFF).to[Int]())
+b.push(((mac>>24)&0xFF).to[Int]())
+b.push(((mac>>16)&0xFF).to[Int]())
+b.push(((mac>>8)&0xFF).to[Int]())
+b.push((mac&0xFF).to[Int]())
+var z=0
+while z<202{
+b.push(0)
+z+=1
+}
+b.put_u32_be(DHCP_MAGIC_COOKIE.to[Int]())
+// Option 53: DHCP Message Type
+b.push(53)
+b.push(1)
+b.push(msg_type.to[Int]())
+if req_ip!=0{
+b.push(50)
+b.push(4)
+b.put_u32_be(req_ip.to[Int]())
+}
+if srv_ip!=0{
+b.push(54)
+b.push(4)
+b.put_u32_be(srv_ip.to[Int]())
+}
+// Option 55: Parameter Request List (subnet mask, router, DNS, lease time)
+b.push(55)
+b.push(4)
+b.push(1)
+b.push(3)
+b.push(6)
+b.push(51)
+b.push(255)
+b.finish()
+}
+struct DhcpReply{
+msg_type:U8
+xid:U32
+mac:U64
+yiaddr:U32
+srv_id:U32
+mask:U32
+gw:U32
+dns:U32
+lease:U32
+has_mask:Bool
+has_gw:Bool
+has_dns:Bool
+has_lease:Bool
+}
+fn parse_dhcp_reply(raw:Bytes)->Opt[DhcpReply]{
+if raw.len()<240 or raw.len()>576{
+return none
+}
+if raw.byte_at(0)!=2 or raw.byte_at(1)!=1 or raw.byte_at(2)!=6 or raw.byte_at(3)>16{
+return none
+}
+let cookie=raw.u32_be(236).unwrap().to[U32]()
+if cookie!=DHCP_MAGIC_COOKIE{
+return none
+}
+let xid=raw.u32_be(4).unwrap().to[U32]()
+let yiaddr=raw.u32_be(16).unwrap().to[U32]()
+let siaddr=raw.u32_be(20).unwrap().to[U32]()
+let mac=(raw.byte_at(28).to[U64]()<<40)|(raw.byte_at(29).to[U64]()<<32)|(raw.byte_at(30).to[U64]()<<24)|(raw.byte_at(31).to[U64]()<<16)|(raw.byte_at(32).to[U64]()<<8)|raw.byte_at(33).to[U64]()
+var msg_type:U8=0
+var srv_id:U32=0
+var mask:U32=0
+var gw:U32=0
+var dns:U32=0
+var lease:U32=0
+var has_mask=false
+var has_gw=false
+var has_dns=false
+var has_lease=false
+var pos=240
+var opts=0
+while pos<raw.len(){
+let code=raw.byte_at(pos)
+if code==255{
+break
+}
+if code==0{
+pos+=1
+continue
+}
+opts+=1
+if opts>DHCP_MAX_OPTIONS or pos+1>=raw.len(){
+return none
+}
+let olen=raw.byte_at(pos+1)
+if pos+2+olen>raw.len(){
+return none
+}
+if code==53{
+if olen!=1{
+return none
+}
+let mt=raw.byte_at(pos+2).to[U8]()
+if msg_type!=0 and msg_type!=mt{
+return none
+}
+msg_type=mt
+}else if code==54{
+if olen!=4{
+return none
+}
+srv_id=raw.u32_be(pos+2).unwrap().to[U32]()
+}else if code==1{
+if olen!=4{
+return none
+}
+mask=raw.u32_be(pos+2).unwrap().to[U32]()
+has_mask=true
+}else if code==3{
+if olen<4 or(olen%4)!=0{
+return none
+}
+gw=raw.u32_be(pos+2).unwrap().to[U32]()
+has_gw=true
+}else if code==6{
+if olen<4 or(olen%4)!=0{
+return none
+}
+dns=raw.u32_be(pos+2).unwrap().to[U32]()
+has_dns=true
+}else if code==51{
+if olen!=4{
+return none
+}
+lease=raw.u32_be(pos+2).unwrap().to[U32]()
+has_lease=true
+}
+pos+=2+olen
+}
+if msg_type==0{
+return none
+}
+let eff_srv=if srv_id!=0{srv_id}else{siaddr}
+some(DhcpReply{
+msg_type:msg_type,
+xid:xid,
+mac:mac,
+yiaddr:yiaddr,
+srv_id:eff_srv,
+mask:mask,
+gw:gw,
+dns:dns,
+lease:lease,
+has_mask:has_mask,
+has_gw:has_gw,
+has_dns:has_dns,
+has_lease:has_lease
+})
+}
+@arena(1048576)
+fn main()!unsafe!io{
+unsafe{
+// 1. Read VirtIO-net MAC via op 87 (mode 2)
+let mac=ipc_call(87,2,0)
+if mac==0 or mac>=0xFFFFFFFFFFFFFF00{
+io.print("DHCP_ERR:no_nic")
+proc.exit(1)
+}
+// 2. Generate non-zero XID from watchdog tick + MAC entropy
+let tick=ipc_call(10,0,0)
+var xid_u64=(tick.wrap_mul(0x9E3779B97F4A7C15)^mac^0x510DD4C9)
+xid_u64=(xid_u64^(xid_u64>>30)).wrap_mul(0xBF58476D1CE4E5B9)
+var xid=(xid_u64&0xFFFFFFFF).to[U32]()
+if xid==0{
+xid=0x510D1234
+}
+// 3. DISCOVER -> OFFER (with retries & spoofed-OFFER filtering)
+let disc=build_dhcp_pkt(xid,mac,DHCP_DISCOVER,0,0)
+var got_offer=false
+var offered_ip:U32=0
+var offered_srv:U32=0
+var offered_mask:U32=0xFFFFFF00
+var offered_gw:U32=0
+var offered_dns:U32=0
+var attempt=0
+while not got_offer and attempt<DHCP_MAX_RETRIES{
+ipc_write_bytes(256,disc)
+var rx_len=ipc_call(87,0,disc.len().to[U64]())
+var polls=0
+while not got_offer and polls<5{
+if rx_len>=240 and rx_len<=576{
+let pkt=ipc_read_bytes(64,rx_len.to[Int]())
+match parse_dhcp_reply(pkt){
+some(rep)=>{
+if rep.msg_type==DHCP_OFFER and rep.xid==xid and rep.mac==mac and is_valid_unicast_u32(rep.yiaddr)and is_valid_unicast_u32(rep.srv_id){
+let mask_ok=not rep.has_mask or mask_valid(rep.mask)
+let gw_ok=not rep.has_gw or is_valid_unicast_u32(rep.gw)
+let dns_ok=not rep.has_dns or is_valid_unicast_u32(rep.dns)
+let lease_ok=not rep.has_lease or rep.lease>0
+if mask_ok and gw_ok and dns_ok and lease_ok{
+offered_ip=rep.yiaddr
+offered_srv=rep.srv_id
+if rep.has_mask{
+offered_mask=rep.mask
+}
+if rep.has_gw{
+offered_gw=rep.gw
+}
+if rep.has_dns{
+offered_dns=rep.dns
+}
+got_offer=true
+}
+}
+}
+none=>{}
+}
+}
+if not got_offer{
+if rx_len==ERR_EAGAIN{
+break
+}
+rx_len=ipc_call(87,1,0)
+}
+polls+=1
+}
+attempt+=1
+}
+if not got_offer{
+io.print("DHCP_ERR:discover_timeout")
+proc.exit(2)
+}
+// 4. REQUEST -> ACK (with retries & strict server/yiaddr verification)
+let req=build_dhcp_pkt(xid,mac,DHCP_REQUEST,offered_srv,offered_ip)
+var bound=false
+var final_mask=offered_mask
+var final_gw=if offered_gw!=0{offered_gw}else{offered_srv}
+var final_dns=offered_dns
+var final_lease:U32=3600
+attempt=0
+while not bound and attempt<DHCP_MAX_RETRIES{
+ipc_write_bytes(256,req)
+var rx_len=ipc_call(87,0,req.len().to[U64]())
+var polls=0
+while not bound and polls<5{
+if rx_len>=240 and rx_len<=576{
+let pkt=ipc_read_bytes(64,rx_len.to[Int]())
+match parse_dhcp_reply(pkt){
+some(rep)=>{
+if rep.xid==xid and rep.mac==mac{
+if rep.msg_type==DHCP_NAK and rep.srv_id==offered_srv{
+io.print("DHCP_ERR:nak")
+proc.exit(3)
+}
+if rep.msg_type==DHCP_ACK and rep.srv_id==offered_srv and rep.yiaddr==offered_ip{
+let mask_ok=not rep.has_mask or mask_valid(rep.mask)
+let gw_ok=not rep.has_gw or is_valid_unicast_u32(rep.gw)
+let dns_ok=not rep.has_dns or is_valid_unicast_u32(rep.dns)
+let lease_ok=not rep.has_lease or rep.lease>0
+if mask_ok and gw_ok and dns_ok and lease_ok{
+if rep.has_mask{
+final_mask=rep.mask
+}
+if rep.has_gw{
+final_gw=rep.gw
+}
+if rep.has_dns{
+final_dns=rep.dns
+}
+if rep.has_lease{
+final_lease=rep.lease
+}
+bound=true
+}
+}
+}
+}
+none=>{}
+}
+}
+if not bound{
+if rx_len==ERR_EAGAIN{
+break
+}
+rx_len=ipc_call(87,1,0)
+}
+polls+=1
+}
+attempt+=1
+}
+if not bound{
+io.print("DHCP_ERR:ack_timeout")
+proc.exit(4)
+}
+// 5. Commit lease to kernel netcfg (op 86)
+let cfg_w:Ptr[U64]=Ptr.from_addr(IPC+256)
+cfg_w.offset(0).write_volatile(offered_ip.to[U64]())
+cfg_w.offset(1).write_volatile(final_mask.to[U64]())
+cfg_w.offset(2).write_volatile(final_gw.to[U64]())
+cfg_w.offset(3).write_volatile(final_dns.to[U64]())
+cfg_w.offset(4).write_volatile(final_lease.to[U64]())
+if ipc_call(86,0,0)!=0{
+io.print("DHCP_ERR:netcfg_set")
+proc.exit(5)
+}
+io.print("DHCP_OK ip={fmt_ip(offered_ip)} gw={fmt_ip(final_gw)} dns={fmt_ip(final_dns)} lease={final_lease}")
+proc.exit(0)
+}
+}

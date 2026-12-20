@@ -1,0 +1,1080 @@
+// Pure sans-I/O TLS 1.3 client (RFC 8446: X25519, AES-128-GCM / ChaCha20-Poly1305,
+// strict X.509 DER trust & SAN/CN verification, CertificateVerify, Finished) and HTTP/1.1 codec.
+use std.bytebuf
+use std.crypto
+pub const TLS_REC_CCS:Int=20
+pub const TLS_REC_ALERT:Int=21
+pub const TLS_REC_HANDSHAKE:Int=22
+pub const TLS_REC_APP:Int=23
+pub const TLS_HS_CLIENT_HELLO:Int=1
+pub const TLS_HS_SERVER_HELLO:Int=2
+pub const TLS_HS_NEW_SESSION_TICKET:Int=4
+pub const TLS_HS_ENC_EXT:Int=8
+pub const TLS_HS_CERTIFICATE:Int=11
+pub const TLS_HS_CERT_VERIFY:Int=15
+pub const TLS_HS_FINISHED:Int=20
+pub const TLS_SUITE_AES_128_GCM_SHA256:Int=0x1301
+pub const TLS_SUITE_CHACHA20_POLY1305_SHA256:Int=0x1303
+pub const TLS_STATE_WAIT_SH:Int=0
+pub const TLS_STATE_WAIT_EE:Int=1
+pub const TLS_STATE_WAIT_CERT:Int=2
+pub const TLS_STATE_WAIT_CV:Int=3
+pub const TLS_STATE_WAIT_FIN:Int=4
+pub const TLS_STATE_CONNECTED:Int=5
+pub const TLS_STATE_CLOSED:Int=6
+@derive(Eq,Show)
+pub struct HttpResponse{
+pub status:Int
+pub body:Bytes
+}
+pub fn sha256_hex(data:Bytes)->Str{
+let d=crypto.sha256(data)
+let hex="0123456789abcdef"
+var b=bytebuf.new()
+var i=0
+while i<d.len(){
+let v=d.byte_at(i)
+b.push(hex.byte_at((v>>4)&0xF))
+b.push(hex.byte_at(v&0xF))
+i+=1
+}
+b.finish().text().unwrap_or("")
+}
+pub fn build_http_get(host:Str,path:Str)->Bytes{
+let p=if path.byte_len()==0{"/"}else{path}
+"GET {p} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: SiqodOS/1.0\r\nConnection: close\r\n\r\n".to_bytes()
+}
+fn bytes_slice(b:Bytes,start:Int,len:Int)->Bytes{
+if start<0 or len<=0 or start+len>b.len(){
+return Bytes.of([])
+}
+var out=bytebuf.new()
+var i=0
+while i<len{
+out.push(b.byte_at(start+i))
+i+=1
+}
+out.finish()
+}
+fn bytes_concat(a:Bytes,b:Bytes)->Bytes{
+var out=bytebuf.new()
+out.put_bytes(a)
+out.put_bytes(b)
+out.finish()
+}
+fn find_crlfcrlf(raw:Bytes)->Int{
+var i=0
+while i+3<raw.len(){
+if raw.byte_at(i)==13 and raw.byte_at(i+1)==10 and raw.byte_at(i+2)==13 and raw.byte_at(i+3)==10{
+return i
+}
+i+=1
+}
+-1
+}
+fn ascii_lower_byte(c:Int)->Int{
+if c>=65 and c<=90{c+32}else{c}
+}
+fn parse_dec_uint(s:Str)->Int{
+var acc=0
+var i=0
+while i<s.byte_len(){
+let c=s.byte_at(i)
+if c<48 or c>57{
+break
+}
+acc=acc*10+(c-48)
+i+=1
+}
+acc
+}
+fn decode_chunked(raw:Bytes)->Res[Bytes,Str]{
+var out=bytebuf.new()
+var pos=0
+while pos<raw.len(){
+var line_end=pos
+while line_end+1<raw.len()and not(raw.byte_at(line_end)==13 and raw.byte_at(line_end+1)==10){
+line_end+=1
+}
+if line_end+1>=raw.len(){
+return err("HTTP chunked: missing CRLF")
+}
+var csz=0
+var k=pos
+while k<line_end{
+let c=ascii_lower_byte(raw.byte_at(k))
+if c==59 or c==32{
+break
+}
+if c>=48 and c<=57{
+csz=csz*16+(c-48)
+}else if c>=97 and c<=102{
+csz=csz*16+(c-87)
+}else{
+return err("HTTP chunked: invalid hex digit")
+}
+k+=1
+}
+pos=line_end+2
+if csz==0{
+return ok(out.finish())
+}
+if pos+csz+2>raw.len(){
+return err("HTTP chunked: truncated chunk")
+}
+out.put_bytes(bytes_slice(raw,pos,csz))
+pos+=csz+2
+}
+ok(out.finish())
+}
+pub fn parse_http_response(raw:Bytes)->Res[HttpResponse,Str]{
+let hend=find_crlfcrlf(raw)
+if hend<12{
+return err("HTTP response missing header terminator")
+}
+let hdr_str=bytes_slice(raw,0,hend).text().unwrap_or("")
+if not hdr_str.starts_with("HTTP/1."){
+return err("HTTP response missing HTTP/1.x status line")
+}
+// Find first space -> 3-digit status code
+var sp=0
+while sp<hdr_str.byte_len()and hdr_str.byte_at(sp)!=32{
+sp+=1
+}
+if sp+4>hdr_str.byte_len(){
+return err("HTTP response truncated status line")
+}
+let status=parse_dec_uint(bytes_slice(raw,sp+1,3).text().unwrap_or(""))
+let raw_body=bytes_slice(raw,hend+4,raw.len()-(hend+4))
+// Check for Transfer-Encoding: chunked (case-insensitive substring search in headers)
+var lb=bytebuf.new()
+var hi=0
+while hi<hend{
+lb.push(ascii_lower_byte(raw.byte_at(hi)))
+hi+=1
+}
+let hdr_lower=lb.finish().text().unwrap_or("")
+let is_chunked=hdr_lower.contains("transfer-encoding: chunked")or hdr_lower.contains("transfer-encoding:chunked")
+let body=if is_chunked{decode_chunked(raw_body)?}else{raw_body}
+ok(HttpResponse{status:status,body:body})
+}
+// ---- Minimal ASN.1 DER parser for X.509 certificate verification ----
+struct DerElem{
+tag:Int
+val_start:Int
+val_len:Int
+next:Int
+}
+fn der_read(b:Bytes,pos:Int,end:Int)->Res[DerElem,Str]{
+if pos>=end{
+return err("DER: unexpected end")
+}
+let tag=b.byte_at(pos)
+if pos+1>=end{
+return err("DER: truncated length")
+}
+let l0=b.byte_at(pos+1)
+var vstart=pos+2
+var vlen=0
+if l0<0x80{
+vlen=l0
+}else{
+let nbytes=l0&0x7F
+if nbytes==0 or nbytes>3 or pos+2+nbytes>end{
+return err("DER: invalid long length")
+}
+var i=0
+while i<nbytes{
+vlen=(vlen<<8)|b.byte_at(pos+2+i)
+i+=1
+}
+vstart=pos+2+nbytes
+}
+if vstart+vlen>end{
+return err("DER: value exceeds bounds")
+}
+ok(DerElem{tag:tag,val_start:vstart,val_len:vlen,next:vstart+vlen})
+}
+fn bytes_eq(a:Bytes,b:Bytes)->Bool{
+if a.len()!=b.len(){
+return false
+}
+var i=0
+while i<a.len(){
+if a.byte_at(i)!=b.byte_at(i){
+return false
+}
+i+=1
+}
+true
+}
+fn parse_ipv4_literal(host:Str)->Opt[Bytes]{
+var out=bytebuf.new()
+var parts=0
+var cur=0
+var digits=0
+var i=0
+while i<host.byte_len(){
+let c=host.byte_at(i)
+if c==46{
+if digits==0 or cur>255{
+return none
+}
+out.push(cur)
+parts+=1
+cur=0
+digits=0
+}else if c>=48 and c<=57{
+cur=cur*10+(c-48)
+digits+=1
+if digits>3 or cur>255{
+return none
+}
+}else{
+return none
+}
+i+=1
+}
+if digits==0 or cur>255 or parts!=3{
+return none
+}
+out.push(cur)
+some(out.finish())
+}
+fn ascii_eq_ci(a:Str,b:Str)->Bool{
+if a.byte_len()!=b.byte_len(){
+return false
+}
+var i=0
+while i<a.byte_len(){
+if ascii_lower_byte(a.byte_at(i))!=ascii_lower_byte(b.byte_at(i)){
+return false
+}
+i+=1
+}
+true
+}
+// Public key extracted from X.509 SubjectPublicKeyInfo
+pub const PUBKEY_NONE:Int=0
+pub const PUBKEY_EC_P256:Int=1
+pub const PUBKEY_RSA:Int=2
+pub const PUBKEY_ED25519:Int=3
+pub struct ParsedCert{
+pub der:Bytes
+pub tbs:Bytes
+pub sig_oid:Bytes
+pub sig_bytes:Bytes
+pub pk_kind:Int
+pub pk_ec_or_ed:Bytes
+pub pk_rsa_n:Bytes
+pub pk_rsa_e:Bytes
+pub dns_names:List[Str]
+pub ip_addrs:List[Bytes]
+pub cn:Str
+}
+// Known OIDs (DER value bytes only, without tag 0x06 + len):
+// 1.2.840.10045.2.1 (id-ecPublicKey): 2a 86 48 ce 3d 02 01
+// 1.2.840.10045.3.1.7 (prime256v1): 2a 86 48 ce 3d 03 01 07
+// 1.2.840.113549.1.1.1 (rsaEncryption): 2a 86 48 86 f7 0d 01 01 01
+// 1.3.101.112 (id-Ed25519): 2b 65 70
+// 1.2.840.10045.4.3.2 (ecdsa-with-SHA256): 2a 86 48 ce 3d 04 03 02
+// 1.2.840.113549.1.1.11 (sha256WithRSAEncryption): 2a 86 48 86 f7 0d 01 01 0b
+// 2.5.29.17 (subjectAltName): 55 1d 11
+// 2.5.4.3 (commonName): 55 04 03
+fn oid_ec_pubkey()->Bytes{Bytes.of([0x2A,0x86,0x48,0xCE,0x3D,0x02,0x01])}
+fn oid_p256()->Bytes{Bytes.of([0x2A,0x86,0x48,0xCE,0x3D,0x03,0x01,0x07])}
+fn oid_rsa()->Bytes{Bytes.of([0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x01])}
+fn oid_ed25519()->Bytes{Bytes.of([0x2B,0x65,0x70])}
+fn oid_ecdsa_sha256()->Bytes{Bytes.of([0x2A,0x86,0x48,0xCE,0x3D,0x04,0x03,0x02])}
+fn oid_rsa_sha256()->Bytes{Bytes.of([0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x0B])}
+fn oid_san()->Bytes{Bytes.of([0x55,0x1D,0x11])}
+fn oid_cn()->Bytes{Bytes.of([0x55,0x04,0x03])}
+fn strip_der_uint_zero(b:Bytes)->Bytes{
+if b.len()>1 and b.byte_at(0)==0{
+bytes_slice(b,1,b.len()-1)
+}else{
+b
+}
+}
+fn extract_cn(b:Bytes,start:Int,end:Int)->Str{
+var pos=start
+while pos<end{
+let rdn=match der_read(b,pos,end){
+ok(e)=>e
+err(_)=>return""
+}
+if rdn.tag==0x31{
+var sp=rdn.val_start
+let send=rdn.val_start+rdn.val_len
+while sp<send{
+let atv=match der_read(b,sp,send){
+ok(e)=>e
+err(_)=>break
+}
+if atv.tag==0x30{
+let o=match der_read(b,atv.val_start,atv.val_start+atv.val_len){
+ok(e)=>e
+err(_)=>break
+}
+if o.tag==0x06 and bytes_eq(bytes_slice(b,o.val_start,o.val_len),oid_cn()){
+match der_read(b,o.next,atv.val_start+atv.val_len){
+ok(val)=>return bytes_slice(b,val.val_start,val.val_len).text().unwrap_or("")
+err(_)=>{}
+}
+}
+}
+sp=atv.next
+}
+}
+pos=rdn.next
+}
+""
+}
+pub fn parse_x509(der:Bytes)->Res[ParsedCert,Str]{
+let root=der_read(der,0,der.len())?
+if root.tag!=0x30{
+return err("X.509: outer SEQUENCE expected")
+}
+let rend=root.val_start+root.val_len
+let tbs_el=der_read(der,root.val_start,rend)?
+if tbs_el.tag!=0x30{
+return err("X.509: tbsCertificate SEQUENCE expected")
+}
+let tbs_raw=bytes_slice(der,root.val_start,tbs_el.next-root.val_start)
+let sig_alg_el=der_read(der,tbs_el.next,rend)?
+let sig_oid_el=der_read(der,sig_alg_el.val_start,sig_alg_el.val_start+sig_alg_el.val_len)?
+let sig_oid=bytes_slice(der,sig_oid_el.val_start,sig_oid_el.val_len)
+let sig_val_el=der_read(der,sig_alg_el.next,rend)?
+if sig_val_el.tag!=0x03 or sig_val_el.val_len<2 or der.byte_at(sig_val_el.val_start)!=0{
+return err("X.509: invalid signature BIT STRING")
+}
+let sig_bytes=bytes_slice(der,sig_val_el.val_start+1,sig_val_el.val_len-1)
+// Walk tbsCertificate fields
+var pos=tbs_el.val_start
+let tend=tbs_el.val_start+tbs_el.val_len
+let f0=der_read(der,pos,tend)?
+// Optional [0] version
+if f0.tag==0xA0{
+pos=f0.next
+}
+let f_serial=der_read(der,pos,tend)?
+let f_alg=der_read(der,f_serial.next,tend)?
+let f_issuer=der_read(der,f_alg.next,tend)?
+let f_valid=der_read(der,f_issuer.next,tend)?
+let f_subj=der_read(der,f_valid.next,tend)?
+let f_spki=der_read(der,f_subj.next,tend)?
+let cn=extract_cn(der,f_subj.val_start,f_subj.val_start+f_subj.val_len)
+// Parse SubjectPublicKeyInfo
+let spki_end=f_spki.val_start+f_spki.val_len
+let pk_alg=der_read(der,f_spki.val_start,spki_end)?
+let pk_bits=der_read(der,pk_alg.next,spki_end)?
+if pk_bits.tag!=0x03 or pk_bits.val_len<2 or der.byte_at(pk_bits.val_start)!=0{
+return err("X.509: invalid SPKI BIT STRING")
+}
+let pk_raw=bytes_slice(der,pk_bits.val_start+1,pk_bits.val_len-1)
+let pk_oid_el=der_read(der,pk_alg.val_start,pk_alg.val_start+pk_alg.val_len)?
+let pk_oid=bytes_slice(der,pk_oid_el.val_start,pk_oid_el.val_len)
+var pk_kind=PUBKEY_NONE
+var pk_ec_or_ed=Bytes.of([])
+var pk_rsa_n=Bytes.of([])
+var pk_rsa_e=Bytes.of([])
+if bytes_eq(pk_oid,oid_ec_pubkey()){
+let curve_el=der_read(der,pk_oid_el.next,pk_alg.val_start+pk_alg.val_len)?
+let curve_oid=bytes_slice(der,curve_el.val_start,curve_el.val_len)
+if bytes_eq(curve_oid,oid_p256()){
+pk_kind=PUBKEY_EC_P256
+pk_ec_or_ed=pk_raw
+}
+}else if bytes_eq(pk_oid,oid_ed25519()){
+pk_kind=PUBKEY_ED25519
+pk_ec_or_ed=pk_raw
+}else if bytes_eq(pk_oid,oid_rsa()){
+let rseq=der_read(pk_raw,0,pk_raw.len())?
+let rn=der_read(pk_raw,rseq.val_start,rseq.val_start+rseq.val_len)?
+let re=der_read(pk_raw,rn.next,rseq.val_start+rseq.val_len)?
+pk_kind=PUBKEY_RSA
+pk_rsa_n=strip_der_uint_zero(bytes_slice(pk_raw,rn.val_start,rn.val_len))
+pk_rsa_e=strip_der_uint_zero(bytes_slice(pk_raw,re.val_start,re.val_len))
+}
+// Optional extensions [3]
+var dns_names:List[Str]=[]
+var ip_addrs:List[Bytes]=[]
+var epos=f_spki.next
+while epos<tend{
+let ef=der_read(der,epos,tend)?
+if ef.tag==0xA3{
+let exts_seq=der_read(der,ef.val_start,ef.val_start+ef.val_len)?
+var xp=exts_seq.val_start
+let xend=exts_seq.val_start+exts_seq.val_len
+while xp<xend{
+let ext_el=der_read(der,xp,xend)?
+if ext_el.tag==0x30{
+let eoid=der_read(der,ext_el.val_start,ext_el.val_start+ext_el.val_len)?
+if bytes_eq(bytes_slice(der,eoid.val_start,eoid.val_len),oid_san()){
+var v_el=der_read(der,eoid.next,ext_el.val_start+ext_el.val_len)?
+if v_el.tag==0x01{
+// skip critical BOOLEAN
+v_el=der_read(der,v_el.next,ext_el.val_start+ext_el.val_len)?
+}
+if v_el.tag==0x04{
+let san_seq=der_read(der,v_el.val_start,v_el.val_start+v_el.val_len)?
+var sp=san_seq.val_start
+let send=san_seq.val_start+san_seq.val_len
+while sp<send{
+let gn=der_read(der,sp,send)?
+if gn.tag==0x82{
+dns_names.push(bytes_slice(der,gn.val_start,gn.val_len).text().unwrap_or(""))
+}else if gn.tag==0x87{
+ip_addrs.push(bytes_slice(der,gn.val_start,gn.val_len))
+}
+sp=gn.next
+}
+}
+}
+}
+xp=ext_el.next
+}
+}
+epos=ef.next
+}
+ok(ParsedCert{
+der:der,
+tbs:tbs_raw,
+sig_oid:sig_oid,
+sig_bytes:sig_bytes,
+pk_kind:pk_kind,
+pk_ec_or_ed:pk_ec_or_ed,
+pk_rsa_n:pk_rsa_n,
+pk_rsa_e:pk_rsa_e,
+dns_names:dns_names,
+ip_addrs:ip_addrs,
+cn:cn
+})
+}
+fn verify_cert_sig(cert:ParsedCert,issuer:ParsedCert)->Bool{
+if issuer.pk_kind==PUBKEY_EC_P256 and bytes_eq(cert.sig_oid,oid_ecdsa_sha256()){
+let h=crypto.sha256(cert.tbs)
+return crypto.ecdsa_verify(crypto.Curve.P256,issuer.pk_ec_or_ed,h,cert.sig_bytes)
+}
+if issuer.pk_kind==PUBKEY_RSA and bytes_eq(cert.sig_oid,oid_rsa_sha256()){
+let h=crypto.sha256(cert.tbs)
+return crypto.rsa_verify(issuer.pk_rsa_n,issuer.pk_rsa_e,crypto.Hash.Sha256,false,h,cert.sig_bytes)
+}
+if issuer.pk_kind==PUBKEY_ED25519 and bytes_eq(cert.sig_oid,oid_ed25519()){
+return crypto.ed25519_verify(issuer.pk_ec_or_ed,cert.tbs,cert.sig_bytes)
+}
+false
+}
+pub fn verify_cert_host(cert:ParsedCert,host:Str)->Bool{
+match parse_ipv4_literal(host){
+some(ip_bytes)=>{
+for a in cert.ip_addrs{
+if bytes_eq(a,ip_bytes){
+return true
+}
+}
+// Also allow matching IP in CN when SAN has no IPs/DNS
+if cert.dns_names.is_empty()and cert.ip_addrs.is_empty()and cert.cn==host{
+return true
+}
+return false
+}
+none=>{
+for d in cert.dns_names{
+if ascii_eq_ci(d,host){
+return true
+}
+}
+if cert.dns_names.is_empty()and cert.ip_addrs.is_empty()and ascii_eq_ci(cert.cn,host){
+return true
+}
+return false
+}
+}
+}
+pub fn verify_chain_against_roots(chain_ders:List[Bytes],roots:List[Bytes],host:Str)->Res[ParsedCert,Str]{
+if roots.is_empty(){
+return err("TLS cert: empty root trust store")
+}
+if chain_ders.is_empty(){
+return err("TLS cert: server sent empty certificate chain")
+}
+let leaf=parse_x509(chain_ders[0])?
+if not verify_cert_host(leaf,host){
+return err("TLS cert: hostname mismatch")
+}
+// Parse trusted roots
+var parsed_roots:List[ParsedCert]=[]
+for rder in roots{
+match parse_x509(rder){
+ok(pc)=>parsed_roots.push(pc)
+err(_)=>{}
+}
+}
+if parsed_roots.is_empty(){
+return err("TLS cert: no valid root certificates")
+}
+// Check direct root pin or signature by a trusted root
+for r in parsed_roots{
+if bytes_eq(leaf.der,r.der)or verify_cert_sig(leaf,r){
+return ok(leaf)
+}
+}
+// Check 2-level chain (leaf -> intermediate -> root)
+if chain_ders.len()>=2{
+let inter=parse_x509(chain_ders[1])?
+if verify_cert_sig(leaf,inter){
+for r in parsed_roots{
+if bytes_eq(inter.der,r.der)or verify_cert_sig(inter,r){
+return ok(leaf)
+}
+}
+}
+}
+err("TLS cert: untrusted certificate chain")
+}
+// ---- TLS 1.3 Key Schedule (RFC 8446 Section 7.1) ----
+fn hkdf_expand_label(secret:Bytes,label:Str,context:Bytes,length:Int)->Bytes{
+let full_label="tls13 {label}".to_bytes()
+var info=bytebuf.new()
+info.put_u16_be(length)
+info.push(full_label.len())
+info.put_bytes(full_label)
+info.push(context.len())
+info.put_bytes(context)
+crypto.hkdf_expand(crypto.Hash.Sha256,secret,info.finish(),length)
+}
+fn derive_secret(secret:Bytes,label:Str,transcript_hash:Bytes)->Bytes{
+hkdf_expand_label(secret,label,transcript_hash,32)
+}
+fn build_nonce(iv:Bytes,seq:U64)->Bytes{
+var b=bytebuf.new()
+var i=0
+while i<12{
+var v=iv.byte_at(i)
+if i>=4{
+let shift=((11-i)*8).to[U64]()
+let sb=((seq>>shift)&0xFF).to[Int]()
+v=v^sb
+}
+b.push(v)
+i+=1
+}
+b.finish()
+}
+fn tls_record_wrap(rec_type:Int,payload:Bytes)->Bytes{
+var b=bytebuf.new()
+b.push(rec_type)
+b.push(3)
+b.push(3)
+b.put_u16_be(payload.len())
+b.put_bytes(payload)
+b.finish()
+}
+fn hs_wrap(hs_type:Int,body:Bytes)->Bytes{
+var b=bytebuf.new()
+b.push(hs_type)
+b.push((body.len()>>16)&0xFF)
+b.push((body.len()>>8)&0xFF)
+b.push(body.len()&0xFF)
+b.put_bytes(body)
+b.finish()
+}
+pub struct TlsClient{
+pub state:Int
+pub host:Str
+pub roots:List[Bytes]
+pub x25519_priv:Bytes
+pub suite:Int
+pub cipher:crypto.Cipher
+pub transcript:crypto.Hasher
+pub hs_secret:Bytes
+pub c_hs_traffic:Bytes
+pub s_hs_traffic:Bytes
+pub c_ap_traffic:Bytes
+pub s_ap_traffic:Bytes
+pub read_key:crypto.Aead
+pub read_iv:Bytes
+pub read_seq:U64
+pub reading_enc:Bool
+pub write_key:crypto.Aead
+pub write_iv:Bytes
+pub write_seq:U64
+pub writing_enc:Bool
+pub leaf_cert:Opt[ParsedCert]
+pub in_buf:Bytes
+pub hs_buf:Bytes
+pub out_queue:List[Bytes]
+pub app_recv:Bytes
+pub peer_closed:Bool
+}
+fn build_client_hello(host:Str,random32:Bytes,session32:Bytes,x25519_pub:Bytes)->Bytes{
+var exts=bytebuf.new()
+// SNI (only for DNS names, not IPv4 literals per RFC 6066)
+if host.byte_len()>0 and parse_ipv4_literal(host).is_none(){
+let hb=host.to_bytes()
+exts.put_u16_be(0x0000)
+exts.put_u16_be(hb.len()+5)
+exts.put_u16_be(hb.len()+3)
+exts.push(0)
+exts.put_u16_be(hb.len())
+exts.put_bytes(hb)
+}
+// supported_versions (0x002B): TLS 1.3 (0x0304)
+exts.put_u16_be(0x002B)
+exts.put_u16_be(3)
+exts.push(2)
+exts.put_u16_be(0x0304)
+// supported_groups (0x000A): x25519 (0x001D)
+exts.put_u16_be(0x000A)
+exts.put_u16_be(4)
+exts.put_u16_be(2)
+exts.put_u16_be(0x001D)
+// signature_algorithms (0x000D): ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256, ed25519
+exts.put_u16_be(0x000D)
+exts.put_u16_be(10)
+exts.put_u16_be(8)
+exts.put_u16_be(0x0403)
+exts.put_u16_be(0x0804)
+exts.put_u16_be(0x0401)
+exts.put_u16_be(0x0807)
+// key_share (0x0033): x25519
+exts.put_u16_be(0x0033)
+exts.put_u16_be(38)
+exts.put_u16_be(36)
+exts.put_u16_be(0x001D)
+exts.put_u16_be(32)
+exts.put_bytes(x25519_pub)
+let ext_bytes=exts.finish()
+var body=bytebuf.new()
+body.put_u16_be(0x0303)
+body.put_bytes(random32)
+body.push(session32.len())
+body.put_bytes(session32)
+// Cipher suites: TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256
+body.put_u16_be(4)
+body.put_u16_be(TLS_SUITE_AES_128_GCM_SHA256)
+body.put_u16_be(TLS_SUITE_CHACHA20_POLY1305_SHA256)
+// Legacy compression: null
+body.push(1)
+body.push(0)
+body.put_u16_be(ext_bytes.len())
+body.put_bytes(ext_bytes)
+hs_wrap(TLS_HS_CLIENT_HELLO,body.finish())
+}
+/// Start a new TLS 1.3 client handshake. `seed64` must be 64 random bytes (32 random + 32 X25519 priv).
+pub fn tls_client_new(host:Str,roots:List[Bytes],seed64:Bytes,session32:Bytes)->Res[TlsClient,Str]{
+if seed64.len()<64 or session32.len()!=32{
+return err("TLS init: seed64 must be >=64 bytes and session32 32 bytes")
+}
+let rnd=bytes_slice(seed64,0,32)
+let priv_key=bytes_slice(seed64,32,32)
+let pub_key=crypto.x25519_base(priv_key)
+let ch=build_client_hello(host,rnd,session32,pub_key)
+var tr=crypto.hasher(crypto.Hash.Sha256)
+tr.update(ch)
+let zero_key=crypto.aead(crypto.Cipher.Aes128Gcm,Bytes.of([0]*16))
+let empty=Bytes.of([])
+let rec=tls_record_wrap(TLS_REC_HANDSHAKE,ch)
+ok(TlsClient{
+state:TLS_STATE_WAIT_SH,
+host:host,
+roots:roots,
+x25519_priv:priv_key,
+suite:0,
+cipher:crypto.Cipher.Aes128Gcm,
+transcript:tr,
+hs_secret:empty,
+c_hs_traffic:empty,
+s_hs_traffic:empty,
+c_ap_traffic:empty,
+s_ap_traffic:empty,
+read_key:zero_key,
+read_iv:empty,
+read_seq:0,
+reading_enc:false,
+write_key:zero_key,
+write_iv:empty,
+write_seq:0,
+writing_enc:false,
+leaf_cert:none,
+in_buf:empty,
+hs_buf:empty,
+out_queue:[rec],
+app_recv:empty,
+peer_closed:false
+})
+}
+fn seal_tls13_record(mut c:TlsClient,inner_type:Int,payload:Bytes)->Bytes{
+var inner=bytebuf.new()
+inner.put_bytes(payload)
+inner.push(inner_type)
+let plain=inner.finish()
+let ct_len=plain.len()+16
+var aad=bytebuf.new()
+aad.push(TLS_REC_APP)
+aad.push(3)
+aad.push(3)
+aad.put_u16_be(ct_len)
+let aad_bytes=aad.finish()
+let nonce=build_nonce(c.write_iv,c.write_seq)
+c.write_seq+=1
+let sealed=c.write_key.seal(nonce,aad_bytes,plain)
+tls_record_wrap(TLS_REC_APP,sealed)
+}
+pub fn tls_send_app(mut c:TlsClient,data:Bytes)->Res[(),Str]{
+if c.state!=TLS_STATE_CONNECTED{
+return err("TLS send_app requires connected state")
+}
+var off=0
+while off<data.len(){
+let chunk_len=if data.len()-off>16000{16000}else{data.len()-off}
+let chunk=bytes_slice(data,off,chunk_len)
+c.out_queue.push(seal_tls13_record(mut c,TLS_REC_APP,chunk))
+off+=chunk_len
+}
+ok(())
+}
+fn set_read_traffic(mut c:TlsClient,secret:Bytes){
+let klen=c.cipher.key_size()
+let key=hkdf_expand_label(secret,"key",Bytes.of([]),klen)
+let iv=hkdf_expand_label(secret,"iv",Bytes.of([]),12)
+c.read_key=crypto.aead(c.cipher,key)
+c.read_iv=iv
+c.read_seq=0
+c.reading_enc=true
+}
+fn set_write_traffic(mut c:TlsClient,secret:Bytes){
+let klen=c.cipher.key_size()
+let key=hkdf_expand_label(secret,"key",Bytes.of([]),klen)
+let iv=hkdf_expand_label(secret,"iv",Bytes.of([]),12)
+c.write_key=crypto.aead(c.cipher,key)
+c.write_iv=iv
+c.write_seq=0
+c.writing_enc=true
+}
+fn handle_server_hello(mut c:TlsClient,msg:Bytes,body:Bytes)->Res[(),Str]{
+if body.len()<38{
+return err("TLS ServerHello too short")
+}
+// Reject HelloRetryRequest magic random
+let hrr=Bytes.of([0xCF,0x21,0xAD,0x74,0xE5,0x9A,0x61,0x11,0xBE,0x1D,0x8C,0x02,0x1E,0x65,0xB8,0x91,0xC2,0xA2,0x11,0x16,0x7A,0xBB,0x8C,0x5E,0x07,0x9E,0x09,0xE2,0xC8,0xA8,0x33,0x9C])
+if bytes_eq(bytes_slice(body,2,32),hrr){
+return err("TLS HelloRetryRequest unsupported")
+}
+let sid_len=body.byte_at(34)
+var pos=35+sid_len
+if pos+5>body.len(){
+return err("TLS ServerHello truncated after session id")
+}
+let suite=body.u16_be(pos).unwrap()
+if suite==TLS_SUITE_AES_128_GCM_SHA256{
+c.suite=suite
+c.cipher=crypto.Cipher.Aes128Gcm
+}else if suite==TLS_SUITE_CHACHA20_POLY1305_SHA256{
+c.suite=suite
+c.cipher=crypto.Cipher.ChaCha20Poly1305
+}else{
+return err("TLS ServerHello unsupported cipher suite")
+}
+pos+=3 // suite(2) + compression(1)
+let ext_total=body.u16_be(pos).unwrap()
+pos+=2
+let ext_end=pos+ext_total
+if ext_end>body.len(){
+return err("TLS ServerHello extensions truncated")
+}
+var got_v13=false
+var peer_pub=Bytes.of([])
+while pos+4<=ext_end{
+let et=body.u16_be(pos).unwrap()
+let el=body.u16_be(pos+2).unwrap()
+pos+=4
+if pos+el>ext_end{
+return err("TLS ServerHello extension overflows")
+}
+if et==0x002B and el==2{
+if body.u16_be(pos).unwrap()==0x0304{
+got_v13=true
+}
+}else if et==0x0033 and el>=36{
+let grp=body.u16_be(pos).unwrap()
+let klen=body.u16_be(pos+2).unwrap()
+if grp==0x001D and klen==32 and pos+4+32<=ext_end{
+peer_pub=bytes_slice(body,pos+4,32)
+}
+}
+pos+=el
+}
+if not got_v13 or peer_pub.len()!=32{
+return err("TLS ServerHello missing TLS 1.3 version or X25519 key_share")
+}
+let shared=crypto.x25519(c.x25519_priv,peer_pub)
+if crypto.equal(shared,Bytes.of([0]*32)){
+return err("TLS X25519 low-order peer key")
+}
+c.transcript.update(msg)
+let th=c.transcript.digest()
+let zeros32=Bytes.of([0]*32)
+let empty_hash=crypto.sha256(Bytes.of([]))
+let early=crypto.hkdf_extract(crypto.Hash.Sha256,zeros32,zeros32)
+let derived=derive_secret(early,"derived",empty_hash)
+let hs=crypto.hkdf_extract(crypto.Hash.Sha256,derived,shared)
+let c_hs=derive_secret(hs,"c hs traffic",th)
+let s_hs=derive_secret(hs,"s hs traffic",th)
+c.hs_secret=hs
+c.c_hs_traffic=c_hs
+c.s_hs_traffic=s_hs
+set_read_traffic(mut c,s_hs)
+set_write_traffic(mut c,c_hs)
+c.state=TLS_STATE_WAIT_EE
+ok(())
+}
+fn handle_certificate(mut c:TlsClient,msg:Bytes,body:Bytes)->Res[(),Str]{
+if body.len()<4{
+return err("TLS Certificate message too short")
+}
+let ctx_len=body.byte_at(0)
+var pos=1+ctx_len
+if pos+3>body.len(){
+return err("TLS Certificate list length truncated")
+}
+let list_len=(body.byte_at(pos)<<16)|(body.byte_at(pos+1)<<8)|body.byte_at(pos+2)
+pos+=3
+let list_end=pos+list_len
+if list_end>body.len(){
+return err("TLS Certificate list overflows message")
+}
+var ders:List[Bytes]=[]
+while pos+3<=list_end{
+let clen=(body.byte_at(pos)<<16)|(body.byte_at(pos+1)<<8)|body.byte_at(pos+2)
+pos+=3
+if pos+clen+2>list_end{
+return err("TLS Certificate entry truncated")
+}
+ders.push(bytes_slice(body,pos,clen))
+pos+=clen
+let ext_len=body.u16_be(pos).unwrap()
+pos+=2+ext_len
+}
+let leaf=verify_chain_against_roots(ders,c.roots,c.host)?
+c.leaf_cert=some(leaf)
+c.transcript.update(msg)
+c.state=TLS_STATE_WAIT_CV
+ok(())
+}
+fn handle_cert_verify(mut c:TlsClient,msg:Bytes,body:Bytes)->Res[(),Str]{
+if body.len()<4{
+return err("TLS CertificateVerify too short")
+}
+let scheme=body.u16_be(0).unwrap()
+let slen=body.u16_be(2).unwrap()
+if 4+slen!=body.len(){
+return err("TLS CertificateVerify signature length mismatch")
+}
+let sig=bytes_slice(body,4,slen)
+let leaf=match c.leaf_cert{
+some(lc)=>lc
+none=>return err("TLS CertificateVerify before Certificate")
+}
+let th=c.transcript.digest()
+var content=bytebuf.new()
+var sp=0
+while sp<64{
+content.push(0x20)
+sp+=1
+}
+content.put_text("TLS 1.3, server CertificateVerify")
+content.push(0)
+content.put_bytes(th)
+let to_verify=content.finish()
+var ok_sig=false
+if scheme==0x0403 and leaf.pk_kind==PUBKEY_EC_P256{
+ok_sig=crypto.ecdsa_verify(crypto.Curve.P256,leaf.pk_ec_or_ed,crypto.sha256(to_verify),sig)
+}else if scheme==0x0804 and leaf.pk_kind==PUBKEY_RSA{
+ok_sig=crypto.rsa_verify(leaf.pk_rsa_n,leaf.pk_rsa_e,crypto.Hash.Sha256,true,crypto.sha256(to_verify),sig)
+}else if scheme==0x0401 and leaf.pk_kind==PUBKEY_RSA{
+ok_sig=crypto.rsa_verify(leaf.pk_rsa_n,leaf.pk_rsa_e,crypto.Hash.Sha256,false,crypto.sha256(to_verify),sig)
+}else if scheme==0x0807 and leaf.pk_kind==PUBKEY_ED25519{
+ok_sig=crypto.ed25519_verify(leaf.pk_ec_or_ed,to_verify,sig)
+}
+if not ok_sig{
+return err("TLS CertificateVerify signature invalid")
+}
+c.transcript.update(msg)
+c.state=TLS_STATE_WAIT_FIN
+ok(())
+}
+fn handle_server_finished(mut c:TlsClient,msg:Bytes,body:Bytes)->Res[(),Str]{
+if body.len()!=32{
+return err("TLS Finished length invalid")
+}
+let fk=hkdf_expand_label(c.s_hs_traffic,"finished",Bytes.of([]),32)
+let expected=crypto.hmac(crypto.Hash.Sha256,fk,c.transcript.digest())
+if not crypto.equal(expected,body){
+return err("TLS server Finished MAC mismatch")
+}
+c.transcript.update(msg)
+let th_sf=c.transcript.digest()
+let empty_hash=crypto.sha256(Bytes.of([]))
+let derived=derive_secret(c.hs_secret,"derived",empty_hash)
+let master=crypto.hkdf_extract(crypto.Hash.Sha256,derived,Bytes.of([0]*32))
+let c_ap=derive_secret(master,"c ap traffic",th_sf)
+let s_ap=derive_secret(master,"s ap traffic",th_sf)
+c.c_ap_traffic=c_ap
+c.s_ap_traffic=s_ap
+// Emit client Finished under client handshake key
+let cfk=hkdf_expand_label(c.c_hs_traffic,"finished",Bytes.of([]),32)
+let cfin_mac=crypto.hmac(crypto.Hash.Sha256,cfk,th_sf)
+let cfin_msg=hs_wrap(TLS_HS_FINISHED,cfin_mac)
+c.out_queue.push(seal_tls13_record(mut c,TLS_REC_HANDSHAKE,cfin_msg))
+// Switch both directions to application traffic keys
+set_read_traffic(mut c,s_ap)
+set_write_traffic(mut c,c_ap)
+c.state=TLS_STATE_CONNECTED
+ok(())
+}
+fn process_handshake_buf(mut c:TlsClient)->Res[(),Str]{
+while c.hs_buf.len()>=4{
+let ht=c.hs_buf.byte_at(0)
+let hlen=(c.hs_buf.byte_at(1)<<16)|(c.hs_buf.byte_at(2)<<8)|c.hs_buf.byte_at(3)
+if c.hs_buf.len()<4+hlen{
+break
+}
+let msg=bytes_slice(c.hs_buf,0,4+hlen)
+let body=bytes_slice(c.hs_buf,4,hlen)
+c.hs_buf=bytes_slice(c.hs_buf,4+hlen,c.hs_buf.len()-(4+hlen))
+if c.state==TLS_STATE_WAIT_SH{
+if ht!=TLS_HS_SERVER_HELLO{
+return err("TLS expected ServerHello")
+}
+handle_server_hello(mut c,msg,body)?
+}else if c.state==TLS_STATE_WAIT_EE{
+if ht!=TLS_HS_ENC_EXT{
+return err("TLS expected EncryptedExtensions")
+}
+c.transcript.update(msg)
+c.state=TLS_STATE_WAIT_CERT
+}else if c.state==TLS_STATE_WAIT_CERT{
+if ht!=TLS_HS_CERTIFICATE{
+return err("TLS expected Certificate")
+}
+handle_certificate(mut c,msg,body)?
+}else if c.state==TLS_STATE_WAIT_CV{
+if ht!=TLS_HS_CERT_VERIFY{
+return err("TLS expected CertificateVerify")
+}
+handle_cert_verify(mut c,msg,body)?
+}else if c.state==TLS_STATE_WAIT_FIN{
+if ht!=TLS_HS_FINISHED{
+return err("TLS expected Finished")
+}
+handle_server_finished(mut c,msg,body)?
+}else if c.state==TLS_STATE_CONNECTED{
+// Post-handshake NewSessionTicket ignored safely
+if ht!=TLS_HS_NEW_SESSION_TICKET{
+return err("TLS unexpected post-handshake message")
+}
+}
+}
+ok(())
+}
+/// Feed raw TCP bytes received from the TLS peer into the client state machine.
+pub fn tls_feed(mut c:TlsClient,chunk:Bytes)->Res[(),Str]{
+if chunk.len()>0{
+c.in_buf=bytes_concat(c.in_buf,chunk)
+}
+while c.in_buf.len()>=5{
+let rtype=c.in_buf.byte_at(0)
+let rlen=c.in_buf.u16_be(3).unwrap()
+if rlen>16640{
+return err("TLS record exceeds RFC 8446 max length")
+}
+if c.in_buf.len()<5+rlen{
+break
+}
+let hdr=bytes_slice(c.in_buf,0,5)
+let payload=bytes_slice(c.in_buf,5,rlen)
+c.in_buf=bytes_slice(c.in_buf,5+rlen,c.in_buf.len()-(5+rlen))
+if rtype==TLS_REC_CCS{
+continue
+}
+if rtype==TLS_REC_ALERT and not c.reading_enc{
+if payload.len()>=2 and payload.byte_at(1)==0{
+c.peer_closed=true
+c.state=TLS_STATE_CLOSED
+return ok(())
+}
+return err("TLS plaintext alert from peer")
+}
+if not c.reading_enc{
+if rtype!=TLS_REC_HANDSHAKE{
+return err("TLS unexpected plaintext record type")
+}
+c.hs_buf=bytes_concat(c.hs_buf,payload)
+process_handshake_buf(mut c)?
+}else{
+if rtype!=TLS_REC_APP{
+return err("TLS expected encrypted application record")
+}
+let nonce=build_nonce(c.read_iv,c.read_seq)
+c.read_seq+=1
+let plain=match c.read_key.open(nonce,hdr,payload){
+some(p)=>p
+none=>return err("TLS AEAD tag verification failed")
+}
+// Strip trailing zero padding to find inner content type
+var end=plain.len()
+while end>0 and plain.byte_at(end-1)==0{
+end-=1
+}
+if end==0{
+return err("TLS decrypted record missing inner content type")
+}
+let inner_type=plain.byte_at(end-1)
+let content=bytes_slice(plain,0,end-1)
+if inner_type==TLS_REC_HANDSHAKE{
+c.hs_buf=bytes_concat(c.hs_buf,content)
+process_handshake_buf(mut c)?
+}else if inner_type==TLS_REC_APP{
+if c.state!=TLS_STATE_CONNECTED{
+return err("TLS application data before handshake complete")
+}
+c.app_recv=bytes_concat(c.app_recv,content)
+}else if inner_type==TLS_REC_ALERT{
+if content.len()>=2 and content.byte_at(1)==0{
+c.peer_closed=true
+c.state=TLS_STATE_CLOSED
+return ok(())
+}
+return err("TLS encrypted fatal alert from peer")
+}else{
+return err("TLS unknown inner content type")
+}
+}
+}
+ok(())
+}
+test"HTTP/1.1 response parser handles plain, chunked, and SHA-256 digest"{
+let raw="HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello siqod".to_bytes()
+let r=parse_http_response(raw).unwrap()
+assert r.status==200
+assert r.body.text().unwrap()=="hello siqod"
+assert sha256_hex("abc".to_bytes())=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+let chunked="HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_bytes()
+let rc=parse_http_response(chunked).unwrap()
+assert rc.status==200 and rc.body.text().unwrap()=="hello world"
+assert parse_http_response("garbage".to_bytes()).is_err()
+}
+test"TLS 1.3 strict trust store rejects empty roots and malformed certs"{
+let seed=Bytes.of([0x42]*64)
+let sid=Bytes.of([0x11]*32)
+let c=tls_client_new("10.0.2.2",[],seed,sid).unwrap()
+assert c.state==TLS_STATE_WAIT_SH
+assert c.out_queue.len()==1
+// Empty roots must always fail certificate verification
+assert verify_chain_against_roots([Bytes.of([0x30,0x00])],[],"10.0.2.2").is_err()
+// IPv4 literal parser checks
+assert parse_ipv4_literal("10.0.2.2").is_some()
+assert parse_ipv4_literal("example.com").is_none()
+}
