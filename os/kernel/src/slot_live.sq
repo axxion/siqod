@@ -1,0 +1,111 @@
+// Live Ring 0 A/B boot slot confirmation & status query (R67 step 5 / Task I1).
+//
+// Uses GS offsets 445..449 and doorbell ops 77..78 (requires KIND_BOOT capability).
+// Before ExitBootServices(), `read_boot_active()` reads the volatile UEFI variable
+// `SiqodBootActive` left by `\EFI\BOOT\BOOTX64.EFI`.
+// When userland reaches `SHELL_READY`, `shell` invokes doorbell op 77 (`OP_SLOT_CONFIRM_GOOD`),
+// which writes the checksummed `SiqodBootConfirm` non-volatile UEFI runtime variable so the
+// bootloader commits `good=1, tries=0` into `\EFI\Siqod\BOOTSTATE` on the next boot.
+use std.uefi
+use std.x86
+use boot_slot
+pub const GS_SLOT_ACTIVE:Int=445
+pub const GS_SLOT_SEQ:Int=446
+pub const GS_SLOT_CONFIRMED:Int=447
+pub const GS_SLOT_PRESENT:Int=448
+pub const GS_SLOT_ALREADY_GOOD:Int=449
+pub const OP_SLOT_CONFIRM_GOOD:U64=77
+pub const OP_SLOT_GET_STATUS:U64=78
+const IPC_ERR_EIO:U64=0xFFFFFFFFFFFFFFFB
+fn com1_put(b:U8)!ring0!unsafe{
+unsafe{
+var spins=0
+while(x86.in8(0x3FD)&32)==0 and spins<100000{
+x86.pause()
+spins+=1
+}
+x86.out8(0x3F8,b)
+}
+}
+fn com1_println(s:Str)!ring0!unsafe{
+var i=0
+while i<s.byte_len(){
+com1_put(s.byte_at(i).to[U8]())
+i+=1
+}
+com1_put(10)
+}
+/// Called BEFORE ExitBootServices() to read the active slot handoff from the A/B bootloader.
+/// Returns `(active_slot, seq, present, already_good)`. On direct kernel boot (no A/B stub), `present == 0`.
+pub fn read_boot_active()->(U64,U64,U64,U64)!unsafe{
+let guid=uefi.guid(boot_slot.VAR_GUID_STR)
+match uefi.get_variable(boot_slot.VAR_ACTIVE_NAME,guid){
+ok(v)=>{
+match boot_slot.decode_confirm(v.data){
+ok(rec)=>(rec.slot.to[U64](),rec.seq,1,rec.already_good.to[U64]())
+err(_)=>(boot_slot.SLOT_NONE.to[U64](),0,0,0)
+}
+}
+err(_)=>(boot_slot.SLOT_NONE.to[U64](),0,0,0)
+}
+}
+/// Store pre-exit handoff values into GS 445..449.
+pub fn init_gs(gs:Ptr[U64],handoff:(U64,U64,U64,U64))!unsafe{
+unsafe{
+gs.offset(GS_SLOT_ACTIVE).write(handoff.0)
+gs.offset(GS_SLOT_SEQ).write(handoff.1)
+gs.offset(GS_SLOT_CONFIRMED).write(0)
+gs.offset(GS_SLOT_PRESENT).write(handoff.2)
+gs.offset(GS_SLOT_ALREADY_GOOD).write(handoff.3)
+}
+}
+/// Dispatch doorbell ops 77 (confirm good) and 78 (get status).
+/// Caller has already verified `KIND_BOOT` capability via `cspace.op_required(op)`.
+pub fn dispatch_doorbell(op:U64,gs:Ptr[U64],ipc_pa:U64,kern_cr3:U64,cur_cr3:U64)->U64!ring0!unsafe{
+unsafe{
+let active=gs.offset(GS_SLOT_ACTIVE).read_volatile()
+let seq=gs.offset(GS_SLOT_SEQ).read_volatile()
+let confirmed=gs.offset(GS_SLOT_CONFIRMED).read_volatile()
+let present=gs.offset(GS_SLOT_PRESENT).read_volatile()
+if op==OP_SLOT_CONFIRM_GOOD{
+if present==0 or confirmed!=0{
+return 0
+}
+// Zero NVRAM wear on already-confirmed good boots: skip SetVariable when bootloader already committed good=1
+if gs.offset(GS_SLOT_ALREADY_GOOD).read_volatile()!=0{
+gs.offset(GS_SLOT_CONFIRMED).write_volatile(1)
+return 0
+}
+let slot_u32=active.to[U32]()
+let payload=boot_slot.encode_confirm(slot_u32,seq,0)
+let attrs=uefi.VARIABLE_NON_VOLATILE|uefi.VARIABLE_BOOTSERVICE_ACCESS|uefi.VARIABLE_RUNTIME_ACCESS
+let guid=uefi.guid(boot_slot.VAR_GUID_STR)
+x86.write_cr3(kern_cr3)
+let res=uefi.set_variable(boot_slot.VAR_CONFIRM_NAME,guid,attrs,payload)
+x86.write_cr3(cur_cr3)
+match res{
+ok(_)=>{
+gs.offset(GS_SLOT_CONFIRMED).write_volatile(1)
+com1_println("SLOT_MARKED_GOOD slot={boot_slot.slot_name(slot_u32)} seq={seq}")
+return 0
+}
+err(st)=>{
+com1_println("SLOT_MARK_GOOD_ERR status={st}")
+return IPC_ERR_EIO
+}
+}
+}
+if op==OP_SLOT_GET_STATUS{
+let nm=boot_slot.slot_name(active.to[U32]())
+let msg="slot={nm} seq={seq} confirmed={confirmed} present={present}"
+let dst:Ptr[U8]=Ptr.from_addr(ipc_pa+64)
+var i=0
+while i<msg.byte_len()and i<128{
+dst.offset(i).write_volatile(msg.byte_at(i).to[U8]())
+i+=1
+}
+return i.to[U64]()
+}
+IPC_ERR_EIO
+}
+}

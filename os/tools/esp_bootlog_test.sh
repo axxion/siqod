@@ -266,7 +266,11 @@ before = json.load(open(before_path))
 after = json.load(open(after_path))
 assert "/SQDIR001/BOOTLOG.TXT" not in before
 assert "/SQDIR001/BOOTLOG.TXT" in after
-after_others = {k: v for k, v in after.items() if k != "/SQDIR001/BOOTLOG.TXT"}
+# BOOTSTATE is the one file the A/B stub rewrites on a boot that is not yet confirmed good (the tries counter): it is compared by its size only
+SKIP_BS = "/EFI/Siqod/BOOTSTATE"
+assert before[SKIP_BS]["size"] == after[SKIP_BS]["size"] == 256
+before = {k: v for k, v in before.items() if k != SKIP_BS}
+after_others = {k: v for k, v in after.items() if k not in ("/SQDIR001/BOOTLOG.TXT", SKIP_BS)}
 assert before == after_others, f"Foreign/other ESP files changed!\nBefore keys: {len(before)}\nAfter other keys: {len(after_others)}"
 print(f"  PASS Boot 1: BOOTLOG.TXT ({len(raw)} bytes, 5 ordered lines ending with EBS_NEXT) + {len(before)} other ESP files SHA-256 identical")
 PYEOF
@@ -306,7 +310,10 @@ assert lines == expected_one + expected_one, f"Expected 2 appended boots in BOOT
 
 before = json.load(open(before_path))
 after = json.load(open(after_path))
-after_others = {k: v for k, v in after.items() if k != "/SQDIR001/BOOTLOG.TXT"}
+SKIP_BS = "/EFI/Siqod/BOOTSTATE"
+assert before[SKIP_BS]["size"] == after[SKIP_BS]["size"] == 256
+before = {k: v for k, v in before.items() if k != SKIP_BS}
+after_others = {k: v for k, v in after.items() if k not in ("/SQDIR001/BOOTLOG.TXT", SKIP_BS)}
 assert before == after_others, "Foreign/other ESP files changed on boot 2!"
 print(f"  PASS Boot 2: BOOTLOG.TXT appended cleanly ({len(raw)} bytes, 2x EBS_NEXT) + {len(before)} other ESP files SHA-256 identical")
 PYEOF

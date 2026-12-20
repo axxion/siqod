@@ -166,25 +166,31 @@ BASE=0x8000400000
 ELF_DIR="$TMP/elfs"
 mkdir -p "$ELF_DIR"
 
-echo "[1/3] Building SiqodOS UEFI kernel and Ring 3 ELF64 programs..."
-"$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/kernel")" \
+echo "[1/3] Building SiqodOS UEFI A/B boot stub, kernel slots, and Ring 3 ELF64 programs..."
+"$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/boot_stub")" \
   --target uefi-x86_64 \
   -o "$(to_compiler_path "$TMP/BOOTX64.EFI")"
 
-# The kernel image is checked by the PE/UEFI compliance checker (os/tools/pe_check.sq: W^X, NX_COMPAT, alignment, relocations, ...) before it goes into an image.
+"$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/kernel")" \
+  --target uefi-x86_64 \
+  -o "$(to_compiler_path "$TMP/SLOT_A.EFI")"
+
+# Both the A/B boot stub (BOOTX64.EFI) and the kernel slot image (SLOT_A.EFI) are checked by the PE/UEFI compliance checker (os/tools/pe_check.sq) before packing.
 # Default: a violation is printed as PE_CHECK_WARN and the build goes on (a compiler older than the producer fix still builds images);
 # SIQ_PE_CHECK=strict makes it fatal (exit 12); SIQ_SKIP_PE_CHECK=1 skips the check.
 if [ "${SIQ_SKIP_PE_CHECK:-0}" != "1" ]; then
-  if PE_OUT="$("$SIQ_BIN" run "$(to_compiler_path "$REPO_ROOT/os/tools/pe_check.sq")" -- "$(to_compiler_path "$TMP/BOOTX64.EFI")" 2>&1)"; then
-    printf '      pe_check: %s\n' "$(printf '%s\n' "$PE_OUT" | grep '^result' | sed 's/^result [^:]*: //')"
-  else
-    printf '%s\n' "$PE_OUT" | grep -E '^  FAIL|^result|error' | sed 's/^/PE_CHECK_WARN /' >&2
-    if [ "${SIQ_PE_CHECK:-}" = "strict" ]; then
-      echo "ERR: BOOTX64.EFI violates the PE/UEFI compliance rules (SIQ_PE_CHECK=strict)" >&2
-      exit 12
+  for efi_label in BOOTX64.EFI SLOT_A.EFI; do
+    if PE_OUT="$("$SIQ_BIN" run "$(to_compiler_path "$REPO_ROOT/os/tools/pe_check.sq")" -- "$(to_compiler_path "$TMP/$efi_label")" 2>&1)"; then
+      printf '      pe_check (%s): %s\n' "$efi_label" "$(printf '%s\n' "$PE_OUT" | grep '^result' | sed 's/^result [^:]*: //')"
+    else
+      printf '%s\n' "$PE_OUT" | grep -E '^  FAIL|^result|error' | sed "s/^/PE_CHECK_WARN ($efi_label) /" >&2
+      if [ "${SIQ_PE_CHECK:-}" = "strict" ]; then
+        echo "ERR: $efi_label violates the PE/UEFI compliance rules (SIQ_PE_CHECK=strict)" >&2
+        exit 12
+      fi
+      echo "PE_CHECK_WARN: $efi_label violates the PE/UEFI compliance rules; continuing (SIQ_PE_CHECK=strict makes this fatal)" >&2
     fi
-    echo "PE_CHECK_WARN: BOOTX64.EFI violates the PE/UEFI compliance rules; continuing (SIQ_PE_CHECK=strict makes this fatal)" >&2
-  fi
+  done
 fi
 
 # Ring 3 userland programs matching preload_esp_elfs() in os/kernel/src/main.sq
@@ -214,6 +220,11 @@ done
   --target x86_64-none --base "$BASE" \
   -o "$(to_compiler_path "$ELF_DIR/desktop_cli.elf")"
 
+# I3: the recovery shell (ESP slot 37), started by the kernel in recovery mode
+"$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/user/recovery_shell.sq")" \
+  --target x86_64-none --base "$BASE" \
+  -o "$(to_compiler_path "$ELF_DIR/recovery.elf")"
+
 for tool in ls cat echo wc grep; do
   "$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/user/coreutils/src/${tool}.sq")" \
     --target x86_64-none --base "$BASE" \
@@ -227,7 +238,7 @@ FILES_LIST="${OUT_IMG}.files.txt"
 SHA_FILE="${OUT_IMG}.sha256"
 
 echo "[2/3] Packing deterministic FAT32 ESP file image: $OUT_IMG ..."
-python3 - "$OUT_IMG" "$TMP/BOOTX64.EFI" "$ELF_DIR" "$FILES_LIST" "$SHA_FILE" <<'PYEOF'
+python3 - "$OUT_IMG" "$TMP/BOOTX64.EFI" "$TMP/SLOT_A.EFI" "$TMP/BOOTSTATE" "$ELF_DIR" "$FILES_LIST" "$SHA_FILE" <<'PYEOF'
 import hashlib
 import os
 import struct
@@ -235,7 +246,7 @@ import sys
 import uuid
 import zlib
 
-out_path, efi_path, elf_dir, files_list_path, sha_file_path = sys.argv[1:6]
+out_path, efi_path, slot_a_path, bootstate_path, elf_dir, files_list_path, sha_file_path = sys.argv[1:8]
 
 ELF_ORDER = [
     "init.elf",
@@ -257,12 +268,53 @@ ELF_ORDER = [
     "win_client.elf",
     "desktop_srv.elf",
     "desktop_cli.elf",
+    "recovery.elf",
 ]
 
 FORBIDDEN_FLAGS = {"WRITE.OK", "XHCI.ON", "STRICT.ON"}
 
 with open(efi_path, "rb") as f:
     efi_bytes = f.read()
+
+with open(slot_a_path, "rb") as f:
+    slot_a_bytes = f.read()
+slot_b_bytes = slot_a_bytes
+# I3: the recovery image is the kernel image again; the A/B stub starts it with the load option RECOVERY when both slots are bad
+recovery_bytes = slot_a_bytes
+
+# Deterministic 256-byte dual-copy BOOTSTATE matching os/libs/boot_slot/src/lib.sq (v2, 128 bytes/copy)
+def build_default_bootstate() -> bytes:
+    rec = bytearray(128)
+    struct.pack_into(
+        "<QIIQQIIIIIIIIIIQQQ",
+        rec,
+        0,
+        0x545342514F444953,  # RECORD_MAGIC
+        2,                   # FORMAT_VERSION
+        0,                   # flags
+        1,                   # seq
+        1,                   # min_seq
+        0,                   # active_slot = SLOT_A
+        3,                   # slot_a_tries (+03)
+        0,                   # slot_a_failed (-00)
+        0,                   # slot_a_good
+        3,                   # slot_b_tries (+03)
+        0,                   # slot_b_failed (-00)
+        0,                   # slot_b_good
+        2,                   # last_booted = SLOT_NONE
+        0,                   # fallback_count
+        0,                   # reserved0
+        1,                   # slot_a_version
+        1,                   # slot_b_version
+        1,                   # min_version (reserved for future TPM NV counter)
+    )
+    crc = zlib.crc32(rec[:124]) & 0xFFFFFFFF
+    struct.pack_into("<I", rec, 124, crc)
+    return bytes(rec) + bytes(rec)
+
+bootstate_bytes = build_default_bootstate()
+with open(bootstate_path, "wb") as f:
+    f.write(bootstate_bytes)
 
 elf_entries = []
 for fname in ELF_ORDER:
@@ -364,7 +416,7 @@ def dirent(name11: bytes, attr: int, clus: int, size: int) -> bytes:
     return bytes(e)
 
 
-def build_fat32_esp(efi: bytes, elfs) -> bytearray:
+def build_fat32_esp(efi: bytes, slot_a: bytes, slot_b: bytes, bootstate: bytes, recovery: bytes, elfs) -> bytearray:
     img = bytearray(ESP_SECTORS * SECTOR)
     reserved = 32
     num_fats = 2
@@ -424,6 +476,7 @@ def build_fat32_esp(efi: bytes, elfs) -> bytearray:
     set_fat(2, 0x0FFFFFFF)  # /
     set_fat(3, 0x0FFFFFFF)  # /EFI
     set_fat(4, 0x0FFFFFFF)  # /EFI/BOOT
+    set_fat(5, 0x0FFFFFFF)  # /EFI/Siqod
 
     # Pre-compute /SQDIR001 directory entries so we know how many clusters it needs.
     used_shorts = set()
@@ -437,10 +490,10 @@ def build_fat32_esp(efi: bytes, elfs) -> bytearray:
 
     sq_dir_clus_count = max(1, (sq_dir_bytes_len + SECTOR - 1) // SECTOR)
     for i in range(sq_dir_clus_count):
-        c = 5 + i
+        c = 6 + i
         set_fat(c, 0x0FFFFFFF if i + 1 == sq_dir_clus_count else c + 1)
 
-    next_c = 5 + sq_dir_clus_count
+    next_c = 6 + sq_dir_clus_count
 
     def alloc_blob(payload: bytes) -> int:
         nonlocal next_c
@@ -457,16 +510,21 @@ def build_fat32_esp(efi: bytes, elfs) -> bytearray:
         return start
 
     efi_start = alloc_blob(efi)
+    slot_a_start = alloc_blob(slot_a)
+    slot_b_start = alloc_blob(slot_b)
+    bootstate_start = alloc_blob(bootstate)
+    recovery_start = alloc_blob(recovery)
 
     # Cluster 2: Root directory -> EFI, SQDIR001
-    root_dir = dirent(b"EFI        ", 0x10, 3, 0) + dirent(b"SQDIR001   ", 0x10, 5, 0)
+    root_dir = dirent(b"EFI        ", 0x10, 3, 0) + dirent(b"SQDIR001   ", 0x10, 6, 0)
     img[clus_off(2) : clus_off(2) + len(root_dir)] = root_dir
 
-    # Cluster 3: /EFI -> ., .., BOOT
+    # Cluster 3: /EFI -> ., .., BOOT, Siqod
     efi_dir = (
         dirent(b".          ", 0x10, 3, 0)
         + dirent(b"..         ", 0x10, 0, 0)
         + dirent(b"BOOT       ", 0x10, 4, 0)
+        + dirent(b"SIQOD      ", 0x10, 5, 0)
     )
     img[clus_off(3) : clus_off(3) + len(efi_dir)] = efi_dir
 
@@ -478,16 +536,34 @@ def build_fat32_esp(efi: bytes, elfs) -> bytearray:
     )
     img[clus_off(4) : clus_off(4) + len(boot_dir)] = boot_dir
 
-    # Clusters 5..(5+sq_dir_clus_count-1): /SQDIR001
-    sq_dir = bytearray(
+    # Cluster 5: /EFI/Siqod -> ., .., SLOT_A.EFI, SLOT_B.EFI, BOOTSTATE, RECOVERY.EFI
+    siqod_used = set()
+    siqod_dir = bytearray(
         dirent(b".          ", 0x10, 5, 0)
+        + dirent(b"..         ", 0x10, 3, 0)
+    )
+    for sname, sstart, sbytes in [
+        ("SLOT_A.EFI", slot_a_start, slot_a),
+        ("SLOT_B.EFI", slot_b_start, slot_b),
+        ("BOOTSTATE", bootstate_start, bootstate),
+        ("RECOVERY.EFI", recovery_start, recovery),
+    ]:
+        short11 = make_short_name(sname, siqod_used)
+        if not is_83_name(sname):
+            siqod_dir += make_lfn_entries(sname, short11)
+        siqod_dir += dirent(short11, 0x20, sstart, len(sbytes))
+    img[clus_off(5) : clus_off(5) + len(siqod_dir)] = siqod_dir
+
+    # Clusters 6..(6+sq_dir_clus_count-1): /SQDIR001
+    sq_dir = bytearray(
+        dirent(b".          ", 0x10, 6, 0)
         + dirent(b"..         ", 0x10, 0, 0)
     )
     for fname, payload, short11, lfn in sq_plan:
         st = alloc_blob(payload)
         sq_dir += lfn
         sq_dir += dirent(short11, 0x20, st, len(payload))
-    img[clus_off(5) : clus_off(5) + len(sq_dir)] = sq_dir
+    img[clus_off(6) : clus_off(6) + len(sq_dir)] = sq_dir
 
     for fi in range(num_fats):
         off = (reserved + fi * fat_sz) * SECTOR
@@ -551,7 +627,7 @@ mbr[446 + 4] = 0xEE
 struct.pack_into("<II", mbr, 446 + 8, 1, TOTAL_SECTORS - 1)
 mbr[510:512] = b"\x55\xAA"
 
-esp_img = build_fat32_esp(efi_bytes, elf_entries)
+esp_img = build_fat32_esp(efi_bytes, slot_a_bytes, slot_b_bytes, bootstate_bytes, recovery_bytes, elf_entries)
 
 with open(out_path, "wb") as f:
     f.truncate(TOTAL_SECTORS * SECTOR)
@@ -585,7 +661,13 @@ manifest_lines = [
     f"# Safety: READ-ONLY default (PartitionGate; no XHCI.ON, no STRICT.ON, no legacy WRITE.OK)",
     f"# Columns: <sha256>  <bytes>  <esp_path>",
 ]
-all_items = [("\\EFI\\BOOT\\BOOTX64.EFI", efi_bytes)] + [
+all_items = [
+    ("\\EFI\\BOOT\\BOOTX64.EFI", efi_bytes),
+    ("\\EFI\\Siqod\\SLOT_A.EFI", slot_a_bytes),
+    ("\\EFI\\Siqod\\SLOT_B.EFI", slot_b_bytes),
+    ("\\EFI\\Siqod\\BOOTSTATE", bootstate_bytes),
+    ("\\EFI\\Siqod\\RECOVERY.EFI", recovery_bytes),
+] + [
     (f"\\SQDIR001\\{fname}", data) for fname, data in elf_entries
 ]
 for esp_rel, data in all_items:
@@ -608,12 +690,17 @@ PYEOF
 if [ -n "$STAGE_DIR" ]; then
   echo ""
   echo "[3/3] Staging plain ESP file tree to: $STAGE_DIR ..."
-  mkdir -p "$STAGE_DIR/EFI/BOOT" "$STAGE_DIR/SQDIR001"
+  mkdir -p "$STAGE_DIR/EFI/BOOT" "$STAGE_DIR/EFI/Siqod" "$STAGE_DIR/SQDIR001"
   cp "$TMP/BOOTX64.EFI" "$STAGE_DIR/EFI/BOOT/BOOTX64.EFI"
+  cp "$TMP/SLOT_A.EFI" "$STAGE_DIR/EFI/Siqod/SLOT_A.EFI"
+  cp "$TMP/SLOT_A.EFI" "$STAGE_DIR/EFI/Siqod/SLOT_B.EFI"
+  cp "$TMP/BOOTSTATE" "$STAGE_DIR/EFI/Siqod/BOOTSTATE"
+  cp "$TMP/SLOT_A.EFI" "$STAGE_DIR/EFI/Siqod/RECOVERY.EFI"
   cp "$ELF_DIR/"*.elf "$STAGE_DIR/SQDIR001/"
   echo "Staged files ready for manual copy to a FAT32-formatted USB drive:"
   echo "  $STAGE_DIR/EFI/BOOT/BOOTX64.EFI"
-  echo "  $STAGE_DIR/SQDIR001/*.elf (19 files; no XHCI.ON / STRICT.ON / legacy WRITE.OK)"
+  echo "  $STAGE_DIR/EFI/Siqod/{SLOT_A.EFI,SLOT_B.EFI,BOOTSTATE,RECOVERY.EFI}"
+  echo "  $STAGE_DIR/SQDIR001/*.elf (20 files; no XHCI.ON / STRICT.ON / legacy WRITE.OK)"
 else
   echo ""
   echo "[3/3] Done. To also export a plain folder for USB file-copy, re-run with --stage-dir <dir>."

@@ -55,6 +55,7 @@ use pkg.crash_live
 use pkg.panic_hook
 use klog.persist
 use pkg.recovery_live
+use pkg.slot_live
 use hw_model.pic_apic
 use hw_model.dev_policy
 use hw_model.hda
@@ -1569,6 +1570,13 @@ if cspace_mint_slot(gs,child_pid,cspace.KIND_AUDIO,0,3|drv)==0{
 cspace_clear_pid(gs,child_pid)
 return false
 }
+// R67 I1: the shell holds KIND_BOOT (READ|WRITE) WITHOUT derive so it can confirm boot good on SHELL_READY
+if cspace_has_derivable(gs,parent_pid,cspace.KIND_BOOT,3){
+if cspace_mint_slot(gs,child_pid,cspace.KIND_BOOT,0,3)==0{
+cspace_clear_pid(gs,child_pid)
+return false
+}
+}
 let inq_pa=gs.offset(GS_INPUT_Q_PA).read_volatile()
 let k_ep:U64=if inq_pa!=0{Ptr.from_addr(inq_pa).offset(ui_live.INQ_AGENT_KILL_EPOCH).read_volatile()}else{1}
 agent_live.register_pid(gs.offset(GS_AGENT_PA).read_volatile(),child_pid,k_ep,1000,1000,2)
@@ -2364,6 +2372,12 @@ let kern_cr3_r=gs.offset(GS_KERN_CR3).read_volatile()
 x86.write_cr3(kern_cr3_r)
 let rc=recovery_live.dispatch_doorbell(op,ipc_pa,vblk_bar0,vblk_dma,has_rec_w)
 x86.write_cr3(cur_cr3)
+h.offset(1).write_volatile(rc)
+return write_len
+}
+// R67 step 5 (I1): A/B boot slot confirmation and status
+if op==77 or op==78{
+let rc=slot_live.dispatch_doorbell(op,gs,ipc_pa,gs.offset(GS_KERN_CR3).read_volatile(),cur_cr3)
 h.offset(1).write_volatile(rc)
 return write_len
 }
@@ -3562,6 +3576,8 @@ let hda_dma_low=match uefi.allocate_pages_below(0xFFFFFFFF,hda_live.HDA_DMA_PAGE
 ok(p)=>p
 err(_)=>0
 }
+// R67 I1: Read active A/B boot slot handoff variable before ExitBootServices
+let slot_handoff=slot_live.read_boot_active()
 // R35-a1: Preload `\SQDIR001\<name>.elf` from ESP before ExitBootServices (enables boot without virtio-blk!)
 crash_live.esp_bootlog_stage(mut esp_bl,0,"UEFI_MEM_RESERVE")
 let esp_tbl=preload_esp_elfs()
@@ -3902,6 +3918,7 @@ proc_cs_tbl.offset(cz).write(0)
 cz+=1
 }
 gs_block.offset(GS_CSPACE_TBL).write(proc_cs_tbl.addr())
+slot_live.init_gs(gs_block,slot_handoff)
 // T8: Dedicated 64-page per-owner DMA arena pool (256 KiB, disjoint from kernel VirtIO DMA)
 let dma_pool_base=buddy.alloc(mut pm,6).unwrap()
 gs_block.offset(GS_DMA_POOL_CUR).write(dma_pool_base)
@@ -4026,6 +4043,10 @@ let _=cspace_mint_slot(gs_block,6,cspace.KIND_AGENT_ACT,cspace.OBJ_ANY,2|16)
 // R65: root power capability (reboot / ACPI S5), derivable only to the shell, which gets it without derive
 if cspace_mint_slot(gs_block,6,cspace.KIND_POWER,0,2|16)==0{
 com1_println("POWER_CAP_MINT_FAILED")
+}
+// R67 I1: root boot-slot capability (confirm good / status), derivable only to shell without derive
+if cspace_mint_slot(gs_block,6,cspace.KIND_BOOT,0,3|16)==0{
+com1_println("BOOT_CAP_MINT_FAILED")
 }
 agent_live.register_pid(agent_pa,6,1,1000,1000,2)
 if drv_hw_ok{

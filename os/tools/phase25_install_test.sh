@@ -103,6 +103,11 @@ KERNEL_EFI="$IMG_TMP/BOOTX64.EFI"
 "$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/kernel")" \
   --target uefi-x86_64 \
   -o "$(to_compiler_path "$KERNEL_EFI")" >/dev/null || { echo "FAIL: kernel build" >&2; exit 12; }
+# I1: the A/B launcher stub; scenario S1 installs the A/B layout with it (the other scenarios keep the single image layout)
+STUB_EFI="$IMG_TMP/STUB.EFI"
+"$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/boot_stub")" \
+  --target uefi-x86_64 \
+  -o "$(to_compiler_path "$STUB_EFI")" >/dev/null || { echo "FAIL: boot stub build" >&2; exit 12; }
 
 BASE=0x8000400000
 "$SIQ_BIN" build "$(to_compiler_path "$REPO_ROOT/os/user/init_sup")" \
@@ -635,12 +640,14 @@ if run_installer install "$E512_W" --yes --confirm-id wrong-id --allow-empty-dis
   exit 21
 fi
 [ "$(sha256sum "$E512" | awk '{print $1}')" = "$E512_BEFORE" ] || { echo "FAIL: S1 modified bytes on wrong confirm-id" >&2; exit 21; }
-OUT_E512="$(run_installer install "$E512_W" --yes --confirm-id "$ID_E512" --allow-empty-disk --kernel "$K_W" --elf-dir "$ELFS_W" 2>&1)" || {
+STUB_W="$(to_compiler_path "$STUB_EFI")"
+OUT_E512="$(run_installer install "$E512_W" --yes --confirm-id "$ID_E512" --allow-empty-disk --kernel "$K_W" --stub "$STUB_W" --elf-dir "$ELFS_W" 2>&1)" || {
   echo "FAIL: S1 install failed" >&2; printf '%s\n' "$OUT_E512" >&2; exit 21
 }
 printf '%s\n' "$OUT_E512" | grep -Fq "INSTALL_OK" || { echo "FAIL: S1 missing INSTALL_OK" >&2; exit 21; }
-run_installer verify "$E512_W" >/dev/null || { echo "FAIL: S1 verify failed" >&2; exit 21; }
-echo "  [PASS] S1 empty 512B disk installed & verified"
+VOUT_E512="$(run_installer verify "$E512_W" 2>&1)" || { echo "FAIL: S1 verify failed" >&2; exit 21; }
+printf '%s\n' "$VOUT_E512" | grep -Fq "ab_layout" || { echo "FAIL: S1 verify did not report the A/B layout" >&2; exit 21; }
+echo "  [PASS] S1 empty 512B disk installed with the A/B layout (stub, slots, BOOTSTATE) & verified"
 
 # S2: Windows-like disk
 WIN="$IMG_TMP/win_like.img"

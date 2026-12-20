@@ -1,7 +1,8 @@
 // Non-destructive SiqodOS installer (host tool, R67 step 7).
 //
 //   siq run os/tools/install.sq -- plan <IMAGE> [options]
-//   siq run os/tools/install.sq -- install <IMAGE> --yes --confirm-id <DISK_ID> --kernel <BOOTX64.EFI> [options]
+//   siq run os/tools/install.sq -- install <IMAGE> --yes --confirm-id <DISK_ID> --kernel <KERNEL.EFI> [--stub <STUB.EFI>] [options]
+//   (with `--stub` the A/B layout of I1: the stub is BOOTX64.EFI, the kernel is SLOT_A, SLOT_B and RECOVERY.EFI, plus BOOTSTATE)
 //   siq run os/tools/install.sq -- verify <IMAGE> [options]
 //
 // Default command when no subcommand is given: `plan` (strictly read-only; writes nothing).
@@ -1471,6 +1472,36 @@ struct PayloadFile{
 name:Str
 data:Bytes
 }
+/// The 256 bytes of a fresh `\EFI\Siqod\BOOTSTATE` (two copies of the 128 byte record of `os/libs/boot_slot`, format 2): slot A active with
+/// three tries, nothing confirmed good yet, version 1 everywhere, CRC-32 over the first 124 bytes. `make_esp_image.sh` writes the same bytes.
+fn default_bootstate_bytes()->Bytes{
+var rec:Buf[U8]=Buf.new(128)
+put_u64(mut rec,0,0x545342514F444953)
+put_u32(mut rec,8,2)
+put_u32(mut rec,12,0)
+put_u64(mut rec,16,1)
+put_u64(mut rec,24,1)
+put_u32(mut rec,32,0)
+put_u32(mut rec,36,3)
+put_u32(mut rec,40,0)
+put_u32(mut rec,44,0)
+put_u32(mut rec,48,3)
+put_u32(mut rec,52,0)
+put_u32(mut rec,56,0)
+put_u32(mut rec,60,2)
+put_u32(mut rec,64,0)
+put_u32(mut rec,68,0)
+put_u64(mut rec,72,1)
+put_u64(mut rec,80,1)
+put_u64(mut rec,88,1)
+let crc=hash.crc32_bytes(rec.slice(0,124).to_bytes())
+put_u32(mut rec,124,crc)
+Bytes.join_all([rec.to_bytes(),rec.to_bytes()])
+}
+/// The files of the A/B layout next to the launcher stub `BOOTX64.EFI`: both slots and the recovery image are the one kernel image, plus BOOTSTATE.
+fn ab_payloads(kernel_bytes:Bytes)->List[PayloadFile]{
+[PayloadFile{name:"SLOT_A.EFI",data:kernel_bytes},PayloadFile{name:"SLOT_B.EFI",data:kernel_bytes},PayloadFile{name:"RECOVERY.EFI",data:kernel_bytes},PayloadFile{name:"BOOTSTATE",data:default_bootstate_bytes()}]
+}
 fn clusters_needed_for(f:Fat32,siqod_files:List[PayloadFile],elf_files:List[PayloadFile])->Int{
 // Reserve clusters for: EFI dir (if needed, 1) + Siqod dir (2) + SQDIR001 dir (2) + extension margin (2) + all payloads
 var total=7
@@ -1568,11 +1599,11 @@ fat_append_dirent(mut d,mut fat,f,sq0,entry,mut hint)?
 fat_sync_tables(mut d,f,fat.to_bytes())
 }
 /// Formats a brand-new FAT32 ESP on an empty disk (or newly allocated ESP gap) and populates:
-///   \EFI\BOOT\BOOTX64.EFI  (default UEFI fallback path)
+///   \EFI\BOOT\BOOTX64.EFI  (default UEFI fallback path; with `--stub` the A/B launcher, else the kernel image)
 ///   \EFI\Siqod\BOOTX64.EFI (SiqodOS primary path)
 ///   \EFI\Siqod\MANIFEST.TXT
 ///   \SQDIR001\<name>.elf   (for direct kernel preload on fresh disk)
-fn fat_create_fresh_esp(mut d:Disk,part_lba:Int,part_sectors:Int,ss:Int,kernel_bytes:Bytes,manifest_bytes:Bytes,elf_files:List[PayloadFile])->Res[(),Str]!fs{
+fn fat_create_fresh_esp(mut d:Disk,part_lba:Int,part_sectors:Int,ss:Int,kernel_bytes:Bytes,manifest_bytes:Bytes,elf_files:List[PayloadFile],ab_files:List[PayloadFile])->Res[(),Str]!fs{
 let part_off=part_lba*ss
 let reserved=32
 let num_fats=2
@@ -1687,6 +1718,18 @@ fat_append_dirent(mut d,mut fat,f,boot_c,make_dirent_bytes(make_short11("BOOTX64
 let ks_cl=fat_alloc_clusters(mut fat,f,k_clus,mut hint)?
 fat_write_chain(mut d,f,ks_cl,kernel_bytes)?
 fat_append_dirent(mut d,mut fat,f,siq_c,make_dirent_bytes(make_short11("BOOTX64.EFI",1),0x20,ks_cl[0],kernel_bytes.len()),mut hint)?
+// A/B layout (I1): the slots, the recovery image and BOOTSTATE next to the launcher
+var abseq=2
+for af in ab_files{
+let ac=if af.data.len()==0{1}else{(af.data.len()+ss-1)/ss}
+let acl=fat_alloc_clusters(mut fat,f,ac,mut hint)?
+fat_write_chain(mut d,f,acl,af.data)?
+let a11=make_short11(af.name,abseq)
+abseq+=1
+let ade=make_dirent_bytes(a11,0x20,acl[0],af.data.len())
+let aentry=if is_83_name(af.name){ade}else{Bytes.join_all([make_lfn_bytes(af.name,a11),ade])}
+fat_append_dirent(mut d,mut fat,f,siq_c,aentry,mut hint)?
+}
 // Write \EFI\Siqod\MANIFEST.TXT
 let m_clus=if manifest_bytes.len()==0{1}else{(manifest_bytes.len()+ss-1)/ss}
 let ms_cl=fat_alloc_clusters(mut fat,f,m_clus,mut hint)?
@@ -2170,13 +2213,25 @@ text=text+"elf={ef.name} bytes={ef.data.len()} sha256={esha}\n"
 }
 text.to_bytes()
 }
+/// The installer of the single image layout (`BOOTX64.EFI` is the kernel): `execute_install_ab` without a launcher stub.
 fn execute_install(mut d:Disk,opts:PlanOptions,yes:Bool,confirm_id:Str,kernel_bytes:Bytes,elf_files:List[PayloadFile])->Res[InstallResult,Str]!fs{
+execute_install_ab(mut d,opts,yes,confirm_id,kernel_bytes,elf_files,Bytes.of([]))
+}
+/// With a non-empty `stub_bytes` the A/B layout of I1: `BOOTX64.EFI` is the launcher stub, the kernel image is `SLOT_A.EFI`, `SLOT_B.EFI` and
+/// `RECOVERY.EFI` under `\EFI\Siqod\`, and a fresh `BOOTSTATE` is written; without one the layout is the single image of before.
+fn execute_install_ab(mut d:Disk,opts:PlanOptions,yes:Bool,confirm_id:Str,kernel_bytes:Bytes,elf_files:List[PayloadFile],stub_bytes:Bytes)->Res[InstallResult,Str]!fs{
 if not yes{
 return err("install refused: --yes flag is required")
 }
 if kernel_bytes.len()<64 or kernel_bytes[0]!=77 or kernel_bytes[1]!=90{
 return err("install refused: kernel image is missing or does not have MZ header")
 }
+if stub_bytes.len()>0 and(stub_bytes.len()<64 or stub_bytes[0]!=77 or stub_bytes[1]!=90){
+return err("install refused: the launcher stub does not have an MZ header")
+}
+let ab=stub_bytes.len()>0
+let boot_bytes=if ab{stub_bytes}else{kernel_bytes}
+let ab_files=if ab{ab_payloads(kernel_bytes)}else{[]}
 let plan=build_plan(d,opts)?
 if not plan.ready{
 return err("install refused by planner: {plan.refuse_reason}")
@@ -2186,7 +2241,8 @@ return err("install refused: --confirm-id '{confirm_id}' does not match disk_id 
 }
 let ss=plan.sector_size
 let kernel_sha=hash.sha256_bytes(kernel_bytes).hex()
-let manifest_bytes=build_manifest_bytes(plan.disk_id,kernel_sha,elf_files)
+let manifest_base=build_manifest_bytes(plan.disk_id,kernel_sha,elf_files)
+let manifest_bytes=if ab{Bytes.join_all([manifest_base,"layout=ab\nstub_sha256={hash.sha256_bytes(stub_bytes).hex()}\n".to_bytes()])}else{manifest_base}
 // 1. Compute BEFORE SHA-256 of every foreign partition
 var part_before:List[(GptPart,Str)]=[]
 for fp in plan.foreign_parts{
@@ -2232,7 +2288,7 @@ disk_write(mut d,2*ss,entries_bytes)?
 disk_write(mut d,bentries_lba*ss,entries_bytes)?
 disk_write(mut d,(plan.total_sectors-1)*ss,bhdr)?
 // Format fresh ESP
-fat_create_fresh_esp(mut d,plan.esp_first_lba,plan.esp_last_lba-plan.esp_first_lba+1,ss,kernel_bytes,manifest_bytes,elf_files)?
+fat_create_fresh_esp(mut d,plan.esp_first_lba,plan.esp_last_lba-plan.esp_first_lba+1,ss,boot_bytes,manifest_bytes,elf_files,ab_files)?
 // Zero first 64 sectors of new CASFS partition (clean blank state for PartitionGate + fs_open_disk)
 let zsec=if plan.casfs_last_lba-plan.casfs_first_lba+1<64{plan.casfs_last_lba-plan.casfs_first_lba+1}else{64}
 disk_zero_range(mut d,plan.casfs_first_lba*ss,zsec*ss)?
@@ -2246,13 +2302,14 @@ if plan.esp_action=="use-existing"{
 let esp_off=plan.esp_first_lba*ss
 let esp_len=(plan.esp_last_lba-plan.esp_first_lba+1)*ss
 let f=parse_fat32(d,esp_off,esp_len)?
-let siqod_files=[
-PayloadFile{name:"BOOTX64.EFI",data:kernel_bytes},
-PayloadFile{name:"MANIFEST.TXT",data:manifest_bytes}
-]
+var siqod_files=[PayloadFile{name:"BOOTX64.EFI",data:boot_bytes}]
+for af in ab_files{
+siqod_files.push(af)
+}
+siqod_files.push(PayloadFile{name:"MANIFEST.TXT",data:manifest_bytes})
 fat_install_into_existing_esp(mut d,f,siqod_files,elf_files)?
 }else{
-fat_create_fresh_esp(mut d,plan.esp_first_lba,plan.esp_last_lba-plan.esp_first_lba+1,ss,kernel_bytes,manifest_bytes,elf_files)?
+fat_create_fresh_esp(mut d,plan.esp_first_lba,plan.esp_last_lba-plan.esp_first_lba+1,ss,boot_bytes,manifest_bytes,elf_files,ab_files)?
 }
 // 3b. Update GPT entries ONLY if adding new ESP or new CASFS (copying all existing entries bit-for-bit!)
 if plan.esp_action=="create-new"or plan.casfs_action=="create-new"{
@@ -2417,6 +2474,45 @@ if not found_kernel{
 lines.push("VERIFY_FAIL: \\EFI\\Siqod\\BOOTX64.EFI not found or invalid PE on ESP")
 return ok(VerifyReport{ok_verify:false,lines:lines})
 }
+// A/B layout (I1): when SLOT_A.EFI is there, the whole layout must be
+for ep in esps{
+if req_esp_part>0 and ep.slot+1!=req_esp_part{
+continue
+}
+match parse_fat32(d,ep.first_lba*ss,(ep.last_lba-ep.first_lba+1)*ss){
+ok(f)=>{
+let fat=fat_read_table(d,f)?
+match fat_find_entry_in_dir(d,fat,f,f.root_clus,"EFI")?{
+some(efi_e)=>match fat_find_entry_in_dir(d,fat,f,efi_e.0,"SIQOD")?{
+some(siq_e)=>match fat_find_entry_in_dir(d,fat,f,siq_e.0,"SLOT_A.EFI")?{
+some(sa)=>{
+var missing=""
+for nm in["SLOT_B.EFI","RECOVERY.EFI","BOOTSTATE"]{
+match fat_find_entry_in_dir(d,fat,f,siq_e.0,nm)?{
+some(e)=>{
+if nm=="BOOTSTATE" and e.2!=256{
+missing=missing+" BOOTSTATE(size {e.2}, expected 256)"
+}
+}
+none=>missing=missing+" {nm}"
+}
+}
+if missing!=""{
+lines.push("VERIFY_FAIL: A/B layout incomplete, bad or missing under \\EFI\\Siqod:{missing}")
+return ok(VerifyReport{ok_verify:false,lines:lines})
+}
+lines.push("ab_layout     : OK (SLOT_A.EFI {sa.2} bytes, SLOT_B.EFI, RECOVERY.EFI, BOOTSTATE 256 bytes)")
+}
+none=>{}
+}
+none=>{}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+}
 lines.push("VERIFY_OK")
 ok(VerifyReport{ok_verify:true,lines:lines})
 }
@@ -2474,7 +2570,7 @@ some(v)
 fn print_usage()!stdio{
 print("Usage:")
 print("  install.sq [plan] <IMAGE> [--sector-size 512|4096] [--esp-part N] [--casfs-mib N] [--allow-empty-disk]")
-print("  install.sq install <IMAGE> --yes --confirm-id <ID> --kernel <BOOTX64.EFI> [--elf-dir <DIR>] [--sector-size 512|4096] [--esp-part N] [--casfs-mib N] [--allow-empty-disk]")
+print("  install.sq install <IMAGE> --yes --confirm-id <ID> --kernel <BOOTX64.EFI> [--stub <STUB.EFI>] [--elf-dir <DIR>] [--sector-size 512|4096] [--esp-part N] [--casfs-mib N] [--allow-empty-disk]")
 print("  install.sq verify <IMAGE> [--sector-size 512|4096] [--esp-part N]")
 print("Note: Only image files are supported in this version; raw device paths are refused.")
 }
@@ -2497,6 +2593,7 @@ var target=""
 var yes=false
 var confirm_id=""
 var kernel_path=""
+var stub_path=""
 var elf_dir=""
 var allow_empty=false
 var sector_size=0
@@ -2515,6 +2612,9 @@ confirm_id=argv[idx+1]
 idx+=2
 }else if a=="--kernel"and idx+1<argv.len(){
 kernel_path=argv[idx+1]
+idx+=2
+}else if a=="--stub"and idx+1<argv.len(){
+stub_path=argv[idx+1]
 idx+=2
 }else if a=="--elf-dir"and idx+1<argv.len(){
 elf_dir=argv[idx+1]
@@ -2635,6 +2735,16 @@ print("ERR: cannot read kernel {kernel_path}: {e.text()}")
 return 1
 }
 }
+var stub_bytes=Bytes.of([])
+if not stub_path.is_empty(){
+stub_bytes=match fs.read_bytes(stub_path){
+ok(b)=>b
+err(e)=>{
+print("ERR: cannot read launcher stub {stub_path}: {e.text()}")
+return 1
+}
+}
+}
 let elf_files=match load_elf_dir(elf_dir){
 ok(es)=>es
 err(e)=>{
@@ -2651,7 +2761,7 @@ allow_empty_disk:allow_empty,
 sector_size:sector_size,
 esp_part:esp_part,
 casfs_mib:casfs_mib,
-kernel_size:kernel_bytes.len(),
+kernel_size:if stub_bytes.len()>0{kernel_bytes.len()*3+stub_bytes.len()}else{kernel_bytes.len()},
 elfs_total_size:elfs_total,
 elf_count:elf_files.len()
 }
@@ -2662,7 +2772,7 @@ print("ERR: {e}")
 return 1
 }
 }
-let res=execute_install(mut d,opts,yes,confirm_id,kernel_bytes,elf_files)
+let res=execute_install_ab(mut d,opts,yes,confirm_id,kernel_bytes,elf_files,stub_bytes)
 let vres=verify_disk(d,sector_size,esp_part)
 disk_close(d)
 match res{
@@ -2896,6 +3006,30 @@ let ir=execute_install(mut d,default_opts(true),true,p_ok.disk_id,make_fake_kern
 assert ir.ok_install
 let vr=verify_disk(d,0,0).unwrap()
 assert vr.ok_verify
+}
+test"I1: the A/B layout (stub, slots, recovery image, BOOTSTATE) is installed on an empty disk and on a shared ESP, and verify checks it"{
+// the 256 bytes of a fresh BOOTSTATE are the ones `make_esp_image.sh` writes (the hash was made by the other implementation)
+let bs=default_bootstate_bytes()
+assert bs.len()==256
+assert hash.sha256_bytes(bs).hex()=="57f91f5c53c56dcbfcd3a0e8a58ae0414faf0d9063ca634027c581a4cd0c8d92"
+// empty disk
+var d=disk_from_buf(Buf.new(42*ONE_MIB),true)
+let p_ok=build_plan(d,default_opts(true)).unwrap()
+let ir=execute_install_ab(mut d,default_opts(true),true,p_ok.disk_id,make_fake_kernel(),[],make_fake_kernel()).unwrap()
+assert ir.ok_install
+let vr=verify_disk(d,0,0).unwrap()
+assert vr.ok_verify
+var seen_ab=false
+for l in vr.lines{
+if l.starts_with("ab_layout"){
+seen_ab=true
+}
+}
+assert seen_ab
+// a launcher without an MZ header is refused before any byte is written
+var d2=disk_from_buf(Buf.new(42*ONE_MIB),true)
+let p2=build_plan(d2,default_opts(true)).unwrap()
+assert execute_install_ab(mut d2,default_opts(true),true,p2.disk_id,make_fake_kernel(),[],"not a pe image, but long enough to pass the size check xxxxxxxxxxxxxxxxxxxxxxxx".to_bytes()).is_err()
 }
 test"empty disk check: non-zero after 1 MiB is refused even with --allow-empty-disk"{
 var d=disk_from_buf(Buf.new(42*ONE_MIB),true)

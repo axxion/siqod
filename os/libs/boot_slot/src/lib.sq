@@ -1,0 +1,756 @@
+// Pure, host-testable A/B boot slot state machine and power-cut-safe dual-copy record codec.
+//
+// Format of `\EFI\Siqod\BOOTSTATE` (256 bytes = two 128-byte copies, little-endian):
+//   Copy 0: bytes 0..128
+//   Copy 1: bytes 128..256
+//
+// Each 128-byte record:
+//   0..8    : magic (0x545342514F444953)
+//   8..12   : format_version (2)
+//   12..16  : flags (reserved, 0)
+//   16..24  : seq (strictly monotonic record version counter, >= 1)
+//   24..32  : min_seq (monotonic state anti-rollback floor, <= seq)
+//   32..36  : active_slot (0 = A, 1 = B)
+//   36..40  : slot_a_tries (remaining attempts, 0..MAX_TRIES; BLS +N)
+//   40..44  : slot_a_failed (failed attempts made, 0..99; BLS -M)
+//   44..48  : slot_a_good (0 or 1)
+//   48..52  : slot_b_tries (remaining attempts, 0..MAX_TRIES; BLS +N)
+//   52..56  : slot_b_failed (failed attempts made, 0..99; BLS -M)
+//   56..60  : slot_b_good (0 or 1)
+//   60..64  : last_booted (0 = A, 1 = B, 2 = None)
+//   64..68  : fallback_count (monotonic count of automatic fallbacks)
+//   68..72  : reserved0 (0)
+//   72..80  : slot_a_version (OS/kernel generation installed in Slot A)
+//   80..88  : slot_b_version (OS/kernel generation installed in Slot B)
+//   88..96  : min_version (anti-rollback version floor; reserved for future TPM NV counter)
+//   96..124 : reserved (zero-filled)
+//   124..128: crc32 (IEEE 802.3 CRC-32 over bytes 0..124)
+//
+// Durability invariant: every update writes ONLY to the older/invalid 128-byte copy with seq + 1,
+// leaving the previously committed copy untouched on disk until flush completes. A power cut at
+// any byte boundary leaves at least one valid copy whose seq never regresses.
+pub const RECORD_SIZE:Int=128
+pub const DUAL_SIZE:Int=256
+pub const RECORD_MAGIC:U64=0x545342514F444953
+pub const FORMAT_VERSION:U32=2
+pub const SLOT_A:U32=0
+pub const SLOT_B:U32=1
+pub const SLOT_NONE:U32=2
+pub const DEFAULT_TRIES:U32=3
+pub const MAX_TRIES:U32=16
+pub const MAX_FAILED:U32=99
+// Confirmation / handoff UEFI variable payload (28 bytes):
+//   0..8   : magic (0x4D524643544F4C53 = "SLOTCFRM")
+//   8..12  : slot (0 = A, 1 = B)
+//   12..20 : seq (U64)
+//   20..24 : already_good (0 or 1; avoids NVRAM writes on already-confirmed boots)
+//   24..28 : crc32 (IEEE CRC-32 over bytes 0..24)
+pub const CONFIRM_SIZE:Int=28
+pub const CONFIRM_MAGIC:U64=0x4D524643544F4C53
+pub const VAR_GUID_STR:Str="510d0567-0001-4000-8000-000000000001"
+pub const VAR_CONFIRM_NAME:Str="SiqodBootConfirm"
+pub const VAR_ACTIVE_NAME:Str="SiqodBootActive"
+pub const BOOTSTATE_PATH:Str="\\EFI\\Siqod\\BOOTSTATE"
+@derive(Eq,Show)
+pub struct BootState{
+pub seq:U64
+pub min_seq:U64
+pub active_slot:U32
+pub slot_a_tries:U32
+pub slot_a_failed:U32
+pub slot_a_good:U32
+pub slot_b_tries:U32
+pub slot_b_failed:U32
+pub slot_b_good:U32
+pub last_booted:U32
+pub fallback_count:U32
+pub slot_a_version:U64
+pub slot_b_version:U64
+pub min_version:U64
+}
+@derive(Eq,Show)
+pub struct DualDecode{
+pub state:BootState
+/// Copy index (0 or 1) that holds the currently active record (-1 if neither was valid).
+pub active_copy:Int
+/// Copy index (0 or 1) that MUST be overwritten on the next state update (ping-pong target).
+pub next_write_copy:Int
+/// True if both copies were missing/corrupted and safe default was synthesized.
+pub fell_back_to_default:Bool
+/// Number of valid copies found (0, 1, or 2).
+pub valid_copies:Int
+}
+@derive(Eq,Show)
+pub enum BootAction{
+Boot(U32)
+Fallback(U32,U32)
+NoBootableSlot
+}
+@derive(Eq,Show)
+pub struct SelectOutcome{
+pub action:BootAction
+pub next_state:BootState
+pub dirty:Bool
+}
+@derive(Eq,Show)
+pub struct ConfirmRecord{
+pub slot:U32
+pub seq:U64
+pub already_good:U32
+}
+pub fn other_slot(slot:U32)->U32{
+if slot==SLOT_A{
+SLOT_B
+}else{
+SLOT_A
+}
+}
+pub fn slot_name(slot:U32)->Str{
+if slot==SLOT_A{
+"a"
+}else if slot==SLOT_B{
+"b"
+}else{
+"none"
+}
+}
+pub fn slot_efi_path(slot:U32)->Str{
+if slot==SLOT_B{
+"\\EFI\\Siqod\\SLOT_B.EFI"
+}else{
+"\\EFI\\Siqod\\SLOT_A.EFI"
+}
+}
+/// Fixed-width BLS-style counter suffix (`+NN-MM`, e.g. `+02-01`) for diagnostics.
+pub fn format_bls_counter(tries:U32,failed:U32)->Str{
+let t=if tries>99{99}else{tries}
+let f=if failed>99{99}else{failed}
+let ts=if t<10{"0{t}"}else{"{t}"}
+let fs=if f<10{"0{f}"}else{"{f}"}
+"+{ts}-{fs}"
+}
+/// Safe default boot state used when BOOTSTATE is absent or both copies are corrupted:
+/// Slot A active, both slots armed with DEFAULT_TRIES (3), failed=0, version=1, min_version=1.
+pub fn default_state()->BootState{
+BootState{seq:1,min_seq:1,active_slot:SLOT_A,slot_a_tries:DEFAULT_TRIES,slot_a_failed:0,slot_a_good:0,slot_b_tries:DEFAULT_TRIES,slot_b_failed:0,slot_b_good:0,last_booted:SLOT_NONE,fallback_count:0,slot_a_version:1,slot_b_version:1,min_version:1}
+}
+/// Standard IEEE 802.3 CRC-32 (reflected polynomial 0xEDB88320).
+pub fn crc32_range(buf:List[U8],start:Int,len:Int)->U32{
+var crc:U32=0xFFFFFFFF
+var i=0
+while i<len{
+let b=buf[start+i].to[U32]()
+crc=crc^b
+var bit=0
+while bit<8{
+if(crc&1)!=0{
+crc=(crc>>1)^0xEDB88320
+}else{
+crc=crc>>1
+}
+bit+=1
+}
+i+=1
+}
+crc^0xFFFFFFFF
+}
+fn put_u32_le(mut out:List[U8],v:U32){
+out.push((v&0xFF).to[U8]())
+out.push(((v>>8)&0xFF).to[U8]())
+out.push(((v>>16)&0xFF).to[U8]())
+out.push(((v>>24)&0xFF).to[U8]())
+}
+fn put_u64_le(mut out:List[U8],v:U64){
+put_u32_le(mut out,(v&0xFFFFFFFF).to[U32]())
+put_u32_le(mut out,((v>>32)&0xFFFFFFFF).to[U32]())
+}
+fn get_u32_le(buf:List[U8],off:Int)->U32{
+let b0=buf[off].to[U32]()
+let b1=buf[off+1].to[U32]()
+let b2=buf[off+2].to[U32]()
+let b3=buf[off+3].to[U32]()
+b0|(b1<<8)|(b2<<16)|(b3<<24)
+}
+fn get_u64_le(buf:List[U8],off:Int)->U64{
+let lo=get_u32_le(buf,off).to[U64]()
+let hi=get_u32_le(buf,off+4).to[U64]()
+lo|(hi<<32)
+}
+/// Encode a single 128-byte record with IEEE CRC-32.
+pub fn encode_record(s:BootState)->List[U8]{
+var out:List[U8]=List.with_capacity(RECORD_SIZE)
+put_u64_le(mut out,RECORD_MAGIC)
+put_u32_le(mut out,FORMAT_VERSION)
+put_u32_le(mut out,0)
+put_u64_le(mut out,s.seq)
+put_u64_le(mut out,s.min_seq)
+put_u32_le(mut out,s.active_slot)
+put_u32_le(mut out,s.slot_a_tries)
+put_u32_le(mut out,s.slot_a_failed)
+put_u32_le(mut out,s.slot_a_good)
+put_u32_le(mut out,s.slot_b_tries)
+put_u32_le(mut out,s.slot_b_failed)
+put_u32_le(mut out,s.slot_b_good)
+put_u32_le(mut out,s.last_booted)
+put_u32_le(mut out,s.fallback_count)
+put_u32_le(mut out,0)
+put_u64_le(mut out,s.slot_a_version)
+put_u64_le(mut out,s.slot_b_version)
+put_u64_le(mut out,s.min_version)
+// Reserved bytes 96..124 (28 bytes)
+var rz=0
+while rz<28{
+out.push(0)
+rz+=1
+}
+let crc=crc32_range(out,0,124)
+put_u32_le(mut out,crc)
+out
+}
+/// Encode a fresh 256-byte dual-copy BOOTSTATE file (both copies identical).
+pub fn encode_dual_fresh(s:BootState)->List[U8]{
+let rec=encode_record(s)
+var out:List[U8]=List.with_capacity(DUAL_SIZE)
+var i=0
+while i<RECORD_SIZE{
+out.push(rec[i])
+i+=1
+}
+var j=0
+while j<RECORD_SIZE{
+out.push(rec[j])
+j+=1
+}
+out
+}
+/// Decode and validate one 128-byte record starting at `offset` in `buf`.
+pub fn decode_record_at(buf:List[U8],offset:Int)->Res[BootState,Str]{
+if offset<0 or offset+RECORD_SIZE>buf.len(){
+return err("truncated record")
+}
+let magic=get_u64_le(buf,offset)
+if magic!=RECORD_MAGIC{
+return err("bad magic")
+}
+let ver=get_u32_le(buf,offset+8)
+if ver!=FORMAT_VERSION{
+return err("unsupported version")
+}
+let stored_crc=get_u32_le(buf,offset+124)
+let calc_crc=crc32_range(buf,offset,124)
+if stored_crc!=calc_crc{
+return err("crc mismatch")
+}
+let seq=get_u64_le(buf,offset+16)
+let min_seq=get_u64_le(buf,offset+24)
+if seq==0 or seq<min_seq{
+return err("invalid seq")
+}
+let active=get_u32_le(buf,offset+32)
+if active!=SLOT_A and active!=SLOT_B{
+return err("invalid active_slot")
+}
+let a_tries=get_u32_le(buf,offset+36)
+let a_failed=get_u32_le(buf,offset+40)
+let a_good=get_u32_le(buf,offset+44)
+let b_tries=get_u32_le(buf,offset+48)
+let b_failed=get_u32_le(buf,offset+52)
+let b_good=get_u32_le(buf,offset+56)
+let last=get_u32_le(buf,offset+60)
+let fb=get_u32_le(buf,offset+64)
+let a_ver=get_u64_le(buf,offset+72)
+let b_ver=get_u64_le(buf,offset+80)
+let min_ver=get_u64_le(buf,offset+88)
+if a_tries>MAX_TRIES or b_tries>MAX_TRIES{
+return err("tries out of range")
+}
+if a_failed>MAX_FAILED or b_failed>MAX_FAILED{
+return err("failed out of range")
+}
+if(a_good!=0 and a_good!=1)or(b_good!=0 and b_good!=1){
+return err("invalid good flag")
+}
+if last!=SLOT_A and last!=SLOT_B and last!=SLOT_NONE{
+return err("invalid last_booted")
+}
+ok(BootState{seq:seq,min_seq:min_seq,active_slot:active,slot_a_tries:a_tries,slot_a_failed:a_failed,slot_a_good:a_good,slot_b_tries:b_tries,slot_b_failed:b_failed,slot_b_good:b_good,last_booted:last,fallback_count:fb,slot_a_version:a_ver,slot_b_version:b_ver,min_version:min_ver})
+}
+/// Decode a 256-byte dual-copy BOOTSTATE buffer.
+/// Picks the valid copy with the highest `seq`; if neither is valid, returns safe default (Slot A).
+pub fn decode_dual(buf:List[U8])->DualDecode{
+let r0=decode_record_at(buf,0)
+let r1=decode_record_at(buf,RECORD_SIZE)
+match r0{
+ok(s0)=>{
+match r1{
+ok(s1)=>{
+if s1.seq>s0.seq{
+DualDecode{state:s1,active_copy:1,next_write_copy:0,fell_back_to_default:false,valid_copies:2}
+}else{
+DualDecode{state:s0,active_copy:0,next_write_copy:1,fell_back_to_default:false,valid_copies:2}
+}
+}
+err(_)=>DualDecode{state:s0,active_copy:0,next_write_copy:1,fell_back_to_default:false,valid_copies:1}
+}
+}
+err(_)=>{
+match r1{
+ok(s1)=>DualDecode{state:s1,active_copy:1,next_write_copy:0,fell_back_to_default:false,valid_copies:1}
+err(_)=>DualDecode{state:default_state(),active_copy:-1,next_write_copy:0,fell_back_to_default:true,valid_copies:0}
+}
+}
+}
+}
+pub fn slot_is_good(s:BootState,slot:U32)->Bool{
+if slot==SLOT_A{
+s.slot_a_good!=0
+}else{
+s.slot_b_good!=0
+}
+}
+fn slot_tries(s:BootState,slot:U32)->U32{
+if slot==SLOT_A{
+s.slot_a_tries
+}else{
+s.slot_b_tries
+}
+}
+fn slot_failed(s:BootState,slot:U32)->U32{
+if slot==SLOT_A{
+s.slot_a_failed
+}else{
+s.slot_b_failed
+}
+}
+fn slot_version(s:BootState,slot:U32)->U64{
+if slot==SLOT_A{
+s.slot_a_version
+}else{
+s.slot_b_version
+}
+}
+fn slot_version_allowed(s:BootState,slot:U32)->Bool{
+slot_version(s,slot)>=s.min_version
+}
+fn inc_failed(cur:U32)->U32{
+if cur<MAX_FAILED{
+cur+1
+}else{
+MAX_FAILED
+}
+}
+fn with_slot_attempt(s:BootState,slot:U32,tries:U32,failed:U32)->BootState{
+if slot==SLOT_A{
+BootState{seq:s.seq,min_seq:s.min_seq,active_slot:s.active_slot,slot_a_tries:tries,slot_a_failed:failed,slot_a_good:s.slot_a_good,slot_b_tries:s.slot_b_tries,slot_b_failed:s.slot_b_failed,slot_b_good:s.slot_b_good,last_booted:s.last_booted,fallback_count:s.fallback_count,slot_a_version:s.slot_a_version,slot_b_version:s.slot_b_version,min_version:s.min_version}
+}else{
+BootState{seq:s.seq,min_seq:s.min_seq,active_slot:s.active_slot,slot_a_tries:s.slot_a_tries,slot_a_failed:s.slot_a_failed,slot_a_good:s.slot_a_good,slot_b_tries:tries,slot_b_failed:failed,slot_b_good:s.slot_b_good,last_booted:s.last_booted,fallback_count:s.fallback_count,slot_a_version:s.slot_a_version,slot_b_version:s.slot_b_version,min_version:s.min_version}
+}
+}
+fn next_seq(s:BootState)->U64{
+let candidate=s.seq+1
+if candidate<s.min_seq{
+s.min_seq
+}else{
+candidate
+}
+}
+/// Select which slot to boot on this power cycle.
+/// - Respects anti-rollback `min_version` floor (reserved for future TPM NV counter).
+/// - If active slot is confirmed good and meets `min_version`: boot it without mutating state when already `last_booted`.
+/// - If active slot is unconfirmed and has tries > 0 (and meets `min_version`): decrement tries, increment failed (BLS `+N-M`), bump seq, boot it.
+/// - Otherwise fall back to the alternate slot if it meets `min_version` and is good or has tries > 0.
+/// - Otherwise return `NoBootableSlot`.
+pub fn select_boot_slot(s:BootState)->SelectOutcome{
+let cur=if s.active_slot==SLOT_B{SLOT_B}else{SLOT_A}
+let alt=other_slot(cur)
+if slot_version_allowed(s,cur){
+if slot_is_good(s,cur){
+if s.last_booted==cur{
+return SelectOutcome{action:BootAction.Boot(cur),next_state:s,dirty:false}
+}
+let updated=BootState{seq:next_seq(s),min_seq:s.min_seq,active_slot:cur,slot_a_tries:s.slot_a_tries,slot_a_failed:s.slot_a_failed,slot_a_good:s.slot_a_good,slot_b_tries:s.slot_b_tries,slot_b_failed:s.slot_b_failed,slot_b_good:s.slot_b_good,last_booted:cur,fallback_count:s.fallback_count,slot_a_version:s.slot_a_version,slot_b_version:s.slot_b_version,min_version:s.min_version}
+return SelectOutcome{action:BootAction.Boot(cur),next_state:updated,dirty:true}
+}
+let cur_tries=slot_tries(s,cur)
+if cur_tries>0{
+let dec=with_slot_attempt(s,cur,cur_tries-1,inc_failed(slot_failed(s,cur)))
+let updated=BootState{seq:next_seq(s),min_seq:dec.min_seq,active_slot:cur,slot_a_tries:dec.slot_a_tries,slot_a_failed:dec.slot_a_failed,slot_a_good:dec.slot_a_good,slot_b_tries:dec.slot_b_tries,slot_b_failed:dec.slot_b_failed,slot_b_good:dec.slot_b_good,last_booted:cur,fallback_count:dec.fallback_count,slot_a_version:dec.slot_a_version,slot_b_version:dec.slot_b_version,min_version:dec.min_version}
+return SelectOutcome{action:BootAction.Boot(cur),next_state:updated,dirty:true}
+}
+}
+// Active slot is unbootable (exhausted or below min_version): try alternate slot.
+if slot_version_allowed(s,alt){
+if slot_is_good(s,alt){
+let updated=BootState{seq:next_seq(s),min_seq:s.min_seq,active_slot:alt,slot_a_tries:s.slot_a_tries,slot_a_failed:s.slot_a_failed,slot_a_good:s.slot_a_good,slot_b_tries:s.slot_b_tries,slot_b_failed:s.slot_b_failed,slot_b_good:s.slot_b_good,last_booted:alt,fallback_count:s.fallback_count+1,slot_a_version:s.slot_a_version,slot_b_version:s.slot_b_version,min_version:s.min_version}
+return SelectOutcome{action:BootAction.Fallback(cur,alt),next_state:updated,dirty:true}
+}
+let alt_tries=slot_tries(s,alt)
+if alt_tries>0{
+let dec=with_slot_attempt(s,alt,alt_tries-1,inc_failed(slot_failed(s,alt)))
+let updated=BootState{seq:next_seq(s),min_seq:dec.min_seq,active_slot:alt,slot_a_tries:dec.slot_a_tries,slot_a_failed:dec.slot_a_failed,slot_a_good:dec.slot_a_good,slot_b_tries:dec.slot_b_tries,slot_b_failed:dec.slot_b_failed,slot_b_good:dec.slot_b_good,last_booted:alt,fallback_count:dec.fallback_count+1,slot_a_version:dec.slot_a_version,slot_b_version:dec.slot_b_version,min_version:dec.min_version}
+return SelectOutcome{action:BootAction.Fallback(cur,alt),next_state:updated,dirty:true}
+}
+}
+SelectOutcome{action:BootAction.NoBootableSlot,next_state:s,dirty:false}
+}
+/// Called by the bootloader when `LoadImage` or `StartImage` immediately fails for `failed_slot`.
+/// Marks `failed_slot` unbootable (`good=0, tries=0`) and attempts fallback to the other slot.
+pub fn on_slot_load_failed(s:BootState,failed_slot:U32)->SelectOutcome{
+let f=if failed_slot==SLOT_B{SLOT_B}else{SLOT_A}
+let alt=other_slot(f)
+let cleared=if f==SLOT_A{
+BootState{seq:s.seq,min_seq:s.min_seq,active_slot:f,slot_a_tries:0,slot_a_failed:s.slot_a_failed,slot_a_good:0,slot_b_tries:s.slot_b_tries,slot_b_failed:s.slot_b_failed,slot_b_good:s.slot_b_good,last_booted:s.last_booted,fallback_count:s.fallback_count,slot_a_version:s.slot_a_version,slot_b_version:s.slot_b_version,min_version:s.min_version}
+}else{
+BootState{seq:s.seq,min_seq:s.min_seq,active_slot:f,slot_a_tries:s.slot_a_tries,slot_a_failed:s.slot_a_failed,slot_a_good:s.slot_a_good,slot_b_tries:0,slot_b_failed:s.slot_b_failed,slot_b_good:0,last_booted:s.last_booted,fallback_count:s.fallback_count,slot_a_version:s.slot_a_version,slot_b_version:s.slot_b_version,min_version:s.min_version}
+}
+if slot_version_allowed(cleared,alt){
+if slot_is_good(cleared,alt){
+let updated=BootState{seq:next_seq(cleared),min_seq:cleared.min_seq,active_slot:alt,slot_a_tries:cleared.slot_a_tries,slot_a_failed:cleared.slot_a_failed,slot_a_good:cleared.slot_a_good,slot_b_tries:cleared.slot_b_tries,slot_b_failed:cleared.slot_b_failed,slot_b_good:cleared.slot_b_good,last_booted:alt,fallback_count:cleared.fallback_count+1,slot_a_version:cleared.slot_a_version,slot_b_version:cleared.slot_b_version,min_version:cleared.min_version}
+return SelectOutcome{action:BootAction.Fallback(f,alt),next_state:updated,dirty:true}
+}
+let alt_tries=slot_tries(cleared,alt)
+if alt_tries>0{
+let dec=with_slot_attempt(cleared,alt,alt_tries-1,inc_failed(slot_failed(cleared,alt)))
+let updated=BootState{seq:next_seq(cleared),min_seq:dec.min_seq,active_slot:alt,slot_a_tries:dec.slot_a_tries,slot_a_failed:dec.slot_a_failed,slot_a_good:dec.slot_a_good,slot_b_tries:dec.slot_b_tries,slot_b_failed:dec.slot_b_failed,slot_b_good:dec.slot_b_good,last_booted:alt,fallback_count:dec.fallback_count+1,slot_a_version:dec.slot_a_version,slot_b_version:dec.slot_b_version,min_version:dec.min_version}
+return SelectOutcome{action:BootAction.Fallback(f,alt),next_state:updated,dirty:true}
+}
+}
+let dead=BootState{seq:next_seq(cleared),min_seq:cleared.min_seq,active_slot:cleared.active_slot,slot_a_tries:cleared.slot_a_tries,slot_a_failed:cleared.slot_a_failed,slot_a_good:cleared.slot_a_good,slot_b_tries:cleared.slot_b_tries,slot_b_failed:cleared.slot_b_failed,slot_b_good:cleared.slot_b_good,last_booted:SLOT_NONE,fallback_count:cleared.fallback_count,slot_a_version:cleared.slot_a_version,slot_b_version:cleared.slot_b_version,min_version:cleared.min_version}
+SelectOutcome{action:BootAction.NoBootableSlot,next_state:dead,dirty:true}
+}
+/// Mark `slot` as confirmed good after reaching `SHELL_READY` and reset its tries/failed counters to 0.
+/// Also advances `min_seq` to prevent rollback to an earlier state record.
+pub fn mark_boot_good(s:BootState,slot:U32)->BootState{
+let g=if slot==SLOT_B{SLOT_B}else{SLOT_A}
+let ns=next_seq(s)
+if g==SLOT_A{
+BootState{seq:ns,min_seq:ns,active_slot:SLOT_A,slot_a_tries:0,slot_a_failed:0,slot_a_good:1,slot_b_tries:s.slot_b_tries,slot_b_failed:s.slot_b_failed,slot_b_good:s.slot_b_good,last_booted:SLOT_A,fallback_count:s.fallback_count,slot_a_version:s.slot_a_version,slot_b_version:s.slot_b_version,min_version:s.min_version}
+}else{
+BootState{seq:ns,min_seq:ns,active_slot:SLOT_B,slot_a_tries:s.slot_a_tries,slot_a_failed:s.slot_a_failed,slot_a_good:s.slot_a_good,slot_b_tries:0,slot_b_failed:0,slot_b_good:1,last_booted:SLOT_B,fallback_count:s.fallback_count,slot_a_version:s.slot_a_version,slot_b_version:s.slot_b_version,min_version:s.min_version}
+}
+}
+/// Stage a pending update into `target_slot` with `tries` attempts (clamped to 1..MAX_TRIES)
+/// and `new_version` (never below `min_version`), clearing its `good` and `failed` counters.
+pub fn stage_update(s:BootState,target_slot:U32,tries:U32,new_version:U64)->BootState{
+let t=if target_slot==SLOT_B{SLOT_B}else{SLOT_A}
+let clamped=if tries==0{1}else if tries>MAX_TRIES{MAX_TRIES}else{tries}
+let v=if new_version<s.min_version{s.min_version}else{new_version}
+let ns=next_seq(s)
+if t==SLOT_A{
+BootState{seq:ns,min_seq:s.min_seq,active_slot:SLOT_A,slot_a_tries:clamped,slot_a_failed:0,slot_a_good:0,slot_b_tries:s.slot_b_tries,slot_b_failed:s.slot_b_failed,slot_b_good:s.slot_b_good,last_booted:s.last_booted,fallback_count:s.fallback_count,slot_a_version:v,slot_b_version:s.slot_b_version,min_version:s.min_version}
+}else{
+BootState{seq:ns,min_seq:s.min_seq,active_slot:SLOT_B,slot_a_tries:s.slot_a_tries,slot_a_failed:s.slot_a_failed,slot_a_good:s.slot_a_good,slot_b_tries:clamped,slot_b_failed:0,slot_b_good:0,last_booted:s.last_booted,fallback_count:s.fallback_count,slot_a_version:s.slot_a_version,slot_b_version:v,min_version:s.min_version}
+}
+}
+/// Advance the anti-rollback minimum version floor monotonically (future TPM NV hook).
+pub fn advance_min_version(s:BootState,floor:U64)->BootState{
+if floor<=s.min_version{
+return s
+}
+let ns=next_seq(s)
+BootState{seq:ns,min_seq:ns,active_slot:s.active_slot,slot_a_tries:s.slot_a_tries,slot_a_failed:s.slot_a_failed,slot_a_good:s.slot_a_good,slot_b_tries:s.slot_b_tries,slot_b_failed:s.slot_b_failed,slot_b_good:s.slot_b_good,last_booted:s.last_booted,fallback_count:s.fallback_count,slot_a_version:s.slot_a_version,slot_b_version:s.slot_b_version,min_version:floor}
+}
+/// Encode a 28-byte checksummed confirmation / active-slot handoff record (for UEFI runtime variables).
+pub fn encode_confirm(slot:U32,seq:U64,already_good:U32)->List[U8]{
+var out:List[U8]=List.with_capacity(CONFIRM_SIZE)
+put_u64_le(mut out,CONFIRM_MAGIC)
+put_u32_le(mut out,slot)
+put_u64_le(mut out,seq)
+put_u32_le(mut out,if already_good!=0{1}else{0})
+let crc=crc32_range(out,0,24)
+put_u32_le(mut out,crc)
+out
+}
+/// Decode and validate a 28-byte confirmation / active-slot handoff record.
+pub fn decode_confirm(buf:List[U8])->Res[ConfirmRecord,Str]{
+if buf.len()!=CONFIRM_SIZE{
+return err("bad confirm length")
+}
+if get_u64_le(buf,0)!=CONFIRM_MAGIC{
+return err("bad confirm magic")
+}
+let stored=get_u32_le(buf,24)
+let calc=crc32_range(buf,0,24)
+if stored!=calc{
+return err("bad confirm crc")
+}
+let slot=get_u32_le(buf,8)
+if slot!=SLOT_A and slot!=SLOT_B{
+return err("bad confirm slot")
+}
+let seq=get_u64_le(buf,12)
+if seq==0{
+return err("bad confirm seq")
+}
+let ag=get_u32_le(buf,20)
+if ag!=0 and ag!=1{
+return err("bad already_good")
+}
+ok(ConfirmRecord{slot:slot,seq:seq,already_good:ag})
+}
+/// Apply a ping-pong update to an in-memory 256-byte dual-copy image:
+/// writes ONLY `target_copy` (0 or 1), leaving the other copy untouched.
+pub fn apply_ping_pong(img:List[U8],target_copy:Int,new_state:BootState)->List[U8]{
+var out:List[U8]=List.with_capacity(DUAL_SIZE)
+var i=0
+while i<DUAL_SIZE{
+if i<img.len(){
+out.push(img[i])
+}else{
+out.push(0)
+}
+i+=1
+}
+let rec=encode_record(new_state)
+let base=if target_copy==1{RECORD_SIZE}else{0}
+var k=0
+while k<RECORD_SIZE{
+out[base+k]=rec[k]
+k+=1
+}
+out
+}
+/// Simulate a power cut after `cut_bytes` (0..RECORD_SIZE) of writing `new_state` into `target_copy`,
+/// optionally corrupting the byte at the cut boundary with `torn_byte` when `corrupt_edge` is true.
+pub fn simulate_torn_write(img:List[U8],target_copy:Int,new_state:BootState,cut_bytes:Int,corrupt_edge:Bool,torn_byte:U8)->List[U8]{
+var out:List[U8]=List.with_capacity(DUAL_SIZE)
+var i=0
+while i<DUAL_SIZE{
+if i<img.len(){
+out.push(img[i])
+}else{
+out.push(0)
+}
+i+=1
+}
+let rec=encode_record(new_state)
+let base=if target_copy==1{RECORD_SIZE}else{0}
+let n=if cut_bytes<0{0}else if cut_bytes>RECORD_SIZE{RECORD_SIZE}else{cut_bytes}
+var k=0
+while k<n{
+out[base+k]=rec[k]
+k+=1
+}
+if corrupt_edge and n<RECORD_SIZE{
+out[base+n]=torn_byte
+}
+out
+}
+test"record round trip and corruption detection"{
+let s=default_state()
+let enc=encode_record(s)
+assert(enc.len()==RECORD_SIZE)
+let dec=decode_record_at(enc,0).unwrap()
+assert(dec==s)
+// Flip every single byte and verify CRC/validation rejects it
+var i=0
+while i<RECORD_SIZE{
+var mut_buf:List[U8]=[]
+var j=0
+while j<RECORD_SIZE{
+mut_buf.push(enc[j])
+j+=1
+}
+mut_buf[i]=mut_buf[i]^0xFF
+assert(decode_record_at(mut_buf,0).is_err())
+i+=1
+}
+}
+test"dual decode picks higher seq and falls back to safe default when both corrupt"{
+let s1=default_state()
+var img=encode_dual_fresh(s1)
+let d0=decode_dual(img)
+assert(d0.state==s1)
+assert(d0.valid_copies==2)
+assert(not d0.fell_back_to_default)
+// Update copy 1 with seq=2
+let o1=select_boot_slot(d0.state)
+img=apply_ping_pong(img,d0.next_write_copy,o1.next_state)
+let d1=decode_dual(img)
+assert(d1.state.seq==2)
+assert(d1.active_copy==1)
+assert(d1.next_write_copy==0)
+assert(d1.valid_copies==2)
+// Corrupt copy 1 -> falls back cleanly to valid copy 0
+img[RECORD_SIZE+5]=img[RECORD_SIZE+5]^0xAA
+let d2=decode_dual(img)
+assert(d2.state.seq==1)
+assert(d2.active_copy==0)
+assert(d2.next_write_copy==1)
+assert(d2.valid_copies==1)
+// Corrupt copy 0 as well -> safe default (Slot A, tries=3)
+img[3]=img[3]^0x55
+let d3=decode_dual(img)
+assert(d3.fell_back_to_default)
+assert(d3.valid_copies==0)
+assert(d3.state.active_slot==SLOT_A)
+assert(d3.state.slot_a_tries==DEFAULT_TRIES)
+}
+test"tries countdown with BLS +N-M failed count, automatic fallback a->b, and both-slots-failed"{
+var s=default_state()
+assert(format_bls_counter(s.slot_a_tries,s.slot_a_failed)=="+03-00")
+// Boot 1: A tries 3 -> 2, failed 0 -> 1
+let b1=select_boot_slot(s)
+assert(b1.action==BootAction.Boot(SLOT_A))
+assert(b1.next_state.slot_a_tries==2)
+assert(b1.next_state.slot_a_failed==1)
+assert(format_bls_counter(b1.next_state.slot_a_tries,b1.next_state.slot_a_failed)=="+02-01")
+s=b1.next_state
+// Boot 2: A tries 2 -> 1, failed 1 -> 2
+let b2=select_boot_slot(s)
+assert(b2.action==BootAction.Boot(SLOT_A))
+assert(b2.next_state.slot_a_tries==1)
+assert(b2.next_state.slot_a_failed==2)
+s=b2.next_state
+// Boot 3: A tries 1 -> 0, failed 2 -> 3
+let b3=select_boot_slot(s)
+assert(b3.action==BootAction.Boot(SLOT_A))
+assert(b3.next_state.slot_a_tries==0)
+assert(b3.next_state.slot_a_failed==3)
+s=b3.next_state
+// Boot 4: A exhausted -> automatic fallback a->b, B tries 3 -> 2, failed 0 -> 1
+let b4=select_boot_slot(s)
+assert(b4.action==BootAction.Fallback(SLOT_A,SLOT_B))
+assert(b4.next_state.active_slot==SLOT_B)
+assert(b4.next_state.slot_b_tries==2)
+assert(b4.next_state.slot_b_failed==1)
+assert(b4.next_state.fallback_count==1)
+s=b4.next_state
+// Exhaust B as well (2 more boots -> tries 1, 0)
+s=select_boot_slot(s).next_state
+assert(s.slot_b_tries==1 and s.slot_b_failed==2)
+s=select_boot_slot(s).next_state
+assert(s.slot_b_tries==0 and s.slot_b_failed==3)
+// Next boot: neither A nor B is good and both have 0 tries -> NoBootableSlot
+let b_dead=select_boot_slot(s)
+assert(b_dead.action==BootAction.NoBootableSlot)
+}
+test"mark_boot_good confirms slot, resets tries and failed, and keeps booting with zero writes"{
+var s=default_state()
+let b1=select_boot_slot(s)
+s=b1.next_state
+assert(s.slot_a_tries==2 and s.slot_a_failed==1 and s.slot_a_good==0)
+// Kernel reaches SHELL_READY -> mark A good
+s=mark_boot_good(s,SLOT_A)
+assert(s.slot_a_good==1 and s.slot_a_tries==0 and s.slot_a_failed==0)
+assert(s.active_slot==SLOT_A)
+assert(s.min_seq==s.seq)
+// Subsequent boots keep choosing A without failing or mutating BOOTSTATE (zero flash wear)
+var k=0
+while k<10{
+let bk=select_boot_slot(s)
+assert(bk.action==BootAction.Boot(SLOT_A))
+assert(not bk.dirty)
+assert(bk.next_state.seq==s.seq)
+assert(bk.next_state.slot_a_good==1)
+assert(bk.next_state.slot_a_tries==0)
+s=bk.next_state
+k+=1
+}
+}
+test"stage_update to B, fail B, automatic rollback to good A, and min_version anti-rollback floor"{
+var s=mark_boot_good(default_state(),SLOT_A)
+s=stage_update(s,SLOT_B,2,2)
+assert(s.active_slot==SLOT_B and s.slot_b_version==2 and s.slot_b_tries==2 and s.slot_a_good==1)
+// Boot 1 & 2 on B fail -> Boot 3 rolls back to good A (v1 >= min_version 1)
+s=select_boot_slot(s).next_state
+s=select_boot_slot(s).next_state
+let fb=select_boot_slot(s)
+assert(fb.action==BootAction.Fallback(SLOT_B,SLOT_A))
+assert(fb.next_state.active_slot==SLOT_A and fb.next_state.slot_a_good==1)
+// Now advance min_version to 2 (future TPM NV security floor): Slot A (v1) is now blocked from rollback!
+var s2=mark_boot_good(stage_update(default_state(),SLOT_B,2,2),SLOT_B)
+s2=advance_min_version(s2,2)
+assert(s2.min_version==2)
+// Stage a broken v3 into A, exhaust A -> falls back to B (v2 >= 2)
+var s3=stage_update(s2,SLOT_A,1,3)
+s3=select_boot_slot(s3).next_state
+let fb2=select_boot_slot(s3)
+assert(fb2.action==BootAction.Fallback(SLOT_A,SLOT_B))
+// If min_version is raised to 3 and Slot B is v2, fallback to B is refused (NoBootableSlot)
+var s4=advance_min_version(s3,3)
+let blocked=select_boot_slot(s4)
+assert(blocked.action==BootAction.NoBootableSlot)
+}
+test"immediate load failure triggers fallback a->b and then NoBootableSlot if b also fails"{
+let s0=default_state()
+let o1=select_boot_slot(s0)
+assert(o1.action==BootAction.Boot(SLOT_A))
+let f1=on_slot_load_failed(o1.next_state,SLOT_A)
+assert(f1.action==BootAction.Fallback(SLOT_A,SLOT_B))
+assert(f1.next_state.slot_a_tries==0)
+assert(f1.next_state.slot_a_good==0)
+assert(f1.next_state.active_slot==SLOT_B)
+assert(f1.next_state.fallback_count==1)
+let f2=on_slot_load_failed(f1.next_state,SLOT_B)
+assert(f2.action==BootAction.NoBootableSlot)
+assert(f2.next_state.slot_b_tries==0)
+assert(f2.next_state.slot_b_good==0)
+}
+test"power-cut torn-write injection at every byte boundary never corrupts state or regresses seq"{
+var img=encode_dual_fresh(default_state())
+var committed_seq:U64=1
+var step=0
+while step<10{
+let d=decode_dual(img)
+assert(not d.fell_back_to_default)
+assert(d.state.seq>=committed_seq)
+let prev_seq=d.state.seq
+let next_s=if step==2{
+mark_boot_good(d.state,SLOT_A)
+}else if step==3{
+stage_update(d.state,SLOT_B,2,2)
+}else{
+let sel=select_boot_slot(d.state)
+if sel.dirty{
+sel.next_state
+}else{
+stage_update(d.state,other_slot(d.state.active_slot),2,d.state.min_version+1)
+}
+}
+assert(next_s.seq>prev_seq)
+// Inject power cut at EVERY byte offset 0..128, both clean-cut and corrupted-edge-byte
+var cut=0
+while cut<=RECORD_SIZE{
+let torn_clean=simulate_torn_write(img,d.next_write_copy,next_s,cut,false,0)
+let r_clean=decode_dual(torn_clean)
+assert(not r_clean.fell_back_to_default)
+assert(r_clean.state.seq==prev_seq or r_clean.state.seq==next_s.seq)
+assert(r_clean.state.seq>=committed_seq)
+assert(r_clean.state.active_slot==SLOT_A or r_clean.state.active_slot==SLOT_B)
+let torn_corrupt=simulate_torn_write(img,d.next_write_copy,next_s,cut,true,0xAA)
+let r_corrupt=decode_dual(torn_corrupt)
+assert(not r_corrupt.fell_back_to_default)
+assert(r_corrupt.state.seq==prev_seq or r_corrupt.state.seq==next_s.seq)
+assert(r_corrupt.state.seq>=committed_seq)
+cut+=1
+}
+// Commit the full ping-pong write and advance committed_seq
+img=apply_ping_pong(img,d.next_write_copy,next_s)
+let after=decode_dual(img)
+assert(after.state.seq==next_s.seq)
+assert(after.state.seq>committed_seq)
+committed_seq=after.state.seq
+step+=1
+}
+}
+test"confirm record round trip and tamper rejection"{
+let c=encode_confirm(SLOT_B,42,1)
+assert(c.len()==CONFIRM_SIZE)
+let dec=decode_confirm(c).unwrap()
+assert(dec.slot==SLOT_B)
+assert(dec.seq==42)
+assert(dec.already_good==1)
+var i=0
+while i<CONFIRM_SIZE{
+var bad:List[U8]=[]
+var j=0
+while j<CONFIRM_SIZE{
+bad.push(c[j])
+j+=1
+}
+bad[i]=bad[i]^0x01
+assert(decode_confirm(bad).is_err())
+i+=1
+}
+}

@@ -1,0 +1,459 @@
+// SiqodOS UEFI A/B Bootloader Root (`\EFI\BOOT\BOOTX64.EFI`, R67 step 5 / Task I1).
+//
+// Responsibilities:
+//   1. Read `\EFI\Siqod\BOOTSTATE` (128 bytes = two 64-byte CRC-32 protected copies with monotonic seq).
+//      If missing or both copies are corrupt, synthesize safe default (Slot A, tries=3) and write it.
+//   2. Check non-volatile UEFI variable `SiqodBootConfirm` (written by kernel upon `SHELL_READY`):
+//      if valid for the last booted slot, mark that slot good (good=1, tries=0), persist via
+//      power-cut-safe ping-pong single-copy write + Flush, and clear the confirmation variable.
+//   3. Run `boot_slot.select_boot_slot`: decrement tries for unconfirmed active slot (or fall back
+//      to alternate slot if tries exhausted), persist updated BOOTSTATE BEFORE starting the kernel.
+//   4. Load `\EFI\Siqod\SLOT_A.EFI` or `\EFI\Siqod\SLOT_B.EFI` into memory, chainload via UEFI
+//      `LoadImage` + `StartImage` (preserving `LoadedImage.device_handle` so the kernel can read
+//      `\SQDIR001\*.elf` from the same ESP).
+//   5. If loading/starting the selected slot fails immediately (corrupt/missing image), mark it
+//      failed, emit `SLOT_FALLBACK a->b` (or `b->a`), persist BOOTSTATE, and try the other slot.
+//   6. If both slots are unbootable, emit a clear error on both UEFI console and COM1 and halt.
+use std.uefi
+use std.x86
+use boot_slot
+const EXIT_SLOT_BOOT_FAILED:U8=0x2E
+const RECOVERY_EFI_PATH:Str="\\EFI\\Siqod\\RECOVERY.EFI"
+// ---- Direct COM1 serial mirror (works even when UEFI ConOut is GOP-only) ----
+fn com1_init()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.out8(0x3F9,0x00)
+x86.out8(0x3FB,0x80)
+x86.out8(0x3F8,0x01)
+x86.out8(0x3F9,0x00)
+x86.out8(0x3FB,0x03)
+x86.out8(0x3FA,0xC7)
+x86.out8(0x3FC,0x0B)
+}
+}
+fn com1_put(b:U8)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+var spins=0
+while(x86.in8(0x3FD)&32)==0 and spins<100000{
+x86.pause()
+spins=spins.wrap_add(1)
+}
+x86.out8(0x3F8,b)
+}
+}
+fn com1_drain()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+var spins=0
+while(x86.in8(0x3FD)&64)==0 and spins<200000{
+x86.pause()
+spins=spins.wrap_add(1)
+}
+}
+}
+fn com1_println(s:Str)!ring0!unsafe{
+var i=0
+while i<s.byte_len(){
+com1_put(s.byte_at(i).to[U8]())
+i+=1
+}
+com1_put(13)
+com1_put(10)
+com1_drain()
+}
+fn boot_log(s:Str)!ring0!unsafe{
+print(s)
+com1_println(s)
+}
+fn halt_failed()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+com1_drain()
+x86.out8(0xF4,EXIT_SLOT_BOOT_FAILED)
+while true{
+x86.hlt()
+}
+}
+}
+// ---- Microsoft x64 UEFI call helper for BootServices/FileProtocol entries ----
+// `blk` holds 8 U64 words: [0]=fn_ptr, [1..6]=a1..a6, [7]=out EFI_STATUS.
+// Invoked via a temporary trap gate (vector 3 / int3) on a copy of the firmware IDT so
+// interrupts remain enabled for UEFI disk I/O and RSP is dynamically 16-byte aligned.
+@naked
+fn uefi_call_isr()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+asm("push rax; push rbx; push rcx; push rdx; push rsi; push rdi; push rbp; push r8; push r9; push r10; push r11; push r12; push r13; push r14; push r15")
+x86.swapgs()
+asm("mov rax, gs:[0]; mov rcx, gs:[8]; mov rdx, gs:[16]; mov r8, gs:[24]; mov r9, gs:[32]; mov r10, gs:[40]; mov r11, gs:[48]")
+x86.swapgs()
+asm("mov r13, rsp; and rsp, -16; sub rsp, 48; mov [rsp+32], r10; mov [rsp+40], r11")
+asm("call rax")
+asm("mov rsp, r13")
+x86.swapgs()
+asm("mov gs:[56], rax")
+x86.swapgs()
+asm("pop r15; pop r14; pop r13; pop r12; pop r11; pop r10; pop r9; pop r8; pop rbp; pop rdi; pop rsi; pop rdx; pop rcx; pop rbx; pop rax")
+asm("iretq")
+}
+}
+fn call_uefi6(fn_ptr:U64,a1:U64,a2:U64,a3:U64,a4:U64,a5:U64,a6:U64)->U64!ring0!unsafe{
+unsafe{
+let blk:Ptr[U64]=Ptr.alloc(8)
+blk.offset(0).write(fn_ptr)
+blk.offset(1).write(a1)
+blk.offset(2).write(a2)
+blk.offset(3).write(a3)
+blk.offset(4).write(a4)
+blk.offset(5).write(a5)
+blk.offset(6).write(a6)
+blk.offset(7).write(0)
+let saved_dtr:Ptr[x86.Dtr]=Ptr.alloc(1)
+x86.sgdt(saved_dtr)
+x86.sidt(saved_dtr)
+let orig_dtr=saved_dtr.read()
+let idt=x86.Idt.new()
+let copy_len=if orig_dtr.limit.to[Int]()+1>4096{4096}else{orig_dtr.limit.to[Int]()+1}
+let src_idt:Ptr[U8]=Ptr.from_addr(orig_dtr.base)
+let dst_idt:Ptr[U8]=Ptr.from_addr(idt.base)
+var i=0
+while i<copy_len{
+dst_idt.offset(i).write(src_idt.offset(i).read())
+i+=1
+}
+idt.set(3,x86.fn_addr(uefi_call_isr),x86.read_cs(),0,x86.GATE_TRAP,0)
+let saved_kgs=x86.rdmsr(0xC0000102)
+x86.wrmsr(0xC0000102,blk.addr())
+idt.load()
+asm("int3")
+x86.lidt(orig_dtr.base,orig_dtr.limit)
+x86.wrmsr(0xC0000102,saved_kgs)
+let st=blk.offset(7).read_volatile()
+let idt_raw:Ptr[U8]=Ptr.from_addr(idt.base)
+idt_raw.free()
+saved_dtr.free()
+blk.free()
+st
+}
+}
+fn file_flush(f:uefi.File)->U64!ring0!unsafe{
+unsafe{
+let fp:Ptr[uefi.FileProtocol]=Ptr.from_addr(f.handle)
+let flush_fn=fp.read().flush.addr()
+if flush_fn==0{
+return uefi.SUCCESS
+}
+call_uefi6(flush_fn,f.handle,0,0,0,0,0)
+}
+}
+// ---- Power-cut-safe ESP BOOTSTATE read & write helpers ----
+fn write_bootstate_fresh(s:boot_slot.BootState)->Bool!ring0!unsafe{
+let root=match uefi.open_volume(){
+ok(r)=>r
+err(_)=>return false
+}
+let f=match root.open(boot_slot.BOOTSTATE_PATH,uefi.OPEN_CREATE){
+ok(fh)=>fh
+err(_)=>{
+let _=root.close()
+return false
+}
+}
+let _=f.set_position(0)
+let bytes=boot_slot.encode_dual_fresh(s)
+let ok_w=match f.write(bytes){
+ok(n)=>n==boot_slot.DUAL_SIZE
+err(_)=>false
+}
+let _=file_flush(f)
+let _=f.close()
+let _=root.close()
+ok_w
+}
+/// Ping-pong single-copy write: writes ONLY the 64-byte record at `target_copy` (0 or 1)
+/// and flushes the file, leaving the previously committed copy untouched until flush completes.
+fn write_bootstate_copy(target_copy:Int,s:boot_slot.BootState)->Bool!ring0!unsafe{
+let root=match uefi.open_volume(){
+ok(r)=>r
+err(_)=>return false
+}
+let f=match root.open(boot_slot.BOOTSTATE_PATH,uefi.OPEN_WRITE){
+ok(fh)=>fh
+err(_)=>{
+match root.open(boot_slot.BOOTSTATE_PATH,uefi.OPEN_CREATE){
+ok(fh2)=>fh2
+err(_)=>{
+let _=root.close()
+return false
+}
+}
+}
+}
+let off:U64=if target_copy==1{boot_slot.RECORD_SIZE.to[U64]()}else{0}
+let pos_ok=match f.set_position(off){
+ok(_)=>true
+err(_)=>false
+}
+var ok_w=false
+if pos_ok{
+let rec=boot_slot.encode_record(s)
+ok_w=match f.write(rec){
+ok(n)=>n==boot_slot.RECORD_SIZE
+err(_)=>false
+}
+}
+let _=file_flush(f)
+let _=f.close()
+let _=root.close()
+ok_w
+}
+fn try_boot_slot_image(slot:U32)->Res[(),Str]!ring0!unsafe{
+try_boot_path(boot_slot.slot_efi_path(slot),false)
+}
+/// The recovery image (I3): the same kernel image as a slot, started with the load option `RECOVERY` so that it comes up in recovery mode.
+fn try_boot_recovery()->Res[(),Str]!ring0!unsafe{
+try_boot_path(RECOVERY_EFI_PATH,true)
+}
+/// Reads the PE image at `path` on the ESP into loader pages and starts it; it returns only when the image did not take over. With `recovery`
+/// the child gets the UTF-16 load option `RECOVERY` (`boot_parse.recovery` looks for it).
+fn try_boot_path(path:Str,recovery:Bool)->Res[(),Str]!ring0!unsafe{
+let root=match uefi.open_volume(){
+ok(r)=>r
+err(st)=>return err("open_volume={st}")
+}
+let f=match root.open(path,uefi.OPEN_READ){
+ok(fh)=>fh
+err(st)=>{
+let _=root.close()
+return err("open({path})={st}")
+}
+}
+let sz=match f.size(){
+ok(n)=>n
+err(st)=>{
+let _=f.close()
+let _=root.close()
+return err("size({path})={st}")
+}
+}
+if sz<64 or sz>67108864{
+let _=f.close()
+let _=root.close()
+return err("invalid_size({path}, sz={sz})")
+}
+let npages=(sz+4095)/4096
+let buf_pa=match uefi.allocate_pages(npages,uefi.LOADER_DATA){
+ok(pa)=>pa
+err(st)=>{
+let _=f.close()
+let _=root.close()
+return err("allocate_pages({npages})={st}")
+}
+}
+let _=f.set_position(0)
+var got_total=0
+while got_total<sz{
+let want=if sz-got_total>65536{65536}else{sz-got_total}
+match f.read_to(buf_pa+got_total.to[U64](),want){
+ok(got)=>{
+if got<=0{
+break
+}
+got_total+=got
+}
+err(st)=>{
+let _=f.close()
+let _=root.close()
+let _=uefi.free_pages(buf_pa,npages)
+return err("read_to({path})={st}")
+}
+}
+}
+let _=f.close()
+let _=root.close()
+if got_total<64{
+let _=uefi.free_pages(buf_pa,npages)
+return err("short_read({path}, got={got_total})")
+}
+unsafe{
+let p0:Ptr[U8]=Ptr.from_addr(buf_pa)
+if p0.offset(0).read()!=0x4D or p0.offset(1).read()!=0x5A{
+let _=uefi.free_pages(buf_pa,npages)
+return err("invalid_pe_header({path}, sz={got_total})")
+}
+let bs=uefi.boot_services()
+let handle_out:Ptr[U64]=Ptr.alloc(1)
+handle_out.write(0)
+let load_st=call_uefi6(bs.load_image.addr(),0,uefi.image_handle(),0,buf_pa,got_total.to[U64](),handle_out.addr())
+let child_handle=handle_out.read()
+handle_out.free()
+if load_st>=uefi.ERROR_BIT or child_handle==0{
+let _=uefi.free_pages(buf_pa,npages)
+return err("LoadImage({path})=0x{load_st.hex()}")
+}
+// Propagate parent's ESP device_handle to child LoadedImage so the kernel can read \SQDIR001\*.elf
+match uefi.loaded_image(){
+ok(parent_li)=>{
+match uefi.handle_protocol(child_handle,uefi.loaded_image_guid()){
+ok(child_li_addr)=>{
+let p_cli:Ptr[uefi.LoadedImage]=Ptr.from_addr(child_li_addr)
+let cli=p_cli.read()
+var opt_size:U32=cli.load_options_size
+var opt_pa:U64=cli.load_options
+if recovery{
+// "RECOVERY" in UTF-16LE with a terminating NUL, in a page the child can read
+match uefi.allocate_pages(1,uefi.LOADER_DATA){
+ok(pa)=>{
+let ob:Ptr[U8]=Ptr.from_addr(pa)
+var oi=0
+while oi<18{
+ob.offset(oi).write(0)
+oi+=1
+}
+let word="RECOVERY"
+var ci=0
+while ci<8{
+ob.offset(ci*2).write(word.byte_at(ci).to[U8]())
+ci+=1
+}
+opt_size=18
+opt_pa=pa
+}
+err(_)=>{}
+}
+}
+let patched=uefi.LoadedImage{revision:cli.revision,parent_handle:cli.parent_handle,system_table:cli.system_table,device_handle:parent_li.device_handle,file_path:cli.file_path,reserved:cli.reserved,load_options_size:opt_size,load_options:opt_pa,image_base:cli.image_base,image_size:cli.image_size,image_code_type:cli.image_code_type,image_data_type:cli.image_data_type,unload:cli.unload}
+p_cli.write(patched)
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+let exit_sz:Ptr[U64]=Ptr.alloc(1)
+let exit_data:Ptr[U64]=Ptr.alloc(1)
+exit_sz.write(0)
+exit_data.write(0)
+let start_st=call_uefi6(bs.start_image.addr(),child_handle,exit_sz.addr(),exit_data.addr(),0,0,0)
+exit_sz.free()
+exit_data.free()
+// If StartImage returned (kernel did not take over or returned error), unload and report failure
+let _=call_uefi6(bs.unload_image.addr(),child_handle,0,0,0,0,0)
+let _=uefi.free_pages(buf_pa,npages)
+err("StartImage({path})=0x{start_st.hex()}")
+}
+}
+/// Both slots are bad: start `\EFI\Siqod\RECOVERY.EFI` when it is on the ESP (`SLOT_RECOVERY_BOOT`), else stop with the code `0x2E`.
+fn boot_recovery_or_halt()!ring0!unsafe{
+boot_log("SLOT_RECOVERY_BOOT path={RECOVERY_EFI_PATH}")
+match try_boot_recovery(){
+ok(_)=>return
+err(reason)=>boot_log("[BOOT] SLOT_RECOVERY_FAIL reason={reason}")
+}
+boot_log("[BOOT] System halted safely.")
+halt_failed()
+}
+@arena(8388608)
+pub fn main()!ring0!unsafe{
+unsafe{
+uefi.disable_stack_check()
+com1_init()
+boot_log("[BOOT] SiqodOS A/B Bootloader Root (I1)")
+let var_guid=uefi.guid(boot_slot.VAR_GUID_STR)
+// 1. Read & decode dual-copy \EFI\Siqod\BOOTSTATE
+let raw_state:List[U8]=match uefi.read_file(boot_slot.BOOTSTATE_PATH){
+ok(bs)=>bs
+err(_)=>[]
+}
+let dec=boot_slot.decode_dual(raw_state)
+var state=dec.state
+var next_copy=dec.next_write_copy
+if dec.fell_back_to_default{
+boot_log("[BOOT] BOOTSTATE_DEFAULT reason=missing_or_corrupt active=a tries={state.slot_a_tries}")
+if write_bootstate_fresh(state){
+next_copy=1
+}else{
+boot_log("[BOOT] WARN: could not initialize BOOTSTATE on ESP (read-only?)")
+}
+}else if dec.valid_copies==1{
+boot_log("[BOOT] BOOTSTATE_RECOVERED valid_copy={dec.active_copy} seq={state.seq}")
+}
+// 2. Apply pending good-boot confirmation from UEFI NV variable (set by kernel on SHELL_READY)
+match uefi.get_variable(boot_slot.VAR_CONFIRM_NAME,var_guid){
+ok(v)=>{
+match boot_slot.decode_confirm(v.data){
+ok(cfm)=>{
+if cfm.slot==state.last_booted or cfm.seq==state.seq{
+state=boot_slot.mark_boot_good(state,cfm.slot)
+if write_bootstate_copy(next_copy,state){
+next_copy=if next_copy==0{1}else{0}
+}
+let _=uefi.set_variable(boot_slot.VAR_CONFIRM_NAME,var_guid,0,[])
+boot_log("SLOT_GOOD_COMMITTED slot={boot_slot.slot_name(cfm.slot)} seq={state.seq}")
+}
+}
+err(_)=>{
+let _=uefi.set_variable(boot_slot.VAR_CONFIRM_NAME,var_guid,0,[])
+}
+}
+}
+err(_)=>{}
+}
+// 3. Select boot slot, decrement tries if unconfirmed, persist BEFORE starting kernel
+var sel=boot_slot.select_boot_slot(state)
+var attempts=0
+while attempts<2{
+match sel.action{
+NoBootableSlot=>{
+if sel.dirty{
+let _=write_bootstate_copy(next_copy,sel.next_state)
+}
+boot_log("SLOT_BOOT_FAILED: both Slot A and Slot B are unbootable")
+boot_recovery_or_halt()
+return
+}
+Fallback(from_s,to_s)=>{
+state=sel.next_state
+if sel.dirty{
+if write_bootstate_copy(next_copy,state){
+next_copy=if next_copy==0{1}else{0}
+}
+}
+boot_log("SLOT_FALLBACK {boot_slot.slot_name(from_s)}->{boot_slot.slot_name(to_s)} seq={state.seq}")
+let ag_fb:U32=if boot_slot.slot_is_good(state,to_s){1}else{0}
+let active_rec=boot_slot.encode_confirm(to_s,state.seq,ag_fb)
+let attrs=uefi.VARIABLE_BOOTSERVICE_ACCESS|uefi.VARIABLE_RUNTIME_ACCESS
+let _=uefi.set_variable(boot_slot.VAR_ACTIVE_NAME,var_guid,attrs,active_rec)
+boot_log("SLOT_BOOT slot={boot_slot.slot_name(to_s)} seq={state.seq} a_good={state.slot_a_good} a_tries={state.slot_a_tries} b_good={state.slot_b_good} b_tries={state.slot_b_tries}")
+match try_boot_slot_image(to_s){
+ok(_)=>return
+err(reason)=>{
+boot_log("[BOOT] SLOT_LOAD_FAIL slot={boot_slot.slot_name(to_s)} reason={reason}")
+sel=boot_slot.on_slot_load_failed(state,to_s)
+}
+}
+}
+Boot(chosen)=>{
+state=sel.next_state
+if sel.dirty{
+if write_bootstate_copy(next_copy,state){
+next_copy=if next_copy==0{1}else{0}
+}
+}
+let ag_cur:U32=if boot_slot.slot_is_good(state,chosen){1}else{0}
+let active_rec=boot_slot.encode_confirm(chosen,state.seq,ag_cur)
+let attrs=uefi.VARIABLE_BOOTSERVICE_ACCESS|uefi.VARIABLE_RUNTIME_ACCESS
+let _=uefi.set_variable(boot_slot.VAR_ACTIVE_NAME,var_guid,attrs,active_rec)
+boot_log("SLOT_BOOT slot={boot_slot.slot_name(chosen)} seq={state.seq} a_good={state.slot_a_good} a_tries={state.slot_a_tries} b_good={state.slot_b_good} b_tries={state.slot_b_tries}")
+match try_boot_slot_image(chosen){
+ok(_)=>return
+err(reason)=>{
+boot_log("[BOOT] SLOT_LOAD_FAIL slot={boot_slot.slot_name(chosen)} reason={reason}")
+sel=boot_slot.on_slot_load_failed(state,chosen)
+}
+}
+}
+}
+attempts+=1
+}
+boot_log("SLOT_BOOT_FAILED: both Slot A and Slot B failed to load")
+boot_recovery_or_halt()
+}
+}
