@@ -1,0 +1,83 @@
+// Tests of the X.509 chain verifier of `http_tls` (finding T12-02): validity dates, CA constraints, key usage, path length, extended key usage, the time policy.
+use pkg.http_tls
+use pkg.tls_fixtures
+fn chain_of(names:List[Str])->List[Bytes]{
+var out:List[Bytes]=[]
+for n in names{
+out.push(tls_fixtures.cert(n))
+}
+out
+}
+fn check(names:List[Str],host:Str,now:Opt[Int],insecure:Bool)->Res[http_tls.ParsedCert,Str]{
+http_tls.verify_chain_against_roots(chain_of(names),[tls_fixtures.cert("root")],host,now,insecure)
+}
+fn at_now(names:List[Str])->Res[http_tls.ParsedCert,Str]{
+check(names,"example.com",some(tls_fixtures.FIXTURE_NOW),false)
+}
+fn why(r:Res[http_tls.ParsedCert,Str])->Str{
+match r{
+ok(_)=>"accepted"
+err(e)=>e
+}
+}
+test"T12-02: the validity dates, basicConstraints and key usage are read from the DER"{
+let leaf=http_tls.parse_x509(tls_fixtures.cert("leaf_ok")).unwrap()
+assert leaf.not_before==1735689600
+assert leaf.not_after==2051222400
+assert not leaf.basic_seen
+assert leaf.path_len==-1
+assert leaf.key_usage==-1
+assert leaf.eku.len()==1
+let p0=http_tls.parse_x509(tls_fixtures.cert("inter_pl0")).unwrap()
+assert p0.basic_seen and p0.is_ca
+assert p0.path_len==0
+assert (p0.key_usage&0x04)!=0
+let nc=http_tls.parse_x509(tls_fixtures.cert("inter_nonca")).unwrap()
+assert nc.basic_seen and not nc.is_ca
+assert (nc.key_usage&0x04)==0 and (nc.key_usage&0x80)!=0
+let root=http_tls.parse_x509(tls_fixtures.cert("root")).unwrap()
+assert root.not_before==1577836800
+assert root.not_after==2840140800
+}
+test"T12-02: a good leaf passes directly under the root and through a CA intermediate"{
+assert at_now(["leaf_ok"]).is_ok()
+assert at_now(["leaf_via_ok","inter_ok"]).is_ok()
+// the certificates the server sends may come in any order after the leaf
+assert at_now(["leaf_via_sub","sub_pl1","inter_pl1"]).is_ok()
+assert at_now(["leaf_via_sub","inter_pl1","sub_pl1"]).is_ok()
+assert check(["leaf_ok"],"other.example",some(tls_fixtures.FIXTURE_NOW),false).is_err()
+}
+test"T12-02: an expired or not yet valid certificate is refused"{
+assert at_now(["leaf_expired"]).is_err()
+assert at_now(["leaf_future"]).is_err()
+assert at_now(["leaf_via_expired","inter_expired"]).is_err()
+// the same certificate is valid inside its own dates (2020-05-01) and not after them
+assert check(["leaf_expired"],"example.com",some(1588291200),false).is_ok()
+assert check(["leaf_expired"],"example.com",some(1700000000),false).is_err()
+}
+test"T12-02: an intermediate that is not a CA, has no keyCertSign or breaks the pathLenConstraint is refused"{
+assert at_now(["leaf_via_nonca","inter_nonca"]).is_err()
+assert at_now(["leaf_via_nokcs","inter_nokcs"]).is_err()
+assert at_now(["leaf_via_sub","sub_pl0","inter_pl0"]).is_err()
+assert at_now(["leaf_via_sub","sub_pl1","inter_pl1"]).is_ok()
+}
+test"T12-02: a leaf for client authentication only is refused"{
+assert at_now(["leaf_clientauth"]).is_err()
+}
+test"T12-02: with no trusted time the check fails closed unless insecure time is set"{
+let r=check(["leaf_ok"],"example.com",none,false)
+assert r.is_err()
+assert why(r).contains("no trusted time")
+assert check(["leaf_ok"],"example.com",none,true).is_ok()
+// the insecure option skips the dates only: the CA rules still hold
+assert check(["leaf_via_nonca","inter_nonca"],"example.com",none,true).is_err()
+assert check(["leaf_via_sub","sub_pl0","inter_pl0"],"example.com",none,true).is_err()
+assert check(["leaf_expired"],"example.com",none,true).is_ok()
+}
+test"T12-02: a leaf that is a trust anchor itself is a pin and still needs valid dates"{
+let root=tls_fixtures.cert("leaf_ok")
+assert http_tls.verify_chain_against_roots([root],[root],"example.com",some(tls_fixtures.FIXTURE_NOW),false).is_ok()
+let old=tls_fixtures.cert("leaf_expired")
+assert http_tls.verify_chain_against_roots([old],[old],"example.com",some(tls_fixtures.FIXTURE_NOW),false).is_err()
+assert http_tls.verify_chain_against_roots([old],[old],"example.com",none,false).is_err()
+}
