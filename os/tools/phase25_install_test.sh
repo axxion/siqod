@@ -585,7 +585,7 @@ echo "[4/5] Running installer scenarios (plan, install, SHA-256 identity, verify
 # S0: Raw device refusal
 OUT_DEV="$(run_installer plan /dev/sda 2>&1)"
 RC_DEV=$?
-if [ "$RC_DEV" -ne 3 ] || ! printf '%s\n' "$OUT_DEV" | grep -Fq "bu sürümde yalnız imaj dosyaları desteklenir"; then
+if [ "$RC_DEV" -ne 3 ] || ! printf '%s\n' "$OUT_DEV" | grep -Fq "only image files are supported in this version"; then
   echo "FAIL: S0 /dev/sda was not refused with exit 3 (rc=$RC_DEV)" >&2
   printf '%s\n' "$OUT_DEV" >&2
   exit 20
