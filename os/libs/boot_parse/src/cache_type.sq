@@ -1,0 +1,173 @@
+// Memory types of the processor (Intel SDM 3A 11.3, 11.11, 11.12) as plain functions: what the MTRRs say about an address, what the PAT entry of a page-table entry says, and how the
+// two combine. The kernel reads the registers (`IA32_MTRRCAP`, `IA32_MTRR_DEF_TYPE`, the variable pairs, `IA32_PAT`) and the entry that maps the framebuffer, and logs one line
+// (`FB_CACHE`), so that the first photo of a real screen says whether video memory is write-combined (fast) or uncached (every store a bus cycle). Nothing here changes a register.
+pub const UC:Int=0
+pub const WC:Int=1
+pub const WT:Int=4
+pub const WP:Int=5
+pub const WB:Int=6
+pub const UC_MINUS:Int=7
+/// Not a type of the processor: the MTRRs of the ranges that cover the address disagree in a way the manual leaves undefined.
+pub const MIXED:Int=255
+pub fn type_name(t:Int)->Str{
+if t==UC{
+"UC"
+}else if t==WC{
+"WC"
+}else if t==WT{
+"WT"
+}else if t==WP{
+"WP"
+}else if t==WB{
+"WB"
+}else if t==UC_MINUS{
+"UC-"
+}else if t==MIXED{
+"MIXED"
+}else{
+"?"
+}
+}
+/// One variable-range pair: `base` is `IA32_MTRR_PHYSBASEn` (type in bits 0..7, address from bit 12), `mask` is `IA32_MTRR_PHYSMASKn` (bit 11 valid, mask from bit 12).
+@derive(Eq,Show)
+pub struct VarRange{
+pub base:U64
+pub mask:U64
+}
+fn covers(r:VarRange,addr:U64)->Bool{
+if (r.mask&0x800)==0{
+return false
+}
+let m=r.mask&0x000FFFFFFFFFF000
+(addr&m)==(r.base&m)
+}
+/// The MTRR type of `addr` above 1 MiB (the fixed ranges are not consulted): `def_type` is `IA32_MTRR_DEF_TYPE` (bit 11 enables the MTRRs, bits 0..7 the default). Disabled MTRRs mean UC.
+/// Overlapping ranges: UC wins, then WT over WB; any other mix is `MIXED`.
+pub fn mtrr_type_at(addr:U64,def_type:U64,ranges:List[VarRange])->Int{
+if (def_type&0x800)==0{
+return UC
+}
+var found=false
+var t=0
+var i=0
+while i<ranges.len(){
+if covers(ranges[i],addr){
+let rt=(ranges[i].base&0xFF).to[Int]()
+if not found{
+t=rt
+found=true
+}else if rt==t{
+}else if rt==UC or t==UC{
+t=UC
+}else if (rt==WT and t==WB) or (rt==WB and t==WT){
+t=WT
+}else{
+t=MIXED
+}
+}
+i+=1
+}
+if found{
+t
+}else{
+(def_type&0xFF).to[Int]()
+}
+}
+/// The type of PAT entry `n` (0..7) in the 64-bit `IA32_PAT`.
+pub fn pat_entry(pat:U64,n:Int)->Int{
+((pat>>(n*8).to[U64]())&0xFF).to[Int]()
+}
+/// The PAT entry a page-table entry selects: `PWT` (bit 3), `PCD` (bit 4) and the PAT bit (`pat_bit`, bit 7 in a 4 KiB entry, bit 12 in a large one) make the index `PAT*4 + PCD*2 + PWT`.
+pub fn pat_index(entry:U64,pat_bit:Bool)->Int{
+let pwt=if (entry&0x8)!=0{1}else{0}
+let pcd=if (entry&0x10)!=0{2}else{0}
+let p=if pat_bit{4}else{0}
+p+pcd+pwt
+}
+/// The effective type from the MTRR type and the PAT type (SDM 3A table 11-7, the rows a framebuffer can have): a PAT of WC gives WC, UC gives UC, WB leaves the MTRR's type,
+/// UC- gives UC unless the MTRRs say WC, WT gives the MTRR's type for WT/WB and UC or WC otherwise; other combinations are `MIXED` ("see the manual").
+pub fn effective(mtrr:Int,pat:Int)->Int{
+if mtrr==MIXED{
+return MIXED
+}
+if pat==WC{
+return WC
+}
+if pat==UC{
+return UC
+}
+if pat==WB{
+return mtrr
+}
+if pat==UC_MINUS{
+if mtrr==WC{
+return WC
+}
+return UC
+}
+if pat==WT{
+if mtrr==UC or mtrr==WC{
+return mtrr
+}
+return WT
+}
+MIXED
+}
+test"mtrr_type_at: default type when no range covers, UC when the MTRRs are off"{
+assert mtrr_type_at(0x80000000,0xC06,[])==WB
+assert mtrr_type_at(0x80000000,0x006,[])==UC
+assert mtrr_type_at(0x80000000,0xC00,[])==UC
+}
+test"mtrr_type_at: a write-combining range for the framebuffer, a base and a mask in the manual's form"{
+// 256 MiB at 0xC0000000, write-combining: base 0xC0000001, mask 0xFFF0000800 (bit 11 valid)
+let fb=VarRange{base:0xC0000001,mask:0xFFF0000800}
+assert mtrr_type_at(0xC0000000,0xC06,[fb])==WC
+assert mtrr_type_at(0xC0800000,0xC06,[fb])==WC
+assert mtrr_type_at(0xD0000000,0xC06,[fb])==WB
+assert mtrr_type_at(0xBFFFF000,0xC06,[fb])==WB
+}
+test"mtrr_type_at: an invalid pair is ignored, overlapping ranges follow the manual"{
+let off=VarRange{base:0xC0000001,mask:0xFFF0000000}
+assert mtrr_type_at(0xC0000000,0xC06,[off])==WB
+let wb=VarRange{base:0x0000006,mask:0xFF00000800}
+let uc=VarRange{base:0xC0000000,mask:0xFFF0000800}
+assert mtrr_type_at(0xC0100000,0xC06,[uc,VarRange{base:0xC0000006,mask:0xFFF0000800}])==UC
+let wt=VarRange{base:0xC0000004,mask:0xFFF0000800}
+let wb2=VarRange{base:0xC0000006,mask:0xFFF0000800}
+assert mtrr_type_at(0xC0100000,0xC06,[wb2,wt])==WT
+let wc=VarRange{base:0xC0000001,mask:0xFFF0000800}
+assert mtrr_type_at(0xC0100000,0xC06,[wc,wb2])==MIXED
+assert wb.mask!=0 and uc.mask!=0
+}
+test"pat_index and pat_entry: the power-on PAT and one with a write-combining entry"{
+// power-on value: WB, WT, UC-, UC, WB, WT, UC-, UC
+let pat=0x0007040600070406
+assert pat_entry(pat,0)==WB
+assert pat_entry(pat,1)==WT
+assert pat_entry(pat,2)==UC_MINUS
+assert pat_entry(pat,3)==UC
+assert pat_entry(pat,7)==UC
+assert pat_index(0x83,false)==0
+assert pat_index(0x8B,false)==1
+assert pat_index(0x93,false)==2
+assert pat_index(0x9B,false)==3
+assert pat_index(0x83|0x80,true)==4
+assert pat_index(0x1000|0x93,true)==6
+let wc_pat=0x0007040600070106
+assert pat_entry(wc_pat,3)==UC
+assert pat_entry(wc_pat,1)==WC
+}
+test"effective: write-combining PAT beats an uncached range, WB takes the MTRR's type"{
+assert effective(UC,WC)==WC
+assert effective(WB,WC)==WC
+assert effective(UC,WB)==UC
+assert effective(WC,WB)==WC
+assert effective(WB,WB)==WB
+assert effective(WB,UC)==UC
+assert effective(WC,UC_MINUS)==WC
+assert effective(WB,UC_MINUS)==UC
+assert effective(WB,WT)==WT
+assert effective(UC,WT)==UC
+assert effective(MIXED,WB)==MIXED
+assert type_name(effective(UC,WC))=="WC"
+}
