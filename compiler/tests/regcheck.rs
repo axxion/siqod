@@ -180,3 +180,20 @@ fn park_checker_catches_all_six_mutants_and_passes_fuzz() {
     }
     assert!(out.contains("OK all"), "unexpected output:\n{out}");
 }
+
+/// A valid plan whose live value sits in frame slot 230 passes the checker: the cells of the upper XMM halves
+/// (`HIGH + XBASE + x`) must never collide with the cells of frame slots (`SBASE + slot`) of a large function.
+#[test]
+fn park_checker_keeps_large_frame_slots_apart_from_the_upper_xmm_halves() {
+    let work = common::scratch("regcheck-bigframe");
+    let script = common::root().join("compiler/tests/fuzz/park_fuzz.py");
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let o = std::process::Command::new(py)
+        .args([script.to_str().unwrap(), "--seed", common::siq().to_str().unwrap(), "--work", work.to_str().unwrap(), "--mode", "bigframe"])
+        .output()
+        .expect("failed to run park_fuzz.py");
+    let _ = std::fs::remove_dir_all(&work);
+    let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success(), "park_fuzz.py failed:\n{out}");
+    assert!(out.contains("OK bigframe"), "unexpected output:\n{out}");
+}

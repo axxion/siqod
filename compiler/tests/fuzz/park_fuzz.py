@@ -35,7 +35,7 @@ def main(argv):
         else:
             print(__doc__); return 2
     if not seed or not work:
-        print("usage: park_fuzz.py --seed SIQ_EXE --work DIR [--mode all|fuzz|valid|p01..p06] [--iters N]")
+        print("usage: park_fuzz.py --seed SIQ_EXE --work DIR [--mode all|fuzz|valid|bigframe|p01..p06] [--iters N]")
         return 2
     dst = os.path.join(work, "park_fuzz_pkg")
     if os.path.exists(dst):
