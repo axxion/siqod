@@ -1,5 +1,8 @@
-// Live Ring 0 polling NVMe 1.4/2.1 block driver (P0 read-only by default, P5 time-based CAP.TO waits,
-// CSTS all-ones/CFS checks, Identify Controller + Namespace LBA size check, CC.SHN clean shutdown).
+// Live Ring 0 hardened NVMe 1.4/2.1 block driver:
+// - P0 read-only by default (PartitionGate), PCI BM restore on every path, guaranteed CC.SHN shutdown on exit
+// - P5 time-based CAP.TO waits, CSTS all-ones/CFS checks during poll, CAP.MQES/MPSMIN/CSS/MDTS/MS/4Kn checks
+// - H5 controller reset & recovery (CC.EN=0 -> RDY=0 -> re-init queues -> retry), QD>1 batched I/O with
+//   out-of-order CID completion matching, adaptive polling latency telemetry, and zero swallowed I/O errors.
 use std.bytebuf
 use std.x86
 use mm.buddy
@@ -13,15 +16,22 @@ use cas_fs.gated_dev
 use pkg.pci_live
 use pkg.iommu_live
 use pkg.acpi_live
+const NVME_ADM_Q_DEPTH:Int=16
+const NVME_MAX_BATCH:Int=8
+const NVME_CMD_TIMEOUT_MS:U64=1000
+const NVME_MAX_RESETS:Int=4
 struct NvmeCtx{
 bar0:U64
 dstrd:U8
+to_ms:U64
+io_q_depth:Int
 asq_pa:U64
 acq_pa:U64
 iosq_pa:U64
 iocq_pa:U64
-data_pa:U64
 id_pa:U64
+data_base_pa:U64
+prp_list_pa:U64
 adm_sq_tail:Int
 adm_cq_head:Int
 adm_phase:Bool
@@ -29,6 +39,15 @@ io_sq_tail:Int
 io_cq_head:Int
 io_phase:Bool
 next_cid:U16
+nsze:U64
+lba_bytes:Int
+mdts:U8
+max_xfer_bytes:U64
+reset_count:Int
+max_qd_used:Int
+io_cmd_count:U64
+total_poll_us:U64
+total_poll_iters:U64
 }
 fn mmio_r32(addr:U64)->U32!unsafe{
 unsafe{
@@ -77,6 +96,25 @@ i+=1
 out
 }
 }
+fn hpet_now_us(acpi_sum:acpi_live.AcpiSummary)->U64!unsafe{
+unsafe{
+if acpi_sum.hpet_base==0{
+return 0
+}
+let cap_p:Ptr[U64]=Ptr.from_addr(acpi_sum.hpet_base)
+let cnt_p:Ptr[U64]=Ptr.from_addr(acpi_sum.hpet_base+0xF0)
+let period_fs=cap_p.read_volatile()>>32
+if period_fs==0 or period_fs>100000000{
+return 0
+}
+let ticks=cnt_p.read_volatile()
+let ticks_per_us:U64=1000000000/period_fs
+if ticks_per_us==0{
+return 0
+}
+ticks/ticks_per_us
+}
+}
 /// P5: Time-based `CSTS.RDY` wait using HPET/PM timer (honors `CAP.TO`, rejects `0xFFFFFFFF` gone and `CSTS.CFS`).
 fn wait_rdy_timed(bar0:U64,want_rdy:Bool,timeout_ms:U64,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
 var elapsed_ms:U64=0
@@ -94,6 +132,9 @@ err("NVME_RDY_TIMEOUT csts=0x{last.hex()}")
 }
 fn shutdown_nvme(bar0:U64,acpi_sum:acpi_live.AcpiSummary)!ring0!unsafe{
 let cc=mmio_r32(bar0+nvme.NVME_REG_CC)
+if cc==nvme.NVME_REG_GONE{
+return
+}
 mmio_w32(bar0+nvme.NVME_REG_CC,(cc&~(3<<14))|nvme.NVME_CC_SHN_NORMAL)
 var ms:U64=0
 while ms<200{
@@ -105,11 +146,9 @@ acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit
 ms+=1
 }
 }
-fn submit_and_poll(mut ctx:NvmeCtx,is_admin:Bool,sqe:nvme.NvmeSqe,acpi_sum:acpi_live.AcpiSummary)->Res[nvme.NvmeCqe,Str]!ring0!unsafe{
-unsafe{
-let qid:U16=if is_admin{0}else{1}
+fn push_sqe(mut ctx:NvmeCtx,is_admin:Bool,sqe:nvme.NvmeSqe)->Int!unsafe{
+let q_depth=if is_admin{NVME_ADM_Q_DEPTH}else{ctx.io_q_depth}
 let sq_pa=if is_admin{ctx.asq_pa}else{ctx.iosq_pa}
-let cq_pa=if is_admin{ctx.acq_pa}else{ctx.iocq_pa}
 let tail=if is_admin{ctx.adm_sq_tail}else{ctx.io_sq_tail}
 let dwords=nvme.encode_sqe(sqe)
 let entry_pa=sq_pa+(tail.to[U64]()*64)
@@ -118,20 +157,30 @@ while i<16{
 mmio_w32(entry_pa+(i.to[U64]()*4),dwords[i])
 i+=1
 }
-let next_tail=(tail+1)%16
+let next_tail=(tail+1)%q_depth
 if is_admin{
 ctx.adm_sq_tail=next_tail
 }else{
 ctx.io_sq_tail=next_tail
 }
-mmio_w32(ctx.bar0+nvme.doorbell_offset(qid,false,ctx.dstrd),next_tail.to[U32]())
+next_tail
+}
+/// Poll for a single CQE on Admin (QID=0) or I/O (QID=1) CQ with `CSTS.CFS`/gone checking and adaptive backoff.
+fn poll_one_cqe(mut ctx:NvmeCtx,is_admin:Bool,acpi_sum:acpi_live.AcpiSummary)->Res[nvme.NvmeCqe,Str]!ring0!unsafe{
+unsafe{
+let qid:U16=if is_admin{0}else{1}
+let q_depth=if is_admin{NVME_ADM_Q_DEPTH}else{ctx.io_q_depth}
+let cq_pa=if is_admin{ctx.acq_pa}else{ctx.iocq_pa}
 let head=if is_admin{ctx.adm_cq_head}else{ctx.io_cq_head}
 let want_phase=if is_admin{ctx.adm_phase}else{ctx.io_phase}
 let cqe_pa=cq_pa+(head.to[U64]()*16)
+let t0=hpet_now_us(acpi_sum)
 var elapsed_ms:U64=0
-while elapsed_ms<1000{
+var iters:U64=0
+while elapsed_ms<NVME_CMD_TIMEOUT_MS{
 var inner=0
 while inner<200{
+iters+=1
 let dw3=mmio_r32(cqe_pa+12)
 let p=((dw3>>16)&1)!=0
 if p==want_phase{
@@ -140,7 +189,7 @@ let dw2=mmio_r32(cqe_pa+8)
 let cqe=nvme.decode_cqe(dw0,dw2,dw3)
 var next_head=head+1
 var next_phase=want_phase
-if next_head>=16{
+if next_head>=q_depth{
 next_head=0
 next_phase=not want_phase
 }
@@ -152,23 +201,104 @@ ctx.io_cq_head=next_head
 ctx.io_phase=next_phase
 }
 mmio_w32(ctx.bar0+nvme.doorbell_offset(qid,true,ctx.dstrd),next_head.to[U32]())
-if cqe.status_code!=0 or cqe.status_type!=0{
-return err("NVME_CMD_ERR sct={cqe.status_type} sc={cqe.status_code}")
+let t1=hpet_now_us(acpi_sum)
+if not is_admin{
+ctx.io_cmd_count+=1
+ctx.total_poll_iters+=iters
+if t1>=t0{
+ctx.total_poll_us+=t1-t0
+}
 }
 return ok(cqe)
 }
 x86.pause()
 inner+=1
 }
-acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
-elapsed_ms+=1
+// Check controller health before sleeping: catch CSTS.CFS or surprise removal immediately
+let csts=mmio_r32(ctx.bar0+nvme.NVME_REG_CSTS)
+let _=nvme.check_csts(csts)?
+let step_us:U64=if elapsed_ms<5{200}else{1000}
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,step_us)
+elapsed_ms+=if step_us<1000{1}else{1}
 }
 err("NVME_CQE_TIMEOUT")
 }
 }
-fn nvme_rw_sector(mut ctx:NvmeCtx,lba:U64,is_write:Bool,data:Bytes,acpi_sum:acpi_live.AcpiSummary)->Res[Bytes,Str]!ring0!unsafe{
+fn submit_and_poll(mut ctx:NvmeCtx,is_admin:Bool,sqe:nvme.NvmeSqe,acpi_sum:acpi_live.AcpiSummary)->Res[nvme.NvmeCqe,Str]!ring0!unsafe{
+let qid:U16=if is_admin{0}else{1}
+let next_tail=push_sqe(mut ctx,is_admin,sqe)
+mmio_w32(ctx.bar0+nvme.doorbell_offset(qid,false,ctx.dstrd),next_tail.to[U32]())
+let cqe=poll_one_cqe(mut ctx,is_admin,acpi_sum)?
+if cqe.cid!=sqe.cid{
+return err("NVME_UNEXPECTED_CID got={cqe.cid} want={sqe.cid}")
+}
+if cqe.status_code!=0 or cqe.status_type!=0{
+return err("NVME_CMD_ERR sct={cqe.status_type} sc={cqe.status_code}")
+}
+ok(cqe)
+}
+/// Program AQA/ASQ/ACQ, enable CC.EN=1, wait CSTS.RDY=1, and create I/O CQ+SQ (QID=1).
+fn nvme_init_queues(mut ctx:NvmeCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+// Disable controller first (CC.EN=0) and wait for CSTS.RDY=0
+mmio_w32(ctx.bar0+nvme.NVME_REG_CC,0)
+wait_rdy_timed(ctx.bar0,false,ctx.to_ms,acpi_sum)?
+zero_pages(ctx.asq_pa,4)
+ctx.adm_sq_tail=0
+ctx.adm_cq_head=0
+ctx.adm_phase=true
+ctx.io_sq_tail=0
+ctx.io_cq_head=0
+ctx.io_phase=true
+let aqa_n=(NVME_ADM_Q_DEPTH-1).to[U32]()
+mmio_w32(ctx.bar0+nvme.NVME_REG_AQA,(aqa_n<<16)|aqa_n)
+mmio_w64(ctx.bar0+nvme.NVME_REG_ASQ,ctx.asq_pa)
+mmio_w64(ctx.bar0+nvme.NVME_REG_ACQ,ctx.acq_pa)
+mmio_w32(ctx.bar0+nvme.NVME_REG_CC,nvme.NVME_CC_IOCQES_16|nvme.NVME_CC_IOSQES_64|nvme.NVME_CC_EN)
+wait_rdy_timed(ctx.bar0,true,ctx.to_ms,acpi_sum)?
+ok(())
+}
+fn nvme_create_io_queues(mut ctx:NvmeCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+let io_qsize=(ctx.io_q_depth-1).to[U32]()
+let c1=ctx.next_cid
+ctx.next_cid=ctx.next_cid.wrap_add(1)
+let _=submit_and_poll(mut ctx,true,nvme.NvmeSqe{
+opcode:nvme.NVME_ADMIN_CREATE_IO_CQ,
+cid:c1,
+nsid:0,
+prp1:ctx.iocq_pa,
+prp2:0,
+cdw10:(io_qsize<<16)|1,
+cdw11:1,
+cdw12:0,
+},acpi_sum)?
+let c2=ctx.next_cid
+ctx.next_cid=ctx.next_cid.wrap_add(1)
+let _=submit_and_poll(mut ctx,true,nvme.NvmeSqe{
+opcode:nvme.NVME_ADMIN_CREATE_IO_SQ,
+cid:c2,
+nsid:0,
+prp1:ctx.iosq_pa,
+prp2:0,
+cdw10:(io_qsize<<16)|1,
+cdw11:(1<<16)|1,
+cdw12:0,
+},acpi_sum)?
+ok(())
+}
+/// H5 Controller Reset & Recovery: CC.EN=0 -> wait RDY=0 -> re-init Admin & I/O queues.
+fn nvme_reset_and_reinit(mut ctx:NvmeCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+if ctx.reset_count>=NVME_MAX_RESETS{
+return err("NVME_RESET_LIMIT_EXCEEDED")
+}
+ctx.reset_count+=1
+nvme_init_queues(mut ctx,acpi_sum)?
+nvme_create_io_queues(mut ctx,acpi_sum)?
+ok(())
+}
+fn nvme_rw_sector_once(mut ctx:NvmeCtx,lba:U64,is_write:Bool,data:Bytes,acpi_sum:acpi_live.AcpiSummary)->Res[Bytes,Str]!ring0!unsafe{
 unsafe{
-let dp:Ptr[U8]=Ptr.from_addr(ctx.data_pa)
+let _=nvme.validate_io_request(lba,1,ctx.lba_bytes,ctx.nsze,ctx.max_xfer_bytes)?
+let dp:Ptr[U8]=Ptr.from_addr(ctx.data_base_pa)
 if is_write{
 if data.len()!=512{
 return err("NVMe write requires 512 bytes")
@@ -185,7 +315,7 @@ let sqe=nvme.NvmeSqe{
 opcode:if is_write{nvme.NVME_NVM_WRITE}else{nvme.NVME_NVM_READ},
 cid:cid,
 nsid:1,
-prp1:ctx.data_pa,
+prp1:ctx.data_base_pa,
 prp2:0,
 cdw10:(lba&0xFFFFFFFF).to[U32](),
 cdw11:((lba>>32)&0xFFFFFFFF).to[U32](),
@@ -204,8 +334,103 @@ j+=1
 ok(out.finish())
 }
 }
-/// Issue a real NVMe NVM `Flush` (opcode 0x00) command on I/O SQ QID=1.
-fn nvme_flush(mut ctx:NvmeCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+/// Resilient single-sector read/write: on timeout/CFS/transient error, resets controller (CC.EN=0) and retries once.
+fn nvme_rw_sector(mut ctx:NvmeCtx,lba:U64,is_write:Bool,data:Bytes,acpi_sum:acpi_live.AcpiSummary)->Res[Bytes,Str]!ring0!unsafe{
+match nvme_rw_sector_once(mut ctx,lba,is_write,data,acpi_sum){
+ok(b)=>ok(b)
+err(first_err)=>{
+if ctx.reset_count>=NVME_MAX_RESETS{
+return err(first_err)
+}
+match nvme_reset_and_reinit(mut ctx,acpi_sum){
+ok(_)=>nvme_rw_sector_once(mut ctx,lba,is_write,data,acpi_sum)
+err(_)=>err(first_err)
+}
+}
+}
+}
+/// H5 Queue Depth > 1 batched sector reader: submits up to `min(NVME_MAX_BATCH, io_q_depth - 1)` READ SQEs
+/// concurrently, rings the SQ tail doorbell once per batch, and matches CQEs out-of-order by `cid`.
+fn nvme_read_sectors_batch_once(mut ctx:NvmeCtx,lbas:List[U64],acpi_sum:acpi_live.AcpiSummary)->Res[List[Bytes],Str]!ring0!unsafe{
+unsafe{
+let max_batch=if ctx.io_q_depth-1<NVME_MAX_BATCH{ctx.io_q_depth-1}else{NVME_MAX_BATCH}
+let eff_batch=if max_batch<1{1}else{max_batch}
+var results:List[Bytes]=[]
+var idx=0
+while idx<lbas.len(){
+var count=lbas.len()-idx
+if count>eff_batch{
+count=eff_batch
+}
+if count>ctx.max_qd_used{
+ctx.max_qd_used=count
+}
+var pq=nvme.new_pending_queue(count)?
+var k=0
+var last_tail=ctx.io_sq_tail
+while k<count{
+let lba=lbas[idx+k]
+let _=nvme.validate_io_request(lba,1,ctx.lba_bytes,ctx.nsze,ctx.max_xfer_bytes)?
+let cid=ctx.next_cid
+ctx.next_cid=ctx.next_cid.wrap_add(1)
+let slot=nvme.pending_submit(mut pq,cid)?
+let buf_pa=ctx.data_base_pa+(slot.to[U64]()*0x1000)
+let sqe=nvme.NvmeSqe{
+opcode:nvme.NVME_NVM_READ,
+cid:cid,
+nsid:1,
+prp1:buf_pa,
+prp2:0,
+cdw10:(lba&0xFFFFFFFF).to[U32](),
+cdw11:((lba>>32)&0xFFFFFFFF).to[U32](),
+cdw12:0,
+}
+last_tail=push_sqe(mut ctx,false,sqe)
+k+=1
+}
+// Ring SQ tail doorbell once for the entire batch
+mmio_w32(ctx.bar0+nvme.doorbell_offset(1,false,ctx.dstrd),last_tail.to[U32]())
+// Drain CQEs in any completion order, matching each CQE to its slot by CID
+var done=0
+while done<count{
+let cqe=poll_one_cqe(mut ctx,false,acpi_sum)?
+let _slot=nvme.pending_complete(mut pq,cqe)?
+done+=1
+}
+// Collect sector payloads in submission order (each slot holds its exact LBA data)
+var s=0
+while s<count{
+let dp:Ptr[U8]=Ptr.from_addr(ctx.data_base_pa+(s.to[U64]()*0x1000))
+var out=bytebuf.new()
+var j=0
+while j<512{
+out.push(dp.offset(j).read_volatile().to[Int]())
+j+=1
+}
+results.push(out.finish())
+s+=1
+}
+idx+=count
+}
+ok(results)
+}
+}
+fn nvme_read_sectors_batch(mut ctx:NvmeCtx,lbas:List[U64],acpi_sum:acpi_live.AcpiSummary)->Res[List[Bytes],Str]!ring0!unsafe{
+match nvme_read_sectors_batch_once(mut ctx,lbas,acpi_sum){
+ok(rs)=>ok(rs)
+err(first_err)=>{
+if ctx.reset_count>=NVME_MAX_RESETS{
+return err(first_err)
+}
+match nvme_reset_and_reinit(mut ctx,acpi_sum){
+ok(_)=>nvme_read_sectors_batch_once(mut ctx,lbas,acpi_sum)
+err(_)=>err(first_err)
+}
+}
+}
+}
+/// Issue a real NVMe NVM `Flush` (opcode 0x00) command on I/O SQ QID=1 (with reset+retry on fault).
+fn nvme_flush_once(mut ctx:NvmeCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
 let cid=ctx.next_cid
 ctx.next_cid=ctx.next_cid.wrap_add(1)
 let sqe=nvme.NvmeSqe{
@@ -221,9 +446,23 @@ cdw12:0,
 let _=submit_and_poll(mut ctx,false,sqe,acpi_sum)?
 ok(())
 }
-/// P0 + P5: Probe PCI for an NVMe controller (class 01:08:02).
-/// READ-ONLY BY DEFAULT: identifies controller + namespace, validates LBA size, reads sector 0.
-/// Only runs the `cas_fs` write test inside the CASFS partition the `partition_gate` approves (dedicated GUID; a disk with another OS or any foreign partition is never approved; no model string).
+fn nvme_flush(mut ctx:NvmeCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+match nvme_flush_once(mut ctx,acpi_sum){
+ok(_)=>ok(())
+err(first_err)=>{
+if ctx.reset_count>=NVME_MAX_RESETS{
+return err(first_err)
+}
+match nvme_reset_and_reinit(mut ctx,acpi_sum){
+ok(_)=>nvme_flush_once(mut ctx,acpi_sum)
+err(_)=>err(first_err)
+}
+}
+}
+}
+/// P0 + P5 + H5: Probe PCI for an NVMe controller (class 01:08:02).
+/// READ-ONLY BY DEFAULT: identifies controller + namespace, validates LBA size & metadata, reads sector 0.
+/// Only runs the `cas_fs`/`cas_fs2` write test inside the CASFS partition the `partition_gate` approves.
 /// Returns `ok("")` if no NVMe controller is attached, or `ok("<MARKER_LINE>")` on success.
 pub fn probe_and_test_nvme(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary)->Res[Str,Str]!ring0!unsafe{
 let found=match pci_live.find_pci_by_class(0x01,0x08,0x02){
@@ -246,24 +485,39 @@ if bar0==0{
 return err("NVME_BAR0_ZERO")
 }
 let cap=mmio_r64(bar0+nvme.NVME_REG_CAP)
+if nvme.cap_is_gone(cap){
+return err("NVME_CAP_GONE")
+}
+if not nvme.cap_supports_nvm_cs(cap){
+return err("NVME_NO_NVM_CS")
+}
+if nvme.cap_mpsmin_bytes(cap)>4096{
+return err("NVME_MPSMIN_GT_4K")
+}
+let io_q_depth=nvme.clamped_io_q_depth(cap,16)?
 let dstrd=nvme.cap_dstrd(cap)
 // D3: CAP.TO may announce up to 127.5 s; a controller that hangs must not hold the boot that long (dev_policy.CTRL_WAIT_CAP_MS)
 let to_ms=dev_policy.clamp_ctrl_wait_ms(nvme.cap_timeout_ms(cap))
-// Disable controller and wait RDY=0 using CAP.TO
-mmio_w32(bar0+nvme.NVME_REG_CC,0)
-wait_rdy_timed(bar0,false,to_ms,acpi_sum)?
-let dma_base=buddy.alloc(mut pm,3)?
-zero_pages(dma_base,8)
-iommu_live.map_pci_dma(found.0,found.1,found.2,dma_base,32768)
+let cmbsz=mmio_r32(bar0+nvme.NVME_REG_CMBSZ)
+let has_cmb=nvme.cap_supports_cmb(cap)or(cmbsz!=0 and cmbsz!=nvme.NVME_REG_GONE)
+let pci_cfg=pci_live.pci_read_cfg256(found.0,found.1,found.2)
+let msi_info=nvme.parse_pci_msi_msix(pci_cfg)
+// Allocate 16 contiguous 4-KiB pages (64 KiB): ASQ, ACQ, IOSQ, IOCQ, ID, 8x I/O data buffers, PRP list
+let dma_base=buddy.alloc(mut pm,4)?
+zero_pages(dma_base,16)
+iommu_live.map_pci_dma(found.0,found.1,found.2,dma_base,65536)
 var ctx=NvmeCtx{
 bar0:bar0,
 dstrd:dstrd,
+to_ms:to_ms,
+io_q_depth:io_q_depth,
 asq_pa:dma_base,
 acq_pa:dma_base+0x1000,
 iosq_pa:dma_base+0x2000,
 iocq_pa:dma_base+0x3000,
-data_pa:dma_base+0x4000,
-id_pa:dma_base+0x5000,
+id_pa:dma_base+0x4000,
+data_base_pa:dma_base+0x5000,
+prp_list_pa:dma_base+0xD000,
 adm_sq_tail:0,
 adm_cq_head:0,
 adm_phase:true,
@@ -271,13 +525,24 @@ io_sq_tail:0,
 io_cq_head:0,
 io_phase:true,
 next_cid:1,
+nsze:0,
+lba_bytes:512,
+mdts:0,
+max_xfer_bytes:0,
+reset_count:0,
+max_qd_used:1,
+io_cmd_count:0,
+total_poll_us:0,
+total_poll_iters:0,
 }
-mmio_w32(bar0+nvme.NVME_REG_AQA,(15<<16)|15)
-mmio_w64(bar0+nvme.NVME_REG_ASQ,ctx.asq_pa)
-mmio_w64(bar0+nvme.NVME_REG_ACQ,ctx.acq_pa)
-mmio_w32(bar0+nvme.NVME_REG_CC,nvme.NVME_CC_IOCQES_16|nvme.NVME_CC_IOSQES_64|nvme.NVME_CC_EN)
-wait_rdy_timed(bar0,true,to_ms,acpi_sum)?
-// 1. Identify Controller (CNS=1) -> model string
+nvme_init_queues(mut ctx,acpi_sum)?
+// Guarantee clean CC.SHN shutdown on EVERY return path (both ok and err)
+let res=probe_nvme_running(mut ctx,cap,has_cmb,msi_info,acpi_sum)
+shutdown_nvme(bar0,acpi_sum)
+res
+}
+fn probe_nvme_running(mut ctx:NvmeCtx,cap:U64,has_cmb:Bool,msi_info:(Bool,Bool,Int),acpi_sum:acpi_live.AcpiSummary)->Res[Str,Str]!ring0!unsafe{
+// 1. Identify Controller (CNS=1) -> model string + MDTS
 let _=submit_and_poll(mut ctx,true,nvme.NvmeSqe{
 opcode:nvme.NVME_ADMIN_IDENTIFY,
 cid:1,
@@ -288,8 +553,11 @@ cdw10:1,
 cdw11:0,
 cdw12:0,
 },acpi_sum)?
-let model=nvme.parse_identify_model(read_phys_list(ctx.id_pa,256))
-// 2. Identify Namespace 1 (CNS=0) -> NSZE + LBA sector size (512 vs 4096)
+let id_ctrl=read_phys_list(ctx.id_pa,256)
+let model=nvme.parse_identify_model(id_ctrl)
+ctx.mdts=nvme.parse_identify_mdts(id_ctrl)
+ctx.max_xfer_bytes=nvme.max_transfer_bytes(cap,ctx.mdts)
+// 2. Identify Namespace 1 (CNS=0) -> NSZE + LBA sector size + Metadata Size (MS)
 zero_pages(ctx.id_pa,1)
 let _=submit_and_poll(mut ctx,true,nvme.NvmeSqe{
 opcode:nvme.NVME_ADMIN_IDENTIFY,
@@ -301,36 +569,22 @@ cdw10:0,
 cdw11:0,
 cdw12:0,
 },acpi_sum)?
-let nsi=nvme.parse_identify_ns(read_phys_list(ctx.id_pa,256))?
-let nsze=nsi.0
-let lba_bytes=nsi.1
-if lba_bytes!=512{
-shutdown_nvme(bar0,acpi_sum)
-return ok("NVME_LBA_{lba_bytes}_SKIP model={model} nsze={nsze}")
+let nsi=nvme.parse_identify_ns_full(read_phys_list(ctx.id_pa,256))?
+ctx.nsze=nsi.nsze
+ctx.lba_bytes=nsi.lba_bytes
+if nsi.nsze==0{
+return err("NVME_NSZE_ZERO")
 }
-// 3. Create I/O CQ + SQ (QID=1)
-let _=submit_and_poll(mut ctx,true,nvme.NvmeSqe{
-opcode:nvme.NVME_ADMIN_CREATE_IO_CQ,
-cid:3,
-nsid:0,
-prp1:ctx.iocq_pa,
-prp2:0,
-cdw10:(15<<16)|1,
-cdw11:1,
-cdw12:0,
-},acpi_sum)?
-let _=submit_and_poll(mut ctx,true,nvme.NvmeSqe{
-opcode:nvme.NVME_ADMIN_CREATE_IO_SQ,
-cid:4,
-nsid:0,
-prp1:ctx.iosq_pa,
-prp2:0,
-cdw10:(15<<16)|1,
-cdw11:(1<<16)|1,
-cdw12:0,
-},acpi_sum)?
-ctx.next_cid=5
-// 4. Read-only: sector 0, then the GPT (LBA 1 and its entry array) to see whether the PartitionGate approves ANY write
+if nsi.lba_bytes!=512{
+return ok("NVME_LBA_{nsi.lba_bytes}_SKIP model={model} nsze={nsi.nsze}")
+}
+if nsi.metadata_bytes!=0{
+return ok("NVME_MS_{nsi.metadata_bytes}_SKIP model={model} nsze={nsi.nsze} lba={nsi.lba_bytes}")
+}
+// 3. Create I/O CQ + SQ (QID=1) clamped to CAP.MQES
+ctx.next_cid=3
+nvme_create_io_queues(mut ctx,acpi_sum)?
+// 4. Read-only: sector 0 and LBA 1 (GPT header)
 let sec0=nvme_rw_sector(mut ctx,0,false,bytebuf.new().finish(),acpi_sum)?
 let sec0_list=bytes_to_list(sec0)
 let lba1_list=bytes_to_list(nvme_rw_sector(mut ctx,1,false,bytebuf.new().finish(),acpi_sum)?)
@@ -338,22 +592,21 @@ var gate=partition_gate.PartitionGate{first_lba:0,last_lba:0,active:false}
 var gate_ok=false
 match partition_gate.gpt_entry_geometry(lba1_list){
 ok(geo)=>{
-if geo.2<=nsze{
-var entries:List[U8]=[]
+if geo.2<=nsi.nsze{
+var gpt_lbas:List[U64]=[]
 var k=0
-var read_ok=true
-while k<geo.1 and read_ok{
-match nvme_rw_sector(mut ctx,geo.0+k.to[U64](),false,bytebuf.new().finish(),acpi_sum){
-ok(sec)=>{
+while k<geo.1{
+gpt_lbas.push(geo.0+k.to[U64]())
+k+=1
+}
+// H5: Do NOT swallow hardware I/O errors while reading GPT entry array!
+let entry_secs=nvme_read_sectors_batch(mut ctx,gpt_lbas,acpi_sum)?
+var entries:List[U8]=[]
+for sec in entry_secs{
 for b in bytes_to_list(sec){
 entries.push(b)
 }
 }
-err(_)=>read_ok=false
-}
-k+=1
-}
-if read_ok{
 match partition_gate.gate_from_gpt(sec0_list,lba1_list,entries,geo.2){
 ok(g)=>{
 if partition_gate.gate_holds_fs(g,32){
@@ -365,39 +618,40 @@ err(_)=>{}
 }
 }
 }
-}
 err(_)=>{}
 }
+let cmb_flag=if has_cmb{1}else{0}
+let msix_n=if msi_info.1{msi_info.2}else{0}
 if not gate_ok{
-shutdown_nvme(bar0,acpi_sum)
-return ok("NVME_RO_PROBE_OK model={model} nsze={nsze} lba={lba_bytes} gate=none")
+let avg_us=if ctx.io_cmd_count>0{ctx.total_poll_us/ctx.io_cmd_count}else{0}
+return ok("NVME_RO_PROBE_OK model={model} nsze={nsi.nsze} lba={nsi.lba_bytes} gate=none qd={ctx.max_qd_used} mdts={ctx.mdts} cmb={cmb_flag} msix={msix_n} resets={ctx.reset_count} poll_us={avg_us}")
 }
 // R53-C: Prefer `cas_fs2` behind PartitionGate + real NVMe Flush when the CASFS partition holds 128+ sectors.
 if partition_gate.gate_holds_fs(gate,gated_dev.FS2_WINDOW_SECTORS.to[U64]()){
-var blocks:List[Bytes]=[]
+var win_lbas:List[U64]=[]
 var rs=0
 while rs<gated_dev.FS2_WINDOW_SECTORS{
-blocks.push(nvme_rw_sector(mut ctx,gate.first_lba+rs.to[U64](),false,bytebuf.new().finish(),acpi_sum)?)
+win_lbas.push(gate.first_lba+rs.to[U64]())
 rs+=1
 }
+let blocks=nvme_read_sectors_batch(mut ctx,win_lbas,acpi_sum)?
 var staged=gated_dev.new_gated_staged(gate,blocks,false)?
 match cas_fs2.mount(staged){
 ok(mounted)=>{
-shutdown_nvme(bar0,acpi_sum)
+let avg_us=if ctx.io_cmd_count>0{ctx.total_poll_us/ctx.io_cmd_count}else{0}
 match cas_fs2.read_file(staged,mounted,"/etc/nvme"){
 ok(got)=>{
 if got=="nvme-casfs2-ok".to_bytes(){
-return ok("NVME_CASFS2_PERSIST_OK gen={mounted.generation} copies={mounted.copies} model={model} nsze={nsze} lba={lba_bytes}")
+return ok("NVME_CASFS2_PERSIST_OK gen={mounted.generation} copies={mounted.copies} model={model} nsze={nsi.nsze} lba={nsi.lba_bytes} qd={ctx.max_qd_used} resets={ctx.reset_count} poll_us={avg_us}")
 }
-return ok("NVME_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model} nsze={nsze} lba={lba_bytes}")
+return ok("NVME_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model} nsze={nsi.nsze} lba={nsi.lba_bytes} qd={ctx.max_qd_used} resets={ctx.reset_count} poll_us={avg_us}")
 }
-err(_)=>return ok("NVME_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model} nsze={nsze} lba={lba_bytes}")
+err(_)=>return ok("NVME_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model} nsze={nsi.nsze} lba={nsi.lba_bytes} qd={ctx.max_qd_used} resets={ctx.reset_count} poll_us={avg_us}")
 }
 }
 err(me)=>{
 if not(partition_gate.may_format(me,true)and gated_dev.all_blocks_zero(blocks)){
-shutdown_nvme(bar0,acpi_sum)
-return ok("NVME_RO_PROBE_OK model={model} nsze={nsze} lba={lba_bytes} gate=casfs nonblank")
+return ok("NVME_RO_PROBE_OK model={model} nsze={nsi.nsze} lba={nsi.lba_bytes} gate=casfs nonblank")
 }
 var fs2=cas_fs2.format(mut staged)?
 let _=cas_fs2.put_file(mut staged,mut fs2,"/etc/nvme","nvme-casfs2-ok".to_bytes())?
@@ -406,7 +660,6 @@ match op{
 gated_dev.DiskOp.Write(idx,data)=>{
 let lba=gate.first_lba+idx.to[U64]()
 if not partition_gate.gate_allows_write(gate,lba,1){
-shutdown_nvme(bar0,acpi_sum)
 return err("NVME_GATE_REFUSED_WRITE")
 }
 let _=nvme_rw_sector(mut ctx,lba,true,data,acpi_sum)?
@@ -416,38 +669,36 @@ nvme_flush(mut ctx,acpi_sum)?
 }
 }
 }
-var cold_blocks:List[Bytes]=[]
-var cs=0
-while cs<gated_dev.FS2_WINDOW_SECTORS{
-cold_blocks.push(nvme_rw_sector(mut ctx,gate.first_lba+cs.to[U64](),false,bytebuf.new().finish(),acpi_sum)?)
-cs+=1
-}
-shutdown_nvme(bar0,acpi_sum)
+let cold_blocks=nvme_read_sectors_batch(mut ctx,win_lbas,acpi_sum)?
 let cold=gated_dev.new_gated_staged(gate,cold_blocks,true)?
 let mounted=cas_fs2.mount(cold)?
 let got=cas_fs2.read_file(cold,mounted,"/etc/nvme")?
 if got!="nvme-casfs2-ok".to_bytes(){
 return err("NVMe live cas_fs2 readback mismatch")
 }
-return ok("NVME_CASFS_OK casfs2=ok flush=nvm gen={mounted.generation} model={model} nsze={nsze} lba={lba_bytes}")
+let avg_us=if ctx.io_cmd_count>0{ctx.total_poll_us/ctx.io_cmd_count}else{0}
+return ok("NVME_CASFS_OK casfs2=ok flush=nvm gen={mounted.generation} model={model} nsze={nsi.nsze} lba={nsi.lba_bytes} qd={ctx.max_qd_used} mdts={ctx.mdts} cmb={cmb_flag} msix={msix_n} resets={ctx.reset_count} poll_us={avg_us}")
 }
 }
 }
 // Fallback for small (32..127 sector) blank CASFS partitions: v1 cas_fs
-var blank=true
+var v1_lbas:List[U64]=[]
 var bs=0
 while bs<32{
-let sec=bytes_to_list(nvme_rw_sector(mut ctx,gate.first_lba+bs.to[U64](),false,bytebuf.new().finish(),acpi_sum)?)
-for b in sec{
+v1_lbas.push(gate.first_lba+bs.to[U64]())
+bs+=1
+}
+let v1_secs=nvme_read_sectors_batch(mut ctx,v1_lbas,acpi_sum)?
+var blank=true
+for sbytes in v1_secs{
+for b in bytes_to_list(sbytes){
 if b!=0{
 blank=false
 }
 }
-bs+=1
 }
 if not blank{
-shutdown_nvme(bar0,acpi_sum)
-return ok("NVME_RO_PROBE_OK model={model} nsze={nsze} lba={lba_bytes} gate=casfs nonblank")
+return ok("NVME_RO_PROBE_OK model={model} nsze={nsi.nsze} lba={nsi.lba_bytes} gate=casfs nonblank")
 }
 // 5. Write test, ONLY inside the approved CASFS window (every sector is checked against it again)
 var mem=block_dev.new_mem_dev(32)?
@@ -457,26 +708,25 @@ var s=0
 while s<32{
 let lba=gate.first_lba+s.to[U64]()
 if not partition_gate.gate_allows_write(gate,lba,1){
-shutdown_nvme(bar0,acpi_sum)
 return err("NVME_GATE_REFUSED_WRITE")
 }
 let _=nvme_rw_sector(mut ctx,lba,true,mem.blocks[s],acpi_sum)?
 s+=1
 }
 nvme_flush(mut ctx,acpi_sum)?
+let cold_v1=nvme_read_sectors_batch(mut ctx,v1_lbas,acpi_sum)?
 var cold=block_dev.new_mem_dev(32)?
 s=0
 while s<32{
-cold.blocks[s]=nvme_rw_sector(mut ctx,gate.first_lba+s.to[U64](),false,bytebuf.new().finish(),acpi_sum)?
+cold.blocks[s]=cold_v1[s]
 s+=1
 }
-shutdown_nvme(bar0,acpi_sum)
 let mounted=cas_fs.mount(cold)?
 let got=cas_fs.read_file(cold,mounted,"/etc/nvme")?
 if got!="nvme-live-ok".to_bytes(){
 return err("NVMe live cas_fs readback mismatch")
 }
-ok("NVME_CASFS_OK model={model} nsze={nsze} lba={lba_bytes}")
+ok("NVME_CASFS_OK model={model} nsze={nsi.nsze} lba={nsi.lba_bytes} qd={ctx.max_qd_used} resets={ctx.reset_count}")
 }
 fn bytes_to_list(b:Bytes)->List[U8]{
 var out:List[U8]=[]

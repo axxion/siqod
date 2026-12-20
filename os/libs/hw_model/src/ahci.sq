@@ -24,8 +24,23 @@ pub const AHCI_PX_CMD:U64=0x18
 pub const AHCI_PX_TFD:U64=0x20
 pub const AHCI_PX_SIG:U64=0x24
 pub const AHCI_PX_SSTS:U64=0x28
+pub const AHCI_PX_SCTL:U64=0x2C
 pub const AHCI_PX_SERR:U64=0x30
 pub const AHCI_PX_CI:U64=0x38
+pub const AHCI_REG_GONE:U32=0xFFFFFFFF
+pub const AHCI_PX_IS_TFES:U32=0x40000000
+pub const AHCI_PX_IS_HBFS:U32=0x20000000
+pub const AHCI_PX_IS_HBDS:U32=0x10000000
+pub const AHCI_PX_IS_IFS:U32=0x08000000
+pub const AHCI_PX_IS_INFS:U32=0x04000000
+pub const AHCI_PX_IS_OFS:U32=0x01000000
+pub const AHCI_PX_IS_IPMS:U32=0x00800000
+pub const AHCI_PX_IS_ERR_MASK:U32=0x7D800000
+pub const AHCI_PX_TFD_ERR:U32=0x01
+pub const AHCI_PX_TFD_DRQ:U32=0x08
+pub const AHCI_PX_TFD_BSY:U32=0x80
+pub const AHCI_PX_SCTL_DET_MASK:U32=0x0F
+pub const AHCI_PX_SCTL_DET_COMRESET:U32=0x01
 pub const AHCI_PX_CMD_ST:U32=0x0001
 pub const AHCI_PX_CMD_FRE:U32=0x0010
 pub const AHCI_PX_CMD_FR:U32=0x4000
@@ -65,6 +80,174 @@ return err("invalid H2D FIS")
 }
 let lba=fis[4].to[U64]()|(fis[5].to[U64]()<<8)|(fis[6].to[U64]()<<16)|(fis[8].to[U64]()<<24)|(fis[9].to[U64]()<<32)|(fis[10].to[U64]()<<40)
 ok(lba)
+}
+/// Extract `CAP.NCS + 1` (number of command slots supported per port, 1..=32).
+pub fn cap_num_cmd_slots(cap:U32)->Int{
+(((cap>>8)&0x1F)+1).to[Int]()
+}
+/// Check `CAP.S64A` (64-bit DMA addressing support).
+pub fn cap_supports_64bit(cap:U32)->Bool{
+(cap&AHCI_CAP_S64A)!=0
+}
+/// Validate a DMA physical buffer `[pa, pa + byte_len)` against `CAP.S64A` and U64 overflow.
+pub fn validate_dma_addr(pa:U64,byte_len:U64,cap:U32)->Res[(),Str]{
+if byte_len==0{
+return err("AHCI_DMA_ZERO_LEN")
+}
+let end=pa.wrap_add(byte_len)
+if end<pa{
+return err("AHCI_DMA_ADDR_OVERFLOW")
+}
+if not cap_supports_64bit(cap)and end>0x100000000{
+return err("AHCI_DMA_ABOVE_4G_NO_S64A")
+}
+ok(())
+}
+/// Validate an AHCI PRDT entry per AHCI 1.3.1 §4.2.3.3:
+/// word-aligned `dba`, even `byte_count` in `2..=4 MiB`, and 64-bit DMA bounds.
+/// Returns the encoded `DBC` field (`byte_count - 1`).
+pub fn validate_prdt_entry(dba:U64,byte_count:U32,cap:U32)->Res[U32,Str]{
+if(dba&1)!=0{
+return err("AHCI_PRDT_UNALIGNED_DBA")
+}
+if byte_count==0 or(byte_count&1)!=0 or byte_count>0x400000{
+return err("AHCI_PRDT_BAD_BYTE_COUNT")
+}
+validate_dma_addr(dba,byte_count.to[U64](),cap)?
+ok(byte_count-1)
+}
+/// Classify AHCI `PxIS` and `PxTFD` error bits (including `TFES`, `HBFS`, `HBDS`, `IFS`, `OFS`, `IPMS`, `INFS`, and `0xFFFFFFFF` gone).
+pub fn classify_px_is_err(px_is:U32,px_tfd:U32)->Res[(),Str]{
+if px_is==AHCI_REG_GONE or px_tfd==AHCI_REG_GONE{
+return err("AHCI_REG_GONE")
+}
+if(px_is&AHCI_PX_IS_TFES)!=0{
+return err("AHCI_ERR_TFES")
+}
+if(px_is&AHCI_PX_IS_HBFS)!=0{
+return err("AHCI_ERR_HBFS")
+}
+if(px_is&AHCI_PX_IS_HBDS)!=0{
+return err("AHCI_ERR_HBDS")
+}
+if(px_is&AHCI_PX_IS_IFS)!=0{
+return err("AHCI_ERR_IFS")
+}
+if(px_is&AHCI_PX_IS_OFS)!=0{
+return err("AHCI_ERR_OFS")
+}
+if(px_is&AHCI_PX_IS_IPMS)!=0{
+return err("AHCI_ERR_IPMS")
+}
+if(px_is&AHCI_PX_IS_INFS)!=0{
+return err("AHCI_ERR_INFS")
+}
+if(px_tfd&AHCI_PX_TFD_ERR)!=0{
+return err("AHCI_TFD_ERR")
+}
+ok(())
+}
+@derive(Eq,Show)
+pub struct AtaIdentifyInfo{
+pub model:Str
+pub max_sectors:U64
+pub logical_sector_bytes:Int
+}
+/// Parse ATA IDENTIFY (512 bytes): model string, max LBA sectors (LBA48 words 100..103 or LBA28 words 60..61),
+/// and logical sector size (word 106 + words 117..118 for 4Kn SATA drives).
+pub fn parse_ata_identify_full(id_sec:List[U8])->Res[AtaIdentifyInfo,Str]{
+if id_sec.len()<512{
+return err("ATA IDENTIFY buffer shorter than 512 bytes")
+}
+let model=parse_ata_identify_model(id_sec)
+let w83=id_sec[166].to[U32]()|(id_sec[167].to[U32]()<<8)
+var max_sec:U64=0
+if(w83&(1<<10))!=0{
+// 48-bit LBA max sectors (words 100..103 = bytes 200..207)
+var i=0
+while i<8{
+max_sec=max_sec|(id_sec[200+i].to[U64]()<<(i*8).to[U64]())
+i+=1
+}
+}
+if max_sec==0{
+// Fallback to 28-bit LBA sectors (words 60..61 = bytes 120..123)
+var j=0
+while j<4{
+max_sec=max_sec|(id_sec[120+j].to[U64]()<<(j*8).to[U64]())
+j+=1
+}
+}
+var logical_bytes=512
+let w106=id_sec[212].to[U32]()|(id_sec[213].to[U32]()<<8)
+if(w106&0xC000)==0x4000 and(w106&0x1000)!=0{
+let words_per_sec=id_sec[234].to[U64]()|(id_sec[235].to[U64]()<<8)|(id_sec[236].to[U64]()<<16)|(id_sec[237].to[U64]()<<24)
+if words_per_sec>=256 and words_per_sec<=32768{
+logical_bytes=(words_per_sec*2).to[Int]()
+}
+}
+ok(AtaIdentifyInfo{
+model:model,
+max_sectors:max_sec,
+logical_sector_bytes:logical_bytes,
+})
+}
+/// Validate a 48-bit LBA ATA DMA request against disk capacity and 48-bit LBA limit.
+pub fn validate_ahci_io(lba:U64,count:U16,max_sectors:U64)->Res[(),Str]{
+if count==0{
+return err("AHCI_ZERO_SECTOR_COUNT")
+}
+if lba>0x0000FFFFFFFFFFFF{
+return err("AHCI_LBA48_OVERFLOW")
+}
+if max_sectors==0{
+return err("AHCI_MAX_SECTORS_ZERO")
+}
+if lba>=max_sectors or count.to[U64]()>max_sectors-lba{
+return err("AHCI_LBA_OUT_OF_BOUNDS")
+}
+ok(())
+}
+/// Pure host-testable simulation of AHCI 1.3.1 §10.4.2 port COMRESET recovery.
+pub fn comreset_sim(ssts_seq:List[U32],tfd_seq:List[U32])->Res[Int,Str]{
+var link_idx=-1
+var i=0
+while i<ssts_seq.len(){
+let s=ssts_seq[i]
+if s==AHCI_REG_GONE{
+return err("AHCI_COMRESET_GONE")
+}
+if(s&0x0F)==3{
+link_idx=i
+break
+}
+i+=1
+}
+if link_idx<0{
+return err("AHCI_COMRESET_NO_LINK")
+}
+var j=0
+while j<tfd_seq.len(){
+let t=tfd_seq[j]
+if t==AHCI_REG_GONE{
+return err("AHCI_COMRESET_TFD_GONE")
+}
+if(t&(AHCI_PX_TFD_BSY|AHCI_PX_TFD_DRQ))==0{
+return ok(link_idx+j+1)
+}
+j+=1
+}
+err("AHCI_COMRESET_TFD_TIMEOUT")
+}
+/// Compute the 32-bit `PxCI` bitmask for a contiguous batch of `count` slots starting at slot 0 (`1..=32`).
+pub fn slot_batch_mask(count:Int)->Res[U32,Str]{
+if count<1 or count>32{
+return err("AHCI_BAD_BATCH_COUNT")
+}
+if count==32{
+return ok(0xFFFFFFFF)
+}
+ok(((1<<count.to[U32]())-1).to[U32]())
 }
 pub fn port_reg_offset(port_idx:Int,reg:U64)->U64{
 AHCI_PORT_BASE+(port_idx.to[U64]()*AHCI_PORT_STRIDE)+reg
@@ -234,4 +417,60 @@ assert ahci_bohc_handoff_sim(0,[]).unwrap()=="BOH_NOT_SUPPORTED"
 assert ahci_bohc_handoff_sim(AHCI_CAP2_BOH,[AHCI_BOHC_BOS|AHCI_BOHC_OOS,AHCI_BOHC_OOS]).unwrap()=="BOH_OK"
 assert ahci_bohc_handoff_sim(AHCI_CAP2_BOH,[AHCI_BOHC_BOS|AHCI_BOHC_BB,AHCI_BOHC_OOS]).unwrap()=="BOH_OK_AFTER_BB"
 assert ahci_bohc_handoff_sim(AHCI_CAP2_BOH,[AHCI_BOHC_BOS,AHCI_BOHC_BOS]).is_err()
+}
+test"H5: AHCI CAP.NCS/S64A, PRDT validation, full PxIS errors, LBA48/4Kn IDENTIFY, COMRESET, and 32-slot mask"{
+// CAP.NCS = 31 -> 32 slots; CAP.S64A bit 31
+let cap32:U32=AHCI_CAP_S64A|(31<<8)
+assert cap_num_cmd_slots(cap32)==32
+assert cap_supports_64bit(cap32)
+let cap_no64:U32=7<<8 // 8 slots, 32-bit DMA only
+assert cap_num_cmd_slots(cap_no64)==8
+assert not cap_supports_64bit(cap_no64)
+assert validate_dma_addr(0x100000000,512,cap_no64).is_err()
+assert validate_dma_addr(0x100000000,512,cap32).is_ok()
+// PRDT validation (AHCI 1.3.1 §4.2.3.3)
+assert validate_prdt_entry(0x200000,512,cap32).unwrap()==511
+assert validate_prdt_entry(0x200001,512,cap32).is_err() // unaligned DBA
+assert validate_prdt_entry(0x200000,513,cap32).is_err() // odd byte count
+assert validate_prdt_entry(0x200000,0,cap32).is_err() // zero byte count
+assert validate_prdt_entry(0x200000,0x400002,cap32).is_err() // > 4 MiB
+// PxIS error classification (TFES, IFS, OFS, HBFS, gone)
+assert classify_px_is_err(0,0).is_ok()
+assert classify_px_is_err(AHCI_PX_IS_TFES,0).is_err()
+assert classify_px_is_err(AHCI_PX_IS_IFS,0).is_err()
+assert classify_px_is_err(AHCI_PX_IS_OFS,0).is_err()
+assert classify_px_is_err(AHCI_PX_IS_HBFS,0).is_err()
+assert classify_px_is_err(AHCI_REG_GONE,0).is_err()
+assert classify_px_is_err(0,AHCI_PX_TFD_ERR).is_err()
+// ATA IDENTIFY full: LBA48 capacity + 4Kn logical sector size
+var id:List[U8]=[]
+var i=0
+while i<512{
+id.push(0)
+i+=1
+}
+id[167]=0x04 // word 83 bit 10 = LBA48 supported
+id[200]=0x00
+id[201]=0x20 // 8192 sectors
+id[212]=0x00
+id[213]=0x50 // word 106 = 0x5000 (bit14=1, bit12=1 -> logical sector > 512)
+id[234]=0x00
+id[235]=0x08 // 2048 words = 4096 bytes
+let info=parse_ata_identify_full(id).unwrap()
+assert info.max_sectors==8192 and info.logical_sector_bytes==4096
+// LBA48 bounds validation
+assert validate_ahci_io(8191,1,8192).is_ok()
+assert validate_ahci_io(8192,1,8192).is_err()
+assert validate_ahci_io(8190,3,8192).is_err()
+assert validate_ahci_io(0x0001000000000000,1,0x0002000000000000).is_err()
+// COMRESET simulation
+assert comreset_sim([0,1,3],[AHCI_PX_TFD_BSY,0]).unwrap()==4
+assert comreset_sim([0,0],[0]).is_err()
+assert comreset_sim([AHCI_REG_GONE],[0]).is_err()
+// 32-slot batch mask
+assert slot_batch_mask(1).unwrap()==1
+assert slot_batch_mask(8).unwrap()==0xFF
+assert slot_batch_mask(32).unwrap()==0xFFFFFFFF
+assert slot_batch_mask(0).is_err()
+assert slot_batch_mask(33).is_err()
 }

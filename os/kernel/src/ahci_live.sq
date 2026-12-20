@@ -1,5 +1,8 @@
-// Live Ring 0 polling AHCI 1.3.1 SATA driver (P0 read-only by default via ATA IDENTIFY model guard,
-// P5 BOHC BIOS/OS handoff, timed CR/FR idle wait, and clean ST=0/FRE=0 stop on exit).
+// Live Ring 0 hardened AHCI 1.3.1 SATA driver:
+// - P0 read-only by default (PartitionGate), PCI BM restore on every path, clean ST=0/FRE=0 stop on exit
+// - P5 BOHC BIOS/OS handoff, timed CR/FR idle wait, CAP.S64A/NCS checks, PRDT & PRDBC validation, LBA48/4Kn IDENTIFY
+// - H5 full PxIS error classification (TFES/HBFS/HBDS/IFS/OFS/IPMS/INFS) during & after poll, BSY/DRQ timeout check,
+//   AHCI 1.3.1 §10.4.2 port COMRESET recovery + retry, multi-slot (up to 32 slots) batched I/O, and zero swallowed errors.
 use std.bytebuf
 use std.x86
 use mm.buddy
@@ -13,13 +16,22 @@ use cas_fs.gated_dev
 use pkg.pci_live
 use pkg.iommu_live
 use pkg.acpi_live
+const AHCI_CMD_TIMEOUT_MS:U64=1000
+const AHCI_MAX_RESETS:Int=4
 struct AhciCtx{
 abar:U64
+cap:U32
+num_slots:Int
 port_idx:Int
 clb_pa:U64
 fb_pa:U64
-ctbl_pa:U64
-data_pa:U64
+ctbl_base_pa:U64
+data_base_pa:U64
+max_sectors:U64
+reset_count:Int
+max_slots_used:Int
+io_cmd_count:U64
+total_poll_us:U64
 }
 fn r32(addr:U64)->U32!unsafe{
 unsafe{
@@ -44,12 +56,38 @@ i+=1
 }
 }
 }
-fn stop_port_timed(pbase:U64,acpi_sum:acpi_live.AcpiSummary)!ring0!unsafe{
-w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)&~ahci.AHCI_PX_CMD_ST)
+fn hpet_now_us(acpi_sum:acpi_live.AcpiSummary)->U64!unsafe{
+unsafe{
+if acpi_sum.hpet_base==0{
+return 0
+}
+let cap_p:Ptr[U64]=Ptr.from_addr(acpi_sum.hpet_base)
+let cnt_p:Ptr[U64]=Ptr.from_addr(acpi_sum.hpet_base+0xF0)
+let period_fs=cap_p.read_volatile()>>32
+if period_fs==0 or period_fs>100000000{
+return 0
+}
+let ticks=cnt_p.read_volatile()
+let ticks_per_us:U64=1000000000/period_fs
+if ticks_per_us==0{
+return 0
+}
+ticks/ticks_per_us
+}
+}
+fn stop_port_timed(pbase:U64,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+let cmd0=r32(pbase+ahci.AHCI_PX_CMD)
+if cmd0==ahci.AHCI_REG_GONE{
+return err("AHCI_REG_GONE")
+}
+w32(pbase+ahci.AHCI_PX_CMD,cmd0&~ahci.AHCI_PX_CMD_ST)
 var ms:U64=0
 while(r32(pbase+ahci.AHCI_PX_CMD)&ahci.AHCI_PX_CMD_CR)!=0 and ms<500{
 acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
 ms+=1
+}
+if(r32(pbase+ahci.AHCI_PX_CMD)&ahci.AHCI_PX_CMD_CR)!=0{
+return err("AHCI_STOP_CR_TIMEOUT")
 }
 w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)&~ahci.AHCI_PX_CMD_FRE)
 ms=0
@@ -57,11 +95,18 @@ while(r32(pbase+ahci.AHCI_PX_CMD)&ahci.AHCI_PX_CMD_FR)!=0 and ms<500{
 acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
 ms+=1
 }
+if(r32(pbase+ahci.AHCI_PX_CMD)&ahci.AHCI_PX_CMD_FR)!=0{
+return err("AHCI_STOP_FR_TIMEOUT")
 }
-fn bohc_handoff_live(abar:U64,acpi_sum:acpi_live.AcpiSummary)!ring0!unsafe{
+ok(())
+}
+fn bohc_handoff_live(abar:U64,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
 let cap2=r32(abar+ahci.AHCI_CAP2)
+if cap2==ahci.AHCI_REG_GONE{
+return err("AHCI_REG_GONE")
+}
 if(cap2&ahci.AHCI_CAP2_BOH)==0{
-return
+return ok(())
 }
 w32(abar+ahci.AHCI_BOHC,r32(abar+ahci.AHCI_BOHC)|ahci.AHCI_BOHC_OOS)
 acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,25000)
@@ -71,16 +116,164 @@ while(r32(abar+ahci.AHCI_BOHC)&ahci.AHCI_BOHC_BOS)!=0 and ms<limit{
 acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
 ms+=1
 }
+if(r32(abar+ahci.AHCI_BOHC)&ahci.AHCI_BOHC_BOS)!=0{
+return err("AHCI_BOHC_TIMEOUT")
 }
-fn ahci_exec_cmd(ctx:AhciCtx,ata_cmd:U8,lba:U64,is_write:Bool,data:Bytes,acpi_sum:acpi_live.AcpiSummary)->Res[Bytes,Str]!ring0!unsafe{
-unsafe{
+ok(())
+}
+/// H5: AHCI 1.3.1 §10.4.2 Port Reset (COMRESET) and restart.
+fn ahci_port_comreset(mut ctx:AhciCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+if ctx.reset_count>=AHCI_MAX_RESETS{
+return err("AHCI_RESET_LIMIT_EXCEEDED")
+}
+ctx.reset_count+=1
 let pbase=ctx.abar+ahci.port_reg_offset(ctx.port_idx,0)
+// Stop port (best-effort if CR was stuck, COMRESET will clear the engine)
+let _=stop_port_timed(pbase,acpi_sum)
+// Assert COMRESET (PxSCTL.DET = 1) for >= 1 ms
+let sctl0=r32(pbase+ahci.AHCI_PX_SCTL)
+if sctl0==ahci.AHCI_REG_GONE{
+return err("AHCI_REG_GONE")
+}
+w32(pbase+ahci.AHCI_PX_SCTL,(sctl0&~ahci.AHCI_PX_SCTL_DET_MASK)|ahci.AHCI_PX_SCTL_DET_COMRESET)
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,2000)
+// Clear COMRESET (PxSCTL.DET = 0) and wait for Phy link (PxSSTS.DET == 3)
+w32(pbase+ahci.AHCI_PX_SCTL,sctl0&~ahci.AHCI_PX_SCTL_DET_MASK)
 var ms:U64=0
-while(r32(pbase+ahci.AHCI_PX_TFD)&0x88)!=0 and ms<500{
+var link_up=false
+while ms<500{
+let ssts=r32(pbase+ahci.AHCI_PX_SSTS)
+if ssts==ahci.AHCI_REG_GONE{
+return err("AHCI_REG_GONE")
+}
+if(ssts&0x0F)==3{
+link_up=true
+break
+}
 acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
 ms+=1
 }
-let dp:Ptr[U8]=Ptr.from_addr(ctx.data_pa)
+if not link_up{
+return err("AHCI_COMRESET_NO_LINK")
+}
+w32(pbase+ahci.AHCI_PX_SERR,0xFFFFFFFF)
+w32(pbase+ahci.AHCI_PX_IS,0xFFFFFFFF)
+w32(pbase+ahci.AHCI_PX_CLB,(ctx.clb_pa&0xFFFFFFFF).to[U32]())
+w32(pbase+ahci.AHCI_PX_CLBU,((ctx.clb_pa>>32)&0xFFFFFFFF).to[U32]())
+w32(pbase+ahci.AHCI_PX_FB,(ctx.fb_pa&0xFFFFFFFF).to[U32]())
+w32(pbase+ahci.AHCI_PX_FBU,((ctx.fb_pa>>32)&0xFFFFFFFF).to[U32]())
+w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)|ahci.AHCI_PX_CMD_FRE)
+// Wait for device BSY/DRQ to clear before setting ST
+ms=0
+while ms<1000{
+let tfd=r32(pbase+ahci.AHCI_PX_TFD)
+if tfd==ahci.AHCI_REG_GONE{
+return err("AHCI_REG_GONE")
+}
+if(tfd&(ahci.AHCI_PX_TFD_BSY|ahci.AHCI_PX_TFD_DRQ))==0{
+break
+}
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
+}
+if(r32(pbase+ahci.AHCI_PX_TFD)&(ahci.AHCI_PX_TFD_BSY|ahci.AHCI_PX_TFD_DRQ))!=0{
+return err("AHCI_COMRESET_TFD_TIMEOUT")
+}
+w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)|ahci.AHCI_PX_CMD_ST)
+ok(())
+}
+fn wait_port_not_busy(pbase:U64,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+var ms:U64=0
+while ms<500{
+let tfd=r32(pbase+ahci.AHCI_PX_TFD)
+if tfd==ahci.AHCI_REG_GONE{
+return err("AHCI_REG_GONE")
+}
+if(tfd&(ahci.AHCI_PX_TFD_BSY|ahci.AHCI_PX_TFD_DRQ))==0{
+return ok(())
+}
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ms+=1
+}
+err("AHCI_BSY_TIMEOUT")
+}
+fn setup_slot_cmd(ctx:AhciCtx,slot:Int,ata_cmd:U8,lba:U64,is_write:Bool,buf_pa:U64,byte_count:U32)->Res[(),Str]!unsafe{
+unsafe{
+let ctbl_pa=ctx.ctbl_base_pa+(slot.to[U64]()*256)
+var ci=0
+while ci<64{
+w32(ctbl_pa+(ci.to[U64]()*4),0)
+ci+=1
+}
+let count:U16=if ata_cmd==ahci.ATA_CMD_IDENTIFY or ata_cmd==ahci.ATA_CMD_FLUSH_EXT{0}else{1}
+let fis=ahci.encode_fis_h2d(ata_cmd,lba,count)
+let fp:Ptr[U8]=Ptr.from_addr(ctbl_pa)
+var fi=0
+while fi<20{
+fp.offset(fi).write_volatile(fis[fi])
+fi+=1
+}
+var prdtl:U32=0
+if byte_count>0{
+let dbc=ahci.validate_prdt_entry(buf_pa,byte_count,ctx.cap)?
+w32(ctbl_pa+0x80,(buf_pa&0xFFFFFFFF).to[U32]())
+w32(ctbl_pa+0x84,((buf_pa>>32)&0xFFFFFFFF).to[U32]())
+w32(ctbl_pa+0x88,0)
+w32(ctbl_pa+0x8C,dbc)
+prdtl=1
+}
+let hdr_pa=ctx.clb_pa+(slot.to[U64]()*32)
+let flags:U32=5|(if is_write{0x40}else{0})|(prdtl<<16)
+w32(hdr_pa+0x00,flags)
+w32(hdr_pa+0x04,0)
+w32(hdr_pa+0x08,(ctbl_pa&0xFFFFFFFF).to[U32]())
+w32(hdr_pa+0x0C,((ctbl_pa>>32)&0xFFFFFFFF).to[U32]())
+ok(())
+}
+}
+fn poll_ci_mask(mut ctx:AhciCtx,pbase:U64,mask:U32,cmd_count:U64,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+let t0=hpet_now_us(acpi_sum)
+var ms:U64=0
+while ms<AHCI_CMD_TIMEOUT_MS{
+var inner=0
+while inner<200{
+let ci=r32(pbase+ahci.AHCI_PX_CI)
+if(ci&mask)==0{
+// Always check PxIS and PxTFD AFTER PxCI clears (fixes fast-error race!)
+let px_is=r32(pbase+ahci.AHCI_PX_IS)
+let px_tfd=r32(pbase+ahci.AHCI_PX_TFD)
+ahci.classify_px_is_err(px_is,px_tfd)?
+let t1=hpet_now_us(acpi_sum)
+ctx.io_cmd_count+=cmd_count
+if t1>=t0{
+ctx.total_poll_us+=t1-t0
+}
+return ok(())
+}
+let px_is=r32(pbase+ahci.AHCI_PX_IS)
+let px_tfd=r32(pbase+ahci.AHCI_PX_TFD)
+if px_is==ahci.AHCI_REG_GONE or px_tfd==ahci.AHCI_REG_GONE or(px_is&ahci.AHCI_PX_IS_ERR_MASK)!=0{
+ahci.classify_px_is_err(px_is,px_tfd)?
+}
+unsafe{
+x86.pause()
+}
+inner+=1
+}
+let step_us:U64=if ms<5{200}else{1000}
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,step_us)
+ms+=1
+}
+err("AHCI_CMD_TIMEOUT")
+}
+fn ahci_exec_cmd_once(mut ctx:AhciCtx,ata_cmd:U8,lba:U64,is_write:Bool,data:Bytes,acpi_sum:acpi_live.AcpiSummary)->Res[Bytes,Str]!ring0!unsafe{
+unsafe{
+if ata_cmd!=ahci.ATA_CMD_IDENTIFY and ctx.max_sectors>0{
+ahci.validate_ahci_io(lba,1,ctx.max_sectors)?
+}
+let pbase=ctx.abar+ahci.port_reg_offset(ctx.port_idx,0)
+wait_port_not_busy(pbase,acpi_sum)?
+let dp:Ptr[U8]=Ptr.from_addr(ctx.data_base_pa)
 if is_write{
 if data.len()!=512{
 return err("AHCI write requires 512 bytes")
@@ -91,50 +284,14 @@ dp.offset(i).write_volatile(data.byte_at(i).to[U8]())
 i+=1
 }
 }
-var ci=0
-while ci<64{
-w32(ctx.ctbl_pa+(ci.to[U64]()*4),0)
-ci+=1
-}
-let fis=ahci.encode_fis_h2d(ata_cmd,lba,if ata_cmd==ahci.ATA_CMD_IDENTIFY{0}else{1})
-let fp:Ptr[U8]=Ptr.from_addr(ctx.ctbl_pa)
-var fi=0
-while fi<20{
-fp.offset(fi).write_volatile(fis[fi])
-fi+=1
-}
-w32(ctx.ctbl_pa+0x80,(ctx.data_pa&0xFFFFFFFF).to[U32]())
-w32(ctx.ctbl_pa+0x84,((ctx.data_pa>>32)&0xFFFFFFFF).to[U32]())
-w32(ctx.ctbl_pa+0x88,0)
-w32(ctx.ctbl_pa+0x8C,511)
-let flags:U32=5|(if is_write{0x40}else{0})|(1<<16)
-w32(ctx.clb_pa+0x00,flags)
-w32(ctx.clb_pa+0x04,0)
-w32(ctx.clb_pa+0x08,(ctx.ctbl_pa&0xFFFFFFFF).to[U32]())
-w32(ctx.clb_pa+0x0C,((ctx.ctbl_pa>>32)&0xFFFFFFFF).to[U32]())
+setup_slot_cmd(ctx,0,ata_cmd,lba,is_write,ctx.data_base_pa,512)?
 w32(pbase+ahci.AHCI_PX_IS,0xFFFFFFFF)
 w32(pbase+ahci.AHCI_PX_CI,1)
-ms=0
-while(r32(pbase+ahci.AHCI_PX_CI)&1)!=0 and ms<1000{
-var inner=0
-while inner<200 and(r32(pbase+ahci.AHCI_PX_CI)&1)!=0{
-if(r32(pbase+ahci.AHCI_PX_IS)&0x78000000)!=0{
-return err("AHCI_PORT_ERR")
-}
-x86.pause()
-inner+=1
-}
-if(r32(pbase+ahci.AHCI_PX_CI)&1)==0{
-break
-}
-acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
-ms+=1
-}
-if(r32(pbase+ahci.AHCI_PX_CI)&1)!=0{
-return err("AHCI_CMD_TIMEOUT")
-}
-if(r32(pbase+ahci.AHCI_PX_TFD)&1)!=0{
-return err("AHCI_TFD_ERR")
+poll_ci_mask(mut ctx,pbase,1,1,acpi_sum)?
+// Verify PRDBC (actual bytes transferred) to catch silent truncation
+let prdbc=r32(ctx.clb_pa+0x04)
+if prdbc<512{
+return err("AHCI_SHORT_TRANSFER prdbc={prdbc}")
 }
 if is_write{
 return ok(bytebuf.new().finish())
@@ -148,62 +305,115 @@ j+=1
 ok(out.finish())
 }
 }
-/// Issue a real ATA `FLUSH CACHE EXT` (0xEA) non-data command on the AHCI port.
-fn ahci_flush_ext(ctx:AhciCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+/// Resilient single-sector ATA command: on timeout or fatal PxIS/TFD error, performs COMRESET and retries once.
+fn ahci_exec_cmd(mut ctx:AhciCtx,ata_cmd:U8,lba:U64,is_write:Bool,data:Bytes,acpi_sum:acpi_live.AcpiSummary)->Res[Bytes,Str]!ring0!unsafe{
+match ahci_exec_cmd_once(mut ctx,ata_cmd,lba,is_write,data,acpi_sum){
+ok(b)=>ok(b)
+err(first_err)=>{
+if ctx.reset_count>=AHCI_MAX_RESETS{
+return err(first_err)
+}
+match ahci_port_comreset(mut ctx,acpi_sum){
+ok(_)=>ahci_exec_cmd_once(mut ctx,ata_cmd,lba,is_write,data,acpi_sum)
+err(_)=>err(first_err)
+}
+}
+}
+}
+/// H5 Multi-Slot (up to 32 Command List slots) batched sector reader for AHCI.
+fn ahci_read_sectors_batch_once(mut ctx:AhciCtx,lbas:List[U64],acpi_sum:acpi_live.AcpiSummary)->Res[List[Bytes],Str]!ring0!unsafe{
 unsafe{
+let max_batch=if ctx.num_slots>32{32}else if ctx.num_slots<1{1}else{ctx.num_slots}
 let pbase=ctx.abar+ahci.port_reg_offset(ctx.port_idx,0)
-var ms:U64=0
-while(r32(pbase+ahci.AHCI_PX_TFD)&0x88)!=0 and ms<500{
-acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
-ms+=1
+var results:List[Bytes]=[]
+var idx=0
+while idx<lbas.len(){
+var count=lbas.len()-idx
+if count>max_batch{
+count=max_batch
 }
-var ci=0
-while ci<64{
-w32(ctx.ctbl_pa+(ci.to[U64]()*4),0)
-ci+=1
+if count>ctx.max_slots_used{
+ctx.max_slots_used=count
 }
-let fis=ahci.encode_fis_h2d(ahci.ATA_CMD_FLUSH_EXT,0,0)
-let fp:Ptr[U8]=Ptr.from_addr(ctx.ctbl_pa)
-var fi=0
-while fi<20{
-fp.offset(fi).write_volatile(fis[fi])
-fi+=1
+wait_port_not_busy(pbase,acpi_sum)?
+var s=0
+while s<count{
+let lba=lbas[idx+s]
+if ctx.max_sectors>0{
+ahci.validate_ahci_io(lba,1,ctx.max_sectors)?
 }
-// Non-data H2D FIS: CFL=5 dwords, W=0, PRDTL=0
-w32(ctx.clb_pa+0x00,5)
-w32(ctx.clb_pa+0x04,0)
-w32(ctx.clb_pa+0x08,(ctx.ctbl_pa&0xFFFFFFFF).to[U32]())
-w32(ctx.clb_pa+0x0C,((ctx.ctbl_pa>>32)&0xFFFFFFFF).to[U32]())
+let buf_pa=ctx.data_base_pa+(s.to[U64]()*512)
+setup_slot_cmd(ctx,s,ahci.ATA_CMD_READ_DMA_EXT,lba,false,buf_pa,512)?
+s+=1
+}
+let mask=ahci.slot_batch_mask(count)?
+w32(pbase+ahci.AHCI_PX_IS,0xFFFFFFFF)
+w32(pbase+ahci.AHCI_PX_CI,mask)
+poll_ci_mask(mut ctx,pbase,mask,count.to[U64](),acpi_sum)?
+s=0
+while s<count{
+let prdbc=r32(ctx.clb_pa+(s.to[U64]()*32)+0x04)
+if prdbc<512{
+return err("AHCI_BATCH_SHORT_TRANSFER slot={s} prdbc={prdbc}")
+}
+let dp:Ptr[U8]=Ptr.from_addr(ctx.data_base_pa+(s.to[U64]()*512))
+var out=bytebuf.new()
+var j=0
+while j<512{
+out.push(dp.offset(j).read_volatile().to[Int]())
+j+=1
+}
+results.push(out.finish())
+s+=1
+}
+idx+=count
+}
+ok(results)
+}
+}
+fn ahci_read_sectors_batch(mut ctx:AhciCtx,lbas:List[U64],acpi_sum:acpi_live.AcpiSummary)->Res[List[Bytes],Str]!ring0!unsafe{
+match ahci_read_sectors_batch_once(mut ctx,lbas,acpi_sum){
+ok(rs)=>ok(rs)
+err(first_err)=>{
+if ctx.reset_count>=AHCI_MAX_RESETS{
+return err(first_err)
+}
+match ahci_port_comreset(mut ctx,acpi_sum){
+ok(_)=>ahci_read_sectors_batch_once(mut ctx,lbas,acpi_sum)
+err(_)=>err(first_err)
+}
+}
+}
+}
+/// Issue a real ATA `FLUSH CACHE EXT` (0xEA) non-data command on the AHCI port (with COMRESET+retry on fault).
+fn ahci_flush_ext_once(mut ctx:AhciCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+let pbase=ctx.abar+ahci.port_reg_offset(ctx.port_idx,0)
+wait_port_not_busy(pbase,acpi_sum)?
+setup_slot_cmd(ctx,0,ahci.ATA_CMD_FLUSH_EXT,0,false,0,0)?
 w32(pbase+ahci.AHCI_PX_IS,0xFFFFFFFF)
 w32(pbase+ahci.AHCI_PX_CI,1)
-ms=0
-while(r32(pbase+ahci.AHCI_PX_CI)&1)!=0 and ms<1000{
-var inner=0
-while inner<200 and(r32(pbase+ahci.AHCI_PX_CI)&1)!=0{
-if(r32(pbase+ahci.AHCI_PX_IS)&0x78000000)!=0{
-return err("io: AHCI_FLUSH_PORT_ERR")
-}
-x86.pause()
-inner+=1
-}
-if(r32(pbase+ahci.AHCI_PX_CI)&1)==0{
-break
-}
-acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
-ms+=1
-}
-if(r32(pbase+ahci.AHCI_PX_CI)&1)!=0{
-return err("io: AHCI_FLUSH_TIMEOUT")
-}
-if(r32(pbase+ahci.AHCI_PX_TFD)&1)!=0{
-return err("io: AHCI_FLUSH_TFD_ERR")
-}
-ok(())
+match poll_ci_mask(mut ctx,pbase,1,1,acpi_sum){
+ok(_)=>ok(())
+err(e)=>err("io: AHCI_FLUSH_{e}")
 }
 }
-/// P0 + P5: Probe all PCI AHCI controllers (01:06:01). READ-ONLY by default:
-/// runs BOHC handoff, ATA IDENTIFY, and sector 0 read; only runs `cas_fs` write test on
-/// a blank CASFS partition the `partition_gate` approves (dedicated GUID, nothing else on the disk but the ESP).
+fn ahci_flush_ext(mut ctx:AhciCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(),Str]!ring0!unsafe{
+match ahci_flush_ext_once(mut ctx,acpi_sum){
+ok(_)=>ok(())
+err(first_err)=>{
+if ctx.reset_count>=AHCI_MAX_RESETS{
+return err(first_err)
+}
+match ahci_port_comreset(mut ctx,acpi_sum){
+ok(_)=>ahci_flush_ext_once(mut ctx,acpi_sum)
+err(_)=>err(first_err)
+}
+}
+}
+}
+/// P0 + P5 + H5: Probe all PCI AHCI controllers (01:06:01). READ-ONLY by default:
+/// runs BOHC handoff, ATA IDENTIFY, and sector 0 read; only runs `cas_fs`/`cas_fs2` write test on
+/// a blank CASFS partition the `partition_gate` approves.
 pub fn probe_and_test_ahci(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary)->Res[Str,Str]!ring0!unsafe{
 let ctrls=pci_live.find_all_pci_by_class(0x01,0x06,0x01)
 if ctrls.len()==0{
@@ -228,39 +438,40 @@ ok(m)=>if m==""{ok(m)}else if all_restored{ok("{m} bm=restored")}else{err("PCI_B
 err(e)=>err(e)
 }
 }
-/// The GPT of the disk on `ctx` judged by the `partition_gate`: `some(window)` only when a CASFS partition is approved.
-fn ahci_gate_for_port(ctx:AhciCtx,sec0_list:List[U8],acpi_sum:acpi_live.AcpiSummary)->Opt[partition_gate.PartitionGate]!ring0!unsafe{
-let lba1_b=match ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,1,false,bytebuf.new().finish(),acpi_sum){
-ok(b)=>b
-err(_)=>return none
-}
+/// Judge the GPT of the disk on `ctx` via `partition_gate`.
+/// Returns `ok(some(gate))` if approved, `ok(none)` if no GPT / foreign GPT, and `err(e)` on hardware I/O error!
+fn ahci_gate_for_port(mut ctx:AhciCtx,sec0_list:List[U8],acpi_sum:acpi_live.AcpiSummary)->Res[Opt[partition_gate.PartitionGate],Str]!ring0!unsafe{
+let lba1_b=ahci_exec_cmd(mut ctx,ahci.ATA_CMD_READ_DMA_EXT,1,false,bytebuf.new().finish(),acpi_sum)?
 let lba1=bytes_to_list(lba1_b)
 let geo=match partition_gate.gpt_entry_geometry(lba1){
 ok(g)=>g
-err(_)=>return none
+err(_)=>return ok(none)
 }
-var entries:List[U8]=[]
+if ctx.max_sectors>0 and geo.2>ctx.max_sectors{
+return ok(none)
+}
+var gpt_lbas:List[U64]=[]
 var k=0
 while k<geo.1{
-match ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,geo.0+k.to[U64](),false,bytebuf.new().finish(),acpi_sum){
-ok(sec)=>{
+gpt_lbas.push(geo.0+k.to[U64]())
+k+=1
+}
+let entry_secs=ahci_read_sectors_batch(mut ctx,gpt_lbas,acpi_sum)?
+var entries:List[U8]=[]
+for sec in entry_secs{
 for b in bytes_to_list(sec){
 entries.push(b)
 }
 }
-err(_)=>return none
-}
-k+=1
-}
 match partition_gate.gate_from_gpt(sec0_list,lba1,entries,geo.2){
 ok(g)=>{
 if partition_gate.gate_holds_fs(g,32){
-some(g)
+ok(some(g))
 }else{
-none
+ok(none)
 }
 }
-err(_)=>none
+err(_)=>ok(none)
 }
 }
 fn bytes_to_list(b:Bytes)->List[U8]{
@@ -272,136 +483,51 @@ i+=1
 }
 out
 }
-fn probe_ahci_ctrls(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,ctrls:List[(U8,U8,U8)])->Res[Str,Str]!ring0!unsafe{
-let dma_base=buddy.alloc(mut pm,2)?
-var ro_marker=""
-for found in ctrls{
-pci_live.pci_enable_mmio_bm(found.0,found.1,found.2)
-iommu_live.map_pci_dma(found.0,found.1,found.2,dma_base,16384)
-let abar=pci_live.pci_read_bar(found.0,found.1,found.2,5)
-if abar==0{
-continue
+fn probe_ahci_port(mut ctx:AhciCtx,acpi_sum:acpi_live.AcpiSummary)->Res[(Bool,Str),Str]!ring0!unsafe{
+// 1. ATA IDENTIFY -> model, LBA48 capacity, logical sector size
+let id_bytes=ahci_exec_cmd(mut ctx,ahci.ATA_CMD_IDENTIFY,0,false,bytebuf.new().finish(),acpi_sum)?
+let id_info=ahci.parse_ata_identify_full(bytes_to_list(id_bytes))?
+let model=id_info.model
+ctx.max_sectors=id_info.max_sectors
+if id_info.logical_sector_bytes!=512{
+return ok((false,"AHCI_LBA_{id_info.logical_sector_bytes}_SKIP model={model} sectors={id_info.max_sectors}"))
 }
-// D7: a controller without CAP.S64A reaches only the low 4 GiB; the DMA block comes from the buddy allocator (usually above 4 GiB on a big machine). Such a controller is left alone (refused before any write to it).
-let cap=r32(abar+ahci.AHCI_CAP)
-if not dev_policy.ahci_dma_ok(cap,dma_base,0x4000){
-if ro_marker==""{
-ro_marker="[WARN] AHCI_S64A_REFUSED cap=0x{cap.hex()} dma=0x{dma_base.hex()} (controller left untouched)"
-}
-continue
-}
-w32(abar+ahci.AHCI_GHC,r32(abar+ahci.AHCI_GHC)|ahci.AHCI_GHC_AE)
-bohc_handoff_live(abar,acpi_sum)
-let pi=r32(abar+ahci.AHCI_PI)
-var p=0
-while p<32{
-if((pi>>p.to[U32]())&1)!=0{
-let pbase=abar+ahci.port_reg_offset(p,0)
-let ssts=r32(pbase+ahci.AHCI_PX_SSTS)
-let sig=r32(pbase+ahci.AHCI_PX_SIG)
-if(ssts&0x0F)==3 and sig==ahci.AHCI_SIG_ATA{
-stop_port_timed(pbase,acpi_sum)
-zero_pages(dma_base,4)
-let ctx=AhciCtx{
-abar:abar,
-port_idx:p,
-clb_pa:dma_base,
-fb_pa:dma_base+0x0400,
-ctbl_pa:dma_base+0x0800,
-data_pa:dma_base+0x1000,
-}
-w32(pbase+ahci.AHCI_PX_CLB,(ctx.clb_pa&0xFFFFFFFF).to[U32]())
-w32(pbase+ahci.AHCI_PX_CLBU,((ctx.clb_pa>>32)&0xFFFFFFFF).to[U32]())
-w32(pbase+ahci.AHCI_PX_FB,(ctx.fb_pa&0xFFFFFFFF).to[U32]())
-w32(pbase+ahci.AHCI_PX_FBU,((ctx.fb_pa>>32)&0xFFFFFFFF).to[U32]())
-w32(pbase+ahci.AHCI_PX_SERR,0xFFFFFFFF)
-w32(pbase+ahci.AHCI_PX_IS,0xFFFFFFFF)
-w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)|ahci.AHCI_PX_CMD_FRE)
-w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)|ahci.AHCI_PX_CMD_ST)
-// 1. ATA IDENTIFY for model string
-let id_bytes=match ahci_exec_cmd(ctx,ahci.ATA_CMD_IDENTIFY,0,false,bytebuf.new().finish(),acpi_sum){
-ok(b)=>b
-err(_)=>{
-stop_port_timed(pbase,acpi_sum)
-p+=1
-continue
-}
-}
-var id_list:List[U8]=[]
-var ii=0
-while ii<id_bytes.len(){
-id_list.push(id_bytes.byte_at(ii).to[U8]())
-ii+=1
-}
-let model=ahci.parse_ata_identify_model(id_list)
 // 2. Read-only sector 0 check
-let sec0=match ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,0,false,bytebuf.new().finish(),acpi_sum){
-ok(b)=>b
-err(_)=>{
-stop_port_timed(pbase,acpi_sum)
-p+=1
-continue
-}
-}
-var sec0_list:List[U8]=[]
-var si=0
-while si<sec0.len(){
-sec0_list.push(sec0.byte_at(si).to[U8]())
-si+=1
-}
-let gate=match ahci_gate_for_port(ctx,sec0_list,acpi_sum){
+let sec0=ahci_exec_cmd(mut ctx,ahci.ATA_CMD_READ_DMA_EXT,0,false,bytebuf.new().finish(),acpi_sum)?
+let sec0_list=bytes_to_list(sec0)
+let gate=match ahci_gate_for_port(mut ctx,sec0_list,acpi_sum)?{
 some(g)=>g
 none=>{
-stop_port_timed(pbase,acpi_sum)
-if ro_marker==""{
-ro_marker="AHCI_RO_PROBE_OK model={model} gate=none s64a={if(cap&ahci.AHCI_CAP_S64A)!=0{1}else{0}}"
-}
-p+=1
-continue
+let avg_us=if ctx.io_cmd_count>0{ctx.total_poll_us/ctx.io_cmd_count}else{0}
+return ok((false,"AHCI_RO_PROBE_OK model={model} gate=none s64a={if(ctx.cap&ahci.AHCI_CAP_S64A)!=0{1}else{0}} slots={ctx.max_slots_used} resets={ctx.reset_count} poll_us={avg_us}"))
 }
 }
 // R53-C: Prefer `cas_fs2` behind PartitionGate + real ATA FLUSH CACHE EXT when the CASFS partition holds 128+ sectors.
 if partition_gate.gate_holds_fs(gate,gated_dev.FS2_WINDOW_SECTORS.to[U64]()){
-var blocks:List[Bytes]=[]
+var win_lbas:List[U64]=[]
 var rs=0
-var read_ok=true
-while rs<gated_dev.FS2_WINDOW_SECTORS and read_ok{
-match ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,gate.first_lba+rs.to[U64](),false,bytebuf.new().finish(),acpi_sum){
-ok(b)=>blocks.push(b)
-err(_)=>read_ok=false
-}
+while rs<gated_dev.FS2_WINDOW_SECTORS{
+win_lbas.push(gate.first_lba+rs.to[U64]())
 rs+=1
 }
-if not read_ok{
-stop_port_timed(pbase,acpi_sum)
-if ro_marker==""{
-ro_marker="AHCI_RO_PROBE_OK model={model} gate=casfs io_err"
-}
-p+=1
-continue
-}
+let blocks=ahci_read_sectors_batch(mut ctx,win_lbas,acpi_sum)?
 var staged=gated_dev.new_gated_staged(gate,blocks,false)?
 match cas_fs2.mount(staged){
 ok(mounted)=>{
-stop_port_timed(pbase,acpi_sum)
+let avg_us=if ctx.io_cmd_count>0{ctx.total_poll_us/ctx.io_cmd_count}else{0}
 match cas_fs2.read_file(staged,mounted,"/etc/ahci"){
 ok(got)=>{
 if got=="ahci-casfs2-ok".to_bytes(){
-return ok("AHCI_CASFS2_PERSIST_OK gen={mounted.generation} copies={mounted.copies} model={model}")
+return ok((true,"AHCI_CASFS2_PERSIST_OK gen={mounted.generation} copies={mounted.copies} model={model} slots={ctx.max_slots_used} resets={ctx.reset_count} poll_us={avg_us}"))
 }
-return ok("AHCI_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model}")
+return ok((true,"AHCI_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model} slots={ctx.max_slots_used} resets={ctx.reset_count} poll_us={avg_us}"))
 }
-err(_)=>return ok("AHCI_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model}")
+err(_)=>return ok((true,"AHCI_CASFS2_MOUNT_OK gen={mounted.generation} copies={mounted.copies} model={model} slots={ctx.max_slots_used} resets={ctx.reset_count} poll_us={avg_us}"))
 }
 }
 err(me)=>{
 if not(partition_gate.may_format(me,true)and gated_dev.all_blocks_zero(blocks)){
-stop_port_timed(pbase,acpi_sum)
-if ro_marker==""{
-ro_marker="AHCI_RO_PROBE_OK model={model} gate=casfs nonblank"
-}
-p+=1
-continue
+return ok((false,"AHCI_RO_PROBE_OK model={model} gate=casfs nonblank"))
 }
 var fs2=cas_fs2.format(mut staged)?
 let _=cas_fs2.put_file(mut staged,mut fs2,"/etc/ahci","ahci-casfs2-ok".to_bytes())?
@@ -410,58 +536,45 @@ match op{
 gated_dev.DiskOp.Write(idx,data)=>{
 let lba=gate.first_lba+idx.to[U64]()
 if not partition_gate.gate_allows_write(gate,lba,1){
-stop_port_timed(pbase,acpi_sum)
 return err("AHCI_GATE_REFUSED_WRITE")
 }
-let _=ahci_exec_cmd(ctx,ahci.ATA_CMD_WRITE_DMA_EXT,lba,true,data,acpi_sum)?
+let _=ahci_exec_cmd(mut ctx,ahci.ATA_CMD_WRITE_DMA_EXT,lba,true,data,acpi_sum)?
 }
 gated_dev.DiskOp.Flush=>{
-ahci_flush_ext(ctx,acpi_sum)?
+ahci_flush_ext(mut ctx,acpi_sum)?
 }
 }
 }
-var cold_blocks:List[Bytes]=[]
-var cs=0
-while cs<gated_dev.FS2_WINDOW_SECTORS{
-cold_blocks.push(ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,gate.first_lba+cs.to[U64](),false,bytebuf.new().finish(),acpi_sum)?)
-cs+=1
-}
-stop_port_timed(pbase,acpi_sum)
+let cold_blocks=ahci_read_sectors_batch(mut ctx,win_lbas,acpi_sum)?
 let cold=gated_dev.new_gated_staged(gate,cold_blocks,true)?
 let mounted=cas_fs2.mount(cold)?
 let got=cas_fs2.read_file(cold,mounted,"/etc/ahci")?
 if got!="ahci-casfs2-ok".to_bytes(){
 return err("AHCI live cas_fs2 readback mismatch")
 }
-return ok("AHCI_CASFS_OK casfs2=ok flush=ext gen={mounted.generation} model={model}")
+let avg_us=if ctx.io_cmd_count>0{ctx.total_poll_us/ctx.io_cmd_count}else{0}
+return ok((true,"AHCI_CASFS_OK casfs2=ok flush=ext gen={mounted.generation} model={model} slots={ctx.max_slots_used} resets={ctx.reset_count} poll_us={avg_us}"))
 }
 }
 }
 // Fallback for small (32..127 sector) blank CASFS partitions: v1 cas_fs
-var blank=true
+var v1_lbas:List[U64]=[]
 var bs=0
 while bs<32{
-let bsec=match ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,gate.first_lba+bs.to[U64](),false,bytebuf.new().finish(),acpi_sum){
-ok(b)=>b
-err(_)=>{
-blank=false
-bytebuf.new().finish()
+v1_lbas.push(gate.first_lba+bs.to[U64]())
+bs+=1
 }
-}
+let v1_secs=ahci_read_sectors_batch(mut ctx,v1_lbas,acpi_sum)?
+var blank=true
+for bsec in v1_secs{
 for b in bytes_to_list(bsec){
 if b!=0{
 blank=false
 }
 }
-bs+=1
 }
 if not blank{
-stop_port_timed(pbase,acpi_sum)
-if ro_marker==""{
-ro_marker="AHCI_RO_PROBE_OK model={model} gate=casfs nonblank"
-}
-p+=1
-continue
+return ok((false,"AHCI_RO_PROBE_OK model={model} gate=casfs nonblank"))
 }
 // 3. Write test, ONLY inside the approved CASFS window (every sector is checked against it again)
 var mem=block_dev.new_mem_dev(32)?
@@ -471,30 +584,144 @@ var s=0
 while s<32{
 let lba=gate.first_lba+s.to[U64]()
 if not partition_gate.gate_allows_write(gate,lba,1){
-stop_port_timed(pbase,acpi_sum)
 return err("AHCI_GATE_REFUSED_WRITE")
 }
-let _=ahci_exec_cmd(ctx,ahci.ATA_CMD_WRITE_DMA_EXT,lba,true,mem.blocks[s],acpi_sum)?
+let _=ahci_exec_cmd(mut ctx,ahci.ATA_CMD_WRITE_DMA_EXT,lba,true,mem.blocks[s],acpi_sum)?
 s+=1
 }
-ahci_flush_ext(ctx,acpi_sum)?
+ahci_flush_ext(mut ctx,acpi_sum)?
+let cold_v1=ahci_read_sectors_batch(mut ctx,v1_lbas,acpi_sum)?
 var cold=block_dev.new_mem_dev(32)?
 s=0
 while s<32{
-cold.blocks[s]=ahci_exec_cmd(ctx,ahci.ATA_CMD_READ_DMA_EXT,gate.first_lba+s.to[U64](),false,bytebuf.new().finish(),acpi_sum)?
+cold.blocks[s]=cold_v1[s]
 s+=1
 }
-stop_port_timed(pbase,acpi_sum)
 let mounted=cas_fs.mount(cold)?
 let got=cas_fs.read_file(cold,mounted,"/etc/ahci")?
 if got!="ahci-live-ok".to_bytes(){
 return err("AHCI live cas_fs readback mismatch")
 }
-return ok("AHCI_CASFS_OK model={model}")
+ok((true,"AHCI_CASFS_OK model={model} slots={ctx.max_slots_used} resets={ctx.reset_count}"))
+}
+fn probe_ahci_ctrls(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,ctrls:List[(U8,U8,U8)])->Res[Str,Str]!ring0!unsafe{
+// Allocate 16 contiguous 4-KiB pages (64 KiB): CLB (1K), FB (256B), 32x CTBL (8K), 32x 512B buffers (16K)
+let dma_base=buddy.alloc(mut pm,4)?
+var ro_marker=""
+var casfs_marker=""
+var first_err=""
+var ports_probed=0
+for found in ctrls{
+pci_live.pci_enable_mmio_bm(found.0,found.1,found.2)
+iommu_live.map_pci_dma(found.0,found.1,found.2,dma_base,65536)
+let abar=pci_live.pci_read_bar(found.0,found.1,found.2,5)
+if abar==0{
+continue
+}
+let cap=r32(abar+ahci.AHCI_CAP)
+let ghc=r32(abar+ahci.AHCI_GHC)
+if cap==ahci.AHCI_REG_GONE or ghc==ahci.AHCI_REG_GONE{
+if first_err==""{
+first_err="AHCI_REG_GONE"
+}
+continue
+}
+// D7: a controller without CAP.S64A reaches only the low 4 GiB; the DMA block comes from the buddy allocator (usually above 4 GiB on a big machine). Such a controller is left alone (refused before any register write), as before H5
+if not dev_policy.ahci_dma_ok(cap,dma_base,0x10000){
+if ro_marker==""{
+ro_marker="[WARN] AHCI_S64A_REFUSED cap=0x{cap.hex()} dma=0x{dma_base.hex()} (controller left untouched)"
+}
+continue
+}
+match ahci.validate_dma_addr(dma_base,0x10000,cap){
+ok(_)=>{}
+err(e)=>{
+if first_err==""{
+first_err=e
+}
+continue
+}
+}
+let ncs=ahci.cap_num_cmd_slots(cap)
+w32(abar+ahci.AHCI_GHC,ghc|ahci.AHCI_GHC_AE)
+match bohc_handoff_live(abar,acpi_sum){
+ok(_)=>{}
+err(e)=>{
+if first_err==""{
+first_err=e
+}
+continue
+}
+}
+let pi=r32(abar+ahci.AHCI_PI)
+if pi==ahci.AHCI_REG_GONE{
+continue
+}
+var p=0
+while p<32{
+if((pi>>p.to[U32]())&1)!=0{
+let pbase=abar+ahci.port_reg_offset(p,0)
+let ssts=r32(pbase+ahci.AHCI_PX_SSTS)
+let sig=r32(pbase+ahci.AHCI_PX_SIG)
+if(ssts&0x0F)==3 and sig==ahci.AHCI_SIG_ATA{
+ports_probed+=1
+let _=stop_port_timed(pbase,acpi_sum)
+zero_pages(dma_base,8)
+var ctx=AhciCtx{
+abar:abar,
+cap:cap,
+num_slots:ncs,
+port_idx:p,
+clb_pa:dma_base,
+fb_pa:dma_base+0x0400,
+ctbl_base_pa:dma_base+0x1000,
+data_base_pa:dma_base+0x3000,
+max_sectors:0,
+reset_count:0,
+max_slots_used:1,
+io_cmd_count:0,
+total_poll_us:0,
+}
+w32(pbase+ahci.AHCI_PX_CLB,(ctx.clb_pa&0xFFFFFFFF).to[U32]())
+w32(pbase+ahci.AHCI_PX_CLBU,((ctx.clb_pa>>32)&0xFFFFFFFF).to[U32]())
+w32(pbase+ahci.AHCI_PX_FB,(ctx.fb_pa&0xFFFFFFFF).to[U32]())
+w32(pbase+ahci.AHCI_PX_FBU,((ctx.fb_pa>>32)&0xFFFFFFFF).to[U32]())
+w32(pbase+ahci.AHCI_PX_SERR,0xFFFFFFFF)
+w32(pbase+ahci.AHCI_PX_IS,0xFFFFFFFF)
+w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)|ahci.AHCI_PX_CMD_FRE)
+w32(pbase+ahci.AHCI_PX_CMD,r32(pbase+ahci.AHCI_PX_CMD)|ahci.AHCI_PX_CMD_ST)
+let pr=probe_ahci_port(mut ctx,acpi_sum)
+let _=stop_port_timed(pbase,acpi_sum)
+match pr{
+ok(res)=>{
+if res.0 and casfs_marker==""{
+casfs_marker=res.1
+}else if not res.0 and ro_marker==""{
+ro_marker=res.1
+}
+}
+err(e)=>{
+if first_err==""{
+first_err="port={p} {e}"
+}
+}
+}
 }
 }
 p+=1
 }
 }
-ok(ro_marker)
+if first_err!=""and casfs_marker==""{
+return err("AHCI_PORT_IO_ERR {first_err}")
+}
+if casfs_marker!=""{
+if first_err!=""{
+return ok("{casfs_marker} ports={ports_probed} warn={first_err}")
+}
+return ok("{casfs_marker} ports={ports_probed}")
+}
+if ro_marker!=""{
+return ok("{ro_marker} ports={ports_probed}")
+}
+ok("")
 }

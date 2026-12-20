@@ -4,12 +4,17 @@ use std.bytebuf
 use pkg.block_iface
 pub const NVME_REG_CAP:U64=0x00
 pub const NVME_REG_VS:U64=0x08
+pub const NVME_REG_INTMS:U64=0x0C
+pub const NVME_REG_INTMC:U64=0x10
 pub const NVME_REG_CC:U64=0x14
 pub const NVME_REG_CSTS:U64=0x1C
 pub const NVME_REG_AQA:U64=0x24
 pub const NVME_REG_ASQ:U64=0x28
 pub const NVME_REG_ACQ:U64=0x30
+pub const NVME_REG_CMBLOC:U64=0x38
+pub const NVME_REG_CMBSZ:U64=0x3C
 pub const NVME_REG_SQ0TDBL:U64=0x1000
+pub const NVME_CAP_GONE:U64=0xFFFFFFFFFFFFFFFF
 pub const NVME_CC_EN:U32=1
 pub const NVME_CC_SHN_NORMAL:U32=1<<14
 pub const NVME_CC_IOSQES_64:U32=6<<16
@@ -119,6 +124,245 @@ if raw<2000{2000}else{raw}
 pub fn cap_dstrd(cap:U64)->U8{
 ((cap>>32)&0xF).to[U8]()
 }
+/// Check whether `CAP` reads all-ones (PCIe link down / surprise removal).
+pub fn cap_is_gone(cap:U64)->Bool{
+cap==NVME_CAP_GONE
+}
+/// Check `CAP.CSS` bit 0 (NVM Command Set supported).
+pub fn cap_supports_nvm_cs(cap:U64)->Bool{
+((cap>>37)&1)!=0
+}
+/// Check `CAP.MPSMIN` minimum host memory page size in bytes (`2^(12 + MPSMIN)`).
+pub fn cap_mpsmin_bytes(cap:U64)->U64{
+let mpsmin=(cap>>48)&0xF
+1<<(12+mpsmin)
+}
+/// Check `CAP.CMBS` bit 57 (Controller Memory Buffer Supported, NVMe 1.4+).
+pub fn cap_supports_cmb(cap:U64)->Bool{
+((cap>>57)&1)!=0
+}
+/// Clamp desired I/O queue depth against `CAP.MQES + 1` (minimum 2).
+pub fn clamped_io_q_depth(cap:U64,desired:Int)->Res[Int,Str]{
+if cap_is_gone(cap){
+return err("NVME_CAP_GONE")
+}
+if desired<2{
+return err("NVME_QDEPTH_TOO_SMALL")
+}
+let mqes=cap_max_queue_entries(cap)
+if mqes<2{
+return err("NVME_MQES_INVALID")
+}
+ok(if desired<mqes{desired}else{mqes})
+}
+/// Extract `MDTS` (Maximum Data Transfer Size exponent, byte 77 of Identify Controller; 0 = unlimited).
+pub fn parse_identify_mdts(id_ctrl:List[U8])->U8{
+if id_ctrl.len()<=77{
+return 0
+}
+id_ctrl[77]
+}
+/// Compute maximum transfer size in bytes from `CAP.MPSMIN` and `MDTS` (`0` = unlimited).
+pub fn max_transfer_bytes(cap:U64,mdts:U8)->U64{
+if mdts==0{
+return 0
+}
+let mpsmin=cap_mpsmin_bytes(cap)
+let shift:U64=if mdts>20{20}else{mdts.to[U64]()}
+mpsmin<<shift
+}
+@derive(Eq,Show)
+pub struct NvmeNsInfo{
+pub nsze:U64
+pub lba_bytes:Int
+pub metadata_bytes:Int
+pub ext_lba:Bool
+}
+/// Parse NVMe Identify Namespace (CNS=0) including `NSZE`, `LBA` data size, `MS` (metadata bytes), and extended-LBA flag.
+pub fn parse_identify_ns_full(id_ns:List[U8])->Res[NvmeNsInfo,Str]{
+if id_ns.len()<192{
+return err("NVMe Identify Namespace buffer shorter than 192 bytes")
+}
+var nsze:U64=0
+var i=0
+while i<8{
+nsze=nsze|(id_ns[i].to[U64]()<<(i*8).to[U64]())
+i+=1
+}
+let flbas_raw=id_ns[26]
+let flbas=(flbas_raw&0x0F).to[Int]()
+let ext_lba=(flbas_raw&0x10)!=0
+let lbaf_off=128+flbas*4
+let ms=id_ns[lbaf_off].to[Int]()|(id_ns[lbaf_off+1].to[Int]()<<8)
+let lbads=id_ns[lbaf_off+2].to[Int]()
+if lbads<9 or lbads>16{
+return err("NVMe invalid LBADS exponent")
+}
+let lba_bytes=1<<lbads
+ok(NvmeNsInfo{
+nsze:nsze,
+lba_bytes:lba_bytes,
+metadata_bytes:ms,
+ext_lba:ext_lba,
+})
+}
+/// Validate an NVMe I/O request against `NSZE`, `LBA` size, U64 overflow, and `MDTS` (`max_xfer_bytes`, 0 = unlimited).
+pub fn validate_io_request(lba:U64,nlb:U32,lba_bytes:Int,nsze:U64,max_xfer_bytes:U64)->Res[U64,Str]{
+if nlb==0{
+return err("NVME_ZERO_NLB")
+}
+if lba_bytes<512 or(lba_bytes&(lba_bytes-1))!=0{
+return err("NVME_INVALID_LBA_SIZE")
+}
+if nsze==0{
+return err("NVME_NSZE_ZERO")
+}
+if lba>=nsze{
+return err("NVME_LBA_OUT_OF_BOUNDS")
+}
+let nlb64=nlb.to[U64]()
+if nlb64>nsze-lba{
+return err("NVME_LBA_RANGE_OVERFLOW")
+}
+let lb64=lba_bytes.to[U64]()
+if nlb64>(0xFFFFFFFFFFFFFFFF/lb64){
+return err("NVME_XFER_BYTES_OVERFLOW")
+}
+let xfer=nlb64*lb64
+if max_xfer_bytes>0 and xfer>max_xfer_bytes{
+return err("NVME_EXCEEDS_MDTS")
+}
+ok(xfer)
+}
+/// Split a multi-sector NVMe request into `(lba, nlb)` chunks respecting `NSZE`, `MDTS`, and 65536-block CDW12 limit.
+pub fn chunk_io_sectors(lba:U64,total_nlb:U32,lba_bytes:Int,nsze:U64,max_xfer_bytes:U64)->Res[List[(U64,U32)],Str]{
+let _=validate_io_request(lba,total_nlb,lba_bytes,nsze,0)?
+var max_blocks:U64=65536
+if max_xfer_bytes>0{
+let mdts_blocks=max_xfer_bytes/lba_bytes.to[U64]()
+if mdts_blocks==0{
+return err("NVME_MDTS_SMALLER_THAN_LBA")
+}
+if mdts_blocks<max_blocks{
+max_blocks=mdts_blocks
+}
+}
+var chunks:List[(U64,U32)]=[]
+var cur_lba=lba
+var rem=total_nlb.to[U64]()
+while rem>0{
+let take=if rem<max_blocks{rem}else{max_blocks}
+chunks.push((cur_lba,take.to[U32]()))
+cur_lba+=take
+rem-=take
+}
+ok(chunks)
+}
+/// Walk a 256-byte PCI config space (`64` U32 dwords) to detect MSI (`0x05`) and MSI-X (`0x11`, table size).
+pub fn parse_pci_msi_msix(cfg:List[U32])->(Bool,Bool,Int){
+if cfg.len()<16{
+return(false,false,0)
+}
+let status=(cfg[1]>>16)&0xFFFF
+if(status&0x10)==0{
+return(false,false,0)
+}
+var ptr=(cfg[13]&0xFC).to[Int]()
+var has_msi=false
+var has_msix=false
+var msix_vecs=0
+var hops=0
+while ptr>=0x40 and ptr<=0xFC and hops<48{
+let dw=cfg[ptr/4]
+let cap_id=dw&0xFF
+let next=((dw>>8)&0xFC).to[Int]()
+if cap_id==0x05{
+has_msi=true
+}else if cap_id==0x11{
+has_msix=true
+let ctrl=(dw>>16)&0xFFFF
+msix_vecs=((ctrl&0x7FF)+1).to[Int]()
+}
+if next==0 or next==ptr{
+break
+}
+ptr=next
+hops+=1
+}
+(has_msi,has_msix,msix_vecs)
+}
+/// Pure host-testable queue-depth > 1 tracker supporting out-of-order CID completions.
+pub struct NvmePendingQueue{
+pub capacity:Int
+pub in_flight:List[Bool]
+pub slot_cid:List[U16]
+pub active_count:Int
+}
+pub fn new_pending_queue(capacity:Int)->Res[NvmePendingQueue,Str]{
+if capacity<1 or capacity>64{
+return err("NVME_PENDING_CAP_INVALID")
+}
+var inf:List[Bool]=[]
+var cids:List[U16]=[]
+var i=0
+while i<capacity{
+inf.push(false)
+cids.push(0)
+i+=1
+}
+ok(NvmePendingQueue{
+capacity:capacity,
+in_flight:inf,
+slot_cid:cids,
+active_count:0,
+})
+}
+pub fn pending_submit(mut q:NvmePendingQueue,cid:U16)->Res[Int,Str]{
+var i=0
+while i<q.capacity{
+if q.in_flight[i]and q.slot_cid[i]==cid{
+return err("NVME_DUPLICATE_CID")
+}
+i+=1
+}
+var slot=-1
+i=0
+while i<q.capacity{
+if not q.in_flight[i]{
+slot=i
+break
+}
+i+=1
+}
+if slot<0{
+return err("NVME_QUEUE_FULL")
+}
+q.in_flight[slot]=true
+q.slot_cid[slot]=cid
+q.active_count+=1
+ok(slot)
+}
+pub fn pending_complete(mut q:NvmePendingQueue,cqe:NvmeCqe)->Res[Int,Str]{
+var slot=-1
+var i=0
+while i<q.capacity{
+if q.in_flight[i]and q.slot_cid[i]==cqe.cid{
+slot=i
+break
+}
+i+=1
+}
+if slot<0{
+return err("NVME_UNEXPECTED_CID")
+}
+q.in_flight[slot]=false
+q.slot_cid[slot]=0
+q.active_count-=1
+if cqe.status_code!=0 or cqe.status_type!=0{
+return err("NVME_CMD_ERR sct={cqe.status_type} sc={cqe.status_code}")
+}
+ok(slot)
+}
 /// P5: Check `CSTS` for device-gone (`0xFFFFFFFF`), fatal status (`CFS`), and `RDY`.
 pub fn check_csts(csts:U32)->Res[Bool,Str]{
 if csts==NVME_REG_GONE{
@@ -151,23 +395,8 @@ b.finish().text().unwrap_or("")
 }
 /// Parse NVMe Identify Namespace (CNS=0): returns `(nsze_blocks, lba_size_bytes)`.
 pub fn parse_identify_ns(id_ns:List[U8])->Res[(U64,Int),Str]{
-if id_ns.len()<192{
-return err("NVMe Identify Namespace buffer shorter than 192 bytes")
-}
-var nsze:U64=0
-var i=0
-while i<8{
-nsze=nsze|(id_ns[i].to[U64]()<<(i*8).to[U64]())
-i+=1
-}
-let flbas=(id_ns[26]&0x0F).to[Int]()
-let lbaf_off=128+flbas*4
-let lbads=id_ns[lbaf_off+2].to[Int]()
-if lbads<9 or lbads>16{
-return err("NVMe invalid LBADS exponent")
-}
-let lba_bytes=1<<lbads
-ok((nsze,lba_bytes))
+let full=parse_identify_ns_full(id_ns)?
+ok((full.nsze,full.lba_bytes))
 }
 /// P5: Build chained 4-KiB PRP list pages for transfers spanning > 512 pages (NVMe Base 2.1 PRP chaining).
 /// Each page holds up to 511 data entries + 1 chain pointer to the next PRP list page.
@@ -408,4 +637,70 @@ let prp_pages=build_chained_prp_pages(0x100000,0x500000,600).unwrap()
 assert prp_pages.len()==2
 assert prp_pages[0].len()==512 and prp_pages[0][511]==0x501000
 assert prp_pages[1].len()==89
+}
+test"H5: NVMe MS metadata, MDTS chunking, LBA bounds/overflow, MQES clamp, PCI MSI-X, and out-of-order QD>1"{
+// CAP.MQES clamping & CAP gone/NVM CS/MPSMIN checks
+let cap_small:U64=3|(6<<24)|(1<<37) // MQES=3 (4 entries), NVM CS=1, MPSMIN=0 (4096B)
+assert cap_supports_nvm_cs(cap_small)
+assert cap_mpsmin_bytes(cap_small)==4096
+assert clamped_io_q_depth(cap_small,16).unwrap()==4
+assert clamped_io_q_depth(NVME_CAP_GONE,16).is_err()
+// MDTS=1 -> 2^1 * 4096 = 8192 bytes (16 sectors of 512B)
+assert max_transfer_bytes(cap_small,1)==8192
+assert max_transfer_bytes(cap_small,0)==0
+// Validate I/O bounds, U64 overflow, and MDTS enforcement
+assert validate_io_request(0,16,512,100,8192).unwrap()==8192
+assert validate_io_request(0,17,512,100,8192).is_err() // exceeds MDTS
+assert validate_io_request(100,1,512,100,0).is_err() // LBA == NSZE
+assert validate_io_request(0xFFFFFFFFFFFFFFFF,2,512,0xFFFFFFFFFFFFFFFF,0).is_err() // U64 overflow
+assert validate_io_request(0,0,512,100,0).is_err() // zero NLB
+// Chunking 40 sectors under 8192B MDTS (16 sectors/chunk) -> 16 + 16 + 8
+let chunks=chunk_io_sectors(10,40,512,100,8192).unwrap()
+assert chunks.len()==3 and chunks[0]==(10,16)and chunks[1]==(26,16)and chunks[2]==(42,8)
+// Identify Namespace with MS=8 metadata and ext_lba=true
+var id_ns:List[U8]=[]
+var i=0
+while i<256{
+id_ns.push(0)
+i+=1
+}
+id_ns[0]=0x00
+id_ns[1]=0x10
+id_ns[26]=0x10 // FLBAS idx=0, bit4 ext_lba=1
+id_ns[128]=8 // MS = 8 bytes
+id_ns[130]=9 // LBADS = 9 -> 512 bytes
+let ns_full=parse_identify_ns_full(id_ns).unwrap()
+assert ns_full.nsze==4096 and ns_full.lba_bytes==512 and ns_full.metadata_bytes==8 and ns_full.ext_lba
+// Out-of-order QD=4 completion matching by CID
+var pq=new_pending_queue(4).unwrap()
+let s0=pending_submit(mut pq,10).unwrap()
+let s1=pending_submit(mut pq,11).unwrap()
+let s2=pending_submit(mut pq,12).unwrap()
+let s3=pending_submit(mut pq,13).unwrap()
+assert s0==0 and s1==1 and s2==2 and s3==3
+assert pending_submit(mut pq,14).is_err() // queue full
+// Complete out of order: 12 -> 10 -> 13 -> 11
+let c12=decode_cqe(0,1,12|(1<<16))
+let c10=decode_cqe(0,2,10|(1<<16))
+let c13=decode_cqe(0,3,13|(1<<16))
+let c11=decode_cqe(0,4,11|(1<<16))
+assert pending_complete(mut pq,c12).unwrap()==2
+assert pending_complete(mut pq,c10).unwrap()==0
+assert pending_complete(mut pq,c10).is_err() // duplicate/stray CID rejected
+assert pending_complete(mut pq,c13).unwrap()==3
+assert pending_complete(mut pq,c11).unwrap()==1
+assert pq.active_count==0
+// PCI MSI/MSI-X capability walk (MSI at 0x40 -> MSI-X at 0x50 with 16 vectors)
+var cfg:List[U32]=[]
+var ci=0
+while ci<64{
+cfg.push(0)
+ci+=1
+}
+cfg[1]=0x00100000 // status cap list bit
+cfg[13]=0x40 // cap ptr
+cfg[0x40/4]=0x05|(0x50<<8) // MSI -> 0x50
+cfg[0x50/4]=0x11|(0<<8)|(15<<16) // MSI-X, table size = 16
+let mi=parse_pci_msi_msix(cfg)
+assert mi.0 and mi.1 and mi.2==16
 }
