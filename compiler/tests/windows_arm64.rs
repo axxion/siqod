@@ -96,7 +96,7 @@ fn the_same_program_builds_to_the_same_bytes_and_not_to_the_x86_64_ones() {
 fn what_the_target_does_not_do_yet_is_refused_by_name() {
     let dir = common::scratch("winarm64-refused");
     let g = build(&dir, &source("examples/hello.sq"), "windows-arm64", &["-g"]).unwrap_err();
-    assert!(g.contains("`-g` is not made for `--target windows-arm64`"), "{g}");
+    assert!(g.contains("E0218") && g.contains("`-g` is not made for `--target windows-arm64`") && !g.contains("error: error"), "{g}");
     // A window program takes C callbacks (`Ptr.of`): the entry a C caller makes is not written for ARM64 yet.
     let w = build(&dir, &source("examples/breakout/src/win_main.sq"), "windows-arm64", &[]).unwrap_err();
     assert!(w.contains("E0218") && w.contains("windows-arm64"), "{w}");

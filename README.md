@@ -45,7 +45,7 @@ Run on the real system, by the author's tests:
 - **Windows x86-64**: native, the main development system (interpreter, native, GPU with a Vulkan driver, audio).
 - **Linux x86-64**: natively under WSL (Ubuntu), including the software Vulkan driver (lavapipe).
 - **macOS on Apple Silicon**: on a Mac with an M-series chip, and the iOS simulator on it.
-- **Windows on ARM64** (`windows-arm64`): natively on a Snapdragon laptop: the examples and benchmarks, `siq test --native`, and the compiler itself, built there to the same bytes as built elsewhere.
+- **Windows on ARM64** (`windows-arm64`): natively on an ARM64 Windows laptop: the examples and benchmarks, `siq test --native`, and the compiler itself, built there to the same bytes as built elsewhere.
 - **iOS arm64 device**: the test programs, on one iPhone.
 - **wasm**: run under a WASI runtime (`wasmtime` or Node.js) when one is installed.
 
