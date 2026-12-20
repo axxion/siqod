@@ -16,6 +16,13 @@ const LINES: &str = "1.1.1.1 - - [d/M/2024:00:00:00 +0000] \"GET /\" 200 5 \"-\"
 const ANSWER: &str = "lines=5 matched=4 timed=3\nip 1.1.1.1 2\nip 2.2.2.2 2\nstatus 200 2\nstatus 404 1\nstatus 500 1\np50=15 p95=40\n";
 
 #[test]
+fn the_nullable_counted_loop_of_the_sweep_is_not_eaten_by_interpolation() {
+    // `"(?:a?){6}"` is the string `(?:a?)6` (`{6}` interpolates the number 6, warning W0007), so the nullable counted loop was never tried; the brace is written `\{`
+    assert!(SWEEP.contains("\"(?:a?)\\{6}\""), "the nullable counted loop must be spelled with an escaped brace");
+    assert!(!SWEEP.contains("\"(?:a?){6}\""), "an unescaped {{6}} in a string interpolates");
+}
+
+#[test]
 fn the_sweep_agrees_with_the_pike_vm_on_the_interpreter() {
     // the interpreter runs the kernel of 9.694 for both patterns of a pair, so this only checks the program; the native run below is the one that tells the engines apart
     let got = common::interp_named("regex_bt.sq", &lf(SWEEP), &["small"], &[]).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
