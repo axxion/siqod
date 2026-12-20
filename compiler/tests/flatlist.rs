@@ -186,9 +186,9 @@ fn wrong_builds_of_the_pair_fusion_and_the_threading_are_caught() {
     }
 }
 
-/// The same programs with `--flat-lists` (9.20 S1b, internal: x86-64 only): a `List` of a struct of scalars keeps its rows in the list. Every
+/// The same programs with `--flat-lists` (9.20 S1b, S1d: x86-64 Windows/Linux, macOS AArch64, Linux AArch64 and Linux RISC-V): a `List` of a struct of scalars keeps its rows in the list. Every
 /// program must print what the interpreter printed, with and without the optimizer, with the leak check, and the tasks on 1, 2 and 8 threads.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "riscv64", target_os = "linux")))]
 #[test]
 fn native_code_with_flat_lists_prints_the_same() {
     for (name, src, want) in PROGRAMS {
@@ -214,7 +214,7 @@ fn native_code_with_flat_lists_prints_the_same() {
 /// `!noalloc` counts what a flat layout builds: a whole element read of a list of structs allocates an object with `--flat-lists`, so
 /// a function that reads one and is `!noalloc` is refused (`E0511`) there and accepted without the flag (the optimizer leaves no object when
 /// the element is only read field by field: `first_x` passes in both, and `mid`, where two elements meet in a variable, since S1c).
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "riscv64", target_os = "linux")))]
 #[test]
 fn a_whole_element_read_is_an_allocation_for_noalloc_with_flat_lists() {
     let src = lf(include_str!("flatlist/noalloc.sq"));
@@ -301,27 +301,113 @@ fn arm64_and_riscv64_print_the_same_under_qemu() {
             let file = format!("{name}.sq");
             let dir = common::program(&file, &lf(src));
             let exe = dir.join("run");
-            let o = common::siq_in(&dir, &["build", &file, "--target", target, "-o", &exe.to_string_lossy(), "--check-leaks"]);
-            assert_eq!(o.status, 0, "{name} {target}: {}", o.stderr);
-            let ran = common::output_within(Command::new(&qemu).arg(&exe).env("SIQ_THREADS", "1")).unwrap();
-            let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
-            let stdout = lf(&common::text(&ran.stdout));
-            if want.contains("trap: ") {
-                assert_eq!(stdout, stdout_of(want), "{name} on {target}");
-                assert_ne!(ran.status.code(), Some(0), "{name} on {target} must trap");
-            } else {
-                assert_eq!((ran.status.code(), stderr.as_str()), (Some(0), ""), "{name} on {target}");
-                assert_eq!(stdout, lf(want), "{name} on {target} under {qemu}");
+            let exe_s = exe.to_string_lossy().into_owned();
+            for (mode, flags, flat_tup) in [
+                ("boxed", vec!["--no-flat-lists", "--check-leaks"], false),
+                ("flat", vec!["--flat-lists", "--check-leaks", "--verify"], false),
+                ("flat-noopt", vec!["--flat-lists", "--no-opt", "--check-leaks"], false),
+                ("flattup", vec!["--flat-lists", "--check-leaks", "--verify"], true),
+            ] {
+                if flat_tup && name != "tuples" && name != "pairs" && name != "rows" {
+                    continue;
+                }
+                let mut args = vec!["build", file.as_str(), "--target", target, "-o", exe_s.as_str()];
+                args.extend_from_slice(&flags);
+                let o = if flat_tup {
+                    common::siq_in_env(&dir, &args, "SIQ_FLAT_TUPLES", std::ffi::OsStr::new("1"))
+                } else {
+                    common::siq_in(&dir, &args)
+                };
+                assert_eq!(o.status, 0, "{name} {target} {mode}: {}", o.stderr);
+                let ran = common::output_within(Command::new(&qemu).arg(&exe).env("SIQ_THREADS", "1")).unwrap();
+                let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
+                let stdout = lf(&common::text(&ran.stdout));
+                if want.contains("trap: ") {
+                    assert_eq!(stdout, stdout_of(want), "{name} {mode} on {target}");
+                    assert_ne!(ran.status.code(), Some(0), "{name} {mode} on {target} must trap");
+                } else {
+                    assert_eq!((ran.status.code(), stderr.as_str()), (Some(0), ""), "{name} {mode} on {target}");
+                    assert_eq!(stdout, lf(want), "{name} {mode} on {target} under {qemu}");
+                }
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
 
+/// SP.3b (9.20 S1d): `--flat-lists` builds cleanly with `--verify`, `--verify-regs` and `--check-leaks` for
+/// `linux-arm64`, `linux-riscv64` and `macos` (producing images distinct from `--no-flat-lists` and enforcing
+/// `!noalloc` `E0511` on whole-element reads), while non-flat targets (`wasm`, `freestanding`, `freestanding-riscv64`)
+/// stay boxed and produce byte-identical images with or without `--flat-lists`.
+#[test]
+fn arm64_riscv64_and_macos_flat_lists_cross_build_and_other_targets_stay_boxed() {
+    let sample = [
+        ("alias", include_str!("flatlist/alias.sq")),
+        ("floats", include_str!("flatlist/floats.sq")),
+        ("rows", include_str!("flatlist/rows.sq")),
+        ("sortmut", include_str!("flatlist/sortmut.sq")),
+        ("pops", include_str!("flatlist/pops.sq")),
+        ("lcache", include_str!("flatlist/lcache.sq")),
+        ("tuples", include_str!("flatlist/tuples.sq")),
+    ];
+    for target in ["linux-arm64", "linux-riscv64", "macos"] {
+        for (name, src) in sample {
+            let file = format!("{name}.sq");
+            let dir = common::program(&file, &lf(src));
+            let exe = dir.join("out");
+            let exe_s = exe.to_string_lossy().into_owned();
+            let args = ["build", file.as_str(), "--target", target, "-o", exe_s.as_str(), "--flat-lists", "--verify", "--verify-regs", "--check-leaks"];
+            let o = if name == "tuples" {
+                common::siq_in_env(&dir, &args, "SIQ_FLAT_TUPLES", std::ffi::OsStr::new("1"))
+            } else {
+                common::siq_in(&dir, &args)
+            };
+            assert_eq!(o.status, 0, "{name} {target}: {}{}", o.stdout, o.stderr);
+            if name == "rows" {
+                let flat_bytes = std::fs::read(&exe).unwrap();
+                let boxed = dir.join("boxed");
+                let boxed_s = boxed.to_string_lossy().into_owned();
+                let ob = common::siq_in(&dir, &["build", file.as_str(), "--target", target, "-o", boxed_s.as_str(), "--no-flat-lists", "--check-leaks"]);
+                assert_eq!(ob.status, 0, "boxed {name} {target}: {}", ob.stderr);
+                let boxed_bytes = std::fs::read(&boxed).unwrap();
+                assert_ne!(flat_bytes, boxed_bytes, "{target}: --flat-lists must not be stripped on {name}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // `!noalloc` refuses a whole-element read under `--flat-lists` and accepts `--no-flat-lists` and `SIQ_FLAT_LISTS=default`.
+        let dir = common::program("noalloc.sq", &lf(include_str!("flatlist/noalloc.sq")));
+        let exe = dir.join("p");
+        let exe_s = exe.to_string_lossy().into_owned();
+        let flat = common::siq_in(&dir, &["build", "noalloc.sq", "--target", target, "-o", exe_s.as_str(), "--flat-lists"]);
+        assert_ne!(flat.status, 0, "{target}: flat build must refuse noalloc whole-element read");
+        assert!(flat.stderr.contains("E0511") && flat.stderr.contains("whole element"), "{target}: {}", flat.stderr);
+        let boxed = common::siq_in(&dir, &["build", "noalloc.sq", "--target", target, "-o", exe_s.as_str(), "--no-flat-lists"]);
+        assert_eq!(boxed.status, 0, "{target} boxed noalloc: {}", boxed.stderr);
+        let def = common::siq_in_env(&dir, &["build", "noalloc.sq", "--target", target, "-o", exe_s.as_str()], "SIQ_FLAT_LISTS", std::ffi::OsStr::new("default"));
+        assert_eq!(def.status, 0, "{target} default noalloc: {}", def.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Non-flat targets strip `--flat-lists` and emit byte-identical images.
+    let tiny = "struct P {\n    x: Int\n    y: Int\n}\n\nfn main() {\n    var xs: List[P] = [P { x: 1, y: 2 }]\n    xs.push(P { x: 3, y: 4 })\n    print(\"{xs[0].x + xs[1].y}\")\n}\n";
+    for target in ["wasm", "freestanding", "freestanding-riscv64"] {
+        let dir = common::program("tiny.sq", tiny);
+        let b = dir.join("boxed");
+        let f = dir.join("flat");
+        let ob = common::siq_in(&dir, &["build", "tiny.sq", "--target", target, "-o", &b.to_string_lossy(), "--no-flat-lists"]);
+        assert_eq!(ob.status, 0, "{target} boxed: {}", ob.stderr);
+        let of = common::siq_in(&dir, &["build", "tiny.sq", "--target", target, "-o", &f.to_string_lossy(), "--flat-lists"]);
+        assert_eq!(of.status, 0, "{target} flat: {}", of.stderr);
+        assert_eq!(std::fs::read(&b).unwrap(), std::fs::read(&f).unwrap(), "{target}: must stay boxed and byte-identical with --flat-lists");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// SP.3 M2: flat tuples (`SIQ_FLAT_TUPLES=1` / `--opt=all,flat,flattup`) match the golden output
 /// with `--verify`, `--verify-regs`, and `--check-leaks`, and the deliberate wrong build (`ftmut`)
 /// is refused without `SIQ_ALLOW_VEC_MUTANT=1` and caught by the golden when allowed.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "riscv64", target_os = "linux")))]
 #[test]
 fn flat_tuples_golden_and_mutant() {
     let src = lf(include_str!("flatlist/tuples.sq"));
