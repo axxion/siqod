@@ -67,6 +67,26 @@ MUTANTS = [
     ("m27", "constant fold of % with the sign of the divisor", [("opt.sq", "res=some(x%y)", "res=some((x%y+y)%y)")]),
     ("m28", ">> folded by division (rounds a negative value toward zero)",
      [("opt.sq", "if x>=0 and y>=0 and y<types.int_bits(t){\nres=some(x>>y)", "if y>=0 and y<types.int_bits(t){\nres=some(x/(1<<y))")]),
+    # SP.7 / 9.21 rule-family mutants (caught by opt_exh sweeps):
+    ("m29", "rem_test: bitmask off by one (m0 - 2 instead of m0 - 1)",
+     [("opt.sq", "sir.Inst.IConst(sir.Const.KInt(m0-1))", "sir.Inst.IConst(sir.Const.KInt(m0-2))")],
+     "rem_test_exhaustive_8bit_and_sampled_16bit_64bit"),
+    ("m30", "imul 3/5/9 -> lea: scale off by one",
+     [("codegen.sq", "self.a.lea(w,x64.mem_indexed(xr,xr,self.imm[y]-1,0))", "self.a.lea(w,x64.mem_indexed(xr,xr,self.imm[y]-2,0))")],
+     "imul_3_5_9_lea_exhaustive_8bit_and_boundaries"),
+    ("m31", "thread_cond: threads edge to the wrong target",
+     [("opt.sq", "let pick=if passes&TMUT!=0{not j.2}else{j.2}", "let pick=not j.2")],
+     "thread_cond_exhaustive_and_mutant"),
+    ("m32", "flat_pops: reads element from list after drop_at instead of before",
+     [("opt.sq", "if e>=0 and uses[e]>0{\nf.values[e].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(\"index\",[xs,at]))\nkeep.push(e)\n}\nf.values[l].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(\"List.drop_at\",[xs,at]))\nkeep.push(l)",
+       "f.values[l].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(\"List.drop_at\",[xs,at]))\nkeep.push(l)\nif e>=0 and uses[e]>0{\nf.values[e].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(\"index\",[l,at]))\nkeep.push(e)\n}")],
+     "flat_pops_exhaustive_and_disable"),
+    ("m33", "pair_fuse: uses longer source length instead of shorter",
+     [("opt.sq", "let mm=if passes&PMUT_LEN!=0{", "let mm=if true{")],
+     "pair_fuse_exhaustive_and_mutants"),
+    ("m34", "vector_loops: skips scalar tail element",
+     [("opt.sq", "if passes&VMUT_TAIL!=0{", "if true{")],
+     "vector_loops_unit_stride_sweep_and_mutants"),
 ]
 
 
@@ -79,7 +99,8 @@ def run(cmd, cwd=None, timeout=900):
 
 
 def mutant(seed, work, m):
-    name, what, edits = m
+    name, what, edits = m[0], m[1], m[2]
+    exh_test = m[3] if len(m) > 3 else None
     dst = os.path.join(work, name)
     shutil.copytree(os.path.join(ROOT, "selfhost"), dst, ignore=shutil.ignore_patterns("target"))
     for file, old, new in edits:
@@ -92,6 +113,17 @@ def mutant(seed, work, m):
     code, out, err = run([seed, "build", "-o", exe], cwd=dst)
     if code != 0:
         return name, what, "BROKEN", "the mutant does not build: " + (out + err)[:300]
+    if exh_test:
+        env = dict(os.environ)
+        env["SIQ"] = exe
+        p = subprocess.run(
+            ["cargo", "test", "--release", "--offline", "--test", "opt_exh", "--", exh_test, "--exact"],
+            cwd=os.path.join(ROOT, "compiler"), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300,
+        )
+        verdict = "CAUGHT" if p.returncode != 0 else "SURVIVED"
+        detail = f"opt_exh::{exh_test} exit={p.returncode}"
+        shutil.rmtree(dst, ignore_errors=True)
+        return name, what, verdict, detail
     fails, crashed, loose = [], [], ""
     for k in range(10):
         code, out, err = run([exe, "selfcheck-opt", "part", str(k)], timeout=300)

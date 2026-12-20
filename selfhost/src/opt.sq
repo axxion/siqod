@@ -18,10 +18,13 @@
 //   places or more remembers its results in a table of the data area
 use pkg.ctfe
 use pkg.interp
+use pkg.optdbg
 use pkg.sir
 use pkg.tyctx
 use pkg.types
 use pkg.verify
+// The bits of `passes` (an Int), those of `codegen.sq` too (`REGCHECK`, `TIMEPASSES`, `CONTAIN`, `NOFLAT`, `LIB`): no two constants may share a bit, and `compiler/tests/pass_bits.rs`
+// fails when two do. Used: 0-27 (the passes and the flags below), 39-52. Free: 28-38 and 53-62 (bit 63 is the sign); a new switch takes the lowest free bit and is noted here.
 pub const FOLD=1
 pub const PARAMS=2
 pub const BRANCH=4
@@ -155,7 +158,7 @@ pub fn from_args(args:List[Str],default:Int)->Res[Int,Str]{
 var passes=default
 var verifying=false
 for a in args{
-if a=="--verify"{
+if a=="--verify"or a=="--verify-each"{
 verifying=true
 }else if a=="noopt"or a=="--no-opt"{
 passes=0
@@ -170,17 +173,18 @@ passes=parse_passes(a.byte_slice(6,a.byte_len()))?
 ok(if verifying{passes|VERIFY}else{passes})
 }
 /// `roots` are the functions the program starts from (`main`, `comptime` expressions).
-pub fn run(funcs:List[sir.Func],cx:tyctx.Cx,passes:Int,roots:List[Int])->List[sir.Func]{
+pub fn run(funcs:List[sir.Func],cx:tyctx.Cx,passes:Int,roots:List[Int])->List[sir.Func]!fs{
 var found:List[Str]=[]
 run_checked(funcs,cx,passes,roots,mut found)
 }
 /// `run`; with `VERIFY` among the passes, what `verify.check` finds after each pass is added to `found`.
-pub fn run_checked(funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str])->List[sir.Func]{
+pub fn run_checked(funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str])->List[sir.Func]!fs{
 let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL|NOGUARD|VEC|NOVEC|VMUT_TAIL|VMUT_LEN|PMUT_LEN|PMUT_CONS|TMUT|SIZE)
 let checking=passes0&VERIFY!=0
 if passes&(VERIFY-1)==0{
 return funcs
 }
+var dbg=optdbg.load()
 // Steps all the compile-time calls of the program may take together.
 var budget=PURE_TOTAL
 var cur=funcs
@@ -188,7 +192,7 @@ if passes&INLINE==0{
 var out:List[sir.Func]=[]
 for f0 in funcs{
 var f=f0
-optimize_with(mut f,cx,passes,if checking{some(funcs)}else{none},mut found)
+optimize_with_dbg(mut f,cx,passes,if checking{some(funcs)}else{none},mut found,mut dbg)
 out.push(f)
 }
 cur=out
@@ -204,46 +208,125 @@ var sp=Spec{keys:Map.new(),budget:SPEC_FLOOR+total/SPEC_SHARE}
 let csets=if passes&NOGUARD==0 and passes&LOOP!=0{closure_sets(funcs)}else{[]}
 for fi in info.order{
 var f=cur[fi]
-if passes&NOFUSE==0 and passes&FOLD!=0{
+if passes&NOFUSE==0 and passes&FOLD!=0 and optdbg.allow(mut dbg,"fuse",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 fuse(mut f,fi,mut cur,mut info,cx,passes,scope[fi],checking,mut found)
+if dbg.trace{
+let ai=optdbg.func_insts(f)
+let ab=f.blocks.len()
+if ai!=bi or ab!=bb{
+optdbg.note_change(mut dbg,"fuse",f.name,bi,ai,bb,ab)
 }
+}
+}
+if optdbg.allow(mut dbg,"inline",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+inline_into(mut f,fi,cur,info,scope[fi])
+if dbg.trace{
+let ai=optdbg.func_insts(f)
+let ab=f.blocks.len()
+if ai!=bi or ab!=bb{
+optdbg.note_change(mut dbg,"inline",f.name,bi,ai,bb,ab)
+}
+}
+if checking{
+note(mut found,cur,f,cx,"inline")
+}
+}
+if passes&FOLD!=0 and optdbg.allow(mut dbg,"specialize",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+specialize(mut f,fi,mut cur,mut info,mut sp,cx,passes,scope[fi],0,checking,mut found)
+if dbg.trace{
+let ai=optdbg.func_insts(f)
+let ab=f.blocks.len()
+if ai!=bi or ab!=bb{
+optdbg.note_change(mut dbg,"specialize",f.name,bi,ai,bb,ab)
+}
+}
+}
+let indirect=count_indirect(f)
+optimize_with_dbg(mut f,cx,passes,if checking{some(cur)}else{none},mut found,mut dbg)
+// 9.20 S2a: a list of pairs that only a loop reads is not built (after the first round: the sources are no longer carried around the loop).
+if passes&NOFUSE==0 and passes&FOLD!=0 and optdbg.allow(mut dbg,"pair_inline",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if pair_inline(mut f,cur,info){
+if dbg.trace{optdbg.note_change(mut dbg,"pair_inline",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
+if checking{
+note(mut found,cur,f,cx,"pair_inline")
+}
+optimize_with_dbg(mut f,cx,passes,if checking{some(cur)}else{none},mut found,mut dbg)
+}
+}
+if passes&NOFUSE==0 and passes&FOLD!=0 and optdbg.allow(mut dbg,"pair_fuse",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if pair_fuse(mut f,cur,passes){
+if dbg.trace{optdbg.note_change(mut dbg,"pair_fuse",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
+if checking{
+note(mut found,cur,f,cx,"pair_fuse")
+}
+optimize_with_dbg(mut f,cx,passes,if checking{some(cur)}else{none},mut found,mut dbg)
+}
+}
+// Calls of closures that are known now are direct calls: the closure's function may be inlined.
+if count_indirect(f)<indirect and optdbg.allow(mut dbg,"inline",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+inline_into(mut f,fi,cur,info,scope[fi])
+if dbg.trace{
+let ai=optdbg.func_insts(f)
+let ab=f.blocks.len()
+if ai!=bi or ab!=bb{
+optdbg.note_change(mut dbg,"inline",f.name,bi,ai,bb,ab)
+}
+}
+if checking{
+note(mut found,cur,f,cx,"inline")
+}
+optimize_with_dbg(mut f,cx,passes,if checking{some(cur)}else{none},mut found,mut dbg)
+}
+// 9.186: what is still called through a pointer in a loop and can only be one of a few closure functions is a chain of tests and direct calls.
+if not csets.is_empty()and not scope[fi]and optdbg.allow(mut dbg,"guard_calls",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if guard_calls(mut f,cur,csets){
+if dbg.trace{optdbg.note_change(mut dbg,"guard_calls",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
+if checking{
+note(mut found,cur,f,cx,"guard_calls")
+}
+// Twice: the closure's function is inlined first, and what it calls (`|x| t.step(x)`) is then in the loop.
+for _r in 0..2{
+if optdbg.allow(mut dbg,"inline",f.name){
 inline_into(mut f,fi,cur,info,scope[fi])
 if checking{
 note(mut found,cur,f,cx,"inline")
 }
-if passes&FOLD!=0{
-specialize(mut f,fi,mut cur,mut info,mut sp,cx,passes,scope[fi],0,checking,mut found)
 }
-let indirect=count_indirect(f)
-optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
-// 9.20 S2a: a list of pairs that only a loop reads is not built (after the first round: the sources are no longer carried around the loop).
-if passes&NOFUSE==0 and passes&FOLD!=0 and pair_inline(mut f,cur,info){
-optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
+optimize_with_dbg(mut f,cx,passes,if checking{some(cur)}else{none},mut found,mut dbg)
 }
-if passes&NOFUSE==0 and passes&FOLD!=0 and pair_fuse(mut f,cur,passes){
-optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
-}
-// Calls of closures that are known now are direct calls: the closure's function may be inlined.
-if count_indirect(f)<indirect{
-inline_into(mut f,fi,cur,info,scope[fi])
-optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
-}
-// 9.186: what is still called through a pointer in a loop and can only be one of a few closure functions is a chain of tests and direct calls.
-if not csets.is_empty()and not scope[fi]and guard_calls(mut f,cur,csets){
-// Twice: the closure's function is inlined first, and what it calls (`|x| t.step(x)`) is then in the loop.
-for _r in 0..2{
-inline_into(mut f,fi,cur,info,scope[fi])
-optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
 }
 }
 cur.set(fi,f)
-if passes&PURE!=0{
+if passes&PURE!=0 and optdbg.allow(mut dbg,"fold_pure_calls",cur[fi].name){
+let bi=if dbg.trace{optdbg.func_insts(cur[fi])}else{0}
+let bb=if dbg.trace{cur[fi].blocks.len()}else{0}
 budget=fold_rounds(mut cur,cx,fi,passes,budget)
+if dbg.trace{
+let ai=optdbg.func_insts(cur[fi])
+let ab=cur[fi].blocks.len()
+if ai!=bi or ab!=bb{
+optdbg.note_change(mut dbg,"fold_pure_calls",cur[fi].name,bi,ai,bb,ab)
+}
+}
 }
 record(mut info,fi,cur[fi])
 }
 }
-if passes&MEMO!=0{
+if passes&MEMO!=0 and optdbg.allow(mut dbg,"memoize","<module>"){
 cur=memoize(cur,cx,passes,roots)
 if checking{
 for p in verify.check(cur,cx,verify.PLAIN){
@@ -255,9 +338,12 @@ found.push("after memo: {p}")
 // inlining, for the first time).
 if passes&PURE!=0 and(passes&MEMO!=0 or passes&INLINE==0){
 for fi in 0..cur.len(){
+if optdbg.allow(mut dbg,"fold_pure_calls",cur[fi].name){
 budget=fold_rounds(mut cur,cx,fi,passes,budget)
 }
 }
+}
+optdbg.save(mut dbg)
 cur
 }
 // `fold_pure_calls` on function `fi` until nothing is left to fold: the value of a call may be the
@@ -666,20 +752,30 @@ none=>false
 }
 }
 fn optimize_with(mut f:sir.Func,cx:tyctx.Cx,passes:Int,chk:Opt[List[sir.Func]],mut found:List[Str]){
+var dbg=optdbg.off()
+optimize_with_dbg(mut f,cx,passes,chk,mut found,mut dbg)
+}
+fn optimize_with_dbg(mut f:sir.Func,cx:tyctx.Cx,passes:Int,chk:Opt[List[sir.Func]],mut found:List[Str],mut dbg:optdbg.State){
 if passes==0{
 return
 }
-optimize_core(mut f,cx,passes,chk,mut found)
+optimize_core(mut f,cx,passes,chk,mut found,mut dbg)
 // 9.664: what the passes cleaned up can show a branch on a value made outside a loop that was not one when the loop was looked at: unswitch what is left and run the passes
 // again, until nothing is left (at most three times), so that a second run of the optimizer finds nothing to do.
 var again=0
-while again<3 and passes&LOOP!=0 and passes&WASM==0 and unswitch_loops(mut f){
+while again<3 and passes&LOOP!=0 and passes&WASM==0 and optdbg.allow(mut dbg,"unswitch",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if not unswitch_loops(mut f){
+break
+}
+if dbg.trace{optdbg.note_change(mut dbg,"unswitch",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 again+=1
 let _b=check_pass(mut found,chk,f,cx,"unswitch")
-optimize_core(mut f,cx,passes,chk,mut found)
+optimize_core(mut f,cx,passes,chk,mut found,mut dbg)
 }
 }
-fn optimize_core(mut f:sir.Func,cx:tyctx.Cx,passes:Int,chk:Opt[List[sir.Func]],mut found:List[Str]){
+fn optimize_core(mut f:sir.Func,cx:tyctx.Cx,passes:Int,chk:Opt[List[sir.Func]],mut found:List[Str],mut dbg:optdbg.State){
 if passes==0{
 return
 }
@@ -700,169 +796,284 @@ while round<limit{
 round+=1
 var changed=false
 if passes&FOLD!=0{
+if optdbg.allow(mut dbg,"fold",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if fold(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"fold",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"fold")
 }
+}
+}
+if optdbg.allow(mut dbg,"rem_test",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if rem_test(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"rem_test",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"rem_test")
 }
 }
+}
+}
 if passes&PARAMS!=0{
+if optdbg.allow(mut dbg,"params",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if params(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"params",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"params")
 }
 }
+}
+}
 if passes&BRANCH!=0{
+if optdbg.allow(mut dbg,"branch",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if branches(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"branch",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"branch")
 }
+}
+}
+if optdbg.allow(mut dbg,"dispatch",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if dispatch(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"dispatch",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"dispatch")
 }
 }
+}
+}
 if passes&CFG!=0{
+if optdbg.allow(mut dbg,"cfg",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if cfg(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"cfg",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"cfg")
 }
 }
+}
+}
 if passes&SROA!=0{
+if optdbg.allow(mut dbg,"array_expand",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if array_expand(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"array_expand",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"array_expand")
 }
+}
+}
+if optdbg.allow(mut dbg,"sroa",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if sroa(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"sroa",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"sroa")
 }
+}
+}
+if optdbg.allow(mut dbg,"vsplit",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if vsplit(mut f,cx){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"vsplit",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"vsplit")
 }
+}
+}
+if optdbg.allow(mut dbg,"thread_cond",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if thread_cond(mut f,passes){
 changed=true
 limit=ROUNDS*2
-}
+if dbg.trace{optdbg.note_change(mut dbg,"thread_cond",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"thread_cond")
 }
+}
+}
+if optdbg.allow(mut dbg,"list_sroa",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if list_sroa(mut f){
 changed=true
 limit=ROUNDS*2
-}
+if dbg.trace{optdbg.note_change(mut dbg,"list_sroa",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"list_sroa")
 }
+}
+}
+if optdbg.allow(mut dbg,"lit_list",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if lit_list(mut f){
 changed=true
 limit=ROUNDS*2
-}
+if dbg.trace{optdbg.note_change(mut dbg,"lit_list",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"lit_list")
 }
+}
+}
 if passes&WASM==0{
+if optdbg.allow(mut dbg,"cse",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if cse(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"cse",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"cse")
 }
+}
+}
+if optdbg.allow(mut dbg,"elemfld",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if elemfld(mut f,cx){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"elemfld",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"elemfld")
 }
+}
+}
+if optdbg.allow(mut dbg,"nested_sets",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if nested_sets(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"nested_sets",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"nested_sets")
 }
+}
+}
 if passes&FLAT!=0{
+if optdbg.allow(mut dbg,"flat_pops",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if flat_pops(mut f,cx){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"flat_pops",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"flat_pops")
 }
+}
+}
+if optdbg.allow(mut dbg,"flatrows",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if flatrows(mut f,cx){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"flatrows",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"flatrows")
 }
 }
+}
+}
+if optdbg.allow(mut dbg,"elem_cse",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if elem_cse(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"elem_cse",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"elem_cse")
 }
+}
+}
+if optdbg.allow(mut dbg,"cell_fwd",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if cell_fwd(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"cell_fwd",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"cell_fwd")
 }
+}
+}
+if optdbg.allow(mut dbg,"cell_sink",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if cell_sink(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"cell_sink",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"cell_sink")
 }
+}
+}
+if optdbg.allow(mut dbg,"cell_promote",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if cell_promote(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"cell_promote",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"cell_promote")
 }
 }
 }
+}
+}
 if passes&LOOP!=0{
-if passes&NOUNROLL==0 and unroll(mut f){
+if passes&NOUNROLL==0 and optdbg.allow(mut dbg,"unroll",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if unroll(mut f){
 changed=true
 limit=ROUNDS*2
-}
+if dbg.trace{optdbg.note_change(mut dbg,"unroll",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"unroll")
 }
-if loop_pass(mut f){
-changed=true
 }
+}
+if loop_pass(mut f,mut dbg){
+changed=true
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"loop")
 }
 }
+}
 if passes&DCE!=0{
+if optdbg.allow(mut dbg,"dce",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
 if dce(mut f){
 changed=true
-}
+if dbg.trace{optdbg.note_change(mut dbg,"dce",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"dce")
+}
+}
 }
 }
 if not changed{
@@ -873,56 +1084,87 @@ break
 // The second stage runs the passes over what the versioning of the loops made (and over the rest of a function that the first stage did not finish).
 if stage==1{
 var more=not settled
-if settled and passes&LOOP!=0 and passes&WASM==0 and unswitch_loops(mut f){
+if passes&LOOP!=0 and passes&WASM==0 and optdbg.allow(mut dbg,"unswitch",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if unswitch_loops(mut f){
+if settled{
 more=true
 }
-if not settled and passes&LOOP!=0 and passes&WASM==0{
-let _u=unswitch_loops(mut f)
+if dbg.trace{optdbg.note_change(mut dbg,"unswitch",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 }
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"unswitch")
 }
+}
 // 9.814: the loops first: a loop that `version_loops` can take gets one test before it, and its body is not a block of its own that tests at every pass (`nested_inplace`).
-if settled and passes&LOOP!=0 and passes&WASM==0 and version_loops(mut f,vec_ok){
+if passes&LOOP!=0 and passes&WASM==0 and optdbg.allow(mut dbg,"version_loops",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if version_loops(mut f,vec_ok){
+if settled{
 more=true
 }
-if not settled and passes&LOOP!=0 and passes&WASM==0{
-let _v=version_loops(mut f,vec_ok)
+if dbg.trace{optdbg.note_change(mut dbg,"version_loops",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 }
-if settled and passes&LOOP!=0 and passes&WASM==0 and version_blocks(mut f){
+}
+if passes&LOOP!=0 and passes&WASM==0 and optdbg.allow(mut dbg,"version_blocks",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if version_blocks(mut f){
+if settled{
 more=true
 }
-if not settled and passes&LOOP!=0 and passes&WASM==0{
-let _b=version_blocks(mut f)
+if dbg.trace{optdbg.note_change(mut dbg,"version_blocks",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
+}
 }
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"version")
 }
 if not more{
-if vec_ok and vector_loops(mut f,passes){
+if vec_ok and optdbg.allow(mut dbg,"vector_loops",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if vector_loops(mut f,passes){
 vdone=true
 stage=2
+if dbg.trace{optdbg.note_change(mut dbg,"vector_loops",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"vector")
+}
+}else{
+break
 }
 }else{
 break
 }
 }
 }else if stage==2{
-if vec_ok and not vdone and vector_loops(mut f,passes){
+if vec_ok and not vdone and optdbg.allow(mut dbg,"vector_loops",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if vector_loops(mut f,passes){
 vdone=true
+if dbg.trace{optdbg.note_change(mut dbg,"vector_loops",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"vector")
 }
 }else{
 break
 }
+}else{
+break
 }
 }
-if passes&BRANCH!=0 and passes&WASM==0 and switch_table(mut f){
+}
+if passes&BRANCH!=0 and passes&WASM==0 and optdbg.allow(mut dbg,"switch_table",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if switch_table(mut f){
+if dbg.trace{optdbg.note_change(mut dbg,"switch_table",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"switch_table")
+}
 }
 }
 compact(mut f)
@@ -4013,7 +4255,7 @@ changed
 // The block whose instructions hold `v` (-1: none).
 fn pos_block(f:sir.Func,v:Int)->Int{
 if v<0{
-return -1
+return-1
 }
 for b in 0..f.blocks.len(){
 if f.blocks[b].insts.contains(v){
@@ -4606,7 +4848,7 @@ continue
 var order:List[Int]=[]
 for k in 0..puts.len(){
 var later=false
-for j in (k+1)..puts.len(){
+for j in(k+1)..puts.len(){
 if cells[j]==cells[k]{
 later=true
 }
@@ -7027,7 +7269,7 @@ optimize_with(mut c,cx,passes,none,mut found)
 fn closure_copy(cl:sir.Func,h:Int,key:Str,mut funcs:List[sir.Func],mut info:CallInfo,mut sp:Spec,cx:tyctx.Cx,passes:Int,scoped:Bool,depth:Int,checking:Bool,mut found:List[Str])->Int{
 if not closure_regs(cl.params,6){
 let _p=sp.keys.insert(key,-1)
-return -1
+return-1
 }
 let before=count_closures(funcs[h])
 let size=info.sizes[h]
@@ -7048,7 +7290,7 @@ settle(mut c,cid,funcs,info,cx,passes,scoped,mut found)
 funcs.set(cid,c)
 if count_closures(c)>before{
 let _q=sp.keys.insert(key,-1)
-return -1
+return-1
 }
 if checking{
 note(mut found,funcs,c,cx,"specialize")
@@ -8050,7 +8292,7 @@ m
 f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBin(sir.SBin.And,d,mm)),at:at})
 n=f.values.len()
 f.values.push(sir.ValueData{ty:int,def:sir.ValueDef.DInst(sir.Inst.IBuiltin("Int.wrap_add",[ly,a])),at:at})
-for x in [lx,ly,d,c,m,a,n]{
+for x in[lx,ly,d,c,m,a,n]{
 made.push(x)
 }
 }
@@ -9845,7 +10087,7 @@ none=>false
 fn entry_list(f:sir.Func,l:Int,h:Int,start:List[Int],body:List[Bool],defb:List[Int])->Int{
 let v=version_step(f,l,body,defb)
 if defb[v]<0{
-return -1
+return-1
 }
 if not body[defb[v]]{
 return v
@@ -9853,7 +10095,7 @@ return v
 match f.values[v].def{
 DParam(pb,idx)=>{
 if pb!=h{
-return -1
+return-1
 }
 for b in 0..f.blocks.len(){
 if not body[b]{
@@ -9863,7 +10105,7 @@ match f.blocks[b].term{
 some(term)=>{
 for e in edges(term){
 if e.0==h and version_step(f,e.1[idx],body,defb)!=v{
-return -1
+return-1
 }
 }
 }
@@ -10255,7 +10497,7 @@ false
 // stands for the first value of the same number (`cm`), so that `g[1]` read in two places is one row for the test.
 fn row_index(f:sir.Func,r:Int,body:List[Bool],defb:List[Int],mut cm:List[(Int,Int)])->Int{
 if defb[r]<0 or not is_i64(f,r){
-return -1
+return-1
 }
 if not body[defb[r]]{
 return r
@@ -10279,7 +10521,7 @@ fn rem_const(f:sir.Func,e:Int,i:Int)->Int{
 match f.values[e].def{
 DInst(IBin(op,p,q))=>{
 if op!=sir.SBin.Rem or p!=i or not is_i64(f,e){
-return -1
+return-1
 }
 match kint(f,q){
 some(c)=>{
@@ -11815,7 +12057,7 @@ return name.byte_slice(16,name.byte_len()).int()
 // The `inv` of an index `inv + i` that is a constant made in the body (a small one from zero up): its key for comparing two indexes, -1 when it is not one.
 fn formkey(f:sir.Func,inv:Int,t:Int,defb:List[Int])->Int{
 if defb[inv]==t{
-return -10-body_const(f,inv)
+return-10-body_const(f,inv)
 }
 inv
 }
@@ -12514,7 +12756,7 @@ f.blocks[vb].term=some(sir.Term.TJump(vh,newlist))
 f.blocks[pre_blk].term=some(sir.Term.TJump(vh,start))
 true
 }
-fn loop_pass(mut f:sir.Func)->Bool{
+fn loop_pass(mut f:sir.Func,mut dbg:optdbg.State)->Bool{
 let ls=find_loops(f)
 if ls.is_empty(){
 return false
@@ -12528,20 +12770,41 @@ for i in 0..order.len(){
 pos.set(order[i],i)
 }
 var changed=false
+if optdbg.allow(mut dbg,"hoist",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+var hc=false
 for lp in ls{
 if hoist(mut f,lp,pos){
 changed=true
+hc=true
 }
 }
+if hc and dbg.trace{optdbg.note_change(mut dbg,"hoist",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
+}
+if optdbg.allow(mut dbg,"unchecked_indexing",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+var uc=false
 for lp in ls{
 if unchecked_indexing(mut f,lp){
 changed=true
+uc=true
 }
 }
+if uc and dbg.trace{optdbg.note_change(mut dbg,"unchecked_indexing",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
+}
+if optdbg.allow(mut dbg,"sum_loop",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+var sc=false
 for lp in ls{
 if sum_loop(mut f,lp){
 changed=true
+sc=true
 }
+}
+if sc and dbg.trace{optdbg.note_change(mut dbg,"sum_loop",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 }
 changed
 }

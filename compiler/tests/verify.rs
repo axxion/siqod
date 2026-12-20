@@ -127,6 +127,8 @@ fn a_clean_program_has_no_findings_and_the_flag_is_known() {
     let dir = common::program("t.sq", "fn main() {\nlet xs = [1, 2, 3]\nprint(xs.map(_ * 2))\n}\n");
     let o = siq_in(&dir, &["sir", "t.sq", "--verify"]);
     assert_eq!((o.status, o.stdout.trim()), (0, "ok"), "{}", o.stderr);
+    let o2 = siq_in(&dir, &["sir", "t.sq", "--verify-each"]);
+    assert_eq!((o2.status, o2.stdout.trim()), (0, "ok"), "{}", o2.stderr);
     let o = siq_in(&dir, &["explain", "E0900"]);
     assert_eq!(o.status, 0);
     assert!(o.stdout.contains("verifier"), "{}", o.stdout);

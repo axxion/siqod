@@ -1,0 +1,216 @@
+//! Optimizer verification, pass disabling, bisecting, and tracing (SP.7):
+//! `--verify-each`, `--disable-pass=NAMES`, `--opt-bisect-limit=N`, `--opt-trace`,
+//! `SIQ_OPT_TRACE_FN`, and `bench/matrix/bisect.py` on the five deliberate pass mutants
+//! (`thrmut`, `pairmut_len`, `pairmut_idx`, `vecmut_tail`, `vecmut_len`).
+
+mod common;
+
+use common::{root, scratch, siq, siq_in, siq_in_env};
+use std::ffi::OsStr;
+use std::process::Command;
+
+const ALL_PASSES: [&str; 39] = [
+    "fuse",
+    "inline",
+    "specialize",
+    "pair_inline",
+    "pair_fuse",
+    "guard_calls",
+    "fold_pure_calls",
+    "memoize",
+    "fold",
+    "rem_test",
+    "params",
+    "branch",
+    "dispatch",
+    "cfg",
+    "array_expand",
+    "sroa",
+    "vsplit",
+    "thread_cond",
+    "list_sroa",
+    "lit_list",
+    "cse",
+    "elemfld",
+    "nested_sets",
+    "flat_pops",
+    "flatrows",
+    "elem_cse",
+    "cell_fwd",
+    "cell_sink",
+    "cell_promote",
+    "unroll",
+    "hoist",
+    "unchecked_indexing",
+    "sum_loop",
+    "dce",
+    "unswitch",
+    "version_loops",
+    "version_blocks",
+    "vector_loops",
+    "switch_table",
+];
+
+fn python() -> &'static str {
+    ["python", "python3"]
+        .into_iter()
+        .find(|p| Command::new(p).arg("-c").arg("pass").output().is_ok_and(|o| o.status.success()))
+        .expect("python is required for bisect.py tests")
+}
+
+#[test]
+fn verify_each_works_on_sir_and_build() {
+    let dir = common::program("t.sq", "fn f(x: Int) -> Int {\n    if x % 4 == 0 { x + 1 } else { x - 1 }\n}\nfn main() {\n    print(\"{f(8)}\")\n}\n");
+    let s = siq_in(&dir, &["sir", "t.sq", "--verify-each"]);
+    assert_eq!((s.status, s.stdout.trim()), (0, "ok"), "{}", s.stderr);
+
+    let exe = dir.join(if cfg!(windows) { "t.exe" } else { "t" });
+    let b = siq_in(&dir, &["build", "t.sq", "--verify-each", "-o", exe.to_str().unwrap()]);
+    assert_eq!(b.status, 0, "{}{}", b.stdout, b.stderr);
+    assert!(!b.stderr.contains("E0900"), "{}", b.stderr);
+
+    let refused = siq_in_env(&dir, &["build", "t.sq", "--verify-each", "-o", exe.to_str().unwrap()], "SIQ_BENCH_UNCHECKED", OsStr::new("both"));
+    assert_ne!(refused.status, 0, "--verify-each must refuse SIQ_BENCH_UNCHECKED");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn disable_pass_accepts_every_known_pass_and_rejects_unknown() {
+    let dir = common::program("t.sq", "fn f(x: Int) -> Int {\n    if x % 8 == 0 { x * 2 } else { x + 3 }\n}\nfn main() {\n    print(\"{f(16)}\")\n}\n");
+    // Every canonical name and alias must be accepted.
+    for p in ALL_PASSES.iter().chain(["thread", "loop", "version", "vector"].iter()) {
+        let flag = format!("--disable-pass={p}");
+        let o = siq_in(&dir, &["sir", "t.sq", &flag]);
+        assert_eq!(o.status, 0, "pass `{p}` failed: {}", o.stderr);
+    }
+    // Disabling rem_test must actually change the SIR (keeps the Rem instruction).
+    let with_rem = siq_in(&dir, &["sir", "t.sq"]);
+    let no_rem = siq_in(&dir, &["sir", "t.sq", "--disable-pass=rem_test"]);
+    assert_eq!(with_rem.status, 0);
+    assert_eq!(no_rem.status, 0);
+    assert_ne!(with_rem.stdout, no_rem.stdout, "disabling rem_test had no effect");
+
+    // Unknown pass name must be an error naming known passes.
+    let bad = siq_in(&dir, &["sir", "t.sq", "--disable-pass=no_such_pass"]);
+    assert_ne!(bad.status, 0, "unknown pass must fail");
+    assert!(bad.stderr.contains("no_such_pass") && bad.stderr.contains("rem_test"), "{}", bad.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opt_bisect_limit_is_deterministic_and_reports_pass_list() {
+    let dir = common::program("t.sq", "fn f(x: Int) -> Int {\n    let y = x + 0\n    if y % 4 == 0 { y + 1 } else { y }\n}\nfn main() {\n    print(\"{f(4)}\")\n}\n");
+    let a = siq_in(&dir, &["sir", "t.sq", "--opt-bisect-limit=5"]);
+    let b = siq_in(&dir, &["sir", "t.sq", "--opt-bisect-limit=5"]);
+    assert_eq!(a.status, 0, "{}", a.stderr);
+    assert_eq!(a.stdout, b.stdout, "bisect output must be deterministic");
+    assert_eq!(a.stderr, b.stderr, "bisect stderr must be deterministic");
+    assert!(a.stderr.contains("BISECT: last applied:"), "{}", a.stderr);
+    assert!(a.stderr.contains("BISECT: passes:") && a.stderr.contains("rem_test"), "{}", a.stderr);
+
+    let zero = siq_in(&dir, &["sir", "t.sq", "--opt-bisect-limit=0"]);
+    assert_eq!(zero.status, 0, "{}", zero.stderr);
+    assert!(zero.stderr.contains("BISECT: last applied: none none (0)"), "{}", zero.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opt_trace_and_env_filter_work() {
+    let dir = common::program("t.sq", "fn helper(x: Int) -> Int {\n    x + 0\n}\nfn main() {\n    print(\"{helper(41) + 1}\")\n}\n");
+    let all = siq_in(&dir, &["sir", "t.sq", "--opt-trace"]);
+    assert_eq!(all.status, 0, "{}", all.stderr);
+    assert!(all.stderr.contains("OPT-TRACE:"), "{}", all.stderr);
+
+    let only_helper = siq_in_env(&dir, &["sir", "t.sq"], "SIQ_OPT_TRACE_FN", OsStr::new("helper"));
+    assert_eq!(only_helper.status, 0, "{}", only_helper.stderr);
+    let lines: Vec<&str> = only_helper.stderr.lines().filter(|l| l.starts_with("OPT-TRACE:")).collect();
+    assert!(!lines.is_empty(), "expected OPT-TRACE lines for helper:\n{}", only_helper.stderr);
+    for l in &lines {
+        assert!(l.contains(" helper "), "unexpected non-helper trace line: {l}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn run_bisect(prog: &std::path::Path, opt: &str, flat: bool, extra_args: &[&str]) -> (String, String, i64) {
+    let py = python();
+    let script = root().join("bench/matrix/bisect.py");
+    let mut cmd = Command::new(py);
+    cmd.arg("-I")
+        .arg(&script)
+        .arg("--siq")
+        .arg(siq())
+        .arg(prog)
+        .arg("--opt")
+        .arg(opt)
+        .arg("--allow-mutant")
+        .arg("--json");
+    if flat {
+        cmd.arg("--flat-lists");
+    }
+    if !extra_args.is_empty() {
+        cmd.arg("--").args(extra_args);
+    }
+    let out = common::output_within(&mut cmd).unwrap();
+    let stdout = common::text(&out.stdout);
+    let stderr = common::text(&out.stderr);
+    assert!(out.status.success(), "bisect.py failed for {opt}:\nstdout: {stdout}\nstderr: {stderr}");
+    // Parse simple flat JSON fields without external crates.
+    let get_str = |key: &str| -> String {
+        let pat = format!("\"{key}\": \"");
+        let start = stdout.find(&pat).unwrap_or_else(|| panic!("missing {key} in {stdout}")) + pat.len();
+        let end = stdout[start..].find('"').unwrap() + start;
+        stdout[start..end].to_string()
+    };
+    let get_int = |key: &str| -> i64 {
+        let pat = format!("\"{key}\": ");
+        let start = stdout.find(&pat).unwrap_or_else(|| panic!("missing {key} in {stdout}")) + pat.len();
+        let end = stdout[start..].find(|c: char| !c.is_ascii_digit() && c != '-').unwrap_or(stdout.len() - start) + start;
+        stdout[start..end].parse().unwrap()
+    };
+    (get_str("pass"), get_str("func"), get_int("step"))
+}
+
+#[test]
+fn bisect_finds_the_breaking_pass_for_every_mutant() {
+    // 1. thrmut -> thread_cond
+    let pops = root().join("compiler/tests/flatlist/pops.sq");
+    let (p, _f, step) = run_bisect(&pops, "all,thrmut", false, &[]);
+    assert_eq!(p, "thread_cond", "thrmut should bisect to thread_cond (step {step})");
+
+    // 2. pairmut_len and pairmut_idx -> pair_fuse
+    let pairs = root().join("compiler/tests/flatlist/pairs.sq");
+    let (p, _f, step) = run_bisect(&pairs, "all,pairmut_len", false, &[]);
+    assert_eq!(p, "pair_fuse", "pairmut_len should bisect to pair_fuse (step {step})");
+    let (p, _f, step) = run_bisect(&pairs, "all,pairmut_idx", false, &[]);
+    assert_eq!(p, "pair_fuse", "pairmut_idx should bisect to pair_fuse (step {step})");
+
+    // 3. vecmut_tail -> vector_loops (odd length so tail element is skipped)
+    let dir = scratch("bisect-vec");
+    let vec_tail = dir.join("vec_tail.sq");
+    std::fs::write(
+        &vec_tail,
+        "fn saxpy(a: Float, xs: List[Float], ys: List[Float]) -> List[Float] {\n\
+         var out = ys\n\
+         for i in 0..xs.len() {\n\
+             out[i] = a * xs[i] + out[i]\n\
+         }\n\
+         out\n\
+         }\n\
+         fn main() {\n\
+         let xs = [1.0, 2.0, 3.0, 4.0, 5.0]\n\
+         let ys = [10.0, 20.0, 30.0, 40.0, 50.0]\n\
+         let r = saxpy(2.0, xs, ys)\n\
+         print(\"{r[0]} {r[4]}\")\n\
+         }\n",
+    )
+    .unwrap();
+    let (p, f, step) = run_bisect(&vec_tail, "all,vecmut_tail", false, &[]);
+    assert_eq!(p, "vector_loops", "vecmut_tail should bisect to vector_loops (fn={f}, step={step})");
+
+    // 4. vecmut_len -> vector_loops (shorter output list triggers missing length check)
+    let vec_loops = root().join("compiler/tests/lib/vec_loops.sq");
+    let (p, f, step) = run_bisect(&vec_loops, "all,vecmut_len", false, &["trap", "zip_y", "9", "2"]);
+    assert_eq!(p, "vector_loops", "vecmut_len should bisect to vector_loops (fn={f}, step={step})");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

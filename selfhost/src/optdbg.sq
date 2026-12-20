@@ -1,0 +1,340 @@
+// Optimizer debugging, pass disabling, bisecting, and tracing (SP.7).
+//
+// Flags:
+// - `--opt-bisect-limit=N`: count pass applications across functions (in deterministic order)
+//   and named sub-passes (in source order); apply the first N, skip the rest, and print
+//   `BISECT: last applied: <pass> <func> (<applied>)` to stderr. Use `-1` to count all
+//   applications without skipping.
+// - `--disable-pass=NAMES`: comma-separated list of named sub-passes to disable. Unknown
+//   names are an error.
+// - `--opt-trace` (or `SIQ_OPT_TRACE_FN=NAME`): print each pass application that changes a
+//   function to stderr (`OPT-TRACE: <pass> <func> (insts: A->B, blocks: C->D)`).
+//
+// Fast path: when none of these options are active, `begin` writes nothing, `load` does one
+// `fs.exists` check at the entry of `opt.run_checked`, and every pass gate in `opt.sq` is a
+// single boolean check (`if not self.active`).
+use std.env
+use std.fs
+use std.io
+use pkg.sir
+const CFG_PATH=".siq-optdbg.cfg"
+const LOG_PATH=".siq-optdbg.log"
+/// Canonical names of every named pass gated by `optdbg`.
+pub fn all_passes()->List[Str]{
+[
+"fuse",
+"inline",
+"specialize",
+"pair_inline",
+"pair_fuse",
+"guard_calls",
+"fold_pure_calls",
+"memoize",
+"fold",
+"rem_test",
+"params",
+"branch",
+"dispatch",
+"cfg",
+"array_expand",
+"sroa",
+"vsplit",
+"thread_cond",
+"list_sroa",
+"lit_list",
+"cse",
+"elemfld",
+"nested_sets",
+"flat_pops",
+"flatrows",
+"elem_cse",
+"cell_fwd",
+"cell_sink",
+"cell_promote",
+"unroll",
+"hoist",
+"unchecked_indexing",
+"sum_loop",
+"dce",
+"unswitch",
+"version_loops",
+"version_blocks",
+"vector_loops",
+"switch_table",
+]
+}
+/// Comma-separated list of all known pass names.
+pub fn pass_list()->Str{
+all_passes().join(",")
+}
+/// Expand a pass name or alias (`thread`, `loop`, `version`, `vector`) to canonical pass names.
+fn expand_name(name:Str)->Opt[List[Str]]{
+if name=="thread"{
+return some(["thread_cond"])
+}
+if name=="loop"{
+return some(["hoist","unchecked_indexing","sum_loop"])
+}
+if name=="version"{
+return some(["version_loops","version_blocks"])
+}
+if name=="vector"{
+return some(["vector_loops"])
+}
+for p in all_passes(){
+if p==name{
+return some([p])
+}
+}
+none
+}
+/// Parsed CLI configuration for optimizer debugging.
+pub struct Cfg{
+pub active:Bool
+pub has_limit:Bool
+pub limit:Int
+pub disabled:List[Str]
+pub trace:Bool
+pub trace_fn:Str
+}
+/// Empty (inactive) configuration.
+pub fn empty_cfg()->Cfg{
+Cfg{active:false,has_limit:false,limit:-1,disabled:[],trace:false,trace_fn:""}
+}
+/// Whether an argument belongs to `optdbg`.
+pub fn is_flag(a:Str)->Bool{
+a.starts_with("--opt-bisect-limit=")or a.starts_with("--disable-pass=")or a=="--opt-trace"
+}
+/// Remove `optdbg` flags from an argument list (preserving everything after `--`).
+pub fn strip_flags(args:List[Str])->List[Str]{
+var out:List[Str]=[]
+var rest=false
+for a in args{
+if a=="--"{
+rest=true
+out.push(a)
+}else if not rest and is_flag(a){
+}else{
+out.push(a)
+}
+}
+out
+}
+/// Parse `--opt-bisect-limit=N`, `--disable-pass=NAMES`, `--opt-trace`, and `SIQ_OPT_TRACE_FN`.
+pub fn parse_cli(args:List[Str])->Res[Cfg,Str]!env{
+var cfg=empty_cfg()
+var rest=false
+for a in args{
+if a=="--"{
+rest=true
+}else if rest{
+}else if a.starts_with("--opt-bisect-limit="){
+let raw=a.byte_slice(19,a.byte_len())
+match raw.parse_int(){
+some(n)=>{
+if n<-1{
+return err("`--opt-bisect-limit` expects an integer >= -1, not `{raw}`")
+}
+cfg.active=true
+cfg.has_limit=true
+cfg.limit=n
+}
+none=>return err("`--opt-bisect-limit` expects an integer, not `{raw}`")
+}
+}else if a.starts_with("--disable-pass="){
+let raw=a.byte_slice(15,a.byte_len())
+for part in raw.split(","){
+let name=part.trim()
+if name==""{
+continue
+}
+match expand_name(name){
+some(names)=>{
+for n in names{
+if not cfg.disabled.contains(n){
+cfg.disabled.push(n)
+}
+}
+cfg.active=true
+}
+none=>return err("unknown optimization pass `{name}` in `--disable-pass`; known passes: {pass_list()}")
+}
+}
+}else if a=="--opt-trace"{
+cfg.active=true
+cfg.trace=true
+}
+}
+let tf=env.get("SIQ_OPT_TRACE_FN").unwrap_or("")
+if tf!=""{
+cfg.active=true
+cfg.trace=true
+cfg.trace_fn=tf
+}
+ok(cfg)
+}
+/// Activate `cfg` for the upcoming compilation; returns whether a session was started.
+pub fn begin(cfg:Cfg)->Res[Bool,Str]!fs{
+if not cfg.active{
+return ok(false)
+}
+let _rm=fs.remove(LOG_PATH)
+let lines=[
+if cfg.has_limit{"1"}else{"0"},
+"{cfg.limit}",
+if cfg.trace{"1"}else{"0"},
+cfg.trace_fn,
+cfg.disabled.join(","),
+]
+match fs.write_text(CFG_PATH,lines.join("\n")+"\n"){
+ok(_)=>ok(true)
+err(_)=>err("cannot write `{CFG_PATH}` for optimizer debugging")
+}
+}
+/// Flush any recorded bisect/trace lines to stderr and remove temporary session files.
+pub fn finish(active:Bool)!fs!stdio{
+if not active{
+return
+}
+match fs.read_text(LOG_PATH){
+ok(text)=>{
+for line in text.lines(){
+if line!=""{
+io.eprint(line)
+}
+}
+}
+err(_)=>{}
+}
+let _rm1=fs.remove(CFG_PATH)
+let _rm2=fs.remove(LOG_PATH)
+}
+/// Mutable runtime state inside `opt.run_checked`.
+pub struct State{
+pub active:Bool
+pub has_limit:Bool
+pub limit:Int
+pub disabled:List[Str]
+pub trace:Bool
+pub trace_fn:Str
+pub seen:Int
+pub applied:Int
+pub last_pass:Str
+pub last_fn:Str
+pub logs:List[Str]
+}
+/// Inactive state (fast path).
+pub fn off()->State{
+State{
+active:false,
+has_limit:false,
+limit:-1,
+disabled:[],
+trace:false,
+trace_fn:"",
+seen:0,
+applied:0,
+last_pass:"none",
+last_fn:"none",
+logs:[],
+}
+}
+/// Load active state at the start of `opt.run_checked` (fast path when no session is active).
+pub fn load()->State!fs{
+if not fs.exists(CFG_PATH){
+return off()
+}
+match fs.read_text(CFG_PATH){
+ok(text)=>{
+let ls=text.lines()
+if ls.len()<5{
+return off()
+}
+let has_lim=ls[0]=="1"
+let lim=ls[1].parse_int().unwrap_or(-1)
+let tr=ls[2]=="1"
+let tf=ls[3]
+var dis:List[Str]=[]
+if ls[4]!=""{
+for d in ls[4].split(","){
+if d!=""{
+dis.push(d)
+}
+}
+}
+State{
+active:true,
+has_limit:has_lim,
+limit:lim,
+disabled:dis,
+trace:tr,
+trace_fn:tf,
+seen:0,
+applied:0,
+last_pass:"none",
+last_fn:"none",
+logs:[],
+}
+}
+err(_)=>off()
+}
+}
+/// Count total instructions in `f` (only called when tracing is enabled).
+pub fn func_insts(f:sir.Func)->Int{
+var n=0
+for b in f.blocks{
+n+=b.insts.len()
+}
+n
+}
+/// Gate for a named pass application on `fn_name`. Fast path: one boolean check when inactive.
+pub fn allow(mut st:State,pass:Str,fn_name:Str)->Bool{
+if not st.active{
+return true
+}
+for d in st.disabled{
+if d==pass{
+return false
+}
+}
+if st.has_limit{
+st.seen+=1
+if st.limit>=0 and st.seen>st.limit{
+return false
+}
+st.applied=st.seen
+st.last_pass=pass
+st.last_fn=fn_name
+}
+true
+}
+/// Record a pass change when tracing is enabled.
+pub fn note_change(mut st:State,pass:Str,fn_name:Str,bi:Int,ai:Int,bb:Int,ab:Int){
+if not st.trace{
+return
+}
+if st.trace_fn==""or st.trace_fn==fn_name{
+st.logs.push("OPT-TRACE: {pass} {fn_name} (insts: {bi}->{ai}, blocks: {bb}->{ab})")
+}
+}
+/// Persist bisect/trace output at the end of `opt.run_checked`.
+pub fn save(mut st:State)!fs{
+if not st.active{
+return
+}
+if st.has_limit{
+st.logs.push("BISECT: last applied: {st.last_pass} {st.last_fn} ({st.applied})")
+st.logs.push("BISECT: total: {st.seen} limit: {st.limit}")
+st.logs.push("BISECT: passes: {pass_list()}")
+}
+if st.logs.is_empty(){
+return
+}
+var prior=""
+match fs.read_text(LOG_PATH){
+ok(t)=>prior=t
+err(_)=>{}
+}
+let _w=fs.write_text(LOG_PATH,prior+st.logs.join("\n")+"\n")
+}
+
