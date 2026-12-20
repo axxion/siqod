@@ -1,0 +1,565 @@
+// Live Ring 0 polling Intel High Definition Audio (HDA 1.0a) output driver.
+// Supports PCI discovery (0x04/0x03, Intel 0x8086), BAR0 MMIO, GCTL.CRST reset,
+// polling CORB/RIRB, STATESTS codec discovery, AFG -> Pin Complex -> DAC widget
+// tree traversal, safe low-volume amplifier configuration, 48 kHz 16-bit stereo
+// BDL DMA playback (<4 GiB aligned), and clean stream stop/reset.
+use hw_model.hda
+use pkg.pci_live
+use pkg.acpi_live
+use pkg.iommu_live
+// State page layout at `hda_dma_low + 0x0000` (32 x U64):
+const ST_READY:Int=0
+const ST_BAR0:Int=1
+const ST_OUT_SD_BASE:Int=2
+const ST_CORB_PA:Int=3
+const ST_RIRB_PA:Int=4
+const ST_BDL_PA:Int=5
+const ST_PCM_PA:Int=6
+const ST_CORB_ENTRIES:Int=7
+const ST_RIRB_ENTRIES:Int=8
+const ST_CORB_WP:Int=9
+const ST_RIRB_RP:Int=10
+const ST_CODEC_ADDR:Int=11
+const ST_AFG_NID:Int=12
+const ST_DAC_NID:Int=13
+const ST_MIXER_NID:Int=14
+const ST_PIN_NID:Int=15
+const ST_DAC_AMP_CAP:Int=16
+const ST_PIN_AMP_CAP:Int=17
+const ST_PLAY_COUNT:Int=18
+pub const HDA_DMA_PAGES:Int=68
+pub const HDA_ERR_EINVAL:U64=0xFFFFFFFFFFFFFFEA
+pub const HDA_ERR_EFAULT:U64=0xFFFFFFFFFFFFFFF2
+pub const HDA_ERR_ENODEV:U64=0xFFFFFFFFFFFFFFED
+pub const HDA_ERR_EIO:U64=0xFFFFFFFFFFFFFFFB
+pub const HDA_ERR_ETIMEDOUT:U64=0xFFFFFFFFFFFFFF92
+fn r8(addr:U64)->U8!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(addr)
+p.read_volatile()
+}
+}
+fn w8(addr:U64,val:U8)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(addr)
+p.write_volatile(val)
+}
+}
+fn r16(addr:U64)->U16!unsafe{
+unsafe{
+let p:Ptr[U16]=Ptr.from_addr(addr)
+p.read_volatile()
+}
+}
+fn w16(addr:U64,val:U16)!unsafe{
+unsafe{
+let p:Ptr[U16]=Ptr.from_addr(addr)
+p.write_volatile(val)
+}
+}
+fn r32(addr:U64)->U32!unsafe{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(addr)
+p.read_volatile()
+}
+}
+fn w32(addr:U64,val:U32)!unsafe{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(addr)
+p.write_volatile(val)
+}
+}
+fn zero_pages(base:U64,pages:Int)!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(base)
+let words=pages*512
+var i=0
+while i<words{
+p.offset(i).write_volatile(0)
+i+=1
+}
+}
+}
+fn delay_ms(hpet_base:U64,pm_port:U16,pm32:Bool,ms:U64)!ring0!unsafe{
+var i:U64=0
+while i<ms{
+acpi_live.delay_us(hpet_base,pm_port,pm32,1000)
+i+=1
+}
+}
+/// Issue one 32-bit HDA verb over CORB and poll RIRB for the solicited response.
+fn send_verb(st:Ptr[U64],bar0:U64,cad:U32,verb:U32,hpet_base:U64,pm_port:U16,pm32:Bool)->Res[U32,Str]!ring0!unsafe{
+unsafe{
+let corb_pa=st.offset(ST_CORB_PA).read_volatile()
+let rirb_pa=st.offset(ST_RIRB_PA).read_volatile()
+let corb_n=st.offset(ST_CORB_ENTRIES).read_volatile()
+let rirb_n=st.offset(ST_RIRB_ENTRIES).read_volatile()
+let wp=(st.offset(ST_CORB_WP).read_volatile()+1)%corb_n
+st.offset(ST_CORB_WP).write_volatile(wp)
+w32(corb_pa+wp*4,verb)
+asm("mfence")
+w16(bar0+hda.REG_CORBWP,wp.to[U16]())
+var rp=st.offset(ST_RIRB_RP).read_volatile()
+var tries=0
+while tries<2000{
+let hw_wp=(r16(bar0+hda.REG_RIRBWP)&0xFF).to[U64]()
+if hw_wp!=rp{
+asm("mfence")
+rp=(rp+1)%rirb_n
+st.offset(ST_RIRB_RP).write_volatile(rp)
+let resp=r32(rirb_pa+rp*8)
+let resp_ex=r32(rirb_pa+rp*8+4)
+w8(bar0+hda.REG_RIRBSTS,hda.RIRBSTS_RINTFL|hda.RIRBSTS_RIRBOIS)
+match hda.validate_rirb_entry(resp,resp_ex,cad){
+ok(some(v))=>return ok(v)
+ok(none)=>{}
+err(e)=>return err(e)
+}
+}
+acpi_live.delay_us(hpet_base,pm_port,pm32,50)
+tries+=1
+}
+let cctl=r8(bar0+hda.REG_CORBCTL)
+let crp=r16(bar0+hda.REG_CORBRP)
+let cwp=r16(bar0+hda.REG_CORBWP)
+let rctl=r8(bar0+hda.REG_RIRBCTL)
+let rwp=r16(bar0+hda.REG_RIRBWP)
+let rsts=r8(bar0+hda.REG_RIRBSTS)
+err("HDA_RIRB_TIMEOUT verb=0x{verb.hex()} cctl=0x{cctl.hex()} crp=0x{crp.hex()} cwp=0x{cwp.hex()} rctl=0x{rctl.hex()} rwp=0x{rwp.hex()} rsts=0x{rsts.hex()} rp={rp}")
+}
+}
+/// Reset an Output Stream Descriptor (`SRST` 1 -> 0) and leave it stopped (`RUN=0`).
+pub fn reset_stream(sd_base:U64,hpet_base:U64,pm_port:U16,pm32:Bool)->Bool!ring0!unsafe{
+unsafe{
+// Clear RUN first
+let c0=r8(sd_base+hda.SD_CTL)
+w8(sd_base+hda.SD_CTL,c0&0xFD)
+var t=0
+while(r8(sd_base+hda.SD_CTL)&0x02)!=0 and t<50{
+delay_ms(hpet_base,pm_port,pm32,1)
+t+=1
+}
+// Assert SRST
+w8(sd_base+hda.SD_CTL,0x01)
+t=0
+while(r8(sd_base+hda.SD_CTL)&0x01)==0 and t<50{
+delay_ms(hpet_base,pm_port,pm32,1)
+t+=1
+}
+if(r8(sd_base+hda.SD_CTL)&0x01)==0{
+return false
+}
+// Deassert SRST
+w8(sd_base+hda.SD_CTL,0x00)
+t=0
+while(r8(sd_base+hda.SD_CTL)&0x01)!=0 and t<50{
+delay_ms(hpet_base,pm_port,pm32,1)
+t+=1
+}
+w8(sd_base+hda.SD_STS,hda.SD_STS_CLEAR_ALL)
+(r8(sd_base+hda.SD_CTL)&0x01)==0
+}
+}
+/// Probe PCI for an Intel HDA controller (class 0x04, subclass 0x03, vendor 0x8086),
+/// initialize CORB/RIRB, discover codec + AFG widget tree, and configure a safe output path.
+/// Returns `ok(("", 0))` if no Intel HDA device is present.
+pub fn probe_and_init_hda(dma_low:U64,acpi_sum:acpi_live.AcpiSummary)->Res[(Str,U64),Str]!ring0!unsafe{
+let devs=pci_live.find_all_pci_by_class(hda.PCI_CLASS_MULTIMEDIA,hda.PCI_SUBCLASS_HDA,0xFF)
+var found=false
+var fb:U8=0
+var fd:U8=0
+var ff:U8=0
+for dev in devs{
+let id=pci_live.pci_read32(dev.0,dev.1,dev.2,0x00)
+let vid=(id&0xFFFF).to[U16]()
+if vid==hda.PCI_VENDOR_INTEL{
+found=true
+fb=dev.0
+fd=dev.1
+ff=dev.2
+break
+}
+}
+if not found{
+return ok(("",0))
+}
+if dma_low==0 or dma_low+HDA_DMA_PAGES.to[U64]()*4096>hda.DMA_ADDR_LIMIT_4G{
+return err("HDA DMA region missing or above 4 GiB")
+}
+pci_live.pci_enable_mmio_bm(fb,fd,ff)
+// the CORB, RIRB, BDL and PCM pages: reachable for the controller through its own IOMMU domain when `IOMMU.ON` is set
+iommu_live.map_pci_dma(fb,fd,ff,dma_low,HDA_DMA_PAGES.to[U64]()*4096)
+let bar0=pci_live.pci_read_bar(fb,fd,ff,0)
+if bar0==0{
+return err("HDA BAR0 is zero")
+}
+let gcap=r16(bar0+hda.REG_GCAP)
+if gcap==0xFFFF or gcap==0{
+return err("HDA BAR0 unreadable")
+}
+let out_sd_off=hda.first_output_sd_offset(gcap)?
+let out_sd_base=bar0+out_sd_off
+let hpet=acpi_sum.hpet_base
+let pm_port=acpi_sum.pm_tmr_port
+let pm32=acpi_sum.pm_tmr_32bit
+// 1. Controller Reset (GCTL.CRST 0 -> 1)
+w32(bar0+hda.REG_GCTL,r32(bar0+hda.REG_GCTL)&~hda.GCTL_CRST)
+var t=0
+while(r32(bar0+hda.REG_GCTL)&hda.GCTL_CRST)!=0 and t<100{
+delay_ms(hpet,pm_port,pm32,1)
+t+=1
+}
+if(r32(bar0+hda.REG_GCTL)&hda.GCTL_CRST)!=0{
+return err("HDA CRST assert timeout")
+}
+delay_ms(hpet,pm_port,pm32,1)
+w32(bar0+hda.REG_GCTL,r32(bar0+hda.REG_GCTL)|hda.GCTL_CRST)
+t=0
+while(r32(bar0+hda.REG_GCTL)&hda.GCTL_CRST)==0 and t<100{
+delay_ms(hpet,pm_port,pm32,1)
+t+=1
+}
+if(r32(bar0+hda.REG_GCTL)&hda.GCTL_CRST)==0{
+return err("HDA CRST deassert timeout")
+}
+// Polling mode: disable controller interrupts, wake enable, and DMA position buffer
+w32(bar0+hda.REG_INTCTL,0)
+w16(bar0+hda.REG_WAKEEN,0)
+w32(bar0+hda.REG_DPLBASE,0)
+w32(bar0+hda.REG_DPUBASE,0)
+delay_ms(hpet,pm_port,pm32,2)
+// 2. Codec Discovery via STATESTS
+var statests=r16(bar0+hda.REG_STATESTS)&0x7FFF
+t=0
+while statests==0 and t<50{
+delay_ms(hpet,pm_port,pm32,1)
+statests=r16(bar0+hda.REG_STATESTS)&0x7FFF
+t+=1
+}
+if statests==0{
+return err("HDA no codecs reported in STATESTS")
+}
+w16(bar0+hda.REG_STATESTS,statests)
+var cad:U32=0
+while cad<15{
+if((statests>>cad.to[U16]())&1)!=0{
+break
+}
+cad+=1
+}
+// 3. Zero DMA pages and configure CORB/RIRB (polling)
+zero_pages(dma_low,4)
+let st:Ptr[U64]=Ptr.from_addr(dma_low)
+let corb_pa=dma_low+0x1000
+let rirb_pa=dma_low+0x2000
+let bdl_pa=dma_low+0x3000
+let pcm_pa=dma_low+0x4000
+// Stop CORB & RIRB before configuring
+w8(bar0+hda.REG_CORBCTL,r8(bar0+hda.REG_CORBCTL)&~hda.CORBCTL_RUN)
+t=0
+while(r8(bar0+hda.REG_CORBCTL)&hda.CORBCTL_RUN)!=0 and t<50{
+delay_ms(hpet,pm_port,pm32,1)
+t+=1
+}
+w8(bar0+hda.REG_RIRBCTL,r8(bar0+hda.REG_RIRBCTL)&~hda.RIRBCTL_DMAEN)
+t=0
+while(r8(bar0+hda.REG_RIRBCTL)&hda.RIRBCTL_DMAEN)!=0 and t<50{
+delay_ms(hpet,pm_port,pm32,1)
+t+=1
+}
+let csz=hda.select_ring_size(r8(bar0+hda.REG_CORBSIZE))?
+let rsz=hda.select_ring_size(r8(bar0+hda.REG_RIRBSIZE))?
+w8(bar0+hda.REG_CORBSIZE,(r8(bar0+hda.REG_CORBSIZE)&0xFC)|csz.0)
+w8(bar0+hda.REG_RIRBSIZE,(r8(bar0+hda.REG_RIRBSIZE)&0xFC)|rsz.0)
+w32(bar0+hda.REG_CORBLBASE,(corb_pa&0xFFFFFFFF).to[U32]())
+w32(bar0+hda.REG_CORBUBASE,((corb_pa>>32)&0xFFFFFFFF).to[U32]())
+w32(bar0+hda.REG_RIRBLBASE,(rirb_pa&0xFFFFFFFF).to[U32]())
+w32(bar0+hda.REG_RIRBUBASE,((rirb_pa>>32)&0xFFFFFFFF).to[U32]())
+// Reset CORBRP
+w16(bar0+hda.REG_CORBRP,hda.CORBRP_RST)
+t=0
+while(r16(bar0+hda.REG_CORBRP)&hda.CORBRP_RST)==0 and t<50{
+delay_ms(hpet,pm_port,pm32,1)
+t+=1
+}
+w16(bar0+hda.REG_CORBRP,0)
+t=0
+while(r16(bar0+hda.REG_CORBRP)&hda.CORBRP_RST)!=0 and t<50{
+delay_ms(hpet,pm_port,pm32,1)
+t+=1
+}
+w16(bar0+hda.REG_CORBWP,0)
+// Reset RIRBWP
+w16(bar0+hda.REG_RIRBWP,hda.RIRBWP_RST)
+w16(bar0+hda.REG_RINTCNT,1)
+w8(bar0+hda.REG_RIRBSTS,hda.RIRBSTS_RINTFL|hda.RIRBSTS_RIRBOIS)
+// Start CORB & RIRB DMA (polling: global INTCTL=0 masks IRQs, while RIRBCTL_INTCTL latches RINTFL so clearing RIRBSTS resets rirb_count)
+w8(bar0+hda.REG_CORBCTL,hda.CORBCTL_RUN)
+w8(bar0+hda.REG_RIRBCTL,hda.RIRBCTL_DMAEN|hda.RIRBCTL_INTCTL)
+unsafe{
+st.offset(ST_BAR0).write_volatile(bar0)
+st.offset(ST_OUT_SD_BASE).write_volatile(out_sd_base)
+st.offset(ST_CORB_PA).write_volatile(corb_pa)
+st.offset(ST_RIRB_PA).write_volatile(rirb_pa)
+st.offset(ST_BDL_PA).write_volatile(bdl_pa)
+st.offset(ST_PCM_PA).write_volatile(pcm_pa)
+st.offset(ST_CORB_ENTRIES).write_volatile(csz.1.to[U64]())
+st.offset(ST_RIRB_ENTRIES).write_volatile(rsz.1.to[U64]())
+st.offset(ST_CORB_WP).write_volatile(0)
+st.offset(ST_RIRB_RP).write_volatile(0)
+st.offset(ST_CODEC_ADDR).write_volatile(cad.to[U64]())
+}
+// 4. Widget Tree Traversal: Root (NID 0) -> Audio Function Group (0x01) -> Widgets
+let root_sub=send_verb(st,bar0,cad,hda.encode_verb12(cad,0,hda.VERB_GET_PARAM,hda.PARAM_SUB_NODE_COUNT),hpet,pm_port,pm32)?
+let fg_range=hda.decode_sub_node_count(root_sub)?
+var afg_nid=-1
+var fi=0
+while fi<fg_range.1{
+let fnid=(fg_range.0+fi).to[U32]()
+let ftype=send_verb(st,bar0,cad,hda.encode_verb12(cad,fnid,hda.VERB_GET_PARAM,hda.PARAM_FUNC_GROUP_TYPE),hpet,pm_port,pm32)?
+if(ftype&0xFF)==hda.FGRP_AUDIO{
+afg_nid=fnid.to[Int]()
+break
+}
+fi+=1
+}
+if afg_nid<0{
+return err("HDA codec has no Audio Function Group")
+}
+let afg_u=afg_nid.to[U32]()
+let _=send_verb(st,bar0,cad,hda.encode_verb12(cad,afg_u,hda.VERB_SET_POWER_STATE,0x00),hpet,pm_port,pm32)?
+delay_ms(hpet,pm_port,pm32,1)
+let afg_sub=send_verb(st,bar0,cad,hda.encode_verb12(cad,afg_u,hda.VERB_GET_PARAM,hda.PARAM_SUB_NODE_COUNT),hpet,pm_port,pm32)?
+let w_range=hda.decode_sub_node_count(afg_sub)?
+var widgets:List[hda.HdaWidget]=[]
+var wi=0
+while wi<w_range.1{
+let wnid_i=w_range.0+wi
+let wnid=wnid_i.to[U32]()
+let wcap=send_verb(st,bar0,cad,hda.encode_verb12(cad,wnid,hda.VERB_GET_PARAM,hda.PARAM_AUDIO_WIDGET_CAP),hpet,pm_port,pm32)?
+let wtype=(wcap>>20)&0xF
+var pin_cap:U32=0
+var cfg_def:U32=0
+if wtype==hda.WTYPE_PIN_COMPLEX{
+pin_cap=send_verb(st,bar0,cad,hda.encode_verb12(cad,wnid,hda.VERB_GET_PARAM,hda.PARAM_PIN_CAP),hpet,pm_port,pm32)?
+cfg_def=send_verb(st,bar0,cad,hda.encode_verb12(cad,wnid,hda.VERB_GET_CONFIG_DEFAULT,0),hpet,pm_port,pm32)?
+}
+var out_amp:U32=0
+if(wcap&0x04)!=0{
+out_amp=send_verb(st,bar0,cad,hda.encode_verb12(cad,wnid,hda.VERB_GET_PARAM,hda.PARAM_OUT_AMP_CAP),hpet,pm_port,pm32)?
+}
+var conns:List[Int]=[]
+if(wcap&0x100)!=0{
+let clen_raw=send_verb(st,bar0,cad,hda.encode_verb12(cad,wnid,hda.VERB_GET_PARAM,hda.PARAM_CONN_LIST_LEN),hpet,pm_port,pm32)?
+let is_long=(clen_raw&0x80)!=0
+let clen_i=(clen_raw&0x7F).to[Int]()
+let max_c=if clen_i>32{32}else{clen_i}
+var ci=0
+if is_long{
+while ci<max_c{
+let entry=send_verb(st,bar0,cad,hda.encode_verb12(cad,wnid,hda.VERB_GET_CONN_LIST,ci.to[U32]()),hpet,pm_port,pm32)?
+conns.push((entry&0x7FFF).to[Int]())
+if ci+1<max_c{
+conns.push(((entry>>16)&0x7FFF).to[Int]())
+}
+ci+=2
+}
+}else{
+while ci<max_c{
+let entry=send_verb(st,bar0,cad,hda.encode_verb12(cad,wnid,hda.VERB_GET_CONN_LIST,ci.to[U32]()),hpet,pm_port,pm32)?
+var k=0
+while k<4 and ci+k<max_c{
+let shift=(k*8).to[U32]()
+conns.push(((entry>>shift)&0x7F).to[Int]())
+k+=1
+}
+ci+=4
+}
+}
+}
+widgets.push(hda.HdaWidget{nid:wnid_i,wtype:wtype,pin_cap:pin_cap,config_default:cfg_def,out_amp_cap:out_amp,conns:conns})
+wi+=1
+}
+let path=hda.select_output_path(widgets)?
+// 5. Configure selected Output Path (DAC -> [Mixer] -> Pin) with safe capped low volume
+let dac_u=path.dac_nid.to[U32]()
+let pin_u=path.pin_nid.to[U32]()
+let _=send_verb(st,bar0,cad,hda.encode_verb12(cad,dac_u,hda.VERB_SET_POWER_STATE,0x00),hpet,pm_port,pm32)?
+let _=send_verb(st,bar0,cad,hda.encode_verb12(cad,pin_u,hda.VERB_SET_POWER_STATE,0x00),hpet,pm_port,pm32)?
+var dac_amp_cap:U32=0
+var pin_amp_cap:U32=0
+var mix_amp_cap:U32=0
+for w in widgets{
+if w.nid==path.dac_nid{
+dac_amp_cap=w.out_amp_cap
+}
+if w.nid==path.pin_nid{
+pin_amp_cap=w.out_amp_cap
+}
+if w.nid==path.mixer_nid{
+mix_amp_cap=w.out_amp_cap
+}
+}
+if path.mixer_nid>=0{
+let mix_u=path.mixer_nid.to[U32]()
+let _=send_verb(st,bar0,cad,hda.encode_verb12(cad,mix_u,hda.VERB_SET_POWER_STATE,0x00),hpet,pm_port,pm32)?
+let _=send_verb(st,bar0,cad,hda.encode_verb12(cad,mix_u,hda.VERB_SET_CONN_SEL,path.mixer_conn_idx.to[U32]()),hpet,pm_port,pm32)?
+let mix_amp=hda.build_safe_amp_payload(mix_amp_cap,hda.SAFE_GAIN_DEFAULT_PCT,false)
+let _=send_verb(st,bar0,cad,hda.encode_verb4(cad,mix_u,hda.VERB_SET_AMP_GAIN_4BIT,mix_amp),hpet,pm_port,pm32)?
+}
+let _=send_verb(st,bar0,cad,hda.encode_verb12(cad,pin_u,hda.VERB_SET_CONN_SEL,path.pin_conn_idx.to[U32]()),hpet,pm_port,pm32)?
+let pin_ctl:U32=hda.PIN_CTL_OUT_EN|(if path.is_hp{hda.PIN_CTL_HP_EN}else{0})
+let _=send_verb(st,bar0,cad,hda.encode_verb12(cad,pin_u,hda.VERB_SET_PIN_CTL,pin_ctl),hpet,pm_port,pm32)?
+let _=send_verb(st,bar0,cad,hda.encode_verb12(cad,pin_u,hda.VERB_SET_EAPD_BTL,0x02),hpet,pm_port,pm32)?
+// Set converter format (48 kHz 16-bit stereo = 0x0011) and stream 1 channel 0 (0x10)
+let _=send_verb(st,bar0,cad,hda.encode_verb4(cad,dac_u,hda.VERB_SET_CONV_FMT_4BIT,hda.FMT_48KHZ_16BIT_STEREO.to[U32]()),hpet,pm_port,pm32)?
+let _=send_verb(st,bar0,cad,hda.encode_verb12(cad,dac_u,hda.VERB_SET_CONV_STREAM_CH,0x10),hpet,pm_port,pm32)?
+// Unmute DAC & Pin output amps at safe low default gain (35%, capped <= 50%)
+let dac_amp=hda.build_safe_amp_payload(dac_amp_cap,hda.SAFE_GAIN_DEFAULT_PCT,false)
+let _=send_verb(st,bar0,cad,hda.encode_verb4(cad,dac_u,hda.VERB_SET_AMP_GAIN_4BIT,dac_amp),hpet,pm_port,pm32)?
+let pin_amp=hda.build_safe_amp_payload(pin_amp_cap,hda.SAFE_GAIN_DEFAULT_PCT,false)
+let _=send_verb(st,bar0,cad,hda.encode_verb4(cad,pin_u,hda.VERB_SET_AMP_GAIN_4BIT,pin_amp),hpet,pm_port,pm32)?
+let _=reset_stream(out_sd_base,hpet,pm_port,pm32)
+unsafe{
+st.offset(ST_AFG_NID).write_volatile(afg_nid.to[U64]())
+st.offset(ST_DAC_NID).write_volatile(path.dac_nid.to[U64]())
+st.offset(ST_MIXER_NID).write_volatile(if path.mixer_nid>=0{path.mixer_nid.to[U64]()}else{0})
+st.offset(ST_PIN_NID).write_volatile(path.pin_nid.to[U64]())
+st.offset(ST_DAC_AMP_CAP).write_volatile(dac_amp_cap.to[U64]())
+st.offset(ST_PIN_AMP_CAP).write_volatile(pin_amp_cap.to[U64]())
+st.offset(ST_PLAY_COUNT).write_volatile(0)
+st.offset(ST_READY).write_volatile(1)
+}
+ok(("HDA_OK bdf={fb.hex()}:{fd.hex()}.{ff.hex()} cad={cad} afg={afg_nid} dac={path.dac_nid} pin={path.pin_nid} fmt=48k16s gain={hda.SAFE_GAIN_DEFAULT_PCT}pct",dma_low))
+}
+/// Play `pcm_bytes` of 48 kHz 16-bit stereo PCM already copied into the driver's `<4 GiB` DMA buffer.
+/// Uses a 2-entry 128-byte aligned BDL, starts the Output Stream Descriptor, polls until completion
+/// (with bounded timeout), and cleanly stops & resets the stream before returning.
+pub fn play_dma_buffer(state_pa:U64,pcm_bytes:U64,hpet_base:U64,pm_port:U16,pm32:Bool)->U64!ring0!unsafe{
+if state_pa==0{
+return HDA_ERR_ENODEV
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+if st.offset(ST_READY).read_volatile()==0{
+return HDA_ERR_ENODEV
+}
+let sd_base=st.offset(ST_OUT_SD_BASE).read_volatile()
+let bdl_pa=st.offset(ST_BDL_PA).read_volatile()
+let pcm_pa=st.offset(ST_PCM_PA).read_volatile()
+let bdl=match hda.build_bdl(pcm_pa,pcm_bytes){
+ok(b)=>b
+err(_)=>return HDA_ERR_EINVAL
+}
+if not reset_stream(sd_base,hpet_base,pm_port,pm32){
+return HDA_ERR_EIO
+}
+// Write 2 BDL entries (16 bytes each) into 128-byte aligned BDL page
+var i=0
+while i<bdl.len(){
+let off=bdl_pa+(i*16).to[U64]()
+let e=bdl[i]
+let p_addr:Ptr[U64]=Ptr.from_addr(off)
+p_addr.write_volatile(e.addr)
+w32(off+8,e.len)
+w32(off+12,if e.ioc{1}else{0})
+i+=1
+}
+asm("mfence")
+w8(sd_base+hda.SD_STS,hda.SD_STS_CLEAR_ALL)
+w32(sd_base+hda.SD_BDPL,(bdl_pa&0xFFFFFFFF).to[U32]())
+w32(sd_base+hda.SD_BDPU,((bdl_pa>>32)&0xFFFFFFFF).to[U32]())
+w32(sd_base+hda.SD_CBL,pcm_bytes.to[U32]())
+w16(sd_base+hda.SD_LVI,(bdl.len()-1).to[U16]())
+w16(sd_base+hda.SD_FMT,hda.FMT_48KHZ_16BIT_STEREO)
+// Stream tag = 1 in SD_CTL bits [23:20] (byte +2 = 0x10), IOCE=1 | RUN=1 in byte +0 (0x06)
+w8(sd_base+hda.SD_CTL+2,0x10)
+w8(sd_base+hda.SD_CTL+1,0x00)
+w8(sd_base+hda.SD_CTL,0x06)
+// Poll for buffer completion (BCIS set when BDL entry 1 finishes, or LPIB wraps)
+let expected_ms=(pcm_bytes*1000)/192000
+let max_ms=expected_ms+2500
+var elapsed_ms:U64=0
+var prev_lpib:U32=0
+var half_passed=false
+var done=false
+var hw_err=false
+let half_u32=(pcm_bytes/2).to[U32]()
+while elapsed_ms<max_ms and not done and not hw_err{
+delay_ms(hpet_base,pm_port,pm32,2)
+elapsed_ms+=2
+let sts=r8(sd_base+hda.SD_STS)
+if(sts&(hda.SD_STS_FIFOE|hda.SD_STS_DESE))!=0{
+hw_err=true
+}else if(sts&hda.SD_STS_BCIS)!=0{
+done=true
+}else{
+let lpib=r32(sd_base+hda.SD_LPIB)
+if lpib>=half_u32{
+half_passed=true
+}
+if half_passed and lpib<prev_lpib{
+done=true
+}
+prev_lpib=lpib
+}
+}
+// Stop & reset stream cleanly regardless of outcome
+let _=reset_stream(sd_base,hpet_base,pm_port,pm32)
+if hw_err{
+return HDA_ERR_EIO
+}
+if not done{
+return HDA_ERR_ETIMEDOUT
+}
+st.offset(ST_PLAY_COUNT).write_volatile(st.offset(ST_PLAY_COUNT).read_volatile().wrap_add(1))
+0
+}
+}
+/// Return the physical address of the driver's 256 KiB `<4 GiB` PCM DMA buffer (0 if not ready).
+pub fn pcm_dma_pa(state_pa:U64)->U64!unsafe!noalloc!nopanic{
+if state_pa==0{
+return 0
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+if st.offset(ST_READY).read_volatile()==0{
+return 0
+}
+st.offset(ST_PCM_PA).read_volatile()
+}
+}
+/// Doorbell op 59 (`IPC_AUDIO_INFO`): write audio format & status into `ipc_pa + 64`.
+pub fn handle_info(state_pa:U64,ipc_pa:U64)->U64!unsafe!noalloc!nopanic{
+if state_pa==0{
+return HDA_ERR_ENODEV
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+if st.offset(ST_READY).read_volatile()==0{
+return HDA_ERR_ENODEV
+}
+let out:Ptr[U64]=Ptr.from_addr(ipc_pa.wrap_add(64))
+out.offset(0).write_volatile(hda.SAMPLE_RATE_HZ)
+out.offset(1).write_volatile(hda.CHANNELS)
+out.offset(2).write_volatile(hda.BITS_PER_SAMPLE)
+out.offset(3).write_volatile(hda.MAX_PCM_BYTES)
+out.offset(4).write_volatile(st.offset(ST_PLAY_COUNT).read_volatile())
+0
+}
+}
+/// Doorbell op 61 (`IPC_AUDIO_STOP`): explicitly stop and reset the output stream.
+pub fn handle_stop(state_pa:U64,hpet_base:U64,pm_port:U16,pm32:Bool)->U64!ring0!unsafe{
+if state_pa==0{
+return HDA_ERR_ENODEV
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+if st.offset(ST_READY).read_volatile()==0{
+return HDA_ERR_ENODEV
+}
+let sd_base=st.offset(ST_OUT_SD_BASE).read_volatile()
+let _=reset_stream(sd_base,hpet_base,pm_port,pm32)
+0
+}
+}

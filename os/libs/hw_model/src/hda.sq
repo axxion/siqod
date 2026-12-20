@@ -1,0 +1,550 @@
+// Pure host-testable Intel High Definition Audio (HDA 1.0a) controller and codec model.
+// Covers register offsets, CORB/RIRB verb/response encoding and validation, widget tree
+// traversal (AFG -> Pin Complex -> DAC), safe capped amplifier gain, BDL validation,
+// stream format encoding (48 kHz 16-bit stereo), and 10,000-entry malformed RIRB fuzzing.
+// ---- PCI Identification ----
+pub const PCI_CLASS_MULTIMEDIA:U8=0x04
+pub const PCI_SUBCLASS_HDA:U8=0x03
+pub const PCI_VENDOR_INTEL:U16=0x8086
+// ---- Controller MMIO Register Offsets (BAR0) ----
+pub const REG_GCAP:U64=0x00
+pub const REG_VMIN:U64=0x02
+pub const REG_VMAJ:U64=0x03
+pub const REG_GCTL:U64=0x08
+pub const REG_WAKEEN:U64=0x0C
+pub const REG_STATESTS:U64=0x0E
+pub const REG_INTCTL:U64=0x20
+pub const REG_INTSTS:U64=0x24
+pub const REG_WALCLK:U64=0x30
+pub const REG_CORBLBASE:U64=0x40
+pub const REG_CORBUBASE:U64=0x44
+pub const REG_CORBWP:U64=0x48
+pub const REG_CORBRP:U64=0x4A
+pub const REG_CORBCTL:U64=0x4C
+pub const REG_CORBSTS:U64=0x4D
+pub const REG_CORBSIZE:U64=0x4E
+pub const REG_RIRBLBASE:U64=0x50
+pub const REG_RIRBUBASE:U64=0x54
+pub const REG_RIRBWP:U64=0x58
+pub const REG_RINTCNT:U64=0x5A
+pub const REG_RIRBCTL:U64=0x5C
+pub const REG_RIRBSTS:U64=0x5D
+pub const REG_RIRBSIZE:U64=0x5E
+pub const REG_DPLBASE:U64=0x70
+pub const REG_DPUBASE:U64=0x74
+pub const REG_SD_BASE:U64=0x80
+pub const REG_SD_STRIDE:U64=0x20
+// ---- Stream Descriptor Register Offsets (relative to sd_base) ----
+pub const SD_CTL:U64=0x00
+pub const SD_STS:U64=0x03
+pub const SD_LPIB:U64=0x04
+pub const SD_CBL:U64=0x08
+pub const SD_LVI:U64=0x0C
+pub const SD_FIFOD:U64=0x10
+pub const SD_FMT:U64=0x12
+pub const SD_BDPL:U64=0x18
+pub const SD_BDPU:U64=0x1C
+// ---- Register Bit Masks ----
+pub const GCTL_CRST:U32=0x00000001
+pub const GCTL_UNSOL:U32=0x00000100
+pub const CORBCTL_RUN:U8=0x02
+pub const CORBRP_RST:U16=0x8000
+pub const RIRBCTL_INTCTL:U8=0x01
+pub const RIRBCTL_DMAEN:U8=0x02
+pub const RIRBWP_RST:U16=0x8000
+pub const RIRBSTS_RINTFL:U8=0x01
+pub const RIRBSTS_RIRBOIS:U8=0x04
+pub const SD_CTL_SRST:U32=0x00000001
+pub const SD_CTL_RUN:U32=0x00000002
+pub const SD_CTL_IOCE:U32=0x00000004
+pub const SD_CTL_STRM_SHIFT:U32=20
+pub const SD_STS_BCIS:U8=0x04
+pub const SD_STS_FIFOE:U8=0x08
+pub const SD_STS_DESE:U8=0x10
+pub const SD_STS_CLEAR_ALL:U8=0x1C
+// ---- Codec Verbs (12-bit and 4-bit) ----
+pub const VERB_GET_PARAM:U32=0xF00
+pub const VERB_GET_CONN_SEL:U32=0xF01
+pub const VERB_SET_CONN_SEL:U32=0x701
+pub const VERB_GET_CONN_LIST:U32=0xF02
+pub const VERB_SET_POWER_STATE:U32=0x705
+pub const VERB_SET_CONV_STREAM_CH:U32=0x706
+pub const VERB_SET_PIN_CTL:U32=0x707
+pub const VERB_SET_EAPD_BTL:U32=0x70C
+pub const VERB_GET_CONFIG_DEFAULT:U32=0xF1C
+pub const VERB_SET_CONV_FMT_4BIT:U32=0x2
+pub const VERB_SET_AMP_GAIN_4BIT:U32=0x3
+// ---- Codec Parameter IDs ----
+pub const PARAM_VENDOR_ID:U32=0x00
+pub const PARAM_SUB_NODE_COUNT:U32=0x04
+pub const PARAM_FUNC_GROUP_TYPE:U32=0x05
+pub const PARAM_AUDIO_WIDGET_CAP:U32=0x09
+pub const PARAM_PIN_CAP:U32=0x0C
+pub const PARAM_CONN_LIST_LEN:U32=0x0E
+pub const PARAM_OUT_AMP_CAP:U32=0x12
+// ---- Function Group & Widget Types ----
+pub const FGRP_AUDIO:U32=0x01
+pub const WTYPE_AUDIO_OUT:U32=0x0
+pub const WTYPE_AUDIO_IN:U32=0x1
+pub const WTYPE_AUDIO_MIXER:U32=0x2
+pub const WTYPE_AUDIO_SELECTOR:U32=0x3
+pub const WTYPE_PIN_COMPLEX:U32=0x4
+// ---- Pin Control & Default Device ----
+pub const PIN_CTL_OUT_EN:U32=0x40
+pub const PIN_CTL_HP_EN:U32=0x80
+pub const PIN_DEV_LINE_OUT:U32=0x0
+pub const PIN_DEV_SPEAKER:U32=0x1
+pub const PIN_DEV_HP_OUT:U32=0x2
+// ---- Audio Format & DMA Constants ----
+/// 48 kHz (BASE=0, MULT=0, DIV=0), 16-bit (BITS=1), 2 channels stereo (CHAN=1) -> 0x0011.
+pub const FMT_48KHZ_16BIT_STEREO:U16=0x0011
+pub const SAMPLE_RATE_HZ:U64=48000
+pub const CHANNELS:U64=2
+pub const BITS_PER_SAMPLE:U64=16
+pub const FRAME_BYTES:U64=4
+pub const MAX_PCM_BYTES:U64=262144
+pub const DMA_ADDR_LIMIT_4G:U64=0x100000000
+pub const BDL_ALIGN:U64=128
+pub const MAX_CODECS:Int=15
+/// Safe gain cap: never exceed 50% of the codec's output amplifier range (protects speakers/ears).
+pub const SAFE_GAIN_CAP_PCT:U32=50
+/// Default startup gain: 35% of the codec's output amplifier range.
+pub const SAFE_GAIN_DEFAULT_PCT:U32=35
+pub fn gcap_iss(gcap:U16)->U16!noalloc!nopanic{
+(gcap>>8)&0xF
+}
+pub fn gcap_oss(gcap:U16)->U16!noalloc!nopanic{
+(gcap>>12)&0xF
+}
+pub fn gcap_bss(gcap:U16)->U16!noalloc!nopanic{
+(gcap>>3)&0x1F
+}
+pub fn gcap_64ok(gcap:U16)->Bool!noalloc!nopanic{
+(gcap&1)!=0
+}
+/// Decode GCAP (16-bit) into `(iss, oss, bss, is_64bit)`.
+pub fn decode_gcap(gcap:U16)->(U16,U16,U16,Bool){
+(gcap_iss(gcap),gcap_oss(gcap),gcap_bss(gcap),gcap_64ok(gcap))
+}
+/// Compute MMIO offset of the first Output Stream Descriptor (`0x80 + iss * 0x20`).
+pub fn first_output_sd_offset(gcap:U16)->Res[U64,Str]{
+let d=decode_gcap(gcap)
+let iss=d.0.to[Int]()
+let oss=d.1.to[Int]()
+if oss==0{
+return err("HDA controller reports zero output streams")
+}
+if iss+oss>30{
+return err("HDA controller GCAP stream count exceeds spec limit 30")
+}
+ok(REG_SD_BASE+iss.to[U64]()*REG_SD_STRIDE)
+}
+/// Encode a 12-bit verb + 8-bit payload CORB command word.
+pub fn encode_verb12(cad:U32,nid:U32,verb12:U32,payload8:U32)->U32!noalloc!nopanic{
+((cad&0xF)<<28)|((nid&0xFF)<<20)|((verb12&0xFFF)<<8)|(payload8&0xFF)
+}
+/// Encode a 4-bit verb + 16-bit payload CORB command word (e.g. Set Converter Format, Set Amp Gain/Mute).
+pub fn encode_verb4(cad:U32,nid:U32,verb4:U32,payload16:U32)->U32!noalloc!nopanic{
+((cad&0xF)<<28)|((nid&0xFF)<<20)|((verb4&0xF)<<16)|(payload16&0xFFFF)
+}
+/// Encode Stream Format register (`SDnFMT` / Set Converter Format payload).
+/// Supports 48 kHz (`base_44k=false`) or 44.1 kHz (`base_44k=true`), 8/16/20/24/32 bits, 1..16 channels.
+pub fn encode_stream_fmt(base_44k:Bool,bits:Int,channels:Int)->Res[U16,Str]{
+if channels<1 or channels>16{
+return err("invalid channel count")
+}
+let bits_code:U16=if bits==8{0}else if bits==16{1}else if bits==20{2}else if bits==24{3}else if bits==32{4}else{return err("unsupported bit depth")}
+let base_bit:U16=if base_44k{0x4000}else{0}
+ok(base_bit|(bits_code<<4)|(channels-1).to[U16]())
+}
+/// Decode `CORBSIZE` / `RIRBSIZE` register capability bits `[7:4]` and return `(size_code, entry_count)`.
+/// Prefers 256 entries, falls back to 16, then 2. Returns error if capability bits are zero.
+pub fn select_ring_size(size_reg:U8)->Res[(U8,Int),Str]{
+let cap=(size_reg>>4)&0x0F
+if(cap&0x04)!=0{
+return ok((0x02,256))
+}
+if(cap&0x02)!=0{
+return ok((0x01,16))
+}
+if(cap&0x01)!=0{
+return ok((0x00,2))
+}
+err("HDA ring size capability bits are zero")
+}
+/// Validate a single RIRB 64-bit response entry `(resp, resp_ex)` against expected codec address `want_cad`.
+/// Returns `ok(some(resp))` for a matching solicited response, `ok(none)` for an unsolicited response
+/// (bit 4 of `resp_ex` set — must be skipped), or `err(...)` for a mismatched/corrupted codec address.
+pub fn validate_rirb_entry(resp:U32,resp_ex:U32,want_cad:U32)->Res[Opt[U32],Str]{
+if want_cad>=15{
+return err("invalid target codec address")
+}
+let unsol=(resp_ex&0x10)!=0
+if unsol{
+return ok(none)
+}
+let resp_cad=resp_ex&0x0F
+if resp_cad>=15{
+return err("corrupted RIRB codec address 15")
+}
+if resp_cad!=want_cad{
+return err("RIRB codec address mismatch")
+}
+ok(some(resp))
+}
+/// Decode `PARAM_SUB_NODE_COUNT` into `(start_nid, count)` with strict sanity bounds (`<= 255`).
+pub fn decode_sub_node_count(resp:U32)->Res[(Int,Int),Str]{
+if resp==0xFFFFFFFF{
+return err("corrupted all-ones sub-node response")
+}
+let start=((resp>>16)&0xFF).to[Int]()
+let count=(resp&0xFF).to[Int]()
+if count==0{
+return err("empty subordinate node list")
+}
+if start+count>256{
+return err("subordinate node range exceeds 255")
+}
+ok((start,count))
+}
+/// Compute safe capped output amplifier payload for `VERB_SET_AMP_GAIN_4BIT`.
+/// `out_amp_cap` is the response from `PARAM_OUT_AMP_CAP`; `req_pct` is clamped to `SAFE_GAIN_CAP_PCT`.
+/// Always sets Output Amp (bit 15), Left (bit 13), Right (bit 12), and `mute=0` (unmuted) unless `mute=true`.
+pub fn build_safe_amp_payload(out_amp_cap:U32,req_pct:U32,mute:Bool)->U32!noalloc!nopanic{
+let base:U32=0xB000
+if mute{
+return base|0x0080
+}
+let num_steps=(out_amp_cap>>8)&0x7F
+let eff_steps:U32=if num_steps==0 or num_steps==0x7F{63}else{num_steps}
+let clamped_pct:U32=if req_pct>SAFE_GAIN_CAP_PCT{SAFE_GAIN_CAP_PCT}else{req_pct}
+var rem:U32=eff_steps.wrap_mul(clamped_pct)
+var step:U32=0
+while rem>=100{
+rem=rem.wrap_sub(100)
+step=step.wrap_add(1)
+}
+let safe_step:U32=if step>0x7F{0x7F}else{step}
+base|safe_step
+}
+/// Pure widget descriptor for host-side widget tree traversal and output path selection.
+@derive(Eq,Show)
+pub struct HdaWidget{
+pub nid:Int
+pub wtype:U32
+pub pin_cap:U32
+pub config_default:U32
+pub out_amp_cap:U32
+pub conns:List[Int]
+}
+/// Selected output playback path from DAC to Pin Complex (optional intermediate Mixer/Selector).
+@derive(Eq,Show)
+pub struct OutputPath{
+pub dac_nid:Int
+pub mixer_nid:Int
+pub pin_nid:Int
+pub is_hp:Bool
+pub pin_conn_idx:Int
+pub mixer_conn_idx:Int
+}
+fn find_widget_idx(widgets:List[HdaWidget],nid:Int)->Int{
+var i=0
+while i<widgets.len(){
+if widgets[i].nid==nid{
+return i
+}
+i+=1
+}
+-1
+}
+/// Score a Pin Complex for output suitability (higher is better; `< 0` means unusable).
+/// Rejects non-output pins and pins with Port Connectivity == 01 (No physical connection).
+pub fn score_output_pin(w:HdaWidget)->Int{
+if w.wtype!=WTYPE_PIN_COMPLEX{
+return-1
+}
+// Pin Cap bit 4 = Output Capable
+if(w.pin_cap&0x10)==0{
+return-1
+}
+// Config Default bits [31:30] = Port Connectivity (1 = No physical connection)
+let port_conn=(w.config_default>>30)&0x3
+if port_conn==1{
+return-1
+}
+let def_dev=(w.config_default>>20)&0xF
+if def_dev==PIN_DEV_LINE_OUT{
+100
+}else if def_dev==PIN_DEV_SPEAKER{
+90
+}else if def_dev==PIN_DEV_HP_OUT{
+80
+}else{
+10
+}
+}
+/// Walk the AFG widget graph to pick the best `(DAC -> [Mixer/Selector] -> Pin Complex)` output path.
+/// Safely handles cyclic connection lists, dangling NIDs, and missing DACs without infinite loops.
+pub fn select_output_path(widgets:List[HdaWidget])->Res[OutputPath,Str]{
+if widgets.is_empty(){
+return err("no widgets in AFG")
+}
+var best_score=-1
+var best_path=OutputPath{dac_nid:-1,mixer_nid:-1,pin_nid:-1,is_hp:false,pin_conn_idx:0,mixer_conn_idx:0}
+var pi=0
+while pi<widgets.len(){
+let pw=widgets[pi]
+let sc=score_output_pin(pw)
+if sc>best_score{
+let is_hp=((pw.config_default>>20)&0xF)==PIN_DEV_HP_OUT
+// Check direct connection from Pin -> DAC
+var ci=0
+var found=false
+while ci<pw.conns.len()and not found{
+let cnid=pw.conns[ci]
+if cnid!=pw.nid{
+let idx=find_widget_idx(widgets,cnid)
+if idx>=0{
+let cw=widgets[idx]
+if cw.wtype==WTYPE_AUDIO_OUT{
+best_score=sc
+best_path=OutputPath{dac_nid:cw.nid,mixer_nid:-1,pin_nid:pw.nid,is_hp:is_hp,pin_conn_idx:ci,mixer_conn_idx:0}
+found=true
+}else if cw.wtype==WTYPE_AUDIO_MIXER or cw.wtype==WTYPE_AUDIO_SELECTOR{
+// 1-hop through Mixer/Selector -> DAC (cycle-safe: never revisit pin or self)
+var mi=0
+while mi<cw.conns.len()and not found{
+let mnid=cw.conns[mi]
+if mnid!=pw.nid and mnid!=cw.nid{
+let midx=find_widget_idx(widgets,mnid)
+if midx>=0 and widgets[midx].wtype==WTYPE_AUDIO_OUT{
+best_score=sc
+best_path=OutputPath{dac_nid:widgets[midx].nid,mixer_nid:cw.nid,pin_nid:pw.nid,is_hp:is_hp,pin_conn_idx:ci,mixer_conn_idx:mi}
+found=true
+}
+}
+mi+=1
+}
+}
+}
+}
+ci+=1
+}
+}
+pi+=1
+}
+if best_score<0{
+return err("no valid Audio Output -> Pin Complex path found")
+}
+ok(best_path)
+}
+/// One Buffer Descriptor List (BDL) entry.
+@derive(Eq,Show)
+pub struct BdlEntry{
+pub addr:U64
+pub len:U32
+pub ioc:Bool
+}
+/// Build a spec-compliant HDA BDL (at least 2 entries, all buffers `< 4 GiB`, 128-byte aligned BDL base,
+/// total length == `pcm_bytes`, IOC set on the final entry).
+pub fn build_bdl(pcm_pa:U64,pcm_bytes:U64)->Res[List[BdlEntry],Str]{
+if pcm_pa==0 or(pcm_pa&0x7F)!=0{
+return err("PCM DMA buffer must be non-null and 128-byte aligned")
+}
+if pcm_bytes<8 or pcm_bytes>MAX_PCM_BYTES{
+return err("PCM byte length out of range")
+}
+if(pcm_bytes%FRAME_BYTES)!=0{
+return err("PCM byte length must be a multiple of stereo 16-bit frame size (4)")
+}
+if pcm_pa>=DMA_ADDR_LIMIT_4G or pcm_bytes>DMA_ADDR_LIMIT_4G-pcm_pa{
+return err("PCM DMA buffer exceeds 4 GiB limit")
+}
+// Split into 2 entries (HDA spec 1.0a §3.3.38 requires at least 2 BDL entries; LVI >= 1).
+let half_frames=(pcm_bytes/FRAME_BYTES)/2
+let len0=half_frames*FRAME_BYTES
+let len1=pcm_bytes-len0
+if len0==0 or len1==0{
+return err("BDL split produced empty entry")
+}
+ok([
+BdlEntry{addr:pcm_pa,len:len0.to[U32](),ioc:false},
+BdlEntry{addr:pcm_pa+len0,len:len1.to[U32](),ioc:true}
+])
+}
+/// Stateful CORB/RIRB host model for polling, timeout, and malformed-RIRB fuzz verification.
+pub struct CorbRirbModel{
+pub ring_size:Int
+pub corb_wp:Int
+pub corb_rp:Int
+pub rirb_wp:Int
+pub rirb_rp:Int
+pub rirb_resp:List[U32]
+pub rirb_ex:List[U32]
+pub timeouts:Int
+pub rejected:Int
+}
+pub fn new_corb_rirb_model(ring_size:Int)->Res[CorbRirbModel,Str]{
+if ring_size!=2 and ring_size!=16 and ring_size!=256{
+return err("HDA ring size must be 2, 16, or 256")
+}
+var rs:List[U32]=[]
+var ex:List[U32]=[]
+var i=0
+while i<ring_size{
+rs.push(0)
+ex.push(0)
+i+=1
+}
+ok(CorbRirbModel{ring_size:ring_size,corb_wp:0,corb_rp:0,rirb_wp:0,rirb_rp:0,rirb_resp:rs,rirb_ex:ex,timeouts:0,rejected:0})
+}
+/// Push a simulated RIRB entry (hardware side) advancing `rirb_wp`.
+pub fn push_rirb(mut m:CorbRirbModel,resp:U32,resp_ex:U32){
+m.rirb_wp=(m.rirb_wp+1)%m.ring_size
+m.rirb_resp[m.rirb_wp]=resp
+m.rirb_ex[m.rirb_wp]=resp_ex
+}
+/// Poll RIRB for a solicited response from `want_cad` with bounded `max_polls`.
+/// Skips unsolicited responses; rejects wrong/corrupt codec addresses; returns `err("HDA_RIRB_TIMEOUT")` on timeout.
+pub fn poll_rirb(mut m:CorbRirbModel,want_cad:U32,max_polls:Int)->Res[U32,Str]{
+var polls=0
+while polls<max_polls{
+if m.rirb_rp!=m.rirb_wp{
+m.rirb_rp=(m.rirb_rp+1)%m.ring_size
+let resp=m.rirb_resp[m.rirb_rp]
+let ex=m.rirb_ex[m.rirb_rp]
+match validate_rirb_entry(resp,ex,want_cad){
+ok(some(v))=>return ok(v)
+ok(none)=>{}
+err(e)=>{
+m.rejected+=1
+return err(e)
+}
+}
+}
+polls+=1
+}
+m.timeouts+=1
+err("HDA_RIRB_TIMEOUT")
+}
+test"hda gcap, stream descriptor offset, and format encoding"{
+// Typical QEMU intel-hda GCAP: 4 ISS, 4 OSS, 0 BSS, 64-bit OK -> 0x4401
+let d=decode_gcap(0x4401)
+assert d==(4,4,0,true)
+assert first_output_sd_offset(0x4401).unwrap()==0x100
+assert first_output_sd_offset(0x0401).is_err()
+assert encode_stream_fmt(false,16,2).unwrap()==FMT_48KHZ_16BIT_STEREO
+assert encode_stream_fmt(false,16,2).unwrap()==0x0011
+assert encode_stream_fmt(true,16,2).unwrap()==0x4011
+assert encode_stream_fmt(false,13,2).is_err()
+assert encode_stream_fmt(false,16,0).is_err()
+assert encode_stream_fmt(false,16,17).is_err()
+}
+test"hda verb encoding and ring size selection"{
+assert encode_verb12(0,1,VERB_GET_PARAM,PARAM_SUB_NODE_COUNT)==0x001F0004
+assert encode_verb12(2,5,VERB_SET_PIN_CTL,PIN_CTL_OUT_EN)==0x20570740
+assert encode_verb4(0,2,VERB_SET_CONV_FMT_4BIT,0x0011)==0x00220011
+assert select_ring_size(0x42).unwrap()==(0x02,256)
+assert select_ring_size(0x21).unwrap()==(0x01,16)
+assert select_ring_size(0x10).unwrap()==(0x00,2)
+assert select_ring_size(0x00).is_err()
+}
+test"hda safe amplifier gain capping and mute"{
+// 63 steps (0x3F): 100% request MUST be capped at SAFE_GAIN_CAP_PCT (50%) -> step 31
+let p100=build_safe_amp_payload(0x80033F00,100,false)
+assert(p100&0xFF00)==0xB000
+assert(p100&0x80)==0
+assert(p100&0x7F)==31
+// Default 35% -> step 22
+let p35=build_safe_amp_payload(0x80033F00,SAFE_GAIN_DEFAULT_PCT,false)
+assert(p35&0x7F)==22
+// Mute sets bit 7 and zero gain
+let pm=build_safe_amp_payload(0x80033F00,50,true)
+assert pm==0xB080
+}
+test"hda widget tree traversal: direct, via mixer, cyclic, and corrupted responses"{
+// 1. Direct DAC -> Line Out Pin (like QEMU hda-duplex)
+let w_direct=[
+HdaWidget{nid:2,wtype:WTYPE_AUDIO_OUT,pin_cap:0,config_default:0,out_amp_cap:0x80033F00,conns:[]},
+HdaWidget{nid:3,wtype:WTYPE_PIN_COMPLEX,pin_cap:0x10,config_default:0x01014010,out_amp_cap:0,conns:[2]}
+]
+let p1=select_output_path(w_direct).unwrap()
+assert p1.dac_nid==2 and p1.pin_nid==3 and p1.mixer_nid==-1 and not p1.is_hp
+// 2. DAC -> Mixer -> HP Out Pin (1-hop) + disconnected Line Out pin ignored
+let w_mix=[
+HdaWidget{nid:2,wtype:WTYPE_AUDIO_OUT,pin_cap:0,config_default:0,out_amp_cap:0x80033F00,conns:[]},
+HdaWidget{nid:10,wtype:WTYPE_AUDIO_MIXER,pin_cap:0,config_default:0,out_amp_cap:0,conns:[99,2]},
+HdaWidget{nid:11,wtype:WTYPE_PIN_COMPLEX,pin_cap:0x10,config_default:0x41014010,out_amp_cap:0,conns:[2]},
+HdaWidget{nid:12,wtype:WTYPE_PIN_COMPLEX,pin_cap:0x10,config_default:0x02214020,out_amp_cap:0,conns:[10]}
+]
+let p2=select_output_path(w_mix).unwrap()
+assert p2.dac_nid==2 and p2.mixer_nid==10 and p2.pin_nid==12 and p2.is_hp and p2.mixer_conn_idx==1
+// 3. Corrupted cyclic widget graph (Pin -> Mixer -> Pin, no DAC) must terminate and return err
+let w_cyc=[
+HdaWidget{nid:4,wtype:WTYPE_AUDIO_MIXER,pin_cap:0,config_default:0,out_amp_cap:0,conns:[4,5]},
+HdaWidget{nid:5,wtype:WTYPE_PIN_COMPLEX,pin_cap:0x10,config_default:0x01014010,out_amp_cap:0,conns:[5,4]}
+]
+assert select_output_path(w_cyc).is_err()
+// 4. Corrupted sub-node count responses
+assert decode_sub_node_count(0xFFFFFFFF).is_err()
+assert decode_sub_node_count(0x00010000).is_err()
+assert decode_sub_node_count(0x00FE0005).is_err()
+assert decode_sub_node_count(0x00020004).unwrap()==(2,4)
+}
+test"hda bdl builder validation and alignment"{
+let bdl=build_bdl(0x00100000,192000).unwrap()
+assert bdl.len()==2
+assert bdl[0].addr==0x00100000 and bdl[0].len==96000 and not bdl[0].ioc
+assert bdl[1].addr==0x00100000+96000 and bdl[1].len==96000 and bdl[1].ioc
+// Reject unaligned, zero, above 4 GiB, non-frame-multiple, oversized
+assert build_bdl(0,192000).is_err()
+assert build_bdl(0x00100004,192000).is_err()
+assert build_bdl(0x100000000,192000).is_err()
+assert build_bdl(0xFFFF0000,192000).is_err()
+assert build_bdl(0x00100000,192002).is_err()
+assert build_bdl(0x00100000,MAX_PCM_BYTES+4).is_err()
+}
+test"hda corb/rirb timeout and 10000 malformed rirb entries fuzz"{
+var m=new_corb_rirb_model(256).unwrap()
+// Timeout when no RIRB entry arrives
+assert poll_rirb(mut m,0,50).is_err()
+assert m.timeouts==1
+// Unsolicited responses are skipped until solicited response arrives
+push_rirb(mut m,0xDEAD0001,0x10)
+push_rirb(mut m,0xDEAD0002,0x1F)
+push_rirb(mut m,0x1AF40022,0x00)
+assert poll_rirb(mut m,0,10).unwrap()==0x1AF40022
+// Deterministic PRNG fuzz of 10,000 malformed/mixed RIRB entries
+var seed:U64=0x9E3779B97F4A7C15
+var i=0
+var saw_ok=0
+var saw_err=0
+var saw_unsol_timeout=0
+while i<10000{
+seed=seed.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+let resp=(seed>>32).to[U32]()
+let ex=(seed&0xFFFFFFFF).to[U32]()
+// Inject specific corner cases periodically: wrong cad, cad 15, unsolicited, all-1s
+let ex_eff:U32=if i%7==0{0x0000000F}else if i%5==0{0x00000010|(ex&0xF)}else if i%3==0{0x00000003}else{ex}
+push_rirb(mut m,resp,ex_eff)
+match poll_rirb(mut m,0,4){
+ok(v)=>{
+assert(ex_eff&0x10)==0 and(ex_eff&0x0F)==0
+assert v==resp
+saw_ok+=1
+}
+err(e)=>{
+if e=="HDA_RIRB_TIMEOUT"{
+assert(ex_eff&0x10)!=0
+saw_unsol_timeout+=1
+}else{
+assert(ex_eff&0x10)==0 and(ex_eff&0x0F)!=0
+saw_err+=1
+}
+}
+}
+i+=1
+}
+assert saw_ok+saw_err+saw_unsol_timeout==10000
+assert saw_err>3000 and saw_unsol_timeout>1500 and saw_ok>0
+}

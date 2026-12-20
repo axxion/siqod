@@ -44,6 +44,7 @@ use pkg.ui_live
 use pkg.surface_live
 use pkg.sched_live
 use pkg.agent_live
+use pkg.hda_live
 use cas_fs.vfs
 use pkg.notify
 use pkg.power_live
@@ -55,6 +56,7 @@ use pkg.panic_hook
 use klog.persist
 use hw_model.pic_apic
 use hw_model.dev_policy
+use hw_model.hda
 // Distinct isa-debug-exit codes (`qemu-exit: 2*v + 1`):
 const EXIT_PASS_BOOT1:U8=24
 const EXIT_PASS_BOOT2:U8=25
@@ -232,6 +234,8 @@ const GS_NET_TCP_PA:Int=456
 // H7 (GS 430..431; the range 440..444 of the clone collided with H6 `GS_DRV_*`): persistent klog physical address & panic re-entrancy guard
 const GS_PERSIST_KLOG_PA:Int=430
 const GS_PANIC_IN_PROGRESS:Int=431
+// H4 (Intel HDA audio): GS_* range 425..429
+const GS_HDA_STATE_PA:Int=425
 const PSTACK_BASE:Int=256
 const PSTACK_STRIDE:Int=14
 const SLICE_BYTES:U64=2097152
@@ -1150,11 +1154,13 @@ b.finish().text().unwrap_or("")
 }
 // ESP preload table: 44 slots of 3 words; slot 41 is the raw `testca.der` of the test images (no program name, never parsed as an ELF), the highest slot is 43
 const ESP_SLOT_TESTCA:Int=41
+/// Slots of the preload table (`preload_esp_elfs`, three words each); the highest slot in use is 44 (`esp_slot_for`). `compiler/tests/os_slot_tables.rs` keeps the names, slots and this number consistent.
+const ESP_SLOTS:Int=46
 fn esp_slot_for(name:Str)->Int{
-if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else if name=="ui_demo"{14}else if name=="display_srv"{15}else if name=="win_client"{16}else if name=="desktop_srv"{17}else if name=="desktop_cli"{18}else if name=="agent_gate_demo"{19}else if name=="agent_a"{20}else if name=="agent_b"{21}else if name=="agent_sup"{22}else if name=="notify_srv"{23}else if name=="notify_cli"{24}else if name=="dhcp"{39}else if name=="httpget"{40}else if name=="virtio_blk_srv"{31}else if name=="drv_test"{32}else if name=="ws_agent_a"{42}else if name=="ws_agent_b"{43}else{-1}
+if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else if name=="ui_demo"{14}else if name=="display_srv"{15}else if name=="win_client"{16}else if name=="desktop_srv"{17}else if name=="desktop_cli"{18}else if name=="agent_gate_demo"{19}else if name=="agent_a"{20}else if name=="agent_b"{21}else if name=="agent_sup"{22}else if name=="notify_srv"{23}else if name=="notify_cli"{24}else if name=="dhcp"{39}else if name=="httpget"{40}else if name=="virtio_blk_srv"{31}else if name=="drv_test"{32}else if name=="ws_agent_a"{42}else if name=="ws_agent_b"{43}else if name=="audio_demo"{29}else{-1}
 }
 fn esp_name_for(slot:Int)->Str{
-if slot==0{"init"}else if slot==1{"shell"}else if slot==2{"ls"}else if slot==3{"cat"}else if slot==4{"echo"}else if slot==5{"wc"}else if slot==6{"grep"}else if slot==7{"ping"}else if slot==8{"dns"}else if slot==9{"tcp"}else if slot==10{"sec_bad"}else if slot==11{"hello"}else if slot==12{"sec_nocap"}else if slot==13{"sec_ro"}else if slot==14{"ui_demo"}else if slot==15{"display_srv"}else if slot==16{"win_client"}else if slot==17{"desktop_srv"}else if slot==18{"desktop_cli"}else if slot==19{"agent_gate_demo"}else if slot==20{"agent_a"}else if slot==21{"agent_b"}else if slot==22{"agent_sup"}else if slot==23{"notify_srv"}else if slot==24{"notify_cli"}else if slot==39{"dhcp"}else if slot==40{"httpget"}else if slot==31{"virtio_blk_srv"}else if slot==32{"drv_test"}else if slot==42{"ws_agent_a"}else if slot==43{"ws_agent_b"}else{""}
+if slot==0{"init"}else if slot==1{"shell"}else if slot==2{"ls"}else if slot==3{"cat"}else if slot==4{"echo"}else if slot==5{"wc"}else if slot==6{"grep"}else if slot==7{"ping"}else if slot==8{"dns"}else if slot==9{"tcp"}else if slot==10{"sec_bad"}else if slot==11{"hello"}else if slot==12{"sec_nocap"}else if slot==13{"sec_ro"}else if slot==14{"ui_demo"}else if slot==15{"display_srv"}else if slot==16{"win_client"}else if slot==17{"desktop_srv"}else if slot==18{"desktop_cli"}else if slot==19{"agent_gate_demo"}else if slot==20{"agent_a"}else if slot==21{"agent_b"}else if slot==22{"agent_sup"}else if slot==23{"notify_srv"}else if slot==24{"notify_cli"}else if slot==39{"dhcp"}else if slot==40{"httpget"}else if slot==31{"virtio_blk_srv"}else if slot==32{"drv_test"}else if slot==42{"ws_agent_a"}else if slot==43{"ws_agent_b"}else if slot==29{"audio_demo"}else{""}
 }
 /// `\SQDIR001\<name>.elf` on the ESP, else `\EFI\Siqod\SQDIR001\<name>.elf`: the non-destructive installer (`os/tools/install.sq`) puts
 /// the programs there when it shares an ESP with another system, so a dual-boot disk reaches the shell without an extra virtio-blk disk.
@@ -1165,17 +1171,17 @@ err(_)=>uefi.read_file("\\EFI\\Siqod\\SQDIR001\\{nm}.elf")
 }
 }
 /// Pre-ExitBootServices ESP ELF loader (R35-a1): reads `\SQDIR001\<name>.elf` into LOADER_DATA pages.
-/// Table layout: 44 slots x 3 U64s (`pa`, `sz`, `status`, I5 uses slots 42..43) so rejected files are never silently skipped.
+/// Table layout: `ESP_SLOTS` slots x 3 U64s (`pa`, `sz`, `status`) so rejected files are never silently skipped.
 fn preload_esp_elfs()->Ptr[U64]!unsafe{
 unsafe{
-let tbl:Ptr[U64]=Ptr.alloc(132)
+let tbl:Ptr[U64]=Ptr.alloc(ESP_SLOTS*3)
 var k=0
-while k<132{
+while k<ESP_SLOTS*3{
 tbl.offset(k).write(0)
 k+=1
 }
 var idx=0
-while idx<44{
+while idx<ESP_SLOTS{
 let nm=esp_name_for(idx)
 if nm==""{
 idx+=1
@@ -1386,6 +1392,15 @@ return true
 if prog_name=="sec_nocap"or prog_name=="hello"or prog_name=="sec_ro"or prog_name=="notify_cli"{
 return true
 }
+// Phase 23 (H4) `audio_demo`: least privilege — console + KIND_AUDIO ONLY (no derive; zero FS/NET/EXEC/INPUT/FB!)
+if prog_name=="audio_demo"{
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_AUDIO,3){
+cspace_clear_pid(gs,child_pid)
+return false
+}
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_AUDIO,0,3)
+return true
+}
 // Phase 19 `notify_srv`: console (with derive for notify_cli) + EXEC ONLY! Zero FS/NET/FB/INPUT!
 if prog_name=="notify_srv"{
 if not cspace_has_derivable(gs,parent_pid,cspace.KIND_EXEC,4){
@@ -1523,7 +1538,7 @@ let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FS,cspace.OBJ_ANY,8)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_NET,cspace.OBJ_ANY,3|drv)
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_EXEC,0,4|drv)
 if is_shell{
-if not cspace_has_derivable(gs,parent_pid,cspace.KIND_CONSOLE,1|2|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_INPUT,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_FB,2|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_SURFACE,3|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_CLIPBOARD,3|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_AGENT_READ,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_AGENT_ACT,2|drv){
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_CONSOLE,1|2|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_INPUT,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_FB,2|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_SURFACE,3|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_CLIPBOARD,3|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_AGENT_READ,1|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_AGENT_ACT,2|drv)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_AUDIO,3|drv){
 cspace_clear_pid(gs,child_pid)
 return false
 }
@@ -1541,6 +1556,11 @@ if cspace_mint_slot(gs,child_pid,cspace.KIND_POWER,0,2)==0{
 cspace_clear_pid(gs,child_pid)
 return false
 }
+}
+// a mint with no free slot is dropped silently, so it is checked (the table has 16 slots per process and the shell uses 15 of them)
+if cspace_mint_slot(gs,child_pid,cspace.KIND_AUDIO,0,3|drv)==0{
+cspace_clear_pid(gs,child_pid)
+return false
 }
 let inq_pa=gs.offset(GS_INPUT_Q_PA).read_volatile()
 let k_ep:U64=if inq_pa!=0{Ptr.from_addr(inq_pa).offset(ui_live.INQ_AGENT_KILL_EPOCH).read_volatile()}else{1}
@@ -2520,6 +2540,57 @@ let rc=crash_live.handle_dmesg_op(gs.offset(GS_PERSIST_KLOG_PA).read_volatile(),
 h.offset(1).write_volatile(rc)
 return write_len
 }
+// Phase 23 (H4): Intel HDA audio output doorbell ops (59=info, 60=play_pcm, 61=stop)
+if op==59 or op==60 or op==61{
+let hda_pa=gs.offset(GS_HDA_STATE_PA).read_volatile()
+let hpet_a=gs.offset(GS_HPET_BASE).read_volatile()
+let pm_port_a=gs.offset(GS_PM_TMR_PORT).read_volatile().to[U16]()
+let pm32_a=gs.offset(GS_PM_TMR_32BIT).read_volatile()!=0
+var rc_a:U64=0
+if op==59{
+rc_a=hda_live.handle_info(hda_pa,ipc_pa)
+}else if op==61{
+rc_a=hda_live.handle_stop(hda_pa,hpet_a,pm_port_a,pm32_a)
+}else{
+let user_va=h.offset(2).read_volatile()
+let byte_len=h.offset(3).read_volatile()
+let dst_pa=hda_live.pcm_dma_pa(hda_pa)
+if dst_pa==0{
+rc_a=hda_live.HDA_ERR_ENODEV
+}else if byte_len<8 or byte_len>hda.MAX_PCM_BYTES or(byte_len%4)!=0 or not syscall.check_user_range_nopanic(user_va,byte_len){
+rc_a=hda_live.HDA_ERR_EINVAL
+}else{
+var off:U64=0
+var copy_ok=true
+while off<byte_len and copy_ok{
+let cur_va=user_va.wrap_add(off)
+let phys=walk_user_page(cur_cr3,cur_va,false)
+if phys==0{
+copy_ok=false
+}else{
+let page_rem=4096-(cur_va&4095)
+let left=byte_len-off
+let chunk=if page_rem<left{page_rem}else{left}
+let src_p:Ptr[U8]=Ptr.from_addr(phys)
+let dst_p:Ptr[U8]=Ptr.from_addr(dst_pa.wrap_add(off))
+var ci:U64=0
+while ci<chunk{
+dst_p.offset(ci.to[Int]()).write_volatile(src_p.offset(ci.to[Int]()).read_volatile())
+ci+=1
+}
+off+=chunk
+}
+}
+if not copy_ok{
+rc_a=hda_live.HDA_ERR_EFAULT
+}else{
+rc_a=hda_live.play_dma_buffer(hda_pa,byte_len,hpet_a,pm_port_a,pm32_a)
+}
+}
+}
+h.offset(1).write_volatile(rc_a)
+return write_len
+}
 // Synchronous ops (1, 2, 3, 5, 6, 7, 8, 9, 10, or unknown op) — R4-F-016: allocate slice for call duration and always free
 let slice_base=gs.offset(GS_SLICE_BASE).read_volatile()
 let bm_sync=gs.offset(GS_SLICE_BITMAP).read_volatile()
@@ -3465,6 +3536,11 @@ err(_)=>0
 }
 }
 }
+// H4: Reserve 68 contiguous 4 KiB pages strictly below 4 GiB for Intel HDA CORB/RIRB/BDL/PCM DMA.
+let hda_dma_low=match uefi.allocate_pages_below(0xFFFFFFFF,hda_live.HDA_DMA_PAGES,uefi.LOADER_DATA){
+ok(p)=>p
+err(_)=>0
+}
 // R35-a1: Preload `\SQDIR001\<name>.elf` from ESP before ExitBootServices (enables boot without virtio-blk!)
 crash_live.esp_bootlog_stage(mut esp_bl,0,"UEFI_MEM_RESERVE")
 let esp_tbl=preload_esp_elfs()
@@ -3569,7 +3645,7 @@ let vdev=if esp_flags.nostor{(0,0)}else{discover_virtio_blk()}
 let virtio_bdf=vdev.0
 let virtio_bar0=vdev.1
 var esp_i=0
-while esp_i<44{
+while esp_i<ESP_SLOTS{
 let esp_st=esp_tbl.offset(esp_i*3+2).read()
 if esp_st>=2 and esp_i!=ESP_SLOT_TESTCA{
 let esp_sz=esp_tbl.offset(esp_i*3+1).read()
@@ -3638,6 +3714,16 @@ log_both(fb_state,"[WARN] xHCI probe failed ({e})")
 log_both(fb_state,"[WARN] KBD_NONE (no PS/2 i8042 and no xHCI HID keyboard detected)")
 }
 }
+}
+var hda_state_pa:U64=0
+match hda_live.probe_and_init_hda(hda_dma_low,acpi_sum){
+ok(hres)=>{
+hda_state_pa=hres.1
+if hres.0!=""{
+log_both(fb_state,hres.0)
+}
+}
+err(e)=>log_both(fb_state,"[WARN] HDA probe failed: {e}")
 }
 let dma_pa=buddy.alloc(mut pm,2).unwrap()
 let extra_dma_pa=buddy.alloc(mut pm,2).unwrap()
@@ -3873,6 +3959,7 @@ gs_block.offset(drv_live.GS_DRV_MMIO_PT_PA).write(drv_mmio_pt_pa)
 gs_block.offset(drv_live.GS_DRV_DMA_PT_PA).write(drv_dma_pt_pa)
 gs_block.offset(drv_live.GS_DRV_IN_CALL).write(0)
 gs_block.offset(drv_live.GS_DRV_CALLER_SAVE_PA).write(drv_caller_save_pa)
+gs_block.offset(GS_HDA_STATE_PA).write(hda_state_pa)
 if ps2_present{
 let _=ui_live.init_ps2_mouse_safe()
 }
@@ -3889,7 +3976,8 @@ policy.EffectSpec.FsWrite("/"),
 policy.EffectSpec.Net("*"),
 policy.EffectSpec.UntrustedInput,
 policy.EffectSpec.Framebuffer,
-policy.EffectSpec.Clipboard
+policy.EffectSpec.Clipboard,
+policy.EffectSpec.Audio
 ],true).unwrap()
 load_cspace_from_policy(gs_block,6,p6_cs,true).unwrap()
 // I5: Grant RIGHT_GRANT (8) on root KIND_FS so init/shell can snapshot, rollback, set quota, and derive workspace caps
