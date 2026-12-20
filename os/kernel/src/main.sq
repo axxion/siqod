@@ -206,6 +206,12 @@ const GS_AGENT_PA:Int=408
 // 408 agent gate state page, 409 notification table (2 pages). Every constant above 399 must stay unique.
 const GS_NOTIFY_TBL_PA:Int=409
 const GS_POWER_PA:Int=410
+// H3: Unified NIC driver state (GS slots 420..424)
+const GS_NET_DRIVER_KIND:Int=420
+const GS_NET_DRIVER_HANDLE:Int=421
+const GS_E1000E_DMA_PA:Int=422
+const GS_NET_LINK_UP:Int=423
+const GS_NET_TX_RX_ERRS:Int=424
 const PSTACK_BASE:Int=256
 const PSTACK_STRIDE:Int=14
 const SLICE_BYTES:U64=2097152
@@ -1343,7 +1349,8 @@ return write_len
 }
 let vblk_bar0=gs.offset(GS_VIRTIO_BAR0).read_volatile()
 let vblk_dma=gs.offset(GS_VIRTIO_DMA_PA).read_volatile()
-let vnet_bar0=gs.offset(GS_VNET_BAR0).read_volatile()
+let net_kind=gs.offset(GS_NET_DRIVER_KIND).read_volatile()
+let net_handle=gs.offset(GS_NET_DRIVER_HANDLE).read_volatile()
 // op == 4: IPC_EXEC_PROG(name at +64 len +16, child_arg at +256 len +24)
 if op==4{
 let l0=h.offset(2).read_volatile()
@@ -2051,7 +2058,7 @@ h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EAGAIN)
 return write_len
 }
 }
-let rc=phase6_ipc.dispatch_sync_ipc(mut sub_pm,ipc_pa,vblk_bar0,vblk_dma,vnet_bar0,wd_next)
+let rc=phase6_ipc.dispatch_sync_ipc(mut sub_pm,ipc_pa,vblk_bar0,vblk_dma,net_kind,net_handle,wd_next)
 x86.write_cr3(cur_cr3)
 gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~sync_bit)
 h.offset(1).write_volatile(rc)
@@ -2907,6 +2914,11 @@ let xhci_dma_low=match uefi.allocate_pages_below(0xFFFFFFFF,16,uefi.LOADER_DATA)
 ok(p)=>p
 err(_)=>0
 }
+// H3: Reserve 20 contiguous 4 KiB pages strictly below 4 GiB for Intel 82574L (e1000e) DMA rings/buffers/state + guard page.
+let e1000e_dma_low=match uefi.allocate_pages_below(0xFFFFFFFF,20,uefi.LOADER_DATA){
+ok(p)=>p
+err(_)=>0
+}
 // R35-a1: Preload `\SQDIR001\<name>.elf` from ESP before ExitBootServices (enables boot without virtio-blk!)
 let esp_tbl=preload_esp_elfs()
 let bi=match uefi.exit_with_boot_info(){
@@ -3357,17 +3369,23 @@ if rng_probe.warn_fallback{
 log_both(fb_state,"[WARN] entropy fallback: TSC+timer (no RDRAND/RDSEED)")
 }
 log_both(fb_state,"RNG_ENTROPY_OK")
-let vnet=net_live.discover_virtio_net()
-if vnet.1==0{
-log_both(fb_state,"[WARN] NET_NONE (no VirtIO-net found; continuing offline)")
+let nic_res=net_live.discover_and_init_nic(mut pm,acpi_sum,e1000e_dma_low)
+gs_block.offset(GS_E1000E_DMA_PA).write_volatile(e1000e_dma_low)
+log_both(fb_state,nic_res.msg)
+if nic_res.kind==net_live.NIC_KIND_NONE or nic_res.handle==0{
 if flag_strict{
 qemu_exit(EXIT_FAIL_NET)
 }
 }else{
-gs_block.offset(GS_VNET_BAR0).write_volatile(vnet.1)
-let nres=net_live.run_live_net_tests(mut pm,vnet.1)
+gs_block.offset(GS_NET_DRIVER_KIND).write_volatile(nic_res.kind)
+gs_block.offset(GS_NET_DRIVER_HANDLE).write_volatile(nic_res.handle)
+gs_block.offset(GS_NET_LINK_UP).write_volatile(if nic_res.link_up{1}else{0})
+if nic_res.kind==net_live.NIC_KIND_VIRTIO{
+gs_block.offset(GS_VNET_BAR0).write_volatile(nic_res.handle)
+}
+let nres=net_live.run_live_net_tests_nic(mut pm,nic_res.kind,nic_res.handle)
 if not(nres.0 and nres.1 and nres.2){
-log_both(fb_state,"[WARN] Live VirtIO-net test failed: arp={nres.0} icmp={nres.1} dhcp={nres.2}")
+log_both(fb_state,"[WARN] Live NIC test failed: kind={nic_res.kind} arp={nres.0} icmp={nres.1} dhcp={nres.2}")
 if flag_strict{
 qemu_exit(EXIT_FAIL_NET)
 }

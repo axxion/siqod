@@ -13,6 +13,16 @@ Phases 0–10 (kernel core, Ring 3 ELF64 userland, VFS/`cas_fs`, hardened networ
 - There is no preemptive kernel scheduler yet: `libs/sched` is the host-tested state machine (item 9.775) and `tools/phase17_host_model_test.sh` runs only that model plus a regression harness; the kernel stage is open (item 9.776).
 - Built-in local LLM runtime and AI-first intent shell remain deferred until the language and kernel core mature.
 
+## Network Driver Interface (`LiveNic`) and Adding Physical NICs
+Live networking (`ARP`, `ICMP`, `DHCP`, `DNS`, `TCP`, and Ring 3 doorbell ops `6..9` used by `ping`, `dns`, `tcp`) runs behind the unified `LiveNic` interface in `kernel/src/net_live.sq`, currently backed by:
+- **VirtIO-net** (`kernel/src/net_live.sq`, Legacy I/O + Modern 1.2 MMIO)
+- **Intel 82574L (`e1000e`)** (`kernel/src/e1000e_live.sq`, PCI `0x8086:0x10D3`, BAR0 MMIO, 16-entry RX/TX polling rings in `< 4 GiB` aligned DMA memory, verified by `tools/phase22_e1000e_test.sh`). Without an active IOMMU driver, `e1000e_live` applies the same VT-d DMAR safety gate as `xhci_live`: if ACPI `DMAR` is present and any DRHD has `TES == 1` or cannot be cleanly read, bus mastering is not enabled and the driver skips initialization safely.
+
+To add another physical NIC driver (for example, Realtek RTL8125 2.5 GbE, PCI `0x10EC:0x8125`):
+1. Add register constants, descriptor validation, and a pure host-testable ring model implementing `NetDev` in `libs/hw_model/src/`.
+2. Add a live Ring 0 driver module (e.g. `kernel/src/rtl8125_live.sq`) providing PCI discovery, DMAR gate + `< 4 GiB` DMA allocation, reset/MAC read, link status, and polling `tx`/`rx_poll`.
+3. Add a `NIC_KIND_RTL8125` constant and `LiveNic.Rtl8125(...)` variant in `kernel/src/net_live.sq`, wire its `nic_mac`/`nic_link_up`/`nic_tx`/`nic_rx_poll`/`nic_close`/`open_live_nic` match arms, and add its discovery fallback in `discover_and_init_nic`. No changes are needed to the TCP/IP stack, doorbell ops, CSpace policy, or Ring 3 `ping`/`dns`/`tcp` programs.
+
 ## Documentation
 - [docs/RESEARCH.md](docs/RESEARCH.md) — Literature synthesis and compiler audit
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System and security architecture

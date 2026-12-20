@@ -7,6 +7,8 @@ use mm.buddy
 use hw_model.virtqueue
 use hw_model.virtio_pci_cap
 use pkg.pci_live
+use pkg.acpi_live
+use pkg.e1000e_live
 use net_stack.eth_arp
 use net_stack.ipv4_icmp
 use net_stack.udp_dhcp
@@ -431,28 +433,129 @@ ring_notify(n,0)
 some(out.finish())
 }
 }
-/// Live QEMU `-netdev user` verification:
+/// Driver kind identifiers for the unified kernel NIC abstraction (`LiveNic`).
+/// Adding a new physical NIC (e.g. Realtek RTL8125 = 3) only requires adding a variant
+/// to `LiveNic`, a discovery branch in `discover_and_init_nic`, and its live driver module.
+pub const NIC_KIND_NONE:U64=0
+pub const NIC_KIND_VIRTIO:U64=1
+pub const NIC_KIND_E1000E:U64=2
+pub enum LiveNic{
+Virtio(LiveVirtioNet)
+E1000e(e1000e_live.LiveE1000e)
+}
+pub struct NetInitResult{
+pub kind:U64
+pub handle:U64
+pub link_up:Bool
+pub msg:Str
+}
+pub fn nic_mac(d:LiveNic)->eth_arp.MacAddr{
+match d{
+Virtio(v)=>v.mac
+E1000e(e)=>e.mac
+}
+}
+pub fn nic_link_up(d:LiveNic)->Res[Bool,Str]!unsafe{
+match d{
+Virtio(_)=>ok(true)
+E1000e(e)=>e1000e_live.e1000e_link_up(e)
+}
+}
+pub fn nic_tx(mut d:LiveNic,eth_frame:Bytes)->Res[(),Str]!ring0!unsafe{
+match d{
+Virtio(v)=>{
+var vv=v
+net_tx(mut vv,eth_frame)
+d=LiveNic.Virtio(vv)
+ok(())
+}
+E1000e(e)=>{
+var ee=e
+let r=e1000e_live.e1000e_tx(mut ee,eth_frame)
+d=LiveNic.E1000e(ee)
+r
+}
+}
+}
+pub fn nic_rx_poll(mut d:LiveNic,max_spins:Int)->Opt[Bytes]!ring0!unsafe{
+match d{
+Virtio(v)=>{
+var vv=v
+let r=net_rx_poll(mut vv,max_spins)
+d=LiveNic.Virtio(vv)
+r
+}
+E1000e(e)=>{
+var ee=e
+let r=e1000e_live.e1000e_rx_poll(mut ee,max_spins)
+d=LiveNic.E1000e(ee)
+r
+}
+}
+}
+pub fn nic_close(d:LiveNic)!unsafe{
+match d{
+Virtio(_)=>{}
+E1000e(e)=>e1000e_live.save_e1000e(e)
+}
+}
+pub fn open_live_nic(mut pm:buddy.BuddyPmm,kind:U64,handle:U64)->Res[LiveNic,Str]!ring0!unsafe{
+if kind==NIC_KIND_VIRTIO and handle!=0{
+return ok(LiveNic.Virtio(init_virtio_net(mut pm,handle)?))
+}
+if kind==NIC_KIND_E1000E and handle!=0{
+return ok(LiveNic.E1000e(e1000e_live.load_e1000e(handle)?))
+}
+err("no supported live NIC handle")
+}
+/// Discover and initialize the active NIC (VirtIO-net first, then Intel 82574L e1000e).
+pub fn discover_and_init_nic(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,e1000e_dma_low:U64)->NetInitResult!ring0!unsafe{
+let vnet=discover_virtio_net()
+if vnet.1!=0{
+return NetInitResult{kind:NIC_KIND_VIRTIO,handle:vnet.1,link_up:true,msg:"NIC_DRIVER_OK kind=virtio-net handle=0x{vnet.1.hex()}"}
+}
+match e1000e_live.discover_e1000e(){
+some(found)=>{
+match e1000e_live.init_e1000e(mut pm,found,acpi_sum,e1000e_dma_low){
+ok(res)=>{
+let lu=e1000e_live.e1000e_link_up(res.0).unwrap_or(false)
+return NetInitResult{kind:NIC_KIND_E1000E,handle:res.0.state_pa,link_up:lu,msg:res.1}
+}
+err(e)=>{
+return NetInitResult{kind:NIC_KIND_NONE,handle:0,link_up:false,msg:"[WARN] e1000e init skipped: {e}"}
+}
+}
+}
+none=>{}
+}
+NetInitResult{kind:NIC_KIND_NONE,handle:0,link_up:false,msg:"[WARN] NET_NONE (no VirtIO-net or e1000e found; continuing offline)"}
+}
+/// Live QEMU `-netdev user` verification over any `LiveNic` (VirtIO-net or e1000e):
 /// 1. ARP Request (10.0.2.15 -> 10.0.2.2) -> real SLIRP ARP Reply (`NET_ARP_OK`)
 /// 2. ICMP Echo Request (10.0.2.15 -> 10.0.2.2) -> real SLIRP ICMP Echo Reply (`NET_ICMP_PING_OK`)
 /// 3. DHCP Discover -> Offer -> Request -> Ack -> Bound `10.0.2.15` from `10.0.2.2` (`NET_DHCP_BOUND_OK`)
-pub fn run_live_net_tests(mut pm:buddy.BuddyPmm,bar0:U64)->(Bool,Bool,Bool)!ring0!unsafe{
-var vnet=match init_virtio_net(mut pm,bar0){
+pub fn run_live_net_tests_nic(mut pm:buddy.BuddyPmm,kind:U64,handle:U64)->(Bool,Bool,Bool)!ring0!unsafe{
+var nic=match open_live_nic(mut pm,kind,handle){
 ok(n)=>n
 err(_)=>return(false,false,false)
 }
+let my_mac=nic_mac(nic)
 let cli_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
 let gw_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
 let zero_ip=eth_arp.Ipv4Addr{a:0,b:0,c:0,d:0}
 let bcast_ip=eth_arp.Ipv4Addr{a:255,b:255,c:255,d:255}
 // 1. ARP Request -> Reply
-let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:vnet.mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
-let arp_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:vnet.mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap()
-net_tx(mut vnet,arp_eth)
+let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:my_mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
+let arp_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap()
+if nic_tx(mut nic,arp_eth).is_err(){
+nic_close(nic)
+return(false,false,false)
+}
 var arp_ok=false
 var gw_mac=eth_arp.mac_broadcast()
 var tries=0
 while not arp_ok and tries<8{
-match net_rx_poll(mut vnet,2000000){
+match nic_rx_poll(mut nic,2000000){
 some(raw)=>{
 match eth_arp.decode_eth(raw){
 ok(ef)=>{
@@ -480,11 +583,11 @@ var icmp_ok=false
 if arp_ok{
 let icmp_req=ipv4_icmp.encode_icmp_echo(ipv4_icmp.IcmpEcho{icmp_type:ipv4_icmp.ICMP_ECHO_REQUEST,code:0,id:0x510D,seq:1,data:"siqod".to_bytes()})
 let ip_pkt=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:1,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_ICMP,src:cli_ip,dst:gw_ip,payload:icmp_req}).unwrap()
-let eth_pkt=eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ip_pkt}).unwrap()
-net_tx(mut vnet,eth_pkt)
+let eth_pkt=eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ip_pkt}).unwrap()
+if nic_tx(mut nic,eth_pkt).is_ok(){
 tries=0
 while not icmp_ok and tries<8{
-match net_rx_poll(mut vnet,2000000){
+match nic_rx_poll(mut nic,2000000){
 some(raw)=>{
 match eth_arp.decode_eth(raw){
 ok(ef)=>{
@@ -514,19 +617,20 @@ none=>break
 tries+=1
 }
 }
+}
 // 3. DHCP 4-way Discover -> Offer -> Request -> Ack -> Bound 10.0.2.15 (N2 keyed DHCP XID)
 var dhcp_ok=false
 var r_net=init_net_rng()
 let dhcp_xid=rng.dhcp_xid(mut r_net)
-var dhcp_cli=udp_dhcp.new_dhcp_client(vnet.mac,dhcp_xid)
+var dhcp_cli=udp_dhcp.new_dhcp_client(my_mac,dhcp_xid)
 let disc=udp_dhcp.dhcp_start_discover(mut dhcp_cli)
 let disc_udp=udp_dhcp.encode_udp(zero_ip,bcast_ip,udp_dhcp.UdpPacket{src_port:udp_dhcp.DHCP_CLIENT_PORT,dst_port:udp_dhcp.DHCP_SERVER_PORT,payload:disc}).unwrap()
 let disc_ip=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:2,flags_frag:0,ttl:64,proto:ipv4_icmp.PROTO_UDP,src:zero_ip,dst:bcast_ip,payload:disc_udp}).unwrap()
-let disc_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:disc_ip}).unwrap()
-net_tx(mut vnet,disc_eth)
+let disc_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:disc_ip}).unwrap()
+if nic_tx(mut nic,disc_eth).is_ok(){
 tries=0
 while not dhcp_ok and tries<12{
-match net_rx_poll(mut vnet,2000000){
+match nic_rx_poll(mut nic,2000000){
 some(raw)=>{
 match eth_arp.decode_eth(raw){
 ok(ef)=>{
@@ -541,8 +645,8 @@ match udp_dhcp.dhcp_on_packet(mut dhcp_cli,up.payload){
 ok(some(req_bytes))=>{
 let req_udp=udp_dhcp.encode_udp(zero_ip,bcast_ip,udp_dhcp.UdpPacket{src_port:udp_dhcp.DHCP_CLIENT_PORT,dst_port:udp_dhcp.DHCP_SERVER_PORT,payload:req_bytes}).unwrap()
 let req_ip=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:3,flags_frag:0,ttl:64,proto:ipv4_icmp.PROTO_UDP,src:zero_ip,dst:bcast_ip,payload:req_udp}).unwrap()
-let req_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:req_ip}).unwrap()
-net_tx(mut vnet,req_eth)
+let req_eth=eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:req_ip}).unwrap()
+let _=nic_tx(mut nic,req_eth)
 }
 ok(none)=>{
 if dhcp_cli.state==udp_dhcp.DhcpState.Bound and dhcp_cli.assigned_ip==some(cli_ip){
@@ -568,31 +672,43 @@ none=>break
 }
 tries+=1
 }
+}
+nic_close(nic)
 (arp_ok,icmp_ok,dhcp_ok)
 }
-/// Send an ICMP Echo Request to `10.0.2.2` and verify Echo Reply over VirtIO-net.
-pub fn net_ping_gw(mut pm:buddy.BuddyPmm,bar0:U64)->Bool!ring0!unsafe{
-let r=run_live_net_tests(mut pm,bar0)
+pub fn run_live_net_tests(mut pm:buddy.BuddyPmm,bar0:U64)->(Bool,Bool,Bool)!ring0!unsafe{
+run_live_net_tests_nic(mut pm,NIC_KIND_VIRTIO,bar0)
+}
+/// Send an ICMP Echo Request to `10.0.2.2` and verify Echo Reply over the active NIC.
+pub fn net_ping_gw_nic(mut pm:buddy.BuddyPmm,kind:U64,handle:U64)->Bool!ring0!unsafe{
+let r=run_live_net_tests_nic(mut pm,kind,handle)
 r.0 and r.1
+}
+pub fn net_ping_gw(mut pm:buddy.BuddyPmm,bar0:U64)->Bool!ring0!unsafe{
+net_ping_gw_nic(mut pm,NIC_KIND_VIRTIO,bar0)
 }
 /// Resolve gateway MAC (`10.0.2.2`), send an RFC 1035 DNS A-record query to QEMU SLIRP DNS (`10.0.2.3:53`),
 /// and verify a valid DNS response (`QR=1`, matching TXID) arrives over UDP!
-pub fn net_dns_query_live(mut pm:buddy.BuddyPmm,bar0:U64)->Bool!ring0!unsafe{
-var vnet=match init_virtio_net(mut pm,bar0){
+pub fn net_dns_query_live_nic(mut pm:buddy.BuddyPmm,kind:U64,handle:U64)->Bool!ring0!unsafe{
+var nic=match open_live_nic(mut pm,kind,handle){
 ok(n)=>n
 err(_)=>return false
 }
+let my_mac=nic_mac(nic)
 let cli_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
 let gw_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
 let dns_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:3}
 // 1. Resolve gateway MAC via ARP
-let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:vnet.mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
-net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:vnet.mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap())
+let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:my_mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
+if nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap()).is_err(){
+nic_close(nic)
+return false
+}
 var gw_mac=eth_arp.mac_broadcast()
 var got_mac=false
 var t=0
 while not got_mac and t<8{
-match net_rx_poll(mut vnet,2000000){
+match nic_rx_poll(mut nic,2000000){
 some(raw)=>{
 match eth_arp.decode_eth(raw){
 ok(ef)=>{
@@ -616,6 +732,7 @@ none=>break
 t+=1
 }
 if not got_mac{
+nic_close(nic)
 return false
 }
 // 2. Send DNS A-record query with N2 keyed TXID + RFC 6056 ephemeral port to QEMU SLIRP DNS `10.0.2.3:53`
@@ -625,10 +742,13 @@ let dns_sport=rng.ephemeral_port(mut r_dns,cli_ip,dns_ip,dns.DNS_PORT)
 let q=dns.encode_dns_query(txid,"localhost").unwrap()
 let u=udp_dhcp.encode_udp(cli_ip,dns_ip,udp_dhcp.UdpPacket{src_port:dns_sport,dst_port:dns.DNS_PORT,payload:q}).unwrap()
 let ip_p=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:10,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_UDP,src:cli_ip,dst:dns_ip,payload:u}).unwrap()
-net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ip_p}).unwrap())
+if nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ip_p}).unwrap()).is_err(){
+nic_close(nic)
+return false
+}
 t=0
 while t<12{
-match net_rx_poll(mut vnet,3000000){
+match nic_rx_poll(mut nic,3000000){
 some(raw)=>{
 match eth_arp.decode_eth(raw){
 ok(ef)=>{
@@ -640,6 +760,7 @@ match udp_dhcp.decode_udp(ip.src,ip.dst,ip.payload){
 ok(up)=>{
 if up.dst_port==dns_sport{
 if dns.decode_dns_response(up.payload,txid).is_ok(){
+nic_close(nic)
 return true
 }
 }
@@ -659,22 +780,33 @@ none=>break
 }
 t+=1
 }
+nic_close(nic)
 false
 }
-/// Real TCP client over VirtIO-net + `net_stack.tcp`:
+pub fn net_dns_query_live(mut pm:buddy.BuddyPmm,bar0:U64)->Bool!ring0!unsafe{
+net_dns_query_live_nic(mut pm,NIC_KIND_VIRTIO,bar0)
+}
+/// Real TCP client over any `LiveNic` + `net_stack.tcp`:
 /// 3-way handshake -> send `payload` -> receive echoed bytes from `10.0.2.2:<port>` -> FIN close!
-pub fn net_tcp_echo_live(mut pm:buddy.BuddyPmm,bar0:U64,port:U16,payload:Bytes)->Res[Bytes,Str]!ring0!unsafe{
-var vnet=init_virtio_net(mut pm,bar0)?
+pub fn net_tcp_echo_live_nic(mut pm:buddy.BuddyPmm,kind:U64,handle:U64,port:U16,payload:Bytes)->Res[Bytes,Str]!ring0!unsafe{
+var nic=open_live_nic(mut pm,kind,handle)?
+let my_mac=nic_mac(nic)
 let cli_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:15}
 let gw_ip=eth_arp.Ipv4Addr{a:10,b:0,c:2,d:2}
 // 1. Resolve gateway MAC via ARP
-let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:vnet.mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
-net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:vnet.mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap())
+let arp_req=eth_arp.encode_arp(eth_arp.ArpPacket{oper:eth_arp.ARP_OP_REQUEST,sha:my_mac,spa:cli_ip,tha:eth_arp.mac_zero(),tpa:gw_ip}).unwrap()
+match nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:eth_arp.mac_broadcast(),src:my_mac,ethertype:eth_arp.ETH_TYPE_ARP,payload:arp_req}).unwrap()){
+ok(_)=>{}
+err(e)=>{
+nic_close(nic)
+return err(e)
+}
+}
 var gw_mac=eth_arp.mac_broadcast()
 var got_mac=false
 var t=0
 while not got_mac and t<8{
-match net_rx_poll(mut vnet,2000000){
+match nic_rx_poll(mut nic,2000000){
 some(raw)=>{
 match eth_arp.decode_eth(raw){
 ok(ef)=>{
@@ -698,6 +830,7 @@ none=>break
 t+=1
 }
 if not got_mac{
+nic_close(nic)
 return err("ARP resolution failed for TCP gateway")
 }
 // 2. TCP 3-way handshake with N2 RFC 6056 ephemeral port + RFC 6528 ISN + data send + echo receive + FIN
@@ -708,12 +841,18 @@ var conn=tcp.new_tcp_client_4tuple(cli_ip,local_port,gw_ip,port,isn)
 let syn=tcp.tcp_connect(mut conn,0)?
 let syn_t=tcp.encode_tcp(cli_ip,gw_ip,syn)?
 let syn_i=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:20,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_TCP,src:cli_ip,dst:gw_ip,payload:syn_t})?
-net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:syn_i})?)
+match nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:syn_i})?){
+ok(_)=>{}
+err(e)=>{
+nic_close(nic)
+return err(e)
+}
+}
 var data_sent=false
 var fin_sent=false
 var tick:U64=1
 while tick<30{
-match net_rx_poll(mut vnet,2000000){
+match nic_rx_poll(mut nic,2000000){
 some(raw)=>{
 match eth_arp.decode_eth(raw){
 ok(ef)=>{
@@ -727,7 +866,7 @@ match tcp.tcp_on_segment_4tuple(mut conn,ip.src,ip.dst,seg,tick){
 some(rep)=>{
 let rt=tcp.encode_tcp(cli_ip,gw_ip,rep).unwrap()
 let ri=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:21,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_TCP,src:cli_ip,dst:gw_ip,payload:rt}).unwrap()
-net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ri}).unwrap())
+let _=nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:ri}).unwrap())
 }
 none=>{}
 }
@@ -749,7 +888,7 @@ if conn.state==tcp.TcpState.Established and not data_sent{
 let ds=tcp.tcp_send_data(mut conn,payload,tick)?
 let dt=tcp.encode_tcp(cli_ip,gw_ip,ds)?
 let di=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:22,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_TCP,src:cli_ip,dst:gw_ip,payload:dt})?
-net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:di})?)
+let _=nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:di})?)
 data_sent=true
 }
 if conn.recv_buf.len()>=payload.len(){
@@ -758,15 +897,20 @@ match tcp.tcp_close(mut conn,tick){
 ok(fn_seg)=>{
 let ft=tcp.encode_tcp(cli_ip,gw_ip,fn_seg).unwrap()
 let fi=ipv4_icmp.encode_ipv4(ipv4_icmp.Ipv4Packet{id:23,flags_frag:ipv4_icmp.FLAG_DF,ttl:64,proto:ipv4_icmp.PROTO_TCP,src:cli_ip,dst:gw_ip,payload:ft}).unwrap()
-net_tx(mut vnet,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:vnet.mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:fi}).unwrap())
+let _=nic_tx(mut nic,eth_arp.encode_eth(eth_arp.EthFrame{dst:gw_mac,src:my_mac,ethertype:eth_arp.ETH_TYPE_IPV4,payload:fi}).unwrap())
 fin_sent=true
 }
 err(_)=>{}
 }
 }
+nic_close(nic)
 return ok(conn.recv_buf)
 }
 tick+=1
 }
+nic_close(nic)
 err("TCP echo timed out")
+}
+pub fn net_tcp_echo_live(mut pm:buddy.BuddyPmm,bar0:U64,port:U16,payload:Bytes)->Res[Bytes,Str]!ring0!unsafe{
+net_tcp_echo_live_nic(mut pm,NIC_KIND_VIRTIO,bar0,port,payload)
 }

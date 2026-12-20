@@ -1,0 +1,543 @@
+// Live Ring 0 Intel 82574L (`e1000e`) polling network driver (H3).
+// Spec basis: Intel 82574 GbE Controller Family Datasheet rev 2.5
+// (PCI 0x8086:0x10D3, BAR0 MMIO, CTRL/STATUS/EERD/IMC/RCTL/TCTL/TIPG/RDBAL..RDT/TDBAL..TDT/RAL0/RAH0).
+//
+// DMA & IOMMU policy (matches xhci_live.sq):
+// - No IOMMU driver is active in the kernel; all RX/TX descriptor rings and packet buffers are
+//   allocated strictly below 4 GiB (20 contiguous 4 KiB pages = 80 KiB, 4 KiB aligned).
+// - When ACPI DMAR is present, every DRHD unit's VER_REG and GSTS_REG (TES bit 31) is evaluated
+//   via `hw_model.xhci.evaluate_vtd_dmar`. If translation is active (TES == 1) or uncertain, the
+//   driver refuses to enable bus mastering and leaves the PCI command register restored.
+use std.bytebuf
+use std.x86
+use mm.buddy
+use hw_model.e1000e
+use hw_model.xhci
+use net_stack.eth_arp
+use pkg.pci_live
+use pkg.acpi_live
+
+pub const E1000E_RING_DESCS:Int=16
+pub const E1000E_DMA_PAGES:Int=20
+const E1000E_RX_RING_OFF:U64=0x0000
+const E1000E_TX_RING_OFF:U64=0x1000
+const E1000E_RX_BUFS_OFF:U64=0x2000
+const E1000E_TX_BUFS_OFF:U64=0xA000
+const E1000E_STATE_OFF:U64=0x12000
+const E1000E_STATE_MAGIC:U64=0x4531303030454C31
+const ST_MAGIC:Int=0
+const ST_BAR0:Int=1
+const ST_DMA_BASE:Int=2
+const ST_MAC_LO:Int=3
+const ST_MAC_HI:Int=4
+const ST_RX_CUR:Int=5
+const ST_TX_TAIL:Int=6
+const ST_RX_ERRS:Int=7
+const ST_TX_ERRS:Int=8
+const ST_VID_DID:Int=9
+
+fn r32(addr:U64)->U32!unsafe{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(addr)
+p.read_volatile()
+}
+}
+fn w32(addr:U64,val:U32)!unsafe{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(addr)
+p.write_volatile(val)
+}
+}
+fn zero_pages(phys:U64,count:Int)!unsafe{
+unsafe{
+let words=count*512
+let p:Ptr[U64]=Ptr.from_addr(phys)
+var i=0
+while i<words{
+p.offset(i).write_volatile(0)
+i+=1
+}
+}
+}
+pub struct E1000ePciFound{
+pub bus:U8
+pub dev:U8
+pub func:U8
+pub vid:U16
+pub did:U16
+pub bar0:U64
+}
+/// Scan PCI buses 0..255 for an Intel 82574L (`e1000e`, 0x8086:0x10D3) with a valid MMIO BAR0.
+pub fn discover_e1000e()->Opt[E1000ePciFound]!ring0!unsafe{
+var b=0
+while b<256{
+let bu=b.to[U8]()
+var d=0
+while d<32{
+let du=d.to[U8]()
+let id0=pci_live.pci_read32(bu,du,0,0x00)
+if(id0&0xFFFF)!=0xFFFF{
+let hdr0=((pci_live.pci_read32(bu,du,0,0x0C)>>16)&0xFF).to[U8]()
+let max_f=if(hdr0&0x80)!=0{8}else{1}
+var f=0
+while f<max_f{
+let fu=f.to[U8]()
+let idf=if f==0{id0}else{pci_live.pci_read32(bu,du,fu,0x00)}
+if(idf&0xFFFF)!=0xFFFF{
+let vid=(idf&0xFFFF).to[U16]()
+let did=((idf>>16)&0xFFFF).to[U16]()
+if e1000e.is_e1000e_live_pci_id(vid,did){
+let bar0_raw=pci_live.pci_read32(bu,du,fu,0x10)
+if(bar0_raw&1)==0{
+let bar0=pci_live.pci_read_bar(bu,du,fu,0)
+if bar0!=0 and(bar0&0xFFF)==0 and bar0<0x100000000{
+return some(E1000ePciFound{bus:bu,dev:du,func:fu,vid:vid,did:did,bar0:bar0})
+}
+}
+}
+}
+f+=1
+}
+}
+d+=1
+}
+b+=1
+}
+none
+}
+pub struct LiveE1000e{
+pub state_pa:U64
+pub bar0:U64
+pub dma_base:U64
+pub rx_ring:U64
+pub tx_ring:U64
+pub rx_bufs:U64
+pub tx_bufs:U64
+pub mac:eth_arp.MacAddr
+pub rx_cur:Int
+pub tx_tail:Int
+pub rx_errs:U64
+pub tx_errs:U64
+}
+fn write_rx_desc(ring_pa:U64,idx:Int,buf_pa:U64)!unsafe{
+unsafe{
+let base=ring_pa+(idx.to[U64]()*16)
+let p_addr:Ptr[U64]=Ptr.from_addr(base)
+let p_len:Ptr[U16]=Ptr.from_addr(base+8)
+let p_csum:Ptr[U16]=Ptr.from_addr(base+10)
+let p_st:Ptr[U8]=Ptr.from_addr(base+12)
+let p_err:Ptr[U8]=Ptr.from_addr(base+13)
+let p_spec:Ptr[U16]=Ptr.from_addr(base+14)
+p_addr.write_volatile(buf_pa)
+p_len.write_volatile(0)
+p_csum.write_volatile(0)
+p_st.write_volatile(0)
+p_err.write_volatile(0)
+p_spec.write_volatile(0)
+}
+}
+fn write_tx_desc(ring_pa:U64,idx:Int,buf_pa:U64,len:U16,cmd:U8,status:U8)!unsafe{
+unsafe{
+let base=ring_pa+(idx.to[U64]()*16)
+let p_addr:Ptr[U64]=Ptr.from_addr(base)
+let p_len:Ptr[U16]=Ptr.from_addr(base+8)
+let p_cso:Ptr[U8]=Ptr.from_addr(base+10)
+let p_cmd:Ptr[U8]=Ptr.from_addr(base+11)
+let p_st:Ptr[U8]=Ptr.from_addr(base+12)
+let p_css:Ptr[U8]=Ptr.from_addr(base+13)
+let p_spec:Ptr[U16]=Ptr.from_addr(base+14)
+p_addr.write_volatile(buf_pa)
+p_len.write_volatile(len)
+p_cso.write_volatile(0)
+p_cmd.write_volatile(cmd)
+p_st.write_volatile(status)
+p_css.write_volatile(0)
+p_spec.write_volatile(0)
+}
+}
+fn read_eeprom_word(bar0:U64,word_addr:U16)->Res[U16,Str]!ring0!unsafe{
+w32(bar0+e1000e.E1000E_REG_EERD,e1000e.eerd_cmd(word_addr))
+var spins=0
+while spins<500000{
+let v=r32(bar0+e1000e.E1000E_REG_EERD)
+if v==e1000e.NIC_MMIO_GONE{
+return err("e1000e MMIO gone during EERD")
+}
+if e1000e.eerd_is_done(v){
+return ok(e1000e.eerd_data(v))
+}
+unsafe{x86.pause()}
+spins+=1
+}
+err("e1000e EERD poll timeout")
+}
+fn read_mac_address(bar0:U64)->Res[List[U8],Str]!ring0!unsafe{
+// Prefer EEPROM/NVM words 0..2; fall back to hardware-loaded RAL0/RAH0.
+match read_eeprom_word(bar0,0){
+ok(w0)=>{
+match read_eeprom_word(bar0,1){
+ok(w1)=>{
+match read_eeprom_word(bar0,2){
+ok(w2)=>{
+match e1000e.mac_from_eeprom_words(w0,w1,w2){
+ok(m)=>return ok(m)
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+let ral=r32(bar0+e1000e.E1000E_REG_RAL0)
+let rah=r32(bar0+e1000e.E1000E_REG_RAH0)
+e1000e.mac_from_ral_rah(ral,rah)
+}
+pub fn save_e1000e(n:LiveE1000e)!unsafe{
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(n.state_pa)
+let mac_lo=n.mac.b0.to[U64]()|(n.mac.b1.to[U64]()<<8)|(n.mac.b2.to[U64]()<<16)|(n.mac.b3.to[U64]()<<24)
+let mac_hi=n.mac.b4.to[U64]()|(n.mac.b5.to[U64]()<<8)
+st.offset(ST_MAGIC).write_volatile(E1000E_STATE_MAGIC)
+st.offset(ST_BAR0).write_volatile(n.bar0)
+st.offset(ST_DMA_BASE).write_volatile(n.dma_base)
+st.offset(ST_MAC_LO).write_volatile(mac_lo)
+st.offset(ST_MAC_HI).write_volatile(mac_hi)
+st.offset(ST_RX_CUR).write_volatile(n.rx_cur.to[U64]())
+st.offset(ST_TX_TAIL).write_volatile(n.tx_tail.to[U64]())
+st.offset(ST_RX_ERRS).write_volatile(n.rx_errs)
+st.offset(ST_TX_ERRS).write_volatile(n.tx_errs)
+}
+}
+pub fn load_e1000e(state_pa:U64)->Res[LiveE1000e,Str]!unsafe{
+if state_pa==0{
+return err("e1000e state_pa is zero")
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+if st.offset(ST_MAGIC).read_volatile()!=E1000E_STATE_MAGIC{
+return err("e1000e state magic mismatch")
+}
+let bar0=st.offset(ST_BAR0).read_volatile()
+let dma_base=st.offset(ST_DMA_BASE).read_volatile()
+let mac_lo=st.offset(ST_MAC_LO).read_volatile()
+let mac_hi=st.offset(ST_MAC_HI).read_volatile()
+let rx_cur=(st.offset(ST_RX_CUR).read_volatile()&15).to[Int]()
+let tx_tail=(st.offset(ST_TX_TAIL).read_volatile()&15).to[Int]()
+let rx_errs=st.offset(ST_RX_ERRS).read_volatile()
+let tx_errs=st.offset(ST_TX_ERRS).read_volatile()
+let mac=eth_arp.MacAddr{
+b0:(mac_lo&0xFF).to[U8](),
+b1:((mac_lo>>8)&0xFF).to[U8](),
+b2:((mac_lo>>16)&0xFF).to[U8](),
+b3:((mac_lo>>24)&0xFF).to[U8](),
+b4:(mac_hi&0xFF).to[U8](),
+b5:((mac_hi>>8)&0xFF).to[U8](),
+}
+ok(LiveE1000e{
+state_pa:state_pa,
+bar0:bar0,
+dma_base:dma_base,
+rx_ring:dma_base+E1000E_RX_RING_OFF,
+tx_ring:dma_base+E1000E_TX_RING_OFF,
+rx_bufs:dma_base+E1000E_RX_BUFS_OFF,
+tx_bufs:dma_base+E1000E_TX_BUFS_OFF,
+mac:mac,
+rx_cur:rx_cur,
+tx_tail:tx_tail,
+rx_errs:rx_errs,
+tx_errs:tx_errs,
+})
+}
+}
+/// Check VT-d DMAR safety gate using the exact same policy as `xhci_live.sq`.
+fn check_dmar_gate(acpi_sum:acpi_live.AcpiSummary)->Res[Str,Str]!unsafe{
+if not acpi_sum.dmar_present{
+return ok("no_dmar")
+}
+var ver_regs:List[U32]=[]
+var gsts_regs:List[U32]=[]
+for base in acpi_sum.dmar_drhd_bases{
+if base!=0 and(base&0xFFF)==0 and base<0x100000000{
+ver_regs.push(r32(base+xhci.VTD_REG_VER))
+gsts_regs.push(r32(base+xhci.VTD_REG_GSTS))
+}else{
+ver_regs.push(0xFFFFFFFF)
+gsts_regs.push(0xFFFFFFFF)
+}
+}
+xhci.evaluate_vtd_dmar(acpi_sum.dmar_present,acpi_sum.dmar_parse_ok,acpi_sum.dmar_drhd_bases,ver_regs,gsts_regs)
+}
+/// Probe, validate DMAR + <4 GiB DMA, reset, and initialize an Intel 82574L (`e1000e`) controller.
+/// Returns `(LiveE1000e, summary_line)` on success.
+pub fn init_e1000e(mut pm:buddy.BuddyPmm,found:E1000ePciFound,acpi_sum:acpi_live.AcpiSummary,dma_low:U64)->Res[(LiveE1000e,Str),Str]!ring0!unsafe{
+let saved_cmd=pci_live.pci_cmd_save(found.bus,found.dev,found.func)
+// 1. VT-d DMAR safety gate BEFORE enabling bus mastering
+let vtd_status=match check_dmar_gate(acpi_sum){
+ok(s)=>s
+err(reason)=>{
+let _=pci_live.pci_cmd_restore(found.bus,found.dev,found.func,saved_cmd)
+return err("DMAR_BLOCKED: {reason}")
+}
+}
+// 2. Allocate and validate <4 GiB aligned DMA block (20 pages = 80 KiB)
+let dma_base=if dma_low!=0{
+dma_low
+}else{
+match buddy.alloc(mut pm,5){
+ok(p)=>p
+err(e)=>{
+let _=pci_live.pci_cmd_restore(found.bus,found.dev,found.func,saved_cmd)
+return err("e1000e DMA alloc failed: {e}")
+}
+}
+}
+match e1000e.validate_e1000e_dma_layout(dma_base,E1000E_DMA_PAGES,E1000E_RING_DESCS){
+ok(_)=>{}
+err(e)=>{
+let _=pci_live.pci_cmd_restore(found.bus,found.dev,found.func,saved_cmd)
+return err(e)
+}
+}
+zero_pages(dma_base,E1000E_DMA_PAGES)
+// 3. Enable MMIO + Bus Mastering
+pci_live.pci_enable_mmio_bm(found.bus,found.dev,found.func)
+let bar0=found.bar0
+let ctrl0=r32(bar0+e1000e.E1000E_REG_CTRL)
+if ctrl0==e1000e.NIC_MMIO_GONE{
+let _=pci_live.pci_cmd_restore(found.bus,found.dev,found.func,saved_cmd)
+return err("e1000e MMIO all-ones on CTRL read")
+}
+// 4. Mask all interrupts (polling-only driver) and reset device
+w32(bar0+e1000e.E1000E_REG_IMC,0xFFFFFFFF)
+let _icr0=r32(bar0+e1000e.E1000E_REG_ICR)
+w32(bar0+e1000e.E1000E_REG_CTRL,ctrl0|e1000e.E1000E_CTRL_RST)
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+var rst_ok=false
+var rtry=0
+while rtry<50{
+let cv=r32(bar0+e1000e.E1000E_REG_CTRL)
+if cv==e1000e.NIC_MMIO_GONE{
+let _=pci_live.pci_cmd_restore(found.bus,found.dev,found.func,saved_cmd)
+return err("e1000e MMIO gone during reset")
+}
+if(cv&e1000e.E1000E_CTRL_RST)==0{
+rst_ok=true
+break
+}
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+rtry+=1
+}
+if not rst_ok{
+let _=pci_live.pci_cmd_restore(found.bus,found.dev,found.func,saved_cmd)
+return err("e1000e device reset timeout")
+}
+w32(bar0+e1000e.E1000E_REG_IMC,0xFFFFFFFF)
+let _icr1=r32(bar0+e1000e.E1000E_REG_ICR)
+// Set Link Up (SLU), clear PHY_RST
+let ctrl_after=r32(bar0+e1000e.E1000E_REG_CTRL)
+w32(bar0+e1000e.E1000E_REG_CTRL,(ctrl_after|e1000e.E1000E_CTRL_SLU)&~e1000e.E1000E_CTRL_PHY_RST)
+// 5. Read MAC from EEPROM/NVM or RAL0/RAH0 and program RAL0/RAH0
+let mac_bytes=match read_mac_address(bar0){
+ok(m)=>m
+err(e)=>{
+let _=pci_live.pci_cmd_restore(found.bus,found.dev,found.func,saved_cmd)
+return err("e1000e MAC read failed: {e}")
+}
+}
+let rr=match e1000e.mac_to_ral_rah(mac_bytes){
+ok(p)=>p
+err(e)=>{
+let _=pci_live.pci_cmd_restore(found.bus,found.dev,found.func,saved_cmd)
+return err(e)
+}
+}
+w32(bar0+e1000e.E1000E_REG_RAL0,rr.0)
+w32(bar0+e1000e.E1000E_REG_RAH0,rr.1)
+// 6. Zero Multicast Table Array (128 dwords at 0x5200..0x53FC)
+var mi:U64=0
+while mi<128{
+w32(bar0+e1000e.E1000E_REG_MTA+mi*4,0)
+mi+=1
+}
+// 7. Program 16-entry RX descriptor ring
+let rx_ring=dma_base+E1000E_RX_RING_OFF
+let rx_bufs=dma_base+E1000E_RX_BUFS_OFF
+var i=0
+while i<E1000E_RING_DESCS{
+write_rx_desc(rx_ring,i,rx_bufs+(i.to[U64]()*2048))
+i+=1
+}
+w32(bar0+e1000e.E1000E_REG_RDBAL,(rx_ring&0xFFFFFFFF).to[U32]())
+w32(bar0+e1000e.E1000E_REG_RDBAH,0)
+w32(bar0+e1000e.E1000E_REG_RDLEN,(E1000E_RING_DESCS*16).to[U32]())
+w32(bar0+e1000e.E1000E_REG_RDH,0)
+w32(bar0+e1000e.E1000E_REG_RDT,(E1000E_RING_DESCS-1).to[U32]())
+let rctl=e1000e.E1000E_RCTL_EN|e1000e.E1000E_RCTL_BAM|e1000e.E1000E_RCTL_BSIZE_2048|e1000e.E1000E_RCTL_SECRC
+w32(bar0+e1000e.E1000E_REG_RCTL,rctl)
+// 8. Program 16-entry TX descriptor ring (all descriptors initially DD=1 / free)
+let tx_ring=dma_base+E1000E_TX_RING_OFF
+let tx_bufs=dma_base+E1000E_TX_BUFS_OFF
+i=0
+while i<E1000E_RING_DESCS{
+write_tx_desc(tx_ring,i,tx_bufs+(i.to[U64]()*2048),0,0,e1000e.E1000E_DESC_STATUS_DD)
+i+=1
+}
+w32(bar0+e1000e.E1000E_REG_TDBAL,(tx_ring&0xFFFFFFFF).to[U32]())
+w32(bar0+e1000e.E1000E_REG_TDBAH,0)
+w32(bar0+e1000e.E1000E_REG_TDLEN,(E1000E_RING_DESCS*16).to[U32]())
+w32(bar0+e1000e.E1000E_REG_TDH,0)
+w32(bar0+e1000e.E1000E_REG_TDT,0)
+w32(bar0+e1000e.E1000E_REG_TIPG,e1000e.E1000E_TIPG_DEFAULT)
+let tctl=e1000e.E1000E_TCTL_EN|e1000e.E1000E_TCTL_PSP|e1000e.E1000E_TCTL_CT_VAL|e1000e.E1000E_TCTL_COLD_FD
+w32(bar0+e1000e.E1000E_REG_TCTL,tctl)
+// 9. Wait briefly for Link Up (STATUS.LU)
+var link_up=false
+var ltry=0
+while ltry<50{
+let st=r32(bar0+e1000e.E1000E_REG_STATUS)
+if st!=e1000e.NIC_MMIO_GONE and(st&e1000e.E1000E_STATUS_LU)!=0{
+link_up=true
+break
+}
+acpi_live.delay_us(acpi_sum.hpet_base,acpi_sum.pm_tmr_port,acpi_sum.pm_tmr_32bit,1000)
+ltry+=1
+}
+let mac=eth_arp.MacAddr{
+b0:mac_bytes[0],
+b1:mac_bytes[1],
+b2:mac_bytes[2],
+b3:mac_bytes[3],
+b4:mac_bytes[4],
+b5:mac_bytes[5],
+}
+let state_pa=dma_base+E1000E_STATE_OFF
+let dev=LiveE1000e{
+state_pa:state_pa,
+bar0:bar0,
+dma_base:dma_base,
+rx_ring:rx_ring,
+tx_ring:tx_ring,
+rx_bufs:rx_bufs,
+tx_bufs:tx_bufs,
+mac:mac,
+rx_cur:0,
+tx_tail:0,
+rx_errs:0,
+tx_errs:0,
+}
+save_e1000e(dev)
+unsafe{
+let stp:Ptr[U64]=Ptr.from_addr(state_pa)
+stp.offset(ST_VID_DID).write_volatile((found.vid.to[U64]()<<16)|found.did.to[U64]())
+}
+let msg="E1000E_INIT_OK pci={found.vid.hex()}:{found.did.hex()} bar0=0x{bar0.hex()} dma=0x{dma_base.hex()} mac={mac.b0.hex()}:{mac.b1.hex()}:{mac.b2.hex()}:{mac.b3.hex()}:{mac.b4.hex()}:{mac.b5.hex()} link={link_up} vtd={vtd_status}"
+ok((dev,msg))
+}
+pub fn e1000e_link_up(n:LiveE1000e)->Res[Bool,Str]!unsafe{
+let st=r32(n.bar0+e1000e.E1000E_REG_STATUS)
+if st==e1000e.NIC_MMIO_GONE{
+return err("e1000e MMIO gone on STATUS read")
+}
+ok((st&e1000e.E1000E_STATUS_LU)!=0)
+}
+/// Transmit an Ethernet frame over Intel 82574L using polling (checks link, length, ring full, and DD timeout).
+pub fn e1000e_tx(mut n:LiveE1000e,eth_frame:Bytes)->Res[(),Str]!ring0!unsafe{
+let lu=e1000e_link_up(n)?
+if not lu{
+n.tx_errs=n.tx_errs.wrap_add(1)
+return err("e1000e link down")
+}
+let flen=e1000e.validate_tx_frame_len(eth_frame.len())?
+unsafe{
+let slot=n.tx_tail
+let desc_base=n.tx_ring+(slot.to[U64]()*16)
+let p_st:Ptr[U8]=Ptr.from_addr(desc_base+12)
+let cur_st=p_st.read_volatile()
+if cur_st==0xFF{
+n.tx_errs=n.tx_errs.wrap_add(1)
+return err("e1000e TX descriptor all-FF")
+}
+if(cur_st&e1000e.E1000E_DESC_STATUS_DD)==0{
+n.tx_errs=n.tx_errs.wrap_add(1)
+return err("e1000e TX ring full")
+}
+let buf_pa=n.tx_bufs+(slot.to[U64]()*2048)
+let dst:Ptr[U8]=Ptr.from_addr(buf_pa)
+var i=0
+while i<flen{
+dst.offset(i).write_volatile(eth_frame.byte_at(i).to[U8]())
+i+=1
+}
+let cmd=e1000e.E1000E_TX_CMD_EOP|e1000e.E1000E_TX_CMD_IFCS|e1000e.E1000E_TX_CMD_RS
+write_tx_desc(n.tx_ring,slot,buf_pa,flen.to[U16](),cmd,0)
+n.tx_tail=(slot+1)&(E1000E_RING_DESCS-1)
+w32(n.bar0+e1000e.E1000E_REG_TDT,n.tx_tail.to[U32]())
+var spins=0
+var st_now=p_st.read_volatile()
+while(st_now&e1000e.E1000E_DESC_STATUS_DD)==0 and spins<5000000{
+x86.pause()
+st_now=p_st.read_volatile()
+spins+=1
+}
+if st_now==0xFF or(st_now&e1000e.E1000E_DESC_STATUS_DD)==0{
+n.tx_errs=n.tx_errs.wrap_add(1)
+return err("e1000e TX DD timeout")
+}
+ok(())
+}
+}
+/// Poll Intel 82574L RX ring with bounded spin and bounded copy; corrupt descriptors are dropped and recycled.
+pub fn e1000e_rx_poll(mut n:LiveE1000e,max_spins:Int)->Opt[Bytes]!ring0!unsafe{
+unsafe{
+var spins=0
+while spins<max_spins{
+let slot=n.rx_cur
+let desc_base=n.rx_ring+(slot.to[U64]()*16)
+let p_st:Ptr[U8]=Ptr.from_addr(desc_base+12)
+let st=p_st.read_volatile()
+if st==0xFF{
+n.rx_errs=n.rx_errs.wrap_add(1)
+return none
+}
+if(st&e1000e.E1000E_DESC_STATUS_DD)!=0{
+let p_err:Ptr[U8]=Ptr.from_addr(desc_base+13)
+let p_len:Ptr[U16]=Ptr.from_addr(desc_base+8)
+let err_bits=p_err.read_volatile()
+let raw_len=p_len.read_volatile()
+let vres=e1000e.validate_rx_desc(st,err_bits,raw_len,e1000e.E1000E_RX_BUF_SIZE)
+var out_opt:Opt[Bytes]=none
+match vres{
+ok(copy_len)=>{
+var b=bytebuf.new()
+let src:Ptr[U8]=Ptr.from_addr(n.rx_bufs+(slot.to[U64]()*2048))
+var k=0
+while k<copy_len{
+b.push(src.offset(k).read_volatile().to[Int]())
+k+=1
+}
+out_opt=some(b.finish())
+}
+err(_)=>{
+n.rx_errs=n.rx_errs.wrap_add(1)
+}
+}
+// Recycle descriptor and advance RDT so hardware can reuse this slot
+write_rx_desc(n.rx_ring,slot,n.rx_bufs+(slot.to[U64]()*2048))
+w32(n.bar0+e1000e.E1000E_REG_RDT,slot.to[U32]())
+n.rx_cur=(slot+1)&(E1000E_RING_DESCS-1)
+if out_opt.is_some(){
+return out_opt
+}
+}else{
+x86.pause()
+}
+spins+=1
+}
+none
+}
+}
+

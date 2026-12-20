@@ -1,28 +1,60 @@
-// P7: Physical NIC abstraction (`NetDev` trait) + Intel 82574L (`e1000e`) ring/register model
-// + host mocks for physical NICs QEMU cannot emulate (Intel I219, I225, Realtek RTL8168).
+// P7 & H3: Physical NIC abstraction (`NetDev` trait) + Intel 82574L (`e1000e`) ring/register model
+// + host mocks for physical NICs QEMU cannot emulate (Intel I219, I225, Realtek RTL8168/8125).
+pub const E1000E_PCI_VENDOR_INTEL:U16=0x8086
+pub const E1000E_PCI_DEV_82574L:U16=0x10D3
 pub const E1000E_REG_CTRL:U64=0x0000
 pub const E1000E_REG_STATUS:U64=0x0008
+pub const E1000E_REG_EERD:U64=0x0014
+pub const E1000E_REG_ICR:U64=0x00C0
 pub const E1000E_REG_IMS:U64=0x00D0
 pub const E1000E_REG_IMC:U64=0x00D8
 pub const E1000E_REG_RCTL:U64=0x0100
 pub const E1000E_REG_TCTL:U64=0x0400
+pub const E1000E_REG_TIPG:U64=0x0410
 pub const E1000E_REG_RDBAL:U64=0x2800
 pub const E1000E_REG_RDBAH:U64=0x2804
 pub const E1000E_REG_RDLEN:U64=0x2808
 pub const E1000E_REG_RDH:U64=0x2810
 pub const E1000E_REG_RDT:U64=0x2818
+pub const E1000E_REG_RXDCTL:U64=0x2828
 pub const E1000E_REG_TDBAL:U64=0x3800
 pub const E1000E_REG_TDBAH:U64=0x3804
 pub const E1000E_REG_TDLEN:U64=0x3808
 pub const E1000E_REG_TDH:U64=0x3810
 pub const E1000E_REG_TDT:U64=0x3818
+pub const E1000E_REG_TXDCTL:U64=0x3828
+pub const E1000E_REG_MTA:U64=0x5200
 pub const E1000E_REG_RAL0:U64=0x5400
 pub const E1000E_REG_RAH0:U64=0x5404
+pub const E1000E_CTRL_SLU:U32=1<<6
+pub const E1000E_CTRL_RST:U32=1<<26
+pub const E1000E_CTRL_PHY_RST:U32=1<<31
 pub const E1000E_STATUS_LU:U32=1<<1
+pub const E1000E_EERD_START:U32=1<<0
+pub const E1000E_EERD_DONE:U32=1<<1
+pub const E1000E_RCTL_EN:U32=1<<1
+pub const E1000E_RCTL_SBP:U32=1<<2
+pub const E1000E_RCTL_UPE:U32=1<<3
+pub const E1000E_RCTL_MPE:U32=1<<4
+pub const E1000E_RCTL_BAM:U32=1<<15
+pub const E1000E_RCTL_BSIZE_2048:U32=0
+pub const E1000E_RCTL_SECRC:U32=1<<26
+pub const E1000E_TCTL_EN:U32=1<<1
+pub const E1000E_TCTL_PSP:U32=1<<3
+pub const E1000E_TCTL_CT_VAL:U32=0x10<<4
+pub const E1000E_TCTL_COLD_FD:U32=0x40<<12
+pub const E1000E_TIPG_DEFAULT:U32=10|(8<<10)|(6<<20)
+pub const E1000E_RAH_AV:U32=1<<31
 pub const E1000E_TX_CMD_EOP:U8=1<<0
 pub const E1000E_TX_CMD_IFCS:U8=1<<1
 pub const E1000E_TX_CMD_RS:U8=1<<3
 pub const E1000E_DESC_STATUS_DD:U8=1<<0
+pub const E1000E_RX_STATUS_EOP:U8=1<<1
+pub const E1000E_MIN_ETH_LEN:Int=14
+pub const E1000E_MAX_ETH_LEN:Int=1514
+pub const E1000E_MAX_ETH_WITH_FCS:Int=1518
+pub const E1000E_RX_BUF_SIZE:Int=2048
+pub const E1000E_MIN_RING_DESCS:Int=8
 pub const NIC_MMIO_GONE:U32=0xFFFFFFFF
 /// Unified physical/virtual NIC trait (P7) so the network stack does not hardcode VirtIO.
 pub trait NetDev{
@@ -33,7 +65,7 @@ fn rx_poll(mut self)->Res[Opt[List[U8]],Str]
 }
 /// Classify known physical PCI NIC vendor:device IDs for hardware inventory & driver selection.
 pub fn classify_physical_nic(vid:U16,did:U16)->Str{
-if vid==0x8086 and did==0x10D3{
+if vid==E1000E_PCI_VENDOR_INTEL and did==E1000E_PCI_DEV_82574L{
 return"intel-82574L-e1000e"
 }
 if vid==0x8086 and(did==0x15B7 or did==0x15B8 or did==0x15BC or did==0x15BE or did==0x0D4E){
@@ -49,6 +81,288 @@ if vid==0x1AF4 and(did==0x1000 or did==0x1041){
 return"virtio-net"
 }
 "unknown-nic"
+}
+/// True when `(vid, did)` is supported by the live Intel 82574L (`e1000e`) driver.
+pub fn is_e1000e_live_pci_id(vid:U16,did:U16)->Bool{
+vid==E1000E_PCI_VENDOR_INTEL and did==E1000E_PCI_DEV_82574L
+}
+/// Encode an Intel 82574L EERD command word (`START` = bit 0, `ADDR` = bits 15:2).
+pub fn eerd_cmd(word_addr:U16)->U32{
+((word_addr.to[U32]()&0x3FFF)<<2)|E1000E_EERD_START
+}
+/// True when an EERD read response has `DONE` (bit 1) set and is not MMIO all-ones.
+pub fn eerd_is_done(eerd_val:U32)->Bool{
+eerd_val!=NIC_MMIO_GONE and(eerd_val&E1000E_EERD_DONE)!=0
+}
+/// Extract the 16-bit data word from a completed EERD register read.
+pub fn eerd_data(eerd_val:U32)->U16{
+((eerd_val>>16)&0xFFFF).to[U16]()
+}
+fn validate_unicast_mac(mac:List[U8])->Res[List[U8],Str]{
+if mac.len()!=6{
+return err("MAC length must be 6 bytes")
+}
+if(mac[0]&1)!=0{
+return err("MAC is multicast/broadcast")
+}
+var all_zero=true
+var all_ff=true
+for b in mac{
+if b!=0{all_zero=false}
+if b!=0xFF{all_ff=false}
+}
+if all_zero or all_ff{
+return err("MAC is all-zero or all-FF")
+}
+ok(mac)
+}
+/// Decode and validate a 6-byte unicast MAC from 3 EEPROM words (0..2).
+pub fn mac_from_eeprom_words(w0:U16,w1:U16,w2:U16)->Res[List[U8],Str]{
+let mac:List[U8]=[
+(w0&0xFF).to[U8](),
+((w0>>8)&0xFF).to[U8](),
+(w1&0xFF).to[U8](),
+((w1>>8)&0xFF).to[U8](),
+(w2&0xFF).to[U8](),
+((w2>>8)&0xFF).to[U8](),
+]
+validate_unicast_mac(mac)
+}
+/// Decode and validate a 6-byte unicast MAC from `RAL0`/`RAH0` registers.
+pub fn mac_from_ral_rah(ral:U32,rah:U32)->Res[List[U8],Str]{
+if ral==NIC_MMIO_GONE or rah==NIC_MMIO_GONE{
+return err("NIC MMIO gone while reading RAL0/RAH0")
+}
+if(rah&E1000E_RAH_AV)==0{
+return err("RAH0 address-valid bit not set")
+}
+let mac:List[U8]=[
+(ral&0xFF).to[U8](),
+((ral>>8)&0xFF).to[U8](),
+((ral>>16)&0xFF).to[U8](),
+((ral>>24)&0xFF).to[U8](),
+(rah&0xFF).to[U8](),
+((rah>>8)&0xFF).to[U8](),
+]
+validate_unicast_mac(mac)
+}
+/// Encode 6 MAC bytes into `(RAL0, RAH0 | AV)`.
+pub fn mac_to_ral_rah(mac:List[U8])->Res[(U32,U32),Str]{
+let v=validate_unicast_mac(mac)?
+let ral=v[0].to[U32]()|(v[1].to[U32]()<<8)|(v[2].to[U32]()<<16)|(v[3].to[U32]()<<24)
+let rah=v[4].to[U32]()|(v[5].to[U32]()<<8)|E1000E_RAH_AV
+ok((ral,rah))
+}
+/// Validate DMA region for Intel 82574L:
+/// - `ring_descs >= 8`, power of two, and `ring_descs * 16` is a multiple of 128 bytes (spec RDLEN/TDLEN)
+/// - `dma_base` non-zero, 4 KiB aligned, and entire region strictly `< 4 GiB`
+/// - `pages` sufficient for 2 ring pages + RX/TX 2048 B buffers
+pub fn validate_e1000e_dma_layout(dma_base:U64,pages:Int,ring_descs:Int)->Res[(),Str]{
+if ring_descs<E1000E_MIN_RING_DESCS or ring_descs>256{
+return err("e1000e ring descriptor count out of bounds")
+}
+if(ring_descs&(ring_descs-1))!=0{
+return err("e1000e ring descriptor count must be power of two")
+}
+if((ring_descs*16)%128)!=0{
+return err("e1000e ring byte length must be 128-byte aligned")
+}
+let min_pages=2+((ring_descs*E1000E_RX_BUF_SIZE*2)+4095)/4096
+if pages<min_pages{
+return err("e1000e DMA page count too small for ring buffers")
+}
+if dma_base==0 or(dma_base&0xFFF)!=0{
+return err("e1000e DMA base not 4 KiB aligned")
+}
+let total_bytes=pages.to[U64]()*4096
+if dma_base>0x100000000 or total_bytes>0x100000000 or dma_base+total_bytes>0x100000000{
+return err("e1000e DMA region exceeds 4 GiB")
+}
+ok(())
+}
+/// Validate an Ethernet frame length before TX submission.
+pub fn validate_tx_frame_len(len:Int)->Res[Int,Str]{
+if len<E1000E_MIN_ETH_LEN or len>E1000E_MAX_ETH_LEN{
+return err("e1000e TX frame length out of bounds")
+}
+ok(len)
+}
+/// Validate a completed legacy RX descriptor (`DD`, `EOP`, `errors`, `length`) and return the bounded copy length.
+pub fn validate_rx_desc(status:U8,errors:U8,length:U16,max_buf:Int)->Res[Int,Str]{
+if status==0xFF and errors==0xFF{
+return err("e1000e RX descriptor all-FF (MMIO/DMA fault)")
+}
+if(status&E1000E_DESC_STATUS_DD)==0{
+return err("e1000e RX descriptor DD not set")
+}
+if(status&E1000E_RX_STATUS_EOP)==0{
+return err("e1000e RX descriptor missing EOP (truncated/jumbo frame)")
+}
+if errors!=0{
+return err("e1000e RX descriptor hardware error bits set")
+}
+let n=length.to[Int]()
+if n<E1000E_MIN_ETH_LEN{
+return err("e1000e RX frame undersized")
+}
+if n>E1000E_MAX_ETH_WITH_FCS or n>max_buf{
+return err("e1000e RX frame oversized")
+}
+let clamped=if n>E1000E_MAX_ETH_LEN{E1000E_MAX_ETH_LEN}else{n}
+ok(clamped)
+}
+/// Pure host-testable Intel 82574L legacy RX/TX descriptor entry.
+pub struct E1000eDesc{
+pub addr:U64
+pub length:U16
+pub cmd:U8
+pub status:U8
+pub errors:U8
+}
+/// Pure host-testable Intel 82574L (`e1000e`) ring state machine with fault injection
+/// (corrupt descriptors, ring full, DD timeout, wrap-around, oversized/undersized frames).
+pub struct E1000eRingModel{
+pub mac:List[U8]
+pub status_reg:U32
+pub ring_size:Int
+pub rx_descs:List[E1000eDesc]
+pub rx_bufs:List[List[U8]]
+pub rx_cur:Int
+pub rx_tail:Int
+pub tx_descs:List[E1000eDesc]
+pub tx_bufs:List[List[U8]]
+pub tx_tail:Int
+pub tx_completed:Int
+pub rx_dropped:Int
+pub auto_complete_tx:Bool
+}
+pub fn new_e1000e_ring_model(mac:List[U8],ring_size:Int)->Res[E1000eRingModel,Str]{
+let vmac=validate_unicast_mac(mac)?
+validate_e1000e_dma_layout(0x100000,20,ring_size)?
+var rx_descs:List[E1000eDesc]=[]
+var rx_bufs:List[List[U8]]=[]
+var tx_descs:List[E1000eDesc]=[]
+var tx_bufs:List[List[U8]]=[]
+var i=0
+while i<ring_size{
+rx_descs.push(E1000eDesc{addr:0x102000+(i*E1000E_RX_BUF_SIZE).to[U64](),length:0,cmd:0,status:0,errors:0})
+rx_bufs.push([])
+tx_descs.push(E1000eDesc{addr:0x10A000+(i*E1000E_RX_BUF_SIZE).to[U64](),length:0,cmd:0,status:E1000E_DESC_STATUS_DD,errors:0})
+tx_bufs.push([])
+i+=1
+}
+ok(E1000eRingModel{
+mac:vmac,
+status_reg:E1000E_STATUS_LU,
+ring_size:ring_size,
+rx_descs:rx_descs,
+rx_bufs:rx_bufs,
+rx_cur:0,
+rx_tail:ring_size-1,
+tx_descs:tx_descs,
+tx_bufs:tx_bufs,
+tx_tail:0,
+tx_completed:0,
+rx_dropped:0,
+auto_complete_tx:true,
+})
+}
+/// Inject a hardware-delivered RX frame (or corrupt descriptor) at slot `idx`.
+pub fn e1000e_model_inject_rx(mut m:E1000eRingModel,slot:Int,frame:List[U8],status:U8,errors:U8,reported_len:U16){
+let idx=slot%m.ring_size
+m.rx_bufs[idx]=frame
+m.rx_descs[idx]=E1000eDesc{addr:m.rx_descs[idx].addr,length:reported_len,cmd:0,status:status,errors:errors}
+}
+/// Simulate hardware setting DD on all pending TX descriptors.
+pub fn e1000e_model_complete_all_tx(mut m:E1000eRingModel){
+var i=0
+while i<m.ring_size{
+let d=m.tx_descs[i]
+m.tx_descs[i]=E1000eDesc{addr:d.addr,length:d.length,cmd:d.cmd,status:d.status|E1000E_DESC_STATUS_DD,errors:0}
+i+=1
+}
+}
+/// Submit a TX frame with bounded DD polling (`max_polls`). Returns error on ring full, bad length, MMIO gone, or DD timeout.
+pub fn e1000e_model_tx_bounded(mut m:E1000eRingModel,frame:List[U8],max_polls:Int)->Res[(),Str]{
+if m.status_reg==NIC_MMIO_GONE{
+return err("e1000e MMIO gone during TX")
+}
+if(m.status_reg&E1000E_STATUS_LU)==0{
+return err("e1000e link down during TX")
+}
+let flen=validate_tx_frame_len(frame.len())?
+let cur=m.tx_descs[m.tx_tail]
+if(cur.status&E1000E_DESC_STATUS_DD)==0{
+return err("e1000e TX ring full")
+}
+m.tx_bufs[m.tx_tail]=frame
+let cmd=E1000E_TX_CMD_EOP|E1000E_TX_CMD_IFCS|E1000E_TX_CMD_RS
+let st=if m.auto_complete_tx{E1000E_DESC_STATUS_DD}else{0}
+m.tx_descs[m.tx_tail]=E1000eDesc{addr:cur.addr,length:flen.to[U16](),cmd:cmd,status:st,errors:0}
+let submitted_idx=m.tx_tail
+m.tx_tail=(m.tx_tail+1)%m.ring_size
+var polls=0
+while(m.tx_descs[submitted_idx].status&E1000E_DESC_STATUS_DD)==0 and polls<max_polls{
+polls+=1
+}
+if(m.tx_descs[submitted_idx].status&E1000E_DESC_STATUS_DD)==0{
+return err("e1000e TX DD timeout")
+}
+m.tx_completed+=1
+ok(())
+}
+/// Poll the current RX descriptor, validating bounds/errors and advancing `rx_cur`/`rx_tail` safely.
+pub fn e1000e_model_rx_poll(mut m:E1000eRingModel)->Res[Opt[List[U8]],Str]{
+if m.status_reg==NIC_MMIO_GONE{
+return err("e1000e MMIO gone during RX")
+}
+let idx=m.rx_cur
+let d=m.rx_descs[idx]
+if d.status==0xFF and d.errors==0xFF{
+return err("e1000e RX descriptor all-FF")
+}
+if(d.status&E1000E_DESC_STATUS_DD)==0{
+return ok(none)
+}
+let vres=validate_rx_desc(d.status,d.errors,d.length,E1000E_RX_BUF_SIZE)
+// Always recycle descriptor and advance tail so a corrupt packet cannot wedge the ring
+m.rx_descs[idx]=E1000eDesc{addr:d.addr,length:0,cmd:0,status:0,errors:0}
+m.rx_tail=idx
+m.rx_cur=(idx+1)%m.ring_size
+match vres{
+err(e)=>{
+m.rx_dropped+=1
+err(e)
+}
+ok(copy_len)=>{
+let raw=m.rx_bufs[idx]
+let n=if raw.len()<copy_len{raw.len()}else{copy_len}
+var out:List[U8]=[]
+var k=0
+while k<n{
+out.push(raw[k])
+k+=1
+}
+ok(some(out))
+}
+}
+}
+impl NetDev for E1000eRingModel{
+fn mac_bytes(self)->List[U8]{
+self.mac
+}
+fn link_up(self)->Res[Bool,Str]{
+if self.status_reg==NIC_MMIO_GONE{
+return err("NIC MMIO all-ones (device unplugged or bus error)")
+}
+ok((self.status_reg&E1000E_STATUS_LU)!=0)
+}
+fn tx_frame(mut self,frame:List[U8])->Res[(),Str]{
+e1000e_model_tx_bounded(mut self,frame,16)
+}
+fn rx_poll(mut self)->Res[Opt[List[U8]],Str]{
+e1000e_model_rx_poll(mut self)
+}
 }
 /// Pure host-testable 82574L / I219 / I225 / RTL8168 ring mock implementing `NetDev`.
 pub struct MockPhysicalNic{
@@ -121,6 +435,10 @@ assert classify_physical_nic(0x8086,0x10D3)=="intel-82574L-e1000e"
 assert classify_physical_nic(0x8086,0x15B7)=="intel-I219-e1000e"
 assert classify_physical_nic(0x8086,0x15F3)=="intel-I225/I226-igc"
 assert classify_physical_nic(0x10EC,0x8168)=="realtek-RTL8168/8125"
+assert classify_physical_nic(0x10EC,0x8125)=="realtek-RTL8168/8125"
+assert is_e1000e_live_pci_id(0x8086,0x10D3)
+assert not is_e1000e_live_pci_id(0x8086,0x15F3)
+assert not is_e1000e_live_pci_id(0x10EC,0x8125)
 for chip in["intel-82574L-e1000e","intel-I219-e1000e","intel-I225/I226-igc","realtek-RTL8168/8125"]{
 var nic=new_mock_nic(chip,[0x52,0x54,0x00,0x12,0x34,0x56],4).unwrap()
 assert nic.link_up().unwrap()
@@ -148,4 +466,126 @@ assert nic.link_up().is_err()
 assert nic.tx_frame(frame).is_err()
 assert nic.rx_poll().is_err()
 }
+}
+test"H3: e1000e EEPROM/RAL-RAH MAC decode, DMA <4G layout, and TX/RX length bounds"{
+// EERD encoding & decode
+assert eerd_cmd(0)==0x00000001
+assert eerd_cmd(1)==0x00000005
+assert eerd_cmd(2)==0x00000009
+assert eerd_is_done(0x54520002)
+assert eerd_data(0x54520002)==0x5452
+assert not eerd_is_done(NIC_MMIO_GONE)
+// Valid unicast MAC from EEPROM & RAL/RAH roundtrip
+let mac=mac_from_eeprom_words(0x5452,0x1200,0x5634).unwrap()
+assert mac==[0x52,0x54,0x00,0x12,0x34,0x56]
+let rr=mac_to_ral_rah(mac).unwrap()
+assert mac_from_ral_rah(rr.0,rr.1).unwrap()==mac
+// Reject multicast, zero, broadcast, missing AV, MMIO gone
+assert mac_from_eeprom_words(0x0000,0x0000,0x0000).is_err()
+assert mac_from_eeprom_words(0xFFFF,0xFFFF,0xFFFF).is_err()
+assert mac_from_eeprom_words(0x0001,0x1234,0x5678).is_err()
+assert mac_from_ral_rah(rr.0,rr.1&~E1000E_RAH_AV).is_err()
+assert mac_from_ral_rah(NIC_MMIO_GONE,rr.1).is_err()
+// DMA layout validation (<4 GiB, 4 KiB aligned, >=8 descs, 128B multiple)
+assert validate_e1000e_dma_layout(0x100000,20,16).is_ok()
+assert validate_e1000e_dma_layout(0x100000,10,8).is_ok()
+assert validate_e1000e_dma_layout(0x100000,9,8).is_err()
+assert validate_e1000e_dma_layout(0x100000,17,16).is_err()
+assert validate_e1000e_dma_layout(0x100000,16,4).is_err()
+assert validate_e1000e_dma_layout(0x100000,20,12).is_err()
+assert validate_e1000e_dma_layout(0x100001,20,16).is_err()
+assert validate_e1000e_dma_layout(0xFFFFF000,20,16).is_err()
+assert validate_e1000e_dma_layout(0x100000000,20,16).is_err()
+// TX frame bounds
+assert validate_tx_frame_len(13).is_err()
+assert validate_tx_frame_len(14).is_ok()
+assert validate_tx_frame_len(1514).is_ok()
+assert validate_tx_frame_len(1515).is_err()
+}
+test"H3: e1000e ring wrap-around, corrupt RX descriptors, ring full, and DD timeout"{
+var m=new_e1000e_ring_model([0x52,0x54,0x00,0x12,0x34,0x56],16).unwrap()
+var valid_frame:List[U8]=[]
+var i=0
+while i<64{
+valid_frame.push((i+1).to[U8]())
+i+=1
+}
+// 1. Wrap TX ring 3 full revolutions (48 frames on 16-entry ring)
+var k=0
+while k<48{
+m.tx_frame(valid_frame).unwrap()
+k+=1
+}
+assert m.tx_tail==0 and m.tx_completed==48
+// 2. Undersized and oversized TX rejected
+var short_f:List[U8]=[1,2,3]
+assert m.tx_frame(short_f).is_err()
+var long_f:List[U8]=[]
+i=0
+while i<1515{
+long_f.push(0xAA)
+i+=1
+}
+assert m.tx_frame(long_f).is_err()
+// 3. DD timeout when hardware never sets DD, then ring full on wrap
+m.auto_complete_tx=false
+assert e1000e_model_tx_bounded(mut m,valid_frame,8).is_err()
+// Fill remaining 15 slots so all 16 have DD=0 -> next TX sees ring full immediately
+var fidx=1
+while fidx<16{
+let _=e1000e_model_tx_bounded(mut m,valid_frame,2)
+fidx+=1
+}
+let full_res=e1000e_model_tx_bounded(mut m,valid_frame,2)
+assert full_res.is_err()
+assert full_res.unwrap_err()=="e1000e TX ring full"
+e1000e_model_complete_all_tx(mut m)
+m.auto_complete_tx=true
+m.tx_frame(valid_frame).unwrap()
+// 4. RX corrupt descriptors: missing EOP, hardware error bits, undersized, oversized, all-FF
+let dd_eop=E1000E_DESC_STATUS_DD|E1000E_RX_STATUS_EOP
+// Slot 0: missing EOP
+e1000e_model_inject_rx(mut m,0,valid_frame,E1000E_DESC_STATUS_DD,0,64)
+assert m.rx_poll().is_err()
+assert m.rx_cur==1 and m.rx_tail==0 and m.rx_dropped==1
+// Slot 1: hardware CRC error bit set
+e1000e_model_inject_rx(mut m,1,valid_frame,dd_eop,0x01,64)
+assert m.rx_poll().is_err()
+assert m.rx_cur==2 and m.rx_tail==1 and m.rx_dropped==2
+// Slot 2: undersized (<14)
+e1000e_model_inject_rx(mut m,2,valid_frame,dd_eop,0,13)
+assert m.rx_poll().is_err()
+assert m.rx_cur==3 and m.rx_dropped==3
+// Slot 3: oversized (>1518)
+e1000e_model_inject_rx(mut m,3,valid_frame,dd_eop,0,2048)
+assert m.rx_poll().is_err()
+assert m.rx_cur==4 and m.rx_dropped==4
+// Slot 4: valid frame with FCS (1518) clamped safely to 1514
+var big_frame:List[U8]=[]
+i=0
+while i<1518{
+big_frame.push((i&0xFF).to[U8]())
+i+=1
+}
+e1000e_model_inject_rx(mut m,4,big_frame,dd_eop,0,1518)
+let got_big=m.rx_poll().unwrap().unwrap()
+assert got_big.len()==1514
+assert m.rx_cur==5
+// 5. Wrap RX ring across boundary (slots 5..20 -> wraps around 16)
+var r=0
+while r<20{
+let slot=(5+r)%16
+e1000e_model_inject_rx(mut m,slot,valid_frame,dd_eop,0,64)
+let pkt=m.rx_poll().unwrap().unwrap()
+assert pkt.len()==64 and pkt[0]==1 and pkt[63]==64
+r+=1
+}
+assert m.rx_cur==9
+// 6. All-FF RX descriptor -> hard error
+e1000e_model_inject_rx(mut m,9,valid_frame,0xFF,0xFF,0xFFFF)
+assert m.rx_poll().is_err()
+// 7. Link down refuses TX
+m.status_reg=0
+assert not m.link_up().unwrap()
+assert m.tx_frame(valid_frame).is_err()
 }
