@@ -82,6 +82,7 @@ bash "$REPO_ROOT/os/tools/mkdisk.sh" "$TMP/disk.img" \
   "desktop_srv=$TMP/desktop_srv.elf" "desktop_cli=$TMP/desktop_cli.elf" || exit 11
 
 mkdir -p "$TMP/esp/EFI/BOOT" "$TMP/esp/SQDIR001"
+: > "$TMP/esp/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
 cp "$TMP/KERNELX64.EFI" "$TMP/esp/EFI/BOOT/BOOTX64.EFI"
 for name in init shell sec_bad hello_user sec_nocap sec_ro desktop_srv desktop_cli; do
   dst_name="$name"

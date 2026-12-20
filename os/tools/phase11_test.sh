@@ -106,6 +106,7 @@ cp "$TMP/KERNELX64.EFI" "$TMP/esp_plain/EFI/BOOT/BOOTX64.EFI"
 
 # ESP WITH \SQDIR001\ ELFs (for R35-a1 no-virtio-blk boot)
 mkdir -p "$TMP/esp_sqdir/EFI/BOOT" "$TMP/esp_sqdir/SQDIR001"
+: > "$TMP/esp_sqdir/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
 cp "$TMP/KERNELX64.EFI" "$TMP/esp_sqdir/EFI/BOOT/BOOTX64.EFI"
 cp "$TMP/init.elf" "$TMP/esp_sqdir/SQDIR001/init.elf"
 cp "$TMP/shell.elf" "$TMP/esp_sqdir/SQDIR001/shell.elf"

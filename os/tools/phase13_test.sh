@@ -84,6 +84,7 @@ bash "$REPO_ROOT/os/tools/mkdisk.sh" "$TMP/disk.img" \
   "sec_nocap=$TMP/sec_nocap.elf" "sec_ro=$TMP/sec_ro.elf" || exit 11
 
 mkdir -p "$TMP/esp_sqdir/EFI/BOOT" "$TMP/esp_sqdir/SQDIR001"
+: > "$TMP/esp_sqdir/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
 cp "$TMP/KERNELX64.EFI" "$TMP/esp_sqdir/EFI/BOOT/BOOTX64.EFI"
 for name in init shell ls cat echo wc grep ping dns tcp_cli sec_bad hello_user sec_nocap sec_ro; do
   dst_name="$name"

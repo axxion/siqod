@@ -71,6 +71,7 @@ bash "$REPO_ROOT/os/tools/mkdisk.sh" "$TMP/disk.img" \
   "notify_srv=$TMP/notify_srv.elf" "notify_cli=$TMP/notify_cli.elf" || exit 11
 
 mkdir -p "$TMP/esp/EFI/BOOT" "$TMP/esp/SQDIR001"
+: > "$TMP/esp/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
 cp "$TMP/KERNELX64.EFI" "$TMP/esp/EFI/BOOT/BOOTX64.EFI"
 for name in init shell sec_bad hello_user sec_nocap sec_ro notify_srv notify_cli; do
   dst_name="$name"

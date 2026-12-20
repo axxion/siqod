@@ -304,6 +304,7 @@ for app in "${APPS[@]}"; do
   fi
 
   mkdir -p "$ESP/EFI/BOOT" "$ESP/SQDIR001"
+  : > "$ESP/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
   cp "$TMP/KERNELX64.EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
   for name in init shell sec_bad hello_user sec_nocap sec_ro win_client desktop_srv; do
     dst_name="$name"

@@ -72,6 +72,7 @@ done
   -o "$(to_compiler_path "$TMP/KERNELX64.EFI")" || exit 11
 
 mkdir -p "$TMP/esp/EFI/BOOT" "$TMP/esp/SQDIR001"
+: > "$TMP/esp/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
 cp "$TMP/KERNELX64.EFI" "$TMP/esp/EFI/BOOT/BOOTX64.EFI"
 for name in init shell ls cat echo wc grep sec_bad hello_user sec_nocap sec_ro ws_agent_a ws_agent_b; do
   dst_name="$name"

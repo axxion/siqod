@@ -158,6 +158,7 @@ sed -i 's/call_raw(72,0,0)!=ENOSYS/call_raw(72,0,0)!=EACCES/' "$TMP/sec_nocap_te
 
 # Prepare ESP directories for Profile A (prod) and Profile B (test)
 mkdir -p "$TMP/esp_prod/EFI/BOOT" "$TMP/esp_prod/SQDIR001"
+: > "$TMP/esp_prod/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
 cp "$TMP/KERNEL_PROD.EFI" "$TMP/esp_prod/EFI/BOOT/BOOTX64.EFI"
 cp "$TMP/init.elf" "$TMP/esp_prod/SQDIR001/init.elf"
 cp "$TMP/shell.elf" "$TMP/esp_prod/SQDIR001/shell.elf"
@@ -166,6 +167,7 @@ cp "$TMP/hello_user.elf" "$TMP/esp_prod/SQDIR001/hello.elf"
 cp "$TMP/sec_nocap.elf" "$TMP/esp_prod/SQDIR001/sec_nocap.elf"
 
 mkdir -p "$TMP/esp_test/EFI/BOOT" "$TMP/esp_test/SQDIR001"
+: > "$TMP/esp_test/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
 cp "$TMP/KERNEL_TEST.EFI" "$TMP/esp_test/EFI/BOOT/BOOTX64.EFI"
 cp "$TMP/init.elf" "$TMP/esp_test/SQDIR001/init.elf"
 cp "$TMP/shell_test.elf" "$TMP/esp_test/SQDIR001/shell.elf"

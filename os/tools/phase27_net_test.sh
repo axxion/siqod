@@ -107,6 +107,7 @@ openssl req -new -x509 -key "$TMP/testca.key" -out "$TMP/testca.pem" -days 7 -sh
 openssl x509 -in "$TMP/testca.pem" -outform DER -out "$TMP/testca.der" 2>/dev/null || exit 12
 
 mkdir -p "$TMP/esp/EFI/BOOT" "$TMP/esp/SQDIR001"
+: > "$TMP/esp/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
 cp "$TMP/KERNELX64.EFI" "$TMP/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$TMP/init.elf" "$TMP/esp/SQDIR001/init.elf"
 cp "$TMP/shell.elf" "$TMP/esp/SQDIR001/shell.elf"

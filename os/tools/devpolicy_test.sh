@@ -127,6 +127,7 @@ run_sc() {
   for f in $flags; do
     [ "$f" = "-" ] || : > "$d/esp/SQDIR001/$f"
   done
+: > "$d/esp/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
   cp "$OVMF_VARS" "$d/vars.fd"
   local log="$d/serial.log"
   : > "$log"

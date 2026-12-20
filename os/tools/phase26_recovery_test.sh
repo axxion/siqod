@@ -180,6 +180,7 @@ CUR="corrupt_primary_recovery_ro"
 echo "[2/4] Scenario A: corrupt BOOTX64.EFI -> \\EFI\\Siqod\\RECOVERY.EFI + read-only commands..."
 DA="$TMP/run_a"
 mkdir -p "$DA/esp/EFI/BOOT" "$DA/esp/EFI/Siqod" "$DA/esp/SQDIR001"
+: > "$DA/esp/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
 python3 - "$DA/esp/EFI/BOOT/BOOTX64.EFI" <<'PYEOF'
 import sys
 open(sys.argv[1], "wb").write(b"CORRUPT_PRIMARY_KERNEL_BOTH_SLOTS_BAD!" * 128)
@@ -288,6 +289,7 @@ CUR="flag_repair_and_rollback"
 echo "[3/4] Scenario B: RECOVERY.ON -> scrub --repair -> fsck clean -> rollback s1 & s2..."
 DB="$TMP/run_b"
 mkdir -p "$DB/esp/EFI/BOOT" "$DB/esp/SQDIR001"
+: > "$DB/esp/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
 cp "$TMP/KERNELX64.EFI" "$DB/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$TMP/recovery.elf" "$DB/esp/SQDIR001/recovery.elf"
 printf '1\n' > "$DB/esp/SQDIR001/RECOVERY.ON"

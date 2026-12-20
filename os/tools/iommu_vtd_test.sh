@@ -90,6 +90,7 @@ make_esp_dir() {
   local iommu_on="$2"
   local iommu_tst="$3"
   mkdir -p "$dir/EFI/BOOT" "$dir/SQDIR001"
+  : > "$dir/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
   cp "$TMP/KERNELX64.EFI" "$dir/EFI/BOOT/BOOTX64.EFI"
   for name in init shell sec_bad hello_user sec_nocap sec_ro; do
     local dst="$name"

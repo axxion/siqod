@@ -71,6 +71,7 @@ bash "$REPO_ROOT/os/tools/mkdisk.sh" "$TMP/disk.img" \
   "agent_a=$TMP/agent_a.elf" "agent_b=$TMP/agent_b.elf" "agent_sup=$TMP/agent_sup.elf" || exit 11
 
 mkdir -p "$TMP/esp/EFI/BOOT" "$TMP/esp/SQDIR001"
+: > "$TMP/esp/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
 cp "$TMP/KERNELX64.EFI" "$TMP/esp/EFI/BOOT/BOOTX64.EFI"
 for name in init shell sec_bad hello_user sec_nocap sec_ro desktop_cli agent_gate_demo agent_a agent_b agent_sup; do
   dst_name="$name"

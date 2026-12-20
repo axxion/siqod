@@ -113,6 +113,7 @@ run_case() {
   local d="$TMP/run_$name"
   mkdir -p "$d"
   cp -r "$ESP_TREE" "$d/esp"
+  : > "$d/esp/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
   if [ -n "$hookfile" ]; then
     printf '%s' "$hookbyte" > "$d/esp/SQDIR001/$hookfile"
   fi
