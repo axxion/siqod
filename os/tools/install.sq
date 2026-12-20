@@ -1,0 +1,3150 @@
+// Non-destructive SiqodOS installer (host tool, R67 step 7).
+//
+//   siq run os/tools/install.sq -- plan <IMAGE> [options]
+//   siq run os/tools/install.sq -- install <IMAGE> --yes --confirm-id <DISK_ID> --kernel <BOOTX64.EFI> [options]
+//   siq run os/tools/install.sq -- verify <IMAGE> [options]
+//
+// Default command when no subcommand is given: `plan` (strictly read-only; writes nothing).
+//
+// SAFETY DESIGN:
+//   - Raw block/character device paths (/dev/*, /proc/*, /sys/*, \\.\*, \\?\*, \Device\*)
+//     are ALWAYS refused: writing to a physical disk is NOT implemented in this version and
+//     requires separate human approval.
+//   - Foreign partitions (any partition whose Type GUID is neither ESP nor SiqodOS CASFS,
+//     plus any non-selected ESP on a multi-ESP disk) are NEVER written to.
+//   - Existing ESPs are NEVER wiped; existing foreign files on an ESP are NEVER modified.
+//     Only paths under `\EFI\Siqod\` are written on an existing ESP.
+//   - Missing or corrupt GPT is refused unless `--allow-empty-disk` is passed AND the disk
+//     is genuinely empty (all sectors zero, or all bytes from 1 MiB onward are zero).
+//   - Before and after every install, SHA-256 digests of every foreign partition and every
+//     foreign ESP file are computed and verified identical.
+//
+// Exit codes:
+//   0  success
+//   1  verification/integrity failure or refused plan
+//   2  usage / argument error
+//   3  raw device path refused
+use std.crypto
+use std.env
+use std.fs
+use std.hash
+const SECTOR_512:Int=512
+const SECTOR_4096:Int=4096
+const ONE_MIB:Int=1048576
+const CHUNK_1M:Int=1048576
+const DEFAULT_CASFS_MIB:Int=4
+const MIN_CASFS_SECTORS:Int=32
+const FRESH_ESP_MIB_512:Int=33
+const FRESH_ESP_MIB_4096:Int=260
+const GPT_ATTR_REQUIRED:Int=1
+// ------------------------------------------------------------------ raw device guard
+fn ascii_lower(s:Str)->Str{
+var out=""
+for c in s.chars(){
+let code=c.code()
+if code>=65 and code<=90{
+out=out+"{Char.from_code(code+32)}"
+}else{
+out=out+"{c}"
+}
+}
+out
+}
+fn ascii_upper(s:Str)->Str{
+var out=""
+for c in s.chars(){
+let code=c.code()
+if code>=97 and code<=122{
+out=out+"{Char.from_code(code-32)}"
+}else{
+out=out+"{c}"
+}
+}
+out
+}
+/// Returns true if `path` looks like a raw OS device or kernel pseudo-filesystem path.
+pub fn is_raw_device_path(path:Str)->Bool{
+let p=ascii_lower(path)
+if p=="/dev"or p.starts_with("/dev/"){
+return true
+}
+if p=="/proc"or p.starts_with("/proc/"){
+return true
+}
+if p=="/sys"or p.starts_with("/sys/"){
+return true
+}
+if p.starts_with("\\\\.\\")or p.starts_with("//./"){
+return true
+}
+if p.starts_with("\\\\?\\")or p.starts_with("//?/"){
+return true
+}
+if p.starts_with("\\device\\")or p.starts_with("/device/"){
+return true
+}
+false
+}
+fn check_image_target_path(path:Str)->Res[(),Str]{
+if path.is_empty(){
+return err("target path is empty")
+}
+if is_raw_device_path(path){
+return err("only image files are supported in this version (bu sürümde yalnız imaj dosyaları desteklenir): {path}")
+}
+ok(())
+}
+/// The target must be a regular file: a link (symbolic link or junction) in any part of the path, or a file that stat shows as empty (a
+/// device node, a pipe), is refused, so a link to a raw device cannot pass the string check of `check_image_target_path`. Where the
+/// system cannot tell links (the interpreter) the size check still refuses devices, whose stat size is 0.
+fn check_regular_file(path:Str,meta:fs.Meta)->Res[(),Str]!fs{
+if meta.is_dir{
+return err("target is a directory, not an image file: {path}")
+}
+if meta.size<=0{
+return err("target is not a regular image file (empty, device or pipe): {path}")
+}
+var acc=""
+for c in path.chars(){
+if(c=="/"or c=="\\")and not acc.is_empty(){
+match fs.is_link(acc){
+ok(true)=>return err("target path goes through a link, only plain image files are supported: {acc}")
+ok(false)=>{}
+err(_)=>{}
+}
+}
+acc=acc+"{c}"
+}
+match fs.is_link(path){
+ok(true)=>return err("target is a link, only plain image files are supported: {path}")
+ok(false)=>{}
+err(_)=>{}
+}
+ok(())
+}
+// ------------------------------------------------------------------ byte helpers & GUIDs
+fn b_u8(b:Bytes,o:Int)->Int{
+if o<0 or o>=b.len(){
+0
+}else{
+b[o]
+}
+}
+fn b_u16(b:Bytes,o:Int)->Int{
+b_u8(b,o)|(b_u8(b,o+1)<<8)
+}
+fn b_u32(b:Bytes,o:Int)->Int{
+b_u16(b,o)|(b_u16(b,o+2)<<16)
+}
+fn b_u64(b:Bytes,o:Int)->Int{
+b_u32(b,o)|(b_u32(b,o+4)<<32)
+}
+fn put_u16(mut buf:Buf[U8],o:Int,v:Int){
+buf[o]=(v&255).to[U8]()
+buf[o+1]=((v>>8)&255).to[U8]()
+}
+fn put_u32(mut buf:Buf[U8],o:Int,v:Int){
+put_u16(mut buf,o,v&65535)
+put_u16(mut buf,o+2,(v>>16)&65535)
+}
+fn put_u64(mut buf:Buf[U8],o:Int,v:Int){
+put_u32(mut buf,o,v&4294967295)
+put_u32(mut buf,o+4,(v>>32)&4294967295)
+}
+fn copy_bytes_into(mut dst:Buf[U8],dst_off:Int,src:Bytes,src_off:Int,n:Int){
+if n>0{
+dst.copy_from(dst_off,src.to_buf(),src_off,src_off+n)
+}
+}
+fn make_zero_bytes(n:Int)->Bytes{
+let b:Buf[U8]=Buf.new(n)
+b.to_bytes()
+}
+fn crc32_skip4(b:Bytes,off:Int,len:Int,skip_rel:Int)->Int{
+var tmp:Buf[U8]=Buf.new(len)
+copy_bytes_into(mut tmp,0,b,off,len)
+if skip_rel>=0 and skip_rel+4<=len{
+tmp[skip_rel]=0.to[U8]()
+tmp[skip_rel+1]=0.to[U8]()
+tmp[skip_rel+2]=0.to[U8]()
+tmp[skip_rel+3]=0.to[U8]()
+}
+hash.crc32_bytes(tmp.to_bytes())
+}
+fn hex_byte(v:Int)->Str{
+let digits="0123456789abcdef"
+let hi=(v>>4)&15
+let lo=v&15
+"{digits.byte_slice(hi,hi+1)}{digits.byte_slice(lo,lo+1)}"
+}
+/// Formats a 16-byte mixed-endian GPT GUID at `b[off..off+16]` as canonical lowercase UUID.
+pub fn format_guid(b:Bytes,off:Int)->Str{
+var s=""
+// Data1 (4 bytes LE)
+s=s+hex_byte(b_u8(b,off+3))+hex_byte(b_u8(b,off+2))+hex_byte(b_u8(b,off+1))+hex_byte(b_u8(b,off+0))+"-"
+// Data2 (2 bytes LE)
+s=s+hex_byte(b_u8(b,off+5))+hex_byte(b_u8(b,off+4))+"-"
+// Data3 (2 bytes LE)
+s=s+hex_byte(b_u8(b,off+7))+hex_byte(b_u8(b,off+6))+"-"
+// Data4a (2 bytes BE)
+s=s+hex_byte(b_u8(b,off+8))+hex_byte(b_u8(b,off+9))+"-"
+// Data4b (6 bytes BE)
+for i in 10..16{
+s=s+hex_byte(b_u8(b,off+i))
+}
+s
+}
+fn guid_bytes_eq(b:Bytes,off:Int,g:List[Int])->Bool{
+for i in 0..16{
+if b_u8(b,off+i)!=g[i]{
+return false
+}
+}
+true
+}
+fn guid_is_zero(b:Bytes,off:Int)->Bool{
+for i in 0..16{
+if b_u8(b,off+i)!=0{
+return false
+}
+}
+true
+}
+fn put_guid(mut buf:Buf[U8],off:Int,g:List[Int]){
+for i in 0..16{
+buf[off+i]=g[i].to[U8]()
+}
+}
+// Known GPT partition type GUIDs (raw 16 bytes on disk)
+fn guid_esp()->List[Int]{
+[0x28,0x73,0x2A,0xC1,0x1F,0xF8,0xD2,0x11,0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B]
+}
+// Dedicated SiqodOS CASFS type GUID: ASCII "SIQODOSCASFSPART" (must match partition_gate.sq)
+fn guid_casfs()->List[Int]{
+[0x53,0x49,0x51,0x4F,0x44,0x4F,0x53,0x43,0x41,0x53,0x46,0x53,0x50,0x41,0x52,0x54]
+}
+fn guid_msr()->List[Int]{
+[0x16,0xE3,0xC9,0xE3,0x5C,0x0B,0xB8,0x4D,0x81,0x7D,0xF9,0x2D,0xF0,0x02,0x15,0xAE]
+}
+fn guid_ms_data()->List[Int]{
+[0xA2,0xA0,0xD0,0xEB,0xE5,0xB9,0x33,0x44,0x87,0xC0,0x68,0xB6,0xB7,0x26,0x99,0xC7]
+}
+fn guid_ms_recovery()->List[Int]{
+[0xA4,0xBB,0x94,0xDE,0xD1,0x06,0x40,0x4D,0xA1,0x6A,0xBF,0xD5,0x01,0x79,0xD6,0xAC]
+}
+fn guid_linux_fs()->List[Int]{
+[0xAF,0x3D,0xC6,0x0F,0x83,0x84,0x72,0x47,0x8E,0x79,0x3D,0x69,0xD8,0x47,0x7D,0xE4]
+}
+fn guid_linux_swap()->List[Int]{
+[0x6D,0xFD,0x57,0x06,0xAB,0xA4,0xC4,0x43,0x84,0xE5,0x09,0x33,0xC8,0x4B,0x4F,0x4F]
+}
+fn deterministic_guid(tag:Int)->List[Int]{
+// Deterministic UUIDv4-shaped GUID: 510d0525-0000-4000-8000-<12 hex of tag>
+[
+0x25,0x05,0x0D,0x51,
+0x00,0x00,
+0x00,0x40,
+0x80,0x00,
+0x00,0x00,0x00,0x00,(tag>>8)&255,tag&255
+]
+}
+fn classify_type_guid(b:Bytes,off:Int)->Str{
+if guid_bytes_eq(b,off,guid_esp()){
+"ESP"
+}else if guid_bytes_eq(b,off,guid_casfs()){
+"SIQODOS_CASFS"
+}else if guid_bytes_eq(b,off,guid_msr()){
+"MS_RESERVED"
+}else if guid_bytes_eq(b,off,guid_ms_data()){
+"MS_BASIC_DATA"
+}else if guid_bytes_eq(b,off,guid_ms_recovery()){
+"MS_RECOVERY"
+}else if guid_bytes_eq(b,off,guid_linux_fs()){
+"LINUX_FS"
+}else if guid_bytes_eq(b,off,guid_linux_swap()){
+"LINUX_SWAP"
+}else{
+"FOREIGN_UNKNOWN"
+}
+}
+fn decode_utf16le_name(b:Bytes,off:Int,max_bytes:Int)->Str{
+var out=""
+var i=0
+while i+1<max_bytes{
+let ch=b_u16(b,off+i)
+if ch==0{
+break
+}
+if ch>=32 and ch<127{
+out=out+"{Char.from_code(ch)}"
+}else{
+out=out+"?"
+}
+i+=2
+}
+out
+}
+fn encode_utf16le_name(mut buf:Buf[U8],off:Int,max_bytes:Int,name:Str){
+var pos=0
+for c in name.chars(){
+if pos+2>max_bytes{
+break
+}
+let code=c.code()
+put_u16(mut buf,off+pos,if code<65536{code}else{63})
+pos+=2
+}
+}
+// ------------------------------------------------------------------ Disk I/O abstraction
+struct Disk{
+is_mem:Bool
+mem:Buf[U8]
+file:Opt[fs.File]
+size:Int
+writable:Bool
+}
+fn disk_from_buf(buf:Buf[U8],writable:Bool)->Disk{
+let sz=buf.len()
+Disk{is_mem:true,mem:buf,file:none,size:sz,writable:writable}
+}
+fn disk_open_ro(path:Str)->Res[Disk,Str]!fs{
+check_image_target_path(path)?
+let meta=match fs.metadata(path){
+ok(m)=>m
+err(e)=>return err("cannot stat target: {e.text()}")
+}
+check_regular_file(path,meta)?
+let f=match fs.open(path){
+ok(fh)=>fh
+err(e)=>return err("cannot open target read-only: {e.text()}")
+}
+let sz=match f.len(){
+ok(n)=>n
+err(e)=>{
+let _=f.close()
+return err("cannot determine target size: {e.text()}")
+}
+}
+ok(Disk{is_mem:false,mem:Buf.new(0),file:some(f),size:sz,writable:false})
+}
+fn disk_open_rw(path:Str)->Res[Disk,Str]!fs{
+check_image_target_path(path)?
+let meta=match fs.metadata(path){
+ok(m)=>m
+err(e)=>return err("cannot stat target: {e.text()}")
+}
+check_regular_file(path,meta)?
+let opts=fs.OpenOptions{read:true,write:true,append:false,create:false,truncate:false,create_new:false,private:false}
+let f=match fs.open_with(path,opts){
+ok(fh)=>fh
+err(e)=>return err("cannot open target read-write: {e.text()}")
+}
+let sz=match f.len(){
+ok(n)=>n
+err(e)=>{
+let _=f.close()
+return err("cannot determine target size: {e.text()}")
+}
+}
+ok(Disk{is_mem:false,mem:Buf.new(0),file:some(f),size:sz,writable:true})
+}
+fn disk_close(d:Disk)!fs{
+match d.file{
+some(f)=>{
+let _=f.close()
+}
+none=>{}
+}
+}
+fn disk_sync(d:Disk)->Res[(),Str]!fs{
+if d.is_mem{
+return ok(())
+}
+match d.file{
+some(f)=>match f.sync(){
+ok(_)=>ok(())
+err(e)=>err("sync failed: {e.text()}")
+}
+none=>ok(())
+}
+}
+fn disk_read(d:Disk,off:Int,n:Int)->Res[Bytes,Str]!fs{
+if off<0 or n<0 or off+n>d.size{
+return err("read out of bounds: off={off} len={n} size={d.size}")
+}
+if n==0{
+return ok(Bytes.of([]))
+}
+if d.is_mem{
+return ok(d.mem.slice(off,off+n).to_bytes())
+}
+match d.file{
+some(f)=>match f.read_exact_at(off,n){
+ok(bs)=>ok(bs)
+err(e)=>err("read failed at {off}: {e.text()}")
+}
+none=>err("disk handle closed")
+}
+}
+fn disk_write(mut d:Disk,off:Int,data:Bytes)->Res[(),Str]!fs{
+if not d.writable{
+return err("internal safety guard: attempted write on read-only disk")
+}
+let n=data.len()
+if off<0 or off+n>d.size{
+return err("write out of bounds: off={off} len={n} size={d.size}")
+}
+if n==0{
+return ok(())
+}
+if d.is_mem{
+copy_bytes_into(mut d.mem,off,data,0,n)
+return ok(())
+}
+match d.file{
+some(f)=>match f.write_at(off,data){
+ok(_)=>ok(())
+err(e)=>err("write failed at {off}: {e.text()}")
+}
+none=>err("disk handle closed")
+}
+}
+fn disk_zero_range(mut d:Disk,off:Int,n:Int)->Res[(),Str]!fs{
+var rem=n
+var pos=off
+let zchunk=make_zero_bytes(if n<65536{n}else{65536})
+while rem>0{
+let step=if rem<zchunk.len(){rem}else{zchunk.len()}
+if step==zchunk.len(){
+disk_write(mut d,pos,zchunk)?
+}else{
+disk_write(mut d,pos,make_zero_bytes(step))?
+}
+pos+=step
+rem-=step
+}
+ok(())
+}
+fn disk_sha256_range(d:Disk,off:Int,n:Int)->Res[Str,Str]!fs{
+if off<0 or n<0 or off+n>d.size{
+return err("hash range out of bounds: off={off} len={n} size={d.size}")
+}
+var h=crypto.hasher(crypto.Hash.Sha256)
+var pos=off
+var rem=n
+while rem>0{
+let step=if rem<CHUNK_1M{rem}else{CHUNK_1M}
+let chunk=disk_read(d,pos,step)?
+h.update(chunk)
+pos+=step
+rem-=step
+}
+ok(h.digest().hex())
+}
+fn bytes_all_zero(b:Bytes)->Bool{
+let n=b.len()
+if n==0{
+return true
+}
+b==make_zero_bytes(n)
+}
+/// Checks if a disk is genuinely empty: either all bytes are zero ("all-zero"),
+/// or all bytes from 1 MiB onward are zero ("zero-after-1mib").
+fn disk_check_empty(d:Disk)->Res[(Bool,Str),Str]!fs{
+if d.size==0{
+return ok((false,"zero-byte-file"))
+}
+var first_mib_zero=true
+let first_end=if d.size<ONE_MIB{d.size}else{ONE_MIB}
+var pos=0
+while pos<first_end{
+let step=if first_end-pos<CHUNK_1M{first_end-pos}else{CHUNK_1M}
+let chunk=disk_read(d,pos,step)?
+if not bytes_all_zero(chunk){
+first_mib_zero=false
+break
+}
+pos+=step
+}
+var tail_zero=true
+pos=ONE_MIB
+while pos<d.size{
+let step=if d.size-pos<CHUNK_1M{d.size-pos}else{CHUNK_1M}
+let chunk=disk_read(d,pos,step)?
+if not bytes_all_zero(chunk){
+tail_zero=false
+break
+}
+pos+=step
+}
+if first_mib_zero and tail_zero{
+return ok((true,"all-zero"))
+}
+if tail_zero and d.size>ONE_MIB{
+return ok((true,"zero-after-1mib"))
+}
+ok((false,"non-empty"))
+}
+// ------------------------------------------------------------------ GPT parser & writer
+struct GptPart{
+slot:Int
+kind:Str
+type_guid:Str
+part_guid:Str
+first_lba:Int
+last_lba:Int
+attrs:Int
+name:Str
+}
+struct GptInfo{
+sector_size:Int
+total_sectors:Int
+disk_guid_raw:Bytes
+disk_guid_str:Str
+first_usable:Int
+last_usable:Int
+entries_lba:Int
+num_entries:Int
+entry_size:Int
+raw_entries:Bytes
+parts:List[GptPart]
+}
+fn has_efi_part_sig(b:Bytes,off:Int)->Bool{
+if off<0 or off+8>b.len(){
+return false
+}
+b[off]==0x45 and b[off+1]==0x46 and b[off+2]==0x49 and b[off+3]==0x20 and b[off+4]==0x50 and b[off+5]==0x41 and b[off+6]==0x52 and b[off+7]==0x54
+}
+fn detect_sector_size(d:Disk,req_ss:Int)->Res[Int,Str]!fs{
+if req_ss==SECTOR_512 or req_ss==SECTOR_4096{
+return ok(req_ss)
+}
+if req_ss!=0{
+return err("unsupported sector size {req_ss}: expected 512 or 4096")
+}
+var sig512=false
+var sig4096=false
+if d.size>=1024{
+let b1=disk_read(d,512,8)?
+sig512=has_efi_part_sig(b1,0)
+}
+if d.size>=8192{
+let b2=disk_read(d,4096,8)?
+sig4096=has_efi_part_sig(b2,0)
+}
+if sig512 and sig4096{
+return err("corrupt GPT: EFI PART signature present at both 512 and 4096 byte offsets")
+}
+if sig4096{
+return ok(SECTOR_4096)
+}
+ok(SECTOR_512)
+}
+fn is_pow2(v:Int)->Bool{
+v>0 and(v&(v-1))==0
+}
+fn validate_pmbr(sec0:Bytes)->Res[(),Str]{
+if sec0.len()<512{
+return err("gpt: short LBA 0")
+}
+if sec0[510]!=0x55 or sec0[511]!=0xAA{
+return err("gpt: missing protective MBR 0x55AA signature")
+}
+if sec0[450]!=0xEE{
+return err("gpt: LBA 0 partition 0 is not protective MBR type 0xEE")
+}
+for pe in 1..4{
+if sec0[446+pe*16+4]!=0{
+return err("gpt: hybrid or legacy MBR partition present in slot {pe}")
+}
+}
+ok(())
+}
+fn parse_gpt(d:Disk,ss:Int)->Res[GptInfo,Str]!fs{
+if ss!=SECTOR_512 and ss!=SECTOR_4096{
+return err("gpt: invalid sector size {ss}")
+}
+if d.size%ss!=0{
+return err("gpt: image size {d.size} is not a multiple of sector size {ss}")
+}
+let total_sectors=d.size/ss
+let min_sectors=if ss==SECTOR_512{68}else{12}
+if total_sectors<min_sectors{
+return err("gpt: disk too small ({total_sectors} sectors of {ss} bytes)")
+}
+let sec0=disk_read(d,0,ss)?
+validate_pmbr(sec0)?
+let hdr=disk_read(d,ss,ss)?
+if not has_efi_part_sig(hdr,0){
+return err("gpt: missing primary EFI PART signature at LBA 1")
+}
+let rev=b_u32(hdr,8)
+if rev!=0x00010000{
+return err("gpt: unsupported revision 0x{rev.hex()}")
+}
+let hsize=b_u32(hdr,12)
+if hsize<92 or hsize>ss{
+return err("gpt: invalid primary header size {hsize}")
+}
+let want_hcrc=b_u32(hdr,16)
+let got_hcrc=crc32_skip4(hdr,0,hsize,16)
+if got_hcrc!=want_hcrc{
+return err("gpt: primary header CRC32 mismatch")
+}
+let my_lba=b_u64(hdr,24)
+let alt_lba=b_u64(hdr,32)
+let first_usable=b_u64(hdr,40)
+let last_usable=b_u64(hdr,48)
+let entries_lba=b_u64(hdr,72)
+let num_entries=b_u32(hdr,80)
+let entry_size=b_u32(hdr,84)
+let want_ecrc=b_u32(hdr,88)
+if my_lba!=1{
+return err("gpt: primary my_lba={my_lba}, expected 1")
+}
+if alt_lba!=total_sectors-1{
+return err("gpt: primary alternate_lba={alt_lba}, expected {total_sectors-1}")
+}
+if entry_size<128 or entry_size>512 or not is_pow2(entry_size){
+return err("gpt: unsupported entry size {entry_size}")
+}
+if num_entries<1 or num_entries>1024{
+return err("gpt: unsupported entry count {num_entries}")
+}
+let entries_bytes=num_entries*entry_size
+let entry_sectors=(entries_bytes+ss-1)/ss
+if entries_lba<2 or entries_lba>total_sectors-1-entry_sectors{
+return err("gpt: primary entry array LBA {entries_lba} out of bounds")
+}
+let entries_end=entries_lba+entry_sectors
+if first_usable<entries_end or last_usable<first_usable or last_usable>=total_sectors-1-entry_sectors{
+return err("gpt: usable LBA range {first_usable}..{last_usable} invalid for disk of {total_sectors} sectors")
+}
+let raw_entries=disk_read(d,entries_lba*ss,entries_bytes)?
+let got_ecrc=hash.crc32_bytes(raw_entries)
+if got_ecrc!=want_ecrc{
+return err("gpt: primary entry array CRC32 mismatch")
+}
+// Validate backup GPT header & entry array
+let bhdr=disk_read(d,alt_lba*ss,ss)?
+if not has_efi_part_sig(bhdr,0){
+return err("gpt: missing backup EFI PART signature at LBA {alt_lba}")
+}
+let bhsize=b_u32(bhdr,12)
+if bhsize<92 or bhsize>ss{
+return err("gpt: invalid backup header size {bhsize}")
+}
+if crc32_skip4(bhdr,0,bhsize,16)!=b_u32(bhdr,16){
+return err("gpt: backup header CRC32 mismatch")
+}
+if b_u64(bhdr,24)!=alt_lba or b_u64(bhdr,32)!=1{
+return err("gpt: backup header LBA pointers mismatch")
+}
+if b_u64(bhdr,40)!=first_usable or b_u64(bhdr,48)!=last_usable{
+return err("gpt: backup header usable range disagrees with primary")
+}
+if b_u32(bhdr,80)!=num_entries or b_u32(bhdr,84)!=entry_size or b_u32(bhdr,88)!=want_ecrc{
+return err("gpt: backup header entry geometry or CRC disagrees with primary")
+}
+// Compare disk GUID
+for gi in 0..16{
+if hdr[56+gi]!=bhdr[56+gi]{
+return err("gpt: backup disk GUID disagrees with primary")
+}
+}
+let bentries_lba=b_u64(bhdr,72)
+if bentries_lba<=last_usable or bentries_lba+entry_sectors>alt_lba{
+return err("gpt: backup entry array LBA {bentries_lba} out of bounds")
+}
+let braw_entries=disk_read(d,bentries_lba*ss,entries_bytes)?
+if hash.crc32_bytes(braw_entries)!=want_ecrc{
+return err("gpt: backup entry array CRC32 mismatch")
+}
+// Parse partition entries and verify bounds and non-overlap
+var parts:List[GptPart]=[]
+for i in 0..num_entries{
+let off=i*entry_size
+if not guid_is_zero(raw_entries,off){
+let f=b_u64(raw_entries,off+32)
+let l=b_u64(raw_entries,off+40)
+let attrs=b_u64(raw_entries,off+48)
+if f<first_usable or l<f or l>last_usable{
+return err("gpt: partition slot {i+1} LBA {f}..{l} outside usable range {first_usable}..{last_usable}")
+}
+for prev in parts{
+if not(l<prev.first_lba or prev.last_lba<f){
+return err("gpt: partition slot {i+1} overlaps slot {prev.slot+1}")
+}
+}
+parts.push(GptPart{
+slot:i,
+kind:classify_type_guid(raw_entries,off),
+type_guid:format_guid(raw_entries,off),
+part_guid:format_guid(raw_entries,off+16),
+first_lba:f,
+last_lba:l,
+attrs:attrs,
+name:decode_utf16le_name(raw_entries,off+56,72)
+})
+}
+}
+let dguid_raw=hdr.slice(56,72)
+ok(GptInfo{
+sector_size:ss,
+total_sectors:total_sectors,
+disk_guid_raw:dguid_raw,
+disk_guid_str:format_guid(hdr,56),
+first_usable:first_usable,
+last_usable:last_usable,
+entries_lba:entries_lba,
+num_entries:num_entries,
+entry_size:entry_size,
+raw_entries:raw_entries,
+parts:parts
+})
+}
+fn build_pmbr(ss:Int,total_sectors:Int)->Bytes{
+var mbr:Buf[U8]=Buf.new(ss)
+mbr[446+4]=0xEE.to[U8]()
+let sz=if total_sectors-1>4294967295{4294967295}else{total_sectors-1}
+put_u32(mut mbr,446+8,1)
+put_u32(mut mbr,446+12,sz)
+mbr[510]=0x55.to[U8]()
+mbr[511]=0xAA.to[U8]()
+mbr.to_bytes()
+}
+fn build_gpt_header(ss:Int,my_lba:Int,alt_lba:Int,first_usable:Int,last_usable:Int,disk_guid:Bytes,entries_lba:Int,num_entries:Int,entry_size:Int,entries_crc:Int)->Bytes{
+var h:Buf[U8]=Buf.new(ss)
+// "EFI PART"
+h[0]=0x45.to[U8]()
+h[1]=0x46.to[U8]()
+h[2]=0x49.to[U8]()
+h[3]=0x20.to[U8]()
+h[4]=0x50.to[U8]()
+h[5]=0x41.to[U8]()
+h[6]=0x52.to[U8]()
+h[7]=0x54.to[U8]()
+put_u32(mut h,8,0x00010000)
+put_u32(mut h,12,92)
+put_u32(mut h,16,0)
+put_u32(mut h,20,0)
+put_u64(mut h,24,my_lba)
+put_u64(mut h,32,alt_lba)
+put_u64(mut h,40,first_usable)
+put_u64(mut h,48,last_usable)
+copy_bytes_into(mut h,56,disk_guid,0,16)
+put_u64(mut h,72,entries_lba)
+put_u32(mut h,80,num_entries)
+put_u32(mut h,84,entry_size)
+put_u32(mut h,88,entries_crc)
+let hcrc=crc32_skip4(h.to_bytes(),0,92,16)
+put_u32(mut h,16,hcrc)
+h.to_bytes()
+}
+fn put_gpt_entry(mut entries:Buf[U8],slot:Int,entry_size:Int,type_g:List[Int],part_g:List[Int],first_lba:Int,last_lba:Int,name:Str){
+let off=slot*entry_size
+put_guid(mut entries,off,type_g)
+put_guid(mut entries,off+16,part_g)
+put_u64(mut entries,off+32,first_lba)
+put_u64(mut entries,off+40,last_lba)
+put_u64(mut entries,off+48,0)
+encode_utf16le_name(mut entries,off+56,72,name)
+}
+struct Gap{
+first_lba:Int
+last_lba:Int
+sectors:Int
+}
+fn align_up_int(v:Int,a:Int)->Int{
+if a<=1{
+return v
+}
+let r=v%a
+if r==0{v}else{v+(a-r)}
+}
+fn align_down_int(v:Int,a:Int)->Int{
+if a<=1{
+return v
+}
+v-(v%a)
+}
+/// Finds all 1 MiB-aligned free gaps inside `[first_usable..last_usable]` not covered by any partition.
+fn find_free_gaps(gpt:GptInfo)->List[Gap]{
+// Sort occupied ranges by first_lba (simple insertion sort; <= 1024 entries)
+var starts:List[Int]=[]
+var ends:List[Int]=[]
+for p in gpt.parts{
+starts.push(p.first_lba)
+ends.push(p.last_lba)
+}
+let n=starts.len()
+for i in 1..n{
+let ks=starts[i]
+let ke=ends[i]
+var j=i-1
+while j>=0 and starts[j]>ks{
+starts[j+1]=starts[j]
+ends[j+1]=ends[j]
+j-=1
+}
+starts[j+1]=ks
+ends[j+1]=ke
+}
+let align_sec=ONE_MIB/gpt.sector_size
+var gaps:List[Gap]=[]
+var cur=gpt.first_usable
+for i in 0..n{
+if starts[i]>cur{
+let g_start=align_up_int(cur,align_sec)
+let g_end=starts[i]-1
+if g_end>=g_start{
+gaps.push(Gap{first_lba:g_start,last_lba:g_end,sectors:g_end-g_start+1})
+}
+}
+if ends[i]+1>cur{
+cur=ends[i]+1
+}
+}
+if gpt.last_usable>=cur{
+let g_start=align_up_int(cur,align_sec)
+let g_end=gpt.last_usable
+if g_end>=g_start{
+gaps.push(Gap{first_lba:g_start,last_lba:g_end,sectors:g_end-g_start+1})
+}
+}
+gaps
+}
+fn find_empty_gpt_slot(gpt:GptInfo)->Opt[Int]{
+for i in 0..gpt.num_entries{
+if guid_is_zero(gpt.raw_entries,i*gpt.entry_size){
+return some(i)
+}
+}
+none
+}
+// ------------------------------------------------------------------ FAT32 reader & non-destructive writer
+struct Fat32{
+part_off:Int
+part_len:Int
+bytes_per_sec:Int
+sec_per_clus:Int
+rsvd_sec:Int
+num_fats:Int
+fat_sz:Int
+root_clus:Int
+fs_info_sec:Int
+data_start_sec:Int
+total_clusters:Int
+clus_bytes:Int
+}
+fn fat_clus_off(f:Fat32,c:Int)->Int{
+f.part_off+(f.data_start_sec+(c-2)*f.sec_per_clus)*f.bytes_per_sec
+}
+fn fat_entry_off(f:Fat32,fat_idx:Int,c:Int)->Int{
+f.part_off+(f.rsvd_sec+fat_idx*f.fat_sz)*f.bytes_per_sec+c*4
+}
+fn parse_fat32(d:Disk,part_off:Int,part_len:Int)->Res[Fat32,Str]!fs{
+if part_len<512{
+return err("fat32: partition smaller than 512 bytes")
+}
+let bpb=disk_read(d,part_off,512)?
+if bpb[510]!=0x55 or bpb[511]!=0xAA{
+return err("fat32: missing 0x55AA boot signature")
+}
+let bps=b_u16(bpb,11)
+if bps!=512 and bps!=1024 and bps!=2048 and bps!=4096{
+return err("fat32: invalid BytsPerSec={bps}")
+}
+let spc=b_u8(bpb,13)
+if spc<1 or spc>128 or not is_pow2(spc){
+return err("fat32: invalid SecPerClus={spc}")
+}
+let rsvd=b_u16(bpb,14)
+let nfats=b_u8(bpb,16)
+let root_ent=b_u16(bpb,17)
+let tot16=b_u16(bpb,19)
+let fat16=b_u16(bpb,22)
+let tot32=b_u32(bpb,32)
+let fat32=b_u32(bpb,36)
+let root_clus=b_u32(bpb,44)
+let fsi=b_u16(bpb,48)
+if rsvd<1 or nfats<1 or nfats>2 or root_ent!=0 or tot16!=0 or fat16!=0 or fat32==0{
+return err("fat32: not a valid FAT32 BPB")
+}
+let tot_sec=tot32
+let data_start=rsvd+nfats*fat32
+if tot_sec<=data_start{
+return err("fat32: total sectors {tot_sec} <= data start {data_start}")
+}
+if tot_sec*bps>part_len{
+return err("fat32: BPB volume size {tot_sec*bps} exceeds partition size {part_len}")
+}
+let data_sec=tot_sec-data_start
+let total_clus=data_sec/spc
+if total_clus<65525{
+return err("fat32: cluster count {total_clus} < 65525 (not FAT32)")
+}
+if root_clus<2 or root_clus>=total_clus+2{
+return err("fat32: invalid RootClus={root_clus}")
+}
+ok(Fat32{
+part_off:part_off,
+part_len:part_len,
+bytes_per_sec:bps,
+sec_per_clus:spc,
+rsvd_sec:rsvd,
+num_fats:nfats,
+fat_sz:fat32,
+root_clus:root_clus,
+fs_info_sec:fsi,
+data_start_sec:data_start,
+total_clusters:total_clus,
+clus_bytes:spc*bps
+})
+}
+fn fat_read_table(d:Disk,f:Fat32)->Res[Bytes,Str]!fs{
+let sz=f.fat_sz*f.bytes_per_sec
+disk_read(d,f.part_off+f.rsvd_sec*f.bytes_per_sec,sz)
+}
+fn fat_next(fat:Bytes,c:Int)->Int{
+let off=c*4
+if off<0 or off+4>fat.len(){
+return 0x0FFFFFFF
+}
+b_u32(fat,off)&0x0FFFFFFF
+}
+fn fat_is_eoc(v:Int)->Bool{
+v>=0x0FFFFFF8
+}
+fn fat_follow_chain(fat:Bytes,f:Fat32,start:Int)->Res[List[Int],Str]{
+if start<2 or start>=f.total_clusters+2{
+return err("fat32: invalid start cluster {start}")
+}
+var chain:List[Int]=[]
+var cur=start
+let limit=f.total_clusters
+var steps=0
+while steps<=limit{
+chain.push(cur)
+let nxt=fat_next(fat,cur)
+if fat_is_eoc(nxt){
+return ok(chain)
+}
+if nxt<2 or nxt>=f.total_clusters+2{
+return err("fat32: broken cluster chain at {cur} -> {nxt}")
+}
+cur=nxt
+steps+=1
+}
+err("fat32: cyclic cluster chain starting at {start}")
+}
+fn fat_read_chain(d:Disk,fat:Bytes,f:Fat32,start:Int,max_bytes:Int)->Res[Bytes,Str]!fs{
+let chain=fat_follow_chain(fat,f,start)?
+let total=if max_bytes<0{chain.len()*f.clus_bytes}else{max_bytes}
+var out:Buf[U8]=Buf.new(total)
+var written=0
+for c in chain{
+if written>=total{
+break
+}
+let need=if total-written<f.clus_bytes{total-written}else{f.clus_bytes}
+let clus_data=disk_read(d,fat_clus_off(f,c),need)?
+copy_bytes_into(mut out,written,clus_data,0,need)
+written+=need
+}
+ok(out.to_bytes())
+}
+fn fat_hash_chain(d:Disk,fat:Bytes,f:Fat32,start:Int,file_size:Int)->Res[Str,Str]!fs{
+if file_size==0{
+return ok(hash.sha256_bytes(Bytes.of([])).hex())
+}
+let chain=fat_follow_chain(fat,f,start)?
+var h=crypto.hasher(crypto.Hash.Sha256)
+var rem=file_size
+for c in chain{
+if rem<=0{
+break
+}
+let step=if rem<f.clus_bytes{rem}else{f.clus_bytes}
+let clus_data=disk_read(d,fat_clus_off(f,c),step)?
+h.update(clus_data)
+rem-=step
+}
+if rem>0{
+return err("fat32: file size {file_size} exceeds cluster chain length")
+}
+ok(h.digest().hex())
+}
+fn fat_short_name(dir:Bytes,off:Int)->Str{
+var base=""
+var i=7
+while i>=0 and b_u8(dir,off+i)==32{
+i-=1
+}
+for k in 0..(i+1){
+base=base+"{Char.from_code(b_u8(dir,off+k))}"
+}
+var ext=""
+var j=2
+while j>=0 and b_u8(dir,off+8+j)==32{
+j-=1
+}
+for k in 0..(j+1){
+ext=ext+"{Char.from_code(b_u8(dir,off+8+k))}"
+}
+if ext.is_empty(){
+base
+}else{
+"{base}.{ext}"
+}
+}
+fn lfn_checksum_at(dir:Bytes,off:Int)->Int{
+var chk=0
+for i in 0..11{
+chk=(((chk&1)<<7)+(chk>>1)+b_u8(dir,off+i))&255
+}
+chk
+}
+fn lfn_checksum_bytes(short11:Bytes)->Int{
+var chk=0
+for i in 0..11{
+chk=(((chk&1)<<7)+(chk>>1)+b_u8(short11,i))&255
+}
+chk
+}
+fn lfn_extract_part(dir:Bytes,off:Int)->Str{
+let offsets=[1,3,5,7,9,14,16,18,20,22,24,28,30]
+var s=""
+for ro in offsets{
+let u=b_u16(dir,off+ro)
+if u==0 or u==0xFFFF{
+break
+}
+if u>=32 and u<127{
+s=s+"{Char.from_code(u)}"
+}else{
+s=s+"?"
+}
+}
+s
+}
+struct EspFileInfo{
+path:Str
+size:Int
+sha256:Str
+is_siqod:Bool
+}
+fn is_siqod_esp_path(p:Str)->Bool{
+let up=ascii_upper(p)
+up=="\\EFI\\SIQOD"or up.starts_with("\\EFI\\SIQOD\\")
+}
+fn fat_walk_dir(d:Disk,fat:Bytes,f:Fat32,clus:Int,prefix:Str,depth:Int,mut out:List[EspFileInfo])->Res[(),Str]!fs{
+if depth>24{
+return err("fat32: directory nesting too deep")
+}
+let dir_data=fat_read_chain(d,fat,f,clus,-1)?
+let n=dir_data.len()
+var off=0
+var lfn_parts:List[Str]=[]
+var lfn_chk=-1
+while off+32<=n{
+let first=b_u8(dir_data,off)
+if first==0{
+break
+}
+if first==0xE5{
+lfn_parts=[]
+lfn_chk=-1
+off+=32
+continue
+}
+let attr=b_u8(dir_data,off+11)
+if attr==0x0F{
+let seq=first&0x1F
+let chk=b_u8(dir_data,off+13)
+let part=lfn_extract_part(dir_data,off)
+if(first&0x40)!=0{
+lfn_parts=[part]
+lfn_chk=chk
+}else if lfn_chk==chk and seq>=1{
+lfn_parts.push(part)
+}else{
+lfn_parts=[]
+lfn_chk=-1
+}
+off+=32
+continue
+}
+if(attr&0x08)!=0{
+lfn_parts=[]
+lfn_chk=-1
+off+=32
+continue
+}
+var name=""
+if not lfn_parts.is_empty()and lfn_chk==lfn_checksum_at(dir_data,off){
+var idx=lfn_parts.len()-1
+while idx>=0{
+name=name+lfn_parts[idx]
+idx-=1
+}
+}else{
+name=fat_short_name(dir_data,off)
+}
+lfn_parts=[]
+lfn_chk=-1
+if name=="."or name==".."{
+off+=32
+continue
+}
+let hi=b_u16(dir_data,off+20)
+let lo=b_u16(dir_data,off+26)
+let cl=(hi<<16)|lo
+let fsize=b_u32(dir_data,off+28)
+let full=if prefix=="\\"{
+"\\{name}"
+}else{
+"{prefix}\\{name}"
+}
+if(attr&0x10)!=0{
+if cl>=2{
+fat_walk_dir(d,fat,f,cl,full,depth+1,mut out)?
+}
+}else{
+let digest=if fsize==0 or cl==0{
+hash.sha256_bytes(Bytes.of([])).hex()
+}else{
+fat_hash_chain(d,fat,f,cl,fsize)?
+}
+out.push(EspFileInfo{
+path:full,
+size:fsize,
+sha256:digest,
+is_siqod:is_siqod_esp_path(full)
+})
+}
+off+=32
+}
+ok(())
+}
+fn fat_list_all_files(d:Disk,f:Fat32)->Res[List[EspFileInfo],Str]!fs{
+let fat=fat_read_table(d,f)?
+var out:List[EspFileInfo]=[]
+fat_walk_dir(d,fat,f,f.root_clus,"\\",0,mut out)?
+ok(out)
+}
+fn fat_count_free_clusters(d:Disk,f:Fat32)->Res[Int,Str]!fs{
+let fat=fat_read_table(d,f)?
+var free_cnt=0
+let max_c=f.total_clusters+2
+for c in 2..max_c{
+if fat_next(fat,c)==0{
+free_cnt+=1
+}
+}
+ok(free_cnt)
+}
+fn is_valid_83_char(code:Int)->Bool{
+(code>=65 and code<=90)or(code>=48 and code<=57)or code==95 or code==45 or code==36 or code==126
+}
+fn is_83_name(name:Str)->Bool{
+var dot=-1
+var dots=0
+var i=0
+for c in name.chars(){
+if c=='.'{
+dot=i
+dots+=1
+}
+i+=1
+}
+if dots>1{
+return false
+}
+let up=ascii_upper(name)
+let base=if dot>=0{up.byte_slice(0,dot)}else{up}
+let ext=if dot>=0{up.byte_slice(dot+1,up.byte_len())}else{""}
+if base.len()<1 or base.len()>8 or ext.len()>3{
+return false
+}
+for c in base.chars(){
+if not is_valid_83_char(c.code()){
+return false
+}
+}
+for c in ext.chars(){
+if not is_valid_83_char(c.code()){
+return false
+}
+}
+true
+}
+fn make_short11(name:Str,seq_num:Int)->Bytes{
+var dot=-1
+var i=0
+for c in name.chars(){
+if c=='.'{
+dot=i
+}
+i+=1
+}
+let up=ascii_upper(name)
+let raw_base=if dot>=0{up.byte_slice(0,dot)}else{up}
+let raw_ext=if dot>=0{up.byte_slice(dot+1,up.byte_len())}else{""}
+var clean_base=""
+for c in raw_base.chars(){
+if is_valid_83_char(c.code()){
+clean_base=clean_base+"{c}"
+}
+}
+var clean_ext=""
+for c in raw_ext.chars(){
+if is_valid_83_char(c.code()){
+clean_ext=clean_ext+"{c}"
+}
+}
+if clean_ext.byte_len()>3{
+clean_ext=clean_ext.byte_slice(0,3)
+}
+var b8=clean_base
+if not is_83_name(name){
+let suf="~{seq_num}"
+let keep=8-suf.byte_len()
+if b8.byte_len()>keep{
+b8=b8.byte_slice(0,keep)
+}
+b8=b8+suf
+}
+var out:Buf[U8]=Buf.new(11)
+for k in 0..11{
+out[k]=32.to[U8]()
+}
+var bi=0
+for c in b8.chars(){
+if bi>=8{
+break
+}
+out[bi]=c.code().to[U8]()
+bi+=1
+}
+var ei=0
+for c in clean_ext.chars(){
+if ei>=3{
+break
+}
+out[8+ei]=c.code().to[U8]()
+ei+=1
+}
+out.to_bytes()
+}
+fn make_dirent_bytes(short11:Bytes,attr:Int,clus:Int,size:Int)->Bytes{
+var e:Buf[U8]=Buf.new(32)
+copy_bytes_into(mut e,0,short11,0,11)
+e[11]=attr.to[U8]()
+put_u16(mut e,20,(clus>>16)&65535)
+put_u16(mut e,26,clus&65535)
+put_u32(mut e,28,size)
+e.to_bytes()
+}
+fn make_lfn_bytes(long_name:Str,short11:Bytes)->Bytes{
+let chk=lfn_checksum_bytes(short11)
+var units:List[Int]=[]
+for c in long_name.chars(){
+units.push(c.code())
+}
+if units.len()%13!=0{
+units.push(0)
+while units.len()%13!=0{
+units.push(0xFFFF)
+}
+}
+let nchunks=units.len()/13
+var out:Buf[U8]=Buf.new(nchunks*32)
+let offsets=[1,3,5,7,9,14,16,18,20,22,24,28,30]
+var dst=0
+var idx=nchunks-1
+while idx>=0{
+let seq=(idx+1)|(if idx==nchunks-1{0x40}else{0})
+out[dst]=seq.to[U8]()
+out[dst+11]=0x0F.to[U8]()
+out[dst+12]=0.to[U8]()
+out[dst+13]=chk.to[U8]()
+put_u16(mut out,dst+26,0)
+for k in 0..13{
+put_u16(mut out,dst+offsets[k],units[idx*13+k])
+}
+dst+=32
+idx-=1
+}
+out.to_bytes()
+}
+fn fat_find_entry_in_dir(d:Disk,fat:Bytes,f:Fat32,dir_clus:Int,target_upper:Str)->Res[Opt[(Int,Int,Int)],Str]!fs{
+// Returns some((cluster, attr, size)) if found
+let dir_data=fat_read_chain(d,fat,f,dir_clus,-1)?
+let n=dir_data.len()
+var off=0
+var lfn_parts:List[Str]=[]
+var lfn_chk=-1
+while off+32<=n{
+let first=b_u8(dir_data,off)
+if first==0{
+break
+}
+if first==0xE5{
+lfn_parts=[]
+lfn_chk=-1
+off+=32
+continue
+}
+let attr=b_u8(dir_data,off+11)
+if attr==0x0F{
+let seq=first&0x1F
+let chk=b_u8(dir_data,off+13)
+let part=lfn_extract_part(dir_data,off)
+if(first&0x40)!=0{
+lfn_parts=[part]
+lfn_chk=chk
+}else if lfn_chk==chk and seq>=1{
+lfn_parts.push(part)
+}else{
+lfn_parts=[]
+lfn_chk=-1
+}
+off+=32
+continue
+}
+if(attr&0x08)!=0{
+lfn_parts=[]
+lfn_chk=-1
+off+=32
+continue
+}
+var name=""
+if not lfn_parts.is_empty()and lfn_chk==lfn_checksum_at(dir_data,off){
+var idx=lfn_parts.len()-1
+while idx>=0{
+name=name+lfn_parts[idx]
+idx-=1
+}
+}else{
+name=fat_short_name(dir_data,off)
+}
+lfn_parts=[]
+lfn_chk=-1
+if ascii_upper(name)==target_upper{
+let cl=(b_u16(dir_data,off+20)<<16)|b_u16(dir_data,off+26)
+let sz=b_u32(dir_data,off+28)
+return ok(some((cl,attr,sz)))
+}
+off+=32
+}
+ok(none)
+}
+fn fat_set_entry_buf(mut fat:Buf[U8],c:Int,val:Int){
+let off=c*4
+let old=b_u32(fat.to_bytes(),off)
+let merged=(old&0xF0000000)|(val&0x0FFFFFFF)
+put_u32(mut fat,off,merged)
+}
+fn fat_alloc_clusters(mut fat:Buf[U8],f:Fat32,count:Int,mut hint:Int)->Res[List[Int],Str]{
+if count<=0{
+return ok([])
+}
+var alloc:List[Int]=[]
+let max_c=f.total_clusters+2
+var c=if hint>=2 and hint<max_c{hint}else{2}
+var scanned=0
+while alloc.len()<count and scanned<f.total_clusters{
+let off=c*4
+let cur=(fat[off].to[Int]()|(fat[off+1].to[Int]()<<8)|(fat[off+2].to[Int]()<<16)|(fat[off+3].to[Int]()<<24))&0x0FFFFFFF
+if cur==0{
+alloc.push(c)
+}
+c+=1
+if c>=max_c{
+c=2
+}
+scanned+=1
+}
+if alloc.len()<count{
+return err("fat32: insufficient free clusters (need {count}, found {alloc.len()})")
+}
+hint=c
+for i in 0..count{
+let cl=alloc[i]
+let nxt=if i+1==count{0x0FFFFFFF}else{alloc[i+1]}
+let off=cl*4
+let top=fat[off+3].to[Int]()&0xF0
+fat[off]=(nxt&255).to[U8]()
+fat[off+1]=((nxt>>8)&255).to[U8]()
+fat[off+2]=((nxt>>16)&255).to[U8]()
+fat[off+3]=(top|((nxt>>24)&15)).to[U8]()
+}
+ok(alloc)
+}
+fn fat_write_chain(mut d:Disk,f:Fat32,chain:List[Int],payload:Bytes)->Res[(),Str]!fs{
+let n=payload.len()
+var pos=0
+for c in chain{
+var buf:Buf[U8]=Buf.new(f.clus_bytes)
+if pos<n{
+let step=if n-pos<f.clus_bytes{n-pos}else{f.clus_bytes}
+copy_bytes_into(mut buf,0,payload,pos,step)
+pos+=step
+}
+disk_write(mut d,fat_clus_off(f,c),buf.to_bytes())?
+}
+ok(())
+}
+/// Appends `entry_bytes` (multiple of 32 bytes) into a free slot (0x00) of `dir_clus` without
+/// touching any existing directory entry. Extends the directory chain with a new free cluster if needed.
+fn fat_append_dirent(mut d:Disk,mut fat:Buf[U8],f:Fat32,dir_clus:Int,entry_bytes:Bytes,mut hint:Int)->Res[(),Str]!fs{
+let fat_ro=fat.to_bytes()
+let chain=fat_follow_chain(fat_ro,f,dir_clus)?
+let need=entry_bytes.len()
+// Scan existing clusters for a contiguous block of 0x00 slots at the end of the directory
+for c in chain{
+let cdata=disk_read(d,fat_clus_off(f,c),f.clus_bytes)?
+var off=0
+while off+32<=f.clus_bytes{
+if cdata[off]==0{
+if off+need<=f.clus_bytes{
+var updated:Buf[U8]=Buf.new(f.clus_bytes)
+copy_bytes_into(mut updated,0,cdata,0,f.clus_bytes)
+copy_bytes_into(mut updated,off,entry_bytes,0,need)
+disk_write(mut d,fat_clus_off(f,c),updated.to_bytes())?
+return ok(())
+}
+break
+}
+off+=32
+}
+}
+// Need to extend directory chain by 1 cluster
+let extra=fat_alloc_clusters(mut fat,f,1,mut hint)?
+let new_c=extra[0]
+let last_c=chain[chain.len()-1]
+let off=last_c*4
+let top=fat[off+3].to[Int]()&0xF0
+fat[off]=(new_c&255).to[U8]()
+fat[off+1]=((new_c>>8)&255).to[U8]()
+fat[off+2]=((new_c>>16)&255).to[U8]()
+fat[off+3]=(top|((new_c>>24)&15)).to[U8]()
+var buf:Buf[U8]=Buf.new(f.clus_bytes)
+copy_bytes_into(mut buf,0,entry_bytes,0,need)
+disk_write(mut d,fat_clus_off(f,new_c),buf.to_bytes())?
+ok(())
+}
+fn fat_make_empty_dir_bytes(self_clus:Int,parent_clus:Int)->Bytes{
+var dot11:Buf[U8]=Buf.new(11)
+var dotdot11:Buf[U8]=Buf.new(11)
+for i in 0..11{
+dot11[i]=32.to[U8]()
+dotdot11[i]=32.to[U8]()
+}
+dot11[0]=46.to[U8]()
+dotdot11[0]=46.to[U8]()
+dotdot11[1]=46.to[U8]()
+let d1=make_dirent_bytes(dot11.to_bytes(),0x10,self_clus,0)
+let d2=make_dirent_bytes(dotdot11.to_bytes(),0x10,parent_clus,0)
+Bytes.join_all([d1,d2])
+}
+fn fat_sync_tables(mut d:Disk,f:Fat32,fat_bytes:Bytes)->Res[(),Str]!fs{
+for fi in 0..f.num_fats{
+disk_write(mut d,f.part_off+(f.rsvd_sec+fi*f.fat_sz)*f.bytes_per_sec,fat_bytes)?
+}
+// Invalidate FSInfo free-count hint so firmware/OS recomputes accurately
+if f.fs_info_sec>0 and f.fs_info_sec<f.rsvd_sec{
+let fsi_off=f.part_off+f.fs_info_sec*f.bytes_per_sec
+let fsi_cur=disk_read(d,fsi_off,512)?
+if b_u32(fsi_cur,0)==0x41615252 and b_u32(fsi_cur,484)==0x61417272{
+var fsi:Buf[U8]=Buf.new(512)
+copy_bytes_into(mut fsi,0,fsi_cur,0,512)
+put_u32(mut fsi,488,0xFFFFFFFF)
+put_u32(mut fsi,492,0xFFFFFFFF)
+disk_write(mut d,fsi_off,fsi.to_bytes())?
+}
+}
+ok(())
+}
+struct PayloadFile{
+name:Str
+data:Bytes
+}
+fn clusters_needed_for(f:Fat32,siqod_files:List[PayloadFile],elf_files:List[PayloadFile])->Int{
+// Reserve clusters for: EFI dir (if needed, 1) + Siqod dir (2) + SQDIR001 dir (2) + extension margin (2) + all payloads
+var total=7
+for pf in siqod_files{
+let c=if pf.data.len()==0{1}else{(pf.data.len()+f.clus_bytes-1)/f.clus_bytes}
+total+=c
+}
+for ef in elf_files{
+let c=if ef.data.len()==0{1}else{(ef.data.len()+f.clus_bytes-1)/f.clus_bytes}
+total+=c
+}
+total
+}
+/// Non-destructively installs SiqodOS files ONLY under `\EFI\Siqod\` on an existing FAT32 ESP.
+/// Refuses if `\EFI\Siqod` already exists (to avoid clobbering without explicit upgrade) or if
+/// free space is insufficient. Never modifies any foreign directory entry or foreign cluster.
+fn fat_install_into_existing_esp(mut d:Disk,f:Fat32,siqod_files:List[PayloadFile],elf_files:List[PayloadFile])->Res[(),Str]!fs{
+let free_c=fat_count_free_clusters(d,f)?
+let need_c=clusters_needed_for(f,siqod_files,elf_files)
+if free_c<need_c{
+return err("ESP out of free space: need {need_c} clusters ({need_c*f.clus_bytes} bytes), have {free_c} clusters ({free_c*f.clus_bytes} bytes)")
+}
+let fat_orig=fat_read_table(d,f)?
+var fat:Buf[U8]=Buf.new(fat_orig.len())
+copy_bytes_into(mut fat,0,fat_orig,0,fat_orig.len())
+var hint=2
+// 1. Find or create \EFI in root directory
+let efi_clus=match fat_find_entry_in_dir(d,fat.to_bytes(),f,f.root_clus,"EFI")?{
+some(e)=>{
+if(e.1&0x10)==0{
+return err("ESP root contains a non-directory entry named EFI")
+}
+e.0
+}
+none=>{
+let cl=fat_alloc_clusters(mut fat,f,1,mut hint)?
+let c0=cl[0]
+fat_write_chain(mut d,f,cl,fat_make_empty_dir_bytes(c0,0))?
+let efi11=make_short11("EFI",1)
+fat_append_dirent(mut d,mut fat,f,f.root_clus,make_dirent_bytes(efi11,0x10,c0,0),mut hint)?
+c0
+}
+}
+// 2. Ensure \EFI\Siqod does not already exist as a regular file; if absent create it
+let siqod_clus=match fat_find_entry_in_dir(d,fat.to_bytes(),f,efi_clus,"SIQOD")?{
+some(e)=>{
+if(e.1&0x10)==0{
+return err("ESP \\EFI contains a non-directory entry named Siqod")
+}
+return err("ESP already contains \\EFI\\Siqod (re-install over existing Siqod directory not supported yet)")
+}
+none=>{
+let cl=fat_alloc_clusters(mut fat,f,1,mut hint)?
+let c0=cl[0]
+fat_write_chain(mut d,f,cl,fat_make_empty_dir_bytes(c0,efi_clus))?
+let s11=make_short11("SIQOD",1)
+let lfn=make_lfn_bytes("Siqod",s11)
+let de=make_dirent_bytes(s11,0x10,c0,0)
+fat_append_dirent(mut d,mut fat,f,efi_clus,Bytes.join_all([lfn,de]),mut hint)?
+c0
+}
+}
+// 3. Write all top-level \EFI\Siqod\<file> payloads
+var seq=1
+for pf in siqod_files{
+let nclus=if pf.data.len()==0{1}else{(pf.data.len()+f.clus_bytes-1)/f.clus_bytes}
+let cl=fat_alloc_clusters(mut fat,f,nclus,mut hint)?
+fat_write_chain(mut d,f,cl,pf.data)?
+let s11=make_short11(pf.name,seq)
+seq+=1
+let de=make_dirent_bytes(s11,0x20,cl[0],pf.data.len())
+let entry=if is_83_name(pf.name){de}else{Bytes.join_all([make_lfn_bytes(pf.name,s11),de])}
+fat_append_dirent(mut d,mut fat,f,siqod_clus,entry,mut hint)?
+}
+// 4. Write optional \EFI\Siqod\SQDIR001\<name>.elf payloads
+if not elf_files.is_empty(){
+let sq_cl=fat_alloc_clusters(mut fat,f,1,mut hint)?
+let sq0=sq_cl[0]
+fat_write_chain(mut d,f,sq_cl,fat_make_empty_dir_bytes(sq0,siqod_clus))?
+let sq11=make_short11("SQDIR001",1)
+fat_append_dirent(mut d,mut fat,f,siqod_clus,make_dirent_bytes(sq11,0x10,sq0,0),mut hint)?
+var eseq=1
+for ef in elf_files{
+let nclus=if ef.data.len()==0{1}else{(ef.data.len()+f.clus_bytes-1)/f.clus_bytes}
+let cl=fat_alloc_clusters(mut fat,f,nclus,mut hint)?
+fat_write_chain(mut d,f,cl,ef.data)?
+let s11=make_short11(ef.name,eseq)
+eseq+=1
+let de=make_dirent_bytes(s11,0x20,cl[0],ef.data.len())
+let entry=if is_83_name(ef.name){de}else{Bytes.join_all([make_lfn_bytes(ef.name,s11),de])}
+fat_append_dirent(mut d,mut fat,f,sq0,entry,mut hint)?
+}
+}
+// 5. Commit updated FAT tables & FSInfo
+fat_sync_tables(mut d,f,fat.to_bytes())
+}
+/// Formats a brand-new FAT32 ESP on an empty disk (or newly allocated ESP gap) and populates:
+///   \EFI\BOOT\BOOTX64.EFI  (default UEFI fallback path)
+///   \EFI\Siqod\BOOTX64.EFI (SiqodOS primary path)
+///   \EFI\Siqod\MANIFEST.TXT
+///   \SQDIR001\<name>.elf   (for direct kernel preload on fresh disk)
+fn fat_create_fresh_esp(mut d:Disk,part_lba:Int,part_sectors:Int,ss:Int,kernel_bytes:Bytes,manifest_bytes:Bytes,elf_files:List[PayloadFile])->Res[(),Str]!fs{
+let part_off=part_lba*ss
+let reserved=32
+let num_fats=2
+let entries_per_sec=ss/4
+let fat_sz=(part_sectors+entries_per_sec-1)/entries_per_sec+2
+let data_sec0=reserved+num_fats*fat_sz
+let total_clusters=part_sectors-data_sec0
+if total_clusters<65525{
+return err("fresh ESP too small for FAT32 ({total_clusters} clusters < 65525)")
+}
+// Zero metadata area (reserved + FATs + first 16 data sectors)
+disk_zero_range(mut d,part_off,(data_sec0+16)*ss)?
+// Build BPB
+var bpb:Buf[U8]=Buf.new(ss)
+bpb[0]=0xEB.to[U8]()
+bpb[1]=0x58.to[U8]()
+bpb[2]=0x90.to[U8]()
+let oem="SIQODOS "
+var oi=0
+for c in oem.chars(){
+bpb[3+oi]=c.code().to[U8]()
+oi+=1
+}
+put_u16(mut bpb,11,ss)
+bpb[13]=1.to[U8]()
+put_u16(mut bpb,14,reserved)
+bpb[16]=num_fats.to[U8]()
+put_u16(mut bpb,17,0)
+put_u16(mut bpb,19,0)
+bpb[21]=0xF8.to[U8]()
+put_u16(mut bpb,22,0)
+put_u16(mut bpb,24,63)
+put_u16(mut bpb,26,255)
+put_u32(mut bpb,28,part_lba)
+put_u32(mut bpb,32,part_sectors)
+put_u32(mut bpb,36,fat_sz)
+put_u16(mut bpb,40,0)
+put_u16(mut bpb,42,0)
+put_u32(mut bpb,44,2)
+put_u16(mut bpb,48,1)
+put_u16(mut bpb,50,6)
+bpb[64]=0x80.to[U8]()
+bpb[66]=0x29.to[U8]()
+put_u32(mut bpb,67,0x51C0D025)
+let vol="SIQODOS ESP"
+var vi=0
+for c in vol.chars(){
+bpb[71+vi]=c.code().to[U8]()
+vi+=1
+}
+let fst="FAT32   "
+var fi=0
+for c in fst.chars(){
+bpb[82+fi]=c.code().to[U8]()
+fi+=1
+}
+bpb[510]=0x55.to[U8]()
+bpb[511]=0xAA.to[U8]()
+let bpb_bytes=bpb.to_bytes()
+disk_write(mut d,part_off,bpb_bytes)?
+disk_write(mut d,part_off+6*ss,bpb_bytes)?
+// Build FSInfo
+var fsi:Buf[U8]=Buf.new(ss)
+put_u32(mut fsi,0,0x41615252)
+put_u32(mut fsi,484,0x61417272)
+put_u32(mut fsi,488,0xFFFFFFFF)
+put_u32(mut fsi,492,0xFFFFFFFF)
+fsi[510]=0x55.to[U8]()
+fsi[511]=0xAA.to[U8]()
+disk_write(mut d,part_off+ss,fsi.to_bytes())?
+// Initialize FAT
+var fat:Buf[U8]=Buf.new(fat_sz*ss)
+put_u32(mut fat,0,0x0FFFFFF8)
+put_u32(mut fat,4,0x0FFFFFFF)
+put_u32(mut fat,8,0x0FFFFFFF) // cluster 2 = root dir
+let f=Fat32{
+part_off:part_off,
+part_len:part_sectors*ss,
+bytes_per_sec:ss,
+sec_per_clus:1,
+rsvd_sec:reserved,
+num_fats:num_fats,
+fat_sz:fat_sz,
+root_clus:2,
+fs_info_sec:1,
+data_start_sec:data_sec0,
+total_clusters:total_clusters,
+clus_bytes:ss
+}
+// Write empty root directory at cluster 2 and sync initial FAT
+disk_write(mut d,fat_clus_off(f,2),make_zero_bytes(ss))?
+var hint=3
+// Create \EFI, \EFI\BOOT, \EFI\Siqod, and optionally \SQDIR001
+let efi_cl=fat_alloc_clusters(mut fat,f,1,mut hint)?
+let efi_c=efi_cl[0]
+fat_write_chain(mut d,f,efi_cl,fat_make_empty_dir_bytes(efi_c,0))?
+fat_append_dirent(mut d,mut fat,f,2,make_dirent_bytes(make_short11("EFI",1),0x10,efi_c,0),mut hint)?
+let boot_cl=fat_alloc_clusters(mut fat,f,1,mut hint)?
+let boot_c=boot_cl[0]
+fat_write_chain(mut d,f,boot_cl,fat_make_empty_dir_bytes(boot_c,efi_c))?
+fat_append_dirent(mut d,mut fat,f,efi_c,make_dirent_bytes(make_short11("BOOT",1),0x10,boot_c,0),mut hint)?
+let siq_cl=fat_alloc_clusters(mut fat,f,1,mut hint)?
+let siq_c=siq_cl[0]
+fat_write_chain(mut d,f,siq_cl,fat_make_empty_dir_bytes(siq_c,efi_c))?
+let siq11=make_short11("SIQOD",1)
+fat_append_dirent(mut d,mut fat,f,efi_c,Bytes.join_all([make_lfn_bytes("Siqod",siq11),make_dirent_bytes(siq11,0x10,siq_c,0)]),mut hint)?
+// Write BOOTX64.EFI into \EFI\BOOT and \EFI\Siqod
+let k_clus=if kernel_bytes.len()==0{1}else{(kernel_bytes.len()+ss-1)/ss}
+let kb_cl=fat_alloc_clusters(mut fat,f,k_clus,mut hint)?
+fat_write_chain(mut d,f,kb_cl,kernel_bytes)?
+fat_append_dirent(mut d,mut fat,f,boot_c,make_dirent_bytes(make_short11("BOOTX64.EFI",1),0x20,kb_cl[0],kernel_bytes.len()),mut hint)?
+let ks_cl=fat_alloc_clusters(mut fat,f,k_clus,mut hint)?
+fat_write_chain(mut d,f,ks_cl,kernel_bytes)?
+fat_append_dirent(mut d,mut fat,f,siq_c,make_dirent_bytes(make_short11("BOOTX64.EFI",1),0x20,ks_cl[0],kernel_bytes.len()),mut hint)?
+// Write \EFI\Siqod\MANIFEST.TXT
+let m_clus=if manifest_bytes.len()==0{1}else{(manifest_bytes.len()+ss-1)/ss}
+let ms_cl=fat_alloc_clusters(mut fat,f,m_clus,mut hint)?
+fat_write_chain(mut d,f,ms_cl,manifest_bytes)?
+let m11=make_short11("MANIFEST.TXT",1)
+fat_append_dirent(mut d,mut fat,f,siq_c,Bytes.join_all([make_lfn_bytes("MANIFEST.TXT",m11),make_dirent_bytes(m11,0x20,ms_cl[0],manifest_bytes.len())]),mut hint)?
+// Write \SQDIR001\*.elf so fresh empty-disk installs boot directly in OVMF without a second drive
+if not elf_files.is_empty(){
+let sq_cl=fat_alloc_clusters(mut fat,f,1,mut hint)?
+let sq_c=sq_cl[0]
+fat_write_chain(mut d,f,sq_cl,fat_make_empty_dir_bytes(sq_c,0))?
+fat_append_dirent(mut d,mut fat,f,2,make_dirent_bytes(make_short11("SQDIR001",1),0x10,sq_c,0),mut hint)?
+var eseq=1
+for ef in elf_files{
+let ec=if ef.data.len()==0{1}else{(ef.data.len()+ss-1)/ss}
+let ecl=fat_alloc_clusters(mut fat,f,ec,mut hint)?
+fat_write_chain(mut d,f,ecl,ef.data)?
+let s11=make_short11(ef.name,eseq)
+eseq+=1
+let de=make_dirent_bytes(s11,0x20,ecl[0],ef.data.len())
+let entry=if is_83_name(ef.name){de}else{Bytes.join_all([make_lfn_bytes(ef.name,s11),de])}
+fat_append_dirent(mut d,mut fat,f,sq_c,entry,mut hint)?
+}
+}
+fat_sync_tables(mut d,f,fat.to_bytes())
+}
+// ------------------------------------------------------------------ Planner
+struct PlanOptions{
+allow_empty_disk:Bool
+sector_size:Int
+esp_part:Int
+casfs_mib:Int
+kernel_size:Int
+elfs_total_size:Int
+elf_count:Int
+}
+struct InstallPlan{
+ready:Bool
+refuse_reason:Str
+disk_id:Str
+sector_size:Int
+total_sectors:Int
+mode:Str // "empty-disk" or "existing-gpt"
+gpt:Opt[GptInfo]
+// ESP plan
+esp_action:Str // "create-new" or "use-existing"
+esp_slot:Int // 0-based GPT slot (existing or new)
+esp_first_lba:Int
+esp_last_lba:Int
+// CASFS plan
+casfs_action:Str // "create-new" or "reuse-existing"
+casfs_slot:Int // 0-based GPT slot
+casfs_first_lba:Int
+casfs_last_lba:Int
+// Foreign partitions (must remain byte-identical)
+foreign_parts:List[GptPart]
+free_gaps:List[Gap]
+esp_count:Int
+warnings:List[Str]
+}
+fn empty_plan(reason:Str,ss:Int,total_sec:Int)->InstallPlan{
+InstallPlan{
+ready:false,
+refuse_reason:reason,
+disk_id:"",
+sector_size:ss,
+total_sectors:total_sec,
+mode:"refused",
+gpt:none,
+esp_action:"",
+esp_slot:-1,
+esp_first_lba:0,
+esp_last_lba:0,
+casfs_action:"",
+casfs_slot:-1,
+casfs_first_lba:0,
+casfs_last_lba:0,
+foreign_parts:[],
+free_gaps:[],
+esp_count:0,
+warnings:[]
+}
+}
+fn compute_empty_disk_id(d:Disk)->Res[Str,Str]!fs{
+let probe_len=if d.size<ONE_MIB{d.size}else{ONE_MIB}
+let h=disk_sha256_range(d,0,probe_len)?
+ok("empty-{d.size}-{h.byte_slice(0,8)}")
+}
+fn build_plan(d:Disk,opts:PlanOptions)->Res[InstallPlan,Str]!fs{
+let ss=match detect_sector_size(d,opts.sector_size){
+ok(s)=>s
+err(e)=>return ok(empty_plan(e,SECTOR_512,d.size/SECTOR_512))
+}
+if d.size%ss!=0{
+return ok(empty_plan("image size {d.size} is not a multiple of sector size {ss}",ss,d.size/ss))
+}
+let total_sectors=d.size/ss
+let casfs_mib=if opts.casfs_mib>=DEFAULT_CASFS_MIB{opts.casfs_mib}else{DEFAULT_CASFS_MIB}
+let casfs_sectors=(casfs_mib*ONE_MIB)/ss
+let fresh_esp_mib=if ss==SECTOR_4096{FRESH_ESP_MIB_4096}else{FRESH_ESP_MIB_512}
+let fresh_esp_sectors=(fresh_esp_mib*ONE_MIB)/ss
+let align_sec=ONE_MIB/ss
+match parse_gpt(d,ss){
+ok(gpt)=>{
+var warnings:List[Str]=[]
+var esps:List[GptPart]=[]
+var casfs_list:List[GptPart]=[]
+for p in gpt.parts{
+if p.kind=="ESP"{
+esps.push(p)
+}else if p.kind=="SIQODOS_CASFS"{
+casfs_list.push(p)
+}
+if(p.attrs&GPT_ATTR_REQUIRED)!=0{
+warnings.push("partition #{p.slot+1} ({p.kind}) has UEFI Required Partition attribute (bit 0) -> strictly untouched")
+}
+}
+let gaps=find_free_gaps(gpt)
+// 1. Select ESP
+var esp_action=""
+var esp_slot=-1
+var esp_first=0
+var esp_last=0
+if esps.len()==1{
+if opts.esp_part>0 and opts.esp_part!=esps[0].slot+1{
+var p=empty_plan("requested --esp-part {opts.esp_part} is not an ESP (ESP is partition #{esps[0].slot+1})",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=1
+return ok(p)
+}
+esp_action="use-existing"
+esp_slot=esps[0].slot
+esp_first=esps[0].first_lba
+esp_last=esps[0].last_lba
+}else if esps.len()>1{
+if opts.esp_part<=0{
+var p=empty_plan("multiple ESPs found ({esps.len()}); pass --esp-part <partition-number> to select one",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=esps.len()
+return ok(p)
+}
+var matched=false
+for ep in esps{
+if ep.slot+1==opts.esp_part{
+esp_action="use-existing"
+esp_slot=ep.slot
+esp_first=ep.first_lba
+esp_last=ep.last_lba
+matched=true
+break
+}
+}
+if not matched{
+var p=empty_plan("requested --esp-part {opts.esp_part} does not match any ESP partition",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=esps.len()
+return ok(p)
+}
+warnings.push("multiple ESPs detected ({esps.len()}); targeting partition #{esp_slot+1}, other ESP(s) treated as foreign and untouched")
+}else{
+// 0 ESPs: need to create a new ESP in a free gap
+esp_action="create-new"
+}
+// Validate existing ESP FAT32 + free space
+if esp_action=="use-existing"{
+let esp_off=esp_first*ss
+let esp_len=(esp_last-esp_first+1)*ss
+let f=match parse_fat32(d,esp_off,esp_len){
+ok(fat)=>fat
+err(e)=>{
+var p=empty_plan("target ESP partition #{esp_slot+1} is not a valid FAT32 filesystem: {e}",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=esps.len()
+return ok(p)
+}
+}
+let free_c=match fat_count_free_clusters(d,f){
+ok(c)=>c
+err(e)=>{
+var p=empty_plan("cannot scan target ESP FAT: {e}",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=esps.len()
+return ok(p)
+}
+}
+let k_sz=if opts.kernel_size>0{opts.kernel_size}else{524288}
+let need_c=8+((k_sz+f.clus_bytes-1)/f.clus_bytes)+((opts.elfs_total_size+f.clus_bytes-1)/f.clus_bytes)+opts.elf_count
+if free_c<need_c{
+var p=empty_plan("target ESP partition #{esp_slot+1} has insufficient free space (need ~{need_c} clusters, have {free_c})",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=esps.len()
+return ok(p)
+}
+}
+// 2. Plan CASFS (and new ESP if esp_action == "create-new")
+var casfs_action=""
+var casfs_slot=-1
+var casfs_first=0
+var casfs_last=0
+if casfs_list.len()>1{
+var p=empty_plan("more than one SiqodOS CASFS partition exists ({casfs_list.len()}); refusing ambiguous disk",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=esps.len()
+return ok(p)
+}
+if casfs_list.len()==1{
+if casfs_list[0].last_lba-casfs_list[0].first_lba+1<MIN_CASFS_SECTORS{
+var p=empty_plan("existing SiqodOS CASFS partition is smaller than {MIN_CASFS_SECTORS} sectors",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=esps.len()
+return ok(p)
+}
+casfs_action="reuse-existing"
+casfs_slot=casfs_list[0].slot
+casfs_first=casfs_list[0].first_lba
+casfs_last=casfs_list[0].last_lba
+}else{
+casfs_action="create-new"
+}
+// Find free GPT slots & free gaps as needed
+var used_gap_idx=-1
+var used_gap_end=0
+if esp_action=="create-new"{
+let slot_opt=find_empty_gpt_slot(gpt)
+match slot_opt{
+some(sl)=>{
+esp_slot=sl
+}
+none=>{
+var p=empty_plan("no empty GPT partition entry slot for new ESP",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=0
+return ok(p)
+}
+}
+var found_esp_gap=false
+var gi=0
+while gi<gaps.len(){
+if gaps[gi].sectors>=fresh_esp_sectors{
+esp_first=gaps[gi].first_lba
+esp_last=esp_first+fresh_esp_sectors-1
+used_gap_idx=gi
+used_gap_end=esp_last
+found_esp_gap=true
+break
+}
+gi+=1
+}
+if not found_esp_gap{
+var p=empty_plan("no free space for new ESP (need {fresh_esp_mib} MiB)",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=0
+return ok(p)
+}
+}
+if casfs_action=="create-new"{
+var sl=-1
+for i in 0..gpt.num_entries{
+if i!=esp_slot and guid_is_zero(gpt.raw_entries,i*gpt.entry_size){
+sl=i
+break
+}
+}
+if sl<0{
+var p=empty_plan("no empty GPT partition entry slot for new SiqodOS CASFS partition",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=esps.len()
+return ok(p)
+}
+casfs_slot=sl
+var found_casfs_gap=false
+var gi=0
+while gi<gaps.len(){
+var g_start=gaps[gi].first_lba
+let g_end=gaps[gi].last_lba
+if gi==used_gap_idx{
+g_start=align_up_int(used_gap_end+1,align_sec)
+}
+if g_end>=g_start and(g_end-g_start+1)>=casfs_sectors{
+casfs_first=g_start
+casfs_last=g_start+casfs_sectors-1
+found_casfs_gap=true
+break
+}
+gi+=1
+}
+if not found_casfs_gap{
+var p=empty_plan("no free space for SiqodOS CASFS partition (need {casfs_mib} MiB)",ss,total_sectors)
+p.disk_id=gpt.disk_guid_str
+p.gpt=some(gpt)
+p.free_gaps=gaps
+p.esp_count=esps.len()
+return ok(p)
+}
+}
+// Foreign partitions: every existing partition EXCEPT the selected ESP and any existing SiqodOS CASFS
+var foreign:List[GptPart]=[]
+for p in gpt.parts{
+if p.slot!=esp_slot and p.kind!="SIQODOS_CASFS"{
+foreign.push(p)
+}
+}
+ok(InstallPlan{
+ready:true,
+refuse_reason:"",
+disk_id:gpt.disk_guid_str,
+sector_size:ss,
+total_sectors:total_sectors,
+mode:"existing-gpt",
+gpt:some(gpt),
+esp_action:esp_action,
+esp_slot:esp_slot,
+esp_first_lba:esp_first,
+esp_last_lba:esp_last,
+casfs_action:casfs_action,
+casfs_slot:casfs_slot,
+casfs_first_lba:casfs_first,
+casfs_last_lba:casfs_last,
+foreign_parts:foreign,
+free_gaps:gaps,
+esp_count:esps.len(),
+warnings:warnings
+})
+}
+err(gpt_err)=>{
+let(is_empty,empty_kind)=disk_check_empty(d)?
+if not opts.allow_empty_disk{
+return ok(empty_plan("GPT missing or corrupt ({gpt_err}); pass --allow-empty-disk only if disk is genuinely empty",ss,total_sectors))
+}
+if not is_empty{
+return ok(empty_plan("refusing --allow-empty-disk: disk is NOT empty ({empty_kind}; GPT error: {gpt_err})",ss,total_sectors))
+}
+// Verify empty disk is large enough for PMBR + Primary GPT + ESP + CASFS + Backup GPT
+let entry_sectors=(128*128+ss-1)/ss
+let first_usable=align_up_int(2+entry_sectors,align_sec)
+let last_usable=total_sectors-2-entry_sectors
+let esp_first=first_usable
+let esp_last=esp_first+fresh_esp_sectors-1
+let casfs_first=align_up_int(esp_last+1,align_sec)
+let casfs_last=casfs_first+casfs_sectors-1
+if casfs_last>last_usable{
+let need_mib=fresh_esp_mib+casfs_mib+2
+return ok(empty_plan("empty disk too small ({d.size/ONE_MIB} MiB); need at least {need_mib} MiB for sector size {ss}",ss,total_sectors))
+}
+let did=compute_empty_disk_id(d)?
+var warns:List[Str]=[]
+if empty_kind=="zero-after-1mib"{
+warns.push("first 1 MiB had non-zero bytes, but 1 MiB..EOF is all zero; --allow-empty-disk permitted fresh GPT")
+}
+ok(InstallPlan{
+ready:true,
+refuse_reason:"",
+disk_id:did,
+sector_size:ss,
+total_sectors:total_sectors,
+mode:"empty-disk",
+gpt:none,
+esp_action:"create-new",
+esp_slot:0,
+esp_first_lba:esp_first,
+esp_last_lba:esp_last,
+casfs_action:"create-new",
+casfs_slot:1,
+casfs_first_lba:casfs_first,
+casfs_last_lba:casfs_last,
+foreign_parts:[],
+free_gaps:[Gap{first_lba:first_usable,last_lba:last_usable,sectors:last_usable-first_usable+1}],
+esp_count:0,
+warnings:warns
+})
+}
+}
+}
+fn format_plan_report(target:Str,plan:InstallPlan)->List[Str]{
+var lines:List[Str]=[]
+lines.push("=== SiqodOS Non-Destructive Installer: PLAN (read-only) ===")
+lines.push("target        : {target}")
+lines.push("sector_size   : {plan.sector_size} bytes")
+lines.push("total_sectors : {plan.total_sectors} ({(plan.total_sectors*plan.sector_size)/ONE_MIB} MiB)")
+lines.push("disk_id       : {plan.disk_id}")
+lines.push("mode          : {plan.mode}")
+lines.push("will_delete   : NONE (0 bytes deleted; 0 foreign partitions modified)")
+match plan.gpt{
+some(gpt)=>{
+lines.push("existing_partitions ({gpt.parts.len()}):")
+for p in gpt.parts{
+let mb=((p.last_lba-p.first_lba+1)*plan.sector_size)/ONE_MIB
+let tag=if p.slot==plan.esp_slot and plan.esp_action=="use-existing"{
+"TARGET_ESP (write \\EFI\\Siqod ONLY)"
+}else if p.kind=="SIQODOS_CASFS"{
+"SIQODOS_CASFS"
+}else{
+"FOREIGN_PROTECTED (NEVER TOUCHED)"
+}
+lines.push("  #{p.slot+1} {p.kind} LBA {p.first_lba}..{p.last_lba} (~{mb} MiB) name=\"{p.name}\" [{tag}]")
+}
+}
+none=>{
+lines.push("existing_partitions: none (no valid GPT)")
+}
+}
+lines.push("free_gaps ({plan.free_gaps.len()}):")
+for g in plan.free_gaps{
+let mb=(g.sectors*plan.sector_size)/ONE_MIB
+lines.push("  LBA {g.first_lba}..{g.last_lba} ({g.sectors} sectors, ~{mb} MiB)")
+}
+for w in plan.warnings{
+lines.push("WARNING: {w}")
+}
+if plan.ready{
+lines.push("planned_actions:")
+if plan.mode=="empty-disk"{
+lines.push("  1. Initialize fresh Protective MBR + Primary/Backup GPT ({plan.sector_size}-byte sectors)")
+lines.push("  2. Create FAT32 ESP at slot #1 LBA {plan.esp_first_lba}..{plan.esp_last_lba} (\\EFI\\Siqod\\BOOTX64.EFI + \\EFI\\BOOT\\BOOTX64.EFI)")
+lines.push("  3. Create SiqodOS CASFS partition at slot #2 LBA {plan.casfs_first_lba}..{plan.casfs_last_lba}")
+}else{
+if plan.esp_action=="use-existing"{
+lines.push("  1. Keep existing ESP at slot #{plan.esp_slot+1} (LBA {plan.esp_first_lba}..{plan.esp_last_lba}); write ONLY under \\EFI\\Siqod\\")
+}else{
+lines.push("  1. Create new FAT32 ESP at slot #{plan.esp_slot+1} LBA {plan.esp_first_lba}..{plan.esp_last_lba}")
+}
+if plan.casfs_action=="reuse-existing"{
+lines.push("  2. Keep existing SiqodOS CASFS partition at slot #{plan.casfs_slot+1} LBA {plan.casfs_first_lba}..{plan.casfs_last_lba}")
+}else{
+lines.push("  2. Create SiqodOS CASFS partition at slot #{plan.casfs_slot+1} LBA {plan.casfs_first_lba}..{plan.casfs_last_lba} (leaving all foreign entries identical)")
+}
+}
+lines.push("status        : PLAN_READY")
+lines.push("confirm_cmd   : install {target} --yes --confirm-id {plan.disk_id}")
+}else{
+lines.push("status        : PLAN_REFUSED")
+lines.push("reason        : {plan.refuse_reason}")
+}
+lines
+}
+// ------------------------------------------------------------------ Installer execution + SHA-256 verification
+struct HashRecord{
+label:Str
+before:Str
+after:Str
+ok_match:Bool
+}
+struct InstallResult{
+ok_install:Bool
+error:Str
+disk_id:Str
+part_hashes:List[HashRecord]
+esp_file_hashes:List[HashRecord]
+kernel_sha256:Str
+}
+fn build_manifest_bytes(disk_id:Str,kernel_sha:Str,elf_files:List[PayloadFile])->Bytes{
+var text="SIQODOS_INSTALL_MANIFEST v1\n"
+text=text+"disk_id={disk_id}\n"
+text=text+"kernel_sha256={kernel_sha}\n"
+text=text+"elf_count={elf_files.len()}\n"
+for ef in elf_files{
+let esha=hash.sha256_bytes(ef.data).hex()
+text=text+"elf={ef.name} bytes={ef.data.len()} sha256={esha}\n"
+}
+text.to_bytes()
+}
+fn execute_install(mut d:Disk,opts:PlanOptions,yes:Bool,confirm_id:Str,kernel_bytes:Bytes,elf_files:List[PayloadFile])->Res[InstallResult,Str]!fs{
+if not yes{
+return err("install refused: --yes flag is required")
+}
+if kernel_bytes.len()<64 or kernel_bytes[0]!=77 or kernel_bytes[1]!=90{
+return err("install refused: kernel image is missing or does not have MZ header")
+}
+let plan=build_plan(d,opts)?
+if not plan.ready{
+return err("install refused by planner: {plan.refuse_reason}")
+}
+if confirm_id!=plan.disk_id{
+return err("install refused: --confirm-id '{confirm_id}' does not match disk_id '{plan.disk_id}'")
+}
+let ss=plan.sector_size
+let kernel_sha=hash.sha256_bytes(kernel_bytes).hex()
+let manifest_bytes=build_manifest_bytes(plan.disk_id,kernel_sha,elf_files)
+// 1. Compute BEFORE SHA-256 of every foreign partition
+var part_before:List[(GptPart,Str)]=[]
+for fp in plan.foreign_parts{
+let off=fp.first_lba*ss
+let len=(fp.last_lba-fp.first_lba+1)*ss
+let digest=disk_sha256_range(d,off,len)?
+part_before.push((fp,digest))
+}
+// 2. Compute BEFORE SHA-256 of every foreign file on the target ESP (if using existing ESP)
+var esp_before:List[EspFileInfo]=[]
+if plan.esp_action=="use-existing"{
+let esp_off=plan.esp_first_lba*ss
+let esp_len=(plan.esp_last_lba-plan.esp_first_lba+1)*ss
+let f=parse_fat32(d,esp_off,esp_len)?
+let all_f=fat_list_all_files(d,f)?
+for ef in all_f{
+if not ef.is_siqod{
+esp_before.push(ef)
+}
+}
+}
+// 3. Perform ONLY planned writes
+if plan.mode=="empty-disk"{
+let entry_sectors=(128*128+ss-1)/ss
+let first_usable=2+entry_sectors
+let last_usable=plan.total_sectors-2-entry_sectors
+let dguid_list=deterministic_guid(1)
+var dguid_buf:Buf[U8]=Buf.new(16)
+put_guid(mut dguid_buf,0,dguid_list)
+let dguid_bytes=dguid_buf.to_bytes()
+var entries:Buf[U8]=Buf.new(128*128)
+put_gpt_entry(mut entries,0,128,guid_esp(),deterministic_guid(2),plan.esp_first_lba,plan.esp_last_lba,"SiqodOS ESP")
+put_gpt_entry(mut entries,1,128,guid_casfs(),deterministic_guid(3),plan.casfs_first_lba,plan.casfs_last_lba,"SiqodOS CASFS")
+let entries_bytes=entries.to_bytes()
+let ecrc=hash.crc32_bytes(entries_bytes)
+let pmbr=build_pmbr(ss,plan.total_sectors)
+let phdr=build_gpt_header(ss,1,plan.total_sectors-1,first_usable,last_usable,dguid_bytes,2,128,128,ecrc)
+let bentries_lba=plan.total_sectors-1-entry_sectors
+let bhdr=build_gpt_header(ss,plan.total_sectors-1,1,first_usable,last_usable,dguid_bytes,bentries_lba,128,128,ecrc)
+disk_write(mut d,0,pmbr)?
+disk_write(mut d,ss,phdr)?
+disk_write(mut d,2*ss,entries_bytes)?
+disk_write(mut d,bentries_lba*ss,entries_bytes)?
+disk_write(mut d,(plan.total_sectors-1)*ss,bhdr)?
+// Format fresh ESP
+fat_create_fresh_esp(mut d,plan.esp_first_lba,plan.esp_last_lba-plan.esp_first_lba+1,ss,kernel_bytes,manifest_bytes,elf_files)?
+// Zero first 64 sectors of new CASFS partition (clean blank state for PartitionGate + fs_open_disk)
+let zsec=if plan.casfs_last_lba-plan.casfs_first_lba+1<64{plan.casfs_last_lba-plan.casfs_first_lba+1}else{64}
+disk_zero_range(mut d,plan.casfs_first_lba*ss,zsec*ss)?
+}else{
+let gpt=match plan.gpt{
+some(g)=>g
+none=>return err("internal error: missing GPT info")
+}
+// 3a. Write to ESP
+if plan.esp_action=="use-existing"{
+let esp_off=plan.esp_first_lba*ss
+let esp_len=(plan.esp_last_lba-plan.esp_first_lba+1)*ss
+let f=parse_fat32(d,esp_off,esp_len)?
+let siqod_files=[
+PayloadFile{name:"BOOTX64.EFI",data:kernel_bytes},
+PayloadFile{name:"MANIFEST.TXT",data:manifest_bytes}
+]
+fat_install_into_existing_esp(mut d,f,siqod_files,elf_files)?
+}else{
+fat_create_fresh_esp(mut d,plan.esp_first_lba,plan.esp_last_lba-plan.esp_first_lba+1,ss,kernel_bytes,manifest_bytes,elf_files)?
+}
+// 3b. Update GPT entries ONLY if adding new ESP or new CASFS (copying all existing entries bit-for-bit!)
+if plan.esp_action=="create-new"or plan.casfs_action=="create-new"{
+var entries:Buf[U8]=Buf.new(gpt.raw_entries.len())
+copy_bytes_into(mut entries,0,gpt.raw_entries,0,gpt.raw_entries.len())
+if plan.esp_action=="create-new"{
+put_gpt_entry(mut entries,plan.esp_slot,gpt.entry_size,guid_esp(),deterministic_guid(10+plan.esp_slot),plan.esp_first_lba,plan.esp_last_lba,"SiqodOS ESP")
+}
+if plan.casfs_action=="create-new"{
+put_gpt_entry(mut entries,plan.casfs_slot,gpt.entry_size,guid_casfs(),deterministic_guid(20+plan.casfs_slot),plan.casfs_first_lba,plan.casfs_last_lba,"SiqodOS CASFS")
+// Zero first 64 sectors of the newly created CASFS partition only
+let zsec=if plan.casfs_last_lba-plan.casfs_first_lba+1<64{plan.casfs_last_lba-plan.casfs_first_lba+1}else{64}
+disk_zero_range(mut d,plan.casfs_first_lba*ss,zsec*ss)?
+}
+let entries_bytes=entries.to_bytes()
+let ecrc=hash.crc32_bytes(entries_bytes)
+let entry_sectors=(entries_bytes.len()+ss-1)/ss
+let bentries_lba=gpt.total_sectors-1-entry_sectors
+let phdr=build_gpt_header(ss,1,gpt.total_sectors-1,gpt.first_usable,gpt.last_usable,gpt.disk_guid_raw,gpt.entries_lba,gpt.num_entries,gpt.entry_size,ecrc)
+let bhdr=build_gpt_header(ss,gpt.total_sectors-1,1,gpt.first_usable,gpt.last_usable,gpt.disk_guid_raw,bentries_lba,gpt.num_entries,gpt.entry_size,ecrc)
+disk_write(mut d,gpt.entries_lba*ss,entries_bytes)?
+disk_write(mut d,ss,phdr)?
+disk_write(mut d,bentries_lba*ss,entries_bytes)?
+disk_write(mut d,(gpt.total_sectors-1)*ss,bhdr)?
+}
+}
+disk_sync(d)?
+// 4. Verify AFTER SHA-256 of every foreign partition
+var part_records:List[HashRecord]=[]
+var all_ok=true
+for(fp,before_sha)in part_before{
+let off=fp.first_lba*ss
+let len=(fp.last_lba-fp.first_lba+1)*ss
+let after_sha=disk_sha256_range(d,off,len)?
+let matched=before_sha==after_sha
+if not matched{
+all_ok=false
+}
+part_records.push(HashRecord{
+label:"part#{fp.slot+1}:{fp.kind}(LBA {fp.first_lba}..{fp.last_lba})",
+before:before_sha,
+after:after_sha,
+ok_match:matched
+})
+}
+// 5. Verify AFTER SHA-256 of every foreign file on target ESP
+var esp_records:List[HashRecord]=[]
+if plan.esp_action=="use-existing"{
+let esp_off=plan.esp_first_lba*ss
+let esp_len=(plan.esp_last_lba-plan.esp_first_lba+1)*ss
+let f=parse_fat32(d,esp_off,esp_len)?
+let all_after=fat_list_all_files(d,f)?
+for bf in esp_before{
+var after_sha="MISSING"
+for af in all_after{
+if ascii_upper(af.path)==ascii_upper(bf.path){
+after_sha=af.sha256
+break
+}
+}
+let matched=bf.sha256==after_sha
+if not matched{
+all_ok=false
+}
+esp_records.push(HashRecord{
+label:"esp:{bf.path}",
+before:bf.sha256,
+after:after_sha,
+ok_match:matched
+})
+}
+}
+ok(InstallResult{
+ok_install:all_ok,
+error:if all_ok{""}else{"INTEGRITY_ERROR: foreign bytes changed during install"},
+disk_id:plan.disk_id,
+part_hashes:part_records,
+esp_file_hashes:esp_records,
+kernel_sha256:kernel_sha
+})
+}
+// ------------------------------------------------------------------ Verifier
+struct VerifyReport{
+ok_verify:Bool
+lines:List[Str]
+}
+fn verify_disk(d:Disk,req_ss:Int,req_esp_part:Int)->Res[VerifyReport,Str]!fs{
+var lines:List[Str]=[]
+let ss=match detect_sector_size(d,req_ss){
+ok(s)=>s
+err(e)=>{
+lines.push("VERIFY_FAIL: {e}")
+return ok(VerifyReport{ok_verify:false,lines:lines})
+}
+}
+let gpt=match parse_gpt(d,ss){
+ok(g)=>g
+err(e)=>{
+lines.push("VERIFY_FAIL: invalid GPT: {e}")
+return ok(VerifyReport{ok_verify:false,lines:lines})
+}
+}
+lines.push("gpt           : OK (sector_size={ss}, disk_id={gpt.disk_guid_str}, parts={gpt.parts.len()})")
+var casfs_count=0
+var esps:List[GptPart]=[]
+for p in gpt.parts{
+if p.kind=="SIQODOS_CASFS"{
+casfs_count+=1
+if p.last_lba-p.first_lba+1<MIN_CASFS_SECTORS{
+lines.push("VERIFY_FAIL: CASFS partition #{p.slot+1} too small")
+return ok(VerifyReport{ok_verify:false,lines:lines})
+}
+lines.push("casfs         : OK (part #{p.slot+1}, LBA {p.first_lba}..{p.last_lba})")
+}else if p.kind=="ESP"{
+esps.push(p)
+}
+}
+if casfs_count!=1{
+lines.push("VERIFY_FAIL: expected 1 SIQODOS_CASFS partition, found {casfs_count}")
+return ok(VerifyReport{ok_verify:false,lines:lines})
+}
+if esps.is_empty(){
+lines.push("VERIFY_FAIL: no ESP partition found")
+return ok(VerifyReport{ok_verify:false,lines:lines})
+}
+// Find an ESP containing \EFI\Siqod\BOOTX64.EFI (respecting --esp-part if given)
+var found_kernel=false
+var kernel_sha=""
+for ep in esps{
+if req_esp_part>0 and ep.slot+1!=req_esp_part{
+continue
+}
+let esp_off=ep.first_lba*ss
+let esp_len=(ep.last_lba-ep.first_lba+1)*ss
+match parse_fat32(d,esp_off,esp_len){
+ok(f)=>{
+let fat=fat_read_table(d,f)?
+match fat_find_entry_in_dir(d,fat,f,f.root_clus,"EFI")?{
+some(efi_e)=>match fat_find_entry_in_dir(d,fat,f,efi_e.0,"SIQOD")?{
+some(siq_e)=>match fat_find_entry_in_dir(d,fat,f,siq_e.0,"BOOTX64.EFI")?{
+some(k_e)=>{
+if k_e.2>=64 and k_e.0>=2{
+let hdr=fat_read_chain(d,fat,f,k_e.0,64)?
+if hdr[0]==77 and hdr[1]==90{
+kernel_sha=fat_hash_chain(d,fat,f,k_e.0,k_e.2)?
+found_kernel=true
+lines.push("esp_kernel    : OK (part #{ep.slot+1} \\EFI\\Siqod\\BOOTX64.EFI, {k_e.2} bytes, sha256={kernel_sha})")
+}
+}
+}
+none=>{}
+}
+none=>{}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+}
+if not found_kernel{
+lines.push("VERIFY_FAIL: \\EFI\\Siqod\\BOOTX64.EFI not found or invalid PE on ESP")
+return ok(VerifyReport{ok_verify:false,lines:lines})
+}
+lines.push("VERIFY_OK")
+ok(VerifyReport{ok_verify:true,lines:lines})
+}
+// ------------------------------------------------------------------ CLI
+fn load_elf_dir(dir_path:Str)->Res[List[PayloadFile],Str]!fs{
+if dir_path.is_empty(){
+return ok([])
+}
+let names=match fs.list_dir(dir_path){
+ok(ns)=>ns
+err(e)=>return err("cannot list --elf-dir {dir_path}: {e.text()}")
+}
+// Sort names deterministically
+var sorted:List[Str]=[]
+for nm in names{
+if ascii_lower(nm).ends_with(".elf"){
+sorted.push(nm)
+}
+}
+let n=sorted.len()
+for i in 1..n{
+let k=sorted[i]
+var j=i-1
+while j>=0 and sorted[j]>k{
+sorted[j+1]=sorted[j]
+j-=1
+}
+sorted[j+1]=k
+}
+var out:List[PayloadFile]=[]
+for nm in sorted{
+let full="{dir_path}/{nm}"
+let bs=match fs.read_bytes(full){
+ok(b)=>b
+err(e)=>return err("cannot read ELF {full}: {e.text()}")
+}
+out.push(PayloadFile{name:nm,data:bs})
+}
+ok(out)
+}
+fn parse_int_arg(s:Str)->Opt[Int]{
+if s.is_empty(){
+return none
+}
+var v=0
+for c in s.chars(){
+let code=c.code()
+if code<48 or code>57{
+return none
+}
+v=v*10+(code-48)
+}
+some(v)
+}
+fn print_usage()!stdio{
+print("Usage:")
+print("  install.sq [plan] <IMAGE> [--sector-size 512|4096] [--esp-part N] [--casfs-mib N] [--allow-empty-disk]")
+print("  install.sq install <IMAGE> --yes --confirm-id <ID> --kernel <BOOTX64.EFI> [--elf-dir <DIR>] [--sector-size 512|4096] [--esp-part N] [--casfs-mib N] [--allow-empty-disk]")
+print("  install.sq verify <IMAGE> [--sector-size 512|4096] [--esp-part N]")
+print("Note: Only image files are supported in this version; raw device paths are refused.")
+}
+fn main()->Int!fs!env!stdio{
+let argv=args()
+if argv.is_empty(){
+print_usage()
+return 2
+}
+var cmd="plan"
+var idx=0
+if argv[0]=="plan"or argv[0]=="install"or argv[0]=="verify"{
+cmd=argv[0]
+idx=1
+}else if argv[0]=="-h"or argv[0]=="--help"{
+print_usage()
+return 0
+}
+var target=""
+var yes=false
+var confirm_id=""
+var kernel_path=""
+var elf_dir=""
+var allow_empty=false
+var sector_size=0
+var esp_part=0
+var casfs_mib=DEFAULT_CASFS_MIB
+while idx<argv.len(){
+let a=argv[idx]
+if a=="--yes"{
+yes=true
+idx+=1
+}else if a=="--allow-empty-disk"{
+allow_empty=true
+idx+=1
+}else if a=="--confirm-id"and idx+1<argv.len(){
+confirm_id=argv[idx+1]
+idx+=2
+}else if a=="--kernel"and idx+1<argv.len(){
+kernel_path=argv[idx+1]
+idx+=2
+}else if a=="--elf-dir"and idx+1<argv.len(){
+elf_dir=argv[idx+1]
+idx+=2
+}else if a=="--sector-size"and idx+1<argv.len(){
+match parse_int_arg(argv[idx+1]){
+some(v)=>sector_size=v
+none=>{
+print("ERR: invalid --sector-size value: {argv[idx+1]}")
+return 2
+}
+}
+idx+=2
+}else if a=="--esp-part"and idx+1<argv.len(){
+match parse_int_arg(argv[idx+1]){
+some(v)=>esp_part=v
+none=>{
+print("ERR: invalid --esp-part value: {argv[idx+1]}")
+return 2
+}
+}
+idx+=2
+}else if a=="--casfs-mib"and idx+1<argv.len(){
+match parse_int_arg(argv[idx+1]){
+some(v)=>casfs_mib=v
+none=>{
+print("ERR: invalid --casfs-mib value: {argv[idx+1]}")
+return 2
+}
+}
+idx+=2
+}else if a.starts_with("-"){
+print("ERR: unknown option: {a}")
+return 2
+}else if target.is_empty(){
+target=a
+idx+=1
+}else{
+print("ERR: unexpected argument: {a}")
+return 2
+}
+}
+if target.is_empty(){
+print("ERR: missing target image path")
+print_usage()
+return 2
+}
+match check_image_target_path(target){
+ok(_)=>{}
+err(e)=>{
+print("ERR: {e}")
+return 3
+}
+}
+if cmd=="plan"{
+let d=match disk_open_ro(target){
+ok(dk)=>dk
+err(e)=>{
+print("ERR: {e}")
+return 1
+}
+}
+let opts=PlanOptions{
+allow_empty_disk:allow_empty,
+sector_size:sector_size,
+esp_part:esp_part,
+casfs_mib:casfs_mib,
+kernel_size:0,
+elfs_total_size:0,
+elf_count:0
+}
+let res=build_plan(d,opts)
+disk_close(d)
+match res{
+ok(plan)=>{
+for l in format_plan_report(target,plan){
+print(l)
+}
+if plan.ready{0}else{1}
+}
+err(e)=>{
+print("ERR: {e}")
+1
+}
+}
+}else if cmd=="verify"{
+let d=match disk_open_ro(target){
+ok(dk)=>dk
+err(e)=>{
+print("ERR: {e}")
+return 1
+}
+}
+let res=verify_disk(d,sector_size,esp_part)
+disk_close(d)
+match res{
+ok(rep)=>{
+for l in rep.lines{
+print(l)
+}
+if rep.ok_verify{0}else{1}
+}
+err(e)=>{
+print("ERR: {e}")
+1
+}
+}
+}else{
+// install
+if not yes or confirm_id.is_empty()or kernel_path.is_empty(){
+print("ERR: install requires --yes, --confirm-id <ID>, and --kernel <BOOTX64.EFI>")
+return 2
+}
+let kernel_bytes=match fs.read_bytes(kernel_path){
+ok(b)=>b
+err(e)=>{
+print("ERR: cannot read kernel {kernel_path}: {e.text()}")
+return 1
+}
+}
+let elf_files=match load_elf_dir(elf_dir){
+ok(es)=>es
+err(e)=>{
+print("ERR: {e}")
+return 1
+}
+}
+var elfs_total=0
+for ef in elf_files{
+elfs_total+=ef.data.len()
+}
+let opts=PlanOptions{
+allow_empty_disk:allow_empty,
+sector_size:sector_size,
+esp_part:esp_part,
+casfs_mib:casfs_mib,
+kernel_size:kernel_bytes.len(),
+elfs_total_size:elfs_total,
+elf_count:elf_files.len()
+}
+var d=match disk_open_rw(target){
+ok(dk)=>dk
+err(e)=>{
+print("ERR: {e}")
+return 1
+}
+}
+let res=execute_install(mut d,opts,yes,confirm_id,kernel_bytes,elf_files)
+let vres=verify_disk(d,sector_size,esp_part)
+disk_close(d)
+match res{
+ok(ir)=>{
+print("=== SiqodOS Non-Destructive Installer: RESULT ===")
+print("disk_id       : {ir.disk_id}")
+print("kernel_sha256 : {ir.kernel_sha256}")
+print("foreign_partitions_verified ({ir.part_hashes.len()}):")
+for r in ir.part_hashes{
+let st=if r.ok_match{"MATCH"}else{"MISMATCH"}
+print("  [{st}] {r.label} before={r.before} after={r.after}")
+}
+print("foreign_esp_files_verified ({ir.esp_file_hashes.len()}):")
+for r in ir.esp_file_hashes{
+let st=if r.ok_match{"MATCH"}else{"MISMATCH"}
+print("  [{st}] {r.label} before={r.before} after={r.after}")
+}
+if not ir.ok_install{
+print("ERR: {ir.error}")
+return 1
+}
+match vres{
+ok(vr)=>{
+for l in vr.lines{
+print(l)
+}
+if vr.ok_verify{
+print("INSTALL_OK")
+0
+}else{
+1
+}
+}
+err(e)=>{
+print("ERR: verify after install failed: {e}")
+1
+}
+}
+}
+err(e)=>{
+print("ERR: {e}")
+1
+}
+}
+}
+}
+// ------------------------------------------------------------------ unit & fuzz tests
+fn make_fake_kernel()->Bytes{
+var b:Buf[U8]=Buf.new(4096)
+b[0]=77.to[U8]() // 'M'
+b[1]=90.to[U8]() // 'Z'
+for i in 2..4096{
+b[i]=((i*37+11)&255).to[U8]()
+}
+b.to_bytes()
+}
+fn fill_pattern(mut d:Disk,off:Int,len:Int,seed:Int)!fs{
+let blk_len=if len<4096{len}else{4096}
+var blk:Buf[U8]=Buf.new(blk_len)
+for i in 0..blk_len{
+blk[i]=((seed+i*131+7)&255).to[U8]()
+}
+let blk_bytes=blk.to_bytes()
+var pos=off
+var rem=len
+while rem>0{
+let step=if rem<blk_len{rem}else{blk_len}
+if step==blk_len{
+let _=disk_write(mut d,pos,blk_bytes)
+}else{
+let _=disk_write(mut d,pos,blk_bytes.slice(0,step))
+}
+pos+=step
+rem-=step
+}
+}
+/// Builds a synthetic FAT32 ESP with custom foreign files at `part_lba` (512B or 4096B sectors).
+fn build_foreign_esp_with_files(mut d:Disk,part_lba:Int,part_sectors:Int,ss:Int,files:List[(Str,Str,Bytes)])!fs{
+// files: list of (subdir_under_EFI, filename, payload)
+let part_off=part_lba*ss
+let reserved=32
+let num_fats=2
+let entries_per_sec=ss/4
+let fat_sz=(part_sectors+entries_per_sec-1)/entries_per_sec+2
+let data_sec0=reserved+num_fats*fat_sz
+let _=disk_zero_range(mut d,part_off,(data_sec0+32)*ss)
+var bpb:Buf[U8]=Buf.new(ss)
+bpb[0]=0xEB.to[U8]()
+bpb[1]=0x58.to[U8]()
+bpb[2]=0x90.to[U8]()
+put_u16(mut bpb,11,ss)
+bpb[13]=1.to[U8]()
+put_u16(mut bpb,14,reserved)
+bpb[16]=num_fats.to[U8]()
+bpb[21]=0xF8.to[U8]()
+put_u32(mut bpb,28,part_lba)
+put_u32(mut bpb,32,part_sectors)
+put_u32(mut bpb,36,fat_sz)
+put_u32(mut bpb,44,2)
+put_u16(mut bpb,48,1)
+put_u16(mut bpb,50,6)
+bpb[510]=0x55.to[U8]()
+bpb[511]=0xAA.to[U8]()
+let _=disk_write(mut d,part_off,bpb.to_bytes())
+var fat:Buf[U8]=Buf.new(fat_sz*ss)
+put_u32(mut fat,0,0x0FFFFFF8)
+put_u32(mut fat,4,0x0FFFFFFF)
+put_u32(mut fat,8,0x0FFFFFFF)
+let f=Fat32{
+part_off:part_off,
+part_len:part_sectors*ss,
+bytes_per_sec:ss,
+sec_per_clus:1,
+rsvd_sec:reserved,
+num_fats:num_fats,
+fat_sz:fat_sz,
+root_clus:2,
+fs_info_sec:1,
+data_start_sec:data_sec0,
+total_clusters:part_sectors-data_sec0,
+clus_bytes:ss
+}
+let _=disk_write(mut d,fat_clus_off(f,2),make_zero_bytes(ss))
+var hint=3
+let efi_cl=fat_alloc_clusters(mut fat,f,1,mut hint).unwrap()
+let efi_c=efi_cl[0]
+let _=fat_write_chain(mut d,f,efi_cl,fat_make_empty_dir_bytes(efi_c,0))
+let _=fat_append_dirent(mut d,mut fat,f,2,make_dirent_bytes(make_short11("EFI",1),0x10,efi_c,0),mut hint)
+var seq=1
+for(sub,fname,payload)in files{
+let sub_c=match fat_find_entry_in_dir(d,fat.to_bytes(),f,efi_c,ascii_upper(sub)).unwrap(){
+some(e)=>e.0
+none=>{
+let cl=fat_alloc_clusters(mut fat,f,1,mut hint).unwrap()
+let c0=cl[0]
+let _=fat_write_chain(mut d,f,cl,fat_make_empty_dir_bytes(c0,efi_c))
+let s11=make_short11(sub,seq)
+seq+=1
+let de=make_dirent_bytes(s11,0x10,c0,0)
+let ent=if is_83_name(sub){de}else{Bytes.join_all([make_lfn_bytes(sub,s11),de])}
+let _=fat_append_dirent(mut d,mut fat,f,efi_c,ent,mut hint)
+c0
+}
+}
+let nclus=if payload.len()==0{1}else{(payload.len()+ss-1)/ss}
+let fcl=fat_alloc_clusters(mut fat,f,nclus,mut hint).unwrap()
+let _=fat_write_chain(mut d,f,fcl,payload)
+let f11=make_short11(fname,seq)
+seq+=1
+let fde=make_dirent_bytes(f11,0x20,fcl[0],payload.len())
+let fent=if is_83_name(fname){fde}else{Bytes.join_all([make_lfn_bytes(fname,f11),fde])}
+let _=fat_append_dirent(mut d,mut fat,f,sub_c,fent,mut hint)
+}
+let _=fat_sync_tables(mut d,f,fat.to_bytes())
+}
+fn write_test_gpt(mut d:Disk,ss:Int,dguid_tag:Int,parts_spec:List[(List[Int],Int,Int,Str)])!fs{
+let total_sectors=d.size/ss
+let entry_sectors=(128*128+ss-1)/ss
+let first_usable=2+entry_sectors
+let last_usable=total_sectors-2-entry_sectors
+var dg:Buf[U8]=Buf.new(16)
+put_guid(mut dg,0,deterministic_guid(dguid_tag))
+var entries:Buf[U8]=Buf.new(128*128)
+var i=0
+for(tg,fl,ll,nm)in parts_spec{
+put_gpt_entry(mut entries,i,128,tg,deterministic_guid(100+i),fl,ll,nm)
+i+=1
+}
+let eb=entries.to_bytes()
+let ecrc=hash.crc32_bytes(eb)
+let bentries_lba=total_sectors-1-entry_sectors
+let _=disk_write(mut d,0,build_pmbr(ss,total_sectors))
+let _=disk_write(mut d,ss,build_gpt_header(ss,1,total_sectors-1,first_usable,last_usable,dg.to_bytes(),2,128,128,ecrc))
+let _=disk_write(mut d,2*ss,eb)
+let _=disk_write(mut d,bentries_lba*ss,eb)
+let _=disk_write(mut d,(total_sectors-1)*ss,build_gpt_header(ss,total_sectors-1,1,first_usable,last_usable,dg.to_bytes(),bentries_lba,128,128,ecrc))
+}
+fn default_opts(allow_empty:Bool)->PlanOptions{
+PlanOptions{
+allow_empty_disk:allow_empty,
+sector_size:0,
+esp_part:0,
+casfs_mib:DEFAULT_CASFS_MIB,
+kernel_size:4096,
+elfs_total_size:0,
+elf_count:0
+}
+}
+test"raw device paths are always refused"{
+assert is_raw_device_path("/dev/sda")
+assert is_raw_device_path("/dev/nvme0n1")
+assert is_raw_device_path("/proc/self/mem")
+assert is_raw_device_path("/sys/block/sda")
+assert is_raw_device_path("\\\\.\\PhysicalDrive0")
+assert is_raw_device_path("//./PhysicalDrive1")
+assert is_raw_device_path("\\\\?\\Volume\{1234}")
+assert is_raw_device_path("\\Device\\Harddisk0\\DR0")
+assert not is_raw_device_path("disk.img")
+assert not is_raw_device_path("/tmp/siqodos-test.img")
+assert not is_raw_device_path("images/test.img")
+match check_image_target_path("/dev/sda"){
+ok(_)=>assert false
+err(msg)=>assert msg.contains("bu sürümde yalnız imaj dosyaları desteklenir")
+}
+}
+test"target must be a regular file: empty stat size (device node, pipe) and directories are refused"{
+let dev=fs.Meta{size:0,is_dir:false,modified:none,mode:none}
+match check_regular_file("disk.img",dev){
+ok(_)=>assert false
+err(msg)=>assert msg.contains("not a regular image file")
+}
+let dir=fs.Meta{size:0,is_dir:true,modified:none,mode:none}
+assert check_regular_file("disk.img",dir).is_err()
+let reg=fs.Meta{size:1048576,is_dir:false,modified:none,mode:none}
+assert check_regular_file("no-such-dir/disk.img",reg).is_ok()
+}
+test"empty disk: refused without --allow-empty-disk, succeeds with --allow-empty-disk and verifies"{
+// 42 MiB empty image
+var d=disk_from_buf(Buf.new(42*ONE_MIB),true)
+let p_refused=build_plan(d,default_opts(false)).unwrap()
+assert not p_refused.ready
+let p_ok=build_plan(d,default_opts(true)).unwrap()
+assert p_ok.ready
+assert p_ok.mode=="empty-disk"
+// Wrong confirm-id must refuse
+assert execute_install(mut d,default_opts(true),true,"wrong-id",make_fake_kernel(),[]).is_err()
+// Missing --yes must refuse
+assert execute_install(mut d,default_opts(true),false,p_ok.disk_id,make_fake_kernel(),[]).is_err()
+// Valid install succeeds
+let ir=execute_install(mut d,default_opts(true),true,p_ok.disk_id,make_fake_kernel(),[]).unwrap()
+assert ir.ok_install
+let vr=verify_disk(d,0,0).unwrap()
+assert vr.ok_verify
+}
+test"empty disk check: non-zero after 1 MiB is refused even with --allow-empty-disk"{
+var d=disk_from_buf(Buf.new(42*ONE_MIB),true)
+// Garbage inside first 1 MiB only -> still allowed with --allow-empty-disk
+d.mem[100]=0xAB.to[U8]()
+let p1=build_plan(d,default_opts(true)).unwrap()
+assert p1.ready
+// Single non-zero byte past 1 MiB -> MUST refuse!
+d.mem[ONE_MIB+512]=0x01.to[U8]()
+let p2=build_plan(d,default_opts(true)).unwrap()
+assert not p2.ready
+}
+test"Windows-like disk (ESP+MSR+NTFS+free): foreign partitions and foreign ESP files stay byte-identical"{
+// 48 MiB image: ESP (33 MiB: 2048..69631), MSR (1 MiB: 69632..71679), NTFS (4 MiB: 71680..79871), Free (8+ MiB: 79872..)
+var d=disk_from_buf(Buf.new(48*ONE_MIB),true)
+write_test_gpt(mut d,512,7,[
+(guid_esp(),2048,69631,"EFI system partition"),
+(guid_msr(),69632,71679,"Microsoft reserved"),
+(guid_ms_data(),71680,79871,"Basic data partition")
+])
+build_foreign_esp_with_files(mut d,2048,67584,512,[
+("BOOT","BOOTX64.EFI","FAKE_WINDOWS_BOOT_FALLBACK".to_bytes()),
+("MICROSOFT","BOOTMGFW.EFI","FAKE_WINDOWS_BOOTMGFW_BINARY_1234567890".to_bytes())
+])
+fill_pattern(mut d,69632*512,2048*512,17)
+fill_pattern(mut d,71680*512,8192*512,99)
+let msr_before=disk_sha256_range(d,69632*512,2048*512).unwrap()
+let ntfs_before=disk_sha256_range(d,71680*512,8192*512).unwrap()
+let p=build_plan(d,default_opts(false)).unwrap()
+assert p.ready
+assert p.mode=="existing-gpt"
+assert p.esp_action=="use-existing"
+assert p.casfs_action=="create-new"
+assert p.foreign_parts.len()==2
+let ir=execute_install(mut d,default_opts(false),true,p.disk_id,make_fake_kernel(),[]).unwrap()
+assert ir.ok_install
+assert ir.part_hashes.len()==2
+assert ir.esp_file_hashes.len()==2
+for r in ir.part_hashes{
+assert r.ok_match
+}
+for r in ir.esp_file_hashes{
+assert r.ok_match
+}
+assert disk_sha256_range(d,69632*512,2048*512).unwrap()==msr_before
+assert disk_sha256_range(d,71680*512,8192*512).unwrap()==ntfs_before
+let vr=verify_disk(d,0,0).unwrap()
+assert vr.ok_verify
+}
+test"Linux-like disk (ESP+ext4+swap+free): foreign partitions and foreign ESP files stay byte-identical"{
+var d=disk_from_buf(Buf.new(48*ONE_MIB),true)
+write_test_gpt(mut d,512,8,[
+(guid_esp(),2048,69631,"EFI"),
+(guid_linux_fs(),69632,77823,"root"),
+(guid_linux_swap(),77824,79871,"swap")
+])
+build_foreign_esp_with_files(mut d,2048,67584,512,[
+("ubuntu","grubx64.efi","FAKE_GRUB_X64_EFI_PAYLOAD".to_bytes())
+])
+fill_pattern(mut d,69632*512,8192*512,41)
+fill_pattern(mut d,77824*512,2048*512,53)
+let p=build_plan(d,default_opts(false)).unwrap()
+assert p.ready
+let ir=execute_install(mut d,default_opts(false),true,p.disk_id,make_fake_kernel(),[]).unwrap()
+assert ir.ok_install
+assert ir.part_hashes.len()==2
+assert ir.esp_file_hashes.len()==1
+assert verify_disk(d,0,0).unwrap().ok_verify
+}
+test"full disk (no free space for CASFS) is refused with zero bytes modified"{
+// 40 MiB: ESP 33 MiB + NTFS 5.9 MiB -> < 4 MiB left
+var d=disk_from_buf(Buf.new(40*ONE_MIB),true)
+write_test_gpt(mut d,512,9,[
+(guid_esp(),2048,69631,"EFI"),
+(guid_ms_data(),69632,81000,"FullData")
+])
+build_foreign_esp_with_files(mut d,2048,67584,512,[
+("BOOT","BOOTX64.EFI","FAKE".to_bytes())
+])
+let before=disk_sha256_range(d,0,d.size).unwrap()
+let p=build_plan(d,default_opts(false)).unwrap()
+assert not p.ready
+assert p.refuse_reason.contains("no free space")
+assert execute_install(mut d,default_opts(false),true,p.disk_id,make_fake_kernel(),[]).is_err()
+assert disk_sha256_range(d,0,d.size).unwrap()==before
+}
+test"two-ESP disk: ambiguous without --esp-part, succeeds with --esp-part 1 and leaves ESP 2 byte-identical"{
+// 76 MiB: ESP1 (33 MiB) + ESP2 (33 MiB) + free (8+ MiB)
+var d=disk_from_buf(Buf.new(76*ONE_MIB),true)
+write_test_gpt(mut d,512,10,[
+(guid_esp(),2048,69631,"ESP1"),
+(guid_esp(),69632,137215,"ESP2")
+])
+build_foreign_esp_with_files(mut d,2048,67584,512,[("BOOT","BOOTX64.EFI","ESP1_BOOT".to_bytes())])
+build_foreign_esp_with_files(mut d,69632,67584,512,[("BOOT","BOOTX64.EFI","ESP2_BOOT".to_bytes())])
+let esp2_before=disk_sha256_range(d,69632*512,67584*512).unwrap()
+// Without --esp-part -> refused
+let p_amb=build_plan(d,default_opts(false)).unwrap()
+assert not p_amb.ready
+assert p_amb.refuse_reason.contains("multiple ESPs")
+// With --esp-part 1 -> succeeds and ESP2 raw bytes untouched
+var opts=default_opts(false)
+opts.esp_part=1
+let p_ok=build_plan(d,opts).unwrap()
+assert p_ok.ready
+assert p_ok.foreign_parts.len()==1
+let ir=execute_install(mut d,opts,true,p_ok.disk_id,make_fake_kernel(),[]).unwrap()
+assert ir.ok_install
+assert disk_sha256_range(d,69632*512,67584*512).unwrap()==esp2_before
+assert verify_disk(d,0,1).unwrap().ok_verify
+}
+test"corrupt GPT (flipped CRC and hybrid MBR) is refused with zero bytes modified"{
+var d=disk_from_buf(Buf.new(44*ONE_MIB),true)
+write_test_gpt(mut d,512,11,[
+(guid_esp(),2048,69631,"EFI")
+])
+build_foreign_esp_with_files(mut d,2048,67584,512,[("BOOT","BOOTX64.EFI","ORIG".to_bytes())])
+// Corrupt primary header CRC
+d.mem[512+16]=(d.mem[512+16].to[Int]()^0xFF).to[U8]()
+let before=disk_sha256_range(d,0,d.size).unwrap()
+assert not build_plan(d,default_opts(false)).unwrap().ready
+assert execute_install(mut d,default_opts(false),true,"anything",make_fake_kernel(),[]).is_err()
+assert disk_sha256_range(d,0,d.size).unwrap()==before
+}
+test"full ESP (no free FAT32 clusters) is refused with zero bytes modified"{
+var d=disk_from_buf(Buf.new(44*ONE_MIB),true)
+write_test_gpt(mut d,512,13,[
+(guid_esp(),2048,69631,"FullESP")
+])
+build_foreign_esp_with_files(mut d,2048,67584,512,[("BOOT","BOOTX64.EFI","ORIG".to_bytes())])
+// Mark all remaining FAT0 clusters as allocated (0x0FFFFFFF) to simulate a 100% full ESP
+let f=parse_fat32(d,2048*512,67584*512).unwrap()
+let fat_off=f.part_off+f.rsvd_sec*f.bytes_per_sec
+let fat_bytes=fat_read_table(d,f).unwrap()
+var full_fat:Buf[U8]=Buf.new(fat_bytes.len())
+copy_bytes_into(mut full_fat,0,fat_bytes,0,fat_bytes.len())
+for c in 2..(f.total_clusters+2){
+if fat_next(fat_bytes,c)==0{
+put_u32(mut full_fat,c*4,0x0FFFFFFF)
+}
+}
+let _=disk_write(mut d,fat_off,full_fat.to_bytes())
+let before=disk_sha256_range(d,0,d.size).unwrap()
+let p=build_plan(d,default_opts(false)).unwrap()
+assert not p.ready
+assert p.refuse_reason.contains("insufficient free space")
+assert execute_install(mut d,default_opts(false),true,p.disk_id,make_fake_kernel(),[]).is_err()
+assert disk_sha256_range(d,0,d.size).unwrap()==before
+}
+test"4Kn (4096-byte sector) GPT header detection and validation"{
+// Small 4Kn GPT disk (4 MiB = 1024 sectors of 4096B) to unit-test 4Kn GPT parsing & free-gap planning
+var d=disk_from_buf(Buf.new(4*ONE_MIB),true)
+write_test_gpt(mut d,4096,12,[
+(guid_ms_data(),256,511,"Foreign4Kn")
+])
+assert detect_sector_size(d,0).unwrap()==4096
+let gpt=parse_gpt(d,4096).unwrap()
+assert gpt.sector_size==4096
+assert gpt.parts.len()==1
+assert gpt.parts[0].kind=="MS_BASIC_DATA"
+assert gpt.parts[0].first_lba==256 and gpt.parts[0].last_lba==511
+}
+test"fuzz: 2000 random and adversarial corrupted GPT headers never panic or corrupt bytes"{
+// Compact 40 KiB (80 sectors of 512B) disk buffer so 2,000 iterations run fast in host test
+let sz=80*512
+var base=disk_from_buf(Buf.new(sz),true)
+write_test_gpt(mut base,512,42,[
+(guid_ms_data(),36,44,"ForeignFuzz")
+])
+fill_pattern(mut base,36*512,9*512,77)
+let base_buf=base.mem
+let fake_k=make_fake_kernel()
+var rng=0x510D0525CAFE1234
+var refused_cnt=0
+var parsed_cnt=0
+for iter in 0..2000{
+// xorshift64*
+rng=rng^(rng>>12)
+rng=rng^(rng<<25)
+rng=rng^(rng>>27)
+let r=rng.wrap_mul(2685821657736338717)
+var buf:Buf[U8]=Buf.new(sz)
+if iter%5==0{
+// Pure random header sectors (LBA 0, 1, 2)
+for k in 0..1536{
+rng=rng^(rng>>12)
+rng=rng^(rng<<25)
+rng=rng^(rng>>27)
+buf[k]=(rng&255).to[U8]()
+}
+}else{
+// Start from valid GPT and inject adversarial mutations
+buf.copy_from(0,base_buf,0,sz)
+let mode=iter%10
+if mode==1{
+// Flip random byte in primary header
+let pos=512+(r.abs()%512)
+buf[pos]=(buf[pos].to[Int]()^((r>>8)&255|1)).to[U8]()
+}else if mode==2{
+// Flip random byte in backup header
+let pos=(79*512)+(r.abs()%512)
+buf[pos]=(buf[pos].to[Int]()^((r>>8)&255|1)).to[U8]()
+}else if mode==3{
+// Flip random byte in primary entry array
+let pos=1024+(r.abs()%4096)
+buf[pos]=(buf[pos].to[Int]()^((r>>8)&255|1)).to[U8]()
+}else if mode==4{
+// Hostile header_size with recomputed CRC
+let bad_hsize=if(iter/10)%3==0{0}else if(iter/10)%3==1{91}else{600}
+put_u32(mut buf,512+12,bad_hsize)
+let hc=crc32_skip4(buf.to_bytes(),512,92,16)
+put_u32(mut buf,512+16,hc)
+}else if mode==6{
+// Hostile num_entries / entry_size with recomputed CRC
+put_u32(mut buf,512+80,if(iter/10)%2==0{0}else{999999})
+put_u32(mut buf,512+84,if(iter/10)%2==0{64}else{0x7FFFFFFF})
+let hc=crc32_skip4(buf.to_bytes(),512,92,16)
+put_u32(mut buf,512+16,hc)
+}else if mode==7{
+// Hostile LBA overflow (negative signed 64-bit / huge u64) with recomputed CRC
+put_u64(mut buf,512+40,-1)
+put_u64(mut buf,512+48,-1)
+put_u64(mut buf,512+72,-10)
+let hc=crc32_skip4(buf.to_bytes(),512,92,16)
+put_u32(mut buf,512+16,hc)
+}else if mode==8{
+// Hybrid MBR entry
+buf[446+16+4]=0x07.to[U8]()
+}else if mode==9{
+// Ambiguous dual EFI PART signature at 512 and 4096
+buf.copy_from(4096,base_buf,512,520)
+}else{
+// Random byte anywhere in first 4 KiB
+let pos=r.abs()%4096
+buf[pos]=(buf[pos].to[Int]()^0x5A).to[U8]()
+}
+}
+var d=disk_from_buf(buf,true)
+let snap_before=hash.sha256_bytes(d.mem.to_bytes()).hex()
+let p=build_plan(d,default_opts(false)).unwrap()
+if p.ready{
+parsed_cnt+=1
+}else{
+refused_cnt+=1
+// Confirm install also refuses and writes 0 bytes
+assert execute_install(mut d,default_opts(false),true,"any",fake_k,[]).is_err()
+assert hash.sha256_bytes(d.mem.to_bytes()).hex()==snap_before
+}
+}
+assert refused_cnt+parsed_cnt==2000
+assert refused_cnt>1950
+}
