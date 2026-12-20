@@ -1,10 +1,10 @@
 # Topic: targets
 
-`siq build [PATH] [-o OUT] [--target T] [--exe|--lib|--apk] [--bundle-id ID] [--profile FILE] [--sign IDENTITY] [--check-leaks] [--contain-traps] [-g]` writes a native executable for this host by default; no external toolchain is needed. `--contain-traps` (x86-64 Windows, Linux) makes a trap in a `task.supervise` task a value, as on the interpreter (`siq topic tasks`); `--check-leaks` counts them.
+`siq build [PATH] [-o OUT] [--target T] [--exe|--lib|--apk] [--bundle-id ID] [--profile FILE] [--sign IDENTITY] [--check-leaks] [--contain-traps] [-g]` writes a native executable for this host by default; no external toolchain. `--contain-traps` (x86-64 Windows, Linux) makes a trap in a `task.supervise` task a value, as on the interpreter (`siq topic tasks`); `--check-leaks` counts them.
 
 | Target | Output | Notes |
 |---|---|---|
-| `windows`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` | executable | `macos` is a signed Mach-O for Apple Silicon; `linux-riscv64` is RV64GC, static, no C library (`E0218`), `std.simd` works; `windows` has an `asInvoker` manifest; `--lib`: `.dll`, `.so`, `.dylib` of the `@export(c)` functions (`siq topic ffi`) |
+| `windows`, `windows-arm64`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` | executable | `macos` is a signed Mach-O for Apple Silicon; `windows-arm64` is `windows` in AArch64 (no `-g`, `--lib`, `Ptr.of`); `linux-riscv64` is RV64GC, static, no C library (`E0218`), `std.simd` works; `windows` has an `asInvoker` manifest; `--lib`: `.dll`, `.so`, `.dylib` of the `@export(c)` functions (`siq topic ffi`) |
 | `android-arm64`, `android-x64`, `android` | `.apk` (`android` holds both) | `NativeActivity`, no Java; logcat tag `siq`; `--exe` for `adb shell`; `--lib` the shared object |
 | `ios-sim`, `ios-arm64` | `NAME.app` bundle | `--exe` writes the executable alone (`xcrun simctl spawn`) |
 | `wasm` | `NAME.wasm` | WASI preview 1; no sockets, files, C, `Ptr` or `asm` (`E0218`); tasks work; `@export(host)` functions are exports (below) |
@@ -17,7 +17,6 @@
 siq build app.sq                       # this host
 siq build app.sq --target linux-arm64
 siq build app.sq --target android      # signed .apk: adb install, logcat
-siq build app.sq --target ios-sim      # .app for the simulator, signed ad hoc
 siq build app.sq --target wasm         # run with wasmtime
 ```
 
