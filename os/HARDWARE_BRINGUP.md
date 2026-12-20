@@ -177,11 +177,11 @@ Complete every item **before** formatting or copying files to a USB flash drive:
 
 ### Expected Boot Progression (Screen + COM1 `115200 8N1`)
 
-After `ExitBootServices`, the screen clears to the SiqodOS framebuffer console and a fixed, non-scrolling **Stage Banner** appears in the **top-right corner** advancing through 10 stages:
+After `ExitBootServices`, the screen clears to the SiqodOS framebuffer console and a fixed, non-scrolling **Stage Banner** appears in the **top-right corner** advancing through 10 stages. The console never reads video memory: when the text reaches the bottom it moves up by a quarter of the screen at once and the screen is drawn again from a copy of the text kept in RAM (so a burst of log lines does not crawl on a write-combined or uncached framebuffer):
 
 | Stage Banner | Active Subsystem | Expected Result on Screen / Serial |
 |---|---|---|
-| `STAGE 01/10 EARLY_IDT` | Early IDT and GOP console init | `[1 INFO] SiqodOS Phase 13 kernel up (RO probes + early IDT + <4G SMP + cap-checked)` |
+| `STAGE 01/10 EARLY_IDT` | Early IDT and GOP console init | `[1 INFO] SiqodOS Phase 13 kernel up (RO probes + early IDT + <4G SMP + cap-checked)`, then, on the serial port only (the screen has a fixed number of lines and the desktop checks count on them), one `GOP_CAND` line per Graphics Output handle the firmware has (mode, stride, pixel format, why a handle is unusable), `GOP_CHOSEN idx=a/b ...` (which one the console draws on: a linear framebuffer, the console-out handle first, else the largest current mode; no mode is ever set), `FB_CACHE ... effective=WC` (or `UC`: video memory that is uncached is slow to write) |
 | `STAGE 02/10 PCI_ENUM` | PCI bus 0..255 enumeration | `pci:` lines listing host bridge, GPU, xHCI, NIC |
 | `STAGE 03/10 ACPI_WALK` | RSDP/XSDT/MADT/FADT/HPET/MCFG/DMAR | `ACPI_MADT_CPUS=...`, `ECAM_OK vid_did=0x...`, `MEM_SUMMARY ...` |
 | `STAGE 04/10 NVME_PROBE` | Read-only NVMe probe (`PartitionGate`) | Skipped if internal NVMe is disabled, or `NVME_RO_PROBE_OK ... gate=none bm=restored` |
@@ -189,7 +189,7 @@ After `ExitBootServices`, the screen clears to the SiqodOS framebuffer console a
 | `STAGE 06/10 XHCI_PROBE` | Read-only xHCI probe | `XHCI_RO_PROBE_OK vid=0x... bar0=0x... bm=restored` or `KBD_PS2_FALLBACK_OK` |
 | `STAGE 07/10 APIC_CALIB` | x2APIC/xAPIC + LAPIC timer calibration | `LAPIC_CALIB_OK ticks_per_ms=...` |
 | `STAGE 08/10 NET_PROBE` | VirtIO-net probe | `RNG_ENTROPY_OK`, then `[WARN] NET_NONE (no VirtIO-net found; continuing offline)` (expected on real PC) |
-| `STAGE 09/10 SMP_TEST` | `<0x9F000` trampoline + `<4G` CR3 SMP | `SMP_NCORE_ATOMIC_OK cpus=...` (plus `SMP_4CORE_ATOMIC_OK` when `cpus<=16`), or `[WARN] SMP_PARTIAL` |
+| `STAGE 09/10 SMP_TEST` | `<0x9F000` trampoline + `<4G` CR3 SMP | `SMP_TRAMP pa=0x... vector=0x...` (serial only; a page the firmware gave below 0x9F000; there is no fixed fallback), then `SMP_NCORE_ATOMIC_OK cpus=...` (plus `SMP_4CORE_ATOMIC_OK` when `cpus<=16`), or `[WARN] SMP_PARTIAL`; `[WARN] SMP_SKIPPED reason=...` (`no_low_page`, `no_low_cr3`, `not_loader_data`, `tramp_nx`, ...) when the other processors are left parked on purpose |
 | `STAGE 10/10 USER_ENTRY` | Scheduler check + Ring 3 `init` & `shell` | `SCHED_QOS_AGING_OK`, then `SHELL_READY` |
 
 ### Interactive Checks at `SHELL_READY`

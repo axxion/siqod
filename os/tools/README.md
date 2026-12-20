@@ -2,6 +2,12 @@
 
 Host and WSL build/test helper scripts for SiqodOS.
 
+## `bootpath_test.sh` (Console, Screen Choice and Application Processor Start, R64 D1/D5/D6)
+```sh
+bash os/tools/bootpath_test.sh           # BOOTPATH_ONLY=flood,smp_ok,smp_nolow,gop_vga,gop_two,gop_virtio,gop_ramfb selects scenarios; BOOTPATH_ESP_DIR=DIR reuses an ESP file tree
+```
+Boots the kernel under QEMU+OVMF from a FAT directory copy of the ESP files, one QEMU at a time under the shared lock. `flood`: the test hook `\SQDIR001\FB.TST` (`F`) prints 400 numbered lines on the bare console (VGA 640x480) and stops; the serial line `FB_FLOOD_DONE` carries the jump scrolls and a checksum of the console cells, and the screendump is checksummed by the script: all three must equal the numbers of `klog.con_model` (`siq test os/libs/klog`), the host model of the same console (the console keeps its text in RAM and redraws on a jump scroll; it never reads video memory, which on a real laptop is write-combined or uncached and slow to read). `smp_ok`: `-smp 4` shows `SMP_TRAMP pa=... vector=...` (the page comes from the firmware's `AllocatePages` below 0x9F000, there is no fixed fallback) and `SMP_NCORE_ATOMIC_OK cpus=4`; `smp_nolow`: the hook `\SQDIR001\SMP.TST` (`N`) takes the page away and the log says `SMP_SKIPPED reason=no_low_page` (the shell still comes up). `gop_*`: one, two (`VGA` plus `bochs-display`), `virtio-vga` and `ramfb` display devices: every Graphics Output Protocol handle is listed (`GOP_CAND`) and one is chosen (`GOP_CHOSEN`), by the pure rules of `boot_parse.gop`.
+
 ## `phase20_power_test.sh` (Single-Command Reboot and ACPI S5 Power-Off Harness, R65 step 1)
 ```sh
 bash os/tools/phase20_power_test.sh          # PHASE20_ONLY=q35_shutdown,pc_reboot selects scenarios
