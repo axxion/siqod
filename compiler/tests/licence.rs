@@ -44,6 +44,27 @@ fn expression_is_the_same_everywhere() {
     }
 }
 
+/// The citation metadata (`CITATION.cff`, `codemeta.json`) states the same expression and the copyright holder of `LICENSE-MIT`
+/// as its only author (no e-mail, no identifier of a person).
+#[test]
+fn citation_files_carry_the_expression_and_the_holder() {
+    let holder = read("LICENSE-MIT")
+        .lines()
+        .find_map(|l| l.strip_prefix("Copyright (c) 2026 "))
+        .expect("the copyright line of LICENSE-MIT")
+        .trim()
+        .to_string();
+    let (given, family) = holder.rsplit_once(' ').expect("a given name and a family name");
+    for rel in ["CITATION.cff", "codemeta.json"] {
+        let text = read(rel);
+        assert!(text.contains(&format!("\"{EXPRESSION}\"")), "{rel}: the licence expression `{EXPRESSION}` is missing");
+        assert_eq!(text.matches("Apache-2.0").count(), text.matches(EXPRESSION).count(), "{rel}: another form of the Apache-2.0 name");
+        assert!(text.contains(given) && text.contains(family), "{rel}: the holder `{holder}` of LICENSE-MIT is not the author");
+        assert!(!text.replace("@context", "").contains('@') && !text.to_lowercase().contains("orcid"), "{rel}: an e-mail or an ORCID is written");
+        assert!(text.contains("https://github.com/axxion/siqod"), "{rel}: the repository URL is missing");
+    }
+}
+
 #[test]
 fn every_name_is_an_spdx_identifier() {
     let plain = EXPRESSION.replace(['(', ')'], " ");
