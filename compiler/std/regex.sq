@@ -12,9 +12,11 @@ priv classes:List[(Bool,List[(Int,Int)])]
 // The program as numbers, three to an op (kind, first operand, second operand), for the backtracking matcher.
 priv code:List[Int]
 // Whether the class `k` holds the code point `c` below 128, at `128*k+c`; empty when there are too many classes.
-priv ascii:List[Bool]
+priv ascii:Buf[U8]
 // The bytes below 128 a match can begin with; empty when any byte can (or the pattern can match the empty text or begins with an assertion).
 priv first:List[Bool]
+// Single-byte ASCII strings for possessive negated-byte loops (op 18 in `run_bt_buf`).
+priv pstr:List[Str]
 // No loops: the backtracking matcher decides it (a step budget, and the Pike VM when that is out).
 priv simple:Bool
 // No loop body can match the empty text: the bounded backtracker decides it (`run_bt`), by the states it has been in; its code has the loops as splits and jumps.
@@ -26,6 +28,8 @@ priv nvis:Int
 priv uses:Atomic[Int]
 // The first op after `Save(0)` is `^`: from a start past 0 nothing can match.
 priv anch:Bool
+// Every path to `Done` passes through `Finish` (`$`/`\z`) right before `Save(1), Done`, so any match must end at `text.byte_len()`.
+priv end_anch:Bool
 // The program and its classes as numbers for the matcher of the interpreter (`fastk.sys_text`, item 9.694); see `selfhost/src/hostregex.sq` for the layout.
 priv kprog:List[Int]
 // The lazy DFA kept for the next call (see `Auto`), and the bytes its cache may take.
@@ -223,9 +227,9 @@ code.push(0)
 }
 }
 }
-var ascii:List[Bool]=[]
+var ascii:Buf[U8]=Buf.new(0)
 if classes.len()<=64{
-ascii=List.with_capacity(128*classes.len())
+ascii=Buf.new(128*classes.len())
 for k in 0..classes.len(){
 let(negated,ranges)=classes[k]
 for c in 0..128{
@@ -236,12 +240,15 @@ hit=true
 break
 }
 }
-ascii.push(hit!=negated)
+if hit!=negated{
+ascii[128*k+c]=1.to[U8]()
 }
 }
 }
+}
+var pstr:List[Str]=[]
 if bt and not simple{
-// A greedy loop over one character (`[^ ]+`, `\\d*`, `.*`, `a+`) is one op that takes the whole run at once: kind 17, the consuming op is the next one.
+// A greedy loop over one character (`[^ ]+`, `\\d*`, `.*`, `a+`) is one op that takes the whole run at once: kind 17 (general), 18 (possessive `[^x]*` before `x`, SIMD `find_byte`), 19 (possessive disjoint class before `x`).
 for pc in 0..ops.len(){
 match ops[pc]{
 Loop(body,out,greedy)=>{
@@ -254,6 +261,45 @@ _=>false
 }
 if single{
 code[3*pc]=17
+var nxt=pc+3
+while nxt<ops.len(){
+match ops[nxt]{
+Save(_)=>nxt+=1
+_=>break
+}
+}
+if nxt<ops.len(){
+match ops[nxt]{
+One(stop)=>{
+if stop>=0 and stop<128{
+match ops[pc+1]{
+In(k)=>{
+let(neg,ranges)=classes[k]
+if neg and ranges.len()==1 and ranges[0].0==stop and ranges[0].1==stop{
+code[3*pc]=18
+code[3*pc+1]=pstr.len()
+pstr.push(Char.from_code(stop).to_str())
+}else if ascii.len()>0 and ascii[k*128+stop]==0{
+code[3*pc]=19
+}
+}
+One(c)=>{
+if c!=stop{
+code[3*pc]=19
+}
+}
+Any=>{
+if stop==10{
+code[3*pc]=19
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
 }
 }
 }
@@ -273,7 +319,47 @@ vidx.push(-1)
 }
 let first=regex.first_bytes(ops,classes)
 let anch=ops.len()>1 and ops[1]==regex.Op.Begin
-ok(regex.Regex{ops:ops,classes:classes,groups:groups,code:code,ascii:ascii,first:first,simple:simple,bt:bt,uses:Atomic.new(0),vidx:vidx,nvis:nvis,anch:anch,kprog:if kern{regex.kernel_program(ops,classes,groups,first,anch)}else{[]},pool:Shared.new(none),limit:regex.DFA_LIMIT,least:-1,lit:regex.prefix(ops),names:names,kern:kern,dfa:dfa})
+let lit=regex.prefix(ops)
+var end_anch=not anch and lit.byte_len()==0 and ops.len()>=3 and ops[ops.len()-3]==regex.Op.Finish
+if end_anch{
+let fpos=ops.len()-3
+for pc in 0..fpos{
+match ops[pc]{
+Split(x,y)=>{
+if x>fpos or y>fpos{
+end_anch=false
+break
+}
+}
+Loop(body,out,_)=>{
+if body>fpos or out>fpos{
+end_anch=false
+break
+}
+}
+Back(top)=>{
+if top>fpos{
+end_anch=false
+break
+}
+}
+Jump(x)=>{
+if x>fpos{
+end_anch=false
+break
+}
+}
+Skip(x,y)=>{
+if x>fpos or y>fpos{
+end_anch=false
+break
+}
+}
+_=>{}
+}
+}
+}
+ok(regex.Regex{ops:ops,classes:classes,groups:groups,code:code,ascii:ascii,first:first,pstr:pstr,simple:simple,bt:bt,uses:Atomic.new(0),vidx:vidx,nvis:nvis,anch:anch,end_anch:end_anch,kprog:if kern{regex.kernel_program(ops,classes,groups,first,anch)}else{[]},pool:Shared.new(none),limit:regex.DFA_LIMIT,least:-1,lit:lit,names:names,kern:kern,dfa:dfa})
 }
 // The numbers the matcher of the interpreter reads (`selfhost/src/hostregex.sq`): the header, the first-byte set as four words, four numbers to an op, the classes.
 fn kernel_program(ops:List[regex.Op],classes:List[(Bool,List[(Int,Int)])],groups:Int,first:List[Bool],anch:Bool)->List[Int]{
@@ -415,6 +501,19 @@ return self.run(text,0).is_some()
 var d=self.take()
 var found=false
 if d.on{
+if self.end_anch{
+if not d.has_rv{
+d.rv=regex.auto_reverse(d.fw,self.limit/4)
+d.has_rv=true
+}
+let s=d.rv.scan_r(text,0,text.byte_len())
+if s>=0{
+found=true
+}else if s==-2{
+d.leave()
+found=self.run(text,0).is_some()
+}
+}else{
 let at=if self.lit.byte_len()>0{text.find_byte(self.lit,0)}else{0}
 let e=if at<0{-1}else{d.fw.scan_f(text,at,true)}
 if e>=0{
@@ -422,6 +521,7 @@ found=true
 }else if e==-2{
 d.leave()
 found=self.run(text,0).is_some()
+}
 }
 }else{
 found=self.run(text,0).is_some()
@@ -644,6 +744,29 @@ self.pool.set(some(d))
 fn step(self,text:Str,from0:Int,caps:Bool,mut d:regex.Dfa)->Bool{
 var from=from0
 if d.on{
+if self.end_anch{
+if not d.has_rv{
+d.rv=regex.auto_reverse(d.fw,self.limit/4)
+d.has_rv=true
+}
+let n=text.byte_len()
+let s=d.rv.scan_r(text,from,n)
+if s==-1{
+return false
+}
+if s>=0{
+d.ms=s
+d.me=n
+if caps and self.groups>1{
+match self.run_span(text,s,n,mut d){
+some(sp)=>d.spans=sp
+none=>d.spans=[s,n]
+}
+}
+return true
+}
+d.leave()
+}else{
 if self.lit.byte_len()>0{
 // A match begins with the literal: jump to its next occurrence (16 bytes at a time).
 from=text.find_byte(self.lit,from0)
@@ -666,7 +789,7 @@ if s>=0{
 d.ms=s
 d.me=e
 if caps and self.groups>1{
-match self.run_span(text,s,e){
+match self.run_span(text,s,e,mut d){
 some(sp)=>d.spans=sp
 none=>d.spans=[s,e]
 }
@@ -675,6 +798,7 @@ return true
 }
 }
 d.leave()
+}
 }
 match self.run(text,from){
 some(sp)=>{
@@ -687,9 +811,22 @@ none=>false
 }
 }
 // The spans of the match that begins at `s` and ends at `e`, which the DFA found: the backtracker looks at that stretch alone.
-fn run_span(self,text:Str,s:Int,e:Int)->Opt[List[Int]]{
+fn run_span(self,text:Str,s:Int,e:Int,mut d:regex.Dfa)->Opt[List[Int]]{
 if self.bt and not self.simple and self.nvis*(e-s+1)<=regex.BT_CELLS and fastk.sys_on(0)!=1{
-let r=self.run_bt(text,s,text.byte_len(),e)
+let need=self.nvis*(e-s+1)
+if d.bt_vis.len()<need{
+d.bt_vis=Buf.new(need.max(256))
+d.bt_gen=1
+}else if d.bt_gen>=255{
+d.bt_vis=Buf.new(d.bt_vis.len())
+d.bt_gen=1
+}else{
+d.bt_gen+=1
+}
+if d.bt_stack.len()<96{
+d.bt_stack=Buf.new(96)
+}
+let r=self.run_bt_buf(text,s,text.byte_len(),e,mut d.bt_vis,d.bt_gen,mut d.bt_stack)
 if r.is_empty(){
 return none
 }
@@ -793,18 +930,26 @@ fn run_bt(self,text:Str,from:Int,n:Int,lim:Int)->List[Int]{
 let w=lim-from+1
 var vis:Buf[U8]=Buf.new(self.nvis*w)
 var stack:Buf[Int]=Buf.new(96)
-var caps:List[Int]=[-1]*(2*self.groups)
+self.run_bt_buf(text,from,n,lim,mut vis,1,mut stack)
+}
+// Bounded backtracker using caller-owned visited and stack buffers (`gen` in 1..255 marks cells visited in this call).
+fn run_bt_buf(self,text:Str,from:Int,n:Int,lim:Int,mut vis:Buf[U8],gen:Int,mut stack:Buf[Int])->List[Int]{
+let w=lim-from+1
+let g=gen.to[U8]()
+let buf=text.to_bytes().to_buf()
+var caps:List[Int]=if self.groups==1{[-1,-1]}else if self.groups==2{[-1,-1,-1,-1]}else if self.groups==3{[-1,-1,-1,-1,-1,-1]}else if self.groups==4{[-1,-1,-1,-1,-1,-1,-1,-1]}else{[-1]*(2*self.groups)}
 let first=self.first
 let skip=first.len()>0
 let code=self.code
 let vidx=self.vidx
 let ascii=self.ascii
 let table=ascii.len()>0
+let pstr=self.pstr
 var start=from
 while start<=lim{
 if skip{
 while start<n{
-let b=text.byte_at(start)
+let b=buf[start].to[Int]()
 if b>=128 or first[b]{
 break
 }
@@ -823,16 +968,17 @@ var pc=1
 var pos=start
 var state=-1
 while state<0{
-let k=code[3*pc]
-let a=code[3*pc+1]
+let p3=pc*3
+let k=code[p3]
+let a=code[p3+1]
 var ok=true
 if k<=2{
 if pos>=lim{
 ok=false
 }else{
-let b=text.byte_at(pos)
+let b=buf[pos].to[Int]()
 if b<128{
-let hit=if k==0{b==a}else if k==1{b!=10}else if table{ascii[a*128+b]}else{self.in_class(a,b)}
+let hit=if k==0{b==a}else if k==1{b!=10}else if table{ascii[a.wrap_mul(128).wrap_add(b)]!=0}else{self.in_class(a,b)}
 if hit{
 pc+=1
 pos+=1
@@ -852,17 +998,17 @@ ok=false
 }
 }else if k==3{
 let cell=vidx[pc]*w+pos-from
-if vis[cell]!=0{
+if vis[cell]==g{
 ok=false
 }else{
-vis[cell]=1
+vis[cell]=g
 if sp+3>stack.len(){
 var bigger:Buf[Int]=Buf.new(2*stack.len())
 bigger.copy_from(0,stack,0,sp)
 stack=bigger
 }
 stack[sp]=0
-stack[sp+1]=code[3*pc+2]
+stack[sp+1]=code[p3+2]
 stack[sp+2]=pos
 sp+=3
 pc=a
@@ -884,33 +1030,72 @@ pc+=1
 }else if k==17{
 // A greedy run of one character class from `pos`: the states of the loop are marked as the run goes, the choices to leave it at each place are one entry on the stack (the last place first).
 let cell=vidx[pc]*w+pos-from
-if vis[cell]!=0{
+if vis[cell]==g{
 ok=false
 }else{
-vis[cell]=1
-let ck=code[3*pc+3]
-let ca=code[3*pc+4]
+vis[cell]=g
+let ck=code[p3+3]
+let ca=code[p3+4]
 let lo=pos
 var cur=pos
 var wide=false
-var go=true
-while go{
-if cur>=lim{
-go=false
-}else{
-let b=text.byte_at(cur)
+var vc=cell.wrap_add(1)
+if ck==0{
+while cur<lim{
+let b=buf[cur].to[Int]()
 if b>=128{
-go=false
 wide=true
-}else{
-let hit=if ck==0{b==ca}else if ck==1{b!=10}else if table{ascii[ca*128+b]}else{self.in_class(ca,b)}
-if hit and vis[cell+cur+1-lo]==0{
-vis[cell+cur+1-lo]=1
+break
+}
+if b!=ca or vis[vc]==g{
+break
+}
+vis[vc]=g
+vc=vc.wrap_add(1)
 cur+=1
+}
+}else if ck==1{
+while cur<lim{
+let b=buf[cur].to[Int]()
+if b>=128{
+wide=true
+break
+}
+if b==10 or vis[vc]==g{
+break
+}
+vis[vc]=g
+vc=vc.wrap_add(1)
+cur+=1
+}
+}else if table{
+let base=ca*128
+while cur<lim{
+let b=buf[cur].to[Int]()
+if b>=128{
+wide=true
+break
+}
+if ascii[base.wrap_add(b)]==0 or vis[vc]==g{
+break
+}
+vis[vc]=g
+vc=vc.wrap_add(1)
+cur+=1
+}
 }else{
-go=false
+while cur<lim{
+let b=buf[cur].to[Int]()
+if b>=128{
+wide=true
+break
 }
+if not self.in_class(ca,b)or vis[vc]==g{
+break
 }
+vis[vc]=g
+vc=vc.wrap_add(1)
+cur+=1
 }
 }
 if sp+6>stack.len(){
@@ -920,21 +1105,77 @@ stack=bigger
 }
 if cur>lo{
 stack[sp]=2+lo
-stack[sp+1]=code[3*pc+2]
+stack[sp+1]=code[p3+2]
 stack[sp+2]=cur-1
 sp+=3
 }
 if wide{
 stack[sp]=0
-stack[sp+1]=code[3*pc+2]
+stack[sp+1]=code[p3+2]
 stack[sp+2]=cur
 sp+=3
 pc+=1
 }else{
-pc=code[3*pc+2]
+pc=code[p3+2]
 }
 pos=cur
 }
+}else if k==18{
+// Possessive `[^x]*` immediately before literal `x`: SIMD `find_byte` skips straight to `x`, no `vis` or `stack`.
+let hit=text.find_byte(pstr[a],pos)
+pos=if hit<0 or hit>lim{lim}else{hit}
+pc=code[p3+2]
+}else if k==19{
+// Possessive greedy single-char run before a disjoint literal: no `vis` or `stack`.
+let ck=code[p3+3]
+let ca=code[p3+4]
+var cur=pos
+if ck==0{
+while cur<lim{
+let b=buf[cur].to[Int]()
+if b!=ca{
+break
+}
+cur+=1
+}
+}else if ck==1{
+while cur<lim{
+let b=buf[cur].to[Int]()
+if b==10{
+break
+}
+if b<128{
+cur+=1
+}else{
+let d=regex.decode(text,cur)
+if cur+d.1<=lim{
+cur+=d.1
+}else{
+break
+}
+}
+}
+}else{
+let base=ca*128
+while cur<lim{
+let b=buf[cur].to[Int]()
+if b<128{
+if ascii[base.wrap_add(b)]==0{
+break
+}
+cur+=1
+}else{
+let d=regex.decode(text,cur)
+if self.in_class(ca,d.0)and cur+d.1<=lim{
+cur+=d.1
+}else{
+break
+}
+}
+}
+}
+pos=cur
+pc=code[p3+2]
 }else if k==8{
 if pos==0{
 pc+=1
@@ -1036,6 +1277,7 @@ let skip=first.len()>0
 let code=self.code
 let ascii=self.ascii
 let table=ascii.len()>0
+let pstr=self.pstr
 var start=from
 while start<=n{
 if skip{
@@ -1073,7 +1315,7 @@ ok=false
 }else{
 let b=text.byte_at(pos)
 if b<128{
-let hit=if k==0{b==a}else if k==1{b!=10}else if table{ascii[a*128+b]}else{self.in_class(a,b)}
+let hit=if k==0{b==a}else if k==1{b!=10}else if table{ascii[a*128+b]!=0}else{self.in_class(a,b)}
 if hit{
 pc+=1
 pos+=1
@@ -1406,6 +1648,9 @@ on:Bool
 ms:Int
 me:Int
 spans:List[Int]
+bt_vis:Buf[U8]
+bt_gen:Int
+bt_stack:Buf[Int]
 }
 impl regex.Dfa{
 // The DFA is given up for this pattern: its cache is dropped.
@@ -1414,13 +1659,16 @@ self.on=false
 self.fw=regex.auto_none()
 self.rv=regex.auto_none()
 self.has_rv=false
+self.bt_vis=Buf.new(0)
+self.bt_gen=0
+self.bt_stack=Buf.new(0)
 }
 }
 fn dfa_off()->regex.Dfa{
-regex.Dfa{fw:regex.auto_none(),rv:regex.auto_none(),has_rv:false,on:false,ms:0,me:0,spans:[]}
+regex.Dfa{fw:regex.auto_none(),rv:regex.auto_none(),has_rv:false,on:false,ms:0,me:0,spans:[],bt_vis:Buf.new(0),bt_gen:0,bt_stack:Buf.new(0)}
 }
 fn dfa_new(ops:List[regex.Op],classes:List[(Bool,List[(Int,Int)])],anch:Bool,limit:Int,fast:Bool)->regex.Dfa{
-regex.Dfa{fw:regex.auto_forward(ops,classes,anch,limit-limit/4,fast),rv:regex.auto_none(),has_rv:false,on:true,ms:0,me:0,spans:[]}
+regex.Dfa{fw:regex.auto_forward(ops,classes,anch,limit-limit/4,fast),rv:regex.auto_none(),has_rv:false,on:true,ms:0,me:0,spans:[],bt_vis:Buf.new(0),bt_gen:0,bt_stack:Buf.new(0)}
 }
 /// The matches of a text one at a time (`Regex.find_iter`).
 pub struct Matches{
@@ -1499,7 +1747,7 @@ guard:Int
 // The node of the `Done` op.
 done:Int
 // The classes of bytes: the class of each byte, a byte of each class, whether it is a word byte or a continuation byte; the class `nc` is the end of the text.
-cls:List[Int]
+cls:Buf[U8]
 rep:List[Int]
 isw:List[Bool]
 cont:List[Bool]
@@ -1508,7 +1756,8 @@ stride:Int
 needs:Bool
 needw:Bool
 // The cache.
-trans:List[Int]
+trans:Buf[I32]
+tlen:Int
 kern:List[List[Int]]
 fl:List[Int]
 ids:Map[List[Int],Int]
@@ -1527,6 +1776,10 @@ fast:Bool
 // Whether `(?m)` anchors are in the program, and for each class whether it is the line feed.
 needn:Bool
 isnl:List[Bool]
+// DFA state acceleration: for each class whether it contains only a single byte; each state row stores its exit byte code at `trans[row + nc + 1]` (-1 none, 0..127 ASCII exit, 128 any non-ASCII).
+single:List[Bool]
+acheck:List[Bool]
+has_accel:Bool
 }
 // The code points of a class as sorted, disjoint ranges (the negation applied) up to U+10FFFF.
 fn merged(negated:Bool,ranges:List[(Int,Int)])->List[(Int,Int)]{
@@ -1764,11 +2017,12 @@ if needn{
 cut[10]=true
 cut[11]=true
 }
-var cls:List[Int]=[0]*256
+var cls:Buf[U8]=Buf.new(256)
 var rep:List[Int]=[]
 var isw:List[Bool]=[]
 var cont:List[Bool]=[]
 var isnl:List[Bool]=[]
+var ccnt:List[Int]=[]
 var c=-1
 for x in 0..256{
 if x==0 or cut[x]{
@@ -1777,12 +2031,18 @@ rep.push(x)
 isw.push(regex.is_word(x))
 cont.push(x>=128 and x<192)
 isnl.push(x==10)
+ccnt.push(0)
 }
-cls[x]=c
+cls[x]=c.to[U8]()
+ccnt[c]+=1
+}
+var single:List[Bool]=[]
+for k in 0..ccnt.len(){
+single.push(ccnt[k]==1)
 }
 let nc=c+1
 let nn=bl.kind.len()
-var au=regex.Auto{rev:false,kind:bl.kind,a:bl.a,b:bl.b,g:bl.g,tr:bl.tr,eoff:[],ekind:[],ea:[],eb:[],eto:[],guard:guard,done:n-1,cls:cls,rep:rep,isw:isw,cont:cont,nc:nc,stride:nc+1,needs:needs,needw:needw,trans:[],kern:[],fl:[],ids:Map.new(),starts:[-1]*16,used:0,budget:budget,mark:regex.mark_new(nn),kmark:[0]*nn,gen:0,bytes:0,anchor:0,failed:false,fast:fast,needn:needn,isnl:isnl}
+var au=regex.Auto{rev:false,kind:bl.kind,a:bl.a,b:bl.b,g:bl.g,tr:bl.tr,eoff:[],ekind:[],ea:[],eb:[],eto:[],guard:guard,done:n-1,cls:cls,rep:rep,isw:isw,cont:cont,nc:nc,stride:nc+2,needs:needs,needw:needw,trans:Buf.new(0),tlen:0,kern:[],fl:[],ids:Map.new(),starts:[-1]*16,used:0,budget:budget,mark:regex.mark_new(nn),kmark:[0]*nn,gen:0,bytes:0,anchor:0,failed:false,fast:fast,needn:needn,isnl:isnl,single:single,acheck:[],has_accel:false}
 au.reset()
 au
 }
@@ -1856,19 +2116,139 @@ if f.kind[u]==9 or f.kind[u]==14{
 has_finish=true
 }
 }
-var au=regex.Auto{rev:true,kind:[],a:[],b:[],g:[],tr:[],eoff:eoff,ekind:ekind,ea:ea,eb:eb,eto:eto,guard:-1,done:f.done,cls:f.cls,rep:f.rep,isw:f.isw,cont:f.cont,nc:f.nc,stride:f.stride,needs:has_finish,needw:f.needw,trans:[],kern:[],fl:[],ids:Map.new(),starts:[-1]*16,used:0,budget:budget,mark:[0]*nn,kmark:[0]*nn,gen:0,bytes:0,anchor:0,failed:false,fast:f.fast,needn:f.needn,isnl:f.isnl}
+var au=regex.Auto{rev:true,kind:[],a:[],b:[],g:[],tr:[],eoff:eoff,ekind:ekind,ea:ea,eb:eb,eto:eto,guard:-1,done:f.done,cls:f.cls,rep:f.rep,isw:f.isw,cont:f.cont,nc:f.nc,stride:f.stride,needs:has_finish,needw:f.needw,trans:Buf.new(0),tlen:0,kern:[],fl:[],ids:Map.new(),starts:[-1]*16,used:0,budget:budget,mark:[0]*nn,kmark:[0]*nn,gen:0,bytes:0,anchor:0,failed:false,fast:f.fast,needn:f.needn,isnl:f.isnl,single:f.single,acheck:[],has_accel:false}
 au.reset()
 au
+}
+// Hot forward DFA step loop from byte 0 with zero-division ASCII self-loop acceleration (`trans[row + eoi1]` holds exit byte).
+fn scan_f_accel0(buf:Buf[U8],cls:Buf[U8],trans:Buf[I32],eoi1:Int,mut s:Int)->Int{
+let n=buf.len()
+var i=0
+var st=s
+while i<n{
+let v=trans[st.wrap_add(cls[buf[i].to[Int]()].to[Int]())].to[Int]()
+if v<0{
+s=st
+return i
+}
+if v==st{
+let ab=trans[st.wrap_add(eoi1)].to[Int]()
+if ab>=0{
+i+=1
+while i<n{
+let b=buf[i].to[Int]()
+if b==ab or b>=128{
+break
+}
+i+=1
+}
+continue
+}
+}
+st=v
+i+=1
+}
+s=st
+i
+}
+// Hot forward DFA step loop from byte `i0 > 0` with zero-division ASCII self-loop acceleration.
+fn scan_f_accel(buf:Buf[U8],cls:Buf[U8],trans:Buf[I32],eoi1:Int,mut s:Int,i0:Int)->Int{
+let n=buf.len()
+var i=i0
+var st=s
+while i<n{
+let v=trans[st.wrap_add(cls[buf[i].to[Int]()].to[Int]())].to[Int]()
+if v<0{
+s=st
+return i
+}
+if v==st{
+let ab=trans[st.wrap_add(eoi1)].to[Int]()
+if ab>=0{
+i+=1
+while i<n{
+let b=buf[i].to[Int]()
+if b==ab or b>=128{
+break
+}
+i+=1
+}
+continue
+}
+}
+st=v
+i+=1
+}
+s=st
+i
+}
+// Hot forward DFA step loop from byte 0: all tables in registers, unchecked byte loads (`i` from 0 to `buf.len()`), wrap_add for `s + c`, `(i, s)` returned in registers.
+fn scan_f_fast0(buf:Buf[U8],cls:Buf[U8],trans:Buf[I32],mut s:Int)->Int{
+let n=buf.len()
+var i=0
+var st=s
+while i<n{
+let v=trans[st.wrap_add(cls[buf[i].to[Int]()].to[Int]())].to[Int]()
+if v<0{
+s=st
+return i
+}
+st=v
+i+=1
+}
+s=st
+i
+}
+// Hot forward DFA step loop from byte `i0 > 0`.
+fn scan_f_fast(buf:Buf[U8],cls:Buf[U8],trans:Buf[I32],mut s:Int,i0:Int)->Int{
+let n=buf.len()
+var i=i0
+var st=s
+while i<n{
+let v=trans[st.wrap_add(cls[buf[i].to[Int]()].to[Int]())].to[Int]()
+if v<0{
+s=st
+return i
+}
+st=v
+i+=1
+}
+s=st
+i
+}
+// Hot reverse DFA step loop from byte `j0` down to `from`.
+fn scan_r_fast(buf:Buf[U8],cls:Buf[U8],trans:Buf[I32],mut s:Int,from:Int,j0:Int)->Int{
+var j=j0
+var st=s
+while j>from{
+let v=trans[st.wrap_add(cls[buf[j.wrap_sub(1)].to[Int]()].to[Int]())].to[Int]()
+if v<0{
+s=st
+return j
+}
+st=v
+j-=1
+}
+s=st
+j
 }
 impl regex.Auto{
 // The cache emptied: row 0 is the state with no thread.
 fn reset(mut self){
-self.trans=[-2]*self.stride
+let cap=(self.stride*16).max(64)
+var tr:Buf[I32]=Buf.new(cap)
+for k in 0..self.stride{
+tr[k]=(-2).to[I32]()
+}
+self.trans=tr
+self.tlen=self.stride
 self.kern=[[]]
 self.fl=[0]
 self.ids=Map.new()
 self.starts=[-1]*16
 self.used=self.stride*8+128
+self.acheck=[true]
+self.has_accel=false
 }
 // The row of the state of these threads and flags, made when there is none.
 fn intern(mut self,kernel:List[Int],flags:Int)->Int{
@@ -1884,11 +2264,20 @@ none=>{}
 let id=self.kern.len()
 self.kern.push(kernel)
 self.fl.push(flags)
-for _k in 0..self.stride{
-self.trans.push(-1)
+let row=self.tlen
+let need=row+self.stride
+if need>self.trans.len(){
+var big:Buf[I32]=Buf.new((self.trans.len()*2).max(need))
+big.copy_from(0,self.trans,0,row)
+self.trans=big
 }
+for k in row..need{
+self.trans[k]=(-1).to[I32]()
+}
+self.tlen=need
 self.ids.insert(key,id)
 self.used+=self.stride*8+kernel.len()*16+160
+self.acheck.push(false)
 id*self.stride
 }
 // The row of the state a scan begins in: flags 2 for the beginning of the text, 1 for a word byte before.
@@ -2097,6 +2486,45 @@ nk.push(self.guard)
 }
 (nk,m)
 }
+// Checks whether state `id` (at `row`) self-loops on every ASCII byte except at most one single byte, and if so stores that exit byte in `trans[row + nc + 1]`.
+fn try_accel(mut self,row:Int,id:Int){
+let kernel=self.kern[id]
+let flags=self.fl[id]
+var exit_cls=-1
+for c in 0..self.nc{
+if self.rep[c]>=128{
+continue
+}
+let tv=self.trans[row+c].to[Int]()
+var loops=tv==row
+if not loops and tv==-1{
+let(nk,m)=self.step(kernel,flags,c)
+var nf=0
+if self.needw and self.isw[c]{
+nf=1
+}
+if self.needn and self.isnl[c]{
+nf=nf|8
+}
+if self.guard>=0 and(m or(flags&4)!=0){
+nf=nf|4
+}
+if not m and nf==flags and nk==kernel{
+self.trans[row+c]=row.to[I32]()
+loops=true
+}
+}
+if not loops{
+if exit_cls>=0 or not self.single[c]{
+return
+}
+exit_cls=c
+}
+}
+let ab=if exit_cls>=0{self.rep[exit_cls]}else{128}
+self.trans[row+self.nc+1]=ab.to[I32]()
+self.has_accel=true
+}
 // The table entry of the state at `row` for the class `sym`, worked out and kept (`-1` was there). The cache is emptied first when it is full.
 fn miss(mut self,row:Int,sym:Int)->Int{
 let id=row/self.stride
@@ -2105,7 +2533,7 @@ let flags=self.fl[id]
 let(nk,m)=self.step(kernel,flags,sym)
 if sym==self.nc{
 let v=if m{-3}else{-2}
-self.trans[row+sym]=v
+self.trans[row+sym]=v.to[I32]()
 return v
 }
 var nf=0
@@ -2141,30 +2569,35 @@ self.failed=true
 }
 let v=if nk.is_empty(){if m{-3}else{-2}}else if m{-3-nrow}else{nrow}
 if not emptied{
-self.trans[row+sym]=v
+self.trans[row+sym]=v.to[I32]()
+if not self.rev and not self.failed and v==row and self.nc<=64 and self.kern.len()<256 and not self.acheck[id]{
+self.acheck[id]=true
+self.try_accel(row,id)
+}
 }
 v
 }
 // The end of the leftmost-first match that begins at `from` or later, -1 for none, -2 when the DFA gave up. `any`: the first end seen is the answer (`matches`).
 fn scan_f(mut self,text:Str,from:Int,any:Bool)->Int{
-let n=text.byte_len()
-let flags=(if from==0{2}else{0})|(if from>0 and regex.is_word(text.byte_at(from-1)){1}else{0})|(if from>0 and text.byte_at(from-1)==10{8}else{0})
+let buf=text.to_bytes().to_buf()
+let n=buf.len()
+let flags=if from==0{2}else{let pb=buf[from-1].to[Int]()
+(if regex.is_word(pb){1}else{0})|(if pb==10{8}else{0})}
 var s=self.start(flags,0)
 var i=from
 var last=-1
-self.anchor=from
+var anchor=from
 while i<n{
-let v=self.trans[s+self.cls[text.byte_at(i)]]
-if v>=0{
-s=v
-i+=1
-continue
+i=if self.has_accel{if i==0{regex.scan_f_accel0(buf,self.cls,self.trans,self.nc+1,mut s)}else{regex.scan_f_accel(buf,self.cls,self.trans,self.nc+1,mut s,i)}}else if i==0{regex.scan_f_fast0(buf,self.cls,self.trans,mut s)}else{regex.scan_f_fast(buf,self.cls,self.trans,mut s,i)}
+if i>=n{
+break
 }
-var w=v
+let c=self.cls[buf[i].to[Int]()].to[Int]()
+var w=self.trans[s.wrap_add(c)].to[Int]()
 if w==-1{
-self.bytes+=i-self.anchor
-self.anchor=i
-w=self.miss(s,self.cls[text.byte_at(i)])
+self.bytes+=i-anchor
+anchor=i
+w=self.miss(s,c)
 if self.failed{
 return-2
 }
@@ -2185,9 +2618,9 @@ return last
 s=w
 i+=1
 }
-self.bytes+=i-self.anchor
+self.bytes+=i-anchor
 let eoi=self.nc
-var v=self.trans[s+eoi]
+var v=self.trans[s.wrap_add(eoi)].to[Int]()
 if v==-1{
 v=self.miss(s,eoi)
 }
@@ -2198,20 +2631,25 @@ last
 }
 // The start of the leftmost match that ends at `e` and begins at `from` or later (the reversed program, read from `e` back), -1 if there is none, -2 when the DFA gave up.
 fn scan_r(mut self,text:Str,from:Int,e:Int)->Int{
-let n=text.byte_len()
-let flags=(if e==n{2}else{0})|(if e<n and regex.is_word(text.byte_at(e)){1}else{0})|(if e<n and text.byte_at(e)==10{8}else{0})
+let buf=text.to_bytes().to_buf()
+let n=buf.len()
+let flags=if e==n{2}else{let eb=buf[e].to[Int]()
+(if regex.is_word(eb){1}else{0})|(if eb==10{8}else{0})}
 let done=self.done
 var s=self.start(flags,done)
 var j=e
 var best=-1
-self.anchor=e
+var anchor=e
 while j>from{
-let c=self.cls[text.byte_at(j-1)]
-let v=self.trans[s+c]
-var w=v
+j=regex.scan_r_fast(buf,self.cls,self.trans,mut s,from,j)
+if j<=from{
+break
+}
+let c=self.cls[buf[j-1].to[Int]()].to[Int]()
+var w=self.trans[s.wrap_add(c)].to[Int]()
 if w==-1{
-self.bytes+=self.anchor-j
-self.anchor=j
+self.bytes+=anchor-j
+anchor=j
 w=self.miss(s,c)
 if self.failed{
 return-2
@@ -2230,9 +2668,9 @@ return best
 s=w
 j-=1
 }
-let sym=if from==0{self.nc}else{self.cls[text.byte_at(from-1)]}
-self.bytes+=self.anchor-j
-var v=self.trans[s+sym]
+let sym=if from==0{self.nc}else{self.cls[buf[from-1].to[Int]()].to[Int]()}
+self.bytes+=anchor-j
+var v=self.trans[s.wrap_add(sym)].to[Int]()
 if v==-1{
 v=self.miss(s,sym)
 }
@@ -2243,7 +2681,7 @@ best
 }
 }
 fn auto_none()->regex.Auto{
-regex.Auto{rev:false,kind:[],a:[],b:[],g:[],tr:[],eoff:[],ekind:[],ea:[],eb:[],eto:[],guard:-1,done:0,cls:[],rep:[],isw:[],cont:[],nc:0,stride:1,needs:false,needw:false,trans:[],kern:[],fl:[],ids:Map.new(),starts:[],used:0,budget:0,mark:[],kmark:[],gen:0,bytes:0,anchor:0,failed:false,fast:false,needn:false,isnl:[]}
+regex.Auto{rev:false,kind:[],a:[],b:[],g:[],tr:[],eoff:[],ekind:[],ea:[],eb:[],eto:[],guard:-1,done:0,cls:Buf.new(0),rep:[],isw:[],cont:[],nc:0,stride:2,needs:false,needw:false,trans:Buf.new(0),tlen:0,kern:[],fl:[],ids:Map.new(),starts:[],used:0,budget:0,mark:[],kmark:[],gen:0,bytes:0,anchor:0,failed:false,fast:false,needn:false,isnl:[],single:[],acheck:[],has_accel:false}
 }
 @derive(Eq)
 enum Op{
