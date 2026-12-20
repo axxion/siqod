@@ -900,6 +900,7 @@ pub host:Str
 pub roots:List[Bytes]
 pub now:Opt[Int]
 pub insecure_time:Bool
+pub session_id:Bytes
 pub x25519_priv:Bytes
 pub suite:Int
 pub cipher:crypto.Cipher
@@ -1003,6 +1004,7 @@ host:host,
 roots:roots,
 now:now,
 insecure_time:insecure_time,
+session_id:session32,
 x25519_priv:priv_key,
 suite:0,
 cipher:crypto.Cipher.Aes128Gcm,
@@ -1076,6 +1078,14 @@ c.write_iv=iv
 c.write_seq=0
 c.writing_enc=true
 }
+// RFC 8446 4.1.3: the server echoes the ClientHello legacy_session_id byte for byte.
+fn sh_session_echo_ok(sent:Bytes,echoed:Bytes)->Bool{
+sent.len()==echoed.len()and bytes_eq(sent,echoed)
+}
+// RFC 8446 4.2.3: rsa_pkcs1_sha256 (0x0401) is for certificate signatures only, never for CertificateVerify.
+fn cert_verify_scheme_ok(scheme:Int,pk_kind:Int)->Bool{
+(scheme==0x0403 and pk_kind==PUBKEY_EC_P256)or(scheme==0x0804 and pk_kind==PUBKEY_RSA)or(scheme==0x0807 and pk_kind==PUBKEY_ED25519)
+}
 fn handle_server_hello(mut c:TlsClient,msg:Bytes,body:Bytes)->Res[(),Str]{
 if body.len()<38{
 return err("TLS ServerHello too short")
@@ -1085,10 +1095,19 @@ let hrr=Bytes.of([0xCF,0x21,0xAD,0x74,0xE5,0x9A,0x61,0x11,0xBE,0x1D,0x8C,0x02,0x
 if bytes_eq(bytes_slice(body,2,32),hrr){
 return err("TLS HelloRetryRequest unsupported")
 }
+if body.u16_be(0).unwrap()!=0x0303{
+return err("TLS ServerHello legacy_version is not TLS 1.2")
+}
 let sid_len=body.byte_at(34)
 var pos=35+sid_len
 if pos+5>body.len(){
 return err("TLS ServerHello truncated after session id")
+}
+if not sh_session_echo_ok(c.session_id,bytes_slice(body,35,sid_len)){
+return err("TLS ServerHello legacy_session_id_echo does not match the ClientHello")
+}
+if body.byte_at(pos+2)!=0{
+return err("TLS ServerHello compression method is not null")
 }
 let suite=body.u16_be(pos).unwrap()
 if suite==TLS_SUITE_AES_128_GCM_SHA256{
@@ -1212,12 +1231,13 @@ content.push(0)
 content.put_bytes(th)
 let to_verify=content.finish()
 var ok_sig=false
+if not cert_verify_scheme_ok(scheme,leaf.pk_kind){
+return err("TLS CertificateVerify signature scheme not allowed")
+}
 if scheme==0x0403 and leaf.pk_kind==PUBKEY_EC_P256{
 ok_sig=crypto.ecdsa_verify(crypto.Curve.P256,leaf.pk_ec_or_ed,crypto.sha256(to_verify),sig)
 }else if scheme==0x0804 and leaf.pk_kind==PUBKEY_RSA{
 ok_sig=crypto.rsa_verify(leaf.pk_rsa_n,leaf.pk_rsa_e,crypto.Hash.Sha256,true,crypto.sha256(to_verify),sig)
-}else if scheme==0x0401 and leaf.pk_kind==PUBKEY_RSA{
-ok_sig=crypto.rsa_verify(leaf.pk_rsa_n,leaf.pk_rsa_e,crypto.Hash.Sha256,false,crypto.sha256(to_verify),sig)
 }else if scheme==0x0807 and leaf.pk_kind==PUBKEY_ED25519{
 ok_sig=crypto.ed25519_verify(leaf.pk_ec_or_ed,to_verify,sig)
 }
@@ -1272,6 +1292,10 @@ if ht!=TLS_HS_SERVER_HELLO{
 return err("TLS expected ServerHello")
 }
 handle_server_hello(mut c,msg,body)?
+// RFC 8446 5.1: a message that changes the keys must end its record; what follows would be plaintext handshake data.
+if c.hs_buf.len()>0{
+return err("TLS handshake data after ServerHello in the same record")
+}
 }else if c.state==TLS_STATE_WAIT_EE{
 if ht!=TLS_HS_ENC_EXT{
 return err("TLS expected EncryptedExtensions")
@@ -1293,6 +1317,9 @@ if ht!=TLS_HS_FINISHED{
 return err("TLS expected Finished")
 }
 handle_server_finished(mut c,msg,body)?
+if c.hs_buf.len()>0{
+return err("TLS handshake data after Finished in the same record")
+}
 }else if c.state==TLS_STATE_CONNECTED{
 // Post-handshake NewSessionTicket ignored safely
 if ht!=TLS_HS_NEW_SESSION_TICKET{
@@ -1422,4 +1449,51 @@ let ok1=parse_http_response("{h}5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_bytes
 assert ok1.body.text().unwrap()=="hello world"
 let ok2=parse_http_response("{h}A;ext=1\r\n0123456789\r\n0000000000000000000005\r\nhello\r\n0\r\n\r\n".to_bytes()).unwrap()
 assert ok2.body.text().unwrap()=="0123456789hello"
+}
+fn fake_server_hello(session:Bytes,srv_priv:Bytes)->Bytes{
+var b=bytebuf.new()
+b.put_u16_be(0x0303)
+b.put_bytes(Bytes.of([0x77]*32))
+b.push(session.len())
+b.put_bytes(session)
+b.put_u16_be(TLS_SUITE_AES_128_GCM_SHA256)
+b.push(0)
+b.put_u16_be(46)
+b.put_u16_be(0x002B)
+b.put_u16_be(2)
+b.put_u16_be(0x0304)
+b.put_u16_be(0x0033)
+b.put_u16_be(36)
+b.put_u16_be(0x001D)
+b.put_u16_be(32)
+b.put_bytes(crypto.x25519_base(srv_priv))
+hs_wrap(TLS_HS_SERVER_HELLO,b.finish())
+}
+test"U12-04: handshake messages after ServerHello in the same plaintext record are refused, the session id echo is checked"{
+let seed=Bytes.of([0x42]*64)
+let sid=Bytes.of([0x11]*32)
+let spriv=Bytes.of([0x33]*32)
+let sh=fake_server_hello(sid,spriv)
+// the plain ServerHello alone is accepted and moves the client to encrypted reading
+var c1=tls_client_new_at("example.com",[],seed,sid,none,false).unwrap()
+assert tls_feed(mut c1,tls_record_wrap(TLS_REC_HANDSHAKE,sh)).is_ok()
+assert c1.state==TLS_STATE_WAIT_EE and c1.reading_enc
+// EncryptedExtensions glued to it in the same plaintext record must not be taken
+var c2=tls_client_new_at("example.com",[],seed,sid,none,false).unwrap()
+let glued=bytes_concat(sh,hs_wrap(TLS_HS_ENC_EXT,Bytes.of([0,0])))
+assert tls_feed(mut c2,tls_record_wrap(TLS_REC_HANDSHAKE,glued)).is_err()
+// a wrong session id echo
+var c3=tls_client_new_at("example.com",[],seed,sid,none,false).unwrap()
+let bad_sh=fake_server_hello(Bytes.of([0x12]*32),spriv)
+assert tls_feed(mut c3,tls_record_wrap(TLS_REC_HANDSHAKE,bad_sh)).is_err()
+var c4=tls_client_new_at("example.com",[],seed,sid,none,false).unwrap()
+let short_sh=fake_server_hello(Bytes.of([0x11]*16),spriv)
+assert tls_feed(mut c4,tls_record_wrap(TLS_REC_HANDSHAKE,short_sh)).is_err()
+}
+test"U12-04: rsa_pkcs1_sha256 is not a CertificateVerify scheme"{
+assert not cert_verify_scheme_ok(0x0401,PUBKEY_RSA)
+assert cert_verify_scheme_ok(0x0804,PUBKEY_RSA)
+assert cert_verify_scheme_ok(0x0403,PUBKEY_EC_P256)
+assert cert_verify_scheme_ok(0x0807,PUBKEY_ED25519)
+assert not cert_verify_scheme_ok(0x0403,PUBKEY_RSA)
 }

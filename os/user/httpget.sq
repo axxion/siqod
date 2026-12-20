@@ -924,6 +924,14 @@ i+=1
 }
 b.finish()
 }
+// RFC 8446 4.1.3: the server echoes the ClientHello legacy_session_id byte for byte.
+fn sh_session_echo_ok(sent:Bytes,echoed:Bytes)->Bool{
+sent.len()==echoed.len()and bytes_eq(sent,echoed)
+}
+// RFC 8446 4.2.3: rsa_pkcs1_sha256 (0x0401) is for certificate signatures only, never for CertificateVerify.
+fn cert_verify_scheme_ok(scheme:Int,pk_kind:Int)->Bool{
+(scheme==0x0403 and pk_kind==PUBKEY_EC_P256)or(scheme==0x0804 and pk_kind==PUBKEY_RSA)or(scheme==0x0807 and pk_kind==PUBKEY_ED25519)
+}
 fn run_https_get(gw_ip_str:Str,verify_host:Str,port:Int,path:Str,roots:List[Bytes],tick_seed:U64,now:Opt[Int],insecure_time:Bool)->Res[(Int,Bytes),Str]!unsafe!io{
 if ipc_call(88,0,port.to[U64]())!=0{
 return err("tcp_open_failed")
@@ -1092,11 +1100,23 @@ if ht!=TLS_HS_SERVER_HELLO or body.len()<38{
 let _=ipc_call(89,2,0)
 return err("tls_bad_sh")
 }
+if body.u16_be(0).unwrap()!=0x0303{
+let _=ipc_call(89,2,0)
+return err("tls_sh_version")
+}
 let sidl=body.byte_at(34)
 var pos=35+sidl
 if pos+5>body.len(){
 let _=ipc_call(89,2,0)
 return err("tls_sh_trunc")
+}
+if not sh_session_echo_ok(sid,bytes_slice(body,35,sidl)){
+let _=ipc_call(89,2,0)
+return err("tls_sh_sid_echo")
+}
+if body.byte_at(pos+2)!=0{
+let _=ipc_call(89,2,0)
+return err("tls_sh_compression")
 }
 let suite=body.u16_be(pos).unwrap()
 if suite==TLS_SUITE_AES_128_GCM{
@@ -1158,6 +1178,11 @@ write_key=crypto.aead(cipher,hkdf_label(c_hs_t,"key",Bytes.of([]),ksz))
 write_iv=hkdf_label(c_hs_t,"iv",Bytes.of([]),12)
 write_seq=0
 state=1
+// RFC 8446 5.1: a message that changes the keys must end its record; what follows would be plaintext handshake data.
+if hs_buf.len()>0{
+let _=ipc_call(89,2,0)
+return err("tls_plain_after_sh")
+}
 }else if state==1{
 if ht!=TLS_HS_ENC_EXT{
 let _=ipc_call(89,2,0)
@@ -1230,12 +1255,14 @@ cvb.push(0)
 cvb.put_bytes(th)
 let tv=cvb.finish()
 var ok_sig=false
+if not cert_verify_scheme_ok(scheme,leaf.pk_kind){
+let _=ipc_call(89,2,0)
+return err("cert:cv_scheme")
+}
 if scheme==0x0403 and leaf.pk_kind==PUBKEY_EC_P256{
 ok_sig=crypto.ecdsa_verify(crypto.Curve.P256,leaf.pk_ec_ed,crypto.sha256(tv),sig)
 }else if scheme==0x0804 and leaf.pk_kind==PUBKEY_RSA{
 ok_sig=crypto.rsa_verify(leaf.pk_n,leaf.pk_e,crypto.Hash.Sha256,true,crypto.sha256(tv),sig)
-}else if scheme==0x0401 and leaf.pk_kind==PUBKEY_RSA{
-ok_sig=crypto.rsa_verify(leaf.pk_n,leaf.pk_e,crypto.Hash.Sha256,false,crypto.sha256(tv),sig)
 }else if scheme==0x0807 and leaf.pk_kind==PUBKEY_ED25519{
 ok_sig=crypto.ed25519_verify(leaf.pk_ec_ed,tv,sig)
 }
@@ -1286,6 +1313,10 @@ write_key=crypto.aead(cipher,hkdf_label(c_ap,"key",Bytes.of([]),ksz))
 write_iv=hkdf_label(c_ap,"iv",Bytes.of([]),12)
 write_seq=0
 state=5
+if hs_buf.len()>0{
+let _=ipc_call(89,2,0)
+return err("tls_plain_after_fin")
+}
 // Encrypt HTTP GET request under application write key
 let req_str="GET {path} HTTP/1.1\r\nHost: {gw_ip_str}\r\nUser-Agent: SiqodOS/1.0\r\nConnection: close\r\n\r\n"
 var req_in=bytebuf.new()
@@ -1565,4 +1596,13 @@ let ok1=parse_http("{h}5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_bytes()).unwra
 assert ok1.1.text().unwrap()=="hello world"
 let ok2=parse_http("{h}A;ext=1\r\n0123456789\r\n0000000000000000000005\r\nhello\r\n0\r\n\r\n".to_bytes()).unwrap()
 assert ok2.1.text().unwrap()=="0123456789hello"
+}
+test"U12-04: the session id echo must match and rsa_pkcs1_sha256 is not a CertificateVerify scheme"{
+assert sh_session_echo_ok(Bytes.of([0x11]*32),Bytes.of([0x11]*32))
+assert not sh_session_echo_ok(Bytes.of([0x11]*32),Bytes.of([0x12]*32))
+assert not sh_session_echo_ok(Bytes.of([0x11]*32),Bytes.of([0x11]*16))
+assert not cert_verify_scheme_ok(0x0401,PUBKEY_RSA)
+assert cert_verify_scheme_ok(0x0804,PUBKEY_RSA)
+assert cert_verify_scheme_ok(0x0403,PUBKEY_EC_P256)
+assert cert_verify_scheme_ok(0x0807,PUBKEY_ED25519)
 }
