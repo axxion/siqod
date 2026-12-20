@@ -374,6 +374,8 @@ if run_case "vtd_e1000e" \
   check_grep "vtd_e1000e" "$LOG" "IOMMU_VTD_OK"
   check_grep "vtd_e1000e" "$LOG" "E1000E_INIT_OK"
   check_grep "vtd_e1000e" "$LOG" "NET_ARP_ICMP_DHCP_OK"
+  # the card has a domain of its own (a card whose pages are not mapped stays in domain 0 and works, so only this line shows the mapping)
+  check_grep "vtd_e1000e" "$LOG" "iommu_domain=true"
   check_not_grep "vtd_e1000e" "$LOG" "IOMMU_FAULT "
 fi
 
