@@ -23,6 +23,11 @@ use pkg.usb_msc
 const XHCI_MMIO_LIMIT:U64=0x10000
 const RING_TRBS:Int=64
 const RING_USABLE:Int=63
+// Interrupt IN transfers kept queued on the keyboard and on the mouse endpoint. One was not enough: after the first report the ring was empty and the controller stopped polling the endpoint until the next doorbell, so a burst of keys that came while the kernel was busy lost everything after its first report (the first keys of a line). Each transfer has its own 8 byte buffer: the keyboard's 32 in `report_pa` (256 bytes), the mouse's 16 in `mouse_report_pa`. Both endpoints together can fill 48 of the 63 free places of the event ring.
+const INTR_INFLIGHT_KBD:Int=32
+const INTR_INFLIGHT_MOUSE:Int=16
+// Events one call of the drain takes: every transfer queued can complete before the kernel looks
+const DRAIN_BUDGET:Int=48
 // Persistent 4 KiB state page layout (`state_pa`, U64 words) for live polling after boot.
 const ST_MAGIC:Int=0
 const ST_ACTIVE:Int=1
@@ -48,8 +53,9 @@ const ST_Q_COUNT:Int=19
 const ST_BDF:Int=20
 const ST_MAX_SLOTS:Int=21
 const ST_KBD_ACTIVE:Int=22
-const ST_Q_BASE:Int=24
-const ST_Q_CAP:U64=64
+// The keyboard byte queue sits behind the mouse words (96 to 239) so that it can hold 128 bytes: a burst of 48 events can make about 100 bytes
+const ST_Q_BASE:Int=256
+const ST_Q_CAP:U64=128
 const ST_MOUSE_ACTIVE:Int=96
 const ST_MOUSE_INTR_RING:Int=97
 const ST_MOUSE_REPORT_PA:Int=98
@@ -334,6 +340,31 @@ adv
 fn queue_intr_in(intr_ring_pa:U64,intr_idx:Int,intr_cyc:Bool,report_pa:U64,db_slot:U64,ep_dci:U8)->(Int,Bool)!unsafe{
 queue_intr_in_len(intr_ring_pa,intr_idx,intr_cyc,report_pa,8,db_slot,ep_dci)
 }
+/// Queues `count` Interrupt IN transfers at once, the i-th with the 8 byte buffer `buf_base + 8*i`. Returns the ring position (index, cycle) after them.
+fn prequeue_intr_in(intr_ring_pa:U64,buf_base:U64,count:Int,req_len:U32,db_slot:U64,ep_dci:U8)->(Int,Bool)!unsafe{
+var idx=0
+var cyc=true
+var i=0
+while i<count{
+let adv=queue_intr_in_len(intr_ring_pa,idx,cyc,buf_base+(i.to[U64]()*8),req_len,db_slot,ep_dci)
+idx=adv.0
+cyc=adv.1
+i+=1
+}
+(idx,cyc)
+}
+/// The buffer of the transfer a Transfer Event reports (`ev_ptr` is the address of its TRB, whose first two words hold the buffer). A pointer that is not one of our TRBs, or a buffer outside the area, gives `buf_base`.
+fn intr_done_buf(intr_ring_pa:U64,ev_ptr:U64,buf_base:U64,count:Int)->U64!unsafe{
+let ring_bytes=RING_USABLE.to[U64]()*16
+if ev_ptr>=intr_ring_pa and ev_ptr<intr_ring_pa+ring_bytes and(ev_ptr&15)==0{
+let b=r64(ev_ptr)
+let area=count.to[U64]()*8
+if b>=buf_base and b<buf_base+area and((b-buf_base)&7)==0{
+return b
+}
+}
+buf_base
+}
 fn q_push_byte(state_pa:U64,sc:U8)!unsafe{
 let head=r64(state_pa+(ST_Q_HEAD*8).to[U64]())
 let cnt=r64(state_pa+(ST_Q_COUNT*8).to[U64]())
@@ -394,7 +425,7 @@ idx:r64(state_pa+(ST_EV_IDX*8).to[U64]()).to[Int](),
 cycle:r64(state_pa+(ST_EV_CYCLE*8).to[U64]())!=0,
 },
 max_slots:max_slots,
-max_drain:16,
+max_drain:DRAIN_BUDGET,
 kbd_slot:kbd_slot,
 kbd_dci:kbd_dci,
 kbd_req_len:8,
@@ -407,7 +438,7 @@ error_completions:0,
 zero_len_transfers:0,
 ring_full_events:0,
 }
-// Drain up to 16 pending events per call via the exact host-fuzzed `live_drain_step`
+// Drain up to DRAIN_BUDGET (48) pending events per call via the exact host-fuzzed `live_drain_step`
 while st.drained<st.max_drain{
 let ep=ev_ring_pa+(st.ev.idx.to[U64]()*16)
 let d0=r32(ep)
@@ -424,6 +455,7 @@ w64(ir0+0x18,erdp)
 }
 KbdTransfer{erdp,parse_report,requeue,completion_code:_,transferred:_}=>{
 w64(ir0+0x18,erdp)
+let kbd_buf=intr_done_buf(kbd_intr_ring_pa,(d1.to[U64]()<<32)|d0.to[U64](),kbd_report_pa,INTR_INFLIGHT_KBD)
 if parse_report{
 var prev:List[U8]=[]
 var cur:List[U8]=[]
@@ -432,7 +464,7 @@ var bi=0
 while bi<8{
 let pb=((plo>>(bi.to[U64]()*8))&0xFF).to[U8]()
 prev.push(pb)
-cur.push(r8(kbd_report_pa+bi.to[U64]()))
+cur.push(r8(kbd_buf+bi.to[U64]()))
 bi+=1
 }
 match xhci.hid_report_diff_events(prev,cur){
@@ -458,19 +490,20 @@ err(_)=>{}
 }
 }
 if requeue{
-let iadv=queue_intr_in(kbd_intr_ring_pa,kbd_intr_idx,kbd_intr_cyc,kbd_report_pa,db_base+(kbd_slot.to[U64]()*4),kbd_dci)
+let iadv=queue_intr_in(kbd_intr_ring_pa,kbd_intr_idx,kbd_intr_cyc,kbd_buf,db_base+(kbd_slot.to[U64]()*4),kbd_dci)
 kbd_intr_idx=iadv.0
 kbd_intr_cyc=iadv.1
 }
 }
 MouseTransfer{erdp,parse_report,requeue,completion_code:_,transferred}=>{
 w64(ir0+0x18,erdp)
+let mouse_buf=intr_done_buf(mouse_intr_ring_pa,(d1.to[U64]()<<32)|d0.to[U64](),mouse_report_pa,INTR_INFLIGHT_MOUSE)
 if parse_report{
 let nbytes=if transferred>4{4}else{transferred.to[Int]()}
 var rep:List[U8]=[]
 var bi=0
 while bi<nbytes{
-rep.push(r8(mouse_report_pa+bi.to[U64]()))
+rep.push(r8(mouse_buf+bi.to[U64]()))
 bi+=1
 }
 let prev_btns=(r64(state_pa+(ST_MOUSE_PREV_BTNS*8).to[U64]())&0xFF).to[U8]()
@@ -485,7 +518,7 @@ err(_)=>{}
 }
 }
 if requeue{
-let madv=queue_intr_in_len(mouse_intr_ring_pa,mouse_intr_idx,mouse_intr_cyc,mouse_report_pa,mouse_req_len,db_base+(mouse_slot.to[U64]()*4),mouse_dci)
+let madv=queue_intr_in_len(mouse_intr_ring_pa,mouse_intr_idx,mouse_intr_cyc,mouse_buf,mouse_req_len,db_base+(mouse_slot.to[U64]()*4),mouse_dci)
 mouse_intr_idx=madv.0
 mouse_intr_cyc=madv.1
 }
@@ -1093,7 +1126,7 @@ w64(intr_ctx+8,intr_ring_pa|1)
 w32(intr_ctx+16,8)
 match submit_cmd(cmd_ring_pa,mut cmd_ring,db_base,ev_ring_pa,ir0,mut ev_ring,in_ctx_pa,xhci.TRB_TYPE_CONFIGURE_EP,(slot_id.to[U32]()<<24),acpi_sum){
 ok(_)=>{
-let iadv=queue_intr_in(intr_ring_pa,0,true,report_pa,db_slot,hid_ep.ep_dci)
+let iadv=prequeue_intr_in(intr_ring_pa,report_pa,INTR_INFLIGHT_KBD,8,db_slot,hid_ep.ep_dci)
 kbd_found=true
 kbd_slot_id=slot_id
 kbd_ep_addr=hid_ep.ep_addr
@@ -1161,7 +1194,7 @@ w64(m_ctx+8,mouse_intr_ring_pa|1)
 w32(m_ctx+16,m_req)
 match submit_cmd(cmd_ring_pa,mut cmd_ring,db_base,ev_ring_pa,ir0,mut ev_ring,in_ctx_pa,xhci.TRB_TYPE_CONFIGURE_EP,(slot_id.to[U32]()<<24),acpi_sum){
 ok(_)=>{
-let madv=queue_intr_in_len(mouse_intr_ring_pa,0,true,mouse_report_pa,m_req,db_slot,m_ep.ep_dci)
+let madv=prequeue_intr_in(mouse_intr_ring_pa,mouse_report_pa,INTR_INFLIGHT_MOUSE,m_req,db_slot,m_ep.ep_dci)
 mouse_found=true
 mouse_slot_id=slot_id
 mouse_ep_addr=m_ep.ep_addr
