@@ -160,6 +160,8 @@ fn sweep<'a>(tag: &str, jobs: Vec<(usize, &'a str, &'a str)>, probe: impl Fn(usi
                             || err.starts_with("error: bad buffer length")
                             // A contract of the function (`requires`, 9.823): an argument it refuses is an answer too.
                             || err.starts_with("error: requires #")
+                            // `gfx.Image.new` (round 10) says in words that the product of the sides does not fit.
+                            || err.contains("does not fit an Int (the size of an image is the product of its sides)")
                             // The shared check of `math.area_len` (`png.Image.new`, `plane.Plane.new`, `sprite.Frame.new`): a size past `math.MAX_SAMPLES` or a negative one is refused with a message of its own.
                             || err.contains("is too large (at most ")
                             || err.contains("must not be negative, and the last number must be at least 1")
