@@ -9,12 +9,13 @@ use common::{root, scratch, siq, siq_in, siq_in_env};
 use std::ffi::OsStr;
 use std::process::Command;
 
-const ALL_PASSES: [&str; 39] = [
+const ALL_PASSES: [&str; 40] = [
     "fuse",
     "inline",
     "specialize",
     "pair_inline",
     "pair_fuse",
+    "flat_tuples",
     "guard_calls",
     "fold_pure_calls",
     "memoize",

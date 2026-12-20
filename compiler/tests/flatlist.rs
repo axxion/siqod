@@ -19,7 +19,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 16] = [
+const PROGRAMS: [(&str, &str, &str); 17] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
@@ -36,6 +36,7 @@ const PROGRAMS: [(&str, &str, &str); 16] = [
     ("sortmut", include_str!("flatlist/sortmut.sq"), include_str!("flatlist/sortmut.out")),
     ("pops", include_str!("flatlist/pops.sq"), include_str!("flatlist/pops.out")),
     ("trap_remove", include_str!("flatlist/trap_remove.sq"), include_str!("flatlist/trap_remove.out")),
+    ("tuples", include_str!("flatlist/tuples.sq"), include_str!("flatlist/tuples.out")),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
@@ -315,4 +316,36 @@ fn arm64_and_riscv64_print_the_same_under_qemu() {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+}
+
+/// SP.3 M2: flat tuples (`SIQ_FLAT_TUPLES=1` / `--opt=all,flat,flattup`) match the golden output
+/// with `--verify`, `--verify-regs`, and `--check-leaks`, and the deliberate wrong build (`ftmut`)
+/// is refused without `SIQ_ALLOW_VEC_MUTANT=1` and caught by the golden when allowed.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn flat_tuples_golden_and_mutant() {
+    let src = lf(include_str!("flatlist/tuples.sq"));
+    let want = lf(include_str!("flatlist/tuples.out"));
+    let dir = common::program("tuples.sq", &src);
+    let exe = dir.join(if cfg!(windows) { "t.exe" } else { "t.out" });
+    let exe_s = exe.to_string_lossy().into_owned();
+    let o = common::siq_in_env(&dir, &["build", "tuples.sq", "-o", &exe_s, "--flat-lists", "--verify", "--verify-regs", "--check-leaks"], "SIQ_FLAT_TUPLES", std::ffi::OsStr::new("1"));
+    assert_eq!(o.status, 0, "flat tuples build: {}{}", o.stdout, o.stderr);
+    let out = common::run_exe(&exe, &[]);
+    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""));
+    assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), want);
+
+    let mexe = dir.join(if cfg!(windows) { "m.exe" } else { "m.out" });
+    let mexe_s = mexe.to_string_lossy().into_owned();
+    let margs = ["build", "tuples.sq", "-o", &mexe_s, "--flat-lists", "--opt=all,flat,flattup,ftmut"];
+    let refused = common::siq_in(&dir, &margs);
+    assert_ne!(refused.status, 0, "ftmut must be refused without SIQ_ALLOW_VEC_MUTANT=1");
+    let mo = common::siq_in_env(&dir, &margs, "SIQ_ALLOW_VEC_MUTANT", std::ffi::OsStr::new("1"));
+    assert_eq!(mo.status, 0, "ftmut build: {}{}", mo.stdout, mo.stderr);
+    let mout = common::run_exe(&mexe, &[]);
+    let mstderr = String::from_utf8_lossy(&mout.stderr).into_owned();
+    let mtrap = if mout.status.code() == Some(0) { None } else { Some(common::trap_message(&mstderr)) };
+    let mgot = record(&String::from_utf8_lossy(&mout.stdout), mtrap);
+    assert_ne!(mgot, want, "ftmut must diverge from the golden output");
+    let _ = std::fs::remove_dir_all(&dir);
 }

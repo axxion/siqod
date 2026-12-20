@@ -1,0 +1,242 @@
+// Flat tuple optimizations for `--flat-lists` with `SIQ_FLAT_TUPLES=1` (SP.3 M2).
+// When a tuple whose parts are scalars and flat structs is laid out inline (`[rc, part0..., part1...]`)
+// and stored inline in `List[Tuple]`, this pass turns:
+//   (A) `index[_unchecked](ps, i)` whose uses are scalar `tuple_get`s and `field`s of struct `tuple_get`s
+//       into `List.fld.K` / `List.fldu.K` at the site of the `index` (preserving traps and order).
+//   (B) standalone `tuple_get(t, k)` of a flat-struct part whose uses are all `field`s into `Tuple.fld.K(t)`.
+// Deterministic: iterates only by block and value index, never over a hash table.
+use pkg.sir
+use pkg.tyctx
+use pkg.types
+fn is_int_ty(t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+_=>false
+}
+}
+fn list_elem_ty(t:types.Ty)->Opt[types.Ty]{
+match t{
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.List and a.len()==1{
+some(a[0])
+}else{
+none
+}
+}
+_=>none
+}
+}
+pub fn flat_tuples(mut f:sir.Func,cx:tyctx.Cx,mutant:Bool)->Bool{
+if not cx.flat_tuples{
+return false
+}
+let nv=f.values.len()
+var uses:List[List[Int]]=[]
+var term_used:List[Bool]=[]
+var dead:List[Bool]=[]
+var moved:List[Bool]=[]
+var repl:List[List[Int]]=[]
+for _v in 0..nv{
+uses.push([])
+term_used.push(false)
+dead.push(false)
+moved.push(false)
+repl.push([])
+}
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+if u>=0 and u<nv{
+uses[u].push(v)
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+for u in sir.term_uses(t){
+if u>=0 and u<nv{
+term_used.set(u,true)
+}
+}
+}
+none=>{}
+}
+}
+var changed=false
+var any_dead=false
+// Pass A: `index` / `index_unchecked` of `List[FlatTuple]` whose uses are scalar parts and struct fields.
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+if v<nv and not dead[v]and not moved[v]and not term_used[v]and not uses[v].is_empty(){
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if(name=="index"or name=="index_unchecked")and args.len()==2 and is_int_ty(f.ty(args[1])){
+match list_elem_ty(f.ty(args[0])){
+some(et)=>{
+if f.ty(v)==et{
+match cx.flat_tuple_parts(et){
+some(ps)=>{
+var ok=true
+var reads:List[(Int,Int)]=[]
+var kill_gets:List[Int]=[]
+for u in uses[v]{
+match f.values[u].def{
+DInst(ITupleGet(x,k))=>{
+if x!=v or k<0 or k>=ps.len(){
+ok=false
+break
+}
+let part=ps[k]
+if not part.2{
+reads.push((u,part.0))
+}else{
+if term_used[u]{
+ok=false
+break
+}
+kill_gets.push(u)
+for r in uses[u]{
+match f.values[r].def{
+DInst(IField(y,j))=>{
+if y!=u or j<0 or j>=part.1{
+ok=false
+break
+}
+reads.push((r,part.0+j))
+}
+DInst(_)|DParam(_,_)=>{
+ok=false
+break
+}
+}
+}
+if not ok{
+break
+}
+}
+}
+DInst(_)|DParam(_,_)=>{
+ok=false
+break
+}
+}
+}
+let fw=cx.flat_words(et)
+if ok and fw>0 and not reads.is_empty(){
+var ins:List[Int]=[]
+for idx in 0..reads.len(){
+let rd=reads[idx]
+let k_off=if mutant{(rd.1+1)%fw}else{rd.1}
+let nm=if name=="index"and idx==0{
+"List.fld.{k_off}"
+}else{
+"List.fldu.{k_off}"
+}
+f.values[rd.0].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(nm,[args[0],args[1]]))
+f.values[rd.0].at=f.values[v].at
+moved.set(rd.0,true)
+ins.push(rd.0)
+}
+repl.set(v,ins)
+dead.set(v,true)
+for kg in kill_gets{
+dead.set(kg,true)
+}
+any_dead=true
+changed=true
+}
+}
+none=>{}
+}
+}
+}
+none=>{}
+}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+}
+// Pass B: standalone `tuple_get(t, k)` of a flat-struct part whose uses are all `field`s.
+for b in 0..f.blocks.len(){
+for u in f.blocks[b].insts{
+if u>=nv or dead[u]or moved[u]or term_used[u]or uses[u].is_empty(){
+continue
+}
+match f.values[u].def{
+DInst(ITupleGet(t,k))=>{
+if t<nv and dead[t]{
+continue
+}
+var is_lit=false
+match f.values[t].def{
+DInst(ITuple(_))=>is_lit=true
+DInst(_)|DParam(_,_)=>{}
+}
+if is_lit{
+continue
+}
+match cx.flat_tuple_parts(f.ty(t)){
+some(ps)=>{
+if k>=0 and k<ps.len()and ps[k].2{
+let off=ps[k].0
+let w=ps[k].1
+var ok=true
+var flds:List[(Int,Int)]=[]
+for r in uses[u]{
+match f.values[r].def{
+DInst(IField(y,j))=>{
+if y!=u or j<0 or j>=w{
+ok=false
+break
+}
+flds.push((r,j))
+}
+DInst(_)|DParam(_,_)=>{
+ok=false
+break
+}
+}
+}
+if ok and not flds.is_empty(){
+for fl in flds{
+let k_off=if mutant{off+(fl.1+1)%w}else{off+fl.1}
+f.values[fl.0].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("Tuple.fld.{k_off}",[t]))
+}
+dead.set(u,true)
+any_dead=true
+changed=true
+}
+}
+}
+none=>{}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+if any_dead{
+for b in 0..f.blocks.len(){
+var out:List[Int]=[]
+for v in f.blocks[b].insts{
+if v<nv and not repl[v].is_empty(){
+for ins in repl[v]{
+out.push(ins)
+}
+}else if v>=nv or(not dead[v]and not moved[v]){
+out.push(v)
+}
+}
+f.blocks[b].insts=out
+}
+}
+changed
+}

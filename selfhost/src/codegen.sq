@@ -459,6 +459,9 @@ return true
 if(name=="index"or name=="index_set")and types.vector_lane(t0).is_some(){
 return true
 }
+if name.starts_with("Tuple.fld."){
+return true
+}
 if name.starts_with("List.fld")or name.starts_with("List.setfld")or name=="List.put2"or name=="List.put2u"or name=="List.row_ok"or name=="List.row_fits"or name=="List.row_len"{
 return is_list_ty(t0)and not buf0
 }
@@ -877,7 +880,7 @@ return 2
 _=>{}
 }
 }
-if name.starts_with("List.fld"){
+if name.starts_with("List.fld")or name.starts_with("Tuple.fld."){
 return 0
 }
 // Out-of-line paths that keep every register (`save_live`): not calls for the allocator.
@@ -951,6 +954,7 @@ IAsm(_,_)=>true
 IDrop(_)=>true
 IStruct(_,_)=>true
 ITuple(_)=>true
+ITupleGet(x,k)=>cx.flat_tuple_struct_part(f.ty(x),k)
 IClosure(_,_)=>true
 ISetField(_,_,_)=>true
 IPutField(_,_,_)=>true
@@ -965,6 +969,7 @@ fn inst_call_inside(cx:tyctx.Cx,f:sir.Func,i:sir.Inst)->Bool{
 match i{
 IStruct(_,_)=>true
 ITuple(_)=>true
+ITupleGet(x,k)=>cx.flat_tuple_struct_part(f.ty(x),k)
 IClosure(_,_)=>true
 ISetField(_,_,_)=>true
 IPutField(_,_,_)=>true
@@ -2577,6 +2582,13 @@ elided.set(z.2,true)
 match f.values[z.0].def{
 DInst(IBuiltin(_,xs))=>extra.insert(z.1,xs)
 DInst(IStruct(_,xs))=>extra.insert(z.1,xs)
+DInst(ITuple(_))=>{
+let tf=rc.flat_tuple_fields(self.cx,f,z.0)
+for es in tf.0{
+elided.set(es,true)
+}
+extra.insert(z.1,tf.1)
+}
 _=>{}
 }
 }
@@ -6090,7 +6102,6 @@ var rm:List[Bool]=[]
 var any_rm=false
 for v in 0..nv{
 var ok=false
-if not cx.flat_lists{
 match f.values[v].def{
 DInst(IBuiltin(name,_))=>{
 if name=="List.remove"and pair_parts(f.values[v].ty).is_some(){
@@ -6102,7 +6113,6 @@ ok=pair_gets_in(f,pidx.unwrap(),v).is_some()
 }
 DInst(_)=>{}
 DParam(_,_)=>{}
-}
 }
 rm.push(ok)
 if ok{
@@ -6615,9 +6625,11 @@ self.share_at(8+8*k,fts[k])
 }
 }
 TTuple(_)=>{
+if self.cx.flat_tuple_parts(t).is_none(){
 let fts=field_types(self.cx,t)
 for k in 0..fts.len(){
 self.share_at(8+8*k,fts[k])
+}
 }
 }
 _=>{}
@@ -6812,9 +6824,11 @@ self.release(8+8*k,fts[k])
 }
 }
 TTuple(_)=>{
+if self.cx.flat_tuple_parts(t).is_none(){
 let fts=field_types(self.cx,t)
 for k in 0..fts.len(){
 self.release(8+8*k,fts[k])
+}
 }
 }
 _=>{}
@@ -6991,7 +7005,38 @@ fn heap_inst(mut self,v:Int,i:sir.Inst){
 let t=self.f.ty(v)
 match i{
 IStruct(_,xs)=>self.build_object(v,xs)
-ITuple(xs)=>self.build_object(v,xs)
+ITuple(xs)=>{
+match self.cx.flat_tuple_parts(t){
+some(ps)=>{
+let fw=self.cx.flat_words(t)
+self.alloc_obj(8+8*fw)
+for k in 0..xs.len(){
+let part=ps[k]
+if not part.2{
+self.store_field(8+8*part.0,xs[k])
+}else{
+self.load(RCX,xs[k])
+for j in 0..part.1{
+self.a.load(B64,RDX,x64.mem_base(RCX,8+8*j))
+self.a.store(B64,x64.mem_base(RAX,8+8*(part.0+j)),RDX)
+}
+}
+}
+self.a.push(RAX)
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+for k in 0..xs.len(){
+if ps[k].2{
+self.load(RDI,xs[k])
+self.a.call(self.drop_label(self.f.ty(xs[k])))
+}
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+self.a.pop(RAX)
+self.store(v,RAX)
+}
+none=>self.build_object(v,xs)
+}
+}
 IVariant(adt,tag,xs)=>{
 self.variant(t,adt,tag,xs)
 self.store(v,RAX)
@@ -7039,7 +7084,25 @@ self.load(RAX,x)
 self.store(v,RAX)
 }
 IField(x,k)=>self.load_field(v,x,8+8*k)
-ITupleGet(x,k)=>self.load_field(v,x,8+8*k)
+ITupleGet(x,k)=>{
+match self.cx.flat_tuple_parts(self.f.ty(x)){
+some(ps)=>{
+let part=ps[k]
+if not part.2{
+self.load_field(v,x,8+8*part.0)
+}else{
+self.alloc_obj(8+8*part.1)
+let xr=self.src(x,RCX)
+for j in 0..part.1{
+self.a.load(B64,RDX,x64.mem_base(xr,8+8*(part.0+j)))
+self.a.store(B64,x64.mem_base(RAX,8+8*j),RDX)
+}
+self.store(v,RAX)
+}
+}
+none=>self.load_field(v,x,8+8*k)
+}
+}
 IVariantField(x,_,k)=>self.load_field(v,x,16+8*k)
 ITakeVariantField(x,_,k)=>self.take_field(v,x,16+8*k)
 ISetField(x,k,y)=>self.set_field(v,x,k,y,false)
@@ -8251,6 +8314,11 @@ if name.starts_with("List.fld"){
 self.list_fld(v,name,args)
 return
 }
+if name.starts_with("Tuple.fld."){
+let k=name.split(".")[2].int()
+self.load_field(v,args[0],8+8*k)
+return
+}
 if name.starts_with("List.setfld"){
 self.list_setfld(v,name,args)
 return
@@ -8757,14 +8825,14 @@ self.a.plain("ud2")
 }
 "List.remove"|"List.remove_pair"=>{
 let fw=self.elem_flat(args[0])
+let in_regs=name=="List.remove_pair"
 if fw>0{
-self.call_rt_imm(h.fl_remove,slice(args,0,2),fw)
+self.call_rt_then(h.fl_remove,slice(args,0,2),[RtArg.RtImm(fw),RtArg.RtImm(if in_regs{1}else{0})])
 self.store(v,RAX)
 return
 }
 let heap=if self.elem_heap(args[0]){1}else{0}
 // 9.695: a result that `native_form` made the element alone has its list in rdx (`pair.second`): no pair is built.
-let in_regs=name=="List.remove_pair"
 self.call_rt_imm(h.remove,slice(args,0,2),heap+if in_regs{2}else{0})
 self.store(v,RAX)
 }
@@ -10028,6 +10096,13 @@ self.into(SCRATCH,fs[j])
 self.a.store(B64,x64.mem_base(RDX,24+8*j),SCRATCH)
 }
 }
+DInst(ITuple(_))=>{
+let fs=rc.flat_tuple_fields(self.cx,self.f,e).1
+for j in 0..fw{
+self.into(SCRATCH,fs[j])
+self.a.store(B64,x64.mem_base(RDX,24+8*j),SCRATCH)
+}
+}
 _=>{}
 }
 }
@@ -10062,6 +10137,13 @@ self.a.store(B64,x64.mem_base(RSP,16),RCX)
 if not from_row{
 match self.f.values[e].def{
 DInst(IStruct(_,fs))=>{
+for j in 0..fw{
+self.into(RCX,fs[j])
+self.a.store(B64,x64.mem_base(RSP,32+8*j),RCX)
+}
+}
+DInst(ITuple(_))=>{
+let fs=rc.flat_tuple_fields(self.cx,self.f,e).1
 for j in 0..fw{
 self.into(RCX,fs[j])
 self.a.store(B64,x64.mem_base(RSP,32+8*j),RCX)
@@ -13133,6 +13215,9 @@ pub fn compile_native_timed(cx0:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str
 tm.lap(timing.OTHER)
 var cx=cx0
 cx.flat_lists=flat and flat_target(wanted)
+if not cx.flat_lists{
+cx.flat_tuples=false
+}
 cx.no_regret=env.get("SIQ_NO_REGRET").unwrap_or("")=="1"
 let mutant=env.get("SIQ_AGG_MUTANT").unwrap_or("")
 cx.agg_mut=if mutant=="swap_int"{1}else if mutant=="swap_float"{2}else{0}
