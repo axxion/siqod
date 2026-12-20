@@ -2454,7 +2454,9 @@ fn a_link_inside_a_package_is_refused_for_a_file_of_it_as_for_the_directory() {
     let got = c.tool("run", "{\"path\":\"pkg/src/main.sq\"}");
     refused_for_a_link(&got, "the request of the review");
     // The clean package is served once the link is gone.
-    std::fs::remove_dir(root.join("clean/assets/far")).unwrap();
+    // A junction is a directory to remove, a symbolic link is a file.
+    let far = root.join("clean/assets/far");
+    std::fs::remove_dir(&far).or_else(|_| std::fs::remove_file(&far)).unwrap();
     let (text, failed) = c.tool("run", "{\"path\":\"clean/src/main.sq\"}");
     assert!(!failed && text == "clean\n", "{text:?}");
     c.finish();
