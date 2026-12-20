@@ -114,6 +114,7 @@ run_case() {
   mkdir -p "$d"
   cp -r "$ESP_TREE" "$d/esp"
   : > "$d/esp/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
+  python3 "$REPO_ROOT/os/tools/bootstate_good.py" "$d/esp/EFI/Siqod/BOOTSTATE"  # the stub then never writes (a guest write damages a fat:rw: directory)
   if [ -n "$hookfile" ]; then
     printf '%s' "$hookbyte" > "$d/esp/SQDIR001/$hookfile"
   fi

@@ -128,6 +128,7 @@ run_sc() {
     [ "$f" = "-" ] || : > "$d/esp/SQDIR001/$f"
   done
 : > "$d/esp/SQDIR001/BOOTLOG.OFF"  # QEMU fat:rw: damages other files when the guest creates one (BOOTLOG.TXT)
+python3 "$REPO_ROOT/os/tools/bootstate_good.py" "$d/esp/EFI/Siqod/BOOTSTATE"  # the stub then never writes (a guest write damages a fat:rw: directory)
   cp "$OVMF_VARS" "$d/vars.fd"
   local log="$d/serial.log"
   : > "$log"
