@@ -1,0 +1,709 @@
+// Dominator-tree scoped Global Value Numbering (SP.8, Lane L8; refs 9.43, 9.147).
+//
+// Elimination only: a redundant pure or identically-trapping instruction whose value is already
+// computed in a dominating block (or earlier in the same block) is replaced by the dominating
+// leader. Nothing is moved (preserving trap order, messages and source locations), and mutable
+// memory (Buf, loads across stores) is never value-numbered.
+//
+// Determinism: all traversals follow RPO and block instruction order; the scoped hash buckets
+// are never iterated over (lookup/insert by integer hash with exact equality, and LIFO undo
+// stacks restore scope on dominator-tree exit).
+//
+// Live-range guard: extending a cheap value across a call or out of a loop increases register
+// pressure for the linear-scan allocator (callee-saved / frame spill), so across calls or loop
+// exits only expensive operations (mul, div, rem, bounds-checked index / length loads) are
+// reused.
+use pkg.sir
+use pkg.types
+struct ConstEntry{
+tag:Int
+i0:Int
+s0:Str
+ty:types.Ty
+vnum:Int
+}
+struct ExprEntry{
+kind:Int
+op:Int
+aux:Int
+a:Int
+b:Int
+ty:types.Ty
+leader:Int
+blk:Int
+calls:Int
+ldepth:Int
+}
+struct GvnState{
+vn:List[Int]
+next_vn:Int
+rep:List[Int]
+changed:Bool
+mutant:Bool
+limit:Int
+used:Int
+const_map:Map[Int,List[ConstEntry]]
+expr_map:Map[Int,List[ExprEntry]]
+undo_const:List[Int]
+undo_expr:List[Int]
+}
+fn is_scalar_ty(t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+TFloat(_)=>true
+TBool=>true
+TChar=>true
+TUnit=>true
+_=>false
+}
+}
+fn is_int_ty(t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+_=>false
+}
+}
+fn is_list_ty(t:types.Ty)->Bool{
+match t{
+TBuiltin(b,a)=>b==types.BuiltinTy.List and a.len()==1
+_=>false
+}
+}
+fn bin_code(op:sir.SBin)->Int{
+match op{
+Add=>1
+Sub=>2
+Mul=>3
+Div=>4
+Rem=>5
+And=>6
+Or=>7
+Xor=>8
+Shl=>9
+Shr=>10
+Eq=>11
+Ne=>12
+Lt=>13
+Le=>14
+Gt=>15
+Ge=>16
+}
+}
+fn un_code(op:sir.SUn)->Int{
+match op{
+Neg=>1
+Not=>2
+BitNot=>3
+}
+}
+fn is_commutative(op:sir.SBin,ty:types.Ty,mutant:Bool)->Bool{
+match op{
+// Float add/mul are not commuted to keep NaN payloads bit-identical across targets.
+Add=>is_int_ty(ty)
+Mul=>is_int_ty(ty)
+And=>true
+Or=>true
+Xor=>true
+Eq=>true
+Ne=>true
+// Deliberate wrong-build mutant (`gvnmut`): commutes non-commutative Sub and Div.
+Sub=>mutant
+Div=>mutant
+_=>false
+}
+}
+fn is_expensive_bin(op:sir.SBin)->Bool{
+match op{
+Mul=>true
+Div=>true
+Rem=>true
+_=>false
+}
+}
+fn builtin_code(name:Str,args:List[Int],f:sir.Func,res_ty:types.Ty)->Int{
+let n=args.len()
+if n==1{
+if(name=="List.len"or name=="len")and is_list_ty(f.ty(args[0])){
+return 1
+}
+if name=="Str.byte_len"{
+return 2
+}
+if name=="Bytes.len"{
+return 3
+}
+if name=="Str.len"{
+return 4
+}
+return 0
+}
+if n==2{
+if name=="index"and is_list_ty(f.ty(args[0]))and is_scalar_ty(res_ty){
+return 11
+}
+if name=="Str.byte_at"and is_scalar_ty(res_ty){
+return 12
+}
+if name=="Bytes.get"and is_scalar_ty(res_ty){
+return 13
+}
+return 0
+}
+0
+}
+fn inst_may_call(inst:sir.Inst,f:sir.Func,res_ty:types.Ty)->Bool{
+match inst{
+ICall(_,_)=>true
+ICallIndirect(_,_)=>true
+ICallExtern(_,_)=>true
+IAsm(_,_)=>true
+IBuiltin(name,args)=>builtin_code(name,args,f,res_ty)==0
+_=>false
+}
+}
+fn blk_calls(f:sir.Func)->List[Bool]{
+var out:List[Bool]=[]
+for blk in f.blocks{
+var has=false
+for v in blk.insts{
+match f.values[v].def{
+DInst(inst)=>{
+if inst_may_call(inst,f,f.values[v].ty){
+has=true
+break
+}
+}
+DParam(_,_)=>{}
+}
+}
+out.push(has)
+}
+out
+}
+// Cooper-Harvey-Kennedy iterative immediate dominators; -1 for unreachable blocks.
+fn compute_idoms(f:sir.Func,rpo:List[Int],rpo_idx:List[Int],preds:List[List[Int]])->List[Int]{
+let nb=f.blocks.len()
+var idom:List[Int]=[]
+for _b in 0..nb{
+idom.push(-1)
+}
+if nb==0 or rpo.is_empty(){
+return idom
+}
+idom.set(0,0)
+var changed=true
+while changed{
+changed=false
+for i in 1..rpo.len(){
+let b=rpo[i]
+var cur=-1
+for p in preds[b]{
+if rpo_idx[p]<0 or idom[p]<0{
+continue
+}
+if cur<0{
+cur=p
+}else{
+var x=p
+var y=cur
+while x!=y{
+while rpo_idx[x]>rpo_idx[y]{
+x=idom[x]
+}
+while rpo_idx[y]>rpo_idx[x]{
+y=idom[y]
+}
+}
+cur=x
+}
+}
+if cur>=0 and cur!=idom[b]{
+idom.set(b,cur)
+changed=true
+}
+}
+}
+idom
+}
+fn dominates(idom:List[Int],a:Int,b:Int)->Bool{
+var cur=b
+while cur!=a and cur>0{
+cur=idom[cur]
+}
+cur==a
+}
+// Natural loop nesting depth per block from back-edges u -> h where h dominates u.
+fn compute_loop_depths(f:sir.Func,rpo:List[Int],rpo_idx:List[Int],preds:List[List[Int]],idom:List[Int])->List[Int]{
+let nb=f.blocks.len()
+var depth:List[Int]=[]
+for _b in 0..nb{
+depth.push(0)
+}
+for u in rpo{
+match f.blocks[u].term{
+some(t)=>{
+for h in sir.term_successors(t){
+if rpo_idx[h]>=0 and dominates(idom,h,u){
+var in_loop:List[Bool]=[]
+for _b in 0..nb{
+in_loop.push(false)
+}
+in_loop.set(h,true)
+var work:List[Int]=[]
+if not in_loop[u]{
+in_loop.set(u,true)
+work.push(u)
+}
+var wi=0
+while wi<work.len(){
+let x=work[wi]
+wi+=1
+for p in preds[x]{
+if rpo_idx[p]>=0 and not in_loop[p]{
+in_loop.set(p,true)
+work.push(p)
+}
+}
+}
+for b in 0..nb{
+if in_loop[b]{
+depth.set(b,depth[b]+1)
+}
+}
+}
+}
+}
+none=>{}
+}
+}
+depth
+}
+// Overflow-free 64-bit mixing (operands masked below 2^31 before multiplying by 31).
+fn hash_mix(h:Int,x:Int)->Int{
+(((h&2147483647)*31)^((h>>13)&2147483647))^((x&2147483647)*131)^((x>>17)&2147483647)
+}
+fn hash_str(s:Str)->Int{
+var h=1469598103
+let n=s.byte_len()
+for i in 0..n{
+h=hash_mix(h,s.byte_at(i))
+}
+h
+}
+fn get_vn(mut st:GvnState,v:Int)->Int{
+let cur=st.vn[v]
+if cur!=0{
+return cur
+}
+let n=st.next_vn
+st.next_vn=n+1
+st.vn.set(v,n)
+n
+}
+fn intern_const(mut st:GvnState,v:Int,c:sir.Const,ty:types.Ty){
+var tag=0
+var i0=0
+var s0=""
+match c{
+KInt(k)=>{
+tag=1
+i0=k
+}
+KFloat(x)=>{
+// Bitwise comparison keeps +0.0, -0.0 and distinct NaN payloads separate.
+tag=2
+i0=x.bits()
+}
+KBool(b)=>{
+tag=3
+i0=if b{1}else{0}
+}
+KChar(ch)=>{
+tag=4
+i0=ch
+}
+KStr(s)=>{
+tag=5
+s0=s
+i0=hash_str(s)
+}
+KUnit=>{
+tag=6
+i0=0
+}
+}
+let h=hash_mix(tag,i0)
+match st.const_map.get(h){
+some(bucket)=>{
+for e in bucket{
+if e.tag==tag and e.i0==i0 and e.s0==s0 and e.ty==ty{
+st.vn.set(v,e.vnum)
+return
+}
+}
+let vnum=get_vn(mut st,v)
+var nb=bucket
+nb.push(ConstEntry{tag:tag,i0:i0,s0:s0,ty:ty,vnum:vnum})
+st.const_map.insert(h,nb)
+st.undo_const.push(h)
+}
+none=>{
+let vnum=get_vn(mut st,v)
+st.const_map.insert(h,[ConstEntry{tag:tag,i0:i0,s0:s0,ty:ty,vnum:vnum}])
+st.undo_const.push(h)
+}
+}
+}
+fn lookup_expr(st:GvnState,h:Int,kind:Int,op:Int,aux:Int,a:Int,b:Int,ty:types.Ty)->Opt[ExprEntry]{
+match st.expr_map.get(h){
+some(bucket)=>{
+for e in bucket{
+if e.kind==kind and e.op==op and e.aux==aux and e.a==a and e.b==b and e.ty==ty{
+return some(e)
+}
+}
+none
+}
+none=>none
+}
+}
+fn insert_expr(mut st:GvnState,h:Int,e:ExprEntry){
+match st.expr_map.get(h){
+some(bucket)=>{
+var nb=bucket
+nb.push(e)
+st.expr_map.insert(h,nb)
+}
+none=>st.expr_map.insert(h,[e])
+}
+st.undo_expr.push(h)
+}
+fn pop_undo(mut st:GvnState,c_mark:Int,e_mark:Int){
+while st.undo_const.len()>c_mark{
+let h=st.undo_const[st.undo_const.len()-1]
+let _p=st.undo_const.pop()
+match st.const_map.get(h){
+some(bucket)=>{
+if bucket.len()<=1{
+let _r=st.const_map.remove(h)
+}else{
+var nb=bucket
+let _q=nb.pop()
+st.const_map.insert(h,nb)
+}
+}
+none=>{}
+}
+}
+while st.undo_expr.len()>e_mark{
+let h=st.undo_expr[st.undo_expr.len()-1]
+let _p=st.undo_expr.pop()
+match st.expr_map.get(h){
+some(bucket)=>{
+if bucket.len()<=1{
+let _r=st.expr_map.remove(h)
+}else{
+var nb=bucket
+let _q=nb.pop()
+st.expr_map.insert(h,nb)
+}
+}
+none=>{}
+}
+}
+}
+fn dfs(f:sir.Func,b:Int,kids:List[List[Int]],preds:List[List[Int]],has_call:List[Bool],ldepth:List[Int],call_cnt:Int,mut st:GvnState){
+let c_mark=st.undo_const.len()
+let e_mark=st.undo_expr.len()
+let blk=f.blocks[b]
+for p in blk.params{
+let _vn=get_vn(mut st,p)
+}
+var cur_calls=call_cnt
+let b_depth=ldepth[b]
+// Precompute whether any non-dominating predecessor of a join block contains a call.
+var pred_call=false
+if preds[b].len()>1{
+for p in preds[b]{
+if has_call[p]{
+pred_call=true
+break
+}
+}
+}
+for v in blk.insts{
+let ty=f.values[v].ty
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+IConst(c)=>{
+intern_const(mut st,v,c,ty)
+continue
+}
+_=>{}
+}
+var kind=0
+var op=0
+var aux=0
+var a=0
+var b_op=0
+var expensive=false
+match inst{
+IBin(bop,x,y)=>{
+if is_scalar_ty(ty){
+var vx=get_vn(mut st,x)
+var vy=get_vn(mut st,y)
+if is_commutative(bop,ty,st.mutant)and vx>vy{
+let tmp=vx
+vx=vy
+vy=tmp
+}
+kind=1
+op=bin_code(bop)
+a=vx
+b_op=vy
+expensive=is_expensive_bin(bop)
+}
+}
+IUn(uop,x)=>{
+if is_scalar_ty(ty){
+kind=2
+op=un_code(uop)
+a=get_vn(mut st,x)
+}
+}
+IField(x,idx)=>{
+if is_scalar_ty(ty){
+kind=3
+op=idx
+a=get_vn(mut st,x)
+}
+}
+ITupleGet(x,idx)=>{
+if is_scalar_ty(ty){
+kind=4
+op=idx
+a=get_vn(mut st,x)
+}
+}
+ITag(x)=>{
+kind=5
+a=get_vn(mut st,x)
+}
+IVariantField(x,vi,fi)=>{
+if is_scalar_ty(ty){
+kind=6
+op=vi
+aux=fi
+a=get_vn(mut st,x)
+}
+}
+IBuiltin(name,args)=>{
+let bc=builtin_code(name,args,f,ty)
+if bc==1 or bc==2 or bc==3 or bc==4{
+kind=7
+op=bc
+a=get_vn(mut st,args[0])
+expensive=true
+}else if bc==11 or bc==12 or bc==13{
+kind=8
+op=bc
+a=get_vn(mut st,args[0])
+b_op=get_vn(mut st,args[1])
+expensive=true
+}else{
+cur_calls+=1
+}
+}
+ICall(_,_)=>{cur_calls+=1}
+ICallIndirect(_,_)=>{cur_calls+=1}
+ICallExtern(_,_)=>{cur_calls+=1}
+IAsm(_,_)=>{cur_calls+=1}
+_=>{}
+}
+if kind==0{
+let _vn=get_vn(mut st,v)
+continue
+}
+let h=hash_mix(hash_mix(hash_mix(hash_mix(kind,op),aux),a),b_op)
+match lookup_expr(st,h,kind,op,aux,a,b_op,ty){
+some(e)=>{
+let leader_vn=get_vn(mut st,e.leader)
+st.vn.set(v,leader_vn)
+let same_blk=e.blk==b
+let crosses_call=cur_calls!=e.calls or(not same_blk and pred_call)
+let crosses_loop_out=b_depth<e.ldepth
+let allow_live=same_blk or(not crosses_call and not crosses_loop_out)or expensive
+let within_limit=st.limit<0 or st.used<st.limit
+if allow_live and within_limit{
+st.rep.set(v,e.leader)
+st.used+=1
+st.changed=true
+}
+}
+none=>{
+let _vn=get_vn(mut st,v)
+insert_expr(mut st,h,ExprEntry{
+kind:kind,
+op:op,
+aux:aux,
+a:a,
+b:b_op,
+ty:ty,
+leader:v,
+blk:b,
+calls:cur_calls,
+ldepth:b_depth,
+})
+}
+}
+}
+DParam(_,_)=>{
+let _vn=get_vn(mut st,v)
+}
+}
+}
+for c in kids[b]{
+dfs(f,c,kids,preds,has_call,ldepth,cur_calls,mut st)
+}
+pop_undo(mut st,c_mark,e_mark)
+}
+fn find_rep(rep:List[Int],v0:Int)->Int{
+var v=v0
+while rep[v]!=v{
+v=rep[v]
+}
+v
+}
+fn remap_list(xs:List[Int],m:List[Int])->List[Int]{
+var out:List[Int]=[]
+for x in xs{
+out.push(m[x])
+}
+out
+}
+fn remap_inst(inst:sir.Inst,m:List[Int])->sir.Inst{
+match inst{
+IConst(c)=>sir.Inst.IConst(c)
+IAsm(s,xs)=>sir.Inst.IAsm(s,remap_list(xs,m))
+IBin(op,a,b)=>sir.Inst.IBin(op,m[a],m[b])
+IUn(op,a)=>sir.Inst.IUn(op,m[a])
+ICall(f,xs)=>sir.Inst.ICall(f,remap_list(xs,m))
+ICallIndirect(c,xs)=>sir.Inst.ICallIndirect(m[c],remap_list(xs,m))
+ICallExtern(n,xs)=>sir.Inst.ICallExtern(n,remap_list(xs,m))
+IBuiltin(n,xs)=>sir.Inst.IBuiltin(n,remap_list(xs,m))
+ITuple(xs)=>sir.Inst.ITuple(remap_list(xs,m))
+ITupleGet(a,i)=>sir.Inst.ITupleGet(m[a],i)
+IStruct(a,xs)=>sir.Inst.IStruct(a,remap_list(xs,m))
+IField(a,i)=>sir.Inst.IField(m[a],i)
+ISetField(a,i,b)=>sir.Inst.ISetField(m[a],i,m[b])
+ITakeField(a,i)=>sir.Inst.ITakeField(m[a],i)
+IPutField(a,i,b)=>sir.Inst.IPutField(m[a],i,m[b])
+IVariant(a,i,xs)=>sir.Inst.IVariant(a,i,remap_list(xs,m))
+ITag(a)=>sir.Inst.ITag(m[a])
+IVariantField(a,i,j)=>sir.Inst.IVariantField(m[a],i,j)
+ITakeVariantField(a,i,j)=>sir.Inst.ITakeVariantField(m[a],i,j)
+IReuse(o,a,i,xs)=>sir.Inst.IReuse(m[o],a,i,remap_list(xs,m))
+IClosure(f,xs)=>sir.Inst.IClosure(f,remap_list(xs,m))
+IDup(a)=>sir.Inst.IDup(m[a])
+IDrop(a)=>sir.Inst.IDrop(m[a])
+}
+}
+fn remap_term(t:sir.Term,m:List[Int])->sir.Term{
+match t{
+TJump(b,a)=>sir.Term.TJump(b,remap_list(a,m))
+TBranch(c,x,a,y,b)=>sir.Term.TBranch(m[c],x,remap_list(a,m),y,remap_list(b,m))
+TSwitch(v,cs,d)=>sir.Term.TSwitch(m[v],cs,d)
+TReturn(v)=>sir.Term.TReturn(m[v])
+other=>other
+}
+}
+fn apply(mut f:sir.Func,rep:List[Int]){
+let nv=f.values.len()
+var m:List[Int]=[]
+for v in 0..nv{
+m.push(find_rep(rep,v))
+}
+for b in 0..f.blocks.len(){
+var kept:List[Int]=[]
+for v in f.blocks[b].insts{
+if rep[v]!=v{
+continue
+}
+match f.values[v].def{
+DInst(inst)=>f.values[v].def=sir.ValueDef.DInst(remap_inst(inst,m))
+DParam(_,_)=>{}
+}
+kept.push(v)
+}
+f.blocks[b].insts=kept
+match f.blocks[b].term{
+some(t)=>f.blocks[b].term=some(remap_term(t,m))
+none=>{}
+}
+}
+}
+/// Run dominator-tree scoped GVN on `f`.
+/// When `limit >= 0`, stops replacing after `used` reaches `limit` (for `SIQ_GVN_LIMIT=N` bisect).
+pub fn run(mut f:sir.Func,mutant:Bool,limit:Int,mut used:Int)->Bool{
+let nb=f.blocks.len()
+let nv=f.values.len()
+if nb==0 or nv==0 or nv>1000000{
+return false
+}
+if limit>=0 and used>=limit{
+return false
+}
+let rpo=f.rpo()
+if rpo.is_empty(){
+return false
+}
+var rpo_idx:List[Int]=[]
+for _b in 0..nb{
+rpo_idx.push(-1)
+}
+for i in 0..rpo.len(){
+rpo_idx.set(rpo[i],i)
+}
+let preds=f.preds()
+let idom=compute_idoms(f,rpo,rpo_idx,preds)
+var kids:List[List[Int]]=[]
+for _b in 0..nb{
+kids.push([])
+}
+// Order dominator-tree children in RPO order for determinism.
+for i in 1..rpo.len(){
+let b=rpo[i]
+let p=idom[b]
+if p>=0 and p!=b{
+kids[p].push(b)
+}
+}
+let has_call=blk_calls(f)
+let ldepth=compute_loop_depths(f,rpo,rpo_idx,preds,idom)
+var vn:List[Int]=[]
+var rep:List[Int]=[]
+for v in 0..nv{
+vn.push(0)
+rep.push(v)
+}
+var st=GvnState{
+vn:vn,
+next_vn:1,
+rep:rep,
+changed:false,
+mutant:mutant,
+limit:limit,
+used:used,
+const_map:Map.new(),
+expr_map:Map.new(),
+undo_const:[],
+undo_expr:[],
+}
+dfs(f,0,kids,preds,has_call,ldepth,0,mut st)
+used=st.used
+if st.changed{
+apply(mut f,st.rep)
+}
+st.changed
+}
