@@ -4,7 +4,7 @@
 // game runs in a page and in a window. It is written in Siqod over the system's own libraries (`user32`, `gdi32`, `dwmapi`,
 // `kernel32`; on a Mac the Objective-C runtime; on Linux the X11 protocol over a socket: no C compiler, no runtime of ours). The backend is the one of the target the program is built for (`Int.os_windows()`, `Int.os_macos()`, `Int.os_linux()`); a build for another target (or `siq run`) has no window code and `open` answers `err` (`check` works everywhere).
 //
-// One window per program. `open` makes it (and shows it), `on("keydown", || { ... })` registers a handler for an event, and
+// One window per program. A call that asks about a window that is not open (before `open`, after `close`) gets the zero answer (0, 0.0, `false`, "", an empty buffer) and a call that sets something does nothing: no window state is read through an address that is not there. `open` makes it (and shows it), `on("keydown", || { ... })` registers a handler for an event, and
 // `frame_loop` runs until the window is closed: it asks the system for its messages, runs the handlers of the events they
 // made, calls `f` with the seconds since the last frame, and waits for the display. (A page returns from `frame_loop` at once and
 // the browser goes on; a window returns when it is closed: the call is the last thing a `main` does in both.) The window
@@ -277,6 +277,8 @@ const K_INPUT:Int=3
 const K_MOVE:Int=4
 const K_DOWN:Int=5
 const K_UP:Int=6
+// The longest side of a surface or a client area in pixels (what the system's 16-bit coordinates take): a larger number is refused, not multiplied.
+const MAX_SIDE:Int=32767
 const K_WHEEL:Int=7
 const K_RESIZE:Int=8
 const K_CLOSE:Int=9
@@ -305,12 +307,20 @@ unsafe{
 Ptr.from_addr(window.as_u64(window.sys_fake()))
 }
 }
+// A word of the state: 0 while there is no block (before the first `open` or `on`, and after `close`), so a call that asks about a window that is not
+// open gets the zero answer and never reads address 0; `set` with no block drops the write (nothing is open to keep it for).
 fn get(i:Int)->Int{
+if window.sys_fake()==0{
+return 0
+}
 unsafe{
 window.st().offset(i).read()
 }
 }
 fn set(i:Int,v:Int){
+if window.sys_fake()==0{
+return
+}
 unsafe{
 window.st().offset(i).write(v)
 }
@@ -326,6 +336,10 @@ fn sys_box[T](value:T)->Int
 fn sys_unbox[T](w:Int)->T
 fn is_open()->Bool{
 window.sys_fake()!=0
+}
+// Whether a window was made (`open` set its handle), not only the block of state (`on` makes that before any window): the clock and the frame times mean something only then.
+fn has_window()->Bool{
+window.is_open() and window.get(window.S_HWND)!=0
 }
 fn hwnd()->Ptr[U8]{
 unsafe{
@@ -423,14 +437,14 @@ c/f*1000000+c%f*1000000/f
 }
 /// Milliseconds since the window was opened (`web.now` counts from the start of the page); 0 when none is open, as after `frame_loop` has closed it.
 pub fn now()->Int!ui{
-if not window.is_open(){
+if not window.has_window(){
 return 0
 }
 (window.now_us()-window.get(window.S_START))/1000
 }
 /// The time of the frame being run, in milliseconds since the window was opened, as a float.
 pub fn frame_time()->Float!ui{
-if not window.is_open(){
+if not window.has_window(){
 return 0.0
 }
 (window.get(window.S_FRAME_US)-window.get(window.S_START)).to[Float]()/1000.0
@@ -439,7 +453,7 @@ return 0.0
 /// `frame_loop` callback, before the wait for the display. 0 before the first frame is done, and when no window is open. Read in the callback it
 /// is the frame before.
 pub fn frame_cpu_us()->Int!ui{
-if not window.is_open(){
+if not window.has_window(){
 return 0
 }
 window.get(window.S_FRAME_CPU)
@@ -447,7 +461,7 @@ window.get(window.S_FRAME_CPU)
 /// The time from the start of the last frame that finished to the start of the next, in microseconds: the work and the wait for the display, so
 /// about 16 667 at 60 Hz when the work fits. 0 until two frames have started, and when no window is open. Not cut at 0.25 s as `dt` is.
 pub fn frame_us()->Int!ui{
-if not window.is_open(){
+if not window.has_window(){
 return 0
 }
 window.get(window.S_FRAME_DT)
@@ -779,7 +793,7 @@ window.set(window.S_BITS,0)
 }
 }
 /// Opens the window (`width` by `height` surface pixels, shown, in front of nothing in particular) or says why it could not: no
-/// desktop to make it on, or one is open already. The answer is the window's handle (`HWND`) as a number, for a program that
+/// desktop to make it on, or one is open already, or a side is not 1 to 32,767 pixels. The answer is the window's handle (`HWND`) as a number, for a program that
 /// talks to the system itself (a test posts messages to it).
 pub fn open(title:Str,width:Int,height:Int)->Res[Int,Str]!ui{
 window.open_with(title,width,height,true)
@@ -789,6 +803,9 @@ window.open_with(title,width,height,true)
 pub fn open_with(title:Str,width:Int,height:Int,visible:Bool)->Res[Int,Str]!ui{
 if width<=0 or height<=0{
 return err("the surface needs a size")
+}
+if width>window.MAX_SIDE or height>window.MAX_SIDE{
+return err("the surface is at most {window.MAX_SIDE} pixels a side")
 }
 if window.is_open() and window.get(window.S_HWND)!=0{
 return err("a window is open already")
@@ -935,8 +952,11 @@ t.free()
 }
 }
 }
-/// Sizes the window so that its client area is `width` by `height` device pixels (the surface is shown scaled to it).
+/// Sizes the window so that its client area is `width` by `height` device pixels (the surface is shown scaled to it). A side above 32,767 and a window that is not open do nothing.
 pub fn set_client_size(width:Int,height:Int)!ui{
+if width>window.MAX_SIDE or height>window.MAX_SIDE{
+return
+}
 if Int.os_macos(){
 window.mac_set_client_size(width,height)
 }
@@ -1377,6 +1397,9 @@ window.device_pixel_ratio()
 /// Makes the surface `width` by `height` pixels (black, nothing drawn on it yet), so a program can draw at the client area's own size and show it 1:1 (Windows so far; `client_size()`
 /// is in device pixels). See `follow_client_size`.
 pub fn set_surface_size(width:Int,height:Int)!ui{
+if width>window.MAX_SIDE or height>window.MAX_SIDE{
+return
+}
 if Int.os_windows(){
 window.win_set_surface_size(width,height)
 }
@@ -1811,8 +1834,16 @@ let sw=window.get(window.S_SURF_W).to[Float]()
 let sh=window.get(window.S_SURF_H).to[Float]()
 ((cx-x).to[Float]()*sw/w.to[Float](),(cy-y).to[Float]()*sh/h.to[Float]())
 }
-/// The key of a keyboard event as the layout names it (`"a"`, `"A"`, `" "`, `"Enter"`, `"ArrowLeft"`).
+// Whether the current event is a `keydown` or a `keyup`: the key words of the event hold other things (or nothing: a key code of 0 is the A key on a Mac) for the others.
+fn is_key_event()->Bool{
+let k=window.get(window.E_KIND)
+k==window.K_KEYDOWN or k==window.K_KEYUP
+}
+/// The key of a keyboard event as the layout names it (`"a"`, `"A"`, `" "`, `"Enter"`, `"ArrowLeft"`); `""` when the current event is not a key event.
 pub fn event_key()->Str!ui{
+if not window.is_key_event(){
+return ""
+}
 if Int.os_macos(){
 return window.mac_key_name(window.get(window.E_A),window.get(window.E_B))
 }
@@ -1824,8 +1855,11 @@ return window.x_key_name(window.get(window.E_A))
 }
 ""
 }
-/// The physical key of a keyboard event (`"KeyA"`, `"Space"`, `"ArrowLeft"`: the same on every layout).
+/// The physical key of a keyboard event (`"KeyA"`, `"Space"`, `"ArrowLeft"`: the same on every layout); `""` when the current event is not a key event.
 pub fn event_code()->Str!ui{
+if not window.is_key_event(){
+return ""
+}
 if Int.os_macos(){
 return window.mac_code_name(window.get(window.E_A))
 }
