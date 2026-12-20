@@ -31,6 +31,7 @@ use pkg.elf_disk
 use pkg.fb_console
 use pkg.fb_selftest
 use pkg.gop_live
+use pkg.ap_start
 use pkg.phase6_ipc
 use pkg.acpi_live
 use pkg.iommu_live
@@ -3328,15 +3329,24 @@ let power_skip:Int=match uefi.read_file("\\SQDIR001\\REBOOT.TST"){
 ok(tb)=>if tb.len()>0 and tb[0]>=48 and tb[0]<=57{(tb[0]-48).to[Int]()}else if tb.len()>0 and tb[0]==85{100}else{0}
 err(_)=>0
 }
+// Test hook of the boot path: a first byte 'N' in `\SQDIR001\SMP.TST` pretends the firmware had no page below 0x9F000 for the application processors (`SMP_SKIPPED reason=no_low_page`, `os/tools/bootpath_test.sh`)
+let smp_hook_nolow=match uefi.read_file("\\SQDIR001\\SMP.TST"){
+ok(tb)=>tb.len()>0 and tb[0]==78
+err(_)=>false
+}
 // Test hook of the console: a first byte 'F' in `\SQDIR001\FB.TST` prints 400 numbered lines on the bare console and stops (`os/tools/bootpath_test.sh`)
 let fb_hook_flood=match uefi.read_file("\\SQDIR001\\FB.TST"){
 ok(tb)=>tb.len()>0 and tb[0]==70
 err(_)=>false
 }
-// P4: Reserve AP trampoline below 0x9F000 and AP CR3 page below 4 GiB BEFORE ExitBootServices
-let tramp_pa=match uefi.allocate_pages_below(0x9F000,1,uefi.LOADER_DATA){
+// P4: Reserve AP trampoline below 0x9F000 (the firmware picks the page; no fixed fallback) and AP CR3 page below 4 GiB BEFORE ExitBootServices
+let tramp_pa=if smp_hook_nolow{
+0
+}else{
+match uefi.allocate_pages_below(0x9F000,1,uefi.LOADER_DATA){
 ok(p)=>p
 err(_)=>0
+}
 }
 // D5: every Graphics Output Protocol handle is looked at (the first one is not always the one with a display)
 let gsel=gop_live.select()
@@ -3887,13 +3897,17 @@ log_both(fb_state,"NET_ARP_ICMP_DHCP_OK")
 }
 }
 fb_console.fb_set_stage(fb_state,9,"STAGE 09/10 SMP_TEST")
+let smp_plan=ap_start.plan(tramp_pa,smp_cr3_low,descs)
 if acpi_sum.cpu_count<2{
 log_both(fb_state,"[WARN] SMP_SKIPPED single_cpu")
 }else if acpi_sum.cpu_count>ap_trampoline.AP_MAX_CPUS{
 log_both(fb_state,"[WARN] SMP_SKIPPED too_many_cpus count={acpi_sum.cpu_count}")
+}else if smp_plan.is_err(){
+// No fixed fallback page (0x8000 may be BIOS data, ACPI NVS or legacy video on a real machine): without a page the firmware gave us, the other processors stay parked.
+log_both(fb_state,"[WARN] SMP_SKIPPED reason={smp_plan.unwrap_err()} tramp=0x{tramp_pa.hex()}")
 }else{
-let smp_tramp=if tramp_pa!=0{tramp_pa}else{ap_trampoline.AP_TRAMPOLINE_PA}
-let sres=run_smp_madt_test(lapic_base,use_x2apic,smp_cr3,smp_tramp,acpi_sum)
+com1_println("SMP_TRAMP pa=0x{tramp_pa.hex()} vector=0x{(tramp_pa>>12).hex()}")
+let sres=run_smp_madt_test(lapic_base,use_x2apic,smp_cr3,tramp_pa,acpi_sum)
 if not sres.2{
 log_both(fb_state,"[WARN] SMP_PARTIAL cpus={sres.0}/{sres.1} (continuing)")
 if flag_strict{

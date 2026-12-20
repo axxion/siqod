@@ -1,0 +1,175 @@
+// Checks for the page that application processors start from (the SMP start-up trampoline), pure functions over plain data.
+// The loader asks the firmware for the page (`AllocatePages` below 0x9F000, so the BIOS data area, legacy video and option ROMs above it are never taken) and the
+// kernel checks the answer here before it sends a start-up interrupt: the page must be a page the vector can name, the final memory map must show it as
+// loader data (so no memory manager hands it out), and, when it is reached through the page tables the application processors will use, it must be mapped to itself,
+// present, writable and executable (an application processor that takes a page fault before it has an IDT resets the machine).
+use pkg.uefi_mem
+pub const TRAMP_MIN:U64=0x1000
+pub const TRAMP_MAX:U64=0x9E000
+pub const NX:U64=0x8000000000000000
+pub const PS:U64=0x80
+pub const P:U64=1
+pub const W:U64=2
+/// Whether `pa` is a page the start-up vector can name: 4 KiB aligned, from page 1 to page 0x9E (a vector is one byte of page number, and the page at 0x9F000 holds the extended BIOS data area).
+pub fn page_in_range(pa:U64)->Bool{
+pa>=TRAMP_MIN and pa<=TRAMP_MAX and (pa&0xFFF)==0
+}
+/// `ok(())` when the memory map lists `pa` inside a loader-data descriptor, else the reason: `out_of_range`, `not_in_map`, `not_loader_data` (the page belongs to the firmware or to free memory).
+pub fn check_reserved(pa:U64,map:List[uefi_mem.MemDescriptor])->Res[(),Str]{
+if not page_in_range(pa){
+return err("out_of_range")
+}
+var found=false
+var i=0
+while i<map.len(){
+let d=map[i]
+let end=d.phys_start+d.num_pages*uefi_mem.PAGE_SIZE
+if pa>=d.phys_start and pa<end{
+if d.kind!=uefi_mem.EFI_LOADER_DATA{
+return err("not_loader_data")
+}
+found=true
+}
+i+=1
+}
+if not found{
+return err("not_in_map")
+}
+ok(())
+}
+/// What the walk of the page tables has found so far for one address: still present and writable at every level, and whether any level forbids execution (the bits combine that way).
+@derive(Eq,Show)
+pub struct Walk{
+pub present:Bool
+pub writable:Bool
+pub no_exec:Bool
+}
+pub fn walk_start()->Walk{
+Walk{present:true,writable:true,no_exec:false}
+}
+/// Fold one table entry into the walk.
+pub fn walk_fold(w:Walk,e:U64)->Walk{
+Walk{present:w.present and (e&P)!=0,writable:w.writable and (e&W)!=0,no_exec:w.no_exec or (e&NX)!=0}
+}
+/// Whether an entry at this level ends the walk: a 1 GiB page (`level` 3) or a 2 MiB page (`level` 2) has `PS` set, a 4 KiB entry (`level` 1) always ends it, and level 4 never.
+pub fn is_leaf(e:U64,level:Int)->Bool{
+if level==1{
+true
+}else if level==2 or level==3{
+(e&PS)!=0
+}else{
+false
+}
+}
+/// The physical address a leaf entry of `level` gives for the virtual address `va`.
+pub fn leaf_translate(e:U64,level:Int,va:U64)->U64{
+if level==3{
+(e&0x000FFFFFC0000000)|(va&0x3FFFFFFF)
+}else if level==2{
+(e&0x000FFFFFFFE00000)|(va&0x1FFFFF)
+}else{
+(e&0x000FFFFFFFFFF000)|(va&0xFFF)
+}
+}
+/// The index of `va` in the table of `level` (4 is the top).
+pub fn index_at(va:U64,level:Int)->Int{
+((va>>(12+9*(level-1)).to[U64]())&0x1FF).to[Int]()
+}
+/// The address of the table an entry points to.
+pub fn table_of(e:U64)->U64{
+e&0x000FFFFFFFFFF000
+}
+fn flat_leaf(pa:U64)->U64{
+pa|P|W
+}
+test"page_in_range: only an aligned page from 0x1000 to 0x9E000"{
+assert page_in_range(0x8000)
+assert page_in_range(0x1000)
+assert page_in_range(0x9E000)
+assert not page_in_range(0)
+assert not page_in_range(0x9F000)
+assert not page_in_range(0x8001)
+assert not page_in_range(0xA0000)
+assert not page_in_range(0xFF000)
+assert not page_in_range(0x100000)
+}
+fn d(kind:U32,start:U64,pages:U64)->uefi_mem.MemDescriptor{
+uefi_mem.MemDescriptor{kind:kind,phys_start:start,virt_start:0,num_pages:pages,attr:0}
+}
+test"check_reserved: a loader-data page passes"{
+let map=[d(uefi_mem.EFI_CONVENTIONAL_MEMORY,0x1000,0x6F),d(uefi_mem.EFI_LOADER_DATA,0x70000,4),d(uefi_mem.EFI_CONVENTIONAL_MEMORY,0x74000,0x2B)]
+assert check_reserved(0x70000,map)==ok(())
+assert check_reserved(0x73000,map)==ok(())
+}
+test"check_reserved: the page 0x8000 in memory the firmware keeps is refused, so a fixed fallback would never pass"{
+// the firmware reserves 0x8000: ACPI NVS, reserved, boot services data, runtime data, or still free memory
+assert check_reserved(0x8000,[d(uefi_mem.EFI_ACPI_MEMORY_NVS,0x8000,1)])==err("not_loader_data")
+assert check_reserved(0x8000,[d(uefi_mem.EFI_RESERVED,0x0,0x10)])==err("not_loader_data")
+assert check_reserved(0x8000,[d(uefi_mem.EFI_BOOT_SERVICES_DATA,0x7000,4)])==err("not_loader_data")
+assert check_reserved(0x8000,[d(uefi_mem.EFI_CONVENTIONAL_MEMORY,0x1000,0x90)])==err("not_loader_data")
+}
+test"check_reserved: a page the map does not mention or outside the range is refused"{
+let map=[d(uefi_mem.EFI_LOADER_DATA,0x70000,4)]
+assert check_reserved(0x20000,map)==err("not_in_map")
+assert check_reserved(0x0,map)==err("out_of_range")
+assert check_reserved(0x9F000,[d(uefi_mem.EFI_LOADER_DATA,0x9F000,1)])==err("out_of_range")
+assert check_reserved(0x70000,[])==err("not_in_map")
+}
+test"check_reserved: a descriptor ending exactly at the page does not contain it"{
+let map=[d(uefi_mem.EFI_LOADER_DATA,0x6F000,1)]
+assert check_reserved(0x70000,map)==err("not_in_map")
+}
+test"walk: present and writable are the AND of every level, no-exec the OR"{
+var w=walk_start()
+w=walk_fold(w,0x1000|P|W)
+w=walk_fold(w,0x2000|P|W)
+assert w==Walk{present:true,writable:true,no_exec:false}
+let nx=walk_fold(w,0x3000|P|W|NX)
+assert nx.no_exec and nx.present and nx.writable
+let ro=walk_fold(w,0x3000|P)
+assert not ro.writable and not ro.no_exec
+let gone=walk_fold(w,0x3000|W)
+assert not gone.present
+}
+test"walk: levels end at a 1 GiB or 2 MiB page, a 4 KiB entry always ends"{
+assert not is_leaf(0x1000|P|W,4)
+assert not is_leaf(0x1000|P|W|PS,4)
+assert not is_leaf(0x1000|P|W,3)
+assert is_leaf(0x40000000|P|W|PS,3)
+assert is_leaf(0x200000|P|W|PS,2)
+assert not is_leaf(0x200000|P|W,2)
+assert is_leaf(0x8000|P|W,1)
+}
+test"leaf_translate: identity for the three page sizes, offset taken from the address"{
+// a 1 GiB identity page at 0, 2 MiB identity page at 0, a 4 KiB identity entry
+assert leaf_translate(flat_leaf(0)|PS,3,0x8000)==0x8000
+assert leaf_translate(flat_leaf(0)|PS,2,0x8000)==0x8000
+assert leaf_translate(flat_leaf(0x8000),1,0x8000)==0x8000
+// a page that is not the identity shows as another address
+assert leaf_translate(flat_leaf(0x200000)|PS,2,0x8000)==0x208000
+// flag bits (NX, accessed, dirty) never leak into the address
+assert leaf_translate(flat_leaf(0x8000)|NX|0x60,1,0x8123)==0x8123
+}
+test"index_at: nine bits per level"{
+assert index_at(0x8000,1)==8
+assert index_at(0x8000,2)==0
+assert index_at(0x200000,2)==1
+assert index_at(0x40000000,3)==1
+assert index_at(0x8000000000,4)==1
+}
+test"a whole walk of synthetic tables finds an NX page, a read-only page and a good page"{
+// level 4 -> level 3 (1 GiB leaf at 0) : executable
+var w=walk_fold(walk_start(),0x1000|P|W)
+w=walk_fold(w,flat_leaf(0)|PS)
+assert w.present and w.writable and not w.no_exec
+assert leaf_translate(flat_leaf(0)|PS,3,0x8000)==0x8000
+// the same with an NX leaf
+var x=walk_fold(walk_start(),0x1000|P|W)
+x=walk_fold(x,flat_leaf(0)|PS|NX)
+assert x.no_exec
+// the same with a read-only 2 MiB entry below a 1 GiB table
+var y=walk_fold(walk_start(),0x1000|P|W)
+y=walk_fold(y,0x2000|P|W)
+y=walk_fold(y,0x0|P|PS)
+assert not y.writable
+}
