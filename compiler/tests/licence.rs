@@ -10,8 +10,18 @@ const SPDX_IDS: [&str; 3] = ["Apache-2.0", "LLVM-exception", "MIT"];
 /// FNV-1a (64 bit) of `compiler/tests/licence/llvm-exception.txt`, the text fetched from the LLVM project.
 const EXCEPTION_FNV: u64 = 0xc82d4618bb2773d6;
 /// Every file that states the licence of the repository.
-const PLACES: [&str; 6] =
-    ["README.md", "NOTICE", "CONTRIBUTING.md", "docs/design.md", "compiler/Cargo.toml", "bootstrap/rust/Cargo.toml"];
+const PLACES: [&str; 9] = [
+    "README.md",
+    "NOTICE",
+    "CONTRIBUTING.md",
+    "docs/design.md",
+    "compiler/Cargo.toml",
+    "bootstrap/rust/Cargo.toml",
+    // The VS Code extension folder states the expression in its manifest, its licence note and its README.
+    "editors/vscode/package.json",
+    "editors/vscode/LICENSE",
+    "editors/vscode/README.md",
+];
 
 fn read(rel: &str) -> String {
     fs::read_to_string(common::root().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
