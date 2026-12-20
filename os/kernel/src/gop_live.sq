@@ -1,0 +1,79 @@
+// The framebuffer of the boot console, chosen before `ExitBootServices` from EVERY Graphics Output Protocol handle (a laptop with two graphics chips has two; `LocateProtocol`
+// returns only the first, which may be the one with no display). The choice itself is `boot_parse.gop.choose` (pure, tested on the host): a handle with a linear
+// framebuffer (not Blt-only, base not 0, sane size), preferring the console-out handle's protocol, else the largest current mode. A mode is never set. The log lines
+// (`GOP_CAND`, `GOP_CHOSEN`, `GOP_REJECT`) are returned as text: the serial port and the screen exist only after the exit.
+use std.uefi
+use boot_parse.gop
+pub struct Selection{
+pub fb:Opt[uefi.Framebuffer]
+/// Whether the handles could be listed (when not, the caller falls back to the first protocol the firmware gives).
+pub enumerated:Bool
+pub lines:List[Str]
+}
+fn cand_of(index:Int,conout:Bool,g:uefi.Gop)->gop.GopCand{
+gop.GopCand{index:index,conout:conout,base:g.fb.base,size:g.fb.size,width:g.fb.width,height:g.fb.height,stride:g.fb.stride,format:g.fb.format,red:g.fb.red_mask,green:g.fb.green_mask,blue:g.fb.blue_mask}
+}
+fn describe(c:gop.GopCand)->Str{
+"{c.width}x{c.height} stride={c.stride} fmt={gop.format_name(c.format)} base=0x{c.base.hex()} size=0x{c.size.hex()}"
+}
+pub fn select()->Selection!unsafe{
+var lines:List[Str]=[]
+let conout_h=uefi.system_table().console_out_handle
+let hs=match uefi.locate_handles(uefi.gop_guid()){
+ok(v)=>v
+err(e)=>{
+lines.push("GOP_NONE locate_handles={e} (falling back to the first protocol)")
+return Selection{fb:none,enumerated:false,lines:lines}
+}
+}
+var cands:List[gop.GopCand]=[]
+var fbs:List[uefi.Framebuffer]=[]
+var handles:List[U64]=[]
+var seen_conout=false
+var i=0
+while i<hs.len(){
+let h=hs[i]
+match uefi.gop_of(h){
+ok(g)=>{
+let is_co=h==conout_h
+if is_co{
+seen_conout=true
+}
+cands.push(cand_of(cands.len(),is_co,g))
+fbs.push(g.fb)
+handles.push(h)
+}
+err(e)=>lines.push("GOP_SKIP handle=0x{h.hex()} reason=no_mode ({e})")
+}
+i+=1
+}
+if not seen_conout and conout_h!=0{
+// the console-out handle may carry its own protocol (a console splitter over the real ones)
+match uefi.gop_of(conout_h){
+ok(g)=>{
+cands.push(cand_of(cands.len(),true,g))
+fbs.push(g.fb)
+handles.push(conout_h)
+}
+err(_)=>{}
+}
+}
+var k=0
+while k<cands.len(){
+let c=cands[k]
+lines.push("GOP_CAND idx={c.index} handle=0x{handles[k].hex()} conout={if c.conout{1}else{0}} {describe(c)} check={gop.reject_reason(c)}")
+k+=1
+}
+match gop.choose(cands){
+ok(idx)=>{
+let c=cands[idx]
+let lay=gop.check(c).unwrap()
+lines.push("GOP_CHOSEN idx={idx}/{cands.len()} handle=0x{handles[idx].hex()} conout={if c.conout{1}else{0}} {describe(c)} layout={lay.code} shifts={lay.r_shift}/{lay.g_shift}/{lay.b_shift}")
+Selection{fb:some(fbs[idx]),enumerated:true,lines:lines}
+}
+err(e)=>{
+lines.push("[WARN] GOP_NONE reason={e} handles={cands.len()} (the screen stays off, serial only)")
+Selection{fb:none,enumerated:true,lines:lines}
+}
+}
+}

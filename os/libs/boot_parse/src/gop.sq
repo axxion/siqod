@@ -1,0 +1,286 @@
+// Choice of the framebuffer the kernel console draws on, from what the firmware reports for every Graphics Output Protocol handle (UEFI 2.11, 12.9).
+// Pure functions over plain data: the loader reads the handles and their current modes, this module says which one is usable, why a handle is not, and where
+// the three colors sit in a 32-bit pixel. A mode is never changed here: the current mode of a handle is the one the firmware set for the display it drives.
+pub const FMT_RGBX:Int=0
+pub const FMT_BGRX:Int=1
+pub const FMT_BIT_MASK:Int=2
+pub const FMT_BLT_ONLY:Int=3
+/// Layout codes the console and the ring 3 programs know: 0 red in the lowest byte, 1 blue in the lowest byte, 2 any other whole-byte placement (shifts given).
+pub const LAYOUT_RGBX:Int=0
+pub const LAYOUT_BGRX:Int=1
+pub const LAYOUT_SHIFTS:Int=2
+pub const MIN_DIM:Int=64
+pub const MAX_DIM:Int=16384
+/// One handle with a Graphics Output Protocol: `index` is its place in the list the firmware gave (0 for the first), `conout` whether it is the protocol of the console-out handle
+/// (the display the firmware is drawing its own text on), `base` and `size` the framebuffer of the current mode, `stride` in pixels, `format` a `FMT_*` value.
+@derive(Eq,Show)
+pub struct GopCand{
+pub index:Int
+pub conout:Bool
+pub base:U64
+pub size:U64
+pub width:Int
+pub height:Int
+pub stride:Int
+pub format:Int
+pub red:U32
+pub green:U32
+pub blue:U32
+}
+@derive(Eq,Show)
+pub struct Layout{
+pub code:Int
+pub r_shift:Int
+pub g_shift:Int
+pub b_shift:Int
+}
+pub fn format_name(code:Int)->Str{
+if code==FMT_RGBX{
+"RGBX"
+}else if code==FMT_BGRX{
+"BGRX"
+}else if code==FMT_BIT_MASK{
+"BITMASK"
+}else if code==FMT_BLT_ONLY{
+"BLT_ONLY"
+}else{
+"UNKNOWN"
+}
+}
+/// The position of the lowest bit of a mask that is exactly one whole byte (eight bits on a byte boundary); any other mask is an error.
+pub fn mask8_shift(m:U32)->Res[Int,Str]{
+if m==0{
+return err("empty")
+}
+var v=m
+var sh=0
+while (v&1)==0{
+v=v>>1
+sh+=1
+}
+if v!=0xFF or (sh&7)!=0{
+return err("not_one_byte")
+}
+ok(sh)
+}
+/// Where red, green and blue sit in a 32-bit pixel of the given `PixelFormat` and masks. `RGBX` and `BGRX` are fixed by the specification; a bit-mask mode is read from its masks
+/// when each is one whole byte and the three do not overlap (the common orders then come out as codes 0 and 1, any other as code 2); anything else
+/// (10-bit channels, 5-6-5, an empty or split mask) is refused with a reason (`bitmask_exotic`, `bitmask_overlap`); a Blt-only mode has no linear store (`blt_only`).
+pub fn layout_of(format:Int,red:U32,green:U32,blue:U32)->Res[Layout,Str]{
+if format==FMT_RGBX{
+return ok(Layout{code:LAYOUT_RGBX,r_shift:0,g_shift:8,b_shift:16})
+}
+if format==FMT_BGRX{
+return ok(Layout{code:LAYOUT_BGRX,r_shift:16,g_shift:8,b_shift:0})
+}
+if format==FMT_BLT_ONLY{
+return err("blt_only")
+}
+if format!=FMT_BIT_MASK{
+return err("unknown_format")
+}
+let rs=match mask8_shift(red){
+ok(v)=>v
+err(_)=>return err("bitmask_exotic")
+}
+let gs=match mask8_shift(green){
+ok(v)=>v
+err(_)=>return err("bitmask_exotic")
+}
+let bs=match mask8_shift(blue){
+ok(v)=>v
+err(_)=>return err("bitmask_exotic")
+}
+if (red&green)!=0 or (red&blue)!=0 or (green&blue)!=0{
+return err("bitmask_overlap")
+}
+if rs==0 and gs==8 and bs==16{
+return ok(Layout{code:LAYOUT_RGBX,r_shift:rs,g_shift:gs,b_shift:bs})
+}
+if rs==16 and gs==8 and bs==0{
+return ok(Layout{code:LAYOUT_BGRX,r_shift:rs,g_shift:gs,b_shift:bs})
+}
+ok(Layout{code:LAYOUT_SHIFTS,r_shift:rs,g_shift:gs,b_shift:bs})
+}
+/// Pack `0x00RRGGBB` into the 32-bit word of a layout.
+pub fn pack(l:Layout,rgb:U32)->U32{
+let r=(rgb>>16)&0xFF
+let g=(rgb>>8)&0xFF
+let b=rgb&0xFF
+(r<<l.r_shift.to[U32]())|(g<<l.g_shift.to[U32]())|(b<<l.b_shift.to[U32]())
+}
+/// Why a handle cannot carry the console, or `ok` with the layout. Reasons: `blt_only`, `bitmask_exotic`, `bitmask_overlap`, `unknown_format`, `no_base` (base 0: no linear store),
+/// `base_unaligned`, `dims` (smaller than 64 or larger than 16384 in a direction), `stride` (less than the width, or absurd), `fb_too_small` (the reported size is less than
+/// what the lines reach, `(height - 1) * stride * 4 + width * 4`; a size of 0 is taken as unreported).
+pub fn check(c:GopCand)->Res[Layout,Str]{
+let l=layout_of(c.format,c.red,c.green,c.blue)?
+if c.base==0{
+return err("no_base")
+}
+if (c.base&3)!=0{
+return err("base_unaligned")
+}
+if c.width<MIN_DIM or c.height<MIN_DIM or c.width>MAX_DIM or c.height>MAX_DIM{
+return err("dims")
+}
+if c.stride<c.width or c.stride>MAX_DIM*4{
+return err("stride")
+}
+// the last line needs only `width` pixels, not a whole stride
+let need=(c.height-1)*c.stride*4+c.width*4
+if c.size!=0 and c.size<need.to[U64](){
+return err("fb_too_small")
+}
+ok(l)
+}
+/// The reason `check` gives for a handle, `ok` when it is usable.
+pub fn reject_reason(c:GopCand)->Str{
+match check(c){
+ok(_)=>"ok"
+err(e)=>e
+}
+}
+/// The index (the `index` field) of the handle to use: among the usable ones the console-out handle if it is usable, else the largest current mode (width times height),
+/// the first of equals; `err("no_usable_gop")` when no handle passes `check`.
+pub fn choose(cands:List[GopCand])->Res[Int,Str]{
+var best=-1
+var best_area=0
+var best_conout=false
+var i=0
+while i<cands.len(){
+let c=cands[i]
+if check(c).is_ok(){
+let area=c.width*c.height
+let better=if best<0{
+true
+}else if c.conout and not best_conout{
+true
+}else if c.conout==best_conout and area>best_area{
+true
+}else{
+false
+}
+if better{
+best=i
+best_area=area
+best_conout=c.conout
+}
+}
+i+=1
+}
+if best<0{
+return err("no_usable_gop")
+}
+ok(cands[best].index)
+}
+fn cand(index:Int,conout:Bool,base:U64,w:Int,h:Int,stride:Int,format:Int)->GopCand{
+GopCand{index:index,conout:conout,base:base,size:(stride*h*4).to[U64](),width:w,height:h,stride:stride,format:format,red:0,green:0,blue:0}
+}
+test"layout_of: RGBX and BGRX are fixed, a Blt-only mode has none"{
+assert layout_of(FMT_RGBX,0,0,0).unwrap()==Layout{code:0,r_shift:0,g_shift:8,b_shift:16}
+assert layout_of(FMT_BGRX,0,0,0).unwrap()==Layout{code:1,r_shift:16,g_shift:8,b_shift:0}
+assert layout_of(FMT_BLT_ONLY,0,0,0)==err("blt_only")
+assert layout_of(9,0,0,0)==err("unknown_format")
+}
+test"layout_of: a bit-mask mode in the RGBX or BGRX order is those layouts"{
+let rgbx=layout_of(FMT_BIT_MASK,0x000000FF,0x0000FF00,0x00FF0000).unwrap()
+assert rgbx.code==LAYOUT_RGBX
+let bgrx=layout_of(FMT_BIT_MASK,0x00FF0000,0x0000FF00,0x000000FF).unwrap()
+assert bgrx.code==LAYOUT_BGRX
+}
+test"layout_of: another whole-byte order gives shifts, the pixel is packed by them"{
+// red in the top byte, then green, then blue: 0xRRGGBB00
+let l=layout_of(FMT_BIT_MASK,0xFF000000,0x00FF0000,0x0000FF00).unwrap()
+assert l.code==LAYOUT_SHIFTS
+assert l.r_shift==24 and l.g_shift==16 and l.b_shift==8
+assert pack(l,0x00123456)==0x12345600
+// the unused byte first, then red, green, blue: 0xBBGGRR00
+let m=layout_of(FMT_BIT_MASK,0x0000FF00,0x00FF0000,0xFF000000).unwrap()
+assert m.code==LAYOUT_SHIFTS
+assert pack(m,0x00123456)==0x56341200
+}
+test"pack follows the layout code"{
+assert pack(layout_of(FMT_RGBX,0,0,0).unwrap(),0x00112233)==0x00332211
+assert pack(layout_of(FMT_BGRX,0,0,0).unwrap(),0x00112233)==0x00112233
+}
+test"layout_of: exotic or malformed masks are refused with a reason"{
+// ten-bit channels (2:10:10:10)
+assert layout_of(FMT_BIT_MASK,0x000003FF,0x000FFC00,0x3FF00000)==err("bitmask_exotic")
+// five-six-five
+assert layout_of(FMT_BIT_MASK,0xF800,0x07E0,0x001F)==err("bitmask_exotic")
+// an empty mask
+assert layout_of(FMT_BIT_MASK,0,0xFF00,0xFF0000)==err("bitmask_exotic")
+// a split run of bits
+assert layout_of(FMT_BIT_MASK,0x00FF00FF,0x0000FF00,0x00FF0000)==err("bitmask_exotic")
+// eight bits in one run but not on a byte boundary
+assert layout_of(FMT_BIT_MASK,0x000001FE,0x0000FF00,0x00FF0000)==err("bitmask_exotic")
+// whole bytes of two channels that are the same byte
+assert layout_of(FMT_BIT_MASK,0x0000FF00,0x0000FF00,0x00FF0000)==err("bitmask_overlap")
+// two channels with the same byte
+assert layout_of(FMT_BIT_MASK,0x000000FF,0x000000FF,0x00FF0000)==err("bitmask_overlap")
+}
+test"check: a good handle passes, each fault has its reason"{
+let ok1=cand(0,false,0x80000000,1024,768,1024,FMT_BGRX)
+assert check(ok1).is_ok()
+assert reject_reason(ok1)=="ok"
+assert reject_reason(cand(0,false,0x80000000,1024,768,1024,FMT_BLT_ONLY))=="blt_only"
+assert reject_reason(cand(0,false,0,1024,768,1024,FMT_BGRX))=="no_base"
+assert reject_reason(cand(0,false,0x80000002,1024,768,1024,FMT_BGRX))=="base_unaligned"
+assert reject_reason(cand(0,false,0x80000000,32,768,1024,FMT_BGRX))=="dims"
+assert reject_reason(cand(0,false,0x80000000,1024,70000,1024,FMT_BGRX))=="dims"
+assert reject_reason(cand(0,false,0x80000000,1024,768,1000,FMT_BGRX))=="stride"
+assert reject_reason(cand(0,false,0x80000000,1024,768,100000,FMT_BGRX))=="stride"
+let small=GopCand{index:0,conout:false,base:0x80000000,size:1000,width:1024,height:768,stride:1024,format:FMT_BGRX,red:0,green:0,blue:0}
+assert reject_reason(small)=="fb_too_small"
+let unreported=GopCand{index:0,conout:false,base:0x80000000,size:0,width:1024,height:768,stride:1024,format:FMT_BGRX,red:0,green:0,blue:0}
+assert check(unreported).is_ok()
+}
+test"check: the stride, not the width, sizes the framebuffer (a padded line)"{
+let padded=cand(0,false,0x80000000,1366,768,1408,FMT_BGRX)
+assert check(padded).is_ok()
+let tight=GopCand{index:0,conout:false,base:0x80000000,size:(1366*768*4).to[U64](),width:1366,height:768,stride:1408,format:FMT_BGRX,red:0,green:0,blue:0}
+assert reject_reason(tight)=="fb_too_small"
+// the last line reaches only `width` pixels: that many bytes are enough
+let exact=GopCand{index:0,conout:false,base:0x80000000,size:((768-1)*1408*4+1366*4).to[U64](),width:1366,height:768,stride:1408,format:FMT_BGRX,red:0,green:0,blue:0}
+assert check(exact).is_ok()
+let one_short=GopCand{index:0,conout:false,base:0x80000000,size:((768-1)*1408*4+1366*4-1).to[U64](),width:1366,height:768,stride:1408,format:FMT_BGRX,red:0,green:0,blue:0}
+assert reject_reason(one_short)=="fb_too_small"
+}
+test"choose: the largest usable current mode wins, the first of equals"{
+let a=cand(0,false,0x80000000,1024,768,1024,FMT_BGRX)
+let b=cand(1,false,0x90000000,1920,1080,1920,FMT_BGRX)
+let c=cand(2,false,0xA0000000,1920,1080,1920,FMT_BGRX)
+assert choose([a,b,c])==ok(1)
+assert choose([a])==ok(0)
+}
+test"choose: Blt-only and malformed handles are skipped"{
+let blt=cand(0,false,0x80000000,3840,2160,3840,FMT_BLT_ONLY)
+let nobase=cand(1,false,0,2560,1440,2560,FMT_BGRX)
+let good=cand(2,false,0x90000000,800,600,800,FMT_RGBX)
+assert choose([blt,nobase,good])==ok(2)
+assert choose([blt,nobase])==err("no_usable_gop")
+assert choose([])==err("no_usable_gop")
+}
+test"choose: the console-out handle wins over a larger one when it is usable"{
+let big=cand(0,false,0x80000000,2560,1600,2560,FMT_BGRX)
+let panel=cand(1,true,0x90000000,1920,1080,1920,FMT_BGRX)
+assert choose([big,panel])==ok(1)
+// but not when it is unusable
+let dead=cand(1,true,0,1920,1080,1920,FMT_BGRX)
+assert choose([big,dead])==ok(0)
+}
+test"choose: a bit-mask handle with exotic masks is not chosen, a supported one is"{
+let exotic=GopCand{index:0,conout:true,base:0x80000000,size:0,width:1920,height:1080,stride:1920,format:FMT_BIT_MASK,red:0x3FF,green:0xFFC00,blue:0x3FF00000}
+let plain=GopCand{index:1,conout:false,base:0x90000000,size:0,width:1024,height:768,stride:1024,format:FMT_BIT_MASK,red:0xFF0000,green:0xFF00,blue:0xFF}
+assert choose([exotic,plain])==ok(1)
+}
+test"choose: malformed mode information never traps"{
+// zero everything, negative sizes, absurd strides
+let z=GopCand{index:0,conout:false,base:0,size:0,width:0,height:0,stride:0,format:0,red:0,green:0,blue:0}
+let neg=GopCand{index:1,conout:false,base:0x1000,size:0,width:-5,height:-5,stride:-5,format:1,red:0,green:0,blue:0}
+let huge=GopCand{index:2,conout:false,base:0x1000,size:0xFFFFFFFFFFFFFFFF,width:16384,height:16384,stride:65536,format:1,red:0,green:0,blue:0}
+assert reject_reason(z)=="no_base"
+assert reject_reason(neg)=="dims"
+assert check(huge).is_ok()
+assert choose([z,neg])==err("no_usable_gop")
+}
