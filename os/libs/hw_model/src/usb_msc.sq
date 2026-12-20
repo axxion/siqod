@@ -1,0 +1,1191 @@
+// USB Mass Storage Bulk-Only Transport (BOT 1.0) + SCSI Read-Only protocol model,
+// read-only HwBlockDev mock, GPT/MBR/FAT16/FAT32 inspection helpers, and 10,000-seed fuzz tests.
+//
+// Spec basis:
+// - USB Mass Storage Class Bulk-Only Transport 1.0 (Section 3.1, 3.2, 5.1, 5.2, 5.3, 6.6)
+// - SCSI Primary Commands (INQUIRY 0x12, TEST UNIT READY 0x00, REQUEST SENSE 0x03)
+// - SCSI Block Commands (READ CAPACITY(10) 0x25, READ(10) 0x28)
+// - STRICTLY READ-ONLY: no SCSI WRITE opcode path exists; CBW data-out transfers with len > 0 are refused.
+use pkg.block_iface
+use pkg.partition_gate
+use pkg.xhci
+// USB Mass Storage Class/SubClass/Protocol constants (USB MSC BOT 1.0 Section 4)
+pub const USB_CLASS_MASS_STORAGE:U8=0x08
+pub const USB_MSC_SUBCLASS_SCSI:U8=0x06
+pub const USB_MSC_PROTO_BOT:U8=0x50
+// USB MSC BOT 1.0 class-specific control requests (Section 3.1, 3.2)
+pub const USB_MSC_REQ_BOMSR:U8=0xFF
+pub const USB_MSC_REQ_GET_MAX_LUN:U8=0xFE
+// xHCI 1.2 endpoint recovery command TRB types and Stall completion code
+pub const TRB_TYPE_RESET_EP:U32=14
+pub const TRB_TYPE_SET_TR_DEQ:U32=16
+pub const TRB_CC_STALL_ERROR:U8=6
+// BOT CBW/CSW signatures and sizes (USB MSC BOT 1.0 Section 5.1, 5.2)
+pub const CBW_SIGNATURE:U32=0x43425355
+pub const CSW_SIGNATURE:U32=0x53425355
+pub const CBW_SIZE:Int=31
+pub const CSW_SIZE:Int=13
+pub const CBW_FLAG_DATA_OUT:U8=0x00
+pub const CBW_FLAG_DATA_IN:U8=0x80
+pub const CSW_STATUS_PASSED:U8=0x00
+pub const CSW_STATUS_FAILED:U8=0x01
+pub const CSW_STATUS_PHASE_ERROR:U8=0x02
+// Strictly read-only SCSI opcode allowlist (NO WRITE opcodes exist in this driver)
+pub const SCSI_OP_TEST_UNIT_READY:U8=0x00
+pub const SCSI_OP_REQUEST_SENSE:U8=0x03
+pub const SCSI_OP_INQUIRY:U8=0x12
+pub const SCSI_OP_READ_CAPACITY_10:U8=0x25
+pub const SCSI_OP_READ_10:U8=0x28
+@derive(Eq,Show)
+pub struct MscBotEndpoints{
+pub config_val:U8
+pub iface_num:U8
+pub bulk_in_addr:U8
+pub bulk_in_dci:U8
+pub bulk_in_mps:U16
+pub bulk_out_addr:U8
+pub bulk_out_dci:U8
+pub bulk_out_mps:U16
+}
+@derive(Eq,Show)
+pub struct Csw{
+pub signature:U32
+pub tag:U32
+pub data_residue:U32
+pub status:U8
+}
+@derive(Eq,Show)
+pub enum CswOutcome{
+Passed(U32)
+CommandFailed(U32)
+PhaseError
+}
+@derive(Eq,Show)
+pub enum BotErrorKind{
+StallDataIn
+StallCsw
+CswPhaseError
+CswInvalid
+CswTagMismatch
+Timeout
+CswCommandFailed
+}
+@derive(Eq,Show)
+pub enum BotRecoveryAction{
+ClearHaltInThenReadCsw
+ResetRecovery
+RequestSense
+None
+}
+@derive(Eq,Show)
+pub struct ScsiInquiry{
+pub peripheral_type:U8
+pub removable:Bool
+pub vendor:Str
+pub product:Str
+pub revision:Str
+}
+@derive(Eq,Show)
+pub struct ScsiCapacity{
+pub last_lba:U64
+pub block_count:U64
+pub block_size:U32
+}
+@derive(Eq,Show)
+pub struct ScsiSense{
+pub sense_key:U8
+pub asc:U8
+pub ascq:U8
+}
+@derive(Eq,Show)
+pub struct DiskPartitionSummary{
+pub is_gpt:Bool
+pub part_count:Int
+pub has_esp:Bool
+pub esp_first_lba:U64
+pub esp_last_lba:U64
+pub gate_approved:Bool
+}
+@derive(Eq,Show)
+pub struct FatBpb{
+pub is_fat32:Bool
+pub bytes_per_sector:U16
+pub sectors_per_cluster:U8
+pub reserved_sectors:U16
+pub num_fats:U8
+pub sectors_per_fat:U32
+pub root_dir_lba:U64
+pub root_dir_sectors:U32
+}
+fn read_u16_le(b:List[U8],off:Int)->U16{
+b[off].to[U16]()|(b[off+1].to[U16]()<<8)
+}
+fn read_u32_le(b:List[U8],off:Int)->U32{
+b[off].to[U32]()|(b[off+1].to[U32]()<<8)|(b[off+2].to[U32]()<<16)|(b[off+3].to[U32]()<<24)
+}
+fn read_u32_be(b:List[U8],off:Int)->U32{
+(b[off].to[U32]()<<24)|(b[off+1].to[U32]()<<16)|(b[off+2].to[U32]()<<8)|b[off+3].to[U32]()
+}
+fn read_u64_le(b:List[U8],off:Int)->U64{
+read_u32_le(b,off).to[U64]()|(read_u32_le(b,off+4).to[U64]()<<32)
+}
+fn push_u32_le(mut out:List[U8],v:U32){
+out.push((v&0xFF).to[U8]())
+out.push(((v>>8)&0xFF).to[U8]())
+out.push(((v>>16)&0xFF).to[U8]())
+out.push(((v>>24)&0xFF).to[U8]())
+}
+fn ascii_slice_trimmed(b:List[U8],off:Int,len:Int)->Str{
+var s=""
+var i=0
+while i<len and off+i<b.len(){
+let ch=b[off+i].to[Int]()
+if ch>=0x20 and ch<=0x7E{
+s="{s}{Char.from_code(ch).to_str()}"
+}else{
+s="{s} "
+}
+i+=1
+}
+s.trim()
+}
+/// Strict read-only SCSI opcode gate: ONLY non-mutating inspection/read commands are permitted.
+/// All WRITE/FORMAT/ERASE/MODE-SELECT opcodes are structurally disallowed.
+pub fn is_allowed_ro_scsi_opcode(op:U8)->Bool!noalloc!nopanic{
+op==SCSI_OP_TEST_UNIT_READY or op==SCSI_OP_REQUEST_SENSE or op==SCSI_OP_INQUIRY or op==SCSI_OP_READ_CAPACITY_10 or op==SCSI_OP_READ_10
+}
+/// Parse a USB Configuration Descriptor buffer to locate a Mass Storage Bulk-Only Transport interface
+/// (bInterfaceClass=0x08, bInterfaceSubClass=0x06 SCSI, bInterfaceProtocol=0x50 BOT)
+/// and its Bulk-IN and Bulk-OUT endpoints. Strictly bounds-checked and fuzz-safe.
+pub fn parse_msc_bot_from_config(desc:List[U8])->Res[MscBotEndpoints,Str]{
+if desc.len()<9{
+return err("USB_MSC_CFG_TOO_SHORT")
+}
+if desc[0]<9 or desc[1]!=xhci.USB_DESC_CONFIGURATION{
+return err("USB_MSC_CFG_BAD_HEADER")
+}
+let total_len=desc[2].to[Int]()|(desc[3].to[Int]()<<8)
+if total_len<9{
+return err("USB_MSC_CFG_BAD_TOTAL_LEN")
+}
+let limit=if total_len<desc.len(){total_len}else{desc.len()}
+let cfg_val=desc[5]
+var off=0
+var in_msc=false
+var cur_iface:U8=0
+var found_in=false
+var found_out=false
+var in_addr:U8=0
+var in_dci:U8=0
+var in_mps:U16=0
+var out_addr:U8=0
+var out_dci:U8=0
+var out_mps:U16=0
+var steps=0
+while off<limit and steps<64{
+let blen=desc[off].to[Int]()
+if blen<2 or blen>limit-off{
+return err("USB_MSC_DESC_BAD_LEN")
+}
+let dtype=desc[off+1]
+if dtype==xhci.USB_DESC_INTERFACE{
+if blen<9{
+return err("USB_MSC_IFACE_TOO_SHORT")
+}
+let iclass=desc[off+5]
+let isub=desc[off+6]
+let iproto=desc[off+7]
+if iclass==USB_CLASS_MASS_STORAGE and isub==USB_MSC_SUBCLASS_SCSI and iproto==USB_MSC_PROTO_BOT{
+in_msc=true
+cur_iface=desc[off+2]
+found_in=false
+found_out=false
+}else{
+in_msc=false
+}
+}else if dtype==xhci.USB_DESC_ENDPOINT and in_msc{
+if blen<7{
+return err("USB_MSC_EP_TOO_SHORT")
+}
+let ep_addr=desc[off+2]
+let bm_attr=desc[off+3]
+let max_pkt=read_u16_le(desc,off+4)
+let is_in=(ep_addr&0x80)!=0
+let ep_num=ep_addr&0x0F
+let is_bulk=(bm_attr&0x03)==0x02
+if is_bulk and ep_num>=1 and ep_num<=15 and max_pkt>=8 and max_pkt<=1024{
+if is_in and not found_in{
+found_in=true
+in_addr=ep_addr
+in_dci=xhci.ep_dci(ep_num,true)
+in_mps=max_pkt
+}else if not is_in and not found_out{
+found_out=true
+out_addr=ep_addr
+out_dci=xhci.ep_dci(ep_num,false)
+out_mps=max_pkt
+}
+if found_in and found_out{
+return ok(MscBotEndpoints{
+config_val:cfg_val,
+iface_num:cur_iface,
+bulk_in_addr:in_addr,
+bulk_in_dci:in_dci,
+bulk_in_mps:in_mps,
+bulk_out_addr:out_addr,
+bulk_out_dci:out_dci,
+bulk_out_mps:out_mps,
+})
+}
+}
+}
+off+=blen
+steps+=1
+}
+err("USB_MSC_BOT_NOT_FOUND")
+}
+/// Build a 31-byte BOT Command Block Wrapper (USB MSC BOT 1.0 Section 5.1).
+/// Strictly read-only: rejects any disallowed SCSI opcode, invalid CDB length (must be 1..16),
+/// invalid LUN (> 15), or non-zero tag == 0. Data direction is always DATA-IN when `data_len > 0`.
+pub fn encode_cbw(tag:U32,data_len:U32,lun:U8,cdb:List[U8])->Res[List[U8],Str]{
+if tag==0{
+return err("USB_MSC_CBW_ZERO_TAG")
+}
+if lun>15{
+return err("USB_MSC_CBW_BAD_LUN")
+}
+if cdb.len()<1 or cdb.len()>16{
+return err("USB_MSC_CBW_BAD_CDB_LEN")
+}
+if not is_allowed_ro_scsi_opcode(cdb[0]){
+return err("USB_MSC_READ_ONLY_OPCODE_REFUSED")
+}
+let flags:U8=if data_len>0{CBW_FLAG_DATA_IN}else{CBW_FLAG_DATA_OUT}
+var out:List[U8]=[]
+push_u32_le(mut out,CBW_SIGNATURE)
+push_u32_le(mut out,tag)
+push_u32_le(mut out,data_len)
+out.push(flags)
+out.push(lun&0x0F)
+out.push(cdb.len().to[U8]())
+var i=0
+while i<16{
+if i<cdb.len(){
+out.push(cdb[i])
+}else{
+out.push(0)
+}
+i+=1
+}
+ok(out)
+}
+/// Verify that a raw 31-byte CBW buffer is structurally valid and strictly read-only
+/// (signature matches, CDB length in 1..16, allowed read-only SCSI opcode, never DATA-OUT with len > 0).
+pub fn verify_cbw_read_only(cbw:List[U8])->Res[(),Str]{
+if cbw.len()!=CBW_SIZE{
+return err("USB_MSC_CBW_BAD_SIZE")
+}
+if read_u32_le(cbw,0)!=CBW_SIGNATURE{
+return err("USB_MSC_CBW_BAD_SIG")
+}
+let data_len=read_u32_le(cbw,8)
+let flags=cbw[12]
+let cdb_len=cbw[14].to[Int]()
+if cdb_len<1 or cdb_len>16{
+return err("USB_MSC_CBW_BAD_CDB_LEN")
+}
+if data_len>0 and(flags&0x80)==0{
+return err("USB_MSC_DATA_OUT_REFUSED")
+}
+if not is_allowed_ro_scsi_opcode(cbw[15]){
+return err("USB_MSC_READ_ONLY_OPCODE_REFUSED")
+}
+ok(())
+}
+/// Decode a 13-byte BOT Command Status Wrapper (USB MSC BOT 1.0 Section 5.2).
+pub fn decode_csw(raw:List[U8])->Res[Csw,Str]{
+if raw.len()!=CSW_SIZE{
+return err("USB_MSC_CSW_BAD_LEN")
+}
+let sig=read_u32_le(raw,0)
+if sig!=CSW_SIGNATURE{
+return err("USB_MSC_CSW_BAD_SIG")
+}
+let tag=read_u32_le(raw,4)
+let residue=read_u32_le(raw,8)
+let status=raw[12]
+if status>CSW_STATUS_PHASE_ERROR{
+return err("USB_MSC_CSW_BAD_STATUS")
+}
+ok(Csw{signature:sig,tag:tag,data_residue:residue,status:status})
+}
+/// Validate a decoded CSW against the expected CBW tag and transfer length (USB MSC BOT 1.0 Section 6.3).
+pub fn validate_csw(csw:Csw,expected_tag:U32,expected_data_len:U32)->Res[CswOutcome,Str]{
+if csw.signature!=CSW_SIGNATURE{
+return err("USB_MSC_CSW_BAD_SIG")
+}
+if csw.tag!=expected_tag{
+return err("USB_MSC_CSW_TAG_MISMATCH")
+}
+if csw.status==CSW_STATUS_PHASE_ERROR{
+return ok(CswOutcome.PhaseError)
+}
+if csw.data_residue>expected_data_len{
+return err("USB_MSC_CSW_BAD_RESIDUE")
+}
+let actual=expected_data_len-csw.data_residue
+if csw.status==CSW_STATUS_PASSED{
+return ok(CswOutcome.Passed(actual))
+}
+if csw.status==CSW_STATUS_FAILED{
+return ok(CswOutcome.CommandFailed(actual))
+}
+err("USB_MSC_CSW_BAD_STATUS")
+}
+/// Decide the USB MSC BOT 1.0 Section 5.3.4 / 6.6.1 recovery action for a transport or CSW error.
+pub fn bot_recovery_plan(kind:BotErrorKind,csw_retry_done:Bool)->BotRecoveryAction{
+match kind{
+StallDataIn=>BotRecoveryAction.ClearHaltInThenReadCsw
+StallCsw=>if csw_retry_done{BotRecoveryAction.ResetRecovery}else{BotRecoveryAction.ClearHaltInThenReadCsw}
+CswPhaseError=>BotRecoveryAction.ResetRecovery
+CswInvalid=>BotRecoveryAction.ResetRecovery
+CswTagMismatch=>BotRecoveryAction.ResetRecovery
+Timeout=>BotRecoveryAction.ResetRecovery
+CswCommandFailed=>BotRecoveryAction.RequestSense
+}
+}
+// ---- SCSI Read-Only Command Builders & Decoders ----
+pub fn build_cdb_test_unit_ready()->List[U8]{
+[SCSI_OP_TEST_UNIT_READY,0,0,0,0,0]
+}
+pub fn build_cdb_request_sense(alloc_len:U8)->List[U8]{
+[SCSI_OP_REQUEST_SENSE,0,0,0,alloc_len,0]
+}
+pub fn build_cdb_inquiry(alloc_len:U8)->List[U8]{
+[SCSI_OP_INQUIRY,0,0,0,alloc_len,0]
+}
+pub fn build_cdb_read_capacity_10()->List[U8]{
+[SCSI_OP_READ_CAPACITY_10,0,0,0,0,0,0,0,0,0]
+}
+pub fn build_cdb_read_10(lba:U32,block_count:U16)->List[U8]{
+[
+SCSI_OP_READ_10,
+0,
+((lba>>24)&0xFF).to[U8](),
+((lba>>16)&0xFF).to[U8](),
+((lba>>8)&0xFF).to[U8](),
+(lba&0xFF).to[U8](),
+0,
+((block_count>>8)&0xFF).to[U8](),
+(block_count&0xFF).to[U8](),
+0,
+]
+}
+pub fn parse_inquiry(data:List[U8])->Res[ScsiInquiry,Str]{
+if data.len()<36{
+return err("SCSI_INQUIRY_TOO_SHORT")
+}
+let ptype=data[0]&0x1F
+let rmb=(data[1]&0x80)!=0
+let vendor=ascii_slice_trimmed(data,8,8)
+let product=ascii_slice_trimmed(data,16,16)
+let rev=ascii_slice_trimmed(data,32,4)
+ok(ScsiInquiry{
+peripheral_type:ptype,
+removable:rmb,
+vendor:vendor,
+product:product,
+revision:rev,
+})
+}
+pub fn parse_read_capacity_10(data:List[U8])->Res[ScsiCapacity,Str]{
+if data.len()<8{
+return err("SCSI_READ_CAP_TOO_SHORT")
+}
+let last_lba=read_u32_be(data,0).to[U64]()
+let block_size=read_u32_be(data,4)
+if block_size!=512{
+return err("SCSI_UNSUPPORTED_BLOCK_SIZE")
+}
+ok(ScsiCapacity{
+last_lba:last_lba,
+block_count:last_lba.wrap_add(1),
+block_size:block_size,
+})
+}
+pub fn parse_request_sense(data:List[U8])->Res[ScsiSense,Str]{
+if data.len()<14{
+return err("SCSI_SENSE_TOO_SHORT")
+}
+let resp=data[0]&0x7F
+if resp!=0x70 and resp!=0x71{
+return err("SCSI_SENSE_BAD_RESPONSE_CODE")
+}
+ok(ScsiSense{
+sense_key:data[2]&0x0F,
+asc:data[12],
+ascq:data[13],
+})
+}
+/// Deterministic IEEE CRC-32 digest of LBA 0 (matches `partition_gate.crc32_range` and Python `zlib.crc32`).
+pub fn lba0_crc32(sec0:List[U8])->Res[U64,Str]{
+if sec0.len()<512{
+return err("USB_MSC_LBA0_SHORT")
+}
+ok(partition_gate.crc32_range(sec0,0,512,-1))
+}
+// ---- GPT/MBR & Read-Only FAT16/FAT32 ESP Inspection Helpers ----
+fn guid_eq_at(b:List[U8],off:Int,g:List[U8])->Bool{
+var j=0
+while j<16{
+if b[off+j]!=g[j]{
+return false
+}
+j+=1
+}
+true
+}
+fn guid_zero_at(b:List[U8],off:Int)->Bool{
+var j=0
+while j<16{
+if b[off+j]!=0{
+return false
+}
+j+=1
+}
+true
+}
+/// Inspect MBR/GPT partition metadata (read-only) and locate an EFI System Partition (or FAT MBR partition).
+/// Also evaluates `partition_gate.gate_from_gpt` for reporting compatibility (without ever writing).
+pub fn inspect_partitions(sec0:List[U8],lba1:List[U8],entries:List[U8],disk_sectors:U64)->DiskPartitionSummary{
+if sec0.len()<512{
+return DiskPartitionSummary{is_gpt:false,part_count:0,has_esp:false,esp_first_lba:0,esp_last_lba:0,gate_approved:false}
+}
+// Check GPT path first
+if lba1.len()>=512 and lba1[0]==0x45 and lba1[1]==0x46 and lba1[2]==0x49 and lba1[3]==0x20 and lba1[4]==0x50 and lba1[5]==0x41 and lba1[6]==0x52 and lba1[7]==0x54{
+let hsize=read_u32_le(lba1,12).to[Int]()
+if hsize>=92 and hsize<=512 and partition_gate.crc32_range(lba1,0,hsize,16)==read_u32_le(lba1,16).to[U64](){
+let num_entries=read_u32_le(lba1,80).to[Int]()
+let entry_size=read_u32_le(lba1,84).to[Int]()
+if entry_size==128 and num_entries>0 and num_entries<=128 and entries.len()>=num_entries*entry_size{
+if partition_gate.crc32_range(entries,0,num_entries*entry_size,-1)==read_u32_le(lba1,88).to[U64](){
+let esp_guid=partition_gate.esp_type_guid()
+var pcount=0
+var has_esp=false
+var esp_f:U64=0
+var esp_l:U64=0
+var i=0
+while i<num_entries{
+let off=i*128
+if not guid_zero_at(entries,off){
+pcount+=1
+let f=read_u64_le(entries,off+32)
+let l=read_u64_le(entries,off+40)
+if not has_esp and guid_eq_at(entries,off,esp_guid)and f<disk_sectors and l>=f and l<disk_sectors{
+has_esp=true
+esp_f=f
+esp_l=l
+}
+}
+i+=1
+}
+let gate_ok=partition_gate.gate_from_gpt(sec0,lba1,entries,disk_sectors).is_ok()
+return DiskPartitionSummary{
+is_gpt:true,
+part_count:pcount,
+has_esp:has_esp,
+esp_first_lba:esp_f,
+esp_last_lba:esp_l,
+gate_approved:gate_ok,
+}
+}
+}
+}
+}
+// Legacy MBR fallback (read-only)
+if sec0[510]==0x55 and sec0[511]==0xAA{
+var pcount=0
+var has_esp=false
+var esp_f:U64=0
+var esp_l:U64=0
+var pe=0
+while pe<4{
+let off=446+pe*16
+let ptype=sec0[off+4]
+if ptype!=0{
+pcount+=1
+let start=read_u32_le(sec0,off+8).to[U64]()
+let count=read_u32_le(sec0,off+12).to[U64]()
+let is_fat=ptype==0x06 or ptype==0x0B or ptype==0x0C or ptype==0x0E or ptype==0xEF
+if not has_esp and is_fat and count>0 and start<disk_sectors and start.wrap_add(count)<=disk_sectors{
+has_esp=true
+esp_f=start
+esp_l=start.wrap_add(count).wrap_sub(1)
+}
+}
+pe+=1
+}
+return DiskPartitionSummary{
+is_gpt:false,
+part_count:pcount,
+has_esp:has_esp,
+esp_first_lba:esp_f,
+esp_last_lba:esp_l,
+gate_approved:false,
+}
+}
+DiskPartitionSummary{is_gpt:false,part_count:0,has_esp:false,esp_first_lba:0,esp_last_lba:0,gate_approved:false}
+}
+fn is_power_of_two_u8(v:U8)->Bool{
+v!=0 and(v&(v-1))==0
+}
+/// Parse a FAT16 or FAT32 BIOS Parameter Block (512-byte boot sector) to compute the root directory LBA offset.
+pub fn parse_fat_bpb(boot_sec:List[U8])->Res[FatBpb,Str]{
+if boot_sec.len()<512{
+return err("FAT_BPB_TOO_SHORT")
+}
+if boot_sec[510]!=0x55 or boot_sec[511]!=0xAA{
+return err("FAT_BPB_BAD_SIG")
+}
+let bps=read_u16_le(boot_sec,11)
+let spc=boot_sec[13]
+let rsvd=read_u16_le(boot_sec,14)
+let nfats=boot_sec[16]
+let root_entries=read_u16_le(boot_sec,17)
+let spf16=read_u16_le(boot_sec,22)
+if bps!=512 or not is_power_of_two_u8(spc)or spc>128 or rsvd==0 or nfats==0 or nfats>4{
+return err("FAT_BPB_INVALID_GEOMETRY")
+}
+if spf16==0{
+// FAT32
+let spf32=read_u32_le(boot_sec,36)
+let root_clus=read_u32_le(boot_sec,44)
+if spf32==0 or root_clus<2{
+return err("FAT32_BPB_INVALID")
+}
+let data_start=rsvd.to[U64]().wrap_add(nfats.to[U64]().wrap_mul(spf32.to[U64]()))
+let clus_off=(root_clus-2).to[U64]().wrap_mul(spc.to[U64]())
+let root_lba=data_start.wrap_add(clus_off)
+ok(FatBpb{
+is_fat32:true,
+bytes_per_sector:bps,
+sectors_per_cluster:spc,
+reserved_sectors:rsvd,
+num_fats:nfats,
+sectors_per_fat:spf32,
+root_dir_lba:root_lba,
+root_dir_sectors:spc.to[U32](),
+})
+}else{
+// FAT16
+if root_entries==0{
+return err("FAT16_BPB_ZERO_ROOT_ENTRIES")
+}
+let root_lba=rsvd.to[U64]().wrap_add(nfats.to[U64]().wrap_mul(spf16.to[U64]()))
+let root_secs=((root_entries.to[U32]()*32)+511)/512
+ok(FatBpb{
+is_fat32:false,
+bytes_per_sector:bps,
+sectors_per_cluster:spc,
+reserved_sectors:rsvd,
+num_fats:nfats,
+sectors_per_fat:spf16.to[U32](),
+root_dir_lba:root_lba,
+root_dir_sectors:root_secs,
+})
+}
+}
+/// Extract valid 8.3 short filenames from a 512-byte FAT root directory sector.
+pub fn parse_fat_root_entries(root_sec:List[U8])->List[Str]{
+var names:List[Str]=[]
+if root_sec.len()<32{
+return names
+}
+let max_ent=root_sec.len()/32
+var i=0
+while i<max_ent{
+let off=i*32
+let first=root_sec[off]
+if first==0x00{
+break
+}
+let attr=root_sec[off+11]
+// Skip deleted (0xE5), LFN (0x0F), and volume label (0x08) entries
+if first!=0xE5 and attr!=0x0F and(attr&0x08)==0{
+let base=ascii_slice_trimmed(root_sec,off,8)
+let ext=ascii_slice_trimmed(root_sec,off+8,3)
+if base!=""{
+if ext!=""{
+names.push("{base}.{ext}")
+}else{
+names.push(base)
+}
+}
+}
+i+=1
+}
+names
+}
+// ---- Pure Host Mock USB MSC BOT Read-Only Device implementing HwBlockDev ----
+@derive(Eq,Show)
+pub enum MscFault{
+None
+StallDataOnce
+StallCswOnce
+StallCswTwice
+PhaseErrorOnce
+BadCswSigOnce
+BadCswTagOnce
+TimeoutOnce
+UnitAttentionOnce
+}
+pub struct UsbMscReadOnlyDev{
+pub storage:List[U8]
+pub sectors:U64
+pub next_tag:U32
+pub injected_fault:MscFault
+pub reset_recovery_count:Int
+pub clear_halt_in_count:Int
+pub clear_halt_out_count:Int
+pub cmd_count:Int
+}
+pub fn new_usb_msc_ro_dev(storage:List[U8])->Res[UsbMscReadOnlyDev,Str]{
+if storage.len()<512 or(storage.len()%512)!=0{
+return err("USB_MSC_MOCK_BAD_STORAGE_SIZE")
+}
+ok(UsbMscReadOnlyDev{
+storage:storage,
+sectors:(storage.len()/512).to[U64](),
+next_tag:1,
+injected_fault:MscFault.None,
+reset_recovery_count:0,
+clear_halt_in_count:0,
+clear_halt_out_count:0,
+cmd_count:0,
+})
+}
+fn build_mock_csw(tag:U32,residue:U32,status:U8)->List[U8]{
+var out:List[U8]=[]
+push_u32_le(mut out,CSW_SIGNATURE)
+push_u32_le(mut out,tag)
+push_u32_le(mut out,residue)
+out.push(status)
+out
+}
+fn apply_reset_recovery(mut dev:UsbMscReadOnlyDev){
+dev.reset_recovery_count+=1
+dev.clear_halt_in_count+=1
+dev.clear_halt_out_count+=1
+}
+/// Execute one BOT SCSI read-only transaction against the pure host mock, exercising CBW encoding,
+/// read-only verification, fault injection, CSW validation, and BOT reset/clear-halt recovery.
+pub fn mock_bot_exec(mut dev:UsbMscReadOnlyDev,cdb:List[U8],expected_len:U32)->Res[List[U8],Str]{
+var attempt=0
+while attempt<2{
+let tag=dev.next_tag
+dev.next_tag=dev.next_tag.wrap_add(1)
+if dev.next_tag==0{
+dev.next_tag=1
+}
+let cbw=encode_cbw(tag,expected_len,0,cdb)?
+verify_cbw_read_only(cbw)?
+dev.cmd_count+=1
+let fault=dev.injected_fault
+dev.injected_fault=MscFault.None
+match fault{
+TimeoutOnce=>{
+let act=bot_recovery_plan(BotErrorKind.Timeout,false)
+if act==BotRecoveryAction.ResetRecovery{
+apply_reset_recovery(mut dev)
+}
+attempt+=1
+continue
+}
+StallDataOnce=>{
+let act=bot_recovery_plan(BotErrorKind.StallDataIn,false)
+if act==BotRecoveryAction.ClearHaltInThenReadCsw{
+dev.clear_halt_in_count+=1
+let csw_raw=build_mock_csw(tag,expected_len,CSW_STATUS_FAILED)
+let csw=decode_csw(csw_raw)?
+let _=validate_csw(csw,tag,expected_len)?
+}
+attempt+=1
+continue
+}
+StallCswOnce=>{
+let act=bot_recovery_plan(BotErrorKind.StallCsw,false)
+if act==BotRecoveryAction.ClearHaltInThenReadCsw{
+dev.clear_halt_in_count+=1
+}
+// Second CSW read succeeds; fall through to normal execution
+}
+StallCswTwice=>{
+let act1=bot_recovery_plan(BotErrorKind.StallCsw,false)
+if act1==BotRecoveryAction.ClearHaltInThenReadCsw{
+dev.clear_halt_in_count+=1
+}
+let act2=bot_recovery_plan(BotErrorKind.StallCsw,true)
+if act2==BotRecoveryAction.ResetRecovery{
+apply_reset_recovery(mut dev)
+}
+attempt+=1
+continue
+}
+PhaseErrorOnce=>{
+let csw_raw=build_mock_csw(tag,0,CSW_STATUS_PHASE_ERROR)
+let csw=decode_csw(csw_raw)?
+let out=validate_csw(csw,tag,expected_len)?
+if out==CswOutcome.PhaseError{
+let act=bot_recovery_plan(BotErrorKind.CswPhaseError,false)
+if act==BotRecoveryAction.ResetRecovery{
+apply_reset_recovery(mut dev)
+}
+}
+attempt+=1
+continue
+}
+BadCswSigOnce=>{
+var csw_raw=build_mock_csw(tag,0,CSW_STATUS_PASSED)
+csw_raw[0]=0x00
+if decode_csw(csw_raw).is_err(){
+let act=bot_recovery_plan(BotErrorKind.CswInvalid,false)
+if act==BotRecoveryAction.ResetRecovery{
+apply_reset_recovery(mut dev)
+}
+}
+attempt+=1
+continue
+}
+BadCswTagOnce=>{
+let csw_raw=build_mock_csw(tag.wrap_add(99),0,CSW_STATUS_PASSED)
+let csw=decode_csw(csw_raw)?
+if validate_csw(csw,tag,expected_len).is_err(){
+let act=bot_recovery_plan(BotErrorKind.CswTagMismatch,false)
+if act==BotRecoveryAction.ResetRecovery{
+apply_reset_recovery(mut dev)
+}
+}
+attempt+=1
+continue
+}
+UnitAttentionOnce=>{
+let csw_raw=build_mock_csw(tag,expected_len,CSW_STATUS_FAILED)
+let csw=decode_csw(csw_raw)?
+match validate_csw(csw,tag,expected_len)?{
+CommandFailed(_)=>{
+let act=bot_recovery_plan(BotErrorKind.CswCommandFailed,false)
+if act==BotRecoveryAction.RequestSense{
+let _=mock_bot_exec(mut dev,build_cdb_request_sense(18),18)?
+}
+}
+Passed(_)|PhaseError=>{}
+}
+attempt+=1
+continue
+}
+None=>{}
+}
+// Normal read-only SCSI emulation
+let op=cdb[0]
+var data:List[U8]=[]
+if op==SCSI_OP_TEST_UNIT_READY{
+// No data stage
+}else if op==SCSI_OP_REQUEST_SENSE{
+var i=0
+while i<18{
+data.push(0)
+i+=1
+}
+data[0]=0x70
+data[2]=0x06 // UNIT ATTENTION
+data[12]=0x29 // POWER ON / RESET
+}else if op==SCSI_OP_INQUIRY{
+var i=0
+while i<36{
+data.push(0x20)
+i+=1
+}
+data[0]=0x00 // Direct-access block device
+data[1]=0x80 // Removable
+// Vendor "SIQOD   "
+let v=[0x53,0x49,0x51,0x4F,0x44]
+var vi=0
+while vi<v.len(){
+data[8+vi]=v[vi].to[U8]()
+vi+=1
+}
+// Product "USBMSC-RO       "
+let p=[0x55,0x53,0x42,0x4D,0x53,0x43,0x2D,0x52,0x4F]
+var pi=0
+while pi<p.len(){
+data[16+pi]=p[pi].to[U8]()
+pi+=1
+}
+data[32]=0x31
+data[33]=0x2E
+data[34]=0x30
+data[35]=0x20
+}else if op==SCSI_OP_READ_CAPACITY_10{
+let last=(dev.sectors-1).to[U32]()
+data.push(((last>>24)&0xFF).to[U8]())
+data.push(((last>>16)&0xFF).to[U8]())
+data.push(((last>>8)&0xFF).to[U8]())
+data.push((last&0xFF).to[U8]())
+data.push(0)
+data.push(0)
+data.push(2) // 512 = 0x00000200
+data.push(0)
+}else if op==SCSI_OP_READ_10{
+let lba=read_u32_be(cdb,2).to[U64]()
+let cnt=(cdb[7].to[U64]()<<8)|cdb[8].to[U64]()
+if cnt==0 or lba>=dev.sectors or lba.wrap_add(cnt)>dev.sectors{
+let csw_raw=build_mock_csw(tag,expected_len,CSW_STATUS_FAILED)
+let csw=decode_csw(csw_raw)?
+let _=validate_csw(csw,tag,expected_len)?
+return err("USB_MSC_READ_OOB")
+}
+let base=lba.to[Int]()*512
+let bytes=cnt.to[Int]()*512
+var bi=0
+while bi<bytes{
+data.push(dev.storage[base+bi])
+bi+=1
+}
+}else{
+return err("USB_MSC_READ_ONLY_OPCODE_REFUSED")
+}
+let csw_raw=build_mock_csw(tag,0,CSW_STATUS_PASSED)
+let csw=decode_csw(csw_raw)?
+match validate_csw(csw,tag,expected_len)?{
+Passed(_)=>return ok(data)
+CommandFailed(_)|PhaseError=>return err("USB_MSC_CSW_UNEXPECTED")
+}
+}
+err("USB_MSC_RECOVERY_EXHAUSTED")
+}
+impl block_iface.HwBlockDev for UsbMscReadOnlyDev{
+fn sector_count(self)->U64{
+self.sectors
+}
+fn read_sector(mut self,lba:U64)->Res[List[U8],Str]{
+if lba>=self.sectors or lba>0xFFFFFFFF{
+return err("USB_MSC_LBA_OOB")
+}
+mock_bot_exec(mut self,build_cdb_read_10(lba.to[U32](),1),512)
+}
+fn write_sector(mut self,_lba:U64,_data:List[U8])->Res[(),Str]{
+// STRICTLY READ-ONLY: USB MSC driver never issues SCSI WRITE commands.
+err("USB_MSC_READ_ONLY: write refused")
+}
+fn flush(mut self)->Res[(),Str]{
+ok(())
+}
+}
+// ---- Unit Tests & 10,000-Seed Fuzz Tests ----
+fn put_u16_le(mut b:List[U8],off:Int,v:U16){
+b[off]=(v&0xFF).to[U8]()
+b[off+1]=((v>>8)&0xFF).to[U8]()
+}
+fn put_u32_le(mut b:List[U8],off:Int,v:U32){
+b[off]=(v&0xFF).to[U8]()
+b[off+1]=((v>>8)&0xFF).to[U8]()
+b[off+2]=((v>>16)&0xFF).to[U8]()
+b[off+3]=((v>>24)&0xFF).to[U8]()
+}
+fn put_u64_le(mut b:List[U8],off:Int,v:U64){
+put_u32_le(mut b,off,(v&0xFFFFFFFF).to[U32]())
+put_u32_le(mut b,off+4,((v>>32)&0xFFFFFFFF).to[U32]())
+}
+fn make_zeros(n:Int)->List[U8]{
+var b:List[U8]=[]
+var i=0
+while i<n{
+b.push(0)
+i+=1
+}
+b
+}
+fn fuzz_lcg(s:U64)->U64{
+s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+}
+test"usb_msc: BOT descriptor parser finds Bulk-IN and Bulk-OUT endpoints and rejects malformed configs"{
+// Valid config: 9B config + 9B MSC BOT iface + 7B Bulk-IN (0x81, 512) + 7B Bulk-OUT (0x02, 512)
+let good:List[U8]=[
+9,2,32,0,1,1,0,0x80,50,
+9,4,0,0,2,0x08,0x06,0x50,0,
+7,5,0x81,0x02,0x00,0x02,0,
+7,5,0x02,0x02,0x00,0x02,0,
+]
+let ep=parse_msc_bot_from_config(good).unwrap()
+assert ep.config_val==1 and ep.iface_num==0
+assert ep.bulk_in_addr==0x81 and ep.bulk_in_dci==3 and ep.bulk_in_mps==512
+assert ep.bulk_out_addr==0x02 and ep.bulk_out_dci==4 and ep.bulk_out_mps==512
+// Wrong protocol (0x00 CBI instead of 0x50 BOT)
+let bad_proto:List[U8]=[
+9,2,32,0,1,1,0,0x80,50,
+9,4,0,0,2,0x08,0x06,0x00,0,
+7,5,0x81,0x02,0x00,0x02,0,
+7,5,0x02,0x02,0x00,0x02,0,
+]
+assert parse_msc_bot_from_config(bad_proto).is_err()
+// Missing Bulk-OUT endpoint
+let missing_out:List[U8]=[
+9,2,25,0,1,1,0,0x80,50,
+9,4,0,0,1,0x08,0x06,0x50,0,
+7,5,0x81,0x02,0x00,0x02,0,
+]
+assert parse_msc_bot_from_config(missing_out).is_err()
+// Zero bLength (must not loop)
+let zero_len:List[U8]=[9,2,18,0,1,1,0,0,0,0,4,0,0,2,0x08,0x06,0x50,0]
+assert parse_msc_bot_from_config(zero_len).is_err()
+}
+test"usb_msc: strictly read-only enforcement rejects all SCSI WRITE opcodes and HwBlockDev.write_sector"{
+// All SCSI WRITE/FORMAT opcodes must be refused by is_allowed_ro_scsi_opcode and encode_cbw
+let forbidden:List[U8]=[0x04,0x0A,0x2A,0x2E,0x35,0x41,0x42,0x8A,0xAA,0xAE]
+for op in forbidden{
+assert not is_allowed_ro_scsi_opcode(op)
+assert encode_cbw(1,512,0,[op,0,0,0,0,0,0,0,1,0]).is_err()
+}
+// Allowed opcodes succeed
+assert is_allowed_ro_scsi_opcode(SCSI_OP_TEST_UNIT_READY)
+assert is_allowed_ro_scsi_opcode(SCSI_OP_REQUEST_SENSE)
+assert is_allowed_ro_scsi_opcode(SCSI_OP_INQUIRY)
+assert is_allowed_ro_scsi_opcode(SCSI_OP_READ_CAPACITY_10)
+assert is_allowed_ro_scsi_opcode(SCSI_OP_READ_10)
+// Raw CBW with DATA-OUT flag (0x00) and data_len > 0 is refused by verify_cbw_read_only
+var crafted=encode_cbw(1,512,0,build_cdb_read_10(0,1)).unwrap()
+assert verify_cbw_read_only(crafted).is_ok()
+crafted[12]=0x00 // flip to DATA-OUT
+assert verify_cbw_read_only(crafted).is_err()
+// HwBlockDev.write_sector ALWAYS fails and never mutates underlying storage
+var raw=make_zeros(4096)
+raw[0]=0x5A
+raw[511]=0xA5
+let orig_crc=lba0_crc32(raw).unwrap()
+var dev=new_usb_msc_ro_dev(raw).unwrap()
+var payload=make_zeros(512)
+payload[0]=0xFF
+assert dev.write_sector(0,payload).is_err()
+assert dev.storage[0]==0x5A and dev.storage[511]==0xA5
+let after_sec0=dev.read_sector(0).unwrap()
+assert lba0_crc32(after_sec0).unwrap()==orig_crc
+}
+test"usb_msc: SCSI INQUIRY, TUR, READ CAPACITY(10), READ(10), and BOT STALL/Phase/Timeout recovery"{
+var img=make_zeros(8*512)
+img[0]=0xEB
+img[1]=0x58
+img[510]=0x55
+img[511]=0xAA
+img[512*3+7]=0x42
+var dev=new_usb_msc_ro_dev(img).unwrap()
+// INQUIRY
+let inq_raw=mock_bot_exec(mut dev,build_cdb_inquiry(36),36).unwrap()
+let inq=parse_inquiry(inq_raw).unwrap()
+assert inq.peripheral_type==0 and inq.removable and inq.vendor=="SIQOD"and inq.product=="USBMSC-RO"
+// TEST UNIT READY with Unit Attention recovery
+dev.injected_fault=MscFault.UnitAttentionOnce
+let _=mock_bot_exec(mut dev,build_cdb_test_unit_ready(),0).unwrap()
+// READ CAPACITY(10)
+let cap_raw=mock_bot_exec(mut dev,build_cdb_read_capacity_10(),8).unwrap()
+let cap=parse_read_capacity_10(cap_raw).unwrap()
+assert cap.block_count==8 and cap.last_lba==7 and cap.block_size==512
+// READ(10) with STALL on Data-IN -> Clear-Halt IN + CSW retry
+dev.injected_fault=MscFault.StallDataOnce
+let s3=dev.read_sector(3).unwrap()
+assert s3[7]==0x42 and dev.clear_halt_in_count==1
+// READ(10) with CSW Phase Error -> BOT Reset Recovery + Clear-Halt IN & OUT
+dev.injected_fault=MscFault.PhaseErrorOnce
+let s0=dev.read_sector(0).unwrap()
+assert s0[0]==0xEB and dev.reset_recovery_count==1 and dev.clear_halt_out_count==1
+// READ(10) with Timeout -> BOT Reset Recovery
+dev.injected_fault=MscFault.TimeoutOnce
+let _=dev.read_sector(0).unwrap()
+assert dev.reset_recovery_count==2
+// READ(10) with CSW STALL twice -> Clear-Halt IN then Reset Recovery
+dev.injected_fault=MscFault.StallCswTwice
+let _=dev.read_sector(0).unwrap()
+assert dev.reset_recovery_count==3
+// READ(10) with bad CSW signature -> Reset Recovery
+dev.injected_fault=MscFault.BadCswSigOnce
+let _=dev.read_sector(0).unwrap()
+assert dev.reset_recovery_count==4
+// READ(10) with bad CSW tag -> Reset Recovery
+dev.injected_fault=MscFault.BadCswTagOnce
+let _=dev.read_sector(0).unwrap()
+assert dev.reset_recovery_count==5
+// Out-of-bounds LBA refused
+assert dev.read_sector(8).is_err()
+}
+test"usb_msc: GPT + ESP FAT32 root directory inspection over UsbMscReadOnlyDev"{
+// Build a tiny 64-sector GPT disk with an ESP at LBA 34..60 formatted as minimal FAT32
+let total_secs:U64=64
+var img=make_zeros(64*512)
+// Protective MBR at LBA 0
+img[450]=0xEE
+img[510]=0x55
+img[511]=0xAA
+// GPT entry 0 at LBA 2: ESP (LBA 34..60)
+var entries=make_zeros(512)
+let esp_g=partition_gate.esp_type_guid()
+var j=0
+while j<16{
+entries[j]=esp_g[j]
+j+=1
+}
+put_u64_le(mut entries,32,34)
+put_u64_le(mut entries,40,60)
+// GPT header at LBA 1
+var hdr=make_zeros(512)
+let sig=[0x45,0x46,0x49,0x20,0x50,0x41,0x52,0x54]
+var si=0
+while si<8{
+hdr[si]=sig[si].to[U8]()
+si+=1
+}
+put_u32_le(mut hdr,12,92)
+put_u64_le(mut hdr,24,1)
+put_u64_le(mut hdr,32,total_secs-1)
+put_u64_le(mut hdr,40,34)
+put_u64_le(mut hdr,48,total_secs-4)
+put_u64_le(mut hdr,72,2)
+put_u32_le(mut hdr,80,4)
+put_u32_le(mut hdr,84,128)
+put_u32_le(mut hdr,88,partition_gate.crc32_range(entries,0,512,-1).to[U32]())
+put_u32_le(mut hdr,16,partition_gate.crc32_range(hdr,0,92,16).to[U32]())
+var k=0
+while k<512{
+img[512+k]=hdr[k]
+img[1024+k]=entries[k]
+k+=1
+}
+// Minimal FAT32 BPB at LBA 34: rsvd=2, nfats=2, spf32=1, spc=1, root_clus=2 -> root_dir_lba = 2 + 2*1 + 0 = 4 (disk LBA 38)
+let esp_off=34*512
+put_u16_le(mut img,esp_off+11,512)
+img[esp_off+13]=1
+put_u16_le(mut img,esp_off+14,2)
+img[esp_off+16]=2
+put_u32_le(mut img,esp_off+36,1)
+put_u32_le(mut img,esp_off+44,2)
+img[esp_off+510]=0x55
+img[esp_off+511]=0xAA
+// Root directory at LBA 38: two 8.3 entries "README  TXT" and "EFI        " (dir)
+let root_off=38*512
+let f1=[0x52,0x45,0x41,0x44,0x4D,0x45,0x20,0x20,0x54,0x58,0x54]
+var fi=0
+while fi<11{
+img[root_off+fi]=f1[fi].to[U8]()
+fi+=1
+}
+img[root_off+11]=0x20
+let f2=[0x45,0x46,0x49,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20]
+fi=0
+while fi<11{
+img[root_off+32+fi]=f2[fi].to[U8]()
+fi+=1
+}
+img[root_off+32+11]=0x10
+var dev=new_usb_msc_ro_dev(img).unwrap()
+let sec0=dev.read_sector(0).unwrap()
+let lba1=dev.read_sector(1).unwrap()
+let ent0=dev.read_sector(2).unwrap()
+let psum=inspect_partitions(sec0,lba1,ent0,dev.sector_count())
+assert psum.is_gpt and psum.part_count==1 and psum.has_esp and psum.esp_first_lba==34 and not psum.gate_approved
+let bpb_sec=dev.read_sector(psum.esp_first_lba).unwrap()
+let bpb=parse_fat_bpb(bpb_sec).unwrap()
+assert bpb.is_fat32 and bpb.root_dir_lba==4
+let root_sec=dev.read_sector(psum.esp_first_lba+bpb.root_dir_lba).unwrap()
+let files=parse_fat_root_entries(root_sec)
+assert files.len()==2 and files[0]=="README.TXT"and files[1]=="EFI"
+}
+test"fuzz: 10000 seeded malformed CBW/CSW/descriptor/error sequences never panic and enforce read-only"{
+var seed:U64=0x51C0D05E00B07001
+var i=0
+while i<10000{
+// 1. Fuzz 13-byte CSW decode + validate
+var raw_csw:List[U8]=[]
+var b=0
+while b<13{
+seed=fuzz_lcg(seed)
+raw_csw.push(((seed>>32)&0xFF).to[U8]())
+b+=1
+}
+// Every 4th seed, inject valid CSW signature so validate_csw is heavily exercised too
+if(i&3)==0{
+raw_csw[0]=0x55
+raw_csw[1]=0x53
+raw_csw[2]=0x42
+raw_csw[3]=0x53
+}
+seed=fuzz_lcg(seed)
+let exp_tag=(seed>>32).to[U32]()
+seed=fuzz_lcg(seed)
+let exp_len=((seed>>32)&0xFFFF).to[U32]()
+match decode_csw(raw_csw){
+ok(csw)=>{
+assert csw.signature==CSW_SIGNATURE and csw.status<=CSW_STATUS_PHASE_ERROR
+match validate_csw(csw,exp_tag,exp_len){
+ok(out)=>{
+assert csw.tag==exp_tag
+match out{
+Passed(act)=>assert act<=exp_len
+CommandFailed(act)=>assert act<=exp_len
+PhaseError=>assert csw.status==CSW_STATUS_PHASE_ERROR
+}
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+// 2. Fuzz 31-byte CBW read-only verifier (any accepted CBW MUST have allowed RO opcode & never DATA-OUT with len>0)
+var raw_cbw:List[U8]=[]
+b=0
+while b<31{
+seed=fuzz_lcg(seed)
+raw_cbw.push(((seed>>32)&0xFF).to[U8]())
+b+=1
+}
+if(i&3)==1{
+raw_cbw[0]=0x55
+raw_cbw[1]=0x53
+raw_cbw[2]=0x42
+raw_cbw[3]=0x43
+}
+match verify_cbw_read_only(raw_cbw){
+ok(_)=>{
+assert is_allowed_ro_scsi_opcode(raw_cbw[15])
+let dlen=read_u32_le(raw_cbw,8)
+assert dlen==0 or(raw_cbw[12]&0x80)!=0
+}
+err(_)=>{}
+}
+// 3. Fuzz BOT recovery state machine across all error kinds
+seed=fuzz_lcg(seed)
+let ek_idx=((seed>>32)%7).to[Int]()
+let retry_done=((seed>>40)&1)!=0
+let ek=if ek_idx==0{BotErrorKind.StallDataIn}else if ek_idx==1{BotErrorKind.StallCsw}else if ek_idx==2{BotErrorKind.CswPhaseError}else if ek_idx==3{BotErrorKind.CswInvalid}else if ek_idx==4{BotErrorKind.CswTagMismatch}else if ek_idx==5{BotErrorKind.Timeout}else{BotErrorKind.CswCommandFailed}
+let act=bot_recovery_plan(ek,retry_done)
+if ek==BotErrorKind.CswPhaseError or ek==BotErrorKind.CswInvalid or ek==BotErrorKind.CswTagMismatch or ek==BotErrorKind.Timeout{
+assert act==BotRecoveryAction.ResetRecovery
+}
+// 4. Fuzz MSC config descriptor parser on 32-byte random/corrupt buffers
+if(i&7)==0{
+var cfg:List[U8]=[]
+var ci=0
+while ci<32{
+seed=fuzz_lcg(seed)
+cfg.push(((seed>>32)&0xFF).to[U8]())
+ci+=1
+}
+match parse_msc_bot_from_config(cfg){
+ok(ep)=>{
+assert(ep.bulk_in_addr&0x80)!=0 and(ep.bulk_out_addr&0x80)==0
+assert ep.bulk_in_mps>=8 and ep.bulk_in_mps<=1024
+assert ep.bulk_out_mps>=8 and ep.bulk_out_mps<=1024
+}
+err(_)=>{}
+}
+}
+i+=1
+}
+}
