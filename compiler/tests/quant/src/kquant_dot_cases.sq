@@ -1,0 +1,186 @@
+// Cross-check of `quant.dot_q4_k`, `quant.dot_q6_k`, `quant.matvec_q4_k`, and `quant.matvec_q6_k` against the independent Python reference
+// (`tools/check_kquant_dot.py`, which reuses `compiler/tests/tools/gen_kquant.py`). Prints the exact same digest lines as `expected_kquant_dot.txt`
+// and also verifies bit-equality with `gguf.dequant_block` + index-order `F32` dot on every row.
+use std.quant
+use std.gguf
+fn lcg(mut s:Int)->Int{
+s=s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(s>>32)&0xFFFFFFFF
+}
+fn edges16()->List[Int]{
+[0x0000,0x0001,0x03FF,0x0400,0x7BFF,0x8000,0xBC00,0xFBFF,0x7C00,0xFC00,0x7E00,0xFE01]
+}
+fn pick16(r:Int)->Int{
+let e=edges16()
+if r&15==0{
+e[(r>>4)%e.len()]
+}else{
+(((r>>8)&1)<<15)|((5+((r>>4)%20))<<10)|((r>>9)&1023)
+}
+}
+fn block_bytes(ggml:Int,mut s:Int)->List[Int]{
+let bpb=if ggml==12{144}else{210}
+var bs:List[Int]=[]
+for _ in 0..bpb{
+bs.push(lcg(mut s)&255)
+}
+if ggml==12{
+let c0=pick16(lcg(mut s))
+let c1=pick16(lcg(mut s))
+bs.set(0,c0&255)
+bs.set(1,(c0>>8)&255)
+bs.set(2,c1&255)
+bs.set(3,(c1>>8)&255)
+}else{
+let c0=pick16(lcg(mut s))
+bs.set(208,c0&255)
+bs.set(209,(c0>>8)&255)
+}
+bs
+}
+fn make_x(n:Int,seed:Int)->Buf[F32]{
+var s=seed
+var x:Buf[F32]=Buf.new(n)
+for i in 0..n{
+let r=lcg(mut s)
+x[i]=(((r%20001)-10000).to[Float]()*0.001).to[F32]()
+}
+x
+}
+fn bits32(v:F32)->Int{
+if v!=v{
+0x7FC00000
+}else{
+v.bits()&0xFFFFFFFF
+}
+}
+fn fnv_words(words:List[Int])->Int{
+var h=-3750763034362895579
+for w in words{
+for k in 0..4{
+h=(h^((w>>(8*k))&255)).wrap_mul(1099511628211)
+}
+}
+h
+}
+fn hex_n(v:Int,digits:Int)->Str{
+let chars="0123456789abcdef"
+var out=""
+var i=digits-1
+while i>=0{
+let d=(v>>(i*4))&15
+out=out+chars[d..d+1]
+i-=1
+}
+out
+}
+fn ref_dot(ggml:Int,w:Bytes,at:Int,x:Buf[F32],blocks:Int)->F32{
+let bpb=if ggml==12{144}else{210}
+let n=blocks*256
+var tmp:Buf[F32]=Buf.new(n)
+for blk in 0..blocks{
+gguf.dequant_block(ggml,w,at+blk*bpb,mut tmp,blk*256,n)
+}
+var acc:F32=0.0
+for i in 0..n{
+acc=acc+tmp[i]*x[i]
+}
+acc
+}
+// 1. Seeded random rows (1, 2, 5 blocks) for Q4_K and Q6_K
+for ggml in[12,14]{
+let name=if ggml==12{"Q4_K"}else{"Q6_K"}
+var s=0x51000000+ggml
+for blocks_n in[1,2,5]{
+var words:List[Int]=[]
+for row in 0..16{
+var raw:List[Int]=[]
+for _ in 0..blocks_n{
+for b in block_bytes(ggml,mut s){
+raw.push(b)
+}
+}
+let w=Bytes.of(raw)
+let x=make_x(blocks_n*256,0x61000000+ggml*1000+blocks_n*100+row)
+let got=if ggml==12{quant.dot_q4_k(w,0,x,blocks_n).unwrap()}else{quant.dot_q6_k(w,0,x,blocks_n).unwrap()}
+let r=ref_dot(ggml,w,0,x,blocks_n)
+assert bits32(got)==bits32(r)
+words.push(bits32(got))
+}
+let h=fnv_words(words)
+print("random {name} blocks={blocks_n} rows={words.len()} fnv={hex_n(h,16)} first={hex_n(words[0],8)} last={hex_n(words[words.len()-1],8)}")
+}
+}
+// 2. Edge F16 scale combinations
+for ggml in[12,14]{
+let name=if ggml==12{"Q4_K"}else{"Q6_K"}
+var s=0x52000000+ggml
+let x=make_x(256,0x62000000+ggml)
+let pool=edges16()
+var words:List[Int]=[]
+if ggml==12{
+for c0 in pool{
+for c1 in pool{
+var bs:List[Int]=[]
+for _ in 0..144{
+bs.push(lcg(mut s)&255)
+}
+bs.set(0,c0&255)
+bs.set(1,(c0>>8)&255)
+bs.set(2,c1&255)
+bs.set(3,(c1>>8)&255)
+let w=Bytes.of(bs)
+let got=quant.dot_q4_k(w,0,x,1).unwrap()
+assert bits32(got)==bits32(ref_dot(12,w,0,x,1))
+words.push(bits32(got))
+}
+}
+}else{
+for c0 in pool{
+var bs:List[Int]=[]
+for _ in 0..210{
+bs.push(lcg(mut s)&255)
+}
+bs.set(208,c0&255)
+bs.set(209,(c0>>8)&255)
+let w=Bytes.of(bs)
+let got=quant.dot_q6_k(w,0,x,1).unwrap()
+assert bits32(got)==bits32(ref_dot(14,w,0,x,1))
+words.push(bits32(got))
+}
+}
+let h=fnv_words(words)
+print("edges {name} count={words.len()} fnv={hex_n(h,16)} first={hex_n(words[0],8)} last={hex_n(words[words.len()-1],8)}")
+}
+// 3. Matrix cases for matvec_q4_k and matvec_q6_k
+for ggml in[12,14]{
+let name=if ggml==12{"Q4_K"}else{"Q6_K"}
+for pair in[(1,2),(7,3),(16,4)]{
+let rows=pair.0
+let blocks_n=pair.1
+var s=0x53000000+ggml*1000+rows*10+blocks_n
+let x=make_x(blocks_n*256,0x63000000+ggml*1000+rows*10+blocks_n)
+var raw:List[Int]=[]
+for _ in 0..rows*blocks_n{
+for b in block_bytes(ggml,mut s){
+raw.push(b)
+}
+}
+let w=Bytes.of(raw)
+var out:Buf[F32]=Buf.new(rows)
+if ggml==12{
+quant.matvec_q4_k(w,rows,blocks_n,x,mut out).unwrap()
+}else{
+quant.matvec_q6_k(w,rows,blocks_n,x,mut out).unwrap()
+}
+var words:List[Int]=[]
+let bpb=if ggml==12{144}else{210}
+for r in 0..rows{
+let rd=ref_dot(ggml,w,r*blocks_n*bpb,x,blocks_n)
+assert bits32(out[r])==bits32(rd)
+words.push(bits32(out[r]))
+}
+let h=fnv_words(words)
+print("matvec {name} rows={rows} blocks={blocks_n} fnv={hex_n(h,16)} first={hex_n(words[0],8)} last={hex_n(words[words.len()-1],8)}")
+}
+}

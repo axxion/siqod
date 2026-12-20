@@ -1,0 +1,293 @@
+// Unit and property tests for fused K-quant dot products and matvec (`dot_q4_k`, `dot_q6_k`, `matvec_q4_k`, `matvec_q6_k`).
+// Covers: (a) bit-exactness against `gguf.dequant_block` + index-order `F32` dot, (b) Q4_K/Q6_K edge values (zero/max/subnormal/inf/NaN F16 scales,
+// min/max quantized values, packed 6-bit scales for sub-blocks 4..7, signed 8-bit scales, 2-bit high planes), and (c) error paths and overflow bounds.
+use std.quant
+use std.gguf
+fn lcg(mut s:Int)->Int{
+s=s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(s>>32)&0xFFFFFFFF
+}
+fn rand_f32(n:Int,seed:Int)->Buf[F32]{
+var s=seed
+var x:Buf[F32]=Buf.new(n)
+for i in 0..n{
+x[i]=((lcg(mut s)%20001)-10000).to[F32]()*0.001
+}
+x
+}
+fn rand_kblocks(ggml:Int,blocks:Int,seed:Int)->Bytes{
+var s=seed
+let bpb=if ggml==12{144}else{210}
+var out:Buf[U8]=Buf.new(blocks*bpb)
+for blk in 0..blocks{
+let o=blk*bpb
+for j in 0..bpb{
+out[o+j]=(lcg(mut s)&255).to[U8]()
+}
+let r1=lcg(mut s)
+let c1=((r1&1)<<15)|((8+(r1>>1)%12)<<10)|((r1>>5)&1023)
+if ggml==12{
+out[o]=(c1&255).to[U8]()
+out[o+1]=(c1>>8).to[U8]()
+let r2=lcg(mut s)
+let c2=((r2&1)<<15)|((8+(r2>>1)%12)<<10)|((r2>>5)&1023)
+out[o+2]=(c2&255).to[U8]()
+out[o+3]=(c2>>8).to[U8]()
+}else{
+out[o+208]=(c1&255).to[U8]()
+out[o+209]=(c1>>8).to[U8]()
+}
+}
+out.to_bytes()
+}
+// Reference: dequantize with `gguf.dequant_block` and dot in ascending element order.
+fn ref_dot(ggml:Int,w:Bytes,at:Int,x:Buf[F32],blocks:Int)->F32{
+let bpb=if ggml==12{144}else{210}
+let n=blocks*256
+var tmp:Buf[F32]=Buf.new(n)
+for blk in 0..blocks{
+gguf.dequant_block(ggml,w,at+blk*bpb,mut tmp,blk*256,n)
+}
+var acc:F32=0.0
+for i in 0..n{
+acc=acc+tmp[i]*x[i]
+}
+acc
+}
+// Compare F32 bit patterns, canonicalising NaN (hardware-chosen NaN sign/payload).
+fn eq_bits(a:F32,b:F32)->Bool{
+if a!=a and b!=b{
+true
+}else{
+a.bits()==b.bits()
+}
+}
+test"dot_q4_k is bit-identical to gguf.dequant_block plus index-order dot on seeded random blocks"{
+for blocks in[0,1,2,3,7]{
+let w=rand_kblocks(12,blocks,100+blocks)
+let x=rand_f32(blocks*256+19,200+blocks)
+let got=quant.dot_q4_k(w,0,x,blocks).unwrap()
+let want=ref_dot(12,w,0,x,blocks)
+assert eq_bits(got,want)
+}
+// Non-zero byte offset into a larger buffer
+let w=rand_kblocks(12,4,303)
+let pad=Bytes.of([1,2,3,4,5,6,7,8,9,10,11])
+let wide=Bytes.join_all([pad,w])
+let x=rand_f32(4*256,404)
+assert eq_bits(quant.dot_q4_k(wide,11,x,4).unwrap(),ref_dot(12,wide,11,x,4))
+assert eq_bits(quant.dot_q4_k(wide,11+144,x,3).unwrap(),ref_dot(12,wide,11+144,x,3))
+}
+test"dot_q6_k is bit-identical to gguf.dequant_block plus index-order dot on seeded random blocks"{
+for blocks in[0,1,2,3,7]{
+let w=rand_kblocks(14,blocks,500+blocks)
+let x=rand_f32(blocks*256+19,600+blocks)
+let got=quant.dot_q6_k(w,0,x,blocks).unwrap()
+let want=ref_dot(14,w,0,x,blocks)
+assert eq_bits(got,want)
+}
+// Non-zero byte offset into a larger buffer
+let w=rand_kblocks(14,4,707)
+let pad=Bytes.of([9,8,7,6,5,4,3])
+let wide=Bytes.join_all([pad,w])
+let x=rand_f32(4*256,808)
+assert eq_bits(quant.dot_q6_k(wide,7,x,4).unwrap(),ref_dot(14,wide,7,x,4))
+assert eq_bits(quant.dot_q6_k(wide,7+210,x,3).unwrap(),ref_dot(14,wide,7+210,x,3))
+}
+test"Q4_K hand-computed block verifies F16 d/dmin and all 8 packed 6-bit scale/min sub-blocks"{
+// Build a Q4_K block with d = 1.0 (0x3C00), dmin = 0.5 (0x3800).
+// Sub-blocks 0..3: sc = [1, 2, 3, 4], m = [0, 1, 0, 2]
+// Sub-blocks 4..7: sc = [50, 63, 0, 17], m = [3, 63, 1, 0]
+// Pack into scales[12] per get_scale_min_k4:
+//   scales[0..3] = (sc[j] & 63) | ((sc[j+4] >> 4) << 6)
+//   scales[4..7] = (m[j] & 63)  | ((m[j+4] >> 4) << 6)
+//   scales[8..11] = (sc[j+4] & 15) | ((m[j+4] & 15) << 4)
+let sc=[1,2,3,4,50,63,0,17]
+let mn=[0,1,0,2,3,63,1,0]
+var b:Buf[U8]=Buf.new(144)
+b[0]=0x00
+b[1]=0x3C
+b[2]=0x00
+b[3]=0x38
+for j in 0..4{
+b[4+j]=((sc[j]&63)|((sc[j+4]>>4)<<6)).to[U8]()
+b[8+j]=((mn[j]&63)|((mn[j+4]>>4)<<6)).to[U8]()
+b[12+j]=((sc[j+4]&15)|((mn[j+4]&15)<<4)).to[U8]()
+}
+// qs: low nibble = 15 (max), high nibble = 0 (min) for j=0,2; low = 2, high = 10 for j=1,3
+for j in 0..4{
+let qbyte=if j%2==0{0x0F}else{0xA2}
+for l in 0..32{
+b[16+j*32+l]=qbyte.to[U8]()
+}
+}
+var x:Buf[F32]=Buf.new(256)
+x.fill(1.0)
+// Expected sum across 8 sub-blocks of 32 elements each:
+// sb0: 32 * (1.0*1 * 15 - 0.5*0) = 32 * 15 = 480
+// sb1: 32 * (1.0*2 * 0  - 0.5*1) = 32 * (-0.5) = -16
+// sb2: 32 * (1.0*3 * 2  - 0.5*0) = 32 * 6 = 192
+// sb3: 32 * (1.0*4 * 10 - 0.5*2) = 32 * 39 = 1248
+// sb4: 32 * (1.0*50 * 15 - 0.5*3) = 32 * 748.5 = 23952
+// sb5: 32 * (1.0*63 * 0  - 0.5*63) = 32 * (-31.5) = -1008
+// sb6: 32 * (1.0*0 * 2  - 0.5*1) = 32 * (-0.5) = -16
+// sb7: 32 * (1.0*17 * 10 - 0.5*0) = 32 * 170 = 5440
+// Total = 480 - 16 + 192 + 1248 + 23952 - 1008 - 16 + 5440 = 30272.0
+let w=b.to_bytes()
+let got=quant.dot_q4_k(w,0,x,1).unwrap()
+assert got==30272.0
+assert eq_bits(got,ref_dot(12,w,0,x,1))
+}
+test"Q6_K hand-computed block verifies F16 d, signed scales, and 6-bit ql/qh unpacking"{
+// Build a Q6_K block with d = 0.5 (0x3800).
+// Set all ql = 0xFF (lo=15, hi=15) and qh = 0xFF (all 2-bit planes = 3) -> q1..q4 = 63 - 32 = +31.
+// Set scales[0..16]: alternating +127 and -128 (the max and min signed 8-bit scales).
+var b:Buf[U8]=Buf.new(210)
+for i in 0..128{
+b[i]=0xFF
+}
+for i in 0..64{
+b[128+i]=0xFF
+}
+for i in 0..16{
+b[192+i]=(if i%2==0{127}else{128}).to[U8]()
+}
+b[208]=0x00
+b[209]=0x38
+var x:Buf[F32]=Buf.new(256)
+x.fill(1.0)
+// 8 groups of 16 with sc=+127: 16 * (0.5 * 127) * 31 = 16 * 63.5 * 31 = 31496
+// 8 groups of 16 with sc=-128: 16 * (0.5 * -128) * 31 = 16 * -64 * 31 = -31744
+// Total = 8 * (31496 - 31744) = 8 * (-248) = -1984.0
+let w=b.to_bytes()
+let got=quant.dot_q6_k(w,0,x,1).unwrap()
+assert got==-1984.0
+assert eq_bits(got,ref_dot(14,w,0,x,1))
+// Also test min quantized value: ql = 0, qh = 0 -> q = 0 - 32 = -32
+var b2:Buf[U8]=Buf.new(210)
+for i in 0..16{
+b2[192+i]=1
+}
+b2[208]=0x00
+b2[209]=0x3C
+let w2=b2.to_bytes()
+let got2=quant.dot_q6_k(w2,0,x,1).unwrap()
+assert got2==-8192.0
+assert eq_bits(got2,ref_dot(14,w2,0,x,1))
+}
+test"Q4_K and Q6_K edge F16 scales (zero, subnormal, max, negative, inf, NaN) match dequant+dot"{
+let edges=[0x0000,0x0001,0x03FF,0x0400,0x7BFF,0x8000,0xBC00,0xFBFF,0x7C00,0xFC00,0x7E00]
+let x=rand_f32(256,999)
+for e1 in edges{
+// Q4_K with (d=e1, dmin=0x0000) and (d=e1, dmin=0x7BFF)
+for e2 in[0x0000,0x3C00,0x7BFF,0x8000]{
+var b:Buf[U8]=Buf.new(144)
+b[0]=(e1&255).to[U8]()
+b[1]=(e1>>8).to[U8]()
+b[2]=(e2&255).to[U8]()
+b[3]=(e2>>8).to[U8]()
+for i in 4..16{
+b[i]=0xFF
+}
+for i in 16..144{
+b[i]=if i%2==0{0x00}else{0xFF}
+}
+let w=b.to_bytes()
+assert eq_bits(quant.dot_q4_k(w,0,x,1).unwrap(),ref_dot(12,w,0,x,1))
+}
+// Q6_K with d=e1
+var b6:Buf[U8]=Buf.new(210)
+for i in 0..192{
+b6[i]=if i%3==0{0x00}else{0xFF}
+}
+for i in 0..16{
+b6[192+i]=(if i%2==0{127}else{128}).to[U8]()
+}
+b6[208]=(e1&255).to[U8]()
+b6[209]=(e1>>8).to[U8]()
+let w6=b6.to_bytes()
+assert eq_bits(quant.dot_q6_k(w6,0,x,1).unwrap(),ref_dot(14,w6,0,x,1))
+}
+}
+test"matvec_q4_k and matvec_q6_k match dot_q4_k/dot_q6_k and ref_dot for even, odd, and zero rows"{
+for rows in[0,1,2,3,5,8,13]{
+let blocks=3
+let x=rand_f32(blocks*256,1111+rows)
+let w4=rand_kblocks(12,rows*blocks,2222+rows)
+var out4:Buf[F32]=Buf.new(rows+2)
+assert quant.matvec_q4_k(w4,rows,blocks,x,mut out4).is_ok()
+for r in 0..rows{
+let d=quant.dot_q4_k(w4,r*blocks*144,x,blocks).unwrap()
+assert eq_bits(out4[r],d)
+assert eq_bits(out4[r],ref_dot(12,w4,r*blocks*144,x,blocks))
+}
+let w6=rand_kblocks(14,rows*blocks,3333+rows)
+var out6:Buf[F32]=Buf.new(rows+2)
+assert quant.matvec_q6_k(w6,rows,blocks,x,mut out6).is_ok()
+for r in 0..rows{
+let d=quant.dot_q6_k(w6,r*blocks*210,x,blocks).unwrap()
+assert eq_bits(out6[r],d)
+assert eq_bits(out6[r],ref_dot(14,w6,r*blocks*210,x,blocks))
+}
+}
+// Zero blocks fills output with 0.0
+let empty=Bytes.of([])
+let x0:Buf[F32]=Buf.new(0)
+var outz:Buf[F32]=Buf.of([1.0,2.0,3.0])
+assert quant.matvec_q4_k(empty,3,0,x0,mut outz).is_ok()
+assert outz[0]==0.0 and outz[1]==0.0 and outz[2]==0.0
+var outz6:Buf[F32]=Buf.of([4.0,5.0])
+assert quant.matvec_q6_k(empty,2,0,x0,mut outz6).is_ok()
+assert outz6[0]==0.0 and outz6[1]==0.0
+}
+test"dot_q4_k, dot_q6_k, matvec_q4_k and matvec_q6_k reject short, negative, and overflowing inputs without panicking"{
+let top=Int.max_value()
+let w4=rand_kblocks(12,2,11)
+let w6=rand_kblocks(14,2,12)
+let x2=rand_f32(512,13)
+let x_short=rand_f32(255,14)
+let w4_short=w4.slice(0,143)
+let w6_short=w6.slice(0,209)
+// dot_q4_k error paths
+assert quant.dot_q4_k(w4,-1,x2,1).is_err()
+assert quant.dot_q4_k(w4,0,x2,-1).is_err()
+assert quant.dot_q4_k(w4,289,x2,0).is_err()
+assert quant.dot_q4_k(w4,top,x2,1).is_err()
+assert quant.dot_q4_k(w4,0,x2,top).is_err()
+assert quant.dot_q4_k(w4_short,0,x2,1).is_err()
+assert quant.dot_q4_k(w4,145,x2,1).is_err()
+assert quant.dot_q4_k(w4,0,x_short,1).is_err()
+assert quant.dot_q4_k(w4,0,x2,3).is_err()
+assert quant.dot_q4_k(w4,288,x2,0).unwrap()==0.0
+// dot_q6_k error paths
+assert quant.dot_q6_k(w6,-1,x2,1).is_err()
+assert quant.dot_q6_k(w6,0,x2,-1).is_err()
+assert quant.dot_q6_k(w6,421,x2,0).is_err()
+assert quant.dot_q6_k(w6,top,x2,1).is_err()
+assert quant.dot_q6_k(w6,0,x2,top).is_err()
+assert quant.dot_q6_k(w6_short,0,x2,1).is_err()
+assert quant.dot_q6_k(w6,211,x2,1).is_err()
+assert quant.dot_q6_k(w6,0,x_short,1).is_err()
+assert quant.dot_q6_k(w6,0,x2,3).is_err()
+assert quant.dot_q6_k(w6,420,x2,0).unwrap()==0.0
+// matvec_q4_k error paths
+var out1:Buf[F32]=Buf.new(1)
+assert quant.matvec_q4_k(w4,-1,1,x2,mut out1).is_err()
+assert quant.matvec_q4_k(w4,1,-1,x2,mut out1).is_err()
+assert quant.matvec_q4_k(w4,2,1,x2,mut out1).is_err()
+assert quant.matvec_q4_k(w4,1,1,x_short,mut out1).is_err()
+assert quant.matvec_q4_k(w4_short,1,1,x2,mut out1).is_err()
+assert quant.matvec_q4_k(w4,top,1,x2,mut out1).is_err()
+assert quant.matvec_q4_k(w4,1,top,x2,mut out1).is_err()
+var out3:Buf[F32]=Buf.new(3)
+assert quant.matvec_q4_k(w4,3,1,x2,mut out3).is_err()
+// matvec_q6_k error paths
+assert quant.matvec_q6_k(w6,-1,1,x2,mut out1).is_err()
+assert quant.matvec_q6_k(w6,1,-1,x2,mut out1).is_err()
+assert quant.matvec_q6_k(w6,2,1,x2,mut out1).is_err()
+assert quant.matvec_q6_k(w6,1,1,x_short,mut out1).is_err()
+assert quant.matvec_q6_k(w6_short,1,1,x2,mut out1).is_err()
+assert quant.matvec_q6_k(w6,top,1,x2,mut out1).is_err()
+assert quant.matvec_q6_k(w6,1,top,x2,mut out1).is_err()
+assert quant.matvec_q6_k(w6,3,1,x2,mut out3).is_err()
+}

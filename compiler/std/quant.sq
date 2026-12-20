@@ -21,16 +21,26 @@
 // - Scales: a block whose `amax` is above `127 * 65504` has an `F16` scale of infinity; a dot product with it is `inf` (or NaN for a weight scale of 0), as in ggml; keep activations below that. A NaN in `x` is 0.
 use std.fp
 use std.hash
-/// The elements of a block (both formats).
+/// The elements of a block (`Q8_0`, `Q4_0`).
 pub const BLOCK:Int=32
+/// The elements of a K-quant block (`Q4_K`, `Q6_K`).
+pub const K_BLOCK:Int=256
 /// The bytes of a `Q8_0` block.
 pub const Q8_BYTES:Int=34
 /// The bytes of a `Q4_0` block.
 pub const Q4_BYTES:Int=18
+/// The bytes of a `Q4_K` block.
+pub const Q4_K_BYTES:Int=144
+/// The bytes of a `Q6_K` block.
+pub const Q6_K_BYTES:Int=210
 /// The ggml type code of `Q8_0` (the one `std.gguf` uses).
 pub const Q8_0:Int=8
 /// The ggml type code of `Q4_0`.
 pub const Q4_0:Int=2
+/// The ggml type code of `Q4_K`.
+pub const Q4_K:Int=12
+/// The ggml type code of `Q6_K`.
+pub const Q6_K:Int=14
 /// The rows a task of `matvec` takes at a time (the result does not depend on it).
 pub const ROW_CHUNK:Int=32
 /// The constants of `exp` (see the contract): `log2(e)`, and `ln 2` as a sum of two doubles, the first with 32 significant bits so that `k * LN2_HI` is exact.
@@ -45,7 +55,7 @@ pub q:Buf[I8]
 }
 // The `F32` of a half-precision code (0 to 65535), exact; the same value as `fp.Fp16.decode`, without the call into the generic conversion.
 @inline
-fn half(code:Int)->F32!noalloc{
+fn half(code:Int)->F32!noalloc!nopanic{
 let sign=(code>>15)&1
 let e=(code>>10)&31
 let m=code&1023
@@ -54,13 +64,34 @@ m.to[F32]()*5.960464477539063e-8
 }else if e==31{
 F32.from_bits(2139095040|(m<<13))
 }else{
-F32.from_bits(((e+112)<<23)|(m<<13))
+F32.from_bits((e.wrap_add(112)<<23)|(m<<13))
 }
 if sign==1{-mag}else{mag}
 }
 /// The `F32` of the half-precision number whose 16 bits are `code` (exact).
-pub fn half_to_f32(code:Int)->F32!noalloc{
+pub fn half_to_f32(code:Int)->F32!noalloc!nopanic{
 quant.half(code&65535)
+}
+// A byte of `d`, 0 outside it (no trap).
+@inline
+fn b8(d:Bytes,i:Int)->Int!noalloc!nopanic{
+d.get(i).unwrap_or(0)
+}
+// A signed byte of `d`, 0 outside it (no trap).
+@inline
+fn s8(d:Bytes,i:Int)->Int!noalloc!nopanic{
+let v=quant.b8(d,i)
+if v>=128{v.wrap_sub(256)}else{v}
+}
+// The scale and the minimum (6 bits each) of sub-block `j` (0..8) of a `Q4_K` block whose 12 scale bytes start at `s` (ggml's `get_scale_min_k4`). Returns `sc | (m << 8)`.
+@inline
+fn scale_min_k4(d:Bytes,s:Int,j:Int)->Int!noalloc!nopanic{
+if j<4{
+(quant.b8(d,s.wrap_add(j))&63)|((quant.b8(d,s.wrap_add(j.wrap_add(4)))&63)<<8)
+}else{
+let a=quant.b8(d,s.wrap_add(j.wrap_add(4)))
+((a&15)|((quant.b8(d,s.wrap_add(j.wrap_sub(4)))>>6)<<4))|(((a>>4)|((quant.b8(d,s.wrap_add(j))>>6)<<4))<<8)
+}
 }
 // One quantised value of a block: round half away from zero, kept in -127 to 127 (a NaN is 0).
 fn qround(p:F32)->Int!noalloc{
@@ -222,6 +253,336 @@ let s:F32=wd*ad[b]
 acc=acc+isum.to[F32]()*s
 }
 acc
+}
+// Inner unchecked row kernel for `dot_q4_k` and the odd-row tail of `matvec_q4_k` (caller verified bounds).
+fn dot_q4_k_row(w:Bytes,at:Int,x:Buf[F32],blocks:Int)->F32!noalloc!nopanic{
+var acc:F32=0.0
+for blk in 0..blocks{
+let o=at.wrap_add(blk.wrap_mul(144))
+let base=blk.wrap_mul(256)
+let d=quant.half(quant.b8(w,o)|(quant.b8(w,o.wrap_add(1))<<8))
+let mn=quant.half(quant.b8(w,o.wrap_add(2))|(quant.b8(w,o.wrap_add(3))<<8))
+let sc_off=o.wrap_add(4)
+for j in 0..4{
+let a=quant.scale_min_k4(w,sc_off,j.wrap_mul(2))
+let b=quant.scale_min_k4(w,sc_off,j.wrap_mul(2).wrap_add(1))
+let d1=d*(a&255).to[F32]()
+let m1=mn*(a>>8).to[F32]()
+let d2=d*(b&255).to[F32]()
+let m2=mn*(b>>8).to[F32]()
+let q_off=o.wrap_add(16).wrap_add(j.wrap_mul(32))
+let x_lo=base.wrap_add(j.wrap_mul(64))
+for l in 0..32{
+let lo=quant.b8(w,q_off.wrap_add(l))&15
+acc=acc+(d1*lo.to[F32]()-m1)*x.at(x_lo.wrap_add(l),0.0)
+}
+let x_hi=x_lo.wrap_add(32)
+for l in 0..32{
+let hi=quant.b8(w,q_off.wrap_add(l))>>4
+acc=acc+(d2*hi.to[F32]()-m2)*x.at(x_hi.wrap_add(l),0.0)
+}
+}
+}
+acc
+}
+/// Fused dot product of a `Q4_K` row (144 bytes and 256 elements per block, starting at byte `at` of `w`, `blocks` blocks) against the `F32` vector `x` (at least `blocks * 256` elements).
+/// Uses the exact `F32` arithmetic of `gguf.dequant_block` (`(d * sc) * q - (dmin * m)`) and accumulates `acc = acc + w[i] * x[i]` in ascending element index order from `0.0`, so the result is
+/// bit-identical to dequantising with `gguf.dequant_block` and taking the index-order `F32` dot product, without allocating an intermediate `F32` weight buffer. Never panics: negative or
+/// out-of-range `at`/`blocks` or short `w`/`x` return `Err`.
+pub fn dot_q4_k(w:Bytes,at:Int,x:Buf[F32],blocks:Int)->Res[F32,Str]!nopanic{
+if at<0 or blocks<0{
+return err("quant.dot_q4_k: negative offset or block count")
+}
+let wlen=w.len()
+if at>wlen{
+return err("quant.dot_q4_k: offset past end of weights")
+}
+if blocks>wlen.wrap_sub(at)/144{
+return err("quant.dot_q4_k: weight buffer too short")
+}
+if blocks>x.len()/256{
+return err("quant.dot_q4_k: input vector too short")
+}
+ok(quant.dot_q4_k_row(w,at,x,blocks))
+}
+// Inner unchecked row kernel for `dot_q6_k` and the odd-row tail of `matvec_q6_k` (caller verified bounds).
+fn dot_q6_k_row(w:Bytes,at:Int,x:Buf[F32],blocks:Int)->F32!noalloc!nopanic{
+var acc:F32=0.0
+for blk in 0..blocks{
+let o=at.wrap_add(blk.wrap_mul(210))
+let base=blk.wrap_mul(256)
+let d=quant.half(quant.b8(w,o.wrap_add(208))|(quant.b8(w,o.wrap_add(209))<<8))
+for nn in 0..2{
+let ql_base=o.wrap_add(nn.wrap_mul(64))
+let qh_base=o.wrap_add(128).wrap_add(nn.wrap_mul(32))
+let sc_base=o.wrap_add(192).wrap_add(nn.wrap_mul(8))
+let x_nn=base.wrap_add(nn.wrap_mul(128))
+for is in 0..2{
+let ds=d*quant.s8(w,sc_base.wrap_add(is)).to[F32]()
+let l0_off=is.wrap_mul(16)
+for k in 0..16{
+let l=l0_off.wrap_add(k)
+let l0=quant.b8(w,ql_base.wrap_add(l))
+let h=quant.b8(w,qh_base.wrap_add(l))
+let q1=((l0&15)|((h&3)<<4)).wrap_sub(32)
+acc=acc+(ds*q1.to[F32]())*x.at(x_nn.wrap_add(l),0.0)
+}
+}
+for is in 0..2{
+let ds=d*quant.s8(w,sc_base.wrap_add(is).wrap_add(2)).to[F32]()
+let l0_off=is.wrap_mul(16)
+for k in 0..16{
+let l=l0_off.wrap_add(k)
+let l1=quant.b8(w,ql_base.wrap_add(32).wrap_add(l))
+let h=quant.b8(w,qh_base.wrap_add(l))
+let q2=((l1&15)|(((h>>2)&3)<<4)).wrap_sub(32)
+acc=acc+(ds*q2.to[F32]())*x.at(x_nn.wrap_add(32).wrap_add(l),0.0)
+}
+}
+for is in 0..2{
+let ds=d*quant.s8(w,sc_base.wrap_add(is).wrap_add(4)).to[F32]()
+let l0_off=is.wrap_mul(16)
+for k in 0..16{
+let l=l0_off.wrap_add(k)
+let l0=quant.b8(w,ql_base.wrap_add(l))
+let h=quant.b8(w,qh_base.wrap_add(l))
+let q3=((l0>>4)|(((h>>4)&3)<<4)).wrap_sub(32)
+acc=acc+(ds*q3.to[F32]())*x.at(x_nn.wrap_add(64).wrap_add(l),0.0)
+}
+}
+for is in 0..2{
+let ds=d*quant.s8(w,sc_base.wrap_add(is).wrap_add(6)).to[F32]()
+let l0_off=is.wrap_mul(16)
+for k in 0..16{
+let l=l0_off.wrap_add(k)
+let l1=quant.b8(w,ql_base.wrap_add(32).wrap_add(l))
+let h=quant.b8(w,qh_base.wrap_add(l))
+let q4=((l1>>4)|(((h>>6)&3)<<4)).wrap_sub(32)
+acc=acc+(ds*q4.to[F32]())*x.at(x_nn.wrap_add(96).wrap_add(l),0.0)
+}
+}
+}
+}
+acc
+}
+/// Fused dot product of a `Q6_K` row (210 bytes and 256 elements per block, starting at byte `at` of `w`, `blocks` blocks) against the `F32` vector `x` (at least `blocks * 256` elements).
+/// Uses the exact `F32` arithmetic of `gguf.dequant_block` (`(d * sc) * q`) and accumulates `acc = acc + w[i] * x[i]` in ascending element index order from `0.0`, so the result is bit-identical
+/// to dequantising with `gguf.dequant_block` and taking the index-order `F32` dot product, without allocating an intermediate `F32` weight buffer. Never panics: negative or out-of-range
+/// `at`/`blocks` or short `w`/`x` return `Err`.
+pub fn dot_q6_k(w:Bytes,at:Int,x:Buf[F32],blocks:Int)->Res[F32,Str]!nopanic{
+if at<0 or blocks<0{
+return err("quant.dot_q6_k: negative offset or block count")
+}
+let wlen=w.len()
+if at>wlen{
+return err("quant.dot_q6_k: offset past end of weights")
+}
+if blocks>wlen.wrap_sub(at)/210{
+return err("quant.dot_q6_k: weight buffer too short")
+}
+if blocks>x.len()/256{
+return err("quant.dot_q6_k: input vector too short")
+}
+ok(quant.dot_q6_k_row(w,at,x,blocks))
+}
+/// Fused matrix-vector product of a `rows` x (`blocks * 256`) `Q4_K` matrix (`w`, `blocks * 144` bytes per row) with `x` (`Buf[F32]`, at least `blocks * 256` elements),
+/// writing the `rows` results into `out` (`out.len() >= rows`). Processes two rows at a time to reuse each `x` load while preserving the exact per-row arithmetic and
+/// summation order of `dot_q4_k` (bit-identical to calling `dot_q4_k` on every row, with no intermediate `F32` weight buffer). Never panics: invalid dimensions or short buffers return `Err`.
+pub fn matvec_q4_k(w:Bytes,rows:Int,blocks:Int,x:Buf[F32],out:mut Buf[F32])->Res[(),Str]!nopanic{
+if rows<0 or blocks<0{
+return err("quant.matvec_q4_k: negative rows or block count")
+}
+if rows>out.len(){
+return err("quant.matvec_q4_k: output buffer too short")
+}
+if blocks>x.len()/256{
+return err("quant.matvec_q4_k: input vector too short")
+}
+if rows==0{
+return ok(())
+}
+if blocks==0{
+for r in 0..rows{
+out.put(r,0.0)
+}
+return ok(())
+}
+if blocks>w.len()/144{
+return err("quant.matvec_q4_k: weight buffer too short")
+}
+let rb=blocks.wrap_mul(144)
+if rows>w.len()/rb{
+return err("quant.matvec_q4_k: weight buffer too short")
+}
+var r=0
+while r.wrap_add(1)<rows{
+let at0=r.wrap_mul(rb)
+let at1=r.wrap_add(1).wrap_mul(rb)
+var acc0:F32=0.0
+var acc1:F32=0.0
+for blk in 0..blocks{
+let o0=at0.wrap_add(blk.wrap_mul(144))
+let o1=at1.wrap_add(blk.wrap_mul(144))
+let base=blk.wrap_mul(256)
+let d0=quant.half(quant.b8(w,o0)|(quant.b8(w,o0.wrap_add(1))<<8))
+let mn0=quant.half(quant.b8(w,o0.wrap_add(2))|(quant.b8(w,o0.wrap_add(3))<<8))
+let d1b=quant.half(quant.b8(w,o1)|(quant.b8(w,o1.wrap_add(1))<<8))
+let mn1b=quant.half(quant.b8(w,o1.wrap_add(2))|(quant.b8(w,o1.wrap_add(3))<<8))
+let sc0=o0.wrap_add(4)
+let sc1=o1.wrap_add(4)
+for j in 0..4{
+let a0=quant.scale_min_k4(w,sc0,j.wrap_mul(2))
+let b0=quant.scale_min_k4(w,sc0,j.wrap_mul(2).wrap_add(1))
+let d0_1=d0*(a0&255).to[F32]()
+let m0_1=mn0*(a0>>8).to[F32]()
+let d0_2=d0*(b0&255).to[F32]()
+let m0_2=mn0*(b0>>8).to[F32]()
+let a1=quant.scale_min_k4(w,sc1,j.wrap_mul(2))
+let b1=quant.scale_min_k4(w,sc1,j.wrap_mul(2).wrap_add(1))
+let d1_1=d1b*(a1&255).to[F32]()
+let m1_1=mn1b*(a1>>8).to[F32]()
+let d1_2=d1b*(b1&255).to[F32]()
+let m1_2=mn1b*(b1>>8).to[F32]()
+let q0=o0.wrap_add(16).wrap_add(j.wrap_mul(32))
+let q1=o1.wrap_add(16).wrap_add(j.wrap_mul(32))
+let x_lo=base.wrap_add(j.wrap_mul(64))
+for l in 0..32{
+let xv=x.at(x_lo.wrap_add(l),0.0)
+let lo0=quant.b8(w,q0.wrap_add(l))&15
+let lo1=quant.b8(w,q1.wrap_add(l))&15
+acc0=acc0+(d0_1*lo0.to[F32]()-m0_1)*xv
+acc1=acc1+(d1_1*lo1.to[F32]()-m1_1)*xv
+}
+let x_hi=x_lo.wrap_add(32)
+for l in 0..32{
+let xv=x.at(x_hi.wrap_add(l),0.0)
+let hi0=quant.b8(w,q0.wrap_add(l))>>4
+let hi1=quant.b8(w,q1.wrap_add(l))>>4
+acc0=acc0+(d0_2*hi0.to[F32]()-m0_2)*xv
+acc1=acc1+(d1_2*hi1.to[F32]()-m1_2)*xv
+}
+}
+}
+out.put(r,acc0)
+out.put(r.wrap_add(1),acc1)
+r=r.wrap_add(2)
+}
+if r<rows{
+out.put(r,quant.dot_q4_k_row(w,r.wrap_mul(rb),x,blocks))
+}
+ok(())
+}
+/// Fused matrix-vector product of a `rows` x (`blocks * 256`) `Q6_K` matrix (`w`, `blocks * 210` bytes per row) with `x` (`Buf[F32]`, at least `blocks * 256` elements),
+/// writing the `rows` results into `out` (`out.len() >= rows`). Processes two rows at a time to reuse each `x` load while preserving the exact per-row arithmetic and
+/// summation order of `dot_q6_k` (bit-identical to calling `dot_q6_k` on every row, with no intermediate `F32` weight buffer). Never panics: invalid dimensions or short buffers return `Err`.
+pub fn matvec_q6_k(w:Bytes,rows:Int,blocks:Int,x:Buf[F32],out:mut Buf[F32])->Res[(),Str]!nopanic{
+if rows<0 or blocks<0{
+return err("quant.matvec_q6_k: negative rows or block count")
+}
+if rows>out.len(){
+return err("quant.matvec_q6_k: output buffer too short")
+}
+if blocks>x.len()/256{
+return err("quant.matvec_q6_k: input vector too short")
+}
+if rows==0{
+return ok(())
+}
+if blocks==0{
+for r in 0..rows{
+out.put(r,0.0)
+}
+return ok(())
+}
+if blocks>w.len()/210{
+return err("quant.matvec_q6_k: weight buffer too short")
+}
+let rb=blocks.wrap_mul(210)
+if rows>w.len()/rb{
+return err("quant.matvec_q6_k: weight buffer too short")
+}
+var r=0
+while r.wrap_add(1)<rows{
+let at0=r.wrap_mul(rb)
+let at1=r.wrap_add(1).wrap_mul(rb)
+var acc0:F32=0.0
+var acc1:F32=0.0
+for blk in 0..blocks{
+let o0=at0.wrap_add(blk.wrap_mul(210))
+let o1=at1.wrap_add(blk.wrap_mul(210))
+let base=blk.wrap_mul(256)
+let d0=quant.half(quant.b8(w,o0.wrap_add(208))|(quant.b8(w,o0.wrap_add(209))<<8))
+let d1=quant.half(quant.b8(w,o1.wrap_add(208))|(quant.b8(w,o1.wrap_add(209))<<8))
+for nn in 0..2{
+let ql0=o0.wrap_add(nn.wrap_mul(64))
+let qh0=o0.wrap_add(128).wrap_add(nn.wrap_mul(32))
+let sc0=o0.wrap_add(192).wrap_add(nn.wrap_mul(8))
+let ql1=o1.wrap_add(nn.wrap_mul(64))
+let qh1=o1.wrap_add(128).wrap_add(nn.wrap_mul(32))
+let sc1=o1.wrap_add(192).wrap_add(nn.wrap_mul(8))
+let x_nn=base.wrap_add(nn.wrap_mul(128))
+for is in 0..2{
+let ds0=d0*quant.s8(w,sc0.wrap_add(is)).to[F32]()
+let ds1=d1*quant.s8(w,sc1.wrap_add(is)).to[F32]()
+let l0_off=is.wrap_mul(16)
+for k in 0..16{
+let l=l0_off.wrap_add(k)
+let xv=x.at(x_nn.wrap_add(l),0.0)
+let q0=((quant.b8(w,ql0.wrap_add(l))&15)|((quant.b8(w,qh0.wrap_add(l))&3)<<4)).wrap_sub(32)
+let q1=((quant.b8(w,ql1.wrap_add(l))&15)|((quant.b8(w,qh1.wrap_add(l))&3)<<4)).wrap_sub(32)
+acc0=acc0+(ds0*q0.to[F32]())*xv
+acc1=acc1+(ds1*q1.to[F32]())*xv
+}
+}
+for is in 0..2{
+let ds0=d0*quant.s8(w,sc0.wrap_add(is).wrap_add(2)).to[F32]()
+let ds1=d1*quant.s8(w,sc1.wrap_add(is).wrap_add(2)).to[F32]()
+let l0_off=is.wrap_mul(16)
+for k in 0..16{
+let l=l0_off.wrap_add(k)
+let xv=x.at(x_nn.wrap_add(32).wrap_add(l),0.0)
+let q0=((quant.b8(w,ql0.wrap_add(32).wrap_add(l))&15)|(((quant.b8(w,qh0.wrap_add(l))>>2)&3)<<4)).wrap_sub(32)
+let q1=((quant.b8(w,ql1.wrap_add(32).wrap_add(l))&15)|(((quant.b8(w,qh1.wrap_add(l))>>2)&3)<<4)).wrap_sub(32)
+acc0=acc0+(ds0*q0.to[F32]())*xv
+acc1=acc1+(ds1*q1.to[F32]())*xv
+}
+}
+for is in 0..2{
+let ds0=d0*quant.s8(w,sc0.wrap_add(is).wrap_add(4)).to[F32]()
+let ds1=d1*quant.s8(w,sc1.wrap_add(is).wrap_add(4)).to[F32]()
+let l0_off=is.wrap_mul(16)
+for k in 0..16{
+let l=l0_off.wrap_add(k)
+let xv=x.at(x_nn.wrap_add(64).wrap_add(l),0.0)
+let q0=((quant.b8(w,ql0.wrap_add(l))>>4)|(((quant.b8(w,qh0.wrap_add(l))>>4)&3)<<4)).wrap_sub(32)
+let q1=((quant.b8(w,ql1.wrap_add(l))>>4)|(((quant.b8(w,qh1.wrap_add(l))>>4)&3)<<4)).wrap_sub(32)
+acc0=acc0+(ds0*q0.to[F32]())*xv
+acc1=acc1+(ds1*q1.to[F32]())*xv
+}
+}
+for is in 0..2{
+let ds0=d0*quant.s8(w,sc0.wrap_add(is).wrap_add(6)).to[F32]()
+let ds1=d1*quant.s8(w,sc1.wrap_add(is).wrap_add(6)).to[F32]()
+let l0_off=is.wrap_mul(16)
+for k in 0..16{
+let l=l0_off.wrap_add(k)
+let xv=x.at(x_nn.wrap_add(96).wrap_add(l),0.0)
+let q0=((quant.b8(w,ql0.wrap_add(32).wrap_add(l))>>4)|(((quant.b8(w,qh0.wrap_add(l))>>6)&3)<<4)).wrap_sub(32)
+let q1=((quant.b8(w,ql1.wrap_add(32).wrap_add(l))>>4)|(((quant.b8(w,qh1.wrap_add(l))>>6)&3)<<4)).wrap_sub(32)
+acc0=acc0+(ds0*q0.to[F32]())*xv
+acc1=acc1+(ds1*q1.to[F32]())*xv
+}
+}
+}
+}
+out.put(r,acc0)
+out.put(r.wrap_add(1),acc1)
+r=r.wrap_add(2)
+}
+if r<rows{
+out.put(r,quant.dot_q6_k_row(w,r.wrap_mul(rb),x,blocks))
+}
+ok(())
 }
 // Rows `lo` to `hi` of the matrix as one buffer.
 fn rows_of(ggml:Int,w:Bytes,rb:Int,a:quant.Act,lo:Int,hi:Int)->Buf[F32]{
