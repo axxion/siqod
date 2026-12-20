@@ -1,0 +1,130 @@
+// Pure host-testable UEFI recovery boot detection helpers (R67 step 8 / I3).
+// Decodes UEFI Device Path nodes (`EFI_DEVICE_PATH_PROTOCOL`, Type=4 Media, SubType=4 File Path)
+// and UTF-16LE LoadOptions to detect `\EFI\Siqod\RECOVERY.EFI` or a `RECOVERY` load option
+// without unsafe memory access.
+fn ascii_upper(b:Int)->Int{
+if b>=97 and b<=122{b-32}else{b}
+}
+/// Case-insensitive ASCII substring search inside a UTF-16LE byte buffer (`hi == 0` for ASCII code units).
+pub fn utf16le_contains_ascii_ci(buf:List[U8],needle:Str)->Bool{
+let nlen=needle.byte_len()
+if nlen==0{
+return false
+}
+let nchars=buf.len()/2
+if nchars<nlen{
+return false
+}
+var start=0
+while start+nlen<=nchars{
+var ok_m=true
+var j=0
+while j<nlen and ok_m{
+let lo=buf[(start+j)*2].to[Int]()
+let hi=buf[(start+j)*2+1].to[Int]()
+if hi!=0 or ascii_upper(lo)!=ascii_upper(needle.byte_at(j)){
+ok_m=false
+}
+j+=1
+}
+if ok_m{
+return true
+}
+start+=1
+}
+false
+}
+/// Walk a bounded raw UEFI Device Path byte sequence and return true iff any Media File Path node
+/// (Type 0x04, SubType 0x04) contains `RECOVERY.EFI` (case-insensitive UTF-16LE).
+pub fn devpath_has_recovery_efi(raw:List[U8])->Bool{
+var off=0
+var nodes=0
+while off+4<=raw.len()and nodes<32{
+let dtype=raw[off].to[Int]()
+let sub=raw[off+1].to[Int]()
+let nlen=raw[off+2].to[Int]()|(raw[off+3].to[Int]()<<8)
+if dtype==0x7F and sub==0xFF{
+return false
+}
+if nlen<4 or off+nlen>raw.len(){
+return false
+}
+if dtype==4 and sub==4 and nlen>4{
+var payload:List[U8]=[]
+var i=4
+while i<nlen{
+payload.push(raw[off+i])
+i+=1
+}
+if utf16le_contains_ascii_ci(payload,"RECOVERY.EFI"){
+return true
+}
+}
+off+=nlen
+nodes+=1
+}
+false
+}
+fn str_to_utf16le(s:Str)->List[U8]{
+var out:List[U8]=[]
+var i=0
+while i<s.byte_len(){
+out.push(s.byte_at(i).to[U8]())
+out.push(0)
+i+=1
+}
+out.push(0)
+out.push(0)
+out
+}
+fn make_filepath_node(path:Str)->List[U8]{
+let u16=str_to_utf16le(path)
+let nlen=4+u16.len()
+var out:List[U8]=[4,4,(nlen&0xFF).to[U8](),((nlen>>8)&0xFF).to[U8]()]
+for b in u16{
+out.push(b)
+}
+out
+}
+test"recovery: detects RECOVERY.EFI in UEFI File Path device path node (case-insensitive)"{
+var dp=make_filepath_node("\\EFI\\Siqod\\RECOVERY.EFI")
+dp.push(0x7F)
+dp.push(0xFF)
+dp.push(4)
+dp.push(0)
+assert devpath_has_recovery_efi(dp)
+var dp_lower=make_filepath_node("\\efi\\siqod\\recovery.efi")
+dp_lower.push(0x7F)
+dp_lower.push(0xFF)
+dp_lower.push(4)
+dp_lower.push(0)
+assert devpath_has_recovery_efi(dp_lower)
+var dp_norm=make_filepath_node("\\EFI\\BOOT\\BOOTX64.EFI")
+dp_norm.push(0x7F)
+dp_norm.push(0xFF)
+dp_norm.push(4)
+dp_norm.push(0)
+assert not devpath_has_recovery_efi(dp_norm)
+}
+test"recovery: handles multi-node device paths, truncation, zero-length nodes, and load options"{
+// Leading non-file node (ACPI 2,1 len 8) + file path node + end node
+var dp:List[U8]=[2,1,8,0,0,0,0,0]
+for b in make_filepath_node("\\EFI\\Siqod\\RECOVERY.EFI"){
+dp.push(b)
+}
+dp.push(0x7F)
+dp.push(0xFF)
+dp.push(4)
+dp.push(0)
+assert devpath_has_recovery_efi(dp)
+// Truncated and zero-length malformed nodes never trap and return false
+assert not devpath_has_recovery_efi([])
+assert not devpath_has_recovery_efi([4,4,0,0])
+assert not devpath_has_recovery_efi([4,4,2,0])
+assert not devpath_has_recovery_efi([4,4,99,0,1,2])
+// UTF-16LE load options detection
+assert utf16le_contains_ascii_ci(str_to_utf16le("RECOVERY"),"RECOVERY")
+assert utf16le_contains_ascii_ci(str_to_utf16le("--mode=recovery"),"RECOVERY")
+assert not utf16le_contains_ascii_ci(str_to_utf16le("normal"),"RECOVERY")
+assert not utf16le_contains_ascii_ci([0x52,0x01,0x45,0x00],"RE")
+}

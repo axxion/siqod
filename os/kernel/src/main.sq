@@ -54,6 +54,7 @@ use pkg.fs_live
 use pkg.crash_live
 use pkg.panic_hook
 use klog.persist
+use pkg.recovery_live
 use hw_model.pic_apic
 use hw_model.dev_policy
 use hw_model.hda
@@ -236,6 +237,8 @@ const GS_PERSIST_KLOG_PA:Int=430
 const GS_PANIC_IN_PROGRESS:Int=431
 // H4 (Intel HDA audio): GS_* range 425..429
 const GS_HDA_STATE_PA:Int=425
+// R67 step 8 (I3): recovery mode flag in assigned range GS 450..454
+const GS_RECOVERY_MODE:Int=450
 const PSTACK_BASE:Int=256
 const PSTACK_STRIDE:Int=14
 const SLICE_BYTES:U64=2097152
@@ -1156,11 +1159,13 @@ b.finish().text().unwrap_or("")
 const ESP_SLOT_TESTCA:Int=41
 /// Slots of the preload table (`preload_esp_elfs`, three words each); the highest slot in use is 44 (`esp_slot_for`). `compiler/tests/os_slot_tables.rs` keeps the names, slots and this number consistent.
 const ESP_SLOTS:Int=46
+/// I3: the recovery shell (`recovery.elf`) is preloaded even when `init.elf` is missing.
+const ESP_SLOT_RECOVERY:Int=37
 fn esp_slot_for(name:Str)->Int{
-if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else if name=="ui_demo"{14}else if name=="display_srv"{15}else if name=="win_client"{16}else if name=="desktop_srv"{17}else if name=="desktop_cli"{18}else if name=="agent_gate_demo"{19}else if name=="agent_a"{20}else if name=="agent_b"{21}else if name=="agent_sup"{22}else if name=="notify_srv"{23}else if name=="notify_cli"{24}else if name=="dhcp"{39}else if name=="httpget"{40}else if name=="virtio_blk_srv"{31}else if name=="drv_test"{32}else if name=="ws_agent_a"{42}else if name=="ws_agent_b"{43}else if name=="audio_demo"{29}else{-1}
+if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else if name=="ui_demo"{14}else if name=="display_srv"{15}else if name=="win_client"{16}else if name=="desktop_srv"{17}else if name=="desktop_cli"{18}else if name=="agent_gate_demo"{19}else if name=="agent_a"{20}else if name=="agent_b"{21}else if name=="agent_sup"{22}else if name=="notify_srv"{23}else if name=="notify_cli"{24}else if name=="dhcp"{39}else if name=="httpget"{40}else if name=="virtio_blk_srv"{31}else if name=="drv_test"{32}else if name=="ws_agent_a"{42}else if name=="ws_agent_b"{43}else if name=="audio_demo"{29}else if name=="recovery"{37}else{-1}
 }
 fn esp_name_for(slot:Int)->Str{
-if slot==0{"init"}else if slot==1{"shell"}else if slot==2{"ls"}else if slot==3{"cat"}else if slot==4{"echo"}else if slot==5{"wc"}else if slot==6{"grep"}else if slot==7{"ping"}else if slot==8{"dns"}else if slot==9{"tcp"}else if slot==10{"sec_bad"}else if slot==11{"hello"}else if slot==12{"sec_nocap"}else if slot==13{"sec_ro"}else if slot==14{"ui_demo"}else if slot==15{"display_srv"}else if slot==16{"win_client"}else if slot==17{"desktop_srv"}else if slot==18{"desktop_cli"}else if slot==19{"agent_gate_demo"}else if slot==20{"agent_a"}else if slot==21{"agent_b"}else if slot==22{"agent_sup"}else if slot==23{"notify_srv"}else if slot==24{"notify_cli"}else if slot==39{"dhcp"}else if slot==40{"httpget"}else if slot==31{"virtio_blk_srv"}else if slot==32{"drv_test"}else if slot==42{"ws_agent_a"}else if slot==43{"ws_agent_b"}else if slot==29{"audio_demo"}else{""}
+if slot==0{"init"}else if slot==1{"shell"}else if slot==2{"ls"}else if slot==3{"cat"}else if slot==4{"echo"}else if slot==5{"wc"}else if slot==6{"grep"}else if slot==7{"ping"}else if slot==8{"dns"}else if slot==9{"tcp"}else if slot==10{"sec_bad"}else if slot==11{"hello"}else if slot==12{"sec_nocap"}else if slot==13{"sec_ro"}else if slot==14{"ui_demo"}else if slot==15{"display_srv"}else if slot==16{"win_client"}else if slot==17{"desktop_srv"}else if slot==18{"desktop_cli"}else if slot==19{"agent_gate_demo"}else if slot==20{"agent_a"}else if slot==21{"agent_b"}else if slot==22{"agent_sup"}else if slot==23{"notify_srv"}else if slot==24{"notify_cli"}else if slot==39{"dhcp"}else if slot==40{"httpget"}else if slot==31{"virtio_blk_srv"}else if slot==32{"drv_test"}else if slot==42{"ws_agent_a"}else if slot==43{"ws_agent_b"}else if slot==29{"audio_demo"}else if slot==37{"recovery"}else{""}
 }
 /// `\SQDIR001\<name>.elf` on the ESP, else `\EFI\Siqod\SQDIR001\<name>.elf`: the non-destructive installer (`os/tools/install.sq`) puts
 /// the programs there when it shares an ESP with another system, so a dual-boot disk reaches the shell without an extra virtio-blk disk.
@@ -1181,9 +1186,11 @@ tbl.offset(k).write(0)
 k+=1
 }
 var idx=0
+var missing_init=false
 while idx<ESP_SLOTS{
 let nm=esp_name_for(idx)
-if nm==""{
+// without `init.elf` only the recovery shell is still worth loading
+if nm=="" or(missing_init and idx!=ESP_SLOT_RECOVERY){
 idx+=1
 continue
 }
@@ -1222,7 +1229,7 @@ print("[WARN] ESP_ELF_SKIP prog={nm} sz={sz} reason={elf_loader.esp_skip_reason(
 }
 err(_)=>{
 if idx==0{
-return tbl
+missing_init=true
 }
 }
 }
@@ -2347,6 +2354,16 @@ return write_len
 // R65 step 1: reboot (51) and power off (52); the `KIND_POWER` check above is the only gate (init and shell hold it, nobody else)
 if op==51 or op==52{
 let rc=power_live.dispatch_doorbell(gs.offset(GS_POWER_PA).read_volatile(),op==52,vblk_bar0,vblk_dma,gs.offset(GS_KERN_CR3).read_volatile(),cur_cr3,gs.offset(GS_FB_STATE).read_volatile(),gs.offset(GS_LAPIC_BASE).read_volatile(),gs.offset(GS_X2APIC).read_volatile()!=0,if gs.offset(GS_INPUT_Q_PA).read_volatile()!=0{Ptr.from_addr(gs.offset(GS_INPUT_Q_PA).read_volatile()).offset(ui_live.INQ_XHCI_STATE_PA).read_volatile()}else{0})
+h.offset(1).write_volatile(rc)
+return write_len
+}
+// R67 step 8 (I3): recovery mode disk inspection and repair ops (81=fsck, 82=scrub, 83=snapshots/export, 84=rollback)
+if op>=81 and op<=84{
+let has_rec_w=cspace_has(gs,cur_pid,cspace.KIND_RECOVERY,cspace.OBJ_ANY,2)
+let kern_cr3_r=gs.offset(GS_KERN_CR3).read_volatile()
+x86.write_cr3(kern_cr3_r)
+let rc=recovery_live.dispatch_doorbell(op,ipc_pa,vblk_bar0,vblk_dma,has_rec_w)
+x86.write_cr3(cur_cr3)
 h.offset(1).write_volatile(rc)
 return write_len
 }
@@ -3484,6 +3501,10 @@ let esp_flags=dev_policy_live.read_esp_flags()
 let flag_iommu_on=uefi.read_file("\\SQDIR001\\IOMMU.ON").is_ok()
 let flag_iommu_tst=uefi.read_file("\\SQDIR001\\IOMMU.TST").is_ok()
 let flag_strict=uefi.read_file("\\SQDIR001\\STRICT.ON").is_ok()
+// R67 step 8 (I3): Detect recovery mode (`\SQDIR001\RECOVERY.ON`, `\EFI\Siqod\RECOVERY.EFI`, or `RECOVERY` load options)
+let rec_boot=recovery_live.detect_recovery_boot()
+let flag_recovery=rec_boot.0
+let recovery_reason=rec_boot.1
 // R65 test hook: a first byte '1'..'9' in `\SQDIR001\REBOOT.TST` makes the reboot sequence skip that many leading methods (exercises the fallbacks), 'U' forces the S5-unknown path
 let power_skip:Int=match uefi.read_file("\\SQDIR001\\REBOOT.TST"){
 ok(tb)=>if tb.len()>0 and tb[0]>=48 and tb[0]<=57{(tb[0]-48).to[Int]()}else if tb.len()>0 and tb[0]==85{100}else{0}
@@ -3567,6 +3588,9 @@ com1_println(gl)
 }
 if fb_state.offset(fb_console.FB_BASE).read_volatile()!=0{
 com1_println(cache_probe.describe_fb(fb_state.offset(fb_console.FB_BASE).read_volatile(),x86.read_cr3()))
+}
+if flag_recovery{
+log_both(fb_state,"RECOVERY_MODE_ACTIVE reason={recovery_reason}")
 }
 fb_console.fb_set_stage(fb_state,1,"STAGE 01/10 EARLY_IDT")
 // P2: Install early gs_block + IDT BEFORE PCI/ACPI/NVMe/AHCI/xHCI probes so any fault renders on screen!
@@ -3654,8 +3678,9 @@ log_both(fb_state,"[WARN] ESP_ELF_SKIP prog={esp_name_for(esp_i)} sz={esp_sz} re
 esp_i+=1
 }
 if virtio_bar0==0{
-if esp_tbl.offset(0).read()==0{
-log_both(fb_state,"[ERR] ESP_MISSING_ELF:\\SQDIR001\\init.elf (no virtio-blk and no ESP init)")
+let req_slot=if flag_recovery{37}else{0}
+if esp_tbl.offset(req_slot*3).read()==0{
+log_both(fb_state,"[ERR] ESP_MISSING_ELF:\\SQDIR001\\{esp_name_for(req_slot)}.elf (no virtio-blk and no ESP binary)")
 qemu_exit(EXIT_FAIL_ESP_MISSING)
 }
 log_both(fb_state,"ESP_ELF_LOAD_OK")
@@ -3786,13 +3811,14 @@ let kern_cr3=buddy.alloc(mut pm,0).unwrap()
 copy_page(kern_cr3,old_cr3)
 let kp_ptr:Ptr[U64]=Ptr.from_addr(kern_cr3)
 kp_ptr.offset(pml4.pml4_idx(HHDM_GUARD_TEST_VA)).write(hhdm_pdpt|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE)
-// Load real compiled `--target x86_64-none` `init` ELF64 from VirtIO-blk `"SQDIR001"`!
+// Load real compiled `--target x86_64-none` `init` (or `recovery` in recovery mode) ELF64!
 let init_ipc_pa=buddy.alloc(mut pm,0).unwrap()
 zero_page(init_ipc_pa)
-let elf_loaded=match load_prog_any(mut pm,old_cr3,hhdm_pdpt,virtio_bar0,dma_pa,esp_tbl.addr(),"init",init_ipc_pa){
+let boot_prog=if flag_recovery{"recovery"}else{"init"}
+let elf_loaded=match load_prog_any(mut pm,old_cr3,hhdm_pdpt,virtio_bar0,dma_pa,esp_tbl.addr(),boot_prog,init_ipc_pa){
 ok(t)=>t
 err(e)=>{
-com1_println("[ERR] init ELF64 disk load failed: {e}")
+com1_println("[ERR] {boot_prog} ELF64 load failed: {e}")
 qemu_exit(EXIT_FAIL_ELF)
 return
 }
@@ -3800,7 +3826,7 @@ return
 let init_cr3=elf_loaded.0
 let init_entry=elf_loaded.1
 let init_stack_top=elf_loaded.2
-com1_println("[2 INFO] init ELF64 loaded from SQDIR001: entry=0x{init_entry.hex()}")
+com1_println("[2 INFO] {boot_prog} ELF64 loaded from SQDIR001: entry=0x{init_entry.hex()}")
 let p1_cr3=build_process_pml4(mut pm,old_cr3,hhdm_pdpt,programs.build_proc1_fault_bin(),"",0).unwrap()
 let gdt_tss_page=buddy.alloc(mut pm,0).unwrap()
 zero_page(gdt_tss_page)
@@ -3960,6 +3986,7 @@ gs_block.offset(drv_live.GS_DRV_DMA_PT_PA).write(drv_dma_pt_pa)
 gs_block.offset(drv_live.GS_DRV_IN_CALL).write(0)
 gs_block.offset(drv_live.GS_DRV_CALLER_SAVE_PA).write(drv_caller_save_pa)
 gs_block.offset(GS_HDA_STATE_PA).write(hda_state_pa)
+gs_block.offset(GS_RECOVERY_MODE).write(if flag_recovery{1}else{0})
 if ps2_present{
 let _=ui_live.init_ps2_mouse_safe()
 }
@@ -3967,6 +3994,14 @@ gs_block.offset(PCB1_BASE+PCB_CR3).write(p1_cr3)
 gs_block.offset(PCB1_BASE+PCB_RIP).write(programs.USER_CODE_VA)
 gs_block.offset(PCB1_BASE+PCB_RSP).write(programs.USER_STACK_TOP_VA)
 gs_block.offset(PCB1_BASE+PCB_RFLAGS).write(user_frame.RFLAGS_USER_DEFAULT)
+if flag_recovery{
+// R67 step 8 (I3): least-privilege recovery shell CSpace (console + input + power + RO fs + recovery ops; NO net/exec/fb/derive)
+let _=cspace_mint_slot(gs_block,6,cspace.KIND_CONSOLE,0,2)
+let _=cspace_mint_slot(gs_block,6,cspace.KIND_INPUT,0,1)
+let _=cspace_mint_slot(gs_block,6,cspace.KIND_POWER,0,2)
+let _=cspace_mint_slot(gs_block,6,cspace.KIND_FS,cspace.OBJ_ANY,1)
+let _=cspace_mint_slot(gs_block,6,cspace.KIND_RECOVERY,cspace.OBJ_ANY,3)
+}else{
 // T2/T3: Lower `init` (PID 6) root capabilities from policy (zero silent drops!) + EXEC derivation root
 let p6_cs=policy.lower_effects([
 policy.EffectSpec.FsWrite("/dev/console"),
@@ -4000,6 +4035,7 @@ let _=cspace_mint_slot(gs_block,6,cspace.KIND_DMA,dst.offset(drv_live.DS_DMA_TAG
 let _=cspace_mint_slot(gs_block,6,cspace.KIND_PCI_DEV,virtio_bdf,3|16)
 }
 com1_println("CSPACE_INIT_SLOTS used={cspace_used(gs_block,6)} of {CS_SLOTS}")
+}
 // T4 self-test: verify real generation check on handles + channel EAGAIN backpressure (never overwrite!)
 let h_test=cspace_mint_slot(gs_block,15,cspace.KIND_CHANNEL,0,3)
 let h_dec=cspace.decode_handle(h_test)
@@ -4090,6 +4126,7 @@ cr4=cr4|0x00000600
 x86.write_cr4(cr4)
 x86.write_cr0((x86.read_cr0()&~0xC)|0x2)
 com1_println("[3 INFO] CR4 hardened: 0x{cr4.hex()}, @naked lstar_entry=0x{x86.fn_addr(lstar_entry).hex()}")
+if not flag_recovery{
 // P1: Soft-fail VirtIO-net on real PCs without virtio-net (print NET_NONE and continue to shell!)
 fb_console.fb_set_stage(fb_state,8,"STAGE 08/10 NET_PROBE")
 let rng_probe=net_live.init_net_rng()
@@ -4158,6 +4195,9 @@ qemu_exit(EXIT_FAIL_SCHED)
 }else{
 gs_block.offset(GS_SCHED_OK).write_volatile(1)
 log_both(fb_state,"SCHED_QOS_AGING_OK")
+}
+}else{
+fb_console.fb_set_stage(fb_state,10,"STAGE 10/10 RECOVERY")
 }
 // Arm syscall/sysretq with `@naked fn lstar_entry()` and `IA32_FMASK = 0x40700` (clears AC+DF+IF+TF)!
 let efer=x86.rdmsr(user_frame.MSR_EFER)

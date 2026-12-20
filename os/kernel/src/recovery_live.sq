@@ -1,0 +1,323 @@
+// R67 step 8 (I3): Live Ring 0 recovery boot detection and least-privilege disk repair doorbell ops (81..84).
+//
+// Boot detection (pre-ExitBootServices):
+//   1. `\SQDIR001\RECOVERY.ON` flag file on the ESP -> recovery mode (`flag_file`)
+//   2. `EFI_LOADED_IMAGE_PROTOCOL.file_path` containing `RECOVERY.EFI` -> recovery mode (`recovery_efi`)
+//   3. `EFI_LOADED_IMAGE_PROTOCOL.load_options` containing `RECOVERY` -> recovery mode (`load_options`)
+//
+// Doorbell ops (gated by `KIND_RECOVERY` in `cspace.op_required`):
+//   81: fsck (strictly read-only `GatedStagedDev`)
+//   82: scrub (l0=0 report-only strictly read-only; l0=1 `--repair` behind `PartitionGate` + `virtio_blk_flush`)
+//   83: snapshots list (l0=0) / read-only export metadata (l0=1)
+//   84: rollback <snap_name> (`cas_fs2_ops.rollback_snapshot` behind `PartitionGate` + `virtio_blk_flush`)
+use std.bytebuf
+use std.uefi
+use boot_parse.recovery
+use cas_fs.block_dev
+use cas_fs.cas_fs2
+use cas_fs.cas_fs2_fsck
+use cas_fs.cas_fs2_ops
+use cas_fs.cas_fs2_scrub
+use cas_fs.gated_dev
+use cas_fs.vfs
+use hw_model.partition_gate
+use kernel_core.syscall
+use pkg.fs_live
+use pkg.phase6_ipc
+fn read_devpath_bytes(addr:U64)->List[U8]!unsafe{
+unsafe{
+var out:List[U8]=[]
+if addr==0{
+return out
+}
+let p:Ptr[U8]=Ptr.from_addr(addr)
+var off=0
+var nodes=0
+while off+4<=512 and nodes<32{
+let dtype=p.offset(off).read_volatile()
+let sub=p.offset(off+1).read_volatile()
+let lo=p.offset(off+2).read_volatile()
+let hi=p.offset(off+3).read_volatile()
+let nlen=lo.to[Int]()|(hi.to[Int]()<<8)
+out.push(dtype)
+out.push(sub)
+out.push(lo)
+out.push(hi)
+if dtype==0x7F and sub==0xFF{
+break
+}
+if nlen<4 or off+nlen>512{
+break
+}
+var i=4
+while i<nlen{
+out.push(p.offset(off+i).read_volatile())
+i+=1
+}
+off+=nlen
+nodes+=1
+}
+out
+}
+}
+fn read_opt_bytes(addr:U64,sz:U32)->List[U8]!unsafe{
+unsafe{
+var out:List[U8]=[]
+if addr==0 or sz<2{
+return out
+}
+let lim=if sz>512{512}else{sz.to[Int]()}
+let p:Ptr[U8]=Ptr.from_addr(addr)
+var i=0
+while i<lim{
+out.push(p.offset(i).read_volatile())
+i+=1
+}
+out
+}
+}
+/// Detect before `ExitBootServices` whether this boot must enter least-privilege recovery mode.
+/// Hook for A/B slot loaders (I1): if both slots are corrupt, load `\EFI\Siqod\RECOVERY.EFI`
+/// (or pass UTF-16LE `RECOVERY` in `LoadOptions`, or place `\SQDIR001\RECOVERY.ON`).
+pub fn detect_recovery_boot()->(Bool,Str)!unsafe{
+unsafe{
+if uefi.read_file("\\SQDIR001\\RECOVERY.ON").is_ok(){
+return(true,"flag_file")
+}
+match uefi.loaded_image(){
+ok(li)=>{
+if li.file_path!=0{
+let dp=read_devpath_bytes(li.file_path)
+if recovery.devpath_has_recovery_efi(dp){
+return(true,"recovery_efi")
+}
+}
+if li.load_options!=0 and li.load_options_size>=2{
+let opts=read_opt_bytes(li.load_options,li.load_options_size)
+if recovery.utf16le_contains_ascii_ci(opts,"RECOVERY"){
+return(true,"load_options")
+}
+}
+}
+err(_)=>{}
+}
+(false,"normal")
+}
+}
+fn read_str_at(phys:U64,len:Int)->Str!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(phys)
+var b=bytebuf.new()
+var i=0
+while i<len{
+b.push(p.offset(i).read_volatile().to[Int]())
+i+=1
+}
+b.finish().text().unwrap_or("")
+}
+}
+fn write_ipc_text(ipc_pa:U64,s:Str)->U64!unsafe{
+let bs=s.to_bytes()
+let n=syscall.clamp_ipc_out(64,bs.len())
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(ipc_pa+64)
+var i=0
+while i<n{
+p.offset(i).write_volatile(bs.byte_at(i).to[U8]())
+i+=1
+}
+}
+n.to[U64]()
+}
+fn mount_ro_or_salvage(dev:gated_dev.GatedStagedDev)->Res[cas_fs2.Fs2,Str]{
+match cas_fs2.mount(dev){
+ok(fs2)=>ok(fs2)
+err(e)=>{
+let k=block_dev.err_kind(e)
+if k==block_dev.K_IO or k==block_dev.K_CORRUPT{
+cas_fs2.mount_salvage(dev)
+}else{
+err(e)
+}
+}
+}
+}
+fn open_casfs2_window(vblk_bar0:U64,vblk_dma:U64)->Res[(partition_gate.PartitionGate,List[Bytes]),Str]!ring0!unsafe{
+if vblk_bar0==0{
+return err("no virtio-blk device")
+}
+let gate=fs_live.virtio_fs_gate(vblk_bar0,vblk_dma)?
+if not partition_gate.gate_holds_fs(gate,gated_dev.FS2_WINDOW_SECTORS.to[U64]()){
+return err("gate window smaller than cas_fs2")
+}
+let blocks=fs_live.read_virtio_window(vblk_bar0,vblk_dma,gate.first_lba,gated_dev.FS2_WINDOW_SECTORS)?
+ok((gate,blocks))
+}
+fn b01(v:Bool)->Int{
+if v{1}else{0}
+}
+fn ok_bad(v:Bool)->Str{
+if v{"ok"}else{"bad"}
+}
+/// Dispatch recovery doorbell ops 81..84 on `ipc_pa` (caller already verified `KIND_RECOVERY` via `cspace.op_required`).
+pub fn dispatch_doorbell(op:U64,ipc_pa:U64,vblk_bar0:U64,vblk_dma:U64,has_write_cap:Bool)->U64!ring0!unsafe{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(ipc_pa)
+let l0=h.offset(2).read_volatile()
+let l1=h.offset(3).read_volatile()
+// Op 81: read-only fsck
+if op==81{
+let pair=match open_casfs2_window(vblk_bar0,vblk_dma){
+ok(x)=>x
+err(e)=>return write_ipc_text(ipc_pa,"FSCK_ERR {e}")
+}
+let dev=match gated_dev.new_gated_staged(pair.0,pair.1,true){
+ok(d)=>d
+err(e)=>return write_ipc_text(ipc_pa,"FSCK_ERR {e}")
+}
+let rep=cas_fs2_fsck.fsck(dev)
+let tag=if not rep.ok{"FSCK_ERR"}else if rep.strict_ok{"FSCK_OK"}else{"FSCK_DEGRADED"}
+var msg="{tag} strict={b01(rep.strict_ok)} gen={rep.generation} hdr={rep.hdr_valid}/4 ub={rep.ub_live_copies}/4 rootA={ok_bad(rep.root_a_ok)} rootB={ok_bad(rep.root_b_ok)} files={rep.live_files} blobs={rep.blobs_checked} snaps={rep.snapshots_checked} err={rep.errors.len()} warn={rep.warnings.len()}"
+if rep.errors.len()>0{
+msg=msg+" first_err={rep.errors[0]}"
+}else if rep.warnings.len()>0{
+msg=msg+" first_warn={rep.warnings[0]}"
+}
+return write_ipc_text(ipc_pa,msg)
+}
+// Op 82: scrub (l0 == 0 report-only strictly read-only; l0 == 1 explicit --repair)
+if op==82{
+if l0!=0 and l0!=1{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let do_repair=l0==1
+if do_repair and not has_write_cap{
+return phase6_ipc.IPC_ERR_EACCES
+}
+let pair=match open_casfs2_window(vblk_bar0,vblk_dma){
+ok(x)=>x
+err(e)=>return write_ipc_text(ipc_pa,"SCRUB_ERR {e}")
+}
+if not do_repair{
+var dev=match gated_dev.new_gated_staged(pair.0,pair.1,true){
+ok(d)=>d
+err(e)=>return write_ipc_text(ipc_pa,"SCRUB_ERR {e}")
+}
+var fs2=match mount_ro_or_salvage(dev){
+ok(f)=>f
+err(e)=>return write_ipc_text(ipc_pa,"SCRUB_ERR {e}")
+}
+let rep=match cas_fs2_scrub.scrub(mut dev,mut fs2){
+ok(r)=>r
+err(e)=>return write_ipc_text(ipc_pa,"SCRUB_ERR {e}")
+}
+let clean=cas_fs2_scrub.scrub_clean(rep)
+let msg="SCRUB_REPORT clean={b01(clean)} hdr_bad={rep.hdr_unrepairable} ub_bad={rep.ub_unrepairable} rootA={ok_bad(rep.root_a_ok)} rootB={ok_bad(rep.root_b_ok)} snap_bad={rep.snap_roots_unrepairable} blobs={rep.blobs_ok}/{rep.blobs_checked} corrupt={rep.blobs_corrupt} io={rep.blobs_io}"
+return write_ipc_text(ipc_pa,msg)
+}
+var staged=match gated_dev.new_gated_staged(pair.0,pair.1,false){
+ok(d)=>d
+err(e)=>return write_ipc_text(ipc_pa,"SCRUB_ERR {e}")
+}
+var fs2=match cas_fs2.mount_rw(mut staged){
+ok(f)=>f
+err(e)=>return write_ipc_text(ipc_pa,"SCRUB_ERR {e}")
+}
+let rep=match cas_fs2_scrub.scrub(mut staged,mut fs2){
+ok(r)=>r
+err(e)=>return write_ipc_text(ipc_pa,"SCRUB_ERR {e}")
+}
+match fs_live.replay_virtio_ops(vblk_bar0,vblk_dma,pair.0,staged.ops){
+ok(_)=>{}
+err(e)=>return write_ipc_text(ipc_pa,"SCRUB_ERR {e}")
+}
+let clean=cas_fs2_scrub.scrub_clean(rep)
+let wops=gated_dev.write_op_count(staged.ops)
+let msg="SCRUB_REPAIR clean={b01(clean)} hdr_fix={rep.hdr_repaired} ub_fix={rep.ub_repaired} rootA_fix={b01(rep.root_a_repaired)} rootB_fix={b01(rep.root_b_repaired)} snap_fix={rep.snap_roots_repaired} blobs={rep.blobs_ok}/{rep.blobs_checked} writes={wops}"
+return write_ipc_text(ipc_pa,msg)
+}
+// Op 83: read-only snapshots list (l0 == 0) or read-only export metadata (l0 == 1)
+if op==83{
+if l0!=0 and l0!=1{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let pair=match open_casfs2_window(vblk_bar0,vblk_dma){
+ok(x)=>x
+err(e)=>return write_ipc_text(ipc_pa,"REC_ERR {e}")
+}
+let dev=match gated_dev.new_gated_staged(pair.0,pair.1,true){
+ok(d)=>d
+err(e)=>return write_ipc_text(ipc_pa,"REC_ERR {e}")
+}
+let fs2=match mount_ro_or_salvage(dev){
+ok(f)=>f
+err(e)=>return write_ipc_text(ipc_pa,"REC_ERR {e}")
+}
+if l0==0{
+if fs2.snapshots.is_empty(){
+return write_ipc_text(ipc_pa,"SNAPS_NONE gen={fs2.generation}")
+}
+var msg="SNAPS_OK gen={fs2.generation} count={fs2.snapshots.len()}"
+for s in fs2.snapshots{
+msg=msg+" {s.name}@g{s.gen}({s.entry_count})"
+}
+return write_ipc_text(ipc_pa,msg)
+}
+if l1>128{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let raw_p=if l1>0{read_str_at(ipc_pa+64,l1.to[Int]())}else{""}
+if raw_p==""or raw_p=="/"or raw_p=="*"{
+var msg="EXPORT_LIST count={fs2.entries.len()}"
+for e in fs2.entries{
+let hx=e.digest.hex()
+let short_hx=if hx.byte_len()>=12{hx[0..12]}else{hx}
+msg=msg+" {e.name}:{e.byte_len}:{short_hx}"
+}
+return write_ipc_text(ipc_pa,msg)
+}
+let norm_p=match vfs.vfs_normalize_path("/",raw_p){
+ok(p)=>p
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+for e in fs2.entries{
+if e.name==raw_p or e.name==norm_p{
+return write_ipc_text(ipc_pa,"EXPORT_FILE name={e.name} size={e.byte_len} sha256={e.digest.hex()}")
+}
+}
+return phase6_ipc.IPC_ERR_ENOENT
+}
+// Op 84: rollback <snap_name> (behind PartitionGate + virtio_blk_flush)
+if op==84{
+if not has_write_cap{
+return phase6_ipc.IPC_ERR_EACCES
+}
+if l0==0 or l0>64{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let snap_name=read_str_at(ipc_pa+64,l0.to[Int]())
+let pair=match open_casfs2_window(vblk_bar0,vblk_dma){
+ok(x)=>x
+err(e)=>return write_ipc_text(ipc_pa,"ROLLBACK_ERR {e}")
+}
+var staged=match gated_dev.new_gated_staged(pair.0,pair.1,false){
+ok(d)=>d
+err(e)=>return write_ipc_text(ipc_pa,"ROLLBACK_ERR {e}")
+}
+var fs2=match cas_fs2.mount_rw(mut staged){
+ok(f)=>f
+err(e)=>return write_ipc_text(ipc_pa,"ROLLBACK_ERR {e}")
+}
+match cas_fs2_ops.rollback_snapshot(mut staged,mut fs2,snap_name){
+ok(_)=>{}
+err(e)=>return write_ipc_text(ipc_pa,"ROLLBACK_ERR {e}")
+}
+match fs_live.replay_virtio_ops(vblk_bar0,vblk_dma,pair.0,staged.ops){
+ok(_)=>{}
+err(e)=>return write_ipc_text(ipc_pa,"ROLLBACK_ERR {e}")
+}
+return write_ipc_text(ipc_pa,"ROLLBACK_OK snap={snap_name} gen={fs2.generation} files={fs2.entries.len()}")
+}
+phase6_ipc.IPC_ERR_ENOSYS
+}
+}

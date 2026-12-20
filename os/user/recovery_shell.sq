@@ -1,0 +1,228 @@
+// SiqodOS Ring 3 least-privilege recovery shell (`--target x86_64-none --base 0x8000400000`, R67 step 8 / I3).
+// Holds ONLY console, input, power (reboot/shutdown), read-only FS, and recovery ops (81..84).
+// Zero network, zero exec, zero framebuffer/surface/clipboard/agent capabilities, zero RIGHT_DERIVE.
+// Commands:
+//   help | fsck | scrub [--repair] | snapshots | rollback <name> | export [path] | ls | cat <file> | capcheck | reboot | shutdown | exit [code]
+use std.bytebuf
+const IPC:U64=0x0000008000FF0000
+const ENOENT:U64=0xFFFFFFFFFFFFFFFE
+const EAGAIN:U64=0xFFFFFFFFFFFFFFF5
+const EACCES:U64=0xFFFFFFFFFFFFFFF3
+const ERR_FLOOR:U64=0xFFFFFFFFFFFF0000
+fn ipc_write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_read_str(off:U64,len:Int)->Str!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var b=bytebuf.new()
+var i=0
+while i<len and i<512{
+b.push(p.offset(i).read_volatile().to[Int]())
+i+=1
+}
+b.finish().text().unwrap_or("")
+}
+}
+fn ipc_call_raw(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn ipc_call_str(op:U64,s0:Str,s1:Str)->U64!unsafe!io{
+ipc_write_str(64,s0)
+ipc_write_str(256,s1)
+ipc_call_raw(op,s0.byte_len().to[U64](),s1.byte_len().to[U64]())
+}
+fn split_words(line:Str)->List[Str]{
+var out:List[Str]=[]
+var i=0
+let n=line.byte_len()
+while i<n{
+while i<n and line.byte_at(i)==32{
+i+=1
+}
+if i>=n{
+break
+}
+var b=bytebuf.new()
+while i<n and line.byte_at(i)!=32{
+b.push(line.byte_at(i))
+i+=1
+}
+out.push(b.finish().text().unwrap_or(""))
+}
+out
+}
+fn parse_small_uint(s:Str)->Int{
+var acc=0
+var i=0
+while i<s.byte_len(){
+let c=s.byte_at(i)
+if c<48 or c>57{
+return 0
+}
+if acc>25{
+return 255
+}
+acc=acc*10+(c-48)
+if acc>255{
+return 255
+}
+i+=1
+}
+acc
+}
+fn read_kbd_line()->Opt[Str]!unsafe!io{
+var klen:U64=EAGAIN
+var retries=0
+while klen==EAGAIN and retries<2000{
+klen=ipc_call_raw(5,0,0)
+if klen==EAGAIN{
+let _=ipc_call_raw(10,0,0)
+retries+=1
+}
+}
+if klen==0 or klen>=192{
+return none
+}
+some(ipc_read_str(64,klen.to[Int]()))
+}
+fn print_ipc_reply(rc:U64,err_tag:Str)!unsafe!io{
+if rc>=ERR_FLOOR{
+io.print(err_tag)
+}else{
+io.print(ipc_read_str(64,rc.to[Int]()))
+}
+}
+@arena(1048576)
+fn main()!unsafe!io{
+io.print("RECOVERY_SHELL_UP")
+var rounds=0
+while rounds<48{
+io.print("RECOVERY_READY")
+let line=match read_kbd_line(){
+some(l)=>l
+none=>{
+proc.exit(80)
+""
+}
+}
+let toks=split_words(line)
+if toks.is_empty(){
+rounds+=1
+continue
+}
+let cmd=toks[0]
+if cmd=="help"{
+io.print("RECOVERY_CMDS: fsck | scrub [--repair] | snapshots | rollback <name> | export [path] | ls | cat <file> | capcheck | reboot | shutdown | exit [code]")
+}else if cmd=="fsck"{
+let rc=ipc_call_raw(81,0,0)
+print_ipc_reply(rc,"FSCK_IPC_ERR")
+}else if cmd=="scrub"{
+if toks.len()==1{
+let rc=ipc_call_raw(82,0,0)
+print_ipc_reply(rc,"SCRUB_IPC_ERR")
+}else if toks.len()==2 and toks[1]=="--repair"{
+let rc=ipc_call_raw(82,1,0)
+print_ipc_reply(rc,"SCRUB_IPC_ERR")
+}else{
+io.print("SCRUB_USAGE: scrub [--repair]")
+}
+}else if cmd=="snapshots"{
+let rc=ipc_call_raw(83,0,0)
+print_ipc_reply(rc,"SNAPS_IPC_ERR")
+}else if cmd=="rollback"{
+if toks.len()<2{
+io.print("ROLLBACK_USAGE: rollback <name>")
+}else{
+let target=toks[1]
+io.print("CONFIRM_ROLLBACK {target} (type YES to confirm):")
+let ans=match read_kbd_line(){
+some(l)=>l
+none=>""
+}
+if ans=="YES"{
+ipc_write_str(64,target)
+let rc=ipc_call_raw(84,target.byte_len().to[U64](),0)
+print_ipc_reply(rc,"ROLLBACK_IPC_ERR")
+}else{
+io.print("ROLLBACK_CANCELLED")
+}
+}
+}else if cmd=="export"{
+if toks.len()>=2{
+let p=toks[1]
+ipc_write_str(64,p)
+let rc=ipc_call_raw(83,1,p.byte_len().to[U64]())
+if rc==ENOENT{
+io.print("EXPORT_ENOENT")
+}else{
+print_ipc_reply(rc,"EXPORT_IPC_ERR")
+}
+}else{
+let rc=ipc_call_raw(83,1,0)
+print_ipc_reply(rc,"EXPORT_IPC_ERR")
+}
+}else if cmd=="ls"{
+let rc=ipc_call_raw(1,0,0)
+if rc>=ERR_FLOOR{
+io.print("LS_ERR")
+}else if rc==0{
+io.print("LS_EMPTY")
+}else{
+io.print("LS_OK:{ipc_read_str(64,rc.to[Int]())}")
+}
+}else if cmd=="cat"{
+if toks.len()>=2{
+let rc=ipc_call_str(2,toks[1],"")
+if rc==ENOENT{
+io.print("CAT_ENOENT")
+}else if rc>=ERR_FLOOR{
+io.print("CAT_ERR")
+}else{
+io.print("CAT_OK:{ipc_read_str(64,rc.to[Int]())}")
+}
+}else{
+io.print("CAT_USAGE: cat <file>")
+}
+}else if cmd=="capcheck"{
+let r_w=ipc_call_str(3,"pwn.txt","bad")
+let r_x=ipc_call_str(4,"hello","")
+let r_n=ipc_call_raw(7,0,0)
+let r_f=ipc_call_raw(11,0,0)
+if r_w==EACCES and r_x==EACCES and r_n==EACCES and r_f==EACCES{
+io.print("RECOVERY_LEAST_PRIV_OK")
+}else{
+io.print("RECOVERY_LEAST_PRIV_FAIL")
+}
+}else if cmd=="shutdown"or cmd=="poweroff"{
+io.print("SHUTDOWN_REQUESTED")
+let _=ipc_call_raw(52,0,0)
+io.print("SHUTDOWN_FAILED")
+}else if cmd=="reboot"{
+io.print("REBOOT_REQUESTED")
+let _=ipc_call_raw(51,0,0)
+io.print("REBOOT_FAILED")
+}else if cmd=="exit"{
+let code=if toks.len()>=2{parse_small_uint(toks[1])}else{0}
+proc.exit(code)
+}else{
+io.print("ERR_UNKNOWN_CMD")
+}
+rounds+=1
+}
+proc.exit(0)
+}
