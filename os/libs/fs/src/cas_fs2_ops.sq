@@ -237,6 +237,125 @@ err(e)
 }
 }
 }
+/// True when normalized `path` lies within normalized `prefix` (exact match or `/` child boundary; never matches `/ws/ab` for `/ws/a`).
+pub fn in_scope(path:Str,prefix:Str)->Bool{
+if prefix=="/"{
+return true
+}
+if path==prefix{
+return true
+}
+if path.starts_with(prefix)and path.byte_len()>prefix.byte_len(){
+return path.byte_at(prefix.byte_len())==47
+}
+false
+}
+/// Validate a user-facing snapshot label (1..32 ASCII `[A-Za-z0-9._-]`, no `:` or `/`).
+pub fn valid_snap_label(name:Str)->Bool{
+let n=name.byte_len()
+if n<1 or n>32{
+return false
+}
+var i=0
+while i<n{
+let c=name.byte_at(i)
+let ok_ch=(c>=48 and c<=57)or(c>=65 and c<=90)or(c>=97 and c<=122)or c==45 or c==46 or c==95
+if not ok_ch{
+return false
+}
+i+=1
+}
+true
+}
+/// Build the canonical stored snapshot key for `(scope, label)`: `label` for `"/"`, `"{scope}:{label}"` for a subtree.
+pub fn scoped_snap_key(scope:Str,label:Str)->Res[Str,Str]{
+if not valid_snap_label(label){
+return err("arg: invalid snapshot label")
+}
+if scope=="/"{
+return ok(label)
+}
+let key="{scope}:{label}"
+if key.byte_len()>64{
+return err("arg: scoped snapshot key exceeds 64 bytes")
+}
+ok(key)
+}
+pub fn list_snapshots_prefix(fs:cas_fs2.Fs2,scope:Str)->List[Str]{
+if scope=="/"{
+return list_snapshots(fs)
+}
+let pfx="{scope}:"
+let plen=pfx.byte_len()
+var out:List[Str]=[]
+for s in fs.snapshots{
+if s.name.starts_with(pfx){
+var b=bytebuf.new()
+var i=plen
+while i<s.name.byte_len(){
+b.push(s.name.byte_at(i))
+i+=1
+}
+out.push(b.finish().text().unwrap_or(""))
+}
+}
+out
+}
+pub fn usage_prefix(fs:cas_fs2.Fs2,scope:Str)->Usage{
+if scope=="/"{
+return usage(fs)
+}
+var sub:List[cas_fs.FileEntry]=[]
+var lbytes=0
+for e in fs.entries{
+if in_scope(e.name,scope){
+sub.push(e)
+lbytes+=e.byte_len
+}
+}
+Usage{files:sub.len(),logical_bytes:lbytes,unique_blocks:cas_fs2.unique_data_blocks(sub),free_blocks:cas_fs2.free_blocks(fs),reserve_blocks:cas_fs2.reserve_blocks(fs),snap_count:list_snapshots_prefix(fs,scope).len()}
+}
+/// Roll back only files within normalized subtree `prefix` to `snap_name`, leaving files outside `prefix`,
+/// all retained snapshots, and quotas untouched. Commits atomically via the 3-barrier uberblock protocol.
+pub fn rollback_snapshot_prefix[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2,snap_name:Str,prefix:Str)->Res[(),Str]{
+if prefix=="/"{
+return rollback_snapshot(mut dev,mut fs,snap_name)
+}
+if fs.dead{
+return err("dead: a commit failed on this handle; mount the device again")
+}
+if fs.ro{
+return err("compat: read-only mount")
+}
+let s=match find_snap(fs,snap_name){
+some(x)=>x
+none=>return err("arg: snapshot not found")
+}
+let snap_es=load_snap_entries(dev,fs,s)?
+var merged:List[cas_fs.FileEntry]=[]
+for e in fs.entries{
+if not in_scope(e.name,prefix){
+merged.push(e)
+}
+}
+for e in snap_es{
+if in_scope(e.name,prefix){
+merged.push(e)
+}
+}
+let q=fs.quota
+let sn=fs.snapshots
+let ib=check_commit_reserve(fs,merged,q,sn)?
+let ra=fs.data_next
+let rb=fs.meta_low-ib
+match cas_fs2.commit_at(mut dev,mut fs,merged,q,sn,ra,rb,ra+ib,rb,cas_fs2.MUT_NONE){
+ok(_)=>ok(())
+err(e)=>{
+poison_err(mut fs,e)
+err(e)
+}
+}
+}
 /// Unpin and delete a named snapshot. Its unreferenced blobs and root copies become reclaimable by `gc`.
 pub fn delete_snapshot[D:block_dev.BlockDevice](mut dev:D,mut fs:cas_fs2.Fs2,snap_name:Str)->Res[(),Str]{
 if fs.dead{
@@ -759,4 +878,39 @@ set_quota(mut dev,mut fs,cas_fs2.Quota{max_files:1,max_bytes:0,max_blocks:0}).un
 let e=cas_fs2.put_file(mut dev,mut fs,"extra",Bytes.of([1])).unwrap_err()
 assert block_dev.err_kind(e)==block_dev.K_FULL and not fs.dead
 cas_fs2.delete_file(mut dev,mut fs,"after_gc").unwrap()
+}
+test"cas_fs2_ops: subtree rollback_snapshot_prefix isolates agent workspaces and preserves quotas and snapshots"{
+assert in_scope("/ws/a/doc.txt","/ws/a")
+assert in_scope("/ws/a","/ws/a")
+assert not in_scope("/ws/ab/doc.txt","/ws/a")
+assert not in_scope("/ws/b/doc.txt","/ws/a")
+assert in_scope("/ws/b/doc.txt","/")
+assert valid_snap_label("ckpt_1.a-b")
+assert not valid_snap_label("bad:name")
+assert not valid_snap_label("bad/name")
+assert not valid_snap_label("")
+var dev=block_dev.new_mem_dev(200).unwrap()
+var fs=cas_fs2.format(mut dev).unwrap()
+set_quota(mut dev,mut fs,cas_fs2.Quota{max_files:8,max_bytes:8192,max_blocks:32}).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"/ws/a/plan.txt",fill_o(200,1)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"/ws/b/keep.txt",fill_o(250,2)).unwrap()
+let key_a=scoped_snap_key("/ws/a","ckpt1").unwrap()
+create_snapshot(mut dev,mut fs,key_a).unwrap()
+// Agent B writes a new file AFTER Agent A's snapshot
+cas_fs2.put_file(mut dev,mut fs,"/ws/b/after.txt",fill_o(180,3)).unwrap()
+// Agent A corrupts its own file and adds junk
+cas_fs2.put_file(mut dev,mut fs,"/ws/a/plan.txt",fill_o(300,9)).unwrap()
+cas_fs2.put_file(mut dev,mut fs,"/ws/a/junk.tmp",fill_o(100,8)).unwrap()
+assert list_snapshots_prefix(fs,"/ws/a")==["ckpt1"]
+assert list_snapshots_prefix(fs,"/ws/b").len()==0
+let ua=usage_prefix(fs,"/ws/a")
+assert ua.files==2 and ua.logical_bytes==400 and ua.snap_count==1
+// Roll back ONLY /ws/a -> /ws/a restored, /ws/b untouched, quota & snapshot preserved
+rollback_snapshot_prefix(mut dev,mut fs,key_a,"/ws/a").unwrap()
+assert cas_fs2.read_file(dev,fs,"/ws/a/plan.txt").unwrap()==fill_o(200,1)
+assert cas_fs2.read_file(dev,fs,"/ws/a/junk.tmp").is_err()
+assert cas_fs2.read_file(dev,fs,"/ws/b/keep.txt").unwrap()==fill_o(250,2)
+assert cas_fs2.read_file(dev,fs,"/ws/b/after.txt").unwrap()==fill_o(180,3)
+assert fs.quota==cas_fs2.Quota{max_files:8,max_bytes:8192,max_blocks:32}
+assert list_snapshots_prefix(fs,"/ws/a")==["ckpt1"]
 }

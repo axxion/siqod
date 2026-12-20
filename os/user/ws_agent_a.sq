@@ -1,0 +1,136 @@
+// I5 Ring 3 Workspace-Scoped Agent A (`--target x86_64-none --base 0x8000400000`).
+// Holds ONLY console + KIND_FS bound to `/ws/a` (READ|WRITE|GRANT=11, NO DERIVE).
+// Verifies live in QEMU on cas_fs2:
+//   1. Writes `/ws/a/doc.txt`, creates snapshot `s1` on `/ws/a`, lists snapshots, reads usage
+//   2. Corrupts `/ws/a/doc.txt` and creates `/ws/a/junk.tmp`
+//   3. Cross-agent & escalation negative tests (all must return EACCES):
+//      read/write `/ws/b`, traversal `/ws/a/../b`, prefix-collision `/ws/ab`,
+//      snapshot/list/rollback on `/ws/b` or `/`, and global quota set (op 94)
+//   4. Rolls back `/ws/a` to `s1` -> `/ws/a/doc.txt` restored, `/ws/a/junk.tmp` gone (ENOENT)
+use std.bytebuf
+const IPC:U64=0x0000008000FF0000
+const EACCES:U64=0xFFFFFFFFFFFFFFF3
+const EINVAL:U64=0xFFFFFFFFFFFFFFEA
+const ENOENT:U64=0xFFFFFFFFFFFFFFFE
+fn write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn read_str(off:U64,len:Int)->Str!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var b=bytebuf.new()
+var i=0
+while i<len and i<192{
+b.push(p.offset(i).read_volatile().to[Int]())
+i+=1
+}
+b.finish().text().unwrap_or("")
+}
+}
+fn ipc_call_str(op:U64,s0:Str,s1:Str)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+write_str(64,s0)
+write_str(256,s1)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(s0.byte_len().to[U64]())
+h.offset(3).write_volatile(s1.byte_len().to[U64]())
+h.offset(4).write_volatile(0)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn ipc_call3(op:U64,a0:U64,a1:U64,a2:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(a0)
+h.offset(3).write_volatile(a1)
+h.offset(4).write_volatile(a2)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+@arena(131072)
+fn main()!unsafe!io{
+// 1. Write initial file in own workspace `/ws/a`
+if ipc_call_str(3,"/ws/a/doc.txt","alpha-v1")!=8{
+proc.exit(11)
+}
+// 2. Take snapshot `s1` on `/ws/a`
+if ipc_call_str(91,"/ws/a","s1")!=0{
+proc.exit(12)
+}
+// 3. List snapshots on `/ws/a` -> must see `s1` (never Agent B's `b1`)
+let lrc=ipc_call_str(92,"/ws/a","")
+if lrc!=2 or read_str(64,2)!="s1"{
+proc.exit(13)
+}
+// 4. Query usage on `/ws/a` -> files==1, bytes==8, snaps==1
+if ipc_call_str(95,"/ws/a","")!=0{
+proc.exit(14)
+}
+unsafe{
+let up:Ptr[U64]=Ptr.from_addr(IPC+64)
+if up.offset(0).read_volatile()!=1 or up.offset(1).read_volatile()!=8 or up.offset(5).read_volatile()!=1{
+proc.exit(15)
+}
+}
+// 5. Corrupt own workspace: overwrite doc.txt and create junk.tmp
+if ipc_call_str(3,"/ws/a/doc.txt","CORRUPTED_DATA")!=14{
+proc.exit(16)
+}
+if ipc_call_str(3,"/ws/a/junk.tmp","junk")!=4{
+proc.exit(17)
+}
+// 6. Cross-agent & privilege-escalation attacks MUST ALL return EACCES:
+if ipc_call_str(2,"/ws/b/secret.txt","")!=EACCES{
+proc.exit(18)
+}
+if ipc_call_str(3,"/ws/b/pwn.txt","bad")!=EACCES{
+proc.exit(19)
+}
+let trav_rc=ipc_call_str(3,"/ws/a/../b/pwn.txt","bad")
+if trav_rc!=EINVAL and trav_rc!=EACCES{
+proc.exit(20)
+}
+if ipc_call_str(3,"/ws/ab/pwn.txt","bad")!=EACCES{
+proc.exit(21)
+}
+if ipc_call_str(91,"/ws/b","evil")!=EACCES{
+proc.exit(22)
+}
+if ipc_call_str(91,"","evil")!=EACCES{
+proc.exit(23)
+}
+if ipc_call_str(92,"/ws/b","")!=EACCES{
+proc.exit(24)
+}
+if ipc_call_str(93,"/ws/b","b1")!=EACCES{
+proc.exit(25)
+}
+if ipc_call3(94,99,99999,999)!=EACCES{
+proc.exit(26)
+}
+// 7. Roll back `/ws/a` to `s1`
+if ipc_call_str(93,"/ws/a","s1")!=0{
+proc.exit(27)
+}
+// 8. Verify `/ws/a/doc.txt` restored to `alpha-v1` and `/ws/a/junk.tmp` removed
+let rrc=ipc_call_str(2,"/ws/a/doc.txt","")
+if rrc!=8 or read_str(64,8)!="alpha-v1"{
+proc.exit(28)
+}
+if ipc_call_str(2,"/ws/a/junk.tmp","")!=ENOENT{
+proc.exit(29)
+}
+io.print("WS_AGENT_A_OK")
+proc.exit(0)
+}

@@ -1,0 +1,335 @@
+// I5: Ring 0 Agent Workspace Snapshot, Rollback, Quota, and Usage Bridge (`cas_fs2_ops` behind `PartitionGate`).
+// Doorbell ops 91..96:
+//   91 = FS_SNAPSHOT_CREATE(scope, label)
+//   92 = FS_SNAPSHOT_LIST(scope)
+//   93 = FS_ROLLBACK(scope, label)
+//   94 = FS_QUOTA_SET(max_files, max_bytes, max_blocks)
+//   95 = FS_USAGE(scope)
+//   96 = FS_SNAPSHOT_DELETE(scope, label)
+// Every mutating op writes strictly through `PartitionGate` + VirtIO-blk FLUSH and appends an immutable entry
+// to the AgentGate audit log (`agent_live.record_audit`).
+use std.bytebuf
+use cas_fs.block_dev
+use cas_fs.cas_fs2
+use cas_fs.cas_fs2_ops
+use cas_fs.gated_dev
+use cas_fs.vfs
+use cap.cspace
+use hw_model.partition_gate
+use kernel_core.syscall
+use pkg.agent_live
+use pkg.fs_live
+use pkg.phase6_ipc
+pub const OP_SNAP_CREATE:U64=91
+pub const OP_SNAP_LIST:U64=92
+pub const OP_ROLLBACK:U64=93
+pub const OP_QUOTA_SET:U64=94
+pub const OP_USAGE:U64=95
+pub const OP_SNAP_DELETE:U64=96
+pub const GS_FS_SNAP_COUNT:Int=460
+pub const GS_FS_ROLLBACK_COUNT:Int=461
+fn read_str_at(phys:U64,len:Int)->Str!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(phys)
+var b=bytebuf.new()
+var i=0
+while i<len{
+b.push(p.offset(i).read_volatile().to[Int]())
+i+=1
+}
+b.finish().text().unwrap_or("")
+}
+}
+fn write_ipc_clamped(ipc_pa:U64,offset:Int,bs:Bytes)->Int!unsafe{
+let n=syscall.clamp_ipc_out(offset,bs.len())
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(ipc_pa+offset.to[U64]())
+var i=0
+while i<n{
+p.offset(i).write_volatile(bs.byte_at(i).to[U8]())
+i+=1
+}
+}
+n
+}
+/// Parse and normalize the workspace scope string at `IPC+64` (`slen == 0` or `"/"` means `"/"`).
+pub fn parse_scope_from_ipc(ipc_pa:U64,slen:U64)->Res[Str,Str]!unsafe{
+if slen==0{
+return ok("/")
+}
+if slen>128{
+return err("einval: scope too long")
+}
+let raw=read_str_at(ipc_pa+64,slen.to[Int]())
+if raw=="/"{
+return ok("/")
+}
+vfs.vfs_normalize_path("/",raw)
+}
+fn map_fs_err(e:Str)->U64{
+if e.starts_with("eacces:"){
+return phase6_ipc.IPC_ERR_EACCES
+}
+if e.starts_with("full: quota exceeded"){
+return phase6_ipc.IPC_ERR_EQUOTA
+}
+if e.starts_with("full:"){
+return phase6_ipc.IPC_ERR_ENOMEM
+}
+if e.starts_with("arg: snapshot not found")or e.starts_with("enoent:"){
+return phase6_ipc.IPC_ERR_ENOENT
+}
+if e.starts_with("enosys:"){
+return phase6_ipc.IPC_ERR_ENOSYS
+}
+phase6_ipc.IPC_ERR_EINVAL
+}
+fn open_fs2_ro(bar0:U64,dma_pa:U64)->Res[(gated_dev.GatedStagedDev,cas_fs2.Fs2),Str]!ring0!unsafe{
+if bar0==0{
+return err("enosys: cas_fs2 requires virtio-blk GPT CASFS partition")
+}
+let gate=match fs_live.virtio_fs_gate(bar0,dma_pa){
+ok(g)=>g
+err(_)=>return err("eacces: PartitionGate refused disk")
+}
+if not partition_gate.gate_holds_fs(gate,gated_dev.FS2_WINDOW_SECTORS.to[U64]()){
+return err("enosys: partition too small for cas_fs2")
+}
+let blocks=fs_live.read_virtio_window(bar0,dma_pa,gate.first_lba,gated_dev.FS2_WINDOW_SECTORS)?
+let dev=gated_dev.new_gated_staged(gate,blocks,true)?
+let fs2=cas_fs2.mount(dev)?
+ok((dev,fs2))
+}
+fn open_fs2_rw(bar0:U64,dma_pa:U64)->Res[(partition_gate.PartitionGate,gated_dev.GatedStagedDev,cas_fs2.Fs2),Str]!ring0!unsafe{
+if bar0==0{
+return err("enosys: cas_fs2 requires virtio-blk GPT CASFS partition")
+}
+let gate=match fs_live.virtio_fs_gate(bar0,dma_pa){
+ok(g)=>g
+err(_)=>return err("eacces: PartitionGate refused disk; write blocked")
+}
+if not partition_gate.gate_holds_fs(gate,gated_dev.FS2_WINDOW_SECTORS.to[U64]()){
+return err("enosys: partition too small for cas_fs2")
+}
+let blocks=fs_live.read_virtio_window(bar0,dma_pa,gate.first_lba,gated_dev.FS2_WINDOW_SECTORS)?
+var staged=gated_dev.new_gated_staged(gate,blocks,false)?
+match cas_fs2.mount_rw(mut staged){
+ok(fs2)=>{
+if fs2.ro{
+return err("eacces: cas_fs2 mounted read-only")
+}
+ok((gate,staged,fs2))
+}
+err(e)=>{
+let all_blank=gated_dev.all_blocks_zero(blocks)
+if partition_gate.may_format(e,true)and all_blank{
+let fs2=cas_fs2.format(mut staged)?
+return ok((gate,staged,fs2))
+}
+if not all_blank and partition_gate.may_format(e,true){
+return err("eacces: nonblank: refusing to format non-zero non-cas_fs2 partition")
+}
+err(e)
+}
+}
+}
+/// Dispatch doorbell ops 91..96 under `kern_cr3`, after caller capability & subtree scope checks passed.
+pub fn dispatch_snap_op(gs:Ptr[U64],cur_pid:U64,ipc_pa:U64,vblk_bar0:U64,vblk_dma:U64,agent_pa:U64,tick:U64,k_ep:U64)->U64!ring0!unsafe{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(ipc_pa)
+let op=h.offset(0).read_volatile()
+let a0=h.offset(2).read_volatile()
+let a1=h.offset(3).read_volatile()
+let a2=h.offset(4).read_volatile()
+if op==OP_SNAP_CREATE{
+let scope=match parse_scope_from_ipc(ipc_pa,a0){
+ok(s)=>s
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+if a1==0 or a1>32{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let label=read_str_at(ipc_pa+256,a1.to[Int]())
+let key=match cas_fs2_ops.scoped_snap_key(scope,label){
+ok(k)=>k
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+let opened=match open_fs2_rw(vblk_bar0,vblk_dma){
+ok(t)=>t
+err(e)=>return map_fs_err(e)
+}
+let gate=opened.0
+var staged=opened.1
+var fs2=opened.2
+match cas_fs2_ops.create_snapshot(mut staged,mut fs2,key){
+ok(_)=>{
+match fs_live.replay_virtio_ops(vblk_bar0,vblk_dma,gate,staged.ops){
+ok(_)=>{
+gs.offset(GS_FS_SNAP_COUNT).write_volatile(gs.offset(GS_FS_SNAP_COUNT).read_volatile().wrap_add(1))
+agent_live.record_audit(agent_pa,tick,cur_pid,OP_SNAP_CREATE,cspace.obj_tag_for_str(scope),agent_live.OUTCOME_ALLOW,fs2.snapshots.len().to[U64](),k_ep)
+return 0
+}
+err(e)=>return map_fs_err(e)
+}
+}
+err(e)=>return map_fs_err(e)
+}
+}
+if op==OP_SNAP_LIST{
+let scope=match parse_scope_from_ipc(ipc_pa,a0){
+ok(s)=>s
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+match open_fs2_ro(vblk_bar0,vblk_dma){
+ok(pair)=>{
+let names=cas_fs2_ops.list_snapshots_prefix(pair.1,scope)
+var b=bytebuf.new()
+var i=0
+while i<names.len(){
+if i>0{
+b.push(44)
+}
+b.put_text(names[i])
+i+=1
+}
+let out=b.finish()
+let n=write_ipc_clamped(ipc_pa,64,out)
+return n.to[U64]()
+}
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_NOFS{
+return 0
+}
+return map_fs_err(e)
+}
+}
+}
+if op==OP_ROLLBACK{
+let scope=match parse_scope_from_ipc(ipc_pa,a0){
+ok(s)=>s
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+if a1==0 or a1>32{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let label=read_str_at(ipc_pa+256,a1.to[Int]())
+let key=match cas_fs2_ops.scoped_snap_key(scope,label){
+ok(k)=>k
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+let opened=match open_fs2_rw(vblk_bar0,vblk_dma){
+ok(t)=>t
+err(e)=>return map_fs_err(e)
+}
+let gate=opened.0
+var staged=opened.1
+var fs2=opened.2
+match cas_fs2_ops.rollback_snapshot_prefix(mut staged,mut fs2,key,scope){
+ok(_)=>{
+match fs_live.replay_virtio_ops(vblk_bar0,vblk_dma,gate,staged.ops){
+ok(_)=>{
+gs.offset(GS_FS_ROLLBACK_COUNT).write_volatile(gs.offset(GS_FS_ROLLBACK_COUNT).read_volatile().wrap_add(1))
+agent_live.record_audit(agent_pa,tick,cur_pid,OP_ROLLBACK,cspace.obj_tag_for_str(scope),agent_live.OUTCOME_ALLOW,fs2.generation.to[U64](),k_ep)
+return 0
+}
+err(e)=>return map_fs_err(e)
+}
+}
+err(e)=>return map_fs_err(e)
+}
+}
+if op==OP_QUOTA_SET{
+if a0>1000000 or a1>1073741824 or a2>1000000{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let opened=match open_fs2_rw(vblk_bar0,vblk_dma){
+ok(t)=>t
+err(e)=>return map_fs_err(e)
+}
+let gate=opened.0
+var staged=opened.1
+var fs2=opened.2
+let q=cas_fs2.Quota{max_files:a0.to[Int](),max_bytes:a1.to[Int](),max_blocks:a2.to[Int]()}
+match cas_fs2_ops.set_quota(mut staged,mut fs2,q){
+ok(_)=>{
+match fs_live.replay_virtio_ops(vblk_bar0,vblk_dma,gate,staged.ops){
+ok(_)=>{
+agent_live.record_audit(agent_pa,tick,cur_pid,OP_QUOTA_SET,a0,agent_live.OUTCOME_ALLOW,a1,k_ep)
+return 0
+}
+err(e)=>return map_fs_err(e)
+}
+}
+err(e)=>return map_fs_err(e)
+}
+}
+if op==OP_USAGE{
+let scope=match parse_scope_from_ipc(ipc_pa,a0){
+ok(s)=>s
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+let out:Ptr[U64]=Ptr.from_addr(ipc_pa+64)
+match open_fs2_ro(vblk_bar0,vblk_dma){
+ok(pair)=>{
+let fs2=pair.1
+let u=cas_fs2_ops.usage_prefix(fs2,scope)
+out.offset(0).write_volatile(u.files.to[U64]())
+out.offset(1).write_volatile(u.logical_bytes.to[U64]())
+out.offset(2).write_volatile(u.unique_blocks.to[U64]())
+out.offset(3).write_volatile(u.free_blocks.to[U64]())
+out.offset(4).write_volatile(u.reserve_blocks.to[U64]())
+out.offset(5).write_volatile(u.snap_count.to[U64]())
+out.offset(6).write_volatile(fs2.quota.max_files.to[U64]())
+out.offset(7).write_volatile(fs2.quota.max_bytes.to[U64]())
+out.offset(8).write_volatile(fs2.quota.max_blocks.to[U64]())
+return 0
+}
+err(e)=>{
+if block_dev.err_kind(e)==block_dev.K_NOFS{
+var zi=0
+while zi<9{
+out.offset(zi).write_volatile(0)
+zi+=1
+}
+return 0
+}
+return map_fs_err(e)
+}
+}
+}
+if op==OP_SNAP_DELETE{
+let scope=match parse_scope_from_ipc(ipc_pa,a0){
+ok(s)=>s
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+if a1==0 or a1>32{
+return phase6_ipc.IPC_ERR_EINVAL
+}
+let label=read_str_at(ipc_pa+256,a1.to[Int]())
+let key=match cas_fs2_ops.scoped_snap_key(scope,label){
+ok(k)=>k
+err(_)=>return phase6_ipc.IPC_ERR_EINVAL
+}
+let opened=match open_fs2_rw(vblk_bar0,vblk_dma){
+ok(t)=>t
+err(e)=>return map_fs_err(e)
+}
+let gate=opened.0
+var staged=opened.1
+var fs2=opened.2
+match cas_fs2_ops.delete_snapshot(mut staged,mut fs2,key){
+ok(_)=>{
+match fs_live.replay_virtio_ops(vblk_bar0,vblk_dma,gate,staged.ops){
+ok(_)=>{
+agent_live.record_audit(agent_pa,tick,cur_pid,OP_SNAP_DELETE,cspace.obj_tag_for_str(scope),agent_live.OUTCOME_ALLOW,fs2.snapshots.len().to[U64](),k_ep)
+return 0
+}
+err(e)=>return map_fs_err(e)
+}
+}
+err(e)=>return map_fs_err(e)
+}
+}
+phase6_ipc.IPC_ERR_ENOSYS
+}
+}
