@@ -1,0 +1,783 @@
+// Live Ring 0 Intel VT-d (DMA Remapping / IOMMU) driver for SiqodOS.
+// Implements DMAR DRHD UEFI MMIO validation, Root/Context/SLPT management (39-bit 3-level &
+// 48-bit 4-level), RMRR identity mapping, per-PCI-device DMA isolation domains, register-based
+// Context-Cache & IOTLB invalidation, hardware FRCD fault polling/reporting, and opt-in fault test.
+use std.x86
+use boot_parse.acpi
+use boot_parse.uefi_mem
+use mm.buddy
+use hw_model.vtd
+use hw_model.xhci
+use pkg.acpi_live
+use pkg.pci_live
+use pkg.fb_console
+use pkg.elf_disk
+// Assigned global state slots for I7 (GS 470..474)
+pub const GS_IOMMU_STATE_PA:Int=470
+pub const GS_IOMMU_ACTIVE:Int=471
+pub const GS_IOMMU_FAULTS:Int=472
+pub const GS_IOMMU_MODE:Int=473
+pub const GS_IOMMU_DRHD0:Int=474
+// IOMMU state page layout (512 U64s = 4 KiB)
+const ST_ACTIVE:Int=0
+const ST_DRHD_COUNT:Int=1
+const ST_LEVELS:Int=2
+const ST_AW_CODE:Int=3
+const ST_FRO_OFF:Int=4
+const ST_NFR_COUNT:Int=5
+const ST_IRO_OFF:Int=6
+const ST_CACHING_MODE:Int=7
+const ST_RWBF:Int=8
+const ST_ROOT_PA:Int=9
+const ST_DOM0_SLPT_PA:Int=10
+const ST_POOL_CUR:Int=11
+const ST_POOL_END:Int=12
+const ST_NEXT_DID:Int=13
+const ST_DEV_COUNT:Int=14
+const ST_FAULT_TOTAL:Int=15
+const ST_DMAR_MMIO_OK:Int=16
+const ST_RMRR_COUNT:Int=17
+const ST_SUPPORTS_2M:Int=18
+const ST_PT_SUPPORTED:Int=19
+const ST_DRHD_BASE0:Int=20
+const DEV_TBL_OFF:Int=64
+const DEV_MAX:Int=16
+const DEV_STRIDE:Int=4
+const RMRR_TBL_OFF:Int=128
+const RMRR_MAX:Int=8
+const RMRR_STRIDE:Int=4
+fn com1_write_str(s:Str)!ring0!unsafe{
+unsafe{
+var i=0
+while i<s.byte_len(){
+var spin=0
+while(x86.in8(0x3FD)&0x20)==0 and spin<10000{
+spin+=1
+}
+x86.out8(0x3F8,s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn log_line(fb_state:Ptr[U64],s:Str)!ring0!unsafe{
+com1_write_str(s)
+com1_write_str("\r\n")
+if fb_state.addr()!=0{
+fb_console.fb_println(fb_state,s)
+}
+}
+fn r32(pa:U64)->U32!unsafe{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(pa)
+p.read_volatile()
+}
+}
+fn w32(pa:U64,v:U32)!unsafe{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(pa)
+p.write_volatile(v)
+}
+}
+fn r64(pa:U64)->U64!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(pa)
+p.read_volatile()
+}
+}
+fn w64(pa:U64,v:U64)!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(pa)
+p.write_volatile(v)
+}
+}
+fn zero_page(pa:U64)!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(pa)
+var i=0
+while i<512{
+p.offset(i).write_volatile(0)
+i+=1
+}
+}
+}
+fn st_read(st:U64,idx:Int)->U64!unsafe{
+r64(st+(idx*8).to[U64]())
+}
+fn st_write(st:U64,idx:Int,val:U64)!unsafe{
+w64(st+(idx*8).to[U64](),val)
+}
+fn get_gs_ptr()->Ptr[U64]!ring0!unsafe{
+unsafe{
+let gs_addr=x86.rdmsr(0xC0000102)
+Ptr.from_addr(gs_addr)
+}
+}
+fn pool_alloc_page(st:U64)->Res[U64,Str]!unsafe{
+let cur=st_read(st,ST_POOL_CUR)
+let end=st_read(st,ST_POOL_END)
+if cur==0 or cur+4096>end{
+return err("IOMMU_PT_POOL_EXHAUSTED")
+}
+st_write(st,ST_POOL_CUR,cur+4096)
+zero_page(cur)
+ok(cur)
+}
+fn drhd_wait_gsts_bit(base:U64,mask:U32,want_set:Bool)->Bool!unsafe{
+var spins=0
+while spins<1000000{
+let g=r32(base+vtd.REG_GSTS)
+let is_set=(g&mask)!=0
+if is_set==want_set{
+return true
+}
+unsafe{x86.pause()}
+spins+=1
+}
+false
+}
+fn drhd_write_gcmd(base:U64,set_bits:U32,clear_bits:U32)!unsafe{
+let gsts=r32(base+vtd.REG_GSTS)
+let cmd=vtd.gcmd_compose(gsts,set_bits,clear_bits)
+w32(base+vtd.REG_GCMD,cmd)
+}
+fn drhd_flush_wbf(base:U64,rwbf:Bool)!unsafe{
+if not rwbf{
+return
+}
+drhd_write_gcmd(base,vtd.GCMD_WBF,0)
+let _=drhd_wait_gsts_bit(base,vtd.GCMD_WBF,false)
+}
+fn drhd_inv_context_global(base:U64)!unsafe{
+w64(base+vtd.REG_CCMD,vtd.ccmd_global())
+var spins=0
+while(r64(base+vtd.REG_CCMD)&vtd.CCMD_ICC)!=0 and spins<1000000{
+unsafe{x86.pause()}
+spins+=1
+}
+}
+fn drhd_inv_context_domain(base:U64,did:U16)!unsafe{
+w64(base+vtd.REG_CCMD,vtd.ccmd_domain(did))
+var spins=0
+while(r64(base+vtd.REG_CCMD)&vtd.CCMD_ICC)!=0 and spins<1000000{
+unsafe{x86.pause()}
+spins+=1
+}
+}
+fn drhd_inv_iotlb_global(base:U64,iro:U64)!unsafe{
+w64(base+iro+8,vtd.iotlb_global())
+var spins=0
+while(r64(base+iro+8)&vtd.IOTLB_IVT)!=0 and spins<1000000{
+unsafe{x86.pause()}
+spins+=1
+}
+}
+fn drhd_inv_iotlb_domain(base:U64,iro:U64,did:U16)!unsafe{
+w64(base+iro+8,vtd.iotlb_domain(did))
+var spins=0
+while(r64(base+iro+8)&vtd.IOTLB_IVT)!=0 and spins<1000000{
+unsafe{x86.pause()}
+spins+=1
+}
+}
+fn invalidate_all_drhds(st:U64,did:U16,global:Bool)!unsafe{
+let cnt=st_read(st,ST_DRHD_COUNT).to[Int]()
+let iro=st_read(st,ST_IRO_OFF)
+let rwbf=st_read(st,ST_RWBF)!=0
+let cm=st_read(st,ST_CACHING_MODE)!=0
+var i=0
+while i<cnt{
+let base=st_read(st,ST_DRHD_BASE0+i)
+drhd_flush_wbf(base,rwbf)
+if global or cm{
+drhd_inv_context_global(base)
+drhd_inv_iotlb_global(base,iro)
+}else{
+drhd_inv_context_domain(base,did)
+drhd_inv_iotlb_domain(base,iro,did)
+}
+i+=1
+}
+}
+fn slpt_map_4k(st:U64,slpt_root:U64,iova:U64,pa:U64,read:Bool,write:Bool)->Res[(),Str]!unsafe{
+let levels=st_read(st,ST_LEVELS).to[Int]()
+if iova>=vtd.slpt_max_iova(levels){
+return err("IOMMU_IOVA_OUT_OF_RANGE")
+}
+var cur=slpt_root
+var lvl=levels
+while lvl>1{
+let idx=vtd.slpt_index(iova,lvl)
+let ep=cur+(idx*8).to[U64]()
+let entry=r64(ep)
+if(entry&(vtd.SLPT_R|vtd.SLPT_W))==0{
+let child=pool_alloc_page(st)?
+w64(ep,vtd.encode_slpt_nonleaf(child))
+cur=child
+}else{
+if(entry&vtd.SLPT_SP)!=0{
+return ok(())
+}
+cur=entry&vtd.SLPT_ADDR_MASK
+}
+lvl-=1
+}
+let leaf_idx=vtd.slpt_index(iova,1)
+w64(cur+(leaf_idx*8).to[U64](),vtd.encode_slpt_leaf_4k(pa,read,write))
+ok(())
+}
+fn slpt_map_2m(st:U64,slpt_root:U64,iova:U64,pa:U64,read:Bool,write:Bool)->Res[(),Str]!unsafe{
+let levels=st_read(st,ST_LEVELS).to[Int]()
+if iova>=vtd.slpt_max_iova(levels){
+return err("IOMMU_IOVA_OUT_OF_RANGE")
+}
+var cur=slpt_root
+var lvl=levels
+while lvl>2{
+let idx=vtd.slpt_index(iova,lvl)
+let ep=cur+(idx*8).to[U64]()
+let entry=r64(ep)
+if(entry&(vtd.SLPT_R|vtd.SLPT_W))==0{
+let child=pool_alloc_page(st)?
+w64(ep,vtd.encode_slpt_nonleaf(child))
+cur=child
+}else{
+cur=entry&vtd.SLPT_ADDR_MASK
+}
+lvl-=1
+}
+let pd_idx=vtd.slpt_index(iova,2)
+w64(cur+(pd_idx*8).to[U64](),vtd.encode_slpt_leaf_2m(pa,read,write))
+ok(())
+}
+fn slpt_map_range_4k(st:U64,slpt_root:U64,pa:U64,size_bytes:U64,read:Bool,write:Bool)->Res[Int,Str]!unsafe{
+if size_bytes==0{
+return ok(0)
+}
+let start=pa&0xFFFFFFFFFFFFF000
+let end_raw=pa.wrap_add(size_bytes)
+if end_raw<pa{
+return err("IOMMU_RANGE_OVERFLOW")
+}
+let end=(end_raw.wrap_add(4095))&0xFFFFFFFFFFFFF000
+var p=start
+var count=0
+while p<end{
+slpt_map_4k(st,slpt_root,p,p,read,write)?
+p=p.wrap_add(4096)
+count+=1
+}
+ok(count)
+}
+fn ensure_context_table(st:U64,bus:U8)->Res[U64,Str]!unsafe{
+let root_pa=st_read(st,ST_ROOT_PA)
+let re_addr=root_pa+(bus.to[U64]()*16)
+let re_lo=r64(re_addr)
+if(re_lo&1)!=0{
+return ok(re_lo&vtd.SLPT_ADDR_MASK)
+}
+let ctx_pa=pool_alloc_page(st)?
+let dom0_slpt=st_read(st,ST_DOM0_SLPT_PA)
+let aw=st_read(st,ST_AW_CODE).to[U8]()
+let use_pt=st_read(st,ST_SUPPORTS_2M)==0 and st_read(st,ST_PT_SUPPORTED)!=0
+let ce=vtd.encode_context_entry(dom0_slpt,aw,0,use_pt)?
+var df=0
+while df<256{
+let off=ctx_pa+(df*16).to[U64]()
+w64(off,ce.0)
+w64(off+8,ce.1)
+df+=1
+}
+let re=vtd.encode_root_entry(ctx_pa)?
+w64(re_addr+8,re.1)
+w64(re_addr,re.0)
+ok(ctx_pa)
+}
+fn set_device_context(st:U64,bus:U8,devfn:U8,slpt_pa:U64,did:U16)->Res[(),Str]!unsafe{
+let ctx_pa=ensure_context_table(st,bus)?
+let ce_addr=ctx_pa+(devfn.to[U64]()*16)
+let old_lo=r64(ce_addr)
+// VT-d §6.2.2: Clear Present and invalidate before modifying an active context entry
+if(old_lo&1)!=0{
+w64(ce_addr,0)
+w64(ce_addr+8,0)
+invalidate_all_drhds(st,0,true)
+}
+let aw=st_read(st,ST_AW_CODE).to[U8]()
+let ce=vtd.encode_context_entry(slpt_pa,aw,did,false)?
+w64(ce_addr+8,ce.1)
+w64(ce_addr,ce.0)
+invalidate_all_drhds(st,did,true)
+ok(())
+}
+fn apply_rmrrs_for_bdf(st:U64,slpt_root:U64,bdf:U64)!unsafe{
+let rcnt=st_read(st,ST_RMRR_COUNT).to[Int]()
+var i=0
+while i<rcnt{
+let slot=RMRR_TBL_OFF+i*RMRR_STRIDE
+let rbase=st_read(st,slot)
+let rlimit=st_read(st,slot+1)
+let rbdf=st_read(st,slot+2)
+let rflg=st_read(st,slot+3)
+if rflg!=0 and(rbdf==0xFFFF or rbdf==bdf){
+let sz=rlimit.wrap_sub(rbase).wrap_add(1)
+let _=slpt_map_range_4k(st,slpt_root,rbase,sz,true,true)
+}
+i+=1
+}
+}
+/// Returns true if the kernel Intel VT-d IOMMU is actively translating DMA.
+pub fn is_active()->Bool!ring0!unsafe{
+let gs=get_gs_ptr()
+if gs.addr()==0{
+return false
+}
+unsafe{
+gs.offset(GS_IOMMU_ACTIVE).read_volatile()!=0
+}
+}
+/// Hardened VT-d DMAR check for xHCI (replaces unvalidated MMIO read in xhci_live.sq):
+/// - If our kernel IOMMU is active (`GS_IOMMU_ACTIVE == 1`), returns `ok("IOMMU_ACTIVE")`.
+/// - Otherwise verifies that all DRHD bases passed UEFI memory map MMIO validation BEFORE
+///   reading `VER_REG`/`GSTS_REG`, then runs `xhci.evaluate_vtd_dmar(...)`.
+pub fn validate_dmar_for_xhci(acpi_sum:acpi_live.AcpiSummary)->Res[Str,Str]!ring0!unsafe{
+if is_active(){
+return ok("IOMMU_ACTIVE")
+}
+if not acpi_sum.dmar_present{
+return ok("XHCI_VTD_NO_DMAR")
+}
+let gs=get_gs_ptr()
+if gs.addr()!=0{
+unsafe{
+let st=gs.offset(GS_IOMMU_STATE_PA).read_volatile()
+if st!=0 and st_read(st,ST_DMAR_MMIO_OK)==0{
+return err("XHCI_VTD_DRHD_MMIO_INVALID")
+}
+}
+}
+var ver_regs:List[U32]=[]
+var gsts_regs:List[U32]=[]
+for base in acpi_sum.dmar_drhd_bases{
+if base!=0 and(base&0xFFF)==0 and base<0x100000000{
+ver_regs.push(r32(base+xhci.VTD_REG_VER))
+gsts_regs.push(r32(base+xhci.VTD_REG_GSTS))
+}else{
+ver_regs.push(0xFFFFFFFF)
+gsts_regs.push(0xFFFFFFFF)
+}
+}
+xhci.evaluate_vtd_dmar(acpi_sum.dmar_present,acpi_sum.dmar_parse_ok,acpi_sum.dmar_drhd_bases,ver_regs,gsts_regs)
+}
+/// Initialize Intel VT-d IOMMU (opt-in via `\SQDIR001\IOMMU.ON`) and validate DMAR DRHD MMIO ranges
+/// against the UEFI memory map.
+pub fn init_iommu(mut pm:buddy.BuddyPmm,acpi_sum:acpi_live.AcpiSummary,descs:List[uefi_mem.MemDescriptor],opt_in:Bool,gs_block:Ptr[U64],fb_state:Ptr[U64])!ring0!unsafe{
+unsafe{
+let state_pa=match buddy.alloc(mut pm,0){
+ok(p)=>p
+err(_)=>{
+log_line(fb_state,"[WARN] IOMMU_STATE_ALLOC_FAIL")
+return
+}
+}
+zero_page(state_pa)
+gs_block.offset(GS_IOMMU_STATE_PA).write_volatile(state_pa)
+gs_block.offset(GS_IOMMU_ACTIVE).write_volatile(0)
+gs_block.offset(GS_IOMMU_FAULTS).write_volatile(0)
+gs_block.offset(GS_IOMMU_MODE).write_volatile(0)
+gs_block.offset(GS_IOMMU_DRHD0).write_volatile(0)
+// Step 1: Always validate DMAR DRHD register bases against UEFI memory map (fixes G7 critique).
+var mmio_ok=true
+var mmio_kind_tag="NONE"
+if acpi_sum.dmar_present{
+if not acpi_sum.dmar_parse_ok or acpi_sum.dmar.drhds.len()==0 or acpi_sum.dmar.drhds.len()>8{
+mmio_ok=false
+mmio_kind_tag="PARSE_ERR"
+}else{
+var all_explicit=true
+for drhd in acpi_sum.dmar.drhds{
+let cls=uefi_mem.classify_mmio_region(drhd.reg_base,4096,descs,true)
+if cls==uefi_mem.MMIO_INVALID{
+mmio_ok=false
+mmio_kind_tag="REJECT_RAM_OR_BAD"
+}else if cls==uefi_mem.MMIO_UNLISTED_HOLE{
+all_explicit=false
+}
+}
+if mmio_ok{
+mmio_kind_tag=if all_explicit{"EXPLICIT"}else{"CHIPSET_HOLE"}
+}
+}
+}
+st_write(state_pa,ST_DMAR_MMIO_OK,if mmio_ok{1}else{0})
+if not opt_in{
+if acpi_sum.dmar_present{
+log_line(fb_state,"IOMMU_OPT_IN_OFF drhd={acpi_sum.dmar_drhd_count} mmio={mmio_kind_tag}")
+}
+return
+}
+if not acpi_sum.dmar_present{
+log_line(fb_state,"IOMMU_ABSENT_FALLBACK (no ACPI DMAR table)")
+return
+}
+if not mmio_ok{
+log_line(fb_state,"[WARN] IOMMU_DRHD_MMIO_REJECT reason={mmio_kind_tag}")
+return
+}
+// Step 2: Validate DRHD registers and decode capabilities from primary DRHD
+let drhd0=acpi_sum.dmar.drhds[0].reg_base
+let ver0=r32(drhd0+vtd.REG_VER)
+let gsts0=r32(drhd0+vtd.REG_GSTS)
+if ver0==0 or ver0==0xFFFFFFFF or gsts0==0xFFFFFFFF{
+log_line(fb_state,"[WARN] IOMMU_MMIO_UNREADABLE base=0x{drhd0.hex()}")
+return
+}
+let cap0=r64(drhd0+vtd.REG_CAP)
+let ecap0=r64(drhd0+vtd.REG_ECAP)
+let caps=match vtd.decode_caps(cap0,ecap0){
+ok(c)=>c
+err(e)=>{
+log_line(fb_state,"[WARN] IOMMU_CAP_INVALID: {e} cap=0x{cap0.hex()} ecap=0x{ecap0.hex()}")
+return
+}
+}
+// Step 3: Allocate dedicated 512 KiB (128-page) IOMMU page-table pool
+let pool_pa=match buddy.alloc(mut pm,7){
+ok(p)=>p
+err(_)=>{
+log_line(fb_state,"[WARN] IOMMU_POOL_ALLOC_FAIL")
+return
+}
+}
+st_write(state_pa,ST_POOL_CUR,pool_pa)
+st_write(state_pa,ST_POOL_END,pool_pa+524288)
+st_write(state_pa,ST_LEVELS,caps.levels.to[U64]())
+st_write(state_pa,ST_AW_CODE,caps.aw_code.to[U64]())
+st_write(state_pa,ST_FRO_OFF,caps.fro_offset)
+st_write(state_pa,ST_NFR_COUNT,caps.nfr_count.to[U64]())
+st_write(state_pa,ST_IRO_OFF,caps.iro_offset)
+st_write(state_pa,ST_CACHING_MODE,if caps.caching_mode{1}else{0})
+st_write(state_pa,ST_RWBF,if caps.rwbf{1}else{0})
+st_write(state_pa,ST_SUPPORTS_2M,if caps.supports_2m{1}else{0})
+st_write(state_pa,ST_PT_SUPPORTED,if caps.pt_supported{1}else{0})
+st_write(state_pa,ST_NEXT_DID,1)
+st_write(state_pa,ST_DEV_COUNT,0)
+var dcnt=acpi_sum.dmar.drhds.len()
+if dcnt>4{
+dcnt=4
+}
+st_write(state_pa,ST_DRHD_COUNT,dcnt.to[U64]())
+var di=0
+while di<dcnt{
+st_write(state_pa,ST_DRHD_BASE0+di,acpi_sum.dmar.drhds[di].reg_base)
+di+=1
+}
+// Store RMRR entries for Domain 0 and per-device isolated domains
+var ridx=0
+for rmrr in acpi_sum.dmar.rmrrs{
+if ridx>=RMRR_MAX{
+break
+}
+if rmrr.scopes.len()==0{
+let slot=RMRR_TBL_OFF+ridx*RMRR_STRIDE
+st_write(state_pa,slot,rmrr.base_addr)
+st_write(state_pa,slot+1,rmrr.limit_addr)
+st_write(state_pa,slot+2,0xFFFF)
+st_write(state_pa,slot+3,1)
+ridx+=1
+}else{
+for sc in rmrr.scopes{
+if ridx>=RMRR_MAX{
+break
+}
+var rbdf:U64=0xFFFF
+if sc.path_devs.len()==1{
+rbdf=((sc.start_bus.to[U64]()<<8)|(sc.path_devs[0].to[U64]()<<3)|sc.path_fns[0].to[U64]())
+}
+let slot=RMRR_TBL_OFF+ridx*RMRR_STRIDE
+st_write(state_pa,slot,rmrr.base_addr)
+st_write(state_pa,slot+1,rmrr.limit_addr)
+st_write(state_pa,slot+2,rbdf)
+st_write(state_pa,slot+3,1)
+ridx+=1
+}
+}
+}
+st_write(state_pa,ST_RMRR_COUNT,ridx.to[U64]())
+// Step 4: Allocate Root Table and Domain 0 identity-mapped SLPT
+let root_pa=match pool_alloc_page(state_pa){
+ok(p)=>p
+err(_)=>return
+}
+let dom0_slpt=match pool_alloc_page(state_pa){
+ok(p)=>p
+err(_)=>return
+}
+st_write(state_pa,ST_ROOT_PA,root_pa)
+st_write(state_pa,ST_DOM0_SLPT_PA,dom0_slpt)
+// Build Domain 0 identity map covering 0..4 GiB (+ above-4G usable RAM up to 16 GiB) via 2 MiB superpages
+if caps.supports_2m{
+var addr:U64=0
+while addr<0x100000000{
+let _=slpt_map_2m(state_pa,dom0_slpt,addr,addr,true,true)
+addr=addr.wrap_add(0x200000)
+}
+for d in descs{
+if d.num_pages>0 and d.phys_start>=0x100000000 and d.phys_start<0x400000000{
+let a0=d.phys_start&0xFFFFFFFFFFE00000
+let a1=(d.phys_start.wrap_add(d.num_pages.wrap_mul(4096)).wrap_add(0x1FFFFF))&0xFFFFFFFFFFE00000
+var a=a0
+while a<a1 and a<0x400000000{
+let _=slpt_map_2m(state_pa,dom0_slpt,a,a,true,true)
+a=a.wrap_add(0x200000)
+}
+}
+}
+}else if not caps.pt_supported{
+for rmrr in acpi_sum.dmar.rmrrs{
+let sz=rmrr.limit_addr.wrap_sub(rmrr.base_addr).wrap_add(1)
+let _=slpt_map_range_4k(state_pa,dom0_slpt,rmrr.base_addr,sz,true,true)
+}
+}
+// Always ensure RMRR ranges are identity-mapped in Domain 0
+apply_rmrrs_for_bdf(state_pa,dom0_slpt,0xFFFF)
+// Populate Bus 0 Context Table (and any active secondary buses 1..7) into Domain 0
+let _=ensure_context_table(state_pa,0)
+var b=1
+while b<8{
+let bu=b.to[U8]()
+var has_dev=false
+var d=0
+while d<32{
+if pci_live.pci_read32(bu,d.to[U8](),0,0x00)!=0xFFFFFFFF{
+has_dev=true
+break
+}
+d+=1
+}
+if has_dev{
+let _=ensure_context_table(state_pa,bu)
+}
+b+=1
+}
+// Step 5: Program all DRHD units and enable Translation (GCMD.TE)
+var enabled_all=true
+di=0
+while di<dcnt{
+let base=st_read(state_pa,ST_DRHD_BASE0+di)
+// Disable Protected Memory Regions if firmware left PMEN.PRS set
+let pmen=r32(base+vtd.REG_PMEN)
+if(pmen&1)!=0{
+w32(base+vtd.REG_PMEN,0)
+var ps=0
+while(r32(base+vtd.REG_PMEN)&1)!=0 and ps<100000{
+unsafe{x86.pause()}
+ps+=1
+}
+}
+// Set Root Table Pointer
+w64(base+vtd.REG_RTADDR,root_pa)
+drhd_write_gcmd(base,vtd.GCMD_SRTP,0)
+if not drhd_wait_gsts_bit(base,vtd.GCMD_SRTP,true){
+enabled_all=false
+break
+}
+drhd_flush_wbf(base,caps.rwbf)
+drhd_inv_context_global(base)
+drhd_inv_iotlb_global(base,caps.iro_offset)
+// Mask fault interrupt (we use deterministic polling) and clear any pre-existing fault records
+w32(base+vtd.REG_FECTL,vtd.FECTL_IM)
+var fi=0
+while fi<caps.nfr_count{
+let faddr=base+caps.fro_offset+(fi*16).to[U64]()
+if(r64(faddr+8)&vtd.FRCD_HI_F)!=0{
+w64(faddr+8,vtd.FRCD_HI_F)
+}
+fi+=1
+}
+w32(base+vtd.REG_FSTS,vtd.FSTS_PFO)
+// Enable DMA Remapping Translation (GCMD.TE)
+drhd_write_gcmd(base,vtd.GCMD_TE,0)
+if not drhd_wait_gsts_bit(base,vtd.GCMD_TE,true){
+enabled_all=false
+break
+}
+di+=1
+}
+if not enabled_all{
+log_line(fb_state,"[WARN] IOMMU_ENABLE_TIMEOUT base=0x{drhd0.hex()}")
+return
+}
+st_write(state_pa,ST_ACTIVE,1)
+gs_block.offset(GS_IOMMU_ACTIVE).write_volatile(1)
+gs_block.offset(GS_IOMMU_MODE).write_volatile(1)
+gs_block.offset(GS_IOMMU_DRHD0).write_volatile(drhd0)
+let cm_i=if caps.caching_mode{1}else{0}
+let qi_i=if caps.qi_supported{1}else{0}
+log_line(fb_state,"IOMMU_VTD_OK drhd={dcnt} base=0x{drhd0.hex()} levels={caps.levels} cm={cm_i} qi={qi_i} rmrr={acpi_sum.dmar.rmrrs.len()} atsr={acpi_sum.dmar.atsrs.len()} sidp={acpi_sum.dmar.sidps.len()} mmio={mmio_kind_tag}")
+}
+}
+/// Isolate PCI device `(bus, dev, func)` into its own VT-d domain (if not already isolated)
+/// and explicitly map `[pa .. pa + size_bytes)` (4 KiB pages, R+W) into that device's SLPT.
+/// No-op when `IOMMU.ON` is inactive.
+pub fn map_pci_dma(bus:U8,dev:U8,func:U8,pa:U64,size_bytes:U64)!ring0!unsafe{
+let bdf=((bus.to[U64]()<<8)|((dev.to[U64]()&0x1F)<<3)|(func.to[U64]()&7))
+map_pci_bdf_dma(bdf,pa,size_bytes)
+}
+/// Same as `map_pci_dma`, taking a packed 16-bit PCI BDF (`(bus<<8)|(dev<<3)|func`).
+pub fn map_pci_bdf_dma(bdf:U64,pa:U64,size_bytes:U64)!ring0!unsafe{
+if not is_active()or pa==0 or size_bytes==0{
+return
+}
+unsafe{
+let gs=get_gs_ptr()
+let st=gs.offset(GS_IOMMU_STATE_PA).read_volatile()
+if st==0{
+return
+}
+let dev_cnt=st_read(st,ST_DEV_COUNT).to[Int]()
+var found_idx=-1
+var i=0
+while i<dev_cnt{
+if st_read(st,DEV_TBL_OFF+i*DEV_STRIDE)==bdf{
+found_idx=i
+break
+}
+i+=1
+}
+var did:U16=0
+var slpt_pa:U64=0
+if found_idx>=0{
+let base_slot=DEV_TBL_OFF+found_idx*DEV_STRIDE
+did=st_read(st,base_slot+1).to[U16]()
+slpt_pa=st_read(st,base_slot+2)
+}else{
+if dev_cnt>=DEV_MAX{
+return
+}
+let next_did=st_read(st,ST_NEXT_DID)
+did=next_did.to[U16]()
+slpt_pa=match pool_alloc_page(st){
+ok(p)=>p
+err(_)=>return
+}
+// Identity-map any RMRRs scoped to this device before switching its context entry
+apply_rmrrs_for_bdf(st,slpt_pa,bdf)
+let base_slot=DEV_TBL_OFF+dev_cnt*DEV_STRIDE
+st_write(st,base_slot,bdf)
+st_write(st,base_slot+1,next_did)
+st_write(st,base_slot+2,slpt_pa)
+st_write(st,base_slot+3,0)
+st_write(st,ST_DEV_COUNT,(dev_cnt+1).to[U64]())
+st_write(st,ST_NEXT_DID,next_did+1)
+found_idx=dev_cnt
+// Map the requested buffer BEFORE switching context entry so the device never sees an empty table during init
+let mapped=match slpt_map_range_4k(st,slpt_pa,pa,size_bytes,true,true){
+ok(n)=>n
+err(_)=>0
+}
+st_write(st,base_slot+3,mapped.to[U64]())
+let bus=((bdf>>8)&0xFF).to[U8]()
+let devfn=(bdf&0xFF).to[U8]()
+let _=set_device_context(st,bus,devfn,slpt_pa,did)
+return
+}
+let mapped=match slpt_map_range_4k(st,slpt_pa,pa,size_bytes,true,true){
+ok(n)=>n
+err(_)=>0
+}
+let prev=st_read(st,DEV_TBL_OFF+found_idx*DEV_STRIDE+3)
+st_write(st,DEV_TBL_OFF+found_idx*DEV_STRIDE+3,prev+mapped.to[U64]())
+invalidate_all_drhds(st,did,false)
+}
+}
+/// Poll all DRHD Fault Recording Registers (`FRCD_REG`), log every hardware fault as
+/// `IOMMU_FAULT drhd=... sid=... reason=0x... rw=... addr=0x...`, and clear the fault bit.
+pub fn poll_faults(fb_state:Ptr[U64])->Int!ring0!unsafe{
+if not is_active(){
+return 0
+}
+unsafe{
+let gs=get_gs_ptr()
+let st=gs.offset(GS_IOMMU_STATE_PA).read_volatile()
+if st==0{
+return 0
+}
+let dcnt=st_read(st,ST_DRHD_COUNT).to[Int]()
+let fro=st_read(st,ST_FRO_OFF)
+let nfr=st_read(st,ST_NFR_COUNT).to[Int]()
+var new_faults=0
+var di=0
+while di<dcnt{
+let base=st_read(st,ST_DRHD_BASE0+di)
+let fsts=r32(base+vtd.REG_FSTS)
+if(fsts&(vtd.FSTS_PPF|vtd.FSTS_PFO))!=0{
+var fi=0
+while fi<nfr{
+let faddr=base+fro+(fi*16).to[U64]()
+let lo=r64(faddr)
+let hi=r64(faddr+8)
+match vtd.decode_frcd(lo,hi){
+some(f)=>{
+let rw=if f.is_read{"R"}else{"W"}
+log_line(fb_state,"IOMMU_FAULT drhd={di} sid={f.bus}:{f.dev}.{f.func} reason=0x{f.reason.hex()} rw={rw} addr=0x{f.addr.hex()}")
+// W1C: write 1 to bit 63 (F) to clear the fault recording entry
+w64(faddr+8,vtd.FRCD_HI_F)
+new_faults+=1
+}
+none=>{}
+}
+fi+=1
+}
+if(fsts&vtd.FSTS_PFO)!=0{
+w32(base+vtd.REG_FSTS,vtd.FSTS_PFO)
+}
+}
+di+=1
+}
+if new_faults>0{
+let tot=st_read(st,ST_FAULT_TOTAL)+new_faults.to[U64]()
+st_write(st,ST_FAULT_TOTAL,tot)
+gs.offset(GS_IOMMU_FAULTS).write_volatile(tot)
+}
+new_faults
+}
+}
+/// Opt-in DMA fault isolation test (runs ONLY when both `\SQDIR001\IOMMU.ON` and `\SQDIR001\IOMMU.TST`
+/// are present). Issues a VirtIO-blk sector READ targeting an intentionally UNMAPPED 16 KiB sentinel
+/// buffer, confirms VT-d hardware blocks the DMA and records `IOMMU_FAULT`, verifies kernel RAM at
+/// the sentinel address is untouched, and resets the device cleanly so boot continues normally.
+pub fn run_fault_test(mut pm:buddy.BuddyPmm,virtio_bdf:U64,virtio_bar0:U64,fb_state:Ptr[U64])->Bool!ring0!unsafe{
+if not is_active()or virtio_bar0==0{
+log_line(fb_state,"[WARN] IOMMU_FAULT_TEST_SKIP (iommu inactive or no virtio-blk)")
+return false
+}
+unsafe{
+let sentinel_pa=match buddy.alloc(mut pm,2){
+ok(p)=>p
+err(_)=>{
+log_line(fb_state,"[WARN] IOMMU_FAULT_TEST_ALLOC_FAIL")
+return false
+}
+}
+var zi:U64=0
+while zi<4{
+zero_page(sentinel_pa+zi*4096)
+zi+=1
+}
+// Attempt DMA read into UNMAPPED sentinel_pa (intentionally NOT registered via map_pci_bdf_dma!).
+// virtio_blk_sector_io plants 0xFF at sentinel_pa+0x3240 (status byte) before ringing doorbell.
+let io_res=elf_disk.virtio_blk_sector_io(virtio_bar0,sentinel_pa,0,false,Bytes.of([]))
+let blocked=io_res.is_err()
+let faults=poll_faults(fb_state)
+let st_ptr:Ptr[U8]=Ptr.from_addr(sentinel_pa+0x3240)
+let after_st=st_ptr.read_volatile()
+let intact=after_st==0xFF
+if blocked and faults>0 and intact{
+log_line(fb_state,"IOMMU_FAULT_TEST_OK blocked=1 faults={faults} sentinel_intact=1 bdf=0x{virtio_bdf.hex()}")
+true
+}else{
+log_line(fb_state,"IOMMU_FAULT_TEST_FAIL blocked={if blocked{1}else{0}} faults={faults} sentinel_intact={if intact{1}else{0}}")
+false
+}
+}
+}

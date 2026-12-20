@@ -20,6 +20,9 @@ pub const EFI_ACPI_MEMORY_NVS:U32=10
 pub const EFI_MEMORY_MAPPED_IO:U32=11
 pub const PAGE_SIZE:U64=4096
 pub const MIN_DESC_SIZE:Int=40
+pub const MMIO_INVALID:Int=0
+pub const MMIO_UNLISTED_HOLE:Int=1
+pub const MMIO_EXPLICIT:Int=2
 @derive(Eq,Show)
 pub struct MemDescriptor{
 pub kind:U32
@@ -130,6 +133,54 @@ merged.push(r)
 }
 merged
 }
+/// Validate whether a physical MMIO region `[base, base + size)` is safe to access given the UEFI memory map.
+/// Returns:
+/// - `MMIO_INVALID` (0): zero, unaligned, overflow, >= 4 GiB (when `require_below_4g`), or overlaps any RAM/non-MMIO descriptor.
+/// - `MMIO_EXPLICIT` (2): completely covered by `EFI_MEMORY_MAPPED_IO` or `EFI_RESERVED` descriptors and disjoint from RAM.
+/// - `MMIO_UNLISTED_HOLE` (1): disjoint from all RAM descriptors and inside the x86 chipset MMIO aperture (`0xFEC00000..0xFF000000`),
+///   which some firmware (including OVMF) omits from the UEFI memory map.
+pub fn classify_mmio_region(base:U64,size:U64,descs:List[MemDescriptor],require_below_4g:Bool)->Int{
+if base==0 or size==0 or(base&(PAGE_SIZE-1))!=0 or(size&(PAGE_SIZE-1))!=0{
+return MMIO_INVALID
+}
+let end=base.wrap_add(size)
+if end<=base{
+return MMIO_INVALID
+}
+if require_below_4g and end>0x100000000{
+return MMIO_INVALID
+}
+var covered_explicit=false
+for d in descs{
+if d.num_pages==0{
+continue
+}
+let d_bytes=d.num_pages.wrap_mul(PAGE_SIZE)
+let d_end=d.phys_start.wrap_add(d_bytes)
+if d_end<=d.phys_start{
+continue
+}
+let overlaps=base<d_end and end>d.phys_start
+if not overlaps{
+continue
+}
+if d.kind==EFI_MEMORY_MAPPED_IO or d.kind==EFI_RESERVED{
+if base>=d.phys_start and end<=d_end{
+covered_explicit=true
+}
+}else{
+// Overlaps RAM, Loader, BootServices, RuntimeServices, Unusable, or ACPI memory -> reject!
+return MMIO_INVALID
+}
+}
+if covered_explicit{
+return MMIO_EXPLICIT
+}
+if base>=0xFEC00000 and end<=0xFF000000{
+return MMIO_UNLISTED_HOLE
+}
+MMIO_INVALID
+}
 fn encode_desc(d:MemDescriptor,stride:Int)->List[U8]{
 var out:List[U8]=[]
 write_u32_le(mut out,d.kind)
@@ -168,6 +219,24 @@ assert parse_memory_map([0,0],32).is_err()
 assert parse_memory_map([0,0,0],40).is_err()
 let bad=MemDescriptor{kind:EFI_CONVENTIONAL_MEMORY,phys_start:0x1234,virt_start:0,num_pages:1,attr:0}
 assert parse_memory_map(encode_desc(bad,40),40).is_err()
+}
+test"classify_mmio_region accepts explicit MMIO/reserved and chipset hole, rejects RAM and bad alignment"{
+let ram=MemDescriptor{kind:EFI_CONVENTIONAL_MEMORY,phys_start:0x100000,virt_start:0,num_pages:256,attr:0xF}
+let mmio=MemDescriptor{kind:EFI_MEMORY_MAPPED_IO,phys_start:0xFED90000,virt_start:0,num_pages:1,attr:0x1}
+let resv=MemDescriptor{kind:EFI_RESERVED,phys_start:0xFED91000,virt_start:0,num_pages:2,attr:0}
+let acpi=MemDescriptor{kind:EFI_ACPI_RECLAIM_MEMORY,phys_start:0x7FE00000,virt_start:0,num_pages:4,attr:0}
+let descs=[ram,mmio,resv,acpi]
+assert classify_mmio_region(0xFED90000,4096,descs,true)==MMIO_EXPLICIT
+assert classify_mmio_region(0xFED91000,4096,descs,true)==MMIO_EXPLICIT
+// Unlisted chipset hole (e.g., OVMF omits DRHD at 0xFED93000)
+assert classify_mmio_region(0xFED93000,4096,descs,true)==MMIO_UNLISTED_HOLE
+// Reject RAM, ACPI, low unmapped hole, unaligned, zero, >= 4 GiB
+assert classify_mmio_region(0x100000,4096,descs,true)==MMIO_INVALID
+assert classify_mmio_region(0x7FE00000,4096,descs,true)==MMIO_INVALID
+assert classify_mmio_region(0x80000000,4096,descs,true)==MMIO_INVALID
+assert classify_mmio_region(0xFED90004,4096,descs,true)==MMIO_INVALID
+assert classify_mmio_region(0,4096,descs,true)==MMIO_INVALID
+assert classify_mmio_region(0x100000000,4096,descs,true)==MMIO_INVALID
 }
 prop"uefi coalescing preserves total pages for disjoint conventional regions"(p1_raw:Int,p2_raw:Int){
 let p1=((p1_raw&0x3F)+1).to[U64]()

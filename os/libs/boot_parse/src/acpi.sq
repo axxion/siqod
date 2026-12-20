@@ -63,11 +63,67 @@ pub x_pm1a_addr:U64
 pub x_pm1b_asid:U8
 pub x_pm1b_addr:U64
 }
+pub const DMAR_TYPE_DRHD:U16=0
+pub const DMAR_TYPE_RMRR:U16=1
+pub const DMAR_TYPE_ATSR:U16=2
+pub const DMAR_TYPE_RHSA:U16=3
+pub const DMAR_TYPE_ANDD:U16=4
+pub const DMAR_TYPE_SATC:U16=5
+pub const DMAR_TYPE_SIDP:U16=6
+pub const DMAR_SCOPE_PCI_ENDPOINT:U8=1
+pub const DMAR_SCOPE_PCI_SUBHIERARCHY:U8=2
+pub const DMAR_SCOPE_IOAPIC:U8=3
+pub const DMAR_SCOPE_MSI_HPET:U8=4
+pub const DMAR_SCOPE_ACPI_DEVICE:U8=5
+pub const DMAR_DRHD_FLAG_INCLUDE_PCI_ALL:U8=1
+pub const DMAR_ATSR_FLAG_ALL_PORTS:U8=1
+@derive(Eq,Show)
+pub struct DmarDevScope{
+pub scope_type:U8
+pub flags:U8
+pub enum_id:U8
+pub start_bus:U8
+pub path_devs:List[U8]
+pub path_fns:List[U8]
+}
+@derive(Eq,Show)
+pub struct DmarDrhd{
+pub flags:U8
+pub size_pow2:U8
+pub segment:U16
+pub reg_base:U64
+pub scopes:List[DmarDevScope]
+}
+@derive(Eq,Show)
+pub struct DmarRmrr{
+pub segment:U16
+pub base_addr:U64
+pub limit_addr:U64
+pub scopes:List[DmarDevScope]
+}
+@derive(Eq,Show)
+pub struct DmarAtsr{
+pub flags:U8
+pub segment:U16
+pub scopes:List[DmarDevScope]
+}
+@derive(Eq,Show)
+pub struct DmarSidp{
+pub segment:U16
+pub scopes:List[DmarDevScope]
+}
 @derive(Eq,Show)
 pub struct DmarInfo{
 pub host_addr_width:U8
 pub flags:U8
 pub drhd_bases:List[U64]
+pub drhds:List[DmarDrhd]
+pub rmrrs:List[DmarRmrr]
+pub atsrs:List[DmarAtsr]
+pub sidps:List[DmarSidp]
+}
+pub fn dmar_empty()->DmarInfo{
+DmarInfo{host_addr_width:0,flags:0,drhd_bases:[],drhds:[],rmrrs:[],atsrs:[],sidps:[]}
 }
 @derive(Eq,Show)
 pub struct HpetInfo{
@@ -336,7 +392,46 @@ xb_addr=uefi_mem.read_u64_le(bs,188)?
 }
 ok(FadtInfo{fadt_revision:fadt_rev,pm_tmr_blk:pm_tmr,pm_tmr_32bit:is_32bit,iapc_boot_arch:iapc_arch,reset_reg_addr:rst_addr,reset_value:rst_val,flags:flags,reset_asid:rst_asid,reset_width:rst_width,reset_bit_off:rst_off,dsdt_addr:dsdt,smi_cmd:smi,acpi_enable:acpi_en,pm1a_cnt_blk:pm1a,pm1b_cnt_blk:pm1b,pm1_cnt_len:pm1_len,x_pm1a_asid:xa_asid,x_pm1a_addr:xa_addr,x_pm1b_asid:xb_asid,x_pm1b_addr:xb_addr})
 }
-/// P8: Parse ACPI VT-d DMAR ("DMAR") table and extract DRHD register base addresses.
+fn parse_dmar_scopes(bs:List[U8],start:Int,end:Int)->Res[List[DmarDevScope],Str]{
+var scopes:List[DmarDevScope]=[]
+var pos=start
+var count=0
+while pos<end{
+if count>=64{
+return err("DMAR device scope count exceeds limit")
+}
+if pos+6>end{
+return err("truncated DMAR device scope header")
+}
+let stype=bs[pos]
+let slen=bs[pos+1].to[Int]()
+if slen<8 or pos+slen>end or((slen-6)&1)!=0{
+return err("invalid DMAR device scope length")
+}
+let sflags=bs[pos+2]
+let enum_id=bs[pos+4]
+let start_bus=bs[pos+5]
+var pdevs:List[U8]=[]
+var pfns:List[U8]=[]
+var p=pos+6
+while p<pos+slen{
+let dev=bs[p]
+let func=bs[p+1]
+if dev>31 or func>7{
+return err("invalid PCI device/function in DMAR scope path")
+}
+pdevs.push(dev)
+pfns.push(func)
+p+=2
+}
+scopes.push(DmarDevScope{scope_type:stype,flags:sflags,enum_id:enum_id,start_bus:start_bus,path_devs:pdevs,path_fns:pfns})
+pos+=slen
+count+=1
+}
+ok(scopes)
+}
+/// Hardened ACPI VT-d DMAR ("DMAR") parser per Intel VT-d Architecture Spec Rev 5.20 §8.1-§8.9.
+/// Parses DRHD (0), RMRR (1), ATSR (2), and SIDP (6) with strict length, alignment, and scope bounds.
 pub fn parse_dmar(bs:List[U8])->Res[DmarInfo,Str]{
 if bs.len()<48{
 return err("DMAR shorter than 48 bytes")
@@ -345,28 +440,98 @@ if not match_ascii(bs,0,"DMAR"){
 return err("invalid DMAR signature")
 }
 let total_len=uefi_mem.read_u32_le(bs,4)?.to[Int]()
-if total_len<48 or total_len>bs.len(){
+if total_len<48 or total_len>bs.len()or total_len>16384{
 return err("invalid DMAR length")
 }
 if acpi_checksum(bs,0,total_len)?!=0{
 return err("invalid DMAR checksum")
 }
 let haw=bs[36]
+if haw>63{
+return err("invalid DMAR host address width")
+}
 let dflags=bs[37]
 var bases:List[U64]=[]
+var drhds:List[DmarDrhd]=[]
+var rmrrs:List[DmarRmrr]=[]
+var atsrs:List[DmarAtsr]=[]
+var sidps:List[DmarSidp]=[]
 var off=48
-while off+4<=total_len{
+var entries=0
+while off<total_len{
+if entries>=64{
+return err("DMAR remapping structure count exceeds limit")
+}
+if off+4>total_len{
+return err("truncated DMAR remapping structure header")
+}
 let rtype=read_u16_le(bs,off)?
 let rlen=read_u16_le(bs,off+2)?.to[Int]()
 if rlen<4 or off+rlen>total_len{
 return err("invalid DMAR remapping structure length")
 }
-if rtype==0 and rlen>=16{
-bases.push(uefi_mem.read_u64_le(bs,off+8)?)
+if rtype==DMAR_TYPE_DRHD{
+if rlen<16{
+return err("DRHD structure shorter than 16 bytes")
+}
+let flags=bs[off+4]
+let size_pow2=bs[off+5]&0x0F
+let seg=read_u16_le(bs,off+6)?
+let reg_base=uefi_mem.read_u64_le(bs,off+8)?
+if reg_base==0 or(reg_base&0xFFF)!=0{
+return err("DRHD register base is zero or not 4 KiB aligned")
+}
+let scopes=parse_dmar_scopes(bs,off+16,off+rlen)?
+bases.push(reg_base)
+drhds.push(DmarDrhd{flags:flags,size_pow2:size_pow2,segment:seg,reg_base:reg_base,scopes:scopes})
+}else if rtype==DMAR_TYPE_RMRR{
+if rlen<24{
+return err("RMRR structure shorter than 24 bytes")
+}
+let seg=read_u16_le(bs,off+6)?
+let rbase=uefi_mem.read_u64_le(bs,off+8)?
+let rlimit=uefi_mem.read_u64_le(bs,off+16)?
+if(rbase&0xFFF)!=0 or rlimit<=rbase{
+return err("RMRR base/limit invalid or unaligned")
+}
+let rsize=rlimit.wrap_sub(rbase).wrap_add(1)
+if rsize==0 or(rsize&0xFFF)!=0{
+return err("RMRR region size is not a 4 KiB multiple")
+}
+let scopes=parse_dmar_scopes(bs,off+24,off+rlen)?
+rmrrs.push(DmarRmrr{segment:seg,base_addr:rbase,limit_addr:rlimit,scopes:scopes})
+}else if rtype==DMAR_TYPE_ATSR{
+if rlen<8{
+return err("ATSR structure shorter than 8 bytes")
+}
+let aflags=bs[off+4]
+let seg=read_u16_le(bs,off+6)?
+let scopes=parse_dmar_scopes(bs,off+8,off+rlen)?
+atsrs.push(DmarAtsr{flags:aflags,segment:seg,scopes:scopes})
+}else if rtype==DMAR_TYPE_SIDP{
+if rlen<8{
+return err("SIDP structure shorter than 8 bytes")
+}
+let seg=read_u16_le(bs,off+6)?
+let scopes=parse_dmar_scopes(bs,off+8,off+rlen)?
+sidps.push(DmarSidp{segment:seg,scopes:scopes})
+}else if rtype==DMAR_TYPE_RHSA{
+if rlen<20{
+return err("RHSA structure shorter than 20 bytes")
+}
+}else if rtype==DMAR_TYPE_ANDD{
+if rlen<9{
+return err("ANDD structure shorter than 9 bytes")
+}
+}else if rtype==DMAR_TYPE_SATC{
+if rlen<8{
+return err("SATC structure shorter than 8 bytes")
+}
 }
 off+=rlen
+entries+=1
 }
-ok(DmarInfo{host_addr_width:haw,flags:dflags,drhd_bases:bases})
+ok(DmarInfo{host_addr_width:haw,flags:dflags,drhd_bases:bases,drhds:drhds,rmrrs:rmrrs,atsrs:atsrs,sidps:sidps})
 }
 /// Parse and validate an ACPI HPET ("HPET") table for MMIO base address.
 pub fn parse_hpet(bs:List[U8])->Res[HpetInfo,Str]{
@@ -730,4 +895,105 @@ fix_checksum(mut o,9,o.len())
 let oi=parse_fadt(o).unwrap()
 assert oi.dsdt_addr==0x6000 and oi.pm1a_cnt_blk==0xB004 and oi.pm1_cnt_len==2
 assert oi.reset_reg_addr==0 and oi.reset_asid==0 and oi.x_pm1a_addr==0 and oi.x_pm1b_addr==0 and oi.flags==0
+}
+test"I7: DMAR parses DRHD, RMRR, ATSR, SIDP with device scopes and rejects malformed tables"{
+// Build DMAR containing:
+// 1. DRHD (16 + 8 = 24 bytes): flags=1 (INCLUDE_PCI_ALL), base=0xFED90000, scope PCI endpoint 00:1D.0
+// 2. RMRR (24 + 8 = 32 bytes): base=0x7F000000, limit=0x7F00FFFF (64 KiB), scope PCI endpoint 00:14.0
+// 3. ATSR (8 + 8 = 16 bytes): flags=0, scope PCI sub-hierarchy 00:01.0
+// 4. SIDP (8 + 8 = 16 bytes): seg=0, scope PCI endpoint 00:02.0 with flags=0x01
+let total=48+24+32+16+16
+var d=make_sdt_header("DMAR",total)
+d[36]=38 // 39-bit HAW
+d[37]=1 // INTR_REMAP
+// DRHD at 48
+var o=48
+d[o]=0
+d[o+2]=24
+d[o+4]=1 // INCLUDE_PCI_ALL
+d[o+8]=0x00
+d[o+9]=0x00
+d[o+10]=0xD9
+d[o+11]=0xFE
+// DRHD scope at 48+16=64
+d[o+16]=1 // PCI Endpoint
+d[o+17]=8 // len
+d[o+21]=0 // start_bus
+d[o+22]=0x1D // dev
+d[o+23]=0 // fn
+// RMRR at 72
+o=72
+d[o]=1
+d[o+2]=32
+// base = 0x7F000000
+d[o+11]=0x7F
+// limit = 0x7F00FFFF
+d[o+16]=0xFF
+d[o+17]=0xFF
+d[o+18]=0x00
+d[o+19]=0x7F
+// RMRR scope at 72+24=96
+d[o+24]=1
+d[o+25]=8
+d[o+29]=0
+d[o+30]=0x14
+d[o+31]=0
+// ATSR at 104
+o=104
+d[o]=2
+d[o+2]=16
+d[o+4]=0
+d[o+8]=2 // PCI sub-hierarchy
+d[o+9]=8
+d[o+13]=0
+d[o+14]=1
+d[o+15]=0
+// SIDP at 120
+o=120
+d[o]=6
+d[o+2]=16
+d[o+8]=1
+d[o+9]=8
+d[o+10]=1 // SIDP device flags
+d[o+13]=0
+d[o+14]=2
+d[o+15]=0
+fix_checksum(mut d,9,total)
+let info=parse_dmar(d).unwrap()
+assert info.host_addr_width==38
+assert info.drhds.len()==1 and info.drhds[0].reg_base==0xFED90000 and info.drhds[0].flags==1
+assert info.drhds[0].scopes.len()==1 and info.drhds[0].scopes[0].path_devs[0]==0x1D
+assert info.rmrrs.len()==1 and info.rmrrs[0].base_addr==0x7F000000 and info.rmrrs[0].limit_addr==0x7F00FFFF
+assert info.rmrrs[0].scopes.len()==1 and info.rmrrs[0].scopes[0].path_devs[0]==0x14
+assert info.atsrs.len()==1 and info.atsrs[0].scopes.len()==1 and info.atsrs[0].scopes[0].scope_type==2
+assert info.sidps.len()==1 and info.sidps[0].scopes.len()==1 and info.sidps[0].scopes[0].flags==1
+// Negative 1: RMRR limit <= base -> rejected
+var bad1=d
+bad1[72+16]=0
+bad1[72+17]=0
+fix_checksum(mut bad1,9,total)
+assert parse_dmar(bad1).is_err()
+// Negative 2: RMRR non-4KiB size (limit=0x7F00FFFE) -> rejected
+var bad2=d
+bad2[72+16]=0xFE
+fix_checksum(mut bad2,9,total)
+assert parse_dmar(bad2).is_err()
+// Negative 3: DRHD unaligned base -> rejected
+var bad3=d
+bad3[48+8]=0x04
+fix_checksum(mut bad3,9,total)
+assert parse_dmar(bad3).is_err()
+// Negative 4: Malformed device scope length (odd = 7) -> rejected
+var bad4=d
+bad4[48+17]=7
+fix_checksum(mut bad4,9,total)
+assert parse_dmar(bad4).is_err()
+// Negative 5: Trailing 2 bytes after last structure -> rejected
+var bad5=make_sdt_header("DMAR",48+16+2)
+bad5[48]=0
+bad5[50]=16
+bad5[58]=0xD9
+bad5[59]=0xFE
+fix_checksum(mut bad5,9,bad5.len())
+assert parse_dmar(bad5).is_err()
 }

@@ -1,0 +1,482 @@
+// Intel VT-d (DMA Remapping) hardware register definitions, entry encoders,
+// fault record decoders, and pure host-testable Second-Level Page Table (SLPT) model.
+// Follows Intel VT-d Architecture Specification Rev. 5.20 (§9, §10.4).
+// ---- DRHD MMIO Register Offsets (§10.4) ----
+pub const REG_VER:U64=0x00
+pub const REG_CAP:U64=0x08
+pub const REG_ECAP:U64=0x10
+pub const REG_GCMD:U64=0x18
+pub const REG_GSTS:U64=0x1C
+pub const REG_RTADDR:U64=0x20
+pub const REG_CCMD:U64=0x28
+pub const REG_FSTS:U64=0x34
+pub const REG_FECTL:U64=0x38
+pub const REG_FEDATA:U64=0x3C
+pub const REG_FEADDR:U64=0x40
+pub const REG_FEUADDR:U64=0x44
+pub const REG_PMEN:U64=0x64
+// ---- Global Command / Status Bits (§10.4.4, §10.4.5) ----
+pub const GCMD_TE:U32=0x80000000
+pub const GCMD_SRTP:U32=0x40000000
+pub const GCMD_SFL:U32=0x20000000
+pub const GCMD_EAFL:U32=0x10000000
+pub const GCMD_WBF:U32=0x08000000
+pub const GCMD_QIE:U32=0x04000000
+pub const GCMD_IRE:U32=0x02000000
+pub const GCMD_SIRTP:U32=0x01000000
+pub const GCMD_CFI:U32=0x00800000
+// Persistent status bits in GSTS that must be preserved when writing one-shot GCMD bits.
+pub const GSTS_PERSISTENT_MASK:U32=0x96800000
+// ---- Context Cache & IOTLB Invalidation Bits (§10.4.7, §10.4.8) ----
+pub const CCMD_ICC:U64=0x8000000000000000
+pub const CCMD_CIRG_GLOBAL:U64=0x2000000000000000
+pub const CCMD_CIRG_DOMAIN:U64=0x4000000000000000
+pub const CCMD_CIRG_DEVICE:U64=0x6000000000000000
+pub const IOTLB_IVT:U64=0x8000000000000000
+pub const IOTLB_IIRG_GLOBAL:U64=0x1000000000000000
+pub const IOTLB_IIRG_DOMAIN:U64=0x2000000000000000
+pub const IOTLB_IIRG_PAGE:U64=0x3000000000000000
+pub const IOTLB_DR:U64=0x0002000000000000
+pub const IOTLB_DW:U64=0x0001000000000000
+// ---- Fault Status & Recording Register Bits (§10.4.9, §10.4.14) ----
+pub const FSTS_PFO:U32=0x00000001
+pub const FSTS_PPF:U32=0x00000002
+pub const FECTL_IM:U32=0x80000000
+pub const FRCD_HI_F:U64=0x8000000000000000
+pub const FRCD_HI_T_READ:U64=0x4000000000000000
+// ---- Second-Level Page Table Entry Flags (§9.6) ----
+pub const SLPT_R:U64=0x01
+pub const SLPT_W:U64=0x02
+pub const SLPT_SP:U64=0x80
+pub const SLPT_ADDR_MASK:U64=0x000FFFFFFFFFF000
+pub const SLPT_2M_ADDR_MASK:U64=0x000FFFFFFFE00000
+pub const PAGE_SIZE:U64=4096
+// ---- Address Width Codes (Context Entry AW field, §9.2) ----
+pub const AW_39BIT_3LVL:U8=1
+pub const AW_48BIT_4LVL:U8=2
+@derive(Eq,Show)
+pub struct VtdCaps{
+pub max_domains:Int
+pub rwbf:Bool
+pub caching_mode:Bool
+pub sagaw:U8
+pub levels:Int
+pub aw_code:U8
+pub mgaw:Int
+pub fro_offset:U64
+pub nfr_count:Int
+pub supports_2m:Bool
+pub qi_supported:Bool
+pub pt_supported:Bool
+pub iro_offset:U64
+}
+@derive(Eq,Show)
+pub struct VtdFault{
+pub is_read:Bool
+pub reason:U8
+pub sid:U16
+pub bus:U8
+pub dev:U8
+pub func:U8
+pub addr:U64
+}
+/// Compose a GCMD write value preserving persistent GSTS bits.
+pub fn gcmd_compose(gsts:U32,set_bits:U32,clear_bits:U32)->U32{
+let keep=gsts&GSTS_PERSISTENT_MASK
+(keep&(clear_bits^0xFFFFFFFF))|set_bits
+}
+/// Decode `CAP_REG` and `ECAP_REG` into structured VT-d capabilities.
+/// Selects 4-level (48-bit) if SAGAW bit 2 is set, else 3-level (39-bit) if SAGAW bit 1 is set.
+pub fn decode_caps(cap:U64,ecap:U64)->Res[VtdCaps,Str]{
+let nd=(cap&0x7).to[Int]()
+if nd>6{
+return err("CAP.ND out of range")
+}
+let max_domains=1<<(4+nd*2)
+let rwbf=((cap>>4)&1)!=0
+let cm=((cap>>7)&1)!=0
+let sagaw=((cap>>8)&0x1F).to[U8]()
+var levels=0
+var aw_code:U8=0
+if(sagaw&0x04)!=0{
+levels=4
+aw_code=AW_48BIT_4LVL
+}else if(sagaw&0x02)!=0{
+levels=3
+aw_code=AW_39BIT_3LVL
+}else{
+return err("CAP.SAGAW supports neither 39-bit nor 48-bit second-level paging")
+}
+let mgaw=(((cap>>16)&0x3F)+1).to[Int]()
+let fro_offset=((cap>>24)&0x3FF)*16
+let sllps=((cap>>34)&0x0F).to[U8]()
+let supports_2m=(sllps&0x01)!=0
+let nfr_count=(((cap>>40)&0xFF)+1).to[Int]()
+if fro_offset<0x80 or fro_offset>0xFF0{
+return err("CAP.FRO out of 4 KiB MMIO bounds")
+}
+let qi=((ecap>>1)&1)!=0
+let pt=((ecap>>6)&1)!=0
+let iro_offset=((ecap>>8)&0x3FF)*16
+if iro_offset<0x80 or iro_offset>0xFF0{
+return err("ECAP.IRO out of 4 KiB MMIO bounds")
+}
+ok(VtdCaps{
+max_domains:max_domains,
+rwbf:rwbf,
+caching_mode:cm,
+sagaw:sagaw,
+levels:levels,
+aw_code:aw_code,
+mgaw:mgaw,
+fro_offset:fro_offset,
+nfr_count:nfr_count,
+supports_2m:supports_2m,
+qi_supported:qi,
+pt_supported:pt,
+iro_offset:iro_offset,
+})
+}
+/// Encode a 128-bit Root Table Entry pointing to a 4 KiB-aligned Context Table.
+pub fn encode_root_entry(ctx_table_pa:U64)->Res[(U64,U64),Str]{
+if ctx_table_pa==0 or(ctx_table_pa&0xFFF)!=0{
+return err("context table PA must be non-zero and 4 KiB aligned")
+}
+ok(((ctx_table_pa&SLPT_ADDR_MASK)|1,0))
+}
+/// Encode a 128-bit Context Table Entry for second-level translation or pass-through.
+pub fn encode_context_entry(slpt_pa:U64,aw_code:U8,did:U16,passthrough:Bool)->Res[(U64,U64),Str]{
+if not passthrough and(slpt_pa==0 or(slpt_pa&0xFFF)!=0){
+return err("SLPT root PA must be non-zero and 4 KiB aligned")
+}
+if aw_code!=AW_39BIT_3LVL and aw_code!=AW_48BIT_4LVL{
+return err("unsupported AW code")
+}
+let tt:U64=if passthrough{2}else{0}
+let lo=(slpt_pa&SLPT_ADDR_MASK)|(tt<<2)|1
+let hi=((did.to[U64]()&0xFFFF)<<8)|(aw_code.to[U64]()&0x7)
+ok((lo,hi))
+}
+/// Encode a non-leaf SLPT entry pointing to a child 4 KiB page table.
+pub fn encode_slpt_nonleaf(child_pa:U64)->U64{
+(child_pa&SLPT_ADDR_MASK)|SLPT_R|SLPT_W
+}
+/// Encode a 4 KiB leaf SLPT entry with explicit Read/Write permissions.
+pub fn encode_slpt_leaf_4k(pa:U64,read:Bool,write:Bool)->U64{
+var flags:U64=0
+if read{
+flags=flags|SLPT_R
+}
+if write{
+flags=flags|SLPT_W
+}
+(pa&SLPT_ADDR_MASK)|flags
+}
+/// Encode a 2 MiB superpage leaf SLPT entry (level 2).
+pub fn encode_slpt_leaf_2m(pa:U64,read:Bool,write:Bool)->U64{
+var flags:U64=SLPT_SP
+if read{
+flags=flags|SLPT_R
+}
+if write{
+flags=flags|SLPT_W
+}
+(pa&SLPT_2M_ADDR_MASK)|flags
+}
+pub fn ccmd_global()->U64{
+CCMD_ICC|CCMD_CIRG_GLOBAL
+}
+pub fn ccmd_domain(did:U16)->U64{
+CCMD_ICC|CCMD_CIRG_DOMAIN|(did.to[U64]()&0xFFFF)
+}
+pub fn iotlb_global()->U64{
+IOTLB_IVT|IOTLB_IIRG_GLOBAL|IOTLB_DR|IOTLB_DW
+}
+pub fn iotlb_domain(did:U16)->U64{
+IOTLB_IVT|IOTLB_IIRG_DOMAIN|IOTLB_DR|IOTLB_DW|((did.to[U64]()&0xFFFF)<<32)
+}
+/// Decode a 128-bit Fault Recording Register pair (`FRCD_REG`). Returns `none` if `F` bit is 0.
+pub fn decode_frcd(lo:U64,hi:U64)->Opt[VtdFault]{
+if(hi&FRCD_HI_F)==0{
+return none
+}
+let is_read=(hi&FRCD_HI_T_READ)!=0
+let reason=((hi>>32)&0xFF).to[U8]()
+let sid=(hi&0xFFFF).to[U16]()
+let bus=((sid>>8)&0xFF).to[U8]()
+let dev=((sid>>3)&0x1F).to[U8]()
+let func=(sid&0x7).to[U8]()
+let addr=lo&0xFFFFFFFFFFFFF000
+some(VtdFault{is_read:is_read,reason:reason,sid:sid,bus:bus,dev:dev,func:func,addr:addr})
+}
+/// Compute the 9-bit page table index at `level` (1=PT, 2=PD, 3=PDPT, 4=PML4).
+pub fn slpt_index(iova:U64,level:Int)->Int{
+let shift=(12+(level-1)*9).to[U64]()
+((iova>>shift)&0x1FF).to[Int]()
+}
+/// Maximum valid IOVA (exclusive) for `levels` (3 -> 512 GiB, 4 -> 256 TiB).
+pub fn slpt_max_iova(levels:Int)->U64{
+if levels==3{
+1<<39
+}else{
+1<<48
+}
+}
+// ============================================================================
+// Pure Host-Testable Second-Level Page Table (SLPT) Model & Differential Walker
+// ============================================================================
+pub struct SlptModel{
+pub levels:Int
+pub root_frame:Int
+pub frames:List[List[U64]]
+}
+fn new_zero_frame()->List[U64]{
+var f:List[U64]=[]
+var i=0
+while i<512{
+f.push(0)
+i+=1
+}
+f
+}
+pub fn slpt_model_new(levels:Int)->Res[SlptModel,Str]{
+if levels!=3 and levels!=4{
+return err("SLPT levels must be 3 (39-bit) or 4 (48-bit)")
+}
+var frames:List[List[U64]]=[]
+frames.push(new_zero_frame())
+ok(SlptModel{levels:levels,root_frame:0,frames:frames})
+}
+fn frame_pa(idx:Int)->U64{
+(idx+1).to[U64]()*PAGE_SIZE
+}
+fn pa_to_frame(pa:U64)->Int{
+((pa&SLPT_ADDR_MASK)/PAGE_SIZE).to[Int]()-1
+}
+/// Map a 4 KiB page `iova -> pa` with `(read, write)` permissions in the host SLPT model.
+pub fn slpt_model_map_4k(mut m:SlptModel,iova:U64,pa:U64,read:Bool,write:Bool)->Res[(),Str]{
+if(iova&0xFFF)!=0 or(pa&0xFFF)!=0{
+return err("iova and pa must be 4 KiB aligned")
+}
+if iova>=slpt_max_iova(m.levels){
+return err("iova exceeds configured address width")
+}
+if not read and not write{
+return err("leaf mapping must have at least R or W")
+}
+var cur=m.root_frame
+var lvl=m.levels
+while lvl>1{
+let idx=slpt_index(iova,lvl)
+let entry=m.frames[cur][idx]
+if(entry&(SLPT_R|SLPT_W))==0{
+let next_idx=m.frames.len()
+m.frames.push(new_zero_frame())
+m.frames[cur][idx]=encode_slpt_nonleaf(frame_pa(next_idx))
+cur=next_idx
+}else{
+if(entry&SLPT_SP)!=0{
+return err("superpage collision at non-leaf level")
+}
+cur=pa_to_frame(entry)
+}
+lvl-=1
+}
+let leaf_idx=slpt_index(iova,1)
+m.frames[cur][leaf_idx]=encode_slpt_leaf_4k(pa,read,write)
+ok(())
+}
+/// Unmap a 4 KiB page at `iova` in the host SLPT model (idempotent if already unmapped).
+pub fn slpt_model_unmap_4k(mut m:SlptModel,iova:U64)->Res[(),Str]{
+if(iova&0xFFF)!=0{
+return err("iova must be 4 KiB aligned")
+}
+if iova>=slpt_max_iova(m.levels){
+return err("iova exceeds configured address width")
+}
+var cur=m.root_frame
+var lvl=m.levels
+while lvl>1{
+let idx=slpt_index(iova,lvl)
+let entry=m.frames[cur][idx]
+if(entry&(SLPT_R|SLPT_W))==0{
+return ok(())
+}
+if(entry&SLPT_SP)!=0{
+return err("cannot 4k-unmap inside superpage")
+}
+cur=pa_to_frame(entry)
+lvl-=1
+}
+let leaf_idx=slpt_index(iova,1)
+m.frames[cur][leaf_idx]=0
+ok(())
+}
+/// Hardware-accurate SLPT page walk translating `iova` for a read (`want_write=false`) or write (`want_write=true`).
+pub fn slpt_model_walk(m:SlptModel,iova:U64,want_write:Bool)->Res[U64,Str]{
+if iova>=slpt_max_iova(m.levels){
+return err("FAULT_ADDR_OUT_OF_RANGE")
+}
+let page_off=iova&0xFFF
+var cur=m.root_frame
+var lvl=m.levels
+while lvl>=1{
+let idx=slpt_index(iova,lvl)
+let entry=m.frames[cur][idx]
+let can_r=(entry&SLPT_R)!=0
+let can_w=(entry&SLPT_W)!=0
+if not can_r and not can_w{
+return err("FAULT_NOT_PRESENT")
+}
+if want_write and not can_w{
+return err("FAULT_NO_WRITE")
+}
+if not want_write and not can_r{
+return err("FAULT_NO_READ")
+}
+if lvl==1{
+return ok((entry&SLPT_ADDR_MASK)|page_off)
+}
+if lvl==2 and(entry&SLPT_SP)!=0{
+return ok((entry&SLPT_2M_ADDR_MASK)|(iova&0x1FFFFF))
+}
+cur=pa_to_frame(entry)
+lvl-=1
+}
+err("FAULT_INTERNAL")
+}
+// ---- Unit Tests & 10,000-Op Differential Fuzz Test ----
+test"I7: VT-d CAP/ECAP decode, GCMD preserve, root/context encoding, and FRCD fault decode"{
+// Realistic QEMU intel-iommu CAP/ECAP:
+// ND=2 (256 domains), CM=1 (bit 7), SAGAW=0x06 (39+48 bit), MGAW=47 (48-bit), FRO=0x22 (0x220), SLLPS=1 (2M), NFR=0 (1 reg)
+let cap:U64=2|(1<<7)|(0x06<<8)|(47<<16)|(0x22<<24)|(1<<34)|(0<<40)
+// QI=1 (bit 1), PT=1 (bit 6), IRO=0x10 (0x100)
+let ecap:U64=(1<<1)|(1<<6)|(0x10<<8)
+let c=decode_caps(cap,ecap).unwrap()
+assert c.max_domains==256 and c.caching_mode and c.levels==4 and c.aw_code==AW_48BIT_4LVL
+assert c.fro_offset==0x220 and c.nfr_count==1 and c.supports_2m and c.qi_supported and c.pt_supported and c.iro_offset==0x100
+// 39-bit only CAP + QEMU-style ECAP.IRO=8 (0x80)
+let cap39:U64=1|(0x02<<8)|(38<<16)|(0x20<<24)
+let ecap_qemu:U64=(1<<1)|(1<<6)|(0x08<<8)
+let c39=decode_caps(cap39,ecap_qemu).unwrap()
+assert c39.levels==3 and c39.aw_code==AW_39BIT_3LVL and c39.iro_offset==0x80
+// Invalid SAGAW (neither 39 nor 48 bit) -> error
+assert decode_caps((0x01<<8)|(0x20<<24),ecap).is_err()
+// GCMD compose preserves TE while setting SRTP
+let g=gcmd_compose(GCMD_TE,GCMD_SRTP,0)
+assert g==(GCMD_TE|GCMD_SRTP)
+// Root & Context entries
+let re=encode_root_entry(0x200000).unwrap()
+assert re.0==0x200001 and re.1==0
+assert encode_root_entry(0x200004).is_err()
+let ce=encode_context_entry(0x300000,AW_48BIT_4LVL,5,false).unwrap()
+assert ce.0==0x300001 and ce.1==((5<<8)|2)
+// FRCD decode: F=1, T=0 (Write), FR=0x06 (not present), SID=0x0018 (bus 0, dev 3, fn 0), addr=0xDEAD0000
+let fr_lo:U64=0xDEAD0000
+let fr_hi:U64=FRCD_HI_F|(0x06<<32)|0x0018
+let f=decode_frcd(fr_lo,fr_hi).unwrap()
+assert not f.is_read and f.reason==0x06 and f.bus==0 and f.dev==3 and f.func==0 and f.addr==0xDEAD0000
+// F=0 -> none
+assert decode_frcd(fr_lo,fr_hi&(FRCD_HI_F^0xFFFFFFFFFFFFFFFF)).is_none()
+}
+fn prng_next(s:U64)->U64{
+var x=s
+x=x^(x<<13)
+x=x^(x>>7)
+x=x^(x<<17)
+if x==0{
+0x9E3779B97F4A7C15
+}else{
+x
+}
+}
+test"I7: host SLPT model 10000 random map/unmap operations match reference model (39-bit and 48-bit)"{
+// Run 5000 ops on 3-level (39-bit) and 5000 ops on 4-level (48-bit) = 10,000 total operations
+var seed:U64=0x123456789ABCDEF1
+var total_ops=0
+for lvl in[3,4]{
+var m=slpt_model_new(lvl).unwrap()
+var ref_pa:Map[U64,U64]=Map.new()
+var ref_perm:Map[U64,U8]=Map.new()
+// Pool of 64 distinct IOVA pages spanning multiple PDPT/PD/PT boundaries
+var iovas:List[U64]=[]
+var k=0
+while k<64{
+seed=prng_next(seed)
+let hi_bits:U64=if lvl==4{(seed&0x3)<<39}else{0}
+let mid_bits:U64=((seed>>4)&0x7)<<30
+let pd_bits:U64=((seed>>8)&0xF)<<21
+let pt_bits:U64=((seed>>16)&0x1FF)<<12
+iovas.push(hi_bits|mid_bits|pd_bits|pt_bits)
+k+=1
+}
+var op=0
+while op<5000{
+seed=prng_next(seed)
+let idx=(seed&63).to[Int]()
+let iova=iovas[idx]
+let action=((seed>>8)&3).to[Int]()
+if action==0{
+// Unmap
+slpt_model_unmap_4k(mut m,iova).unwrap()
+ref_pa.remove(iova)
+ref_perm.remove(iova)
+}else{
+// Map or remap with R, W, or RW
+let pa=((seed>>12)&0xFFFFF)<<12
+let perm:U8=if action==1{1}else if action==2{2}else{3}
+let r=(perm&1)!=0
+let w=(perm&2)!=0
+slpt_model_map_4k(mut m,iova,pa,r,w).unwrap()
+ref_pa.insert(iova,pa)
+ref_perm.insert(iova,perm)
+}
+// Verify current IOVA against reference for both read and write with non-zero page offset
+let off=seed&0xFFF
+let expect_pa=ref_pa.get(iova)
+let expect_perm=ref_perm.get(iova)
+match expect_pa{
+some(epa)=>{
+let ep=expect_perm.unwrap()
+let wr=slpt_model_walk(m,iova|off,false)
+let ww=slpt_model_walk(m,iova|off,true)
+if(ep&1)!=0{
+assert wr.unwrap()==(epa|off)
+}else{
+assert wr.is_err()
+}
+if(ep&2)!=0{
+assert ww.unwrap()==(epa|off)
+}else{
+assert ww.is_err()
+}
+}
+none=>{
+assert slpt_model_walk(m,iova|off,false).is_err()
+assert slpt_model_walk(m,iova|off,true).is_err()
+}
+}
+op+=1
+total_ops+=1
+}
+// Final sweep over all 64 IOVAs to confirm zero stale or corrupted entries
+for iova in iovas{
+match ref_pa.get(iova){
+some(epa)=>{
+let ep=ref_perm.get(iova).unwrap()
+if(ep&1)!=0{
+assert slpt_model_walk(m,iova,false).unwrap()==epa
+}
+if(ep&2)!=0{
+assert slpt_model_walk(m,iova,true).unwrap()==epa
+}
+}
+none=>{
+assert slpt_model_walk(m,iova,false).is_err()
+assert slpt_model_walk(m,iova,true).is_err()
+}
+}
+}
+}
+assert total_ops==10000
+}
