@@ -1,0 +1,442 @@
+// H6: Isolated Ring 3 VirtIO-blk Driver Server (`--target x86_64-none --base 0x8000400000`).
+// Reuses the VirtIO 1.2 split-virtqueue 3-descriptor read/write and 2-descriptor flush protocol
+// modeled in `os/libs/hw_model/src/virtio_blk.sq` and `os/libs/hw_model/src/virtio_pci_cap.sq`.
+// Holds ONLY: KIND_CONSOLE, KIND_MMIO(bar_range), KIND_DMA(pool), KIND_PCI_DEV(virtio_bdf).
+// Zero FS, NET, EXEC, FB, INPUT, SURFACE, CLIPBOARD, or AGENT capabilities.
+const IPC:U64=0x0000008000FF0000
+const OP_DRV_MMIO_MAP:U64=63
+const OP_DRV_DMA_ALLOC:U64=64
+const OP_DRV_PCI_CFG:U64=65
+const OP_BLK_DRV_REGISTER:U64=66
+const OP_BLK_DRV_REPLY:U64=67
+const OP_BLK_DRV_STATUS:U64=68
+const OP_BLK_DRV_UNMAP:U64=70
+const ERR_BASE:U64=0xFFFFFFFFFFFFFF00
+const EACCES:U64=0xFFFFFFFFFFFFFFF3
+// VirtIO 1.2 Common Config MMIO offsets (`hw_model.virtio_pci_cap`)
+const COMMON_DEV_FEAT_SEL:U64=0x00
+const COMMON_DEV_FEAT:U64=0x04
+const COMMON_DRV_FEAT_SEL:U64=0x08
+const COMMON_DRV_FEAT:U64=0x0C
+const COMMON_DEV_STATUS:U64=0x14
+const COMMON_Q_SELECT:U64=0x16
+const COMMON_Q_SIZE:U64=0x18
+const COMMON_Q_ENABLE:U64=0x1C
+const COMMON_Q_NOTIFY_OFF:U64=0x1E
+const COMMON_Q_DESC:U64=0x20
+const COMMON_Q_DRIVER:U64=0x28
+const COMMON_Q_DEVICE:U64=0x30
+const VIRTIO_STATUS_ACK:U8=1
+const VIRTIO_STATUS_DRIVER:U8=2
+const VIRTIO_STATUS_DRIVER_OK:U8=4
+const VIRTIO_STATUS_FEATURES_OK:U8=8
+const VIRTIO_F_VERSION_1_HI:U32=1
+const VIRTIO_BLK_F_FLUSH:U32=0x00000200
+const VIRTIO_BLK_T_IN:U32=0
+const VIRTIO_BLK_T_OUT:U32=1
+const VIRTIO_BLK_T_FLUSH:U32=4
+const BLK_REQ_READ:U64=1
+const BLK_REQ_WRITE:U64=2
+const BLK_REQ_FLUSH:U64=3
+const BLK_REQ_INJECT_PF:U64=5
+fn ipc_call(op:U64,l0:U64,l1:U64,l2:U64,l3:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+h.offset(4).write_volatile(l2)
+h.offset(5).write_volatile(l3)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn read_arg_mode()->Int!unsafe{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+let alen=h.offset(3).read_volatile()
+if alen==8{
+// "oob_mmio"
+let a:Ptr[U8]=Ptr.from_addr(IPC+256)
+if a.offset(0).read_volatile()==111 and a.offset(1).read_volatile()==111 and a.offset(2).read_volatile()==98{
+return 1
+}
+}
+if alen==11{
+// "oob_mmio_lo"
+let a:Ptr[U8]=Ptr.from_addr(IPC+256)
+if a.offset(0).read_volatile()==111 and a.offset(9).read_volatile()==108 and a.offset(10).read_volatile()==111{
+return 2
+}
+}
+if alen==7{
+// "neg_pci"
+let a:Ptr[U8]=Ptr.from_addr(IPC+256)
+if a.offset(0).read_volatile()==110 and a.offset(1).read_volatile()==101 and a.offset(2).read_volatile()==103{
+return 3
+}
+}
+0
+}
+}
+fn zero_dma(dma_va:U64,pages:U64)!unsafe{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(dma_va)
+let words=(pages*512).to[Int]()
+var i=0
+while i<words{
+p.offset(i).write_volatile(0)
+i+=1
+}
+}
+}
+/// Initialize the VirtIO 1.2 modern block device queue 0 in Ring 3.
+/// Returns `(ok, has_flush, qnoff)`.
+fn init_virtio_queue(common_va:U64,dma_va:U64,dma_pa:U64)->(Bool,Bool,U64)!unsafe{
+unsafe{
+zero_dma(dma_va,4)
+let p_dev_sel:Ptr[U32]=Ptr.from_addr(common_va+COMMON_DEV_FEAT_SEL)
+let p_dev_f:Ptr[U32]=Ptr.from_addr(common_va+COMMON_DEV_FEAT)
+let p_df_sel:Ptr[U32]=Ptr.from_addr(common_va+COMMON_DRV_FEAT_SEL)
+let p_df:Ptr[U32]=Ptr.from_addr(common_va+COMMON_DRV_FEAT)
+let p_status:Ptr[U8]=Ptr.from_addr(common_va+COMMON_DEV_STATUS)
+let p_qsel:Ptr[U16]=Ptr.from_addr(common_va+COMMON_Q_SELECT)
+let p_qsz:Ptr[U16]=Ptr.from_addr(common_va+COMMON_Q_SIZE)
+let p_qen:Ptr[U16]=Ptr.from_addr(common_va+COMMON_Q_ENABLE)
+let p_qnoff:Ptr[U16]=Ptr.from_addr(common_va+COMMON_Q_NOTIFY_OFF)
+let p_qdesc:Ptr[U64]=Ptr.from_addr(common_va+COMMON_Q_DESC)
+let p_qdrv:Ptr[U64]=Ptr.from_addr(common_va+COMMON_Q_DRIVER)
+let p_qdev:Ptr[U64]=Ptr.from_addr(common_va+COMMON_Q_DEVICE)
+// Reset -> ACK|DRIVER -> feature negotiation (VIRTIO_F_VERSION_1 + optional VIRTIO_BLK_F_FLUSH)
+p_status.write_volatile(0)
+p_status.write_volatile(VIRTIO_STATUS_ACK|VIRTIO_STATUS_DRIVER)
+p_dev_sel.write_volatile(0)
+let dev_f0=p_dev_f.read_volatile()
+let has_flush=(dev_f0&VIRTIO_BLK_F_FLUSH)!=0
+p_df_sel.write_volatile(0)
+p_df.write_volatile(if has_flush{VIRTIO_BLK_F_FLUSH}else{0})
+p_df_sel.write_volatile(1)
+p_df.write_volatile(VIRTIO_F_VERSION_1_HI)
+p_status.write_volatile(VIRTIO_STATUS_ACK|VIRTIO_STATUS_DRIVER|VIRTIO_STATUS_FEATURES_OK)
+if(p_status.read_volatile()&VIRTIO_STATUS_FEATURES_OK)==0{
+p_status.write_volatile(0)
+return(false,false,0)
+}
+p_qsel.write_volatile(0)
+p_qsz.write_volatile(16)
+p_qdesc.write_volatile(dma_pa)
+p_qdrv.write_volatile(dma_pa+0x1000)
+p_qdev.write_volatile(dma_pa+0x2000)
+let qnoff=p_qnoff.read_volatile().to[U64]()
+p_qen.write_volatile(1)
+p_status.write_volatile(VIRTIO_STATUS_ACK|VIRTIO_STATUS_DRIVER|VIRTIO_STATUS_FEATURES_OK|VIRTIO_STATUS_DRIVER_OK)
+(true,has_flush,qnoff)
+}
+}
+fn do_sector_io(dma_va:U64,dma_pa:U64,doorbell_va:U64,avail_idx:U16,lba:U64,is_write:Bool)->Bool!unsafe{
+unsafe{
+let avail_va=dma_va+0x1000
+let used_va=dma_va+0x2000
+let hdr_va=dma_va+0x3000
+let dat_va=dma_va+0x3040
+let sts_va=dma_va+0x3240
+let hdr_pa=dma_pa+0x3000
+let dat_pa=dma_pa+0x3040
+let sts_pa=dma_pa+0x3240
+if is_write{
+let sp:Ptr[U64]=Ptr.from_addr(IPC+512)
+let dp:Ptr[U64]=Ptr.from_addr(dat_va)
+var w=0
+while w<64{
+dp.offset(w).write_volatile(sp.offset(w).read_volatile())
+w+=1
+}
+}
+// 16-byte VirtIO-blk request header (hw_model.virtio_blk)
+let h_t:Ptr[U32]=Ptr.from_addr(hdr_va)
+let h_r:Ptr[U32]=Ptr.from_addr(hdr_va+4)
+let h_s:Ptr[U64]=Ptr.from_addr(hdr_va+8)
+h_t.write_volatile(if is_write{VIRTIO_BLK_T_OUT}else{VIRTIO_BLK_T_IN})
+h_r.write_volatile(0)
+h_s.write_volatile(lba)
+let st_p:Ptr[U8]=Ptr.from_addr(sts_va)
+st_p.write_volatile(0xFF)
+// 3-descriptor chain: desc0=header(16B, RO), desc1=data(512B, RW/RO), desc2=status(1B, RW)
+let d0a:Ptr[U64]=Ptr.from_addr(dma_va)
+let d0l:Ptr[U32]=Ptr.from_addr(dma_va+8)
+let d0f:Ptr[U16]=Ptr.from_addr(dma_va+12)
+let d0n:Ptr[U16]=Ptr.from_addr(dma_va+14)
+d0a.write_volatile(hdr_pa)
+d0l.write_volatile(16)
+d0f.write_volatile(1)
+d0n.write_volatile(1)
+let d1a:Ptr[U64]=Ptr.from_addr(dma_va+16)
+let d1l:Ptr[U32]=Ptr.from_addr(dma_va+24)
+let d1f:Ptr[U16]=Ptr.from_addr(dma_va+28)
+let d1n:Ptr[U16]=Ptr.from_addr(dma_va+30)
+d1a.write_volatile(dat_pa)
+d1l.write_volatile(512)
+d1f.write_volatile(if is_write{1}else{3})
+d1n.write_volatile(2)
+let d2a:Ptr[U64]=Ptr.from_addr(dma_va+32)
+let d2l:Ptr[U32]=Ptr.from_addr(dma_va+40)
+let d2f:Ptr[U16]=Ptr.from_addr(dma_va+44)
+let d2n:Ptr[U16]=Ptr.from_addr(dma_va+46)
+d2a.write_volatile(sts_pa)
+d2l.write_volatile(1)
+d2f.write_volatile(2)
+d2n.write_volatile(0)
+let ring_slot=(avail_idx&15).to[U64]()
+let rslot:Ptr[U16]=Ptr.from_addr(avail_va+4+ring_slot*2)
+rslot.write_volatile(0)
+let next_idx=avail_idx.wrap_add(1)
+let aidx:Ptr[U16]=Ptr.from_addr(avail_va+2)
+aidx.write_volatile(next_idx)
+let doorbell:Ptr[U16]=Ptr.from_addr(doorbell_va)
+doorbell.write_volatile(0)
+let used_idx_p:Ptr[U16]=Ptr.from_addr(used_va+2)
+var spins=0
+while used_idx_p.read_volatile()!=next_idx and spins<200000000{
+spins+=1
+}
+if used_idx_p.read_volatile()!=next_idx{
+return false
+}
+if st_p.read_volatile()!=0{
+return false
+}
+if not is_write{
+let sp:Ptr[U64]=Ptr.from_addr(dat_va)
+let dp:Ptr[U64]=Ptr.from_addr(IPC+512)
+var w=0
+while w<64{
+dp.offset(w).write_volatile(sp.offset(w).read_volatile())
+w+=1
+}
+}
+true
+}
+}
+fn do_flush(dma_va:U64,dma_pa:U64,doorbell_va:U64,avail_idx:U16)->Bool!unsafe{
+unsafe{
+let avail_va=dma_va+0x1000
+let used_va=dma_va+0x2000
+let hdr_va=dma_va+0x3000
+let sts_va=dma_va+0x3240
+let hdr_pa=dma_pa+0x3000
+let sts_pa=dma_pa+0x3240
+let h_t:Ptr[U32]=Ptr.from_addr(hdr_va)
+let h_r:Ptr[U32]=Ptr.from_addr(hdr_va+4)
+let h_s:Ptr[U64]=Ptr.from_addr(hdr_va+8)
+h_t.write_volatile(VIRTIO_BLK_T_FLUSH)
+h_r.write_volatile(0)
+h_s.write_volatile(0)
+let st_p:Ptr[U8]=Ptr.from_addr(sts_va)
+st_p.write_volatile(0xFF)
+// 2-descriptor flush chain: desc0=header(16B, RO), desc1=status(1B, RW)
+let d0a:Ptr[U64]=Ptr.from_addr(dma_va)
+let d0l:Ptr[U32]=Ptr.from_addr(dma_va+8)
+let d0f:Ptr[U16]=Ptr.from_addr(dma_va+12)
+let d0n:Ptr[U16]=Ptr.from_addr(dma_va+14)
+d0a.write_volatile(hdr_pa)
+d0l.write_volatile(16)
+d0f.write_volatile(1)
+d0n.write_volatile(1)
+let d1a:Ptr[U64]=Ptr.from_addr(dma_va+16)
+let d1l:Ptr[U32]=Ptr.from_addr(dma_va+24)
+let d1f:Ptr[U16]=Ptr.from_addr(dma_va+28)
+let d1n:Ptr[U16]=Ptr.from_addr(dma_va+30)
+d1a.write_volatile(sts_pa)
+d1l.write_volatile(1)
+d1f.write_volatile(2)
+d1n.write_volatile(0)
+let ring_slot=(avail_idx&15).to[U64]()
+let rslot:Ptr[U16]=Ptr.from_addr(avail_va+4+ring_slot*2)
+rslot.write_volatile(0)
+let next_idx=avail_idx.wrap_add(1)
+let aidx:Ptr[U16]=Ptr.from_addr(avail_va+2)
+aidx.write_volatile(next_idx)
+let doorbell:Ptr[U16]=Ptr.from_addr(doorbell_va)
+doorbell.write_volatile(0)
+let used_idx_p:Ptr[U16]=Ptr.from_addr(used_va+2)
+var spins=0
+while used_idx_p.read_volatile()!=next_idx and spins<200000000{
+spins+=1
+}
+if used_idx_p.read_volatile()!=next_idx{
+return false
+}
+st_p.read_volatile()==0
+}
+}
+@arena(65536)
+fn main()!unsafe!io{
+let mode=read_arg_mode()
+// 1. Discover bound PCI BDF via status op
+let _st_rc=ipc_call(OP_BLK_DRV_STATUS,0,0,0,0)
+var vbdf:U64=0
+unsafe{
+vbdf=Ptr.from_addr(IPC+64).offset(7).read_volatile()
+}
+// Negative PCI scoping test mode: verify foreign BDF and non-command PCI writes return EACCES!
+if mode==3{
+let foreign_bdf=vbdf^8
+if ipc_call(OP_DRV_PCI_CFG,foreign_bdf,0,0,0)!=EACCES{
+proc.exit(81)
+}
+if ipc_call(OP_DRV_PCI_CFG,vbdf,0x10,1,0)!=EACCES{
+proc.exit(82)
+}
+// Also verify this driver server has ZERO FS/EXEC/FB/NET capabilities!
+if ipc_call(1,0,0,0,0)!=EACCES{
+proc.exit(83)
+}
+if ipc_call(4,0,0,0,0)!=EACCES{
+proc.exit(84)
+}
+if ipc_call(11,0,0,0,0)!=EACCES{
+proc.exit(85)
+}
+io.print("DRV_PCI_AND_LEAST_PRIV_OK")
+proc.exit(0)
+}
+// 2. Verify own PCI device via scoped OP_DRV_PCI_CFG (vendor=0x1AF4, device=0x1001/0x1042) & enable MMIO+BM
+let id_word=ipc_call(OP_DRV_PCI_CFG,vbdf,0,0,0)
+if id_word>=ERR_BASE or(id_word!=0x10011AF4 and id_word!=0x10421AF4){
+io.print("VBLK_ERR_71 vbdf={vbdf} id={id_word}")
+proc.exit(71)
+}
+let cmd_rc=ipc_call(OP_DRV_PCI_CFG,vbdf,0x04,1,7)
+if cmd_rc>=ERR_BASE{
+io.print("VBLK_ERR_72 rc={cmd_rc}")
+proc.exit(72)
+}
+// 3. Map ONLY this device's MMIO BAR window (uncached, NX, guarded)
+let mmio_rc=ipc_call(OP_DRV_MMIO_MAP,0,0,0,0)
+if mmio_rc>=ERR_BASE{
+io.print("VBLK_ERR_73 rc={mmio_rc}")
+proc.exit(73)
+}
+var mmio_va:U64=0
+var mmio_sz:U64=0
+var common_va:U64=0
+var notify_va:U64=0
+var notify_mult:U64=0
+unsafe{
+let mp:Ptr[U64]=Ptr.from_addr(IPC+64)
+mmio_va=mp.offset(0).read_volatile()
+mmio_sz=mp.offset(1).read_volatile()
+common_va=mp.offset(2).read_volatile()
+notify_va=mp.offset(3).read_volatile()
+notify_mult=mp.offset(4).read_volatile()
+}
+// Negative MMIO boundary tests: writing outside the mapped BAR window MUST trigger hardware #PF!
+if mode==1{
+unsafe{
+let oob:Ptr[U32]=Ptr.from_addr(mmio_va+mmio_sz)
+oob.write_volatile(0xDEADBEEF)
+}
+proc.exit(79)
+}
+if mode==2{
+unsafe{
+let oob_lo:Ptr[U32]=Ptr.from_addr(mmio_va-4096)
+oob_lo.write_volatile(0xDEADBEEF)
+}
+proc.exit(78)
+}
+// 4. Allocate & map 16 KiB DMA buffer pool (USER|RW|NX, guarded)
+let dma_rc=ipc_call(OP_DRV_DMA_ALLOC,0,0,0,0)
+if dma_rc>=ERR_BASE{
+io.print("VBLK_ERR_74 rc={dma_rc}")
+proc.exit(74)
+}
+var dma_va:U64=0
+var dma_pa:U64=0
+unsafe{
+let dp:Ptr[U64]=Ptr.from_addr(IPC+64)
+dma_va=dp.offset(0).read_volatile()
+dma_pa=dp.offset(1).read_volatile()
+}
+// 5. Initialize VirtIO 1.2 queue in Ring 3
+var qinfo=init_virtio_queue(common_va,dma_va,dma_pa)
+if not qinfo.0{
+io.print("VBLK_ERR_75")
+let _=ipc_call(OP_BLK_DRV_UNMAP,0,0,0,0)
+proc.exit(75)
+}
+var has_flush=qinfo.1
+var doorbell_va=notify_va+qinfo.2*notify_mult
+var avail_idx:U16=0
+// 6. Register as resident Ring 3 virtio-blk server (returns 0 to parent, parks here until first IPC request!)
+let reg_rc=ipc_call(OP_BLK_DRV_REGISTER,0,0,0,0)
+if reg_rc>=ERR_BASE{
+io.print("VBLK_ERR_76 rc={reg_rc}")
+proc.exit(76)
+}
+// 7. Resident Ring 3 block IPC server loop
+let p_status:Ptr[U8]=Ptr.from_addr(common_va+COMMON_DEV_STATUS)
+while true{
+var req_op:U64=0
+var lba:U64=0
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+req_op=h.offset(2).read_volatile()
+lba=h.offset(3).read_volatile()
+}
+if req_op==BLK_REQ_INJECT_PF{
+// Deliberate Ring 3 #PF for fault-isolation & supervisor restart verification
+unsafe{
+let bad:Ptr[U64]=Ptr.from_addr(0x00000080DEAD0000)
+bad.write_volatile(0x4836)
+}
+}
+// Re-initialize queue transparently if Ring 0 fallback reset the device between requests
+var dev_ok=false
+unsafe{
+dev_ok=(p_status.read_volatile()&VIRTIO_STATUS_DRIVER_OK)!=0
+}
+if not dev_ok{
+qinfo=init_virtio_queue(common_va,dma_va,dma_pa)
+if not qinfo.0{
+let _=ipc_call(OP_BLK_DRV_REPLY,1,0,0,0)
+continue
+}
+has_flush=qinfo.1
+doorbell_va=notify_va+qinfo.2*notify_mult
+avail_idx=0
+}
+var st:U64=1
+if req_op==BLK_REQ_READ{
+if do_sector_io(dma_va,dma_pa,doorbell_va,avail_idx,lba,false){
+avail_idx=avail_idx.wrap_add(1)
+st=0
+}
+}else if req_op==BLK_REQ_WRITE{
+if do_sector_io(dma_va,dma_pa,doorbell_va,avail_idx,lba,true){
+avail_idx=avail_idx.wrap_add(1)
+st=0
+}
+}else if req_op==BLK_REQ_FLUSH{
+if not has_flush{
+st=0
+}else if do_flush(dma_va,dma_pa,doorbell_va,avail_idx){
+avail_idx=avail_idx.wrap_add(1)
+st=0
+}
+}
+if st!=0{
+var uidx:U16=0
+var sb:U8=0
+var ds:U8=0
+unsafe{
+uidx=Ptr.from_addr(dma_va+0x2002).read_volatile()
+sb=Ptr.from_addr(dma_va+0x3240).read_volatile()
+ds=p_status.read_volatile()
+}
+io.print("VBLK_IO_ERR op={req_op} lba={lba} aidx={avail_idx} uidx={uidx} sb={sb} ds={ds}")
+}
+// Reply to kernel and park until next block IPC request!
+let _=ipc_call(OP_BLK_DRV_REPLY,st,0,0,0)
+}
+}

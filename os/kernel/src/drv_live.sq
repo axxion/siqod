@@ -1,0 +1,704 @@
+// H6: Isolated Ring 3 Driver Support (MMIO/DMA/PCI capabilities, page-table mapping,
+// synchronous Ring 0 <-> Ring 3 block IPC upcall, fault recovery, and latency measurement).
+use std.bytebuf
+use std.x86
+use arch_x86.pml4
+use cap.cspace
+use pkg.pci_live
+use pkg.elf_disk
+const ERR_ENOENT:U64=0xFFFFFFFFFFFFFFFE
+const ERR_ENOMEM:U64=0xFFFFFFFFFFFFFFF4
+const ERR_EACCES:U64=0xFFFFFFFFFFFFFFF3
+const ERR_EINVAL:U64=0xFFFFFFFFFFFFFFEA
+// Dedicated PID for the resident Ring 3 virtio-blk driver server (disjoint from init=6, 7+depth, sched=11..15).
+pub const DRV_BLK_PID:U64=2
+// Ring 3 driver virtual address layout (PML4[1] -> PDPT[3], unused by ELF/stack/FB/surfaces):
+//   0x00000080C0000000 : lower MMIO guard page (unmapped)
+//   0x00000080C0001000 : MMIO BAR window (USER | RW | NX | PCD | PWT), followed by unmapped upper guard page
+//   0x00000080C0200000 : lower DMA guard page (unmapped)
+//   0x00000080C0201000 : DMA buffer pool (4 pages = 16 KiB, USER | RW | NX), followed by unmapped upper guard page
+pub const USER_DRV_VA_BASE:U64=0x00000080C0000000
+pub const USER_DRV_MMIO_VA:U64=0x00000080C0001000
+pub const USER_DRV_DMA_VA:U64=0x00000080C0201000
+pub const DRV_DMA_PAGES:U64=4
+pub const DRV_MAX_MMIO_PAGES:U64=16
+// Block IPC request opcodes (kernel -> Ring 3 virtio_blk_srv via shared IPC page):
+pub const BLK_REQ_READ:U64=1
+pub const BLK_REQ_WRITE:U64=2
+pub const BLK_REQ_FLUSH:U64=3
+pub const BLK_REQ_INJECT_PF:U64=5
+pub const ERR_DRV_CRASHED:U64=0xFFFFFFFFFFFFFF8B
+pub const ERR_DRV_INACTIVE:U64=0xFFFFFFFFFFFFFFF1
+// Driver state block (`drv_state_pa`, 1 page = 512 U64s):
+pub const DS_ACTIVE:Int=0
+pub const DS_SRV_PID:Int=1
+pub const DS_SRV_CR3:Int=2
+pub const DS_SRV_IPC_PA:Int=3
+pub const DS_SRV_SLICE_BIT:Int=4
+pub const DS_MMIO_BAR_PA:Int=5
+pub const DS_MMIO_BAR_SZ:Int=6
+pub const DS_COMMON_PA:Int=7
+pub const DS_NOTIFY_PA:Int=8
+pub const DS_NOTIFY_MULT:Int=9
+pub const DS_DEVICE_PA:Int=10
+pub const DS_DMA_POOL_PA:Int=11
+pub const DS_DMA_PAGES:Int=12
+pub const DS_VIRTIO_BDF:Int=13
+pub const DS_REQ_COUNT:Int=14
+pub const DS_FAULT_COUNT:Int=15
+pub const DS_RESTART_COUNT:Int=16
+pub const DS_R3_ENABLED:Int=17
+pub const DS_LAST_CR2:Int=18
+pub const DS_KSTACK_TOP:Int=19
+pub const DS_MMIO_TAG:Int=20
+pub const DS_DMA_TAG:Int=21
+pub const DS_LAST_R0_READ_US:Int=22
+pub const DS_LAST_R3_READ_US:Int=23
+pub const DS_LAST_R0_WRITE_US:Int=24
+pub const DS_LAST_R3_WRITE_US:Int=25
+pub const DS_REGISTERED_EVER:Int=26
+pub const DS_LAST_R0_READ_CYC:Int=27
+pub const DS_LAST_R3_READ_CYC:Int=28
+pub const DS_LAST_R0_WRITE_CYC:Int=29
+pub const DS_LAST_R3_WRITE_CYC:Int=30
+// `caller_save_pa` (1 page = 512 U64s):
+//   [0..6]   : kernel callee-saved regs + rsp (`rbx, rbp, r12, r13, r14, r15, rsp`) for drv_enter_ring3/drv_resume_kernel
+//   [16..35] : saved kernel GS fields (`GS_KERN_RSP, GS_USER_RSP, GS_SYS_RCX, GS_SYS_R11, GS_SAVE_RBX..R15, GS_CUR_PID, GS_CUR_IPC_PA, TSS_RSP0, KERN_CR3`)
+//   [64..73] : parked Ring 3 server context (`srv_cr3, srv_rip, srv_rflags, srv_rsp, srv_rbx, srv_rbp, srv_r12, srv_r13, srv_r14, srv_r15`)
+pub const CSAVE_KGS_BASE:Int=16
+pub const CSAVE_SRV_CTX_OFF:U64=512
+// GS offsets mirrored from main.sq (must match main.sq constants!)
+pub const GS_CUR_PID_OFF:Int=0
+pub const GS_USER_RSP_OFF:Int=20
+pub const GS_KERN_RSP_OFF:Int=21
+pub const GS_SYS_RCX_OFF:Int=27
+pub const GS_SYS_R11_OFF:Int=28
+pub const GS_SAVE_RBX_OFF:Int=210
+pub const GS_SAVE_RBP_OFF:Int=211
+pub const GS_SAVE_R12_OFF:Int=212
+pub const GS_SAVE_R13_OFF:Int=213
+pub const GS_SAVE_R14_OFF:Int=214
+pub const GS_SAVE_R15_OFF:Int=215
+pub const GS_SLICE_BITMAP_OFF:Int=224
+pub const GS_CUR_IPC_PA_OFF:Int=226
+pub const GS_KERN_CR3_OFF:Int=236
+pub const GS_TSS_PA_OFF:Int=402
+// H6 allocated GS range: 435..444
+pub const GS_DRV_STATE_PA:Int=435
+pub const GS_DRV_MMIO_PD_PA:Int=436
+pub const GS_DRV_MMIO_PT_PA:Int=437
+pub const GS_DRV_DMA_PT_PA:Int=438
+pub const GS_DRV_IN_CALL:Int=439
+pub const GS_DRV_CALLER_RSP:Int=440
+pub const GS_DRV_CALLER_CR3:Int=441
+pub const GS_DRV_CALLER_PID:Int=442
+pub const GS_DRV_CALLER_IPC_PA:Int=443
+pub const GS_DRV_CALLER_SAVE_PA:Int=444
+fn zero_page(pa:U64)!unsafe!noalloc!nopanic{
+if pa==0{
+return
+}
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(pa)
+var i:Int=0
+while i<512{
+p.offset(i).write_volatile(0)
+i=i.wrap_add(1)
+}
+}
+}
+pub fn user_mmio_perms()->pml4.PagePerms{
+pml4.PagePerms{writable:true,executable:false,user:true,no_cache:true,write_through:true,global:false}
+}
+/// Initialize the H6 Ring 3 driver state block from the discovered VirtIO-blk PCI BDF.
+/// Resolves VirtIO 1.2 modern MMIO regions even on transitional `0x1001` devices when present.
+pub fn init_driver_state(state_pa:U64,virtio_bdf:U64,dma_pool_pa:U64,kstack_pa:U64)->Bool!ring0!unsafe{
+zero_page(state_pa)
+if state_pa==0 or dma_pool_pa==0 or kstack_pa==0{
+return false
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+st.offset(DS_DMA_POOL_PA).write_volatile(dma_pool_pa)
+st.offset(DS_DMA_PAGES).write_volatile(DRV_DMA_PAGES)
+st.offset(DS_DMA_TAG).write_volatile(cspace.dma_pool_tag(dma_pool_pa,DRV_DMA_PAGES))
+st.offset(DS_KSTACK_TOP).write_volatile(kstack_pa.wrap_add(16384))
+st.offset(DS_VIRTIO_BDF).write_volatile(virtio_bdf)
+let bus=((virtio_bdf>>8)&0xFF).to[U8]()
+let dev=((virtio_bdf>>3)&0x1F).to[U8]()
+let func=(virtio_bdf&0x07).to[U8]()
+let id_word=pci_live.pci_read32(bus,dev,func,0x00)
+if id_word!=0x10011AF4 and id_word!=0x10421AF4{
+return false
+}
+match pci_live.resolve_virtio_modern(bus,dev,func){
+ok(mptr)=>{
+let cfg:Ptr[U64]=Ptr.from_addr(mptr)
+let common_pa=cfg.offset(0).read()
+let notify_pa=cfg.offset(1).read()
+let notify_mult=cfg.offset(2).read()
+let device_pa=cfg.offset(3).read()
+if common_pa==0 or notify_pa==0{
+return false
+}
+var min_pa=common_pa&~4095
+let n_pg=notify_pa&~4095
+if n_pg<min_pa{
+min_pa=n_pg
+}
+if device_pa!=0{
+let d_pg=device_pa&~4095
+if d_pg<min_pa{
+min_pa=d_pg
+}
+}
+var max_end=(common_pa+4096)&~4095
+let n_end=(notify_pa+4096)&~4095
+if n_end>max_end{
+max_end=n_end
+}
+if device_pa!=0{
+let d_end=(device_pa+4096)&~4095
+if d_end>max_end{
+max_end=d_end
+}
+}
+var span=max_end.wrap_sub(min_pa)
+if span==0 or span>DRV_MAX_MMIO_PAGES*4096{
+return false
+}
+st.offset(DS_MMIO_BAR_PA).write_volatile(min_pa)
+st.offset(DS_MMIO_BAR_SZ).write_volatile(span)
+st.offset(DS_COMMON_PA).write_volatile(common_pa)
+st.offset(DS_NOTIFY_PA).write_volatile(notify_pa)
+st.offset(DS_NOTIFY_MULT).write_volatile(notify_mult)
+st.offset(DS_DEVICE_PA).write_volatile(device_pa)
+st.offset(DS_MMIO_TAG).write_volatile(cspace.mmio_range_tag(min_pa,span))
+true
+}
+err(_)=>false
+}
+}
+}
+/// Op 63 (`OP_DRV_MMIO_MAP`): Map ONLY the device's PCI MMIO BAR window into `cur_cr3` at `USER_DRV_MMIO_VA`
+/// with `USER | RW | NX | PCD | PWT` (uncached, non-executable) and unmapped lower/upper guard pages.
+pub fn op_mmio_map(cur_cr3:U64,state_pa:U64,pd_pa:U64,mmio_pt_pa:U64,ipc_pa:U64)->U64!ring0!unsafe{
+if state_pa==0 or pd_pa==0 or mmio_pt_pa==0{
+return ERR_EINVAL
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+let bar_pa=st.offset(DS_MMIO_BAR_PA).read_volatile()
+let bar_sz=st.offset(DS_MMIO_BAR_SZ).read_volatile()
+if bar_pa==0 or bar_sz==0{
+return ERR_ENOENT
+}
+let npages=bar_sz/4096
+if npages==0 or npages>DRV_MAX_MMIO_PAGES{
+return ERR_EINVAL
+}
+zero_page(mmio_pt_pa)
+let pt_p:Ptr[U64]=Ptr.from_addr(mmio_pt_pa)
+let perms=user_mmio_perms()
+// pt[0] = 0 (lower guard page at USER_DRV_VA_BASE); map pages at pt[1..1+npages]; pt[1+npages] = 0 (upper guard page)
+var pg:U64=0
+while pg<npages{
+let leaf=match pml4.make_leaf_entry(bar_pa+pg*4096,perms,false){
+ok(e)=>e
+err(_)=>return ERR_EINVAL
+}
+pt_p.offset(1+pg.to[Int]()).write_volatile(leaf)
+pg+=1
+}
+let pd_p:Ptr[U64]=Ptr.from_addr(pd_pa)
+pd_p.offset(0).write_volatile(mmio_pt_pa|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+let pml4_p:Ptr[U64]=Ptr.from_addr(cur_cr3&pml4.ADDR_MASK)
+let e4=pml4_p.offset(pml4.pml4_idx(USER_DRV_VA_BASE)).read_volatile()
+if(e4&pml4.FLAG_PRESENT)==0{
+return ERR_EINVAL
+}
+let pdpt_p:Ptr[U64]=Ptr.from_addr(e4&pml4.ADDR_MASK)
+pdpt_p.offset(pml4.pdpt_idx(USER_DRV_VA_BASE)).write_volatile(pd_pa|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+x86.write_cr3(cur_cr3)
+let common_pa=st.offset(DS_COMMON_PA).read_volatile()
+let notify_pa=st.offset(DS_NOTIFY_PA).read_volatile()
+let notify_mult=st.offset(DS_NOTIFY_MULT).read_volatile()
+let device_pa=st.offset(DS_DEVICE_PA).read_volatile()
+let out:Ptr[U64]=Ptr.from_addr(ipc_pa+64)
+out.offset(0).write_volatile(USER_DRV_MMIO_VA)
+out.offset(1).write_volatile(bar_sz)
+out.offset(2).write_volatile(USER_DRV_MMIO_VA+(common_pa-bar_pa))
+out.offset(3).write_volatile(USER_DRV_MMIO_VA+(notify_pa-bar_pa))
+out.offset(4).write_volatile(notify_mult)
+out.offset(5).write_volatile(if device_pa!=0{USER_DRV_MMIO_VA+(device_pa-bar_pa)}else{0})
+USER_DRV_MMIO_VA
+}
+}
+/// Op 64 (`OP_DRV_DMA_ALLOC`): Zero and map the driver's dedicated 16 KiB DMA buffer pool at `USER_DRV_DMA_VA`
+/// with `USER | RW | NX` and unmapped lower/upper guard pages; returns `[user_va, phys_pa, size_bytes]` at `ipc+64`.
+pub fn op_dma_alloc(cur_cr3:U64,state_pa:U64,pd_pa:U64,dma_pt_pa:U64,ipc_pa:U64)->U64!ring0!unsafe{
+if state_pa==0 or pd_pa==0 or dma_pt_pa==0{
+return ERR_EINVAL
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+let dma_pa=st.offset(DS_DMA_POOL_PA).read_volatile()
+let npages=st.offset(DS_DMA_PAGES).read_volatile()
+if dma_pa==0 or npages==0{
+return ERR_ENOMEM
+}
+zero_page(dma_pt_pa)
+let pt_p:Ptr[U64]=Ptr.from_addr(dma_pt_pa)
+let perms=pml4.user_rw()
+var pg:U64=0
+while pg<npages{
+zero_page(dma_pa+pg*4096)
+let leaf=match pml4.make_leaf_entry(dma_pa+pg*4096,perms,false){
+ok(e)=>e
+err(_)=>return ERR_EINVAL
+}
+pt_p.offset(1+pg.to[Int]()).write_volatile(leaf)
+pg+=1
+}
+let pd_p:Ptr[U64]=Ptr.from_addr(pd_pa)
+pd_p.offset(1).write_volatile(dma_pt_pa|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+let pml4_p:Ptr[U64]=Ptr.from_addr(cur_cr3&pml4.ADDR_MASK)
+let e4=pml4_p.offset(pml4.pml4_idx(USER_DRV_VA_BASE)).read_volatile()
+if(e4&pml4.FLAG_PRESENT)==0{
+return ERR_EINVAL
+}
+let pdpt_p:Ptr[U64]=Ptr.from_addr(e4&pml4.ADDR_MASK)
+pdpt_p.offset(pml4.pdpt_idx(USER_DRV_VA_BASE)).write_volatile(pd_pa|pml4.FLAG_PRESENT|pml4.FLAG_WRITABLE|pml4.FLAG_USER)
+x86.write_cr3(cur_cr3)
+let out:Ptr[U64]=Ptr.from_addr(ipc_pa+64)
+out.offset(0).write_volatile(USER_DRV_DMA_VA)
+out.offset(1).write_volatile(dma_pa)
+out.offset(2).write_volatile(npages*4096)
+USER_DRV_DMA_VA
+}
+}
+/// Op 65 (`OP_DRV_PCI_CFG`): Scoped PCI config read/write for the caller's bound `bdf`.
+/// Caller's `KIND_PCI_DEV(bdf)` capability is verified by caller before invoking this helper.
+/// Writes are restricted strictly to Command register (`reg == 0x04`, low 3 bits: IO/MMIO/BM).
+pub fn op_pci_cfg(bdf:U64,reg:U64,is_write:Bool,val:U64)->U64!ring0!unsafe{
+if reg>=256 or(reg&3)!=0{
+return ERR_EINVAL
+}
+let bus=((bdf>>8)&0xFF).to[U8]()
+let dev=((bdf>>3)&0x1F).to[U8]()
+let func=(bdf&0x07).to[U8]()
+if is_write{
+if reg!=0x04{
+return ERR_EACCES
+}
+let cur=pci_live.pci_read32(bus,dev,func,0x04)
+let next=((cur&0x0000FFF8)|(val.to[U32]()&0x00000007))&0x0000FFFF
+pci_live.pci_write32(bus,dev,func,0x04,next)
+return pci_live.pci_read32(bus,dev,func,0x04).to[U64]()
+}
+pci_live.pci_read32(bus,dev,func,reg.to[U8]()).to[U64]()
+}
+/// Op 70 (`OP_BLK_DRV_UNMAP`): Unmap the driver MMIO/DMA region from `cur_cr3` and flush TLB.
+pub fn op_mmio_unmap(cur_cr3:U64,pd_pa:U64,mmio_pt_pa:U64,dma_pt_pa:U64)->U64!ring0!unsafe{
+zero_page(mmio_pt_pa)
+zero_page(dma_pt_pa)
+if pd_pa!=0{
+unsafe{
+let pd_p:Ptr[U64]=Ptr.from_addr(pd_pa)
+pd_p.offset(0).write_volatile(0)
+pd_p.offset(1).write_volatile(0)
+}
+}
+unsafe{
+let pml4_p:Ptr[U64]=Ptr.from_addr(cur_cr3&pml4.ADDR_MASK)
+let e4=pml4_p.offset(pml4.pml4_idx(USER_DRV_VA_BASE)).read_volatile()
+if(e4&pml4.FLAG_PRESENT)!=0{
+let pdpt_p:Ptr[U64]=Ptr.from_addr(e4&pml4.ADDR_MASK)
+pdpt_p.offset(pml4.pdpt_idx(USER_DRV_VA_BASE)).write_volatile(0)
+}
+x86.write_cr3(cur_cr3)
+}
+0
+}
+/// Op 68 (`OP_BLK_DRV_STATUS`): Write driver server runtime status & latency metrics to `ipc+64`.
+pub fn op_status(state_pa:U64,ipc_pa:U64)->U64!unsafe{
+if state_pa==0{
+return ERR_EINVAL
+}
+unsafe{
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+let out:Ptr[U64]=Ptr.from_addr(ipc_pa+64)
+out.offset(0).write_volatile(st.offset(DS_ACTIVE).read_volatile())
+out.offset(1).write_volatile(st.offset(DS_SRV_PID).read_volatile())
+out.offset(2).write_volatile(st.offset(DS_REQ_COUNT).read_volatile())
+out.offset(3).write_volatile(st.offset(DS_FAULT_COUNT).read_volatile())
+out.offset(4).write_volatile(st.offset(DS_RESTART_COUNT).read_volatile())
+out.offset(5).write_volatile(st.offset(DS_R3_ENABLED).read_volatile())
+out.offset(6).write_volatile(st.offset(DS_LAST_CR2).read_volatile())
+out.offset(7).write_volatile(st.offset(DS_VIRTIO_BDF).read_volatile())
+out.offset(8).write_volatile(st.offset(DS_MMIO_BAR_PA).read_volatile())
+out.offset(9).write_volatile(st.offset(DS_MMIO_BAR_SZ).read_volatile())
+out.offset(10).write_volatile(st.offset(DS_LAST_R0_READ_US).read_volatile())
+out.offset(11).write_volatile(st.offset(DS_LAST_R3_READ_US).read_volatile())
+out.offset(12).write_volatile(st.offset(DS_LAST_R0_WRITE_US).read_volatile())
+out.offset(13).write_volatile(st.offset(DS_LAST_R3_WRITE_US).read_volatile())
+out.offset(14).write_volatile(st.offset(DS_LAST_R0_READ_CYC).read_volatile())
+out.offset(15).write_volatile(st.offset(DS_LAST_R3_READ_CYC).read_volatile())
+out.offset(16).write_volatile(st.offset(DS_LAST_R0_WRITE_CYC).read_volatile())
+out.offset(17).write_volatile(st.offset(DS_LAST_R3_WRITE_CYC).read_volatile())
+st.offset(DS_ACTIVE).read_volatile()
+}
+}
+/// Save the parked Ring 3 context of `virtio_blk_srv` from `gs` into `caller_save_pa + CSAVE_SRV_CTX_OFF`.
+pub fn save_srv_ctx_from_gs(gs:Ptr[U64],srv_cr3:U64,caller_save_pa:U64)!unsafe!noalloc!nopanic{
+unsafe{
+let ctx:Ptr[U64]=Ptr.from_addr(caller_save_pa.wrap_add(CSAVE_SRV_CTX_OFF))
+ctx.offset(0).write_volatile(srv_cr3)
+ctx.offset(1).write_volatile(gs.offset(GS_SYS_RCX_OFF).read_volatile())
+ctx.offset(2).write_volatile(gs.offset(GS_SYS_R11_OFF).read_volatile())
+ctx.offset(3).write_volatile(gs.offset(GS_USER_RSP_OFF).read_volatile())
+ctx.offset(4).write_volatile(gs.offset(GS_SAVE_RBX_OFF).read_volatile())
+ctx.offset(5).write_volatile(gs.offset(GS_SAVE_RBP_OFF).read_volatile())
+ctx.offset(6).write_volatile(gs.offset(GS_SAVE_R12_OFF).read_volatile())
+ctx.offset(7).write_volatile(gs.offset(GS_SAVE_R13_OFF).read_volatile())
+ctx.offset(8).write_volatile(gs.offset(GS_SAVE_R14_OFF).read_volatile())
+ctx.offset(9).write_volatile(gs.offset(GS_SAVE_R15_OFF).read_volatile())
+}
+}
+fn write_tss_rsp0(tss_pa:U64,rsp0:U64)!unsafe!noalloc!nopanic{
+if tss_pa==0{
+return
+}
+unsafe{
+let rsp0_p:Ptr[U64]=Ptr.from_addr(tss_pa.wrap_add(4))
+rsp0_p.write_volatile(rsp0)
+}
+}
+fn read_tss_rsp0(tss_pa:U64)->U64!unsafe!noalloc!nopanic{
+if tss_pa==0{
+return 0
+}
+unsafe{
+let rsp0_p:Ptr[U64]=Ptr.from_addr(tss_pa.wrap_add(4))
+rsp0_p.read_volatile()
+}
+}
+/// `@naked` trampoline: saves kernel callee-saved regs + RSP into `gs:[0xDE0]` (`caller_save_pa`),
+/// switches to parked Ring 3 server context at `caller_save_pa + 512`, and `sysretq`s into Ring 3.
+/// `@naked` trampoline: restores kernel callee-saved regs from `gs:[0xDE0]` (`caller_save_pa`)
+/// and `ret`s to `k_rip` (placed at `k_rsp - 8` by `drv_resume_kernel`).
+@naked
+fn drv_resume_kernel_trampoline()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+asm("mov rdi, gs:[0xDE0]; mov rax, [rdi + 64]; mov rbx, [rdi + 0]; mov rbp, [rdi + 8]; mov r12, [rdi + 16]; mov r13, [rdi + 24]; mov r14, [rdi + 32]; mov r15, [rdi + 40]; ret")
+}
+}
+/// Bridge called from `blk_ipc_raw`: enters `lstar_entry` with `GS_DRV_IN_CALL == 2` so `lstar_entry`
+/// captures our exact kernel `RIP/RSP/RBX..R15` and `sysretq`s into the parked Ring 3 driver server.
+fn drv_syscall_bridge()!ring0!unsafe!noalloc!nopanic{
+unsafe{
+x86.swapgs()
+x86.syscall()
+}
+}
+/// Called from `on_syscall` when `GS_DRV_IN_CALL == 2`: saves `drv_syscall_bridge`'s kernel context
+/// into `caller_save_pa[0..7]`, loads the parked Ring 3 server context into `gs`, switches `CR3`,
+/// and returns `1` so `lstar_entry` `sysretq`s directly into Ring 3 `virtio_blk_srv`.
+pub fn handle_drv_enter_bridge(gs:Ptr[U64])->U64!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let caller_save_pa=gs.offset(GS_DRV_CALLER_SAVE_PA).read_volatile()
+let cs:Ptr[U64]=Ptr.from_addr(caller_save_pa)
+// Save drv_syscall_bridge's kernel callee-saved regs, RSP, and return RIP
+cs.offset(0).write_volatile(gs.offset(GS_SAVE_RBX_OFF).read_volatile())
+cs.offset(1).write_volatile(gs.offset(GS_SAVE_RBP_OFF).read_volatile())
+cs.offset(2).write_volatile(gs.offset(GS_SAVE_R12_OFF).read_volatile())
+cs.offset(3).write_volatile(gs.offset(GS_SAVE_R13_OFF).read_volatile())
+cs.offset(4).write_volatile(gs.offset(GS_SAVE_R14_OFF).read_volatile())
+cs.offset(5).write_volatile(gs.offset(GS_SAVE_R15_OFF).read_volatile())
+cs.offset(6).write_volatile(gs.offset(GS_USER_RSP_OFF).read_volatile())
+cs.offset(7).write_volatile(gs.offset(GS_SYS_RCX_OFF).read_volatile())
+// Load parked Ring 3 driver server context into gs so lstar_entry sysretq's into it
+let ctx:Ptr[U64]=Ptr.from_addr(caller_save_pa.wrap_add(CSAVE_SRV_CTX_OFF))
+let srv_cr3=ctx.offset(0).read_volatile()
+gs.offset(GS_SYS_RCX_OFF).write_volatile(ctx.offset(1).read_volatile())
+gs.offset(GS_SYS_R11_OFF).write_volatile(ctx.offset(2).read_volatile())
+gs.offset(GS_USER_RSP_OFF).write_volatile(ctx.offset(3).read_volatile())
+gs.offset(GS_SAVE_RBX_OFF).write_volatile(ctx.offset(4).read_volatile())
+gs.offset(GS_SAVE_RBP_OFF).write_volatile(ctx.offset(5).read_volatile())
+gs.offset(GS_SAVE_R12_OFF).write_volatile(ctx.offset(6).read_volatile())
+gs.offset(GS_SAVE_R13_OFF).write_volatile(ctx.offset(7).read_volatile())
+gs.offset(GS_SAVE_R14_OFF).write_volatile(ctx.offset(8).read_volatile())
+gs.offset(GS_SAVE_R15_OFF).write_volatile(ctx.offset(9).read_volatile())
+gs.offset(GS_DRV_IN_CALL).write_volatile(1)
+x86.write_cr3(srv_cr3)
+1
+}
+}
+/// Return from Ring 3 driver server (`op 67` or `#PF`) back to `drv_syscall_bridge` inside `blk_ipc_raw`.
+pub fn drv_resume_kernel(caller_save_pa:U64,status:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let cs:Ptr[U64]=Ptr.from_addr(caller_save_pa)
+cs.offset(8).write_volatile(status)
+let k_rsp=cs.offset(6).read_volatile()
+let k_rip=cs.offset(7).read_volatile()
+let ret_slot:Ptr[U64]=Ptr.from_addr(k_rsp.wrap_sub(8))
+ret_slot.write_volatile(k_rip)
+x86.enter_user(x86.fn_addr(drv_resume_kernel_trampoline),k_rsp.wrap_sub(8),0x002,0x08,0x10)
+}
+}
+/// Restore caller's kernel GS fields, TSS.rsp0, and CR3 saved before `drv_enter_ring3`.
+pub fn restore_caller_gs(gs:Ptr[U64],caller_save_pa:U64)!ring0!unsafe!noalloc!nopanic{
+unsafe{
+let cs:Ptr[U64]=Ptr.from_addr(caller_save_pa)
+gs.offset(GS_KERN_RSP_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(0)).read_volatile())
+gs.offset(GS_USER_RSP_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(1)).read_volatile())
+gs.offset(GS_SYS_RCX_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(2)).read_volatile())
+gs.offset(GS_SYS_R11_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(3)).read_volatile())
+gs.offset(GS_SAVE_RBX_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(4)).read_volatile())
+gs.offset(GS_SAVE_RBP_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(5)).read_volatile())
+gs.offset(GS_SAVE_R12_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(6)).read_volatile())
+gs.offset(GS_SAVE_R13_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(7)).read_volatile())
+gs.offset(GS_SAVE_R14_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(8)).read_volatile())
+gs.offset(GS_SAVE_R15_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(9)).read_volatile())
+gs.offset(GS_CUR_PID_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(10)).read_volatile())
+gs.offset(GS_CUR_IPC_PA_OFF).write_volatile(cs.offset(CSAVE_KGS_BASE.wrap_add(11)).read_volatile())
+let saved_rsp0=cs.offset(CSAVE_KGS_BASE.wrap_add(12)).read_volatile()
+let tss_pa=gs.offset(GS_TSS_PA_OFF).read_volatile()
+if saved_rsp0!=0{
+write_tss_rsp0(tss_pa,saved_rsp0)
+}
+let saved_cr3=cs.offset(CSAVE_KGS_BASE.wrap_add(13)).read_volatile()
+if saved_cr3!=0{
+x86.write_cr3(saved_cr3)
+}
+gs.offset(GS_DRV_IN_CALL).write_volatile(0)
+}
+}
+/// True iff the Ring 3 `virtio_blk_srv` is currently active and enabled for block I/O.
+pub fn is_r3_blk_active(gs:Ptr[U64])->Bool!unsafe!noalloc!nopanic{
+unsafe{
+let state_pa=gs.offset(GS_DRV_STATE_PA).read_volatile()
+if state_pa==0{
+return false
+}
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+st.offset(DS_ACTIVE).read_volatile()!=0 and st.offset(DS_R3_ENABLED).read_volatile()!=0
+}
+}
+/// Core synchronous Ring 0 -> Ring 3 block IPC call.
+/// Sends `(req_op, lba)` (and optional 512B write payload) to `virtio_blk_srv`, resumes it in Ring 3,
+/// and returns its status code (`0` = OK, `ERR_DRV_CRASHED` = `#PF` isolated).
+pub fn blk_ipc_raw(gs:Ptr[U64],req_op:U64,lba:U64,has_wdata:Bool,wdata:Bytes)->U64!ring0!unsafe{
+unsafe{
+let state_pa=gs.offset(GS_DRV_STATE_PA).read_volatile()
+let caller_save_pa=gs.offset(GS_DRV_CALLER_SAVE_PA).read_volatile()
+if state_pa==0 or caller_save_pa==0{
+return ERR_DRV_INACTIVE
+}
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+if st.offset(DS_ACTIVE).read_volatile()==0{
+return ERR_DRV_INACTIVE
+}
+let srv_ipc_pa=st.offset(DS_SRV_IPC_PA).read_volatile()
+let kstack_top=st.offset(DS_KSTACK_TOP).read_volatile()
+if srv_ipc_pa==0 or kstack_top==0{
+return ERR_DRV_INACTIVE
+}
+// Write request header + optional 512B sector payload into server's IPC page
+let sh:Ptr[U64]=Ptr.from_addr(srv_ipc_pa)
+sh.offset(1).write_volatile(0)
+sh.offset(2).write_volatile(req_op)
+sh.offset(3).write_volatile(lba)
+sh.offset(4).write_volatile(1)
+if has_wdata{
+let dp:Ptr[U8]=Ptr.from_addr(srv_ipc_pa+512)
+var i=0
+while i<512{
+dp.offset(i).write_volatile(wdata.byte_at(i).to[U8]())
+i+=1
+}
+}
+// Save caller's GS fields, TSS.rsp0, and current CR3
+let cs:Ptr[U64]=Ptr.from_addr(caller_save_pa)
+cs.offset(CSAVE_KGS_BASE+0).write_volatile(gs.offset(GS_KERN_RSP_OFF).read_volatile())
+cs.offset(CSAVE_KGS_BASE+1).write_volatile(gs.offset(GS_USER_RSP_OFF).read_volatile())
+cs.offset(CSAVE_KGS_BASE+2).write_volatile(gs.offset(GS_SYS_RCX_OFF).read_volatile())
+cs.offset(CSAVE_KGS_BASE+3).write_volatile(gs.offset(GS_SYS_R11_OFF).read_volatile())
+cs.offset(CSAVE_KGS_BASE+4).write_volatile(gs.offset(GS_SAVE_RBX_OFF).read_volatile())
+cs.offset(CSAVE_KGS_BASE+5).write_volatile(gs.offset(GS_SAVE_RBP_OFF).read_volatile())
+cs.offset(CSAVE_KGS_BASE+6).write_volatile(gs.offset(GS_SAVE_R12_OFF).read_volatile())
+cs.offset(CSAVE_KGS_BASE+7).write_volatile(gs.offset(GS_SAVE_R13_OFF).read_volatile())
+cs.offset(CSAVE_KGS_BASE+8).write_volatile(gs.offset(GS_SAVE_R14_OFF).read_volatile())
+cs.offset(CSAVE_KGS_BASE+9).write_volatile(gs.offset(GS_SAVE_R15_OFF).read_volatile())
+cs.offset(CSAVE_KGS_BASE+10).write_volatile(gs.offset(GS_CUR_PID_OFF).read_volatile())
+cs.offset(CSAVE_KGS_BASE+11).write_volatile(gs.offset(GS_CUR_IPC_PA_OFF).read_volatile())
+let tss_pa=gs.offset(GS_TSS_PA_OFF).read_volatile()
+cs.offset(CSAVE_KGS_BASE+12).write_volatile(read_tss_rsp0(tss_pa))
+cs.offset(CSAVE_KGS_BASE+13).write_volatile(x86.read_cr3())
+// Switch kernel stack & TSS.rsp0 to the dedicated driver upcall stack
+gs.offset(GS_KERN_RSP_OFF).write_volatile(kstack_top.wrap_sub(256))
+write_tss_rsp0(tss_pa,kstack_top)
+gs.offset(GS_CUR_PID_OFF).write_volatile(st.offset(DS_SRV_PID).read_volatile())
+gs.offset(GS_CUR_IPC_PA_OFF).write_volatile(srv_ipc_pa)
+gs.offset(GS_DRV_IN_CALL).write_volatile(2)
+cs.offset(8).write_volatile(ERR_DRV_INACTIVE)
+drv_syscall_bridge()
+// Re-read gs/state/caller_save fresh after syscall bridge (syscall clobbers caller-saved regs such as rcx/r11)
+let gs2:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000101))
+let st2:Ptr[U64]=Ptr.from_addr(gs2.offset(GS_DRV_STATE_PA).read_volatile())
+let cs2:Ptr[U64]=Ptr.from_addr(gs2.offset(GS_DRV_CALLER_SAVE_PA).read_volatile())
+let rc=cs2.offset(8).read_volatile()
+if rc==0{
+st2.offset(DS_REQ_COUNT).write_volatile(st2.offset(DS_REQ_COUNT).read_volatile().wrap_add(1))
+}else{
+st2.offset(DS_LAST_CR2).write_volatile(rc)
+}
+rc
+}
+}
+/// Block IPC Client: 512-byte sector read or write via Ring 3 `virtio_blk_srv`.
+/// `PartitionGate` MUST already have validated `lba` in Ring 0 before calling with `is_write == true`.
+pub fn blk_ipc_sector_io(gs:Ptr[U64],lba:U64,is_write:Bool,wdata:Bytes)->Res[Bytes,Str]!ring0!unsafe{
+if is_write and wdata.len()!=512{
+return err("write sector requires 512 bytes")
+}
+let req_op=if is_write{BLK_REQ_WRITE}else{BLK_REQ_READ}
+let rc=blk_ipc_raw(gs,req_op,lba,is_write,wdata)
+if rc!=0{
+return err("virtio-blk Ring 3 driver IPC failed")
+}
+if is_write{
+return ok(Bytes.of([]))
+}
+unsafe{
+let state_pa=gs.offset(GS_DRV_STATE_PA).read_volatile()
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+let srv_ipc_pa=st.offset(DS_SRV_IPC_PA).read_volatile()
+let sp:Ptr[U8]=Ptr.from_addr(srv_ipc_pa+512)
+var out=bytebuf.new()
+var i=0
+while i<512{
+out.push(sp.offset(i).read_volatile().to[Int]())
+i+=1
+}
+ok(out.finish())
+}
+}
+/// Block IPC Client: cache flush (`VIRTIO_BLK_T_FLUSH`) via Ring 3 `virtio_blk_srv`.
+pub fn blk_ipc_flush(gs:Ptr[U64])->Res[(),Str]!ring0!unsafe{
+let rc=blk_ipc_raw(gs,BLK_REQ_FLUSH,0,false,Bytes.of([]))
+if rc!=0{
+return err("io: virtio-blk Ring 3 flush failed")
+}
+ok(())
+}
+fn read_monotonic_us(hpet_base:U64,pm_port:U16,pm_32bit:Bool)->U64!ring0!unsafe{
+unsafe{
+if hpet_base!=0{
+let cap_p:Ptr[U64]=Ptr.from_addr(hpet_base)
+let cfg_p:Ptr[U64]=Ptr.from_addr(hpet_base+0x10)
+let cnt_p:Ptr[U64]=Ptr.from_addr(hpet_base+0xF0)
+let cap=cap_p.read_volatile()
+let period_fs=cap>>32
+if period_fs>0 and period_fs<=100000000{
+let cfg=cfg_p.read_volatile()
+if(cfg&1)==0{
+cfg_p.write_volatile(cfg|1)
+}
+let cnt=cnt_p.read_volatile()
+return(cnt.wrap_mul(period_fs))/1000000000
+}
+}
+if pm_port!=0{
+let mask:U64=if pm_32bit{0xFFFFFFFF}else{0x00FFFFFF}
+let v:U64=x86.in32(pm_port).to[U64]()&mask
+return(v.wrap_mul(1000000))/3579545
+}
+0
+}
+}
+/// Measure 4 KiB (8 x 512B sectors) read and write latency comparing Ring 0 vs Ring 3 paths.
+/// Writes ONLY to `write_lba..write_lba+7` when `write_lba != 0` (must be pre-approved by `PartitionGate`!).
+/// Stores microsecond and TSC cycle counts in `drv_state` and returns `0` on success.
+pub fn bench_4k_io(gs:Ptr[U64],vblk_bar0:U64,vblk_dma:U64,hpet_base:U64,pm_port:U64,pm32:Bool,write_lba:U64)->U64!ring0!unsafe{
+if vblk_bar0==0 or not is_r3_blk_active(gs){
+return ERR_EINVAL
+}
+unsafe{
+let state_pa=gs.offset(GS_DRV_STATE_PA).read_volatile()
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+let read_base:U64=if write_lba!=0{write_lba}else{0}
+// 1. Ring 0 4 KiB Read (8 sectors)
+let t0_r0=read_monotonic_us(hpet_base,pm_port.to[U16](),pm32)
+let c0_r0=x86.rdtsc()
+var s:U64=0
+while s<8{
+match elf_disk.virtio_blk_sector_io(vblk_bar0,vblk_dma,read_base+s,false,Bytes.of([])){
+ok(_)=>{}
+err(_)=>return ERR_EINVAL
+}
+s+=1
+}
+let c1_r0=x86.rdtsc()
+let t1_r0=read_monotonic_us(hpet_base,pm_port.to[U16](),pm32)
+// 2. Ring 3 4 KiB Read (8 sectors)
+let t0_r3=read_monotonic_us(hpet_base,pm_port.to[U16](),pm32)
+let c0_r3=x86.rdtsc()
+s=0
+while s<8{
+match blk_ipc_sector_io(gs,read_base+s,false,Bytes.of([])){
+ok(_)=>{}
+err(_)=>return ERR_EINVAL
+}
+s+=1
+}
+let c1_r3=x86.rdtsc()
+let t1_r3=read_monotonic_us(hpet_base,pm_port.to[U16](),pm32)
+st.offset(DS_LAST_R0_READ_US).write_volatile(t1_r0.wrap_sub(t0_r0))
+st.offset(DS_LAST_R3_READ_US).write_volatile(t1_r3.wrap_sub(t0_r3))
+st.offset(DS_LAST_R0_READ_CYC).write_volatile(c1_r0.wrap_sub(c0_r0))
+st.offset(DS_LAST_R3_READ_CYC).write_volatile(c1_r3.wrap_sub(c0_r3))
+// 3. Ring 0 & Ring 3 4 KiB Write (only when write_lba != 0, e.g. approved scratch sectors inside CASFS partition)
+if write_lba!=0{
+// Read existing 8 sectors first so we write back identical bytes (zero corruption of CASFS!)
+var orig:List[Bytes]=[]
+s=0
+while s<8{
+match elf_disk.virtio_blk_sector_io(vblk_bar0,vblk_dma,write_lba+s,false,Bytes.of([])){
+ok(b)=>orig.push(b)
+err(_)=>return ERR_EINVAL
+}
+s+=1
+}
+let tw0_r0=read_monotonic_us(hpet_base,pm_port.to[U16](),pm32)
+let cw0_r0=x86.rdtsc()
+s=0
+while s<8{
+match elf_disk.virtio_blk_sector_io(vblk_bar0,vblk_dma,write_lba+s,true,orig[s.to[Int]()]){
+ok(_)=>{}
+err(_)=>return ERR_EINVAL
+}
+s+=1
+}
+let cw1_r0=x86.rdtsc()
+let tw1_r0=read_monotonic_us(hpet_base,pm_port.to[U16](),pm32)
+let tw0_r3=read_monotonic_us(hpet_base,pm_port.to[U16](),pm32)
+let cw0_r3=x86.rdtsc()
+s=0
+while s<8{
+match blk_ipc_sector_io(gs,write_lba+s,true,orig[s.to[Int]()]){
+ok(_)=>{}
+err(_)=>return ERR_EINVAL
+}
+s+=1
+}
+let cw1_r3=x86.rdtsc()
+let tw1_r3=read_monotonic_us(hpet_base,pm_port.to[U16](),pm32)
+st.offset(DS_LAST_R0_WRITE_US).write_volatile(tw1_r0.wrap_sub(tw0_r0))
+st.offset(DS_LAST_R3_WRITE_US).write_volatile(tw1_r3.wrap_sub(tw0_r3))
+st.offset(DS_LAST_R0_WRITE_CYC).write_volatile(cw1_r0.wrap_sub(cw0_r0))
+st.offset(DS_LAST_R3_WRITE_CYC).write_volatile(cw1_r3.wrap_sub(cw0_r3))
+}
+0
+}
+}

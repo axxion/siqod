@@ -1,0 +1,150 @@
+// H6 Ring 3 Driver Isolation Acceptance & Benchmark Harness (`--target x86_64-none --base 0x8000400000`).
+// Verifies live in QEMU+OVMF:
+//   1. Resident Ring 3 `virtio_blk_srv` serves real `cas_fs2` block I/O (`DRV_R3_ACTIVE_IO_OK`)
+//   2. 4 KiB read/write latency measurement comparing Ring 0 vs Ring 3 (`DRV_BENCH_4K ...`)
+//   3. Deliberate `#PF` crash injection in `virtio_blk_srv` leaves kernel & processes alive (`DRV_CRASH_ISOLATED_OK`)
+//   4. Out-of-window MMIO write (upper & lower guard pages) triggers `#PF`, foreign PCI BDF & least-priv rejected (`DRV_MMIO_BOUNDS_ENFORCED_OK`)
+//   5. Restarting `virtio_blk_srv` restores live Ring 3 block I/O (`DRV_FAULT_RESTART_OK`)
+const IPC:U64=0x0000008000FF0000
+const OP_FS_READ:U64=2
+const OP_FS_WRITE:U64=3
+const OP_EXEC:U64=4
+const OP_BLK_DRV_STATUS:U64=68
+const OP_BLK_DRV_CTRL:U64=69
+const ERR_FAULT:U64=0xFFFFFFFFFFFFFF8B
+fn write_str(off:U64,s:Str)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(IPC+off)
+var i=0
+while i<s.byte_len(){
+p.offset(i).write_volatile(s.byte_at(i).to[U8]())
+i+=1
+}
+}
+}
+fn ipc_call(op:U64,l0:U64,l1:U64)->U64!unsafe!io{
+unsafe{
+let h:Ptr[U64]=Ptr.from_addr(IPC)
+h.offset(0).write_volatile(op)
+h.offset(2).write_volatile(l0)
+h.offset(3).write_volatile(l1)
+io.write("\x01")
+h.offset(1).read_volatile()
+}
+}
+fn exec_prog(name:Str,arg:Str)->U64!unsafe!io{
+write_str(64,name)
+write_str(256,arg)
+ipc_call(OP_EXEC,name.byte_len().to[U64](),arg.byte_len().to[U64]())
+}
+fn read_status_word(idx:Int)->U64!unsafe{
+unsafe{
+Ptr.from_addr(IPC+64).offset(idx).read_volatile()
+}
+}
+@arena(65536)
+fn main()!unsafe!io{
+// Step A: Verify virtio_blk_srv is active and serves real cas_fs2 I/O
+let act0=ipc_call(OP_BLK_DRV_STATUS,0,0)
+if act0!=1{
+io.print("DRV_TEST_FAIL: virtio_blk_srv not active")
+proc.exit(41)
+}
+let req_before=read_status_word(2)
+write_str(64,"h6_probe.txt")
+write_str(256,"r3-blk-ok-v1")
+let wrc=ipc_call(OP_FS_WRITE,12,12)
+if wrc!=12{
+let _=ipc_call(OP_BLK_DRV_STATUS,0,0)
+io.print("DRV_TEST_FAIL: fs_write failed rc={wrc} reqs={req_before}->{read_status_word(2)} act={read_status_word(0)} flt={read_status_word(3)} lcr2={read_status_word(6)}")
+proc.exit(42)
+}
+write_str(64,"h6_probe.txt")
+let rrc=ipc_call(OP_FS_READ,12,0)
+if rrc!=12{
+io.print("DRV_TEST_FAIL: fs_read failed rc={rrc}")
+proc.exit(43)
+}
+let _=ipc_call(OP_BLK_DRV_STATUS,0,0)
+let req_after=read_status_word(2)
+if req_after<=req_before{
+io.print("DRV_TEST_FAIL: req_count did not increment ({req_before} -> {req_after})")
+proc.exit(44)
+}
+io.print("DRV_R3_ACTIVE_IO_OK reqs={req_before}->{req_after}")
+// Step B: 4 KiB read/write latency benchmark (Ring 0 vs Ring 3)
+let brc=ipc_call(OP_BLK_DRV_CTRL,2,0)
+if brc!=0{
+io.print("DRV_TEST_FAIL: bench failed rc={brc}")
+proc.exit(45)
+}
+let _=ipc_call(OP_BLK_DRV_STATUS,0,0)
+let r0_rd_us=read_status_word(10)
+let r3_rd_us=read_status_word(11)
+let r0_wr_us=read_status_word(12)
+let r3_wr_us=read_status_word(13)
+let r0_rd_cyc=read_status_word(14)
+let r3_rd_cyc=read_status_word(15)
+let r0_wr_cyc=read_status_word(16)
+let r3_wr_cyc=read_status_word(17)
+io.print("DRV_BENCH_4K r0_rd_us={r0_rd_us} r3_rd_us={r3_rd_us} r0_wr_us={r0_wr_us} r3_wr_us={r3_wr_us} r0_rd_cyc={r0_rd_cyc} r3_rd_cyc={r3_rd_cyc} r0_wr_cyc={r0_wr_cyc} r3_wr_cyc={r3_wr_cyc}")
+// Step C: Inject deliberate #PF crash inside live virtio_blk_srv -> kernel & drv_test survive!
+let frc=ipc_call(OP_BLK_DRV_CTRL,3,0)
+if frc!=ERR_FAULT{
+io.print("DRV_TEST_FAIL: expected ERR_FAULT on injected #PF, got {frc}")
+proc.exit(46)
+}
+let act_after_crash=ipc_call(OP_BLK_DRV_STATUS,0,0)
+let fcnt=read_status_word(3)
+if act_after_crash!=0 or fcnt==0{
+io.print("DRV_TEST_FAIL: expected active=0 fault_count>=1, got active={act_after_crash} faults={fcnt}")
+proc.exit(47)
+}
+io.print("DRV_CRASH_ISOLATED_OK faults={fcnt}")
+// Step D: Negative security tests (PCI BDF scoping, least privilege, and MMIO out-of-window writes)
+let neg_rc=exec_prog("virtio_blk_srv","neg_pci")
+if neg_rc!=0{
+io.print("DRV_TEST_FAIL: neg_pci returned {neg_rc}")
+proc.exit(48)
+}
+let oob_hi=exec_prog("virtio_blk_srv","oob_mmio")
+if oob_hi!=ERR_FAULT{
+io.print("DRV_TEST_FAIL: oob_mmio did not fault (rc={oob_hi})")
+proc.exit(49)
+}
+let oob_lo=exec_prog("virtio_blk_srv","oob_mmio_lo")
+if oob_lo!=ERR_FAULT{
+io.print("DRV_TEST_FAIL: oob_mmio_lo did not fault (rc={oob_lo})")
+proc.exit(50)
+}
+io.print("DRV_MMIO_BOUNDS_ENFORCED_OK")
+// Step E: Restart virtio_blk_srv and verify live Ring 3 block I/O resumes cleanly
+let rstrt_rc=exec_prog("virtio_blk_srv","")
+if rstrt_rc!=0{
+io.print("DRV_TEST_FAIL: restart virtio_blk_srv failed rc={rstrt_rc}")
+proc.exit(51)
+}
+let act_restarted=ipc_call(OP_BLK_DRV_STATUS,0,0)
+let rcnt=read_status_word(4)
+let req_pre2=read_status_word(2)
+if act_restarted!=1 or rcnt==0{
+io.print("DRV_TEST_FAIL: expected active=1 restarts>=1, got active={act_restarted} restarts={rcnt}")
+proc.exit(52)
+}
+write_str(64,"h6_after.txt")
+write_str(256,"restarted-ok")
+let wrc2=ipc_call(OP_FS_WRITE,12,12)
+if wrc2!=12{
+io.print("DRV_TEST_FAIL: post-restart fs_write failed rc={wrc2}")
+proc.exit(53)
+}
+let _=ipc_call(OP_BLK_DRV_STATUS,0,0)
+let req_post2=read_status_word(2)
+if req_post2<=req_pre2{
+io.print("DRV_TEST_FAIL: post-restart req_count did not increment")
+proc.exit(54)
+}
+io.print("DRV_FAULT_RESTART_OK restarts={rcnt} reqs={req_pre2}->{req_post2}")
+io.print("H6_DRV_TEST_ALL_PASS")
+proc.exit(0)
+}

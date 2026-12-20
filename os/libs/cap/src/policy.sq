@@ -14,6 +14,9 @@ Clipboard
 AgentRead(Int)
 AgentAct(Int)
 Power
+Mmio(U64,U64)
+Dma(U64,U64)
+PciDev(Int)
 }
 @derive(Eq,Show)
 pub struct RuleOfTwoReport{
@@ -45,6 +48,9 @@ Clipboard=>egress=true
 AgentRead(_)=>priv=true
 AgentAct(_)=>egress=true
 Power=>egress=true
+Mmio(_,_)=>egress=true
+Dma(_,_)=>egress=true
+PciDev(_)=>egress=true
 }
 }
 RuleOfTwoReport{private_read:priv,untrusted_input:untrusted,egress_or_mutate:egress,violated:priv and untrusted and egress}
@@ -94,6 +100,15 @@ let _h=cspace.insert(mut cs,cspace.CapKind.AgentActCap(ep),cspace.RIGHT_WRITE)
 }
 Power=>{
 let _h=cspace.insert(mut cs,cspace.CapKind.Power,cspace.RIGHT_WRITE)
+}
+Mmio(base,sz)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.Mmio(base,sz),cspace.RIGHT_READ|cspace.RIGHT_WRITE)
+}
+Dma(base,pages)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.Dma(base,pages),cspace.RIGHT_READ|cspace.RIGHT_WRITE)
+}
+PciDev(bdf)=>{
+let _h=cspace.insert(mut cs,cspace.CapKind.PciDev(bdf),cspace.RIGHT_READ|cspace.RIGHT_WRITE)
 }
 }
 }
@@ -252,8 +267,10 @@ assert not cspace.check_slot_nopanic(0,5,5,cspace.KIND_POWER,req.0,0,cspace.OBJ_
 assert not cspace.check_slot_nopanic(1,5,6,cspace.KIND_POWER,req.0,0,cspace.OBJ_ANY,2,req.1)
 // every other kind, even with all rights, is refused
 var k:U64=0
-while k<=14{
+while k<=18{
+if k!=15{
 assert not cspace.check_slot_nopanic(1,5,5,k,req.0,0,cspace.OBJ_ANY,31,req.1)
+}
 k+=1
 }
 let cs=lower_effects([EffectSpec.Power],false).unwrap()
@@ -321,4 +338,41 @@ m_bad=true
 }
 assert not m_bad
 }
+}
+test"H6 driver isolation capabilities: KIND_MMIO, KIND_DMA, KIND_PCI_DEV, ops 63..70, scoping, and Rule of Two"{
+// 1. Ops 63..70 capability requirements
+assert cspace.op_required(63).unwrap()==(cspace.KIND_MMIO,3)
+assert cspace.op_required(64).unwrap()==(cspace.KIND_DMA,3)
+assert cspace.op_required(65).unwrap()==(cspace.KIND_PCI_DEV,1)
+assert cspace.op_required(66).unwrap()==(cspace.KIND_PCI_DEV,3)
+assert cspace.op_required(67).unwrap()==(cspace.KIND_PCI_DEV,1)
+assert cspace.op_required(68).unwrap()==(cspace.KIND_NONE,0)
+assert cspace.op_required(69).unwrap()==(cspace.KIND_EXEC,4)
+assert cspace.op_required(70).unwrap()==(cspace.KIND_MMIO,3)
+assert cspace.op_required(62).is_err()
+assert cspace.op_required(71).is_err()
+// 2. Effect lowering for driver capabilities
+let drv_effs=[EffectSpec.Mmio(0xFE000000,0x4000),EffectSpec.Dma(0x02000000,4),EffectSpec.PciDev(0x18)]
+let drv_cs=lower_effects(drv_effs,false).unwrap()
+assert drv_cs.slots.len()==3
+let km=cspace.cap_kind_to_kernel(drv_cs.slots[0].kind,drv_cs.slots[0].rights).unwrap()
+let kd=cspace.cap_kind_to_kernel(drv_cs.slots[1].kind,drv_cs.slots[1].rights).unwrap()
+let kp=cspace.cap_kind_to_kernel(drv_cs.slots[2].kind,drv_cs.slots[2].rights).unwrap()
+assert km.0==cspace.KIND_MMIO and km.1==cspace.mmio_range_tag(0xFE000000,0x4000)and km.2==3
+assert kd.0==cspace.KIND_DMA and kd.1==cspace.dma_pool_tag(0x02000000,4)and kd.2==3
+assert kp.0==cspace.KIND_PCI_DEV and kp.1==0x18 and kp.2==3
+// 3. Strict scoping: driver bound to BAR 0xFE000000/0x4000 cannot map another BAR or unscoped OBJ_ANY
+let other_mmio=cspace.mmio_range_tag(0xFE100000,0x4000)
+assert cspace.check_slot_nopanic(1,1,0,cspace.KIND_MMIO,cspace.KIND_MMIO,km.1,km.1,3,3)
+assert not cspace.check_slot_nopanic(1,1,0,cspace.KIND_MMIO,cspace.KIND_MMIO,km.1,other_mmio,3,3)
+assert not cspace.check_slot_nopanic(1,1,0,cspace.KIND_MMIO,cspace.KIND_MMIO,km.1,cspace.OBJ_ANY,3,3)
+// Driver bound to PCI BDF 0x18 cannot access PCI BDF 0x08 or BDF 0
+assert cspace.check_slot_nopanic(1,1,0,cspace.KIND_PCI_DEV,cspace.KIND_PCI_DEV,0x18,0x18,3,1)
+assert not cspace.check_slot_nopanic(1,1,0,cspace.KIND_PCI_DEV,cspace.KIND_PCI_DEV,0x18,0x08,3,1)
+assert not cspace.check_slot_nopanic(1,1,0,cspace.KIND_PCI_DEV,cspace.KIND_PCI_DEV,0x18,0,3,1)
+// 4. Rule of Two: Secret + UntrustedInput + any of Mmio/Dma/PciDev is blocked without human approval
+assert lower_effects([EffectSpec.Secret("k"),EffectSpec.UntrustedInput,EffectSpec.Mmio(0xFE000000,0x4000)],false).is_err()
+assert lower_effects([EffectSpec.Secret("k"),EffectSpec.UntrustedInput,EffectSpec.Dma(0x02000000,4)],false).is_err()
+assert lower_effects([EffectSpec.Secret("k"),EffectSpec.UntrustedInput,EffectSpec.PciDev(0x18)],false).is_err()
+assert lower_effects([EffectSpec.Secret("k"),EffectSpec.UntrustedInput,EffectSpec.Mmio(0xFE000000,0x4000)],true).is_ok()
 }

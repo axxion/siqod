@@ -42,6 +42,8 @@ use cas_fs.vfs
 use pkg.notify
 use pkg.power_live
 use pkg.fs_snap_live
+use pkg.drv_live
+use pkg.fs_live
 use hw_model.pic_apic
 // Distinct isa-debug-exit codes (`qemu-exit: 2*v + 1`):
 const EXIT_PASS_BOOT1:U8=24
@@ -143,10 +145,10 @@ const CSPACE3_BASE:Int=128
 const CSPACE4_BASE:Int=148
 const CSPACE5_BASE:Int=168
 const CSPACE6_BASE:Int=188
-const CS_SLOTS:Int=12
+const CS_SLOTS:Int=16
 const CS_STRIDE:Int=5
 const PROC_MAX:Int=16
-const PROC_CS_WORDS:Int=60
+const PROC_CS_WORDS:Int=80
 const CS_ACTIVE:Int=0
 const CS_GEN:Int=1
 const CS_KIND:Int=2
@@ -419,7 +421,7 @@ fn ch_base_for(ch:U64)->Int!noalloc!nopanic{
 if ch==0{CH0_BASE}else{CH1_BASE}
 }
 fn cspace_pid_offset(pid:U64)->Int!noalloc!nopanic{
-if pid==0{0}else if pid==1{60}else if pid==2{120}else if pid==3{180}else if pid==4{240}else if pid==5{300}else if pid==6{360}else if pid==7{420}else if pid==8{480}else if pid==9{540}else if pid==10{600}else if pid==11{660}else if pid==12{720}else if pid==13{780}else if pid==14{840}else{900}
+if pid==0{0}else if pid==1{80}else if pid==2{160}else if pid==3{240}else if pid==4{320}else if pid==5{400}else if pid==6{480}else if pid==7{560}else if pid==8{640}else if pid==9{720}else if pid==10{800}else if pid==11{880}else if pid==12{960}else if pid==13{1040}else if pid==14{1120}else{1200}
 }
 // ---- Per-Process Kernel CSpace Operations (T2/T3/T4: real generation check, zero hard-coded PID sharing) ----
 fn cspace_has(gs:Ptr[U64],pid:U64,req_kind:U64,req_obj:U64,req_rights:U64)->Bool!unsafe!noalloc!nopanic{
@@ -474,6 +476,22 @@ false
 }
 }
 /// T4: O(1) flat handle lookup (`slot | (gen << 32)`) with real generation comparison (`req_gen != 0`).
+fn u64_to_cs_slot(slot_u:U64)->Int!noalloc!nopanic{
+var r:Int=0
+if(slot_u&1)!=0{r=r.wrap_add(1)}
+if(slot_u&2)!=0{r=r.wrap_add(2)}
+if(slot_u&4)!=0{r=r.wrap_add(4)}
+if(slot_u&8)!=0{r=r.wrap_add(8)}
+r
+}
+fn int_to_cs_slot(slot:Int)->U64!noalloc!nopanic{
+var r:U64=0
+if(slot&1)!=0{r=r|1}
+if(slot&2)!=0{r=r|2}
+if(slot&4)!=0{r=r|4}
+if(slot&8)!=0{r=r|8}
+r
+}
 fn cspace_lookup_handle(gs:Ptr[U64],pid:U64,handle:U64,req_kind:U64,req_obj:U64,req_rights:U64)->Bool!unsafe!noalloc!nopanic{
 unsafe{
 if pid>=16{
@@ -486,10 +504,10 @@ return false
 let dec=cspace.decode_handle(handle)
 let slot_u=dec.0
 let req_gen=dec.1
-if slot_u>=12 or req_gen==0{
+if slot_u>=16 or req_gen==0{
 return false
 }
-let slot:Int=if slot_u==0{0}else if slot_u==1{1}else if slot_u==2{2}else if slot_u==3{3}else if slot_u==4{4}else if slot_u==5{5}else if slot_u==6{6}else if slot_u==7{7}else if slot_u==8{8}else if slot_u==9{9}else if slot_u==10{10}else{11}
+let slot:Int=u64_to_cs_slot(slot_u)
 let tbl:Ptr[U64]=Ptr.from_addr(tbl_addr)
 let off=cspace_pid_offset(pid).wrap_add(slot.wrap_mul(CS_STRIDE))
 let act=tbl.offset(off.wrap_add(CS_ACTIVE)).read_volatile()
@@ -526,6 +544,32 @@ held=held|rts
 i=i.wrap_add(1)
 }
 cspace.can_derive_nopanic(held,req_rights)
+}
+}
+fn cspace_has_derivable_obj(gs:Ptr[U64],pid:U64,req_kind:U64,req_obj:U64,req_rights:U64)->Bool!unsafe!noalloc!nopanic{
+unsafe{
+if pid>=16{
+return false
+}
+let tbl_addr=gs.offset(GS_CSPACE_TBL).read_volatile()
+if tbl_addr==0{
+return false
+}
+let tbl:Ptr[U64]=Ptr.from_addr(tbl_addr)
+let base=cspace_pid_offset(pid)
+var i:Int=0
+while i<CS_SLOTS{
+let off=base.wrap_add(i.wrap_mul(CS_STRIDE))
+let act=tbl.offset(off.wrap_add(CS_ACTIVE)).read_volatile()
+let knd=tbl.offset(off.wrap_add(CS_KIND)).read_volatile()
+let obj=tbl.offset(off.wrap_add(CS_OBJ)).read_volatile()
+let rts=tbl.offset(off.wrap_add(CS_RIGHTS)).read_volatile()
+if act!=0 and knd==req_kind and(obj==req_obj or obj==cspace.OBJ_ANY)and cspace.can_derive_nopanic(rts,req_rights){
+return true
+}
+i=i.wrap_add(1)
+}
+false
 }
 }
 fn cspace_clear_pid(gs:Ptr[U64],pid:U64)!unsafe!noalloc!nopanic{
@@ -612,7 +656,7 @@ if tbl.offset(off.wrap_add(CS_ACTIVE)).read_volatile()!=0 and tbl.offset(off.wra
 let cur_r=tbl.offset(off.wrap_add(CS_RIGHTS)).read_volatile()
 tbl.offset(off.wrap_add(CS_RIGHTS)).write_volatile(cur_r|(rights&31))
 let g=tbl.offset(off.wrap_add(CS_GEN)).read_volatile()
-let slot_u:U64=if d==0{0}else if d==1{1}else if d==2{2}else if d==3{3}else if d==4{4}else if d==5{5}else if d==6{6}else if d==7{7}else if d==8{8}else if d==9{9}else if d==10{10}else{11}
+let slot_u:U64=int_to_cs_slot(d)
 return cspace.encode_handle(slot_u,g)
 }
 d=d.wrap_add(1)
@@ -628,7 +672,7 @@ tbl.offset(off.wrap_add(CS_KIND)).write_volatile(kind)
 tbl.offset(off.wrap_add(CS_OBJ)).write_volatile(obj_id)
 tbl.offset(off.wrap_add(CS_RIGHTS)).write_volatile(rights&31)
 tbl.offset(off.wrap_add(CS_ACTIVE)).write_volatile(1)
-let slot_u:U64=if i==0{0}else if i==1{1}else if i==2{2}else if i==3{3}else if i==4{4}else if i==5{5}else if i==6{6}else if i==7{7}else if i==8{8}else if i==9{9}else if i==10{10}else{11}
+let slot_u:U64=int_to_cs_slot(i)
 return cspace.encode_handle(slot_u,g)
 }
 i=i.wrap_add(1)
@@ -787,6 +831,30 @@ qemu_exit(EXIT_FAIL_RING0_FAULT)
 }
 let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000102))
 let cur_pid=gs.offset(GS_CUR_PID).read_volatile()
+// H6: If a Ring 3 driver server faults during a synchronous block IPC upcall, isolate and unwind to Ring 0 caller!
+if gs.offset(drv_live.GS_DRV_IN_CALL).read_volatile()!=0{
+com1_tag_proc_fault_isolated()
+let state_pa=gs.offset(drv_live.GS_DRV_STATE_PA).read_volatile()
+let caller_save_pa=gs.offset(drv_live.GS_DRV_CALLER_SAVE_PA).read_volatile()
+if state_pa!=0{
+let st:Ptr[U64]=Ptr.from_addr(state_pa)
+st.offset(drv_live.DS_ACTIVE).write_volatile(0)
+st.offset(drv_live.DS_FAULT_COUNT).write_volatile(st.offset(drv_live.DS_FAULT_COUNT).read_volatile().wrap_add(1))
+st.offset(drv_live.DS_LAST_CR2).write_volatile(x86.read_cr2())
+let sbit=st.offset(drv_live.DS_SRV_SLICE_BIT).read_volatile()
+if sbit!=0{
+gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~sbit)
+st.offset(drv_live.DS_SRV_SLICE_BIT).write_volatile(0)
+}
+let spid=st.offset(drv_live.DS_SRV_PID).read_volatile()
+if spid!=0{
+cspace_clear_pid(gs,spid)
+}
+}
+drv_live.restore_caller_gs(gs,caller_save_pa)
+x86.swapgs()
+drv_live.drv_resume_kernel(caller_save_pa,drv_live.ERR_DRV_CRASHED)
+}
 if gs.offset(GS_SCHED_LIVE_ACTIVE).read_volatile()!=0{
 let tbl_pa=gs.offset(GS_SCHED_TBL_PA).read_volatile()
 let tbl:Ptr[U64]=Ptr.from_addr(tbl_pa)
@@ -820,7 +888,7 @@ let rsp_slot:Ptr[U64]=Ptr.from_addr(f.addr().wrap_add(24))
 rsp_slot.write(init_stack)
 return pf_drop_errcode(cur_rsp)
 }
-if cur_pid>=6{
+if cur_pid>=6 or cur_pid==drv_live.DRV_BLK_PID{
 let depth=gs.offset(GS_PROC_DEPTH).read_volatile()
 if depth>0{
 com1_tag_proc_fault_isolated()
@@ -1012,10 +1080,10 @@ b.finish().text().unwrap_or("")
 // ESP preload table: 44 slots of 3 words; slot 41 is the raw `testca.der` of the test images (no program name, never parsed as an ELF), the highest slot is 43
 const ESP_SLOT_TESTCA:Int=41
 fn esp_slot_for(name:Str)->Int{
-if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else if name=="ui_demo"{14}else if name=="display_srv"{15}else if name=="win_client"{16}else if name=="desktop_srv"{17}else if name=="desktop_cli"{18}else if name=="agent_gate_demo"{19}else if name=="agent_a"{20}else if name=="agent_b"{21}else if name=="agent_sup"{22}else if name=="notify_srv"{23}else if name=="notify_cli"{24}else if name=="dhcp"{39}else if name=="httpget"{40}else if name=="ws_agent_a"{42}else if name=="ws_agent_b"{43}else{-1}
+if name=="init"{0}else if name=="shell"{1}else if name=="ls"{2}else if name=="cat"{3}else if name=="echo"{4}else if name=="wc"{5}else if name=="grep"{6}else if name=="ping"{7}else if name=="dns"{8}else if name=="tcp"{9}else if name=="sec_bad"{10}else if name=="hello"{11}else if name=="sec_nocap"{12}else if name=="sec_ro"{13}else if name=="ui_demo"{14}else if name=="display_srv"{15}else if name=="win_client"{16}else if name=="desktop_srv"{17}else if name=="desktop_cli"{18}else if name=="agent_gate_demo"{19}else if name=="agent_a"{20}else if name=="agent_b"{21}else if name=="agent_sup"{22}else if name=="notify_srv"{23}else if name=="notify_cli"{24}else if name=="dhcp"{39}else if name=="httpget"{40}else if name=="virtio_blk_srv"{31}else if name=="drv_test"{32}else if name=="ws_agent_a"{42}else if name=="ws_agent_b"{43}else{-1}
 }
 fn esp_name_for(slot:Int)->Str{
-if slot==0{"init"}else if slot==1{"shell"}else if slot==2{"ls"}else if slot==3{"cat"}else if slot==4{"echo"}else if slot==5{"wc"}else if slot==6{"grep"}else if slot==7{"ping"}else if slot==8{"dns"}else if slot==9{"tcp"}else if slot==10{"sec_bad"}else if slot==11{"hello"}else if slot==12{"sec_nocap"}else if slot==13{"sec_ro"}else if slot==14{"ui_demo"}else if slot==15{"display_srv"}else if slot==16{"win_client"}else if slot==17{"desktop_srv"}else if slot==18{"desktop_cli"}else if slot==19{"agent_gate_demo"}else if slot==20{"agent_a"}else if slot==21{"agent_b"}else if slot==22{"agent_sup"}else if slot==23{"notify_srv"}else if slot==24{"notify_cli"}else if slot==39{"dhcp"}else if slot==40{"httpget"}else if slot==42{"ws_agent_a"}else if slot==43{"ws_agent_b"}else{""}
+if slot==0{"init"}else if slot==1{"shell"}else if slot==2{"ls"}else if slot==3{"cat"}else if slot==4{"echo"}else if slot==5{"wc"}else if slot==6{"grep"}else if slot==7{"ping"}else if slot==8{"dns"}else if slot==9{"tcp"}else if slot==10{"sec_bad"}else if slot==11{"hello"}else if slot==12{"sec_nocap"}else if slot==13{"sec_ro"}else if slot==14{"ui_demo"}else if slot==15{"display_srv"}else if slot==16{"win_client"}else if slot==17{"desktop_srv"}else if slot==18{"desktop_cli"}else if slot==19{"agent_gate_demo"}else if slot==20{"agent_a"}else if slot==21{"agent_b"}else if slot==22{"agent_sup"}else if slot==23{"notify_srv"}else if slot==24{"notify_cli"}else if slot==39{"dhcp"}else if slot==40{"httpget"}else if slot==31{"virtio_blk_srv"}else if slot==32{"drv_test"}else if slot==42{"ws_agent_a"}else if slot==43{"ws_agent_b"}else{""}
 }
 /// `\SQDIR001\<name>.elf` on the ESP, else `\EFI\Siqod\SQDIR001\<name>.elf`: the non-destructive installer (`os/tools/install.sq`) puts
 /// the programs there when it shares an ESP with another system, so a dual-boot disk reaches the shell without an extra virtio-blk disk.
@@ -1035,10 +1103,9 @@ while k<132{
 tbl.offset(k).write(0)
 k+=1
 }
-let names=["init","shell","ls","cat","echo","wc","grep","ping","dns","tcp","sec_bad","hello","sec_nocap","sec_ro","ui_demo","display_srv","win_client","desktop_srv","desktop_cli","agent_gate_demo","agent_a","agent_b","agent_sup","notify_srv","notify_cli"]
 var idx=0
 while idx<44{
-let nm=if idx<names.len(){names[idx]}else{esp_name_for(idx)}
+let nm=esp_name_for(idx)
 if nm==""{
 idx+=1
 continue
@@ -1188,12 +1255,62 @@ elf_disk.load_elf_from_phys(mut pm,old_cr3,hhdm_pdpt,HHDM_GUARD_TEST_VA,pa,sz,ip
 fn derive_child_cspace(gs:Ptr[U64],parent_pid:U64,child_pid:U64,prog_name:Str)->Bool!unsafe{
 cspace_clear_pid(gs,child_pid)
 let is_shell=prog_name=="shell"
-let drv:U64=if is_shell or prog_name=="sec_bad"or prog_name=="display_srv"or prog_name=="desktop_srv"or prog_name=="agent_gate_demo"or prog_name=="agent_sup"or prog_name=="agent_a"or prog_name=="notify_srv"{16}else{0}
+let drv:U64=if is_shell or prog_name=="sec_bad"or prog_name=="display_srv"or prog_name=="desktop_srv"or prog_name=="agent_gate_demo"or prog_name=="agent_sup"or prog_name=="agent_a"or prog_name=="notify_srv"or prog_name=="drv_test"{16}else{0}
 // Every child needs console write (must be derivable from parent)
 if not cspace_has_derivable(gs,parent_pid,cspace.KIND_CONSOLE,2|drv){
 return false
 }
 let _=cspace_mint_slot(gs,child_pid,cspace.KIND_CONSOLE,0,2|drv)
+// H6: Isolated Ring 3 virtio-blk driver server — ONLY console + scoped MMIO/DMA/PCI_DEV (ZERO FS/NET/EXEC/FB/INPUT!)
+if prog_name=="virtio_blk_srv"{
+let st_pa=gs.offset(drv_live.GS_DRV_STATE_PA).read_volatile()
+if st_pa==0{
+cspace_clear_pid(gs,child_pid)
+return false
+}
+let st:Ptr[U64]=Ptr.from_addr(st_pa)
+let mmio_tag=st.offset(drv_live.DS_MMIO_TAG).read_volatile()
+let dma_tag=st.offset(drv_live.DS_DMA_TAG).read_volatile()
+let vbdf=st.offset(drv_live.DS_VIRTIO_BDF).read_volatile()
+if mmio_tag==0 or dma_tag==0{
+cspace_clear_pid(gs,child_pid)
+return false
+}
+if not cspace_has_derivable_obj(gs,parent_pid,cspace.KIND_MMIO,mmio_tag,3)or not cspace_has_derivable_obj(gs,parent_pid,cspace.KIND_DMA,dma_tag,3)or not cspace_has_derivable_obj(gs,parent_pid,cspace.KIND_PCI_DEV,vbdf,3){
+cspace_clear_pid(gs,child_pid)
+return false
+}
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_MMIO,mmio_tag,3)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_DMA,dma_tag,3)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_PCI_DEV,vbdf,3)
+return true
+}
+// H6: Ring 3 driver test/benchmark harness — console + FS + EXEC + derivable driver caps (to spawn/restart virtio_blk_srv)
+if prog_name=="drv_test"{
+if not cspace_has_derivable(gs,parent_pid,cspace.KIND_FS,3)or not cspace_has_derivable(gs,parent_pid,cspace.KIND_EXEC,4){
+cspace_clear_pid(gs,child_pid)
+return false
+}
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_FS,cspace.OBJ_ANY,3)
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_EXEC,0,4)
+let st_pa=gs.offset(drv_live.GS_DRV_STATE_PA).read_volatile()
+if st_pa!=0{
+let st:Ptr[U64]=Ptr.from_addr(st_pa)
+let mmio_tag=st.offset(drv_live.DS_MMIO_TAG).read_volatile()
+let dma_tag=st.offset(drv_live.DS_DMA_TAG).read_volatile()
+let vbdf=st.offset(drv_live.DS_VIRTIO_BDF).read_volatile()
+if mmio_tag!=0 and cspace_has_derivable_obj(gs,parent_pid,cspace.KIND_MMIO,mmio_tag,3|16){
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_MMIO,mmio_tag,3|16)
+}
+if dma_tag!=0 and cspace_has_derivable_obj(gs,parent_pid,cspace.KIND_DMA,dma_tag,3|16){
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_DMA,dma_tag,3|16)
+}
+if cspace_has_derivable_obj(gs,parent_pid,cspace.KIND_PCI_DEV,vbdf,3|16){
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_PCI_DEV,vbdf,3|16)
+}
+}
+return true
+}
 // Leaf sandboxes (`sec_nocap`, `hello`, `sec_ro`, `notify_cli`): console-only! Zero FS/NET/EXEC/INPUT/FB!
 if prog_name=="sec_nocap"or prog_name=="hello"or prog_name=="sec_ro"or prog_name=="notify_cli"{
 return true
@@ -1356,6 +1473,22 @@ return false
 let inq_pa=gs.offset(GS_INPUT_Q_PA).read_volatile()
 let k_ep:U64=if inq_pa!=0{Ptr.from_addr(inq_pa).offset(ui_live.INQ_AGENT_KILL_EPOCH).read_volatile()}else{1}
 agent_live.register_pid(gs.offset(GS_AGENT_PA).read_volatile(),child_pid,k_ep,1000,1000,2)
+let st_pa_sh=gs.offset(drv_live.GS_DRV_STATE_PA).read_volatile()
+if st_pa_sh!=0{
+let st_sh:Ptr[U64]=Ptr.from_addr(st_pa_sh)
+let mmio_t=st_sh.offset(drv_live.DS_MMIO_TAG).read_volatile()
+let dma_t=st_sh.offset(drv_live.DS_DMA_TAG).read_volatile()
+let vbdf_sh=st_sh.offset(drv_live.DS_VIRTIO_BDF).read_volatile()
+if mmio_t!=0 and cspace_has_derivable_obj(gs,parent_pid,cspace.KIND_MMIO,mmio_t,3|drv){
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_MMIO,mmio_t,3|drv)
+}
+if dma_t!=0 and cspace_has_derivable_obj(gs,parent_pid,cspace.KIND_DMA,dma_t,3|drv){
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_DMA,dma_t,3|drv)
+}
+if cspace_has_derivable_obj(gs,parent_pid,cspace.KIND_PCI_DEV,vbdf_sh,3|drv){
+let _=cspace_mint_slot(gs,child_pid,cspace.KIND_PCI_DEV,vbdf_sh,3|drv)
+}
+}
 }
 true
 }
@@ -1374,8 +1507,8 @@ let cur_pid=gs.offset(GS_CUR_PID).read_volatile()
 match cspace.op_required(op){
 ok(req)=>{
 if req.0!=cspace.KIND_NONE{
-// Object-bound kinds: the op body checks the exact object (surface id, agent epoch, FS path/subtree, Net host); op 17 needs the creation authority
-let obj_bound=req.0==cspace.KIND_SURFACE or req.0==cspace.KIND_AGENT_READ or req.0==cspace.KIND_AGENT_ACT or op==2 or op==3 or op==6 or op==8 or op==9 or op==91 or op==92 or op==93 or op==95 or op==96
+// Object-bound kinds: the op body checks the exact object (surface id, agent epoch, FS path/subtree, Net host, driver MMIO/DMA/PCI); op 17 needs the creation authority
+let obj_bound=req.0==cspace.KIND_SURFACE or req.0==cspace.KIND_AGENT_READ or req.0==cspace.KIND_AGENT_ACT or op==2 or op==3 or op==6 or op==8 or op==9 or op==91 or op==92 or op==93 or op==95 or op==96 or req.0==cspace.KIND_MMIO or req.0==cspace.KIND_DMA or req.0==cspace.KIND_PCI_DEV
 let pre_ok=if op==17{cspace_has(gs,cur_pid,cspace.KIND_SURFACE,cspace.OBJ_SURF_CREATE,req.1)}else if obj_bound{cspace_holds_kind(gs,cur_pid,req.0,req.1)}else{cspace_has(gs,cur_pid,req.0,cspace.OBJ_ANY,req.1)}
 if not pre_ok{
 if op==28 or op==29 or op==30 or op==31 or op==39 or op==40 or op==91 or op==93 or op==94 or op==96{
@@ -1420,7 +1553,7 @@ let old_cr3=gs.offset(GS_OLD_CR3).read_volatile()
 let kern_cr3=gs.offset(GS_KERN_CR3).read_volatile()
 let hhdm_pdpt=gs.offset(GS_HHDM_PDPT).read_volatile()
 let esp_tbl_addr=gs.offset(GS_ESP_TABLE).read_volatile()
-let child_pid=7+depth
+let child_pid=if prog_name=="virtio_blk_srv"{drv_live.DRV_BLK_PID}else{7+depth}
 if not derive_child_cspace(gs,cur_pid,child_pid,prog_name){
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
@@ -2119,6 +2252,184 @@ let rc=notify.dispatch_doorbell(gs.offset(GS_NOTIFY_TBL_PA).read_volatile(),cur_
 h.offset(1).write_volatile(rc)
 return write_len
 }
+// H6: Isolated Ring 3 driver capabilities and virtio-blk server IPC (ops 63..70)
+if op>=63 and op<=70{
+let st_pa=gs.offset(drv_live.GS_DRV_STATE_PA).read_volatile()
+let pd_pa=gs.offset(drv_live.GS_DRV_MMIO_PD_PA).read_volatile()
+let mpt_pa=gs.offset(drv_live.GS_DRV_MMIO_PT_PA).read_volatile()
+let dpt_pa=gs.offset(drv_live.GS_DRV_DMA_PT_PA).read_volatile()
+let csave_pa=gs.offset(drv_live.GS_DRV_CALLER_SAVE_PA).read_volatile()
+if op==63{
+let mmio_tag:U64=if st_pa!=0{Ptr.from_addr(st_pa).offset(drv_live.DS_MMIO_TAG).read_volatile()}else{0}
+if mmio_tag==0 or not cspace_has(gs,cur_pid,cspace.KIND_MMIO,mmio_tag,3){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+let rc=drv_live.op_mmio_map(cur_cr3,st_pa,pd_pa,mpt_pa,ipc_pa)
+h.offset(1).write_volatile(rc)
+return write_len
+}
+if op==64{
+let dma_tag:U64=if st_pa!=0{Ptr.from_addr(st_pa).offset(drv_live.DS_DMA_TAG).read_volatile()}else{0}
+if dma_tag==0 or not cspace_has(gs,cur_pid,cspace.KIND_DMA,dma_tag,3){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+let rc=drv_live.op_dma_alloc(cur_cr3,st_pa,pd_pa,dpt_pa,ipc_pa)
+h.offset(1).write_volatile(rc)
+return write_len
+}
+if op==65{
+let req_bdf=h.offset(2).read_volatile()
+let req_reg=h.offset(3).read_volatile()
+let req_w=h.offset(4).read_volatile()!=0
+let req_val=h.offset(5).read_volatile()
+let need_r:U64=if req_w{2}else{1}
+if not cspace_has(gs,cur_pid,cspace.KIND_PCI_DEV,req_bdf,need_r){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+let rc=drv_live.op_pci_cfg(req_bdf,req_reg,req_w,req_val)
+h.offset(1).write_volatile(rc)
+return write_len
+}
+if op==66{
+let vbdf:U64=if st_pa!=0{Ptr.from_addr(st_pa).offset(drv_live.DS_VIRTIO_BDF).read_volatile()}else{0}
+let depth=gs.offset(GS_PROC_DEPTH).read_volatile()
+if st_pa==0 or csave_pa==0 or depth==0 or not cspace_has(gs,cur_pid,cspace.KIND_PCI_DEV,vbdf,3){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+let st:Ptr[U64]=Ptr.from_addr(st_pa)
+// If an old server instance was still holding a slice, free its old slice before parking the new one
+let prev_sbit=st.offset(drv_live.DS_SRV_SLICE_BIT).read_volatile()
+if prev_sbit!=0{
+gs.offset(GS_SLICE_BITMAP).write_volatile(gs.offset(GS_SLICE_BITMAP).read_volatile()&~prev_sbit)
+}
+let nd=depth-1
+let base=PSTACK_BASE+nd.to[Int]()*PSTACK_STRIDE
+let srv_sbit=gs.offset(base+11).read_volatile()
+drv_live.save_srv_ctx_from_gs(gs,cur_cr3,csave_pa)
+st.offset(drv_live.DS_SRV_PID).write_volatile(cur_pid)
+st.offset(drv_live.DS_SRV_CR3).write_volatile(cur_cr3)
+st.offset(drv_live.DS_SRV_IPC_PA).write_volatile(ipc_pa)
+st.offset(drv_live.DS_SRV_SLICE_BIT).write_volatile(srv_sbit)
+if st.offset(drv_live.DS_REGISTERED_EVER).read_volatile()!=0{
+st.offset(drv_live.DS_RESTART_COUNT).write_volatile(st.offset(drv_live.DS_RESTART_COUNT).read_volatile().wrap_add(1))
+}
+st.offset(drv_live.DS_REGISTERED_EVER).write_volatile(1)
+st.offset(drv_live.DS_ACTIVE).write_volatile(1)
+st.offset(drv_live.DS_R3_ENABLED).write_volatile(1)
+// Detach from PSTACK and return 0 to parent without freeing server's slice or CSpace!
+let p_cr3=gs.offset(base+0).read_volatile()
+let p_rip=gs.offset(base+1).read_volatile()
+let p_rflags=gs.offset(base+2).read_volatile()
+let p_rsp=gs.offset(base+3).read_volatile()
+let p_ipc=gs.offset(base+4).read_volatile()
+let p_pid=gs.offset(base+12).read_volatile()
+let ph:Ptr[U64]=Ptr.from_addr(p_ipc)
+ph.offset(1).write_volatile(0)
+gs.offset(GS_SAVE_RBX).write_volatile(gs.offset(base+5).read_volatile())
+gs.offset(GS_SAVE_RBP).write_volatile(gs.offset(base+6).read_volatile())
+gs.offset(GS_SAVE_R12).write_volatile(gs.offset(base+7).read_volatile())
+gs.offset(GS_SAVE_R13).write_volatile(gs.offset(base+8).read_volatile())
+gs.offset(GS_SAVE_R14).write_volatile(gs.offset(base+9).read_volatile())
+gs.offset(GS_SAVE_R15).write_volatile(gs.offset(base+10).read_volatile())
+gs.offset(GS_CUR_PID).write_volatile(p_pid)
+gs.offset(GS_CUR_EXEC_ID).write_volatile(gs.offset(base+13).read_volatile())
+gs.offset(GS_PROC_DEPTH).write_volatile(nd)
+gs.offset(GS_CUR_IPC_PA).write_volatile(p_ipc)
+gs.offset(GS_SYS_RCX).write_volatile(p_rip)
+gs.offset(GS_SYS_R11).write_volatile(p_rflags)
+gs.offset(GS_USER_RSP).write_volatile(p_rsp)
+x86.write_cr3(p_cr3)
+return 2
+}
+if op==67{
+let vbdf:U64=if st_pa!=0{Ptr.from_addr(st_pa).offset(drv_live.DS_VIRTIO_BDF).read_volatile()}else{0}
+if st_pa==0 or csave_pa==0 or not cspace_has(gs,cur_pid,cspace.KIND_PCI_DEV,vbdf,1){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+if gs.offset(drv_live.GS_DRV_IN_CALL).read_volatile()!=0{
+let reply_st=h.offset(2).read_volatile()
+drv_live.save_srv_ctx_from_gs(gs,cur_cr3,csave_pa)
+drv_live.restore_caller_gs(gs,csave_pa)
+drv_live.drv_resume_kernel(csave_pa,reply_st)
+}
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
+return write_len
+}
+if op==68{
+let rc=drv_live.op_status(st_pa,ipc_pa)
+h.offset(1).write_volatile(rc)
+return write_len
+}
+if op==69{
+let sub=h.offset(2).read_volatile()
+if st_pa==0{
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
+return write_len
+}
+let st:Ptr[U64]=Ptr.from_addr(st_pa)
+if sub==0{
+st.offset(drv_live.DS_R3_ENABLED).write_volatile(0)
+h.offset(1).write_volatile(0)
+return write_len
+}
+if sub==1{
+st.offset(drv_live.DS_R3_ENABLED).write_volatile(1)
+h.offset(1).write_volatile(0)
+return write_len
+}
+if sub==2{
+let kern_cr3_b=gs.offset(GS_KERN_CR3).read_volatile()
+let pm32_b=gs.offset(GS_PM_TMR_32BIT).read_volatile()!=0
+x86.write_cr3(kern_cr3_b)
+// Find approved PartitionGate scratch LBA (inside CASFS partition, past cas_fs2 128-sector window) for safe 4 KiB write benchmark
+var w_lba:U64=0
+match fs_live.virtio_fs_gate(vblk_bar0,vblk_dma){
+ok(g)=>{
+let cand=g.first_lba+200
+if g.first_lba+208<=g.last_lba{
+w_lba=cand
+}
+}
+err(_)=>{}
+}
+let brc=drv_live.bench_4k_io(gs,vblk_bar0,vblk_dma,gs.offset(GS_HPET_BASE).read_volatile(),gs.offset(GS_PM_TMR_PORT).read_volatile(),pm32_b,w_lba)
+x86.write_cr3(cur_cr3)
+h.offset(1).write_volatile(brc)
+return write_len
+}
+if sub==3{
+let kern_cr3_f=gs.offset(GS_KERN_CR3).read_volatile()
+x86.write_cr3(kern_cr3_f)
+let frc=drv_live.blk_ipc_raw(gs,drv_live.BLK_REQ_INJECT_PF,0,false,Bytes.of([]))
+x86.write_cr3(cur_cr3)
+h.offset(1).write_volatile(frc)
+return write_len
+}
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EINVAL)
+return write_len
+}
+if op==70{
+let mmio_tag:U64=if st_pa!=0{Ptr.from_addr(st_pa).offset(drv_live.DS_MMIO_TAG).read_volatile()}else{0}
+if mmio_tag==0 or not cspace_has(gs,cur_pid,cspace.KIND_MMIO,mmio_tag,3){
+gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
+h.offset(1).write_volatile(phase6_ipc.IPC_ERR_EACCES)
+return write_len
+}
+let rc=drv_live.op_mmio_unmap(cur_cr3,pd_pa,mpt_pa,dpt_pa)
+h.offset(1).write_volatile(rc)
+return write_len
+}
+}
 // Synchronous ops (1, 2, 3, 5, 6, 7, 8, 9, 10, or unknown op) — R4-F-016: allocate slice for call duration and always free
 let slice_base=gs.offset(GS_SLICE_BASE).read_volatile()
 let bm_sync=gs.offset(GS_SLICE_BITMAP).read_volatile()
@@ -2177,6 +2488,10 @@ write_len
 fn on_syscall(num:U64,a0:U64,a1:U64,a2:U64,a3:U64)->U64!ring0!unsafe{
 unsafe{
 let gs:Ptr[U64]=Ptr.from_addr(x86.rdmsr(0xC0000101))
+// H6: Kernel -> Ring 3 driver server upcall bridge (`GS_DRV_IN_CALL == 2`)
+if gs.offset(drv_live.GS_DRV_IN_CALL).read_volatile()==2{
+return drv_live.handle_drv_enter_bridge(gs)
+}
 gs.offset(GS_SYS_RDI).write_volatile(a0)
 gs.offset(GS_SYS_RSI).write_volatile(a1)
 let cur_pid=gs.offset(GS_CUR_PID).read_volatile()
@@ -2196,7 +2511,7 @@ gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).rea
 return syscall.ERR_EACCES
 }
 let cur_cr3=x86.read_cr3()
-if cur_pid>=6 and(a1==1 or a1==2)and syscall.check_user_range_nopanic(a0,a1){
+if(cur_pid>=6 or cur_pid==drv_live.DRV_BLK_PID)and(a1==1 or a1==2)and syscall.check_user_range_nopanic(a0,a1){
 let p0=walk_user_page(cur_cr3,a0,false)
 if p0!=0{
 let b0:U8=Ptr.from_addr(p0).read_volatile()
@@ -2242,7 +2557,7 @@ var g_obj:U64=0
 var g_rights:U64=0
 if a3!=0{
 let dec=cspace.decode_handle(a3)
-if dec.0>=12 or dec.1==0{
+if dec.0>=16 or dec.1==0{
 gs.offset(GS_CAP_DENIED_COUNT).write_volatile(gs.offset(GS_CAP_DENIED_COUNT).read_volatile().wrap_add(1))
 return syscall.ERR_EACCES
 }
@@ -2631,7 +2946,7 @@ return k_ep
 }
 // 11. SYS_EXIT(code)
 if num==syscall.SYS_EXIT{
-if cur_pid>=6{
+if cur_pid>=6 or cur_pid==drv_live.DRV_BLK_PID{
 let depth=gs.offset(GS_PROC_DEPTH).read_volatile()
 if depth>0{
 let nd=depth-1
@@ -3291,10 +3606,10 @@ let testca_sz=esp_tbl.offset(ESP_SLOT_TESTCA*3+1).read()
 netcfg_live.init_netcfg(netcfg_pa,testca_pa,testca_sz)
 gs_block.offset(GS_NETCFG_PA).write(netcfg_pa)
 gs_block.offset(GS_NET_TCP_PA).write(net_tcp_pa)
-// T3: Per-process CSpace table (16 processes x 12 slots x 5 U64 = 960 U64)
-let proc_cs_tbl:Ptr[U64]=Ptr.alloc(960)
+// T3: Per-process CSpace table (PROC_MAX processes x CS_SLOTS slots x CS_STRIDE U64 = 16 x 16 x 5 = 1280 U64; `compiler/tests/os_cspace_consts.rs` keeps the four sizes equal)
+let proc_cs_tbl:Ptr[U64]=Ptr.alloc(PROC_MAX*PROC_CS_WORDS)
 var cz=0
-while cz<960{
+while cz<PROC_MAX*PROC_CS_WORDS{
 proc_cs_tbl.offset(cz).write(0)
 cz+=1
 }
@@ -3359,6 +3674,25 @@ let power_pa=buddy.alloc(mut pm,0).unwrap()
 // Serial only: one more line on the framebuffer console moves where it scrolls and phase14c reads pixels of the top bar
 com1_println(power_live.init_state(power_pa,acpi_sum,ps2_present,power_skip))
 gs_block.offset(GS_POWER_PA).write(power_pa)
+// H6: Isolated Ring 3 driver state, page tables, 16 KiB DMA pool, and dedicated upcall kernel stack (GS 435..444)
+let drv_state_pa=buddy.alloc(mut pm,0).unwrap()
+let drv_pd_pa=buddy.alloc(mut pm,0).unwrap()
+let drv_mmio_pt_pa=buddy.alloc(mut pm,0).unwrap()
+let drv_dma_pt_pa=buddy.alloc(mut pm,0).unwrap()
+let drv_caller_save_pa=buddy.alloc(mut pm,0).unwrap()
+let drv_dma_pool_pa=buddy.alloc(mut pm,2).unwrap()
+let drv_kstack_pa=buddy.alloc(mut pm,2).unwrap()
+zero_page(drv_pd_pa)
+zero_page(drv_mmio_pt_pa)
+zero_page(drv_dma_pt_pa)
+zero_page(drv_caller_save_pa)
+let drv_hw_ok=drv_live.init_driver_state(drv_state_pa,virtio_bdf,drv_dma_pool_pa,drv_kstack_pa)
+gs_block.offset(drv_live.GS_DRV_STATE_PA).write(drv_state_pa)
+gs_block.offset(drv_live.GS_DRV_MMIO_PD_PA).write(drv_pd_pa)
+gs_block.offset(drv_live.GS_DRV_MMIO_PT_PA).write(drv_mmio_pt_pa)
+gs_block.offset(drv_live.GS_DRV_DMA_PT_PA).write(drv_dma_pt_pa)
+gs_block.offset(drv_live.GS_DRV_IN_CALL).write(0)
+gs_block.offset(drv_live.GS_DRV_CALLER_SAVE_PA).write(drv_caller_save_pa)
 if ps2_present{
 let _=ui_live.init_ps2_mouse_safe()
 }
@@ -3390,6 +3724,12 @@ if cspace_mint_slot(gs_block,6,cspace.KIND_POWER,0,2|16)==0{
 com1_println("POWER_CAP_MINT_FAILED")
 }
 agent_live.register_pid(agent_pa,6,1,1000,1000,2)
+if drv_hw_ok{
+let dst:Ptr[U64]=Ptr.from_addr(drv_state_pa)
+let _=cspace_mint_slot(gs_block,6,cspace.KIND_MMIO,dst.offset(drv_live.DS_MMIO_TAG).read(),3|16)
+let _=cspace_mint_slot(gs_block,6,cspace.KIND_DMA,dst.offset(drv_live.DS_DMA_TAG).read(),3|16)
+let _=cspace_mint_slot(gs_block,6,cspace.KIND_PCI_DEV,virtio_bdf,3|16)
+}
 // T4 self-test: verify real generation check on handles + channel EAGAIN backpressure (never overwrite!)
 let h_test=cspace_mint_slot(gs_block,15,cspace.KIND_CHANNEL,0,3)
 let h_dec=cspace.decode_handle(h_test)

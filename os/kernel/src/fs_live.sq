@@ -2,12 +2,38 @@
 // VirtIO-blk cache flush (`VIRTIO_BLK_T_FLUSH`), with read-only fallback (`ro_compat`, salvage,
 // legacy v1 inside GPT) and raw 32-sector `mkdisk.sh` compatibility.
 use std.bytebuf
+use std.x86
 use cas_fs.block_dev
 use cas_fs.cas_fs
 use cas_fs.cas_fs2
 use cas_fs.gated_dev
 use hw_model.partition_gate
 use pkg.elf_disk
+use pkg.drv_live
+fn blk_sector_io(bar0:U64,dma_pa:U64,sector:U64,is_write:Bool,wdata:Bytes)->Res[Bytes,Str]!ring0!unsafe{
+unsafe{
+let gs_addr=x86.rdmsr(0xC0000101)
+if gs_addr!=0{
+let gs:Ptr[U64]=Ptr.from_addr(gs_addr)
+if drv_live.is_r3_blk_active(gs){
+return drv_live.blk_ipc_sector_io(gs,sector,is_write,wdata)
+}
+}
+}
+elf_disk.virtio_blk_sector_io(bar0,dma_pa,sector,is_write,wdata)
+}
+fn blk_flush(bar0:U64,dma_pa:U64)->Res[(),Str]!ring0!unsafe{
+unsafe{
+let gs_addr=x86.rdmsr(0xC0000101)
+if gs_addr!=0{
+let gs:Ptr[U64]=Ptr.from_addr(gs_addr)
+if drv_live.is_r3_blk_active(gs){
+return drv_live.blk_ipc_flush(gs)
+}
+}
+}
+elf_disk.virtio_blk_flush(bar0,dma_pa)
+}
 fn read_bytes_at(phys:U64,len:Int)->Bytes!unsafe{
 unsafe{
 let p:Ptr[U8]=Ptr.from_addr(phys)
@@ -43,14 +69,14 @@ out
 /// Any disk with MBR/GPT metadata must pass `gate_from_gpt`; raw shortcut is allowed only when
 /// sectors 0..1 carry no MBR/GPT signature and sector 32 has `SQDIR001`.
 pub fn virtio_fs_gate(bar0:U64,dma_pa:U64)->Res[partition_gate.PartitionGate,Str]!ring0!unsafe{
-let sec0=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,0,false,Bytes.of([]))?)
-let lba1=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,1,false,Bytes.of([]))?)
+let sec0=bytes_to_u8_list(blk_sector_io(bar0,dma_pa,0,false,Bytes.of([]))?)
+let lba1=bytes_to_u8_list(blk_sector_io(bar0,dma_pa,1,false,Bytes.of([]))?)
 if partition_gate.has_mbr_or_gpt_signature(sec0,lba1){
 let geo=partition_gate.gpt_entry_geometry(lba1)?
 var entries:List[U8]=[]
 var k=0
 while k<geo.1{
-let sec=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,geo.0+k.to[U64](),false,Bytes.of([]))?)
+let sec=bytes_to_u8_list(blk_sector_io(bar0,dma_pa,geo.0+k.to[U64](),false,Bytes.of([]))?)
 for b in sec{
 entries.push(b)
 }
@@ -62,7 +88,7 @@ return err("gate: CASFS partition smaller than the file system")
 }
 return ok(g)
 }
-let dir=bytes_to_u8_list(elf_disk.virtio_blk_sector_io(bar0,dma_pa,elf_disk.DIR_SECTOR,false,Bytes.of([]))?)
+let dir=bytes_to_u8_list(blk_sector_io(bar0,dma_pa,elf_disk.DIR_SECTOR,false,Bytes.of([]))?)
 partition_gate.gate_raw_siqod_image(dir)
 }
 pub fn replay_virtio_ops(bar0:U64,dma_pa:U64,gate:partition_gate.PartitionGate,ops:List[gated_dev.DiskOp])->Res[(),Str]!ring0!unsafe{
@@ -73,10 +99,10 @@ let lba=gate.first_lba+idx.to[U64]()
 if not partition_gate.gate_allows_write(gate,lba,1){
 return err("eacces: write outside PartitionGate window refused")
 }
-let _=elf_disk.virtio_blk_sector_io(bar0,dma_pa,lba,true,data)?
+let _=blk_sector_io(bar0,dma_pa,lba,true,data)?
 }
 gated_dev.DiskOp.Flush=>{
-elf_disk.virtio_blk_flush(bar0,dma_pa)?
+blk_flush(bar0,dma_pa)?
 }
 }
 }
@@ -86,7 +112,7 @@ pub fn read_virtio_window(bar0:U64,dma_pa:U64,base:U64,count:Int)->Res[List[Byte
 var blocks:List[Bytes]=[]
 var s=0
 while s<count{
-blocks.push(elf_disk.virtio_blk_sector_io(bar0,dma_pa,base+s.to[U64](),false,Bytes.of([]))?)
+blocks.push(blk_sector_io(bar0,dma_pa,base+s.to[U64](),false,Bytes.of([]))?)
 s+=1
 }
 ok(blocks)
@@ -116,7 +142,7 @@ fn raw_v1_open(bar0:U64,dma_pa:U64,gate:partition_gate.PartitionGate)->Res[(bloc
 var dev=block_dev.new_mem_dev(elf_disk.FS_SECTOR_COUNT)?
 var s=0
 while s<elf_disk.FS_SECTOR_COUNT{
-dev.blocks[s]=elf_disk.virtio_blk_sector_io(bar0,dma_pa,gate.first_lba+s.to[U64](),false,Bytes.of([]))?
+dev.blocks[s]=blk_sector_io(bar0,dma_pa,gate.first_lba+s.to[U64](),false,Bytes.of([]))?
 s+=1
 }
 match cas_fs.mount(dev){
@@ -142,10 +168,10 @@ let lba=gate.first_lba+s.to[U64]()
 if not partition_gate.gate_allows_write(gate,lba,1){
 return err("eacces: write outside PartitionGate window refused")
 }
-let _=elf_disk.virtio_blk_sector_io(bar0,dma_pa,lba,true,dev.blocks[s])?
+let _=blk_sector_io(bar0,dma_pa,lba,true,dev.blocks[s])?
 s+=1
 }
-elf_disk.virtio_blk_flush(bar0,dma_pa)
+blk_flush(bar0,dma_pa)
 }
 /// List files on the active storage backend (`cas_fs2` on GPT CASFS, `cas_fs` v1 on raw image/RAM).
 pub fn fs_ls_live(bar0:U64,dma_pa:U64)->Res[List[Str],Str]!ring0!unsafe{
