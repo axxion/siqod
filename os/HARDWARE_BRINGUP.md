@@ -148,7 +148,7 @@ Complete every item **before** formatting or copying files to a USB flash drive:
    - `STRICT.ON` (**MUST BE ABSENT** — still checked in `main.sq:2242`; allows offline boot without VirtIO-net)
    - `WRITE.OK` (**removed from kernel** — no longer read; `PartitionGate` governs all disk writes, keep absent anyway)
 6. **Integrity check:** Compare the SHA-256 of `<USB_ROOT>\EFI\BOOT\BOOTX64.EFI` against the `\EFI\BOOT\BOOTX64.EFI` line in `.\build\siqodos-esp.img.files.txt` (on Windows PowerShell, `Get-FileHash <USB_ROOT>\EFI\BOOT\BOOTX64.EFI -Algorithm SHA256`).
-6. Use **Safely Remove Hardware and Eject Media** before unplugging the USB drive.
+7. Use **Safely Remove Hardware and Eject Media** before unplugging the USB drive.
 
 ---
 
@@ -194,7 +194,7 @@ After `ExitBootServices`, the screen clears to the SiqodOS framebuffer console a
 | `STAGE 02/10 PCI_ENUM` | PCI bus 0..255 enumeration | `pci:` lines listing host bridge, GPU, xHCI, NIC |
 | `STAGE 03/10 ACPI_WALK` | RSDP/XSDT/MADT/FADT/HPET/MCFG/DMAR | `ACPI_MADT_CPUS=...`, `ECAM_OK vid_did=0x...`, `MEM_SUMMARY ...` |
 | `STAGE 04/10 NVME_PROBE` | Read-only NVMe probe (`PartitionGate`) | `STORAGE_SKIPPED reason=NOSTOR.ON` with the marker file (nothing is touched); skipped if internal NVMe is disabled; or `NVME_RO_PROBE_OK ... gate=none bm=restored` |
-| `STAGE 05/10 AHCI_PROBE` | Read-only AHCI probe (`PartitionGate`) | Skipped if internal SATA is disabled, or `AHCI_RO_PROBE_OK ... bm=restored` |
+| `STAGE 05/10 AHCI_PROBE` | Read-only AHCI probe (`PartitionGate`) | Skipped with `NOSTOR.ON` or if internal SATA is disabled, or `AHCI_RO_PROBE_OK ... s64a=1 bm=restored` (`[WARN] AHCI_S64A_REFUSED` = a controller limited to 32-bit DMA was left alone) |
 | `STAGE 06/10 XHCI_PROBE` | i8042 probe, keyboard-path policy, every xHCI controller | `KBD_POLICY ps2=.. xhci=auto\|on\|off ... why=..`, then per controller `XHCI_CTRL n/m bdf=bb:dd.f vid=vvvv` followed by `XHCI_RO_PROBE_OK vid=0x... bar0=0x... bm=restored` or, for the controller that owns a keyboard, `XHCI_HID_KBD_OK ... bm=live_kbd ctrl=n`; then `KBD_PS2_FALLBACK_OK` or `[WARN] KBD_NONE` |
 | `STAGE 07/10 APIC_CALIB` | x2APIC/xAPIC + LAPIC timer calibration | `LAPIC_CALIB_OK ticks_per_ms=...` |
 | `STAGE 08/10 NET_PROBE` | VirtIO-net probe | `RNG_ENTROPY_OK`, then `[WARN] NET_NONE (no VirtIO-net found; continuing offline)` (expected on real PC) |

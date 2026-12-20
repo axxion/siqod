@@ -62,12 +62,6 @@ Her satırda beklenen temel ölçütler:
 > - **ACPI RSDP v0 / XSDT yokluğu:** OVMF her zaman ACPI 2.0 RSDP+XSDT üretir; çekirdekteki `RSDT` yedeği (`acpi_live.sq`) ve `parse_rsdt` / `parse_rsdp(rev=0)` ayrıştırıcısı `boot_parse` birim testleriyle doğrulanmıştır.
 > - **USB Hub arkasında klavye (`M35`):** xHCI sürücüsü hub'ları numaralandırır (route string, TT bilgisi); `M35` hub arkasındaki klavyenin `XHCI_HID_KBD_OK ... route=0x<sıfırdan farklı>` ile bağlandığını ve `hubs=1` raporlandığını doğrular.
 
-> **QEMU/OVMF Sınırlamaları (dürüstlük notu):**
-> - **x2APIC MSR kipi (`M28`):** QEMU TCG (KVM olmadan) `CPUID.01H:ECX[21]` (`x2apic`) bitini öykünmez; `M28` QEMU TCG altında seyrek çok soketli MADT + xAPIC SMP-4'ü doğrular. x2APIC MADT girdi ayrıştırması ve geçersiz yayın ID (`0xFF` / `0xFFFFFFFF`) filtrelemesi `os/libs/boot_parse/src/acpi.sq` birim testleriyle doğrulanmıştır.
-> - **4K (`3840x2160`) doğrusal GOP (`M31`):** Ubuntu 24.04 OVMF 4M (`QemuVideoDxe`) doğrusal GOP tablosu en yüksek `2560x1600` çözünürlüğünü destekler (`3840x2160` EDID verildiğinde OVMF `1280x800`'e düşer; çekirdek her iki durumda da sorunsuz açılır). `M31` gerçek `2560x1600` (16 MiB tampon) GOP kipini `screendump` PPM ile doğrular.
-> - **ACPI RSDP v0 / XSDT yokluğu:** OVMF her zaman ACPI 2.0 RSDP+XSDT üretir; çekirdekteki `RSDT` yedeği (`acpi_live.sq`) ve `parse_rsdt` / `parse_rsdp(rev=0)` ayrıştırıcısı `boot_parse` birim testleriyle doğrulanmıştır.
-> - **USB Hub arkasında klavye (`M35`):** xHCI sürücüsü hub'ları numaralandırır (route string, TT bilgisi); `M35` hub arkasındaki klavyenin `XHCI_HID_KBD_OK ... route=0x<sıfırdan farklı>` ile bağlandığını ve `hubs=1` raporlandığını doğrular.
-
 ---
 
 ## 3. Çekirdekte Bulunan ve Düzeltilen Gerçek-PC Hataları (G7)
@@ -137,6 +131,7 @@ These need ESP flag files, which the shipped image never contains, so they run f
 | K5 | `q35,i8042=off`, xHCI keyboard | `XHCI.OFF` | forced off even for the QEMU model: `xhci=off`, `XHCI_RO_PROBE_OK`, `KBD_NONE`, boot continues |
 | K6 | `q35` (PS/2), xHCI keyboard | `XHCI.ON`, `XHCI.OFF` | `XHCI.OFF` wins (`why=xhci_off_wins`), typing through PS/2 |
 | K7 | `q35` (PS/2), xHCI keyboard | `XHCI.TST`, `XHCI.ON` | forced on: `xhci=on live_by_policy=1`, `XHCI_HID_KBD_OK` |
+| A1 | `q35` + `-device amd-iommu` | none | `IVRS_PRESENT units>=1 parse=ok ... policy=unchanged`, boot unaffected |
 
 ```sh
 bash os/tools/devpolicy_test.sh                       # all scenarios (builds the staged ESP tree itself)

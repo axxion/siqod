@@ -125,6 +125,13 @@ pub sidps:List[DmarSidp]
 pub fn dmar_empty()->DmarInfo{
 DmarInfo{host_addr_width:0,flags:0,drhd_bases:[],drhds:[],rmrrs:[],atsrs:[],sidps:[]}
 }
+/// AMD IOMMU ACPI "IVRS" table: the IVinfo word and the register base of every IOMMU unit (one IVHD block of type 10h, 11h or 40h each).
+@derive(Eq,Show)
+pub struct IvrsInfo{
+pub iv_info:U32
+pub iommu_bases:List[U64]
+pub ivmd_count:Int
+}
 @derive(Eq,Show)
 pub struct HpetInfo{
 pub base_addr:U64
@@ -532,6 +539,45 @@ off+=rlen
 entries+=1
 }
 ok(DmarInfo{host_addr_width:haw,flags:dflags,drhd_bases:bases,drhds:drhds,rmrrs:rmrrs,atsrs:atsrs,sidps:sidps})
+}
+/// Parse the ACPI AMD IOMMU table ("IVRS"): header, IVinfo (offset 36), then blocks from offset 48.
+/// IVHD blocks (type 0x10, 0x11, 0x40) carry the IOMMU register base at block offset 8; IVMD blocks (0x20, 0x21, 0x22) are only counted.
+/// A block shorter than its header, or longer than the table, is an error: the whole table is then not trusted.
+pub fn parse_ivrs(bs:List[U8])->Res[IvrsInfo,Str]{
+if bs.len()<48{
+return err("IVRS shorter than 48 bytes")
+}
+if not match_ascii(bs,0,"IVRS"){
+return err("invalid IVRS signature")
+}
+let total_len=uefi_mem.read_u32_le(bs,4)?.to[Int]()
+if total_len<48 or total_len>bs.len(){
+return err("invalid IVRS length")
+}
+if acpi_checksum(bs,0,total_len)?!=0{
+return err("invalid IVRS checksum")
+}
+let ivinfo=uefi_mem.read_u32_le(bs,36)?
+var bases:List[U64]=[]
+var mds=0
+var off=48
+while off+4<=total_len{
+let btype=bs[off]
+let blen=read_u16_le(bs,off+2)?.to[Int]()
+if blen<4 or off+blen>total_len{
+return err("invalid IVRS block length")
+}
+if btype==0x10 or btype==0x11 or btype==0x40{
+if blen<24{
+return err("IVHD block shorter than 24 bytes")
+}
+bases.push(uefi_mem.read_u64_le(bs,off+8)?)
+}else if btype==0x20 or btype==0x21 or btype==0x22{
+mds+=1
+}
+off+=blen
+}
+ok(IvrsInfo{iv_info:ivinfo,iommu_bases:bases,ivmd_count:mds})
 }
 /// Parse and validate an ACPI HPET ("HPET") table for MMIO base address.
 pub fn parse_hpet(bs:List[U8])->Res[HpetInfo,Str]{
@@ -996,4 +1042,54 @@ bad5[58]=0xD9
 bad5[59]=0xFE
 fix_checksum(mut bad5,9,bad5.len())
 assert parse_dmar(bad5).is_err()
+}
+test"D7: IVRS parse: two IVHD blocks of different types, one IVMD, and the rejected forms"{
+// header (48 bytes) + IVHD type 0x10 (24) + IVMD type 0x20 (32) + IVHD type 0x11 (40)
+var t=make_sdt_header("IVRS",48+24+32+40)
+t[36]=0x41 // IVinfo
+t[48]=0x10
+t[50]=24
+t[56]=0x00
+t[57]=0x00
+t[58]=0xB8
+t[59]=0xFE // base 0xFEB80000
+t[72]=0x20
+t[74]=32
+t[104]=0x11
+t[106]=40
+t[112]=0x00
+t[113]=0x00
+t[114]=0xD8
+t[115]=0xFE // base 0xFED80000
+fix_checksum(mut t,9,t.len())
+let info=parse_ivrs(t).unwrap()
+assert info.iv_info==0x41 and info.ivmd_count==1
+assert info.iommu_bases.len()==2 and info.iommu_bases[0]==0xFEB80000 and info.iommu_bases[1]==0xFED80000
+// a block that runs past the table
+var bad=t
+bad[106]=200
+fix_checksum(mut bad,9,bad.len())
+assert parse_ivrs(bad).is_err()
+// an IVHD block shorter than its header
+var shortb=t
+shortb[50]=16
+fix_checksum(mut shortb,9,shortb.len())
+assert parse_ivrs(shortb).is_err()
+// a zero-length block must not loop
+var zero=t
+zero[50]=0
+fix_checksum(mut zero,9,zero.len())
+assert parse_ivrs(zero).is_err()
+// checksum and signature
+var cs=t
+cs[60]=0x77
+assert parse_ivrs(cs).is_err()
+var sg=t
+sg[0]=0x58
+fix_checksum(mut sg,9,sg.len())
+assert parse_ivrs(sg).is_err()
+// table with no blocks
+var empty=make_sdt_header("IVRS",48)
+fix_checksum(mut empty,9,empty.len())
+assert parse_ivrs(empty).unwrap().iommu_bases.len()==0
 }

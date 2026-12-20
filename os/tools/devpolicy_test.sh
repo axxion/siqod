@@ -379,6 +379,13 @@ if selected K7; then
   expect_in "$CASE_LOG" "XHCI_HID_KBD_OK"
 fi
 
+# ---- D7: AMD IOMMU report ----------------------------------------------------------------------------------------------------------
+if selected A1; then
+  run_sc A1 q35 "-" shell "-" 0 - "-device amd-iommu"
+  expect_re "$CASE_LOG" "IVRS_PRESENT units=[1-9] parse=ok"
+  expect_in "$CASE_LOG" "policy=unchanged"
+fi
+
 echo ""
 echo "=== devpolicy_test: ran $RAN scenarios, $FAILS failure(s) ==="
 [ "$FAILS" -eq 0 ] || exit 1
