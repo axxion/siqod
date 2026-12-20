@@ -97,3 +97,16 @@ bash os/tools/matrix_test.sh --suite realpc --work-dir "$(mktemp -d)"
 # Tekil veya grup koşusu (örnek: USB ve yabancı diskler):
 bash os/tools/matrix_test.sh --suite realpc --only M33,M34,M35,M36,M37,M38 --work-dir "$(mktemp -d)"
 ```
+
+---
+
+## 6. Boot Path of a Real Machine (R64: Console, Screen Choice, Application Processor Start)
+
+`os/tools/bootpath_test.sh` (QEMU+OVMF, one script, scenarios `flood`, `smp_ok`, `smp_nolow`, `gop_vga`, `gop_two`, `gop_virtio`, `gop_ramfb`) covers what the matrix rows cannot vary:
+
+- **Console scrolling (D1).** The console never reads video memory (on a laptop it is write-combined or uncached: a read is a bus round trip, and the old scroll made one read of the whole screen per line past the last row). Text is kept as cells in RAM; a full screen moves up a quarter of the screen at once and is redrawn, writes only. `flood` prints 400 numbered lines on a 640x480 screen: the kernel's cell checksum and the screendump's pixel checksum equal those of the host model `klog.con_model` (`siq test os/libs/klog`).
+- **Screen choice (D5).** Every Graphics Output handle is listed (`GOP_CAND`, with why a handle is refused) and one chosen (`GOP_CHOSEN`): a linear framebuffer, not Blt-only, the console-out handle first, else the largest current mode; no mode is set. OVMF lists the card's handle and the console splitter's (the same framebuffer with one card; Blt only with two cards, refused, a real card chosen). Bit-mask modes are read from their masks (`boot_parse.gop`); layouts a ring 3 program cannot pack are refused for ring 3 only.
+- **Application processors (D6).** The start-up page is the one `AllocatePages` gave below 0x9F000 (no fixed fallback): `SMP_TRAMP pa=... vector=...`, or `SMP_SKIPPED reason=...` (no page, no CR3 below 4 GiB, the page not a loader-data page of the final memory map, or not mapped to itself, writable and executable in the tables the processors load). The hook `\SQDIR001\SMP.TST` (`N`) takes the page away.
+- **Caching of video memory (D8, reading only).** `FB_CACHE ... effective=<WC|UC|...>` reports the MTRR and PAT type of the framebuffer; no register is changed.
+
+Boot to `SHELL_READY` (QEMU TCG, 2 vCPUs, minimum of 3 runs, old console / new console, same compiler, shared host so noise of 0.1 s to 1 s): 800x600 3.51 / 3.50 s, 1920x1080 3.45 / 3.44 s, 2560x1600 3.57 / 3.62 s, virtio-vga 13.75 / 11.94 s. Under TCG a framebuffer read costs no more than a RAM read, so the time hardly moves; the old scroll would have read about 78 MB (800x600, 42 scrolls) and 57 MB (1080p, 7 scrolls) of video memory during that boot, the new console 0. The `GOP_*`, `FB_CACHE` and `SMP_TRAMP` lines are serial only: the desktop screendump tests (phases 14c and 16) look at the screen after the boot log has filled it and are sensitive to how many lines it holds.
