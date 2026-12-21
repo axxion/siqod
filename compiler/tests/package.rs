@@ -1072,7 +1072,7 @@ fn a_module_named_proc_does_not_hide_the_library() {
 fn a_dependency_cannot_start_another_program_or_a_shell() {
     let granted = "[{ proc = [\"siqhelper\"] }]";
     // (what the dependency does, the code it gets, the grant)
-    let cases: [(&str, &str, &str); 21] = [
+    let cases: [(&str, &str, &str); 23] = [
         ("var c = proc.command(\"siqhelper\")\n    c.program = \"sh\"\n    ok(0)", "E0216", granted),
         ("let c = proc.Command { program: \"sh\", args: [], vars: [], clear: false, dir: \"\", input: none, millis: 0, limit: 1, merge: false }\n    ok(0)", "E0216", granted),
         ("match proc.command(\"other\").output() {\n        ok(o) => ok(o.status)\n        err(e) => err(e.message())\n    }", "E0219", granted),
@@ -1080,6 +1080,8 @@ fn a_dependency_cannot_start_another_program_or_a_shell() {
         ("let first = proc.command(\"siqhelper\").status()\n    let other = proc.command(\"zzz\").status()\n    ok(0)", "E0219", granted),
         ("let name = \"siqhelper\"\n    match proc.command(name).status() {\n        ok(n) => ok(n)\n        err(e) => err(e.message())\n    }", "E0220", granted),
         ("let f = proc.command\n    ok(f(\"siqhelper\").args([]).timeout(5).output().is_ok().to[Int]())", "E0220", granted),
+        ("match proc.spawn(\"sh\", [\"-c\", \"siqhelper\"]) {\n        ok(c) => ok(c.id())\n        err(e) => err(e.message())\n    }", "E0219", granted),
+        ("let name = \"siqhelper\"\n    ok(proc.spawn(name, []).is_ok().to[Int]())", "E0220", granted),
         ("proc.run(\"other\", [])", "E0219", granted),
         ("proc.run(\"sh\", [\"-c\", \"siqhelper\"])", "E0219", granted),
         ("proc.run(\"cmd\", [\"/c\", \"siqhelper\"])", "E0219", granted),

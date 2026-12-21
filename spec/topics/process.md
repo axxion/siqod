@@ -42,8 +42,30 @@ fn lint(dir:Str,file:Str)->Str!proc{
 - The call ends when the tool itself ends: a grandchild that keeps the pipes open (a daemon the tool started) does not hold the answer back; what the tool wrote before it ended is returned.
 - No shell is involved: each argument reaches the program as it is, whatever it holds. A name with no `/` or `\` is looked up in the `PATH` of this program (a `PATH` set with `env` reaches the tool, not the search; on Windows `.exe` is added, the working directory is never searched). The program is found before the directory changes: `command("./tool").cwd(dir)` runs the `tool` of this program's directory.
 - `.status()` runs the tool as `proc.run` does (it shares this program's output and error; `Res[Int, proc.Err]`), with the arguments, environment, directory, input and time limit of the command. `proc.run(program, args)` stays: `Res[Int, Str]`.
-- Native builds for Windows, Linux and macOS. `siq run` builds a program that starts one and runs it; `siq test` and `wasm` answer `err(proc.Err.Unsupported(..))`. The call waits for the tool: other tasks of `std.task` do not run meanwhile.
-- A dependency needs `caps = [{ proc = ["verilator"] }]`; `proc.command("verilator")` and `proc.output("verilator", ..)` must name the program as a string literal (`E0219`, `E0220`) as `proc.run` does; the fields of a command are private, so the literal is the program that runs.
+- Native builds for Windows, Linux and macOS. `siq run` builds a program that starts one and runs it; `siq test` and `wasm` answer `err(proc.Err.Unsupported(..))`. `output` and `status` stop every task of `std.task` until the tool ends: `spawn` does not.
+- A dependency needs `caps = [{ proc = ["verilator"] }]`; `proc.command("verilator")`, `proc.output` and `proc.spawn` must name the program as a string literal (`E0219`, `E0220`) as `proc.run` does; the fields of a command are private, so the literal is the program that runs.
+
+## A tool that runs on: `spawn`
+
+```siqod
+fn follow()->Res[Int,Str]!proc!async{
+    with tool=proc.command("ping").args(["-c","3","localhost"]).spawn().map_err(|e|e.message())?{
+        loop{
+            match tool.read_stdout_line(){
+                ok(some(line))=>print(line)
+                ok(none)=>break
+                err(e)=>return err(e.message())
+            }
+        }
+        tool.wait().map(|o|o.status).map_err(|e|e.message())
+    }
+}
+```
+
+- `c.spawn()`, `proc.spawn(program, args)` give `Res[proc.Child, proc.Err]`; copies are one program, so one task reads while another kills. `read_stdout_line()` (`ok(none)` at the end; not UTF-8 is read as Latin-1) and `wait()` (status, `stderr`, the unread `stdout`) are `!async`: other tasks run meanwhile. `try_wait()` (`ok(none)` while it runs), `kill()`, `id()`.
+- Output is taken in only during these calls (a full pipe stops the tool). `kill` and `timeout` reach what the tool started on Windows, and on Unix with a `timeout`.
+- End each with `wait`, `kill` or `with` (kills on leaving); a dropped handle leaves it running.
+- Tests: `proc.Child.fake().says("a").warns("w").takes(20).exits(1)` (or `.hangs()`), on every backend and `--sim`.
 
 ## Signals: stop cleanly on Ctrl+C or SIGTERM
 

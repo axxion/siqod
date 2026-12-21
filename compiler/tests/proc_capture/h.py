@@ -61,7 +61,7 @@ elif mode == "eof":
 elif mode == "tree":
     # A grandchild that beats a file, then this program waits for ever with a pipe held open by both.
     beat = sys.argv[2]
-    code = "import time,sys\nwhile True:\n    open(sys.argv[1],'a').write('b')\n    time.sleep(0.05)\n"
+    code = "import time,sys\nend=time.time()+120\nwhile time.time()<end:\n    open(sys.argv[1],'a').write('b')\n    time.sleep(0.05)\n"
     subprocess.Popen([sys.executable, "-c", code, beat])
     # Ready when the grandchild has beaten once (a slow start must not make the time limit hit too early).
     waited = 0
@@ -70,15 +70,38 @@ elif mode == "tree":
         waited += 1
     out.write(b"started")
     out.flush()
-    while True:
-        time.sleep(1)
+    time.sleep(120)
 elif mode == "hang":
     out.write(b"partial")
     out.flush()
     err.write(b"partial-err")
     err.flush()
-    while True:
-        time.sleep(1)
+    time.sleep(120)
+elif mode == "lines":
+    for i in range(int(sys.argv[2])):
+        out.write(b"line %d\n" % i)
+elif mode == "mixed":
+    # A carriage return, an empty line, bytes that are not UTF-8 and a last line without a newline.
+    out.write(b"crlf\r\n\n\xe9t\xe9\nlast")
+elif mode == "noise":
+    # Much on standard error before anything on standard output.
+    err.write(b"n" * int(sys.argv[2]))
+    err.flush()
+    out.write(b"done\n")
+elif mode == "nap":
+    out.write(b"awake\n")
+    out.flush()
+    time.sleep(float(sys.argv[2]))
+    out.write(b"woke\n")
+elif mode == "beat":
+    # Writes "ready", then beats a file until it is killed (at most 120 s).
+    end = time.time() + 120
+    open(sys.argv[2], "ab").write(b"b")
+    out.write(b"ready\n")
+    out.flush()
+    while time.time() < end:
+        open(sys.argv[2], "ab").write(b"b")
+        time.sleep(0.05)
 elif mode == "daemon":
     # Leaves a grandchild that keeps the pipes open after this program ends.
     code = "import time\ntime.sleep(8)\n"

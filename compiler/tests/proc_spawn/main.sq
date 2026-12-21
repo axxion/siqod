@@ -1,0 +1,304 @@
+use std.proc
+use std.env
+use std.fs
+use std.task
+use std.time
+
+// The tests of `proc.spawn`: this program runs `h.py` of `proc_capture` (`args[1]` the directory it is in, `args[0]` the interpreter).
+fn t(name: Str, cond: Bool) -> Int {
+    if cond {
+        print("ok {name}")
+        0
+    } else {
+        print("FAIL {name}")
+        1
+    }
+}
+
+fn py(interp: Str, dir: Str, args: List[Str]) -> proc.Command {
+    proc.command(interp).args(["{dir}/h.py"] + args)
+}
+
+fn start(c: proc.Command) -> proc.Child !proc {
+    match c.spawn() {
+        ok(child) => child
+        err(e) => {
+            print("unexpected: {e.message()}")
+            proc.Child.fake().exits(99)
+        }
+    }
+}
+
+fn line(c: proc.Child) -> Str !proc !async {
+    match c.read_stdout_line() {
+        ok(some(l)) => l
+        ok(none) => "<end>"
+        err(e) => "<err {e.message()}>"
+    }
+}
+
+fn status(c: proc.Child) -> proc.Output !proc !async {
+    match c.wait() {
+        ok(o) => o
+        err(proc.Err.Timeout(o)) => o
+        err(e) => {
+            print("unexpected: {e.message()}")
+            proc.Output { status: -99, signal: 0, stdout: Bytes.of([]), stderr: Bytes.of([]), truncated: false }
+        }
+    }
+}
+
+fn count_lines(c: proc.Child) -> (Int, Bool) !proc !async {
+    var n = 0
+    var right = true
+    loop {
+        match c.read_stdout_line() {
+            ok(some(l)) => {
+                right = right and l == "line {n}"
+                n += 1
+            }
+            ok(none) => break
+            err(e) => {
+                print("unexpected: {e.message()}")
+                break
+            }
+        }
+    }
+    (n, right)
+}
+
+fn beats(path: Str) -> Int !fs {
+    match fs.read_bytes(path) {
+        ok(b) => b.len()
+        err(_) => 0
+    }
+}
+
+// Whether the file a program beats has stopped growing: the program is gone.
+fn stopped(path: Str) -> Bool !fs !async {
+    task.sleep(300)
+    let before = beats(path)
+    task.sleep(600)
+    before > 0 and beats(path) == before
+}
+
+fn main() -> Int !proc !fs !time !env !async !panic {
+    let a = env.args()
+    let interp = a[0]
+    let dir = a[1]
+    let windows = env.get("OS").unwrap_or("") == "Windows_NT"
+    var bad = 0
+
+    // Lines, one at a time, and the end.
+    let c = start(py(interp, dir, ["lines", "5"]))
+    bad += t("has an id", c.id() > 0)
+    let (n, right) = count_lines(c)
+    bad += t("five lines", n == 5 and right)
+    bad += t("then none again", line(c) == "<end>")
+    let o = status(c)
+    bad += t("status after lines", o.status == 0 and o.stdout.len() == 0 and not o.truncated)
+    bad += t("wait twice", status(c) == o)
+
+    let m = start(py(interp, dir, ["mixed"]))
+    let got = [line(m), line(m), line(m), line(m), line(m)]
+    bad += t("crlf, empty, latin-1, no newline", got == ["crlf", "", "\u{e9}t\u{e9}", "last", "<end>"])
+    let _om = status(m)
+
+    // More lines than the buffer holds: the program waits, nothing is lost.
+    let big = start(py(interp, dir, ["lines", "50000"]).max_output(2000))
+    let (nb, rb) = count_lines(big)
+    bad += t("50000 lines through a small buffer", nb == 50000 and rb)
+    bad += t("nothing dropped", not status(big).truncated)
+
+    // A program that ended with more in the pipe than the buffer holds: read after the end, still nothing lost.
+    let late = start(py(interp, dir, ["lines", "500"]).max_output(100))
+    task.sleep(1000)
+    let (nl2, rl2) = count_lines(late)
+    bad += t("500 lines of an ended program", nl2 == 500 and rl2)
+    let long = start(py(interp, dir, ["flood", "1000"]).max_output(300))
+    var pieces = 0
+    var chars = 0
+    loop {
+        match long.read_stdout_line() {
+            ok(some(l)) => {
+                pieces += 1
+                chars += l.len()
+            }
+            _ => break
+        }
+    }
+    bad += t("a line longer than the buffer comes in pieces", pieces >= 1 and chars == 1000)
+
+    // `wait` alone takes everything, past what a pipe holds, on both streams.
+    let both = status(start(py(interp, dir, ["big", "3000000"])))
+    bad += t("3 MB on each", both.status == 0 and both.stdout.len() == 3000000 and both.stderr.len() == 3000000)
+    let cut = status(start(py(interp, dir, ["flood", "100000"]).max_output(1000)))
+    bad += t("wait cuts at the limit", cut.status == 0 and cut.stdout.len() == 1000 and cut.truncated)
+    let noisy = start(py(interp, dir, ["noise", "1000000"]))
+    bad += t("lines past a full standard error", line(noisy) == "done")
+    bad += t("standard error kept", status(noisy).stderr.len() == 1000000)
+    let kept = status(start(py(interp, dir, ["both"]).merge_stderr()))
+    bad += t("merged", kept.stderr.len() == 0 and (kept.stdout.text().unwrap_or("").contains("err-text")))
+
+    // Input is written while the program is looked at.
+    let data = "x".repeat(3000000).to_bytes()
+    let fed = status(start(py(interp, dir, ["stdin", "2000000"]).stdin(data)))
+    bad += t("3 MB of input", fed.status == 0 and fed.stdout.len() == 3000000 and fed.stderr.len() == 2000000)
+    let deaf = status(start(py(interp, dir, ["stdin_ignored"]).stdin(data)))
+    bad += t("input a program does not read", deaf.status == 0)
+    bad += t("empty input", status(start(py(interp, dir, ["eof"]).stdin(Bytes.of([])))).stdout.text() == some("stdin=0"))
+    bad += t("no input", status(start(py(interp, dir, ["eof"]))).stdout.text() == some("stdin=0"))
+
+    // Environment: what is set, and what this program had.
+    let e1 = status(start(py(interp, dir, ["env", "SIQ_SPAWN_X"]).env("SIQ_SPAWN_X", "a=b c")))
+    bad += t("env set", e1.stdout.text() == some("a=b c"))
+    let e2 = status(start(py(interp, dir, ["env", "SIQ_SPAWN_INHERITED"]).env("SIQ_SPAWN_X", "1")))
+    bad += t("env inherited beside one that is set", e2.stdout.text() == some("from the test"))
+    let e3 = status(start(py(interp, dir, ["env", "SIQ_SPAWN_INHERITED"]).env("SIQ_SPAWN_INHERITED", "changed")))
+    bad += t("env replaced", e3.stdout.text() == some("changed"))
+    let e4 = status(start(py(interp, dir, ["env", "SIQ_SPAWN_INHERITED"]).env_clear().env("SIQ_SPAWN_X", "1")))
+    bad += t("env cleared", e4.stdout.text() == some("<unset>"))
+
+    bad += t("status 3", status(start(py(interp, dir, ["exit", "3"]))).status == 3)
+    bad += t("missing program", match proc.spawn("siq-no-such-tool", []) {
+        err(proc.Err.NotFound(_)) => true
+        _ => false
+    })
+    bad += t("batch file refused", match proc.spawn("x.bat", []) {
+        err(proc.Err.Refused(_)) => true
+        _ => false
+    })
+
+    // The other tasks run while one waits.
+    var ticks = 0
+    var during = 0
+    task.scope(|s| {
+        let h = s.spawn(|| {
+            let w = start(py(interp, dir, ["nap", "1.0"]))
+            let first = line(w)
+            let second = line(w)
+            let st = status(w).status
+            first == "awake" and second == "woke" and st == 0
+        })
+        let began = time.unix_millis()
+        while time.unix_millis() - began < 900 {
+            task.sleep(10)
+            ticks += 1
+        }
+        during = ticks
+        bad += t("the reader got its lines", h.join())
+    })
+    bad += t("another task ran meanwhile", during >= 20)
+
+    // Two programs that sleep 1.5 s each, waited for at the same time.
+    let began = time.unix_millis()
+    task.scope(|s| {
+        let x = s.spawn(|| status(start(py(interp, dir, ["nap", "1.5"]))).status)
+        let y = s.spawn(|| status(start(py(interp, dir, ["nap", "1.5"]))).status)
+        bad += t("two at once", x.join() == 0 and y.join() == 0)
+    })
+    bad += t("waited together", time.unix_millis() - began < 2900)
+
+    // try_wait does not wait.
+    let p = start(py(interp, dir, ["nap", "0.8"]))
+    let early = match p.try_wait() {
+        ok(none) => true
+        _ => false
+    }
+    bad += t("try_wait while it runs", early)
+    var polls = 0
+    var done = -1
+    while done < 0 and polls < 1000 {
+        match p.try_wait() {
+            ok(some(out)) => {
+                done = out.status
+                bad += t("try_wait keeps the output", out.stdout.text().unwrap_or("").contains("woke"))
+            }
+            ok(none) => task.sleep(10)
+            err(_) => done = 98
+        }
+        polls += 1
+    }
+    bad += t("try_wait at the end", done == 0)
+
+    // kill ends it; the file it beats stops.
+    let k = start(py(interp, dir, ["beat", "{dir}/beat_kill"]))
+    bad += t("beating", line(k) == "ready")
+    k.kill()
+    let ko = status(k)
+    if windows {
+        bad += t("killed", ko.status == 1)
+    } else {
+        bad += t("killed", ko.status == 137 and ko.signal == 9)
+    }
+    bad += t("gone after kill", stopped("{dir}/beat_kill"))
+    k.kill()
+    bad += t("kill twice", status(k) == ko)
+
+    // One task reads, another kills.
+    let r = start(py(interp, dir, ["beat", "{dir}/beat_task"]))
+    let got_ready: Shared[Bool] = Shared.new(false)
+    task.scope(|s| {
+        let h = s.spawn(|| {
+            var seen = 0
+            while line(r) == "ready" {
+                seen += 1
+                got_ready.set(true)
+            }
+            seen
+        })
+        var waited = 0
+        while not got_ready.get() and waited < 6000 {
+            task.sleep(10)
+            waited += 1
+        }
+        // The reader is waiting for a second line now.
+        task.sleep(100)
+        r.kill()
+        bad += t("the reader of a killed program ends", h.join() == 1)
+    })
+    bad += t("gone after kill from another task", stopped("{dir}/beat_task"))
+
+    // Leaving the block ends it.
+    with w = start(py(interp, dir, ["beat", "{dir}/beat_scope"])) {
+        bad += t("in the block", line(w) == "ready")
+    }
+    bad += t("gone after the block", stopped("{dir}/beat_scope"))
+
+    // The time limit ends the program and what it started.
+    let hang = start(py(interp, dir, ["tree", "{dir}/beat_tree"]).timeout(3000))
+    bad += t("what came before the limit", line(hang) == "started")
+    bad += t("then the limit", line(hang).starts_with("<err the program did not end in time"))
+    bad += t("wait says timeout", match hang.wait() {
+        err(proc.Err.Timeout(_)) => true
+        _ => false
+    })
+    bad += t("the tree is gone", stopped("{dir}/beat_tree"))
+
+    // A grandchild that keeps the pipes open does not delay the end.
+    let began2 = time.unix_millis()
+    let d = start(py(interp, dir, ["daemon"]))
+    bad += t("daemon output", line(d) == "parent-done")
+    bad += t("daemon status", status(d).status == 0)
+    bad += t("daemon does not delay", time.unix_millis() - began2 < 6000)
+
+    // Eight at once, each with input (on several threads with `SIQ_THREADS`).
+    var total = 0
+    task.scope(|s| {
+        var hs: List[task.Handle[Int]] = []
+        for i in 0..8 {
+            hs.push(s.spawn(|| {
+                let c8 = start(py(interp, dir, ["stdin", "0"]).env("SIQ_N", "{i}").stdin("{i}\n".to_bytes()))
+                let l = line(c8)
+                if l == "{i}" and status(c8).status == 0 { 1 } else { 0 }
+            }))
+        }
+        for h in hs {
+            total += h.join()
+        }
+    })
+    bad += t("eight at once", total == 8)
+
+    print("bad {bad}")
+    bad
+}
