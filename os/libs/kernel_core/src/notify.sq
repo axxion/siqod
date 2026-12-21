@@ -454,6 +454,11 @@ let eo=ep_off(r.1.to[Int]())
 // The reply belongs to the client whose request the server received last and has not answered: with none (the client exited, or the
 // server already answered) it is dropped, so no other holder of a send handle can pick it up
 let serving=m.w[eo+EP_SERVING_PID]
+// T12-05: the endpoint has ONE reply slot. While an earlier reply waits for its client the second one is refused with `IPC2_ERR_EBUSY`: nothing
+// is stored, received or consumed (the request stays in service), and the server calls again once the client has taken its reply
+if has_reply and serving!=0 and m.w[eo+EP_HAS_REPLY]!=0{
+return RecvResult{status:IPC2_ERR_EBUSY,d0:0,d1:0,d2:0,d3:0}
+}
 if has_reply and serving!=0{
 m.w[eo+EP_HAS_REPLY]=1
 m.w[eo+EP_REPLY_TO]=serving
@@ -968,4 +973,52 @@ let ha=cap_derive(mut m,srv,ep,R_SEND,0,ca)
 assert ep_reply_recv(mut m,srv,ep,true,0x1,0,0,0,1,1).status==IPC2_ERR_TIMEDOUT
 assert ep_send(mut m,ca,ha,3,0,0,0)==IPC2_OK
 assert ep_take_reply(mut m,ca,ha).status==IPC2_ERR_EAGAIN
+}
+test"T12-05: a second reply while the first waits for its client is refused with EBUSY and loses nothing"{
+var m=new_model()
+let srv:U64=8
+let x:U64=9
+let y:U64=10
+let ep=ep_create(mut m,srv)
+let hx=cap_derive(mut m,srv,ep,R_SEND,0,x)
+let hy=cap_derive(mut m,srv,ep,R_SEND,0,y)
+assert ep_send(mut m,x,hx,0x11,0,0,0)==IPC2_OK
+assert ep_reply_recv(mut m,srv,ep,false,0,0,0,0,NO_DEADLINE,0).d0==0x11
+assert ep_send(mut m,y,hy,0x22,0,0,0)==IPC2_OK
+// answers X and takes Y's request: X's reply now waits in the single slot
+let r2=ep_reply_recv(mut m,srv,ep,true,0xAA,0,0,0,NO_DEADLINE,0)
+assert r2.status==WAKE_MSG and r2.d0==0x22
+// the reply to Y is refused: X has not collected; the slot, the request in service and the pending message are untouched
+let r3=ep_reply_recv(mut m,srv,ep,true,0xBB,0,0,0,NO_DEADLINE,0)
+assert r3.status==IPC2_ERR_EBUSY
+// Y cannot take anything yet, X still gets exactly its own reply
+assert ep_take_reply(mut m,y,hy).status==IPC2_ERR_EAGAIN
+let tx=ep_take_reply(mut m,x,hx)
+assert tx.status==WAKE_REPLY and tx.d0==0xAA
+// the server retries: now the slot is free and Y gets its reply
+let r4=ep_reply_recv(mut m,srv,ep,true,0xBB,0,0,0,NO_DEADLINE,0)
+assert r4.status==IPC2_ERR_EAGAIN
+let ty=ep_take_reply(mut m,y,hy)
+assert ty.status==WAKE_REPLY and ty.d0==0xBB
+// a reply with no request in service is still dropped silently, never EBUSY
+assert ep_reply_recv(mut m,srv,ep,true,0xCC,0,0,0,NO_DEADLINE,0).status==IPC2_ERR_EAGAIN
+}
+test"T12-05: a new request of the waiting client frees the slot for the next reply"{
+var m=new_model()
+let srv:U64=8
+let x:U64=9
+let y:U64=10
+let ep=ep_create(mut m,srv)
+let hx=cap_derive(mut m,srv,ep,R_SEND,0,x)
+let hy=cap_derive(mut m,srv,ep,R_SEND,0,y)
+assert ep_send(mut m,x,hx,1,0,0,0)==IPC2_OK
+assert ep_reply_recv(mut m,srv,ep,false,0,0,0,0,NO_DEADLINE,0).status==WAKE_MSG
+assert ep_send(mut m,y,hy,2,0,0,0)==IPC2_OK
+assert ep_reply_recv(mut m,srv,ep,true,0xA1,0,0,0,NO_DEADLINE,0).d0==2
+// a third client request queued while Y is in service and X's reply is uncollected
+assert ep_send(mut m,x,hx,3,0,0,0)==IPC2_OK
+// (X's own send dropped its uncollected reply, so the slot is free again)
+let r=ep_reply_recv(mut m,srv,ep,true,0xB2,0,0,0,NO_DEADLINE,0)
+assert r.status==WAKE_MSG and r.d0==3
+assert ep_take_reply(mut m,y,hy).d0==0xB2
 }
