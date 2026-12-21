@@ -7,7 +7,6 @@
 //
 // Messages are read and written through the C library's `getchar` and `putchar`, which exist under these names on
 // every platform.
-use std.env
 use std.json
 use pkg.build
 use pkg.diag
@@ -20,6 +19,8 @@ extern"c"{
 fn getchar()->I32
 fn putchar(c:I32)->I32
 fn fflush(stream:Ptr[U8])->I32
+@symbol("_setmode")
+fn lsp_setmode(fd:I32,mode:I32)->I32
 }
 // Keep in step with the version in `compiler/Cargo.toml`.
 const VERSION="0.0.1"
@@ -339,9 +340,11 @@ match tools.is_module(p,word){
 some(m)=>return tools.module_members(p,m)
 none=>{}
 }
+if not word.is_empty(){
 let first=word.chars()[0]
 if first.is_upper(){
 return tools.type_members(p,word)
+}
 }
 }
 }
@@ -398,12 +401,25 @@ let v=match json.parse(msg){
 ok(x)=>x
 err(_)=>return[error_response("null",-32700,"parse error")]
 }
+match v{
+Fields(_)=>{}
+_=>return[error_response("null",-32600,"invalid request")]
+}
 var id:Opt[Str]=none
 match v.get("id"){
 some(x)=>id=some(json.print(x))
 none=>{}
 }
-let method=text_at(v,["method"]).unwrap_or("")
+let method=match text_at(v,["method"]){
+some(m)=>m
+none=>return[error_response(id.unwrap_or("null"),-32600,"invalid request: missing method")]
+}
+if self.shutdown and method!="exit"{
+match id{
+some(i)=>return[error_response(i,-32600,"server is shutting down")]
+none=>return[]
+}
+}
 let params=v.get("params").unwrap_or(json.Value.Null)
 var out:List[Str]=[]
 var result:Opt[Str]=none
@@ -455,16 +471,34 @@ out.push("\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\
 none=>{}
 }
 }else if method=="textDocument/hover"{
+if not(has_uri(params)and has_pos(params)){
+return invalid_params(id,"invalid params: expected textDocument.uri and position")
+}
 result=some(self.hover(params))
 }else if method=="textDocument/definition"{
+if not(has_uri(params)and has_pos(params)){
+return invalid_params(id,"invalid params: expected textDocument.uri and position")
+}
 result=some(self.definition(params))
 }else if method=="textDocument/documentSymbol"{
+if not has_uri(params){
+return invalid_params(id,"invalid params: expected textDocument.uri")
+}
 result=some(self.symbols(params))
 }else if method=="textDocument/codeAction"{
+if not(has_uri(params)and has_range(params)){
+return invalid_params(id,"invalid params: expected textDocument.uri and range")
+}
 result=some(self.code_actions(params))
 }else if method=="textDocument/completion"{
+if not(has_uri(params)and has_pos(params)){
+return invalid_params(id,"invalid params: expected textDocument.uri and position")
+}
 result=some(self.completion(params))
 }else if method=="textDocument/formatting"{
+if not has_uri(params){
+return invalid_params(id,"invalid params: expected textDocument.uri")
+}
 result=some(self.formatting(params))
 }else{
 match id{
@@ -478,6 +512,21 @@ match(id,result){
 _=>{}
 }
 out
+}
+}
+fn has_uri(params:json.Value)->Bool{
+text_at(params,["textDocument","uri"]).is_some()
+}
+fn has_pos(params:json.Value)->Bool{
+int_at(params,["position","line"]).is_some()and int_at(params,["position","character"]).is_some()
+}
+fn has_range(params:json.Value)->Bool{
+int_at(params,["range","start","line"]).is_some()and int_at(params,["range","start","character"]).is_some()and int_at(params,["range","end","line"]).is_some()and int_at(params,["range","end","character"]).is_some()
+}
+fn invalid_params(id:Opt[Str],msg:Str)->List[Str]{
+match id{
+some(i)=>[error_response(i,-32602,msg)]
+none=>[]
 }
 }
 fn position_at(text:Str,params:json.Value,key:Str)->Opt[Int]{
@@ -534,30 +583,61 @@ parts.push(Str.join_all(block))
 block=[]
 }
 let b=bytes[i]
+// Well-formed UTF-8 only (Unicode table 3-7): a lead byte C2..F4, continuation bytes 80..BF, and a narrower first
+// continuation after E0, ED, F0 and F4 (no overlong forms, no surrogates, nothing above U+10FFFF). Anything else is
+// one U+FFFD for the bytes that were valid so far (at least one), then decoding goes on at the next byte.
 var len=1
 var code=b
-if b>=240{
-len=4
-code=b&7
-}else if b>=224{
-len=3
-code=b&15
-}else if b>=192{
+var lo2=128
+var hi2=191
+if b>=194 and b<=223{
 len=2
 code=b&31
+}else if b>=224 and b<=239{
+len=3
+code=b&15
+if b==224{
+lo2=160
+}else if b==237{
+hi2=159
 }
-if i+len>n{
-block.push("{Char.from_code_unchecked(65533)}")
+}else if b>=240 and b<=244{
+len=4
+code=b&7
+if b==240{
+lo2=144
+}else if b==244{
+hi2=143
+}
+}else if b>=128{
+len=0
+}
+var ok=len>0
+var used=1
+if ok{
+for k in 1..len{
+if i+k>=n{
+ok=false
 break
 }
-for k in 1..len{
-code=(code<<6)|(bytes[i+k]&63)
+let c=bytes[i+k]
+let low=if k==1{lo2}else{128}
+let high=if k==1{hi2}else{191}
+if c<low or c>high{
+ok=false
+break
 }
-if code>1114111 or(code>=55296 and code<=57343){
-code=65533
+code=(code<<6)|(c&63)
+used=k+1
 }
+}
+if ok{
 block.push("{Char.from_code_unchecked(code)}")
 i+=len
+}else{
+block.push("{Char.from_code_unchecked(65533)}")
+i+=used
+}
 }
 parts.push(Str.join_all(block))
 Str.join_all(parts)
@@ -571,16 +651,19 @@ let _c=putchar(s.byte_at(i).to[I32]())
 }
 }
 /// `lsp [--std DIR]`: serve until `exit` or the end of the input. Status 0 after a `shutdown` request, else 1.
-pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi{
+pub fn cli(args:List[Str])!fs!io!unsafe!ffi{
+if Int.os_windows(){
+// Put stdio in binary mode so Content-Length byte counts match raw bytes (no CRLF translation or 0x1A EOF).
+unsafe{
+let _in=lsp_setmode(0.to[I32](),32768.to[I32]())
+let _out=lsp_setmode(1.to[I32](),32768.to[I32]())
+}
+}
 var stddir=""
 for k in 0..args.len(){
 if args[k]=="--std"and k+1<args.len(){
 stddir=args[k+1]
 }
-}
-let windows=match env.get("OS"){
-some(os)=>os=="Windows_NT"
-none=>false
 }
 var server=Server{docs:Map.new(),good:Map.new(),shutdown:false,exited:false,stddir:build.std_dir(stddir)}
 loop{
@@ -596,8 +679,11 @@ return
 if line.is_empty(){
 break
 }
-if line.starts_with("Content-Length:"){
-length=line.byte_slice(15,line.byte_len()).trim().int_or(-1)
+if line.byte_len()>=15 and line.byte_slice(0,15).lower()=="content-length:"{
+match line.byte_slice(15,line.byte_len()).trim().parse_int(){
+some(n)=>length=if n>=0{n}else{-1}
+none=>length=-1
+}
 }
 }
 if length<0{
@@ -614,7 +700,7 @@ return
 }
 }
 let refusal=error_response("null",-32600,"message too large")
-write_text("Content-Length: {refusal.byte_len()}{if windows { "\n\n" } else { "\r\n\r\n" }}{refusal}")
+write_text("Content-Length: {refusal.byte_len()}\r\n\r\n{refusal}")
 unsafe{
 let nothing:Ptr[U8]=Ptr.null()
 let _f=fflush(nothing)
@@ -633,8 +719,7 @@ body.push(c.to[Int]())
 }
 }
 for reply in server.handle(text_of(body)){
-// Windows writes text-mode streams: a line feed becomes a carriage return and a line feed.
-write_text("Content-Length: {reply.byte_len()}{if windows { "\n\n" } else { "\r\n\r\n" }}{reply}")
+write_text("Content-Length: {reply.byte_len()}\r\n\r\n{reply}")
 }
 unsafe{
 let nothing:Ptr[U8]=Ptr.null()

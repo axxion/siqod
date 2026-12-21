@@ -1,0 +1,143 @@
+//! Regression tests for `siq fmt`: token-gluing edge cases, idempotency,
+//! diagnostic preservation, and compiled binary byte-equality.
+
+mod common;
+
+use std::fs;
+use std::process::Command;
+
+fn run_siq(args: &[&str]) -> std::process::Output {
+    Command::new(common::siq()).args(args).output().unwrap()
+}
+
+fn check_roundtrip(dir: &std::path::Path, name: &str, src: &str, expect_equal_exe: bool) {
+    let path = dir.join(format!("{name}.sq"));
+    fs::write(&path, src).unwrap();
+    let path_str = path.to_str().unwrap();
+
+    // Check before formatting.
+    let chk_before = run_siq(&["check", "--json", path_str]);
+    assert!(
+        chk_before.status.success(),
+        "{name}: check before fmt failed: {}",
+        String::from_utf8_lossy(&chk_before.stderr)
+    );
+
+    // Optional build before formatting (built from the same path so embedded path metadata matches).
+    let exe_before = dir.join(format!("{name}_before.exe"));
+    if expect_equal_exe {
+        let b1 = run_siq(&["build", path_str, "-o", exe_before.to_str().unwrap()]);
+        assert!(
+            b1.status.success(),
+            "{name}: build before fmt failed: {}",
+            String::from_utf8_lossy(&b1.stderr)
+        );
+    }
+
+    // First format pass.
+    let f1 = run_siq(&["fmt", path_str]);
+    assert!(
+        f1.status.success(),
+        "{name}: first fmt failed: {}",
+        String::from_utf8_lossy(&f1.stderr)
+    );
+    let after1 = fs::read_to_string(&path).unwrap();
+
+    // Second format pass must be idempotent.
+    let f2 = run_siq(&["fmt", path_str]);
+    assert!(
+        f2.status.success(),
+        "{name}: second fmt failed: {}",
+        String::from_utf8_lossy(&f2.stderr)
+    );
+    let after2 = fs::read_to_string(&path).unwrap();
+    assert_eq!(after1, after2, "{name}: fmt is not idempotent");
+
+    // Check after formatting must still succeed.
+    let chk_after = run_siq(&["check", "--json", path_str]);
+    assert!(
+        chk_after.status.success(),
+        "{name}: check after fmt failed:\nsource:\n{after1}\nstderr:\n{}",
+        String::from_utf8_lossy(&chk_after.stderr)
+    );
+
+    // Optional build after formatting must produce identical bytes.
+    if expect_equal_exe {
+        let exe_after = dir.join(format!("{name}_after.exe"));
+        let b2 = run_siq(&["build", path_str, "-o", exe_after.to_str().unwrap()]);
+        assert!(
+            b2.status.success(),
+            "{name}: build after fmt failed: {}",
+            String::from_utf8_lossy(&b2.stderr)
+        );
+        let bytes1 = fs::read(&exe_before).unwrap();
+        let bytes2 = fs::read(&exe_after).unwrap();
+        assert_eq!(bytes1, bytes2, "{name}: compiled binary changed after fmt");
+    }
+}
+
+/// Nested closures such as `|p| |x: Int| ...` must keep a space between the closing `|` and
+/// the next opening `|` so the lexer does not read `||` after a value token as `E0106`.
+#[test]
+fn nested_closures_preserve_pipe_separation() {
+    let tmp = common::scratch("fmt_nested_closures");
+    let cases = [
+        (
+            "nested_typed",
+            "fn main() {\n    let g = |x: Int| |y: Int| x + y\n    print(\"{g(1)(2)}\")\n}\n",
+        ),
+        (
+            "closure_returning_empty",
+            "fn main() {\n    let g = |x: Int| || x\n    print(\"{g(7)()}\")\n}\n",
+        ),
+        (
+            "empty_returning_closure",
+            "fn main() {\n    let g = || |x: Int| x + 1\n    print(\"{g()(4)}\")\n}\n",
+        ),
+        (
+            "empty_returning_empty",
+            "fn main() {\n    let g = || || 42\n    print(\"{g()()}\")\n}\n",
+        ),
+        (
+            "empty_closure_hugs",
+            "fn main() {\n    let g = | | 9\n    print(\"{g()}\")\n}\n",
+        ),
+        (
+            "bitor_expression",
+            "fn main() {\n    let a = 3\n    let b = a | 4\n    print(\"{b}\")\n}\n",
+        ),
+    ];
+    for (name, src) in cases {
+        check_roundtrip(&tmp, name, src, true);
+    }
+
+    // Verify canonical spacing on nested closures.
+    let nested = fs::read_to_string(tmp.join("nested_typed.sq")).unwrap();
+    assert!(nested.contains("|x:Int| |y:Int|x+y"), "unexpected layout:\n{nested}");
+    let empty = fs::read_to_string(tmp.join("empty_closure_hugs.sq")).unwrap();
+    assert!(empty.contains("let g=||9"), "unexpected layout:\n{empty}");
+}
+
+/// `compiler/tests/lib/dyn_plugins.sq` uses `.map(|p| |x: Int| p.run(x))`; formatting it must
+/// remain valid, idempotent, and pass `siq check`.
+#[test]
+fn dyn_plugins_formats_cleanly_and_checks() {
+    let tmp = common::scratch("fmt_dyn_plugins");
+    let src = fs::read_to_string(common::root().join("compiler/tests/lib/dyn_plugins.sq")).unwrap();
+    check_roundtrip(&tmp, "dyn_plugins", &src, false);
+}
+
+/// Invalid syntax and invalid UTF-8 inputs must return a non-zero exit status without panicking.
+#[test]
+fn invalid_inputs_do_not_crash_fmt() {
+    let tmp = common::scratch("fmt_invalid");
+    let bad_syntax = tmp.join("bad.sq");
+    fs::write(&bad_syntax, "fn main( {\n    let x = \n").unwrap();
+    let r1 = run_siq(&["fmt", bad_syntax.to_str().unwrap()]);
+    assert_eq!(r1.status.code(), Some(1));
+
+    let bad_utf8 = tmp.join("bad_utf8.sq");
+    fs::write(&bad_utf8, [0x80u8, 0x81, 0xFE, 0xFF]).unwrap();
+    let r2 = run_siq(&["fmt", bad_utf8.to_str().unwrap()]);
+    assert_eq!(r2.status.code(), Some(2));
+}
