@@ -1,0 +1,507 @@
+// AMD-V / SVM Nested Page Tables (NPT) 4-level translation model and NPF fault decoder.
+// Reference: AMD64 Architecture Programmer's Manual Volume 2 (24593, Rev. 3.40, Jan 2023):
+//   - Section 15.25: Nested Paging (15.25.1..15.25.8)
+//   - Section 5.3: Long-Mode Page Translation (4 KiB, 2 MiB, 1 GiB pages)
+// Conceptually aligned with `os/libs/arch_x86/src/pml4.sq` and `os/libs/mm` (read-only reuse of conventions).
+use pkg.exitcode
+// ---- NPT entry flags (AMD64 4-level long-mode page table format) ----
+pub const NPT_PRESENT:U64=0x001
+pub const NPT_WRITABLE:U64=0x002
+pub const NPT_USER:U64=0x004 // Mandatory for guest accesses under standard NPT (APM 15.25.5)
+pub const NPT_PWT:U64=0x008
+pub const NPT_PCD:U64=0x010
+pub const NPT_ACCESSED:U64=0x020
+pub const NPT_DIRTY:U64=0x040
+pub const NPT_HUGE:U64=0x080 // PS bit: 1 GiB in PDPT, 2 MiB in PD, PAT in PT
+pub const NPT_GLOBAL:U64=0x100
+pub const NPT_NX:U64=0x8000000000000000
+pub const NPT_ADDR_MASK:U64=0x000FFFFFFFFFF000
+pub const PAGE_4K:U64=4096
+pub const PAGE_2M:U64=2097152
+pub const PAGE_1G:U64=1073741824
+// ---- NPF EXITINFO1 error code bits (APM 15.25.6) ----
+pub const NPF_ERR_PRESENT:U64=0x01
+pub const NPF_ERR_WRITE:U64=0x02
+pub const NPF_ERR_USER:U64=0x04
+pub const NPF_ERR_RSV:U64=0x08
+pub const NPF_ERR_INSN:U64=0x10
+pub const NPF_ERR_FINAL_GPA:U64=0x0000000100000000
+pub const NPF_ERR_GUEST_PT:U64=0x0000000200000000
+@derive(Eq,Show)
+pub struct NptPerms{
+pub writable:Bool
+pub executable:Bool
+pub user:Bool
+pub pwt:Bool
+pub pcd:Bool
+}
+pub fn npt_rwx()->NptPerms{
+NptPerms{writable:true,executable:true,user:true,pwt:false,pcd:false}
+}
+pub fn npt_rx()->NptPerms{
+NptPerms{writable:false,executable:true,user:true,pwt:false,pcd:false}
+}
+pub fn npt_rw()->NptPerms{
+NptPerms{writable:true,executable:false,user:true,pwt:false,pcd:false}
+}
+pub fn npt_ro()->NptPerms{
+NptPerms{writable:false,executable:false,user:true,pwt:false,pcd:false}
+}
+@derive(Eq,Show)
+pub enum AccessKind{
+Read
+Write
+Execute
+GuestPtWalk
+}
+@derive(Eq,Show)
+pub enum PageSize{
+Size4K
+Size2M
+Size1G
+}
+@derive(Eq,Show)
+pub struct WalkHit{
+pub spa:U64
+pub page_size:PageSize
+pub leaf_entry:U64
+pub eff_writable:Bool
+pub eff_executable:Bool
+pub eff_user:Bool
+}
+@derive(Eq,Show)
+pub struct WalkFault{
+pub exitinfo1:U64
+pub exitinfo2:U64
+pub decoded:exitcode.NpfErrorInfo
+}
+pub fn pml4_idx(gpa:U64)->Int{
+((gpa>>39)&0x1FF).to[Int]()
+}
+pub fn pdpt_idx(gpa:U64)->Int{
+((gpa>>30)&0x1FF).to[Int]()
+}
+pub fn pd_idx(gpa:U64)->Int{
+((gpa>>21)&0x1FF).to[Int]()
+}
+pub fn pt_idx(gpa:U64)->Int{
+((gpa>>12)&0x1FF).to[Int]()
+}
+pub fn make_leaf_entry(spa:U64,perms:NptPerms,size:PageSize)->Res[U64,Str]{
+let align=match size{
+PageSize.Size4K=>PAGE_4K
+PageSize.Size2M=>PAGE_2M
+PageSize.Size1G=>PAGE_1G
+}
+if(spa&(align-1))!=0{
+return err("system physical address is not aligned to page size")
+}
+if(spa&~NPT_ADDR_MASK)!=0{
+return err("system physical address exceeds 52-bit hardware limit")
+}
+var e=spa|NPT_PRESENT
+if perms.writable{
+e=e|NPT_WRITABLE
+}
+if perms.user{
+e=e|NPT_USER
+}
+if not perms.executable{
+e=e|NPT_NX
+}
+if perms.pwt{
+e=e|NPT_PWT
+}
+if perms.pcd{
+e=e|NPT_PCD
+}
+match size{
+PageSize.Size4K=>()
+PageSize.Size2M=>{e=e|NPT_HUGE}
+PageSize.Size1G=>{e=e|NPT_HUGE}
+}
+ok(e)
+}
+pub struct NptTables{
+pub tables:List[List[U64]]
+pub base_spa:U64
+pub max_phys_bits:U32
+}
+fn empty_table()->List[U64]{
+var t:List[U64]=[]
+var i=0
+while i<512{
+t.push(0)
+i+=1
+}
+t
+}
+pub fn new_npt(base_spa:U64)->Res[NptTables,Str]{
+new_npt_with_phys_bits(base_spa,48)
+}
+pub fn new_npt_with_phys_bits(base_spa:U64,max_phys_bits:U32)->Res[NptTables,Str]{
+if(base_spa&(PAGE_4K-1))!=0{
+return err("NPT base_spa must be 4 KiB aligned")
+}
+if max_phys_bits<32 or max_phys_bits>52{
+return err("max_phys_bits out of range [32, 52]")
+}
+ok(NptTables{tables:[empty_table()],base_spa:base_spa,max_phys_bits:max_phys_bits})
+}
+pub fn n_cr3(npt:NptTables)->U64{
+npt.base_spa
+}
+fn table_spa(npt:NptTables,id:Int)->U64{
+npt.base_spa+id.to[U64]()*PAGE_4K
+}
+fn table_id_from_spa(npt:NptTables,spa:U64)->Res[Int,Str]{
+if spa<npt.base_spa{
+return err("table spa below pool base")
+}
+let diff=spa-npt.base_spa
+if(diff&(PAGE_4K-1))!=0{
+return err("unaligned table spa")
+}
+let id=(diff>>12).to[Int]()
+if id<0 or id>=npt.tables.len(){
+return err("table id out of range")
+}
+ok(id)
+}
+fn ensure_next(mut npt:NptTables,parent_id:Int,idx:Int)->Res[Int,Str]{
+let cur=npt.tables[parent_id][idx]
+if(cur&NPT_PRESENT)!=0{
+if(cur&NPT_HUGE)!=0{
+return err("cannot descend into huge page entry")
+}
+return table_id_from_spa(npt,cur&NPT_ADDR_MASK)
+}
+let new_id=npt.tables.len()
+npt.tables.push(empty_table())
+// Intermediate NPT entries grant P|W|U so leaf entries control final permissions (APM 15.25.5).
+let entry=table_spa(npt,new_id)|NPT_PRESENT|NPT_WRITABLE|NPT_USER
+npt.tables[parent_id][idx]=entry
+ok(new_id)
+}
+pub fn map_4k(mut npt:NptTables,gpa:U64,spa:U64,perms:NptPerms)->Res[(),Str]{
+if(gpa&(PAGE_4K-1))!=0 or(gpa>>48)!=0{
+return err("gpa must be 4 KiB aligned and within 48-bit guest physical space")
+}
+let leaf=make_leaf_entry(spa,perms,PageSize.Size4K)?
+let pdpt_id=ensure_next(mut npt,0,pml4_idx(gpa))?
+let pd_id=ensure_next(mut npt,pdpt_id,pdpt_idx(gpa))?
+let pt_id=ensure_next(mut npt,pd_id,pd_idx(gpa))?
+let i=pt_idx(gpa)
+if(npt.tables[pt_id][i]&NPT_PRESENT)!=0{
+return err("gpa 4 KiB page already mapped")
+}
+npt.tables[pt_id][i]=leaf
+ok(())
+}
+pub fn map_2m(mut npt:NptTables,gpa:U64,spa:U64,perms:NptPerms)->Res[(),Str]{
+if(gpa&(PAGE_2M-1))!=0 or(gpa>>48)!=0{
+return err("gpa must be 2 MiB aligned and within 48-bit guest physical space")
+}
+let leaf=make_leaf_entry(spa,perms,PageSize.Size2M)?
+let pdpt_id=ensure_next(mut npt,0,pml4_idx(gpa))?
+let pd_id=ensure_next(mut npt,pdpt_id,pdpt_idx(gpa))?
+let i=pd_idx(gpa)
+if(npt.tables[pd_id][i]&NPT_PRESENT)!=0{
+return err("gpa 2 MiB range already mapped")
+}
+npt.tables[pd_id][i]=leaf
+ok(())
+}
+pub fn map_1g(mut npt:NptTables,gpa:U64,spa:U64,perms:NptPerms)->Res[(),Str]{
+if(gpa&(PAGE_1G-1))!=0 or(gpa>>48)!=0{
+return err("gpa must be 1 GiB aligned and within 48-bit guest physical space")
+}
+let leaf=make_leaf_entry(spa,perms,PageSize.Size1G)?
+let pdpt_id=ensure_next(mut npt,0,pml4_idx(gpa))?
+let i=pdpt_idx(gpa)
+if(npt.tables[pdpt_id][i]&NPT_PRESENT)!=0{
+return err("gpa 1 GiB range already mapped")
+}
+npt.tables[pdpt_id][i]=leaf
+ok(())
+}
+pub fn unmap_4k(mut npt:NptTables,gpa:U64)->Res[U64,Str]{
+if(gpa&(PAGE_4K-1))!=0 or(gpa>>48)!=0{
+return err("invalid gpa")
+}
+let e4=npt.tables[0][pml4_idx(gpa)]
+if(e4&NPT_PRESENT)==0{
+return err("not mapped")
+}
+let pdpt_id=table_id_from_spa(npt,e4&NPT_ADDR_MASK)?
+let e3=npt.tables[pdpt_id][pdpt_idx(gpa)]
+if(e3&NPT_PRESENT)==0 or(e3&NPT_HUGE)!=0{
+return err("not a 4 KiB mapping")
+}
+let pd_id=table_id_from_spa(npt,e3&NPT_ADDR_MASK)?
+let e2=npt.tables[pd_id][pd_idx(gpa)]
+if(e2&NPT_PRESENT)==0 or(e2&NPT_HUGE)!=0{
+return err("not a 4 KiB mapping")
+}
+let pt_id=table_id_from_spa(npt,e2&NPT_ADDR_MASK)?
+let i=pt_idx(gpa)
+let e1=npt.tables[pt_id][i]
+if(e1&NPT_PRESENT)==0{
+return err("not mapped")
+}
+npt.tables[pt_id][i]=0
+ok(e1&NPT_ADDR_MASK)
+}
+fn make_fault(gpa:U64,access:AccessKind,present:Bool,rsv:Bool)->WalkFault{
+// Per APM 15.25.5 & 15.25.6:
+// - Standard NPT accesses are always treated as user accesses (bit 2 = 1).
+// - Guest PT walks are treated as data writes (bit 1 = 1, bit 33 = 1).
+// - Final GPA accesses set bit 32 = 1.
+var code:U64=NPF_ERR_USER
+if present{
+code=code|NPF_ERR_PRESENT
+}
+if rsv{
+code=code|NPF_ERR_RSV
+}
+match access{
+AccessKind.Read=>{code=code|NPF_ERR_FINAL_GPA}
+AccessKind.Write=>{code=code|NPF_ERR_WRITE|NPF_ERR_FINAL_GPA}
+AccessKind.Execute=>{code=code|NPF_ERR_INSN|NPF_ERR_FINAL_GPA}
+AccessKind.GuestPtWalk=>{code=code|NPF_ERR_WRITE|NPF_ERR_GUEST_PT}
+}
+WalkFault{exitinfo1:code,exitinfo2:gpa,decoded:exitcode.decode_npf(code,gpa)}
+}
+fn has_reserved_phys_bits(entry:U64,max_phys_bits:U32)->Bool{
+if max_phys_bits>=52{
+return false
+}
+let phys=entry&NPT_ADDR_MASK
+let limit=1.to[U64]()<<max_phys_bits.to[U64]()
+phys>=limit
+}
+fn check_leaf_access(gpa:U64,spa:U64,size:PageSize,leaf:U64,eff_w:Bool,eff_x:Bool,eff_u:Bool,access:AccessKind)->Res[WalkHit,WalkFault]{
+// Every standard guest access is treated as a user access at the NPT level (APM 15.25.5).
+if not eff_u{
+return err(make_fault(gpa,access,true,false))
+}
+match access{
+AccessKind.Read=>()
+AccessKind.Write=>{
+if not eff_w{
+return err(make_fault(gpa,access,true,false))
+}
+}
+AccessKind.GuestPtWalk=>{
+if not eff_w{
+return err(make_fault(gpa,access,true,false))
+}
+}
+AccessKind.Execute=>{
+if not eff_x{
+return err(make_fault(gpa,access,true,false))
+}
+}
+}
+ok(WalkHit{spa:spa,page_size:size,leaf_entry:leaf,eff_writable:eff_w,eff_executable:eff_x,eff_user:eff_u})
+}
+/// 4-level NPT hardware table walker (APM 15.25.5 & 15.25.6).
+/// Translates `gpa` -> `WalkHit` or synthesizes an architectural `#VMEXIT(NPF)` `WalkFault`.
+pub fn walk(npt:NptTables,gpa:U64,access:AccessKind)->Res[WalkHit,WalkFault]{
+if(gpa>>48)!=0{
+return err(make_fault(gpa,access,false,false))
+}
+// Level 4: PML4E (PS bit 7 is reserved/MBZ in PML4E)
+let e4=npt.tables[0][pml4_idx(gpa)]
+if(e4&NPT_PRESENT)==0{
+return err(make_fault(gpa,access,false,false))
+}
+if(e4&NPT_HUGE)!=0 or has_reserved_phys_bits(e4,npt.max_phys_bits){
+return err(make_fault(gpa,access,true,true))
+}
+var eff_w=(e4&NPT_WRITABLE)!=0
+var eff_u=(e4&NPT_USER)!=0
+var eff_x=(e4&NPT_NX)==0
+let pdpt_id=match table_id_from_spa(npt,e4&NPT_ADDR_MASK){
+ok(id)=>id
+err(_)=>return err(make_fault(gpa,access,false,false))
+}
+// Level 3: PDPTE (PS=1 -> 1 GiB leaf; bits 29:13 must be zero in 1 GiB leaf)
+let e3=npt.tables[pdpt_id][pdpt_idx(gpa)]
+if(e3&NPT_PRESENT)==0{
+return err(make_fault(gpa,access,false,false))
+}
+if has_reserved_phys_bits(e3,npt.max_phys_bits){
+return err(make_fault(gpa,access,true,true))
+}
+eff_w=eff_w and(e3&NPT_WRITABLE)!=0
+eff_u=eff_u and(e3&NPT_USER)!=0
+eff_x=eff_x and(e3&NPT_NX)==0
+if(e3&NPT_HUGE)!=0{
+if(e3&0x3FFFE000)!=0{
+return err(make_fault(gpa,access,true,true))
+}
+let base=e3&0x000FFFFFC0000000
+let off=gpa&(PAGE_1G-1)
+return check_leaf_access(gpa,base+off,PageSize.Size1G,e3,eff_w,eff_x,eff_u,access)
+}
+let pd_id=match table_id_from_spa(npt,e3&NPT_ADDR_MASK){
+ok(id)=>id
+err(_)=>return err(make_fault(gpa,access,false,false))
+}
+// Level 2: PDE (PS=1 -> 2 MiB leaf; bits 20:13 must be zero in 2 MiB leaf)
+let e2=npt.tables[pd_id][pd_idx(gpa)]
+if(e2&NPT_PRESENT)==0{
+return err(make_fault(gpa,access,false,false))
+}
+if has_reserved_phys_bits(e2,npt.max_phys_bits){
+return err(make_fault(gpa,access,true,true))
+}
+eff_w=eff_w and(e2&NPT_WRITABLE)!=0
+eff_u=eff_u and(e2&NPT_USER)!=0
+eff_x=eff_x and(e2&NPT_NX)==0
+if(e2&NPT_HUGE)!=0{
+if(e2&0x001FE000)!=0{
+return err(make_fault(gpa,access,true,true))
+}
+let base=e2&0x000FFFFFFFE00000
+let off=gpa&(PAGE_2M-1)
+return check_leaf_access(gpa,base+off,PageSize.Size2M,e2,eff_w,eff_x,eff_u,access)
+}
+let pt_id=match table_id_from_spa(npt,e2&NPT_ADDR_MASK){
+ok(id)=>id
+err(_)=>return err(make_fault(gpa,access,false,false))
+}
+// Level 1: PTE (4 KiB leaf)
+let e1=npt.tables[pt_id][pt_idx(gpa)]
+if(e1&NPT_PRESENT)==0{
+return err(make_fault(gpa,access,false,false))
+}
+if has_reserved_phys_bits(e1,npt.max_phys_bits){
+return err(make_fault(gpa,access,true,true))
+}
+eff_w=eff_w and(e1&NPT_WRITABLE)!=0
+eff_u=eff_u and(e1&NPT_USER)!=0
+eff_x=eff_x and(e1&NPT_NX)==0
+let base=e1&NPT_ADDR_MASK
+let off=gpa&(PAGE_4K-1)
+check_leaf_access(gpa,base+off,PageSize.Size4K,e1,eff_w,eff_x,eff_u,access)
+}
+// ---- Deterministic PRNG (xorshift64*) for host differential testing ----
+fn next_rand(s:U64)->U64{
+var x=s
+x=x^(x>>12)
+x=x^(x<<25)
+x=x^(x>>27)
+x
+}
+test"npt 4k, 2m, and 1g mapping and permission enforcement"{
+var npt=new_npt(0x00100000).unwrap()
+map_4k(mut npt,0x00001000,0x00501000,npt_rx()).unwrap()
+map_2m(mut npt,0x00200000,0x00800000,npt_rw()).unwrap()
+map_1g(mut npt,0x40000000,0x80000000,npt_rwx()).unwrap()
+// 4 KiB RX page: Read and Execute ok, Write faults with P=1,W=1,U=1,FINAL=1
+let h4=walk(npt,0x00001234,AccessKind.Execute).unwrap()
+assert h4.spa==0x00501234
+assert h4.page_size==PageSize.Size4K
+let f4=walk(npt,0x00001234,AccessKind.Write).unwrap_err()
+assert f4.decoded.present and f4.decoded.write and f4.decoded.user and f4.decoded.final_gpa
+assert f4.decoded.faulting_gpa==0x00001234
+// 2 MiB RW page: Write ok, Execute faults with P=1,I/D=1,U=1
+let h2=walk(npt,0x00254321,AccessKind.Write).unwrap()
+assert h2.spa==0x00854321
+assert h2.page_size==PageSize.Size2M
+let f2=walk(npt,0x00254321,AccessKind.Execute).unwrap_err()
+assert f2.decoded.present and f2.decoded.insn_fetch and f2.decoded.user
+// 1 GiB RWX page: all accesses succeed
+let h1=walk(npt,0x40123456,AccessKind.GuestPtWalk).unwrap()
+assert h1.spa==0x80123456
+assert h1.page_size==PageSize.Size1G
+// Unmapped page: P=0
+let fu=walk(npt,0x00009000,AccessKind.Read).unwrap_err()
+assert not fu.decoded.present and fu.decoded.final_gpa
+// Non-user leaf fails even for read (APM 15.25.5)
+let sup_only=NptPerms{writable:true,executable:true,user:false,pwt:false,pcd:false}
+map_4k(mut npt,0x00005000,0x00605000,sup_only).unwrap()
+let fs=walk(npt,0x00005000,AccessKind.Read).unwrap_err()
+assert fs.decoded.present and fs.decoded.user
+// Unmap restores not-present fault
+let old_spa=unmap_4k(mut npt,0x00001000).unwrap()
+assert old_spa==0x00501000
+assert walk(npt,0x00001000,AccessKind.Read).is_err()
+}
+test"npt randomized differential oracle against reference map"{
+var npt=new_npt(0x00200000).unwrap()
+// Reference oracle: maps page_index -> (spa, writable, executable, user)
+var ref_spa:Map[U64,U64]=Map.new()
+var ref_w:Map[U64,Bool]=Map.new()
+var ref_x:Map[U64,Bool]=Map.new()
+var ref_u:Map[U64,Bool]=Map.new()
+var seed:U64=0x51C0D5B1CAFEBABE
+var step=0
+while step<500{
+seed=next_rand(seed)
+let page_idx=seed&0xFF
+let gpa=page_idx*PAGE_4K
+let op=(seed>>8)&3
+if op==0 or op==1{
+if not ref_spa.contains(page_idx){
+let spa=0x10000000+((seed>>16)&0xFFF)*PAGE_4K
+let w=((seed>>28)&1)!=0
+let x=((seed>>29)&1)!=0
+let u=((seed>>30)&3)!=0
+let perms=NptPerms{writable:w,executable:x,user:u,pwt:false,pcd:false}
+map_4k(mut npt,gpa,spa,perms).unwrap()
+ref_spa.insert(page_idx,spa)
+ref_w.insert(page_idx,w)
+ref_x.insert(page_idx,x)
+ref_u.insert(page_idx,u)
+}
+}else if op==2{
+if ref_spa.contains(page_idx){
+let removed=unmap_4k(mut npt,gpa).unwrap()
+assert removed==ref_spa[page_idx]
+let _=ref_spa.remove(page_idx)
+let _=ref_w.remove(page_idx)
+let _=ref_x.remove(page_idx)
+let _=ref_u.remove(page_idx)
+}
+}
+// Verify oracle on a random offset within `gpa` for all 4 access kinds
+let off=(seed>>32)&0xFFF
+let probe=gpa+off
+let has=ref_spa.contains(page_idx)
+if not has{
+assert walk(npt,probe,AccessKind.Read).is_err()
+assert walk(npt,probe,AccessKind.Write).is_err()
+assert walk(npt,probe,AccessKind.Execute).is_err()
+assert walk(npt,probe,AccessKind.GuestPtWalk).is_err()
+}else{
+let exp_spa=ref_spa[page_idx]+off
+let w=ref_w[page_idx]
+let x=ref_x[page_idx]
+let u=ref_u[page_idx]
+if u{
+assert walk(npt,probe,AccessKind.Read).unwrap().spa==exp_spa
+if w{
+assert walk(npt,probe,AccessKind.Write).unwrap().spa==exp_spa
+assert walk(npt,probe,AccessKind.GuestPtWalk).unwrap().spa==exp_spa
+}else{
+let fw=walk(npt,probe,AccessKind.Write).unwrap_err()
+assert fw.decoded.present and fw.decoded.write and fw.decoded.final_gpa
+let fg=walk(npt,probe,AccessKind.GuestPtWalk).unwrap_err()
+assert fg.decoded.present and fg.decoded.write and fg.decoded.guest_pt_walk
+}
+if x{
+assert walk(npt,probe,AccessKind.Execute).unwrap().spa==exp_spa
+}else{
+let fx=walk(npt,probe,AccessKind.Execute).unwrap_err()
+assert fx.decoded.present and fx.decoded.insn_fetch
+}
+}else{
+assert walk(npt,probe,AccessKind.Read).unwrap_err().decoded.present
+}
+}
+step+=1
+}
+}

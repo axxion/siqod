@@ -1,0 +1,228 @@
+// AMD-V / SVM MSRs and CPUID Fn8000_000Ah feature decoders.
+// Reference: AMD64 Architecture Programmer's Manual Volume 2 (24593, Rev. 3.40, Jan 2023):
+//   - Section 15.4: Enabling SVM
+//   - Section 15.30.1: VM_CR MSR (C001_0114h)
+//   - Section 15.30.4: VM_HSAVE_PA MSR (C001_0117h)
+//   - Section 15.30.5: TSC Ratio MSR (C000_0104h)
+//   - Section 15.31: SVM-Lock / SVM_KEY MSR (C001_0118h)
+// ---- Architectural MSR numbers ----
+pub const MSR_EFER:U32=0xC0000080
+pub const MSR_TSC_RATIO:U32=0xC0000104
+pub const MSR_VM_CR:U32=0xC0010114
+pub const MSR_IGNNE:U32=0xC0010115
+pub const MSR_SMM_CTL:U32=0xC0010116
+pub const MSR_VM_HSAVE_PA:U32=0xC0010117
+pub const MSR_SVM_KEY:U32=0xC0010118
+pub const MSR_AVIC_DOORBELL:U32=0xC001011B
+// ---- EFER bit definitions (APM Vol 2, Section 3.1.7 & 15.4) ----
+pub const EFER_SCE:U64=0x0001
+pub const EFER_LME:U64=0x0100
+pub const EFER_LMA:U64=0x0400
+pub const EFER_NXE:U64=0x0800
+pub const EFER_SVME:U64=0x1000
+pub const EFER_LMSLE:U64=0x2000
+pub const EFER_FFXSR:U64=0x4000
+pub const EFER_TCE:U64=0x8000
+pub fn efer_has_svme(efer:U64)->Bool{
+(efer&EFER_SVME)!=0
+}
+pub fn efer_set_svme(efer:U64)->U64{
+efer|EFER_SVME
+}
+pub fn efer_clear_svme(efer:U64)->U64{
+efer&~EFER_SVME
+}
+// ---- VM_CR MSR (C001_0114h, APM 15.30.1, Figure 15-27) ----
+pub const VM_CR_DPD:U64=0x01
+pub const VM_CR_R_INIT:U64=0x02
+pub const VM_CR_DIS_A20M:U64=0x04
+pub const VM_CR_LOCK:U64=0x08
+pub const VM_CR_SVMDIS:U64=0x10
+pub const VM_CR_RESERVED_MASK:U64=0xFFFFFFFFFFFFFFE0
+@derive(Eq,Show)
+pub struct VmCr{
+pub dpd:Bool
+pub r_init:Bool
+pub dis_a20m:Bool
+pub lock:Bool
+pub svmdis:Bool
+pub reserved_nonzero:Bool
+}
+pub fn decode_vm_cr(raw:U64)->VmCr{
+VmCr{
+dpd:(raw&VM_CR_DPD)!=0,
+r_init:(raw&VM_CR_R_INIT)!=0,
+dis_a20m:(raw&VM_CR_DIS_A20M)!=0,
+lock:(raw&VM_CR_LOCK)!=0,
+svmdis:(raw&VM_CR_SVMDIS)!=0,
+reserved_nonzero:(raw&VM_CR_RESERVED_MASK)!=0,
+}
+}
+pub fn encode_vm_cr(v:VmCr)->U64{
+var raw:U64=0
+if v.dpd{
+raw=raw|VM_CR_DPD
+}
+if v.r_init{
+raw=raw|VM_CR_R_INIT
+}
+if v.dis_a20m{
+raw=raw|VM_CR_DIS_A20M
+}
+if v.lock{
+raw=raw|VM_CR_LOCK
+}
+if v.svmdis{
+raw=raw|VM_CR_SVMDIS
+}
+raw
+}
+// ---- VM_HSAVE_PA MSR (C001_0117h, APM 15.30.4) ----
+/// Validate a candidate physical address for VM_HSAVE_PA against 4 KiB alignment
+/// and the CPU's maximum physical address width (`max_phys_bits`, e.g. 48 or 52).
+/// APM 15.30.4: writing VM_HSAVE_PA causes #GP if bits 11:0 are non-zero or pa >= 2^MAXPHYADDR.
+pub fn validate_vm_hsave_pa(pa:U64,max_phys_bits:U32)->Res[(),Str]{
+if(pa&0xFFF)!=0{
+return err("VM_HSAVE_PA bits 11:0 must be zero (4 KiB aligned)")
+}
+if max_phys_bits<32 or max_phys_bits>52{
+return err("max_phys_bits out of architectural range [32, 52]")
+}
+if max_phys_bits<64{
+let limit=1.to[U64]()<<max_phys_bits.to[U64]()
+if pa>=limit{
+return err("VM_HSAVE_PA exceeds maximum supported physical address")
+}
+}
+ok(())
+}
+// ---- CPUID Fn8000_000Ah: SVM Revision and Feature Identification ----
+// Reference: APM Vol 2 Rev. 3.40, Sections 15.4, 15.15, 15.16, 15.25, 15.29, 15.31, 15.33.
+// Note: Rev. 3.40 has an internal discrepancy for x2AVIC (Section 15.29.7 says EDX[18],
+// Section 15.29.10 says EDX[14]). We decode bit 18 per Section 15.29.7 and CPUID Vol 3.
+@derive(Eq,Show)
+pub struct SvmFeatures{
+pub svm_rev:U8
+pub nasid:U32
+pub np:Bool
+pub lbr_virt:Bool
+pub svml:Bool
+pub nrips:Bool
+pub tsc_rate_msr:Bool
+pub vmcb_clean:Bool
+pub flush_by_asid:Bool
+pub decode_assists:Bool
+pub pause_filter:Bool
+pub pause_filter_threshold:Bool
+pub avic:Bool
+pub v_vmsave_vmload:Bool
+pub vgif:Bool
+pub gmet:Bool
+pub x2avic:Bool
+pub sss_check:Bool
+pub spec_ctrl:Bool
+pub ro_gpt:Bool
+pub host_mce_override:Bool
+pub tlbi_ctl:Bool
+pub vnmi:Bool
+pub ibs_virt:Bool
+}
+fn bit32(v:U32,n:U32)->Bool{
+((v>>n)&1)!=0
+}
+pub fn decode_svm_features(eax:U32,ebx:U32,edx:U32)->SvmFeatures{
+SvmFeatures{
+svm_rev:(eax&0xFF).to[U8](),
+nasid:ebx,
+np:bit32(edx,0),
+lbr_virt:bit32(edx,1),
+svml:bit32(edx,2),
+nrips:bit32(edx,3),
+tsc_rate_msr:bit32(edx,4),
+vmcb_clean:bit32(edx,5),
+flush_by_asid:bit32(edx,6),
+decode_assists:bit32(edx,7),
+pause_filter:bit32(edx,10),
+pause_filter_threshold:bit32(edx,12),
+avic:bit32(edx,13),
+v_vmsave_vmload:bit32(edx,15),
+vgif:bit32(edx,16),
+gmet:bit32(edx,17),
+x2avic:bit32(edx,18),
+sss_check:bit32(edx,19),
+spec_ctrl:bit32(edx,20),
+ro_gpt:bit32(edx,21),
+host_mce_override:bit32(edx,23),
+tlbi_ctl:bit32(edx,24),
+vnmi:bit32(edx,25),
+ibs_virt:bit32(edx,26),
+}
+}
+/// Decision result of the APM Section 15.4 SVM enabling check.
+@derive(Eq,Show)
+pub enum SvmAvailability{
+NotSupported
+DisabledAtBios
+DisabledUnlockableWithKey
+Available
+}
+/// Evaluate whether SVM can be enabled per APM Vol 2 Section 15.4 pseudocode.
+/// `cpuid_ext1_ecx_svm`: CPUID Fn8000_0001_ECX[SVM] (bit 2).
+pub fn check_svm_availability(cpuid_ext1_ecx_svm:Bool,vm_cr:VmCr,feat:SvmFeatures)->SvmAvailability{
+if not cpuid_ext1_ecx_svm{
+return SvmAvailability.NotSupported
+}
+if not vm_cr.svmdis{
+return SvmAvailability.Available
+}
+if not feat.svml{
+return SvmAvailability.DisabledAtBios
+}
+SvmAvailability.DisabledUnlockableWithKey
+}
+test"vm_cr encode/decode and reserved bits"{
+let raw:U64=VM_CR_LOCK|VM_CR_SVMDIS|VM_CR_DIS_A20M
+let dec=decode_vm_cr(raw)
+assert dec.lock
+assert dec.svmdis
+assert dec.dis_a20m
+assert not dec.dpd
+assert not dec.r_init
+assert not dec.reserved_nonzero
+assert encode_vm_cr(dec)==raw
+let bad=decode_vm_cr(raw|0x20)
+assert bad.reserved_nonzero
+}
+test"vm_hsave_pa validation"{
+assert validate_vm_hsave_pa(0x00100000,48).is_ok()
+assert validate_vm_hsave_pa(0x00100001,48).is_err()
+assert validate_vm_hsave_pa(0x00100800,48).is_err()
+let too_high=1.to[U64]()<<48
+assert validate_vm_hsave_pa(too_high,48).is_err()
+assert validate_vm_hsave_pa(too_high-4096,48).is_ok()
+}
+test"cpuid 8000000Ah feature decode and APM 15.4 availability"{
+// Matches a typical nested SVM host: rev=1, nasid=32768, NP+NRIPS+VMCB_CLEAN+FLUSH_BY_ASID
+let edx:U32=(1<<0)|(1<<3)|(1<<5)|(1<<6)
+let feat=decode_svm_features(1,32768,edx)
+assert feat.svm_rev==1
+assert feat.nasid==32768
+assert feat.np
+assert feat.nrips
+assert feat.vmcb_clean
+assert feat.flush_by_asid
+assert not feat.avic
+assert not feat.decode_assists
+assert check_svm_availability(false,decode_vm_cr(0),feat)==SvmAvailability.NotSupported
+assert check_svm_availability(true,decode_vm_cr(0),feat)==SvmAvailability.Available
+assert check_svm_availability(true,decode_vm_cr(VM_CR_SVMDIS),feat)==SvmAvailability.DisabledAtBios
+let feat_svml=decode_svm_features(1,64,edx|(1<<2))
+assert check_svm_availability(true,decode_vm_cr(VM_CR_SVMDIS),feat_svml)==SvmAvailability.DisabledUnlockableWithKey
+}
+test"efer svme helpers"{
+let efer:U64=EFER_LME|EFER_LMA|EFER_NXE
+assert not efer_has_svme(efer)
+let on=efer_set_svme(efer)
+assert efer_has_svme(on)
+assert efer_clear_svme(on)==efer
+}

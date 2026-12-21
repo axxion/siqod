@@ -1,0 +1,416 @@
+// Live AMD-V / SVM VMRUN smoke test (NPT disabled + NPT enabled).
+// Uses `svm_model` architectural constants (VMCB offsets, intercepts, exit codes, NPT flags)
+// to build a minimal 64-bit guest (`cpuid; vmmcall; hlt`), run VMRUN synchronously via an
+// IDT[6] (#UD) ring-0 trampoline triggered by `x86.ud2()` on the firmware stack, log
+// EXITCODE / EXITINFO1 / EXITINFO2 / NRIP to serial, and return cleanly to main.sq.
+use std.serial
+use std.uefi
+use std.x86
+use svm_model.exitcode
+use svm_model.msr
+use svm_model.npt
+use svm_model.vmcb
+// Pre-allocated physical pages passed from main.sq before ExitBootServices.
+pub struct SmokePages{
+pub vmcb_pa:U64
+pub hsave_pa:U64
+pub stub_pa:U64
+pub guest_code_pa:U64
+pub guest_stack_pa:U64
+pub npt_pool_pa:U64
+pub dtr_buf:U64
+pub ok:Bool
+}
+fn zero_pages(addr:U64,pages:Int)!unsafe!noalloc{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(addr)
+let count=pages*512
+var i:Int=0
+while i<count{
+p.offset(i).write(0)
+i+=1
+}
+}
+}
+/// Allocate all 4 KiB-aligned pages needed for the VMRUN smoke test before ExitBootServices.
+pub fn alloc_pages(hsave_pa:U64)->SmokePages!unsafe{
+unsafe{
+var sp=SmokePages{
+vmcb_pa:0,
+hsave_pa:hsave_pa,
+stub_pa:0,
+guest_code_pa:0,
+guest_stack_pa:0,
+npt_pool_pa:0,
+dtr_buf:0,
+ok:false,
+}
+match uefi.allocate_pages(1,uefi.LOADER_DATA){
+ok(a)=>{sp.vmcb_pa=a}
+err(_)=>{return sp}
+}
+match uefi.allocate_pages(1,uefi.LOADER_CODE){
+ok(a)=>{sp.stub_pa=a}
+err(_)=>{return sp}
+}
+match uefi.allocate_pages(1,uefi.LOADER_CODE){
+ok(a)=>{sp.guest_code_pa=a}
+err(_)=>{return sp}
+}
+match uefi.allocate_pages(1,uefi.LOADER_DATA){
+ok(a)=>{sp.guest_stack_pa=a}
+err(_)=>{return sp}
+}
+// 6 contiguous pages for NPT: 1 PML4 + 1 PDPT + 4 PDs (2 MiB identity map of 0..4 GiB).
+match uefi.allocate_pages(6,uefi.LOADER_DATA){
+ok(a)=>{sp.npt_pool_pa=a}
+err(_)=>{return sp}
+}
+let dtr:Ptr[U8]=Ptr.alloc(32)
+sp.dtr_buf=dtr.addr()
+zero_pages(sp.vmcb_pa,1)
+zero_pages(sp.stub_pa,1)
+zero_pages(sp.guest_code_pa,1)
+zero_pages(sp.guest_stack_pa,1)
+zero_pages(sp.npt_pool_pa,6)
+sp.ok=true
+sp
+}
+}
+fn write_hex64(v:U64)!ring0!unsafe!noalloc{
+serial.write("0x")
+serial.hex(v)
+}
+fn mem_w8(base:U64,off:Int,val:U8)!unsafe!noalloc{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(base.wrap_add(off.to[U64]()))
+p.write(val)
+}
+}
+fn mem_w16(base:U64,off:Int,val:U16)!unsafe!noalloc{
+unsafe{
+let p:Ptr[U16]=Ptr.from_addr(base.wrap_add(off.to[U64]()))
+p.write(val)
+}
+}
+fn mem_w32(base:U64,off:Int,val:U32)!unsafe!noalloc{
+unsafe{
+let p:Ptr[U32]=Ptr.from_addr(base.wrap_add(off.to[U64]()))
+p.write(val)
+}
+}
+fn mem_w64(base:U64,off:Int,val:U64)!unsafe!noalloc{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(base.wrap_add(off.to[U64]()))
+p.write(val)
+}
+}
+fn mem_r64(base:U64,off:Int)->U64!unsafe!noalloc{
+unsafe{
+let p:Ptr[U64]=Ptr.from_addr(base.wrap_add(off.to[U64]()))
+p.read()
+}
+}
+fn write_seg(vmcb_pa:U64,off:Int,sel:U16,attr:U16,limit:U32,base:U64)!unsafe!noalloc{
+mem_w16(vmcb_pa,off,sel)
+mem_w16(vmcb_pa,off+2,attr)
+mem_w32(vmcb_pa,off+4,limit)
+mem_w64(vmcb_pa,off+8,base)
+}
+/// Build a 4-level Nested Page Table (2 MiB pages, identity-mapping 0..4 GiB with P|W|U)
+/// in the 6 pre-allocated pages starting at `pool_pa`.
+fn build_identity_npt_4g(pool_pa:U64)!unsafe!noalloc{
+let pml4_pa=pool_pa
+let pdpt_pa=pool_pa.wrap_add(4096)
+let pd0_pa=pool_pa.wrap_add(8192)
+let inter_flags=npt.NPT_PRESENT|npt.NPT_WRITABLE|npt.NPT_USER
+let leaf_flags=npt.NPT_PRESENT|npt.NPT_WRITABLE|npt.NPT_USER|npt.NPT_HUGE
+mem_w64(pml4_pa,0,pdpt_pa|inter_flags)
+var g:Int=0
+while g<4{
+let pd_pa=pd0_pa.wrap_add((g*4096).to[U64]())
+mem_w64(pdpt_pa,g*8,pd_pa|inter_flags)
+var i:Int=0
+while i<512{
+let spa=(g.to[U64]()<<30)|(i.to[U64]()<<21)
+mem_w64(pd_pa,i*8,spa|leaf_flags)
+i+=1
+}
+g+=1
+}
+}
+/// Emit 64-bit guest code: `cpuid (0F A2); vmmcall (0F 01 D9); hlt (F4); jmp $ (EB FE)`.
+fn emit_guest_code(guest_pa:U64)!unsafe!noalloc{
+mem_w8(guest_pa,0,0x0F)
+mem_w8(guest_pa,1,0xA2)
+mem_w8(guest_pa,2,0x0F)
+mem_w8(guest_pa,3,0x01)
+mem_w8(guest_pa,4,0xD9)
+mem_w8(guest_pa,5,0xF4)
+mem_w8(guest_pa,6,0xEB)
+mem_w8(guest_pa,7,0xFE)
+}
+/// Emit an IDT[6] (#UD) interrupt handler stub that saves all 15 GPRs on the firmware stack,
+/// executes `clgi; vmrun rax; stgi`, restores all 15 GPRs, skips the 2-byte `ud2`, and `iretq`s.
+fn emit_vmrun_ud_stub(stub_pa:U64,vmcb_pa:U64)!unsafe!noalloc{
+var o:Int=0
+// push rax, rcx, rdx, rbx, rbp, rsi, rdi
+mem_w8(stub_pa,o,0x50)
+o+=1
+mem_w8(stub_pa,o,0x51)
+o+=1
+mem_w8(stub_pa,o,0x52)
+o+=1
+mem_w8(stub_pa,o,0x53)
+o+=1
+mem_w8(stub_pa,o,0x55)
+o+=1
+mem_w8(stub_pa,o,0x56)
+o+=1
+mem_w8(stub_pa,o,0x57)
+o+=1
+// push r8..r15
+var r:U8=0
+while r<8{
+mem_w8(stub_pa,o,0x41)
+o+=1
+mem_w8(stub_pa,o,0x50+r)
+o+=1
+r=r.wrap_add(1)
+}
+// mov rax, imm64_vmcb_pa (48 B8 <u64>)
+mem_w8(stub_pa,o,0x48)
+o+=1
+mem_w8(stub_pa,o,0xB8)
+o+=1
+mem_w64(stub_pa,o,vmcb_pa)
+o+=8
+// clgi (0F 01 DD)
+mem_w8(stub_pa,o,0x0F)
+o+=1
+mem_w8(stub_pa,o,0x01)
+o+=1
+mem_w8(stub_pa,o,0xDD)
+o+=1
+// vmrun rax (0F 01 D8)
+mem_w8(stub_pa,o,0x0F)
+o+=1
+mem_w8(stub_pa,o,0x01)
+o+=1
+mem_w8(stub_pa,o,0xD8)
+o+=1
+// stgi (0F 01 DC)
+mem_w8(stub_pa,o,0x0F)
+o+=1
+mem_w8(stub_pa,o,0x01)
+o+=1
+mem_w8(stub_pa,o,0xDC)
+o+=1
+// pop r15..r8
+var p:U8=7
+while true{
+mem_w8(stub_pa,o,0x41)
+o+=1
+mem_w8(stub_pa,o,0x58+p)
+o+=1
+if p==0{
+break
+}
+p=p.wrap_sub(1)
+}
+// pop rdi, rsi, rbp, rbx, rdx, rcx, rax
+mem_w8(stub_pa,o,0x5F)
+o+=1
+mem_w8(stub_pa,o,0x5E)
+o+=1
+mem_w8(stub_pa,o,0x5D)
+o+=1
+mem_w8(stub_pa,o,0x5B)
+o+=1
+mem_w8(stub_pa,o,0x5A)
+o+=1
+mem_w8(stub_pa,o,0x59)
+o+=1
+mem_w8(stub_pa,o,0x58)
+o+=1
+// add qword ptr [rsp], 2 (skip 2-byte `ud2`)
+mem_w8(stub_pa,o,0x48)
+o+=1
+mem_w8(stub_pa,o,0x83)
+o+=1
+mem_w8(stub_pa,o,0x04)
+o+=1
+mem_w8(stub_pa,o,0x24)
+o+=1
+mem_w8(stub_pa,o,0x02)
+o+=1
+// iretq (48 CF)
+mem_w8(stub_pa,o,0x48)
+o+=1
+mem_w8(stub_pa,o,0xCF)
+}
+/// Populate the VMCB at `vmcb_pa` for a 64-bit long-mode guest starting at `guest_rip`.
+fn setup_vmcb(vmcb_pa:U64,guest_rip:U64,guest_rsp:U64,enable_npt:Bool,npt_cr3:U64,dtr_buf:U64)!ring0!unsafe!noalloc{
+unsafe{
+zero_pages(vmcb_pa,1)
+mem_w32(vmcb_pa,vmcb.CTRL_INTERCEPT_VEC3,vmcb.INTERCEPT_CPUID|vmcb.INTERCEPT_HLT)
+mem_w32(vmcb_pa,vmcb.CTRL_INTERCEPT_VEC4,vmcb.INTERCEPT_VMRUN|vmcb.INTERCEPT_VMMCALL)
+mem_w32(vmcb_pa,vmcb.CTRL_GUEST_ASID,1)
+mem_w8(vmcb_pa,vmcb.CTRL_TLB_CONTROL,vmcb.TLB_CTRL_FLUSH_ALL)
+mem_w32(vmcb_pa,vmcb.CTRL_VMCB_CLEAN,vmcb.VMCB_CLEAN_NONE)
+if enable_npt{
+mem_w64(vmcb_pa,vmcb.CTRL_NP_ENABLE,vmcb.NP_CTRL_NP_ENABLE)
+mem_w64(vmcb_pa,vmcb.CTRL_N_CR3,npt_cr3)
+}else{
+mem_w64(vmcb_pa,vmcb.CTRL_NP_ENABLE,0)
+mem_w64(vmcb_pa,vmcb.CTRL_N_CR3,0)
+}
+let cs=x86.read_cs()
+let ss=x86.read_ss()
+let ds=x86.read_ds()
+let es=x86.read_es()
+write_seg(vmcb_pa,vmcb.STATE_CS,cs,vmcb.SEG_ATTR_CODE64_R0,0xFFFFFFFF,0)
+write_seg(vmcb_pa,vmcb.STATE_SS,ss,vmcb.SEG_ATTR_DATA64_R0,0xFFFFFFFF,0)
+write_seg(vmcb_pa,vmcb.STATE_DS,ds,vmcb.SEG_ATTR_DATA64_R0,0xFFFFFFFF,0)
+write_seg(vmcb_pa,vmcb.STATE_ES,es,vmcb.SEG_ATTR_DATA64_R0,0xFFFFFFFF,0)
+let dtr_ptr:Ptr[x86.Dtr]=Ptr.from_addr(dtr_buf)
+x86.sgdt(dtr_ptr)
+let gdtr_lim=dtr_ptr.read().limit.to[U32]()
+let gdtr_base=dtr_ptr.read().base
+write_seg(vmcb_pa,vmcb.STATE_GDTR,0,0,gdtr_lim,gdtr_base)
+x86.sidt(dtr_ptr)
+let idtr_lim=dtr_ptr.read().limit.to[U32]()
+let idtr_base=dtr_ptr.read().base
+write_seg(vmcb_pa,vmcb.STATE_IDTR,0,0,idtr_lim,idtr_base)
+mem_w8(vmcb_pa,vmcb.STATE_CPL,0)
+mem_w64(vmcb_pa,vmcb.STATE_EFER,x86.rdmsr(msr.MSR_EFER))
+mem_w64(vmcb_pa,vmcb.STATE_CR0,x86.read_cr0())
+mem_w64(vmcb_pa,vmcb.STATE_CR3,x86.read_cr3())
+mem_w64(vmcb_pa,vmcb.STATE_CR4,x86.read_cr4())
+mem_w64(vmcb_pa,vmcb.STATE_DR6,0xFFFF0FF0)
+mem_w64(vmcb_pa,vmcb.STATE_DR7,0x00000400)
+mem_w64(vmcb_pa,vmcb.STATE_RFLAGS,0x00000002)
+mem_w64(vmcb_pa,vmcb.STATE_RIP,guest_rip)
+mem_w64(vmcb_pa,vmcb.STATE_RSP,guest_rsp)
+mem_w64(vmcb_pa,vmcb.STATE_RAX,0)
+mem_w64(vmcb_pa,vmcb.STATE_G_PAT,0x0007040600070406)
+}
+}
+fn print_exitcode_tag(code:U64)!ring0!unsafe!noalloc{
+if code==exitcode.VMEXIT_CPUID{
+serial.write("VMEXIT_CPUID")
+}else if code==exitcode.VMEXIT_VMMCALL{
+serial.write("VMEXIT_VMMCALL")
+}else if code==exitcode.VMEXIT_HLT{
+serial.write("VMEXIT_HLT")
+}else if code==exitcode.VMEXIT_NPF{
+serial.write("VMEXIT_NPF")
+}else if code==exitcode.VMEXIT_INVALID{
+serial.write("VMEXIT_INVALID")
+}else if code==exitcode.VMEXIT_SHUTDOWN{
+serial.write("VMEXIT_SHUTDOWN")
+}else{
+serial.write("VMEXIT_OTHER")
+}
+}
+fn run_sequence(sp:SmokePages,enable_npt:Bool)->U64!ring0!unsafe!noalloc{
+unsafe{
+let guest_stack_top=sp.guest_stack_pa.wrap_add(4088)
+setup_vmcb(sp.vmcb_pa,sp.guest_code_pa,guest_stack_top,enable_npt,sp.npt_pool_pa,sp.dtr_buf)
+var passed:U64=0
+var step:U64=0
+while step<3{
+// Synchronously invoke VMRUN via IDT[6] (#UD) trampoline.
+x86.ud2()
+let code=mem_r64(sp.vmcb_pa,vmcb.CTRL_EXITCODE)
+let info1=mem_r64(sp.vmcb_pa,vmcb.CTRL_EXITINFO1)
+let info2=mem_r64(sp.vmcb_pa,vmcb.CTRL_EXITINFO2)
+let nrip=mem_r64(sp.vmcb_pa,vmcb.CTRL_NRIP)
+let rip=mem_r64(sp.vmcb_pa,vmcb.STATE_RIP)
+serial.write("vmrun_smoke.mode=")
+serial.write(if enable_npt{"NPT_ON"}else{"NPT_OFF"})
+serial.write(" step=")
+serial.dec(step)
+serial.write(" exitcode=")
+write_hex64(code)
+serial.write("(")
+print_exitcode_tag(code)
+serial.write(") info1=")
+write_hex64(info1)
+serial.write(" info2=")
+write_hex64(info2)
+serial.write(" rip=")
+write_hex64(rip)
+serial.write(" nrip=")
+write_hex64(nrip)
+serial.newline()
+let expected=if step==0{
+exitcode.VMEXIT_CPUID
+}else if step==1{
+exitcode.VMEXIT_VMMCALL
+}else{
+exitcode.VMEXIT_HLT
+}
+if code!=expected{
+break
+}
+passed=passed.wrap_add(1)
+let fallback_len:U64=if step==0{
+2
+}else if step==1{
+3
+}else{
+1
+}
+let next_rip=if nrip!=0{nrip}else{rip.wrap_add(fallback_len)}
+mem_w64(sp.vmcb_pa,vmcb.STATE_RIP,next_rip)
+mem_w32(sp.vmcb_pa,vmcb.CTRL_VMCB_CLEAN,vmcb.VMCB_CLEAN_NONE)
+mem_w8(sp.vmcb_pa,vmcb.CTRL_TLB_CONTROL,vmcb.TLB_CTRL_DO_NOTHING)
+step=step.wrap_add(1)
+}
+passed
+}
+}
+/// Entry point called from `main.sq` while EFER.SVME is enabled.
+/// Installs the IDT[6] VMRUN stub, runs both NPT_OFF and NPT_ON sequences, restores VM_HSAVE_PA,
+/// and returns cleanly so `main.sq` restores EFER.SVME and exits.
+pub fn run_smoke(idt:x86.Idt,sp:SmokePages,orig_hsave:U64,have_orig_hsave:Bool,has_np:Bool)!ring0!unsafe!noalloc{
+unsafe{
+if not sp.ok or sp.hsave_pa==0{
+serial.write("vmrun_smoke=SKIPPED(pages_unavailable)\n")
+return
+}
+serial.write("=== VMRUN SMOKE START ===\n")
+serial.write("vmrun_smoke.vmcb_pa=")
+write_hex64(sp.vmcb_pa)
+serial.write(" guest_code_pa=")
+write_hex64(sp.guest_code_pa)
+serial.write(" npt_cr3=")
+write_hex64(sp.npt_pool_pa)
+serial.newline()
+x86.wrmsr(msr.MSR_VM_HSAVE_PA,sp.hsave_pa)
+build_identity_npt_4g(sp.npt_pool_pa)
+emit_guest_code(sp.guest_code_pa)
+emit_vmrun_ud_stub(sp.stub_pa,sp.vmcb_pa)
+// Install IDT[6] (#UD) pointing to our synchronous VMRUN trampoline.
+idt.set(6,sp.stub_pa,x86.read_cs(),0,x86.GATE_INTERRUPT,0)
+let npt_off_ok=run_sequence(sp,false)
+let npt_on_ok=if has_np{
+run_sequence(sp,true)
+}else{
+serial.write("vmrun_smoke.mode=NPT_ON SKIPPED(np=0)\n")
+0
+}
+// Clear IDT[6] and restore VM_HSAVE_PA.
+idt.clear(6)
+if have_orig_hsave{
+x86.wrmsr(msr.MSR_VM_HSAVE_PA,orig_hsave)
+}
+serial.write("vmrun_smoke.summary: npt_off_exits=")
+serial.dec(npt_off_ok)
+serial.write("/3 npt_on_exits=")
+serial.dec(npt_on_ok)
+serial.write("/3\n")
+serial.write("=== VMRUN SMOKE DONE ===\n")
+}
+}

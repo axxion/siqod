@@ -3,7 +3,7 @@
 //! `os/libs` in a scratch directory (a run writes `target/` next to the package, and the tree stays clean). A package that fails is named
 //! in the message with the last lines of its output. The packages the host cannot test are listed in `NOT_ON_HOST` and the ones that only native code can test in `NATIVE_ONLY`, each with its reason:
 //! the first list is checked both ways, so a package that no longer needs its entry (it is green) or whose entry has no package fails too, and
-//! nothing is left out silently. The three newest libraries (`dxil`, `venus`, `d3d_model`) also run natively (`siq test --native`).
+//! nothing is left out silently. The four newest libraries (`dxil`, `venus`, `d3d_model`, `svm_model`) also run natively (`siq test --native`).
 
 mod common;
 
@@ -17,7 +17,7 @@ const NOT_ON_HOST: &[(&str, &str)] = &[];
 const NATIVE_ONLY: &[(&str, &str)] = &[("fs", "the crash-injection tests of the persistent store run millions of simulated block operations")];
 
 /// Packages whose tests also run as native code.
-const ALSO_NATIVE: &[&str] = &["dxil", "venus", "d3d_model"];
+const ALSO_NATIVE: &[&str] = &["dxil", "venus", "d3d_model", "svm_model"];
 
 fn packages() -> Vec<(String, PathBuf)> {
     let dir = common::root().join("os/libs");

@@ -1,0 +1,385 @@
+// VMRUN canonicalization and consistency checker.
+// Reference: AMD64 Architecture Programmer's Manual Volume 2 (24593, Rev. 3.40, Jan 2023):
+//   - Section 15.5.1: Canonicalization and Consistency Checks (pp. 505-506)
+//   - Section 15.16: TLB Control
+//   - Section 15.20: Event Injection
+//   - Section 15.25.3: Nested Page Table CR3 (nCR3)
+use pkg.msr
+use pkg.vmcb
+// ---- Control register bit constants ----
+pub const CR0_PE:U64=0x00000001
+pub const CR0_WP:U64=0x00010000
+pub const CR0_NW:U64=0x20000000
+pub const CR0_CD:U64=0x40000000
+pub const CR0_PG:U64=0x80000000
+pub const CR4_PAE:U64=0x00000020
+pub const CR4_CET:U64=0x00800000
+// Architectural defined EFER bits (APM Vol 2 Rev 3.40):
+//   0:SCE, 8:LME, 10:LMA, 11:NXE, 12:SVME, 13:LMSLE, 14:FFXSR, 15:TCE,
+//   17:MCOMMIT, 18:INTWB, 20:UAIE, 21:AIBRSE. All other bits are MBZ.
+pub const EFER_VALID_MASK:U64=0x0036FD01
+// Architectural defined CR4 bits (APM Vol 2 Rev 3.40):
+//   0..11, 16..18, 20..23 (VME..OSXMMEXCPT, FSGSBASE, PCIDE, OSXSAVE, SMEP, SMAP, PKE, CET).
+// Note: exact supported subset is CPUID-dependent; we flag bits outside the architectural superset.
+pub const CR4_VALID_MASK:U64=0x00F70FFF
+// S_CET reserved bits: [9:6] and [63:12] (APM Vol 2 Section 15.5.1 / CET).
+pub const S_CET_RESERVED_MASK:U64=0xFFFFFFFFFFFFF3C0
+// CS attribute bit masks in VMCB compact 12-bit segment attribute format (APM Table B-3):
+//   bit 9 = L (64-bit long mode), bit 10 = D (default operand size 32-bit).
+pub const CS_ATTR_L:U16=0x0200
+pub const CS_ATTR_D:U16=0x0400
+// IOPM is 12 KiB (3 pages); MSRPM is 8 KiB (2 pages) (APM 15.10.1, 15.10.2).
+pub const IOPM_SIZE:U64=12288
+pub const MSRPM_SIZE:U64=8192
+@derive(Eq,Show)
+pub enum RuleId{
+EferSvmeZero
+Cr0CdZeroNwSet
+Cr0HighBitsSet
+Cr3MbzSet
+Cr4MbzSet
+Dr6HighBitsSet
+Dr7HighBitsSet
+EferMbzSet
+LongModeUnsupported
+LongModeNoPae
+LongModeNoPe
+LongModeCsLAndD
+VmrunInterceptClear
+IopmOutOfRange
+MsrpmOutOfRange
+IllegalEventInj
+AsidZero
+AsidOutOfRange
+SCetReservedBits
+Cr4CetWithoutCr0Wp
+NCr3OutOfRange
+GPatInvalid
+InvalidTlbControl
+}
+@derive(Eq,Show)
+pub struct Violation{
+pub rule:RuleId
+pub message:Str
+pub apm_ref:Str
+}
+@derive(Eq,Show)
+pub struct CheckConfig{
+pub max_phys_bits:U32
+pub nasid:U32
+pub long_mode_supported:Bool
+}
+pub fn default_config()->CheckConfig{
+CheckConfig{max_phys_bits:48,nasid:0,long_mode_supported:true}
+}
+fn phys_limit(max_phys_bits:U32)->U64{
+if max_phys_bits>=64{
+0xFFFFFFFFFFFFFFFF
+}else{
+1.to[U64]()<<max_phys_bits.to[U64]()
+}
+}
+fn check_event_inj_rule(raw:U64)->Bool{
+let ev=vmcb.decode_event_inj(raw)
+if not ev.valid{
+return true
+}
+if vmcb.event_inj_reserved_bits(raw)!=0{
+return false
+}
+if not vmcb.is_valid_event_type(ev.kind){
+return false
+}
+if ev.kind==vmcb.EVENT_TYPE_EXCEPTION{
+if ev.vector>=32 or ev.vector==2{
+return false
+}
+}
+true
+}
+fn is_valid_g_pat(pat:U64)->Bool{
+// Each of the 8 PAT entries (bytes 0..7) must have bits 7:3 = 0 and type in {0,1,4,5,6,7} (APM 7.8.1 & 15.25.4).
+var i:U64=0
+while i<8{
+let b=(pat>>(i*8))&0xFF
+if(b&0xF8)!=0{
+return false
+}
+if b==2 or b==3{
+return false
+}
+i+=1
+}
+true
+}
+/// Check a VMCB against AMD64 APM Vol 2 Section 15.5.1 VMRUN consistency rules
+/// using default host parameters (MAXPHYADDR=48, long mode supported).
+pub fn check_vmcb(v:vmcb.Vmcb)->List[Violation]{
+check_vmcb_with_config(v,default_config())
+}
+/// Check a VMCB against AMD64 APM Vol 2 Section 15.5.1 VMRUN consistency rules
+/// with explicit processor limits (`max_phys_bits`, `nasid`, `long_mode_supported`).
+pub fn check_vmcb_with_config(v:vmcb.Vmcb,cfg:CheckConfig)->List[Violation]{
+var out:List[Violation]=[]
+let efer=vmcb.get_u64(v,vmcb.STATE_EFER)
+let cr0=vmcb.get_u64(v,vmcb.STATE_CR0)
+let cr3=vmcb.get_u64(v,vmcb.STATE_CR3)
+let cr4=vmcb.get_u64(v,vmcb.STATE_CR4)
+let dr6=vmcb.get_u64(v,vmcb.STATE_DR6)
+let dr7=vmcb.get_u64(v,vmcb.STATE_DR7)
+let cs=vmcb.get_seg(v,vmcb.STATE_CS)
+let s_cet=vmcb.get_u64(v,vmcb.STATE_S_CET)
+let vec3=vmcb.get_u32(v,vmcb.CTRL_INTERCEPT_VEC3)
+let vec4=vmcb.get_u32(v,vmcb.CTRL_INTERCEPT_VEC4)
+let iopm_pa=vmcb.get_u64(v,vmcb.CTRL_IOPM_BASE_PA)
+let msrpm_pa=vmcb.get_u64(v,vmcb.CTRL_MSRPM_BASE_PA)
+let asid=vmcb.get_u32(v,vmcb.CTRL_GUEST_ASID)
+let tlb_ctrl=vmcb.get_u8(v,vmcb.CTRL_TLB_CONTROL)
+let eventinj=vmcb.get_u64(v,vmcb.CTRL_EVENTINJ)
+let np_ctrl=vmcb.get_u64(v,vmcb.CTRL_NP_ENABLE)
+let n_cr3=vmcb.get_u64(v,vmcb.CTRL_N_CR3)
+let plim=phys_limit(cfg.max_phys_bits)
+// 1. EFER.SVME is zero.
+if(efer&msr.EFER_SVME)==0{
+out.push(Violation{rule:RuleId.EferSvmeZero,message:"guest EFER.SVME must be 1",apm_ref:"15.5.1"})
+}
+// 2. CR0.CD is zero and CR0.NW is set.
+if(cr0&CR0_CD)==0 and(cr0&CR0_NW)!=0{
+out.push(Violation{rule:RuleId.Cr0CdZeroNwSet,message:"CR0.CD=0 with CR0.NW=1 is illegal",apm_ref:"15.5.1"})
+}
+// 3. CR0[63:32] are not zero.
+if(cr0>>32)!=0{
+out.push(Violation{rule:RuleId.Cr0HighBitsSet,message:"CR0[63:32] must be zero",apm_ref:"15.5.1"})
+}
+// 4. Any MBZ bit of CR3 is set.
+let lme=(efer&msr.EFER_LME)!=0
+let pg=(cr0&CR0_PG)!=0
+let pae=(cr4&CR4_PAE)!=0
+let cr3_bad=if lme and pg{
+cr3>=plim
+}else if pg and pae{
+(cr3>>32)!=0 or(cr3&0x1F)!=0
+}else{
+(cr3>>32)!=0
+}
+if cr3_bad{
+out.push(Violation{rule:RuleId.Cr3MbzSet,message:"CR3 has MBZ bits set for guest paging mode",apm_ref:"15.5.1"})
+}
+// 5. Any MBZ bit of CR4 is set.
+if(cr4&~CR4_VALID_MASK)!=0{
+out.push(Violation{rule:RuleId.Cr4MbzSet,message:"CR4 has reserved/MBZ bits set",apm_ref:"15.5.1"})
+}
+// 6. DR6[63:32] are not zero.
+if(dr6>>32)!=0{
+out.push(Violation{rule:RuleId.Dr6HighBitsSet,message:"DR6[63:32] must be zero",apm_ref:"15.5.1"})
+}
+// 7. DR7[63:32] are not zero.
+if(dr7>>32)!=0{
+out.push(Violation{rule:RuleId.Dr7HighBitsSet,message:"DR7[63:32] must be zero",apm_ref:"15.5.1"})
+}
+// 8. Any MBZ bit of EFER is set.
+if(efer&~EFER_VALID_MASK)!=0{
+out.push(Violation{rule:RuleId.EferMbzSet,message:"EFER has reserved/MBZ bits set",apm_ref:"15.5.1"})
+}
+// 9. EFER.LMA or EFER.LME non-zero when processor does not support long mode.
+let lma=(efer&msr.EFER_LMA)!=0
+if(lma or lme)and not cfg.long_mode_supported{
+out.push(Violation{rule:RuleId.LongModeUnsupported,message:"EFER.LME/LMA set on non-long-mode CPU",apm_ref:"15.5.1"})
+}
+// 10. EFER.LME and CR0.PG both set and CR4.PAE is zero.
+if lme and pg and not pae{
+out.push(Violation{rule:RuleId.LongModeNoPae,message:"EFER.LME=1 and CR0.PG=1 require CR4.PAE=1",apm_ref:"15.5.1"})
+}
+// 11. EFER.LME and CR0.PG both non-zero and CR0.PE is zero.
+let pe=(cr0&CR0_PE)!=0
+if lme and pg and not pe{
+out.push(Violation{rule:RuleId.LongModeNoPe,message:"EFER.LME=1 and CR0.PG=1 require CR0.PE=1",apm_ref:"15.5.1"})
+}
+// 12. EFER.LME, CR0.PG, CR4.PAE, CS.L, and CS.D are all non-zero.
+let cs_l=(cs.attrib&CS_ATTR_L)!=0
+let cs_d=(cs.attrib&CS_ATTR_D)!=0
+if lme and pg and pae and cs_l and cs_d{
+out.push(Violation{rule:RuleId.LongModeCsLAndD,message:"CS.L=1 and CS.D=1 simultaneously in long mode",apm_ref:"15.5.1"})
+}
+// 13. The VMRUN intercept bit is clear.
+if(vec4&vmcb.INTERCEPT_VMRUN)==0{
+out.push(Violation{rule:RuleId.VmrunInterceptClear,message:"VMRUN intercept bit (vec4[0]) must be 1",apm_ref:"15.5.1"})
+}
+// 14. MSR or IOIO intercept tables extend to >= MAXPHYADDR.
+if(vec3&vmcb.INTERCEPT_IOIO_PROT)!=0{
+let iopm_aligned=iopm_pa&~0xFFF
+if iopm_aligned>=plim or(plim-iopm_aligned)<IOPM_SIZE{
+out.push(Violation{rule:RuleId.IopmOutOfRange,message:"IOPM table extends at or beyond MAXPHYADDR",apm_ref:"15.5.1"})
+}
+}
+if(vec3&vmcb.INTERCEPT_MSR_PROT)!=0{
+let msrpm_aligned=msrpm_pa&~0xFFF
+if msrpm_aligned>=plim or(plim-msrpm_aligned)<MSRPM_SIZE{
+out.push(Violation{rule:RuleId.MsrpmOutOfRange,message:"MSRPM table extends at or beyond MAXPHYADDR",apm_ref:"15.5.1"})
+}
+}
+// 15. Illegal event injection.
+if not check_event_inj_rule(eventinj){
+out.push(Violation{rule:RuleId.IllegalEventInj,message:"EVENTINJ has invalid type, vector, or reserved bits",apm_ref:"15.5.1/15.20"})
+}
+// 16. ASID is equal to zero (or >= NASID if NASID is known).
+if asid==0{
+out.push(Violation{rule:RuleId.AsidZero,message:"guest ASID must be non-zero (0 is reserved for host)",apm_ref:"15.5.1/15.16"})
+}else if cfg.nasid>0 and asid>=cfg.nasid{
+out.push(Violation{rule:RuleId.AsidOutOfRange,message:"guest ASID must be < CPUID 8000000Ah EBX (NASID)",apm_ref:"15.5.1"})
+}
+// 17. Any reserved bit is set in S_CET.
+if(s_cet&S_CET_RESERVED_MASK)!=0{
+out.push(Violation{rule:RuleId.SCetReservedBits,message:"S_CET has reserved bits set",apm_ref:"15.5.1"})
+}
+// 18. CR4.CET=1 when CR0.WP=0.
+if(cr4&CR4_CET)!=0 and(cr0&CR0_WP)==0{
+out.push(Violation{rule:RuleId.Cr4CetWithoutCr0Wp,message:"CR4.CET=1 requires CR0.WP=1",apm_ref:"15.5.1"})
+}
+// 19. Nested paging nCR3 and G_PAT checks when NP_ENABLE=1 (APM 15.25.4).
+if(np_ctrl&vmcb.NP_CTRL_NP_ENABLE)!=0{
+if n_cr3>=plim{
+out.push(Violation{rule:RuleId.NCr3OutOfRange,message:"N_CR3 exceeds MAXPHYADDR with NP_ENABLE=1",apm_ref:"15.25.4"})
+}
+let g_pat=vmcb.get_u64(v,vmcb.STATE_G_PAT)
+if not is_valid_g_pat(g_pat){
+out.push(Violation{rule:RuleId.GPatInvalid,message:"G_PAT has invalid memory type or reserved bits with NP_ENABLE=1",apm_ref:"15.25.4"})
+}
+}
+// 20. TLB_CONTROL validity.
+if not vmcb.is_valid_tlb_control(tlb_ctrl){
+out.push(Violation{rule:RuleId.InvalidTlbControl,message:"TLB_CONTROL value is not architectural (expected 0, 1, 3, or 7)",apm_ref:"15.16"})
+}
+out
+}
+/// Build a minimal consistent 64-bit long-mode guest VMCB that passes all `check_vmcb` rules.
+pub fn make_valid_long_mode_vmcb(guest_cr3:U64,guest_rip:U64,guest_rsp:U64)->vmcb.Vmcb{
+var v=vmcb.new_vmcb()
+vmcb.set_u32(mut v,vmcb.CTRL_INTERCEPT_VEC3,vmcb.INTERCEPT_CPUID|vmcb.INTERCEPT_HLT)
+vmcb.set_u32(mut v,vmcb.CTRL_INTERCEPT_VEC4,vmcb.INTERCEPT_VMRUN|vmcb.INTERCEPT_VMMCALL)
+vmcb.set_u32(mut v,vmcb.CTRL_GUEST_ASID,1)
+vmcb.set_u8(mut v,vmcb.CTRL_TLB_CONTROL,vmcb.TLB_CTRL_FLUSH_ALL)
+vmcb.set_seg(mut v,vmcb.STATE_CS,vmcb.VmcbSeg{selector:0x08,attrib:vmcb.SEG_ATTR_CODE64_R0,limit:0xFFFFFFFF,base:0})
+vmcb.set_seg(mut v,vmcb.STATE_SS,vmcb.VmcbSeg{selector:0x10,attrib:vmcb.SEG_ATTR_DATA64_R0,limit:0xFFFFFFFF,base:0})
+vmcb.set_seg(mut v,vmcb.STATE_DS,vmcb.VmcbSeg{selector:0x10,attrib:vmcb.SEG_ATTR_DATA64_R0,limit:0xFFFFFFFF,base:0})
+vmcb.set_seg(mut v,vmcb.STATE_ES,vmcb.VmcbSeg{selector:0x10,attrib:vmcb.SEG_ATTR_DATA64_R0,limit:0xFFFFFFFF,base:0})
+vmcb.set_u8(mut v,vmcb.STATE_CPL,0)
+vmcb.set_u64(mut v,vmcb.STATE_EFER,msr.EFER_SVME|msr.EFER_LME|msr.EFER_LMA|msr.EFER_NXE)
+vmcb.set_u64(mut v,vmcb.STATE_CR0,CR0_PE|CR0_WP|CR0_PG)
+vmcb.set_u64(mut v,vmcb.STATE_CR3,guest_cr3)
+vmcb.set_u64(mut v,vmcb.STATE_CR4,CR4_PAE)
+vmcb.set_u64(mut v,vmcb.STATE_DR6,0xFFFF0FF0)
+vmcb.set_u64(mut v,vmcb.STATE_DR7,0x00000400)
+vmcb.set_u64(mut v,vmcb.STATE_RFLAGS,0x00000002)
+vmcb.set_u64(mut v,vmcb.STATE_RIP,guest_rip)
+vmcb.set_u64(mut v,vmcb.STATE_RSP,guest_rsp)
+// Default architectural PAT reset value (APM 15.25.8): 0x00070406_00070406.
+vmcb.set_u64(mut v,vmcb.STATE_G_PAT,0x0007040600070406)
+v
+}
+fn has_rule(vs:List[Violation],r:RuleId)->Bool{
+var i=0
+while i<vs.len(){
+if vs[i].rule==r{
+return true
+}
+i+=1
+}
+false
+}
+test"valid long-mode vmcb passes all checks"{
+let v=make_valid_long_mode_vmcb(0x00100000,0x00200000,0x00201000)
+assert check_vmcb(v).len()==0
+}
+test"negative tests for every APM 15.5.1 consistency rule"{
+// 1. EFER.SVME = 0
+var v1=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v1,vmcb.STATE_EFER,msr.EFER_LME|msr.EFER_LMA)
+assert has_rule(check_vmcb(v1),RuleId.EferSvmeZero)
+// 2. CR0.CD=0, CR0.NW=1
+var v2=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v2,vmcb.STATE_CR0,CR0_PE|CR0_PG|CR0_NW)
+assert has_rule(check_vmcb(v2),RuleId.Cr0CdZeroNwSet)
+// 3. CR0[63:32] != 0
+var v3=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v3,vmcb.STATE_CR0,CR0_PE|CR0_PG|(1.to[U64]()<<32))
+assert has_rule(check_vmcb(v3),RuleId.Cr0HighBitsSet)
+// 4. CR3 MBZ bit set (>= 2^48 in long mode)
+var v4=make_valid_long_mode_vmcb(1.to[U64]()<<48,0x200000,0x201000)
+assert has_rule(check_vmcb(v4),RuleId.Cr3MbzSet)
+// 5. CR4 MBZ bit set
+var v5=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v5,vmcb.STATE_CR4,CR4_PAE|(1.to[U64]()<<31))
+assert has_rule(check_vmcb(v5),RuleId.Cr4MbzSet)
+// 6 & 7. DR6 / DR7 high bits set
+var v6=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v6,vmcb.STATE_DR6,1.to[U64]()<<33)
+vmcb.set_u64(mut v6,vmcb.STATE_DR7,1.to[U64]()<<34)
+let r6=check_vmcb(v6)
+assert has_rule(r6,RuleId.Dr6HighBitsSet)
+assert has_rule(r6,RuleId.Dr7HighBitsSet)
+// 8. EFER MBZ bit set
+var v8=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v8,vmcb.STATE_EFER,msr.EFER_SVME|(1.to[U64]()<<25))
+assert has_rule(check_vmcb(v8),RuleId.EferMbzSet)
+// 9. Long mode unsupported
+let v9=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+let cfg_no_lm=CheckConfig{max_phys_bits:48,nasid:64,long_mode_supported:false}
+assert has_rule(check_vmcb_with_config(v9,cfg_no_lm),RuleId.LongModeUnsupported)
+// 10. LME=1, PG=1, PAE=0
+var v10=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v10,vmcb.STATE_CR4,0)
+assert has_rule(check_vmcb(v10),RuleId.LongModeNoPae)
+// 11. LME=1, PG=1, PE=0
+var v11=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v11,vmcb.STATE_CR0,CR0_PG)
+assert has_rule(check_vmcb(v11),RuleId.LongModeNoPe)
+// 12. LME=1, PG=1, PAE=1, CS.L=1, CS.D=1
+var v12=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_seg(mut v12,vmcb.STATE_CS,vmcb.VmcbSeg{selector:0x08,attrib:vmcb.SEG_ATTR_CODE64_R0|CS_ATTR_D,limit:0xFFFFFFFF,base:0})
+assert has_rule(check_vmcb(v12),RuleId.LongModeCsLAndD)
+// 13. VMRUN intercept bit clear
+var v13=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u32(mut v13,vmcb.CTRL_INTERCEPT_VEC4,0)
+assert has_rule(check_vmcb(v13),RuleId.VmrunInterceptClear)
+// 14. IOPM and MSRPM out of physical range
+var v14=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u32(mut v14,vmcb.CTRL_INTERCEPT_VEC3,vmcb.INTERCEPT_IOIO_PROT|vmcb.INTERCEPT_MSR_PROT)
+vmcb.set_u64(mut v14,vmcb.CTRL_IOPM_BASE_PA,(1.to[U64]()<<48)-4096)
+vmcb.set_u64(mut v14,vmcb.CTRL_MSRPM_BASE_PA,(1.to[U64]()<<48)-4096)
+let r14=check_vmcb(v14)
+assert has_rule(r14,RuleId.IopmOutOfRange)
+assert has_rule(r14,RuleId.MsrpmOutOfRange)
+// 15. Illegal event injection (reserved type 1 with V=1)
+var v15=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v15,vmcb.CTRL_EVENTINJ,(1.to[U64]()<<31)|(1.to[U64]()<<8)|14)
+assert has_rule(check_vmcb(v15),RuleId.IllegalEventInj)
+// 16. ASID = 0 and ASID >= NASID
+var v16=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u32(mut v16,vmcb.CTRL_GUEST_ASID,0)
+assert has_rule(check_vmcb(v16),RuleId.AsidZero)
+vmcb.set_u32(mut v16,vmcb.CTRL_GUEST_ASID,64)
+let cfg_nasid=CheckConfig{max_phys_bits:48,nasid:64,long_mode_supported:true}
+assert has_rule(check_vmcb_with_config(v16,cfg_nasid),RuleId.AsidOutOfRange)
+// 17. S_CET reserved bits
+var v17=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v17,vmcb.STATE_S_CET,0x40)
+assert has_rule(check_vmcb(v17),RuleId.SCetReservedBits)
+// 18. CR4.CET=1 with CR0.WP=0
+var v18=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v18,vmcb.STATE_CR0,CR0_PE|CR0_PG)
+vmcb.set_u64(mut v18,vmcb.STATE_CR4,CR4_PAE|CR4_CET)
+assert has_rule(check_vmcb(v18),RuleId.Cr4CetWithoutCr0Wp)
+// 19. N_CR3 out of range and invalid G_PAT when NP_ENABLE=1
+var v19=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u64(mut v19,vmcb.CTRL_NP_ENABLE,vmcb.NP_CTRL_NP_ENABLE)
+vmcb.set_u64(mut v19,vmcb.CTRL_N_CR3,1.to[U64]()<<48)
+vmcb.set_u64(mut v19,vmcb.STATE_G_PAT,0x0007040600070402)
+let r19=check_vmcb(v19)
+assert has_rule(r19,RuleId.NCr3OutOfRange)
+assert has_rule(r19,RuleId.GPatInvalid)
+// 20. Invalid TLB_CONTROL
+var v20=make_valid_long_mode_vmcb(0x100000,0x200000,0x201000)
+vmcb.set_u8(mut v20,vmcb.CTRL_TLB_CONTROL,0x05)
+assert has_rule(check_vmcb(v20),RuleId.InvalidTlbControl)
+}
