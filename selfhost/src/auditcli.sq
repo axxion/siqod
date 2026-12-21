@@ -1,0 +1,783 @@
+// `siq audit [--json] [--sbom spdx|cyclonedx] [path]` (task 7.13 / R.5):
+// Deterministic offline audit of a package's dependency tree, SPDX licenses,
+// declared/granted/used capabilities, lockfile hash integrity, and SBOM export
+// (SPDX 2.3 JSON and CycloneDX 1.6 JSON).
+// `siq pkg audit` and `siq pkg sbom` (pkgcli.sq, registry.sq) stay as they are: they work against a registry directory (the release a lock
+// pins against the releases around it, `--out`). This is the front for the tree on disk: licences, the caps of the root, the hashes of the
+// lock, JSON, SPDX. Its CycloneDX output has the purls, the `siqod:` properties and the spec version of `registry.sbom`, with licences added.
+use std.fs
+use std.io
+use pkg.lockfile
+use pkg.manifest
+use pkg.proc
+const TOOL_NAME="siq"
+const TOOL_VERSION="0.0.1"
+// A single finding reported by the audit.
+struct Finding{
+severity:Str
+pkg:Str
+code:Str
+message:Str
+}
+// Audited metadata for one package (root or dependency).
+struct PkgAudit{
+name:Str
+version:Str
+edition:Str
+license:Str
+source:Str
+hash:Str
+lock_hash:Str
+lock_version:Str
+lock_present:Bool
+lock_match:Bool
+declared:List[Str]
+granted:List[Str]
+uses:List[Str]
+deps:List[Str]
+}
+// Complete deterministic audit model built from `siq.toml` and `siq.lock`.
+struct Report{
+root:PkgAudit
+deps:List[PkgAudit]
+findings:List[Finding]
+errors:Int
+warnings:Int
+}
+fn fail(message:Str,code:Int)!io!unsafe!ffi{
+io.eprint("error: {message}")
+proc.quit(code)
+}
+fn esc(s:Str)->Str{
+s.replace("\\","\\\\").replace("\"","\\\"").replace("\n","\\n").replace("\r","\\r").replace("\t","\\t")
+}
+fn json_str_list(items:List[Str])->Str{
+var parts:List[Str]=[]
+for x in items{
+parts.push("\"{esc(x)}\"")
+}
+"[{parts.join(",")}]"
+}
+fn short_hash(h:Str)->Str{
+if h.byte_len()<=12{
+h
+}else{
+h.byte_slice(0,12)
+}
+}
+fn sort_unique(items:List[Str])->List[Str]{
+var xs=items
+xs.sort()
+var out:List[Str]=[]
+for x in xs{
+if out.is_empty()or out[out.len()-1]!=x{
+out.push(x)
+}
+}
+out
+}
+// Whether `held` covers capability `cap`, respecting `io` and `env` expansion.
+fn covers_cap(held:List[Str],cap:Str)->Bool{
+held.contains(cap)or manifest.covers(held,cap)
+}
+// Extracts an SPDX identifier from a `SPDX-License-Identifier:` or `# license:` header line.
+fn license_from_header(text:Str)->Opt[Str]{
+var count=0
+for raw in text.split("\n"){
+count+=1
+if count>30{
+break
+}
+let line=raw.trim()
+let low=line.lower()
+if low.starts_with("#"){
+let body=line.byte_slice(1,line.byte_len()).trim()
+let blow=body.lower()
+if blow.starts_with("spdx-license-identifier:"){
+let val=body.byte_slice(24,body.byte_len()).trim()
+if not val.is_empty(){
+return some(val)
+}
+}else if blow.starts_with("spdx-license:"){
+let val=body.byte_slice(13,body.byte_len()).trim()
+if not val.is_empty(){
+return some(val)
+}
+}else if blow.starts_with("license:"){
+let val=body.byte_slice(8,body.byte_len()).trim()
+if not val.is_empty(){
+return some(val)
+}
+}
+}else if low.starts_with("spdx-license-identifier:"){
+let val=line.byte_slice(24,line.byte_len()).trim()
+if not val.is_empty(){
+return some(val)
+}
+}
+}
+none
+}
+// Classifies a license file's text into an SPDX identifier when recognizable.
+fn classify_license_text(text:Str)->Opt[Str]{
+match license_from_header(text){
+some(id)=>return some(id)
+none=>{}
+}
+let low=text.lower()
+if low.contains("apache license")and low.contains("version 2.0"){
+if low.contains("llvm exceptions")or low.contains("llvm-exception"){
+return some("Apache-2.0 WITH LLVM-exception")
+}
+return some("Apache-2.0")
+}
+if low.contains("permission is hereby granted, free of charge")and(low.contains("mit license")or low.contains("the software is provided \"as is\"")){
+return some("MIT")
+}
+if low.contains("cc0 1.0")or low.contains("creative commons")and low.contains("public domain dedication"){
+return some("CC0-1.0")
+}
+if low.contains("redistribution and use in source and binary forms"){
+if low.contains("neither the name of"){
+return some("BSD-3-Clause")
+}
+return some("BSD-2-Clause")
+}
+if low.contains("isc license")or low.contains("permission to use, copy, modify, and/or distribute this software for any purpose with or without fee"){
+return some("ISC")
+}
+if low.contains("mozilla public license")and low.contains("2.0"){
+return some("MPL-2.0")
+}
+if low.contains("gnu general public license"){
+if low.contains("version 3"){
+return some("GPL-3.0-only")
+}
+if low.contains("version 2"){
+return some("GPL-2.0-only")
+}
+}
+if low.contains("gnu lesser general public license"){
+if low.contains("version 3"){
+return some("LGPL-3.0-only")
+}
+if low.contains("version 2.1"){
+return some("LGPL-2.1-only")
+}
+}
+if low.contains("this is free and unencumbered software released into the public domain")or low.contains("unlicense"){
+return some("Unlicense")
+}
+if low.contains("zlib license")or low.contains("this software is provided 'as-is'"){
+return some("Zlib")
+}
+none
+}
+// Detects a package's SPDX license without altering `manifest.sq`:
+// first checks `siq.toml` comment headers (`# license: ...` / `# SPDX-License-Identifier: ...`),
+// then inspects standard license files in the package directory.
+fn detect_license(p:manifest.Package)->Str!fs{
+let toml_path=manifest.join(p.root,"siq.toml")
+match fs.read_text(toml_path){
+ok(t)=>{
+match license_from_header(t){
+some(id)=>return id
+none=>{}
+}
+}
+err(_)=>{}
+}
+let candidates=["LICENSE","LICENSE.txt","LICENSE.md","COPYING","COPYING.txt","COPYING.md","LICENSE-APACHE","LICENSE-MIT"]
+var found:List[Str]=[]
+for name in candidates{
+let path=manifest.join(p.root,name)
+if fs.exists(path){
+match fs.read_text(path){
+ok(t)=>{
+match classify_license_text(t){
+some(id)=>{
+if not found.contains(id){
+found.push(id)
+}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+}
+}
+if found.is_empty(){
+return"NOASSERTION"
+}
+if found.len()==1{
+return found[0]
+}
+// Multiple license files in one package represent a dual-license offering.
+var parts:List[Str]=[]
+for id in found{
+if id.contains(" "){
+parts.push("({id})")
+}else{
+parts.push(id)
+}
+}
+parts.join(" OR ")
+}
+// Describes where a dependency comes from (path or registry).
+fn dep_source(root:manifest.Package,resolved:List[manifest.Resolved],r:manifest.Resolved)->Str{
+let name=r.package.manifest.name
+for d in root.manifest.deps{
+if d.name==name{
+match d.path{
+some(p)=>return"path:{p.replace("\\","/")}"
+none=>{}
+}
+match d.registry{
+some(reg)=>return"registry:{reg.replace("\\","/")}"
+none=>{}
+}
+}
+}
+for other in resolved{
+for d in other.package.manifest.deps{
+if d.name==name{
+match d.path{
+some(p)=>return"path:{p.replace("\\","/")}"
+none=>{}
+}
+match d.registry{
+some(reg)=>return"registry:{reg.replace("\\","/")}"
+none=>{}
+}
+}
+}
+}
+if r.registry{
+"registry"
+}else{
+"path"
+}
+}
+fn find_lock_dep(l:lockfile.Lock,name:Str)->Opt[lockfile.LockDep]{
+for d in l.deps{
+if d.name==name{
+return some(d)
+}
+}
+none
+}
+fn find_pkg_audit(deps:List[PkgAudit],name:Str)->Opt[PkgAudit]{
+for d in deps{
+if d.name==name{
+return some(d)
+}
+}
+none
+}
+fn finding_key(f:Finding)->Str{
+let sev=if f.severity=="error"{"0"}else{"1"}
+"{sev}|{f.pkg}|{f.code}|{f.message}"
+}
+fn sort_findings(items:List[Finding])->List[Finding]{
+var keys:List[Str]=[]
+for i in 0..items.len(){
+keys.push("{finding_key(items[i])}\0{i}")
+}
+keys.sort()
+var out:List[Finding]=[]
+for k in keys{
+match k.find("\0"){
+some(pos)=>{
+let idx=k.byte_slice(pos+1,k.byte_len()).int()
+out.push(items[idx])
+}
+none=>{}
+}
+}
+out
+}
+fn sort_audits(items:List[PkgAudit])->List[PkgAudit]{
+var names:List[Str]=[]
+for item in items{
+names.push(item.name)
+}
+names.sort()
+var out:List[PkgAudit]=[]
+for n in names{
+for item in items{
+if item.name==n{
+out.push(item)
+}
+}
+}
+out
+}
+// Builds the complete deterministic audit report for package `p` and its lock `l`.
+fn build_report(p:manifest.Package,l:lockfile.Lock)->Res[Report,Str]!fs!net{
+let resolved=manifest.resolve_deps(p)?
+let root_declared=sort_unique(p.manifest.allow)
+let root_uses=sort_unique(lockfile.used_effects(p))
+let root_deps=sort_unique(p.manifest.deps.map(|d|d.name))
+let root_hash=lockfile.package_hash(p)
+let root_lic=detect_license(p)
+let root_audit=PkgAudit{name:p.manifest.name,version:p.manifest.version,edition:p.manifest.edition,license:root_lic,source:"root",hash:root_hash,lock_hash:root_hash,lock_version:p.manifest.version,lock_present:true,lock_match:true,declared:root_declared,granted:root_declared,uses:root_uses,deps:root_deps}
+var findings:List[Finding]=[]
+if root_lic=="NOASSERTION"{
+findings.push(Finding{severity:"warning",pkg:p.manifest.name,code:"license_unknown",message:"license is unknown (NOASSERTION)"})
+}
+// Track all version requirements requested for each dependency name across the graph
+// to detect multiple distinct version constraints.
+var version_reqs:Map[Str,List[Str]]=Map.new()
+for d in p.manifest.deps{
+match d.version{
+some(v)=>{
+var list=version_reqs.get_or(d.name,[])
+if not list.contains(v){
+list.push(v)
+}
+let _o=version_reqs.insert(d.name,list)
+}
+none=>{}
+}
+// Check that root's own direct grants do not exceed root's `[caps].allow`.
+for c in d.caps{
+if c!="panic"and not covers_cap(root_declared,c){
+findings.push(Finding{severity:"error",pkg:d.name,code:"root_cap_exceeded",message:"granted capability `{c}` which root `{p.manifest.name}` [caps].allow does not permit"})
+}
+}
+}
+var dep_audits:List[PkgAudit]=[]
+var resolved_names:List[Str]=[]
+for r in resolved{
+let name=r.package.manifest.name
+resolved_names.push(name)
+for d in r.package.manifest.deps{
+match d.version{
+some(v)=>{
+var list=version_reqs.get_or(d.name,[])
+if not list.contains(v){
+list.push(v)
+}
+let _o=version_reqs.insert(d.name,list)
+}
+none=>{}
+}
+}
+let cur_hash=lockfile.package_hash(r.package)
+let declared=sort_unique(r.package.manifest.allow)
+let granted=sort_unique(r.caps)
+let uses=sort_unique(lockfile.used_effects(r.package))
+let subdeps=sort_unique(r.package.manifest.deps.map(|d|d.name))
+let lic=detect_license(r.package)
+let src=dep_source(p,resolved,r)
+var lock_present=false
+var lock_hash=""
+var lock_version=""
+var lock_match=false
+match find_lock_dep(l,name){
+some(ld)=>{
+lock_present=true
+lock_hash=ld.hash
+lock_version=ld.version
+lock_match=ld.hash==cur_hash and ld.version==r.package.manifest.version
+if ld.hash!=cur_hash{
+findings.push(Finding{severity:"error",pkg:name,code:"lock_hash_mismatch",message:"lock hash mismatch (lock {short_hash(ld.hash)}, disk {short_hash(cur_hash)})"})
+}
+if ld.version!=r.package.manifest.version{
+findings.push(Finding{severity:"error",pkg:name,code:"lock_version_mismatch",message:"lock version mismatch (lock {ld.version}, disk {r.package.manifest.version})"})
+}
+if ld.recorded and sort_unique(ld.caps)!=granted{
+findings.push(Finding{severity:"warning",pkg:name,code:"lock_caps_drift",message:"lock caps [{sort_unique(ld.caps).join(", ")}] differ from granted caps [{granted.join(", ")}]"})
+}
+}
+none=>{
+findings.push(Finding{severity:"error",pkg:name,code:"lock_missing",message:"dependency is not present in {lockfile.LOCK}"})
+}
+}
+if lic=="NOASSERTION"{
+findings.push(Finding{severity:"warning",pkg:name,code:"license_unknown",message:"license is unknown (NOASSERTION)"})
+}
+for c in declared{
+if c!="panic"and not covers_cap(granted,c){
+findings.push(Finding{severity:"error",pkg:name,code:"cap_exceeded",message:"requests capability `{c}` which is not granted"})
+}
+}
+for u in uses{
+if u!="panic"and not covers_cap(granted,u){
+findings.push(Finding{severity:"error",pkg:name,code:"effect_exceeded",message:"uses effect `{u}` which is not granted"})
+}
+}
+for c in granted{
+if c!="panic"and not covers_cap(declared,c)and not covers_cap(uses,c){
+findings.push(Finding{severity:"warning",pkg:name,code:"cap_unused",message:"granted capability `{c}` is neither declared nor used"})
+}
+}
+dep_audits.push(PkgAudit{name:name,version:r.package.manifest.version,edition:r.package.manifest.edition,license:lic,source:src,hash:cur_hash,lock_hash:lock_hash,lock_version:lock_version,lock_present:lock_present,lock_match:lock_match,declared:declared,granted:granted,uses:uses,deps:subdeps})
+}
+// Unused entries in `siq.lock` that are no longer in the dependency graph.
+for ld in l.deps{
+if not resolved_names.contains(ld.name){
+findings.push(Finding{severity:"warning",pkg:ld.name,code:"lock_unused",message:"present in {lockfile.LOCK} ({ld.version}) but not used by dependency graph"})
+}
+}
+// Multiple distinct version requirements for the same dependency name.
+let req_keys=sort_unique(version_reqs.keys())
+for k in req_keys{
+var vs=sort_unique(version_reqs.get_or(k,[]))
+if vs.len()>1{
+findings.push(Finding{severity:"warning",pkg:k,code:"duplicate_version_req",message:"multiple version requirements requested: {vs.join(", ")}"})
+}
+}
+let sorted_deps=sort_audits(dep_audits)
+let sorted_findings=sort_findings(findings)
+var errors=0
+var warnings=0
+for f in sorted_findings{
+if f.severity=="error"{
+errors+=1
+}else{
+warnings+=1
+}
+}
+ok(Report{root:root_audit,deps:sorted_deps,findings:sorted_findings,errors:errors,warnings:warnings})
+}
+fn caps_bracket(items:List[Str])->Str{
+"[{items.join(", ")}]"
+}
+fn render_tree_node(r:Report,name:Str,prefix:Str,is_last:Bool,mut seen:List[Str],mut out:List[Str]){
+let branch=if is_last{"`-- "}else{"|-- "}
+let node=match find_pkg_audit(r.deps,name){
+some(d)=>d
+none=>return
+}
+let lock_tag=if not node.lock_present{"MISSING"}else if node.lock_match{"ok"}else{"MISMATCH"}
+let repeat=seen.contains(name)
+let star=if repeat{" (*)"}else{""}
+out.push("{prefix}{branch}{node.name} {node.version}{star} [license: {node.license}, lock: {lock_tag}, granted: {caps_bracket(node.granted)}, uses: {caps_bracket(node.uses)}]")
+if repeat{
+return
+}
+seen.push(name)
+let child_prefix=if is_last{"{prefix}    "}else{"{prefix}|   "}
+for i in 0..node.deps.len(){
+render_tree_node(r,node.deps[i],child_prefix,i+1==node.deps.len(),mut seen,mut out)
+}
+}
+// Deterministic human-readable text report.
+fn render_text(r:Report)->Str{
+var lines:List[Str]=[]
+lines.push("{TOOL_NAME} audit {TOOL_VERSION}")
+lines.push("package: {r.root.name} {r.root.version} (edition {r.root.edition}, license {r.root.license})")
+lines.push("caps: allow={caps_bracket(r.root.declared)} uses={caps_bracket(r.root.uses)}")
+lines.push("tree:")
+lines.push("  {r.root.name} {r.root.version}")
+var seen:List[Str]=[r.root.name]
+for i in 0..r.root.deps.len(){
+render_tree_node(r,r.root.deps[i],"  ",i+1==r.root.deps.len(),mut seen,mut lines)
+}
+lines.push("dependencies:")
+if r.deps.is_empty(){
+lines.push("  (none)")
+}else{
+for d in r.deps{
+let lock_status=if not d.lock_present{"missing"}else if d.lock_match{"ok"}else{"mismatch"}
+lines.push("  {d.name} {d.version} license={d.license} source={d.source} hash={short_hash(d.hash)} lock={lock_status} declared={caps_bracket(d.declared)} granted={caps_bracket(d.granted)} uses={caps_bracket(d.uses)}")
+}
+}
+lines.push("findings:")
+if r.findings.is_empty(){
+lines.push("  (none)")
+}else{
+for f in r.findings{
+let tag=if f.severity=="error"{"ERROR"}else{"WARN"}
+lines.push("  {tag} [{f.code}] {f.pkg}: {f.message}")
+}
+}
+lines.push("summary: {r.deps.len()} dependencies, {r.errors} errors, {r.warnings} warnings")
+lines.join("\n")
+}
+// Deterministic JSON audit report.
+fn render_json(r:Report)->Str{
+var lines:List[Str]=[]
+lines.push("\{")
+lines.push("  \"tool\": \"{TOOL_NAME}\",")
+lines.push("  \"tool_version\": \"{TOOL_VERSION}\",")
+lines.push("  \"package\": \{")
+lines.push("    \"name\": \"{esc(r.root.name)}\",")
+lines.push("    \"version\": \"{esc(r.root.version)}\",")
+lines.push("    \"edition\": \"{esc(r.root.edition)}\",")
+lines.push("    \"license\": \"{esc(r.root.license)}\",")
+lines.push("    \"hash\": \"{esc(r.root.hash)}\",")
+lines.push("    \"declared_caps\": {json_str_list(r.root.declared)},")
+lines.push("    \"used_effects\": {json_str_list(r.root.uses)},")
+lines.push("    \"deps\": {json_str_list(r.root.deps)}")
+lines.push("  },")
+lines.push("  \"dependencies\": [")
+for i in 0..r.deps.len(){
+let d=r.deps[i]
+let comma=if i+1<r.deps.len(){","}else{""}
+let match_str=if d.lock_match{"true"}else{"false"}
+lines.push("    \{")
+lines.push("      \"name\": \"{esc(d.name)}\",")
+lines.push("      \"version\": \"{esc(d.version)}\",")
+lines.push("      \"edition\": \"{esc(d.edition)}\",")
+lines.push("      \"license\": \"{esc(d.license)}\",")
+lines.push("      \"source\": \"{esc(d.source)}\",")
+lines.push("      \"hash\": \"{esc(d.hash)}\",")
+lines.push("      \"lock_hash\": \"{esc(d.lock_hash)}\",")
+lines.push("      \"lock_version\": \"{esc(d.lock_version)}\",")
+lines.push("      \"lock_match\": {match_str},")
+lines.push("      \"declared_caps\": {json_str_list(d.declared)},")
+lines.push("      \"granted_caps\": {json_str_list(d.granted)},")
+lines.push("      \"used_effects\": {json_str_list(d.uses)},")
+lines.push("      \"deps\": {json_str_list(d.deps)}")
+lines.push("    }{comma}")
+}
+lines.push("  ],")
+lines.push("  \"findings\": [")
+for i in 0..r.findings.len(){
+let f=r.findings[i]
+let comma=if i+1<r.findings.len(){","}else{""}
+lines.push("    \{\"severity\": \"{esc(f.severity)}\", \"package\": \"{esc(f.pkg)}\", \"code\": \"{esc(f.code)}\", \"message\": \"{esc(f.message)}\"}{comma}")
+}
+lines.push("  ],")
+lines.push("  \"summary\": \{\"dependencies\": {r.deps.len()}, \"errors\": {r.errors}, \"warnings\": {r.warnings}}")
+lines.push("}")
+lines.join("\n")
+}
+// SPDXID values may only contain letters, digits, `.`, and `-`.
+fn spdx_id(name:Str)->Str{
+"SPDXRef-Package-{name.replace("_","-")}"
+}
+fn purl(name:Str,version:Str)->Str{
+"pkg:siqod/{name}@{version}"
+}
+// Deterministic SPDX 2.3 JSON SBOM (no wall-clock timestamp; fixed epoch for schema compliance).
+fn render_spdx(r:Report)->Str{
+var all:List[PkgAudit]=[r.root]
+for d in r.deps{
+all.push(d)
+}
+let root_id=spdx_id(r.root.name)
+let ns="https://siqod.org/spdx/{r.root.name}-{r.root.version}-{short_hash(r.root.hash)}"
+var lines:List[Str]=[]
+lines.push("\{")
+lines.push("  \"spdxVersion\": \"SPDX-2.3\",")
+lines.push("  \"dataLicense\": \"CC0-1.0\",")
+lines.push("  \"SPDXID\": \"SPDXRef-DOCUMENT\",")
+lines.push("  \"name\": \"{esc(r.root.name)}-{esc(r.root.version)}\",")
+lines.push("  \"documentNamespace\": \"{esc(ns)}\",")
+lines.push("  \"creationInfo\": \{")
+lines.push("    \"created\": \"1970-01-01T00:00:00Z\",")
+lines.push("    \"creators\": [\"Tool: {TOOL_NAME}-{TOOL_VERSION}\"]")
+lines.push("  },")
+lines.push("  \"documentDescribes\": [\"{esc(root_id)}\"],")
+lines.push("  \"packages\": [")
+for i in 0..all.len(){
+let p=all[i]
+let comma=if i+1<all.len(){","}else{""}
+let comment="siqod:declared={p.declared.join(",")};siqod:granted={p.granted.join(",")};siqod:uses={p.uses.join(",")}"
+lines.push("    \{")
+lines.push("      \"SPDXID\": \"{esc(spdx_id(p.name))}\",")
+lines.push("      \"name\": \"{esc(p.name)}\",")
+lines.push("      \"versionInfo\": \"{esc(p.version)}\",")
+lines.push("      \"downloadLocation\": \"NOASSERTION\",")
+lines.push("      \"filesAnalyzed\": false,")
+lines.push("      \"licenseConcluded\": \"{esc(p.license)}\",")
+lines.push("      \"licenseDeclared\": \"{esc(p.license)}\",")
+lines.push("      \"copyrightText\": \"NOASSERTION\",")
+lines.push("      \"checksums\": [\{\"algorithm\": \"SHA256\", \"checksumValue\": \"{esc(p.hash)}\"}],")
+lines.push("      \"externalRefs\": [\{\"referenceCategory\": \"PACKAGE-MANAGER\", \"referenceType\": \"purl\", \"referenceLocator\": \"{esc(purl(p.name,p.version))}\"}],")
+lines.push("      \"comment\": \"{esc(comment)}\"")
+lines.push("    }{comma}")
+}
+lines.push("  ],")
+lines.push("  \"relationships\": [")
+var rels:List[(Str,Str,Str)]=[("SPDXRef-DOCUMENT","DESCRIBES",root_id)]
+for p in all{
+let from_id=spdx_id(p.name)
+for dep in p.deps{
+rels.push((from_id,"DEPENDS_ON",spdx_id(dep)))
+}
+}
+for i in 0..rels.len(){
+let rel=rels[i]
+let comma=if i+1<rels.len(){","}else{""}
+lines.push("    \{\"spdxElementId\": \"{esc(rel.0)}\", \"relationshipType\": \"{esc(rel.1)}\", \"relatedSpdxElement\": \"{esc(rel.2)}\"}{comma}")
+}
+lines.push("  ]")
+lines.push("}")
+lines.join("\n")
+}
+fn cdx_licenses(lic:Str)->Str{
+if lic=="NOASSERTION"or lic.is_empty(){
+return"[]"
+}
+if lic.contains(" OR ")or lic.contains(" AND ")or lic.contains(" WITH "){
+return"[\{\"expression\": \"{esc(lic)}\"}]"
+}
+"[\{\"license\": \{\"id\": \"{esc(lic)}\"}}]"
+}
+// Deterministic CycloneDX 1.6 JSON SBOM (no timestamp or random serialNumber).
+fn render_cyclonedx(r:Report)->Str{
+var versions:Map[Str,Str]=Map.new()
+let _rv=versions.insert(r.root.name,r.root.version)
+for d in r.deps{
+let _dv=versions.insert(d.name,d.version)
+}
+let root_ref=purl(r.root.name,r.root.version)
+var lines:List[Str]=[]
+lines.push("\{")
+lines.push("  \"bomFormat\": \"CycloneDX\",")
+lines.push("  \"specVersion\": \"1.6\",")
+lines.push("  \"version\": 1,")
+lines.push("  \"metadata\": \{")
+lines.push("    \"tools\": [\{\"vendor\": \"Siqod\", \"name\": \"{TOOL_NAME}\", \"version\": \"{TOOL_VERSION}\"}],")
+lines.push("    \"component\": \{")
+lines.push("      \"type\": \"application\",")
+lines.push("      \"bom-ref\": \"{esc(root_ref)}\",")
+lines.push("      \"name\": \"{esc(r.root.name)}\",")
+lines.push("      \"version\": \"{esc(r.root.version)}\",")
+lines.push("      \"purl\": \"{esc(root_ref)}\",")
+lines.push("      \"hashes\": [\{\"alg\": \"SHA-256\", \"content\": \"{esc(r.root.hash)}\"}],")
+lines.push("      \"licenses\": {cdx_licenses(r.root.license)},")
+lines.push("      \"properties\": [")
+lines.push("        \{\"name\": \"siqod:declared\", \"value\": \"{esc(r.root.declared.join(" "))}\"},")
+lines.push("        \{\"name\": \"siqod:uses\", \"value\": \"{esc(r.root.uses.join(" "))}\"}")
+lines.push("      ]")
+lines.push("    }")
+lines.push("  },")
+lines.push("  \"components\": [")
+for i in 0..r.deps.len(){
+let d=r.deps[i]
+let comma=if i+1<r.deps.len(){","}else{""}
+let cref=purl(d.name,d.version)
+lines.push("    \{")
+lines.push("      \"type\": \"library\",")
+lines.push("      \"bom-ref\": \"{esc(cref)}\",")
+lines.push("      \"name\": \"{esc(d.name)}\",")
+lines.push("      \"version\": \"{esc(d.version)}\",")
+lines.push("      \"purl\": \"{esc(cref)}\",")
+lines.push("      \"hashes\": [\{\"alg\": \"SHA-256\", \"content\": \"{esc(d.hash)}\"}],")
+lines.push("      \"licenses\": {cdx_licenses(d.license)},")
+lines.push("      \"properties\": [")
+lines.push("        \{\"name\": \"siqod:declared\", \"value\": \"{esc(d.declared.join(" "))}\"},")
+lines.push("        \{\"name\": \"siqod:granted\", \"value\": \"{esc(d.granted.join(" "))}\"},")
+lines.push("        \{\"name\": \"siqod:uses\", \"value\": \"{esc(d.uses.join(" "))}\"},")
+lines.push("        \{\"name\": \"siqod:source\", \"value\": \"{esc(d.source)}\"}")
+lines.push("      ]")
+lines.push("    }{comma}")
+}
+lines.push("  ],")
+lines.push("  \"dependencies\": [")
+var all:List[PkgAudit]=[r.root]
+for d in r.deps{
+all.push(d)
+}
+for i in 0..all.len(){
+let p=all[i]
+let comma=if i+1<all.len(){","}else{""}
+let pref=purl(p.name,p.version)
+var dep_refs:List[Str]=[]
+for dn in p.deps{
+let dv=versions.get_or(dn,"0.0.0")
+dep_refs.push(purl(dn,dv))
+}
+lines.push("    \{\"ref\": \"{esc(pref)}\", \"dependsOn\": {json_str_list(dep_refs)}}{comma}")
+}
+lines.push("  ]")
+lines.push("}")
+lines.join("\n")
+}
+/// Entry point for `siq audit [--json] [--sbom spdx|cyclonedx] [path]`.
+pub fn cli(args:List[Str])!fs!net!io!unsafe!ffi{
+var json_mode=false
+var sbom_fmt=""
+var target_path=""
+var k=1
+while k<args.len(){
+let a=args[k]
+if a=="--json"{
+json_mode=true
+k+=1
+}else if a=="--sbom"{
+if k+1>=args.len(){
+fail("`--sbom` requires a format (`spdx` or `cyclonedx`)",2)
+return
+}
+sbom_fmt=args[k+1]
+k+=2
+}else if a.starts_with("--sbom="){
+sbom_fmt=a.byte_slice(7,a.byte_len())
+k+=1
+}else if a.starts_with("-"){
+fail("unknown option `{a}`; usage: siq audit [--json] [--sbom spdx|cyclonedx] [path]",2)
+return
+}else if target_path==""{
+target_path=a.replace("\\","/")
+k+=1
+}else{
+fail("`siq audit` accepts at most one path",2)
+return
+}
+}
+if sbom_fmt!=""and sbom_fmt!="spdx"and sbom_fmt!="cyclonedx"{
+fail("unknown SBOM format `{sbom_fmt}`; expected `spdx` or `cyclonedx`",2)
+return
+}
+let dir=if target_path==""{"."}else{target_path}
+let pkg=match manifest.find(dir){
+ok(found)=>{
+match found{
+some(p)=>p
+none=>{
+fail("no `siq.toml` in `{dir}` or above",1)
+return
+}
+}
+}
+err(e)=>{
+fail(e,1)
+return
+}
+}
+let lock=match lockfile.read(pkg.root){
+ok(found)=>{
+match found{
+some(l)=>l
+none=>{
+fail("no `{lockfile.LOCK}` in `{pkg.root}`: run `siq lock` first",1)
+return
+}
+}
+}
+err(e)=>{
+fail(e,1)
+return
+}
+}
+let report=match build_report(pkg,lock){
+ok(r)=>r
+err(e)=>{
+fail(e,1)
+return
+}
+}
+if sbom_fmt=="spdx"{
+print(render_spdx(report))
+return
+}
+if sbom_fmt=="cyclonedx"{
+print(render_cyclonedx(report))
+return
+}
+if json_mode{
+print(render_json(report))
+}else{
+print(render_text(report))
+}
+if report.errors>0{
+proc.quit(1)
+}
+}

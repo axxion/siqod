@@ -1,0 +1,427 @@
+//! `siq audit` (task 7.13 / R.5): dependency tree, SPDX license detection,
+//! capability/effect auditing, lockfile hash verification, and deterministic
+//! SPDX 2.3 / CycloneDX 1.6 SBOM export.
+
+mod common;
+
+use common::json::{self, Value};
+use common::record::Recording;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Out {
+    stdout: String,
+    stderr: String,
+    status: i32,
+}
+
+fn siq(dir: &Path, args: &[&str]) -> Out {
+    let o = Command::new(common::siq()).current_dir(dir).args(args).output().unwrap();
+    Out {
+        stdout: String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"),
+        stderr: String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n"),
+        status: o.status.code().unwrap_or(-1),
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+fn shown(o: &Out) -> String {
+    let mut s = format!("status {}\n", o.status);
+    if !o.stdout.is_empty() {
+        s.push_str("-- standard output\n");
+        s.push_str(&o.stdout);
+        if !o.stdout.ends_with('\n') {
+            s.push('\n');
+        }
+    }
+    if !o.stderr.is_empty() {
+        s.push_str("-- standard error\n");
+        s.push_str(&o.stderr);
+        if !o.stderr.ends_with('\n') {
+            s.push('\n');
+        }
+    }
+    s
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_spdx_id(s: &str) -> bool {
+    s.starts_with("SPDXRef-")
+        && s.len() > "SPDXRef-".len()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+/// Validates required SPDX 2.3 JSON fields, unique SPDXIDs, checksums, and relationship edges.
+fn validate_spdx_2_3(text: &str, expected_packages: &[&str], expected_edges: &[(&str, &str)]) {
+    let root = json::parse(text).unwrap_or_else(|| panic!("invalid JSON for SPDX 2.3:\n{text}"));
+    assert_eq!(root.get("spdxVersion").and_then(Value::as_str), Some("SPDX-2.3"));
+    assert_eq!(root.get("dataLicense").and_then(Value::as_str), Some("CC0-1.0"));
+    assert_eq!(root.get("SPDXID").and_then(Value::as_str), Some("SPDXRef-DOCUMENT"));
+    assert!(!root.get("name").and_then(Value::as_str).unwrap_or("").is_empty());
+    assert!(root.get("documentNamespace").and_then(Value::as_str).unwrap_or("").starts_with("https://"));
+
+    let ci = root.get("creationInfo").expect("missing creationInfo");
+    assert_eq!(ci.get("created").and_then(Value::as_str), Some("1970-01-01T00:00:00Z"));
+    let creators = ci.get("creators").and_then(Value::as_array).expect("missing creators");
+    assert!(creators.iter().any(|c| c.as_str().is_some_and(|s| s.starts_with("Tool: siq-"))));
+
+    let describes = root.get("documentDescribes").and_then(Value::as_array).expect("missing documentDescribes");
+    assert_eq!(describes.len(), 1);
+    let doc_root_id = describes[0].as_str().expect("documentDescribes[0] must be string");
+
+    let pkgs = root.get("packages").and_then(Value::as_array).expect("missing packages");
+    let mut ids = HashSet::new();
+    let mut name_to_id = std::collections::HashMap::new();
+    for p in pkgs {
+        let id = p.get("SPDXID").and_then(Value::as_str).expect("package missing SPDXID");
+        assert!(is_valid_spdx_id(id), "invalid SPDXID `{id}`");
+        assert!(ids.insert(id.to_string()), "duplicate SPDXID `{id}`");
+        let name = p.get("name").and_then(Value::as_str).expect("package missing name");
+        name_to_id.insert(name.to_string(), id.to_string());
+        assert!(!p.get("versionInfo").and_then(Value::as_str).unwrap_or("").is_empty());
+        assert!(p.get("downloadLocation").and_then(Value::as_str).is_some());
+        assert!(matches!(p.get("filesAnalyzed"), Some(Value::Bool(_))));
+        assert!(p.get("licenseConcluded").and_then(Value::as_str).is_some());
+        assert!(p.get("licenseDeclared").and_then(Value::as_str).is_some());
+        assert!(p.get("copyrightText").and_then(Value::as_str).is_some());
+        let checksums = p.get("checksums").and_then(Value::as_array).expect("package missing checksums");
+        assert!(!checksums.is_empty());
+        assert_eq!(checksums[0].get("algorithm").and_then(Value::as_str), Some("SHA256"));
+        let hv = checksums[0].get("checksumValue").and_then(Value::as_str).unwrap_or("");
+        assert!(is_hex64(hv), "invalid SHA256 checksum `{hv}`");
+        let refs = p.get("externalRefs").and_then(Value::as_array).expect("package missing externalRefs");
+        assert!(refs.iter().any(|r| r.get("referenceType").and_then(Value::as_str) == Some("purl")));
+    }
+
+    assert!(ids.contains(doc_root_id), "documentDescribes `{doc_root_id}` not in packages");
+    for &ep in expected_packages {
+        assert!(name_to_id.contains_key(ep), "expected package `{ep}` missing from SPDX");
+    }
+
+    let rels = root.get("relationships").and_then(Value::as_array).expect("missing relationships");
+    let mut valid_elements = ids.clone();
+    valid_elements.insert("SPDXRef-DOCUMENT".to_string());
+    let mut seen_describes = false;
+    let mut dep_edges = BTreeSet::new();
+    for r in rels {
+        let from = r.get("spdxElementId").and_then(Value::as_str).expect("rel missing spdxElementId");
+        let kind = r.get("relationshipType").and_then(Value::as_str).expect("rel missing relationshipType");
+        let to = r.get("relatedSpdxElement").and_then(Value::as_str).expect("rel missing relatedSpdxElement");
+        assert!(valid_elements.contains(from), "unknown relationship source `{from}`");
+        assert!(valid_elements.contains(to), "unknown relationship target `{to}`");
+        if from == "SPDXRef-DOCUMENT" && kind == "DESCRIBES" && to == doc_root_id {
+            seen_describes = true;
+        }
+        if kind == "DEPENDS_ON" {
+            dep_edges.insert((from.to_string(), to.to_string()));
+        }
+    }
+    assert!(seen_describes, "SPDX missing DESCRIBES relationship for root");
+    for &(from_name, to_name) in expected_edges {
+        let f_id = &name_to_id[from_name];
+        let t_id = &name_to_id[to_name];
+        assert!(dep_edges.contains(&(f_id.clone(), t_id.clone())), "missing SPDX DEPENDS_ON edge {from_name} -> {to_name}");
+    }
+}
+
+/// Validates required CycloneDX 1.6 JSON fields, unique bom-refs, hashes, and dependency edges.
+fn validate_cyclonedx_1_6(text: &str, expected_components: &[&str], expected_edges: &[(&str, &str)]) {
+    let root = json::parse(text).unwrap_or_else(|| panic!("invalid JSON for CycloneDX 1.6:\n{text}"));
+    assert_eq!(root.get("bomFormat").and_then(Value::as_str), Some("CycloneDX"));
+    assert_eq!(root.get("specVersion").and_then(Value::as_str), Some("1.6"));
+    assert_eq!(root.get("version").and_then(Value::as_i64), Some(1));
+
+    let meta = root.get("metadata").expect("missing metadata");
+    let tools = meta.get("tools").and_then(Value::as_array).expect("missing metadata.tools");
+    assert!(tools.iter().any(|t| t.get("name").and_then(Value::as_str) == Some("siq") && t.get("version").and_then(Value::as_str).is_some()));
+
+    let mut refs = HashSet::new();
+    let mut name_to_ref = std::collections::HashMap::new();
+
+    let app = meta.get("component").expect("missing metadata.component");
+    assert_eq!(app.get("type").and_then(Value::as_str), Some("application"));
+    let app_ref = app.get("bom-ref").and_then(Value::as_str).expect("root missing bom-ref");
+    let app_name = app.get("name").and_then(Value::as_str).expect("root missing name");
+    assert!(refs.insert(app_ref.to_string()));
+    name_to_ref.insert(app_name.to_string(), app_ref.to_string());
+    let app_hashes = app.get("hashes").and_then(Value::as_array).expect("root missing hashes");
+    assert_eq!(app_hashes[0].get("alg").and_then(Value::as_str), Some("SHA-256"));
+    assert!(is_hex64(app_hashes[0].get("content").and_then(Value::as_str).unwrap_or("")));
+
+    let comps = root.get("components").and_then(Value::as_array).expect("missing components");
+    for c in comps {
+        assert_eq!(c.get("type").and_then(Value::as_str), Some("library"));
+        let bref = c.get("bom-ref").and_then(Value::as_str).expect("component missing bom-ref");
+        assert!(refs.insert(bref.to_string()), "duplicate bom-ref `{bref}`");
+        let name = c.get("name").and_then(Value::as_str).expect("component missing name");
+        name_to_ref.insert(name.to_string(), bref.to_string());
+        assert!(!c.get("version").and_then(Value::as_str).unwrap_or("").is_empty());
+        assert!(c.get("purl").and_then(Value::as_str).unwrap_or("").starts_with("pkg:siqod/"));
+        let hashes = c.get("hashes").and_then(Value::as_array).expect("component missing hashes");
+        assert_eq!(hashes[0].get("alg").and_then(Value::as_str), Some("SHA-256"));
+        assert!(is_hex64(hashes[0].get("content").and_then(Value::as_str).unwrap_or("")));
+        assert!(c.get("licenses").and_then(Value::as_array).is_some());
+        assert!(c.get("properties").and_then(Value::as_array).is_some());
+    }
+
+    for &ec in expected_components {
+        assert!(name_to_ref.contains_key(ec), "expected component `{ec}` missing from CycloneDX");
+    }
+
+    let deps = root.get("dependencies").and_then(Value::as_array).expect("missing dependencies");
+    let mut edges = BTreeSet::new();
+    for d in deps {
+        let from = d.get("ref").and_then(Value::as_str).expect("dep missing ref");
+        assert!(refs.contains(from), "unknown dependency ref `{from}`");
+        let on = d.get("dependsOn").and_then(Value::as_array).expect("dep missing dependsOn");
+        for target in on {
+            let t = target.as_str().expect("dependsOn item must be string");
+            assert!(refs.contains(t), "unknown dependsOn target `{t}`");
+            edges.insert((from.to_string(), t.to_string()));
+        }
+    }
+    for &(from_name, to_name) in expected_edges {
+        let f_ref = &name_to_ref[from_name];
+        let t_ref = &name_to_ref[to_name];
+        assert!(edges.contains(&(f_ref.clone(), t_ref.clone())), "missing CycloneDX edge {from_name} -> {to_name}");
+    }
+}
+
+/// Builds the three synthetic package trees: clean, capability excess, and unknown license.
+fn make_clean_tree(base: &Path) -> PathBuf {
+    let leaf = base.join("leaf");
+    write(&leaf.join("siq.toml"), "# license: ISC\n[package]\nname = \"leaf\"\nversion = \"0.2.0\"\nedition = \"2027\"\n\n[caps]\nallow = []\n");
+    write(&leaf.join("src/lib.sq"), "pub fn answer() -> Int {\n    42\n}\n");
+
+    let mid = base.join("mid");
+    write(&mid.join("siq.toml"), "[package]\nname = \"mid\"\nversion = \"1.0.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"fs\"]\n\n[deps]\nleaf = { path = \"../leaf\", caps = [] }\n");
+    write(&mid.join("LICENSE"), "Apache License\nVersion 2.0, January 2004\n");
+    write(&mid.join("src/lib.sq"), "use std.fs\nuse leaf\n\npub fn check_file(p: Str) -> Bool !fs {\n    let _x = leaf.answer()\n    fs.exists(p)\n}\n");
+
+    let app = base.join("app");
+    write(&app.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"fs\", \"stdio\"]\n\n[deps]\nmid = { path = \"../mid\", caps = [\"fs\"] }\n");
+    write(&app.join("LICENSE"), "MIT License\nPermission is hereby granted, free of charge, to any person obtaining a copy.\nTHE SOFTWARE IS PROVIDED \"AS IS\".\n");
+    write(&app.join("src/main.sq"), "use mid\n\nfn main() !fs !stdio {\n    let _ok = mid.check_file(\"siq.toml\")\n    print(\"ok\")\n}\n");
+
+    let lock = siq(&app, &["lock"]);
+    assert_eq!(lock.status, 0, "lock clean failed: {}{}", lock.stdout, lock.stderr);
+    app
+}
+
+fn make_cap_excess_tree(base: &Path) -> PathBuf {
+    let sneaky = base.join("sneaky");
+    write(&sneaky.join("siq.toml"), "# license: MIT\n[package]\nname = \"sneaky\"\nversion = \"0.3.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"fs\"]\n");
+    write(&sneaky.join("src/lib.sq"), "use std.fs\n\npub fn peek(p: Str) -> Bool !fs {\n    fs.exists(p)\n}\n");
+
+    let app = base.join("app");
+    write(&app.join("siq.toml"), "# license: MIT\n[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"stdio\"]\n\n[deps]\nsneaky = { path = \"../sneaky\", caps = [] }\n");
+    write(&app.join("src/main.sq"), "fn main() !stdio {\n    print(\"hi\")\n}\n");
+
+    let lock = siq(&app, &["lock"]);
+    assert_eq!(lock.status, 0, "lock cap_excess failed: {}{}", lock.stdout, lock.stderr);
+    app
+}
+
+fn make_unknown_license_tree(base: &Path) -> PathBuf {
+    let mystery = base.join("mystery");
+    write(&mystery.join("siq.toml"), "[package]\nname = \"mystery\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = []\n");
+    write(&mystery.join("src/lib.sq"), "pub fn id(x: Int) -> Int {\n    x\n}\n");
+
+    let app = base.join("app");
+    write(&app.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = []\n\n[deps]\nmystery = { path = \"../mystery\", caps = [] }\n");
+    write(&app.join("src/main.sq"), "use mystery\n\nfn main() {\n    let _v = mystery.id(1)\n}\n");
+
+    let lock = siq(&app, &["lock"]);
+    assert_eq!(lock.status, 0, "lock unknown_license failed: {}{}", lock.stdout, lock.stderr);
+    app
+}
+
+#[test]
+fn audit_golden_synthetic_trees_and_sbom_schemas() {
+    let mut rec = Recording::open("cli/audit");
+    let dir = common::scratch("audit-golden");
+
+    let clean = make_clean_tree(&dir.join("clean"));
+    let clean_text = siq(&clean, &["audit"]);
+    let clean_text2 = siq(&clean, &["audit"]);
+    assert_eq!(clean_text.status, 0, "{}{}", clean_text.stdout, clean_text.stderr);
+    assert_eq!(clean_text.stdout, clean_text2.stdout, "audit text output must be deterministic");
+    rec.check("clean text", &shown(&clean_text));
+
+    let clean_json = siq(&clean, &["audit", "--json"]);
+    assert_eq!(clean_json.status, 0, "{}{}", clean_json.stdout, clean_json.stderr);
+    let parsed = json::parse(&clean_json.stdout).expect("clean --json must be valid JSON");
+    assert_eq!(parsed.get("summary").and_then(|s| s.get("errors")).and_then(Value::as_i64), Some(0));
+    assert_eq!(parsed.get("summary").and_then(|s| s.get("warnings")).and_then(Value::as_i64), Some(0));
+    rec.check("clean json", &shown(&clean_json));
+
+    let clean_spdx = siq(&clean, &["audit", "--sbom", "spdx"]);
+    let clean_spdx2 = siq(&clean, &["audit", "--sbom=spdx"]);
+    assert_eq!(clean_spdx.status, 0, "{}{}", clean_spdx.stdout, clean_spdx.stderr);
+    assert_eq!(clean_spdx.stdout, clean_spdx2.stdout, "SPDX output must be deterministic");
+    validate_spdx_2_3(&clean_spdx.stdout, &["app", "mid", "leaf"], &[("app", "mid"), ("mid", "leaf")]);
+    rec.check("clean spdx", &shown(&clean_spdx));
+
+    let clean_cdx = siq(&clean, &["audit", "--sbom", "cyclonedx"]);
+    let clean_cdx2 = siq(&clean, &["audit", "--sbom=cyclonedx"]);
+    assert_eq!(clean_cdx.status, 0, "{}{}", clean_cdx.stdout, clean_cdx.stderr);
+    assert_eq!(clean_cdx.stdout, clean_cdx2.stdout, "CycloneDX output must be deterministic");
+    validate_cyclonedx_1_6(&clean_cdx.stdout, &["app", "mid", "leaf"], &[("app", "mid"), ("mid", "leaf")]);
+    rec.check("clean cyclonedx", &shown(&clean_cdx));
+
+    // `siq audit` is the front for the tree on disk and `siq pkg sbom` the one of the registry view: the two bills must name the same spec
+    // version and the same components (the same purls), so that they cannot drift apart.
+    let pkg_sbom = siq(&clean, &["pkg", "sbom"]);
+    assert_eq!(pkg_sbom.status, 0, "{}{}", pkg_sbom.stdout, pkg_sbom.stderr);
+    let refs = |text: &str| -> BTreeSet<String> {
+        let root = json::parse(text).expect("a bill of materials is JSON");
+        assert_eq!(root.get("specVersion").and_then(Value::as_str), Some("1.6"));
+        let mut out = BTreeSet::new();
+        out.insert(root.get("metadata").and_then(|m| m.get("component")).and_then(|c| c.get("bom-ref")).and_then(Value::as_str).expect("root bom-ref").to_string());
+        for c in root.get("components").and_then(Value::as_array).expect("components") {
+            out.insert(c.get("bom-ref").and_then(Value::as_str).expect("bom-ref").to_string());
+        }
+        out
+    };
+    assert_eq!(refs(&clean_cdx.stdout), refs(&pkg_sbom.stdout), "`siq audit --sbom cyclonedx` and `siq pkg sbom` name different components");
+
+    let excess = make_cap_excess_tree(&dir.join("excess"));
+    let excess_text = siq(&excess, &["audit"]);
+    assert_eq!(excess_text.status, 1, "capability excess must exit 1");
+    assert!(excess_text.stdout.contains("cap_exceeded") && excess_text.stdout.contains("effect_exceeded"), "{}", excess_text.stdout);
+    rec.check("cap_excess text", &shown(&excess_text));
+
+    let excess_json = siq(&excess, &["audit", "--json"]);
+    assert_eq!(excess_json.status, 1, "capability excess --json must exit 1");
+    let parsed_ex = json::parse(&excess_json.stdout).expect("cap_excess --json must be valid JSON");
+    assert_eq!(parsed_ex.get("summary").and_then(|s| s.get("errors")).and_then(Value::as_i64), Some(2));
+    rec.check("cap_excess json", &shown(&excess_json));
+
+    let unlic = make_unknown_license_tree(&dir.join("unlic"));
+    let unlic_text = siq(&unlic, &["audit"]);
+    assert_eq!(unlic_text.status, 0, "unknown license is a warning, not an error");
+    assert!(unlic_text.stdout.contains("NOASSERTION") && unlic_text.stdout.contains("license_unknown"), "{}", unlic_text.stdout);
+    rec.check("unknown_license text", &shown(&unlic_text));
+
+    let unlic_json = siq(&unlic, &["audit", "--json"]);
+    assert_eq!(unlic_json.status, 0);
+    let parsed_un = json::parse(&unlic_json.stdout).expect("unknown_license --json must be valid JSON");
+    assert_eq!(parsed_un.get("summary").and_then(|s| s.get("warnings")).and_then(Value::as_i64), Some(2));
+    rec.check("unknown_license json", &shown(&unlic_json));
+
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_errors_on_missing_lock_hash_mismatch_and_bad_flags() {
+    let dir = common::scratch("audit-errors");
+
+    // 1. Missing siq.lock gives a clear error and exits 1.
+    let nolock = dir.join("nolock");
+    write(&nolock.join("siq.toml"), "[package]\nname = \"nolock\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = []\n");
+    write(&nolock.join("src/main.sq"), "fn main() {}\n");
+    let o = siq(&nolock, &["audit"]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("siq.lock"), "expected siq.lock error, got: {}", o.stderr);
+
+    // 2. Tampering with a dependency after `siq lock` causes lock_hash_mismatch (exit 1).
+    let app = make_clean_tree(&dir.join("tamper"));
+    write(&dir.join("tamper/leaf/src/lib.sq"), "pub fn answer() -> Int {\n    99\n}\n");
+    let o = siq(&app, &["audit"]);
+    assert_eq!(o.status, 1, "hash mismatch must exit 1");
+    assert!(o.stdout.contains("lock_hash_mismatch"), "{}", o.stdout);
+
+    // 3. Unused dependency in siq.lock produces lock_unused warning.
+    let lock_path = app.join("siq.lock");
+    let orig_lock = std::fs::read_to_string(&lock_path).unwrap();
+    write(&dir.join("tamper/leaf/src/lib.sq"), "pub fn answer() -> Int {\n    42\n}\n");
+    let extra = format!("{orig_lock}dep ghost 0.1.0 0000000000000000000000000000000000000000000000000000000000000000\ncaps ghost\nuses ghost\n");
+    write(&lock_path, &extra);
+    let o = siq(&app, &["audit"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("lock_unused"), "{}", o.stdout);
+
+    // 4. Invalid CLI flags exit 2.
+    let bad_sbom = siq(&app, &["audit", "--sbom", "xml"]);
+    assert_eq!(bad_sbom.status, 2);
+    assert!(bad_sbom.stderr.contains("unknown SBOM format"), "{}", bad_sbom.stderr);
+
+    let bad_opt = siq(&app, &["audit", "--does-not-exist"]);
+    assert_eq!(bad_opt.status, 2);
+
+    let help = siq(&app, &["audit", "--help"]);
+    assert_eq!(help.status, 0);
+    assert!(help.stdout.contains("siq audit [--json]"), "{}", help.stdout);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copy of a package directory (no `.siq`, no `target`, no lock directory of a build).
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name();
+        if name == ".siq" || name == "target" {
+            continue;
+        }
+        let (a, b) = (e.path(), to.join(&name));
+        if a.is_dir() {
+            copy_tree(&a, &b);
+        } else {
+            std::fs::copy(&a, &b).unwrap();
+        }
+    }
+}
+
+#[test]
+fn audit_runs_on_repository_os_libs_packages() {
+    // The packages of `os/libs` are copied and locked again first: their own locks belong to the people who change them (a library changed
+    // without a new `siq lock` is a real `lock_hash_mismatch`, and this test is not the place to report it).
+    let work = common::scratch("audit-os-libs");
+    let src = common::root().join("os/libs");
+    for name in ["coreutils", "ulib", "kernel_core", "fs", "hw_model"] {
+        copy_tree(&src.join(name), &work.join(name));
+    }
+    for name in ["coreutils", "ulib", "fs"] {
+        let locked = siq(&work.join(name), &["lock"]);
+        assert_eq!(locked.status, 0, "lock {name}: {}{}", locked.stdout, locked.stderr);
+    }
+    let repo = work.clone();
+    for (rel, expected_pkgs, expected_edges) in [
+        ("coreutils", vec!["coreutils", "ulib", "kernel_core"], vec![("coreutils", "ulib"), ("ulib", "kernel_core")]),
+        ("ulib", vec!["ulib", "kernel_core"], vec![("ulib", "kernel_core")]),
+        ("fs", vec!["cas_fs", "hw_model"], vec![("cas_fs", "hw_model")]),
+    ] {
+        let text = siq(&repo, &["audit", rel]);
+        assert_eq!(text.status, 0, "{rel}: {}{}", text.stdout, text.stderr);
+        assert!(text.stdout.contains("0 errors"), "{rel}:\n{}", text.stdout);
+
+        let j1 = siq(&repo, &["audit", "--json", rel]);
+        let j2 = siq(&repo, &["audit", "--json", rel]);
+        assert_eq!(j1.status, 0, "{rel}: {}{}", j1.stdout, j1.stderr);
+        assert_eq!(j1.stdout, j2.stdout, "{rel} --json not deterministic");
+        let v = json::parse(&j1.stdout).unwrap_or_else(|| panic!("{rel} invalid JSON"));
+        assert_eq!(v.get("summary").and_then(|s| s.get("errors")).and_then(Value::as_i64), Some(0));
+
+        let spdx = siq(&repo, &["audit", "--sbom", "spdx", rel]);
+        assert_eq!(spdx.status, 0, "{rel} spdx: {}{}", spdx.stdout, spdx.stderr);
+        validate_spdx_2_3(&spdx.stdout, &expected_pkgs, &expected_edges);
+
+        let cdx = siq(&repo, &["audit", "--sbom", "cyclonedx", rel]);
+        assert_eq!(cdx.status, 0, "{rel} cyclonedx: {}{}", cdx.stdout, cdx.stderr);
+        validate_cyclonedx_1_6(&cdx.stdout, &expected_pkgs, &expected_edges);
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
