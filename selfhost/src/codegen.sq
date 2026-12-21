@@ -828,6 +828,13 @@ _=>{}
 fn is_bit_op(name:Str)->Bool{
 name=="Int.sys_popcount"or name=="Int.sys_clz"or name=="Int.sys_bswap"or name=="Int.sys_rbit"
 }
+// Is the value `v` a list of floats (whose elements are one word: never a flat list of rows)?
+fn float_list(f:sir.Func,v:Int)->Bool{
+match f.ty(v){
+TBuiltin(_,a)=>is_float_ty(a[0])
+_=>false
+}
+}
 fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
 if cell_op(name)or name=="Buf.store16"or name=="Array.set"{
 return 2
@@ -896,6 +903,12 @@ return 0
 }
 _=>{}
 }
+}
+// 8.6b: the fast path of `push` is in line. For a list of floats the helper is called out of line with every register kept, so the floats of a
+// push loop stay in registers. Other lists call it as a call: saving the registers at every push site of a program costs code (the compiler grew
+// by 0.9 percent) and integers have callee-saved registers.
+if name=="List.push"and float_list(f,args[0]){
+return 0
 }
 // A whole element of a flat list is a new object: a call, with the operands read after it (`--flat-lists`).
 if(name=="index"or name=="index_unchecked")and cx.flat_lists and is_list_ty(f.ty(args[0])){
@@ -8862,31 +8875,41 @@ self.store(v,lr)
 self.a.bind(back)
 return
 }
+// In place when the list is unique and has room (8.6b: a float too, from its xmm register); else the helper grows or copies, out of
+// line (for a list of floats it keeps every register: `builtin_kind`).
 let heap=if self.elem_heap(args[0]){1}else{0}
-if self.is_float(args[1]){
-self.call_rt_gen(h.list_push,slice(args,0,2),[RtArg.RtImm(heap)],true)
-self.store(v,RAX)
-}else{
-// In place when the list is unique and has room; the helper grows or copies.
 let lr=self.src(args[0],RAX)
-let er=self.src(args[1],RDX)
+// The element's register, before the labels: -1 for a float (stored from its xmm register below).
+let er=if self.is_float(args[1]){-1}else{self.src(args[1],RDX)}
 let slow=self.a.new_label()
 let back=self.a.new_label()
+if float_list(self.f,args[0]){
+self.cold.push((slow,Cold.CoCallKeep(h.list_push,[args[0],args[1]],[RtArg.RtImm(heap)],v,back)))
+}else{
 self.cold.push((slow,Cold.CoCall(h.list_push,[args[0],args[1]],[RtArg.RtImm(heap)],v,back)))
+}
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
 self.a.jcc(x64.CC_NE,slow)
 self.a.load(B64,RCX,x64.mem_base(lr,8))
 self.a.alu_rm(x64.ALU_CMP,B64,RCX,x64.mem_base(lr,16))
 self.a.jcc(x64.CC_AE,slow)
+if er<0{
+var xr=self.xmm_of(args[1])
+if xr<0{
+self.fload(self.fs(),args[1])
+xr=self.fs()
+}
+self.a.movsd_store(x64.mem_indexed(lr,RCX,8,24),xr)
+}else{
 if heap==1{
 self.dup_inline(er)
 }
 self.a.store(B64,x64.mem_indexed(lr,RCX,8,24),er)
+}
 self.a.alu_ri(x64.ALU_ADD,B64,RCX,1)
 self.a.store(B64,x64.mem_base(lr,8),RCX)
 self.store(v,lr)
 self.a.bind(back)
-}
 }
 "List.insert"=>{
 let fw=self.elem_flat(args[0])
