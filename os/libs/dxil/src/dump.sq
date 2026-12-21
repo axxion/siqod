@@ -1,0 +1,328 @@
+// Human-readable LLVM-IR-like dumper and structured JSON summary for DXBC/DXIL.
+use pkg.types
+use pkg.container
+use pkg.opcodes
+fn format_type_rec(ts:List[types.LlvmType],idx:Int,depth:Int)->Str{
+if depth>8 or idx<0 or idx>=ts.len(){
+return"type#{idx}"
+}
+match ts[idx]{
+types.LlvmType.Void=>"void"
+types.LlvmType.Half=>"half"
+types.LlvmType.Float=>"float"
+types.LlvmType.Double=>"double"
+types.LlvmType.Label=>"label"
+types.LlvmType.Metadata=>"metadata"
+types.LlvmType.Opaque=>"opaque"
+types.LlvmType.Integer(w)=>"i{w}"
+types.LlvmType.Pointer{elem,addrspace}=>{
+let e=format_type_rec(ts,elem,depth+1)
+if addrspace==0{"{e}*"}else{"{e} addrspace({addrspace})*"}
+}
+types.LlvmType.OpaquePtr(asp)=>{
+if asp==0{"ptr"}else{"ptr addrspace({asp})"}
+}
+types.LlvmType.Function{ret,params,vararg}=>{
+let rs=format_type_rec(ts,ret,depth+1)
+var ps:List[Str]=[]
+for p in params{
+ps.push(format_type_rec(ts,p,depth+1))
+}
+if vararg{ps.push("...")}
+"{rs} ({ps.join(", ")})"
+}
+types.LlvmType.Struct{name,packed,elems}=>{
+if name!=""and depth>0{
+return"%{name}"
+}
+var es:List[Str]=[]
+for e in elems{
+es.push(format_type_rec(ts,e,depth+1))
+}
+let body=if packed{"<\{ {es.join(", ")} }>"}else{"\{ {es.join(", ")} }"}
+if name!=""{"%{name} = type {body}"}else{body}
+}
+types.LlvmType.Array{count,elem}=>"[{count} x {format_type_rec(ts, elem, depth + 1)}]"
+types.LlvmType.Vector{count,elem}=>"<{count} x {format_type_rec(ts, elem, depth + 1)}>"
+types.LlvmType.Unknown(c)=>"unknown_type({c})"
+}
+}
+fn format_type(ts:List[types.LlvmType],idx:Int)->Str{
+format_type_rec(ts,idx,0)
+}
+fn format_fn_sig(m:types.DxilModule,f:types.LlvmFunction)->Str{
+let kw=if f.is_proto{"declare"}else{"define"}
+let nm=if f.name!=""{"@{f.name}"}else{"@fn_{f.value_id}"}
+if f.ty>=0 and f.ty<m.types.len(){
+let resolved_ty=match m.types[f.ty]{
+types.LlvmType.Pointer{elem,addrspace:_}=>elem
+_=>f.ty
+}
+if resolved_ty>=0 and resolved_ty<m.types.len(){
+match m.types[resolved_ty]{
+types.LlvmType.Function{ret,params,vararg}=>{
+let rs=format_type(m.types,ret)
+var ps:List[Str]=[]
+for p in params{
+ps.push(format_type(m.types,p))
+}
+if vararg{ps.push("...")}
+return"{kw} {rs} {nm}({ps.join(", ")})"
+}
+_=>{}
+}
+}
+}
+"{kw} {format_type(m.types, f.ty)} {nm}()"
+}
+fn format_container_sig(label:Str,sig:types.ContainerSignature)->List[Str]{
+var lines:List[Str]=[]
+lines.push("; {label} ({sig.fourcc}, {sig.elements.len()} elements):")
+for e in sig.elements{
+lines.push(";   {e.semantic_name}{e.semantic_index} reg=v{e.register} mask=0x{e.mask.hex()} comp={e.component_type} sv={e.system_value} stream={e.stream}")
+}
+lines
+}
+pub fn dump_document(doc:types.DxilDocument)->Str{
+var lines:List[Str]=[]
+match doc.container{
+some(c)=>{
+lines.push("; DXBC Container v{c.header.major_version}.{c.header.minor_version} size={c.header.container_size} parts={c.header.part_count}")
+var pnames:List[Str]=[]
+for p in c.parts{
+pnames.push("{p.fourcc}({p.size}B)")
+}
+lines.push("; Parts: {pnames.join(", ")}")
+match c.dxil_header{
+some(dh)=>{
+let sk=container.shader_kind_name(dh.shader_kind)
+lines.push("; DXIL Program: {sk}_{dh.shader_major}_{dh.shader_minor} dxil={dh.dxil_major}.{dh.dxil_minor} bitcode={dh.bitcode_size}B")
+}
+none=>{}
+}
+match c.legacy_shader{
+some(ls)=>{
+let sk=container.shader_kind_name(ls.shader_type)
+lines.push("; Legacy {ls.fourcc}: {sk}_{ls.major}_{ls.minor} dwords={ls.dword_count} ({ls.byte_size}B; SM4/5 decoder separate)")
+}
+none=>{}
+}
+match c.sfi0{
+some(s)=>{
+lines.push("; SFI0 Flags: 0x{s.flags.hex()} [{s.flag_names.join(", ")}]")
+}
+none=>{}
+}
+match c.psv0{
+some(p)=>lines.push("; PSV0: runtime_info_size={p.runtime_info_size} part_size={p.part_size}")
+none=>{}
+}
+match c.rdat{
+some(r)=>lines.push("; RDAT: version=0x{r.version.hex()} part_size={r.part_size}")
+none=>{}
+}
+match c.input_sig{
+some(s)=>{
+for l in format_container_sig("Input Signature",s){lines.push(l)}
+}
+none=>{}
+}
+match c.output_sig{
+some(s)=>{
+for l in format_container_sig("Output Signature",s){lines.push(l)}
+}
+none=>{}
+}
+match c.patch_sig{
+some(s)=>{
+for l in format_container_sig("Patch Signature",s){lines.push(l)}
+}
+none=>{}
+}
+}
+none=>{}
+}
+match doc.module{
+some(m)=>{
+if m.datalayout!=""{
+lines.push("target datalayout = \"{m.datalayout}\"")
+}
+if m.triple!=""{
+lines.push("target triple = \"{m.triple}\"")
+}
+match m.dxil_version{
+some(v)=>lines.push("; dx.version = {v.major}.{v.minor}")
+none=>{}
+}
+match m.shader_model{
+some(sm)=>lines.push("; dx.shaderModel = {sm.stage}_{sm.major}_{sm.minor}")
+none=>{}
+}
+// Named struct types
+for t in m.types{
+match t{
+types.LlvmType.Struct{name,packed,elems}=>{
+if name!=""{
+var es:List[Str]=[]
+for e in elems{es.push(format_type(m.types,e))}
+let body=if packed{"<\{ {es.join(", ")} }>"}else{"\{ {es.join(", ")} }"}
+lines.push("%{name} = type {body}")
+}
+}
+_=>{}
+}
+}
+// Globals
+for g in m.globals{
+let gname=if g.name!=""{"@{g.name}"}else{"@g_{g.value_id}"}
+let gkw=if g.is_const{"constant"}else{"global"}
+lines.push("{gname} = {gkw} {format_type(m.types, g.ty)}")
+}
+// Resources summary
+if not m.resources.is_empty(){
+lines.push("; Resources ({m.resources.len()}):")
+for r in m.resources{
+let sh=opcodes.resource_shape_name(r.shape)
+lines.push(";   [{r.kind} id={r.id}] name=\"{r.name}\" shape={sh} space={r.space} reg={r.lower_bound} count={r.range_size}")
+}
+}
+// Entry points summary
+if not m.entry_points.is_empty(){
+lines.push("; Entry Points ({m.entry_points.len()}):")
+for ep in m.entry_points{
+lines.push(";   entry @{ep.func_name} (\"{ep.unmangled_name}\") in={ep.input_sig.len()} out={ep.output_sig.len()} patch={ep.patch_sig.len()}")
+for s in ep.input_sig{
+lines.push(";     in[{s.id}] {s.semantic} ({opcodes.comp_type_name(s.comp_type)}) {s.rows}x{s.cols} @({s.start_row},{s.start_col})")
+}
+for s in ep.output_sig{
+lines.push(";     out[{s.id}] {s.semantic} ({opcodes.comp_type_name(s.comp_type)}) {s.rows}x{s.cols} @({s.start_row},{s.start_col})")
+}
+}
+}
+// Functions
+for f in m.functions{
+let sig=format_fn_sig(m,f)
+if f.is_proto{
+lines.push(sig)
+}else{
+lines.push("{sig} \{")
+for ins in f.insns{
+lines.push("  {ins.text}")
+}
+lines.push("}")
+}
+}
+// Named metadata list
+for nm in m.named_md{
+var ops:List[Str]=[]
+for o in nm.operands{ops.push("!{o}")}
+lines.push("!{nm.name} = !\{ {ops.join(", ")} }")
+}
+}
+none=>{}
+}
+lines.join("\n")
+}
+// --- Deterministic JSON Summary ---
+fn json_escape(s:Str)->Str{
+var out=""
+for ch in s.chars(){
+let c=ch.code()
+if c==34{
+out=out+"\\\""
+}else if c==92{
+out=out+"\\\\"
+}else if c==10{
+out=out+"\\n"
+}else if c==13{
+out=out+"\\r"
+}else if c==9{
+out=out+"\\t"
+}else if c>=32 and c<=126{
+out=out+ch.to_str()
+}else{
+out=out+"?"
+}
+}
+out
+}
+fn jstr(s:Str)->Str{
+"\"{json_escape(s)}\""
+}
+pub fn summary_json(doc:types.DxilDocument)->Str{
+var top:List[Str]=[]
+match doc.container{
+some(c)=>{
+var pitems:List[Str]=[]
+for p in c.parts{
+pitems.push("\{\"fourcc\":{jstr(p.fourcc)},\"offset\":{p.offset},\"size\":{p.size}}")
+}
+var cfields:List[Str]=[]
+cfields.push("\"version\":\"{c.header.major_version}.{c.header.minor_version}\"")
+cfields.push("\"size\":{c.header.container_size}")
+cfields.push("\"parts\":[{pitems.join(",")}]")
+match c.dxil_header{
+some(dh)=>{
+let sk=container.shader_kind_name(dh.shader_kind)
+cfields.push("\"dxil_program\":\{\"stage\":{jstr(sk)},\"shader_version\":\"{dh.shader_major}.{dh.shader_minor}\",\"dxil_version\":\"{dh.dxil_major}.{dh.dxil_minor}\",\"bitcode_size\":{dh.bitcode_size}}")
+}
+none=>{}
+}
+match c.legacy_shader{
+some(ls)=>{
+let sk=container.shader_kind_name(ls.shader_type)
+cfields.push("\"legacy_shader\":\{\"fourcc\":{jstr(ls.fourcc)},\"stage\":{jstr(sk)},\"version\":\"{ls.major}.{ls.minor}\",\"dwords\":{ls.dword_count}}")
+}
+none=>{}
+}
+top.push("\"container\":\{{cfields.join(",")}}")
+}
+none=>top.push("\"container\":null")
+}
+match doc.module{
+some(m)=>{
+var mfields:List[Str]=[]
+mfields.push("\"module_version\":{m.module_version}")
+mfields.push("\"triple\":{jstr(m.triple)}")
+mfields.push("\"datalayout\":{jstr(m.datalayout)}")
+match m.dxil_version{
+some(v)=>mfields.push("\"dxil_version\":\"{v.major}.{v.minor}\"")
+none=>mfields.push("\"dxil_version\":null")
+}
+match m.shader_model{
+some(sm)=>mfields.push("\"shader_model\":\"{sm.stage}_{sm.major}_{sm.minor}\"")
+none=>mfields.push("\"shader_model\":null")
+}
+mfields.push("\"type_count\":{m.types.len()}")
+mfields.push("\"global_count\":{m.globals.len()}")
+// Functions + dx.op calls
+var fn_items:List[Str]=[]
+for f in m.functions{
+var dx_items:List[Str]=[]
+for d in f.dx_ops{
+dx_items.push("\{\"func\":{jstr(d.func_name)},\"opcode\":{d.opcode},\"name\":{jstr(d.opcode_name)},\"class\":{jstr(d.opcode_class)}}")
+}
+let proto_s=if f.is_proto{"true"}else{"false"}
+fn_items.push("\{\"name\":{jstr(f.name)},\"is_proto\":{proto_s},\"insns\":{f.insns.len()},\"dx_ops\":[{dx_items.join(",")}]}")
+}
+mfields.push("\"functions\":[{fn_items.join(",")}]")
+// Entry points
+var ep_items:List[Str]=[]
+for ep in m.entry_points{
+ep_items.push("\{\"func\":{jstr(ep.func_name)},\"name\":{jstr(ep.unmangled_name)},\"inputs\":{ep.input_sig.len()},\"outputs\":{ep.output_sig.len()},\"patch\":{ep.patch_sig.len()}}")
+}
+mfields.push("\"entry_points\":[{ep_items.join(",")}]")
+// Resources
+var res_items:List[Str]=[]
+for r in m.resources{
+res_items.push("\{\"kind\":{jstr(r.kind)},\"id\":{r.id},\"name\":{jstr(r.name)},\"shape\":{jstr(opcodes.resource_shape_name(r.shape))},\"space\":{r.space},\"lower_bound\":{r.lower_bound},\"range_size\":{r.range_size}}")
+}
+mfields.push("\"resources\":[{res_items.join(",")}]")
+mfields.push("\"unknown_records\":{m.unknown_records}")
+mfields.push("\"unknown_blocks\":{m.unknown_blocks}")
+top.push("\"module\":\{{mfields.join(",")}}")
+}
+none=>top.push("\"module\":null")
+}
+"\{{top.join(",")}}"
+}

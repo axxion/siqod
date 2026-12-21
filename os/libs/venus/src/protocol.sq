@@ -1,0 +1,1170 @@
+// Venus Vulkan command & reply encoder/decoder for the 18-command core subset.
+//
+// Wire layout follows `VK_EXT_command_serialization.txt` and `VK_MESA_venus_protocol.xml`:
+//   - Command entry: DW0 = VkCommandTypeEXT, DW1 = VkCommandFlagsEXT, DW2..N = parameters.
+//   - Reply entry:   DW0 = VkCommandTypeEXT, DW1..N = return value (VkResult) + out parameters.
+//   - Every pointer/array is length-prefixed (`uint64_t`) and bounds-checked on decode.
+//   - Command lengths are implicit from `cmd_type`; unknown command IDs return an explicit error
+//     rather than guessing a skip length.
+use pkg.cmd_ids
+use pkg.cs
+const MAX_STR_LIST:Int=64
+const MAX_QUEUES:Int=32
+const MAX_SUBMITS:Int=64
+const MAX_HANDLES_PER_CMD:Int=256
+// ---- Command & Struct Data Models ----
+@derive(Eq,Show)
+pub struct ApplicationInfo{
+pub app_name:Opt[Str]
+pub app_version:U32
+pub engine_name:Opt[Str]
+pub engine_version:U32
+pub api_version:U32
+}
+@derive(Eq,Show)
+pub struct CreateInstanceCmd{
+pub flags:U32
+pub create_flags:U32
+pub app_info:Opt[ApplicationInfo]
+pub layers:List[Str]
+pub extensions:List[Str]
+pub instance_id:U64
+}
+@derive(Eq,Show)
+pub struct DestroyInstanceCmd{
+pub flags:U32
+pub instance_id:U64
+}
+@derive(Eq,Show)
+pub struct EnumeratePhysicalDevicesCmd{
+pub flags:U32
+pub instance_id:U64
+pub count:U32
+pub device_ids:List[U64]
+}
+@derive(Eq,Show)
+pub struct DeviceQueueCreateInfo{
+pub flags:U32
+pub queue_family_index:U32
+pub priorities_f32_bits:List[U32]
+}
+@derive(Eq,Show)
+pub struct CreateDeviceCmd{
+pub flags:U32
+pub physical_device_id:U64
+pub create_flags:U32
+pub queue_infos:List[DeviceQueueCreateInfo]
+pub layers:List[Str]
+pub extensions:List[Str]
+pub device_id:U64
+}
+@derive(Eq,Show)
+pub struct DestroyDeviceCmd{
+pub flags:U32
+pub device_id:U64
+}
+@derive(Eq,Show)
+pub struct GetDeviceQueueCmd{
+pub flags:U32
+pub device_id:U64
+pub queue_family_index:U32
+pub queue_index:U32
+pub queue_id:U64
+}
+@derive(Eq,Show)
+pub struct CreateBufferCmd{
+pub flags:U32
+pub device_id:U64
+pub create_flags:U32
+pub size:U64
+pub usage:U32
+pub sharing_mode:U32
+pub queue_family_indices:List[U32]
+pub buffer_id:U64
+}
+@derive(Eq,Show)
+pub struct DestroyBufferCmd{
+pub flags:U32
+pub device_id:U64
+pub buffer_id:U64
+}
+@derive(Eq,Show)
+pub struct AllocateMemoryCmd{
+pub flags:U32
+pub device_id:U64
+pub import_resource_id:Opt[U32]
+pub allocation_size:U64
+pub memory_type_index:U32
+pub memory_id:U64
+}
+@derive(Eq,Show)
+pub struct FreeMemoryCmd{
+pub flags:U32
+pub device_id:U64
+pub memory_id:U64
+}
+@derive(Eq,Show)
+pub struct BindBufferMemoryCmd{
+pub flags:U32
+pub device_id:U64
+pub buffer_id:U64
+pub memory_id:U64
+pub memory_offset:U64
+}
+@derive(Eq,Show)
+pub struct SubmitInfo{
+pub wait_semaphores:List[U64]
+pub wait_dst_stage_masks:List[U32]
+pub command_buffers:List[U64]
+pub signal_semaphores:List[U64]
+}
+@derive(Eq,Show)
+pub struct QueueSubmitCmd{
+pub flags:U32
+pub queue_id:U64
+pub submits:List[SubmitInfo]
+pub fence_id:U64
+}
+@derive(Eq,Show)
+pub struct CreateFenceCmd{
+pub flags:U32
+pub device_id:U64
+pub create_flags:U32
+pub fence_id:U64
+}
+@derive(Eq,Show)
+pub struct DestroyFenceCmd{
+pub flags:U32
+pub device_id:U64
+pub fence_id:U64
+}
+@derive(Eq,Show)
+pub struct SetReplyStreamMesaCmd{
+pub flags:U32
+pub resource_id:U32
+pub offset:U64
+pub size:U64
+}
+@derive(Eq,Show)
+pub struct CreateRingMesaCmd{
+pub flags:U32
+pub ring_id:U64
+pub create_flags:U32
+pub resource_id:U32
+pub offset:U64
+pub size:U64
+pub idle_timeout:U64
+pub head_offset:U64
+pub tail_offset:U64
+pub status_offset:U64
+pub buffer_offset:U64
+pub buffer_size:U64
+pub extra_offset:U64
+pub extra_size:U64
+}
+@derive(Eq,Show)
+pub struct DestroyRingMesaCmd{
+pub flags:U32
+pub ring_id:U64
+}
+@derive(Eq,Show)
+pub struct NotifyRingMesaCmd{
+pub flags:U32
+pub ring_id:U64
+pub seqno:U32
+pub notify_flags:U32
+}
+/// Decoded Venus command union for the 18-command core subset.
+@derive(Eq,Show)
+pub enum VenusCommand{
+CreateInstance(CreateInstanceCmd)
+DestroyInstance(DestroyInstanceCmd)
+EnumeratePhysicalDevices(EnumeratePhysicalDevicesCmd)
+CreateDevice(CreateDeviceCmd)
+DestroyDevice(DestroyDeviceCmd)
+GetDeviceQueue(GetDeviceQueueCmd)
+CreateBuffer(CreateBufferCmd)
+DestroyBuffer(DestroyBufferCmd)
+AllocateMemory(AllocateMemoryCmd)
+FreeMemory(FreeMemoryCmd)
+BindBufferMemory(BindBufferMemoryCmd)
+QueueSubmit(QueueSubmitCmd)
+CreateFence(CreateFenceCmd)
+DestroyFence(DestroyFenceCmd)
+SetReplyStreamMesa(SetReplyStreamMesaCmd)
+CreateRingMesa(CreateRingMesaCmd)
+DestroyRingMesa(DestroyRingMesaCmd)
+NotifyRingMesa(NotifyRingMesaCmd)
+}
+/// Decoded Venus reply union for commands that return a `VkResult` / out handles.
+@derive(Eq,Show)
+pub enum VenusReply{
+CreateInstance{result:I32,instance_id:U64}
+EnumeratePhysicalDevices{result:I32,count:U32,device_ids:List[U64]}
+CreateDevice{result:I32,device_id:U64}
+CreateBuffer{result:I32,buffer_id:U64}
+AllocateMemory{result:I32,memory_id:U64}
+BindBufferMemory{result:I32}
+QueueSubmit{result:I32}
+CreateFence{result:I32,fence_id:U64}
+}
+// ---- Internal Helpers ----
+fn write_str_array(mut w:cs.CsWriter,items:List[Str])->Res[(),Str]{
+if items.len()>MAX_STR_LIST{
+return err("venus.protocol: string array length exceeds cap")
+}
+cs.write_u32(mut w,items.len().to[U32]())?
+cs.write_array_size(mut w,items.len())?
+for s in items{
+cs.write_opt_cstr(mut w,some(s))?
+}
+ok(())
+}
+fn read_str_array(mut r:cs.CsReader)->Res[List[Str],Str]{
+let declared=cs.read_u32(mut r)?
+let wire_len=cs.read_array_size(mut r,MAX_STR_LIST)?
+if wire_len!=declared.to[Int](){
+return err("venus.protocol: string array count mismatch ({declared} vs {wire_len})")
+}
+var out:List[Str]=[]
+var i=0
+while i<wire_len{
+let s=cs.read_opt_cstr(mut r,cs.DEFAULT_MAX_STRING_LEN)?
+match s{
+some(v)=>out.push(v)
+none=>return err("venus.protocol: null string inside name array")
+}
+i+=1
+}
+ok(out)
+}
+fn write_u32_array(mut w:cs.CsWriter,items:List[U32],max_len:Int)->Res[(),Str]{
+if items.len()>max_len{
+return err("venus.protocol: u32 array exceeds cap")
+}
+cs.write_array_size(mut w,items.len())?
+for v in items{
+cs.write_u32(mut w,v)?
+}
+ok(())
+}
+fn read_u32_array(mut r:cs.CsReader,expected:Int,max_len:Int)->Res[List[U32],Str]{
+let n=cs.read_array_size(mut r,max_len)?
+if n!=expected{
+return err("venus.protocol: u32 array length mismatch ({expected} vs {n})")
+}
+var out:List[U32]=[]
+var i=0
+while i<n{
+out.push(cs.read_u32(mut r)?)
+i+=1
+}
+ok(out)
+}
+fn write_handle_array(mut w:cs.CsWriter,items:List[U64],max_len:Int)->Res[(),Str]{
+if items.len()>max_len{
+return err("venus.protocol: handle array exceeds cap")
+}
+cs.write_array_size(mut w,items.len())?
+for h in items{
+cs.write_handle(mut w,h)?
+}
+ok(())
+}
+fn read_handle_array(mut r:cs.CsReader,expected:Int,max_len:Int)->Res[List[U64],Str]{
+let n=cs.read_array_size(mut r,max_len)?
+if n!=expected{
+return err("venus.protocol: handle array length mismatch ({expected} vs {n})")
+}
+var out:List[U64]=[]
+var i=0
+while i<n{
+out.push(cs.read_handle(mut r)?)
+i+=1
+}
+ok(out)
+}
+fn expect_stype(mut r:cs.CsReader,expected:U32)->Res[(),Str]{
+let st=cs.read_u32(mut r)?
+if st!=expected{
+return err("venus.protocol: unexpected sType {st} (expected {expected})")
+}
+ok(())
+}
+fn expect_null_pnext(mut r:cs.CsReader)->Res[(),Str]{
+let has_next=cs.read_simple_ptr(mut r)?
+if has_next{
+return err("venus.protocol: unsupported non-null pNext chain")
+}
+ok(())
+}
+fn expect_null_allocator(mut r:cs.CsReader)->Res[(),Str]{
+let has_alloc=cs.read_simple_ptr(mut r)?
+if has_alloc{
+return err("venus.protocol: pAllocator cannot be serialized")
+}
+ok(())
+}
+// ---- Command Encoders ----
+pub fn encode_create_instance(mut w:cs.CsWriter,c:CreateInstanceCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_CREATE_INSTANCE,c.flags)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_u32(mut w,cmd_ids.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_u32(mut w,c.create_flags)?
+match c.app_info{
+none=>cs.write_simple_ptr(mut w,false)?
+some(ai)=>{
+cs.write_simple_ptr(mut w,true)?
+cs.write_u32(mut w,cmd_ids.VK_STRUCTURE_TYPE_APPLICATION_INFO)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_opt_cstr(mut w,ai.app_name)?
+cs.write_u32(mut w,ai.app_version)?
+cs.write_opt_cstr(mut w,ai.engine_name)?
+cs.write_u32(mut w,ai.engine_version)?
+cs.write_u32(mut w,ai.api_version)?
+}
+}
+write_str_array(mut w,c.layers)?
+write_str_array(mut w,c.extensions)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_handle(mut w,c.instance_id)
+}
+pub fn encode_destroy_instance(mut w:cs.CsWriter,c:DestroyInstanceCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_DESTROY_INSTANCE,c.flags)?
+cs.write_handle(mut w,c.instance_id)?
+cs.write_simple_ptr(mut w,false)
+}
+pub fn encode_enumerate_physical_devices(mut w:cs.CsWriter,c:EnumeratePhysicalDevicesCmd)->Res[(),Str]{
+if not c.device_ids.is_empty()and c.device_ids.len()!=c.count.to[Int](){
+return err("venus.protocol: physical device count does not match device_ids length")
+}
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_ENUMERATE_PHYSICAL_DEVICES,c.flags)?
+cs.write_handle(mut w,c.instance_id)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_u32(mut w,c.count)?
+write_handle_array(mut w,c.device_ids,MAX_HANDLES_PER_CMD)
+}
+pub fn encode_create_device(mut w:cs.CsWriter,c:CreateDeviceCmd)->Res[(),Str]{
+if c.queue_infos.len()>MAX_QUEUES{
+return err("venus.protocol: too many queue create infos")
+}
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_CREATE_DEVICE,c.flags)?
+cs.write_handle(mut w,c.physical_device_id)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_u32(mut w,cmd_ids.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_u32(mut w,c.create_flags)?
+cs.write_u32(mut w,c.queue_infos.len().to[U32]())?
+cs.write_array_size(mut w,c.queue_infos.len())?
+for qi in c.queue_infos{
+cs.write_u32(mut w,cmd_ids.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_u32(mut w,qi.flags)?
+cs.write_u32(mut w,qi.queue_family_index)?
+cs.write_u32(mut w,qi.priorities_f32_bits.len().to[U32]())?
+write_u32_array(mut w,qi.priorities_f32_bits,MAX_QUEUES)?
+}
+write_str_array(mut w,c.layers)?
+write_str_array(mut w,c.extensions)?
+// pEnabledFeatures = NULL (core subset)
+cs.write_simple_ptr(mut w,false)?
+// pAllocator = NULL
+cs.write_simple_ptr(mut w,false)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_handle(mut w,c.device_id)
+}
+pub fn encode_destroy_device(mut w:cs.CsWriter,c:DestroyDeviceCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_DESTROY_DEVICE,c.flags)?
+cs.write_handle(mut w,c.device_id)?
+cs.write_simple_ptr(mut w,false)
+}
+pub fn encode_get_device_queue(mut w:cs.CsWriter,c:GetDeviceQueueCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_GET_DEVICE_QUEUE,c.flags)?
+cs.write_handle(mut w,c.device_id)?
+cs.write_u32(mut w,c.queue_family_index)?
+cs.write_u32(mut w,c.queue_index)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_handle(mut w,c.queue_id)
+}
+pub fn encode_create_buffer(mut w:cs.CsWriter,c:CreateBufferCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_CREATE_BUFFER,c.flags)?
+cs.write_handle(mut w,c.device_id)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_u32(mut w,cmd_ids.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_u32(mut w,c.create_flags)?
+cs.write_u64(mut w,c.size)?
+cs.write_u32(mut w,c.usage)?
+cs.write_u32(mut w,c.sharing_mode)?
+cs.write_u32(mut w,c.queue_family_indices.len().to[U32]())?
+write_u32_array(mut w,c.queue_family_indices,MAX_QUEUES)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_handle(mut w,c.buffer_id)
+}
+pub fn encode_destroy_buffer(mut w:cs.CsWriter,c:DestroyBufferCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_DESTROY_BUFFER,c.flags)?
+cs.write_handle(mut w,c.device_id)?
+cs.write_handle(mut w,c.buffer_id)?
+cs.write_simple_ptr(mut w,false)
+}
+pub fn encode_allocate_memory(mut w:cs.CsWriter,c:AllocateMemoryCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_ALLOCATE_MEMORY,c.flags)?
+cs.write_handle(mut w,c.device_id)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_u32(mut w,cmd_ids.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)?
+match c.import_resource_id{
+none=>cs.write_simple_ptr(mut w,false)?
+some(rid)=>{
+cs.write_simple_ptr(mut w,true)?
+cs.write_u32(mut w,cmd_ids.VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_u32(mut w,rid)?
+}
+}
+cs.write_u64(mut w,c.allocation_size)?
+cs.write_u32(mut w,c.memory_type_index)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_handle(mut w,c.memory_id)
+}
+pub fn encode_free_memory(mut w:cs.CsWriter,c:FreeMemoryCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_FREE_MEMORY,c.flags)?
+cs.write_handle(mut w,c.device_id)?
+cs.write_handle(mut w,c.memory_id)?
+cs.write_simple_ptr(mut w,false)
+}
+pub fn encode_bind_buffer_memory(mut w:cs.CsWriter,c:BindBufferMemoryCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_BIND_BUFFER_MEMORY,c.flags)?
+cs.write_handle(mut w,c.device_id)?
+cs.write_handle(mut w,c.buffer_id)?
+cs.write_handle(mut w,c.memory_id)?
+cs.write_u64(mut w,c.memory_offset)
+}
+pub fn encode_queue_submit(mut w:cs.CsWriter,c:QueueSubmitCmd)->Res[(),Str]{
+if c.submits.len()>MAX_SUBMITS{
+return err("venus.protocol: submitCount exceeds cap")
+}
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_QUEUE_SUBMIT,c.flags)?
+cs.write_handle(mut w,c.queue_id)?
+cs.write_u32(mut w,c.submits.len().to[U32]())?
+cs.write_array_size(mut w,c.submits.len())?
+for s in c.submits{
+if s.wait_semaphores.len()!=s.wait_dst_stage_masks.len(){
+return err("venus.protocol: wait_semaphores and wait_dst_stage_masks length mismatch")
+}
+cs.write_u32(mut w,cmd_ids.VK_STRUCTURE_TYPE_SUBMIT_INFO)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_u32(mut w,s.wait_semaphores.len().to[U32]())?
+write_handle_array(mut w,s.wait_semaphores,MAX_HANDLES_PER_CMD)?
+write_u32_array(mut w,s.wait_dst_stage_masks,MAX_HANDLES_PER_CMD)?
+cs.write_u32(mut w,s.command_buffers.len().to[U32]())?
+write_handle_array(mut w,s.command_buffers,MAX_HANDLES_PER_CMD)?
+cs.write_u32(mut w,s.signal_semaphores.len().to[U32]())?
+write_handle_array(mut w,s.signal_semaphores,MAX_HANDLES_PER_CMD)?
+}
+cs.write_handle(mut w,c.fence_id)
+}
+pub fn encode_create_fence(mut w:cs.CsWriter,c:CreateFenceCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_CREATE_FENCE,c.flags)?
+cs.write_handle(mut w,c.device_id)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_u32(mut w,cmd_ids.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_u32(mut w,c.create_flags)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_handle(mut w,c.fence_id)
+}
+pub fn encode_destroy_fence(mut w:cs.CsWriter,c:DestroyFenceCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_DESTROY_FENCE,c.flags)?
+cs.write_handle(mut w,c.device_id)?
+cs.write_handle(mut w,c.fence_id)?
+cs.write_simple_ptr(mut w,false)
+}
+pub fn encode_set_reply_stream_mesa(mut w:cs.CsWriter,c:SetReplyStreamMesaCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_SET_REPLY_COMMAND_STREAM_MESA,c.flags)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_u32(mut w,c.resource_id)?
+cs.write_u64(mut w,c.offset)?
+cs.write_u64(mut w,c.size)
+}
+pub fn encode_create_ring_mesa(mut w:cs.CsWriter,c:CreateRingMesaCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_CREATE_RING_MESA,c.flags)?
+cs.write_u64(mut w,c.ring_id)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_u32(mut w,cmd_ids.VK_STRUCTURE_TYPE_RING_CREATE_INFO_MESA)?
+cs.write_simple_ptr(mut w,false)?
+cs.write_u32(mut w,c.create_flags)?
+cs.write_u32(mut w,c.resource_id)?
+cs.write_u64(mut w,c.offset)?
+cs.write_u64(mut w,c.size)?
+cs.write_u64(mut w,c.idle_timeout)?
+cs.write_u64(mut w,c.head_offset)?
+cs.write_u64(mut w,c.tail_offset)?
+cs.write_u64(mut w,c.status_offset)?
+cs.write_u64(mut w,c.buffer_offset)?
+cs.write_u64(mut w,c.buffer_size)?
+cs.write_u64(mut w,c.extra_offset)?
+cs.write_u64(mut w,c.extra_size)
+}
+pub fn encode_destroy_ring_mesa(mut w:cs.CsWriter,c:DestroyRingMesaCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_DESTROY_RING_MESA,c.flags)?
+cs.write_u64(mut w,c.ring_id)
+}
+pub fn encode_notify_ring_mesa(mut w:cs.CsWriter,c:NotifyRingMesaCmd)->Res[(),Str]{
+cs.write_cmd_header(mut w,cmd_ids.CMD_VK_NOTIFY_RING_MESA,c.flags)?
+cs.write_u64(mut w,c.ring_id)?
+cs.write_u32(mut w,c.seqno)?
+cs.write_u32(mut w,c.notify_flags)
+}
+/// Encode any `VenusCommand` variant into `w`.
+pub fn encode_command(mut w:cs.CsWriter,cmd:VenusCommand)->Res[(),Str]{
+match cmd{
+CreateInstance(c)=>encode_create_instance(mut w,c)
+DestroyInstance(c)=>encode_destroy_instance(mut w,c)
+EnumeratePhysicalDevices(c)=>encode_enumerate_physical_devices(mut w,c)
+CreateDevice(c)=>encode_create_device(mut w,c)
+DestroyDevice(c)=>encode_destroy_device(mut w,c)
+GetDeviceQueue(c)=>encode_get_device_queue(mut w,c)
+CreateBuffer(c)=>encode_create_buffer(mut w,c)
+DestroyBuffer(c)=>encode_destroy_buffer(mut w,c)
+AllocateMemory(c)=>encode_allocate_memory(mut w,c)
+FreeMemory(c)=>encode_free_memory(mut w,c)
+BindBufferMemory(c)=>encode_bind_buffer_memory(mut w,c)
+QueueSubmit(c)=>encode_queue_submit(mut w,c)
+CreateFence(c)=>encode_create_fence(mut w,c)
+DestroyFence(c)=>encode_destroy_fence(mut w,c)
+SetReplyStreamMesa(c)=>encode_set_reply_stream_mesa(mut w,c)
+CreateRingMesa(c)=>encode_create_ring_mesa(mut w,c)
+DestroyRingMesa(c)=>encode_destroy_ring_mesa(mut w,c)
+NotifyRingMesa(c)=>encode_notify_ring_mesa(mut w,c)
+}
+}
+// ---- Command Decoder ----
+/// Decode the next Venus command from `r`. Rejects unknown IDs, bad `sType`, invalid pointers,
+/// mismatched counts, or truncated payloads without panicking.
+pub fn decode_next_command(mut r:cs.CsReader)->Res[VenusCommand,Str]{
+let hdr=cs.read_cmd_header(mut r)?
+let ct=hdr.cmd_type
+let fl=hdr.flags
+if ct==cmd_ids.CMD_VK_CREATE_INSTANCE{
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkCreateInstance missing pCreateInfo")
+}
+expect_stype(mut r,cmd_ids.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)?
+expect_null_pnext(mut r)?
+let cflags=cs.read_u32(mut r)?
+let has_app=cs.read_simple_ptr(mut r)?
+let app_info:Opt[ApplicationInfo]=if has_app{
+expect_stype(mut r,cmd_ids.VK_STRUCTURE_TYPE_APPLICATION_INFO)?
+expect_null_pnext(mut r)?
+let an=cs.read_opt_cstr(mut r,cs.DEFAULT_MAX_STRING_LEN)?
+let av=cs.read_u32(mut r)?
+let en=cs.read_opt_cstr(mut r,cs.DEFAULT_MAX_STRING_LEN)?
+let ev=cs.read_u32(mut r)?
+let api=cs.read_u32(mut r)?
+some(ApplicationInfo{app_name:an,app_version:av,engine_name:en,engine_version:ev,api_version:api})
+}else{
+none
+}
+let layers=read_str_array(mut r)?
+let exts=read_str_array(mut r)?
+expect_null_allocator(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkCreateInstance missing pInstance")
+}
+let iid=cs.read_handle(mut r)?
+return ok(VenusCommand.CreateInstance(CreateInstanceCmd{
+flags:fl,
+create_flags:cflags,
+app_info:app_info,
+layers:layers,
+extensions:exts,
+instance_id:iid,
+}))
+}
+if ct==cmd_ids.CMD_VK_DESTROY_INSTANCE{
+let iid=cs.read_handle(mut r)?
+expect_null_allocator(mut r)?
+return ok(VenusCommand.DestroyInstance(DestroyInstanceCmd{flags:fl,instance_id:iid}))
+}
+if ct==cmd_ids.CMD_VK_ENUMERATE_PHYSICAL_DEVICES{
+let iid=cs.read_handle(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkEnumeratePhysicalDevices missing pPhysicalDeviceCount")
+}
+let cnt=cs.read_u32(mut r)?
+let arr_n=cs.read_array_size(mut r,MAX_HANDLES_PER_CMD)?
+if arr_n!=0 and arr_n!=cnt.to[Int](){
+return err("venus.protocol: vkEnumeratePhysicalDevices array length mismatch")
+}
+var devs:List[U64]=[]
+var i=0
+while i<arr_n{
+devs.push(cs.read_handle(mut r)?)
+i+=1
+}
+return ok(VenusCommand.EnumeratePhysicalDevices(EnumeratePhysicalDevicesCmd{
+flags:fl,
+instance_id:iid,
+count:cnt,
+device_ids:devs,
+}))
+}
+if ct==cmd_ids.CMD_VK_CREATE_DEVICE{
+let phys=cs.read_handle(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkCreateDevice missing pCreateInfo")
+}
+expect_stype(mut r,cmd_ids.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)?
+expect_null_pnext(mut r)?
+let cflags=cs.read_u32(mut r)?
+let qcnt=cs.read_u32(mut r)?
+let qn=cs.read_array_size(mut r,MAX_QUEUES)?
+if qn!=qcnt.to[Int](){
+return err("venus.protocol: vkCreateDevice queueCreateInfoCount mismatch")
+}
+var qinfos:List[DeviceQueueCreateInfo]=[]
+var i=0
+while i<qn{
+expect_stype(mut r,cmd_ids.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)?
+expect_null_pnext(mut r)?
+let qf=cs.read_u32(mut r)?
+let qfam=cs.read_u32(mut r)?
+let pcnt=cs.read_u32(mut r)?
+let prios=read_u32_array(mut r,pcnt.to[Int](),MAX_QUEUES)?
+qinfos.push(DeviceQueueCreateInfo{flags:qf,queue_family_index:qfam,priorities_f32_bits:prios})
+i+=1
+}
+let layers=read_str_array(mut r)?
+let exts=read_str_array(mut r)?
+if cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkCreateDevice non-null pEnabledFeatures not in core subset")
+}
+expect_null_allocator(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkCreateDevice missing pDevice")
+}
+let did=cs.read_handle(mut r)?
+return ok(VenusCommand.CreateDevice(CreateDeviceCmd{
+flags:fl,
+physical_device_id:phys,
+create_flags:cflags,
+queue_infos:qinfos,
+layers:layers,
+extensions:exts,
+device_id:did,
+}))
+}
+if ct==cmd_ids.CMD_VK_DESTROY_DEVICE{
+let did=cs.read_handle(mut r)?
+expect_null_allocator(mut r)?
+return ok(VenusCommand.DestroyDevice(DestroyDeviceCmd{flags:fl,device_id:did}))
+}
+if ct==cmd_ids.CMD_VK_GET_DEVICE_QUEUE{
+let did=cs.read_handle(mut r)?
+let qfam=cs.read_u32(mut r)?
+let qidx=cs.read_u32(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkGetDeviceQueue missing pQueue")
+}
+let qid=cs.read_handle(mut r)?
+return ok(VenusCommand.GetDeviceQueue(GetDeviceQueueCmd{
+flags:fl,
+device_id:did,
+queue_family_index:qfam,
+queue_index:qidx,
+queue_id:qid,
+}))
+}
+if ct==cmd_ids.CMD_VK_CREATE_BUFFER{
+let did=cs.read_handle(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkCreateBuffer missing pCreateInfo")
+}
+expect_stype(mut r,cmd_ids.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)?
+expect_null_pnext(mut r)?
+let cflags=cs.read_u32(mut r)?
+let sz=cs.read_u64(mut r)?
+let usage=cs.read_u32(mut r)?
+let smode=cs.read_u32(mut r)?
+let qfcnt=cs.read_u32(mut r)?
+let qfams=read_u32_array(mut r,qfcnt.to[Int](),MAX_QUEUES)?
+expect_null_allocator(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkCreateBuffer missing pBuffer")
+}
+let bid=cs.read_handle(mut r)?
+return ok(VenusCommand.CreateBuffer(CreateBufferCmd{
+flags:fl,
+device_id:did,
+create_flags:cflags,
+size:sz,
+usage:usage,
+sharing_mode:smode,
+queue_family_indices:qfams,
+buffer_id:bid,
+}))
+}
+if ct==cmd_ids.CMD_VK_DESTROY_BUFFER{
+let did=cs.read_handle(mut r)?
+let bid=cs.read_handle(mut r)?
+expect_null_allocator(mut r)?
+return ok(VenusCommand.DestroyBuffer(DestroyBufferCmd{flags:fl,device_id:did,buffer_id:bid}))
+}
+if ct==cmd_ids.CMD_VK_ALLOCATE_MEMORY{
+let did=cs.read_handle(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkAllocateMemory missing pAllocateInfo")
+}
+expect_stype(mut r,cmd_ids.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)?
+let has_pnext=cs.read_simple_ptr(mut r)?
+let import_rid:Opt[U32]=if has_pnext{
+expect_stype(mut r,cmd_ids.VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA)?
+expect_null_pnext(mut r)?
+some(cs.read_u32(mut r)?)
+}else{
+none
+}
+let alloc_sz=cs.read_u64(mut r)?
+let mtype=cs.read_u32(mut r)?
+expect_null_allocator(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkAllocateMemory missing pMemory")
+}
+let mid=cs.read_handle(mut r)?
+return ok(VenusCommand.AllocateMemory(AllocateMemoryCmd{
+flags:fl,
+device_id:did,
+import_resource_id:import_rid,
+allocation_size:alloc_sz,
+memory_type_index:mtype,
+memory_id:mid,
+}))
+}
+if ct==cmd_ids.CMD_VK_FREE_MEMORY{
+let did=cs.read_handle(mut r)?
+let mid=cs.read_handle(mut r)?
+expect_null_allocator(mut r)?
+return ok(VenusCommand.FreeMemory(FreeMemoryCmd{flags:fl,device_id:did,memory_id:mid}))
+}
+if ct==cmd_ids.CMD_VK_BIND_BUFFER_MEMORY{
+let did=cs.read_handle(mut r)?
+let bid=cs.read_handle(mut r)?
+let mid=cs.read_handle(mut r)?
+let off=cs.read_u64(mut r)?
+return ok(VenusCommand.BindBufferMemory(BindBufferMemoryCmd{
+flags:fl,
+device_id:did,
+buffer_id:bid,
+memory_id:mid,
+memory_offset:off,
+}))
+}
+if ct==cmd_ids.CMD_VK_QUEUE_SUBMIT{
+let qid=cs.read_handle(mut r)?
+let scnt=cs.read_u32(mut r)?
+let sn=cs.read_array_size(mut r,MAX_SUBMITS)?
+if sn!=scnt.to[Int](){
+return err("venus.protocol: vkQueueSubmit submitCount mismatch")
+}
+var subs:List[SubmitInfo]=[]
+var i=0
+while i<sn{
+expect_stype(mut r,cmd_ids.VK_STRUCTURE_TYPE_SUBMIT_INFO)?
+expect_null_pnext(mut r)?
+let wcnt=cs.read_u32(mut r)?
+let wsems=read_handle_array(mut r,wcnt.to[Int](),MAX_HANDLES_PER_CMD)?
+let wmasks=read_u32_array(mut r,wcnt.to[Int](),MAX_HANDLES_PER_CMD)?
+let ccnt=cs.read_u32(mut r)?
+let cbufs=read_handle_array(mut r,ccnt.to[Int](),MAX_HANDLES_PER_CMD)?
+let sigcnt=cs.read_u32(mut r)?
+let ssems=read_handle_array(mut r,sigcnt.to[Int](),MAX_HANDLES_PER_CMD)?
+subs.push(SubmitInfo{
+wait_semaphores:wsems,
+wait_dst_stage_masks:wmasks,
+command_buffers:cbufs,
+signal_semaphores:ssems,
+})
+i+=1
+}
+let fid=cs.read_handle(mut r)?
+return ok(VenusCommand.QueueSubmit(QueueSubmitCmd{
+flags:fl,
+queue_id:qid,
+submits:subs,
+fence_id:fid,
+}))
+}
+if ct==cmd_ids.CMD_VK_CREATE_FENCE{
+let did=cs.read_handle(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkCreateFence missing pCreateInfo")
+}
+expect_stype(mut r,cmd_ids.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)?
+expect_null_pnext(mut r)?
+let cflags=cs.read_u32(mut r)?
+expect_null_allocator(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkCreateFence missing pFence")
+}
+let fid=cs.read_handle(mut r)?
+return ok(VenusCommand.CreateFence(CreateFenceCmd{
+flags:fl,
+device_id:did,
+create_flags:cflags,
+fence_id:fid,
+}))
+}
+if ct==cmd_ids.CMD_VK_DESTROY_FENCE{
+let did=cs.read_handle(mut r)?
+let fid=cs.read_handle(mut r)?
+expect_null_allocator(mut r)?
+return ok(VenusCommand.DestroyFence(DestroyFenceCmd{flags:fl,device_id:did,fence_id:fid}))
+}
+if ct==cmd_ids.CMD_VK_SET_REPLY_COMMAND_STREAM_MESA{
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkSetReplyCommandStreamMESA missing pStream")
+}
+let rid=cs.read_u32(mut r)?
+let off=cs.read_u64(mut r)?
+let sz=cs.read_u64(mut r)?
+return ok(VenusCommand.SetReplyStreamMesa(SetReplyStreamMesaCmd{
+flags:fl,
+resource_id:rid,
+offset:off,
+size:sz,
+}))
+}
+if ct==cmd_ids.CMD_VK_CREATE_RING_MESA{
+let ring_id=cs.read_u64(mut r)?
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: vkCreateRingMESA missing pCreateInfo")
+}
+expect_stype(mut r,cmd_ids.VK_STRUCTURE_TYPE_RING_CREATE_INFO_MESA)?
+expect_null_pnext(mut r)?
+let cflags=cs.read_u32(mut r)?
+let rid=cs.read_u32(mut r)?
+let off=cs.read_u64(mut r)?
+let sz=cs.read_u64(mut r)?
+let idle=cs.read_u64(mut r)?
+let hoff=cs.read_u64(mut r)?
+let toff=cs.read_u64(mut r)?
+let soff=cs.read_u64(mut r)?
+let boff=cs.read_u64(mut r)?
+let bsz=cs.read_u64(mut r)?
+let eoff=cs.read_u64(mut r)?
+let esz=cs.read_u64(mut r)?
+return ok(VenusCommand.CreateRingMesa(CreateRingMesaCmd{
+flags:fl,
+ring_id:ring_id,
+create_flags:cflags,
+resource_id:rid,
+offset:off,
+size:sz,
+idle_timeout:idle,
+head_offset:hoff,
+tail_offset:toff,
+status_offset:soff,
+buffer_offset:boff,
+buffer_size:bsz,
+extra_offset:eoff,
+extra_size:esz,
+}))
+}
+if ct==cmd_ids.CMD_VK_DESTROY_RING_MESA{
+let ring_id=cs.read_u64(mut r)?
+return ok(VenusCommand.DestroyRingMesa(DestroyRingMesaCmd{flags:fl,ring_id:ring_id}))
+}
+if ct==cmd_ids.CMD_VK_NOTIFY_RING_MESA{
+let ring_id=cs.read_u64(mut r)?
+let seqno=cs.read_u32(mut r)?
+let nflags=cs.read_u32(mut r)?
+return ok(VenusCommand.NotifyRingMesa(NotifyRingMesaCmd{
+flags:fl,
+ring_id:ring_id,
+seqno:seqno,
+notify_flags:nflags,
+}))
+}
+err("venus.protocol: unknown or unimplemented command type {ct}")
+}
+// ---- Reply Encoder & Decoder ----
+pub fn encode_reply(mut w:cs.CsWriter,rep:VenusReply)->Res[(),Str]{
+match rep{
+CreateInstance{result,instance_id}=>{
+cs.write_reply_header(mut w,cmd_ids.CMD_VK_CREATE_INSTANCE)?
+cs.write_i32(mut w,result)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_handle(mut w,instance_id)
+}
+EnumeratePhysicalDevices{result,count,device_ids}=>{
+cs.write_reply_header(mut w,cmd_ids.CMD_VK_ENUMERATE_PHYSICAL_DEVICES)?
+cs.write_i32(mut w,result)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_u32(mut w,count)?
+write_handle_array(mut w,device_ids,MAX_HANDLES_PER_CMD)
+}
+CreateDevice{result,device_id}=>{
+cs.write_reply_header(mut w,cmd_ids.CMD_VK_CREATE_DEVICE)?
+cs.write_i32(mut w,result)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_handle(mut w,device_id)
+}
+CreateBuffer{result,buffer_id}=>{
+cs.write_reply_header(mut w,cmd_ids.CMD_VK_CREATE_BUFFER)?
+cs.write_i32(mut w,result)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_handle(mut w,buffer_id)
+}
+AllocateMemory{result,memory_id}=>{
+cs.write_reply_header(mut w,cmd_ids.CMD_VK_ALLOCATE_MEMORY)?
+cs.write_i32(mut w,result)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_handle(mut w,memory_id)
+}
+BindBufferMemory{result}=>{
+cs.write_reply_header(mut w,cmd_ids.CMD_VK_BIND_BUFFER_MEMORY)?
+cs.write_i32(mut w,result)
+}
+QueueSubmit{result}=>{
+cs.write_reply_header(mut w,cmd_ids.CMD_VK_QUEUE_SUBMIT)?
+cs.write_i32(mut w,result)
+}
+CreateFence{result,fence_id}=>{
+cs.write_reply_header(mut w,cmd_ids.CMD_VK_CREATE_FENCE)?
+cs.write_i32(mut w,result)?
+cs.write_simple_ptr(mut w,true)?
+cs.write_handle(mut w,fence_id)
+}
+}
+}
+pub fn decode_next_reply(mut r:cs.CsReader)->Res[VenusReply,Str]{
+let ct=cs.read_reply_header(mut r)?
+let res=cs.read_i32(mut r)?
+if ct==cmd_ids.CMD_VK_CREATE_INSTANCE{
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: reply vkCreateInstance missing pInstance")
+}
+return ok(VenusReply.CreateInstance{result:res,instance_id:cs.read_handle(mut r)?})
+}
+if ct==cmd_ids.CMD_VK_ENUMERATE_PHYSICAL_DEVICES{
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: reply vkEnumeratePhysicalDevices missing count")
+}
+let cnt=cs.read_u32(mut r)?
+let arr_n=cs.read_array_size(mut r,MAX_HANDLES_PER_CMD)?
+var devs:List[U64]=[]
+var i=0
+while i<arr_n{
+devs.push(cs.read_handle(mut r)?)
+i+=1
+}
+return ok(VenusReply.EnumeratePhysicalDevices{result:res,count:cnt,device_ids:devs})
+}
+if ct==cmd_ids.CMD_VK_CREATE_DEVICE{
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: reply vkCreateDevice missing pDevice")
+}
+return ok(VenusReply.CreateDevice{result:res,device_id:cs.read_handle(mut r)?})
+}
+if ct==cmd_ids.CMD_VK_CREATE_BUFFER{
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: reply vkCreateBuffer missing pBuffer")
+}
+return ok(VenusReply.CreateBuffer{result:res,buffer_id:cs.read_handle(mut r)?})
+}
+if ct==cmd_ids.CMD_VK_ALLOCATE_MEMORY{
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: reply vkAllocateMemory missing pMemory")
+}
+return ok(VenusReply.AllocateMemory{result:res,memory_id:cs.read_handle(mut r)?})
+}
+if ct==cmd_ids.CMD_VK_BIND_BUFFER_MEMORY{
+return ok(VenusReply.BindBufferMemory{result:res})
+}
+if ct==cmd_ids.CMD_VK_QUEUE_SUBMIT{
+return ok(VenusReply.QueueSubmit{result:res})
+}
+if ct==cmd_ids.CMD_VK_CREATE_FENCE{
+if not cs.read_simple_ptr(mut r)?{
+return err("venus.protocol: reply vkCreateFence missing pFence")
+}
+return ok(VenusReply.CreateFence{result:res,fence_id:cs.read_handle(mut r)?})
+}
+err("venus.protocol: unknown or non-reply command type {ct}")
+}
+test"protocol round-trip for all 18 core Venus commands and replies"{
+let cmds:List[VenusCommand]=[
+VenusCommand.SetReplyStreamMesa(SetReplyStreamMesaCmd{flags:0,resource_id:10,offset:0,size:65536}),
+VenusCommand.CreateRingMesa(CreateRingMesaCmd{
+flags:0,ring_id:1,create_flags:0,resource_id:11,offset:0,size:131072,idle_timeout:1000000,
+head_offset:0,tail_offset:64,status_offset:128,buffer_offset:4096,buffer_size:65536,extra_offset:69632,extra_size:4096,
+}),
+VenusCommand.CreateInstance(CreateInstanceCmd{
+flags:cmd_ids.VK_COMMAND_GENERATE_REPLY_BIT_EXT,
+create_flags:0,
+app_info:some(ApplicationInfo{app_name:some("siqod-vk"),app_version:1,engine_name:some("siq"),engine_version:2,api_version:4198400}),
+layers:[],
+extensions:["VK_KHR_external_memory_capabilities"],
+instance_id:100,
+}),
+VenusCommand.EnumeratePhysicalDevices(EnumeratePhysicalDevicesCmd{
+flags:cmd_ids.VK_COMMAND_GENERATE_REPLY_BIT_EXT,instance_id:100,count:1,device_ids:[200],
+}),
+VenusCommand.CreateDevice(CreateDeviceCmd{
+flags:cmd_ids.VK_COMMAND_GENERATE_REPLY_BIT_EXT,
+physical_device_id:200,
+create_flags:0,
+queue_infos:[DeviceQueueCreateInfo{flags:0,queue_family_index:0,priorities_f32_bits:[0x3F800000]}],
+layers:[],
+extensions:["VK_KHR_external_memory_fd"],
+device_id:300,
+}),
+VenusCommand.GetDeviceQueue(GetDeviceQueueCmd{flags:0,device_id:300,queue_family_index:0,queue_index:0,queue_id:400}),
+VenusCommand.CreateBuffer(CreateBufferCmd{
+flags:cmd_ids.VK_COMMAND_GENERATE_REPLY_BIT_EXT,
+device_id:300,create_flags:0,size:4096,usage:0x80,sharing_mode:0,queue_family_indices:[],buffer_id:500,
+}),
+VenusCommand.AllocateMemory(AllocateMemoryCmd{
+flags:cmd_ids.VK_COMMAND_GENERATE_REPLY_BIT_EXT,
+device_id:300,import_resource_id:some(42),allocation_size:4096,memory_type_index:0,memory_id:600,
+}),
+VenusCommand.BindBufferMemory(BindBufferMemoryCmd{
+flags:cmd_ids.VK_COMMAND_GENERATE_REPLY_BIT_EXT,device_id:300,buffer_id:500,memory_id:600,memory_offset:0,
+}),
+VenusCommand.CreateFence(CreateFenceCmd{
+flags:cmd_ids.VK_COMMAND_GENERATE_REPLY_BIT_EXT,device_id:300,create_flags:1,fence_id:700,
+}),
+VenusCommand.QueueSubmit(QueueSubmitCmd{
+flags:cmd_ids.VK_COMMAND_GENERATE_REPLY_BIT_EXT,
+queue_id:400,
+submits:[SubmitInfo{wait_semaphores:[800],wait_dst_stage_masks:[0x400],command_buffers:[900],signal_semaphores:[801]}],
+fence_id:700,
+}),
+VenusCommand.NotifyRingMesa(NotifyRingMesaCmd{flags:0,ring_id:1,seqno:7,notify_flags:0}),
+VenusCommand.DestroyFence(DestroyFenceCmd{flags:0,device_id:300,fence_id:700}),
+VenusCommand.DestroyBuffer(DestroyBufferCmd{flags:0,device_id:300,buffer_id:500}),
+VenusCommand.FreeMemory(FreeMemoryCmd{flags:0,device_id:300,memory_id:600}),
+VenusCommand.DestroyDevice(DestroyDeviceCmd{flags:0,device_id:300}),
+VenusCommand.DestroyInstance(DestroyInstanceCmd{flags:0,instance_id:100}),
+VenusCommand.DestroyRingMesa(DestroyRingMesaCmd{flags:0,ring_id:1}),
+]
+assert cmds.len()==cmd_ids.CODED_COMMAND_COUNT
+var w=cs.new_writer()
+for c in cmds{
+encode_command(mut w,c).unwrap()
+}
+let raw=cs.writer_finish(w).unwrap()
+var r=cs.new_reader(raw).unwrap()
+var idx=0
+while not cs.reader_eof(r){
+let dec=decode_next_command(mut r).unwrap()
+assert dec==cmds[idx]
+idx+=1
+}
+assert idx==cmds.len()
+// Replies round-trip
+let reps:List[VenusReply]=[
+VenusReply.CreateInstance{result:cmd_ids.VK_SUCCESS,instance_id:100},
+VenusReply.EnumeratePhysicalDevices{result:cmd_ids.VK_SUCCESS,count:1,device_ids:[200]},
+VenusReply.CreateDevice{result:cmd_ids.VK_SUCCESS,device_id:300},
+VenusReply.CreateBuffer{result:cmd_ids.VK_SUCCESS,buffer_id:500},
+VenusReply.AllocateMemory{result:cmd_ids.VK_SUCCESS,memory_id:600},
+VenusReply.BindBufferMemory{result:cmd_ids.VK_SUCCESS},
+VenusReply.QueueSubmit{result:cmd_ids.VK_ERROR_DEVICE_LOST},
+VenusReply.CreateFence{result:cmd_ids.VK_SUCCESS,fence_id:700},
+]
+var rw=cs.new_writer()
+for rep in reps{
+encode_reply(mut rw,rep).unwrap()
+}
+var rr=cs.new_reader(cs.writer_finish(rw).unwrap()).unwrap()
+var ridx=0
+while not cs.reader_eof(rr){
+let drep=decode_next_reply(mut rr).unwrap()
+assert drep==reps[ridx]
+ridx+=1
+}
+assert ridx==reps.len()
+}
+test"protocol decoder rejects truncated commands, bad sType, non-null allocator, and unknown IDs"{
+// Unknown command ID
+var w1=cs.new_writer()
+cs.write_cmd_header(mut w1,999,0).unwrap()
+var r1=cs.new_reader(cs.writer_finish(w1).unwrap()).unwrap()
+assert decode_next_command(mut r1).is_err()
+// Truncated vkCreateFence
+var w2=cs.new_writer()
+encode_create_fence(mut w2,CreateFenceCmd{flags:0,device_id:1,create_flags:0,fence_id:2}).unwrap()
+let full=cs.writer_finish(w2).unwrap()
+var trunc:List[U8]=[]
+var i=0
+while i<full.len()-4{
+trunc.push(full[i])
+i+=1
+}
+var r2=cs.new_reader(trunc).unwrap()
+assert decode_next_command(mut r2).is_err()
+// Bad sType in vkCreateFence (corrupt DW6)
+var bad_stype=full
+bad_stype[24]=99
+var r3=cs.new_reader(bad_stype).unwrap()
+assert decode_next_command(mut r3).is_err()
+// Non-null pAllocator in vkDestroyInstance
+var w4=cs.new_writer()
+cs.write_cmd_header(mut w4,cmd_ids.CMD_VK_DESTROY_INSTANCE,0).unwrap()
+cs.write_handle(mut w4,1).unwrap()
+cs.write_simple_ptr(mut w4,true).unwrap()
+var r4=cs.new_reader(cs.writer_finish(w4).unwrap()).unwrap()
+assert decode_next_command(mut r4).is_err()
+}
+test"fuzz: 2500 seeded random streams never panic command or reply decoders"{
+var seed:U64=0x56454E555346555A
+let known=cmd_ids.coded_cmd_ids()
+var i=0
+var rejected=0
+var accepted=0
+while i<2500{
+seed=seed^(seed>>12)
+seed=seed^(seed<<25)
+seed=seed^(seed>>27)
+let v=seed.wrap_mul(0x2545F4914F6CDD1D)
+let words=((v>>8)%48).to[Int]()
+let byte_len=words*4
+var buf:List[U8]=[]
+var k=0
+var cur=v
+while k<byte_len{
+cur=cur^(cur>>13)
+cur=cur^(cur<<7)
+cur=cur^(cur>>17)
+buf.push((cur&0xFF).to[U8]())
+k+=1
+}
+// Frequently inject a known command ID in DW0 so the fuzz harness exercises deep struct parsing
+if(i%3)==0 and buf.len()>=4{
+let cid=known[i%known.len()]
+buf[0]=(cid&0xFF).to[U8]()
+buf[1]=((cid>>8)&0xFF).to[U8]()
+buf[2]=((cid>>16)&0xFF).to[U8]()
+buf[3]=((cid>>24)&0xFF).to[U8]()
+}
+var r1=cs.new_reader(buf).unwrap()
+match decode_next_command(mut r1){
+ok(_)=>accepted+=1
+err(_)=>rejected+=1
+}
+var r2=cs.new_reader(buf).unwrap()
+match decode_next_reply(mut r2){
+ok(_)=>accepted+=1
+err(_)=>rejected+=1
+}
+i+=1
+}
+assert rejected>4000
+assert accepted>=0
+}

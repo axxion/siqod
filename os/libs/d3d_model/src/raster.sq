@@ -1,0 +1,320 @@
+// Direct3D 11.3 Rasterization Rules, Viewport Transform, Depth Bias, and Standard MSAA Patterns.
+// Spec Sections: 3.3, 3.4, 3.5, 15.4-15.16, 17.10, 19.2.4.
+use pkg.numeric
+use pkg.state
+// Section 15.9: D3D11_VIEWPORT
+@derive(Eq,Show)
+pub struct Viewport{
+top_left_x:F32
+top_left_y:F32
+width:F32
+height:F32
+min_depth:F32
+max_depth:F32
+}
+// Section 15.6: Default viewport is all zeros.
+pub fn default_viewport()->Viewport{
+let z=(0.0).to[F32]()
+Viewport{top_left_x:z,top_left_y:z,width:z,height:z,min_depth:z,max_depth:z}
+}
+@derive(Eq,Show)
+pub struct ScissorRect{
+left:Int
+top:Int
+right:Int
+bottom:Int
+}
+// Section 15.7: Default scissor is empty {0, 0, 0, 0}.
+pub fn default_scissor()->ScissorRect{
+ScissorRect{left:0,top:0,right:0,bottom:0}
+}
+// Section 15.6.1: Viewport parameter range validation.
+pub fn validate_viewport(vp:Viewport)->Res[Unit,Str]{
+let fields=[vp.top_left_x,vp.top_left_y,vp.width,vp.height,vp.min_depth,vp.max_depth]
+for v in fields{
+let b=numeric.f32_to_bits(v)
+if numeric.f32_is_nan_bits(b)or numeric.f32_is_inf_bits(b){
+return err("Section 15.6.1: Viewport fields must be finite")
+}
+}
+let w=vp.width.to[Float]()
+let h=vp.height.to[Float]()
+if w<0.0 or h<0.0{
+return err("Section 15.6.1: Viewport Width and Height must be >= 0")
+}
+let min_d=vp.min_depth.to[Float]()
+let max_d=vp.max_depth.to[Float]()
+if min_d<0.0 or min_d>1.0 or max_d<0.0 or max_d>1.0{
+return err("Section 15.6.1: MinDepth and MaxDepth must be in [0.0, 1.0]")
+}
+if min_d>max_d{
+return err("Section 15.6.1: MinDepth must be <= MaxDepth")
+}
+let x0=vp.top_left_x.to[Float]()
+let y0=vp.top_left_y.to[Float]()
+if x0<-32768.0 or x0>32767.0 or(x0+w)<-32768.0 or(x0+w)>32767.0{
+return err("Section 15.6.1: Viewport X extent out of [-32768, 32767]")
+}
+if y0<-32768.0 or y0>32767.0 or(y0+h)<-32768.0 or(y0+h)>32767.0{
+return err("Section 15.6.1: Viewport Y extent out of [-32768, 32767]")
+}
+ok(())
+}
+// Section 15.4: Clip volume test (0 < w, -w <= x <= w, -w <= y <= w, and 0 <= z <= w if depth clip enabled).
+pub fn is_inside_clip_volume(x:F32,y:F32,z:F32,w:F32,depth_clip_enable:Bool)->Bool{
+if numeric.f32_is_nan_bits(numeric.f32_to_bits(x))or numeric.f32_is_nan_bits(numeric.f32_to_bits(y))or numeric.f32_is_nan_bits(numeric.f32_to_bits(z))or numeric.f32_is_nan_bits(numeric.f32_to_bits(w)){
+return false
+}
+let wf=w.to[Float]()
+if wf<=0.0{
+return false
+}
+let xf=x.to[Float]()
+let yf=y.to[Float]()
+let zf=z.to[Float]()
+if xf<-wf or xf>wf or yf<-wf or yf>wf{
+return false
+}
+if depth_clip_enable and(zf<0.0 or zf>wf){
+return false
+}
+true
+}
+// Section 15.5: Perspective divide.
+pub fn perspective_divide(x:F32,y:F32,z:F32,w:F32)->(F32,F32,F32){
+(numeric.d3d_f32_div(x,w),numeric.d3d_f32_div(y,w),numeric.d3d_f32_div(z,w))
+}
+// Section 15.6: Viewport transform from NDC to RenderTarget space (float32 arithmetic).
+// Xrt = (X + 1) * Width * 0.5 + TopLeftX
+// Yrt = (1 - Y) * Height * 0.5 + TopLeftY
+// Zrt = MinDepth + Z * (MaxDepth - MinDepth)
+pub fn viewport_transform(vp:Viewport,ndc_x:F32,ndc_y:F32,ndc_z:F32)->(F32,F32,F32){
+let one=(1.0).to[F32]()
+let half=(0.5).to[F32]()
+let x_rt=numeric.d3d_f32_add(numeric.d3d_f32_mul(numeric.d3d_f32_mul(numeric.d3d_f32_add(ndc_x,one),vp.width),half),vp.top_left_x)
+let y_rt=numeric.d3d_f32_add(numeric.d3d_f32_mul(numeric.d3d_f32_mul(numeric.d3d_f32_sub(one,ndc_y),vp.height),half),vp.top_left_y)
+let dz=numeric.d3d_f32_sub(vp.max_depth,vp.min_depth)
+let z_rt=numeric.d3d_f32_add(vp.min_depth,numeric.d3d_f32_mul(ndc_z,dz))
+(x_rt,y_rt,z_rt)
+}
+// Section 15.7: Implicit scissor derived from viewport by flooring unrounded edges to -inf.
+pub fn implicit_viewport_scissor(vp:Viewport)->ScissorRect{
+let left=vp.top_left_x.to[Float]().floor().to[Int]()
+let top=vp.top_left_y.to[Float]().floor().to[Int]()
+let right=(vp.top_left_x.to[Float]()+vp.width.to[Float]()).floor().to[Int]()
+let bottom=(vp.top_left_y.to[Float]()+vp.height.to[Float]()).floor().to[Int]()
+ScissorRect{left:left,top:top,right:right,bottom:bottom}
+}
+// Section 17.10: Depth clamp using D3D11 min/max rules.
+pub fn clamp_depth_to_viewport(z:F32,vp:Viewport)->F32{
+numeric.d3d_f32_min(vp.max_depth,numeric.d3d_f32_max(vp.min_depth,z))
+}
+// Section 3.4.1 & 15.16: Snap post-viewport screen coordinate to exact 16.8 fixed point.
+pub fn snap_coord_16_8(v:F32)->Int{
+numeric.f32_to_fixed(v,16,8)
+}
+pub fn unsnap_coord_16_8(fxp:Int)->F32{
+numeric.fixed_to_f32(fxp,8)
+}
+// Section 3.3.1: Pixel (px, py) has center at (px + 0.5, py + 0.5) = (px*256 + 128, py*256 + 128) in 16.8.
+pub fn pixel_center_16_8(px:Int,py:Int)->(Int,Int){
+(px*256+128,py*256+128)
+}
+// Convert pixel (px, py) and 1/16th pixel MSAA offset (ox, oy) in [-8..7] to 16.8 fixed point.
+pub fn sample_pos_16_8(px:Int,py:Int,ox_16th:Int,oy_16th:Int)->(Int,Int){
+(px*256+128+ox_16th*16,py*256+128+oy_16th*16)
+}
+// Section 15.11: Twice signed area in 16.8 screen space (+Y down).
+// Positive => clockwise (CW), negative => counter-clockwise (CCW), zero => degenerate.
+pub fn triangle_signed_area_2x_fixed(x0:Int,y0:Int,x1:Int,y1:Int,x2:Int,y2:Int)->Int{
+(x1-x0)*(y2-y0)-(y1-y0)*(x2-x0)
+}
+// Section 15.11 & 15.11.1: Zero-area geometry is considered back-facing.
+pub fn triangle_is_front_facing(area_2x:Int,front_ccw:Bool)->Bool{
+if area_2x==0{
+return false
+}
+if front_ccw{
+area_2x<0
+}else{
+area_2x>0
+}
+}
+pub fn triangle_is_culled(area_2x:Int,front_ccw:Bool,cull:state.CullMode)->Bool{
+let is_front=triangle_is_front_facing(area_2x,front_ccw)
+match cull{
+state.CullMode.None=>false
+state.CullMode.Front=>is_front
+state.CullMode.Back=>not is_front
+}
+}
+// Section 3.4.2.1: Top-Left edge rule for a clockwise-wound edge (x0,y0) -> (x1,y1) in +Y-down space.
+// Top edge: horizontal with interior below (y0 == y1 and x1 > x0).
+// Left edge: non-horizontal going upward on the left side (y1 < y0).
+pub fn is_top_left_edge(x0:Int,y0:Int,x1:Int,y1:Int)->Bool{
+(y0==y1 and x1>x0)or y1<y0
+}
+// Section 3.4.2 & 3.4.2.1: Exact triangle coverage test at snapped 16.8 coordinates with Top-Left Rule.
+pub fn point_in_triangle_fixed(px:Int,py:Int,ax:Int,ay:Int,bx:Int,by:Int,cx:Int,cy:Int)->Bool{
+let area=triangle_signed_area_2x_fixed(ax,ay,bx,by,cx,cy)
+if area==0{
+return false
+}
+// Normalize winding to clockwise (area > 0) so interior is on the positive side of every edge.
+var x0=ax
+var y0=ay
+var x1=bx
+var y1=by
+var x2=cx
+var y2=cy
+if area<0{
+x1=cx
+y1=cy
+x2=bx
+y2=by
+}
+let e0=(x1-x0)*(py-y0)-(y1-y0)*(px-x0)
+let e1=(x2-x1)*(py-y1)-(y2-y1)*(px-x1)
+let e2=(x0-x2)*(py-y2)-(y0-y2)*(px-x2)
+let ok0=e0>0 or(e0==0 and is_top_left_edge(x0,y0,x1,y1))
+let ok1=e1>0 or(e1==0 and is_top_left_edge(x1,y1,x2,y2))
+let ok2=e2>0 or(e2==0 and is_top_left_edge(x2,y2,x0,y0))
+ok0 and ok1 and ok2
+}
+// Section 3.4.6: Point rasterization as unit-width square centered at (pt_x, pt_y) with Top-Left Rule.
+// Half-width is 0.5 pixels = 128 units in 16.8 fixed point.
+pub fn point_covers_sample_fixed(sample_x:Int,sample_y:Int,pt_x:Int,pt_y:Int)->Bool{
+let min_x=pt_x-128
+let max_x=pt_x+128
+let min_y=pt_y-128
+let max_y=pt_y+128
+sample_x>=min_x and sample_x<max_x and sample_y>=min_y and sample_y<max_y
+}
+// Section 3.4.3: Aliased line major axis selection.
+pub fn aliased_line_is_x_major(x0:Int,y0:Int,x1:Int,y1:Int)->Bool{
+abs(x1-x0)>=abs(y1-y0)
+}
+// Section 3.4.5: Quadrilateral MSAA line width is 1.4f pixels.
+pub fn quad_line_width()->F32{
+(1.4).to[F32]()
+}
+// Section 15.10: Depth bias for UNORM depth buffer (r_min_step = 1/(2^n - 1), e.g. 1/65535 or 1/16777215).
+pub fn compute_depth_bias_unorm(depth_bias:Int,slope_scaled:F32,bias_clamp:F32,max_depth_slope:F32,r_min_step:F32)->F32{
+let zero=(0.0).to[F32]()
+if depth_bias==0 and slope_scaled==zero{
+return zero
+}
+let ss=if slope_scaled!=zero{
+numeric.d3d_f32_mul(slope_scaled,max_depth_slope)
+}else{
+zero
+}
+var bias=numeric.d3d_f32_add(numeric.d3d_f32_mul(depth_bias.to[F32](),r_min_step),ss)
+if bias_clamp>zero{
+bias=numeric.d3d_f32_min(bias_clamp,bias)
+}else if bias_clamp<zero{
+bias=numeric.d3d_f32_max(bias_clamp,bias)
+}
+bias
+}
+// Section 15.10: Depth bias for floating-point depth buffer (D32_FLOAT: mantissa bits r = 23).
+pub fn compute_depth_bias_f32(depth_bias:Int,slope_scaled:F32,bias_clamp:F32,max_depth_slope:F32,max_abs_z:F32)->F32{
+let zero=(0.0).to[F32]()
+if depth_bias==0 and slope_scaled==zero{
+return zero
+}
+let ss=if slope_scaled!=zero{
+numeric.d3d_f32_mul(slope_scaled,max_depth_slope)
+}else{
+zero
+}
+// Extract IEEE-754 float32 unbiased exponent of max_abs_z.
+let zb=numeric.f32_flush_denorm_bits(numeric.f32_to_bits(max_abs_z))
+let raw_exp=((zb>>23)&0xFF).to[Int]()
+let exp_minus_r=if raw_exp==0{-126-23}else{(raw_exp-127)-23}
+// Construct 2^(exp_minus_r) in float32 (clamped to valid biased exponent range).
+let biased=exp_minus_r+127
+let step:F32=if biased<=0{
+zero
+}else if biased>=255{
+numeric.f32_from_bits(numeric.F32_EXP_MASK)
+}else{
+numeric.f32_from_bits((biased.to[U32]())<<23)
+}
+var bias=numeric.d3d_f32_add(numeric.d3d_f32_mul(depth_bias.to[F32](),step),ss)
+if bias_clamp>zero{
+bias=numeric.d3d_f32_min(bias_clamp,bias)
+}else if bias_clamp<zero{
+bias=numeric.d3d_f32_max(bias_clamp,bias)
+}
+bias
+}
+// Section 19.2.4: Standard MSAA sample offset in 1/16th pixel units relative to pixel center (0, 0).
+@derive(Eq,Show)
+pub struct SampleOffset{
+x:Int
+y:Int
+}
+fn so(x:Int,y:Int)->SampleOffset{
+SampleOffset{x:x,y:y}
+}
+// Section 19.2.4: D3D11_STANDARD_MULTISAMPLE_PATTERN (0xFFFFFFFF) for 1, 2, 4, 8, and 16 samples.
+// Exact coordinates from D3D11_3_MSAAPatterns_2_4.png and D3D11_3_MSAAPatterns_8_16.png.
+pub fn standard_msaa_pattern(sample_count:Int)->Opt[List[SampleOffset]]{
+if sample_count==1{
+return some([so(0,0)])
+}
+if sample_count==2{
+return some([so(4,4),so(-4,-4)])
+}
+if sample_count==4{
+return some([so(-2,-6),so(6,-2),so(-6,2),so(2,6)])
+}
+if sample_count==8{
+return some([so(1,-3),so(-1,3),so(5,1),so(-3,-5),so(-5,5),so(-7,-1),so(3,7),so(7,-7)])
+}
+if sample_count==16{
+return some([so(1,1),so(-1,-3),so(-3,2),so(4,-1),so(-5,-2),so(2,5),so(5,3),so(3,-5),so(-2,6),so(0,-7),so(-4,-6),so(-6,4),so(-8,0),so(7,-4),so(6,7),so(-7,-8)])
+}
+none
+}
+// Section 19.2.4: D3D11_CENTER_MULTISAMPLE_PATTERN (0xFFFFFFFE) — all samples at pixel center (0, 0).
+pub fn center_msaa_pattern(sample_count:Int)->Opt[List[SampleOffset]]{
+if sample_count!=1 and sample_count!=2 and sample_count!=4 and sample_count!=8 and sample_count!=16{
+return none
+}
+var res:List[SampleOffset]=[]
+for _i in 0..sample_count{
+res.push(so(0,0))
+}
+some(res)
+}
+// Section 3.5.5: Centroid evaluation sample selection.
+// Returns `none` when evaluation occurs at pixel center, or `some(idx)` for sample index `idx`.
+pub fn centroid_eval_sample_index(coverage_mask:U32,sample_mask:U32,sample_count:Int)->Opt[Int]{
+let full_mask:U32=if sample_count>=32{0xFFFFFFFF}else{((1<<sample_count)-1).to[U32]()}
+let cov=coverage_mask&full_mask
+let sm=sample_mask&full_mask
+// Rule (1): If all samples in the primitive are covered, evaluate at pixel center.
+if cov==full_mask{
+return none
+}
+let masked=cov&sm
+// Rule (2): If any covered sample is in SampleMask, evaluate at the lowest-index such sample.
+if masked!=0{
+for i in 0..sample_count{
+if(masked&(1.to[U32]()<<i.to[U32]()))!=0{
+return some(i)
+}
+}
+}
+// Rule (3): Helper pixel (no covered samples). If SampleMask is a subset, pick first bit of SampleMask; else center.
+if sm!=full_mask and sm!=0{
+for i in 0..sample_count{
+if(sm&(1.to[U32]()<<i.to[U32]()))!=0{
+return some(i)
+}
+}
+}
+none
+}

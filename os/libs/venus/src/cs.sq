@@ -1,0 +1,381 @@
+// Venus 4-byte aligned little-endian command stream encoder (`CsWriter`)
+// and bounds-checked decoder (`CsReader`), modeled after `vn_cs` and
+// `VK_EXT_command_serialization.txt`.
+//
+// Wire rules enforced here:
+//   - All writes and reads are little-endian and maintain 4-byte (DWORD) alignment.
+//   - Fixed-width integers <= 32 bits are padded to 4 bytes when serialized as scalars.
+//   - 64-bit integers, `size_t`, and object handles occupy 8 bytes (2 DWORDs).
+//   - Pointers begin with a `uint64_t` count: 0 means NULL, 1 means non-NULL simple pointer,
+//     N means an N-element array.
+//   - Byte blobs and C strings pack bytes tightly and pad to a 4-byte boundary once at the end.
+//   - Every decode enforces strict remaining-byte and maximum-count caps so malformed or
+//     adversarial streams never panic or allocate unbounded memory.
+/// Default upper bound on a single serialized command stream (1 MiB).
+pub const DEFAULT_MAX_CS_BYTES:Int=1048576
+/// Default upper bound on any decoded array element count to prevent DoS allocations.
+pub const DEFAULT_MAX_ARRAY_LEN:Int=4096
+/// Default upper bound on any decoded C string byte length (including NUL).
+pub const DEFAULT_MAX_STRING_LEN:Int=1024
+/// 8-byte Venus command header (`VkCommandTypeEXT` + `VkCommandFlagsEXT`).
+@derive(Eq,Show)
+pub struct CmdHeader{
+pub cmd_type:U32
+pub flags:U32
+}
+/// 4-byte aligned Venus command stream writer with a hard capacity ceiling.
+pub struct CsWriter{
+pub buf:List[U8]
+pub cap_bytes:Int
+}
+/// Bounds-checked Venus command stream reader.
+pub struct CsReader{
+pub buf:List[U8]
+pub pos:Int
+}
+/// Create a new command stream writer with the default 1 MiB capacity limit.
+pub fn new_writer()->CsWriter{
+CsWriter{buf:[],cap_bytes:DEFAULT_MAX_CS_BYTES}
+}
+/// Create a new command stream writer with an explicit byte capacity limit.
+/// Capacity must be positive and 4-byte aligned.
+pub fn new_writer_with_cap(cap_bytes:Int)->Res[CsWriter,Str]{
+if cap_bytes<=0 or(cap_bytes%4)!=0{
+return err("venus.cs: writer capacity must be positive and 4-byte aligned")
+}
+ok(CsWriter{buf:[],cap_bytes:cap_bytes})
+}
+/// Create a new command stream reader over `buf`.
+/// Per `VK_EXT_command_serialization.txt`, a valid command stream length is a multiple of 4.
+pub fn new_reader(buf:List[U8])->Res[CsReader,Str]{
+if(buf.len()%4)!=0{
+return err("venus.cs: stream length {buf.len()} is not 4-byte aligned")
+}
+ok(CsReader{buf:buf,pos:0})
+}
+/// Round `n` up to the next multiple of 4 without overflowing `Int`.
+pub fn align4(n:Int)->Res[Int,Str]{
+if n<0{
+return err("venus.cs: negative length")
+}
+let rem=n%4
+if rem==0{
+return ok(n)
+}
+let pad=4-rem
+if n>Int.max_value()-pad{
+return err("venus.cs: align4 overflow")
+}
+ok(n+pad)
+}
+fn ensure_write_space(w:CsWriter,need:Int)->Res[(),Str]{
+if need<0{
+return err("venus.cs: negative write size")
+}
+if need>w.cap_bytes or w.buf.len()>w.cap_bytes-need{
+return err("venus.cs: writer capacity overflow ({w.buf.len()} + {need} > {w.cap_bytes})")
+}
+ok(())
+}
+fn ensure_read_space(r:CsReader,need:Int)->Res[(),Str]{
+if need<0{
+return err("venus.cs: negative read size")
+}
+let rem=r.buf.len()-r.pos
+if need>rem{
+return err("venus.cs: unexpected EOF (need {need} bytes, {rem} remaining)")
+}
+ok(())
+}
+/// Number of bytes written so far.
+pub fn writer_len(w:CsWriter)->Int{
+w.buf.len()
+}
+/// Number of unread bytes remaining in `r`.
+pub fn reader_remaining(r:CsReader)->Int{
+r.buf.len()-r.pos
+}
+/// Return true if the reader has consumed all bytes in the stream.
+pub fn reader_eof(r:CsReader)->Bool{
+r.pos>=r.buf.len()
+}
+/// Return the finalized byte buffer after verifying 4-byte alignment.
+pub fn writer_finish(w:CsWriter)->Res[List[U8],Str]{
+if(w.buf.len()%4)!=0{
+return err("venus.cs: finalized stream is not 4-byte aligned")
+}
+ok(w.buf)
+}
+/// Write a 32-bit unsigned little-endian word.
+pub fn write_u32(mut w:CsWriter,v:U32)->Res[(),Str]{
+ensure_write_space(w,4)?
+w.buf.push((v&0xFF).to[U8]())
+w.buf.push(((v>>8)&0xFF).to[U8]())
+w.buf.push(((v>>16)&0xFF).to[U8]())
+w.buf.push(((v>>24)&0xFF).to[U8]())
+ok(())
+}
+/// Read a 32-bit unsigned little-endian word.
+pub fn read_u32(mut r:CsReader)->Res[U32,Str]{
+ensure_read_space(r,4)?
+let p=r.pos
+let v=r.buf[p].to[U32]()|(r.buf[p+1].to[U32]()<<8)|(r.buf[p+2].to[U32]()<<16)|(r.buf[p+3].to[U32]()<<24)
+r.pos=p+4
+ok(v)
+}
+/// Write a 32-bit signed little-endian word (two's complement).
+pub fn write_i32(mut w:CsWriter,v:I32)->Res[(),Str]{
+let i64v=v.to[Int]()
+let u32v=if i64v<0{(i64v+4294967296).to[U32]()}else{i64v.to[U32]()}
+write_u32(mut w,u32v)
+}
+/// Read a 32-bit signed little-endian word (two's complement).
+pub fn read_i32(mut r:CsReader)->Res[I32,Str]{
+let u=read_u32(mut r)?
+let u64v=u.to[Int]()
+let i32v=if u64v>=2147483648{(u64v-4294967296).to[I32]()}else{u64v.to[I32]()}
+ok(i32v)
+}
+/// Write a 64-bit unsigned little-endian word (2 DWORDs).
+pub fn write_u64(mut w:CsWriter,v:U64)->Res[(),Str]{
+ensure_write_space(w,8)?
+var i=0
+while i<8{
+w.buf.push(((v>>(i*8).to[U64]())&0xFF).to[U8]())
+i+=1
+}
+ok(())
+}
+/// Read a 64-bit unsigned little-endian word (2 DWORDs).
+pub fn read_u64(mut r:CsReader)->Res[U64,Str]{
+ensure_read_space(r,8)?
+let p=r.pos
+var acc:U64=0
+var i=0
+while i<8{
+acc=acc|(r.buf[p+i].to[U64]()<<(i*8).to[U64]())
+i+=1
+}
+r.pos=p+8
+ok(acc)
+}
+/// Write a scalar `U8` padded to 4 bytes (zero-padded for determinism).
+pub fn write_u8_padded(mut w:CsWriter,v:U8)->Res[(),Str]{
+ensure_write_space(w,4)?
+w.buf.push(v)
+w.buf.push(0)
+w.buf.push(0)
+w.buf.push(0)
+ok(())
+}
+/// Read a scalar `U8` padded to 4 bytes.
+pub fn read_u8_padded(mut r:CsReader)->Res[U8,Str]{
+ensure_read_space(r,4)?
+let v=r.buf[r.pos]
+r.pos+=4
+ok(v)
+}
+/// Write a scalar `U16` padded to 4 bytes (little-endian, zero-padded).
+pub fn write_u16_padded(mut w:CsWriter,v:U16)->Res[(),Str]{
+ensure_write_space(w,4)?
+w.buf.push((v&0xFF).to[U8]())
+w.buf.push(((v>>8)&0xFF).to[U8]())
+w.buf.push(0)
+w.buf.push(0)
+ok(())
+}
+/// Read a scalar `U16` padded to 4 bytes.
+pub fn read_u16_padded(mut r:CsReader)->Res[U16,Str]{
+ensure_read_space(r,4)?
+let p=r.pos
+let v=r.buf[p].to[U16]()|(r.buf[p+1].to[U16]()<<8)
+r.pos=p+4
+ok(v)
+}
+/// Write a 64-bit Vulkan object handle (0 = `VK_NULL_HANDLE`).
+pub fn write_handle(mut w:CsWriter,id:U64)->Res[(),Str]{
+write_u64(mut w,id)
+}
+/// Read a 64-bit Vulkan object handle (0 = `VK_NULL_HANDLE`).
+pub fn read_handle(mut r:CsReader)->Res[U64,Str]{
+read_u64(mut r)
+}
+/// Write a 64-bit pointer presence word for a single-object pointer (`0` = NULL, `1` = non-NULL).
+pub fn write_simple_ptr(mut w:CsWriter,present:Bool)->Res[(),Str]{
+write_u64(mut w,if present{1}else{0})
+}
+/// Read a 64-bit pointer presence word; rejects any value other than 0 or 1.
+pub fn read_simple_ptr(mut r:CsReader)->Res[Bool,Str]{
+let v=read_u64(mut r)?
+if v==0{
+return ok(false)
+}
+if v==1{
+return ok(true)
+}
+err("venus.cs: invalid simple pointer marker {v} (expected 0 or 1)")
+}
+/// Write a 64-bit array length prefix.
+pub fn write_array_size(mut w:CsWriter,count:Int)->Res[(),Str]{
+if count<0{
+return err("venus.cs: negative array count")
+}
+write_u64(mut w,count.to[U64]())
+}
+/// Read a 64-bit array length prefix, rejecting counts above `max_len`.
+pub fn read_array_size(mut r:CsReader,max_len:Int)->Res[Int,Str]{
+let raw=read_u64(mut r)?
+if max_len<0 or raw>max_len.to[U64](){
+return err("venus.cs: array size {raw} exceeds limit {max_len}")
+}
+ok(raw.to[Int]())
+}
+/// Write a raw byte blob: `uint64_t` length followed by raw bytes and zero padding to 4 bytes.
+pub fn write_bytes_blob(mut w:CsWriter,bs:List[U8])->Res[(),Str]{
+let aligned=align4(bs.len())?
+ensure_write_space(w,8+aligned)?
+write_u64(mut w,bs.len().to[U64]())?
+for b in bs{
+w.buf.push(b)
+}
+let pad=aligned-bs.len()
+var i=0
+while i<pad{
+w.buf.push(0)
+i+=1
+}
+ok(())
+}
+/// Read a raw byte blob up to `max_len` bytes, advancing past 4-byte tail padding.
+pub fn read_bytes_blob(mut r:CsReader,max_len:Int)->Res[List[U8],Str]{
+let n=read_array_size(mut r,max_len)?
+let aligned=align4(n)?
+ensure_read_space(r,aligned)?
+var out:List[U8]=[]
+var i=0
+while i<n{
+out.push(r.buf[r.pos+i])
+i+=1
+}
+r.pos+=aligned
+ok(out)
+}
+/// Write an optional ASCII/UTF-8 C string as a `char*` blob pointer (including trailing NUL).
+/// `none` encodes as `uint64_t(0)` (NULL pointer). Rejects embedded NUL bytes.
+pub fn write_opt_cstr(mut w:CsWriter,s:Opt[Str])->Res[(),Str]{
+match s{
+none=>write_u64(mut w,0)
+some(text)=>{
+var bytes:List[U8]=[]
+for c in text.chars(){
+let code=c.code()
+if code==0{
+return err("venus.cs: C string contains embedded NUL")
+}
+if code<0 or code>127{
+return err("venus.cs: non-ASCII character in protocol C string")
+}
+bytes.push(code.to[U8]())
+}
+bytes.push(0)
+write_bytes_blob(mut w,bytes)
+}
+}
+}
+/// Read an optional C string blob pointer (NULL -> `none`, non-NULL -> `some(Str)`).
+/// Enforces `max_len`, non-empty NUL-terminated buffer, and printable/ASCII bytes without embedded NUL.
+pub fn read_opt_cstr(mut r:CsReader,max_len:Int)->Res[Opt[Str],Str]{
+let n=read_array_size(mut r,max_len)?
+if n==0{
+return ok(none)
+}
+let aligned=align4(n)?
+ensure_read_space(r,aligned)?
+let base=r.pos
+if r.buf[base+n-1]!=0{
+return err("venus.cs: C string missing NUL terminator")
+}
+var out=""
+var i=0
+while i<n-1{
+let b=r.buf[base+i]
+if b==0{
+return err("venus.cs: C string has embedded NUL")
+}
+if b>127{
+return err("venus.cs: non-ASCII byte in C string")
+}
+out=out+"{Char.from_code(b.to[Int]())}"
+i+=1
+}
+r.pos=base+aligned
+ok(some(out))
+}
+/// Write a Venus command header: DW0 = `cmd_type`, DW1 = `flags`.
+pub fn write_cmd_header(mut w:CsWriter,cmd_type:U32,flags:U32)->Res[(),Str]{
+write_u32(mut w,cmd_type)?
+write_u32(mut w,flags)
+}
+/// Read a Venus command header: DW0 = `cmd_type`, DW1 = `flags`.
+pub fn read_cmd_header(mut r:CsReader)->Res[CmdHeader,Str]{
+let ct=read_u32(mut r)?
+let fl=read_u32(mut r)?
+ok(CmdHeader{cmd_type:ct,flags:fl})
+}
+/// Write a Venus reply header: DW0 = `cmd_type`.
+pub fn write_reply_header(mut w:CsWriter,cmd_type:U32)->Res[(),Str]{
+write_u32(mut w,cmd_type)
+}
+/// Read a Venus reply header: DW0 = `cmd_type`.
+pub fn read_reply_header(mut r:CsReader)->Res[U32,Str]{
+read_u32(mut r)
+}
+test"cs writer/reader primitive round-trip and 4-byte alignment"{
+var w=new_writer()
+write_cmd_header(mut w,50,1).unwrap()
+write_i32(mut w,-4).unwrap()
+write_u64(mut w,0x0102030405060708).unwrap()
+write_u8_padded(mut w,0xAB).unwrap()
+write_u16_padded(mut w,0xCDEF).unwrap()
+write_simple_ptr(mut w,true).unwrap()
+write_simple_ptr(mut w,false).unwrap()
+write_bytes_blob(mut w,[1,2,3,4,5]).unwrap()
+write_opt_cstr(mut w,some("siqod-venus")).unwrap()
+write_opt_cstr(mut w,none).unwrap()
+let raw=writer_finish(w).unwrap()
+assert(raw.len()%4)==0
+var r=new_reader(raw).unwrap()
+let hdr=read_cmd_header(mut r).unwrap()
+assert hdr.cmd_type==50 and hdr.flags==1
+assert read_i32(mut r).unwrap()==-4
+assert read_u64(mut r).unwrap()==0x0102030405060708
+assert read_u8_padded(mut r).unwrap()==0xAB
+assert read_u16_padded(mut r).unwrap()==0xCDEF
+assert read_simple_ptr(mut r).unwrap()==true
+assert read_simple_ptr(mut r).unwrap()==false
+assert read_bytes_blob(mut r,64).unwrap()==[1,2,3,4,5]
+assert read_opt_cstr(mut r,64).unwrap()==some("siqod-venus")
+assert read_opt_cstr(mut r,64).unwrap()==none
+assert reader_eof(r)
+}
+test"cs overflow, misalignment, and malformed pointer/string rejection"{
+// Unaligned reader input must fail
+assert new_reader([1,2,3]).is_err()
+assert new_writer_with_cap(0).is_err()
+assert new_writer_with_cap(6).is_err()
+// Writer capacity overflow must fail cleanly
+var small=new_writer_with_cap(8).unwrap()
+write_u32(mut small,1).unwrap()
+write_u32(mut small,2).unwrap()
+assert write_u32(mut small,3).is_err()
+// Reader EOF and bad simple pointer (>1) must fail
+var w=new_writer()
+write_u64(mut w,2).unwrap()
+var r=new_reader(writer_finish(w).unwrap()).unwrap()
+assert read_simple_ptr(mut r).is_err()
+// String missing NUL terminator must fail
+var w2=new_writer()
+write_bytes_blob(mut w2,[65,66,67]).unwrap()
+var r2=new_reader(writer_finish(w2).unwrap()).unwrap()
+assert read_opt_cstr(mut r2,64).is_err()
+}

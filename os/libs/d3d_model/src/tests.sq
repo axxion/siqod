@@ -1,0 +1,664 @@
+// Comprehensive unit, exhaustive, and property tests for `d3d_model`.
+use pkg.format
+use pkg.numeric
+use pkg.state
+use pkg.raster
+use pkg.bc
+use pkg.bc7
+use pkg.bc6h
+// Helper to pack bits LSB-first into a 16-byte block for hand-encoded BC6H/BC7 test vectors.
+fn make_zero_block(len:Int)->List[U8]{
+var b:List[U8]=[]
+for _i in 0..len{
+b.push(0)
+}
+b
+}
+fn set_bit(mut block:List[U8],pos:Int,val:Int){
+let byte_idx=pos>>3
+let bit_idx=pos&7
+if(val&1)!=0{
+block[byte_idx]=block[byte_idx]|(1.to[U8]()<<bit_idx.to[U8]())
+}
+}
+fn write_bits(mut block:List[U8],mut pos:Int,val:Int,count:Int){
+for i in 0..count{
+set_bit(mut block,pos,(val>>i)&1)
+pos+=1
+}
+}
+fn write_bits_at(mut block:List[U8],lo:Int,val:Int,count:Int){
+for i in 0..count{
+set_bit(mut block,lo+i,(val>>i)&1)
+}
+}
+fn write_bits_rev_at(mut block:List[U8],lo:Int,val:Int,count:Int){
+for i in 0..count{
+set_bit(mut block,lo+i,(val>>(count-1-i))&1)
+}
+}
+// =========================================================================
+// 1. DXGI FORMAT TABLE & VULKAN VKFORMAT MAPPING TESTS
+// =========================================================================
+test"dxgi format table completeness and uniqueness"{
+let fmts=format.all_formats()
+assert fmts.len()==115
+var seen_ids=Set.new()
+var seen_names=Set.new()
+for f in fmts{
+assert seen_ids.insert(f.id)
+assert seen_names.insert(f.name)
+assert not f.spec_section.is_empty()
+}
+// Verify key entries and block sizes.
+let rgba8=format.format_by_id(28).unwrap()
+assert rgba8.name=="DXGI_FORMAT_R8G8B8A8_UNORM"
+assert rgba8.bits_per_element==32
+assert rgba8.r_bits==8 and rgba8.g_bits==8 and rgba8.b_bits==8 and rgba8.a_bits==8
+assert rgba8.support.render_target==format.SupportLevel.Required
+assert rgba8.support.blendable==format.SupportLevel.Required
+assert rgba8.support.msaa_4x==format.SupportLevel.Required
+assert rgba8.support.msaa_8x==format.SupportLevel.Required
+assert rgba8.vk_format==some("VK_FORMAT_R8G8B8A8_UNORM")
+let bc1=format.format_by_name("DXGI_FORMAT_BC1_UNORM").unwrap()
+assert bc1.id==71 and bc1.block_width==4 and bc1.block_height==4 and bc1.block_bytes==8
+assert bc1.vk_format==some("VK_FORMAT_BC1_RGBA_UNORM_BLOCK")
+let bc7=format.format_by_name("DXGI_FORMAT_BC7_UNORM_SRGB").unwrap()
+assert bc7.id==99 and bc7.is_srgb and bc7.block_bytes==16
+assert bc7.vk_format==some("VK_FORMAT_BC7_SRGB_BLOCK")
+}
+test"dxgi format vk_format packed channel order and unmapped formats"{
+// Packed formats reverse component order between DXGI (LSB->MSB) and Vulkan (MSB->LSB).
+assert format.format_to_vk(24)==some("VK_FORMAT_A2B10G10R10_UNORM_PACK32")
+assert format.format_to_vk(26)==some("VK_FORMAT_B10G11R11_UFLOAT_PACK32")
+assert format.format_to_vk(67)==some("VK_FORMAT_E5B9G9R9_UFLOAT_PACK32")
+assert format.format_to_vk(85)==some("VK_FORMAT_R5G6B5_UNORM_PACK16")
+assert format.format_to_vk(86)==some("VK_FORMAT_A1R5G5B5_UNORM_PACK16")
+assert format.format_to_vk(115)==some("VK_FORMAT_A4R4G4B4_UNORM_PACK16")
+// Typeless, X-channel, YUV, A8, and XR_BIAS have no 1:1 core Vulkan equivalent -> none.
+assert format.format_to_vk(0).is_none()
+assert format.format_to_vk(27).is_none()
+assert format.format_to_vk(65).is_none()
+assert format.format_to_vk(88).is_none()
+assert format.format_to_vk(89).is_none()
+assert format.format_to_vk(103).is_none()
+}
+test"dxgi format msaa and cast invariants from sections 19.1.4 and 19.2"{
+for f in format.all_formats(){
+// Section 19.2.3(2): Any UNORM/UNORM_SRGB/SNORM/FLOAT format with required 4x MSAA requires Resolve.
+if f.support.msaa_4x==format.SupportLevel.Required{
+match f.class{
+format.ChannelClass.Unorm|format.ChannelClass.UnormSrgb|format.ChannelClass.Snorm|format.ChannelClass.Float=>{
+assert f.support.msaa_resolve==format.SupportLevel.Required
+}
+_=>{}
+}
+}
+}
+// Cast within bit layout family checks.
+assert format.can_cast_within_layout(27,28)
+assert format.can_cast_within_layout(28,29)
+assert not format.can_cast_within_layout(28,87)
+assert not format.can_cast_within_layout(26,26)
+assert format.can_cast_within_layout(70,72)
+assert not format.can_cast_within_layout(71,74)
+}
+// =========================================================================
+// 2. NUMERIC & FLOATING POINT CONVERSION TESTS (EXHAUSTIVE + EDGE CASES)
+// =========================================================================
+test"exhaustive 8-bit unorm roundtrip identity"{
+// Section 19.1.2: Every 8-bit UNORM value must roundtrip identically through float32.
+for v in 0..=255{
+let f=numeric.unorm_to_f32(v,8)
+let back=numeric.f32_to_unorm(f,8)
+assert back==v
+}
+assert numeric.f32_to_unorm(numeric.f32_from_bits(numeric.F32_CANONICAL_QNAN),8)==0
+assert numeric.f32_to_unorm((-0.5).to[F32](),8)==0
+assert numeric.f32_to_unorm((1.5).to[F32](),8)==255
+}
+test"exhaustive 8-bit snorm and spec 5-bit snorm examples"{
+// Section 3.2.3.3 & 19.1.2.1: -128 and -127 both map to -1.0f -> -127; [-127..127] is identity.
+assert numeric.snorm_to_f32(-128,8)==(-1.0).to[F32]()
+assert numeric.snorm_to_f32(-127,8)==(-1.0).to[F32]()
+for v in-127..=127{
+let f=numeric.snorm_to_f32(v,8)
+let back=numeric.f32_to_snorm(f,8)
+assert back==v
+}
+// Spec 5-bit example: 10000 (-16) and 10001 (-15) -> -1.0f; 01111 (+15) -> 1.0f.
+assert numeric.snorm_to_f32(-16,5)==(-1.0).to[F32]()
+assert numeric.snorm_to_f32(-15,5)==(-1.0).to[F32]()
+assert numeric.snorm_to_f32(15,5)==(1.0).to[F32]()
+assert numeric.f32_to_snorm(numeric.f32_from_bits(numeric.F32_CANONICAL_QNAN),8)==0
+}
+test"exhaustive 8-bit srgb roundtrip identity"{
+// Section 3.2.3.7 & 3.2.3.8: Exact endpoints 0 -> 0.0f, 255 -> 1.0f, and full 0..255 invertibility.
+assert numeric.srgb8_to_f32(0)==(0.0).to[F32]()
+assert numeric.srgb8_to_f32(255)==(1.0).to[F32]()
+for v in 0..=255{
+let lin=numeric.srgb8_to_f32(v)
+let back=numeric.f32_to_srgb8(lin)
+assert back==v
+}
+assert numeric.f32_to_srgb8(numeric.f32_from_bits(numeric.F32_CANONICAL_QNAN))==0
+assert numeric.f32_to_srgb8((-0.1).to[F32]())==0
+assert numeric.f32_to_srgb8((2.0).to[F32]())==255
+}
+test"exhaustive all 65536 f16 values roundtrip through f32"{
+// Every representable f16 value (normals, subnormals, +-0, +-INF) must roundtrip bit-for-bit!
+for h_int in 0..65536{
+let h=h_int.to[U16]()
+let exp=(h>>10)&0x1F
+let frac=h&0x3FF
+let f32_bits=numeric.f16_to_f32_bits(h)
+let back_rtz=numeric.f32_bits_to_f16_rtz(f32_bits)
+let back_rne=numeric.f32_bits_to_f16_rne(f32_bits)
+if exp==31 and frac!=0{
+assert numeric.f32_is_nan_bits(f32_bits)
+assert((back_rtz>>10)&0x1F)==31 and(back_rtz&0x3FF)!=0
+assert((back_rne>>10)&0x1F)==31 and(back_rne&0x3FF)!=0
+}else{
+assert back_rtz==h
+assert back_rne==h
+}
+}
+// Section 3.2.2 RTZ overflow rule: finite value > 65504.0 saturates to +-65504.0 (0x7BFF / 0xFBFF), NOT +-INF.
+assert numeric.f32_to_f16_rtz((70000.0).to[F32]())==0x7BFF
+assert numeric.f32_to_f16_rtz((-70000.0).to[F32]())==0xFBFF
+assert numeric.f32_bits_to_f16_rtz(0x7F800000)==0x7C00
+assert numeric.f32_bits_to_f16_rtz(0xFF800000)==0xFC00
+}
+test"exhaustive f11 and f10 roundtrip and r11g11b10 packing"{
+for v in 0..2048{
+let u=v.to[U32]()
+let exp=(u>>6)&0x1F
+let frac=u&0x3F
+let f32_b=numeric.f11_to_f32_bits(u)
+let back=numeric.f32_bits_to_f11_rtz(f32_b)
+if exp==31 and frac!=0{
+assert numeric.f32_is_nan_bits(f32_b)
+assert((back>>6)&0x1F)==31 and(back&0x3F)!=0
+}else{
+assert back==u
+}
+}
+for v in 0..1024{
+let u=v.to[U32]()
+let exp=(u>>5)&0x1F
+let frac=u&0x1F
+let f32_b=numeric.f10_to_f32_bits(u)
+let back=numeric.f32_bits_to_f10_rtz(f32_b)
+if exp==31 and frac!=0{
+assert numeric.f32_is_nan_bits(f32_b)
+assert((back>>5)&0x1F)==31 and(back&0x1F)!=0
+}else{
+assert back==u
+}
+}
+// Negative clamps to 0; finite overflow clamps to max finite (0x7BF / 0x3DF).
+assert numeric.f32_to_f11_rtz((-3.0).to[F32]())==0
+assert numeric.f32_to_f11_rtz((100000.0).to[F32]())==0x7BF
+assert numeric.f32_to_f10_rtz((-1.0).to[F32]())==0
+assert numeric.f32_to_f10_rtz((100000.0).to[F32]())==0x3DF
+let packed=numeric.pack_r11g11b10_float((1.5).to[F32](),(2.25).to[F32](),(4.0).to[F32]())
+let(r,g,b)=numeric.unpack_r11g11b10_float(packed)
+assert r==(1.5).to[F32]()and g==(2.25).to[F32]()and b==(4.0).to[F32]()
+}
+test"rgb9e5 spec example and edge cases"{
+// Section 19.3.2.1 exact spec example: 0x999320c8 -> (6.25, 12.5, 3.125).
+let(r,g,b)=numeric.unpack_rgb9e5(0x999320C8)
+assert r==(6.25).to[F32]()
+assert g==(12.5).to[F32]()
+assert b==(3.125).to[F32]()
+assert numeric.pack_rgb9e5((6.25).to[F32](),(12.5).to[F32](),(3.125).to[F32]())==0x999320C8
+// Max value 65408.0 and clamping of negative/NaN/+INF.
+let max_p=numeric.pack_rgb9e5(numeric.f32_from_bits(0x7F800000),(-5.0).to[F32](),numeric.f32_from_bits(numeric.F32_CANONICAL_QNAN))
+let(mr,mg,mb)=numeric.unpack_rgb9e5(max_p)
+assert mr==(65408.0).to[F32]()and mg==(0.0).to[F32]()and mb==(0.0).to[F32]()
+}
+test"d3d f32 denorm flush, min/max, and fixed point 16.8"{
+// Section 3.1.3.2: Denorm flush preserves sign.
+let pos_denorm:U32=0x00000001
+let neg_denorm:U32=0x80000001
+assert numeric.f32_flush_denorm_bits(pos_denorm)==0x00000000
+assert numeric.f32_flush_denorm_bits(neg_denorm)==0x80000000
+// min/max with NaN and signed zeros.
+let qnan=numeric.f32_from_bits(numeric.F32_CANONICAL_QNAN)
+assert numeric.d3d_f32_min((3.0).to[F32](),qnan)==(3.0).to[F32]()
+assert numeric.d3d_f32_min(qnan,(3.0).to[F32]())==(3.0).to[F32]()
+assert numeric.d3d_f32_max((3.0).to[F32](),qnan)==(3.0).to[F32]()
+let pz=numeric.f32_from_bits(0x00000000)
+let nz=numeric.f32_from_bits(0x80000000)
+assert numeric.f32_to_bits(numeric.d3d_f32_min(pz,nz))==0x80000000
+assert numeric.f32_to_bits(numeric.d3d_f32_max(nz,pz))==0x00000000
+// Section 3.2.4.2 spec example: -2.75 in 16.8 fixed point = -704 -> -2.75f.
+let fxp=numeric.f32_to_fixed((-2.75).to[F32](),16,8)
+assert fxp==-704
+assert numeric.fixed_to_f32(fxp,8)==(-2.75).to[F32]()
+assert numeric.f32_to_fixed(qnan,16,8)==0
+// Integer conversions (Section 3.2.3.9 - 3.2.3.13).
+assert numeric.sint_to_sint(0xFF,8,16)==-1
+assert numeric.sint_to_uint(0xFF,8,16)==0
+assert numeric.uint_to_sint(200,8,8)==127
+assert numeric.uint_to_uint(300,16,8)==255
+}
+// =========================================================================
+// 3. STATE OBJECTS, VALIDATION, BLEND EQUATIONS, AND LOGIC OPS TESTS
+// =========================================================================
+test"state object defaults pass validation and forbidden combos fail"{
+assert state.validate_blend_desc(state.default_blend_desc()).is_ok()
+assert state.validate_depth_stencil_desc(state.default_depth_stencil_desc()).is_ok()
+assert state.validate_rasterizer_desc(state.default_rasterizer_desc()).is_ok()
+assert state.validate_sampler_desc(state.default_sampler_desc()).is_ok()
+// BlendEnable and LogicOpEnable cannot both be true.
+var b1=state.default_blend_desc()
+b1.render_targets[0].blend_enable=true
+b1.render_targets[0].logic_op_enable=true
+assert state.validate_blend_desc(b1).is_err()
+// LogicOpEnable with IndependentBlendEnable is forbidden (Section 17.7.2).
+var b2=state.default_blend_desc()
+b2.independent_blend_enable=true
+b2.render_targets[0].logic_op_enable=true
+assert state.validate_blend_desc(b2).is_err()
+// Color-only blend factor invalid for alpha (Section 17.2).
+var b3=state.default_blend_desc()
+b3.render_targets[0].blend_enable=true
+b3.render_targets[0].src_blend_alpha=state.Blend.SrcColor
+assert state.validate_blend_desc(b3).is_err()
+// Dual-source blending with Min/Max is forbidden (Section 17.6).
+var b4=state.default_blend_desc()
+b4.render_targets[0].blend_enable=true
+b4.render_targets[0].dest_blend=state.Blend.Src1Color
+b4.render_targets[0].blend_op=state.BlendOp.Max
+assert state.validate_blend_desc(b4).is_err()
+// Rasterizer ForcedSampleCount must be 0, 1, 4, 8, or 16.
+var r1=state.default_rasterizer_desc()
+r1.forced_sample_count=2
+assert state.validate_rasterizer_desc(r1).is_err()
+r1.forced_sample_count=8
+assert state.validate_rasterizer_desc(r1).is_ok()
+// Sampler MaxAnisotropy range and MipLODBias range.
+var s1=state.default_sampler_desc()
+s1.max_anisotropy=0
+assert state.validate_sampler_desc(s1).is_err()
+s1.max_anisotropy=16
+s1.mip_lod_bias=(20.0).to[F32]()
+assert state.validate_sampler_desc(s1).is_err()
+}
+test"blend equations, dual source, min/max, write mask, and filter encoding"{
+var rt=state.default_rt_blend_desc()
+rt.blend_enable=true
+rt.src_blend=state.Blend.SrcAlpha
+rt.dest_blend=state.Blend.InvSrcAlpha
+rt.blend_op=state.BlendOp.Add
+rt.src_blend_alpha=state.Blend.One
+rt.dest_blend_alpha=state.Blend.Zero
+rt.blend_op_alpha=state.BlendOp.Add
+let src0=state.rgba_f32((1.0).to[F32](),(0.0).to[F32](),(0.5).to[F32](),(0.5).to[F32]())
+let src1=state.rgba_f32((0.25).to[F32](),(0.5).to[F32](),(0.75).to[F32](),(1.0).to[F32]())
+let dst=state.rgba_f32((0.0).to[F32](),(1.0).to[F32](),(0.5).to[F32](),(0.25).to[F32]())
+let bf=state.rgba_f32((0.5).to[F32](),(0.5).to[F32](),(0.5).to[F32](),(0.5).to[F32]())
+let out=state.eval_blend_rgba(rt,src0,src1,dst,bf,format.ChannelClass.Unorm)
+assert out.r==(0.5).to[F32]()and out.g==(0.5).to[F32]()and out.b==(0.5).to[F32]()and out.a==(0.5).to[F32]()
+// Min ignores blend factors (Section 17.1).
+rt.blend_op=state.BlendOp.Min
+rt.src_blend=state.Blend.Zero
+rt.dest_blend=state.Blend.Zero
+let min_out=state.eval_blend_rgba(rt,src0,src1,dst,bf,format.ChannelClass.Float)
+assert min_out.r==(0.0).to[F32]()and min_out.g==(0.0).to[F32]()and min_out.b==(0.5).to[F32]()
+// Dual source blending (Section 17.6): src0 * 1 + dst * src1.
+rt.blend_op=state.BlendOp.Add
+rt.src_blend=state.Blend.One
+rt.dest_blend=state.Blend.Src1Color
+let ds_out=state.eval_blend_rgba(rt,src0,src1,dst,bf,format.ChannelClass.Float)
+assert ds_out.r==(1.0).to[F32]()and ds_out.g==(0.5).to[F32]()and ds_out.b==(0.875).to[F32]()
+// Write mask preserves masked-off channels.
+rt.write_mask=0x05
+let wm_out=state.eval_blend_rgba(rt,src0,src1,dst,bf,format.ChannelClass.Float)
+assert wm_out.r==(1.0).to[F32]()and wm_out.g==dst.g and wm_out.b==(0.875).to[F32]()and wm_out.a==dst.a
+// D3D11_FILTER hex encoding (Section 7.18.3).
+assert state.encode_d3d11_filter(state.default_sampler_desc().filter)==0x00000015
+let aniso_cmp=state.FilterSpec{min_filter:state.FilterMode.Linear,mag_filter:state.FilterMode.Linear,mip_filter:state.FilterMode.Linear,anisotropic:true,reduction:state.FilterReduction.Comparison}
+assert state.encode_d3d11_filter(aniso_cmp)==0x000000D5
+}
+prop"logic ops satisfy boolean algebra identities"(a_raw:Int,b_raw:Int){
+let a=(a_raw&0xFF).to[U32]()
+let b=(b_raw&0xFF).to[U32]()
+assert state.eval_logic_op(state.LogicOp.Clear,a,b,8)==0
+assert state.eval_logic_op(state.LogicOp.Set,a,b,8)==0xFF
+assert state.eval_logic_op(state.LogicOp.Copy,a,b,8)==a
+assert state.eval_logic_op(state.LogicOp.Noop,a,b,8)==b
+assert state.eval_logic_op(state.LogicOp.And,a,b,8)==state.eval_logic_op(state.LogicOp.And,b,a,8)
+assert state.eval_logic_op(state.LogicOp.Or,a,b,8)==state.eval_logic_op(state.LogicOp.Or,b,a,8)
+assert state.eval_logic_op(state.LogicOp.Xor,a,b,8)==state.eval_logic_op(state.LogicOp.Xor,b,a,8)
+assert state.eval_logic_op(state.LogicOp.Nand,a,b,8)==((~state.eval_logic_op(state.LogicOp.And,a,b,8))&0xFF)
+assert state.eval_logic_op(state.LogicOp.Nor,a,b,8)==((~state.eval_logic_op(state.LogicOp.Or,a,b,8))&0xFF)
+assert state.eval_logic_op(state.LogicOp.Equiv,a,b,8)==((~state.eval_logic_op(state.LogicOp.Xor,a,b,8))&0xFF)
+}
+test"depth comparison and stencil ops"{
+let qnan=numeric.f32_from_bits(numeric.F32_CANONICAL_QNAN)
+assert not state.eval_comparison_f32(state.ComparisonFunc.Equal,qnan,qnan)
+assert state.eval_comparison_f32(state.ComparisonFunc.NotEqual,qnan,(0.5).to[F32]())
+assert state.eval_comparison_f32(state.ComparisonFunc.Less,(0.2).to[F32](),(0.5).to[F32]())
+assert state.eval_stencil_op(state.StencilOp.IncrSat,255,0)==255
+assert state.eval_stencil_op(state.StencilOp.Incr,255,0)==0
+assert state.eval_stencil_op(state.StencilOp.DecrSat,0,0)==0
+assert state.eval_stencil_op(state.StencilOp.Decr,0,0)==255
+assert state.eval_stencil_op(state.StencilOp.Invert,0x0F,0)==0xF0
+}
+// =========================================================================
+// 4. RASTERIZATION RULES & MSAA SAMPLE PATTERNS TESTS
+// =========================================================================
+test"viewport transform, validation, and implicit scissor"{
+let vp=raster.Viewport{
+top_left_x:(10.5).to[F32](),
+top_left_y:(20.5).to[F32](),
+width:(100.0).to[F32](),
+height:(50.0).to[F32](),
+min_depth:(0.0).to[F32](),
+max_depth:(1.0).to[F32](),
+}
+assert raster.validate_viewport(vp).is_ok()
+let(x0,y0,z0)=raster.viewport_transform(vp,(-1.0).to[F32](),(1.0).to[F32](),(0.0).to[F32]())
+assert x0==(10.5).to[F32]()and y0==(20.5).to[F32]()and z0==(0.0).to[F32]()
+let(x1,y1,z1)=raster.viewport_transform(vp,(1.0).to[F32](),(-1.0).to[F32](),(1.0).to[F32]())
+assert x1==(110.5).to[F32]()and y1==(70.5).to[F32]()and z1==(1.0).to[F32]()
+let sc=raster.implicit_viewport_scissor(vp)
+assert sc.left==10 and sc.top==20 and sc.right==110 and sc.bottom==70
+}
+test"triangle top-left rule: shared edge covered by exactly one triangle"{
+// Quad [0..4] x [0..4] in 16.8 fixed point split diagonally along (0,0)-(4,4).
+let a0=0
+let a4=4*256
+// Triangle 1: (0,0), (4,0), (4,4) (top-right half)
+// Triangle 2: (0,0), (4,4), (0,4) (bottom-left half)
+// Sample on shared diagonal (2.5, 2.5): must belong to EXACTLY ONE triangle!
+let(px,py)=raster.pixel_center_16_8(2,2)
+let in1=raster.point_in_triangle_fixed(px,py,a0,a0,a4,a0,a4,a4)
+let in2=raster.point_in_triangle_fixed(px,py,a0,a0,a4,a4,a0,a4)
+assert(in1 and not in2)or(in2 and not in1)
+// Top edge (y=0, x=2.5) is included; bottom edge (y=4, x=2.5) is excluded.
+assert raster.point_in_triangle_fixed(2*256+128,0,a0,a0,a4,a0,a4,a4)
+assert not raster.point_in_triangle_fixed(2*256+128,a4,a0,a0,a4,a4,a0,a4)
+// Zero-area degenerate triangle is back-facing (Section 15.11.1).
+assert not raster.triangle_is_front_facing(0,false)
+assert not raster.triangle_is_front_facing(0,true)
+assert not raster.point_in_triangle_fixed(px,py,a0,a0,a4,a4,a4,a4)
+}
+test"point rasterization, depth bias 0*inf guard, and standard msaa patterns"{
+// Point at (2.0, 2.0) covers [1.5, 2.5) x [1.5, 2.5).
+let pt=2*256
+assert raster.point_covers_sample_fixed(pt-128,pt-128,pt,pt)
+assert not raster.point_covers_sample_fixed(pt+128,pt,pt,pt)
+assert not raster.point_covers_sample_fixed(pt,pt+128,pt,pt)
+// Section 15.10: SlopeScaledDepthBias == 0 with INF slope must NOT yield NaN!
+let inf_f=numeric.f32_from_bits(numeric.F32_EXP_MASK)
+let bias=raster.compute_depth_bias_unorm(2,(0.0).to[F32](),(0.0).to[F32](),inf_f,(1.0/65535.0).to[F32]())
+assert not numeric.f32_is_nan_bits(numeric.f32_to_bits(bias))
+// Standard MSAA patterns 1, 2, 4, 8, 16: distinct offsets within [-8..7].
+for cnt in[1,2,4,8,16]{
+let pat=raster.standard_msaa_pattern(cnt).unwrap()
+assert pat.len()==cnt
+var seen=Set.new()
+for s in pat{
+assert s.x>=-8 and s.x<=7 and s.y>=-8 and s.y<=7
+assert seen.insert((s.x,s.y))
+}
+}
+assert raster.standard_msaa_pattern(3).is_none()
+// Centroid evaluation rules (Section 3.5.5).
+assert raster.centroid_eval_sample_index(0x0F,0x0F,4).is_none()
+assert raster.centroid_eval_sample_index(0x0C,0x0F,4)==some(2)
+assert raster.centroid_eval_sample_index(0x00,0x0A,4)==some(1)
+assert raster.centroid_eval_sample_index(0x00,0x0F,4).is_none()
+}
+// =========================================================================
+// 5. BC1 - BC7 BLOCK DECODER TESTS
+// =========================================================================
+test"bc1 4-color opaque and 3-color transparent blocks"{
+// 4-color block: c0 = 0xF800 (pure red 255,0,0), c1 = 0x001F (pure blue 0,0,255), c0 > c1.
+// Indices: texel 0 -> 0, texel 1 -> 1, texel 2 -> 2, texel 3 -> 3.
+let blk4:List[U8]=[0x00,0xF8,0x1F,0x00,0xE4,0x00,0x00,0x00]
+let px4=bc.decode_bc1_u8(blk4).unwrap()
+assert px4[0]==bc.Rgba8{r:255,g:0,b:0,a:255}
+assert px4[1]==bc.Rgba8{r:0,g:0,b:255,a:255}
+assert px4[2]==bc.Rgba8{r:170,g:0,b:85,a:255}
+assert px4[3]==bc.Rgba8{r:85,g:0,b:170,a:255}
+// 3-color + transparent black: c0 = 0x001F, c1 = 0xF800, c0 <= c1.
+let blk3:List[U8]=[0x1F,0x00,0x00,0xF8,0xE4,0x00,0x00,0x00]
+let px3=bc.decode_bc1_u8(blk3).unwrap()
+assert px3[0]==bc.Rgba8{r:0,g:0,b:255,a:255}
+assert px3[1]==bc.Rgba8{r:255,g:0,b:0,a:255}
+assert px3[2]==bc.Rgba8{r:127,g:0,b:127,a:255}
+assert px3[3]==bc.Rgba8{r:0,g:0,b:0,a:0}
+}
+test"bc2, bc3, bc4u/s, and bc5u/s decoders"{
+// BC2: texel 0 alpha=0, texel 1 alpha=15, RGB=white (0xFFFF).
+var b2=make_zero_block(16)
+b2[0]=0xF0
+b2[8]=0xFF
+b2[9]=0xFF
+b2[10]=0x00
+b2[11]=0x00
+let px2=bc.decode_bc2(b2,false).unwrap()
+assert px2[0].a==(0.0).to[F32]()and px2[1].a==(1.0).to[F32]()and px2[0].r==(1.0).to[F32]()
+// BC4U 6-value mode (r0=0 <= r1=255): idx 6 -> 0.0f, idx 7 -> 1.0f.
+// Pack texel 0 = idx 6 (110), texel 1 = idx 7 (111) => low 6 bits = 0b111_110 = 0x3E.
+let b4u:List[U8]=[0,255,0x3E,0,0,0,0,0]
+let o4u=bc.decode_bc4_unorm(b4u).unwrap()
+assert o4u[0]==(0.0).to[F32]()and o4u[1]==(1.0).to[F32]()
+// BC4S 6-value mode (r0=-128 <= r1=127): idx 0 -> -1.0f, idx 1 -> 1.0f, idx 6 -> -1.0f, idx 7 -> 1.0f.
+let b4s:List[U8]=[0x80,0x7F,0x3E,0,0,0,0,0]
+let o4s=bc.decode_bc4_snorm(b4s).unwrap()
+assert o4s[0]==(-1.0).to[F32]()and o4s[1]==(1.0).to[F32]()
+// BC3 combines BC4U alpha + 4-color RGB.
+var b3=make_zero_block(16)
+b3[0]=0
+b3[1]=255
+b3[2]=0x3E
+b3[8]=0xFF
+b3[9]=0xFF
+let o3=bc.decode_bc3(b3,false).unwrap()
+assert o3[0].a==(0.0).to[F32]()and o3[1].a==(1.0).to[F32]()and o3[0].r==(1.0).to[F32]()
+// BC5U: R from first 8B, G from second 8B.
+var b5=make_zero_block(16)
+b5[0]=255
+b5[1]=0
+b5[8]=0
+b5[9]=255
+b5[10]=0x3E
+let o5=bc.decode_bc5_unorm(b5).unwrap()
+assert o5[0].0==(1.0).to[F32]()and o5[0].1==(0.0).to[F32]()
+assert o5[1].0==(1.0).to[F32]()and o5[1].1==(1.0).to[F32]()
+}
+test"bc6h partition table, reserved mode, and hand-encoded uf16/sf16 blocks"{
+// Reserved mode 11111 (0x1F) must decode to (0,0,0) and alpha=1.0f (Section 19.5.13.3).
+var res_blk=make_zero_block(16)
+res_blk[0]=0x1F
+let res_f16=bc6h.decode_bc6h_f16(res_blk,false).unwrap()
+assert res_f16[0]==(0,0,0)and res_f16[15]==(0,0,0)
+let res_rgba=bc6h.decode_bc6h_rgba(res_blk,false).unwrap()
+assert res_rgba[0].r==(0.0).to[F32]()and res_rgba[0].a==(1.0).to[F32]()
+// Hand-encoded BC6H Mode 10 (ONE, 10.10 untransformed, m5 = 0b00011 = 3):
+// Set endpoint A = (0, 512, 1023), endpoint B = (1023, 512, 0).
+// Texel 0 index = 0 (3 bits at bit 65..67), Texel 1 index = 15 (4 bits at bit 68..71).
+var m10=make_zero_block(16)
+write_bits_at(mut m10,0,3,5)
+write_bits_at(mut m10,5,0,10)
+write_bits_at(mut m10,15,512,10)
+write_bits_at(mut m10,25,1023,10)
+write_bits_at(mut m10,35,1023,10)
+write_bits_at(mut m10,45,512,10)
+write_bits_at(mut m10,55,0,10)
+write_bits_at(mut m10,65,0,3)
+write_bits_at(mut m10,68,15,4)
+let out10=bc6h.decode_bc6h_f16(m10,false).unwrap()
+// For UF16: unquantize(0,10)=0 -> finish=0x0000; unquantize(1023,10)=0xFFFF -> (65535*31)>>6 = 31743 = 0x7BFF (max f16 = 65504.0)!
+assert out10[0].0==0x0000 and out10[0].2==0x7BFF
+assert out10[1].0==0x7BFF and out10[1].2==0x0000
+// Hand-encoded BC6H Mode 13 (ONE, 16.4 transformed, m5 = 0b01111 = 15) in SF16:
+// Base A = (-16384, 0, 16384) -> raw 16-bit signed; delta B = (0, 0, 0).
+// Verify reversed high bits rw[10:15] at bits 39..44 work cleanly!
+var m13=make_zero_block(16)
+write_bits_at(mut m13,0,15,5)
+let neg_val=0xC000
+let pos_val=0x4000
+write_bits_at(mut m13,5,neg_val&0x3FF,10)
+write_bits_rev_at(mut m13,39,(neg_val>>10)&0x3F,6)
+write_bits_at(mut m13,25,pos_val&0x3FF,10)
+write_bits_rev_at(mut m13,59,(pos_val>>10)&0x3F,6)
+let out13=bc6h.decode_bc6h_f16(m13,true).unwrap()
+// For SF16 prec=16: unquantize(-16384)=-16384 -> finish: -(16384*31>>5) = -15872 = -0x3E00 -> sign|0x3E00 = 0xBE00.
+// unquantize(+16384)=+16384 -> finish: +0x3E00.
+assert out13[0]==(0xBE00,0x0000,0x3E00)
+}
+test"bc7 partition anchors, reserved mode 8, and modes 1, 4, 6"{
+// Verify partition anchor invariants for all 64 2-subset and 3-subset partitions.
+for p in 0..64{
+assert bc7.bc7_partition2_subset(p,0)==0
+assert bc7.bc7_partition2_subset(p,bc7.bc7_anchor2(p))==1
+assert bc7.bc7_partition3_subset(p,0)==0
+assert bc7.bc7_partition3_subset(p,bc7.bc7_anchor3_a(p))==1
+assert bc7.bc7_partition3_subset(p,bc7.bc7_anchor3_b(p))==2
+}
+// Reserved Mode 8 (byte 0 == 0x00) -> all zero RGBA (Section 19.5.14.4.8).
+let res8=make_zero_block(16)
+let o8=bc7.decode_bc7_u8(res8).unwrap()
+assert o8[0]==bc.Rgba8{r:0,g:0,b:0,a:0}and o8[15]==bc.Rgba8{r:0,g:0,b:0,a:0}
+// Hand-encoded BC7 Mode 6 (combined RGBA, 7.7.7.7.1, 4-bit indices):
+// Mode bit: 0b01000000 (7 bits: 0000001).
+// Endpoints: E0 = (0, 0, 0, 127) with P0=0; E1 = (127, 127, 127, 127) with P1=1.
+// After P-bit: E0 = (0, 0, 0, 254), E1 = (255, 255, 255, 255).
+// Texel 0 index = 0 (3 bits), Texel 1 index = 15 (4 bits).
+var m6=make_zero_block(16)
+var pos=0
+write_bits(mut m6,mut pos,0x40,7)
+write_bits(mut m6,mut pos,0,7)
+write_bits(mut m6,mut pos,127,7)
+write_bits(mut m6,mut pos,0,7)
+write_bits(mut m6,mut pos,127,7)
+write_bits(mut m6,mut pos,0,7)
+write_bits(mut m6,mut pos,127,7)
+write_bits(mut m6,mut pos,127,7)
+write_bits(mut m6,mut pos,127,7)
+write_bits(mut m6,mut pos,0,1)
+write_bits(mut m6,mut pos,1,1)
+write_bits(mut m6,mut pos,0,3)
+write_bits(mut m6,mut pos,15,4)
+let o6=bc7.decode_bc7_u8(m6).unwrap()
+assert o6[0]==bc.Rgba8{r:0,g:0,b:0,a:254}
+assert o6[1]==bc.Rgba8{r:255,g:255,b:255,a:255}
+// Hand-encoded BC7 Mode 4 (separate alpha, rotation=1 swaps A and R, idxMode=0):
+// Mode 4 = 5 bits (0b10000 = 16).
+// Rotation = 1 (2 bits), idxMode = 0 (1 bit).
+// R0=0, R1=0; G0=0, G1=0; B0=0, B1=0; A0=63, A1=63 (unquantizes to 255).
+// Because rotation=1 swaps A and R, output should be R=255, G=0, B=0, A=0!
+var m4=make_zero_block(16)
+pos=0
+write_bits(mut m4,mut pos,0x10,5)
+write_bits(mut m4,mut pos,1,2)
+write_bits(mut m4,mut pos,0,1)
+write_bits(mut m4,mut pos,0,5)
+write_bits(mut m4,mut pos,0,5)
+write_bits(mut m4,mut pos,0,5)
+write_bits(mut m4,mut pos,0,5)
+write_bits(mut m4,mut pos,0,5)
+write_bits(mut m4,mut pos,0,5)
+write_bits(mut m4,mut pos,63,6)
+write_bits(mut m4,mut pos,63,6)
+let o4=bc7.decode_bc7_u8(m4).unwrap()
+assert o4[0]==bc.Rgba8{r:255,g:0,b:0,a:0}
+}
+test"bc6h two-region mode 9 and bc7 modes 0, 1, 2, 3, 5, 7"{
+// BC6H Mode 9 (TWO, 6.6.6.6 untransformed, m5 = 0b11110 = 30), partition 0 (left 2 cols = subset 0, right 2 cols = subset 1):
+// Subset 0: E0A = (63,0,0), E0B = (63,0,0); Subset 1: E1A = (0,0,63), E1B = (0,0,63).
+var m9=make_zero_block(16)
+write_bits_at(mut m9,0,30,5)
+write_bits_at(mut m9,5,63,6)
+write_bits_at(mut m9,35,63,6)
+// bz = 63 = 0b111111 -> bits 12,13,23,32,34,33; by = 63 -> bits 61..64,14,22
+write_bits_at(mut m9,61,15,4)
+set_bit(mut m9,14,1)
+set_bit(mut m9,22,1)
+set_bit(mut m9,12,1)
+set_bit(mut m9,13,1)
+set_bit(mut m9,23,1)
+set_bit(mut m9,32,1)
+set_bit(mut m9,34,1)
+set_bit(mut m9,33,1)
+write_bits_at(mut m9,77,0,5)
+let o9=bc6h.decode_bc6h_f16(m9,false).unwrap()
+// Texel 0 is in subset 0 (max R = 0x7BFF, G=0, B=0); texel 2 is in subset 1 (R=0, G=0, max B = 0x7BFF).
+assert o9[0]==(0x7BFF,0,0)
+assert o9[2]==(0,0,0x7BFF)
+// BC7 Mode 1 (2 subsets, 6.6.6.1 shared P-bit per subset), partition 0:
+// Subset 0: R0=63,R1=63, P0=1 -> 255; Subset 1: G0=63,G1=63, P1=1 -> 255.
+var m1=make_zero_block(16)
+var pos=0
+write_bits(mut m1,mut pos,0x02,2)
+write_bits(mut m1,mut pos,0,6)
+write_bits(mut m1,mut pos,63,6)
+write_bits(mut m1,mut pos,63,6)
+write_bits(mut m1,mut pos,0,6)
+write_bits(mut m1,mut pos,0,6)
+write_bits(mut m1,mut pos,0,6)
+write_bits(mut m1,mut pos,0,6)
+write_bits(mut m1,mut pos,63,6)
+write_bits(mut m1,mut pos,63,6)
+write_bits(mut m1,mut pos,0,6)
+write_bits(mut m1,mut pos,0,6)
+write_bits(mut m1,mut pos,0,6)
+write_bits(mut m1,mut pos,0,6)
+write_bits(mut m1,mut pos,1,1)
+write_bits(mut m1,mut pos,1,1)
+let om1=bc7.decode_bc7_u8(m1).unwrap()
+assert om1[0].r==255 and om1[0].a==255
+assert om1[2].g==255 and om1[2].a==255
+// BC7 Mode 5 (1 subset, 7.7.7 color + 8 alpha, rotation=2 swaps A and G):
+// Color=(0,0,0), Alpha=200 -> rotation=2 puts 200 in G and 0 in A!
+var m5=make_zero_block(16)
+pos=0
+write_bits(mut m5,mut pos,0x20,6)
+write_bits(mut m5,mut pos,2,2)
+write_bits(mut m5,mut pos,0,7)
+write_bits(mut m5,mut pos,0,7)
+write_bits(mut m5,mut pos,0,7)
+write_bits(mut m5,mut pos,0,7)
+write_bits(mut m5,mut pos,0,7)
+write_bits(mut m5,mut pos,0,7)
+write_bits(mut m5,mut pos,200,8)
+write_bits(mut m5,mut pos,200,8)
+let om5=bc7.decode_bc7_u8(m5).unwrap()
+assert om5[0]==bc.Rgba8{r:0,g:200,b:0,a:0}
+// BC7 Mode 7 (2 subsets, 5.5.5.5.1 RGBA + unique P-bit), partition 0:
+// Subset 0 E0=(31,0,0,31), P0=1 -> (255,0,0,255); Subset 1 E2=(0,0,31,16), P2=0 -> (0,0,248,128).
+var m7=make_zero_block(16)
+pos=0
+write_bits(mut m7,mut pos,0x80,8)
+write_bits(mut m7,mut pos,0,6)
+write_bits(mut m7,mut pos,31,5)
+write_bits(mut m7,mut pos,31,5)
+write_bits(mut m7,mut pos,0,5)
+write_bits(mut m7,mut pos,0,5)
+write_bits(mut m7,mut pos,0,5)
+write_bits(mut m7,mut pos,0,5)
+write_bits(mut m7,mut pos,0,5)
+write_bits(mut m7,mut pos,0,5)
+write_bits(mut m7,mut pos,0,5)
+write_bits(mut m7,mut pos,0,5)
+write_bits(mut m7,mut pos,31,5)
+write_bits(mut m7,mut pos,31,5)
+write_bits(mut m7,mut pos,31,5)
+write_bits(mut m7,mut pos,31,5)
+write_bits(mut m7,mut pos,16,5)
+write_bits(mut m7,mut pos,16,5)
+write_bits(mut m7,mut pos,1,1)
+write_bits(mut m7,mut pos,1,1)
+write_bits(mut m7,mut pos,0,1)
+write_bits(mut m7,mut pos,0,1)
+// Subset 0 E0=(31,0,0,31), P0=1 -> 6-bit (63,1,1,63) -> 8-bit (255,4,4,255); Subset 1 E2=(0,0,31,16), P2=0 -> (0,0,251,130).
+let om7=bc7.decode_bc7_u8(m7).unwrap()
+assert om7[0]==bc.Rgba8{r:255,g:4,b:4,a:255}
+assert om7[2].b==251 and om7[2].a==130
+}

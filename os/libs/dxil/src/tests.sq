@@ -1,0 +1,354 @@
+// Comprehensive unit tests, round-trip byte-equality oracle tests, and fuzz harnesses
+// for the `dxil` package.
+use std.bytebuf
+use pkg.types
+use pkg.container
+use pkg.bitstream
+use pkg.semantics
+use pkg.dump
+use pkg.opcodes
+use pkg.writer
+// --- 1. DXBC Container & Bounds/Overlap Tests ---
+test"dxbc valid container with dxil, sfi0, isg1, osg1, psv0"{
+let raw=writer.build_sample_dxbc_dxil()
+let c=container.parse_container(raw).unwrap()
+assert c.header.fourcc=="DXBC"
+assert c.header.major_version==1
+assert c.header.minor_version==0
+assert c.header.part_count==5
+assert c.parts.len()==5
+let sfi=c.sfi0.unwrap()
+assert sfi.flag_names.contains("Doubles")
+assert sfi.flag_names.contains("WaveOps")
+let isg=c.input_sig.unwrap()
+assert isg.elements.len()==1
+assert isg.elements[0].semantic_name=="POSITION"
+let osg=c.output_sig.unwrap()
+assert osg.elements.len()==1
+assert osg.elements[0].semantic_name=="SV_Position"
+let psv=c.psv0.unwrap()
+assert psv.runtime_info_size==24
+let dh=c.dxil_header.unwrap()
+assert dh.shader_kind==1
+assert dh.shader_major==6
+assert dh.shader_minor==0
+assert dh.dxil_major==1
+assert dh.dxil_minor==0
+assert dh.bitcode.byte_at(0)==0x42
+assert dh.bitcode.byte_at(1)==0x43
+assert dh.bitcode.byte_at(2)==0xC0
+assert dh.bitcode.byte_at(3)==0xDE
+}
+test"dxbc legacy sm5 shex container"{
+let shex=writer.build_shex_part(0,5,0,[0x01000000,0x02000000])
+var rdat=bytebuf.new()
+rdat.put_u32_le(0x10)
+rdat.put_u32_le(0)
+let raw=writer.build_dxbc_container([
+("SHEX",shex),
+("RDAT",rdat.finish()),
+("STAT",Bytes.of([1,2,3,4])),
+("HASH",Bytes.of([0,0,0,0])),
+])
+let c=container.parse_container(raw).unwrap()
+assert c.dxil_header.is_none()
+let ls=c.legacy_shader.unwrap()
+assert ls.fourcc=="SHEX"
+assert ls.shader_type==0
+assert ls.major==5
+assert ls.minor==0
+assert ls.dword_count==4
+let rd=c.rdat.unwrap()
+assert rd.version==0x10
+}
+test"dxbc rejects overlapping parts"{
+// Construct a DXBC header with 2 parts pointing to the exact same offset.
+var b=bytebuf.new()
+b.put_text("DXBC")
+for _i in 0..16{b.push(0)}
+b.put_u16_le(1)
+b.put_u16_le(0)
+b.put_u32_le(56) // 32 + 8 (offsets) + 16 (one part)
+b.put_u32_le(2)
+b.put_u32_le(40)
+b.put_u32_le(40) // overlaps part 0!
+b.put_text("STAT")
+b.put_u32_le(8)
+for _i in 0..8{b.push(0)}
+match container.parse_container(b.finish()){
+err(types.DxilErr.Overlap(_))=>{}
+other=>assert false,"expected Overlap error, got {other.show()}"
+}
+}
+test"dxbc rejects part overlapping header"{
+var b=bytebuf.new()
+b.put_text("DXBC")
+for _i in 0..16{b.push(0)}
+b.put_u16_le(1)
+b.put_u16_le(0)
+b.put_u32_le(48)
+b.put_u32_le(1)
+b.put_u32_le(20) // inside header!
+for _i in 0..12{b.push(0)}
+match container.parse_container(b.finish()){
+err(types.DxilErr.Overlap(_))=>{}
+other=>assert false,"expected Overlap error, got {other.show()}"
+}
+}
+test"dxbc rejects truncated and huge part count"{
+assert container.parse_container(Bytes.of([0x44,0x58])).is_err()
+var b=bytebuf.new()
+b.put_text("DXBC")
+for _i in 0..16{b.push(0)}
+b.put_u16_le(1)
+b.put_u16_le(0)
+b.put_u32_le(32)
+b.put_u32_le(999999)
+match container.parse_container(b.finish()){
+err(types.DxilErr.LimitExceeded(_))=>{}
+other=>assert false,"expected LimitExceeded, got {other.show()}"
+}
+}
+// --- 2. Bitstream Reader: VBR, SVBR, Char6, Abbrev, BLOCKINFO, Blob, Unknown ---
+test"bitstream svbr and char6 roundtrip"{
+assert bitstream.decode_svbr(writer.encode_svbr(0))==0
+assert bitstream.decode_svbr(writer.encode_svbr(42))==42
+assert bitstream.decode_svbr(writer.encode_svbr(-1))==-1
+assert bitstream.decode_svbr(writer.encode_svbr(-123456))==-123456
+assert bitstream.decode_char6(writer.encode_char6(97))==97 // 'a'
+assert bitstream.decode_char6(writer.encode_char6(90))==90 // 'Z'
+assert bitstream.decode_char6(writer.encode_char6(57))==57 // '9'
+assert bitstream.decode_char6(writer.encode_char6(46))==46 // '.'
+assert bitstream.decode_char6(writer.encode_char6(95))==95 // '_'
+}
+test"bitstream blockinfo abbrev with char6 array and blob"{
+// Manually emit a bitstream with:
+// - BLOCKINFO (id 0): SETBID(8), BLOCKNAME("MOD"), SETRECORDNAME(2,"TRIPLE"),
+//   DEFINE_ABBREV([Literal(2), Array, Char6]) -> abbrev 4 for block 8
+// - MODULE_BLOCK (id 8):
+//   uses abbrev 4 to emit TRIPLE "dxil_6.0"
+//   defines local abbrev 5: [Literal(99), Blob] and emits a 5-byte blob "HELLO"
+//   emits unknown record code 77 with ops [11, 22]
+var bi_w=writer.BitWriter.new()
+// SETBID(8)
+bi_w.write_fixed(bitstream.ABBREV_UNABBREV_RECORD,2)
+bi_w.write_vbr(1,6)
+bi_w.write_vbr(1,6)
+bi_w.write_vbr(8,6)
+// BLOCKNAME("MOD")
+bi_w.write_fixed(bitstream.ABBREV_UNABBREV_RECORD,2)
+bi_w.write_vbr(2,6)
+bi_w.write_vbr(3,6)
+bi_w.write_vbr(77,6)
+bi_w.write_vbr(79,6)
+bi_w.write_vbr(68,6)
+// DEFINE_ABBREV: [Literal(2), Array, Char6]
+bi_w.write_fixed(bitstream.ABBREV_DEFINE_ABBREV,2)
+bi_w.write_vbr(3,5)
+bi_w.write_fixed(1,1) // literal
+bi_w.write_vbr(2,8) // code 2 (TRIPLE)
+bi_w.write_fixed(0,1) // enc
+bi_w.write_fixed(3,3) // Array
+bi_w.write_fixed(0,1) // enc
+bi_w.write_fixed(4,3) // Char6
+bi_w.write_fixed(bitstream.ABBREV_END_BLOCK,2)
+bi_w.align32()
+let bi_body=bi_w.finish()
+var mod_w=writer.BitWriter.new()
+// Use BLOCKINFO abbrev 4 to emit "dxil_6.0"
+mod_w.write_fixed(4,3)
+let s="dxil_6.0"
+mod_w.write_vbr(s.len(),6)
+for ch in s.chars(){
+mod_w.write_char6(ch.code())
+}
+// Define local abbrev 5: [Literal(99), Blob]
+mod_w.write_fixed(bitstream.ABBREV_DEFINE_ABBREV,3)
+mod_w.write_vbr(2,5)
+mod_w.write_fixed(1,1)
+mod_w.write_vbr(99,8)
+mod_w.write_fixed(0,1)
+mod_w.write_fixed(5,3) // Blob
+// Emit record with abbrev 5 and blob "HELLO"
+mod_w.write_fixed(5,3)
+mod_w.write_vbr(5,6)
+mod_w.write_bytes_aligned("HELLO".to_bytes())
+// Unknown record code 77 with ops [11, 22]
+mod_w.write_fixed(bitstream.ABBREV_UNABBREV_RECORD,3)
+mod_w.write_vbr(77,6)
+mod_w.write_vbr(2,6)
+mod_w.write_vbr(11,6)
+mod_w.write_vbr(22,6)
+mod_w.write_fixed(bitstream.ABBREV_END_BLOCK,3)
+mod_w.align32()
+let mod_body=mod_w.finish()
+var top=writer.BitWriter.new()
+// ENTER BLOCKINFO
+top.write_fixed(bitstream.ABBREV_ENTER_SUBBLOCK,2)
+top.write_vbr(0,8)
+top.write_vbr(2,4)
+top.align32()
+top.write_fixed(bi_body.len()/4,32)
+top.write_bytes_aligned(bi_body)
+// ENTER MODULE_BLOCK
+top.write_fixed(bitstream.ABBREV_ENTER_SUBBLOCK,2)
+top.write_vbr(8,8)
+top.write_vbr(3,4)
+top.align32()
+top.write_fixed(mod_body.len()/4,32)
+top.write_bytes_aligned(mod_body)
+var full=bytebuf.new()
+full.put_bytes(Bytes.of([0x42,0x43,0xC0,0xDE]))
+full.put_bytes(top.finish())
+let stream=bitstream.parse_bitcode(full.finish()).unwrap()
+assert stream.magic=="BC 0xC0DE"
+assert stream.block_info.contains(8)
+assert stream.block_info[8].name==some("MOD")
+assert stream.top_blocks.len()==1
+let mb=stream.top_blocks[0]
+assert mb.records.len()==3
+assert mb.records[0].code==2
+assert mb.records[0].ops.len()==8
+assert mb.records[1].code==99
+assert mb.records[1].blob==some("HELLO".to_bytes())
+assert mb.records[2].code==77
+assert mb.records[2].ops==[11,22]
+// Semantic layer preserves unknown records without crashing.
+let m=semantics.decode_module(stream).unwrap()
+assert m.triple=="dxil_6.0"
+assert m.unknown_records==2
+}
+// --- 3. Round-Trip Oracle (Write -> Read -> Write Byte-for-Byte Equality) ---
+test"bitcode write-read-write byte equality oracle"{
+let bc1=writer.build_sample_dxil_bitcode()
+let stream1=bitstream.parse_bitcode(bc1).unwrap()
+let bc2=writer.encode_bitcode_stream(stream1)
+assert bc1==bc2,"round-trip bitcode bytes must be identical"
+// Second round-trip pass to verify full idempotence.
+let stream2=bitstream.parse_bitcode(bc2).unwrap()
+let bc3=writer.encode_bitcode_stream(stream2)
+assert bc2==bc3
+}
+test"bitcode wrapper 0x0B17C0DE support"{
+let bc=writer.build_sample_dxil_bitcode()
+var wrap=bytebuf.new()
+wrap.put_u32_le(0x0B17C0DE)
+wrap.put_u32_le(0) // version
+wrap.put_u32_le(20) // offset
+wrap.put_u32_le(bc.len()) // size
+wrap.put_u32_le(0) // cpu type
+wrap.put_bytes(bc)
+let stream=bitstream.parse_bitcode(wrap.finish()).unwrap()
+assert stream.magic=="BC 0xC0DE"
+assert stream.top_blocks.len()==1
+}
+// --- 4. DXIL Semantic Layer, Opcodes, Dump & JSON Summary ---
+test"dxil semantic decode, dx.op resolution, dump and json"{
+let raw=writer.build_sample_dxbc_dxil()
+let c=container.parse_container(raw).unwrap()
+let dh=c.dxil_header.unwrap()
+let bc=bitstream.parse_bitcode(dh.bitcode).unwrap()
+let m=semantics.decode_module(bc).unwrap()
+assert m.triple=="dxil-ms-dx"
+assert m.dxil_version==some(types.DxilVersion{major:1,minor:0})
+assert m.shader_model==some(types.DxilShaderModel{stage:"vs",major:6,minor:0})
+assert m.entry_points.len()==1
+assert m.entry_points[0].func_name=="main"
+assert m.entry_points[0].input_sig.len()==1
+assert m.entry_points[0].input_sig[0].semantic=="POSITION"
+assert m.entry_points[0].output_sig.len()==1
+assert m.entry_points[0].output_sig[0].semantic=="SV_Position"
+assert m.resources.len()==2
+assert m.resources[0].kind=="SRV"
+assert m.resources[0].name=="MyTex"
+assert m.resources[1].kind=="CBV"
+assert m.resources[1].name=="MyCB"
+assert m.resources[1].cbuffer_size==64
+// Verify dx.op.* calls in @main were resolved to names and classes.
+assert m.functions.len()==4
+let main_fn=m.functions[0]
+assert main_fn.name=="main"
+assert main_fn.dx_ops.len()==3
+assert main_fn.dx_ops[0].opcode==4
+assert main_fn.dx_ops[0].opcode_name=="LoadInput"
+assert main_fn.dx_ops[0].opcode_class=="Signature"
+assert main_fn.dx_ops[1].opcode==6
+assert main_fn.dx_ops[1].opcode_name=="FAbs"
+assert main_fn.dx_ops[1].opcode_class=="UnaryFloat"
+assert main_fn.dx_ops[2].opcode==5
+assert main_fn.dx_ops[2].opcode_name=="StoreOutput"
+assert main_fn.dx_ops[2].opcode_class=="Signature"
+// Dump and JSON summary
+let doc=types.DxilDocument{container:some(c),bitcode:some(bc),module:some(m)}
+let txt=dump.dump_document(doc)
+assert txt.contains("target triple = \"dxil-ms-dx\"")
+assert txt.contains("dx.op LoadInput [Signature]")
+assert txt.contains("dx.op FAbs [UnaryFloat]")
+assert txt.contains("dx.op StoreOutput [Signature]")
+assert txt.contains("[SRV id=0] name=\"MyTex\" shape=Texture2D")
+let js=dump.summary_json(doc)
+assert json.parse(js).is_ok()
+assert js.contains("\"shader_model\":\"vs_6_0\"")
+assert js.contains("\"name\":\"FAbs\"")
+}
+test"dxil opcode table coverage"{
+assert opcodes.MAX_KNOWN_OPCODE==344
+assert opcodes.opcode_name(0)=="TempRegLoad"
+assert opcodes.opcode_name(57)=="CreateHandle"
+assert opcodes.opcode_class(57)=="ResourceHandle"
+assert opcodes.opcode_name(60)=="Sample"
+assert opcodes.opcode_class(60)=="TextureSample"
+assert opcodes.opcode_name(110)=="WaveIsFirstLane"
+assert opcodes.opcode_class(110)=="Wave"
+assert opcodes.opcode_name(157)=="TraceRay"
+assert opcodes.opcode_class(157)=="Raytracing"
+assert opcodes.opcode_name(344)=="IsDebuggingEnabled"
+assert opcodes.opcode_class(344)=="Debug"
+assert opcodes.opcode_name(9999)=="Unknown(9999)"
+assert opcodes.opcode_class(9999)=="Unknown"
+}
+// --- 5. Fuzz Harnesses (2000+ mutations via `siq fuzz`) ---
+fuzz"fuzz_container_raw"(data:Bytes){
+let _r=container.parse_container(data)
+}
+fuzz"fuzz_bitcode_raw"(data:Bytes){
+match bitstream.parse_bitcode(data){
+ok(st)=>{
+let _m=semantics.decode_module(st)
+}
+err(_)=>{}
+}
+}
+fuzz"fuzz_mutated_valid_dxbc"(mutator:Bytes){
+// Apply caller-provided fuzz mutations onto a valid DXBC+DXIL container
+// to exercise container header, part offsets, DXIL header, and bitcode abbrevs.
+let base=writer.build_sample_dxbc_dxil()
+var buf=base.to_buf()
+let n=buf.len()
+let mlen=mutator.len()
+if mlen>=2 and n>0{
+let edits=if mlen/2>16{16}else{mlen/2}
+for i in 0..edits{
+let pos=(mutator.byte_at(i*2)*5+i*17)%n
+let val=mutator.byte_at(i*2+1)
+buf[pos]=val.to[U8]()
+}
+}
+let mutated=buf.to_bytes()
+match container.parse_container(mutated){
+ok(c)=>{
+match c.dxil_header{
+some(dh)=>{
+match bitstream.parse_bitcode(dh.bitcode){
+ok(st)=>{
+let _m=semantics.decode_module(st)
+}
+err(_)=>{}
+}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+}

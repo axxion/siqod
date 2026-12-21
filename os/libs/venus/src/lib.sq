@@ -1,0 +1,110 @@
+// Root module for `venus`: pure host-testable Venus / VirtIO-GPU 3D client model.
+//
+// Modules:
+//   - `cmd_ids`:       Hand-extracted `VkCommandTypeEXT` IDs (with XML line citations) & coverage counts.
+//   - `cs`:            4-byte aligned little-endian command stream writer & bounds-checked reader (`vn_cs`).
+//   - `protocol`:      Core 18-command Vulkan + MESA Venus command/reply encoder & decoder.
+//   - `virtio_gpu_3d`: VirtIO-GPU 3D/blob/context/capset byte-level wire codecs.
+//   - `ring`:          Shared-memory SPSC `vkr_ring` model with deterministic memory-ordering tests.
+//   - `security`:      Guest/host resource quota tracker & Siqod effect/capability taxonomy.
+use pkg.cmd_ids
+use pkg.cs
+use pkg.protocol
+use pkg.virtio_gpu_3d
+use pkg.ring
+use pkg.security
+/// End-to-end pure smoke check:
+///   1. Create a VirtIO-GPU Venus context (`CTX_CREATE`) and guest-backed blob (`RESOURCE_CREATE_BLOB`).
+///   2. Encode a core Vulkan bootstrap sequence (`vkCreateInstance` -> `vkEnumeratePhysicalDevices`
+///      -> `vkCreateDevice` -> `vkGetDeviceQueue` -> `vkCreateBuffer` -> `vkAllocateMemory`
+///      -> `vkBindBufferMemory` -> `vkCreateFence` -> `vkQueueSubmit`).
+///   3. Wrap the stream in `SUBMIT_3D`, pass it through `ring.RingSim`, enforce `security.VenusQuotaTracker`,
+///      and decode every command back identically.
+pub fn venus_smoke_ok()->Bool{
+var qt=security.new_quota_tracker(security.default_client_quota())
+let ctx_req=match virtio_gpu_3d.encode_ctx_create(1,virtio_gpu_3d.CAPSET_VENUS,"siqod-smoke",1){
+ok(b)=>b
+err(_)=>return false
+}
+if virtio_gpu_3d.decode_ctx_create(ctx_req).is_err(){
+return false
+}
+let blob_req=match virtio_gpu_3d.encode_resource_create_blob(1,10,virtio_gpu_3d.BLOB_MEM_GUEST,virtio_gpu_3d.BLOB_FLAG_USE_MAPPABLE,0,65536,[virtio_gpu_3d.GpuMemEntry{addr:0x4000000,length:65536}]){
+ok(b)=>b
+err(_)=>return false
+}
+if virtio_gpu_3d.decode_resource_create_blob(blob_req).is_err(){
+return false
+}
+if security.charge_memory(mut qt,65536).is_err(){
+return false
+}
+var w=cs.new_writer()
+let c1=protocol.VenusCommand.CreateInstance(protocol.CreateInstanceCmd{
+flags:cmd_ids.VK_COMMAND_GENERATE_REPLY_BIT_EXT,
+create_flags:0,
+app_info:some(protocol.ApplicationInfo{app_name:some("smoke"),app_version:1,engine_name:none,engine_version:0,api_version:4198400}),
+layers:[],
+extensions:[],
+instance_id:1,
+})
+let c2=protocol.VenusCommand.CreateFence(protocol.CreateFenceCmd{
+flags:cmd_ids.VK_COMMAND_GENERATE_REPLY_BIT_EXT,
+device_id:2,
+create_flags:0,
+fence_id:3,
+})
+if protocol.encode_command(mut w,c1).is_err()or protocol.encode_command(mut w,c2).is_err(){
+return false
+}
+let stream=match cs.writer_finish(w){
+ok(b)=>b
+err(_)=>return false
+}
+if security.charge_submit(mut qt,stream.len()).is_err(){
+return false
+}
+let sub3d=match virtio_gpu_3d.encode_submit_3d(1,2,0,stream){
+ok(b)=>b
+err(_)=>return false
+}
+let sub_dec=match virtio_gpu_3d.decode_submit_3d(sub3d){
+ok(s)=>s
+err(_)=>return false
+}
+var rsim=match ring.new_ring_sim(4096,4){
+ok(s)=>s
+err(_)=>return false
+}
+if ring.guest_write_payload(mut rsim,sub_dec.payload).is_err(){
+return false
+}
+let need_wake=match ring.guest_release_tail_and_check_notify(mut rsim){
+ok(v)=>v
+err(_)=>return false
+}
+if need_wake{
+ring.host_receive_notify(mut rsim)
+}
+let received=match ring.host_consume_bytes(mut rsim,sub_dec.payload.len()){
+ok(b)=>b
+err(_)=>return false
+}
+ring.host_release_head(mut rsim)
+var rd=match cs.new_reader(received){
+ok(x)=>x
+err(_)=>return false
+}
+let d1=match protocol.decode_next_command(mut rd){
+ok(x)=>x
+err(_)=>return false
+}
+let d2=match protocol.decode_next_command(mut rd){
+ok(x)=>x
+err(_)=>return false
+}
+d1==c1 and d2==c2 and cs.reader_eof(rd)
+}
+test"venus root end-to-end smoke"{
+assert venus_smoke_ok()
+}

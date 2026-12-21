@@ -1,0 +1,187 @@
+// Guest/Host boundary security model, resource consumption quotas, and Siqod
+// effect/capability mapping for Venus 3D clients.
+//
+// Threat model:
+//   In a Venus setup, an untrusted guest process submits serialized Vulkan command streams
+//   over VirtIO-GPU (`SUBMIT_3D` / shared `vkr_ring`) to a host renderer (`virglrenderer`).
+//   Without explicit quotas and capability separation, a buggy or malicious guest could:
+//     1. Exhaust host VRAM/RAM via unbounded `vkAllocateMemory` / `RESOURCE_CREATE_BLOB`.
+//     2. Exhaust host file descriptors or Vulkan object tables via `vkCreateBuffer` / `vkCreateFence`.
+//     3. Starve the host GPU scheduler via huge `vkQueueSubmit` batches or command streams.
+//     4. Leak cross-process GPU memory if raw PCI/DMA/MMIO capabilities are handed to UI apps.
+//
+// Capability & Effect mapping proposal (aligned with `os/libs/cap/src/policy.sq` and `ui_backend`):
+//   - Kernel VirtIO-GPU driver holds: `PciDev(bdf)`, `Mmio(...)`, `Dma(...)` (Ring 0 only).
+//   - Trusted Venus broker/display server holds: `Gpu3dDevice` (multiplexes `ctx_id` & blobs).
+//   - Unprivileged 3D app holds ONLY: `Gpu3dContext(ctx_id)` + `GpuMemQuota(bytes)` + `Surface(sid)`.
+//     It NEVER holds `PciDev`, `Mmio`, `Dma`, or `Framebuffer` (same isolation principle as `ui_backend`).
+/// Hard resource consumption limits enforced at the guest->host Venus boundary.
+@derive(Eq,Show)
+pub struct VenusQuota{
+pub max_single_alloc_bytes:U64
+pub max_total_alloc_bytes:U64
+pub max_buffers:Int
+pub max_fences:Int
+pub max_in_flight_submits:Int
+pub max_submit_bytes:Int
+pub max_ring_bytes:Int
+}
+/// Conservative default quota suitable for a sandboxed Ring 3 3D client (64 MiB VRAM cap).
+pub fn default_client_quota()->VenusQuota{
+VenusQuota{
+max_single_alloc_bytes:16777216,
+max_total_alloc_bytes:67108864,
+max_buffers:256,
+max_fences:64,
+max_in_flight_submits:16,
+max_submit_bytes:262144,
+max_ring_bytes:131072,
+}
+}
+/// Live resource accounting state for one Venus client context.
+@derive(Eq,Show)
+pub struct VenusQuotaTracker{
+pub quota:VenusQuota
+pub allocated_bytes:U64
+pub active_buffers:Int
+pub active_fences:Int
+pub in_flight_submits:Int
+}
+pub fn new_quota_tracker(q:VenusQuota)->VenusQuotaTracker{
+VenusQuotaTracker{
+quota:q,
+allocated_bytes:0,
+active_buffers:0,
+active_fences:0,
+in_flight_submits:0,
+}
+}
+/// Charge a `vkAllocateMemory` or `RESOURCE_CREATE_BLOB` allocation against the client quota.
+pub fn charge_memory(mut t:VenusQuotaTracker,bytes:U64)->Res[(),Str]{
+if bytes==0{
+return err("venus.security: zero-byte memory allocation refused")
+}
+if bytes>t.quota.max_single_alloc_bytes{
+return err("venus.security: single allocation {bytes} exceeds cap {t.quota.max_single_alloc_bytes}")
+}
+if bytes>t.quota.max_total_alloc_bytes or t.allocated_bytes>t.quota.max_total_alloc_bytes-bytes{
+return err("venus.security: total memory quota exceeded")
+}
+t.allocated_bytes+=bytes
+ok(())
+}
+/// Release memory on `vkFreeMemory` or `RESOURCE_UNREF`.
+pub fn release_memory(mut t:VenusQuotaTracker,bytes:U64)->Res[(),Str]{
+if bytes>t.allocated_bytes{
+return err("venus.security: memory release underflow (double-free or mismatched size)")
+}
+t.allocated_bytes-=bytes
+ok(())
+}
+/// Charge a `vkCreateBuffer` handle.
+pub fn charge_buffer(mut t:VenusQuotaTracker)->Res[(),Str]{
+if t.active_buffers>=t.quota.max_buffers{
+return err("venus.security: buffer object quota exceeded")
+}
+t.active_buffers+=1
+ok(())
+}
+/// Release a `vkDestroyBuffer` handle.
+pub fn release_buffer(mut t:VenusQuotaTracker)->Res[(),Str]{
+if t.active_buffers<=0{
+return err("venus.security: buffer count underflow")
+}
+t.active_buffers-=1
+ok(())
+}
+/// Charge a `vkCreateFence` handle.
+pub fn charge_fence(mut t:VenusQuotaTracker)->Res[(),Str]{
+if t.active_fences>=t.quota.max_fences{
+return err("venus.security: fence object quota exceeded")
+}
+t.active_fences+=1
+ok(())
+}
+/// Release a `vkDestroyFence` handle.
+pub fn release_fence(mut t:VenusQuotaTracker)->Res[(),Str]{
+if t.active_fences<=0{
+return err("venus.security: fence count underflow")
+}
+t.active_fences-=1
+ok(())
+}
+/// Validate and charge a `SUBMIT_3D` / `vkQueueSubmit` submission against scheduling limits.
+pub fn charge_submit(mut t:VenusQuotaTracker,stream_bytes:Int)->Res[(),Str]{
+if stream_bytes<=0 or stream_bytes>t.quota.max_submit_bytes{
+return err("venus.security: submit command stream size {stream_bytes} exceeds cap {t.quota.max_submit_bytes}")
+}
+if t.in_flight_submits>=t.quota.max_in_flight_submits{
+return err("venus.security: too many in-flight GPU submits (scheduler backpressure)")
+}
+t.in_flight_submits+=1
+ok(())
+}
+/// Mark one in-flight GPU submit as completed when its fence signals.
+pub fn complete_submit(mut t:VenusQuotaTracker)->Res[(),Str]{
+if t.in_flight_submits<=0{
+return err("venus.security: in-flight submit underflow")
+}
+t.in_flight_submits-=1
+ok(())
+}
+/// Validate `vkCreateRingMESA` buffer size against the client quota.
+pub fn check_ring_size(t:VenusQuotaTracker,ring_bytes:Int)->Res[(),Str]{
+if ring_bytes<=0 or ring_bytes>t.quota.max_ring_bytes{
+return err("venus.security: ring size {ring_bytes} exceeds cap {t.quota.max_ring_bytes}")
+}
+ok(())
+}
+/// Proposed Siqod effect/capability taxonomy for Venus 3D isolation (mirrors `cap.policy.EffectSpec`).
+@derive(Eq,Show)
+pub enum VenusEffect{
+/// Unprivileged per-context 3D rendering (`egress_or_mutate` only; cannot read other processes).
+Gpu3dContext(U32)
+/// Bounded GPU memory budget in bytes.
+GpuMemQuota(U64)
+/// Present rendered output to an owned display surface (`ui_backend` surface ID).
+GpuSurfacePresent(Int)
+/// Cross-domain DMA-buf / blob import-export (high privilege: `private_read` + `egress_or_mutate`).
+GpuCrossDomainBlob
+}
+/// Classify a `VenusEffect` under the Rule-of-Two legs: `(private_read, untrusted_input, egress_or_mutate)`.
+pub fn classify_rule_of_two(eff:VenusEffect)->(Bool,Bool,Bool){
+match eff{
+Gpu3dContext(_)=>(false,false,true)
+GpuMemQuota(_)=>(false,false,false)
+GpuSurfacePresent(_)=>(false,false,true)
+GpuCrossDomainBlob=>(true,false,true)
+}
+}
+test"security quota enforcement and leak/double-free detection"{
+var tr=new_quota_tracker(default_client_quota())
+charge_memory(mut tr,4096).unwrap()
+assert tr.allocated_bytes==4096
+// Exceed single alloc cap (16 MiB)
+assert charge_memory(mut tr,33554432).is_err()
+// Zero alloc rejected
+assert charge_memory(mut tr,0).is_err()
+// Double-free / underflow rejected
+release_memory(mut tr,4096).unwrap()
+assert release_memory(mut tr,1).is_err()
+// Submit scheduling cap
+var i=0
+while i<16{
+charge_submit(mut tr,256).unwrap()
+i+=1
+}
+assert charge_submit(mut tr,256).is_err()
+complete_submit(mut tr).unwrap()
+charge_submit(mut tr,256).unwrap()
+// Oversized submit & ring rejected
+assert charge_submit(mut tr,524288).is_err()
+assert check_ring_size(tr,262144).is_err()
+assert check_ring_size(tr,65536).is_ok()
+// Rule-of-Two classification
+assert classify_rule_of_two(VenusEffect.Gpu3dContext(1))==(false,false,true)
+assert classify_rule_of_two(VenusEffect.GpuCrossDomainBlob)==(true,false,true)
+}

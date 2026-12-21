@@ -1,0 +1,452 @@
+// Direct3D 11.3 BC6H Block Compression Decoder (UF16 and SF16, Bit-Accurate per Spec Section 19.5.13).
+// Bit layout verified directly against D3D11_3_BC6H_bit_fields_packed_compressed_endpts.png.
+use pkg.bc7
+use pkg.numeric
+use pkg.state
+fn get_bit(block:List[U8],pos:Int)->Int{
+(block[pos>>3].to[Int]()>>(pos&7))&1
+}
+// Extract bits [lo .. hi] inclusive (LSB first: bit lo goes to result bit 0).
+fn get_bits(block:List[U8],lo:Int,count:Int)->Int{
+var v=0
+for i in 0..count{
+v=v|(get_bit(block,lo+i)<<i)
+}
+v
+}
+// Extract bits in reversed order (for BC6H modes 12 and 13 high endpoint bits rw[10:11], rw[10:15]).
+fn get_bits_rev(block:List[U8],lo:Int,count:Int)->Int{
+var v=0
+for i in 0..count{
+v=v|(get_bit(block,lo+i)<<(count-1-i))
+}
+v
+}
+fn bc6h_weight3(idx:Int)->Int{
+let t=[0,9,18,27,37,46,55,64]
+t[idx]
+}
+fn bc6h_weight4(idx:Int)->Int{
+let t=[0,4,9,13,17,21,26,30,34,38,43,47,51,55,60,64]
+t[idx]
+}
+// Section 19.5.13.9: Unquantize endpoint component (with SF16 sign handling corrected from spec HTML omission).
+fn bc6h_unquantize(comp_in:Int,bits:Int,is_signed:Bool)->Int{
+if not is_signed{
+if bits>=15{
+return comp_in
+}
+if comp_in==0{
+return 0
+}
+if comp_in==((1<<bits)-1){
+return 0xFFFF
+}
+return((comp_in<<16)+0x8000)>>bits
+}
+// Signed F16
+if bits>=16{
+return comp_in
+}
+var s=false
+var comp=comp_in
+if comp<0{
+s=true
+comp=-comp
+}
+var unq=0
+if comp==0{
+unq=0
+}else if comp>=((1<<(bits-1))-1){
+unq=0x7FFF
+}else{
+unq=((comp<<15)+0x4000)>>(bits-1)
+}
+if s{-unq}else{unq}
+}
+// Section 19.5.13.10: Finish unquantize to 16-bit half-float bit pattern.
+fn bc6h_finish_unquantize(comp_in:Int,is_signed:Bool)->U16{
+if not is_signed{
+let c=(comp_in*31)>>6
+return(c&0xFFFF).to[U16]()
+}
+var c=if comp_in<0{-(((-comp_in)*31)>>5)}else{(comp_in*31)>>5}
+var s=0
+if c<0{
+s=0x8000
+c=-c
+}
+((s|c)&0xFFFF).to[U16]()
+}
+fn bc6h_wrap_and_sign(val:Int,prec:Int,is_signed:Bool)->Int{
+let wrapped=val&((1<<prec)-1)
+if is_signed{
+numeric.sign_extend(wrapped,prec)
+}else{
+wrapped
+}
+}
+// Decode a 16-byte BC6H block to 16 raw (R, G, B) half-float U16 triplets.
+pub fn decode_bc6h_f16(block:List[U8],is_signed:Bool)->Res[List[(U16,U16,U16)],Str]{
+if block.len()!=16{
+return err("BC6H block must be exactly 16 bytes")
+}
+let m2=get_bits(block,0,2)
+let m5=get_bits(block,0,5)
+var mode=-1
+if m2==0{
+mode=0
+}else if m2==1{
+mode=1
+}else if m5==2{
+mode=2
+}else if m5==6{
+mode=3
+}else if m5==10{
+mode=4
+}else if m5==14{
+mode=5
+}else if m5==18{
+mode=6
+}else if m5==22{
+mode=7
+}else if m5==26{
+mode=8
+}else if m5==30{
+mode=9
+}else if m5==3{
+mode=10
+}else if m5==7{
+mode=11
+}else if m5==11{
+mode=12
+}else if m5==15{
+mode=13
+}
+// Section 19.5.13.3: Reserved modes (10011, 10111, 11011, 11111) decode to all zeroes.
+if mode<0{
+var zeros:List[(U16,U16,U16)]=[]
+for _i in 0..16{
+zeros.push((0,0,0))
+}
+return ok(zeros)
+}
+let is_two=mode<=9
+let transformed=mode!=9 and mode!=10
+// Base endpoint precision and delta precisions per channel (R, G, B).
+let prec=match mode{
+0|10=>10
+1=>7
+2|3|4|11=>11
+5=>9
+6|7|8=>8
+9=>6
+12=>12
+_=>16
+}
+let dr_bits=match mode{
+0|2|5|7|8=>5
+1|6|9=>6
+3|4|13=>4
+10=>10
+11=>9
+_=>8
+}
+let dg_bits=match mode{
+0|3|5|6|8=>5
+1|7|9=>6
+2|4|13=>4
+10=>10
+11=>9
+_=>8
+}
+let db_bits=match mode{
+0|4|5|6|7=>5
+1|8|9=>6
+2|3|13=>4
+10=>10
+11=>9
+_=>8
+}
+// Extract packed endpoint fields rw, gw, bw, rx, gx, bx, ry, gy, by, rz, gz, bz, and partition d.
+var rw=0
+var gw=0
+var bw=0
+var rx=0
+var gx=0
+var bx=0
+var ry=0
+var gy=0
+var by=0
+var rz=0
+var gz=0
+var bz=0
+var part=0
+if mode==0{
+// Mode 0 (10 5 5 5)
+rw=get_bits(block,5,10)
+gw=get_bits(block,15,10)
+bw=get_bits(block,25,10)
+rx=get_bits(block,35,5)
+gx=get_bits(block,45,5)
+bx=get_bits(block,55,5)
+ry=get_bits(block,65,5)
+gy=get_bits(block,41,4)|(get_bit(block,2)<<4)
+by=get_bits(block,61,4)|(get_bit(block,3)<<4)
+rz=get_bits(block,71,5)
+gz=get_bits(block,51,4)|(get_bit(block,40)<<4)
+bz=get_bit(block,50)|(get_bit(block,60)<<1)|(get_bit(block,70)<<2)|(get_bit(block,76)<<3)|(get_bit(block,4)<<4)
+part=get_bits(block,77,5)
+}else if mode==1{
+// Mode 1 (7 6 6 6)
+rw=get_bits(block,5,7)
+gw=get_bits(block,15,7)
+bw=get_bits(block,25,7)
+rx=get_bits(block,35,6)
+gx=get_bits(block,45,6)
+bx=get_bits(block,55,6)
+ry=get_bits(block,65,6)
+gy=get_bits(block,41,4)|(get_bit(block,24)<<4)|(get_bit(block,2)<<5)
+by=get_bits(block,61,4)|(get_bit(block,14)<<4)|(get_bit(block,22)<<5)
+rz=get_bits(block,71,6)
+gz=get_bits(block,51,4)|(get_bit(block,3)<<4)|(get_bit(block,4)<<5)
+bz=get_bit(block,12)|(get_bit(block,13)<<1)|(get_bit(block,23)<<2)|(get_bit(block,32)<<3)|(get_bit(block,34)<<4)|(get_bit(block,33)<<5)
+part=get_bits(block,77,5)
+}else if mode==2{
+// Mode 2 (11 5 4 4)
+rw=get_bits(block,5,10)|(get_bit(block,40)<<10)
+gw=get_bits(block,15,10)|(get_bit(block,49)<<10)
+bw=get_bits(block,25,10)|(get_bit(block,59)<<10)
+rx=get_bits(block,35,5)
+gx=get_bits(block,45,4)
+bx=get_bits(block,55,4)
+ry=get_bits(block,65,5)
+gy=get_bits(block,41,4)
+by=get_bits(block,61,4)
+rz=get_bits(block,71,5)
+gz=get_bits(block,51,4)
+bz=get_bit(block,50)|(get_bit(block,60)<<1)|(get_bit(block,70)<<2)|(get_bit(block,76)<<3)
+part=get_bits(block,77,5)
+}else if mode==3{
+// Mode 3 (11 4 5 4)
+rw=get_bits(block,5,10)|(get_bit(block,39)<<10)
+gw=get_bits(block,15,10)|(get_bit(block,50)<<10)
+bw=get_bits(block,25,10)|(get_bit(block,59)<<10)
+rx=get_bits(block,35,4)
+gx=get_bits(block,45,5)
+bx=get_bits(block,55,4)
+ry=get_bits(block,65,4)
+gy=get_bits(block,41,4)|(get_bit(block,75)<<4)
+by=get_bits(block,61,4)
+rz=get_bits(block,71,4)
+gz=get_bits(block,51,4)|(get_bit(block,40)<<4)
+bz=get_bit(block,69)|(get_bit(block,60)<<1)|(get_bit(block,70)<<2)|(get_bit(block,76)<<3)
+part=get_bits(block,77,5)
+}else if mode==4{
+// Mode 4 (11 4 4 5)
+rw=get_bits(block,5,10)|(get_bit(block,39)<<10)
+gw=get_bits(block,15,10)|(get_bit(block,49)<<10)
+bw=get_bits(block,25,10)|(get_bit(block,60)<<10)
+rx=get_bits(block,35,4)
+gx=get_bits(block,45,4)
+bx=get_bits(block,55,5)
+ry=get_bits(block,65,4)
+gy=get_bits(block,41,4)
+by=get_bits(block,61,4)|(get_bit(block,40)<<4)
+rz=get_bits(block,71,4)
+gz=get_bits(block,51,4)
+bz=get_bit(block,50)|(get_bit(block,69)<<1)|(get_bit(block,70)<<2)|(get_bit(block,76)<<3)|(get_bit(block,75)<<4)
+part=get_bits(block,77,5)
+}else if mode==5{
+// Mode 5 (9 5 5 5)
+rw=get_bits(block,5,9)
+gw=get_bits(block,15,9)
+bw=get_bits(block,25,9)
+rx=get_bits(block,35,5)
+gx=get_bits(block,45,5)
+bx=get_bits(block,55,5)
+ry=get_bits(block,65,5)
+gy=get_bits(block,41,4)|(get_bit(block,24)<<4)
+by=get_bits(block,61,4)|(get_bit(block,14)<<4)
+rz=get_bits(block,71,5)
+gz=get_bits(block,51,4)|(get_bit(block,40)<<4)
+bz=get_bit(block,50)|(get_bit(block,60)<<1)|(get_bit(block,70)<<2)|(get_bit(block,76)<<3)|(get_bit(block,34)<<4)
+part=get_bits(block,77,5)
+}else if mode==6{
+// Mode 6 (8 6 5 5)
+rw=get_bits(block,5,8)
+gw=get_bits(block,15,8)
+bw=get_bits(block,25,8)
+rx=get_bits(block,35,6)
+gx=get_bits(block,45,5)
+bx=get_bits(block,55,5)
+ry=get_bits(block,65,6)
+gy=get_bits(block,41,4)|(get_bit(block,24)<<4)
+by=get_bits(block,61,4)|(get_bit(block,14)<<4)
+rz=get_bits(block,71,6)
+gz=get_bits(block,51,4)|(get_bit(block,13)<<4)
+bz=get_bit(block,50)|(get_bit(block,60)<<1)|(get_bit(block,23)<<2)|(get_bit(block,33)<<3)|(get_bit(block,34)<<4)
+part=get_bits(block,77,5)
+}else if mode==7{
+// Mode 7 (8 5 6 5)
+rw=get_bits(block,5,8)
+gw=get_bits(block,15,8)
+bw=get_bits(block,25,8)
+rx=get_bits(block,35,5)
+gx=get_bits(block,45,6)
+bx=get_bits(block,55,5)
+ry=get_bits(block,65,5)
+gy=get_bits(block,41,4)|(get_bit(block,24)<<4)|(get_bit(block,23)<<5)
+by=get_bits(block,61,4)|(get_bit(block,14)<<4)
+rz=get_bits(block,71,5)
+gz=get_bits(block,51,4)|(get_bit(block,40)<<4)|(get_bit(block,33)<<5)
+bz=get_bit(block,13)|(get_bit(block,60)<<1)|(get_bit(block,70)<<2)|(get_bit(block,76)<<3)|(get_bit(block,34)<<4)
+part=get_bits(block,77,5)
+}else if mode==8{
+// Mode 8 (8 5 5 6)
+rw=get_bits(block,5,8)
+gw=get_bits(block,15,8)
+bw=get_bits(block,25,8)
+rx=get_bits(block,35,5)
+gx=get_bits(block,45,5)
+bx=get_bits(block,55,6)
+ry=get_bits(block,65,5)
+gy=get_bits(block,41,4)|(get_bit(block,24)<<4)
+by=get_bits(block,61,4)|(get_bit(block,14)<<4)|(get_bit(block,23)<<5)
+rz=get_bits(block,71,5)
+gz=get_bits(block,51,4)|(get_bit(block,40)<<4)
+bz=get_bit(block,50)|(get_bit(block,13)<<1)|(get_bit(block,70)<<2)|(get_bit(block,76)<<3)|(get_bit(block,34)<<4)|(get_bit(block,33)<<5)
+part=get_bits(block,77,5)
+}else if mode==9{
+// Mode 9 (6 6 6 6, untransformed)
+rw=get_bits(block,5,6)
+gw=get_bits(block,15,6)
+bw=get_bits(block,25,6)
+rx=get_bits(block,35,6)
+gx=get_bits(block,45,6)
+bx=get_bits(block,55,6)
+ry=get_bits(block,65,6)
+gy=get_bits(block,41,4)|(get_bit(block,24)<<4)|(get_bit(block,21)<<5)
+by=get_bits(block,61,4)|(get_bit(block,14)<<4)|(get_bit(block,22)<<5)
+rz=get_bits(block,71,6)
+gz=get_bits(block,51,4)|(get_bit(block,11)<<4)|(get_bit(block,31)<<5)
+bz=get_bit(block,12)|(get_bit(block,13)<<1)|(get_bit(block,23)<<2)|(get_bit(block,32)<<3)|(get_bit(block,34)<<4)|(get_bit(block,33)<<5)
+part=get_bits(block,77,5)
+}else if mode==10{
+// Mode 10 (10 10, ONE, untransformed)
+rw=get_bits(block,5,10)
+gw=get_bits(block,15,10)
+bw=get_bits(block,25,10)
+rx=get_bits(block,35,10)
+gx=get_bits(block,45,10)
+bx=get_bits(block,55,10)
+}else if mode==11{
+// Mode 11 (11 9, ONE)
+rw=get_bits(block,5,10)|(get_bit(block,44)<<10)
+gw=get_bits(block,15,10)|(get_bit(block,54)<<10)
+bw=get_bits(block,25,10)|(get_bit(block,64)<<10)
+rx=get_bits(block,35,9)
+gx=get_bits(block,45,9)
+bx=get_bits(block,55,9)
+}else if mode==12{
+// Mode 12 (12 8, ONE) — rw[10:11] stored reversed at bits 43..44!
+rw=get_bits(block,5,10)|(get_bits_rev(block,43,2)<<10)
+gw=get_bits(block,15,10)|(get_bits_rev(block,53,2)<<10)
+bw=get_bits(block,25,10)|(get_bits_rev(block,63,2)<<10)
+rx=get_bits(block,35,8)
+gx=get_bits(block,45,8)
+bx=get_bits(block,55,8)
+}else{
+// Mode 13 (16 4, ONE) — rw[10:15] stored reversed at bits 39..44!
+rw=get_bits(block,5,10)|(get_bits_rev(block,39,6)<<10)
+gw=get_bits(block,15,10)|(get_bits_rev(block,49,6)<<10)
+bw=get_bits(block,25,10)|(get_bits_rev(block,59,6)<<10)
+rx=get_bits(block,35,4)
+gx=get_bits(block,45,4)
+bx=get_bits(block,55,4)
+}
+// Section 19.5.13.6: Sign extend base and deltas.
+if is_signed{
+rw=numeric.sign_extend(rw,prec)
+gw=numeric.sign_extend(gw,prec)
+bw=numeric.sign_extend(bw,prec)
+}
+if transformed or is_signed{
+rx=numeric.sign_extend(rx,dr_bits)
+gx=numeric.sign_extend(gx,dg_bits)
+bx=numeric.sign_extend(bx,db_bits)
+if is_two{
+ry=numeric.sign_extend(ry,dr_bits)
+gy=numeric.sign_extend(gy,dg_bits)
+by=numeric.sign_extend(by,db_bits)
+rz=numeric.sign_extend(rz,dr_bits)
+gz=numeric.sign_extend(gz,dg_bits)
+bz=numeric.sign_extend(bz,db_bits)
+}
+}
+// Section 19.5.13.7: Inverse delta transform.
+if transformed{
+rx=bc6h_wrap_and_sign(rx+rw,prec,is_signed)
+gx=bc6h_wrap_and_sign(gx+gw,prec,is_signed)
+bx=bc6h_wrap_and_sign(bx+bw,prec,is_signed)
+if is_two{
+ry=bc6h_wrap_and_sign(ry+rw,prec,is_signed)
+gy=bc6h_wrap_and_sign(gy+gw,prec,is_signed)
+by=bc6h_wrap_and_sign(by+bw,prec,is_signed)
+rz=bc6h_wrap_and_sign(rz+rw,prec,is_signed)
+gz=bc6h_wrap_and_sign(gz+gw,prec,is_signed)
+bz=bc6h_wrap_and_sign(bz+bw,prec,is_signed)
+}
+}
+// Section 19.5.13.9: Unquantize endpoints.
+let e0ar=bc6h_unquantize(rw,prec,is_signed)
+let e0ag=bc6h_unquantize(gw,prec,is_signed)
+let e0ab=bc6h_unquantize(bw,prec,is_signed)
+let e0br=bc6h_unquantize(rx,prec,is_signed)
+let e0bg=bc6h_unquantize(gx,prec,is_signed)
+let e0bb=bc6h_unquantize(bx,prec,is_signed)
+let e1ar=if is_two{bc6h_unquantize(ry,prec,is_signed)}else{0}
+let e1ag=if is_two{bc6h_unquantize(gy,prec,is_signed)}else{0}
+let e1ab=if is_two{bc6h_unquantize(by,prec,is_signed)}else{0}
+let e1br=if is_two{bc6h_unquantize(rz,prec,is_signed)}else{0}
+let e1bg=if is_two{bc6h_unquantize(gz,prec,is_signed)}else{0}
+let e1bb=if is_two{bc6h_unquantize(bz,prec,is_signed)}else{0}
+// Extract palette indices (bits 82..127 for TWO [3-bit], bits 65..127 for ONE [4-bit]).
+var bit_pos=if is_two{82}else{65}
+let idx_bits=if is_two{3}else{4}
+let anchor1=if is_two{bc7.bc7_anchor2(part)}else{-1}
+var out:List[(U16,U16,U16)]=[]
+for t in 0..16{
+let is_anchor=t==0 or(is_two and t==anchor1)
+let nbits=if is_anchor{idx_bits-1}else{idx_bits}
+let idx=get_bits(block,bit_pos,nbits)
+bit_pos+=nbits
+let w=if is_two{bc6h_weight3(idx)}else{bc6h_weight4(idx)}
+let reg=if is_two{bc7.bc7_partition2_subset(part,t)}else{0}
+let ar=if reg==0{e0ar}else{e1ar}
+let ag=if reg==0{e0ag}else{e1ag}
+let ab=if reg==0{e0ab}else{e1ab}
+let br=if reg==0{e0br}else{e1br}
+let bg=if reg==0{e0bg}else{e1bg}
+let bb=if reg==0{e0bb}else{e1bb}
+let ir=(ar*(64-w)+br*w+32)>>6
+let ig=(ag*(64-w)+bg*w+32)>>6
+let ib=(ab*(64-w)+bb*w+32)>>6
+out.push((bc6h_finish_unquantize(ir,is_signed),bc6h_finish_unquantize(ig,is_signed),bc6h_finish_unquantize(ib,is_signed)))
+}
+ok(out)
+}
+// Decode BC6H block to 16 RGBA float32 texels (alpha is always 1.0f per Section 19.5.13.3).
+pub fn decode_bc6h_rgba(block:List[U8],is_signed:Bool)->Res[List[state.RgbaF32],Str]{
+let f16s=decode_bc6h_f16(block,is_signed)?
+var out:List[state.RgbaF32]=[]
+for(rh,gh,bh)in f16s{
+out.push(state.RgbaF32{
+r:numeric.f16_to_f32(rh),
+g:numeric.f16_to_f32(gh),
+b:numeric.f16_to_f32(bh),
+a:(1.0).to[F32](),
+})
+}
+ok(out)
+}

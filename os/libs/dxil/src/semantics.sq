@@ -1,0 +1,976 @@
+// DXIL semantic decoder: turns a parsed LLVM BitcodeStream into a structured DxilModule.
+// Supports LLVM 3.7 (DXIL canonical format) and tolerates LLVM 18 bitcode extensions
+// (STRTAB_BLOCK, METADATA_STRINGS, opaque pointers, VERSION 2).
+use pkg.types
+use pkg.bitstream
+use pkg.opcodes
+// MODULE_BLOCK record codes
+const MOD_VERSION:Int=1
+const MOD_TRIPLE:Int=2
+const MOD_DATALAYOUT:Int=3
+const MOD_GLOBALVAR:Int=7
+const MOD_FUNCTION:Int=8
+// TYPE_BLOCK_ID_NEW (17) record codes
+const TY_NUMENTRY:Int=1
+const TY_VOID:Int=2
+const TY_FLOAT:Int=3
+const TY_DOUBLE:Int=4
+const TY_LABEL:Int=5
+const TY_OPAQUE:Int=6
+const TY_INTEGER:Int=7
+const TY_POINTER:Int=8
+const TY_FUNCTION_OLD:Int=9
+const TY_HALF:Int=10
+const TY_ARRAY:Int=11
+const TY_VECTOR:Int=12
+const TY_METADATA:Int=16
+const TY_STRUCT_ANON:Int=18
+const TY_STRUCT_NAME:Int=19
+const TY_STRUCT_NAMED:Int=20
+const TY_FUNCTION:Int=21
+const TY_OPAQUE_POINTER:Int=25
+// CONSTANTS_BLOCK (11) record codes
+const CST_SETTYPE:Int=1
+const CST_NULL:Int=2
+const CST_UNDEF:Int=3
+const CST_INTEGER:Int=4
+const CST_WIDE_INTEGER:Int=5
+const CST_FLOAT:Int=6
+const CST_AGGREGATE:Int=7
+const CST_STRING:Int=8
+const CST_CSTRING:Int=9
+const CST_DATA:Int=22
+// VALUE_SYMTAB_BLOCK (14) record codes
+const VST_ENTRY:Int=1
+const VST_BBENTRY:Int=2
+const VST_FNENTRY:Int=3
+// METADATA_BLOCK (15) record codes
+const MD_STRING_OLD:Int=1
+const MD_VALUE:Int=2
+const MD_NODE:Int=3
+const MD_NAME:Int=4
+const MD_DISTINCT_NODE:Int=5
+const MD_KIND:Int=6
+const MD_NAMED_NODE:Int=10
+const MD_STRINGS:Int=37
+// FUNCTION_BLOCK (12) record codes
+const FN_DECLAREBLOCKS:Int=1
+const FN_INST_BINOP:Int=2
+const FN_INST_CAST:Int=3
+const FN_INST_GEP_OLD:Int=4
+const FN_INST_SELECT:Int=5
+const FN_INST_EXTRACTELT:Int=6
+const FN_INST_INSERTELT:Int=7
+const FN_INST_SHUFFLEVEC:Int=8
+const FN_INST_CMP:Int=9
+const FN_INST_RET:Int=10
+const FN_INST_BR:Int=11
+const FN_INST_SWITCH:Int=12
+const FN_INST_UNREACHABLE:Int=15
+const FN_INST_PHI:Int=16
+const FN_INST_ALLOCA:Int=19
+const FN_INST_LOAD:Int=20
+const FN_INST_STORE_OLD:Int=24
+const FN_INST_EXTRACTVAL:Int=26
+const FN_INST_INSERTVAL:Int=27
+const FN_INST_CMP2:Int=28
+const FN_INST_VSELECT:Int=29
+const FN_INST_INBOUNDS_GEP_OLD:Int=30
+const FN_INST_CALL:Int=34
+const FN_INST_GEP:Int=43
+const FN_INST_STORE:Int=44
+fn ops_to_str(ops:List[Int],start:Int)->Str{
+var out=""
+for i in start..ops.len(){
+let c=ops[i]
+if c>=32 and c<=126{
+out=out+Char.from_code(c).to_str()
+}else if c==0{
+out=out+"\\00"
+}else if c==10{
+out=out+"\\0A"
+}else{
+out=out+"?"
+}
+}
+out
+}
+fn bytes_to_str(b:Bytes,start:Int,len:Int)->Str{
+if start<0 or len<=0 or start+len>b.len(){
+return""
+}
+var out=""
+for i in 0..len{
+let c=b.byte_at(start+i)
+if c>=32 and c<=126{
+out=out+Char.from_code(c).to_str()
+}else{
+out=out+"?"
+}
+}
+out
+}
+fn decode_type_block(blk:types.BcBlock,mut unknown_recs:Int)->List[types.LlvmType]{
+var out:List[types.LlvmType]=[]
+var pending_struct_name=""
+for rec in blk.records{
+let c=rec.code
+if c==TY_NUMENTRY{
+// Hint only; we grow dynamically.
+}else if c==TY_VOID{
+out.push(types.LlvmType.Void)
+}else if c==TY_HALF{
+out.push(types.LlvmType.Half)
+}else if c==TY_FLOAT{
+out.push(types.LlvmType.Float)
+}else if c==TY_DOUBLE{
+out.push(types.LlvmType.Double)
+}else if c==TY_LABEL{
+out.push(types.LlvmType.Label)
+}else if c==TY_OPAQUE{
+out.push(types.LlvmType.Opaque)
+}else if c==TY_METADATA{
+out.push(types.LlvmType.Metadata)
+}else if c==TY_INTEGER{
+let w=if rec.ops.is_empty(){32}else{rec.ops[0]}
+out.push(types.LlvmType.Integer(w))
+}else if c==TY_POINTER{
+let elem=if rec.ops.len()>=1{rec.ops[0]}else{0}
+let asp=if rec.ops.len()>=2{rec.ops[1]}else{0}
+out.push(types.LlvmType.Pointer{elem:elem,addrspace:asp})
+}else if c==TY_OPAQUE_POINTER{
+let asp=if rec.ops.len()>=1{rec.ops[0]}else{0}
+out.push(types.LlvmType.OpaquePtr(asp))
+}else if c==TY_FUNCTION_OLD{
+let vararg=rec.ops.len()>=1 and rec.ops[0]!=0
+let ret=if rec.ops.len()>=3{rec.ops[2]}else{0}
+var params:List[Int]=[]
+for i in 3..rec.ops.len(){
+params.push(rec.ops[i])
+}
+out.push(types.LlvmType.Function{ret:ret,params:params,vararg:vararg})
+}else if c==TY_FUNCTION{
+let vararg=rec.ops.len()>=1 and rec.ops[0]!=0
+let ret=if rec.ops.len()>=2{rec.ops[1]}else{0}
+var params:List[Int]=[]
+for i in 2..rec.ops.len(){
+params.push(rec.ops[i])
+}
+out.push(types.LlvmType.Function{ret:ret,params:params,vararg:vararg})
+}else if c==TY_STRUCT_NAME{
+pending_struct_name=ops_to_str(rec.ops,0)
+}else if c==TY_STRUCT_ANON or c==TY_STRUCT_NAMED{
+let packed=rec.ops.len()>=1 and rec.ops[0]!=0
+var elems:List[Int]=[]
+for i in 1..rec.ops.len(){
+elems.push(rec.ops[i])
+}
+let sname=if c==TY_STRUCT_NAMED{pending_struct_name}else{""}
+pending_struct_name=""
+out.push(types.LlvmType.Struct{name:sname,packed:packed,elems:elems})
+}else if c==TY_ARRAY{
+let cnt=if rec.ops.len()>=1{rec.ops[0]}else{0}
+let elem=if rec.ops.len()>=2{rec.ops[1]}else{0}
+out.push(types.LlvmType.Array{count:cnt,elem:elem})
+}else if c==TY_VECTOR{
+let cnt=if rec.ops.len()>=1{rec.ops[0]}else{0}
+let elem=if rec.ops.len()>=2{rec.ops[1]}else{0}
+out.push(types.LlvmType.Vector{count:cnt,elem:elem})
+}else{
+unknown_recs+=1
+out.push(types.LlvmType.Unknown(c))
+}
+}
+out
+}
+fn decode_constants_block(blk:types.BcBlock,mut consts:List[types.LlvmConst],mut val_int_map:Map[Int,Int],base_val_id:Int,mut unknown_recs:Int)->Int{
+var cur_ty=0
+var added=0
+for rec in blk.records{
+let c=rec.code
+if c==CST_SETTYPE{
+if not rec.ops.is_empty(){
+cur_ty=rec.ops[0]
+}
+}else if c==CST_NULL{
+let vid=base_val_id+added
+val_int_map.insert(vid,0)
+consts.push(types.LlvmConst.Null(cur_ty))
+added+=1
+}else if c==CST_UNDEF{
+consts.push(types.LlvmConst.Undef(cur_ty))
+added+=1
+}else if c==CST_INTEGER{
+let raw=if rec.ops.is_empty(){0}else{rec.ops[0]}
+let v=bitstream.decode_svbr(raw)
+let vid=base_val_id+added
+val_int_map.insert(vid,v)
+consts.push(types.LlvmConst.IntVal{ty:cur_ty,val:v})
+added+=1
+}else if c==CST_WIDE_INTEGER{
+let raw=if rec.ops.is_empty(){0}else{rec.ops[0]}
+let v=bitstream.decode_svbr(raw)
+let vid=base_val_id+added
+val_int_map.insert(vid,v)
+consts.push(types.LlvmConst.IntVal{ty:cur_ty,val:v})
+added+=1
+}else if c==CST_FLOAT{
+let bits=if rec.ops.is_empty(){0}else{rec.ops[0]}
+consts.push(types.LlvmConst.FloatVal{ty:cur_ty,bits:bits})
+added+=1
+}else if c==CST_AGGREGATE{
+consts.push(types.LlvmConst.Aggregate{ty:cur_ty,elems:rec.ops})
+added+=1
+}else if c==CST_STRING or c==CST_CSTRING{
+consts.push(types.LlvmConst.StringData{ty:cur_ty,text:ops_to_str(rec.ops,0)})
+added+=1
+}else if c==CST_DATA{
+consts.push(types.LlvmConst.Aggregate{ty:cur_ty,elems:rec.ops})
+added+=1
+}else{
+unknown_recs+=1
+consts.push(types.LlvmConst.Other{ty:cur_ty,code:c,ops:rec.ops})
+added+=1
+}
+}
+added
+}
+fn decode_metadata_strings_blob(rec:types.BcRecord,mut md_nodes:List[types.MdNode]){
+// LLVM 18 METADATA_STRINGS: [num_strings, blob_str_offset] + blob where
+// b[0..blob_str_offset] holds num_strings 6-bit VBR lengths (LSB-first)
+// and b[blob_str_offset..] holds the concatenated raw string bytes.
+if rec.ops.len()<2{
+return
+}
+let num_strings=rec.ops[0]
+let blob_off=rec.ops[1]
+match rec.blob{
+some(b)=>{
+if blob_off<0 or blob_off>b.len(){
+return
+}
+var bit_pos=0
+let bit_limit=blob_off*8
+var str_pos=blob_off
+var count=0
+while count<num_strings and bit_pos+6<=bit_limit{
+var slen=0
+var shift=0
+var chunks=0
+while bit_pos+6<=bit_limit and chunks<10{
+var piece=0
+for k in 0..6{
+let byte_i=bit_pos>>3
+let bit_i=bit_pos&7
+let bit=(b.byte_at(byte_i)>>bit_i)&1
+piece=piece|(bit<<k)
+bit_pos+=1
+}
+slen=slen|((piece&31)<<shift)
+if(piece&32)==0{
+break
+}
+shift+=5
+chunks+=1
+}
+let s=bytes_to_str(b,str_pos,slen)
+str_pos+=slen
+md_nodes.push(types.MdNode.MdString(s))
+count+=1
+}
+}
+none=>{}
+}
+}
+fn decode_metadata_block(blk:types.BcBlock,mut md_nodes:List[types.MdNode],mut named_md:List[types.NamedMd],mut unknown_recs:Int){
+var pending_name=""
+for rec in blk.records{
+let c=rec.code
+if c==MD_STRING_OLD{
+md_nodes.push(types.MdNode.MdString(ops_to_str(rec.ops,0)))
+}else if c==MD_STRINGS or(c>=30 and rec.blob.is_some()){
+decode_metadata_strings_blob(rec,mut md_nodes)
+}else if c==MD_VALUE{
+let ty=if rec.ops.len()>=1{rec.ops[0]}else{0}
+let vid=if rec.ops.len()>=2{rec.ops[1]}else{0}
+md_nodes.push(types.MdNode.MdValue{ty:ty,val_id:vid})
+}else if c==MD_NODE or c==MD_DISTINCT_NODE{
+// In LLVM bitcode, 0 in a metadata node operand list means null; N > 0 refers to md_nodes[N - 1].
+md_nodes.push(types.MdNode.MdTuple{distinct:c==MD_DISTINCT_NODE,elems:rec.ops})
+}else if c==MD_NAME{
+pending_name=ops_to_str(rec.ops,0)
+}else if c==MD_NAMED_NODE{
+named_md.push(types.NamedMd{name:pending_name,operands:rec.ops})
+pending_name=""
+}else if c==MD_KIND{
+// Metadata kind table entry (e.g. dbg, tbaa); does not add to md_nodes.
+}else{
+unknown_recs+=1
+md_nodes.push(types.MdNode.MdUnknown{code:c,ops:rec.ops})
+}
+}
+}
+fn resolve_operand_id(module_version:Int,next_val_id:Int,encoded:Int)->Int{
+if module_version>=1{
+next_val_id-encoded
+}else{
+encoded
+}
+}
+fn binop_name(op:Int)->Str{
+match op{
+0=>"add"
+1=>"sub"
+2=>"mul"
+3=>"udiv"
+4=>"sdiv"
+5=>"urem"
+6=>"srem"
+7=>"shl"
+8=>"lshr"
+9=>"ashr"
+10=>"and"
+11=>"or"
+12=>"xor"
+_=>"binop({op})"
+}
+}
+fn cast_name(op:Int)->Str{
+match op{
+0=>"trunc"
+1=>"zext"
+2=>"sext"
+3=>"fptoui"
+4=>"fptosi"
+5=>"uitofp"
+6=>"sitofp"
+7=>"fptrunc"
+8=>"fpext"
+9=>"ptrtoint"
+10=>"inttoptr"
+11=>"bitcast"
+12=>"addrspacecast"
+_=>"cast({op})"
+}
+}
+fn format_val_ref(vid:Int,val_names:Map[Int,Str],val_ints:Map[Int,Int])->Str{
+match val_names.get(vid){
+some(n)=>"@{n}"
+none=>{
+match val_ints.get(vid){
+some(iv)=>"{iv}"
+none=>"%{vid}"
+}
+}
+}
+}
+fn decode_function_block(
+blk:types.BcBlock,
+module_version:Int,
+num_module_vals:Int,
+param_count:Int,
+val_names:Map[Int,Str],
+mod_val_ints:Map[Int,Int],
+mut unknown_recs:Int,
+)->(Int,List[types.LlvmInsn],List[types.DxOpCall]){
+var num_blocks=0
+var insns:List[types.LlvmInsn]=[]
+var dx_ops:List[types.DxOpCall]=[]
+var fn_val_ints:Map[Int,Int]=Map.new()
+for(k,v)in mod_val_ints.entries(){
+fn_val_ints.insert(k,v)
+}
+var next_val_id=num_module_vals+param_count
+// Process function-local CONSTANTS_BLOCK subblocks first so their value IDs are registered.
+var local_consts:List[types.LlvmConst]=[]
+for sb in blk.subblocks{
+if sb.id==bitstream.BLOCK_CONSTANTS{
+let added=decode_constants_block(sb,mut local_consts,mut fn_val_ints,next_val_id,mut unknown_recs)
+next_val_id+=added
+}
+}
+for rec in blk.records{
+let c=rec.code
+if c==FN_DECLAREBLOCKS{
+if not rec.ops.is_empty(){
+num_blocks=rec.ops[0]
+}
+}else if c==FN_INST_RET{
+if rec.ops.is_empty(){
+insns.push(types.LlvmInsn{result_id:none,code:c,mnemonic:"ret",text:"ret void",dx_op:none})
+}else{
+let vid=resolve_operand_id(module_version,next_val_id,rec.ops[0])
+let vref=format_val_ref(vid,val_names,fn_val_ints)
+insns.push(types.LlvmInsn{result_id:none,code:c,mnemonic:"ret",text:"ret {vref}",dx_op:none})
+}
+}else if c==FN_INST_BINOP{
+let res=next_val_id
+next_val_id+=1
+let lhs=if rec.ops.len()>=1{resolve_operand_id(module_version,res,rec.ops[0])}else{0}
+let rhs=if rec.ops.len()>=2{resolve_operand_id(module_version,res,rec.ops[1])}else{0}
+let op=if rec.ops.len()>=3{rec.ops[2]}else{0}
+let mn=binop_name(op)
+let ls=format_val_ref(lhs,val_names,fn_val_ints)
+let rs=format_val_ref(rhs,val_names,fn_val_ints)
+insns.push(types.LlvmInsn{result_id:some(res),code:c,mnemonic:mn,text:"%{res} = {mn} {ls}, {rs}",dx_op:none})
+}else if c==FN_INST_CAST{
+let res=next_val_id
+next_val_id+=1
+let src=if rec.ops.len()>=1{resolve_operand_id(module_version,res,rec.ops[0])}else{0}
+let op=if rec.ops.len()>=3{rec.ops[2]}else{0}
+let mn=cast_name(op)
+let ss=format_val_ref(src,val_names,fn_val_ints)
+insns.push(types.LlvmInsn{result_id:some(res),code:c,mnemonic:mn,text:"%{res} = {mn} {ss}",dx_op:none})
+}else if c==FN_INST_CMP or c==FN_INST_CMP2{
+let res=next_val_id
+next_val_id+=1
+let lhs=if rec.ops.len()>=1{resolve_operand_id(module_version,res,rec.ops[0])}else{0}
+let rhs=if rec.ops.len()>=2{resolve_operand_id(module_version,res,rec.ops[1])}else{0}
+let pred=if rec.ops.len()>=3{rec.ops[2]}else{0}
+let ls=format_val_ref(lhs,val_names,fn_val_ints)
+let rs=format_val_ref(rhs,val_names,fn_val_ints)
+insns.push(types.LlvmInsn{result_id:some(res),code:c,mnemonic:"cmp",text:"%{res} = cmp({pred}) {ls}, {rs}",dx_op:none})
+}else if c==FN_INST_BR{
+if rec.ops.len()==1{
+insns.push(types.LlvmInsn{result_id:none,code:c,mnemonic:"br",text:"br label %bb{rec.ops[0]}",dx_op:none})
+}else if rec.ops.len()>=3{
+let cond=resolve_operand_id(module_version,next_val_id,rec.ops[2])
+let cs=format_val_ref(cond,val_names,fn_val_ints)
+insns.push(types.LlvmInsn{result_id:none,code:c,mnemonic:"br",text:"br {cs}, label %bb{rec.ops[0]}, label %bb{rec.ops[1]}",dx_op:none})
+}else{
+insns.push(types.LlvmInsn{result_id:none,code:c,mnemonic:"br",text:"br",dx_op:none})
+}
+}else if c==FN_INST_CALL{
+// INST_CALL: [paramattr, ccinfo, (optional fnty if explicit), fnid, arg0, arg1, ...]
+let res=next_val_id
+next_val_id+=1
+let ccinfo=if rec.ops.len()>=2{rec.ops[1]}else{0}
+let has_explicit_ty=((ccinfo>>15)&1)!=0
+let fn_idx_pos=if has_explicit_ty{3}else{2}
+let callee_id=if rec.ops.len()>fn_idx_pos{
+resolve_operand_id(module_version,res,rec.ops[fn_idx_pos])
+}else{
+-1
+}
+let callee_name=val_names.get(callee_id).unwrap_or("fn_{callee_id}")
+var arg_strs:List[Str]=[]
+var arg_ids:List[Int]=[]
+for ai in(fn_idx_pos+1)..rec.ops.len(){
+let aid=resolve_operand_id(module_version,res,rec.ops[ai])
+arg_ids.push(aid)
+arg_strs.push(format_val_ref(aid,val_names,fn_val_ints))
+}
+var dx_opt:Opt[types.DxOpCall]=none
+if callee_name.starts_with("dx.op.")and not arg_ids.is_empty(){
+match fn_val_ints.get(arg_ids[0]){
+some(opcode)=>{
+let oname=opcodes.opcode_name(opcode)
+let oclass=opcodes.opcode_class(opcode)
+let dcall=types.DxOpCall{
+func_name:callee_name,
+opcode:opcode,
+opcode_name:oname,
+opcode_class:oclass,
+args:arg_strs,
+}
+dx_ops.push(dcall)
+dx_opt=some(dcall)
+}
+none=>{}
+}
+}
+let arg_list=arg_strs.join(", ")
+let call_txt=match dx_opt{
+some(dc)=>"%{res} = call @{callee_name}({arg_list}) ; dx.op {dc.opcode_name} [{dc.opcode_class}]"
+none=>"%{res} = call @{callee_name}({arg_list})"
+}
+insns.push(types.LlvmInsn{result_id:some(res),code:c,mnemonic:"call",text:call_txt,dx_op:dx_opt})
+}else if c==FN_INST_ALLOCA or c==FN_INST_LOAD or c==FN_INST_GEP or c==FN_INST_GEP_OLD or c==FN_INST_INBOUNDS_GEP_OLD or c==FN_INST_SELECT or c==FN_INST_VSELECT or c==FN_INST_PHI or c==FN_INST_EXTRACTVAL or c==FN_INST_INSERTVAL or c==FN_INST_EXTRACTELT or c==FN_INST_INSERTELT or c==FN_INST_SHUFFLEVEC{
+let res=next_val_id
+next_val_id+=1
+let mn=match c{
+19=>"alloca"
+20=>"load"
+43=>"getelementptr"
+4=>"getelementptr"
+30=>"getelementptr"
+5=>"select"
+29=>"select"
+16=>"phi"
+26=>"extractvalue"
+27=>"insertvalue"
+6=>"extractelement"
+7=>"insertelement"
+8=>"shufflevector"
+_=>"op({c})"
+}
+insns.push(types.LlvmInsn{result_id:some(res),code:c,mnemonic:mn,text:"%{res} = {mn} ...",dx_op:none})
+}else if c==FN_INST_STORE or c==FN_INST_STORE_OLD{
+insns.push(types.LlvmInsn{result_id:none,code:c,mnemonic:"store",text:"store ...",dx_op:none})
+}else if c==FN_INST_SWITCH{
+insns.push(types.LlvmInsn{result_id:none,code:c,mnemonic:"switch",text:"switch ...",dx_op:none})
+}else if c==FN_INST_UNREACHABLE{
+insns.push(types.LlvmInsn{result_id:none,code:c,mnemonic:"unreachable",text:"unreachable",dx_op:none})
+}else{
+unknown_recs+=1
+insns.push(types.LlvmInsn{result_id:none,code:c,mnemonic:"unknown({c})",text:"; unknown instruction code {c}",dx_op:none})
+}
+}
+(num_blocks,insns,dx_ops)
+}
+// --- DXIL Metadata Helpers ---
+fn md_get(nodes:List[types.MdNode],one_based_ref:Int)->Opt[types.MdNode]{
+if one_based_ref<=0{
+return none
+}
+let idx=one_based_ref-1
+if idx<0 or idx>=nodes.len(){
+return none
+}
+some(nodes[idx])
+}
+fn md_as_int(nodes:List[types.MdNode],one_based_ref:Int,val_ints:Map[Int,Int])->Opt[Int]{
+match md_get(nodes,one_based_ref){
+some(types.MdNode.MdValue{ty:_,val_id})=>val_ints.get(val_id)
+_=>none
+}
+}
+fn md_as_str(nodes:List[types.MdNode],one_based_ref:Int)->Opt[Str]{
+match md_get(nodes,one_based_ref){
+some(types.MdNode.MdString(s))=>some(s)
+_=>none
+}
+}
+fn md_as_tuple(nodes:List[types.MdNode],one_based_ref:Int)->Opt[List[Int]]{
+match md_get(nodes,one_based_ref){
+some(types.MdNode.MdTuple{distinct:_,elems})=>some(elems)
+_=>none
+}
+}
+fn md_as_val_name(nodes:List[types.MdNode],one_based_ref:Int,val_names:Map[Int,Str])->Str{
+match md_get(nodes,one_based_ref){
+some(types.MdNode.MdValue{ty:_,val_id})=>val_names.get(val_id).unwrap_or("val_{val_id}")
+_=>""
+}
+}
+fn parse_sig_list(nodes:List[types.MdNode],list_ref:Int,val_ints:Map[Int,Int])->List[types.DxilSigElement]{
+var out:List[types.DxilSigElement]=[]
+match md_as_tuple(nodes,list_ref){
+some(elem_refs)=>{
+for eref in elem_refs{
+match md_as_tuple(nodes,eref){
+some(fields)=>{
+if fields.len()>=10{
+var sidxs:List[Int]=[]
+match md_as_tuple(nodes,fields[4]){
+some(irefs)=>{
+for ir in irefs{
+sidxs.push(md_as_int(nodes,ir,val_ints).unwrap_or(0))
+}
+}
+none=>{}
+}
+out.push(types.DxilSigElement{
+id:md_as_int(nodes,fields[0],val_ints).unwrap_or(0),
+semantic:md_as_str(nodes,fields[1]).unwrap_or(""),
+comp_type:md_as_int(nodes,fields[2],val_ints).unwrap_or(0),
+semantic_kind:md_as_int(nodes,fields[3],val_ints).unwrap_or(0),
+semantic_indices:sidxs,
+interp_mode:md_as_int(nodes,fields[5],val_ints).unwrap_or(0),
+rows:md_as_int(nodes,fields[6],val_ints).unwrap_or(0),
+cols:md_as_int(nodes,fields[7],val_ints).unwrap_or(0),
+start_row:md_as_int(nodes,fields[8],val_ints).unwrap_or(0),
+start_col:md_as_int(nodes,fields[9],val_ints).unwrap_or(0),
+})
+}
+}
+none=>{}
+}
+}
+}
+none=>{}
+}
+out
+}
+fn parse_resource_list(kind:Str,nodes:List[types.MdNode],list_ref:Int,val_ints:Map[Int,Int])->List[types.DxilResource]{
+var out:List[types.DxilResource]=[]
+match md_as_tuple(nodes,list_ref){
+some(res_refs)=>{
+for rref in res_refs{
+match md_as_tuple(nodes,rref){
+some(f)=>{
+if f.len()>=6{
+let id=md_as_int(nodes,f[0],val_ints).unwrap_or(0)
+let name=md_as_str(nodes,f[2]).unwrap_or("")
+let space=md_as_int(nodes,f[3],val_ints).unwrap_or(0)
+let lb=md_as_int(nodes,f[4],val_ints).unwrap_or(0)
+let rsz=md_as_int(nodes,f[5],val_ints).unwrap_or(1)
+var shape=0
+var samples=0
+var glob_coh=false
+var has_cnt=false
+var is_rov=false
+var cb_sz=0
+var samp_ty=0
+if kind=="SRV"{
+if f.len()>=7{shape=md_as_int(nodes,f[6],val_ints).unwrap_or(0)}
+if f.len()>=8{samples=md_as_int(nodes,f[7],val_ints).unwrap_or(0)}
+}else if kind=="UAV"{
+if f.len()>=7{shape=md_as_int(nodes,f[6],val_ints).unwrap_or(0)}
+if f.len()>=8{glob_coh=md_as_int(nodes,f[7],val_ints).unwrap_or(0)!=0}
+if f.len()>=9{has_cnt=md_as_int(nodes,f[8],val_ints).unwrap_or(0)!=0}
+if f.len()>=10{is_rov=md_as_int(nodes,f[9],val_ints).unwrap_or(0)!=0}
+}else if kind=="CBV"{
+shape=13
+if f.len()>=7{cb_sz=md_as_int(nodes,f[6],val_ints).unwrap_or(0)}
+}else if kind=="Sampler"{
+shape=14
+if f.len()>=7{samp_ty=md_as_int(nodes,f[6],val_ints).unwrap_or(0)}
+}
+out.push(types.DxilResource{
+kind:kind,
+id:id,
+name:name,
+space:space,
+lower_bound:lb,
+range_size:rsz,
+shape:shape,
+sample_count:samples,
+globally_coherent:glob_coh,
+has_counter:has_cnt,
+is_rov:is_rov,
+cbuffer_size:cb_sz,
+sampler_type:samp_ty,
+})
+}
+}
+none=>{}
+}
+}
+}
+none=>{}
+}
+out
+}
+pub fn decode_module(stream:types.BitcodeStream)->Res[types.DxilModule,types.DxilErr]{
+var mod_block_opt:Opt[types.BcBlock]=none
+var strtab_blob:Opt[Bytes]=none
+var unknown_blocks=0
+for b in stream.top_blocks{
+if b.id==bitstream.BLOCK_MODULE{
+mod_block_opt=some(b)
+}else if b.id==bitstream.BLOCK_STRTAB{
+for rec in b.records{
+if rec.blob.is_some(){
+strtab_blob=rec.blob
+}
+}
+}else if b.id==bitstream.BLOCK_IDENTIFICATION{
+// Known LLVM 18 identification block.
+}else{
+unknown_blocks+=1
+}
+}
+let mod_blk=match mod_block_opt{
+some(b)=>b
+none=>return err(types.DxilErr.BadBitcode("bitcode stream contains no MODULE_BLOCK (id 8)"))
+}
+var mod_version=0
+var triple=""
+var datalayout=""
+var unknown_records=0
+// First pass over module-level records to find VERSION, TRIPLE, DATALAYOUT.
+for rec in mod_blk.records{
+if rec.code==MOD_VERSION and not rec.ops.is_empty(){
+mod_version=rec.ops[0]
+}else if rec.code==MOD_TRIPLE{
+triple=ops_to_str(rec.ops,0)
+}else if rec.code==MOD_DATALAYOUT{
+datalayout=ops_to_str(rec.ops,0)
+}
+}
+// Decode TYPE_BLOCK first.
+var llvm_types:List[types.LlvmType]=[]
+for sb in mod_blk.subblocks{
+if sb.id==bitstream.BLOCK_TYPE_NEW or sb.id==bitstream.BLOCK_PARAMATTR_GROUP{
+// Block 17 is TYPE_BLOCK_ID_NEW; Block 10 is legacy TYPE_BLOCK if no block 17 exists.
+if sb.id==bitstream.BLOCK_TYPE_NEW{
+llvm_types=decode_type_block(sb,mut unknown_records)
+}
+}
+}
+// Decode GLOBALVAR and FUNCTION records in module order (they occupy module value IDs 0, 1, ...).
+var globals:List[types.LlvmGlobal]=[]
+var functions:List[types.LlvmFunction]=[]
+var val_names:Map[Int,Str]=Map.new()
+var next_mod_val=0
+for rec in mod_blk.records{
+if rec.code==MOD_GLOBALVAR{
+var name=""
+var off=0
+if mod_version>=2 and rec.ops.len()>=2{
+// LLVM 18 STRTAB offset + len prefix
+match strtab_blob{
+some(sb)=>name=bytes_to_str(sb,rec.ops[0],rec.ops[1])
+none=>{}
+}
+off=2
+}
+let ty=if rec.ops.len()>off{rec.ops[off]}else{0}
+let is_const_raw=if rec.ops.len()>off+1{rec.ops[off+1]}else{0}
+let init_id=if rec.ops.len()>off+2{rec.ops[off+2]}else{0}
+let linkage=if rec.ops.len()>off+3{rec.ops[off+3]}else{0}
+let vid=next_mod_val
+next_mod_val+=1
+if name!=""{
+val_names.insert(vid,name)
+}
+globals.push(types.LlvmGlobal{
+value_id:vid,
+name:name,
+ty:ty,
+is_const:(is_const_raw&1)!=0,
+init_id:init_id,
+linkage:linkage,
+addrspace:(is_const_raw>>2)&0xFFFFFF,
+})
+}else if rec.code==MOD_FUNCTION{
+var name=""
+var off=0
+if mod_version>=2 and rec.ops.len()>=2{
+match strtab_blob{
+some(sb)=>name=bytes_to_str(sb,rec.ops[0],rec.ops[1])
+none=>{}
+}
+off=2
+}
+let ty=if rec.ops.len()>off{rec.ops[off]}else{0}
+let cc=if rec.ops.len()>off+1{rec.ops[off+1]}else{0}
+let is_proto=rec.ops.len()>off+2 and rec.ops[off+2]!=0
+let linkage=if rec.ops.len()>off+3{rec.ops[off+3]}else{0}
+let vid=next_mod_val
+next_mod_val+=1
+if name!=""{
+val_names.insert(vid,name)
+}
+functions.push(types.LlvmFunction{
+value_id:vid,
+name:name,
+ty:ty,
+is_proto:is_proto,
+linkage:linkage,
+calling_conv:cc,
+num_blocks:0,
+insns:[],
+dx_ops:[],
+})
+}else if rec.code!=MOD_VERSION and rec.code!=MOD_TRIPLE and rec.code!=MOD_DATALAYOUT{
+unknown_records+=1
+}
+}
+// Decode CONSTANTS_BLOCK and VALUE_SYMTAB_BLOCK.
+var consts:List[types.LlvmConst]=[]
+var val_ints:Map[Int,Int]=Map.new()
+var md_nodes:List[types.MdNode]=[]
+var named_md:List[types.NamedMd]=[]
+var fn_blocks:List[types.BcBlock]=[]
+for sb in mod_blk.subblocks{
+if sb.id==bitstream.BLOCK_CONSTANTS{
+let added=decode_constants_block(sb,mut consts,mut val_ints,next_mod_val,mut unknown_records)
+next_mod_val+=added
+}else if sb.id==bitstream.BLOCK_VALUE_SYMTAB{
+for rec in sb.records{
+if rec.code==VST_ENTRY and rec.ops.len()>=2{
+let vid=rec.ops[0]
+let nm=ops_to_str(rec.ops,1)
+val_names.insert(vid,nm)
+}else if rec.code==VST_FNENTRY and rec.ops.len()>=3{
+let vid=rec.ops[0]
+let nm=ops_to_str(rec.ops,2)
+if nm!=""{
+val_names.insert(vid,nm)
+}
+}
+}
+}else if sb.id==bitstream.BLOCK_METADATA{
+decode_metadata_block(sb,mut md_nodes,mut named_md,mut unknown_records)
+}else if sb.id==bitstream.BLOCK_FUNCTION{
+fn_blocks.push(sb)
+}else if sb.id==bitstream.BLOCK_TYPE_NEW or sb.id==bitstream.BLOCK_PARAMATTR or sb.id==bitstream.BLOCK_PARAMATTR_GROUP or sb.id==bitstream.BLOCK_METADATA_KIND or sb.id==bitstream.BLOCK_USELIST{
+// Known structural blocks.
+}else{
+unknown_blocks+=1
+}
+}
+// Apply resolved VALUE_SYMTAB names back to globals and functions.
+for i in 0..globals.len(){
+let vid=globals[i].value_id
+match val_names.get(vid){
+some(n)=>{
+var g=globals[i]
+g.name=n
+globals[i]=g
+}
+none=>{}
+}
+}
+for i in 0..functions.len(){
+let vid=functions[i].value_id
+match val_names.get(vid){
+some(n)=>{
+var f=functions[i]
+f.name=n
+functions[i]=f
+}
+none=>{}
+}
+}
+// Pair FUNCTION_BLOCK subblocks with non-prototype functions in declaration order.
+var fb_idx=0
+for i in 0..functions.len(){
+if not functions[i].is_proto and fb_idx<fn_blocks.len(){
+let fty_idx=functions[i].ty
+var param_count=0
+if fty_idx>=0 and fty_idx<llvm_types.len(){
+match llvm_types[fty_idx]{
+types.LlvmType.Function{ret:_,params,vararg:_}=>param_count=params.len()
+types.LlvmType.Pointer{elem,addrspace:_}=>{
+if elem>=0 and elem<llvm_types.len(){
+match llvm_types[elem]{
+types.LlvmType.Function{ret:_,params,vararg:_}=>param_count=params.len()
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+let(nb,insns,dops)=decode_function_block(
+fn_blocks[fb_idx],
+mod_version,
+next_mod_val,
+param_count,
+val_names,
+val_ints,
+mut unknown_records,
+)
+var f=functions[i]
+f.num_blocks=nb
+f.insns=insns
+f.dx_ops=dops
+functions[i]=f
+fb_idx+=1
+}
+}
+// Resolve DXIL named metadata: dx.version, dx.shaderModel, dx.entryPoints, dx.resources.
+var dxil_ver:Opt[types.DxilVersion]=none
+var shader_model:Opt[types.DxilShaderModel]=none
+var entry_points:List[types.DxilEntryPoint]=[]
+var resources:List[types.DxilResource]=[]
+for nm in named_md{
+if nm.name=="dx.version"and not nm.operands.is_empty(){
+// NAMED_NODE operands are 0-based indices into md_nodes!
+let idx=nm.operands[0]
+if idx>=0 and idx<md_nodes.len(){
+match md_nodes[idx]{
+types.MdNode.MdTuple{distinct:_,elems}=>{
+if elems.len()>=2{
+let maj=md_as_int(md_nodes,elems[0],val_ints).unwrap_or(0)
+let min=md_as_int(md_nodes,elems[1],val_ints).unwrap_or(0)
+dxil_ver=some(types.DxilVersion{major:maj,minor:min})
+}
+}
+_=>{}
+}
+}
+}else if nm.name=="dx.shaderModel"and not nm.operands.is_empty(){
+let idx=nm.operands[0]
+if idx>=0 and idx<md_nodes.len(){
+match md_nodes[idx]{
+types.MdNode.MdTuple{distinct:_,elems}=>{
+if elems.len()>=3{
+let stg=md_as_str(md_nodes,elems[0]).unwrap_or("unknown")
+let maj=md_as_int(md_nodes,elems[1],val_ints).unwrap_or(0)
+let min=md_as_int(md_nodes,elems[2],val_ints).unwrap_or(0)
+shader_model=some(types.DxilShaderModel{stage:stg,major:maj,minor:min})
+}
+}
+_=>{}
+}
+}
+}else if nm.name=="dx.entryPoints"{
+for idx in nm.operands{
+if idx>=0 and idx<md_nodes.len(){
+match md_nodes[idx]{
+types.MdNode.MdTuple{distinct:_,elems}=>{
+if elems.len()>=2{
+let fn_name=md_as_val_name(md_nodes,elems[0],val_names)
+let unmangled=md_as_str(md_nodes,elems[1]).unwrap_or(fn_name)
+var in_sig:List[types.DxilSigElement]=[]
+var out_sig:List[types.DxilSigElement]=[]
+var patch_sig:List[types.DxilSigElement]=[]
+if elems.len()>=3{
+match md_as_tuple(md_nodes,elems[2]){
+some(sigs)=>{
+if sigs.len()>=1{in_sig=parse_sig_list(md_nodes,sigs[0],val_ints)}
+if sigs.len()>=2{out_sig=parse_sig_list(md_nodes,sigs[1],val_ints)}
+if sigs.len()>=3{patch_sig=parse_sig_list(md_nodes,sigs[2],val_ints)}
+}
+none=>{}
+}
+}
+entry_points.push(types.DxilEntryPoint{
+func_name:fn_name,
+unmangled_name:unmangled,
+input_sig:in_sig,
+output_sig:out_sig,
+patch_sig:patch_sig,
+})
+}
+}
+_=>{}
+}
+}
+}
+}else if nm.name=="dx.resources"and not nm.operands.is_empty(){
+let idx=nm.operands[0]
+if idx>=0 and idx<md_nodes.len(){
+match md_nodes[idx]{
+types.MdNode.MdTuple{distinct:_,elems}=>{
+if elems.len()>=1{
+for r in parse_resource_list("SRV",md_nodes,elems[0],val_ints){resources.push(r)}
+}
+if elems.len()>=2{
+for r in parse_resource_list("UAV",md_nodes,elems[1],val_ints){resources.push(r)}
+}
+if elems.len()>=3{
+for r in parse_resource_list("CBV",md_nodes,elems[2],val_ints){resources.push(r)}
+}
+if elems.len()>=4{
+for r in parse_resource_list("Sampler",md_nodes,elems[3],val_ints){resources.push(r)}
+}
+}
+_=>{}
+}
+}
+}
+}
+ok(types.DxilModule{
+module_version:mod_version,
+triple:triple,
+datalayout:datalayout,
+types:llvm_types,
+globals:globals,
+functions:functions,
+constants:consts,
+value_names:val_names,
+md_nodes:md_nodes,
+named_md:named_md,
+dxil_version:dxil_ver,
+shader_model:shader_model,
+entry_points:entry_points,
+resources:resources,
+unknown_records:unknown_records,
+unknown_blocks:unknown_blocks,
+})
+}

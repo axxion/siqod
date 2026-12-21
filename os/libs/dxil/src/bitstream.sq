@@ -1,0 +1,553 @@
+// LLVM Bitcode bitstream reader (DXIL subset, LLVM 3.7 + compatible with LLVM 18).
+// Implements LSB-first bit reading, Fixed, VBR, Signed VBR, Char6, Array, Blob,
+// DEFINE_ABBREV, BLOCKINFO, nested blocks, and strict resource/depth limits.
+use pkg.types
+const MAX_BLOCK_DEPTH:Int=32
+const MAX_TOTAL_BLOCKS:Int=4096
+const MAX_TOTAL_RECORDS:Int=65536
+const MAX_ABBREVS_PER_BLOCK:Int=256
+const MAX_ABBREV_OPS:Int=64
+const MAX_RECORD_OPS:Int=16384
+const MAX_BLOB_BYTES:Int=16777216
+const MAX_VBR_CHUNKS:Int=16
+// Built-in abbreviation IDs
+pub const ABBREV_END_BLOCK:Int=0
+pub const ABBREV_ENTER_SUBBLOCK:Int=1
+pub const ABBREV_DEFINE_ABBREV:Int=2
+pub const ABBREV_UNABBREV_RECORD:Int=3
+// Standard block IDs
+pub const BLOCK_BLOCKINFO:Int=0
+pub const BLOCK_MODULE:Int=8
+pub const BLOCK_PARAMATTR:Int=9
+pub const BLOCK_PARAMATTR_GROUP:Int=10
+pub const BLOCK_CONSTANTS:Int=11
+pub const BLOCK_FUNCTION:Int=12
+pub const BLOCK_IDENTIFICATION:Int=13
+pub const BLOCK_VALUE_SYMTAB:Int=14
+pub const BLOCK_METADATA:Int=15
+pub const BLOCK_METADATA_ATTACHMENT:Int=16
+pub const BLOCK_TYPE_NEW:Int=17
+pub const BLOCK_USELIST:Int=18
+pub const BLOCK_MODULE_STRTAB:Int=19
+pub const BLOCK_METADATA_KIND:Int=22
+pub const BLOCK_STRTAB:Int=23
+// BLOCKINFO record codes
+const BI_SETBID:Int=1
+const BI_BLOCKNAME:Int=2
+const BI_SETRECORDNAME:Int=3
+// Abbrev operand encoding codes
+const ENC_FIXED:Int=1
+const ENC_VBR:Int=2
+const ENC_ARRAY:Int=3
+const ENC_CHAR6:Int=4
+const ENC_BLOB:Int=5
+pub struct BitReader{
+data:Bytes
+bit_pos:Int
+bit_limit:Int
+total_blocks:Int
+total_records:Int
+}
+impl BitReader{
+fn new(data:Bytes,start_byte:Int,end_byte:Int)->BitReader{
+BitReader{
+data:data,
+bit_pos:start_byte*8,
+bit_limit:end_byte*8,
+total_blocks:0,
+total_records:0,
+}
+}
+fn remaining_bits(self)->Int{
+self.bit_limit-self.bit_pos
+}
+fn read_fixed(mut self,width:Int)->Res[Int,types.DxilErr]{
+if width<0 or width>63{
+return err(types.DxilErr.BadBitcode("invalid fixed bit width {width}"))
+}
+if width==0{
+return ok(0)
+}
+if self.bit_pos+width>self.bit_limit{
+return err(types.DxilErr.Truncated("need {width} bits at bit {self.bit_pos}, limit {self.bit_limit}"))
+}
+var acc=0
+var shift=0
+var rem=width
+while rem>0{
+let byte_idx=self.bit_pos>>3
+let bit_off=self.bit_pos&7
+let avail=8-bit_off
+let take=if rem<avail{rem}else{avail}
+let mask=(1<<take)-1
+let b=self.data.byte_at(byte_idx)
+let chunk=(b>>bit_off)&mask
+acc=acc|(chunk<<shift)
+self.bit_pos+=take
+shift+=take
+rem-=take
+}
+ok(acc)
+}
+fn read_vbr(mut self,width:Int)->Res[Int,types.DxilErr]{
+if width<2 or width>32{
+return err(types.DxilErr.BadBitcode("invalid VBR width {width}"))
+}
+let data_bits=width-1
+let cont_bit=1<<data_bits
+let data_mask=cont_bit-1
+var acc=0
+var shift=0
+var chunks=0
+while true{
+if chunks>=MAX_VBR_CHUNKS{
+return err(types.DxilErr.LimitExceeded("VBR exceeds {MAX_VBR_CHUNKS} chunks"))
+}
+let piece=self.read_fixed(width)?
+let payload=piece&data_mask
+if shift<63{
+acc=acc|(payload<<shift)
+}
+if(piece&cont_bit)==0{
+return ok(acc)
+}
+shift+=data_bits
+chunks+=1
+}
+ok(acc)
+}
+fn align32(mut self)->Res[(),types.DxilErr]{
+let rem=self.bit_pos&31
+if rem!=0{
+let pad=32-rem
+if self.bit_pos+pad>self.bit_limit{
+return err(types.DxilErr.Truncated("align32 past stream limit at bit {self.bit_pos}"))
+}
+self.bit_pos+=pad
+}
+ok(())
+}
+fn read_char6(mut self)->Res[Int,types.DxilErr]{
+let v=self.read_fixed(6)?
+ok(decode_char6(v))
+}
+fn read_blob(mut self)->Res[Bytes,types.DxilErr]{
+let num_bytes=self.read_vbr(6)?
+if num_bytes<0 or num_bytes>MAX_BLOB_BYTES{
+return err(types.DxilErr.LimitExceeded("blob size {num_bytes} exceeds limit {MAX_BLOB_BYTES}"))
+}
+self.align32()?
+let start_byte=self.bit_pos>>3
+let end_bits=self.bit_pos+num_bytes*8
+if end_bits>self.bit_limit{
+return err(types.DxilErr.Truncated("blob of {num_bytes} bytes exceeds block limit"))
+}
+let slice=self.data[start_byte..(start_byte+num_bytes)]
+self.bit_pos=end_bits
+self.align32()?
+ok(slice)
+}
+}
+pub fn decode_char6(v:Int)->Int{
+if v>=0 and v<=25{
+97+v // 'a'..'z'
+}else if v>=26 and v<=51{
+65+(v-26) // 'A'..'Z'
+}else if v>=52 and v<=61{
+48+(v-52) // '0'..'9'
+}else if v==62{
+46 // '.'
+}else{
+95 // '_'
+}
+}
+pub fn decode_svbr(u:Int)->Int{
+if(u&1)==0{
+u>>1
+}else{
+let mag=(u>>1)&0x7FFFFFFFFFFFFFFF
+if mag==0{
+// Special case in LLVM bitcode for INT64_MIN
+Int.min_value()
+}else{
+0-mag
+}
+}
+}
+fn ops_to_ascii(ops:List[Int],start:Int)->Str{
+var out=""
+for i in start..ops.len(){
+let c=ops[i]
+if c>=32 and c<=126{
+out=out+Char.from_code(c).to_str()
+}else if c==10{
+out=out+"\n"
+}else if c==9{
+out=out+"\t"
+}else{
+out=out+"?"
+}
+}
+out
+}
+fn read_abbrev_def(mut r:BitReader)->Res[types.AbbrevDef,types.DxilErr]{
+let num_ops=r.read_vbr(5)?
+if num_ops<=0 or num_ops>MAX_ABBREV_OPS{
+return err(types.DxilErr.BadAbbrev("invalid abbrev operand count {num_ops}"))
+}
+var ops:List[types.AbbrevOp]=[]
+var i=0
+while i<num_ops{
+let is_lit=r.read_fixed(1)?
+if is_lit==1{
+let lit=r.read_vbr(8)?
+ops.push(types.AbbrevOp.Literal(lit))
+}else{
+let enc=r.read_fixed(3)?
+if enc==ENC_FIXED{
+let w=r.read_vbr(5)?
+if w<0 or w>63{
+return err(types.DxilErr.BadAbbrev("invalid Fixed width {w}"))
+}
+ops.push(types.AbbrevOp.Fixed(w))
+}else if enc==ENC_VBR{
+let w=r.read_vbr(5)?
+if w<2 or w>32{
+return err(types.DxilErr.BadAbbrev("invalid VBR width {w}"))
+}
+ops.push(types.AbbrevOp.Vbr(w))
+}else if enc==ENC_ARRAY{
+// Array must be second-to-last operand (followed by its element type).
+if i+2!=num_ops{
+return err(types.DxilErr.BadAbbrev("Array operand must precede only the element operand"))
+}
+ops.push(types.AbbrevOp.Array)
+}else if enc==ENC_CHAR6{
+ops.push(types.AbbrevOp.Char6)
+}else if enc==ENC_BLOB{
+// Blob must be the last operand.
+if i+1!=num_ops{
+return err(types.DxilErr.BadAbbrev("Blob operand must be the last operand"))
+}
+ops.push(types.AbbrevOp.Blob)
+}else{
+return err(types.DxilErr.BadAbbrev("unknown abbrev encoding {enc}"))
+}
+}
+i+=1
+}
+ok(types.AbbrevDef{ops:ops})
+}
+fn read_scalar_abbrev_op(mut r:BitReader,op:types.AbbrevOp)->Res[Int,types.DxilErr]{
+match op{
+types.AbbrevOp.Literal(v)=>ok(v)
+types.AbbrevOp.Fixed(w)=>r.read_fixed(w)
+types.AbbrevOp.Vbr(w)=>r.read_vbr(w)
+types.AbbrevOp.Char6=>r.read_char6()
+types.AbbrevOp.Array=>err(types.DxilErr.BadAbbrev("nested Array not allowed"))
+types.AbbrevOp.Blob=>err(types.DxilErr.BadAbbrev("Blob not allowed as Array element"))
+}
+}
+fn read_abbrev_record(mut r:BitReader,abbrev_id:Int,def:types.AbbrevDef)->Res[types.BcRecord,types.DxilErr]{
+if def.ops.is_empty(){
+return err(types.DxilErr.BadAbbrev("empty abbrev definition"))
+}
+var vals:List[Int]=[]
+var blob_opt:Opt[Bytes]=none
+var i=0
+let n=def.ops.len()
+while i<n{
+match def.ops[i]{
+types.AbbrevOp.Array=>{
+if i+1>=n{
+return err(types.DxilErr.BadAbbrev("Array missing element op"))
+}
+let elem_op=def.ops[i+1]
+let arr_len=r.read_vbr(6)?
+if arr_len<0 or vals.len()+arr_len>MAX_RECORD_OPS{
+return err(types.DxilErr.LimitExceeded("array length {arr_len} exceeds record limit"))
+}
+for _j in 0..arr_len{
+vals.push(read_scalar_abbrev_op(mut r,elem_op)?)
+}
+i+=2
+}
+types.AbbrevOp.Blob=>{
+blob_opt=some(r.read_blob()?)
+i+=1
+}
+other=>{
+if vals.len()>=MAX_RECORD_OPS{
+return err(types.DxilErr.LimitExceeded("record operands exceed {MAX_RECORD_OPS}"))
+}
+vals.push(read_scalar_abbrev_op(mut r,other)?)
+i+=1
+}
+}
+}
+if vals.is_empty(){
+return err(types.DxilErr.BadAbbrev("abbreviated record produced no record code"))
+}
+let code=vals[0]
+var ops:List[Int]=[]
+for k in 1..vals.len(){
+ops.push(vals[k])
+}
+ok(types.BcRecord{code:code,abbrev_id:abbrev_id,ops:ops,blob:blob_opt})
+}
+fn read_unabbrev_record(mut r:BitReader)->Res[types.BcRecord,types.DxilErr]{
+let code=r.read_vbr(6)?
+let num_ops=r.read_vbr(6)?
+if num_ops<0 or num_ops>MAX_RECORD_OPS{
+return err(types.DxilErr.LimitExceeded("unabbrev record operand count {num_ops} exceeds limit {MAX_RECORD_OPS}"))
+}
+var ops:List[Int]=[]
+for _i in 0..num_ops{
+ops.push(r.read_vbr(6)?)
+}
+ok(types.BcRecord{code:code,abbrev_id:ABBREV_UNABBREV_RECORD,ops:ops,blob:none})
+}
+fn ensure_block_info(mut bi:Map[Int,types.BlockInfoEntry],bid:Int){
+if not bi.contains(bid){
+bi.insert(bid,types.BlockInfoEntry{
+block_id:bid,
+name:none,
+record_names:Map.new(),
+abbrevs:[],
+})
+}
+}
+fn parse_blockinfo_body(mut r:BitReader,abbrev_width:Int,mut bi:Map[Int,types.BlockInfoEntry])->Res[(),types.DxilErr]{
+var cur_bid:Opt[Int]=none
+while true{
+let abbrev_id=r.read_fixed(abbrev_width)?
+if abbrev_id==ABBREV_END_BLOCK{
+r.align32()?
+return ok(())
+}else if abbrev_id==ABBREV_ENTER_SUBBLOCK{
+return err(types.DxilErr.BadBitcode("subblock inside BLOCKINFO is not valid"))
+}else if abbrev_id==ABBREV_DEFINE_ABBREV{
+let def=read_abbrev_def(mut r)?
+match cur_bid{
+some(bid)=>{
+ensure_block_info(mut bi,bid)
+var entry=bi[bid]
+if entry.abbrevs.len()>=MAX_ABBREVS_PER_BLOCK{
+return err(types.DxilErr.LimitExceeded("too many BLOCKINFO abbrevs for block {bid}"))
+}
+entry.abbrevs.push(def)
+bi.insert(bid,entry)
+}
+none=>return err(types.DxilErr.BadBitcode("DEFINE_ABBREV in BLOCKINFO before SETBID"))
+}
+}else if abbrev_id==ABBREV_UNABBREV_RECORD{
+r.total_records+=1
+if r.total_records>MAX_TOTAL_RECORDS{
+return err(types.DxilErr.LimitExceeded("total records exceed {MAX_TOTAL_RECORDS}"))
+}
+let rec=read_unabbrev_record(mut r)?
+if rec.code==BI_SETBID{
+if rec.ops.is_empty(){
+return err(types.DxilErr.BadBitcode("SETBID missing block id"))
+}
+let bid=rec.ops[0]
+cur_bid=some(bid)
+ensure_block_info(mut bi,bid)
+}else if rec.code==BI_BLOCKNAME{
+match cur_bid{
+some(bid)=>{
+ensure_block_info(mut bi,bid)
+var entry=bi[bid]
+entry.name=some(ops_to_ascii(rec.ops,0))
+bi.insert(bid,entry)
+}
+none=>return err(types.DxilErr.BadBitcode("BLOCKNAME before SETBID"))
+}
+}else if rec.code==BI_SETRECORDNAME{
+match cur_bid{
+some(bid)=>{
+if not rec.ops.is_empty(){
+ensure_block_info(mut bi,bid)
+var entry=bi[bid]
+entry.record_names.insert(rec.ops[0],ops_to_ascii(rec.ops,1))
+bi.insert(bid,entry)
+}
+}
+none=>return err(types.DxilErr.BadBitcode("SETRECORDNAME before SETBID"))
+}
+}
+}else{
+return err(types.DxilErr.BadAbbrev("unexpected abbrev id {abbrev_id} in BLOCKINFO"))
+}
+}
+ok(())
+}
+fn parse_block(mut r:BitReader,block_id:Int,abbrev_width:Int,word_len:Int,depth:Int,mut bi:Map[Int,types.BlockInfoEntry])->Res[types.BcBlock,types.DxilErr]{
+if depth>MAX_BLOCK_DEPTH{
+return err(types.DxilErr.LimitExceeded("block nesting depth exceeds {MAX_BLOCK_DEPTH}"))
+}
+r.total_blocks+=1
+if r.total_blocks>MAX_TOTAL_BLOCKS{
+return err(types.DxilErr.LimitExceeded("total blocks exceed {MAX_TOTAL_BLOCKS}"))
+}
+// Seed local abbrev table with any BLOCKINFO abbrevs for this block_id.
+var abbrevs:List[types.AbbrevDef]=[]
+match bi.get(block_id){
+some(entry)=>{
+for a in entry.abbrevs{
+abbrevs.push(a)
+}
+}
+none=>{}
+}
+var records:List[types.BcRecord]=[]
+var subblocks:List[types.BcBlock]=[]
+while true{
+let abbrev_id=r.read_fixed(abbrev_width)?
+if abbrev_id==ABBREV_END_BLOCK{
+r.align32()?
+return ok(types.BcBlock{
+id:block_id,
+abbrev_width:abbrev_width,
+word_len:word_len,
+records:records,
+subblocks:subblocks,
+})
+}else if abbrev_id==ABBREV_ENTER_SUBBLOCK{
+let sub_id=r.read_vbr(8)?
+let sub_aw=r.read_vbr(4)?
+if sub_aw<2 or sub_aw>32{
+return err(types.DxilErr.BadBitcode("invalid subblock abbrev width {sub_aw}"))
+}
+r.align32()?
+let sub_words=r.read_fixed(32)?
+let sub_bits=sub_words*32
+if sub_words<0 or sub_bits>r.remaining_bits(){
+return err(types.DxilErr.OutOfBounds("subblock {sub_id} length {sub_words} words exceeds remaining stream"))
+}
+let saved_limit=r.bit_limit
+let sub_end=r.bit_pos+sub_bits
+r.bit_limit=sub_end
+if sub_id==BLOCK_BLOCKINFO{
+parse_blockinfo_body(mut r,sub_aw,mut bi)?
+}else{
+let sb=parse_block(mut r,sub_id,sub_aw,sub_words,depth+1,mut bi)?
+subblocks.push(sb)
+}
+// Ensure subblock did not overrun its declared boundary.
+if r.bit_pos!=sub_end{
+r.bit_pos=sub_end
+}
+r.bit_limit=saved_limit
+}else if abbrev_id==ABBREV_DEFINE_ABBREV{
+if abbrevs.len()>=MAX_ABBREVS_PER_BLOCK{
+return err(types.DxilErr.LimitExceeded("abbrevs in block {block_id} exceed {MAX_ABBREVS_PER_BLOCK}"))
+}
+abbrevs.push(read_abbrev_def(mut r)?)
+}else if abbrev_id==ABBREV_UNABBREV_RECORD{
+r.total_records+=1
+if r.total_records>MAX_TOTAL_RECORDS{
+return err(types.DxilErr.LimitExceeded("total records exceed {MAX_TOTAL_RECORDS}"))
+}
+records.push(read_unabbrev_record(mut r)?)
+}else{
+let idx=abbrev_id-4
+if idx<0 or idx>=abbrevs.len(){
+return err(types.DxilErr.BadAbbrev("undefined abbrev id {abbrev_id} in block {block_id}"))
+}
+r.total_records+=1
+if r.total_records>MAX_TOTAL_RECORDS{
+return err(types.DxilErr.LimitExceeded("total records exceed {MAX_TOTAL_RECORDS}"))
+}
+records.push(read_abbrev_record(mut r,abbrev_id,abbrevs[idx])?)
+}
+}
+ok(types.BcBlock{
+id:block_id,
+abbrev_width:abbrev_width,
+word_len:word_len,
+records:records,
+subblocks:subblocks,
+})
+}
+pub fn parse_bitcode(data:Bytes)->Res[types.BitcodeStream,types.DxilErr]{
+if data.len()<4{
+return err(types.DxilErr.Truncated("bitcode requires at least 4 bytes, got {data.len()}"))
+}
+// Check optional LLVM bitcode wrapper (magic 0x0B17C0DE little-endian: DE C0 17 0B).
+var start_byte=0
+var end_byte=data.len()
+let m0=data.u32_le(0).unwrap_or(0)
+if m0==0x0B17C0DE{
+if data.len()<20{
+return err(types.DxilErr.Truncated("bitcode wrapper requires 20 bytes"))
+}
+let off=data.u32_le(8).unwrap_or(0)
+let sz=data.u32_le(12).unwrap_or(0)
+if off<20 or sz<4 or off>data.len()or sz>data.len()-off{
+return err(types.DxilErr.OutOfBounds("bitcode wrapper range [{off}, {off + sz}) invalid"))
+}
+start_byte=off
+end_byte=off+sz
+}
+if end_byte-start_byte<4{
+return err(types.DxilErr.Truncated("bitcode payload too short"))
+}
+let b0=data.byte_at(start_byte)
+let b1=data.byte_at(start_byte+1)
+let b2=data.byte_at(start_byte+2)
+let b3=data.byte_at(start_byte+3)
+if b0!=0x42 or b1!=0x43{
+return err(types.DxilErr.BadMagic("expected 'BC' magic, got 0x{b0.hex()} 0x{b1.hex()}"))
+}
+let app_magic=b2|(b3<<8)
+let magic_str=if b2==0xC0 and b3==0xDE{"BC 0xC0DE"}else{"BC 0x{app_magic.hex()}"}
+var r=BitReader.new(data,start_byte+4,end_byte)
+var bi:Map[Int,types.BlockInfoEntry]=Map.new()
+var top_blocks:List[types.BcBlock]=[]
+while r.remaining_bits()>=2{
+let abbrev_id=r.read_fixed(2)?
+if abbrev_id==ABBREV_ENTER_SUBBLOCK{
+let sub_id=r.read_vbr(8)?
+let sub_aw=r.read_vbr(4)?
+if sub_aw<2 or sub_aw>32{
+return err(types.DxilErr.BadBitcode("invalid top-level block abbrev width {sub_aw}"))
+}
+r.align32()?
+let sub_words=r.read_fixed(32)?
+let sub_bits=sub_words*32
+if sub_words<0 or sub_bits>r.remaining_bits(){
+return err(types.DxilErr.OutOfBounds("top-level block {sub_id} length {sub_words} words exceeds stream"))
+}
+let saved_limit=r.bit_limit
+let sub_end=r.bit_pos+sub_bits
+r.bit_limit=sub_end
+if sub_id==BLOCK_BLOCKINFO{
+parse_blockinfo_body(mut r,sub_aw,mut bi)?
+}else{
+let blk=parse_block(mut r,sub_id,sub_aw,sub_words,1,mut bi)?
+top_blocks.push(blk)
+}
+if r.bit_pos!=sub_end{
+r.bit_pos=sub_end
+}
+r.bit_limit=saved_limit
+}else if abbrev_id==ABBREV_END_BLOCK{
+// Trailing zero padding at end of stream.
+if r.remaining_bits()<32{
+break
+}
+return err(types.DxilErr.BadBitcode("unexpected END_BLOCK at top level"))
+}else{
+return err(types.DxilErr.BadBitcode("expected ENTER_SUBBLOCK at top level, got abbrev {abbrev_id}"))
+}
+}
+ok(types.BitcodeStream{
+magic:magic_str,
+app_magic:app_magic,
+block_info:bi,
+top_blocks:top_blocks,
+total_blocks:r.total_blocks,
+total_records:r.total_records,
+})
+}

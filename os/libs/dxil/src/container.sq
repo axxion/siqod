@@ -1,0 +1,396 @@
+// DXBC container parser and part decoders (DXIL, SFI0, PSV0, RDAT, ISG1/OSG1/PSG1,
+// ISGN/OSGN/PCSG, SHEX/SHDR, STAT, HASH).
+// Implements strict bounds and non-overlap validation per DXIL.rst container spec.
+use pkg.types
+const MAX_PART_COUNT:Int=256
+const MAX_SIG_ELEMENTS:Int=256
+const MAX_CSTR_LEN:Int=256
+fn read_u16_le(data:Bytes,off:Int)->Res[Int,types.DxilErr]{
+match data.u16_le(off){
+some(v)=>ok(v)
+none=>err(types.DxilErr.Truncated("u16 at offset {off}"))
+}
+}
+fn read_u32_le(data:Bytes,off:Int)->Res[Int,types.DxilErr]{
+match data.u32_le(off){
+some(v)=>ok(v)
+none=>err(types.DxilErr.Truncated("u32 at offset {off}"))
+}
+}
+fn read_i64_le(data:Bytes,off:Int)->Res[Int,types.DxilErr]{
+match data.i64_le(off){
+some(v)=>ok(v)
+none=>err(types.DxilErr.Truncated("u64 at offset {off}"))
+}
+}
+fn read_fourcc(data:Bytes,off:Int)->Res[Str,types.DxilErr]{
+if off<0 or off+4>data.len(){
+return err(types.DxilErr.Truncated("fourcc at offset {off}"))
+}
+var out=""
+for i in 0..4{
+let b=data.byte_at(off+i)
+if b>=32 and b<=126{
+out=out+Char.from_code(b).to_str()
+}else{
+out=out+"?"
+}
+}
+ok(out)
+}
+fn read_cstr(data:Bytes,off:Int)->Res[Str,types.DxilErr]{
+if off<0 or off>=data.len(){
+return err(types.DxilErr.OutOfBounds("string offset {off} out of range {data.len()}"))
+}
+var out=""
+var i=off
+var count=0
+while i<data.len()and count<MAX_CSTR_LEN{
+let b=data.byte_at(i)
+if b==0{
+return ok(out)
+}
+if b>=32 and b<=126{
+out=out+Char.from_code(b).to_str()
+}else{
+out=out+"?"
+}
+i+=1
+count+=1
+}
+err(types.DxilErr.InvalidHeader("unterminated or overly long cstr at {off}"))
+}
+pub fn shader_kind_name(kind:Int)->Str{
+match kind{
+0=>"ps"
+1=>"vs"
+2=>"gs"
+3=>"hs"
+4=>"ds"
+5=>"cs"
+6=>"lib"
+7=>"raygen"
+8=>"intersection"
+9=>"anyhit"
+10=>"closesthit"
+11=>"miss"
+12=>"callable"
+13=>"ms"
+14=>"as"
+15=>"node"
+_=>"unknown({kind})"
+}
+}
+fn parse_dxil_program_header(part_data:Bytes)->Res[types.DxilProgramHeader,types.DxilErr]{
+if part_data.len()<24{
+return err(types.DxilErr.Truncated("DXIL program header requires 24 bytes, got {part_data.len()}"))
+}
+let prog_ver=read_u32_le(part_data,0)?
+let size_u32=read_u32_le(part_data,4)?
+let magic=read_fourcc(part_data,8)?
+if magic!="DXIL"{
+return err(types.DxilErr.BadMagic("expected DXIL program magic, got '{magic}'"))
+}
+let dxil_ver=read_u32_le(part_data,12)?
+let bc_off=read_u32_le(part_data,16)?
+let bc_size=read_u32_le(part_data,20)?
+if size_u32<6{
+return err(types.DxilErr.InvalidHeader("DXIL SizeInUint32 too small: {size_u32}"))
+}
+if size_u32*4>part_data.len(){
+return err(types.DxilErr.OutOfBounds("DXIL SizeInUint32 ({size_u32 * 4}B) exceeds part size ({part_data.len()}B)"))
+}
+// BitcodeOffset is relative to DxilMagic (offset 8 in DxilProgramHeader).
+if bc_off<16{
+return err(types.DxilErr.InvalidHeader("DXIL BitcodeOffset ({bc_off}) overlaps header"))
+}
+let abs_bc_off=8+bc_off
+if bc_size<4{
+return err(types.DxilErr.InvalidHeader("DXIL BitcodeSize too small: {bc_size}"))
+}
+if abs_bc_off>part_data.len()or bc_size>part_data.len()-abs_bc_off{
+return err(types.DxilErr.OutOfBounds("DXIL bitcode range [{abs_bc_off}, {abs_bc_off + bc_size}) exceeds part size {part_data.len()}"))
+}
+let bc=part_data[abs_bc_off..(abs_bc_off+bc_size)]
+// Verify LLVM IR bitcode magic: 'B', 'C', 0xC0, 0xDE
+if bc.byte_at(0)!=0x42 or bc.byte_at(1)!=0x43 or bc.byte_at(2)!=0xC0 or bc.byte_at(3)!=0xDE{
+return err(types.DxilErr.BadMagic("DXIL payload does not start with LLVM bitcode magic BC 0xC0DE"))
+}
+let shader_kind=(prog_ver>>16)&0xFFFF
+let shader_major=(prog_ver>>4)&0xF
+let shader_minor=prog_ver&0xF
+let dxil_major=(dxil_ver>>8)&0xFF
+let dxil_minor=dxil_ver&0xFF
+ok(types.DxilProgramHeader{
+program_version:prog_ver,
+shader_kind:shader_kind,
+shader_major:shader_major,
+shader_minor:shader_minor,
+size_in_uint32:size_u32,
+dxil_magic:magic,
+dxil_version:dxil_ver,
+dxil_major:dxil_major,
+dxil_minor:dxil_minor,
+bitcode_offset:bc_off,
+bitcode_size:bc_size,
+bitcode:bc,
+})
+}
+fn parse_legacy_shader(fourcc:Str,part_data:Bytes)->Res[types.LegacyShaderHeader,types.DxilErr]{
+if part_data.len()<8{
+return err(types.DxilErr.Truncated("{fourcc} header requires 8 bytes, got {part_data.len()}"))
+}
+let ver_tok=read_u32_le(part_data,0)?
+let dwords=read_u32_le(part_data,4)?
+if dwords<2 or dwords*4>part_data.len(){
+return err(types.DxilErr.OutOfBounds("{fourcc} dword count {dwords} invalid for part size {part_data.len()}"))
+}
+ok(types.LegacyShaderHeader{
+fourcc:fourcc,
+version_token:ver_tok,
+shader_type:(ver_tok>>16)&0xFFFF,
+major:(ver_tok>>4)&0xF,
+minor:ver_tok&0xF,
+dword_count:dwords,
+byte_size:dwords*4,
+})
+}
+fn parse_sfi0(part_data:Bytes)->Res[types.Sfi0Info,types.DxilErr]{
+if part_data.len()<8{
+return err(types.DxilErr.Truncated("SFI0 requires 8 bytes, got {part_data.len()}"))
+}
+let flags=read_i64_le(part_data,0)?
+var names:List[Str]=[]
+let bit_names=[
+"Doubles",
+"CS4PlusRawAndStructuredBuffers",
+"UAVsAtEveryStage",
+"64UAVs",
+"MinimumPrecision",
+"11_1_DoubleExtensions",
+"11_1_ShaderExtensions",
+"LEVEL9ComparisonFiltering",
+"TiledResources",
+"StencilRef",
+"InnerCoverage",
+"TypedUAVLoadAdditionalFormats",
+"ROVs",
+"ViewportAndRTArrayIndexFromAnyShaderFeedingRasterizer",
+"WaveOps",
+"Int64Ops",
+"ViewID",
+"Barycentrics",
+"NativeLowPrecision",
+"ShadingRate",
+"RaytracingTier1_1",
+"SamplerFeedback",
+"AtomicInt64OnTypedResource",
+"AtomicInt64OnGroupShared",
+"DerivativesInMeshAndAmpShaders",
+"ResourceDescriptorHeapIndexing",
+"SamplerDescriptorHeapIndexing",
+"AtomicInt64OnHeapResource",
+"AdvancedTextureOps",
+"WriteableMSAATextures",
+]
+for i in 0..bit_names.len(){
+if((flags>>i)&1)!=0{
+names.push(bit_names[i])
+}
+}
+ok(types.Sfi0Info{flags:flags,flag_names:names})
+}
+fn parse_psv0(part_data:Bytes)->Res[types.Psv0Info,types.DxilErr]{
+if part_data.len()<4{
+return err(types.DxilErr.Truncated("PSV0 requires at least 4 bytes"))
+}
+let rt_size=read_u32_le(part_data,0)?
+if rt_size>part_data.len()-4{
+return err(types.DxilErr.OutOfBounds("PSV0 runtime info size {rt_size} exceeds part size {part_data.len()}"))
+}
+ok(types.Psv0Info{runtime_info_size:rt_size,part_size:part_data.len()})
+}
+fn parse_rdat(part_data:Bytes)->Res[types.RdatInfo,types.DxilErr]{
+if part_data.len()<4{
+return err(types.DxilErr.Truncated("RDAT requires at least 4 bytes"))
+}
+let ver=read_u32_le(part_data,0)?
+ok(types.RdatInfo{version:ver,part_size:part_data.len()})
+}
+fn parse_signature_part(fourcc:Str,part_data:Bytes,has_stream_and_prec:Bool)->Res[types.ContainerSignature,types.DxilErr]{
+if part_data.len()<8{
+return err(types.DxilErr.Truncated("{fourcc} requires at least 8 bytes"))
+}
+let elem_count=read_u32_le(part_data,0)?
+let _header_off=read_u32_le(part_data,4)?
+if elem_count>MAX_SIG_ELEMENTS{
+return err(types.DxilErr.LimitExceeded("{fourcc} element count {elem_count} exceeds limit {MAX_SIG_ELEMENTS}"))
+}
+let stride=if has_stream_and_prec{32}else{24}
+let table_end=8+elem_count*stride
+if table_end>part_data.len(){
+return err(types.DxilErr.OutOfBounds("{fourcc} element table ({table_end}B) exceeds part size {part_data.len()}"))
+}
+var elems:List[types.ContainerSigElement]=[]
+for i in 0..elem_count{
+let base=8+i*stride
+if has_stream_and_prec{
+let stream=read_u32_le(part_data,base)?
+let name_off=read_u32_le(part_data,base+4)?
+let sem_idx=read_u32_le(part_data,base+8)?
+let sys_val=read_u32_le(part_data,base+12)?
+let comp_ty=read_u32_le(part_data,base+16)?
+let reg=read_u32_le(part_data,base+20)?
+let mask=part_data.byte_at(base+24)
+let rw_mask=part_data.byte_at(base+25)
+let min_prec=read_u32_le(part_data,base+28)?
+let sem_name=read_cstr(part_data,name_off)?
+elems.push(types.ContainerSigElement{
+stream:stream,
+semantic_name:sem_name,
+semantic_index:sem_idx,
+system_value:sys_val,
+component_type:comp_ty,
+register:reg,
+mask:mask,
+rw_mask:rw_mask,
+min_precision:min_prec,
+})
+}else{
+let name_off=read_u32_le(part_data,base)?
+let sem_idx=read_u32_le(part_data,base+4)?
+let sys_val=read_u32_le(part_data,base+8)?
+let comp_ty=read_u32_le(part_data,base+12)?
+let reg=read_u32_le(part_data,base+16)?
+let mask=part_data.byte_at(base+20)
+let rw_mask=part_data.byte_at(base+21)
+let sem_name=read_cstr(part_data,name_off)?
+elems.push(types.ContainerSigElement{
+stream:0,
+semantic_name:sem_name,
+semantic_index:sem_idx,
+system_value:sys_val,
+component_type:comp_ty,
+register:reg,
+mask:mask,
+rw_mask:rw_mask,
+min_precision:0,
+})
+}
+}
+ok(types.ContainerSignature{fourcc:fourcc,elements:elems})
+}
+pub fn parse_container(data:Bytes)->Res[types.DxbcContainer,types.DxilErr]{
+if data.len()<32{
+return err(types.DxilErr.Truncated("DXBC container header requires 32 bytes, got {data.len()}"))
+}
+let fourcc=read_fourcc(data,0)?
+if fourcc!="DXBC"{
+return err(types.DxilErr.BadMagic("expected DXBC header fourcc, got '{fourcc}'"))
+}
+let digest=data[4..20]
+let major=read_u16_le(data,20)?
+let minor=read_u16_le(data,22)?
+let container_size=read_u32_le(data,24)?
+let part_count=read_u32_le(data,28)?
+if container_size<32 or container_size>data.len(){
+return err(types.DxilErr.OutOfBounds("ContainerSizeInBytes ({container_size}) invalid for input length {data.len()}"))
+}
+if part_count>MAX_PART_COUNT{
+return err(types.DxilErr.LimitExceeded("PartCount ({part_count}) exceeds limit {MAX_PART_COUNT}"))
+}
+let header_end=32+part_count*4
+if header_end>container_size{
+return err(types.DxilErr.OutOfBounds("part offset table ({header_end}B) exceeds container size {container_size}"))
+}
+var parts:List[types.DxbcPart]=[]
+var intervals:List[(Int,Int)]=[]
+for i in 0..part_count{
+let part_off=read_u32_le(data,32+i*4)?
+if part_off<header_end{
+return err(types.DxilErr.Overlap("part {i} at {part_off} overlaps container header/offset table (end {header_end})"))
+}
+if part_off+8>container_size{
+return err(types.DxilErr.OutOfBounds("part {i} header at {part_off} exceeds container size {container_size}"))
+}
+let p_fourcc=read_fourcc(data,part_off)?
+let p_size=read_u32_le(data,part_off+4)?
+let data_off=part_off+8
+if p_size>container_size-data_off{
+return err(types.DxilErr.OutOfBounds("part {i} ('{p_fourcc}') size {p_size} exceeds container size {container_size}"))
+}
+let part_end=data_off+p_size
+// Check non-overlap against all previously parsed parts.
+for(prev_s,prev_e)in intervals{
+if part_off<prev_e and prev_s<part_end{
+return err(types.DxilErr.Overlap("part {i} ('{p_fourcc}') [{part_off}, {part_end}) overlaps existing part [{prev_s}, {prev_e})"))
+}
+}
+intervals.push((part_off,part_end))
+parts.push(types.DxbcPart{
+fourcc:p_fourcc,
+offset:part_off,
+size:p_size,
+data_offset:data_off,
+data:data[data_off..part_end],
+})
+}
+var dxil_hdr:Opt[types.DxilProgramHeader]=none
+var legacy_sh:Opt[types.LegacyShaderHeader]=none
+var sfi0:Opt[types.Sfi0Info]=none
+var psv0:Opt[types.Psv0Info]=none
+var rdat:Opt[types.RdatInfo]=none
+var in_sig:Opt[types.ContainerSignature]=none
+var out_sig:Opt[types.ContainerSignature]=none
+var patch_sig:Opt[types.ContainerSignature]=none
+for p in parts{
+if p.fourcc=="DXIL"{
+dxil_hdr=some(parse_dxil_program_header(p.data)?)
+}else if p.fourcc=="SHEX"or p.fourcc=="SHDR"{
+legacy_sh=some(parse_legacy_shader(p.fourcc,p.data)?)
+}else if p.fourcc=="SFI0"{
+sfi0=some(parse_sfi0(p.data)?)
+}else if p.fourcc=="PSV0"{
+psv0=some(parse_psv0(p.data)?)
+}else if p.fourcc=="RDAT"{
+rdat=some(parse_rdat(p.data)?)
+}else if p.fourcc=="ISG1"{
+in_sig=some(parse_signature_part(p.fourcc,p.data,true)?)
+}else if p.fourcc=="OSG1"{
+out_sig=some(parse_signature_part(p.fourcc,p.data,true)?)
+}else if p.fourcc=="PSG1"{
+patch_sig=some(parse_signature_part(p.fourcc,p.data,true)?)
+}else if p.fourcc=="ISGN"{
+if in_sig.is_none(){
+in_sig=some(parse_signature_part(p.fourcc,p.data,false)?)
+}
+}else if p.fourcc=="OSGN"{
+if out_sig.is_none(){
+out_sig=some(parse_signature_part(p.fourcc,p.data,false)?)
+}
+}else if p.fourcc=="PCSG"{
+if patch_sig.is_none(){
+patch_sig=some(parse_signature_part(p.fourcc,p.data,false)?)
+}
+}
+}
+ok(types.DxbcContainer{
+header:types.DxbcHeader{
+fourcc:fourcc,
+digest:digest,
+major_version:major,
+minor_version:minor,
+container_size:container_size,
+part_count:part_count,
+},
+parts:parts,
+dxil_header:dxil_hdr,
+legacy_shader:legacy_sh,
+sfi0:sfi0,
+psv0:psv0,
+rdat:rdat,
+input_sig:in_sig,
+output_sig:out_sig,
+patch_sig:patch_sig,
+})
+}

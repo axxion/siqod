@@ -1,0 +1,432 @@
+// Venus shared-memory SPSC ring buffer model (`vkr_ring` / `VkRingCreateInfoMESA`).
+//
+// Architecture & Memory-Ordering Notes (Single-Producer Guest / Single-Consumer Host):
+//   Shared memory region layout (matching `VkRingCreateInfoMESA` in `VK_MESA_venus_protocol.xml`):
+//     - `head`   (atomic U32 at `head_offset`):   written by host (consumer), read by guest (producer)
+//     - `tail`   (atomic U32 at `tail_offset`):   written by guest (producer), read by host (consumer)
+//     - `status` (atomic U32 at `status_offset`): written by host (`IDLE`, `FATAL`, `ALIVE`), read by guest
+//     - `buffer` (power-of-two byte ring at `buffer_offset`, size `buffer_size`)
+//     - `extra`  (optional 4-byte-aligned control/feedback words at `extra_offset`, size `extra_size`)
+//
+//   Required hardware memory ordering on real SMP/virtio-gpu:
+//     1. Guest writes command bytes into `buffer[tail .. tail+len]` (wrapping modulo `buffer_size`).
+//     2. Guest executes a Store-Release (`memory_order_release`) to `tail = tail.wrap_add(len)`
+//        so every command byte is globally visible before `tail` advances.
+//     3. Guest executes a Full Fence (`seq_cst`) before loading `status` (Acquire):
+//          - If `status & VK_RING_STATUS_FATAL_BIT_MESA != 0`, abort ring.
+//          - If `status & VK_RING_STATUS_IDLE_BIT_MESA != 0`, issue `vkNotifyRingMESA` via `SUBMIT_3D`.
+//     4. Host sets `IDLE` in `status` (Release/SeqCst), then re-loads `tail` (Acquire):
+//          - Because guest does `store(tail); fence; load(status)` and host does
+//            `store(status=IDLE); fence; load(tail)`, Dekker's property guarantees that at least
+//            one side observes the other's write, preventing lost wakeups.
+//     5. Host reads command bytes from `buffer[head .. head+len]` after Acquire-loading `tail`,
+//        then executes a Store-Release to `head = head.wrap_add(len)`.
+//
+//   Since this library is pure and single-threaded on the host, `RingSim` models separate
+//   pending-visibility state (`staged_tail` vs `visible_tail`, `staged_head` vs `visible_head`,
+//   and explicit `guest_release_tail` / `host_release_head` / `host_try_sleep` steps) so unit
+//   tests can deterministically interleave guest and host operations and verify ordering invariants.
+use pkg.cmd_ids
+pub const MIN_RING_BUFFER_SIZE:Int=64
+pub const MAX_RING_BUFFER_SIZE:Int=1048576
+/// Shared-memory layout descriptor matching `VkRingCreateInfoMESA`.
+@derive(Eq,Show)
+pub struct RingLayout{
+pub head_offset:U64
+pub tail_offset:U64
+pub status_offset:U64
+pub buffer_offset:U64
+pub buffer_size:Int
+pub extra_offset:U64
+pub extra_size:Int
+pub total_size:U64
+}
+/// Deterministic SPSC ring simulator with explicit release/acquire visibility boundaries.
+pub struct RingSim{
+pub layout:RingLayout
+pub buffer:List[U8]
+pub extra:List[U32]
+// Guest-side state
+pub guest_tail:U32
+pub guest_observed_head:U32
+// Shared coherent memory (after release barriers)
+pub shared_tail:U32
+pub shared_head:U32
+pub shared_status:U32
+// Host-side state
+pub host_head:U32
+pub host_observed_tail:U32
+pub host_sleeping:Bool
+pub notify_count:Int
+pub wake_count:Int
+}
+fn is_power_of_two(n:Int)->Bool{
+n>0 and(n&(n-1))==0
+}
+/// Build a cache-line-separated (64-byte) `RingLayout` for `buffer_size` bytes and `extra_words` U32 words.
+/// Separating `head`, `tail`, and `status` onto distinct 64-byte cache lines avoids false sharing.
+pub fn standard_layout(buffer_size:Int,extra_words:Int)->Res[RingLayout,Str]{
+if buffer_size<MIN_RING_BUFFER_SIZE or buffer_size>MAX_RING_BUFFER_SIZE or not is_power_of_two(buffer_size){
+return err("venus.ring: buffer_size must be a power of two in [64, 1 MiB]")
+}
+if extra_words<0 or extra_words>1024{
+return err("venus.ring: extra_words out of range [0, 1024]")
+}
+let extra_bytes=extra_words*4
+let buf_off:U64=4096
+let ext_off=buf_off+buffer_size.to[U64]()
+let total=ext_off+extra_bytes.to[U64]()
+ok(RingLayout{
+head_offset:0,
+tail_offset:64,
+status_offset:128,
+buffer_offset:buf_off,
+buffer_size:buffer_size,
+extra_offset:ext_off,
+extra_size:extra_bytes,
+total_size:total,
+})
+}
+/// Create a new deterministic SPSC ring simulator.
+pub fn new_ring_sim(buffer_size:Int,extra_words:Int)->Res[RingSim,Str]{
+let lay=standard_layout(buffer_size,extra_words)?
+var buf:List[U8]=[]
+var i=0
+while i<buffer_size{
+buf.push(0)
+i+=1
+}
+var ext:List[U32]=[]
+i=0
+while i<extra_words{
+ext.push(0)
+i+=1
+}
+ok(RingSim{
+layout:lay,
+buffer:buf,
+extra:ext,
+guest_tail:0,
+guest_observed_head:0,
+shared_tail:0,
+shared_head:0,
+shared_status:cmd_ids.VK_RING_STATUS_IDLE_BIT_MESA,
+host_head:0,
+host_observed_tail:0,
+host_sleeping:true,
+notify_count:0,
+wake_count:0,
+})
+}
+/// Number of unread bytes currently in the ring from the perspective of `(head, tail)` using U32 wrap arithmetic.
+pub fn ring_used(head:U32,tail:U32)->U32{
+tail.wrap_sub(head)
+}
+/// Free capacity in bytes available to the guest producer based on `guest_observed_head`.
+pub fn guest_free_space(r:RingSim)->Int{
+let used=ring_used(r.guest_observed_head,r.guest_tail).to[Int]()
+if used>=r.layout.buffer_size{
+0
+}else{
+r.layout.buffer_size-used
+}
+}
+/// Guest acquires `shared_head` from coherent memory (Acquire load).
+pub fn guest_acquire_head(mut r:RingSim){
+r.guest_observed_head=r.shared_head
+}
+/// Guest writes 4-byte-aligned command bytes into the ring buffer (NOT yet visible to host until
+/// `guest_release_tail` is called). Returns error on fatal status, misalignment, or full ring.
+pub fn guest_write_payload(mut r:RingSim,payload:List[U8])->Res[(),Str]{
+if(r.shared_status&cmd_ids.VK_RING_STATUS_FATAL_BIT_MESA)!=0{
+return err("venus.ring: ring is in FATAL state")
+}
+if payload.is_empty()or(payload.len()%4)!=0{
+return err("venus.ring: payload must be non-empty and 4-byte aligned")
+}
+if payload.len()>r.layout.buffer_size{
+return err("venus.ring: payload exceeds ring buffer_size")
+}
+guest_acquire_head(mut r)
+if payload.len()>guest_free_space(r){
+return err("venus.ring: ring full (backpressure)")
+}
+let mask=(r.layout.buffer_size-1).to[U32]()
+var cur=r.guest_tail
+for b in payload{
+let idx=(cur&mask).to[Int]()
+r.buffer[idx]=b
+cur=cur.wrap_add(1)
+}
+r.guest_tail=cur
+ok(())
+}
+/// Guest publishes `guest_tail` to `shared_tail` (Release store) and checks `shared_status`
+/// (SeqCst fence + Acquire load). Returns `true` if `vkNotifyRingMESA` doorbell is required.
+pub fn guest_release_tail_and_check_notify(mut r:RingSim)->Res[Bool,Str]{
+if(r.shared_status&cmd_ids.VK_RING_STATUS_FATAL_BIT_MESA)!=0{
+return err("venus.ring: ring is in FATAL state")
+}
+// Release store: payload bytes written before this point are visible to host
+r.shared_tail=r.guest_tail
+// SeqCst + Acquire load of host status
+let need_notify=(r.shared_status&cmd_ids.VK_RING_STATUS_IDLE_BIT_MESA)!=0
+if need_notify{
+r.notify_count+=1
+}
+ok(need_notify)
+}
+/// Deliver the `vkNotifyRingMESA` doorbell to the host, waking it if sleeping.
+pub fn host_receive_notify(mut r:RingSim){
+if r.host_sleeping{
+r.host_sleeping=false
+r.shared_status=r.shared_status&~cmd_ids.VK_RING_STATUS_IDLE_BIT_MESA
+r.wake_count+=1
+}
+}
+/// Host attempts to enter IDLE sleep using the Dekker handshake:
+/// 1. Store `IDLE` bit into `shared_status` (Release/SeqCst).
+/// 2. Re-acquire `shared_tail`.
+/// 3. If `shared_tail != host_head`, abort sleep and clear `IDLE` (prevents lost wakeup!).
+/// Returns `true` if host actually went to sleep.
+pub fn host_try_enter_idle(mut r:RingSim)->Bool{
+if(r.shared_status&cmd_ids.VK_RING_STATUS_FATAL_BIT_MESA)!=0{
+return false
+}
+r.shared_status=r.shared_status|cmd_ids.VK_RING_STATUS_IDLE_BIT_MESA
+r.host_observed_tail=r.shared_tail
+if r.host_observed_tail!=r.host_head{
+// Work arrived concurrently: clear IDLE and stay awake
+r.shared_status=r.shared_status&~cmd_ids.VK_RING_STATUS_IDLE_BIT_MESA
+r.host_sleeping=false
+return false
+}
+r.host_sleeping=true
+true
+}
+/// Host acquires `shared_tail` and reads `n_bytes` from `buffer[host_head .. host_head+n_bytes]`,
+/// advancing `host_head` locally (not yet visible to guest until `host_release_head`).
+pub fn host_consume_bytes(mut r:RingSim,n_bytes:Int)->Res[List[U8],Str]{
+if(r.shared_status&cmd_ids.VK_RING_STATUS_FATAL_BIT_MESA)!=0{
+return err("venus.ring: ring is in FATAL state")
+}
+if r.host_sleeping{
+return err("venus.ring: host is sleeping (must wake via notify first)")
+}
+if n_bytes<=0 or(n_bytes%4)!=0{
+return err("venus.ring: consume length must be positive and 4-byte aligned")
+}
+// Acquire load of tail
+r.host_observed_tail=r.shared_tail
+let avail=ring_used(r.host_head,r.host_observed_tail).to[Int]()
+if n_bytes>avail{
+return err("venus.ring: requested {n_bytes} bytes but only {avail} available")
+}
+let mask=(r.layout.buffer_size-1).to[U32]()
+var out:List[U8]=[]
+var cur=r.host_head
+var i=0
+while i<n_bytes{
+let idx=(cur&mask).to[Int]()
+out.push(r.buffer[idx])
+cur=cur.wrap_add(1)
+i+=1
+}
+r.host_head=cur
+ok(out)
+}
+/// Host publishes `host_head` to `shared_head` (Release store) so guest can reclaim ring space.
+pub fn host_release_head(mut r:RingSim){
+r.shared_head=r.host_head
+}
+/// Host marks the ring FATAL (e.g., on unrecoverable protocol violation); stops further progress.
+pub fn host_mark_fatal(mut r:RingSim){
+r.shared_status=r.shared_status|cmd_ids.VK_RING_STATUS_FATAL_BIT_MESA
+}
+/// Host writes a 32-bit word into the `extra` feedback region (`vkWriteRingExtraMESA` model).
+pub fn write_extra_word(mut r:RingSim,word_idx:Int,val:U32)->Res[(),Str]{
+if word_idx<0 or word_idx>=r.extra.len(){
+return err("venus.ring: extra word index out of bounds")
+}
+r.extra[word_idx]=val
+ok(())
+}
+/// Guest reads a 32-bit word from the `extra` feedback region.
+pub fn read_extra_word(r:RingSim,word_idx:Int)->Res[U32,Str]{
+if word_idx<0 or word_idx>=r.extra.len(){
+return err("venus.ring: extra word index out of bounds")
+}
+ok(r.extra[word_idx])
+}
+test"ring SPSC wrap-around, backpressure, and release/acquire visibility"{
+var r=new_ring_sim(64,4).unwrap()
+// 1. Guest writes 40 bytes, releases tail -> host was IDLE so notify is needed
+var p1:List[U8]=[]
+var i=0
+while i<40{
+p1.push((i+1).to[U8]())
+i+=1
+}
+guest_write_payload(mut r,p1).unwrap()
+// Before guest_release_tail, host sees 0 available bytes
+assert r.shared_tail==0
+let notify1=guest_release_tail_and_check_notify(mut r).unwrap()
+assert notify1==true and r.notify_count==1
+host_receive_notify(mut r)
+assert not r.host_sleeping
+// 2. Trying to write 32 more bytes before host releases head hits backpressure (only 24 free)
+var p2:List[U8]=[]
+i=0
+while i<32{
+p2.push((100+i).to[U8]())
+i+=1
+}
+assert guest_write_payload(mut r,p2).is_err()
+// 3. Host consumes 40 bytes, but before host_release_head guest still cannot write 32 bytes
+let got1=host_consume_bytes(mut r,40).unwrap()
+assert got1==p1
+assert guest_write_payload(mut r,p2).is_err()
+// 4. After host_release_head, guest writes 32 bytes wrapping around index 64 -> 8
+host_release_head(mut r)
+guest_write_payload(mut r,p2).unwrap()
+// Host is awake (not IDLE), so no doorbell needed!
+let notify2=guest_release_tail_and_check_notify(mut r).unwrap()
+assert notify2==false and r.notify_count==1
+let got2=host_consume_bytes(mut r,32).unwrap()
+assert got2==p2
+host_release_head(mut r)
+assert r.shared_head==72 and r.shared_tail==72
+}
+test"ring deterministic interleaving: Dekker handshake prevents lost wakeups"{
+var r=new_ring_sim(64,2).unwrap()
+// Wake host initially
+guest_write_payload(mut r,[1,2,3,4]).unwrap()
+assert guest_release_tail_and_check_notify(mut r).unwrap()==true
+host_receive_notify(mut r)
+let _=host_consume_bytes(mut r,4).unwrap()
+host_release_head(mut r)
+// Interleaving A: Guest writes & releases tail BEFORE host tries to enter IDLE
+// -> host_try_enter_idle MUST detect tail != head and refuse to sleep (no lost wakeup)
+guest_write_payload(mut r,[5,6,7,8]).unwrap()
+let need_a=guest_release_tail_and_check_notify(mut r).unwrap()
+assert need_a==false
+let slept_a=host_try_enter_idle(mut r)
+assert slept_a==false
+assert not r.host_sleeping
+assert host_consume_bytes(mut r,4).unwrap()==[5,6,7,8]
+host_release_head(mut r)
+// Interleaving B: Host enters IDLE when empty, THEN guest writes & releases tail
+// -> guest MUST observe IDLE and send notify
+let slept_b=host_try_enter_idle(mut r)
+assert slept_b==true
+assert r.host_sleeping
+guest_write_payload(mut r,[9,10,11,12]).unwrap()
+let need_b=guest_release_tail_and_check_notify(mut r).unwrap()
+assert need_b==true
+host_receive_notify(mut r)
+assert host_consume_bytes(mut r,4).unwrap()==[9,10,11,12]
+host_release_head(mut r)
+// Extra word feedback & FATAL propagation
+write_extra_word(mut r,0,0x12345678).unwrap()
+assert read_extra_word(r,0).unwrap()==0x12345678
+host_mark_fatal(mut r)
+assert guest_write_payload(mut r,[1,2,3,4]).is_err()
+assert host_consume_bytes(mut r,4).is_err()
+}
+test"ring U32 index wrap-around near 0xFFFFFFFF boundary"{
+var r=new_ring_sim(64,0).unwrap()
+// Position indices just 12 bytes before U32 wrap-around
+let start:U32=0xFFFFFFF4
+r.guest_tail=start
+r.guest_observed_head=start
+r.shared_tail=start
+r.shared_head=start
+r.host_head=start
+r.host_observed_tail=start
+r.host_sleeping=false
+r.shared_status=0
+var payload:List[U8]=[]
+var i=0
+while i<24{
+payload.push((0xA0+i).to[U8]())
+i+=1
+}
+guest_write_payload(mut r,payload).unwrap()
+let _=guest_release_tail_and_check_notify(mut r).unwrap()
+assert r.shared_tail==12
+let got=host_consume_bytes(mut r,24).unwrap()
+assert got==payload
+host_release_head(mut r)
+assert r.shared_head==12
+assert ring_used(r.shared_head,r.shared_tail)==0
+}
+test"ring deterministic 200-step interleaving preserves exact FIFO byte stream"{
+var r=new_ring_sim(128,2).unwrap()
+var sent:List[U8]=[]
+var recv:List[U8]=[]
+var seed:U64=0x52494E47494E5431
+var seq:U8=1
+var step=0
+while step<200{
+seed=seed^(seed>>12)
+seed=seed^(seed<<25)
+seed=seed^(seed>>27)
+let v=seed.wrap_mul(0x2545F4914F6CDD1D)
+let action=(v%4).to[Int]()
+if action==0 or action==1{
+// Guest tries to enqueue 4..28 bytes
+let n=(((v>>8)%7).to[Int]()+1)*4
+var chunk:List[U8]=[]
+var k=0
+while k<n{
+chunk.push(seq)
+seq=seq.wrap_add(1)
+k+=1
+}
+match guest_write_payload(mut r,chunk){
+ok(_)=>{
+for b in chunk{
+sent.push(b)
+}
+let need=guest_release_tail_and_check_notify(mut r).unwrap()
+if need{
+host_receive_notify(mut r)
+}
+}
+err(_)=>{
+// Backpressure: rewind seq since chunk was not enqueued
+seq=seq.wrap_sub(n.to[U8]())
+}
+}
+}else if action==2{
+// Host tries to consume up to 16 bytes if awake
+if not r.host_sleeping{
+let avail=ring_used(r.host_head,r.shared_tail).to[Int]()
+if avail>=4{
+let take=if avail>=16{16}else{avail}
+let got=host_consume_bytes(mut r,take).unwrap()
+for b in got{
+recv.push(b)
+}
+host_release_head(mut r)
+}
+}
+}else{
+// Host attempts Dekker idle transition
+let _=host_try_enter_idle(mut r)
+}
+step+=1
+}
+// Drain remaining bytes: if host is sleeping while data remains, that would be a lost wakeup!
+let rem=ring_used(r.host_head,r.shared_tail).to[Int]()
+if rem>0{
+assert not r.host_sleeping
+let tail_bytes=host_consume_bytes(mut r,rem).unwrap()
+for b in tail_bytes{
+recv.push(b)
+}
+host_release_head(mut r)
+}
+assert sent==recv
+assert sent.len()>200
+}
