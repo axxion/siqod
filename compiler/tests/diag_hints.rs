@@ -431,3 +431,51 @@ fn siq_fix_repairs_the_first_mistakes_of_the_outside_runs() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(repaired >= 8, "only {repaired} fixtures were repaired");
 }
+
+/// 9.861: E0200 for an unimported module of the own package hints `use pkg.lib` both for `siq check` on the package and on a single file.
+#[test]
+fn own_package_module_e0200_hints_use_pkg() {
+    let main = "fn main() {\n    print(lib.helper())\n}\n";
+    let lib = "pub fn helper() -> Int {\n    42\n}\n";
+    let dir = package(&[("main.sq", main), ("lib.sq", lib)]);
+    for args in [vec!["check", "--json"], vec!["check", "--json", "src/main.sq"]] {
+        let o = common::siq_in(&dir, &args);
+        assert_eq!(o.status, 1, "{args:?}:\n{}{}", o.stdout, o.stderr);
+        let v = common::json::parse(o.stdout.trim()).expect("valid json");
+        let mut ds = vec![];
+        for f in v.as_array().unwrap() {
+            ds.extend(f.get("diagnostics").and_then(|d| d.as_array()).unwrap_or(&[]).iter().cloned());
+        }
+        let d = ds.iter().find(|d| d.get("code").and_then(|c| c.as_str()) == Some("E0200")).expect("E0200");
+        assert!(notes(d).iter().any(|n| n.contains("use pkg.lib")), "{args:?}: {:?}", notes(d));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 9.861: `todo()` compiles as a polymorphic placeholder, traps when executed, and is rejected in `!nopanic`.
+#[test]
+fn todo_placeholder_compiles_traps_and_is_not_nopanic() {
+    let ok_branch = "fn f(x: Int) -> Int {\n    if x > 0 { x } else { todo() }\n}\nfn main() {\n    print(f(7))\n}\n";
+    assert_eq!(common::interp(ok_branch).unwrap(), "7\n");
+    let hit = "fn f() -> Int {\n    todo()\n}\nfn main() {\n    print(f())\n}\n";
+    let err = common::interp(hit).unwrap_err();
+    assert!(err.contains("not yet implemented"), "{err}");
+    let nopanic = "pub fn f() -> Int !nopanic {\n    todo()\n}\n";
+    assert_eq!(common::codes(nopanic), ["E0512"]);
+}
+
+/// 9.861: `siq explain` stays in sync with the new hints on E0200, E0400, E0433, E0489.
+#[test]
+fn explain_texts_cover_new_hints() {
+    for (code, needle) in [
+        ("E0200", "use pkg.lib"),
+        ("E0400", "time.Duration.from_millis"),
+        ("E0400", "parse_int()"),
+        ("E0433", "parse_int()"),
+        ("E0489", "names the expression"),
+    ] {
+        let o = common::siq_in(&common::root(), &["explain", code]);
+        assert_eq!(o.status, 0, "{code}: {}", o.stderr);
+        assert!(o.stdout.contains(needle), "{code}: {}", o.stdout);
+    }
+}

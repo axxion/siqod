@@ -152,7 +152,7 @@ break
 }
 }
 if not any{
-return (shown,col,width)
+return(shown,col,width)
 }
 var out:List[Str]=[]
 var i=0
@@ -301,7 +301,7 @@ break
 }
 }
 if ascii{
-return []
+return[]
 }
 var out:List[Int]=[]
 var count=0
@@ -485,11 +485,150 @@ cut-=1
 }
 "{text.byte_slice(0,cut)}..."
 }
+/// Whether `t` is the rendered name of an integer type or integer literal kind.
+fn is_int_ty_name(t:Str)->Bool{
+["Int","I8","I16","I32","I64","U8","U16","U32","U64","Usize","\{integer}"].contains(t)
+}
+/// A short, single-line source snippet for the span `[lo, hi)`, or `""` when empty or multi-line.
+fn expr_snippet(src:Source,lo:Int,hi:Int)->Str{
+if hi<=lo{
+return""
+}
+let s=src.slice(lo,hi).trim()
+if s==""or s.contains("\n")or s.contains("\r"){
+return""
+}
+clip_to(s,32)
+}
+/// Whether `msg` contains an internal type variable like `?857` (a `?` followed by a digit).
+fn has_tyvar_num(msg:Str)->Bool{
+let n=msg.byte_len()
+var k=0
+while k+1<n{
+if msg.byte_at(k)==63{
+let b=msg.byte_at(k+1)
+if b>=48 and b<=57{
+return true
+}
+}
+k+=1
+}
+false
+}
+/// If `name` matches a module file of the package in `parts` (e.g. `src/lib.sq`), return its `pkg.*` path (`lib`).
+fn own_pkg_mod(name:Str,parts:List[Part])->Str{
+if name==""or name=="main"{
+return""
+}
+for p in parts{
+let norm=p.name.replace("\\","/")
+var rel=""
+match norm.find("/src/"){
+some(i)=>rel=norm.byte_slice(i+5,norm.byte_len())
+none=>{
+if norm.starts_with("src/"){
+rel=norm.byte_slice(4,norm.byte_len())
+}
+}
+}
+if rel.ends_with(".sq"){
+let stem=rel.byte_slice(0,rel.byte_len()-3)
+let segs=stem.split("/")
+if not segs.is_empty()and segs[segs.len()-1]==name{
+return segs.join(".")
+}
+}
+}
+""
+}
+fn add_note_once(mut d:Diag,note:Str){
+if not d.notes.contains(note){
+d.notes.push(note)
+}
+}
+fn replace_note(mut d:Diag,old:Str,new_note:Str){
+var replaced=false
+var out:List[Str]=[]
+for n in d.notes{
+if n==old{
+if not replaced{
+out.push(new_note)
+replaced=true
+}
+}else{
+out.push(n)
+}
+}
+if not replaced and not out.contains(new_note){
+out.push(new_note)
+}
+d.notes=out
+}
+/// Add targeted one-line hints (9.861) using the diagnostic and its source text without changing error codes or JSON schema.
+pub fn enrich(d:Diag,src:Source)->Diag{
+var out=d
+if d.code=="E0400"{
+let parts=d.msg.split("`")
+if parts.len()==5 and parts[0]=="mismatched types: expected "{
+let exp=parts[1]
+let got=parts[3]
+if exp=="time.Duration"and is_int_ty_name(got){
+add_note_once(mut out,"build a `time.Duration` from an integer with `time.Duration.from_millis(n)` (or `from_secs(n)`)")
+}else if is_int_ty_name(exp)and got=="time.Duration"{
+add_note_once(mut out,"convert `time.Duration` to an integer with `.millis()` (or `.secs()`); build one with `time.Duration.from_millis(n)`")
+}else if exp.starts_with("Res[")and not exp.starts_with("Res[Opt[")and got.starts_with("Opt["){
+if out.fixes.len()==2 and out.fixes[0].text=="ok("and out.fixes[1].text==")"{
+out.fixes=[]
+}
+let hint=if src.slice(d.lo,d.hi).contains("parse_int("){"`parse_int()` returns `Opt[Int]` (not `Res`): convert with `.ok_or(error)`"}else{"convert `Opt` to `Res` with `.ok_or(error)` (not `ok(...)`)"}
+replace_note(mut out,"wrap the value: `ok(...)` (or `err(...)` for a failure)",hint)
+}
+}
+}else if d.code=="E0200"and d.fixes.is_empty()and d.msg.starts_with("unknown name `"){
+let parts=d.msg.split("`")
+if parts.len()>=2{
+let name=parts[1]
+let mp=own_pkg_mod(name,src.parts)
+if mp!=""{
+replace_note(mut out,"if this is a module, import it with `use`","`{name}` is a module of this package: add `use pkg.{mp}` at the top of the file")
+}
+}
+}else if d.code=="E0404"and d.msg.starts_with("`todo` takes 0 arguments"){
+add_note_once(mut out,"`todo()` takes no arguments; for a message use `panic(\"...\")`")
+}else if d.code=="E0433"and d.msg.contains("on an `Opt`"){
+if src.slice(d.lo,d.hi).contains("parse_int("){
+replace_note(mut out,"convert explicitly: `x.ok_or(error)?`","`parse_int()` returns `Opt[Int]` (not `Res`): convert with `.ok_or(error)?`")
+}
+}else if d.code=="E0409"and(d.msg=="enum `Opt` has no variant `ok`"or d.msg=="enum `Opt` has no variant `err`"){
+let back=if d.lo>200{d.lo-200}else{0}
+if src.slice(back,d.lo).contains("parse_int("){
+add_note_once(mut out,"`parse_int()` returns `Opt[Int]` (`some`/`none`), not `Res` (`ok`/`err`)")
+}else{
+add_note_once(mut out,"`Opt` uses `some(x)` and `none`; `ok`/`err` are variants of `Res`")
+}
+}else if d.code=="E0489"{
+let pref="cannot infer the type of this expression: "
+if d.msg.starts_with(pref){
+let ex=expr_snippet(src,d.lo,d.hi)
+if ex!=""{
+out.msg="cannot infer the type of `{ex}`: {d.msg.byte_slice(pref.byte_len(),d.msg.byte_len())}"
+}
+}
+}
+if has_tyvar_num(out.msg)and d.hi>d.lo{
+let ex=expr_snippet(src,d.lo,d.hi)
+if ex!=""and not out.msg.contains(ex){
+add_note_once(mut out,"unresolved type at expression `{ex}`: add a type annotation where it is created")
+}
+}
+out
+}
 /// The diagnostics as `siq check` prints them.
 pub fn render_human(diags:List[Diag],src:Source)->Str{
 var s=src
 var out:List[Str]=[]
-for d in diags{
+for d0 in diags{
+let d=enrich(d0,s)
 let at=s.locate(d.lo)
 let sev=if d.warning{"warning"}else{"error"}
 out.push("{sev}[{d.code}]: {d.msg}\n  --> {at.0}:{at.1}:{at.2}\n")
@@ -542,7 +681,8 @@ if d.warning{
 ordered.push(d)
 }
 }
-for d in ordered{
+for d0 in ordered{
+let d=enrich(d0,s)
 let at=s.locate(d.lo)
 let warn=if d.warning{" (warning)"}else{""}
 var line="{at.0}:{at.1}:{at.2} {d.code}{warn} {d.msg.replace("\n", " ")}"
@@ -621,8 +761,9 @@ out.push(d)
 out
 }
 /// One diagnostic as a JSON object (a record of `diagnostics`).
-pub fn json_record(d:Diag,src:Source)->Str{
+pub fn json_record(d0:Diag,src:Source)->Str{
 var s=src
+let d=enrich(d0,s)
 var out:List[Str]=[]
 let at=s.locate(d.lo)
 let end=s.locate(if d.hi>d.lo{d.hi}else{d.lo})

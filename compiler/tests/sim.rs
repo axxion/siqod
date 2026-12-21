@@ -766,3 +766,25 @@ fn select_is_a_draw_under_sim_only() {
     let three = sim(&dir, "select_order.sq", &["--filter", "a draw among three ready channels", "--sim-runs", "200"]);
     assert_eq!(three.status, 1, "{}{}", three.stdout, three.stderr);
 }
+
+/// 9.861: a `--sim` failure on a test without `@sim(clean)` hints `@sim(clean)`, and touching the real fs hints `fs.memory()`.
+#[test]
+fn sim_failure_hints_clean_and_real_fs_hints_fs_memory() {
+    let fixture = "use std.fs\ntest \"fixed\" {\n    with fs = fs.memory() {\n        let r = fs.write_text(\"a.txt\", \"hi\")\n        assert r.is_ok()\n    }\n}\n";
+    let dir1 = common::program("sim_clean_hint.sq", fixture);
+    let fail = sim(&dir1, "sim_clean_hint.sq", &[]);
+    assert_eq!(fail.status, 1, "{}{}", fail.stdout, fail.stderr);
+    assert!(fail.stdout.contains("@sim(clean)"), "{}", fail.stdout);
+    let clean = format!("@sim(clean)\n{}", fixture.replacen("use std.fs\n", "", 1));
+    let dir1b = common::program("sim_clean_ok.sq", &format!("use std.fs\n{clean}"));
+    let ok = sim(&dir1b, "sim_clean_ok.sq", &[]);
+    assert_eq!(ok.status, 0, "{}{}", ok.stdout, ok.stderr);
+    let real_fs = "use std.fs\ntest \"disk\" {\n    let r = fs.read_text(\"missing.txt\")\n    assert r.is_err()\n}\n";
+    let dir2 = common::program("sim_fs_hint.sq", real_fs);
+    let fs_fail = sim(&dir2, "sim_fs_hint.sq", &[]);
+    assert_eq!(fs_fail.status, 1, "{}{}", fs_fail.stdout, fs_fail.stderr);
+    assert!(fs_fail.stdout.contains("fs.memory()"), "{}", fs_fail.stdout);
+    let _ = std::fs::remove_dir_all(&dir1);
+    let _ = std::fs::remove_dir_all(&dir1b);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
