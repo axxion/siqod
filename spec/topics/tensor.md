@@ -49,7 +49,7 @@ views    view(shape)  reshape(shape)  transpose(a0, a1)  t()  permute(axes)
 ```
 
 - `SliceSpec`: `SliceSpec.all()`, `SliceSpec.range(start, stop)`, `SliceSpec.stepped(start, stop, step)`.
-- `view` requires contiguity (`NonContiguousReshape` otherwise); `reshape` is zero-copy when contiguous and copies otherwise, and supports one `-1` inferred dimension.
+- `view` requires contiguity (`NonContiguousReshape` otherwise); `reshape` is zero-copy when contiguous and copies otherwise, and supports one `-1` inferred dimension (a product of dimensions that overflows `Int` is `SizeOverflow`). `arange` never overflows and refuses more than 2^31 elements (`SizeOverflow`).
 - `transpose`, `t`, `permute`, `squeeze`, `unsqueeze`, `slice`, `slice_axis`, `select`, and `broadcast_to` (stride 0) share the underlying `data` without copying.
 - `offset`, `ndim`, `numel`, `is_empty`, `is_contiguous`, `get`, and `item` are `!noalloc!nopanic`.
 

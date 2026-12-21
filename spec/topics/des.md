@@ -36,7 +36,7 @@ fn main() {
 ## Event queue, time, and processes
 
 - **Constructors**: `des.new(seed)` starts at `now() == 0`; `des.with_cycle(seed, period_ns)` also enables cycle mode (`period_ns > 0`).
-- **Scheduling**: `schedule(at_ns, action)`, `delay(dt_ns, action)`, `spawn(name, action) -> pid`, `spawn_at(name, at_ns, action) -> pid`, `cancel(event_seq) -> Bool`. Scheduling in the past or with `dt_ns < 0` panics.
+- **Scheduling**: `schedule(at_ns, action)`, `delay(dt_ns, action)`, `spawn(name, action) -> pid`, `spawn_at(name, at_ns, action) -> pid`, `cancel(event_seq) -> Bool` (true only for a queued event, false for one that already ran). Scheduling in the past or with `dt_ns < 0` panics; a time (`now + dt`, a timeout, `cycles * period`) that does not fit `Int` stops at `Int.max`.
 - **Tie-breaking**: events are ordered by `(time_ns, seq)` in a min-heap (`std.heap`). Two events scheduled for the same `time_ns` execute in the exact order they were scheduled.
 - **Run and stop**: `step() -> Bool`, `run()`, `run_until(end_ns)` (advances `now()` to `end_ns` when not stopped), `run_events(max_events)`, `run_until_cond(|sim| ...)`, `stop()`, `resume()`, `is_stopped()`.
 - **Cycle mode**: `set_cycle_period(period_ns)`, `cycle_period()`, `cycle()`, `delay_cycles(n, action)`, `step_cycle() -> events`, `run_cycles(n)`.

@@ -1,0 +1,120 @@
+// Limits of `std.des`: the clock never overflows (a time that does not fit stops at `Int.max`), and `cancel` is `true` only for a
+// queued event and leaves nothing behind for one that is gone.
+use std.des
+test"delay and delay_cycles stop at the end of virtual time instead of overflowing"{
+var s=des.new(1)
+let _a=s.schedule(1,|mut _sim|{ })
+assert s.step()
+assert s.now()==1
+// 1 + Int.max does not fit: the event is queued at Int.max.
+let seq=s.delay(9223372036854775807,|mut sim|{ sim.inc("end",1) })
+assert s.pending_events()==1
+assert s.cancel(seq)
+assert s.pending_events()==1
+assert not s.step()
+assert s.pending_events()==0
+assert s.count("end")==0
+// Runs at Int.max when it is not cancelled.
+let _b=s.delay(9223372036854775807,|mut sim|{ sim.inc("end",1) })
+s.run()
+assert s.now()==9223372036854775807
+assert s.count("end")==1
+// A sum that fits is exact, at the very edge too.
+var t=des.new(2)
+let _c=t.delay(9223372036854775806,|mut sim|{ sim.inc("edge",1) })
+t.run()
+assert t.now()==9223372036854775806
+assert t.count("edge")==1
+// The cycle forms: cycles * period does not fit.
+var c=des.with_cycle(3,1000)
+let _d=c.delay_cycles(9223372036854775807,|mut sim|{ sim.inc("cyc",1) })
+let _e=c.delay_cycles(1000,|mut sim|{ sim.inc("cyc2",1) })
+c.run_until(10000000)
+assert c.count("cyc2")==1
+assert c.count("cyc")==0
+assert c.pending_events()==1
+c.run()
+assert c.count("cyc")==1
+assert c.now()==9223372036854775807
+// step_cycle at the end of time: (now / period + 1) * period does not fit, and the call does not panic.
+var e=des.with_cycle(4,4611686018427387904)
+e.run_until(9223372036854775807)
+assert e.step_cycle()==0
+assert e.now()==9223372036854775807
+// The timeout of a resource wait: now + Int.max does not fit either, and the wait is served by a release, so the timeout
+// event (queued at Int.max) is cancelled and the clock stays where it is.
+var r=des.new(5)
+let res=r.add_resource("r",1)
+r.acquire(res,|mut sim|{ sim.inc("first",1) })
+r.acquire_timeout(res,0,9223372036854775807,|mut sim,got|{ sim.inc(if got{"got"}else{"timeout"},1) })
+r.run_until(1000)
+assert r.count("first")==1
+r.release(res)
+r.run()
+assert r.count("got")==1
+assert r.count("timeout")==0
+assert r.now()==1000
+}
+test"cancel is true only for a queued event, and no stale entry is kept"{
+var s=des.new(7)
+let seq=s.schedule(0,|mut _sim|{ })
+assert s.step()
+assert s.events_executed()==1
+// The reviewer's case: the event ran, so it is no longer pending.
+assert not s.cancel(seq)
+// A second cancel of a gone event, a negative ID and an ID that was never issued.
+assert not s.cancel(seq)
+assert not s.cancel(-1)
+assert not s.cancel(1000)
+// A queued event: the first cancel is true, the second false, and the queue drops it silently.
+let a=s.schedule(10,|mut sim|{ sim.inc("a",1) })
+let b=s.schedule(10,|mut sim|{ sim.inc("b",1) })
+assert s.cancel(a)
+assert not s.cancel(a)
+s.run()
+assert s.count("a")==0
+assert s.count("b")==1
+// Both are gone now: nothing can be cancelled any more (an old cancel used to be `true` and stay in the set for good).
+assert not s.cancel(a)
+assert not s.cancel(b)
+// A cancelled event discarded by `run_until` is gone as well.
+let c=s.schedule(20,|mut sim|{ sim.inc("c",1) })
+assert s.cancel(c)
+s.run_until(30)
+assert not s.cancel(c)
+assert s.count("c")==0
+// Many executed events cancelled afterwards: always false.
+var n=0
+var ids:List[Int]=[]
+for i in 0..200{
+ids.push(s.schedule(40+i,|mut sim|{ sim.inc("many",1) }))
+}
+s.run()
+for id in ids{
+if s.cancel(id){
+n+=1
+}
+}
+assert n==0
+assert s.count("many")==200
+}
+test"a resource waiter served before its timeout cancels the timeout event"{
+var s=des.new(9)
+let res=s.add_resource("r",1)
+s.acquire(res,|mut sim|{ sim.inc("first",1) })
+s.acquire_timeout(res,0,1000,|mut sim,got|{ sim.inc(if got{"second_got"}else{"second_timeout"},1) })
+s.run_until(10)
+s.release(res)
+s.run()
+assert s.count("first")==1
+assert s.count("second_got")==1
+assert s.count("second_timeout")==0
+// The other way: the timeout fires first, then the release finds the waiter gone and nothing is left to cancel.
+var t=des.new(10)
+let r2=t.add_resource("r",1)
+t.acquire(r2,|mut sim|{ sim.inc("first",1) })
+t.acquire_timeout(r2,0,50,|mut sim,got|{ sim.inc(if got{"second_got"}else{"second_timeout"},1) })
+t.run()
+assert t.count("second_timeout")==1
+assert t.pending_events()==0
+}

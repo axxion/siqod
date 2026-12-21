@@ -13,8 +13,10 @@ const FILES: &[(&str, usize, usize)] = &[
     ("tensor_ops.sq", 4, 4),
     ("tensor_matmul_einsum.sq", 4, 4),
     ("tensor_prop.sq", 5, 0),
+    ("tensor_limits.sq", 3, 3),
     ("des_core.sq", 8, 8),
     ("des_models.sq", 4, 4),
+    ("des_limits.sq", 3, 3),
     ("des_queueing.sq", 2, 2),
 ];
 
