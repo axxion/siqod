@@ -4,7 +4,7 @@
 use pkg.interp
 use pkg.tyctx
 use pkg.types
-/// Cases run per property.
+/// Cases run per property (`siq test --cases N`).
 pub const CASES=100
 // Candidate inputs tried while shrinking.
 const SHRINK_BUDGET=2000
@@ -75,6 +75,7 @@ h
 struct Gen{
 cx:tyctx.Cx
 state:Int
+wide:Bool
 // A `fuzz` block's input: the words come from these bytes (read little-endian, zeros after the end) instead of the generator.
 feeding:Bool
 fed:List[Int]
@@ -136,6 +137,10 @@ ok(out)
 fn value(mut self,t:types.Ty,size:Int)->Res[interp.Rv,Str]{
 match t{
 TInt(it)=>{
+// Past the first `CASES` (`--cases`): every second integer is any value of its type, so that an error in a high bit is met.
+if self.wide and self.one_in(2){
+return ok(any_int(self.next(),it))
+}
 if it==types.IntTy.U64{
 if self.one_in(10){
 let k=self.below(5)
@@ -238,6 +243,20 @@ ok(interp.Rv.RVariant(i,fields))
 _=>err("cannot generate values of type `{self.cx.show(t)}`")
 }
 }
+}
+// The word `w` as a value of the type `it`.
+fn any_int(w:Int,it:types.IntTy)->interp.Rv{
+let x=match it{
+I8=>((w&255)^128)-128
+I16=>((w&65535)^32768)-32768
+I32=>((w&LOW32)^2147483648)-2147483648
+I64=>w
+U8=>w&255
+U16=>w&65535
+U32=>w&LOW32
+U64=>return interp.mk_unsigned(w)
+}
+interp.Rv.RInt(x)
 }
 fn clamp(x:Int,lo:Int,hi:Int)->Int{
 if x<lo{lo}else if x>hi{hi}else{x}
@@ -381,7 +400,27 @@ a==b
 }
 fn int_shrinks(x:Int,it:types.IntTy)->List[interp.Rv]{
 let bounds=int_range(it)
-var cands:List[Int]=[0,x/2,x-(if x>0{1}else{-1})]
+var cands:List[Int]=[0,x/2]
+// A large value: without one of its bits (from the top), then closer to it by halves of the distance, so that an error that hangs on
+// one bit, or on a threshold far from 0, shrinks to the smallest value within the budget.
+if(x>1000 or x< -1000)and x!=-9223372036854775807-1{
+let m=if x<0{-x}else{x}
+var b=62
+while b>=0{
+if(m>>b)&1==1 and m!=(1<<b){
+let c=m-(1<<b)
+cands.push(if x<0{-c}else{c})
+}
+b-=1
+}
+var k=2
+while m>>k>0{
+let c=m-(m>>k)
+cands.push(if x<0{-c}else{c})
+k+=1
+}
+}
+cands.push(x-(if x>0{1}else{-1}))
 if x<0 and x!=bounds.0 and x!=-9223372036854775807-1{
 cands.push(-x)
 }
@@ -438,6 +477,14 @@ RBig(p)=>{
 // A `U64` above the largest `Int`: half of it, and one less.
 out.push(interp.Rv.RInt(0))
 out.push(interp.Rv.RInt(lsr(p,1)))
+var b=62
+while b>=0{
+if(p>>b)&1==1{
+out.push(interp.mk_unsigned(p&(-1^(1<<b))))
+}
+b-=1
+}
+out.push(interp.Rv.RInt(p&9223372036854775807))
 if p==-9223372036854775807-1{
 out.push(interp.Rv.RInt(9223372036854775807))
 }else{
@@ -582,12 +629,16 @@ out
 pub struct Outcome{
 pub failure:Opt[Str]
 pub cases:Int
+// The failing input as the lines of its file (8.10), empty when nothing is to be saved (no failure, or a saved input failed).
+pub found:Str
+// The saved input that failed (its name in `saved`), empty when the failure is a generated case.
+pub from:Str
 }
 /// The arguments of a `fuzz` block from its input `data` (bytes, 0 to 255): a `Bytes` parameter is the rest of the input (a
 /// length byte first when more parameters follow), a `Str` the same as text (UTF-8 when it is valid, else one character a
 /// byte), every other type is generated from the next bytes as a `prop` generates it, empty input being the smallest value.
 pub fn fuzz_args(cx:tyctx.Cx,tys:List[types.Ty],data:List[Int])->Res[List[interp.Rv],Str]{
-var g=Gen{cx:cx,state:0,feeding:true,fed:data,fed_at:0}
+var g=Gen{cx:cx,state:0,wide:false,feeding:true,fed:data,fed_at:0}
 var out:List[interp.Rv]=[]
 var at=0
 for i in 0..tys.len(){
@@ -655,17 +706,302 @@ ok(_)=>none
 err(m)=>some(m)
 }
 }
-/// Run the property `name` (function `fid` with parameters `params`) over `CASES` generated inputs; on failure,
-/// shrink the input and report it. `template` is an interpreter to copy for each call.
-pub fn run(mut template:interp.Interp,name:Str,fid:Int,params:List[Str])->Outcome{
+// ---------------------------------------------------------------- saved inputs (8.10)
+// A saved input is a line a parameter, of words: `i N` (an integer), `b N` (a `U64` above the largest `Int`), `f BITS`, `T`, `F`, `c N`,
+// `s HEX` (the bytes of a text), `u`, `a N ...` (the fields of a tuple or struct), `l N ...` (a list), `v VARIANT N ...`. Lines of `#` are comments.
+const HEX="0123456789abcdef"
+fn encode(v:interp.Rv,mut out:List[Str]){
+match v{
+RInt(x)=>{
+out.push("i")
+out.push("{x}")
+}
+RBig(x)=>{
+out.push("b")
+out.push("{x}")
+}
+RFloat(x)=>{
+out.push("f")
+out.push("{x.bits()}")
+}
+RBool(b)=>out.push(if b{"T"}else{"F"})
+RChar(c)=>{
+out.push("c")
+out.push("{c}")
+}
+RStr(s)=>{
+var hex:List[Str]=["x"]
+for i in 0..s.byte_len(){
+let b=s.byte_at(i)
+hex.push(HEX.byte_slice(b>>4,(b>>4)+1))
+hex.push(HEX.byte_slice(b&15,(b&15)+1))
+}
+out.push("s")
+out.push(Str.join_all(hex))
+}
+RUnit=>out.push("u")
+RAgg(xs)=>{
+out.push("a")
+out.push("{xs.len()}")
+for x in xs{
+encode(x,mut out)
+}
+}
+RList(xs)=>{
+out.push("l")
+out.push("{xs.len()}")
+for x in xs{
+encode(x,mut out)
+}
+}
+RVariant(i,xs)=>{
+out.push("v")
+out.push("{i}")
+out.push("{xs.len()}")
+for x in xs{
+encode(x,mut out)
+}
+}
+_=>out.push("?")
+}
+}
+fn hex_digit(b:Int)->Int{
+if b>=48 and b<=57{b-48}else if b>=97 and b<=102{b-87}else{-1}
+}
+fn number(words:List[Str],mut at:Int)->Opt[Int]{
+if at>=words.len(){
+return none
+}
+let n=words[at].parse_int()
+at+=1
+n
+}
+fn many(words:List[Str],mut at:Int,depth:Int)->Opt[List[interp.Rv]]{
+let n=number(words,mut at)?
+if n<0 or n>words.len(){
+return none
+}
+var out:List[interp.Rv]=[]
+for _i in 0..n{
+out.push(decode(words,mut at,depth+1)?)
+}
+some(out)
+}
+fn decode(words:List[Str],mut at:Int,depth:Int)->Opt[interp.Rv]{
+if at>=words.len()or depth>64{
+return none
+}
+let w=words[at]
+at+=1
+if w=="i"{
+some(interp.Rv.RInt(number(words,mut at)?))
+}else if w=="b"{
+some(interp.Rv.RBig(number(words,mut at)?))
+}else if w=="f"{
+some(interp.Rv.RFloat(Float.from_bits(number(words,mut at)?)))
+}else if w=="T"{
+some(interp.Rv.RBool(true))
+}else if w=="F"{
+some(interp.Rv.RBool(false))
+}else if w=="c"{
+some(interp.Rv.RChar(number(words,mut at)?))
+}else if w=="s"{
+if at>=words.len()or not words[at].starts_with("x")or words[at].byte_len()%2!=1{
+return none
+}
+let h=words[at]
+at+=1
+var bytes:List[Int]=[]
+var i=1
+while i<h.byte_len(){
+let hi=hex_digit(h.byte_at(i))
+let lo=hex_digit(h.byte_at(i+1))
+if hi<0 or lo<0{
+return none
+}
+bytes.push(hi*16+lo)
+i+=2
+}
+some(interp.Rv.RStr(interp.utf8_text(bytes)?))
+}else if w=="u"{
+some(interp.Rv.RUnit)
+}else if w=="a"{
+some(interp.Rv.RAgg(many(words,mut at,depth)?))
+}else if w=="l"{
+some(interp.Rv.RList(many(words,mut at,depth)?))
+}else if w=="v"{
+let i=number(words,mut at)?
+some(interp.Rv.RVariant(i,many(words,mut at,depth)?))
+}else{
+none
+}
+}
+// Whether a value read from a file is one of the type `t`: a file written before the parameters changed is not.
+fn fits(cx:tyctx.Cx,v:interp.Rv,t:types.Ty)->Bool{
+match t{
+TInt(it)=>match v{
+RInt(x)=>x>=int_range(it).0 and x<=int_range(it).1
+RBig(x)=>it==types.IntTy.U64 and x<0
+_=>false
+}
+TFloat(_)=>match v{
+RFloat(_)=>true
+_=>false
+}
+TBool=>match v{
+RBool(_)=>true
+_=>false
+}
+TChar=>match v{
+RChar(c)=>(c>=0 and c<55296)or(c>57343 and c<=1114111)
+_=>false
+}
+TStr=>match v{
+RStr(_)=>true
+_=>false
+}
+TUnit=>match v{
+RUnit=>true
+_=>false
+}
+TTuple(ts)=>match v{
+RAgg(xs)=>all_fit(cx,xs,ts)
+_=>false
+}
+TBuiltin(_,args)=>match v{
+RList(xs)=>{
+for x in xs{
+if not fits(cx,x,args[0]){
+return false
+}
+}
+true
+}
+_=>false
+}
+TAdt(id,args)=>{
+let def=cx.adts[id]
+let m=adt_map(def,args)
+match def.kind{
+StructKind(fs)=>match v{
+RAgg(xs)=>{
+if def.item.is_some()and(def.name=="Map"or def.name=="Set"){
+return table_fits(cx,xs,args,def.name=="Map")
+}
+all_fit(cx,xs,fs.map(|f|sub(f.ty,m)))
+}
+_=>false
+}
+EnumKind(vs)=>match v{
+RVariant(i,xs)=>i>=0 and i<vs.len()and all_fit(cx,xs,vs[i].fields.map(|f|sub(f.ty,m)))
+_=>false
+}
+}
+}
+_=>false
+}
+}
+fn all_fit(cx:tyctx.Cx,xs:List[interp.Rv],ts:List[types.Ty])->Bool{
+if xs.len()!=ts.len(){
+return false
+}
+for i in 0..xs.len(){
+if not fits(cx,xs[i],ts[i]){
+return false
+}
+}
+true
+}
+// A `Map` is its sorted keys, its values and an empty table; a `Set` its sorted keys and the table.
+fn table_fits(cx:tyctx.Cx,xs:List[interp.Rv],args:List[types.Ty],is_map:Bool)->Bool{
+if xs.len()!=(if is_map{3}else{2}){
+return false
+}
+var n=0
+match xs[0]{
+RList(keys)=>{
+n=keys.len()
+for i in 0..keys.len(){
+if not fits(cx,keys[i],args[0])or(i>0 and interp.cmp_vals(keys[i-1],keys[i])>=0){
+return false
+}
+}
+}
+_=>return false
+}
+if is_map{
+match xs[1]{
+RList(values)=>{
+if values.len()!=n{
+return false
+}
+for x in values{
+if not fits(cx,x,args[1]){
+return false
+}
+}
+}
+_=>return false
+}
+}
+match xs[xs.len()-1]{
+RList(table)=>table.is_empty()
+_=>false
+}
+}
+// The arguments a saved file holds, or `none` when it is not an input of these parameter types.
+fn saved_args(cx:tyctx.Cx,tys:List[types.Ty],text:Str)->Opt[List[interp.Rv]]{
+var out:List[interp.Rv]=[]
+for raw in text.split("\n"){
+let line=raw.trim()
+if line==""or line.starts_with("#"){
+continue
+}
+let words=line.split(" ")
+var at=0
+let v=decode(words,mut at,0)?
+if at!=words.len()or out.len()>=tys.len()or not fits(cx,v,tys[out.len()]){
+return none
+}
+out.push(v)
+}
+if out.len()!=tys.len(){
+return none
+}
+some(out)
+}
+fn shown_args(template:interp.Interp,params:List[Str],args:List[interp.Rv],tys:List[types.Ty])->Str{
+var shown:List[Str]=[]
+for k in 0..params.len(){
+if k<args.len()and k<tys.len(){
+shown.push("{params[k]} = {template.show_nested(args[k], tys[k])}")
+}
+}
+shown.join(", ")
+}
+/// Run the property `name` (function `fid` with parameters `params`): first the saved inputs `saved` (name and text of each file), then
+/// `cases` generated ones; a failing generated input is shrunk and reported. `template` is an interpreter to copy for each call.
+pub fn run(mut template:interp.Interp,name:Str,fid:Int,params:List[Str],cases:Int,saved:List[(Str,Str)])->Outcome{
 let tys=template.funcs[fid].params
-var g=Gen{cx:template.cx,state:seed(name),feeding:false,fed:[],fed_at:0}
-for case in 0..CASES{
+for file in saved{
+match saved_args(template.cx,tys,file.1){
+some(args)=>{
+match trap_of(mut template,fid,args){
+none=>{}
+some(trap)=>return Outcome{failure:some("falsified by {shown_args(template, params, args, tys)} (saved input): {trap}"),cases:0,found:"",from:file.0}
+}
+}
+none=>return Outcome{failure:some("a saved input does not fit the parameters of this property (they changed): delete it, or restore them"),cases:0,found:"",from:file.0}
+}
+}
+var g=Gen{cx:template.cx,state:seed(name),wide:false,feeding:false,fed:[],fed_at:0}
+for case in 0..cases{
 var args:List[interp.Rv]=[]
+g.wide=case>=CASES
 for t in tys{
-match g.value(t,case){
+match g.value(t,case%CASES){
 ok(v)=>args.push(v)
-err(msg)=>return Outcome{failure:some(msg),cases:case}
+err(msg)=>return Outcome{failure:some(msg),cases:case,found:"",from:""}
 }
 }
 match trap_of(mut template,fid,args){
@@ -704,15 +1040,16 @@ none=>{}
 i+=1
 }
 }
-var shown:List[Str]=[]
-for k in 0..params.len(){
-if k<current.len()and k<tys.len(){
-shown.push("{params[k]} = {template.show_nested(current[k], tys[k])}")
+let shown=shown_args(template,params,current,tys)
+var lines=["# saved by `siq test`: the input that falsified the property; replayed first on every run. Delete the file to forget it.","# {shown.replace("\n", " ")}"]
+for v in current{
+var words:List[Str]=[]
+encode(v,mut words)
+lines.push(words.join(" "))
+}
+return Outcome{failure:some("falsified by {shown} (case {case+1}, {steps} shrinks): {trap}"),cases:case+1,found:"{lines.join("\n")}\n",from:""}
 }
 }
-return Outcome{failure:some("falsified by {shown.join(", ")} (case {case+1}, {steps} shrinks): {trap}"),cases:case+1}
 }
-}
-}
-Outcome{failure:none,cases:CASES}
+Outcome{failure:none,cases:cases,found:"",from:""}
 }

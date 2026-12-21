@@ -409,7 +409,8 @@ fn test_prints_what_was_recorded() {
         std::fs::copy(f, own.join(&name)).unwrap();
         let mut out = vec![];
         for extra in [&[][..], &["--json"], &["--no-opt"]] {
-            let mut args = vec!["test", name.as_str()];
+            // `--no-save`: a failing property would leave its input for the next run here to replay (8.10).
+            let mut args = vec!["test", name.as_str(), "--no-save"];
             args.extend_from_slice(extra);
             let o = siq(&own, &args);
             out.push((format!("{} {}", rel(f), extra.join(" ")).trim_end().to_string(), shown_test(&o, &own)));
