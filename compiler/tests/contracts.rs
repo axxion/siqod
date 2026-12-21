@@ -1582,3 +1582,47 @@ fn index_shr(i: Int) -> Int
     assert!(why("shl_i8_wraps").contains("x = 100"), "{}", why("shl_i8_wraps"));
     assert!(why("and_le_wrong").contains("x = -1"), "{}", why("and_le_wrong"));
 }
+
+/// A program in which a contract fails when it runs: the prover must not call it proved (the test would go, and the program
+/// would print a wrong number), and the run must stop at it.
+fn near_miss(src: &str, f: &str, kind: &str) {
+    let (vs, errs) = verdicts(src);
+    assert!(errs.is_empty(), "{f}: {errs:?}\n{src}");
+    assert_ne!(status(&vs, f, kind, 1), "proved", "{src}");
+    let dir = common::program("t.sq", src);
+    let o = common::siq_in(&dir, &["run", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(o.status != 0 && o.stderr.contains(&format!("{kind} #1 of `{f}` failed")), "{src}\n{}\n{}", o.stdout, o.stderr);
+}
+
+#[test]
+fn a_local_changed_by_a_call_inside_an_expression_that_is_not_followed_is_unknown() {
+    let bump = "fn bump(mut n: Int) -> Int {\n    n = -5\n    0\n}\nstruct P {\n    a: Int\n}\n";
+    for body in [
+        "    print(bump(mut n) + 1)\n",
+        "    print(\"v {bump(mut n)}\")\n",
+        "    var xs = [0]\n    xs.push(bump(mut n))\n    print(xs.len())\n",
+        "    let z = [bump(mut n)]\n    print(z.len())\n",
+        "    var p = P { a: 0 }\n    p.a = bump(mut n)\n    print(p.a)\n",
+        "    var xs = [0, 0]\n    xs[0] = bump(mut n)\n    print(xs.len())\n",
+        "    let xs = [3, 4, 5]\n    print(xs[bump(mut n)])\n",
+    ] {
+        let src = format!("{bump}fn f() -> Int\n    ensures |r| r > 0\n{{\n    var n = 1\n{body}    n\n}}\nfn main() {{\n    print(f())\n}}\n");
+        near_miss(&src, "f", "ensures");
+    }
+    // What a call proves inside the same expression must not rest on the value another call changed.
+    near_miss(
+        &format!("{bump}fn needs(k: Int) -> Int\n    requires k > 0\n{{\n    k\n}}\nfn two(a: Int, b: Int) -> Int {{\n    a + b\n}}\nfn main() {{\n    var n = 1\n    print(two(bump(mut n), needs(n)))\n}}\n"),
+        "needs",
+        "requires",
+    );
+}
+
+#[test]
+fn what_the_condition_of_a_while_loop_changes_is_unknown_in_and_after_the_loop() {
+    near_miss(
+        "fn dec(mut n: Int) -> Bool {\n    n -= 1\n    n > 0\n}\nfn f() -> Int\n    ensures |r| r == 3\n{\n    var n = 3\n    while dec(mut n) {\n        break\n    }\n    n\n}\nfn main() {\n    print(f())\n}\n",
+        "f",
+        "ensures",
+    );
+}
