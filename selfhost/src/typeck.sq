@@ -1147,7 +1147,8 @@ self.text_number_patch(mut d,e,expected,found)
 }else if self.underscore_params(e)>=2{
 let n=self.underscore_params(e)
 d.note("each `_` in a call argument is a new parameter, so this closure takes {n}; to use one value more than once name it: `xs.map(|x| x * x)`")
-}else if es.starts_with("Opt[")and not fsh.starts_with("Opt[")and fsh!="_"{
+}else if es.starts_with("Opt[")and not fsh.starts_with("Opt[")and not fsh.starts_with("Res[")and fsh!="_"{
+// (never `some(ok(x))`: a `Res` where an `Opt` is wanted is another mistake, and `siq fix` would apply the wrap)
 d.fix(e.span.lo,e.span.lo,"some(")
 d.fix(e.span.hi,e.span.hi,")")
 d.note("wrap the value: `some(...)`")
@@ -2369,6 +2370,10 @@ match def.kind{
 EnumKind(vs)=>{
 let sp=path[path.len()-1].span
 var d=diag.error("E0409",sp.lo,sp.hi,"enum `{def.name}` has no variant `{vname}`")
+// A guess: the `Res` may hold an error enum of the program with a variant of that name; only a bare arm is rewritten.
+if def.name=="Res"and vname=="TimedOut"and span.hi==sp.hi{
+d.guess_fix(sp.lo,sp.hi,"err(_)")
+}
 match resolver.suggest(vname,vs.map(|v|v.name)){
 some(sg)=>d.guess_fix(sp.lo,sp.hi,sg)
 none=>d.note("variants: {vs.map(|v|v.name).join(", ")}")
@@ -2787,7 +2792,7 @@ self.fresh()
 }
 _=>{
 let sh=self.show(t)
-self.err("E0414",e.span.lo,e.span.hi,"`?` needs an `Opt` or `Res` value, found `{sh}`")
+self.bad_try(e.span,sh)
 types.Ty.TError
 }
 }
@@ -3819,7 +3824,7 @@ if types.is_mut_arg(params[i]){
 lent=true
 }
 }
-if args.len()<params.len()and not lent{
+if args.len()<params.len()and not lent and fname!="cli.parse"and fname!="cli.try_parse"{
 var text=""
 var specs:List[(Str,Str)]=[]
 for i in args.len()..params.len(){
@@ -5011,9 +5016,12 @@ d.note("names with `{name}` in them: {parts.join(", ")}")
 fn unknown_member(mut self,name:ast.Ident,what:Str,cands:List[Str],param:Opt[types.Ty]){
 // A literal that has no type yet is named by the type it gets by default (`List[Int]`, not `List[{integer}]`).
 var d=diag.error("E0425",name.span.lo,name.span.hi,"{what.replace("\{integer}","Int").replace("\{float}","Float")} `{name.name}`")
-let borrowed=match limit_alias(name.name){
+let borrowed=match library_alias(what,name.name){
+some(al)=>some(al)
+none=>match limit_alias(name.name){
 some(al)=>if cands.contains(al){some(al)}else{self.borrowed_name(name.name,cands)}
 none=>self.borrowed_name(name.name,cands)
+}
 }
 match if borrowed.is_some(){borrowed}else{resolver.suggest(name.name,cands)}{
 some(sg)=>d.guess_fix(name.span.lo,name.span.hi,sg)
@@ -6973,6 +6981,14 @@ out
 }
 impl Ck{
 // ------------------------------------------------------------ pending checks
+// `x?` on a value that is no `Opt` or `Res`; a call that returns nothing only needs its `?` taken away (9.898).
+fn bad_try(mut self,span:ast.Span,shown:Str){
+var d=diag.error("E0414",span.lo,span.hi,"`?` needs an `Opt` or `Res` value, found `{shown}`")
+if shown=="()"{
+d.fix(span.hi-1,span.hi,"")
+}
+self.cx.findings.push(d)
+}
 fn check_try(mut self,inner0:types.Ty,ret0:types.Ty,span:ast.Span){
 let inner=self.zonk(inner0)
 let ret=self.zonk(ret0)
@@ -6991,7 +7007,8 @@ TVar(_)=>return
 TError=>return
 TNever=>return
 _=>{
-self.err("E0414",span.lo,span.hi,"`?` needs an `Opt` or `Res` value, found `{self.show(inner)}`")
+let sh=self.show(inner)
+self.bad_try(span,sh)
 return
 }
 }
@@ -9128,6 +9145,16 @@ _=>false
 }
 }
 // `Box[Int]` -> `Box`.
+// The member of a library type that does what a name of another library does (9.898); `what` is the start of the report.
+fn library_alias(what:Str,name:Str)->Opt[Str]{
+if what.starts_with("`cli.Args` has")and["has","contains","is_set","is_present"].contains(name){
+return some("flag")
+}
+if what.starts_with("`date.Date` has")and["add","add_seconds","add_secs","plus_seconds","add_duration"].contains(name){
+return some("plus")
+}
+none
+}
 // The spelling of a limit that other languages use (`Int.MIN`, `MAX_VALUE`, `Float.INF`) and the library's own name for it.
 fn limit_alias(name:Str)->Opt[Str]{
 match name.lower(){
@@ -9147,7 +9174,7 @@ none=>shown
 // The source-like text of simple expressions, for suggestions.
 fn src_text(e:ast.Expr)->Str{
 match e.kind{
-Ident(n)=>n
+Ident(n)=>resolver.plain_name(n)
 Field{base,name}=>"{src_text(base)}.{name.name}"
 _=>"..."
 }
