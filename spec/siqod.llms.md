@@ -252,23 +252,23 @@ assert r*r<=n and(r+1)*(r+1)>n
 
 ```
 List[T]:  with_capacity(n)  len()  is_empty()  push(x)  pop() -> Opt[T]  get(i) -> Opt[T]
-          contains(x)  insert(i, x)  remove(i) -> T  set(i, x)  reverse()  sort()  clear()
-          map(f)  filter(f)  any(f)  all(f)  count(f)  fold(init, f)  sum()  join(sep) -> Str  xs[i]
-          first() last() -> Opt[T]  reversed()  enumerate() -> List[(Int, T)]  zip(ys) -> List[(T, U)]  index_of(x)
-          take(n)  drop(n)  chunks(n) -> List[List[T]]  flat_map(f)  for_each(f)  max_by(f)  min_by(f) -> Opt[T]  sort_by(f) = sorted_by(f) -> sorted copy (f: a key `|x| x.age` or a comparator `|a, b| a.age - b.age`)
-          (ordered T) min() max() -> Opt[T]  sorted()  unique()  counts() -> Map[T, Int]
-          (equatable T) runs() -> List[(T, Int)]   (Int, Float) sum()  prod()   List[Str]: ints()  concat()
+    contains(x)  insert(i, x)  remove(i) -> T  set(i, x)  reverse()  sort()  clear()
+    map(f)  filter(f)  any(f)  all(f)  count(f)  fold(init, f)  sum()  join(sep) -> Str  xs[i]
+    first() last() -> Opt[T]  reversed()  enumerate() -> List[(Int, T)]  zip(ys) -> List[(T, U)]  index_of(x)
+    take(n)  drop(n)  chunks(n) -> List[List[T]]  flat_map(f)  for_each(f)  max_by(f)  min_by(f) -> Opt[T]  sort_by(f) = sorted_by(f) -> sorted copy (f: a key `|x| x.age` or a comparator `|a, b| a.age - b.age`)
+    (ordered T) min() max() -> Opt[T]  sorted()  unique()  counts() -> Map[T, Int]
+    (equatable T) runs() -> List[(T, Int)]   (Int, Float) sum()  prod()   List[Str]: ints()  concat()
 Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  trim_start()  trim_end()  strip_prefix(p)  strip_suffix(s) -> Opt[Str]  split(sep) -> List[Str]  lines() (no `\r`, no empty last one)
-          chars() -> List[Char]  rev()  int() (0 for no number)  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)  pad_left(w)  pad_right(w)  zfill(w)
-          starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
+    chars() -> List[Char]  rev()  int() (0 for no number)  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)  pad_left(w)  pad_right(w)  zfill(w)
+    starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
 Char:     is_digit() is_alpha() is_space() is_whitespace() is_upper() is_lower() upper() lower() swapcase() digit() -> Int code() -> Int Char.from_code(n) -> Char Char.try_from_code(n) -> Opt[Char]
 Map[K,V]: Map.new()  len()  m[k] read (panics if absent, not 0: `get(k).unwrap_or(0)`)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
-          remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
+    remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
 Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()
 Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  unwrap_or_default()  is_some()  is_none()  ok_or(e)  map(f)  map_or(d, f)  and_then(f)  unwrap_or_else(f)  filter(f)
 Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  unwrap_err()  is_ok()  is_err()  ok() -> Opt[T]  err()  map(f)  map_or(d, f)  map_err(f)  and_then(f)  unwrap_or_else(f)
 numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str  bin()  hex()
-          Float: abs()  bits()  fixed(n) -> Str  floor()  ceil()  round()  ln()  exp()  powf(y)
+    Float: abs()  bits()  fixed(n) -> Str  floor()  ceil()  round()  ln()  exp()  powf(y)
 ```
 
 Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `abs(n)`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`.
@@ -289,7 +289,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `abs(n)`. A
 | `std.net` | `connect(host, port)`, `listen(host, port)`, `l.accept()`, `c.read_line()`: `siq topic net`/`netplay` |
 | `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))` |
 
-A window (`!ui`): `std.window`, `std.ui`, `siq topic window`. Sound (`!audio`): `siq topic audio`; gamepads: `siq topic input`. Also `std.url`, `base64`, `hash`, `csv`, `date`, `cli`, `log`, `compress`, `png`, `template`, `crypto`, `tls` (`siq topic text`), `regex` (`siq topic regex`); `siq api std.x` lists a module.
+A window (`!ui`): `std.window`, `std.ui`, `siq topic window`. Sound (`!audio`): `siq topic audio`; gamepads: `siq topic input`. Also `std.url`, `base64`, `hash`, `csv`, `date`, `cli`, `log`, `compress`, `png`, `template`, `crypto`, `tls` (`siq topic text`), `regex` (`siq topic regex`), `tensor`, `des` (`siq topic NAME`); `siq api std.x` lists a module.
 
 ## Low level
 

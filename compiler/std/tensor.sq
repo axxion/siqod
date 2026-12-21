@@ -1,0 +1,1925 @@
+// tensor (8.8): CPU n-dimensional tensor primitives for reference AI inference and hardware golden models.
+// Pure Siqod, row-major (C-order) layout, zero-copy views (`slice`, `select`, `transpose`, `permute`, `squeeze`,
+// `unsqueeze`, `broadcast_to`, `view`), broadcasting elementwise ops, axis reductions, `dot`, 2D/batched `matmul`,
+// a bit-exact `F32x4` SIMD matmul micro-kernel (`matmul_f32_simd`), general `einsum` parser/evaluator, and
+// `std.fp` (`Fp16`/`Bf16`) conversions.
+//
+// DETERMINISM CONTRACT (bit-identical across interpreter, native x86-64/AArch64/RISC-V, and Wasm):
+// - Every arithmetic step uses Siqod's IEEE 754 `+ - * /` (no fused multiply-add, no reassociation).
+// - Reductions (`sum_all`, `sum_axis`, `prod_all`, `prod_axis`, `mean_all`, `mean_axis`, `min_*`, `max_*`, `argmax_*`)
+//   fold strictly in increasing logical index order (`0, 1, ..., n - 1` along the reduced axis, or row-major flat order
+//   for full reductions), starting from `T.zero()` for sums and `T.one()` for products.
+// - `dot(a, b)` folds `acc = acc + a[i] * b[i]` for `i = 0, 1, ..., n - 1` from `T.zero()`.
+// - `matmul(a, b)` computes each output entry `c[..., i, j]` as the left fold `acc = acc + a[..., i, q] * b[..., q, j]`
+//   for `q = 0, 1, ..., k - 1` from `T.zero()`.
+// - `matmul_f32_simd(a, b)` uses a 4x4 `F32x4` register tile over packed `Buf[F32]` panels, accumulating `q = 0..k`
+//   in exact order with separate `*` and `+`, so every output bit matches `matmul(a, b)`.
+// - `einsum(spec, operands)` orders contracted labels by first left-to-right appearance in `spec` and folds in
+//   row-major lexicographical order of the contracted index tuple from `T.zero()`, multiplying operands left to right.
+//   Thus `einsum("ij,jk->ik", [a, b])` is bit-identical to `matmul(a, b)`.
+//
+// PANIC-FREE POLICY:
+// - All shape, rank, axis, slice, index, broadcast, einsum, and integer division errors return `Res[_, tensor.Err]`.
+// - Read-only metadata and `get` are annotated `!noalloc!nopanic` where possible; operations that allocate `List`s
+//   cannot carry `!nopanic` because `List.push` / `List.with_capacity` may trap on out-of-memory.
+use std.fp
+/// Errors returned by fallible tensor operations.
+@derive(Eq,Show)
+pub enum Err{
+/// A dimension in a shape was negative.
+NegativeDim(Int)
+/// The product of dimensions overflowed `Int`.
+SizeOverflow
+/// Flat data length did not match the product of the requested shape.
+DataLengthMismatch(Int,Int)
+/// Two shapes were incompatible for an operation.
+ShapeMismatch(List[Int],List[Int])
+/// Two shapes could not be broadcast together.
+BroadcastMismatch(List[Int],List[Int])
+/// An axis index was outside `[-ndim, ndim)` (or `[-ndim-1, ndim]` for `unsqueeze`).
+InvalidAxis(Int,Int)
+/// A permutation or operation repeated an axis.
+DuplicateAxis(Int)
+/// A permutation did not match the tensor's rank.
+InvalidPermutation(List[Int],Int)
+/// Requested reshape element count did not match the tensor's element count (or multiple `-1` dims).
+CannotReshape(Int,Int)
+/// Strict zero-copy `view` was called on a non-contiguous tensor.
+NonContiguousReshape
+/// A slice `(start, stop, step)` was invalid for an axis of size `dim`.
+InvalidSlice(Int,Int,Int,Int)
+/// A reduction (`min`, `max`, `mean`, `argmax`) was called on a zero-sized axis or empty tensor.
+EmptyReduction
+/// Tensor rank did not match the requirement (`got`, `expected`).
+RankMismatch(Int,Int)
+/// Matrix multiplication shapes were incompatible.
+MatmulShape(List[Int],List[Int])
+/// Dot product shapes were incompatible (must be 1D of equal length).
+DotShape(List[Int],List[Int])
+/// Integer division by zero.
+DivisionByZero
+/// Signed integer division overflow (`min_value / -1`).
+IntegerOverflow
+/// Multi-dimensional index was out of bounds or had wrong rank.
+InvalidIndex(List[Int],List[Int])
+/// Invalid `einsum` subscript syntax.
+EinsumSyntax(Str)
+/// Incompatible operand shapes or counts in `einsum`.
+EinsumShape(Str)
+/// Invalid `arange` step (step was zero).
+InvalidStep
+}
+impl tensor.Err{
+/// The error formatted as text.
+pub fn text(self)->Str{
+"{self}"
+}
+}
+/// Numeric element trait implemented for `F32`, `Float` (F64), `I32`, and `Int` (I64).
+pub trait Scalar{
+fn zero()->Self
+fn one()->Self
+fn from_int(n:Int)->Self
+fn add(self,other:Self)->Self
+fn sub(self,other:Self)->Self
+fn mul(self,other:Self)->Self
+fn div(self,other:Self)->Res[Self,tensor.Err]
+fn neg(self)->Self
+fn lt(self,other:Self)->Bool
+fn gt(self,other:Self)->Bool
+fn to_float(self)->Float
+fn from_float(x:Float)->Self
+}
+impl Scalar for F32{
+fn zero()->F32{
+0.0
+}
+fn one()->F32{
+1.0
+}
+fn from_int(n:Int)->F32{
+n.to[F32]()
+}
+fn add(self,other:F32)->F32{
+self+other
+}
+fn sub(self,other:F32)->F32{
+self-other
+}
+fn mul(self,other:F32)->F32{
+self*other
+}
+fn div(self,other:F32)->Res[F32,tensor.Err]{
+ok(self/other)
+}
+fn neg(self)->F32{
+-self
+}
+fn lt(self,other:F32)->Bool{
+self<other
+}
+fn gt(self,other:F32)->Bool{
+self>other
+}
+fn to_float(self)->Float{
+self.to[Float]()
+}
+fn from_float(x:Float)->F32{
+x.to[F32]()
+}
+}
+impl Scalar for Float{
+fn zero()->Float{
+0.0
+}
+fn one()->Float{
+1.0
+}
+fn from_int(n:Int)->Float{
+n.to[Float]()
+}
+fn add(self,other:Float)->Float{
+self+other
+}
+fn sub(self,other:Float)->Float{
+self-other
+}
+fn mul(self,other:Float)->Float{
+self*other
+}
+fn div(self,other:Float)->Res[Float,tensor.Err]{
+ok(self/other)
+}
+fn neg(self)->Float{
+-self
+}
+fn lt(self,other:Float)->Bool{
+self<other
+}
+fn gt(self,other:Float)->Bool{
+self>other
+}
+fn to_float(self)->Float{
+self
+}
+fn from_float(x:Float)->Float{
+x
+}
+}
+impl Scalar for I32{
+fn zero()->I32{
+0
+}
+fn one()->I32{
+1
+}
+fn from_int(n:Int)->I32{
+n.to[I32]()
+}
+fn add(self,other:I32)->I32{
+self+other
+}
+fn sub(self,other:I32)->I32{
+self-other
+}
+fn mul(self,other:I32)->I32{
+self*other
+}
+fn div(self,other:I32)->Res[I32,tensor.Err]{
+if other==0{
+return err(tensor.Err.DivisionByZero)
+}
+if self.to[Int]()==-2147483648 and other.to[Int]()==-1{
+return err(tensor.Err.IntegerOverflow)
+}
+ok(self/other)
+}
+fn neg(self)->I32{
+-self
+}
+fn lt(self,other:I32)->Bool{
+self<other
+}
+fn gt(self,other:I32)->Bool{
+self>other
+}
+fn to_float(self)->Float{
+self.to[Int]().to[Float]()
+}
+fn from_float(x:Float)->I32{
+x.to[Int]().to[I32]()
+}
+}
+impl Scalar for Int{
+fn zero()->Int{
+0
+}
+fn one()->Int{
+1
+}
+fn from_int(n:Int)->Int{
+n
+}
+fn add(self,other:Int)->Int{
+self+other
+}
+fn sub(self,other:Int)->Int{
+self-other
+}
+fn mul(self,other:Int)->Int{
+self*other
+}
+fn div(self,other:Int)->Res[Int,tensor.Err]{
+if other==0{
+return err(tensor.Err.DivisionByZero)
+}
+if self==Int.min_value()and other==-1{
+return err(tensor.Err.IntegerOverflow)
+}
+ok(self/other)
+}
+fn neg(self)->Int{
+-self
+}
+fn lt(self,other:Int)->Bool{
+self<other
+}
+fn gt(self,other:Int)->Bool{
+self>other
+}
+fn to_float(self)->Float{
+self.to[Float]()
+}
+fn from_float(x:Float)->Int{
+x.to[Int]()
+}
+}
+/// A slice specification along one axis: `[start, stop)` with positive `step`, or the entire axis when `is_all` is true.
+@derive(Eq,Show,Clone)
+pub struct SliceSpec{
+pub start:Int
+pub stop:Int
+pub step:Int
+pub is_all:Bool
+}
+impl tensor.SliceSpec{
+/// Select the entire axis (`:`).
+pub fn all()->tensor.SliceSpec!noalloc!nopanic{
+tensor.SliceSpec{start:0,stop:0,step:1,is_all:true}
+}
+/// Select `[start, stop)` with step 1.
+pub fn range(start:Int,stop:Int)->tensor.SliceSpec!noalloc!nopanic{
+tensor.SliceSpec{start:start,stop:stop,step:1,is_all:false}
+}
+/// Select `[start, stop)` with the given positive `step`.
+pub fn stepped(start:Int,stop:Int,step:Int)->tensor.SliceSpec!noalloc!nopanic{
+tensor.SliceSpec{start:start,stop:stop,step:step,is_all:false}
+}
+}
+/// An n-dimensional strided tensor with row-major default layout.
+/// Views (`slice`, `select`, `transpose`, `permute`, `squeeze`, `unsqueeze`, `broadcast_to`, `view`) share `data`
+/// without copying elements.
+@derive(Clone)
+pub struct Tensor[T]{
+priv shape:List[Int]
+priv strides:List[Int]
+priv offset:Int
+priv data:List[T]
+}
+// ------------------------------------------------------------------ Internal helpers
+// Validate that all dimensions are non-negative and compute their product without overflow.
+fn checked_numel(shape:List[Int])->Res[Int,tensor.Err]!noalloc{
+var total=1
+var i=0
+let n=shape.len()
+let max_i=9223372036854775807
+while i<n{
+let d=shape.at(i,0)
+if d<0{
+return err(tensor.Err.NegativeDim(d))
+}
+if d==0{
+total=0
+}else if total!=0{
+// Check total * d <= max_i without overflowing (`d > 0` here so division cannot trap).
+if total>max_i/d{
+return err(tensor.Err.SizeOverflow)
+}
+total=total.wrap_mul(d)
+}
+i=i.wrap_add(1)
+}
+ok(total)
+}
+// Compute standard row-major (C-order) strides for a validated shape.
+fn row_major_strides(shape:List[Int])->List[Int]{
+let n=shape.len()
+if n==0{
+return[]
+}
+var strides:List[Int]=List.with_capacity(n)
+for _ in 0..n{
+strides.push(0)
+}
+var s=1
+var i=n-1
+while i>=0{
+strides[i]=s
+let d=shape[i]
+if d>0{
+s=s.wrap_mul(d)
+}
+i-=1
+}
+strides
+}
+// Normalize an axis index in `[-ndim, ndim)` to `[0, ndim)`.
+fn normalize_axis(axis:Int,ndim:Int)->Res[Int,tensor.Err]!noalloc!nopanic{
+var ax=axis
+if ax<0{
+ax=ax.wrap_add(ndim)
+}
+if ax<0 or ax>=ndim{
+return err(tensor.Err.InvalidAxis(axis,ndim))
+}
+ok(ax)
+}
+// Advance a row-major coordinate vector `coords` within `shape`. Returns `true` if advanced, `false` when finished.
+fn next_coords(mut coords:List[Int],shape:List[Int])->Bool!noalloc!nopanic{
+var i=shape.len().wrap_sub(1)
+while i>=0{
+let c=coords.at(i,0).wrap_add(1)
+let d=shape.at(i,0)
+if c<d{
+coords.set(i,c)
+return true
+}
+coords.set(i,0)
+i=i.wrap_sub(1)
+}
+false
+}
+// Compute the flat storage index for `coords` given `offset` and `strides`.
+fn flat_index(offset:Int,strides:List[Int],coords:List[Int])->Int!noalloc!nopanic{
+var pos=offset
+var i=0
+let n=strides.len()
+while i<n{
+pos=pos.wrap_add(coords.at(i,0).wrap_mul(strides.at(i,0)))
+i=i.wrap_add(1)
+}
+pos
+}
+// Make a zero-initialized coordinate vector of length `n`.
+fn zero_coords(n:Int)->List[Int]{
+var c:List[Int]=List.with_capacity(n)
+for _ in 0..n{
+c.push(0)
+}
+c
+}
+/// Compute the broadcast shape of two shapes using right-aligned broadcasting rules.
+pub fn broadcast_shape(a:List[Int],b:List[Int])->Res[List[Int],tensor.Err]{
+let na=a.len()
+let nb=b.len()
+let n=if na>nb{na}else{nb}
+var out:List[Int]=List.with_capacity(n)
+for _ in 0..n{
+out.push(0)
+}
+var i=0
+while i<n{
+let ia=na-1-i
+let ib=nb-1-i
+let da=if ia>=0{a[ia]}else{1}
+let db=if ib>=0{b[ib]}else{1}
+if da==db{
+out[n-1-i]=da
+}else if da==1{
+out[n-1-i]=db
+}else if db==1{
+out[n-1-i]=da
+}else{
+return err(tensor.Err.BroadcastMismatch(a,b))
+}
+i+=1
+}
+ok(out)
+}
+// ------------------------------------------------------------------ Creation
+/// A tensor of `shape` filled with `value`.
+pub fn full[T](shape:List[Int],value:T)->Res[tensor.Tensor[T],tensor.Err]{
+let n=tensor.checked_numel(shape)?
+var data:List[T]=List.with_capacity(n)
+for _ in 0..n{
+data.push(value)
+}
+let strides=tensor.row_major_strides(shape)
+ok(tensor.Tensor{shape:shape,strides:strides,offset:0,data:data})
+}
+/// A tensor of `shape` filled with `T.zero()`.
+pub fn zeros[T:Scalar](shape:List[Int])->Res[tensor.Tensor[T],tensor.Err]{
+tensor.full(shape,T.zero())
+}
+/// A tensor of `shape` filled with `T.one()`.
+pub fn ones[T:Scalar](shape:List[Int])->Res[tensor.Tensor[T],tensor.Err]{
+tensor.full(shape,T.one())
+}
+/// A 0-D scalar tensor holding `value`.
+pub fn scalar[T](value:T)->tensor.Tensor[T]{
+tensor.Tensor{shape:[],strides:[],offset:0,data:[value]}
+}
+/// A 1-D tensor from a flat list.
+pub fn from_1d[T](data:List[T])->tensor.Tensor[T]{
+let n=data.len()
+tensor.Tensor{shape:[n],strides:[1],offset:0,data:data}
+}
+/// A row-major tensor from flat `data` and `shape`.
+pub fn from_list[T](data:List[T],shape:List[Int])->Res[tensor.Tensor[T],tensor.Err]{
+let n=tensor.checked_numel(shape)?
+if data.len()!=n{
+return err(tensor.Err.DataLengthMismatch(data.len(),n))
+}
+let strides=tensor.row_major_strides(shape)
+ok(tensor.Tensor{shape:shape,strides:strides,offset:0,data:data})
+}
+/// A 1-D tensor with values `start, start + step, ...` strictly before `stop` (or above `stop` when `step < 0`).
+pub fn arange[T:Scalar](start:Int,stop:Int,step:Int)->Res[tensor.Tensor[T],tensor.Err]{
+if step==0{
+return err(tensor.Err.InvalidStep)
+}
+var data:List[T]=[]
+var v=start
+if step>0{
+while v<stop{
+data.push(T.from_int(v))
+v+=step
+}
+}else{
+while v>stop{
+data.push(T.from_int(v))
+v+=step
+}
+}
+ok(tensor.from_1d(data))
+}
+/// A `rows x cols` matrix with ones on the main diagonal and zeros elsewhere.
+pub fn eye_rect[T:Scalar](rows:Int,cols:Int)->Res[tensor.Tensor[T],tensor.Err]{
+if rows<0{
+return err(tensor.Err.NegativeDim(rows))
+}
+if cols<0{
+return err(tensor.Err.NegativeDim(cols))
+}
+let n=tensor.checked_numel([rows,cols])?
+var data:List[T]=List.with_capacity(n)
+let z=T.zero()
+let o=T.one()
+for r in 0..rows{
+for c in 0..cols{
+if r==c{
+data.push(o)
+}else{
+data.push(z)
+}
+}
+}
+ok(tensor.Tensor{shape:[rows,cols],strides:[cols,1],offset:0,data:data})
+}
+/// An `n x n` identity matrix.
+pub fn eye[T:Scalar](n:Int)->Res[tensor.Tensor[T],tensor.Err]{
+tensor.eye_rect(n,n)
+}
+// ------------------------------------------------------------------ Metadata, indexing & views
+impl[T]tensor.Tensor[T]{
+/// The shape (dimension sizes).
+pub fn shape(self)->List[Int]{
+self.shape
+}
+/// The element strides per axis.
+pub fn strides(self)->List[Int]{
+self.strides
+}
+/// The starting element offset in the underlying buffer.
+pub fn offset(self)->Int!noalloc!nopanic{
+self.offset
+}
+/// The number of dimensions (rank).
+pub fn ndim(self)->Int!noalloc!nopanic{
+self.shape.len()
+}
+/// The total number of logical elements.
+pub fn numel(self)->Int!noalloc!nopanic{
+var total=1
+var i=0
+let n=self.shape.len()
+while i<n{
+total=total.wrap_mul(self.shape.at(i,0))
+i=i.wrap_add(1)
+}
+total
+}
+/// Whether the tensor has zero logical elements.
+pub fn is_empty(self)->Bool!noalloc!nopanic{
+self.numel()==0
+}
+/// Whether the tensor is laid out contiguously in row-major order starting at `offset`.
+pub fn is_contiguous(self)->Bool!noalloc!nopanic{
+let n=self.shape.len()
+if n==0{
+return true
+}
+if self.numel()==0{
+return true
+}
+var expected=1
+var i=n.wrap_sub(1)
+while i>=0{
+let d=self.shape.at(i,0)
+if d>1{
+if self.strides.at(i,0)!=expected{
+return false
+}
+expected=expected.wrap_mul(d)
+}
+i=i.wrap_sub(1)
+}
+true
+}
+/// The underlying flat storage list (may be larger than `numel` or shared across views).
+pub fn raw_data(self)->List[T]{
+self.data
+}
+/// Read the element at multi-dimensional index `idx` without panicking.
+pub fn get(self,idx:List[Int])->Res[T,tensor.Err]!noalloc!nopanic{
+let n=self.shape.len()
+if idx.len()!=n{
+return err(tensor.Err.InvalidIndex(idx,self.shape))
+}
+var pos=self.offset
+var i=0
+while i<n{
+let k=idx.at(i,0)
+let d=self.shape.at(i,0)
+if k<0 or k>=d{
+return err(tensor.Err.InvalidIndex(idx,self.shape))
+}
+pos=pos.wrap_add(k.wrap_mul(self.strides.at(i,0)))
+i=i.wrap_add(1)
+}
+match self.data.get(pos){
+some(v)=>ok(v)
+none=>err(tensor.Err.InvalidIndex(idx,self.shape))
+}
+}
+/// Read the single element of a 0-D scalar or 1-element tensor.
+pub fn item(self)->Res[T,tensor.Err]!noalloc!nopanic{
+if self.numel()!=1{
+return err(tensor.Err.RankMismatch(self.numel(),1))
+}
+match self.data.get(self.offset){
+some(v)=>ok(v)
+none=>err(tensor.Err.InvalidIndex([],self.shape))
+}
+}
+/// Materialize all elements in row-major logical order.
+pub fn to_list(self)->List[T]{
+let n=self.numel()
+if n==0{
+return[]
+}
+if self.is_contiguous(){
+if self.offset==0 and self.data.len()==n{
+return self.data
+}
+return self.data[self.offset..self.offset+n]
+}
+var out:List[T]=List.with_capacity(n)
+let nd=self.shape.len()
+if nd==0{
+out.push(self.data[self.offset])
+return out
+}
+var coords=tensor.zero_coords(nd)
+var more=true
+while more{
+let pos=tensor.flat_index(self.offset,self.strides,coords)
+out.push(self.data[pos])
+more=tensor.next_coords(mut coords,self.shape)
+}
+out
+}
+/// Return a contiguous row-major tensor with `offset == 0`. No copy when already packed.
+pub fn contiguous(self)->tensor.Tensor[T]{
+let n=self.numel()
+if self.is_contiguous()and self.offset==0 and self.data.len()==n{
+return self
+}
+let flat=self.to_list()
+let strides=tensor.row_major_strides(self.shape)
+tensor.Tensor{shape:self.shape,strides:strides,offset:0,data:flat}
+}
+// Resolve a reshape target that may contain at most one `-1` dimension.
+fn resolve_reshape(self,new_shape:List[Int])->Res[List[Int],tensor.Err]{
+let total=self.numel()
+var infer=-1
+var known=1
+var i=0
+let n=new_shape.len()
+while i<n{
+let d=new_shape[i]
+if d==-1{
+if infer!=-1{
+return err(tensor.Err.CannotReshape(total,-1))
+}
+infer=i
+}else if d<0{
+return err(tensor.Err.NegativeDim(d))
+}else{
+known=known.wrap_mul(d)
+}
+i+=1
+}
+var resolved=new_shape
+if infer!=-1{
+if known==0{
+return err(tensor.Err.CannotReshape(total,0))
+}
+if total%known!=0{
+return err(tensor.Err.CannotReshape(total,known))
+}
+resolved[infer]=total/known
+}else{
+let check=tensor.checked_numel(resolved)?
+if check!=total{
+return err(tensor.Err.CannotReshape(total,check))
+}
+}
+ok(resolved)
+}
+/// Zero-copy reshape; fails with `NonContiguousReshape` if the tensor is not contiguous.
+pub fn view(self,new_shape:List[Int])->Res[tensor.Tensor[T],tensor.Err]{
+if not self.is_contiguous(){
+return err(tensor.Err.NonContiguousReshape)
+}
+let resolved=self.resolve_reshape(new_shape)?
+let strides=tensor.row_major_strides(resolved)
+ok(tensor.Tensor{shape:resolved,strides:strides,offset:self.offset,data:self.data})
+}
+/// Reshape to `new_shape` (supports one `-1` inferred dimension). Zero-copy if contiguous, copies otherwise.
+pub fn reshape(self,new_shape:List[Int])->Res[tensor.Tensor[T],tensor.Err]{
+let resolved=self.resolve_reshape(new_shape)?
+let strides=tensor.row_major_strides(resolved)
+if self.is_contiguous(){
+return ok(tensor.Tensor{shape:resolved,strides:strides,offset:self.offset,data:self.data})
+}
+let flat=self.to_list()
+ok(tensor.Tensor{shape:resolved,strides:strides,offset:0,data:flat})
+}
+/// Zero-copy swap of two axes (supports negative axis indices).
+pub fn transpose(self,axis0:Int,axis1:Int)->Res[tensor.Tensor[T],tensor.Err]{
+let nd=self.shape.len()
+let a0=tensor.normalize_axis(axis0,nd)?
+let a1=tensor.normalize_axis(axis1,nd)?
+var ns=self.shape
+var nst=self.strides
+let ts=ns[a0]
+ns[a0]=ns[a1]
+ns[a1]=ts
+let tst=nst[a0]
+nst[a0]=nst[a1]
+nst[a1]=tst
+ok(tensor.Tensor{shape:ns,strides:nst,offset:self.offset,data:self.data})
+}
+/// Zero-copy 2-D matrix transpose; returns `RankMismatch` if `ndim != 2`.
+pub fn t(self)->Res[tensor.Tensor[T],tensor.Err]{
+if self.shape.len()!=2{
+return err(tensor.Err.RankMismatch(self.shape.len(),2))
+}
+self.transpose(0,1)
+}
+/// Zero-copy permutation of all axes.
+pub fn permute(self,axes:List[Int])->Res[tensor.Tensor[T],tensor.Err]{
+let nd=self.shape.len()
+if axes.len()!=nd{
+return err(tensor.Err.InvalidPermutation(axes,nd))
+}
+var seen:List[Bool]=List.with_capacity(nd)
+for _ in 0..nd{
+seen.push(false)
+}
+var ns:List[Int]=List.with_capacity(nd)
+var nst:List[Int]=List.with_capacity(nd)
+for i in 0..nd{
+let ax=tensor.normalize_axis(axes[i],nd)?
+if seen[ax]{
+return err(tensor.Err.DuplicateAxis(ax))
+}
+seen[ax]=true
+ns.push(self.shape[ax])
+nst.push(self.strides[ax])
+}
+ok(tensor.Tensor{shape:ns,strides:nst,offset:self.offset,data:self.data})
+}
+/// Zero-copy removal of size-1 dimensions (all of them when `axis` is `none`, or the given axis when `some(ax)`).
+pub fn squeeze(self,axis:Opt[Int])->Res[tensor.Tensor[T],tensor.Err]{
+let nd=self.shape.len()
+match axis{
+none=>{
+var ns:List[Int]=[]
+var nst:List[Int]=[]
+for i in 0..nd{
+if self.shape[i]!=1{
+ns.push(self.shape[i])
+nst.push(self.strides[i])
+}
+}
+ok(tensor.Tensor{shape:ns,strides:nst,offset:self.offset,data:self.data})
+}
+some(raw)=>{
+let ax=tensor.normalize_axis(raw,nd)?
+if self.shape[ax]!=1{
+return err(tensor.Err.ShapeMismatch(self.shape,[1]))
+}
+var ns:List[Int]=List.with_capacity(nd-1)
+var nst:List[Int]=List.with_capacity(nd-1)
+for i in 0..nd{
+if i!=ax{
+ns.push(self.shape[i])
+nst.push(self.strides[i])
+}
+}
+ok(tensor.Tensor{shape:ns,strides:nst,offset:self.offset,data:self.data})
+}
+}
+}
+/// Zero-copy insertion of a size-1 dimension at `axis` (in `[-ndim-1, ndim]`).
+pub fn unsqueeze(self,axis:Int)->Res[tensor.Tensor[T],tensor.Err]{
+let nd=self.shape.len()
+let limit=nd+1
+var ax=axis
+if ax<0{
+ax+=limit
+}
+if ax<0 or ax>nd{
+return err(tensor.Err.InvalidAxis(axis,limit))
+}
+var ns:List[Int]=List.with_capacity(limit)
+var nst:List[Int]=List.with_capacity(limit)
+for i in 0..ax{
+ns.push(self.shape[i])
+nst.push(self.strides[i])
+}
+let ins_stride=if ax<nd{self.shape[ax]*self.strides[ax]}else{1}
+ns.push(1)
+nst.push(ins_stride)
+for i in ax..nd{
+ns.push(self.shape[i])
+nst.push(self.strides[i])
+}
+ok(tensor.Tensor{shape:ns,strides:nst,offset:self.offset,data:self.data})
+}
+/// Zero-copy slice across leading axes (trailing axes without a spec are kept whole).
+pub fn slice(self,specs:List[tensor.SliceSpec])->Res[tensor.Tensor[T],tensor.Err]{
+let nd=self.shape.len()
+if specs.len()>nd{
+return err(tensor.Err.RankMismatch(specs.len(),nd))
+}
+var ns=self.shape
+var nst=self.strides
+var off=self.offset
+for i in 0..specs.len(){
+let sp=specs[i]
+if sp.is_all{
+continue
+}
+let d=self.shape[i]
+if sp.step<=0 or sp.start<0 or sp.stop<0 or sp.start>d or sp.stop>d or sp.start>sp.stop{
+return err(tensor.Err.InvalidSlice(sp.start,sp.stop,sp.step,d))
+}
+let span=sp.stop-sp.start
+let len=if span==0{0}else{(span-1)/sp.step+1}
+off=off.wrap_add(sp.start.wrap_mul(self.strides[i]))
+ns[i]=len
+nst[i]=self.strides[i].wrap_mul(sp.step)
+}
+ok(tensor.Tensor{shape:ns,strides:nst,offset:off,data:self.data})
+}
+/// Zero-copy slice along a single axis `[start, stop)` with positive `step`.
+pub fn slice_axis(self,axis:Int,start:Int,stop:Int,step:Int)->Res[tensor.Tensor[T],tensor.Err]{
+let nd=self.shape.len()
+let ax=tensor.normalize_axis(axis,nd)?
+let d=self.shape[ax]
+if step<=0 or start<0 or stop<0 or start>d or stop>d or start>stop{
+return err(tensor.Err.InvalidSlice(start,stop,step,d))
+}
+let span=stop-start
+let len=if span==0{0}else{(span-1)/step+1}
+var ns=self.shape
+var nst=self.strides
+ns[ax]=len
+nst[ax]=self.strides[ax].wrap_mul(step)
+let off=self.offset.wrap_add(start.wrap_mul(self.strides[ax]))
+ok(tensor.Tensor{shape:ns,strides:nst,offset:off,data:self.data})
+}
+/// Zero-copy indexing along one axis, fixing `axis` to `index` and reducing rank by 1.
+pub fn select(self,axis:Int,index:Int)->Res[tensor.Tensor[T],tensor.Err]{
+let nd=self.shape.len()
+let ax=tensor.normalize_axis(axis,nd)?
+let d=self.shape[ax]
+if index<0 or index>=d{
+return err(tensor.Err.InvalidSlice(index,index+1,1,d))
+}
+var ns:List[Int]=List.with_capacity(nd-1)
+var nst:List[Int]=List.with_capacity(nd-1)
+for i in 0..nd{
+if i!=ax{
+ns.push(self.shape[i])
+nst.push(self.strides[i])
+}
+}
+let off=self.offset.wrap_add(index.wrap_mul(self.strides[ax]))
+ok(tensor.Tensor{shape:ns,strides:nst,offset:off,data:self.data})
+}
+/// Zero-copy broadcast to `target_shape` (uses stride 0 on expanded size-1 and prepended axes).
+pub fn broadcast_to(self,target_shape:List[Int])->Res[tensor.Tensor[T],tensor.Err]{
+let _n=tensor.checked_numel(target_shape)?
+let nd=self.shape.len()
+let tnd=target_shape.len()
+if tnd<nd{
+return err(tensor.Err.BroadcastMismatch(self.shape,target_shape))
+}
+let pad=tnd-nd
+var nst:List[Int]=List.with_capacity(tnd)
+for i in 0..tnd{
+let td=target_shape[i]
+if i<pad{
+nst.push(0)
+}else{
+let sd=self.shape[i-pad]
+if sd==td{
+nst.push(self.strides[i-pad])
+}else if sd==1{
+nst.push(0)
+}else{
+return err(tensor.Err.BroadcastMismatch(self.shape,target_shape))
+}
+}
+}
+ok(tensor.Tensor{shape:target_shape,strides:nst,offset:self.offset,data:self.data})
+}
+/// Apply `f` to every logical element in row-major order, returning a new contiguous tensor of the same shape.
+pub fn map[U](self,f:|T|->U)->tensor.Tensor[U]{
+let n=self.numel()
+let out_strides=tensor.row_major_strides(self.shape)
+if n==0{
+return tensor.Tensor{shape:self.shape,strides:out_strides,offset:0,data:[]}
+}
+var out:List[U]=List.with_capacity(n)
+if self.is_contiguous(){
+let off=self.offset
+for i in 0..n{
+out.push(f(self.data[off+i]))
+}
+return tensor.Tensor{shape:self.shape,strides:out_strides,offset:0,data:out}
+}
+var coords=tensor.zero_coords(self.shape.len())
+var more=true
+while more{
+let pos=tensor.flat_index(self.offset,self.strides,coords)
+out.push(f(self.data[pos]))
+more=tensor.next_coords(mut coords,self.shape)
+}
+tensor.Tensor{shape:self.shape,strides:out_strides,offset:0,data:out}
+}
+/// Broadcast `self` and `other` and apply `f` elementwise in row-major order.
+pub fn zip_map[U,V](self,other:tensor.Tensor[U],f:|T,U|->V)->Res[tensor.Tensor[V],tensor.Err]{
+let out_shape=tensor.broadcast_shape(self.shape,other.shape)?
+let a=self.broadcast_to(out_shape)?
+let b=other.broadcast_to(out_shape)?
+let n=tensor.checked_numel(out_shape)?
+let out_strides=tensor.row_major_strides(out_shape)
+if n==0{
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:[]})
+}
+var out:List[V]=List.with_capacity(n)
+if out_shape.len()==0{
+out.push(f(a.data[a.offset],b.data[b.offset]))
+return ok(tensor.Tensor{shape:[],strides:[],offset:0,data:out})
+}
+if a.is_contiguous()and b.is_contiguous(){
+let ao=a.offset
+let bo=b.offset
+for i in 0..n{
+out.push(f(a.data[ao+i],b.data[bo+i]))
+}
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+var coords=tensor.zero_coords(out_shape.len())
+var more=true
+while more{
+let pa=tensor.flat_index(a.offset,a.strides,coords)
+let pb=tensor.flat_index(b.offset,b.strides,coords)
+out.push(f(a.data[pa],b.data[pb]))
+more=tensor.next_coords(mut coords,out_shape)
+}
+ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+}
+impl[T:Eq]Eq for tensor.Tensor[T]{
+fn eq(self,other:tensor.Tensor[T])->Bool{
+if self.shape!=other.shape{
+return false
+}
+self.to_list()==other.to_list()
+}
+}
+impl[T:Show]Show for tensor.Tensor[T]{
+fn show(self)->Str{
+"Tensor(shape={self.shape}, data={self.to_list()})"
+}
+}
+// ------------------------------------------------------------------ Elementwise arithmetic
+impl[T:Scalar]tensor.Tensor[T]{
+/// Elementwise addition with broadcasting.
+pub fn add(self,other:tensor.Tensor[T])->Res[tensor.Tensor[T],tensor.Err]{
+self.zip_map(other,|x,y|x.add(y))
+}
+/// Elementwise subtraction with broadcasting.
+pub fn sub(self,other:tensor.Tensor[T])->Res[tensor.Tensor[T],tensor.Err]{
+self.zip_map(other,|x,y|x.sub(y))
+}
+/// Elementwise multiplication with broadcasting.
+pub fn mul(self,other:tensor.Tensor[T])->Res[tensor.Tensor[T],tensor.Err]{
+self.zip_map(other,|x,y|x.mul(y))
+}
+/// Elementwise division with broadcasting (returns `DivisionByZero` / `IntegerOverflow` on integer errors).
+pub fn div(self,other:tensor.Tensor[T])->Res[tensor.Tensor[T],tensor.Err]{
+let out_shape=tensor.broadcast_shape(self.shape,other.shape)?
+let a=self.broadcast_to(out_shape)?
+let b=other.broadcast_to(out_shape)?
+let n=tensor.checked_numel(out_shape)?
+let out_strides=tensor.row_major_strides(out_shape)
+if n==0{
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:[]})
+}
+var out:List[T]=List.with_capacity(n)
+if out_shape.len()==0{
+let q=a.data[a.offset].div(b.data[b.offset])?
+out.push(q)
+return ok(tensor.Tensor{shape:[],strides:[],offset:0,data:out})
+}
+if a.is_contiguous()and b.is_contiguous(){
+let ao=a.offset
+let bo=b.offset
+for i in 0..n{
+let q=a.data[ao+i].div(b.data[bo+i])?
+out.push(q)
+}
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+var coords=tensor.zero_coords(out_shape.len())
+var more=true
+while more{
+let pa=tensor.flat_index(a.offset,a.strides,coords)
+let pb=tensor.flat_index(b.offset,b.strides,coords)
+let q=a.data[pa].div(b.data[pb])?
+out.push(q)
+more=tensor.next_coords(mut coords,out_shape)
+}
+ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+/// Elementwise negation.
+pub fn neg(self)->tensor.Tensor[T]{
+self.map(|x|x.neg())
+}
+/// Multiply every element by scalar `s`.
+pub fn scale(self,s:T)->tensor.Tensor[T]{
+self.map(|x|x.mul(s))
+}
+/// Add scalar `s` to every element.
+pub fn add_scalar(self,s:T)->tensor.Tensor[T]{
+self.map(|x|x.add(s))
+}
+// ------------------------------------------------------------------ Reductions (deterministic index order)
+/// Sum of all elements in row-major order from `T.zero()`.
+pub fn sum_all(self)->T{
+let n=self.numel()
+var acc=T.zero()
+if n==0{
+return acc
+}
+if self.is_contiguous(){
+let off=self.offset
+for i in 0..n{
+acc=acc.add(self.data[off+i])
+}
+return acc
+}
+var coords=tensor.zero_coords(self.shape.len())
+var more=true
+while more{
+let pos=tensor.flat_index(self.offset,self.strides,coords)
+acc=acc.add(self.data[pos])
+more=tensor.next_coords(mut coords,self.shape)
+}
+acc
+}
+/// Product of all elements in row-major order from `T.one()`.
+pub fn prod_all(self)->T{
+let n=self.numel()
+var acc=T.one()
+if n==0{
+return acc
+}
+if self.is_contiguous(){
+let off=self.offset
+for i in 0..n{
+acc=acc.mul(self.data[off+i])
+}
+return acc
+}
+var coords=tensor.zero_coords(self.shape.len())
+var more=true
+while more{
+let pos=tensor.flat_index(self.offset,self.strides,coords)
+acc=acc.mul(self.data[pos])
+more=tensor.next_coords(mut coords,self.shape)
+}
+acc
+}
+/// Minimum element in row-major order; returns `EmptyReduction` if empty.
+pub fn min_all(self)->Res[T,tensor.Err]{
+let n=self.numel()
+if n==0{
+return err(tensor.Err.EmptyReduction)
+}
+if self.is_contiguous(){
+let off=self.offset
+var best=self.data[off]
+for i in 1..n{
+let v=self.data[off+i]
+if v.lt(best){
+best=v
+}
+}
+return ok(best)
+}
+var coords=tensor.zero_coords(self.shape.len())
+var best=self.data[tensor.flat_index(self.offset,self.strides,coords)]
+while tensor.next_coords(mut coords,self.shape){
+let v=self.data[tensor.flat_index(self.offset,self.strides,coords)]
+if v.lt(best){
+best=v
+}
+}
+ok(best)
+}
+/// Maximum element in row-major order; returns `EmptyReduction` if empty.
+pub fn max_all(self)->Res[T,tensor.Err]{
+let n=self.numel()
+if n==0{
+return err(tensor.Err.EmptyReduction)
+}
+if self.is_contiguous(){
+let off=self.offset
+var best=self.data[off]
+for i in 1..n{
+let v=self.data[off+i]
+if v.gt(best){
+best=v
+}
+}
+return ok(best)
+}
+var coords=tensor.zero_coords(self.shape.len())
+var best=self.data[tensor.flat_index(self.offset,self.strides,coords)]
+while tensor.next_coords(mut coords,self.shape){
+let v=self.data[tensor.flat_index(self.offset,self.strides,coords)]
+if v.gt(best){
+best=v
+}
+}
+ok(best)
+}
+/// Arithmetic mean of all elements as `Float` (`sum_all().to_float() / numel`); returns `EmptyReduction` if empty.
+pub fn mean_all(self)->Res[Float,tensor.Err]{
+let n=self.numel()
+if n==0{
+return err(tensor.Err.EmptyReduction)
+}
+ok(self.sum_all().to_float()/n.to[Float]())
+}
+/// Flat row-major index of the first maximum element; returns `EmptyReduction` if empty.
+pub fn argmax_all(self)->Res[Int,tensor.Err]{
+let n=self.numel()
+if n==0{
+return err(tensor.Err.EmptyReduction)
+}
+if self.is_contiguous(){
+let off=self.offset
+var best=self.data[off]
+var best_i=0
+for i in 1..n{
+let v=self.data[off+i]
+if v.gt(best){
+best=v
+best_i=i
+}
+}
+return ok(best_i)
+}
+var coords=tensor.zero_coords(self.shape.len())
+var best=self.data[tensor.flat_index(self.offset,self.strides,coords)]
+var best_i=0
+var idx=1
+while tensor.next_coords(mut coords,self.shape){
+let v=self.data[tensor.flat_index(self.offset,self.strides,coords)]
+if v.gt(best){
+best=v
+best_i=idx
+}
+idx+=1
+}
+ok(best_i)
+}
+// Build output shape for an axis reduction.
+fn reduced_shape(self,ax:Int,keepdim:Bool)->List[Int]{
+let nd=self.shape.len()
+var out:List[Int]=[]
+for i in 0..nd{
+if i==ax{
+if keepdim{
+out.push(1)
+}
+}else{
+out.push(self.shape[i])
+}
+}
+out
+}
+/// Sum along `axis` in index order `0..shape[axis]` from `T.zero()`.
+pub fn sum_axis(self,axis:Int,keepdim:Bool)->Res[tensor.Tensor[T],tensor.Err]{
+let nd=self.shape.len()
+let ax=tensor.normalize_axis(axis,nd)?
+let out_shape=self.reduced_shape(ax,keepdim)
+let out_n=tensor.checked_numel(out_shape)?
+let out_strides=tensor.row_major_strides(out_shape)
+if out_n==0{
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:[]})
+}
+let ax_len=self.shape[ax]
+let ax_stride=self.strides[ax]
+var out:List[T]=List.with_capacity(out_n)
+var iter_shape=self.reduced_shape(ax,false)
+if iter_shape.len()==0{
+var acc=T.zero()
+for k in 0..ax_len{
+acc=acc.add(self.data[self.offset+k*ax_stride])
+}
+out.push(acc)
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+var iter_strides:List[Int]=List.with_capacity(nd-1)
+for i in 0..nd{
+if i!=ax{
+iter_strides.push(self.strides[i])
+}
+}
+var coords=tensor.zero_coords(iter_shape.len())
+var more=true
+while more{
+let base=tensor.flat_index(self.offset,iter_strides,coords)
+var acc=T.zero()
+for k in 0..ax_len{
+acc=acc.add(self.data[base+k*ax_stride])
+}
+out.push(acc)
+more=tensor.next_coords(mut coords,iter_shape)
+}
+ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+/// Product along `axis` in index order `0..shape[axis]` from `T.one()`.
+pub fn prod_axis(self,axis:Int,keepdim:Bool)->Res[tensor.Tensor[T],tensor.Err]{
+let nd=self.shape.len()
+let ax=tensor.normalize_axis(axis,nd)?
+let out_shape=self.reduced_shape(ax,keepdim)
+let out_n=tensor.checked_numel(out_shape)?
+let out_strides=tensor.row_major_strides(out_shape)
+if out_n==0{
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:[]})
+}
+let ax_len=self.shape[ax]
+let ax_stride=self.strides[ax]
+var out:List[T]=List.with_capacity(out_n)
+var iter_shape=self.reduced_shape(ax,false)
+if iter_shape.len()==0{
+var acc=T.one()
+for k in 0..ax_len{
+acc=acc.mul(self.data[self.offset+k*ax_stride])
+}
+out.push(acc)
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+var iter_strides:List[Int]=List.with_capacity(nd-1)
+for i in 0..nd{
+if i!=ax{
+iter_strides.push(self.strides[i])
+}
+}
+var coords=tensor.zero_coords(iter_shape.len())
+var more=true
+while more{
+let base=tensor.flat_index(self.offset,iter_strides,coords)
+var acc=T.one()
+for k in 0..ax_len{
+acc=acc.mul(self.data[base+k*ax_stride])
+}
+out.push(acc)
+more=tensor.next_coords(mut coords,iter_shape)
+}
+ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+/// Minimum along `axis`; returns `EmptyReduction` if `shape[axis] == 0`.
+pub fn min_axis(self,axis:Int,keepdim:Bool)->Res[tensor.Tensor[T],tensor.Err]{
+let nd=self.shape.len()
+let ax=tensor.normalize_axis(axis,nd)?
+let ax_len=self.shape[ax]
+if ax_len==0{
+return err(tensor.Err.EmptyReduction)
+}
+let out_shape=self.reduced_shape(ax,keepdim)
+let out_n=tensor.checked_numel(out_shape)?
+let out_strides=tensor.row_major_strides(out_shape)
+if out_n==0{
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:[]})
+}
+let ax_stride=self.strides[ax]
+var out:List[T]=List.with_capacity(out_n)
+var iter_shape=self.reduced_shape(ax,false)
+if iter_shape.len()==0{
+var best=self.data[self.offset]
+for k in 1..ax_len{
+let v=self.data[self.offset+k*ax_stride]
+if v.lt(best){
+best=v
+}
+}
+out.push(best)
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+var iter_strides:List[Int]=List.with_capacity(nd-1)
+for i in 0..nd{
+if i!=ax{
+iter_strides.push(self.strides[i])
+}
+}
+var coords=tensor.zero_coords(iter_shape.len())
+var more=true
+while more{
+let base=tensor.flat_index(self.offset,iter_strides,coords)
+var best=self.data[base]
+for k in 1..ax_len{
+let v=self.data[base+k*ax_stride]
+if v.lt(best){
+best=v
+}
+}
+out.push(best)
+more=tensor.next_coords(mut coords,iter_shape)
+}
+ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+/// Maximum along `axis`; returns `EmptyReduction` if `shape[axis] == 0`.
+pub fn max_axis(self,axis:Int,keepdim:Bool)->Res[tensor.Tensor[T],tensor.Err]{
+let nd=self.shape.len()
+let ax=tensor.normalize_axis(axis,nd)?
+let ax_len=self.shape[ax]
+if ax_len==0{
+return err(tensor.Err.EmptyReduction)
+}
+let out_shape=self.reduced_shape(ax,keepdim)
+let out_n=tensor.checked_numel(out_shape)?
+let out_strides=tensor.row_major_strides(out_shape)
+if out_n==0{
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:[]})
+}
+let ax_stride=self.strides[ax]
+var out:List[T]=List.with_capacity(out_n)
+var iter_shape=self.reduced_shape(ax,false)
+if iter_shape.len()==0{
+var best=self.data[self.offset]
+for k in 1..ax_len{
+let v=self.data[self.offset+k*ax_stride]
+if v.gt(best){
+best=v
+}
+}
+out.push(best)
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+var iter_strides:List[Int]=List.with_capacity(nd-1)
+for i in 0..nd{
+if i!=ax{
+iter_strides.push(self.strides[i])
+}
+}
+var coords=tensor.zero_coords(iter_shape.len())
+var more=true
+while more{
+let base=tensor.flat_index(self.offset,iter_strides,coords)
+var best=self.data[base]
+for k in 1..ax_len{
+let v=self.data[base+k*ax_stride]
+if v.gt(best){
+best=v
+}
+}
+out.push(best)
+more=tensor.next_coords(mut coords,iter_shape)
+}
+ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+/// Arithmetic mean along `axis` as `Tensor[Float]`; returns `EmptyReduction` if `shape[axis] == 0`.
+pub fn mean_axis(self,axis:Int,keepdim:Bool)->Res[tensor.Tensor[Float],tensor.Err]{
+let nd=self.shape.len()
+let ax=tensor.normalize_axis(axis,nd)?
+let ax_len=self.shape[ax]
+if ax_len==0{
+return err(tensor.Err.EmptyReduction)
+}
+let sums=self.sum_axis(ax,keepdim)?
+let denom=ax_len.to[Float]()
+ok(sums.map(|x|x.to_float()/denom))
+}
+/// Index of the first maximum element along `axis`; returns `EmptyReduction` if `shape[axis] == 0`.
+pub fn argmax_axis(self,axis:Int,keepdim:Bool)->Res[tensor.Tensor[Int],tensor.Err]{
+let nd=self.shape.len()
+let ax=tensor.normalize_axis(axis,nd)?
+let ax_len=self.shape[ax]
+if ax_len==0{
+return err(tensor.Err.EmptyReduction)
+}
+let out_shape=self.reduced_shape(ax,keepdim)
+let out_n=tensor.checked_numel(out_shape)?
+let out_strides=tensor.row_major_strides(out_shape)
+if out_n==0{
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:[]})
+}
+let ax_stride=self.strides[ax]
+var out:List[Int]=List.with_capacity(out_n)
+var iter_shape=self.reduced_shape(ax,false)
+if iter_shape.len()==0{
+var best=self.data[self.offset]
+var best_k=0
+for k in 1..ax_len{
+let v=self.data[self.offset+k*ax_stride]
+if v.gt(best){
+best=v
+best_k=k
+}
+}
+out.push(best_k)
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+var iter_strides:List[Int]=List.with_capacity(nd-1)
+for i in 0..nd{
+if i!=ax{
+iter_strides.push(self.strides[i])
+}
+}
+var coords=tensor.zero_coords(iter_shape.len())
+var more=true
+while more{
+let base=tensor.flat_index(self.offset,iter_strides,coords)
+var best=self.data[base]
+var best_k=0
+for k in 1..ax_len{
+let v=self.data[base+k*ax_stride]
+if v.gt(best){
+best=v
+best_k=k
+}
+}
+out.push(best_k)
+more=tensor.next_coords(mut coords,iter_shape)
+}
+ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+// ------------------------------------------------------------------ Linear algebra: dot & matmul
+/// Inner product of two 1-D tensors of equal length, folded in index order `0..n`.
+pub fn dot(self,other:tensor.Tensor[T])->Res[T,tensor.Err]{
+if self.shape.len()!=1 or other.shape.len()!=1 or self.shape[0]!=other.shape[0]{
+return err(tensor.Err.DotShape(self.shape,other.shape))
+}
+let n=self.shape[0]
+let sa=self.strides[0]
+let sb=other.strides[0]
+var acc=T.zero()
+for i in 0..n{
+let p=self.data[self.offset+i*sa].mul(other.data[other.offset+i*sb])
+acc=acc.add(p)
+}
+ok(acc)
+}
+/// Matrix multiplication supporting 1D x 1D (dot -> 0D), 2D x 2D, 2D x 1D, 1D x 2D, and batched N-D x M-D
+/// with broadcasting of leading batch dimensions. Each output entry is folded over `q in 0..k`.
+pub fn matmul(self,other:tensor.Tensor[T])->Res[tensor.Tensor[T],tensor.Err]{
+let na=self.shape.len()
+let nb=other.shape.len()
+if na==0 or nb==0{
+return err(tensor.Err.MatmulShape(self.shape,other.shape))
+}
+if na==1 and nb==1{
+let d=self.dot(other)?
+return ok(tensor.scalar(d))
+}
+let a_1d=na==1
+let b_1d=nb==1
+let a2=if a_1d{self.unsqueeze(0)?}else{self}
+let b2=if b_1d{other.unsqueeze(1)?}else{other}
+let nda=a2.shape.len()
+let ndb=b2.shape.len()
+let m=a2.shape[nda-2]
+let ka=a2.shape[nda-1]
+let kb=b2.shape[ndb-2]
+let n=b2.shape[ndb-1]
+if ka!=kb{
+return err(tensor.Err.MatmulShape(self.shape,other.shape))
+}
+let batch_a=a2.shape[0..nda-2]
+let batch_b=b2.shape[0..ndb-2]
+let batch=tensor.broadcast_shape(batch_a,batch_b)?
+var ta_shape=batch
+ta_shape.push(m)
+ta_shape.push(ka)
+var tb_shape=batch
+tb_shape.push(kb)
+tb_shape.push(n)
+let ba=a2.broadcast_to(ta_shape)?
+let bb=b2.broadcast_to(tb_shape)?
+let batch_n=tensor.checked_numel(batch)?
+var out_shape=batch
+if not a_1d{
+out_shape.push(m)
+}
+if not b_1d{
+out_shape.push(n)
+}
+let out_n=tensor.checked_numel(out_shape)?
+let out_strides=tensor.row_major_strides(out_shape)
+if out_n==0{
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:[]})
+}
+let bnd=batch.len()
+let sa_m=ba.strides[bnd]
+let sa_k=ba.strides[bnd+1]
+let sb_k=bb.strides[bnd]
+let sb_n=bb.strides[bnd+1]
+var out:List[T]=List.with_capacity(out_n)
+if bnd==0{
+for i in 0..m{
+let arow=ba.offset+i*sa_m
+for j in 0..n{
+let bcol=bb.offset+j*sb_n
+var acc=T.zero()
+for q in 0..ka{
+acc=acc.add(ba.data[arow+q*sa_k].mul(bb.data[bcol+q*sb_k]))
+}
+out.push(acc)
+}
+}
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+let ba_bstrides=ba.strides[0..bnd]
+let bb_bstrides=bb.strides[0..bnd]
+var bcoords=tensor.zero_coords(bnd)
+var more=batch_n>0
+while more{
+let a_base=tensor.flat_index(ba.offset,ba_bstrides,bcoords)
+let b_base=tensor.flat_index(bb.offset,bb_bstrides,bcoords)
+for i in 0..m{
+let arow=a_base+i*sa_m
+for j in 0..n{
+let bcol=b_base+j*sb_n
+var acc=T.zero()
+for q in 0..ka{
+acc=acc.add(ba.data[arow+q*sa_k].mul(bb.data[bcol+q*sb_k]))
+}
+out.push(acc)
+}
+}
+more=tensor.next_coords(mut bcoords,batch)
+}
+ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+}
+// ------------------------------------------------------------------ SIMD F32 matmul micro-kernel
+// 4x4 F32x4 register-tiled matrix multiplication of contiguous row-major `Buf[F32]` buffers:
+// `a` is (m x k), `b` is (k x n), result is (m x n).
+// Each lane accumulates `acc = acc + a[i, q] * b[q, j]` for `q = 0..k` in exact order (no FMA),
+// so every output bit matches `Tensor[F32].matmul`.
+fn matmul_f32_buf_kernel(a:Buf[F32],b:Buf[F32],m:Int,k:Int,n:Int)->Buf[F32]{
+var c:Buf[F32]=Buf.new(m*n)
+var pb:Buf[F32]=Buf.new(k*4)
+var j=0
+while j+4<=n{
+// Pack 4 columns of B into a contiguous (k x 4) panel for unit-stride F32x4.load_buf.
+for q in 0..k{
+let src=q*n+j
+let dst=q*4
+pb[dst]=b[src]
+pb[dst+1]=b[src+1]
+pb[dst+2]=b[src+2]
+pb[dst+3]=b[src+3]
+}
+var i=0
+while i+4<=m{
+let a0=i*k
+let a1=(i+1)*k
+let a2=(i+2)*k
+let a3=(i+3)*k
+var c0=F32x4.splat(0.0)
+var c1=F32x4.splat(0.0)
+var c2=F32x4.splat(0.0)
+var c3=F32x4.splat(0.0)
+for q in 0..k{
+let bv=F32x4.load_buf(pb,q*4)
+c0=c0+F32x4.splat(a[a0+q])*bv
+c1=c1+F32x4.splat(a[a1+q])*bv
+c2=c2+F32x4.splat(a[a2+q])*bv
+c3=c3+F32x4.splat(a[a3+q])*bv
+}
+c0.store_buf(mut c,i*n+j)
+c1.store_buf(mut c,(i+1)*n+j)
+c2.store_buf(mut c,(i+2)*n+j)
+c3.store_buf(mut c,(i+3)*n+j)
+i+=4
+}
+while i<m{
+let a0=i*k
+var c0=F32x4.splat(0.0)
+for q in 0..k{
+let bv=F32x4.load_buf(pb,q*4)
+c0=c0+F32x4.splat(a[a0+q])*bv
+}
+c0.store_buf(mut c,i*n+j)
+i+=1
+}
+j+=4
+}
+// Remainder columns (n % 4)
+while j<n{
+for i in 0..m{
+let a0=i*k
+var acc:F32=0.0
+for q in 0..k{
+acc=acc+a[a0+q]*b[q*n+j]
+}
+c[i*n+j]=acc
+}
+j+=1
+}
+c
+}
+/// Bit-exact `F32` matrix multiplication accelerated with a 4x4 `F32x4` SIMD micro-kernel over packed `Buf[F32]`.
+/// Supports 2-D and batched N-D tensors with broadcastable leading batch dimensions; gives the exact same bits as `matmul`.
+pub fn matmul_f32_simd(a:tensor.Tensor[F32],b:tensor.Tensor[F32])->Res[tensor.Tensor[F32],tensor.Err]{
+let na=a.shape.len()
+let nb=b.shape.len()
+if na<2 or nb<2{
+return a.matmul(b)
+}
+let m=a.shape[na-2]
+let ka=a.shape[na-1]
+let kb=b.shape[nb-2]
+let n=b.shape[nb-1]
+if ka!=kb{
+return err(tensor.Err.MatmulShape(a.shape,b.shape))
+}
+let batch_a=a.shape[0..na-2]
+let batch_b=b.shape[0..nb-2]
+let batch=tensor.broadcast_shape(batch_a,batch_b)?
+var ta_shape=batch
+ta_shape.push(m)
+ta_shape.push(ka)
+var tb_shape=batch
+tb_shape.push(kb)
+tb_shape.push(n)
+let ba=a.broadcast_to(ta_shape)?
+let bb=b.broadcast_to(tb_shape)?
+var out_shape=batch
+out_shape.push(m)
+out_shape.push(n)
+let out_n=tensor.checked_numel(out_shape)?
+let out_strides=tensor.row_major_strides(out_shape)
+if out_n==0{
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:[]})
+}
+let bnd=batch.len()
+let sa_m=ba.strides[bnd]
+let sa_k=ba.strides[bnd+1]
+let sb_k=bb.strides[bnd]
+let sb_n=bb.strides[bnd+1]
+var abuf:Buf[F32]=Buf.new(m*ka)
+var bbuf:Buf[F32]=Buf.new(ka*n)
+var out:List[F32]=List.with_capacity(out_n)
+if bnd==0{
+for i in 0..m{
+for q in 0..ka{
+abuf[i*ka+q]=ba.data[ba.offset+i*sa_m+q*sa_k]
+}
+}
+for q in 0..ka{
+for j in 0..n{
+bbuf[q*n+j]=bb.data[bb.offset+q*sb_k+j*sb_n]
+}
+}
+let cbuf=tensor.matmul_f32_buf_kernel(abuf,bbuf,m,ka,n)
+for idx in 0..m*n{
+out.push(cbuf[idx])
+}
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+let batch_n=tensor.checked_numel(batch)?
+let ba_bstrides=ba.strides[0..bnd]
+let bb_bstrides=bb.strides[0..bnd]
+var bcoords=tensor.zero_coords(bnd)
+var more=batch_n>0
+while more{
+let a_base=tensor.flat_index(ba.offset,ba_bstrides,bcoords)
+let b_base=tensor.flat_index(bb.offset,bb_bstrides,bcoords)
+for i in 0..m{
+for q in 0..ka{
+abuf[i*ka+q]=ba.data[a_base+i*sa_m+q*sa_k]
+}
+}
+for q in 0..ka{
+for j in 0..n{
+bbuf[q*n+j]=bb.data[b_base+q*sb_k+j*sb_n]
+}
+}
+let cbuf=tensor.matmul_f32_buf_kernel(abuf,bbuf,m,ka,n)
+for idx in 0..m*n{
+out.push(cbuf[idx])
+}
+more=tensor.next_coords(mut bcoords,batch)
+}
+ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+// ------------------------------------------------------------------ General einsum
+fn is_einsum_label(b:Int)->Bool!noalloc!nopanic{
+(b>=97 and b<=122)or(b>=65 and b<=90)
+}
+// Parse an einsum specification into (input label lists as ASCII bytes, output label list as ASCII bytes).
+fn parse_einsum_spec(spec:Str)->Res[(List[List[Int]],List[Int]),tensor.Err]{
+// Strip spaces and tabs.
+var clean:List[Int]=[]
+let slen=spec.byte_len()
+for i in 0..slen{
+let b=spec.byte_at(i)
+if b!=32 and b!=9 and b!=10 and b!=13{
+clean.push(b)
+}
+}
+let n=clean.len()
+var arrow=-1
+var i=0
+while i+1<n{
+if clean[i]==45 and clean[i+1]==62{
+if arrow!=-1{
+return err(tensor.Err.EinsumSyntax("multiple `->` arrows in einsum spec"))
+}
+arrow=i
+i+=2
+}else{
+i+=1
+}
+}
+let lhs_end=if arrow==-1{n}else{arrow}
+var inputs:List[List[Int]]=[]
+var cur:List[Int]=[]
+for k in 0..lhs_end{
+let b=clean[k]
+if b==44{
+inputs.push(cur)
+cur=[]
+}else if tensor.is_einsum_label(b){
+cur.push(b)
+}else{
+return err(tensor.Err.EinsumSyntax("invalid character in einsum input"))
+}
+}
+inputs.push(cur)
+// Count occurrences of each label in inputs (ASCII 0..128).
+var counts:List[Int]=List.with_capacity(128)
+for _ in 0..128{
+counts.push(0)
+}
+for inp in inputs{
+for lbl in inp{
+counts[lbl]=counts[lbl]+1
+}
+}
+var output:List[Int]=[]
+if arrow!=-1{
+var out_seen:List[Bool]=List.with_capacity(128)
+for _ in 0..128{
+out_seen.push(false)
+}
+for k in(arrow+2)..n{
+let b=clean[k]
+if not tensor.is_einsum_label(b){
+return err(tensor.Err.EinsumSyntax("invalid character in einsum output"))
+}
+if counts[b]==0{
+return err(tensor.Err.EinsumSyntax("output label does not appear in any input"))
+}
+if out_seen[b]{
+return err(tensor.Err.EinsumSyntax("duplicate label in einsum output"))
+}
+out_seen[b]=true
+output.push(b)
+}
+}else{
+// Implicit mode: labels appearing exactly once, in ASCII alphabetical order.
+for b in 65..123{
+if tensor.is_einsum_label(b)and counts[b]==1{
+output.push(b)
+}
+}
+}
+ok((inputs,output))
+}
+/// General Einstein summation over 1 or more operands.
+/// Supports explicit (`"ij,jk->ik"`, `"bij,bjk->bik"`, `"ii->i"`, `"ij->ji"`, `"i,i->"`, `"ab,bc,cd->ad"`)
+/// and implicit (`"ij,jk"`, `"i,i"`) notation. Contractions fold in deterministic left-to-right label order.
+pub fn einsum[T:Scalar](spec:Str,operands:List[tensor.Tensor[T]])->Res[tensor.Tensor[T],tensor.Err]{
+let parsed=tensor.parse_einsum_spec(spec)?
+let inputs=parsed.0
+let output=parsed.1
+let num_ops=operands.len()
+if num_ops==0 or inputs.len()!=num_ops{
+return err(tensor.Err.EinsumShape("operand count does not match einsum spec"))
+}
+// Map each label byte (0..128) to its dimension size (-1 if unseen), and record appearance order.
+var label_dim:List[Int]=List.with_capacity(128)
+for _ in 0..128{
+label_dim.push(-1)
+}
+var appear_order:List[Int]=[]
+for op_i in 0..num_ops{
+let inp=inputs[op_i]
+let op=operands[op_i]
+if inp.len()!=op.shape.len(){
+return err(tensor.Err.EinsumShape("operand rank does not match subscript length"))
+}
+for ax in 0..inp.len(){
+let lbl=inp[ax]
+let d=op.shape[ax]
+if label_dim[lbl]==-1{
+label_dim[lbl]=d
+appear_order.push(lbl)
+}else if label_dim[lbl]!=d{
+return err(tensor.Err.EinsumShape("inconsistent dimension size for repeated einsum label"))
+}
+}
+}
+// Build output labels and contracted (summed) labels in deterministic order.
+var is_out:List[Bool]=List.with_capacity(128)
+for _ in 0..128{
+is_out.push(false)
+}
+var out_shape:List[Int]=List.with_capacity(output.len())
+for lbl in output{
+is_out[lbl]=true
+out_shape.push(label_dim[lbl])
+}
+var sum_labels:List[Int]=[]
+var sum_shape:List[Int]=[]
+for lbl in appear_order{
+if not is_out[lbl]{
+sum_labels.push(lbl)
+sum_shape.push(label_dim[lbl])
+}
+}
+let out_n=tensor.checked_numel(out_shape)?
+let out_strides=tensor.row_major_strides(out_shape)
+if out_n==0{
+return ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:[]})
+}
+let sum_n=tensor.checked_numel(sum_shape)?
+// Assign each unique label a slot index `0..total_labels` (output labels first, then sum labels).
+var label_slot:List[Int]=List.with_capacity(128)
+for _ in 0..128{
+label_slot.push(-1)
+}
+for i in 0..output.len(){
+label_slot[output[i]]=i
+}
+let out_rank=output.len()
+let sum_rank=sum_labels.len()
+for i in 0..sum_rank{
+label_slot[sum_labels[i]]=out_rank+i
+}
+let total_slots=out_rank+sum_rank
+// Precompute per-operand slot mapping so inner loop does no label lookup.
+var op_slots:List[List[Int]]=List.with_capacity(num_ops)
+for op_i in 0..num_ops{
+let inp=inputs[op_i]
+var slots:List[Int]=List.with_capacity(inp.len())
+for lbl in inp{
+slots.push(label_slot[lbl])
+}
+op_slots.push(slots)
+}
+var out:List[T]=List.with_capacity(out_n)
+var vals=tensor.zero_coords(total_slots)
+var out_coords=tensor.zero_coords(out_rank)
+var more_out=true
+while more_out{
+for i in 0..out_rank{
+vals[i]=out_coords[i]
+}
+var acc=T.zero()
+if sum_n>0{
+var sum_coords=tensor.zero_coords(sum_rank)
+var more_sum=true
+while more_sum{
+for i in 0..sum_rank{
+vals[out_rank+i]=sum_coords[i]
+}
+var prod=T.one()
+for op_i in 0..num_ops{
+let op=operands[op_i]
+let slots=op_slots[op_i]
+var pos=op.offset
+for ax in 0..slots.len(){
+pos=pos.wrap_add(vals[slots[ax]].wrap_mul(op.strides[ax]))
+}
+prod=prod.mul(op.data[pos])
+}
+acc=acc.add(prod)
+more_sum=if sum_rank==0{false}else{tensor.next_coords(mut sum_coords,sum_shape)}
+}
+}
+out.push(acc)
+more_out=if out_rank==0{false}else{tensor.next_coords(mut out_coords,out_shape)}
+}
+ok(tensor.Tensor{shape:out_shape,strides:out_strides,offset:0,data:out})
+}
+// ------------------------------------------------------------------ std.fp conversions (F16 / BF16)
+/// Convert a flat list of `fp.Fp16` values and a `shape` into an exact `Tensor[F32]`.
+pub fn from_fp16(data:List[fp.Fp16],shape:List[Int])->Res[tensor.Tensor[F32],tensor.Err]{
+let n=tensor.checked_numel(shape)?
+if data.len()!=n{
+return err(tensor.Err.DataLengthMismatch(data.len(),n))
+}
+var out:List[F32]=List.with_capacity(n)
+for i in 0..n{
+out.push(data[i].to_f32())
+}
+let strides=tensor.row_major_strides(shape)
+ok(tensor.Tensor{shape:shape,strides:strides,offset:0,data:out})
+}
+/// Convert a `Tensor[F32]` to a flat row-major list of `fp.Fp16` (round-to-nearest-even, native overflow).
+pub fn to_fp16(t:tensor.Tensor[F32])->List[fp.Fp16]{
+let flat=t.to_list()
+let n=flat.len()
+var out:List[fp.Fp16]=List.with_capacity(n)
+for i in 0..n{
+out.push(fp.Fp16.from_f32(flat[i]))
+}
+out
+}
+/// Convert a `Tensor[fp.Fp16]` to an exact `Tensor[F32]` of the same shape.
+pub fn from_fp16_tensor(t:tensor.Tensor[fp.Fp16])->tensor.Tensor[F32]{
+t.map(|x|x.to_f32())
+}
+/// Convert a flat list of `fp.Bf16` values and a `shape` into an exact `Tensor[F32]`.
+pub fn from_bf16(data:List[fp.Bf16],shape:List[Int])->Res[tensor.Tensor[F32],tensor.Err]{
+let n=tensor.checked_numel(shape)?
+if data.len()!=n{
+return err(tensor.Err.DataLengthMismatch(data.len(),n))
+}
+var out:List[F32]=List.with_capacity(n)
+for i in 0..n{
+out.push(data[i].to_f32())
+}
+let strides=tensor.row_major_strides(shape)
+ok(tensor.Tensor{shape:shape,strides:strides,offset:0,data:out})
+}
+/// Convert a `Tensor[F32]` to a flat row-major list of `fp.Bf16` (round-to-nearest-even, native overflow).
+pub fn to_bf16(t:tensor.Tensor[F32])->List[fp.Bf16]{
+let flat=t.to_list()
+let n=flat.len()
+var out:List[fp.Bf16]=List.with_capacity(n)
+for i in 0..n{
+out.push(fp.Bf16.from_f32(flat[i]))
+}
+out
+}
+/// Convert a `Tensor[fp.Bf16]` to an exact `Tensor[F32]` of the same shape.
+pub fn from_bf16_tensor(t:tensor.Tensor[fp.Bf16])->tensor.Tensor[F32]{
+t.map(|x|x.to_f32())
+}

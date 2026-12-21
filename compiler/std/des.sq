@@ -1,0 +1,1374 @@
+// des (8.9): deterministic discrete-event simulation library for chip, network and queueing models.
+// Pure (zero effects): virtual time is `Int` nanoseconds starting at 0, randomness comes from a
+// built-in seeded SplitMix64 generator (`des.Rng`), and simultaneous events execute in strict
+// insertion order (FIFO tie-breaking on `(time_ns, seq)`). Every run with the same seed produces
+// the exact same event trace and 64-bit FNV-1a trace hash on every target.
+use std.heap
+use std.hist
+use std.math
+/// Resource queueing policy: first-in, first-out (insertion order).
+pub const FIFO:Int=0
+/// Resource queueing policy: lowest priority number first, insertion order for ties.
+pub const PRIORITY:Int=1
+/// Event trace kind: scheduled user callback.
+pub const EV_USER:Int=0
+/// Event trace kind: spawned process entry.
+pub const EV_SPAWN:Int=1
+/// Event trace kind: delayed continuation.
+pub const EV_DELAY:Int=2
+/// Event trace kind: resource acquisition granted.
+pub const EV_ACQUIRE:Int=3
+/// Event trace kind: resource released.
+pub const EV_RELEASE:Int=4
+/// Event trace kind: wait timed out.
+pub const EV_TIMEOUT:Int=5
+/// Event trace kind: store put completed.
+pub const EV_PUT:Int=6
+/// Event trace kind: store get completed.
+pub const EV_GET:Int=7
+/// Event trace kind: event flag signaled or pulsed.
+pub const EV_FLAG_SET:Int=8
+/// Event trace kind: event flag waiter resumed.
+pub const EV_FLAG_WAKE:Int=9
+/// Event trace kind: scheduled event cancelled.
+pub const EV_CANCEL:Int=10
+// 64-bit FNV-1a constants (signed 64-bit representation of 0xcbf29ce484222325 and 0x100000001b3).
+const FNV_OFFSET:Int=-3750763034362895579
+const FNV_PRIME:Int=1099511628211
+fn fnv_mix(h:Int,x:Int)->Int{
+var acc=h
+var v=x
+for _ in 0..8{
+acc=(acc^(v&255)).wrap_mul(des.FNV_PRIME)
+v=v>>8
+}
+acc
+}
+/// A pure, deterministic SplitMix64 pseudo-random number generator for simulations.
+/// Not cryptographically secure; identical bit-for-bit across all targets.
+@derive(Eq,Show,Clone)
+pub struct Rng{
+priv state:Int
+}
+/// Creates a seeded simulation RNG.
+pub fn rng(seed:Int)->des.Rng{
+des.Rng{state:seed}
+}
+impl des.Rng{
+/// Creates a seeded simulation RNG.
+pub fn new(seed:Int)->des.Rng{
+des.Rng{state:seed}
+}
+/// Returns the next 64-bit pseudo-random word.
+pub fn next_bits(mut self)->Int{
+self.state=self.state.wrap_add(-7046029254386353131)
+var z=self.state
+z=(z^((z>>30)&0x3ffffffff)).wrap_mul(-4658895280553007687)
+z=(z^((z>>27)&0x1fffffffff)).wrap_mul(-7723592293110705685)
+z^((z>>31)&0x1ffffffff)
+}
+/// Returns a `Float` uniformly distributed in `[0.0, 1.0)` with 53 random bits.
+pub fn next_float(mut self)->Float{
+((self.next_bits()>>11)&0x1fffffffffffff).to[Float]()/9007199254740992.0
+}
+/// Returns a `Float` uniformly distributed in `[lo, hi)`. Panics if `lo > hi`.
+pub fn uniform(mut self,lo:Float,hi:Float)->Float{
+if lo>hi{
+panic("des.Rng.uniform: lo must be <= hi")
+}
+lo+(hi-lo)*self.next_float()
+}
+/// Returns an unbiased `Int` in `lo <= x < hi`. Panics if `lo >= hi`.
+pub fn uniform_int(mut self,lo:Int,hi:Int)->Int{
+if lo>=hi{
+panic("des.Rng.uniform_int: empty range")
+}
+let size=hi.wrap_sub(lo)
+if size<=0{
+loop{
+let x=self.next_bits()
+if x>=lo and x<hi{
+return x
+}
+}
+}
+let rem=(0x7fffffffffffffff%size+1)%size
+let top=0x7fffffffffffffff-rem
+loop{
+let x=self.next_bits()&0x7fffffffffffffff
+if x<=top{
+return lo+x%size
+}
+}
+}
+/// Returns `true` with probability `p` (`0.0 <= p <= 1.0`).
+pub fn bernoulli(mut self,p:Float)->Bool{
+if p<=0.0{
+return false
+}
+if p>=1.0{
+return true
+}
+self.next_float()<p
+}
+/// Returns an exponentially distributed sample with rate `rate > 0.0` (mean `1.0 / rate`).
+pub fn exp(mut self,rate:Float)->Float{
+if not(rate>0.0){
+panic("des.Rng.exp: rate must be positive")
+}
+let u=self.next_float()
+-math.log(1.0-u)/rate
+}
+/// Returns an exponentially distributed sample with mean `mean > 0.0`.
+pub fn exp_mean(mut self,mean:Float)->Float{
+if not(mean>0.0){
+panic("des.Rng.exp_mean: mean must be positive")
+}
+let u=self.next_float()
+-mean*math.log(1.0-u)
+}
+/// Returns an exponentially distributed duration in integer nanoseconds with mean `mean_ns > 0.0`.
+pub fn exp_ns(mut self,mean_ns:Float)->Int{
+let v=self.exp_mean(mean_ns).round().to[Int]()
+if v<0{0}else{v}
+}
+/// Returns a normally distributed sample using the Box-Muller transform. Panics if `std_dev < 0.0`.
+pub fn normal(mut self,mean:Float,std_dev:Float)->Float{
+if std_dev<0.0{
+panic("des.Rng.normal: std_dev must be non-negative")
+}
+if std_dev==0.0{
+return mean
+}
+let u1=self.next_float()
+let u2=self.next_float()
+let z=math.sqrt(-2.0*math.log(1.0-u1))*math.cos(2.0*math.PI*u2)
+mean+std_dev*z
+}
+}
+/// Time-weighted statistics for a piecewise-constant quantity over virtual time (nanoseconds).
+@derive(Clone,Show)
+pub struct TimeWeighted{
+priv val:Float
+priv start_ns:Int
+priv last_ns:Int
+priv total_area:Float
+priv min_v:Float
+priv max_v:Float
+priv n:Int
+}
+impl des.TimeWeighted{
+/// Creates a time-weighted tracker starting at `start_ns` with value `initial`.
+pub fn new(start_ns:Int,initial:Float)->des.TimeWeighted{
+des.TimeWeighted{val:initial,start_ns:start_ns,last_ns:start_ns,total_area:0.0,min_v:initial,max_v:initial,n:1}
+}
+/// Integrates up to `now_ns` and sets the current value to `new_val`.
+pub fn record(mut self,now_ns:Int,new_val:Float){
+if now_ns<self.last_ns{
+panic("des.TimeWeighted.record: time moved backward")
+}
+let dt=(now_ns-self.last_ns).to[Float]()
+self.total_area+=self.val*dt
+self.last_ns=now_ns
+self.val=new_val
+if new_val<self.min_v{
+self.min_v=new_val
+}
+if new_val>self.max_v{
+self.max_v=new_val
+}
+self.n+=1
+}
+/// Integrates up to `now_ns` and adds `delta` to the current value.
+pub fn add(mut self,now_ns:Int,delta:Float){
+self.record(now_ns,self.val+delta)
+}
+/// The latest recorded value.
+pub fn current(self)->Float{
+self.val
+}
+/// The integrated area from `start_ns` to `now_ns`.
+pub fn area(self,now_ns:Int)->Float{
+let dt=if now_ns>self.last_ns{(now_ns-self.last_ns).to[Float]()}else{0.0}
+self.total_area+self.val*dt
+}
+/// The time-weighted mean from `start_ns` to `now_ns`.
+pub fn mean(self,now_ns:Int)->Float{
+if now_ns<=self.start_ns{
+return self.val
+}
+self.area(now_ns)/(now_ns-self.start_ns).to[Float]()
+}
+/// Minimum observed value.
+pub fn min(self)->Float{
+self.min_v
+}
+/// Maximum observed value.
+pub fn max(self)->Float{
+self.max_v
+}
+/// Total number of recorded points (including the initial value).
+pub fn samples(self)->Int{
+self.n
+}
+}
+/// One entry in the simulation event log.
+@derive(Eq,Show,Clone)
+pub struct TraceEvent{
+pub time_ns:Int
+pub seq:Int
+pub kind:Int
+pub pid:Int
+pub target:Int
+pub detail:Int
+}
+/// A detected wait-for deadlock cycle: process IDs and the resource IDs they are waiting on.
+@derive(Eq,Show,Clone)
+pub struct Deadlock{
+pub cycle_pids:List[Int]
+pub cycle_resources:List[Int]
+}
+/// Relative error of Little's Law `L = lambda * W`: `|L - lambda * W| / max(L, 1e-12)`.
+pub fn little_law_rel_error(avg_l:Float,lambda:Float,avg_w:Float)->Float{
+let expected=lambda*avg_w
+let diff=avg_l-expected
+let adiff=if diff<0.0{-diff}else{diff}
+let denom=if avg_l>1.0e-12{avg_l}else{1.0e-12}
+adiff/denom
+}
+/// Returns `true` when Little's Law `L = lambda * W` holds within relative tolerance `rel_tol`.
+pub fn check_little_law(avg_l:Float,lambda:Float,avg_w:Float,rel_tol:Float)->Bool{
+des.little_law_rel_error(avg_l,lambda,avg_w)<=rel_tol
+}
+/// Theoretical steady-state metrics for an M/M/1 queue: `(rho, wq, w, lq, l)`.
+/// Panics if `lambda <= 0.0` or `mu <= lambda`.
+pub fn mm1_theory(lambda:Float,mu:Float)->(Float,Float,Float,Float,Float){
+if not(lambda>0.0)or not(mu>lambda){
+panic("des.mm1_theory: require 0 < lambda < mu")
+}
+let rho=lambda/mu
+let wq=rho/(mu*(1.0-rho))
+let w=1.0/(mu-lambda)
+let lq=rho*rho/(1.0-rho)
+let l=rho/(1.0-rho)
+(rho,wq,w,lq,l)
+}
+/// Theoretical steady-state metrics for an M/M/c queue (Erlang-C): `(rho, wq, w, lq, l)`.
+/// Panics if `c < 1`, `lambda <= 0.0`, or `c * mu <= lambda`.
+pub fn mmc_theory(lambda:Float,mu:Float,c:Int)->(Float,Float,Float,Float,Float){
+if c<1 or not(lambda>0.0)or not(c.to[Float]()*mu>lambda){
+panic("des.mmc_theory: require c >= 1 and 0 < lambda < c * mu")
+}
+let cf=c.to[Float]()
+let a=lambda/mu
+let rho=a/cf
+var sum=1.0
+var term=1.0
+for k in 1..c{
+term=term*a/k.to[Float]()
+sum+=term
+}
+let c_term=term*a/cf
+let tail=c_term/(1.0-rho)
+let p0=1.0/(sum+tail)
+let erlang_c=tail*p0
+let wq=erlang_c/(cf*mu-lambda)
+let w=wq+1.0/mu
+let lq=lambda*wq
+let l=lambda*w
+(rho,wq,w,lq,l)
+}
+struct ResWaiter{
+pid:Int
+enqueued_ns:Int
+active:Bool
+timeout_seq:Int
+on_done:|mut des.Sim,Bool|->()
+}
+struct Resource{
+name:Str
+capacity:Int
+policy:Int
+busy:Int
+holders:List[Int]
+waiters:List[des.ResWaiter]
+pq:heap.Heap[(Int,Int,Int)]
+qlen:Int
+busy_stat:des.TimeWeighted
+qlen_stat:des.TimeWeighted
+wait_hist:hist.Hist
+acquisitions:Int
+timeouts:Int
+}
+struct StorePutWaiter{
+pid:Int
+item:Int
+enqueued_ns:Int
+active:Bool
+timeout_seq:Int
+on_done:|mut des.Sim,Bool|->()
+}
+struct StoreGetWaiter{
+pid:Int
+enqueued_ns:Int
+active:Bool
+timeout_seq:Int
+on_done:|mut des.Sim,Opt[Int]|->()
+}
+struct Store{
+name:Str
+capacity:Int
+items:List[Int]
+head:Int
+put_waiters:List[des.StorePutWaiter]
+put_head:Int
+get_waiters:List[des.StoreGetWaiter]
+get_head:Int
+len_stat:des.TimeWeighted
+put_wait_hist:hist.Hist
+get_wait_hist:hist.Hist
+puts:Int
+gets:Int
+}
+struct FlagWaiter{
+pid:Int
+active:Bool
+timeout_seq:Int
+on_done:|mut des.Sim,Bool|->()
+}
+struct Flag{
+name:Str
+is_set:Bool
+waiters:List[des.FlagWaiter]
+}
+/// A deterministic discrete-event simulator.
+pub struct Sim{
+priv now_ns:Int
+priv next_seq:Int
+priv events_run:Int
+priv stopped:Bool
+priv cycle_period_ns:Int
+priv cur_pid:Int
+priv next_pid:Int
+priv proc_names:List[Str]
+priv prng:des.Rng
+priv pq:heap.Heap[(Int,Int,Int)]
+priv cb_fn:List[Opt[|mut des.Sim|->()]]
+priv cb_pid:List[Int]
+priv cb_kind:List[Int]
+priv cb_target:List[Int]
+priv cb_detail:List[Int]
+priv cb_free:List[Int]
+priv cancelled:Set[Int]
+priv trace_on:Bool
+priv log:List[des.TraceEvent]
+priv hash:Int
+priv resources:List[des.Resource]
+priv stores:List[des.Store]
+priv flags:List[des.Flag]
+priv counters:Map[Str,Int]
+priv gauges:Map[Str,des.TimeWeighted]
+priv hists:Map[Str,hist.Hist]
+}
+/// Creates a new simulator with virtual time 0 and a seeded pure RNG.
+pub fn new(seed:Int)->des.Sim{
+des.Sim{now_ns:0,next_seq:0,events_run:0,stopped:false,cycle_period_ns:0,cur_pid:0,next_pid:1,proc_names:["root"],prng:des.Rng.new(seed),pq:heap.Heap.new_min(),cb_fn:[],cb_pid:[],cb_kind:[],cb_target:[],cb_detail:[],cb_free:[],cancelled:Set.new(),trace_on:false,log:[],hash:des.FNV_OFFSET,resources:[],stores:[],flags:[],counters:Map.new(),gauges:Map.new(),hists:Map.new()}
+}
+/// Creates a new simulator in cycle mode with `period_ns` nanoseconds per cycle. Panics if `period_ns <= 0`.
+pub fn with_cycle(seed:Int,period_ns:Int)->des.Sim{
+if period_ns<=0{
+panic("des.with_cycle: period_ns must be positive")
+}
+var s=des.new(seed)
+s.cycle_period_ns=period_ns
+s
+}
+impl des.Sim{
+/// Current virtual time in nanoseconds.
+pub fn now(self)->Int{
+self.now_ns
+}
+/// Total number of events executed so far.
+pub fn events_executed(self)->Int{
+self.events_run
+}
+/// Number of currently queued events (including any cancelled events not yet popped).
+pub fn pending_events(self)->Int{
+self.pq.len()
+}
+/// Process ID of the currently executing callback (0 at top level).
+pub fn current_pid(self)->Int{
+self.cur_pid
+}
+/// Name of process `pid`.
+pub fn process_name(self,pid:Int)->Str{
+if pid<0 or pid>=self.proc_names.len(){
+panic("des.Sim.process_name: invalid pid")
+}
+self.proc_names[pid]
+}
+/// Returns `true` if `stop()` has been called.
+pub fn is_stopped(self)->Bool{
+self.stopped
+}
+/// Requests the simulator to stop after the current event completes.
+pub fn stop(mut self){
+self.stopped=true
+}
+/// Clears the stop flag so `run*` methods can continue.
+pub fn resume(mut self){
+self.stopped=false
+}
+/// Enables or disables storing full `TraceEvent` records. The 64-bit `trace_hash()` is always maintained.
+pub fn enable_trace(mut self,on:Bool){
+self.trace_on=on
+}
+/// Returns the recorded event log (populated while tracing is enabled).
+pub fn trace(self)->List[des.TraceEvent]{
+self.log
+}
+/// Clears the recorded event log without resetting `trace_hash()`.
+pub fn clear_trace(mut self){
+self.log=[]
+}
+/// Running 64-bit FNV-1a hash of all executed events (zero-drift replay fingerprint).
+pub fn trace_hash(self)->Int{
+self.hash
+}
+// Records one event into the running trace hash and optional event log.
+fn record_trace(mut self,seq:Int,kind:Int,pid:Int,target:Int,detail:Int){
+var h=self.hash
+h=des.fnv_mix(h,self.now_ns)
+h=des.fnv_mix(h,seq)
+h=des.fnv_mix(h,kind)
+h=des.fnv_mix(h,pid)
+h=des.fnv_mix(h,target)
+h=des.fnv_mix(h,detail)
+self.hash=h
+if self.trace_on{
+self.log.push(des.TraceEvent{time_ns:self.now_ns,seq:seq,kind:kind,pid:pid,target:target,detail:detail})
+}
+}
+// Allocates a callback slot (reusing freed slots) and pushes an event onto the min-heap.
+fn enqueue_event(mut self,at_ns:Int,kind:Int,pid:Int,target:Int,detail:Int,action:|mut des.Sim|->())->Int{
+if at_ns<self.now_ns{
+panic("des.Sim: cannot schedule an event in the past")
+}
+let seq=self.next_seq
+self.next_seq+=1
+var slot=0
+if self.cb_free.is_empty(){
+slot=self.cb_fn.len()
+self.cb_fn.push(some(action))
+self.cb_pid.push(pid)
+self.cb_kind.push(kind)
+self.cb_target.push(target)
+self.cb_detail.push(detail)
+}else{
+slot=self.cb_free.pop().unwrap()
+self.cb_fn[slot]=some(action)
+self.cb_pid[slot]=pid
+self.cb_kind[slot]=kind
+self.cb_target[slot]=target
+self.cb_detail[slot]=detail
+}
+self.pq.push((at_ns,seq,slot))
+seq
+}
+/// Schedules a closure to run at absolute virtual time `at_ns`. Returns the event sequence ID.
+pub fn schedule(mut self,at_ns:Int,action:|mut des.Sim|->())->Int{
+let pid=self.cur_pid
+self.enqueue_event(at_ns,des.EV_USER,pid,0,0,action)
+}
+/// Schedules a continuation closure to run after `dt_ns` nanoseconds under the current process.
+pub fn delay(mut self,dt_ns:Int,action:|mut des.Sim|->())->Int{
+if dt_ns<0{
+panic("des.Sim.delay: dt_ns must be non-negative")
+}
+let at=self.now_ns+dt_ns
+let pid=self.cur_pid
+self.enqueue_event(at,des.EV_DELAY,pid,0,dt_ns,action)
+}
+/// Spawns a named process to start at the current virtual time. Returns its process ID.
+pub fn spawn(mut self,name:Str,action:|mut des.Sim|->())->Int{
+let t=self.now_ns
+self.spawn_at(name,t,action)
+}
+/// Spawns a named process to start at virtual time `at_ns`. Returns its process ID.
+pub fn spawn_at(mut self,name:Str,at_ns:Int,action:|mut des.Sim|->())->Int{
+let pid=self.next_pid
+self.next_pid+=1
+self.proc_names.push(name)
+let _seq=self.enqueue_event(at_ns,des.EV_SPAWN,pid,0,0,action)
+pid
+}
+/// Cancels a pending scheduled event by its sequence ID. Returns `true` if newly marked cancelled.
+pub fn cancel(mut self,event_seq:Int)->Bool{
+if event_seq<0 or event_seq>=self.next_seq{
+return false
+}
+if self.cancelled.contains(event_seq){
+return false
+}
+self.cancelled.insert(event_seq)
+true
+}
+// Pops and executes the next non-cancelled event. Returns `false` if stopped or queue empty.
+pub fn step(mut self)->Bool{
+if self.stopped{
+return false
+}
+loop{
+match self.pq.pop(){
+none=>return false
+some((t,seq,slot))=>{
+let cb_opt=self.cb_fn[slot]
+let pid=self.cb_pid[slot]
+let kind=self.cb_kind[slot]
+let target=self.cb_target[slot]
+let detail=self.cb_detail[slot]
+self.cb_fn[slot]=none
+self.cb_free.push(slot)
+if not self.cancelled.is_empty()and self.cancelled.contains(seq){
+self.cancelled.remove(seq)
+continue
+}
+self.now_ns=t
+self.events_run+=1
+self.record_trace(seq,kind,pid,target,detail)
+let prev_pid=self.cur_pid
+self.cur_pid=pid
+match cb_opt{
+some(f)=>f(mut self)
+none=>{}
+}
+self.cur_pid=prev_pid
+return true
+}
+}
+}
+}
+/// Runs until the event queue is empty or `stop()` is called.
+pub fn run(mut self){
+while not self.stopped{
+if not self.step(){
+break
+}
+}
+}
+// Discards the top event of the queue if it has been cancelled, recycling its slot.
+fn discard_cancelled_head(mut self)->Bool{
+if self.cancelled.is_empty(){
+return false
+}
+match self.pq.peek(){
+none=>false
+some((_t,seq,_slot))=>{
+if not self.cancelled.contains(seq){
+return false
+}
+let _=self.pq.pop()
+self.cancelled.remove(seq)
+match self.cb_fn[_slot]{
+some(_)=>{
+self.cb_fn[_slot]=none
+self.cb_free.push(_slot)
+}
+none=>{}
+}
+true
+}
+}
+}
+/// Runs all events with timestamp `<= end_ns` (or until `stop()`), then advances `now()` to `end_ns` if not stopped.
+pub fn run_until(mut self,end_ns:Int){
+if end_ns<self.now_ns{
+panic("des.Sim.run_until: end_ns is in the past")
+}
+while not self.stopped{
+if self.discard_cancelled_head(){
+continue
+}
+match self.pq.peek(){
+none=>break
+some((t,_seq,_slot))=>{
+if t>end_ns{
+break
+}
+let _=self.step()
+}
+}
+}
+if not self.stopped and self.now_ns<end_ns{
+self.now_ns=end_ns
+}
+}
+/// Executes at most `max_events` events (or until stopped / queue empty).
+pub fn run_events(mut self,max_events:Int){
+var n=0
+while n<max_events and not self.stopped{
+if not self.step(){
+break
+}
+n+=1
+}
+}
+/// Runs until `stop_when(sim)` returns `true`, `stop()` is called, or the event queue empties.
+pub fn run_until_cond(mut self,stop_when:|des.Sim|->Bool){
+while not self.stopped and not stop_when(self){
+if not self.step(){
+break
+}
+}
+}
+// ---- Cycle mode
+/// Sets the cycle period in nanoseconds (enables cycle mode). Panics if `period_ns <= 0`.
+pub fn set_cycle_period(mut self,period_ns:Int){
+if period_ns<=0{
+panic("des.Sim.set_cycle_period: period_ns must be positive")
+}
+self.cycle_period_ns=period_ns
+}
+/// Returns the configured cycle period in nanoseconds (0 if cycle mode is not set).
+pub fn cycle_period(self)->Int{
+self.cycle_period_ns
+}
+/// Returns the current cycle index (`now() / cycle_period()`). Panics if cycle mode is not configured.
+pub fn cycle(self)->Int{
+if self.cycle_period_ns<=0{
+panic("des.Sim.cycle: cycle period not set")
+}
+self.now_ns/self.cycle_period_ns
+}
+/// Schedules a continuation after `cycles` clock cycles. Panics if `cycles < 0` or cycle period not set.
+pub fn delay_cycles(mut self,cycles:Int,action:|mut des.Sim|->())->Int{
+if self.cycle_period_ns<=0{
+panic("des.Sim.delay_cycles: cycle period not set")
+}
+if cycles<0{
+panic("des.Sim.delay_cycles: cycles must be non-negative")
+}
+self.delay(cycles*self.cycle_period_ns,action)
+}
+/// Advances the simulation by one full cycle, returning the number of events executed in that cycle.
+pub fn step_cycle(mut self)->Int{
+if self.cycle_period_ns<=0{
+panic("des.Sim.step_cycle: cycle period not set")
+}
+let before=self.events_run
+let target=(self.now_ns/self.cycle_period_ns+1)*self.cycle_period_ns
+self.run_until(target)
+self.events_run-before
+}
+/// Runs `n` clock cycles (or until stopped).
+pub fn run_cycles(mut self,n:Int){
+for _ in 0..n{
+if self.stopped{
+break
+}
+let _=self.step_cycle()
+}
+}
+// ---- Pure RNG delegation
+/// Returns a `Float` uniformly distributed in `[0.0, 1.0)`.
+pub fn rand_float(mut self)->Float{
+self.prng.next_float()
+}
+/// Returns a `Float` uniformly distributed in `[lo, hi)`.
+pub fn rand_uniform(mut self,lo:Float,hi:Float)->Float{
+self.prng.uniform(lo,hi)
+}
+/// Returns an unbiased `Int` in `lo <= x < hi`.
+pub fn rand_int(mut self,lo:Int,hi:Int)->Int{
+self.prng.uniform_int(lo,hi)
+}
+/// Returns `true` with probability `p`.
+pub fn rand_bernoulli(mut self,p:Float)->Bool{
+self.prng.bernoulli(p)
+}
+/// Returns an exponentially distributed sample with rate `rate > 0.0`.
+pub fn rand_exp(mut self,rate:Float)->Float{
+self.prng.exp(rate)
+}
+/// Returns an exponentially distributed duration in integer nanoseconds with mean `mean_ns > 0.0`.
+pub fn rand_exp_ns(mut self,mean_ns:Float)->Int{
+self.prng.exp_ns(mean_ns)
+}
+/// Returns a normally distributed sample.
+pub fn rand_normal(mut self,mean:Float,std_dev:Float)->Float{
+self.prng.normal(mean,std_dev)
+}
+/// Creates an independent child `des.Rng` seeded from the simulator's stream.
+pub fn fork_rng(mut self)->des.Rng{
+des.Rng.new(self.prng.next_bits())
+}
+// ---- Statistics (counters, time-weighted gauges, latency histograms)
+/// Increments named counter `name` by `delta`.
+pub fn inc(mut self,name:Str,delta:Int){
+let cur=self.counters.get(name).unwrap_or(0)
+self.counters.insert(name,cur+delta)
+}
+/// Returns the value of named counter `name` (0 if never incremented).
+pub fn count(self,name:Str)->Int{
+self.counters.get(name).unwrap_or(0)
+}
+/// Sets time-weighted gauge `name` to `val` at the current virtual time.
+pub fn gauge_set(mut self,name:Str,val:Float){
+match self.gauges.get(name){
+some(tw)=>{
+var g=tw
+g.record(self.now_ns,val)
+self.gauges.insert(name,g)
+}
+none=>self.gauges.insert(name,des.TimeWeighted.new(self.now_ns,val))
+}
+}
+/// Adds `delta` to time-weighted gauge `name` at the current virtual time (starts at 0.0 if absent).
+pub fn gauge_add(mut self,name:Str,delta:Float){
+match self.gauges.get(name){
+some(tw)=>{
+var g=tw
+g.add(self.now_ns,delta)
+self.gauges.insert(name,g)
+}
+none=>{
+var g=des.TimeWeighted.new(self.now_ns,0.0)
+g.record(self.now_ns,delta)
+self.gauges.insert(name,g)
+}
+}
+}
+/// Current value of gauge `name` (0.0 if absent).
+pub fn gauge_val(self,name:Str)->Float{
+match self.gauges.get(name){
+some(g)=>g.current()
+none=>0.0
+}
+}
+/// Time-weighted mean of gauge `name` up to `now()` (0.0 if absent).
+pub fn gauge_mean(self,name:Str)->Float{
+match self.gauges.get(name){
+some(g)=>g.mean(self.now_ns)
+none=>0.0
+}
+}
+/// Minimum recorded value of gauge `name` (0.0 if absent).
+pub fn gauge_min(self,name:Str)->Float{
+match self.gauges.get(name){
+some(g)=>g.min()
+none=>0.0
+}
+}
+/// Maximum recorded value of gauge `name` (0.0 if absent).
+pub fn gauge_max(self,name:Str)->Float{
+match self.gauges.get(name){
+some(g)=>g.max()
+none=>0.0
+}
+}
+/// Records a latency sample (in nanoseconds) into named histogram `name`.
+pub fn record_latency(mut self,name:Str,latency_ns:Int){
+match self.hists.get(name){
+some(h)=>{
+var hh=h
+hh.record(latency_ns)
+self.hists.insert(name,hh)
+}
+none=>{
+var hh=hist.new()
+hh.record(latency_ns)
+self.hists.insert(name,hh)
+}
+}
+}
+/// Returns the named latency histogram, if any samples were recorded.
+pub fn latency_hist(self,name:Str)->Opt[hist.Hist]{
+self.hists.get(name)
+}
+/// Mean latency of named histogram `name` (0.0 if absent).
+pub fn latency_mean(self,name:Str)->Float{
+match self.hists.get(name){
+some(h)=>h.mean()
+none=>0.0
+}
+}
+/// Percentile `p` (0.0 to 100.0) of named histogram `name` (0 if absent).
+pub fn latency_percentile(self,name:Str,p:Float)->Int{
+match self.hists.get(name){
+some(h)=>h.percentile(p)
+none=>0
+}
+}
+/// Sample count of named histogram `name` (0 if absent).
+pub fn latency_count(self,name:Str)->Int{
+match self.hists.get(name){
+some(h)=>h.count()
+none=>0
+}
+}
+// ---- Resources
+fn add_res_inner(mut self,name:Str,capacity:Int,policy:Int)->Int{
+if capacity<1{
+panic("des.Sim.add_resource: capacity must be >= 1")
+}
+let id=self.resources.len()
+self.resources.push(des.Resource{name:name,capacity:capacity,policy:policy,busy:0,holders:[],waiters:[],pq:heap.Heap.new_min(),qlen:0,busy_stat:des.TimeWeighted.new(self.now_ns,0.0),qlen_stat:des.TimeWeighted.new(self.now_ns,0.0),wait_hist:hist.new(),acquisitions:0,timeouts:0})
+id
+}
+/// Adds a FIFO resource with `capacity >= 1`. Returns its resource ID.
+pub fn add_resource(mut self,name:Str,capacity:Int)->Int{
+self.add_res_inner(name,capacity,des.FIFO)
+}
+/// Adds a priority-queued resource with `capacity >= 1` (lower priority number served first). Returns its resource ID.
+pub fn add_priority_resource(mut self,name:Str,capacity:Int)->Int{
+self.add_res_inner(name,capacity,des.PRIORITY)
+}
+/// Attempts to acquire one unit of `res_id` immediately without waiting. Returns `true` if acquired.
+pub fn try_acquire(mut self,res_id:Int)->Bool{
+if res_id<0 or res_id>=self.resources.len(){
+panic("des.Sim.try_acquire: invalid resource id")
+}
+if self.resources[res_id].busy<self.resources[res_id].capacity{
+self.resources[res_id].busy+=1
+self.resources[res_id].holders.push(self.cur_pid)
+self.resources[res_id].acquisitions+=1
+let b=self.resources[res_id].busy.to[Float]()
+self.resources[res_id].busy_stat.record(self.now_ns,b)
+self.resources[res_id].wait_hist.record(0)
+return true
+}
+false
+}
+/// Acquires one unit of `res_id` (priority 0) and invokes `on_acquired` once granted.
+pub fn acquire(mut self,res_id:Int,on_acquired:|mut des.Sim|->()){
+self.acquire_prio(res_id,0,on_acquired)
+}
+/// Acquires one unit of `res_id` with `priority` (lower value = higher priority for priority resources).
+pub fn acquire_prio(mut self,res_id:Int,priority:Int,on_acquired:|mut des.Sim|->()){
+self.acquire_timeout(res_id,priority,-1,|mut s,_ok|on_acquired(mut s))
+}
+/// Acquires one unit of `res_id` with optional `timeout_ns` (`< 0` means no timeout).
+/// `on_done` receives `true` when acquired, or `false` if the timeout expired first.
+pub fn acquire_timeout(mut self,res_id:Int,priority:Int,timeout_ns:Int,on_done:|mut des.Sim,Bool|->()){
+if res_id<0 or res_id>=self.resources.len(){
+panic("des.Sim.acquire_timeout: invalid resource id")
+}
+let pid=self.cur_pid
+if self.resources[res_id].busy<self.resources[res_id].capacity{
+self.resources[res_id].busy+=1
+self.resources[res_id].holders.push(pid)
+self.resources[res_id].acquisitions+=1
+let b=self.resources[res_id].busy.to[Float]()
+self.resources[res_id].busy_stat.record(self.now_ns,b)
+self.resources[res_id].wait_hist.record(0)
+let t=self.now_ns
+let _=self.enqueue_event(t,des.EV_ACQUIRE,pid,res_id,0,|mut s|on_done(mut s,true))
+return
+}
+if timeout_ns==0{
+self.resources[res_id].timeouts+=1
+let t=self.now_ns
+let _=self.enqueue_event(t,des.EV_TIMEOUT,pid,res_id,0,|mut s|on_done(mut s,false))
+return
+}
+let widx=self.resources[res_id].waiters.len()
+let seq=self.next_seq
+self.next_seq+=1
+let prio_key=if self.resources[res_id].policy==des.PRIORITY{priority}else{0}
+var tseq=-1
+if timeout_ns>0{
+let deadline=self.now_ns+timeout_ns
+tseq=self.enqueue_event(deadline,des.EV_TIMEOUT,pid,res_id,widx,|mut s|{
+if widx<s.resources[res_id].waiters.len()and s.resources[res_id].waiters[widx].active{
+s.resources[res_id].waiters[widx].active=false
+s.resources[res_id].qlen-=1
+let ql=s.resources[res_id].qlen.to[Float]()
+s.resources[res_id].qlen_stat.record(s.now_ns,ql)
+s.resources[res_id].timeouts+=1
+let cb=s.resources[res_id].waiters[widx].on_done
+cb(mut s,false)
+}
+})
+}
+self.resources[res_id].waiters.push(des.ResWaiter{pid:pid,enqueued_ns:self.now_ns,active:true,timeout_seq:tseq,on_done:on_done})
+self.resources[res_id].pq.push((prio_key,seq,widx))
+self.resources[res_id].qlen+=1
+let ql=self.resources[res_id].qlen.to[Float]()
+self.resources[res_id].qlen_stat.record(self.now_ns,ql)
+}
+/// Releases one unit of `res_id` held by the current process and wakes the next queued waiter if any.
+pub fn release(mut self,res_id:Int){
+if res_id<0 or res_id>=self.resources.len(){
+panic("des.Sim.release: invalid resource id")
+}
+if self.resources[res_id].busy<=0{
+panic("des.Sim.release: resource is not held")
+}
+// Remove one matching holder entry for cur_pid (or the first entry if released from root pid 0).
+var found=-1
+var i=0
+while i<self.resources[res_id].holders.len(){
+if self.resources[res_id].holders[i]==self.cur_pid{
+found=i
+break
+}
+i+=1
+}
+if found<0{
+if self.cur_pid==0 and not self.resources[res_id].holders.is_empty(){
+found=0
+}else{
+panic("des.Sim.release: current process does not hold resource")
+}
+}
+let _=self.resources[res_id].holders.remove(found)
+self.resources[res_id].busy-=1
+let b_after=self.resources[res_id].busy.to[Float]()
+self.resources[res_id].busy_stat.record(self.now_ns,b_after)
+// Record release in trace hash/log directly via next_seq without scheduling a dummy event.
+let rel_seq=self.next_seq
+self.next_seq+=1
+let rpid=self.cur_pid
+self.record_trace(rel_seq,des.EV_RELEASE,rpid,res_id,0)
+// Grant to next active waiter in queue order.
+loop{
+match self.resources[res_id].pq.pop(){
+none=>{
+self.resources[res_id].waiters=[]
+break
+}
+some((_pk,_wseq,widx))=>{
+if widx>=self.resources[res_id].waiters.len()or not self.resources[res_id].waiters[widx].active{
+continue
+}
+self.resources[res_id].waiters[widx].active=false
+let wpid=self.resources[res_id].waiters[widx].pid
+let wait_ns=self.now_ns-self.resources[res_id].waiters[widx].enqueued_ns
+let tseq=self.resources[res_id].waiters[widx].timeout_seq
+let cb=self.resources[res_id].waiters[widx].on_done
+if tseq>=0{
+let _=self.cancel(tseq)
+}
+self.resources[res_id].qlen-=1
+let ql=self.resources[res_id].qlen.to[Float]()
+self.resources[res_id].qlen_stat.record(self.now_ns,ql)
+self.resources[res_id].busy+=1
+self.resources[res_id].holders.push(wpid)
+self.resources[res_id].acquisitions+=1
+let b2=self.resources[res_id].busy.to[Float]()
+self.resources[res_id].busy_stat.record(self.now_ns,b2)
+self.resources[res_id].wait_hist.record(wait_ns)
+if self.resources[res_id].pq.is_empty(){
+self.resources[res_id].waiters=[]
+}
+let t=self.now_ns
+let _=self.enqueue_event(t,des.EV_ACQUIRE,wpid,res_id,wait_ns,|mut s|cb(mut s,true))
+break
+}
+}
+}
+}
+/// Number of units currently in use on resource `res_id`.
+pub fn resource_busy(self,res_id:Int)->Int{
+self.resources[res_id].busy
+}
+/// Total capacity of resource `res_id`.
+pub fn resource_capacity(self,res_id:Int)->Int{
+self.resources[res_id].capacity
+}
+/// Current number of processes waiting for resource `res_id`.
+pub fn resource_queue_len(self,res_id:Int)->Int{
+self.resources[res_id].qlen
+}
+/// Time-weighted utilization (`mean_busy / capacity`) of resource `res_id` up to `now()`.
+pub fn resource_utilization(self,res_id:Int)->Float{
+self.resources[res_id].busy_stat.mean(self.now_ns)/self.resources[res_id].capacity.to[Float]()
+}
+/// Time-weighted mean queue length of resource `res_id` up to `now()`.
+pub fn resource_mean_queue_len(self,res_id:Int)->Float{
+self.resources[res_id].qlen_stat.mean(self.now_ns)
+}
+/// Latency histogram of queue waiting times (in ns) for resource `res_id`.
+pub fn resource_wait_hist(self,res_id:Int)->hist.Hist{
+self.resources[res_id].wait_hist
+}
+/// Total granted acquisitions on resource `res_id`.
+pub fn resource_acquisitions(self,res_id:Int)->Int{
+self.resources[res_id].acquisitions
+}
+/// Total timed-out acquisition attempts on resource `res_id`.
+pub fn resource_timeouts(self,res_id:Int)->Int{
+self.resources[res_id].timeouts
+}
+/// Detects a wait-for deadlock cycle among processes holding and waiting on resources.
+/// Returns `some(Deadlock)` with the cycle of PIDs and resource IDs if a deadlock exists, else `none`.
+pub fn detect_deadlock(self)->Opt[des.Deadlock]{
+// Build adjacency list: for each pid, list of (holder_pid, res_id) it is waiting on.
+let n=self.next_pid
+var adj:List[List[(Int,Int)]]=[]
+for _ in 0..n{
+adj.push([])
+}
+for rid in 0..self.resources.len(){
+let res=self.resources[rid]
+for w in res.waiters{
+if w.active and w.pid>0 and w.pid<n{
+for h in res.holders{
+if h>0 and h<n{
+adj[w.pid].push((h,rid))
+}
+}
+}
+}
+}
+// Deterministic iterative/recursive DFS with 3-color marking: 0=unvisited, 1=on stack, 2=done.
+var color:List[Int]=[]
+for _ in 0..n{
+color.push(0)
+}
+var path_pids:List[Int]=[]
+var path_res:List[Int]=[]
+for start in 1..n{
+if color[start]==0 and not adj[start].is_empty(){
+match des.dfs_deadlock(start,adj,mut color,mut path_pids,mut path_res){
+some(dl)=>return some(dl)
+none=>{}
+}
+}
+}
+none
+}
+// ---- Stores (FIFO bounded or unbounded item buffers)
+/// Adds a FIFO item store (`capacity <= 0` means unbounded). Returns its store ID.
+pub fn add_store(mut self,name:Str,capacity:Int)->Int{
+let id=self.stores.len()
+self.stores.push(des.Store{name:name,capacity:capacity,items:[],head:0,put_waiters:[],put_head:0,get_waiters:[],get_head:0,len_stat:des.TimeWeighted.new(self.now_ns,0.0),put_wait_hist:hist.new(),get_wait_hist:hist.new(),puts:0,gets:0})
+id
+}
+/// Current number of items in store `store_id`.
+pub fn store_len(self,store_id:Int)->Int{
+self.stores[store_id].items.len()-self.stores[store_id].head
+}
+/// Configured capacity of store `store_id` (`<= 0` means unbounded).
+pub fn store_capacity(self,store_id:Int)->Int{
+self.stores[store_id].capacity
+}
+/// Time-weighted mean item count in store `store_id` up to `now()`.
+pub fn store_mean_len(self,store_id:Int)->Float{
+self.stores[store_id].len_stat.mean(self.now_ns)
+}
+/// Total completed `put` operations on store `store_id`.
+pub fn store_puts(self,store_id:Int)->Int{
+self.stores[store_id].puts
+}
+/// Total completed `get` operations on store `store_id`.
+pub fn store_gets(self,store_id:Int)->Int{
+self.stores[store_id].gets
+}
+/// Wait-time histogram (in ns) for `put` operations on store `store_id`.
+pub fn store_put_wait_hist(self,store_id:Int)->hist.Hist{
+self.stores[store_id].put_wait_hist
+}
+/// Wait-time histogram (in ns) for `get` operations on store `store_id`.
+pub fn store_get_wait_hist(self,store_id:Int)->hist.Hist{
+self.stores[store_id].get_wait_hist
+}
+fn store_compact_items(mut self,store_id:Int){
+let h=self.stores[store_id].head
+let n=self.stores[store_id].items.len()
+if h==n{
+self.stores[store_id].items=[]
+self.stores[store_id].head=0
+}else if h>64 and h*2>=n{
+self.stores[store_id].items=self.stores[store_id].items[h..n]
+self.stores[store_id].head=0
+}
+}
+// Pops next active get waiter index, or -1 if none.
+fn store_pop_getter(mut self,store_id:Int)->Int{
+while self.stores[store_id].get_head<self.stores[store_id].get_waiters.len(){
+let idx=self.stores[store_id].get_head
+self.stores[store_id].get_head+=1
+if self.stores[store_id].get_waiters[idx].active{
+self.stores[store_id].get_waiters[idx].active=false
+return idx
+}
+}
+self.stores[store_id].get_waiters=[]
+self.stores[store_id].get_head=0
+-1
+}
+// Pops next active put waiter index, or -1 if none.
+fn store_pop_putter(mut self,store_id:Int)->Int{
+while self.stores[store_id].put_head<self.stores[store_id].put_waiters.len(){
+let idx=self.stores[store_id].put_head
+self.stores[store_id].put_head+=1
+if self.stores[store_id].put_waiters[idx].active{
+self.stores[store_id].put_waiters[idx].active=false
+return idx
+}
+}
+self.stores[store_id].put_waiters=[]
+self.stores[store_id].put_head=0
+-1
+}
+/// Non-blocking put into store `store_id`. Returns `true` if accepted immediately.
+pub fn try_put(mut self,store_id:Int,item:Int)->Bool{
+if store_id<0 or store_id>=self.stores.len(){
+panic("des.Sim.try_put: invalid store id")
+}
+// Hand off directly to a waiting getter if one exists.
+let gidx=self.store_pop_getter(store_id)
+if gidx>=0{
+let gpid=self.stores[store_id].get_waiters[gidx].pid
+let wait_ns=self.now_ns-self.stores[store_id].get_waiters[gidx].enqueued_ns
+let tseq=self.stores[store_id].get_waiters[gidx].timeout_seq
+let gcb=self.stores[store_id].get_waiters[gidx].on_done
+if tseq>=0{
+let _=self.cancel(tseq)
+}
+self.stores[store_id].puts+=1
+self.stores[store_id].gets+=1
+self.stores[store_id].put_wait_hist.record(0)
+self.stores[store_id].get_wait_hist.record(wait_ns)
+let t=self.now_ns
+let _=self.enqueue_event(t,des.EV_GET,gpid,store_id,item,|mut s|gcb(mut s,some(item)))
+return true
+}
+let cap=self.stores[store_id].capacity
+let cur_len=self.store_len(store_id)
+if cap>0 and cur_len>=cap{
+return false
+}
+self.stores[store_id].items.push(item)
+self.stores[store_id].puts+=1
+self.stores[store_id].put_wait_hist.record(0)
+let nl=self.store_len(store_id).to[Float]()
+self.stores[store_id].len_stat.record(self.now_ns,nl)
+true
+}
+/// Non-blocking get from store `store_id`. Returns `some(item)` if an item was available.
+pub fn try_get(mut self,store_id:Int)->Opt[Int]{
+if store_id<0 or store_id>=self.stores.len(){
+panic("des.Sim.try_get: invalid store id")
+}
+if self.store_len(store_id)==0{
+// Check if a blocked putter exists (e.g. capacity == 0 rendezvous? capacity <= 0 is unbounded, so no).
+return none
+}
+let h=self.stores[store_id].head
+let item=self.stores[store_id].items[h]
+self.stores[store_id].head=h+1
+self.store_compact_items(store_id)
+self.stores[store_id].gets+=1
+self.stores[store_id].get_wait_hist.record(0)
+// Wake a waiting putter if space freed up.
+let pidx=self.store_pop_putter(store_id)
+if pidx>=0{
+let ppid=self.stores[store_id].put_waiters[pidx].pid
+let pitem=self.stores[store_id].put_waiters[pidx].item
+let wait_ns=self.now_ns-self.stores[store_id].put_waiters[pidx].enqueued_ns
+let tseq=self.stores[store_id].put_waiters[pidx].timeout_seq
+let pcb=self.stores[store_id].put_waiters[pidx].on_done
+if tseq>=0{
+let _=self.cancel(tseq)
+}
+self.stores[store_id].items.push(pitem)
+self.stores[store_id].puts+=1
+self.stores[store_id].put_wait_hist.record(wait_ns)
+let t=self.now_ns
+let _=self.enqueue_event(t,des.EV_PUT,ppid,store_id,pitem,|mut s|pcb(mut s,true))
+}
+let nl=self.store_len(store_id).to[Float]()
+self.stores[store_id].len_stat.record(self.now_ns,nl)
+some(item)
+}
+/// Puts `item` into `store_id`, blocking if bounded and full until space is available.
+pub fn put(mut self,store_id:Int,item:Int,on_done:|mut des.Sim|->()){
+self.put_timeout(store_id,item,-1,|mut s,_ok|on_done(mut s))
+}
+/// Puts `item` into `store_id` with optional `timeout_ns` (`< 0` for no timeout).
+pub fn put_timeout(mut self,store_id:Int,item:Int,timeout_ns:Int,on_done:|mut des.Sim,Bool|->()){
+let pid=self.cur_pid
+if self.try_put(store_id,item){
+let t=self.now_ns
+let _=self.enqueue_event(t,des.EV_PUT,pid,store_id,item,|mut s|on_done(mut s,true))
+return
+}
+if timeout_ns==0{
+let t=self.now_ns
+let _=self.enqueue_event(t,des.EV_TIMEOUT,pid,store_id,0,|mut s|on_done(mut s,false))
+return
+}
+let widx=self.stores[store_id].put_waiters.len()
+var tseq=-1
+if timeout_ns>0{
+let deadline=self.now_ns+timeout_ns
+tseq=self.enqueue_event(deadline,des.EV_TIMEOUT,pid,store_id,widx,|mut s|{
+if widx<s.stores[store_id].put_waiters.len()and s.stores[store_id].put_waiters[widx].active{
+s.stores[store_id].put_waiters[widx].active=false
+let cb=s.stores[store_id].put_waiters[widx].on_done
+cb(mut s,false)
+}
+})
+}
+self.stores[store_id].put_waiters.push(des.StorePutWaiter{pid:pid,item:item,enqueued_ns:self.now_ns,active:true,timeout_seq:tseq,on_done:on_done})
+}
+/// Gets an item from `store_id`, blocking if empty until an item is put.
+pub fn get(mut self,store_id:Int,on_item:|mut des.Sim,Int|->()){
+self.get_timeout(store_id,-1,|mut s,opt|{
+match opt{
+some(v)=>on_item(mut s,v)
+none=>{}
+}
+})
+}
+/// Gets an item from `store_id` with optional `timeout_ns` (`< 0` for no timeout).
+/// `on_done` receives `some(item)` or `none` on timeout.
+pub fn get_timeout(mut self,store_id:Int,timeout_ns:Int,on_done:|mut des.Sim,Opt[Int]|->()){
+let pid=self.cur_pid
+match self.try_get(store_id){
+some(item)=>{
+let t=self.now_ns
+let _=self.enqueue_event(t,des.EV_GET,pid,store_id,item,|mut s|on_done(mut s,some(item)))
+return
+}
+none=>{}
+}
+if timeout_ns==0{
+let t=self.now_ns
+let _=self.enqueue_event(t,des.EV_TIMEOUT,pid,store_id,0,|mut s|on_done(mut s,none))
+return
+}
+let widx=self.stores[store_id].get_waiters.len()
+var tseq=-1
+if timeout_ns>0{
+let deadline=self.now_ns+timeout_ns
+tseq=self.enqueue_event(deadline,des.EV_TIMEOUT,pid,store_id,widx,|mut s|{
+if widx<s.stores[store_id].get_waiters.len()and s.stores[store_id].get_waiters[widx].active{
+s.stores[store_id].get_waiters[widx].active=false
+let cb=s.stores[store_id].get_waiters[widx].on_done
+cb(mut s,none)
+}
+})
+}
+self.stores[store_id].get_waiters.push(des.StoreGetWaiter{pid:pid,enqueued_ns:self.now_ns,active:true,timeout_seq:tseq,on_done:on_done})
+}
+// ---- Event flags
+/// Adds an event flag (initially unset). Returns its flag ID.
+pub fn add_flag(mut self,name:Str)->Int{
+let id=self.flags.len()
+self.flags.push(des.Flag{name:name,is_set:false,waiters:[]})
+id
+}
+/// Returns `true` if flag `flag_id` is currently set.
+pub fn is_flag_set(self,flag_id:Int)->Bool{
+self.flags[flag_id].is_set
+}
+fn wake_flag_waiters(mut self,flag_id:Int){
+let ws=self.flags[flag_id].waiters
+self.flags[flag_id].waiters=[]
+let t=self.now_ns
+for w in ws{
+if w.active{
+if w.timeout_seq>=0{
+let _=self.cancel(w.timeout_seq)
+}
+let cb=w.on_done
+let _=self.enqueue_event(t,des.EV_FLAG_WAKE,w.pid,flag_id,1,|mut s|cb(mut s,true))
+}
+}
+}
+/// Sets flag `flag_id` and wakes all current waiters in FIFO order.
+pub fn set_flag(mut self,flag_id:Int){
+if flag_id<0 or flag_id>=self.flags.len(){
+panic("des.Sim.set_flag: invalid flag id")
+}
+self.flags[flag_id].is_set=true
+let seq=self.next_seq
+self.next_seq+=1
+let pid=self.cur_pid
+self.record_trace(seq,des.EV_FLAG_SET,pid,flag_id,1)
+self.wake_flag_waiters(flag_id)
+}
+/// Clears flag `flag_id`.
+pub fn clear_flag(mut self,flag_id:Int){
+if flag_id<0 or flag_id>=self.flags.len(){
+panic("des.Sim.clear_flag: invalid flag id")
+}
+self.flags[flag_id].is_set=false
+}
+/// Wakes all current waiters on `flag_id` in FIFO order without leaving the flag set.
+pub fn pulse_flag(mut self,flag_id:Int){
+if flag_id<0 or flag_id>=self.flags.len(){
+panic("des.Sim.pulse_flag: invalid flag id")
+}
+let seq=self.next_seq
+self.next_seq+=1
+let pid=self.cur_pid
+self.record_trace(seq,des.EV_FLAG_SET,pid,flag_id,0)
+self.wake_flag_waiters(flag_id)
+}
+/// Waits until flag `flag_id` is set or pulsed, then invokes `on_wake`.
+pub fn wait_flag(mut self,flag_id:Int,on_wake:|mut des.Sim|->()){
+self.wait_flag_timeout(flag_id,-1,|mut s,_ok|on_wake(mut s))
+}
+/// Waits for flag `flag_id` with optional `timeout_ns` (`< 0` for no timeout).
+/// `on_done` receives `true` when signaled or `false` on timeout.
+pub fn wait_flag_timeout(mut self,flag_id:Int,timeout_ns:Int,on_done:|mut des.Sim,Bool|->()){
+if flag_id<0 or flag_id>=self.flags.len(){
+panic("des.Sim.wait_flag_timeout: invalid flag id")
+}
+let pid=self.cur_pid
+let t=self.now_ns
+if self.flags[flag_id].is_set{
+let _=self.enqueue_event(t,des.EV_FLAG_WAKE,pid,flag_id,1,|mut s|on_done(mut s,true))
+return
+}
+if timeout_ns==0{
+let _=self.enqueue_event(t,des.EV_TIMEOUT,pid,flag_id,0,|mut s|on_done(mut s,false))
+return
+}
+let widx=self.flags[flag_id].waiters.len()
+var tseq=-1
+if timeout_ns>0{
+let deadline=t+timeout_ns
+tseq=self.enqueue_event(deadline,des.EV_TIMEOUT,pid,flag_id,widx,|mut s|{
+if widx<s.flags[flag_id].waiters.len()and s.flags[flag_id].waiters[widx].active{
+s.flags[flag_id].waiters[widx].active=false
+let cb=s.flags[flag_id].waiters[widx].on_done
+cb(mut s,false)
+}
+})
+}
+self.flags[flag_id].waiters.push(des.FlagWaiter{pid:pid,active:true,timeout_seq:tseq,on_done:on_done})
+}
+}
+// Depth-first search for a cycle in the resource wait-for graph.
+fn dfs_deadlock(u:Int,adj:List[List[(Int,Int)]],mut color:List[Int],mut path_pids:List[Int],mut path_res:List[Int])->Opt[des.Deadlock]{
+color[u]=1
+path_pids.push(u)
+for(v,rid)in adj[u]{
+path_res.push(rid)
+if color[v]==1{
+// Extract the cycle starting from `v`.
+var start=0
+while start<path_pids.len()and path_pids[start]!=v{
+start+=1
+}
+let cpids=path_pids[start..path_pids.len()]
+let cres=path_res[start..path_res.len()]
+return some(des.Deadlock{cycle_pids:cpids,cycle_resources:cres})
+}
+if color[v]==0{
+match des.dfs_deadlock(v,adj,mut color,mut path_pids,mut path_res){
+some(dl)=>return some(dl)
+none=>{}
+}
+}
+let _=path_res.pop()
+}
+let _=path_pids.pop()
+color[u]=2
+none
+}

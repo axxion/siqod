@@ -1,0 +1,176 @@
+// Applied DES examples and deadlock detection tests for `std.des`:
+// 1. Multi-server bank with VIP priority, finite customer patience (reneging), and Little's Law.
+// 2. Two-resource and three-resource deadlock detection, plus deadlock-free lock ordering.
+use std.des
+fn bank_arrival(mut sim:des.Sim,tellers:Int,remaining:Int){
+if remaining<=0{
+return
+}
+// Mean interarrival: 400 ns; 3 tellers with mean service 1050 ns -> heavy load so priorities matter.
+let dt=sim.rand_exp_ns(400.0)
+let _=sim.delay(dt,|mut s|{
+let arr=s.now()
+let is_vip=s.rand_bernoulli(0.25)
+let prio=if is_vip{0}else{1}
+let patience=if is_vip{5000}else{2000}
+s.inc("arrived",1)
+s.gauge_add("in_bank",1.0)
+s.acquire_timeout(tellers,prio,patience,|mut s1,ok|{
+if not ok{
+s1.inc("reneged",1)
+s1.gauge_add("in_bank",-1.0)
+s1.record_latency("bank_time",s1.now()-arr)
+return
+}
+let wait=s1.now()-arr
+if is_vip{
+s1.record_latency("vip_wait",wait)
+}else{
+s1.record_latency("reg_wait",wait)
+}
+let svc=s1.rand_exp_ns(1050.0)
+let _=s1.delay(svc,|mut s2|{
+s2.inc("served",1)
+s2.gauge_add("in_bank",-1.0)
+s2.record_latency("bank_time",s2.now()-arr)
+s2.release(tellers)
+})
+})
+bank_arrival(mut s,tellers,remaining-1)
+})
+}
+fn run_bank(seed:Int,customers:Int)->(Int,Int,Int,Float,Float,Float,Float){
+var s=des.new(seed)
+let tellers=s.add_priority_resource("tellers",3)
+bank_arrival(mut s,tellers,customers)
+s.run()
+let total_ns=s.now().to[Float]()
+let lambda_all=s.count("arrived").to[Float]()/total_ns
+let l_bank=s.gauge_mean("in_bank")
+let w_bank=s.latency_mean("bank_time")
+assert des.check_little_law(l_bank,lambda_all,w_bank,0.01)
+(s.trace_hash(),s.count("served"),s.count("reneged"),s.latency_mean("vip_wait"),s.latency_mean("reg_wait"),s.resource_utilization(tellers),w_bank)
+}
+test"bank multi-server with VIP priority and reneging"{
+let r1=run_bank(777,2000)
+let r2=run_bank(777,2000)
+// Zero-drift replay: identical hash and stats.
+assert r1==r2
+assert r1.1+r1.2==2000
+assert r1.1>1000
+assert r1.2>0
+// VIP customers wait strictly less than regular customers under contention.
+assert r1.3<r1.4
+// Tellers are well utilized.
+assert r1.5>0.6 and r1.5<=1.0
+}
+test"two-resource deadlock detection"{
+var s=des.new(101)
+let r1=s.add_resource("lock_a",1)
+let r2=s.add_resource("lock_b",1)
+let pid_a=s.spawn("proc_a",|mut sim|{
+sim.acquire(r1,|mut s1|{
+let _=s1.delay(10,|mut s2|{
+s2.acquire(r2,|mut s3|{
+s3.inc("a_done",1)
+s3.release(r2)
+s3.release(r1)
+})
+})
+})
+})
+let pid_b=s.spawn("proc_b",|mut sim|{
+sim.acquire(r2,|mut s1|{
+let _=s1.delay(10,|mut s2|{
+s2.acquire(r1,|mut s3|{
+s3.inc("b_done",1)
+s3.release(r1)
+s3.release(r2)
+})
+})
+})
+})
+s.run()
+// Neither process completed because they deadlocked.
+assert s.count("a_done")==0
+assert s.count("b_done")==0
+match s.detect_deadlock(){
+some(dl)=>{
+assert dl.cycle_pids==[pid_a,pid_b]
+assert dl.cycle_resources==[r2,r1]
+}
+none=>assert false
+}
+}
+test"three-resource deadlock cycle detection"{
+var s=des.new(102)
+let r1=s.add_resource("r1",1)
+let r2=s.add_resource("r2",1)
+let r3=s.add_resource("r3",1)
+let p1=s.spawn("p1",|mut sim|{
+sim.acquire(r1,|mut s1|{
+let _=s1.delay(5,|mut s2|s2.acquire(r2,|mut s3|{
+s3.release(r2)
+s3.release(r1)
+}))
+})
+})
+let p2=s.spawn("p2",|mut sim|{
+sim.acquire(r2,|mut s1|{
+let _=s1.delay(5,|mut s2|s2.acquire(r3,|mut s3|{
+s3.release(r3)
+s3.release(r2)
+}))
+})
+})
+let p3=s.spawn("p3",|mut sim|{
+sim.acquire(r3,|mut s1|{
+let _=s1.delay(5,|mut s2|s2.acquire(r1,|mut s3|{
+s3.release(r1)
+s3.release(r3)
+}))
+})
+})
+s.run()
+match s.detect_deadlock(){
+some(dl)=>{
+assert dl.cycle_pids==[p1,p2,p3]
+assert dl.cycle_resources==[r2,r3,r1]
+}
+none=>assert false
+}
+}
+test"consistent lock ordering avoids deadlock"{
+var s=des.new(103)
+let r1=s.add_resource("lock_a",1)
+let r2=s.add_resource("lock_b",1)
+let _=s.spawn("proc_a",|mut sim|{
+sim.acquire(r1,|mut s1|{
+let _=s1.delay(10,|mut s2|{
+s2.acquire(r2,|mut s3|{
+s3.inc("done",1)
+s3.release(r2)
+s3.release(r1)
+})
+})
+})
+})
+let _=s.spawn("proc_b",|mut sim|{
+sim.acquire(r1,|mut s1|{
+let _=s1.delay(10,|mut s2|{
+s2.acquire(r2,|mut s3|{
+s3.inc("done",1)
+s3.release(r2)
+s3.release(r1)
+})
+})
+})
+})
+s.run()
+assert s.count("done")==2
+assert s.detect_deadlock().is_none()
+}
+pub fn main(){
+let r=run_bank(777,200)
+assert r.1+r.2==200
+}

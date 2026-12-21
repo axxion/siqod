@@ -1,0 +1,255 @@
+// Core unit tests for `std.des`: virtual time, strict simultaneous event ordering,
+// processes, resources (FIFO and priority), stores, event flags, timeouts, cancellation,
+// stop conditions, cycle mode, statistics, RNG, and zero-drift replay.
+use std.des
+test"strict FIFO ordering for simultaneous events"{
+var s=des.new(1)
+var order_val=0
+// Schedule 40 events at the exact same timestamp t=100; verify they run in insertion order.
+for i in 0..40{
+let idx=i
+let _=s.schedule(100,|mut sim|{
+let expected=sim.count("step")
+assert idx==expected
+sim.inc("step",1)
+sim.inc("weighted",(idx+1)*(expected+1))
+})
+}
+// Also schedule earlier and later events to verify time ordering takes precedence.
+let _=s.schedule(50,|mut sim|{
+assert sim.count("step")==0
+sim.inc("early",1)
+})
+let _=s.schedule(150,|mut sim|{
+assert sim.count("step")==40
+sim.inc("late",1)
+})
+s.run()
+assert s.now()==150
+assert s.count("early")==1
+assert s.count("step")==40
+assert s.count("late")==1
+order_val=s.count("weighted")
+assert order_val>0
+}
+test"delay cancel stop resume and run modes"{
+var s=des.new(7)
+let e1=s.schedule(10,|mut sim|sim.inc("hits",1))
+let e2=s.schedule(20,|mut sim|sim.inc("hits",10))
+let e3=s.schedule(30,|mut sim|sim.inc("hits",100))
+let _=s.schedule(40,|mut sim|sim.inc("hits",1000))
+assert s.cancel(e2)
+assert not s.cancel(e2)
+assert e1>=0
+assert e3>e1
+s.run_until(25)
+assert s.now()==25
+assert s.count("hits")==1
+// Stop via condition before t=40.
+s.run_until_cond(|sim|sim.count("hits")>=101)
+assert s.now()==30
+assert s.count("hits")==101
+// Explicit stop/resume.
+s.stop()
+assert s.is_stopped()
+s.run()
+assert s.count("hits")==101
+s.resume()
+s.run_events(1)
+assert s.now()==40
+assert s.count("hits")==1101
+}
+test"cycle mode stepping and delay_cycles"{
+var s=des.with_cycle(9,10)
+assert s.cycle_period()==10
+assert s.cycle()==0
+let _=s.spawn("clk",|mut sim|{
+sim.inc("ticks",1)
+let _=sim.delay_cycles(2,|mut sim2|{
+sim2.inc("ticks",10)
+let _=sim2.delay_cycles(3,|mut sim3|{
+sim3.inc("ticks",100)
+})
+})
+})
+let n0=s.step_cycle()
+assert s.now()==10
+assert s.cycle()==1
+assert n0==1
+assert s.count("ticks")==1
+s.run_cycles(2)
+assert s.now()==30
+assert s.cycle()==3
+assert s.count("ticks")==11
+s.run_cycles(3)
+assert s.now()==60
+assert s.cycle()==6
+assert s.count("ticks")==111
+}
+test"FIFO and priority resources with timeout"{
+var s=des.new(11)
+let r=s.add_priority_resource("cpu",1)
+// Holder grabs resource for 100 ns.
+let _=s.spawn("holder",|mut sim|{
+sim.acquire(r,|mut s1|{
+let _=s1.delay(100,|mut s2|{
+s2.release(r)
+})
+})
+})
+// Low priority arrives at t=10, high priority arrives at t=20, impatient arrives at t=30.
+let _=s.spawn_at("low",10,|mut sim|{
+sim.acquire_prio(r,10,|mut s1|{
+s1.inc("low_got_at",s1.now())
+let _=s1.delay(20,|mut s2|s2.release(r))
+})
+})
+let _=s.spawn_at("high",20,|mut sim|{
+sim.acquire_prio(r,1,|mut s1|{
+s1.inc("high_got_at",s1.now())
+let _=s1.delay(30,|mut s2|s2.release(r))
+})
+})
+let _=s.spawn_at("impatient",30,|mut sim|{
+sim.acquire_timeout(r,5,50,|mut s1,ok|{
+assert not ok
+s1.inc("timed_out_at",s1.now())
+})
+})
+s.run()
+// Impatient times out at 30 + 50 = 80.
+assert s.count("timed_out_at")==80
+// High priority gets resource first at 100, releases at 130.
+assert s.count("high_got_at")==100
+// Low priority gets resource at 130, releases at 150.
+assert s.count("low_got_at")==130
+assert s.now()==150
+assert s.resource_acquisitions(r)==3
+assert s.resource_timeouts(r)==1
+assert s.resource_busy(r)==0
+// Resource was busy continuously from 0 to 150 -> utilization == 1.0.
+let util=s.resource_utilization(r)
+assert util>0.999 and util<=1.001
+}
+test"bounded store put get and timeouts"{
+var s=des.new(13)
+let st=s.add_store("fifo",2)
+// Producer puts 3 items; 3rd blocks until consumer takes one at t=50.
+let _=s.spawn("prod",|mut sim|{
+sim.put(st,101,|mut s1|{
+s1.inc("put1",s1.now()+1)
+s1.put(st,102,|mut s2|{
+s2.inc("put2",s2.now()+1)
+s2.put(st,103,|mut s3|{
+s3.inc("put3_at",s3.now())
+})
+})
+})
+})
+// Consumer starts at t=50 and drains 3 items, then times out on 4th.
+let _=s.spawn_at("cons",50,|mut sim|{
+sim.get(st,|mut s1,v1|{
+assert v1==101
+s1.get(st,|mut s2,v2|{
+assert v2==102
+s2.get(st,|mut s3,v3|{
+assert v3==103
+s3.get_timeout(st,25,|mut s4,opt|{
+assert opt.is_none()
+s4.inc("get_to_at",s4.now())
+})
+})
+})
+})
+})
+s.run()
+assert s.count("put3_at")==50
+assert s.count("get_to_at")==75
+assert s.store_puts(st)==3
+assert s.store_gets(st)==3
+assert s.store_len(st)==0
+}
+test"event flags set clear pulse and timeout"{
+var s=des.new(17)
+let f=s.add_flag("ready")
+let _=s.spawn("w1",|mut sim|{
+sim.wait_flag_timeout(f,50,|mut s1,ok|{
+assert ok
+s1.inc("w1_at",s1.now())
+})
+})
+let _=s.spawn("w2",|mut sim|{
+sim.wait_flag_timeout(f,10,|mut s1,ok|{
+assert not ok
+s1.inc("w2_to_at",s1.now())
+})
+})
+let _=s.schedule(30,|mut sim|{
+sim.pulse_flag(f)
+})
+let _=s.schedule(40,|mut sim|{
+assert not sim.is_flag_set(f)
+sim.set_flag(f)
+assert sim.is_flag_set(f)
+sim.wait_flag(f,|mut s1|{
+s1.inc("immediate_at",s1.now())
+})
+})
+let _=s.schedule(60,|mut sim|{
+sim.clear_flag(f)
+assert not sim.is_flag_set(f)
+})
+s.run()
+assert s.count("w2_to_at")==10
+assert s.count("w1_at")==30
+assert s.count("immediate_at")==40
+assert not s.is_flag_set(f)
+}
+test"time-weighted gauge and latency histogram"{
+var s=des.new(23)
+// Gauge = 2.0 on [0, 100), 6.0 on [100, 300) -> area = 200 + 1200 = 1400, mean = 1400/300 = 4.6666...
+s.gauge_set("q",2.0)
+let _=s.schedule(100,|mut sim|sim.gauge_set("q",6.0))
+let _=s.schedule(100,|mut sim|sim.record_latency("lat",10))
+let _=s.schedule(200,|mut sim|sim.record_latency("lat",20))
+let _=s.schedule(300,|mut sim|sim.record_latency("lat",30))
+s.run_until(300)
+let m=s.gauge_mean("q")
+assert m>4.66 and m<4.67
+assert s.gauge_min("q")==2.0
+assert s.gauge_max("q")==6.0
+assert s.latency_count("lat")==3
+assert s.latency_mean("lat")==20.0
+assert s.latency_percentile("lat",50.0)==20
+assert s.latency_percentile("lat",100.0)==30
+}
+fn run_replay_scenario(seed:Int)->(Int,Int,Int){
+var s=des.new(seed)
+s.enable_trace(true)
+let r=s.add_resource("srv",1)
+for i in 0..30{
+let t=s.rand_int(0,500)
+let _=s.spawn_at("job_{i}",t,|mut sim|{
+sim.acquire(r,|mut s1|{
+let svc=s1.rand_exp_ns(20.0)
+let _=s1.delay(svc,|mut s2|{
+s2.release(r)
+})
+})
+})
+}
+s.run()
+(s.trace_hash(),s.trace().len(),s.now())
+}
+test"zero-drift replay produces identical trace and hash"{
+let a=run_replay_scenario(12345)
+let b=run_replay_scenario(12345)
+let c=run_replay_scenario(54321)
+assert a==b
+assert a.0!=c.0
+assert a.1>60
+}
+pub fn main(){
+let r=run_replay_scenario(99)
+assert r.1>0
+}
