@@ -95,6 +95,22 @@ fn two_hundred_generated_programs_agree_on_interpreter_and_native() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+/// 9.311: the generation policies of `fuzz/policy.py` (`SIQ_FUZZ_POLICY`) are valid and deterministic, each one changes the program of a
+/// seed, an unset, empty, `off` or `default` policy gives the bytes of the unset one, and the hidden `--opt-stats` of the compiler
+/// writes `OPT-STAT: name count` lines to standard error and changes no output (`fuzz/test_policy.py`).
+#[test]
+fn generation_policies_are_deterministic_and_opt_stats_changes_no_output() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no python");
+        return;
+    };
+    let work = common::scratch("fuzzpolicy");
+    let o = Command::new(py).env("PYTHONUTF8", "1").current_dir(fuzz_dir()).arg("test_policy.py").arg("--siq").arg(common::siq()).arg("--work").arg(&work).output().unwrap();
+    let text = common::text(&o.stdout) + &common::text(&o.stderr);
+    assert!(o.status.success() && text.contains("all checks passed"), "{text}");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// 9.64: the second pass of the generator (`fuzz/contracts.py`) gives the same annotated programs for the same seed (it observes
 /// one interpreter run, and that run is deterministic), and the programs have clauses.
 #[test]

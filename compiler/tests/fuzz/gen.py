@@ -15,6 +15,7 @@ Python's `random.Random(seed)` makes a seed the same program on every machine wi
 import random
 import sys
 
+import policy
 import swarm
 
 INTS = ['Int', 'I8', 'I16', 'I32', 'I64', 'U8', 'U16', 'U32', 'U64']
@@ -75,6 +76,7 @@ class Gen:
         self.uses = set()
         self.emi_r = random.Random(seed ^ 0x5EED)
         self.swarm = swarm.profile(seed)     # the feature mask and weights of this seed (None: the fixed distribution)
+        self.policy = policy.load(seed)      # generation policy (None: original behavior, byte-identical)
 
     # ---- plumbing ------------------------------------------------------------------------------------------------
     def fresh(self, p='v'):
@@ -113,7 +115,7 @@ class Gen:
         return self.r.choice(xs)
 
     # ---- literals ------------------------------------------------------------------------------------------------
-    def int_value(self, t):
+    def _base_int_value(self, t):
         r = self.r
         lo, hi = tmin(t), tmax(t)
         k = r.random()
@@ -128,6 +130,12 @@ class Gen:
         if k < 0.70:
             return max(lo, min(hi, int(r.choice([0x55, 0xAA, 0xFF, 0xF0F0, 0x7F7F7F7F, 0x0123456789ABCDEF, 0xFEDCBA9876543210]))))
         return r.randint(lo, hi)
+
+    def int_value(self, t):
+        pol = self.policy
+        if pol is not None and pol.constbuf:
+            return pol.draw_int_value(t, BITS[t], signed(t), tmin(t), tmax(t), self._base_int_value)
+        return self._base_int_value(t)
 
     def int_lit(self, t):
         return lit(t, self.int_value(t))
@@ -145,7 +153,23 @@ class Gen:
 
     # ---- leaves --------------------------------------------------------------------------------------------------
     def leaf(self, t, recv=False):
+        pol = self.policy
         vs = self.vars_of(t)
+        if pol is not None:
+            want_c = pol.want_const_leaf()
+            if want_c is True:
+                if recv:
+                    n = self.fresh('k')
+                    self.w(f"let {n}: {t} = {self.lit_of(t)}")
+                    self.declare(n, t)
+                    pol.record_subexpr(t, n)
+                    return n
+                return self.lit_of(t)
+            reused = pol.reuse_subexpr(t, vs)
+            if reused is not None:
+                return self.ident(reused, t)
+            if want_c is False and vs:
+                return self.ident(self.pick(vs), t)
         if vs and (recv or self.chance(0.7)):
             return self.ident(self.pick(vs), t)
         if recv:
@@ -153,6 +177,8 @@ class Gen:
             n = self.fresh('k')
             self.w(f"let {n}: {t} = {self.lit_of(t)}")
             self.declare(n, t)
+            if pol is not None:
+                pol.record_subexpr(t, n)
             return n
         return self.lit_of(t)
 
@@ -184,13 +210,73 @@ class Gen:
         raise ValueError(t)
 
     # ---- integer expressions -------------------------------------------------------------------------------------
+    def _iexp_identity(self, t, pol):
+        """Generate an algebraic-identity or self-operand integer expression (safe, no overflow/div0)."""
+        x = self.leaf(t, True)
+        kind = pol.r.choice(['sub_self', 'xor_self', 'and_self', 'or_self', 'add_0', 'sub_0', 'or_0', 'xor_0', 'and_0',
+                             'shl_0', 'shr_0', 'mul_1', 'mul_0', 'div_1', 'rem_1', 'cmp_self_t', 'cmp_self_f'])
+        if kind == 'sub_self':
+            return f"({x} - {x})"
+        if kind == 'xor_self':
+            return f"({x} ^ {x})"
+        if kind == 'and_self':
+            return f"({x} & {x})"
+        if kind == 'or_self':
+            return f"({x} | {x})"
+        if kind == 'add_0':
+            return f"({x} + 0)" if pol.r.random() < 0.5 else f"(0 + {x})"
+        if kind == 'sub_0':
+            return f"({x} - 0)"
+        if kind == 'or_0':
+            return f"({x} | 0)" if pol.r.random() < 0.5 else f"(0 | {x})"
+        if kind == 'xor_0':
+            return f"({x} ^ 0)" if pol.r.random() < 0.5 else f"(0 ^ {x})"
+        if kind == 'and_0':
+            return f"({x} & 0)" if pol.r.random() < 0.5 else f"(0 & {x})"
+        if kind == 'shl_0':
+            return f"({x} << 0)"
+        if kind == 'shr_0':
+            return f"({x} >> 0)"
+        if kind == 'mul_1':
+            return f"({x} * 1)" if pol.r.random() < 0.5 else f"(1 * {x})"
+        if kind == 'mul_0':
+            return f"({x} * 0)" if pol.r.random() < 0.5 else f"(0 * {x})"
+        if kind == 'div_1':
+            return f"({x} / 1)"
+        if kind == 'rem_1':
+            return f"({x} % 1)"
+        if kind == 'cmp_self_t':
+            op = pol.r.choice(['==', '<=', '>='])
+            return f"(if {x} {op} {x} {{ {x} }} else {{ 0 }})"
+        op = pol.r.choice(['!=', '<', '>'])
+        return f"(if {x} {op} {x} {{ 0 }} else {{ {x} }})"
+
     def iexp(self, t, d=2, recv=False):
+        pol = self.policy
+        if pol is None:
+            return self._iexp_body(t, d, recv)
+        is_root = not pol._in_root
+        if is_root:
+            d = pol.depth_for(d)
+        saved = pol.enter_iexp()
+        try:
+            return self._iexp_body(t, d, recv)
+        finally:
+            pol.leave_iexp(saved)
+
+    def _iexp_body(self, t, d=2, recv=False):
         r = self.r
-        if d <= 0 or self.chance(0.15):
+        pol = self.policy
+        stop_p = pol.p_early_stop if (pol is not None and pol.resample) else 0.15
+        if d <= 0 or self.chance(stop_p):
             return self.leaf(t, recv)
+        if pol is not None and (pol.active_ctx == 'identities' or (pol.subexpr and pol.r.random() < pol.p_self_op)):
+            if pol.r.random() < (0.45 if pol.active_ctx == 'identities' else 0.5):
+                return self._iexp_identity(t, pol)
         w = BITS[t]
-        k = self.pick(['wadd', 'wsub', 'wmul', 'and', 'or', 'xor', 'not', 'shl', 'shr', 'rot', 'swap', 'rev', 'pc', 'div', 'mod',
-                       'divlit', 'modlit', 'cond', 'conv', 'conv', 'flt', 'len', 'bits', 'neg', 'cmpint', 'rec', 'sat', 'rawadd', 'rawsub', 'rawmul', 'rawadd', 'rawsub', 'rawmul', 'rawpow'])
+        default_ops = ['wadd', 'wsub', 'wmul', 'and', 'or', 'xor', 'not', 'shl', 'shr', 'rot', 'swap', 'rev', 'pc', 'div', 'mod',
+                       'divlit', 'modlit', 'cond', 'conv', 'conv', 'flt', 'len', 'bits', 'neg', 'cmpint', 'rec', 'sat', 'rawadd', 'rawsub', 'rawmul', 'rawadd', 'rawsub', 'rawmul', 'rawpow']
+        k = pol.pick_iexp_op(default_ops, self.pick) if pol is not None else self.pick(default_ops)
         a = lambda: self.iexp(t, d - 1, True)
         b = lambda: self.iexp(t, d - 1)
         if k == 'wadd':
@@ -228,7 +314,7 @@ class Gen:
             return f"(if {guard} {{ {a()} {op} {den} }} else {{ {b()} }})"
         if k in ('divlit', 'modlit'):
             op = '/' if k == 'divlit' else '%'
-            ds = [x for x in DIVISORS if x <= tmax(t)]
+            ds = ([1] if pol is not None and pol.r.random() < 0.15 else []) + [x for x in DIVISORS if x <= tmax(t)]
             dv = self.pick(ds)
             if signed(t) and self.chance(0.4):
                 dv = -dv
@@ -322,6 +408,8 @@ class Gen:
         n = self.fresh('k')
         self.w(f"let {n}: {t} = {e}")
         self.declare(n, t)
+        if self.policy is not None:
+            self.policy.record_subexpr(t, n)
         return n
 
     def conv_float_int(self, x, ft, t):
@@ -396,6 +484,33 @@ class Gen:
     # ---- bool expressions ----------------------------------------------------------------------------------------
     def bexp(self, d=2):
         r = self.r
+        pol = self.policy
+        if pol is not None and d > 0 and pol.r.random() < 0.18:
+            bk = pol.r.choice(['self_char', 'const_char', 'const_bool', 'self_bool', 'rem_pow2'])
+            if bk == 'self_char':
+                c = self.tmpvar('Char', self.cexp())
+                op = pol.r.choice(['==', '!=', '<', '<=', '>', '>='])
+                return f"({c} {op} {c})"
+            if bk == 'const_char':
+                op = pol.r.choice(['==', '!=', '<', '<=', '>', '>='])
+                return f"({self.lit_of('Char')} {op} {self.lit_of('Char')})"
+            if bk == 'const_bool':
+                op = pol.r.choice(['==', '!='])
+                return f"({pol.r.choice(['true', 'false'])} {op} {pol.r.choice(['true', 'false'])})"
+            if bk == 'self_bool':
+                vs = self.vars_of('Bool')
+                if vs:
+                    bv = pol.r.choice(vs)
+                    op = pol.r.choice(['==', '!='])
+                    return f"({bv} {op} {bv})"
+            if bk == 'rem_pow2':
+                its = [x for x in self.types if x in INTS]
+                it = pol.r.choice(its)
+                p2 = pol.r.choice([2, 4, 8, 16, 32, 64])
+                if p2 <= tmax(it):
+                    x = self.leaf(it, True)
+                    op = pol.r.choice(['==', '!='])
+                    return f"(({x} % {p2}) {op} 0)"
         if d <= 0 or self.chance(0.2):
             vs = self.vars_of('Bool')
             if vs and self.chance(0.5):

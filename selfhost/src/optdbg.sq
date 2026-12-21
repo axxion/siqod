@@ -9,6 +9,8 @@
 //   names are an error.
 // - `--opt-trace` (or `SIQ_OPT_TRACE_FN=NAME`): print each pass application that changes a
 //   function to stderr (`OPT-TRACE: <pass> <func> (insts: A->B, blocks: C->D)`).
+// - `--opt-stats` (or `SIQ_OPT_STATS=1`): print per-pass and per-rule fire counts to stderr
+//   (`OPT-STAT: <name> <count>`); changes no compiler output.
 //
 // Fast path: when none of these options are active, `begin` writes nothing, `load` does one
 // `fs.exists` check at the entry of `opt.run_checked`, and every pass gate in `opt.sq` is a
@@ -71,6 +73,73 @@ pub fn all_passes()->List[Str]{
 pub fn pass_list()->Str{
 all_passes().join(",")
 }
+/// Canonical names of every pass and rule reported by `--opt-stats`.
+pub fn all_rules()->List[Str]{
+var out:List[Str]=[]
+for p in all_passes(){
+out.push("pass:{p}")
+}
+let rules=[
+"fold:conv_const",
+"fold:const_int_cmp",
+"fold:const_add",
+"fold:const_sub",
+"fold:const_mul",
+"fold:const_div",
+"fold:const_rem",
+"fold:const_and",
+"fold:const_or",
+"fold:const_xor",
+"fold:const_shl",
+"fold:const_shr",
+"fold:const_bool_eq",
+"fold:const_bool_ne",
+"fold:const_char_cmp",
+"fold:self_bool_cmp",
+"fold:self_char_cmp",
+"fold:self_sub_xor",
+"fold:self_int_cmp_true",
+"fold:self_int_cmp_false",
+"fold:self_and_or",
+"fold:id_add_0",
+"fold:id_or_0",
+"fold:id_xor_0",
+"fold:id_sub_0",
+"fold:id_shl_0",
+"fold:id_shr_0",
+"fold:id_mul_1",
+"fold:id_mul_0",
+"fold:id_div_1",
+"fold:id_rem_1",
+"fold:id_and_0",
+"fold:const_not",
+"fold:const_neg",
+"fold:const_bitnot_signed",
+"fold:const_bitnot_unsigned",
+"fold:set_field_struct",
+"fold:call_indirect_closure",
+"fold:array_at_const",
+"fold:tag_variant",
+"fold:tuple_get_tuple",
+"fold:field_struct",
+"fold:variant_field",
+"branch:const_branch",
+"branch:same_target",
+"branch:not_branch",
+"branch:const_switch",
+"branch:switch_all_default",
+"branch:switch_prune_default",
+"branch:facts_edge_arg",
+"branch:facts_term",
+"cfg:prune",
+"cfg:thread",
+"cfg:merge",
+]
+for r in rules{
+out.push(r)
+}
+out
+}
 /// Expand a pass name or alias (`thread`, `loop`, `version`, `vector`) to canonical pass names.
 fn expand_name(name:Str)->Opt[List[Str]]{
 if name=="thread"{
@@ -101,14 +170,15 @@ pub disabled:List[Str]
 pub trace:Bool
 pub trace_fn:Str
 pub gvn_limit:Int
+pub stats:Bool
 }
 /// Empty (inactive) configuration.
 pub fn empty_cfg()->Cfg{
-Cfg{active:false,has_limit:false,limit:-1,disabled:[],trace:false,trace_fn:"",gvn_limit:-1}
+Cfg{active:false,has_limit:false,limit:-1,disabled:[],trace:false,trace_fn:"",gvn_limit:-1,stats:false}
 }
 /// Whether an argument belongs to `optdbg`.
 pub fn is_flag(a:Str)->Bool{
-a.starts_with("--opt-bisect-limit=")or a.starts_with("--disable-pass=")or a=="--opt-trace"
+a.starts_with("--opt-bisect-limit=")or a.starts_with("--disable-pass=")or a=="--opt-trace"or a=="--opt-stats"
 }
 /// Remove `optdbg` flags from an argument list (preserving everything after `--`).
 pub fn strip_flags(args:List[Str])->List[Str]{
@@ -168,6 +238,9 @@ none=>return err("unknown optimization pass `{name}` in `--disable-pass`; known 
 }else if a=="--opt-trace"{
 cfg.active=true
 cfg.trace=true
+}else if a=="--opt-stats"{
+cfg.active=true
+cfg.stats=true
 }
 }
 let tf=env.get("SIQ_OPT_TRACE_FN").unwrap_or("")
@@ -175,6 +248,11 @@ if tf!=""{
 cfg.active=true
 cfg.trace=true
 cfg.trace_fn=tf
+}
+let st=env.get("SIQ_OPT_STATS").unwrap_or("")
+if st=="1"{
+cfg.active=true
+cfg.stats=true
 }
 let gl=env.get("SIQ_GVN_LIMIT").unwrap_or("")
 if gl!=""{
@@ -203,6 +281,7 @@ if cfg.trace{"1"}else{"0"},
 cfg.trace_fn,
 cfg.disabled.join(","),
 "{cfg.gvn_limit}",
+if cfg.stats{"1"}else{"0"},
 ]
 match fs.write_text(CFG_PATH,lines.join("\n")+"\n"){
 ok(_)=>ok(true)
@@ -237,6 +316,8 @@ pub trace:Bool
 pub trace_fn:Str
 pub gvn_limit:Int
 pub gvn_used:Int
+pub stats:Bool
+pub stat_counts:Map[Str,Int]
 pub seen:Int
 pub applied:Int
 pub last_pass:Str
@@ -254,6 +335,8 @@ trace:false,
 trace_fn:"",
 gvn_limit:-1,
 gvn_used:0,
+stats:false,
+stat_counts:Map.new(),
 seen:0,
 applied:0,
 last_pass:"none",
@@ -285,6 +368,7 @@ dis.push(d)
 }
 }
 let glim=if ls.len()>=6{ls[5].parse_int().unwrap_or(-1)}else{-1}
+let st_on=ls.len()>=7 and ls[6]=="1"
 State{
 active:true,
 has_limit:has_lim,
@@ -294,6 +378,8 @@ trace:tr,
 trace_fn:tf,
 gvn_limit:glim,
 gvn_used:0,
+stats:st_on,
+stat_counts:Map.new(),
 seen:0,
 applied:0,
 last_pass:"none",
@@ -333,6 +419,14 @@ st.last_fn=fn_name
 }
 true
 }
+/// Record one firing of a pass or rule when `--opt-stats` is enabled.
+pub fn bump(mut st:State,key:Str){
+if not st.stats{
+return
+}
+let cur=st.stat_counts.get(key).unwrap_or(0)
+st.stat_counts.insert(key,cur+1)
+}
 /// Record a pass change when tracing is enabled.
 pub fn note_change(mut st:State,pass:Str,fn_name:Str,bi:Int,ai:Int,bb:Int,ab:Int){
 if not st.trace{
@@ -342,7 +436,7 @@ if st.trace_fn==""or st.trace_fn==fn_name{
 st.logs.push("OPT-TRACE: {pass} {fn_name} (insts: {bi}->{ai}, blocks: {bb}->{ab})")
 }
 }
-/// Persist bisect/trace output at the end of `opt.run_checked`.
+/// Persist bisect/trace/stats output at the end of `opt.run_checked`.
 pub fn save(mut st:State)!fs{
 if not st.active{
 return
@@ -351,6 +445,12 @@ if st.has_limit{
 st.logs.push("BISECT: last applied: {st.last_pass} {st.last_fn} ({st.applied})")
 st.logs.push("BISECT: total: {st.seen} limit: {st.limit}")
 st.logs.push("BISECT: passes: {pass_list()}")
+}
+if st.stats{
+for r in all_rules(){
+let n=st.stat_counts.get(r).unwrap_or(0)
+st.logs.push("OPT-STAT: {r} {n}")
+}
 }
 if st.logs.is_empty(){
 return

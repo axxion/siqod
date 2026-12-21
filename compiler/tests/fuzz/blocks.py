@@ -80,6 +80,8 @@ class Prog(G.Gen):
             e = self.expr_of(t, 3)
             self.w(f"{k} {n}: {t} = {e}")
             self.declare(n, t, k == 'var')
+            if self.policy is not None and k == 'let':
+                self.policy.record_subexpr(t, n)
         elif k == 'shadow':
             # a new binding of a name of this scope, of the same type and the same mutability, made from the old one
             here = [(n, ty, m) for n, (ty, m) in self.scopes[-1].items() if ty in self.types or ty in ('Bool', 'Str')]
@@ -188,6 +190,41 @@ class Prog(G.Gen):
             self.w("}")
         elif k == 'match':
             t = self.pick([x for x in self.types if x in G.INTS])
+            pol = self.policy
+            if pol is not None and pol.r.random() < 0.35:
+                mk = pol.r.choice(['const_scrut', 'all_default', 'prune_default'])
+                if mk == 'const_scrut':
+                    v0 = pol.r.choice([0, 1, 2, 3, 4])
+                    n = self.fresh('k')
+                    self.w(f"let {n}: {t} = {G.lit(t, v0)}")
+                    self.w(f"match {n} {{")
+                    for v in [0, 1, 2, 3]:
+                        self.w(f"  {v} => print(\"mc{v}\")")
+                    self.w("  _ => print(\"mc_\")")
+                    self.w("}")
+                    return
+                if mk == 'all_default':
+                    e = self.iexp(t, 1, True)
+                    res = self.fresh('ms')
+                    self.w(f"let {res}: Int = match {e} {{")
+                    for v in [0, 1, 2, 3]:
+                        self.w(f"  {v} => 7")
+                    self.w("  _ => 7")
+                    self.w("}")
+                    self.w(f"print(\"{{{res}}}\")")
+                    return
+                if mk == 'prune_default':
+                    e = self.iexp(t, 1, True)
+                    res = self.fresh('ms')
+                    self.w(f"let {res}: Int = match {e} {{")
+                    self.w("  0 => 10")
+                    self.w("  1 => 7")
+                    self.w("  2 => 20")
+                    self.w("  3 => 7")
+                    self.w("  _ => 7")
+                    self.w("}")
+                    self.w(f"print(\"{{{res}}}\")")
+                    return
             e = self.iexp(t, 2, True)
             self.w(f"match {e} {{")
             vals = sorted(set(v for v in (self.int_value(t) for _ in range(3)) if v != -(1 << 63)))
@@ -240,6 +277,50 @@ class Prog(G.Gen):
             kind(self)
             if self.emi and self.emi_r.random() < 0.6:
                 self.dead_code()
+        if self.policy is not None and (self.policy.resample or self.policy.consttree or self.policy.opctx):
+            for _ in range(self.policy.extra_stmts):
+                self.stmt(2)
+            if self.policy.r.random() < self.policy.p_extra_stmt:
+                # List sum loop (`for i in 0..xs.len() { acc += xs[i] }`): feeds `sum_loop` and `unchecked_indexing`.
+                xs = self.fresh('sxs')
+                acc = self.fresh('sum')
+                idx = self.fresh('si')
+                ln = self.policy.r.choice([8, 16, 24])
+                self.w(f"var {xs}: List[Int] = []")
+                self.w(f"for {idx} in 0..{ln} {{")
+                self.w(f"  {xs}.push(({idx} * 3 + 1) & 127)")
+                self.w("}")
+                self.w(f"var {acc}: Int = 0")
+                idx2 = self.fresh('si')
+                self.w(f"for {idx2} in 0..{xs}.len() {{")
+                self.w(f"  {acc} += {xs}[{idx2}]")
+                self.w("}")
+                self.w(f'print("sum={{{acc}}}")')
+            if self.policy.r.random() < self.policy.p_extra_stmt * 0.5:
+                # Non-inlined higher-order helper called with a small closure: feeds `specialize`.
+                hfn = f"sp{self.seed}_{self.fresh('f')}"
+                self.defs.append(
+                    f"fn {hfn}(n: Int, f: |Int| -> Int) -> Int {{\n"
+                    f"  var acc: Int = 0\n"
+                    f"  for i in 0..n {{\n"
+                    f"    let a = f(i)\n"
+                    f"    let b = f(i + 1)\n"
+                    f"    let c = f(i + 2)\n"
+                    f"    if a > b {{\n"
+                    f"      acc = acc.wrap_add(a ^ c)\n"
+                    f"    }} else {{\n"
+                    f"      acc = acc.wrap_add(b ^ c)\n"
+                    f"    }}\n"
+                    f"  }}\n"
+                    f"  acc\n"
+                    f"}}\n"
+                )
+                k1 = self.policy.r.choice([1, 3, 5, 7])
+                r1 = self.fresh('sr')
+                r2 = self.fresh('sr')
+                self.w(f"let {r1}: Int = {hfn}(12, |x| x.wrap_mul({k1}).wrap_add(1))")
+                self.w(f"let {r2}: Int = {hfn}(12, |x| x ^ {k1})")
+                self.w(f'print("sp={{{r1}}}:{{{r2}}}")')
         self.dump()
         if self.chance(0.12):
             self.feats.add('trap')
