@@ -1023,7 +1023,7 @@ _EFFECT_MUTANTS = [
      'for c in f.body.calls{\nfor x in effects.get(c.0).unwrap_or([]){\nif x!="fs"{\nset.push(x)\n}\n}\n}'),
     ('with-discharges-stdio', 'for h in expand([name.name]){\nself.handled.push(h)\n}', 'for h in expand([name.name]){\nself.handled.push(h)\n}\nself.handled.push("stdio")'),
     # 9.280: the effect variables (the places t_var_*)
-    ('variable-shadows-effect', 'known_effects().contains(x)or x=="noalloc"or x=="nopanic"', 'known_effects().contains(x)and x!="stdio"and x!="fs"or x=="noalloc"or x=="nopanic"'),
+    ('variable-shadows-effect', '"fs"|"net"|"env"|"env:args"|"proc"|"time"|"rand"|"stdio"|"io"', '"net"|"env"|"env:args"|"proc"|"time"|"rand"|"io"'),
     ('argument-holding-function-ignored', 'some(TFn(_,_,_))=>{}\nsome(t)=>{\nif self.holds_fn(t,0){\nreturn true\n}\n}', 'some(TFn(_,_,_))=>{}\nsome(t)=>{\nif false{\nreturn true\n}\n}'),
     ('receiver-holding-function-ignored', 'if not module{\nmatch self.etypes.get(typeck.key(base.span.lo,base.span.hi)){\nsome(t)=>{\nif self.holds_fn(t,0){', 'if not module{\nmatch self.etypes.get(typeck.key(base.span.lo,base.span.hi)){\nsome(t)=>{\nif false{'),
     ('kept-closure-discharged-by-with', 'match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){\nsome(t)=>{\nif self.holds_fn(t,0){\nreturn true\n}\n}\nnone=>return true\n}', 'match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){\nsome(t)=>{\nif false{\nreturn true\n}\n}\nnone=>return true\n}'),
