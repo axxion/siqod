@@ -322,3 +322,447 @@ fn completion_of_names_and_members() {
     assert_eq!(got, ["alpha", "apple"]);
     finish(c);
 }
+
+fn path_to_uri(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
+}
+
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        let base = std::env::var_os("SIQOD_TEST_TMP")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("siqod-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        ScratchDir(dir)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn utf16_to_byte(line: &str, col: usize) -> usize {
+    let mut units = 0;
+    for (idx, ch) in line.char_indices() {
+        if units >= col {
+            return idx;
+        }
+        units += ch.len_utf16();
+    }
+    line.len()
+}
+
+fn line_col_to_byte(text: &str, line: usize, col: usize) -> usize {
+    let mut off = 0;
+    for (i, l) in text.split('\n').enumerate() {
+        let trimmed = l.strip_suffix('\r').unwrap_or(l);
+        if i == line {
+            return off + utf16_to_byte(trimmed, col);
+        }
+        off += l.len() + 1;
+    }
+    text.len()
+}
+
+fn apply_edits(text: &str, edits: &[Value]) -> String {
+    let mut ranges: Vec<(usize, usize, String)> = edits
+        .iter()
+        .map(|e| {
+            let r = e.get("range").unwrap();
+            let s = r.get("start").unwrap();
+            let en = r.get("end").unwrap();
+            let lo = line_col_to_byte(
+                text,
+                s.get("line").and_then(Value::as_i64).unwrap() as usize,
+                s.get("character").and_then(Value::as_i64).unwrap() as usize,
+            );
+            let hi = line_col_to_byte(
+                text,
+                en.get("line").and_then(Value::as_i64).unwrap() as usize,
+                en.get("character").and_then(Value::as_i64).unwrap() as usize,
+            );
+            let new_text = e.get("newText").and_then(Value::as_str).unwrap().to_string();
+            (lo, hi, new_text)
+        })
+        .collect();
+    ranges.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut out = text.to_string();
+    for (lo, hi, rep) in ranges {
+        out.replace_range(lo..hi, &rep);
+    }
+    out
+}
+
+#[test]
+fn capabilities_advertise_navigation_and_refactoring() {
+    let mut c = Client::start();
+    let init = c.request("initialize", "{\"capabilities\":{}}");
+    let caps = init.get("result").unwrap().get("capabilities").unwrap();
+    assert_eq!(caps.get("referencesProvider"), Some(&Value::Bool(true)));
+    assert_eq!(
+        caps.get("renameProvider").and_then(|v| v.get("prepareProvider")),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(caps.get("documentHighlightProvider"), Some(&Value::Bool(true)));
+    assert_eq!(caps.get("workspaceSymbolProvider"), Some(&Value::Bool(true)));
+    assert!(caps.get("signatureHelpProvider").is_some());
+    finish(c);
+}
+
+#[test]
+fn references_and_highlights_respect_scopes_and_types() {
+    let mut c = Client::start();
+    c.request("initialize", "{\"capabilities\":{}}");
+    let src = "\
+struct Foo {
+    val: Int
+}
+struct Bar {
+    val: Int
+}
+impl Foo {
+    fn score(self) -> Int {
+        self.val + 1
+    }
+}
+impl Bar {
+    fn score(self) -> Int {
+        self.val + 2
+    }
+}
+fn shadow_demo() -> Int {
+    var x = 1
+    x = x + 2
+    let inner = {
+        let x = 10
+        x + 1
+    }
+    x + inner
+}
+pub fn main() {
+    let f = Foo { val: 3 }
+    let b = Bar { val: 4 }
+    let _r = f.score() + b.score() + shadow_demo()
+}
+test \"demo\" {
+    let f = Foo { val: 5 }
+    assert f.score() == 6
+}
+";
+    let uri = "file:///scopes.sq";
+    assert!(diagnostics(&c.open(uri, src)).is_empty());
+
+    // Outer `x` (line 17, col 8): decl (line 17), write (line 18 col 4), read (line 18 col 8), read (line 23 col 4).
+    // Inner shadowed `x` (lines 20-21) must NOT be included.
+    let refs_with_decl = c.request(
+        "textDocument/references",
+        &format!(
+            "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":17,\"character\":8}},\"context\":{{\"includeDeclaration\":true}}}}",
+            json::str(uri)
+        ),
+    );
+    let locs = refs_with_decl.get("result").unwrap().as_array().unwrap();
+    let lines: Vec<i64> = locs.iter().map(|l| l.get("range").unwrap().get("start").unwrap().get("line").and_then(Value::as_i64).unwrap()).collect();
+    assert_eq!(lines, vec![17, 18, 18, 23], "outer x refs: {locs:?}");
+
+    let refs_no_decl = c.request(
+        "textDocument/references",
+        &format!(
+            "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":17,\"character\":8}},\"context\":{{\"includeDeclaration\":false}}}}",
+            json::str(uri)
+        ),
+    );
+    let locs_no = refs_no_decl.get("result").unwrap().as_array().unwrap();
+    assert_eq!(locs_no.len(), 3, "outer x without decl: {locs_no:?}");
+
+    // DocumentHighlight distinguishes Write (3) vs Read (2).
+    let hl = locate(&mut c, "textDocument/documentHighlight", uri, 17, 8);
+    let hls = hl.get("result").unwrap().as_array().unwrap();
+    let kinds: Vec<(i64, i64)> = hls
+        .iter()
+        .map(|h| {
+            (
+                h.get("range").unwrap().get("start").unwrap().get("line").and_then(Value::as_i64).unwrap(),
+                h.get("kind").and_then(Value::as_i64).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(kinds, vec![(17, 3), (18, 3), (18, 2), (23, 2)], "highlights: {hls:?}");
+
+    // `Foo.score` (line 7, col 7): must include `f.score()` in main (line 28) and test block (line 32), NOT `b.score()`.
+    let mrefs = c.request(
+        "textDocument/references",
+        &format!(
+            "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":7,\"character\":7}},\"context\":{{\"includeDeclaration\":true}}}}",
+            json::str(uri)
+        ),
+    );
+    let mlines: Vec<i64> = mrefs
+        .get("result")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.get("range").unwrap().get("start").unwrap().get("line").and_then(Value::as_i64).unwrap())
+        .collect();
+    assert_eq!(mlines, vec![7, 28, 32], "Foo.score refs: {mrefs:?}");
+
+    // `Foo.val` (line 1, col 4): must include `self.val` in `impl Foo` (line 8), `Foo { val: 3 }` (line 26), `Foo { val: 5 }` (line 31), NOT `Bar.val`.
+    let frefs = c.request(
+        "textDocument/references",
+        &format!(
+            "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":1,\"character\":4}},\"context\":{{\"includeDeclaration\":true}}}}",
+            json::str(uri)
+        ),
+    );
+    let flines: Vec<i64> = frefs
+        .get("result")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.get("range").unwrap().get("start").unwrap().get("line").and_then(Value::as_i64).unwrap())
+        .collect();
+    assert_eq!(flines, vec![1, 8, 26, 31], "Foo.val refs: {frefs:?}");
+
+    finish(c);
+}
+
+#[test]
+fn multifile_package_references_rename_and_use_alias() {
+    let scratch = ScratchDir::new("lsp_multifile");
+    let dir = &scratch.0;
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("siq.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+    )
+    .unwrap();
+    let alpha_src = "pub fn compute(n: Int) -> Int {\n    n * 2\n}\n";
+    let beta_src = "pub fn compute(n: Int) -> Int {\n    n * 3\n}\n";
+    let main_src = "\
+use pkg.alpha as a
+use pkg.beta as b
+pub fn main() {
+    let _x = a.compute(5) + b.compute(5)
+}
+test \"check_both\" {
+    assert a.compute(4) == 8
+    assert b.compute(4) == 12
+}
+";
+    let alpha_path = dir.join("src/alpha.sq");
+    let beta_path = dir.join("src/beta.sq");
+    let main_path = dir.join("src/main.sq");
+    std::fs::write(&alpha_path, alpha_src).unwrap();
+    std::fs::write(&beta_path, beta_src).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let alpha_uri = path_to_uri(&alpha_path);
+    let beta_uri = path_to_uri(&beta_path);
+    let main_uri = path_to_uri(&main_path);
+
+    let mut c = Client::start();
+    c.request(
+        "initialize",
+        &format!("{{\"rootUri\":{},\"capabilities\":{{}}}}", json::str(&path_to_uri(&dir))),
+    );
+    c.open(&alpha_uri, alpha_src);
+    c.open(&main_uri, main_src);
+
+    // References of `alpha.compute` must span `alpha.sq` and `main.sq` (including `test`), NEVER `beta.sq`.
+    let refs = c.request(
+        "textDocument/references",
+        &format!(
+            "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":0,\"character\":8}},\"context\":{{\"includeDeclaration\":true}}}}",
+            json::str(&alpha_uri)
+        ),
+    );
+    let locs = refs.get("result").unwrap().as_array().unwrap();
+    assert_eq!(locs.len(), 3, "alpha.compute refs: {locs:?}");
+    assert!(locs.iter().all(|l| l.get("uri").and_then(Value::as_str) != Some(beta_uri.as_str())));
+
+    // prepareRename + rename `alpha.compute` -> `double_it` across both files.
+    let prep = locate(&mut c, "textDocument/prepareRename", &alpha_uri, 0, 8);
+    assert_eq!(prep.get("result").unwrap().get("placeholder").and_then(Value::as_str), Some("compute"));
+
+    let ren = c.request(
+        "textDocument/rename",
+        &format!(
+            "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":0,\"character\":8}},\"newName\":\"double_it\"}}",
+            json::str(&alpha_uri)
+        ),
+    );
+    let changes = ren.get("result").unwrap().get("changes").unwrap();
+    let alpha_edits = changes.get(&alpha_uri).unwrap().as_array().unwrap();
+    let main_edits = changes.get(&main_uri).unwrap().as_array().unwrap();
+    assert!(changes.get(&beta_uri).is_none(), "beta.sq must not be modified");
+    let new_alpha = apply_edits(alpha_src, alpha_edits);
+    let new_main = apply_edits(main_src, main_edits);
+    assert!(new_alpha.contains("pub fn double_it("));
+    assert!(new_main.contains("a.double_it(5)"));
+    assert!(new_main.contains("b.compute(5)"));
+    assert!(new_main.contains("a.double_it(4) == 8"));
+
+    // Apply to disk and verify `siq check` and `siq test` still pass!
+    std::fs::write(&alpha_path, &new_alpha).unwrap();
+    std::fs::write(&main_path, &new_main).unwrap();
+    change(&mut c, &alpha_uri, &new_alpha);
+    change(&mut c, &main_uri, &new_main);
+
+    // Rename `use pkg.alpha as a` alias `a` -> `al`.
+    let ren_alias = c.request(
+        "textDocument/rename",
+        &format!(
+            "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":0,\"character\":17}},\"newName\":\"al\"}}",
+            json::str(&main_uri)
+        ),
+    );
+    let alias_edits = ren_alias.get("result").unwrap().get("changes").unwrap().get(&main_uri).unwrap().as_array().unwrap();
+    let new_main2 = apply_edits(&new_main, alias_edits);
+    assert!(new_main2.contains("use pkg.alpha as al"));
+    assert!(new_main2.contains("al.double_it(5)"));
+    assert!(new_main2.contains("al.double_it(4) == 8"));
+    std::fs::write(&main_path, &new_main2).unwrap();
+
+    finish(c);
+
+    let chk = Command::new(common::siq()).arg("check").arg(&main_path).output().unwrap();
+    assert!(chk.status.success(), "siq check failed: {}", String::from_utf8_lossy(&chk.stderr));
+    let tst = Command::new(common::siq()).arg("test").arg(&main_path).output().unwrap();
+    assert!(tst.status.success(), "siq test failed: {}", String::from_utf8_lossy(&tst.stderr));
+}
+
+#[test]
+fn rename_rejects_collisions_shadowing_and_builtins() {
+    let mut c = Client::start();
+    c.request("initialize", "{\"capabilities\":{}}");
+    let src = "\
+use std.fs
+fn helper() -> Int {
+    1
+}
+fn other() -> Int {
+    2
+}
+struct Pair {
+    first: Int
+    second: Int
+}
+pub fn main() !fs {
+    let a = helper()
+    let b = other()
+    let p = Pair { first: a, second: b }
+    let _e = fs.exists(\"x\")
+    let _s = p.first + p.second
+}
+";
+    let uri = "file:///collide.sq";
+    assert!(diagnostics(&c.open(uri, src)).is_empty());
+
+    let expect_err = |c: &mut Client, line: u32, col: u32, new_name: &str| {
+        let r = c.request(
+            "textDocument/rename",
+            &format!(
+                "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{line},\"character\":{col}}},\"newName\":{}}}",
+                json::str(uri),
+                json::str(new_name)
+            ),
+        );
+        assert_eq!(
+            r.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64),
+            Some(-32602),
+            "expected -32602 for rename at {line}:{col} -> {new_name}, got {r:?}"
+        );
+    };
+
+    // Local `a` -> `b` (local collision)
+    expect_err(&mut c, 12, 8, "b");
+    // Local `a` -> `helper` (shadows item used in scope)
+    expect_err(&mut c, 12, 8, "helper");
+    // Local `a` -> `fn` (keyword)
+    expect_err(&mut c, 12, 8, "fn");
+    // Item `helper` -> `other` (item collision)
+    expect_err(&mut c, 1, 4, "other");
+    // Field `first` -> `second` (field collision)
+    expect_err(&mut c, 8, 5, "second");
+    // Stdlib `fs.exists` cannot be renamed
+    let prep_std = locate(&mut c, "textDocument/prepareRename", uri, 15, 17);
+    assert_eq!(prep_std.get("result"), Some(&Value::Null));
+    expect_err(&mut c, 15, 17, "my_exists");
+
+    finish(c);
+}
+
+#[test]
+fn workspace_symbol_and_signature_help() {
+    let scratch = ScratchDir::new("lsp_ws_sig");
+    let dir = &scratch.0;
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"wsdemo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    let disk_src = "pub struct Widget {\n    width: Int\n}\npub fn make_widget(w: Int, label: Str) -> Widget {\n    let _l = label\n    Widget { width: w }\n}\nimpl Widget {\n    pub fn resize(self, dw: Int, dh: Int) -> Int {\n        self.width + dw + dh\n    }\n}\n";
+    let main_src = "use pkg.widget\npub fn main() {\n    let w = widget.make_widget(10, \"hi\")\n    let _n = w.resize(1, 2)\n}\n";
+    std::fs::write(dir.join("src/widget.sq"), disk_src).unwrap();
+    let main_path = dir.join("src/main.sq");
+    std::fs::write(&main_path, main_src).unwrap();
+    let main_uri = path_to_uri(&main_path);
+
+    let mut c = Client::start();
+    c.request(
+        "initialize",
+        &format!("{{\"rootUri\":{},\"capabilities\":{{}}}}", json::str(&path_to_uri(&dir))),
+    );
+    c.open(&main_uri, main_src);
+
+    // workspace/symbol finds `Widget`, `make_widget`, `resize` from unopened disk file `src/widget.sq`.
+    let ws = c.request("workspace/symbol", "{\"query\":\"wid\"}");
+    let names: Vec<String> = ws
+        .get("result")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.get("name").and_then(Value::as_str).unwrap().to_string())
+        .collect();
+    assert!(names.contains(&"Widget".to_string()), "ws names: {names:?}");
+    assert!(names.contains(&"make_widget".to_string()), "ws names: {names:?}");
+    assert!(names.contains(&"width".to_string()), "ws names: {names:?}");
+
+    // signatureHelp on `widget.make_widget(10, "hi")`, second parameter (after comma)
+    let sh1 = locate(&mut c, "textDocument/signatureHelp", &main_uri, 2, 36);
+    let res1 = sh1.get("result").unwrap();
+    assert_eq!(res1.get("activeParameter").and_then(Value::as_i64), Some(1), "sh1: {res1:?}");
+    let label1 = res1.get("signatures").unwrap().as_array().unwrap()[0].get("label").and_then(Value::as_str).unwrap();
+    assert!(label1.contains("make_widget") && label1.contains("label: Str"), "label1: {label1}");
+
+    // signatureHelp on method `w.resize(1, 2)` hides `self` and tracks activeParameter = 1 (`dh: Int`)
+    let sh2 = locate(&mut c, "textDocument/signatureHelp", &main_uri, 3, 25);
+    let res2 = sh2.get("result").unwrap();
+    assert_eq!(res2.get("activeParameter").and_then(Value::as_i64), Some(1), "sh2: {res2:?}");
+    let params2 = res2.get("signatures").unwrap().as_array().unwrap()[0].get("parameters").unwrap().as_array().unwrap();
+    assert_eq!(params2.len(), 2, "method params should omit self: {params2:?}");
+
+    // Robustness: unopened doc and bad positions return -32602
+    let bad_doc = c.request(
+        "textDocument/references",
+        "{\"textDocument\":{\"uri\":\"file:///nope.sq\"},\"position\":{\"line\":0,\"character\":0},\"context\":{\"includeDeclaration\":true}}",
+    );
+    assert_eq!(bad_doc.get("error").unwrap().get("code").and_then(Value::as_i64), Some(-32602));
+    let bad_pos = locate(&mut c, "textDocument/documentHighlight", &main_uri, 999, 0);
+    assert_eq!(bad_pos.get("error").unwrap().get("code").and_then(Value::as_i64), Some(-32602));
+
+    finish(c);
+}
+

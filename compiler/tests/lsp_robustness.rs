@@ -114,7 +114,7 @@ fn jsonrpc_error_codes_and_recovery() {
     }
 
     // -32601: unimplemented / unknown methods.
-    for method in ["textDocument/references", "textDocument/rename", "custom/unknown"] {
+    for method in ["textDocument/typeDefinition", "textDocument/foldingRange", "custom/unknown"] {
         let r = c.request(method, "{}");
         assert_eq!(error_code(&r), Some(-32601), "method={method}");
     }
@@ -127,6 +127,12 @@ fn jsonrpc_error_codes_and_recovery() {
         ("textDocument/codeAction", "{\"textDocument\":{\"uri\":\"file:///a.sq\"}}"),
         ("textDocument/completion", "{\"textDocument\":{\"uri\":\"file:///a.sq\"}}"),
         ("textDocument/formatting", "{}"),
+        ("textDocument/references", "{}"),
+        ("textDocument/rename", "{}"),
+        ("textDocument/prepareRename", "{}"),
+        ("textDocument/documentHighlight", "{}"),
+        ("textDocument/signatureHelp", "{}"),
+        ("workspace/symbol", "{\"query\":5}"),
     ];
     for (method, params) in bad_params {
         let r = c.request(method, params);

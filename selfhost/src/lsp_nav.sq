@@ -1,0 +1,2651 @@
+// Navigation and refactoring requests for `selfhost lsp`:
+// `textDocument/references`, `textDocument/prepareRename`, `textDocument/rename`,
+// `textDocument/documentHighlight`, `workspace/symbol`, and `textDocument/signatureHelp`.
+//
+// All answers are backed by the compiler's name resolver (`ck.uses`, `ck.rlocals`),
+// method resolver (`ck.method_targets`), and type checker (`ck.expr_types`, `ck.cx`),
+// never by plain-text search. Multi-file packages are loaded with in-memory document
+// overrides so edits across package modules reflect unsaved editor buffers.
+use std.fs
+use std.json
+use pkg.ast
+use pkg.builtins
+use pkg.diag
+use pkg.front
+use pkg.lower
+use pkg.package
+use pkg.parser
+use pkg.resolver
+use pkg.tools
+use pkg.tyctx
+use pkg.typeck
+use pkg.types
+/// The result of dispatching a navigation request: either a JSON result payload or a JSON-RPC error.
+pub enum Reply{
+Result(Str)
+Error(Int,Str)
+}
+/// Additional LSP server capabilities advertised in `initialize`.
+pub fn capabilities()->Str{
+"\"referencesProvider\":true,\"renameProvider\":\{\"prepareProvider\":true\},\"documentHighlightProvider\":true,\"workspaceSymbolProvider\":true,\"signatureHelpProvider\":\{\"triggerCharacters\":[\"(\",\",\"]\}"
+}
+/// Whether `lsp_nav` handles the given LSP method.
+pub fn handles(method:Str)->Bool{
+method=="textDocument/references"or method=="textDocument/prepareRename"or method=="textDocument/rename"or method=="textDocument/documentHighlight"or method=="workspace/symbol"or method=="textDocument/signatureHelp"
+}
+/// Extract the workspace root directory from `initialize` params (`rootUri`, `workspaceFolders[0].uri`, or `rootPath`).
+pub fn workspace_root(params:json.Value)->Str{
+match text_at(params,["rootUri"]){
+some(u)=>{
+if not u.is_empty(){
+return uri_to_path(u)
+}
+}
+none=>{}
+}
+match path_get(params,["workspaceFolders"]){
+some(v)=>{
+match v.as_items(){
+some(xs)=>{
+if not xs.is_empty(){
+match text_at(xs[0],["uri"]){
+some(u)=>{
+if not u.is_empty(){
+return uri_to_path(u)
+}
+}
+none=>{}
+}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+match text_at(params,["rootPath"]){
+some(p)=>p.replace("\\","/")
+none=>""
+}
+}
+/// Dispatch one navigation/refactoring request.
+pub fn dispatch(method:Str,params:json.Value,docs:Map[Str,Str],root:Str,stddir:Str)->Reply!fs!net!env!stdio{
+if method=="textDocument/references"{
+return references(params,docs,stddir)
+}
+if method=="textDocument/prepareRename"{
+return prepare_rename(params,docs,stddir)
+}
+if method=="textDocument/rename"{
+return rename_req(params,docs,stddir)
+}
+if method=="textDocument/documentHighlight"{
+return document_highlight(params,docs,stddir)
+}
+if method=="workspace/symbol"{
+return workspace_symbol(params,docs,root)
+}
+if method=="textDocument/signatureHelp"{
+return signature_help(params,docs,stddir)
+}
+Reply.Error(-32601,"method not found: {method}")
+}
+// ---------------------------------------------------------------- JSON & UTF-16 helpers
+fn path_get(v:json.Value,keys:List[Str])->Opt[json.Value]{
+var cur=v
+for k in keys{
+match cur.get(k){
+some(x)=>cur=x
+none=>return none
+}
+}
+some(cur)
+}
+fn text_at(v:json.Value,keys:List[Str])->Opt[Str]{
+match path_get(v,keys){
+some(x)=>x.as_text()
+none=>none
+}
+}
+fn int_at(v:json.Value,keys:List[Str])->Opt[Int]{
+match path_get(v,keys){
+some(x)=>x.as_int()
+none=>none
+}
+}
+struct Lines{
+src:Str
+starts:List[Int]
+}
+fn lines_of(src:Str)->Lines{
+var starts=[0]
+for i in 0..src.byte_len(){
+if src.byte_at(i)==10{
+starts.push(i+1)
+}
+}
+Lines{src:src,starts:starts}
+}
+fn position(ix:Lines,offset:Int)->(Int,Int){
+let end=if offset<ix.src.byte_len(){if offset<0{0}else{offset}}else{ix.src.byte_len()}
+var lo=0
+var hi=ix.starts.len()-1
+while lo<hi{
+let mid=(lo+hi+1)/2
+if ix.starts[mid]<=end{
+lo=mid
+}else{
+hi=mid-1
+}
+}
+var units=0
+for i in ix.starts[lo]..end{
+let b=ix.src.byte_at(i)
+if b<128 or b>=192{
+units+=if b>=240{2}else{1}
+}
+}
+(lo,units)
+}
+/// Validate a UTF-16 position and convert it to a byte offset.
+/// Returns `none` when `line` or `character` is negative, missing, or beyond the document.
+fn strict_offset(text:Str,params:json.Value)->Opt[Int]{
+let line=match int_at(params,["position","line"]){
+some(l)=>l
+none=>return none
+}
+let col=match int_at(params,["position","character"]){
+some(c)=>c
+none=>return none
+}
+if line<0 or col<0{
+return none
+}
+var start=0
+for _k in 0..line{
+var at=start
+while at<text.byte_len()and text.byte_at(at)!=10{
+at+=1
+}
+if at>=text.byte_len(){
+return none
+}
+start=at+1
+}
+var end=start
+while end<text.byte_len()and text.byte_at(end)!=10{
+end+=1
+}
+// Strip trailing CR on CRLF lines so column counts do not exceed visible characters.
+var line_end=end
+if line_end>start and text.byte_at(line_end-1)==13{
+line_end-=1
+}
+var units=0
+var i=start
+while i<line_end{
+let b=text.byte_at(i)
+let n=if b<128{1}else if b<224{2}else if b<240{3}else{4}
+let w=if n==4{2}else{1}
+if units+w>col{
+return some(i)
+}
+units+=w
+i+=n
+}
+if col>units{
+// Allow cursor at end-of-line; reject clearly out-of-range columns.
+return none
+}
+some(line_end)
+}
+fn range_json(ix:Lines,lo:Int,hi:Int)->Str{
+let a=position(ix,lo)
+let b=position(ix,hi)
+"\{\"start\":\{\"line\":{a.0},\"character\":{a.1}\},\"end\":\{\"line\":{b.0},\"character\":{b.1}\}\}"
+}
+// ---------------------------------------------------------------- URI <-> path conversion
+fn hex_val(b:Int)->Int{
+if b>=48 and b<=57{
+return b-48
+}
+if b>=65 and b<=70{
+return b-55
+}
+if b>=97 and b<=102{
+return b-87
+}
+-1
+}
+fn percent_decode(s:Str)->Str{
+var parts:List[Str]=[]
+var i=0
+let n=s.byte_len()
+var from=0
+while i<n{
+if s.byte_at(i)==37 and i+2<n{
+let h1=hex_val(s.byte_at(i+1))
+let h2=hex_val(s.byte_at(i+2))
+if h1>=0 and h2>=0{
+if i>from{
+parts.push(s.byte_slice(from,i))
+}
+parts.push("{Char.from_code_unchecked(h1*16+h2)}")
+i+=3
+from=i
+continue
+}
+}
+i+=1
+}
+if from<n{
+parts.push(s.byte_slice(from,n))
+}
+Str.join_all(parts)
+}
+fn uri_to_path(uri:Str)->Str{
+var s=uri
+if s.starts_with("file://"){
+s=s.byte_slice(7,s.byte_len())
+}
+s=percent_decode(s)
+// Windows file URI: `/D:/foo` -> `D:/foo`
+if s.byte_len()>=3 and s.byte_at(0)==47 and s.byte_at(2)==58{
+s=s.byte_slice(1,s.byte_len())
+}
+s.replace("\\","/")
+}
+fn path_to_uri(path:Str)->Str{
+let norm=path.replace("\\","/").replace(" ","%20")
+if norm.starts_with("file://"){
+return norm
+}
+if norm.byte_len()>=2 and norm.byte_at(1)==58{
+return"file:///{norm}"
+}
+if norm.starts_with("/"){
+return"file://{norm}"
+}
+"file:///{norm}"
+}
+/// Normalize a path for comparing URIs and disk paths (case-insensitive Windows drive letter).
+fn norm_path(p:Str)->Str{
+var s=p.replace("\\","/")
+while s.starts_with("./"){
+s=s.byte_slice(2,s.byte_len())
+}
+if s.byte_len()>=2 and s.byte_at(1)==58{
+let d=s.byte_at(0)
+if d>=65 and d<=90{
+s="{Char.from_code_unchecked(d+32)}{s.byte_slice(1,s.byte_len())}"
+}
+}
+s
+}
+/// Resolve a part's path to its open-document URI if open, else a `file://` URI.
+fn part_to_uri(root:Str,part_name:Str,docs:Map[Str,Str])->Str{
+let full=if root.is_empty()or part_name.starts_with("/")or(part_name.byte_len()>=2 and part_name.byte_at(1)==58){part_name}else{"{root}/{part_name}"}
+let want=norm_path(full)
+for k in docs.keys(){
+if norm_path(uri_to_path(k))==want{
+return k
+}
+}
+path_to_uri(full)
+}
+// ---------------------------------------------------------------- project loading
+struct NavProject{
+p:tools.Project
+part_uris:List[Str]
+doc_part:Int
+doc_lo:Int
+doc_hi:Int
+pkg_root:Str
+pkg_name:Str
+}
+/// Load the single file or enclosing package (with all modules and open-document overrides).
+fn load_nav(uri:Str,text:Str,docs:Map[Str,Str],stddir:Str)->Opt[NavProject]!fs!net!env!stdio{
+let file_path=uri_to_path(uri)
+match package.root_of(file_path){
+some(root)=>{
+var over:List[(Str,Str)]=[]
+for k in docs.keys(){
+match docs.get(k){
+some(v)=>over.push((uri_to_path(k),v))
+none=>{}
+}
+}
+let entry=front.main_file(root)
+let loaded=match package.load_over(root,entry,true,over,""){
+ok(pr)=>some(pr)
+err(_)=>{
+match package.load_over(root,file_path,true,over,""){
+ok(pr)=>some(pr)
+err(_)=>none
+}
+}
+}
+match loaded{
+some(pr)=>{
+if not diag.has_syntax_errors(pr.diags){
+match lower.check_items(pr.items,pr.text,stddir,pr.diags){
+ok(c)=>{
+let src=diag.source_parts(pr.text,pr.parts)
+var uris:List[Str]=[]
+var dpart=-1
+let want=norm_path(file_path)
+for i in 0..pr.parts.len(){
+let u=part_to_uri(root,pr.parts[i].name,docs)
+uris.push(u)
+if u==uri or norm_path(uri_to_path(u))==want{
+dpart=i
+}
+}
+if dpart>=0{
+let proj=tools.Project{ck:c.ck,items:c.items,text:c.combined,user_len:pr.text.byte_len(),source:src}
+return some(NavProject{p:proj,part_uris:uris,doc_part:dpart,doc_lo:pr.parts[dpart].lo,doc_hi:pr.parts[dpart].hi,pkg_root:root,pkg_name:pr.package})
+}
+}
+err(_)=>{}
+}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+// Fallback: standalone single file.
+match tools.load_plain(uri,text,stddir){
+ok(proj)=>some(NavProject{p:proj,part_uris:[uri],doc_part:0,doc_lo:0,doc_hi:text.byte_len(),pkg_root:"",pkg_name:""})
+err(_)=>none
+}
+}
+fn open_doc(params:json.Value,docs:Map[Str,Str])->Res[(Str,Str),Reply]{
+let uri=match text_at(params,["textDocument","uri"]){
+some(u)=>{
+if u.is_empty(){
+return err(Reply.Error(-32602,"missing textDocument.uri"))
+}
+u
+}
+none=>return err(Reply.Error(-32602,"missing textDocument.uri"))
+}
+match docs.get(uri){
+some(t)=>ok((uri,t))
+none=>err(Reply.Error(-32602,"document is not open: {uri}"))
+}
+}
+// ---------------------------------------------------------------- symbol targets & occurrences
+struct MethodKey{
+// Type head name (for inherent/trait impls) or trait name (for trait definitions).
+owner:Str
+// Trait name when the method belongs to a trait or trait impl, else "".
+trait_name:Str
+}
+enum Target{
+TLocal(Int,Str)
+TItem(Int,Str,Str)
+TImport(Int,Str)
+TMethod(MethodKey,Str)
+TField(Int,Str)
+TVariant(Int,Str)
+}
+struct Occ{
+lo:Int
+hi:Int
+// LSP DocumentHighlightKind: 2 = Read, 3 = Write
+kind:Int
+is_decl:Bool
+// 0 = direct replace, 1 = field shorthand `f` -> `new: old`, 2 = local shorthand `x` -> `old: new`, 3 = implicit use `m` -> `m as new`
+edit_mode:Int
+old_name:Str
+}
+fn span_key(s:ast.Span)->Int{
+s.lo*4294967296+s.hi
+}
+fn item_name_ident(item:ast.Item)->Opt[ast.Ident]{
+match item.kind{
+Fn(f)=>some(f.name)
+Struct(s)=>some(s.name)
+Enum(e)=>some(e.name)
+Trait(t)=>some(t.name)
+Const(c)=>some(c.name)
+TypeAlias(t)=>some(t.name)
+_=>none
+}
+}
+fn type_head_name(t:ast.Type)->Opt[Str]{
+match t.kind{
+Path{path,..}=>{
+if path.is_empty(){
+none
+}else{
+some(resolver.plain_name(path[path.len()-1].name))
+}
+}
+_=>none
+}
+}
+fn type_full_name(t:ast.Type)->Opt[Str]{
+match t.kind{
+Path{path,..}=>{
+if path.is_empty(){
+none
+}else{
+some(path.map(|x|x.name).join("."))
+}
+}
+_=>none
+}
+}
+fn adt_of_ty(ck:typeck.Ck,ty:types.Ty)->Opt[Int]{
+var cur=ty
+for _step in 0..32{
+match cur{
+TAdt(id,_)=>return some(id)
+TVar(v)=>{
+if v>=0 and v<ck.vars.len(){
+match ck.vars[v]{
+some(next)=>cur=next
+none=>return none
+}
+}else{
+return none
+}
+}
+_=>return none
+}
+}
+none
+}
+/// Resolve the ADT id of a struct literal's `ty` expression (e.g. `Foo` or `m.Foo`).
+fn adt_of_expr_ty(p:tools.Project,ty_expr:ast.Expr)->Opt[Int]{
+match p.ck.uses.get(ty_expr.span.lo){
+some(Item(ix))=>{
+if ix>=0 and ix<p.items.len(){
+match item_name_ident(p.items[ix]){
+some(id)=>return p.ck.cx.adt_by_name.get(id.name)
+none=>{}
+}
+}
+}
+_=>{}
+}
+match ty_expr.kind{
+Field{name,..}=>{
+match p.ck.uses.get(name.span.lo){
+some(Item(ix))=>{
+if ix>=0 and ix<p.items.len(){
+match item_name_ident(p.items[ix]){
+some(id)=>return p.ck.cx.adt_by_name.get(id.name)
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+Ident(n)=>return p.ck.cx.adt_by_name.get(n)
+_=>{}
+}
+none
+}
+/// The ADT id of `Self` when `item` is an `impl` block.
+fn item_self_adt(p:tools.Project,item:ast.Item)->Opt[Int]{
+match item.kind{
+Impl(im)=>{
+match type_full_name(im.target){
+some(full)=>{
+match p.ck.cx.adt_by_name.get(full){
+some(aid)=>return some(aid)
+none=>{}
+}
+}
+none=>{}
+}
+match type_head_name(im.target){
+some(h)=>return p.ck.cx.adt_by_name.get(h)
+none=>{}
+}
+}
+_=>{}
+}
+none
+}
+fn base_adt(p:tools.Project,item:ast.Item,base:ast.Expr)->Opt[Int]{
+match p.ck.expr_types.get(span_key(base.span)){
+some(ty)=>{
+match adt_of_ty(p.ck,ty){
+some(aid)=>return some(aid)
+none=>{}
+}
+}
+none=>{}
+}
+match base.kind{
+SelfValue=>return item_self_adt(p,item)
+_=>{}
+}
+none
+}
+/// Resolve a type path (e.g. `Point` or `m.Point` or `Shape.Circle`) to an ADT id.
+fn adt_of_path(p:tools.Project,path:List[ast.Ident])->Opt[Int]{
+if path.is_empty(){
+return none
+}
+// Try resolver uses on the last segment, or second-to-last for `Enum.Variant`.
+let last=path[path.len()-1]
+match p.ck.uses.get(last.span.lo){
+some(Item(ix))=>{
+match item_name_ident(p.items[ix]){
+some(id)=>{
+match p.ck.cx.adt_by_name.get(id.name){
+some(aid)=>return some(aid)
+none=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+if path.len()>=2{
+let prev=path[path.len()-2]
+match p.ck.uses.get(prev.span.lo){
+some(Item(ix))=>{
+match item_name_ident(p.items[ix]){
+some(id)=>{
+match p.ck.cx.adt_by_name.get(id.name){
+some(aid)=>return some(aid)
+none=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+// Direct lookup by joined name (covers qualified module paths).
+let full=path.map(|x|x.name).join(".")
+match p.ck.cx.adt_by_name.get(full){
+some(aid)=>return some(aid)
+none=>{}
+}
+match p.ck.cx.adt_by_name.get(last.name){
+some(aid)=>return some(aid)
+none=>{}
+}
+none
+}
+fn method_key_of_impl(im:ast.ImplDecl)->MethodKey{
+let owner=type_full_name(im.target).unwrap_or(type_head_name(im.target).unwrap_or(""))
+let tr=match im.trait_{
+some(t)=>type_full_name(t).unwrap_or(type_head_name(t).unwrap_or(""))
+none=>""
+}
+MethodKey{owner:owner,trait_name:tr}
+}
+fn method_key_matches_origin(p:tools.Project,key:MethodKey,origin:typeck.MethodOrigin)->Bool{
+match origin{
+OImpl(i)=>{
+if i<0 or i>=p.ck.cx.impls.len(){
+return false
+}
+let item_ix=p.ck.cx.impls[i].item
+if item_ix<0 or item_ix>=p.items.len(){
+return false
+}
+match p.items[item_ix].kind{
+Impl(im)=>{
+let k=method_key_of_impl(im)
+if not key.trait_name.is_empty(){
+return k.trait_name==key.trait_name or resolver.plain_name(k.trait_name)==resolver.plain_name(key.trait_name)
+}
+k.owner==key.owner or resolver.plain_name(k.owner)==resolver.plain_name(key.owner)
+}
+_=>false
+}
+}
+OTrait(tr)=>{
+not key.trait_name.is_empty()and(key.trait_name==tr or resolver.plain_name(key.trait_name)==resolver.plain_name(tr))
+}
+}
+}
+fn use_alias_info(u:ast.UseDecl)->Opt[(Str,ast.Span,Bool)]{
+if u.path.is_empty(){
+return none
+}
+let last=u.path[u.path.len()-1]
+match u.alias{
+some(a)=>{
+let explicit=a.span.lo!=last.span.lo
+some((resolver.plain_name(a.name),a.span,explicit))
+}
+none=>some((last.name,last.span,false))
+}
+}
+/// Find the resolved symbol target under `global_pos`.
+fn resolve_target(nav:NavProject,global_pos:Int)->Opt[(Target,Int,Int)]{
+let p=nav.p
+let w=match tools.word_at(p.text,global_pos){
+some(x)=>x
+none=>return none
+}
+let w_lo=w.0
+let w_hi=w.1
+let word=p.text.byte_slice(w_lo,w_hi)
+// 1. Top-level item, use alias, method, field, or variant declaration
+// (Checked before locals because the resolver also records struct fields as locals for invariants.)
+for ix in 0..p.items.len(){
+let it=p.items[ix]
+if it.span.lo>=p.user_len{
+continue
+}
+match item_name_ident(it){
+some(id)=>{
+if id.span.lo==w_lo and resolver.plain_name(id.name)==word{
+return some((Target.TItem(ix,id.name,word),w_lo,w_hi))
+}
+}
+none=>{}
+}
+match it.kind{
+Use(u)=>{
+match use_alias_info(u){
+some(info)=>{
+if info.1.lo==w_lo and info.0==word{
+return some((Target.TImport(ix,word),w_lo,w_hi))
+}
+}
+none=>{}
+}
+}
+Struct(s)=>{
+for f in s.fields{
+if f.name.span.lo==w_lo and f.name.name==word{
+match p.ck.cx.adt_by_name.get(s.name.name){
+some(aid)=>return some((Target.TField(aid,word),w_lo,w_hi))
+none=>{}
+}
+}
+}
+}
+Enum(e)=>{
+for v in e.variants{
+if v.name.span.lo==w_lo and v.name.name==word{
+match p.ck.cx.adt_by_name.get(e.name.name){
+some(aid)=>return some((Target.TVariant(aid,word),w_lo,w_hi))
+none=>{}
+}
+}
+}
+}
+Trait(t)=>{
+for m in t.items{
+match m.kind{
+Fn(f)=>{
+if f.name.span.lo==w_lo and f.name.name==word{
+return some((Target.TMethod(MethodKey{owner:"",trait_name:t.name.name},word),w_lo,w_hi))
+}
+}
+_=>{}
+}
+}
+}
+Impl(im)=>{
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+if f.name.span.lo==w_lo and f.name.name==word{
+return some((Target.TMethod(method_key_of_impl(im),word),w_lo,w_hi))
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+// 2. Local declaration
+for i in 0..p.ck.rlocals.len(){
+let l=p.ck.rlocals[i]
+if l.lo==w_lo and l.name==word{
+return some((Target.TLocal(i,word),w_lo,w_hi))
+}
+}
+// 3. Resolver uses table (locals, items, module imports)
+match p.ck.uses.get(w_lo){
+some(Local(lid))=>{
+if lid>=0 and lid<p.ck.rlocals.len(){
+return some((Target.TLocal(lid,p.ck.rlocals[lid].name),w_lo,w_hi))
+}
+}
+some(Item(ix))=>{
+if ix>=0 and ix<p.items.len(){
+match item_name_ident(p.items[ix]){
+some(id)=>return some((Target.TItem(ix,id.name,resolver.plain_name(id.name)),w_lo,w_hi))
+none=>{}
+}
+}
+}
+some(Import(ix))=>{
+if ix>=0 and ix<p.items.len(){
+match p.items[ix].kind{
+Use(u)=>{
+match use_alias_info(u){
+some(info)=>return some((Target.TImport(ix,info.0),w_lo,w_hi))
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+// 4. Resolved method call
+for k in p.ck.method_targets.keys().sorted(){
+if k%4294967296==w_hi{
+match p.ck.method_targets.get(k){
+some(mt)=>{
+if mt.name==word{
+match mt.origin{
+OImpl(i)=>{
+if i>=0 and i<p.ck.cx.impls.len(){
+let item_ix=p.ck.cx.impls[i].item
+if item_ix>=0 and item_ix<p.items.len(){
+match p.items[item_ix].kind{
+Impl(im)=>return some((Target.TMethod(method_key_of_impl(im),word),w_lo,w_hi))
+_=>{}
+}
+}
+}
+}
+OTrait(tr)=>return some((Target.TMethod(MethodKey{owner:"",trait_name:tr},word),w_lo,w_hi))
+}
+}
+}
+none=>{}
+}
+}
+}
+// 5. Bare enum variant resolved by expected type
+match p.ck.bare_ok.get(w_lo){
+some(bv)=>return some((Target.TVariant(bv.0,word),w_lo,w_hi))
+none=>{}
+}
+// 6. Field access, struct literal field, struct/variant pattern inside enclosing item
+for it in p.items{
+if it.span.lo<=w_lo and w_hi<=it.span.hi and it.span.lo<p.user_len{
+match find_member_target_in_item(p,it,w_lo,w_hi,word){
+some(t)=>return some((t,w_lo,w_hi))
+none=>{}
+}
+}
+}
+none
+}
+fn find_member_target_in_item(p:tools.Project,item:ast.Item,w_lo:Int,w_hi:Int,word:Str)->Opt[Target]{
+var exprs:List[ast.Expr]=[]
+collect_item_exprs(item,mut exprs)
+for e in exprs{
+match e.kind{
+Field{base,name}=>{
+if name.span.lo==w_lo and name.name==word{
+// Check if `base` is an enum type (`Shape.Circle`)
+match p.ck.uses.get(base.span.lo){
+some(Item(ix))=>{
+if ix>=0 and ix<p.items.len(){
+match p.items[ix].kind{
+Enum(ed)=>{
+match p.ck.cx.adt_by_name.get(ed.name.name){
+some(aid)=>return some(Target.TVariant(aid,word))
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+// Otherwise check receiver's struct type
+match base_adt(p,item,base){
+some(aid)=>return some(Target.TField(aid,word))
+none=>{}
+}
+}
+}
+StructLit{ty,fields}=>{
+for f in fields{
+if f.name.span.lo==w_lo and f.name.name==word{
+match p.ck.expr_types.get(span_key(e.span)){
+some(t)=>{
+match adt_of_ty(p.ck,t){
+some(aid)=>return some(Target.TField(aid,word))
+none=>{}
+}
+}
+none=>{}
+}
+match adt_of_expr_ty(p,ty){
+some(aid)=>return some(Target.TField(aid,word))
+none=>{}
+}
+}
+}
+}
+Match{arms,..}=>{
+for a in arms{
+match find_member_target_in_pat(p,a.pat,w_lo,word){
+some(t)=>return some(t)
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+// Also check `let` / `for` patterns
+var pats:List[ast.Pat]=[]
+collect_item_pats(item,mut pats)
+for pat in pats{
+match find_member_target_in_pat(p,pat,w_lo,word){
+some(t)=>return some(t)
+none=>{}
+}
+}
+none
+}
+fn find_member_target_in_pat(p:tools.Project,pat:ast.Pat,w_lo:Int,word:Str)->Opt[Target]{
+match pat.kind{
+Struct{path,fields,..}=>{
+for f in fields{
+if f.0.span.lo==w_lo and f.0.name==word{
+match adt_of_path(p,path){
+some(aid)=>return some(Target.TField(aid,word))
+none=>{}
+}
+}
+match f.1{
+some(sub)=>{
+match find_member_target_in_pat(p,sub,w_lo,word){
+some(t)=>return some(t)
+none=>{}
+}
+}
+none=>{}
+}
+}
+}
+Variant{path,args}=>{
+if not path.is_empty(){
+let last=path[path.len()-1]
+if last.span.lo==w_lo and last.name==word{
+match adt_of_path(p,path){
+some(aid)=>return some(Target.TVariant(aid,word))
+none=>{}
+}
+}
+}
+for a in args{
+match find_member_target_in_pat(p,a,w_lo,word){
+some(t)=>return some(t)
+none=>{}
+}
+}
+}
+Path(path)=>{
+if not path.is_empty(){
+let last=path[path.len()-1]
+if last.span.lo==w_lo and last.name==word{
+match adt_of_path(p,path){
+some(aid)=>return some(Target.TVariant(aid,word))
+none=>{}
+}
+}
+}
+}
+Tuple(ps)=>{
+for sub in ps{
+match find_member_target_in_pat(p,sub,w_lo,word){
+some(t)=>return some(t)
+none=>{}
+}
+}
+}
+Or(ps)=>{
+for sub in ps{
+match find_member_target_in_pat(p,sub,w_lo,word){
+some(t)=>return some(t)
+none=>{}
+}
+}
+}
+_=>{}
+}
+none
+}
+fn collect_item_exprs(item:ast.Item,mut out:List[ast.Expr]){
+match item.kind{
+Fn(f)=>{
+for r in f.reqs{
+ast.walk_into(r,mut out)
+}
+for en in f.ens{
+ast.walk_into(en.cond,mut out)
+}
+match f.body{
+some(b)=>ast.walk_block_into(b,mut out)
+none=>{}
+}
+}
+Impl(im)=>{
+for m in im.items{
+collect_item_exprs(m,mut out)
+}
+}
+Trait(t)=>{
+for m in t.items{
+collect_item_exprs(m,mut out)
+}
+}
+Const(c)=>ast.walk_into(c.value,mut out)
+Test(t)=>ast.walk_block_into(t.body,mut out)
+Struct(s)=>{
+for inv in s.invariants{
+ast.walk_into(inv,mut out)
+}
+}
+_=>{}
+}
+}
+fn collect_block_pats(b:ast.Block,mut out:List[ast.Pat]){
+for s in b.stmts{
+match s.kind{
+Let{pat,init,..}=>{
+out.push(pat)
+collect_expr_pats(init,mut out)
+}
+Var{init,..}=>collect_expr_pats(init,mut out)
+Assign{place,value,..}=>{
+collect_expr_pats(place,mut out)
+collect_expr_pats(value,mut out)
+}
+Defer(e)=>collect_expr_pats(e,mut out)
+ExprStmt(e)=>collect_expr_pats(e,mut out)
+Assert{cond,msg}=>{
+collect_expr_pats(cond,mut out)
+match msg{
+some(m)=>collect_expr_pats(m,mut out)
+none=>{}
+}
+}
+}
+}
+}
+fn collect_expr_pats(e:ast.Expr,mut out:List[ast.Pat]){
+match e.kind{
+If{cond,then,else_}=>{
+collect_expr_pats(cond,mut out)
+collect_block_pats(then,mut out)
+match else_{
+some(x)=>collect_expr_pats(x,mut out)
+none=>{}
+}
+}
+Match{scrutinee,arms}=>{
+collect_expr_pats(scrutinee,mut out)
+for a in arms{
+out.push(a.pat)
+match a.guard{
+some(g)=>collect_expr_pats(g,mut out)
+none=>{}
+}
+collect_expr_pats(a.body,mut out)
+}
+}
+For{pat,iter,body}=>{
+out.push(pat)
+collect_expr_pats(iter,mut out)
+collect_block_pats(body,mut out)
+}
+While{cond,body}=>{
+collect_expr_pats(cond,mut out)
+collect_block_pats(body,mut out)
+}
+Loop(b)=>collect_block_pats(b,mut out)
+BlockExpr(b)=>collect_block_pats(b,mut out)
+Unsafe(b)=>collect_block_pats(b,mut out)
+With{value,body,..}=>{
+collect_expr_pats(value,mut out)
+collect_block_pats(body,mut out)
+}
+Closure{body,..}=>collect_expr_pats(body,mut out)
+_=>{}
+}
+}
+fn collect_item_pats(item:ast.Item,mut out:List[ast.Pat]){
+match item.kind{
+Fn(f)=>{
+match f.body{
+some(b)=>collect_block_pats(b,mut out)
+none=>{}
+}
+}
+Impl(im)=>{
+for m in im.items{
+collect_item_pats(m,mut out)
+}
+}
+Trait(t)=>{
+for m in t.items{
+collect_item_pats(m,mut out)
+}
+}
+Test(t)=>collect_block_pats(t.body,mut out)
+_=>{}
+}
+}
+/// Collect byte offsets of assignment LHS identifiers and field accesses inside user items (for Read/Write highlights).
+fn collect_write_sites(p:tools.Project)->Set[Int]{
+var writes:Set[Int]=Set.new()
+for it in p.items{
+if it.span.lo>=p.user_len{
+continue
+}
+collect_item_writes(it,mut writes)
+}
+writes
+}
+fn collect_item_writes(item:ast.Item,mut writes:Set[Int]){
+match item.kind{
+Fn(f)=>{
+match f.body{
+some(b)=>collect_block_writes(b,mut writes)
+none=>{}
+}
+}
+Impl(im)=>{
+for m in im.items{
+collect_item_writes(m,mut writes)
+}
+}
+Trait(t)=>{
+for m in t.items{
+collect_item_writes(m,mut writes)
+}
+}
+Test(t)=>collect_block_writes(t.body,mut writes)
+_=>{}
+}
+}
+fn collect_block_writes(b:ast.Block,mut writes:Set[Int]){
+for s in b.stmts{
+match s.kind{
+Assign{place,value,..}=>{
+record_place_write(place,mut writes)
+collect_expr_writes(value,mut writes)
+}
+Let{init,..}=>collect_expr_writes(init,mut writes)
+Var{init,..}=>collect_expr_writes(init,mut writes)
+Defer(e)=>collect_expr_writes(e,mut writes)
+ExprStmt(e)=>collect_expr_writes(e,mut writes)
+Assert{cond,msg}=>{
+collect_expr_writes(cond,mut writes)
+match msg{
+some(m)=>collect_expr_writes(m,mut writes)
+none=>{}
+}
+}
+}
+}
+}
+fn record_place_write(place:ast.Expr,mut writes:Set[Int]){
+match place.kind{
+Ident(_)=>{
+let _n=writes.insert(place.span.lo)
+}
+Field{base,name}=>{
+let _n=writes.insert(name.span.lo)
+record_place_write(base,mut writes)
+}
+Index{base,..}=>record_place_write(base,mut writes)
+_=>{}
+}
+}
+fn collect_expr_writes(e:ast.Expr,mut writes:Set[Int]){
+match e.kind{
+If{cond,then,else_}=>{
+collect_expr_writes(cond,mut writes)
+collect_block_writes(then,mut writes)
+match else_{
+some(x)=>collect_expr_writes(x,mut writes)
+none=>{}
+}
+}
+Match{scrutinee,arms}=>{
+collect_expr_writes(scrutinee,mut writes)
+for a in arms{
+collect_expr_writes(a.body,mut writes)
+}
+}
+For{iter,body,..}=>{
+collect_expr_writes(iter,mut writes)
+collect_block_writes(body,mut writes)
+}
+While{cond,body}=>{
+collect_expr_writes(cond,mut writes)
+collect_block_writes(body,mut writes)
+}
+Loop(b)=>collect_block_writes(b,mut writes)
+BlockExpr(b)=>collect_block_writes(b,mut writes)
+Unsafe(b)=>collect_block_writes(b,mut writes)
+With{value,body,..}=>{
+collect_expr_writes(value,mut writes)
+collect_block_writes(body,mut writes)
+}
+Closure{body,..}=>collect_expr_writes(body,mut writes)
+_=>{}
+}
+}
+/// Collect spans of struct literal/pattern shorthands (`Point { x }` where field name == local name) in user items.
+fn collect_shorthands(p:tools.Project)->Set[Int]{
+var out:Set[Int]=Set.new()
+for it in p.items{
+if it.span.lo>=p.user_len{
+continue
+}
+var exprs:List[ast.Expr]=[]
+collect_item_exprs(it,mut exprs)
+for e in exprs{
+match e.kind{
+StructLit{fields,..}=>{
+for f in fields{
+if f.value.is_none(){
+let _n=out.insert(f.name.span.lo)
+}
+}
+}
+_=>{}
+}
+}
+var pats:List[ast.Pat]=[]
+collect_item_pats(it,mut pats)
+for pat in pats{
+collect_pat_shorthands(pat,mut out)
+}
+}
+out
+}
+fn collect_pat_shorthands(pat:ast.Pat,mut out:Set[Int]){
+match pat.kind{
+Struct{fields,..}=>{
+for f in fields{
+match f.1{
+none=>{
+let _n=out.insert(f.0.span.lo)
+}
+some(sub)=>collect_pat_shorthands(sub,mut out)
+}
+}
+}
+Variant{args,..}=>{
+for a in args{
+collect_pat_shorthands(a,mut out)
+}
+}
+Tuple(ps)=>{
+for sub in ps{
+collect_pat_shorthands(sub,mut out)
+}
+}
+Or(ps)=>{
+for sub in ps{
+collect_pat_shorthands(sub,mut out)
+}
+}
+_=>{}
+}
+}
+/// Find all occurrences of `target` across all user files in `nav`.
+fn find_occurrences(nav:NavProject,target:Target,include_decl:Bool)->List[Occ]{
+let p=nav.p
+var raw:List[Occ]=[]
+let writes=collect_write_sites(p)
+let shorthands=collect_shorthands(p)
+match target{
+TLocal(lid,name)=>{
+let l=p.ck.rlocals[lid]
+if include_decl and l.lo>=0 and l.lo+name.byte_len()<=p.user_len{
+let mode=if shorthands.contains(l.lo){2}else{0}
+raw.push(Occ{lo:l.lo,hi:l.lo+name.byte_len(),kind:3,is_decl:true,edit_mode:mode,old_name:name})
+}
+for at in p.ck.uses.keys().sorted(){
+if at>=p.user_len or at==l.lo{
+continue
+}
+match p.ck.uses.get(at){
+some(Local(u))=>{
+if u==lid and at+name.byte_len()<=p.user_len and p.text.byte_slice(at,at+name.byte_len())==name{
+let mode=if shorthands.contains(at){2}else{0}
+let k=if writes.contains(at){3}else{2}
+raw.push(Occ{lo:at,hi:at+name.byte_len(),kind:k,is_decl:false,edit_mode:mode,old_name:name})
+}
+}
+_=>{}
+}
+}
+}
+TItem(ix,_full,plain)=>{
+var decl_lo=-1
+if ix>=0 and ix<p.items.len(){
+match item_name_ident(p.items[ix]){
+some(id)=>{
+decl_lo=id.span.lo
+if include_decl and id.span.lo<p.user_len{
+raw.push(Occ{lo:id.span.lo,hi:id.span.hi,kind:3,is_decl:true,edit_mode:0,old_name:plain})
+}
+}
+none=>{}
+}
+}
+for at in p.ck.uses.keys().sorted(){
+if at>=p.user_len or at==decl_lo{
+continue
+}
+match p.ck.uses.get(at){
+some(Item(u))=>{
+if u==ix and at+plain.byte_len()<=p.user_len and p.text.byte_slice(at,at+plain.byte_len())==plain{
+raw.push(Occ{lo:at,hi:at+plain.byte_len(),kind:2,is_decl:false,edit_mode:0,old_name:plain})
+}
+}
+_=>{}
+}
+}
+}
+TImport(ix,alias)=>{
+var decl_lo=-1
+if ix>=0 and ix<p.items.len(){
+match p.items[ix].kind{
+Use(u)=>{
+match use_alias_info(u){
+some(info)=>{
+decl_lo=info.1.lo
+if include_decl and info.1.lo<p.user_len{
+let mode=if info.2{0}else{3}
+raw.push(Occ{lo:info.1.lo,hi:info.1.hi,kind:3,is_decl:true,edit_mode:mode,old_name:alias})
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+for at in p.ck.uses.keys().sorted(){
+if at>=p.user_len or at==decl_lo{
+continue
+}
+match p.ck.uses.get(at){
+some(Import(u))=>{
+if u==ix and at+alias.byte_len()<=p.user_len and p.text.byte_slice(at,at+alias.byte_len())==alias{
+raw.push(Occ{lo:at,hi:at+alias.byte_len(),kind:2,is_decl:false,edit_mode:0,old_name:alias})
+}
+}
+_=>{}
+}
+}
+}
+TMethod(key,mname)=>{
+if include_decl{
+for it in p.items{
+if it.span.lo>=p.user_len{
+continue
+}
+match it.kind{
+Trait(t)=>{
+if not key.trait_name.is_empty()and(t.name.name==key.trait_name or resolver.plain_name(t.name.name)==resolver.plain_name(key.trait_name)){
+for m in t.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==mname{
+raw.push(Occ{lo:f.name.span.lo,hi:f.name.span.hi,kind:3,is_decl:true,edit_mode:0,old_name:mname})
+}
+}
+_=>{}
+}
+}
+}
+}
+Impl(im)=>{
+let k=method_key_of_impl(im)
+let same=if not key.trait_name.is_empty(){k.trait_name==key.trait_name or resolver.plain_name(k.trait_name)==resolver.plain_name(key.trait_name)}else{k.owner==key.owner or resolver.plain_name(k.owner)==resolver.plain_name(key.owner)}
+if same{
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==mname{
+raw.push(Occ{lo:f.name.span.lo,hi:f.name.span.hi,kind:3,is_decl:true,edit_mode:0,old_name:mname})
+}
+}
+_=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+}
+for k in p.ck.method_targets.keys().sorted(){
+let lo=k/4294967296
+let hi=k%4294967296
+if lo>=p.user_len or hi>p.user_len{
+continue
+}
+match p.ck.method_targets.get(k){
+some(mt)=>{
+if mt.name==mname and method_key_matches_origin(p,key,mt.origin){
+let m_lo=hi-mname.byte_len()
+if m_lo>=0 and p.text.byte_slice(m_lo,hi)==mname{
+raw.push(Occ{lo:m_lo,hi:hi,kind:2,is_decl:false,edit_mode:0,old_name:mname})
+}
+}
+}
+none=>{}
+}
+}
+}
+TField(aid,fname)=>{
+if include_decl{
+for it in p.items{
+if it.span.lo>=p.user_len{
+continue
+}
+match it.kind{
+Struct(s)=>{
+if p.ck.cx.adt_by_name.get(s.name.name)==some(aid){
+for f in s.fields{
+if f.name.name==fname{
+raw.push(Occ{lo:f.name.span.lo,hi:f.name.span.hi,kind:3,is_decl:true,edit_mode:0,old_name:fname})
+}
+}
+}
+}
+_=>{}
+}
+}
+}
+// Walk user expressions and patterns for field accesses, struct literals, and struct patterns
+for it in p.items{
+if it.span.lo>=p.user_len{
+continue
+}
+var exprs:List[ast.Expr]=[]
+collect_item_exprs(it,mut exprs)
+for e in exprs{
+match e.kind{
+Field{base,name}=>{
+if name.name==fname and name.span.hi<=p.user_len{
+// Skip method calls and module member accesses
+let is_mod=match p.ck.uses.get(base.span.lo){
+some(Import(_))=>true
+_=>false
+}
+if not is_mod and not p.ck.method_targets.contains(span_key(e.span)){
+if base_adt(p,it,base)==some(aid){
+let k=if writes.contains(name.span.lo){3}else{2}
+raw.push(Occ{lo:name.span.lo,hi:name.span.hi,kind:k,is_decl:false,edit_mode:0,old_name:fname})
+}
+}
+}
+}
+StructLit{ty,fields}=>{
+let lit_aid=match p.ck.expr_types.get(span_key(e.span)){
+some(t)=>adt_of_ty(p.ck,t)
+none=>none
+}
+let resolved_aid=match lit_aid{
+some(x)=>some(x)
+none=>adt_of_expr_ty(p,ty)
+}
+if resolved_aid==some(aid){
+for f in fields{
+if f.name.name==fname and f.name.span.hi<=p.user_len{
+let mode=if f.value.is_none(){1}else{0}
+raw.push(Occ{lo:f.name.span.lo,hi:f.name.span.hi,kind:3,is_decl:false,edit_mode:mode,old_name:fname})
+}
+}
+}
+}
+_=>{}
+}
+}
+var pats:List[ast.Pat]=[]
+collect_item_pats(it,mut pats)
+for pat in pats{
+collect_field_pat_occs(p,pat,aid,fname,mut raw)
+}
+}
+}
+TVariant(aid,vname)=>{
+if include_decl{
+for it in p.items{
+if it.span.lo>=p.user_len{
+continue
+}
+match it.kind{
+Enum(e)=>{
+if p.ck.cx.adt_by_name.get(e.name.name)==some(aid){
+for v in e.variants{
+if v.name.name==vname{
+raw.push(Occ{lo:v.name.span.lo,hi:v.name.span.hi,kind:3,is_decl:true,edit_mode:0,old_name:vname})
+}
+}
+}
+}
+_=>{}
+}
+}
+}
+for at in p.ck.bare_ok.keys().sorted(){
+if at>=p.user_len{
+continue
+}
+match p.ck.bare_ok.get(at){
+some(bv)=>{
+if bv.0==aid and at+vname.byte_len()<=p.user_len and p.text.byte_slice(at,at+vname.byte_len())==vname{
+raw.push(Occ{lo:at,hi:at+vname.byte_len(),kind:2,is_decl:false,edit_mode:0,old_name:vname})
+}
+}
+none=>{}
+}
+}
+for it in p.items{
+if it.span.lo>=p.user_len{
+continue
+}
+var exprs:List[ast.Expr]=[]
+collect_item_exprs(it,mut exprs)
+for e in exprs{
+match e.kind{
+Field{base,name}=>{
+if name.name==vname and name.span.hi<=p.user_len{
+match p.ck.uses.get(base.span.lo){
+some(Item(ix))=>{
+if ix>=0 and ix<p.items.len(){
+match p.items[ix].kind{
+Enum(ed)=>{
+if p.ck.cx.adt_by_name.get(ed.name.name)==some(aid){
+raw.push(Occ{lo:name.span.lo,hi:name.span.hi,kind:2,is_decl:false,edit_mode:0,old_name:vname})
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+var pats:List[ast.Pat]=[]
+collect_item_pats(it,mut pats)
+for pat in pats{
+collect_variant_pat_occs(p,pat,aid,vname,mut raw)
+}
+}
+}
+}
+dedup_occs(raw)
+}
+fn collect_field_pat_occs(p:tools.Project,pat:ast.Pat,aid:Int,fname:Str,mut out:List[Occ]){
+match pat.kind{
+Struct{path,fields,..}=>{
+if adt_of_path(p,path)==some(aid){
+for f in fields{
+if f.0.name==fname and f.0.span.hi<=p.user_len{
+let mode=if f.1.is_none(){1}else{0}
+out.push(Occ{lo:f.0.span.lo,hi:f.0.span.hi,kind:2,is_decl:false,edit_mode:mode,old_name:fname})
+}
+}
+}
+for f in fields{
+match f.1{
+some(sub)=>collect_field_pat_occs(p,sub,aid,fname,mut out)
+none=>{}
+}
+}
+}
+Variant{args,..}=>{
+for a in args{
+collect_field_pat_occs(p,a,aid,fname,mut out)
+}
+}
+Tuple(ps)=>{
+for sub in ps{
+collect_field_pat_occs(p,sub,aid,fname,mut out)
+}
+}
+Or(ps)=>{
+for sub in ps{
+collect_field_pat_occs(p,sub,aid,fname,mut out)
+}
+}
+_=>{}
+}
+}
+fn collect_variant_pat_occs(p:tools.Project,pat:ast.Pat,aid:Int,vname:Str,mut out:List[Occ]){
+match pat.kind{
+Variant{path,args}=>{
+if not path.is_empty(){
+let last=path[path.len()-1]
+if last.name==vname and last.span.hi<=p.user_len and adt_of_path(p,path)==some(aid){
+out.push(Occ{lo:last.span.lo,hi:last.span.hi,kind:2,is_decl:false,edit_mode:0,old_name:vname})
+}
+}
+for a in args{
+collect_variant_pat_occs(p,a,aid,vname,mut out)
+}
+}
+Path(path)=>{
+if not path.is_empty(){
+let last=path[path.len()-1]
+if last.name==vname and last.span.hi<=p.user_len and adt_of_path(p,path)==some(aid){
+out.push(Occ{lo:last.span.lo,hi:last.span.hi,kind:2,is_decl:false,edit_mode:0,old_name:vname})
+}
+}
+}
+Struct{path,fields,..}=>{
+if not path.is_empty(){
+let last=path[path.len()-1]
+if last.name==vname and last.span.hi<=p.user_len and adt_of_path(p,path)==some(aid){
+out.push(Occ{lo:last.span.lo,hi:last.span.hi,kind:2,is_decl:false,edit_mode:0,old_name:vname})
+}
+}
+for f in fields{
+match f.1{
+some(sub)=>collect_variant_pat_occs(p,sub,aid,vname,mut out)
+none=>{}
+}
+}
+}
+Tuple(ps)=>{
+for sub in ps{
+collect_variant_pat_occs(p,sub,aid,vname,mut out)
+}
+}
+Or(ps)=>{
+for sub in ps{
+collect_variant_pat_occs(p,sub,aid,vname,mut out)
+}
+}
+_=>{}
+}
+}
+fn dedup_occs(raw:List[Occ])->List[Occ]{
+var sorted:List[Occ]=[]
+for o in raw{
+var at=sorted.len()
+while at>0 and(sorted[at-1].lo>o.lo or(sorted[at-1].lo==o.lo and sorted[at-1].hi>o.hi)){
+at-=1
+}
+sorted.insert(at,o)
+}
+var out:List[Occ]=[]
+for o in sorted{
+if out.is_empty()or out[out.len()-1].lo!=o.lo or out[out.len()-1].hi!=o.hi{
+out.push(o)
+}
+}
+out
+}
+/// Locate which part a global offset belongs to.
+fn part_index_of(parts:List[diag.Part],pos:Int)->Int{
+var k=parts.len()-1
+while k>0{
+if parts[k].lo<=pos{
+return k
+}
+k-=1
+}
+0
+}
+// ---------------------------------------------------------------- textDocument/references
+fn references(params:json.Value,docs:Map[Str,Str],stddir:Str)->Reply!fs!net!env!stdio{
+let doc=match open_doc(params,docs){
+ok(d)=>d
+err(e)=>return e
+}
+let local_pos=match strict_offset(doc.1,params){
+some(x)=>x
+none=>return Reply.Error(-32602,"invalid position")
+}
+var include_decl=true
+match path_get(params,["context","includeDeclaration"]){
+some(v)=>{
+let s=json.print(v)
+if s=="false"{
+include_decl=false
+}else if s=="true"{
+include_decl=true
+}else{
+return Reply.Error(-32602,"invalid context.includeDeclaration")
+}
+}
+none=>{}
+}
+let nav=match load_nav(doc.0,doc.1,docs,stddir){
+some(n)=>n
+none=>return Reply.Result("[]")
+}
+let target=match resolve_target(nav,nav.doc_lo+local_pos){
+some(t)=>t.0
+none=>return Reply.Result("[]")
+}
+let occs=find_occurrences(nav,target,include_decl)
+var part_lines:List[Lines]=[]
+for part in nav.p.source.parts{
+let slice=nav.p.text.byte_slice(part.lo,part.hi)
+part_lines.push(lines_of(slice))
+}
+var items:List[Str]=[]
+for o in occs{
+let pi=part_index_of(nav.p.source.parts,o.lo)
+let base=nav.p.source.parts[pi].lo
+items.push("\{\"uri\":{diag.json_str(nav.part_uris[pi])},\"range\":{range_json(part_lines[pi],o.lo-base,o.hi-base)}\}")
+}
+Reply.Result("[{items.join(",")}]")
+}
+// ---------------------------------------------------------------- textDocument/documentHighlight
+fn document_highlight(params:json.Value,docs:Map[Str,Str],stddir:Str)->Reply!fs!net!env!stdio{
+let doc=match open_doc(params,docs){
+ok(d)=>d
+err(e)=>return e
+}
+let local_pos=match strict_offset(doc.1,params){
+some(x)=>x
+none=>return Reply.Error(-32602,"invalid position")
+}
+let nav=match load_nav(doc.0,doc.1,docs,stddir){
+some(n)=>n
+none=>return Reply.Result("[]")
+}
+let target=match resolve_target(nav,nav.doc_lo+local_pos){
+some(t)=>t.0
+none=>return Reply.Result("[]")
+}
+let occs=find_occurrences(nav,target,true)
+let ix=lines_of(doc.1)
+var items:List[Str]=[]
+for o in occs{
+if o.lo>=nav.doc_lo and o.hi<=nav.doc_hi{
+items.push("\{\"range\":{range_json(ix,o.lo-nav.doc_lo,o.hi-nav.doc_lo)},\"kind\":{o.kind}\}")
+}
+}
+Reply.Result("[{items.join(",")}]")
+}
+// ---------------------------------------------------------------- prepareRename & rename
+fn is_keyword(s:Str)->Bool{
+["fn","let","var","if","else","match","for","while","loop","return","break","continue","struct","enum","trait","impl","use","pub","const","type","test","prop","bench","fuzz","extern","unsafe","comptime","defer","with","as","in","and","or","not","true","false","self","Self","mut","own","dyn","requires","ensures","invariant","where","priv"].contains(s)
+}
+fn is_valid_ident(s:Str)->Bool{
+if s.is_empty()or is_keyword(s){
+return false
+}
+let b0=s.byte_at(0)
+if not((b0>=65 and b0<=90)or(b0>=97 and b0<=122)or b0==95){
+return false
+}
+for i in 1..s.byte_len(){
+let b=s.byte_at(i)
+if not((b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==95){
+return false
+}
+}
+true
+}
+fn is_upper_ident(s:Str)->Bool{
+s.byte_len()>0 and s.byte_at(0)>=65 and s.byte_at(0)<=90
+}
+fn target_name(t:Target)->Str{
+match t{
+TLocal(_,n)=>n
+TItem(_,_,n)=>n
+TImport(_,n)=>n
+TMethod(_,n)=>n
+TField(_,n)=>n
+TVariant(_,n)=>n
+}
+}
+/// Whether `target` is declared in user code (not a standard library or built-in symbol).
+fn target_is_renamable(nav:NavProject,target:Target)->Opt[Str]{
+let p=nav.p
+match target{
+TLocal(lid,_)=>{
+if lid<0 or lid>=p.ck.rlocals.len()or p.ck.rlocals[lid].lo>=p.user_len{
+return some("cannot rename non-user local")
+}
+none
+}
+TItem(ix,_,_)=>{
+if ix<0 or ix>=p.items.len()or p.items[ix].span.lo>=p.user_len{
+return some("cannot rename standard library or external item")
+}
+match p.items[ix].kind{
+Fn(f)=>{
+if resolver.plain_name(f.name.name)=="main"{
+return some("cannot rename entry point `main`")
+}
+}
+_=>{}
+}
+none
+}
+TImport(ix,_)=>{
+if ix<0 or ix>=p.items.len()or p.items[ix].span.lo>=p.user_len{
+return some("cannot rename external import")
+}
+none
+}
+TMethod(key,mname)=>{
+var found=false
+for it in p.items{
+if it.span.lo>=p.user_len{
+continue
+}
+match it.kind{
+Trait(t)=>{
+if not key.trait_name.is_empty()and(t.name.name==key.trait_name or resolver.plain_name(t.name.name)==resolver.plain_name(key.trait_name)){
+for m in t.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==mname{
+found=true
+}
+}
+_=>{}
+}
+}
+}
+}
+Impl(im)=>{
+let k=method_key_of_impl(im)
+let same=if not key.trait_name.is_empty(){k.trait_name==key.trait_name or resolver.plain_name(k.trait_name)==resolver.plain_name(key.trait_name)}else{k.owner==key.owner or resolver.plain_name(k.owner)==resolver.plain_name(key.owner)}
+if same{
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==mname{
+found=true
+}
+}
+_=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+if not found{
+return some("cannot rename standard library or built-in method")
+}
+none
+}
+TField(aid,_)=>{
+if aid<0 or aid>=p.ck.cx.adts.len(){
+return some("cannot rename unknown struct field")
+}
+match p.ck.cx.adts[aid].item{
+some(ix)=>{
+if ix<0 or ix>=p.items.len()or p.items[ix].span.lo>=p.user_len{
+return some("cannot rename standard library struct field")
+}
+none
+}
+none=>some("cannot rename built-in struct field")
+}
+}
+TVariant(aid,_)=>{
+if aid<0 or aid>=p.ck.cx.adts.len(){
+return some("cannot rename unknown enum variant")
+}
+match p.ck.cx.adts[aid].item{
+some(ix)=>{
+if ix<0 or ix>=p.items.len()or p.items[ix].span.lo>=p.user_len{
+return some("cannot rename standard library enum variant")
+}
+none
+}
+none=>some("cannot rename built-in enum variant")
+}
+}
+}
+}
+/// Check that `new_name` is syntactically valid for `target` and does not collide with or shadow another binding.
+fn check_rename_valid(nav:NavProject,target:Target,occs:List[Occ],new_name:Str)->Opt[Str]{
+if not is_valid_ident(new_name){
+return some("`{new_name}` is not a valid Siqod identifier")
+}
+if builtins.builtin_values().contains(new_name)or builtins.builtin_types().contains(new_name){
+return some("`{new_name}` is a built-in name and cannot be shadowed")
+}
+let p=nav.p
+match target{
+TLocal(lid,_)=>{
+if is_upper_ident(new_name){
+return some("local variable `{new_name}` must be snake_case")
+}
+let decl_lo=p.ck.rlocals[lid].lo
+// Find enclosing top-level item (fn, test, impl method, etc.)
+var scope_lo=0
+var scope_hi=p.user_len
+for it in p.items{
+if it.span.lo<=decl_lo and decl_lo<=it.span.hi and it.span.lo<p.user_len{
+scope_lo=it.span.lo
+scope_hi=it.span.hi
+match it.kind{
+Impl(im)=>{
+for m in im.items{
+if m.span.lo<=decl_lo and decl_lo<=m.span.hi{
+scope_lo=m.span.lo
+scope_hi=m.span.hi
+}
+}
+}
+Trait(t)=>{
+for m in t.items{
+if m.span.lo<=decl_lo and decl_lo<=m.span.hi{
+scope_lo=m.span.lo
+scope_hi=m.span.hi
+}
+}
+}
+_=>{}
+}
+}
+}
+// Reject if another local in the same function already has `new_name` (shadowing / collision).
+for i in 0..p.ck.rlocals.len(){
+if i!=lid{
+let other=p.ck.rlocals[i]
+if other.name==new_name and other.lo>=scope_lo and other.lo<=scope_hi{
+return some("`{new_name}` collides with or shadows an existing local in this scope")
+}
+}
+}
+// Reject if `new_name` is an item or import used inside the same function (renaming the local would shadow it).
+for at in p.ck.uses.keys(){
+if at>=scope_lo and at<=scope_hi{
+match p.ck.uses.get(at){
+some(Item(ix))=>{
+if ix>=0 and ix<p.items.len(){
+match item_name_ident(p.items[ix]){
+some(id)=>{
+if resolver.plain_name(id.name)==new_name{
+return some("`{new_name}` would shadow item `{new_name}` used in this scope")
+}
+}
+none=>{}
+}
+}
+}
+some(Import(ix))=>{
+if ix>=0 and ix<p.items.len(){
+match p.items[ix].kind{
+Use(u)=>{
+match use_alias_info(u){
+some(info)=>{
+if info.0==new_name{
+return some("`{new_name}` would shadow imported module `{new_name}` in this scope")
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+none
+}
+TItem(ix,_,_)=>{
+let it=p.items[ix]
+match it.kind{
+Struct(_)=>{
+if not is_upper_ident(new_name){
+return some("type name `{new_name}` must start with an uppercase letter")
+}
+}
+Enum(_)=>{
+if not is_upper_ident(new_name){
+return some("type name `{new_name}` must start with an uppercase letter")
+}
+}
+Trait(_)=>{
+if not is_upper_ident(new_name){
+return some("trait name `{new_name}` must start with an uppercase letter")
+}
+}
+TypeAlias(_)=>{
+if not is_upper_ident(new_name){
+return some("type alias `{new_name}` must start with an uppercase letter")
+}
+}
+Const(_)=>{
+if not is_upper_ident(new_name){
+return some("constant `{new_name}` must be SCREAMING_SNAKE_CASE")
+}
+}
+Fn(_)=>{
+if is_upper_ident(new_name){
+return some("function `{new_name}` must be snake_case")
+}
+}
+_=>{}
+}
+// Reject if another item or import in the same module already has `new_name`.
+for j in 0..p.items.len(){
+if j==ix or p.items[j].span.lo>=p.user_len{
+continue
+}
+if p.items[j].origin==it.origin{
+match item_name_ident(p.items[j]){
+some(id)=>{
+if resolver.plain_name(id.name)==new_name{
+return some("module already declares `{new_name}`")
+}
+}
+none=>{}
+}
+match p.items[j].kind{
+Use(u)=>{
+match use_alias_info(u){
+some(info)=>{
+if info.0==new_name{
+return some("module already imports `{new_name}`")
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+// Reject if any use site of this item sits inside a function that has a local named `new_name` (which would shadow it).
+for o in occs{
+if o.is_decl{
+continue
+}
+for it2 in p.items{
+if it2.span.lo<=o.lo and o.hi<=it2.span.hi and it2.span.lo<p.user_len{
+for l in p.ck.rlocals{
+if l.name==new_name and l.lo>=it2.span.lo and l.lo<=it2.span.hi{
+return some("`{new_name}` would be shadowed by local `{new_name}` at a use site")
+}
+}
+}
+}
+}
+none
+}
+TImport(ix,_)=>{
+if is_upper_ident(new_name){
+return some("module alias `{new_name}` must be snake_case")
+}
+let it=p.items[ix]
+for j in 0..p.items.len(){
+if j==ix or p.items[j].span.lo>=p.user_len{
+continue
+}
+if p.items[j].origin==it.origin{
+match item_name_ident(p.items[j]){
+some(id)=>{
+if resolver.plain_name(id.name)==new_name{
+return some("`{new_name}` collides with item `{new_name}` in this module")
+}
+}
+none=>{}
+}
+match p.items[j].kind{
+Use(u)=>{
+match use_alias_info(u){
+some(info)=>{
+if info.0==new_name{
+return some("`{new_name}` collides with another import in this module")
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+for o in occs{
+if o.is_decl{
+continue
+}
+for it2 in p.items{
+if it2.span.lo<=o.lo and o.hi<=it2.span.hi and it2.span.lo<p.user_len{
+for l in p.ck.rlocals{
+if l.name==new_name and l.lo>=it2.span.lo and l.lo<=it2.span.hi{
+return some("`{new_name}` would be shadowed by local `{new_name}` at a use site")
+}
+}
+}
+}
+}
+none
+}
+TMethod(key,_)=>{
+if is_upper_ident(new_name){
+return some("method `{new_name}` must be snake_case")
+}
+for it in p.items{
+if it.span.lo>=p.user_len{
+continue
+}
+match it.kind{
+Trait(t)=>{
+if not key.trait_name.is_empty()and(t.name.name==key.trait_name or resolver.plain_name(t.name.name)==resolver.plain_name(key.trait_name)){
+for m in t.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==new_name{
+return some("trait already has a method `{new_name}`")
+}
+}
+_=>{}
+}
+}
+}
+}
+Impl(im)=>{
+let k=method_key_of_impl(im)
+let same=if not key.trait_name.is_empty(){k.trait_name==key.trait_name or resolver.plain_name(k.trait_name)==resolver.plain_name(key.trait_name)}else{k.owner==key.owner or resolver.plain_name(k.owner)==resolver.plain_name(key.owner)}
+if same{
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==new_name{
+return some("type already has a method `{new_name}`")
+}
+}
+_=>{}
+}
+}
+}
+}
+Struct(s)=>{
+if key.trait_name.is_empty()and(s.name.name==key.owner or resolver.plain_name(s.name.name)==resolver.plain_name(key.owner)){
+for f in s.fields{
+if f.name.name==new_name{
+return some("struct already has a field `{new_name}`")
+}
+}
+}
+}
+_=>{}
+}
+}
+none
+}
+TField(aid,_)=>{
+if is_upper_ident(new_name){
+return some("field `{new_name}` must be snake_case")
+}
+match p.ck.cx.adts[aid].kind{
+StructKind(fields)=>{
+for f in fields{
+if f.name==new_name{
+return some("struct already has a field `{new_name}`")
+}
+}
+}
+EnumKind(_)=>{}
+}
+none
+}
+TVariant(aid,_)=>{
+if not is_upper_ident(new_name){
+return some("variant `{new_name}` must start with an uppercase letter")
+}
+match p.ck.cx.adts[aid].kind{
+EnumKind(vs)=>{
+for v in vs{
+if v.name==new_name{
+return some("enum already has a variant `{new_name}`")
+}
+}
+}
+StructKind(_)=>{}
+}
+none
+}
+}
+}
+fn prepare_rename(params:json.Value,docs:Map[Str,Str],stddir:Str)->Reply!fs!net!env!stdio{
+let doc=match open_doc(params,docs){
+ok(d)=>d
+err(e)=>return e
+}
+let local_pos=match strict_offset(doc.1,params){
+some(x)=>x
+none=>return Reply.Error(-32602,"invalid position")
+}
+let nav=match load_nav(doc.0,doc.1,docs,stddir){
+some(n)=>n
+none=>return Reply.Result("null")
+}
+let found=match resolve_target(nav,nav.doc_lo+local_pos){
+some(t)=>t
+none=>return Reply.Result("null")
+}
+match target_is_renamable(nav,found.0){
+some(_)=>return Reply.Result("null")
+none=>{}
+}
+let ix=lines_of(doc.1)
+let lo=found.1-nav.doc_lo
+let hi=found.2-nav.doc_lo
+let placeholder=target_name(found.0)
+Reply.Result("\{\"range\":{range_json(ix,lo,hi)},\"placeholder\":{diag.json_str(placeholder)}\}")
+}
+fn rename_req(params:json.Value,docs:Map[Str,Str],stddir:Str)->Reply!fs!net!env!stdio{
+let doc=match open_doc(params,docs){
+ok(d)=>d
+err(e)=>return e
+}
+let local_pos=match strict_offset(doc.1,params){
+some(x)=>x
+none=>return Reply.Error(-32602,"invalid position")
+}
+let new_name=match text_at(params,["newName"]){
+some(n)=>n
+none=>return Reply.Error(-32602,"missing newName")
+}
+let nav=match load_nav(doc.0,doc.1,docs,stddir){
+some(n)=>n
+none=>return Reply.Error(-32602,"cannot analyze document for rename")
+}
+let found=match resolve_target(nav,nav.doc_lo+local_pos){
+some(t)=>t
+none=>return Reply.Error(-32602,"no renamable symbol at position")
+}
+match target_is_renamable(nav,found.0){
+some(why)=>return Reply.Error(-32602,why)
+none=>{}
+}
+let old_name=target_name(found.0)
+if new_name==old_name{
+return Reply.Result("\{\"changes\":\{\}\}")
+}
+let occs=find_occurrences(nav,found.0,true)
+match check_rename_valid(nav,found.0,occs,new_name){
+some(why)=>return Reply.Error(-32602,why)
+none=>{}
+}
+// Group edits by document URI (supporting cross-file package renames).
+var part_lines:List[Lines]=[]
+var per_part:List[List[Str]]=[]
+for part in nav.p.source.parts{
+part_lines.push(lines_of(nav.p.text.byte_slice(part.lo,part.hi)))
+per_part.push([])
+}
+for o in occs{
+let pi=part_index_of(nav.p.source.parts,o.lo)
+let base=nav.p.source.parts[pi].lo
+let replacement=if o.edit_mode==1{"{new_name}: {o.old_name}"}else if o.edit_mode==2{"{o.old_name}: {new_name}"}else if o.edit_mode==3{"{o.old_name} as {new_name}"}else{new_name}
+var list=per_part[pi]
+list.push("\{\"range\":{range_json(part_lines[pi],o.lo-base,o.hi-base)},\"newText\":{diag.json_str(replacement)}\}")
+per_part.set(pi,list)
+}
+var entries:List[Str]=[]
+for pi in 0..per_part.len(){
+if not per_part[pi].is_empty(){
+entries.push("{diag.json_str(nav.part_uris[pi])}:[{per_part[pi].join(",")}]")
+}
+}
+Reply.Result("\{\"changes\":\{{entries.join(",")}\}\}")
+}
+// ---------------------------------------------------------------- workspace/symbol
+const MAX_WS_SYMBOLS:Int=500
+fn collect_sq_files(dir:Str,mut out:List[Str])!fs{
+match fs.list_dir(dir){
+ok(names)=>{
+for n in names.sorted(){
+if n.starts_with(".")or n=="target"or n==".work"{
+continue
+}
+let full="{dir}/{n}"
+if n.ends_with(".sq"){
+out.push(full)
+}else if fs.list_dir(full).is_ok(){
+collect_sq_files(full,mut out)
+}
+}
+}
+err(_)=>{}
+}
+}
+fn add_ws_sym(name:Str,kind:Int,span:ast.Span,container:Str,uri:Str,ix:Lines,q_low:Str,mut out:List[Str]){
+if out.len()>=MAX_WS_SYMBOLS{
+return
+}
+if not q_low.is_empty()and not name.lower().contains(q_low){
+return
+}
+let cont=if container.is_empty(){""}else{",\"containerName\":{diag.json_str(container)}"}
+out.push("\{\"name\":{diag.json_str(name)},\"kind\":{kind},\"location\":\{\"uri\":{diag.json_str(uri)},\"range\":{range_json(ix,span.lo,span.hi)}\}{cont}\}")
+}
+fn index_file_symbols(uri:Str,text:Str,q_low:Str,mut out:List[Str]){
+if out.len()>=MAX_WS_SYMBOLS{
+return
+}
+let parsed=parser.parse_text(text,0,text.byte_len(),[])
+let ix=lines_of(text)
+for it in parsed.0.items{
+if out.len()>=MAX_WS_SYMBOLS{
+break
+}
+match it.kind{
+Fn(f)=>add_ws_sym(f.name.name,12,f.name.span,"",uri,ix,q_low,mut out)
+Const(c)=>add_ws_sym(c.name.name,14,c.name.span,"",uri,ix,q_low,mut out)
+TypeAlias(t)=>add_ws_sym(t.name.name,5,t.name.span,"",uri,ix,q_low,mut out)
+Struct(s)=>{
+add_ws_sym(s.name.name,23,s.name.span,"",uri,ix,q_low,mut out)
+for f in s.fields{
+add_ws_sym(f.name.name,8,f.name.span,s.name.name,uri,ix,q_low,mut out)
+}
+}
+Enum(e)=>{
+add_ws_sym(e.name.name,10,e.name.span,"",uri,ix,q_low,mut out)
+for v in e.variants{
+add_ws_sym(v.name.name,22,v.name.span,e.name.name,uri,ix,q_low,mut out)
+}
+}
+Trait(t)=>{
+add_ws_sym(t.name.name,11,t.name.span,"",uri,ix,q_low,mut out)
+for m in t.items{
+match m.kind{
+Fn(f)=>add_ws_sym(f.name.name,6,f.name.span,t.name.name,uri,ix,q_low,mut out)
+_=>{}
+}
+}
+}
+Impl(im)=>{
+let head=type_head_name(im.target).unwrap_or("")
+for m in im.items{
+match m.kind{
+Fn(f)=>add_ws_sym(f.name.name,6,f.name.span,head,uri,ix,q_low,mut out)
+_=>{}
+}
+}
+}
+Use(_)|Test(_)|Extern(_)=>{}
+}
+}
+}
+fn workspace_symbol(params:json.Value,docs:Map[Str,Str],root:Str)->Reply!fs{
+var query=""
+match params.get("query"){
+some(v)=>{
+match v.as_text(){
+some(q)=>query=q
+none=>return Reply.Error(-32602,"invalid query")
+}
+}
+none=>{}
+}
+let q_low=query.lower()
+var out:List[Str]=[]
+var seen_paths:Set[Str]=Set.new()
+var roots:List[Str]=[]
+if not root.is_empty(){
+roots.push(root)
+}
+// 1. Index all currently open documents first.
+for u in docs.keys().sorted(){
+let p=uri_to_path(u)
+let _n=seen_paths.insert(norm_path(p))
+match docs.get(u){
+some(t)=>index_file_symbols(u,t,q_low,mut out)
+none=>{}
+}
+match package.root_of(p){
+some(r)=>{
+if not roots.contains(r){
+roots.push(r)
+}
+}
+none=>{}
+}
+}
+// 2. Index remaining `.sq` files on disk in discovered workspace/package roots.
+for r in roots{
+if out.len()>=MAX_WS_SYMBOLS{
+break
+}
+var files:List[Str]=[]
+let src_dir="{r}/src"
+if fs.list_dir(src_dir).is_ok(){
+collect_sq_files(src_dir,mut files)
+}else{
+collect_sq_files(r,mut files)
+}
+for f in files{
+if out.len()>=MAX_WS_SYMBOLS{
+break
+}
+let np=norm_path(f)
+if seen_paths.contains(np){
+continue
+}
+let _n=seen_paths.insert(np)
+match fs.read_text(f){
+ok(t)=>index_file_symbols(path_to_uri(f),t,q_low,mut out)
+err(_)=>{}
+}
+}
+}
+Reply.Result("[{out.join(",")}]")
+}
+// ---------------------------------------------------------------- textDocument/signatureHelp
+/// Scan backwards from `pos` in `text` to find the innermost unclosed `(` and count top-level commas.
+/// Returns `(open_paren_offset, active_parameter_index)` or `none`.
+fn enclosing_call_paren(text:Str,pos:Int)->Opt[(Int,Int)]{
+let limit=if pos<text.byte_len(){pos}else{text.byte_len()}
+// Forward scan to track strings and comments accurately up to `limit`.
+var paren_stack:List[(Int,Int)]=[]
+var i=0
+var in_str=false
+var in_char=false
+var in_line_comment=false
+while i<limit{
+let b=text.byte_at(i)
+if in_line_comment{
+if b==10{
+in_line_comment=false
+}
+i+=1
+continue
+}
+if in_str{
+if b==92 and i+1<limit{
+i+=2
+continue
+}
+if b==34{
+in_str=false
+}
+i+=1
+continue
+}
+if in_char{
+if b==92 and i+1<limit{
+i+=2
+continue
+}
+if b==39{
+in_char=false
+}
+i+=1
+continue
+}
+if b==47 and i+1<limit and text.byte_at(i+1)==47{
+in_line_comment=true
+i+=2
+continue
+}
+if b==34{
+in_str=true
+i+=1
+continue
+}
+if b==39{
+in_char=true
+i+=1
+continue
+}
+if b==40{
+paren_stack.push((i,0))
+}else if b==41{
+if not paren_stack.is_empty(){
+let _top=paren_stack.pop()
+}
+}else if b==44{
+if not paren_stack.is_empty(){
+let idx=paren_stack.len()-1
+let top=paren_stack[idx]
+paren_stack.set(idx,(top.0,top.1+1))
+}
+}
+i+=1
+}
+if paren_stack.is_empty(){
+return none
+}
+some(paren_stack[paren_stack.len()-1])
+}
+fn format_fn_sig(cx:tyctx.Cx,sig:tyctx.FnSig,drop_self:Bool)->(Str,List[Str]){
+var params:List[Str]=[]
+if not drop_self{
+match sig.self_mode{
+some(Mut)=>params.push("mut self")
+some(Own)=>params.push("own self")
+some(Borrow)=>params.push("self")
+none=>{}
+}
+}
+for pr in sig.params{
+let mode=match pr.mode{
+Mut=>"mut "
+Own=>"own "
+Borrow=>""
+}
+params.push("{mode}{pr.name}: {cx.show(pr.ty)}")
+}
+let ret_str=if sig.ret==types.Ty.TUnit{""}else{" -> {cx.show(sig.ret)}"}
+var eff=""
+for e in sig.effects{
+eff="{eff} !{e}"
+}
+let label="fn {resolver.plain_name(sig.name)}({params.join(", ")}){ret_str}{eff}"
+(label,params)
+}
+fn sig_help_json(label:Str,params:List[Str],active_param:Int)->Str{
+let ps=params.map(|p|"\{\"label\":{diag.json_str(p)}\}")
+let clamped=if params.is_empty(){0}else if active_param>=params.len(){params.len()-1}else{active_param}
+"\{\"signatures\":[\{\"label\":{diag.json_str(label)},\"parameters\":[{ps.join(",")}]\}],\"activeSignature\":0,\"activeParameter\":{clamped}\}"
+}
+/// Resolve a function/method signature at `open_paren` (byte offset of `(` in `doc_text`).
+fn resolve_sig_at(nav:NavProject,doc_text:Str,open_paren:Int,active_param:Int)->Opt[Str]{
+let p=nav.p
+var end=open_paren
+while end>0 and(doc_text.byte_at(end-1)==32 or doc_text.byte_at(end-1)==9){
+end-=1
+}
+if end==0{
+return none
+}
+let w=match tools.word_at(doc_text,end){
+some(x)=>x
+none=>return none
+}
+let word=doc_text.byte_slice(w.0,w.1)
+let g_lo=nav.doc_lo+w.0
+let g_hi=nav.doc_lo+w.1
+// 1. Direct function or module-qualified function (`foo(` or `mod.foo(`)
+match p.ck.uses.get(g_lo){
+some(Item(ix))=>{
+if ix>=0 and ix<p.items.len(){
+match p.items[ix].kind{
+Fn(f)=>{
+match p.ck.cx.fns.get(f.name.name){
+some(sig)=>{
+let fmt=format_fn_sig(p.ck.cx,sig,false)
+return some(sig_help_json(fmt.0,fmt.1,active_param))
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+// 2. Method call (`recv.method(`) via `ck.method_targets`
+for k in p.ck.method_targets.keys().sorted(){
+if k%4294967296==g_hi{
+match p.ck.method_targets.get(k){
+some(mt)=>{
+if mt.name==word{
+match mt.origin{
+OImpl(i)=>{
+if i>=0 and i<p.ck.cx.impls.len(){
+for sig in p.ck.cx.impls[i].methods{
+if sig.name==word{
+let fmt=format_fn_sig(p.ck.cx,sig,sig.self_mode.is_some())
+return some(sig_help_json(fmt.0,fmt.1,active_param))
+}
+}
+}
+}
+OTrait(tr)=>{
+match p.ck.cx.traits.get(tr){
+some(td)=>{
+for tm in td.methods{
+if tm.sig.name==word{
+let fmt=format_fn_sig(p.ck.cx,tm.sig,tm.sig.self_mode.is_some())
+return some(sig_help_json(fmt.0,fmt.1,active_param))
+}
+}
+}
+none=>{}
+}
+}
+}
+}
+}
+none=>{}
+}
+}
+}
+// 3. Fallback for incomplete calls (`recv.method(` or `mod.fn(` or `Type.fn(` while typing)
+if w.0>0 and doc_text.byte_at(w.0-1)==46{
+let dot=w.0-1
+// Module or Type before the dot
+match tools.word_at(doc_text,dot){
+some(bw)=>{
+let before=doc_text.byte_slice(bw.0,bw.1)
+match tools.is_module(p,before){
+some(m)=>{
+match p.ck.cx.fns.get("{m}.{word}"){
+some(sig)=>{
+let fmt=format_fn_sig(p.ck.cx,sig,false)
+return some(sig_help_json(fmt.0,fmt.1,active_param))
+}
+none=>{}
+}
+}
+none=>{}
+}
+// Associated function on a Type
+if is_upper_ident(before){
+for im in p.ck.cx.impls{
+let tstr=p.ck.cx.show(im.target).split("[")[0].trim()
+if resolver.plain_name(tstr)==before{
+for sig in im.methods{
+if sig.name==word{
+let fmt=format_fn_sig(p.ck.cx,sig,false)
+return some(sig_help_json(fmt.0,fmt.1,active_param))
+}
+}
+}
+}
+}
+}
+none=>{}
+}
+// Receiver value expression before the dot
+match tools.type_at(p,nav.doc_lo+dot-1){
+some(found)=>{
+let head=found.0.split("[")[0].trim()
+for im in p.ck.cx.impls{
+let tstr=p.ck.cx.show(im.target).split("[")[0].trim()
+if tstr==head or resolver.plain_name(tstr)==resolver.plain_name(head){
+for sig in im.methods{
+if sig.name==word{
+let fmt=format_fn_sig(p.ck.cx,sig,sig.self_mode.is_some())
+return some(sig_help_json(fmt.0,fmt.1,active_param))
+}
+}
+}
+}
+}
+none=>{}
+}
+}else{
+// Plain function name lookup in `ck.cx.fns`
+match p.ck.cx.fns.get(word){
+some(sig)=>{
+let fmt=format_fn_sig(p.ck.cx,sig,false)
+return some(sig_help_json(fmt.0,fmt.1,active_param))
+}
+none=>{}
+}
+}
+none
+}
+fn signature_help(params:json.Value,docs:Map[Str,Str],stddir:Str)->Reply!fs!net!env!stdio{
+let doc=match open_doc(params,docs){
+ok(d)=>d
+err(e)=>return e
+}
+let local_pos=match strict_offset(doc.1,params){
+some(x)=>x
+none=>return Reply.Error(-32602,"invalid position")
+}
+let call=match enclosing_call_paren(doc.1,local_pos){
+some(c)=>c
+none=>return Reply.Result("null")
+}
+// First try analyzing the document as-is.
+match load_nav(doc.0,doc.1,docs,stddir){
+some(nav)=>{
+match resolve_sig_at(nav,doc.1,call.0,call.1){
+some(res)=>return Reply.Result(res)
+none=>{}
+}
+}
+none=>{}
+}
+// If the user is mid-typing an unclosed call `foo(1, `, close the paren transiently so it parses.
+let patched="{doc.1.byte_slice(0,call.0+1)}){doc.1.byte_slice(local_pos,doc.1.byte_len())}"
+var docs2=docs
+let _old=docs2.insert(doc.0,patched)
+match load_nav(doc.0,patched,docs2,stddir){
+some(nav)=>{
+match resolve_sig_at(nav,patched,call.0,call.1){
+some(res)=>return Reply.Result(res)
+none=>{}
+}
+}
+none=>{}
+}
+Reply.Result("null")
+}
