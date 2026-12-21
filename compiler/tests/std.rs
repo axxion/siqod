@@ -491,6 +491,21 @@ fn prelude_names_need_no_import() {
     assert_eq!(out, "2 17 2.5\nio\n2\n");
 }
 
+/// 9.862 (b), settled: `use std.X` is not required. A call or a type written `mod.name` links the module; the few that a word alone
+/// would link by mistake (`tensor`, and a type of `sqlite` or `ws` with no call of an entry point) are E0200 and `siq fix` adds the line.
+#[test]
+fn a_library_module_needs_no_use_except_where_e0200_inserts_it() {
+    assert_eq!(codes("fn f(_v: toml.Value) {}\nfn main() {\n    print(sqlite.open(\"x\").is_ok())\n    print(semver.parse(\"1.0.0\").is_ok())\n}\n"), Vec::<String>::new());
+    for src in ["fn main() {\n    let _t = tensor.zeros([2])\n}\n", "fn f(_d: sqlite.Db) {}\nfn main() {}\n"] {
+        assert_eq!(codes(src), vec!["E0200"], "{src}");
+        let dir = common::program("t.sq", src);
+        let out = common::siq_in(&dir, &["fix", "t.sq"]);
+        assert!(out.stdout.contains("0 errors left"), "{}{}", out.stdout, out.stderr);
+        assert!(std::fs::read_to_string(dir.join("t.sq")).unwrap().starts_with("use std."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn a_program_may_define_or_bind_prelude_names() {
     // A function of the same name replaces the prelude's, and a local may take its name.

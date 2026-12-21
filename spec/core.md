@@ -22,7 +22,7 @@ print("total: {total}")
 
 - No semicolons; braces make blocks. `siq fmt` layout: no indentation or blank lines.
 - `let` binds (a new `let` shadows; a changed one is a `var`).
-- In scope: `args()`, `arg(i)` (`""` if none), `print(x)`, `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`. Only these modules need no `use`: `fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`; any other needs `use std.NAME` (`use std.sqlite`). `fs.read_text(p)`, `json.parse(s)`, `json.decode[T](s)`, `date.parse(s)` give a `Res`; `fs.exists(p)`, `json.print(v)`, `json.encode(x)`, `d.iso()`.
+- In scope: `args()`, `arg(i)` (`""` if none), `print(x)`, `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`. A call `mod.f(..)` needs no `use std.mod` (`E0200` adds it where one does): `fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`, and more. `fs.read_text(p)`, `json.parse(s)`, `json.decode[T](s)`, `date.parse(s)` give a `Res`; `fs.exists(p)`, `json.print(v)`, `json.encode(x)`, `d.iso()`.
 - Names: `snake_case`, types `PascalCase`, unused `_x`.
 - Reserved: the syntax words here and `const type trait as own requires ensures invariant comptime unsafe extern defer with dyn Self true false`.
 - Types: `Int` (64-bit), `Float`, `Bool`, `Char`, `Str`, `List[T]`, `Map[K,V]`, `Set[T]` (both ordered: keys need `Ord`), `Opt[T]` (`some(x)`, `none`), `Res[T,E]` (`ok(x)`, `err(e)`), tuples `(A,B)`, unit `()`.

@@ -14,7 +14,7 @@ print(a)
 Top-level statements are the body of `main` (then no `fn main`); items may come before or after.
 
 - A file is a module. `main` is the entry point; it needs no `pub` or effect list. `siq run f.sq -- args`, `siq build f.sq` (`--target wasm`: `siq topic targets`).
-- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`; a local may take these names. Core's modules need no `use` (`fs.read_text(p)`); others need `use std.<module>` (`module.name`). Packages: `siq topic packages`.
+- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`; a local may take these names. Modules need no `use` (`fs.read_text(p)`, `module.name`); where one does, `E0200` inserts `use std.<module>`. Packages: `siq topic packages`.
 - No semicolons: a newline ends a statement; a line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`. Braces delimit blocks. Write every block compact (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `}else{`).
 
 ## Names

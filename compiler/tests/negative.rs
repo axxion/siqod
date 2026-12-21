@@ -756,13 +756,18 @@ fn an_associated_call_on_a_generic_struct_names_its_arguments() {
 
 /// 9.719 (finding 001 of the outside fuzz campaign, recorded as by design): a plain `let name = ...` that its own function changes is a
 /// `var` (6.1l; `spec/core.md`: "a changed one is a `var`"), so these are valid. What the rule does not reach stays E0408 or E0426: a
-/// parameter, a `for` variable, a `match` binding and a destructuring `let`.
+/// parameter, a `for` variable, a `match` binding and a destructuring `let`. `siq explain` says so for both codes (9.862 a).
 #[test]
 fn a_changed_let_is_a_var_and_the_other_bindings_stay_immutable() {
+    for code in ["E0408", "E0426"] {
+        let out = common::siq_in(&common::root(), &["explain", code]);
+        assert!(out.stdout.contains("that its own function changes is already a `var`"), "{code}: {}", out.stdout);
+    }
     let valid = [
         "let x = 1\nx = 2\nprint(\"{x}\")",
         "let xs: List[Int] = []\nxs.push(1)\nprint(\"{xs.len()}\")",
         "let y = 1\nbump(mut y)\nprint(\"{y}\")",
+        "let n = 0\n[1, 2].for_each(|x| {\nn += x\n})\nprint(\"{n}\")",
     ];
     let refused = [
         ("a parameter", "fn p(a: Int) {\na = 2\nprint(\"{a}\")\n}\nfn main() {\np(1)\n}"),
