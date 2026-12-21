@@ -1,0 +1,204 @@
+// End-to-end `!nopanic` parser demonstration (9.859), adapted from a standalone copy
+// of the DXBC container header and part-table parser (`os/libs/dxil/src/container.sq`).
+// Uses `List.try_with_capacity`, `List.try_push`, `Int.try_to`, `U8.to_int`, and
+// `Bytes.try_text` so the entire parser carries `!nopanic` from entry to exit.
+const MAX_PART_COUNT:Int=64
+@derive(Eq,Show)
+pub enum ParseErr{
+Truncated
+BadMagic
+OutOfBounds
+LimitExceeded
+Overlap
+BadUtf8(Utf8Err)
+Alloc(AllocErr)
+}
+@derive(Eq,Show)
+pub struct PartMeta{
+pub fourcc:Str
+pub offset:Int
+pub size:Int
+pub data_offset:Int
+pub tag_byte:U8
+}
+@derive(Eq,Show)
+pub struct Container{
+pub major:Int
+pub minor:Int
+pub container_size:Int
+pub parts:List[PartMeta]
+}
+fn read_u8(data:Bytes,at:Int)->Res[U8,ParseErr]!nopanic{
+match data.get(at){
+some(b)=>match b.try_to[U8](){
+some(u)=>ok(u)
+none=>err(ParseErr.OutOfBounds)
+}
+none=>err(ParseErr.Truncated)
+}
+}
+fn read_u16_le(data:Bytes,at:Int)->Res[Int,ParseErr]!nopanic{
+let b0=read_u8(data,at)?.to_int()
+let b1=read_u8(data,at.wrap_add(1))?.to_int()
+ok(b0|(b1<<8))
+}
+fn read_u32_le(data:Bytes,at:Int)->Res[Int,ParseErr]!nopanic{
+let b0=read_u8(data,at)?.to_int()
+let b1=read_u8(data,at.wrap_add(1))?.to_int()
+let b2=read_u8(data,at.wrap_add(2))?.to_int()
+let b3=read_u8(data,at.wrap_add(3))?.to_int()
+ok(b0|(b1<<8)|(b2<<16)|(b3<<24))
+}
+fn fourcc_matches_dxbc(data:Bytes,at:Int)->Res[Bool,ParseErr]!nopanic{
+let b0=read_u8(data,at)?.to_int()
+let b1=read_u8(data,at.wrap_add(1))?.to_int()
+let b2=read_u8(data,at.wrap_add(2))?.to_int()
+let b3=read_u8(data,at.wrap_add(3))?.to_int()
+ok(b0==68 and b1==88 and b2==66 and b3==67)
+}
+fn read_fourcc_name(data:Bytes,at:Int)->Res[Str,ParseErr]!nopanic{
+let b0=read_u8(data,at)?.to_int()
+let b1=read_u8(data,at.wrap_add(1))?.to_int()
+let b2=read_u8(data,at.wrap_add(2))?.to_int()
+let b3=read_u8(data,at.wrap_add(3))?.to_int()
+if b0==73 and b1==83 and b2==71 and b3==78{
+return ok("ISGN")
+}
+if b0==68 and b1==88 and b2==73 and b3==76{
+return ok("DXIL")
+}
+if b0==79 and b1==83 and b2==71 and b3==78{
+return ok("OSGN")
+}
+ok("PART")
+}
+pub fn parse_container(data:Bytes)->Res[Container,ParseErr]!nopanic{
+let total=data.len()
+if total<32{
+return err(ParseErr.Truncated)
+}
+if not fourcc_matches_dxbc(data,0)?{
+return err(ParseErr.BadMagic)
+}
+let major=read_u16_le(data,20)?
+let minor=read_u16_le(data,22)?
+let container_size=read_u32_le(data,24)?
+let part_count=read_u32_le(data,28)?
+if container_size<32 or container_size>total{
+return err(ParseErr.OutOfBounds)
+}
+if part_count<0 or part_count>MAX_PART_COUNT{
+return err(ParseErr.LimitExceeded)
+}
+let header_end=part_count.wrap_mul(4).wrap_add(32)
+if header_end>container_size{
+return err(ParseErr.OutOfBounds)
+}
+var parts:List[PartMeta]=match List.try_with_capacity(part_count){
+ok(xs)=>xs
+err(e)=>return err(ParseErr.Alloc(e))
+}
+var intervals:List[(Int,Int)]=match List.try_with_capacity(part_count){
+ok(xs)=>xs
+err(e)=>return err(ParseErr.Alloc(e))
+}
+var i=0
+while i<part_count{
+let off_pos=i.wrap_mul(4).wrap_add(32)
+let part_off=read_u32_le(data,off_pos)?
+if part_off<header_end{
+return err(ParseErr.Overlap)
+}
+if part_off>container_size.wrap_sub(8){
+return err(ParseErr.OutOfBounds)
+}
+let p_fourcc=read_fourcc_name(data,part_off)?
+let p_size=read_u32_le(data,part_off.wrap_add(4))?
+let data_off=part_off.wrap_add(8)
+if p_size<0 or p_size>container_size.wrap_sub(data_off){
+return err(ParseErr.OutOfBounds)
+}
+let part_end=data_off.wrap_add(p_size)
+for iv in intervals{
+if part_off<iv.1 and iv.0<part_end{
+return err(ParseErr.Overlap)
+}
+}
+let tag=if p_size>0{read_u8(data,data_off)?}else{0}
+let iv_pair=(part_off,part_end)
+match intervals.try_push(own iv_pair){
+ok(_)=>{}
+err(e)=>return err(ParseErr.Alloc(e))
+}
+let meta=PartMeta{fourcc:p_fourcc,offset:part_off,size:p_size,data_offset:data_off,tag_byte:tag}
+match parts.try_push(own meta){
+ok(_)=>{}
+err(e)=>return err(ParseErr.Alloc(e))
+}
+i=i.wrap_add(1)
+}
+ok(Container{major:major,minor:minor,container_size:container_size,parts:parts})
+}
+pub fn decode_label(raw:Bytes)->Res[Str,ParseErr]!nopanic{
+match raw.try_text(){
+ok(s)=>ok(s)
+err(e)=>err(ParseErr.BadUtf8(e))
+}
+}
+fn put_u32_le(mut out:List[Int],v:Int){
+out.push(v&255)
+out.push((v>>8)&255)
+out.push((v>>16)&255)
+out.push((v>>24)&255)
+}
+fn build_valid_dxbc()->Bytes{
+// 32B header + 2*4B offset table = 40B; part0 at 40 (8B hdr + 4B payload = 12B -> end 52); part1 at 52 (8B hdr + 2B payload = 10B -> end 62).
+var b:List[Int]=[]
+b.push(68)
+b.push(88)
+b.push(66)
+b.push(67)
+for _ in 0..16{
+b.push(0)
+}
+// major=1, minor=0
+b.push(1)
+b.push(0)
+b.push(0)
+b.push(0)
+put_u32_le(mut b,62)
+put_u32_le(mut b,2)
+put_u32_le(mut b,40)
+put_u32_le(mut b,52)
+// part 0: ISGN, size 4, payload [0xAA, 1, 2, 3]
+b.push(73)
+b.push(83)
+b.push(71)
+b.push(78)
+put_u32_le(mut b,4)
+b.push(170)
+b.push(1)
+b.push(2)
+b.push(3)
+// part 1: DXIL, size 2, payload [0x55, 0x66]
+b.push(68)
+b.push(88)
+b.push(73)
+b.push(76)
+put_u32_le(mut b,2)
+b.push(85)
+b.push(102)
+Bytes.of(b)
+}
+pub fn main(){
+let ok_bytes=build_valid_dxbc()
+let c=parse_container(ok_bytes).unwrap()
+assert c.major==1 and c.minor==0 and c.container_size==62 and c.parts.len()==2
+assert c.parts[0].fourcc=="ISGN"and c.parts[0].size==4 and c.parts[0].tag_byte==170
+assert c.parts[1].fourcc=="DXIL"and c.parts[1].size==2 and c.parts[1].tag_byte==85
+assert parse_container(Bytes.of([68,88,66]))==err(ParseErr.Truncated)
+assert parse_container(Bytes.of([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,32,0,0,0,0,0,0,0]))==err(ParseErr.BadMagic)
+assert decode_label(Bytes.of([80,79,83,73,84,73,79,78]))==ok("POSITION")
+assert decode_label(Bytes.of([80,255]))==err(ParseErr.BadUtf8(Utf8Err{valid_up_to:1}))
+print("dxbc parts={c.parts.len()} p0={c.parts[0].fourcc}:{c.parts[0].tag_byte} p1={c.parts[1].fourcc}:{c.parts[1].tag_byte}")
+}

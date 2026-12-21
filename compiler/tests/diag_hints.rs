@@ -284,11 +284,15 @@ fn every_error_type_of_the_library_has_text() {
     let mut modules: Vec<&String> = types.iter().map(|t| &t.0).collect();
     modules.dedup();
     for m in modules {
-        src.push_str(&format!("use std.{m}\n"));
+        // The types of `core` (`AllocErr`, `Utf8Err`) are in every program and are named without a module.
+        if m != "core" {
+            src.push_str(&format!("use std.{m}\n"));
+        }
     }
     src.push('\n');
     for (k, (m, t)) in types.iter().enumerate() {
-        src.push_str(&format!("fn text_{k}(e: {m}.{t}) -> Str {{\n    e.text()\n}}\n\n"));
+        let named = if m == "core" { t.clone() } else { format!("{m}.{t}") };
+        src.push_str(&format!("fn text_{k}(e: {named}) -> Str {{\n    e.text()\n}}\n\n"));
     }
     src.push_str("fn main() {}\n");
     let dir = common::program("t.sq", &src);

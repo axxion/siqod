@@ -197,7 +197,7 @@ fn wasm_runtime() -> Option<Vec<String>> {
 /// interpreter (optimized or not), natively on 1, 2 and 8 threads (leak check, SIR verifier) and on wasm.
 #[test]
 fn blocks_print_the_same_lines_everywhere() {
-    for name in ["ok_blocks", "ok_poly"] {
+    for name in ["ok_blocks", "ok_poly", "ok_grow", "ok_grow_dxil"] {
         same_lines_everywhere(name);
     }
 }
@@ -228,6 +228,33 @@ fn same_lines_everywhere(name: &str) {
         let _ = std::fs::remove_dir_all(&scratch);
         assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), want, "wasm: {}", String::from_utf8_lossy(&out.stderr));
     }
+}
+
+/// 9.859: `try_with_capacity`, `try_push`, `try_extend`, `try_to`, `to_int` and `try_text` are `!nopanic` (the programs `ok_grow` and `ok_grow_dxil` carry the mark end to end), and the words
+/// they replace are still refused under it.
+#[test]
+fn panic_free_growth_is_accepted_and_the_old_words_stay_refused() {
+    let refused = [
+        ("a push", "pub fn f(mut xs: List[Int]) !nopanic {\n    xs.push(1)\n}\nfn main() {}\n"),
+        ("with_capacity", "pub fn f(n: Int) -> Int !nopanic {\n    let xs: List[Int] = List.with_capacity(n)\n    xs.len()\n}\nfn main() {}\n"),
+        ("a narrowing `to`", "pub fn f(n: Int) -> U8 !nopanic {\n    n.to[U8]()\n}\nfn main() {}\n"),
+        ("`Bytes.text`", "pub fn f(b: Bytes) -> Opt[Str] !nopanic {\n    b.text()\n}\nfn main() {}\n"),
+    ];
+    for (what, src) in refused {
+        assert!(has(src, "E0513"), "{what}: E0513 expected, got {:?}", common::codes(src));
+    }
+    let accepted = [
+        ("try_push", "pub fn f(mut xs: List[Int], own v: Int) -> Res[(), AllocErr] !nopanic {\n    xs.try_push(own v)\n}\nfn main() {}\n"),
+        ("try_to", "pub fn f(n: Int) -> Opt[U8] !nopanic {\n    n.try_to[U8]()\n}\nfn main() {}\n"),
+        ("a widening", "pub fn f(b: U8) -> Int !noalloc !nopanic {\n    b.to[Int]()\n}\nfn main() {}\n"),
+        ("try_text", "pub fn f(b: Bytes) -> Res[Str, Utf8Err] !nopanic {\n    b.try_text()\n}\nfn main() {}\n"),
+    ];
+    for (what, src) in accepted {
+        assert_eq!(common::codes(src), Vec::<String>::new(), "{what} must check clean");
+    }
+    // Limits: a count that cannot be an allocation is an error value, never a trap.
+    let probe = "fn main() {\n    let a: Res[List[Int], AllocErr] = List.try_with_capacity(-1)\n    let b: Res[List[Int], AllocErr] = List.try_with_capacity(1099511627776)\n    print(\"{a.is_err()} {b.is_err()} {(300).try_to[U8]().is_none()} {(255).try_to[U8]().is_some()}\")\n}\n";
+    assert_eq!(lf(&common::interp(probe).unwrap()), "true true true true\n");
 }
 
 /// A block bounds the code inside it and nothing else: the function around it is bounded only when it says so, or, if private, when all
