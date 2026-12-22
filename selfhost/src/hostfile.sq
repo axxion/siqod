@@ -1,0 +1,450 @@
+// The open files of an interpreted program (`fs.sys_f*`, task 7.x F-08a): the C library's streams, one a handle, unbuffered so that two handles
+// of one file see each other's writes. A handle is the place of its stream in `files` plus `FIRST`; a closed place holds 0 and is used again.
+// A directory opened for reading has a handle too, as on Linux and macOS (the interpreted library takes itself to be there): its place holds
+// the negated stream, or -1 where the C library opens no directory (Windows); reading it fails with `EISDIR`.
+// Positions go through `fgetpos` and `fsetpos`, whose first eight bytes are the offset on Windows, Linux and macOS, so a file past 2 GB works.
+use std.fs
+const FIRST=3
+// The bits of `fs.sys_fopen`.
+const READ=1
+const WRITE=2
+const APPEND=4
+const CREATE=8
+const TRUNCATE=16
+const EXCLUSIVE=32
+const PRIVATE=64
+// Statuses as `fs` reads them: not found, denied, exists, and 1000 plus the system's number.
+const NOT_FOUND=1
+const DENIED=2
+const EXISTS=3
+const IS_DIR=1021
+/// What `fs.sys_fident` answers here: there is no identity of a file and the system's own calls cannot use the handle (`fs.map_probe`).
+pub const NO_IDENTITY=1039
+@link("c")
+extern"c"{
+@symbol("fopen")
+fn hf_fopen(path:Ptr[U8],mode:Ptr[U8])->Ptr[U8]
+@symbol("fclose")
+fn hf_fclose(f:Ptr[U8])->I32
+@symbol("fread")
+fn hf_fread(to:Ptr[U8],size:U64,count:U64,f:Ptr[U8])->U64
+@symbol("fwrite")
+fn hf_fwrite(from:Ptr[U8],size:U64,count:U64,f:Ptr[U8])->U64
+@symbol("setvbuf")
+fn hf_setvbuf(f:Ptr[U8],buf:Ptr[U8],mode:I32,size:U64)->I32
+@symbol("fseek")
+fn hf_fseek(f:Ptr[U8],offset:I32,whence:I32)->I32
+@symbol("fgetpos")
+fn hf_fgetpos(f:Ptr[U8],pos:Ptr[U8])->I32
+@symbol("fsetpos")
+fn hf_fsetpos(f:Ptr[U8],pos:Ptr[U8])->I32
+}
+@link("c")
+extern"c"{
+@symbol("_wfopen")
+fn hf_wfopen(path:Ptr[U16],mode:Ptr[U16])->Ptr[U8]
+@symbol("_open_osfhandle")
+fn hf_osfhandle(handle:I64,flags:I32)->I32
+@symbol("_wfdopen")
+fn hf_wfdopen(fd:I32,mode:Ptr[U16])->Ptr[U8]
+@symbol("_fileno")
+fn hf_win_fileno(f:Ptr[U8])->I32
+@symbol("_chsize_s")
+fn hf_chsize(fd:I32,size:I64)->I32
+@symbol("_commit")
+fn hf_commit(fd:I32)->I32
+}
+@link("kernel32")
+extern"c"{
+@symbol("CreateFileW")
+fn hf_create(name:Ptr[U16],access:U32,share:U32,sa:Ptr[U8],disp:U32,flags:U32,tmpl:Ptr[U8])->Ptr[U8]
+@symbol("CloseHandle")
+fn hf_close_handle(h:Ptr[U8])->I32
+}
+@link("c")
+extern"c"{
+@symbol("fileno")
+fn hf_fileno(f:Ptr[U8])->I32
+@symbol("ftruncate")
+fn hf_ftruncate(fd:I32,size:I64)->I32
+@symbol("fsync")
+fn hf_fsync(fd:I32)->I32
+@symbol("fchmod")
+fn hf_fchmod(fd:I32,mode:I32)->I32
+@symbol("umask")
+fn hf_umask(mask:I32)->I32
+}
+// The path or mode as the UTF-16 text Windows takes, ended by a zero.
+fn wide(s:Str)->Ptr[U16]!unsafe{
+var units:List[Int]=[]
+for c in s{
+let n=c.to[Int]()
+if n<65536{
+units.push(n)
+}else{
+units.push(55296+((n-65536)>>10))
+units.push(56320+((n-65536)&1023))
+}
+}
+units.push(0)
+unsafe{
+let p:Ptr[U16]=Ptr.alloc(units.len())
+for i in 0..units.len(){
+p.offset(i).write(units[i].to[U16]())
+}
+p
+}
+}
+// Windows: `_wfopen` lets no one remove or rename an open file, which Linux and macOS (what the interpreted library takes itself to be on) do.
+// The handle is opened with every sharing, as a native program opens it, and given to the C library.
+fn open_shared(path:Str,mode:Str,bits:Int,there:Bool)->Ptr[U8]!unsafe!ffi{
+unsafe{
+var disposition=3
+if(bits&EXCLUSIVE)!=0{
+disposition=1
+}else if not there{
+disposition=4
+}else if(bits&TRUNCATE)!=0{
+disposition=5
+}
+var access=0
+if(bits&READ)!=0{
+access=2147483648
+}
+if(bits&(WRITE|APPEND|TRUNCATE|CREATE))!=0{
+access=access|1073741824
+}
+let p=wide(path)
+let h=hf_create(p,access.to[U32](),7.to[U32](),Ptr.from_addr(0),disposition.to[U32](),128.to[U32](),Ptr.from_addr(0))
+p.free()
+if h.addr()==18446744073709551615 or h.is_null(){
+return Ptr.from_addr(0)
+}
+// 8 is `_O_APPEND`.
+let fd=hf_osfhandle(h.addr().to[I64](),if(bits&APPEND)!=0{8.to[I32]()}else{0.to[I32]()})
+if fd<0.to[I32](){
+let _h=hf_close_handle(h)
+return Ptr.from_addr(0)
+}
+let m=wide(mode)
+let f=hf_wfdopen(fd,m)
+m.free()
+f
+}
+}
+fn open_stream(path:Str,mode:Str)->Ptr[U8]!unsafe!ffi{
+unsafe{
+if Int.os_windows(){
+let p=wide(path)
+let m=wide(mode)
+let f=hf_wfopen(p,m)
+p.free()
+m.free()
+f
+}else{
+let p=path.to_c()
+let m=mode.to_c()
+let f=hf_fopen(p,m)
+p.free()
+m.free()
+f
+}
+}
+}
+/// `fs.sys_fopen`: the status and the handle (-1 for none).
+pub fn open(files:Shared[List[Int]],path:Str,bits:Int)->(Int,Int)!fs!unsafe!ffi{
+match fs.list_dir(path){
+ok(_)=>{
+if(bits&~PRIVATE)!=READ{
+return(IS_DIR,-1)
+}
+var dir=-1
+unsafe{
+if Int.os_windows(){
+}else{
+let d=open_stream(path,"rb")
+if d.is_null(){
+return(DENIED,-1)
+}
+dir=-d.addr().to[Int]()
+}
+}
+return(0,keep(files,dir))
+}
+err(_)=>{}
+}
+let there=fs.exists(path)
+if there and(bits&EXCLUSIVE)!=0{
+return(EXISTS,-1)
+}
+if not there and(bits&CREATE)==0{
+return(NOT_FOUND,-1)
+}
+let reads=(bits&READ)!=0
+var mode="rb"
+if(bits&APPEND)!=0{
+mode=if reads{"a+b"}else{"ab"}
+}else if not there or(bits&TRUNCATE)!=0{
+mode=if reads{"w+b"}else{"wb"}
+}else if(bits&WRITE)!=0{
+mode="r+b"
+}
+// `x`: the C libraries of Linux and macOS make the file or fail when it is there; msvcrt has no such letter, so Windows has the check above only.
+// (An `Int.os_` call is known to the compiler only as the whole condition of an `if`, so it stands alone here and below.)
+if(bits&EXCLUSIVE)!=0{
+if Int.os_windows(){
+}else{
+mode="{mode}x"
+}
+}
+var f:Ptr[U8]=Ptr.from_addr(0)
+unsafe{
+if Int.os_windows(){
+f=open_shared(path,mode,bits,there)
+}else if(bits&PRIVATE)!=0{
+// A private file is made with mode 0600: the mask of the process is narrowed for the time of the call.
+let old=hf_umask(63.to[I32]())
+f=open_stream(path,mode)
+let _m=hf_umask(old)
+}else{
+f=open_stream(path,mode)
+}
+if f.is_null(){
+return(if fs.exists(path){DENIED}else{NOT_FOUND},-1)
+}
+// `_IONBF` is 4 for msvcrt and 2 for glibc and macOS.
+let _b=hf_setvbuf(f,Ptr.from_addr(0),if Int.os_windows(){4.to[I32]()}else{2.to[I32]()},0.to[U64]())
+}
+let addr=unsafe{
+f.addr().to[Int]()
+}
+(0,keep(files,addr))
+}
+// Puts a stream (or what stands for a directory) in a free place; the handle.
+fn keep(files:Shared[List[Int]],addr:Int)->Int{
+let at=files.modify(|v|{
+var w=v
+var free=-1
+for i in 0..w.len(){
+if w[i]==0 and free<0{
+free=i
+}
+}
+if free<0{
+free=w.len()
+w.push(addr)
+}else{
+w.set(free,addr)
+}
+(w,free)
+})
+at+FIRST
+}
+// What the place of a handle holds (0: not one that is open).
+fn held(files:Shared[List[Int]],fd:Int)->Int{
+files.modify(|v|{
+let k=fd-FIRST
+let a=if k>=0 and k<v.len(){v[k]}else{0}
+(v,a)
+})
+}
+// The stream of a handle (null: not one that is open).
+fn stream(files:Shared[List[Int]],fd:Int)->Ptr[U8]!unsafe{
+let at=held(files,fd)
+let addr=if at>0{at}else{0}
+unsafe{
+Ptr.from_addr(addr.to[U64]())
+}
+}
+// The status of a handle that is not open, and of a call of the C library that failed (`EBADF`, `EIO`; on Windows `ERROR_INVALID_HANDLE`, `ERROR_WRITE_FAULT`).
+fn bad_handle()->Int{
+if Int.os_windows(){1006}else{1009}
+}
+fn io_failed()->Int{
+if Int.os_windows(){1029}else{1005}
+}
+pub fn close(files:Shared[List[Int]],fd:Int)->Int!unsafe!ffi{
+let at=held(files,fd)
+if at==0{
+return bad_handle()
+}
+let _gone=files.modify(|v|{
+var w=v
+w.set(fd-FIRST,0)
+(w,0)
+})
+if at==-1{
+return 0
+}
+unsafe{
+let f:Ptr[U8]=Ptr.from_addr((if at>0{at}else{-at}).to[U64]())
+if hf_fclose(f)==0.to[I32](){0}else{io_failed()}
+}
+}
+fn seek_to(f:Ptr[U8],offset:Int)->Bool!unsafe!ffi{
+unsafe{
+// An `fpos_t` of glibc is 16 bytes (the offset, then the state of a multibyte conversion, zero for bytes); of msvcrt and macOS, 8.
+let pos:Ptr[I64]=Ptr.alloc(2)
+pos.write(offset.to[I64]())
+pos.offset(1).write(0.to[I64]())
+let raw:Ptr[U8]=Ptr.from_addr(pos.addr())
+let done=hf_fsetpos(f,raw)==0.to[I32]()
+pos.free()
+done
+}
+}
+/// The length of the file, or the negated status.
+pub fn size(files:Shared[List[Int]],fd:Int)->Int!unsafe!ffi{
+unsafe{
+let f=stream(files,fd)
+if f.is_null(){
+return-bad_handle()
+}
+if hf_fseek(f,0.to[I32](),2.to[I32]())!=0.to[I32](){
+return-io_failed()
+}
+let pos:Ptr[I64]=Ptr.alloc(2)
+let raw:Ptr[U8]=Ptr.from_addr(pos.addr())
+let got=hf_fgetpos(f,raw)==0.to[I32]()
+let n=pos.read().to[Int]()
+pos.free()
+if got{n}else{-io_failed()}
+}
+}
+/// Up to `count` bytes from `offset` (fewer at the end of the file).
+pub fn read(files:Shared[List[Int]],fd:Int,offset:Int,count:Int)->(Int,List[Int])!unsafe!ffi{
+var out:List[Int]=[]
+if held(files,fd)<0{
+return(IS_DIR,out)
+}
+unsafe{
+let f=stream(files,fd)
+if f.is_null(){
+return(bad_handle(),out)
+}
+if offset<0 or count<0 or not seek_to(f,offset){
+return(io_failed(),out)
+}
+let piece:Ptr[U8]=Ptr.alloc(65536)
+while out.len()<count{
+let want=if count-out.len()<65536{count-out.len()}else{65536}
+let got=hf_fread(piece,1.to[U64](),want.to[U64](),f).to[Int]()
+for i in 0..got{
+out.push(piece.offset(i).read().to[Int]())
+}
+if got<want{
+break
+}
+}
+piece.free()
+}
+(0,out)
+}
+/// Writes all of `data` at `offset` (a handle that appends writes at the end, whatever the offset).
+pub fn write(files:Shared[List[Int]],fd:Int,offset:Int,data:List[Int])->Int!unsafe!ffi{
+unsafe{
+let f=stream(files,fd)
+if f.is_null(){
+return bad_handle()
+}
+// A negative offset is a write at the end (a file opened for appending): the C library appends wherever the stream stands, but a
+// stream that was read from takes a seek before it is written.
+var at=offset
+if at<0{
+at=size(files,fd)
+}
+if at<0 or not seek_to(f,at){
+return io_failed()
+}
+if data.is_empty(){
+return 0
+}
+let p:Ptr[U8]=Ptr.alloc(data.len())
+for i in 0..data.len(){
+p.offset(i).write(data[i].to[U8]())
+}
+let put=hf_fwrite(p,1.to[U64](),data.len().to[U64](),f).to[Int]()
+p.free()
+if put==data.len(){0}else{io_failed()}
+}
+}
+pub fn set_len(files:Shared[List[Int]],fd:Int,length:Int)->Int!unsafe!ffi{
+unsafe{
+let f=stream(files,fd)
+if f.is_null(){
+return bad_handle()
+}
+if length<0{
+return io_failed()
+}
+let done=if Int.os_windows(){
+hf_chsize(hf_win_fileno(f),length.to[I64]())==0.to[I32]()
+}else{
+hf_ftruncate(hf_fileno(f),length.to[I64]())==0.to[I32]()
+}
+if done{0}else{io_failed()}
+}
+}
+/// Flushes the file to the disk (`fsync`; on macOS this is not the full flush a native program asks for).
+pub fn sync(files:Shared[List[Int]],fd:Int)->Int!unsafe!ffi{
+unsafe{
+let f=stream(files,fd)
+if f.is_null(){
+return bad_handle()
+}
+let done=if Int.os_windows(){
+hf_commit(hf_win_fileno(f))==0.to[I32]()
+}else{
+hf_fsync(hf_fileno(f))==0.to[I32]()
+}
+if done{0}else{io_failed()}
+}
+}
+/// `fs.sys_sync`: flushes the file or directory at `path`; a path that is not there is not found. Windows flushes no directory.
+pub fn sync_path(path:Str)->Int!fs!unsafe!ffi{
+var folder=false
+match fs.list_dir(path){
+ok(_)=>folder=true
+err(_)=>{
+if not fs.exists(path){
+return NOT_FOUND
+}
+}
+}
+if folder{
+if Int.os_windows(){
+return 0
+}
+}
+var done=true
+unsafe{
+var f=open_stream(path,if folder{"rb"}else{"r+b"})
+if f.is_null(){
+f=open_stream(path,"rb")
+}
+if f.is_null(){
+return DENIED
+}
+if Int.os_windows(){
+done=hf_commit(hf_win_fileno(f))==0.to[I32]()
+}else{
+done=hf_fsync(hf_fileno(f))==0.to[I32]()
+}
+let _c=hf_fclose(f)
+}
+if done{0}else{io_failed()}
+}
+/// The permission bits of the open file (nothing on Windows).
+pub fn set_mode(files:Shared[List[Int]],fd:Int,mode:Int)->Int!unsafe!ffi{
+let at=held(files,fd)
+if at==0{
+return bad_handle()
+}
+unsafe{
+if Int.os_windows(){
+return 0
+}
+let f:Ptr[U8]=Ptr.from_addr((if at>0{at}else{-at}).to[U64]())
+if hf_fchmod(hf_fileno(f),mode.to[I32]())==0.to[I32](){0}else{io_failed()}
+}
+}

@@ -10,6 +10,7 @@ use std.task
 use pkg.interp
 use pkg.build
 use pkg.codegen
+use pkg.hostfile
 use pkg.proc
 use pkg.reach
 fn int_of(v:interp.Rv)->Int{
@@ -88,6 +89,12 @@ fn done(r:Res[(),fs.Err])->interp.Rv{
 match r{
 ok(_)=>interp.Rv.RInt(0)
 err(e)=>interp.Rv.RInt(status(e))
+}
+}
+fn bytes_list(v:interp.Rv)->List[Int]{
+match v{
+RList(xs)=>xs.map(int_of)
+_=>[]
 }
 }
 // `Bytes` in the interpreter are lists of their values.
@@ -179,7 +186,7 @@ return(level,name,Bytes.of([value[0],0,0,0]))
 }
 (level,name,value)
 }
-fn perform(name:Str,a:List[interp.Rv],args:List[Str],echo:Bool,start:time.Instant)->Res[interp.Rv,Str]!io!fs!env!time!net!unsafe!ffi{
+fn perform(name:Str,a:List[interp.Rv],args:List[Str],echo:Bool,start:time.Instant,files:Shared[List[Int]])->Res[interp.Rv,Str]!io!fs!env!time!net!unsafe!ffi{
 match name{
 "io.print"=>{
 if echo{
@@ -246,7 +253,7 @@ ok(done(fs.write_text(str_of(a[0]),str_of(a[1]))))
 }
 "fs.exists"=>ok(interp.Rv.RBool(fs.exists(str_of(a[0]))))
 "fs.sys_remove"=>ok(done(fs.remove(str_of(a[0]))))
-"fs.sys_sync"=>ok(interp.Rv.RInt(0))
+"fs.sys_sync"=>ok(interp.Rv.RInt(hostfile.sync_path(str_of(a[0]))))
 "fs.sys_rename"=>ok(interp.Rv.RInt(rename_file(str_of(a[0]),str_of(a[1]))))
 "fs.sys_stat"=>ok(interp.Rv.RInt(stat_file(str_of(a[0]),int_of(a[1]))))
 "fs.sys_create_dir"=>ok(done(fs.create_dir(str_of(a[0]))))
@@ -256,11 +263,23 @@ ok(names)=>ok(pair(interp.Rv.RInt(0),interp.Rv.RList(names.map(|x|interp.Rv.RStr
 err(e)=>ok(pair(interp.Rv.RInt(status(e)),interp.Rv.RList([])))
 }
 }
-// Open files are not in the interpreter (status 1038: the library says so; `siq build` or a memory file system has them).
-"fs.sys_fopen"=>ok(pair(interp.Rv.RInt(1038),interp.Rv.RInt(-1)))
-"fs.sys_fpread"=>ok(pair(interp.Rv.RInt(1038),interp.Rv.RList([])))
-"fs.sys_fsize"|"fs.sys_fident"=>ok(interp.Rv.RInt(-1038))
-"fs.sys_fclose"|"fs.sys_fpwrite"|"fs.sys_fset_len"|"fs.sys_ffsync"|"fs.sys_fmode"|"fs.sys_lockrange"=>ok(interp.Rv.RInt(1038))
+// Open files are the C library's streams (`hostfile.sq`). There are no file locks (status 1038: the library says so).
+"fs.sys_fopen"=>{
+let r=hostfile.open(files,str_of(a[0]),int_of(a[1]))
+ok(pair(interp.Rv.RInt(r.0),interp.Rv.RInt(r.1)))
+}
+"fs.sys_fclose"=>ok(interp.Rv.RInt(hostfile.close(files,int_of(a[0]))))
+"fs.sys_fsize"=>ok(interp.Rv.RInt(hostfile.size(files,int_of(a[0]))))
+"fs.sys_fpread"=>{
+let r=hostfile.read(files,int_of(a[0]),int_of(a[1]),int_of(a[2]))
+ok(pair(interp.Rv.RInt(r.0),interp.Rv.RList(r.1.map(|x|interp.Rv.RInt(x)))))
+}
+"fs.sys_fpwrite"=>ok(interp.Rv.RInt(hostfile.write(files,int_of(a[0]),int_of(a[1]),bytes_list(a[2]))))
+"fs.sys_fset_len"=>ok(interp.Rv.RInt(hostfile.set_len(files,int_of(a[0]),int_of(a[1]))))
+"fs.sys_ffsync"=>ok(interp.Rv.RInt(hostfile.sync(files,int_of(a[0]))))
+"fs.sys_fmode"=>ok(interp.Rv.RInt(hostfile.set_mode(files,int_of(a[0]),int_of(a[1]))))
+"fs.sys_fident"=>ok(interp.Rv.RInt(-hostfile.NO_IDENTITY))
+"fs.sys_lockrange"=>ok(interp.Rv.RInt(1038))
 "task.sys_sim_draw"=>ok(interp.Rv.RInt(-1))
 "time.sys_monotonic"|"task.sys_now"|"task.sys_wait_now"|"prof.sys_clock"=>ok(interp.Rv.RInt(time.now().since(start).nanos()))
 "time.sys_wall"=>ok(interp.Rv.RInt(time.unix_millis()*1000000))
@@ -441,10 +460,12 @@ let start=time.now()
 // open only files inside those directories (9.119; read by text: a link below a root is not followed up).
 let roots=env.get("SIQ_FS_ROOTS").unwrap_or("")
 let trace=trace_file()
+// The streams of the files the program has open (`hostfile.sq`).
+let files:Shared[List[Int]]=Shared.new([])
 if roots.is_empty(){
 return |name,a|{
 note(trace,name)
-perform(name,a,args,echo,start)
+perform(name,a,args,echo,start,files)
 }
 }
 let dirs=roots.split("|")
@@ -452,11 +473,35 @@ let cwd=env.get("SIQ_FS_CWD").unwrap_or("")
 let ci=env.get("OS").unwrap_or("")=="Windows_NT"
 // The directories already listed for links, and the links found in them (`D:dir`, `L:dir/name`), kept for the run.
 let seen:Shared[List[Str]]=Shared.new([])
+// A mode is changed through a handle, also of a file opened only for reading: each handle keeps what the write gate said of its path.
+let sealed:Shared[Map[Int,Str]]=Shared.new(Map.new())
 |name,a|{
 note(trace,name)
-match refusal(name,a,dirs,cwd,ci,seen){
-some(why)=>err(why)
-none=>perform(name,a,args,echo,start)
+var why=refusal(name,a,dirs,cwd,ci,seen)
+if name=="fs.sys_fmode"and why.is_none(){
+let fd=int_of(a[0])
+let said=sealed.modify(|m|(m,m.get_or(fd,"")))
+if not said.is_empty(){
+why=some(said)
+}
+}
+match why{
+some(text)=>err(text)
+none=>if name=="fs.sys_fopen"{
+let path=str_of(a[0])
+let r=hostfile.open(files,path,int_of(a[1]))
+if r.0==0{
+let said=reach.gate(dirs,cwd,path,ci,true)
+let _k=sealed.modify(|m|{
+var w=m
+w[r.1]=said
+(w,0)
+})
+}
+ok(pair(interp.Rv.RInt(r.0),interp.Rv.RInt(r.1)))
+}else{
+perform(name,a,args,echo,start,files)
+}
 }
 }
 }
@@ -492,7 +537,8 @@ fn refusal(name:Str,a:List[interp.Rv],dirs:List[Str],cwd:Str,ci:Bool,seen:Shared
 if not takes_path(name)or a.is_empty(){
 return none
 }
-let write=writes_path(name)
+// An open that only reads (bit 1, with 64 for a private file) writes nothing.
+let write=if name=="fs.sys_fopen"and a.len()>1{(int_of(a[1])&(2|4|8|16))!=0}else{writes_path(name)}
 let count=if name=="fs.sys_rename"and a.len()>1{2}else{1}
 for k in 0..count{
 let path=str_of(a[k])

@@ -79,6 +79,12 @@ fn every_call_does_the_same_on_the_disk_and_in_memory() {
     let o = common::siq_in(&mem, &["run", "../src/main.sq", "--", "memory"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""));
     same_lines("the interpreter on memory", &o.stdout, &want);
+    // And the interpreter has open files of the disk (F-08a): the same lines again, in a directory of its own.
+    let own = pkg.join("own");
+    std::fs::create_dir_all(&own).unwrap();
+    let o = common::siq_in_env(&own, &["run", "../src/main.sq", "--", "semantics"], "SIQ_RUN_INTERPRETER", std::ffi::OsStr::new("1"));
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    same_lines("the interpreter on the disk", &o.stdout, &want);
     // The files of the disk are only the ones the program made.
     let mut names: Vec<String> = std::fs::read_dir(&work).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();
@@ -86,18 +92,23 @@ fn every_call_does_the_same_on_the_disk_and_in_memory() {
     assert!(std::fs::read_dir(&mem).unwrap().next().is_none(), "the memory file system wrote to the disk");
 }
 
-/// `siq run` builds a program that opens files and runs it (9.541): `try` gets the real answers of the disk. Held to directories (`siq mcp`), the interpreter keeps
-/// the program, has no open files and says so (`Other(path, why)`), where a test would not.
+/// `siq run` builds a program that opens files and runs it (9.541). Held to directories (`siq mcp`) or with `SIQ_RUN_INTERPRETER` the
+/// interpreter keeps the program and has open files too (F-08a): inside the directories they open, outside them the gate refuses the open.
 #[test]
-fn siq_run_has_open_files_and_the_held_interpreter_says_it_has_none() {
+fn siq_run_has_open_files_and_so_has_the_held_interpreter() {
     let pkg = package("fsh-interp");
     let o = common::siq_in(&pkg, &["run", "src/main.sq", "--", "try", "nothing.bin"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""));
-    assert!(!o.stdout.contains("open files are not supported here"), "{}", o.stdout);
     let inside = pkg.join("nothing.bin").to_string_lossy().replace('\\', "/");
     let o = common::siq_in_env(&pkg, &["run", "src/main.sq", "--", "try", &inside], "SIQ_FS_ROOTS", pkg.as_os_str());
     assert_eq!((o.status, o.stderr.as_str()), (0, ""));
-    assert!(o.stdout.contains("open files are not supported here"), "{}", o.stdout);
+    assert!(o.stdout.starts_with("open ok ") && o.stdout.contains("create ok "), "{}", o.stdout);
+    let other = common::scratch("fsh-outside");
+    let outside = other.join("no.bin").to_string_lossy().replace('\\', "/");
+    let o = common::siq_in_env(&pkg, &["run", "src/main.sq", "--", "try", &outside], "SIQ_FS_ROOTS", pkg.as_os_str());
+    let all = format!("{}{}", o.stdout, o.stderr);
+    assert!(all.contains("refused (root)"), "{all}");
+    assert!(!other.join("no.bin").exists());
 }
 
 fn next(state: &mut u64) -> u64 {

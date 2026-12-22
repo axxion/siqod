@@ -127,7 +127,27 @@ fn a_held_program_keeps_the_interpreter_and_its_refusal() {
     let o = common::siq_in_env(&pkg, &["run", "src/main.sq", "--", "."], "SIQ_FS_ROOTS", pkg.as_os_str());
     assert!(!pkg.join("target").exists());
     let all = format!("{}{}", o.stdout, o.stderr);
-    assert!(all.contains("refused (root)") || all.contains("open files are not supported here"), "{all}");
+    assert!(all.contains("refused (root)"), "{all}");
+}
+
+/// A held program changes no mode of a name it may not write, though `fs.set_mode` opens the file only to read it.
+#[test]
+fn a_held_program_changes_no_mode_of_a_trusted_name() {
+    let dir = common::scratch("run-native-held-mode");
+    std::fs::write(dir.join("siq.toml"), "# kept\n").unwrap();
+    std::fs::write(dir.join("data.txt"), "x").unwrap();
+    std::fs::write(
+        dir.join("m.sq"),
+        "use std.fs\nuse std.io\nfn main()!io!fs{\nprint(\"data {fs.set_mode(\"data.txt\",420).is_ok()}\")\nlet _m=fs.set_mode(\"siq.toml\",0)\nprint(\"changed\")\n}\n",
+    )
+    .unwrap();
+    // `siq mcp` hands both over with `/`.
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let o = common::out_of(
+        common::output_within(Command::new(common::siq()).current_dir(&dir).args(["run", "m.sq"]).env("SIQ_FS_ROOTS", &root).env("SIQ_FS_CWD", &root)).unwrap(),
+    );
+    assert!(o.stdout.contains("data true") && !o.stdout.contains("changed"), "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("refused (trust boundary)"), "{}", o.stderr);
 }
 
 /// The example `kvstore` runs from a clean directory: the one command a person types first.

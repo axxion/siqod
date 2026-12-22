@@ -106,13 +106,13 @@ fn a_name_in_a_file_and_a_name_too_long() {
     same("long names", &run(&exe, &work(&pkg, "w"), &["long"]), &format!("create_dir under a file: {a}\na name of 300 bytes: {b}\n"));
 }
 
-/// The interpreter has no open files: `Unsupported` (`siq run` builds such a program, so the test keeps it on the interpreter with `SIQ_RUN_INTERPRETER`).
+/// The interpreter has the open files of the system (F-08a), with the kinds of its failures (`SIQ_RUN_INTERPRETER` keeps `siq run` on it).
 #[test]
-fn the_interpreter_has_no_open_files_and_says_unsupported() {
+fn the_interpreter_opens_files_and_names_the_failures() {
     let pkg = package("fsk-interp");
     let o = common::siq_in_env(&pkg, &["run", "src/main.sq", "--", "unsupported"], "SIQ_RUN_INTERPRETER", std::ffi::OsStr::new("1"));
     assert_eq!((o.status, o.stderr.as_str()), (0, ""));
-    same("the interpreter", &o.stdout, "interpreter: Unsupported Unsupported\n");
+    same("the interpreter", &o.stdout, "interpreter: NotFound ok\n");
 }
 
 /// A failure the system numbers reaches an interpreted program with its own number (`system error 145` or `39`): the host passes the
