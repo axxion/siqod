@@ -967,6 +967,13 @@ fn reflection_outside_its_loop_and_kinds_of_collections() {
     assert_eq!(out, "P { x: 0, s: \"\" }\nx x\ns s\nlist array map set slice\nMap Array\n");
 }
 
+/// 2.4c: the default of an enum is the variant its `impl Default` returns, wherever a default value is needed.
+#[test]
+fn chosen_default_of_an_enum() {
+    let out = same("default-chosen", include_str!("lib/default_chosen.sq"));
+    assert_eq!(out, "B B S { e: B, p: P { n: 100 }, t: (B, 0) } (B, P { n: 100 })\n{\"a\": P { n: 103 }} {\"b\": A} 0\n");
+}
+
 /// `List[Int].sort` is a radix sort for long lists: negative numbers, constant digits, extreme values.
 #[test]
 fn radix_sort_of_integers() {
