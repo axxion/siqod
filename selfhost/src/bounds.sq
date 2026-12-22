@@ -700,11 +700,77 @@ Set=>{}
 some(TStr)=>{
 match op{
 Add=>self.site_alloc(place.span,"`+=` on a `Str` builds a new `Str`")
+Mul=>self.site_alloc(place.span,"`*=` on a `Str` builds a new `Str`")
 _=>{}
 }
 }
+// `p += q` calls the operator the program wrote for `+`.
+some(TAdt(id,a))=>{
+let ty=types.Ty.TAdt(id,a)
+match op{
+Add=>self.operator(place.span,ty,"Add","add")
+Sub=>self.operator(place.span,ty,"Sub","sub")
+Mul=>self.operator(place.span,ty,"Mul","mul")
+Div=>self.operator(place.span,ty,"Div","div")
+Rem=>self.operator(place.span,ty,"Rem","rem")
+Set=>{}
+}
+}
+// `xs += ys` joins and `xs *= n` repeats.
+some(TBuiltin(b,_)) if b==types.BuiltinTy.List=>{
+match op{
+Add=>self.site_alloc(place.span,"`+=` on a `List` builds a new `List`")
+Mul=>self.site_alloc(place.span,"`*=` on a `List` builds a new `List`")
 _=>{}
 }
+}
+// Integer lanes overflow as integers do.
+some(ty)=>{
+match types.vector_lane(ty){
+some(l)=>{
+match op{
+Add=>self.lane_overflow(place.span,l,"`+=`")
+Sub=>self.lane_overflow(place.span,l,"`-=`")
+Mul=>self.lane_overflow(place.span,l,"`*=`")
+_=>{}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+fn lane_overflow(mut self,span:ast.Span,l:types.Lane,word:Str){
+match l{
+Single=>{}
+Double=>{}
+Byte=>self.site_panic(span,"{word} on integer lanes panics on overflow")
+Word=>self.site_panic(span,"{word} on integer lanes panics on overflow")
+Long=>self.site_panic(span,"{word} on integer lanes panics on overflow")
+}
+}
+// Whether `a op b` of two literals is a value of the type `k` it is computed in; when it is not, the program stops there.
+fn lits_fit(self,k:types.IntTy,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr)->Bool{
+let a=match self.int_lit(lhs){
+some(n)=>n
+none=>return false
+}
+let b=match self.int_lit(rhs){
+some(n)=>n
+none=>return false
+}
+// A literal is not negative, so a sum past the range of `Int` wraps to a negative number.
+let r=match op{
+Add=>if a.wrap_add(b)<0{return false}else{a.wrap_add(b)}
+Sub=>a.wrap_sub(b)
+Mul=>match a.checked_mul(b){
+some(n)=>n
+none=>return false
+}
+_=>return false
+}
+int_range(k,r,r)
 }
 fn divisor(mut self,span:ast.Span,d:ast.Expr){
 match self.int_lit(d){
@@ -793,18 +859,17 @@ Shl=>"`<<`"
 Shr=>"`>>`"
 _=>""
 }
-let both_lits=self.int_lit(lhs).is_some()and self.int_lit(rhs).is_some()
 match t{
-some(TInt(_))=>{
+some(TInt(k))=>{
 match op{
-Add=>if not both_lits{self.site_panic(e.span,"{word} on integers panics on overflow")}
-Sub=>if not both_lits{self.site_panic(e.span,"{word} on integers panics on overflow")}
-Mul=>if not both_lits{self.site_panic(e.span,"{word} on integers panics on overflow")}
+Add=>if not self.lits_fit(k,op,lhs,rhs){self.site_panic(e.span,"{word} on integers panics on overflow")}
+Sub=>if not self.lits_fit(k,op,lhs,rhs){self.site_panic(e.span,"{word} on integers panics on overflow")}
+Mul=>if not self.lits_fit(k,op,lhs,rhs){self.site_panic(e.span,"{word} on integers panics on overflow")}
 Pow=>self.site_panic(e.span,"{word} on integers panics on overflow")
 Div=>self.divisor(e.span,rhs)
 Rem=>self.divisor(e.span,rhs)
-Shl=>self.shift(e.span,rhs)
-Shr=>self.shift(e.span,rhs)
+Shl=>self.shift(e.span,rhs,types.int_bits(k))
+Shr=>self.shift(e.span,rhs,types.int_bits(k))
 _=>{}
 }
 }
@@ -812,6 +877,7 @@ some(TFloat(_))=>{}
 some(TStr)=>{
 match op{
 Add=>self.site_alloc(e.span,"`+` on `Str` builds a new `Str`")
+Mul=>self.site_alloc(e.span,"`*` on `Str` builds a new `Str`")
 _=>{}
 }
 }
@@ -850,35 +916,25 @@ none=>{}
 }
 if arith!=""{
 let m=if arith=="Add"{"add"}else if arith=="Sub"{"sub"}else if arith=="Mul"{"mul"}else if arith=="Div"{"div"}else{"rem"}
-if types.vector_lane(ty).is_some(){
 match types.vector_lane(ty){
-some(l)=>{
-match l{
-Single=>{}
-Double=>{}
-Byte=>self.site_panic(e.span,"{word} on integer lanes panics on overflow")
-Word=>self.site_panic(e.span,"{word} on integer lanes panics on overflow")
-Long=>self.site_panic(e.span,"{word} on integer lanes panics on overflow")
-}
-}
-none=>{}
-}
-}else{
-self.operator(e.span,ty,arith,m)
+some(l)=>self.lane_overflow(e.span,l,word)
+none=>self.operator(e.span,ty,arith,m)
 }
 }
 }
 none=>{}
 }
 }
-fn shift(mut self,span:ast.Span,amount:ast.Expr){
+// A shift traps from the width of the number it shifts on: 8 for a `U8`, 64 for an `Int`.
+fn shift(mut self,span:ast.Span,amount:ast.Expr,bits:Int){
 match self.int_lit(amount){
 some(n)=>{
-if n<0 or n>=64{
-self.site_panic(span,"a shift by {n} bits")
+if n<0 or n>=bits{
+let what=if bits==64{""}else{" of {bits}-bit numbers"}
+self.site_panic(span,"a shift{what} by {n} bits")
 }
 }
-none=>self.site_panic(span,"a shift by a computed amount panics when it is 64 or more")
+none=>self.site_panic(span,"a shift by a computed amount panics when it is {bits} or more")
 }
 }
 fn lane_shift(mut self,span:ast.Span,l:types.Lane,amount:ast.Expr){
