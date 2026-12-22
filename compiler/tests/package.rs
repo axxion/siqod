@@ -1136,7 +1136,7 @@ fn a_dependency_cannot_start_another_program_or_a_shell() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
     // The granted program may be started with its input open, and written to.
     let lib = "use std.proc\n\npub fn go() -> Res[Int, Str] !proc !async {\n    let c = proc.command(\"siqhelper\").open_stdin(0).spawn().map_err(|e| e.message())?\n    c.write_line(\"x\").map_err(|e| e.message())?\n    c.close_stdin()\n    ok(0)\n}\n";
-    let pkg = with_dep("proc-talk", &format!("greet = {{ path = \"../libs/greet\", caps = {granted} }}"), PROC_APP, lib, "");
+    let pkg = with_dep("proc-talk", "greet = { path = \"../libs/greet\", caps = [{ proc = [\"siqhelper\"] }, \"async\"] }", PROC_APP, lib, "");
     let out = siq(&pkg, &["check"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
