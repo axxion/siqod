@@ -1,0 +1,369 @@
+// Where a struct with invariants is changed through a field (6.5, `docs/design.md` "Invariants and mutation"). `lower.sq` puts the
+// tests at these places, `contracts.sq` proves some of them and `bounds.sq` reports the rest to `!nopanic`, so all three ask here.
+use pkg.ast
+use pkg.typeck
+use pkg.types
+use pkg.resolver
+/// A field one operation writes: which of its places (in the order written) and whether the field itself is that place (`p.a`, not
+/// `p.a.b` or `p.a[0]`), so that its new value is the value written.
+pub struct Written{
+pub name:Str
+pub at:Int
+pub direct:Bool
+}
+/// A struct that one operation writes through: the expression that names it, its type, the fields written and the offset that tells
+/// this occurrence from every other (that of the first field's name).
+pub struct Level{
+pub base:ast.Expr
+pub name:Str
+pub site:Int
+pub fields:List[Written]
+pub depth:Int
+}
+/// A `mut` parameter of the function whose own type has invariants: the local, or -1 for `self`.
+pub struct Root{
+pub local:Int
+pub name:Str
+}
+/// The targets of an assignment: the place, or the places of `(a, b) = ..`.
+pub fn flatten(place:ast.Expr)->List[ast.Expr]{
+var out:List[ast.Expr]=[]
+flatten_into(place,mut out)
+out
+}
+fn flatten_into(place:ast.Expr,mut out:List[ast.Expr]){
+match place.kind{
+TupleLit(es)=>{
+for x in es{
+flatten_into(x,mut out)
+}
+}
+_=>out.push(place)
+}
+}
+/// The names an invariant reads: its fields (and the parameters of closures in it, which only makes the answer more careful).
+pub fn reads(ck:typeck.Ck,inv:ast.Expr)->List[Str]{
+var out:List[Str]=[]
+for x in ast.walk(inv,[]){
+match x.kind{
+Ident(_)=>{
+match ck.uses.get(x.span.lo){
+some(Local(id))=>out.push(ck.rlocals[id].name)
+_=>{}
+}
+}
+_=>{}
+}
+}
+out
+}
+/// Whether writing one of `fields` can make `inv` false.
+pub fn touches(ck:typeck.Ck,inv:ast.Expr,fields:List[Written])->Bool{
+reads(ck,inv).any(|n|fields.any(|w|w.name==n))
+}
+fn struct_name(ck:typeck.Ck,e:ast.Expr)->Str{
+match ck.expr_types.get(typeck.key(e.span.lo,e.span.hi)){
+some(TAdt(id,_))=>ck.cx.adts[id].name
+_=>""
+}
+}
+/// Whether two places are certainly the same one.
+pub fn same(ck:typeck.Ck,a:ast.Expr,b:ast.Expr)->Bool{
+match a.kind{
+Ident(_)=>{
+match b.kind{
+Ident(_)=>local_of(ck,a)>=0 and local_of(ck,a)==local_of(ck,b)
+_=>false
+}
+}
+SelfValue=>{
+match b.kind{
+SelfValue=>true
+_=>false
+}
+}
+Field{base,name}=>{
+match b.kind{
+Field{base:b2,name:n2}=>name.name==n2.name and same(ck,base,b2)
+_=>false
+}
+}
+TupleField{base,index}=>{
+match b.kind{
+TupleField{base:b2,index:i2}=>index==i2 and same(ck,base,b2)
+_=>false
+}
+}
+Index{base,args}=>{
+match b.kind{
+Index{base:b2,args:a2}=>args.len()==1 and a2.len()==1 and same_index(ck,args[0],a2[0])and same(ck,base,b2)
+_=>false
+}
+}
+_=>false
+}
+}
+fn same_index(ck:typeck.Ck,a:ast.Expr,b:ast.Expr)->Bool{
+match a.kind{
+IntLit(x)=>{
+match b.kind{
+IntLit(y)=>x==y
+_=>false
+}
+}
+StrLit(_)=>false
+_=>same(ck,a,b)
+}
+}
+fn local_of(ck:typeck.Ck,e:ast.Expr)->Int{
+match ck.uses.get(e.span.lo){
+some(Local(id))=>id
+_=>-1
+}
+}
+/// The structs with invariants that writing `places` goes through, the innermost first. A struct is listed only when one of its
+/// invariants reads a field that is written.
+pub fn levels(ck:typeck.Ck,invs:Map[Str,List[ast.Expr]],places:List[ast.Expr])->List[Level]{
+var out:List[Level]=[]
+if invs.is_empty(){
+return out
+}
+for i in 0..places.len(){
+var cur=places[i]
+var direct=true
+var going=true
+while going{
+match cur.kind{
+Field{base,name}=>{
+let s=struct_name(ck,base)
+var none_of:List[ast.Expr]=[]
+let list=invs.get(s).unwrap_or(none_of)
+let w=Written{name:name.name,at:i,direct:direct}
+if list.any(|inv|touches(ck,inv,[w])){
+add(ck,mut out,Level{base:base,name:s,site:name.span.lo,fields:[w],depth:depth_of(base)})
+}
+direct=false
+cur=base
+}
+TupleField{base,..}=>{
+direct=false
+cur=base
+}
+Index{base,..}=>{
+direct=false
+cur=base
+}
+_=>going=false
+}
+}
+}
+// The innermost first: a deeper place is tested before the struct that holds it.
+var sorted:List[Level]=[]
+var d=0
+for lv in out{
+if lv.depth>d{
+d=lv.depth
+}
+}
+while d>=0{
+for lv in out{
+if lv.depth==d{
+sorted.push(lv)
+}
+}
+d-=1
+}
+sorted
+}
+fn add(ck:typeck.Ck,mut out:List[Level],lv:Level){
+for k in 0..out.len(){
+if same(ck,out[k].base,lv.base){
+var old=out[k]
+for w in lv.fields{
+old.fields.push(w)
+}
+out.set(k,old)
+return
+}
+}
+out.push(lv)
+}
+fn depth_of(e:ast.Expr)->Int{
+var n=0
+var cur=e
+var going=true
+while going{
+match cur.kind{
+Field{base,..}=>cur=base
+TupleField{base,..}=>cur=base
+Index{base,..}=>cur=base
+_=>going=false
+}
+if going{
+n+=1
+}
+}
+n
+}
+// The method named by `callee` changes its receiver.
+fn changes_receiver(ck:typeck.Ck,callee:ast.Expr,base:ast.Expr,name:Str)->Bool{
+match ck.self_modes.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(m)=>m==ast.ParamMode.Mut
+none=>{
+// The changing methods of the built-in collections.
+match ck.expr_types.get(typeck.key(base.span.lo,base.span.hi)){
+some(TBuiltin(_,_))=>["push","pop","insert","remove","drop_at","clear","sort","reverse","extend","truncate","set","append"].contains(name)
+_=>false
+}
+}
+}
+}
+/// The places a call may change: its `mut` arguments and the receiver of a method that takes `mut self`.
+pub fn call_places(ck:typeck.Ck,e:ast.Expr)->List[ast.Expr]{
+var out:List[ast.Expr]=[]
+match e.kind{
+Call{callee,args}=>{
+var c=callee
+match callee.kind{
+Index{base,..}=>c=base
+_=>{}
+}
+match c.kind{
+Field{base,name}=>{
+if changes_receiver(ck,callee,base,name.name){
+out.push(base)
+}
+}
+_=>{}
+}
+for a in args{
+if a.mode==ast.ParamMode.Mut{
+out.push(a.expr)
+}
+}
+}
+Field{base,name}=>{
+if ck.prop_calls.contains(typeck.key(e.span.lo,e.span.hi))and changes_receiver(ck,e,base,name.name){
+out.push(base)
+}
+}
+_=>{}
+}
+out
+}
+/// Whether the prover showed every test that `lv` needs (`built`, keyed by the site and the invariant).
+pub fn proven(ck:typeck.Ck,invs:Map[Str,List[ast.Expr]],built:Map[Int,Bool],lv:Level)->Bool{
+var none_of:List[ast.Expr]=[]
+for inv in invs.get(lv.name).unwrap_or(none_of){
+if touches(ck,inv,lv.fields)and not built.get(typeck.key(lv.site,inv.span.lo)).unwrap_or(false){
+return false
+}
+}
+true
+}
+// The targets of the assignments written in the blocks of `b` and of the expressions in it.
+fn assigned(b:ast.Block,exprs:List[ast.Expr])->List[List[ast.Expr]]{
+var out:List[List[ast.Expr]]=[]
+assigned_in(b,mut out)
+for x in exprs{
+match x.kind{
+If{then,..}=>assigned_in(then,mut out)
+For{body,..}=>assigned_in(body,mut out)
+While{body,..}=>assigned_in(body,mut out)
+Loop(inner)=>assigned_in(inner,mut out)
+BlockExpr(inner)=>assigned_in(inner,mut out)
+Unsafe(inner)=>assigned_in(inner,mut out)
+With{body,..}=>assigned_in(body,mut out)
+_=>{}
+}
+}
+out
+}
+fn assigned_in(b:ast.Block,mut out:List[List[ast.Expr]]){
+for s in b.stmts{
+match s.kind{
+Assign{place,..}=>out.push(flatten(place))
+_=>{}
+}
+}
+}
+/// The levels of everything the body assigns (what makes the prover follow a function that only assigns).
+pub fn assigned_levels(ck:typeck.Ck,invs:Map[Str,List[ast.Expr]],b:ast.Block)->List[Level]{
+var out:List[Level]=[]
+for places in assigned(b,ast.walk_block(b,[])){
+for lv in levels(ck,invs,places){
+out.push(lv)
+}
+}
+out
+}
+/// Of the `mut` parameters `candidates`, those the body can leave with an invariant that does not hold (it writes a field of theirs
+/// at a place the prover did not show), and the places where such a parameter is used as a whole value: there, and where the function
+/// ends, it is tested.
+pub fn deferred(ck:typeck.Ck,invs:Map[Str,List[ast.Expr]],built:Map[Int,Bool],body:ast.Block,candidates:List[Root])->(List[Root],Map[Int,Bool]){
+var roots:List[Root]=[]
+var whole:Map[Int,Bool]=Map.new()
+if candidates.is_empty(){
+return(roots,whole)
+}
+let exprs=ast.walk_block(body,[])
+var writes=assigned(body,exprs)
+for x in exprs{
+let p=call_places(ck,x)
+if not p.is_empty(){
+writes.push(p)
+}
+}
+for places in writes{
+for lv in levels(ck,invs,places){
+if proven(ck,invs,built,lv){
+continue
+}
+let at=root_of(ck,lv.base)
+for c in candidates{
+if c.local==at and not roots.any(|r|r.local==at){
+roots.push(c)
+}
+}
+}
+}
+if roots.is_empty(){
+return(roots,whole)
+}
+// The bases of fields: reading or writing a field is not a use of the whole value.
+var of_field:Map[Int,Bool]=Map.new()
+for x in exprs{
+match x.kind{
+Field{base,..}=>{
+let k=typeck.key(x.span.lo,x.span.hi)
+if not ck.method_targets.contains(k)and not ck.prop_calls.contains(k){
+let _p=of_field.insert(typeck.key(base.span.lo,base.span.hi),true)
+}
+}
+_=>{}
+}
+}
+for x in exprs{
+let at=root_of(ck,x)
+if at!=-2 and roots.any(|r|r.local==at){
+let k=typeck.key(x.span.lo,x.span.hi)
+if not of_field.contains(k){
+let _p=whole.insert(k,true)
+}
+}
+}
+(roots,whole)
+}
+/// The local a name stands for, -1 for `self`, -2 for any other expression.
+pub fn root_of(ck:typeck.Ck,e:ast.Expr)->Int{
+match e.kind{
+Ident(_)=>{
+match ck.uses.get(e.span.lo){
+some(Local(id))=>id
+_=>-2
+}
+}
+SelfValue=>-1
+_=>-2
+}
+}

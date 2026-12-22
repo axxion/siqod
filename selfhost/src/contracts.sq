@@ -16,6 +16,7 @@
 // its test would turn a panic into a result. The prover's own arithmetic is checked: an overflow in it is "cannot tell". Every size is capped (variables, constraints, cases, paths).
 use pkg.ast
 use pkg.diag
+use pkg.invsites
 use pkg.proofcheck
 use pkg.proofrec
 use pkg.resolver
@@ -1266,6 +1267,13 @@ _=>""
 }
 var none_of:List[ast.Expr]=[]
 for inv in self.invs.get(name).unwrap_or(none_of){
+self.invariant_goal(name,inv,given,st.hyps,lit_key(e.span.lo,inv))
+}
+(Val.VO,F.FTrue)
+}
+// Whether `inv` of `name` holds with the values `given` to its fields, under the facts `hyps`; the answer is kept under `key`, and a
+// test goes only when every visit proved it.
+fn invariant_goal(mut self,name:Str,inv:ast.Expr,given:Map[Str,Val],hyps:List[F],key:Int){
 var env:Map[Int,Val]=Map.new()
 for x in ast.walk(inv,[]){
 match x.kind{
@@ -1292,7 +1300,7 @@ var ok=false
 match r.0{
 VB(g)=>{
 if not self.unsup{
-var fs=st.hyps
+var fs=hyps
 for h in c.hyps{
 fs.push(h)
 }
@@ -1303,11 +1311,68 @@ ok=self.solve(fs)==0
 }
 _=>{}
 }
-let key=lit_key(e.span.lo,inv)
 let prev=self.built.get(key).unwrap_or(true)
 let _p=self.built.insert(key,prev and ok)
 }
-(Val.VO,F.FTrue)
+// An assignment through fields of structs with invariants: an invariant whose fields are all written by this statement is a goal with
+// the values written. Anything else is not proved and keeps its test.
+fn writes(mut self,op:ast.AssignOp,place:ast.Expr,value:ast.Expr,st:St){
+match op{
+Set=>{}
+_=>return
+}
+let places=invsites.flatten(place)
+let lvs=invsites.levels(self.ck,self.invs,places)
+if lvs.is_empty()or ast.walk(value,[]).any(|x|is_call(x)){
+return
+}
+var values:List[ast.Expr]=[]
+match place.kind{
+TupleLit(_)=>{
+match value.kind{
+TupleLit(es)=>values=es
+_=>return
+}
+}
+_=>values=[value]
+}
+if values.len()!=places.len(){
+return
+}
+var scratch=st
+self.scratch+=1
+var vals:List[Val]=[]
+for x in values{
+let r=self.eval(x,mut scratch)
+scratch.hyps.push(r.1)
+vals.push(r.0)
+}
+self.scratch-=1
+var none_of:List[ast.Expr]=[]
+for lv in lvs{
+// Two places of one type that are not surely the same one may be the same: nothing is shown for them.
+if lvs.any(|o|o.name==lv.name and o.site!=lv.site){
+continue
+}
+var given:Map[Str,Val]=Map.new()
+var known:List[Str]=[]
+for w in lv.fields{
+if w.direct{
+let _p=given.insert(w.name,vals[w.at])
+known.push(w.name)
+}
+}
+for w in lv.fields{
+if not w.direct{
+known=known.filter(|n|n!=w.name)
+}
+}
+for inv in self.invs.get(lv.name).unwrap_or(none_of){
+if invsites.touches(self.ck,inv,lv.fields)and invsites.reads(self.ck,inv).all(|n|known.contains(n)){
+self.invariant_goal(lv.name,inv,given,scratch.hyps,typeck.key(lv.site,inv.span.lo))
+}
+}
+}
 }
 // Whether the method named at `f` is one of the library's `impl` blocks of an integer type (`x.abs()`, `a.min(b)`, `x.to[I32]()`).
 fn core_int_method(self,f:ast.Expr)->Bool{
@@ -3184,6 +3249,9 @@ _=>{}
 self.define(id,init,mut st)
 }
 Assign{op,place,value}=>{
+if not self.invs.is_empty(){
+self.writes(op,place,value,st)
+}
 match place.kind{
 TupleLit(places)=>{
 var vals:List[Val]=[]
@@ -3583,7 +3651,7 @@ if invs.is_empty(){
 return false
 }
 match f.body{
-some(b)=>ast.walk_block(b,[]).any(|x|is_lit_of(ck,invs,x))
+some(b)=>ast.walk_block(b,[]).any(|x|is_lit_of(ck,invs,x))or not invsites.assigned_levels(ck,invs,b).is_empty()
 none=>false
 }
 }
