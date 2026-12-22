@@ -1087,9 +1087,9 @@ fn the_empty_list_is_one_static_object() {
 #[test]
 fn inline_set_out_of_range_traps() {
     let (code, _, err) = run("set-oob", "fn f(xs: List[Int], i: Int) -> List[Int] {\n    var ys = xs\n    ys.set(i, 1)\n    ys\n}\npub fn main() {\n    let _x = f([1, 2, 3], 3)\n}\n");
-    assert_eq!((code, err.trim()), (101, "error: index 3 out of bounds for length 3"));
+    assert_eq!((code, err.trim().replace("\r\n", "\n")), (101, trap_text("error: index 3 out of bounds for length 3", &["f at set-oob.sq:3", "main at set-oob.sq:7"])));
     let (code, _, err) = run("set-neg", "fn f(xs: List[Int], i: Int) -> List[Int] {\n    var ys = xs\n    ys.set(i, 1)\n    ys\n}\npub fn main() {\n    let _x = f([1, 2, 3], -1)\n}\n");
-    assert_eq!((code, err.trim()), (101, "error: index -1 out of bounds for length 3"));
+    assert_eq!((code, err.trim().replace("\r\n", "\n")), (101, trap_text("error: index -1 out of bounds for length 3", &["f at set-neg.sq:3", "main at set-neg.sq:7"])));
 }
 
 #[test]

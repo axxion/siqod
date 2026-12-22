@@ -1920,6 +1920,10 @@ caps:Map[Int,List[(Int,Int)]]
 ret_done:Bool
 // The entry of each `@interrupt` function of an x86-64 image: function -> label of the code that saves the registers, calls it and returns with `iretq` (9.581).
 stubs:Map[Int,Int]
+// The position of the instruction an out-of-line path belongs to (by the path's label), and how many bytes rsp is below the body's while
+// a path calls with registers saved: for the call records of traces (`site`).
+cold_at:Map[Int,Int]
+below:Int
 // The stage timer of `siq build --time-passes` (off: `timing.off()`).
 tm:timing.Timer
 cx:tyctx.Cx
@@ -3080,6 +3084,10 @@ let cold=self.cold
 self.cold=[]
 for k in cold{
 self.a.bind(k.0)
+match self.cold_at.get(k.0){
+some(at)=>self.locate(at)
+none=>{}
+}
 match k.1{
 CoTrap(msg,at)=>{
 self.locate(at)
@@ -3104,12 +3112,15 @@ self.a.jcc(x64.CC_G,go)
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),runtime.IMMORTAL_MIN)
 self.a.jcc(x64.CC_GE,back)
 self.a.bind(go)
-self.call_rt_then(target,[x],[])
+self.call_rt_args([x])
+self.a.call(target)
 self.a.jmp(back)
 }
 CoCallKeep(target,args,extra,result,back)=>{
 let kept=self.save_live()
+self.below=kept
 self.call_rt_gen(target,args,extra,true)
+self.below=0
 self.restore_live(kept)
 if result>=0{
 self.store(result,RAX)
@@ -3468,6 +3479,11 @@ self.rc_errs.push(msg)
 }
 }
 // -------------------------------------------------------- traps
+// An out-of-line path at `label` for the instruction being emitted, whose helper call is recorded at its position.
+fn later(mut self,label:Int,path:Cold){
+self.cold_at.insert(label,self.at)
+self.cold.push((label,path))
+}
 // Record the return address of the call just emitted, for the trace of a trap; `extra` bytes
 // of stack arguments sit between it and the body's stack pointer.
 fn site(mut self,extra:Int){
@@ -6582,9 +6598,20 @@ fn is_heap(self,t:types.Ty)->Bool{
 rc.is_heap(self.cx,t)
 }
 // Move `args` into the argument registers and call `target`.
+// The record of the call of the helper `target` just emitted, unless the helper only compares, frees or allocates: nothing it can say but
+// `out of memory` would read it, and a record is 24 bytes of every program.
+fn record(mut self,target:Int){
+let h=self.h
+if[h.str_eq,h.str_cmp,h.list_eq,h.unique,h.buf_unique,h.list_push,h.fl_push,h.show_int,h.show_char,h.bytes_of,h.to_c,h.from_c,h.sha_hw,h.sha256_ni,h.aes_hw,h.aes_keys,h.gcm_ni].contains(target){
+return
+}
+let below=self.below
+self.site(below)
+}
 fn call_rt(mut self,target:Int,args:List[Int]){
 self.call_rt_args(args)
 self.a.call(target)
+self.record(target)
 }
 // The arguments in the registers of a call (what `call_rt` does before the call).
 fn call_rt_args(mut self,args:List[Int]){
@@ -7455,6 +7482,7 @@ none=>self.a.mov_ri(r,0)
 }
 }
 self.a.call(target)
+self.record(target)
 }
 fn call_rt_imm(mut self,target:Int,args:List[Int],imm:Int){
 self.call_rt_then(target,args,[RtArg.RtImm(imm)])
@@ -8061,7 +8089,7 @@ let slow=self.a.new_label()
 let back=self.a.new_label()
 if unchecked and not packed{
 // The list stays in the register it is in: the out-of-line path puts the list it made unique where the result lives, and both paths go on from there.
-self.cold.push((slow,Cold.CoCallKeep(self.h.unique,slice(args,0,1),[RtArg.RtImm(0),RtArg.RtImm(0)],v,back)))
+self.later(slow,Cold.CoCallKeep(self.h.unique,slice(args,0,1),[RtArg.RtImm(0),RtArg.RtImm(0)],v,back))
 let lr=self.src(args[0],RCX)
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
 self.a.jcc(x64.CC_NE,slow)
@@ -8070,9 +8098,9 @@ self.a.bind(back)
 l=self.src(v,RCX)
 }else{
 if packed{
-self.cold.push((slow,Cold.CoCallKeep(self.h.buf_unique,slice(args,0,1),[RtArg.RtImm(size)],-1,back)))
+self.later(slow,Cold.CoCallKeep(self.h.buf_unique,slice(args,0,1),[RtArg.RtImm(size)],-1,back))
 }else{
-self.cold.push((slow,Cold.CoCallKeep(self.h.unique,slice(args,0,1),[RtArg.RtImm(0),RtArg.RtImm(0)],-1,back)))
+self.later(slow,Cold.CoCallKeep(self.h.unique,slice(args,0,1),[RtArg.RtImm(0),RtArg.RtImm(0)],-1,back))
 }
 self.load(RAX,args[0])
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RAX,0),1)
@@ -8725,6 +8753,7 @@ self.a.bind(big)
 self.a.mov_ri(RDI,runtime.OOM_SIZE)
 self.a.bind(go)
 self.a.call(self.rt.alloc)
+self.site(0)
 self.a.store_imm(B64,x64.mem_base(RAX,0),1)
 self.a.store_imm(B64,x64.mem_base(RAX,8),0)
 self.clamp_capacity(RCX,args[0])
@@ -8857,9 +8886,9 @@ let slow=self.a.new_label()
 let back=self.a.new_label()
 let float=is_float_ty(et)
 if float{
-self.cold.push((slow,Cold.CoCall(if size==4{h.buf_set_f32}else{h.buf_set_f64},slice(args,0,3),[],v,back)))
+self.later(slow,Cold.CoCall(if size==4{h.buf_set_f32}else{h.buf_set_f64},slice(args,0,3),[],v,back))
 }else{
-self.cold.push((slow,Cold.CoCall(h.buf_set,slice(args,0,3),[RtArg.RtImm(size)],v,back)))
+self.later(slow,Cold.CoCall(h.buf_set,slice(args,0,3),[RtArg.RtImm(size)],v,back))
 }
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
 self.a.jcc(x64.CC_NE,slow)
@@ -8894,7 +8923,7 @@ self.uses_buf=true
 let size=buf_size(self.f.ty(args[0])).unwrap_or(1)
 let slow=self.a.new_label()
 let back=self.a.new_label()
-self.cold.push((slow,Cold.CoCall(h.buf_unique,slice(args,0,1),[RtArg.RtImm(size)],-1,back)))
+self.later(slow,Cold.CoCall(h.buf_unique,slice(args,0,1),[RtArg.RtImm(size)],-1,back))
 self.load(RAX,args[0])
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RAX,0),1)
 self.a.jcc(x64.CC_NE,slow)
@@ -8931,7 +8960,7 @@ let lr=self.src(args[0],RAX)
 let er=self.src(args[1],RDX)
 let slow=self.a.new_label()
 let back=self.a.new_label()
-self.cold.push((slow,Cold.CoCall(h.fl_push,[args[0],args[1]],[RtArg.RtImm(fw)],v,back)))
+self.later(slow,Cold.CoCall(h.fl_push,[args[0],args[1]],[RtArg.RtImm(fw)],v,back))
 self.test_owners(v,lr,slow)
 self.a.load(B64,RCX,x64.mem_base(lr,8))
 self.a.alu_rm(x64.ALU_CMP,B64,RCX,x64.mem_base(lr,16))
@@ -8953,9 +8982,9 @@ let er=if self.is_float(args[1]){-1}else{self.src(args[1],RDX)}
 let slow=self.a.new_label()
 let back=self.a.new_label()
 if float_list(self.f,args[0]){
-self.cold.push((slow,Cold.CoCallKeep(h.list_push,[args[0],args[1]],[RtArg.RtImm(heap)],v,back)))
+self.later(slow,Cold.CoCallKeep(h.list_push,[args[0],args[1]],[RtArg.RtImm(heap)],v,back))
 }else{
-self.cold.push((slow,Cold.CoCall(h.list_push,[args[0],args[1]],[RtArg.RtImm(heap)],v,back)))
+self.later(slow,Cold.CoCall(h.list_push,[args[0],args[1]],[RtArg.RtImm(heap)],v,back))
 }
 self.test_owners(v,lr,slow)
 self.a.load(B64,RCX,x64.mem_base(lr,8))
@@ -9017,7 +9046,7 @@ self.store(v,RAX)
 self.uses_buf=true
 let slow=self.a.new_label()
 let back=self.a.new_label()
-self.cold.push((slow,Cold.CoCallKeep(h.unique,slice(args,0,1),[RtArg.RtImm(0),RtArg.RtImm(0)],v,back)))
+self.later(slow,Cold.CoCallKeep(h.unique,slice(args,0,1),[RtArg.RtImm(0),RtArg.RtImm(0)],v,back))
 let lr=self.src(args[0],RCX)
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
 self.a.jcc(x64.CC_NE,slow)
@@ -9039,7 +9068,7 @@ let lr=self.src(args[0],RAX)
 let ir=self.src(args[1],RCX)
 let slow=self.a.new_label()
 let back=self.a.new_label()
-self.cold.push((slow,Cold.CoCallKeep(h.fl_set,slice(args,0,3),[RtArg.RtImm(fw)],v,back)))
+self.later(slow,Cold.CoCallKeep(h.fl_set,slice(args,0,3),[RtArg.RtImm(fw)],v,back))
 self.test_owners(v,lr,slow)
 if not self.checked.contains((args[0],args[1])){
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
@@ -9064,7 +9093,7 @@ let lr=self.src(args[0],RAX)
 let ir=self.src(args[1],RCX)
 let slow=self.a.new_label()
 let back=self.a.new_label()
-self.cold.push((slow,Cold.CoCallKeep(h.set,slice(args,0,3),[RtArg.RtImm(0),RtArg.RtFn(none)],v,back)))
+self.later(slow,Cold.CoCallKeep(h.set,slice(args,0,3),[RtArg.RtImm(0),RtArg.RtFn(none)],v,back))
 self.test_owners(v,lr,slow)
 if not self.checked.contains((args[0],args[1])){
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
@@ -9093,7 +9122,7 @@ let slow=self.a.new_label()
 let back=self.a.new_label()
 let imm=self.a.new_label()
 let put=self.a.new_label()
-self.cold.push((slow,Cold.CoCallKeep(h.set,slice(args,0,3),[RtArg.RtImm(1),RtArg.RtFn(drop)],v,back)))
+self.later(slow,Cold.CoCallKeep(h.set,slice(args,0,3),[RtArg.RtImm(1),RtArg.RtFn(drop)],v,back))
 self.test_owners(v,lr,slow)
 if not self.checked.contains((args[0],args[1])){
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
@@ -9173,9 +9202,8 @@ self.store(v,RAX)
 }
 "panic"=>{
 let tr=self.rt.trap
+// Recorded like every helper call, so that a failing `assert` names its function and line.
 self.call_rt(tr,slice(args,0,1))
-// The trace of the call (like the static traps have), so that a failing `assert` names its function and line.
-self.site(0)
 }
 "fs.sys_read"|"fs.sys_write"|"fs.sys_write_bytes"|"fs.exists"|"fs.sys_remove"|"fs.sys_rename"|"fs.sys_sync"|"fs.sys_stat"|"fs.sys_create_dir"|"fs.sys_list_dir"|"fs.sys_fopen"|"fs.sys_fclose"|"fs.sys_fsize"|"fs.sys_fpread"|"fs.sys_fpwrite"|"fs.sys_fset_len"|"fs.sys_ffsync"|"fs.sys_fmode"|"fs.sys_lockrange"|"fs.sys_fident"|"env.sys_args"|"env.sys_get"|"time.sys_monotonic"|"time.sys_wall"|"time.sys_sleep"|"task.sys_now"|"task.sys_pause"|"task.sys_wait_now"|"prof.sys_clock"=>{
 // Without an operating system there is one thread: the scheduler's pauses between looks for work (which only
@@ -9557,6 +9585,7 @@ self.a.bind(big)
 self.a.mov_ri(RDI,runtime.OOM_SIZE)
 self.a.bind(go)
 self.a.call(h.zalloc)
+self.site(0)
 self.store(v,RAX)
 }
 "Ptr.free"=>{
@@ -9896,7 +9925,7 @@ var ents:List[(Int,Int)]=[]
 for e in self.ec{
 ents.push((e.1,e.2))
 }
-self.cold.push((slow,Cold.CoSetFld(args,k,n,v,drop,back,ents)))
+self.later(slow,Cold.CoSetFld(args,k,n,v,drop,back,ents))
 }
 }
 // The out-of-line part of `List.setfld.K`: the new element is a copy of the old one with field `fk` (a scalar) replaced and a reference
@@ -9996,6 +10025,7 @@ self.a.load(B64,RSI,x64.mem_base(RSP,16))
 self.a.mov_ri(RCX,1)
 self.a.lea(R8,x64.Mem.MLabel(drop))
 self.a.call(h.set)
+self.site(kept+32)
 self.a.load(B64,RCX,x64.mem_base(RSP,8))
 self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RCX,0),1)
 self.a.alu_ri(x64.ALU_ADD,B64,RSP,32)
@@ -10037,7 +10067,7 @@ self.a.store(B64,x64.mem_indexed(RDX,kr,8,24),er)
 }
 self.store(v,lr)
 self.a.bind(back)
-self.cold.push((slow,Cold.CoPut2(args,v,back)))
+self.later(slow,Cold.CoPut2(args,v,back))
 }
 // `v = xs` with `xs[i][k] = y` where `opt.version_loop` has proved both indexes in range and the list and the row unique (`List.put2u`): the store, no test.
 fn list_put2u(mut self,v:Int,args:List[Int]){
@@ -10149,6 +10179,7 @@ self.a.load(B64,RDX,x64.mem_base(RSP,0))
 self.a.mov_ri(RCX,0)
 self.a.mov_ri(R8,0)
 self.a.call(h.set)
+self.site(kept+32)
 self.a.push(RAX)
 self.a.alu_ri(x64.ALU_SUB,B64,RSP,8)
 self.a.load(B64,RDI,x64.mem_base(RSP,40))
@@ -10157,6 +10188,7 @@ self.a.load(B64,RDX,x64.mem_base(RSP,8))
 self.a.mov_ri(RCX,1)
 self.a.lea(R8,x64.Mem.MLabel(drop))
 self.a.call(h.set)
+self.site(kept+48)
 self.a.load(B64,RCX,x64.mem_base(RSP,8))
 self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RCX,0),1)
 self.a.alu_ri(x64.ALU_ADD,B64,RSP,48)
@@ -10237,7 +10269,7 @@ _=>{}
 }
 let slow=self.a.new_label()
 let back=self.a.new_label()
-self.cold.push((slow,Cold.CoFused(kind,args,e,fw,v,back)))
+self.later(slow,Cold.CoFused(kind,args,e,fw,v,back))
 let lr=self.src(args[0],RAX)
 if kind==0{
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
@@ -10350,6 +10382,7 @@ self.a.load(B64,RSI,x64.mem_base(RSP,16))
 self.a.mov_rr(B64,RDX,RAX)
 self.a.mov_ri(RCX,fw)
 self.a.call(h.fl_set)
+self.site(kept+size)
 }
 self.a.store(B64,x64.mem_base(RSP,0),RAX)
 self.a.load(B64,RDI,x64.mem_base(RSP,24))
@@ -11629,7 +11662,6 @@ self.store(v,RAX)
 }else if name=="task.sys_fail"{
 let tr=self.rt.trap
 self.call_rt(tr,slice(args,0,1))
-self.site(0)
 }else{
 self.trap("a task failed")
 }
@@ -13070,7 +13102,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new()}
+var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.

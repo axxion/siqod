@@ -1,0 +1,85 @@
+//! The call trace of a trap that a runtime helper makes (an element store into a shared or too short list, `insert`, `remove`, a slice):
+//! the native build names the same functions at the same lines as the interpreter, with the optimizer on and off. A helper keeps words on
+//! the stack, so a helper call without a record of its own printed no trace, or the frame of an earlier call that was still lying there.
+
+mod common;
+
+/// The trace lines of a run as `NAME at FILE:LINE` (the interpreter adds a column, a native build does not).
+fn frames(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("  in "))
+        .map(|l| match l.rsplit_once(':') {
+            Some((head, col)) if head.contains(':') && col.chars().all(|c| c.is_ascii_digit()) => head.to_string(),
+            _ => l.to_string(),
+        })
+        .collect()
+}
+
+fn message(stderr: &str) -> String {
+    stderr.lines().find(|l| l.starts_with("error")).unwrap_or("").to_string()
+}
+
+fn same_trace(name: &str, src: &str, args: &[&str], builds: &[&[&str]]) {
+    let dir = common::program(&format!("{name}.sq"), src);
+    let file = format!("{name}.sq");
+    let mut run = vec!["run", file.as_str(), "--"];
+    run.extend_from_slice(args);
+    let want = common::siq_in(&dir, &run);
+    assert_eq!(want.status, 101, "{name}: the interpreter\n{}", want.stderr);
+    assert!(!frames(&want.stderr).is_empty(), "{name}: the interpreter prints no trace\n{}", want.stderr);
+    let mut bad = String::new();
+    for (i, flags) in builds.iter().enumerate() {
+        let exe = common::build_exe(&format!("{name}_{i}"), src, flags).unwrap_or_else(|e| panic!("{name} does not build:\n{e}"));
+        let o = common::run_exe(&exe, args);
+        let err = common::text(&o.stderr);
+        // The file of the second build has another name.
+        let got: Vec<String> = frames(&err).iter().map(|f| f.replace(&format!("{name}_{i}.sq"), &file)).collect();
+        if o.status.code() != Some(101) || message(&err) != message(&want.stderr) || got != frames(&want.stderr) {
+            bad.push_str(&format!("{name} {flags:?}: status {:?}\n{err}\nthe interpreter:\n{}\n", o.status.code(), want.stderr));
+        }
+    }
+    assert!(bad.is_empty(), "{bad}");
+}
+
+const BOTH: &[&[&str]] = &[&[], &["--no-opt"]];
+
+/// An element store in a `for` loop over a list of floats.
+#[test]
+fn a_store_in_a_loop_over_floats() {
+    let src = "fn f(xs: List[Float], mut ys: List[Float]) {\n    for x in xs {\n        ys[0] = x\n    }\n}\nfn main() {\n    var ys: List[Float] = []\n    f([1.0, 2.0], mut ys)\n    print(ys.len())\n}\n";
+    same_trace("loop_floats", src, &[], BOTH);
+}
+
+/// The kernel `zip_scale` of the corpus of the two-wide float loops, whose stored list is too short: an earlier call of another function
+/// lies on the stack below the helper.
+#[test]
+fn a_store_after_deeper_calls_names_its_own_function() {
+    same_trace("zip_short", include_str!("lib/vec_loops.sq"), &["trap", "zip_y", "9", "2"], BOTH);
+}
+
+/// `insert`, `remove`, the two slices and the slice of a text, each two calls deep.
+#[test]
+fn the_other_helpers_that_trap() {
+    let src = "fn put(mut xs: List[Int], i: Int) {\n    xs.insert(i, 1)\n}\nfn take(mut xs: List[Int], i: Int) {\n    let _x = xs.remove(i)\n}\nfn part(xs: List[Int], i: Int) -> List[Int] {\n    xs[0..i]\n}\nfn word(s: Str, i: Int) -> Str {\n    s[0..i]\n}\nfn raw(s: Str, i: Int) -> Str {\n    s.byte_slice(0, i)\n}\nfn set(mut xs: List[Str], i: Int) {\n    xs[i] = \"b\"\n}\nfn main() {\n    let which = arg(0)\n    var xs = [1, 2, 3]\n    var ws = [\"a\"]\n    if which == \"insert\" {\n        put(mut xs, 9)\n    } else if which == \"remove\" {\n        take(mut xs, 9)\n    } else if which == \"slice\" {\n        print(part(xs, 9).len())\n    } else if which == \"str\" {\n        print(word(\"abc\", 9))\n    } else if which == \"byte\" {\n        print(raw(\"abc\", 9))\n    } else {\n        set(mut ws, 9)\n    }\n    print(xs.len() + ws.len())\n}\n";
+    for which in ["insert", "remove", "slice", "str", "byte", "set"] {
+        same_trace(&format!("helper_{which}"), src, &[which], BOTH);
+    }
+}
+
+/// The same for a list of structs kept inline (`--flat-lists`, where the store, `insert` and `remove` have helpers of their own).
+#[test]
+fn the_helpers_of_flat_lists() {
+    let src = "struct P { x: Int, y: Int }\nfn set(mut ps: List[P], i: Int) {\n    ps[i] = P { x: 3, y: 4 }\n}\nfn put(mut ps: List[P], i: Int) {\n    ps.insert(i, P { x: 3, y: 4 })\n}\nfn take(mut ps: List[P], i: Int) {\n    let p = ps.remove(i)\n    print(p.x)\n}\nfn field(mut ps: List[P], i: Int) {\n    ps[i].y = 9\n}\nfn main() {\n    let which = arg(0)\n    var ps = [P { x: 1, y: 2 }]\n    if which == \"set\" {\n        set(mut ps, 9)\n    } else if which == \"insert\" {\n        put(mut ps, 9)\n    } else if which == \"remove\" {\n        take(mut ps, 9)\n    } else {\n        field(mut ps, 9)\n    }\n    print(ps.len())\n}\n";
+    for which in ["set", "insert", "remove", "field"] {
+        same_trace(&format!("flat_{which}"), src, &[which], &[&["--flat-lists"], &["--flat-lists", "--no-opt"]]);
+    }
+}
+
+/// `out of memory` from a list of too great a capacity, after deeper calls that have left their return addresses on the stack: the trace
+/// names `f`, as the interpreter does.
+#[test]
+fn an_allocation_that_is_refused_names_its_function() {
+    let src = "fn deep(n: Int) -> Int {\n    if n == 0 { 0 } else { deep(n - 1) + 1 }\n}\nfn f(n: Int) -> Int {\n    let xs: List[Int] = List.with_capacity(n)\n    xs.len()\n}\nfn main() {\n    print(deep(9))\n    print(f(1 << 45))\n}\n";
+    same_trace("oom_capacity", src, &[], BOTH);
+}

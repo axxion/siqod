@@ -36,11 +36,6 @@ def norm(s):
     return s.replace("\r\n", "\n")
 
 
-def message(stderr):
-    """A trap's message without its call trace: the frames depend on what a pass inlined or left on the stack, not on what the program does."""
-    return "\n".join(line for line in stderr.split("\n") if not (line.startswith("  in ") or line == "  ..."))
-
-
 def run_cmd(cmd, cwd=None, env=None, timeout=120):
     try:
         p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
@@ -167,7 +162,7 @@ def main(argv):
                 os.remove(exe)
             except OSError:
                 pass
-            ok = (rrc == exp_rc and rout == exp_out and (exp_rc == 0 or message(rerr) == message(exp_err)))
+            ok = (rrc == exp_rc and rout == exp_out and (exp_rc == 0 or rerr == exp_err))
             detail = "ok" if ok else f"exit={rrc} (want {exp_rc})"
             return ok, last_pass, last_fn, applied, total, detail
 
