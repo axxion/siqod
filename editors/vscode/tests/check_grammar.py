@@ -107,7 +107,11 @@ if len(lexer_kw) < 40:
 
 def str_list(text, header):
     body = fn_body(text, header)
-    return re.findall(r'"([^"]+)"', body[body.index("["):])
+    body = body[body.index("{") + 1:].strip()
+    if re.fullmatch(r"[A-Z_]+", body):  # the list is a constant of the same file
+        const = re.search(r"^(?:pub )?const " + body + r"\s*:[^=]*=\s*(\[[^\]]*\])", text, re.M)
+        body = const.group(1) if const else ""
+    return re.findall(r'"([^"]+)"', body[body.find("["):])
 
 
 lists = {
