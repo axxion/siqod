@@ -160,6 +160,8 @@ pub exports:List[Int]
 marks:List[(Int,Str,Int)]
 // The item of the `@naked` function whose body is being lowered (its `asm` texts name functions of its module), else -1 (9.637).
 naked_item:Int
+// In `json.struct_from` and `json.struct_read` of the library (`reflect_for`).
+tests_itself:Bool
 pub instances:Map[Str,Int]
 // The key of each reserved instance, to find it again.
 pub inst_keys:Map[Int,InstKey]
@@ -173,6 +175,8 @@ pub cmp_fns:Map[Str,Int]
 pub comptimes:List[(Int,Int,Int)]
 // The `test` and `prop` blocks, in the order of the program.
 pub tests:List[TestInfo]
+// The `invariant check of T` functions of the generated inputs: kept like the tests they serve.
+pub checks:List[Int]
 pub fs:Fs
 // Set when something the port does not handle yet was met.
 pub unsupported:Bool
@@ -359,7 +363,7 @@ Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),va
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],naked_item:-1,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,many_name:"",inst_counts:Map.new(),no_simd:false,proved:Map.new(),built:Map.new(),invs:contracts.invariants_of(ck),os_windows:false,os_macos:false,os_linux:false,cover_all:false,prove_all:false,skip_tests:false,noalloc_closures:[],src:"",parts:[],nl:[],nl_done:false,cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
+Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],naked_item:-1,tests_itself:false,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],checks:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,many_name:"",inst_counts:Map.new(),no_simd:false,proved:Map.new(),built:Map.new(),invs:contracts.invariants_of(ck),os_windows:false,os_macos:false,os_linux:false,cover_all:false,prove_all:false,skip_tests:false,noalloc_closures:[],src:"",parts:[],nl:[],nl_done:false,cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
 }
 // Expressions nested in `e`, pre-order (`ast.walk`).
 fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
@@ -1187,6 +1191,19 @@ let bv=self.expr(base)
 let bt=self.vty(bv)
 let kv=self.expr(args[0])
 let start=self.default_value(vt)
+if invsites.holds(self.ck,self.invs,vt,[]){
+// The starting value of a missing key is seen by the operator: it is tested, only when the key is missing.
+let has=self.call_inherent(bt,"contains",[bv,kv],types.Ty.TBool)
+let there=self.new_block()
+let missing=self.new_block()
+self.term(sir.Term.TBranch(has,there,[],missing,[]))
+self.seal(missing)
+self.switch_to(missing)
+let _tested=self.default_in(vt,true)
+self.jump(there,[])
+self.seal(there)
+self.switch_to(there)
+}
 let slot=self.call_inherent_mut(base,bt,"slot",[bv,kv,start],types.Ty.TInt(types.IntTy.I64))
 let bv2=self.expr(base)
 let cur=self.call_inherent(bt,"slot_get",[bv2,slot],vt)
@@ -2829,41 +2846,128 @@ EnumKind(_)=>{}
 _=>{}
 }
 }
-// Holds the indexes of a place a call changes, so that the test after it looks at the same element.
-fn hold(mut self,place:ast.Expr){
-if self.contracts and not invsites.levels(self.ck,self.invs,[place]).is_empty(){
-for k in self.pre_index(place){
-self.fs.held.push(k)
-}
-}
-}
-// Check the invariants of a freshly built struct value, or of one that was changed.
-fn invariants(mut self,name:Str,fields:List[types.FieldDef],v:Int,lit:Int,written:List[invsites.Written]){
-if not self.contracts{
+// For the generator of `prop` and `fuzz` inputs (`props.sq`): a function `invariant check of T` (one parameter, a `T`, that
+// traps unless the invariants of `T` hold) for every struct type with invariants that a value of `t` may hold.
+fn invariant_checks(mut self,t:types.Ty,mut seen:List[Str]){
+let shown=self.ck.cx.show(t)
+if self.invs.is_empty()or seen.contains(shown)or seen.len()>64{
 return
 }
-var found:Opt[ast.StructDecl]=none
-for item in self.ck.cx.items{
-match item.kind{
-Struct(s)=>{
-if s.name.name==name and found.is_none(){
-found=some(s)
+seen.push(shown)
+match t{
+TTuple(ts)=>{
+for x in ts{
+self.invariant_checks(x,mut seen)
+}
+}
+TBuiltin(_,args)=>{
+for x in args{
+self.invariant_checks(x,mut seen)
+}
+}
+TAdt(id,args)=>{
+let def=self.ck.cx.adts[id]
+for x in args{
+self.invariant_checks(x,mut seen)
+}
+let map=self.adt_map(def,args)
+match def.kind{
+StructKind(fs)=>{
+for f in fs{
+self.invariant_checks(typeck.subst_map(f.ty,map),mut seen)
+}
+if self.invs.contains(def.name){
+let label="invariant check of {shown}"
+let fid=self.reserve(label)
+let saved=self.fs
+let unit=types.Ty.TUnit
+self.fs=new_fs(sir.new_func(label,[t],unit,[]),Map.new(),unit)
+let entry=self.fs.f.blocks[0].params[0]
+self.invariants(def.name,fs,entry,-1,[])
+let v=self.unit()
+self.ret(v)
+let f=self.finish_fn()
+self.fs=saved
+self.funcs.set(fid,f)
+self.checks.push(fid)
+}
+}
+EnumKind(vs)=>{
+for v in vs{
+for f in v.fields{
+self.invariant_checks(typeck.subst_map(f.ty,map),mut seen)
+}
+}
+}
 }
 }
 _=>{}
 }
 }
-let sd=match found{
-some(x)=>x
-none=>return
+// `json.broken(v)`: the message of the first invariant of the struct `v` that does not hold, else an empty text.
+fn broken_value(mut self,v:Int)->Int{
+let text=types.Ty.TStr
+var sname=""
+var fields:List[types.FieldDef]=[]
+match self.vty(v){
+TAdt(id,_)=>{
+let def=self.ck.cx.adts[id]
+match def.kind{
+StructKind(sfs)=>{
+sname=def.name
+fields=sfs
 }
-for k in 0..sd.invariants.len(){
-let inv=sd.invariants[k]
-if self.built.get(contracts.lit_key(lit,inv)).unwrap_or(false){
-continue
+EnumKind(_)=>{}
 }
-if not written.is_empty()and not invsites.touches(self.ck,inv,written){
-continue
+}
+_=>{}
+}
+let sd=self.struct_decl(sname)
+let count=match sd{
+some(x)=>x.invariants.len()
+none=>0
+}
+if count==0{
+return self.emit(sir.Inst.IConst(sir.Const.KStr("")),text)
+}
+let join=self.new_block()
+let out=self.fs.f.add_param(join,text)
+for k in 0..count{
+let c=self.invariant_cond(sd,fields,v,k)
+let ok_b=self.new_block()
+let fail=self.new_block()
+self.term(sir.Term.TBranch(c,ok_b,[],fail,[]))
+self.seal(ok_b)
+self.seal(fail)
+self.switch_to(fail)
+let m=self.emit(sir.Inst.IConst(sir.Const.KStr("invariant #{k + 1} of `{sname}`")),text)
+self.jump(join,[m])
+self.switch_to(ok_b)
+}
+let none_=self.emit(sir.Inst.IConst(sir.Const.KStr("")),text)
+self.jump(join,[none_])
+self.seal(join)
+self.switch_to(join)
+out
+}
+fn struct_decl(self,name:Str)->Opt[ast.StructDecl]{
+for item in self.ck.cx.items{
+match item.kind{
+Struct(s)=>{
+if s.name.name==name{
+return some(s)
+}
+}
+_=>{}
+}
+}
+none
+}
+// The value of invariant `k` of the struct value `v`.
+fn invariant_cond(mut self,sd:Opt[ast.StructDecl],fields:List[types.FieldDef],v:Int,k:Int)->Int{
+let inv=match sd{
+some(x)=>x.invariants[k]
+none=>return self.unit()
 }
 // Field names inside an invariant are locals bound by the resolver.
 for l in self.collect_locals(inv){
@@ -2885,7 +2989,35 @@ let x=self.emit(sir.Inst.IField(v,idx),fty)
 self.write(var_local(l),x)
 }
 }
-let c=self.expr(inv)
+self.expr(inv)
+}
+// Holds the indexes of a place a call changes, so that the test after it looks at the same element.
+fn hold(mut self,place:ast.Expr){
+if self.contracts and not invsites.levels(self.ck,self.invs,[place]).is_empty(){
+for k in self.pre_index(place){
+self.fs.held.push(k)
+}
+}
+}
+// Check the invariants of a freshly built struct value, or of one that was changed.
+fn invariants(mut self,name:Str,fields:List[types.FieldDef],v:Int,lit:Int,written:List[invsites.Written]){
+if not self.contracts{
+return
+}
+let found=self.struct_decl(name)
+let sd=match found{
+some(x)=>x
+none=>return
+}
+for k in 0..sd.invariants.len(){
+let inv=sd.invariants[k]
+if self.built.get(contracts.lit_key(lit,inv)).unwrap_or(false){
+continue
+}
+if not written.is_empty()and not invsites.touches(self.ck,inv,written){
+continue
+}
+let c=self.invariant_cond(some(sd),fields,v,k)
 self.check(c,"invariant #{k + 1} of `{name}` failed")
 }
 }
@@ -3061,6 +3193,11 @@ _=>none
 }
 // The `Default` value of a type, for `m[k] += d` on a missing key.
 fn default_value(mut self,t:types.Ty)->Int{
+self.default_in(t,false)
+}
+// `default_value` of a value the program sees (`T.default()`, `Array.zeroed`): every struct of it with invariants is tested as
+// at a literal (6.5c). A placeholder that is put back before the program looks is not.
+fn default_in(mut self,t:types.Ty,tested:Bool)->Int{
 match t{
 TInt(_)=>self.emit(sir.Inst.IConst(sir.Const.KInt(0)),t)
 TFloat(_)=>self.emit(sir.Inst.IConst(sir.Const.KFloat(0.0)),t)
@@ -3076,7 +3213,7 @@ self.emit(sir.Inst.IBuiltin("Bytes.of",[empty]),t)
 TTuple(ts)=>{
 var vs:List[Int]=[]
 for x in ts{
-vs.push(self.default_value(x))
+vs.push(self.default_in(x,tested))
 }
 self.emit(sir.Inst.ITuple(vs),t)
 }
@@ -3088,7 +3225,7 @@ match types.array_of(t){
 some(ar)=>{
 var vs:List[Int]=[]
 for _k in 0..ar.1{
-vs.push(self.default_value(ar.0))
+vs.push(self.default_in(ar.0,tested))
 }
 self.emit(sir.Inst.ITuple(vs),t)
 }
@@ -3106,9 +3243,13 @@ StructKind(sfs)=>{
 let map=self.adt_map(def,args)
 var vs:List[Int]=[]
 for f in sfs{
-vs.push(self.default_value(typeck.subst_map(f.ty,map)))
+vs.push(self.default_in(typeck.subst_map(f.ty,map),tested))
 }
-self.emit(sir.Inst.IStruct(id,vs),t)
+let v=self.emit(sir.Inst.IStruct(id,vs),t)
+if tested{
+self.invariants(def.name,sfs,v,-1,[])
+}
+v
 }
 _=>self.emit(sir.Inst.IBuiltin("Default.default",[]),t)
 }
@@ -4268,7 +4409,14 @@ if not builds{
 return self.unit()
 }
 match owner{
-TAdt(id,_)=>self.emit(sir.Inst.IStruct(id,parts),owner)
+TAdt(id,_)=>{
+let v=self.emit(sir.Inst.IStruct(id,parts),owner)
+// `json.struct_from` and `json.struct_read` test what they built themselves (`json.broken`), to return an error.
+if not self.tests_itself{
+self.check_value(v,-1,[])
+}
+v
+}
 _=>self.emit(sir.Inst.ITuple(parts),owner)
 }
 }
@@ -4322,7 +4470,11 @@ some(id)=>return some(self.emit(sir.Inst.IVariant(id,k,parts),t))
 none=>{}
 }
 match owner{
-TAdt(id,_)=>return some(self.emit(sir.Inst.IStruct(id,parts),t))
+TAdt(id,_)=>{
+let v=self.emit(sir.Inst.IStruct(id,parts),t)
+self.check_value(v,-1,[])
+return some(v)
+}
 _=>return some(x)
 }
 }
@@ -4370,6 +4522,9 @@ some(p)
 }
 // A call of a library function the compiler implements.
 fn intrinsic_fn(mut self,name:Str,vals:List[Int],t:types.Ty)->Int{
+if name=="json.broken"{
+return self.broken_value(vals[0])
+}
 if name=="json.to_value"or name=="json.from_at"or name=="json.read_at"{
 return self.json_call(name,vals,t)
 }
@@ -5418,7 +5573,7 @@ if bname=="Array.zeroed"{
 match types.array_of(t){
 some(ar)=>{
 var xs:List[Int]=[]
-let zero=self.default_value(ar.0)
+let zero=self.default_in(ar.0,true)
 for _k in 0..ar.1{
 xs.push(zero)
 }
@@ -5731,7 +5886,7 @@ let h2=self.emit(sir.Inst.IBin(sir.SBin.And,h,mask),int)
 return self.emit(sir.Inst.IBuiltin("I64.to",[h2]),t)
 }
 if tname=="Default"and name=="default"and vals.is_empty(){
-return self.default_value(t)
+return self.default_in(t,true)
 }
 self.emit(sir.Inst.IBuiltin("{tname}.{name}",vals),t)
 }
@@ -6998,8 +7153,16 @@ self.fs.ens=decl.ens
 self.defer_invariants(sig,decl,body,self_ty,func_params)
 let outer_naked=self.naked_item
 self.naked_item=-1
+let outer_tests=self.tests_itself
+self.tests_itself=false
 match key.f{
 FItem(ni)=>{
+let lib_json=match self.ck.cx.items[ni].origin{
+some(o)=>o=="json"
+none=>false
+}
+let short=decl.name.name.split(".").last().unwrap_or("")
+self.tests_itself=lib_json and(short=="struct_from"or short=="struct_read")
 if self.ck.cx.items[ni].attrs.any(|a|a.name.name=="naked"){
 self.naked_item=ni
 self.marks.push((id,"naked",0))
@@ -7009,6 +7172,7 @@ _=>{}
 }
 self.body(body,bind,decl.reqs)
 self.naked_item=outer_naked
+self.tests_itself=outer_tests
 var f=self.finish_fn()
 // A function of the program that says `!noalloc` (7.9b): the optimizer inlines what it calls by rules that do not depend on the rest
 // of the program, and `noalloc.sq` proves the code that is left. The mark carries the place of the name.
@@ -7208,6 +7372,12 @@ names.push(p.name.name)
 bind.push((var_local(lid),i))
 }
 _=>{}
+}
+}
+if t.is_prop or t.is_fuzz{
+var seen:List[Str]=[]
+for ty in tys{
+self.invariant_checks(ty,mut seen)
 }
 }
 let unit=types.Ty.TUnit
@@ -7522,6 +7692,9 @@ roots.push(x)
 for t in lw.tests{
 roots.push(t.fid)
 }
+for x in lw.checks{
+roots.push(x)
+}
 funcs=opt.run(funcs,lw.ck.cx,opt.ALL,roots)
 funcs=rc.insert(funcs,lw.ck.cx)
 noalloc.prove(funcs,src,codegen.pair_functions(lw.ck.cx,funcs,lw.main.unwrap_or(-1)))
@@ -7718,6 +7891,9 @@ roots.push(x)
 }
 for t in lw.tests{
 roots.push(t.fid)
+}
+for x in lw.checks{
+roots.push(x)
 }
 if passes&opt.FLAT!=0 and passes&opt.FLAT_TUPLES!=0{
 lw.ck.cx.flat_tuples=true

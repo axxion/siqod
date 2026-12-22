@@ -856,6 +856,8 @@ vkind:List[Int]
 vbool:List[Bool]
 atoms:Map[Str,Int]
 lenvars:Map[Int,Int]
+// The integer fields of the struct parameters whose invariants are facts (`invariant_facts`), by `local.field`.
+fields:Map[Str,Int]
 // Facts about the function's inputs that hold on every path: the range of each parameter, a length is not negative.
 base:List[F]
 ens:List[ast.Ensures]
@@ -1173,6 +1175,15 @@ if not self.goal and is_lit_of(self.ck,self.invs,e){
 return self.struct_lit(e,fields,mut st)
 }
 }
+Field{base,name}=>{
+let id=self.local_of(base)
+if id>=0{
+match self.fields.get("{id}.{name.name}"){
+some(v)=>return(Val.VI(lvar(v)),F.FTrue)
+none=>{}
+}
+}
+}
 Try(inner)=>{
 if not self.goal{
 // The value is unknown; where the operand is an error (or none) the function ends here, which is a path of its own (`step`).
@@ -1233,6 +1244,83 @@ _=>{}
 _=>{}
 }
 self.opaque(e,mut st)
+}
+// A struct parameter that cannot change keeps the invariants of its type for the whole function (every way a value comes to
+// exist upholds them, design §5): its integer fields are unknowns, and each invariant that is written in them is a fact. One that
+// says more than that is left out, so the function is `weak`: nothing is disproved from facts that are not all of them.
+fn invariant_facts(mut self,id:Int,sid:Int,pname:Str){
+let def=self.ck.cx.adts[sid]
+if not def.generics.is_empty()or not self.invs.contains(def.name){
+return
+}
+var given:Map[Str,Val]=Map.new()
+match def.kind{
+StructKind(fs)=>{
+for f in fs{
+match f.ty{
+TInt(k)=>{
+match int_range(k){
+some(_)=>{
+let v=self.fresh("{pname}.{f.name}",0,false)
+let _q=self.fields.insert("{id}.{f.name}",v)
+self.base.push(range_f(lvar(v),k))
+let _p=given.insert(f.name,Val.VI(lvar(v)))
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+EnumKind(_)=>{}
+}
+if given.is_empty(){
+return
+}
+self.weak=true
+var none_of:List[ast.Expr]=[]
+for inv in self.invs.get(def.name).unwrap_or(none_of){
+var env:Map[Int,Val]=Map.new()
+var whole=true
+for x in ast.walk(inv,[]){
+match x.kind{
+Ident(_)=>{
+let at=self.local_of(x)
+if at>=0{
+match given.get(self.ck.rlocals[at].name){
+some(v)=>{
+let _p=env.insert(at,v)
+}
+none=>whole=false
+}
+}
+}
+_=>{}
+}
+}
+if not whole{
+continue
+}
+self.goal=true
+self.unsup=false
+var c=St{env:env,hyps:[],todo:[],sub:false,divs:Map.new()}
+let r=self.eval(inv,mut c)
+self.goal=false
+match r.0{
+VB(g)=>{
+let conj=fand(r.1,g)
+if not self.unsup and not has_unk(conj){
+self.base.push(conj)
+for h in c.hyps{
+self.base.push(h)
+}
+}
+}
+_=>{}
+}
+}
+self.unsup=false
 }
 // A literal of a struct with invariants: the fields are computed, and each invariant is a goal with those values.
 fn struct_lit(mut self,e:ast.Expr,fields:List[ast.FieldInit],mut st:St)->(Val,F){
@@ -1595,6 +1683,10 @@ let _q=self.lenvars.insert(id,v)
 }
 }
 st.hyps.push(argd)
+// The callee's contracts name its own parameters: in a recursive call those are the caller's, whose field unknowns do not say
+// what the arguments hold.
+let own_fields=self.fields
+self.fields=Map.new()
 var oks:List[Bool]=[]
 for k in 0..f.reqs.len(){
 self.goal=true
@@ -1717,6 +1809,7 @@ let _q=self.lenvars.remove(sv.0)
 }
 }
 }
+self.fields=own_fields
 some((res,F.FTrue))
 }
 // One visit of a call for the report of the calls that can only fail: `fails` says this visit cannot satisfy clause `k`, `before` and
@@ -3469,7 +3562,7 @@ some(b)=>b
 none=>return FnOut{vs:out,sites:[],nproofs:0,badproofs:[],failing:[],built:[]}
 }
 let name=d.name.name
-var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,unsure:0,steps:0,scratch:0,exits:[],weak:false,defs:Map.new(),verify:verify,nproofs:0,badproofs:[],fname:"",what:"",calls:Map.new(),invs:invs,built:Map.new()}
+var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),fields:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,unsure:0,steps:0,scratch:0,exits:[],weak:false,defs:Map.new(),verify:verify,nproofs:0,badproofs:[],fname:"",what:"",calls:Map.new(),invs:invs,built:Map.new()}
 p.fname=name
 var reason=""
 if not d.generics.is_empty(){
@@ -3518,6 +3611,11 @@ if (b==types.BuiltinTy.List or b==types.BuiltinTy.Buf)and pr.mode==ast.ParamMode
 let v=p.fresh("{pr.name.name}.len()",0,false)
 let _q=p.lenvars.insert(id,v)
 p.base.push(mk_le(lsub(lconst(0),lvar(v))))
+}
+}
+TAdt(sid,_)=>{
+if pr.mode==ast.ParamMode.Borrow and not ck.rlocals[id].mutable{
+p.invariant_facts(id,sid,pr.name.name)
 }
 }
 _=>{}

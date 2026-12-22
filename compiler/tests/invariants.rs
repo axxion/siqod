@@ -208,3 +208,146 @@ fn a_call_in_the_place_leaves_nothing_proved() {
         assert!(codes(&f(" !nopanic")).contains(&"E0512".to_string()), "{change} {:?}", codes(&f(" !nopanic")));
     }
 }
+
+// ------------------------------------------------------------ 6.5c: every other way a struct comes to exist
+
+const P: &str = "struct A {\n    a: Int\n    invariant a > 0\n}\n";
+
+#[test]
+fn a_decoder_returns_an_error_for_a_value_that_breaks_an_invariant() {
+    // The one-pass reader, the reader over a parsed value (the spaces and the float send it there), a list, a field of another
+    // struct, TOML, and an invariant of the outer struct over the inner one.
+    let s = "use std.toml\nstruct J {\n    a: Int\n    invariant a > 0\n}\nstruct O {\n    j: J\n    max: Int\n    invariant j.a <= max\n}\n";
+    let main = "fn show[T: Json](r: Res[T, json.Err]) {\n    match r {\n        ok(v) => print(\"ok {v.to_json()}\")\n        err(e) => print(\"err {e}\")\n    }\n}\nfn main() {\n    match json.decode[J](\"\\{\\\"a\\\":0}\") {\n        ok(v) => print(v.a)\n        err(e) => print(\"{e}\".contains(\"invariant #1 of `J`\"))\n    }\n    match json.decode[J](\"\\{ \\\"a\\\" : -1.0 }\") {\n        ok(v) => print(v.a)\n        err(e) => print(\"{e}\".contains(\"invariant #1 of `J`\"))\n    }\n    match json.decode[List[J]](\"[\\{\\\"a\\\":1},\\{\\\"a\\\":0}]\") {\n        ok(v) => print(v.len())\n        err(e) => print(\"{e}\".contains(\"invariant #1 of `J`\"))\n    }\n    match json.decode[O](\"\\{\\\"j\\\":\\{\\\"a\\\":5},\\\"max\\\":4}\") {\n        ok(v) => print(v.max)\n        err(e) => print(\"{e}\".contains(\"invariant #1 of `O`\"))\n    }\n    match toml.decode[J](\"a = 0\") {\n        ok(v) => print(v.a)\n        err(_) => print(\"toml err\")\n    }\n    match json.decode[O](\"\\{\\\"j\\\":\\{\\\"a\\\":3},\\\"max\\\":4}\") {\n        ok(v) => print(v.j.a + v.max)\n        err(e) => print(\"{e}\")\n    }\n}\n";
+    let main = &main[main.find("fn main").unwrap()..];
+    expect(&format!("{s}{main}"), "true\ntrue\ntrue\ntrue\ntoml err\n7\n", None);
+}
+
+#[test]
+fn a_default_value_is_tested_like_a_literal() {
+    let d = "@derive(Default)\nstruct A {\n    a: Int\n    invariant a > 0\n}\n";
+    let bad = Some("invariant #1 of `A` failed");
+    expect(&format!("{d}fn main() {{\n    print(1)\n    let x: A = A.default()\n    print(x.a)\n}}\n"), "1\n", bad);
+    expect(&format!("{d}fn main() {{\n    print(1)\n    let x: Array[A, 2] = Array.zeroed()\n    print(x[0].a)\n}}\n"), "1\n", bad);
+    expect(&format!("{d}fn main() {{\n    print(1)\n    let o: Opt[A] = none\n    print(o.unwrap_or_default().a)\n}}\n"), "1\n", bad);
+    expect(&format!("{d}@derive(Default)\nstruct W {{\n    in_: A\n}}\nfn main() {{\n    print(1)\n    print(W.default().in_.a)\n}}\n"), "1\n", bad);
+    // A default that holds is made, and `!nopanic` refuses the call (it is tested when it runs).
+    let fine = "@derive(Default)\nstruct B {\n    a: Int\n    invariant a >= 0\n}\n";
+    expect(&format!("{fine}fn main() {{\n    print(B.default().a)\n}}\n"), "0\n", None);
+    let f = |b: &str| format!("{fine}fn f(){b} {{\n    let _x: B = B.default()\n}}\nfn main() {{\n    f()\n}}\n");
+    assert!(codes(&f(" !nopanic")).contains(&"E0512".to_string()), "{:?}", codes(&f(" !nopanic")));
+}
+
+#[test]
+fn a_layout_c_struct_has_no_invariant() {
+    let s = "@layout(c)\nstruct A {\n    a: Int\n    invariant a > 0\n}\nfn main() {}\n";
+    assert_eq!(codes(s), ["E0539"]);
+}
+
+/// `siq test --json` in a directory that stays, so that saved inputs are met again.
+fn run_tests(dir: &std::path::Path, src: &str) -> String {
+    std::fs::write(dir.join("t.sq"), src).unwrap();
+    let o = common::siq_in(dir, &["test", "t.sq"]);
+    o.stdout + &o.stderr
+}
+
+#[test]
+fn generated_and_shrunk_inputs_keep_the_invariants() {
+    // Every input of the property keeps them, nested ones too; and a failing input shrinks to the smallest valid value.
+    let s = "struct A {\n    a: Int\n    invariant a > 0\n}\nstruct R {\n    lo: Int\n    hi: Int\n    invariant lo < hi\n}\nstruct W {\n    xs: List[A]\n    o: Opt[R]\n    m: Map[Int, A]\n    invariant xs.len() < 4\n}\nstruct Big {\n    n: Int\n    invariant n > 100000\n}\nprop \"all\" (w: W, p: (A, R), g: List[Big]) {\n    for x in w.xs {\n        assert x.a > 0\n    }\n    assert w.xs.len() < 4\n    for x in w.m.values() {\n        assert x.a > 0\n    }\n    match w.o {\n        some(r) => assert r.lo < r.hi\n        none => {}\n    }\n    assert p.0.a > 0 and p.1.lo < p.1.hi\n    for b in g {\n        assert b.n > 100000\n    }\n}\nfn main() {}\n";
+    let r = common::tests(s);
+    assert!(r[0].ok, "{:?}", r[0].error);
+    assert_eq!(r[0].cases, Some(100));
+    let fail = "struct A {\n    a: Int\n    invariant a > 5\n}\nprop \"small\" (x: A, xs: List[A]) {\n    assert x.a < 0\n}\nfn main() {}\n";
+    let r = common::tests(fail);
+    let e = r[0].error.clone().unwrap_or_default();
+    assert!(e.contains("x = A { a: 6 }, xs = []"), "{e}");
+}
+
+#[test]
+fn an_invariant_no_value_can_keep_is_said() {
+    let s = "struct A {\n    a: Int\n    invariant a != a\n}\nprop \"never\" (x: A) {\n    assert false\n}\nfn main() {}\n";
+    let r = common::tests(s);
+    let e = r[0].error.clone().unwrap_or_default();
+    assert!(!r[0].ok && e.contains("cannot generate values of type `A`") && e.contains("invariant"), "{e}");
+}
+
+#[test]
+fn a_saved_input_that_breaks_an_invariant_is_refused() {
+    let dir = common::scratch("invariants-saved");
+    let prop = |bound: i64| format!("struct A {{\n    a: Int\n    invariant a > {bound}\n}}\nprop \"p\" (x: A) {{\n    assert x.a < 3\n}}\nfn main() {{}}\n");
+    let first = run_tests(&dir, &prop(0));
+    assert!(first.contains("saved: "), "{first}");
+    let again = run_tests(&dir, &prop(0));
+    assert!(again.contains("(saved input)"), "{again}");
+    // The invariant changes: the saved input is refused and the body does not run on it.
+    let stale = run_tests(&dir, &prop(1000));
+    assert!(stale.contains("a saved input breaks an `invariant`") && !stale.contains("x.a < 3"), "{stale}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fuzz_inputs_keep_the_invariants() {
+    let dir = common::scratch("invariants-fuzz");
+    let s = "struct A {\n    a: Int\n    invariant a > 1000\n}\nfuzz \"f\" (x: A, n: Int, y: A) {\n    assert x.a > 1000 and y.a > 1000\n}\nfn main() {}\n";
+    std::fs::write(dir.join("t.sq"), s).unwrap();
+    let o = common::siq_in(&dir, &["fuzz", "t.sq", "--runs", "300"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let t = common::siq_in(&dir, &["test", "t.sq"]);
+    assert_eq!(t.status, 0, "{}{}", t.stdout, t.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------ invariants as facts
+
+const F: &str = "struct F {\n    lo: Int\n    hi: Int\n    invariant lo >= 0 and lo <= hi and hi <= 1000\n}\n";
+
+fn verdicts(src: &str) -> Vec<String> {
+    let found = common::check_json(src);
+    let mut out = vec![];
+    for f in &found {
+        for c in f.get("contracts").and_then(|c| c.as_array()).into_iter().flatten() {
+            let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            out.push(format!("{} {}", s("fn"), s("status")));
+        }
+    }
+    out
+}
+
+#[test]
+fn an_invariant_is_a_fact_about_the_fields_of_a_borrowed_parameter() {
+    let f = "fn width(r: F) -> Int\n    ensures |w| w >= 0 and w <= 1000\n{\n    r.hi - r.lo\n}\n";
+    let need = "fn need(x: Int)\n    requires x >= 0\n{\n}\nfn pass(r: F) !nopanic {\n    need(r.lo)\n}\n";
+    let main = "fn main() {\n    let r = F { lo: 2, hi: 9 }\n    print(width(r))\n    pass(r)\n}\n";
+    let src = format!("{F}{f}{need}{main}");
+    expect(&src, "7\n", None);
+    let dir = common::program("t.sq", &src);
+    let o = common::siq_in(&dir, &["check", "--contracts", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(o.status == 0 && !o.stdout.contains("runtime"), "{}{}", o.stdout, o.stderr);
+    assert!(!codes(&src).contains(&"E0512".to_string()), "{:?}", codes(&src));
+}
+
+#[test]
+fn no_more_than_the_invariant_is_assumed() {
+    // A `mut` parameter, a claim the invariant does not give and a recursive call with its arguments exchanged stay tests (and a
+    // claim that fails is not named as disproved), and each stops the program that breaks it.
+    let cases = [
+        ("fn f(mut r: F) -> Int\n    ensures |w| w >= 0\n{\n    r.lo = 0 - 1\n    let x = r.lo\n    r.lo = 0\n    x\n}\nfn main() {\n    var r = F { lo: 0, hi: 1 }\n    print(f(mut r))\n}\n", "ensures"),
+        ("fn f(r: F) -> Int\n    ensures |w| w > 0\n{\n    r.hi - r.lo\n}\nfn main() {\n    print(f(F { lo: 3, hi: 3 }))\n}\n", "ensures"),
+        ("fn f(p: F, q: F, d: Int)\n    requires p.lo > 0\n{\n    if d > 0 {\n        f(q, p, d - 1)\n    }\n}\nfn main() {\n    f(F { lo: 5, hi: 9 }, F { lo: 0, hi: 9 }, 1)\n}\n", "requires"),
+    ];
+    for (body, kind) in cases {
+        let src = format!("{F}{body}");
+        expect(&src, "", Some(kind));
+    }
+}
+
+#[test]
+fn a_missing_key_and_a_reflected_struct_are_tested() {
+    let add = "@derive(Default)\nstruct A {\n    a: Int\n    invariant a > 0\n}\nimpl Add for A {\n    fn add(self, o: A) -> A {\n        A { a: self.a + o.a }\n    }\n}\n";
+    let bad = Some("invariant #1 of `A` failed");
+    expect(&format!("{add}fn main() {{\n    var m: Map[Str, A] = Map.new()\n    let _p = m.insert(\"k\", A {{ a: 1 }})\n    m[\"k\"] += A {{ a: 2 }}\n    print(m[\"k\"].a)\n    m[\"z\"] += A {{ a: 2 }}\n    print(9)\n}}\n"), "3\n", bad);
+    let built = "struct A {\n    a: Int\n    b: Int\n    invariant a > b\n}\nfn one[F: Json]() -> F {\n    json.decode[F](\"0\").unwrap()\n}\nfn zero[T: Json]() -> T {\n    comptime for f in type_info[T].fields {\n        one()\n    }\n}\nfn main() {\n    print(1)\n    let x: A = zero[A]()\n    print(x.a)\n}\n";
+    expect(built, "1\n", bad);
+}
