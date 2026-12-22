@@ -138,6 +138,17 @@ The places (`PLACES` in the script; `EFFECTS_PLACES=a,b` restricts a run): chain
 
 First results are in the Log of `docs/tasks.md` (9.166): the generator found the closure that outlives its fake (a closure written inside `with fs = fs.memory() { .. }` and called after the block ran the real file system while the checker said `main: none`); the rule is now in `effects.sq` (`hands_on`, `holds_fn`).
 
+## Type-level mutants: the progress test (`typemutants.py`, 9.26)
+
+The generator only writes programs that check, so it says nothing about what the checker lets through by mistake. `typemutants.py` damages a
+generated program in one place (two operands or arguments swapped, a literal or a type annotation of another type, a dropped `mut`, `own`,
+effect or `requires`, an added `own`, a value used again after `own`; every third seed starts from the annotated program of the second pass) and
+asks: if the checker accepts it, does it end in a value or in a documented trap, the same on the interpreter and natively? A verifier failure,
+`unreachable`, an internal message of the interpreter, a crash, a hang (other than a loop the mutant changed) or a difference is a finding, kept
+with its program in `DIR/findings`. `python typemutants.py --siq PATH --work DIR --seeds 1 600`; `show SEED KIND 0` prints one mutant. Cargo runs
+six seeds (`fuzz_diff`). Run of 2026-12-22 (Windows, seeds 1 to 600): 3,439 mutants, 639 accepted and run, 2,800 refused, no finding in the
+compiler.
+
 ## Grammar coverage of the generator
 
 `python compiler/tests/fuzz/gencov.py FIRST COUNT [--all]` makes the programs of a range of seeds and counts the pairs (parent kind, child kind): a

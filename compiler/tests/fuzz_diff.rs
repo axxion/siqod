@@ -111,6 +111,21 @@ fn generation_policies_are_deterministic_and_opt_stats_changes_no_output() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+/// 9.26: type-level mutants of generated programs (`fuzz/typemutants.py`): whatever the checker accepts ends in a value or in a documented
+/// trap, the same on the interpreter and natively.
+#[test]
+fn an_accepted_type_level_mutant_ends_in_a_value_or_a_documented_trap() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no python");
+        return;
+    };
+    let work = common::scratch("typemutants");
+    let o = Command::new(py).env("PYTHONUTF8", "1").current_dir(fuzz_dir()).arg("typemutants.py").arg("--siq").arg(common::siq()).arg("--work").arg(&work).args(["--seeds", "1", "6", "--per-seed", "10"]).output().unwrap();
+    let text = common::text(&o.stdout) + &common::text(&o.stderr);
+    assert!(o.status.success() && text.contains("ran ") && text.contains("refused "), "{text}");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// 9.64: the second pass of the generator (`fuzz/contracts.py`) gives the same annotated programs for the same seed (it observes
 /// one interpreter run, and that run is deterministic), and the programs have clauses.
 #[test]
