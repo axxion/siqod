@@ -249,8 +249,9 @@ fn a_u32_product_above_two_to_the_63_traps() {
 
 #[test]
 fn trivial_block_parameters_are_replaced() {
-    // `step` and `n` never change in the loop: they are block parameters that get themselves back.
-    let src = "fn f(n: Int, step: Int) -> Int {\n    var i = 0\n    var t = 0\n    while i < n {\n        t += step\n        i += 1\n    }\n    t\n}\npub fn main() -> Int {\n    f(3, 2)\n}\n";
+    // `m` and `s` are `var`s that the loop never changes: they are block parameters that get themselves back. (`lower`
+    // itself makes none for a parameter or a `let`, SP.10.)
+    let src = "fn f(n: Int, step: Int) -> Int {\n    var m = n\n    var s = step\n    var i = 0\n    var t = 0\n    while i < m {\n        t += s\n        i += 1\n    }\n    t\n}\npub fn main() -> Int {\n    f(3, 2)\n}\n";
     let header = |text: &str| text.lines().find(|l| l.starts_with("b1(")).unwrap().to_string();
     let plain = func(&sir(src, 0), "f");
     let fewer = func(&sir(src, opt::PARAMS | opt::DCE), "f");

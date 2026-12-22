@@ -78,9 +78,18 @@ pub self_ty:Opt[types.Ty]
 pub fn_name:Str
 pub defs:Map[Int,Int]
 pub var_ty:Map[Int,types.Ty]
-pub sealed:Map[Int,Bool]
-pub incomplete:Map[Int,List[(Int,Int)]]
+pub sealed:List[Bool]
+pub incomplete:List[List[(Int,Int)]]
 pub preds:List[List[Int]]
+// Count of blocks not yet sealed; when zero, a single-write variable needs no phi lookup.
+pub unsealed:Int
+// Single-definition fast path: maps variable -> its sole SSA value, or -1 once written more than once.
+pub single_val:Map[Int,Int]
+// Monotonic write counter and per-variable last write epoch, paired with `(entry_blk, epoch_before)` per
+// structured join block so `read_in` skips creating trivial block parameters across untouched `if`/`match` diamonds.
+pub write_epoch:Int
+pub var_epoch:Map[Int,Int]
+pub join_dom:List[(Int,Int)]
 pub loops:List[LoopCtx]
 pub defers:List[List[ast.Expr]]
 pub mut_vars:List[Int]
@@ -342,10 +351,11 @@ out=match_ty(a[i],b[i],out)
 }
 out
 }
+fn empty_func()->sir.Func{
+sir.new_func("",[],types.Ty.TUnit,[])
+}
 fn new_fs(f:sir.Func,subst:Map[Str,types.Ty],ret_ty:types.Ty)->Fs{
-var sealed:Map[Int,Bool]=Map.new()
-let _p=sealed.insert(0,true)
-Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),icache:Map.new(),nablocks:[],roots:[],whole:Map.new(),held:[]}
+Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:[true],incomplete:[[]],preds:[[]],unsealed:0,single_val:Map.new(),write_epoch:0,var_epoch:Map.new(),join_dom:[(-1,-1)],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),icache:Map.new(),nablocks:[],roots:[],whole:Map.new(),held:[]}
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
@@ -489,13 +499,60 @@ none=>{}
 out
 }
 // ------------------------------------------------------------ blocks and SSA
+// `Fs` contains enum fields so deep-place taking does not apply to `self.fs.*`; swap large
+// collections out of `self.fs` before mutating them so their reference count stays 1 (O(1) in place).
 fn new_block(mut self)->Int{
-self.fs.preds.push([])
-self.fs.f.new_block()
+var preds=self.fs.preds
+self.fs.preds=[]
+preds.push([])
+self.fs.preds=preds
+var sealed=self.fs.sealed
+self.fs.sealed=[]
+sealed.push(false)
+self.fs.sealed=sealed
+var inc=self.fs.incomplete
+self.fs.incomplete=[]
+inc.push([])
+self.fs.incomplete=inc
+var jd=self.fs.join_dom
+self.fs.join_dom=[]
+jd.push((-1,-1))
+self.fs.join_dom=jd
+self.fs.unsealed+=1
+var f=self.fs.f
+self.fs.f=empty_func()
+let b=f.new_block()
+self.fs.f=f
+b
+}
+fn add_param(mut self,b:Int,ty:types.Ty)->Int{
+var f=self.fs.f
+self.fs.f=empty_func()
+let p=f.add_param(b,ty)
+self.fs.f=f
+p
+}
+fn set_term(mut self,b:Int,t:Opt[sir.Term]){
+var f=self.fs.f
+self.fs.f=empty_func()
+var blk=f.blocks[b]
+blk.term=t
+f.blocks.set(b,blk)
+self.fs.f=f
+}
+fn defs_insert(mut self,k:Int,v:Int){
+var m=self.fs.defs
+self.fs.defs=Map.new()
+let _q=m.insert(k,v)
+self.fs.defs=m
 }
 fn emit(mut self,inst:sir.Inst,ty:types.Ty)->Int{
 let b=self.fs.cur
-self.fs.f.push(b,inst,ty)
+var f=self.fs.f
+self.fs.f=empty_func()
+let v=f.push(b,inst,ty)
+self.fs.f=f
+v
 }
 fn unit(mut self)->Int{
 self.emit(sir.Inst.IConst(sir.Const.KUnit),types.Ty.TUnit)
@@ -521,12 +578,18 @@ _=>{}
 }
 }
 let cur=self.fs.cur
+var preds=self.fs.preds
+self.fs.preds=[]
 for s in sir.term_successors(t){
-self.fs.preds[s].push(cur)
+var ps=preds[s]
+preds.set(s,[])
+ps.push(cur)
+preds.set(s,ps)
 }
-self.fs.f.blocks[cur].term=some(t)
+self.fs.preds=preds
+self.set_term(cur,some(t))
 let dead=self.new_block()
-self.fs.sealed.insert(dead,true)
+self.seal(dead)
 self.fs.cur=dead
 }
 fn jump(mut self,b:Int,args:List[Int]){
@@ -536,22 +599,112 @@ fn switch_to(mut self,b:Int){
 self.fs.cur=b
 }
 fn seal(mut self,b:Int){
-match self.fs.incomplete.remove(b){
-some(list)=>{
-for pair in list{
-self.add_operands(pair.0,b)
+if not self.fs.sealed[b]{
+var sealed=self.fs.sealed
+self.fs.sealed=[]
+sealed.set(b,true)
+self.fs.sealed=sealed
+self.fs.unsealed-=1
 }
+let list=self.fs.incomplete[b]
+if not list.is_empty(){
+var inc=self.fs.incomplete
+self.fs.incomplete=[]
+inc.set(b,[])
+self.fs.incomplete=inc
+let preds=self.fs.preds[b]
+if preds.is_empty(){
+return
+}
+// Collect all operand values per predecessor first, then extend each terminator's argument list
+// once so copy-on-write does not duplicate the argument list on every incomplete parameter.
+var per_pred:List[List[Int]]=[]
+for _p in preds{
+per_pred.push([])
+}
+for pair in list{
+for i in 0..preds.len(){
+let val=self.read_in(pair.0,preds[i])
+per_pred[i].push(val)
+}
+}
+for i in 0..preds.len(){
+let pred=preds[i]
+let extra=per_pred[i]
+let term_opt=self.fs.f.blocks[pred].term
+self.set_term(pred,none)
+match term_opt{
+some(t)=>{
+let next_t=match t{
+TJump(target,args)=>{
+if target==b{
+var a2=args
+for val in extra{
+a2.push(val)
+}
+sir.Term.TJump(target,a2)
+}else{
+sir.Term.TJump(target,args)
+}
+}
+TBranch(c,x,a,y,c2)=>{
+if x==b{
+var a2=a
+for val in extra{
+a2.push(val)
+}
+sir.Term.TBranch(c,x,a2,y,c2)
+}else if y==b{
+var c3=c2
+for val in extra{
+c3.push(val)
+}
+sir.Term.TBranch(c,x,a,y,c3)
+}else{
+sir.Term.TBranch(c,x,a,y,c2)
+}
+}
+other=>other
+}
+self.set_term(pred,some(next_t))
 }
 none=>{}
 }
-let _p=self.fs.sealed.insert(b,true)
+}
+}
+}
+fn is_immutable_local(self,v:Int)->Bool{
+if v<2 or v>=1000000000{
+return false
+}
+let l=v-2
+l<self.ck.rlocals.len()and not self.ck.rlocals[l].mutable
 }
 fn write(mut self,v:Int,val:Int){
 let ty=self.vty(val)
 if not self.fs.var_ty.contains(v){
-let _p=self.fs.var_ty.insert(v,ty)
+var vt=self.fs.var_ty
+self.fs.var_ty=Map.new()
+let _p=vt.insert(v,ty)
+self.fs.var_ty=vt
 }
-let _q=self.fs.defs.insert(dkey(v,self.fs.cur),val)
+self.fs.write_epoch+=1
+var ve=self.fs.var_epoch
+self.fs.var_epoch=Map.new()
+let _we=ve.insert(v,self.fs.write_epoch)
+self.fs.var_epoch=ve
+var sv=self.fs.single_val
+self.fs.single_val=Map.new()
+match sv.get(v){
+none=>{
+let _s=sv.insert(v,val)
+}
+some(_)=>{
+let _s=sv.insert(v,-1)
+}
+}
+self.fs.single_val=sv
+self.defs_insert(dkey(v,self.fs.cur),val)
 }
 fn read(mut self,v:Int)->Int{
 let b=self.fs.cur
@@ -562,58 +715,104 @@ match self.fs.defs.get(dkey(v,b)){
 some(x)=>return x
 none=>{}
 }
+if self.fs.sealed[b]and self.fs.preds[b].is_empty()and b!=0{
+let ty=self.fs.var_ty.get(v).unwrap_or(types.Ty.TError)
+var f=self.fs.f
+self.fs.f=empty_func()
+let val=f.values.len()
+f.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit)),at:0})
+var blk=f.blocks[b]
+blk.insts.insert(0,val)
+f.blocks.set(b,blk)
+self.fs.f=f
+self.defs_insert(dkey(v,b),val)
+return val
+}
+// A single-write variable needs no block parameters once no unsealed block can receive a backedge write,
+// and an immutable local can never be reassigned even while a loop header is still unsealed.
+match self.fs.single_val.get(v){
+some(sv)=>{
+if sv>=0 and(self.fs.unsealed==0 or self.is_immutable_local(v)){
+return sv
+}
+}
+none=>{}
+}
 let ty=self.fs.var_ty.get(v).unwrap_or(types.Ty.TError)
 var val=0
-if not self.fs.sealed.contains(b){
-let p=self.fs.f.add_param(b,ty)
-var list=self.fs.incomplete.get(b).unwrap_or([])
+if not self.fs.sealed[b]{
+let p=self.add_param(b,ty)
+var inc=self.fs.incomplete
+self.fs.incomplete=[]
+var list=inc[b]
+inc.set(b,[])
 list.push((v,p))
-let _i=self.fs.incomplete.insert(b,list)
+inc.set(b,list)
+self.fs.incomplete=inc
 val=p
 }else if self.fs.preds[b].len()==1{
 let p=self.fs.preds[b][0]
 val=self.read_in(v,p)
 }else if self.fs.preds[b].is_empty(){
 // Unreachable code: any value will do.
-val=self.fs.f.values.len()
-self.fs.f.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit)),at:0})
-self.fs.f.blocks[b].insts.insert(0,val)
+var f=self.fs.f
+self.fs.f=empty_func()
+val=f.values.len()
+f.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit)),at:0})
+var blk=f.blocks[b]
+blk.insts.insert(0,val)
+f.blocks.set(b,blk)
+self.fs.f=f
 }else{
-let p=self.fs.f.add_param(b,ty)
-let _d=self.fs.defs.insert(dkey(v,b),p)
+// If `b` is a structured `if`/`match` join and `v` was never written after its entry block,
+// `v` has the same value as at the entry block: skip emitting a trivial block parameter.
+let dom=self.fs.join_dom[b]
+if dom.0>=0 and self.fs.var_epoch.get(v).unwrap_or(0)<=dom.1{
+val=self.read_in(v,dom.0)
+}else{
+let p=self.add_param(b,ty)
+self.defs_insert(dkey(v,b),p)
 self.add_operands(v,b)
 val=p
 }
-let _e=self.fs.defs.insert(dkey(v,b),val)
+}
+self.defs_insert(dkey(v,b),val)
 val
 }
 fn add_operands(mut self,v:Int,b:Int){
 let preds=self.fs.preds[b]
 for pred in preds{
 let val=self.read_in(v,pred)
-match self.fs.f.blocks[pred].term{
+let term_opt=self.fs.f.blocks[pred].term
+self.set_term(pred,none)
+match term_opt{
 some(t)=>{
-match t{
+let next_t=match t{
 TJump(target,args)=>{
 if target==b{
 var a2=args
 a2.push(val)
-self.fs.f.blocks[pred].term=some(sir.Term.TJump(target,a2))
+sir.Term.TJump(target,a2)
+}else{
+sir.Term.TJump(target,args)
 }
 }
 TBranch(c,x,a,y,c2)=>{
 if x==b{
 var a2=a
 a2.push(val)
-self.fs.f.blocks[pred].term=some(sir.Term.TBranch(c,x,a2,y,c2))
+sir.Term.TBranch(c,x,a2,y,c2)
 }else if y==b{
 var c3=c2
 c3.push(val)
-self.fs.f.blocks[pred].term=some(sir.Term.TBranch(c,x,a,y,c3))
+sir.Term.TBranch(c,x,a,y,c3)
+}else{
+sir.Term.TBranch(c,x,a,y,c2)
 }
 }
-_=>{}
+other=>other
 }
+self.set_term(pred,some(next_t))
 }
 none=>{}
 }
@@ -1668,7 +1867,7 @@ if first{
 order=bs.map(|x|x.0)
 for x in bs{
 let ty=self.vty(x.1)
-let _p=self.fs.f.add_param(ok_b,ty)
+let _p=self.add_param(ok_b,ty)
 }
 first=false
 }
@@ -2044,7 +2243,7 @@ let header=self.new_block()
 let exit=self.new_block()
 let has_value=not self.is_unit(t)
 if has_value{
-let _p=self.fs.f.add_param(exit,t)
+let _p=self.add_param(exit,t)
 }
 self.jump(header,[])
 self.switch_to(header)
@@ -3078,7 +3277,7 @@ let bool_t=types.Ty.TBool
 let a=self.expr(lhs)
 let rb=self.new_block()
 let join=self.new_block()
-let p=self.fs.f.add_param(join,bool_t)
+let p=self.add_param(join,bool_t)
 if is_and{
 self.term(sir.Term.TBranch(a,rb,[],join,[a]))
 }else{
@@ -3416,13 +3615,15 @@ return if has_value{v}else{self.unit()}
 none=>{}
 }
 let c=self.expr(cond)
+let entry=self.fs.cur
+let w0=self.fs.write_epoch
 let tb=self.new_block()
 let eb=self.new_block()
 let join=self.new_block()
 let has_value=not self.is_unit(t)
 var p:Opt[Int]=none
 if has_value{
-p=some(self.fs.f.add_param(join,t))
+p=some(self.add_param(join,t))
 }
 self.term(sir.Term.TBranch(c,tb,[],eb,[]))
 self.seal(tb)
@@ -3438,6 +3639,10 @@ none=>ev=self.unit()
 }
 self.jump(join,if has_value{[ev]}else{[]})
 self.seal(join)
+var jd=self.fs.join_dom
+self.fs.join_dom=[]
+jd.set(join,(entry,w0))
+self.fs.join_dom=jd
 self.switch_to(join)
 match p{
 some(x)=>x
@@ -3446,12 +3651,14 @@ none=>self.unit()
 }
 fn match_(mut self,scrutinee:ast.Expr,arms:List[ast.Arm],t:types.Ty)->Int{
 let sv=self.expr(scrutinee)
+let entry=self.fs.cur
+let w0=self.fs.write_epoch
 let st=self.vty(sv)
 let join=self.new_block()
 let has_value=not self.is_unit(t)
 var p:Opt[Int]=none
 if has_value{
-p=some(self.fs.f.add_param(join,t))
+p=some(self.add_param(join,t))
 }
 for arm in arms{
 let next=self.new_block()
@@ -3474,6 +3681,10 @@ self.switch_to(next)
 // Exhaustiveness was checked; falling through is impossible.
 self.term(sir.Term.TUnreachable)
 self.seal(join)
+var jd=self.fs.join_dom
+self.fs.join_dom=[]
+jd.set(join,(entry,w0))
+self.fs.join_dom=jd
 self.switch_to(join)
 match p{
 some(x)=>x
@@ -4028,6 +4239,7 @@ let known=self.fs.var_ty.keys()
 match local{
 some(l)=>{
 let _r=self.fs.var_ty.remove(var_local(l))
+let _sv=self.fs.single_val.remove(var_local(l))
 self.write(var_local(l),info)
 let _x=self.fs.reflect_index.insert(l,k)
 }
@@ -4041,6 +4253,7 @@ parts.push(v)
 for key in self.fs.var_ty.keys(){
 if not known.contains(key){
 let _r=self.fs.var_ty.remove(key)
+let _sv=self.fs.single_val.remove(key)
 }
 }
 }
@@ -4136,7 +4349,7 @@ let c=self.emit(sir.Inst.IBin(sir.SBin.Eq,tag,kv),types.Ty.TBool)
 let yes=self.new_block()
 let no=self.new_block()
 let join=self.new_block()
-let p=self.fs.f.add_param(join,t)
+let p=self.add_param(join,t)
 self.term(sir.Term.TBranch(c,yes,[],no,[]))
 self.seal(yes)
 self.seal(no)
