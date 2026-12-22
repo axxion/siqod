@@ -15,14 +15,50 @@ OutOfMemory=>"out of memory"
 }
 }
 }
+// Test-only allocation budget state (9.895): two 64-bit words in a dedicated memo table
+// (`active` at +0, `remaining` bytes at +8). Only referenced when `Int.test_alloc_limit()`
+// folds to `true` (interpreter and native test builds); compiled out in production builds.
+@intrinsic
+pub(pkg) fn sys_alloc_budget_area()->Int!noalloc!nopanic
+@intrinsic
+pub(pkg) fn sys_alloc_budget_load(at:Int)->Int!noalloc!nopanic
+@intrinsic
+pub(pkg) fn sys_alloc_budget_store(at:Int,v:Int)!noalloc!nopanic
+@intrinsic
+pub(pkg) fn sys_alloc_budget_add(at:Int,n:Int)!noalloc!nopanic
+// Returns true and deducts `bytes` if no test allocation limit is active or enough budget remains;
+// returns false and leaves the budget as it was if the request exceeds it. Tasks share the budget: the bytes are taken with one
+// atomic step and given back when that step overdrew it, so what is granted never passes the budget.
+fn alloc_budget_take(bytes:Int)->Bool!noalloc!nopanic{
+let base=sys_alloc_budget_area()
+if sys_alloc_budget_load(base)==0{
+return true
+}
+let rem_at=base.wrap_add(8)
+if bytes>sys_alloc_budget_load(rem_at){
+return false
+}
+sys_alloc_budget_add(rem_at,0.wrap_sub(bytes))
+if sys_alloc_budget_load(rem_at)<0{
+sys_alloc_budget_add(rem_at,bytes)
+return false
+}
+true
+}
 impl[T]List[T]{
 /// An empty list with room for `n` elements.
 @intrinsic
 pub fn with_capacity(n:Int)->List[T]
-/// An empty list with room for `n` elements, or `err(AllocErr.CapacityOverflow)` when `n` is negative or at least 2^40. Honest only below 2^40: the allocator can still trap on a real out-of-memory (`AllocErr.OutOfMemory` is for a fallible allocator primitive that does not exist yet).
+/// An empty list with room for `n` elements, `err(AllocErr.CapacityOverflow)` when `n` is negative or at least 2^40, or `err(AllocErr.OutOfMemory)` when a test allocation limit (`std.testing.alloc_limit`) is exceeded. Below 2^40 a real OS out-of-memory in production builds can still trap.
 pub fn try_with_capacity(n:Int)->Res[List[T],AllocErr]!nopanic{
 if n<0 or n>=1099511627776{
 return err(AllocErr.CapacityOverflow)
+}
+if Int.test_alloc_limit(){
+let need=24.wrap_add(n.wrap_mul(8))
+if not alloc_budget_take(need){
+return err(AllocErr.OutOfMemory)
+}
 }
 ok(List.with_capacity(n))
 }
@@ -34,19 +70,32 @@ pub fn is_empty(self)->Bool!noalloc!nopanic
 /// Appends `item` at the end.
 @intrinsic
 pub fn push(mut self,item:T)
-/// Appends `x` at the end, or returns `err(AllocErr.CapacityOverflow)` at the 2^40 element limit. Honest only below 2^40: a real out-of-memory while the list grows still traps.
+/// Appends `x` at the end, `err(AllocErr.CapacityOverflow)` at the 2^40 element limit, or `err(AllocErr.OutOfMemory)` when a test allocation limit (`std.testing.alloc_limit`) is exceeded, leaving `self` unchanged. Below 2^40 a real OS out-of-memory in production builds can still trap.
 pub fn try_push(mut self,own x:T)->Res[(),AllocErr]!nopanic{
 if self.len()>=1099511627775{
 return err(AllocErr.CapacityOverflow)
 }
+if Int.test_alloc_limit(){
+if not alloc_budget_take(8){
+return err(AllocErr.OutOfMemory)
+}
+}
 self.push(x)
 ok(())
 }
-/// Appends every element of `other`, or returns `err(AllocErr.CapacityOverflow)` if the combined length would reach 2^40. Honest only below 2^40: a real out-of-memory while the list grows still traps.
+/// Appends every element of `other`, `err(AllocErr.CapacityOverflow)` if the combined length would reach 2^40, or `err(AllocErr.OutOfMemory)` when a test allocation limit (`std.testing.alloc_limit`) is exceeded, leaving `self` unchanged. Below 2^40 a real OS out-of-memory in production builds can still trap.
 pub fn try_extend(mut self,other:List[T])->Res[(),AllocErr]!nopanic{
 let n=other.len()
 if self.len()>=1099511627776.wrap_sub(n){
 return err(AllocErr.CapacityOverflow)
+}
+if Int.test_alloc_limit(){
+if n>0{
+let need=n.wrap_mul(8)
+if not alloc_budget_take(need){
+return err(AllocErr.OutOfMemory)
+}
+}
 }
 for x in other{
 self.push(x)
@@ -3952,6 +4001,10 @@ fn key_int[T](x:T)->Int
 // is compiled, and the result is the same either way. Only as the condition of an `if`.
 @intrinsic
 pub(pkg) fn simd_ok()->Bool
+// Whether test allocation limits (`std.testing.alloc_limit`, 9.895) are compiled into this build:
+// folded at lowering time to `false` in production builds (`siq build`) so production code has zero overhead.
+@intrinsic
+pub(pkg) fn test_alloc_limit()->Bool!noalloc!nopanic
 // Whether the build is for Windows, or for macOS (and not for the other systems): known when the program is lowered, like `simd_ok`, and only
 // as the condition of an `if`, so `std.window` compiles the backend of the system the program is for and no other.
 @intrinsic

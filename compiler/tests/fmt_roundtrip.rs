@@ -127,6 +127,31 @@ fn dyn_plugins_formats_cleanly_and_checks() {
     check_roundtrip(&tmp, "dyn_plugins", &src, false);
 }
 
+/// 9.896: `pub(pkg)` must keep a space before the following item keyword (`pub(pkg) fn`,
+/// `pub(pkg) struct`, etc.) so formatted standard-library files match `compiler/tests/primitives.rs`
+/// and formatting is idempotent whether the input had a space or not.
+#[test]
+fn pub_pkg_keeps_canonical_space() {
+    let tmp = common::scratch("fmt_pub_pkg");
+    let cases = [
+        (
+            "pub_pkg_spaced",
+            "pub(pkg) struct Boxed {\n    pub val: Int\n}\npub(pkg) enum Kind {\n    One\n}\npub(pkg) fn helper(x: Int) -> Int {\n    x + 1\n}\nfn main() {\n    let b = Boxed { val: helper(41) }\n    let _k = Kind.One\n    print(\"{b.val}\")\n}\n",
+        ),
+        (
+            "pub_pkg_glued",
+            "pub(pkg)struct Boxed{\npub val:Int\n}\npub(pkg)enum Kind{\nOne\n}\npub(pkg)fn helper(x:Int)->Int{\nx+1\n}\nfn main(){\nlet b=Boxed{val:helper(41)}\nlet _k=Kind.One\nprint(\"{b.val}\")\n}\n",
+        ),
+    ];
+    for (name, src) in cases {
+        check_roundtrip(&tmp, name, src, true);
+        let formatted = fs::read_to_string(tmp.join(format!("{name}.sq"))).unwrap();
+        assert!(formatted.contains("pub(pkg) struct Boxed{"), "{name}: unexpected layout:\n{formatted}");
+        assert!(formatted.contains("pub(pkg) enum Kind{"), "{name}: unexpected layout:\n{formatted}");
+        assert!(formatted.contains("pub(pkg) fn helper(x:Int)->Int{"), "{name}: unexpected layout:\n{formatted}");
+    }
+}
+
 /// Invalid syntax and invalid UTF-8 inputs must return a non-zero exit status without panicking.
 #[test]
 fn invalid_inputs_do_not_crash_fmt() {
