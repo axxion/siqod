@@ -119,7 +119,7 @@ impl Client {
         let r = self.read().expect("the server ended");
         if let Some(rec) = &mut self.rec {
             let n = rec.len() + 1;
-            rec.check(&format!("{n:03} {label}"), &r);
+            rec.check(&format!("{n:03} {label}"), &mask_spec_hash(&r));
         }
         r
     }
@@ -178,6 +178,12 @@ impl Drop for Client {
             let _ = self.child.wait();
         }
     }
+}
+
+/// The spec hash of the handshake as `*`: it changes with every edit of `spec/`, and the recording is not about it
+/// (`the_handshake_and_start_task_carry_version_editions_and_spec_hash` is).
+fn mask_spec_hash(reply: &str) -> String {
+    reply.replace(&common::spec_hash(), "sha256:*")
 }
 
 const BROKEN: &str = "fn f()->Int{\n\"a\"\n}\nprint(f())";
@@ -263,7 +269,7 @@ fn initialize_negotiates_the_version() {
 #[test]
 fn long_output_is_cut_with_a_hint_and_continues() {
     let mut c = Client::start(None);
-    let full = std::fs::read_to_string(common::root().join("spec/siqod.llms.md")).unwrap().replace("\r\n", "\n");
+    let full = common::siq_in(&common::root(), &["topic", "full"]).stdout;
     let mut got = String::new();
     let mut offset = 0;
     let mut pieces = 0;
@@ -582,7 +588,7 @@ fn a_compiler_that_traps_is_an_error_and_the_server_goes_on() {
         }
         // What needs no program is answered meanwhile.
         let (text, failed) = c.tool("topic", "{}");
-        assert!(!failed && text.starts_with("# Siqod core"), "{text}");
+        assert!(!failed && text.starts_with("siq ") && text.contains("# Siqod core"), "{text}");
         let (text, failed) = c.tool("api", "{\"target\":\"std.math\"}");
         assert!(!failed && text.contains("clamp"), "{text}");
         let (text, failed) = c.tool("explain", "{\"code\":\"E0430\"}");
@@ -599,7 +605,10 @@ fn a_compiler_that_traps_is_an_error_and_the_server_goes_on() {
 fn resources_are_the_topic_sheets_and_the_corpus() {
     let dir = common::scratch("mcp-res");
     let listing = common::siq_in(&dir, &["topic", "list"]).stdout;
-    let sheets: Vec<(&str, &str)> = listing.lines().map(|l| l.split_once(": ").unwrap()).collect();
+    let mut list_lines = listing.lines();
+    let pin = list_lines.next().expect("topic list pin line");
+    assert!(pin.starts_with("siq ") && pin.contains("spec: sha256:"), "{pin}");
+    let sheets: Vec<(&str, &str)> = list_lines.map(|l| l.split_once(": ").unwrap()).collect();
     assert!(sheets.len() > 20 && sheets[0].0 == "core", "{sheets:?}");
 
     // Without the corpus: the sheets, and nothing else.
@@ -669,7 +678,7 @@ fn resources_are_the_topic_sheets_and_the_corpus() {
 fn the_prompt_starts_a_task_with_the_core() {
     let dir = common::scratch("mcp-prompt");
     let core = common::siq_in(&dir, &["topic"]).stdout;
-    let net = common::siq_in(&dir, &["topic", "net"]).stdout;
+    let net = std::fs::read_to_string(common::root().join("spec/topics/net.md")).unwrap().replace("\r\n", "\n");
     let mut c = Client::start(None);
     let list = c.result("prompts/list", "{}");
     let prompts = list.get("prompts").unwrap().as_array().unwrap();
@@ -685,7 +694,7 @@ fn the_prompt_starts_a_task_with_the_core() {
     assert!(text.starts_with(&core) && text.contains("Task: Sum the arguments.") && !text.contains(&net), "the core, then the task");
     let got = c.result("prompts/get", "{\"name\":\"start-task\",\"arguments\":{\"task\":\"Serve.\",\"topics\":\"net, text\"}}");
     let text = got.get("messages").unwrap().as_array().unwrap()[0].get("content").unwrap().get("text").unwrap().as_str().unwrap().to_string();
-    let text_sheet = common::siq_in(&dir, &["topic", "text"]).stdout;
+    let text_sheet = std::fs::read_to_string(common::root().join("spec/topics/text.md")).unwrap().replace("\r\n", "\n");
     let (a, b, t) = (text.find(&net).unwrap(), text.find(&text_sheet).unwrap(), text.find("Task: Serve.").unwrap());
     assert!(text.starts_with(&core) && a < b && b < t, "the core, the sheets in the order asked, then the task");
     for (args, code) in [("{\"name\":\"start-task\"}", -32602), ("{\"name\":\"start-task\",\"arguments\":{\"task\":\"  \"}}", -32602), ("{\"name\":\"start-task\",\"arguments\":{\"task\":\"x\",\"topics\":\"nope\"}}", -32602), ("{\"name\":\"other\"}", -32602)] {
@@ -3041,4 +3050,48 @@ fn an_error_code_is_written_as_an_integer() {
     let bad = c.request("tools/call", "{\"name\":\"nope\",\"arguments\":{}}");
     assert!(bad.contains("\"code\":-32602") && !bad.contains("-32602.") && bad.contains("\"id\":"), "{bad}");
     assert_eq!(json::parse(&bad).unwrap().get("error").unwrap().get("code").unwrap().as_i64(), Some(-32602), "{bad}");
+}
+
+/// 9.123: `initialize`, `server/discover` and `start-task` carry the compiler version, edition list and spec hash,
+/// matching `siq version` and `siq topic`.
+#[test]
+fn the_handshake_and_start_task_carry_version_editions_and_spec_hash() {
+    let dir = common::scratch("mcp-pin");
+    let topic_core = common::siq_in(&dir, &["topic"]).stdout;
+    let pin_line = topic_core.lines().next().expect("topic pin line");
+    let spec_hash = pin_line.split("spec: ").nth(1).expect("pin line lacks spec hash");
+    assert!(spec_hash.starts_with("sha256:") && spec_hash.len() == 7 + 16, "bad spec hash: {spec_hash}");
+
+    let mut c = Client::start(None);
+    let init_raw = c.request("initialize", "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}");
+    let init = json::parse(&init_raw).unwrap();
+    let res = init.get("result").unwrap();
+    let ver = res.get("serverInfo").unwrap().get("version").unwrap().as_str().unwrap();
+    assert!(pin_line.starts_with(&format!("siq {ver} |")), "version mismatch: {ver} vs {pin_line}");
+    let meta = res.get("_meta").unwrap();
+    assert_eq!(meta.get("siq/specHash").and_then(|v| v.as_str()), Some(spec_hash), "initialize _meta lacks siq/specHash: {init_raw}");
+    let eds: Vec<&str> = meta.get("siq/editions").and_then(|v| v.as_array()).expect("initialize _meta lacks siq/editions").iter().map(|e| e.as_str().unwrap()).collect();
+    assert!(eds.contains(&"2027") && eds.contains(&"2028"), "unexpected editions: {eds:?}");
+    let cur = meta.get("siq/currentEdition").and_then(|v| v.as_str()).expect("initialize _meta lacks siq/currentEdition");
+    assert!(eds.contains(&cur), "currentEdition {cur} not in {eds:?}");
+
+    let disc_meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}";
+    let disc_raw = c.request("server/discover", &format!("{{{disc_meta}}}"));
+    let disc = json::parse(&disc_raw).unwrap();
+    let dmeta = disc.get("result").unwrap().get("_meta").unwrap();
+    assert_eq!(dmeta.get("siq/specHash").and_then(|v| v.as_str()), Some(spec_hash), "server/discover _meta lacks siq/specHash: {disc_raw}");
+    let deds: Vec<&str> = dmeta.get("siq/editions").and_then(|v| v.as_array()).expect("server/discover _meta lacks siq/editions").iter().map(|e| e.as_str().unwrap()).collect();
+    assert_eq!(deds, eds);
+    assert_eq!(dmeta.get("siq/currentEdition").and_then(|v| v.as_str()), Some(cur));
+
+    let prompt = c.result("prompts/get", "{\"name\":\"start-task\",\"arguments\":{\"task\":\"Echo hello.\"}}");
+    let text = prompt.get("messages").unwrap().as_array().unwrap()[0].get("content").unwrap().get("text").unwrap().as_str().unwrap();
+    assert!(text.starts_with(pin_line), "start-task does not start with pin line `{pin_line}`");
+    assert!(text.contains(spec_hash), "start-task lacks spec hash");
+    // `SKILL.md` is this prompt without the task.
+    let skill = common::siq_in(&dir, &["skill"]).stdout;
+    let (head, tail) = text.split_once("\n\n---\n\nTask: Echo hello.").expect(text);
+    assert!(skill.contains(head), "SKILL.md does not hold the head of the start-task prompt");
+    assert!(skill.trim_end().ends_with(tail.trim()), "SKILL.md does not end as the start-task prompt does");
+    c.finish();
 }

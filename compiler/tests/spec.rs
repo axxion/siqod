@@ -274,25 +274,28 @@ fn the_core_covers_the_reference_tasks() {
     assert!(missing.is_empty(), "the reference tasks use names the full reference documents but the core does not: {missing:?}");
 }
 
-/// `siq topic` prints the files, and the copy inside the compiler is current.
+/// `siq topic` prints the version/editions/spec-hash pin followed by the files, and the copy inside the compiler is current.
 #[test]
 fn siq_topic_prints_the_layers() {
     let dir = common::scratch("topic");
+    let pin = common::pin_line();
+    let pinned = |body: &str| format!("{pin}\n\n{body}");
     let core = spec("core.md");
     let o = common::siq_in(&dir, &["topic"]);
     assert_eq!(o.status, 0, "{}", o.stderr);
-    assert_eq!(o.stdout, core, "`siq topic` is not spec/core.md");
-    assert_eq!(common::siq_in(&dir, &["ctx", "topic"]).stdout, core);
-    assert_eq!(common::siq_in(&dir, &["ctx", "topic", "ui"]).stdout, spec("topics/ui.md"));
-    assert_eq!(common::siq_in(&dir, &["ctx", "ui"]).stdout, spec("topics/ui.md"));
+    assert_eq!(o.stdout, pinned(&core), "`siq topic` is not pinned spec/core.md");
+    assert_eq!(common::siq_in(&dir, &["ctx", "topic"]).stdout, pinned(&core));
+    assert_eq!(common::siq_in(&dir, &["ctx", "topic", "ui"]).stdout, pinned(&spec("topics/ui.md")));
+    assert_eq!(common::siq_in(&dir, &["ctx", "ui"]).stdout, pinned(&spec("topics/ui.md")));
     let full = common::siq_in(&dir, &["topic", "full"]);
-    assert_eq!(full.stdout, spec("siqod.llms.md"));
+    assert_eq!(full.stdout, pinned(&spec("siqod.llms.md")));
     let list = common::siq_in(&dir, &["topic", "list"]);
     assert_eq!(list.status, 0);
+    assert_eq!(list.stdout.lines().next(), Some(pin.as_str()), "`siq topic list` lacks the pin header");
     for (name, text) in topics() {
         let o = common::siq_in(&dir, &["topic", &name]);
         assert_eq!(o.status, 0, "{name}: {}", o.stderr);
-        assert_eq!(o.stdout, text, "`siq topic {name}` is not spec/topics/{name}.md; run `siq topicsrc spec selfhost/src/topicsrc.sq`");
+        assert_eq!(o.stdout, pinned(&text), "`siq topic {name}` is not pinned spec/topics/{name}.md; run `siq topicsrc spec selfhost/src/topicsrc.sq`");
         assert!(list.stdout.lines().any(|l| l.starts_with(&format!("{name}: "))), "`siq topic list` lacks {name}");
     }
     let bad = common::siq_in(&dir, &["topic", "nonsense"]);
@@ -305,4 +308,63 @@ fn siq_topic_prints_the_layers() {
     let want = std::fs::read_to_string(&out).unwrap().replace("\r\n", "\n");
     let have = std::fs::read_to_string(common::root().join("selfhost/src/topicsrc.sq")).unwrap().replace("\r\n", "\n");
     assert!(want == have, "selfhost/src/topicsrc.sq is not spec/; run `siq topicsrc spec selfhost/src/topicsrc.sq`");
+}
+
+/// 9.123: the first lines of `llms.txt` hold the compiler version, edition list and spec hash; stale values fail this test.
+#[test]
+fn llms_txt_is_pinned_to_version_editions_and_spec_hash() {
+    let pin = common::pin_line();
+    let llms = std::fs::read_to_string(common::root().join("llms.txt")).unwrap().replace("\r\n", "\n");
+    let head: Vec<&str> = llms.lines().take(5).collect();
+    assert!(head.contains(&pin.as_str()), "the first lines of llms.txt do not hold `{pin}`:\n{}", head.join("\n"));
+}
+
+/// 9.123: changing one topic sheet changes the spec hash emitted by `siq topicsrc`.
+#[test]
+fn changing_a_topic_sheet_changes_the_spec_hash() {
+    let dir = common::scratch("spec-hash-change");
+    let spec_copy = dir.join("spec");
+    let topics_copy = spec_copy.join("topics");
+    std::fs::create_dir_all(&topics_copy).unwrap();
+    std::fs::copy(common::root().join("spec/core.md"), spec_copy.join("core.md")).unwrap();
+    std::fs::copy(common::root().join("spec/siqod.llms.md"), spec_copy.join("siqod.llms.md")).unwrap();
+    for (name, _) in topics() {
+        std::fs::copy(common::root().join(format!("spec/topics/{name}.md")), topics_copy.join(format!("{name}.md"))).unwrap();
+    }
+    let extract_hash = |path: &std::path::Path| -> String {
+        let src = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let after = src.split("pub fn hash()->Str{\n\"").nth(1).expect("topicsrc.sq lacks pub fn hash()->Str");
+        after.split('"').next().unwrap().to_string()
+    };
+    let out1 = dir.join("topicsrc1.sq");
+    let g1 = common::siq_in(&dir, &["topicsrc", spec_copy.to_str().unwrap(), out1.to_str().unwrap()]);
+    assert_eq!(g1.status, 0, "{}", g1.stderr);
+    let h1 = extract_hash(&out1);
+    assert_eq!(h1, common::spec_hash(), "topicsrc hash differs from canonical spec_hash");
+
+    // Mutate one topic sheet and verify the hash changes.
+    let err_sheet = topics_copy.join("errors.md");
+    let mut text = std::fs::read_to_string(&err_sheet).unwrap();
+    text.push_str("\n");
+    std::fs::write(&err_sheet, text).unwrap();
+    let out2 = dir.join("topicsrc2.sq");
+    let g2 = common::siq_in(&dir, &["topicsrc", spec_copy.to_str().unwrap(), out2.to_str().unwrap()]);
+    assert_eq!(g2.status, 0, "{}", g2.stderr);
+    let h2 = extract_hash(&out2);
+    assert_ne!(h1, h2, "changing one topic sheet did not change the spec hash: {h1}");
+}
+
+/// 9.123: `SKILL.md` at the repository root is generated by `siq skill` from the `start-task` prompt, never written by hand.
+#[test]
+fn skill_md_is_generated_from_start_task() {
+    let dir = common::scratch("skill-gen");
+    let pin = common::pin_line();
+    let o = common::siq_in(&dir, &["skill"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    assert!(o.stdout.starts_with("---\nname: siqod\n"), "SKILL.md lacks YAML frontmatter:\n{}", &o.stdout[..o.stdout.len().min(200)]);
+    assert!(o.stdout.contains(&pin), "SKILL.md lacks pin header `{pin}`");
+    assert!(o.stdout.contains(&spec("core.md")), "SKILL.md lacks spec/core.md");
+    assert!(o.stdout.contains("Write the program in Siqod."), "SKILL.md lacks start-task instructions");
+    let on_disk = std::fs::read_to_string(common::root().join("SKILL.md")).expect("SKILL.md missing at repo root; run `siq skill SKILL.md`").replace("\r\n", "\n");
+    assert_eq!(on_disk, o.stdout, "SKILL.md is stale; run `siq skill SKILL.md`");
 }

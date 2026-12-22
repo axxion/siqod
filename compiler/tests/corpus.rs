@@ -231,8 +231,9 @@ fn llms_text(all: &[Entry]) -> String {
     let n = |g: &str| all.iter().filter(|e| e.group == g).count();
     let mut topics: Vec<String> = std::fs::read_dir(root().join("spec/topics")).unwrap().map(|e| e.unwrap().path().file_stem().unwrap().to_string_lossy().to_string()).collect();
     topics.sort();
-    let mut s = String::from(
-        "# Siqod\n\n> Siqod is a statically typed systems language that models write: no null, no exceptions, no implicit conversions, effects in signatures, and a compiler that answers every error with a machine-applicable fix. One binary (`siq`) is compiler, linker, formatter, test runner, language server and tool server for agents.\n\nWrite Siqod from the core below; fetch a topic sheet only when the task needs it. Check every program with `siq check --json FILE` and apply `siq fix`.\n\n## Language reference, in layers\n\n- [Core](spec/core.md): the language in about 1,300 tokens; `siq topic` prints it\n- [Full reference](spec/siqod.llms.md): everything in one document; `siq topic full`\n",
+    let pin = common::pin_line();
+    let mut s = format!(
+        "# Siqod\n\n{pin}\n\n> Siqod is a statically typed systems language that models write: no null, no exceptions, no implicit conversions, effects in signatures, and a compiler that answers every error with a machine-applicable fix. One binary (`siq`) is compiler, linker, formatter, test runner, language server and tool server for agents.\n\nWrite Siqod from the core below; fetch a topic sheet only when the task needs it. Check every program with `siq check --json FILE` and apply `siq fix`.\n\n## Language reference, in layers\n\n- [Core](spec/core.md): the language in about 1,300 tokens; `siq topic` prints it\n- [Full reference](spec/siqod.llms.md): everything in one document; `siq topic full`\n",
     );
     for t in &topics {
         s.push_str(&format!("- [Topic: {t}](spec/topics/{t}.md): `siq topic {t}`\n"));
