@@ -143,8 +143,9 @@ fn sweep<'a>(tag: &str, jobs: Vec<(usize, &'a str, &'a str)>, probe: impl Fn(usi
                 };
                 let Some(&(i, a, b)) = jobs.get(k) else { break };
                 let (label, imports, stmt, kind, a, b) = probe(i, a, b);
-                let body = stmt.replace("%A", a).replace("%B", b);
-                let src = format!("{imports}\nfn main() {{\n  {body}\n  print(\"ok\")\n}}\n");
+                // A value passes through `hide`, so the call stays one for the run time: a literal that fails a `requires` is refused at compile time (E0518).
+                let body = stmt.replace("%A", &format!("hide({a})")).replace("%B", &format!("hide({b})"));
+                let src = format!("{imports}\nfn hide(x: Int) -> Int {{\n  x\n}}\nfn main() {{\n  {body}\n  print(\"ok\")\n}}\n");
                 let f = dir.join("p.sq");
                 std::fs::write(&f, src).unwrap();
                 let o = common::siq_in(&dir, &["run", "p.sq"]);
