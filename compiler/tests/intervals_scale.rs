@@ -62,16 +62,17 @@ fn liveness_grows_with_the_size_of_the_function() {
     assert!(large < 3.0 * small.max(20.0), "intervals: {small} ms at 800, {large} ms at 1600");
 }
 
-/// The same with a loop: the sets of the values that are live around it were blocks times values (a factor of 3.6 for each doubling, 9.421); the loops
-/// give the hulls now, so the time grows with the size of the function. The sizes are 800 and 1,600 groups (9.421 asked for 1,600 and 3,200): the
-/// pass `lower` before the code generator is more than linear in a loop with this many live values (400 groups 2 s, 800 12 s, 1,600 90 s on one
-/// machine, a task of the Speed phase), so 3,200 groups did not finish within the limit of the test on a loaded machine; the step under test
-/// is still measured at two sizes, and the least of two runs each is read.
+/// The same with a loop: the sets of the values that are live around it were blocks times values (a factor of 3.6 for each doubling, 9.421), and
+/// after the loops gave the hulls the search for the calls that a value crosses still went from each read back to its definition (SP.10: 3.1, 11 and
+/// 49 ms at 400, 800 and 1,600 groups, a factor of 4.4 for the last doubling; 1.6, 3.9 and 8.9 ms since). The sizes are 800 and 1,600 groups: from
+/// 1,600 to 3,200 the step grows by about 3 times also without a loop (cause not measured), which leaves no room under the bound. The two sizes take
+/// turns and the least of five runs each is read; the floor of 10 ms is small enough that the old times (11 and 49 ms) fail.
 #[test]
 fn liveness_with_a_loop_grows_with_the_size_of_the_function() {
-    let small = intervals_ms_of("intervals-scale-loop-1", &program_with_loop(800), 2);
-    let large = intervals_ms_of("intervals-scale-loop-2", &program_with_loop(1600), 2);
-    // Measured: 3.2 ms at 400, 11 ms at 800 and about 40 ms at 1,600 (a factor of 3.4 for each doubling, with the compiler before the extraction too), and up to
-    // twice that on a machine at full load: the bound of 5 and the floor of 30 ms let that pass and still catch a cubic growth (8 for each doubling).
-    assert!(large < 5.0 * small.max(30.0), "intervals with a loop: {small} ms at 800, {large} ms at 1600");
+    let (mut small, mut large) = (f64::MAX, f64::MAX);
+    for _ in 0..5 {
+        small = small.min(intervals_ms_of("intervals-scale-loop-1", &program_with_loop(800), 1));
+        large = large.min(intervals_ms_of("intervals-scale-loop-2", &program_with_loop(1600), 1));
+    }
+    assert!(large < 3.0 * small.max(10.0), "intervals with a loop: {small} ms at 800, {large} ms at 1600");
 }
