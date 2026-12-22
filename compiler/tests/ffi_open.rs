@@ -35,6 +35,18 @@ fn an_access_outside_the_image_traps() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The test of a range does not add to the offset: near the end of `Int` it overflowed and stopped with "integer overflow" instead of
+/// saying that the access is outside, in `ffi.Image` and in the interpreter's memory.
+#[test]
+fn an_access_near_the_end_of_int_is_outside() {
+    let image = "use std.ffi\nfn main() !stdio !unsafe {\n    let img = ffi.Image.new(8)\n    print(img.u8(9223372036854775807))\n}\n";
+    let trap = common::interp(image).unwrap_err();
+    assert!(trap.contains("are outside an image of 8"), "{trap}");
+    let memory = "fn main() !stdio !unsafe {\n    unsafe {\n        let a: Ptr[Int] = Ptr.alloc(1)\n        a.write(1)\n        let p: Ptr[Int] = Ptr.from_addr(9223372036854775804)\n        print(p.read())\n    }\n}\n";
+    let trap = common::interp(memory).unwrap_err();
+    assert!(trap.contains("invalid memory access"), "{trap}");
+}
+
 fn contains(haystack: &[u8], needle: &str) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
