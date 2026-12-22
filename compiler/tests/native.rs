@@ -974,10 +974,11 @@ fn chosen_default_of_an_enum() {
     assert_eq!(out, "B B S { e: B, p: P { n: 100 }, t: (B, 0) } (B, P { n: 100 })\n{\"a\": P { n: 103 }} {\"b\": A} 0\n");
 }
 
-/// 2.7b1b: reads without a bounds test behind `len >= k`.
+/// 2.7b1b, 2.7b1c: reads without a bounds test behind `len >= k` and writes without an owner test behind a `push`.
 #[test]
-fn unchecked_probes() {
+fn unchecked_probes_and_unique_lists() {
     same("masked-probe", include_str!("lib/masked_probe.sq"));
+    same("unique-lists", include_str!("lib/unique_lists.sq"));
 }
 
 /// `List[Int].sort` is a radix sort for long lists: negative numbers, constant digits, extreme values.
