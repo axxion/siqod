@@ -1,0 +1,447 @@
+//! 7.8a: `--sim` for native programs, wasm programs, and `siq test --sim --native`.
+//! Same seed -> same run; trace hash must equal the interpreter's.
+
+mod common;
+
+use common::{Out, root, siq_in};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn sim_dir() -> PathBuf {
+    root().join("compiler").join("tests").join("sim")
+}
+
+fn examples_sim() -> PathBuf {
+    root().join("examples").join("sim")
+}
+
+fn wasm_runner() -> Option<Vec<String>> {
+    if let Ok(cmd) = std::env::var("SIQOD_WASMTIME") {
+        return Some(cmd.split_whitespace().map(String::from).collect());
+    }
+    let works = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
+    if works("wasmtime") {
+        return Some(
+            ["wasmtime", "-W", "max-wasm-stack=67108864", "--env", "SIQ_SIM_SEED", "--env", "SIQ_SIM_CLEAN", "--env", "SIQ_SIM_RACE"]
+                .map(String::from)
+                .to_vec(),
+        );
+    }
+    if works("node") {
+        let script = root().join("compiler/tests/wasm_node.mjs");
+        return Some(vec!["node".into(), "--no-warnings".into(), script.to_string_lossy().into_owned()]);
+    }
+    None
+}
+
+fn run_cmd(prog: &Path, envs: &[(&str, &str)]) -> Out {
+    let mut c = Command::new(prog);
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    let o = c.output().unwrap();
+    Out {
+        status: o.status.code().unwrap_or(-1),
+        stdout: common::text(&o.stdout).replace("\r\n", "\n"),
+        stderr: common::text(&o.stderr).replace("\r\n", "\n"),
+    }
+}
+
+fn run_wasm(module: &Path, envs: &[(&str, &str)]) -> Option<Out> {
+    let runner = wasm_runner()?;
+    let mut c = Command::new(&runner[0]);
+    for a in &runner[1..] {
+        c.arg(a);
+    }
+    c.arg(module);
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    let o = c.output().unwrap();
+    Some(Out {
+        status: o.status.code().unwrap_or(-1),
+        stdout: common::text(&o.stdout).replace("\r\n", "\n"),
+        stderr: common::text(&o.stderr).replace("\r\n", "\n"),
+    })
+}
+
+fn hash_from_json(out: &str) -> String {
+    out.split("\"hash\":\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Native standalone program exercising tasks, virtual clock (monotonic + wall + sleep),
+/// seeded randomness, `fs.memory()`, `net.fake`, `sim.pick`/`sim.chance`, and trace hash.
+const NATIVE_PROG: &str = r#"use std.fs
+use std.net
+use std.rand
+use std.sim
+use std.task
+use std.time
+
+fn hex8(n:Int)->Str{
+var t=n.hex()
+while t.byte_len()<8{
+t="0{t}"
+}
+t
+}
+fn hex16(h:Int)->Str{
+"{hex8((h>>32)&4294967295)}{hex8(h&4294967295)}"
+}
+
+fn work(log:Shared[List[Str]],name:Str,t0:time.Instant)!async!time{
+for i in 0..3{
+task.yield_now()
+task.sleep(3)
+let at=time.elapsed(t0).millis()
+log.lock(|mut l|l.push("{name}{i}@{at}"))
+}
+}
+
+fn run_sim()->Str!async!time!fs!net!rand{
+let t0=time.now()
+let w0=time.unix_millis()
+let log:Shared[List[Str]]=Shared.new([])
+task.scope(|s|{
+for name in["a","b","c"]{
+let _h=s.spawn(||work(log,name,t0))
+}
+})
+var faults=""
+with fs=fs.memory(){
+for i in 0..8{
+match fs.write_text("f{i}","hello world"){
+ok(_)=>match fs.read_text("f{i}"){
+ok(t)=>faults="{faults}{t.byte_len()%10}"
+err(_)=>faults="{faults}r"
+}
+err(_)=>faults="{faults}W"
+}
+}
+}
+var calls=""
+with net=net.fake([("h:1",|q|"re:{q}")]){
+for _i in 0..8{
+match net.connect("h",1){
+ok(c)=>{
+let _w=c.write("hi")
+match c.read(){
+ok(t)=>calls="{calls}{t.byte_len()}"
+err(_)=>calls="{calls}x"
+}
+}
+err(e)=>calls="{calls}{e}"
+}
+}
+}
+let r=rand.hex(6)
+let picks=[sim.pick(100),sim.pick(100),sim.pick(100)]
+let ch=[sim.chance(2),sim.chance(2),sim.chance(2)]
+let ms=time.elapsed(t0).millis()
+let h=if sim.active(){hex16(sim.draw(-3))}else{"none"}
+let ent=if sim.active(){sim.draw(-4)}else{-1}
+"{log.get().join(" ")} | {faults} | {calls} | {r} | {picks} | {ch} | active {sim.active()} | faults {sim.faults()} | w0 {w0} | {ms} ms | hash {h} | entries {ent}"
+}
+
+fn main(){
+print(run_sim())
+}
+
+test "check"{
+let s=run_sim()
+assert false,"OUT:{s}"
+}
+"#;
+
+/// Wasm-compatible standalone program exercising tasks, channels, select, virtual clock,
+/// seeded randomness, `sim.pick`/`sim.chance`, and trace hash (no `std.fs` or sockets).
+const WASM_PROG: &str = r#"use std.rand
+use std.sim
+use std.task
+use std.time
+
+fn hex8(n:Int)->Str{
+var t=n.hex()
+while t.byte_len()<8{
+t="0{t}"
+}
+t
+}
+fn hex16(h:Int)->Str{
+"{hex8((h>>32)&4294967295)}{hex8(h&4294967295)}"
+}
+
+fn work(log:Shared[List[Str]],name:Str,t0:time.Instant)!async!time{
+for i in 0..3{
+task.yield_now()
+task.sleep(3)
+let at=time.elapsed(t0).millis()
+log.lock(|mut l|l.push("{name}{i}@{at}"))
+}
+}
+
+fn run_sim()->Str!async!time!rand{
+let t0=time.now()
+let w0=time.unix_millis()
+let log:Shared[List[Str]]=Shared.new([])
+task.scope(|s|{
+for name in["a","b","c"]{
+let _h=s.spawn(||work(log,name,t0))
+}
+})
+let c1:task.Channel[Int]=task.channel()
+let c2:task.Channel[Int]=task.channel()
+c1.send(10)
+c2.send(20)
+let picked=task.select([c1,c2])
+let r=rand.hex(6)
+let picks=[sim.pick(100),sim.pick(100),sim.pick(100)]
+let ch=[sim.chance(2),sim.chance(2),sim.chance(2)]
+let ms=time.elapsed(t0).millis()
+let h=if sim.active(){hex16(sim.draw(-3))}else{"none"}
+let ent=if sim.active(){sim.draw(-4)}else{-1}
+"{log.get().join(" ")} | sel {picked.show()} | {r} | {picks} | {ch} | active {sim.active()} | faults {sim.faults()} | w0 {w0} | {ms} ms | hash {h} | entries {ent}"
+}
+
+fn main(){
+print(run_sim())
+}
+
+test "check"{
+let s=run_sim()
+assert false,"OUT:{s}"
+}
+"#;
+
+#[test]
+fn standalone_native_matches_interpreter_output_and_trace_hash() {
+    let dir = common::program("sim_nat.sq", NATIVE_PROG);
+    let exe = dir.join(if cfg!(windows) { "sim_nat.exe" } else { "sim_nat" });
+
+    let bn = siq_in(&dir, &["build", "sim_nat.sq", "--sim", "--check-leaks", "-o", &exe.to_string_lossy()]);
+    assert_eq!(bn.status, 0, "native build failed:\n{}", bn.stderr);
+
+    // Built without `--sim`, a program is never simulated, whatever the environment says.
+    let plain = dir.join(if cfg!(windows) { "plain.exe" } else { "plain" });
+    let bp = siq_in(&dir, &["build", "sim_nat.sq", "-o", &plain.to_string_lossy()]);
+    assert_eq!(bp.status, 0, "plain build failed:\n{}", bp.stderr);
+    let p = run_cmd(&plain, &[("SIQ_SIM_SEED", "1")]);
+    assert_eq!(p.status, 0, "plain native failed: {}", p.stderr);
+    assert!(p.stdout.contains("active false | faults true"), "{}", p.stdout);
+
+    // A `--sim` program without a seed, or with a text that is none, does not run.
+    for bad in ["", "abc", "-1", "9223372036854775808"] {
+        let r = run_cmd(&exe, &[("SIQ_SIM_SEED", bad)]);
+        assert_ne!(r.status, 0, "bad seed `{bad}` ran: {}", r.stdout);
+        assert!(r.stderr.contains("SIQ_SIM_SEED"), "{}", r.stderr);
+        assert!(r.stdout.is_empty(), "{}", r.stdout);
+    }
+
+    // With SIQ_SIM_SEED: native matches interpreter bit-for-bit on output AND trace hash.
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in ["0", "1", "2", "7", "4611686018427387905"] {
+        let interp = siq_in(&dir, &["test", "sim_nat.sq", "--sim", "--seed", seed, "--json"]);
+        assert_eq!(interp.status, 1, "interp seed {seed}: {}{}", interp.stdout, interp.stderr);
+        let interp_hash = hash_from_json(&interp.stdout);
+        assert_eq!(interp_hash.len(), 16, "no interp hash: {}", interp.stdout);
+
+        let interp_human = siq_in(&dir, &["test", "sim_nat.sq", "--sim", "--seed", seed]);
+        let interp_line = interp_human
+            .stdout
+            .lines()
+            .find_map(|l| l.split("OUT:").nth(1))
+            .unwrap_or_else(|| panic!("no OUT in interp:\n{}", interp_human.stdout))
+            .trim()
+            .to_string();
+        assert!(interp_line.contains(&format!("hash {interp_hash}")), "interp draw(-3) mismatch: {interp_line} vs {interp_hash}");
+
+        let nat1 = run_cmd(&exe, &[("SIQ_SIM_SEED", seed)]);
+        assert_eq!(nat1.status, 0, "native seed {seed} failed: {}", nat1.stderr);
+        let nat_line = nat1.stdout.trim().to_string();
+        assert_eq!(nat_line, interp_line, "native != interpreter for seed {seed}");
+
+        let nat2 = run_cmd(&exe, &[("SIQ_SIM_SEED", seed)]);
+        assert_eq!(nat2.stdout.trim(), nat_line, "native did not replay for seed {seed}");
+
+        seen.insert(nat_line);
+    }
+    assert_eq!(seen.len(), 5, "five seeds should produce five distinct runs");
+
+    // SIQ_SIM_CLEAN=1 disables faults.
+    let nat_clean = run_cmd(&exe, &[("SIQ_SIM_SEED", "1"), ("SIQ_SIM_CLEAN", "1")]);
+    assert_eq!(nat_clean.status, 0, "{}", nat_clean.stderr);
+    assert!(nat_clean.stdout.contains("active true | faults false"), "{}", nat_clean.stdout);
+    assert!(nat_clean.stdout.contains("[false, false, false]"), "{}", nat_clean.stdout);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standalone_wasm_matches_interpreter_and_native_output_and_trace_hash() {
+    let dir = common::program("sim_wasm.sq", WASM_PROG);
+    let exe = dir.join(if cfg!(windows) { "sim_wasm.exe" } else { "sim_wasm" });
+    let wasm = dir.join("sim_wasm.wasm");
+
+    let bn = siq_in(&dir, &["build", "sim_wasm.sq", "--sim", "--check-leaks", "-o", &exe.to_string_lossy()]);
+    assert_eq!(bn.status, 0, "native build failed:\n{}", bn.stderr);
+
+    let bw = siq_in(&dir, &["build", "sim_wasm.sq", "--target", "wasm", "--sim", "--check-leaks", "-o", &wasm.to_string_lossy()]);
+    assert_eq!(bw.status, 0, "wasm build failed:\n{}", bw.stderr);
+
+    if wasm_runner().is_none() {
+        eprintln!("skipping wasm execution: no wasmtime or node on PATH");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    // A `--sim` module without a seed does not run.
+    for bad in ["", "abc", "9223372036854775808"] {
+        let r = run_wasm(&wasm, &[("SIQ_SIM_SEED", bad)]).unwrap();
+        assert_ne!(r.status, 0, "wasm bad seed `{bad}` ran: {}", r.stdout);
+        assert!(r.stderr.contains("SIQ_SIM_SEED"), "{}", r.stderr);
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in ["0", "1", "2", "7", "4611686018427387905"] {
+        let interp_human = siq_in(&dir, &["test", "sim_wasm.sq", "--sim", "--seed", seed]);
+        let interp_line = interp_human
+            .stdout
+            .lines()
+            .find_map(|l| l.split("OUT:").nth(1))
+            .unwrap_or_else(|| panic!("no OUT in interp:\n{}", interp_human.stdout))
+            .trim()
+            .to_string();
+
+        let nat = run_cmd(&exe, &[("SIQ_SIM_SEED", seed)]);
+        assert_eq!(nat.status, 0, "native seed {seed} failed: {}", nat.stderr);
+        assert_eq!(nat.stdout.trim(), interp_line, "native != interpreter for seed {seed}");
+
+        let w1 = run_wasm(&wasm, &[("SIQ_SIM_SEED", seed)]).unwrap();
+        assert_eq!(w1.status, 0, "wasm seed {seed} failed: {}", w1.stderr);
+        let w_line = w1.stdout.trim().to_string();
+        assert_eq!(w_line, interp_line, "wasm != interpreter for seed {seed}");
+
+        let w2 = run_wasm(&wasm, &[("SIQ_SIM_SEED", seed)]).unwrap();
+        assert_eq!(w2.stdout.trim(), w_line, "wasm did not replay for seed {seed}");
+
+        seen.insert(w_line);
+    }
+    assert_eq!(seen.len(), 5, "five seeds should produce five distinct wasm runs");
+
+    // SIQ_SIM_CLEAN=1 matches native.
+    let nat_clean = run_cmd(&exe, &[("SIQ_SIM_SEED", "1"), ("SIQ_SIM_CLEAN", "1")]);
+    let w_clean = run_wasm(&wasm, &[("SIQ_SIM_SEED", "1"), ("SIQ_SIM_CLEAN", "1")]).unwrap();
+    assert_eq!(w_clean.status, 0, "{}", w_clean.stderr);
+    assert_eq!(w_clean.stdout, nat_clean.stdout, "wasm clean != native clean");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn siq_test_sim_native_matches_golden_trace_hashes_and_interpreter() {
+    let text = std::fs::read_to_string(sim_dir().join("golden_hashes.txt"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    for line in text.lines() {
+        if line.starts_with('#') || line.starts_with("generator ") || line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('|').collect();
+        let (file, filter, seed, want) = (f[0], f[1], f[2], f[3]);
+        // `task.supervise` needs containment natively, which x86-64 Windows and Linux have.
+        if file.ends_with("race_tasks.sq") && !cfg!(all(target_arch = "x86_64", any(windows, target_os = "linux"))) {
+            continue;
+        }
+        let race = f.get(4) == Some(&"race");
+        let full = root().join(file);
+        let dir = full.parent().unwrap().to_path_buf();
+        let name = full.file_name().unwrap().to_string_lossy().into_owned();
+        let mut args = vec!["test", &name, "--sim", "--native", "--seed", seed, "--filter", filter, "--json"];
+        if race {
+            args.push("--sim-race");
+        }
+        let o = siq_in(&dir, &args);
+        assert!(o.status == 0 || o.status == 1, "{file} `{filter}` seed {seed} failed:\n{}{}", o.stdout, o.stderr);
+        let got = hash_from_json(&o.stdout);
+        assert_eq!(got, want, "native trace hash differs from golden for {file} `{filter}` seed {seed}:\n{}", o.stdout);
+    }
+}
+
+#[test]
+fn siq_test_sim_native_finds_race_replays_and_respects_attributes_and_threads() {
+    // 1. Finds race in examples/sim/race.sq and fixed version passes
+    let dir = examples_sim();
+    let race = "one worker gets the job (look, then write)";
+    let o = siq_in(&dir, &["test", "race.sq", "--sim", "--native", "--filter", race]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("simulated with seed "), "{}", o.stdout);
+    assert!(o.stdout.contains("left: 2"), "{}", o.stdout);
+
+    let fixed = siq_in(&dir, &["test", "race.sq", "--sim", "--native", "--filter", "one worker gets the job (one step)", "--sim-runs", "20"]);
+    assert_eq!(fixed.status, 0, "{}{}", fixed.stdout, fixed.stderr);
+    assert!(fixed.stdout.contains("(20 seeds,"), "{}", fixed.stdout);
+
+    // 2. Threads: SIQ_THREADS=4 does not break determinism under --sim --native
+    let interp = siq_in(&sim_dir(), &["test", "threads.sq", "--sim", "--seed", "3"]);
+    let nat = common::siq_in_env(
+        &sim_dir(),
+        &["test", "threads.sq", "--sim", "--native", "--seed", "3"],
+        "SIQ_THREADS",
+        std::ffi::OsStr::new("4"),
+    );
+    assert_eq!(interp.status, 1, "{}{}", interp.stdout, interp.stderr);
+    assert_eq!(nat.status, 1, "{}{}", nat.stdout, nat.stderr);
+    let i_line = interp.stdout.lines().find(|l| l.contains("assertion failed: threads ")).unwrap();
+    let n_line = nat.stdout.lines().find(|l| l.contains("assertion failed: threads ")).unwrap();
+    assert_eq!(n_line, i_line, "native threads trace != interpreter");
+
+    // 3. spawn_thread and job_pool under --sim --native match interpreter
+    let det_dir = root().join("compiler").join("tests").join("determinism");
+    for file in ["spawn_thread_sim.sq", "job_pool_sim.sq"] {
+        let i = siq_in(&det_dir, &["test", file, "--sim", "--seed", "7", "--json"]);
+        let n = siq_in(&det_dir, &["test", file, "--sim", "--native", "--seed", "7", "--json"]);
+        assert_eq!(i.status, 0, "interp {file}:\n{}{}", i.stdout, i.stderr);
+        assert_eq!(n.status, 0, "native {file}:\n{}{}", n.stdout, n.stderr);
+        assert_eq!(hash_from_json(&n.stdout), hash_from_json(&i.stdout), "{file} trace hash mismatch");
+    }
+
+    // 4. @sim(once), @sim(clean), @sim(off)
+    let ctrl = siq_in(&sim_dir(), &["test", "control.sq", "--sim", "--native", "--sim-runs", "5"]);
+    assert_eq!(ctrl.status, 0, "{}{}", ctrl.stdout, ctrl.stderr);
+    assert!(ctrl.stdout.contains("9 passed, 0 failed, 1 skipped"), "{}", ctrl.stdout);
+
+    // 5. --verify under --sim --native
+    let ver = siq_in(&sim_dir(), &["test", "control.sq", "--sim", "--native", "--seed", "7", "--verify"]);
+    assert_eq!(ver.status, 0, "{}{}", ver.stdout, ver.stderr);
+
+    // 6. --sim-race under --sim --native matches interpreter trace hash
+    let ri = siq_in(&sim_dir(), &["test", "trace.sq", "--sim", "--sim-race", "--seed", "7", "--json"]);
+    let rn = siq_in(&sim_dir(), &["test", "trace.sq", "--sim", "--native", "--sim-race", "--seed", "7", "--json"]);
+    assert_eq!(ri.status, 1, "{}{}", ri.stdout, ri.stderr);
+    assert_eq!(rn.status, 1, "{}{}", rn.stdout, rn.stderr);
+    assert_eq!(hash_from_json(&rn.stdout), hash_from_json(&ri.stdout), "native --sim-race trace hash != interpreter");
+}
+
+/// A `--sim` program reaches nothing real: the call traps, on the targets that have it.
+#[test]
+fn a_sim_build_refuses_the_real_world() {
+    let cases = [
+        ("fs", "use std.fs\n\nfn main(){\nprint(\"{fs.exists(\"x\")}\")\n}\n"),
+        ("env", "use std.env\n\nfn main(){\nprint(\"{env.get(\"PATH\").is_some()}\")\n}\n"),
+        ("net", "use std.net\n\nfn main(){\nprint(\"{net.connect(\"127.0.0.1\",1).is_ok()}\")\n}\n"),
+        ("C library", "extern\"c\"{\nfn rand()->I32\n}\n\nfn main(){\nunsafe{\nprint(\"{rand()}\")\n}\n}\n"),
+    ];
+    for (what, src) in cases {
+        let dir = common::program("real.sq", src);
+        let exe = dir.join(if cfg!(windows) { "real.exe" } else { "real" });
+        let b = siq_in(&dir, &["build", "real.sq", "--sim", "-o", &exe.to_string_lossy()]);
+        assert_eq!(b.status, 0, "{what}: {}", b.stderr);
+        let r = run_cmd(&exe, &[("SIQ_SIM_SEED", "1")]);
+        assert_ne!(r.status, 0, "{what} ran: {}", r.stdout);
+        assert!(r.stderr.contains(&format!("touched the real {what}")), "{what}: {}", r.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

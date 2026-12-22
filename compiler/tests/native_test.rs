@@ -166,9 +166,13 @@ fn only_a_property_means_no_build_at_all() {
 #[test]
 fn sim_and_changed_are_refused() {
     let dir = project(SRC);
-    let o = run(&dir, &["--native", "--sim"]);
+    // 7.8a: `--native --sim` now runs simulated tests natively; `--trace` and `--changed` remain refused with `--native`.
+    let o = run(&dir, &["--native", "--sim", "--seed", "1"]);
+    assert!(o.status == 0 || o.status == 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains(", native)"), "{}", o.stdout);
+    let o = run(&dir, &["--native", "--sim", "--trace", "out.txt"]);
     assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
-    assert!(o.stderr.contains("--native cannot be used with --sim"), "{}", o.stderr);
+    assert!(o.stderr.contains("--trace"), "{}", o.stderr);
     let o = run(&dir, &["--native", "--changed"]);
     assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
     assert!(o.stderr.contains("--native cannot be used with --changed"), "{}", o.stderr);

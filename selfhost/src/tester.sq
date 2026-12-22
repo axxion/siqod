@@ -1287,6 +1287,219 @@ out.push(run_sim_one(mut it,mut it2,main_path,p.5[id],dirs[out.len()],base,seeds
 }
 out
 }
+// Parses a 16-hex-digit string into a 64-bit signed Int.
+fn parse_hex16(s:Str)->Opt[Int]{
+if s.byte_len()!=16{
+return none
+}
+var v=0
+for i in 0..16{
+let c=s.byte_at(i)
+let d=if c>=48 and c<=57{c-48}else if c>=97 and c<=102{c-87}else if c>=65 and c<=70{c-55}else{return none}
+v=(v<<4)|d
+}
+some(v)
+}
+// Strips the `__siq_sim_trace__ <hex16>` line emitted on trap by `SIQ_SIM_REPORT=1` and returns `(cleaned_err, trace_hex)`.
+fn take_sim_trace(raw:Str)->(Str,Str){
+let lines=raw.split("\n")
+var kept:List[Str]=[]
+var hex=""
+for line in lines{
+let t=line.trim()
+if t.starts_with("__siq_sim_trace__ "){
+let rest=t.byte_slice(18,t.byte_len()).trim()
+if rest.byte_len()==16{
+hex=rest
+continue
+}
+}
+kept.push(line)
+}
+var msg=kept.join("\n").trim()
+if msg.starts_with("error: "){
+msg=msg.byte_slice(7,msg.byte_len())
+}
+(msg,hex)
+}
+struct NSimRun{
+ok:Bool
+err:Str
+out:Str
+hash:Int
+hex:Str
+micros:Int
+}
+fn native_sim_one(exe:Str,work:Str,pkg:Str,windows:Bool,num:Int,seed:Int,clean:Bool,race:Bool)->NSimRun!fs!unsafe!ffi!time!proc{
+let start=time.now()
+let wdir=absolute(work)
+let prog=absolute(exe)
+let out="{wdir}/sim-{num}-{seed}.bin"
+let cwd="{wdir}/cwd-{num}-{seed}"
+remove_tree(cwd)
+let cwd_made=fs.create_dir(cwd).is_ok()
+let _gone=fs.remove(out)
+var envs:List[(Str,Str)]=[("SIQ_PACKAGE_DIR",pkg),("SIQ_SIM_SEED","{seed}"),("SIQ_SIM_REPORT","1"),("SIQ_SIM_CLEAN",if clean{"1"}else{"0"}),("SIQ_SIM_RACE",if race{"1"}else{"0"})]
+var status=0
+var said=""
+var printed=""
+match direct.capture_in(prog,["--test","{num}","--out",out],envs,false,if cwd_made{cwd}else{""},windows){
+ok(c)=>{
+status=c.status
+said=c.err
+printed=c.out
+}
+err(why)=>{
+status=1
+said="cannot start native test executable: {why}"
+}
+}
+var good=false
+if status==0{
+match fs.read_bytes(out){
+ok(b)=>good=b.len()>=9 and b.byte_at(0)==1
+err(_)=>{}
+}
+}
+let _a=fs.remove(out)
+remove_tree(cwd)
+// The runtime writes the trace hash as the last line of standard error, when `main` returns and when a trap ends the program.
+let parsed=take_sim_trace(said)
+let hex=parsed.1
+var h=0
+match parse_hex16(hex){
+some(v)=>h=v
+none=>good=false
+}
+if not good{
+said=if parsed.0!=""{parsed.0}else{"the native program stopped with status {status}"}
+}else{
+said=""
+}
+NSimRun{ok:good,err:said,out:printed,hash:h,hex:hex,micros:time.elapsed(start).nanos()/1000}
+}
+// 7.8a: `siq test --sim --native`: builds the native test executable once (`opt.COVN | opt.NATT`) and runs each plain `test` block under
+// `SIQ_SIM_SEED` for each seed; `prop` and `fuzz` blocks run on the interpreter as in `run_native_plain`.
+fn run_simulated_native(p:lower.Lowered,ids:List[Int],dirs:List[TestCfg],main_path:Str,src:diag.Source,root:Opt[Str],stddir:Str,passes:Int,whole:Bool,seeds:List[Int],o:SimOpts)->List[Ran]!io!fs!env!time!net!unsafe!ffi!proc{
+var number:Map[Int,Int]=Map.new()
+var n0=0
+for ti in 0..p.5.len(){
+if native_refusal(p.5[ti])==""and not p.5[ti].is_bench{
+number[ti]=n0
+n0+=1
+}
+}
+let target=build.host_target()
+// The simulation's runtime; and, where there is containment, `task.supervise` contains a trap as on the interpreter.
+let sim_bits=opt.SIM|(if target==codegen.TARGET_WINDOWS or target==codegen.TARGET_LINUX{codegen.CONTAIN}else{0})
+let windows=codegen.is_windows(target)
+let base=benchcli.base_of(main_path)
+let scratch="{base}/target/native-test"
+let ext=build.exe_extension(target)
+let key=cache_key(root,main_path,whole,stddir,passes|sim_bits,target,p)
+let kept=if key!=""{"{scratch}/siq-test-{key.byte_slice(0,32)}{ext}"}else{""}
+let run_dir=fresh_dir(scratch)
+var exe=""
+var ready=false
+var stop=""
+if run_dir==""{
+stop="cannot make a directory in `{scratch}`"
+}else if kept!=""and fs.exists(kept){
+exe=kept
+ready=true
+}else{
+match build.executable_in(main_path,build.std_dir(stddir),target,false,false,"",passes|opt.COVN|opt.NATT|sim_bits,whole){
+ok(built)=>{
+let mine="{run_dir}/siq-test{ext}"
+if build.write_bytes(mine,built.0)and file_size(mine)==built.0.len()and build.make_executable(mine){
+exe=if kept!=""{publish_program(mine,kept)}else{mine}
+ready=true
+if kept!=""{
+prune_programs(scratch,kept)
+}
+}else{
+let _g=fs.remove(mine)
+stop="cannot write `{mine}`"
+}
+}
+err(errs)=>stop=first_line(errs.join("\n").trim())
+}
+}
+sweep_runs(scratch,run_dir)
+if not ready{
+io.eprint("error: cannot build native test program for `--sim --native`: {stop}")
+proc.quit(2)
+}
+let pkg=package_dir(main_path)
+let again=if o.race{" --sim-race"}else{""}
+let base_h=host.capturing(host.make([],false))
+var it=interp.new_runner(p.0,p.1,base_h)
+it.src=some(src)
+var out:List[Ran]=[]
+for idx in 0..ids.len(){
+let id=ids[idx]
+let t=p.5[id]
+if t.is_fuzz or t.is_prop{
+out.push(run_one_plain(mut it,main_path,t,dirs[idx]))
+continue
+}
+let mode=if t.sim_off{"off"}else if t.sim_once and t.sim_clean{"once, clean"}else if t.sim_once{"once"}else if t.sim_clean{"clean"}else{""}
+if t.sim_off{
+out.push(Ran{file:main_path,name:t.name,failure:none,micros:0,cases:-1,sim:0,seed:-1,hash:"",out:"",mode:mode,via:"native"})
+continue
+}
+let num=number.get(id).unwrap_or(-1)
+if num<0{
+// What the program cannot run (a `@snapshot` test) still runs under the seed: on the interpreter.
+for r in run_simulated(p,[id],[dirs[idx]],main_path,src,seeds,o){
+out.push(r)
+}
+continue
+}
+let tseeds=if t.sim_once and seeds.len()>1{seeds.take(1)}else{seeds}
+var micros=0
+var n=0
+var last=""
+var all=0
+var failed:Opt[Ran]=none
+for s in tseeds{
+let r=native_sim_one(exe,run_dir,pkg,windows,num,s,t.sim_clean,o.race)
+last=r.out
+n+=1
+micros+=r.micros
+all=if n==1{r.hash}else{(all^r.hash).wrap_mul(1099511628211)}
+if o.verify{
+let r2=native_sim_one(exe,run_dir,pkg,windows,num,s,t.sim_clean,o.race)
+if r.hash!=r2.hash or r.ok!=r2.ok or r.out!=r2.out or r.err!=r2.err{
+let why="the run is not reproducible: trace {r.hex} then {r2.hex}"
+failed=some(Ran{file:main_path,name:t.name,failure:some("{why}\n  simulated with seed {s}: run it again with `siq test --sim --native{again} --seed {s}` (generator {simhost.GENERATOR}, trace {r.hex})"),micros:micros,cases:-1,sim:n,seed:s,hash:r.hex,out:r.out,mode:mode,via:"native"})
+break
+}
+}
+if not r.ok{
+let clean_hint=if not t.sim_clean{"\n  note: if this test uses a fixed fixture that expects no faults, mark it `@sim(clean)`"}else{""}
+failed=some(Ran{file:main_path,name:t.name,failure:some("{r.err}\n  simulated with seed {s}: run it again with `siq test --sim --native{again} --seed {s}` (generator {simhost.GENERATOR}, trace {r.hex}){clean_hint}"),micros:micros,cases:-1,sim:n,seed:s,hash:r.hex,out:r.out,mode:mode,via:"native"})
+break
+}
+}
+match failed{
+some(f)=>out.push(f)
+none=>out.push(Ran{file:main_path,name:t.name,failure:none,micros:micros,cases:-1,sim:n,seed:-1,hash:simhost.hex16(all),out:last,mode:mode,via:"native"})
+}
+}
+let inside=run_dir!=""and exe=="{run_dir}/siq-test{ext}"
+if run_dir!=""{
+if inside{
+let _gone=fs.remove(exe)
+}
+let _run=fs.remove(run_dir)
+}
+if root.is_none(){
+let _dir=fs.remove(scratch)
+let _target=fs.remove("{base}/target")
+}
+out
+}
 // The real effects `[sim] allow` of the package at `root` lets its simulated tests use.
 fn manifest_allow(root:Opt[Str])->List[Str]!fs{
 match root{
@@ -1577,8 +1790,12 @@ proc.quit(2)
 // The optimizer moves and drops code: the lines are counted on the program as written, on one thread (one set of counters).
 o.passes=opt.COVER
 }
-if with_native and(with_sim or only_changed){
-io.eprint("error: --native cannot be used with {if with_sim{"--sim (a built program has no seeded scheduler, clock or fault stream)"}else{"--changed"}}")
+if with_native and only_changed{
+io.eprint("error: --native cannot be used with --changed")
+proc.quit(2)
+}
+if with_native and with_sim and(sim_trace!=""or keep_fs!=""){
+io.eprint("error: --native with --sim does not support {if sim_trace!=""{"--trace"}else{"--keep-fs"}} (interpreter only)")
 proc.quit(2)
 }
 if with_sim{
@@ -1801,7 +2018,16 @@ if not allowed.contains(e){
 allowed.push(e)
 }
 }
-ran=run_simulated(p,ids,dirs,main_path,checked.2,sim_seeds,SimOpts{verify:sim_verify,trace:sim_trace,allow:allowed,keep_dir:keep_fs,keep_all:keep_all,race:sim_race})
+if with_native and not allowed.is_empty(){
+io.eprint("error: --native with --sim lets a test reach nothing real: `--sim-allow` and `[sim] allow` are for the interpreter (run without --native)")
+proc.quit(2)
+}
+let sopts=SimOpts{verify:sim_verify,trace:sim_trace,allow:allowed,keep_dir:keep_fs,keep_all:keep_all,race:sim_race}
+if with_native{
+ran=run_simulated_native(p,ids,dirs,main_path,checked.2,roots[mi],o.stddir,o.passes,whole[mi],sim_seeds,sopts)
+}else{
+ran=run_simulated(p,ids,dirs,main_path,checked.2,sim_seeds,sopts)
+}
 }else if with_native{
 ran=run_native_plain(p,ids,dirs,main_path,checked.2,roots[mi],o.stddir,o.passes,whole[mi],jobs)
 }else{
