@@ -63,7 +63,7 @@ fn loop_break_value_and_defer() {
 fn traps() {
     assert!(run("pub fn main() {\n    let x: U8 = 200\n    let y: U8 = 100\n    let _z = x + y\n}\n").unwrap_err().contains("overflow"));
     assert!(run("fn div(a: Int, b: Int) -> Int {\n    a / b\n}\npub fn main() {\n    let _z = div(1, 0)\n}\n").unwrap_err().contains("division by zero"));
-    assert!(run("fn f(n: Int) -> Int\n    requires n > 0\n{\n    n\n}\npub fn main() {\n    var k = 0\n    let _z = f(k)\n}\n").unwrap_err().contains("requires #1 of `f`"));
+    assert!(run("fn f(n: Int) -> Int\n    requires n > 0\n{\n    n\n}\npub fn main() {\n    var k = hide(0)\n    let _z = f(k)\n}\nfn hide(n: Int) -> Int {\n    n\n}\n").unwrap_err().contains("requires #1 of `f`"));
     assert!(run("pub fn main() {\n    let xs = [1]\n    let _z = xs[5]\n}\n").unwrap_err().contains("out of bounds"));
     assert!(run("fn r(n: Int) -> Int {\n    r(n + 1)\n}\npub fn main() {\n    let _z = r(0)\n}\n").unwrap_err().contains("stack overflow"));
 }

@@ -134,7 +134,7 @@ fn traps_report_and_exit_101() {
   left: 2
   right: 3
   at assert.sq:2:5", &["main at assert.sq:2"]).as_str()));
-    let (code, _, err) = run("contract", "fn half(n: Int) -> Int\n    requires n % 2 == 0\n{\n    n / 2\n}\npub fn main() {\n    var k = 7\n    let _h = half(k)\n}\n");
+    let (code, _, err) = run("contract", "fn half(n: Int) -> Int\n    requires n % 2 == 0\n{\n    n / 2\n}\npub fn main() {\n    var k = hide(7)\n    let _h = half(k)\n}\nfn hide(n: Int) -> Int {\n    n\n}\n");
     assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: requires #1 of `half` failed", &["half at contract.sq:2", "main at contract.sq:8"]).as_str()));
 }
 
