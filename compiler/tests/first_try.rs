@@ -40,6 +40,8 @@
 //! - `floats_6_1r` (6.1r): an integer literal as a float in a constant, a `requires`, a literal pattern, `comptime`, `some(1)`, a `Map` value (also on wasm)
 //! - `mixed_operators` (5.11a2): `pos += vel * dt`, `-dir`, `2.0 * v`, `v / 2.0`, `m * v`, `a * b` on matrices, `q * v`, and `Mul[Float]`,
 //!   `Mul[Money, Money] for Int`, `Neg` on types of the program
+//! - `operator_result` (9.28a): impls whose result has another type than the left operand (`impl Add[Int, Int] for P`) wherever an expected
+//!   type flows in (argument, return, field, list element, branch, compound assignment, comparison); literals keep their typing
 //! - `fixed_arrays` (5.6c5f): `Array[T, N]` as a struct field and a parameter, `[a, b, c]` and `Array.fill(x)` where one is wanted, `a[i] = x`,
 //!   `a[i] *= x`, `for x in a`, `==`, copies, and the matrices of `std.vec` that are arrays
 //! - `model_guesses`: `p: mut T` for `mut p: T`, `Char.from_code(n)` as a `Char`, `s[a..]` on text, fields public without a marker
@@ -72,6 +74,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("guesses_6_1r", include_str!("first_try/guesses_6_1r.sq"), include_str!("first_try/guesses_6_1r.out")),
         ("floats_6_1r", include_str!("first_try/floats_6_1r.sq"), include_str!("first_try/floats_6_1r.out")),
         ("guesses_6_1s", include_str!("first_try/guesses_6_1s.sq"), include_str!("first_try/guesses_6_1s.out")),
+        ("operator_result", include_str!("first_try/operator_result.sq"), include_str!("first_try/operator_result.out")),
         ("mixed_operators", include_str!("first_try/mixed_operators.sq"), include_str!("first_try/mixed_operators.out")),
         ("fixed_arrays", include_str!("first_try/fixed_arrays.sq"), include_str!("first_try/fixed_arrays.out")),
     ]
@@ -81,7 +84,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["late_operand", "auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "guesses_6_1p", "guesses_6_1q", "guesses_6_1r", "floats_6_1r", "guesses_6_1s", "mixed_operators", "fixed_arrays"].contains(&name) {
+        if ["late_operand", "auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "guesses_6_1p", "guesses_6_1q", "guesses_6_1r", "floats_6_1r", "guesses_6_1s", "mixed_operators", "fixed_arrays", "operator_result"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
