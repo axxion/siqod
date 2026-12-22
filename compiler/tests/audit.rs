@@ -532,3 +532,20 @@ fn audit_licence_key_escapes_advisories_sarif_and_sbom() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A license header may hold any byte: every C0 control character is escaped, so the three JSON forms stay JSON.
+#[test]
+fn audit_json_escapes_control_characters() {
+    let dir = common::scratch("audit-control");
+    write(&dir.join("siq.toml"), "[package]\nname = \"ctl\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    write(&dir.join("siq.lock"), "format 2\n");
+    write(&dir.join("LICENSE"), "# license: MIT\u{1}\u{8}\u{c}\u{1f}x\n");
+    for args in [vec!["audit", "--json"], vec!["audit", "--sbom", "cyclonedx"], vec!["audit", "--sbom", "spdx"]] {
+        let o = siq(&dir, &args);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        assert!(!o.stdout.bytes().any(|b| b < 0x20 && b != b'\n'), "{args:?}: a raw control character: {:?}", o.stdout);
+        assert!(o.stdout.contains("\\u0001") && o.stdout.contains("\\u001f"), "{args:?}: {}", o.stdout);
+        assert!(json::parse(&o.stdout).is_some(), "{args:?}: {}", o.stdout);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
