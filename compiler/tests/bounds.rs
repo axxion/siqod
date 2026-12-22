@@ -282,3 +282,23 @@ fn a_block_bounds_the_region_and_the_words_stay_names() {
     let closure = "fn main() {\n    let f = |x: Int| {\n        noalloc {\n            let ys = [x]\n            ys.len()\n        }\n    }\n    print(\"{f(1)}\")\n}\n";
     assert!(has(closure, "E0511"));
 }
+
+/// The `!noalloc` functions of the library that give back an `Opt` cost nothing where the value is matched: they are inlined there
+/// (`Int.try_to` was refused with `E0511`, and so were the `checked_` methods and `List.last`). A function that returns the `Opt`
+/// itself builds it, as every function does.
+#[test]
+fn library_options_matched_in_place_allocate_nothing() {
+    let calls = ["n.try_to[U8]()", "n.try_to[U16]()", "n.try_to[U32]()", "n.try_to[I8]()", "n.try_to[I16]()", "n.try_to[I32]()"];
+    let ints = ["n.checked_div(2)", "n.checked_rem(2)", "n.checked_abs()", "n.checked_mul(3)", "n.checked_pow(3)", "n.checked_gcd(3)", "xs.first()", "xs.last()", "xs.get(0)"];
+    let mut src = String::new();
+    let mut sum = Vec::new();
+    for (k, (call, value)) in calls.iter().map(|c| (c, "v.to[Int]()")).chain(ints.iter().map(|c| (c, "v"))).enumerate() {
+        src.push_str(&format!("pub fn f{k}(n: Int, xs: List[Int]) -> Int !noalloc !nopanic {{\n    match {call} {{\n        some(v) => {value},\n        none => -1,\n    }}\n}}\n"));
+        sum.push(format!("{{f{k}(200, [4, 5])}}"));
+    }
+    src.push_str(&format!("fn main() {{\n    print(\"{}\")\n}}\n", sum.join(" ")));
+    assert_eq!(common::codes(&src), Vec::<String>::new());
+    assert_eq!(lf(&common::interp(&src).unwrap()), "200 200 200 -1 200 200 100 0 200 600 8000000 1 4 5 4\n");
+    let returned = "pub fn f(n: Int) -> Opt[U8] !noalloc {\n    n.try_to[U8]()\n}\nfn main() {}\n";
+    assert!(has(returned, "E0511"));
+}
