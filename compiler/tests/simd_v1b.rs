@@ -104,3 +104,39 @@ fn a_vector_shift_that_can_trap_is_not_nopanic() {
         }
     }
 }
+
+/// The bounds test of a vector load or store does not add to the index: near the end of `Int` the interpreter's `at + 16` overflowed
+/// and stopped with "integer overflow" in the compiler's own code instead of the index out of bounds native code reports.
+#[test]
+fn an_index_near_the_end_of_int_is_out_of_bounds() {
+    let ops: [(&str, usize); 6] = [
+        ("print(U8x16.load_text(\"abcdefghijklmnopqrstu\", at))", 21),
+        ("var b: Buf[U8] = Buf.new(32)\n    print(U8x16.load_buf(b, at))", 32),
+        ("var b: Buf[U16] = Buf.new(32)\n    print(U8x16.load_buf(b, at))", 32),
+        ("var b: Buf[Int] = Buf.new(32)\n    print(U8x16.load_buf(b, at))", 32),
+        ("var b: Buf[U8] = Buf.new(32)\n    U8x16.splat(1).store_buf(mut b, at)", 32),
+        ("var bs = Bytes.of([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])\n    U8x16.splat(1).store(mut bs, at)", 16),
+    ];
+    // 2^60 and 2^61 times the size of an element wrap to a small number of bytes.
+    let ats = ["9223372036854775807", "9223372036854775800", "1152921504606846976", "2305843009213693952"];
+    let mut k = 0;
+    for (op, len) in ops {
+        for at in ats {
+            let src = format!("fn main() {{\n    let at = {at}\n    {op}\n}}\n");
+            let want = format!("index {at} out of bounds for length {len}");
+            assert_eq!(common::interp(&src), Err(want.clone()), "interpreter: {op} at {at}");
+            #[cfg(any(
+                all(target_arch = "x86_64", any(windows, target_os = "linux")),
+                all(target_arch = "aarch64", target_os = "macos")
+            ))]
+            {
+                let path = common::build_exe(&format!("simd-v1b-far{k}"), &src, &[]).unwrap_or_else(|e| panic!("{e}"));
+                let o = common::run_exe(&path, &[]);
+                let _ = std::fs::remove_dir_all(path.parent().unwrap());
+                assert_eq!(o.status.code(), Some(101), "native: {op} at {at}");
+                assert_eq!(common::trap_message(&String::from_utf8_lossy(&o.stderr)), want, "native: {op} at {at}");
+            }
+            k += 1;
+        }
+    }
+}
