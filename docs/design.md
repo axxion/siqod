@@ -449,8 +449,8 @@ fn sqrt(x: Float) -> Float
 struct Range { lo: Int, hi: Int, invariant lo <= hi }
 ```
 - Contracts are checked at compile time whenever their inputs are constants: a call with literal arguments, a struct literal with literal fields, or a contract that does not depend on its inputs at all. `sqrt(-1.0)` is rejected by the compiler.
-- Otherwise contracts are checked at run time in debug and test builds.
-- Release builds keep `requires` checks by default (`--contracts=off` disables them); `ensures` and `invariant` are off.
+- Otherwise contracts are checked at run time.
+- Every build keeps every contract test the prover did not remove (there is no release mode and no switch that turns them off).
 - Static verification (6.5a, `siq topic contracts`): the compiler proves what it can with its own small prover (linear integer arithmetic, conditions of `if`, `assert`, `for` ranges, the callee's `ensures` at a call; no external solver). A proved contract has no test in the code, a disproved `ensures` is the error E0518 with integers that break it, the rest stay run-time tests, so the program's behaviour never changes. `--opt=LIST,keep_contracts` keeps every test (the differential test of `compiler/tests/contracts.rs` uses it).
 - **Invariants and mutation (6.5, 2026-12-22).** A struct invariant was tested at the literal only, so `p.a = -3` broke it silently and it could not be relied on. Decision: a change made through a field path upholds the invariant.
   - *When.* After the whole statement or call that changes it, every struct with invariants on the changed path is tested, innermost first (`p.a.b = v`: `p.a`, then `p`): assignment and compound assignment, an element (`xs[i].f = v`, `m[k].f += v`, `p.xs[i] = v`), a changing method on a field (`p.xs.push(v)`), a `mut` argument (once, after the call has given the values back). `(p.lo, p.hi) = (a, b)` is one change, and so is one call with several `mut` fields. Only invariants that read a written field are tested.
@@ -908,7 +908,7 @@ Diagnostics do not cascade: when a file has syntax errors, semantic passes are s
 | License | `(Apache-2.0 WITH LLVM-exception) OR MIT` |
 | Default arguments | None; use an `Options` struct |
 | Colliding keys in `Map` and `Set` | The hash of a key is the same on every run (no per-process key: the order of a map does not depend on it, and a key would need a random source that links the network runtime into every program). An insert that lands more than 128 slots from its home slot turns the table into a balanced tree on the order of the keys, so no input makes an operation cost more than about 128 probes or log n comparisons (9.287) |
-| Contracts in release | `requires` on; `ensures` and `invariant` off |
+| Contracts in release | all on; a proved one has no test |
 | First platforms | Windows x64, Linux x64; then macOS ARM64 and Linux ARM64 (translated x86-64 instruction stream, see `selfhost/src/a64.sq`) |
 | Backend | Own code generator and linker; no LLVM, no C |
 | Compiler of record | The compiler in Siqod (`selfhost/`); the Rust compiler is frozen in `bootstrap/rust/` as a fallback seed (R.2f) |

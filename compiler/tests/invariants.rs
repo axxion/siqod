@@ -185,3 +185,26 @@ fn nopanic_refuses_a_change_that_is_not_proved() {
         assert!(codes(&src).contains(&"E0512".to_string()), "{src}{:?}", codes(&src));
     }
 }
+
+#[test]
+fn explicit_type_arguments_still_name_a_changing_method() {
+    let s = "struct C {\n    n: Int\n}\nimpl C {\n    fn add[T](mut self, x: T) {\n        self.n += 1\n    }\n}\nstruct W {\n    r: C\n    invariant r.n < 2\n}\n";
+    expect(&format!("{s}fn main() {{\n    var w = W {{ r: C {{ n: 0 }} }}\n    w.r.add[Int](1)\n    print(1)\n    w.r.add[Int](1)\n    print(2)\n}}\n"), "1\n", Some("of `W`"));
+}
+
+#[test]
+fn an_index_with_a_call_runs_once() {
+    let s = "struct P {\n    a: Int\n    xs: List[Int]\n    invariant a < 100 and xs.len() < 5\n}\nfn next(mut n: Int) -> Int {\n    n += 1\n    0\n}\n";
+    expect(&format!("{s}fn main() {{\n    var ps = [P {{ a: 0, xs: [] }}]\n    var n = 0\n    ps[next(mut n)].a = 1\n    ps[next(mut n)].a += 1\n    ps[next(mut n)].xs.push(1)\n    print(n)\n}}\n"), "3\n", None);
+}
+
+/// The index changes a local that the value reads, so what was known of the local is not known of the value.
+#[test]
+fn a_call_in_the_place_leaves_nothing_proved() {
+    let s = format!("{A}fn bump(mut n: Int) -> Int {{\n    n = -5\n    0\n}}\n");
+    for change in ["xs[bump(mut n)].a = n", "(xs[bump(mut n)].a, k) = (n, 0)"] {
+        let f = |bound: &str| format!("{s}fn f() -> Int{bound} {{\n    var xs = [A {{ a: 1 }}]\n    var n = 1\n    var k = 0\n    {change}\n    xs[0].a + k\n}}\nfn main() {{\n    print(1)\n    print(f())\n}}\n");
+        expect(&f(""), "1\n", Some("of `A`"));
+        assert!(codes(&f(" !nopanic")).contains(&"E0512".to_string()), "{change} {:?}", codes(&f(" !nopanic")));
+    }
+}
