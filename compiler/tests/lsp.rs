@@ -16,7 +16,16 @@ struct Client {
 
 impl Client {
     fn start() -> Client {
-        let mut child = Command::new(common::siq()).arg("lsp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        Client::start_with_env(&[])
+    }
+
+    fn start_with_env(extra: &[(&str, &str)]) -> Client {
+        let mut cmd = Command::new(common::siq());
+        cmd.arg("lsp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
         Client { child, stdin, out, next_id: 1 }
@@ -764,5 +773,176 @@ fn workspace_symbol_and_signature_help() {
     assert_eq!(bad_pos.get("error").unwrap().get("code").and_then(Value::as_i64), Some(-32602));
 
     finish(c);
+}
+
+fn finish_with_stderr(mut c: Client) -> String {
+    c.request("shutdown", "null");
+    c.notify("exit", "null");
+    let mut err = String::new();
+    if let Some(mut se) = c.child.stderr.take() {
+        let _ = se.read_to_string(&mut err);
+    }
+    assert!(c.child.wait().unwrap().success());
+    err
+}
+
+fn parse_stat(stderr: &str, key: &str) -> i64 {
+    let prefix = format!("{key}=");
+    for tok in stderr.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix(&prefix) {
+            return rest.parse().unwrap_or_else(|_| panic!("bad stat {tok} in {stderr:?}"));
+        }
+    }
+    panic!("missing stat `{key}` in stderr: {stderr:?}");
+}
+
+/// 9.894: repeated requests on an unchanged document reuse the cached type-check result (zero re-checks),
+/// and `didChange` invalidates the entry even when the client reuses the same version number.
+#[test]
+fn version_keyed_cache_avoids_rechecking_unchanged_documents() {
+    let mut c = Client::start_with_env(&[("SIQ_LSP_STATS", "1")]);
+    c.request("initialize", "{\"capabilities\":{}}");
+    let uri = "file:///cached.sq";
+    assert!(diagnostics(&c.open(uri, PROJECT)).is_empty());
+
+    // All of these requests operate on the unchanged open document and must hit the cache populated by `didOpen`.
+    let line_of = |needle: &str| PROJECT.lines().position(|l| l.contains(needle)).unwrap() as u32;
+    let call_line = line_of("let _t = total(ys)");
+    let _ = locate(&mut c, "textDocument/hover", uri, call_line, 15);
+    let _ = locate(&mut c, "textDocument/definition", uri, call_line, 15);
+    let _ = c.request("textDocument/documentSymbol", &format!("{{\"textDocument\":{{\"uri\":{}}}}}", json::str(uri)));
+    let _ = c.request(
+        "textDocument/codeAction",
+        &format!("{{\"textDocument\":{{\"uri\":{}}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":1,\"character\":0}}}},\"context\":{{\"diagnostics\":[]}}}}", json::str(uri)),
+    );
+    let _ = locate(&mut c, "textDocument/completion", uri, call_line, 18);
+    let _ = c.request(
+        "textDocument/references",
+        &format!("{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{call_line},\"character\":15}},\"context\":{{\"includeDeclaration\":true}}}}", json::str(uri)),
+    );
+    let _ = locate(&mut c, "textDocument/prepareRename", uri, call_line, 15);
+    let _ = c.request(
+        "textDocument/rename",
+        &format!("{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{call_line},\"character\":15}},\"newName\":\"sum_all\"}}", json::str(uri)),
+    );
+    let _ = locate(&mut c, "textDocument/documentHighlight", uri, call_line, 15);
+    let _ = locate(&mut c, "textDocument/signatureHelp", uri, call_line, 20);
+    // Two workspace/symbol queries on the unchanged doc: 1 parse, 1 hit.
+    let _ = c.request("workspace/symbol", "{\"query\":\"total\"}");
+    let _ = c.request("workspace/symbol", "{\"query\":\"Point\"}");
+
+    // Two `didChange` calls with the same client version number (`version: 2`) must still invalidate.
+    let v2a = "pub fn main() {\n    let x = 1\n    let _y = x\n}\n";
+    let v2b = "pub fn main() {\n    let x = \"str\"\n    let _y = x\n}\n";
+    change(&mut c, uri, v2a);
+    let h1 = locate(&mut c, "textDocument/hover", uri, 2, 13);
+    assert!(h1.get("result").unwrap().get("contents").unwrap().get("value").and_then(Value::as_str).unwrap().contains("Int"), "{h1:?}");
+    change(&mut c, uri, v2b);
+    let h2 = locate(&mut c, "textDocument/hover", uri, 2, 13);
+    assert!(h2.get("result").unwrap().get("contents").unwrap().get("value").and_then(Value::as_str).unwrap().contains("Str"), "{h2:?}");
+
+    let stderr = finish_with_stderr(c);
+    // Exactly 3 type-checks total: didOpen + change(v2a) + change(v2b).
+    assert_eq!(parse_stat(&stderr, "checks"), 3, "stderr={stderr}");
+    assert!(parse_stat(&stderr, "hits") >= 12, "stderr={stderr}");
+    assert_eq!(parse_stat(&stderr, "ws_parses"), 1, "stderr={stderr}");
+    assert_eq!(parse_stat(&stderr, "ws_hits"), 1, "stderr={stderr}");
+}
+
+/// 9.894 leak test: editing module A in a multi-file package must invalidate module B's cached type
+/// information so B's `hover` and `definition` immediately reflect A's new signature and line number,
+/// while editing an unrelated file does not invalidate B.
+#[test]
+fn cross_file_invalidation_updates_dependent_hover_and_definition() {
+    let scratch = ScratchDir::new("lsp_cache_dep");
+    let dir = &scratch.0;
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("siq.toml"),
+        "[package]\nname = \"depdemo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+    )
+    .unwrap();
+    let alpha_v1 = "pub fn val() -> Int {\n    1\n}\n";
+    let alpha_v2 = "// shifted down one line\npub fn val() -> Str {\n    \"hi\"\n}\n";
+    let main_src = "use pkg.alpha\npub fn main() {\n    let x = alpha.val()\n    let _y = x\n}\n";
+    let alpha_path = dir.join("src/alpha.sq");
+    let main_path = dir.join("src/main.sq");
+    std::fs::write(&alpha_path, alpha_v1).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let alpha_uri = path_to_uri(&alpha_path);
+    let main_uri = path_to_uri(&main_path);
+    let other_uri = "file:///unrelated_doc.sq";
+
+    let mut c = Client::start_with_env(&[("SIQ_LSP_STATS", "1")]);
+    c.request(
+        "initialize",
+        &format!("{{\"rootUri\":{},\"capabilities\":{{}}}}", json::str(&path_to_uri(&dir))),
+    );
+    c.open(&alpha_uri, alpha_v1);
+    c.open(&main_uri, main_src);
+
+    // Before editing A: hover on `x` (line 3, col 13) is `Int`, definition of `val` (line 2, col 19) is alpha.sq line 0.
+    let h_before = locate(&mut c, "textDocument/hover", &main_uri, 3, 13);
+    let h_before_str = h_before.get("result").unwrap().get("contents").unwrap().get("value").and_then(Value::as_str).unwrap();
+    assert!(h_before_str.contains("Int"), "before hover: {h_before_str}");
+    let d_before = locate(&mut c, "textDocument/definition", &main_uri, 2, 19);
+    assert_eq!(d_before.get("result").unwrap().get("uri").and_then(Value::as_str), Some(alpha_uri.as_str()));
+    assert_eq!(d_before.get("result").unwrap().get("range").unwrap().get("start").unwrap().get("line").and_then(Value::as_i64), Some(0));
+
+    // Editing an unrelated standalone document must NOT invalidate `main.sq`.
+    c.open(other_uri, "pub fn main() {}\n");
+    change(&mut c, other_uri, "pub fn main() {\n    let _z = 1\n}\n");
+    let h_still = locate(&mut c, "textDocument/hover", &main_uri, 3, 13);
+    assert!(h_still.get("result").unwrap().get("contents").unwrap().get("value").and_then(Value::as_str).unwrap().contains("Int"));
+
+    // Edit ONLY alpha.sq (change return type Int -> Str and shift definition to line 1).
+    change(&mut c, &alpha_uri, alpha_v2);
+
+    // Without touching main.sq, hover and definition in main.sq must reflect alpha_v2 immediately.
+    let h_after = locate(&mut c, "textDocument/hover", &main_uri, 3, 13);
+    let h_after_str = h_after.get("result").unwrap().get("contents").unwrap().get("value").and_then(Value::as_str).unwrap();
+    assert!(h_after_str.contains("Str") && !h_after_str.contains("Int"), "after hover must be Str, got: {h_after_str}");
+    let d_after = locate(&mut c, "textDocument/definition", &main_uri, 2, 19);
+    assert_eq!(d_after.get("result").unwrap().get("uri").and_then(Value::as_str), Some(alpha_uri.as_str()));
+    assert_eq!(d_after.get("result").unwrap().get("range").unwrap().get("start").unwrap().get("line").and_then(Value::as_i64), Some(1));
+
+    // Second hover on main.sq hits the newly cached entry.
+    let h_after2 = locate(&mut c, "textDocument/hover", &main_uri, 3, 13);
+    assert!(h_after2.get("result").unwrap().get("contents").unwrap().get("value").and_then(Value::as_str).unwrap().contains("Str"));
+
+    let stderr = finish_with_stderr(c);
+    // Checks: open(alpha)=1, open(main)=2, open(other)=3, change(other)=4, change(alpha)=5, hover(main after invalidation)=6.
+    // The hover after unrelated edit + definition before + definition after + second hover after are all hits (4 hits).
+    assert_eq!(parse_stat(&stderr, "checks"), 6, "stderr={stderr}");
+    assert_eq!(parse_stat(&stderr, "hits"), 5, "stderr={stderr}");
+}
+
+/// 9.894: cache respects its LRU entry cap (`SIQ_LSP_CACHE_MAX`) and evicts the least-recently-used document.
+#[test]
+fn cache_lru_eviction_and_shutdown_cleanup() {
+    let mut c = Client::start_with_env(&[("SIQ_LSP_STATS", "1"), ("SIQ_LSP_CACHE_MAX", "2")]);
+    c.request("initialize", "{\"capabilities\":{}}");
+    let src = "pub fn main() {\n    let x = 1\n    let _y = x\n}\n";
+    c.open("file:///a.sq", src); // checks=1, cache=[a]
+    c.open("file:///b.sq", src); // checks=2, cache=[a, b]
+    c.open("file:///c.sq", src); // checks=3, evict a -> cache=[b, c], evictions=1
+
+    // Touch `b` so `b` becomes MRU and `c` becomes LRU.
+    let _ = locate(&mut c, "textDocument/hover", "file:///b.sq", 2, 13); // hit=1
+
+    // Open `d`: must evict `c` (LRU), keeping `b` and `d`.
+    c.open("file:///d.sq", src); // checks=4, evict c -> cache=[b, d], evictions=2
+
+    // `b` must still be a cache hit.
+    let _ = locate(&mut c, "textDocument/hover", "file:///b.sq", 2, 13); // hit=2
+
+    // `a` was evicted earlier, so querying `a` must miss and evict `d` (LRU).
+    let _ = locate(&mut c, "textDocument/hover", "file:///a.sq", 2, 13); // checks=5, evictions=3
+
+    let stderr = finish_with_stderr(c);
+    assert_eq!(parse_stat(&stderr, "checks"), 5, "stderr={stderr}");
+    assert_eq!(parse_stat(&stderr, "hits"), 2, "stderr={stderr}");
+    assert_eq!(parse_stat(&stderr, "evictions"), 3, "stderr={stderr}");
 }
 

@@ -11,9 +11,8 @@ use std.json
 use pkg.build
 use pkg.diag
 use pkg.fmt
-use pkg.lower
+use pkg.lsp_cache
 use pkg.lsp_nav
-use pkg.parser
 use pkg.proc
 use pkg.tools
 extern"c"{
@@ -123,6 +122,7 @@ struct Server{
 docs:Map[Str,Str]
 // The latest text of each document that parsed, for completion in code being typed.
 good:Map[Str,Str]
+cache:lsp_cache.Cache
 shutdown:Bool
 exited:Bool
 stddir:Str
@@ -150,25 +150,24 @@ some(x)=>x.as_int()
 none=>none
 }
 }
-/// The diagnostics of a document, and whether it parsed.
-fn check(text:Str,stddir:Str)->(List[diag.Diag],Bool)!fs{
-let parsed=parser.parse_text(text,0,text.byte_len(),[])
-if diag.has_syntax_errors(parsed.1){
-return(parsed.1,false)
+fn part_index_of(parts:List[diag.Part],offset:Int)->Int{
+var k=parts.len()-1
+while k>=0{
+if offset>=parts[k].lo and offset<=parts[k].hi{
+return k
 }
-match lower.check_items(parsed.0.items,text,stddir,parsed.1){
-ok(c)=>(c.found,true)
-err(_)=>(parsed.1,false)
+k-=1
 }
+0
 }
 impl Server{
-fn publish(mut self,uri:Str)->Str!fs{
+fn publish(mut self,uri:Str)->Str!fs!net!env!stdio{
 let text=self.docs.get(uri).unwrap_or("")
-let checked=check(text,self.stddir)
-if checked.1{
+let checked=self.cache.get_or_check(uri,text,self.docs,self.stddir)
+if checked.parsed_ok{
 let _old=self.good.insert(uri,text)
 }
-let sorted=diag.sorted(checked.0)
+let sorted=diag.sorted(checked.diags)
 let index=lines_of(text)
 let items=sorted.map(|d|diagnostic_json(index,d))
 "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":\{\"uri\":{diag.json_str(uri)},\"diagnostics\":[{items.join(",")}]\}\}"
@@ -185,6 +184,9 @@ none=>none
 none=>none
 }
 }
+fn nav_project(mut self,uri:Str,text:Str)->Opt[lsp_cache.NavProject]!fs!net!env!stdio{
+self.cache.get_or_check(uri,text,self.docs,self.stddir).nav
+}
 fn project(self,uri:Str,text:Str)->Opt[tools.Project]!fs{
 match tools.load_plain(uri,text,self.stddir){
 ok(p)=>some(p)
@@ -198,7 +200,7 @@ match(int_at(params,["position","line"]),int_at(params,["position","character"])
 _=>none
 }
 }
-fn hover(self,params:json.Value)->Str!fs{
+fn hover(mut self,params:json.Value)->Str!fs!net!env!stdio{
 let doc=match self.document(params){
 some(d)=>d
 none=>return"null"
@@ -207,16 +209,16 @@ let at=match Server.cursor(doc.1,params){
 some(a)=>a
 none=>return"null"
 }
-let p=match self.project(doc.0,doc.1){
+let nav=match self.nav_project(doc.0,doc.1){
 some(x)=>x
 none=>return"null"
 }
-match tools.type_at(p,at){
-some(found)=>"\{\"contents\":\{\"kind\":\"markdown\",\"value\":{diag.json_str("```siqod\n{found.0}\n```")}\},\"range\":{range_json(lines_of(doc.1), found.1, found.2)}\}"
+match tools.type_at(nav.p,nav.doc_lo+at){
+some(found)=>"\{\"contents\":\{\"kind\":\"markdown\",\"value\":{diag.json_str("```siqod\n{found.0}\n```")}\},\"range\":{range_json(lines_of(doc.1), found.1-nav.doc_lo, found.2-nav.doc_lo)}\}"
 none=>"null"
 }
 }
-fn definition(self,params:json.Value)->Str!fs{
+fn definition(mut self,params:json.Value)->Str!fs!net!env!stdio{
 let doc=match self.document(params){
 some(d)=>d
 none=>return"null"
@@ -225,29 +227,40 @@ let at=match Server.cursor(doc.1,params){
 some(a)=>a
 none=>return"null"
 }
-let p=match self.project(doc.0,doc.1){
+let nav=match self.nav_project(doc.0,doc.1){
 some(x)=>x
 none=>return"null"
 }
-match tools.definition(p,doc.1,at){
-some(s)=>"\{\"uri\":{diag.json_str(doc.0)},\"range\":{range_json(lines_of(doc.1), s.lo, s.hi)}\}"
+match tools.definition(nav.p,nav.p.text,nav.doc_lo+at){
+some(s)=>{
+let pi=part_index_of(nav.p.source.parts,s.lo)
+let part=nav.p.source.parts[pi]
+let target_text=nav.p.text.byte_slice(part.lo,part.hi)
+"\{\"uri\":{diag.json_str(nav.part_uris[pi])},\"range\":{range_json(lines_of(target_text), s.lo-part.lo, s.hi-part.lo)}\}"
+}
 none=>"null"
 }
 }
-fn symbols(self,params:json.Value)->Str!fs{
+fn symbols(mut self,params:json.Value)->Str!fs!net!env!stdio{
 let doc=match self.document(params){
 some(d)=>d
 none=>return"[]"
 }
-let p=match self.project(doc.0,doc.1){
+let nav=match self.nav_project(doc.0,doc.1){
 some(x)=>x
 none=>return"[]"
 }
 let index=lines_of(doc.1)
-"[{tools.symbols(p).map(|s|symbol_json(index,s)).join(",")}]"
+var items:List[Str]=[]
+for s in tools.symbols(nav.p){
+if s.range.lo>=nav.doc_lo and s.range.hi<=nav.doc_hi{
+items.push(symbol_json(index,s,nav.doc_lo))
+}
+}
+"[{items.join(",")}]"
 }
 /// Quick fixes for the diagnostics that touch the requested range.
-fn code_actions(self,params:json.Value)->Str!fs{
+fn code_actions(mut self,params:json.Value)->Str!fs!net!env!stdio{
 let doc=match self.document(params){
 some(d)=>d
 none=>return"[]"
@@ -264,7 +277,7 @@ none=>return"[]"
 }
 var actions:List[Str]=[]
 let index=lines_of(text)
-for d in check(text,self.stddir).0{
+for d in self.cache.get_or_check(doc.0,text,self.docs,self.stddir).diags{
 if d.fixes.is_empty()or d.lo>hi or d.hi<lo{
 continue
 }
@@ -282,7 +295,7 @@ actions.push("\{\"title\":{diag.json_str(title)},\"kind\":\"quickfix\",\"isPrefe
 }
 "[{actions.join(",")}]"
 }
-fn completion(self,params:json.Value)->Str!fs{
+fn completion(mut self,params:json.Value)->Str!fs!net!env!stdio{
 let doc=match self.document(params){
 some(d)=>d
 none=>return"[]"
@@ -366,9 +379,9 @@ out.push(c)
 out
 }
 /// Names visible at the cursor, from the file as it last parsed when it does not now.
-fn scope_completions(self,uri:Str,text:Str,at:Int)->List[tools.Completion]!fs{
-match self.project(uri,text){
-some(p)=>return tools.names_in_scope(p,at)
+fn scope_completions(mut self,uri:Str,text:Str,at:Int)->List[tools.Completion]!fs!net!env!stdio{
+match self.nav_project(uri,text){
+some(nav)=>return tools.names_in_scope(nav.p,nav.doc_lo+at)
 none=>{}
 }
 match self.good.get(uri){
@@ -429,6 +442,8 @@ if method=="initialize"{
 self.root=lsp_nav.workspace_root(params)
 result=some("\{\"capabilities\":\{\"textDocumentSync\":1,\"hoverProvider\":true,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"codeActionProvider\":true,\"completionProvider\":\{\"triggerCharacters\":[\".\"]\},{lsp_nav.capabilities()}\},\"serverInfo\":\{\"name\":\"siq\",\"version\":{diag.json_str(VERSION)}\}\}")
 }else if method=="shutdown"{
+self.cache.report_stats()
+self.cache.clear()
 self.shutdown=true
 result=some("null")
 }else if method=="exit"{
@@ -436,7 +451,9 @@ self.exited=true
 }else if method=="textDocument/didOpen"{
 match(text_at(params,["textDocument","uri"]),text_at(params,["textDocument","text"])){
 (some(uri),some(text))=>{
+let ver=int_at(params,["textDocument","version"]).unwrap_or(-1)
 let _old=self.docs.insert(uri,text)
+self.cache.on_open(uri,ver)
 out.push(self.publish(uri))
 }
 _=>{}
@@ -459,7 +476,9 @@ none=>{}
 }
 match(text_at(params,["textDocument","uri"]),text){
 (some(uri),some(t))=>{
+let ver=int_at(params,["textDocument","version"]).unwrap_or(-1)
 let _old=self.docs.insert(uri,t)
+self.cache.on_change(uri,ver)
 out.push(self.publish(uri))
 }
 _=>{}
@@ -469,6 +488,7 @@ match text_at(params,["textDocument","uri"]){
 some(uri)=>{
 let _a=self.docs.remove(uri)
 let _b=self.good.remove(uri)
+self.cache.on_close(uri)
 out.push("\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":\{\"uri\":{diag.json_str(uri)},\"diagnostics\":[]\}\}")
 }
 none=>{}
@@ -504,7 +524,7 @@ return invalid_params(id,"invalid params: expected textDocument.uri")
 }
 result=some(self.formatting(params))
 }else if lsp_nav.handles(method){
-match lsp_nav.dispatch(method,params,self.docs,self.root,self.stddir){
+match lsp_nav.dispatch(method,params,self.docs,self.root,self.stddir,mut self.cache){
 Result(r)=>result=some(r)
 Error(code,msg)=>{
 match id{
@@ -549,9 +569,9 @@ match(int_at(params,["range",key,"line"]),int_at(params,["range",key,"character"
 _=>none
 }
 }
-fn symbol_json(text:Lines,s:tools.Symbol)->Str{
-let children=s.children.map(|c|symbol_json(text,c))
-"\{\"name\":{diag.json_str(s.name)},\"kind\":{s.kind},\"range\":{range_json(text, s.range.lo, s.range.hi)},\"selectionRange\":{range_json(text, s.selection.lo, s.selection.hi)},\"children\":[{children.join(",")}]\}"
+fn symbol_json(text:Lines,s:tools.Symbol,base:Int)->Str{
+let children=s.children.map(|c|symbol_json(text,c,base))
+"\{\"name\":{diag.json_str(s.name)},\"kind\":{s.kind},\"range\":{range_json(text, s.range.lo-base, s.range.hi-base)},\"selectionRange\":{range_json(text, s.selection.lo-base, s.selection.hi-base)},\"children\":[{children.join(",")}]\}"
 }
 // ---------------------------------------------------------------- the transport
 /// The longest header line kept, and the longest message answered: a longer message is read and dropped, with an error
@@ -679,7 +699,7 @@ if args[k]=="--std"and k+1<args.len(){
 stddir=args[k+1]
 }
 }
-var server=Server{docs:Map.new(),good:Map.new(),shutdown:false,exited:false,stddir:build.std_dir(stddir),root:""}
+var server=Server{docs:Map.new(),good:Map.new(),cache:lsp_cache.new(),shutdown:false,exited:false,stddir:build.std_dir(stddir),root:""}
 loop{
 var length=-1
 loop{

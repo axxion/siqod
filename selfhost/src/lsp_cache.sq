@@ -1,0 +1,558 @@
+// Version-keyed LRU type-check and symbol cache for `selfhost lsp` (item 9.894).
+//
+// Each open document receives a monotonic server revision on `didOpen` and `didChange` (independent of
+// whether the client reuses version numbers), and each cached check records the revisions of every module
+// part in the loaded package. Repeated requests on an unchanged document and dependency set reuse the
+// checked `NavProject` and diagnostics without re-running the parser or type checker.
+use std.env
+use std.io
+use pkg.ast
+use pkg.diag
+use pkg.front
+use pkg.lower
+use pkg.package
+use pkg.parser
+use pkg.resolver
+use pkg.tools
+pub const DEFAULT_MAX_ENTRIES:Int=32
+pub const DEFAULT_MAX_WS_ENTRIES:Int=64
+/// A checked single file or multi-file package anchored at one open document.
+pub struct NavProject{
+pub p:tools.Project
+pub part_uris:List[Str]
+pub doc_part:Int
+pub doc_lo:Int
+pub doc_hi:Int
+pub pkg_root:Str
+pub pkg_name:Str
+}
+/// The cached outcome of checking one document (diagnostics, parse status, and checked project).
+pub struct CheckResult{
+pub diags:List[diag.Diag]
+pub parsed_ok:Bool
+pub nav:Opt[NavProject]
+}
+/// One pre-indexed workspace symbol with UTF-16 range coordinates.
+pub struct WsSym{
+pub name:Str
+pub name_low:Str
+pub kind:Int
+pub start_line:Int
+pub start_char:Int
+pub end_line:Int
+pub end_char:Int
+pub container:Str
+}
+struct CacheEntry{
+uri:Str
+norm:Str
+version:Int
+client_version:Int
+// (normalized_path, revision) for every module part that fed into this check.
+deps:List[(Str,Int)]
+result:CheckResult
+last_used:Int
+}
+struct WsCacheEntry{
+norm:Str
+version:Int
+syms:List[WsSym]
+last_used:Int
+}
+/// Bounded LRU cache of checked documents and workspace symbol tables.
+pub struct Cache{
+entries:List[CacheEntry]
+ws_entries:List[WsCacheEntry]
+versions:Map[Str,Int]
+client_versions:Map[Str,Int]
+next_rev:Int
+lru_tick:Int
+max_entries:Int
+max_ws_entries:Int
+stats_enabled:Bool
+pub checks:Int
+pub hits:Int
+pub misses:Int
+pub evictions:Int
+pub ws_parses:Int
+pub ws_hits:Int
+}
+/// Create a cache configured from optional environment variables (`SIQ_LSP_STATS`, `SIQ_LSP_CACHE_MAX`).
+pub fn new()->Cache!env{
+var limit=DEFAULT_MAX_ENTRIES
+let raw_limit=env.get("SIQ_LSP_CACHE_MAX").unwrap_or("")
+if not raw_limit.is_empty(){
+match raw_limit.parse_int(){
+some(n)=>{
+if n>0{
+limit=n
+}
+}
+none=>{}
+}
+}
+let stats=env.get("SIQ_LSP_STATS").unwrap_or("")=="1"
+Cache{entries:[],ws_entries:[],versions:Map.new(),client_versions:Map.new(),next_rev:0,lru_tick:0,max_entries:limit,max_ws_entries:DEFAULT_MAX_WS_ENTRIES,stats_enabled:stats,checks:0,hits:0,misses:0,evictions:0,ws_parses:0,ws_hits:0}
+}
+/// Create a cache with an explicit entry bound and no environment reads.
+pub fn new_with_limit(limit:Int)->Cache{
+let cap=if limit>0{limit}else{1}
+Cache{entries:[],ws_entries:[],versions:Map.new(),client_versions:Map.new(),next_rev:0,lru_tick:0,max_entries:cap,max_ws_entries:DEFAULT_MAX_WS_ENTRIES,stats_enabled:false,checks:0,hits:0,misses:0,evictions:0,ws_parses:0,ws_hits:0}
+}
+// ---------------------------------------------------------------- URI & path helpers
+fn hex_val(b:Int)->Int{
+if b>=48 and b<=57{
+return b-48
+}
+if b>=65 and b<=70{
+return b-55
+}
+if b>=97 and b<=102{
+return b-87
+}
+-1
+}
+fn percent_decode(s:Str)->Str{
+var parts:List[Str]=[]
+var i=0
+let n=s.byte_len()
+var from=0
+while i<n{
+if s.byte_at(i)==37 and i+2<n{
+let h1=hex_val(s.byte_at(i+1))
+let h2=hex_val(s.byte_at(i+2))
+if h1>=0 and h2>=0{
+if i>from{
+parts.push(s.byte_slice(from,i))
+}
+parts.push("{Char.from_code_unchecked(h1*16+h2)}")
+i+=3
+from=i
+continue
+}
+}
+i+=1
+}
+if from<n{
+parts.push(s.byte_slice(from,n))
+}
+Str.join_all(parts)
+}
+pub fn uri_to_path(uri:Str)->Str{
+var s=uri
+if s.starts_with("file://"){
+s=s.byte_slice(7,s.byte_len())
+}
+s=percent_decode(s)
+// Windows file URI: `/D:/foo` -> `D:/foo`
+if s.byte_len()>=3 and s.byte_at(0)==47 and s.byte_at(2)==58{
+s=s.byte_slice(1,s.byte_len())
+}
+s.replace("\\","/")
+}
+pub fn path_to_uri(path:Str)->Str{
+let norm=path.replace("\\","/").replace(" ","%20")
+if norm.starts_with("file://"){
+return norm
+}
+if norm.byte_len()>=2 and norm.byte_at(1)==58{
+return"file:///{norm}"
+}
+if norm.starts_with("/"){
+return"file://{norm}"
+}
+"file:///{norm}"
+}
+/// Normalize a path for comparing URIs and disk paths (case-insensitive Windows drive letter).
+pub fn norm_path(p:Str)->Str{
+var s=p.replace("\\","/")
+while s.starts_with("./"){
+s=s.byte_slice(2,s.byte_len())
+}
+if s.byte_len()>=2 and s.byte_at(1)==58{
+let d=s.byte_at(0)
+if d>=65 and d<=90{
+s="{Char.from_code_unchecked(d+32)}{s.byte_slice(1,s.byte_len())}"
+}
+}
+s
+}
+/// Resolve a part's path to its open-document URI if open, else a `file://` URI.
+pub fn part_to_uri(root:Str,part_name:Str,docs:Map[Str,Str])->Str{
+let full=if root.is_empty()or part_name.starts_with("/")or(part_name.byte_len()>=2 and part_name.byte_at(1)==58){part_name}else{"{root}/{part_name}"}
+let want=norm_path(full)
+for k in docs.keys(){
+if norm_path(uri_to_path(k))==want{
+return k
+}
+}
+path_to_uri(full)
+}
+// ---------------------------------------------------------------- line / symbol helpers
+struct Lines{
+src:Str
+starts:List[Int]
+}
+fn lines_of(src:Str)->Lines{
+var starts=[0]
+for i in 0..src.byte_len(){
+if src.byte_at(i)==10{
+starts.push(i+1)
+}
+}
+Lines{src:src,starts:starts}
+}
+fn position(ix:Lines,offset:Int)->(Int,Int){
+let end=if offset<ix.src.byte_len(){if offset<0{0}else{offset}}else{ix.src.byte_len()}
+var lo=0
+var hi=ix.starts.len()-1
+while lo<hi{
+let mid=(lo+hi+1)/2
+if ix.starts[mid]<=end{
+lo=mid
+}else{
+hi=mid-1
+}
+}
+var units=0
+for i in ix.starts[lo]..end{
+let b=ix.src.byte_at(i)
+if b<128 or b>=192{
+units+=if b>=240{2}else{1}
+}
+}
+(lo,units)
+}
+fn type_head_name(t:ast.Type)->Opt[Str]{
+match t.kind{
+Path{path,..}=>{
+if path.is_empty(){
+none
+}else{
+some(resolver.plain_name(path[path.len()-1].name))
+}
+}
+_=>none
+}
+}
+fn push_ws_sym(name:Str,kind:Int,span:ast.Span,container:Str,ix:Lines,mut out:List[WsSym]){
+let a=position(ix,span.lo)
+let b=position(ix,span.hi)
+out.push(WsSym{name:name,name_low:name.lower(),kind:kind,start_line:a.0,start_char:a.1,end_line:b.0,end_char:b.1,container:container})
+}
+fn extract_ws_syms(text:Str)->List[WsSym]{
+let parsed=parser.parse_text(text,0,text.byte_len(),[])
+let ix=lines_of(text)
+var out:List[WsSym]=[]
+for it in parsed.0.items{
+match it.kind{
+Fn(f)=>push_ws_sym(f.name.name,12,f.name.span,"",ix,mut out)
+Const(c)=>push_ws_sym(c.name.name,14,c.name.span,"",ix,mut out)
+TypeAlias(t)=>push_ws_sym(t.name.name,5,t.name.span,"",ix,mut out)
+Struct(s)=>{
+push_ws_sym(s.name.name,23,s.name.span,"",ix,mut out)
+for f in s.fields{
+push_ws_sym(f.name.name,8,f.name.span,s.name.name,ix,mut out)
+}
+}
+Enum(e)=>{
+push_ws_sym(e.name.name,10,e.name.span,"",ix,mut out)
+for v in e.variants{
+push_ws_sym(v.name.name,22,v.name.span,e.name.name,ix,mut out)
+}
+}
+Trait(t)=>{
+push_ws_sym(t.name.name,11,t.name.span,"",ix,mut out)
+for m in t.items{
+match m.kind{
+Fn(f)=>push_ws_sym(f.name.name,6,f.name.span,t.name.name,ix,mut out)
+_=>{}
+}
+}
+}
+Impl(im)=>{
+let head=type_head_name(im.target).unwrap_or("")
+for m in im.items{
+match m.kind{
+Fn(f)=>push_ws_sym(f.name.name,6,f.name.span,head,ix,mut out)
+_=>{}
+}
+}
+}
+Use(_)|Test(_)|Extern(_)=>{}
+}
+}
+out
+}
+// ---------------------------------------------------------------- diagnostic slicing for packages
+/// Filter package-wide diagnostics to the slice `[doc_lo, doc_hi)` and shift their spans to document-local offsets.
+fn slice_diags(diags:List[diag.Diag],doc_lo:Int,doc_hi:Int)->List[diag.Diag]{
+var out:List[diag.Diag]=[]
+for d in diags{
+if d.lo<doc_lo or d.lo>doc_hi{
+continue
+}
+var shifted_fixes:List[diag.Fix]=[]
+for f in d.fixes{
+if f.lo>=doc_lo and f.hi<=doc_hi{
+shifted_fixes.push(diag.Fix{lo:f.lo-doc_lo,hi:f.hi-doc_lo,text:f.text})
+}
+}
+let hi_clamped=if d.hi>doc_hi{doc_hi}else{d.hi}
+out.push(diag.Diag{code:d.code,warning:d.warning,msg:d.msg,lo:d.lo-doc_lo,hi:hi_clamped-doc_lo,fixes:shifted_fixes,notes:d.notes,guess:d.guess,holes:d.holes,gate:d.gate})
+}
+out
+}
+// ---------------------------------------------------------------- Cache methods
+fn deps_contain(deps:List[(Str,Int)],target:Str)->Bool{
+for d in deps{
+if d.0==target{
+return true
+}
+}
+false
+}
+impl Cache{
+/// Current server revision of a normalized path (0 when not open).
+pub fn version_of(self,norm:Str)->Int{
+self.versions.get(norm).unwrap_or(0)
+}
+/// Number of currently cached document check entries.
+pub fn entry_count(self)->Int{
+self.entries.len()
+}
+/// Number of currently cached workspace symbol entries.
+pub fn ws_entry_count(self)->Int{
+self.ws_entries.len()
+}
+/// Drop any cached entry for `target` or any entry whose package dependencies include `target`.
+fn invalidate_norm(mut self,target:Str){
+var kept:List[CacheEntry]=[]
+for e in self.entries{
+if e.norm!=target and not deps_contain(e.deps,target){
+kept.push(e)
+}
+}
+self.entries=kept
+var ws_kept:List[WsCacheEntry]=[]
+for w in self.ws_entries{
+if w.norm!=target{
+ws_kept.push(w)
+}
+}
+self.ws_entries=ws_kept
+}
+fn deps_valid(self,deps:List[(Str,Int)])->Bool{
+for d in deps{
+if self.version_of(d.0)!=d.1{
+return false
+}
+}
+true
+}
+/// Record `didOpen` for `uri`, assigning a fresh monotonic revision and invalidating dependents.
+pub fn on_open(mut self,uri:Str,client_ver:Int){
+let norm=norm_path(uri_to_path(uri))
+self.next_rev+=1
+let _a=self.versions.insert(norm,self.next_rev)
+let _b=self.client_versions.insert(norm,client_ver)
+self.invalidate_norm(norm)
+}
+/// Record `didChange` for `uri`, bumping its revision and invalidating `uri` and all dependents.
+pub fn on_change(mut self,uri:Str,client_ver:Int){
+let norm=norm_path(uri_to_path(uri))
+self.next_rev+=1
+let _a=self.versions.insert(norm,self.next_rev)
+let _b=self.client_versions.insert(norm,client_ver)
+self.invalidate_norm(norm)
+}
+/// Record `didClose` for `uri`, removing its open revision and invalidating `uri` and all dependents.
+pub fn on_close(mut self,uri:Str){
+let norm=norm_path(uri_to_path(uri))
+let _a=self.versions.remove(norm)
+let _b=self.client_versions.remove(norm)
+self.invalidate_norm(norm)
+}
+/// Release all cached entries and version state (called on `shutdown`).
+pub fn clear(mut self){
+self.entries=[]
+self.ws_entries=[]
+self.versions=Map.new()
+self.client_versions=Map.new()
+}
+/// Emit cache statistics to stderr when `SIQ_LSP_STATS=1` was set at startup.
+pub fn report_stats(self)!stdio{
+if self.stats_enabled{
+io.eprint("lsp_cache: checks={self.checks} hits={self.hits} misses={self.misses} evictions={self.evictions} ws_parses={self.ws_parses} ws_hits={self.ws_hits}\n")
+}
+}
+fn put_entry(mut self,entry:CacheEntry){
+// Replace an existing entry for the same normalized path if present.
+for i in 0..self.entries.len(){
+if self.entries[i].norm==entry.norm{
+self.entries.set(i,entry)
+return
+}
+}
+if self.entries.len()>=self.max_entries{
+var victim=0
+var oldest=self.entries[0].last_used
+for i in 1..self.entries.len(){
+if self.entries[i].last_used<oldest{
+oldest=self.entries[i].last_used
+victim=i
+}
+}
+let _gone=self.entries.remove(victim)
+self.evictions+=1
+}
+self.entries.push(entry)
+}
+fn put_ws_entry(mut self,entry:WsCacheEntry){
+for i in 0..self.ws_entries.len(){
+if self.ws_entries[i].norm==entry.norm{
+self.ws_entries.set(i,entry)
+return
+}
+}
+if self.ws_entries.len()>=self.max_ws_entries{
+var victim=0
+var oldest=self.ws_entries[0].last_used
+for i in 1..self.ws_entries.len(){
+if self.ws_entries[i].last_used<oldest{
+oldest=self.ws_entries[i].last_used
+victim=i
+}
+}
+let _gone=self.ws_entries.remove(victim)
+}
+self.ws_entries.push(entry)
+}
+/// Return the cached check result for `(uri, version, deps)`, or parse and type-check on a miss.
+pub fn get_or_check(mut self,uri:Str,text:Str,docs:Map[Str,Str],stddir:Str)->CheckResult!fs!net!env!stdio{
+let norm=norm_path(uri_to_path(uri))
+let cur_ver=self.version_of(norm)
+if cur_ver>0{
+for i in 0..self.entries.len(){
+let e=self.entries[i]
+if e.norm==norm and e.version==cur_ver and self.deps_valid(e.deps){
+self.lru_tick+=1
+self.entries.set(i,CacheEntry{uri:e.uri,norm:e.norm,version:e.version,client_version:e.client_version,deps:e.deps,result:e.result,last_used:self.lru_tick})
+self.hits+=1
+return e.result
+}
+}
+}
+self.misses+=1
+self.checks+=1
+let built=compute_check(uri,text,docs,stddir,self.versions)
+if cur_ver>0{
+self.lru_tick+=1
+let cver=self.client_versions.get(norm).unwrap_or(-1)
+self.put_entry(CacheEntry{uri:uri,norm:norm,version:cur_ver,client_version:cver,deps:built.1,result:built.0,last_used:self.lru_tick})
+}
+built.0
+}
+/// Return cached workspace symbols for `uri` (parsing at most once per revision for open documents).
+pub fn get_ws_symbols(mut self,uri:Str,text:Str)->List[WsSym]{
+let norm=norm_path(uri_to_path(uri))
+let cur_ver=self.version_of(norm)
+if cur_ver>0{
+for i in 0..self.ws_entries.len(){
+let w=self.ws_entries[i]
+if w.norm==norm and w.version==cur_ver{
+self.lru_tick+=1
+self.ws_entries.set(i,WsCacheEntry{norm:w.norm,version:w.version,syms:w.syms,last_used:self.lru_tick})
+self.ws_hits+=1
+return w.syms
+}
+}
+}
+self.ws_parses+=1
+let syms=extract_ws_syms(text)
+if cur_ver>0{
+self.lru_tick+=1
+self.put_ws_entry(WsCacheEntry{norm:norm,version:cur_ver,syms:syms,last_used:self.lru_tick})
+}
+syms
+}
+}
+/// Check a transient document variant without modifying the cache (e.g. an unclosed call patched for signatureHelp).
+pub fn load_uncached(uri:Str,text:Str,docs:Map[Str,Str],stddir:Str)->Opt[NavProject]!fs!net!env!stdio{
+compute_check(uri,text,docs,stddir,Map.new()).0.nav
+}
+/// Compute a fresh `CheckResult` and its `(norm_path, version)` dependency list.
+fn compute_check(uri:Str,text:Str,docs:Map[Str,Str],stddir:Str,versions:Map[Str,Int])->(CheckResult,List[(Str,Int)])!fs!net!env!stdio{
+let file_path=uri_to_path(uri)
+let norm=norm_path(file_path)
+match package.root_of(file_path){
+some(root)=>{
+var over:List[(Str,Str)]=[]
+for k in docs.keys(){
+match docs.get(k){
+some(v)=>over.push((uri_to_path(k),v))
+none=>{}
+}
+}
+let entry=front.main_file(root)
+let loaded=match package.load_over(root,entry,true,over,""){
+ok(pr)=>some(pr)
+err(_)=>{
+match package.load_over(root,file_path,true,over,""){
+ok(pr)=>some(pr)
+err(_)=>none
+}
+}
+}
+match loaded{
+some(pr)=>{
+var uris:List[Str]=[]
+var deps:List[(Str,Int)]=[]
+var dpart=-1
+for i in 0..pr.parts.len(){
+let u=part_to_uri(root,pr.parts[i].name,docs)
+let np=norm_path(uri_to_path(u))
+uris.push(u)
+deps.push((np,versions.get(np).unwrap_or(0)))
+if u==uri or np==norm{
+dpart=i
+}
+}
+if dpart>=0{
+let dlo=pr.parts[dpart].lo
+let dhi=pr.parts[dpart].hi
+if diag.has_syntax_errors(pr.diags){
+return(CheckResult{diags:slice_diags(pr.diags,dlo,dhi),parsed_ok:false,nav:none},deps)
+}
+match lower.check_items(pr.items,pr.text,stddir,pr.diags){
+ok(c)=>{
+let src=diag.source_parts(pr.text,pr.parts)
+let proj=tools.Project{ck:c.ck,items:c.items,text:c.combined,user_len:pr.text.byte_len(),source:src}
+let nav=NavProject{p:proj,part_uris:uris,doc_part:dpart,doc_lo:dlo,doc_hi:dhi,pkg_root:root,pkg_name:pr.package}
+return(CheckResult{diags:slice_diags(c.found,dlo,dhi),parsed_ok:true,nav:some(nav)},deps)
+}
+err(_)=>return(CheckResult{diags:slice_diags(pr.diags,dlo,dhi),parsed_ok:false,nav:none},deps)
+}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+// Standalone single file (or a file not linked by the package's entry point).
+let deps=[(norm,versions.get(norm).unwrap_or(0))]
+let parsed=parser.parse_text(text,0,text.byte_len(),[])
+if diag.has_syntax_errors(parsed.1){
+return(CheckResult{diags:parsed.1,parsed_ok:false,nav:none},deps)
+}
+match lower.check_items(parsed.0.items,text,stddir,parsed.1){
+ok(c)=>{
+let source=diag.source(uri,text)
+let proj=tools.Project{ck:c.ck,items:c.items,text:c.combined,user_len:text.byte_len(),source:source}
+let nav=NavProject{p:proj,part_uris:[uri],doc_part:0,doc_lo:0,doc_hi:text.byte_len(),pkg_root:"",pkg_name:""}
+(CheckResult{diags:c.found,parsed_ok:true,nav:some(nav)},deps)
+}
+err(_)=>(CheckResult{diags:parsed.1,parsed_ok:false,nav:none},deps)
+}
+}

@@ -11,10 +11,8 @@ use std.json
 use pkg.ast
 use pkg.builtins
 use pkg.diag
-use pkg.front
-use pkg.lower
+use pkg.lsp_cache
 use pkg.package
-use pkg.parser
 use pkg.resolver
 use pkg.tools
 use pkg.tyctx
@@ -69,24 +67,24 @@ none=>""
 }
 }
 /// Dispatch one navigation/refactoring request.
-pub fn dispatch(method:Str,params:json.Value,docs:Map[Str,Str],root:Str,stddir:Str)->Reply!fs!net!env!stdio{
+pub fn dispatch(method:Str,params:json.Value,docs:Map[Str,Str],root:Str,stddir:Str,mut cache:lsp_cache.Cache)->Reply!fs!net!env!stdio{
 if method=="textDocument/references"{
-return references(params,docs,stddir)
+return references(params,docs,stddir,mut cache)
 }
 if method=="textDocument/prepareRename"{
-return prepare_rename(params,docs,stddir)
+return prepare_rename(params,docs,stddir,mut cache)
 }
 if method=="textDocument/rename"{
-return rename_req(params,docs,stddir)
+return rename_req(params,docs,stddir,mut cache)
 }
 if method=="textDocument/documentHighlight"{
-return document_highlight(params,docs,stddir)
+return document_highlight(params,docs,stddir,mut cache)
 }
 if method=="workspace/symbol"{
-return workspace_symbol(params,docs,root)
+return workspace_symbol(params,docs,root,mut cache)
 }
 if method=="textDocument/signatureHelp"{
-return signature_help(params,docs,stddir)
+return signature_help(params,docs,stddir,mut cache)
 }
 Reply.Error(-32601,"method not found: {method}")
 }
@@ -205,161 +203,18 @@ let b=position(ix,hi)
 "\{\"start\":\{\"line\":{a.0},\"character\":{a.1}\},\"end\":\{\"line\":{b.0},\"character\":{b.1}\}\}"
 }
 // ---------------------------------------------------------------- URI <-> path conversion
-fn hex_val(b:Int)->Int{
-if b>=48 and b<=57{
-return b-48
-}
-if b>=65 and b<=70{
-return b-55
-}
-if b>=97 and b<=102{
-return b-87
-}
--1
-}
-fn percent_decode(s:Str)->Str{
-var parts:List[Str]=[]
-var i=0
-let n=s.byte_len()
-var from=0
-while i<n{
-if s.byte_at(i)==37 and i+2<n{
-let h1=hex_val(s.byte_at(i+1))
-let h2=hex_val(s.byte_at(i+2))
-if h1>=0 and h2>=0{
-if i>from{
-parts.push(s.byte_slice(from,i))
-}
-parts.push("{Char.from_code_unchecked(h1*16+h2)}")
-i+=3
-from=i
-continue
-}
-}
-i+=1
-}
-if from<n{
-parts.push(s.byte_slice(from,n))
-}
-Str.join_all(parts)
-}
 fn uri_to_path(uri:Str)->Str{
-var s=uri
-if s.starts_with("file://"){
-s=s.byte_slice(7,s.byte_len())
-}
-s=percent_decode(s)
-// Windows file URI: `/D:/foo` -> `D:/foo`
-if s.byte_len()>=3 and s.byte_at(0)==47 and s.byte_at(2)==58{
-s=s.byte_slice(1,s.byte_len())
-}
-s.replace("\\","/")
+lsp_cache.uri_to_path(uri)
 }
 fn path_to_uri(path:Str)->Str{
-let norm=path.replace("\\","/").replace(" ","%20")
-if norm.starts_with("file://"){
-return norm
+lsp_cache.path_to_uri(path)
 }
-if norm.byte_len()>=2 and norm.byte_at(1)==58{
-return"file:///{norm}"
-}
-if norm.starts_with("/"){
-return"file://{norm}"
-}
-"file:///{norm}"
-}
-/// Normalize a path for comparing URIs and disk paths (case-insensitive Windows drive letter).
 fn norm_path(p:Str)->Str{
-var s=p.replace("\\","/")
-while s.starts_with("./"){
-s=s.byte_slice(2,s.byte_len())
-}
-if s.byte_len()>=2 and s.byte_at(1)==58{
-let d=s.byte_at(0)
-if d>=65 and d<=90{
-s="{Char.from_code_unchecked(d+32)}{s.byte_slice(1,s.byte_len())}"
-}
-}
-s
-}
-/// Resolve a part's path to its open-document URI if open, else a `file://` URI.
-fn part_to_uri(root:Str,part_name:Str,docs:Map[Str,Str])->Str{
-let full=if root.is_empty()or part_name.starts_with("/")or(part_name.byte_len()>=2 and part_name.byte_at(1)==58){part_name}else{"{root}/{part_name}"}
-let want=norm_path(full)
-for k in docs.keys(){
-if norm_path(uri_to_path(k))==want{
-return k
-}
-}
-path_to_uri(full)
+lsp_cache.norm_path(p)
 }
 // ---------------------------------------------------------------- project loading
-struct NavProject{
-p:tools.Project
-part_uris:List[Str]
-doc_part:Int
-doc_lo:Int
-doc_hi:Int
-pkg_root:Str
-pkg_name:Str
-}
-/// Load the single file or enclosing package (with all modules and open-document overrides).
-fn load_nav(uri:Str,text:Str,docs:Map[Str,Str],stddir:Str)->Opt[NavProject]!fs!net!env!stdio{
-let file_path=uri_to_path(uri)
-match package.root_of(file_path){
-some(root)=>{
-var over:List[(Str,Str)]=[]
-for k in docs.keys(){
-match docs.get(k){
-some(v)=>over.push((uri_to_path(k),v))
-none=>{}
-}
-}
-let entry=front.main_file(root)
-let loaded=match package.load_over(root,entry,true,over,""){
-ok(pr)=>some(pr)
-err(_)=>{
-match package.load_over(root,file_path,true,over,""){
-ok(pr)=>some(pr)
-err(_)=>none
-}
-}
-}
-match loaded{
-some(pr)=>{
-if not diag.has_syntax_errors(pr.diags){
-match lower.check_items(pr.items,pr.text,stddir,pr.diags){
-ok(c)=>{
-let src=diag.source_parts(pr.text,pr.parts)
-var uris:List[Str]=[]
-var dpart=-1
-let want=norm_path(file_path)
-for i in 0..pr.parts.len(){
-let u=part_to_uri(root,pr.parts[i].name,docs)
-uris.push(u)
-if u==uri or norm_path(uri_to_path(u))==want{
-dpart=i
-}
-}
-if dpart>=0{
-let proj=tools.Project{ck:c.ck,items:c.items,text:c.combined,user_len:pr.text.byte_len(),source:src}
-return some(NavProject{p:proj,part_uris:uris,doc_part:dpart,doc_lo:pr.parts[dpart].lo,doc_hi:pr.parts[dpart].hi,pkg_root:root,pkg_name:pr.package})
-}
-}
-err(_)=>{}
-}
-}
-}
-none=>{}
-}
-}
-none=>{}
-}
-// Fallback: standalone single file.
-match tools.load_plain(uri,text,stddir){
-ok(proj)=>some(NavProject{p:proj,part_uris:[uri],doc_part:0,doc_lo:0,doc_hi:text.byte_len(),pkg_root:"",pkg_name:""})
-err(_)=>none
-}
+fn load_nav(uri:Str,text:Str,docs:Map[Str,Str],stddir:Str,mut cache:lsp_cache.Cache)->Opt[lsp_cache.NavProject]!fs!net!env!stdio{
+cache.get_or_check(uri,text,docs,stddir).nav
 }
 fn open_doc(params:json.Value,docs:Map[Str,Str])->Res[(Str,Str),Reply]{
 let uri=match text_at(params,["textDocument","uri"]){
@@ -627,7 +482,7 @@ none=>some((last.name,last.span,false))
 }
 }
 /// Find the resolved symbol target under `global_pos`.
-fn resolve_target(nav:NavProject,global_pos:Int)->Opt[(Target,Int,Int)]{
+fn resolve_target(nav:lsp_cache.NavProject,global_pos:Int)->Opt[(Target,Int,Int)]{
 let p=nav.p
 let w=match tools.word_at(p.text,global_pos){
 some(x)=>x
@@ -1212,7 +1067,7 @@ _=>{}
 }
 }
 /// Find all occurrences of `target` across all user files in `nav`.
-fn find_occurrences(nav:NavProject,target:Target,include_decl:Bool)->List[Occ]{
+fn find_occurrences(nav:lsp_cache.NavProject,target:Target,include_decl:Bool)->List[Occ]{
 let p=nav.p
 var raw:List[Occ]=[]
 let writes=collect_write_sites(p)
@@ -1618,7 +1473,7 @@ k-=1
 0
 }
 // ---------------------------------------------------------------- textDocument/references
-fn references(params:json.Value,docs:Map[Str,Str],stddir:Str)->Reply!fs!net!env!stdio{
+fn references(params:json.Value,docs:Map[Str,Str],stddir:Str,mut cache:lsp_cache.Cache)->Reply!fs!net!env!stdio{
 let doc=match open_doc(params,docs){
 ok(d)=>d
 err(e)=>return e
@@ -1641,7 +1496,7 @@ return Reply.Error(-32602,"invalid context.includeDeclaration")
 }
 none=>{}
 }
-let nav=match load_nav(doc.0,doc.1,docs,stddir){
+let nav=match load_nav(doc.0,doc.1,docs,stddir,mut cache){
 some(n)=>n
 none=>return Reply.Result("[]")
 }
@@ -1664,7 +1519,7 @@ items.push("\{\"uri\":{diag.json_str(nav.part_uris[pi])},\"range\":{range_json(p
 Reply.Result("[{items.join(",")}]")
 }
 // ---------------------------------------------------------------- textDocument/documentHighlight
-fn document_highlight(params:json.Value,docs:Map[Str,Str],stddir:Str)->Reply!fs!net!env!stdio{
+fn document_highlight(params:json.Value,docs:Map[Str,Str],stddir:Str,mut cache:lsp_cache.Cache)->Reply!fs!net!env!stdio{
 let doc=match open_doc(params,docs){
 ok(d)=>d
 err(e)=>return e
@@ -1673,7 +1528,7 @@ let local_pos=match strict_offset(doc.1,params){
 some(x)=>x
 none=>return Reply.Error(-32602,"invalid position")
 }
-let nav=match load_nav(doc.0,doc.1,docs,stddir){
+let nav=match load_nav(doc.0,doc.1,docs,stddir,mut cache){
 some(n)=>n
 none=>return Reply.Result("[]")
 }
@@ -1725,7 +1580,7 @@ TVariant(_,n)=>n
 }
 }
 /// Whether `target` is declared in user code (not a standard library or built-in symbol).
-fn target_is_renamable(nav:NavProject,target:Target)->Opt[Str]{
+fn target_is_renamable(nav:lsp_cache.NavProject,target:Target)->Opt[Str]{
 let p=nav.p
 match target{
 TLocal(lid,_)=>{
@@ -1830,7 +1685,7 @@ none=>some("cannot rename built-in enum variant")
 }
 }
 /// Check that `new_name` is syntactically valid for `target` and does not collide with or shadow another binding.
-fn check_rename_valid(nav:NavProject,target:Target,occs:List[Occ],new_name:Str)->Opt[Str]{
+fn check_rename_valid(nav:lsp_cache.NavProject,target:Target,occs:List[Occ],new_name:Str)->Opt[Str]{
 if not is_valid_ident(new_name){
 return some("`{new_name}` is not a valid Siqod identifier")
 }
@@ -2137,7 +1992,7 @@ none
 }
 }
 }
-fn prepare_rename(params:json.Value,docs:Map[Str,Str],stddir:Str)->Reply!fs!net!env!stdio{
+fn prepare_rename(params:json.Value,docs:Map[Str,Str],stddir:Str,mut cache:lsp_cache.Cache)->Reply!fs!net!env!stdio{
 let doc=match open_doc(params,docs){
 ok(d)=>d
 err(e)=>return e
@@ -2146,7 +2001,7 @@ let local_pos=match strict_offset(doc.1,params){
 some(x)=>x
 none=>return Reply.Error(-32602,"invalid position")
 }
-let nav=match load_nav(doc.0,doc.1,docs,stddir){
+let nav=match load_nav(doc.0,doc.1,docs,stddir,mut cache){
 some(n)=>n
 none=>return Reply.Result("null")
 }
@@ -2164,7 +2019,7 @@ let hi=found.2-nav.doc_lo
 let placeholder=target_name(found.0)
 Reply.Result("\{\"range\":{range_json(ix,lo,hi)},\"placeholder\":{diag.json_str(placeholder)}\}")
 }
-fn rename_req(params:json.Value,docs:Map[Str,Str],stddir:Str)->Reply!fs!net!env!stdio{
+fn rename_req(params:json.Value,docs:Map[Str,Str],stddir:Str,mut cache:lsp_cache.Cache)->Reply!fs!net!env!stdio{
 let doc=match open_doc(params,docs){
 ok(d)=>d
 err(e)=>return e
@@ -2177,7 +2032,7 @@ let new_name=match text_at(params,["newName"]){
 some(n)=>n
 none=>return Reply.Error(-32602,"missing newName")
 }
-let nav=match load_nav(doc.0,doc.1,docs,stddir){
+let nav=match load_nav(doc.0,doc.1,docs,stddir,mut cache){
 some(n)=>n
 none=>return Reply.Error(-32602,"cannot analyze document for rename")
 }
@@ -2241,65 +2096,23 @@ collect_sq_files(full,mut out)
 err(_)=>{}
 }
 }
-fn add_ws_sym(name:Str,kind:Int,span:ast.Span,container:Str,uri:Str,ix:Lines,q_low:Str,mut out:List[Str]){
+fn index_file_symbols(uri:Str,text:Str,q_low:Str,mut cache:lsp_cache.Cache,mut out:List[Str]){
 if out.len()>=MAX_WS_SYMBOLS{
 return
 }
-if not q_low.is_empty()and not name.lower().contains(q_low){
-return
-}
-let cont=if container.is_empty(){""}else{",\"containerName\":{diag.json_str(container)}"}
-out.push("\{\"name\":{diag.json_str(name)},\"kind\":{kind},\"location\":\{\"uri\":{diag.json_str(uri)},\"range\":{range_json(ix,span.lo,span.hi)}\}{cont}\}")
-}
-fn index_file_symbols(uri:Str,text:Str,q_low:Str,mut out:List[Str]){
-if out.len()>=MAX_WS_SYMBOLS{
-return
-}
-let parsed=parser.parse_text(text,0,text.byte_len(),[])
-let ix=lines_of(text)
-for it in parsed.0.items{
+let syms=cache.get_ws_symbols(uri,text)
+for s in syms{
 if out.len()>=MAX_WS_SYMBOLS{
 break
 }
-match it.kind{
-Fn(f)=>add_ws_sym(f.name.name,12,f.name.span,"",uri,ix,q_low,mut out)
-Const(c)=>add_ws_sym(c.name.name,14,c.name.span,"",uri,ix,q_low,mut out)
-TypeAlias(t)=>add_ws_sym(t.name.name,5,t.name.span,"",uri,ix,q_low,mut out)
-Struct(s)=>{
-add_ws_sym(s.name.name,23,s.name.span,"",uri,ix,q_low,mut out)
-for f in s.fields{
-add_ws_sym(f.name.name,8,f.name.span,s.name.name,uri,ix,q_low,mut out)
+if not q_low.is_empty()and not s.name_low.contains(q_low){
+continue
+}
+let cont=if s.container.is_empty(){""}else{",\"containerName\":{diag.json_str(s.container)}"}
+out.push("\{\"name\":{diag.json_str(s.name)},\"kind\":{s.kind},\"location\":\{\"uri\":{diag.json_str(uri)},\"range\":\{\"start\":\{\"line\":{s.start_line},\"character\":{s.start_char}\},\"end\":\{\"line\":{s.end_line},\"character\":{s.end_char}\}\}\}{cont}\}")
 }
 }
-Enum(e)=>{
-add_ws_sym(e.name.name,10,e.name.span,"",uri,ix,q_low,mut out)
-for v in e.variants{
-add_ws_sym(v.name.name,22,v.name.span,e.name.name,uri,ix,q_low,mut out)
-}
-}
-Trait(t)=>{
-add_ws_sym(t.name.name,11,t.name.span,"",uri,ix,q_low,mut out)
-for m in t.items{
-match m.kind{
-Fn(f)=>add_ws_sym(f.name.name,6,f.name.span,t.name.name,uri,ix,q_low,mut out)
-_=>{}
-}
-}
-}
-Impl(im)=>{
-let head=type_head_name(im.target).unwrap_or("")
-for m in im.items{
-match m.kind{
-Fn(f)=>add_ws_sym(f.name.name,6,f.name.span,head,uri,ix,q_low,mut out)
-_=>{}
-}
-}
-}
-Use(_)|Test(_)|Extern(_)=>{}
-}
-}
-}
-fn workspace_symbol(params:json.Value,docs:Map[Str,Str],root:Str)->Reply!fs{
+fn workspace_symbol(params:json.Value,docs:Map[Str,Str],root:Str,mut cache:lsp_cache.Cache)->Reply!fs{
 var query=""
 match params.get("query"){
 some(v)=>{
@@ -2322,7 +2135,7 @@ for u in docs.keys().sorted(){
 let p=uri_to_path(u)
 let _n=seen_paths.insert(norm_path(p))
 match docs.get(u){
-some(t)=>index_file_symbols(u,t,q_low,mut out)
+some(t)=>index_file_symbols(u,t,q_low,mut cache,mut out)
 none=>{}
 }
 match package.root_of(p){
@@ -2356,7 +2169,7 @@ continue
 }
 let _n=seen_paths.insert(np)
 match fs.read_text(f){
-ok(t)=>index_file_symbols(path_to_uri(f),t,q_low,mut out)
+ok(t)=>index_file_symbols(path_to_uri(f),t,q_low,mut cache,mut out)
 err(_)=>{}
 }
 }
@@ -2472,7 +2285,7 @@ let clamped=if params.is_empty(){0}else if active_param>=params.len(){params.len
 "\{\"signatures\":[\{\"label\":{diag.json_str(label)},\"parameters\":[{ps.join(",")}]\}],\"activeSignature\":0,\"activeParameter\":{clamped}\}"
 }
 /// Resolve a function/method signature at `open_paren` (byte offset of `(` in `doc_text`).
-fn resolve_sig_at(nav:NavProject,doc_text:Str,open_paren:Int,active_param:Int)->Opt[Str]{
+fn resolve_sig_at(nav:lsp_cache.NavProject,doc_text:Str,open_paren:Int,active_param:Int)->Opt[Str]{
 let p=nav.p
 var end=open_paren
 while end>0 and(doc_text.byte_at(end-1)==32 or doc_text.byte_at(end-1)==9){
@@ -2611,7 +2424,7 @@ none=>{}
 }
 none
 }
-fn signature_help(params:json.Value,docs:Map[Str,Str],stddir:Str)->Reply!fs!net!env!stdio{
+fn signature_help(params:json.Value,docs:Map[Str,Str],stddir:Str,mut cache:lsp_cache.Cache)->Reply!fs!net!env!stdio{
 let doc=match open_doc(params,docs){
 ok(d)=>d
 err(e)=>return e
@@ -2625,7 +2438,7 @@ some(c)=>c
 none=>return Reply.Result("null")
 }
 // First try analyzing the document as-is.
-match load_nav(doc.0,doc.1,docs,stddir){
+match load_nav(doc.0,doc.1,docs,stddir,mut cache){
 some(nav)=>{
 match resolve_sig_at(nav,doc.1,call.0,call.1){
 some(res)=>return Reply.Result(res)
@@ -2638,7 +2451,7 @@ none=>{}
 let patched="{doc.1.byte_slice(0,call.0+1)}){doc.1.byte_slice(local_pos,doc.1.byte_len())}"
 var docs2=docs
 let _old=docs2.insert(doc.0,patched)
-match load_nav(doc.0,patched,docs2,stddir){
+match lsp_cache.load_uncached(doc.0,patched,docs2,stddir){
 some(nav)=>{
 match resolve_sig_at(nav,patched,call.0,call.1){
 some(res)=>return Reply.Result(res)
