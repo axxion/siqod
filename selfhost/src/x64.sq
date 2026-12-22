@@ -2191,6 +2191,491 @@ self.byte(n)
 fn pmaddwd(mut self,dst:Int,src:Int){
 self.emit(102,false,false,[15,245],dst,Rm.RReg(src),false,0)
 }
+// x86-64 only: SSE2 vector shift/multiply/conversion helpers.
+fn psllw_r(mut self,dst:Int,cnt:Int){
+self.emit(102,false,false,[15,241],dst,Rm.RReg(cnt),false,0)
+}
+fn psrlw_r(mut self,dst:Int,cnt:Int){
+self.emit(102,false,false,[15,209],dst,Rm.RReg(cnt),false,0)
+}
+fn pslld_r(mut self,dst:Int,cnt:Int){
+self.emit(102,false,false,[15,242],dst,Rm.RReg(cnt),false,0)
+}
+fn psrld_r(mut self,dst:Int,cnt:Int){
+self.emit(102,false,false,[15,210],dst,Rm.RReg(cnt),false,0)
+}
+fn psrad_r(mut self,dst:Int,cnt:Int){
+self.emit(102,false,false,[15,226],dst,Rm.RReg(cnt),false,0)
+}
+fn psllq_r(mut self,dst:Int,cnt:Int){
+self.emit(102,false,false,[15,243],dst,Rm.RReg(cnt),false,0)
+}
+fn psrlq_r(mut self,dst:Int,cnt:Int){
+self.emit(102,false,false,[15,211],dst,Rm.RReg(cnt),false,0)
+}
+fn psllw_i(mut self,dst:Int,n:Int){
+self.emit(102,false,false,[15,113],6,Rm.RReg(dst),false,1)
+self.byte(n)
+}
+fn psrlw_i(mut self,dst:Int,n:Int){
+self.emit(102,false,false,[15,113],2,Rm.RReg(dst),false,1)
+self.byte(n)
+}
+fn pmullw(mut self,dst:Int,src:Int){
+self.emit(102,false,false,[15,213],dst,Rm.RReg(src),false,0)
+}
+fn pmuludq(mut self,dst:Int,src:Int){
+self.emit(102,false,false,[15,244],dst,Rm.RReg(src),false,0)
+}
+fn cvtdq2ps(mut self,dst:Int,src:Int){
+self.emit(-1,false,false,[15,91],dst,Rm.RReg(src),false,0)
+}
+fn cvttps2dq(mut self,dst:Int,src:Int){
+self.emit(243,false,false,[15,91],dst,Rm.RReg(src),false,0)
+}
+// Lane-wise shift of integer vector `dst` by `cnt_gp` (already checked in `0..bits`; `cnt_gp` is `RCX`).
+// `kind`: 0 = shl, 1 = shr (arithmetic for signed lanes, logical for bytes), 2 = shr_u (logical).
+pub fn vsh(mut self,p:Pk,kind:Int,dst:Int,cnt_gp:Int,t1:Int,t2:Int){
+if self.rv{
+self.rv_vsh(p,kind,dst,cnt_gp)
+return
+}
+if self.arm{
+let d=a64.fpr(dst)
+let u=a64.fpr(t1)
+let cr=a64.gpr(cnt_gp)
+let bits=pk_bits(p)
+let sz=a64.simd_size(bits)<<22
+if kind==0{
+self.word(a64.simd_dup_gen(bits,u,cr))
+self.word(a64.simd3(1847608320|sz,d,d,u))
+}else{
+self.word(a64.addsub_rr(true,1,false,a64.T0,a64.ZR,cr,0,0))
+self.word(a64.simd_dup_gen(bits,u,a64.T0))
+let base=if kind==1 and bits!=8{1310737408}else{1847608320}
+self.word(a64.simd3(base|sz,d,d,u))
+}
+return
+}
+self.movq_xr(t1,cnt_gp)
+if p==Pk.PkD{
+if kind==0{
+self.pslld_r(dst,t1)
+}else if kind==1{
+self.psrad_r(dst,t1)
+}else{
+self.psrld_r(dst,t1)
+}
+}else if p==Pk.PkQ{
+if kind==0{
+self.psllq_r(dst,t1)
+}else if kind==2{
+self.psrlq_r(dst,t1)
+}else{
+// SSE2 has no `psraq`: `(x ^ sign_mask) >>> n ^ sign_mask`.
+self.movaps_rr(t2,dst)
+self.psrad(t2,31)
+self.pshufd(t2,t2,245)
+self.vop(Vop.VXor,Pk.PkQ,dst,t2)
+self.psrlq_r(dst,t1)
+self.vop(Vop.VXor,Pk.PkQ,dst,t2)
+}
+}else{
+// `U8x16`: shift 16-bit lanes then mask off bits that crossed byte boundaries.
+if kind==0{
+self.psllw_r(dst,t1)
+self.mov_ri(RDX,255)
+self.shift_cl(SH_SHL,Size.B64,RDX)
+}else{
+self.psrlw_r(dst,t1)
+self.mov_ri(RDX,255)
+self.shift_cl(SH_SHR,Size.B64,RDX)
+}
+self.vsplat(Pk.PkB,t2,RDX)
+self.vop(Vop.VAnd,Pk.PkB,dst,t2)
+}
+}
+fn rv_vsh(mut self,p:Pk,kind:Int,dst:Int,cnt_gp:Int){
+let cr=rv64.gpr(cnt_gp)
+for h in 0..2{
+self.word(rv64.fmv_to_int(true,rv64.T0,16*h+dst))
+if p==Pk.PkQ{
+self.word(rv64.rop(if kind==1{32}else{0},if kind==0{1}else{5},rv64.T0,rv64.T0,cr))
+}else if p==Pk.PkD{
+let f7=if kind==1{32}else{0}
+let f3=if kind==0{1}else{5}
+self.word(rv64.ropw(f7,f3,rv64.T1,rv64.T0,cr))
+self.word(rv64.srli(rv64.T2,rv64.T0,32))
+self.word(rv64.ropw(f7,f3,rv64.T2,rv64.T2,cr))
+self.rv_zext32(rv64.T1,rv64.T1)
+self.word(rv64.slli(rv64.T2,rv64.T2,32))
+self.word(rv64.or_(rv64.T0,rv64.T1,rv64.T2))
+}else{
+let f3=if kind==0{1}else{5}
+self.word(rv64.rop(0,f3,rv64.T0,rv64.T0,cr))
+self.word(rv64.addi(rv64.T1,rv64.ZERO,255))
+self.word(rv64.rop(0,f3,rv64.T1,rv64.T1,cr))
+self.word(rv64.andi(rv64.T1,rv64.T1,255))
+self.rv_li(rv64.T2,72340172838076673)
+self.word(rv64.mul(rv64.T1,rv64.T1,rv64.T2))
+self.word(rv64.and_(rv64.T0,rv64.T0,rv64.T1))
+}
+self.word(rv64.fmv_from_int(true,16*h+dst,rv64.T0))
+}
+}
+// Lane-wise wrapping integer multiplication: `dst = dst * src` modulo 2^bits.
+pub fn vmul_wrap(mut self,p:Pk,dst:Int,src:Int,t1:Int,t2:Int){
+if self.rv{
+self.rv_vmul_wrap(p,dst,src)
+return
+}
+if self.arm{
+let d=a64.fpr(dst)
+let s=a64.fpr(src)
+if p==Pk.PkQ{
+for i in 0..2{
+self.word(a64.simd_umov(64,a64.T0,d,i))
+self.word(a64.simd_umov(64,a64.T1,s,i))
+self.word(a64.madd(true,false,a64.T0,a64.T0,a64.T1,a64.ZR))
+self.word(a64.simd_ins_gen(64,d,i,a64.T0))
+}
+}else{
+let sz=a64.simd_size(pk_bits(p))<<22
+self.word(a64.simd3(1310759936|sz,d,d,s))
+}
+return
+}
+if p==Pk.PkB{
+self.movaps_rr(t1,dst)
+self.pmullw(t1,src)
+self.psllw_i(t1,8)
+self.psrlw_i(t1,8)
+self.psrlw_i(dst,8)
+self.movaps_rr(t2,src)
+self.psrlw_i(t2,8)
+self.pmullw(dst,t2)
+self.psllw_i(dst,8)
+self.vop(Vop.VOr,Pk.PkB,dst,t1)
+}else if p==Pk.PkD{
+self.movaps_rr(t1,dst)
+self.movaps_rr(t2,src)
+self.pmuludq(dst,src)
+self.pshufd(t1,t1,245)
+self.pshufd(t2,t2,245)
+self.pmuludq(t1,t2)
+self.pshufd(dst,dst,8)
+self.pshufd(t1,t1,8)
+self.punpckdq(false,dst,t1)
+}else{
+self.movq_rx(RAX,dst)
+self.movq_rx(RDX,src)
+self.imul_rr(Size.B64,RAX,RDX)
+self.movq_xr(t1,RAX)
+self.pshufd(dst,dst,238)
+self.movaps_rr(t2,src)
+self.pshufd(t2,t2,238)
+self.movq_rx(RAX,dst)
+self.movq_rx(RDX,t2)
+self.imul_rr(Size.B64,RAX,RDX)
+self.movq_xr(dst,RAX)
+self.movlhps(t1,dst)
+self.movaps_rr(dst,t1)
+}
+}
+fn rv_vmul_wrap(mut self,p:Pk,dst:Int,src:Int){
+for h in 0..2{
+self.word(rv64.fmv_to_int(true,rv64.T0,16*h+dst))
+self.word(rv64.fmv_to_int(true,rv64.T1,16*h+src))
+if p==Pk.PkQ{
+self.word(rv64.mul(rv64.T0,rv64.T0,rv64.T1))
+self.word(rv64.fmv_from_int(true,16*h+dst,rv64.T0))
+}else if p==Pk.PkD{
+self.word(rv64.ropw(1,0,rv64.T2,rv64.T0,rv64.T1))
+self.word(rv64.srli(rv64.T0,rv64.T0,32))
+self.word(rv64.srli(rv64.T1,rv64.T1,32))
+self.word(rv64.ropw(1,0,rv64.T3,rv64.T0,rv64.T1))
+self.rv_zext32(rv64.T2,rv64.T2)
+self.word(rv64.slli(rv64.T3,rv64.T3,32))
+self.word(rv64.or_(rv64.T2,rv64.T2,rv64.T3))
+self.word(rv64.fmv_from_int(true,16*h+dst,rv64.T2))
+}else{
+self.word(rv64.addi(rv64.T2,rv64.ZERO,0))
+for k in 0..8{
+self.word(rv64.andi(rv64.T3,rv64.T0,255))
+self.word(rv64.andi(rv64.T4,rv64.T1,255))
+self.word(rv64.mul(rv64.T3,rv64.T3,rv64.T4))
+self.word(rv64.andi(rv64.T3,rv64.T3,255))
+if k>0{
+self.word(rv64.slli(rv64.T3,rv64.T3,8*k))
+}
+self.word(rv64.or_(rv64.T2,rv64.T2,rv64.T3))
+if k<7{
+self.word(rv64.srli(rv64.T0,rv64.T0,8))
+self.word(rv64.srli(rv64.T1,rv64.T1,8))
+}
+}
+self.word(rv64.fmv_from_int(true,16*h+dst,rv64.T2))
+}
+}
+}
+// Lane-wise integer multiplication with overflow detection: `dst = dst * src` (wrapped) and `ov_gp` = 0 iff no lane overflowed.
+// `src`, `t1`, `t2`, `RAX`, `RCX`, `RDX` are overwritten.
+pub fn vmul_ov(mut self,p:Pk,ov_gp:Int,dst:Int,src:Int,t1:Int,t2:Int){
+if self.rv{
+self.rv_vmul_ov(p,ov_gp,dst,src)
+return
+}
+if self.arm{
+let ov=a64.gpr(ov_gp)
+let d=a64.fpr(dst)
+let s=a64.fpr(src)
+let u=a64.fpr(t1)
+let v=a64.fpr(t2)
+if p==Pk.PkB{
+self.word(a64.simd3(773898240,u,d,s))
+self.word(a64.simd3(1847640064,v,d,s))
+self.word(a64.simd3(1319115776,u,u,v))
+self.word(a64.simd_ushr(16,u,u,8))
+self.word(a64.simd_umov(64,a64.T0,u,0))
+self.word(a64.simd_umov(64,a64.T1,u,1))
+self.word(a64.logic_rr(true,1,false,ov,a64.T0,a64.T1,0,0))
+self.word(a64.simd3(1310759936,d,d,s))
+}else if p==Pk.PkD{
+self.word(a64.logic_rr(true,1,false,ov,a64.ZR,a64.ZR,0,0))
+for i in 0..4{
+self.word(a64.simd_umov(32,a64.T0,d,i))
+self.word(a64.bfm(true,0,a64.T0,a64.T0,0,31))
+self.word(a64.simd_umov(32,a64.T1,s,i))
+self.word(a64.bfm(true,0,a64.T1,a64.T1,0,31))
+self.word(a64.madd(true,false,a64.T0,a64.T0,a64.T1,a64.ZR))
+self.word(a64.bfm(true,0,a64.T1,a64.T0,0,31))
+self.word(a64.logic_rr(true,2,false,a64.T0,a64.T0,a64.T1,0,0))
+self.word(a64.logic_rr(true,1,false,ov,ov,a64.T0,0,0))
+}
+self.word(a64.simd3(1310759936|(2<<22),d,d,s))
+}else{
+let rdx=a64.gpr(RDX)
+self.word(a64.logic_rr(true,1,false,ov,a64.ZR,a64.ZR,0,0))
+for i in 0..2{
+self.word(a64.simd_umov(64,a64.T0,d,i))
+self.word(a64.simd_umov(64,a64.T1,s,i))
+self.word(a64.mulh(true,rdx,a64.T0,a64.T1))
+self.word(a64.madd(true,false,a64.T0,a64.T0,a64.T1,a64.ZR))
+self.word(a64.simd_ins_gen(64,d,i,a64.T0))
+self.word(a64.bfm(true,0,a64.T0,a64.T0,63,63))
+self.word(a64.logic_rr(true,2,false,a64.T0,a64.T0,rdx,0,0))
+self.word(a64.logic_rr(true,1,false,ov,ov,a64.T0,0,0))
+}
+}
+return
+}
+if p==Pk.PkB{
+self.movaps_rr(t1,dst)
+self.psllw_i(t1,8)
+self.psrlw_i(t1,8)
+self.movaps_rr(t2,src)
+self.psllw_i(t2,8)
+self.psrlw_i(t2,8)
+self.pmullw(t1,t2)
+self.psrlw_i(dst,8)
+self.movaps_rr(t2,src)
+self.psrlw_i(t2,8)
+self.pmullw(dst,t2)
+// High byte of any 16-bit product is non-zero iff that byte lane overflowed 255.
+self.movaps_rr(t2,t1)
+self.psrlw_i(t2,8)
+self.movaps_rr(src,dst)
+self.psrlw_i(src,8)
+self.vop(Vop.VOr,Pk.PkB,t2,src)
+// Combine low bytes into `dst`.
+self.psllw_i(dst,8)
+self.psllw_i(t1,8)
+self.psrlw_i(t1,8)
+self.vop(Vop.VOr,Pk.PkB,dst,t1)
+// `ov_gp == 0` iff every byte of `t2` is zero.
+self.vop(Vop.VXor,Pk.PkD,src,src)
+self.vop(Vop.VEq,Pk.PkB,t2,src)
+self.vmask(Pk.PkB,ov_gp,t2,src)
+self.alu_ri(ALU_XOR,Size.B64,ov_gp,65535)
+}else if p==Pk.PkD{
+// Check all four signed 32-bit products while rotating `dst` and `src` 4 times (back to original order), then `vmul_wrap`.
+self.vop(Vop.VXor,Pk.PkD,t2,t2)
+for _k in 0..4{
+self.movq_rx(RAX,dst)
+self.shift_ri(SH_SHL,Size.B64,RAX,32)
+self.shift_ri(SH_SAR,Size.B64,RAX,32)
+self.movq_rx(RDX,src)
+self.shift_ri(SH_SHL,Size.B64,RDX,32)
+self.shift_ri(SH_SAR,Size.B64,RDX,32)
+self.imul_rr(Size.B64,RAX,RDX)
+self.mov_rr(Size.B64,RCX,RAX)
+self.shift_ri(SH_SHL,Size.B64,RCX,32)
+self.shift_ri(SH_SAR,Size.B64,RCX,32)
+self.alu_rr(ALU_XOR,Size.B64,RCX,RAX)
+self.movq_xr(t1,RCX)
+self.vop(Vop.VOr,Pk.PkQ,t2,t1)
+self.pshufd(dst,dst,57)
+self.pshufd(src,src,57)
+}
+self.movq_rx(ov_gp,t2)
+self.vmul_wrap(Pk.PkD,dst,src,t1,t2)
+}else{
+// Two 64-bit signed lanes using 128-bit `imul rdx` (`RDX:RAX`).
+self.movq_rx(RAX,dst)
+self.movq_rx(RDX,src)
+self.imul_high(RDX)
+self.movq_xr(t1,RAX)
+self.shift_ri(SH_SAR,Size.B64,RAX,63)
+self.alu_rr(ALU_XOR,Size.B64,RAX,RDX)
+self.movq_xr(t2,RAX)
+self.pshufd(dst,dst,238)
+self.pshufd(src,src,238)
+self.movq_rx(RAX,dst)
+self.movq_rx(RDX,src)
+self.imul_high(RDX)
+self.movq_xr(dst,RAX)
+self.shift_ri(SH_SAR,Size.B64,RAX,63)
+self.alu_rr(ALU_XOR,Size.B64,RAX,RDX)
+self.movq_rx(RCX,t2)
+self.alu_rr(ALU_OR,Size.B64,RAX,RCX)
+if ov_gp!=RAX{
+self.mov_rr(Size.B64,ov_gp,RAX)
+}
+self.movlhps(t1,dst)
+self.movaps_rr(dst,t1)
+}
+}
+fn rv_vmul_ov(mut self,p:Pk,ov_gp:Int,dst:Int,src:Int){
+let ov=rv64.gpr(ov_gp)
+self.rv_kill(ov)
+self.word(rv64.addi(ov,rv64.ZERO,0))
+for h in 0..2{
+self.word(rv64.fmv_to_int(true,rv64.T0,16*h+dst))
+self.word(rv64.fmv_to_int(true,rv64.T1,16*h+src))
+if p==Pk.PkQ{
+self.word(rv64.mul(rv64.T2,rv64.T0,rv64.T1))
+self.word(rv64.mulh(rv64.T3,rv64.T0,rv64.T1))
+self.word(rv64.fmv_from_int(true,16*h+dst,rv64.T2))
+self.word(rv64.srai(rv64.T2,rv64.T2,63))
+self.word(rv64.xor(rv64.T2,rv64.T2,rv64.T3))
+self.word(rv64.or_(ov,ov,rv64.T2))
+}else if p==Pk.PkD{
+// Low 32-bit lane.
+self.word(rv64.addiw(rv64.T2,rv64.T0,0))
+self.word(rv64.addiw(rv64.T3,rv64.T1,0))
+self.word(rv64.mul(rv64.T2,rv64.T2,rv64.T3))
+self.word(rv64.addiw(rv64.T4,rv64.T2,0))
+self.word(rv64.xor(rv64.T4,rv64.T4,rv64.T2))
+self.word(rv64.or_(ov,ov,rv64.T4))
+// High 32-bit lane.
+self.word(rv64.srai(rv64.T0,rv64.T0,32))
+self.word(rv64.srai(rv64.T1,rv64.T1,32))
+self.word(rv64.mul(rv64.T3,rv64.T0,rv64.T1))
+self.word(rv64.addiw(rv64.T4,rv64.T3,0))
+self.word(rv64.xor(rv64.T4,rv64.T4,rv64.T3))
+self.word(rv64.or_(ov,ov,rv64.T4))
+// Pack low 32 bits of both products.
+self.rv_zext32(rv64.T2,rv64.T2)
+self.word(rv64.slli(rv64.T3,rv64.T3,32))
+self.word(rv64.or_(rv64.T2,rv64.T2,rv64.T3))
+self.word(rv64.fmv_from_int(true,16*h+dst,rv64.T2))
+}else{
+self.word(rv64.addi(rv64.T2,rv64.ZERO,0))
+for k in 0..8{
+self.word(rv64.andi(rv64.T3,rv64.T0,255))
+self.word(rv64.andi(rv64.T4,rv64.T1,255))
+self.word(rv64.mul(rv64.T3,rv64.T3,rv64.T4))
+self.word(rv64.srli(rv64.T4,rv64.T3,8))
+self.word(rv64.or_(ov,ov,rv64.T4))
+self.word(rv64.andi(rv64.T3,rv64.T3,255))
+if k>0{
+self.word(rv64.slli(rv64.T3,rv64.T3,8*k))
+}
+self.word(rv64.or_(rv64.T2,rv64.T2,rv64.T3))
+if k<7{
+self.word(rv64.srli(rv64.T0,rv64.T0,8))
+self.word(rv64.srli(rv64.T1,rv64.T1,8))
+}
+}
+self.word(rv64.fmv_from_int(true,16*h+dst,rv64.T2))
+}
+}
+}
+// Convert signed integer vector `src` (`I32x4` or `I64x2`) to floating-point vector `dst` (`F32x4` or `F64x2`).
+pub fn vcvt_i2f(mut self,double:Bool,dst:Int,src:Int,t1:Int){
+if self.rv{
+for h in 0..2{
+self.word(rv64.fmv_to_int(true,rv64.T0,16*h+src))
+if double{
+self.word(rv64.fcvt_from_int(true,16*h+dst,rv64.T0))
+}else{
+self.word(rv64.addiw(rv64.T1,rv64.T0,0))
+self.word(rv64.fcvt_from_int(false,15,rv64.T1))
+self.word(rv64.fmv_to_int(false,rv64.T2,15))
+self.word(rv64.srai(rv64.T1,rv64.T0,32))
+self.word(rv64.fcvt_from_int(false,15,rv64.T1))
+self.word(rv64.fmv_to_int(false,rv64.T3,15))
+self.rv_zext32(rv64.T2,rv64.T2)
+self.word(rv64.slli(rv64.T3,rv64.T3,32))
+self.word(rv64.or_(rv64.T2,rv64.T2,rv64.T3))
+self.word(rv64.fmv_from_int(true,16*h+dst,rv64.T2))
+}
+}
+return
+}
+if self.arm{
+self.word(a64.simd_scvtf(double,a64.fpr(dst),a64.fpr(src)))
+return
+}
+if not double{
+self.cvtdq2ps(dst,src)
+}else{
+self.pshufd(t1,src,238)
+self.movq_rx(RAX,src)
+self.cvtsi2sd(dst,RAX)
+self.movq_rx(RAX,t1)
+self.cvtsi2sd(t1,RAX)
+self.movlhps(dst,t1)
+}
+}
+// Convert floating-point vector `src` (`F32x4` or `F64x2`, already range-checked) to signed integer vector `dst` (`I32x4` or `I64x2`), truncating toward zero.
+pub fn vcvt_f2i(mut self,double:Bool,dst:Int,src:Int,t1:Int){
+if self.rv{
+for h in 0..2{
+if double{
+self.word(rv64.fcvt_to_int(true,rv64.T0,16*h+src))
+self.word(rv64.fmv_from_int(true,16*h+dst,rv64.T0))
+}else{
+self.word(rv64.fmv_to_int(true,rv64.T0,16*h+src))
+self.word(rv64.fmv_from_int(false,15,rv64.T0))
+self.word(rv64.fcvt_to_int(false,rv64.T2,15))
+self.word(rv64.srli(rv64.T1,rv64.T0,32))
+self.word(rv64.fmv_from_int(false,15,rv64.T1))
+self.word(rv64.fcvt_to_int(false,rv64.T3,15))
+self.rv_zext32(rv64.T2,rv64.T2)
+self.word(rv64.slli(rv64.T3,rv64.T3,32))
+self.word(rv64.or_(rv64.T2,rv64.T2,rv64.T3))
+self.word(rv64.fmv_from_int(true,16*h+dst,rv64.T2))
+}
+}
+return
+}
+if self.arm{
+self.word(a64.simd_fcvtzs(double,a64.fpr(dst),a64.fpr(src)))
+return
+}
+if not double{
+self.cvttps2dq(dst,src)
+}else{
+self.cvttsd2si(RAX,src)
+self.movq_xr(t1,RAX)
+self.movhlps(dst,src)
+self.cvttsd2si(RAX,dst)
+self.movq_xr(dst,RAX)
+self.movlhps(t1,dst)
+self.movaps_rr(dst,t1)
+}
+}
 // x86-64 only (the other targets move lanes of a list one at a time): `dst` = the two floats of the low half of `src` as
 // doubles.
 pub fn cvtps2pd(mut self,dst:Int,src:Int){

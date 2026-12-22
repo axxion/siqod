@@ -1,0 +1,341 @@
+// V.1b SIMD vector operations: shifts, rotations, vector conversions (`I32x4 <-> F32x4`,
+// `I64x2 <-> F64x2`), integer multiplication (`*`, `wrap_mul`), and `U8x16` stores into
+// `Bytes` and `Buf[U8]`, checked against scalar references on edge values and PRNG rounds.
+struct Rng {
+    s: Int
+}
+impl Rng {
+    fn next(mut self) -> Int {
+        self.s = self.s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+        (self.s >> 11) & 9007199254740991
+    }
+}
+const ROUNDS = 200
+
+fn rep(name: Str, bad: Int) {
+    if bad == 0 {
+        print("{name} ok")
+    } else {
+        print("{name} BAD {bad}")
+    }
+}
+fn wrap(v: Int, bits: Int) -> Int {
+    let half = 1 << (bits - 1)
+    (v.wrap_add(half) & ((1 << bits) - 1)) - half
+}
+fn pick(r: mut Rng, bits: Int) -> Int {
+    let k = r.next() % 9
+    let top = if bits == 64 { 9223372036854775807 } else { (1 << (bits - 1)) - 1 }
+    if k == 0 {
+        0
+    } else if k == 1 {
+        -1
+    } else if k == 2 {
+        top
+    } else if k == 3 {
+        -top - 1
+    } else if k == 4 {
+        1
+    } else if bits == 64 {
+        r.next().wrap_mul(-7046029254386353131).wrap_add(r.next())
+    } else {
+        wrap(r.next() ^ (r.next() << 7), bits)
+    }
+}
+fn pickb(r: mut Rng) -> Int {
+    let k = r.next() % 6
+    if k == 0 {
+        0
+    } else if k == 1 {
+        255
+    } else if k == 2 {
+        128
+    } else if k == 3 {
+        127
+    } else {
+        r.next() % 256
+    }
+}
+fn lu(v: U8x16) -> List[Int] {
+    var out: List[Int] = []
+    for i in 0..16 {
+        out.push(v[i].to[Int]())
+    }
+    out
+}
+fn mku(x: List[Int]) -> U8x16 {
+    var v = U8x16.splat(0)
+    for i in 0..16 {
+        v[i] = x[i].to[U8]()
+    }
+    v
+}
+fn l32(v: I32x4) -> List[Int] {
+    [v[0].to[Int](), v[1].to[Int](), v[2].to[Int](), v[3].to[Int]()]
+}
+fn mk32(x: List[Int]) -> I32x4 {
+    I32x4.of(x[0].to[I32](), x[1].to[I32](), x[2].to[I32](), x[3].to[I32]())
+}
+fn l64(v: I64x2) -> List[Int] {
+    [v[0], v[1]]
+}
+
+fn t_u8x16_v1b() {
+    var r = Rng { s: 101 }
+    var bad_shift = 0
+    var bad_rot = 0
+    var bad_wmul = 0
+    var bad_mul = 0
+    var bad_store = 0
+    for k in 0..ROUNDS {
+        var x: List[Int] = []
+        var y: List[Int] = []
+        for _i in 0..16 {
+            x.push(pickb(mut r))
+            y.push(pickb(mut r))
+        }
+        let a = mku(x)
+        let b = mku(y)
+        let n = k % 8
+        var sl: List[Int] = []
+        var sr: List[Int] = []
+        var rl: List[Int] = []
+        var rr: List[Int] = []
+        var wm: List[Int] = []
+        for i in 0..16 {
+            sl.push((x[i] << n) & 255)
+            sr.push(x[i] >> n)
+            let rot = k % 17 - 4
+            let rk = rot & 7
+            let rrk = (-rot) & 7
+            rl.push(if rk == 0 { x[i] } else { ((x[i] << rk) | (x[i] >> (8 - rk))) & 255 })
+            rr.push(if rrk == 0 { x[i] } else { ((x[i] << rrk) | (x[i] >> (8 - rrk))) & 255 })
+            wm.push((x[i] * y[i]) & 255)
+        }
+        if lu(a << n) != sl or lu(a.shl(n)) != sl or lu(a >> n) != sr or lu(a.shr(n)) != sr {
+            bad_shift += 1
+        }
+        let rot = k % 17 - 4
+        if lu(a.rotate_left(rot)) != rl or lu(a.rotate_right(rot)) != rr {
+            bad_rot += 1
+        }
+        if lu(a.wrap_mul(b)) != wm {
+            bad_wmul += 1
+        }
+        var sx: List[Int] = []
+        var sy: List[Int] = []
+        var sm: List[Int] = []
+        for i in 0..16 {
+            let p = x[i] % 16
+            let q = y[i] % 16
+            sx.push(p)
+            sy.push(q)
+            sm.push(p * q)
+        }
+        var prod = mku(sx)
+        let mul_direct = prod * mku(sy)
+        prod *= mku(sy)
+        if lu(mul_direct) != sm or lu(prod) != sm {
+            bad_mul += 1
+        }
+        // `U8x16.store` into `Bytes` (with COW check) and `U8x16.store_buf` into `Buf[U8]`.
+        var raw: List[Int] = []
+        for _i in 0..32 {
+            raw.push(pickb(mut r))
+        }
+        let orig = Bytes.of(raw)
+        var bs = orig
+        let at = k % 17
+        a.store(mut bs, at)
+        var ok_b = bs.len() == 32 and orig.len() == 32
+        for i in 0..32 {
+            if orig[i] != raw[i] {
+                ok_b = false
+            }
+            let want = if i >= at and i < at + 16 { x[i - at] } else { raw[i] }
+            if bs[i] != want {
+                ok_b = false
+            }
+        }
+        var buf: Buf[U8] = Buf.new(32)
+        for i in 0..32 {
+            buf[i] = raw[i].to[U8]()
+        }
+        let buf_orig = buf
+        a.store_buf(mut buf, at)
+        for i in 0..32 {
+            if buf_orig[i].to[Int]() != raw[i] {
+                ok_b = false
+            }
+            let want = if i >= at and i < at + 16 { x[i - at] } else { raw[i] }
+            if buf[i].to[Int]() != want {
+                ok_b = false
+            }
+        }
+        if not ok_b {
+            bad_store += 1
+        }
+    }
+    rep("U8x16.shift", bad_shift)
+    rep("U8x16.rot", bad_rot)
+    rep("U8x16.wrap_mul", bad_wmul)
+    rep("U8x16.mul", bad_mul)
+    rep("U8x16.store", bad_store)
+}
+
+fn t_i32x4_v1b() {
+    var r = Rng { s: 202 }
+    var bad_shift = 0
+    var bad_rot = 0
+    var bad_wmul = 0
+    var bad_mul = 0
+    var bad_conv = 0
+    for k in 0..ROUNDS {
+        let x = [pick(mut r, 32), pick(mut r, 32), pick(mut r, 32), pick(mut r, 32)]
+        let y = [pick(mut r, 32), pick(mut r, 32), pick(mut r, 32), pick(mut r, 32)]
+        let a = mk32(x)
+        let b = mk32(y)
+        let n = k % 32
+        var sl: List[Int] = []
+        var sr: List[Int] = []
+        var sru: List[Int] = []
+        var rl: List[Int] = []
+        var rr: List[Int] = []
+        var wm: List[Int] = []
+        let rot = k % 65 - 16
+        for i in 0..4 {
+            let xi = x[i].to[I32]()
+            sl.push((xi << n).to[Int]())
+            sr.push((xi >> n).to[Int]())
+            let u = x[i] & 4294967295
+            sru.push(wrap(u >> n, 32))
+            rl.push(xi.rotate_left(rot).to[Int]())
+            rr.push(xi.rotate_right(rot).to[Int]())
+            wm.push(xi.wrap_mul(y[i].to[I32]()).to[Int]())
+        }
+        if l32(a << n) != sl or l32(a.shl(n)) != sl or l32(a >> n) != sr or l32(a.shr(n)) != sr or l32(a.shr_u(n)) != sru {
+            bad_shift += 1
+        }
+        if l32(a.rotate_left(rot)) != rl or l32(a.rotate_right(rot)) != rr {
+            bad_rot += 1
+        }
+        if l32(a.wrap_mul(b)) != wm {
+            bad_wmul += 1
+        }
+        // Checked `*` and `*=` where products fit in I32.
+        var sx: List[Int] = []
+        var sy: List[Int] = []
+        var sm: List[Int] = []
+        for i in 0..4 {
+            let p = wrap(x[i], 16)
+            let q = wrap(y[i], 16)
+            sx.push(p)
+            sy.push(q)
+            sm.push(p * q)
+        }
+        var prod = mk32(sx)
+        let mul_direct = prod * mk32(sy)
+        prod *= mk32(sy)
+        if l32(mul_direct) != sm or l32(prod) != sm {
+            bad_mul += 1
+        }
+        // `I32x4.to_f32x4` matches scalar `I32.to[F32]()` bit-for-bit.
+        let vf = a.to_f32x4()
+        for i in 0..4 {
+            if vf[i].bits() != x[i].to[I32]().to[F32]().bits() {
+                bad_conv += 1
+            }
+        }
+        // `F32x4.to_i32x4` on in-range floats (including fractional and boundary values).
+        let f0: F32 = if k == 0 { -2147483648.0 } else { (wrap(x[0], 24)).to[F32]() + 0.75 }
+        let f1: F32 = if k == 0 { 2147483520.0 } else { (wrap(x[1], 24)).to[F32]() - 0.75 }
+        let f2: F32 = if k == 0 { -0.0 } else { (wrap(x[2], 20)).to[F32]() / 3.0 }
+        let f3: F32 = if k == 0 { 0.0 } else { (wrap(x[3], 20)).to[F32]() / 7.0 }
+        let fv = F32x4.of(f0, f1, f2, f3)
+        let iv = fv.to_i32x4()
+        if l32(iv) != [f0.to[I32]().to[Int](), f1.to[I32]().to[Int](), f2.to[I32]().to[Int](), f3.to[I32]().to[Int]()] {
+            bad_conv += 1
+        }
+    }
+    rep("I32x4.shift", bad_shift)
+    rep("I32x4.rot", bad_rot)
+    rep("I32x4.wrap_mul", bad_wmul)
+    rep("I32x4.mul", bad_mul)
+    rep("I32x4.conv", bad_conv)
+}
+
+fn t_i64x2_v1b() {
+    var r = Rng { s: 303 }
+    var bad_shift = 0
+    var bad_rot = 0
+    var bad_wmul = 0
+    var bad_mul = 0
+    var bad_conv = 0
+    for k in 0..ROUNDS {
+        let x = [pick(mut r, 64), pick(mut r, 64)]
+        let y = [pick(mut r, 64), pick(mut r, 64)]
+        let a = I64x2.of(x[0], x[1])
+        let b = I64x2.of(y[0], y[1])
+        let n = k % 64
+        var sl: List[Int] = []
+        var sr: List[Int] = []
+        var sru: List[Int] = []
+        var rl: List[Int] = []
+        var rr: List[Int] = []
+        var wm: List[Int] = []
+        let rot = k % 129 - 32
+        for i in 0..2 {
+            sl.push(x[i] << n)
+            sr.push(x[i] >> n)
+            let u = if n == 0 { x[i] } else { (x[i] >> n) & ((1 << (64 - n)).wrap_sub(1)) }
+            sru.push(u)
+            rl.push(x[i].rotate_left(rot))
+            rr.push(x[i].rotate_right(rot))
+            wm.push(x[i].wrap_mul(y[i]))
+        }
+        if l64(a << n) != sl or l64(a.shl(n)) != sl or l64(a >> n) != sr or l64(a.shr(n)) != sr or l64(a.shr_u(n)) != sru {
+            bad_shift += 1
+        }
+        if l64(a.rotate_left(rot)) != rl or l64(a.rotate_right(rot)) != rr {
+            bad_rot += 1
+        }
+        if l64(a.wrap_mul(b)) != wm {
+            bad_wmul += 1
+        }
+        // Checked `*` and `*=` where products fit in Int.
+        let p0 = wrap(x[0], 31)
+        let q0 = wrap(y[0], 31)
+        let p1 = wrap(x[1], 31)
+        let q1 = wrap(y[1], 31)
+        var prod = I64x2.of(p0, p1)
+        let mul_direct = prod * I64x2.of(q0, q1)
+        prod *= I64x2.of(q0, q1)
+        if l64(mul_direct) != [p0 * q0, p1 * q1] or l64(prod) != [p0 * q0, p1 * q1] {
+            bad_mul += 1
+        }
+        // `I64x2.to_f64x2` matches scalar `Int.to[Float]()` bit-for-bit.
+        let vf = a.to_f64x2()
+        if vf[0].bits() != x[0].to[Float]().bits() or vf[1].bits() != x[1].to[Float]().bits() {
+            bad_conv += 1
+        }
+        // `F64x2.to_i64x2` on in-range doubles (including boundary values).
+        let d0: Float = if k == 0 { -9223372036854775808.0 } else { (wrap(x[0], 40)).to[Float]() + 0.75 }
+        let d1: Float = if k == 0 { 9223372036854774784.0 } else { (wrap(x[1], 40)).to[Float]() - 0.75 }
+        let dv = F64x2.of(d0, d1)
+        let iv = dv.to_i64x2()
+        if l64(iv) != [d0.to[Int](), d1.to[Int]()] {
+            bad_conv += 1
+        }
+    }
+    rep("I64x2.shift", bad_shift)
+    rep("I64x2.rot", bad_rot)
+    rep("I64x2.wrap_mul", bad_wmul)
+    rep("I64x2.mul", bad_mul)
+    rep("I64x2.conv", bad_conv)
+}
+
+fn main() {
+    t_u8x16_v1b()
+    t_i32x4_v1b()
+    t_i64x2_v1b()
+}
