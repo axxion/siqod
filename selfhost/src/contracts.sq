@@ -664,6 +664,21 @@ true
 _=>false
 }
 }
+fn chooses(e:ast.Expr)->Bool{
+match e.kind{
+Binary{op,..}=>{
+match op{
+And=>true
+Or=>true
+_=>false
+}
+}
+If{..}=>true
+Match{..}=>true
+Closure{..}=>true
+_=>false
+}
+}
 fn is_call(e:ast.Expr)->Bool{
 match e.kind{
 Call{..}=>true
@@ -717,14 +732,21 @@ fn assigned_stmts(ck:typeck.Ck,b:ast.Block,mut out:List[Int]){
 for s in b.stmts{
 match s.kind{
 Assign{place,..}=>{
+var places=[place]
 match place.kind{
+TupleLit(es)=>places=es
+_=>{}
+}
+for x in places{
+match x.kind{
 Ident(_)=>{
-match ck.uses.get(place.span.lo){
+match ck.uses.get(x.span.lo){
 some(Local(id))=>out.push(id)
 _=>{}
 }
 }
 _=>{}
+}
 }
 }
 Let{init,..}=>assigned_expr(ck,init,mut out)
@@ -852,6 +874,8 @@ elig:Map[Int,Bool]
 sites:List[(Int,Int,List[Bool])]
 // Above 0 while the calls inside an expression the prover does not follow are looked at (they may not run: nothing they show is certain).
 quiet:Int
+// Above 0 inside an expression that is not followed and may skip some of what is in it (`and`, `or`, `if`, `match`, a closure).
+unsure:Int
 steps:Int
 // Above 0 while an expression is looked at only for the calls in it: a `?` there is not an exit of the function.
 scratch:Int
@@ -869,6 +893,47 @@ nproofs:Int
 badproofs:List[Str]
 fname:Str
 what:Str
+// What the calls followed for certain showed about a `requires` (see `CallSeen`), by call and clause.
+calls:Map[Str,CallSeen]
+// The invariants of each struct that has some, by its name; and for each invariant at each literal of the followed code (`lit_key`)
+// whether every visit proved it.
+invs:Map[Str,List[ast.Expr]]
+built:Map[Int,Bool]
+}
+// One `requires` at one call: `fails` while every path that got there cannot satisfy it, `reached` once one of them is shown to be taken.
+struct CallSeen{
+lo:Int
+hi:Int
+callee:Str
+index:Int
+fails:Bool
+reached:Bool
+}
+/// The invariants of the program's structs, by the struct's name.
+pub fn invariants_of(ck:typeck.Ck)->Map[Str,List[ast.Expr]]{
+var m:Map[Str,List[ast.Expr]]=Map.new()
+for item in ck.cx.items{
+match item.kind{
+Struct(s)=>{
+if not s.invariants.is_empty()and not m.contains(s.name.name){
+let _p=m.insert(s.name.name,s.invariants)
+}
+}
+_=>{}
+}
+}
+m
+}
+/// One invariant at one struct literal (the start of each), for the proofs that `lower.sq` and `bounds.sq` read.
+pub fn lit_key(lit:Int,inv:ast.Expr)->Int{
+typeck.key(lit,inv.span.lo)
+}
+/// A call that fails a `requires` on every path that reaches it.
+pub struct BadCall{
+pub lo:Int
+pub hi:Int
+pub callee:Str
+pub index:Int
 }
 // What the analysis of one function leaves: the verdicts of its own contracts, and what its calls showed about the contracts of others.
 struct FnOut{
@@ -876,6 +941,8 @@ vs:List[Verdict]
 sites:List[(Int,Int,List[Bool])]
 nproofs:Int
 badproofs:List[Str]
+failing:List[BadCall]
+built:List[(Int,Bool)]
 }
 /// What `--verify-proofs` found: the refutations the checker accepted, and the messages of those it rejected (each a bug of the prover).
 pub struct ProofReport{
@@ -883,6 +950,9 @@ pub checked:Int
 pub bad:List[Str]
 // The release sites of the program (9.520, `releases.sq`): offset and label, filled by `front.check_full_proofs`.
 pub released:List[(Int,Str)]
+pub failing:List[BadCall]
+// The invariants proved at their literal (`lit_key`): no test is written for them there.
+pub built:Map[Int,Bool]
 }
 impl P{
 fn fresh(mut self,name:Str,kind:Int,is_bool:Bool)->Int{
@@ -933,9 +1003,20 @@ fn opaque(mut self,e:ast.Expr,mut st:St)->(Val,F){
 for id in call_locals(self.ck,e){
 self.havoc(id,mut st)
 }
+let choice=if ast.walk(e,[]).any(|x|chooses(x)){1}else{0}
+self.unsure+=choice
 if self.goal{
 self.unsup=true
-}else if not self.elig.is_empty(){
+}else if not self.elig.is_empty()or not self.invs.is_empty(){
+// A struct with invariants built in what is not followed is looked at too (from the facts here: the conditions inside are not known).
+for sub in ast.walk(e,[]){
+if not(sub.span.lo==e.span.lo and sub.span.hi==e.span.hi)and is_lit_of(self.ck,self.invs,sub){
+var scratch=st
+self.scratch+=1
+let _r=self.eval(sub,mut scratch)
+self.scratch-=1
+}
+}
 // A call in what is not followed still names a function: it must be seen, or its `requires` could not go.
 for sub in ast.walk(e,[]){
 match sub.kind{
@@ -958,6 +1039,7 @@ _=>{}
 }
 }
 }
+self.unsure-=choice
 self.fresh_val(self.ty_of(e))
 }
 // An unknown of the type `t`: an integer in its range, a truth value, or nothing for any other type.
@@ -1085,6 +1167,11 @@ _=>{}
 Binary{op,lhs,rhs}=>{
 return self.binary(e,op,lhs,rhs,mut st)
 }
+StructLit{fields,..}=>{
+if not self.goal and is_lit_of(self.ck,self.invs,e){
+return self.struct_lit(e,fields,mut st)
+}
+}
 Try(inner)=>{
 if not self.goal{
 // The value is unknown; where the operand is an error (or none) the function ends here, which is a path of its own (`step`).
@@ -1099,6 +1186,11 @@ return(v.0,fand(r.1,v.1))
 }
 }
 Call{callee,args}=>{
+// A call that does not return leaves what follows unreached, which the facts do not say: no integers are named after it.
+match self.ty_of(e){
+some(TNever)=>self.weak=true
+_=>{}
+}
 match self.builtin(e,callee,args,mut st){
 some(r)=>return r
 none=>{}
@@ -1140,6 +1232,82 @@ _=>{}
 _=>{}
 }
 self.opaque(e,mut st)
+}
+// A literal of a struct with invariants: the fields are computed, and each invariant is a goal with those values.
+fn struct_lit(mut self,e:ast.Expr,fields:List[ast.FieldInit],mut st:St)->(Val,F){
+var d=F.FTrue
+var given:Map[Str,Val]=Map.new()
+for f in fields{
+var v=Val.VO
+match f.value{
+some(x)=>{
+let r=self.eval(x,mut st)
+d=fand(d,r.1)
+v=r.0
+}
+none=>{
+match self.ck.uses.get(f.name.span.lo){
+some(Local(id))=>{
+match st.env.get(id){
+some(x)=>v=x
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+let _p=given.insert(f.name.name,v)
+}
+st.hyps.push(d)
+let name=match self.ty_of(e){
+some(TAdt(id,_))=>self.ck.cx.adts[id].name
+_=>""
+}
+var none_of:List[ast.Expr]=[]
+for inv in self.invs.get(name).unwrap_or(none_of){
+var env:Map[Int,Val]=Map.new()
+for x in ast.walk(inv,[]){
+match x.kind{
+Ident(_)=>{
+let id=self.local_of(x)
+if id>=0{
+match given.get(self.ck.rlocals[id].name){
+some(v)=>{
+let _p=env.insert(id,v)
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+self.goal=true
+self.unsup=false
+var c=St{env:env,hyps:[],todo:[],sub:false,divs:Map.new()}
+let r=self.eval(inv,mut c)
+self.goal=false
+var ok=false
+match r.0{
+VB(g)=>{
+if not self.unsup{
+var fs=st.hyps
+for h in c.hyps{
+fs.push(h)
+}
+fs.push(fneg(fand(r.1,g)))
+self.what="an invariant of `{name}`"
+ok=self.solve(fs)==0
+}
+}
+_=>{}
+}
+let key=lit_key(e.span.lo,inv)
+let prev=self.built.get(key).unwrap_or(true)
+let _p=self.built.insert(key,prev and ok)
+}
+(Val.VO,F.FTrue)
 }
 // Whether the method named at `f` is one of the library's `impl` blocks of an integer type (`x.abs()`, `a.min(b)`, `x.to[I32]()`).
 fn core_int_method(self,f:ast.Expr)->Bool{
@@ -1328,6 +1496,7 @@ var cenv:Map[Int,Val]=Map.new()
 var anymut=false
 var argd=F.FTrue
 var saved:List[(Int,Opt[Int])]=[]
+let before=st.hyps
 for k in 0..args.len(){
 let r=self.eval(args[k].expr,mut st)
 argd=fand(argd,r.1)
@@ -1367,6 +1536,7 @@ var c2=St{env:cenv,hyps:[],todo:[],sub:false,divs:Map.new()}
 let r=self.eval(f.reqs[k],mut c2)
 self.goal=false
 var ok=false
+var judged=false
 match r.0{
 VB(g)=>{
 if not self.unsup{
@@ -1380,6 +1550,15 @@ self.what="`requires` {k+1} of the call to `{f.name.name}`"
 let sv=self.solve(fs)
 if sv==0{
 ok=true
+}
+if self.quiet==0 and self.unsure==0{
+var can=st.hyps
+for h in c2.hyps{
+can.push(h)
+}
+can.push(conj)
+self.seen_call(e,f.name.name,k+1,not ok and self.solve(can)==0,before,st.hyps)
+judged=true
 }
 if not has_unk(conj){
 st.hyps.push(conj)
@@ -1396,6 +1575,10 @@ self.weak=true
 _=>{
 self.weak=true
 }
+}
+// A clause that was not decided on this visit is not known to fail.
+if not judged and self.quiet==0 and self.unsure==0{
+self.seen_call(e,f.name.name,k+1,false,before,st.hyps)
 }
 oks.push(ok)
 }
@@ -1468,6 +1651,27 @@ let _q=self.lenvars.remove(sv.0)
 }
 }
 some((res,F.FTrue))
+}
+// One visit of a call for the report of the calls that can only fail: `fails` says this visit cannot satisfy clause `k`, `before` and
+// `after` are the facts before and after the arguments were computed. A path is shown to be taken only by integers that satisfy its
+// facts (never where a fact was left out or an unknown is in them), and not one whose arguments always stop the program.
+fn seen_call(mut self,e:ast.Expr,callee:Str,k:Int,fails:Bool,before:List[F],after:List[F]){
+let key="{e.span.lo}:{e.span.hi}:{k}"
+var c=match self.calls.get(key){
+some(x)=>x
+none=>CallSeen{lo:e.span.lo,hi:e.span.hi,callee:callee,index:k,fails:true,reached:false}
+}
+if not fails{
+c.fails=false
+}
+if c.fails and not c.reached{
+let why=self.model
+if self.solve(before)==1 and self.solve(after)!=0{
+c.reached=true
+}
+self.model=why
+}
+let _p=self.calls.insert(key,c)
 }
 fn binary(mut self,e:ast.Expr,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr,mut st:St)->(Val,F){
 let a=self.eval(lhs,mut st)
@@ -2980,6 +3184,44 @@ _=>{}
 self.define(id,init,mut st)
 }
 Assign{op,place,value}=>{
+match place.kind{
+TupleLit(places)=>{
+var vals:List[Val]=[]
+match value.kind{
+TupleLit(es)=>{
+for x in es{
+let r=self.eval(x,mut st)
+st.hyps.push(r.1)
+vals.push(r.0)
+}
+}
+_=>{
+for x in call_locals(self.ck,value){
+self.havoc(x,mut st)
+}
+}
+}
+for k in 0..places.len(){
+let at=self.local_of(places[k])
+if at<0{
+continue
+}
+if k<vals.len(){
+let _p=st.env.insert(at,vals[k])
+}else{
+self.havoc(at,mut st)
+}
+}
+// A call in a place that is not a local (`(xs[f(mut n)], b) = ..`) changes what it changes.
+for c in places{
+for x in call_locals(self.ck,c){
+self.havoc(x,mut st)
+}
+}
+return[st]
+}
+_=>{}
+}
 let id=self.local_of(place)
 if id<0{
 // A field, an index: not an integer variable the prover follows (a place it does follow is never one of these). The calls in the
@@ -3150,14 +3392,14 @@ self.ewhy[i]=why
 }
 }
 // ------------------------------------------------------------------------------------------------ driver
-fn analyze_fn(ck:typeck.Ck,local_at:Map[Int,Int],elig:Map[Int,Bool],item:Int,d:ast.FnDecl,verify:Bool)->FnOut{
+fn analyze_fn(ck:typeck.Ck,local_at:Map[Int,Int],elig:Map[Int,Bool],invs:Map[Str,List[ast.Expr]],item:Int,d:ast.FnDecl,verify:Bool)->FnOut{
 var out:List[Verdict]=[]
 let body=match d.body{
 some(b)=>b
-none=>return FnOut{vs:out,sites:[],nproofs:0,badproofs:[]}
+none=>return FnOut{vs:out,sites:[],nproofs:0,badproofs:[],failing:[],built:[]}
 }
 let name=d.name.name
-var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,steps:0,scratch:0,exits:[],weak:false,defs:Map.new(),verify:verify,nproofs:0,badproofs:[],fname:"",what:""}
+var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,unsure:0,steps:0,scratch:0,exits:[],weak:false,defs:Map.new(),verify:verify,nproofs:0,badproofs:[],fname:"",what:"",calls:Map.new(),invs:invs,built:Map.new()}
 p.fname=name
 var reason=""
 if not d.generics.is_empty(){
@@ -3318,14 +3560,43 @@ out.push(Verdict{fname:name,kind:"ensures",index:i+1,lo:r.span.lo,hi:r.span.hi,s
 }
 // What the calls showed counts only for a function that was followed to its end.
 if reason!=""{
-return FnOut{vs:out,sites:[],nproofs:p.nproofs,badproofs:p.badproofs}
+return FnOut{vs:out,sites:[],nproofs:p.nproofs,badproofs:p.badproofs,failing:[],built:[]}
 }
-FnOut{vs:out,sites:p.sites,nproofs:p.nproofs,badproofs:p.badproofs}
+// Of the clauses of one call that can only fail, the first is the report.
+var failing:List[BadCall]=[]
+let mine=if is_lib(ck,item){[]}else{p.calls.values()}
+for c in mine{
+if c.fails and c.reached and not failing.any(|b|b.lo==c.lo){
+failing.push(BadCall{lo:c.lo,hi:c.hi,callee:c.callee,index:c.index})
+}
+}
+FnOut{vs:out,sites:p.sites,nproofs:p.nproofs,badproofs:p.badproofs,failing:failing,built:p.built.entries()}
 }
 // A function whose `requires` can be dropped once every call proves it: it is called by name from the program's code and nothing else
 // can reach it (no attribute: `@export`, `@interrupt`, ...), and it is not generic.
 fn eligible(it:ast.Item,f:ast.FnDecl)->Bool{
 it.attrs.is_empty()and f.generics.is_empty()and not f.reqs.is_empty()and f.body.is_some()and f.name.name!="main"
+}
+// Whether the body builds a struct that has invariants (its literals are then looked at).
+fn builds(ck:typeck.Ck,invs:Map[Str,List[ast.Expr]],f:ast.FnDecl)->Bool{
+if invs.is_empty(){
+return false
+}
+match f.body{
+some(b)=>ast.walk_block(b,[]).any(|x|is_lit_of(ck,invs,x))
+none=>false
+}
+}
+fn is_lit_of(ck:typeck.Ck,invs:Map[Str,List[ast.Expr]],e:ast.Expr)->Bool{
+match e.kind{
+StructLit{..}=>{
+match ck.expr_types.get(typeck.key(e.span.lo,e.span.hi)){
+some(TAdt(id,_))=>invs.contains(ck.cx.adts[id].name)
+_=>false
+}
+}
+_=>false
+}
 }
 fn spans_use(epos:List[Int],lo:Int,hi:Int)->Bool{
 for p in epos{
@@ -3342,7 +3613,7 @@ analyze_proofs(ck,nitems,false).0
 }
 /// `analyze`, and with `verify` (`siq check --verify-proofs`, 9.62) every refutation behind a verdict re-checked by `proofcheck`.
 pub fn analyze_proofs(ck:typeck.Ck,nitems:Int,verify:Bool)->(List[Verdict],ProofReport){
-var rep=ProofReport{checked:0,bad:[],released:[]}
+var rep=ProofReport{checked:0,bad:[],released:[],failing:[],built:Map.new()}
 var out:List[Verdict]=[]
 var elig:Map[Int,Bool]=Map.new()
 var any=false
@@ -3372,7 +3643,8 @@ _=>{}
 _=>{}
 }
 }
-if not any{
+let invs=invariants_of(ck)
+if not any and invs.is_empty(){
 return (out,rep)
 }
 var local_at:Map[Int,Int]=Map.new()
@@ -3400,8 +3672,8 @@ for i in 0..nitems{
 let item=ck.cx.items[i]
 match item.kind{
 Fn(f)=>{
-if f.body.is_some()and(not f.reqs.is_empty()or not f.ens.is_empty()or spans_use(epos,item.span.lo,item.span.hi)){
-found.push(analyze_fn(ck,local_at,elig,i,f,verify))
+if f.body.is_some()and(not f.reqs.is_empty()or not f.ens.is_empty()or spans_use(epos,item.span.lo,item.span.hi)or builds(ck,invs,f)){
+found.push(analyze_fn(ck,local_at,elig,invs,i,f,verify))
 }
 }
 Impl(im)=>{
@@ -3409,8 +3681,8 @@ if im.generics.is_empty(){
 for it in im.items{
 match it.kind{
 Fn(f)=>{
-if f.body.is_some()and(not f.reqs.is_empty()or not f.ens.is_empty()or spans_use(epos,it.span.lo,it.span.hi)){
-found.push(analyze_fn(ck,local_at,elig,i,f,verify))
+if f.body.is_some()and(not f.reqs.is_empty()or not f.ens.is_empty()or spans_use(epos,it.span.lo,it.span.hi)or builds(ck,invs,f)){
+found.push(analyze_fn(ck,local_at,elig,invs,i,f,verify))
 }
 }
 _=>{}
@@ -3425,6 +3697,12 @@ for o in found{
 rep.checked+=o.nproofs
 for b in o.badproofs{
 rep.bad.push(b)
+}
+for b in o.failing{
+rep.failing.push(b)
+}
+for b in o.built{
+let _p=rep.built.insert(b.0,b.1)
 }
 for v in o.vs{
 out.push(v)
@@ -3539,6 +3817,12 @@ tail="{tail} (vacuous: {v.vac})"
 out="{out}{at.0}:{at.1}:{at.2}: {v.status} `{v.kind}` {v.index} of `{v.fname}`{tail}\n"
 }
 "{out}contracts: {n[0]} proved, {n[1]} disproved, {n[2]} left as run-time checks\n"
+}
+/// The error for a call that can only fail.
+pub fn failing_diag(b:BadCall)->diag.Diag{
+var d=diag.error("E0518",b.lo,b.hi,"this call fails `requires` {b.index} of `{b.callee}` whenever it is reached")
+d.note("the facts at the call (the `requires` of this function, the conditions on the way) leave no value that satisfies it: pass something else or do not make the call")
+d
 }
 /// The errors for the contracts that are disproved, in the program's own files.
 pub fn diagnostics(ck:typeck.Ck,vs:List[Verdict])->List[diag.Diag]{

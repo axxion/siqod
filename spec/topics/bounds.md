@@ -70,7 +70,7 @@ The count is for the native targets (x86-64, AArch64, RISC-V) and the optimizer 
 
 ## `!nopanic`: what counts
 
-`panic`, `todo`, `unreachable`, `assert`, a contract (`requires`, `ensures`), `unwrap`, an index that may be out of range, integer `+ - *` and unary `-` that may overflow, `/` and `%` by a value that may be zero or `-1`, `**`, a shift by a computed amount. Floats never panic. How to write them:
+`panic`, `todo`, `unreachable`, `assert`, a contract or `invariant` not proved (`siq topic contracts`), `unwrap`, an index that may be out of range, integer `+ - *` and unary `-` that may overflow, `/` and `%` by a value that may be zero or `-1`, `**`, a shift by a computed amount. Floats never panic. How to write them:
 
 | Instead of | Write |
 |---|---|

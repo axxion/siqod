@@ -1,6 +1,6 @@
 # Topic: contracts
 
-`requires` and `ensures` on a function, `invariant` on a struct (`siq topic testing` for `test` and `prop`). A contract is a test that runs with the program. The compiler also tries to **prove** each `requires` and `ensures` of a function: a proved contract has no test in the code (nothing to pay, nothing to fail), a contract that is **disproved** is an error with the values that break it, and the rest stay run-time tests exactly as they were. What the program does never changes: only tests that cannot fail are taken out.
+`requires` and `ensures` on a function, `invariant` on a struct (`siq topic testing` for `test` and `prop`). A contract is a test that runs with the program. The compiler also tries to **prove** each `requires` and `ensures` of a function, and each `invariant` where a struct is built: a proved contract has no test in the code (nothing to pay, nothing to fail), a contract that is **disproved** is an error with the values that break it, and the rest stay run-time tests exactly as they were. What the program does never changes: only tests that cannot fail are taken out.
 
 ```siqod
 fn clamp(x: Int, lo: Int, hi: Int) -> Int
@@ -39,7 +39,7 @@ src/main.sq:14:11: disproved `ensures` 1 of `bad` for a = 1, b = 0
 src/main.sq:3:10: proved `requires` 1 of `clamp`
 ```
 
-A disproved `ensures` is the error E0518. A call that may break a `requires` is never an error here: the test stays (a call with literal arguments that breaks it is E0435).
+A disproved `ensures` is the error E0518. So is a call that fails a `requires` whenever it is reached (`if x > 10 { at_most5(x) }`): the facts at the call allow no value that satisfies it, and integers show the call is reached. A call that only may break one keeps the test; one with constant arguments is E0435. Code after a call that never returns is judged as if it were reached.
 
 ## What is proved
 
@@ -55,6 +55,9 @@ The prover follows a function body as straight lines of integer arithmetic and b
 - A call of a function with contracts: its `requires` must hold there (a goal) and its `ensures` are facts about the result. When **every** place that names a function with `requires` is a call that proves it, its `requires` test goes (a use as a value, in a `test`, in a loop that is not followed, in another contract, or an attribute such as `@export` keeps it).
 
 A contract is proved when the facts together with its negation have no solution in the integers (Fourier-Motzkin elimination with integer tightening, capped at 300 constraints, 64 cases, 48 paths). **Overflow stops the program**, so a value is known where it was made; the contract's own `+ - *` must be shown not to overflow as well, else removing its test would turn a panic into a result: `ensures |r| r * 2 - x == x` stays a test.
+
+- `invariant` at a struct literal, with the values given, in the functions the prover follows. A literal it proves has no test there; any other keeps it (assigning a field later runs no invariant). A literal the prover does not look at (`p.a = S { .. }`, a generic function, a closure's function) keeps its test.
+- `!nopanic` (`siq topic bounds`) takes a function whose contracts are all proved, and a literal whose invariants are proved there, as no panic. A `requires` counts as proved only when every place that names the function proves it (or no input breaks it).
 
 Everything the prover does not know is an unknown of its type: a call without contracts, a field, a shift, a `Float`. A function with a closure, `loop`, `defer`, a `match` in the middle of an expression, a `break` outside a `for` or `while`, or generic parameters is not followed at all. The right side of `and` and `or` runs only where the left one lets it: what its calls show is a fact only there.
 

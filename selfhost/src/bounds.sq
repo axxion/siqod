@@ -15,6 +15,7 @@ use pkg.stdlink
 use pkg.tyctx
 use pkg.typeck
 use pkg.types
+use pkg.contracts
 struct Site{
 span:ast.Span
 code:Str
@@ -152,6 +153,8 @@ let es=effs.map(|x|" !{x}").join("")
 }
 struct W{
 uses:Map[Int,resolver.Def]
+invs:Map[Str,List[ast.Expr]]
+built:Map[Int,Bool]
 cx:tyctx.Cx
 etypes:Map[Int,types.Ty]
 targets:Map[Int,typeck.MTarget]
@@ -1265,6 +1268,16 @@ match self.ty_of(e){
 some(TAdt(id,_))=>def=some(self.cx.adts[id])
 _=>{}
 }
+// Building the struct runs its invariants; one the prover proved at this literal has no test.
+match def{
+some(d)=>{
+var none_of:List[ast.Expr]=[]
+if self.invs.get(d.name).unwrap_or(none_of).any(|inv|not self.built.get(contracts.lit_key(e.span.lo,inv)).unwrap_or(false)){
+self.site_panic(e.span,"building `{d.name}` panics when an invariant of it fails, and the prover did not prove it here")
+}
+}
+none=>{}
+}
 for f in fields{
 match f.value{
 some(v)=>{
@@ -1524,8 +1537,8 @@ _=>{}
 }
 }
 }
-fn new_w(ck:typeck.Ck,recs:Map[Str,Rec],by_lo:Map[Int,Int])->W{
-W{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,by_lo:by_lo,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],bmarks:[],pending:[],reassigned:[],proofs:[],self_mut:true,ret_want:[],epar:[]}
+fn new_w(ck:typeck.Ck,recs:Map[Str,Rec],by_lo:Map[Int,Int],invs:Map[Str,List[ast.Expr]],built:Map[Int,Bool])->W{
+W{invs:invs,built:built,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,by_lo:by_lo,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],bmarks:[],pending:[],reassigned:[],proofs:[],self_mut:true,ret_want:[],epar:[]}
 }
 fn finish(w:W)->Facts{
 var ps=w.panic
@@ -1569,6 +1582,11 @@ ok:Map[Str,Bool]
 why:Map[Str,Str]
 found:List[diag.Diag]
 shown:List[(Int,Str)]
+// The contracts the prover proved (the start of each condition, `contracts.proved_set`): they have no test, so they cannot panic.
+proved:Map[Int,Bool]
+// The invariants of the structs, and those proved at their literal (`contracts.lit_key`).
+invs:Map[Str,List[ast.Expr]]
+built:Map[Int,Bool]
 }
 impl Checker{
 fn facts_of(mut self,key:Str)->Facts{
@@ -1580,7 +1598,7 @@ let r=match self.recs.get(key){
 some(x)=>x
 none=>return Facts{alloc:[],panic:[],calls:[],roots:[],blocks:[],argreqs:[],argcalls:[]}
 }
-var w=new_w(self.ck,self.recs,self.by_lo)
+var w=new_w(self.ck,self.recs,self.by_lo,self.invs,self.built)
 // Only a function that is inferred is polymorphic in them: one that declares its bounds must say them on the type of its parameter.
 if r.inferable{
 w.epar=r.decl.generics.filter(|g|g.name.name.byte_len()>0 and g.name.name.byte_at(0)>=97 and g.name.name.byte_at(0)<=122).map(|g|g.name.name)
@@ -1611,9 +1629,21 @@ none=>{}
 }
 var f=finish(w)
 // A contract is checked when the function runs.
-if not r.decl.reqs.is_empty()or not r.decl.ens.is_empty(){
-let at=if r.decl.reqs.is_empty(){r.decl.ens[0].cond.span}else{r.decl.reqs[0].span}
-f.panic.push(Site{span:at,code:"E0512",msg:"a contract (`requires`, `ensures`) panics when it fails"})
+// A proved one has no test (`lower.sq` leaves it out), so only the others can panic.
+var unproved:Opt[ast.Span]=none
+for c in r.decl.reqs{
+if unproved.is_none()and not self.proved.contains(c.span.lo){
+unproved=some(c.span)
+}
+}
+for en in r.decl.ens{
+if unproved.is_none()and not self.proved.contains(en.cond.span.lo){
+unproved=some(en.cond.span)
+}
+}
+match unproved{
+some(at)=>f.panic.push(Site{span:at,code:"E0512",msg:"a contract (`requires`, `ensures`) panics when it fails"})
+none=>{}
 }
 let _p=self.facts.insert(key,f)
 f
@@ -1715,7 +1745,7 @@ var d=diag.error(site.code,site.span.lo,site.span.hi,"{site.msg}, in {named(fnam
 if site.code=="E0511"{
 d.note("`!noalloc` code works on numbers and on the `Buf`s it is given by `mut` (a struct, a tuple or an `Opt` is free only where the optimizer removes it); build the `List`, `Str`, `Array` or closure outside and pass it in")
 }else if site.code=="E0512"{
-d.note("a `!nopanic` function reads with `xs.get(i)` (an `Opt`), writes with `xs.put(i, x)`, loops `for i in 0..xs.len()` over a `Buf` or an `Array`, uses `a.wrap_add(b)` `wrap_sub` `wrap_mul`, `a.checked_div(b)` and `unwrap_or`, and has no `assert`, `panic` or contract")
+d.note("a `!nopanic` function reads with `xs.get(i)` (an `Opt`), writes with `xs.put(i, x)`, loops `for i in 0..xs.len()` over a `Buf` or an `Array`, uses `a.wrap_add(b)` `wrap_sub` `wrap_mul`, `a.checked_div(b)` and `unwrap_or`, and has no `assert`, `panic` or contract the prover does not prove (`siq check --contracts`)")
 }else if site.code=="E0513"{
 d.note("give the callee the bound (a private function is inferred; a `pub` function, a method of a trait and a function type must say it), or do the work outside")
 }
@@ -1801,10 +1831,10 @@ none=>[]
 }
 /// The findings of the bound checks over the first `nuser` items of the program (`active`: some text of it says `!noalloc` or `!nopanic`).
 pub fn check(ck:typeck.Ck,nuser:Int,active:Bool,audit:Bool)->List[diag.Diag]{
-check_all(ck,nuser,active,audit).0
+check_all(ck,nuser,active,audit,Map.new(),Map.new()).0
 }
 /// `check`, and the places (the start of the body) of the closures written where a function type with `!noalloc` is expected: `noalloc.sq` proves them too.
-pub fn check_all(ck:typeck.Ck,nuser:Int,active:Bool,audit:Bool)->(List[diag.Diag],List[Int],Bool){
+pub fn check_all(ck:typeck.Ck,nuser:Int,active:Bool,audit:Bool,proved:Map[Int,Bool],built:Map[Int,Bool])->(List[diag.Diag],List[Int],Bool){
 if not active{
 return([],[],false)
 }
@@ -1887,7 +1917,7 @@ if not by_lo.contains(lo){
 let _p=by_lo.insert(lo,i)
 }
 }
-var c=Checker{ck:ck,nuser:nuser,recs:recs,by_lo:by_lo,facts:Map.new(),ok:Map.new(),why:Map.new(),found:found_early,shown:[]}
+var c=Checker{ck:ck,nuser:nuser,recs:recs,by_lo:by_lo,facts:Map.new(),ok:Map.new(),why:Map.new(),found:found_early,shown:[],proved:proved,invs:contracts.invariants_of(ck),built:built}
 var roots:List[ClosureRoot]=[]
 for key in order{
 let r=c.recs.get(key).unwrap()
@@ -1947,7 +1977,7 @@ var ri=0
 while ri<roots.len(){
 let x=roots[ri]
 ri+=1
-var w=new_w(ck,c.recs,c.by_lo)
+var w=new_w(ck,c.recs,c.by_lo,c.invs,c.built)
 w.expr(x.body)
 let f=finish(w)
 for y in f.roots{

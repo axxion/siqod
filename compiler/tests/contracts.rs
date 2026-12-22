@@ -1280,8 +1280,35 @@ fn proved_contracts_never_fail_and_kept_tests_change_nothing() {
             }
         }
         let keep: Vec<usize> = all.iter().copied().filter(|k| !bad.contains(k)).collect();
-        let src = program_of(&gens, &keep, &inputs);
-        let (vs, errs) = verdicts(&src);
+        let mut src = program_of(&gens, &keep, &inputs);
+        let (mut vs, mut errs) = verdicts(&src);
+        // A wrapper whose call can only fail is an error too. The claim is checked: the arguments go through `id` (which the
+        // prover cannot see through), and then no run of the wrapper may succeed.
+        let doomed = |errs: &[String]| -> Vec<usize> { errs.iter().filter_map(|e| e.split("this call fails `requires` ").nth(1)?.split("of `f").nth(1)?.split('`').next()?.parse().ok()).collect() };
+        let mut never = doomed(&errs);
+        for &k in &never {
+            let args = gens[k].params.join(", ");
+            let hidden: Vec<String> = gens[k].params.iter().map(|p| format!("id({p})")).collect();
+            let call = format!("    f{k}({args})\n}}\n");
+            assert!(src.contains(&call), "seed {seed}: no wrapper of f{k}\n{src}");
+            src = src.replace(&call, &format!("    f{k}({})\n}}\n", hidden.join(", ")));
+        }
+        if !never.is_empty() {
+            (vs, errs) = verdicts(&src);
+        }
+        // Still an error with nothing known of the arguments: the `requires` holds for no input. The wrapper leaves and its tests
+        // call the function itself (a test is not followed), and each of them must fail.
+        let empty = doomed(&errs);
+        for &k in &empty {
+            let from = src.find(&format!("fn w{k}(")).unwrap();
+            let to = from + src[from..].find("\n}\n").unwrap() + 3;
+            src.replace_range(from..to, "");
+            src = src.replace(&format!("= w{k}("), &format!("= f{k}("));
+        }
+        if !empty.is_empty() {
+            (vs, errs) = verdicts(&src);
+        }
+        never.extend(empty);
         assert!(errs.is_empty(), "seed {seed}: {errs:?}\n{src}");
         let plain = run_tests(&src, &[]);
         let kept = run_tests(&src, &KEEP_ALL);
@@ -1303,6 +1330,11 @@ fn proved_contracts_never_fail_and_kept_tests_change_nothing() {
         }
         for &k in &bad {
             count_forms(k);
+        }
+        for &k in &never {
+            for (name, run) in &plain {
+                assert!(!(name.starts_with(&format!("w{k}_")) && run.ok), "seed {seed}: {name} succeeded, but its call was said to fail always\n{src}");
+            }
         }
         let mut failed_with_check = 0;
         for ((name, p), (name2, k)) in plain.iter().zip(kept.iter()) {
@@ -1625,4 +1657,148 @@ fn what_the_condition_of_a_while_loop_changes_is_unknown_in_and_after_the_loop()
         "f",
         "ensures",
     );
+}
+
+#[test]
+fn a_tuple_assignment_changes_every_local_it_names() {
+    // The swap is followed exactly, so the contract is disproved (it was "proved" and printed -2).
+    let (vs, errs) = verdicts("fn f(n: Int) -> Int\n    requires n == 1\n    ensures |r| r > 0\n{\n    var a = n\n    var b = 2\n    (a, b) = (-b, a)\n    print(b)\n    a\n}\nfn main() {\n    print(f(1))\n}\n");
+    assert_eq!(status(&vs, "f", "ensures", 1), "disproved", "{vs:?}");
+    assert!(errs.iter().any(|e| e.starts_with("E0518")), "{errs:?}");
+    near_miss(
+        "fn f() -> Int\n    ensures |r| r > 0\n{\n    var a = 1\n    var b = 2\n    for i in 0..1 {\n        (a, b) = (-b, a + i)\n    }\n    print(b)\n    a\n}\nfn main() {\n    print(f())\n}\n",
+        "f",
+        "ensures",
+    );
+    // a call in a place of the tuple that is not a local
+    near_miss(
+        "fn bump(mut n: Int) -> Int {\n    n = -50\n    1\n}\nfn f() -> Int\n    ensures |r| r > 0\n{\n    var n = 1\n    var b = 0\n    var xs = [0, 0]\n    (xs[bump(mut n)], b) = (1, 2)\n    print(b + xs.len())\n    n\n}\nfn main() {\n    print(f())\n}\n",
+        "f",
+        "ensures",
+    );
+}
+
+/// The codes and messages of `siq check` of `src` (errors only).
+fn errors(src: &str) -> Vec<String> {
+    verdicts(src).1
+}
+
+#[test]
+fn nopanic_counts_a_proved_contract_as_no_panic_and_no_other() {
+    let ok = "fn inc(n: Int) -> Int !nopanic\n    requires n < 1000 and n >= 0\n    ensures |r| r > 0\n{\n    n.wrap_add(1)\n}\n";
+    // `wrap_add` is not followed: give the prover plain arithmetic.
+    let ok = ok.replace("n.wrap_add(1)", "n.min(999).max(0).wrap_add(1)").replace("ensures |r| r > 0\n", "");
+    let proved = format!("{ok}fn main() {{\n    print(inc(3))\n}}\n");
+    assert!(errors(&proved).is_empty(), "{:?}", errors(&proved));
+    // One call that does not prove it keeps the test, and the function can panic.
+    let unproved = format!("{ok}fn pick(k: Int) -> Int {{\n    inc(k)\n}}\nfn main() {{\n    print(inc(3))\n    print(pick(4))\n}}\n");
+    assert!(errors(&unproved).iter().any(|e| e.starts_with("E0512")), "{:?}", errors(&unproved));
+    // No call at all proves nothing.
+    let unused = format!("{ok}fn main() {{\n    print(1)\n}}\n");
+    assert!(errors(&unused).iter().any(|e| e.starts_with("E0512")), "{:?}", errors(&unused));
+    // A use as a value is a call the prover does not see.
+    let value = format!("{ok}fn main() {{\n    print(inc(3))\n    print([1, 2].map(inc))\n}}\n");
+    assert!(errors(&value).iter().any(|e| e.starts_with("E0512")), "{:?}", errors(&value));
+    // An `ensures` alone, proved and not.
+    let good = "fn top(n: Int) -> Int !nopanic\n    ensures |r| r <= 10\n{\n    n.min(10)\n}\nfn main() {\n    print(top(30))\n}\n";
+    assert!(errors(good).is_empty(), "{:?}", errors(good));
+    let bad = good.replace("r <= 10", "r <= 9");
+    assert!(!errors(&bad).is_empty());
+    let loose = "fn same(n: Int) -> Int !nopanic {\n    n\n}\nfn top(n: Int) -> Int !nopanic\n    ensures |r| r <= 10\n{\n    same(n)\n}\nfn main() {\n    print(top(3))\n}\n";
+    assert!(errors(loose).iter().any(|e| e.starts_with("E0512")), "{:?}", errors(loose));
+}
+
+#[test]
+fn a_call_that_can_only_fail_is_an_error() {
+    let head = "fn small(n: Int) -> Int\n    requires n <= 5\n{\n    n\n}\n";
+    for body in [
+        "fn f(x: Int) -> Int\n    requires x > 10\n{\n    small(x)\n}\nfn main() {\n    print(f(11))\n}\n",
+        "fn f(x: Int) -> Int {\n    if x > 10 {\n        return small(x)\n    }\n    x\n}\nfn main() {\n    print(f(11))\n}\n",
+        "fn main() {\n    let k = 3\n    print(small(k + k))\n}\n",
+    ] {
+        let src = format!("{head}{body}");
+        let e = errors(&src);
+        assert!(e.iter().any(|e| e.starts_with("E0518") && e.contains("`small`")), "{src}{e:?}");
+    }
+    // Near misses: a call that some input or some path satisfies, or that the prover cannot show is reached, is left to run time.
+    for body in [
+        // one value of x satisfies it
+        "fn f(x: Int) -> Int\n    requires x >= 5\n{\n    small(x)\n}\nfn main() {\n    print(f(5))\n}\n",
+        // one path satisfies it
+        "fn f(x: Int) -> Int {\n    var y = x\n    if x > 5 {\n        y = 0\n    }\n    small(y)\n}\nfn main() {\n    print(f(11))\n}\n",
+        // never reached
+        "fn f(x: Int) -> Int\n    requires x < 3\n{\n    if x > 10 {\n        return small(x)\n    }\n    x\n}\nfn main() {\n    print(f(1))\n}\n",
+        // reached only where a condition the prover does not follow holds
+        "fn f(s: Str) -> Int {\n    if s == \"no\" {\n        let k = 5\n        return small(k + k)\n    }\n    1\n}\nfn main() {\n    print(f(\"yes\"))\n}\n",
+        // after a call that does not return
+        "fn f() -> Int {\n    panic(\"stop\")\n    let k = 5\n    small(k + k)\n}\nfn main() {\n    if false {\n        print(f())\n    }\n}\n",
+        // in a loop that may not run
+        "fn f(n: Int) -> Int {\n    var t = 0\n    for i in 0..n {\n        let k = 5\n        t = small(k + k)\n        print(i)\n    }\n    t\n}\nfn main() {\n    print(f(0))\n}\n",
+        // the right side of `and` that the left side never lets run
+        "fn yes(n: Int) -> Bool\n    requires n <= 5\n{\n    n > 0\n}\nfn f(x: Int) -> Bool\n    requires x < 3\n{\n    x > 10 and yes(x)\n}\nfn main() {\n    print(f(1))\n}\n",
+        // `mut` changes it before the call
+        "fn zero(mut n: Int) {\n    n = 0\n}\nfn main() {\n    var k = 9\n    zero(mut k)\n    print(small(k))\n}\n",
+        "fn main() {\n    var a = 9\n    var b = 1\n    (a, b) = (b, a)\n    print(small(a) + b)\n}\n",
+    ] {
+        let src = format!("{head}{body}");
+        assert!(errors(&src).is_empty(), "{src}{:?}", errors(&src));
+    }
+    // With constant arguments it is E0435 alone.
+    let e = errors(&format!("{head}fn main() {{\n    print(small(9))\n}}\n"));
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].starts_with("E0435"), "{e:?}");
+}
+
+const RANGE: &str = "struct S {\n    lo: Int\n    hi: Int\n    invariant lo <= hi\n}\n";
+
+/// How many tests of an invariant are left in the code of `src`.
+fn invariant_tests(src: &str) -> usize {
+    let dir = common::program("t.sq", src);
+    let o = common::siq_in(&dir, &["sir", "t.sq", "--opt=none"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{src}\n{}{}", o.stdout, o.stderr);
+    o.stdout.matches("invariant #1 of `S`").count()
+}
+
+#[test]
+fn an_invariant_proved_at_a_literal_has_no_test_there() {
+    for body in [
+        "fn main() {\n    let s = S { lo: 1, hi: 2 }\n    print(s.lo)\n}\n",
+        "fn f(x: Int) -> Int !nopanic {\n    if x > 0 and x < 100 {\n        let s = S { lo: 0, hi: x }\n        return s.hi\n    }\n    0\n}\nfn main() {\n    print(f(3))\n}\n",
+        "fn f(x: Int) -> Int\n    requires x >= 0\n{\n    var xs: List[S] = []\n    xs.push(S { lo: 0, hi: x })\n    xs.len()\n}\nfn main() {\n    print(f(3))\n}\n",
+        "fn main() {\n    var t = 0\n    for i in 0..3 {\n        let s = S { lo: i, hi: i }\n        t += s.lo\n    }\n    print(t)\n}\n",
+    ] {
+        let src = format!("{RANGE}{body}");
+        assert_eq!(invariant_tests(&src), 0, "{src}");
+        assert!(errors(&src).is_empty(), "{src}{:?}", errors(&src));
+    }
+}
+
+#[test]
+fn an_invariant_that_can_fail_keeps_its_test_and_stops_the_program() {
+    let change = "fn drop_to(mut n: Int) -> Int {\n    n = -5\n    0\n}\n";
+    for body in [
+        // an input that is not known
+        "fn f(x: Int) -> Int {\n    let s = S { lo: x, hi: 3 }\n    s.lo\n}\nfn main() {\n    print(f(9))\n}\n",
+        // one path is fine, the other is not
+        "fn f(x: Int) -> Int {\n    var y = 0\n    if x > 5 {\n        y = 9\n    }\n    let s = S { lo: y, hi: 3 }\n    s.lo\n}\nfn main() {\n    print(f(9))\n}\n",
+        // changed by a `mut` argument inside what is not followed
+        "fn f() -> Int {\n    var n = 1\n    print(drop_to(mut n))\n    let s = S { lo: 0, hi: n }\n    s.lo\n}\nfn main() {\n    print(f())\n}\n",
+        // changed in a loop
+        "fn f() -> Int {\n    var n = 1\n    var t = 0\n    for i in 0..3 {\n        let s = S { lo: 0, hi: n }\n        t += s.lo + i\n        n -= 1\n    }\n    t\n}\nfn main() {\n    print(f())\n}\n",
+        // swapped
+        "fn f() -> Int {\n    var a = 1\n    var b = 2\n    (a, b) = (b, a)\n    let s = S { lo: a, hi: b }\n    s.lo\n}\nfn main() {\n    print(f())\n}\n",
+        // the condition of an `if` inside an argument is not known to the proof
+        "fn f(x: Int) -> Int {\n    var xs: List[S] = []\n    xs.push(S { lo: x, hi: 3 })\n    xs.len()\n}\nfn main() {\n    print(f(4))\n}\n",
+    ] {
+        let src = format!("{RANGE}{change}{body}");
+        assert_eq!(invariant_tests(&src), 1, "{src}");
+        let dir = common::program("t.sq", &src);
+        let o = common::siq_in(&dir, &["run", "t.sq"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(o.status != 0 && o.stderr.contains("invariant #1 of `S` failed"), "{src}\n{}\n{}", o.stdout, o.stderr);
+        // and `!nopanic` refuses it
+        let bounded = src.replace("fn f(x: Int) -> Int {", "fn f(x: Int) -> Int !nopanic {").replace("fn f() -> Int {", "fn f() -> Int !nopanic {");
+        assert!(errors(&bounded).iter().any(|e| e.starts_with("E0512")), "{bounded}{:?}", errors(&bounded));
+    }
 }
