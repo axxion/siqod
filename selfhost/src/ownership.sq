@@ -49,11 +49,10 @@ unsent:List[Int]
 second_walk:Bool
 }
 // Whether values of `t` may move to another task: not `Ref`, `Weak`, `Ptr` or what holds them (`Shared` and
-// `Atomic` are made to cross).
-fn is_send(cx:tyctx.Cx,t:types.Ty,depth:Int,seen:List[Int])->Bool{
-if depth>8{
-return true
-}
+// `Atomic` are made to cross). The type is looked through as deep as it goes (9.181). `seen` is every struct and enum
+// met so far, on this path or another: the answer is a conjunction, so a type met again has either been found sendable
+// or is being looked at now (a recursive enum), and many types that all hold each other are each walked once.
+fn is_send(cx:tyctx.Cx,t:types.Ty,mut seen:List[Int])->Bool{
 match t{
 TBuiltin(b,ts)=>{
 match b{
@@ -64,28 +63,49 @@ Arena=>false
 Pool=>false
 Shared=>true
 Atomic=>true
-_=>ts.all(|x|is_send(cx,x,depth+1,seen))
+_=>all_send(cx,ts,mut seen)
 }
 }
-TTuple(ts)=>ts.all(|x|is_send(cx,x,depth+1,seen))
+TTuple(ts)=>all_send(cx,ts,mut seen)
 TAdt(id,ts)=>{
-if not ts.all(|x|is_send(cx,x,depth+1,seen)){
+if not all_send(cx,ts,mut seen){
 return false
 }
-// a type met again on the way down (a recursive enum) is being checked already; without this, an enum of many
-// variants that each hold the type again is walked in every order down to the depth limit (it never ended)
 if seen.contains(id){
 return true
 }
-var inner=seen
-inner.push(id)
+seen.push(id)
 match cx.adts[id].kind{
-StructKind(fields)=>fields.all(|f|is_send(cx,f.ty,depth+1,inner))
-EnumKind(vs)=>vs.all(|v|v.fields.all(|f|is_send(cx,f.ty,depth+1,inner)))
+StructKind(fields)=>{
+for f in fields{
+if not is_send(cx,f.ty,mut seen){
+return false
+}
+}
+true
+}
+EnumKind(vs)=>{
+for v in vs{
+for f in v.fields{
+if not is_send(cx,f.ty,mut seen){
+return false
+}
+}
+}
+true
+}
 }
 }
 _=>true
 }
+}
+fn all_send(cx:tyctx.Cx,ts:List[types.Ty],mut seen:List[Int])->Bool{
+for x in ts{
+if not is_send(cx,x,mut seen){
+return false
+}
+}
+true
 }
 fn extend(base:Map[Int,ast.Span],more:Map[Int,ast.Span])->Map[Int,ast.Span]{
 var out=base
@@ -486,7 +506,8 @@ none=>false
 if not self.crossing.is_empty()and self.declared_before(l,self.crossing[0])and not self.unsent.contains(l){
 match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
 some(t)=>{
-if not is_send(self.cx,t,0,[]){
+var seen:List[Int]=[]
+if not is_send(self.cx,t,mut seen){
 self.unsent.push(l)
 var d=diag.error("E0466",e.span.lo,e.span.hi,"`{n}` is not `Send`, but the closure that captures it runs on another task")
 d.note("`{types.show(self.cx.adts,t)}` belongs to one thread; pass a `Send` copy, or share it through `Shared[T]`")
