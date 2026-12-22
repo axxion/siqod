@@ -8,6 +8,7 @@
 | `rand.int(lo, hi)` | `Int` with `lo <= x < hi` (half open, as `lo..hi`; panics if `lo >= hi`), unbiased: words that fall in the part that would favour small numbers are drawn again |
 | `rand.below(n)` | `rand.int(0, n)` |
 | `rand.float()` | `Float` in `[0, 1)` with 53 random bits |
+| `rand.normal(mean, sd)` | `Float` from the normal distribution (Box and Muller; panics for `sd < 0`) |
 | `rand.token(n)` | `n` random bytes as base64 text with `-` and `_`, no padding, `(n * 4 + 2) / 3` characters: `rand.token(16)` is a 128-bit id of 22 characters |
 | `rand.hex(n)` | `n` random bytes as `2 * n` hex digits |
 | `rand.shuffle(mut xs)` | the elements of a `List` in random order (Fisher and Yates, every order as likely as another) |
