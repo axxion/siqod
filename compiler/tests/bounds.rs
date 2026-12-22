@@ -93,6 +93,17 @@ fn a_literal_past_the_range_of_int_is_no_bound() {
     assert_eq!(common::codes(&src("255")), Vec::<String>::new());
 }
 
+/// Only the `clamp` of the integers, with its bounds the right way round, proves a conversion: `x.clamp(300, 0)` is 300, and a method
+/// of the program named `clamp` gives what it likes. Both were accepted as `!nopanic` and stopped the program.
+#[test]
+fn a_clamp_that_does_not_keep_the_range_proves_nothing() {
+    let reversed = "pub fn f(x: Int) -> U8 !nopanic {\n    x.clamp(300, 0).to[U8]()\n}\nfn main() {\n    print(f(3))\n}\n";
+    let own = "struct S {\n    n: Int\n}\nimpl S {\n    fn clamp(self, lo: Int, hi: Int) -> Int {\n        300\n    }\n}\npub fn f(s: S) -> U8 !nopanic {\n    s.clamp(0, 255).to[U8]()\n}\nfn main() {\n    print(f(S { n: 1 }))\n}\n";
+    for src in [reversed, own] {
+        assert!(has(src, "E0513"), "{src}{:?}", common::codes(src));
+    }
+}
+
 /// What the check accepts: the ways that need no proof, and the proofs it knows.
 #[test]
 fn what_needs_no_proof_is_accepted() {
@@ -329,6 +340,8 @@ fn a_shift_traps_from_the_width_of_its_type_on() {
             assert!(has(&computed, "E0512"), "{ty} {op} n: {:?}", common::codes(&computed));
         }
     }
+    let literal = one_fn("U8", "", "let z: U8 = 1 << 9\n    z");
+    assert!(has(&literal, "E0512"), "{:?}", common::codes(&literal));
     // The refused shift is one that stops the program.
     let run = "fn f(x: U8) -> U8 {\n    x << 9\n}\nfn main() {\n    print(f(3))\n}\n";
     let trap = common::interp(run).unwrap_err();
