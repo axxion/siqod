@@ -38,6 +38,12 @@ ANY = "2.5.29.32.0"
 CASES = []
 # Cases whose chain changed with a rule (see `--keep` in `main`).
 REDO = {"ok: a leaf without a subject and a name is free of directory name constraints"}
+# Differences from `openssl verify` that are decided and stay (`--openssl` lists them apart from the others).
+# 9.295: a certificate that carries the host name only in its common name is refused (RFC 9525, no fallback); OpenSSL falls back.
+ACCEPTED = {
+    "reject: a leaf with no alternative names is not for the host in its common name",
+    "reject: a leaf with no alternative names, the host in its common name, under a permitting constraint",
+}
 
 
 class C:
@@ -991,8 +997,15 @@ def compare_with_openssl():
             ok = p.returncode == 0
             if ok != (expect == "ok"):
                 diffs.append((nm, expect, [l for l in (p.stdout + p.stderr).splitlines() if l.startswith("error") and "verification failed" not in l][:2] or (p.stdout + p.stderr).strip().splitlines()[-1:]))
-    print("openssl differs in %d cases:" % len(diffs))
-    for d_ in diffs:
+    accepted = [d_ for d_ in diffs if d_[0] in ACCEPTED]
+    others = [d_ for d_ in diffs if d_[0] not in ACCEPTED]
+    print("openssl differs in %d accepted cases:" % len(accepted))
+    for d_ in accepted:
+        print("  ", d_)
+    for nm in sorted(ACCEPTED - {d_[0] for d_ in accepted}):
+        print("   no longer differs, take it out of ACCEPTED:", nm)
+    print("openssl differs in %d other cases:" % len(others))
+    for d_ in others:
         print("  ", d_)
 
 
