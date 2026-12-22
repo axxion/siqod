@@ -1,0 +1,115 @@
+// The log of `cuts/c.db` (the first argument) cut at every byte, and with one byte of each frame changed: each must read as the log cut after the last commit
+// before the cut (or the damage), and the commits must give different states. Then a `FileDb` on a copy in the second argument while the files are changed
+// under it (`Busy`), and a log that cannot be read (`Io`).
+use pkg.dump
+fn state(db:Bytes,wal:Bytes)->Str{
+dump.dump_db("c",sqlite.from_bytes_with_wal(db,wal)).join("\n")
+}
+fn be32(b:Bytes,at:Int)->Int{
+b[at]*16777216+b[at+1]*65536+b[at+2]*256+b[at+3]
+}
+fn flipped(b:Bytes,at:Int)->Bytes{
+Bytes.join_all([b[0..at],Bytes.of([b[at]^1]),b[at+1..b.len()]])
+}
+fn cuts(dir:Str)->Res[(),Str]!io{
+let db=fs.read_bytes("{dir}/c.db").map_err(|e|"{e}")?
+let wal=fs.read_bytes("{dir}/c.db-wal").map_err(|e|"{e}")?
+var states=[state(db,Bytes.of([]))]
+var ends=[0]
+var pos=32
+while pos+536<=wal.len(){
+pos+=536
+if be32(wal,pos-532)!=0{
+ends.push(pos)
+let s=state(db,wal[0..pos])
+if s==states[states.len()-1]{
+print("DIFF commit at {pos} changes nothing")
+}
+states.push(s)
+}
+}
+var bad=0
+var last=0
+for n in 0..wal.len()+1{
+if last+1<ends.len() and ends[last+1]<=n{
+last+=1
+}
+if state(db,wal[0..n])!=states[last]{
+bad+=1
+}
+}
+var damaged=0
+var at=32
+var good=0
+while at+536<=wal.len(){
+if good+1<ends.len() and ends[good+1]<=at{
+good+=1
+}
+for off in[0,9,17,23,24,300,535]{
+if state(db,flipped(wal,at+off))!=states[good]{
+damaged+=1
+}
+}
+at+=536
+}
+for off in[0,3,5,9,17,21,25,29]{
+if state(db,flipped(wal,off))!=states[0]{
+damaged+=1
+}
+}
+print("cuts: {ends.len()-1} commits, {wal.len()+1} cuts, {bad} wrong, damaged {damaged} wrong")
+ok(())
+}
+fn copy(from:Str,to:Str)->Res[(),Str]!io{
+fs.write_bytes(to,fs.read_bytes(from).map_err(|e|"{e}")?).map_err(|e|"{e}")
+}
+fn said[T](r:Res[T,sqlite.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(e)=>dump.variant(e)
+}
+}
+// Opens a copy of `src` (with its log), changes the files with `change`, and reads a table that is not in the cache.
+fn moved(src:Str,path:Str,log:Bool,change:Int)->Res[Str,Str]!io{
+copy(src,path)?
+if fs.exists("{path}-wal"){
+fs.remove("{path}-wal").map_err(|e|"{e}")?
+}
+if log{
+copy("{src}-wal","{path}-wal")?
+}
+var f=sqlite.open_file_with(path,2).map_err(|e|"{e}")?
+let before=said(f.scan_with_rowid("t"))
+let wal=if fs.exists("{path}-wal"){fs.read_bytes("{path}-wal").map_err(|e|"{e}")?}else{Bytes.of([])}
+if change==1{
+fs.write_bytes("{path}-wal",Bytes.join_all([wal,Bytes.of([1,2,3])])).map_err(|e|"{e}")?
+}else if change==2{
+fs.write_bytes("{path}-wal",flipped(wal,17)).map_err(|e|"{e}")?
+}else if change==3{
+fs.remove("{path}-wal").map_err(|e|"{e}")?
+}else{
+let data=fs.read_bytes(path).map_err(|e|"{e}")?
+fs.write_bytes(path,flipped(data,27)).map_err(|e|"{e}")?
+}
+let after=said(f.scan_with_rowid("t"))
+let _c=f.close()
+ok("{before} {after}")
+}
+fn main()->Res[(),Str]!io{
+let cut=arg(0)
+let work=arg(1)
+cuts(cut)?
+let path="{work}/w.db"
+for c in 1..5{
+print("log, change {c}: {moved("{cut}/c.db",path,true,c)?}")
+}
+print("no log, a log appears: {moved("{cut}/c.db",path,false,1)?}")
+print("no log, the file changes: {moved("{cut}/c.db",path,false,4)?}")
+copy("{cut}/c.db",path)?
+if fs.exists("{path}-wal"){
+fs.remove("{path}-wal").map_err(|e|"{e}")?
+}
+fs.create_dir("{path}-wal").map_err(|e|"{e}")?
+print("the log is a directory: open {said(sqlite.open(path))}, open_file {said(sqlite.open_file(path))}")
+ok(())
+}

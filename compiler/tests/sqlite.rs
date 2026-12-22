@@ -356,8 +356,9 @@ fn the_fixtures_are_made_and_python_recovers_them() {
     let dump = String::from_utf8_lossy(&dump.stdout).replace("\r\n", "\n");
     let section = |name: &str| dump.split("== ").find(|s| s.starts_with(&format!("{name}\n"))).unwrap_or_default().to_string();
     assert!(section("hot_journal.db").contains("ERR HotJournal"));
+    // a committed log is merged (Python's reading of it, above, is SQLite's own recovery and checkpoint of a copy)
     for name in ["wal_full.db", "wal_last_frame_cut.db", "wal_stale_salts.db"] {
-        assert!(section(name).contains("ERR Wal"), "{name}");
+        assert!(!section(name).contains("ERR ") && section(name).contains("\nR "), "{name}\n{}", section(name));
     }
     // a header only, one frame without a commit, and a flipped byte in frame 2 (frame 1 is no commit) are no transaction; a PERSIST leftover is not hot
     for name in ["wal_header_only.db", "wal_one_frame.db", "wal_flipped_frame2.db", "persist_leftover.db"] {
@@ -614,7 +615,7 @@ fn a_database_read_from_its_file_says_what_the_same_bytes_say() {
         let o = golden_run(&py, &[os("fixtures"), fx.as_os_str()]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let text = filedb_lines(&exe, &fx);
-        assert!(text.contains("hot_journal.db: same refusal HotJournal") && text.contains("wal_full.db: same refusal Wal"), "{text}");
+        assert!(text.contains("hot_journal.db: same refusal HotJournal") && text.contains("wal_full.db: same:"), "{text}");
         assert!(text.contains("persist_leftover.db: same:") && text.contains("wal_header_only.db: same:"), "{text}");
         let _ = std::fs::remove_dir_all(&big);
         let _ = std::fs::remove_dir_all(&fx);
@@ -1556,4 +1557,41 @@ fn plans_cut_by_power_failures_leave_the_old_state_or_the_new_one_and_python_ope
     assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&pkg);
     let _ = std::fs::remove_dir_all(&out);
+}
+
+/// 6.6f2: a committed `-wal` file is merged into what is read. Python writes databases in WAL mode (page sizes 512, 4096 and 65536, several commits, a VACUUM
+/// that shrinks, a database that is all in the log, an uncommitted tail, a log that started again, big-endian checksums, an empty database file) and says what
+/// SQLite's own recovery gives; `open`, `open_file` and `from_bytes_with_wal` say the same. A log cut at every byte, or damaged in a frame, is the log up to
+/// the commit before; a hostile one is `Corrupt`; a log or database that moves under a `FileDb` is `Busy`.
+#[test]
+fn a_write_ahead_log_is_read_as_sqlite_recovers_it() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let dir = common::scratch("sqlite-wal");
+    let o = golden_run(&py, &[os("walcases"), dir.as_os_str()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let pkg = package("sqlite-wal-siq");
+    for d in [dir.clone(), dir.join("cuts")] {
+        let want = golden_run(&py, &[os("dump"), d.as_os_str()]);
+        assert!(want.status.success(), "{}", String::from_utf8_lossy(&want.stderr));
+        let got = common::siq_in(&pkg, &["run", "src/dirmain.sq", "--", &d.to_string_lossy()]);
+        assert_eq!((got.status, got.stderr.as_str()), (0, ""));
+        assert_same(&got.stdout, &String::from_utf8_lossy(&want.stdout).replace("\r\n", "\n"), "the merged reading");
+    }
+    let o = common::siq_in(&pkg, &["run", "src/filedb.sq", "--", &dir.to_string_lossy()]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert!(o.stdout.lines().count() == 9 && o.stdout.lines().all(|l| l.matches(": same:").count() == 2), "{}", o.stdout);
+    let o = common::siq_in(&pkg, &["run", "src/dirmain.sq", "--", &dir.join("bad").to_string_lossy()]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str()), (0, "== huge.db\nERR Corrupt\n== pagesize.db\nERR Corrupt\n== short.db\nERR Corrupt\n"));
+    let work = common::scratch("sqlite-wal-moved");
+    let o = common::siq_in(&pkg, &["run", "src/walcuts.sq", "--", &dir.join("cuts").to_string_lossy(), &work.to_string_lossy()]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    let want = "cuts: 4 commits, 5393 cuts, 0 wrong, damaged 0 wrong\nlog, change 1: ok Busy\nlog, change 2: ok Busy\nlog, change 3: ok Busy\n\
+                log, change 4: ok Busy\nno log, a log appears: ok Busy\nno log, the file changes: ok Busy\nthe log is a directory: open Io, open_file Io\n";
+    assert_same(&o.stdout, want, "cuts and changes");
+    let _ = std::fs::remove_dir_all(&pkg);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&work);
 }

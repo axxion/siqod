@@ -79,8 +79,17 @@ def dump(path, name):
         return out
     wal = path + "-wal"
     if os.path.exists(wal) and wal_has_commit(open(wal, "rb").read()):
-        out.append("ERR Wal")
-        return out
+        # what SQLite itself makes of the two files: a copy of them (without -shm) is recovered and checkpointed
+        import tempfile
+
+        with tempfile.TemporaryDirectory(dir=os.environ.get("SIQOD_TEST_TMP") or None, ignore_cleanup_errors=True) as tmp:
+            dst = os.path.join(tmp, "merged.db")
+            copy_set(path, dst)
+            con = sqlite3.connect(dst, isolation_level=None)
+            busy = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+            con.close()
+            assert busy == 0
+            return dump(dst, name)
     raw = open(path, "rb").read(100)
     uri = pathlib.Path(path).resolve().as_uri() + "?mode=ro&immutable=1"
     con = sqlite3.connect(uri, uri=True)
@@ -689,6 +698,109 @@ def wal_scan(data):
 def wal_has_commit(data):
     """Whether a -wal file holds at least one committed transaction: otherwise the main file alone is the database."""
     return wal_scan(data)[1] > 0
+
+
+# ------------------------------------------------------------------------------------------------ the logs a reader merges
+def wal_reseal(data, big=None):
+    """The same log with the header and every frame checksummed again (after a change to it); `big` sets the byte order of the checksums."""
+    out = bytearray(data)
+    if big is not None:
+        out[:4] = struct.pack(">I", 0x377F0683 if big else 0x377F0682)
+    big = out[3] & 1 == 1
+    ps = struct.unpack(">I", out[8:12])[0]
+    s = wal_checksum(bytes(out[:24]), big)
+    out[24:32] = struct.pack(">2I", *s)
+    pos = 32
+    while pos + 24 + ps <= len(out):
+        s = wal_checksum(bytes(out[pos : pos + 8]), big, *s)
+        s = wal_checksum(bytes(out[pos + 24 : pos + 24 + ps]), big, *s)
+        out[pos + 16 : pos + 24] = struct.pack(">2I", *s)
+        pos += 24 + ps
+    return bytes(out)
+
+
+def wal_live(path, page_size, setup, steps, before=()):
+    """A database in WAL mode after `setup` (checkpointed) and the transactions `steps`; the two files are copied while the connection is open."""
+    tmp = path + ".live"
+    con = fresh(tmp, page_size, None, None, "WAL")
+    con.execute("PRAGMA wal_autocheckpoint=0")
+    for sql in setup:
+        con.execute(sql)
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for sql in before:
+        con.execute(sql)
+    for sql in steps:
+        con.execute(sql)
+    import shutil
+
+    shutil.copyfile(tmp, path)
+    shutil.copyfile(tmp + "-wal", path + "-wal")
+    con.close()
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(tmp + suffix):
+            os.remove(tmp + suffix)
+
+
+def _rows(first, last, size):
+    return "WITH RECURSIVE c(i) AS (SELECT %d UNION ALL SELECT i+1 FROM c WHERE i<%d) INSERT INTO t SELECT i, printf('%%0%dd', i) FROM c" % (first, last, size)
+
+
+def wal_cases(d):
+    """Databases with a log, in d; hostile ones in d/bad; in d/cuts one small log with several commits, to be cut at every byte."""
+    os.makedirs(os.path.join(d, "bad"), exist_ok=True)
+    os.makedirs(os.path.join(d, "cuts"), exist_ok=True)
+    j = lambda n: os.path.join(d, n)
+    setup = ["CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)", _rows(1, 120, 20), "CREATE INDEX tb ON t(b)"]
+    steps = [
+        _rows(121, 260, 30),
+        "UPDATE t SET b='changed '||a WHERE a%7=0",
+        "DELETE FROM t WHERE a BETWEEN 40 AND 90",
+        "CREATE TABLE u(x, y)",
+        "INSERT INTO u VALUES(1, zeroblob(3000)), (2, 'second')",
+        "UPDATE t SET b='again' WHERE a%11=0",
+    ]
+    for ps in (512, 4096, 65536):
+        wal_live(j("many%d.db" % ps), ps, setup, steps)
+    wal_live(j("shrunk.db"), 512, setup + [_rows(121, 600, 40)], ["DELETE FROM t WHERE a>20", "VACUUM"])
+    wal_live(j("grown_from_nothing.db"), 4096, [], setup + steps)
+    wal_live(j("uncommitted.db"), 512, setup, ["PRAGMA cache_size=1", "UPDATE t SET b='kept' WHERE a=1", "BEGIN", _rows(1000, 1400, 60), "UPDATE t SET b='lost'"])
+    # a log that started again after a checkpoint: the frames of the older generation are still behind the new ones
+    wal_live(j("restarted.db"), 512, setup, ["UPDATE t SET b='new generation' WHERE a=5"], before=[_rows(121, 400, 30), "PRAGMA wal_checkpoint(RESTART)"])
+    wal = open(j("many512.db-wal"), "rb").read()
+    base = open(j("many512.db"), "rb").read()
+    open(j("bigendian.db"), "wb").write(base)
+    open(j("bigendian.db-wal"), "wb").write(wal_reseal(wal, big=True))
+    open(j("nothing.db"), "wb").write(b"")
+    open(j("nothing.db-wal"), "wb").write(wal)
+    ps = 512
+    frames = (len(wal) - 32) // (24 + ps)
+    last = max(i for i in range(frames) if struct.unpack(">I", wal[36 + i * (24 + ps) : 40 + i * (24 + ps)])[0])
+    huge = bytearray(wal)
+    huge[36 + last * (24 + ps) : 40 + last * (24 + ps)] = struct.pack(">I", 0xFFFFFFF0)
+    open(j("bad/huge.db"), "wb").write(base)
+    open(j("bad/huge.db-wal"), "wb").write(wal_reseal(bytes(huge)))
+    other = bytearray(base)
+    other[16:18] = struct.pack(">H", 4096)
+    open(j("bad/pagesize.db"), "wb").write(bytes(other))
+    open(j("bad/pagesize.db-wal"), "wb").write(wal)
+    open(j("bad/short.db"), "wb").write(open(j("restarted.db"), "rb").read()[:ps])
+    open(j("bad/short.db-wal"), "wb").write(open(j("restarted.db-wal"), "rb").read())
+    wal_live(j("cuts/c.db"), 512, ["CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)", _rows(1, 30, 40)], [
+        "UPDATE t SET b='one' WHERE a=3",
+        _rows(31, 45, 40),
+        "DELETE FROM t WHERE a<10",
+        "UPDATE t SET b='four' WHERE a>40",
+    ])
+    # the log cut after each of its commits, for Python's reading of every state
+    wal = open(j("cuts/c.db-wal"), "rb").read()
+    k = 0
+    for i in range((len(wal) - 32) // 536):
+        end = 32 + (i + 1) * 536
+        if struct.unpack(">I", wal[end - 532 : end - 528])[0]:
+            k += 1
+            open(j("cuts/c%d.db" % k), "wb").write(open(j("cuts/c.db"), "rb").read())
+            open(j("cuts/c%d.db-wal" % k), "wb").write(wal[:end])
+    assert k >= 4
 
 
 # ------------------------------------------------------------------------------------------------ check
@@ -1426,6 +1538,8 @@ def main():
         sys.stdout.buffer.write(mutants("-v" in sys.argv).encode("utf-8"))
     elif cmd == "fixtures":
         make_fixtures(sys.argv[2])
+    elif cmd == "walcases":
+        wal_cases(sys.argv[2])
     elif cmd == "rollback":
         rollback_dir(sys.argv[2], sys.argv[3])
     elif cmd == "replay":

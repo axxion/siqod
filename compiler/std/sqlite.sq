@@ -8,7 +8,7 @@ Real(Float)
 Text(Str)
 Blob(Bytes)
 }
-/// Why a database could not be read. `Wal` is a database in write-ahead-log mode whose `-wal` file holds a committed transaction: the main file alone is not the database.
+/// Why a database could not be read. `Wal` is a database that the writer does not take: its `-wal` file holds frames, and the writer knows the rollback journal only (`open` reads it).
 /// `HotJournal` is a database with a rollback journal that a writer left in the middle of a transaction: the main file may be half changed.
 @derive(Eq,Show)
 pub enum Err{
@@ -38,7 +38,7 @@ match self{
 NotSqlite=>"not an SQLite 3 database (the header says no)"
 Truncated=>"the database file is shorter than its header says"
 Corrupt(s)=>"the database is damaged: {s}"
-Wal=>"the database is in WAL mode and its -wal file holds committed changes: the main file alone is not the database"
+Wal=>"the database is in WAL mode and its -wal file is not empty: the writer knows the rollback journal only"
 HotJournal=>"a rollback journal is there (a writer did not finish): open the database once with SQLite to roll it back"
 Unsupported(s)=>"not supported: {s}"
 NoTable(s)=>"no table `{s}`"
@@ -1929,7 +1929,7 @@ db.tables=tables
 db.indexes=indexes
 ok(db)
 }
-/// The database in these bytes (the contents of a `.db` file). Nothing is copied. A damaged file is an `Err`, never a trap. A database in WAL mode is read as the main file says: the `-wal` file is not known here (`open` looks for it).
+/// The database in these bytes (the contents of a `.db` file). Nothing is copied. A damaged file is an `Err`, never a trap. A database in WAL mode is read as the main file says: the `-wal` file is not known here (`from_bytes_with_wal`, `open`).
 pub fn from_bytes(data:Bytes)->Res[sqlite.Db,sqlite.Err]{
 sqlite.open_bytes(data)
 }
@@ -1970,96 +1970,216 @@ i+=8
 }
 (s0,s1)
 }
-// Whether a `-wal` file holds a committed transaction: a valid header (magic, version 3007000, a power of two for the page size, its own checksum) and, from
-// the start, frames whose salts equal the header's and whose cumulative checksum holds, up to one whose database-size field is not 0. A header only, a log
-// with no commit frame, a bad header and frames of another generation are no transaction: the main file is the database (file format 4.2 and 4.3).
-fn wal_has_commit(w:Bytes)->Bool{
+// What a `-wal` file adds to its database: the pages of the committed transactions (page number to the offset of the page in the log), the size of the
+// database in pages after the last commit, and the offset where the next frame after it starts.
+struct WalView{
+page_size:Int
+pages:Int
+frames:Map[Int,Int]
+next_at:Int
+}
+// The committed state of a `-wal` file of `n` bytes read through `src(at, count)` (file format 4.2 to 4.4), as SQLite's recovery takes it: a valid header
+// (magic, version 3007000, a power of two for the page size, its own checksum), then frames whose salts equal the header's, whose page number is not 0 and
+// whose running checksum holds. A frame whose database-size field is not 0 commits the frames up to it; the frames after the last commit are nothing, and so
+// is everything from the first frame that does not hold. `none`: no committed transaction, the main file is the database.
+fn wal_view[e](n:Int,src:|Int,Int|->Res[Bytes,sqlite.Err] !e)->Res[Opt[sqlite.WalView],sqlite.Err] !e{
+if n<32{
+return ok(none)
+}
+let w=src(0,32)?
 if w.len()<32{
-return false
+return ok(none)
 }
 let magic=sqlite.rd32(w,0)
 if magic!=931071618 and magic!=931071619{
-return false
+return ok(none)
 }
 let ps=sqlite.rd32(w,8)
 if sqlite.rd32(w,4)!=3007000 or ps<512 or ps>65536 or(ps&(ps-1))!=0{
-return false
+return ok(none)
 }
 let big=(magic&1)==1
 var s=sqlite.wal_sum(w,0,24,big,(0,0))
 if s.0!=sqlite.rd32(w,24) or s.1!=sqlite.rd32(w,28){
-return false
+return ok(none)
 }
 let salt1=sqlite.rd32(w,16)
 let salt2=sqlite.rd32(w,20)
+var frames:Map[Int,Int]=Map.new()
+var open_frames:List[(Int,Int)]=[]
+var pages=0
+var next_at=32
 var pos=32
-while pos+24+ps<=w.len(){
-if sqlite.rd32(w,pos)==0 or sqlite.rd32(w,pos+8)!=salt1 or sqlite.rd32(w,pos+12)!=salt2{
-return false
+while pos+24+ps<=n{
+let head=src(pos,24)?
+if head.len()<24{
+break
 }
-s=sqlite.wal_sum(w,pos,8,big,s)
-s=sqlite.wal_sum(w,pos+24,ps,big,s)
-if s.0!=sqlite.rd32(w,pos+16) or s.1!=sqlite.rd32(w,pos+20){
-return false
+let pno=sqlite.rd32(head,0)
+if pno==0 or sqlite.rd32(head,8)!=salt1 or sqlite.rd32(head,12)!=salt2{
+break
 }
-if sqlite.rd32(w,pos+4)!=0{
-return true
+let page=src(pos+24,ps)?
+if page.len()<ps{
+break
 }
+s=sqlite.wal_sum(head,0,8,big,s)
+s=sqlite.wal_sum(page,0,ps,big,s)
+if s.0!=sqlite.rd32(head,16) or s.1!=sqlite.rd32(head,20){
+break
+}
+open_frames.push((pno,pos+24))
 pos+=24+ps
+let commit=sqlite.rd32(head,4)
+if commit!=0{
+for(p,at)in open_frames{
+frames.insert(p,at)
 }
-false
+open_frames=[]
+pages=commit
+next_at=pos
 }
-// The files that sit beside a database and say its latest state is not in it: a hot rollback journal and a log with a committed transaction.
-fn check_sidecars(path:Str)->Res[(),sqlite.Err]!fs{
+}
+if pages==0{
+return ok(none)
+}
+ok(some(sqlite.WalView{page_size:ps,pages:pages,frames:frames,next_at:next_at}))
+}
+fn wal_view_of(w:Bytes)->Res[Opt[sqlite.WalView],sqlite.Err]{
+sqlite.wal_view(w.len(),|at,count|ok(w[at..if at+count<w.len(){at+count}else{w.len()}]))
+}
+// The pages the log and the main file of `main_len` bytes give together must be a database: the size of the last commit is the main file's pages, the pages
+// of the log and the one page SQLite never writes, at most (a hostile log cannot ask for more memory than the two files hold).
+fn wal_fits(main_head:Bytes,main_len:Int,v:sqlite.WalView)->Res[(),sqlite.Err]{
+if main_head.len()>=100 and sqlite.has_magic(main_head){
+let raw=sqlite.rd16(main_head,16)
+let ps=if raw==1{65536}else{raw}
+if ps!=v.page_size{
+return err(sqlite.corrupt("the -wal file has pages of {v.page_size} bytes and the database of {ps}"))
+}
+}
+if v.pages>main_len/v.page_size+v.frames.len()+1{
+return err(sqlite.corrupt("the -wal file commits {v.pages} pages, more than it and the database hold"))
+}
+ok(())
+}
+// The database as it is after the last commit of the log: each page from its latest committed frame, else from the main file.
+fn wal_merge(data:Bytes,w:Bytes,v:sqlite.WalView)->Res[Bytes,sqlite.Err]{
+sqlite.wal_fits(data,data.len(),v)?
+let ps=v.page_size
+var parts:List[Bytes]=[]
+for pno in 1..v.pages+1{
+match v.frames.get(pno){
+some(at)=>parts.push(w[at..at+ps])
+none=>{
+let a=(pno-1)*ps
+if a+ps<=data.len(){
+parts.push(data[a..a+ps])
+}else if pno==1073741824/ps+1{
+var zero:List[Int]=[]
+for _i in 0..ps{
+zero.push(0)
+}
+parts.push(Bytes.of(zero))
+}else{
+return err(sqlite.Err.Truncated)
+}
+}
+}
+}
+ok(Bytes.join_all(parts))
+}
+/// The database in the bytes of a `.db` file and of its `-wal` file, as the last committed transaction of the log leaves it (frames after it, and a log
+/// with no commit, are nothing). SQLite drops the log of an empty database file, and so does this. The pages are copied into one image.
+pub fn from_bytes_with_wal(data:Bytes,wal:Bytes)->Res[sqlite.Db,sqlite.Err]{
+if data.len()==0{
+return sqlite.open_bytes(data)
+}
+match sqlite.wal_view_of(wal)?{
+some(v)=>sqlite.open_bytes(sqlite.wal_merge(data,wal,v)?)
+none=>sqlite.open_bytes(data)
+}
+}
+// A rollback journal that a writer left in the middle of a transaction.
+fn check_journal(path:Str)->Res[(),sqlite.Err]!fs{
 let journal="{path}-journal"
-if fs.exists(journal){
-match fs.metadata(journal){
-ok(m)=>{
-if m.size>512{
+let size=sqlite.sidecar_size(journal)?
+if size>512{
 match sqlite.file_head(journal,8){
 ok(h)=>{
 if sqlite.journal_magic(h){
 return err(sqlite.Err.HotJournal)
 }
 }
-err(_)=>{}
+err(e)=>{
+if fs.exists(journal){
+return err(sqlite.Err.Io("{journal}: {e}"))
 }
 }
-}
-err(_)=>{}
-}
-}
-let wal="{path}-wal"
-if fs.exists(wal){
-match fs.metadata(wal){
-ok(m)=>{
-if m.size>32{
-match fs.read_bytes(wal){
-ok(w)=>{
-if sqlite.wal_has_commit(w){
-return err(sqlite.Err.Wal)
-}
-}
-err(_)=>{}
-}
-}
-}
-err(_)=>{}
 }
 }
 ok(())
 }
+// The size of a file beside a database, -1 when there is none. A file that is there and cannot be examined is an error: what it holds may be the database.
+fn sidecar_size(path:Str)->Res[Int,sqlite.Err]!fs{
+match fs.metadata(path){
+ok(m)=>{
+if m.is_dir{
+return err(sqlite.Err.Io("{path} is a directory"))
+}
+ok(m.size)
+}
+err(e)=>{
+if fs.exists(path){
+return err(sqlite.Err.Io("{path}: {e}"))
+}
+ok(-1)
+}
+}
+}
+// The bytes of the log of the database at `path`; empty when there is none.
+fn wal_bytes(path:Str)->Res[Bytes,sqlite.Err]!fs{
+let wal="{path}-wal"
+if sqlite.sidecar_size(wal)?<=32{
+return ok(Bytes.of([]))
+}
+match fs.read_bytes(wal){
+ok(w)=>ok(w)
+err(e)=>{
+if fs.exists(wal){
+return err(sqlite.Err.Io("{wal}: {e}"))
+}
+ok(Bytes.of([]))
+}
+}
+}
+fn main_bytes(path:Str)->Res[Bytes,sqlite.Err]!fs{
+match fs.read_bytes(path){
+ok(d)=>ok(d)
+err(e)=>err(sqlite.Err.Io("{e}"))
+}
+}
 /// The database in the file at `path`. A `path-journal` of more than 512 bytes that starts with the journal magic is a writer that did not finish (a journal that
 /// names a super-journal is refused too): `Err(HotJournal)`. A journal of 512 bytes or less, or with a zero header (the leftover of `journal_mode=PERSIST`),
-/// is not hot and the file opens. A database whose `path-wal` holds a committed transaction is `Err(Wal)` (the committed changes are in that file and not merged);
-/// a log of 32 bytes or one with no commit frame is nothing and the main file is read.
+/// is not hot and the file opens. The committed transactions of a `path-wal` are merged into what is read, as `from_bytes_with_wal` does; nothing is
+/// written to either file. No lock is taken: the log is read before and after the database, and a writer that moved it in between, three times, is `Err(Busy)`.
 pub fn open(path:Str)->Res[sqlite.Db,sqlite.Err]!fs{
-let data=match fs.read_bytes(path){
-ok(d)=>d
-err(e)=>return err(sqlite.Err.Io("{e}"))
+for _try in 0..3{
+let before=sqlite.wal_bytes(path)?
+let data=sqlite.main_bytes(path)?
+sqlite.check_journal(path)?
+if sqlite.wal_bytes(path)?!=before{
+continue
 }
-sqlite.check_sidecars(path)?
-sqlite.open_bytes(data)
+if before.len()==0 and data.len()>=20 and data[19]==2{
+// A log may have come and gone while the file was read: a database in WAL mode is read twice.
+if sqlite.main_bytes(path)?!=data{
+continue
+}
+}
+return sqlite.from_bytes_with_wal(data,before)
+}
+err(sqlite.Err.Busy)
 }
 // One page of an open file for the reader of a `FileDb`: `page_size` bytes (fewer at the end of the file, which `fetch` calls a truncated file).
 fn fread(f:fs.File,ps:Int,pno:Int)->Res[Bytes,sqlite.Err]!fs{
@@ -2076,11 +2196,49 @@ err(e)=>err(sqlite.Err.Io("{e}"))
 /// pages whose effect is `fs` here and nothing there.
 pub struct FileDb{
 pub db:sqlite.Db
-file:fs.File
+priv src:sqlite.FileSrc
 priv st:sqlite.Scan
 }
-/// The database in the file at `path`, kept open, with a cache of 8 MiB of pages (at least 16 pages). The checks of `open` hold (a hot journal is `HotJournal`, a log
-/// with a committed transaction is `Wal`); a damaged file is an `Err`, never a trap.
+// Where the pages of a `FileDb` come from: the file, and for a database with a log (or in WAL mode) the frames of the log as they were at the open, with what
+// the two files looked like then (`stamp`): a page is taken only while they still look so.
+struct FileSrc{
+file:fs.File
+path:Str
+log:Opt[sqlite.WalPages]
+stamp:Opt[sqlite.Stamp]
+}
+struct WalPages{
+file:fs.File
+frames:Map[Int,Int]
+}
+// What says that a log or its database moved: the size and the header of the log, the 24 bytes where its next frame starts, the size, the time of the last
+// write (where the system tells it) and the header of the database.
+@derive(Eq)
+struct Stamp{
+next_at:Int
+wal_size:Int
+wal_head:Bytes
+wal_next:Bytes
+size:Int
+modified:Int
+head:Bytes
+}
+fn stamp_of(path:Str,next_at:Int)->Res[sqlite.Stamp,sqlite.Err]!fs{
+let wal="{path}-wal"
+let wal_size=sqlite.sidecar_size(wal)?
+var wal_head=Bytes.of([])
+var wal_next=Bytes.of([])
+if wal_size>=0{
+wal_head=fs.read_range(wal,0,32).map_err(|e|sqlite.Err.Io("{wal}: {e}"))?
+wal_next=fs.read_range(wal,next_at,24).map_err(|e|sqlite.Err.Io("{wal}: {e}"))?
+}
+let m=fs.metadata(path).map_err(|e|sqlite.Err.Io("{e}"))?
+let head=fs.read_range(path,0,100).map_err(|e|sqlite.Err.Io("{e}"))?
+ok(sqlite.Stamp{next_at:next_at,wal_size:wal_size,wal_head:wal_head,wal_next:wal_next,size:m.size,modified:m.modified.unwrap_or(0),head:head})
+}
+/// The database in the file at `path`, kept open, with a cache of 8 MiB of pages (at least 16 pages). The checks of `open` hold (a hot journal is `HotJournal`);
+/// the committed transactions of a `path-wal` are read from the log (its index is kept in memory, its pages are not). No lock is taken: for a database with
+/// a log or in WAL mode, a page read after a writer touched the log or the file is `Err(Busy)` (open it again). A damaged file is an `Err`, never a trap.
 pub fn open_file(path:Str)->Res[sqlite.FileDb,sqlite.Err]!fs{
 sqlite.open_file_with(path,0)
 }
@@ -2093,14 +2251,45 @@ let f=match fs.open(path){
 ok(x)=>x
 err(e)=>return err(sqlite.Err.Io("{e}"))
 }
-sqlite.check_sidecars(path)?
-let n=match f.len(){
+sqlite.check_journal(path)?
+var n=match f.len(){
 ok(x)=>x
 err(e)=>return err(sqlite.Err.Io("{e}"))
 }
-let head=match f.read_at(0,100){
+var head=match f.read_at(0,100){
 ok(x)=>x
 err(e)=>return err(sqlite.Err.Io("{e}"))
+}
+var log:Opt[sqlite.WalPages]=none
+var stamp:Opt[sqlite.Stamp]=none
+let wal="{path}-wal"
+let wal_size=sqlite.sidecar_size(wal)?
+if n>0 and(wal_size>=0 or(head.len()>=20 and head[19]==2)){
+let first=sqlite.stamp_of(path,32)?
+var next_at=32
+if wal_size>32{
+let wf=fs.open(wal).map_err(|e|sqlite.Err.Io("{wal}: {e}"))?
+match sqlite.wal_view(wal_size,|at,count|wf.read_at(at,count).map_err(|e|sqlite.Err.Io("{wal}: {e}")))?{
+some(v)=>{
+sqlite.wal_fits(head,n,v)?
+n=v.pages*v.page_size
+next_at=v.next_at
+match v.frames.get(1){
+some(at)=>{
+head=wf.read_at(at,100).map_err(|e|sqlite.Err.Io("{wal}: {e}"))?
+}
+none=>{}
+}
+log=some(sqlite.WalPages{file:wf,frames:v.frames})
+}
+none=>{}
+}
+}
+let second=sqlite.stamp_of(path,next_at)?
+if second.wal_size!=first.wal_size or second.wal_head!=first.wal_head or second.size!=first.size or second.modified!=first.modified or second.head!=first.head{
+return err(sqlite.Err.Busy)
+}
+stamp=some(second)
 }
 let db0=sqlite.open_head(head,n,true)?
 var cap=cache_pages
@@ -2112,19 +2301,38 @@ cap=16
 }
 var st=sqlite.new_scan(db0.page_count+1)
 st.cap=cap
+let src=sqlite.FileSrc{file:f,path:path,log:log,stamp:stamp}
 if db0.page_count==0{
-return ok(sqlite.FileDb{db:db0,file:f,st:st})
+return ok(sqlite.FileDb{db:db0,src:src,st:st})
 }
 let ps=db0.page_size
-let db=sqlite.load_schema(db0,mut st,|pno|sqlite.fread(f,ps,pno))?
-ok(sqlite.FileDb{db:db,file:f,st:st})
+let db=sqlite.load_schema(db0,mut st,|pno|sqlite.src_page(src,ps,pno))?
+ok(sqlite.FileDb{db:db,src:src,st:st})
+}
+fn src_page(src:sqlite.FileSrc,ps:Int,pno:Int)->Res[Bytes,sqlite.Err]!fs{
+let page=match src.log{
+some(log)=>match log.frames.get(pno){
+some(at)=>log.file.read_at(at,ps).map_err(|e|sqlite.Err.Io("{e}"))?
+none=>sqlite.fread(src.file,ps,pno)?
+}
+none=>sqlite.fread(src.file,ps,pno)?
+}
+match src.stamp{
+some(then)=>{
+if sqlite.stamp_of(src.path,then.next_at)?!=then{
+return err(sqlite.Err.Busy)
+}
+}
+none=>{}
+}
+ok(page)
 }
 impl sqlite.FileDb{
 /// `Db.scan_with_rowid` over the file.
 pub fn scan_with_rowid(mut self,name:Str)->Res[List[(Int,List[sqlite.Value])],sqlite.Err]!fs{
-let f=self.file
+let from=self.src
 let ps=self.db.page_size
-self.db.scan_via(name,mut self.st,|pno|sqlite.fread(f,ps,pno))
+self.db.scan_via(name,mut self.st,|pno|sqlite.src_page(from,ps,pno))
 }
 /// `Db.scan` over the file.
 pub fn scan(mut self,name:Str)->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
@@ -2135,9 +2343,9 @@ ok(rows.map(|r|r.1))
 /// a scan is the page cache (`cache_pages` pages) and a row, not the table: a database larger than memory can be walked from end to end. Answers how many rows `each` was given. `each`
 /// may do anything its effect allows; it must not read this `FileDb` (it is borrowed by the scan).
 pub fn scan_each_with_rowid[g](mut self,name:Str,each:|Int,List[sqlite.Value]|->Bool !g)->Res[Int,sqlite.Err]!fs!g{
-let f=self.file
+let from=self.src
 let ps=self.db.page_size
-self.db.scan_each_via(name,mut self.st,|pno|sqlite.fread(f,ps,pno),each)
+self.db.scan_each_via(name,mut self.st,|pno|sqlite.src_page(from,ps,pno),each)
 }
 /// `scan_each_with_rowid` without the rowid: `each(values)`.
 pub fn scan_each[g](mut self,name:Str,each:|List[sqlite.Value]|->Bool !g)->Res[Int,sqlite.Err]!fs!g{
@@ -2145,27 +2353,27 @@ self.scan_each_with_rowid(name,|_rid,row|each(row))
 }
 /// `Db.lookup` over the file: the pages from the root to the leaf, and the overflow pages of the row.
 pub fn lookup(mut self,name:Str,rowid:Int)->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
-let f=self.file
+let from=self.src
 let ps=self.db.page_size
-self.db.lookup_via(name,rowid,mut self.st,|pno|sqlite.fread(f,ps,pno))
+self.db.lookup_via(name,rowid,mut self.st,|pno|sqlite.src_page(from,ps,pno))
 }
 /// `Db.lookup_key` over the file.
 pub fn lookup_key(mut self,name:Str,key:List[sqlite.Value])->Res[Opt[List[sqlite.Value]],sqlite.Err]!fs{
-let f=self.file
+let from=self.src
 let ps=self.db.page_size
-self.db.lookup_key_via(name,key,mut self.st,|pno|sqlite.fread(f,ps,pno))
+self.db.lookup_key_via(name,key,mut self.st,|pno|sqlite.src_page(from,ps,pno))
 }
 /// `Db.index_range` over the file: the pages of the range only.
 pub fn index_range(mut self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
-let f=self.file
+let from=self.src
 let ps=self.db.page_size
-self.db.index_range_via(name,lo,hi,mut self.st,|pno|sqlite.fread(f,ps,pno))
+self.db.index_range_via(name,lo,hi,mut self.st,|pno|sqlite.src_page(from,ps,pno))
 }
 /// `Db.index_rows` over the file.
 pub fn index_rows(mut self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]!fs{
-let f=self.file
+let from=self.src
 let ps=self.db.page_size
-self.db.index_rows_via(name,lo,hi,mut self.st,|pno|sqlite.fread(f,ps,pno))
+self.db.index_rows_via(name,lo,hi,mut self.st,|pno|sqlite.src_page(from,ps,pno))
 }
 /// How many pages were read from the file so far (a page that the cache held is not counted again).
 pub fn page_reads(self)->Int{
@@ -2177,7 +2385,13 @@ self.st.cache.len()
 }
 /// Closes the file.
 pub fn close(self)->Res[(),sqlite.Err]!fs{
-match self.file.close(){
+match self.src.log{
+some(log)=>{
+let _log=log.file.close()
+}
+none=>{}
+}
+match self.src.file.close(){
 ok(_)=>ok(())
 err(e)=>err(sqlite.Err.Io("{e}"))
 }
