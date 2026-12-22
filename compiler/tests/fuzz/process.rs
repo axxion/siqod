@@ -431,7 +431,12 @@ fn the_language_server_answers_what_it_cannot_read_with_an_error() {
         let _ = std::fs::remove_dir_all(&dir);
         (o.status, o.stdout)
     };
-    let shutdown = [lsp_frame(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}"), lsp_frame(b"{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")].concat();
+    let shutdown = [
+        lsp_frame(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}"),
+        lsp_frame(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}"),
+        lsp_frame(b"{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"),
+    ]
+    .concat();
     // a body that is not JSON (its first character has two bytes: reading it as JSON sliced the text inside the character)
     let mut input = lsp_frame("é€".as_bytes());
     input.extend(&shutdown);

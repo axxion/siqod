@@ -1037,3 +1037,136 @@ fn new_files_and_manifest_changes_are_seen_on_save() {
     assert!(hover_text(&mut c, &uri, 3, 13).contains("Str"));
     finish(c);
 }
+
+/// Words the lexer keeps for itself, and `_` alone, are no new names: an edit that writes one does not compile.
+#[test]
+fn rename_refuses_words_that_are_no_names() {
+    let mut c = Client::start();
+    c.request("initialize", "{\"capabilities\":{}}");
+    let uri = "file:///r.sq";
+    c.open(uri, "fn main() {\n    let count = 1\n    print(\"{count}\")\n}\n");
+    let rename = |c: &mut Client, name: &str| {
+        c.request("textDocument/rename", &format!("{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":1,\"character\":9}},\"newName\":\"{name}\"}}", json::str(uri)))
+    };
+    for name in ["assert", "_", "elif", "loop", "where", "self"] {
+        let r = rename(&mut c, name);
+        assert!(r.get("result").is_none() && r.get("error").is_some(), "{name}: {r:?}");
+    }
+    let r = rename(&mut c, "_total");
+    assert!(r.get("result").unwrap().get("changes").is_some(), "{r:?}");
+    finish(c);
+}
+
+/// Every byte of a path that is not a plain ASCII letter, digit or separator, as a client encodes it in a `file://` URI.
+fn percent_uri(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from(if s.starts_with('/') { "file://" } else { "file:///" });
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"/:._-".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A percent-encoded URI is UTF-8 bytes: a package in a directory with characters of two, three and four bytes, and with `#` and
+/// `%`, is found on disk, and the URI the server builds for a file that is not open is encoded in turn.
+#[test]
+fn percent_encoded_paths_are_utf8() {
+    let scratch = ScratchDir::new("lsp_percent");
+    let dir = scratch.0.join("a\u{e7}\u{20ac}\u{1f600} #1 %41");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"pct\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dir.join("src/helper.sq"), "pub fn greet(x: Int) -> Int {\n    x + 1\n}\n").unwrap();
+    let main_src = "use pkg.helper\nfn main() {\n    print(\"{helper.greet(1)}\")\n}\n";
+    std::fs::write(dir.join("src/main.sq"), main_src).unwrap();
+    let mut c = Client::start();
+    c.request("initialize", &format!("{{\"rootUri\":{},\"capabilities\":{{}}}}", json::str(&percent_uri(&dir))));
+    let main_uri = percent_uri(&dir.join("src/main.sq"));
+    c.open(&main_uri, main_src);
+    let r = c.request("textDocument/references", &format!("{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":2,\"character\":20}},\"context\":{{\"includeDeclaration\":true}}}}", json::str(&main_uri)));
+    let uris: Vec<&str> = r.get("result").unwrap().as_array().unwrap().iter().map(|l| l.get("uri").and_then(Value::as_str).unwrap()).collect();
+    assert_eq!(uris.len(), 2, "{r:?}");
+    let helper = uris.iter().find(|u| u.ends_with("/src/helper.sq")).unwrap_or_else(|| panic!("{uris:?}"));
+    assert!(helper.is_ascii() && !helper.contains(' ') && !helper.contains('#'), "{helper}");
+    assert!(helper.contains("a%C3%A7%E2%82%AC%F0%9F%98%80%20%231%20%2541"), "{helper}");
+    finish(c);
+}
+
+/// Commas inside `[..]`, `{..}`, `(..)` and a closure's `|..|` separate no parameters of the call around them.
+#[test]
+fn signature_help_counts_only_the_commas_of_the_call() {
+    let mut c = Client::start();
+    c.request("initialize", "{\"capabilities\":{}}");
+    let head = "struct P {\n    x: Int\n    y: Int\n}\nfn takes(a: List[Int], b: Int, c: Int) -> Int {\n    a.len() + b + c\n}\nfn main() {\n";
+    let cases = [
+        ("    let x = takes([1, 2], ", 1),
+        ("    let x = takes([1, ", 0),
+        ("    let x = takes([1], P { x: 1, y: 2 }, ", 2),
+        ("    let x = takes([(1, 2)], ", 1),
+        ("    let x = takes([1].map(|a, b| a), ", 1),
+        ("    let x = takes([1].fold(0, |a: Int, b| a | b), 7, ", 2),
+        ("    let x = takes([1], 1 | 2, ", 2),
+    ];
+    for (k, (line, want)) in cases.iter().enumerate() {
+        let uri = format!("file:///s{k}.sq");
+        c.open(&uri, &format!("{head}{line}\n}}\n"));
+        let r = locate(&mut c, "textDocument/signatureHelp", &uri, 8, line.len() as u32);
+        assert_eq!(r.get("result").unwrap().get("activeParameter").and_then(Value::as_i64), Some(*want), "{line}: {r:?}");
+    }
+    finish(c);
+}
+
+/// A directory that links to its own parent is not walked: `workspace/symbol` answers, and names each file once. Two such links
+/// made the walk grow without end.
+#[test]
+fn workspace_symbol_does_not_follow_linked_directories() {
+    let scratch = ScratchDir::new("lsp_links");
+    let dir = &scratch.0;
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"links\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(src.join("main.sq"), "fn main() {}\n").unwrap();
+    let links = [src.join("one"), src.join("two")];
+    for link in &links {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&src, link).unwrap();
+        #[cfg(windows)]
+        {
+            // `mklink` reads a `/` as the start of a switch.
+            let win = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\");
+            assert!(Command::new("cmd").args(["/C", "mklink", "/J", &win(link), &win(&src)]).stdout(Stdio::null()).status().unwrap().success());
+        }
+    }
+    let mut c = Client::start();
+    c.request("initialize", &format!("{{\"rootUri\":{},\"capabilities\":{{}}}}", json::str(&path_to_uri(dir))));
+    let ws = c.request("workspace/symbol", "{\"query\":\"main\"}");
+    assert_eq!(ws.get("result").unwrap().as_array().unwrap().len(), 1, "{ws:?}");
+    // What a check reads from disk is listed for the cache: that walk ends too.
+    let main = path_to_uri(&src.join("main.sq"));
+    assert!(diagnostics(&c.open(&main, "fn main() {}\n")).is_empty());
+    finish(c);
+    for link in &links {
+        // the link, not what it points to
+        #[cfg(unix)]
+        std::fs::remove_file(link).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
+    }
+}
+
+/// The detail of a completion is the signature, not an attribute written above it.
+#[test]
+fn completion_details_skip_attributes() {
+    let mut c = Client::start();
+    c.request("initialize", "{\"capabilities\":{}}");
+    let uri = "file:///d.sq";
+    c.open(uri, "@inline\nfn twice(x: Int) -> Int {\n    x.wrap_mul(2)\n}\nfn main() {\n    twi\n}\n");
+    let r = locate(&mut c, "textDocument/completion", uri, 5, 7);
+    let items = r.get("result").unwrap().as_array().unwrap();
+    let item = items.iter().find(|i| i.get("label").and_then(Value::as_str) == Some("twice")).unwrap_or_else(|| panic!("{r:?}"));
+    assert_eq!(item.get("detail").and_then(Value::as_str), Some("fn twice(x: Int) -> Int"), "{r:?}");
+    finish(c);
+}

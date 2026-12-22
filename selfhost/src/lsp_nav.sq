@@ -11,6 +11,7 @@ use std.json
 use pkg.ast
 use pkg.builtins
 use pkg.diag
+use pkg.lexer
 use pkg.lsp_cache
 use pkg.package
 use pkg.resolver
@@ -1547,11 +1548,13 @@ items.push("\{\"range\":{range_json(ix,o.lo-nav.doc_lo,o.hi-nav.doc_lo)},\"kind\
 Reply.Result("[{items.join(",")}]")
 }
 // ---------------------------------------------------------------- prepareRename & rename
+// The words no new name may be: those of the lexer (the one list), `where` and `priv`, and `elif`, which is read as a mistake
+// after a `}`.
 fn is_keyword(s:Str)->Bool{
-["fn","let","var","if","else","match","for","while","loop","return","break","continue","struct","enum","trait","impl","use","pub","const","type","test","prop","bench","fuzz","extern","unsafe","comptime","defer","with","as","in","and","or","not","true","false","self","Self","mut","own","dyn","requires","ensures","invariant","where","priv"].contains(s)
+lexer.keyword(s)!=""or s=="where"or s=="priv"or s=="elif"
 }
 fn is_valid_ident(s:Str)->Bool{
-if s.is_empty()or is_keyword(s){
+if s.is_empty()or s=="_"or is_keyword(s){
 return false
 }
 let b0=s.byte_at(0)
@@ -2088,7 +2091,8 @@ continue
 let full="{dir}/{n}"
 if n.ends_with(".sq"){
 out.push(full)
-}else if fs.list_dir(full).is_ok(){
+}else if fs.list_dir(full).is_ok()and not fs.is_link(full).unwrap_or(true){
+// A linked directory is not followed: links into an ancestor would make the walk grow without end.
 collect_sq_files(full,mut out)
 }
 }
@@ -2177,12 +2181,16 @@ err(_)=>{}
 Reply.Result("[{out.join(",")}]")
 }
 // ---------------------------------------------------------------- textDocument/signatureHelp
-/// Scan backwards from `pos` in `text` to find the innermost unclosed `(` and count top-level commas.
+/// Scan backwards from `pos` in `text` to find the innermost unclosed `(` and count its commas: not those inside
+/// `[..]`, `{..}`, a nested `(..)` or the `|..|` of a closure.
 /// Returns `(open_paren_offset, active_parameter_index)` or `none`.
 fn enclosing_call_paren(text:Str,pos:Int)->Opt[(Int,Int)]{
 let limit=if pos<text.byte_len(){pos}else{text.byte_len()}
 // Forward scan to track strings and comments accurately up to `limit`.
-var paren_stack:List[(Int,Int)]=[]
+// The open groups: what opened each, where, and the commas directly inside it.
+var groups:List[(Int,Int,Int)]=[]
+// The last byte of code that is not white space: a `|` after one that cannot end a value opens the parameters of a closure.
+var prev=0
 var i=0
 var in_str=false
 var in_char=false
@@ -2233,25 +2241,46 @@ in_char=true
 i+=1
 continue
 }
-if b==40{
-paren_stack.push((i,0))
-}else if b==41{
-if not paren_stack.is_empty(){
-let _top=paren_stack.pop()
+if b==40 or b==91 or b==123{
+groups.push((b,i,0))
+}else if b==41 or b==93 or b==125{
+// Close the group of this kind, with any left open inside it.
+let want=if b==41{40}else if b==93{91}else{123}
+var k=groups.len()-1
+while k>=0 and groups[k].0!=want{
+k-=1
+}
+if k>=0{
+while groups.len()>k{
+let _g=groups.pop()
+}
+}
+}else if b==124{
+if not groups.is_empty()and groups[groups.len()-1].0==124{
+let _g=groups.pop()
+}else if prev==40 or prev==44 or prev==91 or prev==123 or prev==61 or prev==58{
+groups.push((124,i,0))
 }
 }else if b==44{
-if not paren_stack.is_empty(){
-let idx=paren_stack.len()-1
-let top=paren_stack[idx]
-paren_stack.set(idx,(top.0,top.1+1))
+if not groups.is_empty(){
+let k=groups.len()-1
+let g=groups[k]
+groups.set(k,(g.0,g.1,g.2+1))
 }
+}
+if b!=32 and b!=9 and b!=10 and b!=13{
+prev=b
 }
 i+=1
 }
-if paren_stack.is_empty(){
-return none
+var k=groups.len()-1
+while k>=0{
+if groups[k].0==40{
+return some((groups[k].1,groups[k].2))
 }
-some(paren_stack[paren_stack.len()-1])
+k-=1
+}
+none
 }
 fn format_fn_sig(cx:tyctx.Cx,sig:tyctx.FnSig,drop_self:Bool)->(Str,List[Str]){
 var params:List[Str]=[]

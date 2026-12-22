@@ -223,3 +223,24 @@ fn invalid_utf8_becomes_replacement_characters() {
     assert!(!text.contains('\u{80}') && !text.contains('\0'));
     c.finish();
 }
+
+/// Before `initialize` a request is answered with -32002 (ServerNotInitialized) and a notification other than `exit` is dropped.
+#[test]
+fn nothing_is_served_before_initialize() {
+    let mut c = Client::start();
+    for method in ["workspace/symbol", "textDocument/hover", "shutdown", "custom/unknown"] {
+        let r = c.request(method, "{\"query\":\"\"}");
+        assert_eq!(error_code(&r), Some(-32002), "method={method} resp={r:?}");
+    }
+    // Dropped, so the next answer is the one of `initialize` and not diagnostics.
+    c.notify("textDocument/didOpen", "{\"textDocument\":{\"uri\":\"file:///a.sq\",\"languageId\":\"siqod\",\"version\":1,\"text\":\"fn main() {}\\n\"}}");
+    assert!(c.request("initialize", "{\"capabilities\":{}}").get("result").is_some());
+    let symbols = c.request("textDocument/documentSymbol", "{\"textDocument\":{\"uri\":\"file:///a.sq\"}}");
+    assert!(symbols.get("error").is_none(), "{symbols:?}");
+    c.finish();
+
+    // `exit` alone ends a server that was never initialized, with the status of an exit without `shutdown`.
+    let mut c = Client::start();
+    c.notify("exit", "null");
+    assert_eq!(c.child.wait().unwrap().code(), Some(1));
+}
