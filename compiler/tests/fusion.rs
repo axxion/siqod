@@ -1,6 +1,6 @@
 //! Fusion of list pipelines (9.322, `opt.sq`, `fuse`): `xs.map(f).filter(g).sum()` and the like are one loop with no list between the stages, when
 //! the closures are arithmetic and their traps cannot be told apart by the order. None of it may be seen from the program, so every program in
-//! `tests/fusion/` prints the same on every back end, with the fusion on and off: `flat.sq`, `trap_flat.sq` and `flat_drop.sq` (a `flat_map` as a stage, 9.322; the last one has a list that is not written out, so it is dropped in the fused loop and the verifier must pass: 9.880), `unroll.sq` (loops of a constant number of passes, 9.324), `pipes.sq` (every consumer, floats, captures, shared
+//! `tests/fusion/` prints the same on every back end, with the fusion on and off: `flat.sq`, `trap_flat.sq` and `flat_drop.sq` (a `flat_map` as a stage, 9.322; the last one has a list that is not written out, so it is dropped in the fused loop and the verifier must pass: 9.880), `unroll.sq` (loops of a constant number of passes, 9.324), `zip_after.sq` (stages in front of a `zip`, which only starts a chain), `pipes.sq` (every consumer, floats, captures, shared
 //! intermediates, empty lists, chains in loops), `effects.sq` (closures that print or change a variable stay as written) and four programs that
 //! end in a trap (`trap_ovf_stage`, `trap_ovf_sum`: one text for the overflow of any stage, so the chain is fused; `trap_div_first`, `trap_any`:
 //! the order of the traps is seen, so the chain is not fused). The `.out` files were made by the interpreter without the optimizer (a trapping
@@ -13,7 +13,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output, how many chains the optimizer fuses in it
-const PROGRAMS: [(&str, &str, &str, usize); 10] = [
+const PROGRAMS: [(&str, &str, &str, usize); 11] = [
     ("pipes", include_str!("fusion/pipes.sq"), include_str!("fusion/pipes.out"), 17),
     ("effects", include_str!("fusion/effects.sq"), include_str!("fusion/effects.out"), 2),
     ("trap_ovf_stage", include_str!("fusion/trap_ovf_stage.sq"), include_str!("fusion/trap_ovf_stage.out"), 1),
@@ -24,6 +24,7 @@ const PROGRAMS: [(&str, &str, &str, usize); 10] = [
     ("trap_flat", include_str!("fusion/trap_flat.sq"), include_str!("fusion/trap_flat.out"), 1),
     ("flat_drop", include_str!("fusion/flat_drop.sq"), include_str!("fusion/flat_drop.out"), 3),
     ("unroll", include_str!("fusion/unroll.sq"), include_str!("fusion/unroll.out"), 0),
+    ("zip_after", include_str!("fusion/zip_after.sq"), include_str!("fusion/zip_after.out"), 5),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
