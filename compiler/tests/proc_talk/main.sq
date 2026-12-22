@@ -1,0 +1,289 @@
+use std.proc
+use std.env
+use std.task
+use std.time
+
+// The tests of the standard input and error of `proc.spawn`: this program runs `h.py` (`args[1]` the directory it is in,
+// `args[0]` the interpreter).
+fn t(name: Str, cond: Bool) -> Int {
+    if cond {
+        print("ok {name}")
+        0
+    } else {
+        print("FAIL {name}")
+        1
+    }
+}
+
+fn py(interp: Str, dir: Str, args: List[Str]) -> proc.Command {
+    proc.command(interp).args(["{dir}/h.py"] + args)
+}
+
+fn start(c: proc.Command) -> proc.Child !proc {
+    match c.spawn() {
+        ok(child) => child
+        err(e) => {
+            print("unexpected: {e.message()}")
+            proc.Child.fake().exits(99)
+        }
+    }
+}
+
+fn line(c: proc.Child) -> Str !proc !async {
+    match c.read_stdout_line() {
+        ok(some(l)) => l
+        ok(none) => "<end>"
+        err(e) => "<err {e.message()}>"
+    }
+}
+
+fn log(c: proc.Child) -> Str !proc !async {
+    match c.read_stderr_line() {
+        ok(some(l)) => l
+        ok(none) => "<end>"
+        err(e) => "<err {e.message()}>"
+    }
+}
+
+fn send(c: proc.Child, text: Str) -> Bool !proc !async {
+    c.write_line(text).is_ok()
+}
+
+fn status(c: proc.Child) -> proc.Output !proc !async {
+    match c.wait() {
+        ok(o) => o
+        err(proc.Err.Timeout(o)) => o
+        err(e) => {
+            print("unexpected: {e.message()}")
+            proc.Output { status: -99, signal: 0, stdout: Bytes.of([]), stderr: Bytes.of([]), truncated: false }
+        }
+    }
+}
+
+// The lines of standard output, or of standard error, that are left: how many, and whether they are `{tag} 0`, `{tag} 1`, ...
+fn numbered(c: proc.Child, errs: Bool, tag: Str) -> (Int, Bool) !proc !async {
+    var n = 0
+    var right = true
+    loop {
+        let next = if errs { c.read_stderr_line() } else { c.read_stdout_line() }
+        match next {
+            ok(some(l)) => {
+                right = right and l == "{tag} {n}"
+                n += 1
+            }
+            _ => break
+        }
+    }
+    (n, right)
+}
+
+fn main() -> Int !proc !time !env !async !panic {
+    let a = env.args()
+    let interp = a[0]
+    let dir = a[1]
+    var bad = 0
+
+    // Requests and replies, the log beside them.
+    let s = start(py(interp, dir, ["serve"]).open_stdin(10000))
+    bad += t("server ready", log(s) == "ready")
+    var right = true
+    for i in 0..50 {
+        right = right and send(s, "r{i}") and line(s) == "got r{i}" and log(s) == "log r{i}"
+    }
+    bad += t("fifty requests", right)
+    bad += t("bytes without a newline", s.write("ab".to_bytes()).is_ok() and s.write("c\n".to_bytes()).is_ok() and line(s) == "got abc")
+    s.close_stdin()
+    s.close_stdin()
+    bad += t("the end of input ends it", line(s) == "bye" and line(s) == "<end>")
+    bad += t("write after close", match s.write_line("x") {
+        err(proc.Err.Failed(_)) => true
+        _ => false
+    })
+    let so = status(s)
+    bad += t("server status, the log not read", so.status == 0 and so.stderr.text().unwrap_or("").contains("log abc"))
+
+    // Without `open_stdin` there is nothing to write to.
+    let n = start(py(interp, dir, ["count"]))
+    bad += t("not opened", match n.write_line("x") {
+        err(proc.Err.Refused(_)) => true
+        _ => false
+    })
+    bad += t("its input is empty", line(n) == "0")
+    let _on = status(n)
+
+    // `wait` closes the input.
+    let w = start(py(interp, dir, ["count"]).open_stdin(0))
+    bad += t("write before wait", send(w, "abc"))
+    bad += t("wait closes the input", status(w).stdout.text().unwrap_or("").trim() == "4")
+
+    // What `stdin` gave goes first.
+    let p = start(py(interp, dir, ["echo"]).stdin("first\n".to_bytes()).open_stdin(10000))
+    bad += t("then more", send(p, "second") and line(p) == "first" and line(p) == "second")
+    let _op = status(p)
+
+    // More than the pipes hold, both ways, from one task.
+    let row = "x".repeat(99) + "\n"
+    let e = start(py(interp, dir, ["echo"]).open_stdin(20000))
+    bad += t("3 MB written before anything is read", e.write(row.repeat(30000).to_bytes()).is_ok())
+    e.close_stdin()
+    var lines = 0
+    var whole = true
+    loop {
+        match e.read_stdout_line() {
+            ok(some(l)) => {
+                whole = whole and l.len() == 99
+                lines += 1
+            }
+            _ => break
+        }
+    }
+    bad += t("and all of it read back", lines == 30000 and whole)
+    let _oe = status(e)
+
+    // Both pipes full before the program reads anything.
+    let f = start(py(interp, dir, ["flood_then_read"]).open_stdin(20000))
+    bad += t("written past two full pipes", f.write(row.repeat(30000).to_bytes()).is_ok())
+    f.close_stdin()
+    var last = ""
+    var seen = 0
+    loop {
+        match f.read_stdout_line() {
+            ok(some(l)) => {
+                last = l
+                seen += 1
+            }
+            _ => break
+        }
+    }
+    bad += t("and the program read it all", last == "read 3000000" and seen == 10001)
+    let fo = status(f)
+    bad += t("standard error was kept", fo.stderr.len() == 1000000 and not fo.truncated)
+
+    // Standard error fills while standard output is read, and the other way round.
+    let ef = start(py(interp, dir, ["errflood", "200000"]))
+    bad += t("answer past a full standard error", line(ef) == "done")
+    let (ne, re) = numbered(ef, true, "e")
+    bad += t("then its lines", ne == 200000 and re)
+    bad += t("then no more", log(ef) == "<end>")
+    let _of = status(ef)
+    let of = start(py(interp, dir, ["outflood", "200000"]))
+    bad += t("error line past a full standard output", log(of) == "after")
+    let (no, ro) = numbered(of, false, "o")
+    bad += t("its lines after", no == 200000 and ro)
+    let _oo = status(of)
+
+    // Lines of standard error through a small buffer, read as the stream asked for: nothing lost.
+    let se = start(py(interp, dir, ["errflood", "20000"]).max_output(1000))
+    let (ns, rs) = numbered(se, true, "e")
+    bad += t("20000 error lines through a small buffer", ns == 20000 and rs)
+    bad += t("none dropped", not status(se).truncated)
+
+    // The stream not asked for is cut at the limit; what stays are whole lines.
+    let cut = start(py(interp, dir, ["outflood", "20000"]).max_output(1000))
+    bad += t("error line while output is cut", log(cut) == "after")
+    var kept = 0
+    var sound = true
+    loop {
+        match cut.read_stdout_line() {
+            ok(some(l)) => {
+                sound = sound and l.starts_with("o ")
+                kept += 1
+            }
+            _ => break
+        }
+    }
+    bad += t("cut", sound and kept > 0 and kept < 20000 and status(cut).truncated)
+
+    let merged = start(py(interp, dir, ["serve"]).merge_stderr().open_stdin(10000))
+    bad += t("merged: no standard error", log(merged) == "<end>")
+    bad += t("merged: both in one", line(merged) == "ready")
+    let _om = status(merged)
+
+    // The program ends before it is written to, or without reading.
+    let x = start(py(interp, dir, ["exit"]).open_stdin(10000))
+    bad += t("ended", line(x) == "<end>")
+    let _ox = status(x)
+    bad += t("write to an ended program", not send(x, "x"))
+    let y = start(py(interp, dir, ["exit"]).open_stdin(10000))
+    bad += t("write that a program does not stay for", y.write(row.repeat(30000).to_bytes()).is_err())
+    let _oy = status(y)
+
+    // It closes its input and lives on.
+    let ci = start(py(interp, dir, ["close_in"]).open_stdin(10000))
+    bad += t("says it closed", line(ci) == "closed")
+    bad += t("write to a closed input", ci.write(row.repeat(30000).to_bytes()).is_err())
+    ci.kill()
+    let _oc = status(ci)
+
+    // It never reads: the limit of the wait, the time limit, a kill from another task.
+    let big = row.repeat(30000).to_bytes()
+    let d = start(py(interp, dir, ["deaf"]).open_stdin(700))
+    let began = time.unix_millis()
+    bad += t("a write nobody takes fails", match d.write(big) {
+        err(proc.Err.Failed(w)) => w.contains("took none")
+        _ => false
+    })
+    bad += t("after its limit", time.unix_millis() - began >= 600 and time.unix_millis() - began < 20000)
+    bad += t("and stays failed", d.write_line("x").is_err())
+    d.kill()
+    let _od = status(d)
+    let tl = start(py(interp, dir, ["deaf"]).open_stdin(0).timeout(2000))
+    bad += t("the time limit ends a write", match tl.write(big) {
+        err(proc.Err.Timeout(_)) => true
+        _ => false
+    })
+    let _ot = tl.wait()
+    let k = start(py(interp, dir, ["deaf"]).open_stdin(0))
+    var ticks = 0
+    task.scope(|sc| {
+        let h = sc.spawn(|| k.write(big).is_err())
+        for _i in 0..20 {
+            task.sleep(10)
+            ticks += 1
+        }
+        k.kill()
+        bad += t("a kill ends a write", h.join())
+    })
+    bad += t("other tasks ran during the write", ticks == 20)
+    let _ok = status(k)
+
+    // Two tasks write long lines: none is mixed into another.
+    let two = start(py(interp, dir, ["echo"]).open_stdin(20000))
+    var from_a = 0
+    var from_b = 0
+    var clean = true
+    task.scope(|sc| {
+        let wa = sc.spawn(|| {
+            var all = true
+            for _i in 0..10 {
+                all = send(two, "a".repeat(100000)) and all
+            }
+            all
+        })
+        let wb = sc.spawn(|| {
+            var all = true
+            for _i in 0..10 {
+                all = send(two, "b".repeat(100000)) and all
+            }
+            all
+        })
+        for _i in 0..20 {
+            let l = line(two)
+            if l == "a".repeat(100000) {
+                from_a += 1
+            } else if l == "b".repeat(100000) {
+                from_b += 1
+            } else {
+                clean = false
+            }
+        }
+        let wrote_a = wa.join()
+        let wrote_b = wb.join()
+        bad += t("both wrote", wrote_a and wrote_b)
+    })
+    bad += t("whole lines", clean and from_a == 10 and from_b == 10)
+    let _ow = status(two)
+
+    print("bad {bad}")
+    bad
+}

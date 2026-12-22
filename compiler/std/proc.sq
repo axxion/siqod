@@ -606,11 +606,12 @@ priv input:Opt[Bytes]
 priv millis:Int
 priv limit:Int
 priv merge:Bool
+priv talk:Opt[Int]
 }
 /// A command for `program` with no arguments, this program's environment and working directory, no input (the program reads
 /// nothing: an empty file on Windows and `/dev/null` on Unix), no time limit and a limit of 64 MiB on each captured stream.
 pub fn command(program:Str)->proc.Command{
-proc.Command{program:program,args:[],vars:[],clear:false,dir:"",input:none,millis:0,limit:67108864,merge:false}
+proc.Command{program:program,args:[],vars:[],clear:false,dir:"",input:none,millis:0,limit:67108864,merge:false,talk:none}
 }
 /// Runs `program` with `args` and captures its output: `proc.command(program).args(args).output()`.
 pub fn output(program:Str,args:List[Str])->Res[proc.Output,proc.Err]!proc{
@@ -662,6 +663,13 @@ c
 pub fn stdin(self,data:Bytes)->proc.Command{
 var c=self
 c.input=some(data)
+c
+}
+/// For `spawn`: the program's standard input stays open for `write`, `write_line` and `close_stdin` (what `stdin` gave goes first).
+/// A write that the program takes nothing of for `ms` milliseconds fails; 0 waits as long as it takes. `output` and `status` ignore it.
+pub fn open_stdin(self,ms:Int)->proc.Command{
+var c=self
+c.talk=some(ms)
 c
 }
 /// Kills the program, and with it what it started (a job on Windows, a process group on Unix), when it has not ended after
@@ -748,7 +756,7 @@ if v.0==""or v.0.contains("=")or v.0.contains("\0")or v.1.contains("\0"){
 return"`{v.0}` is not a variable that can be set"
 }
 }
-if c.limit<0 or c.millis<0{
+if c.limit<0 or c.millis<0 or c.talk.unwrap_or(0)<0{
 return"a limit is below 0"
 }
 ""
@@ -2087,22 +2095,29 @@ if timed_out{err(proc.Err.Timeout(o))}else if failed{err(proc.Err.Failed("waitin
 }
 // ---- A program that runs while this one goes on: `proc.spawn` ----
 /// A program that was started and goes on while this one does: `proc.command("tool").arg("x").spawn()` or `proc.spawn("tool", ["x"])`. Copies are handles
-/// to the same program, so one task may read its lines while another kills it. Its output is taken in only while one of the methods runs: a program that
-/// is not asked for stops when its pipe is full, so read its lines, poll `try_wait` or `wait`. A handle that is dropped leaves the program running (on Unix
+/// to the same program, so one task may read its lines while another writes to it or kills it. Its output is taken in only while one of the methods runs: a program
+/// that is not asked for stops when its pipe is full, so read its lines, poll `try_wait` or `wait`. A handle that is dropped leaves the program running (on Unix
 /// a finished one stays in the system's table until this program ends): end each with `wait` or `kill`, or hold it with `with child = ... { }`.
 pub struct Child{
 priv live:Shared[proc.Live]
 }
-// Standard output that was not read yet: the chunks as they arrived, the bytes of the first one that are gone, the chunks known to hold no newline,
-// the number of bytes and whether something was dropped.
+// A stream that was not read yet: the chunks as they arrived, the bytes of the first one that are gone, the chunks known to hold no newline,
+// the number of bytes, whether something was dropped, and after a drop whether the rest of the cut line is still to be left out (`skip`) and the
+// line before it still to be ended (`gap`).
 struct Lines{
 chunks:List[Bytes]
 off:Int
 seen:Int
 held:Int
 cut:Bool
+skip:Bool
+gap:Bool
 }
-// One thing a fake program does: `kind` 1 writes a line to standard output, 2 to standard error, after `ms` more milliseconds.
+fn new_lines()->proc.Lines{
+proc.Lines{chunks:[],off:0,seen:0,held:0,cut:false,skip:false,gap:false}
+}
+// One thing a fake program does: `kind` 1 writes a line to standard output, 2 to standard error, 3 reads a line of standard input, after `ms` more
+// milliseconds.
 struct Say{
 kind:Int
 text:Str
@@ -2120,10 +2135,20 @@ keep:Bool
 status:Int
 signal:Int
 out:proc.Lines
-err:proc.Sink
+err:proc.Lines
+// Standard input: what is being sent (`data` from `in_off`), whether it stays open (`open`) or was asked to close (`closing`), whether the program
+// takes no more (`gone`), how many messages `write` has put there and how many bytes have gone; `stall` is the limit of `open_stdin`.
 data:Bytes
 in_off:Int
 piped_in:Bool
+open:Bool
+closing:Bool
+gone:Bool
+msg:Int
+sent:Int
+stall:Int
+// What was written to a fake and it has not read.
+inbox:proc.Lines
 pid:Int
 group:Bool
 out_fd:Int
@@ -2141,21 +2166,26 @@ due:Int
 ends:Int
 }
 fn blank_live(kind:Int)->proc.Live{
-proc.Live{kind:kind,limit:67108864,millis:0,deadline:0,done:false,timed_out:false,keep:false,status:0,signal:0,out:proc.Lines{chunks:[],off:0,seen:0,held:0,cut:false},err:proc.new_sink(),data:Bytes.of([]),in_off:0,piped_in:false,pid:0,group:false,out_fd:-1,err_fd:-1,in_fd:-1,buf:0,process:0,thread:0,job:0,in_job:false,ws:[],script:[],next:0,due:0,ends:0}
+proc.Live{kind:kind,limit:67108864,millis:0,deadline:0,done:false,timed_out:false,keep:false,status:0,signal:0,out:proc.new_lines(),err:proc.new_lines(),data:Bytes.of([]),in_off:0,piped_in:false,open:false,closing:false,gone:false,msg:0,sent:0,stall:0,inbox:proc.new_lines(),pid:0,group:false,out_fd:-1,err_fd:-1,in_fd:-1,buf:0,process:0,thread:0,job:0,in_job:false,ws:[],script:[],next:0,due:0,ends:0}
 }
 /// Starts `program` with `args` and goes on: `proc.command(program).args(args).spawn()`.
 pub fn spawn(program:Str,args:List[Str])->Res[proc.Child,proc.Err]!proc{
 proc.command(program).args(args).spawn()
 }
 impl proc.Command{
-/// Starts the program and goes on at once. Its standard output and error are captured (read with `read_stdout_line` and `wait`), its input is
-/// what `stdin` gave, else empty. `timeout(ms)` is counted from here: when it has passed, the next call on the handle kills the program and what it
+/// Starts the program and goes on at once. Its standard output and error are captured (read with `read_stdout_line`, `read_stderr_line` and `wait`),
+/// its input is what `stdin` gave, else empty, unless `open_stdin` keeps it open. `timeout(ms)` is counted from here: when it has passed, the next call on the handle kills the program and what it
 /// started. `max_output` bounds what is held unread. Native builds only (`Unsupported` on the interpreter and `wasm`: a test uses `proc.Child.fake()`).
 pub fn spawn(self)->Res[proc.Child,proc.Err]!proc{
 proc.start_child(self)
 }
 }
-fn start_child(c:proc.Command)->Res[proc.Child,proc.Err]!proc{
+fn start_child(command:proc.Command)->Res[proc.Child,proc.Err]!proc{
+var c=command
+// A pipe for the input that stays open.
+if c.talk.is_some()and c.input.is_none(){
+c.input=some(Bytes.of([]))
+}
 let why=proc.check(c)
 if why!=""{
 return err(proc.Err.Refused(why))
@@ -2180,6 +2210,8 @@ l.deadline=proc.now_ns()+c.millis*1000000
 }
 l.piped_in=c.input.is_some()
 l.data=c.input.unwrap_or(Bytes.of([]))
+l.open=c.talk.is_some()
+l.stall=c.talk.unwrap_or(0)
 l
 }
 fn posix_child(c:proc.Command)->Res[proc.Child,proc.Err]!proc{
@@ -2193,7 +2225,7 @@ l.group=s.group
 l.out_fd=s.out_fd
 l.err_fd=s.err_fd
 l.in_fd=s.in_fd
-if l.in_fd>=0 and l.data.len()==0{
+if l.in_fd>=0 and l.data.len()==0 and not l.open{
 proc.close_fd(l.in_fd)
 l.in_fd=-1
 }
@@ -2218,15 +2250,40 @@ l.ws=[proc.win_stream(s.out_mine),proc.win_stream(s.err_mine),proc.win_stream(s.
 ok(proc.Child{live:Shared.new(l)})
 }
 // ---- What is held of the output ----
-// Adds `b`, keeping at most `cap` bytes unread (-1: no bound); what does not fit is dropped.
+// Adds `b`, keeping at most `cap` bytes unread (-1: no bound); what does not fit is dropped, up to the end of its line, so that no two
+// pieces are read as one line.
 fn lines_add(mut l:proc.Lines,b:Bytes,cap:Int){
-var take=b.len()
+var data=b
+if l.skip{
+match data.find(Bytes.of([10]),0){
+some(at)=>{
+data=data.slice(at+1,data.len())
+l.skip=false
+}
+none=>return
+}
+}
+var take=data.len()
 if cap>=0 and take>cap-l.held{
 take=if cap>l.held{cap-l.held}else{0}
+}
+if take>0 and l.gap{
+if l.held>0{
+let last=l.chunks[l.chunks.len()-1]
+if last[last.len()-1]!=10{
+l.chunks.push(Bytes.of([10]))
+l.held+=1
+}
+}
+l.gap=false
+}
+if take<data.len(){
 l.cut=true
+l.gap=true
+l.skip=data[data.len()-1]!=10
 }
 if take>0{
-l.chunks.push(if take==b.len(){b}else{b.slice(0,take)})
+l.chunks.push(if take==data.len(){data}else{data.slice(0,take)})
 l.held+=take
 }
 }
@@ -2301,14 +2358,15 @@ Str.join_all(parts)
 }
 }
 // ---- One look at a running program, which never waits ----
-// Takes in what the program wrote, gives it input, and notes its end. `drain`: what does not fit is read and dropped (a wait for the end must not
-// stop the program); otherwise a full buffer is left in the pipe until lines are taken. Whether anything moved.
-fn step(mut l:proc.Live,drain:Bool)->Bool!proc{
+// Takes in what the program wrote, gives it input, and notes its end. `hold` is the stream that is being read (1 output, 2 error, 0 none): when
+// `max_output` bytes of it are unread it is left in the pipe until lines are taken, while the other streams are read and what does not fit is
+// dropped, so that the program is never stopped by the one that is not asked for. `keep`: the end of the program loses nothing that is left.
+// Whether anything moved.
+fn step(mut l:proc.Live,hold:Int,keep:Bool)->Bool!proc{
 if l.done{
 return false
 }
-// How the end takes what is left in the pipes: a reader of lines loses nothing, a wait keeps at most the limit.
-l.keep=not drain
+l.keep=keep
 if l.deadline>0 and proc.now_ns()>=l.deadline{
 l.timed_out=true
 proc.kill_now(l)
@@ -2319,81 +2377,109 @@ if l.kind==3{
 return proc.fake_step(mut l)
 }
 if Int.os_windows(){
-return proc.win_step(mut l,drain)
+return proc.win_step(mut l,hold)
 }
 if Int.os_linux(){
-return proc.posix_step(mut l,drain)
+return proc.posix_step(mut l,hold)
 }
 if Int.os_macos(){
-return proc.posix_step(mut l,drain)
+return proc.posix_step(mut l,hold)
 }
 false
 }
-fn posix_step(mut l:proc.Live,drain:Bool)->Bool!proc{
+// Whether the input is to be closed now: all of it has gone (or the program takes no more) and no more is to come.
+fn close_due(l:proc.Live)->Bool{
+(not l.open or l.closing)and(l.gone or l.in_off>=l.data.len())
+}
+// Reads once from `fd` into `lines`: whether the stream has ended.
+fn posix_take(fd:Int,buf:Ptr[U8],mut lines:proc.Lines,cap:Int)->Bool{
+unsafe{
+let n=prp_read(fd.to[I32](),buf,65536.to[U64]()).to[Int]()
+if n>0{
+proc.lines_add(mut lines,proc.copy_in(buf,n),cap)
+}
+n==0
+}
+}
+// Sends what the pipe takes of the input without waiting, and closes it when that is due.
+fn posix_feed(mut l:proc.Live,buf:Ptr[U8])->Bool{
+var moved=false
+unsafe{
+let fds:Ptr[I32]=Ptr.alloc(2)
+var turns=0
+while l.in_fd>=0 and not l.gone and l.in_off<l.data.len()and turns<64{
+proc.poll_set(fds,0,l.in_fd,4)
+if prq_poll(fds,1.to[U64](),0.to[I32]()).to[Int]()<=0{
+break
+}
+// A write of at most PIPE_BUF bytes (512 on macOS) does not wait when `poll` says the pipe can take it.
+let most=if Int.os_macos(){512}else{4096}
+var w=-1
+if proc.poll_got(fds,0)&24==0{
+let want=if l.data.len()-l.in_off<most{l.data.len()-l.in_off}else{most}
+for i in 0..want{
+buf.offset(i).write(l.data.byte_at(l.in_off+i).to[U8]())
+}
+w=proc.pipe_write(l.in_fd,buf,want)
+}
+moved=true
+if w>0{
+l.in_off+=w
+l.sent+=w
+}else{
+l.gone=true
+proc.close_fd(l.in_fd)
+l.in_fd=-1
+}
+turns+=1
+}
+fds.free()
+}
+if l.in_fd>=0 and proc.close_due(l){
+proc.close_fd(l.in_fd)
+l.in_fd=-1
+moved=true
+}
+moved
+}
+fn posix_step(mut l:proc.Live,hold:Int)->Bool!proc{
 unsafe{
 var moved=false
 let buf:Ptr[U8]=Ptr.from_addr(l.buf.to[U64]())
-let fds:Ptr[I32]=Ptr.alloc(6)
+let fds:Ptr[I32]=Ptr.alloc(4)
 var k=0
 var which:List[Int]=[]
-if l.out_fd>=0 and(drain or l.out.held<l.limit){
+if l.out_fd>=0 and(hold!=1 or l.out.held<l.limit or l.out.held==0){
 proc.poll_set(fds,k,l.out_fd,1)
 which.push(0)
 k+=1
 }
-if l.err_fd>=0{
+if l.err_fd>=0 and(hold!=2 or l.err.held<l.limit or l.err.held==0){
 proc.poll_set(fds,k,l.err_fd,1)
 which.push(1)
 k+=1
 }
-if l.in_fd>=0{
-proc.poll_set(fds,k,l.in_fd,4)
-which.push(2)
-k+=1
-}
 if k>0 and prq_poll(fds,k.to[U64](),0.to[I32]()).to[Int]()>0{
 for j in 0..k{
-let got=proc.poll_got(fds,j)
-if got==0{
+if proc.poll_got(fds,j)==0{
 continue
 }
-if which[j]==0{
-let n=prp_read(l.out_fd.to[I32](),buf,65536.to[U64]()).to[Int]()
-if n>0{
-proc.lines_add(mut l.out,proc.copy_in(buf,n),if drain{l.limit}else{-1})
 moved=true
-}else if n==0{
+if which[j]==0{
+if proc.posix_take(l.out_fd,buf,mut l.out,if hold==1{-1}else{l.limit}){
 proc.close_fd(l.out_fd)
 l.out_fd=-1
-moved=true
 }
-}else if which[j]==1{
-if not proc.posix_pump(l.err_fd,buf,mut l.err,l.limit){
+}else if proc.posix_take(l.err_fd,buf,mut l.err,if hold==2{-1}else{l.limit}){
 proc.close_fd(l.err_fd)
 l.err_fd=-1
-}
-moved=true
-}else if got&24!=0{
-proc.close_fd(l.in_fd)
-l.in_fd=-1
-}else{
-let want=if l.data.len()-l.in_off<4096{l.data.len()-l.in_off}else{4096}
-for i in 0..want{
-buf.offset(i).write(l.data.byte_at(l.in_off+i).to[U8]())
-}
-let w=proc.pipe_write(l.in_fd,buf,want)
-if w>0{
-l.in_off+=w
-moved=true
-}
-if l.in_off>=l.data.len()or w<0{
-proc.close_fd(l.in_fd)
-l.in_fd=-1
-}
 }
 }
 }
 fds.free()
+if proc.posix_feed(mut l,buf){
+moved=true
+}
 let status:Ptr[I32]=Ptr.alloc(1)
 status.write(0.to[I32]())
 if prp_waitpid(l.pid.to[I32](),status,1.to[I32]()).to[Int]()==l.pid{
@@ -2408,25 +2494,34 @@ moved
 fn rest_room(l:proc.Live)->Int{
 if l.keep and l.limit<16777216{16777216}else{l.limit}
 }
+// Adds what was read from a pipe at the end.
+fn add_rest(mut lines:proc.Lines,rest:proc.Sink,keep:Bool,limit:Int){
+proc.lines_add(mut lines,proc.bytes_of(rest),if keep{-1}else{limit})
+lines.cut=lines.cut or rest.cut
+}
 // The program ended with `raw`: reads what is in the pipes (waiting `grace` ms for more) and closes them.
 fn posix_ended(mut l:proc.Live,raw:Int,grace:Int){
 unsafe{
 let buf:Ptr[U8]=Ptr.from_addr(l.buf.to[U64]())
-var rest=proc.new_sink()
 if l.out_fd>=0{
+var rest=proc.new_sink()
 proc.posix_drain(l.out_fd,buf,mut rest,proc.rest_room(l),grace)
 proc.close_fd(l.out_fd)
 l.out_fd=-1
+proc.add_rest(mut l.out,rest,l.keep,l.limit)
 }
-proc.lines_add(mut l.out,proc.bytes_of(rest),if l.keep{-1}else{l.limit})
-l.out.cut=l.out.cut or rest.cut
 if l.err_fd>=0{
-proc.posix_drain(l.err_fd,buf,mut l.err,l.limit,grace)
+var rest=proc.new_sink()
+proc.posix_drain(l.err_fd,buf,mut rest,proc.rest_room(l),grace)
 proc.close_fd(l.err_fd)
 l.err_fd=-1
+proc.add_rest(mut l.err,rest,l.keep,l.limit)
 }
 proc.close_fd(l.in_fd)
 l.in_fd=-1
+if l.in_off<l.data.len(){
+l.gone=true
+}
 buf.free()
 }
 if raw&127==0{
@@ -2437,7 +2532,7 @@ l.status=128+l.signal
 }
 l.done=true
 }
-fn win_step(mut l:proc.Live,drain:Bool)->Bool!proc{
+fn win_step(mut l:proc.Live,hold:Int)->Bool!proc{
 unsafe{
 var moved=false
 // Standard output and error.
@@ -2448,7 +2543,8 @@ continue
 }
 var n=-2
 if not s.pending{
-if i==0 and not drain and l.out.held>=l.limit{
+let held=if i==0{l.out.held}else{l.err.held}
+if hold==i+1 and held>=l.limit and held>0{
 continue
 }
 n=proc.win_issue(s,false,65536)
@@ -2460,10 +2556,11 @@ s.pending=false
 n=proc.win_done(s,false)
 }
 if n>0{
+let cap=if hold==i+1{-1}else{l.limit}
 if i==0{
-proc.lines_add(mut l.out,proc.copy_in(s.buf,n),if drain{l.limit}else{-1})
+proc.lines_add(mut l.out,proc.copy_in(s.buf,n),cap)
 }else{
-proc.sink_add(mut l.err,s.buf,n,l.limit)
+proc.lines_add(mut l.err,proc.copy_in(s.buf,n),cap)
 }
 moved=true
 }else if n==0 or n==-1{
@@ -2472,41 +2569,8 @@ moved=true
 }
 l.ws.set(i,s)
 }
-// Standard input.
-var s=l.ws[2]
-if s.open{
-if s.pending{
-if prw_wait(s.ev,0.to[U32]()).to[Int]()==0{
-s.pending=false
-let n=proc.win_done(s,false)
-if n<0{
-l.in_off=l.data.len()
-}else{
-l.in_off+=n
-}
+if proc.win_feed(mut l){
 moved=true
-}
-}else if l.in_off<l.data.len(){
-let want=if l.data.len()-l.in_off<65536{l.data.len()-l.in_off}else{65536}
-for i in 0..want{
-s.buf.offset(i).write(l.data.byte_at(l.in_off+i).to[U8]())
-}
-let n=proc.win_issue(s,true,want)
-if n==-1{
-l.in_off=l.data.len()
-}else if n==-2{
-s.pending=true
-}else{
-l.in_off+=n
-moved=true
-}
-}
-if not s.pending and l.in_off>=l.data.len(){
-proc.win_close(s.h)
-s.h=Ptr.from_addr(0)
-s.open=false
-}
-l.ws.set(2,s)
 }
 if prw_wait(Ptr.from_addr(l.process.to[U64]()),0.to[U32]()).to[Int]()==0{
 proc.win_ended(mut l)
@@ -2515,22 +2579,90 @@ moved=true
 moved
 }
 }
+// `posix_feed` for Windows: one write of at most 4096 bytes is under way at a time.
+fn win_feed(mut l:proc.Live)->Bool{
+var moved=false
+unsafe{
+var s=l.ws[2]
+if not s.open{
+return false
+}
+var turns=0
+while turns<64{
+if s.pending{
+if prw_wait(s.ev,0.to[U32]()).to[Int]()!=0{
+break
+}
+s.pending=false
+moved=true
+let n=proc.win_done(s,false)
+if n<0{
+l.gone=true
+}else{
+l.in_off+=n
+l.sent+=n
+}
+}
+if l.gone or l.in_off>=l.data.len(){
+break
+}
+let want=if l.data.len()-l.in_off<4096{l.data.len()-l.in_off}else{4096}
+for i in 0..want{
+s.buf.offset(i).write(l.data.byte_at(l.in_off+i).to[U8]())
+}
+let n=proc.win_issue(s,true,want)
+if n==-1{
+l.gone=true
+moved=true
+}else if n==-2{
+s.pending=true
+break
+}else{
+l.in_off+=n
+l.sent+=n
+moved=true
+}
+turns+=1
+}
+if proc.close_due(l){
+if s.pending{
+let _x=prv_cancel(s.h,s.ov)
+let _y=proc.win_done(s,true)
+s.pending=false
+}
+proc.win_close(s.h)
+s.h=Ptr.from_addr(0)
+s.open=false
+moved=true
+}
+l.ws.set(2,s)
+}
+moved
+}
 // The program ended: what is in the pipes is read, the exit status taken and every handle closed.
 fn win_ended(mut l:proc.Live){
 unsafe{
 var sin=l.ws[2]
 if sin.pending{
 let _x=prv_cancel(sin.h,sin.ov)
-let _y=proc.win_done(sin,true)
+let n=proc.win_done(sin,true)
+if n>0{
+l.in_off+=n
+l.sent+=n
+}
 sin.pending=false
+}
+if l.in_off<l.data.len(){
+l.gone=true
 }
 var so=l.ws[0]
 var rest=proc.new_sink()
 proc.win_drain(mut so,mut rest,proc.rest_room(l))
-proc.lines_add(mut l.out,proc.bytes_of(rest),if l.keep{-1}else{l.limit})
-l.out.cut=l.out.cut or rest.cut
+proc.add_rest(mut l.out,rest,l.keep,l.limit)
 var se=l.ws[1]
-proc.win_drain(mut se,mut l.err,l.limit)
+var rest_err=proc.new_sink()
+proc.win_drain(mut se,mut rest_err,proc.rest_room(l))
+proc.add_rest(mut l.err,rest_err,l.keep,l.limit)
 let process:Ptr[U8]=Ptr.from_addr(l.process.to[U64]())
 let code:Ptr[U32]=Ptr.alloc(1)
 code.write(1.to[U32]())
@@ -2616,43 +2748,79 @@ let _w=prw_wait(Ptr.from_addr(l.process.to[U64]()),10000.to[U32]())
 proc.win_ended(mut l)
 }
 fn fake_step(mut l:proc.Live)->Bool{
+// A fake takes its input at once.
+var moved=false
+if l.in_off<l.data.len()and not l.gone{
+proc.lines_add(mut l.inbox,l.data.slice(l.in_off,l.data.len()),l.limit)
+l.sent+=l.data.len()-l.in_off
+l.in_off=l.data.len()
+moved=true
+}
 if l.next<l.script.len(){
 let say=l.script[l.next]
 if task.now()<l.due+say.ms*1000000{
-return false
+return moved
+}
+if say.kind==3{
+return proc.fake_read(mut l,say.text)or moved
 }
 let b="{say.text}\n".to_bytes()
 if say.kind==1{
 proc.lines_add(mut l.out,b,l.limit)
 }else if say.kind==2{
-let room=l.limit-l.err.total
-if b.len()<=room{
-l.err.chunks.push(b)
-l.err.total+=b.len()
-}else{
-l.err.cut=true
-}
+proc.lines_add(mut l.err,b,l.limit)
 }
 l.due+=say.ms*1000000
 l.next+=1
 return true
 }
 if l.ends<0{
-return false
+return moved
 }
 l.status=l.ends
 l.done=true
 true
 }
+// The fake waits for a line of its input: `want`. Another one, or the end of the input, ends it with status 1.
+fn fake_read(mut l:proc.Live,want:Str)->Bool{
+var got:Opt[Str]=none
+match proc.lines_next(mut l.inbox){
+some(b)=>got=some(proc.line_of(b))
+none=>{
+if not l.closing{
+return false
+}
+let rest=l.inbox.held
+if rest>0{
+got=some(proc.line_of(proc.lines_take(mut l.inbox,rest)))
+}
+}
+}
+if got==some(want){
+l.due=task.now()
+l.next+=1
+return true
+}
+let seen=match got{
+some(g)=>"`{g}`"
+none=>"the end of the input"
+}
+proc.lines_add(mut l.err,"fake: expected `{want}` on standard input, got {seen}\n".to_bytes(),l.limit)
+l.status=1
+l.done=true
+true
+}
 fn output_of(l:proc.Live)->proc.Output{
-proc.Output{status:l.status,signal:l.signal,stdout:proc.lines_rest(l.out),stderr:proc.bytes_of(l.err),truncated:l.out.cut or l.err.cut}
+proc.Output{status:l.status,signal:l.signal,stdout:proc.lines_rest(l.out),stderr:proc.lines_rest(l.err),truncated:l.out.cut or l.err.cut}
 }
 // ---- The handle ----
 impl proc.Child{
-/// A program that is not there, for tests (the interpreter, `siq test`, `--sim` and a built program alike): what it writes and how it ends are
-/// told with `says`, `warns`, `takes`, `exits` and `hangs`, in order. It ends with status 0 once everything told has happened.
+/// A program that is not there, for tests (the interpreter, `siq test`, `--sim` and a built program alike): what it reads, writes and how it ends
+/// are told with `reads`, `says`, `warns`, `takes`, `exits` and `hangs`, in order. It ends with status 0 once everything told has happened.
+/// Its input is open, as with `open_stdin`.
 pub fn fake()->proc.Child{
 var l=proc.blank_live(3)
+l.open=true
 l.due=task.now()
 proc.Child{live:Shared.new(l)}
 }
@@ -2664,6 +2832,11 @@ self
 /// The fake writes `line` to standard error.
 pub fn warns(self,line:Str)->proc.Child!proc{
 self.live.lock(|mut l|l.script.push(proc.Say{kind:2,text:line,ms:0}))
+self
+}
+/// The fake waits for `line` on its standard input. Another line, or the end of the input, ends it with status 1 and says so on standard error.
+pub fn reads(self,line:Str)->proc.Child!proc{
+self.live.lock(|mut l|l.script.push(proc.Say{kind:3,text:line,ms:0}))
 self
 }
 /// The fake takes `ms` milliseconds (of the clock of `std.task`: the virtual one under `--sim`) before what is told next.
@@ -2689,26 +2862,64 @@ self.live.read(|l|l.pid)
 /// Latin-1. `ok(none)` once the output has ended. Waits while the other tasks of `std.task` run. A line longer than `max_output` comes in
 /// pieces. With `timeout`: `err(proc.Err.Timeout(..))` when the time passed and no whole line is left.
 pub fn read_stdout_line(self)->Res[Opt[Str],proc.Err]!proc!async{
-// One line must not starve the other tasks when the program writes faster than the lines are used.
+proc.next_line(self,1)
+}
+/// `read_stdout_line` for standard error (always `ok(none)` with `merge_stderr`). While one stream is read this way, the other is taken in too,
+/// and what passes `max_output` unread is dropped (`truncated`), so the program does not stop at a full pipe.
+pub fn read_stderr_line(self)->Res[Opt[Str],proc.Err]!proc!async{
+proc.next_line(self,2)
+}
+/// Writes `data` to the standard input of a program started with `open_stdin`, and returns when the program's pipe has all of it. The other
+/// tasks run meanwhile, and what the program writes is taken in (past `max_output` unread it is dropped), so neither side stops at a full pipe.
+/// `err` when the program has ended or closed its input, when `close_stdin` was called, when it took nothing for the limit of `open_stdin`
+/// (later writes fail too) and with `timeout` when the time passed. Writes of several tasks do not mix.
+pub fn write(self,data:Bytes)->Res[(),proc.Err]!proc!async{
 task.yield_now()
+var mine=0
 var nap=0
+var sent=-1
+var since=0
 loop{
-let(state,line,moved)=self.live.lock(|mut l|proc.read_step(mut l))
+let(state,msg,moved,gone_by,stall)=self.live.lock(|mut l|proc.write_step(mut l,data,mine))
+mine=msg
 if state==1{
-return ok(some(line))
+return ok(())
 }
 if state==2{
-return ok(none)
+return err(proc.Err.Failed("the program's standard input is closed: it ended, closed it or did not take it, or `close_stdin` was called"))
 }
 if state==3{
 return err(proc.Err.Timeout(self.live.read(|l|proc.output_of(l))))
 }
+if state==4{
+return err(proc.Err.Refused("the program was started without `open_stdin`, so it cannot be written to"))
+}
+if gone_by!=sent{
+sent=gone_by
+since=proc.now_ns()
+}else if stall>0 and proc.now_ns()-since>=stall*1000000{
+self.live.lock(|mut l|l.gone=true)
+return err(proc.Err.Failed("the program took none of its input for {stall} ms"))
+}
 nap=proc.back_off(nap,moved)
 }
 }
+/// `write` of `line` and a newline.
+pub fn write_line(self,line:Str)->Res[(),proc.Err]!proc!async{
+self.write("{line}\n".to_bytes())
+}
+/// Closes the standard input, so the program reads its end; what a `write` under way has still to send goes first. Does not wait, and does
+/// nothing when it is closed.
+pub fn close_stdin(self)!proc{
+self.live.lock(|mut l|{
+l.closing=true
+let _moved=proc.step(mut l,0,true)
+})
+}
 /// Waits, while the other tasks run, for the program to end, and gives its status and what it wrote that no `read_stdout_line` took
-/// (`stderr` whole). Asked again, it answers the same. With `timeout`: `err(proc.Err.Timeout(output))`.
+/// and no `read_stderr_line`. It closes an open standard input first (poll `try_wait` to keep it open). Asked again, it answers the same. With `timeout`: `err(proc.Err.Timeout(output))`.
 pub fn wait(self)->Res[proc.Output,proc.Err]!proc!async{
+self.live.lock(|mut l|l.closing=true)
 var nap=0
 loop{
 let(state,moved)=self.live.lock(|mut l|proc.wait_step(mut l))
@@ -2749,21 +2960,48 @@ proc.settle(mut l,true)
 })
 }
 }
-fn read_step(mut l:proc.Live)->(Int,Str,Bool)!proc{
-match proc.lines_next(mut l.out){
+// The next line of stream `which` (1 output, 2 error) of `c`.
+fn next_line(c:proc.Child,which:Int)->Res[Opt[Str],proc.Err]!proc!async{
+// One line must not starve the other tasks when the program writes faster than the lines are used.
+task.yield_now()
+var nap=0
+loop{
+let(state,line,moved)=c.live.lock(|mut l|proc.read_step(mut l,which))
+if state==1{
+return ok(some(line))
+}
+if state==2{
+return ok(none)
+}
+if state==3{
+return err(proc.Err.Timeout(c.live.read(|l|proc.output_of(l))))
+}
+nap=proc.back_off(nap,moved)
+}
+}
+fn take_line(mut l:proc.Live,which:Int)->Opt[Bytes]{
+if which==1{
+proc.lines_next(mut l.out)
+}else{
+proc.lines_next(mut l.err)
+}
+}
+fn read_step(mut l:proc.Live,which:Int)->(Int,Str,Bool)!proc{
+match proc.take_line(mut l,which){
 some(b)=>return(1,proc.line_of(b),true)
 none=>{}
 }
-let moved=proc.step(mut l,false)
-match proc.lines_next(mut l.out){
+let moved=proc.step(mut l,which,true)
+match proc.take_line(mut l,which){
 some(b)=>return(1,proc.line_of(b),true)
 none=>{}
 }
 // A line that fills the buffer is given in pieces; so is what is left at the end.
-let ended=l.done or(l.kind==1 and l.out_fd<0)or(l.kind==2 and not l.ws[0].open)
-if l.out.held>0 and(ended or l.out.held>=l.limit){
-let all=l.out.held
-return(1,proc.line_of(proc.lines_take(mut l.out,all)),true)
+let ended=l.done or(l.kind==1 and(if which==1{l.out_fd}else{l.err_fd})<0)or(l.kind==2 and not l.ws[which-1].open)
+let held=if which==1{l.out.held}else{l.err.held}
+if held>0 and(ended or held>=l.limit){
+let piece=if which==1{proc.lines_take(mut l.out,held)}else{proc.lines_take(mut l.err,held)}
+return(1,proc.line_of(piece),true)
 }
 if l.done and l.timed_out{
 return(3,"",moved)
@@ -2773,8 +3011,40 @@ return(2,"",moved)
 }
 (0,"",moved)
 }
+// One look of a `write`: `mine` is the number of its message once it is in the slot. The answer: 0 waiting, 1 sent, 2 the input is closed,
+// 3 the time limit, 4 never open; the number, whether anything moved, the bytes gone so far and the limit of a wait.
+fn write_step(mut l:proc.Live,data:Bytes,mine:Int)->(Int,Int,Bool,Int,Int)!proc{
+var moved=proc.step(mut l,0,true)
+var msg=mine
+let shut=if l.timed_out{3}else{2}
+if msg==0{
+if not l.open{
+return(4,0,moved,l.sent,l.stall)
+}
+if l.done or l.gone or l.closing{
+return(shut,0,moved,l.sent,l.stall)
+}
+if l.in_off<l.data.len(){
+return(0,0,moved,l.sent,l.stall)
+}
+l.data=data
+l.in_off=0
+l.msg+=1
+msg=l.msg
+if proc.step(mut l,0,true){
+moved=true
+}
+}
+if l.msg>msg or l.in_off>=l.data.len(){
+return(1,msg,moved,l.sent,l.stall)
+}
+if l.done or l.gone{
+return(if l.timed_out{3}else{2},msg,moved,l.sent,l.stall)
+}
+(0,msg,moved,l.sent,l.stall)
+}
 fn wait_step(mut l:proc.Live)->(Int,Bool)!proc{
-let moved=proc.step(mut l,true)
+let moved=proc.step(mut l,0,false)
 (if l.done{1}else{0},moved)
 }
 fn ending(l:proc.Live)->Res[proc.Output,proc.Err]{
