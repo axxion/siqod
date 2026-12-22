@@ -445,3 +445,31 @@ fn a_sim_build_refuses_the_real_world() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The flags that replace the set of passes keep `--sim`, whichever side of it they stand: the program is never a plain one.
+#[test]
+fn no_opt_and_opt_keep_the_simulation() {
+    let dir = common::program("sim.sq", "use std.sim\n\nfn main(){\nprint(\"{sim.active()}\")\n}\n");
+    for (i, flags) in [["--sim", "--no-opt"], ["--no-opt", "--sim"], ["--sim", "--opt=dce"], ["--opt=none", "--sim"]].iter().enumerate() {
+        for target in ["host", "wasm"] {
+            let out = dir.join(format!("p{i}-{target}.exe"));
+            let out = out.to_string_lossy();
+            let mut args = vec!["build", "sim.sq", flags[0], flags[1], "-o", &out];
+            if target == "wasm" {
+                args.extend(["--target", "wasm"]);
+            }
+            let b = siq_in(&dir, &args);
+            assert_eq!(b.status, 0, "{flags:?} {target}: {}", b.stderr);
+            let r = if target == "wasm" {
+                match run_wasm(Path::new(&*out), &[("SIQ_SIM_SEED", "1")]) {
+                    Some(r) => r,
+                    None => continue,
+                }
+            } else {
+                run_cmd(Path::new(&*out), &[("SIQ_SIM_SEED", "1")])
+            };
+            assert_eq!(r.stdout.trim(), "true", "{flags:?} {target}: {}", r.stderr);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
