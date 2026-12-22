@@ -11,6 +11,8 @@ What a model reaches for first when it writes Siqod is the name it knows from Py
 
 `MISSING-EASY` (108 of the 114 real gaps) means a few lines of plain Siqod; `MISSING-HARD` is `strftime` and `strptime` (a date format language), `permutations`, `combinations` and `lru_cache`. Rust is the closest (`Opt`, `Res`, `trim*`, `strip_*`, `map`, `filter`, `fold`, `chunks`, `windows` carry over); the surprises are `append` for `push`, `items` for `entries`, `strip` for `trim`, `dumps` for `encode`, `split_whitespace` for `split("")`, `math.pow` on a `Float` for `powf`, and `randint` (closed range) for `rand.int` (half open).
 
+Closed after the table was measured (the rows below keep their old status; the evidence is `compiler/tests/lib/std_symmetry.sq`): `List.extend`, `retain`, `truncate` and `binary_search`, `Map.clear` and `retain`, `Set.of`, `clear`, `union`, `intersection` and `difference`.
+
 ## Policy: no aliases
 
 The language has one way to write a thing, so a second name for an existing function is refused (`List.append`, `Map.items`, `Str.strip`, `List.skip`, `Map.contains_key`). For an OTHER-NAME row the answer is one line in the Common mistakes table and a hint on the error (`E0403`, `E0400`: `no method append; did you mean push?`), not an alias. A new function is proposed only where Siqod has nothing, or where the library itself is lopsided.
@@ -20,9 +22,7 @@ The language has one way to write a thing, so a second name for an existing func
 New functions (each a few lines, each with a family that already has the sibling):
 
 - `Str.split_once` and `rsplit_once`, `Str.rfind`, `Str.count`, `Str.split_n`;
-- `List.binary_search` (`Res[Int, Int]`: found, or the place to insert), `filter_map`, `flatten`, `partition`, `take_while`, `drop_while`, `scan`, `swap_remove`, `truncate`, `resize`, `starts_with` and `ends_with` (also `Bytes`);
-- `List.extend` and `List.retain` (`Deque` and `Heap` have `extend`, `Deque` and `SlotMap` have `retain`), `Map.clear`, `Set.clear`, `Map.retain` (`List`, `Deque`, `Heap`, `SlotMap` have `clear`);
-- `Set.of` (with `Map.of`, `Bytes.of`, `Buf.of`) and the set algebra `union`, `intersection`, `difference`;
+- `filter_map`, `flatten`, `partition`, `take_while`, `drop_while`, `scan`, `swap_remove`, `resize`, `starts_with` and `ends_with` (also `Bytes`);
 - `std.path` (pure `join`, `basename`, `dirname`, `ext`, `clean`), `fs.is_dir` and `fs.is_file`;
 - `regex.escape`, `Char.is_alnum`, `Int.isqrt` and `Int.lcm` (`bigint` has both), `Float.approx_eq` (`vec` has it);
 - `date.format` and `date.parse_format` (the hard ones).

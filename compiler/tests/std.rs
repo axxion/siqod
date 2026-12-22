@@ -1310,3 +1310,47 @@ fn crdt_prints_the_same_natively_and_on_the_interpreter() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"), interp.replace("\r\n", "\n"));
 }
+
+/// The collection methods `Set.of`, `clear`, `retain`, `extend`, `truncate`, the set algebra and `binary_search`, on the interpreter and natively
+/// (the blocks of `tests/lib/std_symmetry.sq`); `a.extend(b)` leaves `b` as it was.
+#[test]
+fn collection_methods_of_lists_maps_and_sets() {
+    let dir = common::scratch("std-symmetry");
+    std::fs::copy(common::root().join("compiler/tests/lib/std_symmetry.sq"), dir.join("std_symmetry.sq")).unwrap();
+    for args in [&["test", "std_symmetry.sq"][..], &["test", "--native", "std_symmetry.sq"]] {
+        let o = common::siq_in(&dir, args);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("9 passed, 0 failed"), "{}", o.stdout);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same methods print the same lines on the interpreter, natively and as `wasm` (where `node` is there to run it).
+#[test]
+fn collection_methods_print_the_same_on_every_target() {
+    let src: &'static str = Box::leak(std::fs::read_to_string(common::root().join("compiler/tests/lib/std_symmetry_parity.sq")).unwrap().into_boxed_str());
+    let want = "set_of=[1, 2, 3, 4, 5]
+set_clear=0,true,5
+map_retain=[1, 2, 3, 4]|[(2, \"b\"), (4, \"d\")]|4
+map_clear=0,true
+list_retain=[4, 2, 6]|[5, 1, 4, 2, 3, 6]
+list_extend=[4, 2, 6, 8, 10, 12]|[8, 10, 12]
+list_trunc=[4, 2, 6, 8]
+list_trunc_noop=[4, 2, 6, 8]
+list_trunc_neg=[]
+set_alg=[1, 2, 3, 4, 5, 6]|[3, 4]|[1, 2]
+bsearch=ok(0),ok(250),err(251),err(500)
+big_map_retain=[(0, 0), (100, 100), (200, 200), (300, 300)]
+";
+    assert_eq!(interp(src).unwrap(), want);
+    let exe = common::build_exe("symmetry_native", src, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let o = common::output_within(&mut std::process::Command::new(&exe)).unwrap();
+    assert_eq!(common::text(&o.stdout), want);
+    if std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let wasm = common::build_exe("symmetry_wasm", src, &["--target", "wasm"]).unwrap_or_else(|e| panic!("{e}"));
+        let mut node = std::process::Command::new("node");
+        node.arg("--no-warnings").arg(common::root().join("compiler/tests/wasm_node.mjs")).arg(&wasm);
+        let o = common::output_within(&mut node).unwrap();
+        assert_eq!(common::text(&o.stdout), want);
+    }
+}
