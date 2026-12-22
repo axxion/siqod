@@ -4,7 +4,7 @@
 //! (`try_join`), and the program goes on; a trap the step cannot give away ends the program as without the switch (`Shared.lock` and `update_owned`, a variable's cell that
 //! a closure changes in place, the scheduler's word held, a callback that C called, a stack overflow, out of memory). The rows: the supervised programs of `tests/traps`
 //! (`s*`) and the isolated servers of `tests/isolate` (`i*`) run natively with 1, 4 and 8 threads and say what the interpreter says, the programs of `tests/contain`
-//! (`k*`: 800 traps in `modify` against readers, a handler that allocates, a lock held by another thread, 10,000 traps from the bottom of a recursion), the `--check-leaks`
+//! (`k*`: 1,000 traps in `modify` against readers, a handler that allocates, a lock held by another thread, 10,000 traps from the bottom of a recursion), the `--check-leaks`
 //! note, and the refusals.
 
 mod common;
@@ -239,14 +239,14 @@ fn row(name: &str, want: &str, threads: &[&str], flags: &[&str]) {
     }
 }
 
-/// 800 traps in `modify` while three readers poll the cell and 200 children change it, on 1, 4 and 8 threads: the cell is never locked for good, never seen half changed, and
-/// ends with the 200 changes; the interpreter says the same.
+/// 1,000 traps in `modify` while three readers poll the cell and 250 children change it, on 1, 4 and 8 threads: the cell is never locked for good, never seen half changed, and
+/// ends with the 250 changes; the interpreter says the same.
 #[test]
 fn a_storm_of_traps_in_modify_against_readers() {
     if !here() {
         return;
     }
-    let want = "traps 800 ok 200 failures 800 cell 200 bad 0 polled true\n";
+    let want = "traps 1000 ok 250 failures 1000 cell 250 bad 0 polled true\n";
     let o = interp(&contain_dir(), "k01_modify_storm");
     assert_eq!(lf(&o.stdout), want, "{}", o.stderr);
     row("k01_modify_storm", want, &["1", "4", "8"], &[]);
@@ -299,7 +299,7 @@ fn check_leaks_says_how_many_traps_were_contained() {
     for threads in ["1", "4"] {
         let o = run_exe(&exe, threads);
         assert_eq!(o.status, 0, "{threads} threads: {}{}", o.stdout, o.stderr);
-        assert!(o.stderr.contains("800 traps contained, leak check not exact"), "{threads} threads: {}", o.stderr);
+        assert!(o.stderr.contains("1000 traps contained, leak check not exact"), "{threads} threads: {}", o.stderr);
     }
 }
 
