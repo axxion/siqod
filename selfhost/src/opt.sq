@@ -10077,6 +10077,229 @@ _=>{}
 }
 changed
 }
+// `table[h & mask]` with `mask = table.len() - 2` (2.7b1b, the probe of `Map` and `Set`): where the branch before has shown `len(t) >= k` and
+// `m` is `len(t) - k'` with `1 <= k' <= k`, any `x & m` lies in `0..len(t) - k'`, and so does a block parameter that only ever receives such
+// values, so `t[p + j]` with `0 <= j < k'` is in bounds. The list must be the same value (or the same `len_root`) for the length and the read.
+struct LenFloor{
+list:Int
+min:Int
+// The blocks only that edge of the branch leads to (those not reached without its target).
+at:Int
+others:List[Bool]
+}
+fn len_of_list(f:sir.Func,v:Int)->Int{
+match f.values[v].def{
+DInst(IBuiltin(name,a))=>{
+if(name=="List.len"or name=="len")and a.len()==1{
+var fuel=40
+return len_root(f,a[0],[],mut fuel)
+}
+}
+_=>{}
+}
+-1
+}
+fn len_floors(f:sir.Func)->List[LenFloor]{
+var preds:List[Int]=[]
+for _b in 0..f.blocks.len(){
+preds.push(0)
+}
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+preds.set(s,preds[s]+1)
+}
+}
+none=>{}
+}
+}
+var out:List[LenFloor]=[]
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(TBranch(c,t,_,e,_))=>{
+match f.values[c].def{
+DInst(IBin(op,x,y))=>{
+var cmp=op
+var list=len_of_list(f,x)
+var other=y
+if list<0{
+// `k < len` is `len > k`.
+list=len_of_list(f,y)
+other=x
+cmp=match op{
+Lt=>sir.SBin.Gt
+Le=>sir.SBin.Ge
+Gt=>sir.SBin.Lt
+Ge=>sir.SBin.Le
+_=>op
+}
+}
+if list<0{
+continue
+}
+match kint(f,other){
+some(k)=>{
+if k<0 or k>64{
+continue
+}
+var at=-1
+var min=0
+match cmp{
+Lt=>{
+at=e
+min=k
+}
+Le=>{
+at=e
+min=k+1
+}
+Ge=>{
+at=t
+min=k
+}
+Gt=>{
+at=t
+min=k+1
+}
+_=>continue
+}
+if t!=e and min>0 and preds[at]==1 and at!=0{
+out.push(LenFloor{list:list,min:min,at:at,others:reach_without(f,at)})
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+out
+}
+// Whether `v` lies in `0..len(list) - k` (both ends included) wherever it is defined. A block parameter met again on its own way is taken to
+// hold: every value of it comes from an edge checked here. `seen` is that way only, so that nothing assumed for a check that failed is left
+// for the next one.
+fn below_len(f:sir.Func,v:Int,list:Int,k:Int,floors:List[LenFloor],block_of:List[Int],seen:List[Int],mut fuel:Int)->Bool{
+fuel-=1
+if fuel<0{
+return false
+}
+match f.values[v].def{
+DInst(IBin(op,a,b))=>{
+if op==sir.SBin.And{
+return below_len(f,a,list,k,floors,block_of,seen,mut fuel)or below_len(f,b,list,k,floors,block_of,seen,mut fuel)
+}
+if op==sir.SBin.Sub and len_of_list(f,a)==list{
+match kint(f,b){
+some(c)=>{
+if c<k or block_of[v]<0{
+return false
+}
+for fl in floors{
+if fl.list==list and fl.min>=c and not fl.others[block_of[v]]{
+return true
+}
+}
+}
+none=>{}
+}
+}
+false
+}
+DParam(pb,pi)=>{
+if pb==0{
+return false
+}
+if seen.contains(v){
+return true
+}
+var inner=seen
+inner.push(v)
+var edges_in=0
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+if e.0==pb{
+if pi>=e.1.len(){
+return false
+}
+edges_in+=1
+if not below_len(f,e.1[pi],list,k,floors,block_of,inner,mut fuel){
+return false
+}
+}
+}
+}
+none=>{}
+}
+}
+edges_in>0
+}
+_=>false
+}
+}
+fn masked_indexing(mut f:sir.Func)->Bool{
+let floors=len_floors(f)
+if floors.is_empty(){
+return false
+}
+var block_of:List[Int]=[]
+for _v in 0..f.values.len(){
+block_of.push(-1)
+}
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+block_of.set(v,b)
+}
+}
+var changed=false
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if name!="index"or args.len()!=2{
+continue
+}
+var fuel=40
+let list=len_root(f,args[0],[],mut fuel)
+if not floors.any(|fl|fl.list==list){
+continue
+}
+// `i` or `i + j` with a constant `j`.
+var i=args[1]
+var j=0
+match f.values[i].def{
+DInst(IBin(op,a,c))=>{
+if op==sir.SBin.Add{
+match kint(f,c){
+some(n)=>{
+if n>=0 and n<64{
+i=a
+j=n
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+var fuel2=200
+if below_len(f,i,list,j+1,floors,block_of,[],mut fuel2){
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("index_unchecked",args))
+changed=true
+}
+}
+_=>{}
+}
+}
+}
+changed
+}
 // `for i in a..xs.len() { t += xs[i] }` over a list of `Int`s, once `unchecked_indexing` has shown the index
 // in bounds: the loop becomes `t = List.sum_from(xs, a, t)`, which the backend sums with SIMD and which traps
 // where the loop would have. The header then leaves at once; the body is no longer reached.
@@ -12303,6 +12526,15 @@ uc=true
 if uc{
 optdbg.bump(mut dbg,"pass:unchecked_indexing")
 if dbg.trace{optdbg.note_change(mut dbg,"unchecked_indexing",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
+}
+}
+if optdbg.allow(mut dbg,"masked_indexing",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if masked_indexing(mut f){
+changed=true
+optdbg.bump(mut dbg,"pass:masked_indexing")
+if dbg.trace{optdbg.note_change(mut dbg,"masked_indexing",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 }
 }
 if optdbg.allow(mut dbg,"sum_loop",f.name){

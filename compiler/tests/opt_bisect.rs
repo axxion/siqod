@@ -9,7 +9,7 @@ use common::{root, scratch, siq, siq_in, siq_in_env};
 use std::ffi::OsStr;
 use std::process::Command;
 
-const ALL_PASSES: [&str; 42] = [
+const ALL_PASSES: [&str; 43] = [
     "fuse",
     "inline",
     "specialize",
@@ -45,6 +45,7 @@ const ALL_PASSES: [&str; 42] = [
     "unroll",
     "hoist",
     "unchecked_indexing",
+    "masked_indexing",
     "sum_loop",
     "dce",
     "unswitch",
