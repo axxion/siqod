@@ -62,7 +62,7 @@ fn ask(question:Str)->Res[Str,Str]!proc!async{
 
 - `c.spawn()`, `proc.spawn(program, args)` give `Res[proc.Child, proc.Err]`; copies are one program, so tasks share it. `read_stdout_line()`, `read_stderr_line()` (`ok(none)` at the end; not UTF-8 is read as Latin-1) and `wait()` (status and what was not read) are `!async`: other tasks run meanwhile. `try_wait()` (`ok(none)` while it runs), `kill()`, `id()`.
 - Input is closed unless `open_stdin(ms)`: then `write(bytes)` and `write_line(s)` (`!async`) return when the pipe took all, `close_stdin()` gives the program its end, and so does `wait()`. A write fails when the program ended or closed its input, or took nothing for `ms` (0: no limit).
-- Output is taken in only during these calls. The stream being read (stdout for `wait`, `try_wait`, `write`: none) waits at `max_output`; the others are read and cut there (`truncated`).
+- Output is taken in only during these calls. Only the stream a `read_..._line` asks for waits at `max_output`; the other one (both, in `wait`, `try_wait`, `write`) is read and cut there (`truncated`), also while another task reads it.
 - `kill` and `timeout` reach what the tool started on Windows, and on Unix with a `timeout`. End each with `wait`, `kill` or `with` (kills on leaving); a dropped handle leaves it running.
 - Tests: `proc.Child.fake().reads("q").says("a").warns("w").takes(20).exits(1)` (or `.hangs()`), on every backend and `--sim`.
 

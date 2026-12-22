@@ -1072,7 +1072,7 @@ fn a_module_named_proc_does_not_hide_the_library() {
 fn a_dependency_cannot_start_another_program_or_a_shell() {
     let granted = "[{ proc = [\"siqhelper\"] }]";
     // (what the dependency does, the code it gets, the grant)
-    let cases: [(&str, &str, &str); 23] = [
+    let cases: [(&str, &str, &str); 24] = [
         ("var c = proc.command(\"siqhelper\")\n    c.program = \"sh\"\n    ok(0)", "E0216", granted),
         ("let c = proc.Command { program: \"sh\", args: [], vars: [], clear: false, dir: \"\", input: none, millis: 0, limit: 1, merge: false }\n    ok(0)", "E0216", granted),
         ("match proc.command(\"other\").output() {\n        ok(o) => ok(o.status)\n        err(e) => err(e.message())\n    }", "E0219", granted),
@@ -1082,6 +1082,7 @@ fn a_dependency_cannot_start_another_program_or_a_shell() {
         ("let f = proc.command\n    ok(f(\"siqhelper\").args([]).timeout(5).output().is_ok().to[Int]())", "E0220", granted),
         ("match proc.spawn(\"sh\", [\"-c\", \"siqhelper\"]) {\n        ok(c) => ok(c.id())\n        err(e) => err(e.message())\n    }", "E0219", granted),
         ("let name = \"siqhelper\"\n    ok(proc.spawn(name, []).is_ok().to[Int]())", "E0220", granted),
+        ("ok(proc.command(\"other\").open_stdin(0).spawn().is_ok().to[Int]())", "E0219", granted),
         ("proc.run(\"other\", [])", "E0219", granted),
         ("proc.run(\"sh\", [\"-c\", \"siqhelper\"])", "E0219", granted),
         ("proc.run(\"cmd\", [\"/c\", \"siqhelper\"])", "E0219", granted),
@@ -1130,6 +1131,12 @@ fn a_dependency_cannot_start_another_program_or_a_shell() {
     // `proc.exit` is only the effect `proc`: a plain grant of it lets a dependency end the program, and starts nothing.
     let lib = "use std.proc\n\npub fn go() -> Res[Int, Str] !proc {\n    proc.exit(3)\n    ok(0)\n}\n";
     let pkg = with_dep("proc-exit", "greet = { path = \"../libs/greet\", caps = [\"proc\"] }", PROC_APP, lib, "");
+    let out = siq(&pkg, &["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    // The granted program may be started with its input open, and written to.
+    let lib = "use std.proc\n\npub fn go() -> Res[Int, Str] !proc !async {\n    let c = proc.command(\"siqhelper\").open_stdin(0).spawn().map_err(|e| e.message())?\n    c.write_line(\"x\").map_err(|e| e.message())?\n    c.close_stdin()\n    ok(0)\n}\n";
+    let pkg = with_dep("proc-talk", &format!("greet = {{ path = \"../libs/greet\", caps = {granted} }}"), PROC_APP, lib, "");
     let out = siq(&pkg, &["check"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());

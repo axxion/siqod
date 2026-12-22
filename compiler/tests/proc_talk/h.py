@@ -48,6 +48,18 @@ elif mode == "flood_then_read":
     say(err, block)
     n = len(inp.read())
     say(out, b"read %d\n" % n)
+elif mode == "cut":
+    # More output than the reader keeps, then it waits for a request.
+    for i in range(2000):
+        out.write(b"o %d\n" % i)
+    out.flush()
+    time.sleep(0.5)
+    say(err, b"wrote\n")
+    while True:
+        line = inp.readline()
+        if not line:
+            break
+        say(out, b"got " + line)
 elif mode == "exit":
     sys.exit(0)
 elif mode == "close_in":

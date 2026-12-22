@@ -37,7 +37,7 @@ fn a_spawned_program_is_written_to_and_its_errors_read() {
         let bad: Vec<&str> = out.stdout.lines().filter(|l| l.starts_with("FAIL ") || l.starts_with("unexpected")).collect();
         assert!(bad.is_empty() && out.status == 0, "threads {threads}, status {}: {bad:?}\n{}\n{}", out.status, out.stdout, out.stderr);
         let cases = out.stdout.lines().filter(|l| l.starts_with("ok ")).count();
-        assert!(cases >= 39, "threads {threads}: {cases} cases:\n{}", out.stdout);
+        assert!(cases >= 43, "threads {threads}: {cases} cases:\n{}", out.stdout);
     }
 }
 
