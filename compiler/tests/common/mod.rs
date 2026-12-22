@@ -790,3 +790,39 @@ pub fn without_warning(stderr: &str, code: &str) -> String {
     }
     out
 }
+
+/// The hash that pins the text of the specification (9.123), computed from the files: what `siq topicsrc` writes into
+/// the compiler. SHA-256 over every layer as `name`, length, text; the first 16 hex digits.
+pub fn spec_hash() -> String {
+    let spec = root().join("spec");
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).replace("\r\n", "\n");
+    let mut topics: Vec<(String, String)> = std::fs::read_dir(spec.join("topics"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "md"))
+        .map(|p| (p.file_stem().unwrap().to_string_lossy().to_string(), read(&p)))
+        .collect();
+    topics.sort();
+    let mut layers = vec![("core".to_string(), read(&spec.join("core.md"))), ("full".to_string(), read(&spec.join("siqod.llms.md")))];
+    layers.extend(topics);
+    let mut all = String::new();
+    for (name, text) in &layers {
+        all.push_str(&format!("{name}\n{}\n{text}\n", text.len()));
+    }
+    let digest: String = sha256::sha256(all.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{}", &digest[..16])
+}
+
+/// The line at the head of `llms.txt`, `SKILL.md`, `siq topic` and `start-task`, from `siq version` and the files.
+pub fn pin_line() -> String {
+    let ver = siq_in(&root(), &["version"]);
+    assert_eq!(ver.status, 0, "{}", ver.stderr);
+    let mut lines = ver.stdout.lines();
+    let v = lines.next().expect("siq version line 1").trim();
+    let ed_line = lines.next().expect("siq version line 2").trim();
+    // `editions: 2027, 2028 (siq new: 2027)`
+    let rest = ed_line.strip_prefix("editions: ").expect(ed_line);
+    let (eds, cur_part) = rest.split_once(" (siq new: ").expect(ed_line);
+    let cur = cur_part.strip_suffix(')').expect(ed_line);
+    format!("{v} | editions: {eds} (default: {cur}) | spec: {}", spec_hash())
+}

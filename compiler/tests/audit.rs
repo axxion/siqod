@@ -549,3 +549,281 @@ fn audit_json_escapes_control_characters() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Three kinds of licence text in a `license` key: an identifier of the SPDX list, an expression, and words that are neither.
+const LICENCES: [&str; 12] = [
+    "MIT",
+    "MIT OR Apache-2.0",
+    "(MIT AND ISC) OR 0BSD",
+    "Apache-2.0 WITH LLVM-exception",
+    "GPL-2.0+",
+    "LicenseRef-acme",
+    "Proprietary",
+    "mit",
+    "see the file",
+    "a OR b c",
+    "MIT WITH Proprietary",
+    "(MIT",
+];
+
+/// `app` over one dependency for each text of `LICENCES`: `d00`, `d01` and so on, in directories whose names need escaping.
+fn make_licence_tree(base: &Path) -> PathBuf {
+    let mut deps = String::new();
+    for (i, lic) in LICENCES.iter().enumerate() {
+        let name = format!("d{i:02}");
+        let folder = base.join(format!("{name} é#%"));
+        write(&folder.join("siq.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\nlicense = \"{lic}\"\n"));
+        write(&folder.join("src/lib.sq"), "pub fn f() -> Int {\n    1\n}\n");
+        deps.push_str(&format!("{name} = {{ path = \"../{name} é#%\", caps = [] }}\n"));
+    }
+    let app = base.join("app");
+    write(&app.join("siq.toml"), &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\nlicense = \"Our \\\"own\\\" terms\"\n\n[deps]\n{deps}"));
+    write(&app.join("src/main.sq"), "fn main() {}\n");
+    let lock = siq(&app, &["lock"]);
+    assert_eq!(lock.status, 0, "lock licences failed: {}{}", lock.stdout, lock.stderr);
+    app
+}
+
+/// `license.id` of CycloneDX takes only the identifiers of the SPDX list and a licence field of SPDX only an SPDX expression, where
+/// each `LicenseRef-` in it has its text in `hasExtractedLicensingInfos`; anything else a manifest says goes where free text may.
+#[test]
+fn audit_bills_say_licences_in_the_fields_that_take_them() {
+    let dir = common::scratch("audit-licences");
+    let app = make_licence_tree(&dir);
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+
+    let o = siq(&app, &["sbom"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let cdx = json::parse(&o.stdout).unwrap();
+    let said = |c: &Value| -> (String, String) {
+        let one = &c.get("licenses").and_then(Value::as_array).unwrap()[0];
+        match (text(one, "expression"), one.get("license")) {
+            (Some(e), None) => ("expression".into(), e),
+            (None, Some(l)) => match (text(l, "id"), text(l, "name")) {
+                (Some(id), None) => ("id".into(), id),
+                (None, Some(name)) => ("name".into(), name),
+                _ => panic!("a licence with both or neither of id and name: {}", o.stdout),
+            },
+            _ => panic!("a licence with both or neither of license and expression: {}", o.stdout),
+        }
+    };
+    let kinds = ["id", "expression", "expression", "expression", "expression", "expression", "name", "name", "name", "name", "name", "name"];
+    let comps = cdx.get("components").and_then(Value::as_array).unwrap();
+    for ((c, lic), kind) in comps.iter().zip(LICENCES).zip(kinds) {
+        assert_eq!(said(c), (kind.to_string(), lic.to_string()), "CycloneDX, `{lic}`");
+    }
+    assert_eq!(comps.len(), LICENCES.len());
+    let root = cdx.get("metadata").and_then(|m| m.get("component")).unwrap();
+    assert_eq!(said(root), ("name".to_string(), "Our \"own\" terms".to_string()));
+
+    let o = siq(&app, &["audit", "--sbom", "spdx"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let spdx = json::parse(&o.stdout).unwrap();
+    let infos = spdx.get("hasExtractedLicensingInfos").and_then(Value::as_array).expect("hasExtractedLicensingInfos");
+    let mut extracted = std::collections::HashMap::new();
+    for info in infos {
+        let id = text(info, "licenseId").unwrap();
+        assert!(id.starts_with("LicenseRef-") && id[11..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'), "{id}");
+        assert!(extracted.insert(id, text(info, "extractedText").unwrap()).is_none(), "one entry a LicenseRef: {}", o.stdout);
+    }
+    let packages = spdx.get("packages").and_then(Value::as_array).unwrap();
+    let declared = |name: &str| -> String {
+        let p = packages.iter().find(|p| text(p, "name").as_deref() == Some(name)).unwrap();
+        let d = text(p, "licenseDeclared").unwrap();
+        assert_eq!(text(p, "licenseConcluded"), Some(d.clone()));
+        d
+    };
+    for (i, lic) in LICENCES.iter().enumerate() {
+        let got = declared(&format!("d{i:02}"));
+        if i < 6 {
+            assert_eq!(&got, lic, "SPDX keeps an expression");
+        } else {
+            assert_eq!(extracted.get(&got).map(String::as_str), Some(*lic), "SPDX, `{lic}` became `{got}`: {}", o.stdout);
+        }
+    }
+    assert_eq!(extracted.get(&declared("app")).map(String::as_str), Some("Our \"own\" terms"));
+    assert!(extracted.contains_key("LicenseRef-acme"), "a LicenseRef of the manifest needs its entry too: {}", o.stdout);
+    assert_eq!(extracted.len(), 8, "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A manifest may name a `LicenseRef-` that looks like the ones the bill gives to free text: neither may take the words of the other.
+#[test]
+fn audit_spdx_numbers_free_text_around_the_references_of_the_manifests() {
+    let dir = common::scratch("audit-refs");
+    for (case, first, second) in [("words-first", "Proprietary", "LicenseRef-siqod-text-1"), ("reference-first", "LicenseRef-siqod-text-1", "Proprietary")] {
+        let base = dir.join(case);
+        let mut deps = String::new();
+        for (name, lic) in [("d0", first), ("d1", second)] {
+            write(&base.join(name).join("siq.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\nlicense = \"{lic}\"\n"));
+            write(&base.join(name).join("src/lib.sq"), "pub fn f() -> Int {\n    1\n}\n");
+            deps.push_str(&format!("{name} = {{ path = \"../{name}\", caps = [] }}\n"));
+        }
+        let app = base.join("app");
+        write(&app.join("siq.toml"), &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\nlicense = \"MIT\"\n\n[deps]\n{deps}"));
+        write(&app.join("src/main.sq"), "fn main() {}\n");
+        assert_eq!(siq(&app, &["lock"]).status, 0);
+        let o = siq(&app, &["audit", "--sbom", "spdx"]);
+        let spdx = json::parse(&o.stdout).unwrap();
+        let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap().to_string();
+        let infos: Vec<(String, String)> = spdx.get("hasExtractedLicensingInfos").and_then(Value::as_array).unwrap().iter().map(|i| (text(i, "licenseId"), text(i, "extractedText"))).collect();
+        let declared = |name: &str| {
+            let p = spdx.get("packages").and_then(Value::as_array).unwrap().iter().find(|p| text(p, "name") == name).unwrap();
+            let id = text(p, "licenseDeclared");
+            let of: Vec<&str> = infos.iter().filter(|i| i.0 == id).map(|i| i.1.as_str()).collect();
+            assert_eq!(of.len(), 1, "{case}: one entry for {id}: {}", o.stdout);
+            (id.clone(), of[0].to_string())
+        };
+        let (words, reference) = if first == "Proprietary" { ("d0", "d1") } else { ("d1", "d0") };
+        assert_eq!(declared(words).1, "Proprietary", "{case}: {}", o.stdout);
+        assert_eq!(declared(reference).0, "LicenseRef-siqod-text-1", "{case}: {}", o.stdout);
+        assert_ne!(declared(words).0, declared(reference).0, "{case}: {}", o.stdout);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The namespace names one document: the same tree gives the same one, a changed dependency another, though the root did not change.
+#[test]
+fn audit_spdx_namespace_is_of_the_whole_document() {
+    let dir = common::scratch("audit-namespace");
+    let app = make_clean_tree(&dir);
+    let namespace = || {
+        let o = siq(&app, &["audit", "--sbom", "spdx"]);
+        json::parse(&o.stdout).unwrap().get("documentNamespace").and_then(Value::as_str).unwrap().to_string()
+    };
+    let before = namespace();
+    assert_eq!(before, namespace());
+    write(&dir.join("leaf/src/lib.sq"), "pub fn answer() -> Int {\n    43\n}\n");
+    assert_eq!(siq(&app, &["lock"]).status, 0);
+    assert_ne!(before, namespace());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An advisory id may hold a NUL byte: its finding stays in the report, whichever package it is of.
+#[test]
+fn audit_keeps_a_finding_that_quotes_a_nul_byte() {
+    let dir = common::scratch("audit-nul");
+    let app = make_keyed_tree(&dir);
+    let file = dir.join("advisories.txt");
+    write(&file, "leaf * SIQ\u{0}1 yanked\nmid * SIQ\u{0}2 yanked\n");
+    let o = siq(&app, &["audit", "--json", "--advisories", &file.to_string_lossy().replace('\\', "/")]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert_eq!(finding_codes(&o.stdout), vec![("leaf".to_string(), "advisory".to_string()), ("mid".to_string(), "advisory".to_string())], "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Python 3 that runs, for the validator of `compiler/tests/tools`.
+fn python() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|p| Command::new(p).args(["-I", "-c", "import sys; sys.exit(sys.version_info < (3, 8))"]).output().is_ok_and(|o| o.status.success()))
+}
+
+fn validator(python: &str, args: &[&Path]) -> Out {
+    let o = Command::new(python).arg("-I").arg(common::root().join("compiler/tests/tools/jsonschema_small.py")).args(args).output().unwrap();
+    Out {
+        stdout: String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"),
+        stderr: String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n"),
+        status: o.status.code().unwrap_or(-1),
+    }
+}
+
+/// The bills and the SARIF of several trees against the official JSON schemas (items 7.13, 9.116, 9.886). The schema files are not
+/// in the repository (their licences are not ours): they are read from `SIQOD_STANDARDS_DIR`, else from
+/// `docs/kituplar/serbest5/standartlar`, and without them (or without Python) the check is skipped with a message. The licence list
+/// that the CycloneDX schema refers to (`spdx.schema.json`) is not among the files: `license.id` is reported as unchecked.
+#[test]
+fn bills_and_sarif_follow_the_official_schemas() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 to run compiler/tests/tools/jsonschema_small.py");
+        return;
+    };
+    let own = validator(py, &[Path::new("--self-test")]);
+    assert_eq!(own.status, 0, "{}{}", own.stdout, own.stderr);
+
+    let standards = std::env::var_os("SIQOD_STANDARDS_DIR").filter(|p| !p.is_empty()).map(PathBuf::from).unwrap_or_else(|| common::root().join("docs/kituplar/serbest5/standartlar"));
+    let cdx_schemas = ["cyclonedx-1.6/bom-1.6.schema.json", "cyclonedx-1.6/bom-1.6.schema.cyclonedx-org.json"];
+    let spdx_schemas = ["spdx-2.3/spdx-schema-2.3.json", "spdx-2.3/spdx-schema-2.3.1.json"];
+    let sarif_schemas = ["sarif-2.1.0/sarif-schema-2.1.0.json"];
+    let missing: Vec<&str> = cdx_schemas.iter().chain(&spdx_schemas).chain(&sarif_schemas).copied().filter(|s| !standards.join(s).is_file()).collect();
+    if !missing.is_empty() {
+        eprintln!("skipped: the official schemas are not in {} (missing {missing:?}; set SIQOD_STANDARDS_DIR)", standards.display());
+        return;
+    }
+
+    let dir = common::scratch("audit-schemas");
+    let advisories = dir.join("advisories.txt");
+    write(&advisories, "leaf * SIQ-\"1\\ kind<é>\nleaf * SIQ-\"1\\ kind<é>\nmid * SIQ-2 yanked\nd00 * SIQ-3 yanked\n");
+    let trees = [
+        ("clean", make_clean_tree(&dir.join("clean"))),
+        ("excess", make_cap_excess_tree(&dir.join("excess"))),
+        ("unlicensed", make_unknown_license_tree(&dir.join("unlicensed"))),
+        ("keyed", make_keyed_tree(&dir.join("keyed"))),
+        ("licences", make_licence_tree(&dir.join("licences"))),
+    ];
+    let mut bills: [Vec<PathBuf>; 3] = [vec![], vec![], vec![]];
+    let advisories = advisories.to_string_lossy().replace('\\', "/");
+    for (tree, app) in &trees {
+        let runs: [(usize, &str, Vec<&str>); 7] = [
+            (0, "cdx", vec!["sbom"]),
+            (0, "cdx-time", vec!["sbom", "--timestamp"]),
+            (0, "cdx-pkg", vec!["pkg", "sbom"]),
+            (1, "spdx", vec!["audit", "--sbom", "spdx"]),
+            (1, "spdx-time", vec!["audit", "--sbom", "spdx", "--timestamp"]),
+            (2, "sarif", vec!["audit", "--sarif"]),
+            (2, "sarif-advisories", vec!["audit", "--sarif", "--advisories", &advisories]),
+        ];
+        for (form, tag, args) in runs {
+            let o = siq(app, &args);
+            assert!(o.stdout.starts_with('{'), "{tree} {args:?}: {}{}", o.stdout, o.stderr);
+            let file = dir.join(format!("{tree}.{tag}.json"));
+            write(&file, &o.stdout);
+            bills[form].push(file);
+        }
+    }
+
+    // Each entry: the form, what is replaced in a real output, and by what; every result must be refused.
+    let broken: [(usize, &str, &str, &str); 17] = [
+        (0, "keyed.cdx-time", "\"bomFormat\": \"CycloneDX\",", ""),
+        (0, "keyed.cdx-time", "\"specVersion\": \"1.6\"", "\"specVersion\": 1.6"),
+        (0, "keyed.cdx-time", "\"type\": \"library\"", "\"type\": \"lib\""),
+        (0, "keyed.cdx-time", "\"content\": \"", "\"content\": \"zz"),
+        (0, "keyed.cdx-time", "\"version\": 1,", "\"version\": 1, \"extra\": 1,"),
+        (0, "keyed.cdx-time", "\"timestamp\": \"", "\"timestamp\": \"at "),
+        (0, "keyed.cdx-time", "[{\"expression\": \"MIT OR Apache-2.0\"}]", "[{\"expression\": \"MIT\"}, {\"expression\": \"ISC\"}]"),
+        (1, "keyed.spdx", "\"SPDXID\": \"SPDXRef-DOCUMENT\",", ""),
+        (1, "keyed.spdx", "\"DEPENDS_ON\"", "\"DEPENDS\""),
+        (1, "keyed.spdx", "\"SHA256\"", "\"SHA-256\""),
+        (1, "keyed.spdx", "\"filesAnalyzed\": false", "\"filesAnalyzed\": \"no\""),
+        (1, "keyed.spdx", "\"dataLicense\"", "\"extra\": 1, \"dataLicense\""),
+        (2, "keyed.sarif-advisories", "\"version\": \"2.1.0\",", "\"version\": \"2.0.0\","),
+        (2, "keyed.sarif-advisories", "\"level\": \"error\"", "\"level\": \"fatal\""),
+        (2, "keyed.sarif-advisories", "\"ruleId\"", "\"rule_id\""),
+        (2, "keyed.sarif-advisories", "\"message\"", "\"massage\""),
+        (2, "keyed.sarif-advisories", "\"uri\": \"siq.toml\"", "\"uri\": \"siq toml\""),
+    ];
+
+    for (form, schemas) in [&cdx_schemas[..], &spdx_schemas[..], &sarif_schemas[..]].into_iter().enumerate() {
+        for schema in schemas {
+            let schema = standards.join(schema);
+            let mut args: Vec<&Path> = vec![&schema];
+            args.extend(bills[form].iter().map(PathBuf::as_path));
+            let o = validator(py, &args);
+            assert_eq!(o.status, 0, "{}:\n{}{}", schema.display(), o.stdout, o.stderr);
+            assert_eq!(o.stdout.lines().filter(|l| l.ends_with(": valid")).count(), bills[form].len(), "{}", o.stdout);
+            for line in o.stdout.lines().filter(|l| l.contains(": unchecked ")) {
+                assert!(line.contains(": unchecked spdx.schema.json at ") && line.ends_with(".license.id"), "{line}");
+            }
+            for (i, (_, name, from, to)) in broken.iter().enumerate().filter(|(_, b)| b.0 == form) {
+                let good = std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap();
+                assert!(good.contains(from), "{name} has no `{from}`:\n{good}");
+                let file = dir.join(format!("broken-{i}.json"));
+                write(&file, &good.replacen(from, to, 1));
+                let o = validator(py, &[&schema, &file]);
+                // A refusal, not a validator that stopped: that would leave with status 1 too.
+                let refused = o.status == 1 && o.stderr.is_empty() && o.stdout.lines().any(|l| l.ends_with(": invalid"));
+                assert!(refused, "{}: `{from}` -> `{to}` was accepted:\n{}{}", schema.display(), o.stdout, o.stderr);
+            }
+        }
+    }
+    eprintln!("checked: {} documents against the schemas in {}", bills.iter().map(Vec::len).sum::<usize>(), standards.display());
+    let _ = std::fs::remove_dir_all(&dir);
+}

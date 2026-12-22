@@ -46,7 +46,7 @@ The three layers of the specification (`spec/core.md`, `spec/siqod.llms.md`, `sp
 - A new feature is documented in a topic sheet (`spec/topics/NAME.md`, first line `# Topic: NAME`, under 9,000 characters). When no sheet fits, create one and list it in `llms.txt` (`SIQ_BLESS=1 cargo test --release --test corpus` writes it). Every code block in it is compiled by `compiler/tests/spec.rs`.
 - The full reference gets an addition only if a typical program needs it on the first page; then something of equal size moves out to a sheet, leaving a one-line pointer (`siq topic NAME`) when the material is rare. Keep at least 300 characters free in `spec/siqod.llms.md` (limit 16,000) and 100 in `spec/core.md` (limit 4,400). Do not raise the limits.
 - Moving text must not lose information. Run `python compiler/tests/tools/spec_loss.py` (it compares the layers with the full reference at `origin/main`, or at the ref you give it): it must report zero unaccounted tokens, code spans, code blocks and sentences; a sentence reworded on purpose is listed in its `REWORDED` table with where its content lives.
-- After any change in `spec/`, regenerate the copy inside the compiler: `siq topicsrc spec selfhost/src/topicsrc.sq`, then rebuild.
+- After any change in `spec/`, regenerate the copy inside the compiler: `siq topicsrc spec selfhost/src/topicsrc.sq`, then rebuild. The spec hash then changes: regenerate `SKILL.md` (`siq skill SKILL.md`) and `llms.txt` (`SIQ_BLESS=1 cargo test --release --test corpus`) with that compiler.
 
 ## Commit messages
 
