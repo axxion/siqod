@@ -154,6 +154,24 @@ fn the_core_names_every_reserved_word() {
     }
 }
 
+/// The application examples that are tests (`siq topic recipes`, the fixture example of the full reference) pass, and pass under `--sim` with its injected faults.
+#[test]
+fn the_example_tests_pass_also_under_sim() {
+    let dir = common::scratch("recipes");
+    let mut ran = 0;
+    for file in ["topics/recipes.md", "siqod.llms.md"] {
+        for b in blocks(&spec(file)).iter().filter(|b| b.code.contains("test\"")) {
+            std::fs::write(dir.join("t.sq"), &b.code).unwrap();
+            for args in [&["test", "t.sq"][..], &["test", "--sim", "t.sq"][..]] {
+                let o = common::siq_in(&dir, args);
+                assert_eq!(o.status, 0, "{file}: {args:?}\n{}\n{}{}", b.code, o.stdout, o.stderr);
+            }
+            ran += 1;
+        }
+    }
+    assert!(ran >= 4, "only {ran} blocks with tests");
+}
+
 /// 9.733: the `time` sheet says what a program can ask of time (four clocks), what a fake clock reaches (the scheduler's timers too, not a socket wait), and what
 /// `--sim` does, and it is listed where the other sheets are (`llms.txt`).
 #[test]

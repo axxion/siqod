@@ -64,7 +64,7 @@ What common calls need (a test checks each row against the signatures of the lib
 - `main` needs no `pub` and no effect list.
 - `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out. `with t = v{...}` does the same and names the value `t` in the block (`with t = fs.temp_file().unwrap() { t.file.write(..) }`); the name of a handler module (`fs`, `net`, `time`, `rand`, `web`, `io`) replaces that effect instead.
 - Tests replace effects: `with fs=fs.memory(){...}`, `net.fake(routes)`, `time.fixed(ms)`.
-- Effect variables (lowercase generics) serve pure and effectful callers:
+- Effect variables (lowercase generics, never named like an effect: `E0525`) serve pure and effectful callers:
 
 ```siqod
 fn apply[e](f:||->Int!e)->Int!e{
