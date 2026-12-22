@@ -17,7 +17,7 @@ const NOT_ON_HOST: &[(&str, &str)] = &[];
 const NATIVE_ONLY: &[(&str, &str)] = &[("fs", "the crash-injection tests of the persistent store run millions of simulated block operations")];
 
 /// Packages whose tests also run as native code.
-const ALSO_NATIVE: &[&str] = &["dxil", "venus", "d3d_model", "svm_model"];
+const ALSO_NATIVE: &[&str] = &["dxil", "venus", "d3d_model", "svm_model", "gpu_caps"];
 
 fn packages() -> Vec<(String, PathBuf)> {
     let dir = common::root().join("os/libs");

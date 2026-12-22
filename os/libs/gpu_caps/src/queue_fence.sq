@@ -1,0 +1,817 @@
+// QueueCap (ring queues with U32 wrap counters and doorbell binding), FenceCap (monotone timeline
+// semaphores with bounded wait), `gpu_reset` recovery, and full invariant verification.
+// All runtime operations are `!nopanic`.
+use pkg.types
+use pkg.system
+// ---- FenceCap Operations ----
+fn validate_fence_cap(sys:system.GpuCapSystem,cap:types.FenceCap)->Res[(Int,Int),types.GpuError]!nopanic{
+if cap.slot<0 or cap.slot>=sys.limits.max_fence_caps or cap.gen==0{
+return err(types.GpuError.InvalidCap)
+}
+if sys.fcap_active.at(cap.slot,0)==0{
+return err(types.GpuError.Revoked)
+}
+if sys.fcap_gen.at(cap.slot,0)!=cap.gen{
+return err(types.GpuError.InvalidCap)
+}
+let fslot=sys.fcap_fence_slot.at(cap.slot,-1)
+let fgen=sys.fcap_fence_gen.at(cap.slot,0)
+if fslot<0 or fslot>=sys.limits.max_fences or sys.f_active.at(fslot,0)==0 or sys.f_gen.at(fslot,0)!=fgen{
+return err(types.GpuError.Revoked)
+}
+ok((cap.slot,fslot))
+}
+/// Create a new timeline semaphore (`FenceCap`) bound to `vm_cap`'s VM with initial value 0.
+pub fn fence_create(mut sys:system.GpuCapSystem,vm_cap:types.GpuVmCap)->Res[types.FenceCap,types.GpuError]!nopanic{
+let ids=system.validate_vm_cap(sys,vm_cap)?
+let vslot=ids.1
+var fslot=-1
+var i=0
+while i<sys.limits.max_fences{
+if sys.f_active.at(i,0)==0{
+fslot=i
+break
+}
+i=i.wrap_add(1)
+}
+if fslot<0{
+return err(types.GpuError.TableFull)
+}
+var cslot=-1
+i=0
+while i<sys.limits.max_fence_caps{
+if sys.fcap_active.at(i,0)==0{
+cslot=i
+break
+}
+i=i.wrap_add(1)
+}
+if cslot<0{
+return err(types.GpuError.TableFull)
+}
+let fg=system.alloc_gen(mut sys)
+let cg=system.alloc_gen(mut sys)
+sys.f_active.put(fslot,1)
+sys.f_gen.put(fslot,fg)
+sys.f_vm_slot.put(fslot,vslot)
+sys.f_vm_gen.put(fslot,sys.vm_gen.at(vslot,0))
+sys.f_value.put(fslot,0)
+sys.f_error.put(fslot,0)
+sys.fcap_active.put(cslot,1)
+sys.fcap_gen.put(cslot,cg)
+sys.fcap_fence_slot.put(cslot,fslot)
+sys.fcap_fence_gen.put(cslot,fg)
+sys.fcap_rights.put(cslot,types.u32_to_u64(types.FENCE_RIGHTS_ALL))
+sys.fcap_parent_slot.put(cslot,-1)
+sys.fcap_parent_gen.put(cslot,0)
+ok(types.FenceCap{slot:cslot,gen:cg})
+}
+/// Derive an attenuated `FenceCap` (e.g. wait-only or signal-only). Rights can only narrow.
+pub fn fence_derive(mut sys:system.GpuCapSystem,parent:types.FenceCap,new_rights:U32)->Res[types.FenceCap,types.GpuError]!nopanic{
+let ids=validate_fence_cap(sys,parent)?
+let ps=ids.0
+let fslot=ids.1
+let pr=types.u64_to_u32_low(sys.fcap_rights.at(ps,0))
+if(pr&types.FENCE_RIGHT_DERIVE)==0{
+return err(types.GpuError.PermissionDenied)
+}
+if not types.rights_is_subset(new_rights,pr){
+return err(types.GpuError.RightsEscalation)
+}
+var cslot=-1
+var i=0
+while i<sys.limits.max_fence_caps{
+if sys.fcap_active.at(i,0)==0{
+cslot=i
+break
+}
+i=i.wrap_add(1)
+}
+if cslot<0{
+return err(types.GpuError.TableFull)
+}
+let cg=system.alloc_gen(mut sys)
+sys.fcap_active.put(cslot,1)
+sys.fcap_gen.put(cslot,cg)
+sys.fcap_fence_slot.put(cslot,fslot)
+sys.fcap_fence_gen.put(cslot,sys.f_gen.at(fslot,0))
+sys.fcap_rights.put(cslot,types.u32_to_u64(new_rights))
+sys.fcap_parent_slot.put(cslot,ps)
+sys.fcap_parent_gen.put(cslot,parent.gen)
+ok(types.FenceCap{slot:cslot,gen:cg})
+}
+/// Revoke `cap` and all transitive descendant `FenceCap`s.
+pub fn fence_revoke(mut sys:system.GpuCapSystem,cap:types.FenceCap)->Res[(),types.GpuError]!nopanic{
+let ids=validate_fence_cap(sys,cap)?
+sys.fcap_active.put(ids.0,0)
+var changed=true
+while changed{
+changed=false
+var i=0
+while i<sys.limits.max_fence_caps{
+if sys.fcap_active.at(i,0)!=0{
+let ps=sys.fcap_parent_slot.at(i,-1)
+let pg=sys.fcap_parent_gen.at(i,0)
+if ps>=0 and ps<sys.limits.max_fence_caps{
+if sys.fcap_active.at(ps,0)==0 or sys.fcap_gen.at(ps,0)!=pg{
+sys.fcap_active.put(i,0)
+changed=true
+}
+}
+}
+i=i.wrap_add(1)
+}
+}
+ok(())
+}
+/// Monotonically advance the fence timeline to `new_value`. Regression (`<= current`) is rejected.
+pub fn fence_signal(mut sys:system.GpuCapSystem,cap:types.FenceCap,new_value:U64)->Res[(),types.GpuError]!nopanic{
+let ids=validate_fence_cap(sys,cap)?
+let cs=ids.0
+let fslot=ids.1
+let r=types.u64_to_u32_low(sys.fcap_rights.at(cs,0))
+if(r&types.FENCE_RIGHT_SIGNAL)==0{
+return err(types.GpuError.PermissionDenied)
+}
+if sys.f_error.at(fslot,0)!=0{
+return err(types.GpuError.Reset)
+}
+let cur=sys.f_value.at(fslot,0)
+if new_value<=cur{
+return err(types.GpuError.TimelineRegression)
+}
+sys.f_value.put(fslot,new_value)
+ok(())
+}
+/// Bounded wait on `cap` for `target_value` with explicit `timeout_ticks` (no infinite waits).
+/// Returns `Signaled` if already reached, `Timeout` if `timeout_ticks == 0` and not reached,
+/// `Pending { deadline }` if within bounded timeout, or `FenceError` if signaled with error.
+pub fn fence_wait(sys:system.GpuCapSystem,cap:types.FenceCap,target_value:U64,timeout_ticks:U64,now_tick:U64)->Res[types.WaitOutcome,types.GpuError]!nopanic{
+let ids=validate_fence_cap(sys,cap)?
+let cs=ids.0
+let fslot=ids.1
+let r=types.u64_to_u32_low(sys.fcap_rights.at(cs,0))
+if(r&types.FENCE_RIGHT_WAIT)==0{
+return err(types.GpuError.PermissionDenied)
+}
+if timeout_ticks>types.MAX_FENCE_TIMEOUT_TICKS{
+return err(types.GpuError.InvalidArg)
+}
+if sys.f_error.at(fslot,0)!=0{
+return err(types.GpuError.FenceError)
+}
+if sys.f_value.at(fslot,0)>=target_value{
+return ok(types.WaitOutcome.Signaled)
+}
+if timeout_ticks==0{
+return err(types.GpuError.Timeout)
+}
+let deadline=match types.checked_add_u64(now_tick,timeout_ticks){
+some(d)=>d
+none=>return err(types.GpuError.Overflow)
+}
+ok(types.WaitOutcome.Pending{deadline:deadline})
+}
+/// Poll a pending bounded wait at `now_tick` against `deadline_tick`.
+pub fn fence_poll_until(sys:system.GpuCapSystem,cap:types.FenceCap,target_value:U64,now_tick:U64,deadline_tick:U64)->Res[Bool,types.GpuError]!nopanic{
+let ids=validate_fence_cap(sys,cap)?
+let cs=ids.0
+let fslot=ids.1
+let r=types.u64_to_u32_low(sys.fcap_rights.at(cs,0))
+if(r&types.FENCE_RIGHT_WAIT)==0{
+return err(types.GpuError.PermissionDenied)
+}
+if sys.f_error.at(fslot,0)!=0{
+return err(types.GpuError.FenceError)
+}
+if sys.f_value.at(fslot,0)>=target_value{
+return ok(true)
+}
+if now_tick>=deadline_tick{
+return err(types.GpuError.Timeout)
+}
+ok(false)
+}
+pub fn fence_value(sys:system.GpuCapSystem,cap:types.FenceCap)->Res[U64,types.GpuError]!nopanic{
+let ids=validate_fence_cap(sys,cap)?
+ok(sys.f_value.at(ids.1,0))
+}
+pub fn fence_is_error(sys:system.GpuCapSystem,cap:types.FenceCap)->Res[Bool,types.GpuError]!nopanic{
+let ids=validate_fence_cap(sys,cap)?
+ok(sys.f_error.at(ids.1,0)!=0)
+}
+// ---- QueueCap Operations ----
+fn validate_queue_handle(sys:system.GpuCapSystem,q_cap:types.QueueCap)->Res[(Int,U64),types.GpuError]!nopanic{
+if q_cap.slot<0 or q_cap.slot>=sys.limits.max_queues or q_cap.gen==0{
+return err(types.GpuError.InvalidCap)
+}
+let st=sys.q_state.at(q_cap.slot,types.QUEUE_STATE_FREE)
+if st==types.QUEUE_STATE_FREE{
+return err(types.GpuError.InvalidCap)
+}
+if sys.q_gen.at(q_cap.slot,0)!=q_cap.gen{
+return err(types.GpuError.InvalidCap)
+}
+ok((q_cap.slot,st))
+}
+/// Create a new `QueueCap` on `vm_cap`'s VM with ring buffer `[ring_va, ring_va+ring_len)`,
+/// dedicated 4 KiB `doorbell_page`, power-of-two `capacity_slots`, and per-queue `max_pending` limit.
+pub fn queue_create(mut sys:system.GpuCapSystem,vm_cap:types.GpuVmCap,ring_va:U64,ring_len:U64,doorbell_page:U64,capacity_slots:U32,max_pending:Int)->Res[types.QueueCap,types.GpuError]!nopanic{
+let ids=system.validate_vm_cap(sys,vm_cap)?
+let cslot=ids.0
+let vslot=ids.1
+let vc_rights=types.u64_to_u32_low(sys.vcap_rights.at(cslot,0))
+if(vc_rights&types.RIGHT_EXEC_QUEUE)==0{
+return err(types.GpuError.PermissionDenied)
+}
+if ring_len==0 or not types.is_power_of_two_u64(ring_len){
+return err(types.GpuError.InvalidArg)
+}
+if not types.is_page_aligned(ring_va)or not types.is_page_aligned(ring_len){
+return err(types.GpuError.Unaligned)
+}
+let ring_end=match types.checked_add_u64(ring_va,ring_len){
+some(e)=>e
+none=>return err(types.GpuError.Overflow)
+}
+if ring_va<sys.vcap_start.at(cslot,0)or ring_end>sys.vcap_end.at(cslot,0){
+return err(types.GpuError.OutOfBounds)
+}
+// Ring buffer must be mapped in this VM with READ | WRITE | EXEC_QUEUE.
+let ring_req=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_validate_access(sys,vslot,ring_va,ring_len,ring_req)?
+// Doorbell page must be non-zero, 4 KiB aligned, and not bound to another active queue.
+if doorbell_page==0{
+return err(types.GpuError.InvalidArg)
+}
+if not types.is_page_aligned(doorbell_page){
+return err(types.GpuError.Unaligned)
+}
+var i=0
+while i<sys.limits.max_queues{
+if sys.q_state.at(i,0)==types.QUEUE_STATE_ACTIVE and sys.q_doorbell.at(i,0)==doorbell_page{
+return err(types.GpuError.WrongDoorbell)
+}
+i=i.wrap_add(1)
+}
+// Validate ring slot capacity and per-queue pending limit.
+if not types.is_power_of_two_u32(capacity_slots){
+return err(types.GpuError.InvalidArg)
+}
+let cap_int=types.u32_to_int(capacity_slots)
+if cap_int<=0 or cap_int>types.MAX_QUEUE_RING_SLOTS{
+return err(types.GpuError.InvalidArg)
+}
+if max_pending<=0 or max_pending>cap_int{
+return err(types.GpuError.InvalidArg)
+}
+// Find a reusable queue slot (FREE, REVOKED, or DEAD slots can be recycled with a higher generation).
+var qslot=-1
+i=0
+while i<sys.limits.max_queues{
+let st=sys.q_state.at(i,0)
+if st!=types.QUEUE_STATE_ACTIVE{
+qslot=i
+break
+}
+i=i.wrap_add(1)
+}
+if qslot<0{
+return err(types.GpuError.TableFull)
+}
+// Check and charge queue budget quota.
+let bslot=sys.vm_budget_slot.at(vslot,-1)
+let bgen=sys.vm_budget_gen.at(vslot,0)
+if bslot<0 or bslot>=sys.limits.max_budgets or sys.bgt_active.at(bslot,0)==0 or sys.bgt_gen.at(bslot,0)!=bgen{
+return err(types.GpuError.Revoked)
+}
+let used_q=sys.bgt_used_queues.at(bslot,0)
+let max_q=sys.bgt_max_queues.at(bslot,0)
+if used_q>=max_q{
+return err(types.GpuError.Quota)
+}
+sys.bgt_used_queues.put(bslot,used_q.wrap_add(1))
+let qg=system.alloc_gen(mut sys)
+sys.q_state.put(qslot,types.QUEUE_STATE_ACTIVE)
+sys.q_gen.put(qslot,qg)
+sys.q_vm_slot.put(qslot,vslot)
+sys.q_vm_gen.put(qslot,sys.vm_gen.at(vslot,0))
+sys.q_budget_slot.put(qslot,bslot)
+sys.q_budget_gen.put(qslot,bgen)
+sys.q_ring_va.put(qslot,ring_va)
+sys.q_ring_len.put(qslot,ring_len)
+sys.q_doorbell.put(qslot,doorbell_page)
+sys.q_cap_slots.put(qslot,types.u32_to_u64(capacity_slots))
+sys.q_max_pending.put(qslot,max_pending)
+sys.q_pending.put(qslot,0)
+sys.q_head.put(qslot,0)
+sys.q_tail.put(qslot,0)
+ok(types.QueueCap{slot:qslot,gen:qg})
+}
+/// Submit a command to `q_cap`. Enforces:
+/// - Active queue handle (generation-checked; `Dead` -> `Reset`, `Revoked` -> `Revoked`)
+/// - Exact doorbell page binding (`WrongDoorbell`)
+/// - Ring buffer still mapped in queue's VM with `READ | WRITE | EXEC_QUEUE`
+/// - Command target VA range mapped in queue's OWN VM with `cmd.required_rights` (`WrongVm` / `PermissionDenied`)
+/// - Per-queue `max_pending` / ring capacity (`QueueFull`) and `GpuBudgetCap` pending jobs quota (`Quota`)
+/// - Optional timeline fence belongs to the same VM, has `FENCE_RIGHT_SIGNAL`, and its value passes both the current one and
+///   every queued one; a fence with a signal queued on another queue is `Busy`
+pub fn queue_submit(mut sys:system.GpuCapSystem,q_cap:types.QueueCap,cmd:types.GpuCmd)->Res[U32,types.GpuError]!nopanic{
+let h=validate_queue_handle(sys,q_cap)?
+let qslot=h.0
+let st=h.1
+if st==types.QUEUE_STATE_DEAD{
+return err(types.GpuError.Reset)
+}
+if st==types.QUEUE_STATE_REVOKED{
+return err(types.GpuError.Revoked)
+}
+let vslot=sys.q_vm_slot.at(qslot,-1)
+let vgen=sys.q_vm_gen.at(qslot,0)
+if vslot<0 or vslot>=sys.limits.max_vms or sys.vm_active.at(vslot,0)==0 or sys.vm_gen.at(vslot,0)!=vgen{
+return err(types.GpuError.Revoked)
+}
+if sys.vm_is_reset.at(vslot,0)!=0{
+return err(types.GpuError.Reset)
+}
+// Doorbell binding check.
+if cmd.doorbell_page!=sys.q_doorbell.at(qslot,0){
+return err(types.GpuError.WrongDoorbell)
+}
+// Verify ring buffer mapping is still intact in this VM.
+let ring_req=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_validate_access(sys,vslot,sys.q_ring_va.at(qslot,0),sys.q_ring_len.at(qslot,0),ring_req)?
+// Validate command target rights and VM mapping.
+if cmd.required_rights==0 or not types.rights_is_subset(cmd.required_rights,types.RIGHTS_ALL){
+return err(types.GpuError.InvalidArg)
+}
+system.vm_validate_access(sys,vslot,cmd.target_va,cmd.target_len,cmd.required_rights)?
+// Check per-queue pending limit and U32 ring occupancy.
+let head=types.u64_to_u32_low(sys.q_head.at(qslot,0))
+let tail=types.u64_to_u32_low(sys.q_tail.at(qslot,0))
+let cap_slots=types.u64_to_u32_low(sys.q_cap_slots.at(qslot,0))
+let used=types.ring_used_u32(head,tail)
+let pending=sys.q_pending.at(qslot,0)
+let max_p=sys.q_max_pending.at(qslot,0)
+if pending>=max_p or used>=cap_slots{
+return err(types.GpuError.QueueFull)
+}
+// Check optional signal fence before mutating state.
+var job_fslot=-1
+var job_fgen:U64=0
+if cmd.has_fence{
+let fids=validate_fence_cap(sys,cmd.signal_fence)?
+let fcs=fids.0
+let fslot=fids.1
+let fr=types.u64_to_u32_low(sys.fcap_rights.at(fcs,0))
+if(fr&types.FENCE_RIGHT_SIGNAL)==0{
+return err(types.GpuError.PermissionDenied)
+}
+if sys.f_vm_slot.at(fslot,-1)!=vslot or sys.f_vm_gen.at(fslot,0)!=vgen{
+return err(types.GpuError.WrongVm)
+}
+if sys.f_error.at(fslot,0)!=0{
+return err(types.GpuError.Reset)
+}
+if cmd.signal_value<=sys.f_value.at(fslot,0){
+return err(types.GpuError.TimelineRegression)
+}
+job_fslot=fslot
+job_fgen=sys.f_gen.at(fslot,0)
+// Queued values count too. Queues may finish in any order, so one queue at a time signals a fence.
+var other=0
+while other<sys.limits.max_queues{
+if sys.q_state.at(other,0)==types.QUEUE_STATE_ACTIVE{
+let n=sys.q_pending.at(other,0)
+var k=0
+while k<n{
+let j=system.job_index(sys,other,k)
+if sys.q_job_has_fence.at(j,0)!=0 and sys.q_job_fslot.at(j,-1)==job_fslot and sys.q_job_fgen.at(j,0)==job_fgen{
+if other!=qslot{
+return err(types.GpuError.Busy)
+}
+if cmd.signal_value<=sys.q_job_fval.at(j,0){
+return err(types.GpuError.TimelineRegression)
+}
+}
+k=k.wrap_add(1)
+}
+}
+other=other.wrap_add(1)
+}
+}
+// Check and charge pending jobs budget quota.
+let bslot=sys.q_budget_slot.at(qslot,-1)
+let bgen=sys.q_budget_gen.at(qslot,0)
+if bslot<0 or bslot>=sys.limits.max_budgets or sys.bgt_active.at(bslot,0)==0 or sys.bgt_gen.at(bslot,0)!=bgen{
+return err(types.GpuError.Revoked)
+}
+let used_jobs=sys.bgt_used_jobs.at(bslot,0)
+let max_jobs=sys.bgt_max_jobs.at(bslot,0)
+if used_jobs>=max_jobs{
+return err(types.GpuError.Quota)
+}
+sys.bgt_used_jobs.put(bslot,used_jobs.wrap_add(1))
+// Write job metadata into ring slot and advance U32 tail with wrap-around.
+let mask=cap_slots.wrap_sub(1)
+let ridx=types.u32_to_int(tail&mask)
+let flat=qslot.wrap_mul(types.MAX_QUEUE_RING_SLOTS).wrap_add(ridx)
+if cmd.has_fence{
+sys.q_job_has_fence.put(flat,1)
+sys.q_job_fcap_slot.put(flat,cmd.signal_fence.slot)
+sys.q_job_fcap_gen.put(flat,cmd.signal_fence.gen)
+sys.q_job_fval.put(flat,cmd.signal_value)
+}else{
+sys.q_job_has_fence.put(flat,0)
+sys.q_job_fcap_slot.put(flat,-1)
+sys.q_job_fcap_gen.put(flat,0)
+sys.q_job_fval.put(flat,0)
+}
+sys.q_job_va.put(flat,cmd.target_va)
+sys.q_job_len.put(flat,cmd.target_len)
+sys.q_job_rights.put(flat,types.u32_to_u64(cmd.required_rights))
+sys.q_job_fslot.put(flat,job_fslot)
+sys.q_job_fgen.put(flat,job_fgen)
+let new_tail=tail.wrap_add(1)
+sys.q_tail.put(qslot,types.u32_to_u64(new_tail))
+sys.q_pending.put(qslot,pending.wrap_add(1))
+ok(new_tail)
+}
+/// Complete the oldest pending job on `q_cap`, advancing `head` (U32 wrap), releasing budget quota,
+/// and signaling the job's timeline fence if attached. `FenceSignalFailed` means the job IS retired but its fence was
+/// not signaled (the FenceCap was revoked, or the timeline was already signaled that far).
+pub fn queue_complete_one(mut sys:system.GpuCapSystem,q_cap:types.QueueCap)->Res[U32,types.GpuError]!nopanic{
+let h=validate_queue_handle(sys,q_cap)?
+let qslot=h.0
+let st=h.1
+if st==types.QUEUE_STATE_DEAD{
+return err(types.GpuError.Reset)
+}
+if st==types.QUEUE_STATE_REVOKED{
+return err(types.GpuError.Revoked)
+}
+let pending=sys.q_pending.at(qslot,0)
+if pending<=0{
+return err(types.GpuError.QueueEmpty)
+}
+let head=types.u64_to_u32_low(sys.q_head.at(qslot,0))
+let cap_slots=types.u64_to_u32_low(sys.q_cap_slots.at(qslot,0))
+let mask=cap_slots.wrap_sub(1)
+let ridx=types.u32_to_int(head&mask)
+let flat=qslot.wrap_mul(types.MAX_QUEUE_RING_SLOTS).wrap_add(ridx)
+let has_f=sys.q_job_has_fence.at(flat,0)!=0
+let fcap=types.FenceCap{slot:sys.q_job_fcap_slot.at(flat,-1),gen:sys.q_job_fcap_gen.at(flat,0)}
+let fval=sys.q_job_fval.at(flat,0)
+let new_head=head.wrap_add(1)
+sys.q_head.put(qslot,types.u32_to_u64(new_head))
+sys.q_pending.put(qslot,pending.wrap_sub(1))
+let bslot=sys.q_budget_slot.at(qslot,-1)
+if bslot>=0 and bslot<sys.limits.max_budgets{
+let uj=sys.bgt_used_jobs.at(bslot,0)
+if uj>0{
+sys.bgt_used_jobs.put(bslot,uj.wrap_sub(1))
+}
+}
+if has_f and fence_signal(mut sys,fcap,fval).is_err(){
+return err(types.GpuError.FenceSignalFailed)
+}
+ok(new_head)
+}
+/// Revoke an active `QueueCap`, releasing its queue count and pending jobs from its budget.
+/// Any subsequent use of `q_cap` fails even if the slot is later reused (generation counter).
+pub fn queue_revoke(mut sys:system.GpuCapSystem,q_cap:types.QueueCap)->Res[(),types.GpuError]!nopanic{
+let h=validate_queue_handle(sys,q_cap)?
+let qslot=h.0
+let st=h.1
+if st==types.QUEUE_STATE_REVOKED{
+return err(types.GpuError.Revoked)
+}
+if st==types.QUEUE_STATE_DEAD{
+return err(types.GpuError.Reset)
+}
+let pending=sys.q_pending.at(qslot,0)
+let bslot=sys.q_budget_slot.at(qslot,-1)
+if bslot>=0 and bslot<sys.limits.max_budgets{
+let uj=sys.bgt_used_jobs.at(bslot,0)
+if pending>=uj{
+sys.bgt_used_jobs.put(bslot,0)
+}else{
+sys.bgt_used_jobs.put(bslot,uj.wrap_sub(pending))
+}
+let uq=sys.bgt_used_queues.at(bslot,0)
+if uq>0{
+sys.bgt_used_queues.put(bslot,uq.wrap_sub(1))
+}
+}
+sys.q_pending.put(qslot,0)
+sys.q_head.put(qslot,sys.q_tail.at(qslot,0))
+sys.q_state.put(qslot,types.QUEUE_STATE_REVOKED)
+ok(())
+}
+pub fn queue_state(sys:system.GpuCapSystem,q_cap:types.QueueCap)->Res[types.QueueState,types.GpuError]!nopanic{
+let h=validate_queue_handle(sys,q_cap)?
+ok(types.decode_queue_state(h.1))
+}
+pub fn queue_counters(sys:system.GpuCapSystem,q_cap:types.QueueCap)->Res[(U32,U32,Int),types.GpuError]!nopanic{
+let h=validate_queue_handle(sys,q_cap)?
+let qs=h.0
+ok((types.u64_to_u32_low(sys.q_head.at(qs,0)),types.u64_to_u32_low(sys.q_tail.at(qs,0)),sys.q_pending.at(qs,0)))
+}
+/// Position an empty active queue's `(head, tail)` to `start_pos` for deterministic U32 wrap testing.
+pub fn queue_seek_empty_counters(mut sys:system.GpuCapSystem,q_cap:types.QueueCap,start_pos:U32)->Res[(),types.GpuError]!nopanic{
+let h=validate_queue_handle(sys,q_cap)?
+let qs=h.0
+if h.1!=types.QUEUE_STATE_ACTIVE{
+return err(types.GpuError.InvalidCap)
+}
+if sys.q_pending.at(qs,0)!=0{
+return err(types.GpuError.InvalidArg)
+}
+let v=types.u32_to_u64(start_pos)
+sys.q_head.put(qs,v)
+sys.q_tail.put(qs,v)
+ok(())
+}
+// ---- GPU Reset & Recovery ----
+/// Perform `gpu_reset` on `vm_cap`'s VM:
+/// 1. Marks VM in `Reset` state and increments `reset_epoch`.
+/// 2. Transitions all active queues on this VM to `Dead` (subsequent submits return `Err(Reset)`)
+///    and releases their queue/job budget usage.
+/// 3. Sets the error state on all fences bound to this VM.
+/// 4. Drops all VM mappings (safe-side policy: prevents stale VRAM access after hang) and revokes
+///    all derived `GpuVmCap`s on this VM while keeping the root `GpuVmCap` for recovery.
+/// Returns `(killed_queues, errored_fences, dropped_mappings)`.
+pub fn gpu_reset(mut sys:system.GpuCapSystem,vm_cap:types.GpuVmCap)->Res[(Int,Int,Int),types.GpuError]!nopanic{
+let ids=system.validate_vm_cap_allow_reset(sys,vm_cap)?
+let vslot=ids.1
+let vgen=sys.vm_gen.at(vslot,0)
+sys.vm_is_reset.put(vslot,1)
+sys.vm_reset_epoch.put(vslot,sys.vm_reset_epoch.at(vslot,0).wrap_add(1))
+// Kill all active queues bound to this VM.
+var killed_queues=0
+var i=0
+while i<sys.limits.max_queues{
+if sys.q_state.at(i,0)==types.QUEUE_STATE_ACTIVE and sys.q_vm_slot.at(i,-1)==vslot and sys.q_vm_gen.at(i,0)==vgen{
+let pending=sys.q_pending.at(i,0)
+let bslot=sys.q_budget_slot.at(i,-1)
+if bslot>=0 and bslot<sys.limits.max_budgets{
+let uj=sys.bgt_used_jobs.at(bslot,0)
+if pending>=uj{
+sys.bgt_used_jobs.put(bslot,0)
+}else{
+sys.bgt_used_jobs.put(bslot,uj.wrap_sub(pending))
+}
+let uq=sys.bgt_used_queues.at(bslot,0)
+if uq>0{
+sys.bgt_used_queues.put(bslot,uq.wrap_sub(1))
+}
+}
+sys.q_pending.put(i,0)
+sys.q_head.put(i,sys.q_tail.at(i,0))
+sys.q_state.put(i,types.QUEUE_STATE_DEAD)
+killed_queues=killed_queues.wrap_add(1)
+}
+i=i.wrap_add(1)
+}
+// Signal all fences on this VM with error.
+var errored_fences=0
+i=0
+while i<sys.limits.max_fences{
+if sys.f_active.at(i,0)!=0 and sys.f_vm_slot.at(i,-1)==vslot and sys.f_vm_gen.at(i,0)==vgen{
+sys.f_error.put(i,1)
+errored_fences=errored_fences.wrap_add(1)
+}
+i=i.wrap_add(1)
+}
+// Drop all mappings in this VM (safe-side policy) and revoke derived GpuVmCaps.
+let dropped_mappings=system.vm_drop_all_mappings(mut sys,vslot)
+i=0
+while i<sys.limits.max_vm_caps{
+if sys.vcap_active.at(i,0)!=0 and sys.vcap_vm_slot.at(i,-1)==vslot and sys.vcap_vm_gen.at(i,0)==vgen{
+if sys.vcap_parent_slot.at(i,-1)>=0{
+sys.vcap_active.put(i,0)
+}
+}
+i=i.wrap_add(1)
+}
+ok((killed_queues,errored_fences,dropped_mappings))
+}
+/// Recover a reset VM using its root `GpuVmCap`, clearing `is_reset` so new mappings/queues/fences
+/// can be allocated. Previously `Dead` queues remain permanently `Dead`.
+pub fn gpu_vm_recover(mut sys:system.GpuCapSystem,root_vm_cap:types.GpuVmCap)->Res[U64,types.GpuError]!nopanic{
+let ids=system.validate_vm_cap_allow_reset(sys,root_vm_cap)?
+let cslot=ids.0
+let vslot=ids.1
+if sys.vcap_parent_slot.at(cslot,-1)>=0{
+return err(types.GpuError.PermissionDenied)
+}
+if sys.vm_is_reset.at(vslot,0)==0{
+return err(types.GpuError.InvalidArg)
+}
+sys.vm_is_reset.put(vslot,0)
+ok(sys.vm_reset_epoch.at(vslot,0))
+}
+// ---- Full System Invariant Verification ----
+/// Verify all Cap-GPU invariants in one `!nopanic` pass. Returns `0` when all hold, or a
+/// non-zero error code:
+///   1..12:  Mapping order, alignment, non-overlap, VM bounds, backing bounds, MemCap/VmCap liveness and mapping rights
+///   13..20: Monotone rights and range nesting on MemCap, GpuVmCap, and FenceCap derivation trees
+///   21..23: Exact GpuBudgetCap accounting (VRAM bytes, queue count, pending jobs) and quota limits
+///   30..34: Queue ring counter consistency (`tail - head == pending`), doorbell uniqueness, no pending jobs on a dead
+///           or revoked queue, and every pending job's ring and target still mapped
+pub fn check_invariants(sys:system.GpuCapSystem)->Int!nopanic{
+// 1. Mapping table invariants: sorted by (vm_slot, start), aligned, non-overlapping, valid backing & caps.
+if sys.map_count<0 or sys.map_count>sys.limits.max_mappings{
+return 1
+}
+var i=0
+while i<sys.map_count{
+let vs=sys.map_vm_slot.at(i,-1)
+let ms=sys.map_start.at(i,0)
+let me=sys.map_end.at(i,0)
+if vs<0 or vs>=sys.limits.max_vms or sys.vm_active.at(vs,0)==0{
+return 2
+}
+if ms>=me or not types.is_page_aligned(ms)or not types.is_page_aligned(me){
+return 3
+}
+if ms<sys.vm_va_min.at(vs,0)or me>sys.vm_va_max.at(vs,0){
+return 4
+}
+if i>0{
+let prev_vs=sys.map_vm_slot.at(i.wrap_sub(1),-1)
+let prev_me=sys.map_end.at(i.wrap_sub(1),0)
+if prev_vs>vs{
+return 5
+}
+if prev_vs==vs and prev_me>ms{
+return 6
+}
+}
+// Backing pool bounds and MemCap liveness + rights monotonicity.
+let ps=sys.map_pool_slot.at(i,-1)
+let poff=sys.map_pool_off.at(i,0)
+let mlen=me.wrap_sub(ms)
+if ps<0 or ps>=sys.limits.max_pools or sys.pool_active.at(ps,0)==0{
+return 7
+}
+match types.checked_add_u64(poff,mlen){
+some(pend)=>{
+if pend>sys.pool_size.at(ps,0){
+return 8
+}
+}
+none=>return 8
+}
+let mcs=sys.map_mcap_slot.at(i,-1)
+let mcg=sys.map_mcap_gen.at(i,0)
+if mcs<0 or mcs>=sys.limits.max_mem_caps or sys.mcap_active.at(mcs,0)==0 or sys.mcap_gen.at(mcs,0)!=mcg{
+return 9
+}
+let mr=types.u64_to_u32_low(sys.map_rights.at(i,0))
+let mcr=types.u64_to_u32_low(sys.mcap_rights.at(mcs,0))
+if not types.rights_is_subset(mr,mcr){
+return 10
+}
+let vcs=sys.map_vcap_slot.at(i,-1)
+let vcg=sys.map_vcap_gen.at(i,0)
+if vcs<0 or vcs>=sys.limits.max_vm_caps or sys.vcap_active.at(vcs,0)==0 or sys.vcap_gen.at(vcs,0)!=vcg{
+return 11
+}
+let vcr=types.u64_to_u32_low(sys.vcap_rights.at(vcs,0))
+if not types.rights_is_subset(mr,vcr){
+return 12
+}
+i=i.wrap_add(1)
+}
+// 2. Derivation tree monotonicity for MemCap, GpuVmCap, and FenceCap.
+i=0
+while i<sys.limits.max_mem_caps{
+if sys.mcap_active.at(i,0)!=0{
+let ps=sys.mcap_parent_slot.at(i,-1)
+let pg=sys.mcap_parent_gen.at(i,0)
+if ps>=0{
+if ps>=sys.limits.max_mem_caps or sys.mcap_active.at(ps,0)==0 or sys.mcap_gen.at(ps,0)!=pg{
+return 13
+}
+let cr=types.u64_to_u32_low(sys.mcap_rights.at(i,0))
+let pr=types.u64_to_u32_low(sys.mcap_rights.at(ps,0))
+if not types.rights_is_subset(cr,pr){
+return 14
+}
+if sys.mcap_off.at(i,0)<sys.mcap_off.at(ps,0)or sys.mcap_off.at(i,0).wrap_add(sys.mcap_len.at(i,0))>sys.mcap_off.at(ps,0).wrap_add(sys.mcap_len.at(ps,0)){
+return 15
+}
+}
+}
+i=i.wrap_add(1)
+}
+i=0
+while i<sys.limits.max_vm_caps{
+if sys.vcap_active.at(i,0)!=0{
+let ps=sys.vcap_parent_slot.at(i,-1)
+let pg=sys.vcap_parent_gen.at(i,0)
+if ps>=0{
+if ps>=sys.limits.max_vm_caps or sys.vcap_active.at(ps,0)==0 or sys.vcap_gen.at(ps,0)!=pg{
+return 16
+}
+let cr=types.u64_to_u32_low(sys.vcap_rights.at(i,0))
+let pr=types.u64_to_u32_low(sys.vcap_rights.at(ps,0))
+if not types.rights_is_subset(cr,pr){
+return 17
+}
+if sys.vcap_start.at(i,0)<sys.vcap_start.at(ps,0)or sys.vcap_end.at(i,0)>sys.vcap_end.at(ps,0){
+return 18
+}
+}
+}
+i=i.wrap_add(1)
+}
+i=0
+while i<sys.limits.max_fence_caps{
+if sys.fcap_active.at(i,0)!=0{
+let ps=sys.fcap_parent_slot.at(i,-1)
+let pg=sys.fcap_parent_gen.at(i,0)
+if ps>=0{
+if ps>=sys.limits.max_fence_caps or sys.fcap_active.at(ps,0)==0 or sys.fcap_gen.at(ps,0)!=pg{
+return 19
+}
+let cr=types.u64_to_u32_low(sys.fcap_rights.at(i,0))
+let pr=types.u64_to_u32_low(sys.fcap_rights.at(ps,0))
+if not types.rights_is_subset(cr,pr){
+return 20
+}
+}
+}
+i=i.wrap_add(1)
+}
+// 3. Exact GpuBudgetCap accounting across all active budgets.
+var b=0
+while b<sys.limits.max_budgets{
+if sys.bgt_active.at(b,0)!=0{
+var sum_vram:U64=0
+var m=0
+while m<sys.map_count{
+if sys.map_budget_slot.at(m,-1)==b{
+sum_vram=sum_vram.wrap_add(sys.map_end.at(m,0).wrap_sub(sys.map_start.at(m,0)))
+}
+m=m.wrap_add(1)
+}
+if sum_vram!=sys.bgt_used_vram.at(b,0)or sum_vram>sys.bgt_max_vram.at(b,0){
+return 21
+}
+var sum_q=0
+var sum_j=0
+var q=0
+while q<sys.limits.max_queues{
+if sys.q_state.at(q,0)==types.QUEUE_STATE_ACTIVE and sys.q_budget_slot.at(q,-1)==b{
+sum_q=sum_q.wrap_add(1)
+sum_j=sum_j.wrap_add(sys.q_pending.at(q,0))
+}
+q=q.wrap_add(1)
+}
+if sum_q!=sys.bgt_used_queues.at(b,0)or sum_q>sys.bgt_max_queues.at(b,0){
+return 22
+}
+if sum_j!=sys.bgt_used_jobs.at(b,0)or sum_j>sys.bgt_max_jobs.at(b,0){
+return 23
+}
+}
+b=b.wrap_add(1)
+}
+// 4. Queue counter consistency, doorbell uniqueness, and reset state.
+var q=0
+while q<sys.limits.max_queues{
+let st=sys.q_state.at(q,0)
+if st==types.QUEUE_STATE_ACTIVE{
+let head=types.u64_to_u32_low(sys.q_head.at(q,0))
+let tail=types.u64_to_u32_low(sys.q_tail.at(q,0))
+let used=types.u32_to_int(types.ring_used_u32(head,tail))
+let pend=sys.q_pending.at(q,0)
+let cap_i=types.u32_to_int(types.u64_to_u32_low(sys.q_cap_slots.at(q,0)))
+if used!=pend or pend<0 or pend>sys.q_max_pending.at(q,0)or pend>cap_i{
+return 30
+}
+let db=sys.q_doorbell.at(q,0)
+if db==0 or not types.is_page_aligned(db){
+return 31
+}
+var q2=q.wrap_add(1)
+while q2<sys.limits.max_queues{
+if sys.q_state.at(q2,0)==types.QUEUE_STATE_ACTIVE and sys.q_doorbell.at(q2,0)==db{
+return 32
+}
+q2=q2.wrap_add(1)
+}
+if not system.queue_jobs_mapped(sys,q){
+return 34
+}
+}else if st==types.QUEUE_STATE_DEAD or st==types.QUEUE_STATE_REVOKED{
+if sys.q_pending.at(q,0)!=0{
+return 33
+}
+}
+q=q.wrap_add(1)
+}
+0
+}

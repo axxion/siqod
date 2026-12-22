@@ -1,0 +1,1347 @@
+// Comprehensive unit, security attack, boundary/wrap-around, and 10k-step randomized invariant tests
+// for `os/libs/gpu_caps`.
+use pkg.types
+use pkg.system
+use pkg.queue_fence
+fn dead_queues(sys:system.GpuCapSystem,queues:List[types.QueueCap])->Int{
+var n=0
+for q in queues{
+if queue_fence.queue_state(sys,q)==ok(types.QueueState.Dead){
+n+=1
+}
+}
+n
+}
+// The first active queue at or after `from` (wrapping), else `from`.
+fn active_from(sys:system.GpuCapSystem,queues:List[types.QueueCap],from:Int)->Int{
+for k in 0..queues.len(){
+let i=(from+k)%queues.len()
+if queue_fence.queue_state(sys,queues[i])==ok(types.QueueState.Active){
+return i
+}
+}
+from
+}
+// Helper: setup a standard system with 1 budget, 1 pool (64 pages), 1 VM.
+fn setup_basic()->(system.GpuCapSystem,types.BudgetCap,types.MemCap,types.GpuVmCap){
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*64,4,16).unwrap()
+let pp=system.create_pool(mut sys,types.PAGE_4K*64).unwrap()
+let vm=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+(sys,bgt,pp.1,vm)
+}
+// ============================================================================
+// Category A: Core Lifecycle & Functional Tests (Tests 1..15)
+// ============================================================================
+test"01: pool and MemCap creation, subrange derive, and bounds"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let pp=system.create_pool(mut sys,types.PAGE_4K*16).unwrap()
+let root_mc=pp.1
+let sub=system.derive_mem_cap(mut sys,root_mc,types.PAGE_4K*4,types.PAGE_4K*8,types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_DERIVE).unwrap()
+let leaf=system.derive_mem_cap(mut sys,sub,types.PAGE_4K*2,types.PAGE_4K*4,types.RIGHT_READ).unwrap()
+assert system.validate_mem_cap(sys,leaf).is_ok()
+assert queue_fence.check_invariants(sys)==0
+}
+test"02: vm_map and vm_validate_access contiguous multi-mapping"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rw=types.RIGHT_READ|types.RIGHT_WRITE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rw).unwrap()
+system.vm_map(mut sys,vm,0x12000,mc,types.PAGE_4K*2,types.PAGE_4K*2,rw).unwrap()
+assert system.vm_mapping_count(sys,vm).unwrap()==2
+let ids=system.validate_vm_cap(sys,vm).unwrap()
+assert system.vm_validate_access(sys,ids.1,0x10000,types.PAGE_4K*4,rw).is_ok()
+assert system.vm_validate_access(sys,ids.1,0x10000,types.PAGE_4K*4,types.RIGHT_EXEC)==err(types.GpuError.PermissionDenied)
+assert queue_fence.check_invariants(sys)==0
+}
+test"03: vm_map rejects overlapping ranges (exact, partial left, partial right, interior)"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rw=types.RIGHT_READ|types.RIGHT_WRITE
+system.vm_map(mut sys,vm,0x20000,mc,0,types.PAGE_4K*4,rw).unwrap()
+assert system.vm_map(mut sys,vm,0x20000,mc,0,types.PAGE_4K*4,rw)==err(types.GpuError.Overlap)
+assert system.vm_map(mut sys,vm,0x1F000,mc,0,types.PAGE_4K*2,rw)==err(types.GpuError.Overlap)
+assert system.vm_map(mut sys,vm,0x23000,mc,0,types.PAGE_4K*2,rw)==err(types.GpuError.Overlap)
+assert system.vm_map(mut sys,vm,0x21000,mc,0,types.PAGE_4K,rw)==err(types.GpuError.Overlap)
+assert system.vm_map(mut sys,vm,0x1E000,mc,0,types.PAGE_4K*8,rw)==err(types.GpuError.Overlap)
+assert queue_fence.check_invariants(sys)==0
+}
+test"04: vm_unmap full removal refunds VRAM budget"{
+let st=setup_basic()
+var sys=st.0
+let bgt=st.1
+let mc=st.2
+let vm=st.3
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*4,types.RIGHT_READ).unwrap()
+assert system.budget_usage(sys,bgt).unwrap().0==types.PAGE_4K*4
+let freed=system.vm_unmap(mut sys,vm,0x10000,types.PAGE_4K*4).unwrap()
+assert freed==types.PAGE_4K*4
+assert system.budget_usage(sys,bgt).unwrap().0==0
+assert system.vm_mapping_count(sys,vm).unwrap()==0
+assert queue_fence.check_invariants(sys)==0
+}
+test"05: vm_unmap interior punch-hole splits mapping and preserves pool offset"{
+let st=setup_basic()
+var sys=st.0
+let bgt=st.1
+let mc=st.2
+let vm=st.3
+system.vm_map(mut sys,vm,0x10000,mc,types.PAGE_4K*2,types.PAGE_4K*5,types.RIGHT_READ).unwrap()
+let freed=system.vm_unmap(mut sys,vm,0x11000,types.PAGE_4K*2).unwrap()
+assert freed==types.PAGE_4K*2
+assert system.vm_mapping_count(sys,vm).unwrap()==2
+assert system.budget_usage(sys,bgt).unwrap().0==types.PAGE_4K*3
+let left=system.map_at(sys,0)
+let right=system.map_at(sys,1)
+assert left.start==0x10000 and left.end==0x11000 and left.pool_off==types.PAGE_4K*2
+assert right.start==0x13000 and right.end==0x15000 and right.pool_off==types.PAGE_4K*5
+assert queue_fence.check_invariants(sys)==0
+}
+test"06: vm_unmap left-trim and right-trim adjust bounds and pool offset"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+system.vm_map(mut sys,vm,0x20000,mc,types.PAGE_4K,types.PAGE_4K*4,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+let f1=system.vm_unmap(mut sys,vm,0x20000,types.PAGE_4K).unwrap()
+assert f1==types.PAGE_4K
+assert system.map_at(sys,0).start==0x21000 and system.map_at(sys,0).pool_off==types.PAGE_4K*2
+let f2=system.vm_unmap(mut sys,vm,0x23000,types.PAGE_4K).unwrap()
+assert f2==types.PAGE_4K
+assert system.map_at(sys,0).start==0x21000 and system.map_at(sys,0).end==0x23000
+assert queue_fence.check_invariants(sys)==0
+}
+test"07: vm_protect narrows permissions with interior split"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwx=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC
+system.vm_map(mut sys,vm,0x30000,mc,0,types.PAGE_4K*4,rwx).unwrap()
+system.vm_protect(mut sys,vm,0x31000,types.PAGE_4K*2,types.RIGHT_READ).unwrap()
+assert system.vm_mapping_count(sys,vm).unwrap()==3
+assert system.map_at(sys,0).rights==rwx
+assert system.map_at(sys,1).rights==types.RIGHT_READ
+assert system.map_at(sys,2).rights==rwx
+assert queue_fence.check_invariants(sys)==0
+}
+test"08: vm_protect across unmapped hole fails atomically with NotFound"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rw=types.RIGHT_READ|types.RIGHT_WRITE
+system.vm_map(mut sys,vm,0x40000,mc,0,types.PAGE_4K*2,rw).unwrap()
+assert system.vm_protect(mut sys,vm,0x41000,types.PAGE_4K*2,types.RIGHT_READ)==err(types.GpuError.NotFound)
+assert system.vm_mapping_count(sys,vm).unwrap()==1
+assert system.map_at(sys,0).rights==rw
+assert queue_fence.check_invariants(sys)==0
+}
+test"09: queue_create, submit, complete, and fence signal flow"{
+let st=setup_basic()
+var sys=st.0
+let bgt=st.1
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+system.vm_map(mut sys,vm,0x20000,mc,types.PAGE_4K*2,types.PAGE_4K*2,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xD0000000,8,4).unwrap()
+let f=queue_fence.fence_create(mut sys,vm).unwrap()
+assert system.budget_usage(sys,bgt).unwrap().1==1
+let c1=types.make_cmd_with_fence(0x20000,types.PAGE_4K,types.RIGHT_WRITE,0xD0000000,f,10)
+let c2=types.make_cmd_with_fence(0x21000,types.PAGE_4K,types.RIGHT_READ,0xD0000000,f,20)
+assert queue_fence.queue_submit(mut sys,q,c1).unwrap()==1
+assert queue_fence.queue_submit(mut sys,q,c2).unwrap()==2
+assert system.budget_usage(sys,bgt).unwrap().2==2
+assert queue_fence.fence_value(sys,f).unwrap()==0
+assert queue_fence.queue_complete_one(mut sys,q).unwrap()==1
+assert queue_fence.fence_value(sys,f).unwrap()==10
+assert queue_fence.queue_complete_one(mut sys,q).unwrap()==2
+assert queue_fence.fence_value(sys,f).unwrap()==20
+assert system.budget_usage(sys,bgt).unwrap().2==0
+assert queue_fence.queue_complete_one(mut sys,q)==err(types.GpuError.QueueEmpty)
+assert queue_fence.check_invariants(sys)==0
+}
+test"10: fence_signal monotone advance and fence_wait outcomes"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+let f=queue_fence.fence_create(mut sys,vm).unwrap()
+assert queue_fence.fence_wait(sys,f,0,0,100).unwrap()==types.WaitOutcome.Signaled
+assert queue_fence.fence_wait(sys,f,5,0,100)==err(types.GpuError.Timeout)
+assert queue_fence.fence_wait(sys,f,5,50,100).unwrap()==types.WaitOutcome.Pending{deadline:150}
+assert queue_fence.fence_poll_until(sys,f,5,120,150).unwrap()==false
+assert queue_fence.fence_poll_until(sys,f,5,150,150)==err(types.GpuError.Timeout)
+queue_fence.fence_signal(mut sys,f,5).unwrap()
+assert queue_fence.fence_poll_until(sys,f,5,150,150).unwrap()==true
+assert queue_fence.fence_wait(sys,f,5,0,200).unwrap()==types.WaitOutcome.Signaled
+assert queue_fence.check_invariants(sys)==0
+}
+test"11: fence_derive splits signal-only and wait-only capabilities"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+let root_f=queue_fence.fence_create(mut sys,vm).unwrap()
+let sig_only=queue_fence.fence_derive(mut sys,root_f,types.FENCE_RIGHT_SIGNAL).unwrap()
+let wait_only=queue_fence.fence_derive(mut sys,root_f,types.FENCE_RIGHT_WAIT).unwrap()
+assert queue_fence.fence_wait(sys,sig_only,1,10,0)==err(types.GpuError.PermissionDenied)
+assert queue_fence.fence_signal(mut sys,wait_only,1)==err(types.GpuError.PermissionDenied)
+queue_fence.fence_signal(mut sys,sig_only,7).unwrap()
+assert queue_fence.fence_wait(sys,wait_only,7,0,0).unwrap()==types.WaitOutcome.Signaled
+assert queue_fence.check_invariants(sys)==0
+}
+test"12: derived GpuVmCap restricts mapping window and rights"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let sub=system.derive_vm_cap(mut sys,vm,0x50000,types.PAGE_4K*4,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+assert system.vm_map(mut sys,sub,0x4F000,mc,0,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.OutOfBounds)
+assert system.vm_map(mut sys,sub,0x54000,mc,0,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.OutOfBounds)
+system.vm_map(mut sys,sub,0x50000,mc,0,types.PAGE_4K*2,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+assert system.vm_mapping_count(sys,vm).unwrap()==1
+assert queue_fence.check_invariants(sys)==0
+}
+test"13: gpu_reset kills queues, errors fences, drops mappings, revokes derived vm caps"{
+let st=setup_basic()
+var sys=st.0
+let bgt=st.1
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+let sub_vm=system.derive_vm_cap(mut sys,vm,0x10000,types.PAGE_4K*16,rwq).unwrap()
+system.vm_map(mut sys,sub_vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+system.vm_map(mut sys,sub_vm,0x14000,mc,types.PAGE_4K*2,types.PAGE_4K*2,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+let q=queue_fence.queue_create(mut sys,sub_vm,0x10000,types.PAGE_4K*2,0xE0000000,8,4).unwrap()
+let f=queue_fence.fence_create(mut sys,vm).unwrap()
+let _t=queue_fence.queue_submit(mut sys,q,types.make_cmd(0x14000,types.PAGE_4K,types.RIGHT_WRITE,0xE0000000)).unwrap()
+let res=queue_fence.gpu_reset(mut sys,vm).unwrap()
+assert res.0==1 and res.1==1 and res.2==2
+assert queue_fence.queue_state(sys,q).unwrap()==types.QueueState.Dead
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd(0x14000,types.PAGE_4K,types.RIGHT_WRITE,0xE0000000))==err(types.GpuError.Reset)
+assert queue_fence.fence_is_error(sys,f).unwrap()==true
+assert queue_fence.fence_wait(sys,f,1,10,0)==err(types.GpuError.FenceError)
+assert queue_fence.fence_signal(mut sys,f,1)==err(types.GpuError.Reset)
+assert system.vm_mapping_count(sys,vm).unwrap()==0
+assert system.validate_vm_cap_allow_reset(sys,sub_vm)==err(types.GpuError.Revoked)
+let u=system.budget_usage(sys,bgt).unwrap()
+assert u.0==0 and u.1==0 and u.2==0
+assert queue_fence.check_invariants(sys)==0
+}
+test"14: gpu_vm_recover restores VM while keeping old Dead queues permanently Dead"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+let old_q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xE0001000,8,4).unwrap()
+let _r=queue_fence.gpu_reset(mut sys,vm).unwrap()
+assert system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq)==err(types.GpuError.Reset)
+let epoch=queue_fence.gpu_vm_recover(mut sys,vm).unwrap()
+assert epoch==1
+// Remap and create a fresh queue; old Dead queue must still fail with Reset or InvalidCap.
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+assert queue_fence.queue_submit(mut sys,old_q,types.make_cmd(0x10000,types.PAGE_4K,types.RIGHT_READ,0xE0001000))==err(types.GpuError.Reset)
+let new_q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xE0001000,8,4).unwrap()
+assert new_q.gen!=old_q.gen
+assert queue_fence.queue_submit(mut sys,old_q,types.make_cmd(0x10000,types.PAGE_4K,types.RIGHT_READ,0xE0001000))==err(types.GpuError.InvalidCap)
+assert queue_fence.queue_submit(mut sys,new_q,types.make_cmd(0x10000,types.PAGE_4K,types.RIGHT_READ,0xE0001000)).is_ok()
+assert queue_fence.check_invariants(sys)==0
+}
+test"15: gpu_vm_recover rejects non-reset VM and derived vm cap"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+let sub=system.derive_vm_cap(mut sys,vm,0x10000,types.PAGE_4K*4,types.RIGHT_READ).unwrap()
+assert queue_fence.gpu_vm_recover(mut sys,vm)==err(types.GpuError.InvalidArg)
+assert queue_fence.gpu_vm_recover(mut sys,sub)==err(types.GpuError.PermissionDenied)
+assert queue_fence.check_invariants(sys)==0
+}
+// ============================================================================
+// Category B: Security Property 1 — Cross-VM Isolation (Tests 16..20)
+// ============================================================================
+test"16: [ATTACK P1.1] queue in VM A cannot submit command to page mapped only in VM B"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*32,4,16).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*32).unwrap().1
+let vm_a=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let vm_b=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm_a,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+system.vm_map(mut sys,vm_b,0x90000,mc,types.PAGE_4K*4,types.PAGE_4K*2,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+let qa=queue_fence.queue_create(mut sys,vm_a,0x10000,types.PAGE_4K*2,0xA0000000,8,4).unwrap()
+let attack_cmd=types.make_cmd(0x90000,types.PAGE_4K,types.RIGHT_READ,0xA0000000)
+assert queue_fence.queue_submit(mut sys,qa,attack_cmd)==err(types.GpuError.WrongVm)
+assert queue_fence.check_invariants(sys)==0
+}
+test"17: [ATTACK P1.2] cross-boundary command straddling VM A mapping into VM B-only page fails"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*32,4,16).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*32).unwrap().1
+let vm_a=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let vm_b=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm_a,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+system.vm_map(mut sys,vm_a,0x20000,mc,types.PAGE_4K*2,types.PAGE_4K,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+system.vm_map(mut sys,vm_b,0x21000,mc,types.PAGE_4K*3,types.PAGE_4K,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+let qa=queue_fence.queue_create(mut sys,vm_a,0x10000,types.PAGE_4K*2,0xA0001000,8,4).unwrap()
+let straddle=types.make_cmd(0x20000,types.PAGE_4K*2,types.RIGHT_READ,0xA0001000)
+assert queue_fence.queue_submit(mut sys,qa,straddle)==err(types.GpuError.WrongVm)
+assert queue_fence.check_invariants(sys)==0
+}
+test"18: [ATTACK P1.3] queue in VM A cannot signal FenceCap belonging to VM B"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*32,4,16).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*32).unwrap().1
+let vm_a=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let vm_b=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm_a,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+let qa=queue_fence.queue_create(mut sys,vm_a,0x10000,types.PAGE_4K*2,0xA0002000,8,4).unwrap()
+let fb=queue_fence.fence_create(mut sys,vm_b).unwrap()
+let cmd=types.make_cmd_with_fence(0x10000,types.PAGE_4K,types.RIGHT_READ,0xA0002000,fb,1)
+assert queue_fence.queue_submit(mut sys,qa,cmd)==err(types.GpuError.WrongVm)
+assert queue_fence.fence_value(sys,fb).unwrap()==0
+assert queue_fence.check_invariants(sys)==0
+}
+test"19: [ATTACK P1.4] cannot create queue in VM A using ring VA mapped only in VM B"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*32,4,16).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*32).unwrap().1
+let vm_a=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let vm_b=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm_b,0x50000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+assert queue_fence.queue_create(mut sys,vm_a,0x50000,types.PAGE_4K*2,0xA0003000,8,4)==err(types.GpuError.WrongVm)
+assert queue_fence.check_invariants(sys)==0
+}
+test"20: [ATTACK P1.5] gpu_reset on VM A does not affect VM B queues, mappings, or fences"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt_a=system.create_budget(mut sys,types.PAGE_4K*16,4,8).unwrap()
+let bgt_b=system.create_budget(mut sys,types.PAGE_4K*16,4,8).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*32).unwrap().1
+let vm_a=system.create_vm(mut sys,bgt_a,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let vm_b=system.create_vm(mut sys,bgt_b,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm_a,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+system.vm_map(mut sys,vm_b,0x10000,mc,types.PAGE_4K*2,types.PAGE_4K*2,rwq).unwrap()
+let qa=queue_fence.queue_create(mut sys,vm_a,0x10000,types.PAGE_4K*2,0xB0000000,8,4).unwrap()
+let qb=queue_fence.queue_create(mut sys,vm_b,0x10000,types.PAGE_4K*2,0xB0001000,8,4).unwrap()
+let fa=queue_fence.fence_create(mut sys,vm_a).unwrap()
+let fb=queue_fence.fence_create(mut sys,vm_b).unwrap()
+let _r=queue_fence.gpu_reset(mut sys,vm_a).unwrap()
+assert queue_fence.queue_state(sys,qa).unwrap()==types.QueueState.Dead
+assert queue_fence.fence_is_error(sys,fa).unwrap()==true
+// VM B remains completely operational.
+assert queue_fence.queue_state(sys,qb).unwrap()==types.QueueState.Active
+assert queue_fence.fence_is_error(sys,fb).unwrap()==false
+assert system.vm_mapping_count(sys,vm_b).unwrap()==1
+let cmd_b=types.make_cmd_with_fence(0x10000,types.PAGE_4K,types.RIGHT_READ,0xB0001000,fb,1)
+assert queue_fence.queue_submit(mut sys,qb,cmd_b).is_ok()
+assert queue_fence.queue_complete_one(mut sys,qb).is_ok()
+assert queue_fence.fence_value(sys,fb).unwrap()==1
+assert queue_fence.check_invariants(sys)==0
+}
+// ============================================================================
+// Category C: Security Property 2 — Revocation & ABA Generation (Tests 21..26)
+// ============================================================================
+test"21: [ATTACK P2.1] revoked QueueCap rejected before and after slot recycling (ABA)"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+let q1=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xC0000000,8,4).unwrap()
+queue_fence.queue_revoke(mut sys,q1).unwrap()
+let cmd=types.make_cmd(0x10000,types.PAGE_4K,types.RIGHT_READ,0xC0000000)
+assert queue_fence.queue_submit(mut sys,q1,cmd)==err(types.GpuError.Revoked)
+assert queue_fence.queue_complete_one(mut sys,q1)==err(types.GpuError.Revoked)
+assert queue_fence.queue_revoke(mut sys,q1)==err(types.GpuError.Revoked)
+// Recycle exact same slot with a fresh queue -> old q1 handle MUST fail with InvalidCap!
+let q2=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xC0000000,8,4).unwrap()
+assert q2.slot==q1.slot and q2.gen!=q1.gen
+assert queue_fence.queue_submit(mut sys,q1,cmd)==err(types.GpuError.InvalidCap)
+assert queue_fence.queue_submit(mut sys,q2,cmd).is_ok()
+assert queue_fence.check_invariants(sys)==0
+}
+test"22: [ATTACK P2.2] multi-generation ABA queue slot recycling across 4 generations"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+var stale:List[types.QueueCap]=[]
+var round=0
+while round<4{
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xC0001000,8,4).unwrap()
+assert q.slot==0
+for old in stale{
+assert queue_fence.queue_submit(mut sys,old,types.make_cmd(0x10000,types.PAGE_4K,types.RIGHT_READ,0xC0001000))==err(types.GpuError.InvalidCap)
+}
+// Guessed next generation must also fail.
+let forged=types.QueueCap{slot:q.slot,gen:q.gen+1}
+assert queue_fence.queue_submit(mut sys,forged,types.make_cmd(0x10000,types.PAGE_4K,types.RIGHT_READ,0xC0001000))==err(types.GpuError.InvalidCap)
+queue_fence.queue_revoke(mut sys,q).unwrap()
+stale.push(q)
+round+=1
+}
+assert queue_fence.check_invariants(sys)==0
+}
+test"23: [ATTACK P2.3] revoking parent GpuVmCap cascades to descendants and drops their mappings"{
+let st=setup_basic()
+var sys=st.0
+let bgt=st.1
+let mc=st.2
+let vm=st.3
+let rw=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_DERIVE
+let child=system.derive_vm_cap(mut sys,vm,0x10000,types.PAGE_4K*16,rw).unwrap()
+let grand=system.derive_vm_cap(mut sys,child,0x14000,types.PAGE_4K*8,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+system.vm_map(mut sys,vm,0x50000,mc,0,types.PAGE_4K*2,types.RIGHT_READ).unwrap()
+system.vm_map(mut sys,child,0x10000,mc,types.PAGE_4K*2,types.PAGE_4K*2,types.RIGHT_READ).unwrap()
+system.vm_map(mut sys,grand,0x14000,mc,types.PAGE_4K*4,types.PAGE_4K*3,types.RIGHT_READ).unwrap()
+assert system.budget_usage(sys,bgt).unwrap().0==types.PAGE_4K*7
+let removed=system.revoke_vm_cap(mut sys,child).unwrap()
+assert removed==2
+// Root mapping survives; child and grandchild mappings are gone and VRAM refunded.
+assert system.vm_mapping_count(sys,vm).unwrap()==1
+assert system.budget_usage(sys,bgt).unwrap().0==types.PAGE_4K*2
+assert system.vm_map(mut sys,grand,0x14000,mc,0,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.Revoked)
+assert queue_fence.check_invariants(sys)==0
+}
+test"24: [ATTACK P2.4] revoking MemCap cascades and immediately invalidates queue ring mapping"{
+let st=setup_basic()
+var sys=st.0
+let mc_root=st.2
+let vm=st.3
+let rwqd=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE|types.RIGHT_DERIVE
+let mc_sub=system.derive_mem_cap(mut sys,mc_root,0,types.PAGE_4K*8,rwqd).unwrap()
+let mc_leaf=system.derive_mem_cap(mut sys,mc_sub,0,types.PAGE_4K*4,types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE).unwrap()
+system.vm_map(mut sys,vm,0x10000,mc_leaf,0,types.PAGE_4K*2,types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE).unwrap()
+system.vm_map(mut sys,vm,0x20000,mc_root,types.PAGE_4K*8,types.PAGE_4K*2,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xC0002000,8,4).unwrap()
+// Revoke mc_sub -> cascades to mc_leaf -> drops ring mapping at 0x10000.
+let removed=system.revoke_mem_cap(mut sys,mc_sub).unwrap()
+assert removed==1
+assert system.validate_mem_cap(sys,mc_leaf)==err(types.GpuError.Revoked)
+// Queue submit must fail because its ring buffer is no longer mapped!
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd(0x20000,types.PAGE_4K,types.RIGHT_READ,0xC0002000))==err(types.GpuError.WrongVm)
+assert queue_fence.check_invariants(sys)==0
+}
+test"25: [ATTACK P2.5] revoking parent FenceCap cascades to derived handles and resists ABA"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+let f1=queue_fence.fence_create(mut sys,vm).unwrap()
+let f1_child=queue_fence.fence_derive(mut sys,f1,types.FENCE_RIGHT_SIGNAL|types.FENCE_RIGHT_DERIVE).unwrap()
+let f1_grand=queue_fence.fence_derive(mut sys,f1_child,types.FENCE_RIGHT_WAIT&types.FENCE_RIGHT_SIGNAL).unwrap()
+queue_fence.fence_revoke(mut sys,f1).unwrap()
+assert queue_fence.fence_signal(mut sys,f1,1)==err(types.GpuError.Revoked)
+assert queue_fence.fence_signal(mut sys,f1_child,1)==err(types.GpuError.Revoked)
+assert queue_fence.fence_value(sys,f1_grand)==err(types.GpuError.Revoked)
+// Recycle slot with new fence -> stale f1 must fail with InvalidCap.
+let f2=queue_fence.fence_create(mut sys,vm).unwrap()
+assert f2.slot==f1.slot and f2.gen!=f1.gen
+assert queue_fence.fence_signal(mut sys,f1,1)==err(types.GpuError.InvalidCap)
+assert queue_fence.fence_signal(mut sys,f2,1).is_ok()
+assert queue_fence.check_invariants(sys)==0
+}
+test"26: [ATTACK P2.6] forged handles (negative, OOB, zero gen, Int.min/max) rejected safely"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let bad_vm1=types.GpuVmCap{slot:-1,gen:1}
+let bad_vm2=types.GpuVmCap{slot:9999,gen:1}
+let bad_vm3=types.GpuVmCap{slot:vm.slot,gen:0}
+let bad_vm4=types.GpuVmCap{slot:Int.min_value(),gen:U64.max_value()}
+let bad_vm5=types.GpuVmCap{slot:Int.max_value(),gen:1}
+assert system.vm_map(mut sys,bad_vm1,0x10000,mc,0,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.InvalidCap)
+assert system.vm_map(mut sys,bad_vm2,0x10000,mc,0,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.InvalidCap)
+assert system.vm_map(mut sys,bad_vm3,0x10000,mc,0,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.InvalidCap)
+assert system.vm_map(mut sys,bad_vm4,0x10000,mc,0,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.InvalidCap)
+assert system.vm_map(mut sys,bad_vm5,0x10000,mc,0,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.InvalidCap)
+let bad_q=types.QueueCap{slot:Int.min_value(),gen:1}
+assert queue_fence.queue_submit(mut sys,bad_q,types.make_cmd(0x10000,types.PAGE_4K,types.RIGHT_READ,0x1000))==err(types.GpuError.InvalidCap)
+let bad_f=types.FenceCap{slot:Int.max_value(),gen:1}
+assert queue_fence.fence_signal(mut sys,bad_f,1)==err(types.GpuError.InvalidCap)
+assert queue_fence.check_invariants(sys)==0
+}
+// ============================================================================
+// Category D: Security Property 3 — Monotone Rights / No Escalation (Tests 27..32)
+// ============================================================================
+test"27: [ATTACK P3.1] derive_vm_cap rejects rights escalation and high-bit injection"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+let ro_der=system.derive_vm_cap(mut sys,vm,0x10000,types.PAGE_4K*8,types.RIGHT_READ|types.RIGHT_DERIVE).unwrap()
+assert system.derive_vm_cap(mut sys,ro_der,0x10000,types.PAGE_4K*4,types.RIGHT_READ|types.RIGHT_WRITE)==err(types.GpuError.RightsEscalation)
+assert system.derive_vm_cap(mut sys,ro_der,0x10000,types.PAGE_4K*4,types.RIGHT_READ|types.RIGHT_EXEC_QUEUE)==err(types.GpuError.RightsEscalation)
+assert system.derive_vm_cap(mut sys,ro_der,0x10000,types.PAGE_4K*4,0xFFFFFFFF)==err(types.GpuError.RightsEscalation)
+assert system.derive_vm_cap(mut sys,vm,0x10000,types.PAGE_4K*4,0x80000001)==err(types.GpuError.RightsEscalation)
+assert queue_fence.check_invariants(sys)==0
+}
+test"28: [ATTACK P3.2] derive_vm_cap rejects missing RIGHT_DERIVE and range widening"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+let no_der=system.derive_vm_cap(mut sys,vm,0x20000,types.PAGE_4K*4,types.RIGHT_READ).unwrap()
+assert system.derive_vm_cap(mut sys,no_der,0x20000,types.PAGE_4K*2,types.RIGHT_READ)==err(types.GpuError.PermissionDenied)
+let narrowed=system.derive_vm_cap(mut sys,vm,0x20000,types.PAGE_4K*4,types.RIGHT_READ|types.RIGHT_DERIVE).unwrap()
+assert system.derive_vm_cap(mut sys,narrowed,0x1F000,types.PAGE_4K*4,types.RIGHT_READ)==err(types.GpuError.OutOfBounds)
+assert system.derive_vm_cap(mut sys,narrowed,0x20000,types.PAGE_4K*5,types.RIGHT_READ)==err(types.GpuError.OutOfBounds)
+assert queue_fence.check_invariants(sys)==0
+}
+test"29: [ATTACK P3.3] derive_mem_cap rejects rights escalation, missing DERIVE, and pool escape"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let ro_mc=system.derive_mem_cap(mut sys,mc,types.PAGE_4K*4,types.PAGE_4K*4,types.RIGHT_READ|types.RIGHT_DERIVE).unwrap()
+assert system.derive_mem_cap(mut sys,ro_mc,0,types.PAGE_4K*2,types.RIGHT_READ|types.RIGHT_WRITE)==err(types.GpuError.RightsEscalation)
+assert system.derive_mem_cap(mut sys,ro_mc,0,types.PAGE_4K*5,types.RIGHT_READ)==err(types.GpuError.OutOfBounds)
+assert system.derive_mem_cap(mut sys,ro_mc,types.PAGE_4K*3,types.PAGE_4K*2,types.RIGHT_READ)==err(types.GpuError.OutOfBounds)
+let leaf=system.derive_mem_cap(mut sys,ro_mc,0,types.PAGE_4K*2,types.RIGHT_READ).unwrap()
+assert system.derive_mem_cap(mut sys,leaf,0,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.PermissionDenied)
+assert queue_fence.check_invariants(sys)==0
+}
+test"30: [ATTACK P3.4] vm_map rejects rights exceeding either GpuVmCap or backing MemCap"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let ro_vm=system.derive_vm_cap(mut sys,vm,0x10000,types.PAGE_4K*8,types.RIGHT_READ).unwrap()
+let ro_mc=system.derive_mem_cap(mut sys,mc,0,types.PAGE_4K*8,types.RIGHT_READ).unwrap()
+// Full MemCap + RO VmCap -> RW map must fail.
+assert system.vm_map(mut sys,ro_vm,0x10000,mc,0,types.PAGE_4K,types.RIGHT_READ|types.RIGHT_WRITE)==err(types.GpuError.RightsEscalation)
+// Full VmCap + RO MemCap -> RW map must fail.
+assert system.vm_map(mut sys,vm,0x10000,ro_mc,0,types.PAGE_4K,types.RIGHT_READ|types.RIGHT_WRITE)==err(types.GpuError.RightsEscalation)
+// RO on both succeeds.
+system.vm_map(mut sys,ro_vm,0x10000,ro_mc,0,types.PAGE_4K,types.RIGHT_READ).unwrap()
+assert queue_fence.check_invariants(sys)==0
+}
+test"31: [ATTACK P3.5] vm_protect never escalates existing mapping rights even with root GpuVmCap"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*4,types.RIGHT_READ).unwrap()
+assert system.vm_protect(mut sys,vm,0x10000,types.PAGE_4K*4,types.RIGHT_READ|types.RIGHT_WRITE)==err(types.GpuError.RightsEscalation)
+assert system.vm_protect(mut sys,vm,0x11000,types.PAGE_4K,types.RIGHT_EXEC)==err(types.GpuError.RightsEscalation)
+// Narrowing to RIGHT_NONE is allowed, and then re-adding RIGHT_READ is rejected.
+system.vm_protect(mut sys,vm,0x11000,types.PAGE_4K,types.RIGHT_NONE).unwrap()
+assert system.vm_protect(mut sys,vm,0x11000,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.RightsEscalation)
+assert queue_fence.check_invariants(sys)==0
+}
+test"32: [ATTACK P3.6] fence_derive rejects rights escalation, high-bit injection, and missing DERIVE"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+let f=queue_fence.fence_create(mut sys,vm).unwrap()
+let wait_der=queue_fence.fence_derive(mut sys,f,types.FENCE_RIGHT_WAIT|types.FENCE_RIGHT_DERIVE).unwrap()
+assert queue_fence.fence_derive(mut sys,wait_der,types.FENCE_RIGHT_SIGNAL)==err(types.GpuError.RightsEscalation)
+assert queue_fence.fence_derive(mut sys,wait_der,0xFFFFFFFF)==err(types.GpuError.RightsEscalation)
+let wait_only=queue_fence.fence_derive(mut sys,wait_der,types.FENCE_RIGHT_WAIT).unwrap()
+assert queue_fence.fence_derive(mut sys,wait_only,types.FENCE_RIGHT_WAIT)==err(types.GpuError.PermissionDenied)
+assert queue_fence.check_invariants(sys)==0
+}
+// ============================================================================
+// Category E: Security Property 4 — Hostile Inputs, 2^64 Boundary, U32 Wrap (Tests 33..44)
+// ============================================================================
+test"33: [HOSTILE P4.1] vm_map U64 wrap-around near 2^64 rejected with Overflow"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*16,2,8).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*16).unwrap().1
+let top:U64=0xFFFFFFFFFFFFF000
+let vm=system.create_vm(mut sys,bgt,types.PAGE_4K,top).unwrap()
+assert system.vm_map(mut sys,vm,top,mc,0,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.Overflow)
+assert system.vm_map(mut sys,vm,top.wrap_sub(types.PAGE_4K),mc,0,types.PAGE_4K*2,types.RIGHT_READ)==err(types.GpuError.Overflow)
+assert system.vm_map(mut sys,vm,0x10000,mc,0,top,types.RIGHT_READ)==err(types.GpuError.Overflow)
+assert queue_fence.check_invariants(sys)==0
+}
+test"34: [HOSTILE P4.2] vm_map backing offset U64 wrap-around rejected with Overflow"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let top:U64=0xFFFFFFFFFFFFF000
+assert system.vm_map(mut sys,vm,0x10000,mc,top,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.Overflow)
+assert system.vm_map(mut sys,vm,0x10000,mc,top.wrap_sub(types.PAGE_4K),types.PAGE_4K*2,types.RIGHT_READ)==err(types.GpuError.Overflow)
+assert queue_fence.check_invariants(sys)==0
+}
+test"35: [HOSTILE P4.3] valid mapping immediately below 2^64 boundary succeeds without trap"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*16,2,8).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*16).unwrap().1
+let top:U64=0xFFFFFFFFFFFFF000
+let vm=system.create_vm(mut sys,bgt,types.PAGE_4K,top).unwrap()
+let high_va=top.wrap_sub(types.PAGE_4K*2)
+system.vm_map(mut sys,vm,high_va,mc,0,types.PAGE_4K*2,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+assert system.vm_mapping_count(sys,vm).unwrap()==1
+assert system.vm_unmap(mut sys,vm,high_va,types.PAGE_4K*2).unwrap()==types.PAGE_4K*2
+assert queue_fence.check_invariants(sys)==0
+}
+test"36: [HOSTILE P4.4] derive_vm_cap and derive_mem_cap overflow near 2^64 rejected"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let top:U64=0xFFFFFFFFFFFFF000
+assert system.derive_vm_cap(mut sys,vm,top,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.Overflow)
+assert system.derive_mem_cap(mut sys,mc,top,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.Overflow)
+assert system.derive_vm_cap(mut sys,vm,0x10000,0,types.RIGHT_READ)==err(types.GpuError.InvalidArg)
+assert system.derive_mem_cap(mut sys,mc,0,0,types.RIGHT_READ)==err(types.GpuError.InvalidArg)
+assert queue_fence.check_invariants(sys)==0
+}
+test"37: [HOSTILE P4.5] unaligned and zero-length inputs rejected across map/unmap/protect/pool"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+assert system.create_pool(mut sys,0)==err(types.GpuError.InvalidArg)
+assert system.create_pool(mut sys,4097)==err(types.GpuError.Unaligned)
+assert system.vm_map(mut sys,vm,0x10001,mc,0,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.Unaligned)
+assert system.vm_map(mut sys,vm,0x10000,mc,1,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.Unaligned)
+assert system.vm_map(mut sys,vm,0x10000,mc,0,100,types.RIGHT_READ)==err(types.GpuError.Unaligned)
+assert system.vm_map(mut sys,vm,0x10000,mc,0,0,types.RIGHT_READ)==err(types.GpuError.InvalidArg)
+assert system.vm_unmap(mut sys,vm,0x10001,types.PAGE_4K)==err(types.GpuError.Unaligned)
+assert system.vm_unmap(mut sys,vm,0x10000,0)==err(types.GpuError.InvalidArg)
+assert system.vm_protect(mut sys,vm,0x10001,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.Unaligned)
+assert system.vm_protect(mut sys,vm,0x10000,0,types.RIGHT_READ)==err(types.GpuError.InvalidArg)
+assert queue_fence.check_invariants(sys)==0
+}
+test"38: [HOSTILE P4.6] vm_unmap and vm_protect overflow near 2^64 rejected"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+let top:U64=0xFFFFFFFFFFFFF000
+assert system.vm_unmap(mut sys,vm,top,types.PAGE_4K)==err(types.GpuError.Overflow)
+assert system.vm_protect(mut sys,vm,top,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.Overflow)
+assert queue_fence.check_invariants(sys)==0
+}
+test"39: [HOSTILE P4.7] queue_submit with overflowing target_va + target_len or zero len rejected"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xD1000000,8,4).unwrap()
+let ov_cmd=types.make_cmd(U64.max_value(),16,types.RIGHT_READ,0xD1000000)
+assert queue_fence.queue_submit(mut sys,q,ov_cmd)==err(types.GpuError.Overflow)
+let zero_cmd=types.make_cmd(0x10000,0,types.RIGHT_READ,0xD1000000)
+assert queue_fence.queue_submit(mut sys,q,zero_cmd)==err(types.GpuError.InvalidArg)
+let bad_rights=types.make_cmd(0x10000,64,0,0xD1000000)
+assert queue_fence.queue_submit(mut sys,q,bad_rights)==err(types.GpuError.InvalidArg)
+let hi_rights=types.make_cmd(0x10000,64,0x80000001,0xD1000000)
+assert queue_fence.queue_submit(mut sys,q,hi_rights)==err(types.GpuError.InvalidArg)
+assert queue_fence.check_invariants(sys)==0
+}
+test"40: [HOSTILE P4.8] fence_wait rejects infinite timeout and tick overflow"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+let f=queue_fence.fence_create(mut sys,vm).unwrap()
+assert queue_fence.fence_wait(sys,f,1,U64.max_value(),0)==err(types.GpuError.InvalidArg)
+assert queue_fence.fence_wait(sys,f,1,types.MAX_FENCE_TIMEOUT_TICKS.wrap_add(1),0)==err(types.GpuError.InvalidArg)
+assert queue_fence.fence_wait(sys,f,1,100,U64.max_value().wrap_sub(50))==err(types.GpuError.Overflow)
+assert queue_fence.check_invariants(sys)==0
+}
+test"41: [HOSTILE P4.9] checked U64 arithmetic helpers never panic on extremes"{
+let max=U64.max_value()
+assert types.checked_add_u64(max,0)==some(max)
+assert types.checked_add_u64(max,1)==none
+assert types.checked_sub_u64(0,1)==none
+assert types.checked_sub_u64(max,max)==some(0)
+assert types.checked_mul_u64(max,0)==some(0)
+assert types.checked_mul_u64(max,1)==some(max)
+assert types.checked_mul_u64(max,2)==none
+assert types.checked_mul_u64(0x100000000,0x100000000)==none
+assert types.page_ceil(0)==some(0)
+assert types.page_ceil(1)==some(4096)
+assert types.page_ceil(max)==none
+}
+test"42: [HOSTILE P4.10] QueueCap U32 head/tail wrap-around across 0xFFFFFFFF -> 0"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xD2000000,8,6).unwrap()
+let f=queue_fence.fence_create(mut sys,vm).unwrap()
+queue_fence.queue_seek_empty_counters(mut sys,q,0xFFFFFFFD).unwrap()
+var i=0
+while i<6{
+let cmd=types.make_cmd_with_fence(0x10000,64,types.RIGHT_READ,0xD2000000,f,types.int_to_u64(i+1))
+let _t=queue_fence.queue_submit(mut sys,q,cmd).unwrap()
+i+=1
+}
+let c1=queue_fence.queue_counters(sys,q).unwrap()
+assert c1.0==0xFFFFFFFD and c1.1==3 and c1.2==6
+assert types.ring_used_u32(c1.0,c1.1)==6
+// 7th submit hits max_pending=6 -> QueueFull.
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd(0x10000,64,types.RIGHT_READ,0xD2000000))==err(types.GpuError.QueueFull)
+// Complete all 6 across the U32 wrap boundary.
+i=0
+while i<6{
+let _h=queue_fence.queue_complete_one(mut sys,q).unwrap()
+i+=1
+}
+let c2=queue_fence.queue_counters(sys,q).unwrap()
+assert c2.0==3 and c2.1==3 and c2.2==0
+assert queue_fence.fence_value(sys,f).unwrap()==6
+assert queue_fence.check_invariants(sys)==0
+}
+test"43: [HOSTILE P4.11] queue_create rejects invalid ring sizes, capacities, and doorbells"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*4,rwq).unwrap()
+// Non-power-of-two ring_len (3 pages)
+assert queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*3,0xD3000000,8,4)==err(types.GpuError.InvalidArg)
+// Zero ring_len
+assert queue_fence.queue_create(mut sys,vm,0x10000,0,0xD3000000,8,4)==err(types.GpuError.InvalidArg)
+// Zero doorbell
+assert queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0,8,4)==err(types.GpuError.InvalidArg)
+// Unaligned doorbell
+assert queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xD3000004,8,4)==err(types.GpuError.Unaligned)
+// Non-power-of-two capacity_slots
+assert queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xD3000000,6,4)==err(types.GpuError.InvalidArg)
+// max_pending > capacity_slots or <= 0
+assert queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xD3000000,4,5)==err(types.GpuError.InvalidArg)
+assert queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xD3000000,4,0)==err(types.GpuError.InvalidArg)
+// Exceeding MAX_QUEUE_RING_SLOTS
+assert queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xD3000000,128,4)==err(types.GpuError.InvalidArg)
+assert queue_fence.check_invariants(sys)==0
+}
+test"44: [HOSTILE P4.12] create_vm and create_budget reject hostile limits"{
+var sys=system.new_system(types.default_limits()).unwrap()
+assert system.create_budget(mut sys,4097,1,1)==err(types.GpuError.Unaligned)
+assert system.create_budget(mut sys,4096,-1,1)==err(types.GpuError.InvalidArg)
+assert system.create_budget(mut sys,4096,1,-1)==err(types.GpuError.InvalidArg)
+let bgt=system.create_budget(mut sys,4096,1,1).unwrap()
+assert system.create_vm(mut sys,bgt,0x1001,0x2000)==err(types.GpuError.Unaligned)
+assert system.create_vm(mut sys,bgt,0x2000,0x2000)==err(types.GpuError.InvalidArg)
+assert system.create_vm(mut sys,bgt,0x3000,0x2000)==err(types.GpuError.InvalidArg)
+assert queue_fence.check_invariants(sys)==0
+}
+// ============================================================================
+// Category F: Doorbell, Quota, Fence, Reset & Edge Cases (Tests 45..62)
+// ============================================================================
+test"45: doorbell binding rejects wrong doorbell page on submit"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xF1000000,8,4).unwrap()
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd(0x10000,64,types.RIGHT_READ,0xF1001000))==err(types.GpuError.WrongDoorbell)
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd(0x10000,64,types.RIGHT_READ,0))==err(types.GpuError.WrongDoorbell)
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd(0x10000,64,types.RIGHT_READ,0xF1000000)).is_ok()
+assert queue_fence.check_invariants(sys)==0
+}
+test"46: duplicate doorbell page rejected for active queue, allowed after revoke"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*4,rwq).unwrap()
+let q1=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xF2000000,8,4).unwrap()
+assert queue_fence.queue_create(mut sys,vm,0x12000,types.PAGE_4K*2,0xF2000000,8,4)==err(types.GpuError.WrongDoorbell)
+queue_fence.queue_revoke(mut sys,q1).unwrap()
+let q2=queue_fence.queue_create(mut sys,vm,0x12000,types.PAGE_4K*2,0xF2000000,8,4).unwrap()
+assert queue_fence.queue_state(sys,q2).unwrap()==types.QueueState.Active
+assert queue_fence.check_invariants(sys)==0
+}
+test"47: queue_create requires RIGHT_EXEC_QUEUE on GpuVmCap and on ring mapping"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+// Mapping without EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+assert queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xF3000000,8,4)==err(types.GpuError.PermissionDenied)
+// Mapping with EXEC_QUEUE, but derived VmCap lacks EXEC_QUEUE
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x20000,mc,types.PAGE_4K*2,types.PAGE_4K*2,rwq).unwrap()
+let rw_cap=system.derive_vm_cap(mut sys,vm,0x20000,types.PAGE_4K*4,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+assert queue_fence.queue_create(mut sys,rw_cap,0x20000,types.PAGE_4K*2,0xF3000000,8,4)==err(types.GpuError.PermissionDenied)
+assert queue_fence.check_invariants(sys)==0
+}
+test"48: narrowing ring mapping rights via vm_protect blocks subsequent queue_submit"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+system.vm_map(mut sys,vm,0x20000,mc,types.PAGE_4K*2,types.PAGE_4K,types.RIGHT_READ).unwrap()
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xF4000000,8,4).unwrap()
+// Strip EXEC_QUEUE from ring mapping.
+system.vm_protect(mut sys,vm,0x10000,types.PAGE_4K*2,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd(0x20000,64,types.RIGHT_READ,0xF4000000))==err(types.GpuError.PermissionDenied)
+assert queue_fence.check_invariants(sys)==0
+}
+test"49: unmapping ring buffer blocks subsequent queue_submit"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+system.vm_map(mut sys,vm,0x20000,mc,types.PAGE_4K*2,types.PAGE_4K,types.RIGHT_READ).unwrap()
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xF5000000,8,4).unwrap()
+let _u=system.vm_unmap(mut sys,vm,0x11000,types.PAGE_4K).unwrap()
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd(0x20000,64,types.RIGHT_READ,0xF5000000))==err(types.GpuError.WrongVm)
+assert queue_fence.check_invariants(sys)==0
+}
+test"50: GpuBudgetCap enforces VRAM quota and returns Err(Quota)"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*4,2,8).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*16).unwrap().1
+let vm=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*3,types.RIGHT_READ).unwrap()
+assert system.vm_map(mut sys,vm,0x20000,mc,types.PAGE_4K*3,types.PAGE_4K*2,types.RIGHT_READ)==err(types.GpuError.Quota)
+system.vm_map(mut sys,vm,0x20000,mc,types.PAGE_4K*3,types.PAGE_4K,types.RIGHT_READ).unwrap()
+assert system.budget_usage(sys,bgt).unwrap().0==types.PAGE_4K*4
+assert queue_fence.check_invariants(sys)==0
+}
+test"51: GpuBudgetCap enforces queue count quota and refunds on revoke"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*16,2,8).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*16).unwrap().1
+let vm=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*6,rwq).unwrap()
+let q1=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xF6000000,4,2).unwrap()
+let _q2=queue_fence.queue_create(mut sys,vm,0x12000,types.PAGE_4K*2,0xF6001000,4,2).unwrap()
+assert queue_fence.queue_create(mut sys,vm,0x14000,types.PAGE_4K*2,0xF6002000,4,2)==err(types.GpuError.Quota)
+queue_fence.queue_revoke(mut sys,q1).unwrap()
+let _q3=queue_fence.queue_create(mut sys,vm,0x14000,types.PAGE_4K*2,0xF6002000,4,2).unwrap()
+assert system.budget_usage(sys,bgt).unwrap().1==2
+assert queue_fence.check_invariants(sys)==0
+}
+test"52: GpuBudgetCap enforces shared pending jobs quota across multiple queues"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*16,4,3).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*16).unwrap().1
+let vm=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*4,rwq).unwrap()
+let q1=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xF7000000,8,4).unwrap()
+let q2=queue_fence.queue_create(mut sys,vm,0x12000,types.PAGE_4K*2,0xF7001000,8,4).unwrap()
+let _a=queue_fence.queue_submit(mut sys,q1,types.make_cmd(0x10000,64,types.RIGHT_READ,0xF7000000)).unwrap()
+let _b=queue_fence.queue_submit(mut sys,q1,types.make_cmd(0x10000,64,types.RIGHT_READ,0xF7000000)).unwrap()
+let _c=queue_fence.queue_submit(mut sys,q2,types.make_cmd(0x12000,64,types.RIGHT_READ,0xF7001000)).unwrap()
+// 4th pending job across budget must fail with Quota (even though q2 has per-queue room!).
+assert queue_fence.queue_submit(mut sys,q2,types.make_cmd(0x12000,64,types.RIGHT_READ,0xF7001000))==err(types.GpuError.Quota)
+// Revoking q1 refunds its 2 pending jobs immediately.
+queue_fence.queue_revoke(mut sys,q1).unwrap()
+assert system.budget_usage(sys,bgt).unwrap().2==1
+assert queue_fence.queue_submit(mut sys,q2,types.make_cmd(0x12000,64,types.RIGHT_READ,0xF7001000)).is_ok()
+assert queue_fence.check_invariants(sys)==0
+}
+test"53: FenceCap rejects timeline regression (zero, duplicate, backward)"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+let f=queue_fence.fence_create(mut sys,vm).unwrap()
+assert queue_fence.fence_signal(mut sys,f,0)==err(types.GpuError.TimelineRegression)
+queue_fence.fence_signal(mut sys,f,100).unwrap()
+assert queue_fence.fence_signal(mut sys,f,100)==err(types.GpuError.TimelineRegression)
+assert queue_fence.fence_signal(mut sys,f,99)==err(types.GpuError.TimelineRegression)
+assert queue_fence.fence_signal(mut sys,f,0)==err(types.GpuError.TimelineRegression)
+queue_fence.fence_signal(mut sys,f,U64.max_value()).unwrap()
+assert queue_fence.fence_signal(mut sys,f,U64.max_value())==err(types.GpuError.TimelineRegression)
+assert queue_fence.check_invariants(sys)==0
+}
+test"54: queue_submit rejects command with regressing fence value or wait-only fence"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xF8000000,8,4).unwrap()
+let f=queue_fence.fence_create(mut sys,vm).unwrap()
+queue_fence.fence_signal(mut sys,f,10).unwrap()
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd_with_fence(0x10000,64,types.RIGHT_READ,0xF8000000,f,10))==err(types.GpuError.TimelineRegression)
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd_with_fence(0x10000,64,types.RIGHT_READ,0xF8000000,f,5))==err(types.GpuError.TimelineRegression)
+let wait_only=queue_fence.fence_derive(mut sys,f,types.FENCE_RIGHT_WAIT).unwrap()
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd_with_fence(0x10000,64,types.RIGHT_READ,0xF8000000,wait_only,11))==err(types.GpuError.PermissionDenied)
+assert queue_fence.check_invariants(sys)==0
+}
+test"55: command targeting read-only mapping fails for RIGHT_WRITE, succeeds for RIGHT_READ"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+system.vm_map(mut sys,vm,0x20000,mc,types.PAGE_4K*2,types.PAGE_4K,types.RIGHT_READ).unwrap()
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xF9000000,8,4).unwrap()
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd(0x20000,64,types.RIGHT_WRITE,0xF9000000))==err(types.GpuError.PermissionDenied)
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd(0x20000,64,types.RIGHT_EXEC,0xF9000000))==err(types.GpuError.PermissionDenied)
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd(0x20000,64,types.RIGHT_READ,0xF9000000)).is_ok()
+assert queue_fence.check_invariants(sys)==0
+}
+test"56: backing pool bounds enforced when mapping beyond pool size"{
+var sys=system.new_system(types.default_limits()).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*16,2,8).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*4).unwrap().1
+let vm=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+assert system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*5,types.RIGHT_READ)==err(types.GpuError.OutOfBounds)
+assert system.vm_map(mut sys,vm,0x10000,mc,types.PAGE_4K*3,types.PAGE_4K*2,types.RIGHT_READ)==err(types.GpuError.OutOfBounds)
+assert system.vm_map(mut sys,vm,0x10000,mc,types.PAGE_4K*4,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.OutOfBounds)
+system.vm_map(mut sys,vm,0x10000,mc,types.PAGE_4K*3,types.PAGE_4K,types.RIGHT_READ).unwrap()
+assert queue_fence.check_invariants(sys)==0
+}
+test"57: multiple queues and multiple fences on one VM all killed/errored by gpu_reset"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*6,rwq).unwrap()
+let q1=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xFA000000,8,4).unwrap()
+let q2=queue_fence.queue_create(mut sys,vm,0x12000,types.PAGE_4K*2,0xFA001000,8,4).unwrap()
+let q3=queue_fence.queue_create(mut sys,vm,0x14000,types.PAGE_4K*2,0xFA002000,8,4).unwrap()
+let f1=queue_fence.fence_create(mut sys,vm).unwrap()
+let f2=queue_fence.fence_create(mut sys,vm).unwrap()
+let res=queue_fence.gpu_reset(mut sys,vm).unwrap()
+assert res.0==3 and res.1==2 and res.2==1
+assert queue_fence.queue_state(sys,q1).unwrap()==types.QueueState.Dead
+assert queue_fence.queue_state(sys,q2).unwrap()==types.QueueState.Dead
+assert queue_fence.queue_state(sys,q3).unwrap()==types.QueueState.Dead
+assert queue_fence.fence_is_error(sys,f1).unwrap()==true
+assert queue_fence.fence_is_error(sys,f2).unwrap()==true
+assert queue_fence.check_invariants(sys)==0
+}
+test"58: repeated gpu_reset increments reset_epoch and stays idempotent on Dead queues"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+let _r1=queue_fence.gpu_reset(mut sys,vm).unwrap()
+let _r2=queue_fence.gpu_reset(mut sys,vm).unwrap()
+let epoch=queue_fence.gpu_vm_recover(mut sys,vm).unwrap()
+assert epoch==2
+assert queue_fence.check_invariants(sys)==0
+}
+test"59: table-full exhaustion returns TableFull cleanly without panicking"{
+var lim=types.compact_limits()
+lim.max_pools=1
+lim.max_budgets=1
+lim.max_vms=1
+lim.max_mappings=2
+lim.max_queues=1
+lim.max_fences=1
+var sys=system.new_system(lim).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*16,4,8).unwrap()
+assert system.create_budget(mut sys,types.PAGE_4K*16,4,8)==err(types.GpuError.TableFull)
+let mc=system.create_pool(mut sys,types.PAGE_4K*16).unwrap().1
+assert system.create_pool(mut sys,types.PAGE_4K*16)==err(types.GpuError.TableFull)
+let vm=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+assert system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX)==err(types.GpuError.TableFull)
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+system.vm_map(mut sys,vm,0x20000,mc,types.PAGE_4K*2,types.PAGE_4K*2,rwq).unwrap()
+assert system.vm_map(mut sys,vm,0x30000,mc,types.PAGE_4K*4,types.PAGE_4K,rwq)==err(types.GpuError.TableFull)
+let _q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xFB000000,4,2).unwrap()
+assert queue_fence.queue_create(mut sys,vm,0x20000,types.PAGE_4K*2,0xFB001000,4,2)==err(types.GpuError.TableFull)
+let _f=queue_fence.fence_create(mut sys,vm).unwrap()
+assert queue_fence.fence_create(mut sys,vm)==err(types.GpuError.TableFull)
+assert queue_fence.check_invariants(sys)==0
+}
+test"60: vm_unmap partial split fails cleanly with TableFull when mapping table is full"{
+var lim=types.compact_limits()
+lim.max_mappings=1
+var sys=system.new_system(lim).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*16,2,8).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*16).unwrap().1
+let vm=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*3,types.RIGHT_READ).unwrap()
+// Punching middle page requires 2 mappings > max_mappings=1 -> atomic TableFull!
+assert system.vm_unmap(mut sys,vm,0x11000,types.PAGE_4K)==err(types.GpuError.TableFull)
+assert system.vm_mapping_count(sys,vm).unwrap()==1
+assert system.budget_usage(sys,bgt).unwrap().0==types.PAGE_4K*3
+assert queue_fence.check_invariants(sys)==0
+}
+test"61: vm_protect partial split fails cleanly with TableFull when mapping table is full"{
+var lim=types.compact_limits()
+lim.max_mappings=1
+var sys=system.new_system(lim).unwrap()
+let bgt=system.create_budget(mut sys,types.PAGE_4K*16,2,8).unwrap()
+let mc=system.create_pool(mut sys,types.PAGE_4K*16).unwrap().1
+let vm=system.create_vm(mut sys,bgt,types.DEFAULT_VA_MIN,types.DEFAULT_VA_MAX).unwrap()
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*3,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+assert system.vm_protect(mut sys,vm,0x11000,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.TableFull)
+assert system.map_at(sys,0).rights==(types.RIGHT_READ|types.RIGHT_WRITE)
+assert queue_fence.check_invariants(sys)==0
+}
+test"62: new_system rejects zero or negative limits"{
+var lim=types.compact_limits()
+lim.max_vms=0
+assert system.new_system(lim).is_err()
+lim=types.compact_limits()
+lim.max_queues=-1
+assert system.new_system(lim).is_err()
+}
+test"63: vm_unmap on unmapped region returns 0 bytes freed without error"{
+let st=setup_basic()
+var sys=st.0
+let vm=st.3
+assert system.vm_unmap(mut sys,vm,0x80000,types.PAGE_4K*4).unwrap()==0
+assert queue_fence.check_invariants(sys)==0
+}
+test"64: queue_complete_one retires the job if the attached fence was revoked after submit"{
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xFC000000,8,4).unwrap()
+let f=queue_fence.fence_create(mut sys,vm).unwrap()
+let _t=queue_fence.queue_submit(mut sys,q,types.make_cmd_with_fence(0x10000,64,types.RIGHT_READ,0xFC000000,f,1)).unwrap()
+queue_fence.fence_revoke(mut sys,f).unwrap()
+assert queue_fence.queue_complete_one(mut sys,q)==err(types.GpuError.FenceSignalFailed)
+assert queue_fence.queue_counters(sys,q).unwrap().2==0
+assert queue_fence.check_invariants(sys)==0
+}
+// ============================================================================
+// Pending jobs keep their mappings, and queued fence values count
+// ============================================================================
+// Ring at 0x10000 (from `mc`), target page at 0x20000, one queued write that signals `f` with 1.
+fn setup_job()->(system.GpuCapSystem,types.BudgetCap,types.MemCap,types.GpuVmCap,types.QueueCap,types.FenceCap){
+let st=setup_basic()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+system.vm_map(mut sys,vm,0x10000,mc,0,types.PAGE_4K*2,rwq).unwrap()
+system.vm_map(mut sys,vm,0x20000,mc,types.PAGE_4K*2,types.PAGE_4K*2,types.RIGHT_READ|types.RIGHT_WRITE).unwrap()
+let q=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xAB000000,8,4).unwrap()
+let f=queue_fence.fence_create(mut sys,vm).unwrap()
+let _t=queue_fence.queue_submit(mut sys,q,types.make_cmd_with_fence(0x20000,types.PAGE_4K,types.RIGHT_WRITE,0xAB000000,f,1)).unwrap()
+(sys,st.1,mc,vm,q,f)
+}
+test"66: vm_unmap and vm_protect refuse a range a queued job still needs"{
+let st=setup_job()
+var sys=st.0
+let vm=st.3
+let q=st.4
+assert system.vm_unmap(mut sys,vm,0x20000,types.PAGE_4K)==err(types.GpuError.Busy)
+assert system.vm_unmap(mut sys,vm,0x10000,types.PAGE_4K)==err(types.GpuError.Busy)
+assert system.vm_protect(mut sys,vm,0x20000,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.Busy)
+assert system.vm_protect(mut sys,vm,0x10000,types.PAGE_4K,types.RIGHT_READ)==err(types.GpuError.Busy)
+// Narrowing that keeps what the job needs, and the page next to the target, are free.
+system.vm_protect(mut sys,vm,0x20000,types.PAGE_4K,types.RIGHT_WRITE).unwrap()
+assert system.vm_unmap(mut sys,vm,0x21000,types.PAGE_4K).unwrap()==types.PAGE_4K
+assert queue_fence.check_invariants(sys)==0
+let _h=queue_fence.queue_complete_one(mut sys,q).unwrap()
+assert system.vm_unmap(mut sys,vm,0x20000,types.PAGE_4K).unwrap()==types.PAGE_4K
+assert queue_fence.check_invariants(sys)==0
+}
+test"67: revoking a MemCap under a queued job kills the queue and errors its fence"{
+let st=setup_job()
+var sys=st.0
+let bgt=st.1
+let mc=st.2
+let q=st.4
+let f=st.5
+assert system.revoke_mem_cap(mut sys,mc).unwrap()==2
+assert queue_fence.queue_state(sys,q).unwrap()==types.QueueState.Dead
+assert queue_fence.queue_counters(sys,q).unwrap().2==0
+assert queue_fence.fence_is_error(sys,f).unwrap()
+let u=system.budget_usage(sys,bgt).unwrap()
+assert u.0==0 and u.1==0 and u.2==0
+assert queue_fence.check_invariants(sys)==0
+}
+test"68: revoking a GpuVmCap under a queued job kills the queue; a queue without jobs stays"{
+let st=setup_job()
+var sys=st.0
+let mc=st.2
+let vm=st.3
+let q=st.4
+let sub=system.derive_vm_cap(mut sys,vm,0x40000,types.PAGE_4K*4,types.RIGHT_READ).unwrap()
+system.vm_map(mut sys,sub,0x40000,mc,types.PAGE_4K*8,types.PAGE_4K,types.RIGHT_READ).unwrap()
+let _t=queue_fence.queue_submit(mut sys,q,types.make_cmd(0x40000,64,types.RIGHT_READ,0xAB000000)).unwrap()
+let idle=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xAB001000,8,4).unwrap()
+assert system.revoke_vm_cap(mut sys,sub).unwrap()==1
+assert queue_fence.queue_state(sys,q).unwrap()==types.QueueState.Dead
+assert queue_fence.queue_state(sys,idle).unwrap()==types.QueueState.Active
+assert queue_fence.check_invariants(sys)==0
+}
+test"69: a signal value must pass the values already queued, also through a derived FenceCap"{
+let st=setup_job()
+var sys=st.0
+let q=st.4
+let f=st.5
+let other=queue_fence.fence_derive(mut sys,f,types.FENCE_RIGHT_SIGNAL).unwrap()
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd_with_fence(0x20000,64,types.RIGHT_READ,0xAB000000,f,1))==err(types.GpuError.TimelineRegression)
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd_with_fence(0x20000,64,types.RIGHT_READ,0xAB000000,other,1))==err(types.GpuError.TimelineRegression)
+assert queue_fence.queue_submit(mut sys,q,types.make_cmd_with_fence(0x20000,64,types.RIGHT_READ,0xAB000000,other,2)).is_ok()
+assert queue_fence.check_invariants(sys)==0
+}
+test"70: a fence with a queued signal takes none from another queue"{
+let st=setup_job()
+var sys=st.0
+let vm=st.3
+let q=st.4
+let f=st.5
+let q2=queue_fence.queue_create(mut sys,vm,0x10000,types.PAGE_4K*2,0xAB001000,8,4).unwrap()
+let cmd=types.make_cmd_with_fence(0x20000,64,types.RIGHT_READ,0xAB001000,f,9)
+assert queue_fence.queue_submit(mut sys,q2,cmd)==err(types.GpuError.Busy)
+let _h=queue_fence.queue_complete_one(mut sys,q).unwrap()
+assert queue_fence.queue_submit(mut sys,q2,cmd).is_ok()
+assert queue_fence.check_invariants(sys)==0
+}
+test"71: a completion that cannot signal retires the job and says so"{
+let st=setup_job()
+var sys=st.0
+let bgt=st.1
+let q=st.4
+let f=st.5
+queue_fence.fence_signal(mut sys,f,5).unwrap()
+assert queue_fence.queue_complete_one(mut sys,q)==err(types.GpuError.FenceSignalFailed)
+assert queue_fence.queue_counters(sys,q).unwrap().2==0
+assert system.budget_usage(sys,bgt).unwrap().2==0
+assert queue_fence.fence_value(sys,f).unwrap()==5
+assert queue_fence.check_invariants(sys)==0
+}
+// ============================================================================
+// Category G: 10,000-Step Randomized Invariant Fuzz Test (Test 65)
+// ============================================================================
+test"65: 10,000-step randomized Cap-GPU state-machine preserves all invariants at every step"{
+var sys=system.new_system(types.compact_limits()).unwrap()
+let bgt0=system.create_budget(mut sys,types.PAGE_4K*12,3,8).unwrap()
+let bgt1=system.create_budget(mut sys,types.PAGE_4K*12,3,8).unwrap()
+let mc0=system.create_pool(mut sys,types.PAGE_4K*16).unwrap().1
+let mc1=system.create_pool(mut sys,types.PAGE_4K*16).unwrap().1
+let vm0=system.create_vm(mut sys,bgt0,0x10000,0x30000).unwrap()
+let vm1=system.create_vm(mut sys,bgt1,0x10000,0x30000).unwrap()
+var vm_caps:List[types.GpuVmCap]=[vm0,vm1]
+var mem_caps:List[types.MemCap]=[mc0,mc1]
+var queues:List[types.QueueCap]=[]
+var q_dbs:List[U64]=[]
+var fences:List[types.FenceCap]=[]
+var f_next_val:List[U64]=[]
+var seed:U64=0x6770755F63617073
+var step=0
+var ops_ok=0
+var busy=0
+var killed=0
+var fenced=0
+while step<10000{
+seed=seed^(seed>>12)
+seed=seed^(seed<<25)
+seed=seed^(seed>>27)
+let r=seed.wrap_mul(0x2545F4914F6CDD1D)
+let op=(r%14).to[Int]()
+let vidx=((r>>8)%2).to[Int]()
+let root_vm=if vidx==0{vm0}else{vm1}
+let root_mc=if vidx==0{mc0}else{mc1}
+let page_off=((r>>12)%28).to[U64]()
+let va=(0x10000).to[U64]().wrap_add(page_off.wrap_mul(types.PAGE_4K))
+let pages=(((r>>20)%4)+1).to[U64]()
+let len=pages.wrap_mul(types.PAGE_4K)
+let pool_off=(((r>>24)%12).to[U64]()).wrap_mul(types.PAGE_4K)
+let rights=types.u64_to_u32_low((r>>28)&31)
+if op==0{
+// Map using root or a derived vm_cap / mem_cap
+let vc=vm_caps[((r>>36)%vm_caps.len().to[U64]()).to[Int]()]
+let mc=mem_caps[((r>>42)%mem_caps.len().to[U64]()).to[Int]()]
+if system.vm_map(mut sys,vc,va,mc,pool_off,len,rights).is_ok(){
+ops_ok+=1
+}
+}else if op==1{
+// Unmap
+let vc=vm_caps[((r>>36)%vm_caps.len().to[U64]()).to[Int]()]
+match system.vm_unmap(mut sys,vc,va,len){
+ok(_)=>ops_ok+=1
+err(e)=>if e==types.GpuError.Busy{
+busy+=1
+}
+}
+}else if op==2{
+// Protect (monotone narrow or attempted escalation)
+let vc=vm_caps[((r>>36)%vm_caps.len().to[U64]()).to[Int]()]
+if system.vm_protect(mut sys,vc,va,len,rights).is_ok(){
+ops_ok+=1
+}
+}else if op==3{
+// Derive GpuVmCap
+if vm_caps.len()<16{
+let parent=vm_caps[((r>>36)%vm_caps.len().to[U64]()).to[Int]()]
+match system.derive_vm_cap(mut sys,parent,va,len,rights){
+ok(c)=>{
+vm_caps.push(c)
+ops_ok+=1
+}
+err(_)=>{}
+}
+}
+}else if op==4{
+// Revoke a derived GpuVmCap (never revoke roots at index 0,1)
+if vm_caps.len()>2{
+let ci=2+(((r>>36)%(vm_caps.len()-2).to[U64]()).to[Int]())
+let dead=dead_queues(sys,queues)
+let _=system.revoke_vm_cap(mut sys,vm_caps[ci])
+killed+=dead_queues(sys,queues)-dead
+vm_caps.remove(ci)
+ops_ok+=1
+}
+}else if op==5{
+// Derive MemCap
+if mem_caps.len()<12{
+let parent=mem_caps[((r>>36)%mem_caps.len().to[U64]()).to[Int]()]
+match system.derive_mem_cap(mut sys,parent,pool_off,len,rights){
+ok(c)=>{
+mem_caps.push(c)
+ops_ok+=1
+}
+err(_)=>{}
+}
+}
+}else if op==6{
+// Revoke a derived MemCap (keep roots 0,1)
+if mem_caps.len()>2{
+let ci=2+(((r>>36)%(mem_caps.len()-2).to[U64]()).to[Int]())
+let dead=dead_queues(sys,queues)
+let _=system.revoke_mem_cap(mut sys,mem_caps[ci])
+killed+=dead_queues(sys,queues)-dead
+mem_caps.remove(ci)
+ops_ok+=1
+}
+}else if op==7{
+// Create queue (ensure ring mapped first on root_vm half the time so queues get exercised)
+let rwq=types.RIGHT_READ|types.RIGHT_WRITE|types.RIGHT_EXEC_QUEUE
+let _=system.vm_map(mut sys,root_vm,0x10000,root_mc,0,types.PAGE_4K*2,rwq)
+let db=(0xE0000000).to[U64]().wrap_add((((r>>36)%8).to[U64]()).wrap_mul(types.PAGE_4K))
+match queue_fence.queue_create(mut sys,root_vm,0x10000,types.PAGE_4K*2,db,4,3){
+ok(q)=>{
+if queues.len()<12{
+queues.push(q)
+q_dbs.push(db)
+}
+ops_ok+=1
+}
+err(_)=>{}
+}
+}else if op==8{
+// Submit to queue (with occasional wrong doorbell or cross-VM VA)
+if not queues.is_empty(){
+let qi=active_from(sys,queues,((r>>36)%queues.len().to[U64]()).to[Int]())
+let db=if((r>>44)&3)==0{0xDEAD0000}else{q_dbs[qi]}
+let req=types.u64_to_u32_low(((r>>48)&7)+1)
+// Half of the commands aim at a live mapping with a right it has, so that jobs do queue up.
+var target=va
+var need=req
+if sys.map_count>0 and((r>>51)&1)==0{
+let m=system.map_at(sys,((r>>56)%sys.map_count.to[U64]()).to[Int]())
+if m.rights!=0{
+target=m.start
+need=m.rights&(~m.rights).wrap_add(1)
+}
+}
+var cmd=types.make_cmd(target,types.PAGE_4K,need,db)
+if not fences.is_empty()and((r>>52)&1)==0{
+let fi=((r>>53)%fences.len().to[U64]()).to[Int]()
+cmd=types.make_cmd_with_fence(target,types.PAGE_4K,need,db,fences[fi],f_next_val[fi])
+}
+if queue_fence.queue_submit(mut sys,queues[qi],cmd).is_ok(){
+ops_ok+=1
+if cmd.has_fence{
+fenced+=1
+// The next value handed out passes the queued one.
+for fi in 0..fences.len(){
+if fences[fi]==cmd.signal_fence{
+f_next_val[fi]=cmd.signal_value.wrap_add(1)
+}
+}
+}
+}
+}
+}else if op==9{
+// Complete one job on a queue
+if not queues.is_empty(){
+let qi=((r>>36)%queues.len().to[U64]()).to[Int]()
+if queue_fence.queue_complete_one(mut sys,queues[qi]).is_ok(){
+ops_ok+=1
+}
+}
+}else if op==10{
+// Revoke a queue
+if not queues.is_empty(){
+let qi=((r>>36)%queues.len().to[U64]()).to[Int]()
+let _=queue_fence.queue_revoke(mut sys,queues[qi])
+queues.remove(qi)
+q_dbs.remove(qi)
+ops_ok+=1
+}
+}else if op==11{
+// Fence create / signal / wait
+if fences.len()<8 and((r>>36)&1)==0{
+match queue_fence.fence_create(mut sys,root_vm){
+ok(f)=>{
+fences.push(f)
+f_next_val.push(1)
+ops_ok+=1
+}
+err(_)=>{}
+}
+}else if not fences.is_empty(){
+let fi=((r>>40)%fences.len().to[U64]()).to[Int]()
+let val=f_next_val[fi]
+if queue_fence.fence_signal(mut sys,fences[fi],val).is_ok(){
+f_next_val[fi]=val.wrap_add(1)
+ops_ok+=1
+}
+let _w=queue_fence.fence_wait(sys,fences[fi],val,100,types.int_to_u64(step))
+}
+}else if op==13{
+// A job on a mapping made through a new MemCap, so that revoking that cap meets a queued job.
+if not queues.is_empty()and mem_caps.len()<12{
+let qi=active_from(sys,queues,((r>>36)%queues.len().to[U64]()).to[Int]())
+let vm=if sys.q_vm_slot.at(queues[qi].slot,-1)==0{vm0}else{vm1}
+match system.derive_mem_cap(mut sys,root_mc,pool_off,types.PAGE_4K,types.RIGHT_READ){
+ok(mc)=>{
+mem_caps.push(mc)
+if system.vm_map(mut sys,vm,va,mc,0,types.PAGE_4K,types.RIGHT_READ).is_ok(){
+let cmd=types.make_cmd(va,types.PAGE_4K,types.RIGHT_READ,q_dbs[qi])
+if queue_fence.queue_submit(mut sys,queues[qi],cmd).is_ok(){
+ops_ok+=1
+}
+}
+}
+err(_)=>{}
+}
+}
+}else{
+// Periodic gpu_reset + recover (rare: ~1% of steps)
+if(r>>48)%16==0{
+let _rst=queue_fence.gpu_reset(mut sys,root_vm)
+assert queue_fence.check_invariants(sys)==0
+let _rec=queue_fence.gpu_vm_recover(mut sys,root_vm)
+ops_ok+=1
+}
+}
+// Check ALL system invariants after EVERY SINGLE step!
+let inv=queue_fence.check_invariants(sys)
+assert inv==0
+step+=1
+}
+assert ops_ok>500
+assert busy>0 and killed>0 and fenced>0,"busy={busy} killed={killed} fenced={fenced}"
+}

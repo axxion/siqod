@@ -1,0 +1,1162 @@
+// Core Cap-GPU state container (`GpuCapSystem`), memory pools (`MemCap`), budgets (`GpuBudgetCap`),
+// and GPU virtual address spaces (`GpuVmCap` with map/unmap/protect/derive/revoke).
+// All runtime operations are `!nopanic` and safe against U64 wrap-around and hostile inputs.
+use pkg.types
+pub struct GpuCapSystem{
+pub limits:types.SystemLimits
+pub next_gen:U64
+// ---- Memory pools ----
+pub pool_active:Buf[U64]
+pub pool_gen:Buf[U64]
+pub pool_size:Buf[U64]
+// ---- MemCaps (subranges of a pool with monotone rights and parent link) ----
+pub mcap_active:Buf[U64]
+pub mcap_gen:Buf[U64]
+pub mcap_pool_slot:Buf[Int]
+pub mcap_pool_gen:Buf[U64]
+pub mcap_off:Buf[U64]
+pub mcap_len:Buf[U64]
+pub mcap_rights:Buf[U64]
+pub mcap_parent_slot:Buf[Int]
+pub mcap_parent_gen:Buf[U64]
+// ---- GpuBudgetCaps (per-app VRAM, queue count, and pending jobs quotas) ----
+pub bgt_active:Buf[U64]
+pub bgt_gen:Buf[U64]
+pub bgt_max_vram:Buf[U64]
+pub bgt_used_vram:Buf[U64]
+pub bgt_max_queues:Buf[Int]
+pub bgt_used_queues:Buf[Int]
+pub bgt_max_jobs:Buf[Int]
+pub bgt_used_jobs:Buf[Int]
+// ---- GPU Virtual Address Spaces (VMs) ----
+pub vm_active:Buf[U64]
+pub vm_gen:Buf[U64]
+pub vm_va_min:Buf[U64]
+pub vm_va_max:Buf[U64]
+pub vm_budget_slot:Buf[Int]
+pub vm_budget_gen:Buf[U64]
+pub vm_is_reset:Buf[U64]
+pub vm_reset_epoch:Buf[U64]
+// ---- GpuVmCaps (range + rights capabilities on a VM with derivation tree) ----
+pub vcap_active:Buf[U64]
+pub vcap_gen:Buf[U64]
+pub vcap_vm_slot:Buf[Int]
+pub vcap_vm_gen:Buf[U64]
+pub vcap_start:Buf[U64]
+pub vcap_end:Buf[U64]
+pub vcap_rights:Buf[U64]
+pub vcap_parent_slot:Buf[Int]
+pub vcap_parent_gen:Buf[U64]
+// ---- Sorted non-overlapping GPU VM mappings (sorted by (vm_slot, start)) ----
+pub map_count:Int
+pub map_vm_slot:Buf[Int]
+pub map_start:Buf[U64]
+pub map_end:Buf[U64]
+pub map_rights:Buf[U64]
+pub map_pool_slot:Buf[Int]
+pub map_pool_off:Buf[U64]
+pub map_mcap_slot:Buf[Int]
+pub map_mcap_gen:Buf[U64]
+pub map_vcap_slot:Buf[Int]
+pub map_vcap_gen:Buf[U64]
+pub map_budget_slot:Buf[Int]
+// ---- QueueCaps (ring queues bound to a VM, doorbell page, and budget) ----
+pub q_state:Buf[U64]
+pub q_gen:Buf[U64]
+pub q_vm_slot:Buf[Int]
+pub q_vm_gen:Buf[U64]
+pub q_budget_slot:Buf[Int]
+pub q_budget_gen:Buf[U64]
+pub q_ring_va:Buf[U64]
+pub q_ring_len:Buf[U64]
+pub q_doorbell:Buf[U64]
+pub q_cap_slots:Buf[U64]
+pub q_max_pending:Buf[Int]
+pub q_pending:Buf[Int]
+pub q_head:Buf[U64]
+pub q_tail:Buf[U64]
+// Per-queue ring slot metadata (flattened: q_slot * MAX_QUEUE_RING_SLOTS + ring_idx)
+pub q_job_has_fence:Buf[U64]
+pub q_job_fcap_slot:Buf[Int]
+pub q_job_fcap_gen:Buf[U64]
+pub q_job_fval:Buf[U64]
+pub q_job_va:Buf[U64]
+pub q_job_len:Buf[U64]
+pub q_job_rights:Buf[U64]
+pub q_job_fslot:Buf[Int]
+pub q_job_fgen:Buf[U64]
+// ---- Fences (timeline semaphores bound to a VM) ----
+pub f_active:Buf[U64]
+pub f_gen:Buf[U64]
+pub f_vm_slot:Buf[Int]
+pub f_vm_gen:Buf[U64]
+pub f_value:Buf[U64]
+pub f_error:Buf[U64]
+// ---- FenceCaps (attenuatable handles to a Fence) ----
+pub fcap_active:Buf[U64]
+pub fcap_gen:Buf[U64]
+pub fcap_fence_slot:Buf[Int]
+pub fcap_fence_gen:Buf[U64]
+pub fcap_rights:Buf[U64]
+pub fcap_parent_slot:Buf[Int]
+pub fcap_parent_gen:Buf[U64]
+}
+/// Construct a new empty `GpuCapSystem` with the given fixed table capacities.
+pub fn new_system(limits:types.SystemLimits)->Res[GpuCapSystem,types.GpuError]{
+if limits.max_pools<=0 or limits.max_mem_caps<=0 or limits.max_budgets<=0 or limits.max_vms<=0 or limits.max_vm_caps<=0 or limits.max_mappings<=0 or limits.max_queues<=0 or limits.max_fences<=0 or limits.max_fence_caps<=0{
+return err(types.GpuError.InvalidArg)
+}
+let q_ring_total=limits.max_queues*types.MAX_QUEUE_RING_SLOTS
+ok(GpuCapSystem{
+limits:limits,
+next_gen:1,
+pool_active:Buf.new(limits.max_pools),
+pool_gen:Buf.new(limits.max_pools),
+pool_size:Buf.new(limits.max_pools),
+mcap_active:Buf.new(limits.max_mem_caps),
+mcap_gen:Buf.new(limits.max_mem_caps),
+mcap_pool_slot:Buf.new(limits.max_mem_caps),
+mcap_pool_gen:Buf.new(limits.max_mem_caps),
+mcap_off:Buf.new(limits.max_mem_caps),
+mcap_len:Buf.new(limits.max_mem_caps),
+mcap_rights:Buf.new(limits.max_mem_caps),
+mcap_parent_slot:Buf.new(limits.max_mem_caps),
+mcap_parent_gen:Buf.new(limits.max_mem_caps),
+bgt_active:Buf.new(limits.max_budgets),
+bgt_gen:Buf.new(limits.max_budgets),
+bgt_max_vram:Buf.new(limits.max_budgets),
+bgt_used_vram:Buf.new(limits.max_budgets),
+bgt_max_queues:Buf.new(limits.max_budgets),
+bgt_used_queues:Buf.new(limits.max_budgets),
+bgt_max_jobs:Buf.new(limits.max_budgets),
+bgt_used_jobs:Buf.new(limits.max_budgets),
+vm_active:Buf.new(limits.max_vms),
+vm_gen:Buf.new(limits.max_vms),
+vm_va_min:Buf.new(limits.max_vms),
+vm_va_max:Buf.new(limits.max_vms),
+vm_budget_slot:Buf.new(limits.max_vms),
+vm_budget_gen:Buf.new(limits.max_vms),
+vm_is_reset:Buf.new(limits.max_vms),
+vm_reset_epoch:Buf.new(limits.max_vms),
+vcap_active:Buf.new(limits.max_vm_caps),
+vcap_gen:Buf.new(limits.max_vm_caps),
+vcap_vm_slot:Buf.new(limits.max_vm_caps),
+vcap_vm_gen:Buf.new(limits.max_vm_caps),
+vcap_start:Buf.new(limits.max_vm_caps),
+vcap_end:Buf.new(limits.max_vm_caps),
+vcap_rights:Buf.new(limits.max_vm_caps),
+vcap_parent_slot:Buf.new(limits.max_vm_caps),
+vcap_parent_gen:Buf.new(limits.max_vm_caps),
+map_count:0,
+map_vm_slot:Buf.new(limits.max_mappings),
+map_start:Buf.new(limits.max_mappings),
+map_end:Buf.new(limits.max_mappings),
+map_rights:Buf.new(limits.max_mappings),
+map_pool_slot:Buf.new(limits.max_mappings),
+map_pool_off:Buf.new(limits.max_mappings),
+map_mcap_slot:Buf.new(limits.max_mappings),
+map_mcap_gen:Buf.new(limits.max_mappings),
+map_vcap_slot:Buf.new(limits.max_mappings),
+map_vcap_gen:Buf.new(limits.max_mappings),
+map_budget_slot:Buf.new(limits.max_mappings),
+q_state:Buf.new(limits.max_queues),
+q_gen:Buf.new(limits.max_queues),
+q_vm_slot:Buf.new(limits.max_queues),
+q_vm_gen:Buf.new(limits.max_queues),
+q_budget_slot:Buf.new(limits.max_queues),
+q_budget_gen:Buf.new(limits.max_queues),
+q_ring_va:Buf.new(limits.max_queues),
+q_ring_len:Buf.new(limits.max_queues),
+q_doorbell:Buf.new(limits.max_queues),
+q_cap_slots:Buf.new(limits.max_queues),
+q_max_pending:Buf.new(limits.max_queues),
+q_pending:Buf.new(limits.max_queues),
+q_head:Buf.new(limits.max_queues),
+q_tail:Buf.new(limits.max_queues),
+q_job_has_fence:Buf.new(q_ring_total),
+q_job_fcap_slot:Buf.new(q_ring_total),
+q_job_fcap_gen:Buf.new(q_ring_total),
+q_job_fval:Buf.new(q_ring_total),
+q_job_va:Buf.new(q_ring_total),
+q_job_len:Buf.new(q_ring_total),
+q_job_rights:Buf.new(q_ring_total),
+q_job_fslot:Buf.new(q_ring_total),
+q_job_fgen:Buf.new(q_ring_total),
+f_active:Buf.new(limits.max_fences),
+f_gen:Buf.new(limits.max_fences),
+f_vm_slot:Buf.new(limits.max_fences),
+f_vm_gen:Buf.new(limits.max_fences),
+f_value:Buf.new(limits.max_fences),
+f_error:Buf.new(limits.max_fences),
+fcap_active:Buf.new(limits.max_fence_caps),
+fcap_gen:Buf.new(limits.max_fence_caps),
+fcap_fence_slot:Buf.new(limits.max_fence_caps),
+fcap_fence_gen:Buf.new(limits.max_fence_caps),
+fcap_rights:Buf.new(limits.max_fence_caps),
+fcap_parent_slot:Buf.new(limits.max_fence_caps),
+fcap_parent_gen:Buf.new(limits.max_fence_caps),
+})
+}
+/// Allocate a fresh non-zero monotonic generation number.
+pub fn alloc_gen(mut sys:GpuCapSystem)->U64!nopanic{
+let g=sys.next_gen
+let nxt=g.wrap_add(1)
+sys.next_gen=if nxt==0{1}else{nxt}
+g
+}
+// ---- BudgetCap Management ----
+pub fn create_budget(mut sys:GpuCapSystem,max_vram_bytes:U64,max_queues:Int,max_pending_jobs:Int)->Res[types.BudgetCap,types.GpuError]!nopanic{
+if not types.is_page_aligned(max_vram_bytes){
+return err(types.GpuError.Unaligned)
+}
+if max_queues<0 or max_pending_jobs<0{
+return err(types.GpuError.InvalidArg)
+}
+var slot=-1
+var i=0
+while i<sys.limits.max_budgets{
+if sys.bgt_active.at(i,0)==0{
+slot=i
+break
+}
+i=i.wrap_add(1)
+}
+if slot<0{
+return err(types.GpuError.TableFull)
+}
+let g=alloc_gen(mut sys)
+sys.bgt_active.put(slot,1)
+sys.bgt_gen.put(slot,g)
+sys.bgt_max_vram.put(slot,max_vram_bytes)
+sys.bgt_used_vram.put(slot,0)
+sys.bgt_max_queues.put(slot,max_queues)
+sys.bgt_used_queues.put(slot,0)
+sys.bgt_max_jobs.put(slot,max_pending_jobs)
+sys.bgt_used_jobs.put(slot,0)
+ok(types.BudgetCap{slot:slot,gen:g})
+}
+pub fn validate_budget(sys:GpuCapSystem,b:types.BudgetCap)->Res[Int,types.GpuError]!nopanic{
+if b.slot<0 or b.slot>=sys.limits.max_budgets or b.gen==0{
+return err(types.GpuError.InvalidCap)
+}
+if sys.bgt_active.at(b.slot,0)==0{
+return err(types.GpuError.Revoked)
+}
+if sys.bgt_gen.at(b.slot,0)!=b.gen{
+return err(types.GpuError.InvalidCap)
+}
+ok(b.slot)
+}
+pub fn budget_usage(sys:GpuCapSystem,b:types.BudgetCap)->Res[(U64,Int,Int),types.GpuError]!nopanic{
+let s=validate_budget(sys,b)?
+ok((sys.bgt_used_vram.at(s,0),sys.bgt_used_queues.at(s,0),sys.bgt_used_jobs.at(s,0)))
+}
+pub fn charge_vram(mut sys:GpuCapSystem,bgt_slot:Int,bgt_gen:U64,bytes:U64)->Res[(),types.GpuError]!nopanic{
+if bgt_slot<0 or bgt_slot>=sys.limits.max_budgets{
+return err(types.GpuError.InvalidCap)
+}
+if sys.bgt_active.at(bgt_slot,0)==0 or sys.bgt_gen.at(bgt_slot,0)!=bgt_gen{
+return err(types.GpuError.Revoked)
+}
+let used=sys.bgt_used_vram.at(bgt_slot,0)
+let lim=sys.bgt_max_vram.at(bgt_slot,0)
+match types.checked_add_u64(used,bytes){
+some(total)=>{
+if total>lim{
+return err(types.GpuError.Quota)
+}
+sys.bgt_used_vram.put(bgt_slot,total)
+ok(())
+}
+none=>err(types.GpuError.Quota)
+}
+}
+pub fn release_vram(mut sys:GpuCapSystem,bgt_slot:Int,bytes:U64)!nopanic{
+if bgt_slot<0 or bgt_slot>=sys.limits.max_budgets{
+return
+}
+let used=sys.bgt_used_vram.at(bgt_slot,0)
+if bytes>=used{
+sys.bgt_used_vram.put(bgt_slot,0)
+}else{
+sys.bgt_used_vram.put(bgt_slot,used.wrap_sub(bytes))
+}
+}
+// ---- Memory Pool & MemCap Management ----
+pub fn create_pool(mut sys:GpuCapSystem,size_bytes:U64)->Res[(types.PoolHandle,types.MemCap),types.GpuError]!nopanic{
+if size_bytes==0{
+return err(types.GpuError.InvalidArg)
+}
+if not types.is_page_aligned(size_bytes){
+return err(types.GpuError.Unaligned)
+}
+var pslot=-1
+var i=0
+while i<sys.limits.max_pools{
+if sys.pool_active.at(i,0)==0{
+pslot=i
+break
+}
+i=i.wrap_add(1)
+}
+if pslot<0{
+return err(types.GpuError.TableFull)
+}
+var mslot=-1
+i=0
+while i<sys.limits.max_mem_caps{
+if sys.mcap_active.at(i,0)==0{
+mslot=i
+break
+}
+i=i.wrap_add(1)
+}
+if mslot<0{
+return err(types.GpuError.TableFull)
+}
+let pg=alloc_gen(mut sys)
+let mg=alloc_gen(mut sys)
+sys.pool_active.put(pslot,1)
+sys.pool_gen.put(pslot,pg)
+sys.pool_size.put(pslot,size_bytes)
+sys.mcap_active.put(mslot,1)
+sys.mcap_gen.put(mslot,mg)
+sys.mcap_pool_slot.put(mslot,pslot)
+sys.mcap_pool_gen.put(mslot,pg)
+sys.mcap_off.put(mslot,0)
+sys.mcap_len.put(mslot,size_bytes)
+sys.mcap_rights.put(mslot,types.u32_to_u64(types.RIGHTS_ALL))
+sys.mcap_parent_slot.put(mslot,-1)
+sys.mcap_parent_gen.put(mslot,0)
+ok((types.PoolHandle{slot:pslot,gen:pg},types.MemCap{slot:mslot,gen:mg}))
+}
+pub fn validate_mem_cap(sys:GpuCapSystem,cap:types.MemCap)->Res[Int,types.GpuError]!nopanic{
+if cap.slot<0 or cap.slot>=sys.limits.max_mem_caps or cap.gen==0{
+return err(types.GpuError.InvalidCap)
+}
+if sys.mcap_active.at(cap.slot,0)==0{
+return err(types.GpuError.Revoked)
+}
+if sys.mcap_gen.at(cap.slot,0)!=cap.gen{
+return err(types.GpuError.InvalidCap)
+}
+let pslot=sys.mcap_pool_slot.at(cap.slot,-1)
+let pgen=sys.mcap_pool_gen.at(cap.slot,0)
+if pslot<0 or pslot>=sys.limits.max_pools or sys.pool_active.at(pslot,0)==0 or sys.pool_gen.at(pslot,0)!=pgen{
+return err(types.GpuError.Revoked)
+}
+ok(cap.slot)
+}
+/// Derive a sub-range / attenuated `MemCap` from `parent`. Rights and range can ONLY narrow.
+pub fn derive_mem_cap(mut sys:GpuCapSystem,parent:types.MemCap,rel_off:U64,sub_len:U64,new_rights:U32)->Res[types.MemCap,types.GpuError]!nopanic{
+let ps=validate_mem_cap(sys,parent)?
+if sub_len==0{
+return err(types.GpuError.InvalidArg)
+}
+if not types.is_page_aligned(rel_off)or not types.is_page_aligned(sub_len){
+return err(types.GpuError.Unaligned)
+}
+let p_rights=types.u64_to_u32_low(sys.mcap_rights.at(ps,0))
+if(p_rights&types.RIGHT_DERIVE)==0{
+return err(types.GpuError.PermissionDenied)
+}
+if not types.rights_is_subset(new_rights,p_rights){
+return err(types.GpuError.RightsEscalation)
+}
+let rel_end=match types.checked_add_u64(rel_off,sub_len){
+some(e)=>e
+none=>return err(types.GpuError.Overflow)
+}
+let p_len=sys.mcap_len.at(ps,0)
+if rel_end>p_len{
+return err(types.GpuError.OutOfBounds)
+}
+let abs_off=match types.checked_add_u64(sys.mcap_off.at(ps,0),rel_off){
+some(v)=>v
+none=>return err(types.GpuError.Overflow)
+}
+var slot=-1
+var i=0
+while i<sys.limits.max_mem_caps{
+if sys.mcap_active.at(i,0)==0{
+slot=i
+break
+}
+i=i.wrap_add(1)
+}
+if slot<0{
+return err(types.GpuError.TableFull)
+}
+let g=alloc_gen(mut sys)
+sys.mcap_active.put(slot,1)
+sys.mcap_gen.put(slot,g)
+sys.mcap_pool_slot.put(slot,sys.mcap_pool_slot.at(ps,0))
+sys.mcap_pool_gen.put(slot,sys.mcap_pool_gen.at(ps,0))
+sys.mcap_off.put(slot,abs_off)
+sys.mcap_len.put(slot,sub_len)
+sys.mcap_rights.put(slot,types.u32_to_u64(new_rights))
+sys.mcap_parent_slot.put(slot,ps)
+sys.mcap_parent_gen.put(slot,parent.gen)
+ok(types.MemCap{slot:slot,gen:g})
+}
+// ---- Internal Mapping Table Helpers (sorted by (vm_slot, start)) ----
+fn map_copy(mut sys:GpuCapSystem,src:Int,dst:Int)!nopanic{
+sys.map_vm_slot.put(dst,sys.map_vm_slot.at(src,0))
+sys.map_start.put(dst,sys.map_start.at(src,0))
+sys.map_end.put(dst,sys.map_end.at(src,0))
+sys.map_rights.put(dst,sys.map_rights.at(src,0))
+sys.map_pool_slot.put(dst,sys.map_pool_slot.at(src,0))
+sys.map_pool_off.put(dst,sys.map_pool_off.at(src,0))
+sys.map_mcap_slot.put(dst,sys.map_mcap_slot.at(src,0))
+sys.map_mcap_gen.put(dst,sys.map_mcap_gen.at(src,0))
+sys.map_vcap_slot.put(dst,sys.map_vcap_slot.at(src,0))
+sys.map_vcap_gen.put(dst,sys.map_vcap_gen.at(src,0))
+sys.map_budget_slot.put(dst,sys.map_budget_slot.at(src,0))
+}
+fn map_put(mut sys:GpuCapSystem,idx:Int,m:types.GpuMapping)!nopanic{
+sys.map_vm_slot.put(idx,m.vm_id)
+sys.map_start.put(idx,m.start)
+sys.map_end.put(idx,m.end)
+sys.map_rights.put(idx,types.u32_to_u64(m.rights))
+sys.map_pool_slot.put(idx,m.pool_slot)
+sys.map_pool_off.put(idx,m.pool_off)
+sys.map_mcap_slot.put(idx,m.mem_cap_slot)
+sys.map_mcap_gen.put(idx,m.mem_cap_gen)
+sys.map_vcap_slot.put(idx,m.vm_cap_slot)
+sys.map_vcap_gen.put(idx,m.vm_cap_gen)
+sys.map_budget_slot.put(idx,m.budget_slot)
+}
+pub fn map_at(sys:GpuCapSystem,idx:Int)->types.GpuMapping!nopanic{
+types.GpuMapping{
+vm_id:sys.map_vm_slot.at(idx,0),
+start:sys.map_start.at(idx,0),
+end:sys.map_end.at(idx,0),
+rights:types.u64_to_u32_low(sys.map_rights.at(idx,0)),
+pool_slot:sys.map_pool_slot.at(idx,0),
+pool_off:sys.map_pool_off.at(idx,0),
+mem_cap_slot:sys.map_mcap_slot.at(idx,0),
+mem_cap_gen:sys.map_mcap_gen.at(idx,0),
+vm_cap_slot:sys.map_vcap_slot.at(idx,0),
+vm_cap_gen:sys.map_vcap_gen.at(idx,0),
+budget_slot:sys.map_budget_slot.at(idx,0),
+}
+}
+fn map_insert_at(mut sys:GpuCapSystem,idx:Int,m:types.GpuMapping)->Res[(),types.GpuError]!nopanic{
+if sys.map_count>=sys.limits.max_mappings{
+return err(types.GpuError.TableFull)
+}
+var i=sys.map_count
+while i>idx{
+let prev=i.wrap_sub(1)
+map_copy(mut sys,prev,i)
+i=prev
+}
+map_put(mut sys,idx,m)
+sys.map_count=sys.map_count.wrap_add(1)
+ok(())
+}
+fn map_remove_at(mut sys:GpuCapSystem,idx:Int)!nopanic{
+if idx<0 or idx>=sys.map_count{
+return
+}
+let bytes=sys.map_end.at(idx,0).wrap_sub(sys.map_start.at(idx,0))
+let bslot=sys.map_budget_slot.at(idx,-1)
+release_vram(mut sys,bslot,bytes)
+var i=idx
+let last=sys.map_count.wrap_sub(1)
+while i<last{
+let next=i.wrap_add(1)
+map_copy(mut sys,next,i)
+i=next
+}
+sys.map_count=last
+}
+/// First mapping index with `(vm_slot > vm) or (vm_slot == vm and end > addr)`.
+fn map_lower_bound(sys:GpuCapSystem,vm_slot:Int,addr:U64)->Int!nopanic{
+var lo=0
+var hi=sys.map_count
+while lo<hi{
+let mid=lo.wrap_add(hi.wrap_sub(lo)/2)
+let mv=sys.map_vm_slot.at(mid,0)
+if mv<vm_slot or(mv==vm_slot and sys.map_end.at(mid,0)<=addr){
+lo=mid.wrap_add(1)
+}else{
+hi=mid
+}
+}
+lo
+}
+/// True iff any mapping in `vm_slot` overlaps `[start, end)`.
+pub fn vm_range_overlaps(sys:GpuCapSystem,vm_slot:Int,start:U64,end:U64)->Bool!nopanic{
+if start>=end{
+return false
+}
+let idx=map_lower_bound(sys,vm_slot,start)
+if idx<sys.map_count and sys.map_vm_slot.at(idx,0)==vm_slot and sys.map_start.at(idx,0)<end{
+return true
+}
+false
+}
+// ---- Mappings that queued jobs still need ----
+/// Flat ring-slot index of the `k`-th oldest pending job of queue `q`.
+pub fn job_index(sys:GpuCapSystem,q:Int,k:Int)->Int!nopanic{
+let head=types.u64_to_u32_low(sys.q_head.at(q,0))
+let mask=types.u64_to_u32_low(sys.q_cap_slots.at(q,0)).wrap_sub(1)
+let ridx=types.u32_to_int(head.wrap_add(types.int_to_u32(k))&mask)
+q.wrap_mul(types.MAX_QUEUE_RING_SLOTS).wrap_add(ridx)
+}
+// True iff `[va, va+len)` meets `[start, end)` and `need` asks for a right that `keep` does not have.
+fn loses(va:U64,len:U64,need:U32,start:U64,end:U64,keep:U32)->Bool!nopanic{
+va<end and start<va.wrap_add(len)and not types.rights_is_subset(need,keep)
+}
+/// True iff a queue of `vm_slot` with pending jobs would lose its ring or a job's target if the rights on `[start, end)`
+/// became `keep` (`0`: unmapped).
+pub fn vm_range_busy(sys:GpuCapSystem,vm_slot:Int,start:U64,end:U64,keep:U32)->Bool!nopanic{
+var q=0
+while q<sys.limits.max_queues{
+let pending=sys.q_pending.at(q,0)
+if sys.q_state.at(q,0)==types.QUEUE_STATE_ACTIVE and sys.q_vm_slot.at(q,-1)==vm_slot and pending>0{
+if loses(sys.q_ring_va.at(q,0),sys.q_ring_len.at(q,0),types.RING_RIGHTS,start,end,keep){
+return true
+}
+var k=0
+while k<pending{
+let j=job_index(sys,q,k)
+let need=types.u64_to_u32_low(sys.q_job_rights.at(j,0))
+if loses(sys.q_job_va.at(j,0),sys.q_job_len.at(j,0),need,start,end,keep){
+return true
+}
+k=k.wrap_add(1)
+}
+}
+q=q.wrap_add(1)
+}
+false
+}
+/// True iff the ring and every pending job's target of queue `q` are still mapped with the rights they need.
+pub fn queue_jobs_mapped(sys:GpuCapSystem,q:Int)->Bool!nopanic{
+let pending=sys.q_pending.at(q,0)
+if pending<=0{
+return true
+}
+let vslot=sys.q_vm_slot.at(q,-1)
+if vm_validate_access(sys,vslot,sys.q_ring_va.at(q,0),sys.q_ring_len.at(q,0),types.RING_RIGHTS).is_err(){
+return false
+}
+var k=0
+while k<pending{
+let j=job_index(sys,q,k)
+let need=types.u64_to_u32_low(sys.q_job_rights.at(j,0))
+if vm_validate_access(sys,vslot,sys.q_job_va.at(j,0),sys.q_job_len.at(j,0),need).is_err(){
+return false
+}
+k=k.wrap_add(1)
+}
+true
+}
+// A revocation cannot be refused: a queue that lost a mapping its pending jobs need is killed, its jobs are dropped, their
+// quota is returned and their fences are set to the error state.
+fn kill_queues_without_mappings(mut sys:GpuCapSystem)!nopanic{
+var q=0
+while q<sys.limits.max_queues{
+if sys.q_state.at(q,0)==types.QUEUE_STATE_ACTIVE and not queue_jobs_mapped(sys,q){
+let pending=sys.q_pending.at(q,0)
+var k=0
+while k<pending{
+let j=job_index(sys,q,k)
+let fslot=sys.q_job_fslot.at(j,-1)
+if sys.q_job_has_fence.at(j,0)!=0 and sys.f_active.at(fslot,0)!=0 and sys.f_gen.at(fslot,0)==sys.q_job_fgen.at(j,0){
+sys.f_error.put(fslot,1)
+}
+k=k.wrap_add(1)
+}
+let bslot=sys.q_budget_slot.at(q,-1)
+if bslot>=0 and bslot<sys.limits.max_budgets{
+let uj=sys.bgt_used_jobs.at(bslot,0)
+sys.bgt_used_jobs.put(bslot,if pending>=uj{0}else{uj.wrap_sub(pending)})
+let uq=sys.bgt_used_queues.at(bslot,0)
+if uq>0{
+sys.bgt_used_queues.put(bslot,uq.wrap_sub(1))
+}
+}
+sys.q_pending.put(q,0)
+sys.q_head.put(q,sys.q_tail.at(q,0))
+sys.q_state.put(q,types.QUEUE_STATE_DEAD)
+}
+q=q.wrap_add(1)
+}
+}
+/// Revoke `cap` and all transitive descendant `MemCap`s, removing every mapping backed by them.
+pub fn revoke_mem_cap(mut sys:GpuCapSystem,cap:types.MemCap)->Res[Int,types.GpuError]!nopanic{
+let root_slot=validate_mem_cap(sys,cap)?
+sys.mcap_active.put(root_slot,0)
+// Cascade revocation to transitive descendants.
+var changed=true
+while changed{
+changed=false
+var i=0
+while i<sys.limits.max_mem_caps{
+if sys.mcap_active.at(i,0)!=0{
+let ps=sys.mcap_parent_slot.at(i,-1)
+let pg=sys.mcap_parent_gen.at(i,0)
+if ps>=0 and ps<sys.limits.max_mem_caps{
+if sys.mcap_active.at(ps,0)==0 or sys.mcap_gen.at(ps,0)!=pg{
+sys.mcap_active.put(i,0)
+changed=true
+}
+}
+}
+i=i.wrap_add(1)
+}
+}
+// Remove all mappings whose backing MemCap is no longer active with matching generation.
+var removed=0
+var idx=0
+while idx<sys.map_count{
+let ms=sys.map_mcap_slot.at(idx,-1)
+let mg=sys.map_mcap_gen.at(idx,0)
+let alive=ms>=0 and ms<sys.limits.max_mem_caps and sys.mcap_active.at(ms,0)!=0 and sys.mcap_gen.at(ms,0)==mg
+if not alive{
+map_remove_at(mut sys,idx)
+removed=removed.wrap_add(1)
+}else{
+idx=idx.wrap_add(1)
+}
+}
+kill_queues_without_mappings(mut sys)
+ok(removed)
+}
+// ---- GPU VM & GpuVmCap Management ----
+/// Create a new GPU virtual address space `[va_min, va_max)` bound to `budget`, returning its root `GpuVmCap`.
+pub fn create_vm(mut sys:GpuCapSystem,budget:types.BudgetCap,va_min:U64,va_max:U64)->Res[types.GpuVmCap,types.GpuError]!nopanic{
+let bslot=validate_budget(sys,budget)?
+if not types.is_page_aligned(va_min)or not types.is_page_aligned(va_max){
+return err(types.GpuError.Unaligned)
+}
+if va_min>=va_max{
+return err(types.GpuError.InvalidArg)
+}
+var vslot=-1
+var i=0
+while i<sys.limits.max_vms{
+if sys.vm_active.at(i,0)==0{
+vslot=i
+break
+}
+i=i.wrap_add(1)
+}
+if vslot<0{
+return err(types.GpuError.TableFull)
+}
+var cslot=-1
+i=0
+while i<sys.limits.max_vm_caps{
+if sys.vcap_active.at(i,0)==0{
+cslot=i
+break
+}
+i=i.wrap_add(1)
+}
+if cslot<0{
+return err(types.GpuError.TableFull)
+}
+let vg=alloc_gen(mut sys)
+let cg=alloc_gen(mut sys)
+sys.vm_active.put(vslot,1)
+sys.vm_gen.put(vslot,vg)
+sys.vm_va_min.put(vslot,va_min)
+sys.vm_va_max.put(vslot,va_max)
+sys.vm_budget_slot.put(vslot,bslot)
+sys.vm_budget_gen.put(vslot,budget.gen)
+sys.vm_is_reset.put(vslot,0)
+sys.vm_reset_epoch.put(vslot,0)
+sys.vcap_active.put(cslot,1)
+sys.vcap_gen.put(cslot,cg)
+sys.vcap_vm_slot.put(cslot,vslot)
+sys.vcap_vm_gen.put(cslot,vg)
+sys.vcap_start.put(cslot,va_min)
+sys.vcap_end.put(cslot,va_max)
+sys.vcap_rights.put(cslot,types.u32_to_u64(types.RIGHTS_ALL))
+sys.vcap_parent_slot.put(cslot,-1)
+sys.vcap_parent_gen.put(cslot,0)
+ok(types.GpuVmCap{slot:cslot,gen:cg})
+}
+/// Validate `cap` and return `(vcap_slot, vm_slot)`. Fails if revoked, stale gen, or VM is in Reset state.
+pub fn validate_vm_cap(sys:GpuCapSystem,cap:types.GpuVmCap)->Res[(Int,Int),types.GpuError]!nopanic{
+if cap.slot<0 or cap.slot>=sys.limits.max_vm_caps or cap.gen==0{
+return err(types.GpuError.InvalidCap)
+}
+if sys.vcap_active.at(cap.slot,0)==0{
+return err(types.GpuError.Revoked)
+}
+if sys.vcap_gen.at(cap.slot,0)!=cap.gen{
+return err(types.GpuError.InvalidCap)
+}
+let vslot=sys.vcap_vm_slot.at(cap.slot,-1)
+let vgen=sys.vcap_vm_gen.at(cap.slot,0)
+if vslot<0 or vslot>=sys.limits.max_vms or sys.vm_active.at(vslot,0)==0 or sys.vm_gen.at(vslot,0)!=vgen{
+return err(types.GpuError.Revoked)
+}
+if sys.vm_is_reset.at(vslot,0)!=0{
+return err(types.GpuError.Reset)
+}
+ok((cap.slot,vslot))
+}
+/// Validate `cap` even if VM is currently in Reset state (used by reset/recovery queries).
+pub fn validate_vm_cap_allow_reset(sys:GpuCapSystem,cap:types.GpuVmCap)->Res[(Int,Int),types.GpuError]!nopanic{
+if cap.slot<0 or cap.slot>=sys.limits.max_vm_caps or cap.gen==0{
+return err(types.GpuError.InvalidCap)
+}
+if sys.vcap_active.at(cap.slot,0)==0{
+return err(types.GpuError.Revoked)
+}
+if sys.vcap_gen.at(cap.slot,0)!=cap.gen{
+return err(types.GpuError.InvalidCap)
+}
+let vslot=sys.vcap_vm_slot.at(cap.slot,-1)
+let vgen=sys.vcap_vm_gen.at(cap.slot,0)
+if vslot<0 or vslot>=sys.limits.max_vms or sys.vm_active.at(vslot,0)==0 or sys.vm_gen.at(vslot,0)!=vgen{
+return err(types.GpuError.Revoked)
+}
+ok((cap.slot,vslot))
+}
+/// Derive a sub-capability on the same VM: address range and rights are strictly monotone (narrowing only).
+pub fn derive_vm_cap(mut sys:GpuCapSystem,parent:types.GpuVmCap,sub_start:U64,sub_len:U64,new_rights:U32)->Res[types.GpuVmCap,types.GpuError]!nopanic{
+let ids=validate_vm_cap(sys,parent)?
+let ps=ids.0
+let vslot=ids.1
+if sub_len==0{
+return err(types.GpuError.InvalidArg)
+}
+if not types.is_page_aligned(sub_start)or not types.is_page_aligned(sub_len){
+return err(types.GpuError.Unaligned)
+}
+let sub_end=match types.checked_add_u64(sub_start,sub_len){
+some(e)=>e
+none=>return err(types.GpuError.Overflow)
+}
+let p_start=sys.vcap_start.at(ps,0)
+let p_end=sys.vcap_end.at(ps,0)
+if sub_start<p_start or sub_end>p_end{
+return err(types.GpuError.OutOfBounds)
+}
+let p_rights=types.u64_to_u32_low(sys.vcap_rights.at(ps,0))
+if(p_rights&types.RIGHT_DERIVE)==0{
+return err(types.GpuError.PermissionDenied)
+}
+if not types.rights_is_subset(new_rights,p_rights){
+return err(types.GpuError.RightsEscalation)
+}
+var slot=-1
+var i=0
+while i<sys.limits.max_vm_caps{
+if sys.vcap_active.at(i,0)==0{
+slot=i
+break
+}
+i=i.wrap_add(1)
+}
+if slot<0{
+return err(types.GpuError.TableFull)
+}
+let g=alloc_gen(mut sys)
+sys.vcap_active.put(slot,1)
+sys.vcap_gen.put(slot,g)
+sys.vcap_vm_slot.put(slot,vslot)
+sys.vcap_vm_gen.put(slot,sys.vm_gen.at(vslot,0))
+sys.vcap_start.put(slot,sub_start)
+sys.vcap_end.put(slot,sub_end)
+sys.vcap_rights.put(slot,types.u32_to_u64(new_rights))
+sys.vcap_parent_slot.put(slot,ps)
+sys.vcap_parent_gen.put(slot,parent.gen)
+ok(types.GpuVmCap{slot:slot,gen:g})
+}
+/// Revoke `cap` and all transitive descendant `GpuVmCap`s, removing every mapping created under them.
+pub fn revoke_vm_cap(mut sys:GpuCapSystem,cap:types.GpuVmCap)->Res[Int,types.GpuError]!nopanic{
+let ids=validate_vm_cap_allow_reset(sys,cap)?
+let root_slot=ids.0
+sys.vcap_active.put(root_slot,0)
+var changed=true
+while changed{
+changed=false
+var i=0
+while i<sys.limits.max_vm_caps{
+if sys.vcap_active.at(i,0)!=0{
+let ps=sys.vcap_parent_slot.at(i,-1)
+let pg=sys.vcap_parent_gen.at(i,0)
+if ps>=0 and ps<sys.limits.max_vm_caps{
+if sys.vcap_active.at(ps,0)==0 or sys.vcap_gen.at(ps,0)!=pg{
+sys.vcap_active.put(i,0)
+changed=true
+}
+}
+}
+i=i.wrap_add(1)
+}
+}
+// Remove all mappings whose owner GpuVmCap is no longer active with matching generation.
+var removed=0
+var idx=0
+while idx<sys.map_count{
+let cs=sys.map_vcap_slot.at(idx,-1)
+let cg=sys.map_vcap_gen.at(idx,0)
+let alive=cs>=0 and cs<sys.limits.max_vm_caps and sys.vcap_active.at(cs,0)!=0 and sys.vcap_gen.at(cs,0)==cg
+if not alive{
+map_remove_at(mut sys,idx)
+removed=removed.wrap_add(1)
+}else{
+idx=idx.wrap_add(1)
+}
+}
+kill_queues_without_mappings(mut sys)
+ok(removed)
+}
+/// Map `[va, va+len)` in `vm_cap`'s VM backed by `backing[off .. off+len)` with `rights`.
+/// Enforces 4 KiB alignment, 2^64 overflow safety, backing bounds, non-overlap, monotone rights, and VRAM quota.
+pub fn vm_map(mut sys:GpuCapSystem,vm_cap:types.GpuVmCap,va:U64,backing:types.MemCap,off:U64,len:U64,rights:U32)->Res[(),types.GpuError]!nopanic{
+let ids=validate_vm_cap(sys,vm_cap)?
+let cslot=ids.0
+let vslot=ids.1
+let mslot=validate_mem_cap(sys,backing)?
+if len==0{
+return err(types.GpuError.InvalidArg)
+}
+if not types.is_page_aligned(va)or not types.is_page_aligned(off)or not types.is_page_aligned(len){
+return err(types.GpuError.Unaligned)
+}
+let va_end=match types.checked_add_u64(va,len){
+some(e)=>e
+none=>return err(types.GpuError.Overflow)
+}
+let off_end=match types.checked_add_u64(off,len){
+some(e)=>e
+none=>return err(types.GpuError.Overflow)
+}
+// Must fit inside GpuVmCap's authorized VA window and VM bounds.
+if va<sys.vcap_start.at(cslot,0)or va_end>sys.vcap_end.at(cslot,0){
+return err(types.GpuError.OutOfBounds)
+}
+if va<sys.vm_va_min.at(vslot,0)or va_end>sys.vm_va_max.at(vslot,0){
+return err(types.GpuError.OutOfBounds)
+}
+// Must fit inside backing MemCap and its underlying pool.
+if off_end>sys.mcap_len.at(mslot,0){
+return err(types.GpuError.OutOfBounds)
+}
+let abs_pool_off=match types.checked_add_u64(sys.mcap_off.at(mslot,0),off){
+some(v)=>v
+none=>return err(types.GpuError.Overflow)
+}
+let abs_pool_end=match types.checked_add_u64(abs_pool_off,len){
+some(v)=>v
+none=>return err(types.GpuError.Overflow)
+}
+let pslot=sys.mcap_pool_slot.at(mslot,0)
+if abs_pool_end>sys.pool_size.at(pslot,0){
+return err(types.GpuError.OutOfBounds)
+}
+// Rights cannot escalate beyond either GpuVmCap or backing MemCap.
+let vc_rights=types.u64_to_u32_low(sys.vcap_rights.at(cslot,0))
+let mc_rights=types.u64_to_u32_low(sys.mcap_rights.at(mslot,0))
+if not types.rights_is_subset(rights,vc_rights)or not types.rights_is_subset(rights,mc_rights){
+return err(types.GpuError.RightsEscalation)
+}
+// Non-overlap check.
+if vm_range_overlaps(sys,vslot,va,va_end){
+return err(types.GpuError.Overlap)
+}
+if sys.map_count>=sys.limits.max_mappings{
+return err(types.GpuError.TableFull)
+}
+// Charge VRAM budget atomically before inserting mapping.
+let bslot=sys.vm_budget_slot.at(vslot,-1)
+let bgen=sys.vm_budget_gen.at(vslot,0)
+charge_vram(mut sys,bslot,bgen,len)?
+let ins_idx=map_lower_bound(sys,vslot,va)
+let m=types.GpuMapping{
+vm_id:vslot,
+start:va,
+end:va_end,
+rights:rights,
+pool_slot:pslot,
+pool_off:abs_pool_off,
+mem_cap_slot:mslot,
+mem_cap_gen:backing.gen,
+vm_cap_slot:cslot,
+vm_cap_gen:vm_cap.gen,
+budget_slot:bslot,
+}
+match map_insert_at(mut sys,ins_idx,m){
+ok(_)=>ok(())
+err(e)=>{
+release_vram(mut sys,bslot,len)
+err(e)
+}
+}
+}
+/// Unmap `[va, va+len)` within `vm_cap`'s authorized range, splitting or trimming mappings and refunding VRAM quota.
+pub fn vm_unmap(mut sys:GpuCapSystem,vm_cap:types.GpuVmCap,va:U64,len:U64)->Res[U64,types.GpuError]!nopanic{
+let ids=validate_vm_cap(sys,vm_cap)?
+let cslot=ids.0
+let vslot=ids.1
+if len==0{
+return err(types.GpuError.InvalidArg)
+}
+if not types.is_page_aligned(va)or not types.is_page_aligned(len){
+return err(types.GpuError.Unaligned)
+}
+let end=match types.checked_add_u64(va,len){
+some(e)=>e
+none=>return err(types.GpuError.Overflow)
+}
+if va<sys.vcap_start.at(cslot,0)or end>sys.vcap_end.at(cslot,0){
+return err(types.GpuError.OutOfBounds)
+}
+if vm_range_busy(sys,vslot,va,end,0){
+return err(types.GpuError.Busy)
+}
+// Pre-check split capacity so unmap never fails halfway.
+var delta=0
+var scan=map_lower_bound(sys,vslot,va)
+while scan<sys.map_count and sys.map_vm_slot.at(scan,0)==vslot{
+let ms=sys.map_start.at(scan,0)
+let me=sys.map_end.at(scan,0)
+if ms>=end{
+break
+}
+if ms<va and end<me{
+delta=delta.wrap_add(1)
+}else if ms>=va and me<=end{
+delta=delta.wrap_sub(1)
+}
+scan=scan.wrap_add(1)
+}
+if sys.map_count.wrap_add(delta)>sys.limits.max_mappings{
+return err(types.GpuError.TableFull)
+}
+var unmapped_bytes:U64=0
+var idx=map_lower_bound(sys,vslot,va)
+while idx<sys.map_count and sys.map_vm_slot.at(idx,0)==vslot{
+let ms=sys.map_start.at(idx,0)
+let me=sys.map_end.at(idx,0)
+if ms>=end{
+break
+}
+if ms>=va and me<=end{
+unmapped_bytes=unmapped_bytes.wrap_add(me.wrap_sub(ms))
+map_remove_at(mut sys,idx)
+}else if ms<va and end<me{
+// Interior split: left [ms, va), right [end, me)
+let orig=map_at(sys,idx)
+let hole=end.wrap_sub(va)
+let right_off=orig.pool_off.wrap_add(end.wrap_sub(ms))
+let right=types.GpuMapping{
+vm_id:orig.vm_id,
+start:end,
+end:me,
+rights:orig.rights,
+pool_slot:orig.pool_slot,
+pool_off:right_off,
+mem_cap_slot:orig.mem_cap_slot,
+mem_cap_gen:orig.mem_cap_gen,
+vm_cap_slot:orig.vm_cap_slot,
+vm_cap_gen:orig.vm_cap_gen,
+budget_slot:orig.budget_slot,
+}
+sys.map_end.put(idx,va)
+release_vram(mut sys,orig.budget_slot,hole)
+unmapped_bytes=unmapped_bytes.wrap_add(hole)
+map_insert_at(mut sys,idx.wrap_add(1),right)?
+break
+}else if ms<va{
+// Trim right tail: [ms, va)
+let trimmed=me.wrap_sub(va)
+sys.map_end.put(idx,va)
+release_vram(mut sys,sys.map_budget_slot.at(idx,-1),trimmed)
+unmapped_bytes=unmapped_bytes.wrap_add(trimmed)
+idx=idx.wrap_add(1)
+}else{
+// Trim left head: [end, me)
+let trimmed=end.wrap_sub(ms)
+sys.map_start.put(idx,end)
+sys.map_pool_off.put(idx,sys.map_pool_off.at(idx,0).wrap_add(trimmed))
+release_vram(mut sys,sys.map_budget_slot.at(idx,-1),trimmed)
+unmapped_bytes=unmapped_bytes.wrap_add(trimmed)
+idx=idx.wrap_add(1)
+}
+}
+ok(unmapped_bytes)
+}
+/// Narrow permissions on `[va, va+len)` within `vm_cap`.
+/// Enforces contiguous coverage and strict monotonicity: rights can ONLY narrow, never escalate.
+pub fn vm_protect(mut sys:GpuCapSystem,vm_cap:types.GpuVmCap,va:U64,len:U64,new_rights:U32)->Res[(),types.GpuError]!nopanic{
+let ids=validate_vm_cap(sys,vm_cap)?
+let cslot=ids.0
+let vslot=ids.1
+if len==0{
+return err(types.GpuError.InvalidArg)
+}
+if not types.is_page_aligned(va)or not types.is_page_aligned(len){
+return err(types.GpuError.Unaligned)
+}
+let end=match types.checked_add_u64(va,len){
+some(e)=>e
+none=>return err(types.GpuError.Overflow)
+}
+if va<sys.vcap_start.at(cslot,0)or end>sys.vcap_end.at(cslot,0){
+return err(types.GpuError.OutOfBounds)
+}
+let vc_rights=types.u64_to_u32_low(sys.vcap_rights.at(cslot,0))
+if not types.rights_is_subset(new_rights,vc_rights){
+return err(types.GpuError.RightsEscalation)
+}
+if vm_range_busy(sys,vslot,va,end,new_rights){
+return err(types.GpuError.Busy)
+}
+// Atomic pre-check: contiguous coverage, monotone rights, and split capacity.
+var cur=va
+var scan=map_lower_bound(sys,vslot,va)
+var splits=0
+while cur<end{
+if scan>=sys.map_count or sys.map_vm_slot.at(scan,0)!=vslot{
+return err(types.GpuError.NotFound)
+}
+let ms=sys.map_start.at(scan,0)
+let me=sys.map_end.at(scan,0)
+if ms>cur{
+return err(types.GpuError.NotFound)
+}
+let cur_rights=types.u64_to_u32_low(sys.map_rights.at(scan,0))
+if not types.rights_is_subset(new_rights,cur_rights){
+return err(types.GpuError.RightsEscalation)
+}
+if ms<va{
+splits=splits.wrap_add(1)
+}
+if me>end{
+splits=splits.wrap_add(1)
+}
+cur=if me<end{me}else{end}
+scan=scan.wrap_add(1)
+}
+if sys.map_count.wrap_add(splits)>sys.limits.max_mappings{
+return err(types.GpuError.TableFull)
+}
+// Apply splits and narrowed permissions.
+var idx=map_lower_bound(sys,vslot,va)
+while idx<sys.map_count and sys.map_vm_slot.at(idx,0)==vslot{
+let ms=sys.map_start.at(idx,0)
+let me=sys.map_end.at(idx,0)
+if ms>=end{
+break
+}
+if ms<va{
+let orig=map_at(sys,idx)
+let right=types.GpuMapping{
+vm_id:orig.vm_id,
+start:va,
+end:me,
+rights:orig.rights,
+pool_slot:orig.pool_slot,
+pool_off:orig.pool_off.wrap_add(va.wrap_sub(ms)),
+mem_cap_slot:orig.mem_cap_slot,
+mem_cap_gen:orig.mem_cap_gen,
+vm_cap_slot:orig.vm_cap_slot,
+vm_cap_gen:orig.vm_cap_gen,
+budget_slot:orig.budget_slot,
+}
+sys.map_end.put(idx,va)
+map_insert_at(mut sys,idx.wrap_add(1),right)?
+idx=idx.wrap_add(1)
+continue
+}
+if me>end{
+let orig=map_at(sys,idx)
+let right=types.GpuMapping{
+vm_id:orig.vm_id,
+start:end,
+end:me,
+rights:orig.rights,
+pool_slot:orig.pool_slot,
+pool_off:orig.pool_off.wrap_add(end.wrap_sub(ms)),
+mem_cap_slot:orig.mem_cap_slot,
+mem_cap_gen:orig.mem_cap_gen,
+vm_cap_slot:orig.vm_cap_slot,
+vm_cap_gen:orig.vm_cap_gen,
+budget_slot:orig.budget_slot,
+}
+sys.map_end.put(idx,end)
+sys.map_rights.put(idx,types.u32_to_u64(new_rights))
+map_insert_at(mut sys,idx.wrap_add(1),right)?
+break
+}
+sys.map_rights.put(idx,types.u32_to_u64(new_rights))
+idx=idx.wrap_add(1)
+}
+ok(())
+}
+/// Validate that `[va, va+len)` is contiguously mapped in `vm_slot` with `required_rights`.
+/// Returns `WrongVm` if the range is not mapped in `vm_slot` (including when mapped in another VM),
+/// or `PermissionDenied` if mapped in `vm_slot` without sufficient rights.
+pub fn vm_validate_access(sys:GpuCapSystem,vm_slot:Int,va:U64,len:U64,required_rights:U32)->Res[(),types.GpuError]!nopanic{
+if vm_slot<0 or vm_slot>=sys.limits.max_vms or sys.vm_active.at(vm_slot,0)==0{
+return err(types.GpuError.InvalidCap)
+}
+if sys.vm_is_reset.at(vm_slot,0)!=0{
+return err(types.GpuError.Reset)
+}
+if len==0{
+return err(types.GpuError.InvalidArg)
+}
+let end=match types.checked_add_u64(va,len){
+some(e)=>e
+none=>return err(types.GpuError.Overflow)
+}
+var cur=va
+var idx=map_lower_bound(sys,vm_slot,va)
+while cur<end{
+if idx>=sys.map_count or sys.map_vm_slot.at(idx,0)!=vm_slot{
+return err(types.GpuError.WrongVm)
+}
+let ms=sys.map_start.at(idx,0)
+let me=sys.map_end.at(idx,0)
+if ms>cur{
+return err(types.GpuError.WrongVm)
+}
+let mr=types.u64_to_u32_low(sys.map_rights.at(idx,0))
+if not types.rights_is_subset(required_rights,mr){
+return err(types.GpuError.PermissionDenied)
+}
+cur=if me<end{me}else{end}
+idx=idx.wrap_add(1)
+}
+ok(())
+}
+/// Count active mappings in `vm_cap`'s VM.
+pub fn vm_mapping_count(sys:GpuCapSystem,vm_cap:types.GpuVmCap)->Res[Int,types.GpuError]!nopanic{
+let ids=validate_vm_cap_allow_reset(sys,vm_cap)?
+let vslot=ids.1
+var count=0
+var i=0
+while i<sys.map_count{
+if sys.map_vm_slot.at(i,0)==vslot{
+count=count.wrap_add(1)
+}
+i=i.wrap_add(1)
+}
+ok(count)
+}
+/// Remove all mappings in `vm_slot` (used by `gpu_reset`).
+pub fn vm_drop_all_mappings(mut sys:GpuCapSystem,vm_slot:Int)->Int!nopanic{
+var dropped=0
+var idx=0
+while idx<sys.map_count{
+if sys.map_vm_slot.at(idx,0)==vm_slot{
+map_remove_at(mut sys,idx)
+dropped=dropped.wrap_add(1)
+}else{
+idx=idx.wrap_add(1)
+}
+}
+dropped
+}
