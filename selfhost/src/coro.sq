@@ -484,6 +484,100 @@ funcs.push(cancel_fn(ty,i,cancel_info[i],cancel_fns,funcs[i].name,funcs[i].pos))
 }
 (funcs,cx,main,tests)
 }
+// A SIMD vector does not sit inside a value, so it never sits in a frame: what crosses one (a value alive
+// while a call waits, a parameter or the result of a waiting function) crosses it as its lanes (6.3b4b).
+fn lanes_of(mut f:sir.Func,b:Int,v:Int,at:Int)->List[Int]{
+let l=types.vector_lane(f.ty(v)).unwrap_or(types.Lane.Word)
+var out:List[Int]=[]
+for i in 0..types.lane_count(l){
+let c=push_at(mut f,b,sir.Inst.IConst(sir.Const.KInt(i)),int_ty(),at)
+out.push(push_at(mut f,b,sir.Inst.IBuiltin("index",[v,c]),types.lane_ty(l),at))
+}
+out
+}
+// The vector of type `t` with these lanes, made at the end of block `b`.
+fn vector_of(mut f:sir.Func,b:Int,t:types.Ty,lanes:List[Int],at:Int)->Int{
+let l=types.vector_lane(t).unwrap_or(types.Lane.Word)
+var v=push_at(mut f,b,sir.Inst.IBuiltin("{types.lane_name(l)}.splat",[lanes[0]]),t,at)
+for i in 1..lanes.len(){
+let c=push_at(mut f,b,sir.Inst.IConst(sir.Const.KInt(i)),int_ty(),at)
+v=push_at(mut f,b,sir.Inst.IBuiltin("index_set",[v,c,lanes[i]]),t,at)
+}
+v
+}
+// The fields a value of type `t` takes in a frame.
+fn frame_fields(t:types.Ty)->List[types.Ty]{
+match types.vector_lane(t){
+some(l)=>[types.lane_ty(l)]*types.lane_count(l)
+none=>[t]
+}
+}
+// `values` as they go into a frame, at the end of block `b`.
+fn flatten(mut f:sir.Func,b:Int,values:List[Int],at:Int)->List[Int]{
+var out:List[Int]=[]
+for v in values{
+if types.vector_lane(f.ty(v)).is_some(){
+for x in lanes_of(mut f,b,v,at){
+out.push(x)
+}
+}else{
+out.push(v)
+}
+}
+out
+}
+// The first suspension point with a vector alive across it, and those vectors.
+fn vector_across(f:sir.Func,a:Analysis)->Opt[((Int,Int),List[Int])]{
+var at:List[(Int,Int)]=[]
+for b in 0..f.blocks.len(){
+let insts=f.blocks[b].insts
+for k in 0..insts.len(){
+if is_point(f,insts[k],a){
+at.push((b,k))
+}
+}
+}
+let lives=live_across(f,at)
+for i in 0..at.len(){
+let vectors=lives[i].filter(|v|types.vector_lane(f.ty(v)).is_some())
+if not vectors.is_empty(){
+return some((at[i],vectors))
+}
+}
+none
+}
+// No vector stays alive across a suspension point: its lanes are read before the call, the vector is
+// made again from them after it, and the uses the call reaches take the new one.
+fn split_vectors(mut f:sir.Func,a:Analysis){
+loop{
+let found=match vector_across(f,a){
+some(x)=>x
+none=>return
+}
+let(spot,vectors)=found
+let(b,index)=spot
+let at=f.values[f.blocks[b].insts[index]].at
+let point=f.blocks[b].insts[index]
+let rest=f.blocks[b].insts.drop(index+1)
+let term=f.blocks[b].term
+f.blocks[b].insts=f.blocks[b].insts.take(index)
+let lanes=vectors.map(|v|lanes_of(mut f,b,v,at))
+f.blocks[b].insts.push(point)
+let after=f.new_block()
+f.blocks[b].term=some(sir.Term.TJump(after,[]))
+var made:List[Int]=[]
+for j in 0..vectors.len(){
+made.push(vector_of(mut f,after,f.values[vectors[j]].ty,lanes[j],at))
+}
+for x in rest{
+f.blocks[after].insts.push(x)
+}
+f.blocks[after].term=term
+for j in 0..vectors.len(){
+repair(mut f,vectors[j],[(after,made[j])])
+}
+}
+}
 // Before liveness: a `return` gives the frame of variant 0, after releasing the borrowed parameters
 // the frame holds. Then the points with the values live across them.
 fn prepare(mut f:sir.Func,cx:tyctx.Cx,a:Analysis,ty:Types,me:Int)->List[Point]{
@@ -502,12 +596,14 @@ let at=f.values[v].at
 for p in held{
 let _d=push_at(mut f,b,sir.Inst.IDrop(p),ty.unit,at)
 }
-let d=push_at(mut f,b,sir.Inst.IVariant(ty.frames[me],0,[v]),frame,at)
+let out=flatten(mut f,b,[v],at)
+let d=push_at(mut f,b,sir.Inst.IVariant(ty.frames[me],0,out),frame,at)
 f.blocks[b].term=some(sir.Term.TReturn(d))
 }
 _=>{}
 }
 }
+split_vectors(mut f,a)
 var at:List[(Int,Int)]=[]
 var kinds:List[(Int,Int)]=[]
 for b in 0..f.blocks.len(){
@@ -536,7 +632,13 @@ types.FieldDef{name:"",ty:t,public:true}
 }
 // The variants of the frame of function `me`.
 fn fill_frame(f:sir.Func,mut cx:tyctx.Cx,ty:Types,me:Int,points:List[Point]){
-var variants=[types.VariantDef{name:"done",fields:[field(ty.results[me])],named:false},types.VariantDef{name:"start",fields:f.params.map(|t|field(t)),named:false}]
+var taken:List[types.FieldDef]=[]
+for t in f.params{
+for x in frame_fields(t){
+taken.push(field(x))
+}
+}
+var variants=[types.VariantDef{name:"done",fields:frame_fields(ty.results[me]).map(|x|field(x)),named:false},types.VariantDef{name:"start",fields:taken,named:false}]
 for k in 0..points.len(){
 let p=points[k]
 var fields=p.live.map(|v|field(f.values[v].ty))
@@ -581,8 +683,14 @@ f.blocks.push(sir.Blk{params:blk.params,insts:blk.insts,term:term})
 // The start, then one block per point reloading its state.
 let start=f.new_block()
 var ps:List[Int]=[]
+var slot=0
 for j in 0..old.params.len(){
-ps.push(push_at(mut f,start,sir.Inst.ITakeVariantField(fr,1,j),old.params[j],0))
+var read:List[Int]=[]
+for t in frame_fields(old.params[j]){
+read.push(push_at(mut f,start,sir.Inst.ITakeVariantField(fr,1,slot),t,0))
+slot+=1
+}
+ps.push(if types.vector_lane(old.params[j]).is_some(){vector_of(mut f,start,old.params[j],read,0)}else{read[0]})
 }
 f.blocks[start].term=some(sir.Term.TJump(1,ps))
 var cases:List[Int]=[]
@@ -653,7 +761,8 @@ let _dup=push_at(mut f,cb,sir.Inst.IDup(x),ty.unit,at)
 }
 }
 child_ty=frame_ty(ty,p.callee)
-child=push_at(mut f,cb,sir.Inst.IVariant(ty.frames[p.callee],1,args),child_ty,at)
+let passed=flatten(mut f,cb,args,at)
+child=push_at(mut f,cb,sir.Inst.IVariant(ty.frames[p.callee],1,passed),child_ty,at)
 }
 DInst(ICallIndirect(c,args))=>{
 child_ty=erased(ty,result)
@@ -708,7 +817,19 @@ f.blocks[resumed].term=some(sir.Term.TSwitch(t,arms,pending))
 held.push(more)
 let suspended=push_at(mut f,pending,sir.Inst.IVariant(adt,state,held),frame,at)
 f.blocks[pending].term=some(sir.Term.TReturn(suspended))
-f.values[p.value].def=sir.ValueDef.DInst(sir.Inst.IVariantField(stepped,0,0))
+match types.vector_lane(result){
+some(l)=>{
+var read:List[Int]=[]
+for i in 0..types.lane_count(l){
+read.push(push_at(mut f,cont,sir.Inst.IVariantField(stepped,0,i),types.lane_ty(l),at))
+}
+// The call's value becomes the last step of making the vector.
+let made=vector_of(mut f,cont,result,read,at)
+f.values[p.value].def=f.values[made].def
+let _last=f.blocks[cont].insts.pop()
+}
+none=>f.values[p.value].def=sir.ValueDef.DInst(sir.Inst.IVariantField(stepped,0,0))
+}
 f.blocks[cont].insts.push(p.value)
 let _d5=push_at(mut f,cont,sir.Inst.IDrop(stepped),ty.unit,at)
 }
