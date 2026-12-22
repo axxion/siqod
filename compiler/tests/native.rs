@@ -956,6 +956,17 @@ fn reflection_and_derived_show_and_json() {
     assert_eq!(out.lines().count(), 51);
 }
 
+/// 2.4c: `type_info` of the collections says what they are; `@derive(Default)` of a struct is built natively and `Default.default` of a type of the program is called; reflection
+/// information used outside its loop (captured by a closure of the body, passed to a helper) is no trap.
+#[test]
+fn reflection_outside_its_loop_and_kinds_of_collections() {
+    let out = same(
+        "reflection-rest",
+        "use std.io\n@derive(Default, Show)\nstruct P { x: Int, s: Str }\nfn name_of[T, F](f: FieldInfo[T, F]) -> Str { f.name }\nfn main() !io {\n    let p: P = P.default()\n    io.print(\"{p}\")\n    comptime for f in type_info[P].fields {\n        let g = || f.name\n        io.print(\"{g()} {name_of(f)}\")\n    }\n    io.print(\"{type_info[List[Int]].kind} {type_info[Array[Int, 3]].kind} {type_info[Map[Str, Int]].kind} {type_info[Set[Int]].kind} {type_info[Slice[Int]].kind}\")\n    io.print(\"{type_info[Map[Str, Int]].name} {type_info[Array[Int, 3]].name}\")\n}\n",
+    );
+    assert_eq!(out, "P { x: 0, s: \"\" }\nx x\ns s\nlist array map set slice\nMap Array\n");
+}
+
 /// `List[Int].sort` is a radix sort for long lists: negative numbers, constant digits, extreme values.
 #[test]
 fn radix_sort_of_integers() {
