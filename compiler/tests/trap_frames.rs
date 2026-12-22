@@ -83,3 +83,33 @@ fn an_allocation_that_is_refused_names_its_function() {
     let src = "fn deep(n: Int) -> Int {\n    if n == 0 { 0 } else { deep(n - 1) + 1 }\n}\nfn f(n: Int) -> Int {\n    let xs: List[Int] = List.with_capacity(n)\n    xs.len()\n}\nfn main() {\n    print(deep(9))\n    print(f(1 << 45))\n}\n";
     same_trace("oom_capacity", src, &[], BOTH);
 }
+
+/// A failing task names the call of `spawn` below its own frames, as the interpreter does: a task, a task of a task, a trap in a runtime
+/// helper inside a task, and a trap in `main` after a task has finished (no spawn is left behind).
+#[test]
+fn a_task_names_where_it_was_spawned() {
+    let src = "use std.io\nuse std.task\nfn boom(xs: List[Int]) -> Int {\n    xs[7]\n}\nfn one() !async {\n    task.scope(|s| {\n        let h = s.spawn(|| boom([1]))\n        print(h.join())\n    })\n}\nfn nested() !async {\n    task.scope(|s| {\n        let h = s.spawn(|| {\n            let a = task.scope(|t| {\n                let g = t.spawn(|| 1)\n                g.join()\n            })\n            boom([a])\n        })\n        print(h.join())\n    })\n}\nfn helper() !async {\n    task.scope(|s| {\n        let h = s.spawn(|| {\n            var ys = [1]\n            ys.remove(9)\n        })\n        print(h.join())\n    })\n}\nfn after() !async {\n    let a = task.scope(|s| {\n        let h = s.spawn(|| 1)\n        h.join()\n    })\n    print(boom([a]))\n}\npub fn main() !io !async {\n    let which = arg(0)\n    if which == \"one\" {\n        one()\n    } else if which == \"nested\" {\n        nested()\n    } else if which == \"helper\" {\n        helper()\n    } else {\n        after()\n    }\n}\n";
+    for which in ["one", "nested", "helper", "after"] {
+        same_trace(&format!("spawn_{which}"), src, &[which], BOTH);
+    }
+}
+
+/// A crash has no call at the faulting instruction: its line comes from the line table of the image, through inlined calls too.
+#[test]
+fn a_crash_names_the_line_of_the_instruction() {
+    let src = "fn read(a: U64) -> Int !unsafe {\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(a)\n        p.read()\n    }\n}\nfn second(a: U64, n: Int) -> Int !unsafe {\n    var t = n + 1\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(a)\n        if n > 3 {\n            p.write(1)\n        }\n        t += 1\n        t += p.read()\n    }\n    t\n}\nfn main() !unsafe {\n    if arg(0) == \"read\" {\n        print(read(16))\n    } else {\n        print(second(16, arg(0).len()))\n    }\n}\n";
+    for which in ["read", "x", "write_it"] {
+        let dir = common::program(&format!("crash_{which}.sq"), src);
+        let file = format!("crash_{which}.sq");
+        let want = common::siq_in(&dir, &["run", file.as_str(), "--", which]);
+        assert_eq!(want.status, 101, "{which}: {}", want.stderr);
+        for (i, flags) in BOTH.iter().enumerate() {
+            let exe = common::build_exe(&format!("crash_{which}_{i}"), src, flags).unwrap_or_else(|e| panic!("does not build:\n{e}"));
+            let o = common::run_exe(&exe, &[which]);
+            let err = common::text(&o.stderr);
+            let got: Vec<String> = frames(&err).iter().map(|f| f.replace(&format!("crash_{which}_{i}.sq"), &file)).collect();
+            assert_eq!(o.status.code(), Some(101), "{which} {flags:?}: {err}");
+            assert_eq!(got, frames(&want.stderr), "{which} {flags:?}: {err}\nthe interpreter:\n{}", want.stderr);
+        }
+    }
+}

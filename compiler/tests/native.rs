@@ -148,8 +148,9 @@ fn traps_print_a_call_trace_with_lines() {
     assert_eq!(err.trim().replace("\r\n", "\n"), trap_text("error: index 5 out of bounds for length 1", &["down at deep.sq:3", "down at deep.sq:5", "down at deep.sq:5", "main at deep.sq:8"]));
 }
 
-/// A crash caught by the handler prints the trace from the faulting function (without a line: the
-/// instruction is not a call), cut after 32 frames; a wild pointer names the function that read it.
+/// A crash caught by the handler prints the trace from the faulting function with its line (from
+/// the compact line table), collapsing repeating recursion cycles on stack overflow; a wild pointer
+/// names the function and line that read it, including through inlined calls.
 #[test]
 fn crashes_print_a_call_trace() {
     let src = "fn depth(n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + depth(n - 1) }\n}\npub fn main() {\n    let _x = depth(100000000)\n}\n";
@@ -157,12 +158,96 @@ fn crashes_print_a_call_trace() {
     let err = err.replace("\r\n", "\n");
     let lines: Vec<&str> = err.lines().collect();
     assert_eq!(code, 101);
-    assert_eq!(lines.len(), 34, "{err}");
-    assert_eq!(&lines[..3], &["error: stack overflow: recursion too deep", "  in depth", "  in depth at overflow-trace.sq:2"], "{err}");
-    assert_eq!(lines[33], "  ...");
+    assert_eq!(
+        lines,
+        vec![
+            "error: stack overflow: recursion too deep",
+            "  in depth at overflow-trace.sq:2",
+            "  ... (1 frame repeats)",
+        ],
+        "{err}"
+    );
+    let mutual = "fn ping(n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + pong(n - 1) }\n}\nfn pong(n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + ping(n - 1) }\n}\npub fn main() {\n    let _x = ping(100000000)\n}\n";
+    let (code, _, err) = run("mutual-overflow-trace", mutual);
+    let err = err.replace("\r\n", "\n");
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(code, 101);
+    assert_eq!(lines[0], "error: stack overflow: recursion too deep", "{err}");
+    assert_eq!(lines.last(), Some(&"  ... (2 frames repeat)"), "{err}");
+    assert!(lines.len() <= 5, "expected compact mutual cycle, got:\n{err}");
+    assert!(lines.iter().any(|l| *l == "  in ping at mutual-overflow-trace.sq:2"), "{err}");
+    assert!(lines.iter().any(|l| *l == "  in pong at mutual-overflow-trace.sq:5"), "{err}");
     let src = "use std.io\nfn peek(a: U64, n: Int) -> Int !unsafe {\n    if n > 0 {\n        return peek(a, n - 1) + 1\n    }\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(a)\n        p.read()\n    }\n}\npub fn main() !io !unsafe {\n    io.print(\"{peek(16, 1)}\")\n}\n";
     let (code, _, err) = run("wild-trace", src);
-    assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: invalid memory access", &["peek", "peek at wild-trace.sq:4", "main at wild-trace.sq:12"]).as_str()));
+    assert_eq!(
+        (code, err.trim().replace("\r\n", "\n").as_str()),
+        (
+            101,
+            trap_text(
+                "error: invalid memory access",
+                &["peek at wild-trace.sq:8", "peek at wild-trace.sq:4", "main at wild-trace.sq:12"]
+            )
+            .as_str()
+        )
+    );
+    let inlined = "use std.io\nfn deref_bad(a: U64) -> Int !unsafe {\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(a)\n        p.read()\n    }\n}\npub fn main() !io !unsafe {\n    io.print(\"{deref_bad(16)}\")\n}\n";
+    let (code, _, err) = run("inlined-wild-trace", inlined);
+    assert_eq!(
+        (code, err.trim().replace("\r\n", "\n").as_str()),
+        (
+            101,
+            trap_text(
+                "error: invalid memory access",
+                &["deref_bad at inlined-wild-trace.sq:5", "main at inlined-wild-trace.sq:9"]
+            )
+            .as_str()
+        )
+    );
+}
+
+/// Traps inside runtime helpers (`List.remove`, `Str.slice`, etc.) find their exact caller without
+/// scanning the stack, even when the caller has a large stack frame.
+#[test]
+fn runtime_helper_traps_name_exact_caller() {
+    let src = "fn bad_remove(xs: List[Int]) -> Int {\n    var ys = xs\n    let a0 = ys.len() + 1\n    let a1 = a0 + 1\n    let a2 = a1 + 1\n    let a3 = a2 + 1\n    let a4 = a3 + 1\n    let a5 = a4 + 1\n    let a6 = a5 + 1\n    let a7 = a6 + 1\n    let a8 = a7 + 1\n    let a9 = a8 + 1\n    let _v = ys.remove(99)\n    a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9\n}\npub fn main() {\n    let _x = bad_remove([1, 2])\n}\n";
+    let (code, _, err) = run("helper-remove-trace", src);
+    assert_eq!(
+        (code, err.trim().replace("\r\n", "\n").as_str()),
+        (
+            101,
+            trap_text(
+                "error: index 99 out of bounds for length 2",
+                &["bad_remove at helper-remove-trace.sq:13", "main at helper-remove-trace.sq:17"]
+            )
+            .as_str()
+        )
+    );
+    let src2 = "fn bad_slice(s: Str) -> Str {\n    s[0..99]\n}\npub fn main() {\n    let _x = bad_slice(\"hi\")\n}\n";
+    let (code, _, err) = run("helper-slice-trace", src2);
+    assert_eq!(
+        (code, err.trim().replace("\r\n", "\n").as_str()),
+        (
+            101,
+            trap_text(
+                "error: slice 0..99 out of bounds for length 2",
+                &["bad_slice at helper-slice-trace.sq:2", "main at helper-slice-trace.sq:5"]
+            )
+            .as_str()
+        )
+    );
+    let src3 = "fn bad_shared_set(xs: List[Int]) -> List[Int] {\n    var ys = xs\n    ys[99] = 7\n    ys\n}\npub fn main() {\n    let a = [1, 2]\n    let _b = bad_shared_set(a)\n    let _c = a.len()\n}\n";
+    let (code, _, err) = run("helper-set-trace", src3);
+    assert_eq!(
+        (code, err.trim().replace("\r\n", "\n").as_str()),
+        (
+            101,
+            trap_text(
+                "error: index 99 out of bounds for length 2",
+                &["bad_shared_set at helper-set-trace.sq:3", "main at helper-set-trace.sq:8"]
+            )
+            .as_str()
+        )
+    );
 }
 
 /// What a trap prints: the message, then the call trace.
@@ -641,7 +726,23 @@ fn task_failures_natively() {
     // Tasks run on the program's stack, so the trace names where `main` waits (in `recv`, inlined).
     assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, "error: deadlock: every task is waiting\n  in task.Channel.recv[Int]\n  in main at tasks_deadlock.sq:4"));
     let (code, _, err) = run("tasks_failure", "use std.io\nuse std.task\npub fn main() !io !async {\n    let r = task.scope(|s| {\n        let h = s.spawn(|| {\n            let xs: List[Int] = []\n            xs[3]\n        })\n        h.join()\n    })\n    io.print(\"{r}\")\n}\n");
-    assert_eq!(code, 101, "{err}");
+    let err_norm = err.trim().replace("\r\n", "\n");
+    let lines: Vec<&str> = err_norm.lines().collect();
+    assert_eq!(code, 101, "{err_norm}");
+    assert_eq!(lines[0], "error: index 3 out of bounds for length 0", "{err_norm}");
+    assert!(lines.len() >= 3, "expected task frame and spawn site frame:\n{err_norm}");
+    assert!(lines[1].ends_with(" at tasks_failure.sq:7"), "expected task trap at line 7:\n{err_norm}");
+    assert!(lines.iter().skip(2).any(|l| l.ends_with(" at tasks_failure.sq:5")), "expected spawn site at line 5:\n{err_norm}");
+    // Also verify task spawn site on a worker thread (`SIQ_THREADS=2`).
+    let path = exe("tasks_failure_mt", "use std.io\nuse std.task\npub fn main() !io !async {\n    let r = task.scope(|s| {\n        let h = s.spawn(|| {\n            let xs: List[Int] = []\n            xs[3]\n        })\n        h.join()\n    })\n    io.print(\"{r}\")\n}\n");
+    let out = common::output_within(Command::new(&path).env("SIQ_THREADS", "2")).unwrap();
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let err_mt = String::from_utf8_lossy(&out.stderr).trim().replace("\r\n", "\n");
+    let lines_mt: Vec<&str> = err_mt.lines().collect();
+    assert_eq!(out.status.code(), Some(101), "{err_mt}");
+    assert!(lines_mt.len() >= 3, "expected task frame and spawn site on worker thread:\n{err_mt}");
+    assert!(lines_mt[1].ends_with(" at tasks_failure_mt.sq:7"), "{err_mt}");
+    assert!(lines_mt.iter().skip(2).any(|l| l.ends_with(" at tasks_failure_mt.sq:5")), "{err_mt}");
 }
 
 /// A bounded channel (`send` waits while it is full) and `Shared.modify`: the same on the interpreter, natively and

@@ -22,7 +22,7 @@ Markers: **[open]** not yet decided, **[measure]** to be validated by benchmarks
 - Two optimization levels from the same backend: `dev` (fast compile) and `release`.
 - Inline `asm` for code that must talk to the CPU directly.
 - A SIR interpreter exists only to run `comptime` code.
-- Debug information: every SIR value keeps the source position it was lowered from, and the backend writes a table of call sites (return address, function, file, line, stack bytes) with each function's frame depth. A native trap walks it and prints the call trace the interpreter prints, with lines: `  in pick at main.sq:2`. Code inlined into a caller keeps its own lines under the caller's name. DWARF line tables for ELF and CodeView/PDB for PE are not written yet.
+- Debug information: every SIR value keeps the source position it was lowered from, and the backend writes a table of call sites (return address, function, file, line, stack bytes) with each function's frame depth. A native trap walks it and prints the call trace the interpreter prints, with lines: `  in pick at main.sq:2`. A crash is not a call: a second table (code offset, inlined call, file, line, one row where the line changes) gives the line of the faulting instruction, found by binary search. A failing task prints the call of `spawn` below its frames (the site is kept per task and per thread). Of a trace longer than 32 frames the shortest cycle of up to 16 frames is printed once, with `... (N frames repeat)`. Code inlined into a caller keeps its own lines under the caller's name. DWARF line tables for ELF and CodeView/PDB for PE are not written yet.
 
 **Performance strategy.** The language gives the optimizer facts C cannot:
 - No shared mutable memory, so two accesses never alias.
