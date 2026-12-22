@@ -1127,7 +1127,7 @@ fn workspace_symbol_does_not_follow_linked_directories() {
     let dir = &scratch.0;
     let src = dir.join("src");
     std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"links\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"links\"\nversion = \"0.1.0\"\nedition = \"2027\"\nlicense = \"MIT\"\n").unwrap();
     std::fs::write(src.join("main.sq"), "fn main() {}\n").unwrap();
     let links = [src.join("one"), src.join("two")];
     for link in &links {
@@ -1148,6 +1148,11 @@ fn workspace_symbol_does_not_follow_linked_directories() {
     let main = path_to_uri(&src.join("main.sq"));
     assert!(diagnostics(&c.open(&main, "fn main() {}\n")).is_empty());
     finish(c);
+    // So does the walk behind the lock and the audit of the package.
+    for command in ["lock", "audit"] {
+        let out = Command::new(common::siq()).arg(command).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{command}: {out:?}");
+    }
     for link in &links {
         // the link, not what it points to
         #[cfg(unix)]
