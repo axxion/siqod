@@ -75,6 +75,6 @@ compare  == != < <= > >=      by value: 1.10 == 1.1   (not Hash: the scale is pa
 - `decimal.of_big(b)` wraps a `bigint.Big` (scale 0). `x.sqrt(scale, mode)` is the square root with `scale` digits, rounded by `mode` (a tie is possible: `2.25` at scale 0 is 1.5; `x` not negative). `decimal.pi(scale)` and `decimal.e(scale)` are correctly rounded to the nearest (20 guard digits). Checked against Python's `decimal` and an integer Chudnovsky in `compiler/tests/lib/decimal_more.sq`.
 - `Float` conversion is `to_float` (the nearest double); there is no `from_float` (the digits of a double are not what a person wrote: `0.1` is 0.1000000000000000055...). Write `decimal.parse("0.1")`.
 - Money: keep `unscaled` in cents with `from_int(cents, 2)` or parse the text; add and compare freely; `round(2, mode)` after a multiplication by a rate; split an amount with `div` and give the rest to the last part.
-- JSON: a `Dec` has no JSON form of its own; carry it as its `show()` text and `parse` it back (a JSON number would go through a `Float`).
+- JSON: a `Dec` (and a `Big`) is the string `show` writes, scale kept (`"-12.50"`); a JSON integer is read exactly, a JSON float is refused.
 
 Checked against Python's `decimal` (sums, products, `quantize` in every mode) and `fractions` (quotients rounded by hand) over generated cases: `compiler/tests/bigint`.
