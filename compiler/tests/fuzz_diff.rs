@@ -206,3 +206,37 @@ fn the_generator_reports_its_grammar_coverage() {
     let t = String::from_utf8_lossy(&o.stdout);
     assert!(t.contains("pairs produced") && t.contains("pairs never produced"), "{t}");
 }
+
+/// 9.30: the pass subsets of `fuzz/run.py` hold every pair of the passes that `siq help` names in all four states, and generated programs
+/// agree with the interpreter under each subset, on the interpreter, natively and on wasm (when there is a node).
+#[test]
+fn the_pairwise_pass_subsets_cover_every_pair_and_agree() {
+    let Some(py) = python() else {
+        return;
+    };
+    let help = common::siq_in(&fuzz_dir(), &["help"]).stdout;
+    let named = help.split("--opt=").nth(1).and_then(|t| t.split([']', ' ', '\n']).next()).expect("siq help names the passes").to_string();
+    let program = "import run\nP = run.PASSES\nrows = [set(r.split(',')) - {''} for r in run.PAIRWISE]\n\
+        bad = [(a, b, x, y) for i, a in enumerate(P) for b in P[i + 1:] for x in (False, True) for y in (False, True) if not any((a in r) == x and (b in r) == y for r in rows)]\n\
+        print(','.join(P), len(run.PAIRWISE), bad)\n";
+    let o = Command::new(py).env("PYTHONUTF8", "1").current_dir(fuzz_dir()).args(["-c", program]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), format!("{named} 6 []"), "{}", String::from_utf8_lossy(&o.stderr));
+    let work = common::scratch("pairwise");
+    let node = Command::new("node").arg("--version").output().is_ok();
+    let backends = if node { "interp,native,wasm" } else { "interp,native" };
+    let out = Command::new(py)
+        .env("PYTHONUTF8", "1")
+        .current_dir(fuzz_dir())
+        .arg("run.py")
+        .arg("--siq")
+        .arg(common::siq())
+        .arg("--work")
+        .arg(&work)
+        .args(["--seeds", "1", "8", "--batch", "4", "--jobs", "2", "--pairwise", "--backends", backends])
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let findings = std::fs::read_to_string(work.join("findings/findings.jsonl")).unwrap_or_default();
+    assert!(out.status.success(), "a pass subset changes what a program does:\n{text}\n{findings}");
+    assert!(text.contains("\"compared:native@5\": 8"), "{text}");
+}

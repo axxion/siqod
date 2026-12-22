@@ -57,6 +57,11 @@ Everything is in `DIR/findings`: `findings.jsonl` (one line per mismatch, build 
 `seed-N.sq` (the program of that seed alone). The same seed is the same program on any machine with the same Python minor version.
 `cargo test --release --test fuzz_diff` is the small batch for CI (`SIQ_FUZZ_SEEDS=FIRST,COUNT` for other seeds).
 
+`--pairwise` runs each of `interp`, `native`, `wasm`, `arm64`, `rv64` and `mac` that is listed once per pass subset of `--opt=`
+(`native@3` is native code with the fourth subset). The six subsets of `PAIRWISE` in `run.py` hold every pair of the ten passes
+`siq help` names in all four states, so a bug that needs one pass on and another off is run; `fuzz_diff` checks the cover
+against `siq help`, so a new pass fails it until it is in the table.
+
 ## From a finding to a test
 
 1. `reduce.py` makes the program small (the interpreter's output is the oracle, so a reduction that makes the program invalid or

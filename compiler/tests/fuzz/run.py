@@ -15,10 +15,13 @@ wrappers, reordered independent statements; see emi.py) on the same backend.
 `--contracts` runs the second pass of `contracts.py` first (clauses and effect lists that hold for each program's run: 9.64); the
 programs are then the annotated ones, they must print what the plain ones print, and `interp-keep` and `native-keep` (no proved test
 removed) must agree with the oracle.
+`--pairwise` runs each of the backends interp, native, wasm, arm64, rv64 and mac once per pass subset of `--opt=` in `PAIRWISE` (9.30),
+as `native@K`: the six subsets hold every pair of passes in all four states.
 Findings go to DIR/findings: `seed-N.sq` (that program alone) and `findings.jsonl` (one line per mismatch).
 """
 import argparse
 import concurrent.futures
+import itertools
 import json
 import os
 import re
@@ -141,11 +144,12 @@ class Native:
 
 
 class Wasm:
-    name = 'wasm'
+    def __init__(self, name='wasm', flags=()):
+        self.name, self.flags = name, list(flags)
 
     def prepare(self, ctx, src, wd):
         mod = os.path.join(wd, 'prog.wasm')
-        st, out, err = sh([ctx.siq, 'build', src, '--target', 'wasm', '-o', mod], wd, 600)
+        st, out, err = sh([ctx.siq, 'build', src, '--target', 'wasm', '-o', mod] + self.flags, wd, 600)
         if st != 0:
             if 'E0218' in err:
                 return 'refused', None
@@ -174,6 +178,28 @@ LOCAL = {
     'native-keep': lambda: Native('native-keep', ['--opt=all,keep_contracts', '--verify']),
     'wasm': lambda: Wasm(),
 }
+# 9.30: the passes of `--opt=` (the list `siq help` names) in six subsets that hold every pair of passes in all four states (both on, both off,
+# one of each): the first row is no pass, and each pass is on in three of the other five rows, a different three for every pass.
+PASSES = ('fold', 'params', 'branch', 'cfg', 'dce', 'sroa', 'inline', 'loop', 'pure', 'memo')
+_ON = list(itertools.combinations(range(5), 3))
+PAIRWISE = [''] + [','.join(p for p, rows in zip(PASSES, _ON) if r in rows) for r in range(5)]
+
+
+def backend(name):
+    """The local backend `name`; `interp@K`, `native@K` and `wasm@K` are it with the pass subset `PAIRWISE[K]`."""
+    if '@' not in name:
+        return LOCAL[name]()
+    base, k = name.split('@')
+    flags = ['--opt=' + (PAIRWISE[int(k)] or 'none')]
+    if base == 'interp':
+        return Interp(name, flags)
+    if base == 'native':
+        return Native(name, flags + ['--verify'])
+    if base == 'wasm':
+        return Wasm(name, flags)
+    raise KeyError(name)
+
+
 TARGET = {'arm64': 'linux-arm64', 'rv64': 'linux-riscv64', 'mac': 'macos'}
 
 
@@ -288,11 +314,11 @@ def phase1(ctx, first, count):
     text = open(src, encoding='utf-8').read()
     uses_tasks = 'task.' in text
     for name in ctx.backends:
-        if name in REMOTE or name == 'native-threads':
+        if name.split('@')[0] in REMOTE or name == 'native-threads':
             continue
-        be = LOCAL[name]()
+        be = backend(name)
         bsrc, skipped = src, set()
-        if name == 'wasm':   # the SIMD types are not on wasm (E0218): those programs are left out of its file
+        if name.split('@')[0] == 'wasm':   # the SIMD types are not on wasm (E0218): those programs are left out of its file
             import blocks
             skipped = {s for s in range(first, last + 1) if blocks.features(s) & {'simd'}}
             if skipped:
@@ -323,8 +349,9 @@ def phase1(ctx, first, count):
     p = Pending()
     p.first, p.last, p.wd, p.src, p.oracle, p.exes = first, last, wd, src, oracle, {}
     for name in ctx.backends:
-        if name in REMOTE:
-            be = Native(name, [], target=TARGET[name])
+        base, _, row = name.partition('@')
+        if base in REMOTE:
+            be = Native(name, ['--opt=' + (PAIRWISE[int(row)] or 'none')] if row else [], target=TARGET[base])
             err, exe = be.build(ctx, src, wd)
             if err:
                 for s in range(first, last + 1):
@@ -374,9 +401,10 @@ def remote_wave(ctx, name, pendings):
     for p in pendings:
         if name in p.exes:
             shutil.copytree(p.exes[name], os.path.join(root, f"b{p.first}"))
-    script = os.path.join(HERE, 'wsl_run.sh' if name != 'mac' else 'mac_run.sh')
-    if name in ('arm64', 'rv64'):
-        q = '/usr/bin/qemu-aarch64-static' if name == 'arm64' else '/usr/bin/qemu-riscv64-static'
+    base = name.split('@')[0]
+    script = os.path.join(HERE, 'wsl_run.sh' if base != 'mac' else 'mac_run.sh')
+    if base in ('arm64', 'rv64'):
+        q = '/usr/bin/qemu-aarch64-static' if base == 'arm64' else '/usr/bin/qemu-riscv64-static'
 
         def wslpath(p):
             p = os.path.abspath(p).replace('\\', '/')
@@ -443,6 +471,7 @@ def main():
     ap.add_argument('--wave', type=int, default=40, help='batches per remote call')
     ap.add_argument('--backends', default='interp-noopt,native,native-noopt')
     ap.add_argument('--emi', action='store_true')
+    ap.add_argument('--pairwise', action='store_true', help='each of the backends interp, native, wasm, arm64, rv64 and mac given runs once per pass subset of PAIRWISE (9.30)')
     ap.add_argument('--contracts', action='store_true', help='the second pass (contracts.py): clauses that hold for each run; adds the keep_contracts backends')
     a = ap.parse_args()
     ctx = Ctx()
@@ -451,6 +480,9 @@ def main():
     ctx.findings = os.path.join(ctx.work, 'findings')
     ctx.tests = os.path.dirname(HERE)
     ctx.backends = [b for b in a.backends.split(',') if b]
+    if a.pairwise:
+        split = ('interp', 'native', 'wasm') + REMOTE
+        ctx.backends = [x for b in ctx.backends for x in ([f'{b}@{k}' for k in range(len(PAIRWISE))] if b in split else [b])]
     ctx.emi = a.emi
     ctx.contracts = a.contracts
     ctx.posts, ctx.p2s = {}, {}
@@ -462,7 +494,7 @@ def main():
     first, count = a.seeds
     t0 = time.time()
     batches = [(s, min(a.batch, first + count - s)) for s in range(first, first + count, a.batch)]
-    remote = [b for b in ctx.backends if b in REMOTE]
+    remote = [b for b in ctx.backends if b.split('@')[0] in REMOTE]
     step = a.wave
     for w in range(0, len(batches), step):
         chunk = batches[w:w + step]
