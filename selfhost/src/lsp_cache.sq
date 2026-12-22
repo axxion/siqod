@@ -4,15 +4,23 @@
 // whether the client reuses version numbers), and each cached check records the revisions of every module
 // part in the loaded package. Repeated requests on an unchanged document and dependency set reuse the
 // checked `NavProject` and diagnostics without re-running the parser or type checker.
+//
+// Revisions only see what the editor says. A check of a package also read files the editor may not have open (modules, manifests,
+// `siq.lock`, embedded files), and those change on disk: each entry keeps a hash of all of them, taken before the check, and a
+// lookup compares it with the files as they are now.
 use std.env
+use std.fs
+use std.hash
 use std.io
 use pkg.ast
 use pkg.diag
 use pkg.front
 use pkg.lower
+use pkg.manifest
 use pkg.package
 use pkg.parser
 use pkg.resolver
+use pkg.srcread
 use pkg.tools
 pub const DEFAULT_MAX_ENTRIES:Int=32
 pub const DEFAULT_MAX_WS_ENTRIES:Int=64
@@ -50,6 +58,8 @@ version:Int
 client_version:Int
 // (normalized_path, revision) for every module part that fed into this check.
 deps:List[(Str,Int)]
+// The hash of what the check read from disk (`disk_inputs`), "" for a file outside a package.
+inputs:Str
 result:CheckResult
 last_used:Int
 }
@@ -62,6 +72,8 @@ last_used:Int
 /// Bounded LRU cache of checked documents and workspace symbol tables.
 pub struct Cache{
 entries:List[CacheEntry]
+// Documents whose diagnostics the editor has are out of date: a file on disk changed under them.
+stale:List[Str]
 ws_entries:List[WsCacheEntry]
 versions:Map[Str,Int]
 client_versions:Map[Str,Int]
@@ -92,12 +104,12 @@ none=>{}
 }
 }
 let stats=env.get("SIQ_LSP_STATS").unwrap_or("")=="1"
-Cache{entries:[],ws_entries:[],versions:Map.new(),client_versions:Map.new(),next_rev:0,lru_tick:0,max_entries:limit,max_ws_entries:DEFAULT_MAX_WS_ENTRIES,stats_enabled:stats,checks:0,hits:0,misses:0,evictions:0,ws_parses:0,ws_hits:0}
+Cache{entries:[],stale:[],ws_entries:[],versions:Map.new(),client_versions:Map.new(),next_rev:0,lru_tick:0,max_entries:limit,max_ws_entries:DEFAULT_MAX_WS_ENTRIES,stats_enabled:stats,checks:0,hits:0,misses:0,evictions:0,ws_parses:0,ws_hits:0}
 }
 /// Create a cache with an explicit entry bound and no environment reads.
 pub fn new_with_limit(limit:Int)->Cache{
 let cap=if limit>0{limit}else{1}
-Cache{entries:[],ws_entries:[],versions:Map.new(),client_versions:Map.new(),next_rev:0,lru_tick:0,max_entries:cap,max_ws_entries:DEFAULT_MAX_WS_ENTRIES,stats_enabled:false,checks:0,hits:0,misses:0,evictions:0,ws_parses:0,ws_hits:0}
+Cache{entries:[],stale:[],ws_entries:[],versions:Map.new(),client_versions:Map.new(),next_rev:0,lru_tick:0,max_entries:cap,max_ws_entries:DEFAULT_MAX_WS_ENTRIES,stats_enabled:false,checks:0,hits:0,misses:0,evictions:0,ws_parses:0,ws_hits:0}
 }
 // ---------------------------------------------------------------- URI & path helpers
 fn hex_val(b:Int)->Int{
@@ -187,6 +199,123 @@ return k
 }
 }
 path_to_uri(full)
+}
+// ---------------------------------------------------------------- what a check reads from disk
+// Deeper directories and more package directories than these are not looked at.
+const MAX_DIR_DEPTH:Int=32
+const MAX_PACKAGES:Int=256
+// Add the file as it is now to `out` (or that there is none) and give its text.
+fn read_input(path:Str,mut out:List[Str])->Str!fs!net{
+match srcread.raw(path){
+ok(t)=>{
+out.push("\n+{path} {t.byte_len()}\n")
+out.push(t)
+t
+}
+err(_)=>{
+out.push("\n-{path}")
+""
+}
+}
+}
+fn source_files(dir:Str,depth:Int,mut out:List[Str])!fs{
+if depth>MAX_DIR_DEPTH{
+return
+}
+match fs.list_dir(dir){
+ok(names)=>{
+for n in names.sorted(){
+let at="{dir}/{n}"
+if n.ends_with(".sq"){
+out.push(at)
+}else if fs.list_dir(at).is_ok(){
+source_files(at,depth+1,mut out)
+}
+}
+}
+err(_)=>{}
+}
+}
+// The lock of the package of `uri`, "" when there is none.
+fn lock_text(uri:Str)->Str!fs!net{
+match package.root_of(uri_to_path(uri)){
+some(r)=>srcread.raw(manifest.join(r,"siq.lock")).unwrap_or("")
+none=>""
+}
+}
+/// A hash of everything on disk that a check of `uri` can depend on: the manifests and lock of its package and of the
+/// dependencies, every source file under their `src/` (so a new or removed module shows), and the files they embed. An open
+/// document that is not on disk counts by its name; its text is tracked by its revision.
+fn disk_inputs(uri:Str,docs:Map[Str,Str])->Str!fs!net{
+let root=match package.root_of(uri_to_path(uri)){
+some(r)=>r
+none=>return""
+}
+var open:Map[Str,Str]=Map.new()
+for k in docs.keys(){
+let _o=open.insert(norm_path(uri_to_path(k)),docs.get(k).unwrap_or(""))
+}
+var out:List[Str]=["root {root}"]
+var dirs=[root]
+match manifest.read_package(root){
+ok(pk)=>{
+match manifest.resolve_deps(pk){
+ok(rs)=>{
+for r in rs{
+dirs.push(r.package.root)
+}
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+var seen:Set[Str]=Set.new()
+var k=0
+while k<dirs.len()and seen.len()<MAX_PACKAGES{
+let dir=dirs[k]
+k+=1
+if not seen.insert(norm_path(dir)){
+continue
+}
+let _manifest=read_input(manifest.join(dir,"siq.toml"),mut out)
+let _lock=read_input(manifest.join(dir,"siq.lock"),mut out)
+var files:List[Str]=[manifest.join(dir,"main.sq")]
+source_files(manifest.join(dir,"src"),0,mut files)
+for f in files{
+let disk=read_input(f,mut out)
+let text=open.get(norm_path(f)).unwrap_or(disk)
+for e in parser.embed_paths(text,0,text.byte_len()){
+if e.1!=""{
+match manifest.embed_target(f,e.1){
+ok(path)=>{
+let _embedded=read_input(path,mut out)
+}
+err(_)=>{}
+}
+}
+}
+}
+let prefix="{norm_path(dir)}/"
+for o in open.keys().sorted(){
+if o.starts_with(prefix)and not fs.exists(o){
+out.push("\nopen {o}")
+}
+}
+// A dependency that is missing or does not resolve is still a place to watch.
+match manifest.read_package(dir){
+ok(pk)=>{
+for dep in pk.manifest.deps{
+match dep.path{
+some(at)=>dirs.push(manifest.join(dir,at))
+none=>{}
+}
+}
+}
+err(_)=>{}
+}
+}
+hash.hex(hash.sha256_bytes(Str.join_all(out).to_bytes()).to_list())
 }
 // ---------------------------------------------------------------- line / symbol helpers
 struct Lines{
@@ -376,6 +505,7 @@ self.invalidate_norm(norm)
 /// Release all cached entries and version state (called on `shutdown`).
 pub fn clear(mut self){
 self.entries=[]
+self.stale=[]
 self.ws_entries=[]
 self.versions=Map.new()
 self.client_versions=Map.new()
@@ -428,16 +558,31 @@ let _gone=self.ws_entries.remove(victim)
 }
 self.ws_entries.push(entry)
 }
-/// Return the cached check result for `(uri, version, deps)`, or parse and type-check on a miss.
+/// The documents found out of date on disk since the last call: their diagnostics are to be sent again.
+pub fn take_stale(mut self)->List[Str]{
+let out=self.stale
+self.stale=[]
+out
+}
+/// Return the cached check result for `(uri, version, deps, disk inputs)`, or parse and type-check on a miss.
 pub fn get_or_check(mut self,uri:Str,text:Str,docs:Map[Str,Str],stddir:Str)->CheckResult!fs!net!env!stdio{
 let norm=norm_path(uri_to_path(uri))
 let cur_ver=self.version_of(norm)
+var inputs=""
+var lock=""
 if cur_ver>0{
+lock=lock_text(uri)
+// Taken before the check: a file that changes during it is seen again at the next lookup.
+inputs=disk_inputs(uri,docs)
 for i in 0..self.entries.len(){
 let e=self.entries[i]
 if e.norm==norm and e.version==cur_ver and self.deps_valid(e.deps){
+if e.inputs!=inputs{
+self.stale.push(e.uri)
+break
+}
 self.lru_tick+=1
-self.entries.set(i,CacheEntry{uri:e.uri,norm:e.norm,version:e.version,client_version:e.client_version,deps:e.deps,result:e.result,last_used:self.lru_tick})
+self.entries.set(i,CacheEntry{uri:e.uri,norm:e.norm,version:e.version,client_version:e.client_version,deps:e.deps,inputs:e.inputs,result:e.result,last_used:self.lru_tick})
 self.hits+=1
 return e.result
 }
@@ -447,9 +592,13 @@ self.misses+=1
 self.checks+=1
 let built=compute_check(uri,text,docs,stddir,self.versions)
 if cur_ver>0{
+// The load itself writes the lock of a package that has none yet: that is no change under the document.
+if lock_text(uri)!=lock{
+inputs=disk_inputs(uri,docs)
+}
 self.lru_tick+=1
 let cver=self.client_versions.get(norm).unwrap_or(-1)
-self.put_entry(CacheEntry{uri:uri,norm:norm,version:cur_ver,client_version:cver,deps:built.1,result:built.0,last_used:self.lru_tick})
+self.put_entry(CacheEntry{uri:uri,norm:norm,version:cur_ver,client_version:cver,deps:built.1,inputs:inputs,result:built.0,last_used:self.lru_tick})
 }
 built.0
 }

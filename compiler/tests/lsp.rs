@@ -946,3 +946,94 @@ fn cache_lru_eviction_and_shutdown_cleanup() {
     assert_eq!(parse_stat(&stderr, "evictions"), 3, "stderr={stderr}");
 }
 
+
+/// The text of the hover at a position, or "" when there is none.
+fn hover_text(c: &mut Client, uri: &str, line: u32, character: u32) -> String {
+    let reply = locate(c, "textDocument/hover", uri, line, character);
+    reply.get("result").unwrap().get("contents").and_then(|v| v.get("value")).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+fn codes(notification: &Value) -> Vec<String> {
+    diagnostics(notification).iter().map(|d| d.get("code").and_then(Value::as_str).unwrap().to_string()).collect()
+}
+
+const MANIFEST: &str = "[package]\nname = \"disk\"\nversion = \"0.1.0\"\nedition = \"2027\"\n";
+
+/// 9.894: a module that is not open changes on disk. The editor says nothing about it, so the next request has to see it, and the
+/// diagnostics the editor still shows are sent again after the reply.
+#[test]
+fn a_change_on_disk_to_an_unopened_module_is_seen() {
+    let scratch = ScratchDir::new("lsp_disk_module");
+    let dir = &scratch.0;
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), MANIFEST).unwrap();
+    let util = dir.join("src/util.sq");
+    let main = "use pkg.util\npub fn main() {\n    let x = util.f()\n    let _y = x + 1\n}\n";
+    std::fs::write(&util, "pub fn f() -> Int {\n    1\n}\n").unwrap();
+    std::fs::write(dir.join("src/main.sq"), main).unwrap();
+    let uri = path_to_uri(&dir.join("src/main.sq"));
+
+    let mut c = Client::start();
+    c.request("initialize", "{}");
+    assert!(diagnostics(&c.open(&uri, main)).is_empty());
+    assert!(hover_text(&mut c, &uri, 3, 13).contains("Int"));
+
+    // Same length as before: the content decides, not the size or the time.
+    std::fs::write(&util, "pub fn f() -> Str {\n \"\"\n}\n").unwrap();
+    let after = hover_text(&mut c, &uri, 3, 13);
+    assert!(after.contains("Str"), "stale hover: {after}");
+    assert!(!codes(&c.read()).is_empty());
+
+    // Deleted, then written again.
+    std::fs::remove_file(&util).unwrap();
+    let gone = hover_text(&mut c, &uri, 3, 13);
+    assert!(!gone.contains("Str"), "stale hover: {gone}");
+    assert!(!codes(&c.read()).is_empty());
+    std::fs::write(&util, "pub fn f() -> Int {\n    2\n}\n").unwrap();
+    assert!(hover_text(&mut c, &uri, 3, 13).contains("Int"));
+    assert!(codes(&c.read()).is_empty());
+
+    // Nothing changed: no notification follows, the next message read is the next reply.
+    assert!(hover_text(&mut c, &uri, 3, 13).contains("Int"));
+    assert!(hover_text(&mut c, &uri, 3, 13).contains("Int"));
+    finish(c);
+}
+
+/// 9.894: a new module file, and a manifest that gains a dependency whose files then change, all without an edit in the editor.
+#[test]
+fn new_files_and_manifest_changes_are_seen_on_save() {
+    let scratch = ScratchDir::new("lsp_disk_manifest");
+    let dir = &scratch.0;
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), MANIFEST).unwrap();
+    let main = "use pkg.extra\npub fn main() {\n    let x = extra.f()\n    let _y = x\n}\n";
+    std::fs::write(dir.join("src/main.sq"), main).unwrap();
+    let uri = path_to_uri(&dir.join("src/main.sq"));
+    let saved = format!("{{\"textDocument\":{{\"uri\":{}}}}}", json::str(&uri));
+
+    let mut c = Client::start();
+    c.request("initialize", "{}");
+    assert!(!diagnostics(&c.open(&uri, main)).is_empty());
+
+    std::fs::write(dir.join("src/extra.sq"), "pub fn f() -> Int {\n    1\n}\n").unwrap();
+    c.notify("textDocument/didSave", &saved);
+    assert!(codes(&c.read()).is_empty());
+
+    // The module moves into a dependency that the manifest does not name yet.
+    let dep = dir.join("helper");
+    std::fs::create_dir_all(dep.join("src")).unwrap();
+    std::fs::write(dep.join("siq.toml"), "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dep.join("src/lib.sq"), "pub fn g() -> Int {\n    1\n}\n").unwrap();
+    let main2 = "use helper.lib\npub fn main() {\n    let x = lib.g()\n    let _y = x\n}\n";
+    change(&mut c, &uri, main2);
+    std::fs::write(dir.join("siq.toml"), format!("{MANIFEST}\n[deps]\nhelper = {{ path = \"helper\" }}\n")).unwrap();
+    let seen = hover_text(&mut c, &uri, 3, 13);
+    assert!(seen.contains("Int"), "the new dependency is not seen: {seen:?}");
+    assert!(codes(&c.read()).is_empty());
+
+    std::fs::write(dep.join("src/lib.sq"), "pub fn g() -> Str {\n    \"a\"\n}\n").unwrap();
+    c.notify("workspace/didChangeWatchedFiles", "{\"changes\":[]}");
+    assert!(codes(&c.read()).is_empty());
+    assert!(hover_text(&mut c, &uri, 3, 13).contains("Str"));
+    finish(c);
+}
