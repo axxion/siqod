@@ -158,7 +158,12 @@ pub fn is_enabled(self)->Bool{
 (self.ss_flags&SS_DISABLE)==0 and self.ss_size>=MINSIGSTKSZ
 }
 pub fn contains_sp(self,sp:Int)->Bool{
-self.is_enabled()and sp>=self.ss_sp and sp<self.ss_sp+self.ss_size
+if not self.is_enabled()or sp<self.ss_sp{
+return false
+}
+// The distance, not the top of the stack, which may be past Int.max (a distance past Int.max wraps below 0).
+let d=sp.wrap_sub(self.ss_sp)
+d>=0 and d<self.ss_size
 }
 }
 @derive(Eq,Show)
@@ -563,6 +568,13 @@ default_restorer:Int
 )->Res[RtSigFrameResult,Int]{
 let on_alt=altstack.contains_sp(regs.rsp)
 let use_alt=(action.flags&SA_ONSTACK)!=0 and altstack.is_enabled()and not on_alt
+// A user stack pointer or stack that leaves the range of an address is a bad address, not a sum that overflows.
+if use_alt and altstack.ss_sp>0 and altstack.ss_size>Int.max_value()-altstack.ss_sp{
+return err(errno.EFAULT)
+}
+if not use_alt and regs.rsp<X86_64_RED_ZONE{
+return err(errno.EFAULT)
+}
 let sp_top=if use_alt{
 altstack.ss_sp+altstack.ss_size
 }else{
@@ -697,13 +709,25 @@ some(v)=>ok(v)
 none=>err(errno.EFAULT)
 }
 }
+// The offset of the `size` bytes at `addr` in a buffer of `len` bytes that starts at `base`, when they all lie in it.
+// `addr` and `base` come from user memory: nothing is added or subtracted before it is known to fit.
+fn offset_in(addr:Int,base:Int,len:Int,size:Int)->Opt[Int]{
+if addr<base or len<size{
+return none
+}
+let off=addr.wrap_sub(base)
+if off<0 or off>len-size{
+return none
+}
+some(off)
+}
 /// Restore registers, FpState, signal mask, and altstack from the user stack on
 /// `rt_sigreturn` (syscall 15). Note: after the handler executes `ret`, RSP has
 /// popped `pretcode` and points directly at `ucontext` (`rsp_at_sigreturn == uc_addr`).
 pub fn parse_rt_sigreturn(stack_bytes:Bytes,base_addr:Int,rsp_at_sigreturn:Int)->Res[RtSigReturnResult,Int]{
-let uc_off=rsp_at_sigreturn-base_addr
-if uc_off<0 or uc_off+UCONTEXT_KERNEL_SIZE>stack_bytes.len(){
-return err(errno.EFAULT)
+let uc_off=match offset_in(rsp_at_sigreturn,base_addr,stack_bytes.len(),UCONTEXT_KERNEL_SIZE){
+some(o)=>o
+none=>return err(errno.EFAULT)
 }
 let ss_sp=read_i64(stack_bytes,uc_off+UC_STACK_OFF)?
 let ss_flags=read_u32(stack_bytes,uc_off+UC_STACK_OFF+8)?
@@ -739,9 +763,9 @@ let fp_ptr=read_i64(stack_bytes,mc+184)?
 let uc_sigmask=sanitize_mask(read_i64(stack_bytes,uc_off+UC_SIGMASK_OFF)?)
 var fp=FpState.default()
 if fp_ptr!=0{
-let fp_off=fp_ptr-base_addr
-if fp_off<0 or fp_off+FPSTATE_SIZE>stack_bytes.len(){
-return err(errno.EFAULT)
+let fp_off=match offset_in(fp_ptr,base_addr,stack_bytes.len(),FPSTATE_SIZE){
+some(o)=>o
+none=>return err(errno.EFAULT)
 }
 fp=FpState{
 cwd:read_u16(stack_bytes,fp_off+0)?,

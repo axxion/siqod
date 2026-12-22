@@ -756,3 +756,98 @@ let m=epoll.EventFd.new(epoll.EVENTFD_MAX,0).unwrap()
 assert m.counter==epoll.EVENTFD_MAX
 assert m.poll()==errno.POLLIN
 }
+// ---- sums of user values near Int.max (T14-06..T14-11) ----
+test"memfile: a count or offset near Int.max is clamped or refused, never an overflow"{
+var f=fdtable.MemFile.from_bytes(Bytes.of([65,66,67]))
+match f.read(Int.max_value(),1,false){
+fdtable.ReadRes.Data(d)=>assert d.len()==2
+other=>assert false,"expected Data, got {other.show()}"
+}
+// A write that would end past the size the model holds is EFBIG, and nothing is filled in.
+assert f.write(Bytes.of([1,2]),Int.max_value(),false)==fdtable.WriteRes.Err(errno.EFBIG)
+assert f.write(Bytes.of([1]),fdtable.MEMFILE_MAX,false)==fdtable.WriteRes.Err(errno.EFBIG)
+assert f.data.len()==3
+// An empty write does not extend the file.
+assert f.write(Bytes.of([]),Int.max_value(),false)==fdtable.WriteRes.Written(0)
+assert f.data.len()==3
+}
+test"sigaltstack: a stack that reaches past Int.max, and a pointer far below it"{
+let top=Int.max_value()-807
+let a=signal.SigAltStack{ss_sp:top,ss_flags:0,ss_size:4096}
+assert a.contains_sp(top+1)
+assert not a.contains_sp(top-1)
+assert not a.contains_sp(Int.min_value())
+let low=signal.SigAltStack{ss_sp:Int.min_value()+8,ss_flags:0,ss_size:4096}
+assert not low.contains_sp(Int.max_value())
+}
+test"rt_sigframe: a stack top or stack pointer outside Int is EFAULT"{
+var regs=signal.CpuRegs.zero()
+let act=signal.SigAction{handler:1,flags:signal.SA_ONSTACK,restorer:0,mask:0}
+let info=signal.SigInfo.simple(signal.SIGUSR1,1,1)
+let high=signal.SigAltStack{ss_sp:Int.max_value()-807,ss_flags:0,ss_size:4096}
+let r1=signal.build_rt_sigframe(regs,signal.FpState.default(),info,0,high,act,0)
+assert r1==err(errno.EFAULT)
+regs.rsp=Int.min_value()
+let r2=signal.build_rt_sigframe(regs,signal.FpState.default(),info,0,signal.SigAltStack.disabled(),signal.SigAction.default(),0)
+assert r2==err(errno.EFAULT)
+}
+test"rt_sigreturn: a stack or fpstate pointer outside the bytes is EFAULT"{
+let empty=Bytes.of([])
+assert signal.parse_rt_sigreturn(empty,0,Int.max_value())==err(errno.EFAULT)
+assert signal.parse_rt_sigreturn(empty,1,Int.min_value())==err(errno.EFAULT)
+assert signal.parse_rt_sigreturn(empty,Int.min_value(),Int.max_value())==err(errno.EFAULT)
+// The fpstate pointer comes from the frame itself (ucontext + 224).
+for fp_ptr in [Int.max_value(),Int.min_value()]{
+var bb=bytebuf.new()
+for _i in 0..28{
+bb.put_i64_le(0)
+}
+bb.put_i64_le(fp_ptr)
+for _i in 0..20{
+bb.put_i64_le(0)
+}
+let frame=bb.finish()
+assert signal.parse_rt_sigreturn(frame,4096,4096)==err(errno.EFAULT)
+}
+}
+test"virtual clock: a deadline past Int.max never arrives"{
+let key=futex.FutexKey.private_key(1,0)
+var ft=futex.FutexTable.new()
+assert ft.wait(1,key,0,some(Int.max_value()),1)==futex.WaitOutcome.Parked
+assert ft.tick_timeouts(Int.max_value()).is_empty()
+var late=futex.FutexTable.new()
+assert late.wait(1,key,0,some(10),Int.max_value())==futex.WaitOutcome.Parked
+var e=epoll.Epoll.create1(0).unwrap()
+let fdt=fdtable.FdTable.with_default_limit()
+let pool=fdtable.OfdPool.new()
+assert e.wait(fdt,pool,1,10,Int.max_value()-1)==epoll.EpollWaitOutcome.Blocked(none)
+assert e.wait(fdt,pool,1,1,Int.max_value()-1)==epoll.EpollWaitOutcome.Blocked(some(Int.max_value()))
+}
+test"timerfd: expirations and deadlines near Int.max"{
+var t=epoll.TimerFd.new(0).unwrap()
+assert t.settime(10,0,0,Int.max_value())==ok(true)
+assert t.expirations==0
+t.advance(Int.max_value())
+assert t.expirations==0
+assert t.settime(1,0,0,-1)==err(errno.EINVAL)
+// A periodic timer whose next expiry is past Int.max fires what is due, once.
+var u=epoll.TimerFd.new(0).unwrap()
+assert u.settime(1,1,0,0)==ok(true)
+u.advance(Int.max_value())
+assert u.expirations==Int.max_value()
+u.advance(Int.max_value())
+assert u.expirations==Int.max_value()
+// The count saturates.
+var v=epoll.TimerFd.new(0).unwrap()
+assert v.settime(1,1,0,0)==ok(true)
+v.expirations=Int.max_value()-1
+v.advance(5)
+assert v.expirations==Int.max_value()
+assert v.next_expiry_ns==6
+var w=epoll.TimerFd.new(0).unwrap()
+assert w.settime(Int.max_value()-2,10,epoll.TFD_TIMER_ABSTIME,0)==ok(true)
+w.advance(Int.max_value())
+assert w.expirations==1
+w.advance(Int.max_value())
+assert w.expirations==1
+}
