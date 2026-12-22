@@ -500,7 +500,8 @@ fn a_library_module_needs_no_use_except_where_e0200_inserts_it() {
         assert_eq!(codes(src), vec!["E0200"], "{src}");
         let dir = common::program("t.sq", src);
         let out = common::siq_in(&dir, &["fix", "t.sq"]);
-        assert!(out.stdout.contains("0 errors left"), "{}{}", out.stdout, out.stderr);
+        let said = format!("{}{}", out.stdout, out.stderr);
+        assert!(said.contains("0 errors left"), "{said}");
         assert!(std::fs::read_to_string(dir.join("t.sq")).unwrap().starts_with("use std."));
         let _ = std::fs::remove_dir_all(&dir);
     }
