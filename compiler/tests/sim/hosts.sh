@@ -2,14 +2,14 @@
 # 9.555: the `--sim` goldens (`golden_hashes.txt`) and the interpreter's side of the determinism corpus, run with any compiler command, to compare a host
 # (a cross-built compiler under qemu, another machine) with the committed hashes and outputs: the first difference of each program is printed.
 #   bash compiler/tests/sim/hosts.sh REPO_ROOT "siq"
-#   bash compiler/tests/sim/hosts.sh REPO_ROOT "qemu-aarch64-static /path/to/siq-linux-arm64"
+#   bash compiler/tests/sim/hosts.sh REPO_ROOT "qemu-aarch64-static -L /usr/aarch64-linux-gnu /path/to/siq-linux-arm64"
 R=$1; S=$2
 G=$R/compiler/tests/sim/golden_hashes.txt
 ok=0; bad=0
-while IFS='|' read -r file filter seed want; do
+while IFS='|' read -r file filter seed want flag; do
   case "$file" in \#*|generator*|"") continue;; esac
-  d=$(dirname "$R/$file"); n=$(basename "$file")
-  out=$(cd "$d" && $S test "$n" --sim --seed "$seed" --filter "$filter" --json 2>&1)
+  d=$(dirname "$R/$file"); n=$(basename "$file"); flag=${flag%$'\r'}; want=${want%$'\r'}
+  out=$(cd "$d" && $S test "$n" --sim ${flag:+--sim-race} --seed "$seed" --filter "$filter" --json 2>&1)
   got=$(echo "$out" | grep -o '"hash":"[0-9a-f]*"' | head -1 | cut -d'"' -f4)
   if [ "$got" = "$want" ]; then ok=$((ok+1)); else bad=$((bad+1)); echo "DIFF $file [$filter] seed $seed: got '$got' want $want"; fi
 done < "$G"
