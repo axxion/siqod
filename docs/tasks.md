@@ -98,7 +98,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] S.2 Performance suite `bench/perf`: loops, allocation, strings, maps and sorting, native against Python, tracked in the repository
 
 - [x] A.1 Safety audit of the native runtime: bounds, overflow, division, unwrap and allocation failures trap cleanly; stack overflow and wild pointers end with a message and exit code 101 (Windows)
-- [ ] A.2 On Linux, verified on a Linux machine: the crash handler (`sigaltstack` and `rt_sigaction` for SIGSEGV and SIGBUS) and the heap cap
+- [x] A.2 On Linux, verified on a Linux machine: the crash handler (`sigaltstack` and `rt_sigaction` for SIGSEGV and SIGBUS) and the heap cap DONE 2026-12-22 on the Linux kernel of WSL2 (Ubuntu, x86-64): `cargo test --release --test linux_crash` builds with `--target linux` and runs there a stack overflow on the main thread and on a second thread, a read through a wild pointer (SIGSEGV), a read past the end of a mapped file (SIGBUS) and a program that asks for more than the 4 GiB heap cap; each ends with its message and status 101, the four traps with a trace. 5 tests passed; on a machine with neither an x86-64 Linux nor that WSL distribution they print `skipped`.
 
 - [x] SH.1 Self-hosting: the lexer in Siqod (`selfhost/lexer.sq`), identical to the Rust lexer
 - [x] SH.2a Make `selfhost` a package (`lexer` module, `main` with `lex FILE` / `parse FILE`); a generic syntax tree value (`Node(name, fields)`, lists, options, strings, numbers) with a printer that reproduces Rust's `{:#?}` layout
