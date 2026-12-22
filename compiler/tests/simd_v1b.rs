@@ -93,3 +93,14 @@ fn v1b_traps_match_between_interpreter_and_native() {
         let _ = k;
     }
 }
+
+/// A vector shift traps from the lane width on, so `!nopanic` takes it only by a literal count below the width.
+#[test]
+fn a_vector_shift_that_can_trap_is_not_nopanic() {
+    for (ty, count, fine) in [("U8x16", "7", true), ("U8x16", "8", false), ("I32x4", "31", true), ("I32x4", "32", false), ("I64x2", "63", true), ("I64x2", "n", false), ("U8x16", "n", false)] {
+        for op in ["<<", ">>"] {
+            let src = format!("fn f(a: {ty}, n: Int) -> {ty} !nopanic {{\n    a {op} {count}\n}}\nfn main() {{\n    print(f({ty}.splat(1), 1))\n}}\n");
+            assert_eq!(common::interp_full(&src, &[]).is_some(), fine, "{ty} {op} {count}");
+        }
+    }
+}
