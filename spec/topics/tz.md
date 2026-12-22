@@ -58,7 +58,7 @@ true
 ## Zones
 
 ```
-tz.zone(name) -> Res[Zone, Str]   an IANA name (tz.names(), 107), an old name (tz.aliases(): US/Eastern, Asia/Calcutta), UTC, Z, GMT,
+tz.zone(name) -> Res[Zone, Str]   an IANA name (tz.names(), 171), an old name (tz.aliases(): US/Eastern, Asia/Calcutta), UTC, Z, GMT,
                                   Etc/UTC, Etc/GMT+5 (five hours WEST, the database's way), or an offset: "+05:30", "-0300"
 tz.utc()   tz.fixed(offset_secs) -> Zone   one offset for ever (|offset| < 24 h)       tz.names()  tz.aliases()
 z.name()  z.is_fixed()  z.exact_since() -> Int   the instant from which the table is right (a Jan 1; see below)
@@ -90,7 +90,7 @@ z.parse(text, policy) -> Res[Stamp, Str]   with an offset or Z it is that instan
 
 ## What is in the table
 
-107 zones and 19 old names. Each zone line says the year from which the table matches the IANA database (`exact_since`, 1967 for the United States, 1977 to 1997 for Europe, 1970 for zones that never changed, later for zones that have changed a lot); before it the first era's rules are used as they are, and the answers can be wrong (local mean time is not there). To the end of 2037 the instants of every change, the offsets, the abbreviations (`EST`, `CEST`, `+03`) and the daylight saving flag are the same as Python's `zoneinfo` gives (`compiler/tests/tz` compares every change of every zone, 300 random instants and 136 readings). Zones of Brazil before 2020, Chile, Morocco, Iran before 2023, Paraguay, Greenland and Lebanon are not in the table (their rules depend on the calendar, Ramadan or a yearly decree), nor are the history before 1967 and the offsets of places that are not on a whole minute.
+171 zones and 22 old names. Each zone line says the year from which the table matches the IANA database (`exact_since`, 1967 for the United States, 1977 to 1997 for Europe, 1970 for zones that never changed and for those added for Windows and the decree zones, later for others); before it the first era's rules are used as they are, and the answers can be wrong (local mean time is not there). To the end of 2037 the instants of every change, the offsets, the abbreviations (`EST`, `CEST`, `+03`) and the daylight saving flag are the same as Python's `zoneinfo` gives (`compiler/tests/tz` compares every change of every zone, 300 random instants and 136 readings). Zones whose rules follow a calendar or a decree (Brazil, Chile, Morocco, Iran, Paraguay, Greenland, Lebanon, Syria, Jordan, Cuba, Fiji) are in it as the database of 2026f lists their years: a later decree is not. Not there: the other IANA zones, the history before 1967 and local mean time.
 
 Rules that are announced later are not here until the library is updated; read the database instead (next section). For a time that must not depend on a table, store the instant and the offset (`Stamp`), not the zone alone.
 

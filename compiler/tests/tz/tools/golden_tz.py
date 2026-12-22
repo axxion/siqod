@@ -45,6 +45,12 @@ def state(z, name, t):
     ab = d.tzname()
     # Ireland writes its winter as the saving (a negative one): the clocks are forward in summer, `IST`.
     dst = (1 if ab == "IST" else 0) if name == "Europe/Dublin" else (1 if d.dst() else 0)
+    # Morocco from 2018-10-28 likewise: the main form of the database has Ramadan as a negative saving, the rearguard form the rest of the year as +01.
+    if name == "Africa/Casablanca" and t >= 1540692000:
+        dst = 1 if ab == "+01" else 0
+    # Namibia 1994 to 2017: the same two forms (the winter a negative saving, or the summer a saving).
+    if name == "Africa/Windhoek" and 764200800 <= t < 1508796000:
+        dst = 1 if ab == "CAT" else 0
     return (int(d.utcoffset().total_seconds()), ab, dst)
 
 
