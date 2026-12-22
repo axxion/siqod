@@ -647,6 +647,71 @@ fn audit_bills_say_licences_in_the_fields_that_take_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A manifest may name a `LicenseRef-` that looks like the ones the bill gives to free text: neither may take the words of the other.
+#[test]
+fn audit_spdx_numbers_free_text_around_the_references_of_the_manifests() {
+    let dir = common::scratch("audit-refs");
+    for (case, first, second) in [("words-first", "Proprietary", "LicenseRef-siqod-text-1"), ("reference-first", "LicenseRef-siqod-text-1", "Proprietary")] {
+        let base = dir.join(case);
+        let mut deps = String::new();
+        for (name, lic) in [("d0", first), ("d1", second)] {
+            write(&base.join(name).join("siq.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\nlicense = \"{lic}\"\n"));
+            write(&base.join(name).join("src/lib.sq"), "pub fn f() -> Int {\n    1\n}\n");
+            deps.push_str(&format!("{name} = {{ path = \"../{name}\", caps = [] }}\n"));
+        }
+        let app = base.join("app");
+        write(&app.join("siq.toml"), &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\nlicense = \"MIT\"\n\n[deps]\n{deps}"));
+        write(&app.join("src/main.sq"), "fn main() {}\n");
+        assert_eq!(siq(&app, &["lock"]).status, 0);
+        let o = siq(&app, &["audit", "--sbom", "spdx"]);
+        let spdx = json::parse(&o.stdout).unwrap();
+        let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap().to_string();
+        let infos: Vec<(String, String)> = spdx.get("hasExtractedLicensingInfos").and_then(Value::as_array).unwrap().iter().map(|i| (text(i, "licenseId"), text(i, "extractedText"))).collect();
+        let declared = |name: &str| {
+            let p = spdx.get("packages").and_then(Value::as_array).unwrap().iter().find(|p| text(p, "name") == name).unwrap();
+            let id = text(p, "licenseDeclared");
+            let of: Vec<&str> = infos.iter().filter(|i| i.0 == id).map(|i| i.1.as_str()).collect();
+            assert_eq!(of.len(), 1, "{case}: one entry for {id}: {}", o.stdout);
+            (id.clone(), of[0].to_string())
+        };
+        let (words, reference) = if first == "Proprietary" { ("d0", "d1") } else { ("d1", "d0") };
+        assert_eq!(declared(words).1, "Proprietary", "{case}: {}", o.stdout);
+        assert_eq!(declared(reference).0, "LicenseRef-siqod-text-1", "{case}: {}", o.stdout);
+        assert_ne!(declared(words).0, declared(reference).0, "{case}: {}", o.stdout);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The namespace names one document: the same tree gives the same one, a changed dependency another, though the root did not change.
+#[test]
+fn audit_spdx_namespace_is_of_the_whole_document() {
+    let dir = common::scratch("audit-namespace");
+    let app = make_clean_tree(&dir);
+    let namespace = || {
+        let o = siq(&app, &["audit", "--sbom", "spdx"]);
+        json::parse(&o.stdout).unwrap().get("documentNamespace").and_then(Value::as_str).unwrap().to_string()
+    };
+    let before = namespace();
+    assert_eq!(before, namespace());
+    write(&dir.join("leaf/src/lib.sq"), "pub fn answer() -> Int {\n    43\n}\n");
+    assert_eq!(siq(&app, &["lock"]).status, 0);
+    assert_ne!(before, namespace());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An advisory id may hold a NUL byte: its finding stays in the report, whichever package it is of.
+#[test]
+fn audit_keeps_a_finding_that_quotes_a_nul_byte() {
+    let dir = common::scratch("audit-nul");
+    let app = make_keyed_tree(&dir);
+    let file = dir.join("advisories.txt");
+    write(&file, "leaf * SIQ\u{0}1 yanked\nmid * SIQ\u{0}2 yanked\n");
+    let o = siq(&app, &["audit", "--json", "--advisories", &file.to_string_lossy().replace('\\', "/")]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert_eq!(finding_codes(&o.stdout), vec![("leaf".to_string(), "advisory".to_string()), ("mid".to_string(), "advisory".to_string())], "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A Python 3 that runs, for the validator of `compiler/tests/tools`.
 fn python() -> Option<&'static str> {
     ["python3", "python"].into_iter().find(|p| Command::new(p).args(["-I", "-c", "import sys; sys.exit(sys.version_info < (3, 8))"]).output().is_ok_and(|o| o.status.success()))
@@ -753,7 +818,9 @@ fn bills_and_sarif_follow_the_official_schemas() {
                 let file = dir.join(format!("broken-{i}.json"));
                 write(&file, &good.replacen(from, to, 1));
                 let o = validator(py, &[&schema, &file]);
-                assert_eq!(o.status, 1, "{}: `{from}` -> `{to}` was accepted:\n{}{}", schema.display(), o.stdout, o.stderr);
+                // A refusal, not a validator that stopped: that would leave with status 1 too.
+                let refused = o.status == 1 && o.stderr.is_empty() && o.stdout.lines().any(|l| l.ends_with(": invalid"));
+                assert!(refused, "{}: `{from}` -> `{to}` was accepted:\n{}{}", schema.display(), o.stdout, o.stderr);
             }
         }
     }
