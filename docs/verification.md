@@ -152,12 +152,12 @@ The claim of the language is that the same input gives the same bytes on every b
 | 11 | `env.args()`, `env.get` of an unset name | `env_args` | same | stable |
 | 12 | `rand.seeded`, `time.fixed`; unseeded `rand` and the wall clock | `rand_time_fixed`; `unseeded_rand.pin` | seeded: same; unseeded: differs run to run | stable; differs by effect, pinned |
 | 13 | stack depth of a recursion | `stack_depth.pin` | the depth at which it traps differs (interpreter between 10 thousand and 100 thousand frames, native between 100 thousand and 1 million, wasm over 1 million); the first `error:` line is the same | differs, pinned (host limit, 9.360) |
-| 14 | `List.with_capacity` of a size no machine has | `alloc_capacity.pin` | lazy in the interpreter, `out of memory` natively and in wasm | differs, pinned (host limit, 9.360) |
+| 14 | `List.with_capacity` of a size no machine has | `alloc_capacity.pin` | below 2^40 elements lazy in the interpreter and `out of memory` natively and in wasm, where host RAM decides; from 2^40, `out of memory` everywhere (9.629) | differs below 2^40, pinned (host limit, 9.360) |
 | 15 | `Ptr.alloc`, `Ptr.addr` | `ptr_addr.pin` | synthetic in the interpreter, a real address natively; needs `!unsafe` | differs, pinned |
 | 16 | `Buf.new`, `List.with_capacity` contents | `buf_zero` | zero filled | stable |
 | 17 | a child writing both streams, apart and merged, 3 calls | `proc_output.pin` | native: equal, merged output in program order; the interpreter and wasm refuse to start a program | stable native; not available elsewhere |
 | 18 | `net.resolve("localhost")` | none | `["127.0.0.1"]`; real DNS cannot be tested here | not testable |
-| 19 | `Show` of a closure and of a `Shared` | none | `closure.show()` ends the interpreter with an unrelated error (9.360e); identity cannot leak by printing | not testable |
+| 19 | `Show` of a closure and of a `Shared` | none | `.show()` of a closure is E0425 (9.360e); identity cannot leak by printing | not testable |
 | 20 | `--sim` seeds twice, with `SIQ_THREADS=7`, `--no-opt`, from another directory | `sim_trace` | same, with the timing masked | stable |
 | 21 | `--sim` of a built program | none | `sim.active()` is false: nothing is simulated | by design |
 | 22 | AArch64, RISC-V, macOS | `determinism` and `sim` on the Mac, `hosts.sh` for Linux AArch64 (9.555) | macOS and Linux AArch64: same as the rest, interpreter and `--sim` (section 9.555 below); RISC-V: not run | stable on macOS and AArch64; RISC-V not measurable (the compiler does not build for it) |
