@@ -1,0 +1,122 @@
+// 6.6g5: a header block that never ends is cut by a time of its own, and `http.read_request` keeps the
+// framing rules of the server.
+fn u32(n: Int) -> List[Int] {
+    [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+
+fn frame(kind: Int, flags: Int, stream: Int, payload: List[Int]) -> Bytes {
+    let n = payload.len()
+    var out = [(n >> 16) & 255, (n >> 8) & 255, n & 255, kind, flags]
+    out.extend(u32(stream))
+    out.extend(payload)
+    Bytes.of(out)
+}
+
+// A peer that opens a header block and then sends one more CONTINUATION every 100 ms, up to 30 of them.
+fn trickle(port: Int) -> Str !net !time {
+    let c = match net.connect("127.0.0.1", port) {
+        ok(c) => c.with_timeout(100)
+        err(_) => return "connect"
+    }
+    let _a = c.write_bytes(h2.preface())
+    let _b = c.write_bytes(frame(4, 0, 0, []))
+    let _c = c.write_bytes(frame(1, 0, 1, [130]))
+    var got = Bytes.of([])
+    let start = time.now()
+    var sent = 0
+    var closed = false
+    while not closed and sent < 30 {
+        match c.read_bytes() {
+            ok(b) => {
+                if b.is_empty() {
+                    closed = true
+                } else {
+                    got = got.plus(b)
+                }
+            }
+            err(_) => {
+                let _d = c.write_bytes(frame(9, 0, 1, [132]))
+                sent += 1
+            }
+        }
+    }
+    let ms = time.now().since(start).millis()
+    c.close()
+    // The GOAWAY that says why: its error code.
+    var code = -1
+    var i = 0
+    while i + 9 <= got.len() {
+        let n = got[i] * 65536 + got[i + 1] * 256 + got[i + 2]
+        if got[i + 3] == 7 and i + 17 <= got.len() {
+            code = got[i + 16]
+        }
+        i += 9 + n
+    }
+    "closed={closed} goaway={code} within={ms < 2000}"
+}
+
+fn header_block() -> Str !net !async {
+    let s = match http.listen("127.0.0.1", 0) {
+        ok(s) => s
+        err(e) => return "listen {e.text()}"
+    }
+    let server = s.h2().with_limits(http.Limits { max_head: 65536, max_headers: 100, max_body: 1000, head_ms: 400, idle_ms: 30000, max_requests: 0, max_conns: 0 })
+    let port = server.port()
+    task.scope(|sc| {
+        let _served = sc.spawn(|| server.serve(|_r| http.reply(200, "ok")).text())
+        let out = trickle(port)
+        server.shutdown(100)
+        out
+    })
+}
+
+// One request head, as it is written here, to a reader that keeps the connection.
+fn taken(head: Str) -> Str !net !async {
+    let l = match net.listen("127.0.0.1", 0) {
+        ok(l) => l
+        err(_) => return "listen"
+    }
+    let port = l.port()
+    task.scope(|sc| {
+        let h = sc.spawn(|| {
+            match net.connect("127.0.0.1", port) {
+                ok(c) => {
+                    let d = c.with_timeout(2000)
+                    let _w = d.write(head)
+                    let answer = match d.read_bytes() {
+                        ok(b) => b.text().unwrap_or("?").split("\r\n")[0]
+                        err(_) => "nothing"
+                    }
+                    d.close()
+                    answer
+                }
+                err(_) => "connect"
+            }
+        })
+        let out = match l.accept() {
+            ok(c) => match http.read_request(c, none, 2000) {
+                ok((req, conn)) => {
+                    var up = conn
+                    let _w = up.write_bytes("taken\r\n".to_bytes())
+                    up.close()
+                    "ok {req.method} {req.path} [{req.body.len()}]"
+                }
+                err(e) => "err {e.text()}"
+            }
+            err(_) => "accept"
+        }
+        l.close()
+        "{out} / {h.join()}"
+    })
+}
+
+fn main() !net !async !stdio {
+    print(header_block())
+    print(taken("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"))
+    print(taken("POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc"))
+    print(taken("GET /a HTTP/1.1\nHost: x\n\n"))
+    print(taken("GET /a HTTP/1.1\r\nHost: x\r\nX: 1\n\r\n"))
+    print(taken("GET /a HTTP/1.7\r\nHost: x\r\n\r\n"))
+    print(taken(" /a HTTP/1.1\r\nHost: x\r\n\r\n"))
+    print(taken("POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"))
+}

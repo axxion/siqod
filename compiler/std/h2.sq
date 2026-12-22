@@ -124,10 +124,12 @@ pub max_resets:Int
 pub reset_rate:Int
 /// Frames the core queued on its own for the peer (acknowledgements of SETTINGS and PING, resets) that `take` has not fetched yet; one more ends the connection with ENHANCE_YOUR_CALM (RFC 9113 10.5, a peer that sends and does not read). 0: no limit.
 pub max_queued:Int
+/// The time a header block (HEADERS and its CONTINUATION frames) may take to arrive whole, in milliseconds, counted from its first frame's first bytes on the clock given to `Core.tick`; one that takes longer ends the connection with ENHANCE_YOUR_CALM, however steadily it trickles. 0: no limit.
+pub header_ms:Int
 }
 /// The defaults: 100 streams, 65535-byte windows, frames of 16384, a header list of 64 KiB, a table of 4096, bodies of 64 MiB, 100 resets before an answer (and 100 more each second), 10000 queued control frames.
 pub fn options()->h2.Options{
-h2.Options{max_streams:100,window:65535,conn_window:65535,max_frame:16384,max_list:65536,table:4096,max_body:67108864,connect_protocol:false,max_resets:100,reset_rate:100,max_queued:10000}
+h2.Options{max_streams:100,window:65535,conn_window:65535,max_frame:16384,max_list:65536,table:4096,max_body:67108864,connect_protocol:false,max_resets:100,reset_rate:100,max_queued:10000,header_ms:10000}
 }
 struct Set{
 table:Int
@@ -196,6 +198,8 @@ priv dead:Bool
 priv fatal:h2.Err
 priv events:List[h2.Event]
 priv cheap:Int
+// When the header block that is still arriving began (the clock of `tick`); -1: none is.
+priv hdr_since:Int
 // The clock the host gives with `tick` (milliseconds), the resets before an answer that count against the budget and when they were last forgiven, the control frames queued since `take`.
 priv now:Int
 priv reset_used:Int
@@ -205,7 +209,7 @@ priv ctl:Int
 fn new_core(server:Bool,o:h2.Options)->h2.Core{
 let local=h2.Set{table:o.table,push:0,streams:o.max_streams,window:o.window,frame:o.max_frame,list:o.max_list,connect:if o.connect_protocol{1}else{0}}
 let peer=h2.Set{table:4096,push:1,streams:2147483647,window:65535,frame:16384,list:2147483647,connect:0}
-var c=h2.Core{server:server,buf:Bytes.of([]),pos:0,out:[],need_preface:server,got_settings:false,local:local,peer:peer,opts:o,enc:hpack.encoder(4096),dec:hpack.decoder(o.table,o.max_list),streams:Map.new(),send_win:65535,recv_win:65535,conn_unacked:0,acked:false,next_id:if server{2}else{1},last_in:0,hdr_sid:0,hdr_end:false,hdr_parts:[],hdr_size:0,hdr_frames:0,sent_goaway:false,noticed:false,gone:false,dead:false,fatal:h2.Err{code:0,why:""},events:[],cheap:0,now:0,reset_used:0,reset_at:0,ctl:0}
+var c=h2.Core{server:server,buf:Bytes.of([]),pos:0,out:[],need_preface:server,got_settings:false,local:local,peer:peer,opts:o,enc:hpack.encoder(4096),dec:hpack.decoder(o.table,o.max_list),streams:Map.new(),send_win:65535,recv_win:65535,conn_unacked:0,acked:false,next_id:if server{2}else{1},last_in:0,hdr_sid:0,hdr_end:false,hdr_parts:[],hdr_size:0,hdr_frames:0,sent_goaway:false,noticed:false,gone:false,dead:false,fatal:h2.Err{code:0,why:""},events:[],cheap:0,hdr_since:-1,now:0,reset_used:0,reset_at:0,ctl:0}
 if not server{
 c.out.push(h2.preface())
 }
@@ -784,9 +788,39 @@ ok(none)=>break
 err(e)=>return err(self.fail(e.code,e.why))
 }
 }
+// A HEADERS or CONTINUATION frame that is only partly here starts the time of the block too.
+let part=self.buf.len()-self.pos
+if self.hdr_sid==0 and self.hdr_since>=0 and part<4{
+self.hdr_since=-1
+}
+if self.hdr_since<0 and part>=4{
+let kind=self.buf[self.pos+3]
+if kind==1 or kind==9{
+self.hdr_since=self.now
+}
+}
+match self.expire(){
+ok(_)=>{}
+err(e)=>return err(e)
+}
 let ev=self.events
 self.events=[]
 ok(ev)
+}
+/// The milliseconds left of `Options.header_ms` for the header block that is arriving; -1 when none is, or there is no limit.
+pub fn header_left(self)->Int{
+if self.hdr_since<0 or self.opts.header_ms<=0{
+return -1
+}
+let left=self.opts.header_ms-(self.now-self.hdr_since)
+if left>0{left}else{0}
+}
+/// Ends the connection when the header block that is arriving took longer than `Options.header_ms` (call it after a `tick`, when a read waited in vain).
+pub fn expire(mut self)->Res[(),h2.Err]{
+if self.header_left()==0{
+return err(self.fail(h2.ENHANCE_YOUR_CALM,"a header block that did not end within {self.opts.header_ms} ms"))
+}
+ok(())
 }
 fn frame(mut self,f:h2.Frame)->Res[(),h2.Err]{
 if not self.got_settings{
@@ -1061,6 +1095,9 @@ err(why)=>return err(self.fail(h2.PROTOCOL_ERROR,why))
 }
 self.hdr_sid=f.stream
 self.hdr_end=(f.flags&1)!=0
+if self.hdr_since<0{
+self.hdr_since=self.now
+}
 self.hdr_parts=[f.payload.slice(a,b)]
 self.hdr_size=b-a
 self.hdr_frames=1
@@ -1094,6 +1131,7 @@ let end=self.hdr_end
 let block=Bytes.join_all(self.hdr_parts)
 self.hdr_sid=0
 self.hdr_parts=[]
+self.hdr_since=-1
 self.cheap=0
 let fields=match self.dec.decode(block){
 ok(fs)=>fs

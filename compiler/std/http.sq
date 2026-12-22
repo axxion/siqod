@@ -1235,6 +1235,7 @@ return err(e)
 var r=http.reader(st)
 r.limit=16388
 r.maxh=100
+r.crlf=true
 if head_ms>0{
 r.by=task.now()+head_ms*1000000
 }
@@ -1557,26 +1558,13 @@ ok(if open{1}else{0})
 }
 // The next request, its HTTP version and its request line.
 fn request(mut r:http.Reader,peer:Str)->Res[(http.Request,Str,Str),http.Err]!net{
-let line=r.line()?
-let words=line.split(" ")
-if words.len()!=3 or not words[2].starts_with("HTTP/1."){
-return err(http.Err.Bad("request line `{line}`"))
-}
-var headers=r.headers()?
-http.check_host(headers,words[2])?
-if http.find_header(headers,"Expect").unwrap_or("").lower()=="100-continue"{
+// The head by the rules of the server (`serve_head`): one reader of a request line and of the framing.
+let(head,version,line,framing)=http.serve_head(mut r,peer,0)?
+if framing.expect{
 r.c.write("HTTP/1.1 100 Continue\r\n\r\n")?
 }
-let(body,_framed)=r.body(headers,false)?
-let target=words[1]
-let(path,query)=match target.find("?"){
-some(i)=>(target[0..i],target[i+1..target.len()])
-none=>(target,"")
-}
-if peer!=""{
-headers.push((":remote-addr",peer))
-}
-ok((http.Request{method:words[0],path:path,query:query,headers:headers,body:body},words[2],line))
+let(body,_framed)=r.body(head.headers,false)?
+ok((http.Request{method:head.method,path:head.path,query:head.query,headers:head.headers,body:body},version,line))
 }
 /// A request being answered by a handler of `Server.serve_stream`: its body to read in pieces, and the response to send whole or to write in pieces. A copy is another handle to the same exchange; the handler's task uses it.
 pub struct Exchange{
@@ -3529,6 +3517,9 @@ o.max_body=lim.max_body
 if lim.max_head>0 and lim.max_head<o.max_list{
 o.max_list=lim.max_head
 }
+if lim.head_ms>0 and(o.header_ms<=0 or lim.head_ms<o.header_ms){
+o.header_ms=lim.head_ms
+}
 let limit=if limit0>0{limit0}else{lim.max_requests}
 var hc=http.H2Conn{idle_at:0,peer:peer,streaming:sh.is_some(),st:stream.with_timeout(250),core:h2.server(o),server:true,tuns:Map.new(),open:Map.new(),ready:[]}
 var served=0
@@ -3656,6 +3647,13 @@ if final and hc.ready.is_empty()and hc.open.is_empty()and hc.core.open_streams()
 break
 }
 if input.is_empty(){
+// A header block that stalls or trickles is cut by its own time.
+hc.core.tick(task.now()/1000000)
+if hc.core.expire().is_err(){
+let out=hc.core.take()
+let _w=hc.st.write_bytes(out)
+break
+}
 // The read waits as long as the idle time (or the second GOAWAY) allows and is woken when the server's mode changes.
 var wait=0
 if lim.idle_ms>0{
@@ -3669,6 +3667,10 @@ let w=(http.NOTICE_NS-(task.now()-noticed))/1000000
 if wait==0 or w<wait{
 wait=if w<1{1}else{w}
 }
+}
+let head_left=hc.core.header_left()
+if head_left>0 and(wait==0 or head_left<wait){
+wait=head_left
 }
 hc.st=hc.st.with_timeout(wait)
 match hc.st.read_bytes_stop(ctl.mode,if draining{2}else{1}){
