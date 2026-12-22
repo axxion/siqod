@@ -496,7 +496,7 @@ fn prelude_names_need_no_import() {
 #[test]
 fn a_library_module_needs_no_use_except_where_e0200_inserts_it() {
     assert_eq!(codes("fn f(_v: toml.Value) {}\nfn main() {\n    print(sqlite.open(\"x\").is_ok())\n    print(semver.parse(\"1.0.0\").is_ok())\n}\n"), Vec::<String>::new());
-    for src in ["fn main() {\n    let _t = tensor.zeros([2])\n}\n", "fn f(_d: sqlite.Db) {}\nfn main() {}\n"] {
+    for src in ["fn main() {\n    print(tensor.from_list([1.0], [1]).is_ok())\n}\n", "fn f(_d: sqlite.Db) {}\nfn main() {}\n"] {
         assert_eq!(codes(src), vec!["E0200"], "{src}");
         let dir = common::program("t.sq", src);
         let out = common::siq_in(&dir, &["fix", "t.sq"]);
