@@ -773,14 +773,14 @@ fn functions_named_like_the_helpers_of_the_library_build_and_run() {
         src += &format!("const {n}: Int = {i}\n\n");
         want += i as u64;
     }
-    src += "fn main() {\n    var t = 0\n";
+    src += "fn main() {\n    var lib_total = 0\n";
     for n in &names {
-        src += &format!("    t += {n}(1)\n");
+        src += &format!("    lib_total += {n}(1)\n");
     }
     for n in &consts {
-        src += &format!("    t += {n}\n");
+        src += &format!("    lib_total += {n}\n");
     }
-    src += "    print(\"{t}\")\n}\n";
+    src += "    print(\"{lib_total}\")\n}\n";
     let found = common::findings(&src);
     assert!(found.is_empty(), "{found:?}");
     let ran = common::interp(&src).unwrap_or_else(|e| panic!("{e}"));
