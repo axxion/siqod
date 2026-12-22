@@ -7,6 +7,7 @@ One file is one module. There is no workspace: a "workspace" is a directory of p
 name = "webshop"
 version = "0.1.0"
 edition = "2027"
+license = "MIT"
 
 [caps]
 allow = ["fs", "net", "async"]

@@ -309,14 +309,14 @@ fn audit_golden_synthetic_trees_and_sbom_schemas() {
 
     let unlic = make_unknown_license_tree(&dir.join("unlic"));
     let unlic_text = siq(&unlic, &["audit"]);
-    assert_eq!(unlic_text.status, 0, "unknown license is a warning, not an error");
+    assert_eq!(unlic_text.status, 1, "a missing licence is a finding: exit 1");
     assert!(unlic_text.stdout.contains("NOASSERTION") && unlic_text.stdout.contains("license_unknown"), "{}", unlic_text.stdout);
     rec.check("unknown_license text", &shown(&unlic_text));
 
     let unlic_json = siq(&unlic, &["audit", "--json"]);
-    assert_eq!(unlic_json.status, 0);
+    assert_eq!(unlic_json.status, 1);
     let parsed_un = json::parse(&unlic_json.stdout).expect("unknown_license --json must be valid JSON");
-    assert_eq!(parsed_un.get("summary").and_then(|s| s.get("warnings")).and_then(Value::as_i64), Some(2));
+    assert_eq!(parsed_un.get("summary").and_then(|s| s.get("errors")).and_then(Value::as_i64), Some(2));
     rec.check("unknown_license json", &shown(&unlic_json));
 
     rec.finish();
@@ -349,7 +349,7 @@ fn audit_errors_on_missing_lock_hash_mismatch_and_bad_flags() {
     let extra = format!("{orig_lock}dep ghost 0.1.0 0000000000000000000000000000000000000000000000000000000000000000\ncaps ghost\nuses ghost\n");
     write(&lock_path, &extra);
     let o = siq(&app, &["audit"]);
-    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("lock_unused"), "{}", o.stdout);
 
     // 4. Invalid CLI flags exit 2.
@@ -398,6 +398,16 @@ fn audit_runs_on_repository_os_libs_packages() {
         let locked = siq(&work.join(name), &["lock"]);
         assert_eq!(locked.status, 0, "lock {name}: {}{}", locked.stdout, locked.stderr);
     }
+    // The packages of `os/libs` name no licence, which is a finding (9.116): the copies get one.
+    for name in ["coreutils", "ulib", "kernel_core", "fs", "hw_model"] {
+        let toml = work.join(name).join("siq.toml");
+        let text = std::fs::read_to_string(&toml).unwrap().replacen("[package]", "[package]\nlicense = \"MIT\"", 1);
+        write(&toml, &text);
+    }
+    for name in ["coreutils", "ulib", "fs"] {
+        let locked = siq(&work.join(name), &["lock"]);
+        assert_eq!(locked.status, 0, "lock {name}: {}{}", locked.stdout, locked.stderr);
+    }
     let repo = work.clone();
     for (rel, expected_pkgs, expected_edges) in [
         ("coreutils", vec!["coreutils", "ulib", "kernel_core"], vec![("coreutils", "ulib"), ("ulib", "kernel_core")]),
@@ -424,4 +434,101 @@ fn audit_runs_on_repository_os_libs_packages() {
         validate_cyclonedx_1_6(&cdx.stdout, &expected_pkgs, &expected_edges);
     }
     let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Three packages whose licences are the `license` key of `[package]`, with one of each escape hatch in `leaf`.
+fn make_keyed_tree(base: &Path) -> PathBuf {
+    let leaf = base.join("leaf");
+    write(&leaf.join("siq.toml"), "[package]\nname = \"leaf\"\nversion = \"0.2.0\"\nedition = \"2027\"\nlicense = \"ISC\"\n\n[caps]\nallow = [\"ffi\", \"unsafe\"]\n");
+    write(
+        &leaf.join("src/lib.sq"),
+        "// unsafe extern asm(\"nop\") !ffi in a comment does not count\nextern \"c\" {\n    fn abs(x: I32) -> I32\n}\n\npub fn magnitude(x: I32) -> I32 !ffi !unsafe {\n    unsafe {\n        abs(x)\n    }\n}\n\npub fn text() -> Str {\n    \"unsafe { extern\"\n}\n",
+    );
+    let mid = base.join("mid");
+    write(&mid.join("siq.toml"), "[package]\nname = \"mid\"\nversion = \"1.4.0\"\nedition = \"2027\"\nlicense = \"MIT OR Apache-2.0\"\n\n[caps]\nallow = [\"ffi\", \"unsafe\"]\n\n[deps]\nleaf = { path = \"../leaf\", caps = [\"ffi\", \"unsafe\"] }\n");
+    write(&mid.join("src/lib.sq"), "use leaf\n\npub fn twice(x: I32) -> I32 !ffi !unsafe {\n    leaf.magnitude(x)\n}\n");
+    let app = base.join("app");
+    write(&app.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\nlicense = \"MIT\"\n\n[caps]\nallow = [\"ffi\", \"unsafe\", \"stdio\"]\n\n[deps]\nmid = { path = \"../mid\", caps = [\"ffi\", \"unsafe\"] }\n");
+    write(&app.join("src/main.sq"), "use mid\n\nfn main() !ffi !unsafe !stdio {\n    print(\"{mid.twice(-3.to[I32]())}\")\n}\n");
+    let lock = siq(&app, &["lock"]);
+    assert_eq!(lock.status, 0, "lock keyed failed: {}{}", lock.stdout, lock.stderr);
+    app
+}
+
+fn finding_codes(json_text: &str) -> Vec<(String, String)> {
+    let root = json::parse(json_text).unwrap_or_else(|| panic!("invalid JSON:\n{json_text}"));
+    let findings = root.get("findings").and_then(Value::as_array).expect("findings");
+    findings.iter().map(|f| (f.get("package").and_then(Value::as_str).unwrap().to_string(), f.get("code").and_then(Value::as_str).unwrap().to_string())).collect()
+}
+
+/// 9.116: the licence key, the escape hatches, the advisory file, SARIF, `siq sbom` and `--timestamp`.
+#[test]
+fn audit_licence_key_escapes_advisories_sarif_and_sbom() {
+    let dir = common::scratch("audit-9116");
+    let app = make_keyed_tree(&dir);
+
+    let o = siq(&app, &["audit", "--json"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let v = json::parse(&o.stdout).unwrap();
+    assert_eq!(v.get("package").and_then(|p| p.get("license")).and_then(Value::as_str), Some("MIT"));
+    let deps = v.get("dependencies").and_then(Value::as_array).unwrap();
+    assert_eq!(deps[0].get("name").and_then(Value::as_str), Some("leaf"));
+    assert_eq!(deps[0].get("license").and_then(Value::as_str), Some("ISC"));
+    assert_eq!(deps[1].get("license").and_then(Value::as_str), Some("MIT OR Apache-2.0"));
+    let count = |d: &Value, k: &str| d.get("escapes").and_then(|e| e.get(k)).and_then(Value::as_i64);
+    for (key, want) in [("extern", 1), ("unsafe", 1), ("asm", 0), ("ffi", 1)] {
+        assert_eq!(count(&deps[0], key), Some(want), "leaf {key}: {}", o.stdout);
+    }
+    assert_eq!(count(&deps[1], "ffi"), Some(1), "{}", o.stdout);
+    assert_eq!(count(&deps[1], "extern"), Some(0), "{}", o.stdout);
+    let text = siq(&app, &["audit"]);
+    assert!(text.stdout.contains("escapes: extern=1 unsafe=1 asm=0 ffi=1"), "{}", text.stdout);
+
+    // `siq sbom` is the CycloneDX bill; no time in it unless asked.
+    let sbom = siq(&app, &["sbom"]);
+    assert_eq!(sbom.status, 0, "{}{}", sbom.stdout, sbom.stderr);
+    validate_cyclonedx_1_6(&sbom.stdout, &["app", "mid", "leaf"], &[("app", "mid"), ("mid", "leaf")]);
+    assert_eq!(sbom.stdout, siq(&app, &["audit", "--sbom", "cyclonedx"]).stdout);
+    assert_eq!(sbom.stdout, siq(&app, &["sbom"]).stdout);
+    assert!(!sbom.stdout.contains("timestamp"));
+    assert!(sbom.stdout.contains("MIT OR Apache-2.0"), "{}", sbom.stdout);
+    let stamped = siq(&app, &["sbom", "--timestamp"]);
+    assert_eq!(stamped.status, 0, "{}{}", stamped.stdout, stamped.stderr);
+    let s = json::parse(&stamped.stdout).unwrap();
+    let at = s.get("metadata").and_then(|m| m.get("timestamp")).and_then(Value::as_str).expect("timestamp").to_string();
+    assert!(at.len() == 20 && at.ends_with('Z') && &at[10..11] == "T" && at.as_str() > "2026-01-01" && at.as_str() < "2200", "{at}");
+    let spdx = siq(&app, &["audit", "--sbom", "spdx", "--timestamp"]);
+    assert!(!spdx.stdout.contains("1970-01-01"), "{}", spdx.stdout);
+
+    // Advisories: comments and blank lines, a range of several comparators, `*`, and versions outside the range.
+    let file = dir.join("advisories.txt");
+    write(&file, "# PACKAGE RANGE ID KIND\n\nleaf <0.2.0 SIQ-1 vulnerability\nmid >=1.0.0,<1.4.1 SIQ-2 vulnerability\nghost * SIQ-3 yanked\n");
+    let path = file.to_string_lossy().replace('\\', "/");
+    let o = siq(&app, &["audit", "--json", "--advisories", &path]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert_eq!(finding_codes(&o.stdout), vec![("mid".to_string(), "advisory".to_string())]);
+    assert!(o.stdout.contains("SIQ-2") && !o.stdout.contains("SIQ-1"), "{}", o.stdout);
+
+    let sarif = siq(&app, &["audit", "--sarif", "--advisories", &path]);
+    assert_eq!(sarif.status, 1, "{}{}", sarif.stdout, sarif.stderr);
+    let s = json::parse(&sarif.stdout).unwrap_or_else(|| panic!("invalid SARIF:\n{}", sarif.stdout));
+    assert_eq!(s.get("version").and_then(Value::as_str), Some("2.1.0"));
+    let run = &s.get("runs").and_then(Value::as_array).unwrap()[0];
+    assert_eq!(run.get("tool").and_then(|t| t.get("driver")).and_then(|d| d.get("name")).and_then(Value::as_str), Some("siq"));
+    let results = run.get("results").and_then(Value::as_array).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].get("ruleId").and_then(Value::as_str), Some("advisory"));
+    assert_eq!(results[0].get("level").and_then(Value::as_str), Some("error"));
+    assert!(results[0].get("message").and_then(|m| m.get("text")).and_then(Value::as_str).unwrap().contains("SIQ-2"));
+
+    // A file that cannot be read as advisories is an error, never a clean audit.
+    write(&file, "mid ~1 SIQ-4 vulnerability\n");
+    let o = siq(&app, &["audit", "--advisories", &path]);
+    assert_eq!((o.status, o.stdout.as_str()), (2, ""), "{}", o.stderr);
+    assert!(o.stderr.contains("line 1"), "{}", o.stderr);
+    write(&file, "mid <2.0.0\n");
+    assert_eq!(siq(&app, &["audit", "--advisories", &path]).status, 2);
+    assert_eq!(siq(&app, &["audit", "--advisories", "no-such-file"]).status, 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

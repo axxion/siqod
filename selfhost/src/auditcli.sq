@@ -1,15 +1,19 @@
-// `siq audit [--json] [--sbom spdx|cyclonedx] [path]` (task 7.13 / R.5):
-// Deterministic offline audit of a package's dependency tree, SPDX licenses,
-// declared/granted/used capabilities, lockfile hash integrity, and SBOM export
-// (SPDX 2.3 JSON and CycloneDX 1.6 JSON).
+// `siq audit [--json | --sarif | --sbom spdx|cyclonedx] [--advisories FILE] [--timestamp] [path]` and `siq sbom [--timestamp] [path]`
+// (tasks 7.13 and 9.116): a deterministic offline audit of a package's dependency tree, licences (the `license` key of `[package]`, else a
+// header comment or a licence file), declared/granted/used capabilities, escape hatches, lockfile hashes and a local advisory file, and the
+// bill of materials (SPDX 2.3 and CycloneDX 1.6 JSON). No network and, unless `--timestamp` asks for it, no clock.
 // `siq pkg audit` and `siq pkg sbom` (pkgcli.sq, registry.sq) stay as they are: they work against a registry directory (the release a lock
 // pins against the releases around it, `--out`). This is the front for the tree on disk: licences, the caps of the root, the hashes of the
 // lock, JSON, SPDX. Its CycloneDX output has the purls, the `siqod:` properties and the spec version of `registry.sbom`, with licences added.
 use std.fs
 use std.io
+use std.time
+use pkg.lexer
 use pkg.lockfile
 use pkg.manifest
+use pkg.pkgsolve
 use pkg.proc
+use pkg.srcread
 const TOOL_NAME="siq"
 const TOOL_VERSION="0.0.1"
 // A single finding reported by the audit.
@@ -18,6 +22,14 @@ severity:Str
 pkg:Str
 code:Str
 message:Str
+}
+// The places of a package that step outside what the compiler checks: `extern` blocks, `unsafe` blocks, calls of `asm` and functions that
+// declare `!ffi`.
+struct Escapes{
+externs:Int
+unsafes:Int
+asms:Int
+ffis:Int
 }
 // Audited metadata for one package (root or dependency).
 struct PkgAudit{
@@ -35,6 +47,7 @@ declared:List[Str]
 granted:List[Str]
 uses:List[Str]
 deps:List[Str]
+escapes:Escapes
 }
 // Complete deterministic audit model built from `siq.toml` and `siq.lock`.
 struct Report{
@@ -173,10 +186,159 @@ return some("Zlib")
 }
 none
 }
-// Detects a package's SPDX license without altering `manifest.sq`:
-// first checks `siq.toml` comment headers (`# license: ...` / `# SPDX-License-Identifier: ...`),
-// then inspects standard license files in the package directory.
+// Counts the escape hatches in the tokens of `src[lo..hi]`, the interpolations of its strings included; comments and string text do not count.
+fn count_escapes(src:Str,lo:Int,hi:Int,mut e:Escapes){
+let toks=lexer.lex_range(src,lo,hi).toks
+for i in 0..toks.len(){
+let t=toks[i]
+let before=if i>0{toks[i-1].kind}else{""}
+let after=if i+1<toks.len(){toks[i+1].kind}else{""}
+if t.kind=="Extern"{
+e.externs+=1
+}else if t.kind=="Unsafe"and before!="Bang"and after=="LBrace"{
+e.unsafes+=1
+}else if t.kind=="Ident"and t.text=="asm"and after=="LParen"and before!="Fn"and before!="Dot"{
+e.asms+=1
+}else if t.kind=="Ident"and t.text=="ffi"and before=="Bang"{
+e.ffis+=1
+}
+for piece in t.pieces{
+if not piece.lit{
+count_escapes(src,piece.lo,piece.hi,mut e)
+}
+}
+}
+}
+fn escapes_of(p:manifest.Package)->Res[Escapes,Str]!fs{
+var e=Escapes{externs:0,unsafes:0,asms:0,ffis:0}
+for f in manifest.sources(p){
+if f.ends_with(".sq"){
+match srcread.text(f){
+ok(t)=>count_escapes(t,0,t.byte_len(),mut e)
+err(_)=>return err("cannot read `{f}`")
+}
+}
+}
+ok(e)
+}
+fn escapes_words(e:Escapes)->Str{
+"extern={e.externs} unsafe={e.unsafes} asm={e.asms} ffi={e.ffis}"
+}
+fn escapes_json(e:Escapes)->Str{
+"\{\"extern\": {e.externs}, \"unsafe\": {e.unsafes}, \"asm\": {e.asms}, \"ffi\": {e.ffis}}"
+}
+// An advisory: versions of a package that are known to be bad.
+struct Advisory{
+pkg:Str
+range:Str
+id:Str
+kind:Str
+}
+// The bounds of a range as (operator, version), or `none` when the text is not a range. `*` is every version.
+fn range_bounds(range:Str)->Opt[List[(Str,Str)]]{
+var out:List[(Str,Str)]=[]
+if range=="*"{
+return some(out)
+}
+for part in range.split(","){
+var op=""
+for o in[">=","<=",">","<","="]{
+if op==""and part.starts_with(o){
+op=o
+}
+}
+if op==""{
+return none
+}
+let v=part.byte_slice(op.byte_len(),part.byte_len())
+let nums=v.split(".")
+if nums.len()>3{
+return none
+}
+for n in nums{
+if n.is_empty()or n.byte_len()>18{
+return none
+}
+for i in 0..n.byte_len(){
+if n.byte_at(i)<48 or n.byte_at(i)>57{
+return none
+}
+}
+}
+out.push((op,v))
+}
+some(out)
+}
+fn in_range(version:Str,range:Str)->Bool{
+let bounds=range_bounds(range).unwrap_or([])
+var inside=true
+for b in bounds{
+let c=pkgsolve.cmp(pkgsolve.parts(version),pkgsolve.parts(b.1))
+let holds=match b.0{
+">="=>c>=0
+"<="=>c<=0
+">"=>c>0
+"<"=>c<0
+_=>c==0
+}
+if not holds{
+inside=false
+}
+}
+inside
+}
+// The advisory file: one `PACKAGE RANGE ID KIND` a line, `#` starts a comment line. A line that is not that is an error: a file that is read
+// in part must not give a clean audit.
+fn read_advisories(path:Str)->Res[List[Advisory],Str]!fs{
+let text=match srcread.text(path){
+ok(t)=>t
+err(_)=>return err("cannot read the advisory file `{path}`")
+}
+var out:List[Advisory]=[]
+var n=0
+for raw in text.split("\n"){
+n+=1
+let line=raw.replace("\t"," ").replace("\r","").trim()
+if line.is_empty()or line.starts_with("#"){
+continue
+}
+var words:List[Str]=[]
+for w in line.split(" "){
+if not w.is_empty(){
+words.push(w)
+}
+}
+if words.len()!=4 or range_bounds(words[1]).is_none(){
+return err("{path}: line {n} is not `PACKAGE RANGE ID KIND` (RANGE is `*` or comparators joined by `,`, as `>=1.0.0,<1.2.0`)")
+}
+out.push(Advisory{pkg:words[0],range:words[1],id:words[2],kind:words[3]})
+}
+ok(out)
+}
+fn two(n:Int)->Str{
+if n<10{"0{n}"}else{"{n}"}
+}
+// `ms` since 1970 as `YYYY-MM-DDTHH:MM:SSZ` (Hinnant's civil-from-days).
+fn iso_time(ms:Int)->Str{
+let secs=ms/1000
+let z=secs/86400+719468
+let era=z/146097
+let doe=z-era*146097
+let yoe=(doe-doe/1460+doe/36524-doe/146096)/365
+let doy=doe-(365*yoe+yoe/4-yoe/100)
+let mp=(5*doy+2)/153
+let day=doy-(153*mp+2)/5+1
+let month=if mp<10{mp+3}else{mp-9}
+let year=yoe+era*400+(if month<=2{1}else{0})
+let rest=secs%86400
+"{year}-{two(month)}-{two(day)}T{two(rest/3600)}:{two(rest/60%60)}:{two(rest%60)}Z"
+}
+// The licence of a package: the `license` key of `[package]`, else a `siq.toml` comment header (`# license: ...` /
+// `# SPDX-License-Identifier: ...`), else the licence files in the package directory.
 fn detect_license(p:manifest.Package)->Str!fs{
+if not p.manifest.license.is_empty(){
+return p.manifest.license
+}
 let toml_path=manifest.join(p.root,"siq.toml")
 match fs.read_text(toml_path){
 ok(t)=>{
@@ -313,19 +475,31 @@ out.push(item)
 }
 out
 }
+// A licence that no one wrote down is a finding (9.116): an error, as an advisory hit is.
+fn license_finding(name:Str)->Finding{
+Finding{severity:"error",pkg:name,code:"license_unknown",message:"license is unknown (NOASSERTION): add `license` to [package]"}
+}
+fn advisory_findings(advisories:List[Advisory],name:Str,version:Str,mut findings:List[Finding]){
+for a in advisories{
+if a.pkg==name and in_range(version,a.range){
+findings.push(Finding{severity:"error",pkg:name,code:"advisory",message:"`{a.id}` ({a.kind}): version {version} is in the affected range {a.range}"})
+}
+}
+}
 // Builds the complete deterministic audit report for package `p` and its lock `l`.
-fn build_report(p:manifest.Package,l:lockfile.Lock)->Res[Report,Str]!fs!net{
+fn build_report(p:manifest.Package,l:lockfile.Lock,advisories:List[Advisory])->Res[Report,Str]!fs!net{
 let resolved=manifest.resolve_deps(p)?
 let root_declared=sort_unique(p.manifest.allow)
 let root_uses=sort_unique(lockfile.used_effects(p))
 let root_deps=sort_unique(p.manifest.deps.map(|d|d.name))
 let root_hash=lockfile.package_hash(p)
 let root_lic=detect_license(p)
-let root_audit=PkgAudit{name:p.manifest.name,version:p.manifest.version,edition:p.manifest.edition,license:root_lic,source:"root",hash:root_hash,lock_hash:root_hash,lock_version:p.manifest.version,lock_present:true,lock_match:true,declared:root_declared,granted:root_declared,uses:root_uses,deps:root_deps}
+let root_audit=PkgAudit{name:p.manifest.name,version:p.manifest.version,edition:p.manifest.edition,license:root_lic,source:"root",hash:root_hash,lock_hash:root_hash,lock_version:p.manifest.version,lock_present:true,lock_match:true,declared:root_declared,granted:root_declared,uses:root_uses,deps:root_deps,escapes:escapes_of(p)?}
 var findings:List[Finding]=[]
 if root_lic=="NOASSERTION"{
-findings.push(Finding{severity:"warning",pkg:p.manifest.name,code:"license_unknown",message:"license is unknown (NOASSERTION)"})
+findings.push(license_finding(p.manifest.name))
 }
+advisory_findings(advisories,p.manifest.name,p.manifest.version,mut findings)
 // Track all version requirements requested for each dependency name across the graph
 // to detect multiple distinct version constraints.
 var version_reqs:Map[Str,List[Str]]=Map.new()
@@ -396,8 +570,9 @@ findings.push(Finding{severity:"error",pkg:name,code:"lock_missing",message:"dep
 }
 }
 if lic=="NOASSERTION"{
-findings.push(Finding{severity:"warning",pkg:name,code:"license_unknown",message:"license is unknown (NOASSERTION)"})
+findings.push(license_finding(name))
 }
+advisory_findings(advisories,name,r.package.manifest.version,mut findings)
 for c in declared{
 if c!="panic"and not covers_cap(granted,c){
 findings.push(Finding{severity:"error",pkg:name,code:"cap_exceeded",message:"requests capability `{c}` which is not granted"})
@@ -413,7 +588,7 @@ if c!="panic"and not covers_cap(declared,c)and not covers_cap(uses,c){
 findings.push(Finding{severity:"warning",pkg:name,code:"cap_unused",message:"granted capability `{c}` is neither declared nor used"})
 }
 }
-dep_audits.push(PkgAudit{name:name,version:r.package.manifest.version,edition:r.package.manifest.edition,license:lic,source:src,hash:cur_hash,lock_hash:lock_hash,lock_version:lock_version,lock_present:lock_present,lock_match:lock_match,declared:declared,granted:granted,uses:uses,deps:subdeps})
+dep_audits.push(PkgAudit{name:name,version:r.package.manifest.version,edition:r.package.manifest.edition,license:lic,source:src,hash:cur_hash,lock_hash:lock_hash,lock_version:lock_version,lock_present:lock_present,lock_match:lock_match,declared:declared,granted:granted,uses:uses,deps:subdeps,escapes:escapes_of(r.package)?})
 }
 // Unused entries in `siq.lock` that are no longer in the dependency graph.
 for ld in l.deps{
@@ -470,6 +645,7 @@ var lines:List[Str]=[]
 lines.push("{TOOL_NAME} audit {TOOL_VERSION}")
 lines.push("package: {r.root.name} {r.root.version} (edition {r.root.edition}, license {r.root.license})")
 lines.push("caps: allow={caps_bracket(r.root.declared)} uses={caps_bracket(r.root.uses)}")
+lines.push("escapes: {escapes_words(r.root.escapes)}")
 lines.push("tree:")
 lines.push("  {r.root.name} {r.root.version}")
 var seen:List[Str]=[r.root.name]
@@ -482,7 +658,7 @@ lines.push("  (none)")
 }else{
 for d in r.deps{
 let lock_status=if not d.lock_present{"missing"}else if d.lock_match{"ok"}else{"mismatch"}
-lines.push("  {d.name} {d.version} license={d.license} source={d.source} hash={short_hash(d.hash)} lock={lock_status} declared={caps_bracket(d.declared)} granted={caps_bracket(d.granted)} uses={caps_bracket(d.uses)}")
+lines.push("  {d.name} {d.version} license={d.license} source={d.source} hash={short_hash(d.hash)} lock={lock_status} declared={caps_bracket(d.declared)} granted={caps_bracket(d.granted)} uses={caps_bracket(d.uses)} escapes: {escapes_words(d.escapes)}")
 }
 }
 lines.push("findings:")
@@ -511,6 +687,7 @@ lines.push("    \"license\": \"{esc(r.root.license)}\",")
 lines.push("    \"hash\": \"{esc(r.root.hash)}\",")
 lines.push("    \"declared_caps\": {json_str_list(r.root.declared)},")
 lines.push("    \"used_effects\": {json_str_list(r.root.uses)},")
+lines.push("    \"escapes\": {escapes_json(r.root.escapes)},")
 lines.push("    \"deps\": {json_str_list(r.root.deps)}")
 lines.push("  },")
 lines.push("  \"dependencies\": [")
@@ -531,6 +708,7 @@ lines.push("      \"lock_match\": {match_str},")
 lines.push("      \"declared_caps\": {json_str_list(d.declared)},")
 lines.push("      \"granted_caps\": {json_str_list(d.granted)},")
 lines.push("      \"used_effects\": {json_str_list(d.uses)},")
+lines.push("      \"escapes\": {escapes_json(d.escapes)},")
 lines.push("      \"deps\": {json_str_list(d.deps)}")
 lines.push("    }{comma}")
 }
@@ -553,8 +731,31 @@ fn spdx_id(name:Str)->Str{
 fn purl(name:Str,version:Str)->Str{
 "pkg:siqod/{name}@{version}"
 }
-// Deterministic SPDX 2.3 JSON SBOM (no wall-clock timestamp; fixed epoch for schema compliance).
-fn render_spdx(r:Report)->Str{
+// The findings as SARIF 2.1.0, for the code scanning of a CI system.
+fn render_sarif(r:Report)->Str{
+let codes=sort_unique(r.findings.map(|f|f.code))
+let rules=codes.map(|c|"\{\"id\": \"{esc(c)}\"}")
+var results:List[Str]=[]
+for f in r.findings{
+let level=if f.severity=="error"{"error"}else{"warning"}
+let text=esc("{f.pkg}: {f.message}")
+results.push("      \{\"ruleId\": \"{esc(f.code)}\", \"level\": \"{level}\", \"message\": \{\"text\": \"{text}\"}, \"locations\": [\{\"physicalLocation\": \{\"artifactLocation\": \{\"uri\": \"siq.toml\"}}}]}")
+}
+var lines:List[Str]=[]
+lines.push("\{")
+lines.push("  \"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\",")
+lines.push("  \"version\": \"2.1.0\",")
+lines.push("  \"runs\": [\{")
+lines.push("    \"tool\": \{\"driver\": \{\"name\": \"{TOOL_NAME}\", \"version\": \"{TOOL_VERSION}\", \"rules\": [{rules.join(", ")}]}},")
+lines.push("    \"results\": [")
+lines.push(results.join(",\n"))
+lines.push("    ]")
+lines.push("  }]")
+lines.push("}")
+lines.join("\n")
+}
+// Deterministic SPDX 2.3 JSON SBOM. The field `created` is required: it is the fixed epoch unless `--timestamp` gives the time.
+fn render_spdx(r:Report,stamp:Str)->Str{
 var all:List[PkgAudit]=[r.root]
 for d in r.deps{
 all.push(d)
@@ -569,7 +770,8 @@ lines.push("  \"SPDXID\": \"SPDXRef-DOCUMENT\",")
 lines.push("  \"name\": \"{esc(r.root.name)}-{esc(r.root.version)}\",")
 lines.push("  \"documentNamespace\": \"{esc(ns)}\",")
 lines.push("  \"creationInfo\": \{")
-lines.push("    \"created\": \"1970-01-01T00:00:00Z\",")
+let created=if stamp==""{"1970-01-01T00:00:00Z"}else{stamp}
+lines.push("    \"created\": \"{created}\",")
 lines.push("    \"creators\": [\"Tool: {TOOL_NAME}-{TOOL_VERSION}\"]")
 lines.push("  },")
 lines.push("  \"documentDescribes\": [\"{esc(root_id)}\"],")
@@ -619,8 +821,8 @@ return"[\{\"expression\": \"{esc(lic)}\"}]"
 }
 "[\{\"license\": \{\"id\": \"{esc(lic)}\"}}]"
 }
-// Deterministic CycloneDX 1.6 JSON SBOM (no timestamp or random serialNumber).
-fn render_cyclonedx(r:Report)->Str{
+// Deterministic CycloneDX 1.6 JSON SBOM (no random serialNumber; a timestamp only with `--timestamp`).
+fn render_cyclonedx(r:Report,stamp:Str)->Str{
 var versions:Map[Str,Str]=Map.new()
 let _rv=versions.insert(r.root.name,r.root.version)
 for d in r.deps{
@@ -633,6 +835,9 @@ lines.push("  \"bomFormat\": \"CycloneDX\",")
 lines.push("  \"specVersion\": \"1.6\",")
 lines.push("  \"version\": 1,")
 lines.push("  \"metadata\": \{")
+if stamp!=""{
+lines.push("    \"timestamp\": \"{stamp}\",")
+}
 lines.push("    \"tools\": [\{\"vendor\": \"Siqod\", \"name\": \"{TOOL_NAME}\", \"version\": \"{TOOL_VERSION}\"}],")
 lines.push("    \"component\": \{")
 lines.push("      \"type\": \"application\",")
@@ -690,41 +895,85 @@ lines.push("  ]")
 lines.push("}")
 lines.join("\n")
 }
-/// Entry point for `siq audit [--json] [--sbom spdx|cyclonedx] [path]`.
-pub fn cli(args:List[Str])!fs!net!io!unsafe!ffi{
+/// Entry point for `siq audit [...]` and `siq sbom [--timestamp] [path]` (`args[0]` is the command).
+pub fn cli(args:List[Str])!fs!net!io!time!unsafe!ffi{
+let bill=args[0]=="sbom"
 var json_mode=false
+var sarif_mode=false
+var stamped=false
 var sbom_fmt=""
+var advisory_file=""
 var target_path=""
+let usage=if bill{"siq sbom [--timestamp] [path]"}else{"siq audit [--json | --sarif | --sbom spdx|cyclonedx] [--advisories FILE] [--timestamp] [path]"}
 var k=1
 while k<args.len(){
 let a=args[k]
-if a=="--json"{
+if a=="--timestamp"{
+stamped=true
+k+=1
+}else if a=="--json"and not bill{
 json_mode=true
 k+=1
-}else if a=="--sbom"{
+}else if a=="--sarif"and not bill{
+sarif_mode=true
+k+=1
+}else if a=="--sbom"and not bill{
 if k+1>=args.len(){
 fail("`--sbom` requires a format (`spdx` or `cyclonedx`)",2)
 return
 }
 sbom_fmt=args[k+1]
 k+=2
-}else if a.starts_with("--sbom="){
+}else if a.starts_with("--sbom=")and not bill{
 sbom_fmt=a.byte_slice(7,a.byte_len())
 k+=1
+}else if a=="--advisories"and not bill{
+if k+1>=args.len(){
+fail("`--advisories` requires a file",2)
+return
+}
+advisory_file=args[k+1]
+k+=2
 }else if a.starts_with("-"){
-fail("unknown option `{a}`; usage: siq audit [--json] [--sbom spdx|cyclonedx] [path]",2)
+fail("unknown option `{a}`; usage: {usage}",2)
 return
 }else if target_path==""{
 target_path=a.replace("\\","/")
 k+=1
 }else{
-fail("`siq audit` accepts at most one path",2)
+fail("`siq {args[0]}` accepts at most one path",2)
 return
 }
+}
+if bill{
+sbom_fmt="cyclonedx"
 }
 if sbom_fmt!=""and sbom_fmt!="spdx"and sbom_fmt!="cyclonedx"{
 fail("unknown SBOM format `{sbom_fmt}`; expected `spdx` or `cyclonedx`",2)
 return
+}
+let forms=(if json_mode{1}else{0})+(if sarif_mode{1}else{0})+(if sbom_fmt!=""{1}else{0})
+if forms>1{
+fail("`--json`, `--sarif` and `--sbom` are one form of output each; give one",2)
+return
+}
+if sbom_fmt!=""and advisory_file!=""{
+fail("a bill of materials holds no findings: run `siq audit --advisories` without `--sbom`",2)
+return
+}
+if stamped and sbom_fmt==""{
+fail("`--timestamp` is for a bill of materials (`--sbom`, or `siq sbom`)",2)
+return
+}
+var advisories:List[Advisory]=[]
+if advisory_file!=""{
+advisories=match read_advisories(advisory_file){
+ok(a)=>a
+err(e)=>{
+fail(e,2)
+return
+}
+}
 }
 let dir=if target_path==""{"."}else{target_path}
 let pkg=match manifest.find(dir){
@@ -757,27 +1006,31 @@ fail(e,1)
 return
 }
 }
-let report=match build_report(pkg,lock){
+let report=match build_report(pkg,lock,advisories){
 ok(r)=>r
 err(e)=>{
 fail(e,1)
 return
 }
 }
+let stamp=if stamped{iso_time(time.unix_millis())}else{""}
 if sbom_fmt=="spdx"{
-print(render_spdx(report))
+print(render_spdx(report,stamp))
 return
 }
 if sbom_fmt=="cyclonedx"{
-print(render_cyclonedx(report))
+print(render_cyclonedx(report,stamp))
 return
 }
-if json_mode{
+if sarif_mode{
+print(render_sarif(report))
+}else if json_mode{
 print(render_json(report))
 }else{
 print(render_text(report))
 }
-if report.errors>0{
+// Every finding fails the run, a warning too (9.116).
+if not report.findings.is_empty(){
 proc.quit(1)
 }
 }
