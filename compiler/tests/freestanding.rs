@@ -116,3 +116,18 @@ fn bounded_callbacks_run_freestanding() {
     let (status, out) = boot(&build(src, true));
     assert_eq!((status, out), (0, interpret(src)));
 }
+
+/// 4.1g3: a freed large block (above the size classes) is taken back: a later allocation uses it, neighbours become one block, and a block at the end of what the arena gave out goes
+/// back to the arena. Each program asks for many times its arena over its life and never holds more than it at once. The image is run here as a boot loader would run it.
+#[test]
+fn freed_large_blocks_are_taken_back() {
+    // Two hundred lists, each larger than the one before (400 KB to 2.8 MB), one at a time: no size comes twice.
+    let growing = "@arena(8388608)\npub fn main() !io {\nvar total = 0\nfor i in 0..200 {\nvar xs: List[Int] = List.with_capacity(50000 + i * 1500)\nxs.push(i)\ntotal += xs[0]\n}\nprint(total)\n}\n";
+    assert_eq!(boot(&build(growing, true)), (0, "19900\n".to_string()));
+    // Four lists of 1.6 MB held together and freed, then one of 6.4 MB in an arena of 8 MiB: it fits only where the four were, as one block.
+    let merged = "@arena(8388608)\nfn small(n: Int) -> Int {\nvar keep: List[List[Int]] = []\nfor i in 0..4 {\nvar xs: List[Int] = List.with_capacity(200000)\nxs.push(i + n)\nkeep.push(xs)\n}\nkeep[0][0] + keep[3][0]\n}\nfn big(n: Int) -> Int {\nvar xs: List[Int] = List.with_capacity(800000)\nxs.push(n)\nxs[0]\n}\npub fn main() !io {\nvar total = 0\nfor round in 0..50 {\ntotal += small(round) + big(round)\n}\nprint(total)\n}\n";
+    assert_eq!(boot(&build(merged, true)), (0, "3825\n".to_string()));
+    // Freed in the other order and with a small block kept between rounds: the lists of one round are merged whichever goes first.
+    let kept = "@arena(8388608)\npub fn main() !io {\nvar names: List[Str] = []\nfor round in 0..100 {\nvar a: List[Int] = List.with_capacity(100000 + (round % 7) * 9000)\nvar b: List[Int] = List.with_capacity(300000 - (round % 5) * 11000)\nvar c: List[Int] = List.with_capacity(150000 + (round % 3) * 30000)\na.push(round)\nb.push(a[0])\nc.push(b[0])\nnames.push(\"round {c[0]}\")\n}\nprint(names.len())\nprint(names[99])\n}\n";
+    assert_eq!(boot(&build(kept, true)), (0, "100\nround 99\n".to_string()));
+}

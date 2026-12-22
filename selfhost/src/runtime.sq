@@ -37,8 +37,9 @@ const D_CHUNK_PTR=112
 const D_CHUNK_END=120
 pub const D_START=128
 const D_HEAP_BYTES=136
-// A `--target x86_64-none` program (9.750): the list of its freed large blocks (the word macOS once kept its directory stream in).
-const D_LARGE_FREE=144
+// The arena targets (4.1g3, `arena_large_take`): the list of the freed large blocks. The cell is the one of `D_SLOTS`, which only programs with threads use, and no arena
+// target has threads (the cell at 144 is `D_UEFI_WORDS`).
+const D_LARGE_FREE=160
 // Threads (`threads.sq`): 1 once a thread was started (allocation then looks up the thread's block); the
 // slots in use, a bit each; where the slots are (Linux and macOS: their stacks with the blocks at their
 // bottom, `SLOT` bytes each; Windows: the blocks; 0 before the first thread, 1 while it is being made); the
@@ -5084,33 +5085,7 @@ a.bind(large)
 a.lea(RSI,x64.mem_base(RAX,15))
 a.alu_ri(x64.ALU_AND,B64,RSI,-16)
 let carve_new=a.new_label()
-if user{
-// 9.750: a program of a kernel of its own takes its large blocks back: `free` links a freed one into the list at `D_LARGE_FREE` (its next pointer in the first word of the payload),
-// and an allocation takes the first block of at least its size and at most twice it before it carves new bytes from the arena (which is a few MiB, and never grows)
-let scan=a.new_label()
-let skip=a.new_label()
-a.lea(R8,x64.mem_data(D_LARGE_FREE))
-a.mov_rr(B64,R10,RSI)
-a.shift_ri(x64.SH_SHL,B64,R10,1)
-a.bind(scan)
-a.load(B64,R9,x64.mem_base(R8,0))
-a.test_rr(B64,R9,R9)
-a.jcc(x64.CC_E,carve_new)
-a.load(B64,RCX,x64.mem_base(R9,8))
-a.alu_rr(x64.ALU_CMP,B64,RCX,RSI)
-a.jcc(x64.CC_B,skip)
-a.alu_rr(x64.ALU_CMP,B64,RCX,R10)
-a.jcc(x64.CC_A,skip)
-a.load(B64,RCX,x64.mem_base(R9,16))
-a.store(B64,x64.mem_base(R8,0),RCX)
-a.mov_rr(B64,RAX,R9)
-bump_live(mut a,1)
-a.lea(RAX,x64.mem_base(RAX,16))
-a.ret()
-a.bind(skip)
-a.lea(R8,x64.mem_base(R9,16))
-a.jmp(scan)
-}
+arena_large_take(mut a,carve_new)
 a.bind(carve_new)
 carve(mut a,arena,arena_bytes,pool,fail)
 a.store_imm(B64,x64.mem_base(RAX,0),LARGE)
@@ -5137,14 +5112,119 @@ bump_live(mut a,-1)
 a.ret()
 a.bind(free_large)
 bump_live(mut a,-1)
-if user{
-a.lea(R8,x64.mem_data(D_LARGE_FREE))
-a.load(B64,R9,x64.mem_base(R8,0))
-a.store(B64,x64.mem_base(RAX,16),R9)
-a.store(B64,x64.mem_base(R8,0),RAX)
-}
+arena_large_give(mut a,arena,pool)
 a.ret()
 entry
+}
+// The freed large blocks of an arena (4.1g3; freestanding, UEFI and `--target x86_64-none`): a list at `D_LARGE_FREE` in the order of the addresses, each node a block with its header
+// (`LARGE`, the size) and the next node in the first word of its payload. No two blocks of the list touch.
+//
+// `rsi` = the size of a block with its header, a multiple of 16. The first free block of at least that size gives it: from its high end when 4 KiB or more stays free (the node
+// stays where it is, only smaller), else whole. Ends at `carve_new` with `rsi` kept when none is large enough. Clobbers rax, rcx, r8 and r9.
+fn arena_large_take(mut a:x64.Asm,carve_new:Int){
+let scan=a.new_label()
+let skip=a.new_label()
+let whole=a.new_label()
+let taken=a.new_label()
+a.lea(R8,x64.mem_data(D_LARGE_FREE))
+a.bind(scan)
+a.load(B64,R9,x64.mem_base(R8,0))
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_E,carve_new)
+a.load(B64,RCX,x64.mem_base(R9,8))
+a.alu_rr(x64.ALU_CMP,B64,RCX,RSI)
+a.jcc(x64.CC_B,skip)
+a.alu_rr(x64.ALU_SUB,B64,RCX,RSI)
+a.alu_ri(x64.ALU_CMP,B64,RCX,4096)
+a.jcc(x64.CC_B,whole)
+a.store(B64,x64.mem_base(R9,8),RCX)
+a.lea(RAX,x64.mem_indexed(R9,RCX,1,0))
+a.store_imm(B64,x64.mem_base(RAX,0),LARGE)
+a.store(B64,x64.mem_base(RAX,8),RSI)
+a.jmp(taken)
+a.bind(whole)
+a.load(B64,RCX,x64.mem_base(R9,16))
+a.store(B64,x64.mem_base(R8,0),RCX)
+a.mov_rr(B64,RAX,R9)
+a.bind(taken)
+bump_live(mut a,1)
+a.lea(RAX,x64.mem_base(RAX,16))
+a.ret()
+a.bind(skip)
+a.lea(R8,x64.mem_base(R9,16))
+a.jmp(scan)
+}
+// `rax` = a large block being freed. It goes into the list at its address and becomes one with the neighbours it touches; a block that ends where the arena has given out up to
+// goes back to the arena (not for the regions of `@arena(0)`, `pool >= 0`, which are not one range). Clobbers rax, rcx, rdx, r8, r9, r10 and r11.
+fn arena_large_give(mut a:x64.Asm,arena:Int,pool:Int){
+let scan=a.new_label()
+let found=a.new_label()
+let no_next=a.new_label()
+let no_prev=a.new_label()
+let merged=a.new_label()
+let done=a.new_label()
+// r8: the link that will name the block; r10: the node before it (0: none); r11: the link that names that node.
+a.lea(R8,x64.mem_data(D_LARGE_FREE))
+a.mov_ri(R10,0)
+a.mov_ri(R11,0)
+a.bind(scan)
+a.load(B64,R9,x64.mem_base(R8,0))
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_E,found)
+a.alu_rr(x64.ALU_CMP,B64,R9,RAX)
+a.jcc(x64.CC_A,found)
+a.mov_rr(B64,R11,R8)
+a.mov_rr(B64,R10,R9)
+a.lea(R8,x64.mem_base(R9,16))
+a.jmp(scan)
+a.bind(found)
+a.store(B64,x64.mem_base(RAX,16),R9)
+a.store(B64,x64.mem_base(R8,0),RAX)
+// The node after it, when the block ends there.
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_E,no_next)
+a.load(B64,RCX,x64.mem_base(RAX,8))
+a.lea(RDX,x64.mem_indexed(RAX,RCX,1,0))
+a.alu_rr(x64.ALU_CMP,B64,RDX,R9)
+a.jcc(x64.CC_NE,no_next)
+a.load(B64,RDX,x64.mem_base(R9,8))
+a.alu_rr(x64.ALU_ADD,B64,RCX,RDX)
+a.store(B64,x64.mem_base(RAX,8),RCX)
+a.load(B64,RDX,x64.mem_base(R9,16))
+a.store(B64,x64.mem_base(RAX,16),RDX)
+a.bind(no_next)
+// The node before it, when that one ends at the block.
+a.test_rr(B64,R10,R10)
+a.jcc(x64.CC_E,no_prev)
+a.load(B64,RCX,x64.mem_base(R10,8))
+a.lea(RDX,x64.mem_indexed(R10,RCX,1,0))
+a.alu_rr(x64.ALU_CMP,B64,RDX,RAX)
+a.jcc(x64.CC_NE,no_prev)
+a.load(B64,RDX,x64.mem_base(RAX,8))
+a.alu_rr(x64.ALU_ADD,B64,RCX,RDX)
+a.store(B64,x64.mem_base(R10,8),RCX)
+a.load(B64,RDX,x64.mem_base(RAX,16))
+a.store(B64,x64.mem_base(R10,16),RDX)
+a.mov_rr(B64,RAX,R10)
+a.mov_rr(B64,R8,R11)
+a.jmp(merged)
+a.bind(no_prev)
+a.bind(merged)
+// rax: the block as it is now, r8: the link that names it.
+if pool<0{
+a.load(B64,RCX,x64.mem_base(RAX,8))
+a.lea(RDX,x64.mem_indexed(RAX,RCX,1,0))
+a.lea(R9,x64.mem_data(arena))
+a.load(B64,R10,x64.mem_data(D_HEAP_BYTES))
+a.alu_rr(x64.ALU_ADD,B64,R9,R10)
+a.alu_rr(x64.ALU_CMP,B64,RDX,R9)
+a.jcc(x64.CC_NE,done)
+a.alu_rr(x64.ALU_SUB,B64,R10,RCX)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),R10)
+a.load(B64,RDX,x64.mem_base(RAX,16))
+a.store(B64,x64.mem_base(R8,0),RDX)
+}
+a.bind(done)
 }
 /// `user_puts(rdi: string object)` of a `--target x86_64-none` program (9.638): the bytes of the text, at most `NONE_WRITE_MAX` at a time, with `SYS_WRITE(buf, len)`; an empty
 /// text makes no call (the kernel refuses a length of 0). It keeps rbx, rbp and r12 to r15 and changes rdi, rsi, rdx, rcx, r8, rax and r11: what `console_write` may change.
