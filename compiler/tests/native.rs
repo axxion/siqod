@@ -971,7 +971,7 @@ fn reflection_outside_its_loop_and_kinds_of_collections() {
 #[test]
 fn chosen_default_of_an_enum() {
     let out = same("default-chosen", include_str!("lib/default_chosen.sq"));
-    assert_eq!(out, "B B S { e: B, p: P { n: 100 }, t: (B, 0) } (B, P { n: 100 })\n{\"a\": P { n: 103 }} {\"b\": A} 0\n");
+    assert_eq!(out, "B B S { e: B, p: P { n: 100 }, t: (B, 0) } (B, P { n: 100 })\n1 3 3\n{\"a\": P { n: 103 }} {\"b\": A} 0\n");
 }
 
 /// 2.7b1b, 2.7b1c: reads without a bounds test behind `len >= k` and writes without an owner test behind a `push`.
