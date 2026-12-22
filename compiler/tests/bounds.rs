@@ -93,6 +93,17 @@ fn a_literal_past_the_range_of_int_is_no_bound() {
     assert_eq!(common::codes(&src("255")), Vec::<String>::new());
 }
 
+/// Only the `clamp` of the integers, with its bounds the right way round, proves a conversion: `x.clamp(300, 0)` is 300, and a method
+/// of the program named `clamp` gives what it likes. Both were accepted as `!nopanic` and stopped the program.
+#[test]
+fn a_clamp_that_does_not_keep_the_range_proves_nothing() {
+    let reversed = "pub fn f(x: Int) -> U8 !nopanic {\n    x.clamp(300, 0).to[U8]()\n}\nfn main() {\n    print(f(3))\n}\n";
+    let own = "struct S {\n    n: Int\n}\nimpl S {\n    fn clamp(self, lo: Int, hi: Int) -> Int {\n        300\n    }\n}\npub fn f(s: S) -> U8 !nopanic {\n    s.clamp(0, 255).to[U8]()\n}\nfn main() {\n    print(f(S { n: 1 }))\n}\n";
+    for src in [reversed, own] {
+        assert!(has(src, "E0513"), "{src}{:?}", common::codes(src));
+    }
+}
+
 /// What the check accepts: the ways that need no proof, and the proofs it knows.
 #[test]
 fn what_needs_no_proof_is_accepted() {
@@ -301,4 +312,103 @@ fn library_options_matched_in_place_allocate_nothing() {
     assert_eq!(lf(&common::interp(&src).unwrap()), "200 200 200 -1 200 200 100 0 200 600 8000000 1 4 5 4\n");
     let returned = "pub fn f(n: Int) -> Opt[U8] !noalloc {\n    n.try_to[U8]()\n}\nfn main() {}\n";
     assert!(has(returned, "E0511"));
+}
+
+const INT_TYPES: [(&str, u32); 8] = [("I8", 8), ("I16", 16), ("I32", 32), ("Int", 64), ("U8", 8), ("U16", 16), ("U32", 32), ("U64", 64)];
+
+fn one_fn(ty: &str, params: &str, body: &str) -> String {
+    format!("pub fn f({params}) -> {ty} !nopanic {{\n    {body}\n}}\nfn main() {{}}\n")
+}
+
+/// A shift traps from the width of the number it shifts on, not from 64 on: `x << 9` on a `U8` was accepted as `!nopanic` and stopped
+/// the program when it ran.
+#[test]
+fn a_shift_traps_from_the_width_of_its_type_on() {
+    for (ty, bits) in INT_TYPES {
+        for op in ["<<", ">>"] {
+            let p = format!("x: {ty}");
+            let fine = one_fn(ty, &p, &format!("x {op} {}", bits - 1));
+            assert_eq!(common::codes(&fine), Vec::<String>::new(), "{ty} {op} {}", bits - 1);
+            for count in [bits.to_string(), "63".into(), "64".into(), "-1".into()] {
+                if count == "63" && bits == 64 {
+                    continue;
+                }
+                let src = one_fn(ty, &p, &format!("x {op} {count}"));
+                assert!(has(&src, "E0512"), "{ty} {op} {count}: {:?}", common::codes(&src));
+            }
+            let computed = one_fn(ty, &format!("x: {ty}, n: Int"), &format!("x {op} n"));
+            assert!(has(&computed, "E0512"), "{ty} {op} n: {:?}", common::codes(&computed));
+        }
+    }
+    let literal = one_fn("U8", "", "let z: U8 = 1 << 9\n    z");
+    assert!(has(&literal, "E0512"), "{:?}", common::codes(&literal));
+    // The refused shift is one that stops the program.
+    let run = "fn f(x: U8) -> U8 {\n    x << 9\n}\nfn main() {\n    print(f(3))\n}\n";
+    let trap = common::interp(run).unwrap_err();
+    assert!(trap.contains("shift by 9 is out of range for a 8-bit integer"), "{trap}");
+}
+
+/// Two literals are computed when the program runs, in the type they have there: a result outside it stops the program.
+#[test]
+fn literal_arithmetic_that_overflows_is_not_nopanic() {
+    let refused = [
+        ("U8", "200 + 100"),
+        ("U8", "0 - 1"),
+        ("U8", "16 * 16"),
+        ("I8", "100 + 100"),
+        ("I16", "200 * 200"),
+        ("U16", "65535 + 1"),
+        ("U32", "65536 * 65536"),
+        ("I32", "2147483647 + 1"),
+        ("Int", "9223372036854775807 + 1"),
+        ("Int", "4294967296 * 4294967296"),
+    ];
+    for (ty, body) in refused {
+        let src = one_fn(ty, "", &format!("let z: {ty} = {body}\n    z"));
+        assert!(has(&src, "E0512"), "{ty}: {body}: {:?}", common::codes(&src));
+        let run = format!("fn main() {{\n    let z: {ty} = {body}\n    print(z)\n}}\n");
+        assert!(common::interp(&run).unwrap_err().contains("overflow"), "{ty}: {body} must stop the program");
+    }
+    let fine = [("U8", "100 + 155"), ("U8", "255 - 255"), ("I8", "64 + 63"), ("Int", "9223372036854775806 + 1"), ("Int", "3 * 4")];
+    for (ty, body) in fine {
+        let src = one_fn(ty, "", &format!("let z: {ty} = {body}\n    z"));
+        assert_eq!(common::codes(&src), Vec::<String>::new(), "{ty}: {body}");
+    }
+}
+
+/// `a += b` panics as `a = a + b` does: on integer lanes, and through an operator the program wrote.
+#[test]
+fn compound_assignment_is_checked_like_the_operator() {
+    for ty in ["U8x16", "I32x4", "I64x2"] {
+        for op in ["+=", "-=", "*="] {
+            let src = format!("pub fn f(mut v: {ty}, w: {ty}) !nopanic {{\n    v {op} w\n}}\nfn main() {{}}\n");
+            assert!(has(&src, "E0512"), "{ty} {op}: {:?}", common::codes(&src));
+        }
+    }
+    let float = "pub fn f(mut v: F32x4, w: F32x4) !nopanic {\n    v += w\n    v /= w\n}\nfn main() {}\n";
+    assert_eq!(common::codes(float), Vec::<String>::new());
+    // A method of a trait says its bounds: without `!nopanic` on it `p += q` is refused, as `p + q` is.
+    let own = |bound: &str, body: &str| {
+        format!("struct P {{\n    n: U8\n}}\nimpl Add for P {{\n    fn add(self, o: P) -> P{bound} {{\n        P {{ n: {body} }}\n    }}\n}}\npub fn f(mut p: P, q: P) !nopanic {{\n    p += q\n}}\nfn main() {{}}\n")
+    };
+    for (bound, body, code) in [("", "self.n + o.n", "E0513"), ("", "self.n.wrap_add(o.n)", "E0513"), (" !nopanic", "self.n + o.n", "E0512")] {
+        let src = own(bound, body);
+        assert!(has(&src, code), "{bound} {body}: {:?}", common::codes(&src));
+    }
+    assert_eq!(common::codes(&own(" !nopanic", "self.n.wrap_add(o.n)")), Vec::<String>::new());
+}
+
+/// Joining and repeating a text or a list builds a new one, however it is written.
+#[test]
+fn joining_and_repeating_is_not_noalloc() {
+    let cases = [
+        "pub fn f(mut s: Str, n: Int) !noalloc {\n    s *= n\n}\n",
+        "pub fn f(s: Str, n: Int) -> Int !noalloc {\n    (s * n).byte_len()\n}\n",
+        "pub fn f(mut xs: List[Int], ys: List[Int]) !noalloc {\n    xs += ys\n}\n",
+        "pub fn f(mut xs: List[Int], n: Int) !noalloc {\n    xs *= n\n}\n",
+    ];
+    for f in cases {
+        let src = format!("{f}fn main() {{}}\n");
+        assert!(has(&src, "E0511"), "{src}{:?}", common::codes(&src));
+    }
 }
