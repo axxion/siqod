@@ -38,7 +38,7 @@ The stream is a list of records `PATH NUL LENGTH NUL BODY` (NUL is a zero byte, 
 
 Limits (all checked before the bytes they limit are read): 2,000 files, 4,194,304 bytes a file, 16,777,216 bytes of stream, 200 bytes and 12 segments a name. A name is refused when it is empty, absolute, has `..`, `.`, an empty segment, a `:`, a `\`, a NUL or control byte, a Windows device name or a segment of only dots and spaces, or differs from another only by case; the first file must be `siq.toml`; a length that is past the end of the stream is a cut or a lie. A compressed archive is refused: expanding it needs a bounded inflater (`compress.inflate_max`, 9.293), which the pinned seed's library does not have; the method byte is reserved so that nothing else changes when it does.
 
-Pack reads the package as `lockfile.canonical_stream` does and, before it writes, reads its own result back through the same reader, so the archive that pack makes is one that every reader accepts. It refuses a secret-looking name anywhere in the package directory (`target`, `.git` and `.siq` are skipped), a source that is not UTF-8 and a path dependency at publish time. Packing twice gives the same bytes (publish checks it). Links are refused when the library has `fs.is_link` (7.3b); until then pack follows one, and the test for the refusal is written and ignored.
+Pack reads the package as `lockfile.canonical_stream` does and, before it writes, reads its own result back through the same reader, so the archive that pack makes is one that every reader accepts. It refuses a secret-looking name anywhere in the package directory (`target`, `.git` and `.siq` are skipped), a source that is not UTF-8 and a path dependency at publish time. Packing twice gives the same bytes (publish checks it). A link (a symbolic link or a junction) in the package directory is refused as well (`fs.is_link`, 7.3b).
 
 ## Selection
 
@@ -50,4 +50,4 @@ A requirement `R` of a name means: a release of the breaking line of `R` (its ma
 
 ## Decisions
 
-See `docs/design.md` section 8 (the local registry). Open: the signed checksum log (9.131), release statuses (9.133), scopes and the `use` spelling (9.172), `siq update` (9.173, 9.135), the CycloneDX document of `siq sbom` with licences (9.116), HTTP serving (9.175), the bounded compressed method, the link check at pack time.
+See `docs/design.md` section 8 (the local registry). Open: the signed checksum log (9.131), release statuses (9.133), scopes and the `use` spelling (9.172), `siq update` (9.173, 9.135), the CycloneDX document of `siq sbom` with licences (9.116), HTTP serving (9.175), the bounded compressed method.

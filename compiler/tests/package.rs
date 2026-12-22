@@ -937,11 +937,7 @@ fn make_link(target: &Path, at: &Path, dir: bool) -> bool {
 /// 7.3a: no name below the package directory on the way to an embedded file may be a link (a link that points outside is the
 /// hole; one that points inside is refused too, so that a build reads the same files where git makes no links), and the file read is
 /// the one the folded path names (`jn/../x` is the package's `x`, not the link target's parent's).
-///
-/// Ignored until the next seed: it needs `manifest.embed_target` to call `fs.is_link`, which the pinned seed's library lacks (7.3b).
-/// Run it with `SIQ` naming a compiler built from `selfhost/` with that change: `cargo test --test package -- --ignored embed_refuses`.
 #[test]
-#[ignore = "7.3b: needs the seed whose library has fs.is_link"]
 fn embed_refuses_a_link_in_the_package() {
     let dir = scratch("embed-link");
     assert!(siq(&dir, &["new", "demo"]).status.success());

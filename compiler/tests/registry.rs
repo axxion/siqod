@@ -112,17 +112,20 @@ fn pack_refuses_secrets_by_name_and_oversized_files() {
 }
 
 #[test]
-#[ignore = "links are refused once the pinned seed has fs.is_link (7.3b); until then pack follows a link"]
 fn pack_refuses_a_link() {
     let dir = scratch("link");
     let p = lib(&dir, "tidy", "0.1.0", "", "", PURE);
-    let outside = dir.join("outside.sq");
-    std::fs::write(&outside, "pub fn leak() -> Int {\n    1\n}\n").unwrap();
+    // A link to a directory: on Windows a junction, which needs no privilege.
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("leak.sq"), "pub fn leak() -> Int {\n    1\n}\n").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, p.join("src/leak.sq")).unwrap();
+    std::os::unix::fs::symlink(&outside, p.join("src/leak")).unwrap();
     #[cfg(windows)]
     {
-        let _ = std::os::windows::fs::symlink_file(&outside, p.join("src/leak.sq"));
+        let back = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\");
+        let o = std::process::Command::new("cmd").args(["/C", "mklink", "/J", &back(&p.join("src/leak")), &back(&outside)]).output().unwrap();
+        assert!(o.status.success(), "mklink failed");
     }
     let o = siq(&p, &["pkg", "pack"]);
     assert_ne!(o.status, 0, "{}", o.out);
