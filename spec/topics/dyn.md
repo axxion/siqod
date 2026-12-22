@@ -71,7 +71,7 @@ The program is compiled whole with every generic instantiated, so the types that
 
 An `impl` of a generic type declares the parameters again, with their bounds: `impl[T] Stack[T] { ... }`, `impl[K: Ord, V] Lru[K, V] { ... }` (the struct says `struct Lru[K: Ord, V]`); `impl Stack[T]` alone is `E0202`, and a trait implemented for it is `impl[T: Show] Show for Stack[T]`.
 
-- A type implements a trait once, whatever the trait's arguments: `impl Get[Int] for Num` and `impl Get[Str] for Num` is `E0424` (operator traits such as `Add[T]` may repeat with other arguments). Use a second trait, or a method that is generic in the argument.
+- A type implements a trait once, whatever the trait's arguments: `impl Get[Int] for Num` and `impl Get[Str] for Num` is `E0424` (an operator trait such as `Add[T]` may repeat for another right operand, never for another result alone). Use a second trait, or a method that is generic in the argument.
 
 ## Not yet
 
