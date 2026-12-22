@@ -135,6 +135,28 @@ link_for(code,entry,relocs,data_size,false)
 }
 /// Segments of AArch64 images are aligned to 64 KiB, the largest page AArch64 Linux kernels use.
 pub const ARM_PAGE=65536
+// Where the read+write segment of a dynamically linked image goes: (file offset, address). On x86-64 both are the next page after the code.
+// On AArch64 (64 KiB pages, 2.7c4) the segment follows the code in the file and its address is on the next 64 KiB page, congruent to the
+// offset modulo 64 KiB, as the loader requires: no padding in the file.
+fn writable_place(rx_end:Int,page:Int,arm:Bool)->(Int,Int){
+let next=bytes.next_multiple(rx_end,page)
+if not arm{
+return(next,next)
+}
+let off=bytes.next_multiple(rx_end,16)
+(off,next+off%page)
+}
+// A program header whose segment is at address `addr`, not at its file offset `off`.
+fn sphdr(mut o:bytes.ByteVec,kind:Int,flags:Int,off:Int,addr:Int,filesz:Int,memsz:Int,align:Int){
+o.put32(kind)
+o.put32(flags)
+o.put64(off)
+o.put64(addr)
+o.put64(addr)
+o.put64(filesz)
+o.put64(memsz)
+o.put64(align)
+}
 // `e_machine`: EM_X86_64, or EM_AARCH64 with `arm`.
 fn machine(arm:Bool)->Int{
 if arm{183}else{62}
@@ -455,8 +477,8 @@ o.put64(h.9)
 /// Link an Android image, dynamically against bionic: an executable for `adb shell` (`/system/bin/linker64`
 /// loads it; position-independent), or with `shared` a shared object `soname` that exports the functions
 /// `exports` (name, offset in `code`), as an app's `lib/ABI/libNAME.so`. The layout is `link_dynamic`'s
-/// (file offsets are addresses; one read+execute segment with the headers, tables and code, one read+write
-/// segment with the dynamic section, the global offset table and the zero-filled data), with segments on
+/// (file offsets are addresses in the read+execute segment with the headers, tables and code; one read+write
+/// segment, at the place `writable_place` gives it, with the dynamic section, the global offset table and the zero-filled data), with segments on
 /// 16 KiB pages (64 KiB on AArch64), a SysV hash table that finds the exported symbols, and section headers,
 /// which bionic requires of a shared object (`.dynamic` and its `.dynstr`) and the AArch64 translation of
 /// x86-64 emulators of an executable. `imports` are (library, function) pairs; `libc.so` is always needed. With
@@ -496,14 +518,14 @@ let hash_size=4*(2+1+nsym)
 let rela_off=bytes.next_multiple(hash_off+hash_size,8)
 let code_off=bytes.next_multiple(rela_off+24*n,if arm{4096}else{16})
 let rx_end=code_off+code.len()
-let rw_off=bytes.next_multiple(rx_end,page)
+let(rw_off,rw_va)=writable_place(rx_end,page,arm)
 // DT_NEEDED each, DT_SONAME (DT_DEBUG of an executable) and eleven more.
 let ndyn=needed.len()+12
 let dynamic_size=16*ndyn
-let got=rw_off+dynamic_size
+let got=rw_va+dynamic_size
 let data=bytes.next_multiple(got+8*n,16)
-let rw_filesz=got+8*n-rw_off
-let rw_memsz=data+data_room(data_size)-rw_off
+let rw_filesz=got+8*n-rw_va
+let rw_memsz=data+data_room(data_size)-rw_va
 var image=code
 for r in relocs{
 var target=0
@@ -551,8 +573,8 @@ dphdr(mut o,6,4,HEADER,phnum*PHDR,phnum*PHDR,8)
 dphdr(mut o,3,4,interp_off,interp_len,interp_len,1)
 }
 dphdr(mut o,1,5,0,rx_end,rx_end,page)
-dphdr(mut o,1,6,rw_off,rw_filesz,rw_memsz,page)
-dphdr(mut o,2,6,rw_off,dynamic_size,dynamic_size,8)
+sphdr(mut o,1,6,rw_off,rw_va,rw_filesz,rw_memsz,page)
+sphdr(mut o,2,6,rw_off,rw_va,dynamic_size,dynamic_size,8)
 dphdr(mut o,1685382481,6,0,0,0,16)
 if not shared{
 o.put_str(ANDROID_INTERPRETER)
@@ -623,9 +645,9 @@ headers.push((add_str(mut shstr,".dynstr"),3,2,dynstr_off,dynstr_off,dynstr.len(
 headers.push((add_str(mut shstr,".hash"),5,2,hash_off,hash_off,hash_size,1,0,8,4))
 headers.push((add_str(mut shstr,".rela.dyn"),4,2,rela_off,rela_off,24*n,1,0,8,24))
 headers.push((add_str(mut shstr,".text"),1,6,code_off,code_off,code.len(),0,0,16,0))
-headers.push((add_str(mut shstr,".dynamic"),6,3,rw_off,rw_off,dynamic_size,2,0,8,16))
-headers.push((add_str(mut shstr,".got"),1,3,got,got,8*n,0,0,8,8))
-headers.push((add_str(mut shstr,".bss"),8,3,data,data,data_room(data_size),0,0,16,0))
+headers.push((add_str(mut shstr,".dynamic"),6,3,rw_va,rw_off,dynamic_size,2,0,8,16))
+headers.push((add_str(mut shstr,".got"),1,3,got,got-rw_va+rw_off,8*n,0,0,8,8))
+headers.push((add_str(mut shstr,".bss"),8,3,data,rw_off+rw_filesz,data_room(data_size),0,0,16,0))
 if debug{
 for sec in dwarf.sections(d,code_off,code.len(),arm){
 let at=put_at(mut o,sec.1,8)
@@ -962,12 +984,12 @@ let hash_off=bytes.next_multiple(dynstr_off+dynstr.len(),8)
 let rela_off=bytes.next_multiple(hash_off+4*(3+n+1),8)
 let code_off=bytes.next_multiple(rela_off+24*n,if arm{4096}else{16})
 let rx_end=code_off+code.len()
-let rw_off=bytes.next_multiple(rx_end,page)
+let(rw_off,rw_va)=writable_place(rx_end,page,arm)
 let dynamic_size=16*(needed.len()+13)
-let got=rw_off+dynamic_size
+let got=rw_va+dynamic_size
 let data=bytes.next_multiple(got+8*n,16)
-let rw_filesz=got+8*n-rw_off
-let rw_memsz=data+data_room(data_size)-rw_off
+let rw_filesz=got+8*n-rw_va
+let rw_memsz=data+data_room(data_size)-rw_va
 var image=code
 for r in relocs{
 var target=0
@@ -1013,8 +1035,8 @@ let interp_len=interpreter.byte_len()+1
 dphdr(mut o,6,4,HEADER,phnum*PHDR,phnum*PHDR,8)
 dphdr(mut o,3,4,interp_off,interp_len,interp_len,1)
 dphdr(mut o,1,5,0,rx_end,rx_end,page)
-dphdr(mut o,1,6,rw_off,rw_filesz,rw_memsz,page)
-dphdr(mut o,2,6,rw_off,dynamic_size,dynamic_size,8)
+sphdr(mut o,1,6,rw_off,rw_va,rw_filesz,rw_memsz,page)
+sphdr(mut o,2,6,rw_off,rw_va,dynamic_size,dynamic_size,8)
 dphdr(mut o,1685382481,6,0,0,0,16)
 o.put_str(interpreter)
 o.push(0)

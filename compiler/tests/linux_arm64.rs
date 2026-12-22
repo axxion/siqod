@@ -470,3 +470,39 @@ fn the_siqod_compiler_compiles_itself_on_linux_arm64() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(want == got, "the AArch64 Siqod compiler wrote another executable (lengths {} and {})", want.len(), got.len());
 }
+
+/// 2.7c4: a dynamically linked AArch64 image (Linux, and Android, an executable and a shared object) has no padding between its code and its writable segment: the segment
+/// follows the code in the file, its address is on a later 64 KiB page than the code's and congruent to its offset, which is what a loader asks. The image was 65 KB for a
+/// hello world with one C call. Where a runner with an AArch64 C library is, the program is run.
+#[test]
+fn dynamically_linked_images_have_no_padding_to_a_page() {
+    let src = "use std.io\nextern \"c\" {\n    fn labs(x: Int) -> Int\n}\nfn main() !io !unsafe !ffi {\n    unsafe {\n        io.print(\"hello {labs(0 - 3)}\")\n    }\n}\n";
+    let image = executable(src, "hello.sq", "linux-arm64", true, false).unwrap().unwrap();
+    check_image("hello", &image);
+    let android = |flag: &str| common::build_target_with("hello.sq", src, "android-arm64", &[flag]).unwrap().unwrap();
+    for (name, b) in [("linux", &image), ("android executable", &android("--exe")), ("android library", &android("--lib"))] {
+        let (phoff, phnum) = (u64_at(b, 32) as usize, u16_at(b, 56) as usize);
+        let loads: Vec<(u64, u64, u64, u64)> = (0..phnum)
+            .map(|k| phoff + 56 * k)
+            .filter(|&at| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) == 1)
+            .map(|at| (u64_at(b, at + 8), u64_at(b, at + 16), u64_at(b, at + 32), u64_at(b, at + 40)))
+            .collect();
+        assert_eq!(loads.len(), 2, "{name}");
+        let (code, data) = (loads[0], loads[1]);
+        assert!(data.0 >= code.0 + code.2 && data.0 - (code.0 + code.2) < 16, "{name}: the writable segment starts at {:#x}, the code ends at {:#x}", data.0, code.0 + code.2);
+        assert!(data.1 / 0x1_0000 > (code.1 + code.3 - 1) / 0x1_0000, "{name}: the two segments share a 64 KiB page");
+        assert_eq!(data.1 % 0x1_0000, data.0 % 0x1_0000, "{name}");
+    }
+    assert!(image.len() < 32 * 1024, "hello world with a C call is {} bytes", image.len());
+    let Some(runner) = runner().filter(|r| runs_c(r)) else {
+        eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64 with an AArch64 C library");
+        return;
+    };
+    let dir = common::tmp_base().join(format!("siqod-arm64-small-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("hello");
+    write_exe(&exe, &image);
+    let o = output(command(&runner, &exe));
+    assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stdout).as_ref()), (Some(0), "hello 3\n"), "{}", String::from_utf8_lossy(&o.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
