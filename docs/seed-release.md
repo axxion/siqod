@@ -15,6 +15,8 @@ The newest release is `seed-2026-12-05-557ed90`: stage 3 of the commit `557ed903
 
 `bootstrap/chain.sha256` holds the same hashes for every earlier release and for the commits in between that the chain needs (bridges), one line per commit and file, with the commit each is stage 3 of.
 
+The sources may be newer than what the pinned seed can compile. `bootstrap.sh` and `bootstrap.ps1` then build, with the seed, the commits that `chain.sha256` lists after the seed's own (read with `git archive`, so the history must be there), each with the compiler before it, and the last of them builds stage 1. `the_pinned_seed_builds_the_tree` does the same, so it fails when the last link no longer reaches the tree.
+
 ## Checking a seed you downloaded
 
 You need this repository with its history (`git fetch --tags`), and the files under the names above in one directory:
@@ -36,7 +38,7 @@ To check the whole history of seeds back to a compiler that is not a Siqod binar
 
 ## Is a new seed needed?
 
-When the sources start to use something the pinned seed refuses (R.2g): `cargo test --test repro the_pinned_seed_builds_the_tree` fails, or `bootstrap/verify-chain.ps1 -Tree` says that the last link cannot build the working tree. The old seed stays published; the new one is added, never replacing a line.
+When the sources start to use something that neither the pinned seed nor the chain's links after it can build (R.2g): `cargo test --test repro the_pinned_seed_builds_the_tree` fails, or `bootstrap/verify-chain.ps1 -Tree` says that the last link cannot build the working tree. The old seed stays published; the new one is added, never replacing a line.
 
 ## Release check list (maintainer)
 

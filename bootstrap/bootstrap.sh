@@ -11,7 +11,9 @@
 #
 # The seed compiles the compiler in selfhost/ (stage 1), stage 1 compiles it again (stage 2) and stage 2 once
 # more (stage 3). Stage 2 and stage 3 must be the same bytes; the result is installed as bin/siq (or in
-# SIQ_INSTALL). A download goes through `gh release download` when GitHub's command line is there (it has the
+# SIQ_INSTALL). When the sources have moved past what the seed can build, the seed first builds the commits that
+# bootstrap/chain.sha256 names after its own (docs/verification.md, "The trust chain"), each with the compiler
+# before it, and the last of them builds stage 1; that reads the commits from git, so it needs their history. A download goes through `gh release download` when GitHub's command line is there (it has the
 # credentials a private repository needs), else through curl; SIQ_SEED_REPO names another repository than
 # axxion/siqod. Nothing outside the repository is touched.
 set -eu
@@ -41,6 +43,7 @@ asset() {
 
 # The frozen Rust compiler, built with cargo.
 rust_seed() {
+    from_rust=1
     echo "seed: the frozen Rust compiler (cargo build --release in bootstrap/rust/)"
     (cd "$root/bootstrap/rust" && cargo build --release --quiet)
     seed="$root/bootstrap/rust/target/release/siq"
@@ -57,6 +60,7 @@ download() {
 }
 
 seed=""
+from_rust=""
 if [ "${SIQ_SEED:-}" = "rust" ]; then
     rust_seed
 elif [ -n "${SIQ_SEED:-}" ]; then
@@ -104,8 +108,56 @@ else
     fi
 fi
 
+# The commits the chain builds after the compiler with the SHA-256 `$1` (after the newest seed release when the
+# chain does not list it): what a compiler has to build, one after the other, to reach the sources of today.
+links() {
+    grep -v '^#' "$root/bootstrap/chain.sha256" | awk -v name="$(asset)" -v hash="$1" '
+        $2 == name { n++; commit[n] = $1; if ($3 == hash) at = n; if ($4 != "-") released = n }
+        END { if (!at) at = released; for (i = at + 1; i <= n; i++) print commit[i] }'
+}
+
+# The seed refused the sources: build the links of the chain that follow it; `$last` is the compiler of the last one.
+bridge() {
+    last=$seed
+    commits=$(links "$(sha "$seed")")
+    [ -n "$commits" ] || return 1
+    for commit in $commits; do
+        short=$(echo "$commit" | cut -c1-9)
+        echo "bridge: $short of bootstrap/chain.sha256"
+        dir="$out/bridge-$short"
+        rm -rf "$dir"
+        mkdir -p "$dir"
+        if ! git -C "$root" archive --format=tar -o "$dir/tree.tar" "$commit" selfhost; then
+            echo "error: git cannot read $commit, which the seed needs on the way to these sources: a shallow clone (git fetch --unshallow) or a source archive without history" >&2
+            exit 1
+        fi
+        tar -xf "$dir/tree.tar" -C "$dir" || exit 1
+        (cd "$dir/selfhost" && "$last" build -o "$dir/siq" > "$dir/log" 2>&1) || { cat "$dir/log"; exit 1; }
+        chmod 755 "$dir/siq"
+        last="$dir/siq"
+    done
+}
+
+# A seed named by a relative path is still found from the other directories.
+case "$seed" in
+/*) ;;
+*/*) seed="$(pwd)/$seed" ;;
+esac
 cd "$root/selfhost"
-"$seed" build -o "$out/stage1" > /dev/null 2>&1 || { "$seed" build -o "$out/stage1"; exit 1; }
+if ! "$seed" build -o "$out/stage1" > "$out/seed.log" 2>&1; then
+    if [ -z "$from_rust" ]; then
+        echo "the seed cannot build these sources: building the commits of bootstrap/chain.sha256 that follow it"
+    fi
+    if [ -n "$from_rust" ] || ! bridge; then
+        cat "$out/seed.log"
+        if [ -n "$from_rust" ]; then
+            echo "the frozen Rust compiler cannot build these sources in one step: sh bootstrap/verify-chain.sh --tree does the whole chain"
+        fi
+        exit 1
+    fi
+    cd "$root/selfhost"
+    "$last" build -o "$out/stage1" > /dev/null 2>&1 || { "$last" build -o "$out/stage1"; exit 1; }
+fi
 for n in 1 2; do
     next=$((n + 1))
     "$out/stage$n" build . -o "$out/stage$next" > /dev/null 2>&1 || { "$out/stage$n" build . -o "$out/stage$next"; exit 1; }

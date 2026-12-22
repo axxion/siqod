@@ -11,7 +11,7 @@ bootstrap/bootstrap.sh                       # Linux, macOS (Apple Silicon): ins
 powershell -File bootstrap\bootstrap.ps1     # Windows: installs bin\siq.exe
 ```
 
-The seed builds stage 1, stage 1 builds stage 2, stage 2 builds stage 3. **Stage 2 and stage 3 must be the same bytes**; the script checks it and prints the SHA-256 of each. A change to the compiler that breaks this is a bug, not a flaky test. Seeds are assets of the `seed-*` releases, pinned in `bootstrap/seeds.sha256`; a change that the pinned seed cannot compile needs a new seed, which only a maintainer can publish. `SIQ_SEED=rust` builds from the frozen Rust compiler in `bootstrap/rust/` (needs cargo and no network).
+The seed builds stage 1, stage 1 builds stage 2, stage 2 builds stage 3. **Stage 2 and stage 3 must be the same bytes**; the script checks it and prints the SHA-256 of each. A change to the compiler that breaks this is a bug, not a flaky test. Seeds are assets of the `seed-*` releases, pinned in `bootstrap/seeds.sha256`; when the pinned seed can no longer compile the tree, the script first builds the commits that `bootstrap/chain.sha256` names after the seed (this needs the git history: not a shallow clone), and a change that the last of them cannot compile needs a new bridge there (`docs/seed-release.md`) or a new seed, which only a maintainer can publish. `SIQ_SEED=rust` builds from the frozen Rust compiler in `bootstrap/rust/` (needs cargo and no network).
 
 ## Run the tests
 

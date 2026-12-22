@@ -7,7 +7,7 @@
 //!   everything it wrote is compared with `tests/expect/builds.txt`. The file is the same on Windows, Linux and macOS,
 //!   so a host whose builds differ fails here and names the program and the target. The compiler under test is not
 //!   involved, so the file changes only with a new seed (`SIQ_BLESS=1 cargo test --test repro` writes it).
-//! - `the_pinned_seed_builds_the_tree`: the same seed builds `selfhost/` (stage 1), so a seed that the sources outgrew is noticed.
+//! - `the_pinned_seed_builds_the_tree`: the same seed builds `selfhost/` (stage 1), alone or through the chain's links after it, as the bootstrap scripts do.
 //! - `the_compiler_under_test_builds_the_same_bytes_every_time`: the compiler under test builds the programs twice, in
 //!   directories of different names: nothing may depend on the place, the time or the order of a hash table.
 //! - `the_build_does_not_depend_on_the_directory_the_clock_or_the_environment`: the same, the second time in a deep directory
@@ -266,49 +266,59 @@ fn the_pinned_seed_builds_the_tree() {
         let _ = std::fs::remove_dir_all(&dir);
         return;
     }
-    // The tree is newer than the seed's reach. The link after the seed's own in the chain is a commit this seed built.
+    // The tree is newer than the seed's reach: the bootstrap scripts then build the links of the chain that follow the seed, one
+    // with the other, and the last one builds the tree. The same is done here, so that a chain that stops short of the tree fails.
     let chain = std::fs::read_to_string(root().join("bootstrap/chain.sha256")).unwrap();
-    let mut bridge: Option<String> = None;
+    let mut links: Vec<String> = Vec::new();
     let mut seen_seed = false;
     for l in chain.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
         let w: Vec<&str> = l.split_whitespace().collect();
         if w.len() < 5 || w[1] != host_seed_name() {
             continue;
         }
-        if seen_seed && w[3] == "-" && w[4] == "prev" {
-            bridge = Some(w[0].to_string());
-            break;
+        if seen_seed {
+            links.push(w[0].to_string());
         }
         if w[3] == tag {
             seen_seed = true;
         }
     }
-    let errors: Vec<&str> = o.stderr.lines().filter(|l| l.starts_with("error")).take(5).collect();
-    let Some(bridge) = bridge else {
+    let errors = |e: &str| e.lines().filter(|l| l.starts_with("error")).take(5).collect::<Vec<_>>().join("\n");
+    if links.is_empty() {
         let _ = std::fs::remove_dir_all(&dir);
-        panic!("the pinned seed {tag} cannot build selfhost/ and bootstrap/chain.sha256 names no bridge after it: pin a new seed (docs/tasks.md R.2g)\n{}", errors.join("\n"));
-    };
+        panic!("the pinned seed {tag} cannot build selfhost/ and bootstrap/chain.sha256 names no bridge after it: pin a new seed (docs/tasks.md R.2g)\n{}", errors(&o.stderr));
+    }
     let git = |args: &[&str]| Command::new("git").arg("-C").arg(root()).args(args).output();
-    if !git(&["cat-file", "-e", &format!("{bridge}^{{commit}}")]).is_ok_and(|g| g.status.success()) {
-        let _ = std::fs::remove_dir_all(&dir);
-        eprintln!("the tree is newer than the pinned seed {tag} and the bridge {bridge} is not in this clone: skipped");
-        return;
+    let mut compiler = seed;
+    for (k, commit) in links.iter().enumerate() {
+        if !git(&["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok_and(|g| g.status.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("the tree is newer than the pinned seed {tag} and the bridge {commit} is not in this clone: skipped");
+            return;
+        }
+        let at = dir.join(format!("link{k}"));
+        std::fs::create_dir_all(&at).unwrap();
+        let tar = at.join("bridge.tar");
+        let made = git(&["archive", "--format=tar", "-o", &tar.to_string_lossy(), commit, "selfhost"]).is_ok_and(|g| g.status.success())
+            && Command::new("tar").arg("-xf").arg(&tar).arg("-C").arg(&at).status().is_ok_and(|s| s.success());
+        if !made {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("the tree is newer than the pinned seed {tag}; the bridge {commit} could not be unpacked (no `git archive` or `tar`): skipped");
+            return;
+        }
+        let next = at.join(if cfg!(windows) { "siq.exe" } else { "siq" });
+        let mut cmd = Command::new(&compiler);
+        cmd.current_dir(at.join("selfhost")).arg("build").arg("-o").arg(&next);
+        let b = run_limited(cmd, 600);
+        assert_eq!(b.status, 0, "the chain after the pinned seed {tag} cannot build its link {commit} (bootstrap/chain.sha256):\n{}", errors(&b.stderr));
+        compiler = next;
     }
-    let tar = dir.join("bridge.tar");
-    let made = git(&["archive", "--format=tar", "-o", &tar.to_string_lossy(), &bridge, "selfhost"]).is_ok_and(|g| g.status.success())
-        && Command::new("tar").arg("-xf").arg(&tar).arg("-C").arg(&dir).status().is_ok_and(|s| s.success());
-    if !made {
-        let _ = std::fs::remove_dir_all(&dir);
-        eprintln!("the tree is newer than the pinned seed {tag}; the bridge {bridge} could not be unpacked (no `git archive` or `tar`): skipped");
-        return;
-    }
-    let mut cmd = Command::new(&seed);
-    cmd.current_dir(dir.join("selfhost")).arg("build").arg("-o").arg(dir.join("bridge-stage1"));
-    let b = run_limited(cmd, 600);
-    let errors: Vec<&str> = b.stderr.lines().filter(|l| l.starts_with("error")).take(5).collect();
+    let mut cmd = Command::new(&compiler);
+    cmd.current_dir(root().join("selfhost")).arg("build").arg("-o").arg(dir.join("tree-stage1"));
+    let t = run_limited(cmd, 600);
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(b.status, 0, "the pinned seed {tag} cannot build its bridge {bridge} (bootstrap/chain.sha256):\n{}", errors.join("\n"));
-    eprintln!("the tree is newer than the pinned seed {tag} (the chain builds it, docs/verification.md): the seed built its bridge {bridge} instead");
+    assert_eq!(t.status, 0, "the last link of bootstrap/chain.sha256 cannot build selfhost/: add a bridge (`verify-chain -Add`) or pin a new seed\n{}", errors(&t.stderr));
+    eprintln!("the tree is newer than the pinned seed {tag} (the chain builds it, docs/verification.md): {} link(s) after the seed, then the tree", links.len());
 }
 
 #[test]
