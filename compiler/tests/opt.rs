@@ -544,7 +544,7 @@ fn block_text(text: &str, head: &str) -> String {
 
 #[test]
 fn work_that_does_not_change_in_a_loop_moves_in_front_of_it() {
-    let src = "fn f(xs: List[Int], a: Int, b: Int) -> Int {\n    var t = 0\n    for i in 0..xs.len() {\n        t += xs[i] + (a & b) + (a ^ 5) % 7\n    }\n    t\n}\npub fn main() -> Int {\n    f([1, 2, 3], 12, 10)\n}\n";
+    let src = "fn f(xs: List[Int], a: Int, b: Int) -> Int {\n    var t = 0\n    for i in 0..xs.len() {\n        t += xs[i] + (a & b) + (a ^ 5) % 7\n    }\n    t\n}\npub fn main() -> Int {\n    f([1, 2, 3], arg(0).int_or(12), arg(1).int_or(10))\n}\n";
     let without = func(&sir(src, opt::ALL & !opt::LOOP), "f");
     let body = block_text(&without, "b2(");
     assert!(body.contains(" and ") && body.contains(" xor ") && body.contains(" rem "), "{without}");
@@ -555,7 +555,7 @@ fn work_that_does_not_change_in_a_loop_moves_in_front_of_it() {
     // The constants it needs are copied; the others stay for the loop.
     assert_eq!(interpret(src, opt::ALL), interpret(src, 0));
     // Field and length loads of values that stay the same.
-    let src = "struct C {\n    scale: Int\n    names: List[Str]\n}\nfn f(c: C, n: Int) -> Int {\n    var t = 0\n    for i in 0..n {\n        t += c.names.len() + c.scale * i\n    }\n    t\n}\npub fn main() -> Int {\n    f(C { scale: 2, names: [\"a\"] }, 4)\n}\n";
+    let src = "struct C {\n    scale: Int\n    names: List[Str]\n}\nfn f(c: C, n: Int) -> Int {\n    var t = 0\n    for i in 0..n {\n        t += c.names.len() + c.scale * i\n    }\n    t\n}\npub fn main() -> Int {\n    f(C { scale: 2, names: [\"a\"] }, arg(0).int_or(4))\n}\n";
     let with = func(&sir(src, opt::ALL), "f");
     let (entry, body) = (block_text(&with, "b0("), block_text(&with, "b2("));
     assert!(entry.contains("List.len") && entry.contains("field v0.0"), "{with}");

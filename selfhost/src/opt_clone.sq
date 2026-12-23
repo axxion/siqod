@@ -1,0 +1,897 @@
+// Cloning on constant, closure and dead arguments (9.93):
+// 1. Recursive closure-specialization helper: rewrites invariant self-calls in a closure-specialized
+//    clone to call the clone directly, eliminating indirect closure dispatch inside recursive callees.
+// 2. Interprocedural universal-constant and dead-parameter elimination (`elim_const_and_dead`):
+//    for private non-escaping callees, drops unused parameters (including self-forwarded ones) and
+//    parameters where every non-self call site passes the same scalar constant, with zero code growth.
+// 3. Bounded constant-argument cloning (`clone_const_args`):
+//    clones small callees that loop or call themselves (<= 60 instructions, at most 2 clones per callee) on profitable scalar
+//    constant arguments (used in branches, switches, comparisons, or multiplicative/bitwise ops).
+use pkg.sir
+use pkg.types
+// Larger callee cap for closure specialization in non-SIZE builds (covers `List.int_order` at ~255).
+pub const SPEC_CALLEE_BIG=320
+// Maximum size (instructions + blocks) of a callee cloned for constant arguments (9.93).
+const CONST_CLONE_MAX=60
+// Maximum number of constant-specialized clones per original callee (9.93).
+const CONST_CLONE_PER_CALLEE=2
+// Global instruction budget for constant-argument cloning.
+const CONST_CLONE_FLOOR=1000
+const CONST_CLONE_SHARE=32
+fn func_size(f:sir.Func)->Int{
+var total=0
+for blk in f.blocks{
+total+=blk.insts.len()+1
+}
+total
+}
+fn entry_has_preds(f:sir.Func)->Bool{
+for blk in f.blocks{
+match blk.term{
+some(TJump(t,_))=>{
+if t==0{
+return true
+}
+}
+some(TBranch(_,a,_,b,_))=>{
+if a==0 or b==0{
+return true
+}
+}
+some(TSwitch(_,cs,d))=>{
+if d==0{
+return true
+}
+for c in cs{
+if c.1==0{
+return true
+}
+}
+}
+some(TReturn(_)|TTrap(_,_)|TUnreachable)|none=>{}
+}
+}
+false
+}
+// Whether `c` is a scalar constant safe to materialize in a callee entry block, returning a stable
+// canonical key string for equality and deduplication.
+fn scalar_const_key(c:sir.Const)->Opt[Str]{
+match c{
+KInt(n)=>some("i:{n}")
+KBool(b)=>some(if b{"b:1"}else{"b:0"})
+KChar(ch)=>some("c:{ch}")
+KUnit=>some("u")
+KFloat(_)|KStr(_)=>none
+}
+}
+fn parse_int_prefix(s:Str)->Int{
+var i=0
+var n=0
+var any=false
+while i<s.len(){
+let b=s.byte_at(i)
+if b>=48 and b<=57{
+n=n*10+(b-48)
+any=true
+i+=1
+}else{
+break
+}
+}
+if any{n}else{-1}
+}
+// Mark every function whose address or ID escapes (closures, FFI/kernel function pointers, guarded calls).
+fn escaped_funcs(funcs:List[sir.Func],roots:List[Int])->List[Bool]{
+let n=funcs.len()
+var esc:List[Bool]=[]
+for _i in 0..n{
+esc.push(false)
+}
+for r in roots{
+if r>=0 and r<n{
+esc.set(r,true)
+}
+}
+for f in funcs{
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(IClosure(fid,_))=>{
+if fid>=0 and fid<n{
+esc.set(fid,true)
+}
+}
+DInst(IBuiltin(name,_))=>{
+var fid=-1
+match name.strip_prefix("Ptr.of:"){
+some(rest)=>fid=parse_int_prefix(rest)
+none=>{}
+}
+if fid<0{
+match name.strip_prefix("x86.handler:"){
+some(rest)=>fid=parse_int_prefix(rest)
+none=>{}
+}
+}
+if fid<0{
+match name.strip_prefix("x86.fnaddr:"){
+some(rest)=>fid=parse_int_prefix(rest)
+none=>{}
+}
+}
+if fid<0{
+match name.strip_prefix("closure_is:"){
+some(rest)=>fid=parse_int_prefix(rest)
+none=>{}
+}
+}
+if fid>=0 and fid<n{
+esc.set(fid,true)
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+}
+esc
+}
+fn remap_list(xs:List[Int],m:List[Int])->List[Int]{
+var out:List[Int]=[]
+for x in xs{
+out.push(m[x])
+}
+out
+}
+fn remap_inst(inst:sir.Inst,m:List[Int])->sir.Inst{
+match inst{
+IConst(c)=>sir.Inst.IConst(c)
+IAsm(s,xs)=>sir.Inst.IAsm(s,remap_list(xs,m))
+IBin(op,a,b)=>sir.Inst.IBin(op,m[a],m[b])
+IUn(op,a)=>sir.Inst.IUn(op,m[a])
+ICall(f,xs)=>sir.Inst.ICall(f,remap_list(xs,m))
+ICallIndirect(c,xs)=>sir.Inst.ICallIndirect(m[c],remap_list(xs,m))
+ICallExtern(n,xs)=>sir.Inst.ICallExtern(n,remap_list(xs,m))
+IBuiltin(n,xs)=>sir.Inst.IBuiltin(n,remap_list(xs,m))
+ITuple(xs)=>sir.Inst.ITuple(remap_list(xs,m))
+ITupleGet(a,i)=>sir.Inst.ITupleGet(m[a],i)
+IStruct(a,xs)=>sir.Inst.IStruct(a,remap_list(xs,m))
+IField(a,i)=>sir.Inst.IField(m[a],i)
+ISetField(a,i,b)=>sir.Inst.ISetField(m[a],i,m[b])
+ITakeField(a,i)=>sir.Inst.ITakeField(m[a],i)
+IPutField(a,i,b)=>sir.Inst.IPutField(m[a],i,m[b])
+IVariant(a,i,xs)=>sir.Inst.IVariant(a,i,remap_list(xs,m))
+ITag(a)=>sir.Inst.ITag(m[a])
+IVariantField(a,i,j)=>sir.Inst.IVariantField(m[a],i,j)
+ITakeVariantField(a,i,j)=>sir.Inst.ITakeVariantField(m[a],i,j)
+IReuse(o,a,i,xs)=>sir.Inst.IReuse(m[o],a,i,remap_list(xs,m))
+IClosure(f,xs)=>sir.Inst.IClosure(f,remap_list(xs,m))
+IDup(a)=>sir.Inst.IDup(m[a])
+IDrop(a)=>sir.Inst.IDrop(m[a])
+}
+}
+fn remap_term(t:sir.Term,m:List[Int])->sir.Term{
+match t{
+TJump(b,a)=>sir.Term.TJump(b,remap_list(a,m))
+TBranch(c,x,a,y,b)=>sir.Term.TBranch(m[c],x,remap_list(a,m),y,remap_list(b,m))
+TSwitch(v,cs,d)=>sir.Term.TSwitch(m[v],cs,d)
+TReturn(v)=>sir.Term.TReturn(m[v])
+TTrap(s,p)=>sir.Term.TTrap(s,p)
+TUnreachable=>sir.Term.TUnreachable
+}
+}
+/// Fold `closure_is:FID:NCAPS(c)` and `closure_cap:J(c)` when `c` is a known `IClosure(h, caps)`
+/// in the same function (for example when `guard_calls` ran on a callee before `specialize` cloned it).
+pub fn fold_closure_builtins(mut f:sir.Func){
+let nv=f.values.len()
+var rep:List[Int]=[]
+for v in 0..nv{
+rep.push(v)
+}
+var any_rep=false
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if args.len()!=1{
+continue
+}
+match f.values[args[0]].def{
+DInst(IClosure(h,caps))=>{
+match name.strip_prefix("closure_is:"){
+some(rest)=>{
+let hit=rest=="{h}:{caps.len()}"
+let vd=f.values[v]
+f.values.set(v,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KBool(hit))),at:vd.at})
+}
+none=>{
+match name.strip_prefix("closure_cap:"){
+some(rest)=>{
+let j=parse_int_prefix(rest)
+if j>=0 and j<caps.len(){
+rep.set(v,caps[j])
+any_rep=true
+}
+}
+none=>{}
+}
+}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+if any_rep{
+for bi in 0..f.blocks.len(){
+for v in f.blocks[bi].insts{
+match f.values[v].def{
+DInst(inst)=>{
+let vd=f.values[v]
+f.values.set(v,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(remap_inst(inst,rep)),at:vd.at})
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[bi].term{
+some(t)=>{
+let blk=f.blocks[bi]
+f.blocks.set(bi,sir.Blk{params:blk.params,insts:blk.insts,term:some(remap_term(t,rep))})
+}
+none=>{}
+}
+}
+}
+}
+/// Rewrite self-recursive `ICall(old_g, rargs)` inside a closure-specialized clone `cl` to call
+/// `new_cid` directly whenever every specialized closure parameter is forwarded unchanged.
+pub fn rewrite_self_closure_calls(mut cl:sir.Func,old_g:Int,new_cid:Int,sel:List[(Int,Int,Int)],old_params:List[Int]){
+let np=old_params.len()
+for blk in cl.blocks{
+for v in blk.insts{
+match cl.values[v].def{
+DInst(ICall(c,rargs))=>{
+if c!=old_g or rargs.len()!=np{
+continue
+}
+var all_same=true
+for s in sel{
+if rargs[s.0]!=old_params[s.0]{
+all_same=false
+}
+}
+if not all_same{
+continue
+}
+var nrargs:List[Int]=[]
+for i in 0..np{
+var replaced=false
+for s in sel{
+if s.0==i{
+match cl.values[old_params[i]].def{
+DInst(IClosure(_,caps))=>{
+for cap in caps{
+nrargs.push(cap)
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+replaced=true
+}
+}
+if not replaced{
+nrargs.push(rargs[i])
+}
+}
+let vd=cl.values[v]
+cl.values.set(v,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.ICall(new_cid,nrargs)),at:vd.at})
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+}
+fn is_eligible_base(f:sir.Func)->Bool{
+if f.blocks.is_empty()or f.params.is_empty()or not f.marks.is_empty(){
+return false
+}
+if f.blocks[0].params.len()!=f.params.len(){
+return false
+}
+if f.name.starts_with("prof.")or f.name.contains("$"){
+return false
+}
+not entry_has_preds(f)
+}
+// Parameter `j` is live in `f` (at index `fi`) if used anywhere other than forwarded to slot `j` of a self-call.
+fn live_params(f:sir.Func,fi:Int)->List[Bool]{
+let np=f.params.len()
+let p0=f.blocks[0].params
+var live:List[Bool]=[]
+for _j in 0..np{
+live.push(false)
+}
+for m in f.mut_params{
+if m>=0 and m<np{
+live.set(m,true)
+}
+}
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(ICall(c,args))=>{
+if c==fi and args.len()==np{
+for k in 0..np{
+let a=args[k]
+for j in 0..np{
+if a==p0[j]and j!=k{
+live.set(j,true)
+}
+}
+}
+}else{
+for a in args{
+for j in 0..np{
+if a==p0[j]{
+live.set(j,true)
+}
+}
+}
+}
+}
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+for j in 0..np{
+if u==p0[j]{
+live.set(j,true)
+}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+for j in 0..np{
+if u==p0[j]{
+live.set(j,true)
+}
+}
+}
+}
+none=>{}
+}
+}
+live
+}
+/// In-place elimination of dead parameters and parameters where every non-self call site passes
+/// the same scalar constant. Returns `(const_callees, callers)` so only callees with newly
+/// materialized constants need full re-optimization and callers only need DCE.
+pub fn elim_const_and_dead(mut funcs:List[sir.Func],roots:List[Int])->(List[Int],List[Int]){
+let n=funcs.len()
+let esc=escaped_funcs(funcs,roots)
+var callee_const:List[Bool]=[]
+var caller_mod:List[Bool]=[]
+for _i in 0..n{
+callee_const.push(false)
+caller_mod.push(false)
+}
+for _round in 0..3{
+var any_round=false
+// Collect per-callee call-site summaries across the whole module in one scan.
+var ext_calls:List[Int]=[]
+var bad_arity:List[Bool]=[]
+// State per (callee, param): 0 = unseen, 1 = constant seen, 2 = non-constant / conflicting.
+var cstate:List[List[Int]]=[]
+var ckeys:List[List[Str]]=[]
+var cvals:List[List[Opt[sir.Const]]]=[]
+for fi in 0..n{
+ext_calls.push(0)
+bad_arity.push(false)
+let np=funcs[fi].params.len()
+var st:List[Int]=[]
+var ks:List[Str]=[]
+var vs:List[Opt[sir.Const]]=[]
+for _j in 0..np{
+st.push(0)
+ks.push("")
+vs.push(none)
+}
+cstate.push(st)
+ckeys.push(ks)
+cvals.push(vs)
+}
+for ci in 0..n{
+let cf=funcs[ci]
+for blk in cf.blocks{
+for v in blk.insts{
+match cf.values[v].def{
+DInst(ICall(g,args))=>{
+if g<0 or g>=n{
+continue
+}
+let gf=funcs[g]
+let np=gf.params.len()
+if args.len()!=np{
+bad_arity.set(g,true)
+continue
+}
+if ci!=g{
+ext_calls.set(g,ext_calls[g]+1)
+}
+let gp0=if gf.blocks.is_empty(){[]}else{gf.blocks[0].params}
+for j in 0..np{
+if cstate[g][j]==2{
+continue
+}
+let a=args[j]
+// Invariant self-forwarding preserves whatever constant external callers pass.
+if ci==g and gp0.len()==np and a==gp0[j]{
+continue
+}
+var matched=false
+if cf.values[a].ty==gf.params[j]{
+match cf.values[a].def{
+DInst(IConst(c))=>{
+match scalar_const_key(c){
+some(k)=>{
+if cstate[g][j]==0{
+cstate[g].set(j,1)
+ckeys[g].set(j,k)
+cvals[g].set(j,some(c))
+}else if ckeys[g][j]!=k{
+cstate[g].set(j,2)
+}
+matched=true
+}
+none=>{}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+if not matched{
+cstate[g].set(j,2)
+}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+}
+var keeps:List[List[Int]]=[]
+var old_np:List[Int]=[]
+for _i in 0..n{
+keeps.push([])
+old_np.push(0)
+}
+for fi in 0..n{
+if esc[fi]or bad_arity[fi]or ext_calls[fi]==0{
+continue
+}
+let f=funcs[fi]
+if not is_eligible_base(f){
+continue
+}
+let np=f.params.len()
+let p0=f.blocks[0].params
+let live=live_params(f,fi)
+var keep:List[Int]=[]
+var const_drop:List[(Int,sir.Const)]=[]
+for j in 0..np{
+if f.mut_params.contains(j){
+keep.push(j)
+}else if not live[j]{
+// Dead parameter: drop without materializing anything.
+}else if cstate[fi][j]==1{
+match cvals[fi][j]{
+some(c)=>const_drop.push((j,c))
+none=>keep.push(j)
+}
+}else{
+keep.push(j)
+}
+}
+if keep.len()==np{
+continue
+}
+// Rebuild `f` with kept parameters and entry-block constants for universally constant params.
+var nf=f
+var nparams:List[types.Ty]=[]
+var nborrowed:List[Bool]=[]
+var nb0p:List[Int]=[]
+var shift:List[Int]=[]
+for _j in 0..np{
+shift.push(-1)
+}
+for ni in 0..keep.len(){
+let old_j=keep[ni]
+shift.set(old_j,ni)
+nparams.push(f.params[old_j])
+nborrowed.push(f.borrowed[old_j])
+let pv=p0[old_j]
+nb0p.push(pv)
+let vd=nf.values[pv]
+nf.values.set(pv,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DParam(0,ni),at:vd.at})
+}
+var nmuts:List[Int]=[]
+for m in f.mut_params{
+nmuts.push(shift[m])
+}
+var made:List[Int]=[]
+for cd in const_drop{
+let pv=p0[cd.0]
+let vd=nf.values[pv]
+nf.values.set(pv,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.IConst(cd.1)),at:vd.at})
+made.push(pv)
+}
+let b0=nf.blocks[0]
+var ninsts=made
+for iv in b0.insts{
+ninsts.push(iv)
+}
+nf.blocks.set(0,sir.Blk{params:nb0p,insts:ninsts,term:b0.term})
+nf=sir.Func{name:nf.name,params:nparams,ret:nf.ret,mut_params:nmuts,borrowed:nborrowed,inline:nf.inline,blocks:nf.blocks,values:nf.values,pos:nf.pos,inlined:nf.inlined,borrowed_loads:nf.borrowed_loads,marks:nf.marks}
+funcs.set(fi,nf)
+if not const_drop.is_empty(){
+callee_const.set(fi,true)
+}else{
+caller_mod.set(fi,true)
+}
+keeps.set(fi,keep)
+old_np.set(fi,np)
+any_round=true
+}
+if not any_round{
+break
+}
+// Single O(N) pass over all functions to update every call site whose callee changed this round.
+for ci in 0..n{
+var cf=funcs[ci]
+var mod_c=false
+for blk in cf.blocks{
+for v in blk.insts{
+match cf.values[v].def{
+DInst(ICall(c,args))=>{
+if c>=0 and c<n and old_np[c]>0 and args.len()==old_np[c]{
+var nargs:List[Int]=[]
+for k in keeps[c]{
+nargs.push(args[k])
+}
+let vd=cf.values[v]
+cf.values.set(v,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.ICall(c,nargs)),at:vd.at})
+mod_c=true
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+if mod_c{
+funcs.set(ci,cf)
+caller_mod.set(ci,true)
+}
+}
+}
+var out_callees:List[Int]=[]
+var out_callers:List[Int]=[]
+for fi in 0..n{
+if callee_const[fi]{
+out_callees.push(fi)
+}else if caller_mod[fi]{
+out_callers.push(fi)
+}
+}
+(out_callees,out_callers)
+}
+// Whether knowing parameter `i` of `f` as a scalar constant is profitable (enables branch/switch
+// elimination or multiplicative/bitwise strength reduction).
+fn param_benefits_from_const(f:sir.Func,i:Int)->Bool{
+let p=f.blocks[0].params[i]
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(IUn(Not,a))=>{
+if a==p{
+return true
+}
+}
+DInst(IBin(op,a,b))=>{
+if a==p or b==p{
+match op{
+Eq=>return true
+Ne=>return true
+Lt=>return true
+Le=>return true
+Gt=>return true
+Ge=>return true
+Mul=>return true
+Div=>return true
+Rem=>return true
+Shl=>return true
+Shr=>return true
+And=>return true
+Or=>return true
+Xor=>return true
+Add|Sub=>{}
+}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(TBranch(c,_,_,_,_))=>{
+if c==p{
+return true
+}
+}
+some(TSwitch(c,_,_))=>{
+if c==p{
+return true
+}
+}
+some(TJump(_,_)|TReturn(_)|TTrap(_,_)|TUnreachable)|none=>{}
+}
+}
+false
+}
+// Whether every self-call in `f` (at index `fi`) forwards parameter `i` unchanged.
+fn self_invariant_param(f:sir.Func,fi:Int,i:Int)->Bool{
+let np=f.params.len()
+let p=f.blocks[0].params[i]
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(ICall(c,args))=>{
+if c==fi{
+if args.len()!=np or args[i]!=p{
+return false
+}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+true
+}
+// Whether `f` (at index `fi`) runs some of its instructions more than once: it calls itself or jumps back. Only such a
+// callee is worth a copy for a constant; cloning the others too grew the compiler's own build without a measured gain.
+fn repeats(f:sir.Func,fi:Int)->Bool{
+for bi in 0..f.blocks.len(){
+let blk=f.blocks[bi]
+for v in blk.insts{
+match f.values[v].def{
+DInst(ICall(c,_))=>{
+if c==fi{
+return true
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(TJump(t,_))=>{
+if t<=bi{
+return true
+}
+}
+some(TBranch(_,a,_,b,_))=>{
+if a<=bi or b<=bi{
+return true
+}
+}
+some(TSwitch(_,_,_)|TReturn(_)|TTrap(_,_)|TUnreachable)|none=>{}
+}
+}
+false
+}
+// Build a clone of `callee` (originally at `old_g`, placed at `new_cid`) with the selected
+// `(param_index, Const)` pairs baked into block 0 and dropped from the parameter list.
+fn build_const_clone(callee:sir.Func,old_g:Int,new_cid:Int,sel:List[(Int,sir.Const)])->sir.Func{
+var cl=callee
+let np=callee.params.len()
+let p0=callee.blocks[0].params
+var keep:List[Int]=[]
+var shift:List[Int]=[]
+for _j in 0..np{
+shift.push(-1)
+}
+for j in 0..np{
+var found=false
+for s in sel{
+if s.0==j{
+found=true
+}
+}
+if not found{
+shift.set(j,keep.len())
+keep.push(j)
+}
+}
+var nparams:List[types.Ty]=[]
+var nborrowed:List[Bool]=[]
+var nb0p:List[Int]=[]
+for ni in 0..keep.len(){
+let old_j=keep[ni]
+nparams.push(callee.params[old_j])
+nborrowed.push(callee.borrowed[old_j])
+let pv=p0[old_j]
+nb0p.push(pv)
+let vd=cl.values[pv]
+cl.values.set(pv,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DParam(0,ni),at:vd.at})
+}
+var nmuts:List[Int]=[]
+for m in callee.mut_params{
+nmuts.push(shift[m])
+}
+var made:List[Int]=[]
+for s in sel{
+let pv=p0[s.0]
+let vd=cl.values[pv]
+cl.values.set(pv,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.IConst(s.1)),at:vd.at})
+made.push(pv)
+}
+let b0=cl.blocks[0]
+var ninsts=made
+for iv in b0.insts{
+ninsts.push(iv)
+}
+cl.blocks.set(0,sir.Blk{params:nb0p,insts:ninsts,term:b0.term})
+cl=sir.Func{name:cl.name,params:nparams,ret:cl.ret,mut_params:nmuts,borrowed:nborrowed,inline:cl.inline,blocks:cl.blocks,values:cl.values,pos:cl.pos,inlined:cl.inlined,borrowed_loads:cl.borrowed_loads,marks:cl.marks}
+// Rewrite invariant self-calls to call the clone directly.
+for blk in cl.blocks{
+for v in blk.insts{
+match cl.values[v].def{
+DInst(ICall(c,rargs))=>{
+if c==old_g and rargs.len()==np{
+var ok=true
+for s in sel{
+if rargs[s.0]!=p0[s.0]{
+ok=false
+}
+}
+if ok{
+var nrargs:List[Int]=[]
+for k in keep{
+nrargs.push(rargs[k])
+}
+let vd=cl.values[v]
+cl.values.set(v,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.ICall(new_cid,nrargs)),at:vd.at})
+}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+cl
+}
+/// Clone small callees (<= 60 instructions, at most 2 clones per callee) on profitable scalar
+/// constant arguments. Returns `(new_clones, modified_callers)`.
+pub fn clone_const_args(mut funcs:List[sir.Func],blocked:List[Bool],small:Bool)->(List[Int],List[Int]){
+if small{
+return([],[])
+}
+let orig_n=funcs.len()
+var total=0
+var sizes:List[Int]=[]
+var clones_of:List[Int]=[]
+for fi in 0..orig_n{
+let sz=func_size(funcs[fi])
+sizes.push(sz)
+total+=sz
+clones_of.push(0)
+}
+var budget=CONST_CLONE_FLOOR+total/CONST_CLONE_SHARE
+var keys:Map[Str,Int]=Map.new()
+var caller_mod:List[Bool]=[]
+for _i in 0..orig_n{
+caller_mod.push(false)
+}
+var clones:List[Int]=[]
+for ci in 0..orig_n{
+var cf=funcs[ci]
+var mod_c=false
+for blk in cf.blocks{
+for v in blk.insts{
+match cf.values[v].def{
+DInst(ICall(g,args))=>{
+if g<0 or g>=orig_n or g==ci{
+continue
+}
+if g<blocked.len()and blocked[g]{
+continue
+}
+let sz=sizes[g]
+if sz==0 or sz>CONST_CLONE_MAX{
+continue
+}
+let gf=funcs[g]
+if not is_eligible_base(gf)or args.len()!=gf.params.len()or not repeats(gf,g){
+continue
+}
+var sel:List[(Int,sir.Const)]=[]
+var key="{g}"
+for i in 0..args.len(){
+if gf.mut_params.contains(i){
+continue
+}
+let a=args[i]
+if cf.values[a].ty!=gf.params[i]{
+continue
+}
+match cf.values[a].def{
+DInst(IConst(c))=>{
+match scalar_const_key(c){
+some(k)=>{
+if param_benefits_from_const(gf,i)and self_invariant_param(gf,g,i){
+sel.push((i,c))
+key="{key}:{i}={k}"
+}
+}
+none=>{}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+if sel.is_empty()or sel.len()==gf.params.len(){
+continue
+}
+var cid=-1
+match keys.get(key){
+some(x)=>cid=x
+none=>{
+if clones_of[g]>=CONST_CLONE_PER_CALLEE or budget<sz{
+continue
+}
+cid=funcs.len()
+let cl=build_const_clone(gf,g,cid,sel)
+funcs.push(cl)
+clones.push(cid)
+let _p=keys.insert(key,cid)
+clones_of.set(g,clones_of[g]+1)
+budget-=sz
+}
+}
+var nargs:List[Int]=[]
+for i in 0..args.len(){
+var dropped=false
+for s in sel{
+if s.0==i{
+dropped=true
+}
+}
+if not dropped{
+nargs.push(args[i])
+}
+}
+let vd=cf.values[v]
+cf.values.set(v,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.ICall(cid,nargs)),at:vd.at})
+mod_c=true
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+if mod_c{
+funcs.set(ci,cf)
+caller_mod.set(ci,true)
+}
+}
+var out_callers:List[Int]=[]
+for fi in 0..orig_n{
+if caller_mod[fi]{
+out_callers.push(fi)
+}
+}
+(clones,out_callers)
+}
