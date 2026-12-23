@@ -1,0 +1,802 @@
+// Perceus drop-guided reuse analysis and match drop specialization (9.152).
+// Runs after `rc.insert_func` (dup/drop insertion, critical edge splitting, and borrowed-load analysis):
+//   1. Drop-guided reuse (Lorenzen & Leijen, MSR-TR-2021-30 §3.2): pairs `IDrop(e)` of a matched
+//      owned enum cell with a subsequent same-enum, same-field-count `IVariant` allocation in the
+//      same block or in a dominated acyclic region. Replaces `IVariantField` loads adjacent to the
+//      drop with `ITakeVariantField`, replaces `IDrop(e)` with `tok = IDropReuse(e)`, rewrites the
+//      target `IVariant` into `IReuse(tok, ...)`, and inserts `IDropCell(tok)` on every branch that
+//      does not reuse the token.
+//   2. Drop specialization (Perceus, PLDI 2021 §2.3): when an owned enum cell with at least one
+//      heap field is matched and dropped without a reuse target, takes its fields with
+//      `ITakeVariantField` (dropping any un-taken heap fields) and replaces `IDrop(e)` with
+//      `IDropCell(e)`, freeing a unique cell directly without touching moved-out children.
+use pkg.sir
+use pkg.tyctx
+use pkg.types
+fn is_heap(cx:tyctx.Cx,t:types.Ty)->Bool{
+match t{
+TInt(_)=>false
+TFloat(_)=>false
+TBool=>false
+TChar=>false
+TUnit=>false
+TNever=>false
+TError=>false
+TVar(_)=>false
+TParam(_)=>false
+TConst(_)=>false
+TBuiltin(b,_)=>{
+match b{
+Ptr=>false
+Vec=>false
+_=>true
+}
+}
+TAdt(id,_)=>{
+match cx.adts[id].kind{
+EnumKind(vs)=>vs.any(|v|not v.fields.is_empty())
+StructKind(_)=>true
+}
+}
+_=>true
+}
+}
+fn inst_of(f:sir.Func,v:Int)->Opt[sir.Inst]{
+match f.values[v].def{
+DInst(i)=>some(i)
+DParam(_,_)=>none
+}
+}
+fn f_push(mut f:sir.Func,inst:sir.Inst,ty:types.Ty,at:Int)->Int{
+let v=f.values.len()
+f.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(inst),at:at})
+if not f.borrowed_loads.is_empty(){
+f.borrowed_loads.push(false)
+}
+v
+}
+// Functions that may suspend at an async wait point: skip reuse there so a token with stolen
+// fields is never saved into a coroutine frame that `coro.transform` drops generically.
+fn suspending_funcs(funcs:List[sir.Func])->List[Bool]{
+let nf=funcs.len()
+var susp:List[Bool]=[]
+var has_indirect:List[Bool]=[]
+var callers:List[List[Int]]=[]
+var any_susp=false
+for _i in 0..nf{
+susp.push(false)
+has_indirect.push(false)
+callers.push([])
+}
+for fi in 0..nf{
+let f=funcs[fi]
+for v in 0..f.values.len(){
+match f.values[v].def{
+DInst(IBuiltin(n,_))=>{
+if n=="task.sys_suspend"or n=="net.sys_yield"{
+susp.set(fi,true)
+any_susp=true
+}
+}
+DInst(ICallIndirect(_,_))=>has_indirect.set(fi,true)
+DInst(ICall(g,_))=>{
+if g>=0 and g<nf and g!=fi{
+var cs=callers[g]
+if not cs.contains(fi){
+cs.push(fi)
+callers.set(g,cs)
+}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+if not any_susp{
+return susp
+}
+var work:List[Int]=[]
+for fi in 0..nf{
+if has_indirect[fi]{
+susp.set(fi,true)
+}
+if susp[fi]{
+work.push(fi)
+}
+}
+var wi=0
+while wi<work.len(){
+let g=work[wi]
+wi+=1
+for caller in callers[g]{
+if not susp[caller]{
+susp.set(caller,true)
+work.push(caller)
+}
+}
+}
+susp
+}
+fn is_enum_ty(cx:tyctx.Cx,t:types.Ty)->Bool{
+match t{
+TAdt(id,_)=>{
+let def=cx.adts[id]
+if def.name.ends_with("$frame"){
+return false
+}
+match def.kind{
+EnumKind(vs)=>vs.any(|v|not v.fields.is_empty())
+StructKind(_)=>false
+}
+}
+_=>false
+}
+}
+// Whether `inst` can change the reference count of another object (so `[e + 0] == 1` might change
+// across it). Pure arithmetic, loads, comparisons, and `ITag`/`IVariantField` cannot.
+fn may_change_rc(inst:sir.Inst)->Bool{
+match inst{
+ICall(_,_)=>true
+ICallIndirect(_,_)=>true
+ICallExtern(_,_)=>true
+IAsm(_,_)=>true
+IDup(_)=>true
+IDrop(_)=>true
+IDropCell(_)=>true
+IDropReuse(_)=>true
+IReuse(_,_,_,_)=>true
+ISetField(_,_,_)=>true
+IPutField(_,_,_)=>true
+IBuiltin(name,_)=>{
+not(name=="index"or name=="index_unchecked"or name.starts_with("List.fld")or name.starts_with("closure_cap:"))
+}
+_=>false
+}
+}
+// Substituted field types of variant `vi` of enum type `t`.
+fn variant_field_tys(cx:tyctx.Cx,t:types.Ty,vi:Int)->Opt[(Int,List[types.Ty])]{
+match t{
+TAdt(id,targs)=>{
+let def=cx.adts[id]
+if def.name.ends_with("$frame"){
+return none
+}
+match def.kind{
+EnumKind(vs)=>{
+if vi<0 or vi>=vs.len(){
+return none
+}
+let vd=vs[vi]
+if vd.fields.is_empty(){
+return none
+}
+var out:List[types.Ty]=[]
+for fd in vd.fields{
+out.push(types.subst(fd.ty,def.generics,targs))
+}
+some((id,out))
+}
+StructKind(_)=>none
+}
+}
+_=>none
+}
+}
+// Immediate dominators (Cooper-Harvey-Kennedy) over RPO; `idom[b]` is -1 for unreachable blocks.
+fn compute_idom(f:sir.Func,order:List[Int],preds:List[List[Int]])->List[Int]{
+let nb=f.blocks.len()
+var rpo_pos:List[Int]=[]
+var idom:List[Int]=[]
+for _b in 0..nb{
+rpo_pos.push(-1)
+idom.push(-1)
+}
+for i in 0..order.len(){
+rpo_pos.set(order[i],i)
+}
+if not order.is_empty(){
+idom.set(order[0],order[0])
+}
+var changed=true
+while changed{
+changed=false
+for oi in 1..order.len(){
+let b=order[oi]
+var new_idom=-1
+for p in preds[b]{
+if idom[p]>=0{
+if new_idom<0{
+new_idom=p
+}else{
+var f1=p
+var f2=new_idom
+while f1!=f2{
+while rpo_pos[f1]>rpo_pos[f2]{
+f1=idom[f1]
+}
+while rpo_pos[f2]>rpo_pos[f1]{
+f2=idom[f2]
+}
+}
+new_idom=f1
+}
+}
+}
+if new_idom>=0 and idom[b]!=new_idom{
+idom.set(b,new_idom)
+changed=true
+}
+}
+}
+idom
+}
+fn dominates(idom:List[Int],a:Int,b:Int)->Bool{
+if a==b{
+return true
+}
+var cur=b
+var steps=0
+while cur>=0 and steps<idom.len(){
+if cur==a{
+return true
+}
+let next=idom[cur]
+if next==cur{
+return false
+}
+cur=next
+steps+=1
+}
+false
+}
+fn load_parent(f:sir.Func,v:Int)->Int{
+match inst_of(f,v){
+some(i)=>{
+match i{
+IVariantField(s,_,_)=>s
+IField(s,_)=>s
+ITupleGet(s,_)=>s
+IBuiltin(name,xs)=>{
+if not xs.is_empty()and(name.starts_with("closure_cap:")or name=="index"or name=="index_unchecked"){
+xs[0]
+}else{
+-1
+}
+}
+_=>-1
+}
+}
+none=>-1
+}
+}
+// Clear `borrowed_loads[v]` and any `borrowed_loads` that read from `v` (transitively).
+fn unborrow_value(mut f:sir.Func,root:Int){
+if f.borrowed_loads.is_empty(){
+return
+}
+if root<f.borrowed_loads.len(){
+f.borrowed_loads.set(root,false)
+}
+unborrow_children(mut f,root)
+}
+// Unborrow any `borrowed_loads` value that was loaded from `e` (because `e` is being taken apart).
+fn unborrow_children(mut f:sir.Func,e:Int){
+if f.borrowed_loads.is_empty(){
+return
+}
+var queue:List[Int]=[e]
+var qi=0
+while qi<queue.len(){
+let cur=queue[qi]
+qi+=1
+for v in 0..f.borrowed_loads.len(){
+if not f.borrowed_loads[v]{
+continue
+}
+if load_parent(f,v)==cur{
+f.borrowed_loads.set(v,false)
+queue.push(v)
+}
+}
+}
+}
+// Whether `e` is used anywhere after `(b0, k)` in `b0` or in any block reachable from `b0`
+// without passing back through `def_block[e]`.
+fn used_after_drop(f:sir.Func,b0:Int,k:Int,e:Int,def_blk:Int)->Bool{
+let insts=f.blocks[b0].insts
+for j in k+1..insts.len(){
+match inst_of(f,insts[j]){
+some(i)=>{
+if sir.inst_uses(i).contains(e){
+return true
+}
+}
+none=>{}
+}
+}
+match f.blocks[b0].term{
+some(t)=>{
+if sir.term_uses(t).contains(e){
+return true
+}
+}
+none=>{}
+}
+var seen:List[Bool]=[]
+for _b in 0..f.blocks.len(){
+seen.push(false)
+}
+var stack:List[Int]=[]
+match f.blocks[b0].term{
+some(t)=>stack=sir.term_successors(t)
+none=>{}
+}
+while not stack.is_empty(){
+let b=stack.pop().unwrap_or(0)
+if seen[b]or b==def_blk{
+continue
+}
+seen.set(b,true)
+for v in f.blocks[b].insts{
+match inst_of(f,v){
+some(i)=>{
+if sir.inst_uses(i).contains(e){
+return true
+}
+}
+none=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+if sir.term_uses(t).contains(e){
+return true
+}
+for s in sir.term_successors(t){
+stack.push(s)
+}
+}
+none=>{}
+}
+}
+false
+}
+// Find the known matched variant index of `e` at `(b0, k)` by looking for `IVariantField(e, vi, _)`
+// in `b0` before `k` or in a dominating block.
+fn known_variant(f:sir.Func,b0:Int,k:Int,e:Int,idom:List[Int])->Int{
+let insts=f.blocks[b0].insts
+var vi=-1
+for j in 0..k{
+match f.values[insts[j]].def{
+DInst(IVariantField(s,vidx,_))=>{
+if s==e{
+if vi<0{
+vi=vidx
+}else if vi!=vidx{
+return-1
+}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+if vi>=0{
+return vi
+}
+var cur=idom[b0]
+var steps=0
+while cur>=0 and cur!=b0 and steps<idom.len(){
+for v in f.blocks[cur].insts{
+match f.values[v].def{
+DInst(IVariantField(s,vidx,_))=>{
+if s==e{
+if vi<0{
+vi=vidx
+}else if vi!=vidx{
+return-1
+}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+if vi>=0{
+return vi
+}
+let next=idom[cur]
+if next==cur{
+break
+}
+cur=next
+steps+=1
+}
+vi
+}
+// Check if `b` has a matching `IVariant(adt, _, xs)` with `xs.len() == n_fields` starting at `start`.
+fn find_variant_in_block(f:sir.Func,b:Int,start:Int,adt:Int,n_fields:Int)->Int{
+let insts=f.blocks[b].insts
+for j in start..insts.len(){
+match inst_of(f,insts[j]){
+some(IVariant(a,_,xs))=>{
+if a==adt and xs.len()==n_fields{
+return j
+}
+}
+_=>{}
+}
+}
+-1
+}
+// Convert `e`'s adjacent `IVariantField` loads in `b0` before `k` into `ITakeVariantField`, and
+// build `(u = ITakeVariantField, IDrop(u))` instructions for any un-taken heap fields of `(e, vi)`.
+// Returns the extra instructions to splice in at `k`, and whether any field was taken.
+fn steal_fields(mut f:sir.Func,cx:tyctx.Cx,b0:Int,k:Int,e:Int,vi:Int,fields:List[types.Ty],at:Int)->(List[Int],Bool){
+let insts=f.blocks[b0].insts
+// Find the earliest index `safe_from` such that no instruction in `[safe_from, k)` may change RC.
+var safe_from=k
+while safe_from>0{
+match inst_of(f,insts[safe_from-1]){
+some(i)=>{
+if may_change_rc(i){
+break
+}
+}
+none=>{}
+}
+safe_from-=1
+}
+// For each field index `fi`, find the last `IVariantField(e, vi, fi)` in `[safe_from, k)`.
+var last_load:List[Int]=[]
+for _fi in 0..fields.len(){
+last_load.push(-1)
+}
+var any_taken=false
+for j in safe_from..k{
+let v=insts[j]
+match inst_of(f,v){
+some(IVariantField(s,vidx,fi))=>{
+if s==e and vidx==vi and fi>=0 and fi<fields.len(){
+last_load.set(fi,v)
+}
+}
+_=>{}
+}
+}
+// Clear `borrowed_loads` on any value loaded from `e` before mutating `e`.
+unborrow_children(mut f,e)
+var extras:List[Int]=[]
+for fi in 0..fields.len(){
+let vf=last_load[fi]
+if vf>=0{
+f.values[vf].def=sir.ValueDef.DInst(sir.Inst.ITakeVariantField(e,vi,fi))
+if vf<f.borrowed_loads.len(){
+f.borrowed_loads.set(vf,false)
+}
+any_taken=true
+}else if is_heap(cx,fields[fi]){
+let u=f_push(mut f,sir.Inst.ITakeVariantField(e,vi,fi),fields[fi],at)
+let d=f_push(mut f,sir.Inst.IDrop(u),types.Ty.TUnit,at)
+extras.push(u)
+extras.push(d)
+}
+}
+(extras,any_taken)
+}
+fn apply_func(mut f:sir.Func,cx:tyctx.Cx){
+let nb=f.blocks.len()
+if nb==0{
+return
+}
+// Fast skip: if the function has no `IVariantField` or no enum `IDrop`, nothing to do.
+var has_vf=false
+var has_edrop=false
+for v in 0..f.values.len(){
+match f.values[v].def{
+DInst(IVariantField(_,_,_))=>has_vf=true
+DInst(IDrop(x))=>{
+if is_enum_ty(cx,f.values[x].ty){
+has_edrop=true
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+if not(has_vf and has_edrop){
+return
+}
+let order=f.rpo()
+let preds=f.preds()
+let idom=compute_idom(f,order,preds)
+var rpo_pos:List[Int]=[]
+for _b in 0..nb{
+rpo_pos.push(-1)
+}
+for i in 0..order.len(){
+rpo_pos.set(order[i],i)
+}
+// Definition block of each value.
+var def_blk:List[Int]=[]
+for _v in 0..f.values.len(){
+def_blk.push(0)
+}
+for b in 0..nb{
+for p in f.blocks[b].params{
+def_blk.set(p,b)
+}
+for v in f.blocks[b].insts{
+def_blk.set(v,b)
+}
+}
+// Process blocks in RPO; scan each block for `IDrop(e)` candidates.
+for b0 in order{
+var k=0
+while k<f.blocks[b0].insts.len(){
+let dv=f.blocks[b0].insts[k]
+var e=-1
+match f.values[dv].def{
+DInst(IDrop(x))=>e=x
+DInst(_)|DParam(_,_)=>{}
+}
+if e<0 or e>=def_blk.len()or not is_enum_ty(cx,f.values[e].ty){
+k+=1
+continue
+}
+let vi=known_variant(f,b0,k,e,idom)
+if vi<0{
+k+=1
+continue
+}
+let vinfo=match variant_field_tys(cx,f.values[e].ty,vi){
+some(x)=>x
+none=>{
+k+=1
+continue
+}
+}
+let adt=vinfo.0
+let fields=vinfo.1
+let n_fields=fields.len()
+if used_after_drop(f,b0,k,e,def_blk[e]){
+k+=1
+continue
+}
+let is_borrowed_e=e<f.borrowed_loads.len()and f.borrowed_loads[e]
+let at=f.values[dv].at
+// Case 1: same-block reuse.
+let same_m=find_variant_in_block(f,b0,k+1,adt,n_fields)
+if same_m>=0{
+if is_borrowed_e{
+unborrow_value(mut f,e)
+}
+let st=steal_fields(mut f,cx,b0,k,e,vi,fields,at)
+let tok=f_push(mut f,sir.Inst.IDropReuse(e),f.values[e].ty,at)
+let target_v=f.blocks[b0].insts[same_m]
+match inst_of(f,target_v){
+some(IVariant(a2,tag2,xs2))=>{
+f.values[target_v].def=sir.ValueDef.DInst(sir.Inst.IReuse(tok,a2,tag2,xs2))
+}
+_=>{}
+}
+var ni:List[Int]=[]
+for j in 0..k{
+ni.push(f.blocks[b0].insts[j])
+}
+for ex in st.0{
+ni.push(ex)
+}
+ni.push(tok)
+for j in k+1..f.blocks[b0].insts.len(){
+ni.push(f.blocks[b0].insts[j])
+}
+f.blocks[b0].insts=ni
+k+=st.0.len()+1
+continue
+}
+// Case 2: dominated acyclic region reuse.
+var avail_in:List[Bool]=[]
+var avail_out:List[Bool]=[]
+var reuse_at:List[Int]=[]
+for _b in 0..nb{
+avail_in.push(false)
+avail_out.push(false)
+reuse_at.push(-1)
+}
+avail_out.set(b0,true)
+var any_reuse=false
+for oi in 0..order.len(){
+let b=order[oi]
+if b==b0 or not dominates(idom,b0,b){
+continue
+}
+if preds[b].is_empty(){
+continue
+}
+// Never enter a loop header (any predecessor with rpo_pos >= rpo_pos[b]).
+var all_ok=true
+for p in preds[b]{
+if rpo_pos[p]>=rpo_pos[b]or not avail_out[p]{
+all_ok=false
+break
+}
+}
+if not all_ok{
+continue
+}
+avail_in.set(b,true)
+let m=find_variant_in_block(f,b,0,adt,n_fields)
+if m>=0{
+reuse_at.set(b,m)
+avail_out.set(b,false)
+any_reuse=true
+}else{
+match f.blocks[b].term{
+some(TJump(_,_))=>avail_out.set(b,true)
+some(TBranch(_,_,_,_,_))=>avail_out.set(b,true)
+some(TSwitch(_,_,_))=>avail_out.set(b,true)
+_=>avail_out.set(b,false)
+}
+}
+}
+if any_reuse{
+// Backward pass: only carry the token into blocks that can actually reach a reuse site.
+var will_reuse:List[Bool]=[]
+for _b in 0..nb{
+will_reuse.push(false)
+}
+var oi=order.len()
+while oi>0{
+oi-=1
+let b=order[oi]
+if not avail_in[b]{
+continue
+}
+if reuse_at[b]>=0{
+will_reuse.set(b,true)
+}else{
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+if avail_in[s]and will_reuse[s]{
+will_reuse.set(b,true)
+}
+}
+}
+none=>{}
+}
+}
+}
+if is_borrowed_e{
+unborrow_value(mut f,e)
+}
+let st=steal_fields(mut f,cx,b0,k,e,vi,fields,at)
+let tok=f_push(mut f,sir.Inst.IDropReuse(e),f.values[e].ty,at)
+// Splice extras + tok in place of `IDrop(e)` in `b0`.
+var ni:List[Int]=[]
+for j in 0..k{
+ni.push(f.blocks[b0].insts[j])
+}
+for ex in st.0{
+ni.push(ex)
+}
+ni.push(tok)
+for j in k+1..f.blocks[b0].insts.len(){
+ni.push(f.blocks[b0].insts[j])
+}
+f.blocks[b0].insts=ni
+// Rewrite reuse targets and insert `IDropCell(tok)` on every edge leaving the live-token region.
+for b in order{
+if reuse_at[b]>=0{
+let tv=f.blocks[b].insts[reuse_at[b]]
+match inst_of(f,tv){
+some(IVariant(a2,tag2,xs2))=>{
+f.values[tv].def=sir.ValueDef.DInst(sir.Inst.IReuse(tok,a2,tag2,xs2))
+}
+_=>{}
+}
+continue
+}
+let carries_out=b==b0 or(avail_in[b]and will_reuse[b])
+if not carries_out{
+continue
+}
+match f.blocks[b].term{
+some(t)=>{
+let succs=sir.term_successors(t)
+if succs.len()==1{
+let s=succs[0]
+if not(avail_in[s]and will_reuse[s]){
+let dc=f_push(mut f,sir.Inst.IDropCell(tok),types.Ty.TUnit,at)
+f.blocks[b].insts.push(dc)
+}
+}else{
+var done_s:List[Int]=[]
+for s in succs{
+if done_s.contains(s){
+continue
+}
+done_s.push(s)
+if not(avail_in[s]and will_reuse[s]){
+// Critical edges were split by `rc.split_edges`, so `s` has a single predecessor.
+let dc=f_push(mut f,sir.Inst.IDropCell(tok),types.Ty.TUnit,at)
+var si:List[Int]=[dc]
+for x in f.blocks[s].insts{
+si.push(x)
+}
+f.blocks[s].insts=si
+}
+}
+}
+}
+none=>{}
+}
+}
+k+=st.0.len()+1
+continue
+}
+// Case 3 (Step 3): drop specialization without reuse.
+// Worthwhile when `e` is not a borrowed load and has at least one heap field loaded adjacent to
+// `IDrop(e)` (so taking it avoids a dup+drop pair on the unique path).
+if not is_borrowed_e{
+var safe_from=k
+while safe_from>0{
+match inst_of(f,f.blocks[b0].insts[safe_from-1]){
+some(i)=>{
+if may_change_rc(i){
+break
+}
+}
+none=>{}
+}
+safe_from-=1
+}
+var has_loaded_heap=false
+for fi in 0..fields.len(){
+if is_heap(cx,fields[fi]){
+for j in safe_from..k{
+match inst_of(f,f.blocks[b0].insts[j]){
+some(IVariantField(s,vidx,fidx))=>{
+if s==e and vidx==vi and fidx==fi{
+has_loaded_heap=true
+}
+}
+_=>{}
+}
+}
+}
+}
+if has_loaded_heap{
+let st=steal_fields(mut f,cx,b0,k,e,vi,fields,at)
+if st.1{
+let dc=f_push(mut f,sir.Inst.IDropCell(e),types.Ty.TUnit,at)
+var ni:List[Int]=[]
+for j in 0..k{
+ni.push(f.blocks[b0].insts[j])
+}
+for ex in st.0{
+ni.push(ex)
+}
+ni.push(dc)
+for j in k+1..f.blocks[b0].insts.len(){
+ni.push(f.blocks[b0].insts[j])
+}
+f.blocks[b0].insts=ni
+k+=st.0.len()+1
+continue
+}
+}
+}
+k+=1
+}
+}
+}
+/// Apply Perceus drop-guided reuse and drop specialization to all non-suspending functions.
+pub fn apply_all(mut funcs:List[sir.Func],cx:tyctx.Cx){
+let susp=suspending_funcs(funcs)
+for fi in 0..funcs.len(){
+if not susp[fi]{
+var f=funcs[fi]
+apply_func(mut f,cx)
+funcs.set(fi,f)
+}
+}
+}

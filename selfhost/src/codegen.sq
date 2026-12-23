@@ -685,6 +685,8 @@ IClosure(_,_)=>"closure"
 IAsm(_,_)=>"asm"
 IDup(_)=>"dup"
 IDrop(_)=>"drop"
+IDropReuse(_)=>"drop_reuse"
+IDropCell(_)=>"drop_cell"
 }
 }
 // Why the function cannot be compiled without the runtime, or `none`.
@@ -989,6 +991,8 @@ ICallIndirect(_,_)=>true
 ICallExtern(_,_)=>true
 IAsm(_,_)=>true
 IDrop(_)=>true
+IDropReuse(_)=>true
+IDropCell(_)=>true
 IStruct(_,_)=>true
 ITuple(_)=>true
 ITupleGet(x,k)=>cx.flat_tuple_struct_part(f.ty(x),k)
@@ -7233,21 +7237,63 @@ self.variant(t,adt,tag,xs)
 self.store(v,RAX)
 }
 IReuse(old,adt,tag,xs)=>{
-// Unique: the fields were taken, so the memory takes the new variant as it is.
 let fresh=self.a.new_label()
 let done=self.a.new_label()
+var is_tok=false
+var orig=old
+match self.f.values[old].def{
+DInst(IDropReuse(e))=>{
+is_tok=true
+orig=e
+}
+_=>{}
+}
+// Reuse specialization (9.152): with a token of `drop_reuse` (not for a frame that reuses itself), skip writing fields that were taken from the
+// same slot of `orig` and skip rewriting the tag when `orig` already held `tag`.
+var same_tag=false
+if is_tok and frame_fields(self.cx,adt).is_none(){
+for x in xs{
+match self.f.values[x].def{
+DInst(ITakeVariantField(o,ov,_))=>{
+if o==orig{
+same_tag=ov==tag
+}
+}
+_=>{}
+}
+}
+}
 self.load(RCX,old)
+if is_tok{
+self.a.test_rr(B64,RCX,RCX)
+self.a.jcc(x64.CC_E,fresh)
+}else{
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),1)
 self.a.jcc(x64.CC_NE,fresh)
+}
 self.a.mov_rr(B64,RAX,RCX)
+if not same_tag{
 self.a.store_imm(B64,x64.mem_base(RAX,8),tag)
+}
 for k in 0..xs.len(){
+var unchanged=false
+match self.f.values[xs[k]].def{
+DInst(ITakeVariantField(o,_,ok))=>{
+if is_tok and o==orig and ok==k{
+unchanged=true
+}
+}
+_=>{}
+}
+if not unchanged{
 self.store_field(16+8*k,xs[k])
 }
+}
 self.a.jmp(done)
+self.a.bind(fresh)
+if not is_tok{
 // Not unique (or static): one reference less, and a new frame. A frame shared between threads may lose
 // its last reference here, which its drop function handles.
-self.a.bind(fresh)
 let immortal=self.a.new_label()
 let neg=self.a.new_label()
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),0)
@@ -7261,6 +7307,7 @@ let l=self.drop_label(t)
 self.a.mov_rr(B64,RDI,RCX)
 self.a.call(l)
 self.a.bind(immortal)
+}
 self.variant(t,adt,tag,xs)
 self.a.bind(done)
 self.store(v,RAX)
@@ -7334,6 +7381,74 @@ self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(r,0),1)
 self.a.jcc(x64.CC_LE,slow)
 self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(r,0),1)
 self.a.bind(back)
+}
+}
+IDropReuse(x)=>{
+let xt=self.f.ty(x)
+let shared=self.a.new_label()
+let done=self.a.new_label()
+self.load(RCX,x)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),1)
+self.a.jcc(x64.CC_NE,shared)
+self.a.mov_rr(B64,RAX,RCX)
+self.a.jmp(done)
+self.a.bind(shared)
+let immortal=self.a.new_label()
+let neg=self.a.new_label()
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),0)
+self.a.jcc(x64.CC_L,neg)
+self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RCX,0),1)
+self.a.jmp(immortal)
+self.a.bind(neg)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),runtime.IMMORTAL_MIN)
+self.a.jcc(x64.CC_GE,immortal)
+let l=self.drop_label(xt)
+self.a.mov_rr(B64,RDI,RCX)
+self.a.call(l)
+self.a.bind(immortal)
+self.a.mov_ri(RAX,0)
+self.a.bind(done)
+self.store(v,RAX)
+}
+IDropCell(x)=>{
+let xt=self.f.ty(x)
+if self.is_heap(xt){
+var is_tok=false
+match self.f.values[x].def{
+DInst(IDropReuse(_))=>is_tok=true
+_=>{}
+}
+if is_tok{
+let done=self.a.new_label()
+self.load(RCX,x)
+self.a.test_rr(B64,RCX,RCX)
+self.a.jcc(x64.CC_E,done)
+self.a.mov_rr(B64,RDI,RCX)
+self.a.call(self.rt.free)
+self.a.bind(done)
+}else{
+let shared=self.a.new_label()
+let done=self.a.new_label()
+self.load(RCX,x)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),1)
+self.a.jcc(x64.CC_NE,shared)
+self.a.mov_rr(B64,RDI,RCX)
+self.a.call(self.rt.free)
+self.a.jmp(done)
+self.a.bind(shared)
+let neg=self.a.new_label()
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),0)
+self.a.jcc(x64.CC_L,neg)
+self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RCX,0),1)
+self.a.jmp(done)
+self.a.bind(neg)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),runtime.IMMORTAL_MIN)
+self.a.jcc(x64.CC_GE,done)
+let l=self.drop_label(xt)
+self.a.mov_rr(B64,RDI,RCX)
+self.a.call(l)
+self.a.bind(done)
+}
 }
 }
 _=>{}
