@@ -263,6 +263,21 @@ fn a_window_that_was_closed_leaves_nothing_alive() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A window that is opened and closed without a frame loop leaves nothing alive (`--check-leaks`): `close()` outside
+/// the loop tears the window and the module's state down.
+#[test]
+fn a_window_closed_without_a_loop_leaves_nothing_alive() {
+    if !desktop() {
+        eprintln!("skipped: no desktop session here (std.window has Windows, macOS and Linux (X11) backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
+        return;
+    }
+    let dir = package("window-closed", &window_file("closed.sq"));
+    let Some(out) = build_and_run_with(&dir, "src/main.sq", &["--check-leaks"]) else { return };
+    assert_eq!(out, "open false handle true
+");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The window's state is in a word of the running program of its own: `time.now()` after `open` reads the clock, and `with time = time.fixed(..)`
 /// still replaces it (the word was `time`'s once, and the clock read the window's address).
 #[test]
