@@ -327,3 +327,43 @@ fn kept_files_of_a_simulation_stay_in_their_directory() {
     assert!(!s.path("deep/escaped.txt").exists(), "{}{}", o.out, o.err);
     assert!(o.err.contains("is not written"), "{}{}", o.out, o.err);
 }
+
+/// The root package is held to what a dependency is: `check`, `run`, `build` and `test` do not read a source through a link,
+/// whether `src` itself or a module directory below it is one.
+#[test]
+fn a_linked_source_of_the_root_package_is_refused() {
+    let mut s = Scratch::new("root-src");
+    let manifest = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    s.write("outside/main.sq", "fn main() {\n    print(\"OUTSIDE\")\n}\n");
+    s.write("outside/more/x.sq", "pub fn v() -> Int {\n    7\n}\n");
+    s.write("tool/siq.toml", &manifest("tool"));
+    s.link_dir("outside", "tool/src");
+    s.write("tool2/siq.toml", &manifest("tool2"));
+    s.write("tool2/src/main.sq", "use pkg.more.x\nfn main() {\n    print(x.v())\n}\n");
+    s.link_dir("outside/more", "tool2/src/more");
+    for pkg in ["tool", "tool2"] {
+        let dir = s.path(pkg);
+        for args in [&["check"][..], &["check", "src/main.sq"], &["run"], &["build"], &["test"]] {
+            let o = siq(&dir, args);
+            let said = format!("{}{}", o.out, o.err);
+            assert!(o.status != 0 && said.contains("refused (link)") && !said.contains("OUTSIDE\n"), "{pkg} {args:?}: {said}");
+        }
+        assert!(!dir.join("target").exists(), "{pkg}: something was built");
+    }
+    // A linked source file is refused as a linked directory is.
+    s.write("tool3/siq.toml", &manifest("tool3"));
+    s.write("tool3/src/keep.sq", "pub fn k() -> Int {\n    1\n}\n");
+    if s.link_file("outside/main.sq", "tool3/src/main.sq") {
+        let o = siq(&s.path("tool3"), &["run"]);
+        assert!(o.status != 0 && o.err.contains("refused (link)") && !o.out.contains("OUTSIDE"), "{}{}", o.out, o.err);
+    }
+    // Where the user keeps the package is the user's choice: a root that is itself reached through a link works.
+    s.write("real/siq.toml", &manifest("real"));
+    s.write("real/src/main.sq", "fn main() {\n    print(\"inside\")\n}\n");
+    s.link_dir("real", "through");
+    for args in [&["check"][..], &["run"]] {
+        let o = siq(&s.path("through"), args);
+        assert_eq!(o.status, 0, "{args:?}: {}{}", o.out, o.err);
+    }
+    s.unlink();
+}
