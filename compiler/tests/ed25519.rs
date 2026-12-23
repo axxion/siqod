@@ -74,7 +74,7 @@ fn openssl_agrees_with_the_expected_lines() {
 
 /// Everything, natively: 2,000 keys and signatures against OpenSSL, every bit of a signature, a key and a message flipped, and 100,000
 /// damaged inputs of which none may verify.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_answers_are_the_same_natively() {
     let dir = package("ed25519-native");

@@ -41,7 +41,7 @@ fn the_cases_pass_on_the_interpreter() {
 /// 9.683 (R31 audit T4): the check of the ciphertext in `decaps` reads every byte. The program of the vectors changes one bit at every offset of a ciphertext of each parameter set (natively: about
 /// 3,400 decapsulations take a few seconds, minutes on the interpreter) and must get the key of the implicit rejection each time. The same program on a copy of the library whose comparison leaves
 /// the last byte out (`0..c.len()-1`) must fail, at the offset of that byte and nowhere else.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_comparison_that_leaves_out_the_last_byte_of_the_ciphertext_is_caught() {
     let dir = package("mlkem-offsets");
@@ -131,7 +131,7 @@ const EXPECTED: &[(&str, u32)] = &[
     ("wycheproof mlkem_1024_semi_expanded_decaps_test", 9),
 ];
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_vector_files_pass_natively_or_are_skipped_with_a_message() {
     let dir = package("mlkem-vectors");
@@ -214,7 +214,7 @@ fn the_known_answers_are_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_known_answers_are_the_same_natively() {
     let dir = package("mlkem-kat-native");

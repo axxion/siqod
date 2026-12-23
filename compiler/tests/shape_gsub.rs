@@ -42,7 +42,7 @@ fn the_lookups_pass_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_lookups_the_shaper_and_the_fuzz_pass_natively() {
     let dir = package("shape-gsub-native");
@@ -66,7 +66,7 @@ fn the_shaper_passes_on_the_interpreter() {
 
 /// Two real faces and the golden files of the reference shaper: skipped (the test blocks say so) when `SIQ_ARABIC_FONTS`, `SIQ_ARABIC_GOLDEN`, `SIQ_ARABIC_GOLDEN2` and `SIQ_ARABIC_GOLDEN3` are not set. With them: every sample has the
 /// glyph ids, the clusters, the advances and the offsets of the reference (the files made with `tools/golden_to_tsv.py --pos` and `tools/gen_golden_random.py`), and a fuzz of 4,000 changed copies of the layout tables never traps.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn two_real_faces_and_the_golden_file() {
     let dir = package("shape-gsub-fonts");

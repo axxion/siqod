@@ -36,7 +36,7 @@ fn v1b_ops_match_scalar_reference_on_interpreter() {
 
 #[cfg(any(
     all(target_arch = "x86_64", any(windows, target_os = "linux")),
-    all(target_arch = "aarch64", target_os = "macos")
+    all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))
 ))]
 #[test]
 fn v1b_ops_match_scalar_reference_in_native_code() {
@@ -80,7 +80,7 @@ fn v1b_traps_match_between_interpreter_and_native() {
         assert_eq!(common::interp(&src), Err(want.to_string()), "interpreter: {body}");
         #[cfg(any(
             all(target_arch = "x86_64", any(windows, target_os = "linux")),
-            all(target_arch = "aarch64", target_os = "macos")
+            all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))
         ))]
         {
             let path = common::build_exe(&format!("simd-v1b-trap{k}"), &src, &[])
@@ -127,7 +127,7 @@ fn an_index_near_the_end_of_int_is_out_of_bounds() {
             assert_eq!(common::interp(&src), Err(want.clone()), "interpreter: {op} at {at}");
             #[cfg(any(
                 all(target_arch = "x86_64", any(windows, target_os = "linux")),
-                all(target_arch = "aarch64", target_os = "macos")
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))
             ))]
             {
                 let path = common::build_exe(&format!("simd-v1b-far{k}"), &src, &[]).unwrap_or_else(|e| panic!("{e}"));

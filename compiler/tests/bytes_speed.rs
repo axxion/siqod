@@ -30,7 +30,7 @@ fn bytes_speed_oracle_passes_on_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn bytes_speed_oracle_passes_natively_including_1mib() {
     let dir = common::scratch("bytes-speed-native");

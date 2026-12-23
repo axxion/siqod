@@ -57,7 +57,7 @@ fn t0_the_joining_forms_and_the_marks_of_66_sequences() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_cases_and_the_property_tests_pass_natively() {
     let dir = package("shape-ar-native");
@@ -79,7 +79,7 @@ fn the_lines_are_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_lines_are_the_same_natively() {
     let dir = package("shape-ar-lines");
@@ -130,7 +130,7 @@ fn the_lines_are_the_same_on_wasm() {
 const BIG: &str = "letters 5000000 2 3 3 4 118288099\nmarks 5000000 511561600\nmixed 5000000 2 3 4 891924352\nodd 5000000 511561600\nrun 5000000 2 4 true true\n";
 
 /// 10 MB of Arabic text as one letter, one mark, alternating, values that are not scalars and a run of two million marks: the answers are the same natively and on wasm, within the time limit of the harness (linear work).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn ten_megabytes_of_one_character_are_shaped_in_linear_time_natively() {
     let dir = package("shape-ar-big");
@@ -172,7 +172,7 @@ fn allocations(report: &str) -> u64 {
     report[at..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn shaping_makes_no_allocation() {
     let dir = package("shape-ar-allocs");
@@ -186,7 +186,7 @@ fn shaping_makes_no_allocation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_program_that_uses_the_shaper_is_at_most_32_kb_larger() {
     let dir = package("shape-ar-size");

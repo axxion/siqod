@@ -37,7 +37,7 @@ fn appending_to_a_text_keeps_it_a_value_on_every_backend() {
         let got = common::interp_named("str_append.sq", &src, &[], &flags).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
         assert_eq!(lf(&got), want, "interpreter {flags:?}");
     }
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"]] {
         let exe = common::build_exe("str_append", &src, &flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
         for threads in ["1", "4"] {
@@ -83,7 +83,7 @@ fn assert_linear(what: &str, small: [f64; 3], big: [f64; 3]) {
 }
 
 #[test]
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn appending_in_a_loop_is_linear_natively() {
     let exe = common::build_exe("str_append_scale", &lf(SCALE), &[]).unwrap_or_else(|e| panic!("{e}"));
     let run = |n: &str| times(&|| String::from_utf8_lossy(&common::run_exe(&exe, &[n]).stdout).to_string());

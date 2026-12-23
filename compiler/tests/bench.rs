@@ -3,7 +3,7 @@
 //! allocations and bytes of one, `--save` and `--compare` tell a slowdown from noise, and `black_box` keeps a computation from being removed.
 //! The timings are of a machine that runs other tests: the checks have wide margins.
 
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

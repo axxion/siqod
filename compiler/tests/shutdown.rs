@@ -116,7 +116,7 @@ fn a_shutdown_tells_every_kind_of_connection_and_ends_what_is_left() {
     let dir = package("shutdown-raw");
     let got = lf(&run_once(py, &dir, None));
     assert_eq!(got, want, "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = build(&dir, "shutdown");
         for threads in ["1", "8"] {
@@ -182,7 +182,7 @@ fn a_websocket_on_an_http2_stream_is_told_to_close() {
     assert_eq!((o.status, o.stdout.as_str(), o.stderr.as_str()), (0, H2WS, ""));
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 mod native {
     use super::*;
 

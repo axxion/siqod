@@ -17,7 +17,7 @@ fn lines(s: &str) -> String {
 }
 
 /// The program `name` built natively (with the leak check): its path.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn native(name: &str, src: &str) -> std::path::PathBuf {
     match common::build_exe(name, src, &["--check-leaks"]) {
         Ok(p) => p,
@@ -27,7 +27,7 @@ fn native(name: &str, src: &str) -> std::path::PathBuf {
 
 /// `poll` of a job that is still running (it waits for a flag only the caller sets) gives `none` a hundred thousand times at once; then the job ends and
 /// `join` gives its result. With `SIQ_THREADS=1` ("no threads at all" for the tasks) the job still has a thread of its own.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn poll_never_waits_for_a_running_job() {
     let exe = native("poll", &source("poll"));
@@ -52,7 +52,7 @@ fn a_trap_in_a_job_is_reported_once() {
     assert_eq!(o.stderr.matches("error: ").count(), 1, "{}", o.stderr);
     assert!(o.stderr.contains("index 5 out of bounds for length 2"), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = native("trap", &source("trap"));
         for threads in ["1", "4", "8"] {
@@ -79,7 +79,7 @@ fn the_result_is_given_once() {
     assert_eq!(lines(&o.stdout), "5\n");
     assert!(o.stderr.contains("error: thread: the result was taken already"), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = native("twice", &source("twice"));
         let o = common::run_limited(Command::new(&exe), 60);
@@ -91,7 +91,7 @@ fn the_result_is_given_once() {
 }
 
 /// Four jobs at once take about the time of one on a machine with four cores or more (one thread each), not four times it.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn jobs_spread_over_the_cores() {
     let exe = native("spread", &source("spread"));
@@ -118,7 +118,7 @@ fn jobs_spread_over_the_cores() {
 }
 
 /// The example: while four jobs of about 60 ms run, the work of every frame of the loop stays under 16 ms (up to eight tries, stopping at the first that is clean: a machine busy with other tests can take a frame away from a run, at twice the cores in busy processes the worst frame of a run was 0.2 to 330 ms where an idle machine gives 0.2 ms, but a frame that calls the job takes 60 ms in every run), and the chunks are the same as on any target.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_frame_loop_of_the_example_stays_under_a_frame() {
     let src = std::fs::read_to_string(common::root().join("examples/background_worker.sq")).unwrap();
@@ -143,7 +143,7 @@ fn the_frame_loop_of_the_example_stays_under_a_frame() {
 
 /// Past the 64 threads a program may run at once (the `par_*` pool's included) a new job ends the program with one message: no hang, no
 /// `invalid memory access`.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn too_many_jobs_end_the_program_with_one_message() {
     let exe = native("many", &source("many"));
@@ -172,7 +172,7 @@ fn a_job_runs_next_to_a_waiting_task_of_the_same_closure_type() {
     let o = common::siq_in(&dir, &["run", "with_tasks.sq"]);
     assert_eq!((o.status, lines(&o.stdout).as_str()), (0, want), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = native("with_tasks", &source("with_tasks"));
         for threads in [None, Some("1"), Some("4")] {

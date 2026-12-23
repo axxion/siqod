@@ -160,7 +160,7 @@ fn the_scenes_are_the_mirrors_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_scenes_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("gpu-native");
@@ -189,7 +189,7 @@ fn the_scenes_are_the_same_natively_for_every_number_of_threads() {
 
 /// 5.9g2c: every golden scene drawn by the plain rasteriser (`gpu.soft_reference()`, the one `gpu.soft()` had before it was made fast) and by `gpu.soft()`: the
 /// same bytes in every array the scenes read back, with one, two and eight threads.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_plain_rasteriser_and_the_fast_one_draw_the_same_bytes() {
     let dir = package("gpu-plain");
@@ -207,7 +207,7 @@ fn the_plain_rasteriser_and_the_fast_one_draw_the_same_bytes() {
 }
 
 /// The program that times the forge-like scene (`docs/performance.md`) builds and runs (the milliseconds are not checked: a budget in a test would fail under load).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_forge_timing_program_runs() {
     let dir = package("gpu-time");

@@ -59,7 +59,7 @@ fn interp(pkg: &Path, cwd: &Path, args: &[&str]) -> (i32, String, String) {
 
 /// Opens (read, write, append, seek, truncate, lock, rename), lists directories and runs a child (captured output, status, a timeout): the same through `siq run` and
 /// through `siq build`, for a plain run, a trap and `proc.exit`, with arguments a shell would take apart.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn siq_run_gives_what_siq_build_gives() {
     let pkg = package("run-native", "run_native");
@@ -190,7 +190,7 @@ fn a_memory_file_system_with_handles_prints_the_same() {
 
 /// 9.675 (F-018 of the third review): whether `siq run` builds the program is told from the program as it is lowered, before the passes, so a pass list that inlines `proc.run` (`--opt=all`) does not
 /// send a program that starts a process to the interpreter (which cannot start one). Every setting gives the answer of the plain run.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_pass_list_does_not_change_whether_a_program_is_built() {
     let dir = common::scratch("run-opt");

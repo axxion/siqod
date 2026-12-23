@@ -181,7 +181,7 @@ fn nothing_leaks_from_a_secret_on_the_interpreter() {
     same(&got, "expected_sealed.txt");
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn what_leaks_today_natively() {
     let dir = package("secret-plain-native", "plain");
@@ -191,7 +191,7 @@ fn what_leaks_today_natively() {
     assert!(want.starts_with(&got), "native:\n{got}\ninterpreter table:\n{want}");
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn nothing_leaks_from_a_secret_natively() {
     let dir = package("secret-sealed-native", "sealed");

@@ -4,7 +4,7 @@
 //! error and exit status (and the files it writes) must be what was recorded; the directories of the test are
 //! written `$DIR`. `SIQ_BLESS=1 cargo test --release --test cli` records the outputs of the compiler under test.
 
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

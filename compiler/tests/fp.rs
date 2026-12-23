@@ -82,7 +82,7 @@ fn the_golden_tables_match_entry_by_entry_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_digests_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("fp-native");
@@ -97,7 +97,7 @@ fn the_digests_are_the_same_natively_for_every_number_of_threads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_golden_tables_match_entry_by_entry_natively() {
     let dir = package("fp-golden-native");

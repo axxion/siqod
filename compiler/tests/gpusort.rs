@@ -1,7 +1,7 @@
 //! `std.gpusort` on a card (C48): `examples/gpusort` sorts 262,144 splats by depth (the key is the bits of the depth, the value the splat) with the library's five compute stages as SPIR-V written by `siq shader`,
 //! and checks the order against the CPU reference. A machine without a Vulkan loader or device sorts 300 splats on `gpu.soft` and says `skip: REASON`: the test passes with a note, it never fails for want of Vulkan.
 //! `examples/half_pack.sq` (packed half floats in a compute stage on `gpu.soft`) is run too.
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

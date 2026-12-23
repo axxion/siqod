@@ -354,7 +354,7 @@ fn the_shot_example_has_the_forge_of_the_tests() {
 
 /// `siq art shot` renders one object headless: the pictures are the golden PNGs byte for byte, from the cache as from the bake, on one thread and on eight;
 /// the second shot of an object (another direction) reads the container; every change that matters is a miss.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn art_shot_renders_the_golden_pictures_and_caches_the_bake() {
     let dir = common::scratch("art-shot");
@@ -459,7 +459,7 @@ fn art_shot_renders_the_golden_pictures_and_caches_the_bake() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn art_shot_refuses_what_it_cannot_render() {
     let dir = common::scratch("art-shot-bad");
@@ -484,7 +484,7 @@ fn art_shot_refuses_what_it_cannot_render() {
 }
 
 /// `siq art bench` builds the stage program natively and runs it: a line for each stage, in the report of `siq bench`.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn art_bench_times_the_stages() {
     let dir = common::scratch("art-bench");

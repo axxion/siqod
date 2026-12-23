@@ -51,7 +51,7 @@ fn the_file_tests_the_properties_and_the_fuzz_seeds_pass() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_models_are_read_the_same_natively_for_every_number_of_threads() {
     let dir = package("gltf-native");

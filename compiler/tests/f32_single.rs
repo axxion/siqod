@@ -20,7 +20,7 @@ fn the_interpreter_prints_the_recorded_hashes() {
     assert_eq!(lf(&got), lf(WANT));
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_native_program_prints_the_recorded_hashes() {
     for flags in [vec![], vec!["--no-opt"], vec!["--check-leaks"], vec!["--verify-regs"]] {
@@ -61,7 +61,7 @@ fn the_dot_product_loop_uses_single_precision_instructions() {
 #[test]
 fn the_chain_prints_what_the_interpreter_prints() {
     let want = common::interp_named("f32_chain.sq", &lf(CHAIN), &[], &[]).unwrap_or_else(|e| panic!("{e}"));
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("f32_chain", &lf(CHAIN), &[]).unwrap_or_else(|e| panic!("{e}"));
         let out = common::run_exe(&exe, &[]);

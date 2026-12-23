@@ -105,7 +105,7 @@ fn the_official_bidi_test_sample_passes() {
 }
 
 /// The whole BidiTest.txt (770,241 tests), built natively, when the maintainer's archive is in the tree (it is private: skipped otherwise).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_whole_official_bidi_test_passes_when_it_is_there() {
     let zip = common::root().join("docs/kituplar/serbest5/unicode-16.0.0-ucd.zip");
@@ -126,7 +126,7 @@ fn the_whole_official_bidi_test_passes_when_it_is_there() {
 }
 
 /// The whole official file (91,707 tests), built natively, when the maintainer's archive is in the tree (it is private: skipped otherwise).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_whole_official_bidi_character_test_passes_when_it_is_there() {
     let zip = common::root().join("docs/kituplar/serbest5/unicode-16.0.0-ucd.zip");
@@ -165,7 +165,7 @@ fn the_rust_crate_agrees() {
     let _ = std::fs::remove_dir_all(&target);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_answers_are_the_same_natively() {
     let dir = package("bidi-native");

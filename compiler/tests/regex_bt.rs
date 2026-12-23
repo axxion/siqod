@@ -29,7 +29,7 @@ fn the_sweep_agrees_with_the_pike_vm_on_the_interpreter() {
     assert!(lf(&got).ends_with("differences 0\n"), "{got}");
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_sweep_agrees_with_the_pike_vm_natively() {
     let exe = common::build_exe("regex_bt", &lf(SWEEP), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
@@ -50,7 +50,7 @@ fn the_log_analyser_of_the_benchmark_passes_its_test_and_prints_the_expected_lin
     let path = file.to_string_lossy().into_owned();
     let got = common::interp_named("logscan.sq", &lf(LOGSCAN), &[path.as_str()], &[]).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
     assert_eq!(lf(&got), ANSWER);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("logscan", &lf(LOGSCAN), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
         let out = common::run_exe(&exe, &[path.as_str()]);

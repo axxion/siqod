@@ -19,7 +19,7 @@ fn accepted_programs_print_the_same_lines_everywhere() {
     assert_eq!(common::codes(&src), Vec::<String>::new(), "the program must check clean");
     assert_eq!(common::interp(&src).unwrap(), want, "interpreter");
     assert_eq!(common::interp_named("t.sq", &src, &[], &["--no-opt"]).unwrap(), want, "interpreter, optimizer off");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("bounds_ok", &src, &[]).unwrap();
         let out = common::run_exe(&exe, &[]);
@@ -270,7 +270,7 @@ fn same_lines_everywhere(name: &str) {
     assert_eq!(common::codes(&src), Vec::<String>::new(), "the program must check clean");
     assert_eq!(lf(&common::interp_named(&format!("{name}.sq"), &src, &[], &[]).unwrap()), want, "interpreter");
     assert_eq!(lf(&common::interp_named(&format!("{name}.sq"), &src, &[], &["--no-opt"]).unwrap()), want, "interpreter, optimizer off");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"]] {
         let exe = common::build_exe(name, &src, &flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
         for threads in ["1", "2", "8"] {

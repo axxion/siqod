@@ -64,7 +64,7 @@ fn the_interpreter_prints_the_same_with_the_optimizer_with_and_without_the_fusio
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn native_matches(name: &str, src: &str, want: &str, flags: &[&str], threads: &[&str]) {
     let exe = common::build_exe(name, &lf(src), flags).unwrap_or_else(|e| panic!("{name} {flags:?}: {e}"));
     for t in threads {
@@ -82,7 +82,7 @@ fn native_matches(name: &str, src: &str, want: &str, flags: &[&str], threads: &[
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn native_code_prints_the_same_with_the_fusion_on_and_off_and_without_the_optimizer() {
     for (name, src, want, _) in PROGRAMS {

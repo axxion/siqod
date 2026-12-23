@@ -49,7 +49,7 @@ fn every_decoder_survives_random_and_mutated_input() {
     run("flash-fuzz", "src/flash_fuzz.sq", false);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_same_holds_natively() {
     run("flash-cases-native", "src/flash_cases.sq", true);

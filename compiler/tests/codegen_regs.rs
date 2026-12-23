@@ -8,7 +8,7 @@
 mod common;
 
 /// What the program prints, natively and on the interpreter (they must agree, NaN included).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn floats_in_registers_give_the_interpreters_answers() {
     let src = include_str!("lib/float_regs.sq");
@@ -94,7 +94,7 @@ fn float_constants_are_loaded_not_built() {
 /// `Int` to `Float` conversions give the interpreter's answers natively (the backend clears the destination register before `cvtsi2sd`
 /// so that a conversion does not wait for the register's last write; only x86-64 emits it, AArch64 `scvtf` and RISC-V `fcvt.d.l` write the
 /// whole register).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn int_to_float_conversions_give_the_interpreters_answers() {
     let src = include_str!("lib/int_float.sq");

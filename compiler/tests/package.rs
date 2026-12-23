@@ -776,7 +776,7 @@ fn the_package_name_imports_its_own_modules() {
     let out = siq(&pkg, &["run"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), want);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let out = siq(&pkg, &["build", "--check-leaks"]);
         assert!(out.status.success(), "{}", text(&out.stderr));
@@ -902,7 +902,7 @@ fn main() {
     assert!(out.status.success() && !text(&out.stderr).contains("warning"), "{}", text(&out.stderr));
     let out = siq(&pkg, &["run"]);
     assert_eq!(text(&out.stdout), want, "{}", text(&out.stderr));
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let out = siq(&pkg, &["build", "--check-leaks"]);
         assert!(out.status.success(), "{}", text(&out.stderr));

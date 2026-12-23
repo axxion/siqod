@@ -85,7 +85,7 @@ fn dominator_gvn_eliminates_cross_block_duplicates() {
     let gvn_i = common::interp_named("gvn.sq", CROSS_BLOCK_GVN, &[], &["--opt=all,gvn"]).unwrap();
     assert_eq!(lf(&base), lf(&gvn_i), "interp mismatch");
 
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("gvn_cross", CROSS_BLOCK_GVN, &["--opt=all,gvn"]).unwrap();
         let out = common::run_exe(&exe, &[]);

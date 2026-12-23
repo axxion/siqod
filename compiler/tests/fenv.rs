@@ -4,7 +4,7 @@
 //! elsewhere) and compute subnormal and rounding-sensitive arithmetic before and after it: the lines must be those of the
 //! interpreter, which never sees a foreign environment. On POSIX a small C library (built when the host has a C compiler) also
 //! calls back into the program with the rounding mode upward.
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

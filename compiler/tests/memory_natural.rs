@@ -2,7 +2,7 @@
 //! 8-byte numbers, 9 bytes for each byte of data) (`join` of a long list joins 4096 pieces at a time, so it does not hold a second list of its slots: a peak, not a count of bytes, measured in `docs/performance.md`). The counter is the bytes the program asked
 //! the allocator for (`siq bench`), not the resident set, so the figures are the same on every run.
 
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

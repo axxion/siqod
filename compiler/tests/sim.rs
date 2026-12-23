@@ -547,7 +547,7 @@ fn the_questions_of_the_simulation_have_the_same_answers_without_it() {
     std::fs::write(dir.join("plain.sq"), src).unwrap();
     let o = siq_in(&dir, &["run", "plain.sq"]);
     assert_eq!((o.status, o.stdout.replace("\r\n", "\n")), (0, want.to_string()), "{}", o.stderr);
-    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos"))) {
+    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))) {
         let exe = dir.join(if cfg!(windows) { "plain.exe" } else { "plain" });
         let b = siq_in(&dir, &["build", "plain.sq", "-o", &exe.to_string_lossy()]);
         assert_eq!(b.status, 0, "{}", b.stderr);
@@ -582,7 +582,7 @@ fn a_closed_channel_can_be_asked_and_try_send_says_false() {
     let o = siq_in(&work, &["run", "trap.sq"]);
     assert_ne!(o.status, 0, "{}", o.stdout);
     assert!(o.stderr.contains("send on a closed channel"), "{}", o.stderr);
-    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos"))) {
+    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))) {
         let exe = work.join(if cfg!(windows) { "b.exe" } else { "b" });
         let b = siq_in(&work, &["build", "broadcast.sq", "-o", &exe.to_string_lossy()]);
         assert_eq!(b.status, 0, "{}", b.stderr);
@@ -739,7 +739,7 @@ fn select_is_a_draw_under_sim_only() {
     let trusting = "a program that trusts the first ready channel";
     let plain = siq_in(&dir, &["test", "select_order.sq"]);
     assert_eq!(plain.status, 0, "{}{}", plain.stdout, plain.stderr);
-    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos"))) {
+    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))) {
         let native = siq_in(&dir, &["test", "select_order.sq", "--native"]);
         assert_eq!(native.status, 0, "{}{}", native.stdout, native.stderr);
     }

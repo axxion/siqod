@@ -55,7 +55,7 @@ fn the_loops_give_the_same_lines_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_loops_give_the_same_lines_natively_for_every_number_of_threads() {
     let dir = package("par-native");
@@ -70,7 +70,7 @@ fn the_loops_give_the_same_lines_natively_for_every_number_of_threads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_panic_in_a_chunk_fails_the_call_and_a_chunk_below_one_is_refused() {
     let dir = package("par-panic");

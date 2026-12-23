@@ -337,7 +337,7 @@ fn alloc_budget_works_on_interpreter_and_native_tests() {
     );
 
     // Native tests (`siq test --native`).
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let native = Command::new(common::siq()).args(["test", "--native", path_str]).output().unwrap();
         let stdout = String::from_utf8_lossy(&native.stdout);
@@ -442,7 +442,7 @@ fn a_budget_holds_under_tasks_and_ends_with_its_test() {
     fs::write(&tasks, ALLOC_BUDGET_TASKS).unwrap();
     let leak = dir.join("leak_test.sq");
     fs::write(&leak, ALLOC_BUDGET_LEAK).unwrap();
-    let native = cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")));
+    let native = cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))));
     for flags in [&[][..], &["--native"][..]] {
         if !flags.is_empty() && !native {
             continue;

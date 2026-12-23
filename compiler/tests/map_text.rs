@@ -109,25 +109,25 @@ fn the_word_and_the_hash_on_the_interpreter() {
     check("probe.sq", PROBE, true, false);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn text_keys_against_the_reference_natively() {
     check("model.sq", MODEL, false, true);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_order_of_text_natively() {
     check("compare.sq", COMPARE, false, true);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_search_of_text_natively() {
     check("find.sq", FIND, false, true);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_word_and_the_hash_natively() {
     check("probe.sq", PROBE, true, true);
@@ -175,7 +175,7 @@ fn the_same_lines_on_wasm() {
 
 /// A library with a fault in it must not pass: the hash without the last partial word of a text (texts that differ only there collide),
 /// and the search without the last place of the overlapping vector. Each is found natively (the interpreter has its own search).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_fault_in_the_hash_or_the_search_is_found() {
     let hash = ("var i=8\nwhile i<n{\nh=(h^s.word_at(i))", "var i=8\nwhile i+8<=n{\nh=(h^s.word_at(i))");

@@ -1,5 +1,5 @@
 //! Native executables: built by the compiler under test (`siq build --check-leaks`) for this host, then run.
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 
@@ -320,7 +320,10 @@ fn foreign_calls() {
 #[cfg(target_os = "linux")]
 #[test]
 fn foreign_calls_on_linux() {
-    let path = exe("ffi", "use std.io\n\n@link(\"m\")\nextern \"c\" {\n    fn pow(x: Float, y: Float) -> Float\n    fn ldexp(x: Float, e: I32) -> Float\n}\n\nextern \"c\" {\n    fn labs(x: I64) -> I64\n    fn getpid() -> I32\n    fn syscall(n: I64, a: I64, b: I64, c: I64, d: I64, e: I64, f: I64) -> I64\n}\n\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let pid = getpid()\n        io.print(\"{labs(-42)} {pow(2.0, 10.0) == 1024.0} {ldexp(1.5, 3) == 12.0} {pid > 0} {syscall(39, 0, 0, 0, 0, 0, 0) == pid.to[Int]()}\")\n    }\n}\n");
+    // `getpid` by its system call number, which is the system's own for each processor.
+    let getpid = if cfg!(target_arch = "aarch64") { "172" } else { "39" };
+    let src = "use std.io\n\n@link(\"m\")\nextern \"c\" {\n    fn pow(x: Float, y: Float) -> Float\n    fn ldexp(x: Float, e: I32) -> Float\n}\n\nextern \"c\" {\n    fn labs(x: I64) -> I64\n    fn getpid() -> I32\n    fn syscall(n: I64, a: I64, b: I64, c: I64, d: I64, e: I64, f: I64) -> I64\n}\n\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let pid = getpid()\n        io.print(\"{labs(-42)} {pow(2.0, 10.0) == 1024.0} {ldexp(1.5, 3) == 12.0} {pid > 0} {syscall(39, 0, 0, 0, 0, 0, 0) == pid.to[Int]()}\")\n    }\n}\n";
+    let path = exe("ffi", &src.replace("syscall(39,", &format!("syscall({getpid},")));
     let out = spawn_output(&mut Command::new(&path));
     let _ = std::fs::remove_file(&path);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));

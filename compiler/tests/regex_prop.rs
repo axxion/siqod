@@ -41,7 +41,7 @@ fn properties_fold_under_the_flag_and_big_patterns_are_refused_on_the_interprete
     assert_eq!(lf(&got), kept[..kept.len() - 3].join("\n") + "\n");
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn properties_fold_under_the_flag_and_big_patterns_are_refused_natively() {
     let exe = common::build_exe("regex_prop", &lf(SRC), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));

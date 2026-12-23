@@ -69,7 +69,7 @@ fn the_laws_and_the_known_cases_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_cases_and_runs_are_the_same_natively_for_every_number_of_threads() {
     for (rel, tag) in [(CHECK, "heap_check-native")] {

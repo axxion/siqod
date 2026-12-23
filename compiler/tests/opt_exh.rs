@@ -201,9 +201,9 @@ fn float_operations_at_special_values_are_the_same_at_compile_time_and_at_run_ti
     let diff = |a: &str, b: &str| a.lines().zip(b.lines()).filter(|(x, y)| x != y).take(10).map(|(x, y)| format!("{x}  |  {y}")).collect::<Vec<_>>();
     assert_eq!(diff(&plain, &folded), Vec::<String>::new(), "the interpreter with and without the optimizer");
     assert_eq!(plain, folded);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
-        let target = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
+        let target = common::host_target();
         for (flag, name) in [("--no-opt", "plain"), ("--opt=all", "opt")] {
             let exe = dir.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
             let b = common::siq_in(&dir, &["build", "f.sq", "-o", exe.to_str().unwrap(), "--target", target, flag]);
@@ -264,19 +264,9 @@ const FLOAT_VALUES_40: [&str; 40] = [
     "(-9007199254740992.0)",
 ];
 
-fn host_target() -> &'static str {
-    if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    }
-}
-
 fn build_and_run_native(dir: &std::path::Path, file: &str, name: &str, flags: &[&str], env: Option<(&str, &str)>) -> (i32, String) {
     let exe = dir.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
-    let mut args = vec!["build", file, "-o", exe.to_str().unwrap(), "--target", host_target()];
+    let mut args = vec!["build", file, "-o", exe.to_str().unwrap(), "--target", common::host_target()];
     args.extend_from_slice(flags);
     let b = match env {
         Some((k, v)) => common::siq_in_env(dir, &args, k, std::ffi::OsStr::new(v)),

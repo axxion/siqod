@@ -185,7 +185,7 @@ fn run_corpus(exe: &Path) -> String {
     lf(&String::from_utf8_lossy(&out.stdout))
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn new_regex_matches_old_oracle_on_corpus() {
     let new_exe = build_with_std("regex-speed-new", None, &["--check-leaks"]).expect("build new");
@@ -204,7 +204,7 @@ fn new_regex_matches_old_oracle_on_corpus() {
     assert_eq!(new_out, old_out, "new std.regex output differs from regex_old.sq oracle");
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn mutants_are_caught_by_differential_oracle() {
     let oracle_dir = common::scratch("regex-mut-oracle-std");

@@ -65,7 +65,7 @@ fn peer(tag: &str, extra: &[&str]) {
 
 /// A Python read transaction, a Python write transaction, our reserved lock, the POSIX trap (a second handle opened and closed in our process), two handles
 /// of ours: every answer is what stock SQLite and we agree on.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn our_locks_and_pythons_see_each_other() {
     peer("fsl-peer", &[]);
@@ -73,7 +73,7 @@ fn our_locks_and_pythons_see_each_other() {
 
 /// The same with the classic process locks (the fallback of a kernel that has no open file description locks), where the table of the library makes the trap
 /// (a second handle opened and closed) and two handles of one program behave as with the other locks.
-#[cfg(any(all(target_arch = "x86_64", target_os = "linux"), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", target_os = "linux"), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_classic_process_locks_do_the_same() {
     peer("fsl-classic", &["classic"]);
@@ -90,7 +90,7 @@ fn a_memory_file_system_models_the_ranges() {
 
 /// The table of the classic locks needs no second process: two handles of one program conflict, a descriptor of the file opened and closed does not end their locks, and
 /// the locks go when the last handle lets go (a handle with the open file description locks, which conflict with the classic ones of the same process, is the witness).
-#[cfg(any(all(target_arch = "x86_64", target_os = "linux"), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", target_os = "linux"), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_table_of_the_classic_locks_makes_handles_conflict_and_survives_a_close() {
     let pkg = package("fsl-table");

@@ -56,7 +56,7 @@ fn the_limits_are_the_same_on_every_backend() {
         let got = common::interp_named("int_limits.sq", &src, &[], &flags).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
         assert_eq!(lf(&got), want, "interpreter {flags:?}");
     }
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"]] {
         let exe = common::build_exe("int_limits", &src, &flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
         let out = common::run_exe(&exe, &[]);

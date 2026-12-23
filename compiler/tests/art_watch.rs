@@ -93,7 +93,7 @@ fn the_watcher_follows_files_on_the_disk() {
     assert_eq!((i.status, i.stderr.as_str()), (0, ""), "{}", i.stdout);
     assert_eq!(i.stdout, WATCH_WANT, "interpreter");
     let _ = std::fs::remove_dir_all(dir.join("art"));
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = exe_in(&dir, "w");
         let o = common::siq_in(&dir, &["build", "w.sq", "-o", &exe.to_string_lossy(), "--std", &std_dir()]);
@@ -131,7 +131,7 @@ fn wait_for(child: &mut KillOnDrop, log: &Path, needle: &str) -> String {
 
 /// `siq art shot --watch`: a first run builds and runs; a change of a data file runs again (no build; the object is baked again because the digest of the file is in its key);
 /// a file saved with the same bytes is no change; a change of the program's source builds and runs again; `--max-runs 3` ends it with the status of the last run.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn art_shot_watch_runs_again_when_a_file_changes() {
     let dir = common::scratch("art-watch");
@@ -178,7 +178,7 @@ fn art_shot_watch_runs_again_when_a_file_changes() {
 /// `siq art bench --watch` (5.11k2): the stage program is built and timed, timed again (no build) when a `--watch-file` file changes, built and timed again when its source changes,
 /// and a file saved with the same bytes runs nothing; `--max-runs 3` ends it with status 0 and no executable left. The wait itself (its clock and its look) is tested with a fake
 /// clock and a memory file system in `selfhost/src/arttool.sq` (`siq test` in `selfhost`).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn art_bench_watch_times_again_when_a_file_changes() {
     let dir = common::scratch("art-bench-watch");
@@ -219,7 +219,7 @@ fn art_bench_watch_times_again_when_a_file_changes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn art_shot_watch_refuses_what_it_cannot_do() {
     let dir = common::scratch("art-watch-bad");
@@ -254,7 +254,7 @@ fn art_shot_watch_refuses_what_it_cannot_do() {
 /// The window demo reloads its palette: the palette lines and the pictures a rebake makes (a native program with no window: the same colours bake the same
 /// picture, other colours change that building alone and equal a village built with them from the start), and, where a display is there, the hidden window
 /// that rewrites `palette.txt` at frame 10 says which building the watcher found and baked again.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_window_demo_bakes_only_the_building_whose_colour_changed() {
     let dir = common::scratch("art-reload");

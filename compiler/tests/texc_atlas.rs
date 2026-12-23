@@ -1,7 +1,7 @@
 //! `std.texc` on a card (C43): `examples/texc_atlas` makes an atlas and a normal map, encodes them to BC7 and BC5 on all the cores, writes them to `std.vulkan` images, samples them with a shader
 //! on a full-screen triangle and compares the picture with the source (the card decodes the blocks), reads the Bc7 image back (the blocks written, decoded here) and prints PSNRs. A machine without a
 //! Vulkan loader or device (or one that cannot sample BC) prints what it encoded and `skip: REASON`: the test passes with a note, it never fails for want of Vulkan.
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

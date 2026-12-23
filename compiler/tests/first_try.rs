@@ -157,7 +157,7 @@ fn programs_run_on_the_interpreter() {
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn programs_run_natively() {
     for (name, src, want) in cases() {
@@ -170,7 +170,7 @@ fn programs_run_natively() {
 }
 
 /// What a backend cannot compile is a diagnostic with a code, never a bare internal error.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn what_the_native_backend_cannot_compile_has_a_code() {
     let src = "fn main() {
@@ -788,7 +788,7 @@ fn functions_named_like_the_helpers_of_the_library_build_and_run() {
     assert!(found.is_empty(), "{found:?}");
     let ran = common::interp(&src).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(ran.trim(), want.to_string());
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("library_names", &src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
         let out = common::run_exe(&exe, &[]);

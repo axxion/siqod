@@ -88,7 +88,7 @@ fn the_laws_and_the_known_cases_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_zones_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("tz-native");
@@ -217,7 +217,7 @@ fn the_local_zone_follows_tz_and_the_files_of_the_machine() {
 
 /// A native program asks the system: with `TZ` it is the same as the interpreter, without it there is a zone (Windows: the registry's, mapped to an IANA name;
 /// Linux and macOS: `/etc/localtime`; whichever it is, it is not an `Err`).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_native_program_finds_the_local_zone() {
     let dir = package("tz-local-native");

@@ -36,7 +36,7 @@ fn same_everywhere(name: &str, src: &str, want: &str) {
         let got = common::interp_named(&format!("{name}.sq"), &src, &[], &flags).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
         assert_eq!(lf(&got), want, "{name}: interpreter {flags:?}");
     }
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"]] {
         let exe = common::build_exe(name, &src, &flags).unwrap_or_else(|e| panic!("{name} {flags:?}: {e}"));
         for threads in ["1", "4"] {
@@ -96,7 +96,7 @@ fn json_decode_gives_what_parse_and_from_value_give() {
 /// Reading and writing N records costs a time in proportion to the text (N against 4N), and a typed `json.decode` is faster than the
 /// `json.Value` of the same text and its conversion.
 #[test]
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn json_costs_are_linear_and_typed_decode_beats_the_tree() {
     let exe = common::build_exe("json_scale", &lf(include_str!("lib/json_scale.sq")), &[]).unwrap_or_else(|e| panic!("{e}"));
     let (small, big) = (times(&exe, "50000", 5), times(&exe, "200000", 5));
@@ -123,7 +123,7 @@ fn formatting_prints_what_it_printed_before() {
 
 /// Interpolation, `join` and number formatting cost a time in proportion to the number of lines.
 #[test]
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn formatting_costs_are_linear() {
     let exe = common::build_exe("fmt_scale", &lf(include_str!("lib/fmt_scale.sq")), &[]).unwrap_or_else(|e| panic!("{e}"));
     let (small, big) = (times(&exe, "250000", 3), times(&exe, "1000000", 3));
@@ -142,7 +142,7 @@ fn split_iter_gives_the_pieces_of_split() {
 /// Counting words costs a time in proportion to the text with the list of all the words and with the iterator, and the iterator is not
 /// slower than the list.
 #[test]
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn word_counts_are_linear_and_the_iterator_is_not_slower() {
     let exe = common::build_exe("wc_scale", &lf(include_str!("lib/wc_scale.sq")), &[]).unwrap_or_else(|e| panic!("{e}"));
     let (small, big) = (times(&exe, "250000", 3), times(&exe, "1000000", 3));

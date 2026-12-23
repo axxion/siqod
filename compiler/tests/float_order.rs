@@ -54,7 +54,7 @@ fn the_interpreter_reads_one_nan_and_orders_floats() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn native_code_gives_the_same_lines_whatever_the_threads() {
     let dir = package("float-order-native");

@@ -8,7 +8,7 @@
 mod common;
 
 /// What the program prints, natively (with the register checker on) and on the interpreter (they must agree to the bit).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn vectors_in_registers_give_the_interpreters_answers() {
     let src = include_str!("lib/vector_regs.sq");

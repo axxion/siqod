@@ -45,7 +45,7 @@ fn no_reader_traps_on_the_interpreter() {
     assert_eq!(lf(&got), lf(WANT));
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn no_reader_traps_natively() {
     let exe = common::build_exe("parse_total", &lf(SRC), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));

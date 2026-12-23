@@ -60,7 +60,7 @@ fn work(pkg: &Path, name: &str) -> PathBuf {
 }
 
 /// Failures every system can make have the same kind on the disk, and `fs.memory()` answers the same lines (and `NoSpace` for a file at its limit).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_same_failure_has_the_same_kind_on_the_disk_and_in_memory() {
     let pkg = package("fsk-portable");
@@ -80,7 +80,7 @@ fn the_same_failure_has_the_same_kind_on_the_disk_and_in_memory() {
 }
 
 /// The numbers a system gives (errno, `GetLastError`) for each kind are in the table of this system.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_number_tables_of_each_system() {
     let pkg = package("fsk-numbers");
@@ -97,7 +97,7 @@ fn the_number_tables_of_each_system() {
 
 /// Where the system tells the difference: a name inside a file is `NotDir` and a name of 300 bytes `NameTooLong`; Windows answers `NotFound` to both (its
 /// `ERROR_PATH_NOT_FOUND` is the number of both, and the runtime keeps it as `NotFound`).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_name_in_a_file_and_a_name_too_long() {
     let pkg = package("fsk-long");
@@ -118,7 +118,7 @@ fn the_interpreter_opens_files_and_names_the_failures() {
 /// A failure the system numbers reaches an interpreted program with its own number (`system error 145` or `39`): the host passes the
 /// failure on as 1000 plus the number, and the number is the digits that follow `system error `, with the words after them
 /// (`145 (directory not empty)`) that the whole text is not a number for. Read as the whole text, every such failure was 1000.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_system_error_of_the_interpreter_keeps_its_number() {
     const SRC: &str = "use std.env\nuse std.fs\nfn main()!env!fs{\nlet d=env.args()[0]\nlet _a=fs.create_dir(\"{d}/full\")\nlet _b=fs.write_text(\"{d}/full/f.txt\",\"x\")\nmatch fs.remove(\"{d}/full\"){\nok(_)=>print(\"removed\")\nerr(e)=>print(e.text())\n}\n}\n";

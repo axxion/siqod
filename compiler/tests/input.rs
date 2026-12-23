@@ -19,7 +19,7 @@ fn scripted_pads_give_the_same_lines_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn scripted_pads_give_the_same_lines_natively() {
     let want = program("expected.txt");
@@ -45,7 +45,7 @@ fn mapping_tables_and_the_evdev_decoder_give_the_same_lines_on_the_interpreter()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn mapping_tables_and_the_evdev_decoder_give_the_same_lines_natively() {
     let want = program("map_expected.txt");
@@ -71,7 +71,7 @@ fn pads_of_other_layouts_in_a_page_for_tests_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn pads_of_other_layouts_in_a_page_for_tests_natively() {
     let want = program("web_pads_expected.txt");
@@ -97,7 +97,7 @@ fn a_page_feeds_the_polled_pointer_state_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_page_feeds_the_polled_pointer_state_natively() {
     let want = program("web_pointers_expected.txt");
@@ -124,7 +124,7 @@ fn scripted_pointers_give_the_same_lines_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn scripted_pointers_give_the_same_lines_natively() {
     let want = program("pointers_expected.txt");

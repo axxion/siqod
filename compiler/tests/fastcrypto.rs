@@ -47,7 +47,7 @@ fn the_interpreter_runs_the_kernels() {
 }
 
 /// Natively there are no kernels (`fastk.sys_on(0)` is 0): the tests run in a native program and pass on the portable code, and the program of the speed check builds for every target.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_same_tests_pass_natively_and_every_target_builds() {
     let dir = package("fastcrypto-native");

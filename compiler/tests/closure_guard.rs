@@ -25,7 +25,7 @@ fn the_interpreter_prints_the_recorded_lines() {
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn native_code_prints_them_with_and_without_the_chain() {
     for (tag, flags) in [("opt", vec!["--check-leaks"]), ("noopt", vec!["--no-opt", "--check-leaks"]), ("noguard", vec!["--opt=all,noguard", "--check-leaks"])] {

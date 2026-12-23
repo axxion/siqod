@@ -94,7 +94,7 @@ fn the_baked_sprite_cache_holds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_numbers_are_the_same_natively() {
     let dir = package("art-native");
@@ -261,7 +261,7 @@ fn the_surf_numbers_are_the_python_mirrors_in_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_surf_numbers_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("art-surf-native");
@@ -306,7 +306,7 @@ fn the_forge_demo_has_the_scene_of_the_tests() {
 /// `std.png`): its small picture is the golden `tests/art/golden/forge_surfels_small.png`, byte for byte, whatever the number
 /// of threads. `siq run src/forge_surfels.sq small ../../../compiler/tests/art/golden/forge_surfels_small.png` in the demo's directory
 /// rewrites the golden: an update is a decision, reviewed as an image.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_forge_picture_is_the_golden_png() {
     let dir = common::scratch("art-forge-demo");
@@ -326,7 +326,7 @@ fn the_forge_picture_is_the_golden_png() {
 
 /// The demo `examples/art/bake_cache` run twice (native, in a directory of its own): the first run bakes its three props and writes their containers, the
 /// second reads them all, with the same planes, and a file cut short is baked again.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_bake_cache_demo_bakes_once_and_reads_after() {
     let dir = common::scratch("art-bake-cache-demo");
@@ -389,7 +389,7 @@ fn the_art_numbers_are_the_python_mirrors_in_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_art_pictures_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("art-native");
@@ -436,7 +436,7 @@ fn the_bake_sheet_demo_has_the_scenes_of_the_tests() {
 /// writes the contact sheets in both looks: with `small DIR` they are the golden PNGs `tests/art/golden/bake_*.png`, byte for byte,
 /// whatever the number of threads. `siq run src/bake_sheet.sq small DIR` in the demo's directory writes `forge_pixel.png` and the
 /// other three: rename them `bake_NAME.png` in the golden directory; an update is a decision, reviewed as an image.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_contact_sheets_are_the_golden_pngs() {
     let dir = common::scratch("art-sheets");
@@ -525,7 +525,7 @@ fn the_asset_bytes_are_the_python_writers_in_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_asset_bytes_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("art-asset-native");
@@ -584,7 +584,7 @@ fn the_container_is_written_and_read_by_the_python_mirror() {
 /// into one container (`asset-small FILE`): its length and SHA-256 are the "asset sheets" line of `expected_asset_full.txt`, whatever the
 /// number of threads; `unpack FILE DIR` reads it back and writes the four contact sheets from its planes, which are the golden PNGs
 /// of the baker, byte for byte (so every plane came back as it went in).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_container_of_the_sheets_is_golden_and_reads_back_as_the_golden_pngs() {
     let dir = common::scratch("art-asset-sheets");
@@ -646,7 +646,7 @@ fn the_sprite_frames_are_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_sprite_frames_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("art-sprite-native");
@@ -696,7 +696,7 @@ fn the_village_demos_have_the_scenes_of_the_tests() {
 /// `tests/art/golden/village_*.png`, byte for byte, whatever the number of threads. `siq run src/village_frame.sq DIR` in the demo's directory
 /// writes `village_pixel.png` and `village_gouache.png`; an update is a decision, reviewed as an image. The `asset FILE` command bakes the walker,
 /// writes it to a container, reads the sets back lazily and composes the same frame from them: it must say so.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_village_frames_are_the_golden_pngs() {
     let dir = common::scratch("art-village");
@@ -757,7 +757,7 @@ fn the_lit_frames_are_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_lit_frames_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("art-light-native");
@@ -793,7 +793,7 @@ fn the_lit_frames_are_the_same_on_wasm() {
 /// night, as contact sheets in the pixel look and in gouache, which are the golden PNGs `tests/art/golden/light_*.png`, byte for byte, whatever the number
 /// of threads. `siq run src/village_frame.sq light DIR` in the demo's directory writes `village_light_pixel.png` and `village_light_gouache.png`; an
 /// update is a decision, reviewed as an image.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_lit_village_sheets_are_the_golden_pngs() {
     let dir = common::scratch("art-village-light");
@@ -817,7 +817,7 @@ fn the_lit_village_sheets_are_the_golden_pngs() {
 /// `light.render_cached` (the state kept between frames, 5.11h) lights the village in seven set-ups, still and with the villager walking and the time going
 /// on, from one cache each, and every frame is the pixels of `light.render`: `village_frame cachecheck` prints `0 pixels differ` for all 14 cells, on one
 /// thread and on eight, and the build leaks nothing. (The properties of `src/light_props.sq` run random edits on the interpreter.)
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_cached_light_is_the_light_of_render() {
     let dir = common::scratch("art-village-cache");
@@ -930,7 +930,7 @@ fn the_anim_lines_are_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_anim_lines_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("art-anim-native");
@@ -974,7 +974,7 @@ fn the_walk_demo_has_the_rig_of_the_tests() {
 /// The demo `examples/art/walk_sheet` bakes the skinned walk of the rigged character (8 poses by 8 directions) and writes it as contact sheets: the pixel
 /// look and the gouache look are the golden PNGs `tests/art/golden/walk_*.png`, byte for byte, whatever the number of threads. An update is a decision,
 /// reviewed as an image (`siq run src/walk_sheet.sq DIR` in the demo's directory writes `walk_pixel.png` and `walk_gouache.png`).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_walk_sheets_are_the_golden_pngs() {
     let dir = common::scratch("art-walk");
@@ -1023,7 +1023,7 @@ fn the_glyph_text_is_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_glyph_text_is_the_same_natively_for_every_number_of_threads() {
     let dir = package("art-glyph-native");
@@ -1057,7 +1057,7 @@ fn the_glyph_text_is_the_same_on_wasm() {
 
 /// The atlas planes and table and the two scenes are the golden files `tests/art/golden/glyph_*` byte for byte, whatever the number of threads. `siq run
 /// src/glyph_png.sq -- DIR/` in `tests/art` writes them; an update is a decision, reviewed as an image.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_glyph_pictures_are_the_golden_files() {
     let dir = package("art-glyph-png");
@@ -1140,7 +1140,7 @@ fn the_glyph_second_half_is_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_glyph_second_half_is_the_same_natively_for_every_number_of_threads() {
     let dir = package("art-glyph2-native");
@@ -1174,7 +1174,7 @@ fn the_glyph_second_half_is_the_same_on_wasm() {
 
 /// `siq font bake` writes a baked atlas that a program reads back (from a file, or embedded with `comptime embed`) equal to the atlas built from the same font, size,
 /// characters and style; a bad command line is status 2 with a message.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn siq_font_bake_writes_the_atlas_a_program_loads() {
     let dir = common::scratch("art-glyph-bake-cli");
@@ -1251,7 +1251,7 @@ fn the_text_value_is_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_text_value_is_the_same_natively_for_every_number_of_threads() {
     let dir = package("art-text-native");
@@ -1285,7 +1285,7 @@ fn the_text_value_is_the_same_on_wasm() {
 
 /// The two scenes (a Turkish menu on a canvas and a centred text on a plane) are the golden PNGs `tests/art/golden/text_*` byte for byte, whatever the number of threads.
 /// `siq run src/text_png.sq -- DIR/` in `tests/art` writes them; an update is a decision, reviewed as an image.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_text_pictures_are_the_golden_files() {
     let dir = package("art-text-png");
@@ -1333,7 +1333,7 @@ fn the_free_lines_are_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_free_lines_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("art-free-native");
@@ -1367,7 +1367,7 @@ fn the_free_lines_are_the_same_on_wasm() {
 
 /// The figure at twelve yaws in both looks, in gouache with ten brushes, and a cel drawn between pixels are the golden PNGs `tests/art/golden/free_*.png` byte for byte,
 /// whatever the number of threads. `siq run src/free_png.sq -- DIR/` in `tests/art` writes them; an update is a decision, reviewed as an image.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_free_pictures_are_the_golden_files() {
     let dir = package("art-free-png");

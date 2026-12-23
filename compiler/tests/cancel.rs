@@ -64,7 +64,7 @@ fn the_fan_out_runs_on_every_backend() {
     std::fs::write(scratch.join("fanout.sq"), program("fanout")).unwrap();
     let o = common::siq_in(&scratch, &["run", "fanout.sq"]);
     assert_eq!((o.status, o.stdout.as_str(), o.stderr.as_str()), (0, want.as_str(), ""), "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("fanout", &program("fanout"), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
         for threads in ["1", "8"] {
@@ -98,7 +98,7 @@ fn the_race_variants_pass_on_the_interpreter() {
 /// (`invalid memory access`, or its second end counted the scope's task out twice: `deadlock: every task is waiting`), and the frame of a cancelled task was released
 /// outside the scheduler by two threads at once: variants 1, 2 and 6 failed in every run, 0, 8 and 11 in one of ten with 16 threads.
 /// A run is 20 seconds at most; the test stops after five failures.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn cancel_deadline_trap_and_close_racing_waits_never_hang_or_corrupt_with_threads() {
     let runs: usize = std::env::var("SIQ_RACE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);

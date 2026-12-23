@@ -344,7 +344,7 @@ fn shares() -> Vec<(Vec<(&'static str, String)>, bool)> {
     v
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_vector_files_pass_natively_or_are_skipped_with_a_message() {
     let dir = package("slhdsa-vectors");
@@ -434,7 +434,7 @@ fn the_known_answers_are_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_known_answers_are_the_same_natively() {
     let dir = package("slhdsa-kat-native");
@@ -485,7 +485,7 @@ fn expected_sign() -> String {
 }
 
 /// Signing of the vectors of the repository for 128f and 192f gives the same signatures (their SHA3-256) natively, on wasm and on Linux; the interpreter takes hours for them (its one-off run is in the Log of 9.482).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_signatures_of_the_fast_sets_are_the_same_natively() {
     let dir = package("slhdsa-sign-native");
@@ -610,7 +610,7 @@ fn run_ok(cmd: &mut Command, what: &str) {
 
 /// The six SHAKE sets against OpenSSL, both ways, with the deterministic and the hedged variant and with and without a context: the key of the three seeds (the public key as OpenSSL writes it), a signature made here is verified
 /// by OpenSSL, a signature made by OpenSSL is verified here, and the deterministic signatures of the two are the same bytes. Then node (24, OpenSSL 3.5 inside) verifies ours and signs for us.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn interop_with_openssl() {
     let Some(openssl) = openssl() else {

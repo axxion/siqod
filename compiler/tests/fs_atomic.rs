@@ -56,7 +56,7 @@ fn work(pkg: &Path, name: &str) -> PathBuf {
 }
 
 /// The permission bits (Linux and macOS; Windows has none and says `none`), the new files and the temporary files, on the disk.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn modes_and_temporary_files_on_the_disk() {
     let pkg = package("fsa-modes");
@@ -77,7 +77,7 @@ fn modes_and_temporary_files_on_the_disk() {
 }
 
 /// The same lines on `fs.memory()`, the race included.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_memory_file_system_has_the_same_modes_and_race() {
     let pkg = package("fsa-memory");
@@ -88,7 +88,7 @@ fn the_memory_file_system_has_the_same_modes_and_race() {
 
 /// Eight tasks call `write_atomic` of different patterns of 64 KiB on one path (200 times each on Linux and macOS; Windows flushes a file in some 60 ms, so 20 times
 /// each there) and read it after each call: every read is exactly one pattern, the file after is one, and no temporary file is left behind.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn eight_tasks_writing_one_path_never_leave_a_mix() {
     let pkg = package("fsa-race");
@@ -102,7 +102,7 @@ fn eight_tasks_writing_one_path_never_leave_a_mix() {
 }
 
 /// A path that is a symbolic link: the target changes and the link stays (a rename would have replaced the link).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn write_atomic_over_a_symbolic_link_writes_the_target() {
     let pkg = package("fsa-link");
@@ -127,7 +127,7 @@ fn write_atomic_over_a_symbolic_link_writes_the_target() {
 
 /// The scheme `write_atomic` had before (one temporary name beside the target for every writer) goes wrong under the same load: a mixed read, or a call that
 /// fails because another writer renamed the shared temporary file away. This is the failure the unique names answer.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_old_scheme_with_one_temporary_name_goes_wrong() {
     let pkg = package("fsa-old");

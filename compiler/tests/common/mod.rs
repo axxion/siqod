@@ -16,6 +16,19 @@ pub mod sha256;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// The `--target` of the system the tests run on, for a test that names it and then runs what was built.
+pub fn host_target() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_arch = "aarch64") {
+        "linux-arm64"
+    } else {
+        "linux"
+    }
+}
+
 /// The repository root.
 pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")

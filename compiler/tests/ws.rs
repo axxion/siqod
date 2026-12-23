@@ -336,7 +336,7 @@ fn the_framing_agrees_with_a_second_implementation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_framing_is_the_same_natively_for_every_number_of_threads() {
     let dir = package("ws-codec-native");
@@ -417,7 +417,7 @@ fn clients_and_servers_agree_with_the_peers_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn clients_and_servers_agree_with_the_peers_natively_for_every_number_of_threads_and_over_tls() {
     let Some(py) = python() else {

@@ -2,7 +2,7 @@
 //! (the runtime counts the live objects and fails the exit otherwise), and print what the interpreter prints.
 //! (The Rust compiler checked the same programs on its interpreter with shadow counts.)
 
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

@@ -66,7 +66,7 @@ fn the_laws_and_the_hand_made_cases_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_tests_pass_as_native_programs_too() {
     let dir = package("models-native-tests");
@@ -77,7 +77,7 @@ fn the_tests_pass_as_native_programs_too() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_cases_are_the_oracles_lines_natively_for_every_number_of_threads() {
     let dir = package("models-native");
@@ -93,7 +93,7 @@ fn the_cases_are_the_oracles_lines_natively_for_every_number_of_threads() {
 }
 
 /// `maps_check.sq` as a program: native it asks the system for the map (`is_os_map`), and every check prints its line.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_map_checks_run_as_a_native_program() {
     let dir = package("models-maps");
@@ -107,7 +107,7 @@ fn the_map_checks_run_as_a_native_program() {
 }
 
 /// The map is the system's (the pages of the file), not a copy: a file of 64 MiB opens at once, reads at both ends, and a read of the last bytes is right.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_big_file_is_mapped_and_not_read() {
     let dir = common::scratch("models-bigmap");

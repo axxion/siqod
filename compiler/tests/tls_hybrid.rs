@@ -51,7 +51,7 @@ fn expected_loopback() -> String {
     std::fs::read_to_string(manifest().join("tests/slow/tls_hybrid_loopback.out")).unwrap().replace("\r\n", "\n")
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_loopback_connections_agree_natively() {
     let dir = common::scratch("tls-hybrid-loopback-native");
@@ -77,7 +77,7 @@ fn the_loopback_connections_agree_on_the_interpreter() {
 
 /// The bytes the hybrid group adds are exact (the ClientHello grows by the 1,216-byte share, its 4-byte header and the 2 bytes of the group in `supported_groups`; the ServerHello by the
 /// 1,120-byte share less the 32 bytes of X25519) and the time of a whole handshake (both ends, native) is within a bound of the classical one.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_hybrid_handshake_costs_what_was_measured() {
     let (dir, copy) = std_with("tls-hybrid-cost", &["tls_hybrid_cost.sq.in"]);
@@ -271,7 +271,7 @@ fn interop_with_node() {
         eprintln!("skipped: no node with X25519MLKEM768 (OpenSSL 3.5 inside; `SIQ_INTEROP_NODE` names another)");
         return;
     };
-    if !cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos"))) {
+    if !cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))) {
         eprintln!("skipped: no native build on this host");
         return;
     }
@@ -309,7 +309,7 @@ fn interop_with_openssl() {
         eprintln!("skipped: SIQ_INTEROP_OPENSSL does not name an openssl with X25519MLKEM768 (3.5 or later; 3.0 has no ML-KEM)");
         return;
     };
-    if !cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos"))) {
+    if !cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))) {
         eprintln!("skipped: no native build on this host");
         return;
     }

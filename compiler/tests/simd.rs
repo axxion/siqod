@@ -59,7 +59,7 @@ fn the_table_program_matches_its_reference_on_the_interpreter() {
     assert!(!out.contains("BAD"), "{out}");
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_table_program_matches_its_reference_in_native_code() {
     let path = common::build_exe("simd-table", &table_source(), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
@@ -129,7 +129,7 @@ fn vector_loads_and_stores_are_bounds_checked() {
 }}
 ");
         assert_eq!(common::interp(&src), Err(want.to_string()), "interpreter: {body}");
-        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
         {
             let path = common::build_exe(&format!("simd-oob{k}"), &src, &[]).unwrap_or_else(|e| panic!("{e}"));
             let o = common::run_exe(&path, &[]);

@@ -34,7 +34,7 @@ fn pushing_floats_gives_the_interpreters_answers_on_every_backend() {
     let (src, want) = (lf(SRC), lf(WANT));
     let got = common::interp_named("list_float_push.sq", &src, &[], &[]).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
     assert_eq!(lf(&got), want, "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     for flags in [vec!["--check-leaks", "--verify", "--verify-regs"], vec!["--no-opt", "--check-leaks"]] {
         let exe = common::build_exe("list_float_push", &src, &flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
         let out = common::run_exe(&exe, &[]);

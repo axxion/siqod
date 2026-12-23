@@ -38,7 +38,7 @@ fn the_cases_pass_on_the_interpreter() {
 }
 
 /// The long checks run natively: a million `a` through all six functions (one piece, and pieces of 1, 7 and 1,000 bytes for the four hashes) and a megabyte of SHAKE128 output in pieces.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_long_checks_pass_natively() {
     let dir = package("sha3-long");
@@ -98,7 +98,7 @@ fn the_known_answers_are_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_known_answers_are_the_same_natively() {
     let dir = package("sha3-kat-native");

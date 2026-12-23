@@ -67,7 +67,7 @@ fn a_u64_prints_as_an_unsigned_number_on_every_backend() {
     let want = lf(include_str!("lib/u64_text.out"));
     let got = common::interp_named("u64_text.sq", &src, &[], &[]).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
     assert_eq!(lf(&got), want, "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("u64_text", &src, &[]).unwrap_or_else(|e| panic!("{e}"));
         let out = common::run_exe(&exe, &[]);

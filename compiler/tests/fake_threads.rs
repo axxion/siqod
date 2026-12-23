@@ -50,13 +50,13 @@ fn the_programs_print_the_same_lines_on_the_interpreter() {
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn exe_of(dir: &std::path::Path, name: &str) -> PathBuf {
     dir.join(if cfg!(windows) { format!("{name}.exe") } else { format!("{name}.bin") })
 }
 
 /// One program, built once and run `runs()` times at each number of threads: the failures (status, lines, a hang), as text.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn run_program(name: &str, want: &str) -> Vec<String> {
     let dir = common::scratch(&format!("fakethr-native-{name}"));
     std::fs::copy(source(name), dir.join(format!("{name}.sq"))).unwrap();
@@ -80,7 +80,7 @@ fn run_program(name: &str, want: &str) -> Vec<String> {
     failures
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_fakes_hold_with_one_two_four_and_eight_threads() {
     let all = common::parallel(&PROGRAMS, |(name, want)| run_program(name, want));
@@ -90,7 +90,7 @@ fn the_fakes_hold_with_one_two_four_and_eight_threads() {
 
 /// The trap corpus' server (`net.fake`, a listener, a handler that traps, `task.scope`) with a pool of 4 threads: one trap report,
 /// the trap's message, no `invalid memory access`, no hang.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_server_of_the_trap_corpus_ends_with_its_one_trap_with_a_pool() {
     let name = "p21_server_handler_traps";
@@ -122,7 +122,7 @@ fn the_server_of_the_trap_corpus_ends_with_its_one_trap_with_a_pool() {
 /// by another thread before it parked was never woken (`task.sys_unpark` found it not waiting and dropped the wake): about 13 of 100 runs
 /// hung with 8 threads on Windows, 3 of 60 ended in `deadlock: every task is waiting` on Linux. `SIQ_FAKE_RUNS` (30) sets the runs at 8 threads,
 /// a half at 4 and a third at 2; a run is 30 seconds at most and the test stops after five failures, so a hang costs a bounded time.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_split_connection_over_the_fake_network_never_loses_a_wake_with_threads() {
     let name = "ws_split";

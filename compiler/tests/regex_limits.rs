@@ -42,7 +42,7 @@ fn nothing_overflows_the_stack_on_the_interpreter() {
     let got = common::interp_named("regex_limits.sq", &lf(SRC), &[], &[]).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
     assert_eq!(lf(&got), lf(WANT));
 }
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn nothing_overflows_the_stack_natively() {
     let exe = common::build_exe("regex_limits", &lf(SRC), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));

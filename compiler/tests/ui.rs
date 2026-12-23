@@ -42,7 +42,7 @@ fn the_unit_tests_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_gallery_is_the_same_natively() {
     let dir = package("ui-native");
@@ -84,7 +84,7 @@ fn the_interface_font_is_the_font_files() {
 
 /// The interface font is linked into the programs that use `std.ui` and into no other: a program that prints and one that draws with `gfx.Font.default()` do not carry it,
 /// and one that opens a `Ui` does (the data is a function of its module, which a program that does not call it does not link).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn only_a_program_that_uses_the_ui_carries_the_interface_font() {
     let text = std::fs::read_to_string(common::root().join("compiler/std/ui_font.sq")).unwrap();
@@ -111,7 +111,7 @@ fn only_a_program_that_uses_the_ui_carries_the_interface_font() {
 
 /// A program that opens a `ui.Ui.lean` carries the Regular face and neither SemiBold nor the Hebrew face (9.750: the image of a program for a kernel of its own is 90 KB smaller), one that opens
 /// a `ui.Ui.new` carries all three.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_lean_ui_carries_one_face() {
     let text = std::fs::read_to_string(common::root().join("compiler/std/ui_font.sq")).unwrap();
@@ -142,7 +142,7 @@ fn a_lean_ui_carries_one_face() {
 
 /// The lint (`std.ui_lint`, 5.6f10) finds no error on any scene of the gallery in any theme, and `siq ui check` runs it the way a model does: it builds the program, runs it
 /// with `lint`, prints one line a finding and exits 0 when there is no error (the scenes show every state and so carry warnings: two primary buttons, six type sizes).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_gallery_passes_the_lint() {
     let dir = package("ui-lint");
@@ -183,7 +183,7 @@ fn the_toolkit_builds_without_an_operating_system() {
 
 /// The Regular face a `ui.Ui.lean` program carries (deflated text, a small inflater of `std.ui_font`: the image of a program for a kernel of its own is about 40 KB smaller than with the Base64 of the
 /// whole face) is the face of `ui.Ui.new`: every letter of the subset has the same advance and the same picture (9.785).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_deflated_lean_face_is_the_regular_face() {
     let dir = common::scratch("ui-lean-face");

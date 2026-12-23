@@ -22,7 +22,7 @@ fn the_interpreter_answers_alike() {
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_native_code_answers_alike() {
     for flags in [vec![], vec!["--check-leaks"], vec!["--no-opt"]] {

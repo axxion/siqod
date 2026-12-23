@@ -19,7 +19,7 @@ fn the_lines_are_the_same_on_the_interpreter_natively_and_on_wasm() {
     let o = common::siq_in(&dir, &["run", "main.sq"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert_eq!(o.stdout.replace("\r\n", "\n"), want(), "interpreter");
-    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos"))) {
+    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))) {
         let exe = dir.join(if cfg!(windows) { "main.exe" } else { "main" });
         let b = common::siq_in(&dir, &["build", "main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
         assert_eq!(b.status, 0, "{}", b.stderr);

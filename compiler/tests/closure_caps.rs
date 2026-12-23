@@ -23,7 +23,7 @@ fn the_interpreter_prints_the_recorded_lines() {
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn native_code_prints_them_on_every_number_of_threads() {
     for (tag, flags) in [("opt", vec!["--check-leaks"]), ("noopt", vec!["--no-opt", "--check-leaks"])] {
@@ -41,7 +41,7 @@ fn first_error(stderr: &str) -> String {
     stderr.lines().find(|l| l.starts_with("error")).unwrap_or("").to_string()
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_trap_in_the_closure_ends_the_program_the_same_way() {
     let mut seen: Vec<(String, i32, String, String)> = vec![];

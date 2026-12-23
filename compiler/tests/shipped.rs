@@ -42,7 +42,7 @@ fn on_targets(name: &str, src: &str, want: &str, wasm: bool) {
     let want = lf(want);
     let interp = common::interp_named(&format!("{name}.sq"), &src, &[], &[]).unwrap_or_else(|e| panic!("{name}: the interpreter trapped: {e}"));
     assert_eq!(lf(&interp), want, "{name}: interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe(name, &src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{name}: {e}"));
         let out = common::run_exe(&exe, &[]);
@@ -145,7 +145,7 @@ fn user_directories_are_made_where_the_system_keeps_them() {
         format!("{h}/.local/share/my-game true\n{h}/.config/my-game true\n{h}/.cache/my-game true\ntrue\n")
     };
     assert_eq!(interp, want, "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("dirs", &src, &["--check-leaks"]).unwrap();
         let mut c = Command::new(&exe);
@@ -217,7 +217,7 @@ fn a_failing_assert_says_what_was_compared() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!((o.status, lf(&o.stdout).as_str()), (101, "before\n"));
     assert!(lf(&o.stderr).starts_with(want), "{}", o.stderr);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("assert_main", &src, &["--check-leaks"]).unwrap();
         let out = common::run_exe(&exe, &[]);
@@ -312,7 +312,7 @@ fn check_reports_unknown_names_in_tests_of_every_kind_of_file() {
 
 /// The interpreter and the native executable (a program that needs sockets of the system: the wasm module has none, E0218). Where the
 /// system gives no sockets the program prints a line with `: skipped` and the test passes without comparing.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn on_sockets(name: &str, src: &str, want: &str) {
     let src = lf(src);
     let interp = common::interp_named(&format!("{name}.sq"), &src, &[], &[]).unwrap_or_else(|e| panic!("{name}: the interpreter trapped: {e}"));
@@ -330,7 +330,7 @@ fn on_sockets(name: &str, src: &str, want: &str) {
 }
 
 /// The native executable only (a program that calls C: the interpreter stops at the call, the wasm module has no raw memory).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn on_native(name: &str, src: &str, want: &str) {
     let src = lf(src);
     let exe = common::build_exe(name, &src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -356,7 +356,7 @@ fn netplay_over_a_fake_steam_is_the_same_on_every_target() {
 
 /// 5.12f: the real backend without Steam: a library that is not there, and a library that is there without the Steam functions, are `Err` values
 /// (never a trap, never a failed start), and the messages say what to do.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_missing_steam_library_is_an_error_value() {
     on_native("steam_missing", include_str!("shipped/steam_missing.sq"), include_str!("shipped/steam_missing.out"));
@@ -364,14 +364,14 @@ fn a_missing_steam_library_is_an_error_value() {
 
 /// 5.12e: public UDP: echo, timeouts, many datagrams, addresses, broadcast and multicast where the system lets them through, under tasks;
 /// C36: the same lines on the interpreter.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn udp_sockets_on_the_loopback_interface() {
     on_sockets("udp_loopback", include_str!("shipped/udp_loopback.sq"), include_str!("shipped/udp_loopback.out"));
 }
 
 /// 5.12e: the same netplay exchange over real UDP sockets, plain and encrypted; C36: on the interpreter too (`netplay.udp`).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn netplay_over_real_udp_on_the_loopback_interface() {
     on_sockets("netplay_udp", include_str!("shipped/netplay_udp.sq"), include_str!("shipped/netplay_udp.out"));
@@ -379,7 +379,7 @@ fn netplay_over_real_udp_on_the_loopback_interface() {
 
 /// C36: two tasks of one program exchange datagrams (waiting in the scheduler, a limit on the size, errors as values, IPv6 where there
 /// is a loopback): the same lines on the interpreter and natively.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn udp_between_tasks_on_the_interpreter_and_natively() {
     on_sockets("udp_tasks", include_str!("lib/udp_tasks.sq"), include_str!("lib/udp_tasks.out"));

@@ -98,7 +98,7 @@ fn lsp_inputs(iters: usize) -> Vec<(String, Vec<u8>)> {
         out.push((format!("corpus-{}", f.file_name().unwrap().to_string_lossy()), std::fs::read(&f).unwrap()));
     }
     for i in 0..iters {
-        let program = String::from_utf8_lossy(rng.pick(&seeds)).to_string();
+        let program = String::from_utf8_lossy(rng.pick::<Vec<u8>>(&seeds)).to_string();
         let lossy = |b: Vec<u8>| String::from_utf8_lossy(&b).to_string();
         let bytes: Vec<u8> = match i % 4 {
             // a program broken by mutation, asked about at places that are often in the middle of something

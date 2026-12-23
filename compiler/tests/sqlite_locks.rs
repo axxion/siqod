@@ -38,7 +38,7 @@ fn the_writer_takes_and_respects_the_locks_on_a_memory_disk() {
     let o = common::siq_in(&pkg, &["run", "src/rwlocks.sq"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert_eq!(o.stdout.replace("\r\n", "\n"), want(), "the interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = pkg.join(format!("rwl{EXE}"));
         let b = common::siq_in(&pkg, &["build", "src/rwlocks.sq", "-o", &exe.to_string_lossy()]);
@@ -63,7 +63,7 @@ fn python() -> Option<String> {
 
 /// Python's `sqlite3` as the second process: its read transaction makes our commit busy, its write transaction our begin, our reserved lock its `BEGIN IMMEDIATE`, its
 /// exclusive transaction our reads; a second writer of ours in another process; Python's integrity check of the file at the end.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_writer_and_stock_sqlite_share_one_file() {
     let Some(py) = python() else {

@@ -4,7 +4,7 @@
 //! least one allocation a call (measured on the program with the bound left out). A refusal that does not allocate, or an acceptance that
 //! does, is a hole in the proof.
 
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

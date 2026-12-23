@@ -26,7 +26,7 @@ fn the_interpreter_does_not_take_signals() {
     assert_eq!(out, "cannot take signals: signals need a native build (`siq build`) for Windows, Linux or macOS\n");
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 mod native {
     use super::*;
     use std::process::Command;

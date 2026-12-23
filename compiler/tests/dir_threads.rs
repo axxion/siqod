@@ -17,7 +17,7 @@ fn listings_on_the_interpreter_do_not_mix() {
     assert_eq!(lf(&got), WANT);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn listings_natively_do_not_mix_whatever_the_number_of_threads() {
     let exe = common::build_exe("dir_threads", &lf(SRC), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));

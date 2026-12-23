@@ -34,7 +34,7 @@ fn examples_check() {
 }
 
 /// 6.1r: every example that is a program of its own (a `fn main`, not `errors.sq`) builds natively, not only checks.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn examples_build_natively() {
     let dir = common::root().join("examples");
@@ -93,7 +93,7 @@ fn example_packages_check_and_pass_their_tests() {
 }
 
 /// Every package builds natively, and the ones that need no network do their work: the commands of their READMEs.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn example_packages_run_natively() {
     let exe = if cfg!(windows) { "app.exe" } else { "app" };

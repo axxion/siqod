@@ -5,7 +5,7 @@
 //! and as native code with the default switches and with every speed switch the tool compares (`SIQ_VECX`, `SIQ_TAIL`, `SIQ_IV`,
 //! `--flat-lists`), so a switch that changes a result is found here and not in a table of counts.
 
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

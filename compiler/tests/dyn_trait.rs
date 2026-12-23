@@ -58,7 +58,7 @@ fn dyn_programs_print_the_same_on_every_backend() {
         assert_eq!(lf(&got), want, "{name}: interpreter");
         let got = common::interp_named(&format!("{name}.sq"), &src, &[], &["--no-opt"]).unwrap_or_else(|e| panic!("{name}: the interpreter trapped: {e}"));
         assert_eq!(lf(&got), want, "{name}: interpreter --no-opt");
-        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
         for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"]] {
             let exe = common::build_exe(name, &src, &flags).unwrap_or_else(|e| panic!("{name} {flags:?}: {e}"));
             for threads in ["1", "2", "8"] {
@@ -87,7 +87,7 @@ fn a_dyn_made_in_a_generic_function_has_every_type_it_is_instantiated_with() {
     let src = "trait Tag {\n    fn tag(self) -> Str\n}\nstruct A {}\nstruct B {}\nstruct Wrap[T] { inner: T }\nimpl Tag for A {\n    fn tag(self) -> Str { \"a\" }\n}\nimpl Tag for B {\n    fn tag(self) -> Str { \"b\" }\n}\nimpl[T: Tag] Tag for Wrap[T] {\n    fn tag(self) -> Str { \"w\" + self.inner.tag() }\n}\nfn boxed[T: Tag + Send](x: T) -> dyn Tag {\n    x.to[dyn Tag]()\n}\nfn twice[T: Tag + Send](x: T) -> dyn Tag {\n    boxed(Wrap { inner: x })\n}\nfn main() {\n    let xs: List[dyn Tag] = [boxed(A {}), twice(B {}), twice(twice(A {}))]\n    for x in xs {\n        print(x.tag())\n    }\n}\n";
     let want = "a\nwb\nwwa\n";
     assert_eq!(lf(&common::interp_named("generic_dyn.sq", src, &[], &[]).unwrap()), want);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("generic-dyn", src, &["--check-leaks"]).unwrap();
         let out = common::run_exe(&exe, &[]);

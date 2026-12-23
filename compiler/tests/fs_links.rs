@@ -52,7 +52,7 @@ impl Drop for Unlink {
 
 const ASK: &str = "use std.env\nuse std.fs\nuse std.io\n\npub fn main() !env !fs !io {\n    for p in env.args() {\n        match fs.is_link(p) {\n            ok(true) => io.print(\"{p} link\")\n            ok(false) => io.print(\"{p} plain\")\n            err(fs.Err.NotFound(_)) => io.print(\"{p} missing\")\n            err(e) => io.print(\"{p} error {e}\")\n        }\n    }\n}\n";
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn is_link_tells_a_link_from_what_it_points_to() {
     let dir = common::scratch("fs-links");
@@ -136,7 +136,7 @@ const WITHIN: &str = "use std.env\nuse std.fs\nuse std.io\n\npub fn main() !env 
 
 /// 9.297: `fs.join_within_real` refuses a name that has a link below the root (a symbolic link, a junction on Windows), whatever it points
 /// to, and a link that dangles, and lets what is not there pass; names the text refuses are refused before the disk is asked.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn join_within_real_refuses_a_link_below_the_root() {
     let dir = common::scratch("fs-within");

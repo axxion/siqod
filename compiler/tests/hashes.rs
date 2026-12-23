@@ -70,7 +70,7 @@ fn python_agrees_with_the_expected_lines() {
     eprintln!("skipped: no Python with the cryptography package");
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_answers_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("hashes-native");
@@ -87,7 +87,7 @@ fn the_answers_are_the_same_natively_for_every_number_of_threads() {
 
 /// `crypto.use_hardware` reaches the instructions: `true false true` where the CPU has the SHA instructions (x86-64 natively), else `false false false`. A call with constant
 /// arguments must stay a call (compile-time evaluation once turned it into a constant, and the switch did nothing).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_switch_of_the_sha_instructions_works() {
     let dir = package("hashes-switch");

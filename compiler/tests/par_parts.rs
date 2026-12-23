@@ -20,7 +20,7 @@ fn the_interpreter_prints_the_recorded_bits() {
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn native_code_prints_the_recorded_bits_on_every_number_of_threads() {
     let exe = common::build_exe("cut", &lf(SRC), &["--check-leaks"]).expect("it builds");

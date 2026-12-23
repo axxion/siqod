@@ -45,7 +45,7 @@ fn the_headless_run_gives_the_recorded_lines_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_headless_run_gives_the_recorded_lines_natively_and_writes_png_frames() {
     let dir = common::scratch("platformer-native");
@@ -71,7 +71,7 @@ fn the_headless_run_gives_the_recorded_lines_natively_and_writes_png_frames() {
 /// The art of `sprites.sq` (the hero's rig and the tiles, baked by `std.art`, drawn with `std.sprite`): a native program bakes it (the interpreter would take
 /// minutes) and prints the CRCs of the baked planes and of the frames, the same on every run; the plain headless run above keeps its own CRCs, the art
 /// changes only the drawing.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_art_bakes_and_draws_the_recorded_frames_natively() {
     let dir = common::scratch("platformer-art");
@@ -95,7 +95,7 @@ fn the_art_bakes_and_draws_the_recorded_frames_natively() {
 /// The level lit by `std.light` (`src/light_headless.sq`: a dusk, a flickering light on each torch in view, a small gold one on each coin, the frame's planes
 /// lit on all cores): the CRCs of the lit frames are the recorded ones, the same on every run and with one thread as with many (the bands of a frame are
 /// joined in order), and the lit frames are not the plain art frames. Native only: the interpreter would take minutes to bake the hero.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_lit_level_gives_the_recorded_frames_natively_on_any_number_of_threads() {
     let dir = common::scratch("platformer-lit");

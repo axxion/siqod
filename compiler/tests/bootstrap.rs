@@ -2,7 +2,7 @@
 //! target, and stage 2 compiles it again (stage 3) into the same bytes; `bootstrap/bootstrap.sh`
 //! (`bootstrap.ps1` on Windows) does the same from a seed and installs the result.
 
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

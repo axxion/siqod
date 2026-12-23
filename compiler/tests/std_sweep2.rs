@@ -39,7 +39,7 @@ fn every_fixed_function_answers_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn every_fixed_function_answers_natively() {
     let dir = package("std-sweep2-native");
@@ -82,7 +82,7 @@ fn the_calls_that_still_trap_end_the_program_with_the_same_message_on_both() {
     let dir = package("std-sweep2-traps");
     let none = common::siq_in(&dir, &["run", "src/traps.sq", "0"]);
     assert_eq!((none.status, none.stdout.as_str()), (0, "no trap\n"));
-    let native = cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")));
+    let native = cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))));
     let exe = dir.join(if cfg!(windows) { "traps.exe" } else { "traps" });
     if native {
         let o = common::siq_in(&dir, &["build", "src/traps.sq", "-o", &exe.to_string_lossy()]);

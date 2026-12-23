@@ -41,7 +41,7 @@ fn the_writes_answer_alike_on_the_interpreter() {
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_writes_answer_alike_natively() {
     for flags in [vec!["--check-leaks"], vec!["--no-opt"]] {
@@ -65,7 +65,7 @@ fn the_writes_answer_alike_on_wasm() {
     assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), lf(WANT), "wasm: {}", String::from_utf8_lossy(&out.stderr));
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_write_out_of_range_traps_with_the_message_of_the_index() {
     let want = "index 2 out of bounds for length 2";
@@ -80,7 +80,7 @@ fn a_write_out_of_range_traps_with_the_message_of_the_index() {
 }
 
 /// The allocations of each bench, by name, from `siq bench --json`.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn allocs(json: &str) -> Vec<(String, f64)> {
     let mut out = vec![];
     for part in json.split("{\"name\":\"").skip(1) {
@@ -92,7 +92,7 @@ fn allocs(json: &str) -> Vec<(String, f64)> {
 }
 
 /// A thousand writes of a field made a thousand copies of the element (or of the struct that holds it); now they make none.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_writes_allocate_nothing() {
     let dir = common::program("inplace_fields_bench.sq", &lf(BENCH));

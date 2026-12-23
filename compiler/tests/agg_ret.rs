@@ -5,7 +5,7 @@
 
 mod common;
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn run_with(flags: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> Result<String, String> {
     let src = include_str!("lib/agg_ret.sq");
     let dir = common::program("agg-ret.sq", src);
@@ -27,7 +27,7 @@ fn run_with(flags: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> Result<String, 
     Ok(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"))
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn every_shape_gives_the_interpreters_answers() {
     let want = common::interp(include_str!("lib/agg_ret.sq")).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
@@ -43,7 +43,7 @@ fn every_shape_gives_the_interpreters_answers() {
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_swapped_return_register_is_caught() {
     let want = common::interp(include_str!("lib/agg_ret.sq")).unwrap();

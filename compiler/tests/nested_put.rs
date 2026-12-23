@@ -28,7 +28,7 @@ fn the_nested_stores_answer_alike_on_the_interpreter() {
     assert_eq!(lf(&got), lf(WANT));
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_nested_stores_answer_alike_natively() {
     for flags in [vec!["--check-leaks"], vec!["--no-opt"]] {
@@ -40,7 +40,7 @@ fn the_nested_stores_answer_alike_natively() {
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_nested_store_out_of_range_traps_with_the_message_of_the_index_that_is_out() {
     for (name, src, want) in [("nested_put_trap_i", TRAP_I, "index 5 out of bounds for length 2"), ("nested_put_trap_k", TRAP_K, "index 7 out of bounds for length 2"),
@@ -71,7 +71,7 @@ fn constant_cells_answer_alike_on_the_interpreter() {
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn constant_cells_answer_alike_natively() {
     for flags in [vec![], vec!["--check-leaks"], vec!["--no-opt"]] {

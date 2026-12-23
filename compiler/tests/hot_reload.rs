@@ -115,7 +115,7 @@ fn run_watch_checks_its_options() {
 }
 
 /// The window demo reloads its files: the hidden window rewrites `color.txt` at frame 3 and says which file it read again (where a display is there).
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_window_demo_reloads_its_files() {
     // Windows, and the Mac when asked for (`SIQ_WINDOW_TESTS=1`: the window is hidden, but it belongs to the logged-in session; with none the program says `no window`).

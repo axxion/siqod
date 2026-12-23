@@ -2,7 +2,7 @@
 //! device (Linux without Mesa's drivers, a Mac) prints `skip: REASON` and the test passes with a note: these tests never fail for want of Vulkan. Where a device exists the
 //! program checks what the specification guarantees of every device, submits an empty command buffer to its queue, and draws the scenes of `tests/vulkan/src/compare.sq` on `gpu.soft`
 //! and on the device with the SPIR-V that `siq shader` writes for the same functions, comparing the images against a tolerance stated for each scene.
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

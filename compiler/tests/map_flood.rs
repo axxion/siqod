@@ -19,7 +19,7 @@ fn colliding_keys_on_the_interpreter() {
     assert_eq!(common::interp_named("t.sq", src, &[], &[]).unwrap(), WANT);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn colliding_keys_natively() {
     let path = common::build_exe("t", &source(), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));

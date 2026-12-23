@@ -20,7 +20,7 @@ fn interp(name: &str, want: &str) {
     assert_eq!(common::interp_named("t.sq", src, &[], &[]).unwrap(), want);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn native(name: &str, want: &str) {
     let path = common::build_exe("t", &source(name), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
     let out = common::run_exe(&path, &[]);
@@ -39,13 +39,13 @@ fn map_ranges_on_the_interpreter() {
     interp("range.sq", RANGE);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn map_of_natively() {
     native("of.sq", OF);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn map_ranges_natively() {
     native("range.sq", RANGE);

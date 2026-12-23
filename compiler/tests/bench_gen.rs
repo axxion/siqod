@@ -41,7 +41,7 @@ fn reference_solutions_pass_every_case() {
 
 /// The same references compiled to native executables (with leak checks)
 /// give the same output on every case.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn reference_solutions_run_natively() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../bench/gen");
@@ -96,7 +96,7 @@ fn large_references_check_and_build_natively() {
         };
         let o = common::siq_in(&dir, &with(vec!["check".to_string()]).iter().map(String::as_str).collect::<Vec<_>>());
         assert!(o.status == 0 && !o.stderr.contains("warning"), "{name}: {}{}", o.stdout, o.stderr);
-        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
         {
             let exe = work.join(format!("{name}{}", if cfg!(windows) { ".exe" } else { "" }));
             let o = common::siq_in(&dir, &with(vec!["build".to_string()]).iter().map(String::as_str).chain(["-o", &exe.to_string_lossy()]).collect::<Vec<_>>());

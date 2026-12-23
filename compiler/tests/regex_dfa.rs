@@ -36,7 +36,7 @@ fn the_dfa_and_the_other_matchers_answer_alike_on_the_interpreter() {
     assert_eq!(lf(&got), WANT);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_dfa_and_the_other_matchers_answer_alike_natively() {
     let exe = common::build_exe("regex_dfa", &lf(SRC), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));

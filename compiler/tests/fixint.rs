@@ -99,7 +99,7 @@ fn python_writes_the_expected_files() {
     assert!(o.status.success(), "{}", common::text(&o.stdout));
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn build(dir: &Path, src: &str, name: &str) -> PathBuf {
     let exe = dir.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
     let o = common::siq_in(dir, &["build", src, "-o", &exe.to_string_lossy(), "--check-leaks"]);
@@ -107,7 +107,7 @@ fn build(dir: &Path, src: &str, name: &str) -> PathBuf {
     exe
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_checker_is_the_same_natively_with_every_pair_of_the_small_widths() {
     let dir = package("fixint-native");
@@ -124,7 +124,7 @@ fn the_checker_is_the_same_natively_with_every_pair_of_the_small_widths() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_million_multiply_accumulates_are_the_python_models_natively() {
     let dir = package("fixint-mac");
@@ -269,7 +269,7 @@ fn what_traps_traps_with_the_same_message_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn what_traps_traps_with_the_same_message_natively() {
     let dir = package("fixint-traps-native");

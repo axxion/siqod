@@ -140,7 +140,7 @@ fn the_checker_changes_no_code() {
 /// The hulls of a function with loops (9.421: from the loops and not from sets, `live.sq`) are the old ones: the checker makes the intervals both ways and compares
 /// them, and the program, whose loops are of the shapes that matter (a value read only after a loop or only in an inner one, `break`, `continue`, an early
 /// `return`), prints what the interpreter does.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn loop_shapes_have_the_old_intervals_and_the_interpreters_answers() {
     let src = include_str!("lib/loop_live.sq");
@@ -184,7 +184,7 @@ fn park_checker_catches_all_six_mutants_and_passes_fuzz() {
 /// SP.6b: real compiler park-around-call (`SIQ_PARK=1`) on `g14_deque_window.sq` passes `--verify-regs`,
 /// produces the same output as `SIQ_PARK=0`, changes the generated binary (proving values were parked),
 /// respects `SIQ_PARK_LIMIT=0` (byte-identical to park off), and catches both `no_save` and `no_reload` mutants.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn park_codegen_passes_verify_regs_and_catches_mutants() {
     let g14 = common::root().join("bench/perf/gaps/g14_deque_window.sq");
@@ -226,7 +226,7 @@ fn park_codegen_passes_verify_regs_and_catches_mutants() {
 }
 
 /// SP.6b: trapping while parked values are live across a call preserves trap text, stack trace, exit code, and `--check-leaks`.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn park_trap_and_check_leaks_match_park_off() {
     let src = r#"use std.io

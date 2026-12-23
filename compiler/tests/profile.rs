@@ -3,7 +3,7 @@
 //! time per function, hot lines, callers and callees, collapsed stacks, a flame graph as SVG, a JSON, the frame times of a program that
 //! calls `prof.frame`, a profile of a program that traps, and the threads of a program that has them.
 
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

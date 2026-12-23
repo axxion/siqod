@@ -14,7 +14,7 @@ fn copy_in(name: &str) -> std::path::PathBuf {
 }
 
 fn native() -> bool {
-    cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))
+    cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))
 }
 
 fn passes(dir: &std::path::Path, file: &str, args: &[&str], want: &str) {

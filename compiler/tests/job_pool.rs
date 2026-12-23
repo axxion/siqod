@@ -18,7 +18,7 @@ fn lines(s: &str) -> String {
 }
 
 /// The program `name` built natively (with the leak check): its path.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 fn native(name: &str, src: &str) -> std::path::PathBuf {
     match common::build_exe(name, src, &["--check-leaks"]) {
         Ok(p) => p,
@@ -36,7 +36,7 @@ fn two_hundred_jobs_through_four_workers() {
     let o = common::siq_in(&dir, &["run", "many.sq"]);
     assert_eq!((o.status, lines(&o.stdout).as_str()), (0, MANY), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = native("many", &source("many"));
         for threads in [None, Some("1"), Some("4"), Some("16")] {
@@ -53,7 +53,7 @@ fn two_hundred_jobs_through_four_workers() {
 
 /// A job that cannot end holds the only worker and another job waits behind it: `poll` of both gives `none` a hundred thousand times at once,
 /// `queued` says one waits, then the jobs end in order and `close` leaves nothing queued.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn poll_never_waits_for_a_running_or_a_queued_job() {
     let exe = native("poll", &source("poll"));
@@ -70,7 +70,7 @@ fn poll_never_waits_for_a_running_or_a_queued_job() {
 
 /// A pool that runs dry again and again (3,000 jobs one after the other, then a frame loop that submits and polls) does not pile up threads
 /// (the ended workers are joined), and a `par_map` and a `spawn_thread` job after it still find threads.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_pool_that_runs_dry_again_and_again_keeps_no_slot() {
     let exe = native("churn", &source("churn"));
@@ -94,7 +94,7 @@ fn a_trap_in_a_pool_job_is_reported_once() {
     assert_eq!(o.stderr.matches("error: ").count(), 1, "{}", o.stderr);
     assert!(o.stderr.contains("index 5 out of bounds for length 2"), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = native("trap", &source("trap"));
         for threads in ["1", "4", "8"] {
@@ -136,7 +136,7 @@ fn a_job_may_submit_to_its_own_pool() {
     let o = common::siq_in(&dir, &["run", "nested.sq"]);
     assert_eq!((o.status, lines(&o.stdout).as_str()), (0, "3\n7\nclosed\n"), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = native("nested", &source("nested"));
         let o = common::run_limited(Command::new(&exe), 60);
@@ -154,7 +154,7 @@ fn waiting_tasks_and_pool_jobs_share_a_program() {
     let o = common::siq_in(&dir, &["run", "mixed.sq"]);
     assert_eq!((o.status, lines(&o.stdout).as_str()), (0, want), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = native("mixed", &source("mixed"));
         for threads in [None, Some("1"), Some("4")] {
@@ -170,7 +170,7 @@ fn waiting_tasks_and_pool_jobs_share_a_program() {
 }
 
 /// 3,000 jobs queue behind one that holds the only worker (the queue drops its taken prefix several times) and run first in, first out.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_long_queue_keeps_its_order() {
     let exe = native("long_queue", &source("long_queue"));
@@ -181,7 +181,7 @@ fn a_long_queue_keeps_its_order() {
 
 /// `par_map` has started 47 threads (`SIQ_THREADS=48`) and a pool of `job_pool_cores` gets 100 jobs that all hold: the pool takes what is left of
 /// the 64 threads (12 workers), the rest of the jobs wait, and the program does not end with `too many threads`.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_pool_of_the_cores_leaves_room_for_the_par_pool() {
     let exe = native("budget", &source("budget"));
@@ -201,7 +201,7 @@ fn a_pool_needs_no_close_to_run() {
     let o = common::siq_in(&dir, &["run", "no_close.sq"]);
     assert_eq!((o.status, lines(&o.stdout).as_str()), (0, want), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = match common::build_exe("no_close", &source("no_close"), &[]) {
             Ok(p) => p,
@@ -214,7 +214,7 @@ fn a_pool_needs_no_close_to_run() {
 }
 
 /// The example: 100 chunks of terrain on a pool while a 16 ms frame loop draws; the work of every frame stays under 16 ms (up to eight tries, stopping at the first that is clean: a machine busy with other tests can take a frame away from a run, at twice the cores in busy processes the worst frame of a run was 0.2 to 330 ms where an idle machine gives 0.2 ms, but a frame that calls the job takes 60 ms in every run), and the chunks are the same as on any target.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_frame_loop_of_the_example_stays_under_a_frame() {
     let src = std::fs::read_to_string(common::root().join("examples/chunk_queue.sq")).unwrap();

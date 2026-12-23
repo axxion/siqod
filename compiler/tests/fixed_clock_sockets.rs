@@ -36,7 +36,7 @@ fn a_time_limit_beside_a_socket_wait_comes_due_under_a_fixed_clock() {
     let want = "true\ntrue\n";
     let i = common::interp(SOURCE).unwrap();
     assert_eq!(i.replace("\r\n", "\n"), want, "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("fixed_clock_sockets", SOURCE, &[]).unwrap();
         for threads in [None, Some("4")] {

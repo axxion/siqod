@@ -35,7 +35,7 @@ fn the_same_lines_on_the_interpreter() {
     assert_eq!(lf(&got), lf(WANT));
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_same_lines_natively() {
     let exe = common::build_exe("list_pop", &lf(SRC), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
@@ -58,7 +58,7 @@ fn the_same_lines_on_wasm() {
 }
 
 /// A thousand pushes and pops of integers made a thousand pairs (one allocation of 64 bytes each); now they make none.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_pop_allocates_nothing() {
     let src = "fn run(n: Int) -> Opt[Int] {\n    var st: List[Int] = []\n    var s = 0\n    for i in 0..n {\n        st.push(i)\n        s += st.pop()?\n    }\n    some(s)\n}\nbench \"pop\" {\n    bench.black_box(run(bench.black_box(1000)))\n}\n";

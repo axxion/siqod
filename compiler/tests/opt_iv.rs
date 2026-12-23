@@ -82,7 +82,7 @@ fn exhaustive_i8_div_rem_sweep_matches_unoptimized() {
     let iv_i = common::interp_named("exh.sq", EXH_I8, &[], &["--opt=all,iv"]).unwrap();
     assert_eq!(lf(&base), lf(&iv_i), "interp mismatch on exhaustive I8 sweep");
 
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("exh_iv", EXH_I8, &["--opt=all,iv"]).unwrap();
         let out = common::run_exe(&exe, &[]);
@@ -136,7 +136,7 @@ fn collatz_iv_rewrites_div_and_threads_backedge() {
     let iv_i = common::interp_named("c.sq", COLLATZ_SMALL, &[], &["--opt=all,iv"]).unwrap();
     assert_eq!(lf(&base), lf(&iv_i));
 
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("collatz_iv", COLLATZ_SMALL, &["--opt=all,iv"]).unwrap();
         let out = common::run_exe(&exe, &[]);

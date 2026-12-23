@@ -42,7 +42,7 @@ fn a_compound_assignment_evaluates_its_place_once_on_every_backend() {
         assert_eq!(lf(&got), want, "{name}: interpreter");
         let got = common::interp_named(&format!("{name}.sq"), &src, &[], &["--no-opt"]).unwrap_or_else(|e| panic!("{name}: the interpreter trapped: {e}"));
         assert_eq!(lf(&got), want, "{name}: interpreter --no-opt");
-        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
         for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"]] {
             let exe = common::build_exe(name, &src, &flags).unwrap_or_else(|e| panic!("{name} {flags:?}: {e}"));
             for threads in ["1", "2", "8"] {

@@ -43,7 +43,7 @@ fn both(name: &str, threads: &[&str]) -> String {
     let interp = common::interp_named(&format!("{name}.sq"), &src, &[], &[]).unwrap_or_else(|e| panic!("{name}: the interpreter trapped: {e}"));
     let interp = lf(&interp);
     check_recorded(name, &interp);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe(name, &src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{name}: {e}"));
         for t in threads {
@@ -165,7 +165,7 @@ fn other_tools_accept_the_certificate() {
 }
 
 /// `task.read_line_within`: lines fed through a pipe with pauses, one of them in two pieces, and a last one without a newline.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_task_waiting_on_standard_input_does_not_stop_the_others() {
     let exe = common::build_exe("stdin", &source("stdin"), &["--check-leaks"]).unwrap();

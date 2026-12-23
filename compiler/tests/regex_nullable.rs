@@ -48,7 +48,7 @@ fn the_sweep_is_the_recorded_one_on_the_interpreter() {
     assert_eq!(digest_of(&got), DIGEST);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_sweep_is_the_recorded_one_natively() {
     let exe = common::build_exe("regex_nullable", &lf(SRC), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
@@ -115,7 +115,7 @@ fn a_loop_inside_a_loop_over_empty_bodies_keeps_the_groups_of_its_last_iteration
     assert_eq!(lf(&got), F006_WANT);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_loop_inside_a_loop_over_empty_bodies_keeps_the_groups_of_its_last_iteration_natively() {
     let exe = common::build_exe("regex_f006", F006_SRC, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));

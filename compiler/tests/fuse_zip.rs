@@ -16,7 +16,7 @@ fn the_fused_zip_chains_print_what_the_calls_printed_on_the_interpreter() {
     assert_eq!(lf(&got), lf(WANT));
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_fused_zip_chains_print_what_the_calls_printed_natively() {
     for flags in [vec!["--check-leaks"], vec!["--no-opt"]] {

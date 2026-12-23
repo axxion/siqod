@@ -19,7 +19,7 @@ fn the_first_hundred_thousand_agree_with_the_exact_oracle_on_the_interpreter() {
     assert_eq!(out.lines().collect::<Vec<_>>(), vec![expected()[0].as_str()]);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_million_inputs_agree_with_the_exact_oracle_in_native_code() {
     let src = source().replace("const BATCHES = 1", "const BATCHES = 10");

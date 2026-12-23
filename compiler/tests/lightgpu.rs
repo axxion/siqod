@@ -2,7 +2,7 @@
 //! with a fire and fog, night with two lamps, cloud, rain, snow, wet ground in the look `art.flat()`; the pixel look and gouache in the same weathers; `zoom`, `checker`; the snow at other thirds of a second and seeds) by the CPU path (`light.render_serial`), by the shader as closures on `gpu.soft` (every channel within 3 of
 //! 255 but for 0.1% of the channels of the pixel and gouache looks, on every target: both are deterministic) and, where a Vulkan device exists, by the same shader as SPIR-V (`siq shader`) on it, compared with `gpu.soft` (within 2 but for 0.2% of the channels), and
 //! the time of a frame of 1280 by 720 is printed. A machine without a Vulkan loader or device prints `skip: REASON` for that half and the test passes with a note.
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

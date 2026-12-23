@@ -174,7 +174,7 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_bindings_of_the_c_runtime_are_called_natively() {
     let os = if cfg!(windows) {
@@ -212,7 +212,7 @@ fn the_reader_is_the_same_on_the_interpreter_natively_and_on_wasm() {
     assert_eq!((o.status, o.stderr.as_str()), (0, ""));
     assert_eq!(lf(&o.stdout), portable_lines(), "interpreter");
     let work = common::scratch("cheader-portable");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = work.join(if cfg!(windows) { "portable.exe" } else { "portable" });
         let o = common::siq_in(&d, &["build", "portable.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);

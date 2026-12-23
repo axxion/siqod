@@ -233,7 +233,7 @@ fn check(prog: &str, script: &str, extra: &[&str], want: &str) {
     let want = expected(want);
     let dir = package(&format!("httpsrv-{prog}-{}", script.trim_end_matches(".py")));
     assert_text(&raw_run(py, &dir, &How::Interpreter, prog, script, extra), &want, "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = build(&dir, prog);
         for threads in ["1", "2", "8"] {
@@ -333,7 +333,7 @@ fn the_client_refuses_a_head_that_is_not_strict() {
         format!("{}--\n{}", common::text(&o.stdout), common::text(theirs.as_bytes()))
     };
     assert_text(&run(&How::Interpreter, "interpreter"), &want, "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = build(&dir, "smuggle_client");
         for threads in ["1", "8"] {
@@ -354,7 +354,7 @@ fn a_body_past_the_default_limit_is_refused_without_buffering() {
     let want = expected("bodylimit.txt");
     let (out, _) = raw_run_peak(py, &dir, &How::Interpreter, "srv", "raw_bodylimit.py", &["20"]);
     assert_text(&out, &want, "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = build(&dir, "srv");
         for threads in ["1", "8"] {
@@ -407,7 +407,7 @@ fn a_body_of_200_mb_passes_through_a_small_server() {
     let dir = package("httpsrv-big");
     let (out, _) = raw_run_peak(py, &dir, &How::Interpreter, "stream", "raw_big.py", &["8"]);
     assert_text(&out, &big_expected(8), "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = build(&dir, "stream");
         for threads in ["1", "8"] {

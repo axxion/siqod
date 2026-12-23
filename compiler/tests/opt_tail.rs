@@ -51,7 +51,7 @@ fn fibcalls_dead_arg_and_acc_loop_verified() {
     let tail_i = common::interp_named("t.sq", FIBCALLS, &[], &["--opt=all,tail"]).unwrap();
     assert_eq!(lf(&base), lf(&tail_i));
 
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = common::build_exe("fibcalls_tail", FIBCALLS, &["--opt=all,tail"]).unwrap();
         let out = common::run_exe(&exe, &[]);
@@ -92,7 +92,7 @@ fn main() {
     assert_eq!(r_off.status, r_on.status);
     assert_eq!(lf(&r_off.stderr), lf(&r_on.stderr), "interp trap mismatch");
 
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let e_off = common::build_exe("boom_off", src, &["--opt=all"]).unwrap();
         let e_on = common::build_exe("boom_on", src, &["--opt=all,tail"]).unwrap();
@@ -126,7 +126,7 @@ fn main() {
     assert_eq!(lf(&r_off.stderr), lf(&r_on.stderr), "trapping direct tail call must preserve stack frames");
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn trap_free_direct_tail_call_runs_one_million_deep() {
     let src = r#"

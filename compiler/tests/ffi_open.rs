@@ -1,7 +1,7 @@
 //! `std.ffi` (5.9g0, P3 and P4): a library and a symbol found at run time (`ffi.open`, `lib.symbol`, called through a `@fnptr`
 //! function), a library or symbol that is not there as a value, and a C union as a byte image (`ffi.Image`). Native programs only:
 //! the interpreter cannot call C and `wasm` refuses raw memory.
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

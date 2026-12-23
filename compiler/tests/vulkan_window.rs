@@ -2,7 +2,7 @@
 //! window, a lit cube spinning (drawn straight into its images, no blit; the frames are read back from the swap chain), a resize of the window in the middle (the swap chain is rebuilt and has the new size), the pictures drawn on the device compared with `gpu.soft` at 2/255,
 //! and the compositor's picture of the window (`PrintWindow`) checked for the background at the corners and the cube in the middle. A machine without a Vulkan loader, a device that can
 //! present, or a desktop (a Linux or macOS machine, a service session, CI) prints `skip: REASON` and the test passes with a note: it never fails for want of Vulkan or a window.
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

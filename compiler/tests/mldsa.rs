@@ -183,7 +183,7 @@ const SKIPPED: &[(&str, u32)] = &[
     ("acvp ML-DSA-sigVer-FIPS204 ML-DSA-87 preHash with SHA2-512/256", 2),
 ];
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_vector_files_pass_natively_or_are_skipped_with_a_message() {
     let dir = package("mldsa-vectors");
@@ -270,7 +270,7 @@ fn the_known_answers_are_the_same_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_known_answers_are_the_same_natively() {
     let dir = package("mldsa-kat-native");
@@ -431,7 +431,7 @@ fn run_ok(cmd: &mut Command, what: &str) {
 
 /// ML-DSA-44, -65 and -87 against OpenSSL, both ways, with the deterministic and the hedged variant and with and without a context: the key of a seed (the public key as OpenSSL writes it), a signature
 /// made here is verified by OpenSSL, a signature made by OpenSSL is verified here, and the deterministic signatures of the two are the same bytes.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn interop_with_openssl() {
     let Some(openssl) = openssl() else {

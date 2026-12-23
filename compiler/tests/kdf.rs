@@ -72,7 +72,7 @@ fn python_agrees_with_the_expected_lines() {
     eprintln!("skipped: no Python with hashlib.scrypt");
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_answers_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("kdf-native");

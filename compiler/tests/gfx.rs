@@ -120,7 +120,7 @@ fn the_bundled_font_is_the_font_file() {
     assert!(ttf.len() < 60_000, "{}", ttf.len());
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_scenes_are_the_same_natively() {
     let dir = package("gfx-native");
@@ -202,7 +202,7 @@ fn the_scenes_are_the_same_on_linux_arm64() {
 
 /// `siq ui bench` builds a program natively and runs it: the report of `bench/ui/gfx_scenes.sq` (on a small surface) is
 /// its output, one line for each scene with its strips and compositing times.
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn ui_bench_builds_a_program_and_runs_it() {
     let dir = common::scratch("gfx-bench");

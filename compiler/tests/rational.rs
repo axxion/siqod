@@ -81,7 +81,7 @@ fn the_laws_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_fractions_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("rational-native");
@@ -138,7 +138,7 @@ fn a_division_by_zero_stops_the_program() {
         let o = common::siq_in(&dir, &["run", &format!("src/{file}.sq")]);
         assert_ne!(o.status, 0, "{file} on the interpreter");
         assert!(o.stderr.contains("rational: division by zero"), "{file}: {}", o.stderr);
-        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
         {
             let exe = dir.join(if cfg!(windows) { format!("{file}.exe") } else { file.to_string() });
             let o = common::siq_in(&dir, &["build", &format!("src/{file}.sq"), "-o", &exe.to_string_lossy()]);

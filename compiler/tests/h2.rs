@@ -283,7 +283,7 @@ fn our_client_and_server_agree_with_node_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn our_client_and_server_agree_with_node_natively_for_every_number_of_threads() {
     let Some(node) = node() else {
@@ -308,7 +308,7 @@ fn our_server_answers_a_raw_peer_and_refuses_what_the_rfc_forbids() {
     let dir = package("h2-raw-interp");
     assert_text(&raw_run(py, &dir, &How::Interpreter), &expected("peer_srv.txt"), "interpreter");
     let _ = std::fs::remove_dir_all(&dir);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let dir = package("h2-raw-native");
         let exe = build(&dir, "srv", None);
@@ -349,7 +349,7 @@ fn websocket_over_http2_agrees_with_node_on_the_interpreter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn websocket_over_http2_agrees_with_node_natively_for_every_number_of_threads() {
     let Some(node) = node_connect() else {
@@ -374,7 +374,7 @@ fn our_server_speaks_websocket_over_http2_to_a_raw_peer() {
     let dir = package("h2ws-raw-interp");
     assert_text(&raw_run_of(py, &dir, &How::Interpreter, "wssrv", "wspeer.py"), &expected("wspeer.txt"), "interpreter");
     let _ = std::fs::remove_dir_all(&dir);
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let dir = package("h2ws-raw-native");
         let exe = build(&dir, "wssrv", None);
@@ -405,7 +405,7 @@ fn requests_the_server_did_not_process_go_again_on_a_new_connection() {
     let (out, rest) = goaway_run(py, &dir, &How::Interpreter);
     assert_text(&out, &expected("goaway.txt"), "the client on the interpreter");
     assert_text(&rest, &expected("goaway_srv.txt"), "the server's log, the interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = build(&dir, "goaway", None);
         for threads in ["1", "2", "8"] {
@@ -425,7 +425,7 @@ fn websocket_over_http2_in_one_program_prints_the_same_lines_everywhere() {
     let certs = dir.join("certs");
     let args: Vec<String> = ["chain.pem", "key.pem", "root.pem"].iter().map(|f| path(&certs.join(f))).collect();
     assert_text(&run_program(How::Interpreter.command(&dir, "wsloop", &args), "the interpreter"), &expected("wsloop.txt"), "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = build(&dir, "wsloop", None);
         for threads in ["1", "2", "8"] {
@@ -450,7 +450,7 @@ fn the_framing_and_hpack_agree_with_a_second_implementation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_framing_and_hpack_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("h2-codec-native");
@@ -472,7 +472,7 @@ fn the_accounting_of_hpack_is_the_same_on_every_back_end() {
     let o = common::siq_in(&dir, &["run", "src/accounting.sq"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""));
     assert_text(&o.stdout, &want, "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
         let exe = build(&dir, "accounting", None);
         for threads in ["1", "8"] {
