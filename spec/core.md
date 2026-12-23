@@ -59,7 +59,7 @@ Library (`siq api std.x`, `siq topic collections|text|regex|recipes`); call with
 
 ```
 List: len is_empty push pop get contains insert remove unique counts runs map filter any all count fold sum prod join(sep) first last enumerate zip take drop chunks flat_map min max xs[i]
-Str: len chars split(sep) (""=whitespace) lines(drops `\r`) trim trim_start trim_end upper lower rev swapcase int(0 if no number) int_or(d) parse_int (no spaces) parse_float starts_with ends_with strip_prefix strip_suffix(->Opt) replace repeat find(->Opt) contains pad_left(w) pad_right(w)
+Str: len chars split(sep) (""=whitespace) lines(drops `\r`) trim trim_start trim_end upper lower rev swapcase int(0 if no number) int_or(d) parse_int(no spaces) parse_float(both ->Opt) starts_with ends_with strip_prefix strip_suffix(->Opt) replace repeat find(->Opt) contains pad_left(w) pad_right(w)
 Char: is_digit is_alpha is_upper is_lower upper lower digit->Int code Char.from_code(n)->Char
 Int: digits radix(b<=36) bin hex rem_euclid Float: abs fixed(n) floor ceil round powf(y) Map: get insert remove contains keys values entries m[k] m[k]+=1 Set: insert contains remove to_list
 IO: io.write(s) io.read_line()->Opt[Str] io.read_all() proc.exit(n); `main` may return Res (err: status 1)

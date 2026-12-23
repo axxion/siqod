@@ -1,0 +1,90 @@
+use pkg.access
+use pkg.catalog
+use pkg.stock
+use pkg.domain
+use pkg.reports
+use std.http
+fn respond(kind:Str,body:Str)->http.Response{
+http.Response{
+status:200,
+headers:[("Content-Type",kind),("Cache-Control","no-store")],
+body:body.to_bytes()
+}
+}
+fn data(text:Str)->http.Response{
+respond("application/json",text)
+}
+fn report(text:Str)->http.Response{
+respond("text/csv",text)
+}
+fn read(book:domain.Book,path:Str,role:Str)->Res[http.Response,Str]{
+if path=="/items"{
+return ok(data(json.encode(book.items.values())))
+}
+if role!="manager"{
+return err("forbidden")
+}
+match path{
+"/inventory.csv"=>ok(report(reports.inventory(book,false)))
+"/low.csv"=>ok(report(reports.inventory(book,true)))
+"/ledger.csv"=>ok(report(reports.ledger(book)))
+"/sales.csv"=>ok(report(reports.revenue(book)))
+_=>err("not found")
+}
+}
+pub fn dispatch(mut book:domain.Book,keys:access.Keys,req:http.Request,now:Int)->Res[http.Response,Str]!rand{
+let path=req.path
+if req.body.len()>16384{
+return err("body too large")
+}
+let body=req.body.text().ok_or("invalid UTF-8")?
+if req.method=="POST"and path=="/login"{
+let role=access.identify(keys,body)?
+let token=access.issue(mut book,role,now)
+return ok(respond("text/plain",token))
+}
+let header=req.header("Authorization").unwrap_or("")
+let role=access.authorize(book,header,now)?
+if req.method=="GET"{
+return read(book,path,role)
+}
+if req.method!="POST"{
+return err("method not allowed")
+}
+if path=="/logout"{
+access.logout(mut book,header)
+return ok(http.reply(200,"signed out"))
+}
+if path=="/move"{
+let movement=json.decode[stock.Movement](body).map_err(|_|"invalid movement")?
+let entry=stock.apply(mut book,movement,role,now)?
+return ok(data(json.encode(entry)))
+}
+if role!="manager"{
+return err("forbidden")
+}
+if path=="/archive"{
+catalog.archive(mut book,body)?
+return ok(http.reply(200,"archived"))
+}
+if path=="/items"or path=="/edit"{
+let product=json.decode[catalog.Product](body).map_err(|_|"invalid product")?
+let item=catalog.save(mut book,product,path=="/edit")?
+return ok(data(json.encode(item)))
+}
+err("not found")
+}
+pub fn failure(message:Str)->http.Response{
+let status=match message{
+"unauthorized"=>401
+"forbidden"=>403
+"not found"=>404
+"unknown SKU"=>404
+"method not allowed"=>405
+"movement ID conflict"=>409
+"duplicate SKU"=>409
+"body too large"=>413
+_=>400
+}
+http.reply(status,message)
+}

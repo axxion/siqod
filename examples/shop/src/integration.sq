@@ -1,0 +1,205 @@
+use pkg.access
+use pkg.catalog
+use pkg.stock
+use pkg.domain
+use pkg.routes
+use pkg.storage
+use pkg.reports
+use std.http
+struct Client{
+book:domain.Book
+keys:access.Keys
+manager:Str
+clerk:Str
+now:Int
+}
+fn request(method:Str,path:Str,body:Str,token:Str)->http.Request{
+http.Request{
+method:method,
+path:path,
+body:body.to_bytes(),
+query:"",
+headers:[("Authorization","Bearer "+token)]
+}
+}
+fn send(mut c:Client,req:http.Request)->http.Response{
+match routes.dispatch(mut c.book,c.keys,req,c.now){
+ok(response)=>response
+err(reason)=>routes.failure(reason)
+}
+}
+fn setup()->Client{
+let first="m".repeat(32)
+let second="c".repeat(32)
+var c=Client{
+book:domain.empty(),
+keys:access.configure(first,second).unwrap(),
+manager:"",
+clerk:"",
+now:1000
+}
+let login=send(mut c,request("POST","/login",first,""))
+c.manager=login.body.text().unwrap()
+let other=send(mut c,request("POST","/login",second,""))
+c.clerk=other.body.text().unwrap()
+c
+}
+fn product(price:Str)->catalog.Product{
+catalog.Product{sku:"X1",title:"Ink, blue",price:price,minimum:2}
+}
+fn post(mut c:Client,path:Str,body:Str)->http.Response{
+let req=request("POST",path,body,c.manager)
+send(mut c,req)
+}
+fn movement(mut c:Client,id:Str,action:Str,count:Int,clerk:Bool)->http.Response{
+let body=json.encode(stock.Movement{id:id,sku:"X1",action:action,count:count})
+let token=if clerk{
+c.clerk
+}else{
+c.manager
+}
+send(mut c,request("POST","/move",body,token))
+}
+fn seeded()->Client{
+var c=setup()
+let added=post(mut c,"/items",json.encode(product("1.25")))
+let received=movement(mut c,"start","receive",10,false)
+assert added.status==200 and received.status==200
+c
+}
+test"price changes leave receipts intact"{
+var c=seeded()
+assert movement(mut c,"sale","sell",2,true).status==200
+assert post(mut c,"/edit",json.encode(product("2.10"))).status==200
+assert movement(mut c,"new","sell",3,true).status==200
+let req=request("GET","/sales.csv","",c.manager)
+let response=send(mut c,req)
+assert response.status==200
+let csv=response.body.text().unwrap()
+assert csv.contains("X1,5,8.80")
+assert csv.contains("TOTAL,5,8.80")
+assert c.book.items["X1"].quantity==5
+}
+test"reservation protects stock"{
+var c=seeded()
+assert movement(mut c,"hold","reserve",8,true).status==200
+assert movement(mut c,"walkin","sell",3,true).status==400
+assert c.book.journal.len()==2
+assert movement(mut c,"pickup","collect",6,true).status==200
+assert movement(mut c,"cancel","release",2,true).status==200
+let item=c.book.items["X1"]
+assert item.quantity==4
+assert item.reserved==0
+assert reports.revenue(c.book).contains("TOTAL,6,7.50")
+}
+test"retries and conflicts"{
+var c=seeded()
+let first=movement(mut c,"repeat","sell",1,true)
+let next=movement(mut c,"repeat","sell",1,true)
+assert first.status==200
+assert first.body.text()==next.body.text()
+assert movement(mut c,"repeat","sell",2,true).status==409
+assert c.book.items["X1"].quantity==9
+assert c.book.journal.len()==2
+}
+test"archive and reopen"{
+var c=seeded()
+assert post(mut c,"/archive","X1").status==400
+assert movement(mut c,"loss","discard",10,false).status==200
+assert post(mut c,"/archive","X1").status==200
+assert movement(mut c,"refill","receive",1,false).status==400
+assert post(mut c,"/edit",json.encode(product("0.50"))).status==200
+assert movement(mut c,"refill","receive",1,false).status==200
+assert c.book.journal.len()==3
+}
+test"reorder threshold uses free units"{
+var c=seeded()
+assert not reports.inventory(c.book,true).contains("X1")
+assert movement(mut c,"reserve","reserve",8,true).status==200
+let report=reports.inventory(c.book,true)
+assert report.contains("\"Ink, blue\"")
+assert report.contains("10,8,2,2,12.50")
+}
+test"expiry boundary"{
+var c=setup()
+let req=request("GET","/items","",c.clerk)
+c.now+=3599999
+assert send(mut c,req).status==200
+c.now+=1
+assert send(mut c,req).status==401
+}
+test"logout revokes one token"{
+var c=setup()
+let req=request("GET","/items","",c.manager)
+assert post(mut c,"/logout","").status==200
+assert send(mut c,req).status==401
+let other=request("GET","/items","",c.clerk)
+assert send(mut c,other).status==200
+}
+test"no credential persistence"{
+let c=setup()
+let data=json.encode(c.book)
+assert not data.contains(c.manager)
+assert not data.contains(c.clerk)
+assert c.manager!=c.clerk
+assert c.manager.len()>=40
+}
+test"catalog migration preserves products"{
+let source=json.encode([product("9.9")])
+let book=storage.upgrade(source).unwrap()
+let item=book.items["X1"]
+assert item.price=="9.90"
+assert item.quantity==0
+assert item.active
+assert book.sessions.len()==0
+}
+test"reject duplicate legacy keys"{
+let p=product("9.90")
+assert storage.upgrade(json.encode([p,p])).ok().is_none()
+}
+test"ledger records operator and ending balance"{
+var c=seeded()
+assert movement(mut c,"pick","sell",4,true).status==200
+let report=reports.ledger(c.book)
+assert report.contains("pick,1000,clerk,X1,sell,4,1.25,6,0")
+}
+test"clerk cannot change catalog"{
+var c=setup()
+for path in["/archive","/edit","/items"]{
+let req=request("POST",path,json.encode(product("5")),c.clerk)
+assert send(mut c,req).status==403
+}
+assert c.book.items.len()==0
+}
+test"report scope"{
+var c=seeded()
+for path in["/sales.csv","/inventory.csv","/low.csv","/ledger.csv"]{
+let denied=request("GET",path,"",c.clerk)
+assert send(mut c,denied).status==403
+let allowed=request("GET",path,"",c.manager)
+assert send(mut c,allowed).status==200
+}
+}
+test"clerk cannot adjust stock"{
+var c=seeded()
+for action in["receive","discard"]{
+assert movement(mut c,action,action,1,true).status==403
+}
+assert c.book.journal.len()==1
+}
+test"login failure"{
+var c=setup()
+assert post(mut c,"/login","").status==401
+assert c.book.sessions.len()==2
+}
+test"rejected requests"{
+var c=seeded()
+let token=c.manager
+assert send(mut c,request("GET","/items","","")).status==401
+assert send(mut c,request("GET","/missing","",token)).status==404
+assert send(mut c,request("PATCH","/items","",token)).status==405
+assert post(mut c,"/items","x".repeat(16385)).status==413
+assert post(mut c,"/move","[]").status==400
+assert post(mut c,"/items",json.encode(product("2"))).status==409
+assert post(mut c,"/archive","UNKNOWN").status==404
+}

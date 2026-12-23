@@ -1,0 +1,111 @@
+use pkg.audit
+use std.sqlite
+use pkg.domain
+use pkg.catalog
+fn get(kv:sqlite.Kv,key:Str)->Res[Opt[Str],Str]{
+let data=kv.get(key.to_bytes()).map_err(|e|e.text())?
+match data{
+none=>ok(none)
+some(bytes)=>ok(some(bytes.text().ok_or("invalid database text")?))
+}
+}
+fn put(kv:sqlite.Kv,key:Str,value:Str)->Res[(),Str]{
+kv.put(key.to_bytes(),value.to_bytes()).map_err(|e|e.text())
+}
+pub fn write(kv:sqlite.Kv,book:domain.Book)->Res[(),Str]!fs{
+put(kv,"book",json.encode(book))
+}
+pub fn load(kv:sqlite.Kv)->Res[domain.Book,Str]!fs{
+let text=get(kv,"book")?.ok_or("missing inventory")?
+json.decode[domain.Book](text).map_err(|_|"invalid inventory")
+}
+pub fn upgrade(text:Str)->Res[domain.Book,Str]{
+let products=json.decode[List[catalog.Product]](text).map_err(|_|"invalid v1 catalog")?
+var book=domain.empty()
+for data in products{
+catalog.save(mut book,data,false)?
+}
+ok(book)
+}
+pub fn migrate(db:sqlite.Rw,kv:sqlite.Kv)->Res[(),Str]!fs{
+let tx=db.begin().map_err(|e|e.text())?
+with tx{
+var version=get(kv,"version")?.unwrap_or("0")
+if version=="0"{
+if get(kv,"book")?.is_some()or get(kv,"products")?.is_some(){
+return err("inventory without version")
+}
+put(kv,"products","[]")?
+put(kv,"version","1")?
+version="1"
+}
+if version=="1"{
+let data=get(kv,"products")?.ok_or("missing v1 catalog")?
+let upgraded=upgrade(data)?
+write(kv,upgraded)?
+put(kv,"version","2")?
+}else if version!="2"{
+return err("unsupported schema {version}")
+}
+let book=load(kv)?
+audit.reconcile(book)?
+tx.commit().map_err(|e|e.text())?
+}
+ok(())
+}
+pub fn open(path:Str)->Res[sqlite.Rw,Str]!fs{
+if fs.exists(path){
+sqlite.open_rw(path).map_err(|e|e.text())
+}else{
+sqlite.create_rw(path,4096).map_err(|e|e.text())
+}
+}
+@sim(clean)
+test"file migration survives reopen"{
+with fs=fs.memory(){
+let db=open("legacy.sqlite").unwrap()
+let kv=sqlite.kv(db).unwrap()
+let item=catalog.Product{sku:"CARD",title:"Card",price:"3.5",minimum:1}
+put(kv,"version","1").unwrap()
+put(kv,"products",json.encode([item])).unwrap()
+migrate(db,kv).unwrap()
+db.close().unwrap()
+let again=open("legacy.sqlite").unwrap()
+let current=sqlite.kv(again).unwrap()
+migrate(again,current).unwrap()
+assert get(current,"version").unwrap().unwrap()=="2"
+let book=load(current).unwrap()
+assert book.items["CARD"].price=="3.50"
+assert book.items.len()==1
+again.close().unwrap()
+}
+}
+@sim(clean)
+test"rejected migration preserves previous catalog"{
+with fs=fs.memory(){
+let db=open("invalid.sqlite").unwrap()
+let kv=sqlite.kv(db).unwrap()
+put(kv,"version","1").unwrap()
+put(kv,"products","broken").unwrap()
+assert migrate(db,kv).ok().is_none()
+assert get(kv,"version").unwrap().unwrap()=="1"
+assert get(kv,"products").unwrap().unwrap()=="broken"
+assert get(kv,"book").unwrap().is_none()
+db.close().unwrap()
+}
+}
+@sim(clean)
+test"abandoned update rolls back"{
+with fs=fs.memory(){
+let db=open("transaction.sqlite").unwrap()
+let kv=sqlite.kv(db).unwrap()
+migrate(db,kv).unwrap()
+let tx=db.begin().unwrap()
+with tx{
+put(kv,"book","incomplete").unwrap()
+assert load(kv).ok().is_none()
+}
+assert load(kv).unwrap().items.is_empty()
+db.close().unwrap()
+}
+}

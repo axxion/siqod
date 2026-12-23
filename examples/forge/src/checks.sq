@@ -1,0 +1,248 @@
+use pkg.project
+use pkg.graph
+use pkg.options
+use pkg.model
+use pkg.cache
+fn example(name:Str,parents:List[Str])->model.Rule{
+var r=model.empty(name)
+r.program="compiler"
+r.output=name+".out"
+r.needs=parents
+r
+}
+fn diamond()->Map[Str,model.Rule]{
+var m:Map[Str,model.Rule]=Map.new()
+m.insert("root",example("root",[]))
+m.insert("left",example("left",["root"]))
+m.insert("right",example("right",["root"]))
+m.insert("end",example("end",["left","right"]))
+m
+}
+test"parallel frontier"{
+let plan=graph.layers(diamond()).unwrap()
+assert plan.len()==3
+assert plan[0]==["root"]
+assert plan[1].sorted()==["left","right"]
+assert plan[2]==["end"]
+}
+test"prune sibling"{
+let plan=graph.select(diamond(),["right","right"]).unwrap()
+assert plan==[["root"],["right"]]
+}
+test"shared ancestor once"{
+let plan=graph.select(diamond(),["left","right"]).unwrap()
+assert plan.len()==2
+assert plan[0].len()==1
+}
+test"cycle excludes tail"{
+var m=diamond()
+m["root"].needs=["left"]
+let error=graph.layers(m).unwrap_err()
+assert error.contains("cycle")
+assert error.contains("left")
+assert not error.contains("end")
+}
+test"chain preserves order"{
+var m:Map[Str,model.Rule]=Map.new()
+var previous:List[Str]=[]
+for i in 0..24{
+let name="node{i}"
+m.insert(name,example(name,previous))
+previous=[name]
+}
+let plan=graph.select(m,previous).unwrap()
+for i in 0..24{
+assert plan[i]==["node{i}"]
+}
+}
+test"unknown requested goal"{
+assert graph.select(diamond(),["lost"]).unwrap_err().contains("lost")
+}
+test"arguments retain spaces"{
+let text="target a\nrun tool\narg a b\narg #tag\noutput out"
+let rule=project.parse(text).unwrap()["a"]
+assert rule.arguments==["a b","#tag"]
+assert rule.timeout==30000
+}
+test"line numbers include comments"{
+let message=project.parse("# note\n\ntarget a\ninvalid x").unwrap_err()
+assert message.starts_with("line 4")
+}
+test"dependency order"{
+let data="target a\nneeds z x\nneeds b"
+let rule=project.parse(data).unwrap()["a"]
+assert rule.needs==["z","x","b"]
+}
+test"argument boundaries affect key"{
+var r=example("app",[])
+r.arguments=["a b"]
+let key=cache.recipe(r)
+r.arguments=["a","b"]
+assert key!=cache.recipe(r)
+}
+test"upstream output propagates"{
+var stamps:Map[Str,Str]=Map.new()
+let r=example("child",["parent"])
+stamps.insert("parent","a:b")
+let before=cache.fingerprint(r,stamps).unwrap()
+stamps.insert("parent","a:c")
+assert before!=cache.fingerprint(r,stamps).unwrap()
+}
+test"self cycle"{
+var m=diamond()
+m["root"].needs=["root"]
+let problem=graph.layers(m).unwrap_err()
+assert problem.contains("cycle")
+}
+test"unknown edge"{
+var m=diamond()
+m["left"].needs=["missing"]
+let problem=graph.layers(m).unwrap_err()
+assert problem.contains("unknown")
+}
+test"no output"{
+var m=diamond()
+m["right"].output=""
+let problem=graph.layers(m).unwrap_err()
+assert problem.contains("needs an output")
+}
+test"no tool"{
+var m=diamond()
+m["root"].program=""
+let problem=graph.layers(m).unwrap_err()
+assert problem.contains("needs a program")
+}
+test"conflict"{
+var m=diamond()
+m["end"].output="LEFT.out"
+let problem=graph.layers(m).unwrap_err()
+assert problem.contains("shares")
+}
+test"hidden input"{
+var m=diamond()
+m["right"].inputs=["left.out"]
+let problem=graph.layers(m).unwrap_err()
+assert problem.contains("without dependency")
+}
+test"own input"{
+var m=diamond()
+m["end"].inputs=["end.out"]
+let problem=graph.layers(m).unwrap_err()
+assert problem.contains("without dependency")
+}
+test"every mode takes a goal"{
+for mode in["--plan","--dot","--list","--explain","--help"]{
+let config=options.parse([mode,"-j","2","release"]).unwrap()
+assert config.mode==mode and config.jobs==2 and config.goals==["release"]
+}
+}
+test"cache decision priority"{
+assert cache.reason("a:b","a","b",true)=="forced"
+assert cache.reason("","a","",false)=="no record"
+assert cache.reason("a:b","a","",false)=="missing output"
+assert cache.reason("a:b","c","b",false)=="recipe or input changed"
+assert cache.reason("a:b","a","c",false)=="modified output"
+assert cache.reason("a:b","a","b",false)=="current"
+}
+test"project path policy"{
+for path in["../x","x/../y","x/./y","a:b",".forge-cache","x.","x ","."]{
+assert not model.local_file(path)
+}
+for path in["build/app","a b.txt",".config","x/y/z"]{
+assert model.local_file(path)
+}
+}
+test"limits inclusive"{
+assert model.duration("1").unwrap()==1
+assert model.duration("3600000").unwrap()==3600000
+assert model.valid_name("x".repeat(64))
+assert not model.valid_name("x".repeat(65))
+}
+prop"linear graph size"(n:Int){
+let count=abs(n%10)+1
+var m:Map[Str,model.Rule]=Map.new()
+for i in 0..count{
+m.insert("n{i}",example("n{i}",[]))
+}
+let layers=graph.layers(m).unwrap()
+assert layers.len()==1
+assert layers[0].len()==count
+}
+test"explicit generated input has a producer"{
+var rules=diamond()
+rules["end"].inputs=["left.out"]
+let result=graph.select(rules,["end"]).unwrap()
+assert result.len()==3
+assert result[2]==["end"]
+}
+test"force with alternate project"{
+let flags=options.parse(["-f","debug.forge","--force","-j","16"]).unwrap()
+assert flags.force
+assert flags.file=="debug.forge"
+assert flags.jobs==16
+assert flags.goals.is_empty()
+}
+test"project errors"{
+let cases=[
+("","empty project"),
+("# comment","empty project"),
+("input file","expected target"),
+("target","invalid target"),
+("target -x","invalid target"),
+("target a b","invalid target"),
+("target a/","invalid target"),
+("target a\ntarget a","duplicate target"),
+("target a\nneeds -b","invalid dependency"),
+("target a\nneeds b b","duplicate dependency"),
+("target a\ninput ../in","invalid input"),
+("target a\ninput in\ninput in","duplicate input"),
+("target a\noutput .forge-cache","invalid output"),
+("target a\noutput a\noutput b","second output"),
+("target a\nrun a\nrun b","second program"),
+("target a\ntimeout 0","timeout must"),
+("target a\ntimeout 3600001","timeout must"),
+("target a\ntimeout 1\ntimeout 2","second timeout"),
+("target a\ntimeout abc","timeout must"),
+("target a\narg","empty arg"),
+("target a\noutput","empty output"),
+("target a\ninput","empty input"),
+("target a\nneeds","empty needs"),
+("target a\nrun","empty run"),
+("target a\nbuild foo","unknown directive"),
+]
+let wrong=cases.filter(|c|not project.parse(c.0).unwrap_err().contains(c.1))
+assert wrong==[]
+}
+test"rejected command lines"{
+let cases=[
+["-j"],
+["-f"],
+["-f","../a"],
+["--list","--plan"],
+["-j","0"],
+["-j","17"],
+["-j","two"],
+["--bogus"],
+["a.b"],
+["-f",".forge-cache"],
+["--dot","--dot"],
+]
+let accepted=cases.filter(|words|options.parse(words).ok().is_some())
+assert accepted==[]
+}
+test"the recipe covers every field of a rule"{
+let original=cache.recipe(example("test",[]))
+var changed:List[model.Rule]=[]
+for _i in 0..7{
+changed.push(example("test",[]))
+}
+changed[0].timeout=10
+changed[1].name="changed"
+changed[2].program="other"
+changed[3].output="different"
+changed[4].needs=["parent"]
+changed[5].inputs=["input"]
+changed[6].arguments=["flag"]
+let same=changed.filter(|rule|cache.recipe(rule)==original)
+assert same.len()==0
+}
