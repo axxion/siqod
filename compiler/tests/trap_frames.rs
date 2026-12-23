@@ -113,3 +113,29 @@ fn a_crash_names_the_line_of_the_instruction() {
         }
     }
 }
+
+/// A part of a data-parallel helper starts its tasks inside the standard library: both builds name the same frames (which part fails
+/// first is not fixed, so the message is not compared).
+#[test]
+fn a_parallel_part_has_the_same_trace_in_both_builds() {
+    let src = "use std.task\nfn boom(x: Int) -> Int {\n    let xs = [1]\n    xs[x]\n}\npub fn main() !async {\n    let r = task.parallel_map_range(0, 4, |k| boom(k + 5))\n    print(r.len())\n}\n";
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for (i, flags) in BOTH.iter().enumerate() {
+        let exe = common::build_exe(&format!("par_part_{i}"), src, flags).unwrap_or_else(|e| panic!("does not build:\n{e}"));
+        let err = common::text(&common::run_exe(&exe, &[]).stderr);
+        seen.push(frames(&err).iter().map(|f| f.replace(&format!("par_part_{i}.sq"), "par_part.sq")).collect());
+    }
+    assert!(seen[0].iter().any(|f| f == "boom at par_part.sq:4"), "{seen:?}");
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// A stack overflow of a cycle of three frames, two of them on one line: the trace says that three repeat, not one.
+#[test]
+fn an_overflow_names_the_whole_cycle() {
+    let src = "fn f(n: Int) -> Int {\n    1 + g(n, 1)\n}\nfn g(n: Int, k: Int) -> Int {\n    if n == 0 { 0 } else if k == 1 { 1 + g(n, 0) } else { 1 + f(n - 1) }\n}\npub fn main() {\n    let _x = f(100000000)\n}\n";
+    for (i, flags) in BOTH.iter().enumerate() {
+        let exe = common::build_exe(&format!("tri_{i}"), src, flags).unwrap_or_else(|e| panic!("does not build:\n{e}"));
+        let err = common::text(&common::run_exe(&exe, &[]).stderr);
+        assert!(err.trim_end().ends_with("  ... (3 frames repeat)"), "{flags:?}: {err}");
+    }
+}
