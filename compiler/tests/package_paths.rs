@@ -315,3 +315,15 @@ fn saved_inputs_and_snapshots_are_not_written_through_a_link() {
     assert_ne!(o.status, 0, "{}{}", o.out, o.err);
     untouched(&s, "out", "snapshot");
 }
+
+/// The names in a test's memory file system are the test's own: what `--keep-fs` writes of it stays in the directory asked for.
+#[test]
+fn kept_files_of_a_simulation_stay_in_their_directory() {
+    let s = Scratch::new("keepfs");
+    s.write("t.sq", "test \"kept\" {\n    with fs = fs.memory() {\n        let _w = fs.write_text(\"..\\\\..\\\\escaped.txt\", \"x\")\n        let _v = fs.write_text(\"inner.txt\", \"y\")\n        assert(1 == 2)\n    }\n}\n");
+    let o = siq(&s.dir, &["test", "t.sq", "--sim", "--seed", "1", "--keep-fs", "deep/er"]);
+    assert_ne!(o.status, 0, "{}{}", o.out, o.err);
+    assert_eq!(s.read("deep/er/seed-1/inner.txt"), "y", "{}{}", o.out, o.err);
+    assert!(!s.path("deep/escaped.txt").exists(), "{}{}", o.out, o.err);
+    assert!(o.err.contains("is not written"), "{}{}", o.out, o.err);
+}
