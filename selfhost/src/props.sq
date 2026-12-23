@@ -353,6 +353,10 @@ values.push(self.value(args[1],size)?)
 }
 return ok(interp.Rv.RAgg([interp.Rv.RList(keys),interp.Rv.RList(values),interp.Rv.RList([])]))
 }
+let kind=library_kind(self.cx,id)
+if kind!=""{
+return self.library_value(t,kind,args,size)
+}
 self.struct_value(t,fs,m,size)
 }
 EnumKind(vs)=>{
@@ -374,6 +378,355 @@ ok(interp.Rv.RVariant(i,fields))
 }
 _=>err("cannot generate values of type `{self.cx.show(t)}`")
 }
+}
+}
+// ------------------------------------------------- the library types whose private fields must agree
+// The state a value of the library type `id` is made in (`library_value`): "" when its fields may be any (a struct of the program, one
+// without private fields, a generator or a clock reading), "opaque" when no state of it is known to be one the library makes.
+fn library_kind(cx:tyctx.Cx,id:Int)->Str{
+let def=cx.adts[id]
+match def.item{
+some(i)=>match cx.items[i].origin{
+some(o)=>if o.contains("."){
+return""
+}
+none=>return""
+}
+none=>return""
+}
+match def.name{
+"OrdMap"=>"ordmap"
+"deque.Deque"=>"deque"
+"heap.Heap"=>"heap"
+"bigint.Big"=>"big"
+"decimal.Dec"=>"dec"
+"fixint.Bits"=>"bits"
+"rand.Seeded"|"time.Duration"|"time.Instant"=>""
+_=>match def.kind{
+StructKind(fs)=>if fs.any(|f|not f.public){"opaque"}else{""}
+EnumKind(_)=>""
+}
+}
+}
+// The width of the `fixint.BitN` of a `Bits`, 0 when it is not one of them or does not fit a word.
+fn bit_width(cx:tyctx.Cx,args:List[types.Ty])->Int{
+if args.len()!=2{
+return 0
+}
+let name=cx.show(args[0])
+match name.find("Bit"){
+some(k)=>{
+let n=name.byte_slice(k+3,name.byte_len()).int_or(0)
+if n>=1 and n<=64{n}else{0}
+}
+none=>0
+}
+}
+// The canonical word of an `n`-bit number made of the bits of `x`.
+fn narrow(x:Int,n:Int,signed:Bool)->Int{
+if n==64{
+x
+}else if signed{
+(x<<(64-n))>>(64-n)
+}else{
+x&~(-1<<n)
+}
+}
+// Whether a value of the type holds something with an `Ord` that is not the built-in one.
+fn own_order(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
+if depth>8{
+return true
+}
+match t{
+TTuple(ts)=>ts.any(|x|own_order(cx,x,depth+1))
+TBuiltin(_,args)=>args.any(|x|own_order(cx,x,depth+1))
+TAdt(id,args)=>{
+for i in cx.impls_for(cx.head(t).unwrap_or("")){
+if i>=cx.prelude_impls and cx.impls[i].trait_==some("Ord"){
+return true
+}
+}
+if args.any(|x|own_order(cx,x,depth+1)){
+return true
+}
+let m=adt_map(cx.adts[id],args)
+match cx.adts[id].kind{
+StructKind(fs)=>fs.any(|f|own_order(cx,sub(f.ty,m),depth+1))
+EnumKind(vs)=>vs.any(|v|v.fields.any(|f|own_order(cx,sub(f.ty,m),depth+1)))
+}
+}
+_=>false
+}
+}
+fn power_of_two(n:Int)->Bool{
+n>0 and(n&(n-1))==0
+}
+// The empty state of a library value of the kind `kind`, made from `v` (what shrinking offers).
+fn empty_state(kind:Str,fs:List[interp.Rv])->List[interp.Rv]{
+let nil=interp.Rv.RList([])
+let zero=interp.Rv.RInt(0)
+match kind{
+"ordmap"=>[nil,nil,interp.Rv.RAgg([nil,nil,nil])]
+"deque"=>[nil,zero,zero,zero,zero]
+"heap"=>[nil,fs[1]]
+"big"=>[interp.Rv.RBool(false),nil]
+"dec"=>[interp.Rv.RAgg([interp.Rv.RBool(false),nil]),zero]
+"bits"=>[zero,fs[1]]
+_=>fs
+}
+}
+// Whether the saved fields `xs` are a state of the library type: what `library_value` makes, and nothing else.
+fn library_fits(cx:tyctx.Cx,kind:Str,xs:List[interp.Rv],args:List[types.Ty])->Bool{
+match kind{
+"ordmap"=>{
+if xs.len()!=3 or args.len()!=2{
+return false
+}
+match(xs[0],xs[1],xs[2]){
+(RList(ks),RList(vs),RAgg(pos))=>{
+if vs.len()!=ks.len()or pos.len()!=3 or ks.any(|k|not fits(cx,k,args[0]))or vs.any(|v|not fits(cx,v,args[1])){
+return false
+}
+match(pos[0],pos[1],pos[2]){
+(RList(keys),RList(at),RList(table))=>{
+if keys.len()!=ks.len()or at.len()!=ks.len()or not table.is_empty(){
+return false
+}
+for i in 0..keys.len(){
+if i>0 and interp.cmp_vals(keys[i-1],keys[i])>=0{
+return false
+}
+match at[i]{
+RInt(p)=>if p<0 or p>=ks.len()or interp.cmp_vals(ks[p],keys[i])!=0{
+return false
+}
+_=>return false
+}
+}
+true
+}
+_=>false
+}
+}
+_=>false
+}
+}
+"deque"=>{
+if xs.len()!=5 or args.len()!=1{
+return false
+}
+match(xs[0],xs[1],xs[2],xs[3],xs[4]){
+(RList(buf),RInt(head),RInt(size),RInt(cap),RInt(want))=>{
+if buf.any(|x|not fits(cx,x,args[0]))or(want!=0 and not power_of_two(want)){
+return false
+}
+if cap==0{
+return buf.is_empty()and head==0 and size==0
+}
+power_of_two(cap)and buf.len()==cap+1 and head>=0 and head<cap and size>=0 and size<=cap
+}
+_=>false
+}
+}
+"heap"=>{
+if xs.len()!=2 or args.len()!=1{
+return false
+}
+match(xs[0],xs[1]){
+(RList(items),RBool(smallest))=>{
+if items.any(|x|not fits(cx,x,args[0])){
+return false
+}
+if own_order(cx,args[0],0){
+return items.len()<2
+}
+for i in 1..items.len(){
+let c=interp.cmp_vals(items[(i-1)/2],items[i])
+if(smallest and c>0)or(not smallest and c<0){
+return false
+}
+}
+true
+}
+_=>false
+}
+}
+"big"=>{
+if xs.len()!=2{
+return false
+}
+match(xs[0],xs[1]){
+(RBool(neg),RList(mag))=>{
+for x in mag{
+match x{
+RInt(l)=>if l<0 or l>1073741823{
+return false
+}
+_=>return false
+}
+}
+if mag.is_empty(){
+return not neg
+}
+match mag[mag.len()-1]{
+RInt(l)=>l!=0
+_=>false
+}
+}
+_=>false
+}
+}
+"dec"=>{
+if xs.len()!=2{
+return false
+}
+match(xs[0],xs[1]){
+(RAgg(num),RInt(scale))=>scale>=0 and scale<=1000 and library_fits(cx,"big",num,[])
+_=>false
+}
+}
+"bits"=>{
+let n=bit_width(cx,args)
+if n==0 or xs.len()!=2{
+return false
+}
+match(xs[0],xs[1]){
+(RInt(x),RVariant(_,none_of))=>none_of.is_empty()and x==narrow(x,n,cx.show(args[1]).ends_with("Sg"))
+_=>false
+}
+}
+_=>false
+}
+}
+impl Gen{
+// A state of a library type that its own calls make (its private fields agree with each other).
+fn library_value(mut self,t:types.Ty,kind:Str,args:List[types.Ty],size:Int)->Res[interp.Rv,Str]{
+let no="cannot generate values of type `{self.cx.show(t)}`"
+match kind{
+// The keys in the order they were added, the values beside them, and the index from each key to its place.
+"ordmap"=>{
+var ks:List[interp.Rv]=[]
+for k in self.list(args[0],size)?{
+if not ks.any(|x|interp.cmp_vals(x,k)==0){
+ks.push(k)
+}
+}
+var vs:List[interp.Rv]=[]
+for _k in ks{
+vs.push(self.value(args[1],size)?)
+}
+let keys=sort_vals(ks)
+var at:List[interp.Rv]=[]
+for k in keys{
+for p in 0..ks.len(){
+if interp.cmp_vals(ks[p],k)==0{
+at.push(interp.Rv.RInt(p))
+break
+}
+}
+}
+ok(interp.Rv.RAgg([interp.Rv.RList(ks),interp.Rv.RList(vs),interp.Rv.RAgg([interp.Rv.RList(keys),interp.Rv.RList(at),interp.Rv.RList([])])]))
+}
+// A ring of a power of two slots and one more, the values from the slot `head` on.
+"deque"=>{
+let items=self.list(args[0],size)?
+let n=items.len()
+if n==0{
+return ok(interp.Rv.RAgg(empty_state(kind,[])))
+}
+var cap=4
+while cap<n{
+cap*=2
+}
+let head=self.below(cap)
+var buf:List[interp.Rv]=[]
+for i in 0..cap+1{
+let k=(i+cap-head)&(cap-1)
+buf.push(if i<cap and k<n{items[k]}else{items[0]})
+}
+ok(interp.Rv.RAgg([interp.Rv.RList(buf),interp.Rv.RInt(head),interp.Rv.RInt(n),interp.Rv.RInt(cap),interp.Rv.RInt(0)]))
+}
+// The values in order are a heap. With an `Ord` of their own that order is not known here: at most one value.
+"heap"=>{
+let smallest=self.below(2)==0
+var items=self.list(args[0],size)?
+if own_order(self.cx,args[0],0){
+while items.len()>1{
+let _x=items.pop()
+}
+}
+items=sort_vals(items)
+if not smallest{
+var back:List[interp.Rv]=[]
+for i in 0..items.len(){
+back.push(items[items.len()-1-i])
+}
+items=back
+}
+ok(interp.Rv.RAgg([interp.Rv.RList(items),interp.Rv.RBool(smallest)]))
+}
+"big"=>ok(self.big_value(size)?)
+"dec"=>{
+let num=self.big_value(size)?
+ok(interp.Rv.RAgg([num,interp.Rv.RInt(self.below(10))]))
+}
+"bits"=>{
+let n=bit_width(self.cx,args)
+if n==0{
+return err(no)
+}
+let w=match self.value(types.Ty.TInt(types.IntTy.I64),size)?{
+RInt(x)=>narrow(x,n,self.cx.show(args[1]).ends_with("Sg"))
+_=>0
+}
+let def=match t{
+TAdt(id,_)=>self.cx.adts[id]
+_=>return err(no)
+}
+// The wide form of the number, absent for a width of a word or less.
+var absent=-1
+match def.kind{
+StructKind(fs)=>if fs.len()==2{
+match fs[1].ty{
+TAdt(o,_)=>match self.cx.adts[o].kind{
+EnumKind(variants)=>{
+for i in 0..variants.len(){
+if variants[i].fields.is_empty(){
+absent=i
+}
+}
+}
+_=>{}
+}
+_=>{}
+}
+}
+_=>{}
+}
+if absent<0{
+return err(no)
+}
+ok(interp.Rv.RAgg([interp.Rv.RInt(w),interp.Rv.RVariant(absent,[])]))
+}
+_=>err("{no}: its private fields must agree and only its own calls make them (take the parts as parameters and build the value)")
+}
+}
+// A `bigint.Big`: limbs of 30 bits without a zero one on top, and no sign on zero.
+fn big_value(mut self,size:Int)->Res[interp.Rv,Str]{
+let count=self.below(if size<4{2}else{4})
+var mag:List[interp.Rv]=[]
+for i in 0..count{
+var limb=match self.value(types.Ty.TInt(types.IntTy.I64),size)?{
+RInt(x)=>x&1073741823
+_=>0
+}
+if limb==0 and i==count-1{
+limb=1
+}
+mag.push(interp.Rv.RInt(limb))
+}
+let neg=not mag.is_empty()and self.below(2)==0
+ok(interp.Rv.RAgg([interp.Rv.RBool(neg),interp.Rv.RList(mag)]))
 }
 }
 // The word `w` as a value of the type `it`.
@@ -708,6 +1061,12 @@ out.push(interp.Rv.RAgg(fs.map(|_x|interp.Rv.RList([]))))
 }
 _=>{}
 }
+}else if library_kind(cx,id)!=""{
+// Shrink only to the empty state: the fields must stay in agreement.
+let empty=empty_state(library_kind(cx,id),fs)
+if empty.len()==fs.len()and interp.cmp_vals(interp.Rv.RAgg(empty),v)!=0{
+out.push(interp.Rv.RAgg(empty))
+}
 }else{
 match def.kind{
 StructKind(defs)=>{
@@ -1017,6 +1376,10 @@ StructKind(fs)=>match v{
 RAgg(xs)=>{
 if def.item.is_some()and(def.name=="Map"or def.name=="Set"){
 return table_fits(cx,xs,args,def.name=="Map")
+}
+let kind=library_kind(cx,id)
+if kind!=""{
+return library_fits(cx,kind,xs,args)
 }
 all_fit(cx,xs,fs.map(|f|sub(f.ty,m)))
 }
