@@ -140,13 +140,16 @@ effects.filter(|x|manifest.is_bound(x))
 }
 // A function is named in backticks; "the block of `f`" is not a name.
 fn named(n:Str)->Str{
-if n.starts_with("the block"){n}else{"`{n}`"}
+if n.starts_with("the block")or n.starts_with("the invariant"){n}else{"`{n}`"}
 }
 fn fn_key(item:Int)->Str{
 "f{item}"
 }
 fn member_key(item:Int,name:Str)->Str{
 "{item}.{name}"
+}
+fn invariant_key(name:Str,k:Int)->Str{
+"inv:{name}:{k}"
 }
 fn show_fn_type(effs:List[Str])->Str{
 let es=effs.map(|x|" !{x}").join("")
@@ -181,6 +184,8 @@ reassigned:List[Int]
 // Facts in scope: (1 nonzero | 2 not -1 | 3 positive, declaration of the local) and (4, the declaration of an index local, the buffer, the constant length).
 proofs:List[(Int,Int,Int,Int)]
 self_mut:Bool
+// Walking a function of the standard library: an operator on a type parameter there is not followed to the program's impls.
+lib:Bool
 // The bounds of the function type this function returns.
 ret_want:List[Str]
 // The effect parameters of this function (`e` of `fn fold[U,e](.., f: |U,T| -> U !e)`): a call of a value whose type lists one is
@@ -636,6 +641,7 @@ match self.ty_of(place){
 some(t)=>{
 if invsites.holds(self.ck,self.invs,t,[]){
 self.site_panic(s.span,"a missing key starts from the default value, which may fail an invariant")
+self.tested_within(s.span,t)
 }
 }
 none=>{}
@@ -829,6 +835,125 @@ if not found and not missing_ok{
 self.site_open(span,"the operator `{method}` of this type is not known")
 }
 }
+// `x * v` with a number on the left and a right operand of another kind runs the impl for that right operand.
+fn operator_mixed(mut self,span:ast.Span,lt:types.Ty,rt:types.Ty,tr:Str,method:Str){
+var found=false
+for i in self.cx.impls_for(self.cx.head(lt).unwrap_or("")){
+let im=self.cx.impls[i]
+if im.trait_!=some(tr)or im.trait_args.is_empty(){
+continue
+}
+let want=self.cx.head(im.trait_args[0])
+if want.is_some()and want!=self.cx.head(rt){
+continue
+}
+found=true
+if i<self.cx.prelude_impls{
+for m in im.methods{
+if m.name==method{
+self.sig_call(span,"the operator `{method}`",m.effects)
+}
+}
+}else{
+self.calls.push(CallRef{key:member_key(im.item,method),name:method,span:span})
+}
+}
+if not found{
+self.site_open(span,"the operator `{method}` of this type is not known")
+}
+}
+// What `==`, `<` or `"{x}"` of a value of the type `t` runs: the impl the program wrote for it, or, where there is none (the built-in
+// and the derived ones), what its parts run. A type parameter may stand for any type, so it runs every impl the program wrote.
+fn structural(mut self,span:ast.Span,t:types.Ty,tr:Str,method:Str,seen:List[Str]){
+let shown=self.cx.show(t)
+if seen.contains(shown)or seen.len()>32{
+return
+}
+var next=seen
+next.push(shown)
+match t{
+// Whatever is behind it: what the trait's method says.
+TDyn(_)=>{
+match self.cx.traits.get(tr){
+some(d)=>{
+for m in d.methods{
+if m.sig.name==method{
+self.sig_call(span,"the method `{method}` of a `dyn` value",m.sig.effects)
+}
+}
+}
+none=>{}
+}
+}
+TTuple(ts)=>{
+for x in ts{
+self.structural(span,x,tr,method,next)
+}
+}
+TBuiltin(_,args)=>{
+for x in args{
+self.structural(span,x,tr,method,next)
+}
+}
+TParam(_)=>{
+if self.lib{
+return
+}
+for i in self.cx.prelude_impls..self.cx.impls.len(){
+let im=self.cx.impls[i]
+if im.trait_==some(tr)and not is_lib(self.cx.items[im.item]){
+self.calls.push(CallRef{key:member_key(im.item,method),name:method,span:span})
+}
+}
+}
+TAdt(id,args)=>{
+let def=self.cx.adts[id]
+var written=false
+// An impl of the library for a generic type runs the operator of its arguments.
+var of_args=false
+for i in self.cx.impls_for(self.cx.head(t).unwrap_or("")){
+let im=self.cx.impls[i]
+if im.trait_!=some(tr){
+continue
+}
+written=true
+if i<self.cx.prelude_impls or is_lib(self.cx.items[im.item]){
+of_args=true
+}
+}
+if written{
+self.operator_of(span,t,tr,method,true)
+if of_args{
+for x in args{
+self.structural(span,x,tr,method,next)
+}
+}
+return
+}
+var map:Map[Str,types.Ty]=Map.new()
+for i in 0..def.generics.len(){
+if i<args.len(){
+let _p=map.insert(def.generics[i],args[i])
+}
+}
+match def.kind{
+StructKind(fs)=>{
+for f in fs{
+self.structural(span,typeck.subst_map(f.ty,map),tr,method,next)
+}
+}
+EnumKind(vs)=>{
+for v in vs{
+for f in v.fields{
+self.structural(span,typeck.subst_map(f.ty,map),tr,method,next)
+}
+}
+}
+}
+}
+_=>{}
+}
+}
 // A type of the program written with `==`, `<`, `-x`, `x[k]` or inside `"{x}"` runs the impl the program wrote.
 fn user_type(self,t:Opt[types.Ty])->Opt[types.Ty]{
 match t{
@@ -857,6 +982,47 @@ Shl=>"`<<`"
 Shr=>"`>>`"
 _=>""
 }
+match op{
+Eq|Ne=>{
+match t{
+some(ty)=>self.structural(e.span,ty,"Eq","eq",[])
+none=>{}
+}
+return
+}
+Lt|Le|Gt|Ge=>{
+match t{
+some(ty)=>self.structural(e.span,ty,"Ord","cmp",[])
+none=>{}
+}
+return
+}
+_=>{}
+}
+// A number on the left and something else on the right: `3 * xs` repeats, `2.0 * v` calls the program's impl.
+if arith!=""{
+match(t,self.ty_of(rhs)){
+(some(TInt(_)),some(rt))|(some(TFloat(_)),some(rt))=>{
+match rt{
+TInt(_)|TFloat(_)|TVar(_)|TError|TNever=>{}
+TStr=>{
+self.site_alloc(e.span,"`*` on a `Str` builds a new `Str`")
+return
+}
+TBuiltin(b,_) if b==types.BuiltinTy.List=>{
+self.site_alloc(e.span,"`*` on a `List` builds a new `List`")
+return
+}
+_=>{
+let m=if arith=="Add"{"add"}else if arith=="Sub"{"sub"}else if arith=="Mul"{"mul"}else if arith=="Div"{"div"}else{"rem"}
+self.operator_mixed(e.span,t.unwrap_or(types.Ty.TError),rt,arith,m)
+return
+}
+}
+}
+_=>{}
+}
+}
 match t{
 some(TInt(k))=>{
 match op{
@@ -884,12 +1050,6 @@ some(TChar)=>{}
 some(TAdt(id,a))=>{
 let ty=types.Ty.TAdt(id,a)
 match op{
-Eq=>self.operator_of(e.span,ty,"Eq","eq",true)
-Ne=>self.operator_of(e.span,ty,"Eq","eq",true)
-Lt=>self.operator_of(e.span,ty,"Ord","cmp",true)
-Le=>self.operator_of(e.span,ty,"Ord","cmp",true)
-Gt=>self.operator_of(e.span,ty,"Ord","cmp",true)
-Ge=>self.operator_of(e.span,ty,"Ord","cmp",true)
 Add=>self.operator(e.span,ty,"Add","add")
 Sub=>self.operator(e.span,ty,"Sub","sub")
 Mul=>self.operator(e.span,ty,"Mul","mul")
@@ -1328,6 +1488,23 @@ some(TFn(_,_,effs))=>bounds_of(effs)
 _=>[]
 }
 }
+// The test of invariant `k` of `name` stays at `span`: what its expression runs is run there (it is walked once, `Checker.facts_of`).
+fn tested(mut self,span:ast.Span,name:Str,k:Int){
+self.calls.push(CallRef{key:invariant_key(name,k),name:"the invariant of `{name}`",span:span})
+}
+// All invariants of every struct that a value of the type `t` may hold.
+fn tested_within(mut self,span:ast.Span,t:types.Ty){
+for name in self.invs.keys(){
+let list=self.invs.get(name).unwrap()
+var one:Map[Str,List[ast.Expr]]=Map.new()
+let _p=one.insert(name,list)
+if invsites.holds(self.ck,one,t,[]){
+for k in 0..list.len(){
+self.tested(span,name,k)
+}
+}
+}
+}
 // `T.default()` and `Array.zeroed()` of a type with invariants are tested, as a literal is.
 fn default_site(mut self,e:ast.Expr){
 match e.kind{
@@ -1346,6 +1523,7 @@ match self.ty_of(e){
 some(t)=>{
 if invsites.holds(self.ck,self.invs,t,[]){
 self.site_panic(e.span,"`{name.name}` panics when its value fails an invariant of its type")
+self.tested_within(e.span,t)
 }
 }
 none=>{}
@@ -1362,6 +1540,13 @@ fn mutation_sites(mut self,span:ast.Span,places:List[ast.Expr]){
 for lv in invsites.levels(self.ck,self.invs,places){
 if not invsites.proven(self.ck,self.invs,self.built,lv){
 self.site_panic(span,"changing a field of `{lv.name}` panics when an invariant of it fails, and the prover did not prove it here")
+var none_of:List[ast.Expr]=[]
+let list=self.invs.get(lv.name).unwrap_or(none_of)
+for k in 0..list.len(){
+if invsites.touches(self.ck,list[k],lv.fields)and not self.built.get(typeck.key(lv.site,list[k].span.lo)).unwrap_or(false){
+self.tested(span,lv.name,k)
+}
+}
 }
 }
 }
@@ -1391,8 +1576,8 @@ PartExpr(x)=>{
 built=true
 self.expr(x)
 match self.ty_of(x){
-some(TAdt(id,a))=>self.operator_of(x.span,types.Ty.TAdt(id,a),"Show","show",true)
-_=>{}
+some(ty)=>self.structural(x.span,ty,"Show","show",[])
+none=>{}
 }
 }
 PartText(_)=>{}
@@ -1419,8 +1604,16 @@ _=>{}
 match def{
 some(d)=>{
 var none_of:List[ast.Expr]=[]
-if self.invs.get(d.name).unwrap_or(none_of).any(|inv|not self.built.get(contracts.lit_key(e.span.lo,inv)).unwrap_or(false)){
+let list=self.invs.get(d.name).unwrap_or(none_of)
+var reported=false
+for k in 0..list.len(){
+if not self.built.get(contracts.lit_key(e.span.lo,list[k])).unwrap_or(false){
+if not reported{
 self.site_panic(e.span,"building `{d.name}` panics when an invariant of it fails, and the prover did not prove it here")
+reported=true
+}
+self.tested(e.span,d.name,k)
+}
 }
 }
 none=>{}
@@ -1487,10 +1680,7 @@ some(TBuiltin(_,a))=>args=a
 _=>{}
 }
 if args.len()==2{
-match args[1]{
-TAdt(id,a)=>self.operator_of(e.span,types.Ty.TAdt(id,a),"Show","show",true)
-_=>{}
-}
+self.structural(e.span,args[1],"Show","show",[])
 }
 }
 }
@@ -1685,7 +1875,7 @@ _=>{}
 }
 }
 fn new_w(ck:typeck.Ck,recs:Map[Str,Rec],by_lo:Map[Int,Int],invs:Map[Str,List[ast.Expr]],built:Map[Int,Bool])->W{
-W{ck:ck,invs:invs,built:built,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,by_lo:by_lo,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],bmarks:[],pending:[],reassigned:[],proofs:[],self_mut:true,ret_want:[],epar:[]}
+W{ck:ck,invs:invs,built:built,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,by_lo:by_lo,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],bmarks:[],pending:[],reassigned:[],proofs:[],self_mut:true,lib:false,ret_want:[],epar:[]}
 }
 fn finish(w:W)->Facts{
 var ps=w.panic
@@ -1734,6 +1924,8 @@ proved:Map[Int,Bool]
 // The invariants of the structs, and those proved at their literal (`contracts.lit_key`).
 invs:Map[Str,List[ast.Expr]]
 built:Map[Int,Bool]
+// The expression of each invariant, by its `invariant_key`.
+inv_exprs:Map[Str,ast.Expr]
 }
 impl Checker{
 fn facts_of(mut self,key:Str)->Facts{
@@ -1755,6 +1947,18 @@ if pr.name.name=="self"and pr.mode!=ast.ParamMode.Mut{
 w.self_mut=false
 }
 }
+w.lib=r.lib
+// An invariant is a body of its own: a failing one is reported where its test is, so only what it runs matters here.
+match self.inv_exprs.get(key){
+some(inv)=>{
+w.expr(inv)
+var f=finish(w)
+f.panic=[]
+let _p=self.facts.insert(key,f)
+return f
+}
+none=>{}
+}
 match self.ck.cx.fns.get(r.decl.name.name){
 some(sg)=>w.ret_want=w.want_of(some(sg.ret))
 none=>{}
@@ -1773,6 +1977,25 @@ _=>{}
 }
 }
 none=>{}
+}
+// The conditions of the contracts that keep a test run with the function: what they allocate and call is the function's.
+let panics=w.panic.len()
+let pends=w.pending.len()
+for c in r.decl.reqs{
+if not self.proved.contains(c.span.lo){
+w.expr(c)
+}
+}
+for en in r.decl.ens{
+if not self.proved.contains(en.cond.span.lo){
+w.expr(en.cond)
+}
+}
+while w.panic.len()>panics{
+let _x=w.panic.pop()
+}
+while w.pending.len()>pends{
+let _x=w.pending.pop()
 }
 var f=finish(w)
 // A contract is checked when the function runs.
@@ -1914,7 +2137,8 @@ missing.push(p)
 }
 if not missing.is_empty(){
 let list=missing.map(|m|"`!{m}`").join(" ")
-self.fail_call(c,missing,"`{c.name}` is called here and is not {list}, in {named(fname)}{extra}")
+let what=if c.key.starts_with("inv:"){"{c.name} is tested here"}else{"`{c.name}` is called here"}
+self.fail_call(c,missing,"{what} and is not {list}, in {named(fname)}{extra}")
 }
 }
 }
@@ -1928,7 +2152,7 @@ let p=missing[0]
 let all=missing.map(|m|" !{m}").join("")
 var d=diag.error("E0513",c.span.lo,c.span.hi,msg)
 match self.why.get("{p}:{c.key}"){
-some(w)=>d.note("`{c.name}`: {w}")
+some(w)=>d.note("{named(c.name)}: {w}")
 none=>{
 match self.recs.get(c.key){
 some(rec)=>{
@@ -2057,6 +2281,29 @@ found_early.push(d)
 }
 }
 }
+// Each invariant is checked as a function that is not `!noalloc` unless it is found so (a failing one is reported where it is tested).
+let invs=contracts.invariants_of(ck)
+var inv_exprs:Map[Str,ast.Expr]=Map.new()
+for i in 0..ck.cx.items.len(){
+let item=ck.cx.items[i]
+match item.kind{
+Struct(s)=>{
+var none_of:List[ast.Expr]=[]
+let list=invs.get(s.name.name).unwrap_or(none_of)
+for k in 0..list.len(){
+let key=invariant_key(s.name.name,k)
+if recs.contains(key){
+continue
+}
+let name="the invariant of `{s.name.name}`"
+let decl=ast.FnDecl{name:ast.ident(name,s.name.span.lo,s.name.span.hi),generics:[],params:[],variadic:false,ret:none,effects:[],reqs:[],ens:[],wheres:[],body:none,sig_end:0}
+let _p=recs.insert(key,Rec{decl:decl,item:i,name:name,declared:["nopanic"],inferable:true,has_body:true,lib:is_lib(item)})
+let _q=inv_exprs.insert(key,list[k])
+}
+}
+_=>{}
+}
+}
 var by_lo:Map[Int,Int]=Map.new()
 for i in 0..ck.rlocals.len(){
 let lo=ck.rlocals[i].lo
@@ -2064,7 +2311,7 @@ if not by_lo.contains(lo){
 let _p=by_lo.insert(lo,i)
 }
 }
-var c=Checker{ck:ck,nuser:nuser,recs:recs,by_lo:by_lo,facts:Map.new(),ok:Map.new(),why:Map.new(),found:found_early,shown:[],proved:proved,invs:contracts.invariants_of(ck),built:built}
+var c=Checker{ck:ck,nuser:nuser,recs:recs,by_lo:by_lo,facts:Map.new(),ok:Map.new(),why:Map.new(),found:found_early,shown:[],proved:proved,invs:invs,built:built,inv_exprs:inv_exprs}
 var roots:List[ClosureRoot]=[]
 for key in order{
 let r=c.recs.get(key).unwrap()

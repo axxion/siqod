@@ -83,6 +83,56 @@ fn each_way_to_panic_is_refused() {
     }
 }
 
+/// Compound assignments under a bound: on integer lanes, through an operator of the program, and `+=`, `*=` on a `List` (regression tests
+/// of what an outside review found in an older compiler).
+#[test]
+fn a_compound_assignment_is_checked_as_the_operation_it_is() {
+    let vector = |op: &str| format!("pub fn f(a: U8x16, b: U8x16) -> U8x16 !nopanic {{\n    var x = a\n    x {op} b\n    x\n}}\nfn main() {{}}\n");
+    for op in ["+=", "-=", "*="] {
+        assert!(has(&vector(op), "E0512"), "{op}: {:?}", common::codes(&vector(op)));
+    }
+    let user = "struct V {\n    x: Int\n}\nimpl Add[V, V] for V {\n    fn add(self, o: V) -> V {\n        V { x: self.x + o.x }\n    }\n}\npub fn f(mut v: V, o: V) !nopanic {\n    v += o\n}\nfn main() {}\n";
+    assert!(has(user, "E0513"), "{:?}", common::codes(user));
+    for op in ["xs += ys", "xs *= 2"] {
+        let list = format!("pub fn f(mut xs: List[Int], ys: List[Int]) !noalloc {{\n    {op}\n}}\nfn main() {{}}\n");
+        assert!(has(&list, "E0511"), "{op}: {:?}", common::codes(&list));
+    }
+}
+
+/// What runs without being written as a call: an operator with a number on the left, the repetition `3 * xs`, `==`, `<` and `"{x}"`
+/// of values that hold a value with its own impl (or of a type parameter), the test of an invariant and the condition of a contract.
+/// The programs were accepted.
+#[test]
+fn what_runs_without_a_call_is_checked() {
+    let of = "struct V {\n    x: Int\n}\nimpl Mul[V, V] for Float {\n    fn mul(self, o: V) -> V {\n        let s = [o.x]\n        V { x: s[0] }\n    }\n}\nimpl Mul[V, V] for Int {\n    fn mul(self, o: V) -> V {\n        let s = [o.x]\n        V { x: s[0] }\n    }\n}\nimpl Eq for V {\n    fn eq(self, o: V) -> Bool {\n        let s = [o.x]\n        s[0] == self.x\n    }\n}\nimpl Show for V {\n    fn show(self) -> Str {\n        let s = [self.x]\n        \"{s[0]}\"\n    }\n}\n@derive(Eq)\nstruct W {\n    v: V\n}\nstruct A {\n    s: Str\n    invariant s.len() == s.upper().len()\n}\n";
+    let cases: [(&str, &str, &str); 13] = [
+        ("text of a `dyn Show`", "pub fn f(d: dyn Show) !nopanic {\n    let _s = \"{d}\"\n}", "E0513"),
+        ("a `Float` times a value", "pub fn f(a: Float, v: V) -> Int !nopanic {\n    let w = a * v\n    w.x\n}", "E0513"),
+        ("an `Int` times a value", "pub fn f(a: Int, v: V) -> Int !noalloc {\n    let w = a * v\n    w.x\n}", "E0513"),
+        ("a number times a `Str`", "pub fn f(s: Str) -> Int !noalloc {\n    let t = 3 * s\n    t.len()\n}", "E0511"),
+        ("a number times a `List`", "pub fn f(s: List[Int]) -> Int !noalloc {\n    let t = 3 * s\n    t.len()\n}", "E0511"),
+        ("`==` of lists", "pub fn f(a: List[V], b: List[V]) -> Bool !nopanic {\n    a == b\n}", "E0513"),
+        ("`!=` of an `Opt`", "pub fn f(a: Opt[V], b: Opt[V]) -> Bool !noalloc {\n    a != b\n}", "E0513"),
+        ("a derived `==`", "pub fn f(a: W, b: W) -> Bool !noalloc {\n    a == b\n}", "E0513"),
+        ("`==` of a type parameter", "pub fn f[T: Eq](a: T, b: T) -> Bool !nopanic {\n    a == b\n}", "E0513"),
+        ("text of a list", "pub fn f(a: List[V]) !nopanic {\n    let _s = \"{a}\"\n}", "E0513"),
+        ("a literal with an invariant", "pub fn f() !noalloc {\n    let _a = A { s: \"x\" }\n}", "E0513"),
+        ("a write with an invariant", "pub fn f(mut a: A) !noalloc {\n    a.s = \"abc\"\n}", "E0513"),
+        ("a contract", "pub fn f(s: Str) -> Int !noalloc\n    requires s.upper().len() >= 0\n{\n    1\n}", "E0513"),
+    ];
+    for (what, f, code) in cases {
+        let src = format!("{of}{f}\nfn main() {{}}\n");
+        assert!(has(&src, code), "{what}: {code} expected, got {:?}", common::codes(&src));
+    }
+}
+
+/// The other side: an impl and an invariant that say the bounds, or allocate nothing, are accepted in the same places.
+#[test]
+fn what_runs_without_a_call_and_keeps_the_bounds_is_accepted() {
+    let src = "struct V {\n    x: Int\n}\nimpl Eq for V {\n    fn eq(self, o: V) -> Bool !noalloc !nopanic {\n        self.x == o.x\n    }\n}\nimpl Mul[V, Int] for Int {\n    fn mul(self, o: V) -> Int !noalloc !nopanic {\n        self.wrap_mul(o.x)\n    }\n}\nstruct A {\n    n: Int\n    invariant n < 100\n}\npub fn f[T: Eq](a: T, b: T) -> Bool !noalloc !nopanic {\n    a == b\n}\npub fn g(a: List[V], b: List[V], v: V) -> Int !noalloc {\n    if a == b {\n        2 * v\n    } else {\n        0\n    }\n}\npub fn h(mut a: A, k: Int) !noalloc {\n    a.n = k\n}\nfn main() {}\n";
+    assert_eq!(common::codes(src), Vec::<String>::new());
+}
+
 /// A literal past the range of `Int` (`18446744073709551615` is a `U64`) is no bound: the check read it as 0 (`.int()` of its text), so a
 /// `clamp` to it proved a conversion to `U8` safe and the function that is `!nopanic` panicked ("-1 does not fit in U8"). The same clamp
 /// with a bound that is a number is still accepted.
