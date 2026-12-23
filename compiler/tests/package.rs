@@ -947,23 +947,24 @@ fn embed_refuses_a_link_in_the_package() {
     std::fs::write(secret.join("key.txt"), "0123456789").unwrap();
     std::fs::create_dir_all(pkg.join("assets")).unwrap();
     std::fs::write(pkg.join("assets/a.bin"), [1u8, 2, 3]).unwrap();
-    // `dir/assets/a.bin` is what `src/jn/../assets/a.bin` is where the system resolves `..` after a link.
+    // (The links stand outside `src/`: one inside it refuses the package as a whole, `package_paths.rs`.)
+    // `dir/assets/a.bin` is what `jn/../assets/a.bin` is where the system resolves `..` after a link.
     std::fs::create_dir_all(dir.join("assets")).unwrap();
     std::fs::write(dir.join("assets/a.bin"), [1u8, 2, 3, 4, 5, 6, 7]).unwrap();
     let mut links: Vec<PathBuf> = vec![];
     let mut cases: Vec<&str> = vec![];
-    let jn = pkg.join("src/jn");
+    let jn = pkg.join("jn");
     assert!(make_link(&secret, &jn, true), "a link to a directory");
     links.push(jn);
-    cases.push("jn/key.txt");
-    let inner = pkg.join("src/inner");
+    cases.push("../jn/key.txt");
+    let inner = pkg.join("inner");
     assert!(make_link(&pkg.join("assets"), &inner, true), "a link to a directory");
     links.push(inner);
-    cases.push("inner/a.bin");
-    let fl = pkg.join("src/fl.txt");
+    cases.push("../inner/a.bin");
+    let fl = pkg.join("fl.txt");
     if make_link(&secret.join("key.txt"), &fl, false) {
         links.push(fl);
-        cases.push("fl.txt");
+        cases.push("../fl.txt");
     } else {
         eprintln!("skipped: a symbolic link to a file needs a privilege on Windows");
     }
@@ -975,7 +976,7 @@ fn embed_refuses_a_link_in_the_package() {
         assert!(!out.status.success(), "{path}: {}", both(&out));
         assert!(both(&out).contains("error[E0467]") && both(&out).contains("goes through the link"), "{path}: {}", both(&out));
     }
-    std::fs::write(pkg.join("src/main.sq"), root("jn/../assets/a.bin")).unwrap();
+    std::fs::write(pkg.join("src/main.sq"), root("../jn/../assets/a.bin")).unwrap();
     let out = siq(&pkg, &["run"]);
     assert!(!out.status.success() || text(&out.stdout) == "3\n", "{}", both(&out));
     // Without a link on the way a file is read as before.
