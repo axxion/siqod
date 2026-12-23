@@ -864,7 +864,11 @@ fn api_ctx_and_query_answer_what_was_recorded() {
         rng ^= rng << 17;
         (rng % n.max(1) as u64) as usize
     };
-    let files = programs_in(&["tests/cli/tools", "../examples", "tests/lib", "tests/heap"]);
+    let mut files = programs_in(&["tests/cli/tools", "../examples", "tests/lib", "tests/heap"]);
+    // Only the first 51 files are asked about, and one generator draws the questions: the packages that `examples.rs` covers stay out,
+    // so that adding them did not push recorded programs out of the window.
+    let apart = ["chat", "forge", "ledger", "log_stats", "shop", "sprig", "static_site"].map(|p| manifest().join("../examples").join(p));
+    files.retain(|f| !apart.iter().any(|d| f.starts_with(d)));
     let mut asked = 0;
     let ask = |rec: &mut Recording, args: &[&str]| {
         let o = siq(&dir, args);

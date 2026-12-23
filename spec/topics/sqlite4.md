@@ -19,6 +19,40 @@ fn fill(db: sqlite.Rw) -> Res[(), sqlite.Err] {
 }
 ```
 
+A new file, one value written and read back after reopening (`get` answers `Res[Opt[Bytes], sqlite.Err]`: the error of the file, then the absent key):
+
+```siqod run
+use std.fs
+use std.sqlite
+
+fn store() -> Res[(), sqlite.Err] {
+    let db = sqlite.create_rw("app.db", 4096)?      // a new file; `open_rw` needs an existing one
+    let kv = sqlite.kv(db)?
+    let tx = db.begin()?
+    with tx {
+        kv.put("name".to_bytes(), "ann".to_bytes())?
+        tx.commit()?
+    }
+    db.close()?
+    let again = sqlite.open_rw("app.db")?
+    match sqlite.kv(again)?.get("name".to_bytes())? {
+        some(v) => print(v.text().unwrap_or("not UTF-8"))
+        none => print("no such key")
+    }
+    again.close()
+}
+
+fn main() {
+    with fs = fs.memory() {
+        store().unwrap()
+    }
+}
+```
+
+```output
+ann
+```
+
 ## API (all `!fs`, errors are `sqlite.Err`)
 
 ```

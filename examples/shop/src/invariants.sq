@@ -1,0 +1,145 @@
+use pkg.audit
+use pkg.money
+use pkg.catalog
+use pkg.domain
+use pkg.stock
+use pkg.access
+fn sample()->domain.Item{
+catalog.make(catalog.Product{
+sku:"REF-1",
+title:"Sample",
+price:"0.10",
+minimum:0
+}).unwrap()
+}
+fn recorded()->domain.Book{
+var book=domain.empty()
+let item=sample()
+book.items.insert(item.sku,item)
+let req=stock.Movement{
+sku:item.sku,
+id:"receipt",
+action:"receive",
+count:3
+}
+stock.apply(mut book,req,"manager",0).unwrap()
+book
+}
+test"record replays"{
+assert audit.reconcile(recorded()).ok().is_some()
+}
+test"tampered total"{
+var book=recorded()
+book.items["REF-1"].quantity=4
+assert audit.reconcile(book).unwrap_err().contains("mismatch")
+}
+test"tampered journal"{
+var book=recorded()
+book.journal[0].balance=1
+assert audit.reconcile(book).unwrap_err().contains("unexpected balance")
+}
+test"duplicate journal"{
+var book=recorded()
+let entry=book.journal[0]
+book.journal.push(entry)
+assert audit.reconcile(book).unwrap_err().contains("duplicate")
+}
+test"unauthorized historical receipt"{
+var book=recorded()
+book.journal[0].role="clerk"
+assert audit.reconcile(book).unwrap_err().contains("unauthorized")
+}
+test"missing catalog item"{
+var book=recorded()
+book.items.remove("REF-1")
+assert audit.reconcile(book).unwrap_err().contains("orphan")
+}
+test"bad historical amount"{
+var book=recorded()
+book.journal[0].price="0.1"
+assert audit.reconcile(book).unwrap_err().contains("noncanonical")
+}
+test"invalid product names"{
+for name in[""," leading","tail ","=formula","@formula","+sum","-discount","a\nb","a".repeat(101)]{
+assert not domain.title_valid(name)
+}
+assert domain.title_valid("a".repeat(100))
+}
+test"invalid SKU characters"{
+for sku in["","-start","_start","!","a b","a/b","a.b","a".repeat(41)]{
+assert not domain.code(sku)
+}
+assert domain.code("1a-B_C")
+}
+test"reject inexact money"{
+for text in["0","0.00","-1"," 3","1e2","1.234","1.2.3","ten","10000000","1,00"]{
+assert money.price(text).ok().is_none()
+}
+}
+test"normalize decimals"{
+assert money.price("0003").unwrap()=="3.00"
+assert money.price("00.1").unwrap()=="0.10"
+assert money.price("0.01").unwrap()=="0.01"
+assert money.price("9999999.99").unwrap()=="9999999.99"
+}
+test"exact extended value"{
+let value=money.amount("9999999.99",1000000)
+assert money.format(value)=="9999999990000.00"
+assert money.format(money.amount("0.10",3))=="0.30"
+}
+test"separate role secrets"{
+let example="x".repeat(32)
+assert access.configure(example,example).ok().is_none()
+assert access.configure("",example).ok().is_none()
+assert access.configure(example,"a".repeat(31)).ok().is_none()
+}
+test"warehouse capacity"{
+let full=stock.change(sample(),"receive",1000000).unwrap()
+assert stock.change(full,"receive",1).ok().is_none()
+assert stock.change(full,"sell",1000000).unwrap().quantity==0
+}
+test"minimum boundary"{
+var item=sample()
+item.minimum=1000001
+assert domain.check(item).ok().is_none()
+item.minimum=-1
+assert domain.check(item).ok().is_none()
+}
+test"zero and negative quantities"{
+for action in["receive","sell","reserve","collect","release","discard"]{
+for n in[0,-1,1000001]{
+assert stock.change(sample(),action,n).ok().is_none()
+}
+}
+}
+test"reserved units cannot be discarded"{
+let first=stock.change(sample(),"receive",3).unwrap()
+let held=stock.change(first,"reserve",3).unwrap()
+assert stock.change(held,"discard",1).unwrap_err()=="insufficient available stock"
+assert stock.change(held,"sell",1).unwrap_err()=="insufficient available stock"
+assert stock.change(held,"reserve",1).ok().is_none()
+assert stock.change(held,"collect",4).ok().is_none()
+assert stock.change(held,"release",4).ok().is_none()
+}
+prop"reserve release identity"(x:Int){
+let n=1+abs(x%1000)
+let full=stock.change(sample(),"receive",n).unwrap()
+let held=stock.change(full,"reserve",n).unwrap()
+assert domain.available(held)==0
+let free=stock.change(held,"release",n).unwrap()
+assert domain.available(free)==n
+assert free.quantity==full.quantity
+}
+prop"sales conserve balance"(x:Int,y:Int){
+let n=1+abs(x%500)
+let sold=1+abs(y%n)
+let start=stock.change(sample(),"receive",n).unwrap()
+let finish=stock.change(start,"sell",sold).unwrap()
+assert finish.quantity+sold==n
+assert finish.reserved==0
+}
+prop"canonical prices are stable"(x:Int){
+let units=1+abs(x%9999999)
+let canonical=money.price("{units}").unwrap()
+assert money.price(canonical).unwrap()==canonical
+}

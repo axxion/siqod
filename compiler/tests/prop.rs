@@ -53,3 +53,44 @@ fn ungeneratable_types_are_reported() {
     let out = run("prop \"f\" (f: |Int| -> Int) {\n    assert f(1) == f(1)\n}\n");
     assert_eq!(error(&out[0]), "cannot generate values of type `|Int| -> Int`");
 }
+
+/// A library type whose private fields must agree with each other is made only in states its own calls make (an `OrdMap` had keys and
+/// values of different lengths), and one for which no such state is known is refused.
+#[test]
+fn library_values_are_made_whole() {
+    let src = "use std.deque\nuse std.heap\nuse std.bigint\nprop \"ordered maps\" (m: OrdMap[Int, Int]) {\n    assert m.is_valid()\n    for k in m.keys() {\n        assert m.get(k).is_some()\n    }\n}\nprop \"deques\" (d: deque.Deque[Int], v: Int) {\n    var e = d\n    e.push_back(v)\n    e.push_front(v)\n    assert e.len() == d.len() + 2\n    assert e.pop_front() == some(v)\n    assert e.pop_back() == some(v)\n    assert e.to_list() == d.to_list()\n}\nprop \"heaps\" (h: heap.Heap[Int]) {\n    var g = h\n    var out: List[Int] = []\n    loop {\n        match g.pop() {\n            some(x) => out.push(x)\n            none => break\n        }\n    }\n    var want = out\n    want.sort()\n    var down = want\n    down.reverse()\n    assert out == want or out == down\n}\nprop \"big numbers\" (a: bigint.Big) {\n    assert a - a == bigint.of(0)\n    assert bigint.parse(a.to_str()).unwrap() == a\n}\n";
+    let out = run(src);
+    assert_eq!(out.len(), 4);
+    for t in &out {
+        assert!(t.ok, "{}: {:?}", t.name, t.error);
+    }
+    let refused = run("use std.slotmap\nprop \"p\" (s: slotmap.SlotMap[Int]) {\n    assert s.len() >= 0\n}\n");
+    assert!(error(&refused[0]).starts_with("cannot generate values of type `slotmap.SlotMap[Int]`"), "{}", error(&refused[0]));
+}
+
+/// The same for the numbers of a given width and for `Dec`, and a saved input of such a type is taken only when it is a state the
+/// calls make.
+#[test]
+fn library_numbers_are_made_whole() {
+    let src = "use std.fixint\nuse std.decimal\nprop \"unsigned\" (x: fixint.U4) {\n    assert x == fixint.U4.wrap(x.to_int())\n}\nprop \"signed\" (x: fixint.I4) {\n    assert x.to_int() >= -8 and x.to_int() <= 7\n}\nprop \"a word\" (x: fixint.U63) {\n    assert x == x\n}\nprop \"decimals\" (d: decimal.Dec) {\n    assert decimal.parse(d.to_str()).unwrap() == d\n}\nprop \"shrunk\" (d: decimal.Dec, x: fixint.U4) {\n    assert d != d or x != x\n}\n";
+    let out = run(src);
+    assert_eq!(out.len(), 5);
+    for t in &out[..4] {
+        assert!(t.ok, "{}: {:?}", t.name, t.error);
+    }
+    assert!(error(&out[4]).starts_with("falsified by "), "{}", error(&out[4]));
+}
+
+#[test]
+fn a_saved_input_that_is_no_state_of_its_type_is_not_run() {
+    let dir = common::program("t.sq", "prop \"lookup\" (m: OrdMap[Int, Int]) {\n    for k in m.keys() {\n        assert m.get(k).is_some()\n    }\n}\n");
+    // A key with no value beside it: what the generator made before and no call of `OrdMap` does.
+    let saved = dir.join("testdata/prop/lookup");
+    std::fs::create_dir_all(&saved).unwrap();
+    std::fs::write(saved.join("fail-0000000000000000"), "a 3 l 1 i -1 l 0 a 3 l 1 i -1 l 1 i 0 l 0\n").unwrap();
+    let o = common::siq_in(&dir, &["test", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert_eq!(o.status, 1, "{text}");
+    assert!(text.contains("a saved input does not fit"), "{text}");
+}

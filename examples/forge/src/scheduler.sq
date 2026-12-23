@@ -1,0 +1,90 @@
+use pkg.options
+use pkg.model
+use pkg.cache
+use pkg.worker
+use std.task
+struct Work{
+rule:model.Rule
+key:Str
+}
+struct State{
+records:Map[Str,Str]
+completed:Map[Str,Str]
+built:Int
+skipped:Int
+}
+fn prepare(mut state:State,rule:model.Rule,config:options.Options)->Res[Opt[Work],Str]{
+let name=rule.name
+for parent in rule.needs{
+if not state.completed.contains(parent){
+print("{name} waiting for {parent}")
+return ok(none)
+}
+}
+let key=cache.fingerprint(rule,state.completed)?
+let old=state.records.get(name).unwrap_or("")
+var output=""
+if fs.exists(rule.output){
+output=cache.file(rule.output)?
+}
+let reason=cache.reason(old,key,output,config.force)
+print("{name}  {reason}")
+if reason=="current"{
+state.completed.insert(name,old)
+state.skipped+=1
+return ok(none)
+}
+if config.mode=="--explain"{
+return ok(none)
+}
+ok(some(Work{rule:rule,key:key}))
+}
+fn run_batch(mut state:State,batch:List[Work],width:Int)->Res[(),Str]{
+let pool=task.job_pool(width)
+var jobs:List[task.Job[worker.Outcome]]=[]
+for item in batch{
+jobs.push(pool.submit(||worker.execute(item.rule,item.key)))
+}
+var failures:List[Str]=[]
+for job in jobs{
+let result=job.join()
+let name=result.name
+if result.log!=""{
+print("[{name}] {result.log}")
+}
+if result.problem!=""{
+failures.push("{name} {result.problem}")
+}else{
+state.built+=1
+state.records.insert(name,result.stamp)
+state.completed.insert(name,result.stamp)
+}
+}
+pool.close()
+cache.save(state.records)?
+if failures.len()>0{
+return err(failures.join("\n"))
+}
+ok(())
+}
+pub fn build(config:options.Options,rules:Map[Str,model.Rule],layers:List[List[Str]])->Res[(),Str]!stdio!fs!proc{
+var state=State{records:cache.read()?,completed:Map.new(),built:0,skipped:0}
+for layer in layers{
+var batch:List[Work]=[]
+for name in layer{
+let item=prepare(mut state,rules[name],config)?
+if item.is_some(){
+batch.push(item.unwrap())
+}
+}
+if batch.len()>0{
+for item in batch{
+state.records.remove(item.rule.name)
+}
+cache.save(state.records)?
+run_batch(mut state,batch,config.jobs)?
+}
+}
+print("{state.built} built, {state.skipped} current")
+ok(())
+}

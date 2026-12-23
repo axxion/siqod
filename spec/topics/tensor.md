@@ -36,7 +36,7 @@ tensor.from_list(data, shape)   tensor.from_1d(data)
 tensor.arange[T](start, stop, step)   tensor.eye[T](n)   tensor.eye_rect[T](rows, cols)
 ```
 
-All fallible constructors return `Res[Tensor[T], tensor.Err]` (no panics on negative dimensions, length mismatch, size overflow, or `step == 0`).
+`zeros`, `ones`, `full`, `from_list`, `arange`, `eye` and `eye_rect` return `Res[Tensor[T], tensor.Err]`; `scalar` and `from_1d` return the tensor (no panics on negative dimensions, length mismatch, size overflow, or `step == 0`).
 
 ## Metadata, indexing, and zero-copy views
 
@@ -48,6 +48,7 @@ views    view(shape)  reshape(shape)  transpose(a0, a1)  t()  permute(axes)
          slice(specs: List[SliceSpec])  slice_axis(axis, start, stop, step)  select(axis, index)
 ```
 
+- Every operation of the `views` row returns `Res[Tensor[T], tensor.Err]` (`a.t()?.matmul(b)?`); `contiguous()` returns the tensor.
 - `SliceSpec`: `SliceSpec.all()`, `SliceSpec.range(start, stop)`, `SliceSpec.stepped(start, stop, step)`.
 - `view` requires contiguity (`NonContiguousReshape` otherwise); `reshape` is zero-copy when contiguous and copies otherwise, and supports one `-1` inferred dimension (a product of dimensions that overflows `Int` is `SizeOverflow`). `arange` never overflows and refuses more than 2^31 elements (`SizeOverflow`).
 - `transpose`, `t`, `permute`, `squeeze`, `unsqueeze`, `slice`, `slice_axis`, `select`, and `broadcast_to` (stride 0) share the underlying `data` without copying.
@@ -63,7 +64,8 @@ axis     sum_axis(ax, keepdim)  prod_axis(ax, keepdim)  min_axis(ax, keepdim)  m
          mean_axis(ax, keepdim)  argmax_axis(ax, keepdim)
 ```
 
-- Binary elementwise ops apply right-aligned broadcasting (`tensor.broadcast_shape(a, b)`).
+- Returns: `add`, `sub`, `mul`, `div`, `zip_map` and every `_axis` reduction give `Res[Tensor, tensor.Err]`; `neg`, `scale`, `add_scalar`, `map` the tensor; `sum_all`, `prod_all` the scalar `T`.
+- Binary elementwise ops apply right-aligned broadcasting (`tensor.broadcast_shape(a, b)->Res[List[Int], tensor.Err]`).
 - Integer `div` returns `DivisionByZero` or `IntegerOverflow` (`min_value / -1`) instead of trapping.
 - `min_*`, `max_*`, `mean_*`, and `argmax_*` return `EmptyReduction` on zero-sized inputs; `argmax_*` returns the first index achieving the maximum.
 

@@ -1,0 +1,95 @@
+use pkg.model
+use std.crypto
+use std.base64
+pub fn digest(data:Str)->Str{
+base64.encode_bytes(crypto.sha256(data.to_bytes()),true)
+}
+pub fn file(path:Str)->Res[Str,Str]!fs{
+let hash=crypto.sha256_file(path).map_err(|_|"cannot hash {path}")?
+ok(base64.encode_bytes(hash,true))
+}
+pub fn recipe(rule:model.Rule)->Str{
+let fields=[
+"forge-v1",rule.name,rule.program,
+json.encode(rule.arguments),
+json.encode(rule.inputs),
+json.encode(rule.needs),
+rule.output,"{rule.timeout}"
+]
+digest(json.encode(fields))
+}
+pub fn fingerprint(rule:model.Rule,completed:Map[Str,Str])->Res[Str,Str]!fs{
+var pieces=[recipe(rule)]
+for path in rule.inputs{
+pieces.push(file(path)?)
+}
+for parent in rule.needs{
+pieces.push(completed.get(parent).ok_or("missing result for {parent}")?)
+}
+ok(digest(json.encode(pieces)))
+}
+pub fn read()->Res[Map[Str,Str],Str]!fs{
+if not fs.exists(".forge-cache"){
+return ok(Map.new())
+}
+let data=fs.read_text(".forge-cache")?
+let records=json.decode[Map[Str,Str]](data).map_err(|_|"bad cache, move .forge-cache aside")?
+ok(records)
+}
+pub fn save(records:Map[Str,Str])->Res[(),Str]!fs{
+fs.write_text_atomic(".forge-cache",json.encode(records))?
+ok(())
+}
+pub fn reason(old:Str,key:Str,output:Str,force:Bool)->Str{
+if force{
+return"forced"
+}
+if old==""{
+return"no record"
+}
+if output==""{
+return"missing output"
+}
+if not old.starts_with(key+":"){
+return"recipe or input changed"
+}
+if old!=key+":"+output{
+return"modified output"
+}
+"current"
+}
+@sim(clean)
+test"input bytes invalidate even at equal length"{
+with fs=fs.memory(){
+var rule=model.empty("notes")
+rule.inputs=["sample.txt"]
+let parents:Map[Str,Str]=Map.new()
+fs.write_text("sample.txt","one").unwrap()
+let original=fingerprint(rule,parents).unwrap()
+fs.write_text("sample.txt","two").unwrap()
+let changed=fingerprint(rule,parents).unwrap()
+assert changed!=original
+fs.write_text("sample.txt","one").unwrap()
+assert fingerprint(rule,parents).unwrap()==original
+}
+}
+@sim(clean)
+test"record survives serialization and replacement"{
+with fs=fs.memory(){
+var records=read().unwrap()
+assert records.len()==0
+records.insert("package","recipe:artifact")
+save(records).unwrap()
+assert read().unwrap()["package"]=="recipe:artifact"
+records.remove("package")
+save(records).unwrap()
+assert not read().unwrap().contains("package")
+}
+}
+@sim(clean)
+test"corrupt cache gives actionable error"{
+with fs=fs.memory(){
+fs.write_text(".forge-cache","bad data").unwrap()
+assert read().unwrap_err().contains(".forge-cache")
+}
+}
