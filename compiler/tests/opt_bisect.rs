@@ -78,6 +78,38 @@ fn verify_each_works_on_sir_and_build() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `.siq-optdbg.cfg` left in the working directory is not a session: without an optimizer debugging flag
+/// (or its environment variable) it is not read and disables nothing.
+#[test]
+fn a_stray_cfg_in_the_working_directory_is_ignored_without_flags() {
+    let dir = common::program("t.sq", "fn f(x: Int) -> Int {
+    if x % 8 == 0 { x * 2 } else { x + 3 }
+}
+fn main() {
+    print(\"{f(16)}\")
+}
+");
+    let clean = siq_in(&dir, &["sir", "t.sq"]);
+    assert_eq!(clean.status, 0, "{}", clean.stderr);
+    std::fs::write(dir.join(".siq-optdbg.cfg"), "0
+-1
+0
+
+rem_test
+-1
+0
+").unwrap();
+    let stray = siq_in(&dir, &["sir", "t.sq"]);
+    assert_eq!((stray.status, stray.stdout.as_str(), stray.stderr.as_str()), (clean.status, clean.stdout.as_str(), clean.stderr.as_str()), "a stray .siq-optdbg.cfg was read without flags");
+    let off = siq_in(&dir, &["sir", "t.sq", "--disable-pass=rem_test"]);
+    assert_eq!(off.status, 0, "{}", off.stderr);
+    assert_ne!(off.stdout, clean.stdout, "--disable-pass=rem_test had no effect");
+    let ran = siq_in(&dir, &["run", "--disable-pass=rem_test", "t.sq"]);
+    assert_eq!((ran.status, ran.stdout.as_str()), (0, "32
+"), "{}{}", ran.stdout, ran.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn disable_pass_accepts_every_known_pass_and_rejects_unknown() {
     let dir = common::program("t.sq", "fn f(x: Int) -> Int {\n    if x % 8 == 0 { x * 2 } else { x + 3 }\n}\nfn main() {\n    print(\"{f(16)}\")\n}\n");

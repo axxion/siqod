@@ -90,6 +90,34 @@ fn siq_run_gives_what_siq_build_gives() {
     assert!(!pkg.join("target").exists(), "{:?}", names(&pkg));
 }
 
+/// A Windows program that ends with a status whose high bit is set (the exit status of an access violation):
+/// `siq run` must end with that same status, not panic while converting it to I32.
+#[cfg(windows)]
+#[test]
+fn siq_run_keeps_a_large_windows_exit_status() {
+    let dir = common::scratch("run-native-large-status");
+    std::fs::write(
+        dir.join("big.sq"),
+        r#"use std.proc
+use std.fs
+
+pub fn main() !fs !proc {
+    let f = fs.open("nope")
+    match f {
+        ok(_) => {}
+        err(_) => {}
+    }
+    proc.exit(-1073741819)
+}
+"#,
+    )
+    .unwrap();
+    let o = common::siq_in(&dir, &["run", "big.sq"]);
+    assert_eq!(o.status, -1073741819, "{}{}", o.stdout, o.stderr);
+    assert_eq!((o.stdout.as_str(), o.stderr.as_str()), ("", ""), "siq run printed something of its own");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `target/` that was there is left, with what is in it, and holds no executable afterwards.
 #[test]
 fn an_existing_target_directory_is_kept() {
