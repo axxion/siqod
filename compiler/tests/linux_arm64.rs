@@ -174,12 +174,14 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
         let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         // The servers (`http_server`, `netplay_echo/src/server`) serve until they are stopped; `ffi_many_args` needs a library of its
-        // own (`c_calls_pass_arguments_like_c`), `sqlite` the SQLite library; `gpusort` reads the SPIR-V that `siq shader` writes from the directory it is given
-        // and stops without it where there is a Vulkan device (a software one counts).
-        let gpusort = path.components().any(|p| p.as_os_str() == "gpusort");
+        // own (`c_calls_pass_arguments_like_c`), `sqlite` the SQLite library; `concat` (a tool of `examples/forge`) returns an error
+        // without its arguments, which `interp_status` reads as a program that does not compile. A program of `std.vulkan` reads SPIR-V
+        // from a directory it is given or names the device it finds (a software one counts): the interpreter has no device to compare.
+        // `regex_kernel` says whether there is a matching kernel, which only the interpreter has (`regex_kernel.rs` runs it).
+        let card = text.contains("use std.vulkan");
         let c = text.contains("extern \"c\"");
         // These print measured frame times, so two runs differ (`opt.rs` and `macos.rs` leave them out for the same reason).
-        if name == "background_worker" || name == "chunk_queue" || name == "http_server" || name == "server" || name == "ffi_many_args" || name == "sqlite" || gpusort || c && !runs_c(&runner) {
+        if name == "background_worker" || name == "chunk_queue" || name == "http_server" || name == "server" || name == "ffi_many_args" || name == "sqlite" || name == "concat" || name == "regex_kernel" || card || c && !runs_c(&runner) {
             continue;
         }
         let Some(Ok(image)) = executable(&text, &format!("{name}.sq"), "linux-arm64", true, false) else { continue };
@@ -204,7 +206,7 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
             assert_eq!(stdout, std::fs::read_to_string(&expected).unwrap().replace("\r\n", "\n"), "{name}: output");
             assert_eq!(native.status.code(), Some(0), "{name}: {stderr}");
         } else {
-            let (out, trap, status) = common::interp_status(&text, &[]).expect("the interpreter runs it");
+            let (out, trap, status) = common::interp_status(&text, &[]).unwrap_or_else(|| panic!("{}: the interpreter does not run it", path.display()));
             assert_eq!(stdout, out, "{name}: output");
             match trap {
                 None => assert_eq!(native.status.code(), Some(status), "{name}: {stderr}"),
