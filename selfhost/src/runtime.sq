@@ -67,6 +67,16 @@ pub const D_AES_HW=248
 // The trace-table code offset where the running task was spawned, or 0 (same offset in every thread's block).
 pub const B_SPAWN=256
 pub const DATA_SIZE=264
+// Deterministic simulation (7.8a, `--sim` builds only): active flag, splitmix64 state, virtual clock (ns), FNV-1a trace hash, entry count, flags (bit 0 clean, bit 1 race,
+// bit 2 report) and whether the real world is refused now (`covrt.sys_arm`). The words are the first memo table of such a build (`codegen.sq` allocates it before any other,
+// so it starts where the memo tables do); the data of every other build is as it was.
+pub const D_SIM_INIT=384
+pub const D_SIM_STATE=392
+pub const D_SIM_CLOCK=400
+pub const D_SIM_HASH=408
+pub const D_SIM_ENTRIES=416
+pub const D_SIM_FLAGS=424
+pub const D_SIM_ARMED=432
 // The allocator block of a thread: the count of live objects, the free lists and the chunk, laid out as
 // the runtime's data from offset 0 (the block of the main thread); then the thread's closure, its result
 // (integer and float), its handle (Linux: the thread id, cleared by the kernel when the thread is gone) and its
@@ -113,6 +123,8 @@ pub census:Int
 // `siq profile --allocs`: where the data holds the profiler's area (`PROF_HEAD` bytes of control words, then its words), or -1 in every other build (no instruction is added).
 // The allocator then counts down `PROF_ABUDGET` once for every allocation and, when it runs out, notes the allocation for the next poll of the profiler (`prof_alloc`).
 pub prof_at:Int
+// 7.8a: emit hooks for native deterministic simulation (`SIQ_SIM_SEED`), false for freestanding and shared libraries.
+pub sim:Bool
 }
 /// The profiler's area (`codegen.sq` has the sizes): 64 stripes of 64 bytes (`PROF_STRIPES`), the lock, then the words `std/prof.sq` indexes from `PROF_HEAD`.
 pub const PROF_STRIPES=64
@@ -279,7 +291,7 @@ a.alu_rr(x64.ALU_CMP,B64,size,R11)
 a.jcc(x64.CC_A,done)
 a.lea(RCX,x64.mem_base(size,-1))
 a.shift_ri(x64.SH_SHR,B64,RCX,2)
-for k in [1,2,4,8,16,32]{
+for k in[1,2,4,8,16,32]{
 a.mov_rr(B64,R11,RCX)
 a.shift_ri(x64.SH_SHR,B64,R11,k)
 a.alu_rr(x64.ALU_OR,B64,RCX,R11)
@@ -394,6 +406,23 @@ pub unhold:Int
 pub sched:Int
 // 9.350 `--check-leaks`: `note` says how many traps were contained (rax, 0: none) and what that does to the check.
 pub note:Int
+// 7.8a: deterministic simulation runtime (`simrt.sq`).
+pub sim_init:Int
+pub sim_draw:Int
+pub sim_monotonic:Int
+pub sim_wall:Int
+pub sim_sleep:Int
+pub sim_random:Int
+pub sim_note_print:Int
+pub sim_report:Int
+}
+// Precomputed FNV-1a host-call code matching `simhost.mix_str(0, name)`.
+fn sim_host_code(name:Str)->Int{
+var h=(0^name.byte_len()).wrap_mul(1099511628211)
+for k in 0..name.byte_len(){
+h=(h^name.byte_at(k)).wrap_mul(1099511628211)
+}
+h
 }
 // `contain`: the build has `--contain-traps`. Without it `fatal` is `trap` itself, and the labels of the routines are not made, so that the code and the data of a build without the switch are what they were.
 pub fn new_runtime(mut a:x64.Asm,contain:Bool)->Runtime{
@@ -407,10 +436,18 @@ let alloc=a.new_label()
 let free=a.new_label()
 let trace=a.new_label()
 let code=a.new_label()
+let si=a.new_label()
+let sd=a.new_label()
+let sm=a.new_label()
+let sw=a.new_label()
+let ss=a.new_label()
+let sr=a.new_label()
+let sp=a.new_label()
+let srep=a.new_label()
 if contain{
-Runtime{print:print,eprint:eprint,write:write,exit:exit,trap:trap,trap_code:trap_code,alloc:alloc,free:free,trace:trace,code:code,fatal:a.new_label(),contained:a.new_label(),carea:a.new_label(),hold:a.new_label(),unhold:a.new_label(),sched:a.new_label(),note:a.new_label()}
+Runtime{print:print,eprint:eprint,write:write,exit:exit,trap:trap,trap_code:trap_code,alloc:alloc,free:free,trace:trace,code:code,fatal:a.new_label(),contained:a.new_label(),carea:a.new_label(),hold:a.new_label(),unhold:a.new_label(),sched:a.new_label(),note:a.new_label(),sim_init:si,sim_draw:sd,sim_monotonic:sm,sim_wall:sw,sim_sleep:ss,sim_random:sr,sim_note_print:sp,sim_report:srep}
 }else{
-Runtime{print:print,eprint:eprint,write:write,exit:exit,trap:trap,trap_code:trap_code,alloc:alloc,free:free,trace:trace,code:code,fatal:trap,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0}
+Runtime{print:print,eprint:eprint,write:write,exit:exit,trap:trap,trap_code:trap_code,alloc:alloc,free:free,trace:trace,code:code,fatal:trap,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:si,sim_draw:sd,sim_monotonic:sm,sim_wall:sw,sim_sleep:ss,sim_random:sr,sim_note_print:sp,sim_report:srep}
 }
 }
 // Labels of the target-independent helpers used by generated code.
@@ -1035,7 +1072,7 @@ emit_cold_dups(mut a)
 }
 // One step of the byte swap in software (RISC-V, and the bit reversal of x86-64 ends with `bswap`): the bytes of rax in reverse order. Clobbers rcx and rdx.
 fn bswap_soft(mut a:x64.Asm){
-for t in [(8,0x00FF00FF00FF00FF),(16,0x0000FFFF0000FFFF)]{
+for t in[(8,0x00FF00FF00FF00FF),(16,0x0000FFFF0000FFFF)]{
 a.mov_rr(B64,RCX,RAX)
 a.shift_ri(x64.SH_SHR,B64,RCX,t.0)
 a.mov_ri(RDX,t.1)
@@ -1111,7 +1148,7 @@ a.align(16,0xCC)
 a.bind(h.bits_clz)
 let done=a.new_label()
 a.mov_ri(RDX,0)
-for k in [32,16,8,4,2,1]{
+for k in[32,16,8,4,2,1]{
 let skip=a.new_label()
 a.mov_rr(B64,RCX,RAX)
 a.shift_ri(x64.SH_SHR,B64,RCX,64-k)
@@ -1134,7 +1171,7 @@ a.ret()
 }
 a.align(16,0xCC)
 a.bind(h.bits_rbit)
-for t in [(1,0x5555555555555555),(2,0x3333333333333333),(4,0x0F0F0F0F0F0F0F0F)]{
+for t in[(1,0x5555555555555555),(2,0x3333333333333333),(4,0x0F0F0F0F0F0F0F0F)]{
 a.mov_rr(B64,RCX,RAX)
 a.shift_ri(x64.SH_SHR,B64,RCX,t.0)
 a.mov_ri(RDX,t.1)
@@ -1302,7 +1339,7 @@ a.pop(RBX)
 a.ret()
 a.align(16,0xCC)
 a.bind(table)
-a.table_bytes([152, 47, 138, 66, 145, 68, 55, 113, 207, 251, 192, 181, 165, 219, 181, 233, 91, 194, 86, 57, 241, 17, 241, 89, 164, 130, 63, 146, 213, 94, 28, 171, 152, 170, 7, 216, 1, 91, 131, 18, 190, 133, 49, 36, 195, 125, 12, 85, 116, 93, 190, 114, 254, 177, 222, 128, 167, 6, 220, 155, 116, 241, 155, 193, 193, 105, 155, 228, 134, 71, 190, 239, 198, 157, 193, 15, 204, 161, 12, 36, 111, 44, 233, 45, 170, 132, 116, 74, 220, 169, 176, 92, 218, 136, 249, 118, 82, 81, 62, 152, 109, 198, 49, 168, 200, 39, 3, 176, 199, 127, 89, 191, 243, 11, 224, 198, 71, 145, 167, 213, 81, 99, 202, 6, 103, 41, 41, 20, 133, 10, 183, 39, 56, 33, 27, 46, 252, 109, 44, 77, 19, 13, 56, 83, 84, 115, 10, 101, 187, 10, 106, 118, 46, 201, 194, 129, 133, 44, 114, 146, 161, 232, 191, 162, 75, 102, 26, 168, 112, 139, 75, 194, 163, 81, 108, 199, 25, 232, 146, 209, 36, 6, 153, 214, 133, 53, 14, 244, 112, 160, 106, 16, 22, 193, 164, 25, 8, 108, 55, 30, 76, 119, 72, 39, 181, 188, 176, 52, 179, 12, 28, 57, 74, 170, 216, 78, 79, 202, 156, 91, 243, 111, 46, 104, 238, 130, 143, 116, 111, 99, 165, 120, 20, 120, 200, 132, 8, 2, 199, 140, 250, 255, 190, 144, 235, 108, 80, 164, 247, 163, 249, 190, 242, 120, 113, 198, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12])
+a.table_bytes([152,47,138,66,145,68,55,113,207,251,192,181,165,219,181,233,91,194,86,57,241,17,241,89,164,130,63,146,213,94,28,171,152,170,7,216,1,91,131,18,190,133,49,36,195,125,12,85,116,93,190,114,254,177,222,128,167,6,220,155,116,241,155,193,193,105,155,228,134,71,190,239,198,157,193,15,204,161,12,36,111,44,233,45,170,132,116,74,220,169,176,92,218,136,249,118,82,81,62,152,109,198,49,168,200,39,3,176,199,127,89,191,243,11,224,198,71,145,167,213,81,99,202,6,103,41,41,20,133,10,183,39,56,33,27,46,252,109,44,77,19,13,56,83,84,115,10,101,187,10,106,118,46,201,194,129,133,44,114,146,161,232,191,162,75,102,26,168,112,139,75,194,163,81,108,199,25,232,146,209,36,6,153,214,133,53,14,244,112,160,106,16,22,193,164,25,8,108,55,30,76,119,72,39,181,188,176,52,179,12,28,57,74,170,216,78,79,202,156,91,243,111,46,104,238,130,143,116,111,99,165,120,20,120,200,132,8,2,199,140,250,255,190,144,235,108,80,164,247,163,249,190,242,120,113,198,3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12])
 }
 }
 // One AES block (or four) in the xmm registers `rs`: the round keys at `[rbx]`, the number of rounds at `[rsp+64]`. Uses rax, rcx and xmm10.
@@ -3964,7 +4001,17 @@ a.store(B64,x64.mem_data(D_START),RSP)
 a.store(B64,x64.mem_data(area),RDI)
 // The floating-point environment is the default when the program starts (a library loaded with it may have changed it, 9.59).
 a.fenv_reset()
+if opts.sim{
+a.call(rt.sim_init)
+}
 a.call_fn(main)
+if opts.sim{
+a.push(RAX)
+a.push(RAX)
+a.call(rt.sim_report)
+a.pop(RAX)
+a.pop(RAX)
+}
 if opts.check_leaks{
 let okl=a.new_label()
 a.load(B64,RAX,x64.mem_data(D_LIVE))
@@ -4069,7 +4116,7 @@ emit_linux_shim(mut a)
 }else{
 emit_x64_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census,opts.prof_at)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census,opts.prof_at,opts.sim)
 entry
 }
 // Emit the Linux entry point and runtime routines; returns the entry label.
@@ -4167,7 +4214,17 @@ a.alu_ri(x64.ALU_ADD,B64,RSP,64)
 // The floating-point environment is the default when the program starts (a library loaded with it may have changed it, 9.59).
 a.fenv_reset()
 layout_shift(mut a,opts)
+if opts.sim{
+a.call(rt.sim_init)
+}
 a.call_fn(main)
+if opts.sim{
+a.push(RAX)
+a.push(RAX)
+a.call(rt.sim_report)
+a.pop(RAX)
+a.pop(RAX)
+}
 if opts.check_leaks{
 let okl=a.new_label()
 if opts.contain>=0{
@@ -4226,7 +4283,7 @@ a.jmp(crash)
 if a.arm or a.rv{
 emit_linux_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census,opts.prof_at)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census,opts.prof_at,opts.sim)
 entry
 }
 // x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
@@ -4398,12 +4455,16 @@ a.ret()
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
 // With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
 // status) instead of the process.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,lib:Int,count_heap:Bool,census:Int,prof_at:Int){
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,lib:Int,count_heap:Bool,census:Int,prof_at:Int,sim:Bool){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
 a.push(RBX)
 a.mov_rr(B64,RBX,RDI)
+if sim{
+a.mov_ri(RSI,sim_host_code("io.print"))
+a.call(rt.sim_note_print)
+}
 print_lock(mut a,threads)
 log_write(mut a,1,RBX,log)
 a.lea(RBX,x64.Mem.MLabel(newline))
@@ -4416,6 +4477,10 @@ a.align(16,0xCC)
 a.bind(rt.eprint)
 a.push(RBX)
 a.mov_rr(B64,RBX,RDI)
+if sim{
+a.mov_ri(RSI,sim_host_code("io.eprint"))
+a.call(rt.sim_note_print)
+}
 print_lock(mut a,threads)
 log_write(mut a,2,RBX,log)
 a.lea(RBX,x64.Mem.MLabel(newline))
@@ -4428,6 +4493,10 @@ a.align(16,0xCC)
 a.bind(rt.write)
 a.push(RBX)
 a.mov_rr(B64,RBX,RDI)
+if sim{
+a.mov_ri(RSI,sim_host_code("io.write"))
+a.call(rt.sim_note_print)
+}
 print_lock(mut a,threads)
 log_write(mut a,1,RBX,log)
 print_unlock(mut a,threads)
@@ -4479,6 +4548,9 @@ log_write(mut a,2,RBX,log)
 a.lea(R10,x64.Mem.MLabel(newline))
 log_write(mut a,2,R10,log)
 emit_trace(mut a,rt,mut strings,newline,false,threads,-1,log,-1)
+if sim{
+a.call(rt.sim_report)
+}
 a.mov_rr(B64,RDI,RBP)
 if quit>=0{
 a.jmp(quit)
@@ -4840,6 +4912,13 @@ a.store(B64,x64.mem_data(D_START),RSP)
 a.alu_ri(x64.ALU_SUB,B64,RSP,8)
 }
 a.call_fn(main)
+if opts.sim{
+a.push(RAX)
+a.push(RAX)
+a.call(rt.sim_report)
+a.pop(RAX)
+a.pop(RAX)
+}
 if opts.check_leaks{
 let okl=a.new_label()
 a.load(B64,RAX,x64.mem_data(D_LIVE))
@@ -5440,7 +5519,7 @@ a.jcc(x64.CC_NE,done)
 a.load(B64,RBX,x64.mem_data(words+UW_COMINIT))
 a.test_rr(B64,RBX,RBX)
 a.jcc(x64.CC_NE,sready)
-for pv in [(1017,0),(1019,128),(1016,1),(1017,0),(1019,3),(1018,199),(1020,11)]{
+for pv in[(1017,0),(1019,128),(1016,1),(1017,0),(1019,3),(1018,199),(1020,11)]{
 a.mov_ri(RDX,pv.0)
 a.mov_ri(RAX,pv.1)
 a.io_out_dx(8)
@@ -5688,7 +5767,17 @@ a.call_m(mac("sigaction"))
 a.alu_ri(x64.ALU_ADD,B64,RSP,48)
 // The floating-point environment is the default when the program starts (a library loaded with it may have changed it, 9.59).
 a.fenv_reset()
+if opts.sim{
+a.call(rt.sim_init)
+}
 a.call_fn(main)
+if opts.sim{
+a.push(RAX)
+a.push(RAX)
+a.call(rt.sim_report)
+a.pop(RAX)
+a.pop(RAX)
+}
 if opts.check_leaks{
 let okl=a.new_label()
 a.load(B64,RAX,x64.mem_data(D_LIVE))
@@ -5736,7 +5825,7 @@ if app>=0{
 emit_ios_log(mut a,log,quit,app,formats[0],formats[1])
 }
 // The shim counts the bytes of `mmap`, `munmap` and `mremap` against `HEAP_LIMIT` itself.
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,false,opts.census,opts.prof_at)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,false,opts.census,opts.prof_at,opts.sim)
 entry
 }
 // macOS: `r` bytes fewer taken from the system (atomically when threads run). Clobbers `t`.
@@ -7185,7 +7274,17 @@ a.call_m(x64.Mem.MSym(set_filter))
 // The floating-point environment is the default when the program starts (a library loaded with it may have changed it, 9.59).
 a.fenv_reset()
 layout_shift(mut a,opts)
+if opts.sim{
+a.call(rt.sim_init)
+}
 a.call_fn(main)
+if opts.sim{
+a.push(RAX)
+a.push(RAX)
+a.call(rt.sim_report)
+a.pop(RAX)
+a.pop(RAX)
+}
 if opts.check_leaks{
 let okl=a.new_label()
 if opts.contain>=0{
@@ -7249,6 +7348,10 @@ a.jmp(crash)
 a.align(16,0xCC)
 a.bind(rt.print)
 a.alu_ri(x64.ALU_SUB,B64,RSP,FRAME)
+if opts.sim{
+a.mov_ri(RSI,sim_host_code("io.print"))
+a.call(rt.sim_note_print)
+}
 print_lock(mut a,opts.threads)
 std_handle(mut a,STDOUT)
 write_str(mut a,RDI)
@@ -7261,6 +7364,10 @@ a.ret()
 a.align(16,0xCC)
 a.bind(rt.eprint)
 a.alu_ri(x64.ALU_SUB,B64,RSP,FRAME)
+if opts.sim{
+a.mov_ri(RSI,sim_host_code("io.eprint"))
+a.call(rt.sim_note_print)
+}
 print_lock(mut a,opts.threads)
 std_handle(mut a,STDERR)
 write_str(mut a,RDI)
@@ -7273,6 +7380,10 @@ a.ret()
 a.align(16,0xCC)
 a.bind(rt.write)
 a.alu_ri(x64.ALU_SUB,B64,RSP,FRAME)
+if opts.sim{
+a.mov_ri(RSI,sim_host_code("io.write"))
+a.call(rt.sim_note_print)
+}
 print_lock(mut a,opts.threads)
 std_handle(mut a,STDOUT)
 write_str(mut a,RDI)
@@ -7318,6 +7429,9 @@ write_str(mut a,RDI)
 a.lea(RAX,x64.Mem.MLabel(newline))
 write_str(mut a,RAX)
 emit_trace(mut a,rt,mut strings,newline,true,opts.threads,-1,-1,-1)
+if opts.sim{
+a.call(rt.sim_report)
+}
 a.mov_rr(B64,RCX,RSI)
 a.call_m(x64.Mem.MSym(EXIT_PROCESS))
 a.int3()

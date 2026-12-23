@@ -36,10 +36,12 @@
 ;; never come back from it).
 (func $backoff
   (local $end i64)
-  call $monotonic i64.const 100000 i64.add local.set $end
+  call $monotonic i64.const 100000 i64.add local.set $end ;;@plain
+;;@sim i32.const 1 call $clock i64.const 100000 i64.add local.set $end
   block $done
     loop $spin
-      call $monotonic local.get $end i64.ge_s br_if $done
+      call $monotonic local.get $end i64.ge_s br_if $done ;;@plain
+;;@sim i32.const 1 call $clock local.get $end i64.ge_s br_if $done
       br $spin
     end
   end
@@ -83,17 +85,20 @@
 )
 
 (func $print (param $s i64)
+;;@sim local.get $s i64.const 7965430567568776329 call $sim_note_print
   i32.const 1 local.get $s call $write_str
   i32.const 1 str "\n" call $write_str
 )
 
 (func $eprint (param $s i64)
+;;@sim local.get $s i64.const 4336154898569367705 call $sim_note_print
   i32.const 2 local.get $s call $write_str
   i32.const 2 str "\n" call $write_str
 )
 
 ;; `io.write`: the text on standard output, no newline.
 (func $write (param $s i64)
+;;@sim local.get $s i64.const -934360513171309703 call $sim_note_print
   i32.const 1 local.get $s call $write_str
 )
 
@@ -1478,17 +1483,223 @@
   i32.const 184 i64.load
 )
 
+;;@sim ;; Deterministic simulation runtime (7.8a): memory words 360-407.
+;;@sim ;; 360: init (0 uninit, 1 inactive, 2 active), 368: splitmix64 state, 376: virtual clock (ns),
+;;@sim ;; 384: FNV-1a trace hash, 392: entries, 400: flags (bit 0 clean, bit 1 race).
+;;@sim (func $sim_mix (param $h i64) (param $v i64) (result i64)
+;;@sim local.get $h local.get $v i64.xor i64.const 1099511628211 i64.mul
+;;@sim )
+
+;;@sim (func $sim_finish (param $z i64) (result i64)
+;;@sim local.get $z local.get $z i64.const 30 i64.shr_u i64.xor i64.const -4658895280553007687 i64.mul local.set $z
+;;@sim local.get $z local.get $z i64.const 27 i64.shr_u i64.xor i64.const -7723592293110705685 i64.mul local.set $z
+;;@sim local.get $z local.get $z i64.const 31 i64.shr_u i64.xor
+;;@sim )
+
+;;@sim (func $sim_match_prefix (param $p i32) (param $s i64) (result i32)
+;;@sim (local $sa i32) (local $sl i32) (local $j i32)
+;;@sim local.get $s i32.wrap_i64 local.tee $sa i32.load offset=8 local.set $sl
+;;@sim local.get $sa i32.const 16 i32.add local.set $sa
+;;@sim i32.const 0 local.set $j
+;;@sim block $done
+;;@sim loop $byte
+;;@sim local.get $j local.get $sl i32.ge_u
+;;@sim if
+;;@sim local.get $p local.get $sl i32.add return
+;;@sim end
+;;@sim local.get $p local.get $j i32.add i32.load8_u
+;;@sim local.get $sa local.get $j i32.add i32.load8_u
+;;@sim i32.ne br_if $done
+;;@sim local.get $j i32.const 1 i32.add local.set $j
+;;@sim br $byte
+;;@sim end
+;;@sim end
+;;@sim i32.const 0
+;;@sim )
+
+;;@sim (func $sim_init
+;;@sim (local $count i32) (local $envp i64) (local $buf i64) (local $k i32) (local $p i32) (local $v i32)
+;;@sim (local $acc i64) (local $d i64) (local $n i32) (local $bad i32)
+;;@sim i32.const 360 i64.const 1 i64.store
+;;@sim i32.const 400 i64.const 0 i64.store
+;;@sim i32.const 176 i32.const 180 call $environ_sizes_get drop
+;;@sim i32.const 176 i32.load local.set $count
+;;@sim local.get $count i32.eqz
+;;@sim if
+;;@sim return
+;;@sim end
+;;@sim local.get $count i64.extend_i32_u i64.const 2 i64.shl i64.const 8 i64.add call $alloc local.set $envp
+;;@sim i32.const 180 i32.load i64.extend_i32_u i64.const 8 i64.add call $alloc local.set $buf
+;;@sim local.get $envp i32.wrap_i64 local.get $buf i32.wrap_i64 call $environ_get drop
+;;@sim i32.const 0 local.set $k
+;;@sim block $done
+;;@sim loop $entry
+;;@sim local.get $k local.get $count i32.ge_u br_if $done
+;;@sim local.get $envp i32.wrap_i64 local.get $k i32.const 2 i32.shl i32.add i32.load local.set $p
+;;@sim local.get $k i32.const 1 i32.add local.set $k
+;;@sim local.get $p str "SIQ_SIM_SEED=" call $sim_match_prefix local.tee $v
+;;@sim if
+;;@sim i64.const 0 local.set $acc
+;;@sim i32.const 0 local.set $n
+;;@sim i32.const 0 local.set $bad
+;;@sim block $pdone
+;;@sim loop $pdigit
+;;@sim local.get $v local.get $n i32.add i32.load8_u i64.extend_i32_u local.set $d
+;;@sim local.get $d i64.eqz br_if $pdone
+;;@sim local.get $d i64.const 48 i64.sub local.set $d
+;;@sim local.get $d i64.const 9 i64.gt_u
+;;@sim if
+;;@sim i32.const 1 local.set $bad br $pdone
+;;@sim end
+;;@sim local.get $acc i64.const 922337203685477580 i64.gt_u
+;;@sim if
+;;@sim i32.const 1 local.set $bad br $pdone
+;;@sim end
+;;@sim local.get $acc i64.const 922337203685477580 i64.eq
+;;@sim if
+;;@sim local.get $d i64.const 7 i64.gt_u
+;;@sim if
+;;@sim i32.const 1 local.set $bad br $pdone
+;;@sim end
+;;@sim end
+;;@sim local.get $acc i64.const 10 i64.mul local.get $d i64.add local.set $acc
+;;@sim local.get $n i32.const 1 i32.add local.set $n
+;;@sim br $pdigit
+;;@sim end
+;;@sim end
+;;@sim local.get $bad i32.eqz
+;;@sim if
+;;@sim local.get $n i32.const 0 i32.gt_s
+;;@sim if
+;;@sim i32.const 368
+;;@sim local.get $acc i64.const -7046029254386353131 i64.mul i64.const 2463534242 i64.xor call $sim_finish
+;;@sim i64.store
+;;@sim i32.const 376 i64.const 0 i64.store
+;;@sim i32.const 384 i64.const -5808588758991127739 i64.store
+;;@sim i32.const 392 i64.const 0 i64.store
+;;@sim i32.const 360 i64.const 2 i64.store
+;;@sim end
+;;@sim end
+;;@sim end
+;;@sim local.get $p str "SIQ_SIM_CLEAN=" call $sim_match_prefix local.tee $v
+;;@sim if
+;;@sim local.get $v i32.load8_u i32.const 49 i32.eq
+;;@sim if
+;;@sim local.get $v i32.const 1 i32.add i32.load8_u i32.eqz
+;;@sim if
+;;@sim i32.const 400 i32.const 400 i64.load i64.const 1 i64.or i64.store
+;;@sim end
+;;@sim end
+;;@sim end
+;;@sim local.get $p str "SIQ_SIM_RACE=" call $sim_match_prefix local.tee $v
+;;@sim if
+;;@sim local.get $v i32.load8_u i32.const 49 i32.eq
+;;@sim if
+;;@sim local.get $v i32.const 1 i32.add i32.load8_u i32.eqz
+;;@sim if
+;;@sim i32.const 400 i32.const 400 i64.load i64.const 2 i64.or i64.store
+;;@sim end
+;;@sim end
+;;@sim end
+;;@sim br $entry
+;;@sim end
+;;@sim end
+;;@sim local.get $envp call $free
+;;@sim local.get $buf call $free
+;;@sim )
+
+;;@sim (func $sim_ensure
+;;@sim i32.const 360 i64.load i64.eqz
+;;@sim if
+;;@sim call $sim_init
+;;@sim end
+;;@sim i32.const 360 i64.load i64.const 2 i64.ne
+;;@sim if
+;;@sim str "a program built with `--sim` needs SIQ_SIM_SEED, a number from 0 to 9223372036854775807" call $trap
+;;@sim end
+;;@sim )
+
+;;@sim (func $sim_draw (param $n i64) (result i64)
+;;@sim (local $x i64) (local $k i64) (local $h i64)
+;;@sim call $sim_ensure
+;;@sim i32.const 360 i64.load i64.const 2 i64.ne
+;;@sim if
+;;@sim i64.const -1 return
+;;@sim end
+;;@sim local.get $n i64.const -1 i64.eq
+;;@sim if
+;;@sim i32.const 400 i64.load i64.const 1 i64.and i64.const 1 i64.xor return
+;;@sim end
+;;@sim local.get $n i64.const -2 i64.eq
+;;@sim if
+;;@sim i32.const 400 i64.load i64.const 1 i64.shr_u i64.const 1 i64.and return
+;;@sim end
+;;@sim local.get $n i64.const -3 i64.eq
+;;@sim if
+;;@sim i32.const 384 i64.load return
+;;@sim end
+;;@sim local.get $n i64.const -4 i64.eq
+;;@sim if
+;;@sim i32.const 392 i64.load return
+;;@sim end
+;;@sim local.get $n i64.const 1 i64.le_s
+;;@sim if
+;;@sim i64.const 0 return
+;;@sim end
+;;@sim i32.const 368 i64.load i64.const -7046029254386353131 i64.add local.set $x
+;;@sim i32.const 368 local.get $x i64.store
+;;@sim local.get $x call $sim_finish i64.const 9223372036854775807 i64.and local.get $n i64.rem_s local.set $k
+;;@sim i32.const 384 i64.load i64.const 1 call $sim_mix local.get $n call $sim_mix local.get $k call $sim_mix local.set $h
+;;@sim i32.const 384 local.get $h i64.store
+;;@sim i32.const 392 i32.const 392 i64.load i64.const 1 i64.add i64.store
+;;@sim local.get $k
+;;@sim )
+
+;;@sim (func $sim_note_print (param $s i64) (param $code i64)
+;;@sim (local $h i64)
+;;@sim call $sim_ensure
+;;@sim i32.const 360 i64.load i64.const 2 i64.ne
+;;@sim if
+;;@sim return
+;;@sim end
+;;@sim i32.const 384 i64.load i64.const 6 call $sim_mix local.get $code call $sim_mix
+;;@sim local.get $s i32.wrap_i64 i64.load offset=8 call $sim_mix local.set $h
+;;@sim i32.const 384 local.get $h i64.store
+;;@sim i32.const 392 i32.const 392 i64.load i64.const 1 i64.add i64.store
+;;@sim )
+
 (func $monotonic (result i64)
+;;@sim (local $t i64)
+;;@sim call $sim_ensure
+;;@sim i32.const 360 i64.load i64.const 2 i64.eq
+;;@sim if
+;;@sim i32.const 376 i64.load local.set $t
+;;@sim i32.const 384 i32.const 384 i64.load i64.const 2 call $sim_mix local.get $t call $sim_mix i64.store
+;;@sim i32.const 392 i32.const 392 i64.load i64.const 1 i64.add i64.store
+;;@sim local.get $t return
+;;@sim end
   i32.const 1 call $clock
 )
 
 (func $wall (result i64)
+;;@sim (local $t i64)
+;;@sim call $sim_ensure
+;;@sim i32.const 360 i64.load i64.const 2 i64.eq
+;;@sim if
+;;@sim i32.const 376 i64.load local.set $t
+;;@sim i32.const 384 i32.const 384 i64.load i64.const 3 call $sim_mix local.get $t call $sim_mix i64.store
+;;@sim i32.const 392 i32.const 392 i64.load i64.const 1 i64.add i64.store
+;;@sim local.get $t i64.const 1700000000000000000 i64.add return
+;;@sim end
   i32.const 0 call $clock
 )
 
 ;; `n` bytes from the system's random number generator (`random_get`), as a `Bytes` object; a failure of the system traps.
 (func $random (param $n i64) (result i64)
   (local $s i64) (local $p i32) (local $left i32) (local $k i32)
+;;@sim (local $raw i64)
+;;@sim call $sim_ensure
+;;@sim local.get $n local.set $raw
   local.get $n i64.const 0 i64.lt_s
   if
     i64.const 0 local.set $n
@@ -1497,6 +1708,21 @@
   local.get $s i32.wrap_i64 local.get $n i64.store offset=8
   local.get $s i32.wrap_i64 i32.const 16 i32.add local.set $p
   local.get $n i32.wrap_i64 local.set $left
+;;@sim i32.const 360 i64.load i64.const 2 i64.eq
+;;@sim if
+;;@sim block $sdone
+;;@sim loop $stop
+;;@sim local.get $left i32.eqz br_if $sdone
+;;@sim local.get $p i64.const 256 call $sim_draw i32.wrap_i64 i32.store8
+;;@sim local.get $p i32.const 1 i32.add local.set $p
+;;@sim local.get $left i32.const 1 i32.sub local.set $left
+;;@sim br $stop
+;;@sim end
+;;@sim end
+;;@sim i32.const 384 i32.const 384 i64.load i64.const 5 call $sim_mix local.get $raw call $sim_mix i64.store
+;;@sim i32.const 392 i32.const 392 i64.load i64.const 1 i64.add i64.store
+;;@sim local.get $s return
+;;@sim end
   block $done
     loop $top
       local.get $left i32.eqz br_if $done
@@ -1515,6 +1741,22 @@
 
 ;; Wait `nanos` nanoseconds (a relative clock subscription of `poll_oneoff`).
 (func $sleep (param $nanos i64)
+;;@sim (local $d i64)
+;;@sim call $sim_ensure
+;;@sim i32.const 360 i64.load i64.const 2 i64.eq
+;;@sim if
+;;@sim local.get $nanos i64.const 0 i64.gt_s
+;;@sim if (result i64)
+;;@sim local.get $nanos
+;;@sim else
+;;@sim i64.const 0
+;;@sim end
+;;@sim local.set $d
+;;@sim i32.const 376 i32.const 376 i64.load local.get $d i64.add i64.store
+;;@sim i32.const 384 i32.const 384 i64.load i64.const 4 call $sim_mix local.get $d call $sim_mix i64.store
+;;@sim i32.const 392 i32.const 392 i64.load i64.const 1 i64.add i64.store
+;;@sim return
+;;@sim end
   local.get $nanos i64.const 0 i64.le_s
   if
     return

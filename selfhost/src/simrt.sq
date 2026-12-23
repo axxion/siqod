@@ -1,0 +1,516 @@
+// Deterministic simulation runtime for native programs (7.8a): `SIQ_SIM_SEED` (0..2^63-1), optional
+// `SIQ_SIM_CLEAN=1`, `SIQ_SIM_RACE=1` and `SIQ_SIM_REPORT=1`. Matches `simhost.sq` (GENERATOR = 2) bit for bit:
+// splitmix64 draw stream, virtual nanosecond clock starting at 0 (wall clock at 2023-11-14), and 64-bit FNV-1a
+// trace hash folded on draws, clock reads, sleeps, random bytes and print calls.
+use pkg.runtime
+use pkg.x64
+const RAX=0
+const RCX=1
+const RDX=2
+const RBX=3
+const RSP=4
+const RBP=5
+const RSI=6
+const RDI=7
+const R8=8
+const R9=9
+const R10=10
+const R11=11
+const R12=12
+const R13=13
+const R14=14
+const R15=15
+const B8=x64.Size.B8
+const B16=x64.Size.B16
+const B32=x64.Size.B32
+const B64=x64.Size.B64
+// Must match `simhost.sq`.
+const GENERATOR=2
+const MAX63=9223372036854775807
+const MAX63_DIV10=922337203685477580
+const WALL_START=1700000000000000000
+const GAMMA=-7046029254386353131
+const MUL1=-4658895280553007687
+const MUL2=-7723592293110705685
+const FNV_BASIS=-3750763034362895579
+const FNV_PRIME=1099511628211
+const K_DRAW=1
+const K_CLOCK=2
+const K_WALL=3
+const K_SLEEP=4
+const K_RANDOM=5
+const K_HOST=6
+const SYS_WRITE=1
+const STDERR=-12
+fn mix_const(h:Int,v:Int)->Int{
+(h^v).wrap_mul(FNV_PRIME)
+}
+/// Precomputed host-call code matching `simhost.mix_str(0, name)`.
+pub fn host_code(name:Str)->Int{
+var h=mix_const(0,name.byte_len())
+for k in 0..name.byte_len(){
+h=mix_const(h,name.byte_at(k))
+}
+h
+}
+// splitmix64 finalizer on RAX; clobbers RCX, RDX.
+fn emit_finish(mut a:x64.Asm){
+a.mov_rr(B64,RCX,RAX)
+a.shift_ri(x64.SH_SHR,B64,RCX,30)
+a.alu_rr(x64.ALU_XOR,B64,RAX,RCX)
+a.mov_ri(RDX,MUL1)
+a.imul_rr(B64,RAX,RDX)
+a.mov_rr(B64,RCX,RAX)
+a.shift_ri(x64.SH_SHR,B64,RCX,27)
+a.alu_rr(x64.ALU_XOR,B64,RAX,RCX)
+a.mov_ri(RDX,MUL2)
+a.imul_rr(B64,RAX,RDX)
+a.mov_rr(B64,RCX,RAX)
+a.shift_ri(x64.SH_SHR,B64,RCX,31)
+a.alu_rr(x64.ALU_XOR,B64,RAX,RCX)
+}
+// Mixes register `v` into R8 using FNV_PRIME in R9.
+fn emit_mix_r(mut a:x64.Asm,v:Int){
+a.alu_rr(x64.ALU_XOR,B64,R8,v)
+a.imul_rr(B64,R8,R9)
+}
+// Mixes small constant `c` into R8 using FNV_PRIME in R9; clobbers R10.
+fn emit_mix_i(mut a:x64.Asm,c:Int){
+a.mov_ri(R10,c)
+emit_mix_r(mut a,R10)
+}
+// Increments D_SIM_ENTRIES; clobbers R10.
+fn emit_bump_entries(mut a:x64.Asm){
+a.load(B64,R10,x64.mem_data(runtime.D_SIM_ENTRIES))
+a.alu_ri(x64.ALU_ADD,B64,R10,1)
+a.store(B64,x64.mem_data(runtime.D_SIM_ENTRIES),R10)
+}
+fn emit_win_env_bytes(mut a:x64.Asm,name:Str,buf_off:Int,not_found:Int){
+let wide=a.new_label()
+let narrow=a.new_label()
+let got=a.new_label()
+let after=a.new_label()
+let get_env=runtime.import_index("GetEnvironmentVariableW")
+a.lea(RCX,x64.Mem.MLabel(wide))
+a.lea(RDX,x64.mem_base(RSP,buf_off))
+a.mov_ri(R8,40)
+a.call_m(x64.Mem.MSym(get_env))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,not_found)
+a.alu_ri(x64.ALU_CMP,B64,RAX,40)
+a.jcc(x64.CC_AE,not_found)
+a.mov_ri(RCX,0)
+a.bind(narrow)
+a.alu_rr(x64.ALU_CMP,B64,RCX,RAX)
+a.jcc(x64.CC_AE,got)
+a.load(B16,RDX,x64.mem_indexed(RSP,RCX,2,buf_off))
+a.alu_ri(x64.ALU_CMP,B64,RDX,127)
+a.jcc(x64.CC_A,not_found)
+a.store(B8,x64.mem_indexed(RSP,RCX,1,buf_off),RDX)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(narrow)
+a.bind(got)
+a.store_imm(B8,x64.mem_indexed(RSP,RCX,1,buf_off),0)
+a.lea(R14,x64.mem_base(RSP,buf_off))
+a.jmp(after)
+a.bind(wide)
+var units:List[Int]=[]
+for c in name.chars(){
+units.push(c.code())
+units.push(0)
+}
+units.push(0)
+units.push(0)
+a.data(units)
+a.align(16,0xCC)
+a.bind(after)
+}
+// Scans Unix envp (from D_START) for `name=` (e.g. "SIQ_SIM_SEED="); on match sets R14 to value, else jumps to `not_found`.
+// Clobbers RAX, RCX, RDX, R12, R13, R14.
+fn emit_unix_env_bytes(mut a:x64.Asm,name_eq:Str,not_found:Int){
+let key=a.new_label()
+let top=a.new_label()
+let cmp=a.new_label()
+let next=a.new_label()
+let matched=a.new_label()
+let after=a.new_label()
+a.load(B64,R13,x64.mem_data(runtime.D_START))
+a.test_rr(B64,R13,R13)
+a.jcc(x64.CC_E,not_found)
+a.load(B64,RAX,x64.mem_base(R13,0))
+a.lea(R13,x64.mem_indexed(R13,RAX,8,16))
+a.lea(R12,x64.Mem.MLabel(key))
+a.bind(top)
+a.load(B64,R14,x64.mem_base(R13,0))
+a.test_rr(B64,R14,R14)
+a.jcc(x64.CC_E,not_found)
+a.mov_ri(RCX,0)
+a.bind(cmp)
+a.alu_ri(x64.ALU_CMP,B64,RCX,name_eq.byte_len())
+a.jcc(x64.CC_AE,matched)
+a.load(B8,RAX,x64.mem_indexed(R14,RCX,1,0))
+a.load(B8,RDX,x64.mem_indexed(R12,RCX,1,0))
+a.alu_rr(x64.ALU_CMP,B64,RAX,RDX)
+a.jcc(x64.CC_NE,next)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(cmp)
+a.bind(next)
+a.alu_ri(x64.ALU_ADD,B64,R13,8)
+a.jmp(top)
+a.bind(matched)
+a.alu_rr(x64.ALU_ADD,B64,R14,RCX)
+a.jmp(after)
+a.bind(key)
+var bs:List[Int]=[]
+for k in 0..name_eq.byte_len(){
+bs.push(name_eq.byte_at(k))
+}
+a.data(bs)
+a.align(16,0xCC)
+a.bind(after)
+}
+// Checks whether env var `name` equals "1"; if so ORs `bit` into D_SIM_FLAGS.
+fn emit_flag_env(mut a:x64.Asm,windows:Bool,name:Str,bit:Int,buf_off:Int){
+let skip=a.new_label()
+if windows{
+emit_win_env_bytes(mut a,name,buf_off,skip)
+}else{
+emit_unix_env_bytes(mut a,"{name}=",skip)
+}
+a.load(B8,RAX,x64.mem_base(R14,0))
+a.alu_ri(x64.ALU_CMP,B64,RAX,49)
+a.jcc(x64.CC_NE,skip)
+a.load(B8,RAX,x64.mem_base(R14,1))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,skip)
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_FLAGS))
+a.alu_ri(x64.ALU_OR,B64,RAX,bit)
+a.store(B64,x64.mem_data(runtime.D_SIM_FLAGS),RAX)
+a.bind(skip)
+}
+/// Emits all simulation runtime routines into `a`, binding the `sim_*` labels of `rt`.
+pub fn emit(mut a:x64.Asm,rt:runtime.Runtime,windows:Bool,mut strings:runtime.Strings){
+// A simulated program with no seed, or with a text that is no seed, ends before it does anything: it must not run on the real world by mistake.
+let no_seed=runtime.str_label(mut a,mut strings,"a program built with `--sim` needs SIQ_SIM_SEED, a number from 0 to 9223372036854775807")
+// 1. sim_init(): reads SIQ_SIM_SEED (and SIQ_SIM_CLEAN, SIQ_SIM_RACE, SIQ_SIM_REPORT).
+a.align(16,0xCC)
+a.bind(rt.sim_init)
+{
+let done=a.new_label()
+let bad=a.new_label()
+let digit=a.new_label()
+let parsed=a.new_label()
+let ok_digit=a.new_label()
+for r in[RBX,R12,R13,R14]{
+a.push(r)
+}
+// 4 pushes (32) + return addr (8) = 40; frame 136 -> 176 (16-aligned).
+// Windows shadow space at rsp+0..32, buffer at rsp+48 (80 bytes).
+a.alu_ri(x64.ALU_SUB,B64,RSP,136)
+if windows{
+emit_win_env_bytes(mut a,"SIQ_SIM_SEED",48,bad)
+}else{
+emit_unix_env_bytes(mut a,"SIQ_SIM_SEED=",bad)
+}
+// Parse non-empty unsigned decimal 0..=MAX63 from R14.
+a.mov_ri(RAX,0)
+a.mov_ri(RCX,0)
+a.mov_ri(R12,MAX63_DIV10)
+a.bind(digit)
+a.load(B8,RDX,x64.mem_indexed(R14,RCX,1,0))
+a.test_rr(B64,RDX,RDX)
+a.jcc(x64.CC_E,parsed)
+a.alu_ri(x64.ALU_SUB,B64,RDX,48)
+a.alu_ri(x64.ALU_CMP,B64,RDX,9)
+a.jcc(x64.CC_A,bad)
+a.alu_rr(x64.ALU_CMP,B64,RAX,R12)
+a.jcc(x64.CC_B,ok_digit)
+a.jcc(x64.CC_A,bad)
+a.alu_ri(x64.ALU_CMP,B64,RDX,7)
+a.jcc(x64.CC_A,bad)
+a.bind(ok_digit)
+a.imul_rri(B64,RAX,RAX,10)
+a.alu_rr(x64.ALU_ADD,B64,RAX,RDX)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(digit)
+a.bind(parsed)
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_E,bad)
+// Active! state = finish(seed.wrap_mul(GAMMA) ^ 2463534242)
+a.mov_ri(RDX,GAMMA)
+a.imul_rr(B64,RAX,RDX)
+a.mov_ri(RDX,2463534242)
+a.alu_rr(x64.ALU_XOR,B64,RAX,RDX)
+emit_finish(mut a)
+a.store(B64,x64.mem_data(runtime.D_SIM_STATE),RAX)
+a.store_imm(B64,x64.mem_data(runtime.D_SIM_CLOCK),0)
+a.mov_ri(RAX,mix_const(FNV_BASIS,GENERATOR))
+a.store(B64,x64.mem_data(runtime.D_SIM_HASH),RAX)
+a.store_imm(B64,x64.mem_data(runtime.D_SIM_ENTRIES),0)
+a.store_imm(B64,x64.mem_data(runtime.D_SIM_FLAGS),0)
+a.store_imm(B64,x64.mem_data(runtime.D_SIM_INIT),1)
+a.store_imm(B64,x64.mem_data(runtime.D_SIM_ARMED),1)
+emit_flag_env(mut a,windows,"SIQ_SIM_CLEAN",1,48)
+emit_flag_env(mut a,windows,"SIQ_SIM_RACE",2,48)
+emit_flag_env(mut a,windows,"SIQ_SIM_REPORT",4,48)
+a.jmp(done)
+a.bind(bad)
+a.lea(RDI,x64.Mem.MLabel(no_seed))
+a.call(rt.trap)
+a.bind(done)
+a.alu_ri(x64.ALU_ADD,B64,RSP,136)
+for r in[R14,R13,R12,RBX]{
+a.pop(r)
+}
+a.ret()
+}
+// 2. sim_draw(rdi: n) -> rax
+a.align(16,0xCC)
+a.bind(rt.sim_draw)
+{
+let active=a.new_label()
+let not_m1=a.new_label()
+let not_m2=a.new_label()
+let not_m3=a.new_label()
+let not_m4=a.new_label()
+let do_draw=a.new_label()
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_INIT))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,active)
+a.mov_ri(RAX,-1)
+a.ret()
+a.bind(active)
+a.alu_ri(x64.ALU_CMP,B64,RDI,-1)
+a.jcc(x64.CC_NE,not_m1)
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_FLAGS))
+a.alu_ri(x64.ALU_AND,B64,RAX,1)
+a.alu_ri(x64.ALU_XOR,B64,RAX,1)
+a.ret()
+a.bind(not_m1)
+a.alu_ri(x64.ALU_CMP,B64,RDI,-2)
+a.jcc(x64.CC_NE,not_m2)
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_FLAGS))
+a.shift_ri(x64.SH_SHR,B64,RAX,1)
+a.alu_ri(x64.ALU_AND,B64,RAX,1)
+a.ret()
+a.bind(not_m2)
+a.alu_ri(x64.ALU_CMP,B64,RDI,-3)
+a.jcc(x64.CC_NE,not_m3)
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_HASH))
+a.ret()
+a.bind(not_m3)
+a.alu_ri(x64.ALU_CMP,B64,RDI,-4)
+a.jcc(x64.CC_NE,not_m4)
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_ENTRIES))
+a.ret()
+a.bind(not_m4)
+a.alu_ri(x64.ALU_CMP,B64,RDI,1)
+a.jcc(x64.CC_G,do_draw)
+a.mov_ri(RAX,0)
+a.ret()
+a.bind(do_draw)
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_STATE))
+a.mov_ri(RDX,GAMMA)
+a.alu_rr(x64.ALU_ADD,B64,RAX,RDX)
+a.store(B64,x64.mem_data(runtime.D_SIM_STATE),RAX)
+emit_finish(mut a)
+a.mov_ri(RDX,MAX63)
+a.alu_rr(x64.ALU_AND,B64,RAX,RDX)
+a.mov_ri(RDX,0)
+a.unary(x64.UN_DIV,B64,RDI)
+a.load(B64,R8,x64.mem_data(runtime.D_SIM_HASH))
+a.mov_ri(R9,FNV_PRIME)
+emit_mix_i(mut a,K_DRAW)
+emit_mix_r(mut a,RDI)
+emit_mix_r(mut a,RDX)
+a.store(B64,x64.mem_data(runtime.D_SIM_HASH),R8)
+emit_bump_entries(mut a)
+a.mov_rr(B64,RAX,RDX)
+a.ret()
+}
+// 3. sim_monotonic() -> rax
+a.align(16,0xCC)
+a.bind(rt.sim_monotonic)
+{
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_CLOCK))
+a.load(B64,R8,x64.mem_data(runtime.D_SIM_HASH))
+a.mov_ri(R9,FNV_PRIME)
+emit_mix_i(mut a,K_CLOCK)
+emit_mix_r(mut a,RAX)
+a.store(B64,x64.mem_data(runtime.D_SIM_HASH),R8)
+emit_bump_entries(mut a)
+a.ret()
+}
+// 4. sim_wall() -> rax
+a.align(16,0xCC)
+a.bind(rt.sim_wall)
+{
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_CLOCK))
+a.load(B64,R8,x64.mem_data(runtime.D_SIM_HASH))
+a.mov_ri(R9,FNV_PRIME)
+emit_mix_i(mut a,K_WALL)
+emit_mix_r(mut a,RAX)
+a.store(B64,x64.mem_data(runtime.D_SIM_HASH),R8)
+emit_bump_entries(mut a)
+a.mov_ri(R10,WALL_START)
+a.alu_rr(x64.ALU_ADD,B64,RAX,R10)
+a.ret()
+}
+// 5. sim_sleep(rdi: nanos) -> rax (0)
+a.align(16,0xCC)
+a.bind(rt.sim_sleep)
+{
+let pos=a.new_label()
+a.mov_rr(B64,RAX,RDI)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_G,pos)
+a.mov_ri(RAX,0)
+a.bind(pos)
+a.load(B64,R10,x64.mem_data(runtime.D_SIM_CLOCK))
+a.alu_rr(x64.ALU_ADD,B64,R10,RAX)
+a.store(B64,x64.mem_data(runtime.D_SIM_CLOCK),R10)
+a.load(B64,R8,x64.mem_data(runtime.D_SIM_HASH))
+a.mov_ri(R9,FNV_PRIME)
+emit_mix_i(mut a,K_SLEEP)
+emit_mix_r(mut a,RAX)
+a.store(B64,x64.mem_data(runtime.D_SIM_HASH),R8)
+emit_bump_entries(mut a)
+a.mov_ri(RAX,0)
+a.ret()
+}
+// 6. sim_random(rdi: n) -> rax (Bytes object)
+a.align(16,0xCC)
+a.bind(rt.sim_random)
+{
+let pos=a.new_label()
+let top=a.new_label()
+let done=a.new_label()
+for r in[RBX,R12,R13]{
+a.push(r)
+}
+a.push(RDI)
+a.mov_rr(B64,RBX,RDI)
+a.test_rr(B64,RBX,RBX)
+a.jcc(x64.CC_GE,pos)
+a.mov_ri(RBX,0)
+a.bind(pos)
+a.lea(RDI,x64.mem_base(RBX,16))
+a.call(rt.alloc)
+a.mov_rr(B64,R13,RAX)
+a.store_imm(B64,x64.mem_base(R13,0),1)
+a.store(B64,x64.mem_base(R13,8),RBX)
+a.mov_ri(R12,0)
+a.bind(top)
+a.alu_rr(x64.ALU_CMP,B64,R12,RBX)
+a.jcc(x64.CC_AE,done)
+a.mov_ri(RDI,256)
+a.call(rt.sim_draw)
+a.store(B8,x64.mem_indexed(R13,R12,1,16),RAX)
+a.alu_ri(x64.ALU_ADD,B64,R12,1)
+a.jmp(top)
+a.bind(done)
+a.load(B64,R8,x64.mem_data(runtime.D_SIM_HASH))
+a.mov_ri(R9,FNV_PRIME)
+emit_mix_i(mut a,K_RANDOM)
+a.pop(RCX)
+emit_mix_r(mut a,RCX)
+a.store(B64,x64.mem_data(runtime.D_SIM_HASH),R8)
+emit_bump_entries(mut a)
+a.mov_rr(B64,RAX,R13)
+for r in[R13,R12,RBX]{
+a.pop(r)
+}
+a.ret()
+}
+// 7. sim_note_print(rdi: Str, rsi: host_code): folds print/write/eprint into trace hash; preserves RDI.
+a.align(16,0xCC)
+a.bind(rt.sim_note_print)
+{
+let done=a.new_label()
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_INIT))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,done)
+a.load(B64,RAX,x64.mem_base(RDI,8))
+a.load(B64,R8,x64.mem_data(runtime.D_SIM_HASH))
+a.mov_ri(R9,FNV_PRIME)
+emit_mix_i(mut a,K_HOST)
+emit_mix_r(mut a,RSI)
+emit_mix_r(mut a,RAX)
+a.store(B64,x64.mem_data(runtime.D_SIM_HASH),R8)
+emit_bump_entries(mut a)
+a.bind(done)
+a.ret()
+}
+// 8. sim_report(): if active and SIQ_SIM_REPORT=1, writes "\n__siq_sim_trace__ <hex16>\n" to stderr.
+// Preserves RBX, RBP, RSI, RDI, R12, R13, R14, R15.
+a.align(16,0xCC)
+a.bind(rt.sim_report)
+{
+let done=a.new_label()
+let hex_loop=a.new_label()
+let digit=a.new_label()
+let store_ch=a.new_label()
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_INIT))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,done)
+a.load(B64,RAX,x64.mem_data(runtime.D_SIM_FLAGS))
+a.alu_ri(x64.ALU_AND,B64,RAX,4)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,done)
+for r in[RBX,RBP,RSI,RDI,R12,R13,R14,R15]{
+a.push(r)
+}
+// 8 pushes (64) + return addr (8) = 72; frame 120 -> 192 (16-aligned).
+// Buffer at rsp+48 (40 bytes); Windows shadow space rsp+0..32, 5th arg rsp+32, written rsp+40.
+a.alu_ri(x64.ALU_SUB,B64,RSP,120)
+let prefix="\n__siq_sim_trace__ "
+for k in 0..prefix.byte_len(){
+a.store_imm(B8,x64.mem_base(RSP,48+k),prefix.byte_at(k))
+}
+a.load(B64,R12,x64.mem_data(runtime.D_SIM_HASH))
+a.mov_ri(RCX,0)
+a.bind(hex_loop)
+a.alu_ri(x64.ALU_CMP,B64,RCX,16)
+a.jcc(x64.CC_AE,digit)
+a.mov_rr(B64,RAX,R12)
+a.shift_ri(x64.SH_SHR,B64,RAX,60)
+a.alu_ri(x64.ALU_AND,B64,RAX,15)
+a.alu_ri(x64.ALU_CMP,B64,RAX,10)
+let is_num=a.new_label()
+a.jcc(x64.CC_B,is_num)
+a.alu_ri(x64.ALU_ADD,B64,RAX,87)
+a.jmp(store_ch)
+a.bind(is_num)
+a.alu_ri(x64.ALU_ADD,B64,RAX,48)
+a.bind(store_ch)
+a.store(B8,x64.mem_indexed(RSP,RCX,1,48+prefix.byte_len()),RAX)
+a.shift_ri(x64.SH_SHL,B64,R12,4)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(hex_loop)
+a.bind(digit)
+let total=prefix.byte_len()+17
+a.store_imm(B8,x64.mem_base(RSP,48+prefix.byte_len()+16),10)
+if windows{
+a.mov_ri(RCX,STDERR)
+a.call_m(x64.Mem.MSym(runtime.import_index("GetStdHandle")))
+a.mov_rr(B64,RCX,RAX)
+a.lea(RDX,x64.mem_base(RSP,48))
+a.mov_ri(R8,total)
+a.lea(R9,x64.mem_base(RSP,40))
+a.store_imm(B64,x64.mem_base(RSP,32),0)
+a.call_m(x64.Mem.MSym(runtime.import_index("WriteFile")))
+}else{
+a.mov_ri(RDI,2)
+a.lea(RSI,x64.mem_base(RSP,48))
+a.mov_ri(RDX,total)
+a.mov_ri(RAX,SYS_WRITE)
+a.syscall()
+}
+a.alu_ri(x64.ALU_ADD,B64,RSP,120)
+for r in[R15,R14,R13,R12,RDI,RSI,RBP,RBX]{
+a.pop(r)
+}
+a.bind(done)
+a.ret()
+}
+}

@@ -18,6 +18,7 @@ use pkg.rc
 use pkg.opt
 use pkg.regalloc
 use pkg.runtime
+use pkg.simrt
 use pkg.sys
 use pkg.netsys
 use pkg.threads
@@ -426,6 +427,25 @@ _=>false
 fn is_wrap(n:Str)->Bool{
 n.ends_with(".wrap_add")or n.ends_with(".wrap_sub")or n.ends_with(".wrap_mul")
 }
+/// 7.8a: what a builtin would take from the real world in a simulated program (the rule of `simhost.effect_of`, and the raw instructions that read the machine), or the empty
+/// text for the ones the seed answers or that only print.
+pub fn sim_refused(name:Str)->Str{
+if name=="net.sys_random"or name=="net.sys_wall"{
+""
+}else if name.starts_with("fs.")or name=="net.sys_file"{
+"fs"
+}else if name.starts_with("net.")or name.starts_with("task.sys_epoll_wait"){
+"net"
+}else if name.starts_with("env.")or name=="io.sys_read_bytes"{
+"env"
+}else if name.starts_with("proc.")and name!="proc.exit"{
+"proc"
+}else if name.starts_with("sysc.")or name=="perf.sys_call"or(name.starts_with("x86.")and not name.starts_with("x86.fnaddr")and name!="x86.pause"){
+"machine"
+}else{
+""
+}
+}
 fn builtin_supported(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int],ret:types.Ty)->Bool{
 let t0=if args.len()>0{f.ty(args[0])}else{types.Ty.TError}
 let t1=if args.len()>1{f.ty(args[1])}else{types.Ty.TError}
@@ -437,6 +457,9 @@ return true
 }
 if unchecked_k(name)>=0{
 return list0 and is_int_ty(t1)
+}
+if name=="covrt.sys_arm"{
+return true
 }
 if ptr_of_fid(name)>=0{
 return true
@@ -3556,6 +3579,15 @@ self.tr_inlines.push((callee,file,line,parent))
 let k=self.tr_inlines.len()
 self.tr_known.insert(key,k)
 k
+}
+// 7.8a: the trap of a simulated program that asks the real world for something (skipped while the test driver reads its arguments and writes its result).
+fn sim_refuse(mut self,real:Str,name:Str){
+let ok=self.a.new_label()
+self.a.load(B64,RAX,x64.mem_data(runtime.D_SIM_ARMED))
+self.a.test_rr(B64,RAX,RAX)
+self.a.jcc(x64.CC_E,ok)
+self.trap("simulated test touched the real {real}: {name} (a build with `--sim` reaches nothing real; put it behind a fake such as `fs.memory()` or `net.fake`)")
+self.a.bind(ok)
 }
 fn trap(mut self,msg:Str){
 self.traps.push((self.a.pos(),msg))
@@ -7743,6 +7775,10 @@ self.store(v,RAX)
 // Inline `asm`, as `inline_asm` of `codegen.rs`: the operands in r8, r9, r10, r11, rsi, rdi (in order), the
 // instructions through the encoder (so the AArch64 translation takes them too), the result in rax.
 fn inline_asm(mut self,v:Int,text:Str,xs:List[Int]){
+// A simulated program runs no `asm` (7.8a): it could read a counter, a random number or make a system call, and the interpreter runs none.
+if self.cx.sim{
+self.sim_refuse("machine","asm")
+}
 let regs=[R8,R9,R10,R11,RSI,RDI]
 var moves:List[(Loc,Loc,Bool)]=[]
 for k in 0..xs.len(){
@@ -8466,6 +8502,17 @@ self.store(v,RAX)
 }
 fn builtin(mut self,v:Int,name:Str,args:List[Int]){
 let h=self.h
+if self.cx.sim{
+if name=="covrt.sys_arm"{
+self.load(RAX,args[0])
+self.a.store(B64,x64.mem_data(runtime.D_SIM_ARMED),RAX)
+return
+}
+let real=sim_refused(name)
+if real!=""{
+self.sim_refuse(real,name)
+}
+}
 // 9.186 (`opt.guard_calls`): whether a closure is the function F (its code pointer is F's thunk), and its capture K.
 if name.starts_with("closure_is:"){
 let parts=name.split(":")
@@ -11450,6 +11497,26 @@ self.store(v,RAX)
 return
 }
 self.uses_threads=true
+// 7.8a: a simulated program has one thread: the closure runs here, now, as on the interpreter and on wasm.
+if self.cx.sim{
+self.a.mov_ri(RSI,0)
+self.a.load(B64,SCRATCH,x64.mem_base(RDI,8))
+self.a.call_r(SCRATCH)
+let float=match ft{
+TFn(_,r,_)=>is_float_ty(r)
+_=>false
+}
+if float{
+self.a.movq_rx(RAX,0)
+}
+self.a.pop(RDI)
+self.a.store(B64,x64.mem_base(RSP,0),RAX)
+let ld=self.drop_label(ft)
+self.a.call(ld)
+self.a.pop(RAX)
+self.store(v,RAX)
+return
+}
 // What the closure holds crosses to the thread.
 self.a.mov_ri(RSI,0)
 let l=self.share_label(ft)
@@ -11471,7 +11538,14 @@ return
 }
 self.uses_threads=true
 self.load(RDI,args[0])
+if self.cx.sim{
+self.a.mov_rr(B64,RAX,RDI)
+if self.is_float(v){
+self.a.movq_xr(0,RAX)
+}
+}else{
 self.a.call(self.th.join)
+}
 if self.is_float(v){
 self.fstore(v,0)
 }else{
@@ -11508,8 +11582,12 @@ self.load(RDI,args[0])
 self.a.call(self.th.wake)
 }
 }else if name=="task.sys_sim_draw"{
-// Never simulated in a built program.
+if free or not self.cx.sim{
 self.a.mov_ri(RAX,-1)
+}else{
+self.load(RDI,args[0])
+self.a.call(self.rt.sim_draw)
+}
 self.store(v,RAX)
 }else if name=="task.sys_can_wait"{
 self.a.mov_ri(RAX,if self.waits and not free and self.threads{1}else{0})
@@ -11847,6 +11925,10 @@ self.store(v,RAX)
 }
 // A call to a foreign function through its import slot, with the C convention of the target.
 fn call_foreign(mut self,v:Int,name0:Str,args0:List[Int]){
+// A simulated program calls no C (7.8a): what a C function answers is not the seed's, and the interpreter runs none either.
+if self.cx.sim and not name0.starts_with("host:"){
+self.sim_refuse("C library",name0)
+}
 // A function of the page (`extern "host"`) in a program that makes a page for tests: reached, it fails (the interpreter's message).
 if name0.starts_with("host:"){
 self.trap("the function of the page `{name0.byte_slice(5,name0.byte_len())}` (`extern \"host\"`) runs only on `--target wasm`, in a browser")
@@ -13156,7 +13238,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
+var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
@@ -13757,6 +13839,10 @@ return err(["error[E0218]: a library cannot start threads (`par_map`, `task.thre
 // A RISC-V image starts at its first word: a jump to the entry.
 var boot=-1
 g.rt=runtime.new_runtime(mut g.a,cx.contain)
+if cx.sim{
+// The first memo table: `runtime.D_SIM_INIT` and the words after it.
+let _sim=g.memo_table("sim",64)
+}
 g.a.bind(g.rt.code)
 if target==TARGET_FREESTANDING_RISCV64{
 // (after `rt.code`, the base of the offsets of the call sites the traces use)
@@ -13913,26 +13999,30 @@ if g.cx.flat_lists{
 runtime.emit_flat_helpers(mut g.a,g.rt,g.h,tt)
 }
 let windows=target==TARGET_WINDOWS
+let use_sim=cx.sim
+if use_sim{
+simrt.emit(mut g.a,g.rt,is_windows(target),mut g.st)
+}
 if g.uses_sys{
 if windows{
-sys.emit_windows(mut g.a,g.rt,g.sy,mut g.st)
+sys.emit_windows(mut g.a,g.rt,g.sy,mut g.st,use_sim)
 }else{
-sys.emit_linux(mut g.a,g.rt,g.sy,mut g.st)
+sys.emit_linux(mut g.a,g.rt,g.sy,mut g.st,use_sim)
 }
 }
 if g.uses_net{
 if windows{
 var im=netsys.Imports{names:g.imports,libs:g.libs}
-netsys.emit_windows(mut g.a,g.rt,g.sy,g.nt,mut g.st,mut im)
+netsys.emit_windows(mut g.a,g.rt,g.sy,g.nt,mut g.st,mut im,use_sim)
 g.imports=im.names
 g.libs=im.libs
 }else if target==TARGET_MACOS{
 var im=netsys.Imports{names:g.imports,libs:g.libs}
-netsys.emit_macos(mut g.a,g.rt,g.sy,g.nt,mut g.st,mut im)
+netsys.emit_macos(mut g.a,g.rt,g.sy,g.nt,mut g.st,mut im,use_sim)
 g.imports=im.names
 g.libs=im.libs
 }else{
-netsys.emit_linux(mut g.a,g.rt,g.sy,g.nt,mut g.st)
+netsys.emit_linux(mut g.a,g.rt,g.sy,g.nt,mut g.st,use_sim)
 }
 }else if g.uses_poll{
 netsys.emit_no_poll(mut g.a,g.rt,g.nt)
@@ -13942,7 +14032,8 @@ if g.uses_threads{
 // pointer and would not know the threads made here.
 let os=if windows{threads.OS_WINDOWS}else if target==TARGET_MACOS{threads.OS_MACOS}else{threads.OS_LINUX}
 let android=target==TARGET_ANDROID_X64 or target==TARGET_ANDROID_ARM64
-let allow=windows or target==TARGET_MACOS or g.imports.is_empty()and not android
+// A simulated program has one thread (7.8a).
+let allow=not cx.sim and(windows or target==TARGET_MACOS or g.imports.is_empty()and not android)
 var im=netsys.Imports{names:g.imports,libs:g.libs}
 // Where `waits_for_wake` holds the idle threads sleep on the wake count; elsewhere (Android, the iOS app: `__ulock_wait` is not for an app store's eyes) the scheduler polls (`task.sys_can_wait`).
 let real_wait=g.waits
@@ -13956,7 +14047,7 @@ if m.0=="contain"{
 contain_at=m.1
 }
 }
-let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads,count_at:count_at,stack_pad:if cx.layout_stack>0{16*layout_draw(cx.layout_stack-1,1,257)}else{-1},heap_pad:if cx.layout_heap>0{16*layout_draw(cx.layout_heap-1,2,256)}else{0},contain:contain_at,lcache:lcache_at,lib:lib_at,census:census_at,prof_at:prof_at}
+let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads,count_at:count_at,stack_pad:if cx.layout_stack>0{16*layout_draw(cx.layout_stack-1,1,257)}else{-1},heap_pad:if cx.layout_heap>0{16*layout_draw(cx.layout_heap-1,2,256)}else{0},contain:contain_at,lcache:lcache_at,lib:lib_at,census:census_at,prof_at:prof_at,sim:use_sim}
 var base_data=if g.memo_bytes>0{memo_base()+g.memo_bytes}else if g.uses_fakes{fake_word(8)}else if g.uses_tasks{cancel_word()+8}else{runtime.DATA_SIZE}
 if g.uses_callbacks and base_data<memo_base(){
 base_data=memo_base()
