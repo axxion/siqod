@@ -39,8 +39,8 @@ pure_calls:List[(Str,ast.Span)]
 // private functions (their effects are known after the fixpoint).
 held_sites:List[(Str,ast.Span)]
 held_calls:List[(Str,ast.Span)]
-// Calls of private functions inside a closure written for a parameter whose function type lists its effects (E0488): the effects the type allows, the function, the place; checked once the effects of private functions are known.
-bounded:List[(List[Str],Str,ast.Span)]
+// Calls of private functions inside a closure written for a function type that lists its effects (E0488), and private functions taken as values of such a type: the effects the type allows, the function, the place, whether it is a value; checked once the effects of private functions are known.
+bounded:List[(List[Str],Str,ast.Span,Bool)]
 // The closures written inside a `with` fake that it does not cover, because the callee may keep them past the block (F-012, 9.640): the effects they perform are the function's.
 outside:List[ast.Span]
 }
@@ -78,6 +78,23 @@ half:Opt[Halves]
 // Set for the walk that finds what a dependency switches for the whole program (9.899): 1 records each use of a function of `switch_cap`,
 // 2 the same in a test block, where the block of a `with` (which puts the old handler back) records nothing.
 swaps:Int
+// The types that values have to meet (`typeck.Ck.flows`) and, for the values met in this body, the judgement still to make: every value that goes into a slot
+// whose function type lists effects is held to the list by one rule (`judge`), after the walk, when all the values of the locals are known.
+flows:Map[Int,types.Ty]
+lent:Map[Int,types.Ty]
+obs:List[(ast.Expr,types.Ty,List[Str],Int)]
+// The values each local without a written type was given (`let`, `var`, assignments), by local id; a local passed as `mut` is in `changed`, its values are not all known.
+srcs:Map[Int,List[ast.Expr]]
+changed:List[Int]
+// The locals that are never assigned again (a `let`).
+fixed:List[Int]
+// Inside a closure that a listed type bounds: the list (empty otherwise). A function value called or passed on there is judged against it.
+limit:List[Str]
+done:Map[Str,Bool]
+// The values judged already (the place, the lists wanted, the blocks around), so that a closure that calls itself is walked once.
+judged:Map[Str,Bool]
+// The `let` locals that are changed all the same (a `mut` use makes them `var`s).
+promoted:List[Int]
 }
 // The package being walked and the halves of `fs` of every package that holds no more than halves.
 struct Halves{
@@ -103,9 +120,13 @@ none=>name
 local=="read_line"or local=="read_all"or local=="read_bytes"or local=="lines"
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool],lib:Bool)->Walker{
-Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0}
+Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:ck.flows,lent:ck.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:ck.promoted}
 }
 impl Walker{
+// A walker over a part of this body with the same program around it and a `Body` of its own.
+fn child(self,unsafe_depth:Int,handled:List[Str],io_input:Int,direct:List[Int])->Walker{
+Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:unsafe_depth,handled:handled,found:[],ret_effects:[],ret_los:[],io_input:io_input,direct:direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:self.flows,lent:self.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:self.promoted}
+}
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
 self.found.push(diag.error(code,span.lo,span.hi,msg))
 }
@@ -163,6 +184,16 @@ self.handled=kept
 self.io_input=0
 }
 self.fn_item(n,span,i)
+// The type of a private function says the list it writes, and values of that type are trusted: so it is held to it here.
+if self.inferred.contains(n){
+match self.cx.fns.get(n){
+some(sig)=>match bound_of(sig.effects){
+some(set)=>self.body.bounded.push((set+self.handled,n,span,true))
+none=>{}
+}
+none=>{}
+}
+}
 self.handled=outer_handled
 self.io_input=outer_input
 }
@@ -740,9 +771,30 @@ _=>{}
 fn block(mut self,b:ast.Block){
 for s in b.stmts{
 match s.kind{
-Let{init,..}=>self.expr(init)
-Var{init,..}=>self.expr(init)
+Let{pat,ty,init}=>{
+match pat.kind{
+Bind(id)=>if ty.is_none(){
+self.source(id.span.lo,init,true)
+}
+_=>{}
+}
+self.expr(init)
+}
+Var{name,ty,init}=>{
+if ty.is_none(){
+self.source(name.span.lo,init,false)
+}
+self.expr(init)
+}
 Assign{place,value,..}=>{
+match self.local_of(place){
+some(l)=>if self.srcs.contains(l){
+var all=self.srcs.get(l).unwrap_or([])
+all.push(value)
+let _p=self.srcs.insert(l,all)
+}
+none=>{}
+}
 self.expr(place)
 self.expr(value)
 }
@@ -764,7 +816,411 @@ for x in es{
 self.expr(x)
 }
 }
+fn local_of(self,e:ast.Expr)->Opt[Int]{
+match e.kind{
+Ident(_)=>match self.def(e){
+some(Local(l))=>some(l)
+_=>none
+}
+_=>none
+}
+}
+fn source(mut self,lo:Int,init:ast.Expr,fixed:Bool){
+match self.uses.get(lo){
+some(Local(l))=>{
+let _p=self.srcs.insert(l,[init])
+if fixed and not self.promoted.contains(l){
+self.fixed.push(l)
+}
+}
+_=>{}
+}
+}
+fn type_of(self,e:ast.Expr)->Opt[types.Ty]{
+self.etypes.get(typeck.key(e.span.lo,e.span.hi))
+}
+// A variable lent as `mut` to a parameter that would take more than the variable's type lists: the callee could put it there (E0488).
+fn lend(mut self,e:ast.Expr){
+let param=match self.lent.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>t
+none=>return
+}
+let held=match self.type_of(e){
+some(t)=>t
+none=>return
+}
+if types.lists_effects(held){
+match exceeds(param,held,self.lib){
+some(x)=>{
+var d=over_value(e.span,"this is lent as `mut` to a parameter that could put any function into it",x.1)
+d.msg="this is lent as `mut` to a parameter whose type lists more effects than this variable's, or none: the callee could put any function into it"
+self.found.push(d)
+}
+none=>{}
+}
+}
+}
+// Whether `e` reads a function value that exists (a local, a parameter, a field, an element, the result of a call), and does not name a function, a method or
+// a variant (`x.to[Int]`, `Act.Toggle`).
+fn is_value(self,e:ast.Expr)->Bool{
+match e.kind{
+Closure{..}=>false
+Ident(_)=>match self.def(e){
+some(Local(_))=>true
+_=>false
+}
+Field{base,name}=>{
+if self.targets.contains(typeck.key(e.span.lo,e.span.hi)){
+return false
+}
+match self.type_of(base){
+some(TAdt(id,_))=>match self.cx.adts[id].kind{
+StructKind(fields)=>fields.any(|f|f.name==name.name)and self.type_of(e).is_some()
+EnumKind(_)=>false
+}
+_=>false
+}
+}
+Index{base,..}=>self.is_value(base)
+_=>true
+}
+}
+// A function value met inside a bounded closure (called there, or handed on): judged against the list of the closure.
+fn bound_value(mut self,e:ast.Expr){
+if not self.is_value(e){
+return
+}
+match self.type_of(e){
+some(TFn(_,_,_))=>self.meet(e,types.Ty.TFn([],types.Ty.TUnit,self.limit))
+_=>{}
+}
+}
+// A value that meets a type, with the blocks around it: they are gone when it is judged.
+fn meet(mut self,e:ast.Expr,want:types.Ty){
+self.obs.push((e,want,self.handled,self.io_input))
+}
+// Judges every value met against the type it went into (E0488). A judgement may walk a closure, which meets more values.
+fn judge_all(mut self){
+var i=0
+while i<self.obs.len(){
+let o=self.obs[i]
+self.handled=o.2
+self.io_input=o.3
+var seen:List[Int]=[]
+self.judge(o.0,o.1,mut seen)
+i+=1
+}
+self.handled=[]
+self.io_input=0
+}
+// Whether `e` can only be what its parts are: then each part is judged; a value from elsewhere (a parameter, a field, the result of a call, an element) is
+// bounded by the list its own type writes (`covers`), which every value that went into it was held to.
+fn judge(mut self,e:ast.Expr,want:types.Ty,mut seen:List[Int]){
+if not types.lists_effects(want){
+return
+}
+let at="{e.span.lo}:{e.span.hi}:{lists_of(want)}:{self.handled.join(",")}:{self.io_input}"
+if self.judged.contains(at){
+return
+}
+let _p=self.judged.insert(at,true)
+match e.kind{
+BlockExpr(b)=>self.judge_tail(b,want,mut seen)
+Unsafe(b)=>self.judge_tail(b,want,mut seen)
+Comptime(x)=>self.judge(x,want,mut seen)
+If{then,else_,..}=>{
+self.judge_tail(then,want,mut seen)
+match else_{
+some(x)=>self.judge(x,want,mut seen)
+none=>{}
+}
+}
+Match{arms,..}=>{
+for a in arms{
+self.judge(a.body,want,mut seen)
+}
+}
+ListLit(es)=>{
+match want{
+TBuiltin(_,a)=>if not a.is_empty(){
+for x in es{
+self.judge(x,a[0],mut seen)
+}
+}
+_=>{}
+}
+}
+TupleLit(es)=>{
+match want{
+TTuple(ws)=>if ws.len()==es.len(){
+for k in 0..es.len(){
+self.judge(es[k],ws[k],mut seen)
+}
+}
+_=>{}
+}
+}
+// The fields of a struct literal go into slots of their own, but the arguments of a generic struct may be settled by the value and not by the slot.
+StructLit{fields,..}=>{
+match want{
+TAdt(id,args)=>{
+let adt=self.cx.adts[id]
+let defs=match adt.kind{
+StructKind(fs)=>fs
+EnumKind(vs)=>{
+var all:List[types.FieldDef]=[]
+for v in vs{
+all=all+v.fields
+}
+all
+}
+}
+for f in fields{
+for d in defs{
+if d.name==f.name.name{
+let value=match f.value{
+some(v)=>v
+none=>shorthand(f.name)
+}
+self.judge(value,types.subst(d.ty,adt.generics,args),mut seen)
+}
+}
+}
+}
+_=>{}
+}
+}
+Closure{..}=>{
+match want{
+TFn(_,_,effects)=>{
+match bound_of(effects){
+some(allowed)=>if not self.ret_los.contains(e.span.lo){
+self.limit_closure(e,allowed,false)
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+Ident(n)=>{
+match self.def(e){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(_)=>self.judge_fn(n,e.span,want)
+_=>self.leaf(e,want)
+}
+}
+some(Local(l))=>{
+let is_fn=match self.type_of(e){
+some(TFn(_,_,_))=>true
+_=>false
+}
+if self.srcs.contains(l)and not self.changed.contains(l)and(is_fn or self.fixed.contains(l)){
+if not seen.contains(l){
+seen.push(l)
+for x in self.srcs.get(l).unwrap_or([]){
+self.judge(x,want,mut seen)
+}
+let _p=seen.pop()
+}
+}else{
+self.leaf(e,want)
+}
+}
+some(Builtin)=>{}
+_=>self.leaf(e,want)
+}
+}
+Field{base,name}=>{
+if self.module_fn(base,name){
+match self.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(f)=>self.judge_fn(f.name.name,e.span,want)
+_=>{}
+}
+}
+_=>{}
+}
+}else{
+match self.targets.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>self.judge_method(t,e.span,want)
+none=>self.leaf(e,want)
+}
+}
+}
+Call{callee,args}=>{
+let wrap=match callee.kind{
+Ident(n)=>match self.def(callee){
+some(Builtin)=>n
+_=>""
+}
+_=>""
+}
+match want{
+TBuiltin(_,a)=>{
+if args.len()==1 and(wrap=="some"or wrap=="ok")and not a.is_empty(){
+self.judge(args[0].expr,a[0],mut seen)
+return
+}
+if args.len()==1 and wrap=="err"and a.len()==2{
+self.judge(args[0].expr,a[1],mut seen)
+return
+}
+}
+_=>{}
+}
+self.leaf(e,want)
+}
+_=>self.leaf(e,want)
+}
+}
+fn judge_tail(mut self,b:ast.Block,want:types.Ty,mut seen:List[Int]){
+if b.stmts.is_empty(){
+return
+}
+match b.stmts[b.stmts.len()-1].kind{
+ExprStmt(x)=>self.judge(x,want,mut seen)
+_=>{}
+}
+}
+fn refuse(mut self,span:ast.Span,allowed:List[Str],what:Str){
+let k="{span.lo}:{span.hi}"
+if self.done.contains(k){
+return
+}
+let _p=self.done.insert(k,true)
+self.found.push(over_value(span,what,allowed))
+}
+fn leaf(mut self,e:ast.Expr,want:types.Ty){
+let have=match self.type_of(e){
+some(t)=>t
+none=>return
+}
+match exceeds(have,want,self.lib){
+some(x)=>{
+let what=if x.0==""{"the effects of this function value are not known here (its type lists none, or names an effect parameter)"}else{"this function value performs `!{x.0}`"}
+self.refuse(e.span,x.1,what)
+}
+none=>{}
+}
+}
+// The effects the blocks around replace for the value at `span`: all of them when it cannot outlive the block (an argument the callee does not keep), else only
+// the waits of the scheduler.
+fn replaced(self,span:ast.Span)->List[Str]{
+if self.direct.contains(span.lo){
+return self.handled
+}
+self.handled.filter(|h|h=="async")
+}
+// A function named as a value where a list bounds it: what it performs, not what its signature says when that is inferred; and the lists inside the
+// type wanted (what it returns or is given) against its parameters and result.
+fn judge_fn(mut self,name:Str,span:ast.Span,want:types.Ty){
+let(wp,wr,effects)=match want{
+TFn(p,r,f)=>(p,r,f)
+_=>return
+}
+let found=self.cx.fns.get(name)
+match bound_of(effects){
+some(a)=>{
+let allowed=a+self.replaced(span)
+if self.inferred.contains(name){
+self.body.bounded.push((allowed,name,span,true))
+}else{
+match found{
+some(sig)=>self.judge_sig(name,span,sig,allowed)
+none=>{}
+}
+}
+}
+none=>{}
+}
+match found{
+some(sig)=>self.judge_shape(span,sig,wp,wr)
+none=>{}
+}
+}
+fn judge_shape(mut self,span:ast.Span,sig:tyctx.FnSig,wp:List[types.Ty],wr:types.Ty){
+let params=sig.params.map(|p|p.ty)
+var over=exceeds_all(wp,params,self.lib)
+if over.is_none(){
+over=exceeds(sig.ret,wr,self.lib)
+}
+match over{
+some(x)=>self.refuse(span,x.1,"what this function takes or returns does not stay within the lists of the type it goes into")
+none=>{}
+}
+}
+fn judge_sig(mut self,name:Str,span:ast.Span,sig:tyctx.FnSig,allowed:List[Str]){
+for x in sig.effects{
+if not is_effect(x){
+self.refuse(span,allowed,"`{name}` performs the effects of its effect parameter `!{x}`")
+return
+}
+}
+for x in expand(sig.effects){
+if x!="panic"and not allowed.contains(x){
+self.refuse(span,allowed,"`{name}` performs `!{x}`")
+return
+}
+}
+}
+fn judge_method(mut self,t:typeck.MTarget,span:ast.Span,want:types.Ty){
+let(wr,effects)=match want{
+TFn(_,r,f)=>(r,f)
+_=>return
+}
+var allowed:List[Str]=[]
+var listed=false
+match bound_of(effects){
+some(a)=>{
+allowed=a+self.replaced(span)
+listed=true
+}
+none=>{}
+}
+var sig:Opt[tyctx.FnSig]=none
+match t.origin{
+OImpl(i)=>{
+let key=member_key(self.cx.impls[i].item,t.name)
+if listed and self.inferred.contains(key){
+self.body.bounded.push((allowed,key,span,true))
+return
+}
+sig=self.cx.method_of(i,t.name)
+}
+OTrait(tr)=>{
+match self.cx.traits.get(tr){
+some(d)=>{
+for m in d.methods{
+if sig.is_none()and m.sig.name==t.name{
+sig=some(m.sig)
+}
+}
+}
+none=>{}
+}
+}
+}
+match sig{
+some(sg)=>{
+if listed{
+self.judge_sig(t.name,span,sg,allowed)
+}
+match exceeds(sg.ret,wr,self.lib){
+some(x)=>self.refuse(span,x.1,"what this method returns does not stay within the lists of the type it goes into")
+none=>{}
+}
+}
+none=>{}
+}
+}
 fn expr(mut self,e:ast.Expr){
+match self.flows.get(typeck.key(e.span.lo,e.span.hi)){
+some(want)=>self.meet(e,want)
+none=>{}
+}
 match e.kind{
 Call{callee,args}=>{
 self.call(e,callee,args)
@@ -915,7 +1371,8 @@ StructLit{fields,..}=>{
 for f in fields{
 match f.value{
 some(v)=>self.expr(v)
-none=>{}
+// `S { cb }`: the local `cb` goes into the field.
+none=>self.expr(shorthand(f.name))
 }
 }
 }
@@ -1054,7 +1511,7 @@ self.io_input=0
 if self.ret_los.contains(e.span.lo)and not self.ret_effects.is_empty(){
 // A closure that the function returns: what it performs is the effect of its type (`-> (|A| -> R !io)`), not of the function that makes it.
 let allowed=self.ret_effects
-self.limit_closure(e,allowed)
+self.limit_closure(e,allowed,true)
 }else{
 // A `return` inside a closure leaves the closure, not the function.
 let saved=self.ret_effects
@@ -1647,7 +2104,7 @@ for a in args{
 match a.expr.kind{
 Closure{body,..}=>{
 if self.scoped.contains(body.span.lo){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0}
+var w=self.child(0,[],0,[])
 w.expr(a.expr)
 self.inferred=w.inferred
 for site in w.body.sites{
@@ -1664,6 +2121,25 @@ self.body.held_calls.push(c)
 }
 }
 _=>{}
+}
+}
+for a in args{
+if a.mode==ast.ParamMode.Mut{
+self.lend(a.expr)
+match self.local_of(a.expr){
+some(l)=>self.changed.push(l)
+none=>{}
+}
+}
+if not self.limit.is_empty(){
+// (a method taken as a value, `help(a.w)`: handed on, so it may run)
+if self.targets.contains(typeck.key(a.expr.span.lo,a.expr.span.hi)){
+match self.type_of(a.expr){
+some(TFn(_,_,_))=>self.meet(a.expr,types.Ty.TFn([],types.Ty.TUnit,self.limit))
+_=>{}
+}
+}
+self.bound_value(a.expr)
 }
 }
 var named:Opt[(Str,ast.Expr)]=none
@@ -1753,6 +2229,9 @@ _=>{}
 _=>{}
 }
 // Methods and function values: the effects of the callee's type.
+if not self.limit.is_empty(){
+self.bound_value(callee)
+}
 let before=self.body.sites.len()
 let method_raw=not self.handled.is_empty()and self.callee_raw(callee)
 match self.etypes.get(typeck.key(callee.span.lo,callee.span.hi)){
@@ -1802,7 +2281,7 @@ if locked{
 for a in args{
 match a.expr.kind{
 Closure{..}=>{
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0}
+var w=self.child(0,[],0,[])
 w.expr(a.expr)
 self.inferred=w.inferred
 for site in w.body.sites{
@@ -1849,12 +2328,13 @@ none=>{}
 }
 self.module_effect(callee,e.span)
 }
-// A closure written as the argument of a parameter whose function type lists its effects (`||->()!web`, no effect variable among them)
-// may perform those and `!panic`, no more (E0488): the callee, and the page that calls a handler, rely on the list. A call of a private
-// function is judged when its effects are known. A function type with no list takes any closure; the closure's effects are charged to
-// the function that writes it either way.
-fn limit_closure(mut self,f:ast.Expr,allowed:List[Str]){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[],io_input:self.io_input,direct:self.direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0}
+// A closure that goes where a function type lists its effects (`||->()!web`, no effect variable among them) may perform those and `!panic`, no more (E0488):
+// the callee, and the page that calls a handler, rely on the list. A call of a private function is judged when its effects are known. A function type with no
+// list takes any closure; the closure's effects are charged to the function that writes it either way. `only`: this walk is the only one the closure gets (a
+// returned closure, which is not charged to the function), so its other findings are kept.
+fn limit_closure(mut self,f:ast.Expr,allowed:List[Str],only:Bool){
+var w=self.child(self.unsafe_depth,self.handled,self.io_input,self.direct)
+w.limit=allowed
 w.expr(f)
 self.inferred=w.inferred
 var shown:List[Str]=[]
@@ -1865,10 +2345,33 @@ self.found.push(over_limit(site.1,"this performs `!{site.0}`",allowed))
 }
 }
 for c in w.body.calls{
-self.body.bounded.push((allowed,c.0,c.1))
+self.body.bounded.push((allowed,c.0,c.1,false))
 }
 for c in w.body.quiet{
-self.body.bounded.push((allowed+["async"],c.0,c.1))
+self.body.bounded.push((allowed+["async"],c.0,c.1,false))
+}
+// (the closure itself is what this walk judges)
+for o in w.obs{
+if o.0.span!=f.span{
+self.obs.push(o)
+}
+}
+for en in w.srcs.entries(){
+let _p=self.srcs.insert(en.0,en.1)
+}
+for l in w.changed{
+self.changed.push(l)
+}
+for l in w.fixed{
+self.fixed.push(l)
+}
+if only{
+for d in w.found{
+self.found.push(d)
+}
+for c in w.body.bounded{
+self.body.bounded.push(c)
+}
 }
 }
 // The closure of `task.spawn_thread` runs on a thread of its own, where no scheduler waits for it: it must not wait (`!async`).
@@ -1876,7 +2379,7 @@ fn no_wait(mut self,f:ast.Expr,what:Str){
 let note="the closure runs on a thread of the operating system and cannot wait for other tasks: wait outside it, or hand its result over with `poll` and `join`"
 match f.kind{
 Closure{..}=>{
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[],ret_effects:[],ret_los:[],io_input:self.io_input,direct:self.direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0}
+var w=self.child(self.unsafe_depth,self.handled,self.io_input,self.direct)
 w.expr(f)
 self.inferred=w.inferred
 for site in w.body.sites{
@@ -1894,10 +2397,27 @@ allowed.push(x)
 }
 }
 for c in w.body.calls{
-self.body.bounded.push((allowed,c.0,c.1))
+self.body.bounded.push((allowed,c.0,c.1,false))
 }
 }
 _=>{
+let known=match f.kind{
+Ident(_)=>match self.def(f){
+some(Item(_))=>true
+some(Local(l))=>self.srcs.contains(l)
+_=>false
+}
+_=>false
+}
+if known{
+var allowed:List[Str]=[]
+for x in known_effects(){
+if x!="async"{
+allowed.push(x)
+}
+}
+self.meet(f,types.Ty.TFn([],types.Ty.TUnit,allowed))
+}
 match self.etypes.get(typeck.key(f.span.lo,f.span.hi)){
 some(TFn(_,_,effects))=>{
 if effects.contains("async"){
@@ -1933,17 +2453,6 @@ _=>false
 let closure=match a.expr.kind{
 Closure{..}=>true
 _=>false
-}
-if closure{
-match sig.params[i].ty{
-TFn(_,_,listed)=>{
-// (`!noalloc` and `!nopanic` are not effects: a type that lists only those takes any closure.)
-if not expand(listed).is_empty()and not listed.any(|x|sig.effect_params.contains(x)){
-self.limit_closure(a.expr,expand(listed))
-}
-}
-_=>{}
-}
 }
 if named and not closure{
 match self.etypes.get(typeck.key(a.expr.span.lo,a.expr.span.hi)){
@@ -1987,6 +2496,21 @@ var d=diag.error("E0488",span.lo,span.hi,"{what}, but the closure is passed wher
 d.note("add the effect to the function type that takes the closure (`||->() !web !audio`), or call it outside the closure")
 d
 }
+// The same for a function value that is not written as a closure there: the list is of the type it goes into.
+fn over_value(span:ast.Span,what:Str,allowed:List[Str])->diag.Diag{
+let shown=allowed.map(|e|"`!{e}`").join(" ")
+var d=diag.error("E0488",span.lo,span.hi,"{what}, but it goes where the function type allows only {shown}")
+d.note("write the effects on the function type it goes into and on the types it comes from (`|| -> () !fs`), or keep the value within the list")
+d
+}
+fn report_bounded(mut found:List[diag.Diag],b:(List[Str],Str,ast.Span,Bool),x:Str){
+if not found.any(|d|d.code=="E0488"and d.lo==b.2.lo and d.hi==b.2.hi){
+found.push(bounded_diag(b,x))
+}
+}
+fn bounded_diag(b:(List[Str],Str,ast.Span,Bool),x:Str)->diag.Diag{
+if b.3{over_value(b.2,"`{b.1}` performs `!{x}`",b.0)}else{over_limit(b.2,"`{b.1}` performs `!{x}`",b.0)}
+}
 // The names of the effect variables (lowercase generic parameters) a function declares, with those of the impl or trait around it.
 fn own_vars(item:ast.Item,decl:ast.FnDecl)->List[Str]{
 var out=ast.effect_vars(decl.generics)
@@ -1996,6 +2520,94 @@ Trait(t)=>out=out+ast.effect_vars(t.generics)
 _=>{}
 }
 out
+}
+// The effect lists of a type, in the order they stand.
+fn lists_of(t:types.Ty)->Str{
+match t{
+TFn(ps,r,effects)=>"({effects.join(" ")};{ps.map(|x|lists_of(x)).join(",")};{lists_of(r)})"
+TTuple(xs)=>"[{xs.map(|x|lists_of(x)).join(",")}]"
+TAdt(i,xs)=>"{i}[{xs.map(|x|lists_of(x)).join(",")}]"
+TBuiltin(_,xs)=>"b[{xs.map(|x|lists_of(x)).join(",")}]"
+_=>""
+}
+}
+fn shorthand(name:ast.Ident)->ast.Expr{
+ast.expr(ast.ExprKind.Ident(name.name),name.span.lo,name.span.hi)
+}
+// The effects a function type with the list `effects` holds its values to, or `none` when it takes any: no list (or bounds only), or an effect parameter.
+fn bound_of(effects:List[Str])->Opt[List[Str]]{
+if effects.any(|x|not is_effect(x)){
+return none
+}
+let l=expand(effects).filter(|x|x!="noalloc"and x!="nopanic")
+if l.is_empty(){none}else{some(l)}
+}
+// The first effect (with the list it breaks) by which a value of type `have` may go past what `want` allows: `""` when what `have` performs is not known.
+// Parameters are judged the other way round.
+fn exceeds(have:types.Ty,want:types.Ty,lib:Bool)->Opt[(Str,List[Str])]{
+match want{
+TFn(wp,wr,effects)=>{
+match have{
+TFn(hp,hr,has)=>{
+match bound_of(effects){
+some(allowed)=>{
+// The library's own combinators (`fetch`, `serving`) keep a value of an effect variable (`!e`) where a list stands: their signature carries it to
+// the caller. Elsewhere a variable says nothing about what the value performs.
+if expand(has).is_empty()or(not lib and has.any(|x|not is_effect(x))){
+return some(("",allowed))
+}
+for x in expand(has.filter(|x|is_effect(x))){
+if x!="panic"and x!="noalloc"and x!="nopanic"and not allowed.contains(x){
+return some((x,allowed))
+}
+}
+}
+none=>{}
+}
+if wp.len()==hp.len(){
+for i in 0..wp.len(){
+match exceeds(wp[i],hp[i],lib){
+some(x)=>return some(x)
+none=>{}
+}
+}
+}
+exceeds(hr,wr,lib)
+}
+_=>none
+}
+}
+TTuple(ws)=>{
+match have{
+TTuple(hs)=>exceeds_all(hs,ws,lib)
+_=>none
+}
+}
+TAdt(_,ws)=>{
+match have{
+TAdt(_,hs)=>exceeds_all(hs,ws,lib)
+_=>none
+}
+}
+TBuiltin(_,ws)=>{
+match have{
+TBuiltin(_,hs)=>exceeds_all(hs,ws,lib)
+_=>none
+}
+}
+_=>none
+}
+}
+fn exceeds_all(have:List[types.Ty],want:List[types.Ty],lib:Bool)->Opt[(Str,List[Str])]{
+if have.len()==want.len(){
+for i in 0..want.len(){
+match exceeds(have[i],want[i],lib){
+some(x)=>return some(x)
+none=>{}
+}
+}
+}
+none
 }
 // Whether `x` is an effect (or one of the bounds a list may carry), not the name of an effect variable.
 fn is_effect(x:Str)->Bool{
@@ -2047,6 +2659,7 @@ fn walk_expr(ck:typeck.Ck,mut inferred:Map[Str,Bool],e:ast.Expr,found:List[diag.
 var w=new_walker(ck,inferred,lib)
 w.found=found
 w.expr(e)
+w.judge_all()
 inferred=w.inferred
 (w.body,w.found)
 }
@@ -2094,6 +2707,7 @@ tail_closures(b,mut los)
 w.ret_los=los
 }
 w.block(b)
+w.judge_all()
 inferred=w.inferred
 (w.body,w.found)
 }
@@ -2495,9 +3109,9 @@ found.push(d)
 // A private function called in a closure written for a function type that lists its effects must stay inside the list.
 for f in fns{
 for b in f.body.bounded{
-for x in effects.get(b.1).unwrap_or([]){
+for x in eff_of(effects,b.1){
 if x!="panic"and not b.0.contains(x){
-found.push(over_limit(b.2,"`{b.1}` performs `!{x}`",b.0))
+report_bounded(mut found,b,x)
 break
 }
 }
@@ -2689,6 +3303,14 @@ match ck.cx.items[i].kind{
 Test(t)=>{
 let r=walk_block(ck,mut inferred,t.body,found,library_item(ck.cx.items[i]))
 found=r.1
+for b in r.0.bounded{
+for x in eff_of(effects,b.1){
+if x!="panic"and not b.0.contains(x){
+report_bounded(mut found,b,x)
+break
+}
+}
+}
 // The program's own blocks (in the text of the files, not the library's) run under `siq test`; those of a dependency under `--deps`.
 let dep_test=grants_of(ck.cx.items[i].attrs).is_some()
 if want and(dep_test or ck.cx.items[i].span.lo<limit){

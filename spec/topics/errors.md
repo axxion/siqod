@@ -31,7 +31,7 @@ ok(lines[0])
 
 ## Effects
 
-A function lists its effects after its return type: `fn f() -> Int !io !panic`. A `pub` function declares all of them; private functions and `main` have theirs inferred, and a list written on one is a minimum (what the body performs is added). Methods of a trait `impl` are checked as written. A function with no effects is pure. A function that returns a closure is not charged for what the closure performs when its return type lists the effects (`-> (|Int| -> Int !io)`): the type carries them, the closure must stay inside the list (`E0488`), and the function lists only what it performs itself. A closure's effects are charged to the function that writes it (`E0440` there when it is `pub` and does not list them), not to the one that receives and calls it; a private caller of an effectful closure type-checks, as private functions infer their effects.
+A function lists its effects after its return type: `fn f() -> Int !io !panic`. A `pub` function declares all of them; private functions and `main` have theirs inferred, and a list written on one is a minimum (what the body performs is added). Methods of a trait `impl` are checked as written. A function with no effects is pure. A function that returns a closure is not charged for what the closure performs when its return type lists the effects (`-> (|Int| -> Int !io)`): the type carries them, the closure must stay inside the list (`E0488`), and the function lists only what it performs itself. A closure's effects are charged to the function that writes it (`E0440` there when it is `pub` and does not list them), not to the one that receives and calls it. A listed type holds every value put into it, closure or not (`E0488`).
 
 | Effect | Needed for |
 |---|---|
