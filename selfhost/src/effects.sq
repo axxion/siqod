@@ -44,8 +44,39 @@ held_calls:List[(Str,ast.Span)]
 bounded:List[(List[Str],Str,ast.Span,Bool)]
 // The closures written inside a `with` fake that it does not cover, because the callee may keep them past the block (F-012, 9.640): the effects they perform are the function's.
 outside:List[ast.Span]
+// The closures and function values that leave the `with` block they were written in (W0019).
+escaped:List[Unfaked]
+}
+// A closure or function value written in a `with` block that the fake does not cover: where, the module the block replaces (set when it is found to leave the block),
+// what it performs by itself (no block around it), and whether it calls a reading function of `std.io`.
+struct Unfaked{
+span:ast.Span
+handler:Str
+sites:List[(Str,ast.Span)]
+calls:List[(Str,ast.Span)]
+reads:Bool
+}
+// What `flows` knows of one block while it follows the value of one closure through it.
+struct Flow{
+// Where the closure starts, and the block of the `with`.
+target:Int
+block:ast.Span
+// The locals of the block that hold it (by where they are declared), and those that hold a task or thread handle of it, which must be joined.
+holds:List[Int]
+handles:List[Int]
+// It can run after the block has ended.
+out:Bool
+// Every expression of the block, and how many closures the walk is inside (a `return` there leaves the closure).
+all:List[ast.Expr]
+inner:Int
+// The module the block replaces: what a call into it keeps (a handler of a fake page) goes with the replacement.
+handler:Str
 }
 struct Walker{
+// The closures of the `with` blocks being walked that their fake does not cover, and where reading functions of `std.io` are called (W0019).
+cands:List[Unfaked]
+reads:List[Int]
+rlocals:List[resolver.Local]
 // Bodies of closures that change an outer variable for the tasks of a scope: they must not wait.
 scoped:List[Int]
 uses:Map[Int,resolver.Def]
@@ -105,6 +136,70 @@ of:Map[Str,List[Str]]
 // The functions of `std.io` that read standard input (what `with io = io.input(..)` replaces).
 // By the function the call resolved to, not by its spelling: an item of `std.io` (its origin), whose name in the program is `io.read_line` (a function of the program or of a package
 // that is called `read_line` is not it, 9.626).
+// The names a pattern binds.
+fn pat_names(p:ast.Pat,mut out:List[ast.Ident]){
+match p.kind{
+Bind(id)=>out.push(id)
+Tuple(ps)=>{
+for q in ps{
+pat_names(q,mut out)
+}
+}
+Or(ps)=>{
+for q in ps{
+pat_names(q,mut out)
+}
+}
+Variant{args,..}=>{
+for q in args{
+pat_names(q,mut out)
+}
+}
+Struct{fields,..}=>{
+for x in fields{
+match x.1{
+some(q)=>pat_names(q,mut out)
+none=>out.push(x.0)
+}
+}
+}
+_=>{}
+}
+}
+// W0019 for the closures of one body that leave their `with` block and perform what it replaces. `reported` says which effects `E0440` names already.
+fn warn_unfaked(body:List[Unfaked],effects:Map[Str,List[Str]],listed:List[Str],all:Bool,mut seen:List[Int],mut found:List[diag.Diag]){
+for u in body{
+if seen.contains(u.span.lo){
+continue
+}
+var performed:List[Str]=u.sites.map(|s|s.0)
+for c in u.calls{
+for x in eff_of(effects,c.0){
+performed.push(x)
+}
+}
+var leaked:List[Str]=[]
+if u.handler=="io"{
+if u.reads{
+leaked.push("io")
+}
+}else{
+for x in expand([u.handler]){
+if x!="async"and performed.contains(x)and(all or listed.contains(x)){
+leaked.push(x)
+}
+}
+}
+if leaked.is_empty(){
+continue
+}
+seen.push(u.span.lo)
+let what=if u.handler=="io"{"reads the real standard input"}else{"reaches the real `!{leaked[0]}`"}
+var d=diag.warning("W0019",u.span.lo,u.span.hi,"this may run after the `with {u.handler}` block has ended, and then it {what}, not the replacement")
+d.note("it is kept, returned or handed to a function that keeps or defers it (a thread or a task that is not joined in the block), so the block does not cover it: call it or join it inside the block, or keep the whole use of it inside the block")
+found.push(d)
+}
+}
 fn input_reader(origin:Opt[Str],name:Str)->Bool{
 match origin{
 some(o)=>{
@@ -121,12 +216,12 @@ none=>name
 local=="read_line"or local=="read_all"or local=="read_bytes"or local=="lines"
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool],lib:Bool)->Walker{
-Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:ck.flows,lent:ck.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:ck.promoted}
+Walker{cands:[],reads:[],rlocals:ck.rlocals,scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:ck.flows,lent:ck.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:ck.promoted}
 }
 impl Walker{
 // A walker over a part of this body with the same program around it and a `Body` of its own.
 fn child(self,unsafe_depth:Int,handled:List[Str],io_input:Int,direct:List[Int])->Walker{
-Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[]},unsafe_depth:unsafe_depth,handled:handled,found:[],ret_effects:[],ret_los:[],io_input:io_input,direct:direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:self.flows,lent:self.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:self.promoted}
+Walker{cands:[],reads:[],rlocals:self.rlocals,scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[]},unsafe_depth:unsafe_depth,handled:handled,found:[],ret_effects:[],ret_los:[],io_input:io_input,direct:direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:self.flows,lent:self.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:self.promoted}
 }
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
 self.found.push(diag.error(code,span.lo,span.hi,msg))
@@ -166,6 +261,434 @@ fn handler_effect(self,name:ast.Ident)->Str{
 let m=self.std_module(ast.expr(ast.ExprKind.Ident(name.name),name.span.lo,name.span.hi))
 if handler_modules().contains(m){m}else{""}
 }
+// Keeps what the child walker `w` found the closure at `span` to perform, for the `with` blocks around it to judge (`note_escapes`).
+fn candidate(mut self,span:ast.Span,w:Walker){
+self.inferred=w.inferred
+self.cands.push(Unfaked{span:span,handler:"",sites:w.body.sites,calls:w.body.calls+w.body.quiet,reads:not w.reads.is_empty()})
+}
+// The closures written in the block `user` of `with handler = ..` since `mark` that can run after it has ended.
+fn note_escapes(mut self,user:ast.Expr,handler:Str,mark:Int){
+for k in mark..self.cands.len(){
+let c=self.cands[k]
+let all=ast.walk(user,[])
+var f=Flow{target:c.span.lo,block:user.span,holds:[],handles:[],out:false,all:all,inner:0,handler:handler}
+if self.flows_out(mut f,user){
+f.out=true
+}
+if not f.out{
+f.out=f.handles.any(|h|not self.joined(all,h))
+}
+if f.out{
+self.body.escaped.push(Unfaked{span:c.span,handler:handler,sites:c.sites,calls:c.calls,reads:c.reads})
+}
+}
+}
+// The local an expression names, by where it is declared.
+fn local_decl(self,e:ast.Expr)->Opt[Int]{
+match self.local_of(e){
+some(l)=>some(self.rlocals[l].lo)
+none=>none
+}
+}
+// The local at the root of a place (`x`, `x.f`, `x[i]`), by where it is declared.
+fn root_decl(self,e:ast.Expr)->Opt[Int]{
+match e.kind{
+Field{base,..}=>self.root_decl(base)
+TupleField{base,..}=>self.root_decl(base)
+Index{base,..}=>self.root_decl(base)
+_=>self.local_decl(e)
+}
+}
+fn mentions(self,e:ast.Expr,decl:Int)->Bool{
+ast.walk(e,[]).any(|x|self.local_decl(x)==some(decl))
+}
+// Whether the handle in the local `decl` is waited for somewhere in the block (`h.join()`, `for h in hs { h.join() }`), or handed to a function that may.
+fn joined(self,all:List[ast.Expr],decl:Int)->Bool{
+let waits=|x:ast.Expr|ast.walk(x,[]).any(|y|match y.kind{
+Field{name,..}=>name.name=="join"or name.name=="poll"or name.name=="cancel"
+_=>false
+})
+for x in all{
+match x.kind{
+For{iter,body,..}=>{
+if self.mentions(iter,decl)and waits(ast.expr(ast.ExprKind.BlockExpr(body),body.span.lo,body.span.hi)){
+return true
+}
+}
+Match{scrutinee,..}=>{
+if self.mentions(scrutinee,decl)and waits(x){
+return true
+}
+}
+Call{callee,args}=>{
+match callee.kind{
+Field{base,name}=>{
+if self.mentions(base,decl)and(waits(x)or name.name=="pop"or name.name=="remove"or name.name=="swap_remove"){
+return true
+}
+}
+_=>{}
+}
+if args.any(|a|self.local_decl(a.expr)==some(decl)){
+return true
+}
+}
+_=>{}
+}
+}
+false
+}
+// Whether a value of type `t` is, or holds, the handle of a task or a thread.
+fn holds_handle(self,t:types.Ty,depth:Int)->Bool{
+if depth>3{
+return false
+}
+match t{
+TAdt(i,xs)=>{
+let n=self.cx.adts[i].name
+n=="task.Handle"or n=="task.Thread"or n=="task.Job"or n=="task.FailHandle"or xs.any(|x|self.holds_handle(x,depth+1))
+}
+TBuiltin(_,xs)=>xs.any(|x|self.holds_handle(x,depth+1))
+TTuple(xs)=>xs.any(|x|self.holds_handle(x,depth+1))
+_=>false
+}
+}
+fn is_handle(self,e:ast.Expr)->Bool{
+match self.type_of(e){
+some(t)=>self.holds_handle(t,0)
+none=>false
+}
+}
+fn may_hold(self,e:ast.Expr)->Bool{
+match self.type_of(e){
+some(t)=>self.holds_fn(t,0)or self.holds_handle(t,0)
+none=>true
+}
+}
+// The value goes into the local or place rooted at `root`: a local of the block holds it, anything else outlives the block.
+fn store(self,mut f:Flow,root:Opt[Int],handle:Bool){
+match root{
+some(d)=>{
+if d>=f.block.lo and d<f.block.hi{
+f.holds.push(d)
+if handle{
+f.handles.push(d)
+}
+}else{
+f.out=true
+}
+}
+none=>f.out=true
+}
+}
+fn bind(self,mut f:Flow,p:ast.Pat,handle:Bool){
+var names:List[ast.Ident]=[]
+pat_names(p,mut names)
+if names.is_empty()and handle{
+f.out=true
+}
+for n in names{
+f.holds.push(n.span.lo)
+if handle{
+f.handles.push(n.span.lo)
+}
+}
+}
+fn block_out(mut self,mut f:Flow,b:ast.Block)->Bool{
+var last=false
+var at=0
+for s in b.stmts{
+at+=1
+match s.kind{
+Let{pat,init,..}=>{
+if self.flows_out(mut f,init){
+self.bind(mut f,pat,self.is_handle(init))
+}
+}
+Var{name,init,..}=>{
+if self.flows_out(mut f,init){
+self.store(mut f,some(name.span.lo),self.is_handle(init))
+}
+}
+Assign{place,value,..}=>{
+if self.flows_out(mut f,value){
+self.store(mut f,self.root_decl(place),self.is_handle(value))
+}
+}
+Defer(x)=>{
+let _c=self.flows_out(mut f,x)
+}
+Assert{cond,..}=>{
+let _c=self.flows_out(mut f,cond)
+}
+ExprStmt(x)=>{
+let c=self.flows_out(mut f,x)
+if at==b.stmts.len(){
+last=c
+}else if c and self.is_handle(x){
+f.out=true
+}
+}
+}
+}
+last
+}
+fn any_out(mut self,mut f:Flow,es:List[ast.Expr])->Bool{
+var c=false
+for x in es{
+if self.flows_out(mut f,x){
+c=true
+}
+}
+c
+}
+// Whether the value of `e` holds the closure of `f`; what stores it where the block cannot follow it sets `f.out`.
+fn flows_out(mut self,mut f:Flow,e:ast.Expr)->Bool{
+if e.span.lo==f.target{
+match e.kind{
+Closure{..}=>return true
+Ident(_)=>return true
+Field{..}=>return true
+_=>{}
+}
+}
+match e.kind{
+Ident(_)=>match self.local_decl(e){
+some(d)=>f.holds.contains(d)
+none=>false
+}
+Closure{body,..}=>{
+f.inner+=1
+let inner=self.flows_out(mut f,body)
+f.inner-=1
+inner or ast.walk(body,[]).any(|x|x.span.lo==f.target or match self.local_decl(x){
+some(d)=>f.holds.contains(d)
+none=>false
+})
+}
+Call{callee,args}=>self.call_out(mut f,e,callee,args)
+BlockExpr(b)=>self.block_out(mut f,b)
+Unsafe(b)=>self.block_out(mut f,b)
+With{body,..}=>self.block_out(mut f,body)
+Loop(b)=>{
+let _c=self.block_out(mut f,b)
+false
+}
+While{cond,body}=>{
+let _c=self.flows_out(mut f,cond)
+let _d=self.block_out(mut f,body)
+false
+}
+For{pat,iter,body}=>{
+if self.flows_out(mut f,iter){
+self.bind(mut f,pat,false)
+}
+let _c=self.block_out(mut f,body)
+false
+}
+If{cond,then,else_}=>{
+let _c=self.flows_out(mut f,cond)
+let a=self.block_out(mut f,then)
+let b=match else_{
+some(x)=>self.flows_out(mut f,x)
+none=>false
+}
+a or b
+}
+Match{scrutinee,arms}=>{
+let s=self.flows_out(mut f,scrutinee)
+var c=false
+for a in arms{
+if s{
+self.bind(mut f,a.pat,false)
+}
+match a.guard{
+some(g)=>{
+let _g=self.flows_out(mut f,g)
+}
+none=>{}
+}
+if self.flows_out(mut f,a.body){
+c=true
+}
+}
+c
+}
+StructLit{fields,..}=>{
+var c=false
+for x in fields{
+let v=match x.value{
+some(v)=>v
+none=>shorthand(x.name)
+}
+if self.flows_out(mut f,v){
+c=true
+}
+}
+c
+}
+TupleLit(es)=>self.any_out(mut f,es)
+ListLit(es)=>self.any_out(mut f,es)
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartExpr(x)=>{
+let _c=self.flows_out(mut f,x)
+}
+PartText(_)=>{}
+}
+}
+false
+}
+Return(v)=>{
+match v{
+some(x)=>{
+if self.flows_out(mut f,x)and f.inner==0{
+f.out=true
+}
+}
+none=>{}
+}
+false
+}
+Break(v)=>{
+match v{
+some(x)=>{
+if self.flows_out(mut f,x){
+f.out=true
+}
+}
+none=>{}
+}
+false
+}
+Try(x)=>self.flows_out(mut f,x)
+Unary{expr,..}=>self.flows_out(mut f,expr)
+Binary{lhs,rhs,..}=>{
+let a=self.flows_out(mut f,lhs)
+let b=self.flows_out(mut f,rhs)
+(a or b)and self.may_hold(e)
+}
+Field{base,..}=>self.flows_out(mut f,base)and self.may_hold(e)
+TupleField{base,..}=>self.flows_out(mut f,base)and self.may_hold(e)
+Index{base,args}=>{
+let _c=self.any_out(mut f,args)
+self.flows_out(mut f,base)and self.may_hold(e)
+}
+_=>false
+}
+}
+// A call: the callee may run the closure, hand it back, keep it in its receiver or a `mut` argument, or keep it where the block cannot follow it.
+fn call_out(mut self,mut f:Flow,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg])->Bool{
+var recv:Opt[ast.Expr]=none
+var name=""
+var module=""
+match callee.kind{
+Field{base,name:n}=>{
+name=n.name
+match self.def(base){
+some(Import(_))=>module=self.std_module(base)
+_=>recv=some(base)
+}
+}
+_=>{}
+}
+var holds=false
+match recv{
+some(r)=>holds=self.flows_out(mut f,r)
+none=>holds=self.flows_out(mut f,callee)
+}
+if recv.is_some()and name=="join"and args.is_empty(){
+return holds and self.may_hold(e)
+}
+var result=holds and self.may_hold(e)
+// These run what they are given and return when it has ended.
+var waits=module=="task"and(name=="scope"or name=="supervise"or name=="scope_fail_fast"or name=="with_deadline"or name.starts_with("par_")or name.starts_with("parallel_"))or module=="web_task"and name=="run_fake"or module==f.handler
+var owner=""
+var builtin=false
+match recv{
+some(r)=>match self.type_of(r){
+some(TBuiltin(b,_))=>{
+builtin=true
+if name.starts_with("par_")or(b==types.BuiltinTy.Shared and(name=="read"or name=="update"or name=="modify"or name=="lock"or name=="update_owned")){
+waits=true
+}
+}
+some(TAdt(i,_))=>owner=self.cx.adts[i].name
+_=>{}
+}
+none=>{}
+}
+var at=0
+for a in args{
+let n=at
+at+=1
+if not self.flows_out(mut f,a.expr){
+continue
+}
+if waits or owner.starts_with("{f.handler}.")or not(self.hands_on(e,callee,args)or self.keeps_arg(callee,n,args.len())){
+if self.may_hold(e){
+result=true
+}
+continue
+}
+// A task of a scope or a job of a pool declared in the block ends before it does.
+let inside=match recv{
+some(r)=>match self.root_decl(r){
+some(d)=>d>=f.block.lo and d<f.block.hi
+none=>false
+}
+none=>false
+}
+if owner=="task.Scope"or owner=="task.FailScope"or owner=="task.JobPool"{
+var waited=inside
+if waited and owner=="task.JobPool"{
+waited=match recv{
+some(r)=>match self.root_decl(r){
+some(d)=>f.all.any(|x|match x.kind{
+Field{base,name}=>(name.name=="exit"or name.name=="close")and self.local_decl(base)==some(d)
+_=>false
+})
+none=>false
+}
+none=>false
+}
+}
+if not waited{
+if self.is_handle(e){
+result=true
+}else{
+f.out=true
+}
+}
+continue
+}
+if self.is_handle(e){
+result=true
+continue
+}
+var kept=false
+match recv{
+some(r)=>{
+self.store(mut f,self.root_decl(r),self.is_handle(a.expr))
+kept=true
+}
+none=>{}
+}
+for other in args{
+if other.mode==ast.ParamMode.Mut and other.expr.span!=a.expr.span{
+self.store(mut f,self.root_decl(other.expr),false)
+kept=true
+}
+}
+if self.may_hold(e){
+result=true
+}else if not kept{
+f.out=true
+}
+}
+result
+}
 // A function named as a value: its effects are charged where it is taken. (A function value that is not the argument of a call that keeps nothing may be called after the block of a `with`
 // fake: not discharged.)
 fn value_item(mut self,n:Str,span:ast.Span,i:Int){
@@ -180,6 +703,9 @@ kept.push(h)
 }
 if kept.len()<outer_handled.len()or outer_input>0{
 self.body.outside.push(span)
+var w=self.child(self.unsafe_depth,[],0,self.direct)
+w.fn_item(n,span,i)
+self.candidate(span,w)
 }
 self.handled=kept
 self.io_input=0
@@ -401,6 +927,9 @@ self.name_half(before,need)
 }
 fn fn_effects(mut self,name:Str,span:ast.Span,item:Int){
 let origin=self.cx.items[item].origin
+if input_reader(origin,name){
+self.reads.push(span.lo)
+}
 // Outside every `with` block a raw function is charged like any other (the block is what `raw` keeps from discharging it), so the search over its calls is not made (9.792).
 let raw=not self.handled.is_empty()and self.raw_item(item)
 let byp=if self.handled.is_empty(){[]}else{self.bypass_item(item)}
@@ -1346,6 +1875,7 @@ for h in expand([handler]){
 self.handled.push(h)
 }
 }
+let mark=self.cands.len()
 if shaped{
 self.block(ast.block([body.stmts[1],body.stmts[2]],body.span.lo,body.span.hi))
 }else{
@@ -1356,6 +1886,17 @@ self.io_input-=1
 }
 while self.handled.len()>before{
 let _p=self.handled.pop()
+}
+if shaped and not handler.is_empty()and not self.lib{
+match body.stmts[2].kind{
+ExprStmt(user)=>self.note_escapes(user,handler,mark)
+_=>{}
+}
+}
+if self.handled.is_empty()and self.io_input==0{
+while self.cands.len()>mark{
+let _p=self.cands.pop()
+}
 }
 }
 StrLit(parts)=>{
@@ -1505,6 +2046,9 @@ kept.push(h)
 }
 if kept.len()<outer_handled.len()or outer_input>0{
 self.body.outside.push(e.span)
+var w=self.child(self.unsafe_depth,[],0,self.direct)
+w.expr(body)
+self.candidate(e.span,w)
 }
 self.handled=kept
 self.io_input=0
@@ -2367,6 +2911,9 @@ for l in w.fixed{
 self.fixed.push(l)
 }
 if only{
+for u in w.body.escaped{
+self.body.escaped.push(u)
+}
 for d in w.found{
 self.found.push(d)
 }
@@ -2646,7 +3193,7 @@ sites.push((eff,s.1))
 sites.push(s)
 }
 }
-Body{sites:sites,vars:b.vars,calls:b.calls,quiet:b.quiet,pure_calls:b.pure_calls,held_sites:b.held_sites,held_calls:b.held_calls,bounded:b.bounded,outside:b.outside}
+Body{sites:sites,vars:b.vars,calls:b.calls,quiet:b.quiet,pure_calls:b.pure_calls,held_sites:b.held_sites,held_calls:b.held_calls,bounded:b.bounded,outside:b.outside,escaped:b.escaped}
 }
 // Whether an item belongs to a module of the standard library (its origin is a module name, not a package path).
 fn library_item(item:ast.Item)->Bool{
@@ -3133,7 +3680,11 @@ break
 }
 }
 // Declared functions: performed is a subset of declared.
+var unfaked:List[Int]=[]
 for f in fns{
+// (what the function does not list is `E0440`, whose note says the same)
+let inferred_list=f.key!=""or(not f.is_member and f.decl.name.name=="main")
+warn_unfaked(f.body.escaped,effects,expand(f.decl.effects.map(|e|e.name)),inferred_list,mut unfaked,mut found)
 // `main` has its effects inferred, `pub` or not.
 if not f.is_member and f.decl.name.name=="main"{
 continue
@@ -3304,6 +3855,8 @@ match ck.cx.items[i].kind{
 Test(t)=>{
 let r=walk_block(ck,mut inferred,t.body,found,library_item(ck.cx.items[i]))
 found=r.1
+var seen:List[Int]=[]
+warn_unfaked(r.0.escaped,effects,[],true,mut seen,mut found)
 for b in r.0.bounded{
 for x in eff_of(effects,b.1){
 if x!="panic"and not b.0.contains(x){
