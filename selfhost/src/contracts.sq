@@ -3485,6 +3485,101 @@ return []
 }
 [st]
 }
+// Whether `en` holds for every value of the parameters `env` and of the result, by their types alone.
+fn always(mut self,en:ast.Ensures,env:Map[Int,Val])->Bool{
+var s=St{env:env,hyps:[],todo:[],sub:false,divs:Map.new()}
+match en.binding{
+some(b)=>{
+let l=self.local_at_lo(b.span.lo)
+if l>=0 and l<self.ck.local_types.len(){
+match self.ck.local_types[l]{
+TInt(k)=>{
+match int_range(k){
+some(_)=>{
+let v=self.fresh(b.name,2,false)
+let _p=s.env.insert(l,Val.VI(lvar(v)))
+s.hyps.push(range_f(lvar(v),k))
+}
+none=>{}
+}
+}
+TBool=>{
+let v=self.fresh(b.name,2,true)
+let _p=s.env.insert(l,Val.VB(mk_le(lsub(lconst(1),lvar(v)))))
+s.hyps.push(fand(mk_le(lsub(lvar(v),lconst(1))),mk_le(lsub(lconst(0),lvar(v)))))
+}
+_=>{}
+}
+}
+}
+none=>{}
+}
+self.goal=true
+self.unsup=false
+let r=self.eval(en.cond,mut s)
+match r.0{
+VB(f)=>{
+let conj=fand(r.1,f)
+if self.unsup or has_unk(conj){
+return false
+}
+var fs=s.hyps
+fs.push(fneg(conj))
+self.solve(fs)==0
+}
+_=>false
+}
+}
+// The `requires` of the trait's method `tr`, as facts of the implementation `d`: its parameters are the trait's.
+fn assume_trait(mut self,tr:ast.FnDecl,d:ast.FnDecl,mut st:St){
+let mine=d.params.filter(|x|x.ty.is_some())
+let theirs=tr.params.filter(|x|x.ty.is_some())
+for k in 0..theirs.len(){
+if k<mine.len(){
+let a=self.local_at_lo(mine[k].name.span.lo)
+let b=self.local_at_lo(theirs[k].name.span.lo)
+if a>=0 and b>=0{
+match st.env.get(a){
+some(v)=>{
+let _p=st.env.insert(b,v)
+}
+none=>{}
+}
+match self.lenvars.get(a){
+some(v)=>{
+let _p=self.lenvars.insert(b,v)
+}
+none=>{}
+}
+}
+}
+}
+for r in tr.reqs{
+self.goal=true
+self.unsup=false
+var s0=st
+let v=self.eval(r,mut s0)
+self.goal=false
+var used=false
+match v.0{
+VB(f)=>{
+let conj=fand(v.1,f)
+if not self.unsup and not has_unk(conj){
+for k in st.hyps.len()..s0.hyps.len(){
+st.hyps.push(s0.hyps[k])
+}
+st.hyps.push(conj)
+used=true
+}
+}
+_=>{}
+}
+// With a fact missing, what would be a counterexample may be a value no call can pass.
+if not used{
+self.weak=true
+}
+}
+}
 // A path ends with `v` as the result: prove each `ensures` on it.
 fn finish(mut self,st:St,v:Val){
 self.paths+=1
@@ -3555,25 +3650,47 @@ self.ewhy[i]=why
 }
 }
 // ------------------------------------------------------------------------------------------------ driver
-fn analyze_fn(ck:typeck.Ck,local_at:Map[Int,Int],elig:Map[Int,Bool],invs:Map[Str,List[ast.Expr]],item:Int,d:ast.FnDecl,verify:Bool)->FnOut{
-var out:List[Verdict]=[]
-let body=match d.body{
-some(b)=>b
-none=>return FnOut{vs:out,sites:[],nproofs:0,badproofs:[],failing:[],built:[]}
+// What `analyze_fn` is told about a function besides its declaration.
+struct About{
+// The name in verdicts and messages.
+name:Str
+// Not empty: only the clauses are looked at (a method of a trait, a foreign function, a method of a generic `impl`), and this
+// is why each is tested at run time.
+only:Str
+// The method of the trait this function implements: its `requires` are facts here too.
+from:Opt[ast.FnDecl]
+// No path of the function returns: an `ensures` of it is never tested.
+noret:Bool
 }
-let name=d.name.name
+// Why an `ensures` says nothing (the text of the verdict's `vacuous`).
+const ALWAYS="it holds whatever the function does"
+const NEVER="the function never returns, so it is never tested"
+fn analyze_fn(ck:typeck.Ck,local_at:Map[Int,Int],elig:Map[Int,Bool],invs:Map[Str,List[ast.Expr]],item:Int,d:ast.FnDecl,verify:Bool,about:About)->FnOut{
+var out:List[Verdict]=[]
+var body=ast.block([],0,0)
+match d.body{
+some(b)=>body=b
+none=>{
+if about.only==""{
+return FnOut{vs:out,sites:[],nproofs:0,badproofs:[],failing:[],built:[]}
+}
+}
+}
+let name=about.name
 var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),fields:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,unsure:0,steps:0,scratch:0,exits:[],weak:false,defs:Map.new(),verify:verify,nproofs:0,badproofs:[],fname:"",what:"",calls:Map.new(),invs:invs,built:Map.new()}
 p.fname=name
-var reason=""
-if not d.generics.is_empty(){
+var reason=about.only
+if reason==""and not d.generics.is_empty(){
 reason="a generic function"
-}else if not block_ok(body,false){
+}else if reason==""and not block_ok(body,false){
 reason="a body with a closure, `loop` or `defer`, or a jump or `match` the prover does not follow"
 }
+var taut:List[Bool]=d.ens.map(|_x|false)
 var rst:List[Int]=d.reqs.map(|_x|1)
 var vac=""
 var vat=0
-if reason==""{
+let follow=reason==""
+if follow or about.only!=""{
 let mv=p.fresh("M",3,false)
 p.base.push(mk_le(lsub(lconst(4611686018427387904),lvar(mv))))
 var env:Map[Int,Val]=Map.new()
@@ -3621,7 +3738,17 @@ p.invariant_facts(id,sid,pr.name.name)
 _=>{}
 }
 }
+// An `ensures` that the types of the values alone decide says nothing about the function (`x == x`). It is judged in a copy
+// of the prover, so that nothing it looks at counts as a use.
+for i in 0..d.ens.len(){
+var q=p
+taut[i]=q.always(d.ens[i],env)
+}
 var st=St{env:env,hyps:hyps,todo:[],sub:false,divs:Map.new()}
+match about.from{
+some(tr)=>p.assume_trait(tr,d,mut st)
+none=>{}
+}
 var cf:List[List[F]]=[]
 // The `requires`, in order: each is a fact for the next, and for the body.
 for i in 0..d.reqs.len(){
@@ -3673,12 +3800,12 @@ let w=p.contradiction(cf)
 vac=w.1
 vat=w.0
 }
-var k=body.stmts.len()
+var k=if follow{body.stmts.len()}else{0}
 while k>0{
 k-=1
 st.todo.push(body.stmts[k])
 }
-var work:List[St]=[st]
+var work:List[St]=if follow{[st]}else{[]}
 while not work.is_empty()and p.bail==""{
 let cur=match work.pop(){
 some(x)=>x
@@ -3724,7 +3851,17 @@ why=p.ewhy[i]
 why="the facts do not decide it"
 }
 }
-out.push(Verdict{fname:name,kind:"ensures",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item,vac:vac,vat:vat})
+var said=vac
+if about.noret{
+status="runtime"
+why="the function never returns"
+if said==""{
+said=NEVER
+}
+}else if taut[i]and said==""{
+said=ALWAYS
+}
+out.push(Verdict{fname:name,kind:"ensures",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item,vac:said,vat:vat})
 }
 // What the calls showed counts only for a function that was followed to its end.
 if reason!=""{
@@ -3795,6 +3932,371 @@ return true
 }
 false
 }
+// The method `name` of the trait that the `impl` of the item `i` implements, when it has contracts.
+fn trait_clauses(ck:typeck.Ck,i:Int,name:Str)->Opt[ast.FnDecl]{
+for d in ck.cx.impls{
+if d.item!=i{
+continue
+}
+let tr=match d.trait_{
+some(x)=>x
+none=>return none
+}
+let at=match ck.cx.traits.get(tr){
+some(def)=>match def.item{
+some(x)=>x
+none=>return none
+}
+none=>return none
+}
+return trait_method(ck.cx.items[at],name)
+}
+none
+}
+/// The method `name` as the trait declared by `item` writes it (the contracts there hold for every implementation).
+pub fn trait_method(item:ast.Item,name:Str)->Opt[ast.FnDecl]{
+match item.kind{
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>{
+if f.name.name==name{
+return some(f)
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+none
+}
+/// The declaration of the foreign function `name` of the `extern` block `item`.
+pub fn foreign_fn(item:ast.Item,name:Str)->Opt[ast.FnDecl]{
+match item.kind{
+Extern(e)=>{
+for it in e.items{
+match it.kind{
+Fn(f)=>{
+if f.name.name==name{
+return some(f)
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+none
+}
+pub fn has_foreign_contracts(item:ast.Item,name:Str)->Bool{
+match foreign_fn(item,name){
+some(f)=>not f.reqs.is_empty()or not f.ens.is_empty()
+none=>false
+}
+}
+// The functions of the program (not the library's) that may return, by `I{item}` and `M{item}.{method}`: the least set in which
+// a function returns by a path on which every call of one of them is of a function already in the set. A call of anything else
+// (the library, a method of a trait, a closure) may return. What is left out runs forever, recurses without end or panics.
+struct Flow{
+ck:typeck.Ck
+cand:Map[Str,Bool]
+known:Map[Str,Bool]
+// A `return` or `?` was reached.
+ret:Bool
+// For each loop around, whether a `break` of it was reached.
+broke:List[Bool]
+}
+fn bool_lit(e:ast.Expr,v:Bool)->Bool{
+match e.kind{
+BoolLit(b)=>b==v
+_=>false
+}
+}
+impl Flow{
+// The key of the function a call names, when it is one of the program's.
+fn target(self,callee:ast.Expr)->Str{
+match callee.kind{
+Ident(_)=>{
+match self.ck.uses.get(callee.span.lo){
+some(Item(i))=>"I{i}"
+_=>""
+}
+}
+Index{base,..}=>self.target(base)
+Field{name,..}=>{
+match self.ck.method_targets.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(t)=>{
+match t.origin{
+OImpl(i)=>"M{self.ck.cx.impls[i].item}.{t.name}"
+_=>""
+}
+}
+none=>{
+match self.ck.uses.get(name.span.lo){
+some(Item(i))=>"I{i}"
+_=>""
+}
+}
+}
+}
+_=>""
+}
+}
+// Each of the walks says whether the evaluation can come to its end.
+fn all(mut self,xs:List[ast.Expr])->Bool{
+for x in xs{
+if not self.expr(x){
+return false
+}
+}
+true
+}
+fn block(mut self,b:ast.Block)->Bool{
+for s in b.stmts{
+let on=match s.kind{
+Let{init,..}=>self.expr(init)
+Var{init,..}=>self.expr(init)
+Assign{place,value,..}=>self.expr(value)and self.expr(place)
+Defer(e)=>{
+let _d=self.expr(e)
+true
+}
+Assert{cond,..}=>self.expr(cond)and not bool_lit(cond,false)
+ExprStmt(e)=>self.expr(e)
+}
+if not on{
+return false
+}
+}
+true
+}
+fn loop_body(mut self,b:ast.Block)->Bool{
+self.broke.push(false)
+let _on=self.block(b)
+match self.broke.pop(){
+some(x)=>x
+none=>false
+}
+}
+fn expr(mut self,e:ast.Expr)->Bool{
+match e.kind{
+Binary{op,lhs,rhs}=>{
+match op{
+And|Or=>{
+let on=self.expr(lhs)
+let _r=self.expr(rhs)
+on
+}
+_=>self.expr(lhs)and self.expr(rhs)
+}
+}
+Unary{expr,..}=>self.expr(expr)
+Field{base,..}=>self.expr(base)
+TupleField{base,..}=>self.expr(base)
+Index{base,args}=>self.expr(base)and self.all(args)
+TupleLit(xs)=>self.all(xs)
+ListLit(xs)=>self.all(xs)
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartText(_)=>{}
+PartExpr(x)=>{
+if not self.expr(x){
+return false
+}
+}
+}
+}
+true
+}
+StructLit{fields,..}=>{
+for f in fields{
+match f.value{
+some(x)=>{
+if not self.expr(x){
+return false
+}
+}
+none=>{}
+}
+}
+true
+}
+Range{lo,hi,..}=>{
+let a=match lo{
+some(x)=>self.expr(x)
+none=>true
+}
+a and match hi{
+some(x)=>self.expr(x)
+none=>true
+}
+}
+Call{callee,args}=>{
+let on=match callee.kind{
+Field{base,..}=>self.expr(base)
+_=>true
+}
+if not on{
+return false
+}
+for a in args{
+if not self.expr(a.expr){
+return false
+}
+}
+match callee.kind{
+Ident(n)=>{
+if (n=="panic" or n=="todo" or n=="unreachable")and self.ck.uses.get(callee.span.lo).map(|u|match u{
+Builtin=>true
+_=>false
+}).unwrap_or(false){
+return false
+}
+}
+_=>{}
+}
+let k=self.target(callee)
+k==""or not self.cand.contains(k)or self.known.contains(k)
+}
+Try(x)=>{
+let on=self.expr(x)
+if on{
+self.ret=true
+}
+on
+}
+If{cond,then,else_}=>{
+if not self.expr(cond){
+return false
+}
+let a=self.block(then)
+let b=match else_{
+some(x)=>self.expr(x)
+none=>true
+}
+a or b
+}
+Match{scrutinee,arms}=>{
+if not self.expr(scrutinee){
+return false
+}
+var on=arms.is_empty()
+for a in arms{
+match a.guard{
+some(g)=>{
+let _g=self.expr(g)
+}
+none=>{}
+}
+if self.expr(a.body){
+on=true
+}
+}
+on
+}
+For{iter,body,..}=>{
+if not self.expr(iter){
+return false
+}
+let _b=self.loop_body(body)
+true
+}
+While{cond,body}=>{
+if not self.expr(cond){
+return false
+}
+let broke=self.loop_body(body)
+broke or not bool_lit(cond,true)
+}
+Loop(body)=>self.loop_body(body)
+BlockExpr(b)=>self.block(b)
+Unsafe(b)=>self.block(b)
+With{value,body,..}=>self.expr(value)and self.block(body)
+Return(x)=>{
+let on=match x{
+some(v)=>self.expr(v)
+none=>true
+}
+if on{
+self.ret=true
+}
+false
+}
+Break(x)=>{
+let on=match x{
+some(v)=>self.expr(v)
+none=>true
+}
+if on and not self.broke.is_empty(){
+self.broke[self.broke.len()-1]=true
+}
+false
+}
+Continue=>false
+_=>true
+}
+}
+}
+fn returning(ck:typeck.Ck,nitems:Int)->Flow{
+var cand:Map[Str,Bool]=Map.new()
+var bodies:List[(Str,ast.Block)]=[]
+var wanted=false
+for i in 0..nitems{
+let item=ck.cx.items[i]
+if item.origin.is_some(){
+continue
+}
+var fns:List[(Str,ast.FnDecl)]=[]
+match item.kind{
+Fn(f)=>fns.push(("I{i}",f))
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>fns.push(("M{i}.{f.name.name}",f))
+_=>{}
+}
+}
+}
+_=>{}
+}
+for f in fns{
+if not f.1.ens.is_empty(){
+wanted=true
+}
+match f.1.body{
+some(b)=>{
+let _p=cand.insert(f.0,true)
+bodies.push((f.0,b))
+}
+none=>{}
+}
+}
+}
+var w=Flow{ck:ck,cand:cand,known:Map.new(),ret:false,broke:[]}
+var again=wanted
+while again{
+again=false
+for b in bodies{
+if w.known.contains(b.0){
+continue
+}
+w.ret=false
+w.broke=[]
+if w.block(b.1)or w.ret{
+let _p=w.known.insert(b.0,true)
+again=true
+}
+}
+}
+if not wanted{
+w.cand=Map.new()
+}
+w
+}
 /// Every contract of the program's functions, with what the prover found. `nitems` is the number of items of the program (the library's
 /// included: its contracts are proved too, so that the code the compiler writes for them has no test either).
 pub fn analyze(ck:typeck.Ck,nitems:Int)->List[Verdict]{
@@ -3819,6 +4321,30 @@ let _p=elig.insert(i,true)
 }
 Impl(im)=>{
 for it in im.items{
+match it.kind{
+Fn(f)=>{
+if not f.reqs.is_empty()or not f.ens.is_empty(){
+any=true
+}
+}
+_=>{}
+}
+}
+}
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>{
+if not f.reqs.is_empty()or not f.ens.is_empty(){
+any=true
+}
+}
+_=>{}
+}
+}
+}
+Extern(e)=>{
+for it in e.items{
 match it.kind{
 Fn(f)=>{
 if not f.reqs.is_empty()or not f.ens.is_empty(){
@@ -3857,25 +4383,59 @@ _=>{}
 var site_item:Map[Int,Int]=Map.new()
 var site_ok:Map[Int,List[Bool]]=Map.new()
 var found:List[FnOut]=[]
+let flow=returning(ck,nitems)
 for i in 0..nitems{
 let item=ck.cx.items[i]
 match item.kind{
 Fn(f)=>{
 if f.body.is_some()and(not f.reqs.is_empty()or not f.ens.is_empty()or spans_use(epos,item.span.lo,item.span.hi)or builds(ck,invs,f)){
-found.push(analyze_fn(ck,local_at,elig,invs,i,f,verify))
+let noret=flow.cand.contains("I{i}")and not flow.known.contains("I{i}")
+found.push(analyze_fn(ck,local_at,elig,invs,i,f,verify,About{name:f.name.name,only:"",from:none,noret:noret}))
 }
 }
 Impl(im)=>{
-if im.generics.is_empty(){
 for it in im.items{
 match it.kind{
 Fn(f)=>{
-if f.body.is_some()and(not f.reqs.is_empty()or not f.ens.is_empty()or spans_use(epos,it.span.lo,it.span.hi)or builds(ck,invs,f)){
-found.push(analyze_fn(ck,local_at,elig,invs,i,f,verify))
+let from=trait_clauses(ck,i,f.name.name)
+let has=not f.reqs.is_empty()or not f.ens.is_empty()
+let key="M{i}.{f.name.name}"
+let noret=flow.cand.contains(key)and not flow.known.contains(key)
+if im.generics.is_empty(){
+if f.body.is_some()and(has or spans_use(epos,it.span.lo,it.span.hi)or builds(ck,invs,f)){
+found.push(analyze_fn(ck,local_at,elig,invs,i,f,verify,About{name:f.name.name,only:"",from:from,noret:noret}))
+}
+}else if f.body.is_some()and has{
+found.push(analyze_fn(ck,local_at,elig,invs,i,f,verify,About{name:f.name.name,only:"a method of a generic `impl`",from:none,noret:noret}))
 }
 }
 _=>{}
 }
+}
+}
+// The clauses of a trait's method and of a foreign function have no body to be proved against: each is listed, and judged
+// for what it can say.
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>{
+if not f.reqs.is_empty()or not f.ens.is_empty(){
+found.push(analyze_fn(ck,local_at,elig,invs,i,f,verify,About{name:"{t.name.name}.{f.name.name}",only:"a clause of a trait, tested in every implementation",from:none,noret:false}))
+}
+}
+_=>{}
+}
+}
+}
+Extern(e)=>{
+for it in e.items{
+match it.kind{
+Fn(f)=>{
+if not f.reqs.is_empty()or not f.ens.is_empty(){
+found.push(analyze_fn(ck,local_at,elig,invs,i,f,verify,About{name:f.name.name,only:"a clause of a foreign function, tested at each call",from:none,noret:false}))
+}
+}
+_=>{}
 }
 }
 }
@@ -4025,6 +4585,16 @@ out.push(d)
 if v.kind=="requires" and v.vac!="" and v.index==v.vat and not is_lib(ck,v.item){
 var d=diag.warning("W0014",v.lo,v.hi,"the `requires` of `{v.fname}` can hold for no input: {v.vac}")
 d.note("no call can satisfy it, so every `ensures` of `{v.fname}` is true of nothing and a proof of it says nothing; one of the clauses is wrong")
+out.push(d)
+}
+if v.kind=="ensures" and v.vac==ALWAYS and not is_lib(ck,v.item){
+var d=diag.warning("W0005",v.lo,v.hi,"this contract is always true")
+d.note("the types of the values decide it: it says nothing about what `{v.fname}` does; say something about the result or what the function changes, or remove it")
+out.push(d)
+}
+if v.kind=="ensures" and v.vac==NEVER and v.index==1 and not is_lib(ck,v.item){
+var d=diag.warning("W0017",v.lo,v.hi,"`{v.fname}` never returns, so its `ensures` is never tested")
+d.note("every path calls a function that does not return, loops forever or panics: a proof of it would say nothing; give it a path that returns, or remove the `ensures`")
 out.push(d)
 }
 }

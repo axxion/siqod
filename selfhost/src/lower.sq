@@ -39,10 +39,22 @@ FItem(Int)
 FImpl(Int,Str)
 // Default method body of a trait.
 FTraitDefault(Str,Str)
+// A foreign function with contracts (the block's item and the name): the function that tests them around the call.
+FExtern(Int,Str)
 }
 pub struct InstKey{
 pub f:FnRef
 pub subst:List[(Str,types.Ty)]
+}
+// The `requires` and `ensures` written on a method of a trait, as the body of one implementation tests them: they are typed in the
+// trait, so they are lowered with `Self` and the trait's parameters standing for this implementation's types (`subst`), and their
+// parameters read its values (`params`: the trait's variable, the implementation's, and the place in the entry block).
+pub struct TraitContract{
+pub name:Str
+pub reqs:List[ast.Expr]
+pub ens:List[ast.Ensures]
+pub subst:Map[Str,types.Ty]
+pub params:List[(Int,Int,Int)]
 }
 // Library methods that change their receiver: they return `(result, new_receiver)`.
 fn mutating_builtins()->List[Str]{
@@ -98,6 +110,8 @@ pub cells:List[(Int,Int)]
 // In the function that makes such closures: (local, cell) to read back into the variable once the call is done.
 pub pcells:List[(Int,Int)]
 pub ens:List[ast.Ensures]
+// The contracts of the trait whose method this function implements (9.906): they hold besides the function's own.
+pub tc:Opt[TraitContract]
 pub temps:Int
 // The index of the field or variant each `comptime for` binding stands for, by local.
 pub reflect_index:Map[Int,Int]
@@ -271,6 +285,7 @@ match f{
 FItem(i)=>"I{i}"
 FImpl(i,n)=>"M{i}.{n}"
 FTraitDefault(t,n)=>"T{t}.{n}"
+FExtern(i,n)=>"X{i}.{n}"
 }
 }
 fn inst_key_text(k:InstKey)->Str{
@@ -359,7 +374,7 @@ fn empty_func()->sir.Func{
 sir.new_func("",[],types.Ty.TUnit,[])
 }
 fn new_fs(f:sir.Func,subst:Map[Str,types.Ty],ret_ty:types.Ty)->Fs{
-Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:[true],incomplete:[[]],preds:[[]],unsealed:0,single_val:Map.new(),write_epoch:0,var_epoch:Map.new(),join_dom:[(-1,-1)],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),icache:Map.new(),nablocks:[],roots:[],whole:Map.new(),held:[]}
+Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:[true],incomplete:[[]],preds:[[]],unsealed:0,single_val:Map.new(),write_epoch:0,var_epoch:Map.new(),join_dom:[(-1,-1)],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],tc:none,temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),icache:Map.new(),nablocks:[],roots:[],whole:Map.new(),held:[]}
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
@@ -887,6 +902,7 @@ _=>{}
 }
 FImpl(_,n)=>self.many_name=n
 FTraitDefault(_,n)=>self.many_name=n
+FExtern(_,n)=>self.many_name=n
 }
 }
 return id
@@ -912,6 +928,7 @@ for p in bind{
 self.write(p.0,entry_params[p.1])
 }
 if self.contracts{
+self.trait_requires()
 for i in 0..reqs.len(){
 if self.proved.contains(reqs[i].span.lo){
 continue
@@ -923,6 +940,196 @@ self.check(c,msg)
 }
 let v=self.block(b)
 self.ret(v)
+}
+// The `requires` of the trait's method (`TraitContract`), tested at the entry of an implementation. A clause of a trait is
+// tested in every implementation: nothing proves it away, since the `proved` set is by place and the place is shared.
+fn trait_requires(mut self){
+match self.fs.tc{
+some(tc)=>{
+let entry=self.fs.f.blocks[0].params
+for p in tc.params{
+self.write(p.0,entry[p.2])
+}
+let outer=self.fs.subst
+self.fs.subst=tc.subst
+for i in 0..tc.reqs.len(){
+let c=self.expr(tc.reqs[i])
+self.check(c,"requires #{i + 1} of `{tc.name}` failed")
+}
+self.fs.subst=outer
+}
+none=>{}
+}
+}
+// Its `ensures`, at a return of the value `v`: a `mut` parameter is read as it is left.
+fn trait_ensures(mut self,v:Int){
+match self.fs.tc{
+some(tc)=>{
+for p in tc.params{
+let now=self.read(p.1)
+self.write(p.0,now)
+}
+let outer=self.fs.subst
+self.fs.subst=tc.subst
+for i in 0..tc.ens.len(){
+let en=tc.ens[i]
+match en.binding{
+some(b)=>{
+match self.local_of(b.span.lo){
+some(l)=>self.write(var_local(l),v)
+none=>{}
+}
+}
+none=>{}
+}
+let c=self.expr(en.cond)
+self.check(c,"ensures #{i + 1} of `{tc.name}` failed")
+}
+self.fs.subst=outer
+}
+none=>{}
+}
+}
+// The contracts the trait of the impl `i` writes on the method `name`, for the instance of the method with `subst`.
+fn trait_contract(self,i:Int,name:Str,sig:tyctx.FnSig,subst:Map[Str,types.Ty],self_ty:types.Ty,bind:List[(Int,Int)])->Opt[TraitContract]{
+let im=self.ck.cx.impls[i]
+let tr=match im.trait_{
+some(x)=>x
+none=>return none
+}
+let def=match self.ck.cx.traits.get(tr){
+some(x)=>x
+none=>return none
+}
+let item=match def.item{
+some(x)=>x
+none=>return none
+}
+let d=match contracts.trait_method(self.ck.cx.items[item],name){
+some(x)=>x
+none=>return none
+}
+if d.reqs.is_empty()and d.ens.is_empty(){
+return none
+}
+var map:Map[Str,types.Ty]=Map.new()
+let _s=map.insert("Self",self_ty)
+for k in 0..def.generics.len(){
+if k<im.trait_args.len(){
+let _p=map.insert(def.generics[k],typeck.subst_map(im.trait_args[k],subst))
+}
+}
+for k in 0..d.generics.len(){
+if k<sig.generics.len(){
+match subst.get(sig.generics[k].name){
+some(t)=>{
+let _p=map.insert(d.generics[k].name.name,t)
+}
+none=>{}
+}
+}
+}
+var params:List[(Int,Int,Int)]=[]
+var idx=if sig.self_mode.is_some(){1}else{0}
+for p in d.params{
+if p.ty.is_none(){
+continue
+}
+var mine=-1
+for b in bind{
+if b.1==idx{
+mine=b.0
+}
+}
+match self.ck.uses.get(p.name.span.lo){
+some(Local(l))=>{
+if mine>=0{
+params.push((var_local(l),mine,idx))
+}
+}
+_=>{}
+}
+idx+=1
+}
+some(TraitContract{name:"{tr}.{name}",reqs:d.reqs,ens:d.ens,subst:map,params:params})
+}
+// The function around a foreign function that has contracts: its `requires`, the call, its `ensures`. Every call by name goes
+// through it, so a contract of a foreign function is tested at the boundary.
+fn lower_foreign(mut self,id:Int,item:Int,name:Str){
+let found=contracts.foreign_fn(self.ck.cx.items[item],name)
+let d=match found{
+some(x)=>x
+none=>return
+}
+let sig=match self.ck.cx.fns.get(name){
+some(x)=>x
+none=>return
+}
+let params=sig.params.map(|p|p.ty)
+var func=sir.new_func(name,params,sig.ret,[])
+func.borrowed=params.map(|_t|true)
+let saved=self.fs
+self.fs=new_fs(func,Map.new(),sig.ret)
+self.fs.fn_name=name
+let entry=self.fs.f.blocks[0].params
+var k=0
+for p in d.params{
+match self.ck.uses.get(p.name.span.lo){
+some(Local(l))=>self.write(var_local(l),entry[k])
+_=>{}
+}
+k+=1
+}
+if self.contracts{
+for i in 0..d.reqs.len(){
+let c=self.expr(d.reqs[i])
+self.check(c,"requires #{i + 1} of `{name}` failed: the caller did not keep it")
+}
+}
+let v=self.emit(self.foreign_inst(item,name,entry),sig.ret)
+// What comes back is tested with words of its own: the fault is the foreign function's, not the caller's.
+for i in 0..d.ens.len(){
+if not self.contracts{
+break
+}
+let en=d.ens[i]
+match en.binding{
+some(b)=>{
+match self.local_of(b.span.lo){
+some(l)=>self.write(var_local(l),v)
+none=>{}
+}
+}
+none=>{}
+}
+let c=self.expr(en.cond)
+self.check(c,"ensures #{i + 1} of `{name}` failed: the foreign function did not keep it")
+}
+self.ret(v)
+let f=self.finish_fn()
+self.fs=saved
+self.funcs.set(id,f)
+}
+// The instruction of a call of the foreign function `name` of the `extern` block `item`.
+fn foreign_inst(self,item:Int,name:Str,args:List[Int])->sir.Inst{
+var page=false
+match self.ck.cx.items[item].kind{
+Extern(blk)=>page=blk.abi=="host"
+_=>{}
+}
+// A function of the page: `host:NAME`, which only `--target wasm` can call (an import of `env`).
+if page{
+return sir.Inst.ICallExtern("host:{name}",args)
+}
+if self.is_fnptr(item,name){
+return sir.Inst.ICallExtern("*{name}",args)
+}
+// `@symbol("name")`: the symbol the call goes to, after the function's own name and an `=`.
+let sym=self.extern_symbol(item,name)
+if sym!=name{
+return sir.Inst.ICallExtern("{name}={sym}",args)
+}
+sir.Inst.ICallExtern(name,args)
 }
 // Trap with `msg` unless `cond` holds.
 fn check(mut self,cond:Int,msg:Str){
@@ -971,6 +1178,9 @@ fn ret(mut self,v:Int){
 self.run_defers(0)
 for r in self.fs.roots{
 self.check_root(r.local)
+}
+if self.contracts{
+self.trait_ensures(v)
 }
 if self.contracts and not self.fs.ens.is_empty(){
 let ens=self.fs.ens
@@ -5198,21 +5408,13 @@ let fid=self.item_instance(i,callee,ft)
 let ab=self.args_take(args)
 return self.finish_call(fid,ab.0,ab.1,t)
 }
-Extern(blk)=>{
+Extern(_)=>{
 let ab=self.args(args)
-// A function of the page: `host:NAME`, which only `--target wasm` can call (an import of `env`).
-if blk.abi=="host"{
-return self.emit(sir.Inst.ICallExtern("host:{named_name}",ab.0),t)
+if contracts.has_foreign_contracts(self.ck.cx.items[i],named_name){
+let fid=self.request(FnRef.FExtern(i,named_name),Map.new())
+return self.emit(sir.Inst.ICall(fid,ab.0),t)
 }
-if self.is_fnptr(i,named_name){
-return self.emit(sir.Inst.ICallExtern("*{named_name}",ab.0),t)
-}
-// `@symbol("name")`: the symbol the call goes to, after the function's own name and an `=`.
-let sym=self.extern_symbol(i,named_name)
-if sym!=named_name{
-return self.emit(sir.Inst.ICallExtern("{named_name}={sym}",ab.0),t)
-}
-return self.emit(sir.Inst.ICallExtern(named_name,ab.0),t)
+return self.emit(self.foreign_inst(i,named_name,ab.0),t)
 }
 _=>{}
 }
@@ -7158,6 +7360,7 @@ none=>none
 _=>none
 }
 }
+FExtern(_,_)=>none
 }
 }
 fn has_inline_attr(self,attrs:List[ast.Attr])->Bool{
@@ -7217,9 +7420,17 @@ false
 _=>false
 }
 }
+FExtern(_,_)=>false
 }
 }
 fn lower_instance(mut self,id:Int,key:InstKey){
+match key.f{
+FExtern(item,name)=>{
+self.lower_foreign(id,item,name)
+return
+}
+_=>{}
+}
 var subst:Map[Str,types.Ty]=Map.new()
 for p in key.subst{
 let _q=subst.insert(p.0,p.1)
@@ -7260,6 +7471,7 @@ FTraitDefault(tr,m)=>{
 name="{tr}.{m}"
 is_default=true
 }
+FExtern(_,n)=>name=n
 }
 var shown:List[Str]=[]
 for p in key.subst{
@@ -7320,6 +7532,12 @@ break
 self.fs.mut_vars=mut_vars
 self.fs.fn_name=decl.name.name
 self.fs.ens=decl.ens
+match key.f{
+FImpl(i,m)=>self.fs.tc=self.trait_contract(i,m,sig,subst,self_ty.unwrap_or(err_t),bind)
+// A default method is the trait's: its contracts are named as those of the implementations that replace it are.
+FTraitDefault(tr,m)=>self.fs.fn_name="{tr}.{m}"
+_=>{}
+}
 self.defer_invariants(sig,decl,body,self_ty,func_params)
 let outer_naked=self.naked_item
 self.naked_item=-1

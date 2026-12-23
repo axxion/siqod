@@ -24,6 +24,12 @@ print(clamp(15, 0, 10))
 10
 ```
 
+## Where a contract holds
+
+A written contract is tested or the program is refused. On a function or an `impl` method: in its body, however it is called. On a trait's method, with a body or not: in every implementation, so for direct, generic and `dyn` calls; an implementation may add an `ensures`, not a `requires` (E0541). On an `extern` function: around each call, never proved (variadic: E0542). A `@shader` function takes none, and builds or changes no struct with an `invariant` (E0496).
+
+A contract that says nothing is a warning: W0005 an `ensures` the types alone decide, W0014 a `requires` no input satisfies, W0017 an `ensures` of a function that never returns.
+
 ## What the report says
 
 ```text
@@ -32,7 +38,7 @@ siq check --json                 each file has "contracts": [{kind, index, fn, s
 siq run|build|test --opt=LIST,keep_contracts    keep every test (the proved ones too)
 ```
 
-`status` is `proved`, `disproved` or `runtime`; `runtime` has a `reason` (`a body with a closure, loop or defer, or a jump or match the prover does not follow`, `it uses a value the prover does not follow`, `the facts do not decide it`, `the function is named where the prover cannot see the call`). A line of the listing:
+`status` is `proved`, `disproved` or `runtime`; `runtime` has a `reason` (`it uses a value the prover does not follow`, `the facts do not decide it`, `the function is named where the prover cannot see the call`). A line of the listing:
 
 ```text
 src/main.sq:14:11: disproved `ensures` 1 of `bad` for a = 1, b = 0
@@ -56,7 +62,7 @@ The prover follows a function body as straight lines of integer arithmetic and b
 
 A contract is proved when the facts together with its negation have no solution in the integers (Fourier-Motzkin elimination with integer tightening, capped at 300 constraints, 64 cases, 48 paths). **Overflow stops the program**, so a value is known where it was made; the contract's own `+ - *` must be shown not to overflow as well, else removing its test would turn a panic into a result: `ensures |r| r * 2 - x == x` stays a test.
 
-- `invariant` at a struct literal, with the values given, in the functions the prover follows. A literal it proves has no test there; any other keeps it A literal the prover does not look at (`p.a = S { .. }`, a generic function, a closure's function) keeps its test.
+- `invariant` at a struct literal, with the values given, in the functions the prover follows. A literal it proves has no test there; any other keeps it, as does one in a generic function or a closure, which the prover does not look at.
 - `invariant` after a change through a field: `p.a = v`, `p.a += v`, `p.a.b = v`, `xs[i].a = v`, `p.xs.push(v)`, `f(mut p.a)` test every struct on the path, innermost first, once the whole statement or call is done; `(p.lo, p.hi) = (a, b)` is one change. A `mut` parameter of the struct's own type (`mut self`) may be inconsistent inside the function: it is tested when the function returns (`return`, `?`) and before it is used as a whole (copied, passed, a method called on it, captured). A test goes when one assignment writes every field the invariant reads with values that prove it.
 - A struct made without a literal keeps them too: `prop` and `fuzz` inputs are generated and shrunk among valid values only (none found: an error), a saved input that breaks one is refused, `json.decode` and `toml.decode` return an error, `T.default()` and `Array.zeroed` are tested, and a `@layout(c)` struct takes no `invariant` (E0539).
 - So a struct parameter that is not `mut` keeps them: they are facts about its integer fields (`p.lo`).
@@ -66,17 +72,15 @@ Everything the prover does not know is an unknown of its type: a call without co
 
 ## Counterexamples
 
-A contract is disproved only with integers that make the facts true and the contract false, found over the inputs of the function (and lengths); an unknown (a call, a loop variable), a `?`, a `match` on a variant (its tag is no input), or a `requires` the prover cannot write down in the way makes it `runtime`. A product, a quotient, a remainder, `abs`, `min`, `max` and `clamp` are worked out from the integers chosen, so they can be part of one. The values are those of the function's parameters: `fn bad(a, b)` with `requires a > 0` and `ensures |r| r > a` on `a - b` fails for `a = 1, b = 0`. The error means the contract is wrong for inputs its `requires` allows, whether or not a caller passes them: add what is missing to the `requires`, or fix the code.
+A contract is disproved only with integers that make the facts true and the contract false, found over the inputs of the function (and lengths); an unknown (a call, a loop variable), a `?`, a `match` on a variant (its tag is no input), or a `requires` the prover cannot write down in the way makes it `runtime`. A product, a quotient, a remainder, `abs`, `min`, `max` and `clamp` are worked out from the integers chosen, so they can be part of one. The error means the contract is wrong for inputs its `requires` allows, whether or not a caller passes them: add what is missing to the `requires`, or fix the code.
 
 ## Making it provable
 
 - Say what the caller must give in a `requires`; the callers' `requires` and `if` conditions prove it at the call.
 - Keep the contract linear: `r >= a + b`, not `r >= a * b`; name an intermediate with a `let` (`let s = a + b`, then `ensures |r| r == s`).
 - A loop that must have a proved `ensures` leaves the facts about what it assigns to the code after it: write the contract about the inputs, or compute with `a..b` ranges and `xs.len()`.
-- A function with contracts that tests call directly keeps its `requires` tests (the tests are uses): a `test` that expects the trap relies on that.
+- A function that tests call directly keeps its `requires` tests: a `test` that expects the trap relies on that.
 
-`siq check --contracts` on a package lists all of them.
+## Soundness
 
-## Soundness, and how it is checked
-
-Every step either says exactly what the code does or says less. `compiler/tests/contracts.rs` runs generated programs twice, as built and with every test kept (`keep_contracts`), on boundary and random inputs: a proved contract that ever fails, or any difference between the two runs, fails the suite; the counterexamples of the disproved ones are run and break the contract.
+Every step of the prover says exactly what the code does or says less. `compiler/tests/contracts.rs` runs programs with and without the proved tests and fails on any difference.

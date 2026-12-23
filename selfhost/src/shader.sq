@@ -3,6 +3,7 @@
 // library), each with a code and a fix. `@shader` marks a helper; `@shader(vertex)`, `@shader(fragment)` and
 // `@shader(compute)` mark an entry point and its signature is checked. Written over the typed tree like `effects.sq`.
 use pkg.ast
+use pkg.contracts
 use pkg.diag
 use pkg.resolver
 use pkg.shaderir
@@ -249,6 +250,7 @@ match s.kind{
 Let{init,..}=>self.expr(init)
 Var{init,..}=>self.expr(init)
 Assign{place,value,..}=>{
+self.changed(place)
 self.expr(place)
 self.expr(value)
 }
@@ -262,6 +264,36 @@ self.expr(cond)
 }
 ExprStmt(e)=>self.expr(e)
 }
+}
+}
+// A device does not test a contract (9.906): a struct with an `invariant` is not built or changed by a shader, else the
+// invariant would be silently untested there.
+fn invariant_free(mut self,e:ast.Expr,does:Str){
+match self.etype(e){
+some(TAdt(i,_))=>{
+let name=self.ck.cx.adts[i].name
+match self.ck.struct_decls.get(name){
+some(sd)=>{
+if not sd.invariants.is_empty(){
+self.err("E0496",e.span,"a shader {does} a `{name}`, which has an `invariant`: testing it could stop the program, which a shader cannot do")
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+// Each struct on the path of an assigned place is changed by it.
+fn changed(mut self,place:ast.Expr){
+match place.kind{
+Field{base,..}=>{
+self.invariant_free(base,"changes")
+self.changed(base)
+}
+TupleField{base,..}=>self.changed(base)
+Index{base,..}=>self.changed(base)
+_=>{}
 }
 }
 fn exprs(mut self,es:List[ast.Expr]){
@@ -354,6 +386,7 @@ CharLit(_)=>self.err("E0491",e.span,"`Char` is not allowed in a shader")
 TupleLit(es)=>self.exprs(es)
 ListLit(es)=>self.exprs(es)
 StructLit{fields,..}=>{
+self.invariant_free(e,"builds")
 for f in fields{
 self.opt_expr(f.value)
 }
@@ -895,11 +928,46 @@ mw.cur=at
 mw.stage=stage
 mw.params=f.params
 mw.calls=[]
+// A contract is a test that stops the program, which a device cannot do; left in, it would be skipped there without a word.
+for r in f.reqs{
+mw.err("E0496",r.span,"a shader function has no `requires`: a device would run it without the test; test where the values are made, before the call")
+}
+for en in f.ens{
+mw.err("E0496",en.cond.span,"a shader function has no `ensures`: a device would run it without the test")
+}
 match f.body{
 some(b)=>mw.block(b)
 none=>{}
 }
 (mw.found,mw.calls)
+}
+// Whether the trait that the `impl` of the item `i` implements writes a contract on the method `name`.
+fn trait_promises(ck:typeck.Ck,i:Int,name:Str)->Bool{
+for d in ck.cx.impls{
+if d.item!=i{
+continue
+}
+match d.trait_{
+some(tr)=>{
+match ck.cx.traits.get(tr){
+some(def)=>{
+match def.item{
+some(at)=>{
+match contracts.trait_method(ck.cx.items[at],name){
+some(m)=>return not m.reqs.is_empty()or not m.ens.is_empty()
+none=>{}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+false
 }
 /// The shader diagnostics of a program: for every `@shader` function (`nuser` items) the checks above, and recursion among shader functions.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
@@ -945,6 +1013,12 @@ match shader_attr(it.attrs){
 some(stage)=>{
 let r=func(w,f,stage,i,found)
 found=r.0
+// The contracts of the method of the trait it implements would not be tested on a device either.
+if trait_promises(ck,i,f.name.name){
+var d=diag.error("E0496",f.name.span.lo,f.name.span.hi,"the trait gives `{f.name.name}` a `requires` or `ensures`, which a shader cannot test")
+d.note("a shader function implements no method with contracts")
+found.push(d)
+}
 for c in r.1{
 calls.push(c)
 }
