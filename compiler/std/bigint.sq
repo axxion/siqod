@@ -1,13 +1,20 @@
 // Whole numbers of any size: `bigint.Big`, a sign and the digits of a magnitude in base 2^30 (little-endian limbs
 // of an `Int` each, so a product of two limbs and the carries fit 63 bits). Addition, subtraction and comparison
-// are linear, multiplication is schoolbook below 40 limbs and Karatsuba above, division is Knuth's algorithm D,
-// text in any base from 2 to 36 is converted a chunk of digits at a time. Pure and deterministic: the same value on
+// are linear, multiplication is schoolbook below 40 limbs and Karatsuba above, division is Knuth's algorithm D
+// below 80 limbs and Burnikel-Ziegler above, text in power-of-two bases is linear bit extraction and in other bases
+// (2 to 36) is divide-and-conquer on a table of powers of the base. Pure and deterministic: the same value on
 // the interpreter, every native target and `wasm`. `std.decimal` is built on it.
 const MASK:Int=0x3fffffff
 const BASE:Int=0x40000000
 // The digits a text is read in one quadratic step of (`parse_radix`); a longer one is halved.
 const PARSE_BLOCK:Int=1024
 const KARATSUBA:Int=40
+// Below this limb count, Knuth's algorithm D is faster than Burnikel-Ziegler recursive division.
+const BZ_LIMIT:Int=80
+// Below this limb count, repeated small division is faster than divide-and-conquer text formatting.
+const TEXT_LIMBS:Int=64
+// Power-of-two chunk count for the base power `pows[0] = d^TEXT_CHUNKS` in `mag_text`.
+const TEXT_CHUNKS:Int=32
 // 9.661: a number of 2^40 bits or more is `out of memory` on every back end (the limit of `siq topic bytes`), said before the result is built: 2^40 bits are 36,650,387,593 limbs (`MAX_LIMBS`).
 const MAX_LIMBS:Int=36650387593
 /// A whole number of any size. The zero has no sign; `==`, `<`, `+`, `-`, `*`, `/`, `%` and `-x` work on it.
@@ -219,8 +226,17 @@ out.push(lo|hi)
 }
 bigint.mag_trim(out)
 }
+// Limbs `lo` up to `hi` of `a` (clamped to `a.len()`), trimmed of high zeros.
+fn mag_slice(a:List[Int],lo:Int,hi:Int)->List[Int]{
+let n=a.len()
+if lo>=n or lo>=hi{
+return[]
+}
+let end=if hi<n{hi}else{n}
+bigint.mag_trim(a[lo..end])
+}
 // Knuth's algorithm D: the quotient and the remainder of `a / b`, `b` not zero.
-fn mag_divmod(a:List[Int],b:List[Int])->(List[Int],List[Int]){
+fn mag_divmod_knuth(a:List[Int],b:List[Int])->(List[Int],List[Int]){
 if bigint.mag_cmp(a,b)<0{
 return([],a)
 }
@@ -287,16 +303,126 @@ q[j]=qhat
 }
 (bigint.mag_trim(q),bigint.mag_shr(bigint.mag_trim(u[0..n]),s))
 }
-// The digits of `a` in `base`, most significant first, one chunk of digits per division.
-fn mag_text(a:List[Int],base:Int)->Str{
-if a.is_empty(){
-return"0"
+// Burnikel-Ziegler 2n-by-1n division: `b` has exact length `n` with top bit 1, and `a < b * BASE^n`.
+fn bz_div_2n_1n(a:List[Int],b:List[Int],n:Int)->(List[Int],List[Int]){
+if n<bigint.BZ_LIMIT or(n&1)!=0{
+return bigint.mag_divmod_knuth(a,b)
 }
-var k=1
-var d=base
-while d*base<bigint.BASE{
-d*=base
+if bigint.mag_cmp(a,b)<0{
+return([],a)
+}
+let h=n/2
+let a_hi=bigint.mag_slice(a,h,a.len())
+let a0=bigint.mag_slice(a,0,h)
+let(q1,r1)=bigint.bz_div_3n_2n(a_hi,b,h)
+let r1_a0=bigint.mag_add(bigint.mag_limbs(r1,h),a0)
+let(q0,r0)=bigint.bz_div_3n_2n(r1_a0,b,h)
+(bigint.mag_add(bigint.mag_limbs(q1,h),q0),r0)
+}
+// Burnikel-Ziegler 3n-by-2n division: `b` has exact length `2*h` with top bit 1, and `a < b * BASE^h`.
+fn bz_div_3n_2n(a:List[Int],b:List[Int],h:Int)->(List[Int],List[Int]){
+if bigint.mag_cmp(a,b)<0{
+return([],a)
+}
+let b1=bigint.mag_slice(b,h,2*h)
+let b0=bigint.mag_slice(b,0,h)
+let a12=bigint.mag_slice(a,h,a.len())
+let a2=bigint.mag_slice(a,2*h,a.len())
+let a0=bigint.mag_slice(a,0,h)
+var q:List[Int]=[]
+var c:List[Int]=[]
+if bigint.mag_cmp(a2,b1)<0{
+let(qq,cc)=bigint.bz_div_2n_1n(a12,b1,h)
+q=qq
+c=cc
+}else{
+q=[bigint.MASK]*h
+c=bigint.mag_add(bigint.mag_sub(a12,bigint.mag_limbs(b1,h)),b1)
+}
+let d=bigint.mag_mul(q,b0)
+var ca0=bigint.mag_add(bigint.mag_limbs(c,h),a0)
+while bigint.mag_cmp(ca0,d)<0{
+q=bigint.mag_sub(q,[1])
+ca0=bigint.mag_add(ca0,b)
+}
+(q,bigint.mag_sub(ca0,d))
+}
+// The quotient and the remainder of `a / b`, `b` not zero: Knuth D below `BZ_LIMIT`, Burnikel-Ziegler above.
+fn mag_divmod(a:List[Int],b:List[Int])->(List[Int],List[Int]){
+if bigint.mag_cmp(a,b)<0{
+return([],a)
+}
+if b.len()==1{
+let(q,r)=bigint.mag_divmod_small(a,b[0])
+return(q,if r==0{[]}else{[r]})
+}
+let n=b.len()
+let m=a.len()
+if n<bigint.BZ_LIMIT or m-n<bigint.BZ_LIMIT{
+return bigint.mag_divmod_knuth(a,b)
+}
+// Pad `b` up to a multiple `nb` of `2^k` so recursive halving terminates below `BZ_LIMIT`, and normalize its top bit.
+var k=0
+while(n>>k)>=bigint.BZ_LIMIT{
 k+=1
+}
+let p2=1<<k
+let nb=((n+p2-1)/p2)*p2
+let sigma=(nb-n)*30+(30-bigint.limb_bits(b[n-1]))
+let bs=bigint.mag_shl(b,sigma)
+let as_=bigint.mag_shl(a,sigma)
+var t=(as_.len()+nb-1)/nb
+if t<2{
+t=2
+}
+var z=bigint.mag_slice(as_,(t-1)*nb,t*nb)
+if bigint.mag_cmp(z,bs)>=0{
+t+=1
+z=[]
+}
+var q=[0]*((t-1)*nb)
+var i=t-2
+while i>=0{
+let ai=bigint.mag_slice(as_,i*nb,(i+1)*nb)
+let z_cur=bigint.mag_add(bigint.mag_limbs(z,nb),ai)
+let(qi,ri)=bigint.bz_div_2n_1n(z_cur,bs,nb)
+for j in 0..qi.len(){
+q[i*nb+j]=qi[j]
+}
+z=ri
+i-=1
+}
+(bigint.mag_trim(q),bigint.mag_shr(z,sigma))
+}
+// Digits of non-empty `a` in a power-of-two base (`bits` in 1..=5), extracted in one linear pass.
+fn mag_text_bits(a:List[Int],bits:Int)->Str{
+let mask=(1<<bits)-1
+var out:List[Int]=List.with_capacity((a.len()*30+bits-1)/bits)
+var acc=0
+var have=0
+for x in a{
+acc=acc|(x<<have)
+have+=30
+while have>=bits{
+let d=acc&mask
+out.push(if d<10{48+d}else{87+d})
+acc=acc>>bits
+have-=bits
+}
+}
+if acc>0{
+out.push(if acc<10{48+acc}else{87+acc})
+}
+while out.len()>1 and out[out.len()-1]==48{
+out.pop()
+}
+out.reverse()
+Bytes.of(out).text().unwrap()
+}
+// Digits of `a` in `base` by repeated small division, left-padded with zeros to `pad` digits when `pad > 0`.
+fn mag_text_school(a:List[Int],base:Int,k:Int,d:Int,pad:Int)->Str{
+if a.is_empty(){
+return if pad>0{"0".repeat(pad)}else{"0"}
 }
 var parts:List[Str]=[]
 var cur=a
@@ -306,6 +432,85 @@ parts.push(if q.is_empty(){r.radix(base)}else{r.radix(base).zfill(k)})
 cur=q
 }
 parts.reverse()
+let s=parts.join("")
+if pad>0 and s.len()<pad{"0".repeat(pad-s.len())+s}else{s}
+}
+// Recursive divide-and-conquer formatting of `a` into `parts`, using `pows[i] = base^digs[i]`.
+fn mag_text_rec(a:List[Int],base:Int,k:Int,d:Int,pows:List[List[Int]],digs:List[Int],j:Int,pad:Int,mut parts:List[Str]){
+if a.is_empty(){
+parts.push(if pad>0{"0".repeat(pad)}else{"0"})
+return
+}
+if j<0 or a.len()<=bigint.TEXT_LIMBS{
+parts.push(bigint.mag_text_school(a,base,k,d,pad))
+return
+}
+var idx=j
+if pad>0{
+while idx>=0 and digs[idx]>=pad{
+idx-=1
+}
+}else{
+while idx>=0 and bigint.mag_cmp(a,pows[idx])<0{
+idx-=1
+}
+}
+if idx<0{
+parts.push(bigint.mag_text_school(a,base,k,d,pad))
+return
+}
+let(q,r)=bigint.mag_divmod(a,pows[idx])
+let right_pad=digs[idx]
+let left_pad=if pad>0{pad-right_pad}else{0}
+bigint.mag_text_rec(q,base,k,d,pows,digs,idx-1,left_pad,mut parts)
+bigint.mag_text_rec(r,base,k,d,pows,digs,idx-1,right_pad,mut parts)
+}
+// The digits of `a` in `base`, most significant first: linear bit extraction for power-of-two bases,
+// schoolbook below `TEXT_LIMBS`, and divide-and-conquer on a table of powers of `base` above.
+fn mag_text(a:List[Int],base:Int)->Str{
+if a.is_empty(){
+return"0"
+}
+let pow2=bigint.log2_of(base)
+if pow2>0{
+return bigint.mag_text_bits(a,pow2)
+}
+var k=1
+var d=base
+while d*base<bigint.BASE{
+d*=base
+k+=1
+}
+if a.len()<=bigint.TEXT_LIMBS{
+return bigint.mag_text_school(a,base,k,d,0)
+}
+// Build `pows[i] = d^(TEXT_CHUNKS * 2^i)` while `pows[i] <= a` (stop before squaring past `a`).
+var p0=[d]
+var sq_steps=1
+while sq_steps<bigint.TEXT_CHUNKS{
+p0=bigint.mag_mul(p0,p0)
+sq_steps*=2
+}
+if bigint.mag_cmp(p0,a)>0{
+return bigint.mag_text_school(a,base,k,d,0)
+}
+var pows:List[List[Int]]=[p0]
+var digs:List[Int]=[bigint.TEXT_CHUNKS*k]
+let abits=bigint.mag_bits(a)
+while true{
+let last=pows[pows.len()-1]
+if 2*bigint.mag_bits(last)-1>abits{
+break
+}
+let sq=bigint.mag_mul(last,last)
+if bigint.mag_cmp(sq,a)>0{
+break
+}
+pows.push(sq)
+digs.push(digs[digs.len()-1]*2)
+}
+var parts:List[Str]=[]
+bigint.mag_text_rec(a,base,k,d,pows,digs,pows.len()-1,0,mut parts)
 parts.join("")
 }
 // The value of the digit byte `c` in a base up to 36, or -1.
