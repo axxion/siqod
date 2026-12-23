@@ -186,7 +186,7 @@ def injected(path):
                 if hits:
                     seen = (k - first, len(bt) - 1 - k, sorted(hits))
                     break
-            out.append((cls, name, sorted({c for c, _, _ in full}), seen))
+            out.append((cls, name, sorted({c for c, _, _ in full}), seen, first < len(bt) - 1))
             break
     return out
 
@@ -252,6 +252,24 @@ def latency(samples):
     return base, spawn, resident
 
 
+def report_raw(say, live):
+    """Every error of the raw prefixes by where it lies: before the last token, on it, or at the very end."""
+    groups = [("ends before the cut", lambda e, cut: e[1] + e[2] < cut),
+              ("ends at the cut, on text (the last token or a span up to it)", lambda e, cut: e[1] + e[2] >= cut and e[2] > 0),
+              ("empty span at the cut (the text just ended)", lambda e, cut: e[1] >= cut and e[2] == 0)]
+    say()
+    say("errors of the raw prefixes by place (code: prefixes that carry it)")
+    for title, test in groups:
+        count, ex = collections.Counter(), {}
+        for w, r in live:
+            for c in {e[0] for e in r["raw"] if test(e, r["cut"])}:
+                count[c] += 1
+                ex.setdefault(c, "%s after %r" % (w[0], w[1][: r["cut"]][-30:].decode("utf-8", "replace")))
+        say("  " + title)
+        for c, v in count.most_common():
+            say("    %s %6d  %s" % (c, v, ex[c]))
+
+
 def report_injected(say, pool, ok, openworld):
     muts = [x for xs in pool.map(injected, ok) for x in xs]
     say()
@@ -270,6 +288,9 @@ def report_injected(say, pool, ok, openworld):
         say("      codes of the full check: " + ", ".join("%s %d" % x for x in cc.most_common(5)))
         cs = collections.Counter(c for m in seen for c in m[3][2])
         say("      codes seen early: " + (", ".join("%s %d" % x for x in cs.most_common(5)) or "none"))
+        none = sum(1 for m in ms if not m[4])
+        if none:
+            say("      %d mutated the last token (no shorter prefix holds the mistake): seen early %d of the other %d" % (none, len(seen), len(ms) - none))
 
 
 def report_latency(say, work):
@@ -300,6 +321,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--injected-only", metavar="CODES", help="only the injected mistakes; CODES: those that also reject valid prefixes")
     ap.add_argument("--latency-only", action="store_true", help="only the latency table")
+    ap.add_argument("--raw-only", action="store_true", help="only the raw prefixes, their errors by place")
     a = ap.parse_args()
     SIQ = os.path.abspath(a.siq)
     lines = []
@@ -309,7 +331,7 @@ def main():
         print(s, flush=True)
 
     with tempfile.TemporaryDirectory() as TMP, ThreadPoolExecutor(a.jobs) as pool:
-        ok, skipped, work, samples = [], 0, [], []
+        ok, skipped, work = [], 0, []
         for path in programs():
             name = os.path.relpath(path, ROOT).replace("\\", "/")
             src = open(path, "rb").read().replace(b"\r\n", b"\n")
@@ -321,6 +343,20 @@ def main():
             ok.append(path)
             for k in range(len(toks) - 1):
                 work.append((tmp, src, toks, k))
+
+        if a.raw_only:
+            def raw(item):
+                tmp, src, toks, k = item
+                cut = toks[k][2]
+                return item, {"cut": cut, "raw": check("%d-%s" % (k, tmp), src[:cut])}
+
+            done = list(pool.map(raw, work, chunksize=8))
+            live = [(w, r) for w, r in done if r["raw"] is not None]
+            say("raw prefixes: %d, no report on %d" % (len(done), len(done) - len(live)))
+            report_raw(say, live)
+            if a.out:
+                save(a.out, lines)
+            return
 
         if a.latency_only:
             report_latency(say, work)
@@ -377,6 +413,7 @@ def main():
             for c, v in count.most_common():
                 say("    %s %6d  %s" % (c, v, ex[c]))
         openworld = sorted({e[0] for r in wrong for e in r["best"]})
+        report_raw(say, live)
 
         # item boundaries: a cut after a `}` that closes a top-level item
         ends = []
