@@ -541,7 +541,8 @@ _=>return false
 "uefi.sys_fixed"=>return true
 "uefi.sys_sp"=>return true
 "List.sum"=>return is_sum_list(t0)
-"List.sum_from"=>return t0==types.Ty.TBuiltin(types.BuiltinTy.List,[types.Ty.TInt(types.IntTy.I64)])
+"List.sum_from"|"List.sum_step"|"List.count_from"|"List.min_int"|"List.max_int"=>return t0==types.Ty.TBuiltin(types.BuiltinTy.List,[types.Ty.TInt(types.IntTy.I64)])
+"List.min_float"|"List.max_float"=>return t0==types.Ty.TBuiltin(types.BuiltinTy.List,[types.Ty.TFloat(types.FloatTy.F64)])
 "Ptr.free"=>return true
 "Str.to_c"=>return true
 "Str.from_c"=>return true
@@ -873,8 +874,8 @@ return 0
 if name=="index_set"and is_vector(f,args[0]){
 return 0
 }
-// The SIMD sum of a list of integers uses every caller-saved register.
-if name=="List.sum_from"{
+// The SIMD list reductions use every caller-saved register (including XMM).
+if name=="List.sum_from"or name=="List.sum_step"or name=="List.count_from"or name=="List.min_int"or name=="List.max_int"or name=="List.min_float"or name=="List.max_float"{
 return 1
 }
 if name=="List.sum"{
@@ -8500,6 +8501,427 @@ self.a.jmp(tail)
 self.a.bind(done)
 self.store(v,RAX)
 }
+// V.3a: `t + xs[lo] + xs[lo + 2] + ...`, trapping on overflow: 8 strided elements per iteration, packed with `vzip_lo_q`.
+fn sum_step_ints(mut self,v:Int,args:List[Int]){
+let step=match self.f.values[args[3]].def{
+DInst(IConst(KInt(k)))=>k
+_=>1
+}
+self.parallel_move([(Loc.LocReg(RSI),self.loc[args[0]],false),(Loc.LocReg(RDX),self.loc[args[1]],false),(Loc.LocReg(RAX),self.loc[args[2]],false)])
+let top=self.a.new_label()
+let tail=self.a.new_label()
+let slow=self.a.new_label()
+let done=self.a.new_label()
+self.a.mov_rr(B64,R10,RAX)
+self.a.mov_rr(B64,RCX,RDX)
+if step==2 and not self.a.rv{
+self.a.load(B64,R8,x64.mem_base(RSI,8))
+self.a.alu_rr(x64.ALU_SUB,B64,R8,RDX)
+self.a.alu_ri(x64.ALU_CMP,B64,R8,16)
+self.a.jcc(x64.CC_L,tail)
+self.a.lea(RDI,x64.mem_indexed(RSI,RDX,8,24))
+self.a.mov_rr(B64,R9,R8)
+self.a.alu_ri(x64.ALU_AND,B64,R9,-16)
+if self.a.arm{
+for k in 0..4{
+self.a.vop(x64.Vop.VXor,x64.Pk.PkQ,k,k)
+}
+self.a.align(16,144)
+self.a.bind(top)
+for k in 0..4{
+self.a.vload_pair(6+k,10,RDI)
+self.a.vzip_lo_q(6+k,10)
+}
+for k in 0..4{
+self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,k,6+k)
+}
+self.a.alu_ri(x64.ALU_SUB,B64,R9,16)
+self.a.jz(R9,false,top)
+self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,0,1)
+self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,2,3)
+self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,0,2)
+self.a.vlane(R11,0,0)
+self.a.vlane(R9,0,1)
+self.a.mov_rr(B64,RDI,R11)
+self.a.alu_rr(x64.ALU_OR,B64,RDI,R9)
+self.a.shift_ri(x64.SH_SHR,B64,RDI,63)
+self.a.jz(RDI,false,slow)
+self.a.alu_rr(x64.ALU_ADD,B64,R11,R9)
+self.a.jcc(x64.CC_O,slow)
+}else{
+for k in 0..6{
+self.a.vop(x64.Vop.VXor,x64.Pk.PkQ,k,k)
+}
+self.a.align(16,144)
+self.a.bind(top)
+for k in 0..4{
+self.a.movdqu_load(6+k,x64.mem_base(RDI,32*k))
+self.a.movdqu_load(10,x64.mem_base(RDI,32*k+16))
+self.a.vzip_lo_q(6+k,10)
+}
+for k in 0..4{
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,k,6+k)
+}
+for k in 0..4{
+self.a.vop(x64.Vop.VOr,x64.Pk.PkQ,4+k%2,6+k)
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RDI,128)
+self.a.alu_ri(x64.ALU_SUB,B64,R9,16)
+self.a.jcc(x64.CC_NE,top)
+self.a.vop(x64.Vop.VOr,x64.Pk.PkQ,4,5)
+self.a.vhigh(5,4)
+self.a.vop(x64.Vop.VOr,x64.Pk.PkQ,4,5)
+self.a.movq_rx(R11,4)
+self.a.shift_ri(x64.SH_SHR,B64,R11,32)
+self.a.mov_rr(B64,R9,R8)
+self.a.shift_ri(x64.SH_SHR,B64,R9,30)
+self.a.alu_rr(x64.ALU_OR,B64,R11,R9)
+self.a.jcc(x64.CC_NE,slow)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,0,1)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,2,3)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,0,2)
+self.a.vhigh(1,0)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,0,1)
+self.a.movq_rx(R11,0)
+}
+self.a.alu_rr(x64.ALU_ADD,B64,RAX,R11)
+self.a.jcc(x64.CC_O,slow)
+self.a.mov_rr(B64,R9,R8)
+self.a.alu_ri(x64.ALU_AND,B64,R9,-16)
+self.a.alu_rr(x64.ALU_ADD,B64,RDX,R9)
+self.a.jmp(tail)
+}
+self.a.bind(slow)
+self.a.mov_rr(B64,RAX,R10)
+self.a.mov_rr(B64,RDX,RCX)
+self.a.bind(tail)
+self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(RSI,8))
+self.a.jcc(x64.CC_GE,done)
+self.a.alu_rm(x64.ALU_ADD,B64,RAX,x64.mem_indexed(RSI,RDX,8,24))
+self.trap_if(x64.CC_O,overflow_text(self.int_of(v)))
+self.a.alu_ri(x64.ALU_ADD,B64,RDX,step)
+self.a.jmp(tail)
+self.a.bind(done)
+self.store(v,RAX)
+}
+// V.3a: `c + count(xs[lo..] satisfying op with val)` (`op`: 0 ==, 1 !=, 2 >, 3 <, 4 >=, 5 <=).
+// 8 elements per iteration with SIMD (`veq_q`/`vgt_q` masks subtracted from accumulators); scalar fallback on overflow.
+fn count_ints(mut self,v:Int,args:List[Int]){
+let op=match self.f.values[args[3]].def{
+DInst(IConst(KInt(k)))=>k
+_=>0
+}
+self.parallel_move([(Loc.LocReg(RSI),self.loc[args[0]],false),(Loc.LocReg(RDX),self.loc[args[1]],false),(Loc.LocReg(RAX),self.loc[args[2]],false),(Loc.LocReg(R8),self.loc[args[4]],false)])
+let top=self.a.new_label()
+let tail=self.a.new_label()
+let slow=self.a.new_label()
+let done=self.a.new_label()
+self.a.mov_rr(B64,R10,RAX)
+self.a.mov_rr(B64,RCX,RDX)
+if not self.a.rv{
+self.a.load(B64,R9,x64.mem_base(RSI,8))
+self.a.alu_rr(x64.ALU_SUB,B64,R9,RDX)
+self.a.alu_ri(x64.ALU_CMP,B64,R9,8)
+self.a.jcc(x64.CC_L,tail)
+self.a.alu_ri(x64.ALU_AND,B64,R9,-8)
+self.a.lea(RDI,x64.mem_indexed(RSI,RDX,8,24))
+self.a.vsplat(x64.Pk.PkQ,10,R8)
+for k in 0..4{
+self.a.vop(x64.Vop.VXor,x64.Pk.PkQ,k,k)
+}
+let base_op=if op==0 or op==1{0}else if op==2 or op==5{2}else{3}
+let invert=op==1 or op==4 or op==5
+self.a.align(16,144)
+self.a.bind(top)
+if self.a.arm{
+self.a.vload_pair(4,5,RDI)
+self.a.vload_pair(6,7,RDI)
+}else{
+for k in 0..4{
+self.a.movdqu_load(4+k,x64.mem_base(RDI,16*k))
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RDI,64)
+}
+for k in 0..4{
+if base_op==0{
+self.a.veq_q(4+k,10,11)
+self.a.vop(x64.Vop.VSub,x64.Pk.PkQ,k,4+k)
+}else if base_op==2{
+self.a.vgt_q(4+k,10,11,12)
+self.a.vop(x64.Vop.VSub,x64.Pk.PkQ,k,4+k)
+}else{
+self.a.movaps_rr(11,10)
+self.a.vgt_q(11,4+k,12,13)
+self.a.vop(x64.Vop.VSub,x64.Pk.PkQ,k,11)
+}
+}
+self.a.alu_ri(x64.ALU_SUB,B64,R9,8)
+self.a.jcc(x64.CC_NE,top)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,0,1)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,2,3)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,0,2)
+self.a.vhigh(1,0)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,0,1)
+self.a.vlane(R11,0,0)
+self.a.load(B64,R9,x64.mem_base(RSI,8))
+self.a.alu_rr(x64.ALU_SUB,B64,R9,RDX)
+self.a.alu_ri(x64.ALU_AND,B64,R9,-8)
+if invert{
+self.a.mov_rr(B64,RDI,R9)
+self.a.alu_rr(x64.ALU_SUB,B64,RDI,R11)
+self.a.mov_rr(B64,R11,RDI)
+}
+self.a.alu_rr(x64.ALU_ADD,B64,RAX,R11)
+self.a.jcc(x64.CC_O,slow)
+self.a.alu_rr(x64.ALU_ADD,B64,RDX,R9)
+self.a.jmp(tail)
+}
+self.a.bind(slow)
+self.a.mov_rr(B64,RAX,R10)
+self.a.mov_rr(B64,RDX,RCX)
+self.a.bind(tail)
+self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(RSI,8))
+self.a.jcc(x64.CC_GE,done)
+self.a.load(B64,R11,x64.mem_indexed(RSI,RDX,8,24))
+self.a.alu_rr(x64.ALU_CMP,B64,R11,R8)
+let skip=self.a.new_label()
+let not_cc=if op==0{x64.CC_NE}else if op==1{x64.CC_E}else if op==2{x64.CC_LE}else if op==3{x64.CC_GE}else if op==4{x64.CC_L}else{x64.CC_G}
+self.a.jcc(not_cc,skip)
+self.a.alu_ri(x64.ALU_ADD,B64,RAX,1)
+self.trap_if(x64.CC_O,overflow_text(self.int_of(v)))
+self.a.bind(skip)
+self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+self.a.jmp(tail)
+self.a.bind(done)
+self.store(v,RAX)
+}
+// V.3a: minimum/maximum of a non-empty `List[Int]` using 4x unrolled SIMD (`vgt_q` + blend) and a `cmov` tail.
+fn minmax_ints(mut self,v:Int,xs:Int,is_max:Bool){
+self.parallel_move([(Loc.LocReg(RSI),self.loc[xs],false)])
+let cc=if is_max{x64.CC_G}else{x64.CC_L}
+let tail=self.a.new_label()
+let done=self.a.new_label()
+self.a.load(B64,R8,x64.mem_base(RSI,8))
+self.a.load(B64,RAX,x64.mem_base(RSI,24))
+self.a.mov_ri(RDX,1)
+if not self.a.rv{
+self.a.alu_ri(x64.ALU_CMP,B64,R8,9)
+self.a.jcc(x64.CC_L,tail)
+self.a.lea(RDI,x64.mem_base(RSI,24))
+self.a.mov_ri(RDX,0)
+if not self.a.arm{
+let aligned=self.a.new_label()
+self.a.mov_rr(B64,R11,RDI)
+self.a.alu_ri(x64.ALU_AND,B64,R11,8)
+self.a.jcc(x64.CC_E,aligned)
+self.a.alu_ri(x64.ALU_ADD,B64,RDI,8)
+self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+self.a.alu_ri(x64.ALU_SUB,B64,R8,1)
+self.a.bind(aligned)
+}
+self.a.mov_rr(B64,R9,R8)
+self.a.alu_ri(x64.ALU_AND,B64,R9,-8)
+if self.a.arm{
+self.a.vload_pair(0,1,RDI)
+self.a.vload_pair(2,3,RDI)
+}else{
+for k in 0..4{
+self.a.movdqu_load(k,x64.mem_base(RDI,16*k))
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RDI,64)
+}
+let reduce=self.a.new_label()
+let top=self.a.new_label()
+self.a.alu_ri(x64.ALU_SUB,B64,R9,8)
+self.a.jcc(x64.CC_E,reduce)
+self.a.align(16,144)
+self.a.bind(top)
+if self.a.arm{
+self.a.vload_pair(4,5,RDI)
+self.a.vload_pair(6,7,RDI)
+}else{
+for k in 0..4{
+self.a.movdqu_load(4+k,x64.mem_base(RDI,16*k))
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RDI,64)
+}
+for k in 0..4{
+if is_max{
+self.a.movaps_rr(8,4+k)
+self.a.vgt_q(8,k,9,10)
+}else{
+self.a.movaps_rr(8,k)
+self.a.vgt_q(8,4+k,9,10)
+}
+self.a.movaps_rr(9,4+k)
+self.a.vop(x64.Vop.VAnd,x64.Pk.PkQ,9,8)
+self.a.vop(x64.Vop.VAndNot,x64.Pk.PkQ,8,k)
+self.a.movaps_rr(k,8)
+self.a.vop(x64.Vop.VOr,x64.Pk.PkQ,k,9)
+}
+self.a.alu_ri(x64.ALU_SUB,B64,R9,8)
+self.a.jcc(x64.CC_NE,top)
+self.a.bind(reduce)
+// Reduce xmm0..3 into xmm0 using the same signed lane min/max.
+for pair in[(0,1),(2,3),(0,2)]{
+let d=pair.0
+let s=pair.1
+if is_max{
+self.a.movaps_rr(8,s)
+self.a.vgt_q(8,d,9,10)
+}else{
+self.a.movaps_rr(8,d)
+self.a.vgt_q(8,s,9,10)
+}
+self.a.movaps_rr(9,s)
+self.a.vop(x64.Vop.VAnd,x64.Pk.PkQ,9,8)
+self.a.vop(x64.Vop.VAndNot,x64.Pk.PkQ,8,d)
+self.a.movaps_rr(d,8)
+self.a.vop(x64.Vop.VOr,x64.Pk.PkQ,d,9)
+}
+if self.a.arm{
+self.a.vlane(R11,0,0)
+self.a.vlane(R9,0,1)
+}else{
+self.a.movq_rx(R11,0)
+self.a.vhigh(1,0)
+self.a.movq_rx(R9,1)
+}
+self.a.alu_rr(x64.ALU_CMP,B64,R11,RAX)
+self.a.cmov(cc,B64,RAX,R11)
+self.a.alu_rr(x64.ALU_CMP,B64,R9,RAX)
+self.a.cmov(cc,B64,RAX,R9)
+self.a.mov_rr(B64,R9,R8)
+self.a.alu_ri(x64.ALU_AND,B64,R9,-8)
+self.a.alu_rr(x64.ALU_ADD,B64,RDX,R9)
+}
+self.a.bind(tail)
+self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(RSI,8))
+self.a.jcc(x64.CC_GE,done)
+self.a.load(B64,R11,x64.mem_indexed(RSI,RDX,8,24))
+self.a.alu_rr(x64.ALU_CMP,B64,R11,RAX)
+self.a.cmov(cc,B64,RAX,R11)
+self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+self.a.jmp(tail)
+self.a.bind(done)
+self.store(v,RAX)
+}
+// V.3a: totalOrder key of f64 bits in `src` -> `dst` (matching `Int.cmp_f64`: all NaNs -> 0x7FF8..., -0.0 < +0.0).
+// Clobbers `t1`, `t2`, `t3`.
+fn emit_f64_key(mut self,dst:Int,src:Int,t1:Int,t2:Int,t3:Int){
+self.a.mov_rr(B64,dst,src)
+self.a.shift_ri(x64.SH_SAR,B64,dst,63)
+self.a.shift_ri(x64.SH_SHR,B64,dst,1)
+self.a.alu_rr(x64.ALU_XOR,B64,dst,src)
+self.a.mov_rr(B64,t1,src)
+self.a.mov_ri(t2,9223372036854775807)
+self.a.alu_rr(x64.ALU_AND,B64,t1,t2)
+self.a.mov_ri(t2,9218868437227405312)
+self.a.mov_ri(t3,9221120237041090560)
+self.a.alu_rr(x64.ALU_CMP,B64,t1,t2)
+self.a.cmov(x64.CC_A,B64,dst,t3)
+}
+// V.3a: minimum/maximum of a non-empty `List[Float]` matching `Int.cmp_f64` totalOrder.
+// 4x unrolled SIMD (`VMin`/`VMax` + `vcmpf(0)` NaN detector + signed-zero guard), exact bit-key scalar tail/fallback.
+fn minmax_floats(mut self,v:Int,xs:Int,is_max:Bool){
+self.parallel_move([(Loc.LocReg(RSI),self.loc[xs],false)])
+let cc=if is_max{x64.CC_G}else{x64.CC_L}
+let vop_mm=if is_max{x64.Vop.VMax}else{x64.Vop.VMin}
+let slow=self.a.new_label()
+let tail=self.a.new_label()
+let done=self.a.new_label()
+self.a.load(B64,R8,x64.mem_base(RSI,8))
+if not self.a.rv{
+self.a.alu_ri(x64.ALU_CMP,B64,R8,9)
+self.a.jcc(x64.CC_L,slow)
+self.a.lea(RDI,x64.mem_base(RSI,24))
+self.a.mov_rr(B64,R9,R8)
+self.a.alu_ri(x64.ALU_AND,B64,R9,-8)
+self.a.vop(x64.Vop.VEq,x64.Pk.PkD,8,8)
+if self.a.arm{
+self.a.vload_pair(0,1,RDI)
+self.a.vload_pair(2,3,RDI)
+}else{
+for k in 0..4{
+self.a.movdqu_load(k,x64.mem_base(RDI,16*k))
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RDI,64)
+}
+for k in 0..4{
+self.a.movaps_rr(4,k)
+self.a.vcmpf(x64.Pk.PkPd,0,4,k)
+self.a.vop(x64.Vop.VAnd,x64.Pk.PkQ,8,4)
+}
+let reduce=self.a.new_label()
+let top=self.a.new_label()
+self.a.alu_ri(x64.ALU_SUB,B64,R9,8)
+self.a.jcc(x64.CC_E,reduce)
+self.a.align(16,144)
+self.a.bind(top)
+if self.a.arm{
+self.a.vload_pair(4,5,RDI)
+self.a.vload_pair(6,7,RDI)
+}else{
+for k in 0..4{
+self.a.movdqu_load(4+k,x64.mem_base(RDI,16*k))
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RDI,64)
+}
+for k in 0..4{
+self.a.vop(vop_mm,x64.Pk.PkPd,k,4+k)
+self.a.vcmpf(x64.Pk.PkPd,0,4+k,4+k)
+self.a.vop(x64.Vop.VAnd,x64.Pk.PkQ,8,4+k)
+}
+self.a.alu_ri(x64.ALU_SUB,B64,R9,8)
+self.a.jcc(x64.CC_NE,top)
+self.a.bind(reduce)
+// Any NaN in the SIMD prefix clears a bit of xmm8 -> fall back to exact scalar totalOrder.
+self.a.vmask(x64.Pk.PkPd,RAX,8,9)
+self.a.alu_ri(x64.ALU_CMP,B64,RAX,3)
+self.a.jcc(x64.CC_NE,slow)
+self.a.vop(vop_mm,x64.Pk.PkPd,0,1)
+self.a.vop(vop_mm,x64.Pk.PkPd,2,3)
+self.a.vop(vop_mm,x64.Pk.PkPd,0,2)
+self.a.vhigh(1,0)
+self.a.vop(vop_mm,x64.Pk.PkPd,0,1)
+self.a.vlane(RAX,0,0)
+// Signed-zero guard: `minpd` may return +0.0 when -0.0 was present; `maxpd` may return -0.0 when +0.0 was present.
+if is_max{
+self.a.mov_ri(R11,1)
+self.a.shift_ri(x64.SH_SHL,B64,R11,63)
+self.a.alu_rr(x64.ALU_CMP,B64,RAX,R11)
+self.a.jcc(x64.CC_E,slow)
+}else{
+self.a.test_rr(B64,RAX,RAX)
+self.a.jcc(x64.CC_E,slow)
+}
+// Non-NaN totalOrder key of RAX -> RCX.
+self.a.mov_rr(B64,RCX,RAX)
+self.a.shift_ri(x64.SH_SAR,B64,RCX,63)
+self.a.shift_ri(x64.SH_SHR,B64,RCX,1)
+self.a.alu_rr(x64.ALU_XOR,B64,RCX,RAX)
+self.a.mov_rr(B64,RDX,R8)
+self.a.alu_ri(x64.ALU_AND,B64,RDX,-8)
+self.a.jmp(tail)
+}
+self.a.bind(slow)
+self.a.load(B64,RAX,x64.mem_base(RSI,24))
+self.emit_f64_key(RCX,RAX,R9,R10,R8)
+self.a.mov_ri(RDX,1)
+self.a.bind(tail)
+self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(RSI,8))
+self.a.jcc(x64.CC_GE,done)
+self.a.load(B64,R11,x64.mem_indexed(RSI,RDX,8,24))
+self.emit_f64_key(R10,R11,R9,RDI,R8)
+self.a.alu_rr(x64.ALU_CMP,B64,R10,RCX)
+self.a.cmov(cc,B64,RAX,R11)
+self.a.cmov(cc,B64,RCX,R10)
+self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+self.a.jmp(tail)
+self.a.bind(done)
+self.a.movq_xr(0,RAX)
+self.fstore(v,0)
+}
 fn builtin(mut self,v:Int,name:Str,args:List[Int]){
 let h=self.h
 if self.cx.sim{
@@ -9250,8 +9672,9 @@ self.store(v,RCX)
 }
 "eq"=>{
 if is_list_ty(self.f.ty(args[0])){
-let strings=if self.elem_ty(args[0])==types.Ty.TStr{1}else{0}
-self.call_rt_imm(h.list_eq,slice(args,0,2),strings)
+let elem=self.elem_ty(args[0])
+let mode=if elem==types.Ty.TStr{1}else if is_float_ty(elem){2}else{0}
+self.call_rt_imm(h.list_eq,slice(args,0,2),mode)
 }else{
 let k=literal_operand(self.f,args)
 if k>=0 and not self.a.rv{
@@ -9469,6 +9892,12 @@ self.a.mov_ri(RAX,0)
 self.store(v,RAX)
 }
 "List.sum_from"=>self.sum_ints(v,args)
+"List.sum_step"=>self.sum_step_ints(v,args)
+"List.count_from"=>self.count_ints(v,args)
+"List.min_int"=>self.minmax_ints(v,args[0],false)
+"List.max_int"=>self.minmax_ints(v,args[0],true)
+"List.min_float"=>self.minmax_floats(v,args[0],false)
+"List.max_float"=>self.minmax_floats(v,args[0],true)
 "List.sum"=>{
 if not is_float_ty(self.f.ty(v)){
 self.sum_ints(v,args)

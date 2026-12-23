@@ -587,7 +587,10 @@ fn bounds_checks_go_where_the_index_is_proven() {
     // A plain sum of the list becomes `List.sum_from` (V.3).
     let t = text("    for i in 0..xs.len() {\n        t += xs[i]\n    }\n");
     assert!(t.contains("List.sum_from(") && !t.contains("index"), "{t}");
+    // A strided plain sum becomes `List.sum_step` (V.3a); a strided non-sum keeps `index_unchecked`.
     let t = text("    var i = 1\n    while i < xs.len() {\n        t += xs[i]\n        i += 2\n    }\n");
+    assert!(t.contains("List.sum_step(") && !t.contains("index"), "{t}");
+    let t = text("    var i = 1\n    while i < xs.len() {\n        t += xs[i] * 2\n        i += 2\n    }\n");
     assert!(t.contains("index_unchecked") && !t.contains("builtin index("), "{t}");
     let t = text("    for x in xs {\n        t += x * 2\n    }\n");
     assert!(t.contains("index_unchecked"), "{t}");

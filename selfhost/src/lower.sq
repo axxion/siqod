@@ -3151,6 +3151,12 @@ TFloat(_)=>return self.emit(sir.Inst.IBin(sir.SBin.Eq,a,b),bool_t)
 TBool=>return self.emit(sir.Inst.IBin(sir.SBin.Eq,a,b),bool_t)
 TChar=>return self.emit(sir.Inst.IBin(sir.SBin.Eq,a,b),bool_t)
 TUnit=>return self.emit(sir.Inst.IBin(sir.SBin.Eq,a,b),bool_t)
+TBuiltin(bt,ta)=>{
+// V.3a: `List[Int]` and `List[Float]` equality go through the SIMD runtime helper `eq`.
+if bt==types.BuiltinTy.List and ta.len()==1 and(ta[0]==types.Ty.TInt(types.IntTy.I64)or ta[0]==types.Ty.TFloat(types.FloatTy.F64)){
+return self.emit(sir.Inst.IBuiltin("eq",[a,b]),bool_t)
+}
+}
 _=>{}
 }
 match self.find_impl(t,"Eq","eq"){
@@ -3173,6 +3179,31 @@ let fid=self.eq_function(t)
 return self.emit(sir.Inst.ICall(fid,[a,b]),bool_t)
 }
 self.emit(sir.Inst.IBuiltin("eq",[a,b]),bool_t)
+}
+// V.3a: `List[Int]` and `List[Float]` `min`/`max` lower to an empty check and a SIMD backend builtin.
+fn lower_list_minmax(mut self,bname:Str,xs:Int,t:types.Ty)->Int{
+let int=types.Ty.TInt(types.IntTy.I64)
+let elem=if bname.ends_with("_float"){types.Ty.TFloat(types.FloatTy.F64)}else{int}
+let n=self.emit(sir.Inst.IBuiltin("List.len",[xs]),int)
+let z=self.int_const(0,int)
+let emp=self.emit(sir.Inst.IBin(sir.SBin.Eq,n,z),types.Ty.TBool)
+let b_none=self.new_block()
+let b_some=self.new_block()
+let b_join=self.new_block()
+let out=self.add_param(b_join,t)
+self.term(sir.Term.TBranch(emp,b_none,[],b_some,[]))
+self.seal(b_none)
+self.seal(b_some)
+self.switch_to(b_none)
+let nv=self.emit(sir.Inst.IVariant(0,1,[]),t)
+self.jump(b_join,[nv])
+self.switch_to(b_some)
+let mv=self.emit(sir.Inst.IBuiltin(bname,[xs]),elem)
+let sv=self.emit(sir.Inst.IVariant(0,0,[mv]),t)
+self.jump(b_join,[sv])
+self.seal(b_join)
+self.switch_to(b_join)
+out
 }
 // Call the library method `method` of the inherent impl for `self_ty` (`Str.repeat`, `List.plus`, ...).
 fn call_inherent(mut self,self_ty:types.Ty,method:Str,args:List[Int],t:types.Ty)->Int{
@@ -5829,6 +5860,7 @@ return self.emit(sir.Inst.IBuiltin(bname,vals),t)
 _=>{}
 }
 var fid:Opt[Int]=none
+var list_mm=""
 match origin{
 OImpl(i)=>{
 let im=self.ck.cx.impls[i]
@@ -5872,19 +5904,37 @@ let _p=map.insert(it.0,self.ty(self.ck.zonk(it.1)))
 none=>{}
 }
 // `List[Int].sort` runs the radix sort of the library instead of the generic merge sort.
+// V.3a: `List[Int]` and `List[Float]` `min`/`max` lower to SIMD backend builtins.
 var special:Opt[(Int,Map[Str,types.Ty])]=none
-if name=="sort"{
+if name=="sort"or name=="min"or name=="max"{
 let from_std=match self.ck.cx.items[im.item].origin{
 some(o)=>not o.contains(".")
 none=>false
 }
 if from_std{
+if name=="sort"{
 special=self.int_list_special(self_ty,"sort_ints")
+}else{
+match self_ty{
+TBuiltin(bt,ta)=>{
+if bt==types.BuiltinTy.List and ta.len()==1{
+if ta[0]==types.Ty.TInt(types.IntTy.I64){
+list_mm=if name=="min"{"List.min_int"}else{"List.max_int"}
+}else if ta[0]==types.Ty.TFloat(types.FloatTy.F64){
+list_mm=if name=="min"{"List.min_float"}else{"List.max_float"}
 }
 }
+}
+_=>{}
+}
+}
+}
+}
+if list_mm==""{
 match special{
 some(sp)=>fid=some(self.request(FnRef.FImpl(sp.0,"sort_ints"),sp.1))
 none=>fid=some(self.request(FnRef.FImpl(i,name),map))
+}
 }
 }
 OTrait(tr)=>{
@@ -5946,6 +5996,9 @@ vals.push(v)
 }
 for w in ab.1{
 wb.push(w)
+}
+if list_mm!=""{
+return self.lower_list_minmax(list_mm,vals[0],t)
 }
 match fid{
 some(f)=>self.finish_call(f,vals,wb,t)

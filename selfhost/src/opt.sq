@@ -596,7 +596,7 @@ fn memo_builtin(name:Str)->Bool{
 if name.ends_with(".to")or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul"){
 return true
 }
-for n in["list","len","concat","Str.append","eq","cmp","show","index","slice","panic","List.len","List.is_empty","List.push","List.insert","List.remove","List.set","List.with_capacity","List.zeros","List.sum","List.sum_from","Str.len","Str.byte_len","Str.byte_at","Str.word_at","Array.at","Array.set","Str.byte_slice","Str.join_all","Char.code","Char.from_code_unchecked","Float.bits","F32.bits","F32.round","F32.sqrt","F32.from_bits","Float.from_bits","math.sqrt","Bytes.len","Bytes.byte_at","Bytes.slice","Bytes.join_all","Bytes.of","Bytes.text_unchecked","Str.to_bytes","Buf.new","Buf.set","Buf.copy_from","Buf.store16","Buf.to_bytes","Bytes.to_buf","Int.rotr32","Int.rotr64","Int.trailing_zeros","Int.sys_popcount","Int.sys_clz","Int.sys_bswap","Int.sys_rbit"]{
+for n in["list","len","concat","Str.append","eq","cmp","show","index","slice","panic","List.len","List.is_empty","List.push","List.insert","List.remove","List.set","List.with_capacity","List.zeros","List.sum","List.sum_from","List.sum_step","List.count_from","List.min_int","List.max_int","List.min_float","List.max_float","Str.len","Str.byte_len","Str.byte_at","Str.word_at","Array.at","Array.set","Str.byte_slice","Str.join_all","Char.code","Char.from_code_unchecked","Float.bits","F32.bits","F32.round","F32.sqrt","F32.from_bits","Float.from_bits","math.sqrt","Bytes.len","Bytes.byte_at","Bytes.slice","Bytes.join_all","Bytes.of","Bytes.text_unchecked","Str.to_bytes","Buf.new","Buf.set","Buf.copy_from","Buf.store16","Buf.to_bytes","Bytes.to_buf","Int.rotr32","Int.rotr64","Int.trailing_zeros","Int.sys_popcount","Int.sys_clz","Int.sys_bswap","Int.sys_rbit"]{
 if n==name{
 return true
 }
@@ -10373,7 +10373,8 @@ let int=types.Ty.TInt(types.IntTy.I64)
 if f.ty(t)!=int or f.ty(xs)!=types.Ty.TBuiltin(types.BuiltinTy.List,[int]){
 return false
 }
-// The body: `x = xs[i]`, `t' = t + x`, `i' = i + 1` (and the constant 1), then back to the header.
+// The body: `x = xs[i]`, `t' = t + x`, `i' = i + step` (`step` 1, or 2 which the backend packs into vectors), then back to the header.
+// A longer step stays a loop: the runtime form of it was 1.4 times slower than the loop the optimizer makes.
 var bargs:List[Int]=[]
 match f.blocks[b].term{
 some(TJump(back,a0))=>{
@@ -10387,12 +10388,21 @@ _=>return false
 let ni=bargs[ki]
 let nt=bargs[1-ki]
 var x=-1
+var step=0
 var ok_=true
 for v in f.blocks[b].insts{
 match f.values[v].def{
 DInst(IBuiltin(name,a))=>{
 if name=="index_unchecked"and a[0]==xs and a[1]==i and x<0{
 x=v
+}else if v==ni and name=="Int.wrap_add"and a.len()==2{
+let k=if a[0]==i{kint(f,a[1])}else if a[1]==i{kint(f,a[0])}else{none}
+match k{
+some(sv)=>{
+if sv==1 or sv==2{step=sv}else{ok_=false}
+}
+none=>ok_=false
+}
 }else{
 ok_=false
 }
@@ -10401,7 +10411,14 @@ DInst(IBin(op,p,q))=>{
 if op!=sir.SBin.Add{
 ok_=false
 }else if v==nt and(p==t or q==t){
-}else if v==ni and((p==i and kint(f,q)==some(1))or(q==i and kint(f,p)==some(1))){
+}else if v==ni{
+let k=if p==i{kint(f,q)}else if q==i{kint(f,p)}else{none}
+match k{
+some(sv)=>{
+if sv==1 or sv==2{step=sv}else{ok_=false}
+}
+none=>ok_=false
+}
 }else{
 ok_=false
 }
@@ -10410,7 +10427,7 @@ DInst(IConst(_))=>{}
 _=>ok_=false
 }
 }
-if x<0 or not ok_ or not f.blocks[b].insts.contains(nt)or not f.blocks[b].insts.contains(ni){
+if x<0 or step<1 or not ok_ or not f.blocks[b].insts.contains(nt)or not f.blocks[b].insts.contains(ni){
 return false
 }
 match f.values[nt].def{
@@ -10455,7 +10472,317 @@ some(TJump(_,a0))=>start=a0
 _=>return false
 }
 let at=f.values[nt].at
-let s=f.push(lp.pre,sir.Inst.IBuiltin("List.sum_from",[xs,start[ki],start[1-ki]]),f.ty(t))
+let s=if step==1{
+f.push(lp.pre,sir.Inst.IBuiltin("List.sum_from",[xs,start[ki],start[1-ki]]),f.ty(t))
+}else{
+let ks=f.push(lp.pre,sir.Inst.IConst(sir.Const.KInt(step)),int)
+f.push(lp.pre,sir.Inst.IBuiltin("List.sum_step",[xs,start[ki],start[1-ki],ks]),f.ty(t))
+}
+f.values[s].at=at
+var args=start
+args.set(1-ki,s)
+f.blocks[lp.pre].term=some(sir.Term.TJump(h,args))
+f.blocks[h].term=some(sir.Term.TJump(eb,eargs))
+true
+}
+// V.3a: `for x in xs { if x OP val { c += 1 } }` (and `xs.count(_ OP val)` after specialization) over
+// `List[Int]`: becomes `c = List.count_from(xs, a, c, op, val)` (`op`: 0 ==, 1 !=, 2 >, 3 <, 4 >=, 5 <=),
+// which the backend runs with SIMD and which traps where `c += 1` would have overflowed.
+fn count_loop(mut f:sir.Func,lp:Loop)->Bool{
+let nb=f.blocks.len()
+let h=lp.head
+var nbody=0
+for b in 0..nb{
+if lp.body[b]{
+nbody+=1
+}
+}
+if(nbody!=4 and nbody!=5)or f.blocks[h].params.len()!=2 or f.blocks[h].insts.len()!=1{
+return false
+}
+var c=0
+var b=0
+var eb=0
+var eargs:List[Int]=[]
+match f.blocks[h].term{
+some(TBranch(c0,t0,ta,e0,ea))=>{
+if not ta.is_empty(){
+return false
+}
+c=c0
+b=t0
+eb=e0
+eargs=ea
+}
+_=>return false
+}
+if f.blocks[h].insts[0]!=c or not lp.body[b]or lp.body[eb]{
+return false
+}
+var i=0
+var n=0
+match f.values[c].def{
+DInst(IBin(op,x,y))=>{
+if op!=sir.SBin.Lt{
+return false
+}
+i=x
+n=y
+}
+_=>return false
+}
+let pi=f.blocks[h].params[0]
+let pt=f.blocks[h].params[1]
+var ki=0
+var acc=pt
+if i==pt{
+ki=1
+acc=pi
+}else if i!=pi{
+return false
+}
+var xs=0
+match f.values[n].def{
+DInst(IBuiltin(len,ys))=>{
+if(len!="List.len"and len!="len")or ys.len()!=1{
+return false
+}
+xs=ys[0]
+}
+_=>return false
+}
+let int=types.Ty.TInt(types.IntTy.I64)
+if f.ty(acc)!=int or f.ty(xs)!=types.Ty.TBuiltin(types.BuiltinTy.List,[int]){
+return false
+}
+// Body: `x = index_unchecked(xs, i)`, `cond = cmp(x, val)` (or `cmp(val, x)`), branch to `bt`/`be`.
+var cond=0
+var bt=0
+var bta:List[Int]=[]
+var be=0
+var bea:List[Int]=[]
+match f.blocks[b].term{
+some(TBranch(c0,t0,ta,e0,ea))=>{
+cond=c0
+bt=t0
+bta=ta
+be=e0
+bea=ea
+}
+_=>return false
+}
+if not lp.body[bt]or not lp.body[be]or bt==h or be==h or bt==b or be==b{
+return false
+}
+var x=-1
+var op=-1
+var val=-1
+var ok_=true
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,a))=>{
+if name=="index_unchecked"and a[0]==xs and a[1]==i and x<0{
+x=v
+}else{
+ok_=false
+}
+}
+DInst(IBin(bop,p,q))=>{
+if v!=cond{
+ok_=false
+}else{
+var code=match bop{
+Eq=>0
+Ne=>1
+Gt=>2
+Lt=>3
+Ge=>4
+Le=>5
+_=>-1
+}
+if code<0{
+ok_=false
+}else if p==x{
+op=code
+val=q
+}else if q==x{
+op=if code==2{3}else if code==3{2}else if code==4{5}else if code==5{4}else{code}
+val=p
+}else{
+ok_=false
+}
+}
+}
+DInst(IConst(_))=>{}
+_=>ok_=false
+}
+}
+if x<0 or op<0 or val<0 or not ok_ or f.ty(val)!=int{
+return false
+}
+// `val` must be loop-invariant: defined outside the loop body, or a constant (which is made again before the loop).
+let db=def_blocks(f)
+var again:Opt[sir.Const]=none
+if db[val]>=0 and lp.body[db[val]]{
+match f.values[val].def{
+DInst(IConst(k))=>again=some(k)
+_=>return false
+}
+}
+// Identify the incrementing arm (`inc_b`, producing `c_inc = acc + 1`), the pass-through arm, and `latch`.
+var latch=-1
+var c_inc=-1
+var flipped=false
+let is_inc_blk=|blk:Int|->(Int,Int){
+var dest=-1
+var arg=-1
+match f.blocks[blk].term{
+some(TJump(d,a0))=>{
+if a0.len()==1{
+dest=d
+arg=a0[0]
+}
+}
+_=>{}
+}
+if dest<0 or not lp.body[dest]or dest==h or dest==b{
+return(-1,-1)
+}
+var found=-1
+for v in f.blocks[blk].insts{
+match f.values[v].def{
+DInst(IBin(bop,p,q))=>{
+if v==arg and bop==sir.SBin.Add and((p==acc and kint(f,q)==some(1))or(q==acc and kint(f,p)==some(1))){
+found=v
+}else{
+return(-1,-1)
+}
+}
+DInst(IConst(_))=>{}
+_=>return(-1,-1)
+}
+}
+if found<0{return(-1,-1)}
+(dest,found)
+}
+let is_pass_blk=|blk:Int,want_dest:Int|->Bool{
+match f.blocks[blk].term{
+some(TJump(d,a0))=>{
+if d!=want_dest or a0.len()!=1 or a0[0]!=acc{
+return false
+}
+}
+_=>return false
+}
+for v in f.blocks[blk].insts{
+match f.values[v].def{
+DInst(IConst(_))=>{}
+_=>return false
+}
+}
+true
+}
+let rt=is_inc_blk(bt)
+if rt.0>=0 and bta.is_empty(){
+if(be==rt.0 and bea.len()==1 and bea[0]==acc and nbody==4)or(be!=rt.0 and bea.is_empty()and is_pass_blk(be,rt.0)and nbody==5){
+latch=rt.0
+c_inc=rt.1
+}
+}
+if latch<0{
+let re=is_inc_blk(be)
+if re.0>=0 and bea.is_empty(){
+if(bt==re.0 and bta.len()==1 and bta[0]==acc and nbody==4)or(bt!=re.0 and bta.is_empty()and is_pass_blk(bt,re.0)and nbody==5){
+latch=re.0
+c_inc=re.1
+flipped=true
+}
+}
+}
+if latch<0 or c_inc<0 or f.blocks[latch].params.len()!=1{
+return false
+}
+if flipped{
+op=if op==0{1}else if op==1{0}else if op==2{5}else if op==5{2}else if op==3{4}else{3}
+}
+let c_next=f.blocks[latch].params[0]
+var largs:List[Int]=[]
+match f.blocks[latch].term{
+some(TJump(back,a0))=>{
+if back!=h or a0.len()!=2{
+return false
+}
+largs=a0
+}
+_=>return false
+}
+if largs[1-ki]!=c_next{
+return false
+}
+let ni=largs[ki]
+var ok_l=false
+for v in f.blocks[latch].insts{
+match f.values[v].def{
+DInst(IBin(bop,p,q))=>{
+if v==ni and bop==sir.SBin.Add and((p==i and kint(f,q)==some(1))or(q==i and kint(f,p)==some(1))){
+ok_l=true
+}else{
+return false
+}
+}
+DInst(IBuiltin(name,a))=>{
+if v==ni and name=="Int.wrap_add"and a.len()==2 and((a[0]==i and kint(f,a[1])==some(1))or(a[1]==i and kint(f,a[0])==some(1))){
+ok_l=true
+}else{
+return false
+}
+}
+DInst(IConst(_))=>{}
+_=>return false
+}
+}
+if not ok_l{
+return false
+}
+var uses:List[Int]=[]
+for _v in 0..f.values.len(){
+uses.push(0)
+}
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+uses.set(u,uses[u]+1)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(term)=>{
+for u in sir.term_uses(term){
+uses.set(u,uses[u]+1)
+}
+}
+none=>{}
+}
+}
+if uses[i]!=3 or uses[x]!=1 or uses[cond]!=1 or uses[c_inc]!=1 or uses[c_next]!=1 or uses[ni]!=1 or eargs.contains(i){
+return false
+}
+var start:List[Int]=[]
+match f.blocks[lp.pre].term{
+some(TJump(_,a0))=>start=a0
+_=>return false
+}
+let at=f.values[c_inc].at
+match again{
+some(k)=>val=f.push(lp.pre,sir.Inst.IConst(k),int)
+none=>{}
+}
+let kop=f.push(lp.pre,sir.Inst.IConst(sir.Const.KInt(op)),int)
+let s=f.push(lp.pre,sir.Inst.IBuiltin("List.count_from",[xs,start[ki],start[1-ki],kop,val]),int)
 f.values[s].at=at
 var args=start
 args.set(1-ki,s)
@@ -12545,7 +12872,7 @@ let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
 let bb=if dbg.trace{f.blocks.len()}else{0}
 var sc=false
 for lp in ls{
-if sum_loop(mut f,lp){
+if sum_loop(mut f,lp)or count_loop(mut f,lp){
 changed=true
 sc=true
 }

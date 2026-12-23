@@ -1235,8 +1235,8 @@
   local.get $l
 )
 
-;; Element-wise equality: words, or strings with `strings`.
-(func $list_eq (param $x i64) (param $y i64) (param $strings i64) (result i64)
+;; Element-wise equality: 0 = words, 1 = strings, 2 = floats (IEEE ==).
+(func $list_eq (param $x i64) (param $y i64) (param $mode i64) (result i64)
   (local $a i32) (local $b i32) (local $n i32) (local $k i32) (local $p i32)
   local.get $x i32.wrap_i64 local.tee $a i64.load offset=8
   local.get $y i32.wrap_i64 local.tee $b i64.load offset=8
@@ -1250,7 +1250,7 @@
     loop $top
       local.get $k local.get $n i32.ge_u br_if $done
       local.get $k i32.const 3 i32.shl local.set $p
-      local.get $strings i32.wrap_i64
+      local.get $mode i64.const 1 i64.eq
       if
         local.get $a local.get $p i32.add i64.load offset=24
         local.get $b local.get $p i32.add i64.load offset=24
@@ -1259,11 +1259,21 @@
           i64.const 0 return
         end
       else
-        local.get $a local.get $p i32.add i64.load offset=24
-        local.get $b local.get $p i32.add i64.load offset=24
-        i64.ne
+        local.get $mode i64.const 2 i64.eq
         if
-          i64.const 0 return
+          local.get $a local.get $p i32.add f64.load offset=24
+          local.get $b local.get $p i32.add f64.load offset=24
+          f64.eq i32.eqz
+          if
+            i64.const 0 return
+          end
+        else
+          local.get $a local.get $p i32.add i64.load offset=24
+          local.get $b local.get $p i32.add i64.load offset=24
+          i64.ne
+          if
+            i64.const 0 return
+          end
         end
       end
       local.get $k i32.const 1 i32.add local.set $k
@@ -1316,6 +1326,175 @@
     end
   end
   local.get $s
+)
+
+;; V.3a: strided `t + xs[lo] + xs[lo + step] + ...`, trapping on overflow.
+(func $sum_step (param $l i64) (param $lo i64) (param $t i64) (param $step i64) (result i64)
+  (local $a i32) (local $n i64) (local $k i64) (local $s i64) (local $x i64) (local $r i64)
+  local.get $l i32.wrap_i64 local.tee $a i64.load offset=8 local.set $n
+  local.get $lo local.set $k
+  local.get $k i64.const 0 i64.lt_s
+  if
+    i64.const 0 local.set $k
+  end
+  local.get $t local.set $s
+  block $done
+    loop $top
+      local.get $k local.get $n i64.ge_s br_if $done
+      local.get $a local.get $k i32.wrap_i64 i32.const 3 i32.shl i32.add i64.load offset=24 local.tee $x
+      local.get $s i64.add local.set $r
+      local.get $s local.get $r i64.xor local.get $x local.get $r i64.xor i64.and i64.const 0 i64.lt_s
+      if
+        str "integer overflow: does not fit in Int" call $trap
+      end
+      local.get $r local.set $s
+      local.get $k local.get $step i64.add local.set $k
+      br $top
+    end
+  end
+  local.get $s
+)
+
+;; V.3a: `c + count(xs[lo..] satisfying op with val)`, trapping on overflow.
+(func $count_from (param $l i64) (param $lo i64) (param $c i64) (param $op i64) (param $val i64) (result i64)
+  (local $a i32) (local $n i64) (local $k i64) (local $s i64) (local $x i64) (local $hit i32)
+  local.get $l i32.wrap_i64 local.tee $a i64.load offset=8 local.set $n
+  local.get $lo local.set $k
+  local.get $k i64.const 0 i64.lt_s
+  if
+    i64.const 0 local.set $k
+  end
+  local.get $c local.set $s
+  block $done
+    loop $top
+      local.get $k local.get $n i64.ge_s br_if $done
+      local.get $a local.get $k i32.wrap_i64 i32.const 3 i32.shl i32.add i64.load offset=24 local.set $x
+      local.get $op i64.const 0 i64.eq
+      if (result i32)
+        local.get $x local.get $val i64.eq
+      else
+        local.get $op i64.const 1 i64.eq
+        if (result i32)
+          local.get $x local.get $val i64.ne
+        else
+          local.get $op i64.const 2 i64.eq
+          if (result i32)
+            local.get $x local.get $val i64.gt_s
+          else
+            local.get $op i64.const 3 i64.eq
+            if (result i32)
+              local.get $x local.get $val i64.lt_s
+            else
+              local.get $op i64.const 4 i64.eq
+              if (result i32)
+                local.get $x local.get $val i64.ge_s
+              else
+                local.get $x local.get $val i64.le_s
+              end
+            end
+          end
+        end
+      end
+      if
+        local.get $s i64.const 9223372036854775807 i64.eq
+        if
+          str "integer overflow: does not fit in Int" call $trap
+        end
+        local.get $s i64.const 1 i64.add local.set $s
+      end
+      local.get $k i64.const 1 i64.add local.set $k
+      br $top
+    end
+  end
+  local.get $s
+)
+
+;; V.3a: minimum/maximum of a non-empty `List[Int]`.
+(func $min_int (param $l i64) (result i64)
+  (local $a i32) (local $end i32) (local $b i64) (local $x i64)
+  local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 i32.const 3 i32.shl local.get $a i32.add local.set $end
+  local.get $a i64.load offset=24 local.set $b
+  local.get $a i32.const 8 i32.add local.set $a
+  block $done
+    loop $top
+      local.get $a local.get $end i32.ge_u br_if $done
+      local.get $a i64.load offset=24 local.tee $x local.get $b i64.lt_s
+      if
+        local.get $x local.set $b
+      end
+      local.get $a i32.const 8 i32.add local.set $a
+      br $top
+    end
+  end
+  local.get $b
+)
+
+(func $max_int (param $l i64) (result i64)
+  (local $a i32) (local $end i32) (local $b i64) (local $x i64)
+  local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 i32.const 3 i32.shl local.get $a i32.add local.set $end
+  local.get $a i64.load offset=24 local.set $b
+  local.get $a i32.const 8 i32.add local.set $a
+  block $done
+    loop $top
+      local.get $a local.get $end i32.ge_u br_if $done
+      local.get $a i64.load offset=24 local.tee $x local.get $b i64.gt_s
+      if
+        local.get $x local.set $b
+      end
+      local.get $a i32.const 8 i32.add local.set $a
+      br $top
+    end
+  end
+  local.get $b
+)
+
+;; V.3a: totalOrder key of f64 bits (matching `Int.cmp_f64`: all NaNs above +inf, -0.0 < +0.0).
+(func $f64_key (param $b i64) (result i64)
+  local.get $b i64.const 9223372036854775807 i64.and i64.const 9218868437227405312 i64.gt_u
+  if
+    i64.const 9221120237041090560 return
+  end
+  local.get $b local.get $b i64.const 63 i64.shr_s i64.const 1 i64.shr_u i64.xor
+)
+
+(func $min_float (param $l i64) (result f64)
+  (local $a i32) (local $end i32) (local $b i64) (local $bk i64) (local $x i64) (local $xk i64)
+  local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 i32.const 3 i32.shl local.get $a i32.add local.set $end
+  local.get $a i64.load offset=24 local.tee $b call $f64_key local.set $bk
+  local.get $a i32.const 8 i32.add local.set $a
+  block $done
+    loop $top
+      local.get $a local.get $end i32.ge_u br_if $done
+      local.get $a i64.load offset=24 local.tee $x call $f64_key local.tee $xk local.get $bk i64.lt_s
+      if
+        local.get $x local.set $b
+        local.get $xk local.set $bk
+      end
+      local.get $a i32.const 8 i32.add local.set $a
+      br $top
+    end
+  end
+  local.get $b f64.reinterpret_i64
+)
+
+(func $max_float (param $l i64) (result f64)
+  (local $a i32) (local $end i32) (local $b i64) (local $bk i64) (local $x i64) (local $xk i64)
+  local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 i32.const 3 i32.shl local.get $a i32.add local.set $end
+  local.get $a i64.load offset=24 local.tee $b call $f64_key local.set $bk
+  local.get $a i32.const 8 i32.add local.set $a
+  block $done
+    loop $top
+      local.get $a local.get $end i32.ge_u br_if $done
+      local.get $a i64.load offset=24 local.tee $x call $f64_key local.tee $xk local.get $bk i64.gt_s
+      if
+        local.get $x local.set $b
+        local.get $xk local.set $bk
+      end
+      local.get $a i32.const 8 i32.add local.set $a
+      br $top
+    end
+  end
+  local.get $b f64.reinterpret_i64
 )
 
 ;; The sum of a list of singles (each held as a double): every partial sum is rounded to single.
