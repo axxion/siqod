@@ -174,10 +174,12 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
         let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         // The servers (`http_server`, `netplay_echo/src/server`) serve until they are stopped; `ffi_many_args` needs a library of its
-        // own (`c_calls_pass_arguments_like_c`), `sqlite` the SQLite library.
+        // own (`c_calls_pass_arguments_like_c`), `sqlite` the SQLite library; `gpusort` reads the SPIR-V that `siq shader` writes from the directory it is given
+        // and stops without it where there is a Vulkan device (a software one counts).
+        let gpusort = path.components().any(|p| p.as_os_str() == "gpusort");
         let c = text.contains("extern \"c\"");
         // These print measured frame times, so two runs differ (`opt.rs` and `macos.rs` leave them out for the same reason).
-        if name == "background_worker" || name == "chunk_queue" || name == "http_server" || name == "server" || name == "ffi_many_args" || name == "sqlite" || c && !runs_c(&runner) {
+        if name == "background_worker" || name == "chunk_queue" || name == "http_server" || name == "server" || name == "ffi_many_args" || name == "sqlite" || gpusort || c && !runs_c(&runner) {
             continue;
         }
         let Some(Ok(image)) = executable(&text, &format!("{name}.sq"), "linux-arm64", true, false) else { continue };
@@ -467,6 +469,16 @@ fn the_siqod_compiler_compiles_itself_on_linux_arm64() {
     let run = output(c);
     assert!(run.status.success(), "{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
     let (want, got) = (std::fs::read(&reference).unwrap(), std::fs::read(&ours).unwrap());
+    // Without `--target` a compiler that is an AArch64 program builds for AArch64: its own system, not x86-64.
+    let hello = dir.join("hello.sq");
+    std::fs::write(&hello, "use std.io\npub fn main() !io {\n    io.print(\"hello\")\n}\n").unwrap();
+    let mut c = command(&runner, &reference);
+    c.current_dir(&dir).args(["build", "hello.sq", "-o", "hello"]);
+    let built = output(c);
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let image = std::fs::read(dir.join("hello")).unwrap();
+    assert_eq!(u16_at(&image, 18), 183, "the default target of the AArch64 compiler is not AArch64");
+    assert_eq!(output(command(&runner, &dir.join("hello"))).stdout, b"hello\n");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(want == got, "the AArch64 Siqod compiler wrote another executable (lengths {} and {})", want.len(), got.len());
 }
