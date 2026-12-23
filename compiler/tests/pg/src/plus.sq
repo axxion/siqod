@@ -1,0 +1,614 @@
+// Tests for TLS channel binding (RFC 5929, RFC 8446 7.5, RFC 9266) and PostgreSQL SCRAM-SHA-256-PLUS (RFC 5802, RFC 7677).
+use std.pg
+use std.tls
+use std.net
+use std.task
+use std.crypto
+use std.base64
+fn b32(n:Int)->List[Int]{
+[(n>>24)&255,(n>>16)&255,(n>>8)&255,n&255]
+}
+fn cs(s:Str)->List[Int]{
+s.to_bytes().to_list()+[0]
+}
+fn m(tag:Int,body:List[Int])->Bytes{
+Bytes.of([tag]+b32(body.len()+4)+body)
+}
+fn auth(code:Int,extra:List[Int])->Bytes{
+m(82,b32(code)+extra)
+}
+fn ready()->Bytes{
+m(90,[73])
+}
+fn ended(c:pg.Core)->Str{
+var x=c
+match x.finish(){
+some(ok(sets))=>"ok {sets.len()}"
+some(err(pg.Err.Auth(s)))=>"auth {s}"
+some(err(pg.Err.Proto(s)))=>"proto {s}"
+some(err(e))=>"other {e}"
+none=>"pending"
+}
+}
+fn hex(b:Bytes)->Str{
+let d="0123456789abcdef"
+var out:List[Str]=[]
+for i in 0..b.len(){
+let v=b.byte_at(i)
+out.push(d[(v>>4)..(v>>4)+1])
+out.push(d[(v&15)..(v&15)+1])
+}
+Str.join_all(out)
+}
+fn core_opts(cb:pg.ChannelBinding)->pg.Options{
+var o=pg.options()
+o.user="siq"
+o.password=secret.Secret.new("pencil")
+o.database="postgres"
+o.nonce=Bytes.of([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18])
+pg.with_channel_binding(o,cb)
+}
+// Independent SCRAM-SHA-256(-PLUS) server verification from RFC 5802 section 3.
+fn pbkdf2_ref(pw:Bytes,salt:Bytes,iters:Int)->Bytes{
+crypto.pbkdf2(crypto.Hash.Sha256,pw,salt,iters,32)
+}
+fn xor_ref(a:Bytes,b:Bytes)->Bytes{
+var out:List[Int]=[]
+for i in 0..a.len(){
+out.push(a.byte_at(i)^b.byte_at(i))
+}
+Bytes.of(out)
+}
+fn scram_server_verify(password:Str,salt:Bytes,iters:Int,bare:Str,server_first:Str,fin:Str,want_c:Str)->Opt[Bytes]{
+let at=match fin.find(",p="){
+some(i)=>i
+none=>return none
+}
+let without=fin[0..at]
+if not without.starts_with("c={want_c},r="){
+return none
+}
+let proof=match base64.decode_bytes(fin[at+3..fin.len()]){
+ok(b)=>b
+err(_)=>return none
+}
+if proof.len()!=32{
+return none
+}
+let salted=pbkdf2_ref(password.to_bytes(),salt,iters)
+let ck=crypto.hmac(crypto.Hash.Sha256,salted,"Client Key".to_bytes())
+let stored=crypto.sha256(ck)
+let auth_msg="{bare},{server_first},{without}".to_bytes()
+let sig=crypto.hmac(crypto.Hash.Sha256,stored,auth_msg)
+let recovered=xor_ref(proof,sig)
+if not crypto.equal(crypto.sha256(recovered),stored){
+return none
+}
+let sk=crypto.hmac(crypto.Hash.Sha256,salted,"Server Key".to_bytes())
+some(crypto.hmac(crypto.Hash.Sha256,sk,auth_msg))
+}
+test"scram_client_final_with matches independent RFC 5802 / RFC 7677 vectors for PLUS, exporter and y"{
+let pw=secret.Secret.new("pencil")
+let first="n=user,r=rOprNGfwEbeRWgbNEkqO"
+let server_first="r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+var cb_list:List[Int]=[]
+for i in 0..32{
+cb_list.push(i)
+}
+let cb=Bytes.of(cb_list)
+// p=tls-server-end-point,, + 32-byte cb
+let(fin_plus,sig_plus)=pg.scram_client_final_with(pw,"p=tls-server-end-point,,",cb,first,server_first,"rOprNGfwEbeRWgbNEkqO").unwrap()
+assert fin_plus=="c=cD10bHMtc2VydmVyLWVuZC1wb2ludCwsAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=nY1Wus9a+gM2DrbQ1msXFgyhW6KM5ktOxWiU+/P/EGY="
+assert base64.encode_bytes(sig_plus,false)=="RwppMGddhz/J0lFYaRReBjXcQeNUFP5Qc76Lo5Exrig="
+// y,, (downgrade protection when client has channel binding but server did not offer -PLUS)
+let(fin_y,sig_y)=pg.scram_client_final_with(pw,"y,,",Bytes.of([]),first,server_first,"rOprNGfwEbeRWgbNEkqO").unwrap()
+assert fin_y=="c=eSws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=FoqiHTtQEDE8lz1CdaEe3tK4mS+iMDTl77SPyDS53DY="
+assert base64.encode_bytes(sig_y,false)=="dI4KpiQJwBr1+V+K6U1dA6l6I4I9DUNXWND4pcpRU3U="
+// p=tls-exporter,, + 32-byte cb
+let(fin_exp,sig_exp)=pg.scram_client_final_with(pw,"p=tls-exporter,,",cb,first,server_first,"rOprNGfwEbeRWgbNEkqO").unwrap()
+assert fin_exp=="c=cD10bHMtZXhwb3J0ZXIsLAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=QC6CS20quADQRb3mT99YUH+n3VJxUvzuK0K0E1Vrs2M="
+assert base64.encode_bytes(sig_exp,false)=="2GiAgapEppLVlUXbxUDksL3VgYHzuqiK5tR4mhJGgvs="
+}
+test"URL channel_binding query parameter: disable, prefer, require, and invalid values"{
+let o0=pg.options_from_url(secret.Secret.new("postgres://u:pw@h/db")).unwrap()
+assert pg.channel_binding(o0)==some(pg.ChannelBinding.Prefer)
+let o1=pg.options_from_url(secret.Secret.new("postgres://u:pw@h/db?channel_binding=disable")).unwrap()
+assert pg.channel_binding(o1)==some(pg.ChannelBinding.Disable)
+assert o1.params.len()==1
+let o2=pg.options_from_url(secret.Secret.new("postgres://u:pw@h/db?channel_binding=prefer")).unwrap()
+assert pg.channel_binding(o2)==some(pg.ChannelBinding.Prefer)
+assert o2.params.len()==1
+let o3=pg.options_from_url(secret.Secret.new("postgres://u:pw@h/db?channel_binding=require")).unwrap()
+assert pg.channel_binding(o3)==some(pg.ChannelBinding.Require)
+assert o3.params.len()==1
+match pg.options_from_url(secret.Secret.new("postgres://u:hunter2@h/db?channel_binding=bogus")){
+err(e)=>{
+assert not"{e}".contains("hunter2")
+assert not"{e}".contains("bogus")
+}
+ok(_)=>panic("invalid channel_binding was accepted")
+}
+}
+test"Core SCRAM-SHA-256-PLUS: Prefer, Require, Disable, and RFC 5802 downgrade protection"{
+let cb=crypto.sha256("fake-cert".to_bytes())
+let want_c=base64.encode_bytes("p=tls-server-end-point,,".to_bytes().plus(cb),false)
+let salt=base64.decode_bytes("c2FsdA==").unwrap()
+// 1. Prefer with channel binding + server offers both -> selects SCRAM-SHA-256-PLUS
+var c=pg.core(core_opts(pg.ChannelBinding.Prefer),core_opts(pg.ChannelBinding.Prefer).nonce)
+c.set_tls(true)
+c.set_channel_binding("tls-server-end-point",cb)
+c.start()
+let _s=c.take()
+c.feed(auth(10,cs("SCRAM-SHA-256-PLUS")+cs("SCRAM-SHA-256")+[0]))
+let first=c.take().text().unwrap()
+assert first.contains("SCRAM-SHA-256-PLUS")and first.contains("p=tls-server-end-point,,n=,r=AQIDBAUGBwgJCgsMDQ4PEBES")
+let sf="r=AQIDBAUGBwgJCgsMDQ4PEBESsrv,s=c2FsdA==,i=2"
+c.feed(auth(11,sf.to_bytes().to_list()))
+let fin_msg=c.take()
+let fin=fin_msg[5..fin_msg.len()].text().unwrap()
+assert fin.starts_with("c={want_c},r=AQIDBAUGBwgJCgsMDQ4PEBESsrv,p=")
+let ssig=scram_server_verify("pencil",salt,2,"n=,r=AQIDBAUGBwgJCgsMDQ4PEBES",sf,fin,want_c).unwrap()
+c.feed(Bytes.join_all([auth(12,"v={base64.encode_bytes(ssig,false)}".to_bytes().to_list()),auth(0,[]),ready()]))
+assert ended(c)=="ok 0"
+assert c.channel_bound()
+// 2. Prefer with channel binding + server omits -PLUS -> sends y,, (c=eSws)
+var d=pg.core(core_opts(pg.ChannelBinding.Prefer),core_opts(pg.ChannelBinding.Prefer).nonce)
+d.set_tls(true)
+d.set_channel_binding("tls-server-end-point",cb)
+d.start()
+let _sd=d.take()
+d.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+let dfirst=d.take().text().unwrap()
+assert dfirst.contains("SCRAM-SHA-256")and dfirst.contains("y,,n=,r=AQIDBAUGBwgJCgsMDQ4PEBES")
+d.feed(auth(11,sf.to_bytes().to_list()))
+let dfin_msg=d.take()
+let dfin=dfin_msg[5..dfin_msg.len()].text().unwrap()
+assert dfin.starts_with("c=eSws,r=AQIDBAUGBwgJCgsMDQ4PEBESsrv,p=")
+let dsig=scram_server_verify("pencil",salt,2,"n=,r=AQIDBAUGBwgJCgsMDQ4PEBES",sf,dfin,"eSws").unwrap()
+d.feed(Bytes.join_all([auth(12,"v={base64.encode_bytes(dsig,false)}".to_bytes().to_list()),auth(0,[]),ready()]))
+assert ended(d)=="ok 0"
+assert not d.channel_bound()
+// 3. Disable with channel binding + server offers both -> sends n,, (c=biws)
+var e=pg.core(core_opts(pg.ChannelBinding.Disable),core_opts(pg.ChannelBinding.Disable).nonce)
+e.set_tls(true)
+e.set_channel_binding("tls-server-end-point",cb)
+e.start()
+let _se=e.take()
+e.feed(auth(10,cs("SCRAM-SHA-256-PLUS")+cs("SCRAM-SHA-256")+[0]))
+let efirst=e.take().text().unwrap()
+assert efirst.contains("SCRAM-SHA-256")and not efirst.contains("SCRAM-SHA-256-PLUS")and efirst.contains("n,,n=,r=AQIDBAUGBwgJCgsMDQ4PEBES")
+assert not e.channel_bound()
+// 4. Require without -PLUS offered -> Auth error
+var f=pg.core(core_opts(pg.ChannelBinding.Require),core_opts(pg.ChannelBinding.Require).nonce)
+f.set_tls(true)
+f.set_channel_binding("tls-server-end-point",cb)
+f.start()
+let _sf=f.take()
+f.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+assert ended(f).starts_with("auth ")
+// 5. Require cannot be bypassed by Trust, Cleartext, or MD5
+var g1=pg.core(core_opts(pg.ChannelBinding.Require),core_opts(pg.ChannelBinding.Require).nonce)
+g1.set_tls(true)
+g1.set_channel_binding("tls-server-end-point",cb)
+g1.start()
+let _sg1=g1.take()
+g1.feed(auth(0,[]))
+assert ended(g1).starts_with("auth ")
+var g2=pg.core(core_opts(pg.ChannelBinding.Require),core_opts(pg.ChannelBinding.Require).nonce)
+g2.set_tls(true)
+g2.set_channel_binding("tls-server-end-point",cb)
+g2.start()
+let _sg2=g2.take()
+g2.feed(auth(3,[]))
+assert ended(g2).starts_with("auth ")
+var g3=pg.core(core_opts(pg.ChannelBinding.Require),core_opts(pg.ChannelBinding.Require).nonce)
+g3.set_tls(true)
+g3.set_channel_binding("tls-server-end-point",cb)
+g3.start()
+let _sg3=g3.take()
+g3.feed(auth(5,[1,2,3,4]))
+assert ended(g3).starts_with("auth ")
+// 6. Require without channel binding data -> Auth error
+var h=pg.core(core_opts(pg.ChannelBinding.Require),core_opts(pg.ChannelBinding.Require).nonce)
+h.start()
+let _sh=h.take()
+h.feed(auth(10,cs("SCRAM-SHA-256-PLUS")+[0]))
+assert ended(h).starts_with("auth ")
+}
+test"std.tls exposes peer_cert, tls_server_end_point, export_key, and tls_exporter over loopback TLS 1.3"{
+let(cert_pem,key_pem)=tls.self_signed(["localhost"]).unwrap()
+let id=tls.identity(cert_pem,key_pem).unwrap()
+let leaf_der=id.chain[0]
+assert tls.cert_end_point(leaf_der)==some(crypto.sha256(leaf_der))
+assert tls.cert_end_point(Bytes.of([1,2,3])).is_none()
+let l=net.listen("127.0.0.1",0).unwrap().with_timeout(5000)
+let port=l.port()
+let srv_res=task.scope(|s|{
+let srv=s.spawn(||{
+let raw=l.accept().unwrap().with_timeout(5000)
+var st=tls.accept(raw,id).unwrap()
+let ep=st.tls_server_end_point().unwrap()
+let exp=st.tls_exporter().unwrap()
+let custom=st.export_key("EXPERIMENTAL","ctx".to_bytes(),48).unwrap()
+let _=st.read_bytes()
+st.close()
+(ep,exp,custom)
+})
+var to=tls.options()
+to.verify=false
+to.timeout=5000
+var ct=tls.connect_with("127.0.0.1",port,to).unwrap()
+assert ct.peer_cert()==some(leaf_der)
+let cep=ct.tls_server_end_point().unwrap()
+let cexp=ct.tls_exporter().unwrap()
+let ccustom=ct.export_key("EXPERIMENTAL","ctx".to_bytes(),48).unwrap()
+assert cep==crypto.sha256(leaf_der)
+assert cexp.len()==32
+assert ccustom.len()==48
+assert ct.export_key("EXPERIMENTAL",Bytes.of([]),-1).is_err()
+let _=ct.write("ok")
+ct.close()
+let(sep,sexp,scustom)=srv.join()
+assert cep==sep
+assert cexp==sexp
+assert ccustom==scustom
+"ok"
+})
+l.close()
+assert srv_res=="ok"
+}
+// Minimal loopback PostgreSQL TLS + SCRAM-SHA-256-PLUS server to test pg.connect end-to-end.
+fn read_exact_tls(mut t:tls.Conn,init:Bytes,n:Int)->Opt[(Bytes,Bytes)]!net{
+var buf=init
+while buf.len()<n{
+match t.read_bytes(){
+ok(b)=>{
+if b.len()==0{
+return none
+}
+buf=buf.plus(b)
+}
+err(_)=>return none
+}
+}
+some((buf[0..n],buf[n..buf.len()]))
+}
+fn be(b:Bytes,at:Int)->Int{
+(b.byte_at(at)<<24)|(b.byte_at(at+1)<<16)|(b.byte_at(at+2)<<8)|b.byte_at(at+3)
+}
+fn cstring(b:Bytes)->Str{
+var n=0
+while n<b.len()and b.byte_at(n)!=0{
+n+=1
+}
+b[0..n].text().unwrap_or("")
+}
+test"pg.connect negotiates SCRAM-SHA-256-PLUS over TLS 1.3 and verifies tls-server-end-point"{
+let(cert_pem,key_pem)=tls.self_signed(["localhost"]).unwrap()
+let id=tls.identity(cert_pem,key_pem).unwrap()
+let l=net.listen("127.0.0.1",0).unwrap().with_timeout(5000)
+let port=l.port()
+let srv_err=task.scope(|s|{
+let srv=s.spawn(||{
+let raw=l.accept().unwrap().with_timeout(5000)
+// Expect SSLRequest (8 bytes)
+let req=raw.read_bytes().unwrap()
+if req!=pg.ssl_request(){
+raw.close()
+return"bad ssl request"
+}
+raw.write_bytes(Bytes.of([83])).unwrap()
+var st=tls.accept(raw,id).unwrap()
+let ep=st.tls_server_end_point().unwrap()
+let want_c=base64.encode_bytes("p=tls-server-end-point,,".to_bytes().plus(ep),false)
+var buf=Bytes.of([])
+// Startup message
+let(sh,b1)=read_exact_tls(mut st,buf,4).unwrap()
+buf=b1
+let(_,b2)=read_exact_tls(mut st,buf,be(sh,0)-4).unwrap()
+buf=b2
+// Offer SCRAM-SHA-256-PLUS and SCRAM-SHA-256
+st.write_bytes(auth(10,cs("SCRAM-SHA-256-PLUS")+cs("SCRAM-SHA-256")+[0])).unwrap()
+// Read SASLInitialResponse ('p')
+let(h1,b3)=read_exact_tls(mut st,buf,5).unwrap()
+buf=b3
+let(body1,b4)=read_exact_tls(mut st,buf,be(h1,1)-4).unwrap()
+buf=b4
+let mech=cstring(body1)
+if mech!="SCRAM-SHA-256-PLUS"{
+st.close()
+return"expected SCRAM-SHA-256-PLUS, got {mech}"
+}
+let dlen=be(body1,mech.byte_len()+1)
+let data1=body1[mech.byte_len()+5..mech.byte_len()+5+dlen].text().unwrap()
+if not data1.starts_with("p=tls-server-end-point,,n=,r="){
+st.close()
+return"bad client-first: {data1}"
+}
+let bare=data1[24..data1.len()]
+let cnonce=bare[5..bare.len()]
+let salt=base64.decode_bytes("c2FsdDEyMzQ=").unwrap()
+let sf="r={cnonce}servernonce,s=c2FsdDEyMzQ=,i=16"
+st.write_bytes(auth(11,sf.to_bytes().to_list())).unwrap()
+// Read SASLResponse ('p')
+let(h2,b5)=read_exact_tls(mut st,buf,5).unwrap()
+buf=b5
+let(body2,b6)=read_exact_tls(mut st,buf,be(h2,1)-4).unwrap()
+buf=b6
+let fin=body2.text().unwrap()
+let ssig=match scram_server_verify("topsecret",salt,16,bare,sf,fin,want_c){
+some(sig)=>sig
+none=>{
+st.close()
+return"scram verification failed"
+}
+}
+st.write_bytes(Bytes.join_all([auth(12,"v={base64.encode_bytes(ssig,false)}".to_bytes().to_list()),auth(0,[]),ready()])).unwrap()
+// Wait for Terminate ('X')
+let(h3,_)=read_exact_tls(mut st,buf,5).unwrap()
+st.close()
+if h3.byte_at(0)!=88{"expected Terminate"}else{""}
+})
+var o=pg.options()
+o.host="127.0.0.1"
+o.port=port
+o.user="siq"
+o.password=secret.Secret.new("topsecret")
+o.ssl=pg.Ssl.Require
+o.tls.verify=false
+o=pg.with_channel_binding(o,pg.ChannelBinding.Require)
+o.timeout=5000
+var c=pg.connect(o).unwrap()
+assert c.channel_bound()
+c.close()
+srv.join()
+})
+l.close()
+assert srv_err==""
+}
+test"pg.connect with channel_binding=Require over plain TCP fails immediately"{
+var o=pg.options()
+o.ssl=pg.Ssl.Disable
+o=pg.with_channel_binding(o,pg.ChannelBinding.Require)
+match pg.connect(o){
+err(pg.Err.Auth(_))=>{}
+err(e)=>panic("expected Auth error, got {e}")
+ok(_)=>panic("connected without TLS when channel_binding=Require")
+}
+}
+test"SCRAM-SHA-256-PLUS rejects a wrong server signature and detects mismatched channel binding"{
+let cb=crypto.sha256("real-cert".to_bytes())
+let wrong_cb=crypto.sha256("mitm-cert".to_bytes())
+let want_c_wrong=base64.encode_bytes("p=tls-server-end-point,,".to_bytes().plus(wrong_cb),false)
+let salt=base64.decode_bytes("c2FsdA==").unwrap()
+var c=pg.core(core_opts(pg.ChannelBinding.Require),core_opts(pg.ChannelBinding.Require).nonce)
+c.set_tls(true)
+c.set_channel_binding("tls-server-end-point",cb)
+c.start()
+let _s=c.take()
+c.feed(auth(10,cs("SCRAM-SHA-256-PLUS")+[0]))
+let _f=c.take()
+let sf="r=AQIDBAUGBwgJCgsMDQ4PEBESsrv,s=c2FsdA==,i=2"
+c.feed(auth(11,sf.to_bytes().to_list()))
+let fin_msg=c.take()
+let fin=fin_msg[5..fin_msg.len()].text().unwrap()
+// A server with a different certificate hash (MITM) cannot verify the client's proof.
+assert scram_server_verify("pencil",salt,2,"n=,r=AQIDBAUGBwgJCgsMDQ4PEBES",sf,fin,want_c_wrong).is_none()
+// A server sending a wrong final signature is rejected by the client.
+c.feed(auth(12,"v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_bytes().to_list()))
+assert ended(c).starts_with("auth the server's SCRAM signature is wrong")
+assert not c.channel_bound()
+}
+fn unhex(s:Str)->Bytes{
+var out:List[Int]=[]
+var i=0
+while i+1<s.byte_len(){
+let hi=s.byte_at(i)
+let lo=s.byte_at(i+1)
+let hv=if hi>=97{hi-87}else{hi-48}
+let lv=if lo>=97{lo-87}else{lo-48}
+out.push((hv<<4)|lv)
+i+=2
+}
+Bytes.of(out)
+}
+fn der_tlv(tag:Int,body:Bytes)->Bytes{
+Bytes.of([tag,body.len()]).plus(body)
+}
+fn der_seq(parts:List[Bytes])->Bytes{
+der_tlv(48,Bytes.join_all(parts))
+}
+fn der_oid(h:Str)->Bytes{
+der_tlv(6,unhex(h))
+}
+fn der_bits(b:Bytes)->Bytes{
+der_tlv(3,Bytes.of([0]).plus(b))
+}
+test"tls.cert_end_point selects the RFC 5929 section 4.1 hash for each certificate signature algorithm"{
+let make_cert=|alg_seq:Bytes|der_seq([der_seq([der_tlv(2,Bytes.of([1]))]),alg_seq,der_bits(Bytes.of([0]))])
+let c_sha256=make_cert(der_seq([der_oid("2a8648ce3d040302")]))
+assert tls.cert_end_point(c_sha256)==some(crypto.sha256(c_sha256))
+let c_sha384=make_cert(der_seq([der_oid("2a8648ce3d040303")]))
+assert tls.cert_end_point(c_sha384)==some(crypto.sha384(c_sha384))
+let c_sha512=make_cert(der_seq([der_oid("2a8648ce3d040304")]))
+assert tls.cert_end_point(c_sha512)==some(crypto.sha512(c_sha512))
+// MD5 and SHA-1 map to SHA-256 per RFC 5929 section 4.1
+let c_md5=make_cert(der_seq([der_oid("2a864886f70d010104"),Bytes.of([5,0])]))
+assert tls.cert_end_point(c_md5)==some(crypto.sha256(c_md5))
+let c_sha1=make_cert(der_seq([der_oid("2a864886f70d010105"),Bytes.of([5,0])]))
+assert tls.cert_end_point(c_sha1)==some(crypto.sha256(c_sha1))
+// RSASSA-PSS with SHA-384 and default (SHA-1 -> SHA-256)
+let pss_384=der_seq([der_tlv(160,der_seq([der_oid("608648016503040202")]))])
+let c_pss384=make_cert(der_seq([der_oid("2a864886f70d01010a"),pss_384]))
+assert tls.cert_end_point(c_pss384)==some(crypto.sha384(c_pss384))
+let c_pss_def=make_cert(der_seq([der_oid("2a864886f70d01010a"),der_seq([])]))
+assert tls.cert_end_point(c_pss_def)==some(crypto.sha256(c_pss_def))
+// Unknown OID (e.g. Ed25519) or malformed DER -> none
+let c_ed=make_cert(der_seq([der_oid("2b6570")]))
+assert tls.cert_end_point(c_ed).is_none()
+assert tls.cert_end_point(Bytes.of([48,0])).is_none()
+}
+// A program written before channel binding names every field of `pg.Options`: it still compiles.
+fn old_full_literal()->pg.Options{
+pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:secret.Secret.new(""),database:"",ssl:pg.Ssl.Disable,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,allow_md5:true,max_message:67108864,max_rows:10000000,max_params:1024,max_params_bytes:1048576,nonce:Bytes.of([])}
+}
+test"a full Options literal of the earlier fields compiles and asks for Prefer"{
+assert pg.channel_binding(old_full_literal())==some(pg.ChannelBinding.Prefer)
+}
+test"the channel binding setting is never a startup parameter, and a wrong value fails closed"{
+var o=core_opts(pg.ChannelBinding.Require)
+o.params=[("application_name","x")]
+o=pg.with_channel_binding(pg.with_channel_binding(o,pg.ChannelBinding.Disable),pg.ChannelBinding.Require)
+assert o.params.len()==2
+var c=pg.core(o,o.nonce)
+c.start()
+let s=c.take()
+assert s.to_list().len()>0
+assert not hex(s).contains(hex("channel_binding".to_bytes()))
+assert hex(s).contains(hex("application_name".to_bytes()))
+var bad=core_opts(pg.ChannelBinding.Prefer)
+bad.params=[("channel_binding","reqiure"),("channel_binding","prefer")]
+assert pg.channel_binding(bad).is_none()
+var d=pg.core(bad,bad.nonce)
+d.start()
+assert d.take().len()==0
+assert ended(d).starts_with("other ")
+bad.port=1
+match pg.connect(bad){
+err(pg.Err.Param(_))=>{}
+err(e)=>panic("expected a Param error, got {e}")
+ok(_)=>panic("connected with a wrong channel_binding")
+}
+}
+fn required()->pg.Core{
+var c=pg.core(core_opts(pg.ChannelBinding.Require),core_opts(pg.ChannelBinding.Require).nonce)
+c.set_tls(true)
+c.set_channel_binding("tls-server-end-point",crypto.sha256("cert".to_bytes()))
+c.start()
+let _s=c.take()
+c
+}
+const SF:Str="r=AQIDBAUGBwgJCgsMDQ4PEBESsrv,s=c2FsdA==,i=2"
+fn offer()->Bytes{
+auth(10,cs("SCRAM-SHA-256-PLUS")+cs("SCRAM-SHA-256")+[0])
+}
+fn cont()->Bytes{
+auth(11,SF.to_bytes().to_list())
+}
+fn fin(v:Str)->Bytes{
+auth(12,v.to_bytes().to_list())
+}
+// The server's answers one by one: the last one ends the connection with an error and nothing more is sent.
+fn refused(answers:List[Bytes])->Bool{
+var c=required()
+var sent_after_last=0
+for a in answers{
+c.feed(a)
+sent_after_last=c.take().len()
+}
+let how=ended(c)
+(how.starts_with("auth ")or how.starts_with("proto "))and not c.channel_bound()and sent_after_last==0
+}
+test"Require refuses every other answer of a server"{
+for code in[0,2,3,6,7,8,9,13,99]{
+assert refused([auth(code,[])]),"authentication code {code}"
+}
+assert refused([auth(5,[1,2,3,4])])
+assert refused([ready()])
+assert refused([m(83,cs("server_version")+cs("18"))])
+assert refused([m(75,b32(1)+b32(2))])
+assert refused([cont()])
+assert refused([fin("v=AAAA")])
+assert refused([auth(10,[0])])
+assert refused([auth(10,cs("SCRAM-SHA-1-PLUS")+[0])])
+assert refused([offer(),auth(0,[])])
+assert refused([offer(),offer()])
+assert refused([offer(),auth(3,[])])
+assert refused([offer(),auth(5,[1,2,3,4])])
+assert refused([offer(),ready()])
+assert refused([offer(),fin("v=AAAA")])
+assert refused([offer(),cont(),auth(0,[])])
+assert refused([offer(),cont(),cont()])
+assert refused([offer(),cont(),ready()])
+for bad in["v=","v=AAAA","v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","v=!!!!","x=1","e=other-error"]{
+assert refused([offer(),cont(),fin(bad)]),"{bad}"
+}
+}
+test"a stripped -PLUS is seen by the server: y,, is sent, and it cannot be rewritten to n,,"{
+let cb=crypto.sha256("cert".to_bytes())
+var c=pg.core(core_opts(pg.ChannelBinding.Prefer),core_opts(pg.ChannelBinding.Prefer).nonce)
+c.set_tls(true)
+c.set_channel_binding("tls-server-end-point",cb)
+c.start()
+let _s=c.take()
+c.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+assert c.take().text().unwrap().contains("y,,n=,r=")
+c.feed(cont())
+let msg=c.take()
+let proof=msg[5..msg.len()].text().unwrap()
+let salt=base64.decode_bytes("c2FsdA==").unwrap()
+let bare="n=,r=AQIDBAUGBwgJCgsMDQ4PEBES"
+// PostgreSQL offered -PLUS itself, so it refuses `y` outright; a server told `n,,` by the one in between expects `c=biws`.
+assert scram_server_verify("pencil",salt,2,bare,SF,proof,"biws").is_none()
+assert scram_server_verify("pencil",salt,2,bare,SF,proof,"eSws").is_some()
+// Without a certificate hash (an algorithm with none) the client says it does not support binding.
+var d=pg.core(core_opts(pg.ChannelBinding.Prefer),core_opts(pg.ChannelBinding.Prefer).nonce)
+d.set_tls(true)
+d.start()
+let _sd=d.take()
+d.feed(offer())
+let first=d.take().text().unwrap()
+assert first.contains("n,,n=,r=")and not first.contains("SCRAM-SHA-256-PLUS")
+}
+test"Require with ssl Prefer and a server without TLS sends nothing after the SSLRequest"{
+let l=net.listen("127.0.0.1",0).unwrap().with_timeout(5000)
+let port=l.port()
+let got=task.scope(|s|{
+let srv=s.spawn(||{
+let raw=l.accept().unwrap().with_timeout(5000)
+let _req=raw.read_bytes().unwrap()
+raw.write_bytes(Bytes.of([78])).unwrap()
+let more=match raw.read_bytes(){
+ok(b)=>b.len()
+err(_)=>0
+}
+raw.close()
+more
+})
+var o=pg.options()
+o.port=port
+o.ssl=pg.Ssl.Prefer
+o.password=secret.Secret.new("hunter2")
+o=pg.with_channel_binding(o,pg.ChannelBinding.Require)
+o.timeout=5000
+match pg.connect(o){
+err(pg.Err.Auth(why))=>assert not why.contains("hunter2")
+err(e)=>panic("expected an Auth error, got {e}")
+ok(_)=>panic("connected without TLS when channel binding is required")
+}
+srv.join()
+})
+l.close()
+assert got==0
+}
+// Real certificates made with `openssl req -x509`, the digests by Python `hashlib` (RFC 5929 section 4.1).
+test"tls.cert_end_point on certificates made by openssl"{
+var cases:List[(Str,Str,Str)]=[]
+cases.push(("ec224","MIIBbzCCARWgAwIBAgIUWUrJEdRwXS/ts2fAo85t2e/shoMwCgYIKoZIzj0EAwEwDDEKMAgGA1UEAwwBdDAgFw0yNjEyMjMwMTA2MDhaGA8yMTI2MTEyOTAxMDYwOFowDDEKMAgGA1UEAwwBdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABO4Md0GZBvhzCIdXFAlsLEpohnoEPOEDHf00TaIw3HzCEMpASCI8CZXZSa1v9sdGEHhSIL4CwCaxvdSOA16vLESjUzBRMB0GA1UdDgQWBBSa8em2clkgDixVVK/DGSfHTqTALTAfBgNVHSMEGDAWgBSa8em2clkgDixVVK/DGSfHTqTALTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMBA0gAMEUCIBPRMfRDPFsRjzV3f+JK7unGcrx/rUDx2LcVVrjIvuSIAiEAjHCr9g1YAVzbvD+TC6lxs/q6sc+1pZ7+V2K6+E7wv+E=",""))
+cases.push(("ec384","MIIBbjCCARWgAwIBAgIUVeWtN2NuEb5FPUkELNnfW5dh9XkwCgYIKoZIzj0EAwMwDDEKMAgGA1UEAwwBdDAgFw0yNjEyMjMwMTA2MDlaGA8yMTI2MTEyOTAxMDYwOVowDDEKMAgGA1UEAwwBdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABO4Md0GZBvhzCIdXFAlsLEpohnoEPOEDHf00TaIw3HzCEMpASCI8CZXZSa1v9sdGEHhSIL4CwCaxvdSOA16vLESjUzBRMB0GA1UdDgQWBBSa8em2clkgDixVVK/DGSfHTqTALTAfBgNVHSMEGDAWgBSa8em2clkgDixVVK/DGSfHTqTALTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMDA0cAMEQCIFW+VvZAX5fj4pVY3DtUZhCD4KY+OtDa6Lg0kByFEr81AiAmPA8k7mYZY3jXUuv2SS5dvQRndJYuSUiIRWNyIS7SPA==","1a0e6029e6491302336e9f138c70fcf9e44d4ff0a71d87f401f9cd0a5d1e34b657582016658ead6ab063f2a905dd6971"))
+cases.push(("ec512","MIIBbzCCARWgAwIBAgIUPKG1LcXOcCOx/gXl8y0AU1nJhqcwCgYIKoZIzj0EAwQwDDEKMAgGA1UEAwwBdDAgFw0yNjEyMjMwMTA2MDlaGA8yMTI2MTEyOTAxMDYwOVowDDEKMAgGA1UEAwwBdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABO4Md0GZBvhzCIdXFAlsLEpohnoEPOEDHf00TaIw3HzCEMpASCI8CZXZSa1v9sdGEHhSIL4CwCaxvdSOA16vLESjUzBRMB0GA1UdDgQWBBSa8em2clkgDixVVK/DGSfHTqTALTAfBgNVHSMEGDAWgBSa8em2clkgDixVVK/DGSfHTqTALTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMEA0gAMEUCIQCXrGh6BPfLe7smWA5NmGZ8MvicyCqWaE2xK6q76xlgBwIgFFDmgSCe6LKE2T/sRWcBIj5F7N94ZrAizX5ycW4f630=","f356462d5f787e43d165a097a74c0074070e933d8273310f81b03d21819797607c9029116049532404ba72c878a72e1788e70adb4ac9989bedc6cfc2946b0501"))
+cases.push(("rsa1","MIIB9jCCAV+gAwIBAgIUV6sgwFCYNEqIuWmTH3WksrwdJP8wDQYJKoZIhvcNAQEFBQAwDDEKMAgGA1UEAwwBdDAgFw0yNjEyMjMwMTA2MTBaGA8yMTI2MTEyOTAxMDYxMFowDDEKMAgGA1UEAwwBdDCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAtHfa2/RqRNuQ5Oe11CrAAD31cI+Od6wvn2SNyb2eUcF9Y62g1YkxIMsY/F1UFrVs5rW8lWxgcDlX7zXN9OBUCcM08lpNgOC/2h0dmriFC66e4YjAcIxS2yeOOiGU0+BerM2m6TIPRx+q0dAsBBB9/U93+tnUq07/ZU5QEvu2XKMCAwEAAaNTMFEwHQYDVR0OBBYEFGPmE85/+r0GhKIyrJCEZmOYIABaMB8GA1UdIwQYMBaAFGPmE85/+r0GhKIyrJCEZmOYIABaMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEFBQADgYEAW4V2C3uC+XijQEJQmjjBzmHOUUYHnGlJflQaConOSDk+llEeWLW4yfCwvHNwkNBr7jod8BOFk7lDuMEMsPqzdA9U1HFgg3VcxpB6K8yRC92FYr078jTubIr/LSW+KJE5NAVsmsX772PNYDHK1nPu/BW7SRi18hqXQMV9ZFZ4TgU=","864f12818974586a26c50a7f221e53f622fdcec9aa81ffd27fa10f3d1b2e59ee"))
+cases.push(("rsa384","MIIB9jCCAV+gAwIBAgIUMTQAhcGT0t26Tjfwa9Smt7ax3NwwDQYJKoZIhvcNAQEMBQAwDDEKMAgGA1UEAwwBdDAgFw0yNjEyMjMwMTA2MTBaGA8yMTI2MTEyOTAxMDYxMFowDDEKMAgGA1UEAwwBdDCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAtHfa2/RqRNuQ5Oe11CrAAD31cI+Od6wvn2SNyb2eUcF9Y62g1YkxIMsY/F1UFrVs5rW8lWxgcDlX7zXN9OBUCcM08lpNgOC/2h0dmriFC66e4YjAcIxS2yeOOiGU0+BerM2m6TIPRx+q0dAsBBB9/U93+tnUq07/ZU5QEvu2XKMCAwEAAaNTMFEwHQYDVR0OBBYEFGPmE85/+r0GhKIyrJCEZmOYIABaMB8GA1UdIwQYMBaAFGPmE85/+r0GhKIyrJCEZmOYIABaMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEMBQADgYEAMDjl+f0TWEOPnyeik6i8h3XS3wkGjC5cEO3zJtx/+Gk0bSWznl+IDa4BM96QuEWbNvAdBEtoclgaFB4Xjn860lHmPiOxCuSYvmXIc9z9FkUj1dnUmNGo1gxXz/4zQzSI2UWYgNzAxveR2H6a2r4WmwLumqmbt48u28dRQp7CRXM=","64c9119ac03457f79f3f16563c3c81d9b11c5537267026737f9f870a394aa8a7c179e5a31e6cb7ab9ad0ca1050f4f1ea"))
+cases.push(("pss256","MIICXjCCAZOgAwIBAgIUdICM13Qif1nLkquRIx3BqtnWPiUwQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEFAKIDAgEgMAwxCjAIBgNVBAMMAXQwIBcNMjYxMjIzMDEwNjEwWhgPMjEyNjExMjkwMTA2MTBaMAwxCjAIBgNVBAMMAXQwgZ8wDQYJKoZIhvcNAQEBBQADgY0AMIGJAoGBALR32tv0akTbkOTntdQqwAA99XCPjnesL59kjcm9nlHBfWOtoNWJMSDLGPxdVBa1bOa1vJVsYHA5V+81zfTgVAnDNPJaTYDgv9odHZq4hQuunuGIwHCMUtsnjjohlNPgXqzNpukyD0cfqtHQLAQQff1Pd/rZ1KtO/2VOUBL7tlyjAgMBAAGjUzBRMB0GA1UdDgQWBBRj5hPOf/q9BoSiMqyQhGZjmCAAWjAfBgNVHSMEGDAWgBRj5hPOf/q9BoSiMqyQhGZjmCAAWjAPBgNVHRMBAf8EBTADAQH/MEEGCSqGSIb3DQEBCjA0oA8wDQYJYIZIAWUDBAIBBQChHDAaBgkqhkiG9w0BAQgwDQYJYIZIAWUDBAIBBQCiAwIBIAOBgQAejzWrRvhrJ87FppvDcWTTbzqsjWAigBRkOX+/aYyvmLogqZtE2QnZKAopgYTCOztltufGRF5+RNpTT9ORC6lk4fFjqWJUJRdNeDb8vgKFdJv6w8IrI9XBXapfEGzBNPqFgCemlh1H7TN6sYcMJFINdgBlQFq6BJRliK0waHYFoQ==","8c43a3eab7b84138fcf36c41f50e961f6d69a93db7bf27860f55498d47ac5dc9"))
+cases.push(("pss384","MIICXjCCAZOgAwIBAgIUQLXFfO7Vggae6dIwRjh93wsdR6owQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgIFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgIFAKIDAgEgMAwxCjAIBgNVBAMMAXQwIBcNMjYxMjIzMDEwNjExWhgPMjEyNjExMjkwMTA2MTFaMAwxCjAIBgNVBAMMAXQwgZ8wDQYJKoZIhvcNAQEBBQADgY0AMIGJAoGBALR32tv0akTbkOTntdQqwAA99XCPjnesL59kjcm9nlHBfWOtoNWJMSDLGPxdVBa1bOa1vJVsYHA5V+81zfTgVAnDNPJaTYDgv9odHZq4hQuunuGIwHCMUtsnjjohlNPgXqzNpukyD0cfqtHQLAQQff1Pd/rZ1KtO/2VOUBL7tlyjAgMBAAGjUzBRMB0GA1UdDgQWBBRj5hPOf/q9BoSiMqyQhGZjmCAAWjAfBgNVHSMEGDAWgBRj5hPOf/q9BoSiMqyQhGZjmCAAWjAPBgNVHRMBAf8EBTADAQH/MEEGCSqGSIb3DQEBCjA0oA8wDQYJYIZIAWUDBAICBQChHDAaBgkqhkiG9w0BAQgwDQYJYIZIAWUDBAICBQCiAwIBIAOBgQAG6g1hCTrD0CoEk9bhq9+Gd9pEi8Tb1fMiwpsXGLKEBGHy8UoccsLzMLwQOya224SGZn6ma2+D0ldAWHt2nCWAJnlr4gG6waH2YVCha7PZZA99yxqib12e/8HfUwBo5eZ+VaHp8wSlgFI42ljvMHKR6tXWjzX51ySaaE+yCVM1dQ==","0efcb70b57a419dce0f1414b0273797c188b8464f55a2e29e8fd2d830d50a15c777a197ba540e3d3fa3befdc6a43d517"))
+cases.push(("pss512","MIICXjCCAZOgAwIBAgIUdhvApj2yo+K7XBbLztWap3wfhUowQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgMFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgMFAKIDAgEgMAwxCjAIBgNVBAMMAXQwIBcNMjYxMjIzMDEwNjExWhgPMjEyNjExMjkwMTA2MTFaMAwxCjAIBgNVBAMMAXQwgZ8wDQYJKoZIhvcNAQEBBQADgY0AMIGJAoGBALR32tv0akTbkOTntdQqwAA99XCPjnesL59kjcm9nlHBfWOtoNWJMSDLGPxdVBa1bOa1vJVsYHA5V+81zfTgVAnDNPJaTYDgv9odHZq4hQuunuGIwHCMUtsnjjohlNPgXqzNpukyD0cfqtHQLAQQff1Pd/rZ1KtO/2VOUBL7tlyjAgMBAAGjUzBRMB0GA1UdDgQWBBRj5hPOf/q9BoSiMqyQhGZjmCAAWjAfBgNVHSMEGDAWgBRj5hPOf/q9BoSiMqyQhGZjmCAAWjAPBgNVHRMBAf8EBTADAQH/MEEGCSqGSIb3DQEBCjA0oA8wDQYJYIZIAWUDBAIDBQChHDAaBgkqhkiG9w0BAQgwDQYJYIZIAWUDBAIDBQCiAwIBIAOBgQAJJ7vviuuaF2iqsfjJerg370FGU3hEkP7e7s1jxb8CE7igzzfqjyNtz1oELfNcrsU09Mv/yxRgRRIheRt4viWzItfZSeB3ZcGUtELryWA/f9HcECu8e59a9VpjHhHu2qNyHuYpB81HszPrDE6xpZF4J7FtbGBe4VqaUKPF6bVRFg==","618f37cf2988b6261a05302f130ad454d9da2bcc95d4019286a8683180e083568ae7b0a7a1288a513ff2a799522f4a3c91cbdaab572dfc0e7322a9ce1448d584"))
+cases.push(("pss1","MIIB9jCCAV+gAwIBAgIUNmLVxKKJTq1wyQCkxeQiEekDpXIwDQYJKoZIhvcNAQEKMAAwDDEKMAgGA1UEAwwBdDAgFw0yNjEyMjMwMTA2MTFaGA8yMTI2MTEyOTAxMDYxMVowDDEKMAgGA1UEAwwBdDCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAtHfa2/RqRNuQ5Oe11CrAAD31cI+Od6wvn2SNyb2eUcF9Y62g1YkxIMsY/F1UFrVs5rW8lWxgcDlX7zXN9OBUCcM08lpNgOC/2h0dmriFC66e4YjAcIxS2yeOOiGU0+BerM2m6TIPRx+q0dAsBBB9/U93+tnUq07/ZU5QEvu2XKMCAwEAAaNTMFEwHQYDVR0OBBYEFGPmE85/+r0GhKIyrJCEZmOYIABaMB8GA1UdIwQYMBaAFGPmE85/+r0GhKIyrJCEZmOYIABaMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEKMAADgYEAVjCAyGYDD1G76cSwzsdNSrp0y5kGEhCzBoy+AtaO1QRb9tcYddvAMppKd5R/fvidAm3rVtS+tINH+CwgyDHmo1CKLPv5VPNIbTsaZ+iKOvWGAMk0sYVOYrOQAe9YOqVDJNGh35vVXD8yU8kT4wSyiR/IF21e42BNW86+8EnR6tY=","da8b9a62b1dd196526021fec591585ff63f38ca3a92960a328e87f14db77366b"))
+cases.push(("ed","MIIBLjCB4aADAgECAhRT4T1A97HxVmSn0DkQ/KdagrMgpTAFBgMrZXAwDDEKMAgGA1UEAwwBdDAgFw0yNjEyMjMwMTA2MTJaGA8yMTI2MTEyOTAxMDYxMlowDDEKMAgGA1UEAwwBdDAqMAUGAytlcAMhAA1VfHMeAvEbx3v3Jz2MWV2TVrG3WYxggpUDilswk2vMo1MwUTAdBgNVHQ4EFgQU7CnXw0Ib+Jyut68/nvZ8dxUFCMYwHwYDVR0jBBgwFoAU7CnXw0Ib+Jyut68/nvZ8dxUFCMYwDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQBuVXi8ZUHOfr8Mayd8dH8zHU8NM9QkoEBii/rYrBz21TNAYCjR12/8cVjFcfIvNX+FsaCbl6kEoHJOr7SIjowL",""))
+for(name,der,digest)in cases{
+let got=match tls.cert_end_point(base64.decode_bytes(der).unwrap()){
+some(d)=>hex(d)
+none=>""
+}
+assert got==digest,"{name}: {got}"
+}
+}

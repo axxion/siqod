@@ -129,6 +129,16 @@ fn a_fake_server_over_the_loopback_speaks_every_login_and_a_hostile_one_ends_in_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SCRAM-SHA-256-PLUS (6.6h1) and TLS channel binding (`tls-server-end-point`, `tls-exporter`).
+#[test]
+fn scram_sha_256_plus_and_tls_channel_binding_hold() {
+    let dir = package("pg-plus");
+    let o = common::siq_in(&dir, &["test", "src/plus.sq", "--jobs", "4"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The client needs `!net` and nothing hides it: `siq check --effects` lists it and a ceiling without it refuses the program.
 #[test]
 fn the_example_client_needs_net_and_a_ceiling_without_it_refuses_it() {
@@ -427,7 +437,13 @@ fn a_real_server_gives_what_the_recordings_have() {
         assert_eq!((status, stderr.as_str()), (0, ""), "{script} {tls}");
         assert_text(&stdout, &expected(script), &format!("{script} over {tls}, a real server"));
     }
-    // The server says the connection is encrypted when it is.
+    // The server says the connection is encrypted when it is, and SCRAM-SHA-256-PLUS succeeds with channel_binding=Require.
+    let o = run("tls", "require-cb", "");
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains("row Bool(true) | Text(\"TLSv1.3\")"), "{}", o.stdout);
+    let o = run("basic", "plain-cb", "");
+    assert_ne!(o.status, 0);
+    assert!(o.stderr.contains("connect: auth channel binding is required"), "{}", o.stderr);
     let o = run("tls", "require", "");
     assert_eq!((o.status, o.stderr.as_str()), (0, ""));
     assert!(o.stdout.contains("row Bool(true) | Text(\"TLSv1.3\")"), "{}", o.stdout);

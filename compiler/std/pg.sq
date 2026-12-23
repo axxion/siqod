@@ -1,8 +1,8 @@
 // A client of PostgreSQL's frontend/backend protocol, version 3.0, in pure Siqod over std.net and std.tls (an SSLRequest
 // first, then TLS 1.3 as std.tls speaks it). The protocol is a `Core`: it takes in the bytes the server sent (`feed`),
-// says what to send (`take`), answers the server's authentication itself (SCRAM-SHA-256, RFC 5802 and 7677, with no channel
-// binding; md5, a legacy method, unless `Options.allow_md5` is off; a cleartext password only over TLS or when
-// `Options.allow_cleartext` is set) and runs one operation at a time (the simple query,
+// says what to send (`take`), answers the server's authentication itself (SCRAM-SHA-256, RFC 5802 and 7677, and SCRAM-SHA-256-PLUS, bound to
+// the server's certificate, RFC 5929; md5, a legacy method, unless `Options.allow_md5` is off; a cleartext password only
+// over TLS or when `Options.allow_cleartext` is set) and runs one operation at a time (the simple query,
 // the extended query with Parse, Describe, Bind, Execute and Sync, prepared statements, COPY), so it is tested with recorded
 // byte streams and without a socket. `Conn` runs a `Core` over a socket. Nothing the server sends makes `Core` trap: a
 // message that breaks the protocol ends the connection with `Err.Proto(why)`. The client's random nonce is an argument
@@ -298,6 +298,16 @@ Prefer
 /// TLS or no connection.
 Require
 }
+/// Whether and how TLS channel binding (`SCRAM-SHA-256-PLUS`, RFC 5802 and 5929) is used.
+@derive(Eq,Show)
+pub enum ChannelBinding{
+/// Do not use channel binding (`SCRAM-SHA-256` only, `n,,`).
+Disable
+/// Use `SCRAM-SHA-256-PLUS` when TLS channel binding data is available and the server offers it; otherwise fall back to `SCRAM-SHA-256` (sending `y,,` over TLS when the server omits `-PLUS`, RFC 5802 section 6).
+Prefer
+/// Require TLS and `SCRAM-SHA-256-PLUS`; fail if TLS is absent or the server does not authenticate with channel binding.
+Require
+}
 /// What a connection needs.
 pub struct Options{
 pub host:Str
@@ -313,6 +323,7 @@ pub tls:tls.Options
 /// Milliseconds connecting, or waiting for each read or write, may take (0: no limit).
 pub timeout:Int
 /// More startup parameters (`application_name`, `search_path`, `TimeZone`, ...); `client_encoding` is always UTF8 and `DateStyle` ISO.
+/// The name `channel_binding` is not sent to the server: it is the client's own setting (`with_channel_binding`).
 pub params:List[(Str,Str)]
 /// Whether a server may ask for the password in clear over a connection that is not TLS (over TLS it may always: the password goes as the connection goes). Leave it off.
 pub allow_cleartext:Bool
@@ -329,9 +340,50 @@ pub max_params_bytes:Int
 /// The client nonce of SCRAM (at least 12 bytes) for tests that replay a recording; empty: random bytes.
 pub nonce:Bytes
 }
-/// The defaults: `127.0.0.1:5432`, user `postgres`, no password, no TLS, no time limit.
+/// The defaults: `127.0.0.1:5432`, user `postgres`, no password, no TLS, channel binding preferred, no time limit.
 pub fn options()->pg.Options{
 pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:secret.Secret.new(""),database:"",ssl:pg.Ssl.Disable,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,allow_md5:true,max_message:67108864,max_rows:10000000,max_params:1024,max_params_bytes:1048576,nonce:Bytes.of([])}
+}
+// The setting is kept in `params` under this name, so that `Options` has the fields it always had.
+const BINDING:Str="channel_binding"
+fn binding_named(v:Str)->Opt[pg.ChannelBinding]{
+if v=="disable"{
+some(pg.ChannelBinding.Disable)
+}else if v=="prefer"{
+some(pg.ChannelBinding.Prefer)
+}else if v=="require"{
+some(pg.ChannelBinding.Require)
+}else{
+none
+}
+}
+/// The channel binding `o` asks for: the last `channel_binding` of `o.params`, `Prefer` without one, `none` when one of them is not `disable`, `prefer` or `require` (`connect` and `Core.start` then fail).
+pub fn channel_binding(o:pg.Options)->Opt[pg.ChannelBinding]{
+var last=pg.ChannelBinding.Prefer
+for(k,v)in o.params{
+if k==pg.BINDING{
+last=pg.binding_named(v)?
+}
+}
+some(last)
+}
+/// `o` asking for the channel binding `cb` (in place of any it asked for).
+pub fn with_channel_binding(o:pg.Options,cb:pg.ChannelBinding)->pg.Options{
+var n=o
+var params:List[(Str,Str)]=[]
+for(k,v)in o.params{
+if k!=pg.BINDING{
+params.push((k,v))
+}
+}
+let name=match cb{
+pg.ChannelBinding.Disable=>"disable"
+pg.ChannelBinding.Prefer=>"prefer"
+pg.ChannelBinding.Require=>"require"
+}
+params.push((pg.BINDING,name))
+n.params=params
+n
 }
 /// Options from `postgres://user:password@host:port/database?sslmode=disable|prefer|require&application_name=x` (`postgresql://` too; user and password percent-decoded; other query keys become startup parameters). The URL is a `Secret` (it holds the password) and no error text quotes it.
 pub fn options_from_url(link:secret.Secret[Str])->Res[pg.Options,pg.Err]{
@@ -405,6 +457,11 @@ o.ssl=pg.Ssl.Require
 }else{
 return err(pg.Err.Url("sslmode is not disable, prefer or require"))
 }
+}else if k==pg.BINDING{
+if pg.binding_named(v).is_none(){
+return err(pg.Err.Url("channel_binding is not disable, prefer or require"))
+}
+o.params.push((k,v))
 }else if k=="password"{
 o.password=secret.Secret.new(v)
 }else if k=="user"{
@@ -1193,6 +1250,10 @@ Bytes.of(out)
 }
 /// The client's last SCRAM-SHA-256 message and the signature the server must answer with (RFC 5802 and 7677, no channel binding: `c=biws`). `first_bare` is the client's first message without the `n,,` header (`n=,r=NONCE`: PostgreSQL ignores the user name here), `server_first` the server's answer (`r=...,s=...,i=...`), `cnonce` the client's nonce as sent. Nothing of the password is in an error text.
 pub fn scram_client_final(password:secret.Secret[Str],first_bare:Str,server_first:Str,cnonce:Str)->Res[(Str,Bytes),Str]{
+pg.scram_client_final_with(password,"n,,",Bytes.of([]),first_bare,server_first,cnonce)
+}
+/// The client's last SCRAM-SHA-256 or SCRAM-SHA-256-PLUS message and expected server signature (RFC 5802 and 7677) with explicit GS2 header (`"n,,"`, `"y,,"`, `"p=tls-server-end-point,,"`, `"p=tls-exporter,,"`) and channel binding bytes (empty for `"n,,"` and `"y,,"`). Nothing of the password is in an error text.
+pub fn scram_client_final_with(password:secret.Secret[Str],gs2_header:Str,cb_data:Bytes,first_bare:Str,server_first:Str,cnonce:Str)->Res[(Str,Bytes),Str]{
 var rn=""
 var salt=""
 var iter=0
@@ -1218,7 +1279,8 @@ return err("the SCRAM salt or iteration count is out of range ({iter})")
 let salted=pg.pbkdf2(password.reveal().to_bytes(),saltb,iter)
 let ck=crypto.hmac(crypto.Hash.Sha256,salted,"Client Key".to_bytes())
 let stored=crypto.sha256(ck)
-let cfwp="c=biws,r={rn}"
+let cbind=base64.encode_bytes(gs2_header.to_bytes().plus(cb_data),false)
+let cfwp="c={cbind},r={rn}"
 let auth="{first_bare},{server_first},{cfwp}".to_bytes()
 let sig=crypto.hmac(crypto.Hash.Sha256,stored,auth)
 let proof=pg.xor_bytes(ck,sig)
@@ -1284,7 +1346,7 @@ d0=(d0+d)&mask
 at+=64
 }
 var out:List[Int]=[]
-for x in [a0,b0,c0,d0]{
+for x in[a0,b0,c0,d0]{
 for i in 0..4{
 out.push((x>>(8*i))&255)
 }
@@ -1372,6 +1434,12 @@ priv sc:Int
 priv cnonce:Str
 priv first_bare:Str
 priv want_sig:Bytes
+priv cb_kind:Str
+priv cb_data:Bytes
+priv gs2:Str
+priv use_cb:Bool
+// What `o.params` asks for; a value that is none of the three counts as `Require` until `start` refuses it.
+priv binding:pg.ChannelBinding
 priv params:Map[Str,Str]
 // The bytes the names and values of `params` take.
 priv params_bytes:Int
@@ -1406,7 +1474,7 @@ priv notes:List[pg.Notification]
 }
 /// A core for the options and the nonce (at least 12 random bytes; SCRAM sends them in base 64). Call `start` next.
 pub fn core(o:pg.Options,nonce:Bytes)->pg.Core{
-pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),params:Map.new(),params_bytes:0,pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],desc_cols:[],cols:[],rows:[],sets:[],fail:none,copy_in:none,copy_out:[],tls:false,feeding:0,sink:false,sunk:[],res:none,notices:[],notes:[]}
+pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),cb_kind:"",cb_data:Bytes.of([]),gs2:"n,,",use_cb:false,binding:pg.channel_binding(o).unwrap_or(pg.ChannelBinding.Require),params:Map.new(),params_bytes:0,pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],desc_cols:[],cols:[],rows:[],sets:[],fail:none,copy_in:none,copy_out:[],tls:false,feeding:0,sink:false,sunk:[],res:none,notices:[],notes:[]}
 }
 /// The bytes that ask whether the server speaks TLS (the answer is one byte, `S` or `N`).
 pub fn ssl_request()->Bytes{
@@ -1466,6 +1534,15 @@ ok(())
 pub fn set_tls(mut self,on:Bool){
 self.tls=on
 }
+/// Sets the TLS channel binding type (e.g. `"tls-server-end-point"`) and bytes for `SCRAM-SHA-256-PLUS` (`Conn` does it when TLS is active).
+pub fn set_channel_binding(mut self,kind:Str,data:Bytes){
+self.cb_kind=kind
+self.cb_data=data
+}
+/// Whether authentication completed using `SCRAM-SHA-256-PLUS` with TLS channel binding.
+pub fn channel_bound(self)->Bool{
+self.authed and self.use_cb
+}
 /// Queues the startup message. The authentication follows by itself; `finish` gives `ok([])` when the server is ready.
 pub fn start(mut self){
 if self.phase!=0{
@@ -1481,6 +1558,10 @@ if nul{
 self.die(pg.Err.Param("a user name, database, password or startup parameter has a NUL character"))
 return
 }
+if pg.channel_binding(self.o).is_none(){
+self.die(pg.Err.Param("channel_binding is not disable, prefer or require"))
+return
+}
 var parts=[pg.be32(pg.PROTOCOL),pg.cstr("user"),pg.cstr(self.o.user)]
 if self.o.database!=""{
 parts.push(pg.cstr("database"))
@@ -1491,7 +1572,7 @@ parts.push(pg.cstr("UTF8"))
 parts.push(pg.cstr("DateStyle"))
 parts.push(pg.cstr("ISO, MDY"))
 for(k,v)in self.o.params{
-if k!="user"and k!="database"and k!="client_encoding"and k!="DateStyle"and k!="replication"and k!=""{
+if k!="user"and k!="database"and k!="client_encoding"and k!="DateStyle"and k!="replication"and k!=pg.BINDING and k!=""{
 parts.push(pg.cstr(k))
 parts.push(pg.cstr(v))
 }
@@ -1711,10 +1792,18 @@ if self.sc==1 or self.sc==2{
 self.die(pg.Err.Auth("the server said yes before SCRAM was finished"))
 return
 }
+if self.binding==pg.ChannelBinding.Require and not(self.sc==3 and self.use_cb){
+self.die(pg.Err.Auth("channel binding is required, but the server did not use SCRAM-SHA-256-PLUS"))
+return
+}
 self.authed=true
 }else if code==3{
 if self.sc!=0{
 self.die(pg.Err.Proto("a password request in the middle of SCRAM"))
+return
+}
+if self.binding==pg.ChannelBinding.Require{
+self.die(pg.Err.Auth("channel binding is required, but the server asked for a cleartext password"))
 return
 }
 if not self.tls and not self.o.allow_cleartext{
@@ -1730,6 +1819,10 @@ self.out.push(pg.msg(112,pg.cstr(pw)))
 }else if code==5{
 if self.sc!=0{
 self.die(pg.Err.Proto("a password request in the middle of SCRAM"))
+return
+}
+if self.binding==pg.ChannelBinding.Require{
+self.die(pg.Err.Auth("channel binding is required, but the server asked for an md5 password hash"))
 return
 }
 if not self.o.allow_md5{
@@ -1763,7 +1856,8 @@ if self.sc!=0{
 self.die(pg.Err.Proto("SASL offered twice"))
 return
 }
-var found=false
+var has_plain=false
+var has_plus=false
 loop{
 let m=r.cstr()
 if r.bad{
@@ -1774,12 +1868,52 @@ if m==""{
 break
 }
 if m=="SCRAM-SHA-256"{
-found=true
+has_plain=true
+}else if m=="SCRAM-SHA-256-PLUS"{
+has_plus=true
 }
 }
-if not found{
-self.die(pg.Err.Auth("the server offers no SASL method we speak (only SCRAM-SHA-256 is; there is no channel binding, so SCRAM-SHA-256-PLUS alone is refused)"))
+let has_cb=self.cb_kind!=""and self.cb_data.len()>0
+var mech=""
+match self.binding{
+pg.ChannelBinding.Require=>{
+if not has_cb{
+self.die(pg.Err.Auth("channel binding is required, but no TLS channel binding data is available"))
 return
+}
+if not has_plus{
+self.die(pg.Err.Auth("channel binding is required, but the server does not offer SCRAM-SHA-256-PLUS"))
+return
+}
+mech="SCRAM-SHA-256-PLUS"
+self.gs2="p={self.cb_kind},,"
+self.use_cb=true
+}
+pg.ChannelBinding.Prefer=>{
+if has_plus and has_cb{
+mech="SCRAM-SHA-256-PLUS"
+self.gs2="p={self.cb_kind},,"
+self.use_cb=true
+}else if has_plain{
+mech="SCRAM-SHA-256"
+// RFC 5802 section 6: send `y,,` when client supports channel binding on this TLS link but server omitted `-PLUS`.
+self.gs2=if has_cb{"y,,"}else{"n,,"}
+self.use_cb=false
+}else{
+self.die(pg.Err.Auth("the server offers no SASL method we speak (SCRAM-SHA-256-PLUS requires TLS channel binding)"))
+return
+}
+}
+pg.ChannelBinding.Disable=>{
+if has_plain{
+mech="SCRAM-SHA-256"
+self.gs2="n,,"
+self.use_cb=false
+}else{
+self.die(pg.Err.Auth("the server offers no SASL method we speak (channel binding is disabled, so SCRAM-SHA-256-PLUS is not used)"))
+return
+}
+}
 }
 if self.o.password.reveal()==""{
 self.die(pg.Err.Auth("the server asks for a password and there is none"))
@@ -1791,8 +1925,8 @@ return
 }
 self.cnonce=base64.encode_bytes(self.nonce,false)
 self.first_bare="n=,r={self.cnonce}"
-let data="n,,{self.first_bare}".to_bytes()
-self.out.push(pg.msg(112,pg.cstr("SCRAM-SHA-256").plus(pg.be32(data.len())).plus(data)))
+let data="{self.gs2}{self.first_bare}".to_bytes()
+self.out.push(pg.msg(112,pg.cstr(mech).plus(pg.be32(data.len())).plus(data)))
 self.sc=1
 }
 fn sasl_continue(mut self,data:Bytes){
@@ -1807,7 +1941,8 @@ self.die(pg.Err.Auth("the SCRAM message of the server is not text"))
 return
 }
 }
-match pg.scram_client_final(self.o.password,self.first_bare,text,self.cnonce){
+let cb_bytes=if self.use_cb{self.cb_data}else{Bytes.of([])}
+match pg.scram_client_final_with(self.o.password,self.gs2,cb_bytes,self.first_bare,text,self.cnonce){
 ok((fin,sig))=>{
 self.out.push(pg.msg(112,fin.to_bytes()))
 self.want_sig=sig
@@ -1840,7 +1975,8 @@ return
 }
 match base64.decode_bytes(text[2..text.len()]){
 ok(sig)=>{
-if sig!=self.want_sig{
+// Constant-time comparison of the server's SCRAM signature.
+if not crypto.equal(sig,self.want_sig){
 self.die(pg.Err.Auth("the server's SCRAM signature is wrong: it does not know the password"))
 return
 }
@@ -2306,6 +2442,13 @@ pub fn connect(o:pg.Options)->Res[pg.Conn,pg.Err]!net{
 if o.user==""{
 return err(pg.Err.Param("no user name"))
 }
+let binding=match pg.channel_binding(o){
+some(b)=>b
+none=>return err(pg.Err.Param("channel_binding is not disable, prefer or require"))
+}
+if binding==pg.ChannelBinding.Require and o.ssl==pg.Ssl.Disable{
+return err(pg.Err.Auth("channel binding is required, which needs TLS"))
+}
 let sock=match net.connect_within(o.host,o.port,o.timeout){
 ok(c)=>c.with_timeout(o.timeout)
 err(e)=>return err(pg.Err.Net(e))
@@ -2354,6 +2497,27 @@ return err(pg.Err.Proto("the answer to the SSLRequest is neither S nor N"))
 let nonce=if o.nonce.len()>0{o.nonce}else{net.sys_random(18)}
 var c=pg.Conn{c:sock,t:t,core:pg.core(o,nonce),host:o.host,port:o.port,live:true}
 c.core.set_tls(t.is_some())
+match t{
+some(x)=>{
+if binding!=pg.ChannelBinding.Disable{
+match x.tls_server_end_point(){
+some(cb)=>c.core.set_channel_binding("tls-server-end-point",cb)
+none=>{
+if binding==pg.ChannelBinding.Require{
+c.shut()
+return err(pg.Err.Auth("channel binding is required, but the server certificate has no tls-server-end-point hash"))
+}
+}
+}
+}
+}
+none=>{
+if binding==pg.ChannelBinding.Require{
+c.shut()
+return err(pg.Err.Auth("channel binding is required, which needs TLS"))
+}
+}
+}
 c.core.start()
 match c.drive(){
 ok(_)=>ok(c)
@@ -2468,6 +2632,10 @@ ok(sets[0])
 pub fn is_open(self)->Bool{
 self.live and not self.core.is_dead()
 }
+/// Whether this connection authenticated using `SCRAM-SHA-256-PLUS` with TLS channel binding.
+pub fn channel_bound(self)->Bool{
+self.core.channel_bound()
+}
 /// A statement or several, as text (the simple query protocol: no parameters; the values come in text form decoded by type); one `Rows` for each statement.
 pub fn query(mut self,sql:Str)->Res[List[pg.Rows],pg.Err]!net{
 if not self.live{
@@ -2550,7 +2718,7 @@ return err(pg.Err.Param("the transaction had failed and was rolled back"))
 ok(v)
 }
 err(why)=>{
-if self.is_open() and self.in_transaction(){
+if self.is_open()and self.in_transaction(){
 let _undone=self.rollback()
 }
 err(why)
