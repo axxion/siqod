@@ -18,6 +18,9 @@ fn func(text: &str, name: &str) -> String {
         .to_string()
 }
 
+// Without the dead `tag`, `fib` is memoized (9.93 drops the parameter), and no tail loop is left to look at.
+const NOMEMO: &str = "--disable-pass=memoize";
+
 const FIBCALLS: &str = r#"
 fn fib(n: Int, tag: Str) -> Int {
     if n < 2 { n } else { fib(n - 1, tag) + fib(n - 2, tag) }
@@ -35,10 +38,10 @@ fn main() {
 fn fibcalls_dead_arg_and_acc_loop_verified() {
     let dir = common::program("t.sq", FIBCALLS);
     // Verify and convergence with --opt-again.
-    let v = common::siq_in(&dir, &["sir", "t.sq", "--opt=all,tail", "--verify", "--opt-again"]);
+    let v = common::siq_in(&dir, &["sir", "t.sq", "--opt=all,tail", NOMEMO, "--verify", "--opt-again"]);
     assert_eq!(v.status, 0, "verify failed:\n{}\n{}", v.stdout, v.stderr);
     // Check SIR shape: `fib` takes only 1 param (Int), has a loop (only 1 self-call left).
-    let dump = common::siq_in(&dir, &["sir", "t.sq", "--opt=all,tail"]);
+    let dump = common::siq_in(&dir, &["sir", "t.sq", "--opt=all,tail", NOMEMO]);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(dump.status, 0, "{}{}", dump.stdout, dump.stderr);
     let f = func(&lf(&dump.stdout), "fib");
@@ -164,7 +167,7 @@ fn tailmut_is_refused_without_env_and_caught_with_env() {
     let mut cmd = Command::new(common::siq());
     cmd.current_dir(&dir)
         .env("SIQ_ALLOW_VEC_MUTANT", "1")
-        .args(["run", "m.sq", "--opt=all,tail,tailmut"]);
+        .args(["run", "m.sq", "--opt=all,tail,tailmut", NOMEMO]);
     let out = common::output_within(&mut cmd).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));

@@ -94,7 +94,8 @@ fn frame_vector_accesses(b: &[u8]) -> usize {
 
 #[test]
 fn the_accumulators_of_a_loop_stay_in_registers() {
-    let image = |k: usize| match common::build_target_with(&format!("vtile{k}"), &tile_program(k), "linux", &[]) {
+    // `main` gives `n` and `len` as constants; a copy of the loop made for them (9.93) has one guard test less, which the counts below do not expect.
+    let image = |k: usize| match common::build_target_with(&format!("vtile{k}"), &tile_program(k), "linux", &["--disable-pass=clone_args"]) {
         Some(Ok(b)) => b,
         other => panic!("the program does not build: {other:?}"),
     };
