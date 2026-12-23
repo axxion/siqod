@@ -1745,6 +1745,59 @@ Why: an operating system written in Siqod (a plan for one was drafted outside th
 - [x] 9.901 `prop` and `fuzz` made values of library types whose private fields disagreed (outside review, round 15, `OrdMap`). DONE 2026-12-23: `OrdMap`, `deque.Deque`, `heap.Heap`, `bigint.Big`, `decimal.Dec` and `fixint.Bits` up to 64 bits are made, saved, loaded and shrunk as states their calls make; another library struct with private fields is refused by name (`rand.Seeded`, `time.Duration` and `time.Instant`, whose fields may be any, are not). A `heap.Heap` of values with their own `Ord` holds at most one (`selfhost/src/props.sq`; `compiler/tests/prop.rs`). Open: the keys of a generated `Map` or `Set` with their own `Ord` are in the order of their fields.
 - [x] 9.902 Operator impls (outside review, round 15). DONE 2026-12-23: two impls of one operator whose right operands some type fits (a type parameter stands for any) are E0424, and so is an impl for a number on the left whose right operand is a number, a `Str` or a `List`, which no operator ever selects (9.28: the right operand picks the impl, never the result). `selfhost/src/tyctx.sq`; goldens `compiler/tests/diag/e0424_operator_{generic,generic_concrete,builtin}.sq`. The `tensor` topic says which operations return `Res`.
 
+## Release 0.1 gates
+
+The vision does not change: the best language in every environment and on every device, the one an AI writes best for all of them. Proposed promise of 0.1: install it, give it to your model, have it write command-line and server programs, with what they may do and what they promise checked. Grants are not a sandbox, and the cryptography is experimental in 0.1. A gate is closed only when its acceptance test has passed on the frozen release candidate; numbers below are proposals. Boxes of numbers that existed before this section are at the items themselves.
+
+Order: (1) the security and crash fixes, and each of 6.6a2, 6.6h1, V.3a, 9.152 and 9.93 either merged or explicitly deferred; (2) library and speed; (3) the candidate is frozen; (4) the evidence runs on it (9.920, 9.166, 9.922, 9.923); (5) the binaries are built from it. A change to the compiler, the runtime or the library after the freeze runs the affected gates again.
+
+### K1. Security
+
+- 9.899: a dependency without the grant cannot put a replacement of an effect in place that outlives its own call.
+- 9.119: without a grant, a program that `siq mcp` starts gets no files, network or processes.
+- 9.227: a program that reaches the memory or process limit ends with a clear error, on three systems.
+- 9.166: no effect outside the inferred set in 100,000 generated programs.
+- 9.164: a trace shows that `check`, `build` and `fmt` touch only the files they are allowed to.
+- 9.118: grants by folder and by network address are checked at run time on the resolved path and address; the known ways around them have tests.
+- [ ] 9.920 External adversarial review of the candidate, round after round: every finding has a regression test, and the last round leaves no high or critical finding open.
+
+### K2. Correctness and robustness
+
+- [ ] 9.921 Multi-threaded programs under load for one hour with 1, 2 and 8 threads: no crash, and every crash met before has its root cause written down and a test.
+- [ ] 9.922 No wrong code: 100,000 generated programs give the same output under `run`, `build`, `build --no-opt`, `wasm` and `--sim`.
+- [ ] 9.923 Limits: inputs at and beyond the limits of the language end in a diagnostic or a defined error, never in an internal compiler error or a silently wrong result.
+- 2.7c3: the full test suite is green on Windows, Linux, macOS and AArch64 Linux hardware.
+- [ ] 9.924 A server runs for 24 hours under load with flat memory.
+
+### K3. Writing with an AI
+
+- [ ] 9.925 A hard measurement set: at least 40 tasks, half of them of three files or more, that shows a significant difference between at least two models or documentation layouts.
+- 9.206: registered before the run, at least 90 percent first-try success on the set of 9.925 for each of three model families.
+- 7.12: the same tasks in Python and Rust, with first-try success and tokens reported; the target is not to be behind on first tries.
+- [ ] 9.926 The instructions given to an agent list the topics of `siq topic`; a test compares the two lists.
+- [ ] 9.927 Each of the 20 most frequent diagnostic codes carries a `fix:` or says what to do; a test takes the codes from the measured runs.
+- [ ] 9.928 The documentation covers tensors, writing with `std.sqlite` and `parse_int`; the examples compile in the suite.
+- [ ] 9.929 `check`, `fix`, `test` and `build` work end to end from two real MCP clients under the default of 9.119.
+
+### K4. Library and speed for real work
+
+- [ ] 9.930 `Bytes` as a map key, hexadecimal text, a buffer that is consumed from the front and iteration with a cursor: each has a test and a topic example.
+- [ ] 9.931 One interface for TCP and TLS connections: the same server code is tested over both.
+- 9.20: flat storage of plain structs by default, a scan over records at most 1.8 times the Rust time.
+- [ ] 9.932 At least five larger programs under `examples/`, each with tests run by the suite.
+
+### K5. Product
+
+- [ ] 9.933 Binaries and a one-command install: on a clean Windows, Linux and macOS system `siq new` and `siq run` work, with the download and the first start tried as a new user meets them.
+- [ ] 9.934 Version `0.1.0`, a statement of what stays stable and `CHANGELOG.md`, both linked from the README.
+- [ ] 9.935 Platform support tiers: only a target whose tests run is called supported.
+- 9.839: the VS Code extension shows diagnostics, completion and quick fixes.
+- [ ] 9.936 A guide for the first ten minutes; a test runs every command in it.
+- 9.122: the schema of `check --json` is described and tested; an MCP message that starts with a byte-order mark is handled, with a test.
+- [ ] 9.937 The documents agree with the compiler (`windows-arm64`, `std.ui`, `decreases`), and the exit status of `siq selfcheck-ct` follows its findings (verify first).
+- 9.180: the governance and name documents are in the repository.
+- 9.175, 9.172, 9.133, 9.176: a first HTTP package repository: a package is added by name, its digest and signature are checked, the build is locked, and `siq add` is tested end to end.
+
 ## Log
 
 - [x] 9.432 C52 (asked by a game written in Siqod: terrain chunks of 22 to 77 ms must run while a frame is drawn; `par_map` stops the caller, a task shares one thread): `task.spawn_thread(|| T) -> task.Thread[T]` runs a job on a thread of the operating system while the caller goes on. `h.poll() -> Opt[T]` never waits, `h.join() -> T` waits, `h.is_done()`; the result is given once (a second `poll` or `join`, of any copy, is a panic with a message). Audit: `task.sys_thread` (`threads.sq`: `CreateThread`, `clone`, `pthread_create`) already ran a closure on a thread with what it captures shared, so there is no new primitive or extern: `spawn_thread` is that and an `Atomic` flag the thread sets when `f` returns (`poll` is one atomic load, then the join of a thread that is ending). It carries no effect of its own; the effects of `f` (`!e`) go to the caller as for `s.spawn`. The Send rule is the one of `s.spawn` (`ownership.sq` names `task.spawn_thread`: E0466). The closure cannot wait, since it is not a task and nothing could resume it (before the check a closure that called `task.yield_now()` compiled and the job gave a frame as its result): `effects.sq` refuses a wait written in the closure, a function value that waits, a helper that performs `!async`, and a function value whose effects are an effect parameter (a generic wrapper), all as E0488. Limits, all stated in the new sheet `jobs` (`siq topic jobs`; `tasks` points to it, its room was used up): a job is a thread of its own, at most 64 run at once with the `par_*` pool's threads counted (a program that ran `par_map` with `SIQ_THREADS=56` has 8 left), past that `too many threads` ends the program (tested); `SIQ_THREADS=1` does not stop a job; a handle never polled or joined keeps its slot. A `main` that returns with a job still running ends the program at once (status 0, no hang; `--check-leaks` reports the job's frame as a leak). In the interpreter (`siq run`, `siq test`, `--sim`) and on `wasm` `sys_thread` runs the closure at the call, so the job is done when `spawn_thread` returns, `poll` finds the result and the results are the same: under `--sim` the draws the closure makes come in program order (`spawn_thread_sim.sq`, 100 seeds, `--verify` agrees); a frame loop on the interpreter stalls for the job, and the not-done path of `poll` is never taken there. Linux programs that link C libraries (`allow` false in `threads.emit`: one thread for the pool) still start a raw thread for a job: a job there computed and called `getpid` (WSL Ubuntu); no other C call was tried in a job. Tests: `compiler/tests/spawn_thread.rs` (a job that cannot end: 100,000 `poll` give `none` at the default, 1 and 4 threads; one report for two trapping jobs at 1, 4 and 8 threads and on the interpreter; the result given once; four jobs in under 3 times one on 4 cores or more; 70 jobs end with the `too many threads` message; the interpreter), determinism corpus row 23 (`spawn_thread`, `spawn_thread_sim`: interp, no-opt, t7, native at 1, 3, 7, 24 threads, wasm, and Linux with `SIQ_DET_LINUX=1`), `diag/spawn_thread_closure.sq`, `examples/background_worker.sq` (every second frame a job of about 60 ms starts under a 16 ms frame loop). Measured work of a frame, spawn and polls included: 130 to 270 us on Windows over five runs (2 to 4 ms twice in 30 runs, 43 ms once while the machine was busy with other builds), 260 to 330 us on Linux x86-64 (WSL Ubuntu), 150 to 390 us on macOS arm64 (cross-built, run on a Mac); the four jobs of the example are done 100 to 130 ms after the last start. A job of 17 million loop steps takes 61 ms on Windows, 54 ms on Linux, about 80 ms on the Mac. Suites on Windows: expect, native, cli, task, par, fake_threads, sim, std, spec, primitives, externs, examples, spawn_thread, effpoly, effect_ceiling, lock_ceiling, ceiling, claims, corpus, determinism (and determinism with Linux); `siq stdsrc` and `siq topicsrc` regenerated; stage 2 = stage 3 with the pinned seed (selfhost does not use `spawn_thread`). The recorded `cli` files list the example and the new API.
