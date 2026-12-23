@@ -20,6 +20,21 @@ fn ends_well(name: &str, runs: usize) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A copy of a closed socket answers as closed and a second close does not close the socket that got its number.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn a_closed_copy_does_not_touch_a_newer_socket() {
+    ends_well("reuse", 3);
+}
+
+/// A socket closed from a job on another thread while the only other thread waits for it in a poll: the close waits
+/// for the poll and the waiter gets a closed error.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn a_socket_closed_from_a_job_ends_the_wait_of_the_other_thread() {
+    ends_well("threadclose", 2);
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 fn a_socket_its_task_closes_is_not_in_a_wait_of_another_thread() {

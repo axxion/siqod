@@ -92,6 +92,25 @@ fn every_call_does_the_same_on_the_disk_and_in_memory() {
     assert!(std::fs::read_dir(&mem).unwrap().next().is_none(), "the memory file system wrote to the disk");
 }
 
+/// Reading and writing a file while another thread closes its copy: every call finishes on the file that was opened
+/// or gets "the file is closed", and a file that got the old number is never touched.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn a_call_that_runs_while_another_thread_closes_the_file_never_uses_the_old_handle() {
+    let dir = common::scratch("fsh-close-race");
+    let src = std::fs::read_to_string(common::root().join("compiler/tests/fs_handles/close_race.sq")).unwrap();
+    std::fs::write(dir.join("close_race.sq"), src).unwrap();
+    let exe = dir.join(format!("race{EXE}"));
+    let o = common::siq_in(&dir, &["build", "close_race.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(&dir);
+    let o = common::output_within(&mut cmd).unwrap();
+    assert_eq!((o.status.code(), common::text(&o.stdout), common::text(&o.stderr)), (Some(0), "ok
+".into(), String::new()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `siq run` builds a program that opens files and runs it (9.541). Held to directories (`siq mcp`) or with `SIQ_RUN_INTERPRETER` the
 /// interpreter keeps the program and has open files too (F-08a): inside the directories they open, outside them the gate refuses the open.
 #[test]

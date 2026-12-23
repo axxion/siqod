@@ -479,7 +479,7 @@ err(e)=>failure=some(e)
 if failure.is_none() and not f.mem{
 // By the open file, so that a name swapped meanwhile is not touched. A file system without permission bits may refuse: the file then
 // keeps 0600, which is the safe side.
-let _mode=fs.sys_fmode(f.fd.get(),want)
+let _mode=fs.sys_fmode(f.fd.read(|c|c.fd),want)
 }
 if failure.is_none(){
 // The full flush: on macOS and iOS `fsync` leaves the data in the drive's cache and `write_atomic` promises it is on the disk (9.547).
@@ -1822,7 +1822,7 @@ End(Int)
 /// An open file. Copies are the same open file (one position, one close); the position is for one task at a time: tasks that share a file use `read_at`
 /// and `write_at`, which do not touch it. There is no closing when the last copy goes away: `close()` it, or open it in `with f { }`.
 pub struct File{
-priv fd:Shared[Int]
+priv fd:Shared[fs.FdCell]
 priv path:Str
 priv bits:Int
 priv pos:Shared[Int]
@@ -1902,7 +1902,7 @@ m.set_perm(name,if o.private{384}else{420})
 fs.put(own m)
 return match failure{
 some(e)=>err(e)
-none=>ok(fs.File{fd:Shared.new(0),path:path,bits:bits,pos:Shared.new(0),mem:true,lk:Shared.new(owner<<20)})
+none=>ok(fs.File{fd:Shared.new(fs.FdCell{fd:0,users:0,closing:false}),path:path,bits:bits,pos:Shared.new(0),mem:true,lk:Shared.new(owner<<20)})
 }
 }
 let(status,fd)=fs.sys_fopen(path,bits)
@@ -1927,7 +1927,7 @@ let _c=fs.sys_fclose(fd)
 return err(if probe==1021{fs.Err.Other(path,"is a directory")}else{fs.hfailure(probe,path)})
 }
 }
-ok(fs.File{fd:Shared.new(fd),path:path,bits:bits,pos:Shared.new(0),mem:false,lk:Shared.new(0)})
+ok(fs.File{fd:Shared.new(fs.FdCell{fd:fd,users:0,closing:false}),path:path,bits:bits,pos:Shared.new(0),mem:false,lk:Shared.new(0)})
 }
 /// `count` bytes of the file `path` from `offset` (fewer at the end of the file), without keeping it open.
 pub fn read_range(path:Str,offset:Int,count:Int)->Res[Bytes,fs.Err]!fs{
@@ -1988,6 +1988,14 @@ some(e)=>err(e)
 none=>ok(())
 }
 }
+// The handle of a file and the calls that are running on it, shared by the copies.
+struct FdCell{
+// -1 once the system has the handle back.
+fd:Int
+users:Int
+// `close` was called while a call was running: the last of them gives the handle back.
+closing:Bool
+}
 impl fs.File{
 /// The path the file was opened with.
 pub fn path(self)->Str{
@@ -1995,12 +2003,42 @@ self.path
 }
 /// Whether `close` has not been called on it.
 pub fn is_open(self)->Bool{
-self.fd.get()>=0
+self.fd.read(|c|c.fd>=0 and not c.closing)
 }
 // The handle, or the error of a closed file.
 fn live(self)->Res[Int,fs.Err]{
-let fd=self.fd.get()
+let fd=self.fd.read(|c|if c.closing{-1}else{c.fd})
 if fd<0{err(fs.Err.Other(self.path,"the file is closed"))}else{ok(fd)}
+}
+// Runs `f` with the handle, which the system does not get back while it runs: a call after `close` fails and never hands the
+// old number to the system. No lock is held during the call, so calls run at the same time and `close` never waits.
+fn with_fd[U,e](self,f:|Int|->Res[U,fs.Err]!e)->Res[U,fs.Err]!fs!e{
+let fd=self.fd.modify(|c|{
+if c.fd<0 or c.closing{
+return(c,-1)
+}
+var n=c
+n.users+=1
+(n,c.fd)
+})
+if fd<0{
+return err(fs.Err.Other(self.path,"the file is closed"))
+}
+let r=f(fd)
+let last=self.fd.modify(|c|{
+var n=c
+n.users-=1
+if n.users==0 and n.closing{
+n.fd=-1
+return(n,c.fd)
+}
+(n,-1)
+})
+if last>=0{
+// (what the system says about it has nobody to go to: `close` has returned)
+let _c=fs.close_fd(last)
+}
+r
 }
 fn need(self,bit:Int,why:Str)->Res[Int,fs.Err]{
 let fd=self.live()?
@@ -2098,30 +2136,39 @@ ok(())
 }
 /// The length of the file in bytes.
 pub fn len(self)->Res[Int,fs.Err]!fs{
-let fd=self.live()?
 if self.mem{
+let _fd=self.live()?
 return ok(self.mem_data()?.len())
 }
+self.with_fd(|fd|{
 let n=fs.sys_fsize(fd)
 if n<0{
 return err(fs.hfailure(-n,self.path))
 }
 ok(n)
+})
 }
 /// Up to `count` bytes from `offset`, fewer only at the end of the file (empty at or past it). The position does not move, and tasks may call it
 /// on one file at the same time (`pread`).
 pub fn read_at(self,offset:Int,count:Int)->Res[Bytes,fs.Err]!fs{
-let fd=self.need(1,"the file is not open for reading")?
+if self.mem{
+let _fd=self.need(1,"the file is not open for reading")?
 if offset<0 or count<0{
 return err(fs.Err.Other(self.path,"negative offset or count"))
 }
-if self.mem{
 let data=self.mem_data()?
 if offset>=data.len()or count==0{
 return ok(Bytes.of([]))
 }
 let left=data.len()-offset
 return ok(data[offset..offset+(if count<left{count}else{left})])
+}
+self.with_fd(|fd|{
+if(self.bits&1)==0{
+return err(fs.Err.Other(self.path,"the file is not open for reading"))
+}
+if offset<0 or count<0{
+return err(fs.Err.Other(self.path,"negative offset or count"))
 }
 var want=count
 if want>fs.CHUNK{
@@ -2142,6 +2189,7 @@ if status!=0{
 return err(fs.hfailure(status,self.path))
 }
 ok(data)
+})
 }
 /// Up to `count` bytes from the position, which moves past them (empty at the end of the file).
 pub fn read(self,count:Int)->Res[Bytes,fs.Err]!fs{
@@ -2202,7 +2250,8 @@ self.pos.get()
 /// Writes all of `data` at `offset` (zeros fill a gap past the end, which grows the file; sparse where the system makes holes). The position does not
 /// move. A file opened with `append` writes only at the end: `write_at` on it is an error.
 pub fn write_at(self,offset:Int,data:Bytes)->Res[(),fs.Err]!fs{
-let fd=self.live()?
+if self.mem{
+let _fd=self.live()?
 if(self.bits&4)!=0{
 return err(fs.Err.Other(self.path,"write_at on a file opened for appending"))
 }
@@ -2212,10 +2261,20 @@ return err(fs.Err.Other(self.path,"the file is not open for writing"))
 if offset<0{
 return err(fs.Err.Other(self.path,"negative offset"))
 }
-if self.mem{
 return self.mem_write(offset,data)
 }
+self.with_fd(|fd|{
+if(self.bits&4)!=0{
+return err(fs.Err.Other(self.path,"write_at on a file opened for appending"))
+}
+if(self.bits&2)==0{
+return err(fs.Err.Other(self.path,"the file is not open for writing"))
+}
+if offset<0{
+return err(fs.Err.Other(self.path,"negative offset"))
+}
 fs.done(fs.sys_fpwrite(fd,offset,data),self.path)
+})
 }
 // A write in a file of the memory file system.
 fn mem_write(self,offset:Int,data:Bytes)->Res[(),fs.Err]{
@@ -2223,12 +2282,23 @@ self.mem_change(0,offset,data)
 }
 /// Writes all of `data` at the position, which moves past it (a file opened with `append` writes at its end).
 pub fn write(self,data:Bytes)->Res[(),fs.Err]!fs{
-let fd=self.need(6,"the file is not open for writing")?
-if(self.bits&4)!=0{
 if self.mem{
+let _fd=self.need(6,"the file is not open for writing")?
+if(self.bits&4)!=0{
 return self.mem_change(1,0,data)
 }
-return fs.done(fs.sys_fpwrite(fd,-1,data),self.path)
+let at=self.pos.get()
+self.write_at(at,data)?
+self.pos.set(at+data.len())
+return ok(())
+}
+if(self.bits&4)!=0{
+return self.with_fd(|fd|{
+if(self.bits&6)==0{
+return err(fs.Err.Other(self.path,"the file is not open for writing"))
+}
+fs.done(fs.sys_fpwrite(fd,-1,data),self.path)
+})
 }
 let at=self.pos.get()
 self.write_at(at,data)?
@@ -2248,41 +2318,47 @@ ok(())
 /// the topic `files`: Linux and Windows hand the data to the device (a device that lies about its cache is not helped), macOS `fsync` hands it to the
 /// drive and the drive may still hold it (`sync_full`). A failure is not to be retried: the data of that call may be gone (a program treats the first failure as fatal).
 pub fn sync(self)->Res[(),fs.Err]!fs{
-let fd=self.live()?
 if self.mem{
+let _fd=self.live()?
 return self.mem_sync()
 }
+self.with_fd(|fd|{
 if(self.bits&6)==0{
 return ok(())
 }
 fs.done(fs.sys_ffsync(fd,0),self.path)
+})
 }
 /// `sync` that may leave out what is not needed to read the data again, the modification time first of all: `fdatasync` on Linux (a write that does not
 /// change the size of the file costs one device flush less: 30 percent less time for 4 KiB overwrites in a file of its final size, measured on ext4);
 /// where the system has one call (Windows, macOS) it is `sync`.
 pub fn sync_data(self)->Res[(),fs.Err]!fs{
-let fd=self.live()?
 if self.mem{
+let _fd=self.live()?
 return self.mem_sync()
 }
+self.with_fd(|fd|{
 if(self.bits&6)==0{
 return ok(())
 }
 fs.done(fs.sys_ffsync(fd,1),self.path)
+})
 }
 /// `sync` for a drive with a volatile cache: on macOS the call `fcntl(F_FULLFSYNC)` that `fsync` is not (SQLite's `PRAGMA fullfsync`, which its own page calls
 /// slow and not recommended: an option, not the default); a file system that refuses that request gets `fsync` instead. On every other system this is `sync`
 /// (`fsync` on Linux hands the data to the device, `FlushFileBuffers` on Windows). `F_BARRIERFSYNC` is never used.
 pub fn sync_full(self)->Res[(),fs.Err]!fs{
-let fd=self.live()?
 if self.mem{
+let _fd=self.live()?
 return self.mem_sync()
 }
+self.with_fd(|fd|{
 if(self.bits&6)==0{
 return ok(())
 }
 let mode=if Int.os_macos(){2}else{0}
 fs.done(fs.sys_ffsync(fd,mode),self.path)
+})
 }
 // `sync` of a file of the memory file system: what was written is durable now (recorded), unless a fault says otherwise.
 fn mem_sync(self)->Res[(),fs.Err]!fs{
@@ -2294,18 +2370,39 @@ fs.mem_sync_path(self.path)
 /// Cuts the file to `size` bytes or grows it with zeros (a hole where the system has them). The position does not move.
 /// A handle opened with `append` and not `write` may not change the size: `Other` (`the file is not open for writing (not for appending)`) on every system; with `write` and `append` it cuts and grows (Windows opens such a handle with the right to write as well as to append: SetEndOfFile is denied without it).
 pub fn set_len(self,size:Int)->Res[(),fs.Err]!fs{
-let fd=self.need(2,"the file is not open for writing (not for appending)")?
+if self.mem{
+let _fd=self.need(2,"the file is not open for writing (not for appending)")?
 if size<0{
 return err(fs.Err.Other(self.path,"negative size"))
 }
-if self.mem{
 return self.mem_change(2,size,Bytes.of([]))
 }
+self.with_fd(|fd|{
+if(self.bits&2)==0{
+return err(fs.Err.Other(self.path,"the file is not open for writing (not for appending)"))
+}
+if size<0{
+return err(fs.Err.Other(self.path,"negative size"))
+}
 fs.done(fs.sys_fset_len(fd,size),self.path)
+})
 }
 /// Closes the file (for every copy of it); closing it again does nothing. An error is what the system says when it cannot finish writing.
+/// A call of another task that is running on the file finishes first: `close` does not wait for it (a read of a pipe may never
+/// return), the file is closed for every later call, and the system gets the handle back when the running call ends.
 pub fn close(self)->Res[(),fs.Err]!fs{
-let fd=self.fd.modify(|f|(-1,f))
+let fd=self.fd.modify(|c|{
+if c.fd<0 or c.closing{
+return(c,-1)
+}
+var n=c
+if c.users>0{
+n.closing=true
+return(n,-1)
+}
+n.fd=-1
+(n,c.fd)
+})
 if fd<0{
 return ok(())
 }
@@ -2595,9 +2692,12 @@ fn busy(self,mode:Int,start:Int,len:Int)->Res[Bool,fs.Err]!fs{
 if self.mem{
 return ok(self.mem_range(mode,start,len)!=0)
 }
-let fd=self.fd.get()
 if(self.lk.get()&8)==0{
-let st=fs.sys_lockrange(fd,mode,start,len)
+let r=self.with_fd(|fd|ok(fs.sys_lockrange(fd,mode,start,len)))
+let st=match r{
+ok(n)=>n
+err(_)=>return err(fs.Err.Other(self.path,"the file is closed"))
+}
 if st==0{
 return ok(false)
 }
@@ -2613,7 +2713,7 @@ return err(fs.hfailure(st,self.path))
 // a system without open file description locks: this handle goes on with the classic ones
 let _o=self.lk.modify(|v|(v|8,v))
 }
-self.classic_range(fd,mode,start,len)
+self.with_fd(|fd|self.classic_range(fd,mode,start,len))
 }
 // The same request on the classic locks: a part of the file that the levels use at a time (or several, to let go), through the table of the process.
 fn classic_range(self,fd:Int,mode:Int,start:Int,len:Int)->Res[Bool,fs.Err]!fs{
@@ -3011,7 +3111,7 @@ return ok((1,st.size))
 match fs.open(path){
 ok(f)=>{
 let n=f.len()
-let ident=fs.sys_fident(f.fd.get(),0)
+let ident=fs.sys_fident(f.fd.read(|c|c.fd),0)
 let _c=f.close()
 match n{
 // The interpreter's open files are not the system's: nothing of the system can map them (`hostfile.NO_IDENTITY`).

@@ -140,6 +140,7 @@ task.FailHandle{id:h.id}
 }
 /// Whether a task of the scope has failed.
 pub fn failed(self)->Bool{
+let _open=self.s.failures()
 not self.errs.read(|v|v.is_empty())
 }
 }
@@ -156,6 +157,11 @@ impl task.Scope{
 /// How many tasks of this scope have failed so far (only a scope of `task.supervise` or one inside a task of it has any).
 pub fn failures(self)->Int{
 let st=task.sys_state()
+if st.open[self.id]<0{
+task.sys_put(own st)
+task.sys_fail("a scope that has ended was used: a task.Scope cannot be used after its task.scope returned")
+return 0
+}
 let n=st.lost[self.id]
 task.sys_put(own st)
 n
@@ -170,6 +176,7 @@ task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)),fa
 }
 /// Stops every task started in this scope (see `Handle.cancel`).
 pub fn cancel(self){
+let _open=self.failures()
 task.sys_cancel_scope(self.id)
 }
 /// Starts `f` as a task of a data-parallel helper: it may run on the threads of the pool.
@@ -1068,6 +1075,28 @@ out.push(0)
 }
 out
 }
+// Removes from `all` one copy of each entry of `gone` (the sockets a poll added to `polled`).
+fn polled_remove(all:List[Int],gone:List[Int])->List[Int]{
+// One thread polls as a rule, and then all there is in the list is its own.
+if all.len()==gone.len(){
+return []
+}
+var out=all
+for x in gone{
+var at=-1
+var i=0
+while i<out.len(){
+if at<0 and out[i]==x{
+at=i
+}
+i+=1
+}
+if at>=0{
+let _r=out.remove(at)
+}
+}
+out
+}
 /// The scheduler, taken out of its word (a fresh one the first time); no other thread has it until
 /// `sys_put`.
 fn sys_state()->task.Sched{
@@ -1541,7 +1570,7 @@ ms=0
 var woke:List[Int]=[]
 // The waits that are ready: the places in the lists of sockets (none of them is moved until the tasks are taken out).
 var ready:List[Int]=[]
-let others=st.started>0
+let others=st.started>0 or task.sys_any_thread()!=0
 // The sockets that told (`socket * 4`, 1 to read, 2 to write), when they are waited for with epoll.
 var events:List[Int]=[]
 if st.epmode and st.io.len()<task.EP_LEAVE{
@@ -1574,7 +1603,7 @@ sockets.push(st.sockets[i])
 tasks.push(st.io[i])
 }
 if others{
-st.polled=sockets
+st.polled=st.polled+sockets
 }
 st.running+=1
 task.sys_put(own st)
@@ -1592,7 +1621,9 @@ task.pause(ms*1000000)
 }
 st=task.sys_state()
 st.running-=1
-st.polled=[]
+if others{
+st.polled=task.polled_remove(st.polled,sockets)
+}
 for k in 0..ready_tasks.len(){
 // The same task waiting for the same socket: one that waits for another now (it was woken, and waits
 // again, while this thread polled) is not ready because of this poll.
@@ -3004,9 +3035,21 @@ task.waited(w0)
 task.pause(slice*1000000)
 }
 }else{
+// Held in `polled` while the system waits for them, so that a `close` on another thread waits too.
+let shared=task.sys_any_thread()!=0
+if shared{
+var st=task.sys_state()
+st.polled=st.polled+d.sockets
+task.sys_put(own st)
+}
 let w0=task.wait_start()
 let told=task.sys_poll(d.sockets,slice)
 task.waited(w0)
+if shared{
+var st=task.sys_state()
+st.polled=task.polled_remove(st.polled,d.sockets)
+task.sys_put(own st)
+}
 if not told.is_empty(){
 return
 }
@@ -3095,6 +3138,9 @@ fn sys_spawn_site()->Int
 /// Stores the running task's spawn site in this thread's block and returns the previous value.
 @intrinsic
 fn sys_set_spawn(site:Int)->Int
+/// The identity of a `Shared` cell: its address natively (and in wasm), its cell number in the interpreter; unique while a copy is alive.
+@intrinsic
+pub(pkg) fn sys_cell_id[T](value:T)->Int
 /// Moves a value into a word: the word holds its reference until `sys_unbox` takes it back.
 @intrinsic
 fn sys_box[T](value:T)->Int
@@ -3167,6 +3213,9 @@ fn sys_threads_set()->Int
 /// on `wasm`, `freestanding` and Android.
 @intrinsic
 pub(pkg) fn sys_threads()->Int
+/// 1 once any thread of the operating system was started (a pool, a job of `spawn_thread`), else 0.
+@intrinsic
+fn sys_any_thread()->Int
 /// The running thread: 0 for the main one, else the thread's slot plus 1 (at most 64).
 @intrinsic
 fn sys_worker()->Int

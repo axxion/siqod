@@ -573,6 +573,36 @@ fn a_handle_of_a_fake_network_kept_after_its_block_is_not_followed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A handle of one `net.fake` used while another network is installed is not followed into the newer network's
+/// connection or listener of the same number.
+#[test]
+fn a_handle_of_one_fake_network_does_not_reach_another_network() {
+    let want = r#"port 0 7001
+accept true
+oldwrite true
+b ok("B:q")
+b2 ok("B:r")
+done
+"#;
+    let o = siq_in(&sim_dir(), &["run", "fake_owner.sq"]);
+    assert_eq!((o.status, o.stdout.as_str()), (0, want), "{}", o.stderr);
+    let dir = common::scratch("fake_owner_net");
+    let exe = dir.join(if cfg!(windows) { "fake_owner.exe" } else { "fake_owner" });
+    let b = siq_in(&sim_dir(), &["build", "fake_owner.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(b.status, 0, "{}{}", b.stdout, b.stderr);
+    let r = run_cmd(&exe, &[]);
+    assert_eq!((r.status, r.stdout.as_str()), (0, want), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same for a network installed inside another, and a `close` made under the inner one does not stand for the close.
+#[test]
+fn a_handle_of_an_outer_fake_network_does_not_reach_an_inner_one() {
+    let want = "outer accepts inner: false\ninner reads ok(some(\"x\"))\nouter reads ok(some(\"y\"))\nend seen ok(none)\nclosed listener refuses true\n";
+    let o = siq_in(&sim_dir(), &["run", "fake_nested.sq"]);
+    assert_eq!((o.status, o.stdout.as_str()), (0, want), "{}", o.stderr);
+}
+
 /// In a module for wasm the word of `io`'s fake and the cancel flag of the tasks were one: cancelling a task dropped `with io = ..`, and
 /// the program read the real standard input.
 #[test]
