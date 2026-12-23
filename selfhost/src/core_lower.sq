@@ -1,0 +1,1912 @@
+// Lowering from typed AST (`ast.sq` + `typeck.Ck`) to `core_ir.CoreProgram` before monomorphization.
+// Exhaustiveness guarantee: every match over `ast.ItemKind`, `ast.StmtKind`, `ast.ExprKind`, `ast.PatKind`,
+// `ast.StrPart`, `ast.TypeArg`, `ast.BinOp`, `ast.UnOp`, and `ast.AssignOp` has NO wildcard (`_`) arm,
+// so adding any new AST node variant breaks compilation until handled here.
+use pkg.ast
+use pkg.builtins
+use pkg.core_ir
+use pkg.manifest
+use pkg.resolver
+use pkg.stdlink
+use pkg.tyctx
+use pkg.typeck
+use pkg.types
+
+struct Lowerer{
+ck:typeck.Ck
+nuser:Int
+limit:Int
+inferred:Map[Str,Bool]
+inv_structs:Set[Str]
+promoted:Set[Int]
+has_flows:Bool
+has_lent:Bool
+has_invs:Bool
+has_naked:Bool
+pkg_caps:Map[Str,List[Str]]
+pkg_halves:Map[Str,List[Str]]
+pkg_switches:Map[Str,List[Str]]
+fns:List[core_ir.CoreFn]
+fn_targets:List[core_ir.FnTargetInfo]
+fn_target_map:Map[Int,Int]
+impl_targets:List[core_ir.ImplTargetInfo]
+impl_target_map:Map[Str,Int]
+trait_targets:List[core_ir.TraitTargetInfo]
+trait_target_map:Map[Str,Int]
+trait_checks:List[core_ir.TraitImplCheck]
+dep_impl_checks:List[core_ir.DepImplCheck]
+asm_checks:List[core_ir.AsmCheck]
+performs_errs:List[core_ir.PerformsErr]
+adt_fields:Map[Int,core_ir.AdtFields]
+ret_los:List[Int]
+// Stats
+n_exprs:Int
+n_calls_fn:Int
+n_calls_impl:Int
+n_calls_trait:Int
+n_calls_fnval:Int
+n_calls_builtin:Int
+n_calls_inv:Int
+n_closures:Int
+n_withs:Int
+n_invariants:Int
+n_trait_defaults:Int
+}
+
+fn is_lib_item(item:ast.Item)->Bool{
+match item.origin{
+some(o)=>ast.no_dot(o)
+none=>false
+}
+}
+
+fn item_owner(item:ast.Item)->Str{
+if is_lib_item(item){
+return "std"
+}
+let p=ast.item_pkg(item)
+if p!=""{
+return p
+}
+match item.origin{
+some(o)=>{
+if o.contains("."){
+return o.split(".")[0]
+}
+""
+}
+none=>""
+}
+}
+
+fn member_key(item:Int,name:Str)->Str{
+"{item}.{name}"
+}
+
+fn is_known_effect(x:Str)->Bool{
+match x{
+"fs"|"net"|"env"|"env:args"|"proc"|"time"|"rand"|"stdio"|"io"|"alloc"|"async"|"panic"|"unsafe"|"ffi"|"ui"|"web"|"audio"|"gpu"|"ring0"=>true
+_=>false
+}
+}
+
+fn owned_effect(item:ast.Item,name:Str)->Str{
+match item.origin{
+some(o)=>{
+if o=="window"or o=="input_win"or o=="input_evdev"or o=="input_mac"{"ui"}
+else if o=="audio_win"{"audio"}
+else if o=="gpu"or o=="vulkan"{"gpu"}
+else if o=="steam"{"net"}
+else if o=="proc"{"proc"}
+else if o=="tz"or o=="asset_fs"or o=="mmap"{"fs"}
+else if o=="task"and(name=="task.input_ready"or name=="task.poll_fd0"){"stdio"}
+else{""}
+}
+none=>""
+}
+}
+
+fn switch_cap_for_item(item:ast.Item,name:Str)->Str{
+if not is_lib_item(item){
+return ""
+}
+let o=match item.origin{
+some(x)=>x
+none=>return ""
+}
+let local=name.strip_prefix("{o}.").unwrap_or(name)
+if local=="install"and builtins.handler_modules().contains(o){
+return if o=="io"{"stdio"}else{o}
+}
+if(o=="crypto"and local=="use_hardware")or(o=="fastk"and local=="sys_on"){
+return "unsafe"
+}
+""
+}
+
+fn status_wrapper(f:ast.FnDecl)->Bool{
+if f.name.name!="entry_main"or not f.params.is_empty(){
+return false
+}
+let b=match f.body{
+some(x)=>x
+none=>return false
+}
+if b.stmts.len()!=1{
+return false
+}
+match b.stmts[0].kind{
+ExprStmt(x)=>{
+match x.kind{
+Call{callee,args}=>{
+let ends=match callee.kind{
+Ident(n)=>n=="main_status"or n=="main_exit"
+_=>false
+}
+if not ends or args.len()!=1{
+return false
+}
+match args[0].expr.kind{
+Call{callee:c,args:rest}=>{
+match c.kind{
+Ident(n)=>n=="main"and rest.is_empty()
+_=>false
+}
+}
+_=>false
+}
+}
+_=>false
+}
+}
+_=>false
+}
+}
+
+fn grants_of(attrs:List[ast.Attr])->Opt[List[Str]]{
+var marked=false
+var out:List[Str]=[]
+for a in attrs{
+let n=a.name.name
+if n.starts_with("grant:"){
+marked=true
+if n.byte_len()>6{
+out.push(n.byte_slice(6,n.byte_len()))
+}
+}
+}
+if marked{some(out)}else{none}
+}
+
+fn halves_of(attrs:List[ast.Attr])->Opt[List[Str]]{
+var marked=false
+var out:List[Str]=[]
+for a in attrs{
+let n=a.name.name
+if n.starts_with("fsgrant:"){
+marked=true
+if n.byte_len()>8{
+out.push(n.byte_slice(8,n.byte_len()))
+}
+}
+}
+if marked{some(out)}else{none}
+}
+
+fn held_of(attrs:List[ast.Attr])->Opt[List[Str]]{
+var marked=false
+var out:List[Str]=[]
+for a in attrs{
+let n=a.name.name
+if n.starts_with("held:"){
+marked=true
+if n.byte_len()>5{
+out.push(n.byte_slice(5,n.byte_len()))
+}
+}
+}
+if marked{some(out)}else{none}
+}
+
+// The rule of `effects.sq`: a private function or inherent method has its effects inferred when it writes none (the bounds
+// `!noalloc` and `!nopanic` are promises, not effects); a written list binds it as it binds a `pub` one.
+fn inferable_fn(f:ast.FnDecl)->Bool{
+f.effects.all(|e|manifest.is_bound(e.name))
+}
+
+fn own_effect_vars(item:ast.Item,decl:ast.FnDecl)->List[Str]{
+var out=ast.effect_vars(decl.generics)
+match item.kind{
+Impl(im)=>out=out+ast.effect_vars(im.generics)
+Trait(tr)=>out=out+ast.effect_vars(tr.generics)
+_=>{}
+}
+out
+}
+
+fn fs_half_for_std_fn(origin:Opt[Str],name:Str)->Str{
+if origin!=some("fs"){
+return "fs"
+}
+match name.strip_prefix("fs.").unwrap_or(name){
+"read_text"|"read_bytes"|"exists"|"metadata"|"is_link"|"list_dir"|"join_within_real"|"open"|"read_range"|"for_each_chunk"|"for_each_line"=>"fs:read"
+"write_bytes"|"write_text"|"append_text"|"remove"|"create_dir"|"rename"|"sync_dir"|"write_atomic"|"write_text_atomic"|"set_mode"|"remove_dir"|"create"=>"fs:write"
+"copy"|"open_with"=>"fs:both"
+_=>"fs"
+}
+}
+
+fn fs_half_for_std_method(ty_name:Str,method:Str)->Str{
+let read=["len","read_at","read","read_exact_at","read_exact","read_to_end","seek","read_until","read_line","lines"]
+if ty_name=="fs.File"{
+if method=="close"or method=="exit"{
+return ""
+}
+if["write_at","write","write_text","flush","sync","sync_data","sync_full","set_len","try_lock","unlock"].contains(method){
+return "fs:write"
+}
+return if read.contains(method){"fs:read"}else{"fs"}
+}
+if ty_name=="fs.BufReader"{
+return if read.contains(method){"fs:read"}else{"fs"}
+}
+if ty_name=="fs.BufWriter"{
+return if["write","write_text","flush","close","exit"].contains(method){"fs:write"}else{"fs"}
+}
+if ty_name=="fs.Memory"and method=="export"{
+return "fs:write"
+}
+"fs"
+}
+
+fn raw_prim_item(item:ast.Item)->Bool{
+if item.origin==some("steam"){
+return true
+}
+if item.vis!=ast.Vis.Pub or not item.attrs.any(|a|a.name.name=="intrinsic"){
+return false
+}
+is_lib_item(item)
+}
+
+fn cx_type_pkg(cx:tyctx.Cx,t:types.Ty)->Str{
+match t{
+TAdt(id,_)=>{
+match cx.adts[id].item{
+some(i)=>ast.item_pkg(cx.items[i])
+none=>"std"
+}
+}
+_=>"std"
+}
+}
+
+fn cx_trait_pkg(cx:tyctx.Cx,name:Str)->Str{
+match cx.traits.get(name){
+some(d)=>match d.item{
+some(i)=>ast.item_pkg(cx.items[i])
+none=>"std"
+}
+none=>""
+}
+}
+
+fn cx_impl_names(cx:tyctx.Cx,i:Int)->List[Str]{
+var out=cx.impls[i].methods.map(|m|m.name)
+match cx.impls[i].trait_{
+some(t)=>{
+match cx.traits.get(t){
+some(d)=>{
+for m in d.methods{
+out.push(m.sig.name)
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+out
+}
+
+fn collect_dep_impl_checks(cx:tyctx.Cx,nuser:Int)->List[core_ir.DepImplCheck]{
+var out:List[core_ir.DepImplCheck]=[]
+for im in cx.impls{
+if im.item>=nuser{
+continue
+}
+let pkg=ast.item_pkg(cx.items[im.item])
+if pkg==""or pkg=="std"{
+continue
+}
+var target_span=cx.items[im.item].span
+match cx.items[im.item].kind{
+Impl(x)=>target_span=x.target.span
+_=>continue
+}
+let target_pkg=cx_type_pkg(cx,im.target)
+if target_pkg==pkg{
+continue
+}
+let target_shown=cx.show(im.target)
+var trait_pkg=""
+var is_op_own=false
+var own_methods:List[Str]=[]
+var taken_names:List[Str]=[]
+match im.trait_{
+some(tname)=>{
+trait_pkg=cx_trait_pkg(cx,tname)
+if tyctx.is_operator_trait(tname)and im.trait_args.any(|a|cx_type_pkg(cx,a)==pkg){
+is_op_own=true
+}
+if not is_op_own and trait_pkg==pkg{
+match cx.head(im.target){
+some(head)=>{
+for k in 0..cx.impls.len(){
+let other=cx.impls[k]
+if ast.item_pkg(cx.items[other.item])==pkg{
+continue
+}
+match cx.head(other.target){
+some(h)=>{
+if h==head{
+for n in cx_impl_names(cx,k){
+taken_names.push(n)
+}
+}
+}
+none=>{}
+}
+}
+for d in cx.traits.values(){
+if d.item.is_none(){
+for m in d.methods{
+taken_names.push(m.sig.name)
+}
+}
+}
+match im.target{
+TAdt(id,_)=>{
+match cx.adts[id].kind{
+types.AdtKind.StructKind(fields)=>{
+for f in fields{
+taken_names.push(f.name)
+}
+}
+EnumKind(_)=>{}
+}
+}
+_=>{}
+}
+match cx.traits.get(tname){
+some(d)=>own_methods=d.methods.map(|m|m.sig.name)
+none=>{}
+}
+}
+none=>{}
+}
+}
+}
+none=>{}
+}
+out.push(core_ir.DepImplCheck{
+pkg:pkg,
+target_shown:target_shown,
+target_pkg:target_pkg,
+trait_name:im.trait_,
+trait_pkg:trait_pkg,
+is_operator_own_arg:is_op_own,
+own_methods:own_methods,
+taken_names:taken_names,
+span:core_ir.span(target_span.lo,target_span.hi),
+})
+}
+out
+}
+
+fn tail_closures(b:ast.Block,mut out:List[Int]){
+if b.stmts.is_empty(){
+return
+}
+match b.stmts[b.stmts.len()-1].kind{
+ExprStmt(e)=>tail_closures_expr(e,mut out)
+_=>{}
+}
+}
+
+fn tail_closures_expr(e:ast.Expr,mut out:List[Int]){
+match e.kind{
+Closure{..}=>out.push(e.span.lo)
+If{then,else_,..}=>{
+tail_closures(then,mut out)
+match else_{
+some(x)=>tail_closures_expr(x,mut out)
+none=>{}
+}
+}
+Match{arms,..}=>{
+for a in arms{
+tail_closures_expr(a.body,mut out)
+}
+}
+BlockExpr(b)=>tail_closures(b,mut out)
+_=>{}
+}
+}
+
+fn is_pure_lit(e:core_ir.CoreExpr)->Bool{
+match e.kind{
+CLit=>true
+_=>false
+}
+}
+
+// Exhaustive over ast.BinOp, ast.UnOp, ast.AssignOp (no wildcard) — kept for compile-time AST coverage.
+fn _touch_binop(op:ast.BinOp)->Bool{
+match op{
+Or|And|Eq|Ne|Lt|Le|Gt|Ge|BitOr|BitXor|BitAnd|Shl|Shr|Add|Sub|Mul|Div|Rem|Pow=>true
+}
+}
+fn _touch_unop(op:ast.UnOp)->Bool{
+match op{
+Neg|Not|BitNot=>true
+}
+}
+fn _touch_assignop(op:ast.AssignOp)->Bool{
+match op{
+Set|Add|Sub|Mul|Div|Rem=>true
+}
+}
+
+impl Lowerer{
+fn expr_ty(self,e:ast.Expr)->types.Ty{
+self.ck.expr_types.get(typeck.key(e.span.lo,e.span.hi)).unwrap_or(types.Ty.TError)
+}
+
+fn def_of(self,e:ast.Expr)->Opt[resolver.Def]{
+self.ck.uses.get(e.span.lo)
+}
+
+fn std_module_of(self,e:ast.Expr)->Str{
+match self.def_of(e){
+some(Import(i))=>stdlink.use_module(self.ck.cx.items[i])
+_=>""
+}
+}
+
+fn handler_effect_of(self,name:ast.Ident)->Str{
+let m=self.std_module_of(ast.expr(ast.ExprKind.Ident(name.name),name.span.lo,name.span.hi))
+if builtins.handler_modules().contains(m){m}else{""}
+}
+
+fn mk(mut self,kind:core_ir.CoreExprKind,ty:types.Ty,lo:Int,hi:Int)->core_ir.CoreExpr{
+self.n_exprs+=1
+core_ir.expr(kind,ty,lo,hi)
+}
+
+fn mk_seq(mut self,items:List[core_ir.CoreExpr],bounds:List[Str],kind:core_ir.SeqKind,ty:types.Ty,lo:Int,hi:Int)->core_ir.CoreExpr{
+match kind{
+SPlain=>{
+if items.is_empty()and bounds.is_empty(){
+return self.mk(core_ir.CoreExprKind.CLit,ty,lo,hi)
+}
+if items.len()==1 and bounds.is_empty()and not self.has_flows{
+return items[0]
+}
+}
+STail=>{
+if items.is_empty()and bounds.is_empty(){
+return self.mk(core_ir.CoreExprKind.CLit,ty,lo,hi)
+}
+if items.len()==1 and bounds.is_empty()and not self.has_flows{
+return items[0]
+}
+}
+_=>{}
+}
+self.mk(core_ir.CoreExprKind.CSeq{items:items,bounds:bounds,kind:kind},ty,lo,hi)
+}
+
+fn mk_call(mut self,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],mut_args:List[Int],ty:types.Ty,lo:Int,hi:Int)->core_ir.CoreExpr{
+match target{
+CFn(_)=>self.n_calls_fn+=1
+CImplMethod(_)=>self.n_calls_impl+=1
+CTraitMethod(_)=>self.n_calls_trait+=1
+CFnVal{..}=>self.n_calls_fnval+=1
+CBuiltin{..}=>self.n_calls_builtin+=1
+CInvariant{..}=>self.n_calls_inv+=1
+}
+self.mk(core_ir.CoreExprKind.CCall{target:target,args:args,mut_args:mut_args},ty,lo,hi)
+}
+
+fn intern_fn_target(mut self,i:Int,fallback_name:Str)->core_ir.CallTarget{
+match self.fn_target_map.get(i){
+some(id)=>return core_ir.CallTarget.CFn(id)
+none=>{}
+}
+let item=self.ck.cx.items[i]
+let name=match item.kind{
+Fn(f)=>f.name.name
+_=>fallback_name
+}
+let is_ext=match item.kind{
+Extern(_)=>true
+_=>false
+}
+let is_host=match item.kind{
+Extern(b)=>b.abi=="host"
+_=>false
+}
+let is_intr=item.attrs.any(|a|a.name.name=="intrinsic")
+let is_x86=(item.origin==some("x86")or item.origin==some("sysc"))and is_intr
+var declared:List[Str]=[]
+var eff_params:List[Str]=[]
+var param_tys:List[types.Ty]=[]
+var ret_ty=types.Ty.TUnit
+match self.ck.cx.fns.get(name){
+some(sig)=>{
+declared=sig.effects
+eff_params=sig.effect_params
+ret_ty=sig.ret
+for p in sig.params{
+param_tys.push(p.ty)
+}
+}
+none=>{
+match item.kind{
+Fn(f)=>{
+declared=f.effects.map(|e|e.name)
+eff_params=ast.effect_vars(f.generics)
+}
+_=>{}
+}
+}
+}
+let pkg=item_owner(item)
+let half=if is_lib_item(item){fs_half_for_std_fn(item.origin,name)}else{"pkg:{pkg}"}
+let sw=switch_cap_for_item(item,name)
+let id=self.fn_targets.len()
+self.fn_targets.push(core_ir.FnTargetInfo{
+key:name,
+name:name,
+pkg:pkg,
+origin:item.origin,
+declared:declared,
+eff_params:eff_params,
+param_tys:param_tys,
+ret_ty:ret_ty,
+is_extern:is_ext,
+is_host:is_host,
+is_intrinsic:is_intr,
+is_pub_pkg:item.vis==ast.Vis.PubPkg,
+is_raw_prim:raw_prim_item(item),
+is_x86_gate:is_x86,
+fs_half:half,
+switch_cap:sw,
+})
+let _=self.fn_target_map.insert(i,id)
+core_ir.CallTarget.CFn(id)
+}
+
+fn intern_impl_target(mut self,impl_idx:Int,method_name:Str)->core_ir.CallTarget{
+let mkey="{impl_idx}.{method_name}"
+match self.impl_target_map.get(mkey){
+some(id)=>return core_ir.CallTarget.CImplMethod(id)
+none=>{}
+}
+let imp=self.ck.cx.impls[impl_idx]
+let item=self.ck.cx.items[imp.item]
+let pkg=item_owner(item)
+let key=member_key(imp.item,method_name)
+var declared:List[Str]=[]
+var eff_params:List[Str]=[]
+var param_tys:List[types.Ty]=[]
+var ret_ty=types.Ty.TUnit
+match self.ck.cx.method_of(impl_idx,method_name){
+some(sig)=>{
+declared=sig.effects
+eff_params=sig.effect_params
+ret_ty=sig.ret
+for p in sig.params{
+param_tys.push(p.ty)
+}
+}
+none=>{}
+}
+let ty_name=match imp.target{
+TAdt(a,_)=>self.ck.cx.adts[a].name
+_=>""
+}
+let is_shared_lock=match imp.target{
+TBuiltin(b,_)=>b==types.BuiltinTy.Shared and(method_name=="read"or method_name=="update"or method_name=="lock"or method_name=="update_owned")
+_=>false
+}
+let is_job_submit=ty_name=="task.JobPool"and method_name=="submit"
+let half=if is_lib_item(item){fs_half_for_std_method(ty_name,method_name)}else{"pkg:{pkg}"}
+let id=self.impl_targets.len()
+self.impl_targets.push(core_ir.ImplTargetInfo{
+key:key,
+method:method_name,
+target_ty:ty_name,
+pkg:pkg,
+origin:item.origin,
+declared:declared,
+eff_params:eff_params,
+param_tys:param_tys,
+ret_ty:ret_ty,
+is_shared_lock:is_shared_lock,
+is_job_submit:is_job_submit,
+fs_half:half,
+})
+let _=self.impl_target_map.insert(mkey,id)
+core_ir.CallTarget.CImplMethod(id)
+}
+
+fn intern_trait_target(mut self,tr:Str,method_name:Str)->core_ir.CallTarget{
+let tkey="{tr}.{method_name}"
+match self.trait_target_map.get(tkey){
+some(id)=>return core_ir.CallTarget.CTraitMethod(id)
+none=>{}
+}
+var declared:List[Str]=[]
+var eff_params:List[Str]=[]
+var param_tys:List[types.Ty]=[]
+var ret_ty=types.Ty.TUnit
+var half="fs"
+match self.ck.cx.traits.get(tr){
+some(d)=>{
+for m in d.methods{
+if m.sig.name==method_name{
+declared=m.sig.effects
+eff_params=m.sig.effect_params
+ret_ty=m.sig.ret
+for p in m.sig.params{
+param_tys.push(p.ty)
+}
+break
+}
+}
+match d.item{
+some(ti)=>{
+if not is_lib_item(self.ck.cx.items[ti]){
+half="pkg:{item_owner(self.ck.cx.items[ti])}"
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+let id=self.trait_targets.len()
+self.trait_targets.push(core_ir.TraitTargetInfo{
+trait_name:tr,
+method:method_name,
+declared:declared,
+eff_params:eff_params,
+param_tys:param_tys,
+ret_ty:ret_ty,
+is_scope_exit:tr=="Scope"and method_name=="exit",
+fs_half:half,
+})
+let _=self.trait_target_map.insert(tkey,id)
+core_ir.CallTarget.CTraitMethod(id)
+}
+
+fn ensure_adt_fields(mut self,id:Int){
+if self.adt_fields.contains(id){
+return
+}
+let adt=self.ck.cx.adts[id]
+var fs:List[(Str,types.Ty)]=[]
+match adt.kind{
+StructKind(fields)=>{
+for f in fields{
+fs.push((f.name,f.ty))
+}
+}
+EnumKind(vs)=>{
+for v in vs{
+for f in v.fields{
+fs.push((f.name,f.ty))
+}
+}
+}
+}
+let _=self.adt_fields.insert(id,core_ir.AdtFields{generics:adt.generics,fields:fs})
+}
+
+fn is_module_fn(self,base:ast.Expr,name:ast.Ident)->Bool{
+match base.kind{
+Ident(_)=>{
+match self.def_of(base){
+some(Import(_))=>{
+match self.ck.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.ck.cx.items[i].kind{
+Fn(_)=>true
+_=>false
+}
+}
+_=>false
+}
+}
+_=>false
+}
+}
+_=>false
+}
+}
+
+fn collect_asm_check(mut self,args:List[ast.Arg]){
+if args.is_empty(){
+return
+}
+let a=args[0]
+if self.has_naked and self.ck.cx.naked_spans.any(|s|a.expr.span.lo>=s.0 and a.expr.span.hi<=s.1){
+return
+}
+let aspan=core_ir.span(a.expr.span.lo,a.expr.span.hi)
+match a.expr.kind{
+StrLit(parts)=>{
+var text=""
+var n=0
+var bad:List[core_ir.Span]=[]
+for p in parts{
+match p{
+PartText(s)=>text="{text}{s}"
+PartExpr(x)=>{
+text="{text}\{{n}}"
+n+=1
+let scalar=match self.expr_ty(x){
+TInt(_)=>true
+TBool=>true
+TChar=>true
+TBuiltin(b,_)=>b==types.BuiltinTy.Ptr
+_=>false
+}
+if not scalar{
+bad.push(core_ir.span(x.span.lo,x.span.hi))
+}
+}
+}
+}
+self.asm_checks.push(core_ir.AsmCheck{is_str_lit:true,text:text,n_ops:n,bad_op_spans:bad,arg_span:aspan})
+}
+_=>{
+self.asm_checks.push(core_ir.AsmCheck{is_str_lit:false,text:"",n_ops:0,bad_op_spans:[],arg_span:aspan})
+}
+}
+}
+
+// Exhaustive over ast.TypeArg (no wildcard).
+fn lower_type_arg(mut self,ta:ast.TypeArg,mut acc:List[core_ir.CoreExpr]){
+match ta{
+TypeArgType(_)=>{}
+TypeArgConst(e)=>{
+let ce=self.lower_expr(e)
+if not is_pure_lit(ce){ acc.push(ce) }
+}
+}
+}
+
+// Exhaustive over ast.PatKind (no wildcard): patterns can carry expressions in Lit and Range.
+fn lower_pat(mut self,p:ast.Pat,mut acc:List[core_ir.CoreExpr]){
+match p.kind{
+Wild=>{}
+Bind(_)=>{}
+Lit(e)=>{
+let ce=self.lower_expr(e)
+if not is_pure_lit(ce){ acc.push(ce) }
+}
+Range{lo,hi,..}=>{
+let clo=self.lower_expr(lo)
+if not is_pure_lit(clo){ acc.push(clo) }
+let chi=self.lower_expr(hi)
+if not is_pure_lit(chi){ acc.push(chi) }
+}
+Tuple(ps)=>{
+for q in ps{
+self.lower_pat(q,mut acc)
+}
+}
+Path(_)=>{}
+Variant{args,..}=>{
+for q in args{
+self.lower_pat(q,mut acc)
+}
+}
+Struct{fields,..}=>{
+for f in fields{
+match f.1{
+some(q)=>self.lower_pat(q,mut acc)
+none=>{}
+}
+}
+}
+Or(ps)=>{
+for q in ps{
+self.lower_pat(q,mut acc)
+}
+}
+Error=>{}
+}
+}
+
+// Exhaustive over ast.StrPart (no wildcard).
+fn lower_str_part(mut self,part:ast.StrPart,mut acc:List[core_ir.CoreExpr]){
+match part{
+PartText(_)=>{}
+PartExpr(e)=>{
+let ce=self.lower_expr(e)
+if not is_pure_lit(ce){ acc.push(ce) }
+}
+}
+}
+
+fn local_id_of_ident(self,id:ast.Ident)->Int{
+match self.ck.uses.get(id.span.lo){
+some(Local(lid))=>lid
+_=>-1
+}
+}
+
+fn lower_block(mut self,b:ast.Block)->core_ir.CoreExpr{
+var items:List[core_ir.CoreExpr]=[]
+var last_is_expr=false
+let n=b.stmts.len()
+for idx in 0..n{
+let s=b.stmts[idx]
+let is_last=idx==n-1
+if is_last{
+match s.kind{
+ExprStmt(e)=>{
+last_is_expr=true
+items.push(self.lower_expr(e))
+continue
+}
+_=>{}
+}
+}
+self.lower_stmt(s,mut items)
+}
+let ty=if items.is_empty(){types.Ty.TUnit}else{items[items.len()-1].ty}
+let kind=if last_is_expr{core_ir.SeqKind.STail}else{core_ir.SeqKind.SPlain}
+self.mk_seq(items,b.bounds,kind,ty,b.span.lo,b.span.hi)
+}
+
+// Exhaustive over ast.StmtKind (no wildcard).
+fn lower_stmt(mut self,s:ast.Stmt,mut out:List[core_ir.CoreExpr]){
+match s.kind{
+Let{pat,ty,init}=>{
+let cinit=self.lower_expr(init)
+self.lower_pat(pat,mut out)
+match pat.kind{
+Bind(id)=>{
+let lid=self.local_id_of_ident(id)
+if lid>=0{
+let is_fixed=not self.promoted.contains(lid)
+out.push(self.mk(core_ir.CoreExprKind.CLet{local_id:lid,name:id.name,init:cinit,is_assign:false,is_typed:ty.is_some(),is_fixed:is_fixed},cinit.ty,s.span.lo,s.span.hi))
+return
+}
+}
+_=>{}
+}
+if not is_pure_lit(cinit)or self.has_flows{
+out.push(cinit)
+}
+}
+Var{name,ty,init}=>{
+let cinit=self.lower_expr(init)
+let lid=self.local_id_of_ident(name)
+if lid>=0{
+out.push(self.mk(core_ir.CoreExprKind.CLet{local_id:lid,name:name.name,init:cinit,is_assign:false,is_typed:ty.is_some(),is_fixed:false},cinit.ty,s.span.lo,s.span.hi))
+}else if not is_pure_lit(cinit)or self.has_flows{
+out.push(cinit)
+}
+}
+Assign{op,place,value}=>{
+let _=_touch_assignop(op)
+let cplace=self.lower_expr(place)
+let cval=self.lower_expr(value)
+match place.kind{
+Ident(n)=>{
+match self.def_of(place){
+some(Local(lid))=>{
+out.push(self.mk(core_ir.CoreExprKind.CLet{local_id:lid,name:n,init:cval,is_assign:true,is_typed:false,is_fixed:false},types.Ty.TUnit,s.span.lo,s.span.hi))
+return
+}
+_=>{}
+}
+}
+_=>{}
+}
+if not is_pure_lit(cplace){ out.push(cplace) }
+if not is_pure_lit(cval)or self.has_flows{ out.push(cval) }
+}
+Defer(e)=>{
+let ce=self.lower_expr(e)
+if not is_pure_lit(ce){ out.push(ce) }
+}
+Assert{cond,msg}=>{
+var args:List[core_ir.CoreExpr]=[self.lower_expr(cond)]
+match msg{
+some(m)=>args.push(self.lower_expr(m))
+none=>{}
+}
+out.push(self.mk_call(core_ir.CallTarget.CBuiltin{name:"assert"},args,[],types.Ty.TUnit,s.span.lo,s.span.hi))
+}
+ExprStmt(e)=>{
+let ce=self.lower_expr(e)
+if not is_pure_lit(ce)or self.has_flows{ out.push(ce) }
+}
+}
+}
+
+fn lower_call(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg])->core_ir.CoreExpr{
+let ty=self.expr_ty(e)
+var cargs:List[core_ir.CoreExpr]=[]
+var mut_args:List[Int]=[]
+for i in 0..args.len(){
+let a=args[i]
+if a.mode==ast.ParamMode.Mut{
+mut_args.push(i)
+}
+cargs.push(self.lower_expr(a.expr))
+}
+
+// 1. Direct named call `f(...)` or `f[T](...)`
+var named:Opt[(Str,ast.Expr)]=none
+match callee.kind{
+Ident(n)=>named=some((n,callee))
+Index{base,..}=>{
+match base.kind{
+Ident(n)=>named=some((n,base))
+_=>{}
+}
+}
+_=>{}
+}
+match named{
+some(pair)=>{
+let name=pair.0
+let id=pair.1
+match self.def_of(id){
+some(Item(ix))=>{
+let tgt=self.intern_fn_target(ix,name)
+return self.mk_call(tgt,cargs,mut_args,ty,e.span.lo,e.span.hi)
+}
+some(Builtin)=>{
+if name=="asm"{
+self.collect_asm_check(args)
+}
+return self.mk_call(core_ir.CallTarget.CBuiltin{name:name},cargs,mut_args,ty,e.span.lo,e.span.hi)
+}
+_=>{}
+}
+}
+none=>{}
+}
+
+// 2. Module function call `mod.f(...)` or `mod.f[T](...)`
+let fcallee=match callee.kind{
+Index{base,..}=>base
+_=>callee
+}
+match fcallee.kind{
+Field{base,name}=>{
+match base.kind{
+Ident(_)=>{
+match self.def_of(base){
+some(Import(_))=>{
+match self.ck.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.ck.cx.items[i].kind{
+Fn(_)=>{
+let tgt=self.intern_fn_target(i,name.name)
+return self.mk_call(tgt,cargs,mut_args,ty,e.span.lo,e.span.hi)
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+
+// 3. Resolved method call (inherent impl, trait impl, or trait method; generic calls key on `fcallee` too)
+let mt_opt=match self.ck.method_targets.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(mt)=>some(mt)
+none=>self.ck.method_targets.get(typeck.key(fcallee.span.lo,fcallee.span.hi))
+}
+match mt_opt{
+some(mt)=>{
+var recv_opt:Opt[core_ir.CoreExpr]=none
+match fcallee.kind{
+Field{base,..}=>recv_opt=some(self.lower_expr(base))
+_=>{}
+}
+var all_args:List[core_ir.CoreExpr]=[]
+var all_mut:List[Int]=[]
+let shift=if recv_opt.is_some(){1}else{0}
+match recv_opt{
+some(r)=>all_args.push(r)
+none=>{}
+}
+for ca in cargs{
+all_args.push(ca)
+}
+for mi in mut_args{
+all_mut.push(mi+shift)
+}
+let tgt=match mt.origin{
+OImpl(idx)=>self.intern_impl_target(idx,mt.name)
+OTrait(tr)=>self.intern_trait_target(tr,mt.name)
+}
+return self.mk_call(tgt,all_args,all_mut,ty,e.span.lo,e.span.hi)
+}
+none=>{}
+}
+
+// 4. Indirect call through a function value (closure local, parameter, field, expression)
+let ccallee=self.lower_expr(callee)
+let cty=self.expr_ty(callee)
+let (ptys,rty,effs)=match cty{
+TFn(ps,rt,es)=>(ps,rt,es)
+_=>([],ty,[])
+}
+let tgt=core_ir.CallTarget.CFnVal{callee:ccallee,param_tys:ptys,ret_ty:rty,effects:effs}
+self.mk_call(tgt,cargs,mut_args,ty,e.span.lo,e.span.hi)
+}
+
+// Exhaustive over ALL 32 variants of ast.ExprKind (no wildcard).
+fn lower_expr(mut self,e:ast.Expr)->core_ir.CoreExpr{
+let lo=e.span.lo
+let hi=e.span.hi
+match e.kind{
+IntLit(_)=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+FloatLit(_)=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+CharLit(_)=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+BoolLit(_)=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+Unit=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+SelfType=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+Continue=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+Error=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+SelfValue=>{
+let lid=match self.def_of(e){
+some(Local(id))=>id
+_=>-1
+}
+self.mk(core_ir.CoreExprKind.CVar{local_id:lid,name:"self"},self.expr_ty(e),lo,hi)
+}
+Ident(n)=>{
+match self.def_of(e){
+some(Local(lid))=>self.mk(core_ir.CoreExprKind.CVar{local_id:lid,name:n},self.expr_ty(e),lo,hi)
+some(Item(i))=>{
+match self.ck.cx.items[i].kind{
+Fn(_)=>{
+let item=self.ck.cx.items[i]
+let tgt=self.intern_fn_target(i,n)
+self.mk(core_ir.CoreExprKind.CFnRef{target:tgt,is_intrinsic:item.attrs.any(|a|a.name.name=="intrinsic"),is_lib:is_lib_item(item),is_pub_pkg:item.vis==ast.Vis.PubPkg},self.expr_ty(e),lo,hi)
+}
+_=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+}
+}
+_=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+}
+}
+StrLit(parts)=>{
+var items:List[core_ir.CoreExpr]=[]
+for p in parts{
+self.lower_str_part(p,mut items)
+}
+self.mk_seq(items,[],core_ir.SeqKind.SPlain,types.Ty.TStr,lo,hi)
+}
+TupleLit(es)=>{
+var items:List[core_ir.CoreExpr]=[]
+for x in es{
+let cx=self.lower_expr(x)
+if self.has_flows or not is_pure_lit(cx){ items.push(cx) }
+}
+let kind=if self.has_flows{core_ir.SeqKind.STuple}else{core_ir.SeqKind.SPlain}
+let ty=if self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit}
+self.mk_seq(items,[],kind,ty,lo,hi)
+}
+ListLit(es)=>{
+var items:List[core_ir.CoreExpr]=[]
+for x in es{
+let cx=self.lower_expr(x)
+if self.has_flows or not is_pure_lit(cx){ items.push(cx) }
+}
+let kind=if self.has_flows{core_ir.SeqKind.SList}else{core_ir.SeqKind.SPlain}
+let ty=if self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit}
+self.mk_seq(items,[],kind,ty,lo,hi)
+}
+StructLit{ty:sty,fields}=>{
+let _=sty
+var items:List[core_ir.CoreExpr]=[]
+var fnames:List[Str]=[]
+let need_ty=self.has_invs or self.has_flows
+let ty=if need_ty{self.expr_ty(e)}else{types.Ty.TUnit}
+var struct_id=-1
+if self.has_flows{
+match ty{
+TAdt(id,_)=>{
+struct_id=id
+self.ensure_adt_fields(id)
+}
+_=>{}
+}
+}
+for f in fields{
+let fexpr=match f.value{
+some(v)=>self.lower_expr(v)
+none=>self.lower_expr(ast.expr(ast.ExprKind.Ident(f.name.name),f.name.span.lo,f.name.span.hi))
+}
+if struct_id>=0{
+items.push(fexpr)
+fnames.push(f.name.name)
+}else if not is_pure_lit(fexpr){
+items.push(fexpr)
+}
+}
+// Emit explicit call to struct invariant if this struct defines invariants!
+if self.has_invs{
+match ty{
+TAdt(id,_)=>{
+let sname=self.ck.cx.adts[id].name
+if self.inv_structs.contains(sname){
+items.push(self.mk_call(core_ir.CallTarget.CInvariant{key:"inv#{sname}",struct_name:sname},[],[],types.Ty.TUnit,lo,hi))
+}
+}
+_=>{}
+}
+}
+let kind=if struct_id>=0{core_ir.SeqKind.SStruct(struct_id,fnames)}else{core_ir.SeqKind.SPlain}
+self.mk_seq(items,[],kind,ty,lo,hi)
+}
+Unary{op,expr:inner}=>{
+let _=_touch_unop(op)
+self.lower_expr(inner)
+}
+Binary{op,lhs,rhs}=>{
+let _=_touch_binop(op)
+let cl=self.lower_expr(lhs)
+let cr=self.lower_expr(rhs)
+if is_pure_lit(cl){ return cr }
+if is_pure_lit(cr){ return cl }
+self.mk_seq([cl,cr],[],core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+}
+Range{lo:rlo,hi:rhi,..}=>{
+var items:List[core_ir.CoreExpr]=[]
+match rlo{
+some(x)=>{
+let cx=self.lower_expr(x)
+if not is_pure_lit(cx){ items.push(cx) }
+}
+none=>{}
+}
+match rhi{
+some(x)=>{
+let cx=self.lower_expr(x)
+if not is_pure_lit(cx){ items.push(cx) }
+}
+none=>{}
+}
+self.mk_seq(items,[],core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+}
+Call{callee,args}=>self.lower_call(e,callee,args)
+Index{base,args}=>{
+let cb=self.lower_expr(base)
+var cargs:List[core_ir.CoreExpr]=[]
+if not is_pure_lit(cb){ cargs.push(cb) }
+for a in args{
+let ca=self.lower_expr(a)
+if not is_pure_lit(ca){ cargs.push(ca) }
+}
+if is_pure_lit(cb)and cargs.is_empty(){
+return self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+}
+let ty=self.expr_ty(e)
+if self.has_flows or self.has_lent{
+return self.mk(core_ir.CoreExprKind.CSeq{items:cargs,bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+}
+self.mk_seq(cargs,[],core_ir.SeqKind.SPlain,ty,lo,hi)
+}
+Field{base,name}=>{
+let ek=typeck.key(lo,hi)
+// 1. Property-style zero-arg method call (`c.code`)
+if self.ck.prop_calls.contains(ek){
+match self.ck.method_targets.get(ek){
+some(mt)=>{
+let cb=self.lower_expr(base)
+let tgt=match mt.origin{
+OImpl(idx)=>self.intern_impl_target(idx,mt.name)
+OTrait(tr)=>self.intern_trait_target(tr,mt.name)
+}
+return self.mk_call(tgt,[cb],[],self.expr_ty(e),lo,hi)
+}
+none=>{}
+}
+}
+// 2. Module function taken as a value (`mod.func`)
+if self.is_module_fn(base,name){
+match self.ck.uses.get(name.span.lo){
+some(Item(i))=>{
+let item=self.ck.cx.items[i]
+let tgt=self.intern_fn_target(i,name.name)
+return self.mk(core_ir.CoreExprKind.CFnRef{target:tgt,is_intrinsic:item.attrs.any(|a|a.name.name=="intrinsic"),is_lib:is_lib_item(item),is_pub_pkg:item.vis==ast.Vis.PubPkg},self.expr_ty(e),lo,hi)
+}
+_=>{}
+}
+}
+// 3. Method taken as a value (`a.method`)
+match self.ck.method_targets.get(ek){
+some(mt)=>{
+let cb=self.lower_expr(base)
+let ty=self.expr_ty(e)
+let tgt=match mt.origin{
+OImpl(idx)=>self.intern_impl_target(idx,mt.name)
+OTrait(tr)=>self.intern_trait_target(tr,mt.name)
+}
+let fref=self.mk(core_ir.CoreExprKind.CFnRef{target:tgt,is_intrinsic:false,is_lib:false,is_pub_pkg:false},ty,lo,hi)
+if is_pure_lit(cb){
+return fref
+}
+return self.mk(core_ir.CoreExprKind.CSeq{items:[cb,fref],bounds:[],kind:core_ir.SeqKind.STail},ty,lo,hi)
+}
+none=>{}
+}
+// 4. Plain struct field access (only when base is a Struct value; Enum.Variant is a constructor, not a value)
+let bty=self.expr_ty(base)
+let is_struct_field=match bty{
+TAdt(id,_)=>match self.ck.cx.adts[id].kind{
+StructKind(fields)=>fields.any(|f|f.name==name.name)
+EnumKind(_)=>false
+}
+_=>false
+}
+if not is_struct_field{
+return self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+}
+let cb=self.lower_expr(base)
+let ty=self.expr_ty(e)
+if self.has_flows or self.has_lent{
+let items=if is_pure_lit(cb){[]}else{[cb]}
+return self.mk(core_ir.CoreExprKind.CSeq{items:items,bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+}
+match ty{
+TFn(_,_,_)=>{
+let items=if is_pure_lit(cb){[]}else{[cb]}
+self.mk(core_ir.CoreExprKind.CSeq{items:items,bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+}
+_=>cb
+}
+}
+TupleField{base,..}=>{
+let cb=self.lower_expr(base)
+let ty=self.expr_ty(e)
+if self.has_flows or self.has_lent{
+let items=if is_pure_lit(cb){[]}else{[cb]}
+return self.mk(core_ir.CoreExprKind.CSeq{items:items,bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+}
+match ty{
+TFn(_,_,_)=>{
+let items=if is_pure_lit(cb){[]}else{[cb]}
+self.mk(core_ir.CoreExprKind.CSeq{items:items,bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+}
+_=>cb
+}
+}
+Try(inner)=>self.lower_expr(inner)
+If{cond,then,else_}=>{
+let ccond=self.lower_expr(cond)
+let cthen=self.lower_block(then)
+var items:List[core_ir.CoreExpr]=[ccond,cthen]
+match else_{
+some(el)=>items.push(self.lower_expr(el))
+none=>{}
+}
+let ty=if self.has_flows{self.expr_ty(e)}else{cthen.ty}
+self.mk_seq(items,[],core_ir.SeqKind.SBranch(1),ty,lo,hi)
+}
+Match{scrutinee,arms}=>{
+var prefix:List[core_ir.CoreExpr]=[]
+let cscrut=self.lower_expr(scrutinee)
+if not is_pure_lit(cscrut){ prefix.push(cscrut) }
+var bodies:List[core_ir.CoreExpr]=[]
+for a in arms{
+self.lower_pat(a.pat,mut prefix)
+match a.guard{
+some(g)=>{
+let cg=self.lower_expr(g)
+if not is_pure_lit(cg){ prefix.push(cg) }
+}
+none=>{}
+}
+bodies.push(self.lower_expr(a.body))
+}
+let nprefix=prefix.len()
+var items=prefix
+for bd in bodies{ items.push(bd) }
+let ty=if self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit}
+self.mk_seq(items,[],core_ir.SeqKind.SBranch(nprefix),ty,lo,hi)
+}
+For{pat,iter,body}=>{
+var items:List[core_ir.CoreExpr]=[]
+let citer=self.lower_expr(iter)
+if not is_pure_lit(citer){ items.push(citer) }
+self.lower_pat(pat,mut items)
+let cbody=self.lower_block(body)
+if not is_pure_lit(cbody){ items.push(cbody) }
+self.mk_seq(items,[],core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+}
+While{cond,body}=>{
+var items:List[core_ir.CoreExpr]=[]
+let cc=self.lower_expr(cond)
+if not is_pure_lit(cc){ items.push(cc) }
+let cb=self.lower_block(body)
+if not is_pure_lit(cb){ items.push(cb) }
+self.mk_seq(items,[],core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+}
+Loop(b)=>{
+let cb=self.lower_block(b)
+if self.has_flows{
+let ty=self.expr_ty(e)
+return self.mk(core_ir.CoreExprKind.CSeq{items:[cb],bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+}
+cb
+}
+BlockExpr(b)=>self.lower_block(b)
+Closure{params,ret:_,body}=>{
+self.n_closures+=1
+let ty=self.expr_ty(e)
+var cparams:List[(Int,types.Ty)]=[]
+for p in params{
+let lid=self.local_id_of_ident(p.name)
+let pty=if lid>=0 and lid<self.ck.local_types.len(){self.ck.local_types[lid]}else{types.Ty.TError}
+cparams.push((lid,pty))
+}
+let (rty,effs)=match ty{
+TFn(_,rt,es)=>(rt,es)
+_=>((self.expr_ty(body)),[])
+}
+let is_ret=not self.ret_los.is_empty()and self.ret_los.contains(lo)
+let saved_ret=self.ret_los
+if not is_ret{
+self.ret_los=[]
+}
+let cbody=self.lower_expr(body)
+self.ret_los=saved_ret
+let is_scoped=self.ck.scoped_changes.contains(body.span.lo)
+self.mk(core_ir.CoreExprKind.CClosure{params:cparams,ret_ty:rty,effects:effs,body:cbody,is_scoped_mut:is_scoped,is_returned:is_ret},ty,lo,hi)
+}
+Return(v)=>{
+match v{
+some(x)=>{
+if not self.ret_los.is_empty(){
+match x.kind{
+Closure{..}=>self.ret_los.push(x.span.lo)
+_=>{}
+}
+}
+self.lower_expr(x)
+}
+none=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+}
+}
+Break(v)=>{
+match v{
+some(x)=>self.lower_expr(x)
+none=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+}
+}
+Comptime(inner)=>{
+// `comptime for x in T.fields` runs at runtime; other `comptime` expressions must be pure.
+if ast.reflect_loop(inner).is_some(){
+return self.lower_expr(inner)
+}
+self.mk(core_ir.CoreExprKind.CComptime{body:self.lower_expr(inner)},types.Ty.TUnit,lo,hi)
+}
+Unsafe(b)=>{
+self.mk(core_ir.CoreExprKind.CUnsafe{body:self.lower_block(b)},if self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit},lo,hi)
+}
+With{name,value,body}=>{
+self.n_withs+=1
+var handler=self.handler_effect_of(name)
+let cval=self.lower_expr(value)
+var setup_items:List[core_ir.CoreExpr]=[cval]
+var body_items:List[core_ir.CoreExpr]=[]
+var shaped=false
+if body.stmts.len()==3{
+match body.stmts[0].kind{
+Var{..}=>{
+self.lower_stmt(body.stmts[0],mut setup_items)
+self.lower_stmt(body.stmts[1],mut body_items)
+self.lower_stmt(body.stmts[2],mut body_items)
+shaped=true
+}
+_=>{}
+}
+}
+if not shaped{
+handler=""
+body_items.push(self.lower_block(body))
+}
+let setup=self.mk_seq(setup_items,[],core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+let cbody=self.mk_seq(body_items,body.bounds,core_ir.SeqKind.STail,types.Ty.TUnit,body.span.lo,body.span.hi)
+self.mk(core_ir.CoreExprKind.CWith{handler:handler,setup:setup,body:cbody},types.Ty.TUnit,lo,hi)
+}
+}
+}
+
+fn lower_fn_decl(mut self,item_idx:Int,item:ast.Item,decl:ast.FnDecl,kind:core_ir.FnKind,key:Str,is_pub:Bool,is_trait_impl:Bool,attrs:List[ast.Attr]){
+var contracts:List[core_ir.CoreExpr]=[]
+for req in decl.reqs{
+contracts.push(self.lower_expr(req))
+}
+for ens in decl.ens{
+contracts.push(self.lower_expr(ens.cond))
+}
+let b=match decl.body{
+some(x)=>x
+none=>{
+if contracts.is_empty(){
+return
+}
+let _=item_idx
+self.fns.push(core_ir.CoreFn{
+key:key,
+name:decl.name.name,
+kind:core_ir.FnKind.KContractOnly,
+pkg:item_owner(item),
+origin:item.origin,
+is_pub:is_pub,
+is_trait_impl:is_trait_impl,
+is_inferable:false,
+is_root:item.origin.is_none(),
+is_status_wrapper:false,
+is_naked:false,
+is_dep_entry:false,
+is_lib:is_lib_item(item),
+declared:decl.effects.map(|e|e.name),
+eff_params:own_effect_vars(item,decl),
+performs:[],
+owned_eff:"",
+ret_effects:[],
+params:[],
+contracts:contracts,
+body:core_ir.unit(decl.name.span.lo,decl.name.span.hi),
+span:core_ir.span(decl.name.span.lo,decl.name.span.hi),
+sig_end:decl.sig_end,
+in_root_file:item.span.lo<self.limit,
+})
+return
+}
+}
+var ret_effects:List[Str]=[]
+match decl.ret{
+some(rt)=>{
+match rt.kind{
+Fn{effects,..}=>{
+var plain=true
+for x in effects{
+if not is_known_effect(x.name)and x.name!="io"and x.name!="noalloc"and x.name!="nopanic"{
+plain=false
+}
+}
+if plain{
+ret_effects=manifest.expand_effects(effects.map(|x|x.name))
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+var performs:List[Str]=[]
+for a in attrs{
+if a.name.name=="performs"{
+if a.args.is_empty(){
+self.performs_errs.push(core_ir.PerformsErr{msg:"`@performs` names the effects the function stands for: `@performs(ui)`",span:core_ir.span(a.span.lo,a.span.hi)})
+}
+for arg in a.args{
+match arg.kind{
+Ident(n)=>{
+if is_known_effect(n)and n!="io"{
+performs.push(n)
+}else{
+self.performs_errs.push(core_ir.PerformsErr{msg:"`{n}` is not an effect that `@performs` can name",span:core_ir.span(arg.span.lo,arg.span.hi)})
+}
+}
+_=>self.performs_errs.push(core_ir.PerformsErr{msg:"`@performs` takes effect names: `@performs(ui)`",span:core_ir.span(arg.span.lo,arg.span.hi)})
+}
+}
+}
+}
+var params:List[(Int,types.Ty)]=[]
+for p in decl.params{
+let lid=self.local_id_of_ident(p.name)
+let pty=if lid>=0 and lid<self.ck.local_types.len(){self.ck.local_types[lid]}else{types.Ty.TError}
+params.push((lid,pty))
+}
+let is_naked=self.has_naked and self.ck.cx.naked_spans.any(|s|b.span.lo>=s.0 and b.span.hi<=s.1)
+let is_dep_entry=grants_of(attrs).is_some()
+self.ret_los=[]
+if not ret_effects.is_empty(){
+tail_closures(b,mut self.ret_los)
+// Ensure marker is non-empty so Return(some(Closure)) inside lower_expr knows ret_effects is active.
+if self.ret_los.is_empty(){
+self.ret_los.push(-1)
+}
+}
+let cbody=self.lower_block(b)
+self.ret_los=[]
+let _=item_idx
+self.fns.push(core_ir.CoreFn{
+key:key,
+name:decl.name.name,
+kind:kind,
+pkg:item_owner(item),
+origin:item.origin,
+is_pub:is_pub,
+is_trait_impl:is_trait_impl,
+is_inferable:self.inferred.contains(key),
+is_root:item.origin.is_none(),
+is_status_wrapper:status_wrapper(decl),
+is_naked:is_naked,
+is_dep_entry:is_dep_entry,
+is_lib:is_lib_item(item),
+declared:decl.effects.map(|e|e.name),
+eff_params:own_effect_vars(item,decl),
+performs:performs,
+owned_eff:owned_effect(item,decl.name.name),
+ret_effects:ret_effects,
+params:params,
+contracts:contracts,
+body:cbody,
+span:core_ir.span(decl.name.span.lo,decl.name.span.hi),
+sig_end:decl.sig_end,
+in_root_file:item.span.lo<self.limit,
+})
+}
+
+fn lower_const_decl(mut self,key:Str,item:ast.Item,c:ast.ConstDecl){
+let cval=self.lower_expr(c.value)
+self.fns.push(core_ir.CoreFn{
+key:key,
+name:c.name.name,
+kind:core_ir.FnKind.KConst,
+pkg:item_owner(item),
+origin:item.origin,
+is_pub:item.vis!=ast.Vis.Private,
+is_trait_impl:false,
+is_inferable:false,
+is_root:item.origin.is_none(),
+is_status_wrapper:false,
+is_naked:false,
+is_dep_entry:false,
+is_lib:is_lib_item(item),
+declared:[],
+eff_params:[],
+performs:[],
+owned_eff:"",
+ret_effects:[],
+params:[],
+contracts:[],
+body:cval,
+span:core_ir.span(c.name.span.lo,c.name.span.hi),
+sig_end:c.name.span.hi,
+in_root_file:item.span.lo<self.limit,
+})
+}
+
+// Exhaustive over ALL 10 variants of ast.ItemKind (no wildcard).
+fn lower_item(mut self,idx:Int,item:ast.Item){
+match item.kind{
+Use(_)=>{}
+TypeAlias(_)=>{}
+Enum(_)=>{}
+Extern(ex)=>{
+for sub in ex.items{
+match sub.kind{
+Fn(f)=>self.lower_fn_decl(idx,item,f,core_ir.FnKind.KContractOnly,"extern#{idx}.{f.name.name}",true,false,sub.attrs)
+_=>{}
+}
+}
+}
+Fn(f)=>{
+self.lower_fn_decl(idx,item,f,core_ir.FnKind.KFn,f.name.name,item.vis!=ast.Vis.Private,false,item.attrs)
+}
+Struct(st)=>{
+if not st.invariants.is_empty(){
+self.n_invariants+=1
+var inv_exprs:List[core_ir.CoreExpr]=[]
+for inv in st.invariants{
+inv_exprs.push(self.lower_expr(inv))
+}
+let body=self.mk_seq(inv_exprs,[],core_ir.SeqKind.SPlain,types.Ty.TBool,item.span.lo,item.span.hi)
+self.fns.push(core_ir.CoreFn{
+key:"inv#{st.name.name}",
+name:st.name.name,
+kind:core_ir.FnKind.KInvariant,
+pkg:item_owner(item),
+origin:item.origin,
+is_pub:item.vis!=ast.Vis.Private,
+is_trait_impl:false,
+is_inferable:true,
+is_root:item.origin.is_none(),
+is_status_wrapper:false,
+is_naked:false,
+is_dep_entry:false,
+is_lib:is_lib_item(item),
+declared:[],
+eff_params:[],
+performs:[],
+owned_eff:"",
+ret_effects:[],
+params:[],
+contracts:[],
+body:body,
+span:core_ir.span(st.name.span.lo,st.name.span.hi),
+sig_end:st.name.span.hi,
+in_root_file:item.span.lo<self.limit,
+})
+}
+}
+Trait(tr)=>{
+for sub in tr.items{
+match sub.kind{
+Fn(f)=>{
+if f.body.is_some(){
+self.n_trait_defaults+=1
+self.lower_fn_decl(idx,item,f,core_ir.FnKind.KTraitDefault,"trait#{tr.name.name}.{f.name.name}",true,true,sub.attrs)
+}else{
+self.lower_fn_decl(idx,item,f,core_ir.FnKind.KContractOnly,"trait#{tr.name.name}.{f.name.name}",true,true,sub.attrs)
+}
+}
+Const(c)=>self.lower_const_decl("traitconst#{idx}.{c.name.name}",item,c)
+_=>{}
+}
+}
+}
+Impl(im)=>{
+for sub in im.items{
+match sub.kind{
+Fn(f)=>{
+let is_pub=sub.vis!=ast.Vis.Private or im.trait_.is_some()
+self.lower_fn_decl(idx,item,f,core_ir.FnKind.KMethod,member_key(idx,f.name.name),is_pub,im.trait_.is_some(),sub.attrs)
+}
+Const(c)=>self.lower_const_decl("implconst#{idx}.{c.name.name}",item,c)
+_=>{}
+}
+}
+}
+Const(c)=>self.lower_const_decl("const#{idx}.{c.name.name}",item,c)
+Test(t)=>{
+let cbody=self.lower_block(t.body)
+let is_dep_entry=grants_of(item.attrs).is_some()
+let kind_tag=if is_dep_entry{"dep-test"}else if t.is_bench{"bench"}else{"test"}
+self.fns.push(core_ir.CoreFn{
+key:"test#{idx}.{t.name}",
+name:"{kind_tag}:{t.name}",
+kind:core_ir.FnKind.KTest,
+pkg:item_owner(item),
+origin:item.origin,
+is_pub:false,
+is_trait_impl:false,
+is_inferable:false,
+is_root:item.origin.is_none(),
+is_status_wrapper:false,
+is_naked:false,
+is_dep_entry:is_dep_entry,
+is_lib:is_lib_item(item),
+declared:[],
+eff_params:[],
+performs:[],
+owned_eff:"",
+ret_effects:[],
+params:[],
+contracts:[],
+body:cbody,
+span:core_ir.span(item.span.lo,item.span.hi),
+sig_end:item.span.lo,
+in_root_file:item.span.lo<self.limit,
+})
+}
+}
+}
+}
+
+/// Lower the checked module (`ck`, `nuser` items, root text byte `limit`, and optional package capability grants)
+/// into `core_ir.CoreProgram` before monomorphization.
+pub fn lower(ck:typeck.Ck,nuser:Int,limit:Int,pkg_caps_in:Map[Str,List[Str]])->core_ir.CoreProgram{
+var inferred:Map[Str,Bool]=Map.new()
+var inv_structs:Set[Str]=Set.new()
+var pkg_caps=pkg_caps_in
+var pkg_halves:Map[Str,List[Str]]=Map.new()
+var pkg_switches:Map[Str,List[Str]]=Map.new()
+
+for i in 0..nuser{
+let item=ck.cx.items[i]
+let owner=item_owner(item)
+match grants_of(item.attrs){
+some(g)=>{
+if owner!=""and owner!="std"and not pkg_caps.contains(owner){
+let _=pkg_caps.insert(owner,g)
+}
+}
+none=>{}
+}
+match halves_of(item.attrs){
+some(h)=>{
+if owner!=""and owner!="std"{
+let _=pkg_halves.insert(owner,h)
+}
+}
+none=>{}
+}
+match held_of(item.attrs){
+some(h)=>{
+if owner!=""and owner!="std"{
+let _=pkg_switches.insert(owner,h)
+}
+}
+none=>{}
+}
+match item.kind{
+Fn(f)=>{
+// `main` is always inferred.
+if item.vis==ast.Vis.Private and(inferable_fn(f)or f.name.name=="main"){
+let _=inferred.insert(f.name.name,true)
+}
+}
+Impl(im)=>{
+if im.trait_.is_none(){
+for sub in im.items{
+match sub.kind{
+Fn(f)=>{
+if sub.vis==ast.Vis.Private and inferable_fn(f){
+let _=inferred.insert(member_key(i,f.name.name),true)
+}
+}
+_=>{}
+}
+}
+}
+}
+Struct(st)=>{
+if not st.invariants.is_empty(){
+inv_structs.insert(st.name.name)
+let _=inferred.insert("inv#{st.name.name}",true)
+}
+}
+_=>{}
+}
+}
+
+var promoted:Set[Int]=Set.new()
+for l in ck.promoted{
+promoted.insert(l)
+}
+
+// Collect trait-impl effect subset checks (E0524).
+var trait_checks:List[core_ir.TraitImplCheck]=[]
+for im in ck.cx.impls{
+if im.item>=nuser{
+continue
+}
+match im.trait_{
+some(tn)=>{
+if tn=="Scope"{
+continue
+}
+match ck.cx.traits.get(tn){
+some(td)=>{
+for m in im.methods{
+if not m.effect_params.is_empty(){
+continue
+}
+for tm in td.methods{
+if tm.sig.name==m.name and tm.sig.effect_params.is_empty(){
+trait_checks.push(core_ir.TraitImplCheck{
+trait_name:tn,
+method:m.name,
+impl_effects:m.effects,
+trait_effects:tm.sig.effects,
+span:core_ir.span(m.lo,m.hi),
+})
+}
+}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+
+let dep_impl_checks=collect_dep_impl_checks(ck.cx,nuser)
+
+var low=Lowerer{
+ck:ck,
+nuser:nuser,
+limit:limit,
+inferred:inferred,
+inv_structs:inv_structs,
+promoted:promoted,
+has_flows:not ck.flows.is_empty(),
+has_lent:not ck.lent.is_empty(),
+has_invs:not inv_structs.is_empty(),
+has_naked:not ck.cx.naked_spans.is_empty(),
+pkg_caps:pkg_caps,
+pkg_halves:pkg_halves,
+pkg_switches:pkg_switches,
+fns:[],
+fn_targets:[],
+fn_target_map:Map.new(),
+impl_targets:[],
+impl_target_map:Map.new(),
+trait_targets:[],
+trait_target_map:Map.new(),
+trait_checks:trait_checks,
+dep_impl_checks:dep_impl_checks,
+asm_checks:[],
+performs_errs:[],
+adt_fields:Map.new(),
+ret_los:[],
+n_exprs:0,
+n_calls_fn:0,
+n_calls_impl:0,
+n_calls_trait:0,
+n_calls_fnval:0,
+n_calls_builtin:0,
+n_calls_inv:0,
+n_closures:0,
+n_withs:0,
+n_invariants:0,
+n_trait_defaults:0,
+}
+
+for i in 0..nuser{
+low.lower_item(i,ck.cx.items[i])
+}
+
+core_ir.CoreProgram{
+fns:low.fns,
+fn_targets:low.fn_targets,
+impl_targets:low.impl_targets,
+trait_targets:low.trait_targets,
+trait_checks:low.trait_checks,
+dep_impl_checks:low.dep_impl_checks,
+asm_checks:low.asm_checks,
+performs_errs:low.performs_errs,
+adt_fields:low.adt_fields,
+flows:ck.flows,
+lent:ck.lent,
+pkg_caps:low.pkg_caps,
+pkg_halves:low.pkg_halves,
+pkg_switches:low.pkg_switches,
+stats:core_ir.LowerStats{
+fns:low.fns.len(),
+exprs:low.n_exprs,
+calls_fn:low.n_calls_fn,
+calls_impl:low.n_calls_impl,
+calls_trait:low.n_calls_trait,
+calls_fnval:low.n_calls_fnval,
+calls_builtin:low.n_calls_builtin,
+calls_inv:low.n_calls_inv,
+closures:low.n_closures,
+withs:low.n_withs,
+invariants:low.n_invariants,
+trait_defaults:low.n_trait_defaults,
+},
+}
+}

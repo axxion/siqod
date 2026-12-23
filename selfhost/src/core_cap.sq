@@ -1,0 +1,1575 @@
+// Capability & effect checker written solely over `core_ir.CoreProgram` (no AST, typeck, tyctx, resolver, or effects.sq imports).
+use pkg.asmtext
+use pkg.builtins
+use pkg.core_ir
+use pkg.diag
+use pkg.manifest
+use pkg.types
+
+pub struct CapWhy{
+pub effect:Str
+pub lo:Int
+pub hi:Int
+pub chain:List[Str]
+}
+pub struct CapEntry{
+pub kind:Str
+pub name:Str
+pub lo:Int
+pub effects:List[Str]
+pub why:List[CapWhy]
+}
+pub struct CapStats{
+pub fns_checked:Int, pub fnval_calls:Int, pub fnval_unknown:Int
+pub trait_calls:Int, pub trait_unknown:Int
+pub invariants_with_effs:Int, pub dep_violations:Int, pub nonlit_violations:Int
+}
+pub struct CapReport{
+pub found:List[diag.Diag], pub entries:List[CapEntry]
+pub inferred:Map[Str,List[Str]], pub stats:CapStats
+}
+struct BodyFacts{
+sites:List[(Str,core_ir.Span)], vars:List[(Str,core_ir.Span)]
+calls:List[(Str,core_ir.Span,List[Str],Bool)], pure_calls:List[(Str,core_ir.Span,Str,Str)]
+bounded:List[(List[Str],Str,core_ir.Span)], held_calls:List[(Str,core_ir.Span)]
+fs_sites:List[(Str,core_ir.Span)], switch_sites:List[(Str,core_ir.Span)]
+}
+struct FnWalk{ f:core_ir.CoreFn, facts:BodyFacts }
+
+// Shared lazy memoization tables for escape, bypass, and raw-primitive reachability (computed on demand only inside `with` blocks).
+struct Memo{
+fn_idx:Map[Str,Int]
+hmods:List[Str]
+keeps:Map[Str,List[Bool]]
+bypass:Map[Str,List[Str]]
+raw:Map[Str,Bool]
+}
+
+fn known_eff(x:Str)->Bool{
+match x{
+"fs"|"net"|"env"|"env:args"|"proc"|"time"|"rand"|"stdio"|"io"|"alloc"|"async"|"panic"|"unsafe"|"ffi"|"ui"|"web"|"audio"|"gpu"|"ring0"=>true
+_=>false
+}
+}
+fn is_eff(x:Str)->Bool{ known_eff(x)and not manifest.is_bound(x) }
+fn is_eff_or_bound(x:Str)->Bool{ known_eff(x)or x=="noalloc"or x=="nopanic" }
+fn non_async_effs()->List[Str]{
+["fs","net","env","env:args","proc","time","rand","stdio","io","alloc","panic","unsafe","ffi","ui","web","audio","gpu","ring0"]
+}
+fn is_input_reader(origin:Opt[Str],name:Str)->Bool{
+if origin!=some("io"){ return false }
+let loc=name.strip_prefix("io.").unwrap_or(name)
+loc=="read_line"or loc=="read_all"or loc=="read_bytes"or loc=="lines"
+}
+fn empty_facts()->BodyFacts{ BodyFacts{sites:[],vars:[],calls:[],pure_calls:[],bounded:[],held_calls:[],fs_sites:[],switch_sites:[]} }
+fn norm_entry_effs(xs:List[Str])->List[Str]{
+let u=xs.sorted().unique()
+if u.contains("env"){ u.filter(|x|x!="env:args") }else{ u }
+}
+
+// --- Effect-value type comparison helpers (matching effects.sq) ---
+fn lists_of(t:types.Ty)->Str{
+match t{
+TFn(ps,r,effects)=>"({effects.join(" ")};{ps.map(|x|lists_of(x)).join(",")};{lists_of(r)})"
+TTuple(xs)=>"[{xs.map(|x|lists_of(x)).join(",")}]"
+TAdt(i,xs)=>"{i}[{xs.map(|x|lists_of(x)).join(",")}]"
+TBuiltin(_,xs)=>"b[{xs.map(|x|lists_of(x)).join(",")}]"
+_=>""
+}
+}
+
+fn bound_of(effects:List[Str])->Opt[List[Str]]{
+if effects.any(|x|not is_eff_or_bound(x)){
+return none
+}
+let l=manifest.expand_effects(effects).filter(|x|x!="noalloc"and x!="nopanic")
+if l.is_empty(){none}else{some(l)}
+}
+
+fn exceeds(have:types.Ty,want:types.Ty,lib:Bool)->Opt[(Str,List[Str])]{
+match want{
+TFn(wp,wr,effects)=>{
+match have{
+TFn(hp,hr,has)=>{
+match bound_of(effects){
+some(allowed)=>{
+if manifest.expand_effects(has).is_empty()or(not lib and has.any(|x|not is_eff_or_bound(x))){
+return some(("",allowed))
+}
+for x in manifest.expand_effects(has.filter(|x|is_eff_or_bound(x))){
+if x!="panic"and x!="noalloc"and x!="nopanic"and not allowed.contains(x){
+return some((x,allowed))
+}
+}
+}
+none=>{}
+}
+if wp.len()==hp.len(){
+for i in 0..wp.len(){
+match exceeds(wp[i],hp[i],lib){
+some(x)=>return some(x)
+none=>{}
+}
+}
+}
+exceeds(hr,wr,lib)
+}
+_=>none
+}
+}
+TTuple(ws)=>{
+match have{
+TTuple(hs)=>exceeds_all(hs,ws,lib)
+_=>none
+}
+}
+TAdt(_,ws)=>{
+match have{
+TAdt(_,hs)=>exceeds_all(hs,ws,lib)
+_=>none
+}
+}
+TBuiltin(_,ws)=>{
+match have{
+TBuiltin(_,hs)=>exceeds_all(hs,ws,lib)
+_=>none
+}
+}
+_=>none
+}
+}
+
+fn exceeds_all(have:List[types.Ty],want:List[types.Ty],lib:Bool)->Opt[(Str,List[Str])]{
+if have.len()==want.len(){
+for i in 0..want.len(){
+match exceeds(have[i],want[i],lib){
+some(x)=>return some(x)
+none=>{}
+}
+}
+}
+none
+}
+
+// --- Lazy on-demand bypass, raw-primitive, and escape analysis ---
+fn fn_bypass(prog:core_ir.CoreProgram,mut memo:Memo,key:Str,busy:List[Str])->List[Str]{
+match memo.bypass.get(key){
+some(v)=>return v
+none=>{}
+}
+if busy.contains(key){
+return []
+}
+let fi=match memo.fn_idx.get(key){
+some(i)=>i
+none=>return []
+}
+let f=prog.fns[fi]
+if not f.is_lib{
+return []
+}
+var dir:List[Str]=[]
+var seen:List[Str]=[]
+var edges:List[Str]=[]
+collect_bypass_edges(prog,f.body,memo.hmods,mut dir,mut seen,mut edges)
+let nb=busy+[key]
+var res=dir.filter(|x|not seen.contains(x))
+for c in edges{
+for eff in fn_bypass(prog,mut memo,c,nb){
+if not res.contains(eff)and not seen.contains(eff){
+res.push(eff)
+}
+}
+}
+let _=memo.bypass.insert(key,res)
+res
+}
+
+fn collect_bypass_edges(prog:core_ir.CoreProgram,e:core_ir.CoreExpr,hmods:List[Str],mut dir:List[Str],mut seen:List[Str],mut edges:List[Str]){
+match e.kind{
+CLit|CVar{..}=>{}
+CFnRef{target,..}=>target_bypass_edge(prog,target,hmods,mut dir,mut seen,mut edges)
+CLet{init,..}=>collect_bypass_edges(prog,init,hmods,mut dir,mut seen,mut edges)
+CSeq{items,..}=>{ for it in items{ collect_bypass_edges(prog,it,hmods,mut dir,mut seen,mut edges) } }
+CCall{target,args,..}=>{
+target_bypass_edge(prog,target,hmods,mut dir,mut seen,mut edges)
+for a in args{ collect_bypass_edges(prog,a,hmods,mut dir,mut seen,mut edges) }
+}
+CClosure{body,..}|CUnsafe{body}|CComptime{body}=>collect_bypass_edges(prog,body,hmods,mut dir,mut seen,mut edges)
+CWith{setup,body,..}=>{
+collect_bypass_edges(prog,setup,hmods,mut dir,mut seen,mut edges)
+collect_bypass_edges(prog,body,hmods,mut dir,mut seen,mut edges)
+}
+}
+}
+
+fn target_bypass_edge(prog:core_ir.CoreProgram,t:core_ir.CallTarget,hmods:List[Str],mut dir:List[Str],mut seen:List[Str],mut edges:List[Str]){
+match t{
+CFn(id)=>{
+let info=prog.fn_targets[id]
+let m=info.origin.unwrap_or("")
+let short=info.name.split(".").last().unwrap_or("")
+if hmods.contains(m)and(short=="sys_fake"or short=="faked"or short=="is_fake"or short=="fake_text"){
+if not seen.contains(m){ seen.push(m) }
+}else if info.is_intrinsic{
+for eff in info.declared{ if hmods.contains(eff)and not dir.contains(eff){ dir.push(eff) } }
+}else if info.pkg=="std"{
+if not edges.contains(info.key){ edges.push(info.key) }
+}
+}
+CImplMethod(id)=>{
+let info=prog.impl_targets[id]
+if info.pkg=="std"and not edges.contains(info.key){ edges.push(info.key) }
+}
+CFnVal{callee,..}=>collect_bypass_edges(prog,callee,hmods,mut dir,mut seen,mut edges)
+CTraitMethod(_)|CBuiltin{..}|CInvariant{..}=>{}
+}
+}
+
+fn fn_reaches_raw(prog:core_ir.CoreProgram,mut memo:Memo,key:Str,busy:List[Str])->Bool{
+match memo.raw.get(key){
+some(v)=>return v
+none=>{}
+}
+if busy.contains(key){
+return false
+}
+let fi=match memo.fn_idx.get(key){
+some(i)=>i
+none=>return false
+}
+let f=prog.fns[fi]
+if f.is_lib{
+return false
+}
+var callees:List[Str]=[]
+var hits=false
+collect_raw_edges(prog,mut memo,f.body,mut callees,mut hits)
+if not hits{
+let nb=busy+[key]
+for c in callees{
+if fn_reaches_raw(prog,mut memo,c,nb){
+hits=true
+break
+}
+}
+}
+let _=memo.raw.insert(key,hits)
+hits
+}
+
+fn collect_raw_edges(prog:core_ir.CoreProgram,mut memo:Memo,e:core_ir.CoreExpr,mut callees:List[Str],mut hits:Bool){
+if hits{ return }
+match e.kind{
+CLit|CVar{..}=>{}
+CFnRef{target,..}=>target_raw_edge(prog,mut memo,target,mut callees,mut hits)
+CLet{init,..}=>collect_raw_edges(prog,mut memo,init,mut callees,mut hits)
+CSeq{items,..}=>{ for it in items{
+collect_raw_edges(prog,mut memo,it,mut callees,mut hits)
+if hits{ return }
+} }
+CCall{target,args,..}=>{
+target_raw_edge(prog,mut memo,target,mut callees,mut hits)
+if hits{ return }
+for a in args{
+collect_raw_edges(prog,mut memo,a,mut callees,mut hits)
+if hits{ return }
+}
+}
+CClosure{body,..}|CUnsafe{body}|CComptime{body}=>collect_raw_edges(prog,mut memo,body,mut callees,mut hits)
+CWith{setup,body,..}=>{
+collect_raw_edges(prog,mut memo,setup,mut callees,mut hits)
+if not hits{ collect_raw_edges(prog,mut memo,body,mut callees,mut hits) }
+}
+}
+}
+
+fn target_raw_edge(prog:core_ir.CoreProgram,mut memo:Memo,t:core_ir.CallTarget,mut callees:List[Str],mut hits:Bool){
+match t{
+CFn(id)=>{
+let info=prog.fn_targets[id]
+if info.is_raw_prim or(info.pkg=="std"and not fn_bypass(prog,mut memo,info.key,[]).is_empty()){ hits=true }
+else if info.pkg!="std"{ callees.push(info.key) }
+}
+CImplMethod(id)=>{
+let info=prog.impl_targets[id]
+if info.pkg=="std"and not fn_bypass(prog,mut memo,info.key,[]).is_empty(){ hits=true }
+else if info.pkg!="std"{ callees.push(info.key) }
+}
+CInvariant{key,..}=>callees.push(key)
+CFnVal{callee,..}=>collect_raw_edges(prog,mut memo,callee,mut callees,mut hits)
+CTraitMethod(_)|CBuiltin{..}=>{}
+}
+}
+
+fn target_keeps_arg(prog:core_ir.CoreProgram,mut memo:Memo,t:core_ir.CallTarget,j:Int,nargs:Int,busy:List[Str])->Bool{
+match t{
+CFn(id)=>{
+let info=prog.fn_targets[id]
+if info.is_extern or info.is_host or info.is_intrinsic{ return true }
+fn_keeps_param(prog,mut memo,info.key,j,nargs,busy)
+}
+CImplMethod(id)=>{
+let info=prog.impl_targets[id]
+fn_keeps_param(prog,mut memo,info.key,j,nargs,busy)
+}
+CTraitMethod(_)|CFnVal{..}|CBuiltin{..}|CInvariant{..}=>true
+}
+}
+
+fn fn_keeps_param(prog:core_ir.CoreProgram,mut memo:Memo,key:Str,j:Int,nargs:Int,busy:List[Str])->Bool{
+match memo.keeps.get(key){
+some(ks)=>return if ks.len()==nargs and j>=0 and j<nargs{ ks[j] }else{ true }
+none=>{}
+}
+if busy.contains(key){
+return false
+}
+let fi=match memo.fn_idx.get(key){
+some(i)=>i
+none=>return true
+}
+let f=prog.fns[fi]
+if f.params.len()!=nargs or j<0 or j>=nargs{
+return true
+}
+let nb=busy+[key]
+var ks:List[Bool]=[]
+for i in 0..f.params.len(){
+let pid=f.params[i].0
+let esc=pid<0 or expr_escapes(prog,mut memo,f.body,pid,false,nb)
+ks.push(esc)
+}
+let _=memo.keeps.insert(key,ks)
+ks[j]
+}
+
+fn expr_escapes(prog:core_ir.CoreProgram,mut memo:Memo,e:core_ir.CoreExpr,pid:Int,in_clos:Bool,busy:List[Str])->Bool{
+match e.kind{
+CLit|CFnRef{..}=>false
+CVar{local_id,..}=>local_id==pid
+CLet{init,..}=>expr_escapes(prog,mut memo,init,pid,in_clos,busy)
+CSeq{items,..}=>{
+for it in items{
+if expr_escapes(prog,mut memo,it,pid,in_clos,busy){ return true }
+}
+false
+}
+CCall{target,args,..}=>{
+let callee_esc=match target{
+CFnVal{callee,..}=>{
+match callee.kind{
+CVar{local_id,..}=>if local_id==pid{ in_clos }else{ false }
+_=>expr_escapes(prog,mut memo,callee,pid,in_clos,busy)
+}
+}
+CFn(_)|CImplMethod(_)|CTraitMethod(_)|CBuiltin{..}|CInvariant{..}=>false
+}
+if callee_esc{ return true }
+for j in 0..args.len(){
+let a=args[j]
+let kept=in_clos or target_keeps_arg(prog,mut memo,target,j,args.len(),busy)
+if not kept{
+match a.kind{
+CVar{local_id,..}=>{ if local_id==pid{ continue } }
+CClosure{body,..}=>{ if expr_escapes(prog,mut memo,body,pid,false,busy){ return true } else { continue } }
+_=>{}
+}
+}
+if expr_escapes(prog,mut memo,a,pid,in_clos,busy){ return true }
+}
+false
+}
+CClosure{body,..}=>expr_escapes(prog,mut memo,body,pid,true,busy)
+CWith{setup,body,..}=>expr_escapes(prog,mut memo,setup,pid,in_clos,busy)or expr_escapes(prog,mut memo,body,pid,in_clos,busy)
+CUnsafe{body}|CComptime{body}=>expr_escapes(prog,mut memo,body,pid,in_clos,busy)
+}
+}
+
+// --- Per-function walker ---
+struct Walker{
+prog:core_ir.CoreProgram
+inferred:Set[Str]
+memo:Memo
+has_flows:Bool
+has_lent:Bool
+fn_pkg:Str
+is_lib:Bool
+in_test:Bool
+facts:BodyFacts
+found:List[diag.Diag]
+handled:List[Str]
+io_input:Int
+unsafe_depth:Int
+ret_effects:List[Str]
+direct_los:List[Int]
+limit:List[Str]
+obs:List[(core_ir.CoreExpr,types.Ty,List[Str],Int)]
+srcs:Map[Int,List[core_ir.CoreExpr]]
+changed:List[Int]
+fixed:List[Int]
+done:Map[Str,Bool]
+judged:Map[Str,Bool]
+fnval_calls:Int
+fnval_unknown:Int
+trait_calls:Int
+trait_unknown:Int
+nonlit_violations:Int
+}
+
+fn make_walker(prog:core_ir.CoreProgram,inferred:Set[Str],memo:Memo,pkg:Str,is_lib:Bool,in_test:Bool,ret_effects:List[Str])->Walker{
+Walker{
+prog:prog,inferred:inferred,memo:memo,
+has_flows:not prog.flows.is_empty(),has_lent:not prog.lent.is_empty(),
+fn_pkg:pkg,is_lib:is_lib,in_test:in_test,
+facts:empty_facts(),found:[],handled:[],io_input:0,unsafe_depth:0,
+ret_effects:ret_effects,direct_los:[],limit:[],
+obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
+fnval_calls:0,fnval_unknown:0,trait_calls:0,trait_unknown:0,nonlit_violations:0,
+}
+}
+
+fn is_value_expr(e:core_ir.CoreExpr)->Bool{
+match e.kind{
+CClosure{..}|CFnRef{..}|CLit=>false
+CVar{..}=>true
+_=>true
+}
+}
+
+fn is_method_val_expr(e:core_ir.CoreExpr)->Bool{
+match e.kind{
+CFnRef{target,..}=>match target{
+CImplMethod(_)|CTraitMethod(_)=>true
+_=>false
+}
+CSeq{items,kind,..}=>match kind{
+STail=>if not items.is_empty(){ is_method_val_expr(items[items.len()-1]) }else{ false }
+_=>false
+}
+_=>false
+}
+}
+
+impl Walker{
+fn child(self,limit:List[Str])->Walker{
+Walker{
+prog:self.prog,inferred:self.inferred,memo:self.memo,
+has_flows:self.has_flows,has_lent:self.has_lent,
+fn_pkg:self.fn_pkg,is_lib:self.is_lib,in_test:self.in_test,
+facts:empty_facts(),found:[],handled:self.handled,io_input:self.io_input,unsafe_depth:self.unsafe_depth,
+ret_effects:[],direct_los:self.direct_los,limit:limit,
+obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
+fnval_calls:0,fnval_unknown:0,trait_calls:0,trait_unknown:0,nonlit_violations:0,
+}
+}
+
+fn perform(mut self,eff:Str,sp:core_ir.Span,bypass:Bool){
+if not is_eff(eff){
+if not manifest.is_bound(eff){ self.facts.vars.push((eff,sp)) }
+return
+}
+for e in manifest.expand_effects([eff]){
+if bypass or not self.handled.contains(e){ self.facts.sites.push((e,sp)) }
+}
+}
+
+fn note_fs_half(mut self,half:Str,sp:core_ir.Span){
+if self.fn_pkg==""or self.fn_pkg=="std"or not self.prog.pkg_halves.contains(self.fn_pkg)or half==""{ return }
+if half.starts_with("pkg:"){
+let other=half.byte_slice(4,half.byte_len())
+if other==self.fn_pkg{ return }
+let mine=self.prog.pkg_halves.get(self.fn_pkg).unwrap_or([])
+match self.prog.pkg_halves.get(other){
+some(theirs)=>{ if theirs.all(|c|mine.contains(c)){ return } }
+none=>{}
+}
+self.facts.fs_sites.push(("fs",sp))
+return
+}
+self.facts.fs_sites.push((half,sp))
+}
+
+fn handled_mask(self)->List[Str]{
+if self.handled.is_empty(){ return [] }
+self.handled.filter(|h|h!="async")
+}
+
+fn replaced(self,sp:core_ir.Span)->List[Str]{
+if self.handled.is_empty(){ return [] }
+if self.direct_los.contains(sp.lo){
+return self.handled
+}
+self.handled.filter(|h|h=="async")
+}
+
+fn meet(mut self,e:core_ir.CoreExpr,want:types.Ty){
+self.obs.push((e,want,self.handled,self.io_input))
+}
+
+fn bound_value(mut self,e:core_ir.CoreExpr){
+if not is_value_expr(e){
+return
+}
+match e.ty{
+TFn(_,_,_)=>self.meet(e,types.Ty.TFn([],types.Ty.TUnit,self.limit))
+_=>{}
+}
+}
+
+fn lend(mut self,e:core_ir.CoreExpr){
+let param=match self.prog.lent.get(core_ir.span_key(e.span)){
+some(t)=>t
+none=>return
+}
+let held=e.ty
+if types.lists_effects(held){
+match exceeds(param,held,self.is_lib){
+some(_)=>{
+self.nonlit_violations+=1
+self.found.push(diag.error("E0488",e.span.lo,e.span.hi,"this is lent as `mut` to a parameter whose type lists more effects than this variable's, or none: the callee could put any function into it"))
+}
+none=>{}
+}
+}
+}
+
+fn refuse(mut self,sp:core_ir.Span,allowed:List[Str],what:Str){
+let k="{sp.lo}:{sp.hi}"
+if self.done.contains(k){ return }
+let _=self.done.insert(k,true)
+self.nonlit_violations+=1
+let shown=allowed.map(|x|"`!{x}`").join(" ")
+self.found.push(diag.error("E0488",sp.lo,sp.hi,"{what}, but it goes where the function type allows only {shown}"))
+}
+
+fn leaf(mut self,e:core_ir.CoreExpr,want:types.Ty){
+match exceeds(e.ty,want,self.is_lib){
+some(x)=>{
+let what=if x.0==""{"the effects of this function value are not known here (its type lists none, or names an effect parameter)"}else{"this function value performs `!{x.0}`"}
+self.refuse(e.span,x.1,what)
+}
+none=>{}
+}
+}
+
+fn judge_sig(mut self,name:Str,sp:core_ir.Span,declared:List[Str],allowed:List[Str]){
+for x in declared{
+if not is_eff_or_bound(x){
+self.refuse(sp,allowed,"`{name}` performs the effects of its effect parameter `!{x}`")
+return
+}
+}
+for x in manifest.expand_effects(declared){
+if x!="panic"and not manifest.is_bound(x)and not allowed.contains(x){
+self.refuse(sp,allowed,"`{name}` performs `!{x}`")
+return
+}
+}
+}
+
+fn judge_shape(mut self,sp:core_ir.Span,param_tys:List[types.Ty],ret_ty:types.Ty,wp:List[types.Ty],wr:types.Ty){
+var over=exceeds_all(wp,param_tys,self.is_lib)
+if over.is_none(){
+over=exceeds(ret_ty,wr,self.is_lib)
+}
+match over{
+some(x)=>self.refuse(sp,x.1,"what this function takes or returns does not stay within the lists of the type it goes into")
+none=>{}
+}
+}
+
+fn judge_fn(mut self,info:core_ir.FnTargetInfo,sp:core_ir.Span,want:types.Ty){
+let (wp,wr,effects)=match want{
+TFn(p,r,f)=>(p,r,f)
+_=>return
+}
+match bound_of(effects){
+some(a)=>{
+let allowed=a+self.replaced(sp)
+if self.inferred.contains(info.key){
+self.facts.bounded.push((allowed,info.key,sp))
+}else{
+self.judge_sig(info.name,sp,info.declared,allowed)
+}
+}
+none=>{}
+}
+self.judge_shape(sp,info.param_tys,info.ret_ty,wp,wr)
+}
+
+fn judge_impl_method(mut self,info:core_ir.ImplTargetInfo,sp:core_ir.Span,want:types.Ty){
+let (wr,effects)=match want{
+TFn(_,r,f)=>(r,f)
+_=>return
+}
+match bound_of(effects){
+some(a)=>{
+let allowed=a+self.replaced(sp)
+if self.inferred.contains(info.key){
+self.facts.bounded.push((allowed,info.key,sp))
+return
+}
+self.judge_sig(info.method,sp,info.declared,allowed)
+}
+none=>{}
+}
+match exceeds(info.ret_ty,wr,self.is_lib){
+some(x)=>self.refuse(sp,x.1,"what this method returns does not stay within the lists of the type it goes into")
+none=>{}
+}
+}
+
+fn judge_trait_method(mut self,info:core_ir.TraitTargetInfo,sp:core_ir.Span,want:types.Ty){
+let (wr,effects)=match want{
+TFn(_,r,f)=>(r,f)
+_=>return
+}
+match bound_of(effects){
+some(a)=>{
+let allowed=a+self.replaced(sp)
+self.judge_sig(info.method,sp,info.declared,allowed)
+}
+none=>{}
+}
+match exceeds(info.ret_ty,wr,self.is_lib){
+some(x)=>self.refuse(sp,x.1,"what this method returns does not stay within the lists of the type it goes into")
+none=>{}
+}
+}
+
+fn limit_closure(mut self,f:core_ir.CoreExpr,allowed:List[Str],only:Bool){
+var w=self.child(allowed)
+w.walk_expr(f,false)
+self.memo=w.memo
+var shown:List[Str]=[]
+for site in w.facts.sites{
+if site.0!="panic"and known_eff(site.0)and not allowed.contains(site.0)and not shown.contains(site.0){
+shown.push(site.0)
+let al=allowed.map(|x|"`!{x}`").join(" ")
+self.found.push(diag.error("E0488",site.1.lo,site.1.hi,"this performs `!{site.0}`, but the closure is passed where the function type allows only {al}"))
+}
+}
+for c in w.facts.calls{
+var lim=allowed+c.2
+if c.3{ lim.push("async") }
+self.facts.bounded.push((lim,c.0,c.1))
+}
+for o in w.obs{
+if o.0.span!=f.span{
+self.obs.push(o)
+}
+}
+for en in w.srcs.entries(){
+let _=self.srcs.insert(en.0,en.1)
+}
+for l in w.changed{ self.changed.push(l) }
+for l in w.fixed{ self.fixed.push(l) }
+if only{
+for d in w.found{ self.found.push(d) }
+for b in w.facts.bounded{ self.facts.bounded.push(b) }
+}
+}
+
+fn judge_all(mut self){
+var i=0
+while i<self.obs.len(){
+let o=self.obs[i]
+self.handled=o.2
+self.io_input=o.3
+var seen:List[Int]=[]
+self.judge(o.0,o.1,mut seen)
+i+=1
+}
+self.handled=[]
+self.io_input=0
+}
+
+fn judge(mut self,e:core_ir.CoreExpr,want:types.Ty,mut seen:List[Int]){
+if not types.lists_effects(want){
+return
+}
+let ktag=match e.kind{
+CLit=>"l"
+CVar{..}=>"v"
+CFnRef{..}=>"r"
+CLet{..}=>"b"
+CSeq{..}=>"s"
+CCall{..}=>"c"
+CClosure{..}=>"f"
+CWith{..}=>"w"
+CUnsafe{..}=>"u"
+CComptime{..}=>"m"
+}
+let at="{ktag}:{e.span.lo}:{e.span.hi}:{lists_of(want)}:{self.handled.join(",")}:{self.io_input}"
+if self.judged.contains(at){
+return
+}
+let _=self.judged.insert(at,true)
+match e.kind{
+CSeq{items,kind,..}=>{
+match kind{
+STail=>{
+if not items.is_empty(){
+self.judge(items[items.len()-1],want,mut seen)
+}
+}
+SBranch(n)=>{
+for k in n..items.len(){
+self.judge(items[k],want,mut seen)
+}
+}
+SList=>{
+match want{
+TBuiltin(_,a)=>if not a.is_empty(){
+for x in items{ self.judge(x,a[0],mut seen) }
+}
+_=>{}
+}
+}
+STuple=>{
+match want{
+TTuple(ws)=>if ws.len()==items.len(){
+for k in 0..items.len(){ self.judge(items[k],ws[k],mut seen) }
+}
+_=>{}
+}
+}
+SStruct(_,fnames)=>{
+match want{
+TAdt(id,args)=>{
+match self.prog.adt_fields.get(id){
+some(af)=>{
+let n=if fnames.len()<items.len(){fnames.len()}else{items.len()}
+for k in 0..n{
+let fnm=fnames[k]
+for d in af.fields{
+if d.0==fnm{
+self.judge(items[k],types.subst(d.1,af.generics,args),mut seen)
+}
+}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+SPlain=>self.leaf(e,want)
+}
+}
+CUnsafe{body}|CComptime{body}=>self.judge(body,want,mut seen)
+CClosure{is_returned,..}=>{
+match want{
+TFn(_,_,effects)=>{
+match bound_of(effects){
+some(allowed)=>if not is_returned{
+self.limit_closure(e,allowed,false)
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+CFnRef{target,..}=>{
+match target{
+CFn(id)=>self.judge_fn(self.prog.fn_targets[id],e.span,want)
+CImplMethod(id)=>self.judge_impl_method(self.prog.impl_targets[id],e.span,want)
+CTraitMethod(id)=>self.judge_trait_method(self.prog.trait_targets[id],e.span,want)
+CFnVal{..}|CBuiltin{..}|CInvariant{..}=>self.leaf(e,want)
+}
+}
+CVar{local_id,..}=>{
+let is_fn=match e.ty{
+TFn(_,_,_)=>true
+_=>false
+}
+if self.srcs.contains(local_id)and not self.changed.contains(local_id)and(is_fn or self.fixed.contains(local_id)){
+if not seen.contains(local_id){
+seen.push(local_id)
+for x in self.srcs.get(local_id).unwrap_or([]){
+self.judge(x,want,mut seen)
+}
+let _=seen.pop()
+}
+}else{
+self.leaf(e,want)
+}
+}
+CCall{target,args,..}=>{
+match target{
+CBuiltin{name}=>{
+match want{
+TBuiltin(_,a)=>{
+if args.len()==1 and(name=="some"or name=="ok")and not a.is_empty(){
+self.judge(args[0],a[0],mut seen)
+return
+}
+if args.len()==1 and name=="err"and a.len()==2{
+self.judge(args[0],a[1],mut seen)
+return
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+self.leaf(e,want)
+}
+CLit|CLet{..}|CWith{..}=>self.leaf(e,want)
+}
+}
+
+fn check_target(mut self,t:core_ir.CallTarget,sp:core_ir.Span,is_call:Bool,check_switch:Bool){
+match t{
+CFn(id)=>{
+let info=self.prog.fn_targets[id]
+if check_switch and info.switch_cap!=""{
+self.facts.switch_sites.push((info.switch_cap,sp))
+}
+if info.is_host{ self.perform(if info.name.starts_with("audio_"){"audio"}else{"web"},sp,false)
+return }
+if info.is_extern{
+if self.unsafe_depth==0{ self.found.push(diag.error("E0441",sp.lo,sp.hi,"foreign call `{info.name}` requires an `unsafe` block")) }
+self.perform("ffi",sp,false)
+self.perform("unsafe",sp,false)
+return
+}
+if info.is_x86_gate and self.unsafe_depth==0{ self.found.push(diag.error("E0441",sp.lo,sp.hi,"privileged instruction `{info.name}` requires an `unsafe` block")) }
+if info.is_intrinsic and(info.origin.is_none()or(info.is_pub_pkg and not self.is_lib)){ self.perform("unsafe",sp,false) }
+let raw=not self.handled.is_empty()and(info.is_raw_prim or fn_reaches_raw(self.prog,mut self.memo,info.key,[]))
+let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,info.key,[])}
+if self.inferred.contains(info.key){
+let mask=if raw or not byp.is_empty(){[]}else{self.handled_mask()}
+self.facts.calls.push((info.key,sp,mask,self.handled.contains("async")))
+}else{
+for e in info.declared{
+if not info.eff_params.contains(e)or is_eff(e){
+if self.io_input>0 and(e=="stdio"or e=="io")and is_input_reader(info.origin,info.name){
+for x in manifest.expand_effects([e]){ if x!="stdio"and not self.handled.contains(x){ self.facts.sites.push((x,sp)) } }
+}else{ self.perform(e,sp,raw or byp.contains(e)) }
+if e=="fs"or e=="io"{ self.note_fs_half(info.fs_half,sp) }
+}
+}
+}
+}
+CImplMethod(id)=>{
+let info=self.prog.impl_targets[id]
+let raw=not self.handled.is_empty()and fn_reaches_raw(self.prog,mut self.memo,info.key,[])
+let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,info.key,[])}
+if self.inferred.contains(info.key){
+let mask=if raw or not byp.is_empty(){[]}else{self.handled_mask()}
+self.facts.calls.push((info.key,sp,mask,self.handled.contains("async")))
+}else{
+for e in info.declared{
+if not info.eff_params.contains(e)or is_eff(e){
+self.perform(e,sp,raw or byp.contains(e))
+if e=="fs"or e=="io"{ self.note_fs_half(info.fs_half,sp) }
+}
+}
+}
+}
+CTraitMethod(id)=>{
+let info=self.prog.trait_targets[id]
+if is_call{
+self.trait_calls+=1
+if not info.eff_params.is_empty(){ self.trait_unknown+=1 }
+if info.is_scope_exit{ self.found.push(diag.error("E0524",sp.lo,sp.hi,"`exit` called through trait `Scope`: effects of the impl would not be seen")) }
+}
+for e in info.declared{
+if not info.eff_params.contains(e)or is_eff(e){
+self.perform(e,sp,false)
+if e=="fs"or e=="io"{ self.note_fs_half(info.fs_half,sp) }
+}
+}
+}
+CFnVal{callee,param_tys:_,ret_ty:_,effects}=>{
+if not self.limit.is_empty(){
+self.bound_value(callee)
+}
+self.walk_expr(callee,false)
+if is_call{
+self.fnval_calls+=1
+var has_var=false
+for e in effects{
+if not is_eff(e)and not manifest.is_bound(e){ has_var=true }
+self.perform(e,sp,false)
+if e=="fs"or e=="io"{ self.note_fs_half("fs",sp) }
+}
+if has_var{ self.fnval_unknown+=1 }
+}
+}
+CBuiltin{name}=>{
+if name=="panic"or name=="todo"or name=="unreachable"or name=="assert"{ self.perform("panic",sp,false) }
+else if name=="asm"{
+if self.unsafe_depth==0{ self.found.push(diag.error("E0441",sp.lo,sp.hi,"`asm` requires an `unsafe` block")) }
+self.perform("unsafe",sp,false)
+}
+}
+CInvariant{key,..}=>{
+self.facts.calls.push((key,sp,self.handled_mask(),self.handled.contains("async")))
+}
+}
+}
+
+fn summarize(mut self,e:core_ir.CoreExpr)->(List[Str],List[Str]){
+var sub=self.child([])
+sub.walk_expr(e,true)
+self.memo=sub.memo
+var effs:List[Str]=[]
+for s in sub.facts.sites{ if not effs.contains(s.0){ effs.push(s.0) } }
+var calls:List[Str]=[]
+for c in sub.facts.calls{ if not calls.contains(c.0){ calls.push(c.0) } }
+(effs,calls)
+}
+
+fn no_wait(mut self,a:core_ir.CoreExpr,what:Str){
+match a.kind{
+CClosure{..}=>{
+let s=self.summarize(a)
+if s.0.contains("async"){
+self.found.push(diag.error("E0488",a.span.lo,a.span.hi,"this waits (`!async`), but the closure of `{what}` runs on a thread of its own"))
+}
+let allowed=non_async_effs()
+for ck in s.1{
+self.facts.bounded.push((allowed,ck,a.span))
+}
+}
+_=>{
+let known=match a.kind{
+CFnRef{..}=>true
+CVar{local_id,..}=>self.srcs.contains(local_id)
+_=>false
+}
+if known{
+self.meet(a,types.Ty.TFn([],types.Ty.TUnit,non_async_effs()))
+}
+match a.ty{
+TFn(_,_,effects)=>{
+if effects.contains("async"){
+self.found.push(diag.error("E0488",a.span.lo,a.span.hi,"this function waits (`!async`), but `{what}` runs it on a thread of its own"))
+}else if effects.any(|x|not is_eff_or_bound(x)){
+self.found.push(diag.error("E0488",a.span.lo,a.span.hi,"the effects of this function are not known here (an effect parameter), and one of them may be a wait (`!async`), which `{what}` cannot run on a thread of its own"))
+}
+}
+_=>{}
+}
+}
+}
+}
+
+fn check_call_args(mut self,target:core_ir.CallTarget,args:List[core_ir.CoreExpr]){
+let (ptys,decl,eparams,spawn_what,is_lock)=match target{
+CFn(id)=>{
+let info=self.prog.fn_targets[id]
+(info.param_tys,info.declared,info.eff_params,if info.name=="task.spawn_thread"{"task.spawn_thread"}else{""},false)
+}
+CImplMethod(id)=>{
+let info=self.prog.impl_targets[id]
+(info.param_tys,info.declared,info.eff_params,if info.is_job_submit{"JobPool.submit"}else{""},info.is_shared_lock)
+}
+CTraitMethod(id)=>{
+let info=self.prog.trait_targets[id]
+(info.param_tys,info.declared,info.eff_params,"",false)
+}
+CFnVal{param_tys,effects,..}=>(param_tys,effects,[],"",false)
+CBuiltin{..}|CInvariant{..}=>([],[],[],"",false)
+}
+let off=match target{ CImplMethod(_)|CTraitMethod(_)=>if args.len()>ptys.len(){1}else{0}, _=>0 }
+let check_dir=not self.handled.is_empty()or self.io_input>0
+for i in 0..args.len(){
+let a=args[i]
+let is_dir=check_dir and not target_keeps_arg(self.prog,mut self.memo,target,i,args.len(),[])
+let pi=i-off
+var sched=false
+if pi>=0 and pi<ptys.len(){
+match ptys[pi]{
+TFn(_,_,listed)=>{
+if listed.contains("async")and not decl.contains("async"){ sched=true }
+let poly=listed.any(|x|eparams.contains(x)and decl.contains(x))
+let is_clos=match a.kind{ CClosure{..}=>true, _=>false }
+if poly and not is_clos{
+match a.ty{
+TFn(_,_,aeffs)=>{ for eff in aeffs{ if not(sched and eff=="async"){ self.perform(eff,a.span,false) } } }
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+if spawn_what!=""and pi==0{
+self.no_wait(a,spawn_what)
+}
+if is_lock and self.summarize(a).0.contains("async"){
+self.found.push(diag.error("E0465",a.span.lo,a.span.hi,"this waits while holding a `Shared` lock"))
+}
+match a.kind{
+CClosure{is_scoped_mut,..}=>{
+if is_scoped_mut{
+let s=self.summarize(a)
+for eff in s.0{ if eff=="async"or eff=="net"{ self.found.push(diag.error("E0485",a.span.lo,a.span.hi,"waits inside a scoped mutating closure")) } }
+for ck in s.1{ self.facts.held_calls.push((ck,a.span)) }
+}
+if sched{
+self.handled.push("async")
+self.walk_expr(a,is_dir)
+let _=self.handled.pop()
+}else{
+self.walk_expr(a,is_dir)
+}
+}
+_=>self.walk_expr(a,is_dir)
+}
+}
+}
+
+fn walk_pure(mut self,e:core_ir.CoreExpr,code:Str,what:Str){
+let bs=self.facts.sites.len()
+let bc=self.facts.calls.len()
+let bv=self.facts.vars.len()
+self.walk_expr(e,false)
+var first_site:Opt[(Str,core_ir.Span)]=none
+while self.facts.sites.len()>bs{
+match self.facts.sites.pop(){
+some(s)=>{ if code=="E0442"or s.0!="panic"{ first_site=some(s) } }
+none=>{}
+}
+}
+var pure_cs:List[(Str,core_ir.Span)]=[]
+while self.facts.calls.len()>bc{
+match self.facts.calls.pop(){
+some(c)=>pure_cs.push((c.0,c.1))
+none=>{}
+}
+}
+var first_var:Opt[(Str,core_ir.Span)]=none
+while self.facts.vars.len()>bv{
+match self.facts.vars.pop(){
+some(v)=>first_var=some(v)
+none=>{}
+}
+}
+match first_site{
+some(s)=>{
+self.found.push(diag.error(code,s.1.lo,s.1.hi,"{what} must be pure, but this performs `!{s.0}`"))
+return
+}
+none=>{}
+}
+for c in pure_cs{
+self.facts.pure_calls.push((c.0,c.1,code,what))
+}
+if pure_cs.is_empty(){
+match first_var{
+some(v)=>self.found.push(diag.error(code,v.1.lo,v.1.hi,"{what} must be pure, but this performs the effects of the function value `{v.0}`"))
+none=>{}
+}
+}
+}
+
+// In a dependency `test` block, `with m = val { ... }` is allowed without a grant: skip `switch_cap` on the synthetic `m.install(val)` call,
+// while still walking `val` and all nested expressions normally.
+fn walk_test_with_setup(mut self,e:core_ir.CoreExpr){
+match e.kind{
+CSeq{items,..}=>{ for it in items{ self.walk_test_with_setup(it) } }
+CLet{init,..}=>self.walk_test_with_setup(init)
+CCall{target,args,..}=>{
+let is_sw=match target{
+CFn(id)=>self.prog.fn_targets[id].switch_cap!=""and args.len()==1
+_=>false
+}
+if is_sw{
+self.check_target(target,e.span,true,false)
+self.check_call_args(target,args)
+}else{
+self.walk_expr(e,false)
+}
+}
+_=>self.walk_expr(e,false)
+}
+}
+
+// Exhaustive over all 10 variants of core_ir.CoreExprKind (no wildcard).
+fn walk_expr(mut self,e:core_ir.CoreExpr,direct:Bool){
+if direct{
+self.direct_los.push(e.span.lo)
+}
+if self.has_flows{
+match self.prog.flows.get(core_ir.span_key(e.span)){
+some(want)=>self.meet(e,want)
+none=>{}
+}
+}
+match e.kind{
+CLit|CVar{..}=>{}
+CFnRef{target,is_intrinsic,is_lib,is_pub_pkg}=>{
+if is_intrinsic{
+self.found.push(diag.error("E0536",e.span.lo,e.span.hi,"runtime intrinsic cannot be taken as a value"))
+if not is_lib or(is_pub_pkg and not self.is_lib){ self.perform("unsafe",e.span,false) }
+}
+let sh=self.handled
+let sio=self.io_input
+let is_dir=direct or self.direct_los.contains(e.span.lo)
+if not is_dir and(not sh.is_empty()or sio>0){
+self.handled=sh.filter(|h|h=="async")
+self.io_input=0
+}
+self.check_target(target,e.span,false,true)
+// Private function with written effect list taken as a value: hold it to its written list.
+match target{
+CFn(id)=>{
+let info=self.prog.fn_targets[id]
+if self.inferred.contains(info.key){
+match bound_of(info.declared){
+some(set)=>self.facts.bounded.push((set+self.handled,info.key,e.span))
+none=>{}
+}
+}
+}
+_=>{}
+}
+self.handled=sh
+self.io_input=sio
+}
+CLet{local_id,name:_,init,is_assign,is_typed,is_fixed}=>{
+if is_assign{
+if self.srcs.contains(local_id){
+var all=self.srcs.get(local_id).unwrap_or([])
+all.push(init)
+let _=self.srcs.insert(local_id,all)
+}
+}else if not is_typed{
+let _=self.srcs.insert(local_id,[init])
+if is_fixed{
+self.fixed.push(local_id)
+}
+}
+self.walk_expr(init,false)
+}
+CSeq{items,..}=>{ for it in items{ self.walk_expr(it,false) } }
+CCall{target,args,mut_args}=>{
+for mi in mut_args{
+if mi>=0 and mi<args.len(){
+let a=args[mi]
+if self.has_lent{ self.lend(a) }
+match a.kind{
+CVar{local_id,..}=>self.changed.push(local_id)
+_=>{}
+}
+}
+}
+if not self.limit.is_empty(){
+for a in args{
+if is_method_val_expr(a){
+match a.ty{
+TFn(_,_,_)=>self.meet(a,types.Ty.TFn([],types.Ty.TUnit,self.limit))
+_=>{}
+}
+}
+self.bound_value(a)
+}
+}
+self.check_target(target,e.span,true,true)
+self.check_call_args(target,args)
+}
+CClosure{body,is_returned,..}=>{
+let sh=self.handled
+let sio=self.io_input
+let is_dir=direct or self.direct_los.contains(e.span.lo)
+if not is_dir and(not sh.is_empty()or sio>0){
+self.handled=sh.filter(|h|h=="async")
+self.io_input=0
+}
+if is_returned and not self.ret_effects.is_empty(){
+let allowed=self.ret_effects
+self.limit_closure(e,allowed,true)
+}else{
+let saved_ret=self.ret_effects
+self.ret_effects=[]
+self.walk_expr(body,false)
+self.ret_effects=saved_ret
+}
+self.handled=sh
+self.io_input=sio
+}
+CWith{handler,setup,body}=>{
+if self.in_test and handler!=""{
+self.walk_test_with_setup(setup)
+}else{
+self.walk_expr(setup,false)
+}
+let before=self.handled.len()
+if handler=="io"{ self.io_input+=1 }
+else if handler!=""{ for h in manifest.expand_effects([handler]){ self.handled.push(h) } }
+self.walk_expr(body,false)
+if handler=="io"{ self.io_input-=1 }
+while self.handled.len()>before{ let _=self.handled.pop() }
+}
+CUnsafe{body}=>{
+self.perform("unsafe",e.span,false)
+self.unsafe_depth+=1
+self.walk_expr(body,false)
+self.unsafe_depth-=1
+}
+CComptime{body}=>self.walk_pure(body,"E0443","`comptime` code")
+}
+}
+}
+
+fn masked_effs(eff_map:Map[Str,List[Str]],key:Str,mask:List[Str],quiet_async:Bool)->List[Str]{
+let es=eff_map.get(key).unwrap_or([])
+if mask.is_empty()and not quiet_async{ return es }
+es.filter(|e|not mask.contains(e)and not(quiet_async and e=="async"))
+}
+
+// --- Provenance (Why) computation using O(1) walk_idx lookup ---
+fn chain_of(walks:List[FnWalk],walk_idx:Map[Str,Int],eff_map:Map[Str,List[Str]],key:Str,eff:Str,depth:Int)->List[Str]{
+let idx=match walk_idx.get(key){
+some(i)=>i
+none=>return []
+}
+let fw=walks[idx]
+if depth>12 or fw.facts.sites.any(|x|x.0==eff)or fw.f.performs.contains(eff){
+return [fw.f.name]
+}
+for c in fw.facts.calls{
+if masked_effs(eff_map,c.0,c.2,c.3).contains(eff){
+return [fw.f.name]+chain_of(walks,walk_idx,eff_map,c.0,eff,depth+1)
+}
+}
+[fw.f.name]
+}
+
+fn leaf_span(walks:List[FnWalk],walk_idx:Map[Str,Int],eff_map:Map[Str,List[Str]],key:Str,eff:Str,depth:Int)->Opt[core_ir.Span]{
+if depth>12{ return none }
+let idx=match walk_idx.get(key){
+some(i)=>i
+none=>return none
+}
+let fw=walks[idx]
+for st in fw.facts.sites{
+if st.0==eff{ return some(st.1) }
+}
+if fw.f.performs.contains(eff){
+return some(fw.f.span)
+}
+for c in fw.facts.calls{
+if masked_effs(eff_map,c.0,c.2,c.3).contains(eff){
+return leaf_span(walks,walk_idx,eff_map,c.0,eff,depth+1)
+}
+}
+none
+}
+
+fn why_of(walks:List[FnWalk],walk_idx:Map[Str,Int],eff_map:Map[Str,List[Str]],fw:FnWalk,top:Str)->List[CapWhy]{
+var out:List[CapWhy]=[]
+for s in fw.facts.sites{
+if s.0!="panic"and is_eff(s.0)and not out.any(|w|w.effect==s.0){
+out.push(CapWhy{effect:s.0,lo:s.1.lo,hi:s.1.hi,chain:[top]})
+}
+}
+for pe in fw.f.performs{
+if pe!="panic"and is_eff(pe)and not out.any(|w|w.effect==pe){
+out.push(CapWhy{effect:pe,lo:fw.f.span.lo,hi:fw.f.span.hi,chain:[top]})
+}
+}
+for c in fw.facts.calls{
+for x in masked_effs(eff_map,c.0,c.2,c.3){
+if x!="panic"and is_eff(x)and not out.any(|w|w.effect==x){
+let at=leaf_span(walks,walk_idx,eff_map,c.0,x,0).unwrap_or(c.1)
+out.push(CapWhy{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(walks,walk_idx,eff_map,c.0,x,0)})
+}
+}
+}
+let has_env=out.any(|w|w.effect=="env")
+out.filter(|w|not(has_env and w.effect=="env:args"))
+}
+
+/// Run the capability & effect checker solely over `prog: core_ir.CoreProgram`.
+pub fn check(prog:core_ir.CoreProgram)->CapReport{
+var found:List[diag.Diag]=[]
+
+// 1. Inline `asm("...")` text & operand checks (E0457).
+for ac in prog.asm_checks{
+if not ac.is_str_lit{
+found.push(diag.error("E0457",ac.arg_span.lo,ac.arg_span.hi,"`asm` takes a string literal"))
+continue
+}
+for bsp in ac.bad_op_spans{
+found.push(diag.error("E0457",bsp.lo,bsp.hi,"an operand of `asm` is an integer, `Bool`, `Char` or `Ptr`"))
+}
+match asmtext.parse(ac.text,ac.n_ops){
+ok(_)=>{}
+err(msg)=>found.push(diag.error("E0457",ac.arg_span.lo,ac.arg_span.hi,msg))
+}
+}
+
+// 2. `@performs(...)` attribute validation (E0478).
+for pe in prog.performs_errs{
+found.push(diag.error("E0478",pe.span.lo,pe.span.hi,pe.msg))
+}
+
+// 3. Trait-impl effect subset checks (E0524).
+for tc in prog.trait_checks{
+let allowed=manifest.expand_effects(tc.trait_effects)
+for e in manifest.expand_effects(tc.impl_effects){
+if e!="panic"and not allowed.contains(e){
+found.push(diag.error("E0524",tc.span.lo,tc.span.hi,"`{tc.method}` declares `!{e}`, but trait `{tc.trait_name}` does not"))
+break
+}
+}
+}
+
+// 4. Cross-package orphan rule & method name collision checks (E0423 / E0424).
+for dc in prog.dep_impl_checks{
+if dc.pkg==""or dc.pkg=="std"or dc.target_pkg==dc.pkg{ continue }
+match dc.trait_name{
+none=>{
+found.push(diag.error("E0423",dc.span.lo,dc.span.hi,"cannot add methods to `{dc.target_shown}`: it is a type of another package"))
+}
+some(tname)=>{
+if dc.is_operator_own_arg{ continue }
+if dc.trait_pkg!=dc.pkg{
+found.push(diag.error("E0423",dc.span.lo,dc.span.hi,"cannot implement `{tname}` for `{dc.target_shown}`: neither is defined in this package"))
+continue
+}
+for n in dc.own_methods{
+if dc.taken_names.contains(n){
+found.push(diag.error("E0424",dc.span.lo,dc.span.hi,"`{dc.target_shown}` already has a method or field `{n}`: a package may not give the type of another package a second one"))
+break
+}
+}
+}
+}
+}
+
+var inferred_set:Set[Str]=Set.new()
+var fn_idx:Map[Str,Int]=Map.new()
+for i in 0..prog.fns.len(){
+let f=prog.fns[i]
+let _=fn_idx.insert(f.key,i)
+if f.is_inferable{ inferred_set.insert(f.key) }
+}
+var memo=Memo{
+fn_idx:fn_idx,
+hmods:builtins.handler_modules(),
+keeps:Map.new(),
+bypass:Map.new(),
+raw:Map.new(),
+}
+
+var walks:List[FnWalk]=[]
+var walk_idx:Map[Str,Int]=Map.new()
+var fnval_calls=0
+var fnval_unknown=0
+var trait_calls=0
+var trait_unknown=0
+var nonlit_violations=0
+for f in prog.fns{
+var w=make_walker(prog,inferred_set,memo,f.pkg,f.is_lib,f.kind==core_ir.FnKind.KTest,f.ret_effects)
+for c in f.contracts{ w.walk_pure(c,"E0442","contracts") }
+if f.kind!=core_ir.FnKind.KContractOnly{
+w.walk_expr(f.body,false)
+if not w.obs.is_empty(){
+w.judge_all()
+}
+}
+memo=w.memo
+if f.owned_eff!=""{
+w.facts.sites=w.facts.sites.map(|s|if s.0=="ffi"or s.0=="unsafe"or(f.owned_eff=="gpu"and s.0=="async"){(f.owned_eff,s.1)}else{s})
+}
+for d in w.found{ found.push(d) }
+fnval_calls+=w.fnval_calls
+fnval_unknown+=w.fnval_unknown
+trait_calls+=w.trait_calls
+trait_unknown+=w.trait_unknown
+nonlit_violations+=w.nonlit_violations
+let wi=walks.len()
+let _=walk_idx.insert(f.key,wi)
+walks.push(FnWalk{f:f,facts:w.facts})
+}
+
+// Fast fixpoint over inferred functions (private fns, private methods, struct invariants).
+var eff_map:Map[Str,List[Str]]=Map.new()
+var work_idxs:List[Int]=[]
+for i in 0..walks.len(){
+let fw=walks[i]
+if not fw.f.is_inferable{ continue }
+var base:List[Str]=manifest.expand_effects(fw.f.declared)
+for pe in fw.f.performs{ if not base.contains(pe){ base.push(pe) } }
+for s in fw.facts.sites{ if not base.contains(s.0){ base.push(s.0) } }
+let _=eff_map.insert(fw.f.key,base)
+if not fw.facts.calls.is_empty(){
+work_idxs.push(i)
+}
+}
+loop{
+var changed=false
+for i in work_idxs{
+let fw=walks[i]
+var cur=eff_map.get(fw.f.key).unwrap_or([])
+var upd=false
+for c in fw.facts.calls{
+for x in masked_effs(eff_map,c.0,c.2,c.3){
+if not cur.contains(x){
+cur.push(x)
+upd=true
+}
+}
+}
+if upd{
+let _=eff_map.insert(fw.f.key,cur)
+changed=true
+}
+}
+if not changed{ break }
+}
+
+var entries:List[CapEntry]=[]
+var main_effs:List[Str]=[]
+var main_why:List[CapWhy]=[]
+var main_lo=0
+var has_main=false
+var inv_with_effs=0
+var dep_violations=0
+for fw in walks{
+let f=fw.f
+for pc in fw.facts.pure_calls{
+for x in eff_map.get(pc.0).unwrap_or([]){
+if pc.2=="E0442"or x!="panic"{
+found.push(diag.error(pc.2,pc.1.lo,pc.1.hi,"{pc.3} must be pure, but this performs `!{x}`"))
+break
+}
+}
+}
+for b in fw.facts.bounded{
+for x in eff_map.get(b.1).unwrap_or([]){
+if x!="panic"and not b.0.contains(x){
+if not found.any(|d|d.code=="E0488"and d.lo==b.2.lo and d.hi==b.2.hi){
+found.push(diag.error("E0488",b.2.lo,b.2.hi,"`{b.1}` performs `!{x}`, outside allowed effects"))
+}
+break
+}
+}
+}
+for hc in fw.facts.held_calls{
+let pe=eff_map.get(hc.0).unwrap_or([])
+if pe.contains("async")or pe.contains("net"){ found.push(diag.error("E0485",hc.1.lo,hc.1.hi,"waits inside a scoped mutating closure via `{hc.0}`")) }
+}
+var performed:List[(Str,core_ir.Span)]=fw.facts.sites
+for v in fw.facts.vars{ if f.eff_params.contains(v.0){ performed.push(v) } }
+for pe in f.performs{ performed.push((pe,f.span)) }
+for c in fw.facts.calls{ for x in masked_effs(eff_map,c.0,c.2,c.3){ performed.push((x,c.1)) } }
+
+if f.kind==core_ir.FnKind.KInvariant{
+if performed.any(|p|p.0!="panic"){ inv_with_effs+=1 }
+if not f.is_lib{
+if not performed.is_empty(){
+let p=performed[0]
+found.push(diag.error("E0442",p.1.lo,p.1.hi,"the invariants of `{f.name}` must be pure, but this performs `!{p.0}`"))
+}else if not fw.facts.vars.is_empty(){
+let v=fw.facts.vars[0]
+found.push(diag.error("E0442",v.1.lo,v.1.hi,"the invariants of `{f.name}` must be pure, but this performs the effects of the function value `{v.0}`"))
+}
+}
+}
+if f.kind==core_ir.FnKind.KConst{
+for p in performed{
+found.push(diag.error("E0442",p.1.lo,p.1.hi,"constant `{f.name}` must be pure, but this performs `!{p.0}`"))
+break
+}
+}
+if f.pkg!=""and f.pkg!="std"{
+match prog.pkg_caps.get(f.pkg){
+some(granted)=>{
+var seen_dep:List[Str]=[]
+for p in performed{
+if p.0=="panic"or not is_eff(p.0)or manifest.is_bound(p.0)or seen_dep.contains(p.0)or manifest.allows_effect(granted,p.0){ continue }
+seen_dep.push(p.0)
+dep_violations+=1
+found.push(diag.error("E0214",p.1.lo,p.1.hi,"package `{f.pkg}` is not granted the capability `{p.0}`"))
+}
+}
+none=>{}
+}
+match prog.pkg_halves.get(f.pkg){
+some(held)=>{
+for fs in fw.facts.fs_sites{
+let miss=match fs.0{
+"fs:read"|"fs:write"=>if held.contains(fs.0){""}else{fs.0}
+"fs:both"=>if not held.contains("fs:read"){"fs:read"}else if not held.contains("fs:write"){"fs:write"}else{""}
+"fs"=>"fs", _=>""
+}
+if miss!=""{ dep_violations+=1
+found.push(diag.error("E0214",fs.1.lo,fs.1.hi,"package `{f.pkg}` is not granted the capability `{miss}`")) }
+}
+}
+none=>{}
+}
+match prog.pkg_switches.get(f.pkg){
+some(held)=>{
+var seen_sw:List[Int]=[]
+for sw in fw.facts.switch_sites{
+if held.contains(sw.0)or seen_sw.contains(sw.1.lo){ continue }
+seen_sw.push(sw.1.lo)
+dep_violations+=1
+found.push(diag.error("E0214",sw.1.lo,sw.1.hi,"package `{f.pkg}` is not granted the capability `{sw.0}`"))
+}
+}
+none=>{}
+}
+}
+if(f.kind==core_ir.FnKind.KFn or f.kind==core_ir.FnKind.KMethod or f.kind==core_ir.FnKind.KTraitDefault)and not(f.kind==core_ir.FnKind.KFn and f.name=="main"){
+if not f.is_inferable{
+let declared=manifest.expand_effects(f.declared)
+var missing:List[Str]=[]
+for p in performed{
+if p.0!="panic"and not declared.contains(p.0)and not missing.contains(p.0)and not(p.0=="env:args"and missing.contains("env")){
+missing.push(p.0)
+found.push(diag.error("E0440",p.1.lo,p.1.hi,"`{f.name}` performs `!{p.0}` here, but its signature does not declare it"))
+}
+}
+}
+if f.kind==core_ir.FnKind.KFn and not f.declared.is_empty(){
+for d in f.declared{
+let cov=manifest.expand_effects([d])
+let used=f.is_naked or d=="alloc"or manifest.is_bound(d)or performed.any(|p|cov.contains(p.0))
+if not used{ found.push(diag.warning("W0006",f.span.lo,f.span.hi,"`{f.name}` declares `!{d}` but never performs it")) }
+}
+}
+}
+if f.is_root and f.kind==core_ir.FnKind.KFn and(f.name=="main"or f.name=="entry_main")and not f.is_status_wrapper{
+has_main=true
+main_lo=f.span.lo
+main_why=why_of(walks,walk_idx,eff_map,fw,f.name)
+for w in main_why{
+if not is_eff(w.effect){
+found.push(diag.error("E0440",w.lo,w.hi,"internal: effect variable `{w.effect}` leaked into `main`"))
+}else if not main_effs.contains(w.effect){
+main_effs.push(w.effect)
+}
+}
+}
+if f.kind==core_ir.FnKind.KTest and(f.is_dep_entry or f.in_root_file){
+let tw=why_of(walks,walk_idx,eff_map,fw,f.name)
+var te:List[Str]=[]
+for w in tw{
+if not is_eff(w.effect){
+found.push(diag.error("E0440",w.lo,w.hi,"internal: effect variable `{w.effect}` leaked into `{f.name}`"))
+}else if not te.contains(w.effect){
+te.push(w.effect)
+}
+}
+entries.push(CapEntry{kind:"test",name:f.name,lo:f.span.lo,effects:norm_entry_effs(te),why:tw})
+}
+}
+if has_main{ entries.insert(0,CapEntry{kind:"main",name:"main",lo:main_lo,effects:norm_entry_effs(main_effs),why:main_why}) }
+CapReport{
+found:found, entries:entries, inferred:eff_map,
+stats:CapStats{fns_checked:walks.len(),fnval_calls:fnval_calls,fnval_unknown:fnval_unknown,trait_calls:trait_calls,trait_unknown:trait_unknown,invariants_with_effs:inv_with_effs,dep_violations:dep_violations,nonlit_violations:nonlit_violations},
+}
+}
