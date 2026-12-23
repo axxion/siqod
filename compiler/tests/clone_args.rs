@@ -1,6 +1,6 @@
 //! Cloning on constant, closure and dead arguments (9.93):
 //! - `List.int_order` (used by `sort_by` on `Int` keys) specializes its key closure so the key loop has no `call_indirect`.
-//! - Self-recursive callees called with a known closure specialize and call their own clone directly.
+//! - A recursive callee called with a closure is not specialized: `!noalloc` refuses the closure, and the build must allocate it too (`bounds_exact.rs`).
 //! - Parameters that every caller passes the same scalar constant for are folded in place and dropped.
 //! - Dead (unused) parameters are dropped from private callees while keeping `mut` parameters and caller traps intact.
 //! - Small callees (<= 60 instructions) called with distinct profitable constants get at most 2 specialized clones.
@@ -80,7 +80,7 @@ fn main() {
 }
 
 #[test]
-fn recursive_callee_specializes_known_closure() {
+fn a_recursive_callee_is_not_specialized_for_a_closure() {
     let src = r#"
 fn walk(n: Int, acc: Int, f: |Int| -> Int) -> Int {
     if n <= 0 {
@@ -99,10 +99,7 @@ fn main() {
 "#;
     check_same("rec_closure.sq", src);
     let dump = format!("\n{}", sir_of("rec_closure.sq", src, &[]));
-    let copies = func_bodies(&dump, "walk ");
-    assert!(copies.len() >= 3, "expected specialized copies of recursive walk, got {}:\n{dump}", copies.len());
-    let direct_copies = copies.iter().filter(|c| !c.contains("call_indirect") && !c.contains("closure_is:") && !c.contains("closure ")).count();
-    assert!(direct_copies >= 2, "expected 2 direct closure-free specialized copies of walk, got {direct_copies}:\n{}", copies.join("\n---\n"));
+    assert_eq!(func_bodies(&dump, "walk ").len(), 1, "{dump}");
 }
 
 #[test]
