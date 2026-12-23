@@ -111,7 +111,7 @@ fn freestanding_riscv64_limits_and_failures() {
     let wild = "use std.io\nfn peek(n: Int) -> Int !io !unsafe {\n    if n > 0 {\n        return peek(n - 1) + 1\n    }\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(16)\n        p.read()\n    }\n}\npub fn main() !io !unsafe {\n    io.print(\"{peek(3)}\")\n}\n";
     let (status, out) = boot(&build(wild, false));
     assert_eq!(status, 101);
-    assert!(out.starts_with("error: invalid memory access\n  in peek\n"), "{out}");
+    assert!(out.starts_with("error: invalid memory access\n  in peek at t.sq:8\n"), "{out}");
 }
 
 /// A kernel with a timer interrupt (`@interrupt(7)`, the machine timer of the `virt` machine) and tasks: the handler

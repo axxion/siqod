@@ -165,7 +165,8 @@ pub fn spawn[T:Send,e](self,f:||->T!e)->task.Handle[T]!e!async{
 // The task's frame holds what `f` captures, out of sight of `sys_send_box` (frames are kept in words): all of
 // it is shared first, as the spawner keeps `f`.
 task.sys_share_all(f)
-task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)),false)}
+let origin=task.sys_spawn_site()
+task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)),false,origin)}
 }
 /// Stops every task started in this scope (see `Handle.cancel`).
 pub fn cancel(self){
@@ -174,7 +175,8 @@ task.sys_cancel_scope(self.id)
 /// Starts `f` as a task of a data-parallel helper: it may run on the threads of the pool.
 fn spawn_part[T:Send,e](self,f:||->T!e)->task.Handle[T]!e!async{
 task.sys_share_all(f)
-task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)),true)}
+let origin=task.sys_spawn_site()
+task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)),true,origin)}
 }
 }
 impl[T]task.Handle[T]{
@@ -947,6 +949,8 @@ supervised:List[Bool]
 lost:List[Int]
 /// Per task that failed under a supervisor: the failure, a boxed `(message, where, trace)` (0: none, or it was taken).
 trap:List[Int]
+/// Per task: the native trace-table code offset where the task was spawned (0 for `main` or non-native).
+spawn_site:List[Int]
 /// A host loop drives the scheduler (`sys_drive`): whether one does, whether it is inside `sys_drive` now,
 /// whether it has been told to look again (`poked`) and how, the scope of the tasks it started (-1 before
 /// the first), and how many sources of wakes it has besides the tasks (threads, callbacks).
@@ -1049,7 +1053,7 @@ const FD_TABLE=1048576
 const EP_ENTER=64
 const EP_LEAVE=24
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0}
+task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -1400,10 +1404,13 @@ let w=s.frame[next]
 s.frame[next]=0
 let step=s.step[next]
 let held=s.contained[next]
+let origin=s.spawn_site[next]
 task.sys_put(own s)
 // The main task fails the program, and so does a task that no supervising scope is above (the first trap ends the program); the
 // failure of a task under `task.supervise` is kept for whoever asks (`try_join`) and fails whoever joins it.
+let prev=task.sys_set_spawn(origin)
 let r=if next==0{step(w,task.Turn.Step)}else{task.sys_try_step(step,w,task.Turn.Step,held)}
+let _p=task.sys_set_spawn(prev)
 var t=task.sys_state()
 t.running-=1
 t.active[next]=false
@@ -2136,8 +2143,8 @@ t=all.sibling[t]
 task.sys_put(own all)
 }
 /// Starts the task whose frame is `frame`, with the steps of its result type.
-fn sys_start[T](scope:Int,frame:Int,pooled:Bool)->Int{
-task.sys_spawn(scope,frame,own|w,_k|task.sys_step[T](w),own|w,_k|task.sys_release[T](w),own|w,_k|task.sys_release_frame[T](w),pooled)
+fn sys_start[T](scope:Int,frame:Int,pooled:Bool,origin:Int)->Int{
+task.sys_spawn(scope,frame,own|w,_k|task.sys_step[T](w),own|w,_k|task.sys_release[T](w),own|w,_k|task.sys_release_frame[T](w),pooled,origin)
 }
 /// Releases the frame of a task that did not finish: the frame is stepped while this thread is cancelling,
 /// which makes it (and the frames it waits for) release what it holds and give `Again`.
@@ -2157,7 +2164,7 @@ let st=task.sys_state()
 task.sys_put(own st)
 }
 }
-fn sys_spawn(scope:Int,frame:Int,own step:|Int,task.Turn|->Int,own release:|Int,task.Turn|->(),own drop:|Int,task.Turn|->(),pooled:Bool)->Int{
+fn sys_spawn(scope:Int,frame:Int,own step:|Int,task.Turn|->Int,own release:|Int,task.Turn|->(),own drop:|Int,task.Turn|->(),pooled:Bool,origin:Int)->Int{
 var st=task.sys_state()
 let id=st.frame.len()
 st.frame.push(frame)
@@ -2182,6 +2189,7 @@ st.cancelled.push(false)
 st.drop.push(drop)
 st.contained.push(scope>=0 and(st.supervised[scope]or(st.owner[scope]>=0 and st.contained[st.owner[scope]])))
 st.trap.push(0)
+st.spawn_site.push(origin)
 if st.newest[scope]<0{
 st.oldest[scope]=id
 }else{
@@ -2758,8 +2766,9 @@ const DRIVE_STEPS=4096
 /// was `stdio`). Collect the result with `poll`, or `cancel` the task.
 pub fn start[T:Send,e](f:||->T!e)->task.Handle[T]!e{
 task.sys_share_all(f)
+let origin=task.sys_spawn_site()
 let scope=task.sys_host_scope()
-let id=task.sys_start[T](scope,task.sys_send_box(task.sys_frame(f)),false)
+let id=task.sys_start[T](scope,task.sys_send_box(task.sys_frame(f)),false,origin)
 task.sys_notify()
 task.Handle{id:id}
 }
@@ -2981,6 +2990,12 @@ task.sys_wait_ms(task.sys_drive())
 fn sys_global()->Int
 @intrinsic
 fn sys_set_global(w:Int)
+/// The native trace-table code offset of the caller that spawned a task (0 outside native).
+@intrinsic
+fn sys_spawn_site()->Int
+/// Stores the running task's spawn site in this thread's block and returns the previous value.
+@intrinsic
+fn sys_set_spawn(site:Int)->Int
 /// Moves a value into a word: the word holds its reference until `sys_unbox` takes it back.
 @intrinsic
 fn sys_box[T](value:T)->Int

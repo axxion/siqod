@@ -643,7 +643,7 @@ if cell_op(name){
 return true
 }
 if name.starts_with("task.sys_"){
-return["task.sys_global","task.sys_set_global","task.sys_cancel_flag","task.sys_set_cancel_flag","task.sys_box","task.sys_unbox","task.sys_try_step","task.sys_rethrow","task.sys_poll","task.sys_epoll_new","task.sys_epoll_arm","task.sys_epoll_wait","task.sys_send_box","task.sys_thread","task.sys_thread_join","task.sys_threads","task.sys_threads_set","task.sys_hosted","task.sys_worker","task.sys_idle","task.sys_wake_idle","task.sys_wait","task.sys_wake_gen","task.sys_can_wait","task.sys_take_word","task.sys_put_word","task.sys_share_all","task.sys_sim_draw"].contains(name)
+return["task.sys_global","task.sys_set_global","task.sys_cancel_flag","task.sys_set_cancel_flag","task.sys_spawn_site","task.sys_set_spawn","task.sys_box","task.sys_unbox","task.sys_try_step","task.sys_rethrow","task.sys_poll","task.sys_epoll_new","task.sys_epoll_arm","task.sys_epoll_wait","task.sys_send_box","task.sys_thread","task.sys_thread_join","task.sys_threads","task.sys_threads_set","task.sys_hosted","task.sys_worker","task.sys_idle","task.sys_wake_idle","task.sys_wait","task.sys_wake_gen","task.sys_can_wait","task.sys_take_word","task.sys_put_word","task.sys_share_all","task.sys_sim_draw"].contains(name)
 }
 if name=="eq"{
 var lists_ok=false
@@ -2061,6 +2061,7 @@ tr_known:Map[Str,Int]
 // file + 1 or 0, line) where the source line changes.
 tr_frames:List[(Int,List[(Int,dwarf.Step)])]
 tr_lines:List[(Int,Int,Int)]
+tr_clines:List[(Int,Int,Int,Int)]
 files:List[sir.SrcFile]
 index:Int
 at:Int
@@ -2313,6 +2314,10 @@ const PROF_HEAD=4160
 // The word (of the area `prof.sys_area` gives) where the ring of frame times starts, and how many it holds.
 const PROF_RING=16448
 const PROF_FRAMES=2048
+// Whether `name` is one of the functions of `std.task` that start a task and ask where they were called.
+fn task_spawner(name:Str)->Bool{
+name.starts_with("task.start")or name.starts_with("task.Scope.spawn")
+}
 fn task_word()->Int{
 runtime.DATA_SIZE
 }
@@ -3523,6 +3528,21 @@ self.at=at
 let deep=if at>=sir.INLINED{self.f.inlined[at-sir.INLINED].at}else{at}
 let fl=sir.line_of(self.files,deep)
 let pos=self.a.pos()
+if self.use_rt{
+let p=self.position(at)
+let cn=self.tr_clines.len()
+if cn>0{
+let cl=self.tr_clines[cn-1]
+if cl.1==p.0 and cl.2==p.1 and cl.3==p.2{
+}else if cl.0==pos{
+self.tr_clines.set(cn-1,(pos,p.0,p.1,p.2))
+}else{
+self.tr_clines.push((pos,p.0,p.1,p.2))
+}
+}else{
+self.tr_clines.push((pos,p.0,p.1,p.2))
+}
+}
 let n=self.tr_lines.len()
 if n>0{
 let last=self.tr_lines[n-1]
@@ -11679,6 +11699,40 @@ self.store(v,RAX)
 self.uses_tasks=true
 self.load(RAX,args[0])
 self.a.store(B64,x64.mem_data(cancel_word()),RAX)
+}else if name=="task.sys_spawn_site"{
+self.uses_tasks=true
+if not self.use_rt{
+self.a.mov_ri(RAX,0)
+self.store(v,RAX)
+}else if task_spawner(self.f.name){
+// Not inlined: our caller's return address sits at our frame depth above rsp.
+let depth=self.tr_funcs[self.index].1
+self.a.load(B64,RAX,x64.mem_base(RSP,depth))
+self.a.lea(RCX,x64.Mem.MLabel(self.rt.code))
+self.a.alu_rr(x64.ALU_SUB,B64,RAX,RCX)
+self.store(v,RAX)
+}else{
+// Inlined into the caller of `spawn`: strip the inline layers of `spawn` itself and record a site at a unique label.
+var at=self.at
+while at>=sir.INLINED and task_spawner(self.f.inlined[at-sir.INLINED].callee){
+at=self.f.inlined[at-sir.INLINED].call
+}
+let l=self.a.new_label()
+self.a.lea(RAX,x64.Mem.MLabel(l))
+self.a.lea(RCX,x64.Mem.MLabel(self.rt.code))
+self.a.alu_rr(x64.ALU_SUB,B64,RAX,RCX)
+self.a.bind(l)
+let p=self.position(at)
+self.tr_sites.push((self.a.pos(),self.index,p.0,p.1,0,p.2))
+self.store(v,RAX)
+}
+}else if name=="task.sys_set_spawn"{
+self.uses_tasks=true
+self.load(RCX,args[0])
+runtime.thread_block(mut self.a,self.threads,self.target==TARGET_WINDOWS)
+self.a.load(B64,RAX,x64.mem_base(R8,runtime.B_SPAWN))
+self.a.store(B64,x64.mem_base(R8,runtime.B_SPAWN),RCX)
+self.store(v,RAX)
 }else if name=="task.sys_box"or name=="task.sys_unbox"{
 if self.is_float(args[0]){
 self.fload(0,args[0])
@@ -13184,7 +13238,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
+var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
@@ -13276,17 +13330,57 @@ for k in 0..4{
 out.push((x>>(8*k))&255)
 }
 }
-// The trace table at `rt.trace`: the number of sites and of functions and two zero words, then per
-// site 24 bytes (return offset from `rt.code`, offset of its function's record, offset of its file's
-// name or 0, line, bytes of stack arguments, offset of its inlined call or 0), per function 16 bytes
-// (offset of its name, depth, start and end offsets of its code), per inlined call 16 bytes (offset
-// of the callee's name, offset of the call it is inlined into or 0, offset of the file's name or 0,
-// line of the call), then the names as string objects. Offsets count from the start of the table; a
-// name offset of 0 leaves the frame out. Files are named without their directory.
-fn trace_table(mut a:x64.Asm,rt:runtime.Runtime,funcs:List[(Str,Int,Int,Int)],sites:List[(Int,Int,Int,Int,Int,Int)],inlines:List[(Str,Int,Int,Int)],files:List[sir.SrcFile]){
+// The trace table at `rt.trace`: the number of sites, of functions, a zero word (used as a
+// no-file sentinel at `[rt.trace + 8]`), and the byte offset of the compact line-table header
+// `[lines_at, lines_len]`. Then per site 24 bytes (return offset from `rt.code`, offset of its
+// function's record, offset of its file's name or 0, line, bytes of stack arguments, offset of
+// its inlined call or 0), per function 16 bytes (offset of its name, depth, start and end offsets
+// of its code), per inlined call 16 bytes (offset of the callee's name, offset of the call it is
+// inlined into or 0, offset of the file's name or 0, line of the call), per compact line row 16
+// bytes (code offset from `rt.code`, offset of its inlined call or 0, offset of its file's name
+// or 0, line), the 8-byte line-table header, and the names as string objects. Offsets count from
+// the start of the table; a name offset of 0 leaves the frame out. Files are named without their
+// directory.
+fn trace_table(mut a:x64.Asm,rt:runtime.Runtime,funcs:List[(Str,Int,Int,Int)],sites:List[(Int,Int,Int,Int,Int,Int)],inlines:List[(Str,Int,Int,Int)],clines:List[(Int,Int,Int,Int)],files:List[sir.SrcFile]){
+// Build the compact per-instruction line rows for non-hidden functions (prologue takes the first
+// non-zero line of the body, matching `dwarf.sq`).
+var rows:List[(Int,Int,Int,Int)]=[]
+var ck=0
+for f in funcs{
+if sir.hidden_in_traces(f.0)or f.3<=f.2{
+continue
+}
+while ck<clines.len()and clines[ck].0<f.2{
+ck+=1
+}
+var body:List[(Int,Int,Int,Int)]=[]
+while ck<clines.len()and clines[ck].0<f.3{
+body.push(clines[ck])
+ck+=1
+}
+var first=(0,0,0)
+for r in body{
+if r.2!=0 and first.1==0{
+first=(r.1,r.2,r.3)
+}
+}
+var prev=(-1,-1,-1)
+if first.1!=0 and(body.is_empty()or body[0].0>f.2){
+rows.push((f.2,first.0,first.1,first.2))
+prev=first
+}
+for r in body{
+if r.2!=0 and(r.1!=prev.0 or r.2!=prev.1 or r.3!=prev.2){
+rows.push((r.0,r.1,r.2,r.3))
+prev=(r.1,r.2,r.3)
+}
+}
+}
 let funcs_at=16+24*sites.len()
 let inlines_at=funcs_at+16*funcs.len()
-let names_at=inlines_at+16*inlines.len()
+let lines_at=inlines_at+16*inlines.len()
+let lines_hdr_at=lines_at+16*rows.len()
+let names_at=lines_hdr_at+8
 var names:List[Int]=[]
 var fnames:List[Int]=[]
 var files_at:List[Int]=[]
@@ -13356,7 +13450,7 @@ ik+=1
 }
 }
 var out:List[Int]=[]
-for x in[sites.len(),funcs.len(),0,0]{
+for x in[sites.len(),funcs.len(),0,lines_hdr_at]{
 le32(mut out,x)
 }
 for s in sites{
@@ -13374,6 +13468,14 @@ let i=inlines[k]
 for x in[inline_names[k],inline_offset(inlines_at,i.3),file_offset(files_at,i.1),i.2]{
 le32(mut out,x)
 }
+}
+for r in rows{
+for x in[r.0,inline_offset(inlines_at,r.3),file_offset(files_at,r.1),r.2]{
+le32(mut out,x)
+}
+}
+for x in[lines_at,rows.len()]{
+le32(mut out,x)
 }
 for b in names{
 out.push(b)
@@ -13985,7 +14087,7 @@ runtime.emit_android(mut g.a,g.labels[m],g.rt,mut g.st,opts,android_area(base_da
 }else{
 runtime.emit_linux(mut g.a,g.labels[m],g.rt,mut g.st,opts)
 }
-trace_table(mut g.a,g.rt,g.tr_funcs,g.tr_sites,g.tr_inlines,g.files)
+trace_table(mut g.a,g.rt,g.tr_funcs,g.tr_sites,g.tr_inlines,g.tr_clines,g.files)
 runtime.emit_strings(mut g.a,g.st)
 var cstrings=-1
 if app{

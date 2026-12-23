@@ -845,6 +845,11 @@ err_at:Int
 pub lost_at:Int
 // The text of the program, to turn a position into `file:line:col` (`trace`); none: positions are not shown.
 pub src:Opt[diag.Source]
+// Where the running task was spawned, for the frame below its own in a trace: the function and the position of the call of `spawn`
+// (`function << 32 | position`, 0: none), the same for the latest call of a `spawn`, and which functions are a `spawn`.
+spawn_now:Int
+spawn_call:Int
+spawners:List[Bool]
 // The word the scheduler of `std.task` keeps its state in (`task.sys_global`).
 global:Int
 // The thread cancelling a frame, plus one (`task.sys_cancel_flag`): 0 when none.
@@ -888,15 +893,18 @@ pub tally_out:Map[Int,Int]
 // The bulk kernels of `hostcrypto.sq` are switched off (`crypto.use_hardware(false)`): the library's portable code runs instead.
 fast_off:Bool
 }
+fn spawners_of(funcs:List[sir.Func])->List[Bool]{
+funcs.map(|f|f.name.starts_with("task.start")or f.name.starts_with("task.Scope.spawn"))
+}
 // Frames of a trace shown at each end when the trace is long.
 const TRACE_EDGE=10
 pub const COV_SIZE=65536
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],frame_at:[],err_at:0,lost_at:0,src:none,global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,spawners:spawners_of(funcs),global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:false,host:host,frames:[],frame_at:[],err_at:0,lost_at:0,src:none,global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:false,host:host,frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,spawners:spawners_of(funcs),global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -2875,6 +2883,7 @@ self.frame_at=[]
 self.err_at=0
 self.lost_at=0
 self.global=0
+self.spawn_now=0
 self.boxes=[]
 self.free_boxes=[]
 self.contained=0
@@ -3018,6 +3027,12 @@ none=>{}
 }
 out.push(line)
 }
+if self.spawn_now!=0{
+let line=self.spawn_frame()
+if not line.is_empty(){
+out.push(line)
+}
+}
 if full or out.len()<=TRACE_EDGE*2+2{
 return out
 }
@@ -3047,6 +3062,16 @@ for k in out.len()-TRACE_EDGE..out.len(){
 cut.push(out[k])
 }
 cut
+}
+// The frame of the call that spawned the running task: empty when the standard library made the call.
+fn spawn_frame(self)->Str{
+let fid=self.spawn_now>>32
+let name=self.funcs[fid].name
+if sir.hidden_in_traces(name){
+return""
+}
+let w=self.place(self.spawn_now&0xFFFFFFFF)
+if w.is_empty(){name}else{"{name} at {w}"}
 }
 /// The position of a value of `f` in the text of the program (the call it was inlined at is not followed: the inlined code's own).
 fn at_of(self,f:sir.Func,v:Int)->Int{
@@ -3137,6 +3162,9 @@ let mask=kl.insts[v]
 let r=match inst{
 ICall(callee,xs)=>{
 var av=gather(mut vals,xs,mask,0)
+if self.spawners[callee]{
+self.spawn_call=(fid<<32)|self.at_of(f,v)
+}
 match self.call(callee,own av){
 ok(r)=>r
 err(e)=>{
@@ -3314,6 +3342,12 @@ hook(name,a)
 self.global=int_arg(a[0])?
 ok(Rv.RUnit)
 }
+"task.sys_spawn_site"=>ok(Rv.RInt(self.spawn_call))
+"task.sys_set_spawn"=>{
+let prev=self.spawn_now
+self.spawn_now=int_arg(a[0])?
+ok(Rv.RInt(prev))
+}
 // One thread here: a thread's closure runs at once, its handle holds the result; the scheduler's word is
 // taken by reading it.
 "task.sys_thread"=>{
@@ -3384,6 +3418,9 @@ var trace:List[Rv]=[]
 for fr in self.frames{
 trace.push(Rv.RStr(fr))
 }
+if self.spawn_now!=0 and not self.spawn_frame().is_empty(){
+trace.push(Rv.RStr(self.funcs[self.spawn_now>>32].name))
+}
 let at=if self.frames.is_empty(){""}else{self.frames[0]}
 let w=int_arg(self.task_op("task.sys_box",own[Rv.RAgg([Rv.RStr(msg),Rv.RStr(at),Rv.RList(trace)])])?)?
 self.frames=saved
@@ -3414,6 +3451,8 @@ _=>{}
 }
 self.frames=trace
 self.frame_at=[]
+// The names are those of the task that failed, with its spawn: the joiner's own spawn does not belong below them.
+self.spawn_now=0
 match xs[0]{
 RStr(msg)=>err(msg)
 _=>err("a task failed")
