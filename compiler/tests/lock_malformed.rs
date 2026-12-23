@@ -200,17 +200,24 @@ fn a_damaged_lock_file_ends_every_command_in_an_answer() {
     assert!(found.is_empty(), "{} findings:\n{}", found.len(), found.join("\n"));
 }
 
-/// The short hash in the message of a changed dependency, whatever the lock holds (the trap this file was made for).
+/// A hash that is not a package hash is refused where the lock is read (it names files); a well-formed one that differs is a
+/// changed dependency, shown by its first digits.
 #[test]
-fn a_changed_dependency_with_a_short_or_odd_hash_is_named_in_a_message() {
+fn a_hash_that_is_short_or_odd_is_refused_and_a_different_one_is_named() {
     let (root, app) = package("lockhash");
-    for (label, hash) in [("short", "abc"), ("one", "a"), ("non-ascii", "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"), ("twelve", "0123456789ab"), ("thirteen", "0123456789abc")] {
+    let check = |hash: &str| {
         std::fs::write(app.join("siq.lock"), format!("format 2\ndep lib 1.2.3 {hash}\ncaps lib stdio\nuses lib\n")).unwrap();
         let o = output_within(Command::new(common::siq()).current_dir(&app).args(["check", "--locked"]).env_remove("CI")).unwrap();
-        let err = String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n");
-        assert_eq!(o.status.code(), Some(2), "{label}: {err}");
-        assert!(err.contains(&format!("changed (hash {} -> ", hash.chars().take(12).collect::<String>())), "{label}: {err}");
+        (o.status.code(), String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n"))
+    };
+    for (label, hash) in [("short", "abc"), ("one", "a"), ("non-ascii", "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"), ("twelve", "0123456789ab"), ("thirteen", "0123456789abc")] {
+        let (status, err) = check(hash);
+        assert_eq!(status, Some(2), "{label}: {err}");
+        assert!(err.contains("siq.lock line 2") && err.contains("64 lower-case hexadecimal digits"), "{label}: {err}");
     }
+    let (status, err) = check(&"0123456789abcdef".repeat(4));
+    assert_eq!(status, Some(2), "{err}");
+    assert!(err.contains("changed (hash 0123456789ab -> "), "{err}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

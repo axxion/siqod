@@ -1148,11 +1148,12 @@ fn workspace_symbol_does_not_follow_linked_directories() {
     let main = path_to_uri(&src.join("main.sq"));
     assert!(diagnostics(&c.open(&main, "fn main() {}\n")).is_empty());
     finish(c);
-    // So does the walk behind the lock and the audit of the package.
-    for command in ["lock", "audit"] {
-        let out = Command::new(common::siq()).arg(command).current_dir(dir).output().unwrap();
-        assert!(out.status.success(), "{command}: {out:?}");
-    }
+    // So does the walk behind the lock and the audit of the package: the lock of a package without dependencies reads no
+    // source of its own, and the audit, which reads them all, ends by naming a link (it follows none).
+    let out = Command::new(common::siq()).arg("lock").current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "lock: {out:?}");
+    let out = Command::new(common::siq()).arg("audit").current_dir(dir).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("refused (link)"), "audit: {out:?}");
     for link in &links {
         // the link, not what it points to
         #[cfg(unix)]

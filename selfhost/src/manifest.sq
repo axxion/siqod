@@ -420,6 +420,19 @@ return false
 }
 true
 }
+/// The identity of a package as it is written: 64 lower-case hexadecimal digits (it names a file in a cache and in a registry).
+pub fn valid_hash(h:Str)->Bool{
+if h.byte_len()!=64{
+return false
+}
+for i in 0..64{
+let b=h.byte_at(i)
+if not((b>=48 and b<=57)or(b>=97 and b<=102)){
+return false
+}
+}
+true
+}
 fn all_digits(p:Str)->Bool{
 if p.is_empty(){
 return false
@@ -432,7 +445,8 @@ return false
 }
 true
 }
-fn valid_name(n:Str)->Bool{
+/// A package name: lower-case letters, digits and `_`, a letter first. Nothing else becomes a directory or a file of a package, a lock or a registry.
+pub fn valid_name(n:Str)->Bool{
 if n.is_empty()or n.byte_at(0)<97 or n.byte_at(0)>122{
 return false
 }
@@ -755,11 +769,11 @@ return"a path with the segment `{seg}`, which has a `~` and a digit (the short f
 }
 ""
 }
-// Whether the segment is the name of a Windows device: its base name (before the first dot, the spaces at its end dropped, capitals and
+/// Whether the segment is the name of a Windows device: its base name (before the first dot, the spaces at its end dropped, capitals and
 // small letters alike) is `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, or `COM` or `LPT` and a digit (or a superscript 1 to 3). The rule
 // of `fs.join_within` in the library, kept in text here because the compiler is built by an older compiler that has no such function; judged by
 // the text on every system, so a package builds or is refused alike everywhere.
-fn windows_device(seg:Str)->Bool{
+pub fn windows_device(seg:Str)->Bool{
 var base=seg
 let dot=seg.find(".")
 match dot{
@@ -924,35 +938,106 @@ ok(none)
 pub fn main_file(p:Package)->Str{
 join(p.root,"src/main.sq")
 }
-// A linked directory is followed, but no link inside it: two links to their own parent made a walk that did not end.
-fn walk_sources(dir:Str,linked:Bool,mut out:List[Str])!fs{
+/// Whether `path` itself is a symbolic link, or on Windows a junction (a path that is not there is not one). What the system cannot say counts as a link, so
+/// that nothing is written or removed on a guess; the interpreter (`siq test`) cannot say at all and answers no.
+pub fn linked(path:Str)->Bool!fs{
+match fs.is_link(path){
+ok(b)=>b
+err(fs.Err.NotFound(_))=>false
+err(e)=>not(e.text().contains("system error 38")or e.kind()==fs.Kind.NotDir or e.kind()==fs.Kind.Unsupported)
+}
+}
+/// Why `siq` does not write, remove or pack through the link at `path`.
+pub fn link_refusal(path:Str)->Str{
+"refused (link): `{path}` is a link (a symbolic link or a junction); siq does not write, remove or pack through a link inside a package: put a real directory or file there"
+}
+/// The refusal when one of the last `n` names of `path` is a link, else `""`. Those are the names `siq` adds below a directory of the user's; where the
+/// user keeps that directory, links above it included, is the user's choice and is not looked at.
+pub fn link_in_tail(path:Str,n:Int)->Str!fs{
+let parts=path.replace("\\","/").split("/")
+var k=if parts.len()>n{parts.len()-n}else{0}
+while k<parts.len(){
+let at=parts.take(k+1).join("/")
+if at!=""and at!="."and linked(at){
+return link_refusal(at)
+}
+k+=1
+}
+""
+}
+/// The refusal for a directory `siq` fills with files (a build's scratch below `target/`): one of its last `n` names, or an entry in it, is a link. `""` else.
+pub fn output_dir_refusal(dir:Str,n:Int)->Str!fs{
+let why=link_in_tail(dir,n)
+if why!=""{
+return why
+}
+match fs.list_dir(dir){
+ok(names)=>{
+for name in names{
+let at="{dir}/{name}"
+if linked(at){
+return link_refusal(at)
+}
+}
+}
+err(_)=>{}
+}
+""
+}
+// The `.sq` files under `dir`, and the links that lead to sources (a linked directory, a linked `.sq` file). No link is followed: a command that
+// reads or rewrites the sources of a package stays inside it. A link to nothing is neither.
+fn walk_sources(dir:Str,mut out:List[Str],mut links:List[Str])!fs{
 match fs.list_dir(dir){
 ok(names)=>{
 for n in names{
 let at="{dir}/{n}"
-if n.ends_with(".sq"){
+if linked(at){
+if fs.exists(at)and(n.ends_with(".sq")or fs.list_dir(at).is_ok()){
+links.push(at)
+}
+}else if n.ends_with(".sq"){
 out.push(at)
-}else{
-match fs.list_dir(at){
-ok(_)=>{
-let link=fs.is_link(at).unwrap_or(true)
-if not(linked and link){
-walk_sources(at,linked or link,mut out)
-}
-}
-err(_)=>{}
-}
+}else if fs.list_dir(at).is_ok(){
+walk_sources(at,mut out,mut links)
 }
 }
 }
 err(_)=>{}
 }
 }
-/// Every source file of the package, sorted: the `.sq` files under `src`.
+/// Every source file of the package, sorted: the `.sq` files under `src` that are not behind a link (`source_links` names the links).
 pub fn sources(p:Package)->List[Str]!fs{
+source_files(p.root)
+}
+/// `sources` of the directory of a package.
+pub fn source_files(root:Str)->List[Str]!fs{
 var out:List[Str]=[]
-walk_sources("{p.root}/src",false,mut out)
+var links:List[Str]=[]
+let src="{root}/src"
+if not linked(src){
+walk_sources(src,mut out,mut links)
+}
 out
+}
+/// The links under `src`, `src` itself included: what `sources` does not follow.
+pub fn source_links(root:Str)->List[Str]!fs{
+var out:List[Str]=[]
+var links:List[Str]=[]
+let src="{root}/src"
+if linked(src){
+return[src]
+}
+walk_sources(src,mut out,mut links)
+links
+}
+/// Why a command that reads or rewrites every source of the package at `root` does not run when a link leads to some of them, or `""`.
+pub fn source_link_refusal(root:Str)->Str!fs{
+let links=source_links(root)
+if links.is_empty(){
+return""
+}
+let more=if links.len()>1{" (and {links.len()-1} more)"}else{""}
+"refused (link): `{links[0]}` is a link (a symbolic link or a junction){more}: the sources of a package are the files under its `src/`, and a link there is not followed; put the files into the package, or name them as a `path` dependency"
 }
 /// A dependency found on disk, with the effects its dependents grant it.
 pub struct Resolved{
@@ -1071,6 +1156,11 @@ return err("`{p.manifest.name}` grants `{dep.name}` the capability `{c}`, which 
 none=>{}
 }
 let package=Package{root:dir,manifest:m}
+// What the lock would pin and the audit would read is what the build compiles: no link leads to a source of a dependency.
+let linked_source=source_link_refusal(dir)
+if linked_source!=""{
+return err("dependency `{dep.name}` of `{p.manifest.name}`: {linked_source}")
+}
 var known=-1
 for i in 0..out.len(){
 if out[i].package.manifest.name==dep.name{
