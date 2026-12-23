@@ -1,0 +1,362 @@
+// `siq semver --contracts OLD [NEW]`: what two versions of a package promise. Every `requires`, `ensures` and `invariant` removed or
+// added (a changed one is both), and new `unsafe` and `extern`. The exit status is 1 when a guarantee got weaker, 2 when a version
+// cannot be read (a file left out would pass the check without having been looked at).
+use std.fs
+use std.io
+use pkg.ast
+use pkg.lexer
+use pkg.manifest
+use pkg.parser
+use pkg.proc
+use pkg.srcread
+// What one function or struct of a package promises. A clause is (its text with parameters and the result by position, as written).
+struct Entry{
+public:Bool
+extern_:Bool
+requires_:List[(Str,Str)]
+ensures_:List[(Str,Str)]
+invariants:List[(Str,Str)]
+effects:List[Str]
+blocks:Int
+}
+fn blank(public:Bool)->Entry{
+Entry{public:public,extern_:false,requires_:[],ensures_:[],invariants:[],effects:[],blocks:0}
+}
+struct Book{
+keys:List[Str]
+entries:Map[Str,Entry]
+}
+fn record(mut book:Book,key:Str,e:Entry){
+match book.entries.get(key){
+some(old)=>{
+var both=old
+both.public=old.public or e.public
+for c in e.requires_{
+both.requires_.push(c)
+}
+for c in e.ensures_{
+both.ensures_.push(c)
+}
+for c in e.invariants{
+both.invariants.push(c)
+}
+for c in e.effects{
+both.effects.push(c)
+}
+both.blocks+=e.blocks
+let _p=book.entries.insert(key,both)
+}
+none=>{
+book.keys.push(key)
+let _p=book.entries.insert(key,e)
+}
+}
+}
+// The clause `e` as its conjuncts, so that `a and b` and two clauses `a`, `b` are the same promise.
+fn conjuncts(e:ast.Expr,mut out:List[ast.Expr]){
+match e.kind{
+Binary{op,lhs,rhs}=>match op{
+And=>{
+conjuncts(lhs,mut out)
+conjuncts(rhs,mut out)
+}
+_=>out.push(e)
+}
+_=>out.push(e)
+}
+}
+// The tokens of `e`: comments and layout do not count, a parameter is `$k` and the result of an `ensures` is `$r`.
+fn clause(src:Str,e:ast.Expr,params:List[Str],binding:Str)->(Str,Str){
+var parts:List[Str]=[]
+var after_dot=false
+for t in lexer.lex_range(src,e.span.lo,e.span.hi).toks{
+if t.kind=="Newline"or t.kind=="Eof"{
+continue
+}
+var text=src.byte_slice(t.lo,t.hi)
+if t.kind=="Ident"and not after_dot{
+if binding!=""and text==binding{
+text="$r"
+}else{
+match params.index_of(text){
+some(k)=>text="${k}"
+none=>{}
+}
+}
+}
+after_dot=t.kind=="Dot"
+parts.push(text)
+}
+var shown:List[Str]=[]
+for line in src.byte_slice(e.span.lo,e.span.hi).split("\n"){
+shown.push(line.trim())
+}
+let written=shown.join(" ")
+(parts.join(" "),if binding==""{written}else{"|{binding}| {written}"})
+}
+fn clauses(src:Str,e:ast.Expr,params:List[Str],binding:Str,mut out:List[(Str,Str)]){
+var parts:List[ast.Expr]=[]
+conjuncts(e,mut parts)
+for p in parts{
+out.push(clause(src,p,params,binding))
+}
+}
+fn function(src:Str,f:ast.FnDecl,public:Bool,extern_:Bool)->Entry{
+var out=blank(public)
+out.extern_=extern_
+let params=f.params.map(|p|p.name.name)
+for r in f.reqs{
+clauses(src,r,params,"",mut out.requires_)
+}
+for en in f.ens{
+let binding=match en.binding{
+some(b)=>b.name
+none=>""
+}
+clauses(src,en.cond,params,binding,mut out.ensures_)
+}
+for x in f.effects{
+if x.name=="unsafe"or x.name=="ffi"{
+out.effects.push(x.name)
+}
+}
+match f.body{
+some(b)=>{
+for x in ast.walk_block(b,[]){
+match x.kind{
+Unsafe(_)=>out.blocks+=1
+_=>{}
+}
+}
+}
+none=>{}
+}
+out
+}
+fn public(v:ast.Vis)->Bool{
+v==ast.Vis.Pub
+}
+fn text_of(src:Str,t:ast.Type)->Str{
+src.byte_slice(t.span.lo,t.span.hi)
+}
+fn collect(mut book:Book,module:Str,src:Str,items:List[ast.Item]){
+for item in items{
+match item.kind{
+Fn(f)=>record(mut book,"{module}: fn {f.name.name}",function(src,f,public(item.vis),false))
+Struct(s)=>{
+var e=blank(public(item.vis))
+let fields=s.fields.map(|x|x.name.name)
+for inv in s.invariants{
+// A field named in an invariant is that field: it is not a parameter to be renumbered.
+clauses(src,inv,[],"",mut e.invariants)
+}
+if not fields.is_empty()or not s.invariants.is_empty(){
+record(mut book,"{module}: struct {s.name.name}",e)
+}
+}
+Impl(im)=>{
+let head=match im.trait_{
+some(t)=>"impl {text_of(src, t)} for {text_of(src, im.target)}"
+none=>"impl {text_of(src, im.target)}"
+}
+for it in im.items{
+match it.kind{
+Fn(f)=>record(mut book,"{module}: {head}.{f.name.name}",function(src,f,public(it.vis)or im.trait_.is_some(),false))
+_=>{}
+}
+}
+}
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>record(mut book,"{module}: trait {t.name.name}.{f.name.name}",function(src,f,public(item.vis),false))
+_=>{}
+}
+}
+}
+Extern(x)=>{
+for it in x.items{
+match it.kind{
+Fn(f)=>record(mut book,"{module}: extern {f.name.name}",function(src,f,public(it.vis),true))
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+fn stop(why:Str)!io!unsafe!ffi{
+io.eprint("error: {why}")
+proc.quit(2)
+}
+fn read(dir:Str)->Book!fs!io!unsafe!ffi{
+var book=Book{keys:[],entries:Map.new()}
+if not fs.exists("{dir}/siq.toml"){
+stop("no `siq.toml` in `{dir}`: name the directory of a package")
+return book
+}
+let p=match manifest.find(dir){
+ok(found)=>match found{
+some(p)=>p
+none=>{
+stop("no package in `{dir}`")
+return book
+}
+}
+err(e)=>{
+stop(e)
+return book
+}
+}
+let linked=manifest.source_link_refusal(p.root)
+if linked!=""{
+stop(linked)
+}
+let files=manifest.sources(p)
+if files.is_empty(){
+stop("`{dir}` has no source under `src/`")
+}
+let under="{p.root}/src/"
+for path in files{
+let src=match srcread.text(path){
+ok(t)=>t
+err(e)=>{
+stop("cannot read `{path}`: {e}")
+""
+}
+}
+let rel=path.byte_slice(under.byte_len(),path.byte_len())
+match parser.parse_module(src){
+ok(m)=>collect(mut book,rel.byte_slice(0,rel.byte_len()-3),src,m.items)
+err(e)=>stop("`{path}` does not parse ({e}); `siq check` says where")
+}
+}
+book
+}
+// The clauses of `a` that `b` does not have, counted: a clause written twice is two.
+fn lost(a:List[(Str,Str)],b:List[(Str,Str)])->List[Str]{
+var rest=b.map(|c|c.0)
+var out:List[Str]=[]
+for c in a{
+match rest.index_of(c.0){
+some(k)=>{
+let _x=rest.remove(k)
+}
+none=>out.push(c.1)
+}
+}
+out
+}
+struct Report{
+weaker:List[Str]
+other:List[Str]
+}
+// `breaks` is whether adding one of the kind takes something from the callers (`requires`).
+fn compare(mut r:Report,key:Str,kind:Str,old:List[(Str,Str)],new:List[(Str,Str)],breaks:Bool){
+let gone=lost(old,new)
+let came=lost(new,old)
+if gone.len()==1 and came.len()==1{
+r.weaker.push("{key}: `{kind}` changed from `{gone[0]}` to `{came[0]}` (not decided which is stronger)")
+return
+}
+for c in gone{
+let what=if breaks{"removed: the protection it gave is gone"}else{"removed"}
+r.weaker.push("{key}: `{kind} {c}` {what}")
+}
+for c in came{
+if breaks{
+r.weaker.push("{key}: `{kind} {c}` added: callers that were allowed may now fail it")
+}else{
+r.other.push("{key}: `{kind} {c}` added")
+}
+}
+}
+fn diff(old:Book,new:Book)->Report{
+var r=Report{weaker:[],other:[]}
+for key in old.keys{
+let was=old.entries.get(key).unwrap_or(blank(false))
+match new.entries.get(key){
+some(now)=>{
+compare(mut r,key,"requires",was.requires_,now.requires_,true)
+compare(mut r,key,"ensures",was.ensures_,now.ensures_,false)
+compare(mut r,key,"invariant",was.invariants,now.invariants,false)
+}
+none=>{
+var said:List[Str]=[]
+for c in was.requires_{
+said.push("`requires {c.1}`")
+}
+for c in was.ensures_{
+said.push("`ensures {c.1}`")
+}
+for c in was.invariants{
+said.push("`invariant {c.1}`")
+}
+if not said.is_empty(){
+if was.public{
+r.weaker.push("{key}: public and gone, with {said.join(", ")}")
+}else{
+r.other.push("{key}: private and gone (or renamed), with {said.join(", ")}")
+}
+}
+}
+}
+}
+for key in new.keys{
+let now=new.entries.get(key).unwrap_or(blank(false))
+let was=match old.entries.get(key){
+some(e)=>e
+none=>{
+for c in now.ensures_{
+r.other.push("{key}: `ensures {c.1}` added")
+}
+for c in now.invariants{
+r.other.push("{key}: `invariant {c.1}` added")
+}
+blank(false)
+}
+}
+if now.extern_ and not was.extern_{
+r.weaker.push("{key}: new `extern` (nothing proves what foreign code does)")
+}
+for x in now.effects{
+if not was.effects.contains(x)and not now.extern_{
+r.weaker.push("{key}: new `!{x}`")
+}
+}
+if now.blocks>was.blocks{
+r.weaker.push("{key}: new `unsafe` block ({was.blocks} before, {now.blocks} now)")
+}
+}
+r
+}
+/// `semver --contracts OLD [NEW]`: the contracts of the package in `NEW` (this directory) against those in `OLD`.
+pub fn cli(args:List[Str])!fs!io!unsafe!ffi{
+var dirs:List[Str]=[]
+for k in 1..args.len(){
+if args[k]=="--contracts"{
+continue
+}
+if args[k].starts_with("-"){
+stop("`semver --contracts` takes no `{args[k]}`")
+}
+dirs.push(args[k])
+}
+if dirs.is_empty()or dirs.len()>2{
+stop("usage: siq semver --contracts OLD_DIR [NEW_DIR]")
+return
+}
+let new=if dirs.len()==2{dirs[1]}else{"."}
+let r=diff(read(dirs[0]),read(new))
+for line in r.weaker{
+print("weaker: {line}")
+}
+for line in r.other{
+print("note: {line}")
+}
+print("contracts: {r.weaker.len()} weakened or breaking, {r.other.len()} other change(s)")
+if not r.weaker.is_empty(){
+proc.quit(1)
+}
+}
