@@ -1,0 +1,135 @@
+// Where `siq` puts what it makes in order to run it or to read it later. A program that `siq` builds and runs is written into a directory made for this
+// run alone, and what is kept from one run to the next (the programs of `siq test --native`, the fingerprints of `siq test --changed`) is kept in a
+// directory of the user's, outside the package: both hold only what `siq` wrote.
+use std.env
+use std.fs
+use std.net
+use std.time
+use pkg.build
+use pkg.manifest
+use pkg.sha256
+// A directory of this run alone in `parent` (made with its parents): named by the clock and eight random bytes, and taken only when it was not there. Several runs of one
+// directory or package at once (an agent or a CI runs commands side by side) therefore never share a program or the files of the children (found by running eight `siq test --native` at once: each
+// one executed, or rewrote, the program of another). The empty text when no directory could be made.
+pub fn fresh(parent:Str)->Str!fs!time!net!unsafe{
+if manifest.link_in_tail(parent,2)!=""{
+return""
+}
+for _try in 0..20{
+let bytes=net.sys_random(8)
+var tag=""
+for i in 0..bytes.len(){
+let h=bytes[i].hex()
+tag="{tag}{if h.byte_len()<2{"0"}else{""}}{h}"
+}
+let dir="{parent}/run-{time.unix_millis()}-{tag}"
+if not fs.exists(dir){
+match fs.create_dir(dir){
+ok(_)=>return dir
+err(_)=>{}
+}
+}
+}
+""
+}
+/// Takes away the files of the directory `dir` and then the directory.
+pub fn remove_flat(dir:Str)!fs{
+match fs.list_dir(dir){
+ok(inside)=>{
+for f in inside{
+let _r=fs.remove("{dir}/{f}")
+}
+}
+err(_)=>{}
+}
+let _d=fs.remove(dir)
+}
+/// The directories of runs that were killed (nothing could clean up) are taken away by the next run once they are a day old. `keep` is this run's own.
+pub fn sweep(parent:Str,keep:Str)!fs!time{
+let names=match fs.list_dir(parent){
+ok(n)=>n
+err(_)=>[]
+}
+let now=time.unix_millis()
+for name in names{
+let path="{parent}/{name}"
+// A run directory is made here: a link that has such a name is left alone, with what it leads to.
+if name.starts_with("run-")and path!=keep and not manifest.linked(path){
+let parts=name.split("-")
+let stamp=if parts.len()>=3{parts[1].parse_int().unwrap_or(now)}else{now}
+if now-stamp>86400000{
+remove_flat(path)
+}
+}
+}
+}
+/// A new, empty directory of this run below `target/` of `base` for a program that `siq` builds and runs. The empty text when it cannot be made.
+pub fn for_program(base:Str)->Str!fs!time!net!unsafe{
+let parent="{base}/target/siq-exe"
+if manifest.link_in_tail(parent,2)!=""{
+return""
+}
+let _a=fs.create_dir("{base}/target")
+let _b=fs.create_dir(parent)
+let dir=fresh(parent)
+if dir!=""{
+sweep(parent,dir)
+}
+dir
+}
+/// Takes away the directory of the program `exe` (from `for_program`) with what is in it, and its parent when nothing else is in that.
+pub fn drop_program(exe:Str)!fs{
+let parts=exe.replace("\\","/").split("/")
+if parts.len()<3 or parts[parts.len()-3]!="siq-exe"{
+return
+}
+let dir=parts.take(parts.len()-1).join("/")
+if manifest.linked(dir){
+return
+}
+remove_flat(dir)
+let _p=fs.remove(parts.take(parts.len()-2).join("/"))
+}
+// Whether `p` is a path from a root.
+fn rooted(p:Str)->Bool{
+p.starts_with("/")or p.starts_with("\\")or(p.byte_len()>=2 and p.byte_slice(1,2)==":")
+}
+// The directory of the user's caches: `SIQ_CACHE_DIR`, else the place of the system. Only a path from a root counts; the empty text when there is none.
+fn user_base()->Str!env{
+let given=env.get("SIQ_CACHE_DIR").unwrap_or("")
+if given!=""{
+return if rooted(given){given.replace("\\","/")}else{""}
+}
+let(var_name,below)=if Int.os_windows(){
+("LOCALAPPDATA","siq/cache")
+}else if Int.os_macos(){
+("HOME","Library/Caches/siq")
+}else if rooted(env.get("XDG_CACHE_HOME").unwrap_or("")){
+("XDG_CACHE_HOME","siq")
+}else{
+("HOME",".cache/siq")
+}
+let root=env.get(var_name).unwrap_or("")
+if rooted(root){"{root.replace("\\","/")}/{below}"}else{""}
+}
+/// The directory (made if it is not there) that holds what is kept of `kind` for the package or directory `root`, one for each path; the empty text when
+/// the user has no such place or it cannot be made: then nothing is kept.
+pub fn kept(kind:Str,root:Str)->Str!env!fs!unsafe!ffi{
+let base=user_base()
+if base==""{
+return""
+}
+var full=root.replace("\\","/")
+if not rooted(full){
+let here=build.cwd().replace("\\","/")
+while full.starts_with("./"){
+full=full.byte_slice(2,full.byte_len())
+}
+full=if full=="."or full==""{here}else{"{here}/{full}"}
+}
+let dir="{base}/{kind}/{sha256.hex(sha256.hash(sha256.bytes_of(full))).byte_slice(0,32)}"
+if build.make_parents("{dir}/x")!=""or not fs.exists(dir){
+return""
+}
+dir
+}

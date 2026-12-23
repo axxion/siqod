@@ -482,7 +482,7 @@ fn jobs_run_the_tests_in_parallel_and_report_in_order() {
 }
 
 /// 6.10c: `siq test --changed` runs the tests of the files whose fingerprint differs from the last green run's (the file, the modules it
-/// imports, the dependencies, `siq.toml`), records the files that passed in `target/test-cache`, and compiles nothing when none changed.
+/// imports, the dependencies, `siq.toml`), records the files that passed in the cache of the user, and compiles nothing when none changed.
 #[test]
 fn changed_runs_only_the_tests_of_files_that_changed() {
     let dir = common::scratch("shipped-changed");
@@ -501,10 +501,22 @@ fn changed_runs_only_the_tests_of_files_that_changed() {
     let (status, out) = run(&[]);
     assert_eq!((status, ran(&out)), (0, vec!["main", "top", "base", "alone"]), "{out}");
     assert!(out.ends_with("4 passed, 0 failed, 0 unchanged"), "{out}");
-    let cache = std::fs::read_to_string(app.join("target/test-cache")).unwrap();
+    // kept outside the package, in the cache of the user (here: of the tests)
+    assert!(!app.join("target").exists(), "target is there");
+    let cache = std::fs::read_to_string(record_of_green()).unwrap();
     assert_eq!(cache.lines().count(), 4, "{cache}");
     let (status, out) = run(&[]);
     assert_eq!((status, out.trim()), (0, "0 passed, 0 failed, nothing changed since the last green run (4 files)"));
+    // Another copy of the package has no record of its own, whatever `target/` holds.
+    let copy = common::scratch("shipped-changed-copy");
+    write_file(&copy, "target/test-cache", &cache);
+    write_file(&copy, "siq.toml", &manifest("app", ""));
+    for name in ["main", "top", "base", "alone"] {
+        write_file(&copy, &format!("src/{name}.sq"), &std::fs::read_to_string(app.join(format!("src/{name}.sq"))).unwrap());
+    }
+    let o = common::siq_in(&copy, &["test", "--changed"]);
+    assert!(o.stdout.contains("4 passed, 0 failed, 0 unchanged"), "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&copy);
     // An edit of a file is a change; the files that import it run too, one that does not is left alone.
     write_file(&app, "src/base.sq", "pub fn one() -> Int {\n    1\n}\n\ntest \"base\" {\n    assert one() == 1\n}\n// edited\n");
     let (status, out) = run(&[]);
@@ -542,4 +554,13 @@ fn changed_runs_only_the_tests_of_files_that_changed() {
     assert!(o.stderr.contains("`--changed` needs a package"), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&one);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The record of `siq test --changed` for the package with `src/alone.sq` in the cache of the tests.
+fn record_of_green() -> std::path::PathBuf {
+    std::fs::read_dir(common::cache_dir().join("test-cache"))
+        .unwrap()
+        .map(|e| e.unwrap().path().join("test-cache"))
+        .find(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("src/alone.sq")))
+        .expect("no record of green tests")
 }

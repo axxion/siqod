@@ -38,7 +38,7 @@ fn finish(mut cmd: Command) -> Out {
 /// The compiler under test with `args` in `dir`.
 fn siq(dir: &Path, args: &[&str]) -> Out {
     let mut cmd = Command::new(common::siq());
-    cmd.current_dir(dir).args(args).env("SIQOD_CLI_TEST", "present");
+    cmd.current_dir(dir).args(args).env("SIQOD_CLI_TEST", "present").env("SIQ_CACHE_DIR", common::cache_dir());
     finish(cmd)
 }
 
@@ -2155,11 +2155,6 @@ fn a_test_runs_in_a_working_directory_of_its_own() {
         assert!(!dir.join("probe_rel.txt").exists() && !dir.join("sub").exists(), "{flags:?}: a test left its files in the package");
     }
     // nothing of the runs is left in the temporary directory or beside the program
-    if let Ok(rd) = std::fs::read_dir(dir.join("target/native-test")) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            assert!(n.starts_with("siq-test-"), "left behind: {n}");
-        }
-    }
+    assert!(!dir.join("target/native-test").exists() && !dir.join("target/siq-exe").exists(), "a run left files in the package");
     let _ = std::fs::remove_dir_all(&dir);
 }

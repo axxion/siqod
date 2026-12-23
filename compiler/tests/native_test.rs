@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Out, scratch, siq_in};
+use common::{Out, scratch, siq_in, siq_in_env};
 use std::path::{Path, PathBuf};
 
 const SRC: &str = "fn fib(n: Int) -> Int {
@@ -192,7 +192,8 @@ fn a_package_keeps_its_program_and_a_changed_file_builds_it_again() {
     let first = siq_in(&dir, &["test", "--native"]);
     assert_eq!(first.status, 0, "{}{}", first.stdout, first.stderr);
     assert!(first.stderr.contains("program built in"), "{}", first.stderr);
-    assert!(dir.join("target/native-test").is_dir());
+    // nothing is kept in the package
+    assert!(!dir.join("target").exists(), "target is there");
     let second = siq_in(&dir, &["test", "--native"]);
     assert_eq!(second.status, 0, "{}{}", second.stdout, second.stderr);
     assert!(second.stderr.contains("program from the cache"), "{}", second.stderr);
@@ -381,6 +382,11 @@ fn tiny(i: usize) -> String {
 
 /// Every one of `runs` (directory, arguments, expected file and test name) is started at the same moment.
 fn together(runs: &[(PathBuf, Vec<String>)]) -> Vec<Out> {
+    together_keeping(runs, &common::cache_dir())
+}
+
+/// `together` with the directory the runs keep their programs in.
+fn together_keeping(runs: &[(PathBuf, Vec<String>)], cache: &Path) -> Vec<Out> {
     let gate = std::sync::Barrier::new(runs.len());
     std::thread::scope(|s| {
         let hs: Vec<_> = runs
@@ -390,7 +396,7 @@ fn together(runs: &[(PathBuf, Vec<String>)]) -> Vec<Out> {
                 s.spawn(move || {
                     gate.wait();
                     let a: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
-                    siq_in(dir, &a)
+                    siq_in_env(dir, &a, "SIQ_CACHE_DIR", cache.as_os_str())
                 })
             })
             .collect();
@@ -436,9 +442,10 @@ fn several_runs_on_one_file_at_once_each_run_their_own_program() {
 #[test]
 fn runs_on_one_package_share_a_kept_program_only_through_an_atomic_move() {
     let dir = package(SRC);
+    let cache = scratch("native-test-kept");
     let go = |n: usize| -> Vec<Out> {
         let runs: Vec<_> = (0..n).map(|_| (dir.clone(), args(&["test", "--native"]))).collect();
-        together(&runs)
+        together_keeping(&runs, &cache)
     };
     let check = |outs: &[Out], what: &str| {
         for o in outs {
@@ -449,10 +456,10 @@ fn runs_on_one_package_share_a_kept_program_only_through_an_atomic_move() {
     };
     // nothing is kept yet: all of them build, and one name of the key is left (the others find it there)
     check(&go(5), "cold");
-    let kept = |d: &Path| -> (Vec<String>, Vec<String>) {
+    let kept = || -> (Vec<String>, Vec<String>) {
         let mut programs = Vec::new();
         let mut leftovers = Vec::new();
-        for e in std::fs::read_dir(d.join("target/native-test")).unwrap() {
+        for e in std::fs::read_dir(kept_dir(&cache)).unwrap() {
             let n = e.unwrap().file_name().to_string_lossy().to_string();
             if n.starts_with("siq-test-") {
                 programs.push(n);
@@ -462,7 +469,7 @@ fn runs_on_one_package_share_a_kept_program_only_through_an_atomic_move() {
         }
         (programs, leftovers)
     };
-    let (programs, leftovers) = kept(&dir);
+    let (programs, leftovers) = kept();
     assert_eq!(programs.len(), 1, "{programs:?}");
     assert!(leftovers.is_empty(), "files of a run are left: {leftovers:?}");
     // with the program kept, all of them take it
@@ -473,12 +480,12 @@ fn runs_on_one_package_share_a_kept_program_only_through_an_atomic_move() {
     let mut runs = vec![(dir.clone(), args(&["test", "--native"])); 3];
     std::fs::write(dir.join("src/main.sq"), SRC.replace("== 55", "== 54")).unwrap();
     runs.extend(vec![(dir.clone(), args(&["test", "--native"])); 3]);
-    for o in together(&runs) {
+    for o in together_keeping(&runs, &cache) {
         assert!(o.status == 0 || o.status == 1, "{}{}", o.stdout, o.stderr);
         assert!(o.stdout.contains(" passed, "), "{}{}", o.stdout, o.stderr);
         assert!(!o.stderr.contains("the native program"), "{}", o.stderr);
     }
-    let (programs, leftovers) = kept(&dir);
+    let (programs, leftovers) = kept();
     assert!(programs.len() <= 2, "{programs:?}");
     assert!(leftovers.is_empty(), "files of a run are left: {leftovers:?}");
 }
@@ -517,4 +524,59 @@ fn a_nearly_empty_environment_still_builds_and_runs_natively() {
     let o = common::out_of(common::output_within(&mut c).unwrap());
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert_eq!(o.stdout.matches(", native)").count(), 4, "{}{}", o.stdout, o.stderr);
+}
+
+/// The one directory of kept programs in `cache` (there is one for each package or directory).
+fn kept_dir(cache: &Path) -> PathBuf {
+    let all: Vec<PathBuf> = std::fs::read_dir(cache.join("native-test")).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(all.len(), 1, "{all:?}");
+    all[0].clone()
+}
+
+/// The programs `siq test --native` runs are the ones it keeps for the user, whatever `target/` already holds.
+#[test]
+fn programs_that_come_with_a_package_are_not_the_kept_ones() {
+    // (a test that holds under the faults of the simulation too)
+    let src = tiny(1);
+    let kinds = [&["test", "--native"][..], &["test", "--sim", "--native"][..]];
+    let theirs = package(&src);
+    let cache = scratch("native-test-theirs");
+    for args in kinds {
+        let o = siq_in_env(&theirs, args, "SIQ_CACHE_DIR", cache.as_os_str());
+        assert_eq!(o.status, 0, "{args:?}: {}{}", o.stdout, o.stderr);
+    }
+    let names: Vec<_> = std::fs::read_dir(kept_dir(&cache)).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    // the same package elsewhere, with other files of those names below `target/`
+    let dir = package(&src);
+    for at in ["target/native-test", "target/siq-exe"] {
+        std::fs::create_dir_all(dir.join(at)).unwrap();
+        for name in &names {
+            std::fs::write(dir.join(at).join(name), "not a program").unwrap();
+        }
+    }
+    let mine = scratch("native-test-mine");
+    for args in kinds {
+        let o = siq_in_env(&dir, args, "SIQ_CACHE_DIR", mine.as_os_str());
+        assert_eq!(o.status, 0, "{args:?}: {}{}", o.stdout, o.stderr);
+        assert!(!o.stderr.contains("program from the cache") && !o.stderr.contains("the native program"), "{args:?}: {}", o.stderr);
+    }
+}
+
+/// A program `siq` builds and runs itself has a new directory of its own, whatever `target/` already holds.
+#[cfg(windows)]
+#[test]
+fn a_program_that_is_built_and_run_takes_no_library_from_the_package() {
+    let dir = scratch("native-test-beside");
+    std::fs::write(
+        dir.join("t.sq"),
+        "use std.fs\n\n@link(\"winmm\")\nextern \"c\" {\n    fn timeGetTime() -> U32\n}\n\nfn main() {\n    let _f = fs.open(\"t.sq\")\n    unsafe {\n        let _t = timeGetTime()\n    }\n    print(\"ran\")\n}\n",
+    )
+    .unwrap();
+    for at in ["target", "target/siq-exe"] {
+        std::fs::create_dir_all(dir.join(at)).unwrap();
+        std::fs::write(dir.join(at).join("winmm.dll"), "not a library").unwrap();
+    }
+    let o = siq_in(&dir, &["run", "t.sq"]);
+    assert_eq!((o.status, o.stdout.as_str()), (0, "ran\n"), "{}", o.stderr);
 }

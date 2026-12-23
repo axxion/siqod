@@ -319,14 +319,20 @@ pub fn scratch_kept(tag: &str) -> PathBuf {
     dir
 }
 
+/// The directory `siq` keeps what it keeps between runs in for the tests (`SIQ_CACHE_DIR`): the user's own is not written to.
+pub fn cache_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| scratch_shared("cache")).clone()
+}
+
 /// `siq ARGS` in `dir`.
 pub fn siq_in(dir: &Path, args: &[&str]) -> Out {
-    out_of(output_within(Command::new(siq()).current_dir(dir).args(args)).unwrap())
+    out_of(output_within(Command::new(siq()).current_dir(dir).args(args).env("SIQ_CACHE_DIR", cache_dir())).unwrap())
 }
 
 /// `siq ARGS` in `dir` with the environment variable `key` set to `value`.
 pub fn siq_in_env(dir: &Path, args: &[&str], key: &str, value: &std::ffi::OsStr) -> Out {
-    out_of(output_within(Command::new(siq()).current_dir(dir).args(args).env(key, value)).unwrap())
+    out_of(output_within(Command::new(siq()).current_dir(dir).args(args).env("SIQ_CACHE_DIR", cache_dir()).env(key, value)).unwrap())
 }
 
 /// The seconds a program the tests start may run (`SIQ_TEST_LIMIT`, else 600).

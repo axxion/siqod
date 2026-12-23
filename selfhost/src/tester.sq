@@ -5,6 +5,7 @@ use std.env
 use std.time
 use std.task
 use std.net
+use pkg.rundir
 use pkg.benchcli
 use pkg.build
 use pkg.ceiling
@@ -715,7 +716,7 @@ if linked_dir!=""{
 io.eprint("error: {linked_dir}")
 proc.quit(2)
 }
-let scratch=fresh_dir(cover_dir)
+let scratch=rundir.fresh(cover_dir)
 if scratch==""{
 io.eprint("error: cannot make a directory in `{cover_dir}`")
 proc.quit(2)
@@ -789,7 +790,7 @@ let _target=fs.remove("{base}/target")
 // What identifies the program a cached native build was made from: the functions of the checked program by name and size. A change of the
 // compiler's lowering or optimizer shows here; a change of the code generator alone does not, and a change of the library or the prelude does not
 // either: so the key of the build also holds the identity of the compiler and, for a library given with `--std`, every file of it (9.665; 9.574 had said
-// to delete `target/native-test` after a change of the code generator).
+// to delete the kept programs after a change of the code generator).
 fn shape(funcs:List[sir.Func])->Int{
 var h=7
 for f in funcs{
@@ -822,55 +823,14 @@ err(_)=>""
 none=>""
 }
 }
-// A directory of this run alone in `parent` (made with its parents): named by the clock and eight random bytes, and taken only when it was not there. Several `siq test --native` of one
-// directory or package at once (an agent or a CI runs commands side by side) therefore never share a program, a key or the files of the children (found by running eight at once: each
-// one executed, or rewrote, the program of another). The empty text when no directory could be made.
-fn fresh_dir(parent:Str)->Str!fs!time!net!unsafe{
-if manifest.link_in_tail(parent,2)!=""{
-return""
-}
-for _try in 0..20{
-let bytes=net.sys_random(8)
-var tag=""
-for i in 0..bytes.len(){
-let h=bytes[i].hex()
-tag="{tag}{if h.byte_len()<2{"0"}else{""}}{h}"
-}
-let dir="{parent}/run-{time.unix_millis()}-{tag}"
-if not fs.exists(dir){
-match fs.create_dir(dir){
-ok(_)=>return dir
-err(_)=>{}
-}
-}
-}
-""
-}
-// The directories of runs that were killed (nothing could clean up) are taken away by the next run once they are a day old.
-fn sweep_runs(parent:Str,keep:Str)!fs!time{
-let names=match fs.list_dir(parent){
-ok(n)=>n
-err(_)=>[]
-}
-let now=time.unix_millis()
-for name in names{
-let path="{parent}/{name}"
-// A run directory is made here: a link that has such a name is left alone, with what it leads to.
-if name.starts_with("run-")and path!=keep and not manifest.linked(path){
-let parts=name.split("-")
-let stamp=if parts.len()>=3{parts[1].parse_int().unwrap_or(now)}else{now}
-if now-stamp>86400000{
-match fs.list_dir(path){
-ok(inside)=>{
-for f in inside{
-let _r=fs.remove("{path}/{f}")
-}
-}
-err(_)=>{}
-}
-let _d=fs.remove(path)
-}
-}
+// Where the native test programs of `base` are made and, with a `key`, kept: a directory of the user's (`rundir.kept`). Without a key or such a
+// directory: below `target/` of `base`, and nothing is kept (the second value).
+fn native_scratch(base:Str,key:Str)->(Str,Bool)!env!fs!unsafe!ffi{
+let mine=if key!=""{rundir.kept("native-test",base)}else{""}
+if mine!=""{
+(mine,false)
+}else{
+("{base}/target/siq-exe",true)
 }
 }
 // The size of the file at `path`, or -1.
@@ -904,7 +864,7 @@ err(_)=>[]
 }
 var others:List[Str]=[]
 for name in names{
-if name.starts_with("siq-test")and not name.contains(".crashed")and"{dir}/{name}"!=keep{
+if name.starts_with("siq-test")and"{dir}/{name}"!=keep{
 others.push(name)
 }
 }
@@ -928,7 +888,7 @@ if t.is_prop{
 }
 }
 // `run_all` with the plain tests run by a native program built without counters (`covermode.sq`), a child process for each, `jobs` at a time. The
-// program is kept for the next run when the package is known (`target/native-test`, named by `cache_key`). What the program cannot run (a `prop`, a
+// program is kept for the next run when the package is known (`native_scratch`, named by `cache_key`). What the program cannot run (a `prop`, a
 // `fuzz` block), and every test when it cannot be built, runs on the interpreter; so does a test that failed natively, for its message and trace.
 fn run_native_plain(p:lower.Lowered,ids:List[Int],dirs:List[TestCfg],main_path:Str,src:diag.Source,root:Opt[Str],stddir:Str,passes:Int,whole:Bool,jobs:Int)->List[Ran]!io!fs!env!time!net!unsafe!ffi!async{
 var number:Map[Int,Int]=Map.new()
@@ -956,9 +916,10 @@ refused+=1
 let started=time.now()
 let target=build.host_target()
 let base=benchcli.base_of(main_path)
-let scratch="{base}/target/native-test"
+var scratch=""
+var local=true
 let ext=build.exe_extension(target)
-// This run's own directory (`fresh_dir`) holds the program it built, until it is put under the name of its key, and the files of the children.
+// This run's own directory (`rundir.fresh`) holds the program it built, until it is put under the name of its key, and the files of the children.
 var run_dir=""
 var exe=""
 var ready=false
@@ -967,8 +928,9 @@ var built_ms=0
 var stop=""
 if refused<ids.len(){
 let key=cache_key(root,main_path,whole,stddir,passes,target,p)
-let kept=if key!=""{"{scratch}/siq-test-{key.byte_slice(0,32)}{ext}"}else{""}
-run_dir=fresh_dir(scratch)
+(scratch,local)=native_scratch(base,key)
+let kept=if local{""}else{"{scratch}/siq-test-{key.byte_slice(0,32)}{ext}"}
+run_dir=rundir.fresh(scratch)
 if run_dir==""{
 let linked_dir=manifest.link_in_tail(scratch,2)
 stop=if linked_dir!=""{linked_dir}else{"cannot make a directory in `{scratch}`"}
@@ -997,7 +959,7 @@ err(errs)=>stop=first_line(errs.join("\n").trim())
 }
 built_ms=time.elapsed(t0).nanos()/1000000
 }
-sweep_runs(scratch,run_dir)
+rundir.sweep(scratch,run_dir)
 }
 var ran_native:Map[Int,NRun]=Map.new()
 var crashed_native=0
@@ -1097,7 +1059,7 @@ let _gone=fs.remove(exe)
 let _run=fs.remove(run_dir)
 }
 // The directories go too when nothing else is in them (`remove` takes no directory that has files).
-if root.is_none(){
+if local and scratch!=""{
 let _dir=fs.remove(scratch)
 let _target=fs.remove("{base}/target")
 }
@@ -1444,11 +1406,11 @@ let target=build.host_target()
 let sim_bits=opt.SIM|(if target==codegen.TARGET_WINDOWS or target==codegen.TARGET_LINUX{codegen.CONTAIN}else{0})
 let windows=codegen.is_windows(target)
 let base=benchcli.base_of(main_path)
-let scratch="{base}/target/native-test"
 let ext=build.exe_extension(target)
 let key=cache_key(root,main_path,whole,stddir,passes|sim_bits,target,p)
-let kept=if key!=""{"{scratch}/siq-test-{key.byte_slice(0,32)}{ext}"}else{""}
-let run_dir=fresh_dir(scratch)
+let(scratch,local)=native_scratch(base,key)
+let kept=if local{""}else{"{scratch}/siq-test-{key.byte_slice(0,32)}{ext}"}
+let run_dir=rundir.fresh(scratch)
 var exe=""
 var ready=false
 var stop=""
@@ -1476,7 +1438,7 @@ stop="cannot write `{mine}`"
 err(errs)=>stop=first_line(errs.join("\n").trim())
 }
 }
-sweep_runs(scratch,run_dir)
+rundir.sweep(scratch,run_dir)
 if not ready{
 io.eprint("error: cannot build native test program for `--sim --native`: {stop}")
 proc.quit(2)
@@ -1545,7 +1507,7 @@ let _gone=fs.remove(exe)
 }
 let _run=fs.remove(run_dir)
 }
-if root.is_none(){
+if local{
 let _dir=fs.remove(scratch)
 let _target=fs.remove("{base}/target")
 }

@@ -2907,7 +2907,7 @@ What it costs and when it pays (Windows, a machine shared with other builds, so 
 
 | cost | measured |
 |---|---|
-| build of the test program (once per package, kept in `target/native-test`) | 0.5 to 1.0 s small packages, 1.0 to 1.9 s most, 2.5 to 3.5 s `gpu`, `mlkem`, `netplay_pong` |
+| build of the test program (once per package, kept in the cache of the user) | 0.5 to 1.0 s small packages, 1.0 to 1.9 s most, 2.5 to 3.5 s `gpu`, `mlkem`, `netplay_pong` |
 | one child process for each test | 0.1 to 0.3 s quiet, up to 3 s under load |
 | a run from the cache | no build; `md2html` 0.8 s in all |
 
