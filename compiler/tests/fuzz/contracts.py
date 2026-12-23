@@ -334,7 +334,8 @@ def instrument_def(sd, d):
         res = 'res__'
         prim = [(n, t) for n, t in params if t in PRIM]
         a = ' '.join(val_expr(n, t) for n, t in prim)
-        out.append(f"fn {name}{pt} {{")
+        wpt = pt + (' !stdio' if re.search(r'!\w+', pt) and '!stdio' not in pt and '!io' not in pt else '')
+        out.append(f"fn {name}{wpt} {{")
         out.append(f'  print("{MARK}{sd.seed} A {fid} {a}")')
         args = ', '.join(n for n, _ in params)
         if ret:

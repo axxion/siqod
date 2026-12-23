@@ -5,7 +5,7 @@
 ```siqod
 use std.pg
 
-fn report(url: secret.Secret[Str]) -> Res[Int, pg.Err] !net {
+fn report(url: secret.Secret[Str]) -> Res[Int, pg.Err] !net !stdio {
     var c = pg.connect_url(url)?              // secret.Secret.new("postgres://user:password@host:5432/db?sslmode=require")
     c.query("create temp table t(id int primary key, name text, price numeric)")?
     let ins = c.exec("insert into t values ($1, $2, $3)", [pg.Value.Int(1), pg.Value.Text("pen"), pg.Value.Dec(decimal.parse("1.50").unwrap())])?

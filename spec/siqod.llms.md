@@ -185,7 +185,7 @@ ok(lines[0])
 - `!async` (waiting for tasks, `std.task`); `!unsafe` `!ffi` (`unsafe{}`, raw pointers, `extern` calls)
 - `!panic` (`unwrap`, `expect`, `panic(..)`, `assert`; inferred, never written); `!nopanic`, `!noalloc` forbid it and heap growth: `siq topic bounds`
 
-A function with no effects is pure. A `pub` function declares all its effects; private ones and `main` have them inferred (a written list is a minimum). Tests replace effects: `with fs=fs.memory(){..}`, `io.input(s)` (`siq topic testing`). `with v{..}` (trait `Scope`), effect variables `!e`, package `[caps]`: `siq topic errors`.
+A function with no effects is pure. A `pub` function declares all its effects; private ones without an effect list and `main` have them inferred (a written list binds the function like `pub`). Tests replace effects: `with fs=fs.memory(){..}`, `io.input(s)` (`siq topic testing`). `with v{..}` (trait `Scope`), effect variables `!e`, package `[caps]`: `siq topic errors`.
 
 ## Contracts and tests
 

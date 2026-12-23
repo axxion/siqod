@@ -79,7 +79,7 @@ Server-sent events with state that handlers share: a `POST` adds an event to a `
 ```siqod run
 use std.http
 use std.task
-fn demo()!net!async{
+fn demo()!net!async!stdio{
 let events:Shared[List[Str]]=Shared.new([])
 let srv=http.listen("127.0.0.1",0).unwrap()
 let base="http://127.0.0.1:{srv.port()}"

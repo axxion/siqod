@@ -3,7 +3,7 @@
 A connection over datagrams with a handshake that resists spoofed addresses, channels, acknowledgements, retransmission, fragmentation, a bandwidth budget and optional encryption. Call `poll(now)` once per frame, `send(channel, bytes)` any time, and read the events `poll` returns. `!net`; not on `--target wasm` over UDP (E0218), but the simulator runs everywhere.
 
 ```siqod
-fn host(port:Int)->Res[(),net.Err]!net!time{
+fn host(port:Int)->Res[(),net.Err]!net!time!stdio{
 let t=netplay.udp("0.0.0.0:{port}")?
 var server=netplay.listen(t,netplay.config())
 for _frame in 0..600{

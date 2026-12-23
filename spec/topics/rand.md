@@ -14,7 +14,7 @@
 | `rand.shuffle(mut xs)` | the elements of a `List` in random order (Fisher and Yates, every order as likely as another) |
 | `rand.choice(xs)` | `Opt` of an element (`none` for an empty list) |
 
-A function that calls them needs `!rand` in its signature when it is `pub` (E0440 otherwise: `pub fn session_id() -> Str !rand { rand.token(16) }`); `main` and private functions infer it.
+A function that calls them needs `!rand` in its signature when it is `pub` or writes an effect list (E0440 otherwise: `pub fn session_id() -> Str !rand { rand.token(16) }`); `main` and private functions without an effect list infer it.
 
 ## Where the bytes come from
 

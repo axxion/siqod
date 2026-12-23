@@ -29,7 +29,7 @@ err(_)=>break
 }
 c.abort()
 }
-fn serve()!net!async{
+fn serve()!net!async!stdio{
 match ws.listen("0.0.0.0",8080){
 ok(srv)=>{
 let _stopped=srv.serve(echo)

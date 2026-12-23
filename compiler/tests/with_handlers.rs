@@ -461,7 +461,7 @@ fn a_private_helper_is_answered_by_the_fake_like_a_public_one() {
         ("fn b() -> Bool {\n  fs.exists(\"x\")\n}\n", "let _r = [1].map(|_v| b())", "main: none"),
         ("fn b() -> Bool {\n  fs.exists(\"x\")\n}\n", "let f = || b()\n    let _r = f()", "main: fs"),
         ("fn b() -> Bool {\n  print(\"x\")\n  fs.exists(\"x\")\n}\n", "let _r = b()", "main: stdio"),
-        ("fn b() -> Bool !time {\n  fs.exists(\"x\")\n}\n", "let _r = b()", "main: time"),
+        ("fn b() -> Bool !fs !time {\n  let _ = time.now()\n  fs.exists(\"x\")\n}\n", "let _r = b()", "main: time"),
     ];
     for (decls, body, want) in cases {
         let src = format!("use std.fs\n{decls}fn main() {{\n  with fs = fs.memory() {{\n    {body}\n  }}\n}}\n");

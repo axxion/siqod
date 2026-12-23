@@ -63,6 +63,7 @@ const REFUSED: &[(&str, &str)] = &[
     ("method_value_handed_on", "struct A {\n    n: Int\n}\nimpl A {\n    fn w(self) {\n        touch()\n    }\n}\nfn help(g: || -> ()) !stdio {\n    g()\n}\nfn main() {\n    let a = A { n: 1 }\n    run(|| help(a.w))\n}"),
     ("kept_past_a_with_block", "fn main() {\n    var f: || -> () !stdio = || {}\n    with fs = fs.memory() {\n        f = touch\n    }\n    run(f)\n}"),
     ("dyn_trait", "trait R {\n    fn go(self, cb: || -> () !stdio) !stdio\n}\nstruct A {}\nimpl R for A {\n    fn go(self, cb: || -> () !stdio) !stdio {\n        cb()\n    }\n}\nfn use_it(r: dyn R) !stdio {\n    r.go(touch)\n}\nfn main() {\n    use_it(A {}.to[dyn R]())\n}"),
+    ("dyn_trait_from_an_inferred_function", "trait R {\n    fn go(self, cb: || -> () !stdio) !stdio\n}\nstruct A {}\nimpl R for A {\n    fn go(self, cb: || -> () !stdio) !stdio {\n        cb()\n    }\n}\nfn use_it(r: dyn R) {\n    r.go(touch)\n}\nfn main() {\n    use_it(A {}.to[dyn R]())\n}"),
     ("joined_lists", "fn hello() !stdio {\n    print(\"h\")\n}\nfn all(xs: List[|| -> () !stdio]) !stdio {\n    for x in xs {\n        x()\n    }\n}\nfn main() {\n    let c = true\n    var xs = if c { [hello] } else { [touch] }\n    all(xs)\n}"),
     ("changed_let", "fn all(xs: List[|| -> () !stdio]) !stdio {\n    for x in xs {\n        x()\n    }\n}\nfn main() {\n    let xs = [|| {}]\n    xs.push(touch)\n    all(xs)\n}"),
     ("returned_type_of_a_function", "fn mk(n: Int) -> (|| -> ()) {\n    touch\n}\nfn ap(g: |Int| -> (|| -> () !stdio)) !stdio {\n    run(g(1))\n}\nfn main() {\n    ap(mk)\n}"),
@@ -87,7 +88,13 @@ fn a_value_that_goes_past_a_listed_type_is_refused() {
         .iter()
         .filter_map(|(name, body)| {
             let got = codes(name, body);
-            (got != ["E0488"]).then(|| format!("{name}: {got:?}"))
+            // A private function that writes a list is held to it as a `pub` one is (E0440); `dyn_trait` gets both, as `pub` does.
+            let want: &[&str] = match *name {
+                "private_written_list" | "private_list_in_a_tuple" => &["E0440"],
+                "dyn_trait" => &["E0440", "E0488"],
+                _ => &["E0488"],
+            };
+            (got != want).then(|| format!("{name}: {got:?}"))
         })
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");

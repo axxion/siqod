@@ -442,7 +442,7 @@ fn fn_addr_takes_the_name_of_a_plain_function_and_nothing_else() {
         let src = format!("use std.x86\n\n{body}\n\nfn main() !unsafe {{\nunsafe {{\n}}\n}}\n");
         common::check(&src)
     };
-    let take = |decl: &str, arg: &str| check(&format!("{decl}\nfn t() !unsafe {{\nunsafe {{\nlet a = x86.fn_addr({arg})\n}}\n}}"));
+    let take = |decl: &str, arg: &str| check(&format!("{decl}\nfn t() !ring0 !unsafe {{\nunsafe {{\nlet a = x86.fn_addr({arg})\n}}\n}}"));
     // A plain function with no parameters and no generics: accepted, with or without a result and an effect.
     assert!(take("fn f() {\n}", "f").0);
     assert!(take("fn f() !ring0 !unsafe {\n}", "f").0);
