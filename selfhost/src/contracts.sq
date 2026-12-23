@@ -3485,10 +3485,11 @@ return []
 }
 [st]
 }
-// Whether `en` holds for every value of the parameters `env` and of the result, by their types alone.
-fn always(mut self,en:ast.Ensures,env:Map[Int,Val])->Bool{
+// Whether the clause `cond` (with the name `binding` for the result, of an `ensures`) holds for every value of the parameters `env`
+// and of the result, by their types alone.
+fn always(mut self,binding:Opt[ast.Ident],cond:ast.Expr,env:Map[Int,Val])->Bool{
 var s=St{env:env,hyps:[],todo:[],sub:false,divs:Map.new()}
-match en.binding{
+match binding{
 some(b)=>{
 let l=self.local_at_lo(b.span.lo)
 if l>=0 and l<self.ck.local_types.len(){
@@ -3516,7 +3517,7 @@ none=>{}
 }
 self.goal=true
 self.unsup=false
-let r=self.eval(en.cond,mut s)
+let r=self.eval(cond,mut s)
 match r.0{
 VB(f)=>{
 let conj=fand(r.1,f)
@@ -3662,8 +3663,60 @@ from:Opt[ast.FnDecl]
 // No path of the function returns: an `ensures` of it is never tested.
 noret:Bool
 }
-// Why an `ensures` says nothing (the text of the verdict's `vacuous`).
+// Why a contract says nothing (the text of the verdict's `vacuous`).
 const ALWAYS="it holds whatever the function does"
+const ALWAYS_ARG="it holds for every argument"
+const NORESULT="it does not mention the result of a function that changes nothing else"
+// `x >= 0` or `0 <= x` for an `x` of an unsigned type: the types decide it, `U64` included (the prover has no range for that one).
+fn unsigned_floor(ck:typeck.Ck,e:ast.Expr)->Bool{
+match e.kind{
+Binary{op,lhs,rhs}=>{
+let x=match op{
+Ge=>if is_zero(rhs){
+lhs
+}else{
+return false
+}
+Le=>if is_zero(lhs){
+rhs
+}else{
+return false
+}
+_=>return false
+}
+match ck.expr_types.get(typeck.key(x.span.lo,x.span.hi)){
+some(TInt(k))=>not is_signed(k)
+_=>false
+}
+}
+_=>false
+}
+}
+fn is_zero(e:ast.Expr)->Bool{
+match e.kind{
+IntLit(t)=>t=="0"
+_=>false
+}
+}
+// Whether the expression reads a parameter of `d`.
+fn reads_param(d:ast.FnDecl,e:ast.Expr)->Bool{
+ast.walk(e,[]).any(|x|match x.kind{
+Ident(n)=>d.params.any(|p|p.name.name==n)
+SelfValue=>true
+_=>false
+})
+}
+// Whether `d` can show what it did only through its result: it returns a value, has no effect and takes nothing to change.
+fn only_result(d:ast.FnDecl)->Bool{
+let unit=match d.ret{
+some(t)=>match t.kind{
+Unit=>true
+_=>false
+}
+none=>true
+}
+not unit and d.effects.all(|x|x.name=="noalloc"or x.name=="nopanic")and d.params.all(|p|p.mode!=ast.ParamMode.Mut)
+}
 const NEVER="the function never returns, so it is never tested"
 fn analyze_fn(ck:typeck.Ck,local_at:Map[Int,Int],elig:Map[Int,Bool],invs:Map[Str,List[ast.Expr]],item:Int,d:ast.FnDecl,verify:Bool,about:About)->FnOut{
 var out:List[Verdict]=[]
@@ -3686,11 +3739,14 @@ reason="a generic function"
 reason="a body with a closure, `loop` or `defer`, or a jump or `match` the prover does not follow"
 }
 var taut:List[Bool]=d.ens.map(|_x|false)
+var rtaut:List[Bool]=d.reqs.map(|_x|false)
 var rst:List[Int]=d.reqs.map(|_x|1)
 var vac=""
 var vat=0
 let follow=reason==""
-if follow or about.only!=""{
+// The clauses are judged for every function, also one whose body is not followed: what they say does not depend on it.
+let clauses=not d.reqs.is_empty()or not d.ens.is_empty()
+if follow or clauses{
 let mv=p.fresh("M",3,false)
 p.base.push(mk_le(lsub(lconst(4611686018427387904),lvar(mv))))
 var env:Map[Int,Val]=Map.new()
@@ -3742,7 +3798,14 @@ _=>{}
 // of the prover, so that nothing it looks at counts as a use.
 for i in 0..d.ens.len(){
 var q=p
-taut[i]=q.always(d.ens[i],env)
+taut[i]=q.always(d.ens[i].binding,d.ens[i].cond,env)or unsigned_floor(ck,d.ens[i].cond)
+}
+// A `requires` that the types of the parameters alone decide checks nothing (one without a parameter is the type checker's).
+for i in 0..d.reqs.len(){
+var q=p
+if reads_param(d,d.reqs[i]){
+rtaut[i]=q.always(none,d.reqs[i],env)or unsigned_floor(ck,d.reqs[i])
+}
 }
 var st=St{env:env,hyps:hyps,todo:[],sub:false,divs:Map.new()}
 match about.from{
@@ -3832,7 +3895,8 @@ why=""
 }else if reason==""{
 why="a caller may pass a value that fails it"
 }
-out.push(Verdict{fname:name,kind:"requires",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item,vac:vac,vat:vat})
+let said=if vac==""and rtaut[i]{ALWAYS_ARG}else{vac}
+out.push(Verdict{fname:name,kind:"requires",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item,vac:said,vat:vat})
 }
 for i in 0..d.ens.len(){
 let r=d.ens[i].cond
@@ -3860,6 +3924,17 @@ said=NEVER
 }
 }else if taut[i]and said==""{
 said=ALWAYS
+}else if said==""and only_result(d){
+let named=match d.ens[i].binding{
+some(b)=>{
+let l=p.local_at_lo(b.span.lo)
+ast.walk(d.ens[i].cond,[]).any(|x|p.local_of(x)==l)
+}
+none=>false
+}
+if not named{
+said=NORESULT
+}
 }
 out.push(Verdict{fname:name,kind:"ensures",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item,vac:said,vat:vat})
 }
@@ -4585,6 +4660,16 @@ out.push(d)
 if v.kind=="requires" and v.vac!="" and v.index==v.vat and not is_lib(ck,v.item){
 var d=diag.warning("W0014",v.lo,v.hi,"the `requires` of `{v.fname}` can hold for no input: {v.vac}")
 d.note("no call can satisfy it, so every `ensures` of `{v.fname}` is true of nothing and a proof of it says nothing; one of the clauses is wrong")
+out.push(d)
+}
+if v.vac==ALWAYS_ARG and not is_lib(ck,v.item){
+var d=diag.warning("W0005",v.lo,v.hi,"this contract is always true")
+d.note("the types of the parameters decide it: no argument can fail it; say what the callers of `{v.fname}` must give, or remove it")
+out.push(d)
+}
+if v.vac==NORESULT and not is_lib(ck,v.item){
+var d=diag.warning("W0018",v.lo,v.hi,"this `ensures` of `{v.fname}` does not mention its result")
+d.note("`{v.fname}` has no effect and changes no argument, so its result is all it does: name it (`ensures |r| ..`) and say something about it, or move a condition on the arguments to a `requires`")
 out.push(d)
 }
 if v.kind=="ensures" and v.vac==ALWAYS and not is_lib(ck,v.item){
