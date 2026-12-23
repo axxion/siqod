@@ -11,7 +11,7 @@
 // state machine whose frame holds what it needs across the wait (`docs/design.md`,
 // §7); the scheduler below is plain Siqod over those frames. Its state is one
 // value kept in a word of the runtime between operations.
-/// Where tasks start; see `task.scope`.
+/// Where tasks start; see `task.scope`. It cannot leave the scope it was given by (`E0540`), and neither can the handles of its tasks.
 pub struct Scope{
 priv id:Int
 }
@@ -676,7 +676,7 @@ priv taken:Atomic[Int]
 /// Starts `f` on a new thread of the operating system and returns at once: for work that must not stall a frame (a loop that draws, a server
 /// loop). What `f` captures must be `Send`, as for `s.spawn`; `f` cannot wait (no `!async`), and a trap in it ends the program as in every
 /// task. Jobs on several threads run on several cores. The thread is made now and ends with `f`: a handle that is never polled to the end
-/// or joined keeps its thread slot (there are at most 64 threads, the pool's included). In the interpreter (`siq run`, `siq test`, `--sim`), on
+/// or joined keeps its thread slot (there are at most 64 threads, the pool's included; the interpreter counts the jobs' the same way). In the interpreter (`siq run`, `siq test`, `--sim`), on
 /// `wasm` and `freestanding`, where there are no threads, `f` runs at once, to its end, inside this call: `poll` then finds the result.
 pub fn spawn_thread[T:Send,e](f:||->T!e)->task.Thread[T]!e{
 let done:Atomic[Int]=Atomic.new(0)
@@ -2162,6 +2162,8 @@ fn sys_close_scope(scope:Int)!async{
 loop{
 var st=task.sys_state()
 if st.open[scope]==0{
+// -1: closed. A `Scope` or a handle that outlived `task.scope` is told so (`sys_spawn`, the joins).
+st.open[scope]=-1
 task.sys_put(own st)
 break
 }
@@ -2232,6 +2234,11 @@ task.sys_put(own st)
 }
 fn sys_spawn(scope:Int,frame:Int,own step:|Int,task.Turn|->Int,own release:|Int,task.Turn|->(),own drop:|Int,task.Turn|->(),pooled:Bool,origin:Int)->Int{
 var st=task.sys_state()
+if st.open[scope]<0{
+task.sys_put(own st)
+task.sys_fail("a task was spawned on a scope that has ended: a task.Scope cannot be used after its task.scope returned")
+return 0
+}
 let id=st.frame.len()
 st.frame.push(frame)
 st.step.push(step)
@@ -2267,10 +2274,21 @@ st.ready.push(id)
 task.sys_put(own st)
 id
 }
+const ENDED_JOIN="a task was joined after its scope ended: the scope releases the results nobody joined, so join inside task.scope"
+/// Whether the scope task `id` was started in has been closed.
+fn sys_ended(st:task.Sched,id:Int)->Bool{
+let sc=st.scope[id]
+sc>=0 and st.open[sc]<0
+}
 fn sys_join[T](id:Int)->T!async{
 loop{
 var st=task.sys_state()
 if st.done[id]{
+if task.sys_ended(st,id){
+task.sys_put(own st)
+task.sys_fail(task.ENDED_JOIN)
+return task.sys_unbox(0)
+}
 if st.joined[id]{
 task.sys_put(own st)
 task.sys_fail("a task was joined twice")
@@ -2305,6 +2323,11 @@ fn sys_join_opt[T](id:Int)->Opt[T]!async{
 loop{
 var st=task.sys_state()
 if st.done[id]{
+if task.sys_ended(st,id){
+task.sys_put(own st)
+task.sys_fail(task.ENDED_JOIN)
+return none
+}
 if st.joined[id]{
 task.sys_put(own st)
 task.sys_fail("a task was joined twice")
@@ -2346,6 +2369,11 @@ fn sys_try_join[T](id:Int)->Res[T,task.Trap]!async{
 loop{
 var st=task.sys_state()
 if st.done[id]{
+if task.sys_ended(st,id){
+task.sys_put(own st)
+task.sys_fail(task.ENDED_JOIN)
+return err(task.Trap{message:"",where:""})
+}
 if st.joined[id]{
 task.sys_put(own st)
 task.sys_fail("a task was joined twice")
@@ -2786,6 +2814,11 @@ d
 /// The result of task `id`, which is done, without waiting.
 fn sys_join_done[T](id:Int)->T{
 var st=task.sys_state()
+if task.sys_ended(st,id){
+task.sys_put(own st)
+task.sys_fail(task.ENDED_JOIN)
+return task.sys_unbox(0)
+}
 if st.joined[id]{
 task.sys_put(own st)
 task.sys_fail("a task was joined twice")

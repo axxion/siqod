@@ -1,0 +1,126 @@
+//! A `task.Scope`, a `task.FailScope` and the handles of their tasks stay in their `task.scope` (`E0540`): every route that the check
+//! sees is refused, what is legitimate is accepted, and what the check cannot see traps with a message that says so, on the interpreter and
+//! natively. The job limit of 64 is the same on the interpreter and natively.
+
+mod common;
+
+use std::process::Command;
+
+const HEAD: &str = "use std.task\n";
+
+fn refused(name: &str, body: &str) {
+    let src = format!("{HEAD}{body}");
+    let found = common::codes(&src);
+    assert!(found.iter().any(|c| c == "E0540"), "{name}: {found:?}\n{src}");
+}
+
+fn accepted(name: &str, body: &str, out: &str) {
+    let src = format!("{HEAD}{body}");
+    assert_eq!(common::interp(&src).map_err(|e| format!("{name}: {e}")), Ok(out.to_string()), "{name}");
+}
+
+/// Each way out of the scope.
+#[test]
+fn what_belongs_to_a_scope_cannot_leave_it() {
+    let get = "fn main() {\n    let s = task.scope(|s| s)\n    print(s.spawn(|| 42).join())\n}\n";
+    refused("the scope is the result", get);
+    refused("returned by a function", "fn get() -> task.Scope {\n    task.scope(|s| s)\n}\nfn main() {\n    print(get().spawn(|| 42).join())\n}\n");
+    refused("a handle is the result", "fn main() {\n    let h = task.scope(|s| s.spawn(|| 42))\n    print(h.join())\n}\n");
+    refused("return in the body", "fn main() {\n    let h = task.scope(|s| {\n        return s.spawn(|| 42)\n    })\n    print(h.join())\n}\n");
+    refused("supervised", "fn main() {\n    let h = task.supervise(|s| s.spawn(|| 42))\n    print(h.join())\n}\n");
+    refused("fail-fast handle", "fn main() {\n    let r: Res[task.FailHandle[Int], Str] = task.scope_fail_fast(|s| s.spawn(|| -> Res[Int, Str] { ok(1) }))\n    print(r.is_ok())\n}\n");
+    refused("fail-fast scope", "fn main() {\n    let r: Res[task.FailScope[Str], Str] = task.scope_fail_fast(|s| s)\n    print(r.is_ok())\n}\n");
+    refused("in a struct", "struct Keep {\n    s: task.Scope\n}\nfn main() {\n    let k = task.scope(|s| Keep { s: s })\n    print(k.s.spawn(|| 1).join())\n}\n");
+    refused("in a list", "fn main() {\n    let l = task.scope(|s| [s])\n    print(l.len())\n}\n");
+    refused("in a tuple in an option", "fn main() {\n    let l = task.scope(|s| some((1, s)))\n    print(l.is_some())\n}\n");
+    refused("through a generic function", "fn id[T](x: T) -> T {\n    x\n}\nfn main() {\n    let s = task.scope(|s| id(s))\n    print(s.spawn(|| 1).join())\n}\n");
+    refused("assigned outside", "fn main() {\n    var k: Opt[task.Scope] = none\n    task.scope(|s| {\n        k = some(s)\n    })\n    print(k.is_some())\n}\n");
+    refused("a handle assigned outside", "fn main() {\n    var k: Opt[task.Handle[Int]] = none\n    task.scope(|s| {\n        k = some(s.spawn(|| 1))\n    })\n    print(k.unwrap().join())\n}\n");
+    refused("pushed outside", "fn main() {\n    var hs: List[task.Handle[Int]] = []\n    task.scope(|s| {\n        hs.push(s.spawn(|| 1))\n    })\n    for h in hs {\n        print(h.join())\n    }\n}\n");
+    refused("sent on an outer channel", "fn main() {\n    let ch: task.Channel[task.Scope] = task.channel()\n    task.scope(|s| {\n        ch.send(s)\n    })\n}\n");
+    refused("kept in an outer Shared", "fn main() {\n    let cell: Shared[List[task.Handle[Int]]] = Shared.new([])\n    task.scope(|s| {\n        let h = s.spawn(|| 1)\n        cell.lock(|mut v| v.push(h))\n    })\n}\n");
+    refused("a closure as the result", "fn main() {\n    let f = task.scope(|s| {\n        || s.spawn(|| 1).join()\n    })\n    print(f())\n}\n");
+    refused("a closure bound first", "fn main() {\n    let f = task.scope(|s| {\n        let g = || s.spawn(|| 1).join()\n        g\n    })\n    print(f())\n}\n");
+    refused("a closure stored outside", "fn main() {\n    var f: || -> () = || {}\n    task.scope(|s| {\n        f = || {\n            let _h = s.spawn(|| 1)\n        }\n    })\n    f()\n}\n");
+    refused("task.start", "fn main() {\n    task.scope(|s| {\n        let _h = task.start(|| s.spawn(|| 1).join())\n    })\n}\n");
+    refused("a task of an outer scope", "fn main() {\n    task.scope(|o| {\n        task.scope(|i| {\n            let _h = o.spawn(|| i.spawn(|| 1).join())\n        })\n    })\n}\n");
+}
+
+/// What stays inside is not touched.
+#[test]
+fn what_stays_in_the_scope_is_accepted() {
+    accepted(
+        "handles in a list, a function that takes the scope, siblings, nested scopes",
+        "fn start_all(s: task.Scope, n: Int) -> List[task.Handle[Int]] {\n    var hs: List[task.Handle[Int]] = []\n    for i in 0..n {\n        hs.push(s.spawn(|| i))\n    }\n    hs\n}\nfn main() {\n    var total = 0\n    let out = task.scope(|s| {\n        for h in start_all(s, 4) {\n            total += h.join()\n        }\n        let parent = s.spawn(|| s.spawn(|| 10).join())\n        let outer = s.spawn(|| 100)\n        var more: List[task.Handle[Int]] = []\n        task.scope(|i| {\n            more.push(s.spawn(|| 1000))\n            more.push(outer)\n            total += i.spawn(|| 5).join()\n        })\n        for h in more {\n            total += h.join()\n        }\n        parent.join()\n    })\n    print(total + out)\n}\n",
+        "1121\n",
+    );
+    accepted(
+        "a scope whose value nothing reads may end with a spawn, nested too",
+        "fn work() {\n    task.scope(|s| {\n        s.spawn(|| print(3))\n    })\n}\nfn main() {\n    task.scope(|o| {\n        task.scope(|i| {\n            i.spawn(|| print(1))\n        })\n        o.spawn(|| print(2))\n    })\n    if true {\n        task.scope(|s| s.spawn(|| print(4)))\n    }\n    work()\n}\n",
+        "1\n2\n4\n3\n",
+    );
+    accepted(
+        "task.start keeps its handle anywhere",
+        "struct App {\n    job: task.Handle[Int]\n}\nfn main() {\n    let app = App { job: task.start(|| 7) }\n    let kept = task.scope(|_s| 3)\n    print(kept)\n    app.job.cancel()\n}\n",
+        "3\n",
+    );
+}
+
+/// What the check does not see (a function that stores the scope) traps, and the message names the reason.
+#[test]
+fn a_closed_scope_traps_with_a_message_of_its_own() {
+    let through_a_wrapper = "fn keep[T](body: |task.Scope| -> T) -> T {\n    task.scope(body)\n}\n";
+    let cases = [
+        ("spawn", format!("{through_a_wrapper}fn main() {{\n    let s = keep(|s| s)\n    print(s.spawn(|| 42).join())\n}}\n"), "a task was spawned on a scope that has ended"),
+        ("join", format!("{through_a_wrapper}fn main() {{\n    let h = keep(|s| s.spawn(|| 42))\n    print(h.join())\n}}\n"), "a task was joined after its scope ended"),
+    ];
+    for (name, body, want) in cases {
+        let src = format!("{HEAD}{body}");
+        let got = common::interp(&src).unwrap_err();
+        assert!(got.contains(want), "{name} on the interpreter: {got}");
+        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+        {
+            let exe = common::build_exe(name, &src, &[]).unwrap();
+            for threads in ["1", "4"] {
+                let mut c = Command::new(&exe);
+                c.env("SIQ_THREADS", threads);
+                let o = common::run_limited(c, 60);
+                assert_eq!(o.status, 101, "{name}: {}{}", o.stdout, o.stderr);
+                assert!(o.stderr.contains(want), "{name} natively, {threads} threads: {}", o.stderr);
+            }
+            let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        }
+    }
+}
+
+fn jobs(n: usize, join_first: bool) -> String {
+    let free = if join_first { "    print(jobs[0].join())\n    let extra = task.spawn_thread(|| 1000)\n    print(extra.join())\n" } else { "" };
+    let from = if join_first { 1 } else { 0 };
+    format!("{HEAD}fn main() {{\n    var jobs: List[task.Thread[Int]] = []\n    for k in 0..{n} {{\n        jobs.push(task.spawn_thread(|| k))\n    }}\n{free}    var sum = 0\n    for j in {from}..jobs.len() {{\n        sum += jobs[j].join()\n    }}\n    print(sum)\n}}\n")
+}
+
+/// 64 jobs with untaken results are accepted and the 65th traps, with one message, on the interpreter and natively; taking a result frees its
+/// place.
+#[test]
+fn the_interpreter_has_the_job_limit_of_a_native_program() {
+    let cases = [("sixty_four", jobs(64, false), 0, "2016\n"), ("sixty_five", jobs(65, false), 101, ""), ("freed", jobs(64, true), 0, "0\n1000\n2016\n")];
+    for (name, src, status, out) in cases {
+        let dir = common::program("jobs.sq", &src);
+        let o = common::siq_in(&dir, &["run", "jobs.sq"]);
+        assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str()), (status, out), "{name}: {}", o.stderr);
+        if status != 0 {
+            assert!(o.stderr.contains("too many threads: at most 64 run at once"), "{name}: {}", o.stderr);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+        {
+            let exe = common::build_exe(name, &src, &[]).unwrap();
+            let o = common::run_limited(Command::new(&exe), 60);
+            assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str()), (status, out), "{name} natively: {}", o.stderr);
+            if status != 0 {
+                assert!(o.stderr.contains("too many threads: at most 64 run at once"), "{name} natively: {}", o.stderr);
+            }
+            let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        }
+    }
+}
