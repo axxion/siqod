@@ -27,9 +27,11 @@ fn trapped(dir: &Path, source: &[u8]) -> Option<String> {
 
 fn run_cuts(tag: &str, cuts: &[(Vec<u8>, usize)]) {
     let base = common::scratch(tag);
-    let bad: Vec<String> = common::parallel(cuts, |(source, at)| {
-        // a directory for each cut: the cuts run at the same time
-        let dir = base.join(format!("{}-{}", source.len(), at));
+    // Sampling can repeat a cut. Concurrent workers must never share or delete each other's directory.
+    let indices: Vec<_> = (0..cuts.len()).collect();
+    let bad: Vec<String> = common::parallel(&indices, |&i| {
+        let (source, at) = &cuts[i];
+        let dir = base.join(i.to_string());
         std::fs::create_dir_all(&dir).unwrap();
         let r = trapped(&dir, &source[..*at]);
         let _ = std::fs::remove_dir_all(&dir);

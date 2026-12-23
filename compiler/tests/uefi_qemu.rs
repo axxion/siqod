@@ -287,7 +287,7 @@ uefi.stack_left()
 1+down(n-1)
 }
 }
-fn on_new_stack()!ring0 !unsafe{
+fn on_new_stack()!stdio !unsafe{
 unsafe{
 let sp=uefi.stack_pointer()
 let lim=uefi.stack_limit()

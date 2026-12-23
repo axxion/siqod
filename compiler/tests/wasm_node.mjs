@@ -19,7 +19,16 @@ if (isMainThread) {
         process.exitCode = 134;
     });
 } else {
-    const wasi = new WASI({ version: "preview1", args: workerData, env: process.env, returnOnExit: true });
+    // Windows can pass Path to the case-sensitive worker and WASI environment.
+    const env = { ...process.env };
+    if (process.platform === "win32") {
+        const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH");
+        if (key && key !== "PATH") {
+            env.PATH = env[key];
+            delete env[key];
+        }
+    }
+    const wasi = new WASI({ version: "preview1", args: workerData, env, returnOnExit: true });
     const module = await WebAssembly.compile(await readFile(workerData[0]));
     // A pipe that node (or its parent) made non-blocking answers a write that finds it full with EAGAIN (WASI errno 6) and nothing written; the
     // runtime's `write_bytes` gives up on any error, so a reader slower than the module (a loaded host) cut the output short with status 0. Write

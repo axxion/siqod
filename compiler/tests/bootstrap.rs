@@ -76,6 +76,8 @@ fn the_bootstrap_script_builds_siq_from_a_seed() {
     let install = common::scratch("install");
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("powershell");
+        // Let Windows PowerShell find its own Get-FileHash even when cargo inherited PowerShell 7 modules.
+        c.env_remove("PSModulePath");
         c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(root.join("bootstrap/bootstrap.ps1"));
         c
     } else {

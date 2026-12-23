@@ -214,7 +214,7 @@ fn render(e: &E, vector: bool) -> String {
 
 /// The text of `gen_all` for `count` random bodies.
 fn generated(seed: u64, count: usize) -> String {
-    let mut rng = Rng(seed * 0x9E3779B97F4A7C15 + 1);
+    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(1));
     let mut out = String::new();
     let mut calls = String::new();
     for g in 0..count {

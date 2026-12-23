@@ -49,9 +49,7 @@ export async function launch(browser, opts = {}) {
             await p.send("Runtime.enable");
             await p.send("Accessibility.enable");
             if (init) await p.send("Page.addScriptToEvaluateOnNewDocument", { source: init });
-            const loaded = p.once("Page.loadEventFired");
-            await p.send("Page.navigate", { url });
-            await loaded;
+            await Promise.all([p.once("Page.loadEventFired"), p.send("Page.navigate", { url })]);
             return p;
         },
         async close() {
@@ -81,6 +79,15 @@ async function session(url) {
     const pending = new Map();
     const waiting = new Map();
     const console_ = [];
+    // A dead tab cannot answer an in-flight command or fire the load event.
+    // Let the caller unwind and close its servers instead of waiting for the Rust watchdog.
+    ws.onclose = (e) => {
+        const err = new Error('debugging connection closed (' + e.code + ')');
+        for (const p of pending.values()) p.rej(err);
+        for (const w of waiting.values()) w.rej(err);
+        pending.clear();
+        waiting.clear();
+    };
     ws.onmessage = (m) => {
         const msg = JSON.parse(m.data);
         if (msg.id) {
@@ -94,12 +101,13 @@ async function session(url) {
             const w = waiting.get(msg.method);
             if (w) {
                 waiting.delete(msg.method);
-                w(msg.params);
+                w.res(msg.params);
             }
         }
     };
     const send = (method, params = {}) =>
         new Promise((res, rej) => {
+            if (ws.readyState !== WebSocket.OPEN) return rej(new Error("debugging connection is closed"));
             const id = next++;
             pending.set(id, { res, rej, method });
             ws.send(JSON.stringify({ id, method, params }));
@@ -108,7 +116,7 @@ async function session(url) {
         ws,
         send,
         console: console_,
-        once: (method) => new Promise((r) => waiting.set(method, r)),
+        once: (method) => new Promise((res, rej) => waiting.set(method, { res, rej })),
         /// The value of the JavaScript expression (awaited), as JSON.
         async eval(expr) {
             const r = await send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
@@ -124,6 +132,7 @@ async function session(url) {
                     last = await p.eval(expr);
                     if (last) return last;
                 } catch (e) {
+                    if (ws.readyState !== WebSocket.OPEN) throw e;
                     last = e.message;
                 }
                 await sleep(25);
