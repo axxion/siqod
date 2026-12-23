@@ -45,6 +45,11 @@ fn item_id(line: &str) -> Option<&str> {
 #[test]
 fn no_item_number_is_defined_twice() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/tasks.md");
+    // The task list is a working file outside the repository: a clone does not have it.
+    if !path.exists() {
+        eprintln!("skipped: docs/tasks.md is not here");
+        return;
+    }
     let bytes = std::fs::read(&path).expect("docs/tasks.md");
     let text: String = bytes.iter().map(|&b| b as char).collect(); // Latin-1: the file keeps bytes above 127
     let mut seen: HashMap<&str, usize> = HashMap::new();
