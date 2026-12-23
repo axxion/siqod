@@ -1752,6 +1752,8 @@ fn check_impls(mut self){
 var seen_trait:List[(Str,Str)]=[]
 // The trait as the first impl for the type wrote it (`Get[Int]`), for the message of a second one.
 var seen_shown:List[Str]=[]
+// Of the operator traits, the right operand of each and the impl's type parameters, which stand for any type in it.
+var seen_rhs:List[(List[Str],types.Ty)]=[]
 var seen_inherent:Map[Str,List[Str]]=Map.new()
 for im in self.impls{
 var ast_impl=ast.ImplDecl{generics:[],trait_:none,target:ast.ty(ast.TypeKind.Unit,0,0),items:[]}
@@ -1846,18 +1848,31 @@ match im.target{
 TAdt(id,_)=>derived=self.derives.get(id).unwrap_or([]).contains(tname)
 _=>{}
 }
-var seen_key=head
-// An operator trait may repeat for another right operand, which picks the impl; the result does not pick one (9.28).
-if is_operator_trait(tname){
-seen_key="{head}|{im.trait_args.first().map(|a|self.show(a)).unwrap_or("")}"
+// An operator with a number on the left and a number, a `Str` or a `List` on the right is the built-in one: no impl is asked.
+if is_operator_trait(tname)and not from_std and built_in_operands(im.target,im.trait_args){
+self.err("E0424",target_span.lo,target_span.hi,"`{tname}` of `{self.show(im.target)}` with `{self.show(im.trait_args[0])}` is built in: the operator never selects this impl")
+var d=self.findings.pop().unwrap()
+d.note("a number on the left takes an impl only for a right operand of another kind (a type of the program, say): the result never picks it")
+self.findings.push(d)
+continue
 }
-if derived or seen_trait.contains((tname,seen_key)){
+// An operator trait may repeat for another right operand, which picks the impl; the result does not pick one (9.28). Two right
+// operands that some type fits (a type parameter stands for any) overlap.
+var rhs:(List[Str],types.Ty)=(im.generics.map(|g|g.name),types.Ty.TUnit)
+if is_operator_trait(tname)and not im.trait_args.is_empty(){
+rhs=(rhs.0,im.trait_args[0])
+}
+var first_at=-1
+for k in 0..seen_trait.len(){
+if first_at<0 and seen_trait[k]==(tname,head)and(not is_operator_trait(tname)or may_overlap(seen_rhs[k],rhs)){
+first_at=k
+}
+}
+if derived or first_at>=0{
 let shown_trait=if im.trait_args.is_empty(){tname}else{"{tname}[{im.trait_args.map(|a|self.show(a)).join(", ")}]"}
 var first=""
-for k in 0..seen_trait.len(){
-if seen_trait[k]==(tname,seen_key){
-first=seen_shown[k]
-}
+if first_at>=0{
+first=seen_shown[first_at]
 }
 self.err("E0424",target_span.lo,target_span.hi,"`{tname}` is implemented more than once for `{self.show(im.target)}`")
 // The check is by trait and type, not by the trait's arguments: `Get[Int]` and `Get[Str]` for one type are two impls of `Get` (operator traits excepted).
@@ -1875,7 +1890,8 @@ d.note("a type implements a trait once, whatever its arguments: give the second 
 self.findings.push(d)
 continue
 }
-seen_trait.push((tname,seen_key))
+seen_trait.push((tname,head))
+seen_rhs.push(rhs)
 seen_shown.push(if im.trait_args.is_empty(){tname}else{"{tname}[{im.trait_args.map(|a|self.show(a)).join(", ")}]"})
 self.check_conformance(im,ast_impl,fns,tname)
 }
@@ -1974,6 +1990,106 @@ d.name_holes(missing.map(|m|(m.sig.name,self.show(types.subst(m.sig.ret,names,ty
 self.findings.push(d)
 }
 }
+}
+// The operands of an operator that the number rules take (`typeck.mixed_operands`): a number on the left, and on the right a number,
+// a `Str` or a `List` (`3 * xs` repeats).
+fn built_in_operands(target:types.Ty,args:List[types.Ty])->Bool{
+if args.is_empty(){
+return false
+}
+match target{
+TInt(_)|TFloat(_)=>match args[0]{
+TInt(_)|TFloat(_)|TStr=>true
+TBuiltin(b,_)=>b==types.BuiltinTy.List
+_=>false
+}
+_=>false
+}
+}
+// Whether some type is both right operands, each with its type parameters standing for any type (those of the two impls are apart).
+fn may_overlap(a:(List[Str],types.Ty),b:(List[Str],types.Ty))->Bool{
+// (a name with a space is no type's, so the parameters of the two impls cannot meet each other or a type of the program)
+let x=types.subst(a.1,a.0,a.0.map(|n|types.Ty.TParam("a {n}")))
+let y=types.subst(b.1,b.0,b.0.map(|n|types.Ty.TParam("b {n}")))
+var bound:Map[Str,types.Ty]=Map.new()
+overlaps(x,y,mut bound)
+}
+fn overlap_var(t:types.Ty)->Opt[Str]{
+match t{
+TParam(n)=>if n.contains(" "){some(n)}else{none}
+_=>none
+}
+}
+// `t` with the parameters that are bound replaced by what they stand for, at the head.
+fn resolved(t:types.Ty,bound:Map[Str,types.Ty])->types.Ty{
+var cur=t
+loop{
+match overlap_var(cur){
+some(n)=>match bound.get(n){
+some(next)=>cur=next
+none=>return cur
+}
+none=>return cur
+}
+}
+cur
+}
+fn occurs_in(name:Str,t:types.Ty,bound:Map[Str,types.Ty])->Bool{
+match resolved(t,bound){
+TParam(n)=>n==name
+TTuple(ts)=>ts.any(|x|occurs_in(name,x,bound))
+TAdt(_,ts)=>ts.any(|x|occurs_in(name,x,bound))
+TBuiltin(_,ts)=>ts.any(|x|occurs_in(name,x,bound))
+TFn(ps,r,_)=>ps.any(|x|occurs_in(name,x,bound))or occurs_in(name,r,bound)
+_=>false
+}
+}
+fn overlaps(a0:types.Ty,b0:types.Ty,mut bound:Map[Str,types.Ty])->Bool{
+let a=resolved(a0,bound)
+let b=resolved(b0,bound)
+if a==b{
+return true
+}
+match overlap_var(a){
+some(n)=>{
+if occurs_in(n,b,bound){
+return false
+}
+let _p=bound.insert(n,b)
+return true
+}
+none=>{}
+}
+if overlap_var(b).is_some(){
+return overlaps(b,a,mut bound)
+}
+// An integer argument that is computed (`N + 1`) may be any number.
+match a{
+TBuiltin(k,_) if k==types.BuiltinTy.Lin=>return true
+_=>{}
+}
+match b{
+TBuiltin(k,_) if k==types.BuiltinTy.Lin=>return true
+_=>{}
+}
+match(a,b){
+(TTuple(xs),TTuple(ys))=>all_overlap(xs,ys,mut bound)
+(TAdt(i,xs),TAdt(j,ys))=>i==j and all_overlap(xs,ys,mut bound)
+(TBuiltin(k,xs),TBuiltin(l,ys))=>k==l and all_overlap(xs,ys,mut bound)
+(TFn(ps,r,_),TFn(qs,s,_))=>all_overlap(ps,qs,mut bound)and overlaps(r,s,mut bound)
+_=>false
+}
+}
+fn all_overlap(xs:List[types.Ty],ys:List[types.Ty],mut bound:Map[Str,types.Ty])->Bool{
+if xs.len()!=ys.len(){
+return false
+}
+for i in 0..xs.len(){
+if not overlaps(xs[i],ys[i],mut bound){
+return false
+}
+}
+true
 }
 /// `Add`, `Sub`, `Mul`, `Div`, `Rem`: operator traits that take the type of the right operand and of the result.
 pub fn is_operator_trait(n:Str)->Bool{
