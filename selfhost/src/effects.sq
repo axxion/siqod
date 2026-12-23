@@ -1083,7 +1083,16 @@ some(x)=>self.expr(x)
 none=>{}
 }
 }
-_=>{}
+// The leaves, named one by one: a new kind of expression does not build until this walk says what it runs.
+IntLit(_)=>{}
+FloatLit(_)=>{}
+CharLit(_)=>{}
+BoolLit(_)=>{}
+Unit=>{}
+SelfValue=>{}
+SelfType=>{}
+Continue=>{}
+Error=>{}
 }
 }
 // The signature of the function a call names: `name(...)` or `module.name(...)`.
@@ -2100,12 +2109,19 @@ effects.get(parts[0]).unwrap_or([]).filter(|x|not hidden.contains(x))
 fn show_eff(e:Str)->Str{
 if e.starts_with("the effects"){e}else{"`!{e}`"}
 }
-fn show_first(b:Body)->Opt[(Str,ast.Span)]{
+// What keeps a condition from being pure: an effect of its own, of a private function it calls (inferred), or of a function value whose
+// effects are not known here. A declared or inferred `!panic` is one, as for a constant.
+fn first_impurity(b:Body,effects:Map[Str,List[Str]])->Opt[(Str,ast.Span)]{
 if not b.sites.is_empty(){
 return some(b.sites[0])
 }
-if not b.calls.is_empty(){
-return some(("the effects of `{b.calls[0].0.split("|")[0]}`",b.calls[0].1))
+for call in b.calls+b.quiet{
+for x in eff_of(effects,call.0){
+return some((x,call.1))
+}
+}
+if not b.vars.is_empty(){
+return some(("the effects of the function value `{b.vars[0].0}`",b.vars[0].1))
 }
 none
 }
@@ -2312,6 +2328,8 @@ _=>{}
 var fns:List[FnInfo]=[]
 // Entry points of dependencies (tests, interrupt handlers, exports): (package, its grants, the body, where).
 var entries:List[(Str,List[Str],Body,ast.Span)]=[]
+// The conditions of `requires` and `ensures`, checked once the effects of private functions are known.
+var conditions:List[(ast.Expr,Bool)]=[]
 for i in 0..nuser{
 let item=ck.cx.items[i]
 var members:List[(ast.FnDecl,Bool,Bool,List[ast.Attr],Str)]=[]
@@ -2333,26 +2351,28 @@ _=>{}
 }
 }
 }
+Extern(x)=>{
+for it in x.items{
+match it.kind{
+Fn(f)=>members.push((f,true,false,it.attrs,""))
+_=>{}
+}
+}
+}
 _=>{}
 }
 for m in members{
 let decl=m.0
+// Contracts must be pure, of a function with a body or without one.
+for c in decl.reqs{
+conditions.push((c,library_item(item)))
+}
+for en in decl.ens{
+conditions.push((en.cond,library_item(item)))
+}
 let b=match decl.body{
 some(x)=>x
 none=>continue
-}
-// Contracts must be pure.
-var conds:List[ast.Expr]=decl.reqs
-for en in decl.ens{
-conds.push(en.cond)
-}
-for c in conds{
-let r=walk_expr(ck,mut inferred,c,found,library_item(item))
-found=r.1
-match show_first(r.0){
-some(s)=>found.push(diag.error("E0442",s.1.lo,s.1.hi,"contracts must be pure, but this performs {show_eff(s.0)}"))
-none=>{}
-}
 }
 // The effects of the function type this function returns, when they are a plain list of known effects.
 var ret_effects:List[Str]=[]
@@ -2634,6 +2654,34 @@ none=>{}
 _=>{}
 }
 }
+for c in conditions{
+let r=walk_expr(ck,mut inferred,c.0,found,c.1)
+found=r.1
+match first_impurity(r.0,effects){
+some(s)=>found.push(diag.error("E0442",s.1.lo,s.1.hi,"contracts must be pure, but this performs {show_eff(s.0)}"))
+none=>{}
+}
+}
+// An invariant runs wherever a value of its struct is built or changed, with no call written there, so it is a contract and must be pure.
+for i in 0..nuser{
+let item=ck.cx.items[i]
+match item.kind{
+Struct(s)=>{
+if library_item(item){
+continue
+}
+for inv in s.invariants{
+let r=walk_expr(ck,mut inferred,inv,found,false)
+found=r.1
+match first_impurity(r.0,effects){
+some(f)=>found.push(diag.error("E0442",f.1.lo,f.1.hi,"the invariants of `{s.name.name}` must be pure, but this performs {show_eff(f.0)}"))
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
 // Tests may perform any effect, but the `unsafe` block rules still apply.
 var tests_bodies:List[Body]=[]
 for i in 0..nuser{
@@ -2883,6 +2931,11 @@ _=>{}
 }
 }
 Const(c)=>exprs.push(c.value)
+Struct(s)=>{
+for inv in s.invariants{
+exprs.push(inv)
+}
+}
 Test(t)=>{
 bodies.push(t.body)
 test_body=true

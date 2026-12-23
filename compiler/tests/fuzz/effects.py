@@ -682,8 +682,21 @@ def t_var_named_effect(g, b):
     return Body([n + '(||{'] + b.lines + ['})'], b.effs)
 
 
+def t_invariant(g, b):
+    """An invariant runs where a value is built or changed, with no call written: the effect behind it, directly or through a closure."""
+    s, chk = g.fresh('V'), g.fresh('chk')
+    g.fn(chk, b.lines + ['true'], b.effs, ret='Bool')
+    cond = chk + '()' if g.rng.random() < 0.7 else '(||%s())()' % chk
+    site = g.rng.choice(['literal', 'write', 'default'])
+    g.decls.append('%sstruct %s{\nn:Int\ninvariant %s or n<0\n}' % ('@derive(Default)\n' if site == 'default' else '', s, cond))
+    v = g.fresh('v')
+    if site == 'write':
+        return Body(['var %s=%s{n:1}' % (v, s), '%s.n=2' % v], b.effs)
+    return Body(['let %s=%s.default()' % (v, s) if site == 'default' else 'let %s=%s{n:1}' % (v, s)], b.effs)
+
+
 nl = chr(10)
-PLACES = [t_cmpres, t_from_q, t_chain, t_recursive, t_closure_local, t_closure_struct, t_closure_list, t_closure_map, t_closure_ret, t_closure_param, t_closure_generic,
+PLACES = [t_invariant, t_cmpres, t_from_q, t_chain, t_recursive, t_closure_local, t_closure_struct, t_closure_list, t_closure_map, t_closure_ret, t_closure_param, t_closure_generic,
           t_fnvalue, t_fnvalue_in_list, t_higher, t_par, t_defer, t_branch, t_question, t_trait, t_inherent, t_generic_fn, t_eq, t_ord, t_hash, t_show,
           t_default, t_clone, t_add, t_scope, t_scope_early, t_fake, t_fake_escape, t_fake_tls, t_comptime]
 VAR_PLACES = [t_var_apply, t_var_forward, t_var_returned, t_var_fnvalue, t_var_keep, t_var_generic, t_var_trait, t_var_alias, t_var_two, t_var_escape]
@@ -1056,6 +1069,7 @@ MUTANTS = [(n, 'effects.sq', o, w, _EFFECTS) for n, o, w in _EFFECT_MUTANTS] + [
     # the transforms of `meta` (effect monotonicity) are held to these two as well
     _m('effects.sq', 'function-value-taken-is-free', 'self.fn_item(n,e.span)\nself.handled=outer_handled', 'self.handled=outer_handled', _EFFECTS + ['meta']),
     _m('effects.sq', 'callee-type-effects-dropped', 'some(TFn(_,_,effects))=>{\nfor eff in effects{\nself.perform(eff,e.span)\n}\n}', 'some(TFn(_,_,effects))=>{\nfor eff in effects.filter(|x|false){\nself.perform(eff,e.span)\n}\n}', _EFFECTS + ['meta']),
+    _m('effects.sq', 'invariants-need-not-be-pure', 'for inv in s.invariants{\nlet r=walk_expr', 'for inv in s.invariants.filter(|x|false){\nlet r=walk_expr', ['oracle']),
     # package.sq: the grant walk
     _m('package.sq', 'grant-of-net-is-always-there', 'and not manifest.covers(granted,e.name){', 'and not manifest.covers(granted+["net"],e.name){', _PKG),
     _m('package.sq', 'extern-needs-no-unsafe-grant', 'for e in["ffi","unsafe"]{\nif not granted.contains(e){', 'for e in["ffi"]{\nif not granted.contains(e){', _PKG),
