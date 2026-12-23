@@ -1042,6 +1042,12 @@ tseq:Int
 /// Sleeps the milliseconds it is given (when above 0), then reads the clock: set by the first
 /// timed wait, so that a program without one reads no clock.
 clock:|task.Turn,Int|->Int
+/// The sockets (as in `sockets`) of the wait of the system that goes on with the scheduler let go while other threads run (empty: none).
+polled:List[Int]
+/// Per socket number (below `FD_TABLE`): `sys_close_socket` was called for it and the system has not given the number out again. No wait for
+/// it starts (a task of another thread may come to wait after the close, its read having said "not yet" just before), and it is not closed
+/// again.
+shut:List[Bool]
 }
 const DEADLOCK="deadlock: every task is waiting"
 /// How many times an idle thread gives the processor away looking at the wake count before it sleeps on it (not by the clock: a program for
@@ -1053,7 +1059,7 @@ const FD_TABLE=1048576
 const EP_ENTER=64
 const EP_LEAVE=24
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0}
+task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[]}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -1558,6 +1564,9 @@ for i in 0..st.io.len(){
 sockets.push(st.sockets[i])
 tasks.push(st.io[i])
 }
+if others{
+st.polled=sockets
+}
 st.running+=1
 task.sys_put(own st)
 var ready_tasks:List[Int]=[]
@@ -1574,6 +1583,7 @@ task.pause(ms*1000000)
 }
 st=task.sys_state()
 st.running-=1
+st.polled=[]
 for k in 0..ready_tasks.len(){
 // The same task waiting for the same socket: one that waits for another now (it was woken, and waits
 // again, while this thread polled) is not ready because of this poll.
@@ -1835,6 +1845,11 @@ st.told.push(fd*4+3)
 /// the time `until` of `sys_now` when it is above 0: `std.net` calls this, then suspends.
 pub fn sys_wait_socket(fd:Int,write:Bool,until:Int){
 var st=task.sys_state()
+// Closed: the caller tries its read or write again, which fails.
+if fd>=0 and fd<st.shut.len()and st.shut[fd]{
+task.sys_put(own st)
+return
+}
 let me=task.sys_me(st)
 task.sys_io_add(mut st,me,fd*2+if write{1}else{0})
 if st.epmode{
@@ -1860,11 +1875,54 @@ st=task.sys_add_timer(own st,me,until)
 }
 task.sys_put(own st)
 }
-/// Makes ready every task that waits for socket `fd` (read or write), and drops their timers: `std.net` calls this
-/// when it closes a socket, so that a task blocked in `accept` or `read` on it looks again (and finds it closed)
-/// instead of waiting for ever.
+/// Makes ready every task that waits for socket `fd` (read or write), and drops their timers, so that a task blocked in `accept` or `read` on
+/// it looks again instead of waiting for ever.
 pub fn sys_wake_socket(fd:Int){
 var st=task.sys_state()
+st=task.sys_wake_waiters(own st,fd)
+task.sys_put(own st)
+}
+/// `std.net` calls this before it closes the socket `fd`: true when it is to be closed now, false when it was closed already. The tasks that
+/// wait for it are woken and no other wait for it starts; while another thread waits in the system for a list that holds it (at most 10 ms),
+/// this one waits for that to end. So no wait of the system is given a closed handle: under the strict handle checks of Windows that ends
+/// the program with `STATUS_INVALID_HANDLE`.
+pub(pkg) fn sys_close_socket(fd:Int)->Bool{
+var st=task.sys_state()
+if fd>=0 and fd<task.FD_TABLE{
+while st.shut.len()<=fd{
+st.shut.push(false)
+}
+if st.shut[fd]{
+task.sys_put(own st)
+return false
+}
+st.shut.set(fd,true)
+}
+st=task.sys_wake_waiters(own st,fd)
+while st.polled.contains(fd*2)or st.polled.contains(fd*2+1){
+task.sys_put(own st)
+task.sys_idle()
+st=task.sys_state()
+}
+task.sys_put(own st)
+true
+}
+/// `std.net` got the socket `fd` from the system: a number that was closed before may be waited for and closed again.
+pub(pkg) fn sys_socket_opened(fd:Int){
+// Without a scheduler nothing was closed: making one here would stay alive to the end of the program.
+let w=task.sys_take_word()
+if w==0{
+task.sys_put_word(0)
+return
+}
+var st:task.Sched=task.sys_unbox(w)
+if fd>=0 and fd<st.shut.len(){
+st.shut.set(fd,false)
+}
+task.sys_put_idle(own st)
+}
+fn sys_wake_waiters(own from:task.Sched,fd:Int)->task.Sched{
+var st=from
 var found:List[(Int,Int)]=[]
 if fd>=0 and fd<task.FD_TABLE{
 // The tasks that wait for it are in its chain (the usual case is none: this is called for every socket that is closed).
@@ -1883,8 +1941,7 @@ found.push((st.iseq[i],st.io[i]))
 }
 }
 if found.is_empty(){
-task.sys_put(own st)
-return
+return st
 }
 found=found.sort_by(|x|x.0)
 for(_n,t)in found{
@@ -1895,7 +1952,7 @@ if not st.active[t]{
 st.ready.push(t)
 }
 }
-task.sys_put(own st)
+st
 }
 /// Makes ready every task that waits for a socket (read or write), in the order they began to wait, and drops their timers: `std.net` calls
 /// this (`net.wake_all`) when a server changes its mode, so that the connections that wait for their next bytes look at the mode at once

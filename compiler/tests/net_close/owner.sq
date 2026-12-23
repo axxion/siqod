@@ -1,0 +1,87 @@
+@link("kernel32")
+extern"c"{
+@symbol("SetProcessMitigationPolicy")
+fn set_policy(kind:I32,value:Ptr[U32],size:Int)->I32
+}
+// A server and its clients on a pool of 16 threads, with many connections waiting all the time and many more that open, speak and close: every
+// socket is closed by the task that uses it, while another thread may be waiting in the system for a list that holds it. The program turns on
+// the strict handle checks of Windows, under which a closed handle that reaches the system ends it at once (STATUS_INVALID_HANDLE,
+// 0xC0000008). `compiler/tests/net_close.rs` builds and runs it.
+fn strict_handles()!unsafe{
+unsafe{
+let v:Ptr[U32]=Ptr.alloc(1)
+v.write(3.to[U32]())
+assert set_policy(3.to[I32](),v,4)!=0.to[I32]()
+v.free()
+}
+}
+fn serve(c:net.Conn)!net{
+defer c.close()
+loop{
+match c.read_bytes(){
+ok(b)=>{
+if b.len()==0{break}
+if c.write_bytes(b).is_err(){break}
+}
+_=>break
+}
+}
+}
+// A machine that runs many tests at once runs out of ports or buffers for a moment: the connect is tried again.
+fn dial(port:Int)->net.Conn!net !async{
+for _try in 0..200{
+match net.connect("127.0.0.1",port){
+ok(c)=>{ return c }
+err(_)=>task.sleep(50)
+}
+}
+panic("cannot connect")
+}
+fn client(port:Int,size:Int)!net !async{
+let data=Bytes.of([65]*size)
+let c=dial(port).with_timeout(30000)
+for _j in 0..20{
+c.write_bytes(data).unwrap()
+var got=0
+while got<size{
+got+=c.read_bytes().unwrap().len()
+}
+}
+c.close()
+}
+fn main()!net !async !stdio !unsafe{
+unsafe{ strict_handles() }
+task.pool(16)
+let l=net.listen("127.0.0.1",0).unwrap().with_timeout(200)
+let port=l.port()
+let done=Atomic.new(0)
+task.scope(|s|{
+let _=s.spawn(||{
+while done.load()==0{
+match l.accept(){
+ok(c)=>{ let _=s.spawn(|| serve(c.with_timeout(15000))) }
+err(_)=>{}
+}
+}
+})
+var idle:List[net.Conn]=[]
+for _i in 0..200{
+idle.push(dial(port))
+}
+for group in 0..100{
+let size=if group%3==0{16}else if group%3==1{1024}else{8192}
+let clients=if group%2==0{1}else{4}
+task.scope(|k|{
+for _i in 0..clients{
+let _=k.spawn(|| client(port,size))
+}
+})
+}
+for c in idle{
+c.close()
+}
+done.store(1)
+})
+l.close()
+print("ok")
+}
