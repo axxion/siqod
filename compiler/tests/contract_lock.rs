@@ -39,6 +39,8 @@ fn every_change_of_a_guarantee_is_reported_with_its_status() {
         ("extern", "fn main() {}\n", "fn main() {}\nextern \"c\" {\n    fn abs(x: Int) -> Int !ffi\n}\n", 1, "extern abs: new `extern`"),
         ("public-gone", "pub fn a(", "pub fn b(", 1, "fn a: public and gone"),
         ("private-gone", "fn helper(", "fn other(", 0, "fn helper: private and gone"),
+        ("new-function", "fn main() {}\n", "fn main() {}\nfn z(n: Int) -> Int\n    requires n > 0\n{\n    n\n}\n", 0, "fn z: `requires n > 0` added"),
+        ("or-clauses", "requires x > 0 and y > 0", "requires x > 0\n    requires y > 0", 0, "0 weakened or breaking, 0 other"),
         ("broken", "fn main() {}", "fn main( {}", 2, "does not parse"),
     ];
     for (name, from, to, status, text) in cases {

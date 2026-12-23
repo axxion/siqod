@@ -1802,3 +1802,22 @@ fn an_invariant_that_can_fail_keeps_its_test_and_stops_the_program() {
         assert!(errors(&bounded).iter().any(|e| e.starts_with("E0512")), "{bounded}{:?}", errors(&bounded));
     }
 }
+
+/// E0543 stays after `siq fix`: the unused binding of a mistyped arm is not offered `_name`, which would keep the arm and
+/// hide the error. A constant of the same module is found in a package too.
+#[test]
+fn a_mistyped_arm_stays_an_error_after_fix() {
+    let dir = common::scratch("mistyped-arm");
+    let source = "enum Color {\n    Red,\n    Green,\n}\nfn f(c: Color) -> Int {\n    match c {\n        Red => 1,\n        green => 2,\n    }\n}\nfn main() {\n    print(f(Color.Red))\n}\n";
+    std::fs::write(dir.join("a.sq"), source).unwrap();
+    let _fixed = common::siq_in(&dir, &["fix", "a.sq"]);
+    let o = common::siq_in(&dir, &["check", "a.sq"]);
+    assert!(o.status != 0 && o.stderr.contains("E0543"), "{}{}", o.stdout, o.stderr);
+    assert!(std::fs::read_to_string(dir.join("a.sq")).unwrap().contains(" green => 2"));
+    std::fs::create_dir_all(dir.join("pk/src")).unwrap();
+    std::fs::write(dir.join("pk/siq.toml"), "[package]\nname = \"pk\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dir.join("pk/src/m.sq"), "const LIMIT: Int = 5\npub fn f(n: Int) -> Int {\n    match n {\n        limi => limi,\n    }\n}\n").unwrap();
+    std::fs::write(dir.join("pk/src/main.sq"), "use pkg.m\nfn main() {\n    print(m.f(1))\n}\n").unwrap();
+    let o = common::siq_in(&dir, &["check", "pk"]);
+    assert!(o.status != 0 && o.stderr.contains("not the constant `LIMIT`"), "{}{}", o.stdout, o.stderr);
+}

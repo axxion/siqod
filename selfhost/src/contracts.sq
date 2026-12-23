@@ -36,6 +36,8 @@ pub item:Int
 // A `requires` that no input can satisfy (9.301): what contradicts what, and the clause the warning points at; empty when all is well.
 pub vac:Str
 pub vat:Int
+// Where the name of the function stands: what `effects` says of the function is looked up by it.
+pub at_name:Int
 }
 const MAXCON=300
 const MAXCUBE=64
@@ -3715,7 +3717,77 @@ _=>false
 }
 none=>true
 }
-not unit and d.effects.all(|x|x.name=="noalloc"or x.name=="nopanic")and d.params.all(|p|p.mode!=ast.ParamMode.Mut)
+not unit and d.effects.all(|x|not changes(x.name))and d.params.all(|p|p.mode!=ast.ParamMode.Mut)
+}
+/// Whether the effect can change or read anything outside the function (`panic` and `alloc` cannot).
+pub fn changes(effect:Str)->Bool{
+effect!="panic"and effect!="alloc"and effect!="noalloc"and effect!="nopanic"
+}
+// Whether a value of `t` can hold state that changes without `mut` (`Shared`, atomics, pointers, functions, `dyn` values).
+fn shared_state(ck:typeck.Ck,t:types.Ty,mut seen:List[Int])->Bool{
+match t{
+TBuiltin(b,args)=>{
+match b{
+Shared=>true
+Atomic=>true
+Ptr=>true
+Ref=>true
+Weak=>true
+Arena=>true
+Pool=>true
+_=>args.any(|x|shared_state(ck,x,mut seen))
+}
+}
+TTuple(ts)=>ts.any(|x|shared_state(ck,x,mut seen))
+TFn(_,_,_)=>true
+TDyn(_)=>true
+TAdt(id,args)=>{
+if args.any(|x|shared_state(ck,x,mut seen)){
+return true
+}
+if seen.contains(id){
+return false
+}
+seen.push(id)
+match ck.cx.adts[id].kind{
+StructKind(fs)=>fs.any(|f|shared_state(ck,f.ty,mut seen))
+EnumKind(vs)=>vs.any(|v|v.fields.any(|f|shared_state(ck,f.ty,mut seen)))
+}
+}
+_=>false
+}
+}
+fn takes_shared(ck:typeck.Ck,local_at:Map[Int,Int],d:ast.FnDecl)->Bool{
+var seen:List[Int]=[]
+d.params.any(|p|{
+let id=local_at.get(p.name.span.lo).unwrap_or(-1)
+id>=0 and id<ck.local_types.len()and shared_state(ck,ck.local_types[id],mut seen)
+})
+}
+// `x < 0` or `0 > x` for an `x` of an unsigned type: no value satisfies it.
+fn unsigned_below(ck:typeck.Ck,e:ast.Expr)->Bool{
+match e.kind{
+Binary{op,lhs,rhs}=>{
+let x=match op{
+Lt=>if is_zero(rhs){
+lhs
+}else{
+return false
+}
+Gt=>if is_zero(lhs){
+rhs
+}else{
+return false
+}
+_=>return false
+}
+match ck.expr_types.get(typeck.key(x.span.lo,x.span.hi)){
+some(TInt(k))=>not is_signed(k)
+_=>false
+}
+}
+_=>false
+}
 }
 const NEVER="the function never returns, so it is never tested"
 fn analyze_fn(ck:typeck.Ck,local_at:Map[Int,Int],elig:Map[Int,Bool],invs:Map[Str,List[ast.Expr]],item:Int,d:ast.FnDecl,verify:Bool,about:About)->FnOut{
@@ -3857,8 +3929,14 @@ cf.push([])
 }
 }
 }
+for i in 0..d.reqs.len(){
+if vac==""and unsigned_below(ck,d.reqs[i]){
+vac="no unsigned value is below 0"
+vat=i+1
+}
+}
 // No input can satisfy the `requires` (9.301): every `ensures` is then true of nothing, and a proof of one says nothing.
-if cf.len()>0 and p.solve(st.hyps)==0{
+if vac==""and cf.len()>0 and p.solve(st.hyps)==0{
 let w=p.contradiction(cf)
 vac=w.1
 vat=w.0
@@ -3896,7 +3974,7 @@ why=""
 why="a caller may pass a value that fails it"
 }
 let said=if vac==""and rtaut[i]{ALWAYS_ARG}else{vac}
-out.push(Verdict{fname:name,kind:"requires",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item,vac:said,vat:vat})
+out.push(Verdict{fname:name,kind:"requires",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item,vac:said,vat:vat,at_name:d.name.span.lo})
 }
 for i in 0..d.ens.len(){
 let r=d.ens[i].cond
@@ -3924,7 +4002,7 @@ said=NEVER
 }
 }else if taut[i]and said==""{
 said=ALWAYS
-}else if said==""and only_result(d){
+}else if said==""and only_result(d)and not takes_shared(ck,local_at,d){
 let named=match d.ens[i].binding{
 some(b)=>{
 let l=p.local_at_lo(b.span.lo)
@@ -3936,7 +4014,7 @@ if not named{
 said=NORESULT
 }
 }
-out.push(Verdict{fname:name,kind:"ensures",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item,vac:said,vat:vat})
+out.push(Verdict{fname:name,kind:"ensures",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item,vac:said,vat:vat,at_name:d.name.span.lo})
 }
 // What the calls showed counts only for a function that was followed to its end.
 if reason!=""{
@@ -4647,6 +4725,12 @@ pub fn failing_diag(b:BadCall)->diag.Diag{
 var d=diag.error("E0518",b.lo,b.hi,"this call fails `requires` {b.index} of `{b.callee}` whenever it is reached")
 d.note("the facts at the call (the `requires` of this function, the conditions on the way) leave no value that satisfies it: pass something else or do not make the call")
 d
+}
+/// Takes back "does not mention the result" from the verdict of a function that `effects` found to have an effect.
+pub fn has_effect(mut v:Verdict){
+if v.vac==NORESULT{
+v.vac=""
+}
 }
 /// The errors for the contracts that are disproved, in the program's own files.
 pub fn diagnostics(ck:typeck.Ck,vs:List[Verdict])->List[diag.Diag]{
