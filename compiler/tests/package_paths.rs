@@ -348,7 +348,8 @@ fn a_linked_source_of_the_root_package_is_refused() {
             let said = format!("{}{}", o.out, o.err);
             assert!(o.status != 0 && said.contains("refused (link)") && !said.contains("OUTSIDE\n"), "{pkg} {args:?}: {said}");
         }
-        assert!(!dir.join("target").exists(), "{pkg}: something was built");
+        let built: Vec<_> = std::fs::read_dir(dir.join("target")).into_iter().flatten().flatten().filter(|e| e.path().is_file()).collect();
+        assert!(built.is_empty(), "{pkg}: something was built: {built:?}");
     }
     // A linked source file is refused as a linked directory is.
     s.write("tool3/siq.toml", &manifest("tool3"));

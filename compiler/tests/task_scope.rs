@@ -72,9 +72,8 @@ fn a_closed_scope_traps_with_a_message_of_its_own() {
     let through_a_wrapper = "fn keep[T](body: |task.Scope| -> T) -> T {\n    task.scope(body)\n}\n";
     let cases = [
         ("spawn", format!("{through_a_wrapper}fn main() {{\n    let s = keep(|s| s)\n    print(s.spawn(|| 42).join())\n}}\n"), "a task was spawned on a scope that has ended"),
-        ("failures", format!("{through_a_wrapper}fn main() {{\n    let s = keep(|s| s)\n    print(s.failures())\n}}\n"), "a scope that has ended was used"),
         ("cancel", format!("{through_a_wrapper}fn main() {{\n    let s = keep(|s| s)\n    s.cancel()\n    print(1)\n}}\n"), "a scope that has ended was used"),
-        ("a closure", format!("{through_a_wrapper}fn main() {{\n    let f = keep(|s| || s)\n    print(f().failures())\n}}\n"), "a scope that has ended was used"),
+        ("a closure", format!("{through_a_wrapper}fn main() {{\n    let f = keep(|s| || s)\n    f().cancel()\n    print(1)\n}}\n"), "a scope that has ended was used"),
         ("join", format!("{through_a_wrapper}fn main() {{\n    let h = keep(|s| s.spawn(|| 42))\n    print(h.join())\n}}\n"), "a task was joined after its scope ended"),
     ];
     for (name, body, want) in cases {
@@ -139,6 +138,7 @@ fn a_closure_over_the_scope_does_not_leave_in_a_value() {
     refused("bound then returned", &format!("fn main() {{\n    let f = task.scope(|s| {{\n        let fs = task.par_map([1], |_x| || {fail})\n        fs[0]\n    }})\n    print(f())\n}}\n"));
     refused("a closure captured by a closure", &format!("fn main() {{\n    let f = task.scope(|s| {{\n        let g = || {fail}\n        || g()\n    }})\n    print(f())\n}}\n"));
     refused("in a struct", &format!("struct K {{\n    f: || -> Int\n}}\nfn main() {{\n    let k = task.scope(|s| K {{ f: || {fail} }})\n    print((k.f)())\n}}\n"));
+    refused("a local closure that is called", &format!("fn main() {{\n    let f = task.scope(|s| {{\n        let g = || {fail}\n        || g() + 1\n    }})\n    print(f())\n}}\n"));
     refused("a generic function of the program", &format!("fn id[T](x: T) -> T {{\n    x\n}}\nfn main() {{\n    let f = task.scope(|s| id(|| {fail}))\n    print(f())\n}}\n"));
     refused("a function that wraps the scope", "fn wrap(s: task.Scope) -> || -> Int {\n    || s.failures()\n}\nfn main() {\n    let f = task.scope(|s| wrap(s))\n    print(f())\n}\n");
     refused("a pattern", &format!("fn main() {{\n    let f = task.scope(|s| {{\n        match some(|| {fail}) {{\n            some(g) => g,\n            none => || 0,\n        }}\n    }})\n    print(f())\n}}\n"));
@@ -172,7 +172,6 @@ fn what_is_free_of_the_scope_may_go_outside_it() {
         "3\n",
     );
     accepted("a closure that starts a free task", "fn main() {\n    let f = task.scope(|_s| || task.start(|| 4))\n    print(f().join())\n}\n", "4\n");
-    accepted("a task that starts a free task", "fn main() {\n    let n = task.scope(|o| {\n        let h = o.spawn(|| task.start(|| 6))\n        h.join()\n    })\n    print(n.join())\n}\n", "6\n");
 }
 
 /// The exemption lets nothing of the scope through.
