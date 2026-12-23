@@ -1749,6 +1749,129 @@ stack.push((s,longer))
 }
 }
 }
+fn type_pkg(self,t:types.Ty)->Str{
+match t{
+TAdt(id,_)=>{
+match self.adts[id].item{
+some(i)=>ast.item_pkg(self.items[i])
+none=>"std"
+}
+}
+_=>"std"
+}
+}
+fn trait_pkg(self,name:Str)->Str{
+match self.traits.get(name){
+some(d)=>match d.item{
+some(i)=>ast.item_pkg(self.items[i])
+none=>"std"
+}
+none=>"std"
+}
+}
+// The names the methods of one impl give its type: what it writes, and for a trait impl every method of the trait (the defaults too).
+fn impl_names(self,i:Int)->List[Str]{
+var out=self.impls[i].methods.map(|m|m.name)
+match self.impls[i].trait_{
+some(t)=>{
+match self.traits.get(t){
+some(d)=>{
+for m in d.methods{
+out.push(m.sig.name)
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+out
+}
+// Whether the impl of item `at` is one that a dependency may not write (the finding is added).
+fn dependency_impl(mut self,at:Int,target:types.Ty,trait_:Opt[Str],trait_args:List[types.Ty],span:ast.Span)->Bool{
+let pkg=ast.item_pkg(self.items[at])
+if pkg==""or pkg=="std"{
+return false
+}
+let own_type=self.type_pkg(target)==pkg
+if own_type{
+return false
+}
+let tname=match trait_{
+some(t)=>t
+none=>{
+var d=diag.error("E0423",span.lo,span.hi,"cannot add methods to `{self.show(target)}`: it is a type of another package")
+d.note("define a trait and implement it, or wrap the type in a struct")
+self.findings.push(d)
+return true
+}
+}
+// An operator impl for a number or another package's type with an operand of this package lives with that operand.
+if is_operator_trait(tname)and trait_args.any(|a|self.type_pkg(a)==pkg){
+return false
+}
+if self.trait_pkg(tname)!=pkg{
+var d=diag.error("E0423",span.lo,span.hi,"cannot implement `{tname}` for `{self.show(target)}`: neither is defined in this package")
+d.note("orphan rule: an impl lives with its trait or its type, so a package cannot change what another one does")
+self.findings.push(d)
+return true
+}
+let head=match self.head(target){
+some(h)=>h
+none=>return false
+}
+var taken:List[Str]=[]
+for k in 0..self.impls.len(){
+let other=self.impls[k]
+if ast.item_pkg(self.items[other.item])==pkg{
+continue
+}
+match self.head(other.target){
+some(h)=>{
+if h==head{
+for n in self.impl_names(k){
+taken.push(n)
+}
+}
+}
+none=>{}
+}
+}
+for d in self.traits.values(){
+if d.item.is_none(){
+for m in d.methods{
+taken.push(m.sig.name)
+}
+}
+}
+match target{
+TAdt(id,_)=>{
+match self.adts[id].kind{
+types.AdtKind.StructKind(fields)=>{
+for f in fields{
+taken.push(f.name)
+}
+}
+EnumKind(_)=>{}
+}
+}
+_=>{}
+}
+var mine:List[Str]=[]
+match self.traits.get(tname){
+some(d)=>mine=d.methods.map(|m|m.sig.name)
+none=>{}
+}
+for n in mine{
+if taken.contains(n){
+var d=diag.error("E0424",span.lo,span.hi,"`{self.show(target)}` already has a method or field `{n}`: a package may not give the type of another package a second one")
+d.note("name the method of the trait `{tname}` differently")
+self.findings.push(d)
+return true
+}
+}
+false
+}
 // Coherence (orphan rule, duplicates) and trait conformance of every impl.
 fn check_impls(mut self){
 var seen_trait:List[(Str,Str)]=[]
@@ -1786,6 +1909,12 @@ local_type=true
 }
 }
 _=>{}
+}
+// Between packages the orphan rule is the same as between a package and the library (9.899): a dependency adds methods only to its own types, implements a
+// trait only where the trait or the type is its own, and gives a type of another package no method name the type already has, so what a method call of another
+// package runs is not changed by a package it did not ask.
+if self.dependency_impl(im.item,im.target,im.trait_,im.trait_args,target_span){
+continue
 }
 var fns:List[ast.FnDecl]=[]
 for it in ast_impl.items{

@@ -226,15 +226,20 @@ fn a_test_block_of_a_dependency_stays_inside_its_grant() {
 }
 
 /// `with fs = fs.memory()` discharges the effect inside the block (nothing real happens there) and only inside it.
+/// Outside a test the replacement is the whole program's, so a dependency needs the grant for it (9.899).
 #[test]
 fn a_fake_discharges_the_effect_only_inside_the_block() {
     let inside = "pub fn safe() -> Int {\n    with fs = fs.memory() {\n        let _w = fs.write_text(\"x.txt\", \"a\")\n        return fs.read_text(\"x.txt\").unwrap_or(\"\").len()\n    }\n}\n";
-    let pkg = build("fake-inside", "", inside, "", APP);
+    let pkg = build("fake-inside-no-grant", "", inside, "", APP);
+    let out = siq(&pkg, &["check"]);
+    assert!(!out.status.success() && text(&out.stderr).contains("E0214"), "{}", text(&out.stderr));
+    done(&pkg);
+    let pkg = build("fake-inside", ", caps = [\"fs\"]", inside, "", APP);
     let out = siq(&pkg, &["run"]);
     assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
     done(&pkg);
     let outside = "pub fn safe() -> Int {\n    with fs = fs.memory() {\n        let _w = fs.write_text(\"x.txt\", \"a\")\n    }\n    let _t = fs.read_text(\"x.txt\")\n    1\n}\n";
-    let pkg = build("fake-outside", "", outside, "", APP);
+    let pkg = build("fake-outside", ", caps = [\"fs\"]", outside, "", APP);
     let out = siq(&pkg, &["check"]);
     assert!(!out.status.success() && text(&out.stderr).contains("E0440"), "{}", text(&out.stderr));
     done(&pkg);

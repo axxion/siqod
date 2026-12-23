@@ -269,7 +269,9 @@ fn a_function_value_a_dependency_returns_is_held_to_its_grant() {
 #[test]
 fn scopes_traits_and_fakes_keep_the_halves() {
     accepted("s-with", "\"fs:read\"", &with_file("open", "            with f {\n                let _ = f.len()\n            }"));
-    accepted("s-fake", "\"fs:read\"", &body("    with fs = fs.memory() {\n        let _ = fs.write_text(\"a\", \"x\")\n    }\n    let _ = fs.exists(\"a\")"));
+    // Replacing the disk answers the calls of the whole program, not only the package's: a half is not enough (9.899).
+    refused("s-fake", "\"fs:read\"", &body("    with fs = fs.memory() {\n    }"), "`fs`");
+    accepted("s-fake-full", "\"fs\"", &body("    with fs = fs.memory() {\n        let _ = fs.write_text(\"a\", \"x\")\n    }\n    let _ = fs.exists(\"a\")"));
     // A method of a trait of the package is held where its body is.
     let lib = "use std.fs\n\npub trait Wipe {\n    fn wipe(self) !fs\n}\n\npub struct W {}\n\nimpl Wipe for W {\n    fn wipe(self) !fs {\n        let _ = fs.remove(\"a\")\n    }\n}\n\npub fn go(w: dyn Wipe) !fs {\n    w.wipe()\n}\n";
     refused("s-trait", "\"fs:read\"", lib, "fs:write");
