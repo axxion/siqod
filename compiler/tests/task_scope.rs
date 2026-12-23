@@ -72,6 +72,9 @@ fn a_closed_scope_traps_with_a_message_of_its_own() {
     let through_a_wrapper = "fn keep[T](body: |task.Scope| -> T) -> T {\n    task.scope(body)\n}\n";
     let cases = [
         ("spawn", format!("{through_a_wrapper}fn main() {{\n    let s = keep(|s| s)\n    print(s.spawn(|| 42).join())\n}}\n"), "a task was spawned on a scope that has ended"),
+        ("failures", format!("{through_a_wrapper}fn main() {{\n    let s = keep(|s| s)\n    print(s.failures())\n}}\n"), "a scope that has ended was used"),
+        ("cancel", format!("{through_a_wrapper}fn main() {{\n    let s = keep(|s| s)\n    s.cancel()\n    print(1)\n}}\n"), "a scope that has ended was used"),
+        ("a closure", format!("{through_a_wrapper}fn main() {{\n    let f = keep(|s| || s)\n    print(f().failures())\n}}\n"), "a scope that has ended was used"),
         ("join", format!("{through_a_wrapper}fn main() {{\n    let h = keep(|s| s.spawn(|| 42))\n    print(h.join())\n}}\n"), "a task was joined after its scope ended"),
     ];
     for (name, body, want) in cases {
@@ -123,4 +126,63 @@ fn the_interpreter_has_the_job_limit_of_a_native_program() {
             let _ = std::fs::remove_dir_all(exe.parent().unwrap());
         }
     }
+}
+
+/// A closure that captured the scope leaves it through whatever holds it: a function of the library that collects
+/// closures, a container, a pattern, a wrapper of the program.
+#[test]
+fn a_closure_over_the_scope_does_not_leave_in_a_value() {
+    let fail = "s.failures()";
+    refused("par_map of closures over the scope", "fn main() {\n    let fs = task.scope(|s| task.par_map([1], |_x| || s))\n    print(fs[0]().failures())\n}\n");
+    refused("par_map of closures that use the scope", &format!("fn main() {{\n    let fs = task.scope(|s| task.par_map([1], |_x| || {fail}))\n    print(fs[0]())\n}}\n"));
+    refused("a list map", &format!("fn main() {{\n    let fs = task.scope(|s| [1].map(|_x| || {fail}))\n    print(fs[0]())\n}}\n"));
+    refused("bound then returned", &format!("fn main() {{\n    let f = task.scope(|s| {{\n        let fs = task.par_map([1], |_x| || {fail})\n        fs[0]\n    }})\n    print(f())\n}}\n"));
+    refused("a closure captured by a closure", &format!("fn main() {{\n    let f = task.scope(|s| {{\n        let g = || {fail}\n        || g()\n    }})\n    print(f())\n}}\n"));
+    refused("in a struct", &format!("struct K {{\n    f: || -> Int\n}}\nfn main() {{\n    let k = task.scope(|s| K {{ f: || {fail} }})\n    print((k.f)())\n}}\n"));
+    refused("a generic function of the program", &format!("fn id[T](x: T) -> T {{\n    x\n}}\nfn main() {{\n    let f = task.scope(|s| id(|| {fail}))\n    print(f())\n}}\n"));
+    refused("a function that wraps the scope", "fn wrap(s: task.Scope) -> || -> Int {\n    || s.failures()\n}\nfn main() {\n    let f = task.scope(|s| wrap(s))\n    print(f())\n}\n");
+    refused("a pattern", &format!("fn main() {{\n    let f = task.scope(|s| {{\n        match some(|| {fail}) {{\n            some(g) => g,\n            none => || 0,\n        }}\n    }})\n    print(f())\n}}\n"));
+    refused("pushed into a list inside", &format!("fn main() {{\n    let fs = task.scope(|s| {{\n        var l: List[|| -> Int] = []\n        l.push(|| {fail})\n        l\n    }})\n    print(fs[0]())\n}}\n"));
+    refused("pushed outside", &format!("fn main() {{\n    var l: List[|| -> Int] = []\n    task.scope(|s| {{\n        l.push(|| {fail})\n    }})\n    print(l[0]())\n}}\n"));
+    refused("the value of a loop", &format!("fn main() {{\n    let f = task.scope(|s| {{\n        loop {{\n            break || {fail}\n        }}\n    }})\n    print(f())\n}}\n"));
+    refused("kept in a Shared inside", &format!("fn main() {{\n    let c = task.scope(|s| {{\n        let cell: Shared[List[|| -> Int]] = Shared.new([])\n        cell.lock(|mut v| v.push(|| {fail}))\n        cell\n    }})\n    print(c.get().len())\n}}\n"));
+}
+
+/// The result has a type that could hold a handle, and the value holds none.
+#[test]
+fn a_result_that_holds_nothing_of_the_scope_is_accepted() {
+    accepted("a handle of task.start", "fn main() {\n    let h = task.scope(|_s| task.start(|| 7))\n    print(h.join())\n}\n", "7\n");
+    accepted("a typed none", "fn main() {\n    let o: Opt[task.Handle[Int]] = task.scope(|_s| none)\n    print(o.is_none())\n}\n", "true\n");
+    accepted("an empty list", "fn main() {\n    let l: List[task.Handle[Int]] = task.scope(|_s| [])\n    print(l.len())\n}\n", "0\n");
+    accepted(
+        "free values in a tuple, a branch, a binding, a return",
+        "fn pick(a: Bool) -> Opt[task.Handle[Int]] {\n    task.scope(|_s| {\n        if a {\n            return none\n        }\n        let h = task.start(|| 5)\n        some(h)\n    })\n}\nfn main() {\n    print(pick(true).is_none())\n    print(pick(false).unwrap().join())\n    let t: (List[task.Handle[Int]], Int) = task.scope(|_s| ([], 3))\n    print(t.1)\n}\n",
+        "true\n5\n3\n",
+    );
+    accepted("a handle that was there before", "fn main() {\n    let h = task.start(|| 9)\n    let k = task.scope(|_s| h)\n    print(k.join())\n}\n", "9\n");
+    accepted("results of closures over the scope", "fn main() {\n    let l = task.scope(|s| task.par_map([1, 2], |x| x + s.failures()))\n    print(l.len())\n}\n", "2\n");
+}
+
+/// The same holds for what goes into a variable outside, and for closures that make a handle of their own.
+#[test]
+fn what_is_free_of_the_scope_may_go_outside_it() {
+    accepted(
+        "assigned and pushed outside",
+        "fn main() {\n    var k: Opt[task.Handle[Int]] = some(task.start(|| 0))\n    var hs: List[task.Handle[Int]] = []\n    task.scope(|_s| {\n        k = none\n        hs = []\n        k = some(task.start(|| 1))\n        hs.push(task.start(|| 2))\n    })\n    print(k.unwrap().join() + hs[0].join())\n}\n",
+        "3\n",
+    );
+    accepted("a closure that starts a free task", "fn main() {\n    let f = task.scope(|_s| || task.start(|| 4))\n    print(f().join())\n}\n", "4\n");
+    accepted("a task that starts a free task", "fn main() {\n    let n = task.scope(|o| {\n        let h = o.spawn(|| task.start(|| 6))\n        h.join()\n    })\n    print(n.join())\n}\n", "6\n");
+}
+
+/// The exemption lets nothing of the scope through.
+#[test]
+fn a_value_made_of_free_and_tied_parts_is_refused() {
+    refused("a list with one spawned handle", "fn main() {\n    let l = task.scope(|s| [task.start(|| 1), s.spawn(|| 2)])\n    print(l.len())\n}\n");
+    refused("one branch spawns", "fn main() {\n    let h = task.scope(|s| {\n        if true {\n            none\n        } else {\n            some(s.spawn(|| 1))\n        }\n    })\n    print(h.is_none())\n}\n");
+    refused("a return before a free tail", "fn main() {\n    let h = task.scope(|s| {\n        if true {\n            return some(s.spawn(|| 1))\n        }\n        none\n    })\n    print(h.is_none())\n}\n");
+    refused("`?` with a handle in the error", "fn run() -> Res[Int, task.Handle[Int]] {\n    task.scope(|s| {\n        let r: Res[Int, task.Handle[Int]] = err(s.spawn(|| 1))\n        let v = r?\n        ok(v)\n    })\n}\nfn main() {\n    print(run().is_ok())\n}\n");
+    refused("a body that is not written there", "fn keep(body: |task.Scope| -> Opt[task.Handle[Int]]) -> Opt[task.Handle[Int]] {\n    task.scope(body)\n}\nfn main() {\n    print(keep(|_s| none).is_none())\n}\n");
+    refused("a nested scope gives an outer handle away", "fn main() {\n    let h = task.scope(|o| {\n        let a = o.spawn(|| 1)\n        task.scope(|_i| a)\n    })\n    print(h.join())\n}\n");
+    refused("a handle of task.start over a closure over the scope", "fn main() {\n    let h = task.scope(|s| {\n        let fs = [|| s.failures()]\n        task.start(|| fs[0]())\n    })\n    print(h.join())\n}\n");
 }

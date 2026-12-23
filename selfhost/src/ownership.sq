@@ -55,15 +55,73 @@ next_scope:Bool
 tied_caps:List[Int]
 tied_closures:Map[Int,Int]
 tied_locals:Map[Int,Int]
+// The `let` locals whose value was made with nothing of a scope in it, with the `mark` of the scope it was so for (`free`).
+free_locals:Map[Int,Int]
+// Whether the body of a scope being checked hands out, by `return` or `?`, something of the scope; and what the last body did.
+leaky:List[Bool]
+body_leak:Bool
+// The latest scope or handle that a `break` of the loop being walked gives.
+break_latest:Int
 // Expressions whose value nothing reads (a statement that is not the value of its block, the body of a loop, of a test or of a function
 // with no result): a `task.scope` there may end with a `spawn`.
 dropped:Map[Int,Bool]
+}
+// Whether a value of `t` may hold a closure, which may hold what it captured (`carries`): a function, what is not known here, or
+// what holds one of them.
+fn may_hold_fn(cx:tyctx.Cx,t:types.Ty,mut seen:List[Int])->Bool{
+match t{
+TFn(_,_,_)=>true
+TParam(_)=>true
+TDyn(_)=>true
+TVar(_)=>true
+TBuiltin(_,ts)=>any_may_hold_fn(cx,ts,mut seen)
+TTuple(ts)=>any_may_hold_fn(cx,ts,mut seen)
+TAdt(id,ts)=>{
+if any_may_hold_fn(cx,ts,mut seen){
+return true
+}
+if seen.contains(id){
+return false
+}
+seen.push(id)
+match cx.adts[id].kind{
+StructKind(fields)=>{
+for f in fields{
+if may_hold_fn(cx,f.ty,mut seen){
+return true
+}
+}
+false
+}
+EnumKind(vs)=>{
+for v in vs{
+for f in v.fields{
+if may_hold_fn(cx,f.ty,mut seen){
+return true
+}
+}
+}
+false
+}
+}
+}
+_=>false
+}
+}
+fn any_may_hold_fn(cx:tyctx.Cx,ts:List[types.Ty],mut seen:List[Int])->Bool{
+for x in ts{
+if may_hold_fn(cx,x,mut seen){
+return true
+}
+}
+false
 }
 // Whether a value of `t` holds a scope (`task.Scope`, `task.FailScope`) or a task handle: what belongs to a `task.scope`.
 fn is_tied(cx:tyctx.Cx,t:types.Ty,mut seen:List[Int])->Bool{
 match t{
 TBuiltin(_,ts)=>any_tied(cx,ts,mut seen)
 TTuple(ts)=>any_tied(cx,ts,mut seen)
+TFn(_,ret,_)=>is_tied(cx,ret,mut seen)
 TAdt(id,ts)=>{
 let n=cx.adts[id].name
 if n=="task.Scope"or n=="task.FailScope"or n=="task.Handle"or n=="task.FailHandle"{
@@ -520,11 +578,19 @@ self.declare_pat(pat)
 match pat.kind{
 Bind(id)=>{
 match self.local(id.span.lo){
-some(l)=>self.note_tied(l,init)
+some(l)=>{
+self.note_tied(l,init)
+if not self.scopes.is_empty(){
+let mark=self.scopes[self.scopes.len()-1]
+if self.free(init,mark){
+let _f=self.free_locals.insert(l,mark)
+}
+}
+}
 none=>{}
 }
 }
-_=>{}
+_=>self.note_pat(pat,init)
 }
 }
 Var{name,init,..}=>{
@@ -589,8 +655,13 @@ match e.kind{
 Ident(n)=>{
 match self.local(e.span.lo){
 some(l)=>{
-if not self.closure_outer.is_empty()and self.declared_before(l,self.closure_outer[self.closure_outer.len()-1])and self.holds_tied(e){
-let at=self.declared.get(l).unwrap_or(-1)
+if not self.closure_outer.is_empty()and self.declared_before(l,self.closure_outer[self.closure_outer.len()-1]){
+var at=if self.holds_tied(e){self.declared.get(l).unwrap_or(-1)}else{-1}
+// A local that holds a closure over a scope or a handle: the closure that captures it holds that too.
+let held=self.tied_locals.get(l).unwrap_or(-1)
+if held>at and self.may_hold(e){
+at=held
+}
 let top=self.tied_caps.len()-1
 if at>self.tied_caps[top]{
 self.tied_caps[top]=at
@@ -625,6 +696,7 @@ none=>{}
 }
 }
 Call{callee,args}=>{
+var scoped=false
 if self.is_scope_call(callee){
 if self.is_dropped(e){
 for a in args{
@@ -633,11 +705,47 @@ Closure{body,..}=>self.drop_value(body)
 _=>{}
 }
 }
-}else if self.holds_tied(e){
-self.escape_error(e.span,"the result of this `{self.called(callee)}`")
+}else{
+scoped=self.holds_tied(e)
 }
 }
+if not scoped{
 self.call(callee,args)
+return
+}
+// The result has a type that could hold what belongs to the scope: refused unless every value the body hands out was
+// made without it (`free`), and always when the body is not written here.
+let before=self.found.len()
+self.call(callee,args)
+var written=not args.is_empty()
+for a in args{
+match a.expr.kind{
+Closure{..}=>{}
+_=>written=false
+}
+}
+var failed=false
+if self.called(callee)=="task.scope_fail_fast"{
+match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(TAdt(_,ts))=>{
+if ts.len()==2{
+var seen:List[Int]=[]
+failed=is_tied(self.cx,ts[1],mut seen)
+}
+}
+_=>failed=true
+}
+}
+if not written or self.body_leak or failed{
+self.escape_error(e.span,"the result of this `{self.called(callee)}`")
+let d=self.found[self.found.len()-1]
+var found=self.found.take(before)
+found.push(d)
+for k in before..self.found.len()-1{
+found.push(self.found[k])
+}
+self.found=found
+}
 }
 If{cond,then,else_}=>{
 self.expr(cond)
@@ -662,6 +770,7 @@ var outs:List[(Map[Int,ast.Span],Bool)]=[]
 for arm in arms{
 let saved=self.moved
 self.declare_pat(arm.pat)
+self.note_pat(arm.pat,scrutinee)
 match arm.guard{
 some(g)=>self.expr(g)
 none=>{}
@@ -678,13 +787,22 @@ self.moved=merge(outs)
 For{pat,iter,body}=>{
 self.expr(iter)
 self.declare_pat(pat)
+self.note_pat(pat,iter)
 self.looped(body)
 }
 While{cond,body}=>{
 self.expr(cond)
 self.looped(body)
 }
-Loop(body)=>self.looped(body)
+Loop(body)=>{
+let outer_break=self.break_latest
+self.break_latest=-1
+self.looped(body)
+if self.break_latest>=0{
+let _t=self.tied_closures.insert(e.span.lo,self.break_latest)
+}
+self.break_latest=outer_break
+}
 BlockExpr(b)=>self.block(b)
 Unsafe(b)=>self.block(b)
 With{value,body,..}=>{
@@ -710,6 +828,7 @@ let is_body=self.next_scope
 self.next_scope=false
 if is_body{
 self.scopes.push(outer)
+self.leaky.push(false)
 }
 self.closure_outer.push(outer)
 self.tied_caps.push(-1)
@@ -735,9 +854,11 @@ self.tied_caps[top]=latest
 }
 if is_body{
 let _s=self.scopes.pop()
+let exits=self.leaky.pop().unwrap_or(true)
 if not self.is_dropped(body)and self.carries(body,outer){
 self.escape_error(body.span,"the result of the body")
 }
+self.body_leak=exits or(not self.is_dropped(body)and not self.free(body,outer))
 }
 if crossing{
 let _c=self.crossing.pop()
@@ -771,7 +892,16 @@ none=>{}
 }
 }
 Unary{expr,..}=>self.expr(expr)
-Try(x)=>self.expr(x)
+Try(x)=>{
+self.expr(x)
+// `?` leaves the body with what `x` holds.
+if not self.scopes.is_empty(){
+let mark=self.scopes[self.scopes.len()-1]
+if self.closure_outer[self.closure_outer.len()-1]==mark and not self.free(x,mark){
+self.leaky.set(self.leaky.len()-1,true)
+}
+}
+}
 Comptime(x)=>self.expr(x)
 Field{base,..}=>self.expr(base)
 TupleField{base,..}=>self.expr(base)
@@ -799,8 +929,13 @@ some(x)=>{
 self.expr(x)
 if not self.scopes.is_empty(){
 let mark=self.scopes[self.scopes.len()-1]
-if self.closure_outer[self.closure_outer.len()-1]==mark and self.carries(x,mark){
+if self.closure_outer[self.closure_outer.len()-1]==mark{
+if self.carries(x,mark){
 self.escape_error(x.span,"returning this")
+}
+if not self.free(x,mark){
+self.leaky.set(self.leaky.len()-1,true)
+}
 }
 }
 }
@@ -809,7 +944,13 @@ none=>{}
 }
 Break(v)=>{
 match v{
-some(x)=>self.expr(x)
+some(x)=>{
+self.expr(x)
+let at=self.latest_of(x)
+if at>self.break_latest{
+self.break_latest=at
+}
+}
 none=>{}
 }
 }
@@ -877,6 +1018,7 @@ self.next_crossing=false
 self.next_scope=false
 }
 self.check_call_escape(callee,args,has_receiver,recv,recv_mode)
+self.note_filled(args,has_receiver,recv,recv_mode,callee)
 // `mut` arguments must be mutable places.
 for a in args{
 if a.mode==ast.ParamMode.Mut{
@@ -1063,6 +1205,9 @@ none=>false
 }
 // Whether the value `e` is a closure (or holds one) that captures a scope or a handle declared at or after `mark`.
 fn carries(self,e:ast.Expr,mark:Int)->Bool{
+if not self.may_hold(e){
+return false
+}
 match e.kind{
 Closure{..}=>self.tied_closures.get(e.span.lo).unwrap_or(-1)>=mark
 Ident(_)=>{
@@ -1095,13 +1240,25 @@ none=>{}
 }
 false
 }
-// A constructor such as `some(f)`.
+// A call whose result can hold a closure may give back what it was given: a constructor (`some(f)`), a function of the library
+// (`task.par_map(xs, |x| f)`), one of the program, a method of a value that holds one, or a call of a closure.
 Call{callee,args}=>{
+if args.any(|a|self.gives(a.expr,mark)){
+return true
+}
 match callee.kind{
-Ident(_)=>args.any(|a|self.carries(a.expr,mark))
-_=>false
+Field{base,..}=>self.gives(base,mark)
+_=>self.carries(callee,mark)
 }
 }
+Field{base,..}=>self.carries(base,mark)
+TupleField{base,..}=>self.carries(base,mark)
+Index{base,args}=>self.carries(base,mark)or args.any(|x|self.carries(x,mark))
+// What its `break`s give (noted when the loop was walked).
+Loop(_)=>self.tied_closures.get(e.span.lo).unwrap_or(-1)>=mark
+Try(x)=>self.carries(x,mark)
+Comptime(x)=>self.carries(x,mark)
+Binary{lhs,rhs,..}=>self.carries(lhs,mark)or self.carries(rhs,mark)
 BlockExpr(b)=>self.carries_tail(b,mark)
 Unsafe(b)=>self.carries_tail(b,mark)
 With{body,..}=>self.carries_tail(body,mark)
@@ -1118,6 +1275,91 @@ Match{arms,..}=>arms.any(|a|self.carries(a.body,mark))
 _=>false
 }
 }
+// Whether handing `a` to a call gives it something of the scope opened at `mark`.
+fn gives(self,a:ast.Expr,mark:Int)->Bool{
+self.carries(a,mark)or(self.holds_tied(a)and not self.from_outside(a,mark)and not self.free(a,mark))
+}
+fn may_hold(self,e:ast.Expr)->Bool{
+match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>{
+var seen:List[Int]=[]
+may_hold_fn(self.cx,t,mut seen)
+}
+none=>true
+}
+}
+// Whether the value of `e` surely holds nothing of the scope opened at `mark`, whatever its type could hold: `none`, `[]`, the handle
+// of `task.start`, what was there before the scope, and what is made of such values only. Anything else is taken to hold something.
+fn free(self,e:ast.Expr,mark:Int)->Bool{
+if not self.holds_tied(e)and not self.carries(e,mark){
+return true
+}
+match e.kind{
+Ident(n)=>{
+match self.local(e.span.lo){
+some(l)=>self.declared_before(l,mark)or(self.free_locals.contains(l)and self.free_locals.get(l).unwrap_or(0)<=mark)
+none=>n=="none"
+}
+}
+TupleLit(es)=>es.all(|x|self.free(x,mark))
+ListLit(es)=>es.all(|x|self.free(x,mark))
+StructLit{fields,..}=>{
+for f in fields{
+match f.value{
+some(v)=>{
+if not self.free(v,mark){
+return false
+}
+}
+none=>{
+match self.local(f.name.span.lo){
+some(l)=>{
+if not self.declared_before(l,mark)and not(self.free_locals.contains(l)and self.free_locals.get(l).unwrap_or(0)<=mark){
+return false
+}
+}
+none=>return false
+}
+}
+}
+}
+true
+}
+Call{callee,args}=>{
+match callee.kind{
+Ident(n)=>(n=="some"or n=="ok"or n=="err")and self.local(callee.span.lo).is_none()and args.all(|a|self.free(a.expr,mark))
+Field{base,name}=>(self.called(callee)=="task.start"and not args.any(|a|self.gives(a.expr,mark)))or(name.name=="spawn"and self.from_outside(base,mark))
+_=>false
+}
+}
+BlockExpr(b)=>self.free_tail(b,mark)
+Unsafe(b)=>self.free_tail(b,mark)
+With{body,..}=>self.free_tail(body,mark)
+If{then,else_,..}=>{
+if not self.free_tail(then,mark){
+return false
+}
+match else_{
+some(x)=>self.free(x,mark)
+none=>true
+}
+}
+Match{arms,..}=>arms.all(|a|self.free(a.body,mark))
+// What a closure holds is what it captured.
+Closure{..}=>self.tied_closures.get(e.span.lo).unwrap_or(-1)<mark
+Return(_)=>true
+_=>false
+}
+}
+fn free_tail(self,b:ast.Block,mark:Int)->Bool{
+if b.stmts.is_empty(){
+return true
+}
+match b.stmts[b.stmts.len()-1].kind{
+ExprStmt(e)=>self.free(e,mark)
+_=>true
+}
+}
 fn carries_tail(self,b:ast.Block,mark:Int)->Bool{
 if b.stmts.is_empty(){
 return false
@@ -1129,6 +1371,16 @@ _=>false
 }
 // Remembers that local `l` holds a closure over a scope or a handle, when `value` does.
 fn note_tied(mut self,l:Int,value:ast.Expr){
+let latest=self.latest_of(value)
+if latest>=0{
+self.tie(l,latest)
+}
+}
+fn latest_of(self,value:ast.Expr)->Int{
+// (Nothing to follow where no closure has captured a scope or a handle and none can be made here.)
+if self.scopes.is_empty()and self.tied_closures.is_empty()and self.tied_locals.is_empty(){
+return -1
+}
 var latest=-1
 for m in 0..self.ndeclared{
 if not self.carries(value,m){
@@ -1136,8 +1388,94 @@ break
 }
 latest=m
 }
-if latest>=0{
+latest
+}
+fn tie(mut self,l:Int,latest:Int){
+if latest>self.tied_locals.get(l).unwrap_or(-1){
 let _p=self.tied_locals.insert(l,latest)
+}
+}
+// The names a pattern binds hold what the value matched holds.
+fn note_pat(mut self,p:ast.Pat,value:ast.Expr){
+let latest=self.latest_of(value)
+if latest>=0{
+self.tie_pat(p,latest)
+}
+}
+fn tie_pat(mut self,p:ast.Pat,latest:Int){
+match p.kind{
+Bind(id)=>{
+match self.local(id.span.lo){
+some(l)=>self.tie(l,latest)
+none=>{}
+}
+}
+Tuple(ps)=>{
+for x in ps{
+self.tie_pat(x,latest)
+}
+}
+Variant{args,..}=>{
+for x in args{
+self.tie_pat(x,latest)
+}
+}
+Or(ps)=>{
+for x in ps{
+self.tie_pat(x,latest)
+}
+}
+Struct{fields,..}=>{
+for f in fields{
+match f.1{
+some(x)=>self.tie_pat(x,latest)
+none=>{
+match self.local(f.0.span.lo){
+some(l)=>self.tie(l,latest)
+none=>{}
+}
+}
+}
+}
+}
+_=>{}
+}
+}
+// A closure put into a value by a method or a `mut` argument (`fs.push(|| ..)`, `cell.set(..)`) is held by that local from then on.
+fn note_filled(mut self,args:List[ast.Arg],has_receiver:Bool,recv:ast.Expr,recv_mode:ast.ParamMode,callee:ast.Expr){
+var latest=-1
+for a in args{
+let at=self.latest_of(a.expr)
+if at>latest{
+latest=at
+}
+}
+if latest<0{
+return
+}
+var into:List[ast.Expr]=[]
+match callee.kind{
+Field{base,name}=>{
+if recv_mode==ast.ParamMode.Mut or["send","try_send","post","set","lock","update","update_owned","modify"].contains(name.name){
+into.push(if has_receiver{recv}else{base})
+}
+}
+_=>{}
+}
+for a in args{
+if a.mode==ast.ParamMode.Mut{
+into.push(a.expr)
+}
+}
+for x in into{
+match self.place_in(x,true){
+some(p)=>{
+if p.root>=0{
+self.tie(p.root,latest)
+}
+}
+none=>{}
+}
 }
 }
 // Whether `value` already was outside the body of the innermost scope (`mark` locals had been declared when it began): a variable of the
@@ -1160,7 +1498,7 @@ _=>false
 }
 }
 fn leaves(self,value:ast.Expr,mark:Int)->Bool{
-(self.holds_tied(value)and not self.from_outside(value,mark))or self.carries(value,mark)
+self.gives(value,mark)
 }
 // Whether `place` is a variable (or a field or element of one) declared outside the body of the innermost scope.
 fn outside(self,place:ast.Expr,mark:Int)->Bool{
@@ -1238,6 +1576,7 @@ none=>return
 self.moved=Map.new()
 self.tied_closures=Map.new()
 self.tied_locals=Map.new()
+self.free_locals=Map.new()
 self.self_mutable=false
 self.borrowed=[]
 self.declared=Map.new()
@@ -1271,7 +1610,7 @@ self.block(b)
 }
 /// The findings of ownership checking over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
-var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[],second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),dropped:Map.new()}
+var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[],second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new()}
 for i in 0..nuser{
 match ck.cx.items[i].kind{
 Fn(f)=>c.func(f)
@@ -1295,6 +1634,7 @@ Test(t)=>{
 c.moved=Map.new()
 c.tied_closures=Map.new()
 c.tied_locals=Map.new()
+c.free_locals=Map.new()
 c.drop_tail(t.body)
 c.self_mutable=false
 c.block(t.body)
