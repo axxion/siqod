@@ -854,7 +854,8 @@ spawners:List[Bool]
 global:Int
 // The thread cancelling a frame, plus one (`task.sys_cancel_flag`): 0 when none.
 cancel_flag:Int
-// Values moved into words (`task.sys_box`): word `k` is slot `k - 1`; freed slots are reused.
+// Values moved into words (`task.sys_box`): word `k` is slot `k - 1`; freed slots are reused. Slot 0 is never used, so that a word of 1 is no
+// box: it says that a fake's word is held (`sys.take_fake`), as it does natively, where no address is 1.
 boxes:List[Rv]
 free_boxes:List[Int]
 // A step of a task under `task.supervise` runs now (`sys_catch_step`; a count, steps do not nest), and the `Shared` cells it has taken and not put
@@ -865,6 +866,9 @@ held:List[(Int,Rv,Bool)]
 // The values of `Shared` and `Atomic` handles (`RInt(k)` is cell `k`), and whether a `Shared` one is locked.
 cells:List[Rv]
 locked:List[Bool]
+// The cells a `Shared` method holds now (`read`, `update`, `lock`, ...), for `--sim-race` (`sim.draw(-5)`): the model must not run another step
+// while the interrupted one holds a lock, as that step could not wait for it. The cells of captured `var`s are not among them: they stay taken across waits.
+user_locks:List[Int]
 // The words of what replaces the effects of `fs`, `net` and `time` (`sys.fake0` to `sys.fake2`).
 fakes:List[Int]
 // `siq test --sim --keep-fs` (9.233): while `keep_on`, the outermost memory file system of `fs` a test leaves is copied to `kept_fs` (none or one value) when its
@@ -900,11 +904,11 @@ funcs.map(|f|f.name.starts_with("task.start")or f.name.starts_with("task.Scope.s
 const TRACE_EDGE=10
 pub const COV_SIZE=65536
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,spawners:spawners_of(funcs),global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,spawners:spawners_of(funcs),global:0,cancel_flag:0,boxes:[Rv.RUnit],free_boxes:[],contained:0,held:[],cells:[],locked:[],user_locks:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:false,host:host,frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,spawners:spawners_of(funcs),global:0,cancel_flag:0,boxes:[],free_boxes:[],contained:0,held:[],cells:[],locked:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:false,host:host,frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,spawners:spawners_of(funcs),global:0,cancel_flag:0,boxes:[Rv.RUnit],free_boxes:[],contained:0,held:[],cells:[],locked:[],user_locks:[],fakes:[0,0,0,0,0,0,0,0],keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -2884,10 +2888,11 @@ self.err_at=0
 self.lost_at=0
 self.global=0
 self.spawn_now=0
-self.boxes=[]
+self.boxes=[Rv.RUnit]
 self.free_boxes=[]
 self.contained=0
 self.held=[]
+self.user_locks=[]
 // A test that failed inside `with fs = ...` left the replacement in place.
 self.fakes=[0,0,0,0,0,0,0,0]
 self.fast_off=false
@@ -2895,7 +2900,7 @@ self.fast_off=false
 /// `--keep-fs` (9.233): the memory file system of `fs` the last run left, as the value the program holds (the empty list: none): the one still installed
 /// when the run failed inside a `with fs = ...` block, else the outermost one that was left while `keep_on`.
 pub fn left_fs(self)->List[Rv]{
-if self.fakes[0]>=1 and self.fakes[0]<=self.boxes.len(){
+if self.fakes[0]>=2 and self.fakes[0]<=self.boxes.len(){
 return[self.boxes[self.fakes[0]-1]]
 }
 self.kept_fs
@@ -3331,7 +3336,20 @@ self.cancel_flag=int_arg(a[0])?
 ok(Rv.RUnit)
 }
 // Waiting for sockets and the clock are the host's.
-"task.sys_poll"|"task.sys_now"|"task.sys_wait_now"|"task.sys_pause"|"task.sys_sim_draw"=>{
+// `sim.draw(-5)` and `sim.draw(-6)` are the interpreter's own (the locks are its state): how many `Shared` locks are held, and none are (after a
+// trap that a supervisor kept). Nothing is drawn.
+"task.sys_sim_draw"=>{
+let n=int_arg(a[0])?
+if n== -5 or n== -6{
+if n== -6{
+self.user_locks=[]
+}
+return ok(Rv.RInt(self.user_locks.len()))
+}
+let hook=self.host
+hook(name,a)
+}
+"task.sys_poll"|"task.sys_now"|"task.sys_wait_now"|"task.sys_pause"=>{
 let hook=self.host
 hook(name,a)
 }
@@ -3393,8 +3411,8 @@ ok(x)
 }
 err(msg)=>{
 // What no task can survive ends the program as it does without a supervisor (9.349, 9.348): a stack overflow, running out of memory, the
-// scheduler's word held (its state is gone), a `Shared` value being changed in place.
-var ends=msg.starts_with("stack overflow")or msg.starts_with("out of memory")or self.global==0
+// scheduler's word or the word of a fake held (its state is gone), a `Shared` value being changed in place.
+var ends=msg.starts_with("stack overflow")or msg.starts_with("out of memory")or self.global==0 or self.fakes.any(|w|w==1)
 for i in mark..self.held.len(){
 if self.held[i].2{
 ends=true
@@ -3487,6 +3505,10 @@ if self.locked[k]{
 return err("deadlock: a `Shared` value is locked by a task that waits")
 }
 self.locked.set(k,true)
+match a[1]{
+RClosure(_,_)=>self.user_locks.push(k)
+_=>{}
+}
 let v=self.cells[k]
 if self.contained>0{
 // Under a supervisor: a change in place (`lock`, `update_owned`: the closure's last parameter is lent mutably or owned) cannot be undone, the
@@ -3509,6 +3531,9 @@ ok(v)
 "Shared.sys_put"=>{
 self.cells.set(k,a[1])
 self.locked.set(k,false)
+if not self.user_locks.is_empty()and self.user_locks[self.user_locks.len()-1]==k{
+let _u=self.user_locks.pop()
+}
 var i=self.held.len()
 while i>0{
 i-=1
@@ -4216,7 +4241,7 @@ return err("`{raw_name}` writes a word of the running program")
 let k=raw_name.byte_at(12)-48
 let w=int_arg(given[0])?
 // The outermost file system in memory is left: it is on its way to be dropped, and `--keep-fs` keeps what it holds.
-if k==0 and w==0 and self.keep_on and self.taken_fs>=1 and self.taken_fs<=self.boxes.len(){
+if k==0 and w==0 and self.keep_on and self.taken_fs>=2 and self.taken_fs<=self.boxes.len(){
 self.kept_fs=[self.boxes[self.taken_fs-1]]
 }
 self.fakes.set(k,w)

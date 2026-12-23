@@ -1,0 +1,96 @@
+// Tasks that wait in `net.fake` (`accept`, `read_line`) under `--sim-race`: a step of another task runs wherever the interrupted one takes the
+// scheduler, so nothing of `std.net` may take it while it holds the network's word. A lock of a `Shared` is kept the same way: no step runs
+// while the interrupted one holds it, as that step could not wait for it.
+use std.net
+use std.task
+
+// Serves until the listener is closed: one line in, one line out.
+fn serve(l:net.Listener)!net{
+loop{
+match l.accept(){
+ok(c)=>{
+let c=c.with_timeout(40)
+match c.read_line(){
+ok(some(line))=>{
+let _=c.write_line("re:{line}")
+}
+_=>{}
+}
+c.close()
+}
+err(e)=>{
+if e.is_fatal(){
+break
+}
+}
+}
+}
+}
+
+// What a client read, or why it did not (the faults of the seed lose, cut and repeat lines).
+fn ask(port:Int,line:Str)->Str!net{
+match net.connect_within("localhost",port,80){
+ok(conn)=>{
+let conn=conn.with_timeout(80)
+let _=conn.write_line(line)
+let got=match conn.read_line(){
+ok(some(a))=>a
+ok(none)=>"eof"
+err(e)=>"err {e}"
+}
+conn.close()
+got
+}
+err(e)=>"err {e}"
+}
+}
+
+test "a server and a client over net.fake"{
+with net=net.fake([("h:1",|q|"re:{q}")]){
+let l=net.listen("127.0.0.1",0).unwrap()
+task.scope(|s|{
+s.spawn(||serve(l))
+let _got=ask(l.port(),"hi")
+l.close()
+})
+}
+}
+
+test "two servers of one listener with a time limit, three clients"{
+with net=net.fake([]){
+let l=net.listen("127.0.0.1",0).unwrap().with_timeout(30)
+task.scope(|s|{
+s.spawn(||serve(l))
+s.spawn(||serve(l))
+let a=s.spawn(||ask(l.port(),"a"))
+let b=s.spawn(||ask(l.port(),"b"))
+let _c=ask(l.port(),"c")
+let _a=a.join()
+let _b=b.join()
+l.close()
+})
+}
+}
+
+test "a Shared lock whose closure takes the scheduler"{
+let n=Shared.new(0)
+let ch=task.channel()
+task.scope(|s|{
+for _k in 0..3{
+s.spawn(||{
+for _i in 0..5{
+n.lock(|mut v|{
+let _ok=ch.try_send(v)
+v+=1
+})
+n.update(|v|{
+let _open=ch.is_closed()
+v+1
+})
+task.yield_now()
+}
+})
+}
+})
+assert n.get()==30
+}

@@ -633,12 +633,22 @@ let _gone:net.Fake=net.sys_unbox(w)
 }
 }
 // The network for tests out of its word, which is held (a lock: 1 in the word, so the program still counts as faked) until `put`, so that
-// no other thread works on the network meanwhile. The region between the two takes no other `net.taken`, calls no closure of the program and
-// does not wait (`park`, `wake` and the routes' `answer` come after `put`). A value read out that outlives the region is shared first, as is
-// one of the program that the network keeps (`task.sys_share_all`: atomic counts once threads run), because the thread that owns it
-// drops its own count outside the lock.
+// no other thread works on the network meanwhile. The region between the two takes no other `net.taken`, calls no closure of the program,
+// does not wait (`park`, `wake` and the routes' `answer` come after `put`) and calls no function of the scheduler: every one of those is a
+// place where `siq test --sim --sim-race` runs a step of another task, on this stack, and a step that finds the word held cannot wait for it.
+// A value read out that outlives the region is shared first, as is one of the program that the network keeps (`task.sys_share_all`: atomic
+// counts once threads run), because the thread that owns it drops its own count outside the lock.
+// The word is never read as a network when it holds none: a word of 0 (the block of `with net = ..` ended on another thread between the
+// caller's look and this take) or of 1 (already held) stops the program here instead of being followed as an address.
 fn taken()->net.Fake{
 let w=net.sys_take_fake()
+if w==0{
+net.sys_put_fake(0)
+panic("net.fake: the network of the test is gone (its `with` block ended while another task used it)")
+}
+if w==1{
+panic("net.fake: the network of the test is already in use")
+}
 net.sys_unbox(w)
 }
 fn put(own f:net.Fake){
@@ -763,7 +773,12 @@ fn fake_read(fd:Int,until:Int,stop:Opt[Atomic[Int]],stop_at:Int)->Res[Bytes,net.
 if net.sys_fake()==0{
 return ok(Bytes.of([]))
 }
+let me=task.sys_task_id()
 loop{
+// A wait below may have outlived the block that installed the network.
+if net.sys_fake()==0{
+return ok(Bytes.of([]))
+}
 var f=net.taken()
 let k=-1000-fd
 if k>=f.conns.len(){
@@ -802,7 +817,6 @@ return err(net.Err.Timeout)
 }
 none=>{}
 }
-let me=task.sys_task_id()
 p.waiters.push(me)
 f.conns[k]=p
 net.put(own f)
@@ -876,6 +890,9 @@ task.sys_parked_dead()
 }
 // A task that came back from a wait takes itself off the waiters of the connection (a timer may have woken it).
 fn forget_reader(k:Int,me:Int){
+if net.sys_fake()==0{
+return
+}
 var f=net.taken()
 if k<f.conns.len(){
 var p=f.conns[k]
@@ -885,6 +902,9 @@ f.conns[k]=p
 net.put(own f)
 }
 fn forget_acceptor(k:Int,me:Int){
+if net.sys_fake()==0{
+return
+}
 var f=net.taken()
 if k<f.lis.len(){
 var l=f.lis[k]
@@ -919,6 +939,10 @@ return true
 false
 }
 fn fake_port(fd:Int)->Int{
+// A listener kept after the block that installed its network: it has no port.
+if net.sys_fake()==0{
+return 0
+}
 var f=net.taken()
 let k=-1000-fd
 let at=if k<f.lis.len(){f.lis[k].port}else{0}
@@ -926,7 +950,12 @@ net.put(own f)
 at
 }
 fn fake_accept(fd:Int,until:Int)->Res[net.Conn,net.Err]!net{
+let me=task.sys_task_id()
 loop{
+// A listener kept after the block that installed its network (or a wait that outlived it) is a closed one.
+if net.sys_fake()==0{
+return err(net.Err.Other(9))
+}
 var f=net.taken()
 let k=-1000-fd
 if k>=f.lis.len(){
@@ -950,7 +979,6 @@ if until>0 and task.now()>=until{
 net.put(own f)
 return err(net.Err.Timeout)
 }
-let me=task.sys_task_id()
 l.waiters.push(me)
 f.lis[k]=l
 net.put(own f)

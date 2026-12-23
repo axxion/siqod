@@ -473,3 +473,118 @@ fn no_opt_and_opt_keep_the_simulation() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `net.fake` waits (`accept`, `read_line`) and held `Shared` locks under `--sim-race`: `std.net` takes the scheduler nowhere while it holds the
+/// network's word, and no step is run inside one that holds a lock (interpreter and native, the same trace).
+#[test]
+fn waits_in_the_fake_network_and_held_locks_survive_overlapping_steps() {
+    for native in [false, true] {
+        let mut args = vec!["test", "race_fake.sq", "--sim", "--sim-race", "--sim-runs", "300"];
+        if native {
+            args.push("--native");
+        }
+        let o = siq_in(&sim_dir(), &args);
+        assert_eq!(o.status, 0, "native={native}\n{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("3 passed, 0 failed"), "native={native}\n{}", o.stdout);
+    }
+    for seed in ["1", "3", "4", "7"] {
+        let run = |native: bool| {
+            let mut args = vec!["test", "race_fake.sq", "--sim", "--sim-race", "--seed", seed, "--json"];
+            if native {
+                args.push("--native");
+            }
+            let o = siq_in(&sim_dir(), &args);
+            assert_eq!(o.status, 0, "seed {seed} native={native}\n{}{}", o.stdout, o.stderr);
+            o.stdout.split("\"hash\":\"").skip(1).map(|p| p.split('"').next().unwrap_or("").to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(run(false), run(true), "seed {seed}");
+    }
+    // A `Shared` lock in a module for wasm (`std.net` does not build there): the same rule.
+    let dir = common::program("lock.sq", LOCKS_PROG);
+    let wasm = dir.join("lock.wasm");
+    let b = siq_in(&dir, &["build", "lock.sq", "--target", "wasm", "--sim", "-o", &wasm.to_string_lossy()]);
+    assert_eq!(b.status, 0, "{}{}", b.stdout, b.stderr);
+    for seed in ["1", "2", "3", "4", "5", "6"] {
+        let Some(r) = run_wasm(&wasm, &[("SIQ_SIM_SEED", seed), ("SIQ_SIM_RACE", "1")]) else {
+            eprintln!("no WASI runtime (wasmtime or node): the wasm half is skipped");
+            break;
+        };
+        assert_eq!((r.status, r.stdout.trim()), (0, "30"), "seed {seed}: {}", r.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A trap a supervisor keeps releases the locks of its step, and the count of held locks goes with them: steps overlap again, so the lost
+/// update of the tasks that follow is found (the same seed in the interpreter and natively).
+#[test]
+fn steps_overlap_again_after_a_contained_trap() {
+    let mut said = vec![];
+    for native in [false, true] {
+        let mut args = vec!["test", "race_after_trap.sq", "--sim", "--sim-race", "--sim-runs", "200"];
+        if native {
+            args.push("--native");
+        }
+        let o = siq_in(&sim_dir(), &args);
+        assert!(o.status != 0 && o.stdout.contains("right: 40"), "native={native}\n{}{}", o.stdout, o.stderr);
+        said.push(o.stdout.split("trace ").nth(1).and_then(|p| p.split(')').next()).unwrap_or("").to_string());
+    }
+    assert_eq!(said[0], said[1]);
+}
+
+const LOCKS_PROG: &str = r#"use std.task
+
+fn main()!async{
+let n=Shared.new(0)
+let ch=task.channel()
+task.scope(|s|{
+for _k in 0..3{
+s.spawn(||{
+for _i in 0..5{
+n.lock(|mut v|{
+let _ok=ch.try_send(v)
+v+=1
+})
+n.update(|v|{
+let _open=ch.is_closed()
+v+1
+})
+task.yield_now()
+}
+})
+}
+})
+print(n.get())
+}
+"#;
+
+/// Handles of a network for tests used after its block (and tasks still waiting in it) have defined answers: nothing is followed into a
+/// network that is gone.
+#[test]
+fn a_handle_of_a_fake_network_kept_after_its_block_is_not_followed() {
+    let want = "0\nerr(Other(9))\nok(())\nok(none)\nnone\naccept: err(Other(9))\nread: ok(none)\ndone\n";
+    let o = siq_in(&sim_dir(), &["run", "fake_escape.sq"]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str()), (0, want), "{}", o.stderr);
+    let dir = common::scratch("fake_escape");
+    let exe = dir.join(if cfg!(windows) { "fake_escape.exe" } else { "fake_escape" });
+    let b = siq_in(&sim_dir(), &["build", "fake_escape.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(b.status, 0, "{}{}", b.stdout, b.stderr);
+    let r = run_cmd(&exe, &[]);
+    assert_eq!((r.status, r.stdout.as_str()), (0, want), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// In a module for wasm the word of `io`'s fake and the cancel flag of the tasks were one: cancelling a task dropped `with io = ..`, and
+/// the program read the real standard input.
+#[test]
+fn cancelling_a_task_in_wasm_keeps_the_fake_input() {
+    let src = "use std.task\n\nfn main()!async!stdio{\nwith io=io.input(\"first\\nsecond\\n\"){\ntask.scope(|s|{\nlet h=s.spawn(||{\ntask.sleep(1000)\n})\ntask.yield_now()\nh.cancel()\n})\nprint(io.read_line().show())\nprint(io.read_line().show())\n}\n}\n";
+    let dir = common::program("wio.sq", src);
+    let wasm = dir.join("wio.wasm");
+    let b = siq_in(&dir, &["build", "wio.sq", "--target", "wasm", "-o", &wasm.to_string_lossy()]);
+    assert_eq!(b.status, 0, "{}{}", b.stdout, b.stderr);
+    match run_wasm(&wasm, &[]) {
+        Some(r) => assert_eq!((r.status, r.stdout.as_str()), (0, "some(\"first\")\nsome(\"second\")\n"), "{}", r.stderr),
+        None => eprintln!("no WASI runtime (wasmtime or node): skipped"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

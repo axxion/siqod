@@ -114,13 +114,17 @@ let o0=pg.options_from_url(secret.Secret.new("postgres://u:pw@h/db")).unwrap()
 assert pg.channel_binding(o0)==some(pg.ChannelBinding.Prefer)
 let o1=pg.options_from_url(secret.Secret.new("postgres://u:pw@h/db?channel_binding=disable")).unwrap()
 assert pg.channel_binding(o1)==some(pg.ChannelBinding.Disable)
-assert o1.params.len()==1
+assert o1.params.len()==0
 let o2=pg.options_from_url(secret.Secret.new("postgres://u:pw@h/db?channel_binding=prefer")).unwrap()
 assert pg.channel_binding(o2)==some(pg.ChannelBinding.Prefer)
-assert o2.params.len()==1
+assert o2.params.len()==0
 let o3=pg.options_from_url(secret.Secret.new("postgres://u:pw@h/db?channel_binding=require")).unwrap()
 assert pg.channel_binding(o3)==some(pg.ChannelBinding.Require)
-assert o3.params.len()==1
+assert o3.channel_binding==pg.ChannelBinding.Require
+assert o3.params.len()==0
+// A `require` is not undone by a later entry of the same URL.
+let o4=pg.options_from_url(secret.Secret.new("postgres://u:pw@h/db?channel_binding=require&channel_binding=disable")).unwrap()
+assert o4.channel_binding==pg.ChannelBinding.Require
 match pg.options_from_url(secret.Secret.new("postgres://u:hunter2@h/db?channel_binding=bogus")){
 err(e)=>{
 assert not"{e}".contains("hunter2")
@@ -448,26 +452,54 @@ let c_ed=make_cert(der_seq([der_oid("2b6570")]))
 assert tls.cert_end_point(c_ed).is_none()
 assert tls.cert_end_point(Bytes.of([48,0])).is_none()
 }
-// A program written before channel binding names every field of `pg.Options`: it still compiles.
-fn old_full_literal()->pg.Options{
-pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:secret.Secret.new(""),database:"",ssl:pg.Ssl.Disable,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,allow_md5:true,max_message:67108864,max_rows:10000000,max_params:1024,max_params_bytes:1048576,nonce:Bytes.of([])}
+// Every field of `pg.Options` named.
+fn full_literal()->pg.Options{
+pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:secret.Secret.new(""),database:"",ssl:pg.Ssl.Disable,channel_binding:pg.ChannelBinding.Require,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,allow_md5:true,max_message:67108864,max_rows:10000000,max_params:1024,max_params_bytes:1048576,nonce:Bytes.of([])}
 }
-test"a full Options literal of the earlier fields compiles and asks for Prefer"{
-assert pg.channel_binding(old_full_literal())==some(pg.ChannelBinding.Prefer)
+test"a full Options literal carries the channel binding"{
+assert pg.channel_binding(full_literal())==some(pg.ChannelBinding.Require)
+assert pg.options().channel_binding==pg.ChannelBinding.Prefer
 }
-test"the channel binding setting is never a startup parameter, and a wrong value fails closed"{
+// The setting is a security requirement: nothing assigned after it, `params` above all, may lower it.
+fn still_required(o:pg.Options)->Bool!net{
+var c=pg.core(o,Bytes.of([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]))
+c.set_tls(true)
+c.set_channel_binding("tls-server-end-point",crypto.sha256("cert".to_bytes()))
+c.start()
+let _s=c.take()
+// A server that does not offer -PLUS: refused, and nothing is answered.
+c.feed(auth(10,cs("SCRAM-SHA-256")+[0]))
+let sent=c.take().len()
+var plain=o
+plain.ssl=pg.Ssl.Disable
+let without_tls=match pg.connect(plain){
+err(pg.Err.Auth(_))=>true
+_=>false
+}
+o.channel_binding==pg.ChannelBinding.Require and pg.channel_binding(o)==some(pg.ChannelBinding.Require)and ended(c).starts_with("auth ")and sent==0 and not c.channel_bound()and without_tls
+}
+test"assigning params after the setting keeps Require"{
 var o=core_opts(pg.ChannelBinding.Require)
 o.params=[("application_name","x")]
-o=pg.with_channel_binding(pg.with_channel_binding(o,pg.ChannelBinding.Disable),pg.ChannelBinding.Require)
-assert o.params.len()==2
-var c=pg.core(o,o.nonce)
-c.start()
-let s=c.take()
-assert s.to_list().len()>0
-assert not hex(s).contains(hex("channel_binding".to_bytes()))
-assert hex(s).contains(hex("application_name".to_bytes()))
+assert still_required(o)
+var p=pg.options()
+p.password=secret.Secret.new("pencil")
+p.channel_binding=pg.ChannelBinding.Require
+p.params=[]
+assert still_required(p)
+}
+test"assigning params after a URL with channel_binding=require keeps Require"{
+var o=pg.options_from_url(secret.Secret.new("postgres://u:pencil@h/db?sslmode=require&channel_binding=require&application_name=a")).unwrap()
+o.params=[("application_name","b")]
+assert still_required(o)
+o.ssl=pg.Ssl.Prefer
+o.params=[]
+assert still_required(o)
+}
+test"a channel_binding entry in params is refused, and never sent"{
+for v in["require","prefer","disable","reqiure"]{
 var bad=core_opts(pg.ChannelBinding.Prefer)
-bad.params=[("channel_binding","reqiure"),("channel_binding","prefer")]
+bad.params=[("channel_binding",v)]
 assert pg.channel_binding(bad).is_none()
 var d=pg.core(bad,bad.nonce)
 d.start()
@@ -475,10 +507,22 @@ assert d.take().len()==0
 assert ended(d).starts_with("other ")
 bad.port=1
 match pg.connect(bad){
-err(pg.Err.Param(_))=>{}
+err(pg.Err.Param(why))=>assert why.contains("Options.channel_binding"),why
 err(e)=>panic("expected a Param error, got {e}")
-ok(_)=>panic("connected with a wrong channel_binding")
+ok(_)=>panic("connected with a channel_binding entry in params")
 }
+}
+// `with_channel_binding` takes the entry out.
+var o=core_opts(pg.ChannelBinding.Prefer)
+o.params=[("application_name","x"),("channel_binding","prefer")]
+o=pg.with_channel_binding(o,pg.ChannelBinding.Require)
+assert o.params.len()==1 and o.channel_binding==pg.ChannelBinding.Require
+var c=pg.core(o,o.nonce)
+c.start()
+let s=c.take()
+assert s.len()>0
+assert not hex(s).contains(hex("channel_binding".to_bytes()))
+assert hex(s).contains(hex("application_name".to_bytes()))
 }
 fn required()->pg.Core{
 var c=pg.core(core_opts(pg.ChannelBinding.Require),core_opts(pg.ChannelBinding.Require).nonce)

@@ -318,13 +318,16 @@ pub password:secret.Secret[Str]
 /// The database (`""`: the user's name).
 pub database:Str
 pub ssl:pg.Ssl
+/// Whether the login is bound to the server's certificate (`SCRAM-SHA-256-PLUS`); `Prefer` at first. `Require` is the protection against
+/// a server in the middle: `connect` then fails rather than log in any other way, over TLS only. A field of its own, so that assigning
+/// `params` (or anything else) does not change it; `?channel_binding=` of a URL sets it.
+pub channel_binding:pg.ChannelBinding
 /// What TLS checks (`tls.options()`: the system's roots and the host name; `verify:false` for a self-signed server).
 pub tls:tls.Options
 /// Milliseconds connecting, or waiting for each read or write, may take (0: no limit).
 pub timeout:Int
 /// More startup parameters (`application_name`, `search_path`, `TimeZone`, ...); `client_encoding` is always UTF8 and `DateStyle` ISO.
-/// The name `channel_binding` is not sent to the server: it is the client's own setting (`with_channel_binding`). Assigning
-/// `params` afterwards drops it (`Require` falls back to `Prefer`): append to the list, or set the binding last.
+/// `channel_binding` is not a startup parameter: an entry of that name is refused (`Err.Param`); set the field `channel_binding`.
 pub params:List[(Str,Str)]
 /// Whether a server may ask for the password in clear over a connection that is not TLS (over TLS it may always: the password goes as the connection goes). Leave it off.
 pub allow_cleartext:Bool
@@ -343,10 +346,11 @@ pub nonce:Bytes
 }
 /// The defaults: `127.0.0.1:5432`, user `postgres`, no password, no TLS, channel binding preferred, no time limit.
 pub fn options()->pg.Options{
-pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:secret.Secret.new(""),database:"",ssl:pg.Ssl.Disable,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,allow_md5:true,max_message:67108864,max_rows:10000000,max_params:1024,max_params_bytes:1048576,nonce:Bytes.of([])}
+pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:secret.Secret.new(""),database:"",ssl:pg.Ssl.Disable,channel_binding:pg.ChannelBinding.Prefer,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,allow_md5:true,max_message:67108864,max_rows:10000000,max_params:1024,max_params_bytes:1048576,nonce:Bytes.of([])}
 }
-// The setting is kept in `params` under this name, so that `Options` has the fields it always had.
+// The name of the setting in a URL; a startup parameter of this name is refused.
 const BINDING:Str="channel_binding"
+const BINDING_IN_PARAMS:Str="channel_binding is not a startup parameter: set Options.channel_binding (pg.ChannelBinding.Require)"
 fn binding_named(v:Str)->Opt[pg.ChannelBinding]{
 if v=="disable"{
 some(pg.ChannelBinding.Disable)
@@ -358,32 +362,18 @@ some(pg.ChannelBinding.Require)
 none
 }
 }
-/// The channel binding `o` asks for: the last `channel_binding` of `o.params`, `Prefer` without one, `none` when one of them is not `disable`, `prefer` or `require` (`connect` and `Core.start` then fail).
+/// The channel binding `o` asks for (`o.channel_binding`); `none` when `o.params` holds a `channel_binding` entry, which `connect` and `Core.start` refuse.
 pub fn channel_binding(o:pg.Options)->Opt[pg.ChannelBinding]{
-var last=pg.ChannelBinding.Prefer
-for(k,v)in o.params{
-if k==pg.BINDING{
-last=pg.binding_named(v)?
+if o.params.any(|p|p.0==pg.BINDING){
+return none
 }
+some(o.channel_binding)
 }
-some(last)
-}
-/// `o` asking for the channel binding `cb` (in place of any it asked for). It is kept in `o.params`: call this after `params` is assigned.
+/// `o` with `channel_binding: cb` (the same as assigning the field); a `channel_binding` entry of `o.params` is taken out.
 pub fn with_channel_binding(o:pg.Options,cb:pg.ChannelBinding)->pg.Options{
 var n=o
-var params:List[(Str,Str)]=[]
-for(k,v)in o.params{
-if k!=pg.BINDING{
-params.push((k,v))
-}
-}
-let name=match cb{
-pg.ChannelBinding.Disable=>"disable"
-pg.ChannelBinding.Prefer=>"prefer"
-pg.ChannelBinding.Require=>"require"
-}
-params.push((pg.BINDING,name))
-n.params=params
+n.channel_binding=cb
+n.params=o.params.filter(|p|p.0!=pg.BINDING)
 n
 }
 /// Options from `postgres://user:password@host:port/database?sslmode=disable|prefer|require&application_name=x` (`postgresql://` too; user and password percent-decoded; other query keys become startup parameters). The URL is a `Secret` (it holds the password) and no error text quotes it.
@@ -459,10 +449,15 @@ o.ssl=pg.Ssl.Require
 return err(pg.Err.Url("sslmode is not disable, prefer or require"))
 }
 }else if k==pg.BINDING{
-if pg.binding_named(v).is_none(){
-return err(pg.Err.Url("channel_binding is not disable, prefer or require"))
+// Twice in one URL: the last one does not weaken a `require` before it.
+match pg.binding_named(v){
+some(b)=>{
+if o.channel_binding!=pg.ChannelBinding.Require{
+o.channel_binding=b
 }
-o.params.push((k,v))
+}
+none=>return err(pg.Err.Url("channel_binding is not disable, prefer or require"))
+}
 }else if k=="password"{
 o.password=secret.Secret.new(v)
 }else if k=="user"{
@@ -1439,7 +1434,7 @@ priv cb_kind:Str
 priv cb_data:Bytes
 priv gs2:Str
 priv use_cb:Bool
-// What `o.params` asks for; a value that is none of the three counts as `Require` until `start` refuses it.
+// `o.channel_binding` (the `binding` of RFC 5802: what the login must do).
 priv binding:pg.ChannelBinding
 priv params:Map[Str,Str]
 // The bytes the names and values of `params` take.
@@ -1475,7 +1470,7 @@ priv notes:List[pg.Notification]
 }
 /// A core for the options and the nonce (at least 12 random bytes; SCRAM sends them in base 64). Call `start` next.
 pub fn core(o:pg.Options,nonce:Bytes)->pg.Core{
-pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),cb_kind:"",cb_data:Bytes.of([]),gs2:"n,,",use_cb:false,binding:pg.channel_binding(o).unwrap_or(pg.ChannelBinding.Require),params:Map.new(),params_bytes:0,pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],desc_cols:[],cols:[],rows:[],sets:[],fail:none,copy_in:none,copy_out:[],tls:false,feeding:0,sink:false,sunk:[],res:none,notices:[],notes:[]}
+pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),cb_kind:"",cb_data:Bytes.of([]),gs2:"n,,",use_cb:false,binding:o.channel_binding,params:Map.new(),params_bytes:0,pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],desc_cols:[],cols:[],rows:[],sets:[],fail:none,copy_in:none,copy_out:[],tls:false,feeding:0,sink:false,sunk:[],res:none,notices:[],notes:[]}
 }
 /// The bytes that ask whether the server speaks TLS (the answer is one byte, `S` or `N`).
 pub fn ssl_request()->Bytes{
@@ -1560,7 +1555,7 @@ self.die(pg.Err.Param("a user name, database, password or startup parameter has 
 return
 }
 if pg.channel_binding(self.o).is_none(){
-self.die(pg.Err.Param("channel_binding is not disable, prefer or require"))
+self.die(pg.Err.Param(pg.BINDING_IN_PARAMS))
 return
 }
 var parts=[pg.be32(pg.PROTOCOL),pg.cstr("user"),pg.cstr(self.o.user)]
@@ -1573,7 +1568,7 @@ parts.push(pg.cstr("UTF8"))
 parts.push(pg.cstr("DateStyle"))
 parts.push(pg.cstr("ISO, MDY"))
 for(k,v)in self.o.params{
-if k!="user"and k!="database"and k!="client_encoding"and k!="DateStyle"and k!="replication"and k!=pg.BINDING and k!=""{
+if k!="user"and k!="database"and k!="client_encoding"and k!="DateStyle"and k!="replication"and k!=""{
 parts.push(pg.cstr(k))
 parts.push(pg.cstr(v))
 }
@@ -2445,7 +2440,7 @@ return err(pg.Err.Param("no user name"))
 }
 let binding=match pg.channel_binding(o){
 some(b)=>b
-none=>return err(pg.Err.Param("channel_binding is not disable, prefer or require"))
+none=>return err(pg.Err.Param(pg.BINDING_IN_PARAMS))
 }
 if binding==pg.ChannelBinding.Require and o.ssl==pg.Ssl.Disable{
 return err(pg.Err.Auth("channel binding is required, which needs TLS"))

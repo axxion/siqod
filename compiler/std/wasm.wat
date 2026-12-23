@@ -1821,6 +1821,14 @@
 ;;@sim if
 ;;@sim i32.const 392 i64.load return
 ;;@sim end
+;;@sim local.get $n i64.const -5 i64.eq
+;;@sim if
+;;@sim i32.const 408 i64.load return
+;;@sim end
+;;@sim local.get $n i64.const -6 i64.eq
+;;@sim if
+;;@sim i32.const 408 i64.const 0 i64.store i64.const 0 return
+;;@sim end
 ;;@sim local.get $n i64.const 1 i64.le_s
 ;;@sim if
 ;;@sim i64.const 0 return
