@@ -104,8 +104,9 @@ fn native_code_prints_the_same_with_and_without_the_optimizer() {
 fn a_list_of_pairs_that_only_a_loop_reads_is_not_built() {
     let src = lf(include_str!("flatlist/pairs.sq"));
     let dir = common::program("pairs.sq", &src);
+    // Without the clones of `opt.clone_args` (9.93): a copy of `first_over` per constant limit would be counted as a call site of its own.
     let count = |flag: &str| {
-        let o = common::siq_in(&dir, &["sir", "pairs.sq", flag]);
+        let o = common::siq_in(&dir, &["sir", "pairs.sq", flag, "--disable-pass=clone_args"]);
         assert_eq!(o.status, 0, "{flag}: {}{}", o.stdout, o.stderr);
         o.stdout.matches("call List.zip[").count() + o.stdout.matches("call List.enumerate[").count()
     };
