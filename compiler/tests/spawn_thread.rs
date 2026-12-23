@@ -186,3 +186,16 @@ fn a_job_runs_next_to_a_waiting_task_of_the_same_closure_type() {
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
 }
+
+/// A Linux program that links the C library has its threads from it (9.942): `par_map` runs its parts on several threads, and jobs call
+/// into C. Before, such a program, the compiler among them, had one thread for `par_map`.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+fn a_program_that_links_c_runs_par_map_on_several_threads() {
+    let exe = native("linked", &source("linked"));
+    let mut c = Command::new(&exe);
+    c.env("SIQ_THREADS", "4");
+    let o = common::run_limited(c, 60);
+    assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, "true\n15\n790\n", ""));
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}

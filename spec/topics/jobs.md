@@ -37,7 +37,7 @@ fn main() {
 - A trap in a job ends the program like a trap anywhere: status 101 and one `error:` report, even when several jobs trap together. A `main` that returns while a job runs ends the program at once; under `--check-leaks` the job's captured values show as a leak.
 - Jobs run on several cores, whatever `SIQ_THREADS` says (`SIQ_THREADS=1` stops the pool of `par_map`, not a job). At most 64 threads run at once, the `par_*` pool's threads (one per core, started by the first `par_map`) included: past that `too many threads: at most 64 run at once` ends the program, so start a few jobs that each take many items, not one per item.
 - No threads, no concurrency: the interpreter (`siq run`, `siq test`, `--sim`), `wasm` and `freestanding` run the job at the call, to its end, so `spawn_thread` takes as long as the job, `poll` finds the result at once and the results are the same as native ones. Under `--sim` the draws a job makes come in program order, so a seed repeats. A frame loop that measures frame time must be built natively (`siq build`).
-- Linux programs that link C libraries run on one thread for `par_map`, but a job still gets a thread of its own: keep calls into C out of it.
+- Linux programs that link C libraries get their threads from the C library (`pthread_create`), so jobs, `par_map` and calls into C work on any of them. Android programs run `par_map` on one thread.
 - `examples/background_worker.sq` starts a job of about 60 ms every second frame under a 16 ms loop and prints the work of the worst frame (about 0.2 ms): the same job called in the frame would cost four frames.
 
 ## A pool of workers for many jobs
