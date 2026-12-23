@@ -462,3 +462,134 @@ fn joining_and_repeating_is_not_noalloc() {
         assert!(has(&src, "E0511"), "{src}{:?}", common::codes(&src));
     }
 }
+
+// ---------------------------------------------------------------- generic functions (9.900)
+
+/// A type whose `eq`, `cmp` and `show` allocate and panic.
+const BAD: &str = "use std.math\nuse std.deque\nuse std.heap\nstruct V {\n    x: Int\n}\nimpl Eq for V {\n    fn eq(self, o: V) -> Bool {\n        let s = [o.x]\n        s[0] == self.x\n    }\n}\nimpl Ord for V {\n    fn cmp(self, o: V) -> Order {\n        let s = [o.x]\n        if self.x < s[0] { Order.Less } else { Order.Greater }\n    }\n}\nimpl Show for V {\n    fn show(self) -> Str {\n        let s = [self.x]\n        \"{s[0]}\"\n    }\n}\nimpl Index[Int, Int] for V {\n    fn index(self, k: Int) -> Int {\n        let s = [self.x]\n        s[k]\n    }\n}\n";
+
+/// The library's generics, and those of the program that forward to them, run the impls of the type arguments: they were judged
+/// without them, so a bounded function allocated and panicked in the program's own `eq`.
+#[test]
+fn a_generic_function_is_judged_by_the_impls_of_its_type_arguments() {
+    // What the program declares, the parameters and the result of the bounded function, its body, and the bounds that must be refused.
+    let both = ["noalloc", "nopanic"];
+    let alloc = ["noalloc"];
+    let cases: [(&str, &str, &str, &str, &[&str]); 24] = [
+        ("`contains`", "", "(xs: List[V], v: V) -> Bool", "xs.contains(v)", &both),
+        ("`index_of`", "", "(xs: List[V], v: V) -> Opt[Int]", "xs.index_of(v)", &both),
+        ("`math.min`", "", "(a: V, b: V) -> Int", "math.min(a, b).x", &both),
+        ("`math.max`", "", "(a: V, b: V) -> Int", "math.max(a, b).x", &both),
+        ("`math.clamp`", "", "(a: V, b: V) -> Int", "math.clamp(a, a, b).x", &alloc),
+        ("`Deque.contains`", "", "(d: deque.Deque[V], v: V) -> Bool", "d.contains(v)", &alloc),
+        ("a private generic of the program", "fn has[T: Eq](xs: List[T], v: T) -> Bool {\n    xs.contains(v)\n}\n", "(xs: List[V], v: V) -> Bool", "has(xs, v)", &both),
+        ("two private generics", "fn has[T: Eq](xs: List[T], v: T) -> Bool {\n    xs.contains(v)\n}\nfn has2[U: Eq](xs: List[U], v: U) -> Bool {\n    has(xs, v)\n}\n", "(xs: List[V], v: V) -> Bool", "has2(xs, v)", &both),
+        ("a generic with a type argument written", "fn has[T: Eq](xs: List[T], v: T) -> Bool {\n    xs.contains(v)\n}\n", "(xs: List[V], v: V) -> Bool", "has[V](xs, v)", &both),
+        ("a function that calls itself with a larger type", "fn deep[T: Eq](xs: List[T], n: Int) -> Bool {\n    if n > 0 {\n        deep([xs], n - 1)\n    } else {\n        xs == xs\n    }\n}\n", "(xs: List[V]) -> Bool", "deep(xs, 3)", &both),
+        ("a method of a generic struct", "struct Box[T] {\n    items: List[T]\n}\nimpl[T: Eq] Box[T] {\n    fn has(self, v: T) -> Bool {\n        self.items.contains(v)\n    }\n}\n", "(b: Box[V], v: V) -> Bool", "b.has(v)", &both),
+        ("a generic `impl Eq` over a library type", "struct Box[T] {\n    item: T\n}\nimpl[T: Eq] Eq for Box[T] {\n    fn eq(self, o: Box[T]) -> Bool !noalloc {\n        self.item == o.item\n    }\n}\nimpl Eq for W {\n    fn eq(self, o: W) -> Bool !noalloc {\n        true\n    }\n}\nstruct W {\n    n: Int\n}\n", "(a: Box[List[V]], b: Box[List[V]]) -> Bool", "a == b", &alloc),
+        ("a tuple in a list", "", "(xs: List[(Int, V)], v: (Int, V)) -> Bool", "xs.contains(v)", &both),
+        ("a derived `Eq` of a generic struct", "@derive(Eq)\nstruct P[T] {\n    a: T\n}\n", "(xs: List[P[V]], v: P[V]) -> Bool", "xs.contains(v)", &both),
+        ("a list of lists", "", "(xs: List[List[V]], v: List[V]) -> Bool", "xs.contains(v)", &both),
+        ("a block", "", "(xs: List[V], v: V) -> Bool", "noalloc nopanic {\n        xs.contains(v)\n    }", &both),
+        ("a closure", "fn run(f: |V| -> Bool !noalloc !nopanic, v: V) -> Bool !noalloc !nopanic {\n    f(v)\n}\n", "(xs: List[V], v: V) -> Bool", "run(|x| xs.contains(x), v)", &both),
+        ("a function given as a value", "fn has[T: Eq](xs: List[T], v: T) -> Bool {\n    xs.contains(v)\n}\n", "(xs: List[V], v: V) -> Bool", "let f: |List[V], V| -> Bool !noalloc !nopanic = has\n    f(xs, v)", &both),
+        ("a function passed as a value", "fn has[T: Eq](xs: List[T], v: T) -> Bool {\n    xs.contains(v)\n}\nfn run(f: |List[V], V| -> Bool !noalloc !nopanic, xs: List[V], v: V) -> Bool !noalloc !nopanic {\n    f(xs, v)\n}\n", "(xs: List[V], v: V) -> Bool", "run(has, xs, v)", &both),
+        ("`==` in a generic, of a library type", "fn same[T: Eq](a: T, b: T) -> Bool {\n    a == b\n}\n", "(a: Map[Int, Int], b: Map[Int, Int]) -> Bool", "same(a, b)", &both),
+        ("an index of a type parameter", "fn first[T: Index[Int, Int]](a: T) -> Int {\n    a[0]\n}\n", "(v: V) -> Int", "first(v)", &both),
+        ("`Str.of_item`", "", "(v: V) -> Int", "Str.of_item(v).byte_len()", &both),
+        ("a bounded generic with `contains`", "pub fn has[T: Eq](xs: List[T], v: T) -> Bool !noalloc !nopanic {\n    xs.contains(v)\n}\n", "(x: Int) -> Int", "x", &both),
+        ("a bounded generic with a closure", "fn run(f: |Int| -> Bool !noalloc !nopanic) -> Bool !noalloc !nopanic {\n    f(0)\n}\nfn has[T: Eq](xs: List[T], v: T) -> Bool {\n    run(|_i| xs.contains(v))\n}\n", "(x: Int) -> Int", "x", &both),
+    ];
+    for (what, decls, sig, body, bounds) in cases {
+        for bound in bounds {
+            let src = format!("{BAD}{decls}pub fn f{sig} !{bound} {{\n    {body}\n}}\nfn main() {{}}\n");
+            let codes = common::codes(&src);
+            assert!(codes.iter().any(|c| c == "E0513"), "{what} !{bound}: E0513 expected, got {codes:?}");
+        }
+    }
+}
+
+/// A function that says a bound keeps it for every type it is used with, so a use with a type that does not is refused, also where
+/// the function that uses it has no bound.
+#[test]
+fn a_bound_of_a_generic_is_kept_for_every_type_it_is_used_with() {
+    let same = "pub fn same[T: Eq](a: T, b: T) -> Bool !noalloc {\n    a == b\n}\n";
+    let direct = format!("{same}pub fn f(a: Map[Int, Int], b: Map[Int, Int]) -> Bool {{\n    same(a, b)\n}}\nfn main() {{}}\n");
+    assert!(has(&direct, "E0513"), "{:?}", common::codes(&direct));
+    let forwarded = format!("{same}fn g[U: Eq](a: U, b: U) -> Bool {{\n    same(a, b)\n}}\nfn h(a: Map[Int, Int]) -> Bool {{\n    g(a, a)\n}}\nfn main() {{}}\n");
+    assert!(has(&forwarded, "E0513"), "{:?}", common::codes(&forwarded));
+    let block = "fn g[T: Eq](a: T, b: T) -> Bool {\n    noalloc {\n        a == b\n    }\n}\nfn h(a: Map[Int, Int]) -> Bool {\n    g(a, a)\n}\nfn main() {}\n";
+    assert!(has(block, "E0513"), "{:?}", common::codes(block));
+    let fine = format!("{same}fn h(a: List[Int], b: Str) -> Bool {{\n    same(a, a) and same(b, b)\n}}\nfn main() {{}}\n");
+    assert_eq!(common::codes(&fine), Vec::<String>::new());
+}
+
+/// The report is at the program's own call and says what runs and through what.
+#[test]
+fn a_report_through_a_generic_names_the_chain() {
+    let src = format!("{BAD}fn has[T: Eq](xs: List[T], v: T) -> Bool {{\n    xs.contains(v)\n}}\npub fn f(xs: List[V], v: V) -> Bool !noalloc {{\n    has(xs, v)\n}}\nfn main() {{}}\n");
+    let found = common::findings(&src);
+    let want = "`has` is called here and runs `eq` of `V` through `contains`, which is not `!noalloc`, in `f`";
+    assert_eq!(found, vec![("E0513".to_string(), want.to_string())]);
+    let line = src[..src.find("    has(xs, v)").unwrap()].matches('\n').count() + 1;
+    let at = common::check_json(&src)[0].get("at").and_then(|a| a.get("line")).and_then(|l| l.as_i64());
+    assert_eq!(at, Some(line as i64));
+}
+
+/// The other side: what runs is what counts, for the types it runs on.
+#[test]
+fn a_generic_over_types_whose_impls_keep_the_bounds_is_accepted() {
+    let has = "fn has[T: Eq](xs: List[T], v: T) -> Bool {\n    xs.contains(v)\n}\nfn same[T: Eq](a: T, b: T) -> Bool {\n    a == b\n}\n";
+    let good = "struct G {\n    n: Int\n}\nimpl Eq for G {\n    fn eq(self, o: G) -> Bool !noalloc !nopanic {\n        self.n == o.n\n    }\n}\nimpl Ord for G {\n    fn cmp(self, o: G) -> Order !noalloc !nopanic {\n        if self.n < o.n { Order.Less } else if self.n > o.n { Order.Greater } else { Order.Equal }\n    }\n}\n@derive(Eq)\nstruct P[T] {\n    a: T\n}\n";
+    let cases: [(&str, &str, &str); 9] = [
+        ("`Int` while another type has bad impls", "(xs: List[Int], v: Int) -> Bool", "has(xs, v)"),
+        ("`==` in a private generic, of `Int`", "(a: Int, b: Int) -> Bool", "same(a, b)"),
+        ("`contains` with an `eq` that says the bounds", "(xs: List[G], v: G) -> Bool", "xs.contains(v)"),
+        ("forwarding to it", "(xs: List[G], v: G) -> Bool", "has(xs, v) and same(v, v)"),
+        ("`math.min` with a `cmp` that says the bounds", "(a: G, b: G) -> Int", "math.min(a, b).n"),
+        ("lists of it", "(xs: List[List[G]], v: List[G]) -> Bool", "has(xs, v)"),
+        ("a derived `Eq` of a generic struct over `Int`", "(xs: List[P[Int]], v: P[Int]) -> Bool", "has(xs, v) and same(v, v)"),
+        ("`len` of a map with such keys", "(m: Map[V, Int]) -> Int", "m.len()"),
+        ("floats and text", "(a: Float, s: Str) -> Bool", "same(a, a) and same(s, s)"),
+    ];
+    for (what, sig, body) in cases {
+        let src = format!("{BAD}{good}{has}pub fn f{sig} !noalloc !nopanic {{\n    {body}\n}}\nfn main() {{}}\n");
+        assert_eq!(common::codes(&src), Vec::<String>::new(), "{what}");
+    }
+    // `peek` compares nothing (under `!noalloc` the `Opt` it gives back is refused for another reason).
+    let peek = format!("{BAD}pub fn f(h: heap.Heap[V]) -> Bool !nopanic {{\n    h.peek().is_some()\n}}\nfn main() {{}}\n");
+    assert_eq!(common::codes(&peek), Vec::<String>::new());
+}
+
+/// A method a trait gives a body is judged by the bounds the trait declares for it: callers take them as said.
+#[test]
+fn a_method_a_trait_gives_a_body_keeps_the_bounds_the_trait_declares() {
+    let cases: [(&str, &str, &str, &str); 3] = [
+        ("a list literal", "!noalloc", "let s = [1]\n        s.len()", "E0511"),
+        ("an index", "!nopanic", "let s = [1]\n        s[5]", "E0512"),
+        ("`contains` of `Self`", "!nopanic", "let xs = [self]\n        if xs.contains(self) { 1 } else { 0 }", "E0513"),
+    ];
+    for (what, bound, body, code) in cases {
+        let src = format!("{BAD}trait Twice: Eq {{\n    fn twice(self) -> Int {bound} {{\n        {body}\n    }}\n}}\nimpl Twice for V {{\n}}\nfn main() {{}}\n");
+        let codes = common::codes(&src);
+        assert_eq!(codes, vec![code.to_string()], "{what}");
+    }
+    // An `impl` that writes none takes the trait's method and its word, also through a generic.
+    let kept = "trait Twice {\n    fn one(self) -> Int !noalloc !nopanic\n    fn twice(self) -> Int !noalloc !nopanic {\n        self.one()\n    }\n}\nstruct S {\n    n: Int\n}\nimpl Twice for S {\n    fn one(self) -> Int !noalloc !nopanic {\n        self.n\n    }\n}\nfn g[T: Twice](x: T) -> Int {\n    x.twice()\n}\nfn f(s: S, d: dyn Twice) -> Int !noalloc !nopanic {\n    if s.n > 0 { g(s) } else { d.twice() }\n}\nfn main() {\n    let d = S { n: 3 }.to[dyn Twice]()\n    print(f(S { n: 2 }, d))\n}\n";
+    assert_eq!(common::codes(kept), Vec::<String>::new());
+    // The same of a trait of the library, whose word is trusted.
+    let library = "use std.fp\nfn code[T: Fmt](x: T) -> Int {\n    x.to_bits()\n}\nfn f(x: fp.Fp16) -> Int !noalloc {\n    code(x)\n}\nfn main() {}\n";
+    assert_eq!(common::codes(library), Vec::<String>::new());
+}
+
+/// A generic used with a trait object runs the object's methods: what the trait says is all that is known of them.
+#[test]
+fn a_generic_used_with_a_trait_object_takes_the_word_of_the_trait() {
+    let head = "trait Sh {\n    fn area(self) -> Int !nopanic\n}\nstruct S {\n    n: Int\n}\nimpl Sh for S {\n    fn area(self) -> Int !nopanic {\n        self.n\n    }\n}\nfn area[T: Sh](x: T) -> Int {\n    x.area()\n}\nfn text[T: Show](x: T) -> Str {\n    \"{x}\"\n}\n";
+    let kept = format!("{head}fn f(s: dyn Sh) -> Int !nopanic {{\n    area(s)\n}}\nfn main() {{}}\n");
+    assert_eq!(common::codes(&kept), Vec::<String>::new());
+    // `Show` says no bounds, so no bounded function writes a `dyn Show`.
+    let refused = format!("{head}fn f(s: dyn Show) -> Str !nopanic {{\n    text(s)\n}}\nfn main() {{}}\n");
+    assert_eq!(common::codes(&refused), vec!["E0513".to_string()]);
+}

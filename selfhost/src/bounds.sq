@@ -21,11 +21,33 @@ struct Site{
 span:ast.Span
 code:Str
 msg:Str
+// The bounds that hold here whatever the function says (a site found through a promise, `Use.must`).
+must:List[Str]
 }
 struct CallRef{
 key:Str
 name:Str
 span:ast.Span
+// The type parameters of the callee, as the caller has them: what `uses` of the callee run here.
+targs:Map[Str,types.Ty]
+// For a call that runs through a generic function: the functions it goes through, and the type it runs on.
+via:List[Str]
+ran:Str
+// The bounds that hold at this call whatever the function it is in says: it is in a bounded block, or a function it goes through
+// promises them.
+must:List[Str]
+}
+// A trait that a function runs on one of its type parameters (`x == item` in `contains[T: Eq]`): the parameter's type is known only
+// where the function is used, so the impls are judged there, instance by instance.
+struct Use{
+span:ast.Span
+param:Str
+trait_:Str
+method:Str
+via:List[Str]
+must:List[Str]
+// Found through a function given as a value: a promise of the value's type, not something this function runs.
+owed:Bool
 }
 // A closure written where a function type with bounds is expected: checked as a bounded function of its own.
 struct ClosureRoot{
@@ -47,6 +69,7 @@ alloc:(Int,Int)
 panic:(Int,Int)
 calls:(Int,Int)
 pend:(Int,Int)
+runs:(Int,Int)
 }
 struct Facts{
 alloc:List[Site]
@@ -57,6 +80,9 @@ blocks:List[BlockFacts]
 // Function values given where a function type with bounds is expected: wrong whoever writes them (the function is bounded or not).
 argreqs:List[Site]
 argcalls:List[(CallRef,Str)]
+runs:List[Use]
+// Calls that a function value given from here promises to keep bounded (`CallRef.must`): not run by this function.
+owed:List[CallRef]
 }
 // A function the program defines: its declaration, the bounds written on it (and on the trait method it implements) and whether its
 // signature must say what its body does (`pub` and trait methods) or may be inferred.
@@ -135,6 +161,74 @@ roots.push(ClosureRoot{body:body,bounds:[],what:"a body",owner:owner})
 fn bound_names()->List[Str]{
 ["noalloc","nopanic"]
 }
+fn union(a:List[Str],b:List[Str])->List[Str]{
+var out=a
+for x in b{
+if not out.contains(x){
+out.push(x)
+}
+}
+out
+}
+// A call by name: nothing runs through a type parameter unless `targs` says so.
+fn call_ref(key:Str,name:Str,span:ast.Span,targs:Map[Str,types.Ty])->CallRef{
+CallRef{key:key,name:name,span:span,targs:targs,via:[],ran:"",must:[]}
+}
+fn site(span:ast.Span,code:Str,msg:Str)->Site{
+Site{span:span,code:code,msg:msg,must:[]}
+}
+// Binds the type parameters of `pat` by comparing it with the type a use has; the first binding stays.
+fn bind(pat:types.Ty,conc:types.Ty,map:Map[Str,types.Ty])->Map[Str,types.Ty]{
+var out=map
+match pat{
+TParam(n)=>{
+if not out.contains(n){
+let _p=out.insert(n,conc)
+}
+}
+TTuple(a)=>{
+match conc{
+TTuple(b)=>out=bind_all(a,b,out)
+_=>{}
+}
+}
+TAdt(_,a)=>{
+match conc{
+TAdt(_,b)=>out=bind_all(a,b,out)
+_=>{}
+}
+}
+TBuiltin(_,a)=>{
+match conc{
+TBuiltin(_,b)=>out=bind_all(a,b,out)
+_=>{}
+}
+}
+TFn(a,r1,_)=>{
+match conc{
+TFn(b,r2,_)=>{
+out=bind_all(a,b,out)
+out=bind(r1,r2,out)
+}
+_=>{}
+}
+}
+_=>{}
+}
+out
+}
+fn bind_all(a:List[types.Ty],b:List[types.Ty],map:Map[Str,types.Ty])->Map[Str,types.Ty]{
+var out=map
+let n=if a.len()<b.len(){a.len()}else{b.len()}
+for i in 0..n{
+out=bind(a[i],b[i],out)
+}
+out
+}
+// The traits whose impl is chosen by the parts of a type that has none of its own.
+fn structural_trait(tr:Str)->Bool{
+tr=="Eq"or tr=="Ord"or tr=="Show"or tr=="Hash"
+}
 fn bounds_of(effects:List[Str])->List[Str]{
 effects.filter(|x|manifest.is_bound(x))
 }
@@ -147,6 +241,10 @@ fn fn_key(item:Int)->Str{
 }
 fn member_key(item:Int,name:Str)->Str{
 "{item}.{name}"
+}
+// A method a trait of the program gives a body: judged by the bounds the trait declares for it, as callers take them.
+fn default_key(item:Int,name:Str)->Str{
+"t{item}.{name}"
 }
 fn invariant_key(name:Str,k:Int)->Str{
 "inv:{name}:{k}"
@@ -184,8 +282,8 @@ reassigned:List[Int]
 // Facts in scope: (1 nonzero | 2 not -1 | 3 positive, declaration of the local) and (4, the declaration of an index local, the buffer, the constant length).
 proofs:List[(Int,Int,Int,Int)]
 self_mut:Bool
-// Walking a function of the standard library: an operator on a type parameter there is not followed to the program's impls.
-lib:Bool
+// The traits run on type parameters (`Use`).
+runs:List[Use]
 // The bounds of the function type this function returns.
 ret_want:List[Str]
 // The effect parameters of this function (`e` of `fn fold[U,e](.., f: |U,T| -> U !e)`): a call of a value whose type lists one is
@@ -214,24 +312,24 @@ none=>none
 }
 }
 fn site_alloc(mut self,span:ast.Span,msg:Str){
-self.alloc.push(Site{span:span,code:"E0511",msg:msg})
+self.alloc.push(site(span,"E0511",msg))
 }
 fn site_panic(mut self,span:ast.Span,msg:Str){
-self.panic.push(Site{span:span,code:"E0512",msg:msg})
+self.panic.push(site(span,"E0512",msg))
 }
 // A call that nothing says is bounded: both bounds fail at it.
 fn site_open(mut self,span:ast.Span,msg:Str){
-self.alloc.push(Site{span:span,code:"E0513",msg:msg})
-self.panic.push(Site{span:span,code:"E0513",msg:msg})
+self.alloc.push(site(span,"E0513",msg))
+self.panic.push(site(span,"E0513",msg))
 }
 // A callee known only by its signature (a method of the prelude, of a trait, a function value): the bounds it lists.
 fn sig_call(mut self,span:ast.Span,subject:Str,effects:List[Str]){
 if not effects.contains("noalloc"){
-self.alloc.push(Site{span:span,code:"E0513",msg:"{subject} is not `!noalloc`"})
+self.alloc.push(site(span,"E0513","{subject} is not `!noalloc`"))
 }
 if not effects.contains("nopanic"){
 let why=if effects.contains("panic"){"can panic"}else{"is not `!nopanic`"}
-self.panic.push(Site{span:span,code:"E0513",msg:"{subject} {why}"})
+self.panic.push(site(span,"E0513","{subject} {why}"))
 }
 }
 fn is_array(self,t:Opt[types.Ty])->Bool{
@@ -515,6 +613,10 @@ some(TAdt(id,a))=>{
 self.operator(e.span,types.Ty.TAdt(id,a),"Index","index")
 return
 }
+some(TParam(n))=>{
+self.operator(e.span,types.Ty.TParam(n),"Index","index")
+return
+}
 _=>{}
 }
 if args.len()==1{
@@ -544,7 +646,7 @@ none=>{}
 if args.len()==1{
 match self.proven(base,args[0]){
 some(ids)=>{
-self.pending.push((Site{span:e.span,code:"E0512",msg:"an index is proved only while the variables of the proof are not assigned, and one is assigned in this function"},ids))
+self.pending.push((site(e.span,"E0512","an index is proved only while the variables of the proof are not assigned, and one is assigned in this function"),ids))
 return
 }
 none=>{}
@@ -788,7 +890,7 @@ let id=self.local_of(d)
 if id>=0{
 let decl=self.rlocals[id].lo
 if self.has_fact(3,decl)or(self.has_fact(1,decl)and self.has_fact(2,decl)){
-self.pending.push((Site{span:span,code:"E0512",msg:"a division is proved only while the divisor is not assigned, and it is assigned in this function"},[id]))
+self.pending.push((site(span,"E0512","a division is proved only while the divisor is not assigned, and it is assigned in this function"),[id]))
 return
 }
 }
@@ -828,7 +930,7 @@ self.sig_call(span,"the operator `{method}`",m.effects)
 }
 }
 }else{
-self.calls.push(CallRef{key:member_key(im.item,method),name:method,span:span})
+self.calls.push(call_ref(member_key(im.item,method),method,span,bind(im.target,t,Map.new())))
 }
 }
 if not found and not missing_ok{
@@ -855,7 +957,7 @@ self.sig_call(span,"the operator `{method}`",m.effects)
 }
 }
 }else{
-self.calls.push(CallRef{key:member_key(im.item,method),name:method,span:span})
+self.calls.push(call_ref(member_key(im.item,method),method,span,bind_all(im.trait_args,[rt],bind(im.target,lt,Map.new()))))
 }
 }
 if not found{
@@ -863,7 +965,7 @@ self.site_open(span,"the operator `{method}` of this type is not known")
 }
 }
 // What `==`, `<` or `"{x}"` of a value of the type `t` runs: the impl the program wrote for it, or, where there is none (the built-in
-// and the derived ones), what its parts run. A type parameter may stand for any type, so it runs every impl the program wrote.
+// and the derived ones), what its parts run. What a type parameter runs is judged where its type is known (`Use`).
 fn structural(mut self,span:ast.Span,t:types.Ty,tr:Str,method:Str,seen:List[Str]){
 let shown=self.cx.show(t)
 if seen.contains(shown)or seen.len()>32{
@@ -895,17 +997,7 @@ for x in args{
 self.structural(span,x,tr,method,next)
 }
 }
-TParam(_)=>{
-if self.lib{
-return
-}
-for i in self.cx.prelude_impls..self.cx.impls.len(){
-let im=self.cx.impls[i]
-if im.trait_==some(tr)and not is_lib(self.cx.items[im.item]){
-self.calls.push(CallRef{key:member_key(im.item,method),name:method,span:span})
-}
-}
-}
+TParam(n)=>self.run_on(span,n,tr,method)
 TAdt(id,args)=>{
 let def=self.cx.adts[id]
 var written=false
@@ -953,6 +1045,60 @@ self.structural(span,typeck.subst_map(f.ty,map),tr,method,next)
 }
 _=>{}
 }
+}
+fn run_on(mut self,span:ast.Span,param:Str,tr:Str,method:Str){
+self.runs.push(Use{span:span,param:param,trait_:tr,method:method,via:[],must:[],owed:false})
+}
+// The type parameters of the function `i` of the program or the library where it has the type `fn_ty` (a call, or a value).
+fn item_targs(self,i:Int,explicit:List[ast.Expr],fn_ty:Opt[types.Ty])->Map[Str,types.Ty]{
+var map:Map[Str,types.Ty]=Map.new()
+let name=match self.cx.items[i].kind{
+Fn(f)=>f.name.name
+_=>return map
+}
+let sig=match self.cx.fns.get(name){
+some(s)=>s
+none=>return map
+}
+// Explicit arguments first: `f[T]()` has no other trace of `T`.
+let n=if sig.generics.len()<explicit.len(){sig.generics.len()}else{explicit.len()}
+for k in 0..n{
+match self.ty_of(explicit[k]){
+some(t)=>{
+let _p=map.insert(sig.generics[k].name,t)
+}
+none=>{}
+}
+}
+match fn_ty{
+some(TFn(params,ret,_))=>{
+map=bind_all(sig.params.map(|p|p.ty),params.map(|p|types.unmut(p)),map)
+map=bind(sig.ret,ret,map)
+}
+_=>{}
+}
+map
+}
+// Adds what the arguments and the result of a call say about the type parameters of `sig`.
+fn arg_targs(self,sig:Opt[tyctx.FnSig],args:List[ast.Arg],e:ast.Expr,map:Map[Str,types.Ty])->Map[Str,types.Ty]{
+var out=map
+match sig{
+some(s)=>{
+let n=if s.params.len()<args.len(){s.params.len()}else{args.len()}
+for k in 0..n{
+match self.ty_of(args[k].expr){
+some(t)=>out=bind(s.params[k].ty,types.unmut(t),out)
+none=>{}
+}
+}
+match self.ty_of(e){
+some(t)=>out=bind(s.ret,t,out)
+none=>{}
+}
+}
+none=>{}
+}
+out
 }
 // A type of the program written with `==`, `<`, `-x`, `x[k]` or inside `"{x}"` runs the impl the program wrote.
 fn user_type(self,t:Opt[types.Ty])->Opt[types.Ty]{
@@ -1113,8 +1259,12 @@ var sig:Opt[tyctx.FnSig]=none
 var named:Opt[(Str,ast.Expr)]=none
 // `f[T](x)` and `x.to[F32]()`: the type arguments are not part of what is called.
 var callee=callee0
+var explicit:List[ast.Expr]=[]
 match callee0.kind{
-Index{base,..}=>callee=base
+Index{base,args:given}=>{
+callee=base
+explicit=given
+}
 _=>{}
 }
 match callee.kind{
@@ -1132,12 +1282,13 @@ done=true
 match self.cx.items[i].kind{
 Fn(f)=>{
 let key=fn_key(i)
+sig=self.cx.fns.get(f.name.name)
 if self.recs.contains(key){
-self.calls.push(CallRef{key:key,name:name,span:e.span})
+let targs=self.arg_targs(sig,args,e,self.item_targs(i,explicit,self.ty_of(callee)))
+self.calls.push(call_ref(key,name,e.span,targs))
 }else{
 self.site_open(e.span,"`{name}` is not known")
 }
-sig=self.cx.fns.get(f.name.name)
 }
 Extern(_)=>self.site_open(e.span,"the foreign call `{name}` is not bounded")
 _=>{}
@@ -1173,12 +1324,13 @@ done=true
 match self.cx.items[i].kind{
 Fn(f)=>{
 let key=fn_key(i)
+sig=self.cx.fns.get(f.name.name)
 if self.recs.contains(key){
-self.calls.push(CallRef{key:key,name:name.name,span:e.span})
+let targs=self.arg_targs(sig,args,e,self.item_targs(i,explicit,self.ty_of(callee)))
+self.calls.push(call_ref(key,name.name,e.span,targs))
 }else{
 self.site_open(e.span,"`{name.name}` is not known")
 }
-sig=self.cx.fns.get(f.name.name)
 }
 _=>{}
 }
@@ -1217,7 +1369,24 @@ none=>self.site_open(e.span,"`{t.name}` is not known")
 }else{
 let key=member_key(im.item,t.name)
 if self.recs.contains(key){
-self.calls.push(CallRef{key:key,name:t.name,span:e.span})
+var targs:Map[Str,types.Ty]=Map.new()
+match callee.kind{
+Field{base,..}=>{
+match sig{
+some(s)=>{
+if s.self_mode.is_some(){
+match self.ty_of(base){
+some(bt)=>targs=bind(im.target,types.unmut(bt),targs)
+none=>{}
+}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+self.calls.push(call_ref(key,t.name,e.span,self.arg_targs(sig,args,e,targs)))
 }else{
 self.site_open(e.span,"`{t.name}` is not known")
 }
@@ -1232,6 +1401,18 @@ if m.sig.name==t.name and not found{
 found=true
 sig=some(m.sig)
 self.sig_call(e.span,"the method `{t.name}` of trait `{tr}`",m.sig.effects)
+// On a type parameter the impl is known where the function is used.
+if not bounds_of(m.sig.effects).is_empty(){
+match callee.kind{
+Field{base,..}=>{
+match self.ty_of(base){
+some(TParam(n))=>self.run_on(e.span,n,tr,t.name)
+_=>{}
+}
+}
+_=>{}
+}
+}
 }
 }
 if not found{
@@ -1423,7 +1604,7 @@ match self.uses.get(x.span.lo){
 some(Item(i))=>{
 let key=fn_key(i)
 if self.recs.contains(key){
-self.calls.push(CallRef{key:key,name:n,span:x.span})
+self.calls.push(call_ref(key,n,x.span,self.item_targs(i,[],self.ty_of(x))))
 }else{
 self.site_open(x.span,"`{n}` is not known")
 }
@@ -1459,8 +1640,9 @@ match self.uses.get(x.span.lo){
 some(Item(i))=>{
 let key=fn_key(i)
 if self.recs.contains(key){
+let targs=self.item_targs(i,[],self.ty_of(x))
 for p in want{
-self.argcalls.push((CallRef{key:key,name:n,span:x.span},p))
+self.argcalls.push((call_ref(key,n,x.span,targs),p))
 }
 return
 }
@@ -1474,7 +1656,7 @@ match self.ty_of(x){
 some(TFn(_,_,effs))=>{
 for p in want{
 if not effs.contains(p){
-self.argreqs.push(Site{span:x.span,code:"E0514",msg:"this function value does not say `!{p}`, and it is used where `!{p}` is required"})
+self.argreqs.push(site(x.span,"E0514","this function value does not say `!{p}`, and it is used where `!{p}` is required"))
 }
 }
 }
@@ -1489,8 +1671,9 @@ _=>[]
 }
 }
 // The test of invariant `k` of `name` stays at `span`: what its expression runs is run there (it is walked once, `Checker.facts_of`).
+// (An invariant cannot use an operation of a type parameter of its struct, E0428: there are no type arguments to carry.)
 fn tested(mut self,span:ast.Span,name:Str,k:Int){
-self.calls.push(CallRef{key:invariant_key(name,k),name:"the invariant of `{name}`",span:span})
+self.calls.push(call_ref(invariant_key(name,k),"the invariant of `{name}`",span,Map.new()))
 }
 // All invariants of every struct that a value of the type `t` may hold.
 fn tested_within(mut self,span:ast.Span,t:types.Ty){
@@ -1764,8 +1947,9 @@ let a0=self.alloc.len()
 let p0=self.panic.len()
 let c0=self.calls.len()
 let n0=self.pending.len()
+let u0=self.runs.len()
 self.block(b)
-self.bmarks.push(BlockMark{bounds:b.bounds,alloc:(a0,self.alloc.len()),panic:(p0,self.panic.len()),calls:(c0,self.calls.len()),pend:(n0,self.pending.len())})
+self.bmarks.push(BlockMark{bounds:b.bounds,alloc:(a0,self.alloc.len()),panic:(p0,self.panic.len()),calls:(c0,self.calls.len()),pend:(n0,self.pending.len()),runs:(u0,self.runs.len())})
 }
 }
 Unsafe(b)=>self.block(b)
@@ -1875,7 +2059,7 @@ _=>{}
 }
 }
 fn new_w(ck:typeck.Ck,recs:Map[Str,Rec],by_lo:Map[Int,Int],invs:Map[Str,List[ast.Expr]],built:Map[Int,Bool])->W{
-W{ck:ck,invs:invs,built:built,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,by_lo:by_lo,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],bmarks:[],pending:[],reassigned:[],proofs:[],self_mut:true,lib:false,ret_want:[],epar:[]}
+W{ck:ck,invs:invs,built:built,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,by_lo:by_lo,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],bmarks:[],pending:[],reassigned:[],proofs:[],self_mut:true,runs:[],ret_want:[],epar:[]}
 }
 fn finish(w:W)->Facts{
 var ps=w.panic
@@ -1885,6 +2069,8 @@ ps.push(p.0)
 }
 }
 var blocks:List[BlockFacts]=[]
+var calls=w.calls
+var runs=w.runs
 for m in w.bmarks{
 var bp:List[Site]=[]
 for i in m.panic.0..m.panic.1{
@@ -1903,10 +2089,24 @@ ba.push(w.alloc[i])
 var bc:List[CallRef]=[]
 for i in m.calls.0..m.calls.1{
 bc.push(w.calls[i])
+// What the block runs through a type parameter is bounded as the block is, whatever the function says.
+var c=calls[i]
+c.must=union(c.must,m.bounds)
+calls.set(i,c)
 }
-blocks.push(BlockFacts{bounds:m.bounds,facts:Facts{alloc:ba,panic:bp,calls:bc,roots:[],blocks:[],argreqs:[],argcalls:[]}})
+var br:List[Use]=[]
+for i in m.runs.0..m.runs.1{
+br.push(w.runs[i])
+var u=runs[i]
+u.must=union(u.must,m.bounds)
+runs.set(i,u)
 }
-Facts{alloc:w.alloc,panic:ps,calls:w.calls,roots:w.roots,blocks:blocks,argreqs:w.argreqs,argcalls:w.argcalls}
+blocks.push(BlockFacts{bounds:m.bounds,facts:Facts{alloc:ba,panic:bp,calls:bc,roots:[],blocks:[],argreqs:[],argcalls:[],runs:br,owed:[]}})
+}
+Facts{alloc:w.alloc,panic:ps,calls:calls,roots:w.roots,blocks:blocks,argreqs:w.argreqs,argcalls:w.argcalls,runs:runs,owed:[]}
+}
+fn no_facts()->Facts{
+Facts{alloc:[],panic:[],calls:[],roots:[],blocks:[],argreqs:[],argcalls:[],runs:[],owed:[]}
 }
 struct Checker{
 ck:typeck.Ck
@@ -1935,7 +2135,7 @@ none=>{}
 }
 let r=match self.recs.get(key){
 some(x)=>x
-none=>return Facts{alloc:[],panic:[],calls:[],roots:[],blocks:[],argreqs:[],argcalls:[]}
+none=>return no_facts()
 }
 var w=new_w(self.ck,self.recs,self.by_lo,self.invs,self.built)
 // Only a function that is inferred is polymorphic in them: one that declares its bounds must say them on the type of its parameter.
@@ -1947,7 +2147,6 @@ if pr.name.name=="self"and pr.mode!=ast.ParamMode.Mut{
 w.self_mut=false
 }
 }
-w.lib=r.lib
 // An invariant is a body of its own: a failing one is reported where its test is, so only what it runs matters here.
 match self.inv_exprs.get(key){
 some(inv)=>{
@@ -2012,7 +2211,7 @@ unproved=some(en.cond.span)
 }
 }
 match unproved{
-some(at)=>f.panic.push(Site{span:at,code:"E0512",msg:"a contract (`requires`, `ensures`) panics when it fails"})
+some(at)=>f.panic.push(site(at,"E0512","a contract (`requires`, `ensures`) panics when it fails"))
 none=>{}
 }
 let _p=self.facts.insert(key,f)
@@ -2077,7 +2276,8 @@ let f=self.facts_of(key)
 for c in f.calls{
 if not self.settled(prop,c.key,good){
 let _g=good.insert(key,false)
-let _w=self.why.insert("{prop}:{key}","it calls `{c.name}`, which is not `!{prop}`")
+let what=if c.via.is_empty(){"it calls `{c.name}`"}else{"it runs `{c.name}` of `{c.ran}` through {c.via.map(|x|named(x)).join(\" and \")}"}
+let _w=self.why.insert("{prop}:{key}","{what}, which is not `!{prop}`")
 changed=true
 break
 }
@@ -2105,6 +2305,229 @@ none=>{}
 }
 self.ok.get("{prop}:{key}").unwrap_or(false)
 }
+// What each call runs through the type parameters of its callee (`Use`), to a fixed point over the nodes `start` and every function
+// they reach: for a type the caller knows, the calls of the impls (added to the caller, where they are judged like any other call);
+// for a type parameter of the caller, a use of the caller. A closure (`inside`: it, the function it is written in, its bounds) gives its
+// uses to that function, so that they are judged where the types are known.
+fn expand(mut self,start:List[Str],inside:List[(Str,Str,List[Str])]){
+var keys=start
+var known:Map[Str,Bool]=Map.new()
+for k in keys{
+let _p=known.insert(k,true)
+}
+var done:Map[Str,Bool]=Map.new()
+loop{
+var changed=false
+var at=0
+while at<keys.len(){
+let key=keys[at]
+at+=1
+var f=self.facts_of(key)
+var grew=false
+// (the calls of the node, the function values it gives with a promise, and what those run)
+for list in 0..3{
+var i=0
+while i<(if list==0{f.calls.len()}else if list==1{f.argcalls.len()}else{f.owed.len()}){
+var c=if list==0{f.calls[i]}else if list==1{f.argcalls[i].0}else{f.owed[i]}
+if list==1{
+c.must=union(c.must,[f.argcalls[i].1])
+}
+let id="{key}|{list}|{i}"
+i+=1
+if not self.recs.contains(c.key){
+continue
+}
+if not known.contains(c.key){
+let _p=known.insert(c.key,true)
+keys.push(c.key)
+changed=true
+}
+let uses=if c.key==key{f.runs}else{self.facts_of(c.key).runs}
+if uses.is_empty(){
+continue
+}
+// What a function of the program promises holds for every type it is used with.
+var promised:List[Str]=[]
+match self.recs.get(c.key){
+some(r)=>if not r.lib{promised=r.declared}
+none=>{}
+}
+for u in uses{
+let must=union(union(u.must,c.must),promised)
+let owed=list!=0 or u.owed
+let tag="{id}|{u.param}|{u.trait_}|{u.method}|{u.owed}|{must.join(\",\")}"
+if done.contains(tag){
+continue
+}
+let _p=done.insert(tag,true)
+if self.derive(mut f,c,u,must,owed){
+grew=true
+}
+}
+}
+}
+if grew{
+let _p=self.facts.insert(key,f)
+changed=true
+}
+}
+for x in inside{
+var up=self.facts_of(x.1)
+var grew=false
+for u in self.facts_of(x.0).runs{
+var v=u
+v.must=union(v.must,x.2)
+// (the closure is judged on its own; the function it is written in only has to keep the promise for the types it is used with)
+v.owed=true
+if add_use(mut up,v){
+grew=true
+}
+}
+if grew{
+let _p=self.facts.insert(x.1,up)
+changed=true
+}
+}
+if not changed{
+break
+}
+}
+}
+// The use `u` of the callee of `c` with the types this caller gives it.
+fn derive(mut self,mut f:Facts,c:CallRef,u:Use,must:List[Str],owed:Bool)->Bool{
+var chain=c.via
+chain.push(c.name)
+for x in u.via{
+chain.push(x)
+}
+var w=new_w(self.ck,self.recs,self.by_lo,self.invs,self.built)
+var shown=""
+// (A generic function that calls itself with ever larger types would add calls without end.)
+let t=if f.calls.len()+f.owed.len()<4000{c.targs.get(u.param)}else{none}
+match t{
+some(ty)=>{
+shown=self.cx_show(ty)
+if structural_trait(u.trait_){
+w.structural(c.span,ty,u.trait_,u.method,[])
+}else{
+match ty{
+TParam(n)=>w.run_on(c.span,n,u.trait_,u.method)
+_=>w.operator_of(c.span,ty,u.trait_,u.method,true)
+}
+}
+}
+none=>w.site_open(c.span,"the type that `{u.method}` runs on in {named(c.name)} is not known")
+}
+var grew=false
+for x in w.calls{
+var d=x
+d.via=chain
+d.ran=shown
+d.must=must
+if owed{
+if add_call(mut f.owed,d){
+grew=true
+}
+}else{
+if add_call(mut f.calls,d){
+grew=true
+}
+}
+}
+for x in w.runs{
+var n=x
+n.span=c.span
+n.via=chain
+n.must=must
+n.owed=owed
+if add_use(mut f,n){
+grew=true
+}
+}
+for prop in bound_names(){
+let found=if prop=="noalloc"{w.alloc}else{w.panic}
+for x in found{
+var d=x
+d.msg="{d.msg} (run by {named(chain[0])})"
+d.must=must
+if owed{
+if must.contains(prop){
+f.argreqs.push(d)
+grew=true
+}
+}else if prop=="noalloc"{
+f.alloc.push(d)
+grew=true
+}else{
+f.panic.push(d)
+grew=true
+}
+}
+}
+grew
+}
+fn cx_show(self,t:types.Ty)->Str{
+self.ck.cx.show(t)
+}
+// The calls of the impls of the program that the use `u` may run where the type is not known: every one of them must be bounded.
+fn verify_open(mut self,fname:Str,bounds:List[Str],u:Use,extra:Str){
+for i in self.ck.cx.prelude_impls..self.ck.cx.impls.len(){
+let im=self.ck.cx.impls[i]
+if im.trait_!=some(u.trait_)or is_lib(self.ck.cx.items[im.item]){
+continue
+}
+var c=call_ref(member_key(im.item,u.method),u.method,u.span,Map.new())
+c.via=u.via
+c.ran=u.param
+self.require(fname,bounds,c,extra)
+}
+}
+// The call `c` where `bounds` are needed.
+fn require(mut self,fname:Str,bounds:List[Str],c:CallRef,extra:Str){
+var missing:List[Str]=[]
+for p in bounds{
+if not self.has(p,c.key){
+missing.push(p)
+}
+}
+if missing.is_empty(){
+return
+}
+let list=missing.map(|m|"`!{m}`").join(" ")
+if c.via.is_empty(){
+let what=if c.key.starts_with("inv:"){"{c.name} is tested here"}else{"`{c.name}` is called here"}
+self.fail_call(c,missing,"{what} and is not {list}, in {named(fname)}{extra}")
+return
+}
+let through=if c.via.len()>1{" through {c.via[1..c.via.len()].map(|x|named(x)).join(\" and \")}"}else{""}
+self.fail_call(c,missing,"{named(c.via[0])} is called here and runs `{c.name}` of `{c.ran}`{through}, which is not {list}, in {named(fname)}{extra}")
+}
+// What must be bounded in a function of the program whatever it says itself (`Use.must`).
+fn verify_promised(mut self,fname:Str,f:Facts){
+for p in bound_names(){
+let sites=if p=="noalloc"{f.alloc}else{f.panic}
+for s in sites{
+if s.must.contains(p){
+self.report(s,p,fname,"")
+}
+}
+}
+for c in f.calls{
+if not c.must.is_empty(){
+self.require(fname,c.must,c,"")
+}
+}
+for c in f.owed{
+if not c.must.is_empty(){
+self.require(fname,c.must,c,"")
+}
+}
+for u in f.runs{
+if u.owed and not u.must.is_empty(){
+self.verify_open(fname,u.must,u,"")
+}
+}
+}
 fn report(mut self,site:Site,prop:Str,fname:Str,extra:Str){
 let k=(site.span.lo,site.code)
 if self.shown.contains(k){
@@ -2129,16 +2552,11 @@ self.report(s,p,fname,extra)
 }
 }
 for c in f.calls{
-var missing:List[Str]=[]
-for p in bounds{
-if not self.has(p,c.key){
-missing.push(p)
+self.require(fname,bounds,c,extra)
 }
-}
-if not missing.is_empty(){
-let list=missing.map(|m|"`!{m}`").join(" ")
-let what=if c.key.starts_with("inv:"){"{c.name} is tested here"}else{"`{c.name}` is called here"}
-self.fail_call(c,missing,"{what} and is not {list}, in {named(fname)}{extra}")
+for u in f.runs{
+if not u.owed{
+self.verify_open(fname,bounds,u,extra)
 }
 }
 }
@@ -2186,6 +2604,21 @@ self.fail_call(a.0,[a.1],"`{a.0.name}` is passed where a function with `!{a.1}` 
 }
 }
 }
+// Adds the call unless the list has it (with all its bounds).
+fn add_call(mut calls:List[CallRef],d:CallRef)->Bool{
+if calls.any(|x|x.key==d.key and x.span.lo==d.span.lo and x.targs==d.targs and d.must.all(|m|x.must.contains(m))){
+return false
+}
+calls.push(d)
+true
+}
+fn add_use(mut f:Facts,n:Use)->Bool{
+if f.runs.any(|x|x.param==n.param and x.trait_==n.trait_ and x.method==n.method and x.owed==n.owed and x.span.lo==n.span.lo and n.must.all(|m|x.must.contains(m))){
+return false
+}
+f.runs.push(n)
+true
+}
 // The bounds a trait method lists, for the methods that implement it.
 pub fn trait_bounds(cx:tyctx.Cx,trait_:Str,name:Str)->List[Str]{
 match cx.traits.get(trait_){
@@ -2219,6 +2652,8 @@ let _p=impl_of.insert(ck.cx.impls[i].item,ck.cx.impls[i])
 }
 var order:List[Str]=[]
 var found_early:List[diag.Diag]=[]
+// The methods the traits (the program's and the library's) give a body, by trait, and whether the trait is the library's.
+var given:Map[Str,List[(ast.FnDecl,Bool)]]=Map.new()
 for i in 0..nuser{
 let item=ck.cx.items[i]
 let lib=is_lib(item)
@@ -2258,7 +2693,43 @@ _=>{}
 }
 }
 }
+Trait(d)=>{
+for it in d.items{
+match it.kind{
+Fn(f)=>{
+if f.body.is_some(){
+var all=given.get(d.name.name).unwrap_or([])
+all.push((f,lib))
+let _g=given.insert(d.name.name,all)
+// The library is trusted where it says a bound.
+if not lib{
+let key=default_key(i,f.name.name)
+let _p=recs.insert(key,Rec{decl:f,item:i,name:f.name.name,declared:bounds_of(f.effects.map(|x|x.name)),inferable:false,has_body:true,lib:false})
+order.push(key)
+}
+}
+}
 _=>{}
+}
+}
+}
+_=>{}
+}
+}
+// An `impl` that does not write such a method takes the trait's: what runs it takes the trait's word, which the body is held to.
+for i in ck.cx.prelude_impls..ck.cx.impls.len(){
+let d=ck.cx.impls[i]
+let t=match d.trait_{
+some(t)=>t
+none=>continue
+}
+for g in given.get(t).unwrap_or([]){
+let key=member_key(d.item,g.0.name.name)
+if d.item<nuser and not recs.contains(key){
+var decl=g.0
+decl.body=none
+let _p=recs.insert(key,Rec{decl:decl,item:d.item,name:g.0.name.name,declared:bounds_of(g.0.effects.map(|x|x.name)),inferable:false,has_body:false,lib:g.1})
+}
 }
 }
 // A signature that asks for a bound and declares the effect it forbids.
@@ -2313,6 +2784,13 @@ let _p=by_lo.insert(lo,i)
 }
 var c=Checker{ck:ck,nuser:nuser,recs:recs,by_lo:by_lo,facts:Map.new(),ok:Map.new(),why:Map.new(),found:found_early,shown:[],proved:proved,invs:invs,built:built,inv_exprs:inv_exprs}
 var roots:List[ClosureRoot]=[]
+// Every node is walked first (a function, a bounded block `blk:`, a closure `root:`), then what runs through type parameters is
+// followed (`Checker.expand`), then each is judged.
+var nodes:List[Str]=[]
+var judged:List[Str]=[]
+// Where each closure of `roots` is written: the key of the function or closure ("" for none).
+var written_in:List[Str]=[]
+var inside:List[(Str,Str,List[Str])]=[]
 for key in order{
 let r=c.recs.get(key).unwrap()
 if not r.has_body{
@@ -2323,16 +2801,69 @@ if r.lib and(r.declared.is_empty()or not audit){
 continue
 }
 let f=c.facts_of(key)
+nodes.push(key)
+judged.push(key)
 if not r.lib{
 for x in f.roots{
 roots.push(x)
+written_in.push(key)
 }
+for i in 0..f.blocks.len(){
+let _b=c.facts.insert("blk:{key}:{i}",f.blocks[i].facts)
+nodes.push("blk:{key}:{i}")
+}
+}
+}
+// The blocks in what is not a function with a signature: a `test`, `bench` or `prop`, a constant.
+for i in 0..nuser{
+let item=ck.cx.items[i]
+if is_lib(item){
+continue
+}
+match item.kind{
+Test(t)=>push_block_root(mut roots,ast.expr(ast.ExprKind.BlockExpr(t.body),t.body.span.lo,t.body.span.hi),"the test `{t.name}`")
+Const(k)=>push_block_root(mut roots,k.value,"the constant `{k.name.name}`")
+_=>{}
+}
+}
+while written_in.len()<roots.len(){
+written_in.push("")
+}
+var ri=0
+while ri<roots.len(){
+let x=roots[ri]
+var w=new_w(ck,c.recs,c.by_lo,c.invs,c.built)
+w.expr(x.body)
+let f=finish(w)
+let key="root:{ri}"
+let _r=c.facts.insert(key,f)
+nodes.push(key)
+if written_in[ri]!=""{
+inside.push((key,written_in[ri],x.bounds))
+}
+for y in f.roots{
+roots.push(y)
+written_in.push(key)
+}
+for i in 0..f.blocks.len(){
+let _b=c.facts.insert("blk:{key}:{i}",f.blocks[i].facts)
+nodes.push("blk:{key}:{i}")
+}
+ri+=1
+}
+c.expand(nodes,inside)
+for key in judged{
+let r=c.recs.get(key).unwrap()
+let f=c.facts_of(key)
+if not r.lib{
 c.verify_args(r.name,f)
-for bf in f.blocks{
+let owner=if key.starts_with("t"){"the trait method `{r.name}`"}else{"`{r.name}`"}
+for i in 0..f.blocks.len(){
+let bf=f.blocks[i]
 if bf.bounds.contains("noalloc"){
 any_noalloc=true
 }
-c.verify("the block of `{r.name}`",bf.bounds,bf.facts,"")
+c.verify("the block of {owner}",bf.bounds,c.facts_of("blk:{key}:{i}"),"")
 }
 if r.declared.contains("noalloc"){
 any_noalloc=true
@@ -2342,48 +2873,26 @@ if not r.declared.is_empty(){
 c.verify(r.name,r.declared,f,"")
 }
 }
-// The blocks in what is not a function with a signature: a `test`, `bench` or `prop`, a constant, a method a trait gives a body.
-for i in 0..nuser{
-let item=ck.cx.items[i]
-if is_lib(item){
-continue
-}
-match item.kind{
-Test(t)=>push_block_root(mut roots,ast.expr(ast.ExprKind.BlockExpr(t.body),t.body.span.lo,t.body.span.hi),"the test `{t.name}`")
-Const(k)=>push_block_root(mut roots,k.value,"the constant `{k.name.name}`")
-Trait(d)=>{
-for it in d.items{
-match it.kind{
-Fn(f)=>{
-match f.body{
-some(b)=>push_block_root(mut roots,ast.expr(ast.ExprKind.BlockExpr(b),b.span.lo,b.span.hi),"the trait method `{f.name.name}`")
-none=>{}
-}
-}
-_=>{}
-}
-}
-}
-_=>{}
-}
-}
-var ri=0
-while ri<roots.len(){
-let x=roots[ri]
-ri+=1
-var w=new_w(ck,c.recs,c.by_lo,c.invs,c.built)
-w.expr(x.body)
-let f=finish(w)
-for y in f.roots{
-roots.push(y)
-}
+for k in 0..roots.len(){
+let x=roots[k]
+let key="root:{k}"
+let f=c.facts_of(key)
 c.verify("the closure",x.bounds,f," (written where {x.what} is expected)")
 c.verify_args("the closure",f)
-for bf in f.blocks{
+for i in 0..f.blocks.len(){
+let bf=f.blocks[i]
 if bf.bounds.contains("noalloc"){
 any_noalloc=true
 }
-c.verify("the block of {if x.owner==""{"the closure"}else{x.owner}}",bf.bounds,bf.facts,"")
+c.verify("the block of {if x.owner==""{"the closure"}else{x.owner}}",bf.bounds,c.facts_of("blk:{key}:{i}"),"")
+}
+c.verify_promised("the closure",f)
+}
+// (after the closures and the blocks, so that a failure inside one is reported as theirs)
+for key in judged{
+let r=c.recs.get(key).unwrap()
+if not r.lib{
+c.verify_promised(r.name,c.facts_of(key))
 }
 }
 var closures:List[Int]=[]

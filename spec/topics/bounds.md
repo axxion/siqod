@@ -1,6 +1,6 @@
 # Topic: bounds (no allocation, no panic: `!noalloc`, `!nopanic`)
 
-For code that must not wait for the allocator or stop: an audio callback, a frame loop, an interrupt handler, the inner loop of a game. A function, or a function type, says `!noalloc` and `!nopanic` after its return type, like an effect, and the compiler checks it: the body, and every function the body calls. They are promises, not effects: nothing performs them, a caller declares nothing and needs no capability, and a bounded function can stand where an unbounded one is expected.
+For code that must not wait for the allocator or stop: an audio callback, a frame loop, an interrupt handler. A function, or a function type, says `!noalloc` and `!nopanic` after its return type, like an effect, and the compiler checks it: the body, and every function the body calls. They are promises, not effects: nothing performs them, a caller declares nothing and needs no capability, and a bounded function can stand where an unbounded one is expected.
 
 ```siqod run
 /// The buffers of a callback: one `mut` parameter, so nothing is built to give them back.
@@ -56,8 +56,10 @@ A private or library function with an effect parameter (`fn fold[U, e](self, ini
 
 ## What a bounded function may call
 
+A generic is judged per type it is used with: what it runs on a type parameter (`==` in `contains`, `<` in `math.min`, `a[k]`) is that type's impl, which must be bounded (`E0513` at your call). A bound a generic says holds for all its types.
+
 - A private function, a method without `pub`, and every function of the library: **inferred** from the body, through recursion. Nothing to write.
-- A `pub` function, a method of a trait, a function value and a method of the library that has no body (an intrinsic): only if the signature or type says it (`E0513`; a fix adds it). Calling a function value takes the bound of its type. `par_map`, tasks, `with` blocks, a `for` over a `Map` or a type of your own, `?` that converts the error through `From` or into text, `print`, text formatting and every `Str`, `List`, `Map` and `Set` method that builds or grows are not bounded.
+- A `pub` function, a method of a trait, a function value and a method of the library that has no body (an intrinsic): only if the signature or type says it (`E0513`; a fix adds it). A trait method's body is held to it. Calling a function value takes the bound of its type. `par_map`, tasks, `with` blocks, a `for` over a `Map` or a type of your own, `?` that converts the error through `From` or into text, `print`, text formatting and every `Str`, `List`, `Map` and `Set` method that builds or grows are not bounded.
 - The library says it for the part that serves such code: `Buf` and `Array` (`len`, `get`, `at(i, fallback)`, `put(i, x)`, `fill`), `List.len/get/at`, `Bytes.len/get`, `Opt` and `Res` (`is_some`, `unwrap_or`), `Char` tests, integer and float arithmetic (`min`, `max`, `clamp`, `abs`, `wrap_add`, `wrap_sub`, `wrap_mul`, `to_int_or`, `sqrt_or`), `math` (`sin`, `exp`, `log`, ...) and the `Float`/`F32` methods that call it. `siq api std.core` lists them (`!noalloc !nopanic` after the signature).
 
 ## `!noalloc`: what counts
@@ -66,7 +68,7 @@ Two checks, both in `siq check` and every build. The typed tree: a list literal,
 
 Giving values back: one (a result, or one `mut` parameter) is free. Two values in all (a result and a `mut` parameter, or two `mut` parameters and no result) go in two registers when both are integers, `Buf`s or structs and every call takes them apart; a `Float` part, or three values (a result and two `mut` parameters), travel in a tuple built at each call: take one `mut` struct that holds them, and keep results in a `Buf`.
 
-The count is for the native targets (x86-64, AArch64, RISC-V) and the optimizer on, in any build (`siq run`, `siq bench`, `siq test`: what is inlined into a bounded function does not depend on who else calls the callee). `--target wasm` has no register pair and `--no-opt` removes nothing: both allocate more than the check says. Not counted: a struct that another variable of the caller holds when a `mut` parameter is updated (one copy), a generic function nobody instantiates, a closure given in, out of memory and stack depth.
+The count is for the native targets (x86-64, AArch64, RISC-V) and the optimizer on, in any build (`siq run`, `siq bench`, `siq test`). `--target wasm` has no register pair and `--no-opt` removes nothing: both allocate more than the check says. Not counted: a struct that another variable of the caller holds when a `mut` parameter is updated (one copy), a generic function nobody instantiates, a closure given in, out of memory and stack depth.
 
 ## `!nopanic`: what counts
 
@@ -94,4 +96,4 @@ A proof holds while the variables in it are not assigned in the function. A libr
 
 `unsafe` does not switch the check off. Not covered: recursion depth, a closure body passed somewhere that is not a bounded type, an `extern` call (`E0513`). A closure written where a bounded type is expected is proved as a function of its own.
 
-On `freestanding` targets (4.1g) every allocation comes from the arena; `!noalloc` is the part of that the compiler can already promise before the build. `!alloc` as a positive effect is still not enforced.
+`!alloc` as a positive effect is not enforced.
