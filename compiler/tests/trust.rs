@@ -13,7 +13,7 @@ fn main() !fs {
     let _w = fs.write_bytes(path, Bytes.of([104, 255, 254, 105, 0, 200]))
     match fs.read_text(path) {
         ok(t) => print("text {t.len()}")
-        err(fs.Err.Other(_, why)) => print("other: {why}")
+        err(fs.Err.NotUtf8(p)) => print("not utf8: {p == path}")
         err(_) => print("another error")
     }
     match fs.read_bytes(path) {
@@ -29,7 +29,7 @@ fn main() !fs {
 }
 "#;
 
-const WANT: &str = "other: not valid UTF-8\nbytes 6 255 200\ntext 5 héllo\n";
+const WANT: &str = "not utf8: true\nbytes 6 255 200\ntext 5 héllo\n";
 
 #[test]
 fn a_file_that_is_not_utf8_is_an_error_not_a_str() {
