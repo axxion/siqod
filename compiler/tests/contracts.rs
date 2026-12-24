@@ -1878,7 +1878,7 @@ fn the_warnings_about_empty_contracts_see_these_too() {
 /// A `?` is a way out of the function wherever it is written: a promise that only holds on the other way keeps its test.
 #[test]
 fn a_question_mark_anywhere_in_a_statement_is_a_way_out() {
-    const PRE: &str = "struct P {\n    v: Int\n}\nfn parse(x: Int) -> Res[Int, Str] {\n    if x == 0 {\n        return err(\"bad\")\n    }\n    ok(x)\n}\nfn show(x: Int) {\n    print(x)\n}\n";
+    const PRE: &str = "struct P {\n    v: Int\n}\nfn parse(x: Int) -> Res[Int, Str] {\n    if x == 0 {\n        return err(\"bad\")\n    }\n    ok(x)\n}\nfn show(x: Int) {\n    print(x)\n}\nfn noop(_u: ()) {}\n";
     for stmt in [
         "xs[0] = parse(a)?",
         "xs[parse(a)?] = 1",
@@ -1893,6 +1893,8 @@ fn a_question_mark_anywhere_in_a_statement_is_a_way_out() {
         "let _q = P { v: parse(a)? }",
         "let _w = xs[parse(a)?]",
         "if a >= 0 {\n        xs[0] = parse(a)?\n    }",
+        // An `if` inside an expression is not stepped through.
+        "noop(if a == 0 {\n        let _z = parse(a)?\n    })",
     ] {
         let src = format!(
             "{PRE}fn f(a: Int) -> Res[Int, Str]\n    requires a >= 0 and a < 1\n    ensures |r| a > 0\n{{\n    var xs = [0, 0]\n    var p = P {{ v: 0 }}\n    {stmt}\n    assert a > 0\n    print(xs.len() + p.v)\n    ok(5)\n}}\nfn main() {{\n    print(f(0).show())\n}}\n"
@@ -1915,5 +1917,27 @@ fn a_clause_that_may_trap_is_not_always_true() {
     ] {
         let src = format!("fn f() -> Int\n    requires {clause}\n{{\n    1\n}}\nfn main() {{\n    print(f())\n}}\n");
         assert_eq!(common::codes(&src).contains(&"W0005".to_string()), always, "{clause}: {:?}", common::codes(&src));
+    }
+}
+
+/// The evaluator does not know the width of a constant: a clause that computes in another type than `Int` is not called true.
+#[test]
+fn sized_arithmetic_is_not_always_true() {
+    for (clause, always) in [("A + A > 100", false), ("(A + A > 100) or true", false), ("B + 1 > 0", true), ("A > 100", true)] {
+        let src = format!("const A: U8 = 200\nconst B = 7\nfn f() -> Int\n    requires {clause}\n{{\n    1\n}}\nfn main() {{\n    print(f())\n}}\n");
+        assert_eq!(common::codes(&src).contains(&"W0005".to_string()), always, "{clause}: {:?}", common::codes(&src));
+    }
+}
+
+/// The `requires` of a call that stands in a place or a value the prover does not follow keeps its test.
+#[test]
+fn a_requires_keeps_its_test_at_a_call_that_is_not_followed() {
+    const PRE: &str = "struct P {\n    v: Int\n}\nfn f(n: Int) -> Int\n    requires n >= 0 and n < 1\n{\n    n\n}\n";
+    for stmt in ["xs[0] = f(k)", "p.v = f(k)", "xs[f(k)] = 1"] {
+        let src = format!("{PRE}fn g(k: Int) {{\n    var xs = [0]\n    var p = P {{ v: 0 }}\n    let _a = f(0)\n    {stmt}\n    print(xs[0] + p.v)\n}}\nfn main() {{\n    g(0 - 1)\n}}\n");
+        let dir = common::program("t.sq", &src);
+        let o = common::siq_in(&dir, &["run", "t.sq"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(o.status == 101 && o.stderr.contains("requires"), "{stmt}: {} {}{}", o.status, o.stdout, o.stderr);
     }
 }

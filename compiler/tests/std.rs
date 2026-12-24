@@ -1044,12 +1044,13 @@ fn a_missing_map_key_traps() {
 
 #[test]
 fn map_index_misuse() {
+    // The maps here are local and not read again, so W0024 comes with the error.
     // A value type that is not a number, `Str` or list cannot be updated in place.
-    assert_eq!(codes("struct P { x: Int }\nfn f(m: Map[Int, P]) {\n    var n = m\n    n[1] += P { x: 1 }\n}\n"), vec!["E0401"]);
-    assert_eq!(codes("fn f() {\n    var m: Map[Int, Int] = Map.new()\n    m[\"a\"] = 1\n}\n"), vec!["E0400"]);
-    assert_eq!(codes("fn f() {\n    var m: Map[Int, Int] = Map.new()\n    m[1] = \"a\"\n}\n"), vec!["E0400"]);
+    assert_eq!(codes("struct P { x: Int }\nfn f(m: Map[Int, P]) {\n    var n = m\n    n[1] += P { x: 1 }\n}\n"), vec!["E0401", "W0024"]);
+    assert_eq!(codes("fn f() {\n    var m: Map[Int, Int] = Map.new()\n    m[\"a\"] = 1\n}\n"), vec!["W0024", "E0400"]);
+    assert_eq!(codes("fn f() {\n    var m: Map[Int, Int] = Map.new()\n    m[1] = \"a\"\n}\n"), vec!["W0024", "E0400"]);
     assert_eq!(codes("fn f(m: Map[Int, Int]) {\n    m[1] = 2\n}\n"), vec!["E0408"]);
-    assert_eq!(codes("fn f() {\n    var m: Map[Int, Opt[Int]] = Map.new()\n    m[1] += some(1)\n}\n"), vec!["E0401"]);
+    assert_eq!(codes("fn f() {\n    var m: Map[Int, Opt[Int]] = Map.new()\n    m[1] += some(1)\n}\n"), vec!["E0401", "W0024"]);
 }
 
 #[test]

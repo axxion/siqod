@@ -255,7 +255,7 @@ pub const CODES: &[(&str, &str)] = &[
     ("E0432", "`?` cannot be used here: the enclosing function does not return `Opt`/`Res`, or the error type cannot be converted. Errors convert automatically into an enum with exactly one variant holding that error type, or through `impl From[E1] for E2`."),
     ("E0433", "`?` mixes `Opt` and `Res`. Convert explicitly: `x.ok_or(error)?` or `x.ok()?`."),
     ("E0434", "`ensures |r|` names the result of a function that returns nothing."),
-    ("E0435", "A contract is violated by constant inputs known at compile time (a call with literal arguments, a struct literal, a derived `default()` that an invariant does not allow, or a `requires` that is always false)."),
+    ("E0435", "A contract is violated by constant inputs known at compile time (a call with literal arguments, a struct literal, or a `requires` that is always false)."),
     ("E0437", "A `Res` value is discarded. Propagate it with `?`, handle it with `match`, or discard it explicitly with `let _ = ...`."),
     ("E0438", "An argument passed through the `...` of a variadic C function must be a number, `Bool`, `Char` or `Ptr[T]`: it is passed by its own type (`F32` as a double, narrower integers widened as C promotes them). Text and other heap values cannot cross; pass `s.to_c()` (a `Ptr[U8]`) or a pointer to a `@layout(c)` struct."),
     ("W0005", "A contract is always true and checks nothing."),

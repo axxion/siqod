@@ -18,6 +18,8 @@ fn a_change_to_a_local_that_is_not_used_again_warns() {
         "    var o = make()\n    o.n = 5",
         "    let o = make()\n    o.n = 5",
         "    var o = make()\n    o.n += 5",
+        "    var p: (Opt[Int], Int) = (none, 0)\n    p.0 = some(5)",
+        "    var os = [some(make())]\n    os[0] = none",
         "    var o = make()\n    o.xs[0] = 5",
         "    var o = make()\n    o.xs[o.xs.len() - 1] = o.n + 1",
         "    var o = make()\n    print(o.n)\n    o.n = 5",
