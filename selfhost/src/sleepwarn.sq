@@ -1,0 +1,167 @@
+// W0025: `time.sleep` where it holds up more than the caller: it stops the thread, not the task, so other tasks do not run meanwhile,
+// and under a `Shared` lock every other user of the value waits too. Reported where the call is written in a function that says
+// `!async`, in a closure given to `spawn` or `task.start`, or in a closure that runs under the lock. A call through a helper, a
+// function value or a closure kept in a local is not followed. Quiet inside `with time = ..` (the sleep moves a fake clock) and in
+// a closure that runs on a thread of the system (`task.spawn_thread`, `JobPool.submit`, the data-parallel helpers).
+use pkg.ast
+use pkg.diag
+use pkg.resolver
+use pkg.stdlink
+use pkg.typeck
+use pkg.types
+/// The findings over the first `nuser` items of the program.
+pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+var found:List[diag.Diag]=[]
+for i in 0..nuser{
+match ck.cx.items[i].kind{
+Fn(f)=>function(ck,f,mut found)
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>function(ck,f,mut found)
+_=>{}
+}
+}
+}
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>function(ck,f,mut found)
+_=>{}
+}
+}
+}
+Test(t)=>body(ck,t.body,false,mut found)
+_=>{}
+}
+}
+found
+}
+fn function(ck:typeck.Ck,f:ast.FnDecl,mut found:List[diag.Diag]){
+match f.body{
+some(b)=>body(ck,b,f.effects.any(|e|e.name=="async"),mut found)
+none=>{}
+}
+}
+fn body(ck:typeck.Ck,b:ast.Block,waits:Bool,mut found:List[diag.Diag]){
+var sleeps:List[ast.Span]=[]
+// The closures that run under a lock, as tasks, and on threads of the system; the blocks with a fake clock.
+var locked:List[ast.Span]=[]
+var tasks:List[ast.Span]=[]
+var threads:List[ast.Span]=[]
+var faked:List[ast.Span]=[]
+for e in ast.walk_block(b,[]){
+match e.kind{
+Call{callee,args}=>{
+if std_fn(ck,callee)=="time.sleep"{
+sleeps.push(e.span)
+}
+let kind=closure_runs(ck,callee)
+if kind!=""{
+for a in args{
+match a.expr.kind{
+Closure{..}=>{
+if kind=="lock"{
+locked.push(a.expr.span)
+}else if kind=="task"{
+tasks.push(a.expr.span)
+}else{
+threads.push(a.expr.span)
+}
+}
+_=>{}
+}
+}
+}
+}
+With{name,body,..}=>{
+match ck.uses.get(name.span.lo){
+some(Import(m))=>{
+if stdlink.use_module(ck.cx.items[m])=="time"{
+faked.push(body.span)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+for s in sleeps{
+if faked.any(|x|inside(x,s)){
+continue
+}
+if locked.any(|x|inside(x,s)){
+var d=diag.warning("W0025",s.lo,s.hi,"`time.sleep` while the lock of a `Shared` value is held: every other user of the value waits for it")
+d.note("sleep outside the lock: take what is needed out, sleep, then lock again")
+found.push(d)
+}else if(waits or tasks.any(|x|inside(x,s)))and not threads.any(|x|inside(x,s)){
+var d=diag.warning("W0025",s.lo,s.hi,"`time.sleep` stops the thread, so no other task runs on it meanwhile")
+d.note("`task.sleep(ms)` of `std.task` waits and lets the other tasks run; keep `time.sleep` where stopping them is meant")
+found.push(d)
+}
+}
+}
+fn inside(outer:ast.Span,s:ast.Span)->Bool{
+s.lo>=outer.lo and s.hi<=outer.hi
+}
+// The name of the library function that `callee` names (`time.sleep`, by what it resolved to), or "".
+fn std_fn(ck:typeck.Ck,callee:ast.Expr)->Str{
+let at=match callee.kind{
+Field{name,..}=>name.span.lo
+Index{base,..}=>match base.kind{
+Field{name,..}=>name.span.lo
+_=>-1
+}
+_=>-1
+}
+match ck.uses.get(at){
+some(Item(i))=>{
+if ast.item_pkg(ck.cx.items[i])!="std"{
+return ""
+}
+match ck.cx.items[i].kind{
+Fn(f)=>f.name.name
+_=>""
+}
+}
+_=>""
+}
+}
+// How a closure written as an argument of `callee` runs: "lock" (under a `Shared` lock), "task", "thread" or "".
+fn closure_runs(ck:typeck.Ck,callee:ast.Expr)->Str{
+let f=std_fn(ck,callee)
+if f=="task.start"{
+return"task"
+}
+if f=="task.sys_thread"or f=="task.spawn_thread"or f.starts_with("task.par"){
+return"thread"
+}
+match ck.method_targets.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(t)=>match t.origin{
+OImpl(i)=>match ck.cx.impls[i].target{
+TBuiltin(b,_)=>{
+if b==types.BuiltinTy.Shared and["read","update","modify","lock","update_owned"].contains(t.name){
+"lock"
+}else if t.name.starts_with("par_"){
+"thread"
+}else{
+""
+}
+}
+TAdt(id,_)=>{
+if ck.cx.adts[id].name=="task.Scope"and t.name=="spawn"{
+"task"
+}else if ck.cx.adts[id].name=="task.JobPool"and t.name=="submit"{
+"thread"
+}else{
+""
+}
+}
+_=>""
+}
+OTrait(_)=>""
+}
+none=>""
+}
+}
