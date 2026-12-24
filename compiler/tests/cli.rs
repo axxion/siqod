@@ -1082,7 +1082,7 @@ fn show<T>(x: T) -> Str {
     \"x\"
 }
 fn main() {
-    print(\"{parse(\"a\").unwrap()}\")
+    print(\"{parse(\"a\").unwrap()} {pick(none)} {show(1)}\")
 }
 "),
         ("generic_impl.sq", "struct Pair[K, V] {

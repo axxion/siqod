@@ -131,6 +131,11 @@ pub const_decls:Map[Str,ast.Expr]
 pub bail:Bool
 // The structs whose private fields were reported (E0216): once each, with the fix for all their fields.
 pub private_seen:List[Int]
+// The locals that hold text from outside the program (W0022).
+pub outside:Set[Int]
+// The number of function contexts at the `defer` being checked (-1: none): a `?` at that level would leave a function
+// that is already leaving.
+pub defer_at:Int
 // Literals that are the other kind of one character: the start of a `"x"` or `'x'` -> its end and the spelling of the other.
 pub char_lits:Map[Int,(Int,Str)]
 // Variables made for what the checker does not type (an associated function of a generic type written `Ptr[U16].from_addr(a)`):
@@ -560,7 +565,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -999,7 +1004,10 @@ fn err_suggest(mut self,code:Str,span:ast.Span,msg:Str,name:Str,cands:List[Str])
 var d=diag.error(code,span.lo,span.hi,msg)
 match resolver.suggest(name,cands){
 some(sg)=>d.guess_fix(span.lo,span.hi,sg)
+none=>match resolver.other_name_note(name,cands){
+some(n)=>d.note(n)
 none=>{}
+}
 }
 self.cx.findings.push(d)
 }
@@ -1808,8 +1816,12 @@ self.record(e,t)
 Match{scrutinee,arms}=>{
 let st=self.check_expr(scrutinee,none)
 var all_never=not arms.is_empty()
+let from_outside=self.outside_text(scrutinee)
 for arm in arms{
 self.check_pat(arm.pat,st)
+if from_outside{
+self.outside_pat(arm.pat)
+}
 match arm.guard{
 some(g)=>{
 let _t=self.check_expr(g,some(types.Ty.TBool))
@@ -1856,24 +1868,46 @@ var swallow:Opt[(types.Ty,Str)]=none
 match callee.kind{
 Field{base,name}=>{
 if name.name=="ok"or name.name=="unwrap_or"{
-match self.expr_types.get(key(base.span.lo,base.span.hi)){
-some(bt)=>swallow=some((bt,name.name))
+// `r.ok().unwrap_or(x)`: the `Res` is the receiver of the first of these calls.
+var at=base
+var first=name.name
+while true{
+match at.kind{
+Call{callee:inner,..}=>match inner.kind{
+Field{base:b,name:n}=>{
+if n.name!="ok"and n.name!="unwrap_or"{
+break
+}
+at=b
+first=n.name
+}
+_=>break
+}
+_=>break
+}
+}
+match self.expr_types.get(key(at.span.lo,at.span.hi)){
+some(bt)=>swallow=some((bt,first))
 none=>{}
 }
 }
 }
 _=>{}
 }
-self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret(),swallow))
+self.pending.push(Pending.PDiscarded(t,e.span,self.leaving_ret(),swallow))
 t
 }
 _=>{
 let t=self.check_expr(e,none)
 // A value that is thrown away is dropped (6.1k); only a `Res` is reported (E0437), by `PDiscarded`.
-self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret(),none))
+self.pending.push(Pending.PDiscarded(t,e.span,self.leaving_ret(),none))
 t
 }
 }
+}
+// The return type a discarded `Res` may be propagated to with `?`: none inside a `defer`.
+fn leaving_ret(mut self)->types.Ty{
+if self.defer_at==self.fcx.len(){types.Ty.TUnit}else{self.cur_ret()}
 }
 // The local declared at `lo`, or -1.
 fn local_at(self,lo:Int)->Int{
@@ -2030,6 +2064,9 @@ some(d)=>t=d
 none=>{}
 }
 self.check_pat(pat,t)
+if self.outside_text(init){
+self.outside_pat(pat)
+}
 match pat.kind{
 Bind(id)=>self.note_unused_init(id,init)
 _=>{}
@@ -2161,7 +2198,10 @@ none=>self.oblige(pt,"Default",place.span)
 }
 }
 Defer(e)=>{
-let _t=self.check_expr(e,none)
+let saved=self.defer_at
+self.defer_at=self.fcx.len()
+let _t=self.check_discarded(e,false)
+self.defer_at=saved
 }
 Assert{cond,msg}=>{
 let _t=self.check_expr(cond,some(types.Ty.TBool))
@@ -2434,6 +2474,7 @@ var defs:List[types.FieldDef]=[]
 var map:Map[Str,types.Ty]=Map.new()
 var found=false
 var owner=last.name
+var from=-1
 // Plain struct pattern (`Point { x, y }`) or struct variant (`Rect { w, h }`).
 if path.len()==1 and self.cx.adt_by_name.contains(last.name){
 let id=self.cx.adt_by_name.get(last.name).unwrap_or(0)
@@ -2444,6 +2485,7 @@ self.mismatch(p.span,expected,fa.0)
 defs=sfs
 map=fa.1
 found=true
+from=id
 }
 EnumKind(_)=>{}
 }
@@ -2456,6 +2498,7 @@ EnumKind(vs)=>{
 defs=vs[pv.v].fields
 map=pv.map
 owner=vs[pv.v].name
+from=pv.id
 }
 StructKind(_)=>return
 }
@@ -2474,6 +2517,12 @@ return
 for f in fields{
 let n=f.0
 var ft=types.Ty.TError
+match field_named(defs,n.name){
+some(d)=>if not d.public and from>=0 and self.foreign_adt(from){
+self.report_private(from,n.span,"field `{n.name}` of `{owner}` is private to its module","")
+}
+none=>{}
+}
 match field_named(defs,n.name){
 some(d)=>ft=subst_map(d.ty,map)
 none=>self.err_suggest("E0403",n.span,"`{owner}` has no field `{n.name}`",n.name,defs.map(|x|x.name))
@@ -2965,6 +3014,9 @@ types.Ty.TError
 }
 }
 Try(inner)=>{
+if self.defer_at==self.fcx.len(){
+self.err("E0432",e.span.lo,e.span.hi,"`?` cannot be used in a `defer`: the function is already leaving; handle the error with `match`")
+}
 let t0=self.check_expr(inner,none)
 let t=self.shallow(t0)
 let ret=self.cur_ret()
@@ -3031,8 +3083,12 @@ some(x)=>x
 none=>self.fresh()
 }
 var all_never=not arms.is_empty()
+let from_outside=self.outside_text(scrutinee)
 for arm in arms{
 self.check_pat(arm.pat,st)
+if from_outside{
+self.outside_pat(arm.pat)
+}
 match arm.guard{
 some(g)=>{
 let _t=self.check_expr(g,some(types.Ty.TBool))
@@ -3055,6 +3111,9 @@ For{pat,iter,body}=>{
 let it=self.check_expr(iter,none)
 let elem=self.elem_type(iter,it)
 self.check_pat(pat,elem)
+if self.outside_text(iter){
+self.outside_pat(pat)
+}
 self.pending.push(Pending.PIrrefutable(elem,pat,"`for`"))
 let c=self.cur()
 self.fcx[c].loops.push(none)
@@ -4043,6 +4102,7 @@ match callee.kind{
 Field{base,name}=>{
 if name.name=="int"and args.is_empty(){
 self.int_of_literal(e,callee,base)
+self.int_of_outside(e,callee,base)
 }
 }
 _=>{}
@@ -5315,6 +5375,10 @@ let shown=self.show(pt)
 d.note("methods of a generic parameter come from its bounds, e.g. `[{shown}: Show]`")
 }
 none=>{
+match resolver.other_name_note(name.name,cands){
+some(n)=>d.note(n)
+none=>{}
+}
 self.member_hint(mut d,what,name.name,cands)
 }
 }
@@ -5590,6 +5654,9 @@ match self.cx.adts[id].kind{
 EnumKind(vs)=>{
 let v=vs[vi]
 if v.named{
+if v.fields.any(|f|not f.public)and self.foreign_adt(id){
+self.report_private(id,ty.span,"`{en}.{name.name}` has private fields; it can only be built in its own module","; use the module's functions to make one")
+}
 let fa=self.fresh_adt(id)
 return some(Target{t:fa.0,defs:v.fields,owner:"{en}.{name.name}",map:fa.1})
 }
@@ -6430,12 +6497,9 @@ continue
 }
 match im.trait_{
 some(n)=>{
-if self.trait_implies(n,tr)and not mixed_impl(im)and self.target_may_match(im.target,t)and self.impl_bounds_hold(im,t){
-// An `impl` of a sub-trait is no `Json` or `Default` of the type: those it needs by their own rules. An `impl Json`
-// has no code, the value is built field by field: it holds where the declaring package may build every field.
-if (tr=="Json"or tr=="Default")and n!=tr{
-continue
-}
+// An `impl` of a sub-trait is no `impl` of its supertraits (`check_impl` asks for them). An `impl Json` has no
+// code, the value is built field by field: it holds where the declaring package may build every field.
+if n==tr and not mixed_impl(im)and self.target_may_match(im.target,t)and self.impl_bounds_hold(im,t){
 if n!="Default"and self.trait_implies(n,"Default")and self.implements(t,"Default")!=some(true){
 continue
 }
@@ -6482,7 +6546,7 @@ return false
 }
 match self.cx.adts[id].kind{
 StructKind(fs)=>fs.any(|f|not f.public)
-EnumKind(_)=>false
+EnumKind(vs)=>vs.any(|v|v.fields.any(|f|not f.public))
 }
 }
 // The first type held by value in `t` that only its own package may build (`Array.zeroed` and a `Json` or `Default` of `t` would
@@ -6591,7 +6655,7 @@ for i in self.cx.impls_for(hd){
 let im=self.cx.impls[i]
 match im.trait_{
 some(n)=>{
-if self.trait_implies(n,tr)and not mixed_impl(im)and self.target_may_match(im.target,t)and self.impl_bounds_hold(im,t){
+if n==tr and not mixed_impl(im)and self.target_may_match(im.target,t)and self.impl_bounds_hold(im,t){
 if n!="Json"and self.trait_implies(n,"Json")and self.builtin_impl(t,"Json")!=some(true){
 continue
 }
@@ -9361,6 +9425,30 @@ _=>{}
 }
 }
 self.consts_in_scope=outer_consts
+self.require_supertraits(idx,self_ty,im.target.span,impl_bounds)
+}
+// `impl Sub for T` with `trait Sub: Base` needs `T` to implement `Base` (by an `impl`, a derive or the language): E0428,
+// judged with the bounds of the `impl`.
+fn require_supertraits(mut self,idx:Int,self_ty:types.Ty,span:ast.Span,bounds:Map[Str,List[Str]]){
+var name=""
+for d in self.cx.impls{
+if d.item==idx{
+name=d.trait_.unwrap_or("")
+}
+}
+match self.cx.traits.get(name){
+some(def)=>{
+let trn=resolver.plain_name(name)
+for st in def.supertraits{
+let note="`{trn}` has the supertrait `{resolver.plain_name(st)}`: a type needs that one to implement `{trn}`"
+// Judged here, not with the calls: the error stands at the `impl`, the one that must change.
+self.late_b=bounds
+self.judge_obl((self_ty,st,span,note))
+self.late_b=Map.new()
+}
+}
+none=>{}
+}
 }
 }
 // ------------------------------------------------------------ closures that change an outer variable (6.1k)
@@ -9735,6 +9823,207 @@ let _p=self.byref.insert(k,ls)
 }
 self.cap_changes=[]
 self.closure_calls=[]
+self.unused_functions()
+}
+}
+// ------------------------------------------------------------ W0021, W0022
+impl Ck{
+// W0021: a private function of the program that nothing reachable names. Reachable from: whatever is no private function
+// (a `pub` item, a `test`, an `impl`, a constant, ...), `main`, and a function with an attribute. A file that has no
+// `main`, `pub` function or `test` is a fragment: nothing is said.
+fn unused_functions(mut self){
+if self.resolve_errors or self.cx.findings.any(|f|not f.warning){
+return
+}
+var rooted=false
+var candidates:Map[Int,Bool]=Map.new()
+var spans:List[(Int,Int,Int)]=[]
+let limit=self.src.byte_len()
+for i in 0..self.cx.items.len(){
+let item=self.cx.items[i]
+if item.span.lo>=limit{
+continue
+}
+spans.push((item.span.lo,item.span.hi,i))
+match item.kind{
+Fn(f)=>{
+let name=resolver.plain_name(f.name.name)
+if name=="main"or item.vis==ast.Vis.Pub or not item.attrs.all(|a|a.name.name.starts_with("pkg:")){
+rooted=true
+}else if item.vis==ast.Vis.Private and ast.item_pkg(item)==""and not name.starts_with("_"){
+let _p=candidates.insert(i,true)
+}
+}
+Test(_)=>rooted=true
+_=>{}
+}
+}
+if not rooted or candidates.is_empty(){
+return
+}
+spans.sort()
+var edges:Map[Int,List[Int]]=Map.new()
+var live:List[Int]=[]
+// The text of `asm(..)` names what it calls (`call handler`): the resolver does not see it.
+let in_asm=self.asm_words()
+for i in candidates.keys(){
+match self.cx.items[i].kind{
+Fn(f)=>if in_asm.contains(resolver.plain_name(f.name.name)){
+live.push(i)
+}
+_=>{}
+}
+}
+for u in self.uses.entries(){
+let to=match u.1{
+Item(j)=>j
+_=>continue
+}
+if not candidates.contains(to){
+continue
+}
+// The item whose text holds the use: the last one that starts at or before it.
+var lo=0
+var hi=spans.len()
+while lo<hi{
+let mid=(lo+hi)/2
+if spans[mid].0<=u.0{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+let from=if lo>0 and u.0<spans[lo-1].1{spans[lo-1].2}else{-1}
+if from>=0 and candidates.contains(from){
+var out=edges.get(from).unwrap_or([])
+out.push(to)
+let _p=edges.insert(from,out)
+}else{
+live.push(to)
+}
+}
+var reached:Set[Int]=Set.new()
+while not live.is_empty(){
+let at=live.pop().unwrap_or(-1)
+if reached.contains(at){
+continue
+}
+let _new=reached.insert(at)
+for n in edges.get(at).unwrap_or([]){
+live.push(n)
+}
+}
+for i in candidates.keys().sorted(){
+if reached.contains(i){
+continue
+}
+match self.cx.items[i].kind{
+Fn(f)=>{
+let name=resolver.plain_name(f.name.name)
+var d=diag.warning("W0021",f.name.span.lo,f.name.span.hi,"private function `{name}` is never used")
+d.note("remove it, make it `pub`, or name it `_{name}` to keep it")
+self.cx.findings.push(d)
+}
+_=>{}
+}
+}
+}
+// The words of the lines of the program that hold an `asm(`.
+fn asm_words(self)->Set[Str]{
+var out:Set[Str]=Set.new()
+let text=self.src
+if not text.contains("asm("){
+return out
+}
+for line in text.split("\n"){
+if not line.contains("asm("){
+continue
+}
+var word=""
+for c in line.chars(){
+if c=='_'or c.is_alpha()or c.is_digit(){
+word+="{c}"
+}else if not word.is_empty(){
+let _new=out.insert(word)
+word=""
+}
+}
+if not word.is_empty(){
+let _new=out.insert(word)
+}
+}
+out
+}
+// The text of `e` comes from outside the program: the arguments, the environment, the input or a file, directly or
+// through a local, an element, a part or an `unwrap` of one.
+fn outside_text(self,e:ast.Expr)->Bool{
+match e.kind{
+Ident(_)=>match self.local_id(e.span.lo){
+some(l)=>self.outside.contains(l)
+none=>false
+}
+Index{base,..}=>self.outside_text(base)
+TupleField{base,..}=>self.outside_text(base)
+Try(x)=>self.outside_text(x)
+Call{callee,..}=>match callee.kind{
+Field{base,name}=>{
+match self.uses.get(name.span.lo){
+some(Item(j))=>{
+let module=self.cx.items[j].origin.unwrap_or("")
+let call=name.name
+return (module=="env"and(call=="args"or call=="get"))or(module=="io"and(call=="read_line"or call=="read_all"or call=="lines"))or(module=="fs"and call=="read_text")
+}
+_=>{}
+}
+["trim","trim_start","trim_end","split","lines","words","split_once","lower","upper","get","unwrap","unwrap_or","expect","first","last","replace"].contains(name.name)and self.outside_text(base)
+}
+_=>false
+}
+_=>false
+}
+}
+// The names a pattern binds hold outside text.
+fn outside_pat(mut self,p:ast.Pat){
+match p.kind{
+Bind(id)=>match self.local_id(id.span.lo){
+some(l)=>{let _new=self.outside.insert(l)}
+none=>{}
+}
+Tuple(ps)=>{
+for q in ps{
+self.outside_pat(q)
+}
+}
+Variant{args,..}=>{
+for q in args{
+self.outside_pat(q)
+}
+}
+_=>{}
+}
+}
+// W0022: `.int()` of text from outside reads what is no number as 0. No patch: the right answer for bad input is the
+// writer's choice.
+fn int_of_outside(mut self,e:ast.Expr,callee:ast.Expr,base:ast.Expr){
+if ast.plain_text(base).is_some()or e.span.lo>=self.src.byte_len()or not self.outside_text(base){
+return
+}
+match self.method_targets.get(key(callee.span.lo,callee.span.hi)){
+some(mt)=>match mt.origin{
+OImpl(_)=>{}
+OTrait(_)=>return
+}
+none=>return
+}
+match self.expr_types.get(key(base.span.lo,base.span.hi)){
+some(t)=>if self.shallow(t)!=types.Ty.TStr{
+return
+}
+none=>return
+}
+var w=diag.warning("W0022",e.span.lo,e.span.hi,"this text comes from outside the program, and `.int()` reads text that is no number as 0")
+w.note("read it with `parse_int()` (an `Opt`: say what bad input does) or `int_or(d)` (the value you choose for it)")
+self.cx.findings.push(w)
 }
 }
 /// What the checker infers for a file, in the line format of `siq typeck`, plus `S lo hi` for each

@@ -91,3 +91,24 @@ fn an_ambiguous_conversion_says_so() {
     assert_eq!(common::codes(&fixed), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A deferred expression is thrown away at the end of its block: the same reports as for a statement.
+#[test]
+fn a_deferred_res_is_reported() {
+    let src = format!("{SAVE}fn main() {{\n    defer save()\n    defer save().ok()\n    defer save().ok().unwrap_or(())\n    save().ok().unwrap_or(())\n    print(\"x\")\n}}\n");
+    assert_eq!(common::codes(&src), ["E0437", "W0020", "W0020", "W0020"]);
+    let src = format!("{SAVE}fn main() {{\n    defer {{\n        save()\n    }}\n    defer print(\"bye\")\n    let _ = 1\n}}\n");
+    assert_eq!(common::codes(&src), ["E0437"]);
+}
+
+/// `?` cannot leave a function from a `defer`, so `siq fix` offers no `?` there.
+#[test]
+fn a_deferred_res_is_not_given_the_question_mark() {
+    let src = format!("{SAVE}fn run() -> Res[(), Str] {{\n    defer save()\n    ok(())\n}}\n\nfn main() {{\n    print(run().is_ok())\n}}\n");
+    let dir = common::program("t.sq", &src);
+    common::siq_in(&dir, &["fix", "--all", "t.sq"]);
+    let after = std::fs::read_to_string(dir.join("t.sq")).unwrap();
+    assert!(!after.contains("save()?") && !after.contains("let _"), "{after}");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(common::codes(&src.replace("defer save()", "defer save()?")), ["E0432"]);
+}
