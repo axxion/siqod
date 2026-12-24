@@ -66,7 +66,7 @@ fn new_sock(fd:Int,fake:Bool)->Shared[net.Sock]{
 net.new_sock_own(fd,fake,0,none)
 }
 fn new_conn_own(fd:Int,fake:Bool,owner:Int,tok:Opt[Shared[Int]])->net.Conn{
-net.Conn{sock:net.new_sock_own(fd,fake,owner,tok),limit:0,rest:Shared.new(Bytes.of([])),stop:none,stop_at:0}
+net.Conn{sock:net.new_sock_own(fd,fake,owner,tok),limit:0,rest:Shared.new(net.Rest{data:Bytes.of([]),seen:0}),stop:none,stop_at:0}
 }
 fn new_conn(fd:Int,fake:Bool)->net.Conn{
 net.new_conn_own(fd,fake,0,none)
@@ -81,13 +81,21 @@ net.new_listener_own(fd,fake,0,none)
 fn sock_id(s:Shared[net.Sock])->Int{
 task.sys_cell_id(s)
 }
-/// A TCP connection.
+// What a connection has received past the last line `read_line` gave, and how much of it was looked at and has no newline.
+struct Rest{
+data:Bytes
+seen:Int
+}
+/// A TCP connection. Copies are the same connection. Tasks may share one: every call is safe from any thread, and `read_line` gives each line whole and
+/// to one of its callers, in the order received (a line that came with another one goes to the next call: a task already waiting is not woken for
+/// it). Nothing else is kept in order between tasks: `read` and `read_bytes` give whatever arrived to whichever asks first, and the bytes of two
+/// writes that run at the same time can be mixed when the socket cannot take all of one at once (let one task write, and send it the others' data).
 pub struct Conn{
 priv sock:Shared[net.Sock]
 /// Milliseconds a read or write may wait (0: no limit).
 priv limit:Int
 /// What `read_line` has read past the last line (shared by the copies of the connection).
-priv rest:Shared[Bytes]
+priv rest:Shared[net.Rest]
 /// A server's flag (`with_stop`): a read that has to wait fails with `Timeout` once the flag is at least `stop_at`, and does not wait.
 priv stop:Opt[Atomic[Int]]
 priv stop_at:Int
@@ -488,9 +496,14 @@ ok(())
 }
 /// The bytes that arrived next, as they are (`read` gives text); empty once the peer has closed its side.
 pub fn read_bytes(self)->Res[Bytes,net.Err]!net{
+self.receive(none)
+}
+// `read_bytes`; with `keep`, the bytes are also added to it in the hold that takes them from the socket, so that two tasks reading lines
+// cannot add them out of order.
+fn receive(self,keep:Opt[Shared[net.Rest]])->Res[Bytes,net.Err]!net{
 let st=self.sock.read(|s|s)
 if st.fake{
-return net.fake_read(st.handle,st.owner,net.deadline(self.limit),self.stop,self.stop_at)
+return net.fake_read(st.handle,st.owner,net.deadline(self.limit),self.stop,self.stop_at,keep)
 }
 if st.closed{
 return err(net.Err.Other(9))
@@ -499,6 +512,9 @@ let until=net.deadline(self.limit)
 loop{
 let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0,Bytes.of([]))}else{
 let(n,data)=net.sys_read_bytes(s.handle,16000)
+if n>0{
+net.keep_bytes(keep,data)
+}
 (0,n,data)
 })
 if r.0==1{
@@ -524,34 +540,42 @@ net.wait_sock(self.sock,false,until)?
 /// Honours `with_timeout`: after a `Timeout` the part of the line that came is kept. Mix with `read` only when
 /// nothing is pending.
 pub fn read_line(self)->Res[Opt[Str],net.Err]!net{
-var buf=self.rest.get()
-var from=0
+var ended=false
 loop{
-var i=from
-while i<buf.len()and buf[i]!=10{
-i+=1
+let(found,line)=self.take_line(ended)
+if found{
+return ok(some(net.line_text(line)))
 }
-if i<buf.len(){
-self.rest.set(buf[i+1..buf.len()])
-return ok(some(net.line_text(buf[0..i])))
-}
-from=buf.len()
-let more=match self.read_bytes(){
-ok(m)=>m
-err(e)=>{
-self.rest.set(buf)
-return err(e)
-}
-}
-if more.len()==0{
-self.rest.set(Bytes.of([]))
-if buf.len()==0{
+if ended{
 return ok(none)
 }
-return ok(some(net.line_text(buf)))
+if self.receive(some(self.rest))?.len()==0{
+ended=true
 }
-buf=buf.plus(more)
 }
+}
+// The next line out of what was kept, in one hold; at the end of the stream (`ended`) what is left is the last line.
+fn take_line(self,ended:Bool)->(Bool,Bytes){
+self.rest.lock(|mut r|{
+var i=r.seen
+while i<r.data.len()and r.data[i]!=10{
+i+=1
+}
+if i<r.data.len(){
+let line=r.data[0..i]
+r.data=r.data[i+1..r.data.len()]
+r.seen=0
+(true,line)
+}else if ended and i>0{
+let line=r.data
+r.data=Bytes.of([])
+r.seen=0
+(true,line)
+}else{
+r.seen=i
+(false,Bytes.of([]))
+}
+})
 }
 /// Sends `text` and a newline.
 pub fn write_line(self,text:Str)->Res[(),net.Err]!net{
@@ -922,7 +946,15 @@ net.wake(waiters)
 }
 // What the connection reads next. A route's: the answer to what was written, once; then the end. The end of a pair: what the other
 // end wrote (up to 16000 bytes), waiting for some until `until` (`Timeout`; 0: no limit); the end once the other end closed its side.
-fn fake_read(fd:Int,owner:Int,until:Int,stop:Opt[Atomic[Int]],stop_at:Int)->Res[Bytes,net.Err]!net{
+fn keep_bytes(keep:Opt[Shared[net.Rest]],data:Bytes){
+match keep{
+some(rest)=>rest.lock(|mut r|{
+r.data=r.data.plus(data)
+})
+none=>{}
+}
+}
+fn fake_read(fd:Int,owner:Int,until:Int,stop:Opt[Atomic[Int]],stop_at:Int,keep:Opt[Shared[net.Rest]])->Res[Bytes,net.Err]!net{
 if net.sys_fake()==0{
 return ok(Bytes.of([]))
 }
@@ -954,6 +986,7 @@ let out=p.inbox[0..n]
 p.inbox=p.inbox[n..p.inbox.len()]
 f.conns[k]=p
 net.sys_share(out)
+net.keep_bytes(keep,out)
 net.put(own f)
 return ok(out)
 }
@@ -1010,6 +1043,7 @@ let out=p.ready
 p.ready=Bytes.of([])
 f.conns[k]=p
 net.sys_share(out)
+net.keep_bytes(keep,out)
 net.put(own f)
 return ok(out)
 }
