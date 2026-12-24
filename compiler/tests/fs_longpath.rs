@@ -22,7 +22,7 @@ fn copy(from: &Path, to: &Path) {
 /// The line `one` prints for a whole path of `total` characters.
 fn line(total: usize) -> String {
     format!(
-        "{total}: mkdir=ok write=ok exists=true read=hello size=5 list=1 append=ok atomic=ok then=new copy=ok rename=ok sync_dir=ok dots=new remove=ok gone=true left=1 tree=okfalse\n"
+        "{total}: mkdir=ok write=ok exists=true read=hello size=5 list=1 append=ok atomic=ok then=new mapped=3 copy=ok rename=ok sync_dir=ok dots=new remove=ok gone=true left=1 tree=okfalse\n"
     )
 }
 
