@@ -111,6 +111,22 @@ fn a_call_that_runs_while_another_thread_closes_the_file_never_uses_the_old_hand
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Tasks that share a `File`, a `BufReader` or a `BufWriter`: each byte goes to one of them, whole lines stay whole, no write lands on another.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn tasks_that_share_a_position_neither_repeat_nor_lose_bytes() {
+    let dir = common::scratch("fsh-shared-position");
+    let src = std::fs::read_to_string(common::root().join("compiler/tests/fs_handles/shared_position.sq")).unwrap();
+    std::fs::write(dir.join("shared.sq"), src).unwrap();
+    let exe = dir.join(format!("shared{EXE}"));
+    let o = common::siq_in(&dir, &["build", "shared.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    for threads in ["1", "4", "4", "4", "4"] {
+        assert_eq!(run(&exe, &dir, &[], &[("SIQ_THREADS", threads)]), "done\n", "SIQ_THREADS={threads}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `siq run` builds a program that opens files and runs it (9.541). Held to directories (`siq mcp`) or with `SIQ_RUN_INTERPRETER` the
 /// interpreter keeps the program and has open files too (F-08a): inside the directories they open, outside them the gate refuses the open.
 #[test]

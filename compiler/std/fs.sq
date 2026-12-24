@@ -1885,8 +1885,9 @@ Start(Int)
 Current(Int)
 End(Int)
 }
-/// An open file. Copies are the same open file (one position, one close); the position is for one task at a time: tasks that share a file use `read_at`
-/// and `write_at`, which do not touch it. There is no closing when the last copy goes away: `close()` it, or open it in `with f { }`.
+/// An open file. Copies are the same open file (one position, one close). Tasks may share the position: `read`, `read_exact`, `read_to_end`, `write` and
+/// `seek` each move it in one step, so no two of them get the same bytes and no write lands on another (which task comes first is not fixed; use `read_at`
+/// and `write_at`, which do not touch it, where each task must have its own part). There is no closing when the last copy goes away: `close()` it, or open it in `with f { }`.
 pub struct File{
 priv fd:Shared[fs.FdCell]
 priv path:Str
@@ -2259,15 +2260,22 @@ ok(data)
 }
 /// Up to `count` bytes from the position, which moves past them (empty at the end of the file).
 pub fn read(self,count:Int)->Res[Bytes,fs.Err]!fs{
-let at=self.pos.get()
 var want=count
 if self.mem and want>1 and sim.chance(16){
 // Under `siq test --sim` one read in sixteen is shorter than it could be.
 want=1+sim.pick(want-1)
 }
+loop{
+let at=self.pos.get()
 let data=self.read_at(at,want)?
-self.pos.set(at+data.len())
-ok(data)
+if self.move_pos(at,at+data.len()){
+return ok(data)
+}
+}
+}
+// Moves the position to `to` if it is still `from`: the bytes read at `from` are then given to this caller only.
+fn move_pos(self,from:Int,to:Int)->Bool{
+self.pos.modify(|p|if p==from{(to,true)}else{(p,false)})
 }
 /// Exactly `count` bytes from `offset`, or `Other(path, "unexpected end of file")`.
 pub fn read_exact_at(self,offset:Int,count:Int)->Res[Bytes,fs.Err]!fs{
@@ -2279,20 +2287,31 @@ ok(data)
 }
 /// Exactly `count` bytes from the position, which moves past them; at the end of the file nothing moves and the error is `Other(path, "unexpected end of file")`.
 pub fn read_exact(self,count:Int)->Res[Bytes,fs.Err]!fs{
+loop{
 let at=self.pos.get()
 let data=self.read_exact_at(at,count)?
-self.pos.set(at+count)
-ok(data)
+if self.move_pos(at,at+count){
+return ok(data)
+}
+}
 }
 /// Everything from the position to the end of the file (it takes as much memory as that; use `read` in pieces for big files).
 pub fn read_to_end(self)->Res[Bytes,fs.Err]!fs{
+loop{
+let start=self.pos.get()
+var at=start
 var parts:List[Bytes]=[]
 loop{
-let part=self.read(fs.CHUNK*16)?
+let part=self.read_at(at,fs.CHUNK*16)?
 if part.len()==0{
+break
+}
+at+=part.len()
+parts.push(part)
+}
+if self.move_pos(start,at){
 return ok(Bytes.join_all(parts))
 }
-parts.push(part)
 }
 }
 /// Moves the position and gives the new one, counted from the start. Past the end is fine (a read finds nothing there, a write fills the gap with zeros); before the start is an error.
@@ -2300,7 +2319,13 @@ pub fn seek(self,to:fs.Seek)->Res[Int,fs.Err]!fs{
 let _fd=self.live()?
 let at=match to{
 Start(n)=>n
-Current(d)=>self.pos.get()+d
+Current(d)=>{
+let moved=self.pos.modify(|p|if p+d<0{(p,-1)}else{(p+d,p+d)})
+if moved<0{
+return err(fs.Err.Other(self.path,"seek before the start of the file"))
+}
+return ok(moved)
+}
 End(d)=>self.len()?+d
 }
 if at<0{
@@ -2353,10 +2378,7 @@ let _fd=self.need(6,"the file is not open for writing")?
 if(self.bits&4)!=0{
 return self.mem_change(1,0,data)
 }
-let at=self.pos.get()
-self.write_at(at,data)?
-self.pos.set(at+data.len())
-return ok(())
+return self.write_on(data)
 }
 if(self.bits&4)!=0{
 return self.with_fd(|fd|{
@@ -2366,10 +2388,20 @@ return err(fs.Err.Other(self.path,"the file is not open for writing"))
 fs.done(fs.sys_fpwrite(fd,-1,data),self.path)
 })
 }
-let at=self.pos.get()
-self.write_at(at,data)?
-self.pos.set(at+data.len())
-ok(())
+self.write_on(data)
+}
+// A write at the position: the range is taken before the bytes go out, so that no other task writes there, and given back when the write fails.
+fn write_on(self,data:Bytes)->Res[(),fs.Err]!fs{
+let n=data.len()
+let at=self.pos.modify(|p|(p+n,p))
+let done=self.write_at(at,data)
+match done{
+ok(_)=>{}
+err(_)=>{
+let _back=self.move_pos(at+n,at)
+}
+}
+done
 }
 /// `write` of a text as UTF-8.
 pub fn write_text(self,text:Str)->Res[(),fs.Err]!fs{
@@ -2982,7 +3014,8 @@ fn exit(mut self)!fs{
 let _r=self.close()
 }
 }
-/// A reader that takes a file in pieces and gives lines or bytes from them.
+/// A reader that takes a file in pieces and gives lines or bytes from them. Tasks may share one: each call is done whole before the next, so a line or a
+/// `read_exact` record goes to one task, in one piece.
 pub struct BufReader{
 priv file:fs.File
 priv st:Shared[fs.ReadBuf]
@@ -3003,9 +3036,8 @@ pub fn buf_reader_with(file:fs.File,size:Int)->fs.BufReader{
 fs.BufReader{file:file,st:Shared.new(fs.ReadBuf{data:Bytes.of([]),at:0,eof:false}),cap:if size<1{1}else{size}}
 }
 impl fs.BufReader{
-// Takes the next piece when none is left; whether there is something to give.
-fn fill(self)->Res[Bool,fs.Err]!fs{
-let s=self.st.get()
+// Takes the next piece when none is left; whether there is something to give. `s` is the state under its lock.
+fn fill(self,mut s:fs.ReadBuf)->Res[Bool,fs.Err]!fs{
 if s.at<s.data.len(){
 return ok(true)
 }
@@ -3013,29 +3045,31 @@ if s.eof{
 return ok(false)
 }
 let more=self.file.read(self.cap)?
-self.st.set(fs.ReadBuf{data:more,at:0,eof:more.len()==0})
+s=fs.ReadBuf{data:more,at:0,eof:more.len()==0}
 ok(more.len()>0)
 }
 /// The bytes up to the next `delim` (a byte, 0 to 255; it is dropped) or to the end of the file; `none` when there is nothing left.
 pub fn read_until(self,delim:Int)->Res[Opt[Bytes],fs.Err]!fs{
+self.st.lock(|mut s|self.until(mut s,delim))
+}
+fn until(self,mut s:fs.ReadBuf,delim:Int)->Res[Opt[Bytes],fs.Err]!fs{
 var parts:List[Bytes]=[]
 var any=false
 let one=Bytes.of([delim])
 loop{
-if not self.fill()?{
+if not self.fill(mut s)?{
 return ok(if any{some(Bytes.join_all(parts))}else{none})
 }
 any=true
-let s=self.st.get()
 match s.data.find(one,s.at){
 some(i)=>{
 parts.push(s.data[s.at..i])
-self.st.set(fs.ReadBuf{data:s.data,at:i+1,eof:false})
+s.at=i+1
 return ok(some(Bytes.join_all(parts)))
 }
 none=>{
 parts.push(s.data[s.at..s.data.len()])
-self.st.set(fs.ReadBuf{data:s.data,at:s.data.len(),eof:false})
+s.at=s.data.len()
 }
 }
 }
@@ -3066,21 +3100,25 @@ none=>return ok(out)
 }
 /// Up to `count` bytes (empty at the end of the file), from what is taken or one piece more.
 pub fn read(self,count:Int)->Res[Bytes,fs.Err]!fs{
-if count<=0 or not self.fill()?{
+self.st.lock(|mut s|self.take(mut s,count))
+}
+fn take(self,mut s:fs.ReadBuf,count:Int)->Res[Bytes,fs.Err]!fs{
+if count<=0 or not self.fill(mut s)?{
 return ok(Bytes.of([]))
 }
-let s=self.st.get()
 let left=s.data.len()-s.at
 let n=if count<left{count}else{left}
-self.st.set(fs.ReadBuf{data:s.data,at:s.at+n,eof:false})
-ok(s.data[s.at..s.at+n])
+let at=s.at
+s.at=at+n
+ok(s.data[at..at+n])
 }
 /// Exactly `count` bytes or `Other(path, "unexpected end of file")`.
 pub fn read_exact(self,count:Int)->Res[Bytes,fs.Err]!fs{
+self.st.lock(|mut s|{
 var parts:List[Bytes]=[]
 var have=0
 while have<count{
-let part=self.read(count-have)?
+let part=self.take(mut s,count-have)?
 if part.len()==0{
 return err(fs.Err.Other(self.file.path(),"unexpected end of file"))
 }
@@ -3088,6 +3126,7 @@ parts.push(part)
 have+=part.len()
 }
 ok(Bytes.join_all(parts))
+})
 }
 }
 /// A writer that collects what is written and gives it to the file in larger pieces. Nothing is lost silently: `flush` and `close` say whether the file took it;
@@ -3122,12 +3161,17 @@ self.write(text.to_bytes())
 }
 /// Gives what is held to the file.
 pub fn flush(self)->Res[(),fs.Err]!fs{
-let all=self.parts.modify(|p|([],p))
+// Held until the file has them: two flushes at once must not write a later piece first.
+self.parts.lock(|mut p|{
 self.held.set(0)
-if all.is_empty(){
-return ok(())
+if p.is_empty(){
+ok(())
+}else{
+let all=Bytes.join_all(p)
+p=[]
+self.file.write(all)
 }
-self.file.write(Bytes.join_all(all))
+})
 }
 /// Flushes and closes the file.
 pub fn close(self)->Res[(),fs.Err]!fs{
