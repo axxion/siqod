@@ -237,3 +237,36 @@ fn a_deep_value_is_handed_to_a_thread_on_a_bounded_stack() {
     assert_eq!(o.status.code(), Some(0), "native failed:\n{out}{err}");
     assert_eq!(out, expected(n), "{err}");
 }
+
+/// The derived `eq` and `cmp` of a chain whose link is the last field of its variant go on with it in a loop.
+const COMPARED: &str = r#"
+@derive(Eq, Ord)
+enum L {
+    End
+    Cons(Int, L)
+}
+
+fn build(n: Int, last: Int) -> L {
+    var l = L.Cons(last, L.End)
+    for i in 0..n {
+        l = L.Cons(i, l)
+    }
+    l
+}
+
+fn main() {
+    let a = build({N}, 1)
+    let b = build({N}, 2)
+    print("{a == b} {a == build({N}, 1)} {a.cmp(b)} {b.cmp(a)} {a.cmp(a)}")
+}
+"#;
+
+#[test]
+fn a_million_links_compare_on_a_bounded_stack() {
+    let want = "false true Less Greater Equal\n";
+    let exe = common::build_exe("t", &COMPARED.replace("{N}", "1000000"), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    let o = common::run_exe(&exe, &[]);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    assert_eq!((o.status.code(), common::text(&o.stdout).as_str()), (Some(0), want), "{}", common::text(&o.stderr));
+    assert_eq!(common::interp(&COMPARED.replace("{N}", "1000")).as_deref(), Ok(want));
+}
