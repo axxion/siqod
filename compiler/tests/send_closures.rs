@@ -1,0 +1,37 @@
+//! A closure that captured a value that is not `Send` does not go to another task (`E0466`), also when a function returned it,
+//! a function takes it, a field or a list keeps it, or a branch chose it.
+
+mod common;
+
+const HEAD: &str = "use std.task\nfn mk() -> || -> Int {\n    let p: Ptr[Int] = unsafe { Ptr.alloc(1) }\n    unsafe { p.write(7) }\n    || unsafe { p.read() }\n}\nfn clean() -> || -> Int {\n    || 1\n}\n";
+
+fn spawned(setup: &str, spawn: &str) -> String {
+    format!("{HEAD}fn main() {{\n{setup}    task.scope(|s| {{\n        print({spawn}.join())\n    }})\n}}\n")
+}
+
+fn refused(name: &str, src: &str) {
+    let found = common::codes(src);
+    assert!(found.iter().any(|c| c == "E0466"), "{name}: {found:?}\n{src}");
+}
+
+#[test]
+fn a_closure_that_is_not_send_is_followed_through_values_and_functions() {
+    refused("returned", &spawned("    let f = mk()\n", "s.spawn(f)"));
+    refused("returned, as it is", &spawned("", "s.spawn(mk())"));
+    refused("returned, then captured", &spawned("    let f = mk()\n", "s.spawn(|| f())"));
+    refused("in a field", &format!("struct K {{\n    f: || -> Int\n}}\n{}", spawned("    let k = K { f: mk() }\n", "s.spawn(|| (k.f)())")));
+    refused("assigned to a field", &format!("struct K {{\n    f: || -> Int\n}}\n{}", spawned("    var k = K { f: clean() }\n    k.f = mk()\n", "s.spawn(k.f)")));
+    refused("pushed into a list", &spawned("    var fs: List[|| -> Int] = []\n    fs.push(mk())\n", "s.spawn(fs[0])"));
+    refused("chosen by if", &spawned("    let p: Ptr[Int] = unsafe { Ptr.alloc(1) }\n    let f = if true {\n        || unsafe { p.read() }\n    } else {\n        || 1\n    }\n", "s.spawn(f)"));
+    refused("from a block", &spawned("    let p: Ptr[Int] = unsafe { Ptr.alloc(1) }\n    let f = {\n        || unsafe { p.read() }\n    }\n", "s.spawn(f)"));
+    refused("dirty in one branch, clean in a later one", &spawned("    var f = clean()\n    let a = true\n    if a {\n        f = mk()\n    }\n    if a {\n        f = clean()\n    }\n", "s.spawn(f)"));
+    refused("passed to a function that spawns it", &format!("{HEAD}fn go(f: || -> Int) {{\n    task.scope(|s| {{\n        print(s.spawn(f).join())\n    }})\n}}\nfn main() {{\n    go(mk())\n}}\n"));
+    refused("passed to a function that captures it in a task", &format!("fn go(s: task.Scope, f: || -> Int) -> Int {{\n    s.spawn(|| f() + 1).join()\n}}\n{}", spawned("    let d = mk()\n", "s.spawn(|| go(s, d))")));
+}
+
+/// What stays on its task, and what is made clean again, is accepted.
+#[test]
+fn a_closure_that_is_not_send_is_used_on_its_own_task() {
+    let src = format!("{HEAD}fn go(f: || -> Int) -> Int {{\n    task.scope(|s| s.spawn(f).join())\n}}\nfn here(f: || -> Int) -> Int {{\n    f()\n}}\nfn main() {{\n    var f = mk()\n    print(here(f))\n    f = clean()\n    print(go(f))\n    let d = mk()\n    let n = here(d)\n    let l = [n, 2]\n    task.scope(|s| {{\n        print(s.spawn(|| n + l.len()).join())\n        print(s.spawn(clean()).join())\n    }})\n    var h = mk()\n    print(h())\n    if true {{\n        h = clean()\n        print(go(h))\n    }}\n}}\n");
+    assert_eq!(common::interp(&src), Ok("7\n1\n9\n1\n7\n1\n".to_string()));
+}
