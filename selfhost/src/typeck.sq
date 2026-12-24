@@ -37,7 +37,7 @@ PMethod(ast.Expr,ast.Ident,types.Ty,types.Ty,List[(Int,List[types.Ty])],Str,Opt[
 // `?` on `inner` inside a function returning `ret`.
 PTry(types.Ty,types.Ty,ast.Span)
 // An expression statement whose value is discarded.
-PDiscarded(types.Ty,ast.Span,types.Ty,Bool)
+PDiscarded(types.Ty,ast.Span,types.Ty,Opt[(types.Ty,Str)])
 // An argument passed through the `...` of a variadic C function.
 PVariadic(types.Ty,ast.Span)
 // A `match`: the scrutinee type and its arms.
@@ -290,6 +290,9 @@ U16=>false
 U32=>false
 U64=>false
 }
+}
+fn at_path(here:Str,rest:Str)->Str{
+if rest==""{here}else{"{rest}, inside {here}"}
 }
 pub fn subst_map(t:types.Ty,m:Map[Str,types.Ty])->types.Ty{
 if m.is_empty(){
@@ -1710,9 +1713,9 @@ let last=i+1==n
 match s.kind{
 ExprStmt(e)=>{
 if last{
-ty=if mode==0{self.check_expr(e,expected)}else{self.check_discarded(e,mode==2,true)}
+ty=if mode==0{self.check_expr(e,expected)}else{self.check_discarded(e,mode==2)}
 }else{
-let t=self.check_discarded(e,false,true)
+let t=self.check_discarded(e,false)
 if self.shallow(t)==types.Ty.TNever{
 diverges=true
 }
@@ -1753,6 +1756,29 @@ return types.Ty.TUnit
 }
 ty
 }
+// E0437 for a discarded value of type `ty`; `path` says where in it the `Res` is ("" when it is the value). No patch
+// discards it: only `?`, for a `Res` itself in a function that returns a `Res`.
+fn discarded_res(mut self,ty:types.Ty,path:Str,span:ast.Span,ret0:types.Ty){
+if path!=""{
+let shown=self.show(ty)
+var d=diag.error("E0437",span.lo,span.hi,"this `{shown}` holds a `Res` and is discarded; an error in it would go unnoticed")
+d.note("the `Res` is in {path}: take it out and handle it (`?`, `match`); `let _ = ...` throws the whole value away, with its errors")
+self.cx.findings.push(d)
+return
+}
+let returns_res=match self.zonk(ret0){
+TAdt(r,_)=>r==1
+_=>false
+}
+var d=diag.error("E0437",span.lo,span.hi,"this `Res` is discarded; an error here would go unnoticed")
+if returns_res{
+d.fix(span.hi,span.hi,"?")
+d.note("propagate the error with `?`, or handle it with `match`")
+}else{
+d.note("handle it with `match`, or return a `Res` and use `?`; `let _ = ...` ignores a failure on purpose")
+}
+self.cx.findings.push(d)
+}
 // A loop body or an `if` without `else`: its last expression is a statement like the others.
 fn check_loop_body(mut self,b:ast.Block){
 let _t=self.check_block_d(b,none,1)
@@ -1761,7 +1787,7 @@ let _t=self.check_block_d(b,none,1)
 // branches of an `if`/`else` and the arms of a `match` need not agree on a type (`if c{ m[k]+=1 }else{ m.insert(k,1) }`),
 // and a `Res` that is dropped is still reported (E0437), at the branch that drops it. `strict`: the value must be
 // `()` unless it is the result of a call.
-fn check_discarded(mut self,e:ast.Expr,strict:Bool,fixable:Bool)->types.Ty{
+fn check_discarded(mut self,e:ast.Expr,strict:Bool)->types.Ty{
 let mode=if strict{2}else{1}
 match e.kind{
 If{cond,then,else_}=>{
@@ -1770,7 +1796,7 @@ let tt=self.check_block_d(then,none,mode)
 var t=types.Ty.TUnit
 match else_{
 some(els)=>{
-let et=self.check_discarded(els,strict,fixable)
+let et=self.check_discarded(els,strict)
 if self.shallow(tt)==types.Ty.TNever and self.shallow(et)==types.Ty.TNever{
 t=types.Ty.TNever
 }
@@ -1790,7 +1816,7 @@ let _t=self.check_expr(g,some(types.Ty.TBool))
 }
 none=>{}
 }
-let at=self.check_discarded(arm.body,strict,false)
+let at=self.check_discarded(arm.body,strict)
 if self.shallow(at)!=types.Ty.TNever{
 all_never=false
 }
@@ -1825,16 +1851,102 @@ _=>{}
 }
 let t=self.check_expr(e,if is_asm{some(types.Ty.TUnit)}else{none})
 self.discard_call=-1
-self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret(),fixable))
+// `f().ok()` and `f().unwrap_or(x)` as statements drop the error of a `Res` (W0020).
+var swallow:Opt[(types.Ty,Str)]=none
+match callee.kind{
+Field{base,name}=>{
+if name.name=="ok"or name.name=="unwrap_or"{
+match self.expr_types.get(key(base.span.lo,base.span.hi)){
+some(bt)=>swallow=some((bt,name.name))
+none=>{}
+}
+}
+}
+_=>{}
+}
+self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret(),swallow))
 t
 }
 _=>{
 let t=self.check_expr(e,none)
 // A value that is thrown away is dropped (6.1k); only a `Res` is reported (E0437), by `PDiscarded`.
-self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret(),fixable))
+self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret(),none))
 t
 }
 }
+}
+// Where a value of type `t` holds a `Res` ("" when it is one, none when it holds none): the elements of a list or
+// array, the parts of a tuple, what an `Opt` holds, a field of a struct, a value of an enum variant, at any depth.
+// A function value, a `dyn`, a pointer and a handle (`Shared`, `Ref`, `Weak`, `Atomic`) own no `Res` that dropping
+// them loses.
+fn res_inside(self,t0:types.Ty,depth:Int,mut seen:List[types.Ty])->Opt[Str]{
+let t=self.zonk(t0)
+if depth>16 or seen.contains(t){
+return none
+}
+seen.push(t)
+match t{
+TAdt(id,args)=>{
+if id==1{
+return some("")
+}
+if id==0{
+if not args.is_empty(){
+match self.res_inside(args[0],depth+1,mut seen){
+some(p)=>return some(at_path("what the `Opt` holds",p))
+none=>{}
+}
+}
+return none
+}
+let map=self.adt_map(id,args)
+let owner=self.cx.adts[id].name
+match self.cx.adts[id].kind{
+StructKind(fields)=>{
+for f in fields{
+match self.res_inside(subst_map(f.ty,map),depth+1,mut seen){
+some(p)=>return some(at_path("field `{f.name}` of `{owner}`",p))
+none=>{}
+}
+}
+}
+EnumKind(vs)=>{
+for v in vs{
+for f in v.fields{
+match self.res_inside(subst_map(f.ty,map),depth+1,mut seen){
+some(p)=>return some(at_path("variant `{v.name}` of `{owner}`",p))
+none=>{}
+}
+}
+}
+}
+}
+}
+TTuple(ts)=>{
+for i in 0..ts.len(){
+match self.res_inside(ts[i],depth+1,mut seen){
+some(p)=>return some(at_path("element {i} of the tuple",p))
+none=>{}
+}
+}
+}
+TBuiltin(b,ts)=>{
+match b{
+List=>{}
+Array=>{}
+Slice=>{}
+_=>return none
+}
+for x in ts{
+match self.res_inside(x,depth+1,mut seen){
+some(p)=>return some(at_path("the elements",p))
+none=>{}
+}
+}
+}
+_=>{}
+}
+none
 }
 fn check_stmt(mut self,s:ast.Stmt){
 match s.kind{
@@ -7230,7 +7342,7 @@ cap_from=params[0].name.span.lo
 self.fcx.push(FnCtx{ret:rt,loops:[],self_ty:outer_self,self_mutable:false,env:self.cur_env(),bounds:outer_bounds,obligations:[],cap_from:cap_from,ckey:body.span.lo})
 // A closure that must give `()` drops what its body gives (6.1k): `xs.for_each(|x| m.insert(x, 1))`.
 if ret.is_none()and exp_ret.is_some()and self.shallow(rt)==types.Ty.TUnit{
-let _b=self.check_discarded(body,false,false)
+let _b=self.check_discarded(body,false)
 }else{
 let bt=self.check_expr(body,some(rt))
 if self.shallow(bt)==types.Ty.TNever{
@@ -7348,6 +7460,7 @@ let _c=self.try_convs.insert(key(span.lo,span.hi),(0,0,0))
 return
 }
 // Automatic wrapping: the target error enum has exactly one variant holding exactly `e1`.
+var holding:List[Str]=[]
 match e2{
 TAdt(eid,eargs)=>{
 match self.cx.adts[eid].kind{
@@ -7360,6 +7473,7 @@ let v=vs[vi]
 if not v.named and v.fields.len()==1 and subst_map(v.fields[0].ty,map)==e1{
 hits+=1
 hit_vi=vi
+holding.push(v.name)
 }
 }
 if hits==1{
@@ -7393,7 +7507,12 @@ return
 let a=self.cx.show(e1)
 let b=self.cx.show(e2)
 var d=diag.error("E0432",span.lo,span.hi,"`?` cannot convert error `{a}` into `{b}`")
+if holding.len()>1{
+let names=holding.map(|v|"`{v}`").join(", ")
+d.note("more than one variant of `{b}` holds `{a}` ({names}), so `?` cannot choose: name one (`.map_err(|e| {b}.{holding[0]}(e))?`), or implement `From[{a}] for {b}`")
+}else{
 d.note("add a variant holding it to `{b}` (e.g. `Wrapped({a})`), or implement `From[{a}] for {b}`")
+}
 self.cx.findings.push(d)
 }
 // An arm that is a lower-case name matches every value. One letter (or only the case) away from a variant of the scrutinee's
@@ -7804,29 +7923,28 @@ self.unwrap_note(e,t)
 }
 }
 }
-PDiscarded(ty0,span,ret0,fixable)=>{
+PDiscarded(ty0,span,ret0,swallow)=>{
 let ty=self.zonk(ty0)
-match ty{
+var seen:List[types.Ty]=[]
+match self.res_inside(ty,0,mut seen){
+some(path)=>self.discarded_res(ty,path,span,ret0)
+none=>{
+match swallow{
+some(sw)=>{
+match self.zonk(sw.0){
 TAdt(id,_)=>{
 if id==1{
-let returns_res=match self.zonk(ret0){
-TAdt(r,_)=>r==1
-_=>false
-}
-var d=diag.error("E0437",span.lo,span.hi,"this `Res` is discarded; an error here would go unnoticed")
-if returns_res{
-d.fix(span.hi,span.hi,"?")
-d.note("propagate the error with `?`, or handle it with `match`")
-}else{
-if fixable{
-d.fix(span.lo,span.lo,"let _ = ")
-}
-d.note("handle it with `match`, or discard it explicitly with `let _ = ...`")
-}
+var d=diag.warning("W0020",span.lo,span.hi,"`.{sw.1}(..)` drops the error of this `Res`, and the statement drops the rest; a failure would go unnoticed")
+d.note("handle it with `match` or `?`; `let _ = ...` says that ignoring the failure is meant")
 self.cx.findings.push(d)
 }
 }
 _=>{}
+}
+}
+none=>{}
+}
+}
 }
 }
 PMatch(ty0,arms,rt)=>self.check_match(ty0,arms,rt)
