@@ -99,6 +99,13 @@ fn a_removed_or_hidden_public_item_is_reported_without_a_clause() {
         ("impl", format!("{trait_}{imp}{main}"), format!("{trait_}{main}"), 1, "1 weakened or breaking, 0 other"),
         ("extern", ext("pub "), main.to_string(), 1, "extern abs: public and gone"),
         ("extern-own", ext(""), main.to_string(), 1, "weaker: main: extern abs: `extern` gone"),
+        ("struct", format!("pub struct S {{}}\n{main}"), main.to_string(), 1, "struct S: public and gone"),
+        ("struct-private", format!("pub struct S {{\n    a: Int\n}}\n{main}"), format!("struct S {{\n    a: Int\n}}\n{main}"), 1, "struct S: no longer public"),
+        ("enum", format!("pub enum E {{\n    A\n}}\n{main}"), main.to_string(), 1, "enum E: public and gone"),
+        ("const", format!("pub const N: Int = 1\n{main}"), format!("const N: Int = 1\n{main}"), 1, "const N: no longer public"),
+        ("alias", format!("pub type N = Int\n{main}"), main.to_string(), 1, "type N: public and gone"),
+        ("trait", format!("pub trait M {{}}\n{main}"), main.to_string(), 1, "trait M: public and gone"),
+        ("types-private", format!("struct S {{}}\nenum E {{\n    A\n}}\nconst N: Int = 1\ntype M = Int\n{main}"), main.to_string(), 0, "0 weakened or breaking, 0 other"),
     ];
     for (name, before, after, status, said) in cases {
         let old = package(&dir, &format!("{name}-old"), &before);
@@ -202,6 +209,41 @@ fn what_a_clause_reads_in_a_dependency_is_compared() {
     std::fs::remove_file(old.join("siq.lock")).unwrap();
     let (got, out) = contracts(&old, &new);
     assert!(got == 1 && out.contains("has no record of"), "unpinned: {got} {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A name a clause reads is looked up in the module it names: an unrelated definition of the same name elsewhere changes
+/// nothing. A method has no type to tell its module by, so it is compared wherever it is defined.
+#[test]
+fn a_name_of_the_same_spelling_elsewhere_changes_nothing() {
+    let dir = common::scratch("contract-lock-names");
+    let app = "use help.checks\nuse pkg.near\nfn small(x: Int) -> Bool {\n    x < 9\n}\npub fn f(x: Int) -> Int\n    requires checks.fine(x) and small(x)\n{\n    x\n}\npub fn g(x: Int) -> Bool\n    requires near.make(x).good()\n{\n    true\n}\nfn main() {}\n";
+    let near = "use help.boxes\n/// m\npub fn make(x: Int) -> boxes.B {\n    boxes.B { n: x }\n}\n";
+    let checks = "/// f\npub fn fine(x: Int) -> Bool {\n    x > 0\n}\n";
+    let other = "/// s\npub fn small(x: Int) -> Int {\n    x\n}\n/// f\npub fn fine(x: Int) -> Int {\n    x\n}\n";
+    let boxes = "/// b\npub struct B {\n    n: Int\n}\nimpl B {\n    /// g\n    pub fn good(self) -> Bool {\n        self.n > 0\n    }\n}\n";
+    let tree = |name: &str, other: &str, boxes: &str| {
+        let at = dir.join(name);
+        with_deps(&at, "help", "help", "", &[("checks.sq", checks), ("other.sq", other), ("boxes.sq", boxes)]);
+        with_deps(&at, "app", "app", "help = { path = \"../help\" }\n", &[("main.sq", app), ("near.sq", near)])
+    };
+    let old = tree("old", other, boxes);
+    lock(&old);
+    let (got, out) = contracts(&old, &tree("elsewhere", &other.replace("    x\n}", "    x + 1\n}"), boxes));
+    assert!(got == 0, "elsewhere: {got} {out}");
+    let (got, out) = contracts(&old, &tree("method", other, &boxes.replace("self.n > 0", "true")));
+    assert!(got == 1 && out.contains("reads `good`"), "method: {got} {out}");
+    // A variable that hides a module: `c.same()` is the method, not the module's function.
+    let hidden = |answer: &str| format!("use help.checks as c\nuse help.boxes\nfn h(c: boxes.B) -> Bool {{\n    c.good()\n}}\npub fn f(x: Int) -> Int\n    requires h(boxes.B {{ n: x }})\n{{\n    x\n}}\nfn main() {{}}\n// {answer}\n");
+    let shadow = |name: &str, boxes: &str| {
+        let root = tree(name, other, boxes);
+        std::fs::write(root.join("src/main.sq"), hidden(name)).unwrap();
+        root
+    };
+    let old = shadow("hidden-old", boxes);
+    lock(&old);
+    let (got, out) = contracts(&old, &shadow("hidden-new", &boxes.replace("self.n > 0", "true")));
+    assert!(got == 1 && out.contains("reads `good`"), "hidden: {got} {out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

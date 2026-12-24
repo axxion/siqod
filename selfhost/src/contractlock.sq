@@ -1,6 +1,8 @@
 // `siq semver --contracts OLD [NEW]`: what two versions of a package promise. Every `requires`, `ensures` and `invariant` removed or
-// added (a changed one is both), and new `unsafe` and `extern`. The exit status is 1 when a guarantee got weaker, 2 when a version
+// added (a changed one is both), new `unsafe` and `extern`, and public items gone or made private. The exit status is 1 when a guarantee got weaker, 2 when a version
 // cannot be read (a file left out would pass the check without having been looked at).
+// A name a clause reads is looked up in the module it names (`q.n`) or is in (`n`); a method or a field has no type here, so
+// every definition of that name is compared.
 // A clause written the same may still say something else: a function or constant of the package or of a dependency that it reads
 // changed, an import it goes through names another module, or a type it is about did. That is reported as changed, not decided.
 // So is a clause that reads a dependency whose text cannot be read, or whose old text cannot be known: it is not what the old
@@ -15,11 +17,61 @@ use pkg.manifest
 use pkg.parser
 use pkg.proc
 use pkg.srcread
-// A clause: its text with parameters and the result by position, as written, and the other names it reads.
+// A clause: its text with parameters and the result by position, as written, and the other names it reads (see `Names`).
 struct Clause{
 key:Str
 shown:Str
 names:List[Str]
+}
+// The names a piece of text reads: `n` alone, `q.n` after a plain name, `.n` after anything else (a method, a field).
+struct Names{
+list:List[Str]
+// The names written somewhere without a `.` after them: a `q` among these may be a variable that hides the module `q`.
+alone:List[Str]
+// The plain name just before, and the one before the last `.`.
+prev:Str
+qual:Str
+dot:Bool
+}
+fn no_names()->Names{
+Names{list:[],alone:[],prev:"",qual:"",dot:false}
+}
+fn add_name(mut to:List[Str],n:Str){
+if not to.contains(n){
+to.push(n)
+}
+}
+// One token, in order; `local` is a parameter or the result, which is no name of the program.
+fn see(mut n:Names,kind:Str,text:Str,local:Bool){
+if n.prev!=""and kind!="Dot"{
+add_name(mut n.alone,n.prev)
+}
+if kind=="Ident"and not local{
+let written=if not n.dot{text}else{"{n.qual}.{text}"}
+add_name(mut n.list,written)
+n.prev=if n.dot{""}else{text}
+n.dot=false
+return
+}
+n.dot=kind=="Dot"
+n.qual=if n.dot{n.prev}else{""}
+n.prev=""
+}
+fn read_names(n:Names)->List[Str]{
+var rest=n
+if rest.prev!=""{
+add_name(mut rest.alone,rest.prev)
+}
+var out:List[Str]=[]
+for r in rest.list{
+let parts=r.split(".")
+if parts.len()==2 and parts[0]!=""and rest.alone.contains(parts[0]){
+add_name(mut out,".{parts[1]}")
+}else{
+add_name(mut out,r)
+}
+}
+out
 }
 // What one function or struct of a package promises. `types` is what its clauses are about (the types of the parameters and the
 // result, or of the fields an invariant reads) and `type_names` the names in them; `trait_` is the trait of an `impl` block.
@@ -34,12 +86,13 @@ blocks:Int
 types:Str
 type_names:List[Str]
 trait_:Str
-// A function, a method or an `extern` (not a struct or an `impl` block), and one that is a method of a trait's `impl`.
-callable:Bool
+// Something a caller names (not an `impl` block), so that losing it is reported; and a method of a trait's `impl`.
+named:Bool
 of_impl:Bool
+module:Str
 }
 fn blank(public:Bool)->Entry{
-Entry{public:public,extern_:false,requires_:[],ensures_:[],invariants:[],effects:[],blocks:0,types:"",type_names:[],trait_:"",callable:false,of_impl:false}
+Entry{public:public,extern_:false,requires_:[],ensures_:[],invariants:[],effects:[],blocks:0,types:"",type_names:[],trait_:"",named:false,of_impl:false,module:""}
 }
 // One definition of a name: its tokens, and the names among them.
 struct Def{
@@ -49,10 +102,15 @@ names:List[Str]
 struct Book{
 keys:List[Str]
 entries:Map[Str,Entry]
+// By `module<TAB>name`; a module of a dependency is `dep:NAME/path`.
 defs:Map[Str,List[Def]]
+// The modules that have a definition of a name, the modules read, and the package's own name.
+holders:Map[Str,List[Str]]
+modules:Map[Str,Bool]
+package:Str
 // The traits the package declares, with whether one of their methods has a clause.
 traits:Map[Str,Bool]
-// Every `use`: the name it binds, the module it is in (`dep:NAME/path` for one of a dependency) and the path.
+// Every `use`: the name it binds, the module it is in and the path.
 uses:List[(Str,Str,Str)]
 // The direct dependencies of the package.
 deps:List[Str]
@@ -62,7 +120,7 @@ unread:List[Str]
 doubts:List[Str]
 }
 fn empty_book()->Book{
-Book{keys:[],entries:Map.new(),defs:Map.new(),traits:Map.new(),uses:[],deps:[],unread:[],doubts:[]}
+Book{keys:[],entries:Map.new(),defs:Map.new(),holders:Map.new(),modules:Map.new(),package:"",traits:Map.new(),uses:[],deps:[],unread:[],doubts:[]}
 }
 fn record(mut book:Book,key:Str,e:Entry){
 match book.entries.get(key){
@@ -110,37 +168,42 @@ _=>out.push(e)
 // The tokens from `lo` to `hi` (comments and layout do not count), and the names among them.
 fn tokens(src:Str,lo:Int,hi:Int)->Def{
 var parts:List[Str]=[]
-var names:List[Str]=[]
+var names=no_names()
 for t in lexer.lex_range(src,lo,hi).toks{
 if t.kind=="Newline"or t.kind=="Eof"or t.kind=="Doc"{
 continue
 }
 let text=src.byte_slice(t.lo,t.hi)
-if t.kind=="Ident"and not names.contains(text){
-names.push(text)
-}
+see(mut names,t.kind,text,false)
 parts.push(text)
 }
-Def{text:parts.join(" "),names:names}
+Def{text:parts.join(" "),names:read_names(names)}
 }
-fn define(mut book:Book,src:Str,name:Str,span:ast.Span){
-var all:List[Def]=book.defs.get(name).unwrap_or([])
-all.push(tokens(src,span.lo,span.hi))
-let _p=book.defs.insert(name,all)
+fn put_def(mut book:Book,module:Str,name:Str,d:Def){
+let at="{module}\t{name}"
+var all:List[Def]=book.defs.get(at).unwrap_or([])
+all.push(d)
+let _p=book.defs.insert(at,all)
+var held:List[Str]=book.holders.get(name).unwrap_or([])
+add_name(mut held,module)
+let _h=book.holders.insert(name,held)
+}
+fn define(mut book:Book,module:Str,src:Str,name:Str,span:ast.Span){
+put_def(mut book,module,name,tokens(src,span.lo,span.hi))
 }
 // The tokens of `e`: a parameter is `$k` and the result of an `ensures` is `$r`.
 fn clause(src:Str,e:ast.Expr,params:List[Str],binding:Str)->Clause{
 var parts:List[Str]=[]
-var names:List[Str]=[]
+var names=no_names()
 var after_dot=false
 for t in lexer.lex_range(src,e.span.lo,e.span.hi).toks{
 if t.kind=="Newline"or t.kind=="Eof"or t.kind=="Doc"{
 continue
 }
 var text=src.byte_slice(t.lo,t.hi)
-if t.kind=="Ident"{
+let written=text
 var local=false
-if not after_dot{
+if t.kind=="Ident"and not after_dot{
 if binding!=""and text==binding{
 text="$r"
 local=true
@@ -154,10 +217,7 @@ none=>{}
 }
 }
 }
-if not local{
-names.push(text)
-}
-}
+see(mut names,t.kind,written,local)
 after_dot=t.kind=="Dot"
 parts.push(text)
 }
@@ -166,7 +226,7 @@ for line in src.byte_slice(e.span.lo,e.span.hi).split("\n"){
 shown.push(line.trim())
 }
 let written=shown.join(" ")
-Clause{key:parts.join(" "),shown:if binding==""{written}else{"|{binding}| {written}"},names:names}
+Clause{key:parts.join(" "),shown:if binding==""{written}else{"|{binding}| {written}"},names:read_names(names)}
 }
 fn clauses(src:Str,e:ast.Expr,params:List[Str],binding:Str,mut out:List[Clause]){
 var parts:List[ast.Expr]=[]
@@ -178,25 +238,35 @@ out.push(clause(src,p,params,binding))
 // A type as its tokens, a generic parameter by its position; the other names go to `names`.
 fn type_text(src:Str,t:ast.Type,generics:List[Str],mut names:List[Str])->Str{
 var parts:List[Str]=[]
+var seen=no_names()
 for k in lexer.lex_range(src,t.span.lo,t.span.hi).toks{
 if k.kind=="Newline"or k.kind=="Eof"or k.kind=="Doc"{
 continue
 }
 var text=src.byte_slice(k.lo,k.hi)
+let written=text
+var local=false
 if k.kind=="Ident"{
 match generics.index_of(text){
-some(n)=>text="#{n}"
-none=>names.push(text)
+some(n)=>{
+text="#{n}"
+local=true
+}
+none=>{}
 }
 }
+see(mut seen,k.kind,written,local)
 parts.push(text)
+}
+for n in seen.list{
+add_name(mut names,n)
 }
 parts.join(" ")
 }
 fn function(src:Str,f:ast.FnDecl,public:Bool,extern_:Bool)->Entry{
 var out=blank(public)
 out.extern_=extern_
-out.callable=true
+out.named=true
 let params=f.params.map(|p|p.name.name)
 for r in f.reqs{
 clauses(src,r,params,"",mut out.requires_)
@@ -263,7 +333,27 @@ none=>{}
 let parts=head.split(".")
 parts[parts.len()-1].trim()
 }
+fn in_module(module:Str,e:Entry)->Entry{
+var out=e
+out.module=module
+out
+}
+// A struct, enum, const, type alias or trait.
+fn type_entry(module:Str,public:Bool)->Entry{
+var out=in_module(module,blank(public))
+out.named=true
+out
+}
+fn unfield(n:Str,fields:List[Str])->Str{
+let parts=n.split(".")
+if parts.len()==2 and fields.contains(parts[0]){
+".{parts[1]}"
+}else{
+n
+}
+}
 fn collect(mut book:Book,module:Str,src:Str,items:List[ast.Item]){
+let _m=book.modules.insert(module,true)
 for item in items{
 match item.kind{
 Use(u)=>{
@@ -274,35 +364,45 @@ some(a)=>a.name
 none=>path[path.len()-1]
 }
 book.uses.push((bound,module,path.join(".")))
+put_def(mut book,module,bound,Def{text:"use {path.join(".")}",names:[]})
 }
 }
 Fn(f)=>{
-define(mut book,src,f.name.name,item.span)
-record(mut book,"{module}: fn {f.name.name}",function(src,f,public(item.vis),false))
+define(mut book,module,src,f.name.name,item.span)
+record(mut book,"{module}: fn {f.name.name}",in_module(module,function(src,f,public(item.vis),false)))
 }
-Const(c)=>define(mut book,src,c.name.name,item.span)
-TypeAlias(a)=>define(mut book,src,a.name.name,item.span)
-Enum(d)=>define(mut book,src,d.name.name,item.span)
+Const(c)=>{
+define(mut book,module,src,c.name.name,item.span)
+record(mut book,"{module}: const {c.name.name}",type_entry(module,public(item.vis)))
+}
+TypeAlias(a)=>{
+define(mut book,module,src,a.name.name,item.span)
+record(mut book,"{module}: type {a.name.name}",type_entry(module,public(item.vis)))
+}
+Enum(d)=>{
+define(mut book,module,src,d.name.name,item.span)
+record(mut book,"{module}: enum {d.name.name}",type_entry(module,public(item.vis)))
+}
 Struct(s)=>{
-define(mut book,src,s.name.name,item.span)
-var e=blank(public(item.vis))
+define(mut book,module,src,s.name.name,item.span)
+var e=type_entry(module,public(item.vis))
 let fields=s.fields.map(|x|x.name.name)
 for inv in s.invariants{
 // A field named in an invariant is that field: it is not a parameter to be renumbered.
 clauses(src,inv,[],"",mut e.invariants)
 }
+// A field may hide a module of the same name: `lo.n` reads the field.
+e.invariants=e.invariants.map(|c|Clause{key:c.key,shown:c.shown,names:c.names.map(|n|unfield(n,fields))})
 let generics=s.generics.map(|g|g.name.name)
 var about:List[Str]=[]
 for f in s.fields{
-if e.invariants.any(|c|c.names.contains(f.name.name)){
+if e.invariants.any(|c|c.names.any(|n|n==f.name.name or n.ends_with(".{f.name.name}"))){
 about.push("{f.name.name}: {type_text(src, f.ty, generics, mut e.type_names)}")
 }
 }
 about.sort()
 e.types=about.join(", ")
-if not fields.is_empty()or not s.invariants.is_empty(){
 record(mut book,"{module}: struct {s.name.name}",e)
-}
 }
 Impl(im)=>{
 let head=match im.trait_{
@@ -312,6 +412,7 @@ none=>"impl {text_of(src, im.target)}"
 match im.trait_{
 some(t)=>{
 var e=blank(true)
+e.module=module
 e.trait_=trait_name(text_of(src,t))
 record(mut book,"{module}: {head}",e)
 }
@@ -320,8 +421,8 @@ none=>{}
 for it in im.items{
 match it.kind{
 Fn(f)=>{
-define(mut book,src,f.name.name,it.span)
-var method=function(src,f,public(it.vis)or im.trait_.is_some(),false)
+define(mut book,module,src,f.name.name,it.span)
+var method=in_module(module,function(src,f,public(it.vis)or im.trait_.is_some(),false))
 method.of_impl=im.trait_.is_some()
 record(mut book,"{module}: {head}.{f.name.name}",method)
 }
@@ -330,15 +431,16 @@ _=>{}
 }
 }
 Trait(t)=>{
+record(mut book,"{module}: trait {t.name.name}",type_entry(module,public(item.vis)))
 var has=book.traits.get(t.name.name).unwrap_or(false)
 for it in t.items{
 match it.kind{
 Fn(f)=>{
 if f.body.is_some(){
-define(mut book,src,f.name.name,it.span)
+define(mut book,module,src,f.name.name,it.span)
 }
 has=has or not f.reqs.is_empty()or not f.ens.is_empty()
-record(mut book,"{module}: trait {t.name.name}.{f.name.name}",function(src,f,public(item.vis),false))
+record(mut book,"{module}: trait {t.name.name}.{f.name.name}",in_module(module,function(src,f,public(item.vis),false)))
 }
 _=>{}
 }
@@ -348,7 +450,7 @@ let _p=book.traits.insert(t.name.name,has)
 Extern(x)=>{
 for it in x.items{
 match it.kind{
-Fn(f)=>record(mut book,"{module}: extern {f.name.name}",function(src,f,public(it.vis),true))
+Fn(f)=>record(mut book,"{module}: extern {f.name.name}",in_module(module,function(src,f,public(it.vis),true)))
 _=>{}
 }
 }
@@ -360,31 +462,6 @@ _=>{}
 fn stop(why:Str)!io!unsafe!ffi{
 io.eprint("error: {why}")
 proc.quit(2)
-}
-// A name bound by `use` means its path; when modules bind one name to different paths, which module binds which.
-fn bind_uses(mut book:Book){
-var names:List[Str]=[]
-for u in book.uses{
-if not names.contains(u.0){
-names.push(u.0)
-}
-}
-for n in names{
-var paths:List[Str]=[]
-var per_module:List[Str]=[]
-for u in book.uses{
-if u.0==n{
-if not paths.contains(u.2){
-paths.push(u.2)
-}
-per_module.push("{u.1}={u.2}")
-}
-}
-let said=if paths.len()==1{paths}else{per_module.sorted().unique()}
-var all:List[Def]=book.defs.get(n).unwrap_or([])
-all.push(Def{text:"use {said.join(" ")}",names:[]})
-let _p=book.defs.insert(n,all)
-}
 }
 // The names of `path` with `.` and `..` resolved by the text; an absolute path keeps its first name, `""` or a drive.
 fn segments(path:Str)->List[Str]{
@@ -443,9 +520,13 @@ match parser.parse_module(src){
 ok(m)=>{
 var other=empty_book()
 other.defs=book.defs
+other.holders=book.holders
+other.modules=book.modules
 other.uses=book.uses
 collect(mut other,"dep:{name}/{rel.byte_slice(0, rel.byte_len() - 3)}",src,m.items)
 book.defs=other.defs
+book.holders=other.holders
+book.modules=other.modules
 book.uses=other.uses
 }
 err(e)=>book.unread.push("`{path}` does not parse ({e})")
@@ -536,8 +617,8 @@ ok(m)=>collect(mut book,rel.byte_slice(0,rel.byte_len()-3),src,m.items)
 err(e)=>stop("`{path}` does not parse ({e}); `siq check` says where")
 }
 }
+book.package=p.manifest.name
 read_deps(mut book,p)
-bind_uses(mut book)
 book
 }
 // The clauses of `a` that `b` does not have, counted: a clause written twice is two.
@@ -554,52 +635,115 @@ none=>out.push(c.shown)
 }
 out
 }
-// Every name of the package that `names` reads, at any depth.
-fn reached(book:Book,names:List[Str])->List[Str]{
+// The package a module is in: `""` for the package's own.
+fn package_of(module:Str)->Str{
+if module.starts_with("dep:"){
+module.split("/")[0].byte_slice(4,module.split("/")[0].byte_len())
+}else{
+""
+}
+}
+// The modules that the `use` of `path` in `module` names: `none` when it cannot be told (not read), `[]` for the library.
+fn targets(book:Book,module:Str,path:Str)->Opt[List[Str]]{
+var parts=path.split(".")
+let head=parts.remove(0)
+let here=package_of(module)
+var package=here
+if head=="std"{
+return some([])
+}else if head!="pkg"and head!=if here==""{book.package}else{here}{
+package=head
+}
+let file=if parts.is_empty(){"lib"}else{parts.join("/")}
+let found=if package==""or(here==""and package==book.package){file}else{"dep:{package}/{file}"}
+if book.modules.contains(found){
+some([found])
+}else{
+none
+}
+}
+// The definitions `name`, read in `module`, may stand for, as keys of `defs`. A plain name is one of the module; `q.n` one of
+// the module `q` is bound to; a method, a field or a module that is not read may be any of that name.
+fn resolve(book:Book,module:Str,name:Str)->List[Str]{
+let parts=name.split(".")
+if parts.len()==1{
+return ["{module}\t{name}"]
+}
+let q=parts[0]
+let n=parts[1]
+if q!=""{
+var out:List[Str]=[]
+var bound=false
+for u in book.uses{
+if u.0==q and u.1==module{
+match targets(book,module,u.2){
+some(found)=>{
+bound=true
+for m in found{
+out.push("{m}\t{n}")
+}
+}
+none=>{
+return book.holders.get(n).unwrap_or([]).map(|m|"{m}\t{n}")
+}
+}
+}
+}
+if bound{
+return out
+}
+}
+book.holders.get(n).unwrap_or([]).map(|m|"{m}\t{n}")
+}
+// Every definition, as `module<TAB>name`, that `names` read in `module`, at any depth. One that this version does not have is
+// listed too, so that it is compared with the other version's.
+fn reached(book:Book,module:Str,names:List[Str])->List[Str]{
 var out:List[Str]=[]
 var seen:Map[Str,Bool]=Map.new()
-var todo=names
+var todo=names.map(|n|(module,n))
 var i=0
 while i<todo.len(){
-let n=todo[i]
+let (at,n)=todo[i]
 i+=1
-if seen.contains(n){
+for key in resolve(book,at,n){
+if seen.contains(key){
 continue
 }
-let _p=seen.insert(n,true)
-for d in book.defs.get(n).unwrap_or([]){
+let _p=seen.insert(key,true)
+out.push(key)
+let home=key.split("\t")[0]
+for d in book.defs.get(key).unwrap_or([]){
 for m in d.names{
-todo.push(m)
+todo.push((home,m))
 }
 }
-if book.defs.contains(n){
+}
+}
+out
+}
+fn meaning(book:Book,key:Str)->Str{
+var all=book.defs.get(key).unwrap_or([]).map(|d|d.text)
+all.sort()
+all.join(" | ")
+}
+// The names that `was` and `now`, read in `module`, reach in either version and that do not mean the same in both.
+fn moved(old:Book,new:Book,module:Str,was:List[Str],now:List[Str])->List[Str]{
+var out:List[Str]=[]
+for key in reached(old,module,was)+reached(new,module,now){
+let n="`{key.split("\t")[1]}`"
+if not out.contains(n)and meaning(old,key)!=meaning(new,key){
 out.push(n)
 }
 }
 out
 }
-fn meaning(book:Book,name:Str)->Str{
-var all=book.defs.get(name).unwrap_or([]).map(|d|d.text)
-all.sort()
-all.join(" | ")
-}
-// The names that `names` reads in either version and that do not mean the same in both.
-fn moved(old:Book,new:Book,was:List[Str],now:List[Str])->List[Str]{
-var out:List[Str]=[]
-for n in reached(old,was)+reached(new,now){
-if not out.contains("`{n}`")and meaning(old,n)!=meaning(new,n){
-out.push("`{n}`")
-}
-}
-out
-}
-// The names that `use` binds to a dependency in the package's own modules, in either version.
+// The `module<TAB>name` that a `use` of the package's own modules binds to a dependency, in either version.
 fn dep_names(old:Book,new:Book)->List[Str]{
 let deps=old.deps+new.deps
 var out:List[Str]=[]
 for u in old.uses+new.uses{
-if not u.1.starts_with("dep:")and deps.contains(u.2.split(".")[0])and not out.contains(u.0){
-out.push(u.0)
+if not u.1.starts_with("dep:")and deps.contains(u.2.split(".")[0]){
+add_name(mut out,"{u.1}\t{u.0}")
 }
 }
 out
@@ -612,7 +756,7 @@ for n in c.names{
 names.push(n)
 }
 }
-(reached(old,names)+reached(new,names)).any(|n|bound.contains(n))
+(reached(old,was.module,names)+reached(new,was.module,names)).any(|n|bound.contains(n))
 }
 struct Report{
 weaker:List[Str]
@@ -639,11 +783,11 @@ r.other.push("{key}: `{kind} {c}` added")
 }
 }
 // The clauses written the same in both versions that read something that changed.
-fn reread(mut r:Report,key:Str,kind:Str,was:List[Clause],now:List[Clause],old:Book,new:Book){
+fn reread(mut r:Report,key:Str,module:Str,kind:Str,was:List[Clause],now:List[Clause],old:Book,new:Book){
 for c in was{
 for d in now{
 if c.key==d.key{
-let other=moved(old,new,c.names,d.names)
+let other=moved(old,new,module,c.names,d.names)
 if not other.is_empty(){
 r.weaker.push("{key}: `{kind} {c.shown}` reads {other.join(", ")}, which changed (not decided)")
 }
@@ -660,15 +804,15 @@ for key in old.keys{
 let was=old.entries.get(key).unwrap_or(blank(false))
 match new.entries.get(key){
 some(now)=>{
-if was.public and not now.public and(was.callable or not was.invariants.is_empty()){
+if was.public and not now.public and(was.named or not was.invariants.is_empty()){
 r.weaker.push("{key}: no longer public")
 }
 compare(mut r,key,"requires",was.requires_,now.requires_,true)
 compare(mut r,key,"ensures",was.ensures_,now.ensures_,false)
 compare(mut r,key,"invariant",was.invariants,now.invariants,false)
-reread(mut r,key,"requires",was.requires_,now.requires_,old,new)
-reread(mut r,key,"ensures",was.ensures_,now.ensures_,old,new)
-reread(mut r,key,"invariant",was.invariants,now.invariants,old,new)
+reread(mut r,key,was.module,"requires",was.requires_,now.requires_,old,new)
+reread(mut r,key,was.module,"ensures",was.ensures_,now.ensures_,old,new)
+reread(mut r,key,was.module,"invariant",was.invariants,now.invariants,old,new)
 let any=not(was.requires_.is_empty()and was.ensures_.is_empty()and was.invariants.is_empty())
 if any and not unread.is_empty()and reads_dep(old,new,was,now,bound){
 r.weaker.push("{key}: what its contracts read from a dependency is not compared: {unread.join("; ")} (not decided)")
@@ -677,7 +821,7 @@ if any{
 if was.types!=now.types{
 r.weaker.push("{key}: the types its contracts are about changed from `{was.types}` to `{now.types}` (not decided)")
 }else{
-let other=moved(old,new,was.type_names,now.type_names)
+let other=moved(old,new,was.module,was.type_names,now.type_names)
 if not other.is_empty(){
 r.weaker.push("{key}: a type its contracts are about reads {other.join(", ")}, which changed (not decided)")
 }
@@ -713,7 +857,7 @@ r.weaker.push("{key}: `extern` gone, with {said.join(", ")} (renamed or replaced
 }else{
 r.other.push("{key}: private and gone (or renamed), with {said.join(", ")}")
 }
-}else if was.callable and not was.of_impl{
+}else if was.named and not was.of_impl{
 // (a method of a trait's `impl` that is gone while the `impl` stays falls back to the trait's)
 if was.public{
 r.weaker.push("{key}: public and gone")
