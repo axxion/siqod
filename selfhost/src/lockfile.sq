@@ -319,23 +319,47 @@ deps
 }
 /// How a command treats the lock. `frozen` (`--locked`, or `CI` set for `build`, `run`, `test` and `check` unless `--unlocked`):
 /// the lock is never written and any difference from the dependencies on disk is an error. `pin` is `siq lock`, which writes it.
-/// `accept` (`siq lock --accept-caps`) lets a grant or a used effect past the recorded ceiling.
+/// `accept` (`siq lock --accept-caps`) lets a grant or a used effect past the recorded ceiling; `one` is what `--accept-cap DEP:CAP`
+/// names, each of them one capability of one dependency.
 pub struct Policy{
 pub frozen:Bool
 pub pin:Bool
 pub accept:Bool
+pub one:List[Str]
 }
 /// The command-line flags of the lock.
 pub fn is_flag(a:Str)->Bool{
 a=="--locked"or a=="--unlocked"or a=="--accept-caps"
 }
+/// The values of `--accept-cap DEP:CAP`, in the order given (the flag may be repeated; those after `--` belong to the program that runs).
+pub fn accepted_caps(args:List[Str])->List[Str]{
+var out:List[Str]=[]
+for k in 0..args.len(){
+if args[k]=="--"{
+break
+}
+if args[k]=="--accept-cap"{
+out.push(if k+1<args.len(){args[k+1]}else{""})
+}
+}
+out
+}
 /// `args` without the flags of the lock, for a command that does not know them (those after `--` belong to the program that runs).
 pub fn without_flags(args:List[Str])->List[Str]{
 var out:List[Str]=[]
 var rest=false
+var value=false
 for a in args{
+if value{
+value=false
+continue
+}
 if a=="--"{
 rest=true
+}
+if not rest and a=="--accept-cap"{
+value=true
+continue
 }
 if rest or not is_flag(a){
 out.push(a)
@@ -360,7 +384,7 @@ none=>false
 let pin=command=="lock"
 let auto=ci and not args.contains("--unlocked")and["build","run","test","check"].contains(command)
 let frozen=not pin and(args.contains("--locked")or auto)
-Policy{frozen:frozen,pin:pin,accept:pin and args.contains("--accept-caps")}
+Policy{frozen:frozen,pin:pin,accept:pin and args.contains("--accept-caps"),one:if pin{accepted_caps(args)}else{[]}}
 }
 fn find(deps:List[LockDep],name:Str)->Opt[LockDep]{
 for d in deps{
@@ -436,6 +460,33 @@ out.push((old.name,"","is no longer a dependency"))
 }
 }
 out
+}
+// The dependencies on disk, held to the record of the lock except for what `one` accepts: a ceiling that was not named stays as it was.
+fn accepted(lock:Lock,current:List[LockDep],one:List[Str])->List[LockDep]{
+current.map(|d|{
+match find(lock.deps,d.name){
+some(old)=>{
+if not old.recorded{
+d
+}else{
+var caps=d.caps.filter(|c|manifest.covers(old.caps,c)or one.contains("{d.name}:{c}"))
+for c in old.caps{
+if not manifest.covers(caps,c)and manifest.covers(d.caps,c){
+caps.push(c)
+}
+}
+caps.sort()
+var uses=d.uses.filter(|u|manifest.allows_effect(old.caps,u)or one.contains("{d.name}:{u}"))
+uses.sort()
+var next=d
+next.caps=caps
+next.uses=uses
+next
+}
+}
+none=>d
+}
+})
 }
 // The first twelve characters of a hash for a message: a lock file is read from disk, so its hash may be shorter or hold any character.
 fn short_hash(h:Str)->Str{
@@ -516,13 +567,33 @@ return err("frozen build (`--locked`): {LOCK} is not as `siq lock` writes it; ru
 }
 let f=found[0]
 let more=if found.len()>1{" ({found.len()-1} more)"}else{""}
-let fix=if f.1!=""{"`siq lock --accept-caps` accepts it"}else{"`siq lock` accepts it"}
+let fix=if f.1!=""{"`siq lock --accept-cap {f.0}:{f.1}` accepts it (`--accept-caps` accepts every one)"}else{"`siq lock` accepts it"}
 return err("frozen build (`--locked`): dependency `{f.0}` {f.2}{more}; {LOCK} is not written, {fix}")
 }
 if not policy.accept{
+// The growths that wait, each as `--accept-cap` names it.
+var waiting:List[Str]=[]
 for f in found{
-if f.1!=""{
-return err("dependency `{f.0}` {f.2}: a ceiling that grows is not taken quietly; `siq lock --accept-caps` writes it if that is meant (effect `{f.1}`)")
+if f.1!=""and not waiting.contains("{f.0}:{f.1}"){
+waiting.push("{f.0}:{f.1}")
+}
+}
+for n in policy.one{
+if not waiting.contains(n){
+let what=if waiting.is_empty(){"nothing is waiting"}else{"waiting: {ticks(waiting)}"}
+return err("`--accept-cap {n}`: no such capability is waiting to be accepted ({what}); nothing is written")
+}
+}
+let left=waiting.filter(|w|not policy.one.contains(w))
+if not left.is_empty(){
+if not policy.one.is_empty(){
+write(p.root,Lock{deps:accepted(lock,current,policy.one),api:lock.api})?
+}
+for f in found{
+if f.1!=""and left.contains("{f.0}:{f.1}"){
+let others=if left.len()>1{"; waiting: {ticks(left)}"}else{""}
+return err("dependency `{f.0}` {f.2}: a ceiling that grows is not taken quietly; if that is meant, `siq lock --accept-cap {f.0}:{f.1}` accepts this one and `siq lock --accept-caps` writes it and every other (effect `{f.1}`{others})")
+}
 }
 }
 }
