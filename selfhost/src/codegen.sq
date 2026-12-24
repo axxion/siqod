@@ -2008,6 +2008,10 @@ queuing:Bool
 // (closures then get the code that shares their captures).
 shares:List[(types.Ty,Int)]
 pending_shares:List[types.Ty]
+// As `pushes`, `drain` and `queuing` for the walk of `emit_share`: its labels that queue and that scan (by index in `shares`), and its loop.
+spushes:List[(Int,Int,Int)]
+sdrain:Int
+squeuing:Bool
 threads:Bool
 // The thread routines (`threads.sq`), and whether the program calls them.
 th:threads.Threads
@@ -6717,11 +6721,31 @@ l
 // count `n` turns into `SHARED + n`, and everything below it too. Immortal and shared objects end the walk.
 fn emit_share(mut self,t:types.Ty){
 let label=self.share_label(t)
+if self.cyclic(t){
+self.emit_queued_share(t,label)
+return
+}
 self.a.align(16,204)
 self.a.bind(label)
 let ret=self.a.new_label()
-let mark=self.a.new_label()
 let children=self.a.new_label()
+self.mark_shared(children,ret)
+self.a.bind(children)
+self.a.push(RBX)
+self.a.push(R12)
+self.a.push(R13)
+self.a.mov_rr(B64,RBX,RDI)
+self.a.mov_rr(B64,R12,RSI)
+self.share_children(t)
+self.a.pop(R13)
+self.a.pop(R12)
+self.a.pop(RBX)
+self.a.bind(ret)
+self.a.ret()
+}
+// Go to `children` when what the object in rdi holds is to be looked at (marking it, and setting rsi, when it has other owners), else to `ret`.
+fn mark_shared(mut self,children:Int,ret:Int){
+let mark=self.a.new_label()
 self.a.load(B64,RAX,x64.mem_base(RDI,0))
 self.a.test_rr(B64,RAX,RAX)
 self.a.jcc(x64.CC_S,ret)
@@ -6734,33 +6758,210 @@ self.a.mov_ri(R11,runtime.SHARED)
 self.a.alu_rr(x64.ALU_ADD,B64,RAX,R11)
 self.a.store(B64,x64.mem_base(RDI,0),RAX)
 self.a.mov_ri(RSI,1)
-self.a.bind(children)
+self.a.jmp(children)
+}
+// The index of a type in `shares` (its `share_label` requested).
+fn share_index(mut self,t:types.Ty)->Int{
+let _l=self.share_label(t)
+var at=0
+for i in 0..self.shares.len(){
+if self.shares[i].0==t{
+at=i
+}
+}
+at
+}
+fn share_queue_labels(mut self,i:Int)->(Int,Int){
+for e in self.spushes{
+if e.0==i{
+return(e.1,e.2)
+}
+}
+let push=self.a.new_label()
+let scan=self.a.new_label()
+self.spushes.push((i,push,scan))
+(push,scan)
+}
+// What walks a child of type `t`: its share function, or, while a queued object is scanned and `t` is cyclic, the one that only queues it.
+fn share_child_label(mut self,t:types.Ty)->Int{
+if self.squeuing and self.cyclic(t){
+let i=self.share_index(t)
+return self.share_queue_labels(i).0
+}
+self.share_label(t)
+}
+// A cyclic type has three pieces, as in `emit_queued_drop`, so that a chain of any length is walked on a bounded stack: `share_T` marks and
+// enters the loop with its index in rax; `push_T` marks and puts the object on the work list whose head r14 points to; `scan_T(rbx, r12)`
+// walks the children of a queued object. The object is alive, so the list is memory of its own, not its count word.
+fn emit_queued_share(mut self,t:types.Ty,label:Int){
+let i=self.share_index(t)
+let labels=self.share_queue_labels(i)
+if self.sdrain<0{
+self.sdrain=self.a.new_label()
+}
+self.a.align(16,204)
+self.a.bind(label)
+let first=self.a.new_label()
+let kept=self.a.new_label()
+self.mark_shared(first,kept)
+self.a.bind(kept)
+self.a.ret()
+self.a.bind(first)
+self.a.mov_ri(RAX,i)
+self.a.jmp(self.sdrain)
+self.a.align(16,204)
+self.a.bind(labels.0)
+let queue=self.a.new_label()
+let out=self.a.new_label()
+self.mark_shared(queue,out)
+self.a.bind(queue)
+self.share_push(i)
+self.a.bind(out)
+self.a.ret()
+self.a.align(16,204)
+self.a.bind(labels.1)
 match t{
 TFn(_,_,_)=>{
 // A closure knows its captures: the code before its capture drop shares them.
+self.a.mov_rr(B64,RDI,RBX)
+self.a.mov_rr(B64,RSI,R12)
 self.a.load(B64,R11,x64.mem_base(RDI,16))
 self.a.alu_ri(x64.ALU_SUB,B64,R11,16)
 self.a.jmp_r(R11)
 }
 _=>{
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+self.squeuing=true
+self.share_children(t)
+self.squeuing=false
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+self.a.ret()
+}
+}
+}
+// The work list: r14 points to [entries, how many, room]; an entry is (object, index * 2 + force). The first entries are on the stack of the
+// loop, at r14 + 24, so that a chain or a small value takes no memory; a fuller list moves to a block twice the size.
+fn share_push(mut self,i:Int){
+let room=self.a.new_label()
+let same=self.a.new_label()
+let plain=self.a.new_label()
+let meta=self.a.new_label()
+self.a.load(B64,RAX,x64.mem_base(R14,8))
+self.a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_base(R14,16))
+self.a.jcc(x64.CC_NE,room)
+self.a.push(RDI)
+self.a.push(RSI)
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+self.a.load(B64,RDI,x64.mem_base(R14,16))
+self.a.shift_ri(x64.SH_SHL,B64,RDI,5)
+self.a.call(self.rt.alloc)
+self.a.load(B64,RDI,x64.mem_base(R14,0))
+self.a.load(B64,RSI,x64.mem_base(R14,16))
+self.a.shift_ri(x64.SH_SHL,B64,RSI,1)
+let top=self.a.new_label()
+let copied=self.a.new_label()
+self.a.bind(top)
+self.a.test_rr(B64,RSI,RSI)
+self.a.jcc(x64.CC_E,copied)
+self.a.alu_ri(x64.ALU_SUB,B64,RSI,1)
+self.a.load(B64,R11,x64.mem_indexed(RDI,RSI,8,0))
+self.a.store(B64,x64.mem_indexed(RAX,RSI,8,0),R11)
+self.a.jmp(top)
+self.a.bind(copied)
+self.a.store(B64,x64.mem_base(R14,0),RAX)
+self.a.load(B64,RAX,x64.mem_base(R14,16))
+self.a.shift_ri(x64.SH_SHL,B64,RAX,1)
+self.a.store(B64,x64.mem_base(R14,16),RAX)
+self.a.lea(RAX,x64.mem_base(R14,24))
+self.a.alu_rr(x64.ALU_CMP,B64,RDI,RAX)
+self.a.jcc(x64.CC_E,same)
+self.a.call(self.rt.free)
+self.a.bind(same)
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+self.a.pop(RSI)
+self.a.pop(RDI)
+self.a.load(B64,RAX,x64.mem_base(R14,8))
+self.a.bind(room)
+self.a.shift_ri(x64.SH_SHL,B64,RAX,4)
+self.a.alu_rm(x64.ALU_ADD,B64,RAX,x64.mem_base(R14,0))
+self.a.store(B64,x64.mem_base(RAX,0),RDI)
+self.a.test_rr(B64,RSI,RSI)
+self.a.jcc(x64.CC_E,plain)
+self.a.mov_ri(R11,2*i+1)
+self.a.jmp(meta)
+self.a.bind(plain)
+self.a.mov_ri(R11,2*i)
+self.a.bind(meta)
+self.a.store(B64,x64.mem_base(RAX,8),R11)
+self.a.load(B64,RAX,x64.mem_base(R14,8))
+self.a.alu_ri(x64.ALU_ADD,B64,RAX,1)
+self.a.store(B64,x64.mem_base(R14,8),RAX)
+}
+// Entered from `share_T` with the object in rdi, `force` in rsi and the index in rax: scan it, then what was queued.
+fn emit_share_drain(mut self){
+var indices:List[Int]=[]
+for e in self.spushes{
+indices.push(e.0)
+}
+indices=indices.sorted()
+var targets:List[(Int,Int)]=[]
+for i in indices{
+targets.push((i,self.share_queue_labels(i).1))
+}
+// 64 entries of 16 bytes after the three words of the head; the stack stays aligned after the four pushes.
+let frame=24+64*16
+self.a.align(16,204)
+self.a.bind(self.sdrain)
 self.a.push(RBX)
 self.a.push(R12)
 self.a.push(R13)
+self.a.push(R14)
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
+self.a.mov_rr(B64,R14,RSP)
 self.a.mov_rr(B64,RBX,RDI)
 self.a.mov_rr(B64,R12,RSI)
-self.share_children(t)
+self.a.lea(R11,x64.mem_base(R14,24))
+self.a.store(B64,x64.mem_base(R14,0),R11)
+self.a.store_imm(B64,x64.mem_base(R14,8),0)
+self.a.store_imm(B64,x64.mem_base(R14,16),64)
+let scan=self.a.new_label()
+let next=self.a.new_label()
+let done=self.a.new_label()
+let freed=self.a.new_label()
+self.a.bind(scan)
+self.dispatch(targets,0,targets.len(),next)
+self.a.bind(next)
+self.a.load(B64,RAX,x64.mem_base(R14,8))
+self.a.test_rr(B64,RAX,RAX)
+self.a.jcc(x64.CC_E,done)
+self.a.alu_ri(x64.ALU_SUB,B64,RAX,1)
+self.a.store(B64,x64.mem_base(R14,8),RAX)
+self.a.shift_ri(x64.SH_SHL,B64,RAX,4)
+self.a.alu_rm(x64.ALU_ADD,B64,RAX,x64.mem_base(R14,0))
+self.a.load(B64,RBX,x64.mem_base(RAX,0))
+self.a.load(B64,RAX,x64.mem_base(RAX,8))
+self.a.mov_rr(B64,R12,RAX)
+self.a.alu_ri(x64.ALU_AND,B64,R12,1)
+self.a.shift_ri(x64.SH_SHR,B64,RAX,1)
+self.a.jmp(scan)
+self.a.bind(done)
+self.a.load(B64,RDI,x64.mem_base(R14,0))
+self.a.lea(RAX,x64.mem_base(R14,24))
+self.a.alu_rr(x64.ALU_CMP,B64,RDI,RAX)
+self.a.jcc(x64.CC_E,freed)
+self.a.call(self.rt.free)
+self.a.bind(freed)
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
+self.a.pop(R14)
 self.a.pop(R13)
 self.a.pop(R12)
 self.a.pop(RBX)
-}
-}
-self.a.bind(ret)
 self.a.ret()
 }
 // Share the child at `off` of the object in rbx (force in r12).
 fn share_at(mut self,off:Int,ft:types.Ty){
 if self.is_heap(ft){
-let l=self.share_label(ft)
+let l=self.share_child_label(ft)
 self.a.load(B64,RDI,x64.mem_base(RBX,off))
 self.a.mov_rr(B64,RSI,R12)
 self.a.call(l)
@@ -6779,7 +6980,7 @@ if b==types.BuiltinTy.List{
 let et=args[0]
 // A flat list's rows own nothing: there is nothing to share.
 if self.is_heap(et)and self.flat_words_of(et)==0{
-let l=self.share_label(et)
+let l=self.share_child_label(et)
 self.a.mov_ri(R13,0)
 let top=self.a.new_label()
 let done=self.a.new_label()
@@ -6904,6 +7105,9 @@ if self.drops.len()>65536{
 return some("too many heap types for the drop queue")
 }
 self.emit_drain()
+}
+if self.sdrain>=0{
+self.emit_share_drain()
 }
 if self.uses_threads{
 let i=self.drop_index(closure)
@@ -7088,8 +7292,12 @@ self.a.mov_rr(B64,RBX,RDI)
 let scan=self.a.new_label()
 let next=self.a.new_label()
 let done=self.a.new_label()
+var targets:List[(Int,Int)]=[]
+for i in indices{
+targets.push((i,self.queue_labels(i).1))
+}
 self.a.bind(scan)
-self.dispatch(indices,0,indices.len(),next)
+self.dispatch(targets,0,targets.len(),next)
 self.a.bind(next)
 self.a.test_rr(B64,R13,R13)
 self.a.jcc(x64.CC_E,done)
@@ -7107,12 +7315,12 @@ self.a.pop(RBX)
 self.a.pop(R13)
 self.a.ret()
 }
-// Call the scan function of the index in rax, one of `indices[lo..hi]`, then go to `next`.
-fn dispatch(mut self,indices:List[Int],lo:Int,hi:Int,next:Int){
+// Call the scan function of the index in rax, one of `indices[lo..hi]` (index, label), then go to `next`.
+fn dispatch(mut self,indices:List[(Int,Int)],lo:Int,hi:Int,next:Int){
 if hi-lo>3{
 let mid=(lo+hi)/2
 let right=self.a.new_label()
-self.a.alu_ri(x64.ALU_CMP,B64,RAX,indices[mid])
+self.a.alu_ri(x64.ALU_CMP,B64,RAX,indices[mid].0)
 self.a.jcc(x64.CC_GE,right)
 self.dispatch(indices,lo,mid,next)
 self.a.bind(right)
@@ -7122,11 +7330,10 @@ return
 for k in lo..hi{
 let skip=self.a.new_label()
 if k<hi-1{
-self.a.alu_ri(x64.ALU_CMP,B64,RAX,indices[k])
+self.a.alu_ri(x64.ALU_CMP,B64,RAX,indices[k].0)
 self.a.jcc(x64.CC_NE,skip)
 }
-let target=self.queue_labels(indices[k]).1
-self.a.call(target)
+self.a.call(indices[k].1)
 self.a.jmp(next)
 self.a.bind(skip)
 }
@@ -7284,9 +7491,12 @@ self.a.push(R12)
 self.a.push(R13)
 self.a.mov_rr(B64,RBX,RDI)
 self.a.mov_rr(B64,R12,RSI)
+// (Reached from the loop of `emit_queued_share` alone: a closure type is cyclic.)
+self.squeuing=true
 for k in 0..n{
 self.share_at(24+8*k,f.params[k])
 }
+self.squeuing=false
 self.a.pop(R13)
 self.a.pop(R12)
 self.a.pop(RBX)
@@ -13981,7 +14191,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
+var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.

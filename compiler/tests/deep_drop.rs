@@ -131,3 +131,109 @@ fn the_interpreter_agrees_on_short_chains() {
     let src = PROGRAM.replace("{N}", "1000");
     assert_eq!(common::interp(&src).as_deref(), Ok(expected(1000).as_str()));
 }
+
+/// Handing a value to a thread marks it shared with a walk of its own (`emit_share`), bounded like the drop: deep chains captured by a
+/// thread, with values that have several owners and a list wide enough to make the work list grow.
+const HANDED: &str = r#"
+use std.task
+
+struct Node { next: Opt[Shared[Node]] }
+enum E {
+    Nil
+    More(Shared[E])
+}
+enum L {
+    End
+    Cons(Int, L)
+}
+enum Tree {
+    Leaf
+    Fork(Tree, Str, Tree)
+}
+struct N { kids: List[N] }
+
+fn wrap(f: || -> Int) -> (|| -> Int) {
+    || f() + 1
+}
+
+fn len(l: L) -> Int {
+    var c = l
+    var n = 0
+    loop {
+        match c {
+            L.End => break
+            L.Cons(_, t) => {
+                n += 1
+                c = t
+            }
+        }
+    }
+    n
+}
+
+fn handed(n: Int) -> Int {
+    var a: Opt[Shared[Node]] = none
+    var e = E.Nil
+    var l = L.End
+    var left = Tree.Leaf
+    var right = Tree.Leaf
+    var deep = N { kids: [] }
+    var f: || -> Int = || 0
+    for i in 0..n {
+        a = some(Shared.new(Node { next: a }))
+        e = E.More(Shared.new(e))
+        l = L.Cons(i, l)
+        left = Tree.Fork(left, "a{i}", Tree.Leaf)
+        right = Tree.Fork(Tree.Leaf, "b{i}", right)
+        deep = N { kids: [deep] }
+        f = wrap(f)
+    }
+    let kept = l
+    let twice = Tree.Fork(left, "x", left)
+    var many: List[L] = []
+    for i in 0..1000 {
+        many.push(L.Cons(i, kept))
+    }
+    let job = task.spawn_thread(|| {
+        let _g = f
+        var seen = len(l) + deep.kids.len() + many.len()
+        if a.is_some() {
+            seen += 1
+        }
+        match e {
+            E.More(_) => seen += 1
+            E.Nil => {}
+        }
+        match twice {
+            Tree.Fork(_, s, _) => seen += s.len()
+            Tree.Leaf => {}
+        }
+        match right {
+            Tree.Fork(_, _, _) => seen += 1
+            Tree.Leaf => {}
+        }
+        seen
+    })
+    job.join() + len(kept)
+}
+
+fn main() !io !async {
+    let n = {N}
+    print(handed(n))
+    let job = task.spawn_thread(|| handed(n))
+    print(job.join())
+}
+"#;
+
+#[test]
+fn a_deep_value_is_handed_to_a_thread_on_a_bounded_stack() {
+    // `len(l)` and `len(kept)`, 1000 elements of `many`, one `kids`, and 1 + 1 + 1 + 1 for the matches.
+    let expected = |n: usize| format!("{0}\n{0}\n", 2 * n + 1005);
+    let n = 1_000_000;
+    let exe = common::build_exe("t", &HANDED.replace("{N}", &n.to_string()), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    let o = common::run_exe(&exe, &[]);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    let (out, err) = (common::text(&o.stdout), common::text(&o.stderr));
+    assert_eq!(o.status.code(), Some(0), "native failed:\n{out}{err}");
+    assert_eq!(out, expected(n), "{err}");
+}
