@@ -281,3 +281,72 @@ fn a_taken_function_may_hold_a_handle_and_type_arguments_change_nothing() {
     refused("task.start with type arguments", "fn main() {\n    task.scope(|s| {\n        let _h = task.start[Int](|| s.spawn(|| 1).join())\n    })\n}\n");
     accepted("task.scope with type arguments", "fn main() {\n    let x = task.scope[Int](|s| {\n        s.spawn(|| 1).join()\n    })\n    print(x)\n}\n", "1\n");
 }
+
+const LOST: &str = "a task returned `err` and nobody joined it";
+
+/// `body` run natively with one thread and four: (status, stdout, stderr) of each.
+fn natively(name: &str, src: &str) -> Vec<(i32, String, String)> {
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    {
+        let exe = common::build_exe(&name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"), src, &[]).unwrap();
+        let out = ["1", "4"]
+            .iter()
+            .map(|threads| {
+                let mut c = Command::new(&exe);
+                c.env("SIQ_THREADS", threads);
+                let o = common::run_limited(c, 60);
+                (o.status, o.stdout.replace("\r\n", "\n"), o.stderr)
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        out
+    }
+    #[cfg(not(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))))]
+    {
+        let _ = (name, src);
+        Vec::new()
+    }
+}
+
+/// An `err` nobody joined traps at the end of the scope by every route the static warning (`W0023`) does not see, and a joined or cancelled one
+/// does not, on the interpreter and natively with one thread and four.
+#[test]
+fn an_err_nobody_joined_does_not_vanish_at_the_end_of_the_scope() {
+    let head = "use std.task\nfn bad(n: Int) -> Res[Int, Str] {\n    if n > 0 {\n        err(\"boom\")\n    } else {\n        ok(n)\n    }\n}\nfn skip(h: task.Handle[Res[Int, Str]], take: Bool)!async {\n    if take {\n        let _r = h.join()\n    }\n}\nfn gen[T: Send](s: task.Scope, f: || -> T) {\n    let h = s.spawn(f)\n    let _k = h\n}\nstruct Keep {\n    h: task.Handle[Res[Int, Str]]\n}\n";
+    let run = |body: &str| format!("{head}fn work() -> Res[Int, Str]!async!stdio {{\n    task.scope(|s| {{\n{body}\n        ok(1)\n    }})\n}}\nfn main() {{\n    print(work().is_ok())\n}}\n");
+    let lost = [
+        ("joined on one path only", "let h = s.spawn(|| bad(1))\nif false {\n    print(h.join().is_ok())\n}"),
+        ("skipped by an early ?", "let a = s.spawn(|| bad(1))\nlet b = s.spawn(|| bad(2))\na.join()?\nb.join()?"),
+        ("through a helper", "skip(s.spawn(|| bad(1)), false)"),
+        ("in a struct field", "let _k = Keep { h: s.spawn(|| bad(1)) }"),
+        ("a generic result type", "gen(s, || bad(1))"),
+    ];
+    let fine = [
+        ("joined", "print(s.spawn(|| bad(1)).join().is_err())", "true\ntrue\n"),
+        ("ok nobody joined", "gen(s, || bad(0))\ngen(s, || 3)", "true\n"),
+        ("cancelled while it waits", "let h = s.spawn(|| {\n    task.sleep(50)\n    bad(1)\n})\ntask.yield_now()\nh.cancel()", "true\n"),
+    ];
+    for (name, body) in lost {
+        let src = run(body);
+        let e = common::interp(&src).expect_err(name);
+        assert!(e.contains(LOST), "{name}: {e}");
+        for (status, _, stderr) in natively(name, &src) {
+            assert_eq!(status, 101, "{name} natively: {stderr}");
+            assert!(stderr.contains(LOST), "{name} natively: {stderr}");
+        }
+    }
+    for (name, body, out) in fine {
+        let src = run(body);
+        assert_eq!(common::interp(&src).map_err(|e| format!("{name}: {e}")), Ok(out.to_string()), "{name}");
+        for (status, stdout, stderr) in natively(name, &src) {
+            assert_eq!((status, stdout.as_str()), (0, out), "{name} natively: {stderr}");
+        }
+    }
+}
+
+/// Under `task.supervise` such a task is counted when it ends, as a trap is, and dropped at the end of the scope.
+#[test]
+fn a_supervised_err_is_counted_and_dropped() {
+    let src = "use std.task\nfn bad() -> Res[Int, Str] {\n    err(\"boom\")\n}\nfn main() {\n    task.supervise(|s| {\n        let _a = s.spawn(|| bad())\n        task.yield_now()\n        print(s.failures())\n        let n = s.spawn(|| {\n            task.scope(|i| {\n                let _x = i.spawn(|| bad())\n            })\n            1\n        })\n        print(n.try_join().is_err())\n        print(s.failures())\n    })\n    print(\"end\")\n}\n";
+    assert_eq!(common::interp(src), Ok("1\ntrue\n2\nend\n".to_string()));
+}

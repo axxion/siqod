@@ -23,7 +23,8 @@ priv id:Int
 pub struct Channel[T]{
 priv id:Int
 }
-/// Runs `body` with a new scope, then waits for every task started in it.
+/// Runs `body` with a new scope, then waits for every task started in it. A task that answered `err` and was not joined traps the scope then: the
+/// failure does not vanish (also when the body left early, as by `?`). To ignore one, handle the `Res` inside the task. A cancelled task is not one.
 pub fn scope[T,e](body:|task.Scope|->T!e)->T!e!async{
 let s=task.Scope{id:task.sys_open_scope()}
 let result=body(s)
@@ -38,7 +39,7 @@ pub where:Str
 }
 /// Like `task.scope`, but a task started in it that traps does not end the program, does not fail the scope and does not stop its siblings: the
 /// failure is a value (`Handle.try_join`), and the scope counts it (`Scope.failures`); one nobody asks for is counted and dropped. `join` of a
-/// failed task still fails, with its trap. A task started in a scope inside such a task is contained too, and its failure fails that scope as a
+/// failed task still fails, with its trap. A task that answers `err` counts in `failures()` as one that failed, and one nobody joins is dropped. A task started in a scope inside such a task is contained too, and its failure fails that scope as a
 /// trap does. Only for the interpreter and `siq test` (`--sim` too); a native or `wasm` build refuses it (`E0526`). A trap inside `Shared.lock`
 /// or `update_owned` (a change in place) still ends the program; one in the other `Shared` methods leaves the value as it was.
 pub fn supervise[T,e](body:|task.Scope|->T!e)->T!e!async{
@@ -154,7 +155,8 @@ none=>none
 }
 }
 impl task.Scope{
-/// How many tasks of this scope have failed so far (only a scope of `task.supervise` or one inside a task of it has any).
+/// How many tasks of this scope have failed so far (only a scope of `task.supervise` or one inside a task of it has any). A scope of
+/// `task.supervise` counts a task that answered `err` too, joined or not.
 pub fn failures(self)->Int{
 let st=task.sys_state()
 if st.open[self.id]<0{
@@ -1581,8 +1583,18 @@ fn sys_step[T](w:Int)->Int{
 let e:||->task.Next[T]=task.sys_unbox(w)
 match e(){
 Done(v)=>{
+let bad=task.sys_is_err(v)
 var st=task.sys_state()
-st.result[task.sys_me(st)]=task.sys_send_box(v)
+let me=task.sys_me(st)
+st.result[me]=task.sys_send_box(v)
+if bad{
+// An `err` nobody may look at: marked in the word a trap is kept in (a task that returned has none), and counted as a trap is under `task.supervise`.
+st.trap[me]=-1
+let sc=st.scope[me]
+if sc>=0 and st.supervised[sc]{
+st.lost[sc]+=1
+}
+}
 task.sys_put(own st)
 0
 }
@@ -1590,6 +1602,9 @@ More(rest)=>task.sys_box(rest)
 Again=>task.sys_box(e)
 }
 }
+/// Whether `v` is a `Res` holding `err`: the compiler puts the test of the variant in place of the call, for the type at hand.
+@intrinsic
+fn sys_is_err[T](v:T)->Bool
 /// Releases a result nobody joined.
 fn sys_release[T](w:Int){
 let _v:T=task.sys_unbox(w)
@@ -2282,6 +2297,11 @@ let w=all.trap[t]
 all.trap[t]=0
 task.sys_put(own all)
 task.sys_rethrow(w)
+return
+}
+if all.trap[t]==-1 and not all.cancelled[t]and not all.supervised[scope]{
+task.sys_put(own all)
+task.sys_fail("a task returned `err` and nobody joined it: join it and handle the result, or handle the `Res` inside the task")
 return
 }
 let w=all.result[t]
