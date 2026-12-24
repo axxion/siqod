@@ -98,7 +98,7 @@ fn a_removed_or_hidden_public_item_is_reported_without_a_clause() {
         ("method-private", method("pub "), method(""), 1, "impl S.m: no longer public"),
         ("impl", format!("{trait_}{imp}{main}"), format!("{trait_}{main}"), 1, "1 weakened or breaking, 0 other"),
         ("extern", ext("pub "), main.to_string(), 1, "extern abs: public and gone"),
-        ("extern-own", ext(""), main.to_string(), 0, "note: main: extern abs: private `extern` gone"),
+        ("extern-own", ext(""), main.to_string(), 1, "weaker: main: extern abs: `extern` gone"),
     ];
     for (name, before, after, status, said) in cases {
         let old = package(&dir, &format!("{name}-old"), &before);
