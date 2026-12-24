@@ -1,0 +1,656 @@
+@derive(Json)
+struct Record{
+value:Str
+until:Int
+version:Int
+}
+@derive(Json)
+struct Image{
+tick:Int
+revision:Int
+rows:Map[Str,Record]
+}
+pub struct State{
+current:Image
+history:List[Image]
+}
+pub fn empty()->State{
+State{current:Image{tick:0,revision:0,rows:Map.new()},history:[]}
+}
+pub fn snapshot(s:State)->Res[Str,Str]{
+if not s.history.is_empty(){
+return err("uncommitted changes")
+}
+ok(json.encode(s.current))
+}
+pub fn restore(text:Str)->Res[State,Str]{
+let img=json.decode[Image](text)?
+if img.tick<0 or img.revision<0 or img.revision>1000000000000 or img.tick>1000000000000{
+return err("invalid clock")
+}
+for(k,row)in img.rows.entries(){
+if k.split("").len()!=1 or k.trim()!=k or row.version<1 or row.version>img.revision{
+return err("invalid record")
+}
+if row.until!=0 and row.until<=img.tick{
+return err("expired record")
+}
+}
+ok(State{current:img,history:[]})
+}
+fn bound(raw:Str)->Res[Int,Str]{
+let n=raw.parse_int().ok_or("integer expected")?
+if n<-1000000000000 or n>1000000000000{
+return err("number too large")
+}
+ok(n)
+}
+fn lookup(s:State,key:Str)->Res[Record,Str]{
+s.current.rows.get(key).ok_or("missing: {key}")
+}
+fn save(mut s:State,key:Str,value:Str,until:Int)->Res[Str,Str]{
+if s.current.revision>=1000000000000{
+return err("revision exhausted")
+}
+s.current.revision+=1
+let r=s.current.revision
+s.current.rows[key]=Record{value:value,until:until,version:r}
+ok("{r}")
+}
+fn shift(mut s:State,key:Str,delta:Int)->Res[Str,Str]{
+var prior=0
+var deadline=0
+if s.current.rows.contains(key){
+let entry=lookup(s,key)?
+prior=bound(entry.value)?
+deadline=entry.until
+}
+let result=prior+delta
+let _checked=bound("{result}")?
+let _rev=save(mut s,key,"{result}",deadline)?
+ok("{result}")
+}
+fn advance(mut s:State,amount:Int)->Res[Str,Str]{
+if amount<0 or s.current.tick+amount>1000000000000{
+return err("invalid clock step")
+}
+s.current.tick+=amount
+var removed=0
+for(k,v)in s.current.rows.entries(){
+if v.until>0 and v.until<=s.current.tick{
+s.current.rows.remove(k)
+removed+=1
+}
+}
+ok("{removed}")
+}
+fn relocate(mut s:State,key:Str,destination:Str,remove_source:Bool)->Res[Str,Str]{
+if s.current.rows.contains(destination){
+return err("destination exists")
+}
+let entry=lookup(s,key)?
+let reply=save(mut s,destination,entry.value,entry.until)?
+if remove_source{
+s.current.rows.remove(key)
+}
+ok(reply)
+}
+fn erase(mut s:State,keys:List[Str])->Res[Str,Str]{
+var removed=0
+for k in keys{
+if s.current.rows.remove(k).is_some(){
+removed+=1
+}
+}
+ok("{removed}")
+}
+fn scan(s:State,keys:List[Str])->Str{
+var output=[]
+for k in keys{
+let x=s.current.rows[k]
+output.push("{k}={x.value}")
+}
+output.join("; ")
+}
+pub fn execute(mut s:State,line:Str)->Res[Str,Str]{
+let words=line.split("")
+if words.is_empty(){
+return err("empty command")
+}
+match words[0].upper(){
+"SET"=>{
+if words.len()<3{
+return err("usage: SET key value...")
+}
+let key=words[1]
+let value=words.drop(2).join(" ")
+save(mut s,key,value,0)
+}
+"ADD"=>{
+if words.len()<3{
+return err("usage: ADD key value...")
+}
+let key=words[1]
+let value=words.drop(2).join(" ")
+if s.current.rows.contains(key){
+return err("exists")
+}
+save(mut s,key,value,0)
+}
+"GET"=>{
+if words.len()!=2{
+return err("usage: GET key")
+}
+let key=words[1]
+ok(lookup(s,key)?.value)
+}
+"VERSION"=>{
+if words.len()!=2{
+return err("usage: VERSION key")
+}
+let key=words[1]
+let n=lookup(s,key)?.version
+ok("{n}")
+}
+"CAS"=>{
+if words.len()<4{
+return err("usage: CAS key version value...")
+}
+let key=words[1]
+let version=words[2]
+let value=words.drop(3).join(" ")
+if lookup(s,key)?.version!=bound(version)?{
+return err("stale")
+}
+save(mut s,key,value,0)
+}
+"APPEND"=>{
+if words.len()<3{
+return err("usage: APPEND key suffix...")
+}
+let key=words[1]
+let suffix=words.drop(2).join(" ")
+let x=lookup(s,key)?
+save(mut s,key,x.value+suffix,x.until)
+}
+"INCR"=>{
+if words.len()!=3{
+return err("usage: INCR key amount")
+}
+let key=words[1]
+let amount=words[2]
+shift(mut s,key,bound(amount)?)
+}
+"DECR"=>{
+if words.len()!=3{
+return err("usage: DECR key amount")
+}
+let key=words[1]
+let amount=words[2]
+shift(mut s,key,-bound(amount)?)
+}
+"DEL"=>{
+if words.len()!=2{
+return err("usage: DEL key")
+}
+let key=words[1]
+erase(mut s,[key])
+}
+"CLEAR"=>{
+if words.len()!=1{
+return err("usage: CLEAR")
+}
+erase(mut s,s.current.rows.keys())
+}
+"PURGE"=>{
+if words.len()!=2{
+return err("usage: PURGE prefix")
+}
+let prefix=words[1]
+erase(mut s,s.current.rows.keys().filter(|k|k.starts_with(prefix)))
+}
+"EXISTS"=>{
+if words.len()!=2{
+return err("usage: EXISTS key")
+}
+let key=words[1]
+if s.current.rows.contains(key){
+ok("1")
+}else{
+ok("0")
+}
+}
+"COUNT"=>{
+if words.len()!=1{
+return err("usage: COUNT")
+}
+let n=s.current.rows.len()
+ok("{n}")
+}
+"EXPIRE"=>{
+if words.len()!=3{
+return err("usage: EXPIRE key duration")
+}
+let key=words[1]
+let duration=words[2]
+let x=lookup(s,key)?
+let n=bound(duration)?
+if n<=0 or n+s.current.tick>1000000000000{
+return err("invalid duration")
+}
+let deadline=n+s.current.tick
+save(mut s,key,x.value,deadline)
+}
+"PERSIST"=>{
+if words.len()!=2{
+return err("usage: PERSIST key")
+}
+let key=words[1]
+let x=lookup(s,key)?
+save(mut s,key,x.value,0)
+}
+"TTL"=>{
+if words.len()!=2{
+return err("usage: TTL key")
+}
+let key=words[1]
+let x=lookup(s,key)?
+if x.until==0{
+return ok("forever")
+}
+let n=x.until-s.current.tick
+ok("{n}")
+}
+"TICK"=>{
+if words.len()!=2{
+return err("usage: TICK amount")
+}
+let amount=words[1]
+advance(mut s,bound(amount)?)
+}
+"TIME"=>{
+if words.len()!=1{
+return err("usage: TIME")
+}
+let n=s.current.tick
+ok("{n}")
+}
+"COPY"=>{
+if words.len()!=3{
+return err("usage: COPY key dest")
+}
+let key=words[1]
+let dest=words[2]
+relocate(mut s,key,dest,false)
+}
+"MOVE"=>{
+if words.len()!=3{
+return err("usage: MOVE key dest")
+}
+let key=words[1]
+let dest=words[2]
+relocate(mut s,key,dest,true)
+}
+"KEYS"=>{
+if words.len()!=1{
+return err("usage: KEYS")
+}
+ok(s.current.rows.keys().join(" "))
+}
+"DUMP"=>{
+if words.len()!=1{
+return err("usage: DUMP")
+}
+ok(scan(s,s.current.rows.keys()))
+}
+"SCAN"=>{
+if words.len()!=2{
+return err("usage: SCAN prefix")
+}
+let prefix=words[1]
+ok(scan(s,s.current.rows.keys().filter(|k|k.starts_with(prefix))))
+}
+"RANGE"=>{
+if words.len()!=3{
+return err("usage: RANGE lo hi")
+}
+let lo=words[1]
+let hi=words[2]
+if lo>hi{
+return err("reversed range")
+}
+ok(scan(s,s.current.rows.keys().filter(|k|k>=lo and k<hi)))
+}
+"FIND"=>{
+if words.len()<2{
+return err("usage: FIND needle...")
+}
+let needle=words.drop(1).join(" ")
+ok(scan(s,s.current.rows.keys().filter(|k|s.current.rows[k].value.contains(needle))))
+}
+"BEGIN"=>{
+if words.len()!=1{
+return err("usage: BEGIN")
+}
+if s.history.len()>=32{
+return err("too deep")
+}
+s.history.push(s.current)
+ok("begun")
+}
+"COMMIT"=>{
+if words.len()!=1{
+return err("usage: COMMIT")
+}
+let _old=s.history.pop().ok_or("no transaction")?
+ok("committed")
+}
+"ROLLBACK"=>{
+if words.len()!=1{
+return err("usage: ROLLBACK")
+}
+let old=s.history.pop().ok_or("no transaction")?
+s.current=old
+ok("rolled back")
+}
+"DEPTH"=>{
+if words.len()!=1{
+return err("usage: DEPTH")
+}
+let n=s.history.len()
+ok("{n}")
+}
+_=>err("unknown command")
+}
+}
+test"a wrong number of words is an error"{
+var s=empty()
+for line in["SET","ADD","GET","GET x x","VERSION","VERSION x x","CAS","APPEND","INCR","INCR x x x","DECR","DECR x x x","DEL","DEL x x","CLEAR x","PURGE","PURGE x x","EXISTS","EXISTS x x","COUNT x","EXPIRE","EXPIRE x x x","PERSIST","PERSIST x x","TTL","TTL x x","TICK","TICK x x","TIME x","COPY","COPY x x x","MOVE","MOVE x x x","KEYS x","DUMP x","SCAN","SCAN x x","RANGE","RANGE x x x","FIND","BEGIN x","COMMIT x","ROLLBACK x","DEPTH x"]{
+assert execute(mut s,line).is_err(),line
+}
+}
+test"fresh"{
+var s=empty()
+assert execute(mut s,"COUNT").unwrap()=="0"
+assert execute(mut s,"KEYS").unwrap()==""
+assert execute(mut s,"GET x").is_err()
+assert execute(mut s,"EXISTS x").unwrap()=="0"
+assert execute(mut s,"TIME").unwrap()=="0"
+assert execute(mut s,"DEPTH").unwrap()=="0"
+}
+test"set"{
+var s=empty()
+assert execute(mut s,"set k hello   world").unwrap()=="1"
+assert execute(mut s,"GET k").unwrap()=="hello world"
+assert execute(mut s,"SET k bye").unwrap()=="2"
+assert execute(mut s,"GET k").unwrap()=="bye"
+assert execute(mut s,"COUNT").unwrap()=="1"
+}
+test"add"{
+var s=empty()
+assert execute(mut s,"ADD a hi").unwrap()=="1"
+assert execute(mut s,"ADD a bye").is_err()
+assert execute(mut s,"GET a").unwrap()=="hi"
+assert execute(mut s,"EXISTS a").unwrap()=="1"
+}
+test"conditional"{
+var s=empty()
+assert execute(mut s,"SET k old").unwrap()=="1"
+assert execute(mut s,"VERSION k").unwrap()=="1"
+assert execute(mut s,"CAS k 2 no").is_err()
+assert execute(mut s,"CAS k 1 yes").unwrap()=="2"
+assert execute(mut s,"GET k").unwrap()=="yes"
+assert execute(mut s,"CAS k 1 stale").is_err()
+}
+test"aba"{
+var s=empty()
+assert execute(mut s,"SET k old").unwrap()=="1"
+assert execute(mut s,"DEL k").unwrap()=="1"
+assert execute(mut s,"SET k old").unwrap()=="2"
+assert execute(mut s,"CAS k 1 bad").is_err()
+assert execute(mut s,"VERSION k").unwrap()=="2"
+}
+test"append"{
+var s=empty()
+assert execute(mut s,"APPEND no x").is_err()
+assert execute(mut s,"SET a café").is_ok()
+assert execute(mut s,"APPEND a au lait").is_ok()
+assert execute(mut s,"GET a").unwrap()=="caféau lait"
+}
+test"arithmetic"{
+var s=empty()
+assert execute(mut s,"INCR a 5").unwrap()=="5"
+assert execute(mut s,"DECR a 7").unwrap()=="-2"
+assert execute(mut s,"DECR a -10").unwrap()=="8"
+assert execute(mut s,"INCR a -8").unwrap()=="0"
+assert execute(mut s,"GET a").unwrap()=="0"
+}
+test"syntax"{
+var s=empty()
+assert execute(mut s,"SET a hi").is_ok()
+assert execute(mut s,"INCR a 1").is_err()
+assert execute(mut s,"GET a").unwrap()=="hi"
+assert execute(mut s,"DECR a z").is_err()
+assert execute(mut s,"VERSION a").unwrap()=="1"
+}
+test"bounds"{
+var s=empty()
+assert execute(mut s,"SET a 1000000000000").is_ok()
+assert execute(mut s,"INCR a 1").is_err()
+assert execute(mut s,"DECR a -1").is_err()
+assert execute(mut s,"GET a").unwrap()=="1000000000000"
+assert execute(mut s,"INCR b 1000000000001").is_err()
+}
+test"deletion"{
+var s=empty()
+assert execute(mut s,"SET a red").is_ok()
+assert execute(mut s,"SET b blue").is_ok()
+assert execute(mut s,"DEL a").unwrap()=="1"
+assert execute(mut s,"DEL a").unwrap()=="0"
+assert execute(mut s,"CLEAR").unwrap()=="1"
+assert execute(mut s,"CLEAR").unwrap()=="0"
+}
+test"prefix"{
+var s=empty()
+assert execute(mut s,"SET a A").is_ok()
+assert execute(mut s,"SET aa B").is_ok()
+assert execute(mut s,"SET ba C").is_ok()
+assert execute(mut s,"PURGE a").unwrap()=="2"
+assert execute(mut s,"KEYS").unwrap()=="ba"
+assert execute(mut s,"PURGE a").unwrap()=="0"
+}
+test"expiration"{
+var s=empty()
+assert execute(mut s,"SET a clock").is_ok()
+assert execute(mut s,"TTL a").unwrap()=="forever"
+assert execute(mut s,"EXPIRE a 5").is_ok()
+assert execute(mut s,"TICK 4").unwrap()=="0"
+assert execute(mut s,"TTL a").unwrap()=="1"
+assert execute(mut s,"TICK 1").unwrap()=="1"
+assert execute(mut s,"TTL a").is_err()
+assert execute(mut s,"COUNT").unwrap()=="0"
+}
+test"persist"{
+var s=empty()
+assert execute(mut s,"SET a old").is_ok()
+assert execute(mut s,"EXPIRE a 1").is_ok()
+assert execute(mut s,"PERSIST a").is_ok()
+assert execute(mut s,"TICK 5").unwrap()=="0"
+assert execute(mut s,"GET a").unwrap()=="old"
+assert execute(mut s,"TTL a").unwrap()=="forever"
+}
+test"reset timer"{
+var s=empty()
+assert execute(mut s,"SET a old").is_ok()
+assert execute(mut s,"EXPIRE a 1").is_ok()
+assert execute(mut s,"SET a new").is_ok()
+assert execute(mut s,"TICK 1").unwrap()=="0"
+assert execute(mut s,"GET a").unwrap()=="new"
+}
+test"bad time"{
+var s=empty()
+assert execute(mut s,"TICK -1").is_err()
+assert execute(mut s,"TICK now").is_err()
+assert execute(mut s,"SET x y").is_ok()
+assert execute(mut s,"EXPIRE x 0").is_err()
+assert execute(mut s,"EXPIRE x -3").is_err()
+assert execute(mut s,"TIME").unwrap()=="0"
+}
+test"propagate timer"{
+var s=empty()
+assert execute(mut s,"SET a 1").is_ok()
+assert execute(mut s,"EXPIRE a 4").is_ok()
+assert execute(mut s,"INCR a 9").unwrap()=="10"
+assert execute(mut s,"APPEND a 0").is_ok()
+assert execute(mut s,"TTL a").unwrap()=="4"
+assert execute(mut s,"TICK 4").unwrap()=="1"
+}
+test"copy"{
+var s=empty()
+assert execute(mut s,"SET a x").is_ok()
+assert execute(mut s,"COPY a b").unwrap()=="2"
+assert execute(mut s,"COPY a a").is_err()
+assert execute(mut s,"SET a y").is_ok()
+assert execute(mut s,"GET b").unwrap()=="x"
+assert execute(mut s,"VERSION b").unwrap()=="2"
+}
+test"move"{
+var s=empty()
+assert execute(mut s,"SET a x").is_ok()
+assert execute(mut s,"MOVE a b").unwrap()=="2"
+assert execute(mut s,"EXISTS a").unwrap()=="0"
+assert execute(mut s,"MOVE a c").is_err()
+assert execute(mut s,"GET b").unwrap()=="x"
+}
+test"collision"{
+var s=empty()
+assert execute(mut s,"SET a x").is_ok()
+assert execute(mut s,"SET b y").is_ok()
+assert execute(mut s,"MOVE a b").is_err()
+assert execute(mut s,"GET a").unwrap()=="x"
+assert execute(mut s,"GET b").unwrap()=="y"
+}
+test"twins"{
+var s=empty()
+assert execute(mut s,"SET a x").is_ok()
+assert execute(mut s,"EXPIRE a 5").is_ok()
+assert execute(mut s,"COPY a b").is_ok()
+assert execute(mut s,"MOVE a c").is_ok()
+assert execute(mut s,"TICK 5").unwrap()=="2"
+assert execute(mut s,"KEYS").unwrap()==""
+}
+test"ordering"{
+var s=empty()
+assert execute(mut s,"SET z 1").is_ok()
+assert execute(mut s,"SET aa 2").is_ok()
+assert execute(mut s,"SET a 3").is_ok()
+assert execute(mut s,"KEYS").unwrap()=="a aa z"
+assert execute(mut s,"DUMP").unwrap()=="a=3; aa=2; z=1"
+}
+test"range"{
+var s=empty()
+assert execute(mut s,"SET a 1").is_ok()
+assert execute(mut s,"SET b 2").is_ok()
+assert execute(mut s,"SET c 3").is_ok()
+assert execute(mut s,"RANGE a c").unwrap()=="a=1; b=2"
+assert execute(mut s,"RANGE b b").unwrap()==""
+assert execute(mut s,"RANGE c b").is_err()
+}
+test"search"{
+var s=empty()
+assert execute(mut s,"SET p/a red pear").is_ok()
+assert execute(mut s,"SET p/b green apple").is_ok()
+assert execute(mut s,"SET q/c red plum").is_ok()
+assert execute(mut s,"SCAN p/").unwrap()=="p/a=red pear; p/b=green apple"
+assert execute(mut s,"FIND red").unwrap()=="p/a=red pear; q/c=red plum"
+assert execute(mut s,"FIND ripe").unwrap()==""
+}
+test"transaction"{
+var s=empty()
+assert execute(mut s,"BEGIN").is_ok()
+assert execute(mut s,"SET a 1").is_ok()
+assert execute(mut s,"COMMIT").is_ok()
+assert execute(mut s,"DEPTH").unwrap()=="0"
+assert execute(mut s,"GET a").unwrap()=="1"
+assert execute(mut s,"ROLLBACK").is_err()
+}
+test"rollback clock"{
+var s=empty()
+assert execute(mut s,"SET a 1").is_ok()
+assert execute(mut s,"EXPIRE a 1").is_ok()
+assert execute(mut s,"BEGIN").is_ok()
+assert execute(mut s,"TICK 3").unwrap()=="1"
+assert execute(mut s,"ROLLBACK").is_ok()
+assert execute(mut s,"GET a").unwrap()=="1"
+assert execute(mut s,"TIME").unwrap()=="0"
+}
+test"nested"{
+var s=empty()
+assert execute(mut s,"BEGIN").is_ok()
+assert execute(mut s,"INCR a 1").is_ok()
+assert execute(mut s,"BEGIN").is_ok()
+assert execute(mut s,"DEPTH").unwrap()=="2"
+assert execute(mut s,"INCR a 1").is_ok()
+assert execute(mut s,"COMMIT").is_ok()
+assert execute(mut s,"GET a").unwrap()=="2"
+assert execute(mut s,"ROLLBACK").is_ok()
+assert execute(mut s,"GET a").is_err()
+}
+test"savepoint"{
+var s=empty()
+assert execute(mut s,"BEGIN").is_ok()
+assert execute(mut s,"SET k 1").is_ok()
+assert execute(mut s,"BEGIN").is_ok()
+assert execute(mut s,"SET k 2").is_ok()
+assert execute(mut s,"ROLLBACK").is_ok()
+assert execute(mut s,"GET k").unwrap()=="1"
+assert execute(mut s,"COMMIT").is_ok()
+assert execute(mut s,"VERSION k").unwrap()=="1"
+}
+test"unknown"{
+var s=empty()
+assert execute(mut s,"").is_err()
+assert execute(mut s,"foo").is_err()
+assert execute(mut s,"COMMIT").is_err()
+assert execute(mut s,"ROLLBACK").is_err()
+assert execute(mut s,"DEPTH").unwrap()=="0"
+}
+test"json roundtrip"{
+var s=empty()
+assert execute(mut s,"SET a crème brûlée").is_ok()
+assert execute(mut s,"EXPIRE a 5").is_ok()
+assert execute(mut s,"TICK 1").is_ok()
+var t=restore(snapshot(s).unwrap()).unwrap()
+assert execute(mut t,"TTL a").unwrap()=="4"
+assert execute(mut t,"GET a").unwrap()=="crème brûlée"
+assert execute(mut t,"VERSION a").unwrap()=="2"
+}
+test"partial transaction is invisible to disk"{
+var s=empty()
+let previous=snapshot(s).unwrap()
+assert execute(mut s,"BEGIN").is_ok()
+assert execute(mut s,"INCR a 1").is_ok()
+assert snapshot(s).is_err()
+assert execute(mut s,"ROLLBACK").is_ok()
+assert snapshot(s).unwrap()==previous
+}
+test"restore rejects malformed snapshots"{
+assert restore("").is_err()
+assert restore("[]").is_err()
+assert restore("null").is_err()
+assert restore("3").is_err()
+}
+test"savepoint limit"{
+var s=empty()
+for i in 0..32{
+assert execute(mut s,"BEGIN").is_ok()
+assert execute(mut s,"SET counter {i}").is_ok()
+}
+assert execute(mut s,"BEGIN").is_err()
+for i in 0..32{
+let k=31-i
+assert execute(mut s,"GET counter").unwrap()=="{k}"
+assert execute(mut s,"ROLLBACK").is_ok()
+}
+assert snapshot(s).unwrap()==snapshot(empty()).unwrap()
+}

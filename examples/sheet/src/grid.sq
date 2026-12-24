@@ -1,0 +1,555 @@
+pub struct State{
+cells:Map[Str,Str]
+undo:List[Map[Str,Str]]
+redo:List[Map[Str,Str]]
+}
+pub fn empty()->State{
+State{cells:Map.new(),undo:[],redo:[]}
+}
+fn address(name:Str)->Res[(Int,Int),Str]{
+if name.len()<2 or name.len()>5{
+return err("#REF")
+}
+let col=name.upper().chars()[0].code()-65
+let row=name[1..].parse_int().ok_or("#REF")?
+if row<1 or row>9999 or col<0 or col>25 or name[1..]!="{row}"{
+return err("#REF")
+}
+ok((col,row))
+}
+fn key(name:Str)->Res[Str,Str]{
+let _pos=address(name)?
+ok(name.upper())
+}
+fn cell(x:Int,y:Int)->Str{
+let c=Char.from_code(65+x)
+"{c}{y}"
+}
+fn rectangle(first:Str,last:Str)->Res[List[Str],Str]{
+let(x,y)=address(first)?
+let(u,v)=address(last)?
+if u<x or v<y or(u-x+1)*(v-y+1)>4096{
+return err("#RANGE")
+}
+var names=[]
+for j in y..=v{
+for i in x..=u{
+names.push(cell(i,j))
+}
+}
+ok(names)
+}
+fn checkpoint(mut s:State){
+if s.undo.len()==64{
+s.undo.remove(0)
+}
+s.undo.push(s.cells)
+s.redo=[]
+}
+fn write(mut s:State,names:List[Str],formula:Str)->Res[Str,Str]{
+checkpoint(mut s)
+for name in names{
+if formula==""{
+s.cells.remove(name)
+}else{
+s.cells[name]=formula
+}
+}
+let n=names.len()
+ok("{n}")
+}
+fn bounded(n:Int)->Res[Int,Str]{
+if n<-1000000000 or n>1000000000{
+err("#NUM")
+}else{
+ok(n)
+}
+}
+fn arithmetic(a:Int,op:Str,b:Int)->Res[Int,Str]{
+match op{
+"+"=>bounded(a+b)
+"-"=>bounded(a-b)
+"*"=>bounded(a*b)
+"/"=>{
+if b==0{
+return err("#DIV0")
+}
+bounded(a/b)
+}
+"%"=>{
+if b==0{
+return err("#DIV0")
+}
+bounded(a%b)
+}
+"MIN"=>ok(min(a,b))
+"MAX"=>ok(max(a,b))
+"="=>ok(if a==b{1}else{0})
+">"=>ok(if a>b{1}else{0})
+"<"=>ok(if a<b{1}else{0})
+_=>err("#OP")
+}
+}
+fn aggregate(rows:List[Int],op:Str)->Res[Int,Str]{
+if rows.is_empty(){
+return err("#EMPTY")
+}
+let total=rows.sum()
+let count=rows.len()
+match op{
+"SUM"=>bounded(total)
+"AVG"=>bounded(total/count)
+"MIN"=>ok(rows.min().unwrap())
+"MAX"=>ok(rows.max().unwrap())
+"COUNT"=>ok(count)
+"SPAN"=>bounded(rows.max().unwrap()-rows.min().unwrap())
+"MEDIAN"=>ok(rows.sorted()[(count-1)/2])
+"NONZERO"=>ok(rows.count(|x|x!=0))
+_=>err("#OP")
+}
+}
+struct Context{
+cells:Map[Str,Str]
+path:List[Str]
+cache:Map[Str,Int]
+}
+fn context(s:State)->Context{
+Context{cells:s.cells,path:[],cache:Map.new()}
+}
+fn evaluate(mut ctx:Context,name:Str)->Res[Int,Str]{
+let k=key(name)?
+if ctx.cache.contains(k){
+return ok(ctx.cache[k])
+}
+if ctx.path.contains(k){
+return err("#CYCLE")
+}
+if ctx.path.len()>=64{
+return err("#DEPTH")
+}
+let formula=ctx.cells.get(k).unwrap_or("0")
+ctx.path.push(k)
+let result=calculate(mut ctx,formula)
+ctx.path.pop()
+let n=result?
+ctx.cache[k]=n
+ok(n)
+}
+fn read_range(mut ctx:Context,first:Str,last:Str)->Res[List[Int],Str]{
+let names=rectangle(first,last)?
+var rows=[]
+for k in names{
+rows.push(evaluate(mut ctx,k)?)
+}
+ok(rows)
+}
+fn operand(mut ctx:Context,token:Str)->Res[Int,Str]{
+match token.parse_int(){
+some(n)=>bounded(n)
+none=>evaluate(mut ctx,token)
+}
+}
+// Formulas use postfix operators, e.g. = A1 2 * B1 +.
+fn calculate(mut ctx:Context,text:Str)->Res[Int,Str]{
+if not text.starts_with("="){
+return bounded(text.parse_int().ok_or("#VALUE")?)
+}
+var stack:List[Int]=[]
+for token in text[1..].upper().split(""){
+let parts=token.split(":")
+if parts.len()==3{
+let values=read_range(mut ctx,parts[1],parts[2])?
+stack.push(aggregate(values,parts[0])?)
+}else if token=="ABS"or token=="NEG"{
+let a=stack.pop().ok_or("#ARGS")?
+stack.push(if token=="ABS"{abs(a)}else{-a})
+}else if token=="IF"{
+let no=stack.pop().ok_or("#ARGS")?
+let yes=stack.pop().ok_or("#ARGS")?
+let condition=stack.pop().ok_or("#ARGS")?
+stack.push(if condition==0{no}else{yes})
+}else if["+","-","*","/","%","=","<",">","MIN","MAX"].contains(token){
+let b=stack.pop().ok_or("#ARGS")?
+let a=stack.pop().ok_or("#ARGS")?
+stack.push(arithmetic(a,token,b)?)
+}else{
+stack.push(operand(mut ctx,token)?)
+}
+}
+if stack.len()!=1{
+return err("#ARGS")
+}
+ok(stack[0])
+}
+fn number(n:Int)->Res[Str,Str]{
+ok("{n}")
+}
+fn display(s:State,first:Str,last:Str,sep:Str)->Res[Str,Str]{
+let names=rectangle(first,last)?
+let(x,_y)=address(first)?
+let(u,_v)=address(last)?
+var ctx=context(s)
+var out=[]
+for row in names.chunks(u-x+1){
+var values=[]
+for k in row{
+match evaluate(mut ctx,k){
+ok(n)=>values.push("{n}")
+err(e)=>values.push(e)
+}
+}
+out.push(values.join(sep))
+}
+ok(out.join("\n"))
+}
+pub fn execute(mut s:State,line:Str)->Res[Str,Str]{
+let words=line.split("")
+if words.is_empty(){
+return err("empty command")
+}
+match words[0].upper(){
+"SET"=>{
+if words.len()<3{
+return err("usage: SET name formula...")
+}
+let name=words[1]
+let formula=words.drop(2).join(" ")
+write(mut s,[key(name)?],formula)
+}
+"GET"=>{
+if words.len()!=2{
+return err("usage: GET name")
+}
+let name=words[1]
+var ctx=context(s)
+number(evaluate(mut ctx,name)?)
+}
+"RAW"=>{
+if words.len()!=2{
+return err("usage: RAW name")
+}
+let name=words[1]
+ok(s.cells.get(key(name)?).unwrap_or(""))
+}
+"DROP"=>{
+if words.len()!=2{
+return err("usage: DROP name")
+}
+let name=words[1]
+write(mut s,[key(name)?],"")
+}
+"FILL"=>{
+if words.len()<4{
+return err("usage: FILL first last formula...")
+}
+let first=words[1]
+let last=words[2]
+let formula=words.drop(3).join(" ")
+write(mut s,rectangle(first,last)?,formula)
+}
+"CLEAR"=>{
+if words.len()!=3{
+return err("usage: CLEAR first last")
+}
+let first=words[1]
+let last=words[2]
+write(mut s,rectangle(first,last)?,"")
+}
+"COPY"=>{
+if words.len()!=3{
+return err("usage: COPY source target")
+}
+let source=words[1]
+let target=words[2]
+let formula=s.cells.get(key(source)?).unwrap_or("")
+write(mut s,[key(target)?],formula)
+}
+"FREEZE"=>{
+if words.len()!=3{
+return err("usage: FREEZE first last")
+}
+let first=words[1]
+let last=words[2]
+let names=rectangle(first,last)?
+var ctx=context(s)
+let vals=read_range(mut ctx,first,last)?
+checkpoint(mut s)
+for(k,n)in names.zip(vals){
+s.cells[k]="{n}"
+}
+number(names.len())
+}
+"SERIES"=>{
+if words.len()!=5{
+return err("usage: SERIES first last start step")
+}
+let first=words[1]
+let last=words[2]
+let start=words[3]
+let step=words[4]
+let names=rectangle(first,last)?
+let a=bounded(start.parse_int().ok_or("#VALUE")?)?
+let d=bounded(step.parse_int().ok_or("#VALUE")?)?
+let _end=bounded(a+d*(names.len()-1))?
+checkpoint(mut s)
+for(i,k)in names.enumerate(){
+let n=a+i*d
+s.cells[k]="{n}"
+}
+number(names.len())
+}
+"UNDO"=>{
+if words.len()!=1{
+return err("usage: UNDO")
+}
+let old=s.undo.pop().ok_or("no undo")?
+s.redo.push(s.cells)
+s.cells=old
+ok("ok")
+}
+"REDO"=>{
+if words.len()!=1{
+return err("usage: REDO")
+}
+let old=s.redo.pop().ok_or("no redo")?
+s.undo.push(s.cells)
+s.cells=old
+ok("ok")
+}
+"PRINT"=>{
+if words.len()!=3{
+return err("usage: PRINT first last")
+}
+let first=words[1]
+let last=words[2]
+display(s,first,last," ")
+}
+"CSV"=>{
+if words.len()!=3{
+return err("usage: CSV first last")
+}
+let first=words[1]
+let last=words[2]
+display(s,first,last,",")
+}
+"EVAL"=>{
+if words.len()<2{
+return err("usage: EVAL formula...")
+}
+let formula=words.drop(1).join(" ")
+var ctx=context(s)
+number(calculate(mut ctx,"="+formula)?)
+}
+"SIZE"=>{
+if words.len()!=1{
+return err("usage: SIZE")
+}
+number(s.cells.len())
+}
+"LIST"=>{
+if words.len()!=1{
+return err("usage: LIST")
+}
+ok(s.cells.keys().join(" "))
+}
+"FIND"=>{
+if words.len()<2{
+return err("usage: FIND term...")
+}
+let term=words.drop(1).join(" ")
+var matches=[]
+for(k,v)in s.cells.entries(){
+if v.contains(term){
+matches.push(k)
+}
+}
+ok(matches.join(" "))
+}
+_=>{
+let op=words[0].upper()
+if not["SUM","AVG","MIN","MAX","SPAN","COUNT","NONZERO","MEDIAN"].contains(op){
+return err("unknown command")
+}
+if words.len()!=3{
+return err("usage: {op} first last")
+}
+var ctx=context(s)
+let values=read_range(mut ctx,words[1],words[2])?
+number(aggregate(values,op)?)
+}
+}
+}
+test"a wrong number of words is an error"{
+var s=empty()
+for line in["SET","GET","GET x x","RAW","RAW x x","DROP","DROP x x","FILL","CLEAR","CLEAR x x x","COPY","COPY x x x","FREEZE","FREEZE x x x","SERIES","SERIES x x x x x","UNDO x","REDO x","PRINT","PRINT x x x","CSV","CSV x x x","EVAL","SIZE x","LIST x","FIND","MIN","MIN x x x","MAX","MAX x x x","SUM","SUM x x x","AVG","AVG x x x","SPAN","SPAN x x x","COUNT","COUNT x x x","NONZERO","NONZERO x x x","MEDIAN","MEDIAN x x x"]{
+assert execute(mut s,line).is_err(),line
+}
+}
+test"isolated"{
+var s=empty()
+assert execute(mut s,"SIZE").unwrap()=="0"
+assert execute(mut s,"GET a1").unwrap()=="0"
+assert execute(mut s,"RAW a1").unwrap()==""
+assert execute(mut s,"SIZE").unwrap()=="0"
+}
+test"invalid cells"{
+var s=empty()
+assert execute(mut s,"GET A0").is_err()
+assert execute(mut s,"GET AA1").is_err()
+assert execute(mut s,"GET 1A").is_err()
+assert execute(mut s,"GET A01").is_err()
+assert execute(mut s,"GET A10000").is_err()
+}
+test"edges"{
+var s=empty()
+assert execute(mut s,"SET z9999 42").is_ok()
+assert execute(mut s,"GET Z9999").unwrap()=="42"
+assert execute(mut s,"SET A1 1").is_ok()
+assert execute(mut s,"LIST").unwrap()=="A1 Z9999"
+}
+test"rectangles"{
+var s=empty()
+assert execute(mut s,"FILL A1 B2 3").unwrap()=="4"
+assert execute(mut s,"SIZE").unwrap()=="4"
+assert execute(mut s,"CLEAR B1 B2").unwrap()=="2"
+assert execute(mut s,"LIST").unwrap()=="A1 A2"
+}
+test"bounds"{
+var s=empty()
+assert execute(mut s,"FILL B1 A2 0").is_err()
+assert execute(mut s,"CLEAR A4 B2").is_err()
+assert execute(mut s,"PRINT A1 Z9999").is_err()
+assert execute(mut s,"SIZE").unwrap()=="0"
+}
+test"copy formula"{
+var s=empty()
+assert execute(mut s,"SET a1 5").is_ok()
+assert execute(mut s,"SET a2 = A1 2 *").is_ok()
+assert execute(mut s,"COPY a2 b3").is_ok()
+assert execute(mut s,"GET b3").unwrap()=="10"
+assert execute(mut s,"SET a1 1").is_ok()
+assert execute(mut s,"GET b3").unwrap()=="2"
+}
+test"indirect cycle"{
+var s=empty()
+assert execute(mut s,"SET a1 =B1").is_ok()
+assert execute(mut s,"SET b1 =A1").is_ok()
+assert execute(mut s,"GET a1").is_err()
+assert execute(mut s,"GET b1").is_err()
+assert execute(mut s,"DROP a1").is_ok()
+assert execute(mut s,"GET b1").unwrap()=="0"
+}
+test"range cycle"{
+var s=empty()
+assert execute(mut s,"SET a1 =SUM:A1:A3").is_ok()
+assert execute(mut s,"GET a1").is_err()
+assert execute(mut s,"PRINT A1 A1").unwrap()=="#CYCLE"
+}
+test"cache invalidation"{
+var s=empty()
+assert execute(mut s,"SET a1 5").is_ok()
+assert execute(mut s,"SET b1 =a1 a1 +").is_ok()
+assert execute(mut s,"GET b1").unwrap()=="10"
+assert execute(mut s,"SET a1 3").is_ok()
+assert execute(mut s,"GET b1").unwrap()=="6"
+}
+test"freeze"{
+var s=empty()
+assert execute(mut s,"SET a1 5").is_ok()
+assert execute(mut s,"SET b1 =a1 a1 +").is_ok()
+assert execute(mut s,"FREEZE a1 b1").unwrap()=="2"
+assert execute(mut s,"SET a1 3").is_ok()
+assert execute(mut s,"GET b1").unwrap()=="10"
+assert execute(mut s,"RAW b1").unwrap()=="10"
+}
+test"atomic freeze"{
+var s=empty()
+assert execute(mut s,"SET a1 =3").is_ok()
+assert execute(mut s,"SET b1 invalid").is_ok()
+assert execute(mut s,"FREEZE A1 B1").is_err()
+assert execute(mut s,"RAW a1").unwrap()=="=3"
+assert execute(mut s,"UNDO").is_ok()
+assert execute(mut s,"GET b1").unwrap()=="0"
+}
+test"undo"{
+var s=empty()
+assert execute(mut s,"FILL A1 B2 2").is_ok()
+assert execute(mut s,"UNDO").is_ok()
+assert execute(mut s,"SIZE").unwrap()=="0"
+assert execute(mut s,"REDO").is_ok()
+assert execute(mut s,"SIZE").unwrap()=="4"
+assert execute(mut s,"UNDO").is_ok()
+assert execute(mut s,"SET b1 5").is_ok()
+assert execute(mut s,"REDO").is_err()
+}
+test"limits"{
+var s=empty()
+assert execute(mut s,"EVAL 1000000000 1 +").is_err()
+assert execute(mut s,"EVAL -1000000000 1 -").is_err()
+assert execute(mut s,"EVAL 100000 100000 *").is_err()
+assert execute(mut s,"EVAL 1000000000 0 *").unwrap()=="0"
+}
+test"stack"{
+var s=empty()
+assert execute(mut s,"EVAL 1 2").is_err()
+assert execute(mut s,"EVAL 1 +").is_err()
+assert execute(mut s,"EVAL IF").is_err()
+assert execute(mut s,"EVAL ABS").is_err()
+assert execute(mut s,"EVAL 1 NEG ABS").unwrap()=="1"
+}
+test"series"{
+var s=empty()
+assert execute(mut s,"SERIES A1 C2 2 2").unwrap()=="6"
+assert execute(mut s,"PRINT A1 C1").unwrap()=="2 4 6"
+assert execute(mut s,"CSV A2 C2").unwrap()=="8,10,12"
+assert execute(mut s,"FIND 1").unwrap()=="B2 C2"
+}
+test"zero divisor"{
+var s=empty()
+assert execute(mut s,"SET b1 =1 0 /").is_ok()
+assert execute(mut s,"SET b2 =2 0 %").is_ok()
+assert execute(mut s,"GET b1").is_err()
+assert execute(mut s,"GET b2").is_err()
+assert execute(mut s,"PRINT b1 b1").unwrap()=="#DIV0"
+}
+test"invalid series"{
+var s=empty()
+assert execute(mut s,"SERIES A1 B1 1000000000 1").is_err()
+assert execute(mut s,"SERIES A1 B1 X 2").is_err()
+assert execute(mut s,"SIZE").unwrap()=="0"
+}
+test"branches"{
+var s=empty()
+assert execute(mut s,"EVAL 1 42 23 IF").unwrap()=="42"
+assert execute(mut s,"EVAL 0 42 23 IF").unwrap()=="23"
+assert execute(mut s,"EVAL -1 42 23 IF").unwrap()=="42"
+}
+test"binary operators"{
+var s=empty()
+assert execute(mut s,"SET a1 7").is_ok()
+assert execute(mut s,"SET b1 3").is_ok()
+for(op,first,second)in[("+","10","4"),("-","4","10"),("*","21","-21"),("/","2","-2"),("%","1","1"),("MIN","3","-3"),("MAX","7","7"),("=","0","0"),(">","1","1"),("<","0","0")]{
+assert execute(mut s,"SET b1 3").is_ok()
+assert execute(mut s,"SET c1 =A1 B1 {op}").is_ok()
+assert execute(mut s,"GET c1").unwrap()==first,op
+assert execute(mut s,"SET b1 -3").is_ok()
+assert execute(mut s,"GET c1").unwrap()==second,op
+}
+}
+test"aggregates, as commands and in formulas"{
+for(op,all,tail,cleared)in[("SUM","0","3","0"),("AVG","0","1","0"),("MIN","-2","0","0"),("MAX","2","2","0"),("SPAN","4","2","0"),("COUNT","5","3","3"),("NONZERO","4","2","0"),("MEDIAN","0","1","0")]{
+var s=empty()
+assert execute(mut s,"SERIES A1 A5 -2 1").is_ok()
+assert execute(mut s,"{op} A1 A5").unwrap()==all,op
+assert execute(mut s,"SET b1 ={op}:A3:A5").is_ok()
+assert execute(mut s,"GET b1").unwrap()==tail,op
+assert execute(mut s,"CLEAR A1 A5").is_ok()
+assert execute(mut s,"GET b1").unwrap()==cleared,op
+}
+}
+test"a name that is not a cell is an error"{
+var s=empty()
+for line in["GET é1","SET é1 2","GET Aé","EVAL é1","EVAL SUM:é1:A2"]{
+assert execute(mut s,line).is_err(),line
+}
+}

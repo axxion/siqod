@@ -60,7 +60,7 @@ fn examples_build_natively() {
 }
 
 /// The programs of `examples/` that are packages, with the number of tests of each.
-const PACKAGES: [(&str, usize); 7] = [("chat", 4), ("forge", 31), ("ledger", 5), ("log_stats", 3), ("shop", 40), ("sprig", 8), ("static_site", 4)];
+const PACKAGES: [(&str, usize); 9] = [("chat", 4), ("forge", 31), ("ledger", 5), ("log_stats", 3), ("sheet", 22), ("shop", 40), ("sprig", 8), ("static_site", 4), ("txstore", 36)];
 
 fn copy_package(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -126,6 +126,10 @@ fn example_packages_run_natively() {
                 let csv = std::fs::read_to_string(work.join("counts.csv")).unwrap();
                 assert_eq!(csv, "level,count\nERROR,1\nWARN,1\nINFO,2\nOTHER,1\n", "{name}");
             }
+            "sheet" => {
+                let input = std::fs::read_to_string(work.join("demo.txt")).unwrap();
+                expect(run(&[], &input), "10 38 60");
+            }
             "shop" => {
                 expect(run(&["migrate"], ""), "schema 2 ready");
                 expect(run(&["migrate"], ""), "schema 2 ready");
@@ -134,6 +138,12 @@ fn example_packages_run_natively() {
             "static_site" => {
                 expect(run(&[], ""), "Updated 2 pages");
                 expect(run(&[], ""), "Updated 0 pages");
+            }
+            "txstore" => {
+                let input = std::fs::read_to_string(work.join("demo.txt")).unwrap();
+                expect(run(&["data.json"], &input), "fruit/apple=12; fruit/pear=15");
+                // the second run reads what the first one saved
+                expect(run(&["data.json"], "GET fruit/pear\n"), "15");
             }
             // `chat` is all network: its tests run it over a fake one
             _ => {}
