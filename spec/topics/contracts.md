@@ -1,6 +1,6 @@
 # Topic: contracts
 
-`requires` and `ensures` on a function, `invariant` on a struct. A contract is a test that runs with the program. The compiler also tries to **prove** each one: a proved contract has no test in the code, a **disproved** one is an error with the values that break it, the rest stay run-time tests. What the program does never changes: only tests that cannot fail are taken out.
+`requires` and `ensures` on a function, `invariant` on a struct. A contract is a test that runs with the program; it must be pure (`E0442`). The compiler also tries to **prove** each one: a proved contract has no test in the code, a **disproved** one is an error with the values that break it, the rest stay run-time tests. What the program does never changes: only tests that cannot fail are taken out.
 
 ```siqod
 fn clamp(x: Int, lo: Int, hi: Int) -> Int
@@ -81,7 +81,7 @@ A contract is disproved only with inputs (and lengths) that make the facts true 
 ## Making it provable
 
 - Say what the caller must give in a `requires`; the callers' `requires` and `if` conditions prove it at the call.
-- Keep the contract linear: `r >= a + b`, not `r >= a * b`; name an intermediate with a `let` (`let s = a + b`, then `ensures |r| r == s`).
+- Keep the contract linear: `r >= a + b`, not `r >= a * b`; a `let` of the body is not in scope there (`E0200`).
 - A loop that must have a proved `ensures` leaves the facts about what it assigns to the code after it: write the contract about the inputs, or compute with `a..b` ranges and `xs.len()`.
 - A function that tests call directly keeps its `requires` tests.
 
