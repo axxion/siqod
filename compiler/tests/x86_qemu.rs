@@ -661,6 +661,10 @@ fn main() !ring0 !unsafe {
     gdt.offset(3).write(0x00CFF2000000FFFF)
     gdt.offset(4).write(0x00CFF2000000FFFF)
     gdt.offset(5).write(0x00AFFA000000FFFF)
+    // The firmware is called for the last time here: a firmware call (the print, an allocation) turns the interrupts on again, and once this GDT is loaded
+    // a timer tick cannot be delivered (the firmware's IDT names its own code selector, 0x38, past the limit: a triple fault).
+    io.print("entering ring 3")
+    x86.cli()
     x86.lgdt(gdt.addr(), 47)
     x86.reload_cs(0x08)
     x86.load_ds(0x10)
@@ -672,7 +676,6 @@ fn main() !ring0 !unsafe {
     x86.wrmsr(0xC0000084, 0x40700)
     x86.wrmsr(0xC0000101, 0)
     x86.wrmsr(0xC0000102, block.addr())
-    io.print("entering ring 3")
     x86.enter_user(user_code, stack_top, 0x002, 0x2B, 0x23)
   }
 }
