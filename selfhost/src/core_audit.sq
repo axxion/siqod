@@ -118,8 +118,18 @@ return e.effects
 []
 }
 
+// The file the program at `path` starts at, the one `siq check` reads. A package without it is refused: any other file of the
+// package may reach nothing of what the package does, and a report on it would pass for a report on the package.
+fn entry_of(path:Str)->Res[Str,Str]!fs{
+let entry=front.main_file(path)
+if fs.exists("{path}/siq.toml")and not fs.exists(entry){
+return err("no `src/main.sq`, `main.sq` or `src/lib.sq` in the package `{path}`: name the file to check")
+}
+ok(entry)
+}
+
 fn audit_one(path:Str,stddir:Str,tm:timing.Timer)->Res[Str,Str]!fs!net!env!stdio!time{
-let entry_path=front.main_file(path)
+let entry_path=entry_of(path)?
 let all=fs.exists("{path}/siq.toml")
 var pkg_caps:Map[Str,List[Str]]=Map.new()
 var limit=0
@@ -212,7 +222,7 @@ out
 }
 
 fn enforce_one(path:Str,stddir:Str,tm:timing.Timer)->Res[(List[diag.Diag],diag.Source),Str]!fs!net!env!stdio!time{
-let entry_path=front.main_file(path)
+let entry_path=entry_of(path)?
 let all=fs.exists("{path}/siq.toml")
 var pkg_caps:Map[Str,List[Str]]=Map.new()
 match package.root_of(entry_path){
@@ -248,6 +258,79 @@ let prog=core_lower.lower(c.ck,c.items.len(),text.byte_len(),pkg_caps)
 let rep=core_cap.check(prog)
 let found=merge_dedup(c.found.filter(|d|not d.warning),rep.found)
 ok((diag.sorted(found),source))
+}
+}
+}
+
+/// Convert `core_cap` entries to `effects.Entry`, as `--effects` prints them.
+pub fn to_effects_entries(entries:List[core_cap.CapEntry])->List[effects.Entry]{
+var out:List[effects.Entry]=[]
+for e in entries{
+var kind=e.kind
+var name=e.name
+if kind!="main"{
+if name.starts_with("dep-test:"){
+kind="dep-test"
+name=name.byte_slice(9,name.byte_len())
+}else if name.starts_with("bench:"){
+kind="bench"
+name=name.byte_slice(6,name.byte_len())
+}else if name.starts_with("test:"){
+kind="test"
+name=name.byte_slice(5,name.byte_len())
+}
+}
+var ws:List[effects.Why]=[]
+for w in e.why{
+var ch=w.chain
+if kind!="main"and not ch.is_empty(){
+ch.set(0,"test \"{name}\"")
+}
+ws.push(effects.Why{effect:w.effect,lo:w.lo,hi:w.hi,chain:ch})
+}
+out.push(effects.Entry{kind:kind,name:name,lo:e.lo,effects:ws})
+}
+out
+}
+
+/// Core-backed equivalent of `front.effects_at`: infers entry effects and checks diagnostics without running `effects.sq`.
+pub fn effects_at(path:Str,stddir:Str,all:Bool)->Res[(List[effects.Entry],List[diag.Diag],diag.Source),Str]!fs!net!env!stdio{
+let tm=timing.off()
+let entry_path=entry_of(path)?
+var pkg_caps:Map[Str,List[Str]]=Map.new()
+match package.root_of(entry_path){
+some(root)=>{
+pkg_caps=load_pkg_caps(root)
+let p=package.load_with(root,entry_path,all)?
+let source=diag.source_parts(p.text,p.parts)
+if diag.has_syntax_errors(p.diags){
+return ok(([],diag.sorted(p.diags),source))
+}
+let c=lower.check_items_timed_no_effects(p.items,p.text,stddir,p.diags,false,tm,true)?
+let prog=core_lower.lower(c.ck,c.items.len(),p.text.byte_len(),pkg_caps)
+let rep=core_cap.check(prog)
+let found=merge_dedup(c.found.filter(|d|not d.warning),rep.found)
+ok((to_effects_entries(rep.entries),diag.anchor_tops(diag.sorted(found),source.parts),source))
+}
+none=>{
+let text=match srcread.text(entry_path){
+ok(t)=>shaderadapt.expand(t)
+err(_)=>return err("cannot read `{entry_path}`")
+}
+let parsed=parser.parse_embedding(text,0,text.byte_len(),[],package.embeds(text,0,text.byte_len(),entry_path))
+let source=diag.source(entry_path,text)
+if diag.has_syntax_errors(parsed.1){
+return ok(([],diag.sorted(parsed.1),source))
+}
+var prior=parsed.1
+for d in package.bad_imports(parsed.0.items){
+prior.push(d)
+}
+let c=lower.check_items_timed_no_effects(parsed.0.items,text,stddir,prior,false,tm,true)?
+let prog=core_lower.lower(c.ck,c.items.len(),text.byte_len(),pkg_caps)
+let rep=core_cap.check(prog)
+let found=merge_dedup(c.found.filter(|d|not d.warning),rep.found)
+ok((to_effects_entries(rep.entries),diag.sorted(found),source))
 }
 }
 }
