@@ -131,6 +131,8 @@ judged:Map[Str,Bool]
 promoted:List[Int]
 // The expressions that stand as the callee of a call: a method named there is called (`call`), not taken as a value.
 called:Map[Int,Bool]
+// The method calls written as a property (`c.code`): calls, not values.
+props:Map[Int,Int]
 }
 // The package being walked and the halves of `fs` of every package that holds no more than halves.
 struct Halves{
@@ -220,7 +222,7 @@ none=>name
 local=="read_line"or local=="read_all"or local=="read_bytes"or local=="lines"
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool],lib:Bool)->Walker{
-Walker{cands:[],rlocals:ck.rlocals,scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[],input:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:ck.flows,lent:ck.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:ck.promoted,called:Map.new()}
+Walker{cands:[],rlocals:ck.rlocals,scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[],input:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:ck.flows,lent:ck.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:ck.promoted,called:Map.new(),props:ck.prop_calls}
 }
 fn is_range(e:ast.Expr)->Bool{
 match e.kind{
@@ -231,7 +233,7 @@ _=>false
 impl Walker{
 // A walker over a part of this body with the same program around it and a `Body` of its own.
 fn child(self,unsafe_depth:Int,handled:List[Str],io_input:Int,direct:List[Int])->Walker{
-Walker{cands:[],rlocals:self.rlocals,scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[],input:[]},unsafe_depth:unsafe_depth,handled:handled,found:[],ret_effects:[],ret_los:[],io_input:io_input,direct:direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:self.flows,lent:self.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:self.promoted,called:Map.new()}
+Walker{cands:[],rlocals:self.rlocals,scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[],input:[]},unsafe_depth:unsafe_depth,handled:handled,found:[],ret_effects:[],ret_los:[],io_input:io_input,direct:direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:self.flows,lent:self.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:self.promoted,called:Map.new(),props:self.props}
 }
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
 self.found.push(diag.error(code,span.lo,span.hi,msg))
@@ -791,8 +793,45 @@ self.body.calls.push((ckey,e.span))
 self.handled=outer_handled
 self.io_input=outer_input
 }
-// A method named as a value (`a.readit`, not called here): when it may run a primitive that the replacement of an effect does not answer, what it performs is charged where it is
-// taken, whatever block the call of the value is in (the function type of the value says only what the method declares; 9.645, F-001 of the third review).
+// A method with a written effect list taken as a value: charged where it is taken, as a function of the program is (`value_item`).
+// The value may go on into a function type that lists no effect, and then no call of it says what it performs.
+fn method_listed(mut self,e:ast.Expr,sig:tyctx.FnSig,key:Str){
+let outer_handled=self.handled
+let outer_input=self.io_input
+if not self.direct.contains(e.span.lo){
+var kept:List[Str]=[]
+for h in outer_handled{
+if h=="async"{
+kept.push(h)
+}
+}
+if kept.len()<outer_handled.len()or outer_input>0{
+self.body.outside.push(e.span)
+}
+self.handled=kept
+self.io_input=0
+}
+if key!=""{
+self.note_input(key)
+}
+let raw=not self.handled.is_empty()and sig.effects.any(|x|is_effect(x))and self.callee_raw(e)
+for eff in sig.effects{
+if not sig.effect_params.contains(eff)or is_effect(eff){
+if raw and is_effect(eff){
+for x in expand([eff]){
+self.body.sites.push((x,e.span))
+}
+}else{
+self.perform(eff,e.span)
+}
+}
+}
+self.handled=outer_handled
+self.io_input=outer_input
+}
+// A method named as a value (`a.readit`, not called here): what it performs is charged where it is taken, whatever function type the value
+// goes into. When it may run a primitive that the replacement of an effect does not answer, no `with` block around it discharges it (9.645,
+// F-001 of the third review).
 fn method_value(mut self,e:ast.Expr){
 let t=match self.targets.get(typeck.key(e.span.lo,e.span.hi)){
 some(t)=>t
@@ -800,6 +839,9 @@ none=>return
 }
 var sig:Opt[tyctx.FnSig]=none
 var mine=""
+if self.props.contains(typeck.key(e.span.lo,e.span.hi)){
+self.direct.push(e.span.lo)
+}
 match t.origin{
 OImpl(i)=>{
 sig=self.cx.method_of(i,t.name)
@@ -838,6 +880,10 @@ return
 }
 if not self.lib{
 self.method_candidate(e,t,s,mine)
+}
+if not self.called.contains(typeck.key(e.span.lo,e.span.hi))and not self.inferred.contains(mine){
+self.method_listed(e,s,mine)
+return
 }
 // The search over the calls is made only for a method that declares something to charge.
 if not s.effects.any(|x|is_effect(x))or not self.callee_raw(e){
@@ -3247,7 +3293,15 @@ found.push(bounded_diag(b,x))
 }
 }
 fn bounded_diag(b:(List[Str],Str,ast.Span,Bool),x:Str)->diag.Diag{
-if b.3{over_value(b.2,"`{b.1}` performs `!{x}`",b.0)}else{over_limit(b.2,"`{b.1}` performs `!{x}`",b.0)}
+let name=key_name(b.1)
+if b.3{over_value(b.2,"`{name}` performs `!{x}`",b.0)}else{over_limit(b.2,"`{name}` performs `!{x}`",b.0)}
+}
+// The name a key of the inferred effects stands for: without the item of a method's impl (`member_key`) and the replaced effects
+// (`call_key`).
+fn key_name(key:Str)->Str{
+let k=key.split("|")[0]
+let parts=k.split(".")
+if parts.len()==2 and parts[0].parse_int().is_some(){parts[1]}else{k}
 }
 // The names of the effect variables (lowercase generic parameters) a function declares, with those of the impl or trait around it.
 fn own_vars(item:ast.Item,decl:ast.FnDecl)->List[Str]{
