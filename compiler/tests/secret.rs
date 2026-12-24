@@ -278,7 +278,7 @@ fn a_refusal_of_a_secret_offers_no_derive() {
 fn the_mutants_of_the_module_are_caught() {
     let src = std::fs::read_to_string(common::root().join("compiler/std/secret.sq")).unwrap().replace("\r\n", "\n");
     let mutants: [(&str, Vec<(&str, &str)>); 5] = [
-        ("held in a field", vec![("priv take:||->T", "priv take:T"), ("secret.Secret{take:||value}", "secret.Secret{take:value}"), ("(self.take)()", "self.take"), ("(other.take)()", "other.take")]),
+        ("held in a field", vec![("pub struct Secret[T]{", "@derive(Json)\npub struct Secret[T]{"), ("priv take:||->T", "priv take:T"), ("secret.Secret{take:||value}", "secret.Secret{take:value}"), ("(self.take)()", "self.take"), ("(other.take)()", "other.take")]),
         ("with an Eq", vec![("impl[T]Show for secret.Secret[T]{", "impl[T]Eq for secret.Secret[T]{\nfn eq(self,other:secret.Secret[T])->Bool{\ntrue\n}\n}\nimpl[T]Show for secret.Secret[T]{")]),
         ("without the count", vec![("secret.sys_add(secret.sys_area(),1)", "let _unused=secret.sys_area()")]),
         ("showing the value", vec![("impl[T]Show for secret.Secret[T]{\nfn show(self)->Str{\nsecret.REDACTED", "impl[T:Show]Show for secret.Secret[T]{\nfn show(self)->Str{\n\"{(self.take)()}\"")]),

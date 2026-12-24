@@ -48,6 +48,8 @@ PIrrefutable(types.Ty,ast.Pat,Str)
 PInterp(types.Ty,ast.Expr,Bool)
 // A call that gave an array whose length was not known yet (`Array.fill(x)`): it must be by the end (E0486).
 PLength(types.Ty,ast.Span)
+// The array an `Array.zeroed` gives: its elements must be types that may be built here.
+PZeroed(types.Ty,ast.Span)
 // `-x` where the type of `x` was not known yet: it must turn out to be a signed number or implement `Neg`.
 PNeg(types.Ty,ast.Span)
 // An operation whose operand type was an open variable when it was written: it is checked again when the variable is known (9.632).
@@ -4289,6 +4291,12 @@ let v=if sig.generics[i].is_const{self.fresh_kind(4)}else{self.fresh()}
 let _p=map.insert(sig.generics[i].name,v)
 }
 self.oblige_where(sig,map,base.span)
+// The bounds hold for written generic arguments too (`need[F](1)` was taken without them).
+for g in sig.generics{
+for b in g.bounds{
+self.oblige(map.get(g.name).unwrap_or(types.Ty.TError),b,base.span)
+}
+}
 let params=sig.params.map(|p|subst_map(p.ty,map))
 let ret=subst_map(sig.ret,map)
 let t=types.Ty.TFn(params,ret,concrete_effects(sig))
@@ -5804,6 +5812,24 @@ let _p=self.fcx.pop()
 }
 // The verdict on one bound: E0428 when the type is known not to implement the trait.
 fn judge_obl(mut self,o:(types.Ty,Str,ast.Span,Str)){
+// Whether a type may be built depends on who asks (`private_elsewhere`): a bound judged after its item is the package's that wrote the call.
+let saved=self.pkg
+if self.trait_implies(o.1,"Json")or self.trait_implies(o.1,"Default"){
+self.pkg=self.pkg_at(o.2.lo)
+}
+self.judge_obl_in(o)
+self.pkg=saved
+}
+// The package of the item that holds the source position `at`.
+fn pkg_at(self,at:Int)->Str{
+for item in self.cx.items{
+if item.span.lo<=at and at<item.span.hi{
+return ast.item_pkg(item)
+}
+}
+self.pkg
+}
+fn judge_obl_in(mut self,o:(types.Ty,Str,ast.Span,Str)){
 if self.implements(o.0,o.1)==some(false){
 let sh=self.show(o.0)
 let msg="`{sh}` does not implement `{o.1}`"
@@ -5814,6 +5840,20 @@ return
 var d=diag.error("E0428",o.2.lo,o.2.hi,msg)
 if o.3!=""{
 d.note(o.3)
+}
+// A type only another package builds: the note names it, and no derive is offered in that package.
+var seen:List[Int]=[]
+let hidden=if self.trait_implies(o.1,"Json")or self.trait_implies(o.1,"Default"){self.sealed_part(o.0,true,mut seen)}else{none}
+let named=match hidden{
+some(TParam(_))=>false
+some(_)=>true
+none=>false
+}
+if named{
+let part=self.show(hidden.unwrap_or(types.Ty.TError))
+d.note("`{part}` has `priv` fields: only its own package builds one, so elsewhere it has no `{o.1}` unless that package derives it; use the functions of the module")
+self.cx.findings.push(d)
+return
 }
 match self.shallow(o.0){
 TParam(_)=>d.note("add a bound to the generic parameter: `[{sh}: {o.1}]`")
@@ -6200,11 +6240,36 @@ let derived=tr=="Send"or self.cx.derives.get(id).unwrap_or([]).any(|x|self.trait
 if derived{
 return self.all_impl(args,tr)
 }
+// Building a value from nothing (`Json`, `Default`, also as the supertrait of another trait) of a struct with private fields
+// is for its package alone: a `Json` or `Default` it did not derive or implement is none for any other package.
+let sealed=(self.trait_implies(tr,"Json")or self.trait_implies(tr,"Default"))and self.private_elsewhere(id)
 for i in self.cx.impls_for("adt{id}"){
 let im=self.cx.impls[i]
+if sealed and ast.item_pkg(self.cx.items[im.item])!=self.adt_pkg(id){
+continue
+}
 match im.trait_{
 some(n)=>{
 if self.trait_implies(n,tr)and not mixed_impl(im)and self.target_may_match(im.target,t)and self.impl_bounds_hold(im,t){
+// An `impl` of a sub-trait is no `Json` or `Default` of the type: those it needs by their own rules. An `impl Json`
+// has no code, the value is built field by field: it holds where the declaring package may build every field.
+if (tr=="Json"or tr=="Default")and n!=tr{
+continue
+}
+if n!="Default"and self.trait_implies(n,"Default")and self.implements(t,"Default")!=some(true){
+continue
+}
+if n=="Json"{
+let here=self.pkg
+self.pkg=self.adt_pkg(id)
+let whole=self.json_fields(id,args)
+self.pkg=here
+if not whole{
+continue
+}
+}else if self.trait_implies(n,"Json")and self.implements(t,"Json")!=some(true){
+continue
+}
 return some(true)
 }
 }
@@ -6212,7 +6277,7 @@ none=>{}
 }
 }
 // `@derive(Json)` is not needed: a struct or enum of the program whose parts have a JSON form has it (6.1s).
-if tr=="Json"and self.json_fields(id,args){
+if tr=="Json"and not sealed and self.json_fields(id,args){
 return some(true)
 }
 some(false)
@@ -6221,6 +6286,86 @@ self.builtin_or_user_impl(t,tr)
 }
 }
 _=>self.builtin_or_user_impl(t,tr)
+}
+}
+// The package that declares the struct or enum `id` ("" for the root package and for the built-in types).
+fn adt_pkg(self,id:Int)->Str{
+match self.cx.adts[id].item{
+some(i)=>ast.item_pkg(self.cx.items[i])
+none=>""
+}
+}
+// Whether `id` is a struct with a private field of another package than the one being checked.
+fn private_elsewhere(self,id:Int)->Bool{
+if self.cx.adts[id].item.is_none()or self.adt_pkg(id)==self.pkg{
+return false
+}
+match self.cx.adts[id].kind{
+StructKind(fs)=>fs.any(|f|not f.public)
+EnumKind(_)=>false
+}
+}
+// The first type held by value in `t` that only its own package may build (`Array.zeroed` and a `Json` or `Default` of `t` would
+// build it), or a type parameter, of which nothing says what it is. A list, a map or an `Opt` starts empty and holds none: only
+// with `holds` (the note of a `Json` bound, which reads elements) are they looked into.
+fn sealed_part(mut self,t0:types.Ty,holds:Bool,mut seen:List[Int])->Opt[types.Ty]{
+let t=self.shallow(t0)
+match t{
+TParam(_)=>some(t)
+TTuple(ts)=>{
+for x in ts{
+match self.sealed_part(x,holds,mut seen){
+some(p)=>return some(p)
+none=>{}
+}
+}
+none
+}
+TBuiltin(b,a)=>if (b==types.BuiltinTy.Array and a.len()==2)or(holds and b==types.BuiltinTy.List){self.sealed_part(a[0],holds,mut seen)}else{none}
+TAdt(id,args)=>{
+if id==0 and holds{
+return self.sealed_part(args[0],holds,mut seen)
+}
+if id==0 or seen.contains(id){
+return none
+}
+// The library's collections start empty; what they hold is read, not built, by `Array.zeroed`.
+let collection=coll_name(self.cx.adts[id].name)and self.cx.adts[id].item.is_some()
+if collection and not holds{
+return none
+}
+// A type whose package derived the trait for it is built by that package's leave: only its arguments are looked into.
+let leave=self.cx.derives.get(id).unwrap_or([]).any(|x|x=="Json"or x=="Default")
+if self.private_elsewhere(id)and not leave and not collection{
+return some(t)
+}
+seen.push(id)
+let map=self.adt_map(id,args)
+var parts:List[types.Ty]=[]
+if collection or self.private_elsewhere(id){
+parts=args
+}else{
+match self.cx.adts[id].kind{
+StructKind(fs)=>parts=fs.map(|f|subst_map(f.ty,map))
+EnumKind(vs)=>{
+for v in vs{
+for f in v.fields{
+parts.push(subst_map(f.ty,map))
+}
+}
+}
+}
+}
+for x in parts{
+match self.sealed_part(x,holds,mut seen){
+some(p)=>return some(p)
+none=>{}
+}
+}
+let _s=seen.pop()
+none
+}
+_=>none
 }
 }
 // Whether every field of the struct or enum `id` of the program has a JSON form.
@@ -6267,6 +6412,15 @@ let im=self.cx.impls[i]
 match im.trait_{
 some(n)=>{
 if self.trait_implies(n,tr)and not mixed_impl(im)and self.target_may_match(im.target,t)and self.impl_bounds_hold(im,t){
+if n!="Json"and self.trait_implies(n,"Json")and self.builtin_impl(t,"Json")!=some(true){
+continue
+}
+if n=="Json"and given==some(false){
+continue
+}
+if n!="Default"and self.trait_implies(n,"Default")and self.builtin_impl(t,"Default")!=some(true){
+continue
+}
 return some(true)
 }
 }
@@ -6641,6 +6795,21 @@ self.oblige(map.get(g.name).unwrap_or(types.Ty.TError),b,e.span)
 }
 let params=hit.sig.params.map(|p|subst_map(p.ty,map))
 let ret=subst_map(hit.sig.ret,map)
+if hit.sig.name=="zeroed"{
+match hit.origin{
+OImpl(i)=>{
+match self.cx.impls[i].target{
+TBuiltin(b,_)=>{
+if b==types.BuiltinTy.Array{
+self.pending.push(Pending.PZeroed(ret,e.span))
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
 let _m=self.method_modes.insert(key(e.span.lo,e.span.hi),hit.sig.params.map(|p|p.mode))
 match hit.sig.self_mode{
 some(sm)=>{
@@ -7764,6 +7933,26 @@ _=>good=false
 if not good{
 self.err("E0401",span.lo,span.hi,"negation needs a signed number or a type implementing `Neg`, found `{self.show(t)}`")
 }
+}
+PZeroed(t0,span)=>{
+let t=self.zonk(t0)
+// The pending checks run after every item: the package is the one of the call.
+let saved=self.pkg
+self.pkg=self.pkg_at(span.lo)
+var seen:List[Int]=[]
+match self.sealed_part(t,false,mut seen){
+some(p)=>{
+let sh=self.show(p)
+var d=diag.error("E0428",span.lo,span.hi,"`Array.zeroed` cannot build a value of `{sh}`")
+match p{
+TParam(_)=>d.note("`{sh}` is a type parameter, which may stand for a type with `priv` fields: use `Array.fill(x)` with a value")
+_=>d.note("`{sh}` has `priv` fields: only its own package builds one; use `Array.fill(x)` with a value its functions gave")
+}
+self.cx.findings.push(d)
+}
+none=>{}
+}
+self.pkg=saved
 }
 PLength(t0,span)=>{
 match self.zonk(t0){

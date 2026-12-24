@@ -119,6 +119,7 @@ area(Shape.Circle(p.x))+area(Shape.Rect{w:p.x,h:p.y})
 - Variants are written qualified, `Shape.Circle(1.0)`; bare where the expected type is that enum (`return Empty`) and in `match`.
 - An enum may name itself (`Node(T,Int,T)`). `match` covers every case (missing patterns are named). Guards: `x if x>0=>`. `_` matches anything.
 - Update a field of a `var`: `p.x=1.0`. Fields are public unless `priv name:T` (module only).
+- A struct with a `priv` field of another package has no `Json` or `Default` form and `Array.zeroed` builds none (`E0428`), unless that package derives or implements the trait: use its functions.
 - `@derive(Eq, Ord, Hash, Show, Clone, Default, Json)` implements standard traits.
 
 ## Traits and generics
