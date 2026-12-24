@@ -1,11 +1,15 @@
 // The lock-order check of `siq test` (and `--sim`): which `Shared` a task takes while it holds another, and whether two tasks that can run at
 // the same time take them in opposite orders (or a longer cycle), which on threads can deadlock although the interpreter, with one thread,
 // never does. The scheduler tells which task runs and what orders one task after another (`sim.draw(-16 - (8 * id + kind))`, `task.sq`): a
-// spawn, a join, a message sent and received, a channel closed and found closed.
+// spawn, a join, a message sent and received, a channel closed and found closed. The interpreter tells the operations on `Atomic` and
+// `Shared` values: a flag, and the queues of a `Hub`, order through them.
 //
 // No report where no deadlock can be: both orders taken by one task, a common third lock held around both, or one take before the other by a
-// chain of those events. Order that comes from a flag, an `Atomic`, a `Shared` or a hub is not known here.
-/// What `dst` does from `seq` on comes after what `src` did before it. A node is a task (its place in `sites`) or, below 0, a channel.
+// chain of those events. The check errs towards silence: a task that reads a value another wrote is after it, whether or not it looked at
+// what it read. What a `Shared` passes on goes at the end of a hold, both ways at once: taking it for an inner lock orders nothing. The
+// locks of the cycle itself order nothing either (which task had one first is what another run changes).
+/// What `dst` does from `seq` on comes after what `src` did before it. A node is a task (its place in `sites`), a channel (just below 0)
+/// or a `Shared` or `Atomic` value (`cell_node`).
 struct Sync{
 seq:Int
 src:Int
@@ -27,6 +31,10 @@ pub tasks:Int
 /// How many takes of one pair of locks are kept, and how long a cycle is looked for.
 const WITNESSES=8
 const DEPTH=4
+/// The node of the value `k` of the interpreter's cells, apart from the channels.
+fn cell_node(k:Int)->Int{
+-(1<<40)-k
+}
 pub struct Order{
 pub on:Bool
 seq:Int
@@ -37,9 +45,17 @@ running:List[Int]
 // In the order they happened; none before the first take under a lock, which nothing earlier can follow.
 syncs:List[Sync]
 edges:Map[Int,List[Edge]]
+// So that tasks that wait on a value in a loop do not make `syncs` grow without end: when each task last took a lock or learned of a
+// take it did not know, when each value was last written (and by whom), when each task (with the value) last read and wrote it, and the
+// latest take of each task that a task or a value knows of.
+news:Map[Int,Int]
+written:Map[Int,(Int,Int)]
+read_at:Map[Int,Int]
+wrote_at:Map[Int,Int]
+known:Map[Int,Map[Int,Int]]
 }
 pub fn new()->Order{
-Order{on:false,seq:0,sites:[0],ids:Map.new(),running:[],syncs:[],edges:Map.new()}
+Order{on:false,seq:0,sites:[0],ids:Map.new(),running:[],syncs:[],edges:Map.new(),news:Map.new(),written:Map.new(),read_at:Map.new(),wrote_at:Map.new(),known:Map.new()}
 }
 impl Order{
 /// Forgets the run before (`on` stays).
@@ -50,6 +66,11 @@ self.ids=Map.new()
 self.running=[]
 self.syncs=[]
 self.edges=Map.new()
+self.news=Map.new()
+self.written=Map.new()
+self.read_at=Map.new()
+self.wrote_at=Map.new()
+self.known=Map.new()
 }
 fn current(self)->Int{
 if self.running.is_empty(){
@@ -61,7 +82,60 @@ self.running[self.running.len()-1]
 fn sync(mut self,src:Int,dst:Int){
 if not self.edges.is_empty(){
 self.syncs.push(Sync{seq:self.seq,src:src,dst:dst})
+let _g=self.learn(dst,src)
+if dst>=0{
+let _n=self.news.insert(dst,self.seq)
 }
+}
+}
+/// The task that runs read the `Shared` or `Atomic` value `k` (`reads`), wrote it (`writes`), or both in that order.
+pub fn cell(mut self,k:Int,reads:Bool,writes:Bool){
+if not self.on or self.edges.is_empty(){
+return
+}
+self.seq+=1
+let t=self.current()
+let node=cell_node(k)
+let key=(k<<24)+t
+if reads{
+match self.written.get(k){
+some(w)=>{
+if w.1!=t and w.0>self.read_at.get(key).unwrap_or(0){
+let _r=self.read_at.insert(key,self.seq)
+self.syncs.push(Sync{seq:self.seq,src:node,dst:t})
+// (A read that writes nothing cannot feed a loop, so it always counts.)
+if self.learn(t,node)or not writes{
+let _n=self.news.insert(t,self.seq)
+}
+}
+}
+none=>{}
+}
+}
+if writes{
+// With no take and nothing new learned since its last write, that one says all this one would.
+let last=self.wrote_at.get(key).unwrap_or(0)
+if last==0 or self.news.get(t).unwrap_or(0)>last{
+let _l=self.wrote_at.insert(key,self.seq)
+let _w=self.written.insert(k,(self.seq,t))
+self.sync(t,node)
+}
+}
+}
+/// Adds the takes `from` knows of to those `to` knows of; whether one was new.
+fn learn(mut self,to:Int,from:Int)->Bool{
+var mine=self.known.get(to).unwrap_or(Map.new())
+var gained=false
+for(task,seq)in self.known.get(from).unwrap_or(Map.new()){
+if seq>mine.get(task).unwrap_or(0){
+let _i=mine.insert(task,seq)
+gained=true
+}
+}
+if gained{
+let _k=self.known.insert(to,mine)
+}
+gained
 }
 /// What the scheduler says. Task `id` (its own number): kind 0 a step begins, 1 it ends, 2 the task that runs spawns it, 3 the task that
 /// runs joins it (by `join` or by the end of its scope). Channel end `id`: 4 the task that runs passes something on through it, 5 takes it.
@@ -91,8 +165,9 @@ none=>{}
 _=>self.sync(-1-id,self.current())
 }
 }
-/// Whether what task `a` did at `sa` is over before what task `b` did at `sb`: a chain of events leads from the one to the other.
-fn before(self,a:Int,sa:Int,b:Int,sb:Int)->Bool{
+/// Whether what task `a` did at `sa` is over before what task `b` did at `sb`: a chain of events leads from the one to the other, through
+/// none of the `locks`.
+fn before(self,a:Int,sa:Int,b:Int,sb:Int,locks:List[Int])->Bool{
 if sa>=sb{
 return false
 }
@@ -102,18 +177,22 @@ for s in self.syncs{
 if s.seq>=sb{
 break
 }
-if s.seq>sa and reached.contains(s.src){
+if s.seq>sa and reached.contains(s.src)and not locks.any(|k|cell_node(k)==s.dst){
 let _d=reached.insert(s.dst,true)
 }
 }
 reached.contains(b)
 }
-fn concurrent(self,a:Edge,b:Edge)->Bool{
-a.task!=b.task and not self.before(a.task,a.seq,b.task,b.seq)and not self.before(b.task,b.seq,a.task,a.seq)
+fn concurrent(self,a:Edge,b:Edge,locks:List[Int])->Bool{
+a.task!=b.task and not self.before(a.task,a.seq,b.task,b.seq,locks)and not self.before(b.task,b.seq,a.task,a.seq,locks)
 }
 fn fits(self,e:Edge,chosen:List[Edge])->Bool{
+var locks=[e.to]
 for c in chosen{
-if e.held.any(|h|c.held.contains(h))or not self.concurrent(e,c){
+locks.push(c.to)
+}
+for c in chosen{
+if e.held.any(|h|c.held.contains(h))or not self.concurrent(e,c,locks){
 return false
 }
 }
@@ -144,6 +223,10 @@ false
 pub fn take(mut self,k:Int,held:List[Int])->Opt[Cycle]{
 self.seq+=1
 let mine=Edge{to:k,task:self.current(),seq:self.seq,held:held}
+let _n=self.news.insert(mine.task,self.seq)
+var own_takes=self.known.get(mine.task).unwrap_or(Map.new())
+let _t=own_takes.insert(mine.task,self.seq)
+let _k=self.known.insert(mine.task,own_takes)
 var chosen=[mine]
 var seen=[k]
 if self.path(k,held,mut chosen,mut seen){
