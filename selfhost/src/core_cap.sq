@@ -33,7 +33,8 @@ span:core_ir.Span
 handler:Str
 sites:List[(Str,core_ir.Span)]
 calls:List[(Str,core_ir.Span)]
-reads:Bool
+// What of it may read the standard input (`BodyFacts.input`).
+input:List[Str]
 }
 struct Flow{
 target:Int
@@ -50,6 +51,8 @@ calls:List[(Str,core_ir.Span,List[Str],Bool)], pure_calls:List[(Str,core_ir.Span
 bounded:List[(List[Str],Str,core_ir.Span)], held_calls:List[(Str,core_ir.Span)]
 fs_sites:List[(Str,core_ir.Span)], switch_sites:List[(Str,core_ir.Span)]
 escaped:List[Unfaked], outside:List[core_ir.Span]
+// What may read the real standard input, outside any `with io` of the body: "" for a reading function of `std.io` called here, else the key of a function or method called here.
+input:List[Str]
 }
 struct FnWalk{ f:core_ir.CoreFn, facts:BodyFacts }
 
@@ -78,7 +81,7 @@ if origin!=some("io"){ return false }
 let loc=name.strip_prefix("io.").unwrap_or(name)
 loc=="read_line"or loc=="read_all"or loc=="read_bytes"or loc=="lines"
 }
-fn empty_facts()->BodyFacts{ BodyFacts{sites:[],vars:[],calls:[],pure_calls:[],bounded:[],held_calls:[],fs_sites:[],switch_sites:[],escaped:[],outside:[]} }
+fn empty_facts()->BodyFacts{ BodyFacts{sites:[],vars:[],calls:[],pure_calls:[],bounded:[],held_calls:[],fs_sites:[],switch_sites:[],escaped:[],outside:[],input:[]} }
 fn norm_entry_effs(xs:List[Str])->List[Str]{
 let u=xs.sorted().unique()
 if u.contains("env"){ u.filter(|x|x!="env:args") }else{ u }
@@ -428,7 +431,6 @@ fixed:List[Int]
 done:Map[Str,Bool]
 judged:Map[Str,Bool]
 cands:List[Unfaked]
-reads:List[Int]
 fnval_calls:Int
 fnval_unknown:Int
 trait_calls:Int
@@ -444,7 +446,7 @@ fn_pkg:pkg,is_lib:is_lib,in_test:in_test,
 facts:empty_facts(),found:[],handled:[],io_input:0,unsafe_depth:0,
 ret_effects:ret_effects,direct_los:[],limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
-cands:[],reads:[],
+cands:[],
 fnval_calls:0,fnval_unknown:0,trait_calls:0,trait_unknown:0,nonlit_violations:0,
 }
 }
@@ -480,7 +482,7 @@ fn_pkg:self.fn_pkg,is_lib:self.is_lib,in_test:self.in_test,
 facts:empty_facts(),found:[],handled:self.handled,io_input:self.io_input,unsafe_depth:self.unsafe_depth,
 ret_effects:[],direct_los:self.direct_los,limit:limit,
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
-cands:[],reads:[],
+cands:[],
 fnval_calls:0,fnval_unknown:0,trait_calls:0,trait_unknown:0,nonlit_violations:0,
 }
 }
@@ -493,7 +495,7 @@ fn_pkg:self.fn_pkg,is_lib:self.is_lib,in_test:self.in_test,
 facts:empty_facts(),found:[],handled:[],io_input:0,unsafe_depth:self.unsafe_depth,
 ret_effects:[],direct_los:self.direct_los,limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
-cands:[],reads:[],
+cands:[],
 fnval_calls:0,fnval_unknown:0,trait_calls:0,trait_unknown:0,nonlit_violations:0,
 }
 }
@@ -504,7 +506,7 @@ var cs:List[(Str,core_ir.Span)]=[]
 for c in w.facts.calls{
 cs.push((c.0,c.1))
 }
-self.cands.push(Unfaked{span:sp,handler:"",sites:w.facts.sites,calls:cs,reads:not w.reads.is_empty()})
+self.cands.push(Unfaked{span:sp,handler:"",sites:w.facts.sites,calls:cs,input:w.facts.input})
 }
 
 fn holds_handle(self,t:types.Ty,depth:Int)->Bool{
@@ -988,7 +990,7 @@ if not f.out{
 f.out=f.handles.any(|h|not self.expr_joined(user,h))
 }
 if f.out{
-self.facts.escaped.push(Unfaked{span:c.span,handler:handler,sites:c.sites,calls:c.calls,reads:c.reads})
+self.facts.escaped.push(Unfaked{span:c.span,handler:handler,sites:c.sites,calls:c.calls,input:c.input})
 }
 }
 }
@@ -1402,13 +1404,18 @@ CLit|CLet{..}|CWith{..}=>self.leaf(e,want)
 }
 }
 
+// Records what may read the standard input, unless a `with io` of this body answers it.
+fn note_input(mut self,what:Str){
+if self.io_input==0 and not self.facts.input.contains(what){
+self.facts.input.push(what)
+}
+}
+
 fn check_target(mut self,t:core_ir.CallTarget,sp:core_ir.Span,is_call:Bool,check_switch:Bool){
 match t{
 CFn(id)=>{
 let info=self.prog.fn_targets[id]
-if is_input_reader(info.origin,info.name){
-self.reads.push(sp.lo)
-}
+self.note_input(if is_input_reader(info.origin,info.name){""}else{info.key})
 if check_switch and info.switch_cap!=""{
 self.facts.switch_sites.push((info.switch_cap,sp))
 }
@@ -1450,6 +1457,7 @@ if e=="fs"or e=="io"{ self.note_fs_half(info.fs_half,sp) }
 }
 CImplMethod(id)=>{
 let info=self.prog.impl_targets[id]
+self.note_input(info.key)
 let raw=not self.handled.is_empty()and fn_reaches_raw(self.prog,mut self.memo,info.key,[])
 let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,info.key,[])}
 if self.inferred.contains(info.key){
@@ -1883,7 +1891,7 @@ CComptime{body}=>self.walk_pure(body,"E0443","`comptime` code")
 }
 }
 
-fn warn_unfaked(body:List[Unfaked],eff_map:Map[Str,List[Str]],listed:List[Str],all:Bool,mut seen:List[Int],mut found:List[diag.Diag]){
+fn warn_unfaked(body:List[Unfaked],eff_map:Map[Str,List[Str]],readers:Set[Str],listed:List[Str],all:Bool,mut seen:List[Int],mut found:List[diag.Diag]){
 for u in body{
 if seen.contains(u.span.lo){ continue }
 var performed:List[Str]=u.sites.map(|s|s.0)
@@ -1894,7 +1902,7 @@ performed.push(x)
 }
 var leaked:List[Str]=[]
 if u.handler=="io"{
-if u.reads{ leaked.push("io") }
+if u.input.any(|k|k==""or readers.contains(k)){ leaked.push("io") }
 }else{
 for x in manifest.expand_effects([u.handler]){
 if x!="async"and performed.contains(x)and(all or listed.contains(x)){
@@ -2081,7 +2089,6 @@ if not w.fixed.is_empty(){ w.fixed=[] }
 if not w.done.is_empty(){ w.done=Map.new() }
 if not w.judged.is_empty(){ w.judged=Map.new() }
 if not w.cands.is_empty(){ w.cands=[] }
-if not w.reads.is_empty(){ w.reads=[] }
 w.fnval_calls=0
 w.fnval_unknown=0
 w.trait_calls=0
@@ -2138,6 +2145,19 @@ upd=true
 }
 if upd{
 let _=eff_map.insert(fw.f.key,cur)
+changed=true
+}
+}
+if not changed{ break }
+}
+
+// The functions that may read the real standard input, directly or through what they call (W0019).
+var readers:Set[Str]=Set.new()
+loop{
+var changed=false
+for fw in walks{
+if fw.f.key!=""and not readers.contains(fw.f.key)and fw.facts.input.any(|k|k==""or readers.contains(k)){
+let _=readers.insert(fw.f.key)
 changed=true
 }
 }
@@ -2269,7 +2289,7 @@ none=>{}
 }
 if f.kind==core_ir.FnKind.KFn or f.kind==core_ir.FnKind.KMethod or f.kind==core_ir.FnKind.KTraitDefault{
 let inferred_list=f.is_inferable or(f.kind==core_ir.FnKind.KFn and f.name=="main")
-warn_unfaked(fw.facts.escaped,eff_map,manifest.expand_effects(f.declared),inferred_list,mut unfaked_seen,mut found)
+warn_unfaked(fw.facts.escaped,eff_map,readers,manifest.expand_effects(f.declared),inferred_list,mut unfaked_seen,mut found)
 }
 if(f.kind==core_ir.FnKind.KFn or f.kind==core_ir.FnKind.KMethod or f.kind==core_ir.FnKind.KTraitDefault)and not(f.kind==core_ir.FnKind.KFn and f.name=="main"){
 if not f.is_inferable{
@@ -2349,7 +2369,7 @@ main_effs.push(w.effect)
 }
 if f.kind==core_ir.FnKind.KTest{
 var seen_t:List[Int]=[]
-warn_unfaked(fw.facts.escaped,eff_map,[],true,mut seen_t,mut found)
+warn_unfaked(fw.facts.escaped,eff_map,readers,[],true,mut seen_t,mut found)
 }
 if f.kind==core_ir.FnKind.KTest and(f.is_dep_entry or f.in_root_file){
 let tw=why_of(walks,walk_idx,eff_map,fw,f.name)
