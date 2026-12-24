@@ -21,6 +21,8 @@ inv_structs:Set[Str]
 promoted:Set[Int]
 has_flows:Bool
 has_lent:Bool
+flow_los:List[Int]
+lent_los:List[Int]
 has_invs:Bool
 has_naked:Bool
 pkg_caps:Map[Str,List[Str]]
@@ -40,6 +42,8 @@ performs_errs:List[core_ir.PerformsErr]
 adt_fields:Map[Int,core_ir.AdtFields]
 ret_los:List[Int]
 in_with:Int
+fn_has_fn_param:Bool
+unit_lit:core_ir.CoreExpr
 // Stats
 n_exprs:Int
 n_calls_fn:Int
@@ -442,6 +446,40 @@ _=>false
 }
 }
 
+fn has_in_range(xs:List[Int],lo:Int,hi:Int)->Bool{
+if xs.is_empty(){ return false }
+var l=0
+var r=xs.len()
+while l<r{
+let m=(l+r)/2
+if xs[m]<lo{ l=m+1 }else{ r=m }
+}
+l<xs.len()and xs[l]<hi
+}
+
+fn ty_is_fn_or_param(t:types.Ty)->Bool{
+match t{
+TFn(_,_,_)=>true
+TParam(_)=>true
+_=>false
+}
+}
+
+fn push_flat(mut out:List[core_ir.CoreExpr],e:core_ir.CoreExpr){
+match e.kind{
+CLit=>{}
+CSeq{items,kind}=>{
+match kind{
+SPlain|STail=>{
+for it in items{ push_flat(mut out,it) }
+}
+_=>out.push(e)
+}
+}
+_=>out.push(e)
+}
+}
+
 // Exhaustive over ast.BinOp, ast.UnOp, ast.AssignOp (no wildcard) — kept for compile-time AST coverage.
 fn _touch_binop(op:ast.BinOp)->Bool{
 match op{
@@ -480,32 +518,44 @@ let m=self.std_module_of(ast.expr(ast.ExprKind.Ident(name.name),name.span.lo,nam
 if builtins.handler_modules().contains(m){m}else{""}
 }
 
+fn need_vars(self)->Bool{
+self.has_flows or self.has_lent or self.in_with>0 or self.fn_has_fn_param
+}
+
 fn mk(mut self,kind:core_ir.CoreExprKind,ty:types.Ty,lo:Int,hi:Int)->core_ir.CoreExpr{
 self.n_exprs+=1
 core_ir.expr(kind,ty,lo,hi)
 }
 
-fn mk_seq(mut self,items:List[core_ir.CoreExpr],bounds:List[Str],kind:core_ir.SeqKind,ty:types.Ty,lo:Int,hi:Int)->core_ir.CoreExpr{
+fn mk_seq(mut self,items:List[core_ir.CoreExpr],kind:core_ir.SeqKind,ty:types.Ty,lo:Int,hi:Int)->core_ir.CoreExpr{
 match kind{
-SPlain=>{
-if items.is_empty()and bounds.is_empty(){
-return self.mk(core_ir.CoreExprKind.CLit,ty,lo,hi)
+SPlain|STail=>{
+if items.is_empty(){
+return self.unit_lit
 }
-if items.len()==1 and bounds.is_empty()and not self.has_flows and self.in_with==0{
-return items[0]
-}
-}
-STail=>{
-if items.is_empty()and bounds.is_empty(){
-return self.mk(core_ir.CoreExprKind.CLit,ty,lo,hi)
-}
-if items.len()==1 and bounds.is_empty()and not self.has_flows and self.in_with==0{
+if items.len()==1 and not self.has_flows and self.in_with==0{
 return items[0]
 }
 }
 _=>{}
 }
-self.mk(core_ir.CoreExprKind.CSeq{items:items,bounds:bounds,kind:kind},ty,lo,hi)
+self.mk(core_ir.CoreExprKind.CSeq{items:items,kind:kind},ty,lo,hi)
+}
+
+fn target_needs_pos_args(self,target:core_ir.CallTarget)->Bool{
+match target{
+CFn(id)=>{
+let info=self.fn_targets[id]
+info.has_fn_param or info.name=="task.spawn_thread"
+}
+CImplMethod(id)=>{
+let info=self.impl_targets[id]
+info.has_fn_param or info.is_shared_lock or info.is_job_submit
+}
+CTraitMethod(id)=>self.trait_targets[id].has_fn_param
+CFnVal{..}=>true
+CBuiltin{..}|CInvariant{..}=>false
+}
 }
 
 fn mk_call(mut self,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],mut_args:List[Int],ty:types.Ty,lo:Int,hi:Int)->core_ir.CoreExpr{
@@ -517,7 +567,15 @@ CFnVal{..}=>self.n_calls_fnval+=1
 CBuiltin{..}=>self.n_calls_builtin+=1
 CInvariant{..}=>self.n_calls_inv+=1
 }
-self.mk(core_ir.CoreExprKind.CCall{target:target,args:args,mut_args:mut_args},ty,lo,hi)
+var final_args=args
+if not self.need_vars()and mut_args.is_empty()and not self.target_needs_pos_args(target){
+var slim:List[core_ir.CoreExpr]=[]
+for a in args{
+if not is_pure_lit(a){ slim.push(a) }
+}
+final_args=slim
+}
+self.mk(core_ir.CoreExprKind.CCall{target:target,args:final_args,mut_args:mut_args},ty,lo,hi)
 }
 
 fn intern_fn_target(mut self,i:Int,fallback_name:Str)->core_ir.CallTarget{
@@ -582,6 +640,7 @@ is_intrinsic:is_intr,
 is_pub_pkg:item.vis==ast.Vis.PubPkg,
 is_raw_prim:raw_prim_item(item),
 is_x86_gate:is_x86,
+has_fn_param:param_tys.any(|t|ty_is_fn_or_param(t)),
 fs_half:half,
 switch_cap:sw,
 })
@@ -637,6 +696,7 @@ param_tys:param_tys,
 ret_ty:ret_ty,
 is_shared_lock:is_shared_lock,
 is_job_submit:is_job_submit,
+has_fn_param:param_tys.any(|t|ty_is_fn_or_param(t)),
 fs_half:half,
 })
 let _=self.impl_target_map.insert(mkey,id)
@@ -687,6 +747,7 @@ eff_params:eff_params,
 param_tys:param_tys,
 ret_ty:ret_ty,
 is_scope_exit:tr=="Scope"and method_name=="exit",
+has_fn_param:param_tys.any(|t|ty_is_fn_or_param(t)),
 fs_half:half,
 })
 let _=self.trait_target_map.insert(tkey,id)
@@ -868,6 +929,7 @@ fn lower_block(mut self,b:ast.Block)->core_ir.CoreExpr{
 var items:List[core_ir.CoreExpr]=[]
 var last_is_expr=false
 let n=b.stmts.len()
+let keep=self.need_vars()
 for idx in 0..n{
 let s=b.stmts[idx]
 let is_last=idx==n-1
@@ -875,7 +937,8 @@ if is_last{
 match s.kind{
 ExprStmt(e)=>{
 last_is_expr=true
-items.push(self.lower_expr(e))
+let ce=self.lower_expr(e)
+if keep{ items.push(ce) }else{ push_flat(mut items,ce) }
 continue
 }
 _=>{}
@@ -883,17 +946,19 @@ _=>{}
 }
 self.lower_stmt(s,mut items)
 }
-let ty=if items.is_empty(){types.Ty.TUnit}else{items[items.len()-1].ty}
+let ty=if not keep or items.is_empty(){types.Ty.TUnit}else{items[items.len()-1].ty}
 let kind=if last_is_expr{core_ir.SeqKind.STail}else{core_ir.SeqKind.SPlain}
-self.mk_seq(items,b.bounds,kind,ty,b.span.lo,b.span.hi)
+self.mk_seq(items,kind,ty,b.span.lo,b.span.hi)
 }
 
 // Exhaustive over ast.StmtKind (no wildcard).
 fn lower_stmt(mut self,s:ast.Stmt,mut out:List[core_ir.CoreExpr]){
+let keep=self.need_vars()
 match s.kind{
 Let{pat,ty,init}=>{
 let cinit=self.lower_expr(init)
 self.lower_pat(pat,mut out)
+if keep{
 match pat.kind{
 Bind(id)=>{
 let lid=self.local_id_of_ident(id)
@@ -908,20 +973,28 @@ _=>{}
 if not is_pure_lit(cinit)or self.has_flows{
 out.push(cinit)
 }
+}else{
+push_flat(mut out,cinit)
+}
 }
 Var{name,ty,init}=>{
 let cinit=self.lower_expr(init)
+if keep{
 let lid=self.local_id_of_ident(name)
 if lid>=0{
 out.push(self.mk(core_ir.CoreExprKind.CLet{local_id:lid,name:name.name,init:cinit,is_assign:false,is_typed:ty.is_some(),is_fixed:false},cinit.ty,s.span.lo,s.span.hi))
 }else if not is_pure_lit(cinit)or self.has_flows{
 out.push(cinit)
 }
+}else{
+push_flat(mut out,cinit)
+}
 }
 Assign{op,place,value}=>{
 let _=_touch_assignop(op)
 let cplace=self.lower_expr(place)
 let cval=self.lower_expr(value)
+if keep{
 match place.kind{
 Ident(n)=>{
 match self.def_of(place){
@@ -947,10 +1020,14 @@ none=>{}
 }
 if not is_pure_lit(cplace){ out.push(cplace) }
 if not is_pure_lit(cval)or self.has_flows{ out.push(cval) }
+}else{
+push_flat(mut out,cplace)
+push_flat(mut out,cval)
+}
 }
 Defer(e)=>{
 let ce=self.lower_expr(e)
-if not is_pure_lit(ce){ out.push(ce) }
+if keep{ if not is_pure_lit(ce){ out.push(ce) } }else{ push_flat(mut out,ce) }
 }
 Assert{cond,msg}=>{
 var args:List[core_ir.CoreExpr]=[self.lower_expr(cond)]
@@ -962,13 +1039,13 @@ out.push(self.mk_call(core_ir.CallTarget.CBuiltin{name:"assert"},args,[],types.T
 }
 ExprStmt(e)=>{
 let ce=self.lower_expr(e)
-if not is_pure_lit(ce)or self.has_flows{ out.push(ce) }
+if keep{ if not is_pure_lit(ce)or self.has_flows{ out.push(ce) } }else{ push_flat(mut out,ce) }
 }
 }
 }
 
 fn lower_call(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg])->core_ir.CoreExpr{
-let ty=self.expr_ty(e)
+let ty=if self.need_vars(){self.expr_ty(e)}else{types.Ty.TUnit}
 var cargs:List[core_ir.CoreExpr]=[]
 var mut_args:List[Int]=[]
 for i in 0..args.len(){
@@ -1095,15 +1172,16 @@ fn lower_expr(mut self,e:ast.Expr)->core_ir.CoreExpr{
 let lo=e.span.lo
 let hi=e.span.hi
 match e.kind{
-IntLit(_)=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
-FloatLit(_)=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
-CharLit(_)=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
-BoolLit(_)=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
-Unit=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
-SelfType=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
-Continue=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
-Error=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+IntLit(_)=>self.unit_lit
+FloatLit(_)=>self.unit_lit
+CharLit(_)=>self.unit_lit
+BoolLit(_)=>self.unit_lit
+Unit=>self.unit_lit
+SelfType=>self.unit_lit
+Continue=>self.unit_lit
+Error=>self.unit_lit
 SelfValue=>{
+if not self.need_vars(){ return self.unit_lit }
 let lid=match self.def_of(e){
 some(Local(id))=>id
 _=>-1
@@ -1112,7 +1190,7 @@ self.mk(core_ir.CoreExprKind.CVar{local_id:lid,name:"self"},self.expr_ty(e),lo,h
 }
 Ident(n)=>{
 match self.def_of(e){
-some(Local(lid))=>self.mk(core_ir.CoreExprKind.CVar{local_id:lid,name:n},self.expr_ty(e),lo,hi)
+some(Local(lid))=>if self.need_vars(){ self.mk(core_ir.CoreExprKind.CVar{local_id:lid,name:n},self.expr_ty(e),lo,hi) }else{ self.unit_lit }
 some(Item(i))=>{
 match self.ck.cx.items[i].kind{
 Fn(_)=>{
@@ -1120,10 +1198,10 @@ let item=self.ck.cx.items[i]
 let tgt=self.intern_fn_target(i,n)
 self.mk(core_ir.CoreExprKind.CFnRef{target:tgt,is_intrinsic:item.attrs.any(|a|a.name.name=="intrinsic"),is_lib:is_lib_item(item),is_pub_pkg:item.vis==ast.Vis.PubPkg},self.expr_ty(e),lo,hi)
 }
-_=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+_=>self.unit_lit
 }
 }
-_=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+_=>self.unit_lit
 }
 }
 StrLit(parts)=>{
@@ -1131,7 +1209,7 @@ var items:List[core_ir.CoreExpr]=[]
 for p in parts{
 self.lower_str_part(p,mut items)
 }
-self.mk_seq(items,[],core_ir.SeqKind.SPlain,types.Ty.TStr,lo,hi)
+self.mk_seq(items,core_ir.SeqKind.SPlain,types.Ty.TStr,lo,hi)
 }
 TupleLit(es)=>{
 var items:List[core_ir.CoreExpr]=[]
@@ -1142,7 +1220,7 @@ if keep or not is_pure_lit(cx){ items.push(cx) }
 }
 let kind=if keep{core_ir.SeqKind.STuple}else{core_ir.SeqKind.SPlain}
 let ty=if keep{self.expr_ty(e)}else{types.Ty.TUnit}
-self.mk_seq(items,[],kind,ty,lo,hi)
+self.mk_seq(items,kind,ty,lo,hi)
 }
 ListLit(es)=>{
 var items:List[core_ir.CoreExpr]=[]
@@ -1153,7 +1231,7 @@ if keep or not is_pure_lit(cx){ items.push(cx) }
 }
 let kind=if keep{core_ir.SeqKind.SList}else{core_ir.SeqKind.SPlain}
 let ty=if keep{self.expr_ty(e)}else{types.Ty.TUnit}
-self.mk_seq(items,[],kind,ty,lo,hi)
+self.mk_seq(items,kind,ty,lo,hi)
 }
 StructLit{ty:sty,fields}=>{
 let _=sty
@@ -1196,7 +1274,7 @@ _=>{}
 }
 }
 let kind=if struct_id>=0{core_ir.SeqKind.SStruct(struct_id,fnames)}else{core_ir.SeqKind.SPlain}
-self.mk_seq(items,[],kind,ty,lo,hi)
+self.mk_seq(items,kind,ty,lo,hi)
 }
 Unary{op,expr:inner}=>{
 let _=_touch_unop(op)
@@ -1211,7 +1289,7 @@ if is_pure_lit(cl){ return cr }
 if is_pure_lit(cr){ return cl }
 }
 let ty=if self.in_with>0{self.expr_ty(e)}else{types.Ty.TUnit}
-self.mk_seq([cl,cr],[],core_ir.SeqKind.SPlain,ty,lo,hi)
+self.mk_seq([cl,cr],core_ir.SeqKind.SPlain,ty,lo,hi)
 }
 Range{lo:rlo,hi:rhi,..}=>{
 var items:List[core_ir.CoreExpr]=[]
@@ -1229,7 +1307,7 @@ if not is_pure_lit(cx){ items.push(cx) }
 }
 none=>{}
 }
-self.mk_seq(items,[],core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+self.mk_seq(items,core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
 }
 Call{callee,args}=>self.lower_call(e,callee,args)
 Index{base,args}=>{
@@ -1241,13 +1319,13 @@ let ca=self.lower_expr(a)
 if not is_pure_lit(ca){ cargs.push(ca) }
 }
 if is_pure_lit(cb)and cargs.is_empty(){
-return self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+return self.unit_lit
 }
-let ty=self.expr_ty(e)
+let ty=if self.need_vars(){self.expr_ty(e)}else{types.Ty.TUnit}
 if self.has_flows or self.has_lent{
-return self.mk(core_ir.CoreExprKind.CSeq{items:cargs,bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+return self.mk(core_ir.CoreExprKind.CSeq{items:cargs,kind:core_ir.SeqKind.SPlain},ty,lo,hi)
 }
-self.mk_seq(cargs,[],core_ir.SeqKind.SPlain,ty,lo,hi)
+self.mk_seq(cargs,core_ir.SeqKind.SPlain,ty,lo,hi)
 }
 Field{base,name}=>{
 let ek=typeck.key(lo,hi)
@@ -1289,7 +1367,7 @@ let fref=self.mk(core_ir.CoreExprKind.CFnRef{target:tgt,is_intrinsic:false,is_li
 if is_pure_lit(cb){
 return fref
 }
-return self.mk(core_ir.CoreExprKind.CSeq{items:[cb,fref],bounds:[],kind:core_ir.SeqKind.STail},ty,lo,hi)
+return self.mk(core_ir.CoreExprKind.CSeq{items:[cb,fref],kind:core_ir.SeqKind.STail},ty,lo,hi)
 }
 none=>{}
 }
@@ -1309,12 +1387,12 @@ let cb=self.lower_expr(base)
 let ty=self.expr_ty(e)
 if self.has_flows or self.has_lent{
 let items=if is_pure_lit(cb){[]}else{[cb]}
-return self.mk(core_ir.CoreExprKind.CSeq{items:items,bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+return self.mk(core_ir.CoreExprKind.CSeq{items:items,kind:core_ir.SeqKind.SPlain},ty,lo,hi)
 }
 match ty{
 TFn(_,_,_)=>{
 let items=if is_pure_lit(cb){[]}else{[cb]}
-self.mk(core_ir.CoreExprKind.CSeq{items:items,bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+self.mk(core_ir.CoreExprKind.CSeq{items:items,kind:core_ir.SeqKind.SPlain},ty,lo,hi)
 }
 _=>cb
 }
@@ -1324,12 +1402,12 @@ let cb=self.lower_expr(base)
 let ty=self.expr_ty(e)
 if self.has_flows or self.has_lent{
 let items=if is_pure_lit(cb){[]}else{[cb]}
-return self.mk(core_ir.CoreExprKind.CSeq{items:items,bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+return self.mk(core_ir.CoreExprKind.CSeq{items:items,kind:core_ir.SeqKind.SPlain},ty,lo,hi)
 }
 match ty{
 TFn(_,_,_)=>{
 let items=if is_pure_lit(cb){[]}else{[cb]}
-self.mk(core_ir.CoreExprKind.CSeq{items:items,bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+self.mk(core_ir.CoreExprKind.CSeq{items:items,kind:core_ir.SeqKind.SPlain},ty,lo,hi)
 }
 _=>cb
 }
@@ -1338,15 +1416,38 @@ Try(inner)=>self.lower_expr(inner)
 If{cond,then,else_}=>{
 let ccond=self.lower_expr(cond)
 let cthen=self.lower_block(then)
+if not self.need_vars(){
+var items:List[core_ir.CoreExpr]=[]
+push_flat(mut items,ccond)
+push_flat(mut items,cthen)
+match else_{
+some(el)=>push_flat(mut items,self.lower_expr(el))
+none=>{}
+}
+return self.mk_seq(items,core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+}
 var items:List[core_ir.CoreExpr]=[ccond,cthen]
 match else_{
 some(el)=>items.push(self.lower_expr(el))
 none=>{}
 }
 let ty=if self.has_flows{self.expr_ty(e)}else{cthen.ty}
-self.mk_seq(items,[],core_ir.SeqKind.SBranch(1),ty,lo,hi)
+self.mk_seq(items,core_ir.SeqKind.SBranch(1),ty,lo,hi)
 }
 Match{scrutinee,arms}=>{
+if not self.need_vars(){
+var items:List[core_ir.CoreExpr]=[]
+push_flat(mut items,self.lower_expr(scrutinee))
+for a in arms{
+self.lower_pat(a.pat,mut items)
+match a.guard{
+some(g)=>push_flat(mut items,self.lower_expr(g))
+none=>{}
+}
+push_flat(mut items,self.lower_expr(a.body))
+}
+return self.mk_seq(items,core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+}
 var prefix:List[core_ir.CoreExpr]=[]
 let cscrut=self.lower_expr(scrutinee)
 if not is_pure_lit(cscrut){ prefix.push(cscrut) }
@@ -1366,7 +1467,7 @@ let nprefix=prefix.len()
 var items=prefix
 for bd in bodies{ items.push(bd) }
 let ty=if self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit}
-self.mk_seq(items,[],core_ir.SeqKind.SBranch(nprefix),ty,lo,hi)
+self.mk_seq(items,core_ir.SeqKind.SBranch(nprefix),ty,lo,hi)
 }
 For{pat,iter,body}=>{
 var items:List[core_ir.CoreExpr]=[]
@@ -1376,7 +1477,7 @@ self.lower_pat(pat,mut items)
 let cbody=self.lower_block(body)
 if self.in_with>0 or not is_pure_lit(cbody){ items.push(cbody) }
 let kind=if self.in_with>0{core_ir.SeqKind.SFor}else{core_ir.SeqKind.SPlain}
-self.mk_seq(items,[],kind,types.Ty.TUnit,lo,hi)
+self.mk_seq(items,kind,types.Ty.TUnit,lo,hi)
 }
 While{cond,body}=>{
 var items:List[core_ir.CoreExpr]=[]
@@ -1384,13 +1485,13 @@ let cc=self.lower_expr(cond)
 if not is_pure_lit(cc){ items.push(cc) }
 let cb=self.lower_block(body)
 if not is_pure_lit(cb){ items.push(cb) }
-self.mk_seq(items,[],core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+self.mk_seq(items,core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
 }
 Loop(b)=>{
 let cb=self.lower_block(b)
 if self.has_flows{
 let ty=self.expr_ty(e)
-return self.mk(core_ir.CoreExprKind.CSeq{items:[cb],bounds:[],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+return self.mk(core_ir.CoreExprKind.CSeq{items:[cb],kind:core_ir.SeqKind.SPlain},ty,lo,hi)
 }
 cb
 }
@@ -1429,7 +1530,7 @@ _=>{}
 }
 let cx=self.lower_expr(x)
 if self.in_with>0{
-return self.mk(core_ir.CoreExprKind.CSeq{items:[cx],bounds:[],kind:core_ir.SeqKind.SReturn},types.Ty.TUnit,lo,hi)
+return self.mk(core_ir.CoreExprKind.CSeq{items:[cx],kind:core_ir.SeqKind.SReturn},types.Ty.TUnit,lo,hi)
 }
 cx
 }
@@ -1441,7 +1542,7 @@ match v{
 some(x)=>{
 let cx=self.lower_expr(x)
 if self.in_with>0{
-return self.mk(core_ir.CoreExprKind.CSeq{items:[cx],bounds:[],kind:core_ir.SeqKind.SBreak},types.Ty.TUnit,lo,hi)
+return self.mk(core_ir.CoreExprKind.CSeq{items:[cx],kind:core_ir.SeqKind.SBreak},types.Ty.TUnit,lo,hi)
 }
 cx
 }
@@ -1482,8 +1583,8 @@ if not shaped{
 handler=""
 body_items.push(self.lower_block(body))
 }
-let setup=self.mk_seq(setup_items,[],core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
-let cbody=self.mk_seq(body_items,body.bounds,core_ir.SeqKind.STail,types.Ty.TUnit,body.span.lo,body.span.hi)
+let setup=self.mk_seq(setup_items,core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+let cbody=self.mk_seq(body_items,core_ir.SeqKind.STail,types.Ty.TUnit,body.span.lo,body.span.hi)
 self.mk(core_ir.CoreExprKind.CWith{handler:handler,setup:setup,body:cbody},types.Ty.TUnit,lo,hi)
 }
 }
@@ -1574,9 +1675,11 @@ _=>self.performs_errs.push(core_ir.PerformsErr{msg:"`@performs` takes effect nam
 }
 }
 var params:List[(Int,types.Ty)]=[]
+var fhp=false
 for p in decl.params{
 let lid=self.local_id_of_ident(p.name)
 let pty=if lid>=0 and lid<self.ck.local_types.len(){self.ck.local_types[lid]}else{types.Ty.TError}
+if ty_is_fn_or_param(pty){ fhp=true }
 params.push((lid,pty))
 }
 let is_naked=self.has_naked and self.ck.cx.naked_spans.any(|s|b.span.lo>=s.0 and b.span.hi<=s.1)
@@ -1589,7 +1692,13 @@ if self.ret_los.is_empty(){
 self.ret_los.push(-1)
 }
 }
+self.fn_has_fn_param=fhp
+self.has_flows=has_in_range(self.flow_los,b.span.lo,b.span.hi)
+self.has_lent=has_in_range(self.lent_los,b.span.lo,b.span.hi)
 let cbody=self.lower_block(b)
+self.has_flows=false
+self.has_lent=false
+self.fn_has_fn_param=false
 self.ret_los=[]
 let _=item_idx
 self.fns.push(core_ir.CoreFn{
@@ -1621,7 +1730,11 @@ in_root_file:item.span.lo<self.limit,
 }
 
 fn lower_const_decl(mut self,key:Str,item:ast.Item,c:ast.ConstDecl){
+self.has_flows=has_in_range(self.flow_los,c.value.span.lo,c.value.span.hi)
+self.has_lent=has_in_range(self.lent_los,c.value.span.lo,c.value.span.hi)
 let cval=self.lower_expr(c.value)
+self.has_flows=false
+self.has_lent=false
 self.fns.push(core_ir.CoreFn{
 key:key,
 name:c.name.name,
@@ -1674,7 +1787,7 @@ var inv_exprs:List[core_ir.CoreExpr]=[]
 for inv in st.invariants{
 inv_exprs.push(self.lower_expr(inv))
 }
-let body=self.mk_seq(inv_exprs,[],core_ir.SeqKind.SPlain,types.Ty.TBool,item.span.lo,item.span.hi)
+let body=self.mk_seq(inv_exprs,core_ir.SeqKind.SPlain,types.Ty.TBool,item.span.lo,item.span.hi)
 self.fns.push(core_ir.CoreFn{
 key:"inv#{st.name.name}",
 name:st.name.name,
@@ -1733,7 +1846,11 @@ _=>{}
 }
 Const(c)=>self.lower_const_decl("const#{idx}.{c.name.name}",item,c)
 Test(t)=>{
+self.has_flows=has_in_range(self.flow_los,t.body.span.lo,t.body.span.hi)
+self.has_lent=has_in_range(self.lent_los,t.body.span.lo,t.body.span.hi)
 let cbody=self.lower_block(t.body)
+self.has_flows=false
+self.has_lent=false
 let is_dep_entry=grants_of(item.attrs).is_some()
 let kind_tag=if is_dep_entry{"dep-test"}else if t.is_bench{"bench"}else{"test"}
 self.fns.push(core_ir.CoreFn{
@@ -1894,6 +2011,17 @@ none=>{}
 
 let dep_impl_checks=collect_dep_impl_checks(ck.cx,nuser)
 
+var flow_los:List[Int]=[]
+for k in ck.flows.keys(){
+flow_los.push(k/4294967296)
+}
+flow_los=flow_los.sorted()
+var lent_los:List[Int]=[]
+for k in ck.lent.keys(){
+lent_los.push(k/4294967296)
+}
+lent_los=lent_los.sorted()
+
 var low=Lowerer{
 ck:ck,
 nuser:nuser,
@@ -1901,8 +2029,10 @@ limit:limit,
 inferred:inferred,
 inv_structs:inv_structs,
 promoted:promoted,
-has_flows:not ck.flows.is_empty(),
-has_lent:not ck.lent.is_empty(),
+has_flows:false,
+has_lent:false,
+flow_los:flow_los,
+lent_los:lent_los,
 has_invs:not inv_structs.is_empty(),
 has_naked:not ck.cx.naked_spans.is_empty(),
 pkg_caps:pkg_caps,
@@ -1922,6 +2052,8 @@ performs_errs:[],
 adt_fields:Map.new(),
 ret_los:[],
 in_with:0,
+fn_has_fn_param:false,
+unit_lit:core_ir.unit(0,0),
 n_exprs:0,
 n_calls_fn:0,
 n_calls_impl:0,
