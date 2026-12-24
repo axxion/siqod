@@ -72,13 +72,13 @@ The count is for the native targets (x86-64, AArch64, RISC-V) and the optimizer 
 
 ## `!nopanic`: what counts
 
-`panic`, `todo`, `unreachable`, `assert`, a contract or `invariant` not proved (`siq topic contracts`), `unwrap`, an index that may be out of range, integer `+ - *` (also `+=` `-=` `*=`, and literals: `200 + 100` on a `U8`) and unary `-` that may overflow, `/` and `%` by a value that may be zero or `-1`, `**`, a shift by a computed amount or of the width or more. Floats never panic. How to write them:
+`panic`, `todo`, `unreachable`, `assert`, a contract or `invariant` not proved (`siq topic contracts`), `unwrap`, an index that may be out of range, integer `+ - *` (also `+=` `-=` `*=`, and literals: `200 + 100` on a `U8`) and unary `-` that may overflow, `/` and `%` by a value that may be zero or `-1`, `**`, a shift by a computed amount or of the width or more. Floats never panic.
 
 | Instead of | Write |
 |---|---|
 | `xs[i]` | `xs.at(i, d)`, `xs.get(i)`, or a proof: `for i in 0..xs.len()`, `for i in 0..N` over an `Array`, `if i >= 0 and i < xs.len() { xs[i] }`, `if i < 0 or i >= xs.len() { return .. }` (a `Buf`, an `Array`, `Bytes`, or a `List` that cannot change); a constant index of an `Array` |
 | `xs[i] = x` | `xs.put(i, x)` or the same proofs |
-| `a + b`, `a - b`, `a * b`, `-a` | `a.wrap_add(b)`, `wrap_sub`, `wrap_mul`, `0.wrap_sub(a)`, or a float |
+| `a + b`, `a - b`, `a * b`, `-a` | `a.wrap_add(b)`, `wrap_sub`, `wrap_mul`, `0.wrap_sub(a)`, `checked_add`, or a float |
 | `a / b`, `a % b` | a literal divisor, `if b != 0 and b != -1 { a / b }`, `a.checked_div(b)` (an `Opt`) |
 | `o.unwrap()` | `o.unwrap_or(d)`, `match` |
 
