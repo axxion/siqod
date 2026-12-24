@@ -158,6 +158,272 @@ fn the_core_agrees_on_the_values_of_listed_function_types() {
     judge(differ, skipped, &[], &[]);
 }
 
+/// Programs whose function values pass through a local, a branch, a field or an invariant on their way: the Core IR leaves out
+/// variables and branches that no check reads, and none of these may be among them.
+const PASSED_ON: &[(&str, &str)] = &[
+    (
+        "a_local",
+        r#"use std.fs
+
+fn make() -> || -> Bool !fs {
+    || fs.exists("x")
+}
+
+fn apply[e](f: || -> Bool !e) -> Bool !e {
+    f()
+}
+
+pub fn caller() -> Bool {
+    let g = make()
+    apply(g)
+}
+
+fn main() {
+    print(caller())
+}
+"#,
+    ),
+    (
+        "an_if",
+        r#"use std.fs
+
+fn make() -> || -> Bool !fs {
+    || fs.exists("x")
+}
+
+fn apply[e](f: || -> Bool !e) -> Bool !e {
+    f()
+}
+
+pub fn caller(c: Bool) -> Bool {
+    apply(if c { make() } else { make() })
+}
+
+fn main() {
+    print(caller(true))
+}
+"#,
+    ),
+    (
+        "a_match",
+        r#"use std.fs
+
+fn apply[e](f: || -> Bool !e) -> Bool !e {
+    f()
+}
+
+fn disk() -> Bool !fs {
+    fs.exists("x")
+}
+
+pub fn caller(c: Bool) -> Bool {
+    let g = match c {
+        true => disk,
+        false => disk,
+    }
+    apply(g)
+}
+
+fn main() {
+    print(caller(true))
+}
+"#,
+    ),
+    (
+        "a_local_spawned",
+        r#"use std.task
+
+fn main() {
+    let f = || {
+        task.yield_now()
+        1
+    }
+    let t = task.spawn_thread(f)
+    print(t.join())
+}
+"#,
+    ),
+    (
+        "a_result_spawned",
+        r#"use std.task
+
+fn waits() -> Int !async {
+    task.yield_now()
+    1
+}
+
+fn main() {
+    let make = || waits
+    let t = task.spawn_thread(make())
+    print(t.join())
+}
+"#,
+    ),
+    (
+        "an_invariant",
+        r#"use std.fs
+
+fn holds(f: || -> Bool) -> Bool {
+    f()
+}
+
+struct Named {
+    name: Str
+    invariant holds(|| fs.exists("x"))
+}
+
+fn main() {
+    print(Named { name: "a" }.name)
+}
+"#,
+    ),
+    (
+        "a_local_from_a_field",
+        r#"use std.fs
+
+struct Holder {
+    run: || -> Bool !fs
+}
+
+fn disk() -> Bool !fs {
+    fs.exists("x")
+}
+
+fn apply[e](f: || -> Bool !e) -> Bool !e {
+    f()
+}
+
+pub fn caller() -> Bool {
+    let h = Holder { run: disk }
+    let r = h.run
+    apply(r)
+}
+
+fn main() {
+    print(caller())
+}
+"#,
+    ),
+];
+
+#[test]
+fn the_core_agrees_where_a_function_value_is_passed_on() {
+    let (mut differ, mut skipped) = (Vec::new(), Vec::new());
+    for (name, src) in PASSED_ON {
+        let file = format!("{name}.sq");
+        let dir = common::program(&file, src);
+        compare(&dir, name, &file, &mut differ, &mut skipped);
+    }
+    judge(differ, skipped, &[], &[]);
+}
+
+/// The places of the `W0019` warnings of the two checkers on `file`, from the report of `--core-cap`.
+fn w0019_places(dir: &std::path::Path, file: &str) -> (Vec<String>, Vec<String>) {
+    let o = common::siq_in(dir, &["check", "--core-cap", file]);
+    let places = |key: &str| {
+        let from = o.stdout.find(key).unwrap_or_else(|| panic!("no {key} in {}", o.stdout)) + key.len();
+        // each list of warnings ends at the next key or at the end of the object
+        let list = &o.stdout[from..];
+        let list = &list[..list.find("\"ast_warnings\":").unwrap_or(list.len())];
+        let mut found: Vec<String> = list.split("{\"code\":\"W0019\",\"lo\":").skip(1).map(|r| r.split(',').next().unwrap().to_string()).collect();
+        found.sort();
+        found
+    };
+    (places("\"core_warnings\":"), places("\"ast_warnings\":"))
+}
+
+#[test]
+fn the_core_warns_w0019_where_effects_does() {
+    let src = r#"use std.fs
+use std.io
+
+struct Box {
+    name: Str
+}
+
+impl Box {
+    fn read_it(self) -> Str {
+        io.read_line().unwrap_or(self.name)
+    }
+
+    fn exists(self) -> Bool {
+        fs.exists(self.name)
+    }
+
+    fn written(self) -> Bool !fs {
+        fs.exists(self.name)
+    }
+}
+
+fn helper() -> Str {
+    io.read_line().unwrap_or("")
+}
+
+fn deeper() -> Str !stdio {
+    helper()
+}
+
+fn own_fake() -> Str {
+    with io = io.input("a\n") {
+        helper()
+    }
+}
+
+fn main() {
+    var f: || -> Str = || ""
+    var g: || -> Bool = || false
+    let b = Box { name: "n" }
+    with io = io.input("x\n") {
+        f = || helper()
+    }
+    with io = io.input("x\n") {
+        f = || deeper()
+    }
+    with io = io.input("x\n") {
+        f = || b.read_it()
+    }
+    with io = io.input("x\n") {
+        f = b.read_it
+    }
+    with io = io.input("x\n") {
+        f = || own_fake()
+    }
+    with fs = fs.memory() {
+        g = b.exists
+    }
+    with fs = fs.memory() {
+        g = b.written
+    }
+    print(f())
+    print(g())
+}
+"#;
+    let dir = common::program("helpers.sq", src);
+    let (core, ast) = w0019_places(&dir, "helpers.sq");
+    assert_eq!(ast.len(), 6, "{ast:?}");
+    assert_eq!(core, ast);
+    let dir = common::root().join("compiler/tests/diag");
+    let (core, ast) = w0019_places(&dir, "w0019_fake_left_behind.sq");
+    assert!(!ast.is_empty());
+    assert_eq!(core, ast);
+}
+
+/// A package with no file a program starts at is not audited through another of its files.
+#[test]
+fn a_package_without_a_root_file_is_refused_by_name() {
+    let dir = common::scratch("core-no-root");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"noroot\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dir.join("src/a.sq"), "pub fn quiet() -> Int {\n    1\n}\n").unwrap();
+    std::fs::write(dir.join("src/z.sq"), "use std.fs\n\npub fn loud() -> Bool {\n    fs.exists(\"x\")\n}\n").unwrap();
+    for mode in [&["check", "--core-enforce", "."][..], &["check", "--core-enforce", "--effects", "."]] {
+        let o = common::siq_in(&dir, mode);
+        assert!(o.status != 0 && o.stderr.contains("no `src/main.sq`, `main.sq` or `src/lib.sq`"), "{mode:?}: {} {}{}", o.status, o.stdout, o.stderr);
+    }
+    let o = common::siq_in(&dir, &["check", "--core-cap", "."]);
+    assert!(o.stdout.contains("\"error\":\"no `src/main.sq`"), "{}{}", o.stdout, o.stderr);
+}
+
 #[test]
 fn the_core_agrees_on_the_diagnostic_fixtures() {
     let dir = common::root().join("compiler/tests/diag");
