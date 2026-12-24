@@ -730,17 +730,12 @@ return false
 }
 true
 }
-// The locals a block may change: assigned, given with `mut`, or the receiver of a call on a variable.
+// The locals the statements of a block assign themselves, in every shape of a place (`((a, b), c) = ..`).
 fn assigned_stmts(ck:typeck.Ck,b:ast.Block,mut out:List[Int]){
 for s in b.stmts{
 match s.kind{
 Assign{place,..}=>{
-var places=[place]
-match place.kind{
-TupleLit(es)=>places=es
-_=>{}
-}
-for x in places{
+for x in invsites.flatten(place){
 match x.kind{
 Ident(_)=>{
 match ck.uses.get(x.span.lo){
@@ -752,40 +747,11 @@ _=>{}
 }
 }
 }
-Let{init,..}=>assigned_expr(ck,init,mut out)
-Var{init,..}=>assigned_expr(ck,init,mut out)
-ExprStmt(x)=>assigned_expr(ck,x,mut out)
 _=>{}
 }
 }
 }
-fn assigned_expr(ck:typeck.Ck,x:ast.Expr,mut out:List[Int]){
-match x.kind{
-If{then,else_,..}=>{
-assigned_stmts(ck,then,mut out)
-match else_{
-some(y)=>{
-match y.kind{
-BlockExpr(b)=>assigned_stmts(ck,b,mut out)
-_=>assigned_expr(ck,y,mut out)
-}
-}
-none=>{}
-}
-}
-For{body,..}=>assigned_stmts(ck,body,mut out)
-While{body,..}=>assigned_stmts(ck,body,mut out)
-Match{arms,..}=>{
-for a in arms{
-match a.body.kind{
-BlockExpr(b)=>assigned_stmts(ck,b,mut out)
-_=>assigned_expr(ck,a.body,mut out)
-}
-}
-}
-_=>{}
-}
-}
+// The locals a block may change: assigned at any depth, given with `mut`, or the receiver of a call on a variable.
 fn assigned_in(ck:typeck.Ck,b:ast.Block)->List[Int]{
 var out:List[Int]=[]
 assigned_stmts(ck,b,mut out)
@@ -794,7 +760,7 @@ out.push(id)
 }
 out
 }
-// The locals the calls of an expression may change.
+// The locals an expression may change: by its calls, and by the assignments in the blocks written inside it (`f(if k { n = 0 })`).
 fn call_locals(ck:typeck.Ck,e:ast.Expr)->List[Int]{
 calls_changing(ck,ast.walk(e,[]))
 }
@@ -802,6 +768,13 @@ fn calls_changing(ck:typeck.Ck,xs:List[ast.Expr])->List[Int]{
 var out:List[Int]=[]
 for x in xs{
 match x.kind{
+If{then,..}=>assigned_stmts(ck,then,mut out)
+BlockExpr(b)=>assigned_stmts(ck,b,mut out)
+Unsafe(b)=>assigned_stmts(ck,b,mut out)
+Loop(b)=>assigned_stmts(ck,b,mut out)
+For{body,..}=>assigned_stmts(ck,body,mut out)
+While{body,..}=>assigned_stmts(ck,body,mut out)
+With{body,..}=>assigned_stmts(ck,body,mut out)
 Call{callee,args}=>{
 for a in args{
 match a.mode{
@@ -3226,6 +3199,35 @@ self.finish(x,Val.VO)
 }
 out
 }
+// The value each place of a tuple assignment gets, as deep as both sides are written as tuples; none for a place inside a part
+// that is one value (`((a, b), c) = (pair, 0)`).
+fn tuple_values(mut self,place:ast.Expr,value:ast.Expr,mut st:St,mut out:List[(ast.Expr,Opt[Val])]){
+match place.kind{
+TupleLit(places)=>{
+match value.kind{
+TupleLit(es)=>{
+if es.len()==places.len(){
+for k in 0..places.len(){
+self.tuple_values(places[k],es[k],mut st,mut out)
+}
+return
+}
+}
+_=>{}
+}
+let r=self.eval(value,mut st)
+st.hyps.push(r.1)
+for x in invsites.flatten(place){
+out.push((x,none))
+}
+}
+_=>{
+let r=self.eval(value,mut st)
+st.hyps.push(r.1)
+out.push((place,some(r.0)))
+}
+}
+}
 fn step_one(mut self,st0:St)->List[St]{
 var st=st0
 self.steps+=1
@@ -3350,35 +3352,24 @@ if not self.invs.is_empty(){
 self.writes(op,place,value,st)
 }
 match place.kind{
-TupleLit(places)=>{
-var vals:List[Val]=[]
-match value.kind{
-TupleLit(es)=>{
-for x in es{
-let r=self.eval(x,mut st)
-st.hyps.push(r.1)
-vals.push(r.0)
-}
-}
-_=>{
-for x in call_locals(self.ck,value){
-self.havoc(x,mut st)
-}
-}
-}
-for k in 0..places.len(){
-let at=self.local_of(places[k])
+TupleLit(_)=>{
+// The assignment is one step: every value is read before any place is written.
+var writes:List[(ast.Expr,Opt[Val])]=[]
+self.tuple_values(place,value,mut st,mut writes)
+for w in writes{
+let at=self.local_of(w.0)
 if at<0{
 continue
 }
-if k<vals.len(){
-let _p=st.env.insert(at,vals[k])
-}else{
-self.havoc(at,mut st)
+match w.1{
+some(v)=>{
+let _p=st.env.insert(at,v)
+}
+none=>self.havoc(at,mut st)
 }
 }
 // A call in a place that is not a local (`(xs[f(mut n)], b) = ..`) changes what it changes.
-for c in places{
+for c in invsites.flatten(place){
 for x in call_locals(self.ck,c){
 self.havoc(x,mut st)
 }
@@ -3757,8 +3748,24 @@ EnumKind(vs)=>vs.any(|v|v.fields.any(|f|shared_state(ck,f.ty,mut seen)))
 _=>false
 }
 }
-fn takes_shared(ck:typeck.Ck,local_at:Map[Int,Int],d:ast.FnDecl)->Bool{
+fn takes_shared(ck:typeck.Ck,local_at:Map[Int,Int],item:Int,d:ast.FnDecl)->Bool{
 var seen:List[Int]=[]
+// `self` holds what the `impl`'s type holds; in a trait it may be any type.
+if d.params.any(|p|p.ty.is_none()){
+var known=false
+for im in ck.cx.impls{
+if im.item!=item{
+continue
+}
+if not im.generics.is_empty()or shared_state(ck,im.target,mut seen){
+return true
+}
+known=true
+}
+if not known{
+return true
+}
+}
 d.params.any(|p|{
 let id=local_at.get(p.name.span.lo).unwrap_or(-1)
 id>=0 and id<ck.local_types.len()and shared_state(ck,ck.local_types[id],mut seen)
@@ -3823,6 +3830,8 @@ let mv=p.fresh("M",3,false)
 p.base.push(mk_le(lsub(lconst(4611686018427387904),lvar(mv))))
 var env:Map[Int,Val]=Map.new()
 var hyps:List[F]=[]
+// The lengths of the parameters that can change: known to the `requires`, which speak of the entry, and to nothing after.
+var entry_only:List[Int]=[]
 for pr in d.params{
 let id=local_at.get(pr.name.span.lo).unwrap_or(-1)
 if id<0 or id>=ck.local_types.len(){
@@ -3845,17 +3854,21 @@ let _q=env.insert(id,Val.VB(mk_le(lsub(lconst(1),lvar(v)))))
 p.base.push(fand(mk_le(lsub(lvar(v),lconst(1))),mk_le(lsub(lconst(0),lvar(v)))))
 }
 TStr=>{
-if pr.mode==ast.ParamMode.Borrow and not ck.rlocals[id].mutable{
 let v=p.fresh("{pr.name.name}.len()",0,false)
 let _q=p.lenvars.insert(id,v)
 p.base.push(mk_le(lsub(lconst(0),lvar(v))))
+if pr.mode!=ast.ParamMode.Borrow or ck.rlocals[id].mutable{
+entry_only.push(id)
 }
 }
 TBuiltin(b,_)=>{
-if (b==types.BuiltinTy.List or b==types.BuiltinTy.Buf)and pr.mode==ast.ParamMode.Borrow and not ck.rlocals[id].mutable{
+if b==types.BuiltinTy.List or b==types.BuiltinTy.Buf{
 let v=p.fresh("{pr.name.name}.len()",0,false)
 let _q=p.lenvars.insert(id,v)
 p.base.push(mk_le(lsub(lconst(0),lvar(v))))
+if pr.mode!=ast.ParamMode.Borrow or ck.rlocals[id].mutable{
+entry_only.push(id)
+}
 }
 }
 TAdt(sid,_)=>{
@@ -3941,6 +3954,9 @@ let w=p.contradiction(cf)
 vac=w.1
 vat=w.0
 }
+for id in entry_only{
+let _q=p.lenvars.remove(id)
+}
 var k=if follow{body.stmts.len()}else{0}
 while k>0{
 k-=1
@@ -4002,7 +4018,7 @@ said=NEVER
 }
 }else if taut[i]and said==""{
 said=ALWAYS
-}else if said==""and only_result(d)and not takes_shared(ck,local_at,d){
+}else if said==""and only_result(d)and not takes_shared(ck,local_at,item,d){
 let named=match d.ens[i].binding{
 some(b)=>{
 let l=p.local_at_lo(b.span.lo)
@@ -4184,7 +4200,7 @@ match self.ck.method_targets.get(typeck.key(callee.span.lo,callee.span.hi)){
 some(t)=>{
 match t.origin{
 OImpl(i)=>"M{self.ck.cx.impls[i].item}.{t.name}"
-_=>""
+OTrait(tr)=>"T{tr}.{t.name}"
 }
 }
 none=>{
@@ -4394,6 +4410,26 @@ _=>true
 }
 }
 }
+// Whether some `impl` of the trait writes the method itself.
+fn replaced(ck:typeck.Ck,trait_:Str,method:Str)->Bool{
+for d in ck.cx.impls{
+if d.trait_.unwrap_or("")!=trait_{
+continue
+}
+match ck.cx.items[d.item].kind{
+Impl(im)=>{
+if im.items.any(|it|match it.kind{
+Fn(f)=>f.name.name==method
+_=>false
+}){
+return true
+}
+}
+_=>{}
+}
+}
+false
+}
 fn returning(ck:typeck.Ck,nitems:Int)->Flow{
 var cand:Map[Str,Bool]=Map.new()
 var bodies:List[(Str,ast.Block)]=[]
@@ -4410,6 +4446,19 @@ Impl(im)=>{
 for it in im.items{
 match it.kind{
 Fn(f)=>fns.push(("M{i}.{f.name.name}",f))
+_=>{}
+}
+}
+}
+// A default body that no `impl` replaces is what every call of the method runs.
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>{
+if f.body.is_some()and not replaced(ck,t.name.name,f.name.name){
+fns.push(("T{t.name.name}.{f.name.name}",f))
+}
+}
 _=>{}
 }
 }
@@ -4573,7 +4622,9 @@ for it in t.items{
 match it.kind{
 Fn(f)=>{
 if not f.reqs.is_empty()or not f.ens.is_empty(){
-found.push(analyze_fn(ck,local_at,elig,invs,i,f,verify,About{name:"{t.name.name}.{f.name.name}",only:"a clause of a trait, tested in every implementation",from:none,noret:false}))
+let key="T{t.name.name}.{f.name.name}"
+let noret=flow.cand.contains(key)and not flow.known.contains(key)
+found.push(analyze_fn(ck,local_at,elig,invs,i,f,verify,About{name:"{t.name.name}.{f.name.name}",only:"a clause of a trait, tested in every implementation",from:none,noret:noret}))
 }
 }
 _=>{}

@@ -1821,3 +1821,56 @@ fn a_mistyped_arm_stays_an_error_after_fix() {
     let o = common::siq_in(&dir, &["check", "pk"]);
     assert!(o.status != 0 && o.stderr.contains("not the constant `LIMIT`"), "{}{}", o.stdout, o.stderr);
 }
+
+/// Every form of assignment that writes a local is seen by the prover: a tuple in a tuple, straight and in loops, and an
+/// assignment in a block written inside another expression. A contract that does not hold keeps its test.
+#[test]
+fn what_an_assignment_writes_is_never_taken_as_unchanged() {
+    let nest = "    var a = 1\n    var b = 1\n    var c = 1\n";
+    let set = "((a, b), c) = ((0, 0), 0)\n";
+    let cases = [
+        format!("fn f() -> Int\n    ensures |r| r > 0\n{{\n{nest}    {set}    a\n}}\nfn main() {{\n    print(f())\n}}\n"),
+        format!("fn f() -> Int\n    ensures |r| r > 0\n{{\n{nest}    for _i in 0..3 {{\n        {set}    }}\n    b\n}}\nfn main() {{\n    print(f())\n}}\n"),
+        format!("fn f() -> Int\n    ensures |r| r > 0\n{{\n{nest}    var i = 0\n    while i < 3 {{\n        {set}        i += 1\n    }}\n    c\n}}\nfn main() {{\n    print(f())\n}}\n"),
+        "fn u(x: ()) {\n    x\n}\nfn f() -> Int\n    ensures |r| r > 0\n{\n    var n = 1\n    u(if n > 0 {\n        n = 0\n    })\n    n\n}\nfn main() {\n    print(f())\n}\n".to_string(),
+    ];
+    for src in &cases {
+        let (vs, errs) = verdicts(src);
+        assert_ne!(status(&vs, "f", "ensures", 1), "proved", "{src}\n{vs:?}");
+        // The prover may know the value well enough to refuse the program; else the test stays and fails.
+        if errs.iter().any(|e| e.starts_with("E0518")) {
+            continue;
+        }
+        assert!(errs.is_empty(), "{src}\n{errs:?}");
+        let got = common::interp(src);
+        assert!(got.as_ref().is_err_and(|e| e.contains("ensures #1 of `f` failed") || e.contains("ensures #1 of f failed")), "{src}\n{got:?}");
+    }
+    // A swap through a tuple in a tuple is still followed.
+    let swap = "fn f() -> Int\n    ensures |r| r == 6\n{\n    var a = 1\n    var b = 2\n    var c = 3\n    ((a, b), c) = ((b, a), c)\n    a + b + c\n}\nfn main() {\n    print(f())\n}\n";
+    let (vs, _) = verdicts(swap);
+    assert_eq!(status(&vs, "f", "ensures", 1), "proved", "{vs:?}");
+}
+
+/// What W0005, W0014, W0017 and W0018 say holds for a `mut` list, a default body of a trait and a method on shared state.
+#[test]
+fn the_warnings_about_empty_contracts_see_these_too() {
+    let warnings = |src: &str| {
+        let dir = common::program("t.sq", src);
+        let o = common::siq_in(&dir, &["check", "t.sq"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        o.stdout + &o.stderr
+    };
+    let got = warnings("fn a(mut xs: List[Int]) -> Int\n    requires xs.len() < 0\n    ensures |r| r == 0\n{\n    0\n}\nfn b(mut xs: List[Int]) -> Int\n    requires xs.len() >= 0\n    ensures |r| r == 0\n{\n    0\n}\nfn main() {}\n");
+    assert!(got.contains("W0014") && got.contains("W0005"), "{got}");
+    let got = warnings("trait T {\n    fn f(self, n: Int) -> Int\n        ensures |r| r == 1\n    {\n        self.f(n + 1)\n    }\n}\nfn main() {}\n");
+    assert!(got.contains("W0017"), "{got}");
+    let got = warnings("struct S {\n    sh: Shared[Int]\n}\nimpl S {\n    fn poke(self, y: Int) -> Int\n        requires y > 0\n        ensures y > 0\n    {\n        self.sh.update(|v| v + 1)\n        y\n    }\n}\nfn main() {\n    let s = S { sh: Shared.new(0) }\n    print(s.poke(2))\n}\n");
+    assert!(!got.contains("W0018"), "{got}");
+    // The length at the entry says nothing about the length after the list grew.
+    let src = "fn f(mut xs: List[Int]) -> Int\n    requires xs.len() == 0\n    ensures |r| r == 0\n{\n    xs.push(1)\n    xs.len()\n}\nfn main() {\n    var xs: List[Int] = []\n    print(f(mut xs))\n}\n";
+    let (vs, errs) = verdicts(src);
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_ne!(status(&vs, "f", "ensures", 1), "proved", "{vs:?}");
+    let got = common::interp(src);
+    assert!(got.as_ref().is_err_and(|e| e.contains("failed")), "{got:?}");
+}
