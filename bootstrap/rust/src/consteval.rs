@@ -26,6 +26,23 @@ impl std::fmt::Display for Val {
     }
 }
 
+/// Whether running `e` may stop the program (overflow, a shift out of range, a division by zero, a call, an index): an
+/// operand like that is not folded away. What `eval` computes did not stop.
+fn may_trap(e: &Expr, env: &dyn Fn(&str) -> Option<Val>) -> bool {
+    use BinOp::*;
+    if eval(e, env).is_some() {
+        return false;
+    }
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) | ExprKind::Ident(_) => false,
+        ExprKind::Str(parts) => parts.iter().any(|p| matches!(p, StrPart::Expr(_))),
+        ExprKind::Unary { op, expr } => matches!(op, UnOp::Neg) || may_trap(expr, env),
+        ExprKind::Binary { op: Add | Sub | Mul | Div | Rem | Pow | Shl | Shr, .. } => true,
+        ExprKind::Binary { lhs, rhs, .. } => may_trap(lhs, env) || may_trap(rhs, env),
+        _ => true,
+    }
+}
+
 pub fn eval(e: &Expr, env: &dyn Fn(&str) -> Option<Val>) -> Option<Val> {
     Some(match &e.kind {
         ExprKind::Int(v) => Val::Int(i128::try_from(*v).ok()?),
@@ -53,9 +70,9 @@ pub fn eval(e: &Expr, env: &dyn Fn(&str) -> Option<Val>) -> Option<Val> {
         ExprKind::Binary { op: BinOp::And, lhs, rhs } => match eval(lhs, env) {
             Some(Val::Bool(false)) => Val::Bool(false),
             Some(Val::Bool(true)) => eval(rhs, env)?,
-            // `unknown and false` is still false.
+            // `unknown and false` is false, unless the unknown may stop the program: it runs first.
             _ => match eval(rhs, env)? {
-                Val::Bool(false) => Val::Bool(false),
+                Val::Bool(false) if !may_trap(lhs, env) => Val::Bool(false),
                 _ => return None,
             },
         },
@@ -63,7 +80,7 @@ pub fn eval(e: &Expr, env: &dyn Fn(&str) -> Option<Val>) -> Option<Val> {
             Some(Val::Bool(true)) => Val::Bool(true),
             Some(Val::Bool(false)) => eval(rhs, env)?,
             _ => match eval(rhs, env)? {
-                Val::Bool(true) => Val::Bool(true),
+                Val::Bool(true) if !may_trap(lhs, env) => Val::Bool(true),
                 _ => return None,
             },
         },
@@ -137,5 +154,8 @@ mod tests {
         assert_eq!(ev("y > 0 and false", None), Some(Val::Bool(false)));
         assert_eq!(ev("y > 0", None), None);
         assert_eq!(ev("1 / 0", None), None);
+        assert_eq!(ev("1 / 0 == 0 or true", None), None);
+        assert_eq!(ev("y + 1 > 0 and false", None), None);
+        assert_eq!(ev("y > 0 or true", None), Some(Val::Bool(true)));
     }
 }

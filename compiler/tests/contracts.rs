@@ -1874,3 +1874,46 @@ fn the_warnings_about_empty_contracts_see_these_too() {
     let got = common::interp(src);
     assert!(got.as_ref().is_err_and(|e| e.contains("failed")), "{got:?}");
 }
+
+/// A `?` is a way out of the function wherever it is written: a promise that only holds on the other way keeps its test.
+#[test]
+fn a_question_mark_anywhere_in_a_statement_is_a_way_out() {
+    const PRE: &str = "struct P {\n    v: Int\n}\nfn parse(x: Int) -> Res[Int, Str] {\n    if x == 0 {\n        return err(\"bad\")\n    }\n    ok(x)\n}\nfn show(x: Int) {\n    print(x)\n}\n";
+    for stmt in [
+        "xs[0] = parse(a)?",
+        "xs[parse(a)?] = 1",
+        "p.v = parse(a)?",
+        "p.v += parse(a)?",
+        "(xs[0], p.v) = (1, parse(a)?)",
+        "(xs[parse(a)?], p.v) = (1, 2)",
+        "show(parse(a)?)",
+        "xs.push(parse(a)?)",
+        "let _ys = [parse(a)?]",
+        "let _s = \"{parse(a)?}\"",
+        "let _q = P { v: parse(a)? }",
+        "let _w = xs[parse(a)?]",
+        "if a >= 0 {\n        xs[0] = parse(a)?\n    }",
+    ] {
+        let src = format!(
+            "{PRE}fn f(a: Int) -> Res[Int, Str]\n    requires a >= 0 and a < 1\n    ensures |r| a > 0\n{{\n    var xs = [0, 0]\n    var p = P {{ v: 0 }}\n    {stmt}\n    assert a > 0\n    print(xs.len() + p.v)\n    ok(5)\n}}\nfn main() {{\n    print(f(0).show())\n}}\n"
+        );
+        let (vs, errs) = verdicts(&src);
+        assert!(errs.is_empty(), "{stmt}: {errs:?}");
+        assert_eq!(status(&vs, "f", "ensures", 1), "runtime", "{stmt}");
+    }
+}
+
+/// An operand that may stop the program is not folded away: no W0005 (whose patch deletes the clause) for one.
+#[test]
+fn a_clause_that_may_trap_is_not_always_true() {
+    for (clause, always) in [
+        ("(1 << 100 == 0) or true", false),
+        ("(1 / 0 == 0) or true", false),
+        ("(9223372036854775807 + 1 > 0) or true", false),
+        ("true or (1 << 100 == 0)", true),
+        ("1 == 2 or true", true),
+    ] {
+        let src = format!("fn f() -> Int\n    requires {clause}\n{{\n    1\n}}\nfn main() {{\n    print(f())\n}}\n");
+        assert_eq!(common::codes(&src).contains(&"W0005".to_string()), always, "{clause}: {:?}", common::codes(&src));
+    }
+}

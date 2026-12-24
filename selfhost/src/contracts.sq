@@ -859,6 +859,8 @@ steps:Int
 scratch:Int
 // The states in which a `?` ended the function, to be finished after the statement that holds it.
 exits:List[St]
+// The `?`s (by the key of their span) whose way out a step has taken into `exits`.
+tried:List[Int]
 // True once a fact of the program (a `requires` of the function or of a callee, an `ensures` assumed) was left out because the prover cannot
 // write it down: the facts are then fewer than the program's, so no integers can be named as breaking a contract.
 weak:Bool
@@ -1165,6 +1167,7 @@ if not self.goal{
 let r=self.eval(inner,mut st)
 if self.scratch==0{
 self.exits.push(st)
+self.tried.push(typeck.key(e.span.lo,e.span.hi))
 // Whether the operand fails depends on what the prover does not know: no integers can be named for that path.
 self.weak=true
 }
@@ -3187,9 +3190,109 @@ VB(f)=>st.hyps.push(fneg(f))
 _=>{}
 }
 }
+// A `?` is a way out wherever it is written. The evaluator takes it where it follows the expression; a statement can hold one where it
+// does not (the place or the value of `xs[0] = g()?`, an argument of a call it knows nothing of, an element of a list, the message of
+// an `assert`). Such a way out ends the path from the state before the statement, with what the statement can change unknown.
+fn untried_exits(mut self,st0:St,s:ast.Stmt,mark:Int){
+var roots:List[ast.Expr]=[]
+var places:List[ast.Expr]=[]
+match s.kind{
+Let{init,..}=>roots.push(init)
+Var{init,..}=>roots.push(init)
+Assign{place,value,..}=>{
+roots.push(place)
+roots.push(value)
+places=invsites.flatten(place)
+}
+Assert{cond,msg}=>{
+roots.push(cond)
+match msg{
+some(m)=>roots.push(m)
+none=>{}
+}
+}
+Defer(x)=>roots.push(x)
+ExprStmt(x)=>roots.push(x)
+}
+var all:List[ast.Expr]=[]
+for r in roots{
+ast.walk_into(r,mut all)
+}
+// The statements of a block are steps of their own.
+var inside:List[ast.Span]=[]
+var looped:List[Int]=[]
+for x in all{
+match x.kind{
+If{then,else_,..}=>{
+inside.push(then.span)
+// An `else` is a block or an `if` that is a statement of its own.
+match else_{
+some(y)=>inside.push(y.span)
+none=>{}
+}
+}
+For{body,..}=>{
+inside.push(body.span)
+for id in assigned_in(self.ck,body){
+looped.push(id)
+}
+}
+While{body,..}=>{
+inside.push(body.span)
+for id in assigned_in(self.ck,body){
+looped.push(id)
+}
+}
+BlockExpr(b)=>inside.push(b.span)
+Match{arms,..}=>{
+for a in arms{
+inside.push(a.body.span)
+}
+}
+_=>{}
+}
+}
+var missed=false
+for x in all{
+match x.kind{
+Try(_)=>{
+let k=typeck.key(x.span.lo,x.span.hi)
+var seen=false
+for i in mark..self.tried.len(){
+if self.tried[i]==k{
+seen=true
+}
+}
+if not seen and not inside.any(|b|x.span.lo>=b.lo and x.span.hi<=b.hi){
+missed=true
+}
+}
+_=>{}
+}
+}
+if not missed{
+return
+}
+var st=st0
+for id in calls_changing(self.ck,all){
+self.havoc(id,mut st)
+}
+for id in looped{
+self.havoc(id,mut st)
+}
+for p in places{
+self.havoc(self.local_of(p),mut st)
+}
+self.weak=true
+self.exits.push(st)
+}
 // A statement, then the paths that ended in it at a `?`.
 fn step(mut self,st0:St)->List[St]{
+let mark=self.tried.len()
 let out=self.step_one(st0)
+if self.bail==""and not st0.todo.is_empty(){
+self.untried_exits(st0,st0.todo[st0.todo.len()-1],mark)
+}
 let ex=self.exits
 self.exits=[]
 for x in ex{
@@ -3809,7 +3912,7 @@ return FnOut{vs:out,sites:[],nproofs:0,badproofs:[],failing:[],built:[]}
 }
 }
 let name=about.name
-var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),fields:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,unsure:0,steps:0,scratch:0,exits:[],weak:false,defs:Map.new(),verify:verify,nproofs:0,badproofs:[],fname:"",what:"",calls:Map.new(),invs:invs,built:Map.new()}
+var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),fields:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,unsure:0,steps:0,scratch:0,exits:[],tried:[],weak:false,defs:Map.new(),verify:verify,nproofs:0,badproofs:[],fname:"",what:"",calls:Map.new(),invs:invs,built:Map.new()}
 p.fname=name
 var reason=about.only
 if reason==""and not d.generics.is_empty(){
