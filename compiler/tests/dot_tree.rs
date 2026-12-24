@@ -116,3 +116,82 @@ fn vecx_tree_reduction_is_bit_equal_and_catches_mutant() {
     let mo = common::run_exe(&mexe, &[]);
     assert_ne!(common::text(&mo.stdout), want, "dot_tree golden did not catch vecmut_tree");
 }
+
+
+/// The VECX tree loop replaces the scalar tree loop with two `F64x2` accumulators. It must not drop an
+/// instruction of the body that can trap: an integer operation that can overflow, or a checked list read
+/// that is not one of the four accumulator reads. Both programs trap on the interpreter and in every
+/// native build; before the check in `vecloop.tree_vector_loop`, the `--opt=all,vecx` build skipped the
+/// trapping instruction for the vectorized iterations and printed a result.
+#[test]
+fn vecx_tree_loop_does_not_skip_a_trap_in_the_body() {
+    let overflow = r#"
+fn tree(xs: List[Float], n: Int) -> Float {
+    let n4 = n - n % 4
+    var i = 0
+    var a0 = 0.0
+    var a1 = 0.0
+    var a2 = 0.0
+    var a3 = 0.0
+    while i < n4 {
+        let junk = i * 3000000000000000000
+        a0 += xs[i]
+        a1 += xs[i + 1]
+        a2 += xs[i + 2]
+        a3 += xs[i + 3]
+        i += 4
+    }
+    while i < n {
+        a0 += xs[i]
+        i += 1
+    }
+    (a0 + a1) + (a2 + a3)
+}
+fn main() {
+    var xs: List[Float] = []
+    for i in 0..16 { xs.push((i + 1).to[Float]()) }
+    print("{tree(xs, 12).bits()}")
+}
+"#;
+    let checked_read = r#"
+fn tree(xs: List[Float], n: Int) -> Float {
+    let n4 = n - n % 4
+    let j = n + 100
+    var i = 0
+    var a0 = 0.0
+    var a1 = 0.0
+    var a2 = 0.0
+    var a3 = 0.0
+    while i < n4 {
+        let junk = xs[j]
+        a0 += xs[i]
+        a1 += xs[i + 1]
+        a2 += xs[i + 2]
+        a3 += xs[i + 3]
+        i += 4
+    }
+    while i < n {
+        a0 += xs[i]
+        i += 1
+    }
+    (a0 + a1) + (a2 + a3)
+}
+fn main() {
+    var xs: List[Float] = []
+    for i in 0..16 { xs.push((i + 1).to[Float]()) }
+    print("{tree(xs, 12).bits()}")
+}
+"#;
+    for (name, src, want) in [("tree_overflow", overflow, "integer overflow: does not fit in Int"), ("tree_checked_read", checked_read, "index 112 out of bounds for length 16")] {
+        let (out, trap) = common::interp_full(src, &[]).expect("the interpreter runs the program");
+        assert_eq!(out, "", "{name}: the interpreter printed before the trap");
+        assert_eq!(trap.as_deref(), Some(want), "{name}: the interpreter trap message");
+        let exe = common::build_exe(name, src, &["--opt=all,vecx"]).unwrap_or_else(|e| panic!("{name} does not build:\n{e}"));
+        let o = common::run_exe(&exe, &[]);
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(101), "{name}: native status\n{stderr}");
+        assert!(common::trap_message(&stderr).contains(want), "{name}: native trap message `{}`", common::trap_message(&stderr));
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{name}: native printed before the trap");
+    }
+}
