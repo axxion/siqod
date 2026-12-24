@@ -1,0 +1,731 @@
+// What a function does with what it is given, for the checks that would stop at the call (`E0540`): each function has a summary,
+// and the summaries are a fixed point over the call graph. A summary is computed when a check asks for it, together with those of
+// the functions it calls. Followed: calls of named functions and of methods of an `impl`. Not followed: function values (a
+// function kept in a local or a field and called there), `dyn` and trait methods.
+use pkg.ast
+use pkg.resolver
+use pkg.typeck
+use pkg.types
+use pkg.tyctx
+/// A named function a callee stands for, and whether the receiver is its first parameter.
+pub struct Target{
+pub decl:ast.FnDecl
+pub recv:Bool
+// The name for a function of the library (`task.start`), else "".
+pub std:Str
+}
+/// What a function does with its parameters (by index, `self` included).
+pub struct Sum{
+// May be given to `task.start` or `task.spawn_thread`: it outlives the scopes of the caller.
+pub outlives:List[Int]
+// Is run as the body of a `task.scope`.
+pub body:List[Int]
+// The result may hold the parameter.
+pub ret:List[Int]
+// The result may hold what the body of a scope (the parameter) gave.
+pub res:List[Int]
+}
+// What a value may hold: parameters of the function being walked, the results of parameters used as bodies, and whether it is
+// (or holds) a scope opened in this function.
+struct Val{
+from:List[Int]
+res:List[Int]
+opened:Bool
+}
+// A closure being walked: where it starts, what it captured, and what it returns.
+struct Frame{
+lo:Int
+caps:Val
+ret:Val
+}
+fn empty()->Val{
+Val{from:[],res:[],opened:false}
+}
+fn nothing()->Sum{
+Sum{outlives:[],body:[],ret:[],res:[]}
+}
+fn add(mut to:List[Int],more:List[Int]){
+for x in more{
+if not to.contains(x){
+to.push(x)
+}
+}
+}
+fn join(mut to:Val,v:Val){
+add(mut to.from,v.from)
+add(mut to.res,v.res)
+if v.opened{
+to.opened=true
+}
+}
+fn joined(a:Val,b:Val)->Val{
+var out=a
+join(mut out,b)
+out
+}
+fn same(a:Sum,b:Sum)->Bool{
+// (the lists only grow)
+a.outlives.len()==b.outlives.len()and a.body.len()==b.body.len()and a.ret.len()==b.ret.len()and a.res.len()==b.res.len()
+}
+/// The library functions whose effect on what they are given is written in the checks themselves.
+pub fn primitive(name:Str)->Bool{
+["task.start","task.spawn_thread","task.sys_thread","task.scope","task.supervise","task.scope_fail_fast"].contains(name)or name.starts_with("task.par")
+}
+fn scope_call(name:Str)->Bool{
+["task.scope","task.supervise","task.scope_fail_fast"].contains(name)
+}
+pub struct Sums{
+uses:Map[Int,resolver.Def]
+rlocals:List[resolver.Local]
+etypes:Map[Int,types.Ty]
+self_modes:Map[Int,ast.ParamMode]
+targets:Map[Int,typeck.MTarget]
+cx:tyctx.Cx
+// Finished summaries, by where the name of the function stands; those of the fixed point being computed, and their functions.
+done:Map[Int,Sum]
+open:Map[Int,Sum]
+work:List[ast.FnDecl]
+// The function being walked: what each local may hold (-1: `self`), the closures around, the values of `break`, its summary,
+// what each closure walked gives when called, and whether the next closure is the body of a scope.
+env:Map[Int,Val]
+frames:List[Frame]
+breaks:List[Val]
+cur:Sum
+results:Map[Int,Val]
+next_opened:Bool
+}
+pub fn new(ck:typeck.Ck)->Sums{
+Sums{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,targets:ck.method_targets,cx:ck.cx,done:Map.new(),open:Map.new(),work:[],env:Map.new(),frames:[],breaks:[],cur:nothing(),results:Map.new(),next_opened:false}
+}
+impl Sums{
+/// The function that `callee` names: by its name, `module.name` or as a method of an `impl`.
+pub fn target(self,callee:ast.Expr)->Opt[Target]{
+let at=typeck.key(callee.span.lo,callee.span.hi)
+match self.targets.get(at){
+some(t)=>match t.origin{
+OImpl(i)=>match self.cx.items[self.cx.impls[i].item].kind{
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+if f.name.name==t.name{
+let recv=not f.params.is_empty()and f.params[0].ty.is_none()and self.self_modes.contains(at)
+return some(Target{decl:f,recv:recv,std:""})
+}
+}
+_=>{}
+}
+}
+none
+}
+_=>none
+}
+OTrait(_)=>none
+}
+none=>{
+let name=match callee.kind{
+Ident(_)=>callee.span.lo
+Field{name,..}=>name.span.lo
+Index{base,..}=>match base.kind{
+Field{name,..}=>name.span.lo
+Ident(_)=>base.span.lo
+_=>-1
+}
+_=>-1
+}
+match self.uses.get(name){
+some(Item(i))=>match self.cx.items[i].kind{
+Fn(f)=>some(Target{decl:f,recv:false,std:if ast.item_pkg(self.cx.items[i])=="std"{f.name.name}else{""}})
+_=>none
+}
+_=>none
+}
+}
+}
+}
+/// The summary of `f`: the fixed point over what it calls.
+pub fn of(mut self,f:ast.FnDecl)->Sum{
+match self.done.get(f.name.span.lo){
+some(s)=>return s
+none=>{}
+}
+let _n=self.demand(f)
+loop{
+var changed=false
+var i=0
+while i<self.work.len(){
+let g=self.work[i]
+let s=self.walk(g)
+if not same(s,self.open.get(g.name.span.lo).unwrap_or(nothing())){
+let _p=self.open.insert(g.name.span.lo,s)
+changed=true
+}
+i+=1
+}
+if not changed{
+break
+}
+}
+for g in self.work{
+let _p=self.done.insert(g.name.span.lo,self.open.get(g.name.span.lo).unwrap_or(nothing()))
+}
+self.work=[]
+self.open=Map.new()
+self.done.get(f.name.span.lo).unwrap_or(nothing())
+}
+// The summary of a function called by the one being walked, as far as it is known; it joins the fixed point.
+fn demand(mut self,f:ast.FnDecl)->Sum{
+let at=f.name.span.lo
+match self.done.get(at){
+some(s)=>return s
+none=>{}
+}
+match self.open.get(at){
+some(s)=>s
+none=>{
+let _p=self.open.insert(at,nothing())
+self.work.push(f)
+nothing()
+}
+}
+}
+fn walk(mut self,f:ast.FnDecl)->Sum{
+self.env=Map.new()
+self.frames=[]
+self.breaks=[]
+self.results=Map.new()
+self.next_opened=false
+self.cur=nothing()
+for i in 0..f.params.len(){
+var v=empty()
+v.from.push(i)
+if f.params[i].ty.is_none(){
+let _s=self.env.insert(-1,v)
+}else{
+match self.local(f.params[i].name.span.lo){
+some(l)=>{
+let _p=self.env.insert(l,v)
+}
+none=>{}
+}
+}
+}
+match f.body{
+some(b)=>{
+let v=self.block(b)
+add(mut self.cur.ret,v.from)
+add(mut self.cur.res,v.res)
+}
+none=>{}
+}
+self.cur
+}
+fn local(self,lo:Int)->Opt[Int]{
+match self.uses.get(lo){
+some(Local(l))=>some(l)
+_=>none
+}
+}
+// Local `l` is read: every closure around that it is outside of captures it.
+fn read(mut self,l:Int)->Val{
+let v=self.env.get(l).unwrap_or(empty())
+let at=if l<0{-1}else{self.rlocals[l].lo}
+for i in 0..self.frames.len(){
+if at<self.frames[i].lo{
+var fr=self.frames[i]
+join(mut fr.caps,v)
+self.frames[i]=fr
+}
+}
+v
+}
+fn give(mut self,l:Int,v:Val){
+var now=self.env.get(l).unwrap_or(empty())
+join(mut now,v)
+let _p=self.env.insert(l,now)
+}
+// Whether a value of `t` can hold a function, a scope or a handle.
+fn holds(self,t:types.Ty,mut seen:List[Int])->Bool{
+match t{
+TFn(_,_,_)=>true
+TDyn(_)=>true
+TParam(_)=>true
+TVar(_)=>true
+TBuiltin(_,ts)=>ts.any(|x|self.holds(x,mut seen))
+TTuple(ts)=>ts.any(|x|self.holds(x,mut seen))
+TAdt(id,ts)=>{
+let n=self.cx.adts[id].name
+if n=="task.Scope"or n=="task.FailScope"or n=="task.Handle"or n=="task.FailHandle"{
+return true
+}
+if ts.any(|x|self.holds(x,mut seen)){
+return true
+}
+if seen.contains(id){
+return false
+}
+seen.push(id)
+match self.cx.adts[id].kind{
+StructKind(fields)=>fields.any(|f|self.holds(f.ty,mut seen))
+EnumKind(vs)=>vs.any(|v|v.fields.any(|f|self.holds(f.ty,mut seen)))
+}
+}
+_=>false
+}
+}
+fn expr(mut self,e:ast.Expr)->Val{
+let v=self.value(e)
+if v.from.is_empty()and v.res.is_empty()and not v.opened{
+return v
+}
+match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>{
+var seen:List[Int]=[]
+if self.holds(t,mut seen){
+v
+}else{
+empty()
+}
+}
+none=>v
+}
+}
+fn all(mut self,es:List[ast.Expr])->Val{
+var v=empty()
+for x in es{
+let w=self.expr(x)
+join(mut v,w)
+}
+v
+}
+fn bind(mut self,p:ast.Pat,v:Val){
+match p.kind{
+Bind(id)=>{
+match self.local(id.span.lo){
+some(l)=>{
+let _p=self.env.insert(l,v)
+}
+none=>{}
+}
+}
+Tuple(ps)=>{
+for x in ps{
+self.bind(x,v)
+}
+}
+Variant{args,..}=>{
+for x in args{
+self.bind(x,v)
+}
+}
+Or(ps)=>{
+for x in ps{
+self.bind(x,v)
+}
+}
+Struct{fields,..}=>{
+for f in fields{
+match f.1{
+some(x)=>self.bind(x,v)
+none=>{
+match self.local(f.0.span.lo){
+some(l)=>{
+let _p=self.env.insert(l,v)
+}
+none=>{}
+}
+}
+}
+}
+}
+_=>{}
+}
+}
+fn block(mut self,b:ast.Block)->Val{
+var last=empty()
+for s in b.stmts{
+last=empty()
+match s.kind{
+Let{pat,init,..}=>{
+let v=self.expr(init)
+self.bind(pat,v)
+}
+Var{name,init,..}=>{
+let v=self.expr(init)
+match self.local(name.span.lo){
+some(l)=>{
+let _p=self.env.insert(l,v)
+}
+none=>{}
+}
+}
+Assign{place,value,..}=>{
+let v=self.expr(value)
+let _w=self.expr(place)
+match self.root(place){
+some(l)=>self.give(l,v)
+none=>{}
+}
+}
+Defer(x)=>{
+let _v=self.expr(x)
+}
+Assert{cond,..}=>{
+let _v=self.expr(cond)
+}
+ExprStmt(x)=>last=self.expr(x)
+}
+}
+last
+}
+// The local (-1: `self`) a place is a part of.
+fn root(self,e:ast.Expr)->Opt[Int]{
+match e.kind{
+Ident(_)=>self.local(e.span.lo)
+SelfValue=>some(-1)
+Field{base,..}=>self.root(base)
+TupleField{base,..}=>self.root(base)
+Index{base,..}=>self.root(base)
+_=>none
+}
+}
+// Two walks, so that what one round puts into a local is seen by the next.
+fn rounds(mut self,b:ast.Block){
+let _a=self.block(b)
+let _b=self.block(b)
+}
+fn merge(mut self,other:Map[Int,Val]){
+for x in other.entries(){
+self.give(x.0,x.1)
+}
+}
+fn value(mut self,e:ast.Expr)->Val{
+match e.kind{
+Ident(_)=>match self.local(e.span.lo){
+some(l)=>self.read(l)
+none=>empty()
+}
+SelfValue=>self.read(-1)
+Call{callee,args}=>self.call(callee,args)
+Closure{params,body,..}=>{
+let opened=self.next_opened
+self.next_opened=false
+for p in params{
+match self.local(p.name.span.lo){
+some(l)=>{
+var v=empty()
+v.opened=opened
+let _p=self.env.insert(l,v)
+}
+none=>{}
+}
+}
+self.frames.push(Frame{lo:e.span.lo,caps:empty(),ret:empty()})
+let v=self.expr(body)
+let fr=self.frames[self.frames.len()-1]
+let _f=self.frames.pop()
+let _r=self.results.insert(e.span.lo,joined(v,fr.ret))
+fr.caps
+}
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartExpr(x)=>{
+let _v=self.expr(x)
+}
+PartText(_)=>{}
+}
+}
+empty()
+}
+TupleLit(es)=>self.all(es)
+ListLit(es)=>self.all(es)
+StructLit{fields,..}=>{
+var v=empty()
+for f in fields{
+let w=match f.value{
+some(x)=>self.expr(x)
+none=>match self.local(f.name.span.lo){
+some(l)=>self.read(l)
+none=>empty()
+}
+}
+join(mut v,w)
+}
+v
+}
+Unary{expr,..}=>self.expr(expr)
+Try(x)=>self.expr(x)
+Comptime(x)=>self.expr(x)
+Field{base,..}=>self.expr(base)
+TupleField{base,..}=>self.expr(base)
+Index{base,args}=>{
+let v=self.expr(base)
+let _a=self.all(args)
+v
+}
+Binary{lhs,rhs,..}=>{
+let v=self.expr(lhs)
+let w=self.expr(rhs)
+joined(v,w)
+}
+Range{lo,hi,..}=>{
+match lo{
+some(x)=>{
+let _v=self.expr(x)
+}
+none=>{}
+}
+match hi{
+some(x)=>{
+let _v=self.expr(x)
+}
+none=>{}
+}
+empty()
+}
+If{cond,then,else_}=>{
+let _c=self.expr(cond)
+let before=self.env
+let a=self.block(then)
+let after=self.env
+self.env=before
+let b=match else_{
+some(x)=>self.expr(x)
+none=>empty()
+}
+self.merge(after)
+joined(a,b)
+}
+Match{scrutinee,arms}=>{
+let s=self.expr(scrutinee)
+let before=self.env
+var out=empty()
+var after=before
+for arm in arms{
+self.env=before
+self.bind(arm.pat,s)
+match arm.guard{
+some(g)=>{
+let _g=self.expr(g)
+}
+none=>{}
+}
+let v=self.expr(arm.body)
+join(mut out,v)
+let one=self.env
+self.env=after
+self.merge(one)
+after=self.env
+}
+self.env=after
+out
+}
+For{pat,iter,body}=>{
+let v=self.expr(iter)
+self.bind(pat,v)
+self.rounds(body)
+empty()
+}
+While{cond,body}=>{
+let _c=self.expr(cond)
+self.rounds(body)
+empty()
+}
+Loop(body)=>{
+self.breaks.push(empty())
+self.rounds(body)
+let v=self.breaks[self.breaks.len()-1]
+let _b=self.breaks.pop()
+v
+}
+BlockExpr(b)=>self.block(b)
+Unsafe(b)=>self.block(b)
+With{value,body,..}=>{
+let _v=self.expr(value)
+self.block(body)
+}
+Return(x)=>{
+match x{
+some(x)=>{
+let v=self.expr(x)
+if self.frames.is_empty(){
+add(mut self.cur.ret,v.from)
+add(mut self.cur.res,v.res)
+}else{
+var fr=self.frames[self.frames.len()-1]
+join(mut fr.ret,v)
+self.frames[self.frames.len()-1]=fr
+}
+}
+none=>{}
+}
+empty()
+}
+Break(x)=>{
+match x{
+some(x)=>{
+let v=self.expr(x)
+if not self.breaks.is_empty(){
+var b=self.breaks[self.breaks.len()-1]
+join(mut b,v)
+self.breaks[self.breaks.len()-1]=b
+}
+}
+none=>{}
+}
+empty()
+}
+_=>empty()
+}
+}
+fn call(mut self,callee:ast.Expr,args:List[ast.Arg])->Val{
+let target=self.target(callee)
+var name=""
+var sum=nothing()
+var known=false
+var shift=0
+match target{
+some(t)=>{
+name=t.std
+if t.recv{
+shift=1
+}
+if not primitive(t.std){
+sum=self.demand(t.decl)
+known=true
+}
+}
+none=>{}
+}
+// The receiver, or the value being called.
+var has_recv=false
+var recv=empty()
+var called=empty()
+var into=-2
+var changes=false
+match callee.kind{
+Field{base,name}=>{
+let mode=self.self_modes.get(typeck.key(callee.span.lo,callee.span.hi))
+if mode.is_some(){
+has_recv=true
+recv=self.expr(base)
+into=self.root(base).unwrap_or(-2)
+changes=mode.unwrap_or(ast.ParamMode.Borrow)==ast.ParamMode.Mut or["send","try_send","post","set","lock","update","update_owned","modify"].contains(name.name)
+}else if target.is_none(){
+called=self.expr(callee)
+}
+}
+Ident(_)=>{
+match self.local(callee.span.lo){
+some(l)=>called=self.read(l)
+none=>{}
+}
+}
+_=>{
+if target.is_none(){
+called=self.expr(callee)
+}
+}
+}
+var given:List[Val]=[]
+var opened=false
+for k in 0..args.len(){
+let p=k+shift
+let runs=scope_call(name)or sum.body.contains(p)
+var literal=false
+match args[k].expr.kind{
+Closure{..}=>{
+literal=true
+self.next_opened=runs
+}
+_=>{}
+}
+let v=self.expr(args[k].expr)
+self.next_opened=false
+if v.opened{
+opened=true
+}
+if name=="task.start"or name=="task.spawn_thread"or sum.outlives.contains(p){
+add(mut self.cur.outlives,v.from)
+}
+if runs and not literal{
+add(mut self.cur.body,v.from)
+}
+given.push(v)
+}
+if has_recv and sum.outlives.contains(0){
+add(mut self.cur.outlives,recv.from)
+}
+if opened and not called.from.is_empty(){
+add(mut self.cur.body,called.from)
+}
+var out=empty()
+if scope_call(name){
+for k in 0..args.len(){
+match args[k].expr.kind{
+Closure{..}=>{
+let r=self.results.get(args[k].expr.span.lo).unwrap_or(empty())
+join(mut out,r)
+}
+_=>add(mut out.res,given[k].from)
+}
+}
+}else if name=="task.start"or name=="task.spawn_thread"{
+}else if known{
+if has_recv and sum.ret.contains(0){
+join(mut out,recv)
+}
+for k in 0..args.len(){
+let p=k+shift
+if sum.ret.contains(p){
+join(mut out,given[k])
+}
+if sum.res.contains(p){
+match args[k].expr.kind{
+Closure{..}=>{
+let r=self.results.get(args[k].expr.span.lo).unwrap_or(empty())
+join(mut out,r)
+}
+_=>add(mut out.res,given[k].from)
+}
+}
+}
+}else{
+// A constructor, a built-in operation or a function value: the result may hold what it was given.
+join(mut out,recv)
+join(mut out,called)
+add(mut out.res,called.from)
+for v in given{
+join(mut out,v)
+}
+}
+// What a method that changes its receiver, or a `mut` argument, is filled with.
+if(changes or["push","insert"].contains(self.method(callee)))and into>-2{
+for v in given{
+self.give(into,v)
+}
+}
+for k in 0..args.len(){
+if args[k].mode==ast.ParamMode.Mut{
+match self.root(args[k].expr){
+some(l)=>{
+for j in 0..given.len(){
+if j!=k{
+self.give(l,given[j])
+}
+}
+}
+none=>{}
+}
+}
+}
+out
+}
+fn method(self,callee:ast.Expr)->Str{
+match callee.kind{
+Field{name,..}=>name.name
+_=>""
+}
+}
+}

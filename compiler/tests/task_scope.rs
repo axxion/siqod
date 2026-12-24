@@ -66,15 +66,15 @@ fn what_stays_in_the_scope_is_accepted() {
     );
 }
 
-/// What the check does not see (a function that stores the scope) traps, and the message names the reason.
+/// What the check does not see (a wrapper taken as a value and called under another name) traps, and the message names the reason.
 #[test]
 fn a_closed_scope_traps_with_a_message_of_its_own() {
     let through_a_wrapper = "fn keep[T](body: |task.Scope| -> T) -> T {\n    task.scope(body)\n}\n";
     let cases = [
-        ("spawn", format!("{through_a_wrapper}fn main() {{\n    let s = keep(|s| s)\n    print(s.spawn(|| 42).join())\n}}\n"), "a task was spawned on a scope that has ended"),
-        ("cancel", format!("{through_a_wrapper}fn main() {{\n    let s = keep(|s| s)\n    s.cancel()\n    print(1)\n}}\n"), "a scope that has ended was used"),
-        ("a closure", format!("{through_a_wrapper}fn main() {{\n    let f = keep(|s| || s)\n    f().cancel()\n    print(1)\n}}\n"), "a scope that has ended was used"),
-        ("join", format!("{through_a_wrapper}fn main() {{\n    let h = keep(|s| s.spawn(|| 42))\n    print(h.join())\n}}\n"), "a task was joined after its scope ended"),
+        ("spawn", format!("{through_a_wrapper}fn main() {{\n    let k = keep\n    let s = k(|s| s)\n    print(s.spawn(|| 42).join())\n}}\n"), "a task was spawned on a scope that has ended"),
+        ("cancel", format!("{through_a_wrapper}fn main() {{\n    let k = keep\n    let s = k(|s| s)\n    s.cancel()\n    print(1)\n}}\n"), "a scope that has ended was used"),
+        ("a closure", format!("{through_a_wrapper}fn main() {{\n    let k = keep\n    let f = k(|s| || s)\n    f().cancel()\n    print(1)\n}}\n"), "a scope that has ended was used"),
+        ("join", format!("{through_a_wrapper}fn main() {{\n    let k = keep\n    let h = k(|s| s.spawn(|| 42))\n    print(h.join())\n}}\n"), "a task was joined after its scope ended"),
     ];
     for (name, body, want) in cases {
         let src = format!("{HEAD}{body}");
@@ -349,4 +349,22 @@ fn an_err_nobody_joined_does_not_vanish_at_the_end_of_the_scope() {
 fn a_supervised_err_is_counted_and_dropped() {
     let src = "use std.task\nfn bad() -> Res[Int, Str] {\n    err(\"boom\")\n}\nfn main() {\n    task.supervise(|s| {\n        let _a = s.spawn(|| bad())\n        task.yield_now()\n        print(s.failures())\n        let n = s.spawn(|| {\n            task.scope(|i| {\n                let _x = i.spawn(|| bad())\n            })\n            1\n        })\n        print(n.try_join().is_err())\n        print(s.failures())\n    })\n    print(\"end\")\n}\n";
     assert_eq!(common::interp(src), Ok("1\ntrue\n2\nend\n".to_string()));
+}
+
+/// A named function that runs the body of a scope, or gives what it is passed to `task.start`, counts as what it does.
+#[test]
+fn a_function_that_wraps_a_scope_or_a_task_is_seen_through() {
+    let keep = "fn keep[T](body: |task.Scope| -> T) -> T {\n    task.scope(body)\n}\n";
+    refused("the scope through a wrapper", &format!("{keep}fn main() {{\n    let s = keep(|s| s)\n    print(s.spawn(|| 42).join())\n}}\n"));
+    refused("a handle through a wrapper with its own closure", "fn keep[T](n: Int, body: |task.Scope| -> T) -> T {\n    task.scope(|s| body(s))\n}\nfn main() {\n    let h = keep(1, |s| s.spawn(|| 42))\n    print(h.join())\n}\n");
+    refused("assigned outside in a wrapped body", "fn go(f: |task.Scope| -> ()) {\n    task.scope(f)\n}\nfn main() {\n    var k: Opt[task.Scope] = none\n    go(|s| {\n        k = some(s)\n    })\n    print(k.is_some())\n}\n");
+    refused("task.start of a parameter", "fn w(body: || -> ()) {\n    let _h = task.start(body)\n}\nfn main() {\n    task.scope(|s| {\n        w(|| {\n            let _a = s.spawn(|| 1)\n        })\n    })\n}\n");
+    refused("task.start of a scope passed", "fn bg(s: task.Scope) {\n    let _h = task.start(|| s.spawn(|| 1).join())\n}\nfn main() {\n    task.scope(|s| bg(s))\n}\n");
+    refused("through two helpers and recursion", "fn a(f: || -> Int, n: Int) {\n    if n > 0 {\n        a(f, n - 1)\n    } else {\n        b(f)\n    }\n}\nfn b(f: || -> Int) {\n    let g = f\n    let _h = task.start(g)\n}\nfn main() {\n    task.scope(|s| {\n        a(|| s.failures(), 3)\n    })\n}\n");
+    refused("a method", "struct K {\n    n: Int\n}\nimpl K {\n    fn w(self, f: || -> Int) {\n        let _h = task.start(f)\n    }\n}\nfn main() {\n    let k = K { n: 1 }\n    task.scope(|s| {\n        k.w(|| s.failures())\n    })\n}\n");
+    accepted(
+        "wrappers used as they should be",
+        "fn keep[T](body: |task.Scope| -> T) -> T {\n    task.scope(body)\n}\nfn each(f: || -> Int) -> Int {\n    task.scope(|s| s.spawn(f).join())\n}\nfn free(f: || -> Int) {\n    let _h = task.start(f)\n}\nfn both(n: Int, f: |task.Scope| -> Int) -> Int {\n    task.scope(|s| f(s) + n)\n}\nfn main() {\n    print(keep(|s| s.spawn(|| 1).join()))\n    keep(|s| s.spawn(|| print(2)))\n    free(|| 3)\n    task.scope(|o| {\n        print(each(|| o.failures()))\n        print(both(o.failures(), |s| s.spawn(|| 5).join()))\n    })\n}\n",
+        "1\n2\n0\n5\n",
+    );
 }

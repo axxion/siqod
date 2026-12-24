@@ -8,6 +8,7 @@ use pkg.lexer
 use pkg.parser
 use pkg.resolver
 use pkg.stdlink
+use pkg.summaries
 use pkg.tyctx
 use pkg.typeck
 use pkg.types
@@ -83,6 +84,8 @@ break_latest:Int
 // Expressions whose value nothing reads (a statement that is not the value of its block, the body of a loop, of a test or of a function
 // with no result): a `task.scope` there may end with a `spawn`.
 dropped:Map[Int,Bool]
+// What the named functions do with what they are given (`summaries.sq`).
+sums:summaries.Sums
 }
 // Whether a value of `t` may hold a closure, which may hold what it captured (`carries`): a function, what is not known here, or
 // what holds one of them.
@@ -1076,30 +1079,59 @@ Call{callee,args}=>{
 if not self.second_walk and self.is_dropped(e)and not self.is_scope_call(callee)and self.loses_res(e){
 self.lost_warning(e.span,"the handle of this task is dropped")
 }
-var scoped=false
+// The arguments that are run as the body of a scope, by the call itself or by the function called.
+var bodies:List[Int]=[]
+var handed=false
+var what=self.called(callee)
 if self.is_scope_call(callee){
+for k in 0..args.len(){
+bodies.push(k)
+}
+handed=true
+}else if args.any(|a|self.takes_scope(a.expr)){
+match self.sums.target(callee){
+some(t)=>{
+if not summaries.primitive(t.std){
+let sum=self.sums.of(t.decl)
+let shift=if t.recv{1}else{0}
+for k in 0..args.len(){
+if sum.body.contains(k+shift)and self.takes_scope(args[k].expr){
+bodies.push(k)
+if sum.res.contains(k+shift){
+handed=true
+}
+}
+}
+what=t.decl.name.name
+}
+}
+none=>{}
+}
+}
+var scoped=false
+if not bodies.is_empty(){
 if self.is_dropped(e){
-for a in args{
-match a.expr.kind{
+for k in bodies{
+match args[k].expr.kind{
 Closure{body,..}=>self.drop_value(body)
 _=>{}
 }
 }
 }else{
-scoped=self.holds_tied(e)
+scoped=handed and self.holds_tied(e)
 }
 }
 if not scoped{
-self.call(callee,args)
+self.call(callee,args,bodies)
 return
 }
 // The result has a type that could hold what belongs to the scope: refused unless every value the body hands out was
 // made without it (`free`), and always when the body is not written here.
 let before=self.found.len()
-self.call(callee,args)
-var written=not args.is_empty()
-for a in args{
-match a.expr.kind{
+self.call(callee,args,bodies)
+var written=true
+for k in bodies{
+match args[k].expr.kind{
 Closure{..}=>{}
 _=>written=false
 }
@@ -1117,7 +1149,7 @@ _=>failed=true
 }
 }
 if not written or self.body_leak or failed{
-self.escape_error(e.span,"the result of this `{self.called(callee)}`")
+self.escape_error(e.span,"the result of this `{what}`")
 let d=self.found[self.found.len()-1]
 var found=self.found.take(before)
 found.push(d)
@@ -1379,7 +1411,7 @@ self.block(body)
 self.second_walk=false
 self.moved=extend(extend(entry,once),self.moved)
 }
-fn call(mut self,callee:ast.Expr,args:List[ast.Arg]){
+fn call(mut self,callee:ast.Expr,args:List[ast.Arg],bodies:List[Int]){
 let _c=self.called_names.insert(typeck.key(self.plain(callee).span.lo,self.plain(callee).span.hi),true)
 // Receiver of a method call, with the method's `self` mode.
 var has_receiver=false
@@ -1423,8 +1455,10 @@ _=>self.expr(callee)
 // Evaluate arguments left to right; moves take effect when the call happens. A closure written as the
 // argument of a call that runs it on another task crosses with what it captures.
 let crossing=self.crossing_call(callee)
-let scoped=self.is_scope_call(callee)
-for a in args{
+var leak=false
+for k in 0..args.len(){
+let a=args[k]
+let scoped=bodies.contains(k)
 match a.expr.kind{
 Closure{..}=>{
 self.next_crossing=crossing
@@ -1443,6 +1477,12 @@ _=>{}
 self.expr(a.expr)
 self.next_crossing=false
 self.next_scope=false
+if scoped and self.body_leak{
+leak=true
+}
+}
+if not bodies.is_empty(){
+self.body_leak=leak
 }
 self.check_call_escape(callee,args,has_receiver,recv,recv_mode)
 self.note_filled(args,has_receiver,recv,recv_mode,callee)
@@ -2094,11 +2134,62 @@ fn is_scope_call(self,callee:ast.Expr)->Bool{
 // Inside the body of a scope: nothing that belongs to it goes into what is outside (a method that changes or sends into an outer
 // value, a `mut` argument, `task.start`, a task of an outer scope).
 fn check_call_escape(mut self,callee:ast.Expr,args:List[ast.Arg],has_receiver:Bool,recv:ast.Expr,recv_mode:ast.ParamMode){
+if self.outlived(callee,args,has_receiver,recv){
+return
+}
 // Every scope around the call, not only the innermost: a task of the outermost can be given a handle of one between them.
 for mark in self.scopes{
 if self.escapes_call(mark,callee,args,has_receiver,recv,recv_mode){
 return
 }
+}
+}
+// Whether the function called gives an argument that belongs to a scope around the call to `task.start` or `task.spawn_thread`,
+// itself or through what it calls; it is reported when it does.
+fn outlived(mut self,callee:ast.Expr,args:List[ast.Arg],has_receiver:Bool,recv:ast.Expr)->Bool{
+var given=args.map(|a|a.expr)
+if has_receiver{
+given.push(recv)
+}
+var any=false
+for mark in self.scopes{
+if given.any(|a|self.gives(a,mark)){
+any=true
+break
+}
+}
+if not any{
+return false
+}
+match self.sums.target(callee){
+some(t)=>{
+if summaries.primitive(t.std){
+return false
+}
+let sum=self.sums.of(t.decl)
+let shift=if t.recv{1}else{0}
+for mark in self.scopes{
+for k in 0..given.len(){
+let p=if has_receiver and k==args.len(){0}else{k+shift}
+if sum.outlives.contains(p)and self.gives(given[k],mark){
+self.escape_error(given[k].span,"passing this to `{t.decl.name.name}`, which gives it to a task that outlives the scope,")
+return true
+}
+}
+}
+false
+}
+none=>false
+}
+}
+// Whether `a` is a function that takes a scope.
+fn takes_scope(self,a:ast.Expr)->Bool{
+match self.etypes.get(typeck.key(a.span.lo,a.span.hi)){
+some(TFn(params,_,_))=>params.any(|p|{
+var seen:List[Int]=[]
+holds_scope(self.cx,p,mut seen)
+})
+_=>false
 }
 }
 // Whether the call gives something of the scope opened at `mark` to what is outside it; it is reported when it does.
@@ -2312,7 +2403,7 @@ self.unjoined()
 }
 /// The findings of ownership checking over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
-var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[],loose_caps:[],loose_closures:Map.new(),loose_locals:Map.new(),second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new(),reaches:Map.new(),called_names:Map.new(),handles:Map.new(),added:Map.new(),taken:Map.new(),adding:Map.new()}
+var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[],loose_caps:[],loose_closures:Map.new(),loose_locals:Map.new(),second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new(),reaches:Map.new(),called_names:Map.new(),handles:Map.new(),added:Map.new(),taken:Map.new(),adding:Map.new(),sums:summaries.new(ck)}
 for i in 0..nuser{
 match ck.cx.items[i].kind{
 Fn(f)=>c.func(f)
