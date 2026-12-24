@@ -788,3 +788,21 @@ fn sim_failure_hints_clean_and_real_fs_hints_fs_memory() {
     let _ = std::fs::remove_dir_all(&dir1b);
     let _ = std::fs::remove_dir_all(&dir2);
 }
+
+// ---- 9.664: `--sim-race` also switches between the `Shared` and `Atomic` operations of the program ----
+
+/// A get and a set of one task with another task between them: `--sim` passes 100 seeds, `--sim-race` finds every lost update of
+/// `cell_races.sq` within them and the seed replays; the correct programs of `cell_ok.sq` pass 300.
+#[test]
+fn a_simulation_switches_tasks_between_shared_and_atomic_operations() {
+    let dir = trace_dir();
+    let plain = sim(&dir, "cell_races.sq", &["--sim-runs", "100"]);
+    assert_eq!(plain.status, 0, "{}{}", plain.stdout, plain.stderr);
+    let raced = sim(&dir, "cell_races.sq", &["--sim-race", "--sim-runs", "100"]);
+    assert_eq!(raced.status, 1, "{}{}", raced.stdout, raced.stderr);
+    assert!(raced.stdout.contains("0 passed, 3 failed"), "{}{}", raced.stdout, raced.stderr);
+    let again = sim(&dir, "cell_races.sq", &["--sim-race", "--sim-runs", "100"]);
+    assert_eq!(again.stdout.matches("simulated with seed").count(), 3);
+    let ok = sim(&dir, "cell_ok.sq", &["--sim-race", "--sim-runs", "300"]);
+    assert_eq!(ok.status, 0, "{}{}", ok.stdout, ok.stderr);
+}
