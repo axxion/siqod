@@ -346,7 +346,7 @@ ok(())
 }
 //// Writes the file so that it is never seen half written: the bytes go to a new temporary file in the same directory (`.NAME.TIME.tmp`, made with
 /// an exclusive create, so a name that is already there, a symbolic link planted by someone else included, is never opened: the next name is
-/// tried, 100 times, then an error), which is flushed to the disk (`sync_full`: `fsync`, and on macOS and iOS `fcntl(F_FULLFSYNC)`) and renamed over `path`; the directory is then flushed too, where the
+/// tried, 100 times, then an error), which is flushed to the disk (`sync_full`: `fsync`, and on macOS and iOS `fcntl(F_FULLFSYNC)`) and renamed over `path` (Windows: a `path` that someone holds open is waited for, up to 5 seconds); the directory is then flushed too, where the
 /// system lets a program do it. A program that stops before the rename leaves the old file whole and a stray `.NAME.TIME.tmp`. Where the target
 /// has no rename (a few embedded systems) the bytes are written to `path` directly. Where a system has no open files the temporary
 /// file is written with a plain write after the name was found unused, so there the protection is only that the name holds the clock to the
@@ -422,27 +422,56 @@ err(e)
 }
 }
 // `rename`, again for a while on Windows when the target is busy: a rename over a file that another handle (a reader, another rename of the same target) holds
-// open is refused with "access denied" or a sharing violation, and goes through a moment later. 100 tries of 1 to 2 milliseconds (the wait is a spin on the clock: a program has no sleep without the `time` effect).
+// open is refused with "access denied" or a sharing violation, and goes through when the handle is closed. On a loaded machine the holder may not run for a long
+// time, so the limit is a time and not a number of tries, and the wait between two tries gives the processor up (`sys_pause`, from half a millisecond, doubling
+// to 16) instead of spinning on the clock. A target that can never be replaced (a directory, a read-only file) is not waited for.
 fn rename_retrying(from:Str,to:Str)->Res[(),fs.Err]!fs{
 var r=fs.rename(from,to)
 if Int.os_windows(){
-var tries=0
-while tries<100{
+let start=task.sys_now()
+var wait=500000
+var probed=false
+loop{
 let again=match r{
 err(e)=>e.kind()==fs.Kind.Denied or e.kind()==fs.Kind.Busy
 ok(_)=>false
 }
-if not again{
+let spent=task.sys_now()-start
+if not again or spent>=fs.RENAME_WAIT{
 break
 }
-let until=task.sys_now()+1000000+(tries&1)*1000000
-while task.sys_now()<until{
+// Looked at once, and late: a file in use is free again long before.
+if not probed and spent>=fs.RENAME_PROBE{
+probed=true
+if fs.never_replaced(to){
+break
 }
-tries+=1
+}
+// Up to a half more, by the clock, so that writers that collided do not try again together.
+task.sys_pause(wait+task.sys_now()%(wait/2))
+if wait<16000000{
+wait*=2
+}
 r=fs.rename(from,to)
 }
 }
 r
+}
+// How long `rename_retrying` keeps trying, and after how long it looks whether that is of any use (nanoseconds).
+const RENAME_WAIT=5000000000
+const RENAME_PROBE=200000000
+// Windows: whether no wait will let a file be renamed over `path`: it is a directory, or it may not be opened for writing for a reason that is not
+// another handle (a read-only file, a permission).
+fn never_replaced(path:Str)->Bool!fs{
+let(listed,_names)=fs.sys_list_dir(path)
+if listed==0{
+return true
+}
+let(status,fd)=fs.sys_fopen(path,2)
+if status==0{
+let _c=fs.sys_fclose(fd)
+}
+status==2
 }
 // `write_atomic` of a path that is a symbolic link: the target is emptied, written and flushed in place (the link and the mode of the target stay).
 fn write_through(path:Str,data:Bytes)->Res[(),fs.Err]!fs{

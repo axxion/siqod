@@ -136,3 +136,41 @@ fn the_old_scheme_with_one_temporary_name_goes_wrong() {
     let out = run(&exe, &work(&pkg, "o"), &["oldrace", "data.bin", rounds]);
     assert_eq!(out, "the old scheme went wrong (a mixed read or a failed call): true\n");
 }
+
+/// Windows refuses a rename over a file that someone holds open. `write_atomic` waits for the holder, also one that does not let go for a second (a reader
+/// on a loaded machine), and does not wait for a target that can never be replaced.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn write_atomic_waits_for_a_held_target_and_not_for_a_hopeless_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let pkg = package("fsa-held");
+    let exe = build(&pkg);
+    let w = work(&pkg, "h");
+    let target = w.join("data.bin");
+    // share modes: read and write (3), and with delete too (7); Windows refuses the rename in both
+    for share in [3u32, 7] {
+        std::fs::write(&target, b"old").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(share).open(&target).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            drop(held);
+        });
+        assert_eq!(run(&exe, &w, &["once", "data.bin"]), "ok\n", "held with share mode {share}");
+        holder.join().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    }
+    let mut read_only = std::fs::metadata(&target).unwrap().permissions();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&target, read_only.clone()).unwrap();
+    std::fs::create_dir(w.join("dir")).unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(run(&exe, &w, &["once", "data.bin"]), "Denied\n");
+    assert_eq!(run(&exe, &w, &["once", "dir"]), "Denied\n");
+    assert!(start.elapsed() < std::time::Duration::from_secs(8), "waited for a target that cannot be replaced: {:?}", start.elapsed());
+    #[allow(clippy::permissions_set_readonly_false)]
+    read_only.set_readonly(false);
+    std::fs::set_permissions(&target, read_only).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(&w).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["data.bin", "dir"], "a temporary file was left behind");
+}
