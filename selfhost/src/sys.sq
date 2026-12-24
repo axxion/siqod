@@ -46,6 +46,8 @@ pub pair:Int
 pub from_bytes:Int
 pub empty_list:Int
 pub to_os:Int
+// Windows: (rdi: a UTF-16 path from `to_os`) -> the same path, or for one too long for the Win32 calls its full `\\?\` form (the argument is freed).
+pub long_path:Int
 pub status:Int
 // Windows: (rdi: NUL-terminated UTF-16) -> Str.
 pub from_wide:Int
@@ -73,7 +75,7 @@ pub lockrange:Int
 pub fident:Int
 }
 pub fn new_sys(mut a:x64.Asm)->Sys{
-Sys{read:a.new_label(),write:a.new_label(),exists:a.new_label(),remove:a.new_label(),rename:a.new_label(),sync:a.new_label(),stat:a.new_label(),create_dir:a.new_label(),list_dir:a.new_label(),args:a.new_label(),monotonic:a.new_label(),wall:a.new_label(),sleep:a.new_label(),env_get:a.new_label(),append:a.new_label(),pair:a.new_label(),from_bytes:a.new_label(),empty_list:a.new_label(),to_os:a.new_label(),status:a.new_label(),from_wide:a.new_label(),stdin:a.new_label(),fopen:a.new_label(),fclose:a.new_label(),fsize:a.new_label(),fpread:a.new_label(),fpwrite:a.new_label(),ftrunc:a.new_label(),ffsync:a.new_label(),fchmod:a.new_label(),lockrange:a.new_label(),fident:a.new_label()}
+Sys{read:a.new_label(),write:a.new_label(),exists:a.new_label(),remove:a.new_label(),rename:a.new_label(),sync:a.new_label(),stat:a.new_label(),create_dir:a.new_label(),list_dir:a.new_label(),args:a.new_label(),monotonic:a.new_label(),wall:a.new_label(),sleep:a.new_label(),env_get:a.new_label(),append:a.new_label(),pair:a.new_label(),from_bytes:a.new_label(),empty_list:a.new_label(),to_os:a.new_label(),long_path:a.new_label(),status:a.new_label(),from_wide:a.new_label(),stdin:a.new_label(),fopen:a.new_label(),fclose:a.new_label(),fsize:a.new_label(),fpread:a.new_label(),fpwrite:a.new_label(),ftrunc:a.new_label(),ffsync:a.new_label(),fchmod:a.new_label(),lockrange:a.new_label(),fident:a.new_label()}
 }
 fn saved()->List[Int]{
 [RBX,R12,R13,R14,R15]
@@ -1309,11 +1311,103 @@ a.store(B64,x64.mem_base(RSP,88),RAX)
 a.lea(RAX,x64.mem_base(RSP,72))
 a.store(B64,stack_arg(0),RAX)
 }
-// `r12 = to_os(path in rdi, star)`.
+// A path of this many UTF-16 units or more (made whole with the current directory) is past what Win32 takes without `\\?\`
+// (`CreateDirectoryW` stops at 248, the other calls at 260).
+const LONG_PATH=248
+// `r12 = to_os(path in rdi, star)`, in the long form when it is one. Only for paths of files.
 fn wide_path(mut a:x64.Asm,s:Sys,star:Bool){
 a.mov_ri(RSI,if star{1}else{0})
 a.call(s.to_os)
+a.mov_rr(B64,RDI,RAX)
+a.call(s.long_path)
 a.mov_rr(B64,R12,RAX)
+}
+// The UTF-16 units of `text` at `[r13 + 2*at]` on. Clobbers rax.
+fn put_units(mut a:x64.Asm,at:Int,text:Str){
+for k in 0..text.byte_len(){
+a.mov_ri(RAX,text.byte_at(k))
+a.store(B16,x64.mem_base(R13,2*(at+k)),RAX)
+}
+}
+// `GetFullPathNameW(rbx, size, buffer, null)`: `buf` is the register with the buffer, or -1 to only measure.
+fn full_path(mut a:x64.Asm,size:Int,buf:Int){
+a.mov_rr(B64,RCX,RBX)
+if buf<0{
+a.mov_ri(RDX,0)
+a.mov_ri(R8,0)
+}else{
+a.mov_rr(B64,RDX,size)
+a.lea(R8,x64.mem_base(buf,12))
+}
+a.mov_ri(R9,0)
+win(mut a,"GetFullPathNameW")
+}
+// `long_path`: a path too long for Win32 as it stands is made whole by `GetFullPathNameW` (which also turns `/` into `\` and folds `.` and `..`,
+// none of which `\\?\` does) and written `\\?\C:\...`, or `\\?\UNC\server\...`. A shorter one is passed on as it was.
+fn emit_long_path(mut a:x64.Asm,rt:runtime.Runtime,s:Sys){
+start(mut a,s.long_path)
+if true{
+enter(mut a,WIN_FRAME)
+let keep=a.new_label()
+let drop=a.new_label()
+let drive=a.new_label()
+let device=a.new_label()
+let copy=a.new_label()
+let done=a.new_label()
+a.mov_rr(B64,RBX,RDI)
+full_path(mut a,0,-1)
+// The size counts the closing zero.
+a.mov_rr(B64,R12,RAX)
+a.alu_ri(x64.ALU_CMP,B64,R12,LONG_PATH)
+a.jcc(x64.CC_BE,keep)
+a.lea(RDI,x64.mem_indexed(R12,R12,1,16))
+a.call(rt.alloc)
+a.mov_rr(B64,R13,RAX)
+// The full path goes 6 units in: room for the longest prefix (`\\?\UNC\` less the two `\` of a share).
+full_path(mut a,R12,R13)
+// 0, or a size again: the current directory changed in between.
+a.test_rr(B32,RAX,RAX)
+a.jcc(x64.CC_E,drop)
+a.alu_rr(x64.ALU_CMP,B32,RAX,R12)
+a.jcc(x64.CC_AE,drop)
+a.load(B16,RAX,x64.mem_base(R13,12))
+a.alu_ri(x64.ALU_CMP,B64,RAX,92)
+a.jcc(x64.CC_NE,drive)
+a.load(B16,RAX,x64.mem_base(R13,14))
+a.alu_ri(x64.ALU_CMP,B64,RAX,92)
+a.jcc(x64.CC_NE,drive)
+a.load(B16,RAX,x64.mem_base(R13,16))
+a.alu_ri(x64.ALU_CMP,B64,RAX,63)
+a.jcc(x64.CC_E,device)
+a.alu_ri(x64.ALU_CMP,B64,RAX,46)
+a.jcc(x64.CC_E,device)
+put_units(mut a,0,"\\\\?\\UNC\\")
+a.jmp(done)
+a.bind(device)
+a.mov_ri(R14,6)
+a.mov_ri(R15,0)
+a.jmp(copy)
+a.bind(drive)
+put_units(mut a,0,"\\\\?\\")
+a.mov_ri(R14,6)
+a.mov_ri(R15,4)
+a.bind(copy)
+a.load(B16,RAX,x64.mem_indexed(R13,R14,2,0))
+a.store(B16,x64.mem_indexed(R13,R15,2,0),RAX)
+a.alu_ri(x64.ALU_ADD,B64,R14,1)
+a.alu_ri(x64.ALU_ADD,B64,R15,1)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,copy)
+a.bind(done)
+free(mut a,rt,RBX)
+a.mov_rr(B64,RAX,R13)
+leave(mut a,WIN_FRAME)
+a.bind(drop)
+free(mut a,rt,R13)
+a.bind(keep)
+a.mov_rr(B64,RAX,RBX)
+leave(mut a,WIN_FRAME)
+}
 }
 // WideCharToMultiByte(CP_UTF8, 0, rbx, -1, buffer, size, null, null): the buffer is `buf` and its size
 // `n` when `sized`, else the call only measures.
@@ -1393,6 +1487,7 @@ emit_common(mut a,rt,s)
 emit_windows_time(mut a,rt,s,sim)
 let empty=runtime.str_label(mut a,mut strings,"")
 let scratch=x64.mem_base(RSP,64)
+emit_long_path(mut a,rt,s)
 // to_os: UTF-8 to UTF-16, optionally followed by `\*`.
 start(mut a,s.to_os)
 if true{
@@ -2357,7 +2452,9 @@ start(mut a,s.env_get)
 if true{
 enter(mut a,WIN_FRAME)
 let missing=a.new_label()
-wide_path(mut a,s,false)
+a.mov_ri(RSI,0)
+a.call(s.to_os)
+a.mov_rr(B64,R12,RAX)
 a.mov_rr(B64,RCX,R12)
 a.mov_ri(RDX,0)
 a.mov_ri(R8,0)

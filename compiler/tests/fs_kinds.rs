@@ -95,14 +95,14 @@ fn the_number_tables_of_each_system() {
     same("the numbers", &run(&exe, &work(&pkg, "w"), &["numbers"]), &want);
 }
 
-/// Where the system tells the difference: a name inside a file is `NotDir` and a name of 300 bytes `NameTooLong`; Windows answers `NotFound` to both (its
-/// `ERROR_PATH_NOT_FOUND` is the number of both, and the runtime keeps it as `NotFound`).
+/// A name of 300 bytes is `NameTooLong` everywhere; a name inside a file is `NotDir` where the system tells and `NotFound` on Windows (its
+/// `ERROR_PATH_NOT_FOUND` is that of a missing directory too, and the runtime keeps it as `NotFound`).
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn a_name_in_a_file_and_a_name_too_long() {
     let pkg = package("fsk-long");
     let exe = build(&pkg);
-    let (a, b) = if cfg!(windows) { ("NotFound", "NotFound") } else { ("NotDir", "NameTooLong") };
+    let (a, b) = if cfg!(windows) { ("NotFound", "NameTooLong") } else { ("NotDir", "NameTooLong") };
     same("long names", &run(&exe, &work(&pkg, "w"), &["long"]), &format!("create_dir under a file: {a}\na name of 300 bytes: {b}\n"));
 }
 
