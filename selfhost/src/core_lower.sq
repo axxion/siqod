@@ -6,6 +6,7 @@ use pkg.ast
 use pkg.builtins
 use pkg.core_ir
 use pkg.manifest
+use pkg.nakedasm
 use pkg.resolver
 use pkg.stdlink
 use pkg.tyctx
@@ -30,7 +31,7 @@ pkg_halves:Map[Str,List[Str]]
 pkg_switches:Map[Str,List[Str]]
 fns:List[core_ir.CoreFn]
 fn_targets:List[core_ir.FnTargetInfo]
-fn_target_map:Map[Int,Int]
+fn_target_map:Map[Str,Int]
 impl_targets:List[core_ir.ImplTargetInfo]
 impl_target_map:Map[Str,Int]
 trait_targets:List[core_ir.TraitTargetInfo]
@@ -579,11 +580,16 @@ self.mk(core_ir.CoreExprKind.CCall{target:target,args:final_args,mut_args:mut_ar
 }
 
 fn intern_fn_target(mut self,i:Int,fallback_name:Str)->core_ir.CallTarget{
-match self.fn_target_map.get(i){
+let item=self.ck.cx.items[i]
+// One `extern` item declares many functions: each is a target of its own.
+let at=match item.kind{
+Extern(_)=>"{i}.{fallback_name}"
+_=>"{i}"
+}
+match self.fn_target_map.get(at){
 some(id)=>return core_ir.CallTarget.CFn(id)
 none=>{}
 }
-let item=self.ck.cx.items[i]
 let name=match item.kind{
 Fn(f)=>f.name.name
 _=>fallback_name
@@ -644,7 +650,7 @@ has_fn_param:param_tys.any(|t|ty_is_fn_or_param(t)),
 fs_half:half,
 switch_cap:sw,
 })
-let _=self.fn_target_map.insert(i,id)
+let _=self.fn_target_map.insert(at,id)
 core_ir.CallTarget.CFn(id)
 }
 
@@ -797,6 +803,45 @@ _=>false
 }
 _=>false
 }
+}
+
+// The functions that the `call` and `jmp` of a naked text name run like called ones, as in `effects.sq`: what they perform is the
+// naked function's. A target in a register or in memory is not known and counts for nothing.
+fn naked_calls(mut self,args:List[ast.Arg])->List[core_ir.CoreExpr]{
+var out:List[core_ir.CoreExpr]=[]
+if args.is_empty()or not self.has_naked{
+return out
+}
+let text=args[0].expr
+if not self.ck.cx.naked_spans.any(|s|text.span.lo>=s.0 and text.span.hi<=s.1){
+return out
+}
+let parts=match text.kind{
+StrLit(ps)=>ps
+_=>return out
+}
+var src=""
+for p in parts{
+match p{
+PartText(t)=>src="{src}{t}"
+PartExpr(_)=>return out
+}
+}
+for name in nakedasm.targets(nakedasm.parse(src).unwrap_or([])){
+for i in 0..self.ck.cx.items.len(){
+match self.ck.cx.items[i].kind{
+Fn(f)=>{
+if f.name.name==name{
+let tgt=self.intern_fn_target(i,name)
+out.push(self.mk_call(tgt,[],[],types.Ty.TUnit,text.span.lo,text.span.hi))
+break
+}
+}
+_=>{}
+}
+}
+}
+out
 }
 
 fn collect_asm_check(mut self,args:List[ast.Arg]){
@@ -1078,10 +1123,17 @@ let tgt=self.intern_fn_target(ix,name)
 return self.mk_call(tgt,cargs,mut_args,ty,e.span.lo,e.span.hi)
 }
 some(Builtin)=>{
+var runs:List[core_ir.CoreExpr]=[]
 if name=="asm"{
 self.collect_asm_check(args)
+runs=self.naked_calls(args)
 }
-return self.mk_call(core_ir.CallTarget.CBuiltin{name:name},cargs,mut_args,ty,e.span.lo,e.span.hi)
+let call=self.mk_call(core_ir.CallTarget.CBuiltin{name:name},cargs,mut_args,ty,e.span.lo,e.span.hi)
+if runs.is_empty(){
+return call
+}
+runs.insert(0,call)
+return self.mk(core_ir.CoreExprKind.CSeq{items:runs,kind:core_ir.SeqKind.SPlain},ty,e.span.lo,e.span.hi)
 }
 _=>{}
 }

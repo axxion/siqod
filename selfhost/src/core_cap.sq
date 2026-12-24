@@ -48,7 +48,7 @@ handler:Str
 struct BodyFacts{
 sites:List[(Str,core_ir.Span)], vars:List[(Str,core_ir.Span)]
 calls:List[(Str,core_ir.Span,List[Str],Bool)], pure_calls:List[(Str,core_ir.Span,Str,Str)]
-bounded:List[(List[Str],Str,core_ir.Span)], held_calls:List[(Str,core_ir.Span)]
+bounded:List[(List[Str],Str,core_ir.Span,Bool,List[Str])], held_calls:List[(Str,core_ir.Span)]
 fs_sites:List[(Str,core_ir.Span)], switch_sites:List[(Str,core_ir.Span)]
 escaped:List[Unfaked], outside:List[core_ir.Span]
 // What may read the real standard input, outside any `with io` of the body: "" for a reading function of `std.io` called here, else the key of a function or method called here.
@@ -1058,7 +1058,9 @@ if types.lists_effects(held){
 match exceeds(param,held,self.is_lib){
 some(_)=>{
 self.nonlit_violations+=1
-self.found.push(diag.error("E0488",e.span.lo,e.span.hi,"this is lent as `mut` to a parameter whose type lists more effects than this variable's, or none: the callee could put any function into it"))
+var d=diag.error("E0488",e.span.lo,e.span.hi,"this is lent as `mut` to a parameter whose type lists more effects than this variable's, or none: the callee could put any function into it")
+d.note("write the effects on the function type it goes into and on the types it comes from (`|| -> () !fs`), or keep the value within the list")
+self.found.push(d)
 }
 none=>{}
 }
@@ -1121,7 +1123,7 @@ match bound_of(effects){
 some(a)=>{
 let allowed=a+self.replaced(sp)
 if self.inferred.contains(info.key){
-self.facts.bounded.push((allowed,info.key,sp))
+self.facts.bounded.push((allowed,info.key,sp,true,[]))
 }else{
 self.judge_sig(info.name,sp,info.declared,allowed)
 }
@@ -1140,7 +1142,7 @@ match bound_of(effects){
 some(a)=>{
 let allowed=a+self.replaced(sp)
 if self.inferred.contains(info.key){
-self.facts.bounded.push((allowed,info.key,sp))
+self.facts.bounded.push((allowed,info.key,sp,true,[]))
 return
 }
 self.judge_sig(info.method,sp,info.declared,allowed)
@@ -1186,9 +1188,9 @@ self.found.push(d)
 }
 }
 for c in w.facts.calls{
-var lim=allowed+c.2
-if c.3{ lim.push("async") }
-self.facts.bounded.push((lim,c.0,c.1))
+var lim=allowed
+if c.3{ lim=allowed+["async"] }
+self.facts.bounded.push((lim,c.0,c.1,false,c.2))
 }
 for o in w.obs{
 if o.0.span!=f.span{
@@ -1423,7 +1425,7 @@ if info.is_host{ self.perform(if info.name.starts_with("audio_"){"audio"}else{"w
 return }
 if info.is_extern{
 if self.unsafe_depth==0{
-var d=diag.error("E0441",sp.lo,sp.hi,"foreign call `{info.name}` must be inside an `unsafe \{ \}` block")
+var d=diag.error("E0441",sp.lo,sp.hi,"the foreign call `{info.name}` must be inside an `unsafe \{ \}` block")
 d.guess_fix(sp.lo,sp.lo,"unsafe \{ ")
 d.fix(sp.hi,sp.hi," \}")
 self.found.push(d)
@@ -1433,7 +1435,7 @@ self.perform("unsafe",sp,false)
 return
 }
 if info.is_x86_gate and self.unsafe_depth==0{
-var d=diag.error("E0441",sp.lo,sp.hi,"privileged instruction `{info.name}` must be inside an `unsafe \{ \}` block")
+var d=diag.error("E0441",sp.lo,sp.hi,"the instruction `{if info.origin==some("sysc"){"sysc"}else{"x86"}}.{info.name.split(".").last().unwrap_or("")}` must be inside an `unsafe \{ \}` block")
 d.guess_fix(sp.lo,sp.lo,"unsafe \{ ")
 d.fix(sp.hi,sp.hi," \}")
 self.found.push(d)
@@ -1544,18 +1546,11 @@ break
 }
 let allowed=non_async_effs()
 for ck in s.1{
-self.facts.bounded.push((allowed,ck.0,ck.1))
+self.facts.bounded.push((allowed,ck.0,ck.1,false,[]))
 }
 }
 _=>{
-let known=match a.kind{
-CFnRef{..}=>true
-CVar{local_id,..}=>self.srcs.contains(local_id)
-_=>false
-}
-if known{
 self.meet(a,types.Ty.TFn([],types.Ty.TUnit,non_async_effs()))
-}
 match a.ty{
 TFn(_,_,effects)=>{
 if effects.contains("async"){
@@ -1693,7 +1688,7 @@ none=>{}
 }
 match first_site{
 some(s)=>{
-var d=diag.error(code,s.1.lo,s.1.hi,"{what} must be pure, but this performs `!{s.0}`")
+var d=diag.error(code,s.1.lo,s.1.hi,"{what} must be pure, but {if code=="E0443"{"it"}else{"this"}} performs `!{s.0}`")
 if code=="E0443"{ d.note("move the effect out of the `comptime` expression") }
 self.found.push(d)
 return
@@ -1778,7 +1773,7 @@ CFn(id)=>{
 let info=self.prog.fn_targets[id]
 if self.inferred.contains(info.key){
 match bound_of(info.declared){
-some(set)=>self.facts.bounded.push((set+self.handled,info.key,e.span))
+some(set)=>self.facts.bounded.push((set+self.handled,info.key,e.span,true,[]))
 none=>{}
 }
 }
@@ -1889,6 +1884,12 @@ self.unsafe_depth-=1
 CComptime{body}=>self.walk_pure(body,"E0443","`comptime` code")
 }
 }
+}
+
+// The name a key of the inferred effects stands for: without the item of a method's impl (`member_key`).
+fn key_name(key:Str)->Str{
+let parts=key.split(".")
+if parts.len()==2 and parts[0].parse_int().is_some(){parts[1]}else{key}
 }
 
 fn warn_unfaked(body:List[Unfaked],eff_map:Map[Str,List[Str]],readers:Set[Str],listed:List[Str],all:Bool,mut seen:List[Int],mut found:List[diag.Diag]){
@@ -2017,7 +2018,7 @@ for tc in prog.trait_checks{
 let allowed=manifest.expand_effects(tc.trait_effects)
 for e in manifest.expand_effects(tc.impl_effects){
 if e!="panic"and not allowed.contains(e){
-found.push(diag.error("E0524",tc.span.lo,tc.span.hi,"`{tc.method}` declares `!{e}`, but trait `{tc.trait_name}` does not"))
+found.push(diag.error("E0524",tc.span.lo,tc.span.hi,"`{tc.method}` of this impl declares `!{e}`, but `{tc.trait_name}` does not declare it for `{tc.method}`: a call through the trait (an operator, string interpolation, `for`, generic code, a `dyn` value) would run it with no caller seeing it"))
 break
 }
 }
@@ -2177,7 +2178,7 @@ let f=fw.f
 for pc in fw.facts.pure_calls{
 for x in eff_map.get(pc.0).unwrap_or([]){
 if pc.2=="E0442"or x!="panic"{
-var d=diag.error(pc.2,pc.1.lo,pc.1.hi,"{pc.3} must be pure, but this performs `!{x}`")
+var d=diag.error(pc.2,pc.1.lo,pc.1.hi,"{pc.3} must be pure, but {if pc.2=="E0443"{"it"}else{"this"}} performs `!{x}`")
 if pc.2=="E0443"{ d.note("move the effect out of the `comptime` expression") }
 found.push(d)
 break
@@ -2186,11 +2187,12 @@ break
 }
 for b in fw.facts.bounded{
 for x in eff_map.get(b.1).unwrap_or([]){
-if x!="panic"and not b.0.contains(x){
+if x!="panic"and not b.0.contains(x)and not b.4.contains(x){
 if not found.any(|d|d.code=="E0488"and d.lo==b.2.lo and d.hi==b.2.hi){
 let shown=b.0.map(|e|"`!{e}`").join(" ")
-var d=diag.error("E0488",b.2.lo,b.2.hi,"`{b.1}` performs `!{x}`, but the closure is passed where the function type allows only {shown}")
-d.note("add the effect to the function type that takes the closure (`||->() !web !audio`), or call it outside the closure")
+let where=if b.3{"it goes"}else{"the closure is passed"}
+var d=diag.error("E0488",b.2.lo,b.2.hi,"`{key_name(b.1)}` performs `!{x}`, but {where} where the function type allows only {shown}")
+d.note(if b.3{"write the effects on the function type it goes into and on the types it comes from (`|| -> () !fs`), or keep the value within the list"}else{"add the effect to the function type that takes the closure (`||->() !web !audio`), or call it outside the closure"})
 found.push(d)
 }
 break
