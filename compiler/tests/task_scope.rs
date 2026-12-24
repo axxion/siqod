@@ -308,21 +308,23 @@ fn natively(name: &str, src: &str) -> Vec<(i32, String, String)> {
     }
 }
 
-/// An `err` nobody joined traps at the end of the scope by every route the static warning (`W0023`) does not see, and a joined or cancelled one
-/// does not, on the interpreter and natively with one thread and four.
+/// An `err` nobody joined traps at the end of the scope by every route the static warning (`W0023`) does not see, and a joined or cancelled one,
+/// or one of a scope whose body answers `err`, does not, on the interpreter and natively with one thread and four.
 #[test]
 fn an_err_nobody_joined_does_not_vanish_at_the_end_of_the_scope() {
     let head = "use std.task\nfn bad(n: Int) -> Res[Int, Str] {\n    if n > 0 {\n        err(\"boom\")\n    } else {\n        ok(n)\n    }\n}\nfn skip(h: task.Handle[Res[Int, Str]], take: Bool)!async {\n    if take {\n        let _r = h.join()\n    }\n}\nfn gen[T: Send](s: task.Scope, f: || -> T) {\n    let h = s.spawn(f)\n    let _k = h\n}\nstruct Keep {\n    h: task.Handle[Res[Int, Str]]\n}\n";
     let run = |body: &str| format!("{head}fn work() -> Res[Int, Str]!async!stdio {{\n    task.scope(|s| {{\n{body}\n        ok(1)\n    }})\n}}\nfn main() {{\n    print(work().is_ok())\n}}\n");
     let lost = [
         ("joined on one path only", "let h = s.spawn(|| bad(1))\nif false {\n    print(h.join().is_ok())\n}"),
-        ("skipped by an early ?", "let a = s.spawn(|| bad(1))\nlet b = s.spawn(|| bad(2))\na.join()?\nb.join()?"),
+        ("left early with ok", "let h = s.spawn(|| bad(1))\nif true {\n    return ok(0)\n}\nprint(h.join().is_ok())"),
         ("through a helper", "skip(s.spawn(|| bad(1)), false)"),
         ("in a struct field", "let _k = Keep { h: s.spawn(|| bad(1)) }"),
         ("a generic result type", "gen(s, || bad(1))"),
     ];
     let fine = [
         ("joined", "print(s.spawn(|| bad(1)).join().is_err())", "true\ntrue\n"),
+        ("the body answers err after an early ?", "let a = s.spawn(|| bad(1))\nlet b = s.spawn(|| bad(2))\na.join()?\nb.join()?", "false\n"),
+        ("the body answers err of its own", "gen(s, || bad(1))\nbad(1)?", "false\n"),
         ("ok nobody joined", "gen(s, || bad(0))\ngen(s, || 3)", "true\n"),
         ("cancelled while it waits", "let h = s.spawn(|| {\n    task.sleep(50)\n    bad(1)\n})\ntask.yield_now()\nh.cancel()", "true\n"),
     ];
