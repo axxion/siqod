@@ -78,6 +78,38 @@ fn a_weakening_that_leaves_the_clauses_as_written_is_reported() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Callers lose what is removed or made private, with a clause on it or without.
+#[test]
+fn a_removed_or_hidden_public_item_is_reported_without_a_clause() {
+    let dir = common::scratch("contract-lock-gone");
+    let trait_ = "pub trait T {\n    fn f(self) -> Int\n}\npub struct S {}\n";
+    let imp = "impl T for S {\n    fn f(self) -> Int {\n        1\n    }\n}\n";
+    let main = "fn main() {}\n";
+    let fun = |vis: &str| format!("{vis}fn f(x: Int) -> Int {{\n    x\n}}\n{main}");
+    let method = |vis: &str| format!("pub struct S {{}}\nimpl S {{\n    {vis}fn m(self) -> Int {{\n        1\n    }}\n}}\n{main}");
+    let ext = |vis: &str| format!("extern \"c\" {{\n    {vis}fn abs(x: I32) -> I32 !ffi\n}}\n{main}");
+    let clause = |vis: &str| format!("{vis}fn f(x: Int) -> Int\n    requires x > 0\n{{\n    x\n}}\n{main}");
+    let cases = [
+        ("function", fun("pub "), main.to_string(), 1, "fn f: public and gone"),
+        ("function-private", fun("pub "), fun(""), 1, "fn f: no longer public"),
+        ("clause-private", clause("pub "), clause(""), 1, "fn f: no longer public"),
+        ("private-gone", fun(""), main.to_string(), 0, "0 weakened or breaking, 0 other"),
+        ("method", method("pub "), format!("pub struct S {{}}\n{main}"), 1, "impl S.m: public and gone"),
+        ("method-private", method("pub "), method(""), 1, "impl S.m: no longer public"),
+        ("impl", format!("{trait_}{imp}{main}"), format!("{trait_}{main}"), 1, "1 weakened or breaking, 0 other"),
+        ("extern", ext("pub "), main.to_string(), 1, "extern abs: public and gone"),
+        ("extern-own", ext(""), main.to_string(), 0, "note: main: extern abs: private `extern` gone"),
+    ];
+    for (name, before, after, status, said) in cases {
+        let old = package(&dir, &format!("{name}-old"), &before);
+        let new = package(&dir, &format!("{name}-new"), &after);
+        let (got, out) = contracts(&old, &new);
+        assert!(got == status && out.contains(said), "{name}: status {got}, wanted {status} and `{said}`:\n{out}");
+        assert_eq!(contracts(&old, &old).0, 0, "{name} against itself");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A doc comment is not part of what a clause reads.
 #[test]
 fn a_new_doc_comment_on_what_a_clause_reads_changes_nothing() {
