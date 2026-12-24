@@ -1,6 +1,8 @@
 // `siq semver --contracts OLD [NEW]`: what two versions of a package promise. Every `requires`, `ensures` and `invariant` removed or
 // added (a changed one is both), and new `unsafe` and `extern`. The exit status is 1 when a guarantee got weaker, 2 when a version
 // cannot be read (a file left out would pass the check without having been looked at).
+// A clause written the same may still say something else: a function or constant of the package that it reads changed, or a type
+// it is about did. That is reported as changed, not decided. What it reads in the library or a dependency is not looked at.
 use std.fs
 use std.io
 use pkg.ast
@@ -9,22 +11,40 @@ use pkg.manifest
 use pkg.parser
 use pkg.proc
 use pkg.srcread
-// What one function or struct of a package promises. A clause is (its text with parameters and the result by position, as written).
+// A clause: its text with parameters and the result by position, as written, and the other names it reads.
+struct Clause{
+key:Str
+shown:Str
+names:List[Str]
+}
+// What one function or struct of a package promises. `types` is what its clauses are about (the types of the parameters and the
+// result, or of the fields an invariant reads) and `type_names` the names in them; `trait_` is the trait of an `impl` block.
 struct Entry{
 public:Bool
 extern_:Bool
-requires_:List[(Str,Str)]
-ensures_:List[(Str,Str)]
-invariants:List[(Str,Str)]
+requires_:List[Clause]
+ensures_:List[Clause]
+invariants:List[Clause]
 effects:List[Str]
 blocks:Int
+types:Str
+type_names:List[Str]
+trait_:Str
 }
 fn blank(public:Bool)->Entry{
-Entry{public:public,extern_:false,requires_:[],ensures_:[],invariants:[],effects:[],blocks:0}
+Entry{public:public,extern_:false,requires_:[],ensures_:[],invariants:[],effects:[],blocks:0,types:"",type_names:[],trait_:""}
+}
+// One definition of a name: its tokens, and the names among them.
+struct Def{
+text:Str
+names:List[Str]
 }
 struct Book{
 keys:List[Str]
 entries:Map[Str,Entry]
+defs:Map[Str,List[Def]]
+// The traits the package declares, with whether one of their methods has a clause.
+traits:Map[Str,Bool]
 }
 fn record(mut book:Book,key:Str,e:Entry){
 match book.entries.get(key){
@@ -44,6 +64,10 @@ for c in e.effects{
 both.effects.push(c)
 }
 both.blocks+=e.blocks
+both.types="{both.types}; {e.types}"
+for n in e.type_names{
+both.type_names.push(n)
+}
 let _p=book.entries.insert(key,both)
 }
 none=>{
@@ -65,23 +89,55 @@ _=>out.push(e)
 _=>out.push(e)
 }
 }
-// The tokens of `e`: comments and layout do not count, a parameter is `$k` and the result of an `ensures` is `$r`.
-fn clause(src:Str,e:ast.Expr,params:List[Str],binding:Str)->(Str,Str){
+// The tokens from `lo` to `hi` (comments and layout do not count), and the names among them.
+fn tokens(src:Str,lo:Int,hi:Int)->Def{
 var parts:List[Str]=[]
+var names:List[Str]=[]
+for t in lexer.lex_range(src,lo,hi).toks{
+if t.kind=="Newline"or t.kind=="Eof"or t.kind=="Doc"{
+continue
+}
+let text=src.byte_slice(t.lo,t.hi)
+if t.kind=="Ident"and not names.contains(text){
+names.push(text)
+}
+parts.push(text)
+}
+Def{text:parts.join(" "),names:names}
+}
+fn define(mut book:Book,src:Str,name:Str,span:ast.Span){
+var all:List[Def]=book.defs.get(name).unwrap_or([])
+all.push(tokens(src,span.lo,span.hi))
+let _p=book.defs.insert(name,all)
+}
+// The tokens of `e`: a parameter is `$k` and the result of an `ensures` is `$r`.
+fn clause(src:Str,e:ast.Expr,params:List[Str],binding:Str)->Clause{
+var parts:List[Str]=[]
+var names:List[Str]=[]
 var after_dot=false
 for t in lexer.lex_range(src,e.span.lo,e.span.hi).toks{
-if t.kind=="Newline"or t.kind=="Eof"{
+if t.kind=="Newline"or t.kind=="Eof"or t.kind=="Doc"{
 continue
 }
 var text=src.byte_slice(t.lo,t.hi)
-if t.kind=="Ident"and not after_dot{
+if t.kind=="Ident"{
+var local=false
+if not after_dot{
 if binding!=""and text==binding{
 text="$r"
+local=true
 }else{
 match params.index_of(text){
-some(k)=>text="${k}"
+some(k)=>{
+text="${k}"
+local=true
+}
 none=>{}
 }
+}
+}
+if not local{
+names.push(text)
 }
 }
 after_dot=t.kind=="Dot"
@@ -92,14 +148,32 @@ for line in src.byte_slice(e.span.lo,e.span.hi).split("\n"){
 shown.push(line.trim())
 }
 let written=shown.join(" ")
-(parts.join(" "),if binding==""{written}else{"|{binding}| {written}"})
+Clause{key:parts.join(" "),shown:if binding==""{written}else{"|{binding}| {written}"},names:names}
 }
-fn clauses(src:Str,e:ast.Expr,params:List[Str],binding:Str,mut out:List[(Str,Str)]){
+fn clauses(src:Str,e:ast.Expr,params:List[Str],binding:Str,mut out:List[Clause]){
 var parts:List[ast.Expr]=[]
 conjuncts(e,mut parts)
 for p in parts{
 out.push(clause(src,p,params,binding))
 }
+}
+// A type as its tokens, a generic parameter by its position; the other names go to `names`.
+fn type_text(src:Str,t:ast.Type,generics:List[Str],mut names:List[Str])->Str{
+var parts:List[Str]=[]
+for k in lexer.lex_range(src,t.span.lo,t.span.hi).toks{
+if k.kind=="Newline"or k.kind=="Eof"or k.kind=="Doc"{
+continue
+}
+var text=src.byte_slice(k.lo,k.hi)
+if k.kind=="Ident"{
+match generics.index_of(text){
+some(n)=>text="#{n}"
+none=>names.push(text)
+}
+}
+parts.push(text)
+}
+parts.join(" ")
 }
 fn function(src:Str,f:ast.FnDecl,public:Bool,extern_:Bool)->Entry{
 var out=blank(public)
@@ -115,6 +189,19 @@ none=>""
 }
 clauses(src,en.cond,params,binding,mut out.ensures_)
 }
+let generics=f.generics.map(|g|g.name.name)
+var about=["[{generics.len()}]"]
+for p in f.params{
+match p.ty{
+some(t)=>about.push(type_text(src,t,generics,mut out.type_names))
+none=>about.push("self")
+}
+}
+match f.ret{
+some(t)=>about.push("-> {type_text(src, t, generics, mut out.type_names)}")
+none=>{}
+}
+out.types=about.join(", ")
 for x in f.effects{
 if x.name=="unsafe"or x.name=="ffi"{
 out.effects.push(x.name)
@@ -139,17 +226,43 @@ v==ast.Vis.Pub
 fn text_of(src:Str,t:ast.Type)->Str{
 src.byte_slice(t.span.lo,t.span.hi)
 }
+// `m.Show[Int]` is the trait `Show`.
+fn trait_name(written:Str)->Str{
+var head=written
+match head.find("["){
+some(k)=>head=head.byte_slice(0,k)
+none=>{}
+}
+let parts=head.split(".")
+parts[parts.len()-1].trim()
+}
 fn collect(mut book:Book,module:Str,src:Str,items:List[ast.Item]){
 for item in items{
 match item.kind{
-Fn(f)=>record(mut book,"{module}: fn {f.name.name}",function(src,f,public(item.vis),false))
+Fn(f)=>{
+define(mut book,src,f.name.name,item.span)
+record(mut book,"{module}: fn {f.name.name}",function(src,f,public(item.vis),false))
+}
+Const(c)=>define(mut book,src,c.name.name,item.span)
+TypeAlias(a)=>define(mut book,src,a.name.name,item.span)
+Enum(d)=>define(mut book,src,d.name.name,item.span)
 Struct(s)=>{
+define(mut book,src,s.name.name,item.span)
 var e=blank(public(item.vis))
 let fields=s.fields.map(|x|x.name.name)
 for inv in s.invariants{
 // A field named in an invariant is that field: it is not a parameter to be renumbered.
 clauses(src,inv,[],"",mut e.invariants)
 }
+let generics=s.generics.map(|g|g.name.name)
+var about:List[Str]=[]
+for f in s.fields{
+if e.invariants.any(|c|c.names.contains(f.name.name)){
+about.push("{f.name.name}: {type_text(src, f.ty, generics, mut e.type_names)}")
+}
+}
+about.sort()
+e.types=about.join(", ")
 if not fields.is_empty()or not s.invariants.is_empty(){
 record(mut book,"{module}: struct {s.name.name}",e)
 }
@@ -159,20 +272,39 @@ let head=match im.trait_{
 some(t)=>"impl {text_of(src, t)} for {text_of(src, im.target)}"
 none=>"impl {text_of(src, im.target)}"
 }
+match im.trait_{
+some(t)=>{
+var e=blank(true)
+e.trait_=trait_name(text_of(src,t))
+record(mut book,"{module}: {head}",e)
+}
+none=>{}
+}
 for it in im.items{
 match it.kind{
-Fn(f)=>record(mut book,"{module}: {head}.{f.name.name}",function(src,f,public(it.vis)or im.trait_.is_some(),false))
+Fn(f)=>{
+define(mut book,src,f.name.name,it.span)
+record(mut book,"{module}: {head}.{f.name.name}",function(src,f,public(it.vis)or im.trait_.is_some(),false))
+}
 _=>{}
 }
 }
 }
 Trait(t)=>{
+var has=book.traits.get(t.name.name).unwrap_or(false)
 for it in t.items{
 match it.kind{
-Fn(f)=>record(mut book,"{module}: trait {t.name.name}.{f.name.name}",function(src,f,public(item.vis),false))
+Fn(f)=>{
+if f.body.is_some(){
+define(mut book,src,f.name.name,it.span)
+}
+has=has or not f.reqs.is_empty()or not f.ens.is_empty()
+record(mut book,"{module}: trait {t.name.name}.{f.name.name}",function(src,f,public(item.vis),false))
+}
 _=>{}
 }
 }
+let _p=book.traits.insert(t.name.name,has)
 }
 Extern(x)=>{
 for it in x.items{
@@ -191,7 +323,7 @@ io.eprint("error: {why}")
 proc.quit(2)
 }
 fn read(dir:Str)->Book!fs!io!unsafe!ffi{
-var book=Book{keys:[],entries:Map.new()}
+var book=Book{keys:[],entries:Map.new(),defs:Map.new(),traits:Map.new()}
 if not fs.exists("{dir}/siq.toml"){
 stop("no `siq.toml` in `{dir}`: name the directory of a package")
 return book
@@ -235,15 +367,54 @@ err(e)=>stop("`{path}` does not parse ({e}); `siq check` says where")
 book
 }
 // The clauses of `a` that `b` does not have, counted: a clause written twice is two.
-fn lost(a:List[(Str,Str)],b:List[(Str,Str)])->List[Str]{
-var rest=b.map(|c|c.0)
+fn lost(a:List[Clause],b:List[Clause])->List[Str]{
+var rest=b.map(|c|c.key)
 var out:List[Str]=[]
 for c in a{
-match rest.index_of(c.0){
+match rest.index_of(c.key){
 some(k)=>{
 let _x=rest.remove(k)
 }
-none=>out.push(c.1)
+none=>out.push(c.shown)
+}
+}
+out
+}
+// Every name of the package that `names` reads, at any depth.
+fn reached(book:Book,names:List[Str])->List[Str]{
+var out:List[Str]=[]
+var seen:Map[Str,Bool]=Map.new()
+var todo=names
+var i=0
+while i<todo.len(){
+let n=todo[i]
+i+=1
+if seen.contains(n){
+continue
+}
+let _p=seen.insert(n,true)
+for d in book.defs.get(n).unwrap_or([]){
+for m in d.names{
+todo.push(m)
+}
+}
+if book.defs.contains(n){
+out.push(n)
+}
+}
+out
+}
+fn meaning(book:Book,name:Str)->Str{
+var all=book.defs.get(name).unwrap_or([]).map(|d|d.text)
+all.sort()
+all.join(" | ")
+}
+// The names that `names` reads in either version and that do not mean the same in both.
+fn moved(old:Book,new:Book,was:List[Str],now:List[Str])->List[Str]{
+var out:List[Str]=[]
+for n in reached(old,was)+reached(new,now){
+if not out.contains("`{n}`")and meaning(old,n)!=meaning(new,n){
+out.push("`{n}`")
 }
 }
 out
@@ -253,7 +424,7 @@ weaker:List[Str]
 other:List[Str]
 }
 // `breaks` is whether adding one of the kind takes something from the callers (`requires`).
-fn compare(mut r:Report,key:Str,kind:Str,old:List[(Str,Str)],new:List[(Str,Str)],breaks:Bool){
+fn compare(mut r:Report,key:Str,kind:Str,old:List[Clause],new:List[Clause],breaks:Bool){
 let gone=lost(old,new)
 let came=lost(new,old)
 if gone.len()==1 and came.len()==1{
@@ -272,6 +443,20 @@ r.other.push("{key}: `{kind} {c}` added")
 }
 }
 }
+// The clauses written the same in both versions that read something that changed.
+fn reread(mut r:Report,key:Str,kind:Str,was:List[Clause],now:List[Clause],old:Book,new:Book){
+for c in was{
+for d in now{
+if c.key==d.key{
+let other=moved(old,new,c.names,d.names)
+if not other.is_empty(){
+r.weaker.push("{key}: `{kind} {c.shown}` reads {other.join(", ")}, which changed (not decided)")
+}
+break
+}
+}
+}
+}
 fn diff(old:Book,new:Book)->Report{
 var r=Report{weaker:[],other:[]}
 for key in old.keys{
@@ -281,21 +466,48 @@ some(now)=>{
 compare(mut r,key,"requires",was.requires_,now.requires_,true)
 compare(mut r,key,"ensures",was.ensures_,now.ensures_,false)
 compare(mut r,key,"invariant",was.invariants,now.invariants,false)
+reread(mut r,key,"requires",was.requires_,now.requires_,old,new)
+reread(mut r,key,"ensures",was.ensures_,now.ensures_,old,new)
+reread(mut r,key,"invariant",was.invariants,now.invariants,old,new)
+let any=not(was.requires_.is_empty()and was.ensures_.is_empty()and was.invariants.is_empty())
+if any{
+if was.types!=now.types{
+r.weaker.push("{key}: the types its contracts are about changed from `{was.types}` to `{now.types}` (not decided)")
+}else{
+let other=moved(old,new,was.type_names,now.type_names)
+if not other.is_empty(){
+r.weaker.push("{key}: a type its contracts are about reads {other.join(", ")}, which changed (not decided)")
+}
+}
+}
 }
 none=>{
+if was.trait_!=""{
+// Without the `impl`, what the trait promises is no longer promised for this type.
+match old.traits.get(was.trait_){
+some(promises)=>if promises{
+r.weaker.push("{key}: the implementation is gone, and with it what the trait promises for the type")
+}else{
+r.other.push("{key}: the implementation is gone")
+}
+none=>r.weaker.push("{key}: the implementation is gone, of a trait this package does not declare (not decided what it promised)")
+}
+}
 var said:List[Str]=[]
 for c in was.requires_{
-said.push("`requires {c.1}`")
+said.push("`requires {c.shown}`")
 }
 for c in was.ensures_{
-said.push("`ensures {c.1}`")
+said.push("`ensures {c.shown}`")
 }
 for c in was.invariants{
-said.push("`invariant {c.1}`")
+said.push("`invariant {c.shown}`")
 }
 if not said.is_empty(){
 if was.public{
 r.weaker.push("{key}: public and gone, with {said.join(", ")}")
+}else if was.extern_{
+r.weaker.push("{key}: `extern` gone, with {said.join(", ")} (renamed or replaced: not decided)")
 }else{
 r.other.push("{key}: private and gone (or renamed), with {said.join(", ")}")
 }
@@ -310,13 +522,13 @@ some(e)=>e
 none=>{
 // (no caller of the old version: a `requires` of a new function takes nothing from anybody)
 for c in now.requires_{
-r.other.push("{key}: `requires {c.1}` added")
+r.other.push("{key}: `requires {c.shown}` added")
 }
 for c in now.ensures_{
-r.other.push("{key}: `ensures {c.1}` added")
+r.other.push("{key}: `ensures {c.shown}` added")
 }
 for c in now.invariants{
-r.other.push("{key}: `invariant {c.1}` added")
+r.other.push("{key}: `invariant {c.shown}` added")
 }
 blank(false)
 }
@@ -325,7 +537,8 @@ if now.extern_ and not was.extern_{
 r.weaker.push("{key}: new `extern` (nothing proves what foreign code does)")
 }
 for x in now.effects{
-if not was.effects.contains(x)and not now.extern_{
+// (a new `extern` is reported as one; one that was there may not take on more)
+if not was.effects.contains(x)and(was.extern_ or not now.extern_){
 r.weaker.push("{key}: new `!{x}`")
 }
 }

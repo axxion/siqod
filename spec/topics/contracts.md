@@ -26,7 +26,7 @@ print(clamp(15, 0, 10))
 
 ## Two versions
 
-`siq semver --contracts OLD_DIR [NEW_DIR]` compares two packages' clauses (split at `and`; layout, order and parameter names do not count). Exit 1: an `ensures`, `invariant` or `requires` removed or changed, a `requires` added, new `extern`, `!unsafe`, `!ffi` or `unsafe` block, or a public function gone with its contracts. Exit 2: a version unreadable.
+`siq semver --contracts OLD_DIR [NEW_DIR]` compares two packages' clauses (split at `and`; names, order, layout ignored). Exit 1: a clause removed or changed, a `requires` added, new `extern`/`!unsafe`/`!ffi`/`unsafe`, a public function, `extern` or `impl` gone, or a function, constant or type of the package a clause reads changed (not decided). Exit 2: unreadable.
 
 ## Where a contract holds
 
