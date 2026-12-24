@@ -21,6 +21,8 @@ span:ast.Span
 name:Str
 idx:List[Int]
 }
+// No local is reached (`Checker.reaches`).
+const NO_REACH=1000000000
 struct Checker{
 uses:Map[Int,resolver.Def]
 rlocals:List[resolver.Local]
@@ -55,8 +57,9 @@ next_scope:Bool
 tied_caps:List[Int]
 tied_closures:Map[Int,Int]
 tied_locals:Map[Int,Int]
-// Locals bound to a closure that holds what it can store into (a `Shared` of handles, a `var` of them).
-storing:Map[Int,Bool]
+// For a local that may hold something a scope's handle can be put into, made before it (an alias of an outer scope, `Shared` or
+// channel, or a closure that stores into one): the earliest such local (in declaration order; -1: `self`).
+reaches:Map[Int,Int]
 // The `let` locals whose value was made with nothing of a scope in it, with the `mark` of the scope it was so for (`free`).
 free_locals:Map[Int,Int]
 // Whether the body of a scope being checked hands out, by `return` or `?`, something of the scope; and what the last body did.
@@ -257,6 +260,64 @@ return true
 }
 }
 false
+}
+// Whether a value of `t` holds a function that takes a scope or a task handle.
+fn takes_tied(cx:tyctx.Cx,t:types.Ty,mut seen:List[Int])->Bool{
+match t{
+TFn(params,ret,_)=>{
+for p in params{
+var a:List[Int]=[]
+if is_tied(cx,p,mut a){
+return true
+}
+}
+takes_tied(cx,ret,mut seen)
+}
+TBuiltin(_,ts)=>ts.any(|x|takes_tied(cx,x,mut seen))
+TTuple(ts)=>ts.any(|x|takes_tied(cx,x,mut seen))
+TAdt(id,ts)=>{
+if ts.any(|x|takes_tied(cx,x,mut seen)){
+return true
+}
+if seen.contains(id){
+return false
+}
+seen.push(id)
+match cx.adts[id].kind{
+StructKind(fields)=>fields.any(|f|takes_tied(cx,f.ty,mut seen))
+EnumKind(vs)=>vs.any(|v|v.fields.any(|f|takes_tied(cx,f.ty,mut seen)))
+}
+}
+_=>false
+}
+}
+// Whether a value of `t` holds a scope (`task.Scope`, `task.FailScope`), or is a `dyn` value, whose methods are not seen here:
+// a task can be started on it, or a handle given to it, through a borrow.
+fn holds_scope(cx:tyctx.Cx,t:types.Ty,mut seen:List[Int])->Bool{
+match t{
+TDyn(_)=>true
+TBuiltin(_,ts)=>ts.any(|x|holds_scope(cx,x,mut seen))
+TTuple(ts)=>ts.any(|x|holds_scope(cx,x,mut seen))
+TFn(_,ret,_)=>holds_scope(cx,ret,mut seen)
+TAdt(id,ts)=>{
+let n=cx.adts[id].name
+if n=="task.Scope"or n=="task.FailScope"{
+return true
+}
+if ts.any(|x|holds_scope(cx,x,mut seen)){
+return true
+}
+if seen.contains(id){
+return false
+}
+seen.push(id)
+match cx.adts[id].kind{
+StructKind(fields)=>fields.any(|f|holds_scope(cx,f.ty,mut seen))
+EnumKind(vs)=>vs.any(|v|v.fields.any(|f|holds_scope(cx,f.ty,mut seen)))
+}
+}
+_=>false
+}
 }
 // Whether a function that only borrows a value of `t` can still put something into it for others to see: it holds a `Shared`, an
 // `Atomic`, a `Ref` or a channel.
@@ -751,10 +812,11 @@ Bind(id)=>{
 match self.local(id.span.lo){
 some(l)=>{
 self.note_tied(l,init)
-if not self.scopes.is_empty(){
-let mark=self.scopes[self.scopes.len()-1]
+// The outermost scope for which the value is free: it is then free for every scope inside that one too.
+for mark in self.scopes{
 if self.free(init,mark){
 let _f=self.free_locals.insert(l,mark)
+break
 }
 }
 }
@@ -810,10 +872,10 @@ self.assigned(p,value)
 }
 }
 _=>{
-if not self.scopes.is_empty(){
-let mark=self.scopes[self.scopes.len()-1]
+for mark in self.scopes{
 if self.outside(place,mark)and self.leaves(value,mark){
 self.escape_error(value.span,"assigning this to a variable outside the scope")
+break
 }
 }
 match self.local(place.span.lo){
@@ -1629,34 +1691,9 @@ ExprStmt(e)=>self.carries(e,mark)
 _=>false
 }
 }
-// Whether a closure written here holds, from outside itself, something a scope's handle could be put into through it.
-fn stores(self,e:ast.Expr)->Bool{
-match e.kind{
-Closure{body,..}=>ast.walk(body,[]).any(|x|match x.kind{
-Ident(_)=>match self.local(x.span.lo){
-some(l)=>self.rlocals[l].lo<e.span.lo and(self.can_keep(x)or self.rlocals[l].mutable and self.holds_tied(x))
-none=>false
-}
-_=>false
-})
-_=>false
-}
-}
-// Whether the type of `e` can be stored into through a borrow: a shared cell or a channel of what holds a handle or a function.
-fn can_keep(self,e:ast.Expr)->Bool{
-match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
-some(t)=>{
-var seen:List[Int]=[]
-keeps_type(self.cx,t,mut seen)
-}
-none=>false
-}
-}
 // Remembers that local `l` holds a closure over a scope or a handle, when `value` does.
 fn note_tied(mut self,l:Int,value:ast.Expr){
-if self.stores(value){
-let _s=self.storing.insert(l,true)
-}
+self.note_reach(l,value)
 let latest=self.latest_of(value)
 if latest>=0{
 self.tie(l,latest)
@@ -1684,40 +1721,47 @@ let _p=self.tied_locals.insert(l,latest)
 // The names a pattern binds hold what the value matched holds.
 fn note_pat(mut self,p:ast.Pat,value:ast.Expr){
 let latest=self.latest_of(value)
-if latest>=0{
-self.tie_pat(p,latest)
+let at=self.reach(value)
+if latest>=0 or at<NO_REACH{
+self.tie_pat(p,latest,at)
 }
 }
-fn tie_pat(mut self,p:ast.Pat,latest:Int){
+fn tie_pat(mut self,p:ast.Pat,latest:Int,at:Int){
 match p.kind{
 Bind(id)=>{
 match self.local(id.span.lo){
-some(l)=>self.tie(l,latest)
+some(l)=>{
+self.tie(l,latest)
+self.alias(l,at)
+}
 none=>{}
 }
 }
 Tuple(ps)=>{
 for x in ps{
-self.tie_pat(x,latest)
+self.tie_pat(x,latest,at)
 }
 }
 Variant{args,..}=>{
 for x in args{
-self.tie_pat(x,latest)
+self.tie_pat(x,latest,at)
 }
 }
 Or(ps)=>{
 for x in ps{
-self.tie_pat(x,latest)
+self.tie_pat(x,latest,at)
 }
 }
 Struct{fields,..}=>{
 for f in fields{
 match f.1{
-some(x)=>self.tie_pat(x,latest)
+some(x)=>self.tie_pat(x,latest,at)
 none=>{
 match self.local(f.0.span.lo){
-some(l)=>self.tie(l,latest)
+some(l)=>{
+self.tie(l,latest)
+self.alias(l,at)
+}
 none=>{}
 }
 }
@@ -1730,13 +1774,18 @@ _=>{}
 // A closure put into a value by a method or a `mut` argument (`fs.push(|| ..)`, `cell.set(..)`) is held by that local from then on.
 fn note_filled(mut self,args:List[ast.Arg],has_receiver:Bool,recv:ast.Expr,recv_mode:ast.ParamMode,callee:ast.Expr){
 var latest=-1
+var reached=NO_REACH
 for a in args{
 let at=self.latest_of(a.expr)
 if at>latest{
 latest=at
 }
+let r=self.reach(a.expr)
+if r<reached{
+reached=r
 }
-if latest<0{
+}
+if latest<0 and reached==NO_REACH{
 return
 }
 var into:List[ast.Expr]=[]
@@ -1758,6 +1807,7 @@ match self.place_in(x,true){
 some(p)=>{
 if p.root>=0{
 self.tie(p.root,latest)
+self.alias(p.root,reached)
 }
 }
 none=>{}
@@ -1821,15 +1871,24 @@ fn is_scope_call(self,callee:ast.Expr)->Bool{
 // Inside the body of a scope: nothing that belongs to it goes into what is outside (a method that changes or sends into an outer
 // value, a `mut` argument, `task.start`, a task of an outer scope).
 fn check_call_escape(mut self,callee:ast.Expr,args:List[ast.Arg],has_receiver:Bool,recv:ast.Expr,recv_mode:ast.ParamMode){
-if self.scopes.is_empty(){
+// Every scope around the call, not only the innermost: a task of the outermost can be given a handle of one between them.
+for mark in self.scopes{
+if self.escapes_call(mark,callee,args,has_receiver,recv,recv_mode){
 return
 }
-let mark=self.scopes[self.scopes.len()-1]
+}
+}
+// Whether the call gives something of the scope opened at `mark` to what is outside it; it is reported when it does.
+fn escapes_call(mut self,mark:Int,callee:ast.Expr,args:List[ast.Arg],has_receiver:Bool,recv:ast.Expr,recv_mode:ast.ParamMode)->Bool{
 var out=false
 match callee.kind{
 Field{base,name}=>{
 if recv_mode==ast.ParamMode.Mut or["send","try_send","post","set","lock","update","update_owned","modify","spawn","submit"].contains(name.name){
 out=(has_receiver and self.outside(recv,mark))or(not has_receiver and self.outside(base,mark))
+// A local of the inside can be another name for an outer scope, `Shared` or channel.
+if not out and recv_mode!=ast.ParamMode.Mut{
+out=self.keeps(if has_receiver{recv}else{base},mark)
+}
 }
 }
 _=>{}
@@ -1845,26 +1904,22 @@ out=true
 }
 }
 if not out{
-self.check_shared_args(callee,args,has_receiver,recv,mark)
-return
+return self.check_shared_args(callee,args,has_receiver,recv,mark)
 }
 for a in args{
 if a.mode!=ast.ParamMode.Mut and self.leaves(a.expr,mark){
 self.escape_error(a.expr.span,"passing this to what is outside the scope")
-return
+return true
 }
 }
+false
 }
 // A function or method that is given both something that belongs to the scope and something from outside that it can store into
-// while only borrowing it (a `Shared`, a channel, a struct that holds one, a scope around this one).
-fn check_shared_args(mut self,callee:ast.Expr,args:List[ast.Arg],has_receiver:Bool,recv:ast.Expr,mark:Int){
+// while only borrowing it (a `Shared`, a channel, a struct that holds one, a scope around this one, a closure that stores into one).
+fn check_shared_args(mut self,callee:ast.Expr,args:List[ast.Arg],has_receiver:Bool,recv:ast.Expr,mark:Int)->Bool{
 var given=args.map(|a|a.expr)
 if has_receiver{
 given.push(recv)
-}
-// A closure from outside that stores what it is given.
-if self.storing_outside(callee,mark){
-given.push(callee)
 }
 for i in 0..given.len(){
 if not self.keeps(given[i],mark){
@@ -1873,44 +1928,120 @@ continue
 for j in 0..given.len(){
 if i!=j and self.leaves(given[j],mark){
 self.escape_error(given[j].span,"passing this along with what can store it outside the scope")
-return
-}
-}
-}
-}
-fn storing_outside(self,e:ast.Expr,mark:Int)->Bool{
-match e.kind{
-Ident(_)=>match self.local(e.span.lo){
-some(l)=>self.storing.contains(l)and self.declared_before(l,mark)
-none=>false
-}
-_=>false
-}
-}
-// Whether `e` is from outside the scope and can be stored into through a borrow.
-fn keeps(self,e:ast.Expr,mark:Int)->Bool{
-if self.storing_outside(e,mark){
 return true
 }
-let t=match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
-some(t)=>t
-none=>return false
 }
-let scope=match t{
-TAdt(id,_)=>self.cx.adts[id].name=="task.Scope"or self.cx.adts[id].name=="task.FailScope"
-_=>false
+// A closure that holds something of the scope and is given what can keep it.
+if not has_receiver and self.carries(callee,mark){
+self.escape_error(callee.span,"calling this with what can store it outside the scope")
+return true
 }
-if not scope and not self.can_keep(e){
+}
+// A closure that stores what it is given, wherever it is kept (a variable, a field, a list).
+if not has_receiver and self.keeps(callee,mark){
+for x in given{
+if self.leaves(x,mark){
+self.escape_error(x.span,"passing this along with what can store it outside the scope")
+return true
+}
+}
+}
+false
+}
+// Whether `e` is, or can hold, something from outside the scope that can be stored into through a borrow: a value of a sink type, or
+// a function that can be given a scope or a handle (one that takes neither cannot keep what is passed beside it).
+fn keeps(self,e:ast.Expr,mark:Int)->Bool{
+if not self.is_sink(e){
+let takes=match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>{
+var seen:List[Int]=[]
+takes_tied(self.cx,t,mut seen)
+}
+none=>true
+}
+if not takes{
 return false
 }
-ast.walk(e,[]).any(|x|match x.kind{
-Ident(_)=>match self.local(x.span.lo){
-some(l)=>self.declared_before(l,mark)
+}
+self.reach(e)<mark
+}
+// Whether the type of `e` is one that a handle or a scope can be put into or spawned on through a borrow of it.
+fn is_sink(self,e:ast.Expr)->Bool{
+match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>{
+var seen:List[Int]=[]
+var again:List[Int]=[]
+holds_scope(self.cx,t,mut seen)or keeps_type(self.cx,t,mut again)
+}
 none=>false
 }
-SelfValue=>true
-_=>false
-})
+}
+// The earliest local (in declaration order; -1: `self`) that the value of `e` may hold and that can be stored into: of the
+// locals written in `e` and made before it, one of a sink type, what they reach, and what a closure written here may change.
+fn reach(self,e:ast.Expr)->Int{
+var at=NO_REACH
+if not self.is_sink(e)and not self.may_hold(e){
+return at
+}
+for x in ast.walk(e,[]){
+match x.kind{
+Ident(_)=>match self.local(x.span.lo){
+some(l)=>{
+if self.rlocals[l].lo<=e.span.lo{
+let sink=self.is_sink(x)
+if sink{
+let d=self.declared.get(l).unwrap_or(NO_REACH)
+if d<at{
+at=d
+}
+}
+if sink or self.may_hold(x){
+let r=self.reaches.get(l).unwrap_or(NO_REACH)
+if r<at{
+at=r
+}
+}
+}
+}
+none=>{}
+}
+SelfValue=>{
+if self.is_sink(x){
+at=-1
+}
+}
+Closure{body,..}=>{
+for y in ast.walk(body,[]){
+match y.kind{
+Ident(_)=>match self.local(y.span.lo){
+some(l)=>{
+if self.rlocals[l].lo<x.span.lo and self.rlocals[l].mutable and self.holds_tied(y){
+let d=self.declared.get(l).unwrap_or(NO_REACH)
+if d<at{
+at=d
+}
+}
+}
+none=>{}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+at
+}
+// Local `l` may hold what `value` reaches.
+fn note_reach(mut self,l:Int,value:ast.Expr){
+let at=self.reach(value)
+self.alias(l,at)
+}
+fn alias(mut self,l:Int,at:Int){
+if at<self.reaches.get(l).unwrap_or(NO_REACH){
+let _p=self.reaches.insert(l,at)
+}
 }
 fn func(mut self,f:ast.FnDecl){
 let b=match f.body{
@@ -1920,7 +2051,7 @@ none=>return
 self.moved=Map.new()
 self.tied_closures=Map.new()
 self.tied_locals=Map.new()
-self.storing=Map.new()
+self.reaches=Map.new()
 self.free_locals=Map.new()
 self.self_mutable=false
 self.borrowed=[]
@@ -1955,7 +2086,7 @@ self.block(b)
 }
 /// The findings of ownership checking over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
-var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[],second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new(),storing:Map.new()}
+var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[],second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new(),reaches:Map.new()}
 for i in 0..nuser{
 match ck.cx.items[i].kind{
 Fn(f)=>c.func(f)
@@ -1979,6 +2110,7 @@ Test(t)=>{
 c.moved=Map.new()
 c.tied_closures=Map.new()
 c.tied_locals=Map.new()
+c.reaches=Map.new()
 c.free_locals=Map.new()
 c.drop_tail(t.body)
 c.self_mutable=false

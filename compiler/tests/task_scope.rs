@@ -222,3 +222,34 @@ fn a_closure_from_outside_does_not_store_what_it_is_given() {
         "7\n2\n",
     );
 }
+
+/// What can be stored into is followed through names, values and closures, and every scope around a call counts, not only the innermost.
+#[test]
+fn a_handle_cannot_leave_through_another_name_or_a_kept_closure() {
+    let cell = "    let cell: Shared[List[task.Handle[Int]]] = Shared.new([])\n";
+    let keep = "|h: task.Handle[Int]| cell.lock(|mut v| v.push(h))";
+    let k = "struct K {\n    f: |task.Handle[Int]| -> ()\n}\n";
+    let in_scope = |body: &str| format!("    task.scope(|s| {{\n{body}    }})\n}}\n");
+    refused("a closure in a field", &format!("{k}fn main() {{\n{cell}    let k = K {{ f: {keep} }}\n{}", in_scope("        (k.f)(s.spawn(|| 1))\n")));
+    refused("a closure in a list", &format!("fn main() {{\n{cell}    let fs = [{keep}]\n{}", in_scope("        fs[0](s.spawn(|| 1))\n")));
+    refused(
+        "a closure made by a function, taken from a list",
+        &format!("fn mk(c: Shared[List[task.Handle[Int]]]) -> |task.Handle[Int]| -> () {{\n    |h| c.lock(|mut v| v.push(h))\n}}\nfn main() {{\n{cell}    let ks = [mk(cell)]\n{}", in_scope("        for f in ks {\n            f(s.spawn(|| 1))\n        }\n")),
+    );
+    refused("another name for an outer Shared", &format!("fn main() {{\n{cell}{}", in_scope("        let c2 = cell\n        let h = s.spawn(|| 1)\n        c2.lock(|mut v| v.push(h))\n")));
+    let two = |body: &str| format!("struct W {{\n    s: task.Scope\n}}\nfn main() {{\n    task.scope(|s| {{\n        task.scope(|t| {{\n            let h = t.spawn(|| 1)\n{body}        }})\n    }})\n}}\n");
+    refused("another name for an outer scope", &two("            let s2 = s\n            s2.spawn(|| h.join())\n"));
+    refused("an outer scope in a struct", &two("            let w = W { s: s }\n            w.s.spawn(|| h.join())\n"));
+    refused("an outer scope bound by a match", &two("            match some(s) {\n                some(x) => {\n                    let _a = x.spawn(|| h.join())\n                }\n                none => {}\n            }\n"));
+    refused("an outer scope given to a closure", &two("            let go = |x: task.Scope| {\n                let _a = x.spawn(|| h.join())\n            }\n            go(s)\n"));
+    refused("an outer scope given by a closure", &two("            let g = || s\n            let _a = g().spawn(|| h.join())\n"));
+    refused(
+        "a task of the outermost scope given a handle of the middle one",
+        "fn main() {\n    task.scope(|o| {\n        task.scope(|m| {\n            let h = m.spawn(|| 1)\n            task.scope(|_i| {\n                let _a = o.spawn(|| h.join())\n            })\n        })\n    })\n}\n",
+    );
+    accepted(
+        "another name for a scope or a Shared of the same scope, a copy of an outer list",
+        "fn main() {\n    let hits: Shared[Int] = Shared.new(0)\n    var outer: List[Int] = [1]\n    task.scope(|s| {\n        let cell: Shared[List[task.Handle[Int]]] = Shared.new([])\n        let s2 = s\n        let c2 = cell\n        let h = s2.spawn(|| 2)\n        c2.lock(|mut v| v.push(h))\n        let keep = |x: task.Handle[Int]| cell.lock(|mut v| v.push(x))\n        keep(s.spawn(|| 3))\n        var copy = outer\n        copy.push(h.join())\n        let total = hits\n        task.scope(|t| {\n            let a = t.spawn(|| 4)\n            total.set(a.join())\n        })\n        print(copy)\n    })\n    print(hits.get() + outer.len())\n}\n",
+        "[1, 2]\n5\n",
+    );
+}
