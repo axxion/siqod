@@ -1,12 +1,16 @@
 // `siq semver --contracts OLD [NEW]`: what two versions of a package promise. Every `requires`, `ensures` and `invariant` removed or
 // added (a changed one is both), and new `unsafe` and `extern`. The exit status is 1 when a guarantee got weaker, 2 when a version
 // cannot be read (a file left out would pass the check without having been looked at).
-// A clause written the same may still say something else: a function or constant of the package that it reads changed, or a type
-// it is about did. That is reported as changed, not decided. What it reads in the library or a dependency is not looked at.
+// A clause written the same may still say something else: a function or constant of the package or of a dependency that it reads
+// changed, an import it goes through names another module, or a type it is about did. That is reported as changed, not decided.
+// So is a clause that reads a dependency whose text cannot be read, or whose old text cannot be known: it is not what the old
+// `siq.lock` records, or it lies outside the old directory with no record. Dependencies are found on disk and nothing is written.
+// The library is not compared, and the output says so: both versions are read with the library of the running compiler.
 use std.fs
 use std.io
 use pkg.ast
 use pkg.lexer
+use pkg.lockfile
 use pkg.manifest
 use pkg.parser
 use pkg.proc
@@ -45,6 +49,17 @@ entries:Map[Str,Entry]
 defs:Map[Str,List[Def]]
 // The traits the package declares, with whether one of their methods has a clause.
 traits:Map[Str,Bool]
+// Every `use`: the name it binds, the module it is in (`dep:NAME/path` for one of a dependency) and the path.
+uses:List[(Str,Str,Str)]
+// The direct dependencies of the package.
+deps:List[Str]
+// Why a dependency could not be compared.
+unread:List[Str]
+// Why what a dependency has on disk may not be what this version was written against (it matters for the old one).
+doubts:List[Str]
+}
+fn empty_book()->Book{
+Book{keys:[],entries:Map.new(),defs:Map.new(),traits:Map.new(),uses:[],deps:[],unread:[],doubts:[]}
 }
 fn record(mut book:Book,key:Str,e:Entry){
 match book.entries.get(key){
@@ -190,18 +205,26 @@ none=>""
 clauses(src,en.cond,params,binding,mut out.ensures_)
 }
 let generics=f.generics.map(|g|g.name.name)
-var about=["[{generics.len()}]"]
+for g in f.generics{
+for b in g.bounds{
+let _t=type_text(src,b,generics,mut out.type_names)
+}
+}
+var about:List[Str]=[]
 for p in f.params{
 match p.ty{
 some(t)=>about.push(type_text(src,t,generics,mut out.type_names))
 none=>about.push("self")
 }
 }
+var result=""
 match f.ret{
-some(t)=>about.push("-> {type_text(src, t, generics, mut out.type_names)}")
+some(t)=>result=" -> {type_text(src, t, generics, mut out.type_names)}"
 none=>{}
 }
-out.types=about.join(", ")
+let count=generics.len()
+let many=if count==0{""}else if count==1{"1 type parameter, "}else{"{count} type parameters, "}
+out.types="{many}({about.join(", ")}){result}"
 for x in f.effects{
 if x.name=="unsafe"or x.name=="ffi"{
 out.effects.push(x.name)
@@ -239,6 +262,16 @@ parts[parts.len()-1].trim()
 fn collect(mut book:Book,module:Str,src:Str,items:List[ast.Item]){
 for item in items{
 match item.kind{
+Use(u)=>{
+let path=u.path.map(|p|p.name)
+if not path.is_empty(){
+let bound=match u.alias{
+some(a)=>a.name
+none=>path[path.len()-1]
+}
+book.uses.push((bound,module,path.join(".")))
+}
+}
 Fn(f)=>{
 define(mut book,src,f.name.name,item.span)
 record(mut book,"{module}: fn {f.name.name}",function(src,f,public(item.vis),false))
@@ -322,8 +355,141 @@ fn stop(why:Str)!io!unsafe!ffi{
 io.eprint("error: {why}")
 proc.quit(2)
 }
-fn read(dir:Str)->Book!fs!io!unsafe!ffi{
-var book=Book{keys:[],entries:Map.new(),defs:Map.new(),traits:Map.new()}
+// A name bound by `use` means its path; when modules bind one name to different paths, which module binds which.
+fn bind_uses(mut book:Book){
+var names:List[Str]=[]
+for u in book.uses{
+if not names.contains(u.0){
+names.push(u.0)
+}
+}
+for n in names{
+var paths:List[Str]=[]
+var per_module:List[Str]=[]
+for u in book.uses{
+if u.0==n{
+if not paths.contains(u.2){
+paths.push(u.2)
+}
+per_module.push("{u.1}={u.2}")
+}
+}
+let said=if paths.len()==1{paths}else{per_module.sorted().unique()}
+var all:List[Def]=book.defs.get(n).unwrap_or([])
+all.push(Def{text:"use {said.join(" ")}",names:[]})
+let _p=book.defs.insert(n,all)
+}
+}
+// The names of `path` with `.` and `..` resolved by the text; an absolute path keeps its first name, `""` or a drive.
+fn segments(path:Str)->List[Str]{
+var out:List[Str]=[]
+var first=true
+for p in path.replace("\\","/").split("/"){
+if p=="."or(p==""and not first){
+}else if p==".."and not out.is_empty()and out[out.len()-1]!=".."{
+let _gone=out.pop()
+}else{
+out.push(p)
+}
+first=false
+}
+out
+}
+fn absolute(path:List[Str])->Bool{
+not path.is_empty()and(path[0]==""or path[0].ends_with(":"))
+}
+// Whether `dir` lies in the directory `root`, by the text of both.
+fn within(root:Str,dir:Str)->Bool{
+let a=segments(root)
+let b=segments(dir)
+if absolute(a)!=absolute(b)or b.len()<a.len(){
+return false
+}
+for k in 0..b.len(){
+if k<a.len(){
+if a[k]!=b[k]{
+return false
+}
+}else if b[k]==".."{
+return false
+}
+}
+true
+}
+// The definitions of one dependency, added to those the clauses may read. Its own contracts are not the package's.
+fn read_dep(mut book:Book,p:manifest.Package)!fs{
+let name=p.manifest.name
+let files=manifest.sources(p)
+if files.is_empty(){
+book.unread.push("`{name}` has no source")
+}
+let under="{p.root}/src/"
+for path in files{
+let src=match srcread.text(path){
+ok(t)=>t
+err(e)=>{
+book.unread.push("cannot read `{path}`: {e}")
+continue
+}
+}
+let rel=path.byte_slice(under.byte_len(),path.byte_len())
+match parser.parse_module(src){
+ok(m)=>{
+var other=empty_book()
+other.defs=book.defs
+other.uses=book.uses
+collect(mut other,"dep:{name}/{rel.byte_slice(0, rel.byte_len() - 3)}",src,m.items)
+book.defs=other.defs
+book.uses=other.uses
+}
+err(e)=>book.unread.push("`{path}` does not parse ({e})")
+}
+}
+}
+fn read_deps(mut book:Book,root:manifest.Package)!fs!net{
+book.deps=root.manifest.deps.map(|d|d.name)
+if book.deps.is_empty(){
+return
+}
+let resolved=match manifest.resolve_deps(root){
+ok(r)=>r
+err(e)=>{
+book.unread.push(e)
+return
+}
+}
+let lock=match lockfile.read(root.root){
+ok(l)=>l
+err(e)=>{
+book.unread.push(e)
+return
+}
+}
+for r in resolved{
+let name=r.package.manifest.name
+read_dep(mut book,r.package)
+var recorded=""
+match lock{
+some(l)=>{
+for d in l.deps{
+if d.name==name{
+recorded=d.hash
+}
+}
+}
+none=>{}
+}
+if recorded==""{
+if not within(root.root,r.package.root){
+book.doubts.push("`{manifest.join(root.root, lockfile.LOCK)}` has no record of `{name}`")
+}
+}else if recorded!=lockfile.package_hash(r.package){
+book.doubts.push("`{name}` on disk is not what `{manifest.join(root.root, lockfile.LOCK)}` records")
+}
+}
+}
+fn read(dir:Str)->Book!fs!io!net!unsafe!ffi{
+var book=empty_book()
 if not fs.exists("{dir}/siq.toml"){
 stop("no `siq.toml` in `{dir}`: name the directory of a package")
 return book
@@ -364,6 +530,8 @@ ok(m)=>collect(mut book,rel.byte_slice(0,rel.byte_len()-3),src,m.items)
 err(e)=>stop("`{path}` does not parse ({e}); `siq check` says where")
 }
 }
+read_deps(mut book,p)
+bind_uses(mut book)
 book
 }
 // The clauses of `a` that `b` does not have, counted: a clause written twice is two.
@@ -419,6 +587,27 @@ out.push("`{n}`")
 }
 out
 }
+// The names that `use` binds to a dependency in the package's own modules, in either version.
+fn dep_names(old:Book,new:Book)->List[Str]{
+let deps=old.deps+new.deps
+var out:List[Str]=[]
+for u in old.uses+new.uses{
+if not u.1.starts_with("dep:")and deps.contains(u.2.split(".")[0])and not out.contains(u.0){
+out.push(u.0)
+}
+}
+out
+}
+// Whether a contract of `was` or `now` reads something of a dependency.
+fn reads_dep(old:Book,new:Book,was:Entry,now:Entry,bound:List[Str])->Bool{
+var names:List[Str]=was.type_names+now.type_names
+for c in was.requires_+was.ensures_+was.invariants+now.requires_+now.ensures_+now.invariants{
+for n in c.names{
+names.push(n)
+}
+}
+(reached(old,names)+reached(new,names)).any(|n|bound.contains(n))
+}
 struct Report{
 weaker:List[Str]
 other:List[Str]
@@ -459,6 +648,8 @@ break
 }
 fn diff(old:Book,new:Book)->Report{
 var r=Report{weaker:[],other:[]}
+let bound=dep_names(old,new)
+let unread=(old.unread+new.unread).sorted().unique()
 for key in old.keys{
 let was=old.entries.get(key).unwrap_or(blank(false))
 match new.entries.get(key){
@@ -470,6 +661,9 @@ reread(mut r,key,"requires",was.requires_,now.requires_,old,new)
 reread(mut r,key,"ensures",was.ensures_,now.ensures_,old,new)
 reread(mut r,key,"invariant",was.invariants,now.invariants,old,new)
 let any=not(was.requires_.is_empty()and was.ensures_.is_empty()and was.invariants.is_empty())
+if any and not unread.is_empty()and reads_dep(old,new,was,now,bound){
+r.weaker.push("{key}: what its contracts read from a dependency is not compared: {unread.join("; ")} (not decided)")
+}
 if any{
 if was.types!=now.types{
 r.weaker.push("{key}: the types its contracts are about changed from `{was.types}` to `{now.types}` (not decided)")
@@ -549,7 +743,7 @@ r.weaker.push("{key}: new `unsafe` block ({was.blocks} before, {now.blocks} now)
 r
 }
 /// `semver --contracts OLD [NEW]`: the contracts of the package in `NEW` (this directory) against those in `OLD`.
-pub fn cli(args:List[Str])!fs!io!unsafe!ffi{
+pub fn cli(args:List[Str])!fs!io!net!unsafe!ffi{
 var dirs:List[Str]=[]
 for k in 1..args.len(){
 if args[k]=="--contracts"{
@@ -565,13 +759,22 @@ stop("usage: siq semver --contracts OLD_DIR [NEW_DIR]")
 return
 }
 let new=if dirs.len()==2{dirs[1]}else{"."}
-let r=diff(read(dirs[0]),read(new))
+var before=read(dirs[0])
+// A directory beside the package may be what the new version reads too: without a matching record, what the old one had is not
+// known. A version compared with itself has nothing to know.
+if segments(dirs[0])!=segments(new){
+for why in before.doubts{
+before.unread.push(why)
+}
+}
+let r=diff(before,read(new))
 for line in r.weaker{
 print("weaker: {line}")
 }
 for line in r.other{
 print("note: {line}")
 }
+print("note: the library is not compared (both versions are read with this compiler's)")
 print("contracts: {r.weaker.len()} weakened or breaking, {r.other.len()} other change(s)")
 if not r.weaker.is_empty(){
 proc.quit(1)

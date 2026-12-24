@@ -89,3 +89,98 @@ fn a_new_doc_comment_on_what_a_clause_reads_changes_nothing() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A package with a `[deps]` table, at `dir/name`.
+fn with_deps(dir: &std::path::Path, name: &str, pkg: &str, deps: &str, files: &[(&str, &str)]) -> PathBuf {
+    let root = dir.join(name);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("siq.toml"), format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\n{deps}")).unwrap();
+    for (file, source) in files {
+        std::fs::write(root.join("src").join(file), source).unwrap();
+    }
+    root
+}
+
+const USER: &str = "use help.checks as c\npub fn f(x: Int) -> Int\n    requires c.ok(x)\n{\n    x\n}\nfn main() {}\n";
+const HELP: &str = "use deep.inner\n/// ok\npub fn ok(x: Int) -> Bool {\n    inner.positive(x)\n}\n/// unrelated\npub fn other(x: Int) -> Int {\n    x\n}\n";
+const LOOSE: &str = "/// ok\npub fn ok(x: Int) -> Bool {\n    x > -9\n}\n";
+const DEEP: &str = "/// p\npub fn positive(x: Int) -> Bool {\n    x > 0\n}\n";
+
+/// `dir/name/{app,help,deep}`: a package, its dependency and that one's dependency.
+fn tree(dir: &std::path::Path, name: &str, app: &str, help: &str, deep: &str) -> PathBuf {
+    let at = dir.join(name);
+    with_deps(&at, "deep", "deep", "", &[("inner.sq", deep)]);
+    with_deps(&at, "help", "help", "deep = { path = \"../deep\" }\n", &[("checks.sq", help), ("loose.sq", LOOSE)]);
+    with_deps(&at, "app", "app", "help = { path = \"../help\" }\n", &[("main.sq", app)])
+}
+
+fn contracts(old: &std::path::Path, new: &std::path::Path) -> (i32, String) {
+    let o = common::siq_in(new, &["semver", "--contracts", old.to_str().unwrap(), new.to_str().unwrap()]);
+    (o.status, o.stdout + &o.stderr)
+}
+
+fn lock(root: &std::path::Path) {
+    let o = common::siq_in(root, &["lock"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+}
+
+/// What a clause reads in a dependency is compared too, and one that cannot be compared is not passed.
+#[test]
+fn what_a_clause_reads_in_a_dependency_is_compared() {
+    let dir = common::scratch("contract-lock-deps");
+    let old = tree(&dir, "old", USER, HELP, DEEP);
+    lock(&old);
+    let recorded = std::fs::read_to_string(old.join("siq.lock")).unwrap();
+    let case = |name: &str, app: &str, help: &str, deep: &str, status: i32, said: &str| {
+        let new = tree(&dir, name, app, help, deep);
+        let (got, out) = contracts(&old, &new);
+        assert!(got == status && out.contains(said), "{name}: status {got}, wanted {status} and `{said}`:\n{out}");
+        assert!(!new.join("siq.lock").exists(), "{name}: the comparison wrote a lock");
+    };
+    case("same", USER, HELP, DEEP, 0, "0 weakened or breaking, 0 other");
+    case("direct", USER, &HELP.replace("inner.positive(x)", "true"), DEEP, 1, "reads `ok`");
+    case("transitive", USER, HELP, &DEEP.replace("x > 0", "x > -9"), 1, "reads `positive`");
+    case("alias", &USER.replace("help.checks as c", "help.loose as c"), HELP, DEEP, 1, "reads `c`");
+    case("unrelated", USER, &HELP.replace("    x\n}", "    x + 1\n}"), DEEP, 0, "0 weakened or breaking, 0 other");
+    let gone = tree(&dir, "gone", USER, HELP, DEEP);
+    std::fs::remove_dir_all(dir.join("gone/deep")).unwrap();
+    let (got, out) = contracts(&old, &gone);
+    assert!(got == 1 && out.contains("is not compared") && out.contains("`deep`"), "gone: {got} {out}");
+    assert!(out.contains("note: the library is not compared"), "{out}");
+    assert_eq!(std::fs::read_to_string(old.join("siq.lock")).unwrap(), recorded);
+    // A module below a directory of the package is the package's own: what it reads of a missing dependency is not passed.
+    let nested = tree(&dir, "nested", "fn main() {}\n", HELP, DEEP);
+    std::fs::create_dir_all(dir.join("nested/app/src/sub")).unwrap();
+    std::fs::write(dir.join("nested/app/src/sub/m.sq"), USER.replace("fn main() {}\n", "")).unwrap();
+    std::fs::remove_dir_all(dir.join("nested/help")).unwrap();
+    let (got, out) = contracts(&nested, &nested);
+    assert!(got == 1 && out.contains("sub/m: fn f: what its contracts read") && out.contains("is not compared"), "nested: {got} {out}");
+    // A version against itself, and one that reads nothing of a dependency it cannot find.
+    assert_eq!(contracts(&old, &old).0, 0);
+    let plain = tree(&dir, "plain", "pub fn f(x: Int) -> Int\n    requires x > 0\n{\n    x\n}\nfn main() {}\n", HELP, DEEP);
+    std::fs::remove_dir_all(dir.join("plain/help")).unwrap();
+    let (got, out) = contracts(&plain, &plain);
+    assert_eq!(got, 0, "{out}");
+    // The dependency beside the old directory changed after the old version locked it.
+    std::fs::write(dir.join("old/deep/src/inner.sq"), DEEP.replace("x > 0", "x > -9")).unwrap();
+    let new = tree(&dir, "later", USER, HELP, DEEP);
+    let (got, out) = contracts(&old, &new);
+    assert!(got == 1 && out.contains("on disk is not what"), "stale: {got} {out}");
+    // Without a record, a directory outside the old one says nothing about what the old version read.
+    std::fs::remove_file(old.join("siq.lock")).unwrap();
+    let (got, out) = contracts(&old, &new);
+    assert!(got == 1 && out.contains("has no record of"), "unpinned: {got} {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The types in the message are the parameters and the result; type parameters are named only when there are some.
+#[test]
+fn the_types_message_has_no_count_of_no_type_parameters() {
+    let dir = common::scratch("contract-lock-types");
+    let source = |ty: &str| format!("pub fn f(x: {ty}) -> Int\n    requires x >= 0\n{{\n    0\n}}\nfn main() {{}}\n");
+    let old = package(&dir, "old", &source("Int"));
+    let new = package(&dir, "new", &source("U8"));
+    let (got, out) = contracts(&old, &new);
+    assert!(got == 1 && out.contains("changed from `(Int) -> Int` to `(U8) -> Int`"), "{got} {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
