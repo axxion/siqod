@@ -2114,10 +2114,36 @@ fn a_runaway_recursion_prints_a_short_trace() {
     let lines: Vec<&str> = o.stderr.lines().collect();
     assert!(lines.len() <= 40, "{} lines of trace:\n{}", lines.len(), o.stderr);
     assert!(lines[0].starts_with("error: stack overflow"), "{}", o.stderr);
-    assert!(lines.iter().any(|l| l.starts_with("  in ... ") && l.contains("more frames, the same 1 repeating (down at r.sq:2:")), "{}", o.stderr);
-    assert!(lines.last().unwrap().starts_with("  in main at r.sq:5:"), "{}", o.stderr);
+    assert!(lines.iter().any(|l| l.starts_with("  in ... ") && l.contains("more frames, the same 1 repeating (down at r.sq:2)")), "{}", o.stderr);
+    assert_eq!(*lines.last().unwrap(), "  in main at r.sq:5", "{}", o.stderr);
     let full = common::siq_in_env(&dir, &["run", "r.sq"], "SIQ_TRACE_FULL", std::ffi::OsStr::new("1"));
     assert!(full.stderr.lines().count() > 1000, "{} lines", full.stderr.lines().count());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A trap under `siq run` writes the lines a native program writes: a position on every frame that has one, the frame that trapped
+/// included, whatever trapped (an operator, an index, a `panic`).
+#[test]
+fn a_trap_has_the_same_trace_under_run_and_native() {
+    let dir = scratch("trace-same");
+    let cases = [
+        ("div", "fn d(a: Int, b: Int) -> Int {\n    a / b\n}\nfn main() {\n    print(d(1, 0))\n}\n"),
+        ("rem", "fn d(a: Int, b: Int) -> Int {\n    a % b\n}\nfn main() {\n    print(d(1, 0))\n}\n"),
+        ("add", "fn d(a: Int) -> Int {\n    a + 1\n}\nfn main() {\n    print(d(Int.max_value()))\n}\n"),
+        ("idx", "fn d(a: List[Int], i: Int) -> Int {\n    a[i]\n}\nfn main() {\n    print(d([1, 2], 5))\n}\n"),
+        ("pan", "fn d(a: Int) -> Int {\n    if a > 0 {\n        panic(\"boom\")\n    }\n    a\n}\nfn main() {\n    print(d(1))\n}\n"),
+    ];
+    for (name, src) in cases {
+        let file = format!("{name}.sq");
+        std::fs::write(dir.join(&file), src).unwrap();
+        let ran = siq(&dir, &["run", &file]);
+        let built = siq(&dir, &["build", &file, "-o", &format!("{name}.exe")]);
+        assert_eq!(built.status, 0, "{}", built.stderr);
+        let native = common::out_of(common::run_exe(&dir.join(format!("{name}.exe")), &[]));
+        assert_eq!((ran.status, native.status), (101, 101), "{name}: {}{}", ran.stderr, native.stderr);
+        assert_eq!(ran.stderr, native.stderr, "{name}");
+        assert!(ran.stderr.contains(&format!("  in d at {name}.sq:")), "{name}: {}", ran.stderr);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
