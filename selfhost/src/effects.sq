@@ -9,6 +9,7 @@ use pkg.contracts
 use pkg.diag
 use pkg.lexer
 use pkg.manifest
+use pkg.nakedasm
 use pkg.parser
 use pkg.resolver
 use pkg.stdlink
@@ -128,6 +129,8 @@ done:Map[Str,Bool]
 judged:Map[Str,Bool]
 // The `let` locals that are changed all the same (a `mut` use makes them `var`s).
 promoted:List[Int]
+// The expressions that stand as the callee of a call: a method named there is called (`call`), not taken as a value.
+called:Map[Int,Bool]
 }
 // The package being walked and the halves of `fs` of every package that holds no more than halves.
 struct Halves{
@@ -217,7 +220,7 @@ none=>name
 local=="read_line"or local=="read_all"or local=="read_bytes"or local=="lines"
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool],lib:Bool)->Walker{
-Walker{cands:[],rlocals:ck.rlocals,scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[],input:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:ck.flows,lent:ck.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:ck.promoted}
+Walker{cands:[],rlocals:ck.rlocals,scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[],input:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:ck.flows,lent:ck.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:ck.promoted,called:Map.new()}
 }
 fn is_range(e:ast.Expr)->Bool{
 match e.kind{
@@ -228,7 +231,7 @@ _=>false
 impl Walker{
 // A walker over a part of this body with the same program around it and a `Body` of its own.
 fn child(self,unsafe_depth:Int,handled:List[Str],io_input:Int,direct:List[Int])->Walker{
-Walker{cands:[],rlocals:self.rlocals,scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[],input:[]},unsafe_depth:unsafe_depth,handled:handled,found:[],ret_effects:[],ret_los:[],io_input:io_input,direct:direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:self.flows,lent:self.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:self.promoted}
+Walker{cands:[],rlocals:self.rlocals,scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[],input:[]},unsafe_depth:unsafe_depth,handled:handled,found:[],ret_effects:[],ret_los:[],io_input:io_input,direct:direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:self.flows,lent:self.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:self.promoted,called:Map.new()}
 }
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
 self.found.push(diag.error(code,span.lo,span.hi,msg))
@@ -759,6 +762,35 @@ w.body.sites.push((x,e.span))
 }
 self.candidate(e.span,w)
 }
+// A private method with inferred effects taken as a value: its function type lists none, so they are charged here, where it is
+// taken, as for a private function (`value_item`). A `with` block around it discharges only a value handed to a call that keeps nothing.
+fn method_taken(mut self,e:ast.Expr,key:Str){
+let outer_handled=self.handled
+let outer_input=self.io_input
+if not self.direct.contains(e.span.lo){
+var kept:List[Str]=[]
+for h in outer_handled{
+if h=="async"{
+kept.push(h)
+}
+}
+if kept.len()<outer_handled.len()or outer_input>0{
+self.body.outside.push(e.span)
+}
+self.handled=kept
+self.io_input=0
+}
+self.note_input(key)
+let raw=not self.handled.is_empty()and self.callee_raw(e)
+let ckey=self.call_key(key,raw)
+if self.handled.contains("async"){
+self.body.quiet.push((ckey,e.span))
+}else{
+self.body.calls.push((ckey,e.span))
+}
+self.handled=outer_handled
+self.io_input=outer_input
+}
 // A method named as a value (`a.readit`, not called here): when it may run a primitive that the replacement of an effect does not answer, what it performs is charged where it is
 // taken, whatever block the call of the value is in (the function type of the value says only what the method declares; 9.645, F-001 of the third review).
 fn method_value(mut self,e:ast.Expr){
@@ -773,8 +805,12 @@ OImpl(i)=>{
 sig=self.cx.method_of(i,t.name)
 let key=member_key(self.cx.impls[i].item,t.name)
 mine=key
-if self.inferred.contains(key)and self.callee_raw(e){
+if self.inferred.contains(key){
+if not self.called.contains(typeck.key(e.span.lo,e.span.hi)){
+self.method_taken(e,key)
+}else if self.callee_raw(e){
 self.body.calls.push((key,e.span))
+}
 }
 }
 OTrait(tr)=>{
@@ -1254,6 +1290,7 @@ return
 let a=args[0]
 // The text of a `@naked` function is the naked assembler's, which the checker of that function reads (9.637).
 if self.cx.naked_spans.any(|s|a.expr.span.lo>=s.0 and a.expr.span.hi<=s.1){
+self.naked_calls(a.expr)
 return
 }
 var text=""
@@ -1293,6 +1330,34 @@ return
 match asmtext.parse(text,n){
 ok(_)=>{}
 err(msg)=>self.err("E0457",a.expr.span,msg)
+}
+}
+// The functions that the `call` and `jmp` of a naked text name run like called ones: what they perform is the naked function's.
+// A target in a register or in memory is not known and counts for nothing.
+fn naked_calls(mut self,text:ast.Expr){
+let parts=match text.kind{
+StrLit(ps)=>ps
+_=>return
+}
+var src=""
+for p in parts{
+match p{
+PartText(t)=>src="{src}{t}"
+PartExpr(_)=>return
+}
+}
+for name in nakedasm.targets(nakedasm.parse(src).unwrap_or([])){
+for i in 0..self.cx.items.len(){
+match self.cx.items[i].kind{
+Fn(f)=>{
+if f.name.name==name{
+self.fn_item(name,text.span,i)
+break
+}
+}
+_=>{}
+}
+}
 }
 }
 fn require_unsafe_block(mut self,span:ast.Span,what:Str){
@@ -1872,6 +1937,13 @@ none=>{}
 match e.kind{
 Call{callee,args}=>{
 self.call(e,callee,args)
+let _c=self.called.insert(typeck.key(callee.span.lo,callee.span.hi),true)
+match callee.kind{
+Index{base,..}=>{
+let _b=self.called.insert(typeck.key(base.span.lo,base.span.hi),true)
+}
+_=>{}
+}
 // The callee itself is not a value reference; only walk its sub-expressions (a function of a module is named, not taken: `call` charged it).
 match callee.kind{
 Ident(_)=>{}

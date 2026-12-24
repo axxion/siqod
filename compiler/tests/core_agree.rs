@@ -8,7 +8,10 @@ mod common;
 include!("effect_values/cases.rs");
 
 /// The programs where the two differ today, each with why. One that starts to agree, or a new one, fails the test.
-const DIFFER: &[&str] = &[];
+const DIFFER: &[&str] = &[
+    // The core does not read the text of a `@naked` `asm`, so it does not charge the functions its `call` and `jmp` name.
+    "e0440_naked_call.sq",
+];
 
 /// The fixtures the core is not built for.
 const SKIPPED: &[&str] = &[
