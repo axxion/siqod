@@ -25,7 +25,7 @@ Two matters are not decisions but limits; they are listed in §12.1 because the 
 
 The design follows from the language, so the facts first. Those marked *missing* were found while reading the compiler and are prerequisites (5.6c).
 
-- **Values, no stored references** (design §4). A widget cannot hold a pointer to the state it edits; a callback cannot capture a variable and change it (closures capture copies). `Ref[T]`, `Weak[T]` and `Shared[T]` are names in the type checker without an implementation (`selfhost/src/types.sq`); the design must not need them.
+- **Values, no stored references** (design §4). A widget cannot hold a pointer to the state it edits; a callback cannot capture a variable and change it (closures capture copies). `Ref[T]` and `Weak[T]` are names in the type checker without an implementation (`selfhost/src/types.sq`); the design must not need them.
 - **`mut` arguments** are the one way to change a caller's value, visible at the call site. A function type carries no parameter modes (`Ty.TFn(params, ret, effects)`), so a closure cannot take `mut` either: *missing*, and not needed by this design.
 - **Effects are capabilities** (design §6). What a screen may do shows in its signature; private functions have them inferred.
 - **No `await`, stackless tasks** (design §7). A function that waits is a state machine the scheduler steps. A program that sits in `ui.frame()` is therefore a value the platform's event loop can step from a callback: the same source runs where the program owns the loop (desktop) and where the system does (Android, iOS, the browser), without threads and without rewriting `main` as callbacks.

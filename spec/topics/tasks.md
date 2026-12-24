@@ -1,6 +1,6 @@
 # Topic: tasks (concurrency)
 
-Structured concurrency: tasks live inside a scope that waits for them; there are no detached tasks and no data races (only `Send` values cross task boundaries: plain values, `Shared[T]`, `Atomic[T]`; not `Ref[T]`). Waiting needs `!async`.
+Structured concurrency: tasks live inside a scope that waits for them; there are no detached tasks and no data races (only `Send` values cross task boundaries: plain values, `Shared[T]`, `Atomic[T]`). Waiting needs `!async`.
 
 ```siqod run
 use std.task
