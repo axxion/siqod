@@ -2147,6 +2147,46 @@ fn a_trap_has_the_same_trace_under_run_and_native() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `print` or `io.write` that standard output does not take is a trap (here a handle open for reading only), and one into a pipe that
+/// nobody reads ends the program with status 141 and no message: under `siq run` as in a native program.
+#[test]
+fn a_failed_print_is_noticed_under_run_and_native() {
+    use std::process::{Command, Stdio};
+    let dir = scratch("print-fails");
+    for (name, call) in [("p", "print(\"line {i}\")"), ("w", "io.write(\"line {i}\\n\")")] {
+        let file = format!("{name}.sq");
+        std::fs::write(dir.join(&file), format!("fn main() {{\n    for i in 0..200000 {{\n        {call}\n    }}\n    io.eprint(\"done\")\n}}\n")).unwrap();
+        let exe = dir.join(format!("{name}.exe"));
+        let built = siq(&dir, &["build", &file, "-o", &format!("{name}.exe")]);
+        assert_eq!(built.status, 0, "{}", built.stderr);
+        let commands = || {
+            let mut interpreted = Command::new(common::siq());
+            interpreted.args(["run", &file]);
+            [("native", Command::new(&exe)), ("run", interpreted)]
+        };
+        for (how, mut cmd) in commands() {
+            let read_only = std::fs::File::open(dir.join(&file)).unwrap();
+            let o = common::out_of(cmd.current_dir(&dir).stdin(Stdio::null()).stdout(read_only).stderr(Stdio::piped()).output().unwrap());
+            assert_eq!(o.status, 101, "{name} {how}: {}", o.stderr);
+            assert!(o.stderr.starts_with("error: cannot write to standard output\n"), "{name} {how}: {}", o.stderr);
+            assert!(o.stderr.contains(&format!("in main at {file}:3")), "{name} {how}: {}", o.stderr);
+        }
+        for (how, mut cmd) in commands() {
+            let mut child = cmd.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            drop(child.stdout.take());
+            let o = child.wait_with_output().unwrap();
+            // on Linux and macOS the signal itself ends the program, which a shell reports as 141
+            #[cfg(unix)]
+            let ended = std::os::unix::process::ExitStatusExt::signal(&o.status) == Some(13) || o.status.code() == Some(141);
+            #[cfg(not(unix))]
+            let ended = o.status.code() == Some(141);
+            assert!(ended, "{name} {how}: {:?}", o.status);
+            assert_eq!(common::text(&o.stderr), "", "{name} {how}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// T10-14: a test runs in a working directory of its own (an empty scratch directory, taken away after it), on the interpreter and with `--native`: the files it makes with a relative name are not in the package, two
 /// runs at once do not meet, and the package is `env.get("SIQ_PACKAGE_DIR")`.
 #[test]

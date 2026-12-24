@@ -29,6 +29,11 @@ const B64=x64.Size.B64
 pub const TRAP_EXIT=101
 // Exit code when `--check-leaks` finds live objects at exit.
 pub const LEAK_EXIT=102
+/// The status of a program whose standard output or error is a pipe nobody reads any more: it ends at once and writes nothing, as a
+/// program killed by `SIGPIPE` does (128 + 13), on every system.
+pub const PIPE_EXIT=141
+/// The trap of `print` and `io.write` when standard output takes no more (a full disk, a closed or read-only handle).
+pub const STDOUT_FAILED="cannot write to standard output"
 // Writable data used by the runtime (offsets into the data section).
 pub const D_LIVE=0
 const D_FREE_LISTS=8
@@ -3871,8 +3876,9 @@ const LARGE=0xFF
 const LARGE_ALIGN=1<<14
 // Write every byte of the string object at `ptr` to file descriptor `fd`,
 // retrying short writes, a write that a signal cut off (EINTR) and a pipe that is full (EAGAIN: a non-blocking pipe, a reader slower than the
-// program: `sched_yield`, then again); any other failure gives up. Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r11.
-fn linux_write_all(mut a:x64.Asm,fd:Int,ptr:Int){
+// program: `sched_yield`, then again); any other failure gives up: at the label `fail` with `-errno` in rax, or, with -1 for it, as if done.
+// Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r11.
+fn linux_write_all(mut a:x64.Asm,fd:Int,ptr:Int,fail:Int){
 let top=a.new_label()
 let done=a.new_label()
 let more=a.new_label()
@@ -3891,8 +3897,13 @@ a.jcc(x64.CC_G,more)
 a.jcc(x64.CC_E,done)
 a.alu_ri(x64.ALU_CMP,B64,RAX,-4)
 a.jcc(x64.CC_E,top)
+let again=a.new_label()
 a.alu_ri(x64.ALU_CMP,B64,RAX,-11)
-a.jcc(x64.CC_NE,done)
+a.jcc(x64.CC_E,again)
+// `EAGAIN` of macOS, whose shim passes the system's numbers on.
+a.alu_ri(x64.ALU_CMP,B64,RAX,-35)
+a.jcc(x64.CC_NE,if fail<0{done}else{fail})
+a.bind(again)
 a.mov_ri(RAX,24)
 a.syscall()
 a.jmp(top)
@@ -3937,11 +3948,41 @@ heap_less(mut a,threads,r,R9)
 a.jmp(fail)
 a.bind(fits)
 }
+// `log_write`, going to `fail` (with `-errno` in rax) when the write fails; -1 for none.
+fn out_write(mut a:x64.Asm,fd:Int,ptr:Int,log:Int,fail:Int){
+if log<0{
+linux_write_all(mut a,fd,ptr,fail)
+}else{
+log_write(mut a,fd,ptr,log)
+}
+}
+// The end of `print`, `write` and `eprint` (rbx pushed, the output lock held, `-errno` in rax) when a write failed: a pipe without a reader
+// ends the program quietly; other failures of standard output are the trap with the message `msg`, as raised by the caller of the routine;
+// with -1 for it (standard error, which has nowhere to say so) the text is lost and the program goes on.
+fn linux_out_failed(mut a:x64.Asm,rt:Runtime,threads:Bool,msg:Int){
+let pipe=a.new_label()
+a.mov_rr(B64,RBX,RAX)
+print_unlock(mut a,threads)
+a.alu_ri(x64.ALU_CMP,B64,RBX,-32)
+a.jcc(x64.CC_E,pipe)
+a.pop(RBX)
+if msg<0{
+a.ret()
+}else{
+a.lea(RDI,x64.Mem.MLabel(msg))
+a.jmp(rt.trap)
+}
+a.bind(pipe)
+a.mov_ri(RDI,PIPE_EXIT)
+a.mov_ri(RAX,SYS_EXIT_GROUP)
+a.syscall()
+a.int3()
+}
 // Write the string object at `ptr` to file descriptor `fd` (1 or 2): with `write` system calls, or with `log`
 // (not -1) through the Android log routine at that label (`emit_android`), which keeps rbx, rbp and r12-r15.
 fn log_write(mut a:x64.Asm,fd:Int,ptr:Int,log:Int){
 if log<0{
-linux_write_all(mut a,fd,ptr)
+linux_write_all(mut a,fd,ptr,-1)
 return
 }
 if ptr!=RDI{
@@ -4578,6 +4619,9 @@ a.ret()
 // With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
 // status) instead of the process.
 fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,lib:Int,count_heap:Bool,census:Int,prof_at:Int,sim:Bool){
+// A library leaves a failed write alone (a host decides what its handles are), an app writes to the system log.
+let checked=lib<0 and log<0
+let failed=if checked{str_label(mut a,mut strings,STDOUT_FAILED)}else{-1}
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
@@ -4588,12 +4632,17 @@ a.mov_ri(RSI,sim_host_code("io.print"))
 a.call(rt.sim_note_print)
 }
 print_lock(mut a,threads)
-log_write(mut a,1,RBX,log)
+let fail=if checked{a.new_label()}else{-1}
+out_write(mut a,1,RBX,log,fail)
 a.lea(RBX,x64.Mem.MLabel(newline))
-log_write(mut a,1,RBX,log)
+out_write(mut a,1,RBX,log,fail)
 print_unlock(mut a,threads)
 a.pop(RBX)
 a.ret()
+if checked{
+a.bind(fail)
+linux_out_failed(mut a,rt,threads,failed)
+}
 // eprint(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.eprint)
@@ -4604,12 +4653,17 @@ a.mov_ri(RSI,sim_host_code("io.eprint"))
 a.call(rt.sim_note_print)
 }
 print_lock(mut a,threads)
-log_write(mut a,2,RBX,log)
+let fail=if checked{a.new_label()}else{-1}
+out_write(mut a,2,RBX,log,fail)
 a.lea(RBX,x64.Mem.MLabel(newline))
-log_write(mut a,2,RBX,log)
+out_write(mut a,2,RBX,log,fail)
 print_unlock(mut a,threads)
 a.pop(RBX)
 a.ret()
+if checked{
+a.bind(fail)
+linux_out_failed(mut a,rt,threads,-1)
+}
 // write(rdi: Str): the text on standard output, no newline.
 a.align(16,0xCC)
 a.bind(rt.write)
@@ -4620,10 +4674,15 @@ a.mov_ri(RSI,sim_host_code("io.write"))
 a.call(rt.sim_note_print)
 }
 print_lock(mut a,threads)
-log_write(mut a,1,RBX,log)
+let fail=if checked{a.new_label()}else{-1}
+out_write(mut a,1,RBX,log,fail)
 print_unlock(mut a,threads)
 a.pop(RBX)
 a.ret()
+if checked{
+a.bind(fail)
+linux_out_failed(mut a,rt,threads,failed)
+}
 // exit(rdi: status): the program ends here (an app goes back to its entry through `quit`).
 a.align(16,0xCC)
 a.bind(rt.exit)
@@ -6474,9 +6533,9 @@ log_write(mut a,2,RAX,log)
 }else if console>=0 or console==CONSOLE_UART or console<=CONSOLE_UEFI{
 console_write(mut a,console,RAX)
 }else if windows{
-write_str(mut a,RAX)
+write_str(mut a,RAX,-1)
 }else{
-linux_write_all(mut a,2,RAX)
+linux_write_all(mut a,2,RAX,-1)
 }
 }
 // ------------------------------------------------------------ containment of a trap (9.350, `siq build --contain-traps`)
@@ -7274,12 +7333,13 @@ a.bind(done)
 }
 // Write every byte of the string object at `ptr` to the handle at [rsp+48] (the caller's frame): `WriteFile` again for what a
 // write left over (a pipe that is full answers with fewer bytes, or none: a `Sleep` of a millisecond, then again); a failure
-// (the reader has gone: ERROR_BROKEN_PIPE, ERROR_NO_DATA) gives up. Keeps the registers `WriteFile` keeps; the cursor and the
-// count left live in 16 bytes of a frame of its own.
-fn write_str(mut a:x64.Asm,ptr:Int){
+// gives up: at the label `fail` with its own frame already given back, or, with -1 for it, as if done. Keeps the registers `WriteFile`
+// keeps; the cursor and the count left live in 16 bytes of a frame of its own.
+fn write_str(mut a:x64.Asm,ptr:Int,fail:Int){
 let top=a.new_label()
 let wait=a.new_label()
 let done=a.new_label()
+let failed=if fail<0{done}else{a.new_label()}
 a.alu_ri(x64.ALU_SUB,B64,RSP,64)
 a.load(B64,R10,x64.mem_base(ptr,8))
 a.lea(R11,x64.mem_base(ptr,16))
@@ -7299,7 +7359,7 @@ a.store_imm(B64,x64.mem_base(RSP,40),0)
 a.store_imm(B64,x64.mem_base(RSP,32),0)
 a.call_m(x64.Mem.MSym(WRITE_FILE))
 a.test_rr(B32,RAX,RAX)
-a.jcc(x64.CC_E,done)
+a.jcc(x64.CC_E,failed)
 a.load(B32,RAX,x64.mem_base(RSP,40))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,wait)
@@ -7316,6 +7376,45 @@ a.call_m(x64.Mem.MSym(import_index("Sleep")))
 a.jmp(top)
 a.bind(done)
 a.alu_ri(x64.ALU_ADD,B64,RSP,64)
+if fail>=0{
+let out=a.new_label()
+a.jmp(out)
+a.bind(failed)
+a.alu_ri(x64.ALU_ADD,B64,RSP,64)
+a.jmp(fail)
+a.bind(out)
+}
+}
+// The end of the output routines of Windows (`FRAME` taken, the output lock held, the handle at [rsp+48]) when a write failed: a pipe
+// without a reader (ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED) ends the program quietly; a process that has no such
+// handle at all (a null one: a service, a GUI program; INVALID_HANDLE_VALUE is a closed one and fails) goes on; other failures of standard output are the trap with the message `msg`, as raised by the
+// caller of the routine; with -1 for it (standard error, which has nowhere to say so) the text is lost and the program goes on.
+fn win_out_failed(mut a:x64.Asm,rt:Runtime,threads:Bool,msg:Int){
+let pipe=a.new_label()
+let lost=a.new_label()
+a.call_m(x64.Mem.MSym(import_index("GetLastError")))
+a.store(B64,x64.mem_base(RSP,40),RAX)
+print_unlock(mut a,threads)
+a.load(B32,RAX,x64.mem_base(RSP,40))
+for code in[109,232,233]{
+a.alu_ri(x64.ALU_CMP,B32,RAX,code)
+a.jcc(x64.CC_E,pipe)
+}
+if msg>=0{
+a.load(B64,RAX,x64.mem_base(RSP,48))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,lost)
+a.alu_ri(x64.ALU_ADD,B64,RSP,FRAME)
+a.lea(RDI,x64.Mem.MLabel(msg))
+a.jmp(rt.trap)
+}
+a.bind(lost)
+a.alu_ri(x64.ALU_ADD,B64,RSP,FRAME)
+a.ret()
+a.bind(pipe)
+a.mov_ri(RCX,PIPE_EXIT)
+a.call_m(x64.Mem.MSym(EXIT_PROCESS))
+a.int3()
 }
 fn std_handle(mut a:x64.Asm,which:Int){
 a.mov_ri(RCX,which)
@@ -7466,6 +7565,7 @@ a.load(B64,RAX,x64.mem_base(RCX,8))
 a.load(B64,R12,x64.mem_base(RAX,if a.winarm{0xE8}else{0x98}))
 a.load(B64,R14,x64.mem_base(RAX,if a.winarm{0x108}else{0xF8}))
 a.jmp(crash)
+let failed=if lib{-1}else{str_label(mut a,mut strings,STDOUT_FAILED)}
 // print(rdi: Str): the text and a newline on stdout.
 a.align(16,0xCC)
 a.bind(rt.print)
@@ -7475,13 +7575,18 @@ a.mov_ri(RSI,sim_host_code("io.print"))
 a.call(rt.sim_note_print)
 }
 print_lock(mut a,opts.threads)
+let fail=if lib{-1}else{a.new_label()}
 std_handle(mut a,STDOUT)
-write_str(mut a,RDI)
+write_str(mut a,RDI,fail)
 a.lea(RAX,x64.Mem.MLabel(newline))
-write_str(mut a,RAX)
+write_str(mut a,RAX,fail)
 print_unlock(mut a,opts.threads)
 a.alu_ri(x64.ALU_ADD,B64,RSP,FRAME)
 a.ret()
+if not lib{
+a.bind(fail)
+win_out_failed(mut a,rt,opts.threads,failed)
+}
 // eprint(rdi: Str): the same on stderr.
 a.align(16,0xCC)
 a.bind(rt.eprint)
@@ -7491,13 +7596,18 @@ a.mov_ri(RSI,sim_host_code("io.eprint"))
 a.call(rt.sim_note_print)
 }
 print_lock(mut a,opts.threads)
+let fail=if lib{-1}else{a.new_label()}
 std_handle(mut a,STDERR)
-write_str(mut a,RDI)
+write_str(mut a,RDI,fail)
 a.lea(RAX,x64.Mem.MLabel(newline))
-write_str(mut a,RAX)
+write_str(mut a,RAX,fail)
 print_unlock(mut a,opts.threads)
 a.alu_ri(x64.ALU_ADD,B64,RSP,FRAME)
 a.ret()
+if not lib{
+a.bind(fail)
+win_out_failed(mut a,rt,opts.threads,-1)
+}
 // write(rdi: Str): the text on stdout, no newline.
 a.align(16,0xCC)
 a.bind(rt.write)
@@ -7507,11 +7617,16 @@ a.mov_ri(RSI,sim_host_code("io.write"))
 a.call(rt.sim_note_print)
 }
 print_lock(mut a,opts.threads)
+let fail=if lib{-1}else{a.new_label()}
 std_handle(mut a,STDOUT)
-write_str(mut a,RDI)
+write_str(mut a,RDI,fail)
 print_unlock(mut a,opts.threads)
 a.alu_ri(x64.ALU_ADD,B64,RSP,FRAME)
 a.ret()
+if not lib{
+a.bind(fail)
+win_out_failed(mut a,rt,opts.threads,failed)
+}
 // exit(rdi: status): the process ends.
 a.align(16,0xCC)
 a.bind(rt.exit)
@@ -7546,10 +7661,10 @@ a.alu_ri(x64.ALU_SUB,B64,RSP,704)
 trap_latch(mut a,opts.threads)
 std_handle(mut a,STDERR)
 a.lea(RAX,x64.Mem.MLabel(prefix))
-write_str(mut a,RAX)
-write_str(mut a,RDI)
+write_str(mut a,RAX,-1)
+write_str(mut a,RDI,-1)
 a.lea(RAX,x64.Mem.MLabel(newline))
-write_str(mut a,RAX)
+write_str(mut a,RAX,-1)
 emit_trace(mut a,rt,mut strings,newline,true,opts.threads,-1,-1,-1)
 if opts.sim{
 a.call(rt.sim_report)
