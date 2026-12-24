@@ -1,17 +1,15 @@
 //! The second authority checker (`selfhost/src/core_*.sq`, off unless `siq check --core-enforce` or `--core-cap` asks for it) decides
 //! what `effects.sq` decides: the same verdict and the same errors at the same places, on the programs of `effect_values.rs` and on
-//! every fixture of `tests/diag`. A rule changed on one side only fails here. A file the core is not built for (it does not parse) is
-//! a skip, and the skips are pinned too. Warnings are not compared (`--core-enforce` prints errors only).
+//! every fixture of `tests/diag`. The report of `--core-cap` is compared too: the effects of `main`, and the errors and warnings
+//! of the two with their messages, notes and fix-its. A rule changed on one side only fails here. A file the core is not built for (it does not parse) is
+//! a skip, and the skips are pinned too.
 
 mod common;
 
 include!("effect_values/cases.rs");
 
 /// The programs where the two differ today, each with why. One that starts to agree, or a new one, fails the test.
-const DIFFER: &[&str] = &[
-    // The core does not read the text of a `@naked` `asm`, so it does not charge the functions its `call` and `jmp` name.
-    "e0440_naked_call.sq",
-];
+const DIFFER: &[&str] = &[];
 
 /// The fixtures the core is not built for.
 const SKIPPED: &[&str] = &[
@@ -128,6 +126,25 @@ fn verdict(dir: &std::path::Path, mode: &str, file: &str) -> (i32, Vec<String>) 
     (o.status, errors)
 }
 
+/// The records of the list `key` of a `--core-cap` report, sorted. Both lists are written by one function, so equal findings are
+/// equal text.
+fn records(report: &str, key: &str) -> Vec<String> {
+    let from = report.find(&format!("\"{key}\":[")).unwrap_or_else(|| panic!("no {key} in {report}")) + key.len() + 4;
+    let list = &report[from..];
+    // the list ends at the next list, or at the end of the object
+    let end = ["\"ast_errors\":[", "\"core_warnings\":[", "\"ast_warnings\":["].iter().filter_map(|k| list.find(k)).min();
+    let list = &list[..end.unwrap_or(list.len())];
+    let mut found: Vec<String> = list.split("{\"code\":").skip(1).map(|r| r.trim_end_matches(['\n', '"', '}', ',', ']']).to_string()).collect();
+    found.sort();
+    found
+}
+
+/// The effects of `main` in the list `key` of a `--core-cap` report.
+fn main_of(report: &str, key: &str) -> String {
+    let from = report.find(&format!("\"{key}\":[")).unwrap_or_else(|| panic!("no {key} in {report}"));
+    report[from..].split_inclusive(']').next().unwrap().split_once(':').unwrap().1.to_string()
+}
+
 /// Compares both on `file`; records it in `differ` or `skipped`.
 fn compare(dir: &std::path::Path, name: &str, file: &str, differ: &mut Vec<(String, String)>, skipped: &mut Vec<String>) {
     let audit = common::siq_in(dir, &["check", "--core-cap", file]);
@@ -139,6 +156,20 @@ fn compare(dir: &std::path::Path, name: &str, file: &str, differ: &mut Vec<(Stri
     let core = verdict(dir, "--core-enforce", file);
     if ast != core {
         differ.push((name.to_string(), format!("effects.sq {ast:?}\n      core {core:?}")));
+    } else if !audit.stdout.contains("\"skipped\":") {
+        let (a, c) = (main_of(&audit.stdout, "ast_main"), main_of(&audit.stdout, "core_main"));
+        // `an_invariant` is refused (E0442) by both; only the core also charges what its invariant performs to where the struct is built.
+        if name != "an_invariant" && a != c {
+            differ.push((name.to_string(), format!("main: effects.sq {a}\n      core {c}")));
+            return;
+        }
+        for kind in ["errors", "warnings"] {
+            let (a, c) = (records(&audit.stdout, &format!("ast_{kind}")), records(&audit.stdout, &format!("core_{kind}")));
+            if a != c {
+                differ.push((name.to_string(), format!("{kind}: effects.sq {a:?}\n      core {c:?}")));
+                break;
+            }
+        }
     }
 }
 
@@ -164,6 +195,30 @@ fn the_core_agrees_on_the_values_of_listed_function_types() {
 /// Programs whose function values pass through a local, a branch, a field or an invariant on their way: the Core IR leaves out
 /// variables and branches that no check reads, and none of these may be among them.
 const PASSED_ON: &[(&str, &str)] = &[
+    (
+        "a_method_value_under_a_fake",
+        r#"use std.fs
+
+struct Box {
+    name: Str
+}
+
+impl Box {
+    fn written(self) -> Bool !fs {
+        fs.exists(self.name)
+    }
+}
+
+fn main() {
+    let b = Box { name: "n" }
+    var g: || -> Bool = || false
+    with fs = fs.memory() {
+        g = b.written
+    }
+    print(g())
+}
+"#,
+    ),
     (
         "a_local",
         r#"use std.fs
