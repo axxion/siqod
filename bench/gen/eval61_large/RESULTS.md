@@ -23,14 +23,14 @@
 | e01-csv-sales | data | 731 | 524 | 1.40 | 92 | 46 | ok |
 | e02-log-analyzer | data | 579 | 576 | 1.01 | 58 | 50 | ok |
 | e03-text-stats | data | 495 | 431 | 1.15 | 67 | 38 | ok |
-| e04-kv-file | data | 748 | 725 | 1.03 | 102 | 82 | ok |
+| e04-kv-file | data | 794 | 725 | 1.10 | 108 | 82 | ok |
 | e05-invoice | data | 899 | 633 | 1.42 | 114 | 53 | ok |
 | f01-library-loans | repair | 1084 | 1058 | 1.02 | 168 | 114 | ok |
 | f02-calc-pipeline | repair | 1109 | 1036 | 1.07 | 174 | 138 | ok |
 | f03-todo-api | repair | 1019 | 987 | 1.03 | 150 | 114 | ok |
 | f04-sales-report | repair | 1003 | 961 | 1.04 | 145 | 113 | ok |
 | f05-job-runner | repair | 698 | 708 | 0.99 | 108 | 85 | ok |
-| total | | 33776 | 28980 | 1.17 | | | |
+| total | | 33822 | 28980 | 1.17 | | | |
 
 ## After 6.1g (the new library)
 
