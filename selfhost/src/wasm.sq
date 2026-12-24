@@ -232,6 +232,12 @@ units:Map[Int,Int]
 // Runtime functions by name (indices).
 rt:Map[Str,Int]
 drops:List[(types.Ty,Int)]
+// Cyclic types (`rc.cyclic`), whose drop must not recurse: the functions that queue and that scan an object of
+// a type, by its drop function; the loop that works the queue off (0: none yet) and the word it keeps the list in.
+pushes:List[(types.Ty,Int,Int)]
+drain:Int
+head:Int
+queuing:Bool
 thunks:Map[Int,(Int,Int)]
 pending:List[Pending]
 memo:List[(Str,Int)]
@@ -305,6 +311,35 @@ let k=self.reserve()
 self.drops.push((t,k))
 self.pending.push(Pending.PDrop(t,k))
 k
+}
+fn drain_fn(mut self)->Int{
+if self.drain==0{
+self.drain=self.reserve()
+self.align8()
+self.head=self.data_base+self.data.len()
+word64(mut self.data,0)
+}
+self.drain
+}
+// The queuing and scanning functions of cyclic type `t`.
+fn queue_fns(mut self,t:types.Ty)->(Int,Int){
+for d in self.pushes{
+if d.0==t{
+return(d.1,d.2)
+}
+}
+let _d=self.drop_fn(t)
+let push=self.reserve()
+let scan=self.reserve()
+self.pushes.push((t,push,scan))
+(push,scan)
+}
+// What releases a child of type `t`: its drop function, or, from a scan function, the one that queues it.
+fn child_fn(mut self,cx:tyctx.Cx,t:types.Ty)->Int{
+if self.queuing and rc.cyclic(cx,t){
+return self.queue_fns(t).0
+}
+self.drop_fn(t)
 }
 // Table indices of the trampoline and the capture release of closure function `fid` with `n`
 // captures.
@@ -1012,7 +1047,7 @@ DParam(_,_)=>{}
 }
 }
 }
-var m=Module{types:[],imports:[],import_names:[],funcs:[],table:[],data:[],data_base:MEMO_BASE+memo_bytes,strings:Map.new(),units:Map.new(),rt:Map.new(),drops:[],thunks:Map.new(),pending:[],memo:memo,exports:[]}
+var m=Module{types:[],imports:[],import_names:[],funcs:[],table:[],data:[],data_base:MEMO_BASE+memo_bytes,strings:Map.new(),units:Map.new(),rt:Map.new(),drops:[],pushes:[],drain:0,head:0,queuing:false,thunks:Map.new(),pending:[],memo:memo,exports:[]}
 // The functions of the page the program calls (`extern "host"`) are imports of `env`, before the runtime's: every
 // value is an i64 (an f64 for floats), a string or buffer the address of its object.
 for i in needed{
@@ -1086,6 +1121,11 @@ m.define(caps,both.1)
 }
 }
 done+=1
+}
+if m.drain!=0{
+let d=gen_drain(mut m)
+let at=m.drain
+m.define(at,d)
 }
 ok(write_module(m,start))
 }
@@ -3401,16 +3441,15 @@ uleb(mut c,k)
 // Release the field at `off` of the object whose address is local 1, when its type `ft` is a heap type.
 fn release_at(mut m:Module,cx:tyctx.Cx,mut c:List[Int],off:Int,ft:types.Ty){
 if rc.is_heap(cx,ft){
-let d=m.drop_fn(ft)
+let d=m.child_fn(cx,ft)
 op_get(mut c,1)
 op_mem(mut c,41,3,off)
 op_call(mut c,d)
 }
 }
-// `drop(o)` of heap type `t`: one reference less; at zero the children are released and the object
-// freed. Locals: 0 the object, 1 its address, 2 its count, 3 a counter.
-fn gen_drop(mut m:Module,cx:tyctx.Cx,t:types.Ty)->Defined{
-var c:List[Int]=[]
+// One reference of object 0 less: returns unless it was the last one. Locals: 0 the object, 1 its address,
+// 2 its count.
+fn count_down(mut c:List[Int]){
 op_get(mut c,0)
 c.push(167)
 c.push(34)
@@ -3434,6 +3473,9 @@ op_get(mut c,2)
 c.push(80)
 c.push(69)
 append(mut c,[4,64,15,11])
+}
+// The release of what the object (local 0, address local 1) owns, and of the object. Local 3 is a counter.
+fn release_owned(mut m:Module,cx:tyctx.Cx,t:types.Ty,mut c:List[Int]){
 match t{
 TFn(_,_,_)=>{
 // A closure knows how to release its captures (and frees itself).
@@ -3460,7 +3502,7 @@ release_at(mut m,cx,mut c,16,a[0])
 if b==types.BuiltinTy.List{
 let et=a[0]
 if rc.is_heap(cx,et){
-let d=m.drop_fn(et)
+let d=m.child_fn(cx,et)
 append(mut c,[2,64,3,64])
 op_get(mut c,3)
 op_get(mut c,1)
@@ -3524,15 +3566,133 @@ _=>{}
 }
 op_get(mut c,0)
 op_call(mut c,m.rt_index("free"))
-c.push(11)
-let ty=m.type_index([WI64],[])
+}
+fn drop_defined(mut m:Module,locals:List[Int],params:List[Int],c:List[Int],name:Str)->Defined{
+let ty=m.type_index(params,[])
+Defined{ty:ty,locals:group_locals(locals),code:c,name:name}
+}
+// `drop(o)` of heap type `t`: one reference less; at zero the children are released and the object freed. A
+// cyclic type hands the dead object to the drain with its drop function, which stands for the type.
+fn gen_drop(mut m:Module,cx:tyctx.Cx,t:types.Ty)->Defined{
 var mine=0
 for d in m.drops{
 if d.0==t{
 mine=d.1
 }
 }
-Defined{ty:ty,locals:group_locals([WI32,WI64,WI32]),code:c,name:"drop.{mine}"}
+var c:List[Int]=[]
+count_down(mut c)
+if rc.cyclic(cx,t){
+let fns=m.queue_fns(t)
+let drain=m.drain_fn()
+op_get(mut c,0)
+c.push(66)
+sleb(mut c,mine)
+op_call(mut c,drain)
+c.push(11)
+let queue=gen_push(mut m,mine)
+m.define(fns.0,queue)
+m.queuing=true
+var sc:List[Int]=[]
+op_get(mut sc,0)
+sc.push(167)
+sc.push(33)
+uleb(mut sc,1)
+release_owned(mut m,cx,t,mut sc)
+sc.push(11)
+m.queuing=false
+let scan=drop_defined(mut m,[WI32,WI64,WI32],[WI64],sc,"scan.{mine}")
+m.define(fns.1,scan)
+}else{
+release_owned(mut m,cx,t,mut c)
+c.push(11)
+}
+drop_defined(mut m,[WI32,WI64,WI32],[WI64],c,"drop.{mine}")
+}
+// Count down; at zero link the object into the drain's list: its count word takes the next object (low half)
+// and its drop function (high half).
+fn gen_push(mut m:Module,mine:Int)->Defined{
+var c:List[Int]=[]
+count_down(mut c)
+op_get(mut c,1)
+c.push(65)
+sleb(mut c,m.head)
+op_mem(mut c,41,3,0)
+c.push(66)
+sleb(mut c,mine*4294967296)
+c.push(132)
+op_mem(mut c,55,3,0)
+c.push(65)
+sleb(mut c,m.head)
+op_get(mut c,0)
+op_mem(mut c,55,3,0)
+c.push(11)
+drop_defined(mut m,[WI32,WI64],[WI64],c,"queue.{mine}")
+}
+// `drain(o, type)`: scan the dead object, then what was queued. Locals: 0 the object, 1 its type, 2 the list of
+// the drain below (one scan can drop a value of another type through its drop function), 3 the word at the head.
+fn gen_drain(mut m:Module)->Defined{
+var c:List[Int]=[]
+c.push(65)
+sleb(mut c,m.head)
+op_mem(mut c,41,3,0)
+c.push(33)
+uleb(mut c,2)
+c.push(65)
+sleb(mut c,m.head)
+c.push(66)
+sleb(mut c,0)
+op_mem(mut c,55,3,0)
+append(mut c,[3,64])
+for e in m.pushes{
+var k=0
+for d in m.drops{
+if d.0==e.0{
+k=d.1
+}
+}
+op_get(mut c,1)
+c.push(66)
+sleb(mut c,k)
+c.push(81)
+append(mut c,[4,64])
+op_get(mut c,0)
+op_call(mut c,e.2)
+c.push(11)
+}
+c.push(65)
+sleb(mut c,m.head)
+op_mem(mut c,41,3,0)
+c.push(34)
+uleb(mut c,0)
+c.push(80)
+c.push(69)
+append(mut c,[4,64])
+op_get(mut c,0)
+c.push(167)
+op_mem(mut c,41,3,0)
+c.push(34)
+uleb(mut c,3)
+c.push(66)
+sleb(mut c,32)
+c.push(136)
+c.push(33)
+uleb(mut c,1)
+c.push(65)
+sleb(mut c,m.head)
+op_get(mut c,3)
+c.push(66)
+sleb(mut c,4294967295)
+c.push(131)
+op_mem(mut c,55,3,0)
+// Back to the loop (depth 1: past this `if`).
+append(mut c,[12,1,11,11])
+c.push(65)
+sleb(mut c,m.head)
+op_get(mut c,2)
+op_mem(mut c,55,3,0)
+c.push(11)
+drop_defined(mut m,[WI64,WI64],[WI64,WI64],c,"drain")
 }
 // The trampoline of closure function `f` with `n` captures (the closure, then the arguments: the
 // captures are loaded and `f` called) and the release of its captures (entered with the count at zero).
@@ -3558,16 +3718,19 @@ op_call(mut c,index[fid])
 c.push(11)
 let ty=m.type_index(params,[result_type(f)])
 let tramp=Defined{ty:ty,locals:group_locals([]),code:c,name:"{f.name}.closure"}
+// Closure types are cyclic: the captures are released from a scan function, so cyclic ones are queued.
 var d:List[Int]=[]
+m.queuing=true
 for k in 0..n{
 if k<f.params.len()and rc.is_heap(cx,f.params[k]){
-let dk=m.drop_fn(f.params[k])
+let dk=m.child_fn(cx,f.params[k])
 op_get(mut d,0)
 d.push(167)
 op_mem(mut d,41,3,24+8*k)
 op_call(mut d,dk)
 }
 }
+m.queuing=false
 op_get(mut d,0)
 op_call(mut d,m.rt_index("free"))
 d.push(11)
