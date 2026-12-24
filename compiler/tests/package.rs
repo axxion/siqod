@@ -1205,6 +1205,27 @@ fn the_root_grants_only_what_its_caps_list() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `siq fix` counts the errors it leaves in a dependency, and says where they are.
+#[test]
+fn fix_counts_the_errors_of_a_dependency() {
+    let dir = scratch("fix-dep");
+    let write = |rel: &str, body: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    write("app/siq.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"env\"]\n\n[deps]\nutil = { path = \"../util\" }\n");
+    write("app/src/main.sq", "use util\n\nfn main() !env {\n    print(util.home())\n}\n");
+    write("util/siq.toml", "[package]\nname = \"util\"\nversion = \"1.0.0\"\nedition = \"2027\"\n");
+    write("util/src/lib.sq", "use std.env\n\npub fn home() -> Str !env {\n    env.get(\"HOME\").unwrap_or(\"\")\n}\n");
+    let app = dir.join("app");
+    let out = siq(&app, &["fix"]);
+    let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(all.contains("package: 0 fixes applied, ") && all.contains("left (in ") && all.contains("lib.sq, not rewritten by `siq fix`"), "{all}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A package cannot hand a program it was not granted to its own dependency (`proc` and `io` do not hold programs), and the
 /// programs a middle package grants are part of what `siq lock` pins.
 #[test]
