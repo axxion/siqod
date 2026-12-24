@@ -47,6 +47,11 @@ cx:tyctx.Cx
 crossing:List[Int]
 next_crossing:Bool
 unsent:List[Int]
+// What `E0466` sees through a variable: for each closure being walked the first local it captures whose value is not `Send`
+// (the local, its name, its type); the same for a finished closure by its position, and for a local that was given one.
+loose_caps:List[Opt[(Int,Str,Str)]]
+loose_closures:Map[Int,(Int,Str,Str)]
+loose_locals:Map[Int,(Int,Str,Str)]
 // Inside the second walk of the body of a loop: a loop in it is walked once (the state already holds what its first walk would add).
 second_walk:Bool
 // Structured concurrency (`E0540`). The locals outside the body of each `task.scope` being checked, innermost last, and whether the next
@@ -931,6 +936,7 @@ fn note_capture(mut self,l:Int,e:ast.Expr){
 if self.closure_outer.is_empty()or not self.declared_before(l,self.closure_outer[self.closure_outer.len()-1]){
 return
 }
+self.note_loose_capture(l,e)
 var at=if self.holds_tied(e){self.declared.get(l).unwrap_or(-1)}else{-1}
 // A local that holds a closure over a scope or a handle.
 let held=self.tied_locals.get(l).unwrap_or(-1)
@@ -940,6 +946,72 @@ at=held
 let top=self.tied_caps.len()-1
 if at>self.tied_caps[top]{
 self.tied_caps[top]=at
+}
+}
+// The closure being walked captures local `l`: note what it captures that is not `Send`, and report a closure that holds such a
+// value where a closure that runs on another task captures it.
+fn note_loose_capture(mut self,l:Int,e:ast.Expr){
+let through=self.loose_locals.get(l)
+if through.is_some()and not self.crossing.is_empty()and self.declared_before(l,self.crossing[0]){
+self.loose_error(l,e)
+}
+let top=self.loose_caps.len()-1
+if self.loose_caps[top].is_some(){
+return
+}
+match through{
+some(x)=>self.loose_caps[top]=some(x)
+none=>{
+match e.kind{
+Ident(n)=>{
+match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>{
+var seen:List[Int]=[]
+if not is_send(self.cx,t,mut seen){
+self.loose_caps[top]=some((l,n,types.show(self.cx.adts,t)))
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+}
+// `E0466` for the closure that local `l` holds, used at `e` where it goes to another task.
+fn loose_error(mut self,l:Int,e:ast.Expr){
+if self.unsent.contains(l){
+return
+}
+match self.loose_locals.get(l){
+some(x)=>{
+self.unsent.push(l)
+var d=diag.error("E0466",e.span.lo,e.span.hi,"this closure captures `{x.1}`, which is not `Send`, and runs on another task")
+d.note("`{x.2}` belongs to one thread; pass a `Send` copy, or share it through `Shared[T]`")
+self.found.push(d)
+}
+none=>{}
+}
+}
+// Local `l` is given `value`: remembers that it holds a closure over something that is not `Send`.
+fn note_loose(mut self,l:Int,value:ast.Expr){
+let held=match value.kind{
+Closure{..}=>self.loose_closures.get(value.span.lo)
+Ident(_)=>match self.local(value.span.lo){
+some(v)=>self.loose_locals.get(v)
+none=>none
+}
+_=>none
+}
+match held{
+some(x)=>{
+let _p=self.loose_locals.insert(l,x)
+}
+// The last assignment in the text counts, so that a `var` given a clean closure may cross.
+none=>{
+let _q=self.loose_locals.remove(l)
+}
 }
 }
 fn exprs(mut self,es:List[ast.Expr]){
@@ -1149,6 +1221,7 @@ self.leaky.push(false)
 }
 self.closure_outer.push(outer)
 self.tied_caps.push(-1)
+self.loose_caps.push(none)
 if crossing{
 self.crossing.push(outer)
 }
@@ -1181,6 +1254,17 @@ if crossing{
 let _c=self.crossing.pop()
 }
 let _p=self.closure_outer.pop()
+match self.loose_caps.pop().unwrap_or(none){
+some(x)=>{
+let _i=self.loose_closures.insert(e.span.lo,x)
+// The closure around this one captures it too when the local is from outside that one.
+let n=self.closure_outer.len()
+if n>0 and self.declared_before(x.0,self.closure_outer[n-1])and self.loose_caps[n-1].is_none(){
+self.loose_caps[n-1]=some(x)
+}
+}
+none=>{}
+}
 while self.borrowed.len()>nborrowed{
 let _b=self.borrowed.pop()
 }
@@ -1345,6 +1429,14 @@ match a.expr.kind{
 Closure{..}=>{
 self.next_crossing=crossing
 self.next_scope=scoped
+}
+Ident(_)=>{
+if crossing{
+match self.local(a.expr.span.lo){
+some(l)=>self.loose_error(l,a.expr)
+none=>{}
+}
+}
 }
 _=>{}
 }
@@ -1774,6 +1866,7 @@ _=>false
 }
 // Remembers that local `l` holds a closure over a scope or a handle, when `value` does.
 fn note_tied(mut self,l:Int,value:ast.Expr){
+self.note_loose(l,value)
 self.note_reach(l,value)
 let latest=self.latest_of(value)
 if latest>=0{
@@ -2181,6 +2274,8 @@ none=>return
 self.moved=Map.new()
 self.tied_closures=Map.new()
 self.tied_locals=Map.new()
+self.loose_closures=Map.new()
+self.loose_locals=Map.new()
 self.reaches=Map.new()
 self.free_locals=Map.new()
 self.self_mutable=false
@@ -2217,7 +2312,7 @@ self.unjoined()
 }
 /// The findings of ownership checking over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
-var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[],second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new(),reaches:Map.new(),called_names:Map.new(),handles:Map.new(),added:Map.new(),taken:Map.new(),adding:Map.new()}
+var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[],loose_caps:[],loose_closures:Map.new(),loose_locals:Map.new(),second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new(),reaches:Map.new(),called_names:Map.new(),handles:Map.new(),added:Map.new(),taken:Map.new(),adding:Map.new()}
 for i in 0..nuser{
 match ck.cx.items[i].kind{
 Fn(f)=>c.func(f)
@@ -2241,6 +2336,8 @@ Test(t)=>{
 c.moved=Map.new()
 c.tied_closures=Map.new()
 c.tied_locals=Map.new()
+c.loose_closures=Map.new()
+c.loose_locals=Map.new()
 c.reaches=Map.new()
 c.free_locals=Map.new()
 c.drop_tail(t.body)
