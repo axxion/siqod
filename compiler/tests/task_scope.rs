@@ -185,3 +185,40 @@ fn a_value_made_of_free_and_tied_parts_is_refused() {
     refused("a nested scope gives an outer handle away", "fn main() {\n    let h = task.scope(|o| {\n        let a = o.spawn(|| 1)\n        task.scope(|_i| a)\n    })\n    print(h.join())\n}\n");
     refused("a handle of task.start over a closure over the scope", "fn main() {\n    let h = task.scope(|s| {\n        let fs = [|| s.failures()]\n        task.start(|| fs[0]())\n    })\n    print(h.join())\n}\n");
 }
+
+/// A function that only borrows what is outside can still store into it: a `Shared`, a struct that holds one, a closure it
+/// gives back.
+#[test]
+fn what_a_helper_can_keep_cannot_leave_it_either() {
+    refused("stored by a helper", "fn store(c: Shared[Opt[task.Handle[Int]]], h: task.Handle[Int]) {\n    c.set(some(h))\n}\nfn main() {\n    let cell: Shared[Opt[task.Handle[Int]]] = Shared.new(none)\n    task.scope(|s| {\n        let h = s.spawn(|| 1)\n        store(cell, h)\n    })\n    print(cell.get().unwrap().join())\n}\n");
+    refused("stored by a method", "struct Keep {\n    slot: Shared[Opt[task.Handle[Int]]]\n}\nimpl Keep {\n    fn put(self, h: task.Handle[Int]) {\n        self.slot.set(some(h))\n    }\n}\nfn main() {\n    let b = Keep { slot: Shared.new(none) }\n    task.scope(|s| {\n        let h = s.spawn(|| 1)\n        b.put(h)\n    })\n    print(b.slot.get().unwrap().join())\n}\n");
+    refused("wrapped in a closure by a helper", "fn wrap(h: task.Handle[Int]) -> (|| -> Int) {\n    || h.join()\n}\nfn main() {\n    let f = task.scope(|s| {\n        let h = s.spawn(|| 1)\n        wrap(h)\n    })\n    print(f())\n}\n");
+    refused("in a tuple assignment", "fn main() {\n    var k: Opt[task.Handle[Int]] = none\n    var n = 0\n    task.scope(|s| {\n        (k, n) = (some(s.spawn(|| 1)), 1)\n    })\n    print(n)\n    print(k.is_some())\n}\n");
+    refused("a handle of the inner scope out of it", "fn main() {\n    task.scope(|o| {\n        let h = o.spawn(|| 5)\n        let out = task.scope(|i| {\n            let g = i.spawn(|| 6)\n            g\n        })\n        print(out.join() + h.join())\n    })\n}\n");
+}
+
+#[test]
+fn a_handle_of_the_outer_scope_passes_through_an_inner_one() {
+    accepted(
+        "the inner scope returns the outer handle",
+        "fn main() {\n    let r = task.scope(|o| {\n        let h = o.spawn(|| 5)\n        let out = task.scope(|_i| {\n            h\n        })\n        out.join()\n    })\n    print(r)\n}\n",
+        "5\n",
+    );
+    accepted(
+        "a helper that is given a handle and something it cannot keep it in",
+        "fn add(h: task.Handle[Int], c: Shared[Int]) {\n    c.set(h.join())\n}\nfn main() {\n    let c = Shared.new(0)\n    task.scope(|s| {\n        let h = s.spawn(|| 4)\n        add(h, c)\n    })\n    print(c.get())\n}\n",
+        "4\n",
+    );
+}
+
+#[test]
+fn a_closure_from_outside_does_not_store_what_it_is_given() {
+    let cell = "    let cell: Shared[Opt[task.Handle[Int]]] = Shared.new(none)\n    let put = |h: task.Handle[Int]| cell.set(some(h))\n";
+    refused("called inside", &format!("fn main() {{\n{cell}    task.scope(|s| {{\n        put(s.spawn(|| 1))\n    }})\n    print(cell.get().is_some())\n}}\n"));
+    refused("handed to a helper", &format!("fn give(f: |task.Handle[Int]| -> (), h: task.Handle[Int]) {{\n    f(h)\n}}\nfn main() {{\n{cell}    task.scope(|s| {{\n        give(put, s.spawn(|| 1))\n    }})\n    print(cell.get().is_some())\n}}\n"));
+    accepted(
+        "a helper given two handles, a struct with a counter and a callback",
+        "fn both(a: task.Handle[Int], b: task.Handle[Int]) -> Int {\n    a.join() + b.join()\n}\nstruct App {\n    n: Shared[Int]\n    cb: || -> Int\n}\nimpl App {\n    fn run(self, s: task.Scope) -> Int {\n        s.spawn(|| 2).join()\n    }\n}\nfn main() {\n    let app = App { n: Shared.new(0), cb: || 1 }\n    task.scope(|o| {\n        let h = o.spawn(|| 3)\n        task.scope(|i| {\n            print(both(h, i.spawn(|| 4)))\n            print(app.run(i))\n        })\n    })\n}\n",
+        "7\n2\n",
+    );
+}

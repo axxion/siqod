@@ -218,6 +218,12 @@ local=="read_line"or local=="read_all"or local=="read_bytes"or local=="lines"
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool],lib:Bool)->Walker{
 Walker{cands:[],reads:[],rlocals:ck.rlocals,scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:ck.flows,lent:ck.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:ck.promoted}
 }
+fn is_range(e:ast.Expr)->Bool{
+match e.kind{
+Range{..}=>true
+_=>false
+}
+}
 impl Walker{
 // A walker over a part of this body with the same program around it and a `Body` of its own.
 fn child(self,unsafe_depth:Int,handled:List[Str],io_input:Int,direct:List[Int])->Walker{
@@ -1317,14 +1323,7 @@ self.source(name.span.lo,init,false)
 self.expr(init)
 }
 Assign{place,value,..}=>{
-match self.local_of(place){
-some(l)=>if self.srcs.contains(l){
-var all=self.srcs.get(l).unwrap_or([])
-all.push(value)
-let _p=self.srcs.insert(l,all)
-}
-none=>{}
-}
+self.assigned_source(place,value)
 self.expr(place)
 self.expr(value)
 }
@@ -1353,6 +1352,55 @@ some(Local(l))=>some(l)
 _=>none
 }
 _=>none
+}
+}
+// What an assignment puts into the followed locals. In a tuple place each part is paired with its value where both are written as
+// tuples; a local that gets part of one value (`(f, g) = pair`) is judged by its type from then on, as a changed one.
+fn assigned_source(mut self,place:ast.Expr,value:ast.Expr){
+match place.kind{
+TupleLit(places)=>{
+match value.kind{
+TupleLit(es)=>{
+if es.len()==places.len(){
+for k in 0..places.len(){
+self.assigned_source(places[k],es[k])
+}
+return
+}
+}
+_=>{}
+}
+for p in places{
+self.unfollowed(p)
+}
+}
+_=>{
+match self.local_of(place){
+some(l)=>if self.srcs.contains(l){
+var all=self.srcs.get(l).unwrap_or([])
+all.push(value)
+let _p=self.srcs.insert(l,all)
+}
+none=>{}
+}
+}
+}
+}
+fn unfollowed(mut self,place:ast.Expr){
+match place.kind{
+TupleLit(places)=>{
+for p in places{
+self.unfollowed(p)
+}
+}
+_=>{
+match self.local_of(place){
+some(l)=>if not self.changed.contains(l){
+self.changed.push(l)
+}
+none=>{}
+}
+}
 }
 }
 fn source(mut self,lo:Int,init:ast.Expr,fixed:Bool){
@@ -1458,6 +1506,44 @@ match e.kind{
 BlockExpr(b)=>self.judge_tail(b,want,mut seen)
 Unsafe(b)=>self.judge_tail(b,want,mut seen)
 Comptime(x)=>self.judge(x,want,mut seen)
+// A `loop` is what its `break`s give it; those of a loop or a closure written inside are theirs.
+Loop(body)=>{
+let all=ast.walk_block(body,[])
+let inner=all.filter(|x|match x.kind{
+Loop(_)=>true
+For{..}=>true
+While{..}=>true
+Closure{..}=>true
+_=>false
+})
+var given=false
+for x in all{
+match x.kind{
+Break(v)=>match v{
+some(y)=>if not inner.any(|l|l.span.lo<=x.span.lo and x.span.hi<=l.span.hi){
+given=true
+self.judge(y,want,mut seen)
+}
+none=>{}
+}
+_=>{}
+}
+}
+if not given{
+self.leaf(e,want)
+}
+}
+// An element of a list written in place is one of those written.
+Index{base,args}=>match base.kind{
+ListLit(es)=>if args.len()==1 and not es.is_empty()and not is_range(args[0]){
+for x in es{
+self.judge(x,want,mut seen)
+}
+}else{
+self.leaf(e,want)
+}
+_=>self.leaf(e,want)
+}
 If{then,else_,..}=>{
 self.judge_tail(then,want,mut seen)
 match else_{
@@ -2949,15 +3035,8 @@ self.body.bounded.push((allowed,c.0,c.1,false))
 }
 }
 _=>{
-let known=match f.kind{
-Ident(_)=>match self.def(f){
-some(Item(_))=>true
-some(Local(l))=>self.srcs.contains(l)
-_=>false
-}
-_=>false
-}
-if known{
+// Any other value (a local, a field, an element, a part of a tuple, what a call or a branch gives) is judged as one that
+// goes into a function type without `!async`: by its parts, else by what its own type lists.
 var allowed:List[Str]=[]
 for x in known_effects(){
 if x!="async"{
@@ -2965,15 +3044,16 @@ allowed.push(x)
 }
 }
 self.meet(f,types.Ty.TFn([],types.Ty.TUnit,allowed))
-}
 match self.etypes.get(typeck.key(f.span.lo,f.span.hi)){
 some(TFn(_,_,effects))=>{
 if effects.contains("async"){
+let _d=self.done.insert("{f.span.lo}:{f.span.hi}",true)
 var d=diag.error("E0488",f.span.lo,f.span.hi,"this function waits (`!async`), but `{what}` runs it on a thread of its own")
 d.note(note)
 self.found.push(d)
 }else if effects.any(|x|not known_effects().contains(x)and x!="noalloc"and x!="nopanic"){
 // A function whose effects are a parameter (`f:||->T!e` of a wrapper): which effects it has is not known here, and one of them may be a wait.
+let _d=self.done.insert("{f.span.lo}:{f.span.hi}",true)
 var d=diag.error("E0488",f.span.lo,f.span.hi,"the effects of this function are not known here (an effect parameter), and one of them may be a wait (`!async`), which `{what}` cannot run on a thread of its own")
 d.note("pass a closure or a function whose effects are written out (`||->T !io`), not one that the caller of this function chooses")
 self.found.push(d)

@@ -55,6 +55,8 @@ next_scope:Bool
 tied_caps:List[Int]
 tied_closures:Map[Int,Int]
 tied_locals:Map[Int,Int]
+// Locals bound to a closure that holds what it can store into (a `Shared` of handles, a `var` of them).
+storing:Map[Int,Bool]
 // The `let` locals whose value was made with nothing of a scope in it, with the `mark` of the scope it was so for (`free`).
 free_locals:Map[Int,Int]
 // Whether the body of a scope being checked hands out, by `return` or `?`, something of the scope; and what the last body did.
@@ -255,6 +257,82 @@ return true
 }
 }
 false
+}
+// Whether a function that only borrows a value of `t` can still put something into it for others to see: it holds a `Shared`, an
+// `Atomic`, a `Ref` or a channel.
+fn holds_shared(cx:tyctx.Cx,t:types.Ty,mut seen:List[Int])->Bool{
+match t{
+TBuiltin(b,ts)=>match b{
+Shared=>true
+Atomic=>true
+Ref=>true
+_=>ts.any(|x|holds_shared(cx,x,mut seen))
+}
+TTuple(ts)=>ts.any(|x|holds_shared(cx,x,mut seen))
+TAdt(id,ts)=>{
+let n=cx.adts[id].name
+if n=="task.Channel"or n=="task.JobPool"{
+return true
+}
+if ts.any(|x|holds_shared(cx,x,mut seen)){
+return true
+}
+if seen.contains(id){
+return false
+}
+seen.push(id)
+match cx.adts[id].kind{
+StructKind(fields)=>fields.any(|f|holds_shared(cx,f.ty,mut seen))
+EnumKind(vs)=>vs.any(|v|v.fields.any(|f|holds_shared(cx,f.ty,mut seen)))
+}
+}
+_=>false
+}
+}
+// Whether `t` has a `Shared`, a channel or a job pool whose content could hold a handle or a function value.
+fn keeps_type(cx:tyctx.Cx,t:types.Ty,mut seen:List[Int])->Bool{
+match t{
+TBuiltin(b,ts)=>{
+let cell=match b{
+Shared=>true
+Atomic=>true
+Ref=>true
+_=>false
+}
+if cell and ts.any(|x|tied_or_fn(cx,x)){
+return true
+}
+ts.any(|x|keeps_type(cx,x,mut seen))
+}
+TTuple(ts)=>ts.any(|x|keeps_type(cx,x,mut seen))
+TAdt(id,ts)=>{
+let n=cx.adts[id].name
+if n=="task.JobPool"{
+return true
+}
+var a:List[Int]=[]
+if ts.any(|x|tied_or_fn(cx,x))and(n=="task.Channel"or holds_shared(cx,t,mut a)){
+return true
+}
+if ts.any(|x|keeps_type(cx,x,mut seen)){
+return true
+}
+if seen.contains(id){
+return false
+}
+seen.push(id)
+match cx.adts[id].kind{
+StructKind(fields)=>fields.any(|f|keeps_type(cx,f.ty,mut seen))
+EnumKind(vs)=>vs.any(|v|v.fields.any(|f|keeps_type(cx,f.ty,mut seen)))
+}
+}
+_=>false
+}
+}
+fn tied_or_fn(cx:tyctx.Cx,t:types.Ty)->Bool{
+var a:List[Int]=[]
+var b:List[Int]=[]
+is_tied(cx,t,mut a)or may_hold_fn(cx,t,false,mut b)
 }
 // Whether values of `t` may move to another task: not `Ref`, `Weak`, `Ptr` or what holds them (`Shared` and
 // `Atomic` are made to cross). The type is looked through as deep as it goes (9.181). `seen` is every struct and enum
@@ -694,16 +772,7 @@ none=>{}
 Assign{op,place,value}=>{
 self.expr(value)
 self.assign_target(place,op)
-if not self.scopes.is_empty(){
-let mark=self.scopes[self.scopes.len()-1]
-if self.outside(place,mark)and self.leaves(value,mark){
-self.escape_error(value.span,"assigning this to a variable outside the scope")
-}
-}
-match self.local(place.span.lo){
-some(l)=>self.note_tied(l,value)
-none=>{}
-}
+self.assigned(place,value)
 }
 Defer(e)=>self.expr(e)
 ExprStmt(e)=>self.expr(e)
@@ -713,6 +782,40 @@ match msg{
 some(m)=>self.expr(m)
 none=>{}
 }
+}
+}
+}
+}
+// What an assignment stores, place by place (`((a, b), c) = ..`): a value that belongs to the scope does not go to a place
+// outside it, and a local that gets one remembers it.
+fn assigned(mut self,place:ast.Expr,value:ast.Expr){
+match place.kind{
+TupleLit(places)=>{
+match value.kind{
+TupleLit(es)=>{
+if es.len()==places.len(){
+for k in 0..places.len(){
+self.assigned(places[k],es[k])
+}
+return
+}
+}
+_=>{}
+}
+for p in places{
+self.assigned(p,value)
+}
+}
+_=>{
+if not self.scopes.is_empty(){
+let mark=self.scopes[self.scopes.len()-1]
+if self.outside(place,mark)and self.leaves(value,mark){
+self.escape_error(value.span,"assigning this to a variable outside the scope")
+}
+}
+match self.local(place.span.lo){
+some(l)=>self.note_tied(l,value)
+none=>{}
 }
 }
 }
@@ -1523,8 +1626,34 @@ ExprStmt(e)=>self.carries(e,mark)
 _=>false
 }
 }
+// Whether a closure written here holds, from outside itself, something a scope's handle could be put into through it.
+fn stores(self,e:ast.Expr)->Bool{
+match e.kind{
+Closure{body,..}=>ast.walk(body,[]).any(|x|match x.kind{
+Ident(_)=>match self.local(x.span.lo){
+some(l)=>self.rlocals[l].lo<e.span.lo and(self.can_keep(x)or self.rlocals[l].mutable and self.holds_tied(x))
+none=>false
+}
+_=>false
+})
+_=>false
+}
+}
+// Whether the type of `e` can be stored into through a borrow: a shared cell or a channel of what holds a handle or a function.
+fn can_keep(self,e:ast.Expr)->Bool{
+match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>{
+var seen:List[Int]=[]
+keeps_type(self.cx,t,mut seen)
+}
+none=>false
+}
+}
 // Remembers that local `l` holds a closure over a scope or a handle, when `value` does.
 fn note_tied(mut self,l:Int,value:ast.Expr){
+if self.stores(value){
+let _s=self.storing.insert(l,true)
+}
 let latest=self.latest_of(value)
 if latest>=0{
 self.tie(l,latest)
@@ -1713,6 +1842,7 @@ out=true
 }
 }
 if not out{
+self.check_shared_args(callee,args,has_receiver,recv,mark)
 return
 }
 for a in args{
@@ -1722,6 +1852,63 @@ return
 }
 }
 }
+// A function or method that is given both something that belongs to the scope and something from outside that it can store into
+// while only borrowing it (a `Shared`, a channel, a struct that holds one, a scope around this one).
+fn check_shared_args(mut self,callee:ast.Expr,args:List[ast.Arg],has_receiver:Bool,recv:ast.Expr,mark:Int){
+var given=args.map(|a|a.expr)
+if has_receiver{
+given.push(recv)
+}
+// A closure from outside that stores what it is given.
+if self.storing_outside(callee,mark){
+given.push(callee)
+}
+for i in 0..given.len(){
+if not self.keeps(given[i],mark){
+continue
+}
+for j in 0..given.len(){
+if i!=j and self.leaves(given[j],mark){
+self.escape_error(given[j].span,"passing this along with what can store it outside the scope")
+return
+}
+}
+}
+}
+fn storing_outside(self,e:ast.Expr,mark:Int)->Bool{
+match e.kind{
+Ident(_)=>match self.local(e.span.lo){
+some(l)=>self.storing.contains(l)and self.declared_before(l,mark)
+none=>false
+}
+_=>false
+}
+}
+// Whether `e` is from outside the scope and can be stored into through a borrow.
+fn keeps(self,e:ast.Expr,mark:Int)->Bool{
+if self.storing_outside(e,mark){
+return true
+}
+let t=match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>t
+none=>return false
+}
+let scope=match t{
+TAdt(id,_)=>self.cx.adts[id].name=="task.Scope"or self.cx.adts[id].name=="task.FailScope"
+_=>false
+}
+if not scope and not self.can_keep(e){
+return false
+}
+ast.walk(e,[]).any(|x|match x.kind{
+Ident(_)=>match self.local(x.span.lo){
+some(l)=>self.declared_before(l,mark)
+none=>false
+}
+SelfValue=>true
+_=>false
+})
+}
 fn func(mut self,f:ast.FnDecl){
 let b=match f.body{
 some(x)=>x
@@ -1730,6 +1917,7 @@ none=>return
 self.moved=Map.new()
 self.tied_closures=Map.new()
 self.tied_locals=Map.new()
+self.storing=Map.new()
 self.free_locals=Map.new()
 self.self_mutable=false
 self.borrowed=[]
@@ -1764,7 +1952,7 @@ self.block(b)
 }
 /// The findings of ownership checking over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
-var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[],second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new()}
+var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[],second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new(),storing:Map.new()}
 for i in 0..nuser{
 match ck.cx.items[i].kind{
 Fn(f)=>c.func(f)

@@ -162,7 +162,8 @@ fn the_core_agrees_on_the_values_of_listed_function_types() {
         let dir = common::program(&file, &format!("{HEAD}{body}\n"));
         compare(&dir, name, &file, &mut differ, &mut skipped);
     }
-    judge(differ, skipped, &[], &[]);
+    // `loop_value`: both refuse it; `effects.sq` points at the value the `break` gives, the core at the `loop`.
+    judge(differ, skipped, &["loop_value"], &[]);
 }
 
 #[test]
