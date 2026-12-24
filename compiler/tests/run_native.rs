@@ -130,6 +130,21 @@ fn an_existing_target_directory_is_kept() {
     assert_eq!(names(&pkg.join("target")), ["keep.txt"]);
 }
 
+/// A `target/` that cannot be written is named, and so is what made the run a build.
+#[test]
+fn an_unwritable_target_says_why_the_program_is_built() {
+    let dir = common::scratch("run-native-unwritable");
+    std::fs::write(dir.join("p.sq"), "use std.proc\nfn main(){\n  match proc.run(\"definitely-not-a-program-xyz\", []){\n    ok(s)=>print(\"ok {s}\")\n    err(e)=>print(\"err {e}\")\n  }\n}\n").unwrap();
+    // A file where the directory would be: nothing can be written below it, on every system.
+    std::fs::write(dir.join("target"), "").unwrap();
+    let mut cmd = Command::new(common::siq());
+    cmd.current_dir(&dir).args(["run", "p.sq"]).env_remove("SIQ_RUN_INTERPRETER").env_remove("SIQ_FS_ROOTS").env_remove("SIQ_EFFECT_TRACE");
+    let o = common::output_within(&mut cmd).unwrap();
+    let err = common::text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("this program starts a program, so `siq run` builds it, and the directory `./target` is not writable"), "{err}");
+}
+
 /// A program that installs `fs.memory()` and reads and writes text in it, and one that only reads text, run on the interpreter: no `target` is made. One that opens files in a memory file system is built (the memory file system is the same on both) and prints the same.
 #[test]
 fn memory_and_text_programs_stay_on_the_interpreter() {
