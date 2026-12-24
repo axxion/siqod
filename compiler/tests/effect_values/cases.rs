@@ -54,6 +54,8 @@ const REFUSED: &[(&str, &str)] = &[
     ("returned_type_of_a_function", "fn mk(n: Int) -> (|| -> ()) {\n    touch\n}\nfn ap(g: |Int| -> (|| -> () !stdio)) !stdio {\n    run(g(1))\n}\nfn main() {\n    ap(mk)\n}"),
     ("private_list_in_a_tuple", "fn w() !stdio {\n    touch()\n}\nfn main() {\n    let (a, _) = (w, 1)\n    run(a)\n}"),
     ("local_on_a_thread", "fn waits() {\n    task.sleep(1)\n}\nfn main() {\n    let f = waits\n    let j = task.spawn_thread(f)\n    j.join()\n}"),
+    ("impl_with_a_variable_adds_an_effect", "trait T {\n    fn go[e](self, f: || -> () !e) !e\n}\nstruct S {}\nimpl T for S {\n    fn go[e](self, f: || -> () !e) !fs !e {\n        touch()\n        f()\n    }\n}\nfn use_t[X: T](x: X) !stdio {\n    x.go(|| {})\n}\nfn main() {\n    use_t(S {})\n}"),
+    ("impl_performs_a_variable_the_trait_does_not", "trait T {\n    fn go[e](self, f: || -> () !e)\n}\nstruct S {}\nimpl T for S {\n    fn go[e](self, f: || -> () !e) !e {\n        f()\n    }\n}\nfn use_t[X: T](x: X) !stdio {\n    x.go(|| {})\n}\nfn main() {\n    use_t(S {})\n}"),
 ];
 
 
@@ -65,4 +67,6 @@ const ACCEPTED: &[(&str, &str)] = &[
     ("carried_by_an_effect_variable", "fn later[e](done: || -> () !stdio !e) !stdio !e {\n    let go: || -> () !stdio !e = done\n    go()\n}\nfn main() {\n    later(|| {})\n}"),
     ("under_replacements", "fn main() {\n    with fs = fs.memory() {\n        run(|| {\n            touch()\n        })\n    }\n    with time = time.fixed(0) {\n        let now = || {\n            let _ = time.now()\n        }\n        let t: || -> () !time = now\n        t()\n    }\n    var f = || {}\n    f = || {\n        f()\n    }\n    run(f)\n}"),
     ("wider_lists", "fn all(cb: || -> () !io) !io {\n    cb()\n}\nfn apply[e](f: || -> () !e) !e {\n    f()\n}\nfn main() {\n    let f = || {\n        print(\"x\")\n    }\n    apply(f)\n    all(f)\n    run(|| { panic(\"x\") })\n    apply(touch)\n}"),
+    ("impl_with_the_variable_of_the_trait", "trait T {\n    fn go[e](self, f: || -> () !e) !e !stdio\n}\nstruct S {}\nimpl T for S {\n    fn go[e](self, f: || -> () !e) !e !stdio {\n        print(\"s\")\n        f()\n    }\n}\nfn use_t[X: T](x: X) !stdio {\n    x.go(|| {})\n}\nfn main() {\n    use_t(S {})\n}"),
+    ("impl_performs_less_than_the_trait", "trait T {\n    fn go[e](self, f: || -> () !e) !e !stdio\n}\nstruct S {}\nimpl T for S {\n    fn go[e](self, f: || -> () !e) !e {\n        f()\n    }\n}\nfn use_t[X: T](x: X) !stdio {\n    x.go(|| {})\n}\nfn main() {\n    use_t(S {})\n}"),
 ];

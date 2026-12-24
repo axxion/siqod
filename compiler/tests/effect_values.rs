@@ -27,6 +27,8 @@ fn a_value_that_goes_past_a_listed_type_is_refused() {
             let want: &[&str] = match *name {
                 "private_written_list" | "private_list_in_a_tuple" => &["E0440"],
                 "dyn_trait" => &["E0440", "E0488"],
+                // What a method of an impl may perform is bounded by the trait's method, with effect parameters too.
+                n if n.starts_with("impl_") => &["E0524"],
                 _ => &["E0488"],
             };
             (got != want).then(|| format!("{name}: {got:?}"))
