@@ -188,6 +188,7 @@ pub closures:Int
 // Structural equality functions by type.
 pub eq_fns:Map[Str,Int]
 pub hash_fns:Map[Str,Int]
+pub show_fns:Map[Str,Int]
 pub cmp_fns:Map[Str,Int]
 pub comptimes:List[(Int,Int,Int)]
 // The `test` and `prop` blocks, in the order of the program.
@@ -383,7 +384,7 @@ Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),va
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],naked_item:-1,tests_itself:false,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],checks:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,many_name:"",inst_counts:Map.new(),no_simd:false,proved:Map.new(),built:Map.new(),invs:contracts.invariants_of(ck),os_windows:false,os_macos:false,os_linux:false,cover_all:false,prove_all:false,skip_tests:false,cell_points:false,noalloc_closures:[],src:"",parts:[],nl:[],nl_done:false,cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
+Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],naked_item:-1,tests_itself:false,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),show_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],checks:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,many_name:"",inst_counts:Map.new(),no_simd:false,proved:Map.new(),built:Map.new(),invs:contracts.invariants_of(ck),os_windows:false,os_macos:false,os_linux:false,cover_all:false,prove_all:false,skip_tests:false,cell_points:false,noalloc_closures:[],src:"",parts:[],nl:[],nl_done:false,cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
 }
 // Expressions nested in `e`, pre-order (`ast.walk`).
 fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
@@ -2780,6 +2781,10 @@ none=>{}
 }
 TTuple(_)=>return self.call_str_fn("of_tuple",vt,v,str_ty)
 TAdt(id,_)=>{
+if self.chains(vt){
+let f=self.show_function(vt)
+return self.emit(sir.Inst.ICall(f,[v]),str_ty)
+}
 let f=match self.ck.cx.adts[id].kind{
 EnumKind(_)=>"of_variant"
 StructKind(_)=>"of_struct"
@@ -6834,8 +6839,8 @@ fn starts_lower(s:Str)->Bool{
 s.byte_len()>0 and s.byte_at(0)>=97 and s.byte_at(0)<=122
 }
 impl Lw{
-// Whether a variant of the enum type `t` ends in a field of type `t` itself (a list, a chain): `eq` and `cmp` of such a type go on with that
-// field in a loop, so that a chain of any length takes a bounded stack. (Other shapes recurse: `Shared`, `List`, a field before the last.)
+// Whether a variant of the enum type `t` ends in a field of type `t` itself (a list, a chain): `eq`, `cmp`, `hash` and `show` of such a type
+// go on with that field in a loop, so that a chain of any length takes a bounded stack. (Other shapes recurse: `Shared`, `List`, a field before the last.)
 fn chains(self,t:types.Ty)->Bool{
 match t{
 TAdt(id,args)=>{
@@ -7201,9 +7206,25 @@ func.borrowed=[true]
 let saved=self.fs
 self.fs=new_fs(func,Map.new(),int)
 self.fs.fn_name="hash"
-let a=self.fs.f.blocks[0].params[0]
+var a=self.fs.f.blocks[0].params[0]
 let zero=self.emit(sir.Inst.IConst(sir.Const.KInt(0)),int)
 var h=zero
+// A chain (`chains`) is walked down in a loop that keeps what each link mixed so far; `unwind` then mixes them from the last link up,
+// which gives the value the recursion would give.
+var head=-1
+var unwind=-1
+var stack=-1
+let ints=types.Ty.TBuiltin(types.BuiltinTy.List,[int])
+if self.chains(t){
+let empty=self.emit(sir.Inst.IBuiltin("list",[]),ints)
+head=self.new_block()
+let x=self.add_param(head,t)
+stack=self.add_param(head,ints)
+unwind=self.new_block()
+self.jump(head,[a,empty])
+self.switch_to(head)
+a=x
+}
 match types.tuple_ty(t){
 TTuple(ts)=>{
 for i in 0..ts.len(){
@@ -7241,17 +7262,30 @@ self.term(sir.Term.TBranch(is_v,here,[],next,[]))
 self.seal(here)
 self.switch_to(here)
 var hv=base
+var again=false
 for kf in 0..v.fields.len(){
 let ft=typeck.subst_map(v.fields[kf].ty,map)
 let x=self.emit(sir.Inst.IVariantField(a,vi,kf),ft)
+if head>=0 and kf==v.fields.len()-1 and ft==t{
+let kept=self.emit(sir.Inst.IBuiltin("List.push",[stack,hv]),ints)
+self.jump(head,[x,kept])
+again=true
+}else{
 let hx=self.hash_value(x,ft)
 hv=self.call_inherent(int,"hash_mix",[hv,hx],int)
 }
-self.ret(hv)
+}
+if not again{
+self.hashed(hv,unwind,stack)
+}
 self.seal(next)
 self.switch_to(next)
 }
-self.ret(base)
+self.hashed(base,unwind,stack)
+if head>=0{
+self.seal(head)
+self.unwind_hash(unwind,ints)
+}
 }
 }
 }
@@ -7261,6 +7295,156 @@ let f=self.finish_fn()
 self.fs=saved
 self.funcs.set(fid,f)
 fid
+}
+// The end of one walk of `hash_function`: return `h`, or in a chain mix it with what the links above kept.
+fn hashed(mut self,h:Int,unwind:Int,stack:Int){
+if unwind<0{
+self.ret(h)
+return
+}
+let int=types.Ty.TInt(types.IntTy.I64)
+let n=self.emit(sir.Inst.IBuiltin("List.len",[stack]),int)
+self.jump(unwind,[h,stack,n])
+}
+fn unwind_hash(mut self,unwind:Int,ints:types.Ty){
+let int=types.Ty.TInt(types.IntTy.I64)
+let h=self.add_param(unwind,int)
+let stack=self.add_param(unwind,ints)
+let i=self.add_param(unwind,int)
+self.switch_to(unwind)
+let zero=self.emit(sir.Inst.IConst(sir.Const.KInt(0)),int)
+let more=self.emit(sir.Inst.IBin(sir.SBin.Gt,i,zero),types.Ty.TBool)
+let step=self.new_block()
+let done=self.new_block()
+self.term(sir.Term.TBranch(more,step,[],done,[]))
+self.seal(step)
+self.seal(done)
+self.switch_to(step)
+let one=self.emit(sir.Inst.IConst(sir.Const.KInt(1)),int)
+let j=self.emit(sir.Inst.IBin(sir.SBin.Sub,i,one),int)
+let p=self.emit(sir.Inst.IBuiltin("index",[stack,j]),int)
+let mixed=self.call_inherent(int,"hash_mix",[p,h],int)
+self.jump(unwind,[mixed,stack,j])
+self.seal(unwind)
+self.switch_to(done)
+self.ret(h)
+}
+// The derived `show` of a chain (`chains`), as `Str.of_variant` writes it, in a loop: the pieces go into a list that is joined once, and what
+// closes each link is kept until the chain ends.
+fn show_function(mut self,t:types.Ty)->Int{
+let k=ty_key(t)
+match self.show_fns.get(k){
+some(f)=>return f
+none=>{}
+}
+let int=types.Ty.TInt(types.IntTy.I64)
+let str_t=types.Ty.TStr
+let strs=types.Ty.TBuiltin(types.BuiltinTy.List,[str_t])
+let name="show[{self.ck.cx.show(t)}]"
+let fid=self.reserve(name)
+let _p=self.show_fns.insert(k,fid)
+var func=sir.new_func(name,[t],str_t,[])
+func.borrowed=[true]
+let saved=self.fs
+self.fs=new_fs(func,Map.new(),str_t)
+self.fs.fn_name="show"
+let a=self.fs.f.blocks[0].params[0]
+let no_parts=self.emit(sir.Inst.IBuiltin("list",[]),strs)
+let no_closers=self.emit(sir.Inst.IBuiltin("list",[]),strs)
+let head=self.new_block()
+let x=self.add_param(head,t)
+var parts=self.add_param(head,strs)
+let closers=self.add_param(head,strs)
+let end=self.new_block()
+let all=self.add_param(end,strs)
+let kept=self.add_param(end,strs)
+let i=self.add_param(end,int)
+self.jump(head,[a,no_parts,no_closers])
+self.switch_to(head)
+let entered=parts
+match t{
+TAdt(id,args)=>{
+let def=self.ck.cx.adts[id]
+let map=self.adt_map(def,args)
+match def.kind{
+EnumKind(vs)=>{
+let tag=self.emit(sir.Inst.ITag(x),int)
+for vi in 0..vs.len(){
+let v=vs[vi]
+let here=self.new_block()
+let next=self.new_block()
+let is_v=self.cmp_const(tag,sir.Const.KInt(vi),int)
+self.term(sir.Term.TBranch(is_v,here,[],next,[]))
+self.seal(here)
+self.switch_to(here)
+let open=if v.fields.is_empty(){v.name}else if v.named{v.name+" \{ "}else{v.name+"("}
+let close=if v.named{" }"}else{")"}
+parts=self.piece(entered,open)
+var again=false
+for kf in 0..v.fields.len(){
+if kf>0{
+parts=self.piece(parts,", ")
+}
+if v.named{
+parts=self.piece(parts,"{v.fields[kf].name}: ")
+}
+let ft=typeck.subst_map(v.fields[kf].ty,map)
+let y=self.emit(sir.Inst.IVariantField(x,vi,kf),ft)
+if kf==v.fields.len()-1 and ft==t{
+let c=self.emit(sir.Inst.IConst(sir.Const.KStr(close)),str_t)
+let more=self.emit(sir.Inst.IBuiltin("List.push",[closers,c]),strs)
+self.jump(head,[y,parts,more])
+again=true
+}else{
+let text=self.show_item(y,ft,str_t)
+parts=self.emit(sir.Inst.IBuiltin("List.push",[parts,text]),strs)
+}
+}
+if not again{
+if not v.fields.is_empty(){
+parts=self.piece(parts,close)
+}
+let n=self.emit(sir.Inst.IBuiltin("List.len",[closers]),int)
+self.jump(end,[parts,closers,n])
+}
+self.seal(next)
+self.switch_to(next)
+}
+self.term(sir.Term.TUnreachable)
+}
+StructKind(_)=>{}
+}
+}
+_=>{}
+}
+self.seal(head)
+self.switch_to(end)
+let zero=self.emit(sir.Inst.IConst(sir.Const.KInt(0)),int)
+let more=self.emit(sir.Inst.IBin(sir.SBin.Gt,i,zero),types.Ty.TBool)
+let step=self.new_block()
+let done=self.new_block()
+self.term(sir.Term.TBranch(more,step,[],done,[]))
+self.seal(step)
+self.seal(done)
+self.switch_to(step)
+let one=self.emit(sir.Inst.IConst(sir.Const.KInt(1)),int)
+let j=self.emit(sir.Inst.IBin(sir.SBin.Sub,i,one),int)
+let c=self.emit(sir.Inst.IBuiltin("index",[kept,j]),str_t)
+let added=self.emit(sir.Inst.IBuiltin("List.push",[all,c]),strs)
+self.jump(end,[added,kept,j])
+self.seal(end)
+self.switch_to(done)
+let out=self.emit(sir.Inst.IBuiltin("Str.join_all",[all]),str_t)
+self.ret(out)
+let f=self.finish_fn()
+self.fs=saved
+self.funcs.set(fid,f)
+fid
+}
+// `parts` with the constant `text` added.
+fn piece(mut self,parts:Int,text:Str)->Int{
+let s=self.emit(sir.Inst.IConst(sir.Const.KStr(text)),types.Ty.TStr)
+self.emit(sir.Inst.IBuiltin("List.push",[parts,s]),types.Ty.TBuiltin(types.BuiltinTy.List,[types.Ty.TStr]))
 }
 // A hash of `v` (of type `t`) as an `Int`; values that are `==` hash alike. Numbers, characters,
 // text, lists, tuples, structs and enums hash by content. A type with an `Eq` impl of its own, and

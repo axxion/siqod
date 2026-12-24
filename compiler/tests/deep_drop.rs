@@ -238,9 +238,9 @@ fn a_deep_value_is_handed_to_a_thread_on_a_bounded_stack() {
     assert_eq!(out, expected(n), "{err}");
 }
 
-/// The derived `eq` and `cmp` of a chain whose link is the last field of its variant go on with it in a loop.
+/// The derived `eq`, `cmp`, `hash` and `show` of a chain whose link is the last field of its variant go on with it in a loop.
 const COMPARED: &str = r#"
-@derive(Eq, Ord)
+@derive(Eq, Ord, Hash, Show)
 enum L {
     End
     Cons(Int, L)
@@ -258,12 +258,14 @@ fn main() {
     let a = build({N}, 1)
     let b = build({N}, 2)
     print("{a == b} {a == build({N}, 1)} {a.cmp(b)} {b.cmp(a)} {a.cmp(a)}")
+    print("{a.hash() == build({N}, 1).hash()} {a.hash() == b.hash()} {"{a}".len() > {N}}")
+    print(build(2, 7))
 }
 "#;
 
 #[test]
-fn a_million_links_compare_on_a_bounded_stack() {
-    let want = "false true Less Greater Equal\n";
+fn a_million_links_compare_hash_and_show_on_a_bounded_stack() {
+    let want = "false true Less Greater Equal\ntrue false true\nCons(1, Cons(0, Cons(7, End)))\n";
     let exe = common::build_exe("t", &COMPARED.replace("{N}", "1000000"), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
     let o = common::run_exe(&exe, &[]);
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
