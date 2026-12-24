@@ -1,24 +1,32 @@
 // W0025: `time.sleep` where it holds up more than the caller: it stops the thread, not the task, so other tasks do not run meanwhile,
-// and under a `Shared` lock every other user of the value waits too. Reported where the call is written in a function that says
-// `!async`, in a closure given to `spawn` or `task.start`, or in a closure that runs under the lock. A call through a helper, a
-// function value or a closure kept in a local is not followed. Quiet inside `with time = ..` (the sleep moves a fake clock) and in
-// a closure that runs on a thread of the system (`task.spawn_thread`, `JobPool.submit`, the data-parallel helpers).
+// and under a `Shared` lock every other user of the value waits too. Reported where the call is written in a function that is
+// `!async` (by its signature, or a private one inferred so; not `main` by inference), in a closure given to `spawn` or
+// `task.start`, or in a closure that runs under the lock. A call of a named function or method of the program that sleeps counts
+// as the call of `time.sleep` it makes, when a call of it comes to the sleep: written in its body or in that of a function it
+// calls, not in a closure, a branch or an arm, and with no `return` or `?` before it (the backoff of a retry is not one). A
+// function that is itself `!async` is reported at its own sleep. A function value or a closure kept in a local is not followed. Quiet inside
+// `with time = ..` (the sleep moves a fake clock) and in a closure that runs on a thread of the system (`task.spawn_thread`,
+// `JobPool.submit`, the data-parallel helpers).
 use pkg.ast
 use pkg.diag
 use pkg.resolver
 use pkg.stdlink
+use pkg.summaries
 use pkg.typeck
 use pkg.types
-/// The findings over the first `nuser` items of the program.
-pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
-var found:List[diag.Diag]=[]
+/// The findings over the first `nuser` items of the program; `waits`: where the names of the `!async` functions stand.
+pub fn check(ck:typeck.Ck,nuser:Int,waits:Set[Int])->List[diag.Diag]{
+var w=Walk{ck:ck,sums:summaries.new(ck),waits:waits,sleeps:Map.new(),found:[]}
 for i in 0..nuser{
+if ast.item_pkg(ck.cx.items[i])=="std"{
+continue
+}
 match ck.cx.items[i].kind{
-Fn(f)=>function(ck,f,mut found)
+Fn(f)=>w.function(f)
 Impl(im)=>{
 for it in im.items{
 match it.kind{
-Fn(f)=>function(ck,f,mut found)
+Fn(f)=>w.function(f)
 _=>{}
 }
 }
@@ -26,47 +34,67 @@ _=>{}
 Trait(t)=>{
 for it in t.items{
 match it.kind{
-Fn(f)=>function(ck,f,mut found)
+Fn(f)=>w.function(f)
 _=>{}
 }
 }
 }
-Test(t)=>body(ck,t.body,false,mut found)
+Test(t)=>w.body(t.body,false)
 _=>{}
 }
 }
-found
+w.found
 }
-fn function(ck:typeck.Ck,f:ast.FnDecl,mut found:List[diag.Diag]){
-match f.body{
-some(b)=>body(ck,b,f.effects.any(|e|e.name=="async"),mut found)
+// What the body of a function says about sleeping.
+struct Scan{
+sleeps:List[ast.Span]
+// The calls of functions of the program, with their callee.
+calls:List[(ast.Span,ast.FnDecl)]
+// The closures, those that run under a lock, as tasks, and on threads of the system; the blocks with a fake clock.
+closures:List[ast.Span]
+locked:List[ast.Span]
+tasks:List[ast.Span]
+threads:List[ast.Span]
+faked:List[ast.Span]
+}
+struct Walk{
+ck:typeck.Ck
+sums:summaries.Sums
+waits:Set[Int]
+// Whether a call of a function, by where its name stands, sleeps on the thread of the caller.
+sleeps:Map[Int,Bool]
+found:List[diag.Diag]
+}
+impl Walk{
+fn scan(self,b:ast.Block)->Scan{
+var out=Scan{sleeps:[],calls:[],closures:[],locked:[],tasks:[],threads:[],faked:[]}
+for e in ast.walk_block(b,[]){
+match e.kind{
+Closure{..}=>out.closures.push(e.span)
+Call{callee,args}=>{
+if std_fn(self.ck,callee)=="time.sleep"{
+out.sleeps.push(e.span)
+}else{
+match self.sums.target(callee){
+some(t)=>{
+if t.std==""{
+out.calls.push((e.span,t.decl))
+}
+}
 none=>{}
 }
 }
-fn body(ck:typeck.Ck,b:ast.Block,waits:Bool,mut found:List[diag.Diag]){
-var sleeps:List[ast.Span]=[]
-// The closures that run under a lock, as tasks, and on threads of the system; the blocks with a fake clock.
-var locked:List[ast.Span]=[]
-var tasks:List[ast.Span]=[]
-var threads:List[ast.Span]=[]
-var faked:List[ast.Span]=[]
-for e in ast.walk_block(b,[]){
-match e.kind{
-Call{callee,args}=>{
-if std_fn(ck,callee)=="time.sleep"{
-sleeps.push(e.span)
-}
-let kind=closure_runs(ck,callee)
+let kind=closure_runs(self.ck,callee)
 if kind!=""{
 for a in args{
 match a.expr.kind{
 Closure{..}=>{
 if kind=="lock"{
-locked.push(a.expr.span)
+out.locked.push(a.expr.span)
 }else if kind=="task"{
-tasks.push(a.expr.span)
+out.tasks.push(a.expr.span)
 }else{
-threads.push(a.expr.span)
+out.threads.push(a.expr.span)
 }
 }
 _=>{}
@@ -75,10 +103,10 @@ _=>{}
 }
 }
 With{name,body,..}=>{
-match ck.uses.get(name.span.lo){
+match self.ck.uses.get(name.span.lo){
 some(Import(m))=>{
-if stdlink.use_module(ck.cx.items[m])=="time"{
-faked.push(body.span)
+if stdlink.use_module(self.ck.cx.items[m])=="time"{
+out.faked.push(body.span)
 }
 }
 _=>{}
@@ -87,20 +115,178 @@ _=>{}
 _=>{}
 }
 }
-for s in sleeps{
-if faked.any(|x|inside(x,s)){
+out
+}
+// The calls that a run through `b` comes to when nothing returns first; false once something may have returned.
+fn always_block(self,b:ast.Block,mut out:List[ast.Expr])->Bool{
+for s in b.stmts{
+let on=match s.kind{
+Let{init,..}=>self.always(init,mut out)
+Var{init,..}=>self.always(init,mut out)
+Assign{value,..}=>self.always(value,mut out)
+ExprStmt(x)=>self.always(x,mut out)
+_=>true
+}
+if not on{
+return false
+}
+}
+true
+}
+fn always(self,e:ast.Expr,mut out:List[ast.Expr])->Bool{
+match e.kind{
+Call{callee,args}=>{
+var on=self.always(callee,mut out)
+for a in args{
+if on{
+on=self.always(a.expr,mut out)
+}
+}
+if on{
+out.push(e)
+}
+on
+}
+Closure{..}=>true
+Return(x)=>{
+match x{
+some(x)=>{
+let _v=self.always(x,mut out)
+}
+none=>{}
+}
+false
+}
+Try(x)=>{
+let _v=self.always(x,mut out)
+false
+}
+If{cond,..}=>self.always(cond,mut out)and not may_return(e)
+Match{scrutinee,..}=>self.always(scrutinee,mut out)and not may_return(e)
+While{cond,body}=>self.always(cond,mut out)and self.always_block(body,mut out)
+For{iter,body,..}=>self.always(iter,mut out)and self.always_block(body,mut out)
+Loop(body)=>self.always_block(body,mut out)
+BlockExpr(b)=>self.always_block(b,mut out)
+Unsafe(b)=>self.always_block(b,mut out)
+With{name,body,..}=>match self.ck.uses.get(name.span.lo){
+// (the sleep moves a fake clock)
+some(Import(m))=>if stdlink.use_module(self.ck.cx.items[m])=="time"{true}else{self.always_block(body,mut out)}
+_=>self.always_block(body,mut out)
+}
+Unary{expr,..}=>self.always(expr,mut out)
+Binary{lhs,..}=>self.always(lhs,mut out)and not may_return(e)
+Field{base,..}=>self.always(base,mut out)
+TupleField{base,..}=>self.always(base,mut out)
+Index{base,..}=>self.always(base,mut out)and not may_return(e)
+_=>not may_return(e)
+}
+}
+// Whether `f` is `!async`, so that a sleep in it is reported where it is written.
+fn is_waiting(self,f:ast.FnDecl)->Bool{
+f.effects.any(|e|e.name=="async")or(self.waits.contains(f.name.span.lo)and f.name.name!="main"and f.name.name!="entry_main")
+}
+// Whether calling `f` sleeps: a fixed point over `f` and what it calls.
+fn sleeping(mut self,f:ast.FnDecl)->Bool{
+match self.sleeps.get(f.name.span.lo){
+some(s)=>return s
+none=>{}
+}
+var work=[f]
+var seen:Set[Int]=Set.new()
+let _f=seen.insert(f.name.span.lo)
+var here:List[Bool]=[]
+var calls:List[List[Int]]=[]
+var i=0
+while i<work.len(){
+let g=work[i]
+var direct=false
+var to:List[Int]=[]
+match g.body{
+some(b)=>{
+if not self.is_waiting(g){
+let s=self.scan(b)
+var reached:List[ast.Expr]=[]
+let _r=self.always_block(b,mut reached)
+let comes=reached.map(|e|e.span.lo)
+direct=s.sleeps.any(|x|comes.contains(x.lo))
+for c in s.calls{
+if not comes.contains(c.0.lo){
 continue
 }
-if locked.any(|x|inside(x,s)){
-var d=diag.warning("W0025",s.lo,s.hi,"`time.sleep` while the lock of a `Shared` value is held: every other user of the value waits for it")
+let at=c.1.name.span.lo
+to.push(at)
+if self.sleeps.get(at).is_none()and seen.insert(at){
+work.push(c.1)
+}
+}
+}
+}
+none=>{}
+}
+here.push(direct)
+calls.push(to)
+i+=1
+}
+for k in 0..work.len(){
+let _p=self.sleeps.insert(work[k].name.span.lo,here[k])
+}
+loop{
+var changed=false
+for k in 0..work.len(){
+let at=work[k].name.span.lo
+if not self.sleeps.get(at).unwrap_or(false)and calls[k].any(|c|self.sleeps.get(c).unwrap_or(false)){
+let _p=self.sleeps.insert(at,true)
+changed=true
+}
+}
+if not changed{
+break
+}
+}
+self.sleeps.get(f.name.span.lo).unwrap_or(false)
+}
+fn function(mut self,f:ast.FnDecl){
+match f.body{
+some(b)=>self.body(b,self.is_waiting(f))
+none=>{}
+}
+}
+fn body(mut self,b:ast.Block,waits:Bool){
+let s=self.scan(b)
+for x in s.sleeps{
+self.judge(s,x,waits,"")
+}
+for c in s.calls{
+if(waits or s.locked.any(|x|inside(x,c.0))or s.tasks.any(|x|inside(x,c.0)))and self.sleeping(c.1){
+let parts=c.1.name.name.split(".")
+self.judge(s,c.0,waits,parts[parts.len()-1])
+}
+}
+}
+// The sleep at `x`, or the call there of `helper` that sleeps.
+fn judge(mut self,s:Scan,x:ast.Span,waits:Bool,helper:Str){
+if s.faked.any(|f|inside(f,x)){
+return
+}
+let what=if helper==""{"`time.sleep`"}else{"`{helper}` calls `time.sleep`, which"}
+if s.locked.any(|f|inside(f,x)){
+let msg=if helper==""{"`time.sleep` while the lock of a `Shared` value is held: every other user of the value waits for it"}else{"`{helper}` calls `time.sleep` while the lock of a `Shared` value is held: every other user of the value waits for it"}
+var d=diag.warning("W0025",x.lo,x.hi,msg)
 d.note("sleep outside the lock: take what is needed out, sleep, then lock again")
-found.push(d)
-}else if(waits or tasks.any(|x|inside(x,s)))and not threads.any(|x|inside(x,s)){
-var d=diag.warning("W0025",s.lo,s.hi,"`time.sleep` stops the thread, so no other task runs on it meanwhile")
+self.found.push(d)
+}else if(waits or s.tasks.any(|f|inside(f,x)))and not s.threads.any(|f|inside(f,x)){
+var d=diag.warning("W0025",x.lo,x.hi,"{what} stops the thread, so no other task runs on it meanwhile")
 d.note("`task.sleep(ms)` of `std.task` waits and lets the other tasks run; keep `time.sleep` where stopping them is meant")
-found.push(d)
+self.found.push(d)
 }
 }
+}
+fn may_return(e:ast.Expr)->Bool{
+ast.walk(e,[]).any(|x|match x.kind{
+Return(_)=>true
+Try(_)=>true
+_=>false
+})
 }
 fn inside(outer:ast.Span,s:ast.Span)->Bool{
 s.lo>=outer.lo and s.hi<=outer.hi
