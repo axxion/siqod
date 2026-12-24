@@ -253,3 +253,31 @@ fn a_handle_cannot_leave_through_another_name_or_a_kept_closure() {
         "[1, 2]\n5\n",
     );
 }
+
+/// `task.start` and the scope functions are seen where they are called, so they are not values; a container made empty, or a function
+/// given nothing of the scope, is not something of it until a handle is put in.
+#[test]
+fn a_function_value_hides_nothing_and_an_empty_value_is_free() {
+    refused("task.start through a local", "fn main() {\n    let start = task.start\n    task.scope(|s| {\n        let _h = start(|| s.spawn(|| 1).join())\n    })\n}\n");
+    refused("task.spawn_thread through a local", "fn main() {\n    let start = task.spawn_thread\n    task.scope(|s| {\n        let _h = start(|| s.failures())\n    })\n}\n");
+    refused("task.scope through a local", "fn main() {\n    let open = task.scope\n    let s = open(|s| s)\n    print(s.spawn(|| 1).join())\n}\n");
+    refused("an empty list filled and returned", "fn main() {\n    let l = task.scope(|s| {\n        var hs: List[task.Handle[Int]] = []\n        hs.push(s.spawn(|| 1))\n        hs\n    })\n    print(l.len())\n}\n");
+    refused("an empty map filled and returned", "fn main() {\n    let m = task.scope(|s| {\n        var m: Map[Int, task.Handle[Int]] = Map.new()\n        let _p = m.insert(1, s.spawn(|| 1))\n        m\n    })\n    print(m.len())\n}\n");
+    accepted(
+        "empty constructors as the result",
+        "fn empty() -> List[task.Handle[Int]] {\n    []\n}\nfn main() {\n    let m: Map[Str, task.Handle[Int]] = task.scope(|_s| Map.new())\n    let l: List[task.Handle[Int]] = task.scope(|_s| List.with_capacity(4))\n    let e = task.scope(|_s| empty())\n    print(m.len() + l.len() + e.len())\n}\n",
+        "0\n",
+    );
+}
+
+/// A function that takes a function can be given one that holds a handle, and a name with type arguments is the same function.
+#[test]
+fn a_taken_function_may_hold_a_handle_and_type_arguments_change_nothing() {
+    let fs = "    let fs: Shared[List[|| -> Int]] = Shared.new([])\n";
+    let keep = "|f: || -> Int| fs.lock(|mut v| v.push(f))";
+    let run = |call: &str| format!("    task.scope(|s| {{\n        let h = s.spawn(|| 1)\n        {call}(|| h.join())\n    }})\n}}\n");
+    refused("a closure kept by a closure", &format!("fn main() {{\n{fs}    let keep = {keep}\n{}", run("keep")));
+    refused("the same in a field", &format!("struct K {{\n    f: |(|| -> Int)| -> ()\n}}\nfn main() {{\n{fs}    let k = K {{ f: {keep} }}\n{}", run("(k.f)")));
+    refused("task.start with type arguments", "fn main() {\n    task.scope(|s| {\n        let _h = task.start[Int](|| s.spawn(|| 1).join())\n    })\n}\n");
+    accepted("task.scope with type arguments", "fn main() {\n    let x = task.scope[Int](|s| {\n        s.spawn(|| 1).join()\n    })\n    print(x)\n}\n", "1\n");
+}
