@@ -250,7 +250,8 @@ pub fn main() {
     let fixes = |d: &common::json::Value| d.get("fix").unwrap().as_array().unwrap().to_vec();
     assert_eq!(fixes(private[0]).len(), 2, "{json}");
     assert!(fixes(private[1]).is_empty(), "{json}");
-    assert_eq!(private[0].get("safe").map(|b| b.to_json()), Some("true".to_string()), "{json}");
+    // A guess: it changes what the module shows.
+    assert_eq!(private[0].get("safe").map(|b| b.to_json()), Some("false".to_string()), "{json}");
     // Apply the patches (latest first) to the struct's file.
     let mut edited = shape.to_string();
     let mut edits: Vec<(usize, String)> = Vec::new();

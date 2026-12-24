@@ -1875,11 +1875,65 @@ t
 }
 }
 }
+// The local declared at `lo`, or -1.
+fn local_at(self,lo:Int)->Int{
+for l in 0..self.rlocals.len(){
+if self.rlocals[l].lo==lo{
+return l
+}
+}
+-1
+}
+/// The name of the local declared at `lo`.
+pub fn binding_name(self,lo:Int)->Str{
+let l=self.local_at(lo)
+if l<0{""}else{self.rlocals[l].name}
+}
+/// Where the local declared at `lo` holds a `Res` ("" when it is one), for W0001.
+pub fn binding_res(self,lo:Int)->Opt[Str]{
+let l=self.local_at(lo)
+if l<0{
+return none
+}
+match self.locals[l]{
+some(t)=>{
+var seen:List[types.Ty]=[]
+self.res_inside(t,0,mut seen,true)
+}
+none=>none
+}
+}
+/// Whether the type of the local declared at `lo`, or a part of it, was never found out.
+pub fn binding_unknown(self,lo:Int)->Bool{
+let l=self.local_at(lo)
+if l<0{
+return true
+}
+match self.locals[l]{
+some(t)=>self.open_part(t,0)
+none=>true
+}
+}
+// An error anywhere in the type, or a type nothing decided: as the whole of it, or as a part where a name was not found (in a program
+// that resolves, the element of an unused `[]` or `none` is open and holds nothing). A number literal is decided: `{integer}`.
+fn open_part(self,t0:types.Ty,depth:Int)->Bool{
+if depth>16{
+return true
+}
+match self.zonk(t0){
+TError=>true
+TVar(v)=>self.kinds[v]==0 and(depth==0 or self.resolve_errors)
+TAdt(_,args)=>args.any(|x|self.open_part(x,depth+1))
+TTuple(ts)=>ts.any(|x|self.open_part(x,depth+1))
+TBuiltin(_,ts)=>ts.any(|x|self.open_part(x,depth+1))
+_=>false
+}
+}
 // Where a value of type `t` holds a `Res` ("" when it is one, none when it holds none): the elements of a list or
 // array, the parts of a tuple, what an `Opt` holds, a field of a struct, a value of an enum variant, at any depth.
 // A function value, a `dyn`, a pointer and a handle (`Shared`, `Ref`, `Weak`, `Atomic`) own no `Res` that dropping
 // them loses.
-fn res_inside(self,t0:types.Ty,depth:Int,mut seen:List[types.Ty])->Opt[Str]{
+fn res_inside(self,t0:types.Ty,depth:Int,mut seen:List[types.Ty],tasks:Bool)->Opt[Str]{
 let t=self.zonk(t0)
 if depth>16 or seen.contains(t){
 return none
@@ -1890,9 +1944,19 @@ TAdt(id,args)=>{
 if id==1{
 return some("")
 }
+// (W0001 only, `tasks`: the result of a task is in no field of its handle)
+if tasks and args.len()==1{
+let shown=self.show(t)
+if shown.starts_with("task.Handle[")or shown.starts_with("task.Thread["){
+match self.res_inside(args[0],depth+1,mut seen,tasks){
+some(p)=>return some(at_path("the result of the task",p))
+none=>{}
+}
+}
+}
 if id==0{
 if not args.is_empty(){
-match self.res_inside(args[0],depth+1,mut seen){
+match self.res_inside(args[0],depth+1,mut seen,tasks){
 some(p)=>return some(at_path("what the `Opt` holds",p))
 none=>{}
 }
@@ -1904,7 +1968,7 @@ let owner=self.cx.adts[id].name
 match self.cx.adts[id].kind{
 StructKind(fields)=>{
 for f in fields{
-match self.res_inside(subst_map(f.ty,map),depth+1,mut seen){
+match self.res_inside(subst_map(f.ty,map),depth+1,mut seen,tasks){
 some(p)=>return some(at_path("field `{f.name}` of `{owner}`",p))
 none=>{}
 }
@@ -1913,7 +1977,7 @@ none=>{}
 EnumKind(vs)=>{
 for v in vs{
 for f in v.fields{
-match self.res_inside(subst_map(f.ty,map),depth+1,mut seen){
+match self.res_inside(subst_map(f.ty,map),depth+1,mut seen,tasks){
 some(p)=>return some(at_path("variant `{v.name}` of `{owner}`",p))
 none=>{}
 }
@@ -1924,7 +1988,7 @@ none=>{}
 }
 TTuple(ts)=>{
 for i in 0..ts.len(){
-match self.res_inside(ts[i],depth+1,mut seen){
+match self.res_inside(ts[i],depth+1,mut seen,tasks){
 some(p)=>return some(at_path("element {i} of the tuple",p))
 none=>{}
 }
@@ -1938,7 +2002,7 @@ Slice=>{}
 _=>return none
 }
 for x in ts{
-match self.res_inside(x,depth+1,mut seen){
+match self.res_inside(x,depth+1,mut seen,tasks){
 some(p)=>return some(at_path("the elements",p))
 none=>{}
 }
@@ -2428,7 +2492,9 @@ missing.push("`{d.name}`")
 }
 if not missing.is_empty(){
 let close=p.span.hi-1
-self.cx.findings.push(diag.fixed("E0402",p.span.lo,p.span.hi,"pattern does not mention field{if missing.len()==1{""}else{"s"}} {missing.join(", ")}",close,close,", .. "))
+var d=diag.error("E0402",p.span.lo,p.span.hi,"pattern does not mention field{if missing.len()==1{""}else{"s"}} {missing.join(", ")}")
+d.guess_fix(close,close,", .. ")
+self.cx.findings.push(d)
 }
 }
 }
@@ -5114,7 +5180,7 @@ let shown=self.show(bt)
 let inner_s=self.show(inner)
 let what=if id==0{"Opt"}else{"Res"}
 var d=diag.error("E0425",name.span.lo,name.span.hi,"`{shown}` has no field or method `{name.name}`, but the `{inner_s}` in it has")
-d.fix(base.span.hi,base.span.hi,".unwrap()")
+d.guess_fix(base.span.hi,base.span.hi,".unwrap()")
 let ret_ok=match self.cur_ret(){
 TAdt(r,_)=>r==id
 _=>false
@@ -5584,7 +5650,7 @@ self.private_seen.push(id)
 for f in sd.fields{
 match f.vis{
 Private=>{
-d.fix(f.priv_at,f.name.span.lo,"")
+d.guess_fix(f.priv_at,f.name.span.lo,"")
 names.push(f.name.name)
 }
 _=>{}
@@ -5730,7 +5796,9 @@ entry_hi=v.span.hi
 }
 none=>{}
 }
-self.cx.findings.push(diag.fixed("E0403",f.name.span.lo,f.name.span.hi,"field `{f.name.name}` given twice",f.name.span.lo,entry_hi,""))
+var d=diag.error("E0403",f.name.span.lo,f.name.span.hi,"field `{f.name.name}` given twice")
+d.guess_fix(f.name.span.lo,entry_hi,"")
+self.cx.findings.push(d)
 }
 seen.push(f.name.name)
 var ft=types.Ty.TError
@@ -7599,7 +7667,7 @@ let a=arms[i]
 let lp=lowered[i]
 if not m.useful_in(rows,[lp],[ty]){
 var w=diag.warning("W0002",a.span.lo,a.span.hi,"unreachable arm: earlier arms already match every value it matches")
-w.fix(a.span.lo,a.span.hi,"")
+w.guess_fix(a.span.lo,a.span.hi,"")
 w.note("remove it, or move it above the arm that covers it")
 self.cx.findings.push(w)
 }else{
@@ -7926,7 +7994,7 @@ self.unwrap_note(e,t)
 PDiscarded(ty0,span,ret0,swallow)=>{
 let ty=self.zonk(ty0)
 var seen:List[types.Ty]=[]
-match self.res_inside(ty,0,mut seen){
+match self.res_inside(ty,0,mut seen,false){
 some(path)=>self.discarded_res(ty,path,span,ret0)
 none=>{
 match swallow{
@@ -8114,7 +8182,7 @@ Try(_)=>true
 _=>false
 }
 if postfix{
-d.fix(x.span.hi,x.span.hi,".unwrap()")
+d.guess_fix(x.span.hi,x.span.hi,".unwrap()")
 }
 d.note("`.unwrap()` takes the value (a panic on `{if id==0{"none"}else{"err"}}`); `.unwrap_or(d)` or a `match` handle that case; `.show()` is the explicit way to print the `{what}` itself")
 self.cx.findings.push(d)
@@ -8638,7 +8706,7 @@ fn naked_misplaced(mut self,item:ast.Item,what:Str){
 for a in item.attrs{
 if a.name.name=="naked"{
 var d=diag.error("E0533",a.span.lo,a.span.hi,"`@naked` is for a function declared at the top of a file, not {what}")
-d.fix(a.span.lo,a.span.hi,"")
+d.guess_fix(a.span.lo,a.span.hi,"")
 self.cx.findings.push(d)
 }
 }
@@ -8731,7 +8799,9 @@ missing="{missing} !{e}"
 }
 }
 if missing!=""{
-self.cx.findings.push(diag.fixed("E0533",f.name.span.lo,f.name.span.hi,"`{name}` is `@naked` and does not declare{missing}: a package must be granted `ring0` for the instructions it writes, and the code has no frame to allocate or trap from",f.sig_end,f.sig_end,missing))
+var d=diag.error("E0533",f.name.span.lo,f.name.span.hi,"`{name}` is `@naked` and does not declare{missing}: a package must be granted `ring0` for the instructions it writes, and the code has no frame to allocate or trap from")
+d.guess_fix(f.sig_end,f.sig_end,missing)
+self.cx.findings.push(d)
 }
 var elems:List[(Int,Str,ast.Span)]=[]
 var bad:List[(Str,ast.Span)]=[]

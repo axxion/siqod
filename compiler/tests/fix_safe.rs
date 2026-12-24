@@ -10,7 +10,6 @@ use std::path::Path;
 
 /// (code, a program that compiles and runs, and gets the warning). Each prints something that the patch would change if it did not keep the meaning.
 const WARNINGS: &[(&str, &str)] = &[
-    ("W0002", "fn pick(n: Int) -> Str {\n  match n {\n    1 => \"one\"\n    _ => \"many\"\n    2 => \"two\"\n  }\n}\nfn main() {\n  print(\"{pick(1)} {pick(2)}\")\n}\n"),
     ("W0003", "enum Dir {\n  North\n  East\n  West\n}\nfn name(d: Dir) -> Str {\n  match d {\n    Dir.North => \"n\"\n    _ => \"other\"\n  }\n}\nfn main() {\n  print(\"{name(Dir.North)} {name(Dir.East)} {name(Dir.West)}\")\n}\n"),
     ("W0005", "fn f(x: Int) -> Int\nrequires 1 < 2\n{\n  x + 1\n}\nfn main() {\n  print(\"{f(1)}\")\n}\n"),
     ("W0006", "fn f() -> Int !stdio {\n  1\n}\nfn main() {\n  print(\"{f()}\")\n}\n"),
@@ -54,6 +53,7 @@ fn the_fix_of_an_always_true_contract_removes_the_clause() {
 /// Warnings whose patch is a guess (`--all` only), with a program, and the reason: what the patch would change.
 const GUESSES: &[(&str, &str, &str)] = &[
     ("W0007", "fn main() {\n  print(\"x{2}\")\n}\n", "`\"x{2}\"` interpolates the number: `x2`; the patch makes it `x{2}`"),
+    ("W0002", "fn pick(n: Int) -> Str {\n  match n {\n    1 => \"one\"\n    _ => \"many\"\n    2 => \"two\"\n  }\n}\nfn main() {\n  print(\"{pick(1)} {pick(2)}\")\n}\n", "the arm may be meant to run: moving it above the one that covers it is the other repair"),
     ("W0009", "fn main() {\n  let by_len = 1\n  let byLen = 2\n  print(\"{by_len} {byLen}\")\n}\n", "the new name may be taken by another variable"),
 ];
 
