@@ -39,6 +39,7 @@ asm_checks:List[core_ir.AsmCheck]
 performs_errs:List[core_ir.PerformsErr]
 adt_fields:Map[Int,core_ir.AdtFields]
 ret_los:List[Int]
+in_with:Int
 // Stats
 n_exprs:Int
 n_calls_fn:Int
@@ -490,7 +491,7 @@ SPlain=>{
 if items.is_empty()and bounds.is_empty(){
 return self.mk(core_ir.CoreExprKind.CLit,ty,lo,hi)
 }
-if items.len()==1 and bounds.is_empty()and not self.has_flows{
+if items.len()==1 and bounds.is_empty()and not self.has_flows and self.in_with==0{
 return items[0]
 }
 }
@@ -498,7 +499,7 @@ STail=>{
 if items.is_empty()and bounds.is_empty(){
 return self.mk(core_ir.CoreExprKind.CLit,ty,lo,hi)
 }
-if items.len()==1 and bounds.is_empty()and not self.has_flows{
+if items.len()==1 and bounds.is_empty()and not self.has_flows and self.in_with==0{
 return items[0]
 }
 }
@@ -850,6 +851,19 @@ _=>-1
 }
 }
 
+fn root_local_id(self,e:ast.Expr)->Opt[Int]{
+match e.kind{
+Field{base,..}=>self.root_local_id(base)
+TupleField{base,..}=>self.root_local_id(base)
+Index{base,..}=>self.root_local_id(base)
+Ident(_)=>match self.def_of(e){
+some(Local(lid))=>some(lid)
+_=>none
+}
+_=>none
+}
+}
+
 fn lower_block(mut self,b:ast.Block)->core_ir.CoreExpr{
 var items:List[core_ir.CoreExpr]=[]
 var last_is_expr=false
@@ -918,7 +932,18 @@ return
 _=>{}
 }
 }
-_=>{}
+_=>{
+if self.in_with>0{
+match self.root_local_id(place){
+some(lid)=>{
+if not is_pure_lit(cplace){ out.push(cplace) }
+out.push(self.mk(core_ir.CoreExprKind.CLet{local_id:lid,name:"",init:cval,is_assign:true,is_typed:false,is_fixed:false},types.Ty.TUnit,s.span.lo,s.span.hi))
+return
+}
+none=>{}
+}
+}
+}
 }
 if not is_pure_lit(cplace){ out.push(cplace) }
 if not is_pure_lit(cval)or self.has_flows{ out.push(cval) }
@@ -1110,29 +1135,31 @@ self.mk_seq(items,[],core_ir.SeqKind.SPlain,types.Ty.TStr,lo,hi)
 }
 TupleLit(es)=>{
 var items:List[core_ir.CoreExpr]=[]
+let keep=self.has_flows or self.in_with>0
 for x in es{
 let cx=self.lower_expr(x)
-if self.has_flows or not is_pure_lit(cx){ items.push(cx) }
+if keep or not is_pure_lit(cx){ items.push(cx) }
 }
-let kind=if self.has_flows{core_ir.SeqKind.STuple}else{core_ir.SeqKind.SPlain}
-let ty=if self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit}
+let kind=if keep{core_ir.SeqKind.STuple}else{core_ir.SeqKind.SPlain}
+let ty=if keep{self.expr_ty(e)}else{types.Ty.TUnit}
 self.mk_seq(items,[],kind,ty,lo,hi)
 }
 ListLit(es)=>{
 var items:List[core_ir.CoreExpr]=[]
+let keep=self.has_flows or self.in_with>0
 for x in es{
 let cx=self.lower_expr(x)
-if self.has_flows or not is_pure_lit(cx){ items.push(cx) }
+if keep or not is_pure_lit(cx){ items.push(cx) }
 }
-let kind=if self.has_flows{core_ir.SeqKind.SList}else{core_ir.SeqKind.SPlain}
-let ty=if self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit}
+let kind=if keep{core_ir.SeqKind.SList}else{core_ir.SeqKind.SPlain}
+let ty=if keep{self.expr_ty(e)}else{types.Ty.TUnit}
 self.mk_seq(items,[],kind,ty,lo,hi)
 }
 StructLit{ty:sty,fields}=>{
 let _=sty
 var items:List[core_ir.CoreExpr]=[]
 var fnames:List[Str]=[]
-let need_ty=self.has_invs or self.has_flows
+let need_ty=self.has_invs or self.has_flows or self.in_with>0
 let ty=if need_ty{self.expr_ty(e)}else{types.Ty.TUnit}
 var struct_id=-1
 if self.has_flows{
@@ -1179,9 +1206,12 @@ Binary{op,lhs,rhs}=>{
 let _=_touch_binop(op)
 let cl=self.lower_expr(lhs)
 let cr=self.lower_expr(rhs)
+if self.in_with==0{
 if is_pure_lit(cl){ return cr }
 if is_pure_lit(cr){ return cl }
-self.mk_seq([cl,cr],[],core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+}
+let ty=if self.in_with>0{self.expr_ty(e)}else{types.Ty.TUnit}
+self.mk_seq([cl,cr],[],core_ir.SeqKind.SPlain,ty,lo,hi)
 }
 Range{lo:rlo,hi:rhi,..}=>{
 var items:List[core_ir.CoreExpr]=[]
@@ -1341,11 +1371,12 @@ self.mk_seq(items,[],core_ir.SeqKind.SBranch(nprefix),ty,lo,hi)
 For{pat,iter,body}=>{
 var items:List[core_ir.CoreExpr]=[]
 let citer=self.lower_expr(iter)
-if not is_pure_lit(citer){ items.push(citer) }
+if self.in_with>0 or not is_pure_lit(citer){ items.push(citer) }
 self.lower_pat(pat,mut items)
 let cbody=self.lower_block(body)
-if not is_pure_lit(cbody){ items.push(cbody) }
-self.mk_seq(items,[],core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+if self.in_with>0 or not is_pure_lit(cbody){ items.push(cbody) }
+let kind=if self.in_with>0{core_ir.SeqKind.SFor}else{core_ir.SeqKind.SPlain}
+self.mk_seq(items,[],kind,types.Ty.TUnit,lo,hi)
 }
 While{cond,body}=>{
 var items:List[core_ir.CoreExpr]=[]
@@ -1396,14 +1427,24 @@ Closure{..}=>self.ret_los.push(x.span.lo)
 _=>{}
 }
 }
-self.lower_expr(x)
+let cx=self.lower_expr(x)
+if self.in_with>0{
+return self.mk(core_ir.CoreExprKind.CSeq{items:[cx],bounds:[],kind:core_ir.SeqKind.SReturn},types.Ty.TUnit,lo,hi)
+}
+cx
 }
 none=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
 }
 }
 Break(v)=>{
 match v{
-some(x)=>self.lower_expr(x)
+some(x)=>{
+let cx=self.lower_expr(x)
+if self.in_with>0{
+return self.mk(core_ir.CoreExprKind.CSeq{items:[cx],bounds:[],kind:core_ir.SeqKind.SBreak},types.Ty.TUnit,lo,hi)
+}
+cx
+}
 none=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
 }
 }
@@ -1428,8 +1469,10 @@ if body.stmts.len()==3{
 match body.stmts[0].kind{
 Var{..}=>{
 self.lower_stmt(body.stmts[0],mut setup_items)
+if handler!=""{ self.in_with+=1 }
 self.lower_stmt(body.stmts[1],mut body_items)
 self.lower_stmt(body.stmts[2],mut body_items)
+if handler!=""{ self.in_with-=1 }
 shaped=true
 }
 _=>{}
@@ -1724,6 +1767,25 @@ in_root_file:item.span.lo<self.limit,
 }
 }
 
+fn ty_holds_fn(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
+if depth>4{ return true }
+match t{
+TFn(_,_,_)=>true
+TTuple(xs)=>xs.any(|x|ty_holds_fn(cx,x,depth+1))
+TBuiltin(_,xs)=>xs.any(|x|ty_holds_fn(cx,x,depth+1))
+TAdt(i,xs)=>xs.any(|x|ty_holds_fn(cx,x,depth+1))or ty_adt_holds_fn(cx,i,depth+1)
+_=>false
+}
+}
+
+fn ty_adt_holds_fn(cx:tyctx.Cx,id:Int,depth:Int)->Bool{
+if depth>4{ return true }
+match cx.adts[id].kind{
+StructKind(fields)=>fields.any(|f|ty_holds_fn(cx,f.ty,depth+1))
+EnumKind(vs)=>vs.any(|v|v.fields.any(|f|ty_holds_fn(cx,f.ty,depth+1)))
+}
+}
+
 /// Lower the checked module (`ck`, `nuser` items, root text byte `limit`, and optional package capability grants)
 /// into `core_ir.CoreProgram` before monomorphization.
 pub fn lower(ck:typeck.Ck,nuser:Int,limit:Int,pkg_caps_in:Map[Str,List[Str]])->core_ir.CoreProgram{
@@ -1859,6 +1921,7 @@ asm_checks:[],
 performs_errs:[],
 adt_fields:Map.new(),
 ret_los:[],
+in_with:0,
 n_exprs:0,
 n_calls_fn:0,
 n_calls_impl:0,
@@ -1876,6 +1939,20 @@ for i in 0..nuser{
 low.lower_item(i,ck.cx.items[i])
 }
 
+var handle_adts:Set[Int]=Set.new()
+var fn_adts:Set[Int]=Set.new()
+if low.n_withs>0{
+for i in 0..ck.cx.adts.len(){
+let n=ck.cx.adts[i].name
+if n=="task.Handle"or n=="task.Thread"or n=="task.Job"or n=="task.FailHandle"{
+handle_adts.insert(i)
+}
+if ty_adt_holds_fn(ck.cx,i,0){
+fn_adts.insert(i)
+}
+}
+}
+
 core_ir.CoreProgram{
 fns:low.fns,
 fn_targets:low.fn_targets,
@@ -1886,6 +1963,8 @@ dep_impl_checks:low.dep_impl_checks,
 asm_checks:low.asm_checks,
 performs_errs:low.performs_errs,
 adt_fields:low.adt_fields,
+handle_adts:handle_adts,
+fn_adts:fn_adts,
 flows:ck.flows,
 lent:ck.lent,
 pkg_caps:low.pkg_caps,
