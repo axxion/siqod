@@ -94,7 +94,7 @@ fn a_dependency_needs_the_audio_capability() {
     std::fs::write(root.join("lib/siq.toml"), "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
     std::fs::write(root.join("lib/src/lib.sq"), "use std.audio_win\n\npub fn beep() !audio {\n    let a = audio_win.start()\n    let _v = a.tone(440.0, 0.1)\n}\n").unwrap();
     std::fs::write(root.join("app/src/main.sq"), "use lib\n\nfn main() !audio {\n    lib.beep()\n}\n").unwrap();
-    let manifest = |caps: &str| format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\nlib = {{ path = \"../lib\", caps = [{caps}] }}\n");
+    let manifest = |caps: &str| format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"audio\", \"io\"]\n\n[deps]\nlib = {{ path = \"../lib\", caps = [{caps}] }}\n");
     let app = root.join("app");
     std::fs::write(app.join("siq.toml"), manifest("")).unwrap();
     let denied = common::siq_in(&app, &["check"]);

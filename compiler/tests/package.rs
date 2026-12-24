@@ -323,6 +323,8 @@ fn with_dep(name: &str, deps: &str, app: &str, lib: &str, extra: &str) -> PathBu
     assert!(siq(&dir, &["new", "app"]).status.success());
     let pkg = dir.join("app");
     let mut manifest = std::fs::read_to_string(pkg.join("siq.toml")).unwrap();
+    // `io` of `siq new` does not hold these.
+    manifest = manifest.replace("allow = [\"io\"]", "allow = [\"io\", \"async\", \"ffi\", \"unsafe\"]");
     manifest.push_str(&format!("\n[deps]\n{deps}\n"));
     std::fs::write(pkg.join("siq.toml"), manifest).unwrap();
     std::fs::write(pkg.join("src/main.sq"), app).unwrap();
@@ -1175,6 +1177,34 @@ fn a_proc_grant_is_checked_where_the_manifest_is_read() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 
+/// The root holds what its `[caps] allow` lists, and grants no more: `check` says so as `audit` does, and nothing is locked.
+#[test]
+fn the_root_grants_only_what_its_caps_list() {
+    let dir = scratch("root-grant");
+    let write = |rel: &str, body: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    let manifest = |allow: &str| format!("[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2027\"\n{allow}\n[deps]\nutil = {{ path = \"../util\", caps = [\"env\"] }}\n");
+    write("app/src/main.sq", "use util\n\nfn main() {\n    print(util.one())\n}\n");
+    write("util/siq.toml", "[package]\nname = \"util\"\nversion = \"1.0.0\"\nedition = \"2027\"\n");
+    write("util/src/lib.sq", "pub fn one() -> Int {\n    1\n}\n");
+    let app = dir.join("app");
+    for allow in ["", "\n[caps]\nallow = []\n", "\n[caps]\nallow = [\"fs\"]\n"] {
+        write("app/siq.toml", &manifest(allow));
+        let out = siq(&app, &["check"]);
+        let err = text(&out.stderr);
+        assert!(!out.status.success(), "{allow:?}: {err}");
+        assert!(err.contains("`app` grants `util` the capability `env`, which `app` does not hold itself"), "{allow:?}: {err}");
+        assert!(!app.join("siq.lock").exists(), "{allow:?}");
+    }
+    write("app/siq.toml", &manifest("\n[caps]\nallow = [\"env\"]\n"));
+    let out = siq(&app, &["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A package cannot hand a program it was not granted to its own dependency (`proc` and `io` do not hold programs), and the
 /// programs a middle package grants are part of what `siq lock` pins.
 #[test]
@@ -1186,7 +1216,7 @@ fn a_package_grants_only_the_programs_it_holds() {
         std::fs::write(p, body).unwrap();
     };
     let manifest = |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2027\"\n\n[deps]\n{deps}\n");
-    write("app/siq.toml", &manifest("app", "mid = { path = \"../mid\", caps = [{ proc = [\"siqhelper\"] }] }"));
+    write("app/siq.toml", &manifest("app", "mid = { path = \"../mid\", caps = [{ proc = [\"siqhelper\"] }] }\n[caps]\nallow = [\"proc\", \"io\"]"));
     write("app/src/main.sq", "use mid\n\nfn main() -> Int {\n    match mid.go() {\n        ok(n) => n\n        err(e) => {\n            print(e)\n            1\n        }\n    }\n}\n");
     write("mid/siq.toml", &manifest("mid", "leaf = { path = \"../leaf\", caps = [{ proc = [\"siqhelper\"] }] }"));
     write("mid/src/lib.sq", "use leaf\n\npub fn go() -> Res[Int, Str] !proc {\n    leaf.go()\n}\n");
@@ -1202,12 +1232,12 @@ fn a_package_grants_only_the_programs_it_holds() {
     let err = text(&siq(&pkg, &["check"]).stderr);
     assert!(err.contains("`mid` grants `leaf` the capability `proc:other`, which `mid` does not hold itself"), "{err}");
     // A middle package that holds `proc` and `io` but names no program grants none.
-    write("app/siq.toml", &manifest("app", "mid = { path = \"../mid\", caps = [\"proc\", \"io\"] }"));
+    write("app/siq.toml", &manifest("app", "mid = { path = \"../mid\", caps = [\"proc\", \"io\"] }\n[caps]\nallow = [\"proc\", \"io\"]"));
     write("mid/siq.toml", &manifest("mid", "leaf = { path = \"../leaf\", caps = [{ proc = [\"siqhelper\"] }] }"));
     let err = text(&siq(&pkg, &["check"]).stderr);
     assert!(err.contains("`mid` grants `leaf` the capability `proc:siqhelper`"), "{err}");
     // What the middle package grants is part of the lock, which follows a changed grant by itself.
-    write("app/siq.toml", &manifest("app", "mid = { path = \"../mid\", caps = [{ proc = [\"siqhelper\"] }] }"));
+    write("app/siq.toml", &manifest("app", "mid = { path = \"../mid\", caps = [{ proc = [\"siqhelper\"] }] }\n[caps]\nallow = [\"proc\", \"io\"]"));
     write("mid/siq.toml", &manifest("mid", "leaf = { path = \"../leaf\", caps = [{ proc = [\"siqhelper\"] }, \"proc\"] }"));
     let out = siq(&pkg, &["check"]);
     let err = text(&out.stderr);

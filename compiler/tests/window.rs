@@ -374,6 +374,9 @@ name = \"app\"
 version = \"0.1.0\"
 edition = \"2027\"
 
+[caps]
+allow = [\"ui\"]
+
 [deps]
 lib = {{ path = \"../lib\", caps = [{caps}] }}
 ");
@@ -401,7 +404,7 @@ fn a_package_module_called_window_gets_no_special_effects() {
     std::fs::write(root.join("lib/src/window.sq"), "@link(\"user32\")\nextern \"c\" {\n    fn GetDC(h: Ptr[U8]) -> Ptr[U8]\n}\n\npub fn f() !ui {\n    unsafe {\n        let _d = GetDC(Ptr.null())\n    }\n}\n").unwrap();
     std::fs::write(root.join("lib/src/lib.sq"), "pub use window\n").unwrap();
     std::fs::write(root.join("app/src/main.sq"), "use lib.window\n\nfn main() !ui {\n    window.f()\n}\n").unwrap();
-    std::fs::write(root.join("app/siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\nlib = { path = \"../lib\", caps = [\"ui\"] }\n").unwrap();
+    std::fs::write(root.join("app/siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"ui\"]\n\n[deps]\nlib = { path = \"../lib\", caps = [\"ui\"] }\n").unwrap();
     let o = common::siq_in(&root.join("app"), &["check"]);
     assert_ne!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert!(o.stderr.contains("E0214") && o.stderr.contains("E0440"), "{}{}", o.stdout, o.stderr);

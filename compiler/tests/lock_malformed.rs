@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\nlib = { path = \"../lib\", caps = [\"stdio\"] }\n";
+const MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n\n[deps]\nlib = { path = \"../lib\", caps = [\"stdio\"] }\n";
 const LIB_MANIFEST: &str = "[package]\nname = \"lib\"\nversion = \"1.2.3\"\nedition = \"2027\"\n";
 const LIB: &str = "pub fn one() -> Int {\n    1\n}\n";
 const MAIN: &str = "use lib\n\npub fn main() !stdio {\n    print(\"{lib.one()}\")\n}\n";

@@ -148,7 +148,8 @@ fn a_method_named_scope_is_not_task_scope() {
 }
 
 fn manifest(name: &str, deps: &str) -> String {
-    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{deps}")
+    let caps = if name == "app" { "\n[caps]\nallow = [\"io\"]\n" } else { "" };
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{caps}{deps}")
 }
 
 /// The dependency variant of F-001: a package without `caps` that wraps a real write in a block of a `with fs = 1` of its own is refused, and the

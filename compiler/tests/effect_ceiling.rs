@@ -198,7 +198,7 @@ fn package(dir: &Path, deps: &str, lib: &str) -> PathBuf {
     std::fs::create_dir_all(pkg.join("src")).unwrap();
     let lib_dir = dir.join("libs/greet");
     std::fs::create_dir_all(lib_dir.join("src")).unwrap();
-    std::fs::write(pkg.join("siq.toml"), format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\ngreet = {{ path = \"../libs/greet\"{deps} }}\n")).unwrap();
+    std::fs::write(pkg.join("siq.toml"), format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n\n[deps]\ngreet = {{ path = \"../libs/greet\"{deps} }}\n")).unwrap();
     std::fs::write(pkg.join("src/main.sq"), "use greet\n\npub fn main() !io {\n    print(greet.count())\n}\n").unwrap();
     std::fs::write(lib_dir.join("siq.toml"), "[package]\nname = \"greet\"\nversion = \"1.0.0\"\nedition = \"2027\"\n").unwrap();
     std::fs::write(lib_dir.join("src/lib.sq"), lib).unwrap();
@@ -253,7 +253,7 @@ fn a_package_is_held_to_the_ceiling_through_its_modules_tests_and_dependencies()
     let make = |name: &str, main: &str, util: &str, dep: &str| -> PathBuf {
         let pkg = dir.join(name);
         std::fs::create_dir_all(pkg.join("src")).unwrap();
-        let deps = if dep.is_empty() { String::new() } else { "\n[deps]\ngreet = { path = \"../libs/greet\", caps = [\"fs\"] }\n".to_string() };
+        let deps = if dep.is_empty() { String::new() } else { "\n[caps]\nallow = [\"io\"]\n\n[deps]\ngreet = { path = \"../libs/greet\", caps = [\"fs\"] }\n".to_string() };
         std::fs::write(pkg.join("siq.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{deps}")).unwrap();
         std::fs::write(pkg.join("src/main.sq"), main).unwrap();
         if !util.is_empty() {

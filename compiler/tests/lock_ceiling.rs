@@ -208,7 +208,7 @@ fn a_diamond_records_the_meet_and_one_parent_widening_alone_changes_nothing() {
     package(&dir, "right", &dep("\"stdio\""), "use shared\n\npub fn quiet() -> Int {\n    1\n}\n");
     let app = dir.join("app");
     std::fs::create_dir_all(app.join("src")).unwrap();
-    std::fs::write(app.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\nleft = { path = \"../left\", caps = [\"stdio\"] }\nright = { path = \"../right\", caps = [\"stdio\"] }\n").unwrap();
+    std::fs::write(app.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n\n[deps]\nleft = { path = \"../left\", caps = [\"stdio\"] }\nright = { path = \"../right\", caps = [\"stdio\"] }\n").unwrap();
     std::fs::write(app.join("src/main.sq"), "use left\nuse right\n\npub fn main() !stdio {\n    left.go()\n    let _q = right.quiet()\n}\n").unwrap();
     let o = siq(&app, &["run"]);
     assert!(o.status == 0 && o.out == "hi\n", "{}{}", o.out, o.err);
@@ -216,7 +216,7 @@ fn a_diamond_records_the_meet_and_one_parent_widening_alone_changes_nothing() {
     assert!(l.contains("\ncaps shared stdio\n") && l.contains("\ncaps left stdio\n"), "{l}");
     // `left` alone now grants `shared` the file system too (and `app` grants `left` the same): `shared` still gets the meet.
     std::fs::write(dir.join("left/siq.toml"), format!("[package]\nname = \"left\"\nversion = \"1.0.0\"\nedition = \"2027\"\n{}", dep("\"stdio\", \"fs\""))).unwrap();
-    std::fs::write(app.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\nleft = { path = \"../left\", caps = [\"stdio\", \"fs\"] }\nright = { path = \"../right\", caps = [\"stdio\"] }\n").unwrap();
+    std::fs::write(app.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n\n[deps]\nleft = { path = \"../left\", caps = [\"stdio\", \"fs\"] }\nright = { path = \"../right\", caps = [\"stdio\"] }\n").unwrap();
     let o = siq(&app, &["check"]);
     assert_eq!(o.status, 2, "`left` is granted `fs` now, which the lock does not record: {}", o.err);
     assert!(o.err.contains("`left`") && o.err.contains("`fs`"), "{}", o.err);

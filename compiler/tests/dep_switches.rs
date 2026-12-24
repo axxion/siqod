@@ -38,7 +38,7 @@ impl Case {
         package(
             &dir.join("app"),
             "app",
-            Some("\"io\""),
+            Some("\"io\", \"web\""),
             &format!("dep = {{ path = \"../dep\", caps = [{caps}] }}\nlib = {{ path = \"../lib\" }}\n"),
             "main.sq",
             main,

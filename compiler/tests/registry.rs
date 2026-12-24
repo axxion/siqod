@@ -44,7 +44,7 @@ fn publish(pkg: &Path, reg: &Path) -> Out {
 fn app(dir: &Path, main: &str) -> PathBuf {
     let d = dir.join("app");
     std::fs::create_dir_all(d.join("src")).unwrap();
-    std::fs::write(d.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(d.join("siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n").unwrap();
     std::fs::write(d.join("src/main.sq"), main).unwrap();
     d
 }

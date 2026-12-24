@@ -42,7 +42,7 @@ pub const HI_AND_NET: &str = "pub fn hi() !stdio {\n    print(\"hi\")\n}\n\npub 
 pub const MAIN: &str = "use greet\n\npub fn main() !stdio {\n    greet.hi()\n}\n";
 
 pub fn app_manifest(caps: &str) -> String {
-    format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\ngreet = {{ path = \"../greet\", caps = [{caps}] }}\n")
+    format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n\n[deps]\ngreet = {{ path = \"../greet\", caps = [{caps}] }}\n")
 }
 
 /// `app` depends on `greet` (granted `caps`, a list as written in the manifest, `\"stdio\"` for one).

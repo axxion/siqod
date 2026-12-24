@@ -303,7 +303,7 @@ fn a_package_reached_through_two_parents_gets_what_both_grant() {
     write_package(&dir, "right", "\n[deps]\nshared = { path = \"../shared\" }\n", "use shared\n\npub fn quiet() -> Int {\n    1\n}\n");
     let app = dir.join("app");
     std::fs::create_dir_all(app.join("src")).unwrap();
-    let both = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\nleft = { path = \"../left\", caps = [\"stdio\"] }\nright = { path = \"../right\" }\n";
+    let both = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n\n[deps]\nleft = { path = \"../left\", caps = [\"stdio\"] }\nright = { path = \"../right\" }\n";
     std::fs::write(app.join("siq.toml"), both).unwrap();
     std::fs::write(app.join("src/main.sq"), "use left\nuse right\n\npub fn main() !stdio {\n    left.go()\n    let _q = right.quiet()\n}\n").unwrap();
     let out = siq(&app, &["check"]);
