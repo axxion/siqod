@@ -469,6 +469,21 @@ fn fn_addr_takes_the_name_of_a_plain_function_and_nothing_else() {
     assert!(!ok && err.contains("unsafe"), "{err}");
 }
 
+/// Nothing calls a function reached by its address only, so taking the address is what effect lists, ceilings and grants see of it.
+#[test]
+fn taking_an_entry_address_performs_what_the_function_performs() {
+    let program = |body: &str| format!("use std.x86\n\nfn says() {{\nio.print(\"x\")\n}}\n\n@interrupt(3)\nfn gate(f:Ptr[x86.InterruptFrame]) !ring0 !unsafe !noalloc !nopanic {{\nunsafe {{\nx86.hlt()\n}}\n}}\n\n{body}\n\nfn main() {{\n}}\n");
+    let check = |body: &str| common::check(&program(body));
+    let (ok, err) = check("fn t() !unsafe !stdio {\nunsafe {\nlet _a = x86.fn_addr(says)\n}\n}");
+    assert!(ok, "{err}");
+    let (ok, err) = check("fn t() !unsafe {\nunsafe {\nlet _a = x86.fn_addr(says)\n}\n}");
+    assert!(!ok && err.contains("E0440") && err.contains("!stdio"), "{err}");
+    let (ok, err) = check("fn t() !unsafe {\nunsafe {\nlet _a = x86.handler_addr(gate)\n}\n}");
+    assert!(!ok && err.contains("E0440") && err.contains("!ring0"), "{err}");
+    let (ok, err) = check("fn run(h: || -> () !unsafe) {\nh()\n}\n\nfn t() !unsafe {\nunsafe {\nrun(|| {\nlet _a = x86.fn_addr(says)\n})\n}\n}");
+    assert!(!ok && err.contains("E0488") && err.contains("!stdio"), "{err}");
+}
+
 #[test]
 fn fn_addr_is_refused_off_bare_metal() {
     let src = "use std.x86\n\nfn f() {\n}\n\nfn main() !unsafe {\nunsafe {\nlet a = x86.fn_addr(f)\nio.print(\"{a}\")\n}\n}\n";
