@@ -68,15 +68,15 @@ A contract is proved when the facts together with its negation have no solution 
 
 - `invariant` at a struct literal, with the values given, in the functions the prover follows. A literal it proves has no test there; any other keeps it, as does one in a generic function or a closure, which the prover does not look at.
 - `invariant` after a change through a field: `p.a = v`, `p.a += v`, `p.a.b = v`, `xs[i].a = v`, `p.xs.push(v)`, `f(mut p.a)` test every struct on the path, innermost first, once the whole statement or call is done; `(p.lo, p.hi) = (a, b)` is one change. A `mut` parameter of the struct's own type (`mut self`) may be inconsistent inside the function: it is tested when the function returns (`return`, `?`) and before it is used as a whole (copied, passed, a method called on it, captured). A test goes when one assignment writes every field the invariant reads with values that prove it.
-- A struct made without a literal keeps them: `prop` and `fuzz` inputs are generated and shrunk among valid values only (none found: an error), a saved input that breaks one is refused, `json.decode` and `toml.decode` return an error, `T.default()` and `Array.zeroed` are tested, and a `@layout(c)` struct takes no `invariant` (E0539).
-- So a struct parameter that is not `mut` keeps them: they are facts about its integer fields (`p.lo`).
+- A struct made without a literal keeps them: `prop` and `fuzz` inputs are generated and shrunk among valid values only (none found: an error), a saved input that breaks one is refused, `json.decode` and `toml.decode` return an error, `T.default()` and `Array.zeroed` are tested (one that cannot hold: E0435), and a `@layout(c)` struct takes no `invariant` (E0539).
+- So a non-`mut` struct parameter keeps them: facts about its integer fields (`p.lo`).
 - `!nopanic` (`siq topic bounds`) takes a function whose contracts are all proved, and a literal or an assignment whose invariants are proved there, as no panic. A `requires` counts as proved only when every place that names the function proves it (or no input breaks it).
 
 Anything else is an unknown of its type (a call without contracts, a field, a shift, a `Float`). A function with a closure, `loop`, `defer`, a `match` in the middle of an expression, a `break` outside a `for` or `while`, or generic parameters is not followed at all. The right side of `and` and `or` runs only where the left one lets it: what its calls show is a fact only there.
 
 ## Counterexamples
 
-A contract is disproved only with inputs (and lengths) that make the facts true and it false; an unknown (a call, a loop variable), a `?`, a `match` on a variant (its tag is no input), or a `requires` the prover cannot write down in the way makes it `runtime`. `*`, `/`, `%`, `abs`, `min`, `max` and `clamp` are computed from them. The error says the contract is wrong for inputs its `requires` allows, called so or not: fix the `requires` or the code.
+A contract is disproved only with inputs (and lengths) that make the facts true and it false; an unknown (a call, a loop variable), a `?`, a `match` on a variant (its tag is no input), or a `requires` the prover cannot write down in the way makes it `runtime`. `*`, `/`, `%`, `abs`, `min`, `max` and `clamp` are computed from them. The error says the contract is wrong for inputs its `requires` allows, fix the `requires` or the code.
 
 ## Making it provable
 

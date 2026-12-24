@@ -1,0 +1,275 @@
+// W0024: a field or an element of a local is assigned and the local is never used after it, so the change is lost. A struct, a
+// list and a map are values: `var o = find(..)?` then `o.off = ..` changes the copy, not what `find` took it from.
+// The analysis goes by position and leans to silence: a use after the statement (in the text), a use anywhere in a loop that does
+// not hold the declaration, and any mention in a `defer` or in a closure the local is declared outside of keep it quiet, as does
+// a place that goes through something shared (`Ref`, `Shared`, `Ptr`, a slice ..). The warning has no patch: whether the value is
+// to be stored back or the assignment removed is not known.
+use pkg.ast
+use pkg.diag
+use pkg.resolver
+use pkg.typeck
+use pkg.types
+struct Write{
+local:Int
+lo:Int
+hi:Int
+after:Int
+element:Bool
+}
+/// The findings over the first `nuser` items of the program.
+pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+var found:List[diag.Diag]=[]
+for i in 0..nuser{
+match ck.cx.items[i].kind{
+Fn(f)=>function(ck,f,mut found)
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>function(ck,f,mut found)
+_=>{}
+}
+}
+}
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>function(ck,f,mut found)
+_=>{}
+}
+}
+}
+Test(t)=>body(ck,t.body,mut found)
+_=>{}
+}
+}
+found
+}
+fn function(ck:typeck.Ck,f:ast.FnDecl,mut found:List[diag.Diag]){
+match f.body{
+some(b)=>body(ck,b,mut found)
+none=>{}
+}
+}
+fn local_at(ck:typeck.Ck,at:Int)->Int{
+match ck.uses.get(at){
+some(Local(l))=>l
+_=>-1
+}
+}
+fn bound_names(p:ast.Pat,mut out:List[ast.Ident]){
+match p.kind{
+Bind(id)=>out.push(id)
+Tuple(ps)=>{
+for q in ps{
+bound_names(q,mut out)
+}
+}
+_=>{}
+}
+}
+fn body(ck:typeck.Ck,b:ast.Block,mut found:List[diag.Diag]){
+let exprs=ast.walk_block(b,[])
+var blocks:List[ast.Block]=[b]
+var loops:List[ast.Span]=[]
+// What may run at another time than it is written: closures and `defer`.
+var later:List[ast.Span]=[]
+for e in exprs{
+match e.kind{
+If{then,..}=>blocks.push(then)
+For{body,..}=>{
+blocks.push(body)
+loops.push(e.span)
+}
+While{body,..}=>{
+blocks.push(body)
+loops.push(e.span)
+}
+Loop(x)=>{
+blocks.push(x)
+loops.push(e.span)
+}
+BlockExpr(x)=>blocks.push(x)
+Unsafe(x)=>blocks.push(x)
+With{body,..}=>blocks.push(body)
+Closure{..}=>later.push(e.span)
+_=>{}
+}
+}
+// The locals of `let` and `var` (a name that starts with `_` says it is meant), by where they are declared.
+var declared:Map[Int,Int]=Map.new()
+var writes:List[Write]=[]
+// The places where a local is named without being read: its declaration and the target of an assignment.
+var unread:Map[Int,Bool]=Map.new()
+for bl in blocks{
+for s in bl.stmts{
+match s.kind{
+Let{pat,..}=>{
+var ids:List[ast.Ident]=[]
+bound_names(pat,mut ids)
+for id in ids{
+declare(ck,id,mut declared,mut unread)
+}
+}
+Var{name,..}=>declare(ck,name,mut declared,mut unread)
+Assign{place,..}=>assigned(ck,place,s.span,mut writes,mut unread)
+Defer(_)=>later.push(s.span)
+Assert{..}=>{}
+ExprStmt(_)=>{}
+}
+}
+}
+if not writes.any(|w|declared.contains(w.local)){
+return
+}
+var reads:Map[Int,List[Int]]=Map.new()
+var quiet:Map[Int,Bool]=Map.new()
+for e in exprs{
+match e.kind{
+Ident(_)=>mention(ck,e.span.lo,declared,unread,later,mut reads,mut quiet)
+StructLit{fields,..}=>{
+// `S { o }` reads `o`.
+for f in fields{
+if f.value.is_none(){
+mention(ck,f.name.span.lo,declared,unread,later,mut reads,mut quiet)
+}
+}
+}
+_=>{}
+}
+}
+var first:Map[Int,Write]=Map.new()
+for w in writes{
+if quiet.contains(w.local)or not declared.contains(w.local){
+continue
+}
+let at=declared.get(w.local).unwrap_or(0)
+let uses=reads.get(w.local).unwrap_or([])
+if uses.any(|u|u>=w.after or loops.any(|l|within(l,w.lo)and not within(l,at)and within(l,u))){
+continue
+}
+match first.get(w.local){
+some(o)=>{
+if o.lo<=w.lo{
+continue
+}
+}
+none=>{}
+}
+let _p=first.insert(w.local,w)
+}
+for w in first.values(){
+let name=ck.rlocals[w.local].name
+let what=if w.element{"an element"}else{"a field"}
+var d=diag.warning("W0024",w.lo,w.hi,"{what} of `{name}` is assigned and `{name}` is not used after it: the change is lost")
+d.note("`{name}` is a value of its own: a change to it does not reach what it was copied from; store it back, return it or pass it on, or remove the assignment")
+found.push(d)
+}
+}
+fn within(s:ast.Span,at:Int)->Bool{
+at>=s.lo and at<s.hi
+}
+fn declare(ck:typeck.Ck,id:ast.Ident,mut declared:Map[Int,Int],mut unread:Map[Int,Bool]){
+let l=local_at(ck,id.span.lo)
+if l>=0 and not id.name.starts_with("_"){
+let _p=declared.insert(l,id.span.lo)
+let _q=unread.insert(id.span.lo,true)
+}
+}
+fn mention(ck:typeck.Ck,at:Int,declared:Map[Int,Int],unread:Map[Int,Bool],later:List[ast.Span],mut reads:Map[Int,List[Int]],mut quiet:Map[Int,Bool]){
+let l=local_at(ck,at)
+if l<0 or not declared.contains(l){
+return
+}
+let from=declared.get(l).unwrap_or(0)
+if later.any(|s|within(s,at)and not within(s,from)){
+let _q=quiet.insert(l,true)
+}
+if not unread.contains(at){
+var list=reads.get(l).unwrap_or([])
+list.push(at)
+let _p=reads.insert(l,list)
+}
+}
+// The target of an assignment. A field or an element of a local, reached through values only, is a write that can be lost.
+fn assigned(ck:typeck.Ck,place:ast.Expr,stmt:ast.Span,mut writes:List[Write],mut unread:Map[Int,Bool]){
+var at=place
+var plain=true
+var steps=0
+var element=false
+loop{
+match at.kind{
+Field{base,..}=>{
+plain=plain and value_step(ck,base,false)
+at=base
+}
+TupleField{base,..}=>{
+plain=plain and value_step(ck,base,false)
+at=base
+}
+Index{base,..}=>{
+plain=plain and value_step(ck,base,true)
+if steps==0{
+element=true
+}
+at=base
+}
+_=>break
+}
+steps+=1
+}
+match at.kind{
+Ident(_)=>{}
+_=>return
+}
+let l=local_at(ck,at.span.lo)
+if l<0{
+return
+}
+let _p=unread.insert(at.span.lo,true)
+if steps==0 or not plain{
+return
+}
+// `o.next = none` on a counted reference lets the object go: that is an effect of its own.
+match ck.expr_types.get(typeck.key(place.span.lo,place.span.hi)){
+some(t)=>{
+if counted(ck,t,0){
+return
+}
+}
+none=>return
+}
+writes.push(Write{local:l,lo:place.span.lo,hi:place.span.hi,after:stmt.hi,element:element})
+}
+// Whether writing a part of `base` changes `base` alone.
+fn value_step(ck:typeck.Ck,base:ast.Expr,indexed:Bool)->Bool{
+match ck.expr_types.get(typeck.key(base.span.lo,base.span.hi)){
+some(t)=>match t{
+TTuple(_)=>not indexed
+TAdt(id,_)=>{
+let def=ck.cx.adts[id]
+match def.kind{
+// An `impl Index` of the program may write anywhere; the maps of the library do not.
+StructKind(_)=>not indexed or def.name=="Map"or def.name=="OrdMap"
+EnumKind(_)=>false
+}
+}
+TBuiltin(b,_)=>indexed and(b==types.BuiltinTy.List or b==types.BuiltinTy.Array or b==types.BuiltinTy.Vec)
+_=>false
+}
+none=>false
+}
+}
+fn counted(ck:typeck.Ck,t:types.Ty,depth:Int)->Bool{
+if depth>4{
+return true
+}
+match t{
+TTuple(ts)=>ts.any(|x|counted(ck,x,depth+1))
+TBuiltin(b,args)=>b==types.BuiltinTy.Shared or b==types.BuiltinTy.Ref or b==types.BuiltinTy.Weak or args.any(|x|counted(ck,x,depth+1))
+TAdt(id,args)=>args.any(|x|counted(ck,x,depth+1))or match ck.cx.adts[id].kind{
+StructKind(fs)=>fs.any(|f|counted(ck,f.ty,depth+1))
+EnumKind(vs)=>vs.any(|v|v.fields.any(|f|counted(ck,f.ty,depth+1)))
+}
+_=>false
+}
+}

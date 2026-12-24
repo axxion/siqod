@@ -225,7 +225,8 @@ fn a_decoder_returns_an_error_for_a_value_that_breaks_an_invariant() {
 
 #[test]
 fn a_default_value_is_tested_like_a_literal() {
-    let d = "@derive(Default)\nstruct A {\n    a: Int\n    invariant a > 0\n}\n";
+    // (A call is not evaluated at check time, so this default is judged only when it runs.)
+    let d = "@derive(Default)\nstruct A {\n    a: Int\n    invariant a.abs() > 0\n}\n";
     let bad = Some("invariant #1 of `A` failed");
     expect(&format!("{d}fn main() {{\n    print(1)\n    let x: A = A.default()\n    print(x.a)\n}}\n"), "1\n", bad);
     expect(&format!("{d}fn main() {{\n    print(1)\n    let x: Array[A, 2] = Array.zeroed()\n    print(x[0].a)\n}}\n"), "1\n", bad);
@@ -236,6 +237,33 @@ fn a_default_value_is_tested_like_a_literal() {
     expect(&format!("{fine}fn main() {{\n    print(B.default().a)\n}}\n"), "0\n", None);
     let f = |b: &str| format!("{fine}fn f(){b} {{\n    let _x: B = B.default()\n}}\nfn main() {{\n    f()\n}}\n");
     assert!(codes(&f(" !nopanic")).contains(&"E0512".to_string()), "{:?}", codes(&f(" !nopanic")));
+}
+
+/// A derived `default()` that no invariant allows is found by `siq check`, as a literal of the same values is.
+#[test]
+fn a_derived_default_that_breaks_an_invariant_is_a_check_error() {
+    let case = |fields: &str, inv: &str| format!("@derive(Default)\nstruct A {{\n{fields}    invariant {inv}\n}}\nfn main() {{}}\n");
+    for (fields, inv) in [
+        ("    n: Int\n", "n >= 1 and n <= 1000"),
+        ("    n: U8\n", "n != 0"),
+        ("    f: Float\n", "f > 0.5"),
+        ("    b: Bool\n", "b"),
+        ("    s: Str\n", "s != \"\""),
+        ("    lo: Int\n    hi: Int\n    xs: List[Int]\n", "lo < hi"),
+    ] {
+        assert_eq!(codes(&case(fields, inv)), ["E0435"], "{inv}");
+    }
+    // Held by the default, or not decided: a call, a field that is no constant (also one named like a constant of the module).
+    for (fields, inv) in [("    n: Int\n", "n >= 0"), ("    s: Str\n", "s.len() > 0"), ("    n: Opt[Int]\n", "n.is_some()")] {
+        assert_eq!(codes(&case(fields, inv)), Vec::<String>::new(), "{inv}");
+    }
+    let shadow = format!("const n = 5\n{}", case("    n: List[Int]\n    m: Int\n", "n.len() == m"));
+    assert!(!codes(&shadow).contains(&"E0435".to_string()), "{:?}", codes(&shadow));
+    // Without the derive nothing makes the value.
+    assert_eq!(codes("struct A {\n    n: Int\n    invariant n > 0\n}\nfn main() {}\n"), Vec::<String>::new());
+    // A wrapper of such a struct is reported once, at the struct that is wrong.
+    let wrapped = "@derive(Default)\nstruct A {\n    n: Int\n    invariant n > 0\n}\n@derive(Default)\nstruct W {\n    a: A\n}\nfn main() {}\n";
+    assert_eq!(codes(wrapped), ["E0435"]);
 }
 
 #[test]
@@ -345,7 +373,7 @@ fn no_more_than_the_invariant_is_assumed() {
 
 #[test]
 fn a_missing_key_and_a_reflected_struct_are_tested() {
-    let add = "@derive(Default)\nstruct A {\n    a: Int\n    invariant a > 0\n}\nimpl Add for A {\n    fn add(self, o: A) -> A {\n        A { a: self.a + o.a }\n    }\n}\n";
+    let add = "@derive(Default)\nstruct A {\n    a: Int\n    invariant a.abs() > 0\n}\nimpl Add for A {\n    fn add(self, o: A) -> A {\n        A { a: self.a + o.a }\n    }\n}\n";
     let bad = Some("invariant #1 of `A` failed");
     expect(&format!("{add}fn main() {{\n    var m: Map[Str, A] = Map.new()\n    let _p = m.insert(\"k\", A {{ a: 1 }})\n    m[\"k\"] += A {{ a: 2 }}\n    print(m[\"k\"].a)\n    m[\"z\"] += A {{ a: 2 }}\n    print(9)\n}}\n"), "3\n", bad);
     let built = "struct A {\n    a: Int\n    b: Int\n    invariant a > b\n}\nfn one[F: Json]() -> F {\n    json.decode[F](\"0\").unwrap()\n}\nfn zero[T: Json]() -> T {\n    comptime for f in type_info[T].fields {\n        one()\n    }\n}\nfn main() {\n    print(1)\n    let x: A = zero[A]()\n    print(x.a)\n}\n";
