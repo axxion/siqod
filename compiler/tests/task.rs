@@ -104,6 +104,30 @@ fn round_trips(n: usize) -> String {
     format!("use std.task\nfn main() -> Unit !async {{\n    let ch = task.channel()\n    let r = task.scope(|s| {{\n        var hs: List[task.Handle[Int]] = []\n        for i in 0..{n} {{\n            hs.push(s.spawn(|| {{\n                ch.send(i)\n                i\n            }}))\n        }}\n        var sum = 0\n        for _ in 0..{n} {{\n            match ch.recv() {{\n                some(x) => sum += x\n                none => {{}}\n            }}\n        }}\n        for h in hs {{\n            sum += h.join()\n        }}\n        sum\n    }})\n    print(r)\n}}\n")
 }
 
+/// A host loop entered inside a task (`web_task.run_fake`, `task.run_hosted` in a `main` that waits) leaves the scheduler to the loop that runs that task: with a pool,
+/// the program used to hang (test 8 of `web_fake/basics.sq` under `SIQ_THREADS=4`), and a task that waits for what nothing brings must still fail. Every run is
+/// killed after a time limit.
+#[test]
+fn a_host_loop_inside_a_task_leaves_the_scheduler_running() {
+    let src = include_str!("host/nested.sq");
+    assert_eq!(common::interp(src).unwrap(), "sibling 7\nafter 3\nwoken\n");
+    let exe = common::build_exe("host_nested", src, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let stuck = "use std.task\nuse std.web\nuse std.web_task\nfn main() !web !audio !async {\n    let pg = web.fake()\n    with web = pg {\n        web_task.run_fake(pg, || {\n            let ch: task.Channel[Int] = task.channel()\n            let _v = ch.recv()\n        })\n    }\n}\n";
+    let stuck = common::build_exe("host_nested_stuck", stuck, &[]).unwrap_or_else(|e| panic!("{e}"));
+    for threads in ["1", "4"] {
+        for _ in 0..10 {
+            let mut c = std::process::Command::new(&exe);
+            c.env("SIQ_THREADS", threads);
+            let o = common::run_limited(c, 60);
+            assert!(o.status == 0 && o.stdout == "sibling 7\nafter 3\nwoken\n", "SIQ_THREADS={threads}: {} {:?} {:?}", o.status, o.stdout, o.stderr);
+        }
+        let mut c = std::process::Command::new(&stuck);
+        c.env("SIQ_THREADS", threads);
+        let o = common::run_limited(c, 60);
+        assert!(o.status == 101 && o.stderr.contains("deadlock: every task waits"), "SIQ_THREADS={threads}: {} {:?}", o.status, o.stderr);
+    }
+}
+
 /// The cost of the scheduler grows with the number of tasks, not with its square: 4 times the tasks take about 4 times as long (a
 /// quadratic scheduler takes 16 times, and 100,000 tasks seconds natively). Ratios, not seconds, so a slow machine does not fail it.
 #[test]

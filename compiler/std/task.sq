@@ -928,6 +928,8 @@ struct Sched{
 /// The task each thread runs (`sys_worker`), and how many run now.
 current:List[Int]
 running:Int
+/// Of those counted in `running`, the threads that only wait for a socket or a time (`sys_wake_io`): a host loop does not wait for them.
+sleepers:Int
 /// Every task waits: task 0 is resumed to fail.
 deadlock:Bool
 /// Tasks ready to run, first come first served, from `head` on.
@@ -1069,7 +1071,7 @@ const FD_TABLE=1048576
 const EP_ENTER=64
 const EP_LEAVE=24
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[]}
+task.Sched{current:task.sys_zeros(65),running:0,sleepers:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[]}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -1274,7 +1276,7 @@ task.sys_grow(task.sys_threads(),true)
 }
 task.sys_work()
 // Every task is done: the threads it started end with it.
-task.sys_shutdown()
+task.sys_end()
 }
 /// The threads the environment asks for (0 when `SIQ_THREADS` is not set).
 fn sys_env_threads()->Int{
@@ -1547,8 +1549,9 @@ t.ready.push(next)
 }
 }
 // A helper thread may have made a task of the main thread ready: the host loop, if there is one, is told
-// (with the scheduler held: the waker is one closure that every thread shares, and its count is not atomic).
-if me!=0 and t.guest and not t.poked{
+// (with the scheduler held: the waker is one closure that every thread shares, and its count is not atomic). A host loop inside a task may be on any
+// thread, so a step the main thread ran while no drive is going tells it too: it may wait for that step to end.
+if(me!=0 or not t.driving)and t.guest and not t.poked{
 t.poked=true
 let waker=t.waker
 waker(task.Turn.Step)
@@ -1647,12 +1650,14 @@ let limit=if(ms<0 or ms>10)and others{10}else{ms}
 if ep>=0{
 // Epoll: the sockets are the system's; the tasks that wait for them are looked for after the wait, by socket.
 st.running+=1
+st.sleepers+=1
 task.sys_put(own st)
 let w0=task.wait_start()
 events=task.sys_epoll_drain(ep,limit)
 task.waited(w0)
 st=task.sys_state()
 st.running-=1
+st.sleepers-=1
 }else{
 // Nothing the scheduler holds is used meanwhile (other threads count it): the sockets and their tasks are copies, and
 // what is ready is found again by task, as other threads may have changed the lists.
@@ -1666,6 +1671,7 @@ if others{
 st.polled=st.polled+sockets
 }
 st.running+=1
+st.sleepers+=1
 task.sys_put(own st)
 var ready_tasks:List[Int]=[]
 var ready_socks:List[Int]=[]
@@ -1681,6 +1687,7 @@ task.pause(ms*1000000)
 }
 st=task.sys_state()
 st.running-=1
+st.sleepers-=1
 if others{
 st.polled=task.polled_remove(st.polled,sockets)
 }
@@ -3027,10 +3034,13 @@ task.sys_put(own st)
 id
 }
 /// Runs the ready tasks (at most `DRIVE_STEPS` steps) on this thread, looking at the sockets and times
-/// without waiting, and returns what the host loop has to wait for. Not for use inside a task.
+/// without waiting, and returns what the host loop has to wait for. A host loop may run inside a task (a test with `!async` is one,
+/// `web_task.run_fake` in it): the drive then runs beside that task, which keeps its number, and is not counted as a task that runs elsewhere.
 pub fn sys_drive()->task.Drive{
 let me=task.sys_worker()
 var first=task.sys_state()
+let outer=first.current[me]
+let inside=first.active[outer]
 first.guest=true
 first.driving=true
 first.poked=false
@@ -3057,6 +3067,7 @@ task.sys_run(me,own s,next)
 }
 var s=task.sys_state()
 s.driving=false
+s.current[me]=outer
 let deadline=if s.hu.len()>0{s.hu[0]}else{-1}
 let live=if s.host_scope>=0{s.open[s.host_scope]}else{0}
 // A copy: the host loop keeps it after the scheduler is let go, and the list the scheduler holds is changed by other threads (a count that two threads touch is atomic, or the object is not shared).
@@ -3064,7 +3075,7 @@ var sockets:List[Int]=[]
 for x in s.sockets{
 sockets.push(x)
 }
-let d=task.Drive{ready:s.head<s.ready.len(),deadline:deadline,sockets:sockets,live:live,busy:s.running>0}
+let d=task.Drive{ready:s.head<s.ready.len(),deadline:deadline,sockets:sockets,live:live,busy:s.running-s.sleepers>(if inside{1}else{0})}
 task.sys_put(own s)
 d
 }
@@ -3182,8 +3193,18 @@ task.sys_host_wait(d)
 }
 /// Ends the use of the scheduler: the threads it started end, its state (task results nobody collected,
 /// frames) is released. The scheduler's own loop does this when `main` ends; a host loop that returns before
-/// the program ends calls it (`run_hosted` does).
+/// the program ends calls it (`run_hosted` does). Called from inside a running task (the host loop of a test with `!async`) it does
+/// nothing: the scheduler belongs to the loop that runs that task, which ends it, with what the host loop left, when the program does.
 pub fn sys_shutdown(){
+var st=task.sys_state()
+let inside=st.active[st.current[task.sys_worker()]]
+task.sys_put(own st)
+if not inside{
+task.sys_end()
+}
+}
+/// Stops the scheduler and releases it.
+fn sys_end(){
 var st=task.sys_state()
 st.stopping=true
 task.sys_put(own st)
@@ -3214,6 +3235,8 @@ let release=left.release[id]
 release(w2,task.Turn.Step)
 }
 }
+// The word is let go: once threads have run, taking it is a lock, and one never put back hangs whoever takes it next.
+task.sys_put_word(0)
 }
 /// The page drives the scheduler (`std.web` is linked): `sys_run_main` starts `main` as a task and returns after
 /// the first drive. The page calls `host_drive` after every call into the module and waits for the time it
