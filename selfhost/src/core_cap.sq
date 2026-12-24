@@ -1202,6 +1202,47 @@ for b in w.facts.bounded{ self.facts.bounded.push(b) }
 }
 }
 
+fn judge_breaks(mut self,e:core_ir.CoreExpr,want:types.Ty,mut seen:List[Int]){
+match e.kind{
+CSeq{items,kind}=>{
+match kind{
+SBreak=>{
+if not items.is_empty(){ self.judge(items[0],want,mut seen) }
+}
+SLoop=>{
+for it in items{ self.judge_breaks_inner(it,want,mut seen) }
+}
+_=>{
+for it in items{ self.judge_breaks_inner(it,want,mut seen) }
+}
+}
+}
+_=>{}
+}
+}
+
+fn judge_breaks_inner(mut self,e:core_ir.CoreExpr,want:types.Ty,mut seen:List[Int]){
+match e.kind{
+CLit|CVar{..}|CFnRef{..}|CClosure{..}=>{}
+CLet{init,..}=>self.judge_breaks_inner(init,want,mut seen)
+CSeq{items,kind}=>{
+match kind{
+SBreak=>{
+if not items.is_empty(){ self.judge(items[0],want,mut seen) }
+}
+SLoop=>{}
+_=>{ for it in items{ self.judge_breaks_inner(it,want,mut seen) } }
+}
+}
+CCall{args,..}=>{ for a in args{ self.judge_breaks_inner(a,want,mut seen) } }
+CWith{setup,body,..}=>{
+self.judge_breaks_inner(setup,want,mut seen)
+self.judge_breaks_inner(body,want,mut seen)
+}
+CUnsafe{body}|CComptime{body}=>self.judge_breaks_inner(body,want,mut seen)
+}
+}
+
 fn judge_all(mut self){
 var i=0
 while i<self.obs.len(){
@@ -1287,7 +1328,10 @@ none=>{}
 _=>{}
 }
 }
-SPlain|SReturn|SBreak|SLoop|SFor=>self.leaf(e,want)
+SLoop=>{
+self.judge_breaks(e,want,mut seen)
+}
+SPlain|SReturn|SBreak|SFor=>self.leaf(e,want)
 }
 }
 CUnsafe{body}|CComptime{body}=>self.judge(body,want,mut seen)
@@ -1449,27 +1493,28 @@ self.facts.calls.push((key,sp,self.handled_mask(),self.handled.contains("async")
 }
 }
 
-fn summarize(mut self,e:core_ir.CoreExpr)->(List[Str],List[Str]){
+fn summarize(mut self,e:core_ir.CoreExpr)->(List[(Str,core_ir.Span)],List[(Str,core_ir.Span)]){
 var sub=self.child([])
 sub.walk_expr(e,true)
 self.memo=sub.memo
-var effs:List[Str]=[]
-for s in sub.facts.sites{ if not effs.contains(s.0){ effs.push(s.0) } }
-var calls:List[Str]=[]
-for c in sub.facts.calls{ if not calls.contains(c.0){ calls.push(c.0) } }
-(effs,calls)
+var calls:List[(Str,core_ir.Span)]=[]
+for c in sub.facts.calls{ calls.push((c.0,c.1)) }
+(sub.facts.sites,calls)
 }
 
 fn no_wait(mut self,a:core_ir.CoreExpr,what:Str){
 match a.kind{
 CClosure{..}=>{
 let s=self.summarize(a)
-if s.0.contains("async"){
-self.found.push(diag.error("E0488",a.span.lo,a.span.hi,"this waits (`!async`), but the closure of `{what}` runs on a thread of its own"))
+for site in s.0{
+if site.0=="async"{
+self.found.push(diag.error("E0488",site.1.lo,site.1.hi,"this waits (`!async`), but the closure of `{what}` runs on a thread of its own"))
+break
+}
 }
 let allowed=non_async_effs()
 for ck in s.1{
-self.facts.bounded.push((allowed,ck,a.span))
+self.facts.bounded.push((allowed,ck.0,ck.1))
 }
 }
 _=>{
@@ -1484,8 +1529,10 @@ self.meet(a,types.Ty.TFn([],types.Ty.TUnit,non_async_effs()))
 match a.ty{
 TFn(_,_,effects)=>{
 if effects.contains("async"){
+let _=self.done.insert("{a.span.lo}:{a.span.hi}",true)
 self.found.push(diag.error("E0488",a.span.lo,a.span.hi,"this function waits (`!async`), but `{what}` runs it on a thread of its own"))
 }else if effects.any(|x|not is_eff_or_bound(x)){
+let _=self.done.insert("{a.span.lo}:{a.span.hi}",true)
 self.found.push(diag.error("E0488",a.span.lo,a.span.hi,"the effects of this function are not known here (an effect parameter), and one of them may be a wait (`!async`), which `{what}` cannot run on a thread of its own"))
 }
 }
@@ -1538,15 +1585,34 @@ _=>{}
 if spawn_what!=""and pi==0{
 self.no_wait(a,spawn_what)
 }
-if is_lock and self.summarize(a).0.contains("async"){
-self.found.push(diag.error("E0465",a.span.lo,a.span.hi,"this waits while holding a `Shared` lock"))
+if is_lock{
+match a.kind{
+CClosure{..}=>{
+var sub=self.child_unfaked()
+sub.unsafe_depth=0
+sub.direct_los=[]
+sub.walk_expr(a,false)
+self.memo=sub.memo
+for site in sub.facts.sites{
+if site.0=="async"{
+self.found.push(diag.error("E0465",site.1.lo,site.1.hi,"this waits while the lock of a `Shared` value is held"))
+break
+}
+}
+}
+_=>{}
+}
 }
 match a.kind{
 CClosure{is_scoped_mut,..}=>{
 if is_scoped_mut{
 let s=self.summarize(a)
-for eff in s.0{ if eff=="async"or eff=="net"{ self.found.push(diag.error("E0485",a.span.lo,a.span.hi,"waits inside a scoped mutating closure")) } }
-for ck in s.1{ self.facts.held_calls.push((ck,a.span)) }
+for site in s.0{
+if site.0=="async"or site.0=="net"{
+self.found.push(diag.error("E0485",site.1.lo,site.1.hi,"this waits inside a closure that changes a variable of the function around it for the tasks of a scope"))
+}
+}
+for ck in s.1{ self.facts.held_calls.push((ck.0,ck.1)) }
 }
 if sched{
 self.handled.push("async")
@@ -2151,10 +2217,14 @@ found.push(diag.error("E0440",p.1.lo,p.1.hi,"`{f.name}` performs `!{p.0}` here, 
 }
 }
 if f.kind==core_ir.FnKind.KFn and not f.declared.is_empty(){
-for d in f.declared{
+for di in 0..f.declared.len(){
+let d=f.declared[di]
 let cov=manifest.expand_effects([d])
-let used=f.is_naked or d=="alloc"or manifest.is_bound(d)or performed.any(|p|cov.contains(p.0))
-if not used{ found.push(diag.warning("W0006",f.span.lo,f.span.hi,"`{f.name}` declares `!{d}` but never performs it")) }
+let used=(d=="ring0"and f.is_naked)or d=="alloc"or manifest.is_bound(d)or performed.any(|p|cov.contains(p.0))
+if not used{
+let sp=if di<f.declared_spans.len(){f.declared_spans[di]}else{f.span}
+found.push(diag.warning("W0006",sp.lo,sp.hi,"`{f.name}` declares `!{d}` but never performs it"))
+}
 }
 }
 }

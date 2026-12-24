@@ -8,14 +8,7 @@ mod common;
 include!("effect_values/cases.rs");
 
 /// The programs where the two differ today, each with why. One that starts to agree, or a new one, fails the test.
-const DIFFER: &[&str] = &[
-    // The same codes and the same number of findings, at other places: the core names the closure or the argument where
-    // `effects.sq` names what is inside or around it.
-    "e0464_e0465_e0466_threads.sq",
-    "e0485_closure_waits.sq",
-    "job_pool_closure.sq",
-    "spawn_thread_closure.sq",
-];
+const DIFFER: &[&str] = &[];
 
 /// The fixtures the core is not built for.
 const SKIPPED: &[&str] = &[
@@ -162,8 +155,7 @@ fn the_core_agrees_on_the_values_of_listed_function_types() {
         let dir = common::program(&file, &format!("{HEAD}{body}\n"));
         compare(&dir, name, &file, &mut differ, &mut skipped);
     }
-    // `loop_value`: both refuse it; `effects.sq` points at the value the `break` gives, the core at the `loop`.
-    judge(differ, skipped, &["loop_value"], &[]);
+    judge(differ, skipped, &[], &[]);
 }
 
 #[test]
