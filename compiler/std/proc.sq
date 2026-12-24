@@ -634,6 +634,11 @@ c
 }
 /// Sets the variable `name` for the program (replacing an earlier setting). The program gets this program's environment
 /// with the changes, or only the variables set here after `env_clear`. The program itself is looked up in the `PATH` of this program.
+///
+/// `env("SIQ_DIE_WITH_PARENT", "1")` also ties the program's life to this one's: when this program ends before it, however it ends (killed
+/// too), the system kills it: a job on Windows (what it started goes with it), a parent-death signal on Linux (the program itself; it is sent
+/// when the thread that started it ends, so a thread that starts one with `spawn` must outlive it). macOS has no such tie: the program goes on
+/// there. Only a setting of this command counts, not a variable this program inherited.
 pub fn env(self,name:Str,value:Str)->proc.Command{
 var c=self
 var vars:List[(Str,Str)]=[]
@@ -761,6 +766,10 @@ return"a limit is below 0"
 }
 ""
 }
+// Whether the command ties the program's life to this one's (`env`).
+fn bound(c:proc.Command)->Bool{
+c.vars.any(|v|v.0=="SIQ_DIE_WITH_PARENT"and v.1=="1")
+}
 fn exec(c:proc.Command,capture:Bool)->Res[proc.Output,proc.Err]!proc{
 let why=proc.check(c)
 if why!=""{
@@ -798,6 +807,12 @@ fn prq_setpgid(pid:I32,pgid:I32)->I32
 fn prq_kill(pid:I32,sig:I32)->I32
 @symbol("execv")
 fn prq_execv(file:Ptr[U8],argv:Ptr[Ptr[U8]])->I32
+@symbol("prctl")
+fn prq_prctl(option:I32,a:U64,b:U64,c:U64,d:U64)->I32
+@symbol("getppid")
+fn prq_getppid()->I32
+@symbol("getpid")
+fn prq_getpid()->I32
 @symbol("execve")
 fn prq_execve(file:Ptr[U8],argv:Ptr[Ptr[U8]],envp:Ptr[Ptr[U8]])->I32
 @symbol("pipe2")
@@ -1129,9 +1144,20 @@ in_fd=ip.offset(1).read().to[Int]()
 let rd=sp.read().to[Int]()
 let wr=sp.offset(1).read().to[Int]()
 let pgrp=group
+let tie=if Int.os_linux(){proc.bound(c)}else{false}
+let me=if Int.os_linux(){prq_getpid().to[Int]()}else{0}
 let pid=prp_fork().to[Int]()
 if pid==0{
 // Only calls of the system until `exec`.
+if Int.os_linux(){
+if tie{
+// `PR_SET_PDEATHSIG` with SIGKILL; a parent that ended before the call is seen in `getppid`.
+let _p=prq_prctl(1.to[I32](),9.to[U64](),0.to[U64](),0.to[U64](),0.to[U64]())
+if prq_getppid().to[Int]()!=me{
+prp_exit(127.to[I32]())
+}
+}
+}
 if pgrp{
 let _g=prq_setpgid(0.to[I32](),0.to[I32]())
 }
@@ -1406,6 +1432,8 @@ fn prv_wait_many(n:U32,hs:Ptr[Ptr[U8]],all:I32,ms:U32)->U32
 fn prv_last_error()->U32
 @symbol("CreateJobObjectW")
 fn prv_job(sa:Ptr[U8],name:Ptr[U16])->Ptr[U8]
+@symbol("SetInformationJobObject")
+fn prv_job_limits(job:Ptr[U8],class:I32,info:Ptr[U8],len:U32)->I32
 @symbol("AssignProcessToJobObject")
 fn prv_assign(job:Ptr[U8],p:Ptr[U8])->I32
 @symbol("TerminateJobObject")
@@ -1780,6 +1808,26 @@ out_mine:Ptr[U8]
 err_mine:Ptr[U8]
 in_mine:Ptr[U8]
 }
+// The limit flags of `job` (`JOBOBJECT_EXTENDED_LIMIT_INFORMATION`, 144 bytes, the flags at 16): 8192 is `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+fn win_job_limit(job:Ptr[U8],flags:Int){
+unsafe{
+let info:Ptr[U8]=Ptr.alloc(144)
+for i in 0..144{
+info.offset(i).write(0.to[U8]())
+}
+let at:Ptr[U32]=Ptr.from_addr(info.addr()+16.to[U64]())
+at.write(flags.to[U32]())
+let _s=prv_job_limits(job,9.to[I32](),info,144.to[U32]())
+info.free()
+}
+}
+// Closes the handle of a job whose program is over, leaving alive whatever that program started and left running.
+fn win_job_close(job:Ptr[U8]){
+if not job.is_null(){
+proc.win_job_limit(job,0)
+}
+proc.win_close(job)
+}
 // Looks the program up, makes the pipes and the environment and starts it; `job_wanted`: in a job of its own, so that a kill reaches what it starts.
 fn win_start(c:proc.Command,capture:Bool,job_wanted:Bool)->Res[proc.WStarted,proc.Err]!proc{
 let full=proc.win_find(c.program)
@@ -1859,7 +1907,13 @@ let list:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+104.to[U64]())
 list.write(attrs)
 }
 // Created suspended into a job when there is a time limit, so that nothing it starts escapes the kill.
-let job=if job_wanted{prv_job(Ptr.from_addr(0),Ptr.from_addr(0))}else{Ptr.from_addr(0)}
+let tie=proc.bound(c)
+let job=if job_wanted or tie{prv_job(Ptr.from_addr(0),Ptr.from_addr(0))}else{Ptr.from_addr(0)}
+if tie and not job.is_null(){
+// Killed when the last handle to the job is closed, which the system does for a program that ends in any way (the handle is
+// not inherited). `win_job_close` takes the limit off before it closes the handle of a program that ended by itself.
+proc.win_job_limit(job,8192)
+}
 let suspended=not job.is_null()
 var cflags=1024
 if suspended{
@@ -2096,7 +2150,7 @@ proc.win_stream_free(sin)
 hs.free()
 let _c1=prw_close(thread)
 let _c2=prw_close(process)
-proc.win_close(job)
+proc.win_job_close(job)
 let o=proc.finished(status,0,so,se)
 if timed_out{err(proc.Err.Timeout(o))}else if failed{err(proc.Err.Failed("waiting for `{c.program}` failed"))}else{ok(o)}
 }
@@ -2682,7 +2736,7 @@ proc.win_stream_free(sin)
 l.ws=[]
 let _c1=prw_close(Ptr.from_addr(l.thread.to[U64]()))
 let _c2=prw_close(process)
-proc.win_close(Ptr.from_addr(l.job.to[U64]()))
+proc.win_job_close(Ptr.from_addr(l.job.to[U64]()))
 l.done=true
 }
 }

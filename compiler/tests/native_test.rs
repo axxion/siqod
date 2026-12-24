@@ -580,3 +580,40 @@ fn a_program_that_is_built_and_run_takes_no_library_from_the_package() {
     let o = siq_in(&dir, &["run", "t.sq"]);
     assert_eq!((o.status, o.stdout.as_str()), (0, "ran\n"), "{}", o.stderr);
 }
+
+/// A killed `siq test --native` or `siq run` takes the native program it started with it (`SIQ_DIE_WITH_PARENT`): only `siq` is killed here, and the program,
+/// which writes a count to a file while it lives, stops writing. The program ends by itself after 40 s, so a failure leaves nothing spinning.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_killed_siq_takes_the_native_program_with_it() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let dir = scratch("native-test-killed");
+    let beat = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
+    let body = |file: &str| format!("    let start = time.now()\n    var n = 0\n    while time.elapsed(start).nanos() < 40000000000 {{\n        n += 1\n        let _w = fs.write_text(\"{file}\", \"{{n}}\")\n        time.sleep(time.Duration.from_millis(20))\n    }}\n");
+    let test = format!("use std.fs\nuse std.time\n\ntest \"beats\" {{\n{}}}\n", body(&beat("test.beat")));
+    // A handle of a file makes `siq run` build the program and run it (9.541).
+    let run = format!("use std.fs\nuse std.time\n\nfn main() !fs !time {{\n    let _f = fs.create(\"{}\")\n{}}}\n", beat("handle"), body(&beat("run.beat")));
+    std::fs::write(dir.join("t.sq"), test).unwrap();
+    std::fs::write(dir.join("r.sq"), run).unwrap();
+    for (args, file) in [(vec!["test", "t.sq", "--native"], "test.beat"), (vec!["run", "r.sq"], "run.beat")] {
+        let file = dir.join(file);
+        let mut siq = Command::new(common::siq()).args(&args).current_dir(&dir).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let start = Instant::now();
+        while !file.exists() {
+            assert!(siq.try_wait().unwrap().is_none(), "{args:?} ended before its program wrote");
+            if start.elapsed() > Duration::from_secs(120) {
+                let _ = siq.kill();
+                panic!("{args:?}: the program never wrote");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        siq.kill().unwrap();
+        siq.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        let first = std::fs::read(&file).unwrap_or_default();
+        std::thread::sleep(Duration::from_millis(1500));
+        let second = std::fs::read(&file).unwrap_or_default();
+        assert_eq!(common::text(&first), common::text(&second), "{args:?}: the program goes on after `siq` was killed");
+    }
+}
