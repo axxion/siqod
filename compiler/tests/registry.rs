@@ -594,3 +594,27 @@ fn a_malicious_release_in_a_registry_places_nothing_outside_the_package_director
     assert!(!read(&user.join("siq.toml")).contains("evil"));
     done(&dir);
 }
+
+/// An index line is not trusted: a size that is no number, or a requirement that is not a version cut short, is refused.
+#[test]
+fn a_bad_size_or_requirement_in_the_index_is_refused() {
+    let dir = scratch("badline");
+    let reg = dir.join("reg");
+    let regs = reg.to_str().unwrap().to_string();
+    assert_eq!(publish(&lib(&dir, "tidy", "0.1.0", "", "", PURE), &reg).status, 0);
+    let index = reg.join("index/ti/tidy");
+    let good = std::fs::read_to_string(&index).unwrap();
+    let size = good.split_whitespace().find(|w| w.starts_with("size=")).unwrap().to_string();
+    for (bad, said) in [
+        (good.replace(&size, "size=12x"), "is not a number of bytes"),
+        (good.replace(&size, "size=-1"), "is not a number of bytes"),
+        (good.replace("deps=-", "deps=other@1.x.2"), "the version must look like"),
+    ] {
+        assert_ne!(bad, good);
+        std::fs::write(&index, &bad).unwrap();
+        let user = app(&dir, "print(1)\n");
+        let o = siq(&user, &["add", "tidy", "--registry", &regs]);
+        assert!(o.status != 0 && o.err.contains(said), "{bad}\n{}\n{}", o.out, o.err);
+    }
+    done(&dir);
+}
