@@ -815,9 +815,9 @@ fn siq_test_reports_two_orders_of_the_same_locks() {
     for args in [&["test", "lock_order.sq"][..], &["test", "lock_order.sq", "--sim", "--sim-runs", "20"], &["test", "lock_order.sq", "--sim", "--sim-race", "--sim-runs", "20"]] {
         let o = siq_in(&dir, args);
         assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
-        assert!(o.stdout.contains("6 passed, 4 failed"), "{args:?}: {}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("11 passed, 5 failed"), "{args:?}: {}{}", o.stdout, o.stderr);
         let reports = o.stdout.lines().filter(|l| l.starts_with("FAIL") && l.contains(": lock order: ")).count();
-        assert_eq!(reports, 4, "{args:?}: {}", o.stdout);
+        assert_eq!(reports, 5, "{args:?}: {}", o.stdout);
         assert!(!o.stdout.contains("is fine\":"), "{args:?}: {}", o.stdout);
     }
 }
