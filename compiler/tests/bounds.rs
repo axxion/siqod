@@ -6,6 +6,11 @@
 
 mod common;
 
+/// The codes of `src` without W0021: these programs leave functions uncalled on purpose, to have only their bounds checked.
+fn codes(src: &str) -> Vec<String> {
+    common::codes(src).into_iter().filter(|c| c != "W0021").collect()
+}
+
 fn ok_program() -> (String, String) {
     let dir = common::root().join("compiler/tests/bounds");
     let src = std::fs::read_to_string(dir.join("ok_callbacks.sq")).unwrap().replace("\r\n", "\n");
@@ -16,7 +21,7 @@ fn ok_program() -> (String, String) {
 #[test]
 fn accepted_programs_print_the_same_lines_everywhere() {
     let (src, want) = ok_program();
-    assert_eq!(common::codes(&src), Vec::<String>::new(), "the program must check clean");
+    assert_eq!(codes(&src), Vec::<String>::new(), "the program must check clean");
     assert_eq!(common::interp(&src).unwrap(), want, "interpreter");
     assert_eq!(common::interp_named("t.sq", &src, &[], &["--no-opt"]).unwrap(), want, "interpreter, optimizer off");
     #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
@@ -29,7 +34,7 @@ fn accepted_programs_print_the_same_lines_everywhere() {
 }
 
 fn has(src: &str, code: &str) -> bool {
-    common::codes(src).iter().any(|c| c == code)
+    codes(src).iter().any(|c| c == code)
 }
 
 /// Every way to allocate under `!noalloc`.
@@ -49,7 +54,7 @@ fn each_way_to_allocate_is_refused() {
         ("a closure that captures, given to a library function (7.9d2: one that captures nothing is called directly and is free)", "pub fn f(o: Opt[Int], k: Int) -> Int !noalloc {\n    o.map_or(0, |x| x.wrap_mul(k))\n}\nfn main() {}\n", "E0511"),
     ];
     for (what, src, code) in cases {
-        assert!(has(src, code), "{what}: {code} expected, got {:?}", common::codes(src));
+        assert!(has(src, code), "{what}: {code} expected, got {:?}", codes(src));
     }
 }
 
@@ -79,7 +84,7 @@ fn each_way_to_panic_is_refused() {
         ),
     ];
     for (what, src, code) in cases {
-        assert!(has(src, code), "{what}: {code} expected, got {:?}", common::codes(src));
+        assert!(has(src, code), "{what}: {code} expected, got {:?}", codes(src));
     }
 }
 
@@ -89,13 +94,13 @@ fn each_way_to_panic_is_refused() {
 fn a_compound_assignment_is_checked_as_the_operation_it_is() {
     let vector = |op: &str| format!("pub fn f(a: U8x16, b: U8x16) -> U8x16 !nopanic {{\n    var x = a\n    x {op} b\n    x\n}}\nfn main() {{}}\n");
     for op in ["+=", "-=", "*="] {
-        assert!(has(&vector(op), "E0512"), "{op}: {:?}", common::codes(&vector(op)));
+        assert!(has(&vector(op), "E0512"), "{op}: {:?}", codes(&vector(op)));
     }
     let user = "struct V {\n    x: Int\n}\nimpl Add[V, V] for V {\n    fn add(self, o: V) -> V {\n        V { x: self.x + o.x }\n    }\n}\npub fn f(mut v: V, o: V) !nopanic {\n    v += o\n}\nfn main() {}\n";
-    assert!(has(user, "E0513"), "{:?}", common::codes(user));
+    assert!(has(user, "E0513"), "{:?}", codes(user));
     for op in ["xs += ys", "xs *= 2"] {
         let list = format!("pub fn f(mut xs: List[Int], ys: List[Int]) !noalloc {{\n    {op}\n}}\nfn main() {{}}\n");
-        assert!(has(&list, "E0511"), "{op}: {:?}", common::codes(&list));
+        assert!(has(&list, "E0511"), "{op}: {:?}", codes(&list));
     }
 }
 
@@ -122,7 +127,7 @@ fn what_runs_without_a_call_is_checked() {
     ];
     for (what, f, code) in cases {
         let src = format!("{of}{f}\nfn main() {{}}\n");
-        assert!(has(&src, code), "{what}: {code} expected, got {:?}", common::codes(&src));
+        assert!(has(&src, code), "{what}: {code} expected, got {:?}", codes(&src));
     }
 }
 
@@ -130,7 +135,7 @@ fn what_runs_without_a_call_is_checked() {
 #[test]
 fn what_runs_without_a_call_and_keeps_the_bounds_is_accepted() {
     let src = "struct V {\n    x: Int\n}\nimpl Eq for V {\n    fn eq(self, o: V) -> Bool !noalloc !nopanic {\n        self.x == o.x\n    }\n}\nimpl Mul[V, Int] for Int {\n    fn mul(self, o: V) -> Int !noalloc !nopanic {\n        self.wrap_mul(o.x)\n    }\n}\nstruct A {\n    n: Int\n    invariant n < 100\n}\npub fn f[T: Eq](a: T, b: T) -> Bool !noalloc !nopanic {\n    a == b\n}\npub fn g(a: List[V], b: List[V], v: V) -> Int !noalloc {\n    if a == b {\n        2 * v\n    } else {\n        0\n    }\n}\npub fn h(mut a: A, k: Int) !noalloc {\n    a.n = k\n}\nfn main() {}\n";
-    assert_eq!(common::codes(src), Vec::<String>::new());
+    assert_eq!(codes(src), Vec::<String>::new());
 }
 
 /// A literal past the range of `Int` (`18446744073709551615` is a `U64`) is no bound: the check read it as 0 (`.int()` of its text), so a
@@ -139,8 +144,8 @@ fn what_runs_without_a_call_and_keeps_the_bounds_is_accepted() {
 #[test]
 fn a_literal_past_the_range_of_int_is_no_bound() {
     let src = |hi: &str| format!("pub fn g(x: Int) -> U8 !nopanic {{\n    x.clamp(0, {hi}).to[U8]()\n}}\nfn main() {{}}\n");
-    assert!(has(&src("18446744073709551615"), "E0513"), "{:?}", common::codes(&src("18446744073709551615")));
-    assert_eq!(common::codes(&src("255")), Vec::<String>::new());
+    assert!(has(&src("18446744073709551615"), "E0513"), "{:?}", codes(&src("18446744073709551615")));
+    assert_eq!(codes(&src("255")), Vec::<String>::new());
 }
 
 /// Only the `clamp` of the integers, with its bounds the right way round, proves a conversion: `x.clamp(300, 0)` is 300, and a method
@@ -150,7 +155,7 @@ fn a_clamp_that_does_not_keep_the_range_proves_nothing() {
     let reversed = "pub fn f(x: Int) -> U8 !nopanic {\n    x.clamp(300, 0).to[U8]()\n}\nfn main() {\n    print(f(3))\n}\n";
     let own = "struct S {\n    n: Int\n}\nimpl S {\n    fn clamp(self, lo: Int, hi: Int) -> Int {\n        300\n    }\n}\npub fn f(s: S) -> U8 !nopanic {\n    s.clamp(0, 255).to[U8]()\n}\nfn main() {\n    print(f(S { n: 1 }))\n}\n";
     for src in [reversed, own] {
-        assert!(has(src, "E0513"), "{src}{:?}", common::codes(src));
+        assert!(has(src, "E0513"), "{src}{:?}", codes(src));
     }
 }
 
@@ -168,7 +173,7 @@ fn what_needs_no_proof_is_accepted() {
         ("a bounded function value", "pub fn f(g: |Int| -> Int !noalloc, x: Int) -> Int !noalloc {\n    g(x)\n}\npub fn h(x: Int) -> Int {\n    f(|v| v.wrap_add(1), x)\n}\nfn main() {}\n"),
     ];
     for (what, src) in cases {
-        assert_eq!(common::codes(src), Vec::<String>::new(), "{what}");
+        assert_eq!(codes(src), Vec::<String>::new(), "{what}");
     }
 }
 
@@ -176,7 +181,7 @@ fn what_needs_no_proof_is_accepted() {
 #[test]
 fn bounds_are_not_effects() {
     let src = "pub fn f(x: Int) -> Int !noalloc !nopanic {\n    x.wrap_add(1)\n}\npub fn g(x: Int) -> Int {\n    f(x)\n}\nfn main() !stdio {\n    print(g(1))\n}\n";
-    assert_eq!(common::codes(src), Vec::<String>::new());
+    assert_eq!(codes(src), Vec::<String>::new());
     assert_eq!(common::interp(src).unwrap().trim(), "2");
     // The library's methods say the bounds, and a method with no parameters and no effects is still called without `()` (6.1l: `s.len`).
     assert_eq!(common::interp("fn main() !stdio {
@@ -189,7 +194,7 @@ fn bounds_are_not_effects() {
     assert!(has("pub fn f() !alloc !noalloc {\n}\nfn main() {}\n", "E0515"));
     // A closure that prints, given where a bound is wanted, is a bounded closure that is not bounded (E0513), not an effect error.
     let closure = "pub fn t(f: |Int| -> Int !noalloc, x: Int) -> Int !noalloc {\n    f(x)\n}\npub fn u(x: Int) -> Int !stdio {\n    t(|v| {\n        print(v)\n        v\n    }, x)\n}\nfn main() {}\n";
-    let codes = common::codes(closure);
+    let codes = codes(closure);
     assert!(codes.contains(&"E0513".to_string()) && !codes.contains(&"E0488".to_string()), "{codes:?}");
 }
 
@@ -267,7 +272,7 @@ fn same_lines_everywhere(name: &str) {
     let dir = common::root().join("compiler/tests/bounds");
     let src = lf(&std::fs::read_to_string(dir.join(format!("{name}.sq"))).unwrap());
     let want = lf(&std::fs::read_to_string(dir.join(format!("{name}.expected"))).unwrap());
-    assert_eq!(common::codes(&src), Vec::<String>::new(), "the program must check clean");
+    assert_eq!(codes(&src), Vec::<String>::new(), "the program must check clean");
     assert_eq!(lf(&common::interp_named(&format!("{name}.sq"), &src, &[], &[]).unwrap()), want, "interpreter");
     assert_eq!(lf(&common::interp_named(&format!("{name}.sq"), &src, &[], &["--no-opt"]).unwrap()), want, "interpreter, optimizer off");
     #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
@@ -302,7 +307,7 @@ fn panic_free_growth_is_accepted_and_the_old_words_stay_refused() {
         ("`Bytes.text`", "pub fn f(b: Bytes) -> Opt[Str] !nopanic {\n    b.text()\n}\nfn main() {}\n"),
     ];
     for (what, src) in refused {
-        assert!(has(src, "E0513"), "{what}: E0513 expected, got {:?}", common::codes(src));
+        assert!(has(src, "E0513"), "{what}: E0513 expected, got {:?}", codes(src));
     }
     let accepted = [
         ("try_push", "pub fn f(mut xs: List[Int], own v: Int) -> Res[(), AllocErr] !nopanic {\n    xs.try_push(own v)\n}\nfn main() {}\n"),
@@ -311,7 +316,7 @@ fn panic_free_growth_is_accepted_and_the_old_words_stay_refused() {
         ("try_text", "pub fn f(b: Bytes) -> Res[Str, Utf8Err] !nopanic {\n    b.try_text()\n}\nfn main() {}\n"),
     ];
     for (what, src) in accepted {
-        assert_eq!(common::codes(src), Vec::<String>::new(), "{what} must check clean");
+        assert_eq!(codes(src), Vec::<String>::new(), "{what} must check clean");
     }
     // Limits: a count that cannot be an allocation is an error value, never a trap.
     let probe = "fn main() {\n    let a: Res[List[Int], AllocErr] = List.try_with_capacity(-1)\n    let b: Res[List[Int], AllocErr] = List.try_with_capacity(1099511627776)\n    print(\"{a.is_err()} {b.is_err()} {(300).try_to[U8]().is_none()} {(255).try_to[U8]().is_some()}\")\n}\n";
@@ -324,18 +329,18 @@ fn panic_free_growth_is_accepted_and_the_old_words_stay_refused() {
 fn a_block_bounds_the_region_and_the_words_stay_names() {
     // A function with a block is not bounded by it: a bounded caller needs the rest of the body to be bounded too.
     let calls = "fn helper(n: Int) -> Int {\n    noalloc {\n        n.wrap_add(1)\n    }\n    let s = \"n={n}\"\n    s.byte_len()\n}\npub fn f(n: Int) -> Int !noalloc {\n    helper(n)\n}\nfn main() {}\n";
-    assert!(has(calls, "E0513"), "{:?}", common::codes(calls));
+    assert!(has(calls, "E0513"), "{:?}", codes(calls));
     let clean = "fn helper(n: Int) -> Int {\n    noalloc nopanic {\n        n.wrap_add(1)\n    }\n}\npub fn f(n: Int) -> Int !noalloc !nopanic {\n    helper(n)\n}\nfn main() {}\n";
-    assert_eq!(common::codes(clean), Vec::<String>::new());
+    assert_eq!(codes(clean), Vec::<String>::new());
     // The code outside is free, whatever it does.
     let outside = "fn f(xs: List[Int], i: Int) -> Int {\n    let ys = [i]\n    let a = xs[i] + ys[0]\n    noalloc nopanic {\n        a.wrap_add(1)\n    }\n}\nfn main() {}\n";
-    assert_eq!(common::codes(outside), Vec::<String>::new());
+    assert_eq!(codes(outside), Vec::<String>::new());
     // `noalloc` and `nopanic` are names where no `{` follows them, and in a condition.
     let names = "struct S {\n    noalloc: Int\n    nopanic: Bool\n}\nfn main() {\n    let noalloc = true\n    let nopanic = S { noalloc: 1, nopanic: false }\n    let r = if noalloc {\n        nopanic.noalloc\n    } else {\n        2\n    }\n    match noalloc {\n        true => print(\"{r}\")\n        false => print(\"no\")\n    }\n}\n";
-    assert_eq!(common::codes(names), Vec::<String>::new());
+    assert_eq!(codes(names), Vec::<String>::new());
     assert_eq!(common::interp(names).unwrap().trim(), "1");
     // The same bound twice is not a block.
-    assert!(!common::codes("fn main() {\n    noalloc noalloc {\n        1\n    }\n}\n").is_empty());
+    assert!(!codes("fn main() {\n    noalloc noalloc {\n        1\n    }\n}\n").is_empty());
     // A bounded function that has a block is still checked as a whole, once.
     let whole = "pub fn f(n: Int) -> Int !noalloc {\n    nopanic {\n        n.wrap_add(1)\n    }\n    let s = \"n={n}\"\n    s.byte_len()\n}\nfn main() {}\n";
     assert!(has(whole, "E0511"));
@@ -358,7 +363,7 @@ fn library_options_matched_in_place_allocate_nothing() {
         sum.push(format!("{{f{k}(200, [4, 5])}}"));
     }
     src.push_str(&format!("fn main() {{\n    print(\"{}\")\n}}\n", sum.join(" ")));
-    assert_eq!(common::codes(&src), Vec::<String>::new());
+    assert_eq!(codes(&src), Vec::<String>::new());
     assert_eq!(lf(&common::interp(&src).unwrap()), "200 200 200 -1 200 200 100 0 200 600 8000000 1 4 5 4\n");
     let returned = "pub fn f(n: Int) -> Opt[U8] !noalloc {\n    n.try_to[U8]()\n}\nfn main() {}\n";
     assert!(has(returned, "E0511"));
@@ -378,20 +383,20 @@ fn a_shift_traps_from_the_width_of_its_type_on() {
         for op in ["<<", ">>"] {
             let p = format!("x: {ty}");
             let fine = one_fn(ty, &p, &format!("x {op} {}", bits - 1));
-            assert_eq!(common::codes(&fine), Vec::<String>::new(), "{ty} {op} {}", bits - 1);
+            assert_eq!(codes(&fine), Vec::<String>::new(), "{ty} {op} {}", bits - 1);
             for count in [bits.to_string(), "63".into(), "64".into(), "-1".into()] {
                 if count == "63" && bits == 64 {
                     continue;
                 }
                 let src = one_fn(ty, &p, &format!("x {op} {count}"));
-                assert!(has(&src, "E0512"), "{ty} {op} {count}: {:?}", common::codes(&src));
+                assert!(has(&src, "E0512"), "{ty} {op} {count}: {:?}", codes(&src));
             }
             let computed = one_fn(ty, &format!("x: {ty}, n: Int"), &format!("x {op} n"));
-            assert!(has(&computed, "E0512"), "{ty} {op} n: {:?}", common::codes(&computed));
+            assert!(has(&computed, "E0512"), "{ty} {op} n: {:?}", codes(&computed));
         }
     }
     let literal = one_fn("U8", "", "let z: U8 = 1 << 9\n    z");
-    assert!(has(&literal, "E0512"), "{:?}", common::codes(&literal));
+    assert!(has(&literal, "E0512"), "{:?}", codes(&literal));
     // The refused shift is one that stops the program.
     let run = "fn f(x: U8) -> U8 {\n    x << 9\n}\nfn main() {\n    print(f(3))\n}\n";
     let trap = common::interp(run).unwrap_err();
@@ -415,14 +420,14 @@ fn literal_arithmetic_that_overflows_is_not_nopanic() {
     ];
     for (ty, body) in refused {
         let src = one_fn(ty, "", &format!("let z: {ty} = {body}\n    z"));
-        assert!(has(&src, "E0512"), "{ty}: {body}: {:?}", common::codes(&src));
+        assert!(has(&src, "E0512"), "{ty}: {body}: {:?}", codes(&src));
         let run = format!("fn main() {{\n    let z: {ty} = {body}\n    print(z)\n}}\n");
         assert!(common::interp(&run).unwrap_err().contains("overflow"), "{ty}: {body} must stop the program");
     }
     let fine = [("U8", "100 + 155"), ("U8", "255 - 255"), ("I8", "64 + 63"), ("Int", "9223372036854775806 + 1"), ("Int", "3 * 4")];
     for (ty, body) in fine {
         let src = one_fn(ty, "", &format!("let z: {ty} = {body}\n    z"));
-        assert_eq!(common::codes(&src), Vec::<String>::new(), "{ty}: {body}");
+        assert_eq!(codes(&src), Vec::<String>::new(), "{ty}: {body}");
     }
 }
 
@@ -432,20 +437,20 @@ fn compound_assignment_is_checked_like_the_operator() {
     for ty in ["U8x16", "I32x4", "I64x2"] {
         for op in ["+=", "-=", "*="] {
             let src = format!("pub fn f(mut v: {ty}, w: {ty}) !nopanic {{\n    v {op} w\n}}\nfn main() {{}}\n");
-            assert!(has(&src, "E0512"), "{ty} {op}: {:?}", common::codes(&src));
+            assert!(has(&src, "E0512"), "{ty} {op}: {:?}", codes(&src));
         }
     }
     let float = "pub fn f(mut v: F32x4, w: F32x4) !nopanic {\n    v += w\n    v /= w\n}\nfn main() {}\n";
-    assert_eq!(common::codes(float), Vec::<String>::new());
+    assert_eq!(codes(float), Vec::<String>::new());
     // A method of a trait says its bounds: without `!nopanic` on it `p += q` is refused, as `p + q` is.
     let own = |bound: &str, body: &str| {
         format!("struct P {{\n    n: U8\n}}\nimpl Add for P {{\n    fn add(self, o: P) -> P{bound} {{\n        P {{ n: {body} }}\n    }}\n}}\npub fn f(mut p: P, q: P) !nopanic {{\n    p += q\n}}\nfn main() {{}}\n")
     };
     for (bound, body, code) in [("", "self.n + o.n", "E0513"), ("", "self.n.wrap_add(o.n)", "E0513"), (" !nopanic", "self.n + o.n", "E0512")] {
         let src = own(bound, body);
-        assert!(has(&src, code), "{bound} {body}: {:?}", common::codes(&src));
+        assert!(has(&src, code), "{bound} {body}: {:?}", codes(&src));
     }
-    assert_eq!(common::codes(&own(" !nopanic", "self.n.wrap_add(o.n)")), Vec::<String>::new());
+    assert_eq!(codes(&own(" !nopanic", "self.n.wrap_add(o.n)")), Vec::<String>::new());
 }
 
 /// Joining and repeating a text or a list builds a new one, however it is written.
@@ -459,7 +464,7 @@ fn joining_and_repeating_is_not_noalloc() {
     ];
     for f in cases {
         let src = format!("{f}fn main() {{}}\n");
-        assert!(has(&src, "E0511"), "{src}{:?}", common::codes(&src));
+        assert!(has(&src, "E0511"), "{src}{:?}", codes(&src));
     }
 }
 
@@ -504,7 +509,7 @@ fn a_generic_function_is_judged_by_the_impls_of_its_type_arguments() {
     for (what, decls, sig, body, bounds) in cases {
         for bound in bounds {
             let src = format!("{BAD}{decls}pub fn f{sig} !{bound} {{\n    {body}\n}}\nfn main() {{}}\n");
-            let codes = common::codes(&src);
+            let codes = codes(&src);
             assert!(codes.iter().any(|c| c == "E0513"), "{what} !{bound}: E0513 expected, got {codes:?}");
         }
     }
@@ -516,13 +521,13 @@ fn a_generic_function_is_judged_by_the_impls_of_its_type_arguments() {
 fn a_bound_of_a_generic_is_kept_for_every_type_it_is_used_with() {
     let same = "pub fn same[T: Eq](a: T, b: T) -> Bool !noalloc {\n    a == b\n}\n";
     let direct = format!("{same}pub fn f(a: Map[Int, Int], b: Map[Int, Int]) -> Bool {{\n    same(a, b)\n}}\nfn main() {{}}\n");
-    assert!(has(&direct, "E0513"), "{:?}", common::codes(&direct));
+    assert!(has(&direct, "E0513"), "{:?}", codes(&direct));
     let forwarded = format!("{same}fn g[U: Eq](a: U, b: U) -> Bool {{\n    same(a, b)\n}}\nfn h(a: Map[Int, Int]) -> Bool {{\n    g(a, a)\n}}\nfn main() {{}}\n");
-    assert!(has(&forwarded, "E0513"), "{:?}", common::codes(&forwarded));
+    assert!(has(&forwarded, "E0513"), "{:?}", codes(&forwarded));
     let block = "fn g[T: Eq](a: T, b: T) -> Bool {\n    noalloc {\n        a == b\n    }\n}\nfn h(a: Map[Int, Int]) -> Bool {\n    g(a, a)\n}\nfn main() {}\n";
-    assert!(has(block, "E0513"), "{:?}", common::codes(block));
+    assert!(has(block, "E0513"), "{:?}", codes(block));
     let fine = format!("{same}fn h(a: List[Int], b: Str) -> Bool {{\n    same(a, a) and same(b, b)\n}}\nfn main() {{}}\n");
-    assert_eq!(common::codes(&fine), Vec::<String>::new());
+    assert_eq!(codes(&fine), Vec::<String>::new());
 }
 
 /// The report is at the program's own call and says what runs and through what.
@@ -555,11 +560,11 @@ fn a_generic_over_types_whose_impls_keep_the_bounds_is_accepted() {
     ];
     for (what, sig, body) in cases {
         let src = format!("{BAD}{good}{has}pub fn f{sig} !noalloc !nopanic {{\n    {body}\n}}\nfn main() {{}}\n");
-        assert_eq!(common::codes(&src), Vec::<String>::new(), "{what}");
+        assert_eq!(codes(&src), Vec::<String>::new(), "{what}");
     }
     // `peek` compares nothing (under `!noalloc` the `Opt` it gives back is refused for another reason).
     let peek = format!("{BAD}pub fn f(h: heap.Heap[V]) -> Bool !nopanic {{\n    h.peek().is_some()\n}}\nfn main() {{}}\n");
-    assert_eq!(common::codes(&peek), Vec::<String>::new());
+    assert_eq!(codes(&peek), Vec::<String>::new());
 }
 
 /// A method a trait gives a body is judged by the bounds the trait declares for it: callers take them as said.
@@ -572,15 +577,15 @@ fn a_method_a_trait_gives_a_body_keeps_the_bounds_the_trait_declares() {
     ];
     for (what, bound, body, code) in cases {
         let src = format!("{BAD}trait Twice: Eq {{\n    fn twice(self) -> Int {bound} {{\n        {body}\n    }}\n}}\nimpl Twice for V {{\n}}\nfn main() {{}}\n");
-        let codes = common::codes(&src);
+        let codes = codes(&src);
         assert_eq!(codes, vec![code.to_string()], "{what}");
     }
     // An `impl` that writes none takes the trait's method and its word, also through a generic.
     let kept = "trait Twice {\n    fn one(self) -> Int !noalloc !nopanic\n    fn twice(self) -> Int !noalloc !nopanic {\n        self.one()\n    }\n}\nstruct S {\n    n: Int\n}\nimpl Twice for S {\n    fn one(self) -> Int !noalloc !nopanic {\n        self.n\n    }\n}\nfn g[T: Twice](x: T) -> Int {\n    x.twice()\n}\nfn f(s: S, d: dyn Twice) -> Int !noalloc !nopanic {\n    if s.n > 0 { g(s) } else { d.twice() }\n}\nfn main() {\n    let d = S { n: 3 }.to[dyn Twice]()\n    print(f(S { n: 2 }, d))\n}\n";
-    assert_eq!(common::codes(kept), Vec::<String>::new());
+    assert_eq!(codes(kept), Vec::<String>::new());
     // The same of a trait of the library, whose word is trusted.
     let library = "use std.fp\nfn code[T: Fmt](x: T) -> Int {\n    x.to_bits()\n}\nfn f(x: fp.Fp16) -> Int !noalloc {\n    code(x)\n}\nfn main() {}\n";
-    assert_eq!(common::codes(library), Vec::<String>::new());
+    assert_eq!(codes(library), Vec::<String>::new());
 }
 
 /// A generic used with a trait object runs the object's methods: what the trait says is all that is known of them.
@@ -588,8 +593,8 @@ fn a_method_a_trait_gives_a_body_keeps_the_bounds_the_trait_declares() {
 fn a_generic_used_with_a_trait_object_takes_the_word_of_the_trait() {
     let head = "trait Sh {\n    fn area(self) -> Int !nopanic\n}\nstruct S {\n    n: Int\n}\nimpl Sh for S {\n    fn area(self) -> Int !nopanic {\n        self.n\n    }\n}\nfn area[T: Sh](x: T) -> Int {\n    x.area()\n}\nfn text[T: Show](x: T) -> Str {\n    \"{x}\"\n}\n";
     let kept = format!("{head}fn f(s: dyn Sh) -> Int !nopanic {{\n    area(s)\n}}\nfn main() {{}}\n");
-    assert_eq!(common::codes(&kept), Vec::<String>::new());
+    assert_eq!(codes(&kept), Vec::<String>::new());
     // `Show` says no bounds, so no bounded function writes a `dyn Show`.
     let refused = format!("{head}fn f(s: dyn Show) -> Str !nopanic {{\n    text(s)\n}}\nfn main() {{}}\n");
-    assert_eq!(common::codes(&refused), vec!["E0513".to_string()]);
+    assert_eq!(codes(&refused), vec!["E0513".to_string()]);
 }

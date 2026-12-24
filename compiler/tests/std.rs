@@ -137,7 +137,7 @@ fn friction_diagnostics_explain_themselves() {
     assert!(under.contains("E0400") && under.contains("each `_` in a call argument is a new parameter"), "{under}");
     assert!(codes("pub fn f(xs: List[Int]) -> Int {\n    xs.fold(0, _ + _)\n}\n").is_empty());
     // A local named like a function of the module.
-    assert!(codes("fn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\npub fn show(total: Int) -> Int {\n    let count = total + 1\n    count\n}\n").is_empty());
+    assert!(codes("pub fn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\npub fn show(total: Int) -> Int {\n    let count = total + 1\n    count\n}\n").is_empty());
     // A name bound again is a new local (6.1o).
     assert!(codes("pub fn f() -> Int {\n    let a = 1\n    let a = a + 2\n    a\n}\n").is_empty());
 }
@@ -495,7 +495,7 @@ fn prelude_names_need_no_import() {
 /// would link by mistake (`tensor`, and a type of `sqlite` or `ws` with no call of an entry point) are E0200 and `siq fix` adds the line.
 #[test]
 fn a_library_module_needs_no_use_except_where_e0200_inserts_it() {
-    assert_eq!(codes("fn f(_v: toml.Value) {}\nfn main() {\n    print(sqlite.open(\"x\").is_ok())\n    print(semver.parse(\"1.0.0\").is_ok())\n}\n"), Vec::<String>::new());
+    assert_eq!(codes("pub fn f(_v: toml.Value) {}\nfn main() {\n    print(sqlite.open(\"x\").is_ok())\n    print(semver.parse(\"1.0.0\").is_ok())\n}\n"), Vec::<String>::new());
     for src in ["fn main() {\n    print(tensor.from_list([1.0], [1]).is_ok())\n}\n", "fn f(_d: sqlite.Db) {}\nfn main() {}\n"] {
         assert_eq!(codes(src), vec!["E0200"], "{src}");
         let dir = common::program("t.sq", src);

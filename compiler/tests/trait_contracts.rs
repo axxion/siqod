@@ -267,7 +267,8 @@ fn an_ensures_of_a_function_that_never_returns_is_not_proved() {
         "struct S {\n    a: Int\n}\nimpl S {\n    fn f(self, n: Int) -> Int\n        ensures |r| r == 12345\n    {\n        self.f(n + 1)\n    }\n}\n",
     ] {
         let src = format!("{body}fn main() {{\n}}\n");
-        assert_eq!(codes(&src), ["W0017"], "{src}");
+        // `f` is not called from `main`, which is W0021 and not the point here.
+        assert_eq!(codes(&src).into_iter().filter(|c| c != "W0021").collect::<Vec<_>>(), ["W0017"], "{src}");
         let o = check(&src, &["--contracts"]);
         assert!(o.stdout.contains("runtime `ensures` 1 of `f`") && !o.stdout.contains("proved `ensures`"), "{src}{}{}", o.stdout, o.stderr);
     }
