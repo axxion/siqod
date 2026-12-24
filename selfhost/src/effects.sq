@@ -46,15 +46,17 @@ bounded:List[(List[Str],Str,ast.Span,Bool)]
 outside:List[ast.Span]
 // The closures and function values that leave the `with` block they were written in (W0019).
 escaped:List[Unfaked]
+// What may read the real standard input, outside any `with io` of the body: "" for a reading function of `std.io` called here, else the key of a function or method called here.
+input:List[Str]
 }
 // A closure or function value written in a `with` block that the fake does not cover: where, the module the block replaces (set when it is found to leave the block),
-// what it performs by itself (no block around it), and whether it calls a reading function of `std.io`.
+// what it performs by itself (no block around it), and what of it may read the standard input (`Body.input`).
 struct Unfaked{
 span:ast.Span
 handler:Str
 sites:List[(Str,ast.Span)]
 calls:List[(Str,ast.Span)]
-reads:Bool
+input:List[Str]
 }
 // What `flows` knows of one block while it follows the value of one closure through it.
 struct Flow{
@@ -73,9 +75,8 @@ inner:Int
 handler:Str
 }
 struct Walker{
-// The closures of the `with` blocks being walked that their fake does not cover, and where reading functions of `std.io` are called (W0019).
+// The closures of the `with` blocks being walked that their fake does not cover (W0019).
 cands:List[Unfaked]
-reads:List[Int]
 rlocals:List[resolver.Local]
 // Bodies of closures that change an outer variable for the tasks of a scope: they must not wait.
 scoped:List[Int]
@@ -167,7 +168,7 @@ _=>{}
 }
 }
 // W0019 for the closures of one body that leave their `with` block and perform what it replaces. `reported` says which effects `E0440` names already.
-fn warn_unfaked(body:List[Unfaked],effects:Map[Str,List[Str]],listed:List[Str],all:Bool,mut seen:List[Int],mut found:List[diag.Diag]){
+fn warn_unfaked(body:List[Unfaked],effects:Map[Str,List[Str]],readers:Set[Str],listed:List[Str],all:Bool,mut seen:List[Int],mut found:List[diag.Diag]){
 for u in body{
 if seen.contains(u.span.lo){
 continue
@@ -180,7 +181,7 @@ performed.push(x)
 }
 var leaked:List[Str]=[]
 if u.handler=="io"{
-if u.reads{
+if u.input.any(|k|k==""or readers.contains(k)){
 leaked.push("io")
 }
 }else{
@@ -216,7 +217,7 @@ none=>name
 local=="read_line"or local=="read_all"or local=="read_bytes"or local=="lines"
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool],lib:Bool)->Walker{
-Walker{cands:[],reads:[],rlocals:ck.rlocals,scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:ck.flows,lent:ck.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:ck.promoted}
+Walker{cands:[],rlocals:ck.rlocals,scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[],input:[]},unsafe_depth:0,handled:[],found:[],ret_effects:[],ret_los:[],io_input:0,direct:[],lib:lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:ck.flows,lent:ck.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:ck.promoted}
 }
 fn is_range(e:ast.Expr)->Bool{
 match e.kind{
@@ -227,7 +228,7 @@ _=>false
 impl Walker{
 // A walker over a part of this body with the same program around it and a `Body` of its own.
 fn child(self,unsafe_depth:Int,handled:List[Str],io_input:Int,direct:List[Int])->Walker{
-Walker{cands:[],reads:[],rlocals:self.rlocals,scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[]},unsafe_depth:unsafe_depth,handled:handled,found:[],ret_effects:[],ret_los:[],io_input:io_input,direct:direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:self.flows,lent:self.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:self.promoted}
+Walker{cands:[],rlocals:self.rlocals,scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],vars:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[],outside:[],escaped:[],input:[]},unsafe_depth:unsafe_depth,handled:handled,found:[],ret_effects:[],ret_los:[],io_input:io_input,direct:direct,lib:self.lib,kept:Map.new(),busy:[],hit:[],half:none,swaps:0,flows:self.flows,lent:self.lent,obs:[],srcs:Map.new(),changed:[],fixed:[],limit:[],done:Map.new(),judged:Map.new(),promoted:self.promoted}
 }
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
 self.found.push(diag.error(code,span.lo,span.hi,msg))
@@ -270,7 +271,7 @@ if handler_modules().contains(m){m}else{""}
 // Keeps what the child walker `w` found the closure at `span` to perform, for the `with` blocks around it to judge (`note_escapes`).
 fn candidate(mut self,span:ast.Span,w:Walker){
 self.inferred=w.inferred
-self.cands.push(Unfaked{span:span,handler:"",sites:w.body.sites,calls:w.body.calls+w.body.quiet,reads:not w.reads.is_empty()})
+self.cands.push(Unfaked{span:span,handler:"",sites:w.body.sites,calls:w.body.calls+w.body.quiet,input:w.body.input})
 }
 // The closures written in the block `user` of `with handler = ..` since `mark` that can run after it has ended.
 fn note_escapes(mut self,user:ast.Expr,handler:Str,mark:Int){
@@ -285,7 +286,7 @@ if not f.out{
 f.out=f.handles.any(|h|not self.joined(all,h))
 }
 if f.out{
-self.body.escaped.push(Unfaked{span:c.span,handler:handler,sites:c.sites,calls:c.calls,reads:c.reads})
+self.body.escaped.push(Unfaked{span:c.span,handler:handler,sites:c.sites,calls:c.calls,input:c.input})
 }
 }
 }
@@ -730,6 +731,34 @@ none=>{}
 self.handled=outer_handled
 self.io_input=outer_input
 }
+// Records what may read the standard input (`Body.input`), unless a `with io` of this body answers it.
+fn note_input(mut self,what:Str){
+if self.io_input==0 and not self.body.input.contains(what){
+self.body.input.push(what)
+}
+}
+// A method named as a value in a `with` block, not handed to a call that keeps nothing: it may run after the block (W0019).
+fn method_candidate(mut self,e:ast.Expr,t:typeck.MTarget,sig:tyctx.FnSig,key:Str){
+if self.direct.contains(e.span.lo)or(self.io_input==0 and self.handled.all(|h|h=="async")){
+return
+}
+var w=self.child(self.unsafe_depth,[],0,self.direct)
+if key!=""{
+w.note_input(key)
+}
+if key!=""and self.inferred.contains(key){
+w.body.calls.push((key,e.span))
+}else{
+for eff in sig.effects{
+if is_effect(eff){
+for x in expand([eff]){
+w.body.sites.push((x,e.span))
+}
+}
+}
+}
+self.candidate(e.span,w)
+}
 // A method named as a value (`a.readit`, not called here): when it may run a primitive that the replacement of an effect does not answer, what it performs is charged where it is
 // taken, whatever block the call of the value is in (the function type of the value says only what the method declares; 9.645, F-001 of the third review).
 fn method_value(mut self,e:ast.Expr){
@@ -738,10 +767,12 @@ some(t)=>t
 none=>return
 }
 var sig:Opt[tyctx.FnSig]=none
+var mine=""
 match t.origin{
 OImpl(i)=>{
 sig=self.cx.method_of(i,t.name)
 let key=member_key(self.cx.impls[i].item,t.name)
+mine=key
 if self.inferred.contains(key)and self.callee_raw(e){
 self.body.calls.push((key,e.span))
 }
@@ -768,6 +799,9 @@ if need!=""and s.effects.any(|x|x=="fs"or x=="io"){
 self.body.sites.push((need,e.span))
 }
 return
+}
+if not self.lib{
+self.method_candidate(e,t,s,mine)
 }
 // The search over the calls is made only for a method that declares something to charge.
 if not s.effects.any(|x|is_effect(x))or not self.callee_raw(e){
@@ -933,9 +967,7 @@ self.name_half(before,need)
 }
 fn fn_effects(mut self,name:Str,span:ast.Span,item:Int){
 let origin=self.cx.items[item].origin
-if input_reader(origin,name){
-self.reads.push(span.lo)
-}
+self.note_input(if input_reader(origin,name){""}else{name})
 // Outside every `with` block a raw function is charged like any other (the block is what `raw` keeps from discharging it), so the search over its calls is not made (9.792).
 let raw=not self.handled.is_empty()and self.raw_item(item)
 let byp=if self.handled.is_empty(){[]}else{self.bypass_item(item)}
@@ -1845,6 +1877,9 @@ match callee.kind{
 Ident(_)=>{}
 Field{base,name}=>{
 if not self.module_fn(base,name){
+if self.targets.contains(typeck.key(callee.span.lo,callee.span.hi)){
+self.direct.push(callee.span.lo)
+}
 self.expr(callee)
 }
 }
@@ -2888,6 +2923,7 @@ OImpl(i)=>{
 sig=self.cx.method_of(i,t.name)
 // A private method of the program: its effects are inferred and charged to the caller.
 let key=member_key(self.cx.impls[i].item,t.name)
+self.note_input(key)
 if self.inferred.contains(key){
 let ckey=self.call_key(key,method_raw)
 if self.handled.contains("async"){
@@ -3113,6 +3149,8 @@ body:Body
 performs:List[(Str,ast.Span)]
 // Its key in the inferred effects, or "" for a function whose list is checked as written.
 key:Str
+// Its name, or its method key (`Body.input`).
+id:Str
 // Whether it is an item of the program's own root file (`item.origin` none): where `main` and `entry_main` of a run are.
 root:Bool
 // The effect variables it declares: its own generic parameters and those of the impl or trait it stands in.
@@ -3273,7 +3311,7 @@ sites.push((eff,s.1))
 sites.push(s)
 }
 }
-Body{sites:sites,vars:b.vars,calls:b.calls,quiet:b.quiet,pure_calls:b.pure_calls,held_sites:b.held_sites,held_calls:b.held_calls,bounded:b.bounded,outside:b.outside,escaped:b.escaped}
+Body{sites:sites,vars:b.vars,calls:b.calls,quiet:b.quiet,pure_calls:b.pure_calls,held_sites:b.held_sites,held_calls:b.held_calls,bounded:b.bounded,outside:b.outside,escaped:b.escaped,input:b.input}
 }
 // Whether an item belongs to a module of the standard library (its origin is a module name, not a package path).
 fn library_item(item:ast.Item)->Bool{
@@ -3666,7 +3704,7 @@ _=>found.push(diag.error("E0478",arg.span.lo,arg.span.hi,"`@performs` takes effe
 }
 }
 }
-fns.push(FnInfo{decl:decl,public:m.1,is_member:m.2,body:r.0,performs:performs,key:if inferred.contains(m.4){m.4}else{""},root:item.origin.is_none(),vars:own_vars(item,decl)})
+fns.push(FnInfo{decl:decl,public:m.1,is_member:m.2,body:r.0,performs:performs,key:if inferred.contains(m.4){m.4}else{""},id:m.4,root:item.origin.is_none(),vars:own_vars(item,decl)})
 // An `@interrupt` or `@export` function of a dependency runs without a call from its public functions: held to the grant (9.112).
 match grants_of(m.3){
 some(g)=>entries.push((owner_of(item),g,r.0,decl.name.span))
@@ -3708,6 +3746,20 @@ set.push(x)
 let sorted_set=set.sorted().unique()
 if effects.get(f.key).unwrap_or([])!=sorted_set or not effects.contains(f.key){
 let _p=effects.insert(f.key,sorted_set)
+changed=true
+}
+}
+if not changed{
+break
+}
+}
+// The functions that may read the real standard input, directly or through what they call (W0019).
+var readers:Set[Str]=Set.new()
+loop{
+var changed=false
+for f in fns{
+if f.id!=""and not readers.contains(f.id)and f.body.input.any(|k|k==""or readers.contains(k)){
+let _p=readers.insert(f.id)
 changed=true
 }
 }
@@ -3764,7 +3816,7 @@ var unfaked:List[Int]=[]
 for f in fns{
 // (what the function does not list is `E0440`, whose note says the same)
 let inferred_list=f.key!=""or(not f.is_member and f.decl.name.name=="main")
-warn_unfaked(f.body.escaped,effects,expand(f.decl.effects.map(|e|e.name)),inferred_list,mut unfaked,mut found)
+warn_unfaked(f.body.escaped,effects,readers,expand(f.decl.effects.map(|e|e.name)),inferred_list,mut unfaked,mut found)
 // `main` has its effects inferred, `pub` or not.
 if not f.is_member and f.decl.name.name=="main"{
 continue
@@ -3938,7 +3990,7 @@ Test(t)=>{
 let r=walk_block(ck,mut inferred,t.body,found,library_item(ck.cx.items[i]))
 found=r.1
 var seen:List[Int]=[]
-warn_unfaked(r.0.escaped,effects,[],true,mut seen,mut found)
+warn_unfaked(r.0.escaped,effects,readers,[],true,mut seen,mut found)
 for b in r.0.bounded{
 for x in eff_of(effects,b.1){
 if x!="panic"and not b.0.contains(x){

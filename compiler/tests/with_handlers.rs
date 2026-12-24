@@ -535,3 +535,157 @@ fn a_fake_does_not_discharge_a_library_function_that_reaches_the_real_system() {
     assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
     assert!(o.stderr.starts_with("refused (effects)") && o.stderr.contains("`!net`"), "{}", o.stderr);
 }
+
+/// W0019 follows a read of standard input into the functions and methods a kept closure calls, and takes a method named as a value like a function named so.
+#[test]
+fn w0019_sees_readers_behind_a_helper_and_methods_taken_as_values() {
+    let src = r#"use std.fs
+use std.io
+
+struct Box {
+    name: Str
+}
+
+impl Box {
+    fn read_it(self) -> Str {
+        io.read_line().unwrap_or(self.name)
+    }
+
+    fn exists(self) -> Bool {
+        fs.exists(self.name)
+    }
+
+    fn written(self) -> Bool !fs {
+        fs.exists(self.name)
+    }
+}
+
+fn helper() -> Str {
+    io.read_line().unwrap_or("")
+}
+
+fn deeper() -> Str !stdio {
+    helper()
+}
+
+fn own_fake() -> Str {
+    with io = io.input("a\n") {
+        helper()
+    }
+}
+
+// warns: a private helper reads
+fn by_helper() {
+    var f: || -> Str = || ""
+    with io = io.input("x\n") {
+        f = || helper()
+    }
+    print(f())
+}
+
+// warns: through a written list
+fn by_deeper() {
+    var f: || -> Str = || ""
+    with io = io.input("x\n") {
+        f = || deeper()
+    }
+    print(f())
+}
+
+// warns: a method that reads, called in a kept closure
+fn by_method_call() {
+    var f: || -> Str = || ""
+    let b = Box { name: "n" }
+    with io = io.input("x\n") {
+        f = || b.read_it()
+    }
+    print(f())
+}
+
+// warns: method as a value
+fn method_value_io() {
+    var f: || -> Str = || ""
+    let b = Box { name: "n" }
+    with io = io.input("x\n") {
+        f = b.read_it
+    }
+    print(f())
+}
+
+// warns: method as a value
+fn method_value_fs() {
+    var f: || -> Bool = || false
+    let b = Box { name: "n" }
+    with fs = fs.memory() {
+        f = b.exists
+    }
+    print(f())
+}
+
+// warns: written list
+fn method_value_written() {
+    var f: || -> Bool = || false
+    let b = Box { name: "n" }
+    with fs = fs.memory() {
+        f = b.written
+    }
+    print(f())
+}
+
+// no warning
+fn quiet_own_fake() {
+    var f: || -> Str = || ""
+    with io = io.input("x\n") {
+        f = || own_fake()
+    }
+    print(f())
+}
+
+// no warning: called inside
+fn quiet_called() {
+    let b = Box { name: "n" }
+    with fs = fs.memory() {
+        print(b.exists())
+        print(b.written())
+        let g: || -> Bool = b.exists
+        print(g())
+        print([b].map(|x| x.exists()))
+    }
+    with io = io.input("x\n") {
+        print(b.read_it())
+        let h: || -> Str = b.read_it
+        print(h())
+        print(helper())
+    }
+}
+
+// no warning: the result of a method call leaves the block, not the method
+fn quiet_result() -> Bool {
+    let b = Box { name: "n" }
+    with fs = fs.memory() {
+        b.exists()
+    }
+}
+
+fn main() {
+    by_helper()
+    by_deeper()
+    by_method_call()
+    method_value_io()
+    method_value_fs()
+    method_value_written()
+    quiet_own_fake()
+    quiet_called()
+    print(quiet_result())
+}
+"#;
+    let (ok, err) = common::check(src);
+    assert!(ok, "{err}");
+    // the functions whose comment says `warns`, one warning each, and no other
+    let lines: Vec<&str> = src.lines().collect();
+    let warned: Vec<usize> = err.lines().filter_map(|l| l.trim().strip_prefix("--> t.sq:")?.split(':').next()?.parse().ok()).collect();
+    assert_eq!(err.matches("warning[W0019]").count(), 6, "{err}");
+    assert_eq!(err.matches("warning[").count(), 6, "{err}");
+    let owners: Vec<&str> = warned.iter().map(|&n| *lines[..n].iter().rev().find(|l| l.starts_with("fn ")).unwrap()).collect();
+    assert_eq!(owners, ["fn by_helper() {", "fn by_deeper() {", "fn by_method_call() {", "fn method_value_io() {", "fn method_value_fs() {", "fn method_value_written() {"], "{err}");
+}
