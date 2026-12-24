@@ -29,6 +29,9 @@ fn line(total: usize) -> String {
 fn expected() -> String {
     let mut all: String = [200, 247, 248, 259, 260, 262, 420].into_iter().map(line).collect();
     all.push_str("long name: write=NameTooLong read=NameTooLong inside=NameTooLong\n");
+    // Windows counts a name in UTF-16 units, the other systems in bytes.
+    let fits = if cfg!(windows) { "ok/ok" } else { "NameTooLong/NameTooLong" };
+    all.push_str(&format!("wide names: {fits} NameTooLong/NameTooLong {fits} NameTooLong/NameTooLong\n"));
     all
 }
 
