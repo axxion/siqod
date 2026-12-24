@@ -789,7 +789,7 @@ fn sim_failure_hints_clean_and_real_fs_hints_fs_memory() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
-// ---- 9.664: `--sim-race` also switches between the `Shared` and `Atomic` operations of the program ----
+// ---- 9.664: `--sim-race` also switches between the `Shared` and `Atomic` operations of the program; the lock order of `siq test` ----
 
 /// A get and a set of one task with another task between them: `--sim` passes 100 seeds, `--sim-race` finds every lost update of
 /// `cell_races.sq` within them and the seed replays; the correct programs of `cell_ok.sq` pass 300.
@@ -805,4 +805,19 @@ fn a_simulation_switches_tasks_between_shared_and_atomic_operations() {
     assert_eq!(again.stdout.matches("simulated with seed").count(), 3);
     let ok = sim(&dir, "cell_ok.sq", &["--sim-race", "--sim-runs", "300"]);
     assert_eq!(ok.status, 0, "{}{}", ok.stdout, ok.stderr);
+}
+
+/// Two locks taken in opposite orders by two tasks are reported on the one thread of the interpreter, with and without `--sim`, and no
+/// program that cannot deadlock is (`lock_order.sq`).
+#[test]
+fn siq_test_reports_two_orders_of_the_same_locks() {
+    let dir = trace_dir();
+    for args in [&["test", "lock_order.sq"][..], &["test", "lock_order.sq", "--sim", "--sim-runs", "20"], &["test", "lock_order.sq", "--sim", "--sim-race", "--sim-runs", "20"]] {
+        let o = siq_in(&dir, args);
+        assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("6 passed, 4 failed"), "{args:?}: {}{}", o.stdout, o.stderr);
+        let reports = o.stdout.lines().filter(|l| l.starts_with("FAIL") && l.contains(": lock order: ")).count();
+        assert_eq!(reports, 4, "{args:?}: {}", o.stdout);
+        assert!(!o.stdout.contains("is fine\":"), "{args:?}: {}", o.stdout);
+    }
 }

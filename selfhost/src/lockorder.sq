@@ -1,0 +1,170 @@
+// The lock-order check of `siq test` (and `--sim`): which `Shared` a task takes while it holds another, and whether two tasks that can run at
+// the same time take them in opposite orders (or a longer cycle), which on threads can deadlock although the interpreter, with one thread,
+// never does. The scheduler tells which task runs and when tasks are made and joined (`sim.draw(-16 - (4 * id + kind))`, `task.sq`).
+//
+// No report where no deadlock can be: both orders taken by one task, a common third lock held around both, or one task over before the
+// other was made (joined by then, or by the taker itself before it takes). Order that comes from a channel or a flag is not known here.
+/// A task as the check knows it: who spawned it, when (a count of events), when and by whom it was joined (-1: not yet), and the
+/// interpreter's note of its spawn call, for the message.
+struct Task{
+parent:Int
+spawned:Int
+joined:Int
+joiner:Int
+site:Int
+}
+/// One time a task took a lock while it held others: the task, when, all it held, and the lock taken.
+struct Edge{
+to:Int
+task:Int
+seq:Int
+held:List[Int]
+}
+/// A report: the other task of the cycle (0: `main`), its spawn call and the number of tasks in it.
+pub struct Cycle{
+pub other:Int
+pub site:Int
+pub tasks:Int
+}
+/// How many takes of one pair of locks are kept, and how long a cycle is looked for.
+const WITNESSES=8
+const DEPTH=4
+pub struct Order{
+pub on:Bool
+seq:Int
+tasks:List[Task]
+ids:Map[Int,Int]
+running:List[Int]
+edges:Map[Int,List[Edge]]
+}
+pub fn new()->Order{
+Order{on:false,seq:0,tasks:[main_task()],ids:Map.new(),running:[],edges:Map.new()}
+}
+fn main_task()->Task{
+Task{parent:0,spawned:0,joined:-1,joiner:0,site:0}
+}
+impl Order{
+/// Forgets the run before (`on` stays).
+pub fn reset(mut self){
+self.seq=0
+self.tasks=[main_task()]
+self.ids=Map.new()
+self.running=[]
+self.edges=Map.new()
+}
+fn current(self)->Int{
+if self.running.is_empty(){
+0
+}else{
+self.running[self.running.len()-1]
+}
+}
+/// What the scheduler says of task `id` (its own number): kind 0 a step begins, 1 it ends, 2 it is spawned by the task that runs,
+/// 3 it is joined by the task that runs (by `join` or by the end of its scope).
+pub fn event(mut self,kind:Int,id:Int,site:Int){
+if not self.on{
+return
+}
+self.seq+=1
+match kind{
+0=>self.running.push(self.ids.get(id).unwrap_or(0))
+1=>{
+let _t=self.running.pop()
+}
+2=>{
+let _old=self.ids.insert(id,self.tasks.len())
+self.tasks.push(Task{parent:self.current(),spawned:self.seq,joined:-1,joiner:0,site:site})
+}
+_=>{
+match self.ids.get(id){
+some(t)=>{
+var task=self.tasks[t]
+task.joined=self.seq
+task.joiner=self.current()
+self.tasks.set(t,task)
+}
+none=>{}
+}
+}
+}
+}
+/// Whether what `a` did at `sa` is over before what `b` did at `sb`.
+fn before(self,a:Int,sa:Int,b:Int,sb:Int)->Bool{
+let ta=self.tasks[a]
+let tb=self.tasks[b]
+if ta.joined>=0 and(ta.joined<tb.spawned or(ta.joiner==b and ta.joined<sb)){
+return true
+}
+// `a` spawned (perhaps through others) `b`: what it did before that spawn is over.
+var c=b
+while c!=0{
+let p=self.tasks[c].parent
+if p==a{
+return sa<self.tasks[c].spawned
+}
+c=p
+}
+false
+}
+fn concurrent(self,a:Edge,b:Edge)->Bool{
+a.task!=b.task and not self.before(a.task,a.seq,b.task,b.seq)and not self.before(b.task,b.seq,a.task,a.seq)
+}
+fn fits(self,e:Edge,chosen:List[Edge])->Bool{
+for c in chosen{
+if not self.concurrent(e,c)or e.held.any(|h|c.held.contains(h)){
+return false
+}
+}
+true
+}
+/// A path of takes from lock `from` back to a lock of `held`, each by another task that runs at the same time as the rest.
+fn path(self,from:Int,held:List[Int],mut chosen:List[Edge],mut seen:List[Int])->Bool{
+for e in self.edges.get(from).unwrap_or([]){
+if seen.contains(e.to)or not self.fits(e,chosen){
+continue
+}
+chosen.push(e)
+if held.contains(e.to){
+return true
+}
+if chosen.len()<DEPTH{
+seen.push(e.to)
+if self.path(e.to,held,mut chosen,mut seen){
+return true
+}
+let _s=seen.pop()
+}
+let _c=chosen.pop()
+}
+false
+}
+/// The task that runs takes lock `k` while it holds `held` (not empty): the cycle it closes, if it closes one.
+pub fn take(mut self,k:Int,held:List[Int])->Opt[Cycle]{
+self.seq+=1
+let mine=Edge{to:k,task:self.current(),seq:self.seq,held:held}
+var chosen=[mine]
+var seen=[k]
+if self.path(k,held,mut chosen,mut seen){
+let other=chosen[1]
+return some(Cycle{other:other.task,site:self.tasks[other.task].site,tasks:chosen.len()})
+}
+for h in held{
+var list=self.edges.get(h).unwrap_or([])
+var n=0
+var known=false
+for e in list{
+if e.to==k{
+n+=1
+if e.task==mine.task and e.held==held{
+known=true
+}
+}
+}
+if not known and n<WITNESSES{
+list.push(mine)
+let _l=self.edges.insert(h,list)
+}
+}
+none
+}
+}
