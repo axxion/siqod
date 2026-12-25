@@ -492,9 +492,12 @@ fn the_core_agrees_on_the_diagnostic_fixtures() {
         .collect();
     files.sort();
     assert!(files.len() > 250, "only {} fixtures", files.len());
-    let (mut differ, mut skipped) = (Vec::new(), Vec::new());
-    for f in &files {
+    // Each fixture on its own, a few at a time (they are only read); what they found is put together in the order of the files.
+    let found = common::parallel(&files, |f| {
+        let (mut differ, mut skipped) = (Vec::new(), Vec::new());
         compare(&dir, f, f, &mut differ, &mut skipped);
-    }
-    judge(differ, skipped, DIFFER, SKIPPED);
+        (differ, skipped)
+    });
+    let (differ, skipped): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+    judge(differ.concat(), skipped.concat(), DIFFER, SKIPPED);
 }
