@@ -46,12 +46,13 @@ fn save(d: fs.Dir, slot: Str, data: Str) -> Res[(), fs.Err] !fs {
 fn main() {
     with fs = fs.memory() {
         fs.create_dir("saves").unwrap()
-        let d = fs.dir("saves").unwrap()
-        save(d, "one", "level 3").unwrap()
-        print(fs.read_text("saves/one.sav").unwrap())
-        match save(d, "../one", "x") {
-            ok(_) => print("saved")
-            err(e) => print(e.text())
+        with d = fs.dir("saves").unwrap() {
+            save(d, "one", "level 3").unwrap()
+            print(fs.read_text("saves/one.sav").unwrap())
+            match save(d, "../one", "x") {
+                ok(_) => print("saved")
+                err(e) => print(e.text())
+            }
         }
     }
 }
@@ -62,12 +63,14 @@ level 3
 ../one.sav: refused: a `..` segment
 ```
 
-- `fs.dir(path)->Res[fs.Dir,fs.Err]` makes one of a directory that is there (it needs the whole of `fs`; links in `path` are followed, the caller chose it). The methods are `read_text`, `read_bytes`, `write_text`, `write_bytes`, `append_text`, `exists`, `create_dir`, `remove`, `rename(from,to)`, `list_dir` (`.` is the directory itself) as in `std.fs`, and `dir(name)`, a narrower `Dir`. They are `!fs`, hold no open file (nothing to close), and their errors name the relative name only.
+- `fs.dir(path)->Res[fs.Dir,fs.Err]` opens a directory that is there (it needs the whole of `fs`; links in `path` are followed, the caller chose it). The methods are `read_text`, `read_bytes`, `write_text`, `write_bytes`, `append_text`, `exists`, `create_dir`, `remove`, `rename(from,to)`, `list_dir` (`.` is the directory itself) as in `std.fs`, and `dir(name)`, a narrower `Dir`. They are `!fs`, and their errors name the relative name only.
+- It holds the directory open: `with d = fs.dir(path)? { }`, or `d.close()` (all copies; a second one does nothing; a later call is `Err`). One made by `dir(name)` is open on its own and closed on its own. One that is never closed keeps a handle until the program ends, as an `fs.File` does.
 - Grant: `caps = ["fs:given"]` lets a dependency call these methods and nothing else of `fs` (`E0214` names `fs.read_text`, `fs.dir`, `fs.open`, `std.mmap`, ...). `fs:read` and `fs:write` cover the methods of their half too. A `Dir` cannot be built, taken apart or decoded from text outside `std.fs`.
-- A name is judged as `join_within` judges it. On the disk each call then opens the directory, checks that it is the one that was handed over (volume and number; also for one narrowed by `dir`) and resolves the name **from that handle, in the call that opens the file**; a link anywhere below, the last part too, is refused, so nothing can change between a check and the use.
+- A name is judged as `join_within` judges it. On the disk the system then resolves it **from the open directory, in the call that opens the file**; a link anywhere below, the last part too, is refused, so nothing can change between a check and the use.
   - Linux (x86-64, AArch64): `openat2` with `RESOLVE_BENEATH` and `RESOLVE_NO_SYMLINKS`, or, on a kernel before 5.6 or where a filter refuses it, `openat` one part at a time with `O_NOFOLLOW`; `mkdirat`, `unlinkat`, `renameat` in the parent's handle.
+  - macOS: `openat` with `O_NOFOLLOW_ANY`, or one part at a time where the kernel does not know the flag; `mkdirat`, `unlinkat`, `renameat` in the parent's handle. The built program does the same on iOS, where it was not run.
   - Windows x86-64: `NtCreateFile` below the handle with `OBJ_DONT_REPARSE`: symbolic links, junctions and every other reparse point stop it (a cloud placeholder too).
-  - Elsewhere (macOS, Windows on AArch64, Android, RISC-V, the interpreter of `siq test`) `fs.dir` on the disk is `Err` (`not supported here`), never a path check. `siq run` builds such a program natively.
-- Not covered: a hard link is the file itself, so one that leads out of the tree is followed; so is a volume mounted below on Linux. `rename` and `remove` act on the name at that moment. A directory that another program moves away during a call stays the one that was opened. What the caller puts into the directory is reachable.
+  - Elsewhere (Windows on AArch64, Android, RISC-V, the interpreter of `siq test`) `fs.dir` on the disk is `Err` (`not supported here`), never a path check. `siq run` builds such a program natively.
+- A `Dir` is the directory and not its name: when somebody renames it, the `Dir` goes with it, and another directory put in its place is not reached. On Windows a directory cannot be renamed while one below it is open.
+- Not covered: a hard link is the file itself, so one that leads out of the tree is followed; so is a volume mounted below on Linux and macOS. `rename` and `remove` act on the name at that moment. What the caller puts into the directory is reachable.
 - Tests: a `Dir` made inside `with fs = fs.memory()` lives in memory. One made outside stays on the disk inside a `with`, and the function keeps its `!fs`.
-- Cost: more system calls for each operation than a path (2 to 3 times the time of a small cached read, more in a narrowed `Dir` or on a Linux without `openat2`; little for a write); for many reads of one large file use `fs.open`.
