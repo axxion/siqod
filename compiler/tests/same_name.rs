@@ -319,3 +319,67 @@ fn main() {
 ";
     assert_eq!(common::interp(src).unwrap(), "5 2 5\n");
 }
+
+/// The type of a closure's parameter is known only after the whole package is checked: the call is still judged where it is
+/// written.
+#[test]
+fn a_call_typed_late_is_judged_where_it_is_written() {
+    let dep = "pub struct S {
+    pub n: Int
+}
+
+pub trait A {
+    fn name(self) -> Str
+}
+
+impl A for S {
+    fn name(self) -> Str {
+        \"dep\"
+    }
+}
+
+pub fn inside() -> Str {
+    let f = |s| s.name()
+    f(S{n: 1})
+}
+";
+    let app = "use dep
+
+trait Mine {
+    fn mine(self) -> Str
+}
+
+impl Mine for dep.S {
+    fn mine(self) -> Str {
+        \"root {self.n}\"
+    }
+}
+
+fn main() {
+    let f = |s| s.mine()
+    print(\"{dep.inside()} {f(dep.S{n: 1})}\")
+}
+";
+    Case::new("late", dep, &[("main.sq", app)]).prints("dep root 1\n");
+}
+
+/// A qualified call that nothing answers is reported under the names the program wrote.
+#[test]
+fn a_qualified_call_that_finds_nothing() {
+    let dep = "pub struct S {
+    pub n: Int
+}
+";
+    let app = "use dep
+
+trait A {
+    fn name(self) -> Str
+}
+
+fn main() {
+    print(A.name(dep.S{n: 1}))
+}
+";
+    let (ok, text) = Case::new("miss", dep, &[("main.sq", app)]).siq(&["check"]);
+    assert!(!ok && text.contains("E0425") && text.contains("`name` of `A`") && !text.contains("::"), "{text}");
+}

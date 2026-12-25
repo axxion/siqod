@@ -3,7 +3,7 @@
 
 mod common;
 
-const WANT: &str = "coarse: bad 0, lengths agree true\nfloat: bad 0, lengths agree true\nown eq: bad 0, lengths agree true\n";
+const WANT: &str = "coarse: bad 0, lengths agree true\nfloat: bad 0, lengths agree true\nown eq: bad 0, lengths agree true\nlevel: 2 1, nan 400 400\n";
 
 fn source() -> String {
     std::fs::read_to_string(common::root().join("compiler/tests/map_order/order.sq")).unwrap().replace("\r\n", "\n")
