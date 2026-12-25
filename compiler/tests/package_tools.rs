@@ -202,3 +202,16 @@ fn semver_asks_for_a_major_version_only_where_a_caller_or_implementor_may_fail()
         assert_eq!(got, want, "{old}---\n{new}---\n{}{}", o.stdout, o.stderr);
     }
 }
+
+#[test]
+fn a_struct_of_another_module_is_taken_apart() {
+    let shapes = "pub struct Line {\n    pub name: Str\n    pub cents: Int\n}\n";
+    let main = "use pkg.shapes as b\n\nfn main() {\n    let l = b.Line{name: \"tea\", cents: 2}\n    let b.Line{name, cents} = l\n    match l {\n        b.Line{cents: c, ..} => print(\"{name} {cents + c}\")\n    }\n}\n";
+    let dir = package("struct-pattern", &[("src/main.sq", main), ("src/shapes.sq", shapes)]);
+    let o = common::siq_in(&dir, &["run"]);
+    assert_eq!((o.status, o.stdout.as_str()), (0, "tea 4\n"), "{}", o.stderr);
+    // A field added is still an error of the pattern that does not name it.
+    std::fs::write(dir.join("src/shapes.sq"), shapes.replace("cents: Int\n", "cents: Int\n    pub code: Int\n")).unwrap();
+    let o = common::siq_in(&dir, &["check"]);
+    assert!(o.stderr.contains("E0402"), "{}", o.stderr);
+}
