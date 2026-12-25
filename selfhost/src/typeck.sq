@@ -5002,7 +5002,7 @@ _=>{}
 match self.type_path(base){
 some(en)=>{
 match self.cx.adt_by_name.get(en){
-some(id)=>return self.type_member(e,en,id,name)
+some(id)=>return self.type_member(e,base,en,id,name)
 none=>{}
 }
 }
@@ -5023,15 +5023,10 @@ return types.Ty.TError
 }
 none=>{}
 }
-// Associated function of a generic struct named with its arguments: `Map[Str, Int].new()`, `Set[Int].new()`, `Stack[Int].new()` (9.747): the call is on the type the index names, the same as `Map.new()` with the types taken from use.
+// Associated function of a generic type named with its arguments: `Map[Str, Int].new()`, `Set[Int].new()`, `List[Int].make()` (9.747): the call is on the type the index names, the same as `Map.new()` with the types taken from use.
 match base.kind{
 Index{base:ib,..}=>{
-match self.type_path(ib){
-some(en)=>{
-match self.cx.adt_by_name.get(en){
-some(id)=>{
-match self.cx.adts[id].kind{
-StructKind(_)=>{
+if self.takes_types(ib){
 match expr_as_type(base){
 some(at)=>{
 let t=self.lower(at)
@@ -5047,14 +5042,6 @@ return types.Ty.TError
 none=>{}
 }
 }
-_=>{}
-}
-}
-none=>{}
-}
-}
-none=>{}
-}
 }
 _=>{}
 }
@@ -5068,7 +5055,7 @@ some(id)=>{
 match self.cx.adts[id].kind{
 EnumKind(_)=>{
 if bn=="Order"or variant_of(self.cx.adts[id],name.name).is_none(){
-return self.type_member(e,bn,id,name)
+return self.type_member(e,base,bn,id,name)
 }
 }
 StructKind(_)=>{}
@@ -5245,6 +5232,13 @@ return ret
 _=>{}
 }
 }
+}
+// A method is called: a value of it would have to hold its receiver, and which copy of it is not said.
+if not called and not self.is_callee(e){
+let ps=hit.sig.params.map(|p|p.name).join(", ")
+var d=diag.error("E0425",name.span.lo,name.span.hi,"`{name.name}` is a method of `{self.show(bt)}`: it is called, it is no value")
+d.note("write the function that calls it: `|{ps}| value.{name.name}({ps})`")
+self.cx.findings.push(d)
 }
 return mt
 }
@@ -5455,7 +5449,7 @@ _=>false
 }
 }
 // `Enum.Variant` or `Type.assoc_fn`.
-fn type_member(mut self,e:ast.Expr,en:Str,id:Int,name:ast.Ident)->types.Ty{
+fn type_member(mut self,e:ast.Expr,base:ast.Expr,en:Str,id:Int,name:ast.Ident)->types.Ty{
 let def=self.cx.adts[id]
 match variant_of(def,name.name){
 some(vi)=>{
@@ -5480,7 +5474,22 @@ none=>{}
 }
 let fa=self.fresh_adt(id)
 match self.assoc(e,fa.0,name){
-some(ft)=>return ft
+some(ft)=>{
+// Recorded for lowering: the type the call is on, which its result need not be (`P.make()` of a trait's default body). The function
+// of an `impl` is known without it.
+match self.method_targets.get(key(e.span.lo,e.span.hi)){
+some(mt)=>{
+match mt.origin{
+OTrait(_)=>{
+let _r=self.record(base,fa.0)
+}
+OImpl(_)=>{}
+}
+}
+none=>{}
+}
+return ft
+}
 none=>{}
 }
 var cands=self.callable_names(fa.0)
@@ -5683,6 +5692,31 @@ match name{
 "U64"=>some(types.Ty.TInt(types.IntTy.U64))
 "F32"=>some(types.Ty.TFloat(types.FloatTy.F32))
 _=>none
+}
+}
+// Whether `e` in `e[..].f` is the name of a struct or a built-in type.
+fn takes_types(self,e:ast.Expr)->Bool{
+match self.type_path(e){
+some(en)=>{
+match self.cx.adt_by_name.get(en){
+some(id)=>return match self.cx.adts[id].kind{
+StructKind(_)=>true
+EnumKind(_)=>false
+}
+none=>return false
+}
+}
+none=>{}
+}
+match e.kind{
+Ident(n)=>{
+let named=match self.uses.get(e.span.lo){
+some(Builtin)=>true
+_=>false
+}
+named and n!="Arena"and n!="Pool"and types.builtin_by_name(n).is_some()
+}
+_=>false
 }
 }
 // The name of the type `e` denotes: `Shape`, or `time.Duration` for a library type
@@ -7632,7 +7666,44 @@ none=>{}
 self.cx.findings.push(d)
 return some(types.Ty.TError)
 }
+if not self.is_callee(e)and self.compiler_made(hit){
+let shown=type_name(self.show(t))
+let ps=hit.sig.params.map(|p|p.name).join(", ")
+var d=diag.error("E0425",name.span.lo,name.span.hi,"`{shown}.{name.name}` is built into the compiler, so it is no function value")
+d.note("write the function that calls it: `|{ps}| {shown}.{name.name}({ps})`")
+self.cx.findings.push(d)
+return some(types.Ty.TError)
+}
 some(self.method_type(e,hit))
+}
+// Whether `e` is what a call calls: `f(..)`, or `f[T](..)` (its type arguments are kept for the method).
+fn is_callee(self,e:ast.Expr)->Bool{
+let k=key(e.span.lo,e.span.hi)
+self.callee==some(k)or self.method_generics.any(|g|g.0==k)
+}
+// Whether the method found is an `@intrinsic` of the library.
+fn compiler_made(self,hit:Hit)->Bool{
+match hit.origin{
+OImpl(i)=>{
+match self.cx.items[self.cx.impls[i].item].kind{
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+if f.name.name==hit.sig.name{
+return it.attrs.any(|a|a.name.name=="intrinsic")
+}
+}
+_=>{}
+}
+}
+false
+}
+_=>false
+}
+}
+OTrait(_)=>false
+}
 }
 // Instantiate a resolved method as a function type (without `self`).
 fn method_type(mut self,e:ast.Expr,hit:Hit)->types.Ty{

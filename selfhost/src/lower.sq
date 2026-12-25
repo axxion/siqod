@@ -2607,6 +2607,15 @@ none=>{}
 }
 r
 }else{
+match self.ck.method_targets.get(typeck.key(e.span.lo,e.span.hi)){
+some(target)=>{
+match self.method_value(e,base,target,t){
+some(v)=>return v
+none=>{}
+}
+}
+none=>{}
+}
 self.field(base,name,t)
 }
 }
@@ -6040,34 +6049,163 @@ _=>{}
 }
 name
 }
+// The type `X` of an associated function `X.f`, `T.f` or `Self.f`; `t` where nothing else says it.
+fn named_self(self,base:ast.Expr,origin:typeck.MethodOrigin,t:types.Ty)->types.Ty{
+match base.kind{
+Ident(g)=>{
+match self.ck.uses.get(base.span.lo){
+some(Generic)=>return self.ty(types.Ty.TParam(g))
+_=>{}
+}
+// A named type (`P.make()`): the type checker recorded it. The result of the function says nothing about it.
+match origin{
+OTrait(_)=>if self.ck.expr_types.contains(typeck.key(base.span.lo,base.span.hi)){self.ty_of(base)}else{t}
+OImpl(_)=>t
+}
+}
+SelfType=>self.fs.self_ty.unwrap_or(t)
+_=>{
+// `Set[Int].new()`, `shapes.Box.make()`: the type checker recorded the type that is named.
+if self.ck.expr_types.contains(typeck.key(base.span.lo,base.span.hi)){self.ty_of(base)}else{t}
+}
+}
+}
+// The generic arguments of the function `name` of impl `i` where it is used with the type `fn_ty`.
+fn impl_map(self,i:Int,name:Str,self_ty:types.Ty,known:Bool,fn_ty:types.Ty,at:ast.Span)->Map[Str,types.Ty]{
+let im=self.ck.cx.impls[i]
+var map:Map[Str,types.Ty]=Map.new()
+if known{
+map=match_ty(im.target,self_ty,map)
+}
+self.sig_map(im.methods,name,fn_ty,at,mut map)
+map
+}
+// Binds the generic arguments of the method `name` among `sigs` from the type `fn_ty` it is used with; what `map` has stays.
+fn sig_map(self,sigs:List[tyctx.FnSig],name:Str,fn_ty:types.Ty,at:ast.Span,mut map:Map[Str,types.Ty]){
+for s in sigs{
+if s.name==name{
+match fn_ty{
+TFn(params,ret,_)=>{
+let n=if s.params.len()<params.len(){s.params.len()}else{params.len()}
+for k in 0..n{
+map=match_ty(s.params[k].ty,types.unmut(params[k]),map)
+}
+map=match_ty(s.ret,ret,map)
+}
+_=>{}
+}
+break
+}
+}
+let _r=map.remove("Self")
+match self.ck.call_ints.get(typeck.key(at.lo,at.hi)){
+some(ints)=>{
+for it in ints{
+let _p=map.insert(it.0,self.ty(self.ck.zonk(it.1)))
+}
+}
+none=>{}
+}
+}
+// The function that the method `name` of trait `tr` is for `self_ty`: its impl's, else the trait's default body.
+fn trait_fn(mut self,self_ty:types.Ty,tr:Str,name:Str,fn_ty:types.Ty,at:ast.Span)->Opt[Int]{
+match self.find_impl(self_ty,tr,name){
+some(fi)=>{
+var map=fi.1
+self.sig_map(self.ck.cx.impls[fi.0].methods,name,fn_ty,at,mut map)
+return some(self.request(FnRef.FImpl(fi.0,name),map))
+}
+none=>{}
+}
+match self.default_body(self_ty,tr,name){
+some(owner)=>{
+var map=self.trait_map(self_ty,owner)
+match self.ck.cx.traits.get(owner){
+some(def)=>self.sig_map(def.methods.map(|m|m.sig),name,fn_ty,at,mut map)
+none=>{}
+}
+let _p=map.insert("Self",self_ty)
+some(self.request(FnRef.FTraitDefault(owner,name),map))
+}
+none=>none
+}
+}
+// The parameters of the generic trait `tr` as `self_ty` implements it (`impl Conv[Str] for P`: `X` is `Str`).
+fn trait_map(self,self_ty:types.Ty,tr:Str)->Map[Str,types.Ty]{
+var map:Map[Str,types.Ty]=Map.new()
+let def=match self.ck.cx.traits.get(tr){
+some(d)=>d
+none=>return map
+}
+if def.generics.is_empty(){
+return map
+}
+let head=self.ck.cx.head(self_ty)
+for im in self.ck.cx.impls{
+if im.trait_==some(tr)and self.ck.cx.head(im.target)==head{
+let mine=match_ty(im.target,self_ty,Map.new())
+for k in 0..def.generics.len(){
+if k<im.trait_args.len(){
+let _p=map.insert(def.generics[k],typeck.subst_map(im.trait_args[k],mine))
+}
+}
+break
+}
+}
+map
+}
+// An associated function as a value (`P.new`, `T.default`): the function a call of it goes to.
+fn method_value(mut self,e:ast.Expr,base:ast.Expr,target:typeck.MTarget,t:types.Ty)->Opt[Int]{
+let ret=match t{
+TFn(_,r,_)=>r
+_=>return none
+}
+let self_ty=self.named_self(base,target.origin,ret)
+var fid:Opt[Int]=none
+match target.origin{
+OImpl(i)=>{
+if self.impl_intrinsic(i,target.name){
+return none
+}
+var named=true
+match base.kind{
+Ident(_)=>named=false
+_=>{}
+}
+let map=self.impl_map(i,target.name,self_ty,named,t,e.span)
+fid=some(self.request(FnRef.FImpl(i,target.name),map))
+}
+OTrait(tr)=>{
+fid=self.trait_fn(self_ty,tr,target.name,t,e.span)
+if fid.is_none()and tr=="Default"{
+// A derived or built-in `default` has no function: one is made.
+self.closures+=1
+let name="{self.fs.f.name}.default{self.closures}"
+let id=self.reserve(name)
+let saved=self.fs
+self.fs=new_fs(sir.new_func(name,[],ret,[]),saved.subst,ret)
+self.fs.self_ty=saved.self_ty
+self.fs.fn_name="closure"
+let v=self.chosen_default(ret,true)
+self.ret(v)
+let f=self.finish_fn()
+self.fs=saved
+self.funcs.set(id,f)
+fid=some(id)
+}
+}
+}
+match fid{
+some(f)=>some(self.emit(sir.Inst.IClosure(f,[]),t))
+none=>none
+}
+}
 fn method_call(mut self,callee:ast.Expr,base:ast.Expr,target_info:typeck.MTarget,args:List[ast.Arg],t:types.Ty)->Int{
 let origin=target_info.origin
 let name=target_info.name
 let self_mode=self.ck.self_modes.get(typeck.key(callee.span.lo,callee.span.hi))
 let fn_ty=self.ty_of(callee)
-// Self type: the receiver, or the type named in `Type.f` / `T.f`.
-var self_ty=t
-if self_mode.is_some(){
-self_ty=self.ty_of(base)
-}else{
-match base.kind{
-Ident(g)=>{
-match self.ck.uses.get(base.span.lo){
-some(Generic)=>self_ty=self.ty(types.Ty.TParam(g))
-_=>{}
-}
-}
-SelfType=>self_ty=self.fs.self_ty.unwrap_or(t)
-_=>{
-// An alias of a type heads the call (`Byte.parse(s)`): the type checker recorded the type it names.
-let bt=self.ty_of(base)
-match bt{
-TAdt(_,_)=>self_ty=bt
-_=>{}
-}
-}
-}
-}
+let self_ty=if self_mode.is_some(){self.ty_of(base)}else{self.named_self(base,origin,t)}
 // Methods the compiler implements (library intrinsics).
 match origin{
 OImpl(i)=>{
@@ -6300,45 +6438,12 @@ var list_mm=""
 match origin{
 OImpl(i)=>{
 let im=self.ck.cx.impls[i]
-var sig:Opt[tyctx.FnSig]=none
-for m in im.methods{
-if m.name==name and sig.is_none(){
-sig=some(m)
-}
-}
-var map:Map[Str,types.Ty]=Map.new()
 var base_is_ident=false
 match base.kind{
 Ident(_)=>base_is_ident=true
 _=>{}
 }
-if self_mode.is_some()or not base_is_ident{
-map=match_ty(im.target,self_ty,map)
-}
-match sig{
-some(s)=>{
-match fn_ty{
-TFn(params,ret,_)=>{
-let n=if s.params.len()<params.len(){s.params.len()}else{params.len()}
-for k in 0..n{
-map=match_ty(s.params[k].ty,types.unmut(params[k]),map)
-}
-map=match_ty(s.ret,ret,map)
-}
-_=>{}
-}
-}
-none=>{}
-}
-let _r=map.remove("Self")
-match self.ck.call_ints.get(typeck.key(callee.span.lo,callee.span.hi)){
-some(ints)=>{
-for it in ints{
-let _p=map.insert(it.0,self.ty(self.ck.zonk(it.1)))
-}
-}
-none=>{}
-}
+let map=self.impl_map(i,name,self_ty,self_mode.is_some()or not base_is_ident,fn_ty,callee.span)
 // `List[Int].sort` runs the radix sort of the library instead of the generic merge sort.
 // V.3a: `List[Int]` and `List[Float]` `min`/`max` lower to SIMD backend builtins.
 var special:Opt[(Int,Map[Str,types.Ty])]=none
@@ -6389,19 +6494,7 @@ on_dyn=true
 _=>{}
 }
 if not on_dyn{
-match self.find_impl(self_ty,tr,name){
-some(fi)=>fid=some(self.request(FnRef.FImpl(fi.0,name),fi.1))
-none=>{
-match self.default_body(self_ty,tr,name){
-some(owner)=>{
-var map:Map[Str,types.Ty]=Map.new()
-let _p=map.insert("Self",self_ty)
-fid=some(self.request(FnRef.FTraitDefault(owner,name),map))
-}
-none=>{}
-}
-}
-}
+fid=self.trait_fn(self_ty,tr,name,fn_ty,callee.span)
 }
 }
 }
