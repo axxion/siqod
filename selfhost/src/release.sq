@@ -2,6 +2,7 @@
 // (`bootstrap/rust/src/lock.rs`).
 use std.io
 use std.fs
+use pkg.apisurface
 use pkg.build
 use pkg.contractlock
 use pkg.lockfile
@@ -33,7 +34,7 @@ keys.insert(at,k)
 values.insert(at,v)
 }
 }
-/// The public API of the package: one record per public item and per public method, keyed by module and
+/// The public API as a lock written before `apisurface` records it: one record per public item and per public method, keyed by module and
 /// signature head, valued by the full signature without docs.
 pub fn api_items(p:manifest.Package,stddir:Str)->(List[Str],List[Str])!fs{
 var keys:List[Str]=[]
@@ -59,7 +60,12 @@ lines.push(t)
 if lines.is_empty(){
 continue
 }
-let head=lines[0]
+// (the attributes of an item stand before its head: `@derive(Eq)` is not a name)
+var first=0
+while first<lines.len()-1 and lines[first].starts_with("@"){
+first+=1
+}
+let head=lines[first]
 if head.starts_with("impl"){
 for k in 1..lines.len(){
 if lines[k]!="\}"{
@@ -114,6 +120,19 @@ return 2
 }
 step
 }
+// A record of a lock written before: what was keyed by its first attribute is keyed by its head, as `api_items` keys it now.
+fn rekeyed(key_:Str,value:Str)->Str{
+let at=match key_.find(": @"){
+some(k)=>k
+none=>return key_
+}
+for line in value.split("|"){
+if not line.starts_with("@"){
+return "{key_.byte_slice(0, at)}: {key(line)}"
+}
+}
+key_
+}
 fn list(label:Str,v:List[Str])->Str{
 if v.is_empty(){
 ""
@@ -127,31 +146,46 @@ let base=match l.api{
 some(b)=>b
 none=>return err("{lockfile.LOCK} has no API baseline; run `siq lock --release` at a release")
 }
-let now=api_items(p,stddir)
 var removed:List[Str]=[]
 var changed:List[Str]=[]
+var widened:List[Str]=[]
 var added:List[Str]=[]
+var old_note=""
+if base.keys.contains(apisurface.MARK){
+let now=apisurface.surface(p)?
+let found=apisurface.compare(base.keys,base.values,now.0,now.1)
+removed=found.removed
+changed=found.changed
+widened=found.widened
+added=found.added
+}else{
+old_note="\n  note: an older `siq` recorded this release: a removed `impl`, and whether a change breaks a caller, are judged only from the next `siq lock --release` on"
+let now=api_items(p,stddir)
+var keys:List[Str]=[]
 for i in 0..base.keys.len(){
-let at=now.0.index_of(base.keys[i])
-match at{
-none=>removed.push(base.keys[i])
+let k=rekeyed(base.keys[i],base.values[i])
+keys.push(k)
+match now.0.index_of(k){
+none=>removed.push(k)
 some(j)=>{
 if now.1[j]!=base.values[i]{
-changed.push(base.keys[i])
+changed.push(k)
 }
 }
 }
 }
 for k in now.0{
-if not base.keys.contains(k){
+if not keys.contains(k){
 added.push(k)
 }
 }
-let need=if not removed.is_empty()or not changed.is_empty(){3}else if not added.is_empty(){2}else{0}
+}
+let need=if not removed.is_empty()or not changed.is_empty(){3}else if not added.is_empty()or not widened.is_empty(){2}else{0}
 let have=bump_between(base.version,p.manifest.version)
-let detail="{list("removed", removed)}{list("changed", changed)}{list("added", added)}"
+let detail="{list("removed", removed)}{list("changed", changed)}{list("widened", widened)}{list("added", added)}{old_note}"
+let more=if widened.is_empty(){""}else{", {widened.len()} widened"}
 if have>=need{
-ok("version {p.manifest.version} after {base.version}: {removed.len() + changed.len()} item(s) removed or changed, {added.len()} added{detail}")
+ok("version {p.manifest.version} after {base.version}: {removed.len() + changed.len()} item(s) removed or changed, {added.len()} added{more}{detail}")
 }else{
 let wanted=if need==3{"major"}else{"minor"}
 err("the public API changed since {base.version} but the version is {p.manifest.version}: it needs a {wanted} bump{detail}")
@@ -207,7 +241,14 @@ return
 l.deps=lockfile.current_deps(resolved)
 if args.contains("--release"){
 refuse_linked_sources(p)
-let items=api_items(p,build.std_dir(stddir))
+let items=match apisurface.surface(p){
+ok(x)=>x
+err(e)=>{
+io.eprint("error: {e}")
+proc.quit(2)
+return
+}
+}
 l.api=some(lockfile.Baseline{version:p.manifest.version,edition:p.manifest.edition,keys:items.0,values:items.1})
 }
 match lockfile.write(p.root,l){
@@ -220,7 +261,7 @@ return
 }
 var tail=""
 match l.api{
-some(b)=>tail=", {b.keys.len()} public items at version {p.manifest.version} (edition {p.manifest.edition})"
+some(b)=>tail=", {b.keys.len() - if b.keys.contains(apisurface.MARK) { 1 } else { 0 }} public items at version {p.manifest.version} (edition {p.manifest.edition})"
 none=>{}
 }
 print("wrote {lockfile.LOCK}: {l.deps.len()} dependencies{tail}")

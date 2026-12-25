@@ -118,3 +118,87 @@ fn callers_answers_for_the_whole_package() {
 }
 
 /// `siq semver` of `new` at version 1.1.0 against a release 1.0.0 of `old` (`src/lib.sq`).
+fn semver(dir: &Path, old: &str, new: &str) -> common::Out {
+    let toml = |v: &str| format!("[package]\nname = \"shop\"\nversion = \"{v}\"\nedition = \"2027\"\n\n[caps]\nallow = [\"fs\"]\n");
+    let _ = std::fs::remove_file(dir.join("siq.lock"));
+    std::fs::write(dir.join("siq.toml"), toml("1.0.0")).unwrap();
+    std::fs::write(dir.join("src/lib.sq"), old).unwrap();
+    for (src, at) in [(old, "1.0.0"), (new, "1.1.0")] {
+        std::fs::write(dir.join("src/lib.sq"), src).unwrap();
+        std::fs::write(dir.join("siq.toml"), toml(at)).unwrap();
+        let o = common::siq_in(dir, &["check"]);
+        assert_eq!(o.status, 0, "{src}: {}", o.stderr);
+        if at == "1.0.0" {
+            let o = common::siq_in(dir, &["lock", "--release"]);
+            assert_eq!(o.status, 0, "{}", o.stderr);
+        }
+    }
+    common::siq_in(dir, &["semver"])
+}
+
+const EQ_A: &str = "@derive(Eq)\npub struct A {\n    pub a: Int\n}\n";
+const EQ_B: &str = "@derive(Eq)\npub struct B {\n    pub a: Int\n}\n";
+const SHOWN: &str = "pub struct T {\n    pub a: Int\n}\n\nimpl Show for T {\n    fn show(self) -> Str {\n        \"t\"\n    }\n}\n";
+
+#[test]
+fn semver_sees_each_derived_impl_and_a_removed_impl() {
+    let dir = package("semver-impls", &[]);
+    let grown = "@derive(Eq)\npub struct A {\n    pub a: Int\n    pub b: Int\n}\n";
+    for (old, new, line) in [
+        (format!("{EQ_A}\n{EQ_B}"), format!("{grown}\n{EQ_B}"), "changed: lib: pub struct A"),
+        (format!("{EQ_A}\n{EQ_B}"), EQ_B.to_string(), "removed: lib: impl Eq for A, lib: pub struct A"),
+        (EQ_A.to_string(), "pub struct A {\n    pub a: Int\n}\n".to_string(), "removed: lib: impl Eq for A"),
+        (SHOWN.to_string(), "pub struct T {\n    pub a: Int\n}\n".to_string(), "removed: lib: impl Show for T"),
+        ("pub trait Size {\n    fn size(self) -> Int\n}\n\nimpl Size for Int {\n    fn size(self) -> Int {\n        8\n    }\n}\n".to_string(), "pub trait Size {\n    fn size(self) -> Int\n}\n".to_string(), "removed: lib: impl Size for Int"),
+    ] {
+        let o = semver(&dir, &old, &new);
+        assert_eq!(o.status, 1, "{new}: {}{}", o.stdout, o.stderr);
+        assert!(o.stderr.contains("needs a major bump") && o.stderr.contains(line), "{new}: {}", o.stderr);
+    }
+    // The derive written out by hand is the same promise.
+    let by_hand = "pub struct A {\n    pub a: Int\n}\n\nimpl Eq for A {\n    fn eq(self, other: A) -> Bool {\n        self.a == other.a\n    }\n}\n";
+    let o = semver(&dir, EQ_A, by_hand);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+}
+
+fn one(sig: &str, body: &str) -> String {
+    format!("pub fn f({sig} {{\n    {body}\n}}\n")
+}
+
+/// Each row that breaks nobody stands next to the change that does.
+#[test]
+fn semver_asks_for_a_major_version_only_where_a_caller_or_implementor_may_fail() {
+    let dir = package("semver-rules", &[]);
+    let private = |ty: &str, v: &str| format!("pub struct R {{\n    pub a: Int\n    priv h: {ty}\n}}\n\npub fn mk() -> R {{\n    R{{a: 1, h: {v}}}\n}}\n");
+    let open = "pub struct R {\n    pub a: Int\n}\n".to_string();
+    let effect = "pub fn f() -> Bool !fs {\n    fs.exists(\"a\")\n}\n".to_string();
+    let pure = "pub fn f() -> Bool {\n    true\n}\n".to_string();
+    let tr = |m: &str| format!("pub trait A {{\n    fn a(self) -> Int\n{m}}}\n");
+    let c = |clause: &str| one(&format!("c: Int) -> Int {clause}"), "c");
+    // (old, new, what `semver` says about version 1.1.0: nothing to bump, a minor step, a major one)
+    let rows: Vec<(String, String, &str)> = vec![
+        (private("Int", "2"), private("Str", "\"x\""), "none"),
+        (open.clone(), "pub struct R {\n    pub a: Int\n    priv h: Int\n}\n".to_string(), "major"),
+        (one("c: Int) -> Int", "c"), one("cents: Int) -> Int", "cents"), "none"),
+        (one("a: Int, b: Int) -> Int", "a - b"), one("b: Int, a: Int) -> Int", "b - a"), "major"),
+        (c("requires c > 0"), c("requires c >= 0"), "minor"),
+        (c("requires c >= 0"), c("requires 0 <= c"), "none"),
+        (c("requires c > 0 and c < 10"), c("requires c > 0"), "minor"),
+        (c("requires c >= 0"), c("requires c > 0"), "major"),
+        (c(""), c("requires c > 0"), "major"),
+        (c(""), c("!nopanic"), "minor"),
+        (c("!nopanic"), c(""), "major"),
+        (c(""), c("ensures |r| r == c"), "minor"),
+        (c("ensures |r| r == c"), c(""), "major"),
+        (effect.clone(), pure.clone(), "minor"),
+        (pure, effect, "major"),
+        (tr(""), tr("    fn b(self) -> Int {\n        1\n    }\n"), "minor"),
+        (tr(""), tr("    fn b(self) -> Int\n"), "major"),
+        (tr("    fn b(self) -> Int {\n        1\n    }\n"), tr("    fn b(self) -> Int\n"), "major"),
+    ];
+    for (old, new, want) in rows {
+        let o = semver(&dir, &old, &new);
+        let got = if o.stderr.contains("needs a major bump") { "major" } else if o.stdout.contains("0 item(s) removed or changed, 0 added\n") { "none" } else { "minor" };
+        assert_eq!(got, want, "{old}---\n{new}---\n{}{}", o.stdout, o.stderr);
+    }
+}

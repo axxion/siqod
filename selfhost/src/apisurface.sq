@@ -1,0 +1,493 @@
+// The public API of a package as `siq lock --release` records it and `siq semver` compares it: one record per public item, method,
+// trait method and trait `impl` (a derived trait is an `impl`), keyed `module: head`. A record is a list of tagged fields, separated
+// by tabs, so that a change can be judged: what a caller or an implementor can no longer do is breaking, what only adds to what they
+// may do is an addition, and a name is nothing.
+//   S  the shape, compared whole       B  a bound of a type parameter     E  an effect              P  a promise (`!nopanic`)
+//   R  a `requires` condition          G  an `ensures` condition          N  the parameter names    Q  a trait method: required or default
+//   F  a public field                  H  there are private fields        I  an `invariant`         O  the field order a derive uses
+use std.fs
+use pkg.ast
+use pkg.contractlock
+use pkg.effects
+use pkg.lexer
+use pkg.manifest
+use pkg.parser
+use pkg.srcread
+/// The record that says which format the others are in: a lock without it was written before.
+pub const MARK="!api"
+const FORMAT="2"
+struct Surface{
+src:Str
+module:Str
+records:Map[Str,List[Str]]
+// The names of the module that are not public: what their `impl` blocks hold is not API.
+hidden:List[Str]
+}
+fn add(mut s:Surface,key:Str,fields:List[Str]){
+let at="{s.module}: {key}"
+var all:List[Str]=s.records.get(at).unwrap_or([])
+for f in fields{
+if not all.contains(f){
+all.push(f)
+}
+}
+let _old=s.records.insert(at,all)
+}
+/// The records of the package, keys sorted, or why a source of it cannot be read: a file left out would pass as compared.
+pub fn surface(p:manifest.Package)->Res[(List[Str],List[Str]),Str]!fs{
+let src="{p.root}/src/"
+var records:Map[Str,List[Str]]=Map.new()
+for path in manifest.sources(p){
+let text=match srcread.text(path){
+ok(t)=>t
+err(_)=>return err("cannot read `{path}`")
+}
+let parsed=match parser.parse_module(text){
+ok(m)=>m
+err(e)=>return err("`{path}` does not parse ({e}); `siq check` says where")
+}
+let rel=path.byte_slice(src.byte_len(),path.byte_len())
+var s=Surface{src:text,module:rel.byte_slice(0,rel.byte_len()-3),records:records,hidden:[]}
+for item in parsed.items{
+if item.vis!=ast.Vis.Pub{
+match item.kind{
+Struct(d)=>s.hidden.push(d.name.name)
+Enum(d)=>s.hidden.push(d.name.name)
+Trait(d)=>s.hidden.push(d.name.name)
+TypeAlias(d)=>s.hidden.push(d.name.name)
+_=>{}
+}
+}
+}
+for item in parsed.items{
+collect(mut s,item)
+}
+records=s.records
+}
+let _mark=records.insert(MARK,[FORMAT])
+let keys=records.keys().sorted()
+ok((keys,keys.map(|k|records.get(k).unwrap_or([]).join("\t"))))
+}
+// The tokens from `lo` to `hi` with the names of `names` by their places (`#0`), comments and line breaks not counting.
+fn words(src:Str,lo:Int,hi:Int,names:List[Str])->Str{
+var parts:List[Str]=[]
+var dotted=false
+for t in lexer.lex_range(src,lo,hi).toks{
+if t.kind=="Newline"or t.kind=="Eof"or t.kind=="Doc"{
+continue
+}
+var text=src.byte_slice(t.lo,t.hi)
+if t.kind=="Ident"and not dotted{
+match names.index_of(text){
+some(k)=>text="#{k}"
+none=>{}
+}
+}
+dotted=t.kind=="Dot"
+parts.push(text)
+}
+parts.join(" ").replace(" . ","::").replace(" [ ","[").replace(" ]","]").replace(" , ",", ")
+}
+fn type_words(src:Str,t:ast.Type,names:List[Str])->Str{
+words(src,t.span.lo,t.span.hi,names)
+}
+// The attributes that are part of a shape (`@derive` is recorded as the `impl`s it makes).
+fn attrs_words(src:Str,attrs:List[ast.Attr])->Str{
+var out=""
+for a in attrs{
+if a.name.name!="derive"and not a.name.name.starts_with("pkg:"){
+out="{out}{words(src, a.span.lo, a.span.hi, [])} "
+}
+}
+out
+}
+fn generic_shape(gs:List[ast.GenericParam])->Str{
+gs.map(|g|if g.is_const{"const"}else{"type"}).join(",")
+}
+fn bounds(src:Str,gs:List[ast.GenericParam],names:List[Str],first:Int,mut out:List[Str]){
+for k in 0..gs.len(){
+for b in gs[k].bounds{
+out.push("B #{first+k} {type_words(src, b, names)}")
+}
+}
+}
+fn mode_word(m:ast.ParamMode)->Str{
+match m{
+Borrow=>""
+Mut=>"mut "
+Own=>"own "
+}
+}
+// The record of a function. `outer` are the type parameters of the `impl` or trait around it.
+fn function(src:Str,f:ast.FnDecl,attrs:List[ast.Attr],outer:List[ast.GenericParam])->List[Str]{
+let generics=(outer+f.generics).map(|g|g.name.name)
+let params=f.params.map(|p|p.name.name)
+var fields:List[Str]=[]
+var about:List[Str]=[]
+for p in f.params{
+let ty=match p.ty{
+some(t)=>type_words(src,t,generics)
+none=>"self"
+}
+about.push("{attrs_words(src, p.attrs)}{mode_word(p.mode)}{ty}")
+}
+if f.variadic{
+about.push("...")
+}
+let result=match f.ret{
+some(t)=>" -> {type_words(src, t, generics)}"
+none=>""
+}
+var wheres=""
+for w in f.wheres{
+wheres="{wheres} where {words(src, w.span.lo, w.span.hi, generics)}"
+}
+fields.push("S {attrs_words(src, attrs)}fn[{generic_shape(f.generics)}]({about.join(", ")}){result}{wheres}")
+bounds(src,outer,generics,0,mut fields)
+bounds(src,f.generics,generics,outer.len(),mut fields)
+// (`!noalloc` and `!nopanic` are promises, which `expand` leaves out)
+let written=f.effects.map(|e|e.name)
+for x in written{
+if x=="noalloc"or x=="nopanic"{
+fields.push("P {x}")
+}
+}
+for x in effects.expand(written){
+match generics.index_of(x){
+some(k)=>fields.push("E #{k}")
+none=>fields.push("E {x}")
+}
+}
+var needs:List[contractlock.Clause]=[]
+for r in f.reqs{
+contractlock.clauses(src,r,params,"",mut needs)
+}
+for c in needs{
+fields.push("R {c.key}")
+}
+var gives:List[contractlock.Clause]=[]
+for en in f.ens{
+let binding=match en.binding{
+some(b)=>b.name
+none=>""
+}
+contractlock.clauses(src,en.cond,params,binding,mut gives)
+}
+for c in gives{
+fields.push("G {c.key}")
+}
+fields.push("N {params.join(",")}")
+fields
+}
+// The traits `@derive` names, each as the `impl` it makes for `name`.
+fn derived(mut s:Surface,item:ast.Item,name:Str,generics:List[ast.GenericParam])->List[Str]{
+var out:List[Str]=[]
+var places:List[Str]=[]
+for k in 0..generics.len(){
+places.push("#{k}")
+}
+let target=if generics.is_empty(){name}else{"{name}[{places.join(", ")}]"}
+for a in item.attrs{
+if a.name.name!="derive"{
+continue
+}
+for x in a.args{
+let trait_=words(s.src,x.span.lo,x.span.hi,[])
+out.push(trait_)
+var fields:List[Str]=["S impl[{generic_shape(generics)}]"]
+for k in 0..generics.len(){
+if not generics[k].is_const{
+fields.push("B #{k} {trait_}")
+}
+}
+add(mut s,"impl {trait_} for {target}",fields)
+}
+}
+out
+}
+fn collect(mut s:Surface,item:ast.Item){
+let public=item.vis==ast.Vis.Pub
+match item.kind{
+Fn(f)=>if public{
+add(mut s,"pub fn {f.name.name}",function(s.src,f,item.attrs,[]))
+}
+Const(c)=>if public{
+let ty=match c.ty{
+some(t)=>type_words(s.src,t,[])
+none=>""
+}
+add(mut s,"pub const {c.name.name}",["S {attrs_words(s.src, item.attrs)}{ty} = {words(s.src, c.value.span.lo, c.value.span.hi, [])}"])
+}
+TypeAlias(a)=>if public{
+let names=a.generics.map(|g|g.name.name)
+var fields:List[Str]=["S [{generic_shape(a.generics)}] = {type_words(s.src, a.ty, names)}"]
+bounds(s.src,a.generics,names,0,mut fields)
+add(mut s,"pub type {a.name.name}",fields)
+}
+Struct(d)=>if public{
+let names=d.generics.map(|g|g.name.name)
+var fields:List[Str]=["S {attrs_words(s.src, item.attrs)}struct[{generic_shape(d.generics)}]"]
+bounds(s.src,d.generics,names,0,mut fields)
+var order:List[Str]=[]
+for x in d.fields{
+if x.vis==ast.Vis.Pub{
+fields.push("F {attrs_words(s.src, x.attrs)}{x.name.name}: {type_words(s.src, x.ty, names)}")
+order.push(x.name.name)
+}else if not fields.contains("H"){
+fields.push("H")
+}
+}
+var holds:List[contractlock.Clause]=[]
+for inv in d.invariants{
+contractlock.clauses(s.src,inv,[],"",mut holds)
+}
+for c in holds{
+fields.push("I {c.key}")
+}
+if derived(mut s,item,d.name.name,d.generics).contains("Ord"){
+fields.push("O {order.join(",")}")
+}
+add(mut s,"pub struct {d.name.name}",fields)
+}
+Enum(d)=>if public{
+let names=d.generics.map(|g|g.name.name)
+var variants:List[Str]=[]
+for v in d.variants{
+let held=match v.kind{
+Unit=>""
+Tuple(ts)=>"({ts.map(|t|type_words(s.src, t, names)).join(", ")})"
+Struct(fs_)=>"\{{fs_.map(|x|"{x.name.name}: {type_words(s.src, x.ty, names)}").join(", ")}\}"
+}
+variants.push("{v.name.name}{held}")
+}
+var fields:List[Str]=["S {attrs_words(s.src, item.attrs)}enum[{generic_shape(d.generics)}] {variants.join(" | ")}"]
+bounds(s.src,d.generics,names,0,mut fields)
+let _traits=derived(mut s,item,d.name.name,d.generics)
+add(mut s,"pub enum {d.name.name}",fields)
+}
+Trait(d)=>if public{
+let names=d.generics.map(|g|g.name.name)
+var fields:List[Str]=["S {attrs_words(s.src, item.attrs)}trait[{generic_shape(d.generics)}]: {d.supertraits.map(|t|type_words(s.src, t, names)).join(" + ")}"]
+bounds(s.src,d.generics,names,0,mut fields)
+add(mut s,"pub trait {d.name.name}",fields)
+for it in d.items{
+match it.kind{
+Fn(f)=>{
+var method=function(s.src,f,it.attrs,d.generics)
+method.push(if f.body.is_some(){"Q default"}else{"Q required"})
+add(mut s,"pub trait {d.name.name}.{f.name.name}",method)
+}
+_=>{}
+}
+}
+}
+Impl(d)=>implementation(mut s,d)
+Extern(x)=>for it in x.items{
+if it.vis==ast.Vis.Pub{
+match it.kind{
+Fn(f)=>add(mut s,"extern fn {f.name.name}",function(s.src,f,it.attrs,[]))
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+// The last name of the path a type starts with (`m.Box[Int]` is `Box`).
+fn head_name(t:ast.Type)->Str{
+match t.kind{
+Path{path,..}=>if path.is_empty(){""}else{path[path.len()-1].name}
+_=>""
+}
+}
+fn implementation(mut s:Surface,d:ast.ImplDecl){
+if s.hidden.contains(head_name(d.target)){
+return
+}
+let names=d.generics.map(|g|g.name.name)
+let target=type_words(s.src,d.target,names)
+match d.trait_{
+some(t)=>{
+if s.hidden.contains(head_name(t)){
+return
+}
+let head="impl {type_words(s.src, t, names)} for {target}"
+var fields:List[Str]=["S impl[{generic_shape(d.generics)}]"]
+bounds(s.src,d.generics,names,0,mut fields)
+add(mut s,head,fields)
+for it in d.items{
+match it.kind{
+Fn(f)=>add(mut s,"{head}.{f.name.name}",function(s.src,f,it.attrs,d.generics))
+_=>{}
+}
+}
+}
+none=>{
+for it in d.items{
+if it.vis!=ast.Vis.Pub{
+continue
+}
+match it.kind{
+Fn(f)=>add(mut s,"impl {target}.{f.name.name}",function(s.src,f,it.attrs,d.generics))
+_=>{}
+}
+}
+}
+}
+}
+// ------------------------------------------------------------ comparing
+/// What became of the records of a release: the keys removed, changed so that a caller or an implementor may fail, widened (what was
+/// written against the release still holds, and more is allowed or promised) and added.
+pub struct Changes{
+pub removed:List[Str]
+pub changed:List[Str]
+pub widened:List[Str]
+pub added:List[Str]
+}
+fn tagged(fields:List[Str],tag:Str)->List[Str]{
+fields.filter(|f|f==tag or f.starts_with("{tag} ")).map(|f|if f==tag{""}else{f.byte_slice(2,f.byte_len())})
+}
+fn all_in(a:List[Str],b:List[Str])->Bool{
+a.all(|x|b.contains(x))
+}
+// Whether everything `held` says is enough for each of `asked`.
+fn follows(held:List[Str],asked:List[Str])->Bool{
+asked.all(|n|held.any(|o|contractlock.implies(o,n)))
+}
+const SAME=0
+const WIDER=1
+const BREAKS=2
+// How the record `new` stands to `old`, both under `key`.
+fn judge(key:Str,old:List[Str],new:List[Str])->Int{
+if old==new{
+return SAME
+}
+var verdict=SAME
+if tagged(old,"S")!=tagged(new,"S")or tagged(old,"O")!=tagged(new,"O"){
+return BREAKS
+}
+// (a bound fewer lets more types in)
+let had=tagged(old,"B")
+let has=tagged(new,"B")
+if not all_in(has,had){
+return BREAKS
+}
+if not all_in(had,has){
+verdict=WIDER
+}
+let names_before=tagged(old,"N")
+let names_now=tagged(new,"N")
+if names_before!=names_now and names_before.len()==1 and names_now.len()==1{
+// The same names in other places: the arguments of a caller go where others went, and nothing says so.
+if names_before[0].split(",").sorted()==names_now[0].split(",").sorted(){
+return BREAKS
+}
+}
+let e0=tagged(old,"E")
+let e1=tagged(new,"E")
+let p0=tagged(old,"P")
+let p1=tagged(new,"P")
+let r0=tagged(old,"R")
+let r1=tagged(new,"R")
+let g0=tagged(old,"G")
+let g1=tagged(new,"G")
+if key.contains(": pub trait ")and key.contains("."){
+// An implementor is on the other side of each of these: only giving a method a body is safe.
+if e0.sorted()!=e1.sorted()or p0.sorted()!=p1.sorted()or r0!=r1 or g0!=g1{
+return BREAKS
+}
+let q0=tagged(old,"Q")
+let q1=tagged(new,"Q")
+if q0==q1{
+return verdict
+}
+return if q1==["default"]{WIDER}else{BREAKS}
+}
+if not all_in(e1,e0)or not all_in(p0,p1)or not follows(r0,r1)or not follows(g1,g0){
+return BREAKS
+}
+if not all_in(e0,e1)or not all_in(p1,p0)or not follows(r1,r0)or not follows(g0,g1){
+verdict=WIDER
+}
+// A struct: its public fields stay; a new one breaks the literal of a caller unless a private field kept callers from writing one.
+let f0=tagged(old,"F")
+let f1=tagged(new,"F")
+let closed=old.contains("H")
+let closes=new.contains("H")
+if not all_in(f0,f1)or(closes and not closed)or(not closed and not all_in(f1,f0)){
+return BREAKS
+}
+if closed and(not closes or not all_in(f1,f0)){
+verdict=WIDER
+}
+let i0=tagged(old,"I")
+let i1=tagged(new,"I")
+if i0!=i1{
+if not closed or not follows(i1,i0){
+return BREAKS
+}
+verdict=WIDER
+}
+verdict
+}
+// `module: impl Trait for T` of the key of one of its methods, "" for any other key.
+fn impl_of(key:Str)->Str{
+if not key.contains(": impl ")or not key.contains(" for "){
+return ""
+}
+let parts=key.split(".")
+if parts.len()<2{
+return ""
+}
+key.byte_slice(0,key.byte_len()-parts[parts.len()-1].byte_len()-1)
+}
+/// The records of a release against those of the sources now.
+pub fn compare(old_keys:List[Str],old_values:List[Str],new_keys:List[Str],new_values:List[Str])->Changes{
+var out=Changes{removed:[],changed:[],widened:[],added:[]}
+var before:Map[Str,Str]=Map.new()
+for k in 0..old_keys.len(){
+let _o=before.insert(old_keys[k],old_values[k])
+}
+var now:Map[Str,Str]=Map.new()
+for k in 0..new_keys.len(){
+let _o=now.insert(new_keys[k],new_values[k])
+}
+for key in old_keys{
+if key==MARK{
+continue
+}
+match now.get(key){
+some(v)=>{
+let how=judge(key,before.get(key).unwrap_or("").split("\t"),v.split("\t"))
+if how==BREAKS{
+out.changed.push(key)
+}else if how==WIDER{
+out.widened.push(key)
+}
+}
+none=>{
+// (a method of a trait's `impl` that is gone while the `impl` stays is the trait's own again)
+let head=impl_of(key)
+if head==""or not now.contains(head){
+out.removed.push(key)
+}
+}
+}
+}
+for key in new_keys{
+if key==MARK or before.contains(key){
+continue
+}
+let head=impl_of(key)
+if head!=""and before.contains(head){
+continue
+}
+// A method without a body added to a trait that was there: every implementor fails.
+if key.contains(": pub trait ")and key.contains(".")and before.contains(key.split(".")[0])and now.get(key).unwrap_or("").split("\t").contains("Q required"){
+out.changed.push(key)
+}else{
+out.added.push(key)
+}
+}
+out
+}
