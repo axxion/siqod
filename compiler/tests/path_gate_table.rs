@@ -80,6 +80,7 @@ fn takes_a_path(params: &str) -> bool {
 
 /// File-kind primitives that take no path, and what they take: handles (a file opened through the gated `sys_fopen`), and the slots of the fakes.
 const NOT_PATHS: &[(&str, &str)] = &[
+    ("fs.sys_arch", "nothing: it says which build runs, and the interpreter answers that it has no `fs.Dir` of the disk"),
     ("fs.sys_fclose", "a handle"),
     ("fs.sys_ffsync", "a handle"),
     ("fs.sys_fmode", "a handle"),
