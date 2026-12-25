@@ -383,3 +383,57 @@ fn main() {
     let (ok, text) = Case::new("miss", dep, &[("main.sq", app)]).siq(&["check"]);
     assert!(!ok && text.contains("E0425") && text.contains("`name` of `A`") && !text.contains("::"), "{text}");
 }
+
+/// A trait of the program that gives a library type a method the type has (O3): the plain call used to be the library's and the generic call the trait's.
+/// Now the plain call is `E0429`, both forms it names work, and generic code still calls the trait's. A type without the impl is not touched.
+#[test]
+fn a_trait_method_named_like_one_of_a_library_type_is_told_at_the_call() {
+    let head = "use std.deque
+
+trait A {
+    fn len(self) -> Int
+}
+
+impl A for List[Int] {
+    fn len(self) -> Int {
+        -List.len(self)
+    }
+}
+
+impl A for Str {
+    fn len(self) -> Int {
+        -Str.len(self)
+    }
+}
+
+impl A for deque.Deque[Int] {
+    fn len(self) -> Int {
+        -deque.Deque.len(self)
+    }
+}
+
+trait N {
+    fn abs(self) -> Int
+}
+
+impl N for Int {
+    fn abs(self) -> Int {
+        Int.abs(self) + 100
+    }
+}
+
+fn g[T: A](x: T) -> Int {
+    x.len()
+}
+
+";
+    let mut d = String::from("fn main() {\n    var d: deque.Deque[Int] = deque.Deque.new()\n    d.push_back(4)\n");
+    d.push_str("    print([List.len([1, 2]), A.len([1, 2]), g([1, 2]), Str.len(\"abc\"), A.len(\"abc\"), g(\"abc\")])\n");
+    d.push_str("    print([deque.Deque.len(d), A.len(d), g(d), Int.abs(-4), N.abs(-4), [1.5].len(), Map.new[Str, Int]().len()])\n}\n");
+    let src = format!("{head}{d}").replace("Map.new[Str, Int]().len()", "{\n        let m: Map[Str, Int] = Map.new()\n        m.len()\n    }");
+    assert_eq!(common::interp(&src).unwrap(), "[2, -2, -2, 3, -3, -3]\n[1, -1, -1, 4, 104, 1, 0]\n");
+    for (call, form) in [("[1].len()", "List.len(value)"), ("\"abc\".len()", "Str.len(value)"), ("(-4).abs()", "Int.abs(value)")] {
+        let (ok, text) = common::check(&format!("{head}fn main() {{\n    print({call})\n}}\n"));
+        assert!(!ok && text.contains("E0429") && text.contains(form), "{call}: {text}");
+    }
+}
