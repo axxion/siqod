@@ -150,7 +150,7 @@ fn inputs_of_other_types_and_text_constants() {
     assert!(o.stdout.contains("\"SECRET!\""), "{}", o.stdout);
     let o = fuzz(&dir, &["--no-save", "--runs", "200000", "--seed", "2", "typed"]);
     assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
-    assert!(o.stdout.contains("CRASH at exec 1524 of 1524"), "{}", o.stdout);
+    assert!(o.stdout.contains("CRASH at exec 8766 of 8766"), "{}", o.stdout);
 }
 
 #[test]
@@ -194,4 +194,21 @@ fn the_standard_library_readers_replay_their_saved_inputs() {
     assert!(o.stdout.contains("\"cheader\" (8 cases"), "{}", o.stdout);
     assert!(o.stdout.contains("\"gltf\" (5 cases"), "{}", o.stdout);
     assert!(o.stdout.contains("\"texc\" (5 cases"), "{}", o.stdout);
+}
+
+/// A number parameter takes every value of its type, and the constants the code compares with are among its inputs (also negative and
+/// large ones); the empty input is zero, and a saved input means the same after the program changed.
+#[test]
+fn numbers_take_the_constants_of_the_program() {
+    let dir = project("fuzz \"mod\" (n: Int) {\n    if n % 100 == 77 {\n        panic(\"mod\")\n    }\n}\nfuzz \"eq\" (n: Int) {\n    if n == 3600 {\n        panic(\"eq\")\n    }\n}\nfuzz \"negative\" (n: Int) {\n    if n == -987654 {\n        panic(\"negative\")\n    }\n}\nfuzz \"wide\" (a: Int, n: Int) {\n    if n == 81985529216486895 {\n        panic(\"wide\")\n    }\n}\nfuzz \"float\" (x: Float) {\n    if x != x {\n        panic(\"nan\")\n    }\n}\nfuzz \"zero\" (n: Int, x: Float) {\n    assert n == 0 and x == 0.0\n}\n");
+    for name in ["mod", "eq", "negative", "wide", "float"] {
+        let o = fuzz(&dir, &["--seed", "1", name]);
+        assert_eq!(o.status, 1, "{name}: {}{}", o.stdout, o.stderr);
+    }
+    let zero = fuzz(&dir, &["--runs", "1", "--no-save", "zero"]);
+    assert_eq!(zero.status, 0, "{}{}", zero.stdout, zero.stderr);
+    // The constant is gone from the program, the saved input still gives it.
+    std::fs::write(dir.join("t.sq"), "fuzz \"eq\" (n: Int) {\n    assert n < 1000\n}\n").unwrap();
+    let t = siq_in(&dir, &["test", "t.sq"]);
+    assert!(t.status == 1 && t.stdout.contains("crash-"), "{}{}", t.stdout, t.stderr);
 }
