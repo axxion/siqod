@@ -57,6 +57,76 @@ fn main() {
 }
 "#;
 
+/// The bound on a trait `impl`: the type with the right operand holds it (and the numbers do), the one with another does not.
+const IMPL_HOLDS: &str = r#"trait Twice {
+    fn twice(self) -> Int
+}
+struct V {
+    x: Int
+}
+impl Mul[Int, V] for V {
+    fn mul(self, k: Int) -> V {
+        V { x: self.x * k }
+    }
+}
+struct H[T] {
+    v: T
+}
+impl[T: Mul[Int, T]] Twice for H[T] {
+    fn twice(self) -> Int {
+        let _d = self.v * 2
+        7
+    }
+}
+fn run[X: Twice](x: X) -> Int {
+    x.twice()
+}
+fn main() {
+    print(run(H { v: V { x: 3 } }))
+    print(run(H { v: 5 }))
+}
+"#;
+
+const IMPL_REFUSED: &str = r#"trait Twice {
+    fn twice(self) -> Int
+}
+struct V {
+    x: Int
+}
+impl Mul for V {
+    fn mul(self, k: V) -> V {
+        V { x: self.x * k.x }
+    }
+}
+struct H[T] {
+    v: T
+}
+impl[T: Mul[Int, T]] Twice for H[T] {
+    fn twice(self) -> Int {
+        let _d = self.v * 2
+        7
+    }
+}
+fn run[X: Twice](x: X) -> Int {
+    x.twice()
+}
+fn main() {
+    print(run(H { v: V { x: 3 } }))
+    print(run(H { v: 5 }))
+}
+"#;
+
+#[test]
+fn the_bound_of_a_trait_impl_is_read_with_its_types() {
+    let dir = common::scratch("operator-bounds-impl");
+    std::fs::write(dir.join("good.sq"), IMPL_HOLDS).unwrap();
+    std::fs::write(dir.join("bad.sq"), IMPL_REFUSED).unwrap();
+    let run = common::siq_in(&dir, &["run", "good.sq"]);
+    assert_eq!((run.status, run.stdout.as_str()), (0, "7\n7\n"), "{}", run.stderr);
+    let refused = common::siq_in(&dir, &["check", "bad.sq"]);
+    assert!(refused.status == 1 && refused.stderr.contains("E0428"), "{}", refused.stderr);
+}
+
 #[test]
 fn an_operator_bound_with_types_picks_its_impl() {
     let dir = common::scratch("operator-bounds");
