@@ -139,9 +139,9 @@ fn threads_run_in_the_order_of_the_seed_whatever_the_environment_asks_for() {
 }
 
 #[test]
-fn a_simulated_loopback_replays_and_the_seed_cuts_links_and_repeats_chunks() {
+fn a_simulated_loopback_replays_and_the_seed_cuts_links_and_keeps_a_stream_whole() {
     // 7.8c: a listener and connections between tasks over `net.fake`: one seed gives one conversation, every time; across seeds some
-    // conversations are clean, some meet a partitioned link (a `Timeout` and no more answers) and some a chunk that arrived twice.
+    // conversations are clean, some meet a partitioned link (a `Timeout` and no more answers), and none sees a chunk of the stream twice or out of order.
     let mut seen = std::collections::BTreeSet::new();
     let (mut clean, mut timeouts, mut doubled) = (0, 0, 0);
     for seed in 1..=24 {
@@ -156,11 +156,15 @@ fn a_simulated_loopback_replays_and_the_seed_cuts_links_and_repeats_chunks() {
         if first.contains("s:m0 s:m0") || (1..6).any(|i| first.contains(&format!("s:m{i} s:m{i}"))) {
             doubled += 1;
         }
+        // What came is a prefix of what was sent.
+        let answers = first.split("loopback").nth(1).unwrap_or("").split('|').next().unwrap_or("").to_string();
+        let numbers: Vec<u32> = answers.split_whitespace().filter_map(|a| a.parse().ok()).collect();
+        assert!(numbers.iter().copied().eq(1..=numbers.len() as u32), "seed {seed}: {first}");
         seen.insert(first);
     }
-    assert!(seen.len() >= 8, "24 seeds made {} different conversations:\n{seen:#?}", seen.len());
-    assert!(clean >= 2 && timeouts >= 2 && doubled >= 1, "clean {clean}, timeouts {timeouts}, doubled {doubled}:\n{seen:#?}");
-    // Without `--sim` nothing is cut or repeated.
+    assert!(seen.len() >= 4, "24 seeds made {} different conversations:\n{seen:#?}", seen.len());
+    assert!(clean >= 2 && timeouts >= 2 && doubled == 0, "clean {clean}, timeouts {timeouts}, doubled {doubled}:\n{seen:#?}");
+    // Without `--sim` nothing is cut.
     let plain = siq_in(&trace_dir(), &["test", "loopback.sq"]);
     assert_eq!(plain.status, 1, "{}{}", plain.stdout, plain.stderr);
     assert!(plain.stdout.contains("loopback 1 2 3 4 5 6 | s:m0 s:m1 s:m2 s:m3 s:m4 s:m5 | active false"), "{}", plain.stdout);
