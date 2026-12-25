@@ -126,3 +126,14 @@ fn a_deferred_close_is_led_to_with() {
     let own = note("struct Door {\n    name: Str\n}\n\nimpl Door {\n    fn close(self) -> Res[(), Str] {\n        err(self.name)\n    }\n}\n\nfn main() {\n    let d = Door { name: \"d\" }\n    defer {\n        d.close()\n    }\n}\n");
     assert!(own.contains("as the last step") && !own.contains("`with") && !own.contains("let _"), "{own}");
 }
+
+/// W0028 is silent once the name may hold another file: assigned, alone or in a tuple, or passed `mut`, on every way or in a branch.
+#[test]
+fn a_file_opened_again_is_not_called_closed() {
+    let src = |again: &str| format!("use std.fs\n\npub fn reopen(mut f: fs.File) -> Res[(), fs.Err] !fs {{\n    f = fs.open(\"a\")?\n    ok(())\n}}\n\nfn run(c: Bool) -> Res[(), fs.Err] !fs !stdio {{\n    var f = fs.open(\"a\")?\n    var n = 0\n    f.close()?\n    {again}\n    f.read(1)?\n    print(\"{{n}} {{c}}\")\n    ok(())\n}}\n\nfn main() {{\n    print(run(true).is_ok())\n}}\n");
+    for again in ["reopen(mut f)?", "(f, n) = (fs.open(\"a\")?, 1)", "if c {{\n        reopen(mut f)?\n    }}", "if c {{\n        (f, n) = (fs.open(\"a\")?, 1)\n    }}"] {
+        let again = again.replace("{{", "{").replace("}}", "}");
+        assert_eq!(common::codes(&src(&again)), Vec::<String>::new(), "{again}");
+    }
+    assert_eq!(common::codes(&src("n = 1")), ["W0028"]);
+}

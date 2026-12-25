@@ -1,0 +1,369 @@
+// W0028: a `fs.File` is used after this function closed it, so the call fails when the program runs. The analysis says so only where it is
+// certain, and leans to silence: the close is a `f.close()` or the end of a `with` on the local that is run on every way to the use (not
+// inside a branch, a loop, a closure or a `defer`); the use is a call on the same local that only an open file answers, whose `Res` is taken
+// with `?`, `unwrap` or `expect` (a test that expects the failure looks at the `Res`). A local that is assigned, passed `mut`, or written
+// by a closure or a `defer` is left alone from there on, and so is a file reached by another name (copies are the same open file).
+use pkg.ast
+use pkg.diag
+use pkg.resolver
+use pkg.typeck
+use pkg.types
+struct State{
+ck:typeck.Ck
+// The locals closed so far on the way here, and whether it was the end of a `with` that closed them.
+closed:Map[Int,Bool]
+// Where each local is assigned or passed `mut`, by position.
+writes:List[(Int,Int)]
+// The locals a closure or a `defer` writes: not followed at all.
+loose:Map[Int,Bool]
+found:List[diag.Diag]
+}
+/// The findings over the first `nuser` items of the program.
+pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+var found:List[diag.Diag]=[]
+for i in 0..nuser{
+match ck.cx.items[i].kind{
+Fn(f)=>function(ck,f,mut found)
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>function(ck,f,mut found)
+_=>{}
+}
+}
+}
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>function(ck,f,mut found)
+_=>{}
+}
+}
+}
+Test(t)=>body(ck,t.body,mut found)
+_=>{}
+}
+}
+found
+}
+fn function(ck:typeck.Ck,f:ast.FnDecl,mut found:List[diag.Diag]){
+match f.body{
+some(b)=>body(ck,b,mut found)
+none=>{}
+}
+}
+fn body(ck:typeck.Ck,b:ast.Block,mut found:List[diag.Diag]){
+let exprs=ast.walk_block(b,[])
+// Most functions close nothing: no more work for them.
+if not exprs.any(|e|closes(e)){
+return
+}
+var s=State{ck:ck,closed:Map.new(),writes:[],loose:Map.new(),found:[]}
+s.collect_writes(b,exprs)
+s.block(b)
+for d in s.found{
+found.push(d)
+}
+}
+// A `.close()` call, or the block a `with` is made into.
+fn closes(e:ast.Expr)->Bool{
+match e.kind{
+Call{callee,args}=>match callee.kind{
+Field{name,..}=>(name.name=="close" or name.name=="exit")and args.is_empty()
+_=>false
+}
+BlockExpr(b)=>with_value(b).is_some()
+_=>false
+}
+}
+// The block `with value { }` and `with name = value { }` are made into: the variable, the `defer` of its `exit()`, the body. The variable's value.
+fn with_value(b:ast.Block)->Opt[ast.Expr]{
+if b.stmts.len()!=3{
+return none
+}
+match(b.stmts[0].kind,b.stmts[1].kind){
+(Var{name,init,..},Defer(leave))=>match leave.kind{
+Call{callee,..}=>match callee.kind{
+Field{base,name:method}=>match base.kind{
+Ident(n)=>if method.name=="exit" and n==name.name and b.stmts[1].span.lo==b.span.lo{some(init)}else{none}
+_=>none
+}
+_=>none
+}
+_=>none
+}
+_=>none
+}
+}
+// What only an open `fs.File` answers (`close`, `path`, `is_open`, `position` and `lock_state` answer a closed one too).
+fn needs_open(name:Str)->Bool{
+["len","read","read_at","read_exact","read_exact_at","read_to_end","seek","write","write_at","write_text","flush","sync","sync_data","sync_full","set_len","try_lock","unlock"].contains(name)
+}
+impl State{
+fn local(self,e:ast.Expr)->Int{
+match e.kind{
+Ident(_)=>match self.ck.uses.get(e.span.lo){
+some(Local(l))=>l
+_=>-1
+}
+_=>-1
+}
+}
+// The local of `e` when it is a `fs.File` that is followed, else -1.
+fn file(self,e:ast.Expr)->Int{
+let l=self.local(e)
+if l<0 or self.loose.contains(l){
+return -1
+}
+match self.ck.expr_types.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>match t{
+TAdt(id,_)=>if self.ck.cx.adts[id].name=="fs.File"{l}else{-1}
+_=>-1
+}
+none=>-1
+}
+}
+fn collect_writes(mut self,b:ast.Block,exprs:List[ast.Expr]){
+var blocks:List[ast.Block]=[b]
+// What may run at another time than it is written.
+var later:List[ast.Span]=[]
+for e in exprs{
+match e.kind{
+If{then,..}=>blocks.push(then)
+For{body,..}=>blocks.push(body)
+While{body,..}=>blocks.push(body)
+Loop(x)=>blocks.push(x)
+BlockExpr(x)=>blocks.push(x)
+Unsafe(x)=>blocks.push(x)
+With{body,..}=>blocks.push(body)
+Closure{..}=>later.push(e.span)
+Call{args,..}=>{
+for a in args{
+if a.mode==ast.ParamMode.Mut{
+let l=self.local(a.expr)
+if l>=0{
+self.writes.push((l,a.expr.span.lo))
+}
+}
+}
+}
+_=>{}
+}
+}
+for bl in blocks{
+for s in bl.stmts{
+match s.kind{
+Assign{place,..}=>{
+var targets:List[(Int,Int)]=[]
+self.targets(place,mut targets)
+for t in targets{
+self.writes.push(t)
+}
+}
+Defer(_)=>later.push(s.span)
+_=>{}
+}
+}
+}
+for w in self.writes{
+if later.any(|sp|w.1>=sp.lo and w.1<sp.hi){
+let _p=self.loose.insert(w.0,true)
+}
+}
+}
+// The locals an assignment to `place` gives a new value, with where each is named: `f`, or those of `(f, n)`.
+fn targets(self,place:ast.Expr,mut out:List[(Int,Int)]){
+match place.kind{
+TupleLit(es)=>{
+for x in es{
+self.targets(x,mut out)
+}
+}
+_=>{
+let l=self.local(place)
+if l>=0{
+out.push((l,place.span.lo))
+}
+}
+}
+}
+// A part that runs on some ways only (or many times): nothing is learned or said there, and a local it assigns is no longer known closed.
+fn skipped(mut self,sp:ast.Span){
+for w in self.writes{
+if w.1>=sp.lo and w.1<sp.hi{
+let _r=self.closed.remove(w.0)
+}
+}
+}
+fn block(mut self,b:ast.Block){
+match with_value(b){
+some(value)=>{
+self.expr(value)
+let l=self.file(value)
+self.expr_of(b.stmts[2])
+if l>=0 and not self.writes.any(|w|w.0==l and w.1>=b.span.lo and w.1<b.span.hi){
+let _p=self.closed.insert(l,true)
+}
+return
+}
+none=>{}
+}
+for s in b.stmts{
+self.expr_of(s)
+}
+}
+fn expr_of(mut self,s:ast.Stmt){
+match s.kind{
+Let{init,..}=>self.expr(init)
+Var{init,..}=>self.expr(init)
+Assign{place,value,..}=>{
+self.expr(value)
+var targets:List[(Int,Int)]=[]
+self.targets(place,mut targets)
+for t in targets{
+let _r=self.closed.remove(t.0)
+}
+}
+Assert{cond,..}=>self.expr(cond)
+ExprStmt(e)=>self.expr(e)
+Defer(_)=>{}
+}
+}
+// `inner` had its `Res` taken with `?`, `unwrap` or `expect`: W0028 when it is a call that only an open file answers, on a closed one.
+fn taken(mut self,inner:ast.Expr){
+match inner.kind{
+Call{callee,..}=>match callee.kind{
+Field{base,name}=>{
+let l=self.file(base)
+if l<0 or not needs_open(name.name){
+return
+}
+match self.closed.get(l){
+some(by_with)=>{
+let local=self.ck.rlocals[l].name
+let how=if by_with{"the `with` block above"}else{"`{local}.close()` above"}
+var d=diag.warning("W0028",inner.span.lo,inner.span.hi,"`{local}` was closed by {how}, so this `{name.name}` fails: the file is closed")
+d.note("move the call before the close, or open the file again; copies of `{local}` are the same open file, closed with it")
+self.found.push(d)
+}
+none=>{}
+}
+}
+_=>{}
+}
+_=>{}
+}
+}
+fn expr(mut self,e:ast.Expr){
+match e.kind{
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartExpr(x)=>self.expr(x)
+PartText(_)=>{}
+}
+}
+}
+TupleLit(es)=>{
+for x in es{
+self.expr(x)
+}
+}
+ListLit(es)=>{
+for x in es{
+self.expr(x)
+}
+}
+StructLit{fields,..}=>{
+for f in fields{
+match f.value{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+}
+Unary{expr,..}=>self.expr(expr)
+Try(x)=>{
+self.expr(x)
+self.taken(x)
+}
+Field{base,..}=>self.expr(base)
+TupleField{base,..}=>self.expr(base)
+Binary{op,lhs,rhs}=>{
+self.expr(lhs)
+match op{
+And=>self.skipped(rhs.span)
+Or=>self.skipped(rhs.span)
+_=>self.expr(rhs)
+}
+}
+Range{lo,hi,..}=>{
+match lo{
+some(x)=>self.expr(x)
+none=>{}
+}
+match hi{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Call{callee,args}=>{
+self.expr(callee)
+for a in args{
+self.expr(a.expr)
+}
+// What the callee may give a new value is no longer known closed.
+for a in args{
+if a.mode==ast.ParamMode.Mut{
+let _r=self.closed.remove(self.local(a.expr))
+}
+}
+match callee.kind{
+Field{base,name}=>{
+if name.name=="unwrap" or name.name=="expect"{
+self.taken(base)
+}else if name.name=="close" and args.is_empty(){
+let l=self.file(base)
+if l>=0{
+let _p=self.closed.insert(l,false)
+}
+}
+}
+_=>{}
+}
+}
+Index{base,args}=>{
+self.expr(base)
+for x in args{
+self.expr(x)
+}
+}
+If{cond,..}=>{
+self.expr(cond)
+self.skipped(e.span)
+}
+Match{scrutinee,..}=>{
+self.expr(scrutinee)
+self.skipped(e.span)
+}
+For{iter,..}=>{
+self.expr(iter)
+self.skipped(e.span)
+}
+While{..}=>self.skipped(e.span)
+Loop(_)=>self.skipped(e.span)
+BlockExpr(b)=>self.block(b)
+Unsafe(b)=>self.block(b)
+With{body,..}=>self.block(body)
+Return(v)=>match v{
+some(x)=>self.expr(x)
+none=>{}
+}
+Break(v)=>match v{
+some(x)=>self.expr(x)
+none=>{}
+}
+_=>{}
+}
+}
+}
