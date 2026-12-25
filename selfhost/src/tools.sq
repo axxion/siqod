@@ -14,6 +14,7 @@ use pkg.package
 use pkg.parser
 use pkg.rename
 use pkg.resolver
+use pkg.shaderadapt
 use pkg.stdlink
 use pkg.types
 use pkg.typeck
@@ -179,10 +180,21 @@ fix_in(text,all,stddir,"",[])
 /// `fix` as `siq migrate` needs it (6.7): the file read in the edition `ed`, and only the patches of the diagnostics named in `only`
 /// (none named: all), the text left as written apart from them (no reformatting).
 pub fn fix_in(text:Str,all:Bool,stddir:Str,ed:Str,only:List[Str])->Fixed!fs{
+fix_loop(text,all,stddir,ed,only,false)
+}
+fn broken(text:Str)->Bool{
+diag.has_syntax_errors(parser.parse_text(text,0,text.byte_len(),[]).1)
+}
+/// `fix_in` for a file of a package of several files, before the package is looked at: only while the file has syntax errors. What a file
+/// alone says about its names is wrong when they are in another module (a method of a trait of that module read as a typo of a field).
+pub fn fix_syntax(text:Str,all:Bool,stddir:Str,only:List[Str])->Fixed!fs{
+fix_loop(text,all,stddir,"",only,true)
+}
+fn fix_loop(text:Str,all:Bool,stddir:Str,ed:Str,only:List[Str],syntax_only:Bool)->Fixed!fs{
 var current=text
 var applied=0
 for _round in 0..ROUNDS{
-let diags=check_text(current,stddir,ed)
+let diags=if syntax_only and not broken(current){[]}else{check_text(current,stddir,ed)}
 var patches:List[diag.Diag]=[]
 for d in diags{
 let renamed=rename_with_uses(current,d)
@@ -245,31 +257,55 @@ current=apply_all(current,edits)
 let done=if only.is_empty(){tidy(current,applied)}else{current}
 Fixed{text:done,applied:applied,remaining:check_text(done,stddir,ed)}
 }
-// The index in `files` of the file the part named `name` is (paths as `siq` names them: with or without a leading `./`).
-fn file_of(files:List[(Str,Str)],name:Str)->Int{
-let want=if name.starts_with("./"){name.byte_slice(2,name.byte_len())}else{name}
+/// A path as two spellings of one file compare: `/` for `\\`, no `.` segments, `a/..` resolved.
+pub fn canon_path(path:Str)->Str{
+var out:List[Str]=[]
+var first=true
+for p in path.replace("\\","/").split("/"){
+if p=="."or(p==""and not first){
+}else if p==".."and not out.is_empty()and out[out.len()-1]!=".."and out[out.len()-1]!=""{
+let _gone=out.pop()
+}else{
+out.push(p)
+}
+first=false
+}
+out.join("/")
+}
+// For each part of the loaded program, the index of the file of `files` it is, or -1. The first part is named as the program was, the
+// others as paths under the root of the package.
+fn part_files(entry:Str,root:Str,source:diag.Source,files:List[(Str,Str)])->List[Int]{
+var at:Map[Str,Int]=Map.new()
 for k in 0..files.len(){
-let have=if files[k].0.starts_with("./"){files[k].0.byte_slice(2,files[k].0.byte_len())}else{files[k].0}
-if have==want or have.ends_with("/{want}"){
-return k
+let _new=at.insert(canon_path(files[k].0),k)
 }
+var out:List[Int]=[]
+for k in 0..source.parts.len(){
+let name=source.parts[k].name
+let path=if k==0{entry}else{"{root}/{name}"}
+out.push(at.get_or(canon_path(path),-1))
 }
--1
+out
 }
-/// The patches of the diagnostics of a whole package (9.3): (index of the file, the fix in the file's own offsets, the diagnostic) of
-/// each diagnostic whose edits lie in one file of `files`; a diagnostic that only the package can raise (a module called as a function) has no single-file check.
-fn package_patches(diags:List[diag.Diag],source:diag.Source,files:List[(Str,Str)],all:Bool,only:List[Str])->List[(Int,diag.Diag,List[diag.Fix])]{
-var out:List[(Int,diag.Diag,List[diag.Fix])]=[]
-for d in diags{
-if d.fixes.is_empty()or not(all or d.safe_fix())or not(only.is_empty()or only.contains(d.code)){
+// One diagnostic of the package with its fixes in the offsets of the one file they edit.
+struct Pick{
+file:Int
+d:diag.Diag
+fixes:List[diag.Fix]
+}
+/// The patches of the diagnostics of a whole package (9.3) that edit one file of `files` each (`of`: the file of each part). `open`: the
+/// files that may be rewritten.
+fn package_patches(diags:List[diag.Diag],source:diag.Source,of:List[Int],files:List[(Str,Str)],open:List[Bool],all:Bool,only:List[Str])->List[Pick]{
+var out:List[Pick]=[]
+for d0 in diags{
+if d0.fixes.is_empty(){
 continue
 }
 var at=-1
 var local:List[diag.Fix]=[]
 var single=true
-for f in d.fixes{
-let name=source.locate(f.lo).0
-let k=file_of(files,name)
+for f in d0.fixes{
+let k=of[source.part_at(f.lo)]
 if k<0 or(at>=0 and k!=at){
 single=false
 break
@@ -278,19 +314,48 @@ at=k
 let base=source.file_pos(f.lo)
 local.push(diag.Fix{lo:base,hi:base+(f.hi-f.lo),text:f.text})
 }
-if single and at>=0{
-out.push((at,d,local))
+if not single or at<0 or not open[at]{
+continue
+}
+let d=rename_with_uses(files[at].1,d0)
+if(all or d.safe_fix())and(only.is_empty()or only.contains(d.code)){
+out.push(Pick{file:at,d:d,fixes:local})
 }
 }
-out
+// (as in one file: a method that disagrees with its trait, and a return type the body contradicts, are repaired alone)
+if out.any(|p|p.d.code=="E0422"){
+out=out.filter(|p|p.d.code=="E0422")
 }
-fn with_patches(files:List[(Str,Str)],picks:List[(Int,diag.Diag,List[diag.Fix])])->List[(Str,Str)]{
+if out.any(|p|p.d.notes.any(|n|n.starts_with("the body returns "))){
+out=out.filter(|p|p.d.notes.any(|n|n.starts_with("the body returns ")))
+}
+// A stable sort by the file and the first position each patch touches.
+var order:List[Pick]=[]
+for p in out{
+var at=order.len()
+while at>0 and(order[at-1].file>p.file or(order[at-1].file==p.file and first_of(order[at-1].fixes)>first_of(p.fixes))){
+at-=1
+}
+order.insert(at,p)
+}
+order
+}
+fn first_of(fixes:List[diag.Fix])->Int{
+var lo=fixes[0].lo
+for f in fixes{
+if f.lo<lo{
+lo=f.lo
+}
+}
+lo
+}
+fn with_patches(files:List[(Str,Str)],picks:List[Pick])->List[(Str,Str)]{
 var out:List[(Str,Str)]=[]
 for k in 0..files.len(){
 var edits:List[diag.Fix]=[]
 for p in picks{
-if p.0==k{
-for f in p.2{
+if p.file==k{
+for f in p.fixes{
 edits.push(f)
 }
 }
@@ -299,33 +364,90 @@ out.push((files[k].0,if edits.is_empty(){files[k].1}else{apply_all(files[k].1,ed
 }
 out
 }
-/// The diagnostics of the package as the files `files` (path, text) make it; none when the package cannot be loaded.
-fn package_check(entry:Str,files:List[(Str,Str)],stddir:Str)->Opt[(List[diag.Diag],diag.Source)]!fs!net!env!stdio{
-match front.check_over(entry,stddir,true,files,""){
-ok(c)=>some(c)
-err(_)=>none
+/// The diagnostics of the program at `entry` as the files `files` (path, text) make it, or why it cannot be loaded.
+fn package_check(entry:Str,files:List[(Str,Str)],stddir:Str)->Res[(List[diag.Diag],diag.Source),Str]!fs!net!env!stdio{
+var over:List[(Str,Str)]=[]
+for f in files{
+over.push((canon_path(f.0),f.1))
+}
+front.check_over(entry,stddir,true,over,"")
+}
+/// What `fix_package` did.
+pub struct PackageFix{
+// The files as they are now.
+pub files:List[(Str,Str)]
+// Per file: the patches applied, the errors left in it, and whether it is part of the program at all.
+pub applied:List[Int]
+pub errors:List[Int]
+pub seen:List[Bool]
+// The errors of the whole program, and the files with errors that are not among `files`.
+pub left:Int
+pub elsewhere:List[Str]
+// Why the program cannot be loaded (then nothing was applied), else empty.
+pub why:Str
+}
+/// `fix` for the files of a package (9.3): the program at `entry` is checked whole, and the patches of its diagnostics are applied to the
+/// files of `files` marked in `open` until none applies. As in a single file, a safe patch is kept only if the program has no more errors
+/// of its own phase or an earlier one afterwards.
+pub fn fix_package(entry:Str,root:Str,files:List[(Str,Str)],open:List[Bool],all:Bool,stddir:Str,only:List[Str])->PackageFix!fs!net!env!stdio{
+var r=PackageFix{files:files,applied:files.map(|_|0),errors:files.map(|_|0),seen:files.map(|_|false),left:0,elsewhere:[],why:""}
+// (a file whose text the check reads expanded has other offsets than the file: nothing of it is patched)
+var writable:List[Bool]=[]
+for k in 0..files.len(){
+writable.push(open[k]and shaderadapt.expand(files[k].1)==files[k].1)
+}
+var last=match package_check(entry,r.files,stddir){
+ok(c)=>c
+err(why)=>{
+r.why=why
+return r
 }
 }
-/// `fix` for the files of a package seen together (9.3): the patches of the diagnostics that need the whole package (`use pkg.m` makes `m`
-/// the module, not a function of the file) are applied until none applies. As in a single file, a safe patch is kept only if the package
-/// has no more errors of its own phase or an earlier one afterwards. Returns the files as they are now, the patches applied and the errors the package
-/// has then (`-1`: it cannot be loaded, and the last value says why). With errors, the last value names the files among them that are not in
-/// `files` (those of a dependency), which `fix` does not rewrite.
-pub fn fix_package(entry:Str,files:List[(Str,Str)],all:Bool,stddir:Str,only:List[Str])->(List[(Str,Str)],Int,Int,Str)!fs!net!env!stdio{
-var current=files
-var applied=0
+// The renames of the naming rules are judged over the text they are made in: a name no other file can name is only seen to be so
+// in its file alone. The package says whether the rename left it as sound as it was.
+let renames=["E0210","W0009"].filter(|c|only.is_empty()or only.contains(c))
+if not renames.is_empty(){
+let of=part_files(entry,root,last.1,r.files)
+var named:Set[Int]=Set.new()
+for d in last.0{
+if renames.contains(d.code){
+let k=of[last.1.part_at(d.lo)]
+if k>=0 and writable[k]{
+let _new=named.insert(k)
+}
+}
+}
+for k in 0..r.files.len(){
+if not named.contains(k){
+continue
+}
+let alone=fix_in(r.files[k].1,false,stddir,"",renames)
+if alone.applied==0{
+continue
+}
+var next=r.files
+next.set(k,(r.files[k].0,alone.text))
+match package_check(entry,next,stddir){
+ok(c)=>{
+if not worse(last.0,c.0,9,[]){
+r.files=next
+r.applied.set(k,r.applied[k]+alone.applied)
+last=c
+}
+}
+err(_)=>{}
+}
+}
+}
 for _round in 0..ROUNDS{
-let before=match package_check(entry,current,stddir){
-some(c)=>c
-none=>return (current,applied,-1,load_error(entry,current,stddir))
-}
-var picks:List[(Int,diag.Diag,List[diag.Fix])]=[]
-for p in package_patches(before.0,before.1,current,all,only){
+let of=part_files(entry,root,last.1,r.files)
+var picks:List[Pick]=[]
+for p in package_patches(last.0,last.1,of,r.files,writable,all,only){
 var clash=false
 for q in picks{
-if q.0==p.0{
-for a in q.2{
-for b in p.2{
+if q.file==p.file{
+for a in q.fixes{
+for b in p.fixes{
 if overlaps(a,b){
 clash=true
 }
@@ -343,68 +465,74 @@ break
 var upto=0
 var kin:List[Str]=[]
 for p in picks{
-if phase(p.1)>upto{
-upto=phase(p.1)
+if phase(p.d)>upto{
+upto=phase(p.d)
 }
-kin.push(p.1.code)
+for k in kin_of(p.d.code){
+kin.push(k)
+}
 }
 var kept=picks
-let together=with_patches(current,picks)
-let safe_all=picks.all(|p|p.1.safe_fix())
-let fine=match package_check(entry,together,stddir){
-some(c)=>not safe_all or not worse(before.0,c.0,upto,kin)
-none=>false
+if picks.any(|p|p.d.safe_fix()){
+let fine=match package_check(entry,with_patches(r.files,picks),stddir){
+ok(c)=>not worse(last.0,c.0,upto,kin)
+err(_)=>false
 }
 if not fine{
 kept=[]
 for p in picks{
-let alone=with_patches(current,[p])
-let good=match package_check(entry,alone,stddir){
-some(c)=>not p.1.safe_fix()or not worse(before.0,c.0,phase(p.1),[p.1.code])
-none=>false
+var good=not p.d.safe_fix()
+if not good{
+good=match package_check(entry,with_patches(r.files,[p]),stddir){
+ok(c)=>not worse(last.0,c.0,phase(p.d),kin_of(p.d.code))
+err(_)=>false
+}
 }
 if good{
 kept.push(p)
 }
 }
 }
+}
 if kept.is_empty(){
 break
 }
-current=with_patches(current,kept)
-applied+=kept.len()
+let next=with_patches(r.files,kept)
+last=match package_check(entry,next,stddir){
+ok(c)=>c
+err(_)=>break
 }
-var left=-1
-var elsewhere:List[Str]=[]
-match package_check(entry,current,stddir){
-some(c)=>{
-left=0
-for d in c.0{
+r.files=next
+for p in kept{
+r.applied.set(p.file,r.applied[p.file]+1)
+}
+}
+let of=part_files(entry,root,last.1,r.files)
+for k in of{
+if k>=0{
+r.seen.set(k,true)
+}
+}
+for d in last.0{
 if not d.warning{
-left+=1
-let name=c.1.locate(d.lo).0
-if file_of(current,name)<0{
-elsewhere.push(name)
+r.left+=1
+let part=last.1.part_at(d.lo)
+let k=of[part]
+if k>=0 and open[k]{
+r.errors.set(k,r.errors[k]+1)
+}else{
+let name=last.1.parts[part].name
+if not r.elsewhere.contains(name){
+r.elsewhere.push(name)
 }
 }
 }
 }
-none=>return (current,applied,-1,load_error(entry,current,stddir))
+r
 }
-var outside:List[Str]=[]
-for name in elsewhere{
-if not outside.contains(name){
-outside.push(name)
-}
-}
-(current,applied,left,outside.join(", "))
-}
-// Why the package cannot be loaded.
-fn load_error(entry:Str,files:List[(Str,Str)],stddir:Str)->Str!fs!net!env!stdio{
-match front.check_over(entry,stddir,true,files,""){
-ok(_)=>""
-err(why)=>why
-}
+/// The canonical layout for a file that `fix` changed.
+pub fn tidied(text:Str)->Str{
+tidy(text,1)
 }
 // ------------------------------------------------------------ rendering
 /// A checked program with the standard library linked in.
