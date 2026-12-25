@@ -476,22 +476,104 @@ _=>cliout.failure(2,"line and column must be numbers")
 }
 }
 if a.len()==3 and a[0]=="callers"{
-let p=match project(a[1],args){
-ok(x)=>x
-err(o)=>return o
-}
-let uses=tools.callers(p,a[2])
-var src=p.source
-var out=""
-for u in uses{
-let at=src.locate(u.0)
-let place=at.0.replace("\\","/")
-let shown=src.excerpt(u.0,u.0).0.trim()
-out="{out}{place}:{at.1}:{at.2}: {shown}\n"
-}
-return cliout.Out{status:0,out:out,errs:if uses.is_empty(){cliout.line("no uses of `{a[2]}`")}else{""}}
+return callers_run(a[1],a[2],args)
 }
 cliout.Out{status:2,out:"",errs:cliout.line("usage: siq query type <file.sq:line:col> | siq query callers <file.sq> <fn>")}
+}
+// The uses of `name` in the whole package of `file`. A package is one program from its root, and `lib.sq` beside it and a file the
+// root does not hold are programs of their own: all of them are asked, so that "no uses" means none in the sources of the package.
+fn callers_run(file:Str,name:Str,args:List[Str])->cliout.Out!fs!net!env!stdio{
+let stddir=build.std_dir(std_of(args))
+let path=front.main_file(file)
+let wanted=tools.canon_path(path)
+var root=""
+var entries=[path]
+match package.root_of(path){
+some(r)=>{
+root=r
+entries=[]
+for e in[front.main_file(r),"{r}/src/lib.sq"]{
+if fs.exists(e)and not entries.any(|x|tools.canon_path(x)==tools.canon_path(e)){
+entries.push(e)
+}
+}
+entries.push(path)
+}
+none=>{}
+}
+let asked=match srcread.text(path){
+ok(t)=>tools.unaliased(t,name)
+err(_)=>name
+}
+var lines:List[Str]=[]
+var seen:Set[Str]=Set.new()
+var loaded:Set[Str]=Set.new()
+var known=false
+var broken=false
+for k in 0..entries.len(){
+let entry=entries[k]
+// (the file that was named, or `lib.sq`, when a program before it already holds it)
+if loaded.contains(tools.canon_path(entry)){
+continue
+}
+let program=match tools.load_program(entry,stddir,true){
+ok(x)=>x
+err(f)=>{
+if f.message!=""{
+return cliout.Out{status:2,out:"",errs:cliout.line(build.error_text(f.message))}
+}
+return cliout.Out{status:1,out:"",errs:cliout.line(diag.render_human(f.diags,f.source).trim())}
+}
+}
+let p=program.0
+broken=broken or program.1
+var src=p.source
+var names:List[Str]=[]
+var lo=0
+var hi=0
+var found=false
+for i in 0..src.parts.len(){
+let part=src.parts[i]
+let at=if i==0 or root==""{part.name}else{"{root}/{part.name}"}
+names.push(at)
+let _new=loaded.insert(tools.canon_path(at))
+if tools.canon_path(at)==wanted and part.hi>part.lo{
+lo=part.lo
+hi=part.hi
+found=true
+}
+}
+// A program without the named file is asked for the same name: it may call it.
+let resolved=match tools.resolve_name(p,lo,hi,asked){
+ok(r)=>r
+err(why)=>return cliout.failure(1,why)
+}
+let target=match resolved{
+some(t)=>t
+none=>continue
+}
+known=true
+for u in tools.callers(p,target){
+let at=src.locate(u.0)
+let part=src.part_at(u.0)
+let place="{tools.canon_path(names[part])}:{at.1}:{at.2}"
+if not seen.contains(place){
+let _n=seen.insert(place)
+lines.push("{place}: {src.excerpt(u.0, u.0).0.trim()}\n")
+}
+}
+}
+if not known{
+return cliout.failure(1,"no function or method `{name}` in the sources of the package")
+}
+var errs=""
+if broken{
+errs=cliout.line("note: the program has errors (`siq check`): a use in code that does not check may be missing")
+}
+if lines.is_empty(){
+errs="{errs}{cliout.line("no uses of `{name}`")}"
+}
+cliout.Out{status:0,out:Str.join_all(lines),errs:errs}
 }
 /// `query`, printed.
 pub fn query_cli(args:List[Str])!fs!io!net!unsafe!ffi{

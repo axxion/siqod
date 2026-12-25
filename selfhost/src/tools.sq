@@ -547,13 +547,20 @@ pub source:diag.Source
 /// Check the program that starts at `path` (a file, possibly of a package). The failure holds the syntax errors
 /// or the message.
 pub fn load_project(path:Str,stddir:Str)->Res[Project,front.Failure]!fs!net!env!stdio{
+match load_program(path,stddir,false){
+ok(p)=>ok(p.0)
+err(e)=>err(e)
+}
+}
+/// `load_project`, with `all` every module of the package loaded, imported or not. The second value is whether the program has errors.
+pub fn load_program(path:Str,stddir:Str,all:Bool)->Res[(Project,Bool),front.Failure]!fs!net!env!stdio{
 var items:List[ast.Item]=[]
 var user_text=""
 var prior:List[diag.Diag]=[]
 var source=diag.source(path,"")
 match package.root_of(path){
 some(root)=>{
-let p=match package.load(root,path){
+let p=match package.load_with(root,path,all){
 ok(x)=>x
 err(e)=>return err(front.failed(e))
 }
@@ -581,7 +588,10 @@ prior=parsed.1
 }
 }
 match lower.check_items(items,user_text,stddir,prior){
-ok(c)=>ok(Project{ck:c.ck,items:c.items,text:c.combined,user_len:user_text.byte_len(),source:source})
+ok(c)=>{
+let wrong=c.found.any(|d|not d.warning)
+ok((Project{ck:c.ck,items:c.items,text:c.combined,user_len:user_text.byte_len(),source:source},wrong))
+}
 err(m)=>err(front.failed(m))
 }
 }
@@ -1158,7 +1168,11 @@ _=>{}
 }
 OTrait(t)=>owner=some(t)
 }
-if ty.is_none()or owner==ty{
+let same=match(owner,ty){
+(some(o),some(t))=>resolver.plain_name(o)==resolver.plain_name(t)
+_=>false
+}
+if ty.is_none()or same{
 // The span covers `recv.method`; point at the method name.
 out.push((hi-method.byte_len(),hi))
 }
@@ -1182,6 +1196,120 @@ unique.push(r)
 }
 }
 unique
+}
+// The module of a qualified item name (`pkg.rates.convert` is in `rates`), "" for an item of the root file.
+fn module_of(name:Str)->Str{
+let parts=name.split(".")
+if parts.len()<2{""}else{parts[parts.len()-2]}
+}
+fn has_method(p:Project,ty:Opt[Str],method:Str)->Bool{
+for item in p.items{
+match item.kind{
+Impl(im)=>{
+let right=match ty{
+some(t)=>match type_head(im.target){
+some(h)=>resolver.plain_name(h)==t
+none=>false
+}
+none=>true
+}
+if right and im.items.any(|m|item_name(m).unwrap_or("")==method){
+return true
+}
+}
+Trait(tr)=>{
+let right=match ty{
+some(t)=>resolver.plain_name(tr.name.name)==t
+none=>true
+}
+if right and tr.items.any(|m|item_name(m).unwrap_or("")==method){
+return true
+}
+}
+_=>{}
+}
+}
+false
+}
+/// `name` with a module that the file `text` imports under another name (`use pkg.rates as r`) written as the module is named.
+pub fn unaliased(text:Str,name:Str)->Str{
+let segs=name.split(".")
+if segs.len()!=2{
+return name
+}
+match parser.parse_module(text){
+ok(m)=>{
+for item in m.items{
+match item.kind{
+Use(u)=>match u.alias{
+some(a)=>{
+if a.name==segs[0]and u.path.len()>0{
+return "{u.path[u.path.len()-1].name}.{segs[1]}"
+}
+}
+none=>{}
+}
+_=>{}
+}
+}
+}
+err(_)=>{}
+}
+name
+}
+/// The name `callers` takes for what the user wrote (`f`, `module.f`, `Type.method`), read in the file whose text is at `lo..hi` of the
+/// program: none when the program has nothing of that name, an error when the name is of several modules.
+pub fn resolve_name(p:Project,lo:Int,hi:Int,name:Str)->Res[Opt[Str],Str]{
+match find(p,name){
+some(i)=>{
+if p.items[i].span.lo>=lo and p.items[i].span.lo<hi{
+return ok(some(name))
+}
+}
+none=>{}
+}
+let segs=name.split(".")
+let last=segs[segs.len()-1]
+let module=if segs.len()==2{segs[0]}else{""}
+if segs.len()<=2{
+var here:List[Str]=[]
+var anywhere:List[Str]=[]
+for item in p.items{
+if item.span.lo>=p.user_len{
+continue
+}
+let full=match item_name(item){
+some(n)=>n
+none=>continue
+}
+if resolver.plain_name(full)!=last or(segs.len()==2 and module_of(full)!=module){
+continue
+}
+anywhere.push(full)
+if item.span.lo>=lo and item.span.lo<hi{
+here.push(full)
+}
+}
+if here.len()==1{
+return ok(some(here[0]))
+}
+if anywhere.len()==1{
+return ok(some(anywhere[0]))
+}
+if anywhere.len()>1{
+let shown=anywhere.map(|n|if module_of(n)==""{resolver.plain_name(n)}else{"{module_of(n)}.{resolver.plain_name(n)}"})
+return err("`{name}` is declared in several modules: {shown.sorted().join(", ")}; name the module or give its file")
+}
+}
+// A method, or an item of the library (`List.push`, `print`).
+let ty=if segs.len()==2{some(segs[0])}else{none}
+if segs.len()<=2 and has_method(p,ty,last){
+return ok(some(name))
+}
+if find(p,name).is_some(){
+return ok(some(name))
+}
+ok(none)
 }
 /// Check the single file `text` named `name`, without its package.
 pub fn load_plain(name:Str,text:Str,stddir:Str)->Res[Project,front.Failure]!fs{

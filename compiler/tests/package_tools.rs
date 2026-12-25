@@ -89,3 +89,32 @@ fn fix_checks_a_lib_beside_main_as_a_program_of_its_own() {
     assert_eq!(o.status, 1, "{}", o.stderr);
     assert!(o.stderr.contains("src/lib.sq: 0 fixes applied, 1 error left"), "{}", o.stderr);
 }
+
+#[test]
+fn callers_answers_for_the_whole_package() {
+    let rates = "pub fn convert(n: Int) -> Int {\n    n * 2\n}\n\npub fn unused() -> Int {\n    1\n}\n\npub struct Box {\n    pub n: Int\n}\n\nimpl Box {\n    pub fn get(self) -> Int {\n        self.n\n    }\n}\n";
+    let basket = "use pkg.rates\n\npub fn total(n: Int) -> Int {\n    rates.convert(n) + rates.Box{n: 1}.get()\n}\n";
+    let main = "use pkg.basket\nuse pkg.rates as r\n\nfn main() {\n    print(basket.total(1) + r.convert(2))\n}\n";
+    let lib = "use pkg.rates\n\npub fn api() -> Int {\n    rates.convert(9)\n}\n";
+    let dir = package("callers", &[("src/main.sq", main), ("src/rates.sq", rates), ("src/basket.sq", basket), ("src/lib.sq", lib)]);
+    for args in [["src/rates.sq", "convert"], ["src/basket.sq", "rates.convert"], ["src/main.sq", "r.convert"], ["src/lib.sq", "convert"]] {
+        let o = common::siq_in(&dir, &["query", "callers", args[0], args[1]]);
+        assert_eq!(o.status, 0, "{args:?}: {}", o.stderr);
+        assert_eq!(o.stdout.lines().count(), 3, "{args:?}: {}{}", o.stdout, o.stderr);
+        for file in ["src/main.sq:5:", "src/basket.sq:4:", "src/lib.sq:4:"] {
+            assert!(o.stdout.contains(file), "{args:?}: {file}: {}", o.stdout);
+        }
+    }
+    let o = common::siq_in(&dir, &["query", "callers", "src/rates.sq", "Box.get"]);
+    assert!(o.stdout.contains("src/basket.sq:4:"), "{}{}", o.stdout, o.stderr);
+    let o = common::siq_in(&dir, &["query", "callers", "src/rates.sq", "unused"]);
+    assert_eq!((o.status, o.stdout.as_str()), (0, ""), "{}", o.stderr);
+    assert!(o.stderr.contains("no uses of `unused`"), "{}", o.stderr);
+    for name in ["convrt", "Box.gte", "rates.nothing"] {
+        let o = common::siq_in(&dir, &["query", "callers", "src/rates.sq", name]);
+        assert_eq!(o.status, 1, "{name}: {}{}", o.stdout, o.stderr);
+        assert!(!o.stderr.contains("no uses"), "{name}: {}", o.stderr);
+    }
+}
+
+/// `siq semver` of `new` at version 1.1.0 against a release 1.0.0 of `old` (`src/lib.sq`).
