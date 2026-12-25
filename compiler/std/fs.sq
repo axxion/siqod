@@ -897,11 +897,18 @@ ok(linked==1)
 /// Removes a directory and everything in it. A link to a directory is followed, so its target's files go too: do not
 /// call it on a tree you did not make.
 pub fn remove_dir(path:Str)->Res[(),fs.Err]!fs{
+match fs.remove_tree(path){
+ok(_)=>ok(())
+// (a name inside may not be UTF-8)
+err(e)=>err(e.at(fs.shown(e.path())))
+}
+}
+fn remove_tree(path:Str)->Res[(),fs.Err]!fs{
 let base=if path.ends_with("/"){path.byte_slice(0,path.byte_len()-1)}else{path}
-for name in fs.list_dir(path)?{
+for name in fs.list_raw(path)?{
 let child="{base}/{name}"
-match fs.list_dir(child){
-ok(_)=>fs.remove_dir(child)?
+match fs.list_raw(child){
+ok(_)=>fs.remove_tree(child)?
 err(_)=>fs.remove(child)?
 }
 }
@@ -1055,8 +1062,78 @@ return true
 }
 false
 }
-/// Names of the entries of a directory, sorted.
+/// Names of the entries of a directory, sorted. A `Str` is UTF-8, so a directory with a name that is not (Linux) is `NotUtf8(path)`: `list_dir_bytes` lists it.
 pub fn list_dir(path:Str)->Res[List[Str],fs.Err]!fs{
+let names=fs.list_raw(path)?
+if fs.sys_fake()==0{
+for name in names{
+if not name.to_bytes().is_utf8(){
+return err(fs.Err.NotUtf8(path))
+}
+}
+}
+ok(names)
+}
+/// The names of the entries of a directory as the system's bytes, sorted: every name, UTF-8 or not. `path` is bytes too, so a directory found so is listed with `dir.plus("/".to_bytes()).plus(name)` and a file opened with `open_bytes`.
+pub fn list_dir_bytes(path:Bytes)->Res[List[Bytes],fs.Err]!fs{
+let raw=fs.raw_path(path)?
+let shown=fs.shown(raw)
+if fs.sys_fake()!=0 and not path.is_utf8(){
+return err(fs.absent(shown))
+}
+match fs.list_raw(raw){
+ok(names)=>ok(names.map(|n|n.to_bytes()))
+err(e)=>err(e.at(shown))
+}
+}
+/// `open` (for reading) with the path as bytes, for a file whose name is not UTF-8. In a memory file system every name is UTF-8.
+pub fn open_bytes(path:Bytes)->Res[fs.File,fs.Err]!fs{
+let raw=fs.raw_path(path)?
+let shown=fs.shown(raw)
+if fs.sys_fake()!=0 and not path.is_utf8(){
+return err(fs.absent(shown))
+}
+match fs.open(raw){
+ok(f)=>ok(fs.File{fd:f.fd,path:shown,bits:f.bits,pos:f.pos,mem:f.mem,lk:f.lk})
+err(e)=>err(e.at(shown))
+}
+}
+// The bytes of a path as the text the system calls take. It is not UTF-8 when the bytes are not: it goes to a system call and nowhere else
+// (never to the program, never into an `Err`). A NUL byte would cut the path, and Windows paths are Unicode: other bytes name nothing there.
+fn raw_path(path:Bytes)->Res[Str,fs.Err]{
+if path.find(Bytes.of([0]),0).is_some(){
+return err(fs.Err.Other("","a path with a NUL byte"))
+}
+if Int.os_windows(){
+if not path.is_utf8(){
+return err(fs.Err.NotFound(""))
+}
+}
+ok(path.text_unchecked())
+}
+// A path as text for the program: bytes that are not UTF-8 become U+FFFD.
+fn shown(raw:Str)->Str{
+let b=raw.to_bytes()
+if b.is_utf8(){
+return raw
+}
+var parts:List[Str]=[]
+var i=0
+while i<b.len(){
+let first=b[i]
+let n=if first<128{1}else if first>=194 and first<224{2}else if first>=224 and first<240{3}else if first>=240 and first<245{4}else{0}
+if n>0 and i+n<=b.len()and b[i..i+n].is_utf8(){
+parts.push(b[i..i+n].text_unchecked())
+i+=n
+}else{
+parts.push("{Char.from_code_unchecked(65533)}")
+i+=1
+}
+}
+Str.join_all(parts)
+}
+// The names of a directory as the system gives them (on Linux some may not be UTF-8), sorted.
+fn list_raw(path:Str)->Res[List[Str],fs.Err]!fs{
 if fs.sys_fake()!=0{
 let m=fs.taken()
 let name=fs.plain(path)
@@ -1072,7 +1149,8 @@ return if there{ok(found)}else{err(fs.absent(path))}
 }
 let(status,names)=fs.sys_list_dir(path)
 if status!=0{
-return err(fs.failure(status,path))
+// (4: the interpreter's host, which has no name that is not UTF-8, met one)
+return err(if status==4{fs.Err.NotUtf8(path)}else{fs.failure(status,path)})
 }
 var sorted=names
 var i=1
