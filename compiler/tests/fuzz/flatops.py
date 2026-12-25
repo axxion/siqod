@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Random operation sequences on `List[Struct]` for the flat layout (9.20 S1b): the interpreter (boxed elements) is the oracle,
-native code built with `--flat-lists` (rows in the list, the default since 9.20 S1e) and without the optimizer, and with `--no-flat-lists` (boxed elements), must print the same.
+native code built with `--flat-lists` (rows and pairs of rows in the list) and without the optimizer, and with `--no-flat-lists` (boxed elements), must print the same.
 
     python flatops.py --siq PATH --work DIR [--seeds FIRST COUNT] [--jobs 4]
 
@@ -8,7 +8,8 @@ A program has structs of one to six scalar fields (Int, I16, U8, Float, F32, Boo
 equal and are updated through aliases (`let b = a` then a change of one of them), and a random sequence of: push of a literal, of an
 element read from a list, insert, remove, pop, set, a field update, a compound update, a swap of two elements, a slice, `+`,
 `extend`-like loops, `reverse`, `sort_by` on one field, `clear`, a list handed to a function that changes its copy, a list captured by
-a closure, `List.with_capacity`. After every few steps every list is printed. Operations that would trap are guarded by length tests,
+a closure, `List.with_capacity`; lists of pairs `(Int, S)` and `(S, S)` that are kept (the flat tuples: `enumerate`, `zip`, a push, a store, a remove, an alias, a
+slice) and an element that only some branches use. After every few steps every list is printed. Operations that would trap are guarded by length tests,
 so a program ends normally (a trap would end the comparison at the same place on both sides and prints the message).
 """
 import argparse
@@ -67,6 +68,10 @@ class Gen:
             out.append(f"fn show_{name.lower()}(xs: List[{name}]) -> Str {{\n    var s = \"\"\n    for i in 0..xs.len() {{\n        s = \"{{s}}(\" + "
                        + ' + "," + '.join(f"\"{{xs[i].{f}}}\"" for f, _ in fields)
                        + " + \")\"\n    }\n    \"{xs.len()}:{s}\"\n}\n")
+            def parts(e):
+                return ' + "," + '.join(f"\"{{{e}.{f}}}\"" for f, _ in fields)
+            for kind, ty, text in (('p', f'(Int, {name})', '"{xs[i].0}" + ":" + ' + parts('xs[i].1')), ('q', f'({name}, {name})', parts('xs[i].0') + ' + ":" + ' + parts('xs[i].1'))):
+                out.append(f"fn show{kind}_{name.lower()}(xs: List[{ty}]) -> Str {{\n    var s = \"\"\n    for i in 0..xs.len() {{\n        s = \"{{s}}(\" + {text} + \")\"\n    }}\n    \"{{xs.len()}}:{{s}}\"\n}}\n")
             nf = [f for f, t in fields if t[0] in NUM]
             # a function that changes its copy
             if nf:
@@ -87,6 +92,8 @@ class Gen:
             body.append(f"    var {n.lower()}a: List[{n}] = [{', '.join(self.lit(st) for _ in range(r.randint(0, 4)))}]")
             body.append(f"    var {n.lower()}b: List[{n}] = {n.lower()}a")
             body.append(f"    var {n.lower()}c: List[{n}] = List.with_capacity({r.randint(0, 6)})")
+            body.append(f"    var {n.lower()}p: List[(Int, {n})] = []")
+            body.append(f"    var {n.lower()}q: List[({n}, {n})] = []")
         steps = r.randint(25, 60)
         for step in range(steps):
             st = r.choice(self.structs)
@@ -95,7 +102,8 @@ class Gen:
             x = r.choice(L)
             y = r.choice(L)
             name, fields = st
-            op = r.randint(0, 27)
+            op = r.randint(0, 33)
+            P, Q = f"{n.lower()}p", f"{n.lower()}q"
             k = r.randint(0, 7)
             if op == 0:
                 body.append(f"    {x}.push({self.lit(st)})")
@@ -167,6 +175,21 @@ class Gen:
                 # map: every element goes through a struct built from its fields
                 comb = ", ".join(f"{f}: {self.comb(t[0], f'{x}[i].{f}', f'{x}[0].{f}')}" for f, t in fields)
                 body.append(f"    if {x}.len() > 0 and {y}.len() < 10 {{\n        for i in 0..{x}.len() {{\n            {y}.push({name} {{ {comb} }})\n        }}\n    }}")
+            elif op == 28:
+                body.append(f"    {P} = {x}.enumerate()\n    {Q} = {x}.zip({y})")
+            elif op == 29:
+                body.append(f"    if {x}.len() > 0 and {P}.len() < 12 {{\n        {P}.push(({k}, {x}[{k} % {x}.len()]))\n        {Q}.push(({self.lit(st)}, {x}[0]))\n        {P}[{k} % {P}.len()] = ({step}, {self.lit(st)})\n    }}")
+            elif op == 30:
+                body.append(f"    if {P}.len() > 0 {{\n        let g{step} = {P}.remove({k} % {P}.len())\n        {y}.push(g{step}.1)\n        {P}.insert({k} % ({P}.len() + 1), (g{step}.0 + 1, g{step}.1))\n    }}")
+            elif op == 31:
+                f, t = r.choice(fields)
+                body.append(f"    var h{step} = {P}\n    if h{step}.len() > 0 {{\n        h{step}[{k} % h{step}.len()].1.{f} = {t[1](r)}\n        h{step}.reverse()\n        print(\"h \" + showp_{name.lower()}(h{step}))\n    }}\n    if {Q}.len() > 1 {{\n        {Q} = {Q}[1..{Q}.len()] + {Q}[0..1]\n    }}")
+            elif op == 32:
+                body.append(f"    for (i, e) in {P} {{\n        if i % 2 == {k % 2} and {y}.len() < 14 {{\n            {y}.push(e)\n        }}\n    }}\n    for d in {Q} {{\n        let (u, v) = d\n        if {y}.len() < 14 {{\n            {y}.push(v)\n        }} else {{\n            {y}[0] = u\n        }}\n    }}")
+            elif op == 33:
+                # an element that one branch keeps, another pushes and a third one does not use
+                f = fields[0][0]
+                body.append(f"    var m{step}: Opt[{name}] = none\n    var n{step} = {k}\n    for e in {x} {{\n        n{step} += 1\n        if n{step} % 3 == 0 {{\n            m{step} = some(e)\n        }} else if n{step} % 3 == 1 and {y}.len() < 14 {{\n            {y}.push(e)\n        }}\n    }}\n    match m{step} {{\n        some(e) => print(\"m {{e.{f}}}\")\n        none => {{}}\n    }}")
             else:
                 # the same list read and written at once: a row to a row of one list
                 body.append(f"    if {x}.len() > 1 and {x}.len() < 8 {{\n        for i in 0..{x}.len() {{\n            {x}.push({x}[{x}.len() - 1 - i])\n        }}\n    }}\n    if {x}.len() > 1 {{\n        {x}[0] = {x}[{x}.len() - 1]\n        {x}[{x}.len() - 1] = {x}[1]\n    }}")
@@ -174,6 +197,8 @@ class Gen:
                 for s2 in self.structs:
                     for z in 'abc':
                         body.append(f"    print(\"{s2[0].lower()}{z} \" + show_{s2[0].lower()}({s2[0].lower()}{z}))")
+                    for z in 'pq':
+                        body.append(f"    print(\"{s2[0].lower()}{z} \" + show{z}_{s2[0].lower()}({s2[0].lower()}{z}))")
         return self.decl() + "\nfn main() {\n" + "\n".join(body) + "\n}\n"
 
 

@@ -1931,6 +1931,40 @@ The std.ui frame of `demos/editor` (`siq bench`, allocations per run of one fram
 
 **What is left and the decision.** A pair list that is stored or returned is an object per pair holding two row objects (flat 1.5 times boxed); that, and the allocations of `std.ui` (variants and tuples that live a short time inside functions that `sroa` cannot see through), need the flat-slot replacement of tuples and small variants (a local tuple or variant of at most four words that is not address-taken lives in registers or in the frame, also across a call by a result in registers) and, for stored pair lists, a flat tuple layout. That is the layout work of the research report (R48): niche only at 0, direct tag on ties, never silent boxing, a switch to turn it off (`--no-niche`), `Buf` and `@export(c)` layouts explicit. It was not started: it touches the code generator, the register allocator, `rc`, `noalloc` and the helpers, and needs its own differential suite on the interpreter and the three targets. `FLAT_BY_DEFAULT` stays false; the rows still above boxed are the stored pair list (1.5) and insert or remove of a whole element in the middle (1.1).
 
+### 9.20 S2f: flat lists and flat tuples are one switch, the second optimization of a flat build is gone, and why the default stays off (2026-12-25)
+
+**The build time.** The compiler built with both layouts took 1.4 to 1.5 times as long, and the full optimizer run that follows `opt_flat.flat_tuples` was named as the cause. It is not: `--time-passes` puts a quarter of the build in the flat proof of `!noalloc`, which optimizes the whole program a second time whenever the word `noalloc` is anywhere in the text (in the compiler it is in messages and comments only). The proof now runs only when a function or a block of the lowered program carries the mark (`noalloc.any_marked`, the test the proof at check time already had); without a mark it had nothing to look at. Self-build, CPU time and peak memory: flat with tuples 135.6 and 135.5 s and 1,961 MB before, 97.5 and 105.7 s and 1,645 MB after; flat without tuples 103.2 and 101.1 s, boxed 99.1 and 92.0 s, both 1,645 MB. So a flat build still takes about 6 percent more than a boxed one, and the run after `flat_tuples` is below the noise: no lighter cleanup was made. A program that does have `!noalloc` code still pays for the proof.
+
+**One switch.** `--flat-lists`, `SIQ_FLAT_LISTS=1` and `SIQ_FLAT_LISTS=default` lay out the tuples too; `SIQ_FLAT_TUPLES=0` leaves them out, for comparisons. Lists alone would bring back the stored pair list that is 1.6 times slower than boxed.
+
+**An element that only some branches use** (`opt.sink_flat_structs`). `for x in xs{if x.age>y.age{b=some(x)}}` built an object for every element. The struct is now built in each block that uses it, when no block that uses it can be reached again from another (or from itself) without passing the read: no run builds more objects than before. Golden `branches.sq`, and a test of where the struct is built.
+
+**Measured** (Windows x86-64, shared machine, interleaved, minima of 4 or 5, cycles of the process, ratios to boxed; two copies of the boxed program differ by up to 1.25 in the worst row; lists of 1,000 to 500,000 structs of four fields unless said):
+
+| workload | flat, before the sinking | flat, now |
+|---|---:|---:|
+| growing one list of 20 million rows | 0.58 (783 against 1,389 MB) | |
+| `sort_by` on two fields | 0.44 (31 against 22 MB) | |
+| `sort_structs`, `rows`, `particles` | 0.56, 0.62, 0.60 | |
+| a kept `enumerate` | 0.28 | |
+| a kept `zip` | 0.78 | 0.73 |
+| `map` to a new struct | 0.55 | |
+| `nbody`, `List[(Int, Int)]`, a sieve on `List[Bool]`, reads of `Map[Int, S]` | 0.93 to 0.99 | |
+| the best element in an `Opt` | **2.50** | 1.08 |
+| update of `Map[Int, S]` | 1.06 | 0.77 |
+| group into `Map[Int, List[S]]` | 1.24 (42 against 27 MB) | 0.80 (42 against 27 MB) |
+| `filter` that keeps nearly every row | 1.64 | 1.50 (0.77 over 200 passes, which keep fewer rows) |
+| elements into one of two lists | 3.62 | **3.00** |
+| make and sort 100,000 rows of eight fields | 1.90 (29 against 19 MB) | **2.16** |
+| an element given to a function that is not inlined | 2.08 | **2.26** |
+| `remove` and `insert` in the middle of 1,000 rows | **2.05** | **1.49** over 2 million moves |
+
+The log program of one million lines (`List` of a struct with two `Str` fields) uses 345 MB in either layout and the time differs by less than a tenth: a struct with a `Str` is not flat. `List[Bool]` and lists of small integers are not packed by this layout.
+
+**Decision: `FLAT_BY_DEFAULT` stays `false`.** The bold rows are everyday code and 1.5 to 3 times slower, in every run. What they need: a parameter that takes a row by its fields or by a pointer into the list (a function that is not inlined gets an object made for the call), and for lists that grow, fewer fresh mappings (the two lists of the split fault in about 4,000 pages at each pass, because blocks of a growth of 3 MB of rows do not stay under `LC_CAP`; about 40 percent of the difference is time in the system). Rows of more than four words might stay boxed: not tried. The flag still names more targets than x86-64 (`codegen.flat_target`), so a default needs a run of each of them, or a list of its own.
+
+**Tests.** `compiler/tests/fuzz/flatops.py` made no list of pairs, so the flat tuples had no random test: it now keeps lists of `(Int, S)` and `(S, S)` (made by `enumerate` and `zip`, changed by a push, a store, a remove, an alias, a slice) and uses elements in some branches only. Windows: 524 of its programs and 400 of `fuzz/run.py` (interpreter, flat with and without the optimizer, boxed) with no difference; `flatlist`, `opt`, `opt_bisect`, `opt_exh`, `fusion`, `hof`, `static_kernels`, `trap_frames`, `bounds`, `bounds_exact`, `wasm`, `pass_bits`, `spec`, `expect`, `cli`; stage 2 = stage 3; the compiler built with flat lists and tuples builds the same bytes of a boxed compiler as the boxed one. Linux x86-64: 200 programs of `flatops.py` and the goldens `branches`, `tuples`, `pairs`, `rows` and `tasks` on 1 and 8 threads with the leak check. Four programs built without the flag are the same bytes as before for Windows, and for `linux-arm64`; three of them for wasm (the fourth does not build there). Not run: the whole `cargo test`, the whole tree with the flag on, a flat program on macOS, AArch64 or RISC-V, `--lib` with flat lists. By reading only: a struct with `@layout(c)`, or with a field that is no plain scalar (`secret.Secret` holds a closure), is never flat (`Cx.flat_struct_words`).
+
 ### 9.93 and 7.9d2: calls of known closures are direct, and library functions get a copy for the closure (2026-12-11)
 
 **What was slow.** `xs.filter(|x| ..)`, `map`, `fold`, `any`, `all`, `count` and the other combinators of `List` call their closure argument through `call_indirect` in a loop: an indirect call per element, the closure object built at the call site, and with `--flat-lists` an object per element for the callee (the finding of 9.20 S1c). `opt.sq` never turned a call of a closure value that is made in the same function into a call, and the loops of the library are not inlined into the caller (P.6d), so the closure stayed a value.
