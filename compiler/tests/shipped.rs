@@ -518,7 +518,7 @@ fn changed_runs_only_the_tests_of_files_that_changed() {
     assert!(o.stdout.contains("4 passed, 0 failed, 0 unchanged"), "{}{}", o.stdout, o.stderr);
     let _ = std::fs::remove_dir_all(&copy);
     // An edit of a file is a change; the files that import it run too, one that does not is left alone.
-    write_file(&app, "src/base.sq", "pub fn one() -> Int {\n    1\n}\n\ntest \"base\" {\n    assert one() == 1\n}\n// edited\n");
+    write_file(&app, "src/base.sq", "pub fn one() -> Int {\n    1\n}\n\ntest \"base\" {\n    assert one() == 1\n}\n\nconst EDITED: Int = 1\n");
     let (status, out) = run(&[]);
     assert_eq!((status, ran(&out)), (0, vec!["main", "top", "base"]), "{out}");
     assert!(out.ends_with("3 passed, 0 failed, 1 unchanged"), "{out}");
@@ -532,7 +532,7 @@ fn changed_runs_only_the_tests_of_files_that_changed() {
     let (status, out) = run(&[]);
     assert_eq!((status, ran(&out)), (0, vec!["alone"]), "{out}");
     // A filter runs what it names and records nothing; `--jobs` and `--json` go with it.
-    write_file(&app, "src/top.sq", "use pkg.base\n\npub fn value() -> Int {\n    base.one() + 2\n}\n\ntest \"top\" {\n    assert value() == 3\n}\n// edited\n");
+    write_file(&app, "src/top.sq", "use pkg.base\n\npub fn value() -> Int {\n    base.one() + 2\n}\n\ntest \"top\" {\n    assert value() == 3\n}\n\nconst EDITED: Int = 1\n");
     let (status, out) = run(&["--filter", "top"]);
     assert_eq!((status, ran(&out)), (0, vec!["top"]), "{out}");
     let (status, out) = run(&["--jobs", "2", "--json"]);
@@ -541,8 +541,8 @@ fn changed_runs_only_the_tests_of_files_that_changed() {
     // A file of the package is as good as the package; of a file only the tests that it runs are recorded.
     let (status, out) = run(&["src/top.sq"]);
     assert_eq!((status, out.trim()), (0, "0 passed, 0 failed, nothing changed since the last green run (4 files)"));
-    write_file(&app, "src/alone.sq", "pub fn zero() -> Int {\n    0\n}\n\ntest \"alone\" {\n    assert zero() == 0\n}\n// edited\n");
-    write_file(&app, "src/base.sq", "pub fn one() -> Int {\n    1\n}\n\ntest \"base\" {\n    assert one() == 1\n}\n// edited again\n");
+    write_file(&app, "src/alone.sq", "pub fn zero() -> Int {\n    0\n}\n\ntest \"alone\" {\n    assert zero() == 0\n}\n\nconst EDITED: Int = 1\n");
+    write_file(&app, "src/base.sq", "pub fn one() -> Int {\n    1\n}\n\ntest \"base\" {\n    assert one() == 1\n}\n\nconst EDITED_AGAIN: Int = 2\n");
     let (status, out) = run(&["src/top.sq"]);
     assert_eq!((status, ran(&out)), (0, vec!["top", "base"]), "{out}");
     let (status, out) = run(&[]);
@@ -553,6 +553,29 @@ fn changed_runs_only_the_tests_of_files_that_changed() {
     assert_eq!(o.status, 2, "{}", o.stderr);
     assert!(o.stderr.contains("`--changed` needs a package"), "{}", o.stderr);
     let _ = std::fs::remove_dir_all(&one);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A comment or a blank line is no change (`--changed` compares the code of a file); a doc comment, a text that holds `//` and `siq.toml` are.
+#[test]
+fn changed_passes_over_comments() {
+    let dir = common::scratch("shipped-changed-comments");
+    write_file(&dir, "app/siq.toml", &manifest("app", ""));
+    let code = |comment: &str, text: &str| format!("{comment}pub fn url() -> Str {{\n    \"http://{text}\"\n}}\n\ntest \"url\" {{\n    assert url().starts_with(\"http\")\n}}\n");
+    let app = dir.join("app");
+    let run = |src: &str| {
+        write_file(&app, "src/main.sq", src);
+        let o = common::siq_in(&app, &["test", "--changed"]);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        o.stdout.contains("nothing changed")
+    };
+    assert!(!run(&code("", "a")));
+    assert!(run(&code("// a note\n\n// another\n", "a")));
+    assert!(run(&code("", "a").replace("\"\n}", "\" // after the value\n\n}")));
+    assert!(!run(&code("", "b")));
+    assert!(!run(&code("/// The address.\n", "b")));
+    write_file(&app, "siq.toml", &format!("{}# edited\n", manifest("app", "")));
+    assert!(!run(&code("/// The address.\n", "b")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
