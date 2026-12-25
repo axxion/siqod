@@ -3531,12 +3531,45 @@ DropOldest
 Disconnect
 }
 struct Queue[T]{
-items:List[T]
+// The values from `head` on are waiting; the slots before it are empty, and dropped from the list once they are half of it (as in
+// `task.JobPool`), so that taking the oldest does not move all the others.
+items:List[Opt[T]]
+head:Int
 dropped:Int
 slow:Bool
 closed:Bool
 // The subscriber found the queue empty and waits for a token: the publisher sends one (and clears this), so at most one is outstanding.
 waiting:Bool
+}
+impl[T]task.Queue[T]{
+fn size(self)->Int{
+self.items.len()-self.head
+}
+// The oldest value; there is one.
+fn take(mut self)->Opt[T]{
+let v=self.items[self.head]
+self.items[self.head]=none
+self.head+=1
+if self.head==self.items.len(){
+self.clear()
+}else if self.head>=32 and self.head*2>=self.items.len(){
+var k=self.head
+while k<self.items.len(){
+self.items[k-self.head]=self.items[k]
+self.items[k]=none
+k+=1
+}
+while self.items.len()>k-self.head{
+let _empty=self.items.pop()
+}
+self.head=0
+}
+v
+}
+fn clear(mut self){
+self.items.clear()
+self.head=0
+}
 }
 /// One publisher, many subscribers, each with a queue of at most `cap` values: `publish` never waits, so one subscriber that does not read cannot stop the publisher or the others, and memory is bounded by `cap` values for each subscriber.
 pub struct Hub[T]{
@@ -3561,7 +3594,7 @@ impl[T]task.Hub[T]{
 /// A new subscriber: it gets what is published from now on.
 pub fn subscribe(self)->task.Sub[T]{
 let id=self.next.add(1)
-let sub=task.Sub{id:id,q:Shared.new(task.Queue{items:[],dropped:0,slow:false,closed:false,waiting:false}),wake:task.channel()}
+let sub=task.Sub{id:id,q:Shared.new(task.Queue{items:[],head:0,dropped:0,slow:false,closed:false,waiting:false}),wake:task.channel()}
 self.subs.lock(|mut l|{
 l.push(sub)
 })
@@ -3577,11 +3610,11 @@ for sub in self.subs.get(){
 let status=sub.q.lock(|mut q|{
 if q.closed or q.slow{
 -1
-}else if q.items.len()>=cap{
+}else if q.size()>=cap{
 if policy==task.Slow.DropOldest{
-let _old=q.items.remove(0)
+let _old=q.take()
 q.dropped+=1
-q.items.push(value)
+q.items.push(some(value))
 if q.waiting{
 q.waiting=false
 1
@@ -3589,7 +3622,7 @@ q.waiting=false
 0
 }
 }else{
-q.items.clear()
+q.clear()
 q.slow=true
 if q.waiting{
 q.waiting=false
@@ -3599,7 +3632,7 @@ q.waiting=false
 }
 }
 }else{
-q.items.push(value)
+q.items.push(some(value))
 if q.waiting{
 q.waiting=false
 1
@@ -3658,7 +3691,7 @@ impl[T]task.Sub[T]{
 pub fn recv(self)->Opt[T]!async{
 loop{
 let(code,item)=self.q.lock(|mut q|{
-if q.items.is_empty(){
+if q.size()==0{
 if q.closed or q.slow{
 (2,none)
 }else{
@@ -3666,7 +3699,7 @@ q.waiting=true
 (0,none)
 }
 }else{
-(1,some(q.items.remove(0)))
+(1,q.take())
 }
 })
 if code==1{
@@ -3688,12 +3721,12 @@ self.q.read(|q|q.slow)
 }
 /// Values waiting in the queue now.
 pub fn queued(self)->Int{
-self.q.read(|q|q.items.len())
+self.q.read(|q|q.size())
 }
 /// Ends this subscription: the queue is dropped, `recv` gives `none`, and the hub forgets the subscriber at its next `publish`.
 pub fn leave(self){
 let wake=self.q.lock(|mut q|{
-q.items.clear()
+q.clear()
 q.closed=true
 let w=q.waiting
 q.waiting=false

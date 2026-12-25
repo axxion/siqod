@@ -221,3 +221,75 @@ fn the_interpreter_waits_like_read_line() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert_eq!(lf(&o.stdout), "got a\ngot b\ngot c\ndone\n");
 }
+
+/// A backlog in a subscriber's queue: taking the oldest value moves the others only now and then, and the values, their order and
+/// the counts are the same whenever that happens.
+#[test]
+fn a_backlog_keeps_its_order_and_its_counts() {
+    const SRC: &str = r#"use std.task
+fn main(){
+let h:task.Hub[Str]=task.hub(100,task.Slow.DropOldest)
+let big=h.subscribe()
+var next=0
+var got:List[Str]=[]
+for round in 0..200{
+for _i in 0..3{
+let _c=h.publish("v{next}")
+next+=1
+}
+match big.recv(){
+some(x)=>got.push(x)
+none=>{}
+}
+if round==20 or round==199{
+print("queued {big.queued()} dropped {big.dropped()}")
+}
+}
+while big.queued()>40{
+let _x=big.recv()
+}
+for i in 0..50{
+let _c=h.publish("w{i}")
+}
+h.close()
+var rest:List[Str]=[]
+loop{
+match big.recv(){
+some(x)=>rest.push(x)
+none=>break
+}
+}
+print("{got.len()} {got[0]} {got[50]} {got[199]}")
+print("{rest.len()} {rest[0]} {rest[39]} {rest[40]} {rest[rest.len()-1]} dropped {big.dropped()} queued {big.queued()}")
+let d:task.Hub[Int]=task.hub(3,task.Slow.Disconnect)
+let slow=d.subscribe()
+for i in 0..5{
+print("cut {d.publish(i)} queued {slow.queued()}")
+}
+print("{slow.recv().show()} {slow.was_slow()} {d.subscribers()}")
+let l=d.subscribe()
+let _c=d.publish(7)
+l.leave()
+print("{l.recv().show()} {l.queued()}")
+}
+"#;
+    let want = r#"queued 42 dropped 0
+queued 99 dropped 301
+200 v0 v53 v500
+90 v560 v599 w0 w49 dropped 301 queued 0
+cut 0 queued 1
+cut 0 queued 2
+cut 0 queued 3
+cut 1 queued 0
+cut 0 queued 0
+none true 0
+none 0
+"#;
+    let got = common::interp_named("backlog.sq", SRC, &[], &[]).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
+    assert_eq!(got.replace("\r\n", "\n"), want);
+    let exe = common::build_exe("backlog", SRC, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    let out = common::run_exe(&exe, &[]);
+    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}
