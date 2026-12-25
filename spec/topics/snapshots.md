@@ -21,7 +21,7 @@ first: 3
 ```
 
 - Before a plain `test`: everything it prints (`print`, `io.write`, `io.eprint`) must equal `testdata/snap/report.txt`. A hand-written or reference-model file there is a golden file.
-- Only `siq test FILE --accept` writes (every `@snapshot` test that ran) or `--accept="NAME"` (one). A missing or different snapshot fails, shows the first difference (`-` saved, `+` this run) and the command.
+- Only `siq test FILE --accept` writes (every `@snapshot` test that ran) or `--accept="NAME"` (one), and shows what changed. A test that prints nothing fails. A missing or different snapshot fails, shows the first difference (`-` saved, `+` this run) and the command.
 - `\r\n` and `\n` are the same. Print no times, paths or addresses; `Map.keys()` order and float text are the same on every machine.
 - A test that fails is never accepted. Not compared under `--sim`. `--native` runs these tests on the interpreter.
 

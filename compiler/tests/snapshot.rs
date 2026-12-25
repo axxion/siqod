@@ -141,7 +141,7 @@ fn a_snapshot_is_written_only_when_accepted_and_the_message_shows_the_difference
     assert!(!at.exists(), "a run without --accept wrote a snapshot");
     let taken = test(&dir, &["--accept=render"]);
     assert_eq!(taken.status, 0, "{}{}", taken.stdout, taken.stderr);
-    assert!(taken.stdout.contains("accepted: testdata/snap/render.txt"), "{}", taken.stdout);
+    assert!(taken.stdout.contains("accepted: testdata/snap/render.txt\n    + 1: header\n"), "{}", taken.stdout);
     let saved = std::fs::read(&at).unwrap();
     assert_eq!(saved, b"header\na = 0.3333333333333333\nb = 0.30000000000000004\ntotal: 5\n");
     // Same output: passes and is not written again; a checkout that made the line ends CRLF changes nothing.
@@ -163,6 +163,16 @@ fn a_snapshot_is_written_only_when_accepted_and_the_message_shows_the_difference
     let json = test(&dir, &["--json", "--accept"]);
     assert!(json.stdout.contains("\"accepted\":[\"testdata/snap/render.txt\"]"), "{}", json.stdout);
     assert!(std::fs::read_to_string(&at).unwrap().ends_with("total: 6\n"));
+    std::fs::write(&at, &saved).unwrap();
+    let shown = test(&dir, &["--accept"]);
+    assert!(shown.stdout.contains("    - 4: total: 5\n    + 4: total: 6\n"), "{}", shown.stdout);
+    // An output with nothing in it is refused, and nothing is written for it.
+    std::fs::write(dir.join("t.sq"), "@snapshot\ntest \"quiet\" {\n    print(\"\")\n}\n").unwrap();
+    for args in [&[][..], &["--accept"]] {
+        let o = test(&dir, args);
+        assert!(o.status == 1 && o.stdout.contains("printed nothing"), "{args:?} {}", o.stdout);
+    }
+    assert!(!dir.join("testdata/snap/quiet.txt").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
 
