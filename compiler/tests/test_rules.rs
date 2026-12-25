@@ -50,3 +50,22 @@ fn a_property_that_reaches_no_assert_fails() {
     assert!(out.contains("3 passed, 1 failed"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_simulation_of_shared_cells_says_that_one_thread_is_simulated() {
+    let dir = project(
+        "cells",
+        "use std.task\n\ntest \"shared\" {\n    let s = Shared.new(0)\n    s.update(|x| x + 1)\n    assert s.get() == 1\n}\n\ntest \"atomic\" {\n    let a = Atomic.new(0)\n    let _ = a.add(1)\n    assert a.load() == 1\n}\n\ntest \"channel\" {\n    let c: task.Channel[Int] = task.channel()\n    c.send(1)\n    assert c.recv().unwrap_or(0) == 1\n}\n",
+    );
+    let note = "does not overlap their steps on `Shared` or `Atomic`: `--sim-race` does";
+    let (out, status) = siq(&dir, &["test", "t.sq", "--sim"]);
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(out.matches(note).count(), 1, "{out}");
+    // A channel holds cells of the library's own, a plain run has no simulation, and `--sim-race` does overlap the steps.
+    for args in [&["test", "t.sq", "--sim", "--filter", "channel"][..], &["test", "t.sq"], &["test", "t.sq", "--sim", "--sim-race"]] {
+        let (out, status) = siq(&dir, args);
+        assert_eq!(status, 0, "{args:?}: {out}");
+        assert!(!out.contains(note), "{args:?}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
