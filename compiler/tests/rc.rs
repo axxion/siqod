@@ -140,3 +140,161 @@ fn frames_are_built_in_place() {
     assert!(step.contains("variant task.Next.2()"), "{step}");
     assert_eq!(check(Box::leak(src.replace("print(t)", "print(\"{t}\")").into_boxed_str())), "3\n");
 }
+
+/// A helper that changes a copy of its parameter takes the parameter over where that is safe (`rc.own_changed_params`): the values are
+/// what they were, whoever else holds them, and nothing is left alive.
+const HELPERS: &str = r#"struct Box{
+items:List[Str]
+n:Int
+}
+fn added(xs:List[Str],x:Str)->List[Str]{
+var out=xs
+if x=="stop"{
+return []
+}
+if x=="same"{
+return xs
+}
+out.push(x)
+out
+}
+fn valued(xs:List[Str],x:Str)->List[Str]{
+var out=xs
+out.push(x)
+out
+}
+fn twice(xs:List[Str],x:Str)->List[Str]{
+added(added(xs,x),x)
+}
+fn both(a:List[Str],b:List[Str])->List[Str]{
+var out=a
+out.push("{b.len()}")
+var other=b
+other.push("z")
+out.push("{a.len()} {b.len()} {other.len()}")
+out
+}
+fn grow(xs:List[Int],n:Int)->List[Int]{
+var out=xs
+if n==0{
+return out
+}
+out.push(n)
+let r=grow(out,n-1)
+assert(out.len()>0 and out[out.len()-1]==n)
+r
+}
+fn noted(m:Map[Str,Int],k:Str)->Map[Str,Int]{
+var out=m
+out[k]+=1
+out
+}
+fn boxed(b:Box,x:Str)->Box{
+var out=b
+out.items.push(x)
+out.n+=1
+out
+}
+fn longer(s:Str,t:Str)->Str{
+var out=s
+out+=t
+out
+}
+fn mark(xs:List[Str]){
+var out=xs
+out.push("gone")
+print("mark {out}")
+}
+fn main(){
+var keep=["a","b"]
+let before=keep
+keep=added(keep,"c")
+print("{before} {keep}")
+let k2=added(keep,"d")
+print("{keep} {k2}")
+keep=added(keep,"same")
+keep=added(keep,"e")
+print("{before} {keep} {k2}")
+print("{both(keep,keep)} {keep}")
+print("{twice(keep,"f")} {keep}")
+let b=Box{items:keep,n:0}
+var b2=boxed(b,"g")
+print("{b.items} {b.n} {b2.items} {b2.n}")
+b2=boxed(b2,"h")
+b2.items=added(b2.items,"i")
+print("{b2.items} {b.items} {keep}")
+var lists=[keep,keep]
+lists[0]=added(lists[0],"j")
+print("{lists} {keep}")
+let t=(keep,1)
+let u=added(t.0,"k")
+print("{t.0} {u}")
+print(grow([],5))
+var m:Map[Str,Int]=Map.new()
+let m0=m
+m=noted(m,"x")
+let m1=m
+m=noted(m,"x")
+print("{m0} {m1} {m}")
+var s="x"*40
+let s0=s
+s=longer(s,"y")
+s=longer(s,"z")
+print("{s0} {s}")
+mark(keep)
+mark(keep)
+let f=valued
+print("{f(keep,"v")} {valued(keep,"u")} {keep}")
+keep=added(keep,"w")
+print("{keep} {before}")
+keep=added(keep,"stop")
+print("{keep} {before}")
+var hits:List[Str]=[]
+var snaps:List[List[Str]]=[]
+for i in 0..6{
+hits=added(hits,"{i}")
+if i%2==0{
+snaps.push(hits)
+}
+}
+print("{hits} {snaps}")
+}
+"#;
+
+#[test]
+fn a_helper_that_changes_a_copy_leaves_every_other_holder_as_it_was() {
+    let out = check(HELPERS);
+    assert!(out.starts_with(r#"["a", "b"] ["a", "b", "c"]"#) && out.trim_end().ends_with(r#"[["0"], ["0", "1", "2"], ["0", "1", "2", "3", "4"]]"#), "{out}");
+}
+
+/// The list is handed over and appended to in place, not copied at every call: copied, 3,000 appends allocate tens of megabytes.
+#[test]
+fn appending_through_a_helper_does_not_copy_the_list_each_time() {
+    let src = r#"fn added(hits: List[Int], h: Int) -> List[Int] {
+    var out = hits
+    if h < -5 {
+        for x in out {
+            print(x)
+        }
+        return []
+    }
+    out.push(h)
+    out
+}
+
+fn main() {
+    var hits: List[Int] = []
+    for i in 0..3000 {
+        hits = added(hits, i)
+    }
+    print(hits.len())
+}
+"#;
+    let dir = common::program("handed.sq", src);
+    let o = common::siq_in(&dir, &["profile", "--allocs", "--json", "handed.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let after = o.stdout.split(r#""allocations":{"#).nth(1).and_then(|s| s.split(r#""bytes":"#).nth(1)).and_then(|s| s.split('}').next());
+    let bytes: u64 = after.and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("no bytes in {}", o.stdout));
+    assert!(bytes < 2_000_000, "{bytes} bytes allocated");
+    let _ = std::fs::remove_dir_all(&dir);
+}
