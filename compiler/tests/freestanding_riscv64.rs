@@ -147,3 +147,22 @@ fn freestanding_riscv64_stack_overflow_is_a_trap() {
         assert_eq!((status, out.lines().take(2).collect::<Vec<_>>()), (101, vec!["start", message]), "{out}");
     }
 }
+
+/// An interrupt that arrives with no `@interrupt` handler for its cause is a trap that names the cause; the timer, which
+/// is pending at a reset, does not arrive in a program without a handler for it.
+#[test]
+fn freestanding_riscv64_interrupts_without_a_handler() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv64");
+        return;
+    }
+    let program = |cause: u32, arm: &str| format!("@interrupt({cause})\nfn handler() !unsafe !noalloc !nopanic {{\n}}\npub fn main() !io !unsafe {{\n    print(\"start\")\n    unsafe {{\n{arm}        asm(\"sti\")\n    }}\n    var i = 0\n    while i < 100000000 {{\n        i += 1\n    }}\n    print(\"end\")\n}}\n");
+    let timer = "        let now: Ptr[U64] = Ptr.from_addr(0x0200BFF8)\n        let cmp: Ptr[U64] = Ptr.from_addr(0x02004000)\n        cmp.write_volatile(now.read_volatile().wrap_add(1000))\n";
+    let software = "        let msip: Ptr[U32] = Ptr.from_addr(0x02000000)\n        msip.write_volatile(1)\n";
+    for (src, cause) in [(program(11, timer), "7 (timer)"), (program(7, software), "3 (software)")] {
+        let (status, out) = boot(&build(&src, false));
+        let message = format!("error: interrupt {cause} has no @interrupt handler");
+        assert_eq!((status, out.lines().take(2).collect::<Vec<_>>()), (101, vec!["start", message.as_str()]), "{out}");
+    }
+    assert_eq!(boot(&build(&program(11, ""), false)), (0, "start\nend\n".to_string()));
+}
