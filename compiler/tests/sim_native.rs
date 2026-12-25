@@ -525,6 +525,11 @@ fn steps_overlap_again_after_a_contained_trap() {
             args.push("--native");
         }
         let o = siq_in(&sim_dir(), &args);
+        if native && !cfg!(target_arch = "x86_64") {
+            // `task.supervise` in a native program is `--contain-traps`, which is x86-64 only.
+            assert!(o.status == 2 && o.stderr.contains("E0526"), "{}\n{}", o.stdout, o.stderr);
+            return;
+        }
         assert!(o.status != 0 && o.stdout.contains("right: 40"), "native={native}\n{}{}", o.stdout, o.stderr);
         said.push(o.stdout.split("trace ").nth(1).and_then(|p| p.split(')').next()).unwrap_or("").to_string());
     }
