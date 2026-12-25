@@ -1,6 +1,6 @@
 //! 9.272, cancellation and deadlines in `std.task`: `task.scope_fail_fast` (the first failure of a task cancels the others, the scope answers it), `task.with_deadline`
 //! (the result or `TimedOut` by the clock of the scheduler, the virtual one under `--sim`), `net.Group` (the connections a cancelled task would leave open). `tests/cancel/`:
-//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
+//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `after_pad.sq` waits after the end of a `with`; `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
 //! cancelled task, or one that ends, closes what a `defer` closes on a cancel (9.344) and else nothing); `fanout.sq` runs on every backend.
 
 mod common;
@@ -98,6 +98,40 @@ fn a_cancelled_task_runs_the_defers_that_cannot_wait() {
                 let o = common::run_limited(c, 60);
                 assert_eq!((o.status, lf(&o.stdout).as_str(), o.stderr.as_str()), (0, want.as_str(), ""), "native, {threads} threads, run {run}");
             }
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}
+
+/// Waits after the end of a `with` or a `defer`, in a program that cancels: the function was cut one instruction too late for each mark that stood before the wait, so
+/// the value made after the call was gone and the result was read before it was there (`variant field of Unit`, `invalid memory access`).
+#[test]
+fn a_wait_after_the_end_of_a_with_goes_on_with_every_value() {
+    let want = expected("after_pad");
+    let scratch = common::scratch("cancel-after-pad");
+    std::fs::write(scratch.join("after_pad.sq"), program("after_pad")).unwrap();
+    for flags in [&["run", "after_pad.sq"][..], &["run", "after_pad.sq", "--no-opt"][..]] {
+        let o = common::siq_in(&scratch, flags);
+        assert_eq!((o.status, o.stdout.as_str(), o.stderr.as_str()), (0, want.as_str(), ""), "{flags:?}");
+    }
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let o = common::siq_in(&scratch, &["build", "after_pad.sq", "--target", "wasm", "-o", "after_pad.wasm"]);
+        assert_eq!(o.status, 0, "wasm: {}{}", o.stdout, o.stderr);
+        let mut c = Command::new("node");
+        c.arg("--no-warnings").arg(common::root().join("compiler/tests/wasm_node.mjs")).arg(scratch.join("after_pad.wasm"));
+        let o = common::run_limited(c, 60);
+        assert_eq!((o.status, lf(&o.stdout).as_str()), (0, want.as_str()), "wasm: {}", o.stderr);
+    } else {
+        eprintln!("node is not here: the wasm part is skipped");
+    }
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    for flags in [&["--check-leaks"][..], &["--check-leaks", "--no-opt"][..]] {
+        let exe = common::build_exe("after_pad", &program("after_pad"), flags).unwrap_or_else(|e| panic!("{e}"));
+        for threads in ["1", "8"] {
+            let mut c = Command::new(&exe);
+            c.env("SIQ_THREADS", threads);
+            let o = common::run_limited(c, 60);
+            assert_eq!((o.status, lf(&o.stdout).as_str(), o.stderr.as_str()), (0, want.as_str(), ""), "native, {flags:?}, {threads} threads");
         }
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
