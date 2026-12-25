@@ -73,14 +73,18 @@ fn main() -> Res[(), net.Err] {
     task.scope(|s| {
         let h = s.spawn(|| serve(l))
         let c = net.connect("127.0.0.1", port)?
-        let t = c.read_all()?
+        let t = match c.read_all() {
+          ok(_) => "taken as text"
+          err(net.Err.NotUtf8) => net.latin1(c.read_bytes()?)
+          err(e) => "{e}"
+        }
         print("{t.len()} {t.to_bytes().len()}")
         let _r = h.join()
         ok(())
     })
 }
 "#;
-    // h, U+00FF, i, U+00C3, U+00A9: not UTF-8 as sent (0xff), so every byte is a character
+    // h, U+00FF, i, U+00C3, U+00A9 when read as Latin-1: not UTF-8 as sent (0xff), so `read_all` answers NotUtf8 and takes nothing
     assert_eq!(interp_named("t.sq", src, &[], &[]).unwrap(), "5 8\n");
     let exe = build_exe("trust_net", src, &[]).unwrap();
     let o = run_exe(&exe, &[]);
