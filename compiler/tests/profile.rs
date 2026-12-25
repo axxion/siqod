@@ -461,3 +461,12 @@ fn the_arguments_of_a_profiled_program_are_not_given_to_a_shell() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The `entry_main` that `profile` writes around a `main` that returns a `Res` is not a function of the program: no W0021 for it.
+#[test]
+fn a_main_that_returns_a_result_gets_no_warning_about_the_entry_written_for_it() {
+    let (o, dir) = profile("res_main.sq", "fn main() -> Res[(), Str] {\n    print(\"hi\")\n    ok(())\n}\n", &[]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(!o.stderr.contains("W0021") && !o.stdout.contains("W0021"), "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
