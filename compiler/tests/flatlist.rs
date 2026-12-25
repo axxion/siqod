@@ -143,6 +143,23 @@ fn a_pop_loop_makes_no_option_and_no_row_object() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The word `noalloc` in a text is not a function that says `!noalloc`: a flat build proves nothing then (the proof optimizes the program a second time, a quarter of the build of the
+/// compiler). With such a function the proof runs.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn a_flat_build_without_noalloc_code_makes_no_proof() {
+    let text = "fn main() {\n    print(\"noalloc\")\n}\n";
+    let marked = "fn f(x: Int) -> Int !noalloc {\n    x + 1\n}\n\nfn main() {\n    print(f(1))\n}\n";
+    for (src, proof) in [(text, false), (marked, true)] {
+        let dir = common::program("p.sq", src);
+        let exe = dir.join("p.exe").to_string_lossy().into_owned();
+        let o = common::siq_in(&dir, &["build", "p.sq", "-o", &exe, "--flat-lists", "--time-passes"]);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        assert_eq!(o.stderr.contains("flat-lists proof"), proof, "{}", o.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// 9.20 S2: deliberately wrong builds of the new passes (refused unless `SIQ_ALLOW_VEC_MUTANT=1`, like the vector-loop mutants of 9.213) change what the goldens print: the pair list as long as
 /// the longer source (`pairmut_len`), the index of `enumerate` from 1 (`pairmut_idx`), and an edge threaded to the wrong target of a test of constants (`thrmut`).
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -303,19 +320,19 @@ fn arm64_and_riscv64_print_the_same_under_qemu() {
             let dir = common::program(&file, &lf(src));
             let exe = dir.join("run");
             let exe_s = exe.to_string_lossy().into_owned();
-            for (mode, flags, flat_tup) in [
+            for (mode, flags, boxed_tup) in [
                 ("boxed", vec!["--no-flat-lists", "--check-leaks"], false),
                 ("flat", vec!["--flat-lists", "--check-leaks", "--verify"], false),
                 ("flat-noopt", vec!["--flat-lists", "--no-opt", "--check-leaks"], false),
-                ("flattup", vec!["--flat-lists", "--check-leaks", "--verify"], true),
+                ("flat-boxed-tuples", vec!["--flat-lists", "--check-leaks", "--verify"], true),
             ] {
-                if flat_tup && name != "tuples" && name != "pairs" && name != "rows" {
+                if boxed_tup && name != "tuples" && name != "pairs" && name != "rows" {
                     continue;
                 }
                 let mut args = vec!["build", file.as_str(), "--target", target, "-o", exe_s.as_str()];
                 args.extend_from_slice(&flags);
-                let o = if flat_tup {
-                    common::siq_in_env(&dir, &args, "SIQ_FLAT_TUPLES", std::ffi::OsStr::new("1"))
+                let o = if boxed_tup {
+                    common::siq_in_env(&dir, &args, "SIQ_FLAT_TUPLES", std::ffi::OsStr::new("0"))
                 } else {
                     common::siq_in(&dir, &args)
                 };
@@ -358,11 +375,7 @@ fn arm64_riscv64_and_macos_flat_lists_cross_build_and_other_targets_stay_boxed()
             let exe = dir.join("out");
             let exe_s = exe.to_string_lossy().into_owned();
             let args = ["build", file.as_str(), "--target", target, "-o", exe_s.as_str(), "--flat-lists", "--verify", "--verify-regs", "--check-leaks"];
-            let o = if name == "tuples" {
-                common::siq_in_env(&dir, &args, "SIQ_FLAT_TUPLES", std::ffi::OsStr::new("1"))
-            } else {
-                common::siq_in(&dir, &args)
-            };
+            let o = common::siq_in(&dir, &args);
             assert_eq!(o.status, 0, "{name} {target}: {}{}", o.stdout, o.stderr);
             if name == "rows" {
                 let flat_bytes = std::fs::read(&exe).unwrap();
@@ -405,7 +418,7 @@ fn arm64_riscv64_and_macos_flat_lists_cross_build_and_other_targets_stay_boxed()
     }
 }
 
-/// SP.3 M2: flat tuples (`SIQ_FLAT_TUPLES=1` / `--opt=all,flat,flattup`) match the golden output
+/// SP.3 M2: flat tuples (`--flat-lists` / `--opt=all,flat,flattup`) match the golden output
 /// with `--verify`, `--verify-regs`, and `--check-leaks`, and the deliberate wrong build (`ftmut`)
 /// is refused without `SIQ_ALLOW_VEC_MUTANT=1` and caught by the golden when allowed.
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "riscv64", target_os = "linux")))]
@@ -416,11 +429,18 @@ fn flat_tuples_golden_and_mutant() {
     let dir = common::program("tuples.sq", &src);
     let exe = dir.join(if cfg!(windows) { "t.exe" } else { "t.out" });
     let exe_s = exe.to_string_lossy().into_owned();
-    let o = common::siq_in_env(&dir, &["build", "tuples.sq", "-o", &exe_s, "--flat-lists", "--verify", "--verify-regs", "--check-leaks"], "SIQ_FLAT_TUPLES", std::ffi::OsStr::new("1"));
-    assert_eq!(o.status, 0, "flat tuples build: {}{}", o.stdout, o.stderr);
-    let out = common::run_exe(&exe, &[]);
-    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""));
-    assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), want);
+    // `--flat-lists` is both layouts; `SIQ_FLAT_TUPLES=0` leaves the tuples out: the same lines from another program.
+    let args = ["build", "tuples.sq", "-o", &exe_s, "--flat-lists", "--verify", "--verify-regs", "--check-leaks"];
+    let mut images = vec![];
+    for tuples in ["", "0"] {
+        let o = common::siq_in_env(&dir, &args, "SIQ_FLAT_TUPLES", std::ffi::OsStr::new(tuples));
+        assert_eq!(o.status, 0, "flat tuples {tuples:?} build: {}{}", o.stdout, o.stderr);
+        let out = common::run_exe(&exe, &[]);
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""), "{tuples:?}");
+        assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), want, "{tuples:?}");
+        images.push(std::fs::read(&exe).unwrap());
+    }
+    assert_ne!(images[0], images[1], "`--flat-lists` alone must lay out the tuples too");
 
     let mexe = dir.join(if cfg!(windows) { "m.exe" } else { "m.out" });
     let mexe_s = mexe.to_string_lossy().into_owned();
