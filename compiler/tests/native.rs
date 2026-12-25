@@ -164,6 +164,7 @@ fn crashes_print_a_call_trace() {
             "error: stack overflow: recursion too deep",
             "  in depth at overflow-trace.sq:2",
             "  ... (1 frame repeats)",
+            "  in main at overflow-trace.sq:5",
         ],
         "{err}"
     );
@@ -173,8 +174,9 @@ fn crashes_print_a_call_trace() {
     let lines: Vec<&str> = err.lines().collect();
     assert_eq!(code, 101);
     assert_eq!(lines[0], "error: stack overflow: recursion too deep", "{err}");
-    assert_eq!(lines.last(), Some(&"  ... (2 frames repeat)"), "{err}");
-    assert!(lines.len() <= 5, "expected compact mutual cycle, got:\n{err}");
+    assert_eq!(lines.last(), Some(&"  in main at mutual-overflow-trace.sq:8"), "{err}");
+    assert!(lines.contains(&"  ... (2 frames repeat)"), "{err}");
+    assert!(lines.len() <= 6, "expected compact mutual cycle, got:\n{err}");
     assert!(lines.iter().any(|l| *l == "  in ping at mutual-overflow-trace.sq:2"), "{err}");
     assert!(lines.iter().any(|l| *l == "  in pong at mutual-overflow-trace.sq:5"), "{err}");
     let src = "use std.io\nfn peek(a: U64, n: Int) -> Int !unsafe {\n    if n > 0 {\n        return peek(a, n - 1) + 1\n    }\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(a)\n        p.read()\n    }\n}\npub fn main() !io !unsafe {\n    io.print(\"{peek(16, 1)}\")\n}\n";

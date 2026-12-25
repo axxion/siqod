@@ -136,6 +136,33 @@ fn an_overflow_names_the_whole_cycle() {
     for (i, flags) in BOTH.iter().enumerate() {
         let exe = common::build_exe(&format!("tri_{i}"), src, flags).unwrap_or_else(|e| panic!("does not build:\n{e}"));
         let err = common::text(&common::run_exe(&exe, &[]).stderr);
-        assert!(err.trim_end().ends_with("  ... (3 frames repeat)"), "{flags:?}: {err}");
+        let err = err.replace("\r\n", "\n");
+        assert!(err.trim_end().ends_with(&format!("  ... (3 frames repeat)\n  in main at tri_{i}.sq:8")), "{flags:?}: {err}");
+    }
+}
+
+/// 9.1077: a runaway recursion keeps the callers that started it, after the line of the repeating frames; a task's spawn
+/// site is one of them.
+#[test]
+fn an_overflow_keeps_the_root_callers() {
+    let src = "fn depth(n: Int) -> Int {\n    if n < 0 {\n        return 0\n    }\n    1 + depth(n + 1)\n}\nfn quote(g: Int) -> Int {\n    g + depth(g)\n}\npub fn main() {\n    print(quote(1))\n}\n";
+    for (i, flags) in BOTH.iter().enumerate() {
+        let exe = common::build_exe(&format!("root_{i}"), src, flags).unwrap_or_else(|e| panic!("does not build:\n{e}"));
+        let err = common::text(&common::run_exe(&exe, &[]).stderr).replace("\r\n", "\n");
+        let want = format!("error: stack overflow: recursion too deep\n  in depth at root_{i}.sq:5\n  ... (1 frame repeats)\n  in quote at root_{i}.sq:8\n  in main at root_{i}.sq:11");
+        assert_eq!(err.trim_end(), want, "{flags:?}");
+    }
+}
+
+/// 9.1077: running out of memory while a list grows names the function that grew it (the helper of the growth records no
+/// site of its own).
+#[test]
+fn out_of_memory_names_the_function_that_grew_the_list() {
+    let src = "fn grow(z: Str) -> Int {\n    var sum = 0\n    var seen: List[Str] = []\n    while sum == 0 {\n        seen.push(\"{z}{seen.len()}\")\n    }\n    sum\n}\npub fn main() {\n    print(grow(\"TR\"))\n}\n";
+    for (i, flags) in BOTH.iter().enumerate() {
+        let exe = common::build_exe(&format!("oom_{i}"), src, flags).unwrap_or_else(|e| panic!("does not build:\n{e}"));
+        let err = common::text(&common::run_exe(&exe, &[]).stderr).replace("\r\n", "\n");
+        let want = format!("error: out of memory\n  in grow at oom_{i}.sq:5\n  in main at oom_{i}.sq:10");
+        assert_eq!(err.trim_end(), want, "{flags:?}");
     }
 }
