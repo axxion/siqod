@@ -2342,6 +2342,14 @@ List=>true
 _=>false
 }
 }
+fn named_param(gs:List[ast.GenericParam],name:Str)->Opt[ast.GenericParam]{
+for g in gs{
+if g.name.name==name{
+return some(g)
+}
+}
+none
+}
 fn variant_of(def:types.AdtDef,name:Str)->Opt[Int]{
 match def.kind{
 EnumKind(vs)=>{
@@ -3968,6 +3976,7 @@ _=>false
 }
 if is_param{
 d.note("add a bound: `[{sh}: {tr}]`")
+self.bound_fix(mut d,e.span.lo,sh,tr)
 }else if sh.starts_with("Opt[")or sh.starts_with("Res["){
 // An `Opt` or a `Res` holds a number or nothing: the number is taken out first, there is nothing to implement (9.451).
 d.note("`{sh}` may hold no number: take it out first with `.unwrap_or(d)`, `.unwrap()` or `?`")
@@ -5400,7 +5409,13 @@ none=>{
 match param{
 some(pt)=>{
 let shown=self.show(pt)
-d.note("methods of a generic parameter come from its bounds, e.g. `[{shown}: Show]`")
+match self.trait_with(name.name){
+some(tr)=>{
+d.note("methods of a generic parameter come from its bounds: `{name.name}` is in `{tr}`, `[{shown}: {tr}]`")
+self.bound_fix(mut d,name.span.lo,shown,tr)
+}
+none=>d.note("methods of a generic parameter come from its bounds, and no trait here has a method `{name.name}`")
+}
 }
 none=>{
 match resolver.other_name_note(name.name,cands){
@@ -5413,6 +5428,65 @@ self.member_hint(mut d,what,name.name,cands)
 }
 }
 self.cx.findings.push(d)
+}
+// The trait a bound needs for the method `name`: a trait of the language first, else the one trait that declares it.
+fn trait_with(self,name:Str)->Opt[Str]{
+let has=|tr:Str|match self.cx.traits.get(tr){
+some(def)=>def.methods.any(|m|m.sig.name==name)
+none=>false
+}
+for tr in ["Show","Ord","Eq","Hash","Clone","Default","Add","Sub","Mul","Div","Rem","Neg"]{
+if has(tr){
+return some(tr)
+}
+}
+let found=self.cx.traits.keys().sorted().filter(|tr|not tr.contains(".")and has(tr))
+if found.len()==1{some(found[0])}else{none}
+}
+// The fix that adds the bound `tr` to the generic parameter `param` of the function (or `impl`) around the offset `at`. A guess: it changes
+// what the callers must give.
+fn bound_fix(self,mut d:diag.Diag,at:Int,param:Str,tr:Str){
+match self.declared_param(at,param){
+some(g)=>{
+if not g.is_const{
+if g.bounds.is_empty(){
+d.guess_fix(g.name.span.hi,g.name.span.hi,": {tr}")
+}else{
+let end=g.bounds[g.bounds.len()-1].span.hi
+d.guess_fix(end,end," + {tr}")
+}
+}
+}
+none=>{}
+}
+}
+// Where the program declares the generic parameter `name` that is in scope at the offset `at`.
+fn declared_param(self,at:Int,name:Str)->Opt[ast.GenericParam]{
+for item in self.cx.items{
+if item.span.lo<=at and at<item.span.hi and ast.item_pkg(item)!="std"{
+match item.kind{
+Fn(f)=>return named_param(f.generics,name)
+Impl(im)=>{
+for it in im.items{
+if it.span.lo<=at and at<it.span.hi{
+match it.kind{
+Fn(f)=>{
+let found=named_param(f.generics,name)
+if found.is_some(){
+return found
+}
+}
+_=>{}
+}
+}
+}
+return named_param(im.generics,name)
+}
+_=>return none
+}
+}
+}
+none
 }
 // The type a built-in type name denotes, with fresh arguments: `Float`, `Ptr`.
 fn builtin_type(mut self,name:Str)->Opt[types.Ty]{
@@ -6131,7 +6205,12 @@ self.cx.findings.push(d)
 return
 }
 match self.shallow(o.0){
-TParam(_)=>d.note("add a bound to the generic parameter: `[{sh}: {o.1}]`")
+TParam(_)=>{
+d.note("add a bound to the generic parameter: `[{sh}: {o.1}]`")
+if not o.1.contains("."){
+self.bound_fix(mut d,o.2.lo,sh,o.1)
+}
+}
 TAdt(id,_)=>{
 let in_program=self.cx.adts[id].item.is_some()and not self.library_adt(id)
 if o.1=="Json"{
