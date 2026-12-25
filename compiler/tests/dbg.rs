@@ -119,3 +119,28 @@ fn publishing_takes_no_allow_dbg() {
     assert!(out.stderr.contains("takes no `--allow-dbg`"), "{}", out.stderr);
     assert!(!reg.join("p1").exists());
 }
+
+/// A release cannot be taken back and whoever depends on it could not build with it, so `publish` refuses a `dbg` as `siq build` does (it was a warning that nobody
+/// saw); one inside a `test` block is in no build and is published.
+#[test]
+fn publishing_refuses_a_package_that_calls_dbg() {
+    let dir = common::scratch("dbg_publish_left");
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"p2\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let reg = dir.with_file_name(format!("{}-reg", dir.file_name().unwrap().to_str().unwrap()));
+    let publish = || siq(&["pkg", "publish", path(&dir), "--registry", path(&reg)]);
+    // In the root file, and in a module of the package that the root does not import.
+    for (file, text) in [("src/lib.sq", "pub fn f(n: Int) -> Int {\n    dbg(n) + 1\n}\n"), ("src/other.sq", "pub fn g(n: Int) -> Int {\n    dbg(n) + 2\n}\n")] {
+        std::fs::write(dir.join("src/lib.sq"), "pub fn f(n: Int) -> Int {\n    n + 1\n}\n").unwrap();
+        std::fs::write(dir.join(file), text).unwrap();
+        let out = publish();
+        assert_eq!(out.status, 1, "{file}: {}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("error[W0029]") && out.stderr.contains("the package calls `dbg`") && out.stderr.contains("siq fix"), "{file}: {}", out.stderr);
+        assert!(!reg.exists(), "{file}: something was published");
+        std::fs::remove_file(dir.join(file)).unwrap();
+    }
+    std::fs::write(dir.join("src/lib.sq"), "pub fn f(n: Int) -> Int {\n    n + 1\n}\n\ntest \"f\" {\n    assert dbg(f(1)) == 2\n}\n").unwrap();
+    let out = publish();
+    assert_eq!(out.status, 0, "{}{}", out.stdout, out.stderr);
+    let _ = std::fs::remove_dir_all(&reg);
+}
