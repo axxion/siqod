@@ -125,3 +125,25 @@ fn a_kernel_with_a_timer_interrupt_and_tasks() {
     let src = include_str!("freestanding/rv_timer.sq");
     assert_eq!(boot(&build(src, false)), (0, "kernel up\ntask a\ntask b\ntasks 3\nticks 3\n".to_string()));
 }
+
+/// The stack of the image has a bound: recursion past it is a trap, also with a heap below it that stays as it was, with
+/// the timer interrupting and inside a handler. A few thousand frames fit.
+#[test]
+fn freestanding_riscv64_stack_overflow_is_a_trap() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv64");
+        return;
+    }
+    let message = "error: stack overflow: recursion too deep for the stack of the image";
+    let deep = "fn deep(n: Int) -> Int {\n    let a = [n, n + 1]\n    if n == 0 {\n        return 0\n    }\n    let r = deep(n - 1)\n    (r + a[0] + a[1]) % 1000003\n}\npub fn main() !io {\n    print(\"{deep(2000)}\")\n    var xs: List[Int] = []\n    for i in 0..100000 {\n        xs.push(i)\n    }\n    print(\"{deep(1000000)} {xs.len()}\")\n}\n";
+    let (status, out) = boot(&build(deep, false));
+    assert_eq!((status, out.lines().take(2).collect::<Vec<_>>()), (101, vec!["3988", message]), "{out}");
+    let forever = "fn down(n: Int) -> Int {\n    if n < 0 {\n        return 0\n    }\n    down(n + 1) + 1\n}\n";
+    let plain = format!("{forever}pub fn main() !io {{\n    print(\"start\")\n    print(\"{{down(0)}}\")\n}}\n");
+    let ticking = format!("@interrupt(7)\nfn tick() !unsafe !noalloc !nopanic {{\n    unsafe {{\n        let now: Ptr[U64] = Ptr.from_addr(0x0200BFF8)\n        let cmp: Ptr[U64] = Ptr.from_addr(0x02004000)\n        cmp.write_volatile(now.read_volatile().wrap_add(500))\n    }}\n}}\n{forever}pub fn main() !io !unsafe {{\n    print(\"start\")\n    unsafe {{\n        asm(\"sti\")\n    }}\n    print(\"{{down(0)}}\")\n}}\n");
+    let in_handler = "fn down(n: U64) -> U64 !nopanic !noalloc {\n    if n == 0 {\n        return 0\n    }\n    down(n.wrap_sub(1)).wrap_add(1)\n}\n@interrupt(3)\nfn soft() !unsafe !noalloc !nopanic {\n    unsafe {\n        let msip: Ptr[U32] = Ptr.from_addr(0x02000000)\n        msip.write_volatile(0)\n        let out: Ptr[U64] = Ptr.from_addr(0x87000000)\n        out.write_volatile(down(100000000))\n    }\n}\npub fn main() !io !unsafe {\n    print(\"start\")\n    unsafe {\n        let msip: Ptr[U32] = Ptr.from_addr(0x02000000)\n        msip.write_volatile(1)\n        asm(\"sti\")\n    }\n    print(\"end\")\n}\n";
+    for src in [plain.as_str(), ticking.as_str(), in_handler] {
+        let (status, out) = boot(&build(src, false));
+        assert_eq!((status, out.lines().take(2).collect::<Vec<_>>()), (101, vec!["start", message]), "{out}");
+    }
+}

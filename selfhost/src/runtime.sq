@@ -4916,7 +4916,10 @@ pub const CONSOLE=65536
 pub const ARENA=268435456
 /// The arena and the stack of a `freestanding-riscv64` image (the `virt` machine of QEMU has 128 MiB by default).
 pub const RV_ARENA=67108864
-pub const RV_STACK=65536
+pub const RV_STACK=1048576
+/// Below that stack, a region no instruction may touch (a locked entry of the physical memory protection): a stack that grows
+/// into it is a trap, whatever code pushes (a function, a helper, the frame of an interrupt), and no frame is as large as the region.
+pub const RV_GUARD=1048576
 /// The stack a hardware exception runs on, after the program's.
 pub const RV_TRAP_STACK=4096
 /// Where the console of `virt` is (a 16550 UART) and the register the test finisher listens on (a status written there
@@ -5060,6 +5063,17 @@ a.word(0x30581073)
 // The floating-point unit is off after a reset: `csrs mstatus` with FS = initial.
 a.mov_ri(RAX,0x2000)
 a.word(0x30082073)
+// The guard under the stack: `pmpaddr0` and `pmpaddr1` are its bounds (as words), `pmpcfg0` makes the second entry a locked
+// top-of-range one with no permission (locked: it holds in machine mode too).
+let guard=stack_top+16-RV_STACK-RV_GUARD
+a.lea(RAX,x64.mem_data(guard))
+a.shift_ri(x64.SH_SHR,B64,RAX,2)
+a.word(0x3B081073)
+a.lea(RAX,x64.mem_data(guard+RV_GUARD))
+a.shift_ri(x64.SH_SHR,B64,RAX,2)
+a.word(0x3B181073)
+a.mov_ri(RAX,0x8800)
+a.word(0x3A081073)
 if not handlers.is_empty(){
 // The software, timer and external interrupts may arrive (`csrw mie`); the program turns them on with `asm("sti")`.
 a.mov_ri(RAX,0x888)
@@ -5223,6 +5237,12 @@ a.jmp(common)
 a.bind(rt.trap_code)
 a.mov_ri(R12,0)
 a.bind(common)
+if rv{
+// Interrupts off (csrci mstatus, 8) and the trap stack: what is written below needs none of the program's, which may be
+// full, and is not interrupted.
+a.word(0x30047073)
+a.lea(RSP,x64.mem_data(stack_top+RV_TRAP_STACK))
+}
 a.alu_ri(x64.ALU_AND,B64,RSP,-16)
 a.alu_ri(x64.ALU_SUB,B64,RSP,704)
 a.mov_rr(B64,RBX,RDI)
@@ -5236,26 +5256,45 @@ emit_trace(mut a,rt,mut strings,newline,false,false,sink_err,-1,-1)
 a.mov_rr(B64,RAX,RBP)
 a.jmp(leave)
 if rv{
-// A hardware exception: the faulting instruction (mepc, `csrr r14`) and stack pointer start the trace, as a crash
-// of a Linux program does, under the message of an invalid access.
+// The vector of every trap. An exception never returns: it takes no register and no word of the interrupted stack (which may
+// be what failed) before it is on the trap stack. The faulting instruction (mepc, `csrr r14`) and stack pointer start the
+// trace, as a crash of a Linux program does; an access into the guard under the stack (mtval) is a stack overflow.
 let fault=str_label(mut a,mut strings,"invalid memory access")
+let overflow=str_label(mut a,mut strings,"stack overflow: recursion too deep for the stack of the image")
 a.align(16,0xCC)
 a.bind(vector)
-if handlers.is_empty(){
+// csrw mscratch, t6; csrr t6, mcause; then `blt t6, zero` over the exception (written when its length is known)
+a.word(0x340F9073)
+a.word(0x34202FF3)
+let branch=a.code.len()
+a.word(0)
+let not_guard=a.new_label()
 a.word(0x34102A73)
 a.mov_rr(B64,R12,RSP)
 a.lea(RSP,x64.mem_data(stack_top+RV_TRAP_STACK))
+// csrr t1, mtval
+a.word(0x34302373)
+a.lea(RAX,x64.mem_data(stack_top+16-RV_STACK-RV_GUARD))
+a.alu_rr(x64.ALU_SUB,B64,R10,RAX)
+a.mov_ri(RAX,RV_GUARD)
+a.alu_rr(x64.ALU_CMP,B64,R10,RAX)
+a.jcc(x64.CC_AE,not_guard)
+a.lea(RDI,x64.Mem.MLabel(overflow))
+a.jmp(crash)
+a.bind(not_guard)
 a.lea(RDI,x64.Mem.MLabel(fault))
 a.jmp(crash)
-}else{
-// Every register of the interrupted code is saved (the integer registers, then the floating-point ones; the
+let over=rv64.btype(4,31,0,a.code.len()-branch)
+a.code.patch32(branch,over)
+// An interrupt. Every register of the interrupted code is saved (the integer registers, then the floating-point ones; the
 // stack pointer's own slot is unused), `mcause` says which interrupt, the handler of the program runs on the
-// interrupted stack, everything comes back and `mret` goes on. An exception is a crash as above.
+// interrupted stack, everything comes back and `mret` goes on.
 // The frame is 512 bytes and ends 8 bytes below the stack pointer (520 keeps its alignment): a push or a call is a
 // store at `sp-8` and then a step of `sp`, and an interrupt between the two must not overwrite the word just stored
 // (nor the word at `sp`, which the first version of this frame did).
-let exception=a.new_label()
 let restore=a.new_label()
+// csrr t6, mscratch
+a.word(0x34002FF3)
 a.word(rv64.addi(2,2,-520))
 for i in 1..32{
 if i!=2{
@@ -5267,8 +5306,6 @@ a.word(rv64.fstore(3,f,2,256+8*f))
 }
 // csrr t1, mcause
 a.word(0x34202373)
-a.test_rr(B64,R10,R10)
-a.jcc(x64.CC_NS,exception)
 a.alu_ri(x64.ALU_AND,B64,R10,2047)
 for h in handlers{
 let next=a.new_label()
@@ -5290,13 +5327,6 @@ a.word(rv64.load(3,i,2,8*i))
 a.word(rv64.addi(2,2,520))
 // mret
 a.word(0x30200073)
-a.bind(exception)
-a.word(0x34102A73)
-a.lea(R12,x64.mem_base(RSP,520))
-a.lea(RSP,x64.mem_data(stack_top+RV_TRAP_STACK))
-a.lea(RDI,x64.Mem.MLabel(fault))
-a.jmp(crash)
-}
 }
 // alloc(rdi: size) -> rax: the size classes of the Linux runtime; chunks and large blocks are carved
 // from the arena (`D_HEAP_BYTES` counts what was taken).

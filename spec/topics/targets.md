@@ -65,7 +65,7 @@ const arg = put("hello"); const out = take(x.shout(arg)); x.siq_release(arg);   
 
 `io.print` and traps write to a console buffer in the image (a length word, 64 KiB); the arena is 256 MiB. Kernel attributes: `@interrupt(N)` (RISC-V: the cause; x86-64: the vector, `siq topic x86`), `@naked`, `@layout(c)`, `@arena(bytes)`; `@section` and `@no_mangle` are refused (E0531).
 
-`freestanding-riscv64` is a kernel image for `qemu-system-riscv64 -machine virt -bios none -kernel NAME -nographic`: `_start` sets the stack and the trap vector, output goes to the 16550 UART, the arena is 64 MiB, and the status (0, 101 after a trap) ends the emulator with it. A hardware exception is a trap.
+`freestanding-riscv64` is a kernel image for `qemu-system-riscv64 -machine virt -bios none -kernel NAME -nographic`: output goes to the 16550 UART, arena 64 MiB, stack 1 MiB; the status (101 after a trap) ends the emulator. Hardware exceptions and stack overflow trap.
 
 ## uefi-x86_64
 
