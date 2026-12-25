@@ -1,7 +1,7 @@
 //! 9.272, cancellation and deadlines in `std.task`: `task.scope_fail_fast` (the first failure of a task cancels the others, the scope answers it), `task.with_deadline`
 //! (the result or `TimedOut` by the clock of the scheduler, the virtual one under `--sim`), `net.Group` (the connections a cancelled task would leave open). `tests/cancel/`:
-//! `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
-//! cancelled task, or one that ends, closes nothing: pinned, so that 9.344 changes the file when it changes the fact); `fanout.sq` runs on every backend.
+//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
+//! cancelled task, or one that ends, closes what a `defer` closes on a cancel (9.344) and else nothing); `fanout.sq` runs on every backend.
 
 mod common;
 
@@ -50,7 +50,7 @@ fn failures_and_deadlines_under_the_simulation() {
 
 /// Step 1 of the item: what stays open after 120 tasks that wait in `Conn.read` are cancelled, end, or are cancelled with their connections held by a group.
 #[test]
-fn a_cancelled_task_closes_nothing_a_group_closes_what_it_holds() {
+fn a_cancelled_task_closes_what_its_defer_closes_a_group_what_it_holds() {
     let scratch = common::scratch("cancel-probe");
     std::fs::write(scratch.join("probe_cancel.sq"), program("probe_cancel")).unwrap();
     let o = common::siq_in(&scratch, &["run", "probe_cancel.sq"]);
@@ -71,6 +71,33 @@ fn the_fan_out_runs_on_every_backend() {
             let o = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
             let got = lf(&String::from_utf8_lossy(&o.stdout));
             assert_eq!((o.status.code(), got.as_str(), String::from_utf8_lossy(&o.stderr).as_ref()), (Some(0), want.as_str(), ""), "native, {threads} threads");
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}
+
+/// 9.344: a cancelled task runs the `defer`s that cannot wait: with the canceller holding a lock they take, children before parents, nothing leaked, the same
+/// lines on the interpreter, natively with 1, 4 and 8 threads (run many times), and under `--sim --sim-race`.
+#[test]
+fn a_cancelled_task_runs_the_defers_that_cannot_wait() {
+    let want = expected("defer_cancel");
+    let scratch = common::scratch("cancel-defer");
+    std::fs::write(scratch.join("defer_cancel.sq"), program("defer_cancel")).unwrap();
+    let o = common::siq_in(&scratch, &["run", "defer_cancel.sq"]);
+    assert_eq!((o.status, o.stdout.as_str()), (0, want.as_str()), "interpreter: {}", o.stderr);
+    let o = common::siq_in(&scratch, &["test", "defer_cancel.sq", "--sim", "--sim-race"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("4 passed, 0 failed"), "{}", o.stdout);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    {
+        let exe = common::build_exe("defer_cancel", &program("defer_cancel"), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+        for threads in ["1", "4", "8"] {
+            for run in 0..(if threads == "1" { 1 } else { 20 }) {
+                let mut c = Command::new(&exe);
+                c.env("SIQ_THREADS", threads);
+                let o = common::run_limited(c, 60);
+                assert_eq!((o.status, lf(&o.stdout).as_str(), o.stderr.as_str()), (0, want.as_str(), ""), "native, {threads} threads, run {run}");
+            }
         }
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }

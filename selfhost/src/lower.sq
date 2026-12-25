@@ -10,6 +10,7 @@ use pkg.racepoints
 use pkg.fuzzmode
 use pkg.codegen
 use pkg.contracts
+use pkg.cancelwarn
 use pkg.coro
 use pkg.ctfe
 use pkg.diag
@@ -134,6 +135,8 @@ pub roots:List[invsites.Root]
 pub whole:Map[Int,Bool]
 // The index expressions held in `icache` for the tests after a call.
 pub held:List[Int]
+// The defers of an unwind pad are being lowered (no pad inside a pad).
+pub in_pad:Bool
 }
 // One step of a taken place: the container as it is with a placeholder in the taken slot, which step it was (0 an
 // element of a list, 1 a field of a struct, 2 a field of a tuple), the index value or field number.
@@ -226,6 +229,12 @@ pub skip_tests:Bool
 cell_points:Bool
 // The closures that must be `!noalloc` (where their bodies start): marked like the functions that say it.
 pub noalloc_closures:List[Int]
+// The deferred expressions a cancel skips (W0026), by where they start (`coro.strip_pads`).
+pub skipped:List[Int]
+// Whether calls made while a `defer` is pending get unwind pads (only for a program that cancels: it is lowered a second time),
+// and whether such a call was seen.
+pub pads:Bool
+pub saw_defer:Bool
 // The text of the program and the files it is made of: where an `assert` failed is told as `file:line:col`.
 pub src:Str
 pub parts:List[diag.Part]
@@ -387,11 +396,11 @@ fn empty_func()->sir.Func{
 sir.new_func("",[],types.Ty.TUnit,[])
 }
 fn new_fs(f:sir.Func,subst:Map[Str,types.Ty],ret_ty:types.Ty)->Fs{
-Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:[true],incomplete:[[]],preds:[[]],unsealed:0,single_val:Map.new(),write_epoch:0,var_epoch:Map.new(),join_dom:[(-1,-1)],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],tc:none,temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),icache:Map.new(),nablocks:[],roots:[],whole:Map.new(),held:[]}
+Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:[true],incomplete:[[]],preds:[[]],unsealed:0,single_val:Map.new(),write_epoch:0,var_epoch:Map.new(),join_dom:[(-1,-1)],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],tc:none,temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),icache:Map.new(),nablocks:[],roots:[],whole:Map.new(),held:[],in_pad:false}
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],naked_item:-1,tests_itself:false,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),show_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],checks:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,many_name:"",inst_counts:Map.new(),no_simd:false,proved:Map.new(),built:Map.new(),invs:contracts.invariants_of(ck),os_windows:false,os_macos:false,os_linux:false,cover_all:false,prove_all:false,skip_tests:false,cell_points:false,noalloc_closures:[],src:"",parts:[],nl:[],nl_done:false,cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
+Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],naked_item:-1,tests_itself:false,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),show_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],checks:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,many_name:"",inst_counts:Map.new(),no_simd:false,proved:Map.new(),built:Map.new(),invs:contracts.invariants_of(ck),os_windows:false,os_macos:false,os_linux:false,cover_all:false,prove_all:false,skip_tests:false,cell_points:false,noalloc_closures:[],skipped:[],pads:false,saw_defer:false,src:"",parts:[],nl:[],nl_done:false,cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
 }
 // Expressions nested in `e`, pre-order (`ast.walk`).
 fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
@@ -579,6 +588,27 @@ let _q=m.insert(k,v)
 self.fs.defs=m
 }
 fn emit(mut self,inst:sir.Inst,ty:types.Ty)->Int{
+if not self.fs.defers.is_empty()and not self.fs.in_pad{
+self.saw_defer=true
+}
+if self.pads and not self.fs.defers.is_empty()and not self.fs.in_pad{
+let may_wait=match inst{
+ICall(_,_)=>true
+ICallIndirect(_,_)=>true
+IBuiltin(n,_)=>n=="task.sys_suspend"or n=="net.sys_yield"
+_=>false
+}
+if may_wait and self.fs.defers.any(|s|not s.is_empty()){
+self.unwind_pad()
+let v=self.push_inst(inst,ty)
+// Ends what the pad covers (the call may be inlined into several blocks and waits).
+let _e=self.push_inst(sir.Inst.IBuiltin("task.sys_unwind_end",[]),types.Ty.TUnit)
+return v
+}
+}
+self.push_inst(inst,ty)
+}
+fn push_inst(mut self,inst:sir.Inst,ty:types.Ty)->Int{
 let b=self.fs.cur
 var f=self.fs.f
 self.fs.f=empty_func()
@@ -1196,20 +1226,62 @@ self.term(sir.Term.TTrap("panic",self.fs.f.pos))
 self.switch_to(ok_b)
 }
 fn run_defers(mut self,down_to:Int){
-var scopes:List[List[ast.Expr]]=[]
-for i in down_to..self.fs.defers.len(){
-scopes.push(self.fs.defers[i])
-}
-var k=scopes.len()
-while k>0{
+let saved=self.fs.defers
+var k=saved.len()
+while k>down_to{
 k-=1
-let scope=scopes[k]
+let scope=saved[k]
 var j=scope.len()
 while j>0{
 j-=1
+// While a defer runs, only the ones still to run are pending (what an unwind pad inside it would run).
+var rest=saved.take(k)
+rest.push(scope.take(j))
+self.fs.defers=rest
+if self.fs.in_pad{
+let part=self.new_block()
+self.jump(part,[])
+self.seal(part)
+self.switch_to(part)
+let at=self.int_const(scope[j].span.lo,types.Ty.TInt(types.IntTy.I64))
+let _b=self.emit(sir.Inst.IBuiltin("task.sys_seg_begin",[at]),types.Ty.TUnit)
+}
 let _v=self.expr(scope[j])
 }
 }
+self.fs.defers=saved
+}
+/// What a cancel runs when the task stops in the call that follows (`coro.sq`): the pending defers, last first, behind a branch on an
+/// opaque mark. `coro.strip_pads` removes it where the call cannot wait.
+fn unwind_pad(mut self){
+let pcache=self.fs.pcache
+let icache=self.fs.icache
+let ptake=self.fs.ptake
+self.fs.pcache=Map.new()
+self.fs.icache=Map.new()
+self.fs.ptake=Map.new()
+self.fs.in_pad=true
+let mark=self.emit(sir.Inst.IBuiltin("task.sys_unwind_mark",[]),types.Ty.TBool)
+let pad=self.new_block()
+let cont=self.new_block()
+self.term(sir.Term.TBranch(mark,pad,[],cont,[]))
+self.seal(pad)
+self.seal(cont)
+self.switch_to(pad)
+self.run_defers(0)
+let last=self.new_block()
+self.jump(last,[])
+self.seal(last)
+self.switch_to(last)
+let _e=self.emit(sir.Inst.IBuiltin("task.sys_seg_end",[]),types.Ty.TUnit)
+let ret_ty=self.fs.ret_ty
+let r=self.emit(sir.Inst.IBuiltin("task.sys_abandoned",[]),ret_ty)
+self.term(sir.Term.TReturn(r))
+self.switch_to(cont)
+self.fs.in_pad=false
+self.fs.pcache=pcache
+self.fs.icache=icache
+self.fs.ptake=ptake
 }
 fn ret(mut self,v:Int){
 self.run_defers(0)
@@ -8144,6 +8216,9 @@ var hf=self.funcs[h.0]
 hf.marks.push((h.1,h.2))
 self.funcs.set(h.0,hf)
 }
+var skipped:List[Int]=[]
+self.funcs=coro.strip_pads(self.funcs,mut skipped)
+self.skipped=skipped
 for i in 0..self.funcs.len(){
 self.funcs[i].remove_unreachable()
 }
@@ -8452,6 +8527,13 @@ all.push(f)
 }
 tm.lap(timing.NOALLOC)
 }
+// The `defer`s a cancel skips (W0026): as the code is made, so the program is lowered when it may have one and nothing else is wrong.
+if cancelwarn.may(src)and not all.any(|f|not f.warning){
+tm.count(timing.C_LOWERINGS,1)
+for f in skipped_defers(ck,src,bc.1){
+all.push(f)
+}
+}
 // An unknown receiver (E0480) is often unknown only because of another error: that one is the report.
 if all.any(|f|f.code=="E0480")and all.any(|f|not f.warning and f.code!="E0480"){
 all=all.filter(|f|f.code!="E0480")
@@ -8484,6 +8566,17 @@ ok(Checked{ck:ck,items:items,found:mine,combined:linked.text,bounded:bc.1,contra
 }
 /// The program lowered and optimized as a build does it (all passes, `comptime` evaluated), and the proof of `noalloc.sq` over the functions that
 /// say `!noalloc`.
+fn skipped_defers(ck:typeck.Ck,src:Str,bounded:List[Int])->List[diag.Diag]{
+var lw=new_lw(ck)
+lw.src=src
+lw.noalloc_closures=bounded
+lw.pads=true
+lw.lower_program()
+if lw.too_deep_at>=0{
+return[]
+}
+cancelwarn.findings(lw.skipped)
+}
 fn prove_noalloc(ck:typeck.Ck,src:Str,bounded:List[Int])->List[diag.Diag]{
 var lw=new_lw(ck)
 lw.src=src
@@ -8641,16 +8734,7 @@ diag.sorted(out)
 pub fn program_items_counted(user:List[ast.Item],src:Str,parts:List[diag.Part],stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int,prior:List[diag.Diag])->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
 program_items_counted_timed(user,src,parts,stddir,with_rc,with_comptime,passes,prior,timing.off())
 }
-/// `program_items_counted`, with the stages marked on `tm` (`siq build --time-passes`).
-pub fn program_items_counted_timed(user:List[ast.Item],src:Str,parts:List[diag.Part],stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int,prior:List[diag.Diag],tm:timing.Timer)->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
-let c=match check_items_timed(user,src,stddir,prior,false,tm,true){
-ok(x)=>x
-err(msg)=>return err([diag.error("E0209",0,0,msg)])
-}
-var mine=c.found
-if diag.has_errors(mine){
-return err(diag.sorted(mine))
-}
+fn items_lw(c:Checked,src:Str,parts:List[diag.Part],passes:Int)->Lw{
 var lw=new_lw(c.ck)
 lw.src=src
 lw.parts=parts
@@ -8666,8 +8750,28 @@ if passes&opt.KEEPC==0{
 lw.proved=contracts.proved_set(c.contracts)
 lw.built=c.proofs.built
 }
+lw
+}
+/// `program_items_counted`, with the stages marked on `tm` (`siq build --time-passes`).
+pub fn program_items_counted_timed(user:List[ast.Item],src:Str,parts:List[diag.Part],stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int,prior:List[diag.Diag],tm:timing.Timer)->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
+let c=match check_items_timed(user,src,stddir,prior,false,tm,true){
+ok(x)=>x
+err(msg)=>return err([diag.error("E0209",0,0,msg)])
+}
+var mine=c.found
+if diag.has_errors(mine){
+return err(diag.sorted(mine))
+}
+var lw=items_lw(c,src,parts,passes)
 tm.count(timing.C_LOWERINGS,1)
 lw.lower_program()
+// The `defer`s a cancel runs are made only for a program that cancels: known when it has been lowered once, so lowered again.
+if lw.saw_defer and lw.too_deep_at<0 and coro.cancels(lw.funcs){
+lw=items_lw(c,src,parts,passes)
+lw.pads=true
+tm.count(timing.C_LOWERINGS,1)
+lw.lower_program()
+}
 tm.lap(timing.LOWER)
 if lw.too_deep_at>=0{
 if lw.many_name!=""{

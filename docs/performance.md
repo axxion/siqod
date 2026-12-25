@@ -2680,6 +2680,8 @@ Three numbers before any API (`compiler/tests/cancel/probe_cancel.sq` pins the f
 
 So: a cancelled task closes nothing, and neither does one that ends, and `defer` does not run on a cancel (the frame is released, not stepped to its end); the starvation case is a thread's, and a second thread removes it (a cooperative step budget is not added, as the item said); a write that is cut leaves a prefix of its data on a connection that stays open and half written, which a peer cannot tell from a slow sender until the connection is closed (`net.Group`, 9.272).
 
+Since 9.344 a cancelled task runs the `defer`s that cannot wait: of 1,000 cancelled readers with `defer c.close()` the peers see 0 connections open (native, Windows, 1, 4 and 8 threads, loopback and `net.fake`); without `defer`, 1,000.
+
 **Waiting for a shutdown (9.271 (c)).** 10,000 idle server connections on the network for tests, a counter of the readers' wake-ups in a scratch copy of the library, 2 seconds: before the change 21,391 wake-ups (the interpreter does not keep up with the 40,000 that four a second for each would be; 1,000 connections gave 7,408), after it 0. `Server.shutdown` of those 10,000 took 3.1 s before and 2.3 s after (the time is the 10,000 tasks that finish their connections, a hundred milliseconds each in parallel, not the wait); of 1,000 idle connections 0.41 s before and 0.47 s after.
 
 ### 9.444: `std.mlkem` (2026-12-13)

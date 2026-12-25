@@ -56,8 +56,8 @@ pub ms:Int
 }
 /// Runs `f` and waits for its result at most `ms` milliseconds, by the clock the scheduler uses (the virtual one under `siq test --sim`, where
 /// the deadline falls at exactly the time given: only `task.sleep` is made late by the seed): `ok(result)`, or `err(TimedOut{ms})` once the time is
-/// up, when `f` is cancelled where it waits (its frame is released and the tasks it started are cancelled, as with `Handle.cancel`; what it
-/// holds is dropped, not closed: a socket it owns stays open unless a `defer` or `with` of its own closes it, see `Handle.cancel`). `f` runs in
+/// up, when `f` is cancelled where it waits (its frame is released and the tasks it started are cancelled, as with `Handle.cancel`; its
+/// `defer`s and `with` ends that cannot wait run before the answer, what it holds otherwise is dropped, not closed). `f` runs in
 /// a task of its own, so what it captures must be `Send`. A trap in `f` ends the program, as in any task. Only a wait is a place where the time
 /// can end `f`: a body that computes and never waits runs to its end first and the answer is `ok` (the timer cannot fire on the one thread that
 /// runs it; with `SIQ_THREADS` above 1, or `task.pool(n)`, the timer's task runs on another thread, but `f` is still cancelled at its next
@@ -200,9 +200,10 @@ task.sys_try_join(self.id)
 }
 /// Stops the task where it waits: its frame is released (what it holds with it), the tasks it started in the
 /// scopes it opened are cancelled too, and whoever joins it fails. A task cancelling itself ends at its next
-/// wait. Nothing happens to a task that is done. What the task owned is released, not closed: a socket, a listener or a file it opened stays open
-/// (as it does when a task ends without closing, and `defer` and `with` do not run on a cancel), so a task that may be cancelled has what it opens
-/// held by something that closes it afterwards: `net.group()` (`with g { ... }`), or the caller that opened it. Only a wait is a place where a task
+/// wait. Nothing happens to a task that is done. The `defer`s and `with` ends of the task that cannot wait (closing a socket or a file, taking a
+/// lock) run shortly after, not inside this call: they have run when the scope of the task has ended. One that can wait (a channel send, the close
+/// of a TLS or HTTP connection) does not run (`W0026`), and nothing else is closed: open such a connection outside the task and close it after the task's scope has ended.
+/// Only a wait is a place where a task
 /// is stopped: one that computes and never waits runs on (`SIQ_THREADS` above 1 lets another task's timer fire meanwhile).
 pub fn cancel(self){
 task.sys_cancel(self.id)
@@ -1170,7 +1171,9 @@ return st
 }
 st.over+=1
 st.nest+=1
+let was=task.sys_own_flag()
 task.sys_run(me,own st,next)
+task.sys_own_flag_back(was)
 var after=task.sys_state_raw()
 after.nest-=1
 after
@@ -1190,7 +1193,9 @@ st=picked.0
 if picked.1>=0{
 st.cells+=1
 st.nest+=1
+let was=task.sys_own_flag()
 task.sys_run(me,own st,picked.1)
+task.sys_own_flag_back(was)
 st=task.sys_state_raw()
 st.nest-=1
 }
@@ -1484,6 +1489,10 @@ next=0
 /// Runs a step of task `next` on thread `me` and notes what became of it.
 fn sys_run(me:Int,own from:task.Sched,next:Int){
 var s=from
+if task.sys_has_pads()and next!=0 and s.cancelled[next]{
+task.sys_bury(me,own s,next)
+return
+}
 s.current[me]=next
 s.running+=1
 s.inrun+=1
@@ -1507,7 +1516,13 @@ t.active[next]=false
 if next==0 and not t.hard{
 t.pin=-1
 }
-if t.cancelled[next]{
+if task.sys_has_pads()and t.cancelled[next]and r>0{
+// Cancelled while the step ran, in a program whose cancels run `defer`s: the frame it left is released as a step of its own (`sys_bury`).
+t=task.sys_detach(own t,next)
+t.frame[next]=r
+t.waiting[next]=false
+t.ready.push(next)
+}else if t.cancelled[next]{
 // Cancelled while the step ran: what it left, a frame or a result, is released. The step may have put the task in a list of waiting tasks (a
 // channel's receivers or senders, a scope's closers, a timer) after the cancel found it running and left the lists alone: it leaves them here, or a
 // later wake would make the dead task ready, and its second end would count the scope's task out twice. The frame is released with the scheduler
@@ -1553,6 +1568,62 @@ t.ready.push(next)
 // (with the scheduler held: the waker is one closure that every thread shares, and its count is not atomic). A host loop inside a task may be on any
 // thread, so a step the main thread ran while no drive is going tells it too: it may wait for that step to end.
 if(me!=0 or not t.driving)and t.guest and not t.poked{
+t.poked=true
+let waker=t.waker
+waker(task.Turn.Step)
+}
+t.inrun-=1
+task.sys_put(own t)
+}
+/// Releases the frame of cancelled task `id`, whose `defer`s that cannot wait run as it is released, in a program that has any. It is a step of the
+/// scheduler and not part of the cancel, so it runs where the canceller's locks are not held. The tasks of the scopes `id` opened end first.
+fn sys_bury(me:Int,own from:task.Sched,id:Int){
+var s=from
+if s.done[id]{
+task.sys_put(own s)
+return
+}
+// (a task it spawned while the cancel found it running is cancelled now)
+s=task.sys_cancel_owned(own s,id)
+for sc in 0..s.owner.len(){
+if s.owner[sc]==id and s.open[sc]>0{
+// Woken by the end of a task of the scope, as `sys_close_scope` is.
+s.next[id]=s.closers[sc]
+s.closers[sc]=id
+s.waiting[id]=true
+task.sys_put(own s)
+return
+}
+}
+s.current[me]=id
+s.running+=1
+s.inrun+=1
+s.active[id]=true
+let w=s.frame[id]
+s.frame[id]=0
+let drop=s.drop[id]
+let held=s.contained[id]
+let origin=s.spawn_site[id]
+task.sys_put(own s)
+let prev=task.sys_set_spawn(origin)
+task.sys_note(0,id)
+let release:|Int,task.Turn|->Int=|x,_k|{
+drop(x,task.Turn.Step)
+0
+}
+let r=task.sys_try_step(release,w,task.Turn.Step,held)
+task.sys_note(1,id)
+let _p=task.sys_set_spawn(prev)
+var t=task.sys_state()
+t.running-=1
+t.active[id]=false
+if r<-1{
+// A `defer` trapped under `task.supervise`.
+t.trap[id]=-2-r
+t=task.sys_cancel_owned(own t,id)
+}
+t=task.sys_finish(own t,id,r<0)
+if me!=0 and t.guest and not t.poked{
 t.poked=true
 let waker=t.waker
 waker(task.Turn.Step)
@@ -2328,6 +2399,21 @@ task.sys_put(own all)
 fn sys_start[T](scope:Int,frame:Int,pooled:Bool,origin:Int)->Int{
 task.sys_spawn(scope,frame,own|w,_k|task.sys_step[T](w),own|w,_k|task.sys_release[T](w),own|w,_k|task.sys_release_frame[T](w),pooled,origin)
 }
+/// A simulated thread that runs on the stack of this one has a cancel flag of its own where the flag is a word of the thread: it starts clear, and this
+/// thread's is put back afterwards.
+fn sys_own_flag()->Int{
+if not task.sys_has_pads(){
+return 0
+}
+let was=task.sys_cancel_flag()
+task.sys_set_cancel_flag(0)
+was
+}
+fn sys_own_flag_back(was:Int){
+if task.sys_has_pads(){
+task.sys_set_cancel_flag(was)
+}
+}
 /// Releases the frame of a task that did not finish: the frame is stepped while this thread is cancelling,
 /// which makes it (and the frames it waits for) release what it holds and give `Again`.
 fn sys_release_frame[T](w:Int){
@@ -2870,6 +2956,12 @@ if st.active[id]{
 return st
 }
 st=task.sys_detach(own st,id)
+if task.sys_has_pads()and st.frame[id]!=0{
+// Released by a step of its own (`sys_bury`): the task has ended when that step has.
+st.waiting[id]=false
+st.ready.push(id)
+return st
+}
 let w=st.frame[id]
 st.frame[id]=0
 if w!=0{
@@ -3223,6 +3315,32 @@ let _done:()=task.sys_thread_join(h)
 }
 // Tasks that never finished release their frames, and results nobody collected are released.
 var left=task.sys_state()
+if task.sys_has_pads(){
+// Their `defer`s run now, with the scheduler let go (one may cancel another task, whose frame this finds again).
+task.sys_put(own left)
+var more=true
+while more{
+more=false
+var id=1
+loop{
+var st=task.sys_state()
+if id>=st.frame.len(){
+task.sys_put(own st)
+break
+}
+let w=st.frame[id]
+st.frame[id]=0
+let drop=st.drop[id]
+task.sys_put(own st)
+if w!=0{
+more=true
+drop(w,task.Turn.Step)
+}
+id+=1
+}
+}
+left=task.sys_state()
+}
 for id in 1..left.frame.len(){
 let w=left.frame[id]
 if w!=0{
@@ -3258,6 +3376,9 @@ pub fn host_drive()->Int{
 task.sys_wait_ms(task.sys_drive())
 }
 // Operations the compiler provides.
+/// Whether some cancel of this program runs `defer` blocks (the compiler puts `true` or `false` in place of the call).
+@intrinsic
+fn sys_has_pads()->Bool
 /// The word the scheduler is kept in between operations (0 at first).
 @intrinsic
 fn sys_global()->Int

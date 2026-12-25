@@ -1,0 +1,252 @@
+// A cancelled task runs the `defer`s that cannot wait. Every line is the same with any number of threads.
+use std.task
+
+fn bump(gate: Shared[Int], count: Shared[Int]) {
+    gate.lock(|mut g| {
+        g += 1
+    })
+    count.lock(|mut v| {
+        v += 1
+    })
+}
+
+// The canceller holds the lock that the cancelled tasks' own `defer`s take.
+fn own_lock(count: Shared[Int]) {
+    task.scope(|s| {
+        let gate = Shared.new(0)
+        let ready: task.Channel[Int] = task.channel()
+        let never: task.Channel[Int] = task.channel()
+        var hs: List[task.Handle[()]] = []
+        for _i in 0..32 {
+            hs.push(s.spawn(|| {
+                defer bump(gate, count)
+                ready.send(1)
+                let _x = never.recv()
+            }))
+        }
+        for _i in 0..32 {
+            let _r = ready.recv()
+        }
+        gate.lock(|mut g| {
+            for h in hs {
+                h.cancel()
+            }
+            g += 1
+        })
+    })
+}
+
+// The canceller holds the lock while other cancelled tasks' `defer`s are running and take it.
+fn other_lock(count: Shared[Int]) {
+    task.scope(|s| {
+        let gate = Shared.new(0)
+        let ready: task.Channel[Int] = task.channel()
+        let never: task.Channel[Int] = task.channel()
+        var hs: List[task.Handle[()]] = []
+        for _i in 0..32 {
+            hs.push(s.spawn(|| {
+                defer bump(gate, count)
+                ready.send(1)
+                let _x = never.recv()
+            }))
+        }
+        for _i in 0..32 {
+            let _r = ready.recv()
+        }
+        for i in 0..16 {
+            hs[i].cancel()
+        }
+        gate.lock(|mut g| {
+            for i in 16..32 {
+                hs[i].cancel()
+            }
+            g += 1
+        })
+    })
+}
+
+fn spin(n: Int) -> Int {
+    var x = 0
+    for i in 0..n {
+        x = (x + i) % 1000003
+    }
+    x
+}
+
+fn note(log: Shared[List[Str]], what: Str) {
+    log.lock(|mut v| v.push(what))
+}
+
+fn at(log: List[Str], what: Str) -> Int {
+    for i in 0..log.len() {
+        if log[i] == what {
+            return i
+        }
+    }
+    -1
+}
+
+// The `defer`s of a child run before its parent's, also when the child is in the middle of a step; a `defer` cancels another task.
+fn order() -> Bool {
+    let log: Shared[List[Str]] = Shared.new([])
+    task.scope(|s| {
+        let ready: task.Channel[Int] = task.channel()
+        let never: task.Channel[Int] = task.channel()
+        let other = s.spawn(|| {
+            defer note(log, "other")
+            ready.send(1)
+            let _x = never.recv()
+        })
+        let h = s.spawn(|| {
+            defer note(log, "parent")
+            defer other.cancel()
+            task.scope(|i| {
+                let _c = i.spawn(|| {
+                    defer note(log, "child")
+                    ready.send(1)
+                    var t = 0
+                    for _k in 0..5 {
+                        t += spin(20000)
+                        task.yield_now()
+                    }
+                    let _x = never.recv()
+                    note(log, "{t}")
+                })
+                ready.send(1)
+                let _x = never.recv()
+            })
+        })
+        for _i in 0..3 {
+            let _r = ready.recv()
+        }
+        h.cancel()
+    })
+    let got = log.get()
+    got.len() == 3 and at(got, "child") >= 0 and at(got, "child") < at(got, "parent") and at(got, "other") >= 0
+}
+
+fn close(name: Str, log: Shared[List[Str]]) {
+    note(log, name)
+}
+
+// What the task moved away or assigned again before it waited, a callee's `defer` before its caller's, and a scope inside the task.
+fn values(log: Shared[List[Str]]) {
+    task.scope(|s| {
+        let never: task.Channel[Int] = task.channel()
+        let ready: task.Channel[Int] = task.channel()
+        let early = s.spawn(|| {
+            let _x = never.recv()
+        })
+        early.cancel()
+        let out: task.Channel[List[Str]] = task.channel()
+        let b = s.spawn(|| {
+            var items = ["x", "y"]
+            defer note(log, "moved {items.len()}")
+            out.send(items)
+            items = ["z"]
+            ready.send(1)
+            let _x = never.recv()
+        })
+        let _g = out.recv()
+        let _r = ready.recv()
+        b.cancel()
+        let c = s.spawn(|| {
+            let seven = 7
+            let name = "res-{seven}"
+            defer close(name, log)
+            var acc = "q"
+            defer note(log, "acc {acc}")
+            acc = "{acc}-2"
+            task.scope(|i| {
+                let _done = i.spawn(|| "kept-{acc}")
+                ready.send(1)
+                let _x = never.recv()
+            })
+        })
+        let _r2 = ready.recv()
+        c.cancel()
+    })
+}
+
+fn work(log: Shared[List[Str]], never: task.Channel[Int]) -> Int {
+    defer note(log, "callee")
+    let _x = never.recv()
+    1
+}
+
+fn deadline() {
+    let log: Shared[List[Str]] = Shared.new([])
+    let never: task.Channel[Int] = task.channel()
+    let r = task.with_deadline(5, || {
+        defer note(log, "caller")
+        work(log, never)
+    })
+    print("deadline {r.is_err()} {log.get()}")
+}
+
+// A scope inside a cancelled task, whose spawned closure captures a list, under a pending `defer`: the scope and the list are released.
+fn nested_capture(log: Shared[List[Str]]) {
+    let never: task.Channel[Int] = task.channel()
+    let started: task.Channel[Int] = task.channel()
+    task.scope(|s| {
+        let h = s.spawn(|| {
+            let words = ["a", "b"]
+            defer log.lock(|mut l| l.push("outer"))
+            started.send(1)
+            task.scope(|t| {
+                let _c = t.spawn(|| {
+                    let _x = never.recv()
+                    print(words)
+                })
+            })
+        })
+        let _go = started.recv()
+        h.cancel()
+    })
+}
+
+test "an inner scope with a captured list is released" {
+    let log: Shared[List[Str]] = Shared.new([])
+    nested_capture(log)
+    assert log.get() == ["outer"]
+}
+
+test "a canceller holds the lock of a defer" {
+    let count = Shared.new(0)
+    own_lock(count)
+    other_lock(count)
+    assert count.get() == 64
+}
+
+test "a child's defers run first" {
+    assert order()
+}
+
+test "values moved or assigned before the wait" {
+    let log: Shared[List[Str]] = Shared.new([])
+    values(log)
+    assert log.get().sorted() == ["acc q-2", "moved 1", "res-7"]
+}
+
+fn main() {
+    let released: Shared[List[Str]] = Shared.new([])
+    nested_capture(released)
+    print("nested {released.get()}")
+    let count = Shared.new(0)
+    for _round in 0..5 {
+        own_lock(count)
+        other_lock(count)
+    }
+    print("locks {count.get()}")
+    var good = 0
+    for _round in 0..10 {
+        if order() {
+            good += 1
+        }
+    }
+    print("order {good}")
+    let log: Shared[List[Str]] = Shared.new([])
+    values(log)
+    print("values {log.get().sorted()}")
+    deadline()
+}

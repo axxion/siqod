@@ -116,6 +116,376 @@ s+="frames |{ps}| -> {cx.show(sh.1)}\n"
 }
 s
 }
+// ------------------------------------------------------------ unwind pads (9.344)
+fn is_builtin(f:sir.Func,v:Int,name:Str)->Bool{
+match inst_of(f,v){
+some(IBuiltin(n,_))=>n==name
+_=>false
+}
+}
+// The mark branch that ends block `b`: (pad, continuation).
+fn pad_branch(f:sir.Func,b:Int)->Opt[(Int,Int)]{
+match f.blocks[b].term{
+some(TBranch(c,x,_,y,_))=>if is_builtin(f,c,"task.sys_unwind_mark"){some((x,y))}else{none}
+_=>none
+}
+}
+// The blocks reachable from `start`.
+fn reach(f:sir.Func,start:Int)->List[Int]{
+var seen=[false]*f.blocks.len()
+var work=[start]
+var out:List[Int]=[]
+seen[start]=true
+while not work.is_empty(){
+let b=work.pop().unwrap()
+out.push(b)
+for s in successors_of(f,b){
+if not seen[s]{
+seen[s]=true
+work.push(s)
+}
+}
+}
+out
+}
+fn without(mut f:sir.Func,b:Int,name:Str){
+var keep:List[Int]=[]
+for v in f.blocks[b].insts{
+if is_builtin(f,v,name){
+// The backends look at every value, placed or not.
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit))
+}else{
+keep.push(v)
+}
+}
+f.blocks[b].insts=keep
+}
+fn retarget(mut f:sir.Func,from:Int,to:Int){
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(TJump(x,a))=>{
+if x==from{
+f.blocks[b].term=some(sir.Term.TJump(to,a))
+}
+}
+some(TBranch(c,x,a,y,d))=>{
+let nx=if x==from{to}else{x}
+let ny=if y==from{to}else{y}
+f.blocks[b].term=some(sir.Term.TBranch(c,nx,a,ny,d))
+}
+_=>{}
+}
+}
+}
+/// Whether the program cancels tasks: a lowered function calls what a handle's or a scope's `cancel` does.
+pub fn cancels(funcs:List[sir.Func])->Bool{
+for f in funcs{
+for b in f.blocks{
+for v in b.insts{
+match inst_of(f,v){
+some(ICall(g,_))=>{
+let n=funcs[g].name
+if n=="task.sys_cancel"or n=="task.sys_cancel_scope"{
+return true
+}
+}
+_=>{}
+}
+}
+}
+}
+false
+}
+/// Before the optimizer: keeps the pads of the calls that wait (the program has pads only when it cancels), and in each the defers that do not wait
+/// themselves; every other pad and every mark goes.
+pub fn strip_pads(funcs0:List[sir.Func],mut skipped:List[Int])->List[sir.Func]{
+var funcs=funcs0
+let marked=has_builtin(funcs,"task.sys_unwind_mark")
+if not marked{
+set_has_pads(mut funcs,false)
+return funcs
+}
+let a=analyze(funcs)
+let main_only=main_only_funcs(funcs)
+for i in 0..funcs.len(){
+var f=funcs[i]
+funcs[i]=sir.new_func("",[],types.Ty.TUnit,[])
+for b in 0..f.blocks.len(){
+match pad_branch(f,b){
+some(p)=>{
+var waits_here=false
+var found=false
+for v in f.blocks[p.1].insts{
+if not found{
+match inst_of(f,v){
+some(ICall(_,_))=>{
+found=true
+waits_here=is_point(f,v,a)
+}
+some(ICallIndirect(_,_))=>{
+found=true
+waits_here=is_point(f,v,a)
+}
+some(ix)=>{
+if waits(ix){
+found=true
+waits_here=true
+}
+}
+none=>{}
+}
+}
+}
+if not(a.suspends[i]and waits_here){
+without(mut f,b,"task.sys_unwind_mark")
+f.blocks[b].term=some(sir.Term.TJump(p.1,[]))
+without(mut f,p.1,"task.sys_unwind_end")
+}else{
+// The defers that wait themselves are jumped over. The mark is put back for `transform`.
+let body=reach(f,p.0)
+var starts:List[Int]=[]
+var last=-1
+for x in body{
+for v in f.blocks[x].insts{
+if is_builtin(f,v,"task.sys_seg_begin"){
+starts.push(x)
+}
+if is_builtin(f,v,"task.sys_seg_end"){
+last=x
+}
+}
+}
+starts=starts.sorted()
+var k=starts.len()-1
+while k>=0 and last>=0{
+let s=starts[k]
+let next=if k+1<starts.len(){starts[k+1]}else{last}
+var waiting=false
+for x in s..next{
+for v in f.blocks[x].insts{
+if is_point(f,v,a){
+waiting=true
+}
+}
+}
+if waiting{
+match seg_at(f,s){
+some(at)=>{
+if not main_only[i]{
+skipped.push(at)
+}
+}
+none=>{}
+}
+retarget(mut f,s,next)
+}
+k-=1
+}
+}
+}
+none=>{}
+}
+}
+for b in 0..f.blocks.len(){
+without(mut f,b,"task.sys_seg_begin")
+without(mut f,b,"task.sys_seg_end")
+}
+funcs[i]=f
+}
+let kept=has_builtin(funcs,"task.sys_unwind_mark")
+set_has_pads(mut funcs,kept)
+funcs
+}
+// The functions that only the main task runs: `main`, and what nothing but them calls (no closure or value is made of it, so no spawn can have it).
+// No cancel reaches that task, so a `defer` of one of them that waits is not reported (W0026).
+fn main_only_funcs(funcs:List[sir.Func])->List[Bool]{
+var callers:List[List[Int]]=[]
+var taken:List[Bool]=[]
+for _f in funcs{
+callers.push([])
+taken.push(false)
+}
+for i in 0..funcs.len(){
+for v in 0..funcs[i].values.len(){
+match inst_of(funcs[i],v){
+some(ICall(g,_))=>callers[g].push(i)
+some(IClosure(g,_))=>taken[g]=true
+_=>{}
+}
+}
+}
+var only:List[Bool]=[]
+for f in funcs{
+only.push(f.name=="main")
+}
+var more=true
+while more{
+more=false
+for i in 0..funcs.len(){
+if not only[i]and not taken[i]and not callers[i].is_empty()and callers[i].all(|c|only[c]){
+only[i]=true
+more=true
+}
+}
+}
+only
+}
+fn has_builtin(funcs:List[sir.Func],name:Str)->Bool{
+for f in funcs{
+for b in f.blocks{
+for v in b.insts{
+if is_builtin(f,v,name){
+return true
+}
+}
+}
+}
+false
+}
+// `task.sys_has_pads()` is a constant from here on: the scheduler's part for programs whose cancels run `defer`s is dead code in the others.
+fn set_has_pads(mut funcs:List[sir.Func],has:Bool){
+for i in 0..funcs.len(){
+var found:List[Int]=[]
+for v in 0..funcs[i].values.len(){
+if is_builtin(funcs[i],v,"task.sys_has_pads"){
+found.push(v)
+}
+}
+if not found.is_empty(){
+var f=funcs[i]
+funcs[i]=sir.new_func("",[],types.Ty.TUnit,[])
+for v in found{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KBool(has)))
+}
+funcs[i]=f
+}
+}
+}
+// In a program with pads a cancelled frame is released while other threads run tasks, so the cancel flag is a word of the thread.
+fn thread_flags(mut f:sir.Func){
+for v in 0..f.values.len(){
+match inst_of(f,v){
+some(IBuiltin(n,xs))=>{
+if n=="task.sys_cancel_flag"{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("task.sys_thread_flag",xs))
+}else if n=="task.sys_set_cancel_flag"{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("task.sys_set_thread_flag",xs))
+}
+}
+_=>{}
+}
+}
+}
+// Where the deferred expression whose segment starts in block `b` stands in the program (the marker's argument).
+fn seg_at(f:sir.Func,b:Int)->Opt[Int]{
+for v in f.blocks[b].insts{
+match inst_of(f,v){
+some(IBuiltin(n,xs))=>{
+if n=="task.sys_seg_begin"and xs.len()==1{
+match inst_of(f,xs[0]){
+some(IConst(KInt(at)))=>return some(at)
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+none
+}
+// For each block, the mark block whose pad covers its start (-1: none): from the continuation of a mark branch to the end marker.
+fn covered(f:sir.Func)->List[Int]{
+var at=[-1]*f.blocks.len()
+var changed=true
+while changed{
+changed=false
+for b in 0..f.blocks.len(){
+var cur=at[b]
+for v in f.blocks[b].insts{
+if is_builtin(f,v,"task.sys_unwind_end"){
+cur=-1
+}
+}
+match pad_branch(f,b){
+some(p)=>{
+if at[p.1]!=b{
+at[p.1]=b
+changed=true
+}
+}
+none=>{
+for t in successors_of(f,b){
+if cur>=0 and at[t]!=cur{
+at[t]=cur
+changed=true
+}
+}
+}
+}
+}
+}
+at
+}
+// The pad that a cancel in the wait at `index` of block `block` runs: (mark block, pad), -1 for none.
+fn pad_of(f:sir.Func,cover:List[Int],block:Int,index:Int)->(Int,Int){
+var cur=cover[block]
+for i in 0..index{
+if is_builtin(f,f.blocks[block].insts[i],"task.sys_unwind_end"){
+cur=-1
+}
+}
+if cur<0{
+return(-1,-1)
+}
+match pad_branch(f,cur){
+some(p)=>(cur,p.0)
+none=>(-1,-1)
+}
+}
+// The values from outside the pad that it uses, a drop not counted.
+fn pad_uses(f:sir.Func,pad:Int)->List[Int]{
+let body=reach(f,pad)
+var inside:List[Int]=[]
+for b in body{
+for p in f.blocks[b].params{
+inside.push(p)
+}
+for v in f.blocks[b].insts{
+inside.push(v)
+}
+}
+var out:List[Int]=[]
+for b in body{
+for v in f.blocks[b].insts{
+match inst_of(f,v){
+some(i)=>{
+match i{
+IDrop(_)=>{}
+_=>{
+for u in sir.inst_uses(i){
+if not inside.contains(u)and not out.contains(u){
+out.push(u)
+}
+}
+}
+}
+}
+none=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+for u in sir.term_uses(t){
+if not inside.contains(u)and not out.contains(u){
+out.push(u)
+}
+}
+}
+none=>{}
+}
+}
+out
+}
 // A suspension point: where it is, the values live across it (in increasing order) and what it
 // waits for: 0 the scheduler, 1 a call of `callee`, 2 a closure call.
 struct Point{
@@ -125,6 +495,11 @@ value:Int
 live:List[Int]
 kind:Int
 callee:Int
+// The first block of its unwind pad and the block whose branch marks it (-1: none).
+pad:Int
+mark:Int
+// The live values the pad does not use: a cancel releases them on entry to it.
+loose:List[Int]
 }
 const WAIT=0
 const CALL=1
@@ -138,6 +513,9 @@ callee:Int
 live:Int
 child:types.Ty
 next:types.Ty
+// The frame variant that enters the unwind pad (-1: none), and the types of the live values.
+cut:Int
+tys:List[types.Ty]
 }
 // Types the transform builds.
 struct Types{
@@ -288,6 +666,7 @@ var tests=tests0
 let a=analyze(funcs)
 let n=funcs.len()
 var frames_built=false
+let per_thread=has_builtin(funcs,"task.sys_unwind_mark")
 // The program can cancel tasks: frames get a way to release what they hold.
 var cancelling=false
 for f in funcs{
@@ -308,6 +687,9 @@ _=>{}
 }
 }
 if not a.suspends.any(|s|s)and not frames_built{
+for i in 0..funcs.len(){
+scrub(mut funcs[i])
+}
 return(funcs,cx,main,tests)
 }
 let next=match cx.adt_by_name.get("task.Next"){
@@ -408,6 +790,26 @@ next_id+=1
 }
 }
 }
+for i in 0..n{
+if not a.suspends[i]{
+var f=funcs[i]
+funcs[i]=sir.new_func("",[],types.Ty.TUnit,[])
+for b in 0..f.blocks.len(){
+match pad_branch(f,b){
+some(p)=>{
+without(mut f,b,"task.sys_unwind_mark")
+f.blocks[b].term=some(sir.Term.TJump(p.1,[]))
+}
+none=>{}
+}
+without(mut f,b,"task.sys_unwind_end")
+}
+for b in 0..f.blocks.len(){
+without(mut f,b,"task.sys_unwind_mark")
+}
+funcs[i]=f
+}
+}
 // Parameters and modes before the functions become resume functions.
 let origs:List[(List[types.Ty],List[Bool])]=funcs.map(|f|(f.params,f.borrowed))
 // Frames: every suspending function becomes its resume function.
@@ -479,10 +881,29 @@ tests[j]=(tests[j].0,wrappers[k],tests[j].2)
 }
 for i in 0..n{
 if cancel_fns[i]>=0{
-funcs.push(cancel_fn(ty,i,cancel_info[i],cancel_fns,funcs[i].name,funcs[i].pos))
+funcs.push(cancel_fn(ty,i,i,cancel_info[i],cancel_fns,funcs[i].name,funcs[i].pos))
+}
+}
+for i in 0..funcs.len(){
+scrub(mut funcs[i])
+if per_thread{
+thread_flags(mut funcs[i])
 }
 }
 (funcs,cx,main,tests)
+}
+// No marker outlives this pass, placed in a block or not (the backends look at every value).
+fn scrub(mut f:sir.Func){
+for v in 0..f.values.len(){
+match inst_of(f,v){
+some(IBuiltin(n,_))=>{
+if n=="task.sys_unwind_mark"or n=="task.sys_unwind_end"or n=="task.sys_seg_begin"or n=="task.sys_seg_end"or n=="task.sys_abandoned"{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit))
+}
+}
+_=>{}
+}
+}
 }
 // A SIMD vector does not sit inside a value, so it never sits in a frame: what crosses one (a value alive
 // while a call waits, a parameter or the result of a waiting function) crosses it as its lanes (6.3b4b).
@@ -596,36 +1017,158 @@ let at=f.values[v].at
 for p in held{
 let _d=push_at(mut f,b,sir.Inst.IDrop(p),ty.unit,at)
 }
+if is_builtin(f,v,"task.sys_abandoned"){
+without(mut f,b,"task.sys_abandoned")
+// Variant `gone`: after `done`, `start` and the points (their number is set below).
+let d=push_at(mut f,b,sir.Inst.IVariant(ty.frames[me],-1,[]),frame,at)
+f.blocks[b].term=some(sir.Term.TReturn(d))
+}else{
 let out=flatten(mut f,b,[v],at)
 let d=push_at(mut f,b,sir.Inst.IVariant(ty.frames[me],0,out),frame,at)
 f.blocks[b].term=some(sir.Term.TReturn(d))
+}
 }
 _=>{}
 }
 }
 split_vectors(mut f,a)
-var at:List[(Int,Int)]=[]
-var kinds:List[(Int,Int)]=[]
+// A value that only a pad uses (a variable assigned again after the wait) is kept for it across the call.
+var cover=covered(f)
+var extra:List[(Int,Int,Int)]=[]
+let first=points_of(f,a)
+let first_lives=live_across(f,first.map(|p|(p.0,p.1)))
+for i in 0..first.len(){
+let pb=pad_of(f,cover,first[i].0,first[i].1)
+if pb.1>=0{
+for u in pad_uses(f,pb.1){
+if heap(cx,f,u)and not first_lives[i].contains(u){
+extra.push((f.blocks[first[i].0].insts[first[i].1],pb.0,u))
+}
+}
+}
+}
+for e in extra{
+let _d=push_at(mut f,e.1,sir.Inst.IDup(e.2),ty.unit,0)
 for b in 0..f.blocks.len(){
+match f.blocks[b].insts.index_of(e.0){
+some(k)=>{
 let insts=f.blocks[b].insts
-for k in 0..insts.len(){
-let v=insts[k]
-if is_point(f,v,a){
-at.push((b,k))
-kinds.push(match inst_of(f,v){
+f.blocks[b].insts=insts.take(k+1)
+let _x=push_at(mut f,b,sir.Inst.IDrop(e.2),ty.unit,0)
+for x in insts.drop(k+1){
+f.blocks[b].insts.push(x)
+}
+}
+none=>{}
+}
+}
+}
+let found=points_of(f,a)
+let lives=live_across(f,found.map(|p|(p.0,p.1)))
+cover=covered(f)
+var out:List[Point]=[]
+for i in 0..found.len(){
+let pt=found[i]
+let v=f.blocks[pt.0].insts[pt.1]
+let kind=match inst_of(f,v){
 some(ICall(g,_))=>(CALL,g)
 some(ICallIndirect(_,_))=>(INDIRECT,-1)
 _=>(WAIT,-1)
-})
+}
+let pb=pad_of(f,cover,pt.0,pt.1)
+var live=lives[i]
+if pb.1>=0{
+for u in pad_uses(f,pb.1){
+if not live.contains(u){
+live.push(u)
+}
+}
+live=live.sorted()
+}
+// The pad is shared by every wait it covers, and what each holds differs (a call inlined under it keeps values of its own across the
+// wait): the pad releases only what it uses, a cancel the rest on the way to it.
+var loose:List[Int]=[]
+if pb.1>=0{
+let used=pad_uses(f,pb.1)
+for u in live{
+if heap(cx,f,u)and not used.contains(u){
+loose.push(u)
 }
 }
 }
-let lives=live_across(f,at)
-var out:List[Point]=[]
-for i in 0..at.len(){
-out.push(Point{block:at[i].0,index:at[i].1,value:f.blocks[at[i].0].insts[at[i].1],live:lives[i],kind:kinds[i].0,callee:kinds[i].1})
+out.push(Point{block:pt.0,index:pt.1,value:v,live:live,kind:kind.0,callee:kind.1,pad:pb.1,mark:pb.0,loose:loose})
+}
+// A pad drops only what it uses: what else the counts make it drop was given to the call, never made, or is released on the way to it (`loose`).
+for p in out{
+if p.pad>=0{
+let used=pad_uses(f,p.pad)
+let body=reach(f,p.pad)
+var inside:List[Int]=[]
+for b in body{
+for x in f.blocks[b].insts{
+inside.push(x)
+}
+}
+for b in body{
+var keep:List[Int]=[]
+for x in f.blocks[b].insts{
+let gone=match inst_of(f,x){
+some(IDrop(u))=>not inside.contains(u)and not used.contains(u)
+_=>false
+}
+if not gone{
+keep.push(x)
+}
+}
+f.blocks[b].insts=keep
+}
+}
+}
+// The marks have done their work: each branch goes on to the call, and a pad is entered only from the frame.
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(TBranch(c,_,_,y,ya))=>{
+if is_builtin(f,c,"task.sys_unwind_mark"){
+f.blocks[b].term=some(sir.Term.TJump(y,ya))
+}
+}
+_=>{}
+}
+without(mut f,b,"task.sys_unwind_end")
+}
+// (the optimizer may have moved a mark out of the block of its branch)
+for b in 0..f.blocks.len(){
+without(mut f,b,"task.sys_unwind_mark")
+}
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(TReturn(r))=>{
+match f.values[r].def{
+DInst(IVariant(a2,k,xs))=>{
+if k<0{
+f.values[r].def=sir.ValueDef.DInst(sir.Inst.IVariant(a2,2+out.len(),xs))
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
 }
 out
+}
+// The suspension points of `f`, in order.
+fn points_of(f:sir.Func,a:Analysis)->List[(Int,Int)]{
+var at:List[(Int,Int)]=[]
+for b in 0..f.blocks.len(){
+let insts=f.blocks[b].insts
+for k in 0..insts.len(){
+if is_point(f,insts[k],a){
+at.push((b,k))
+}
+}
+}
+at
 }
 fn field(t:types.Ty)->types.FieldDef{
 types.FieldDef{name:"",ty:t,public:true}
@@ -648,6 +1191,14 @@ fields.push(field(frame_ty(ty,p.callee)))
 fields.push(field(erased(ty,f.values[p.value].ty)))
 }
 variants.push(types.VariantDef{name:"at{k}",fields:fields,named:false})
+}
+if points.any(|p|p.pad>=0){
+variants.push(types.VariantDef{name:"gone",fields:[],named:false})
+for k in 0..points.len(){
+if points[k].pad>=0{
+variants.push(types.VariantDef{name:"cut{k}",fields:points[k].live.map(|v|field(f.values[v].ty)),named:false})
+}
+}
 }
 cx.adts[ty.frames[me]].kind=types.AdtKind.EnumKind(variants)
 }
@@ -704,6 +1255,16 @@ var targets:List[(Int,Int)]=[(1,start)]
 for k in 0..cases.len(){
 targets.push((2+k,cases[k]))
 }
+var cut_cases:List[(Int,Int)]=[]
+var cut_at=3+points.len()
+for k in 0..points.len(){
+if points[k].pad>=0{
+let c=f.new_block()
+targets.push((cut_at,c))
+cut_cases.push((k,c))
+cut_at+=1
+}
+}
 f.blocks[dispatch].term=some(sir.Term.TSwitch(tag,targets,dead))
 // Split the blocks at their points. Each point gets its new definitions of the live values.
 var defs:List[(Int,Int,Int)]=[]
@@ -727,7 +1288,30 @@ base[p.block]=p.index+1
 let term=f.blocks[cb].term
 f.blocks[cb].term=none
 let live_tys=p.live.map(|v|f.values[v].ty)
-cancels.push(Cancel{state:state,kind:p.kind,callee:p.callee,live:p.live.len(),child:types.Ty.TUnit,next:types.Ty.TUnit})
+var cut=-1
+var cv=3+points.len()
+for c in cut_cases{
+if c.0==k{
+cut=cv
+let entry=f.new_block()
+var again:List[Int]=[]
+for j in 0..live_tys.len(){
+again.push(push_at(mut f,c.1,sir.Inst.ITakeVariantField(fr,cv,j),live_tys[j],0))
+}
+f.blocks[c.1].term=some(sir.Term.TJump(entry,again))
+for j in 0..live_tys.len(){
+let d=f.add_param(entry,live_tys[j])
+defs.push((p.live[j],entry,d))
+if p.loose.contains(p.live[j]){
+let _x=push_at(mut f,entry,sir.Inst.IDrop(d),ty.unit,0)
+}
+}
+// (the pad's block is one later than in the old function)
+f.blocks[entry].term=some(sir.Term.TJump(p.pad+1,[]))
+}
+cv+=1
+}
+cancels.push(Cancel{state:state,kind:p.kind,callee:p.callee,live:p.live.len(),child:types.Ty.TUnit,next:types.Ty.TUnit,cut:cut,tys:live_tys})
 // The reloading block of the point.
 let case=cases[k]
 var reloaded:List[Int]=[]
@@ -1264,7 +1848,7 @@ br.1
 }
 // `g$cancel(frame)`: releases a suspended frame of `g` (taking it): the frames it waits for first, a
 // closure frame by calling it while this thread is cancelling.
-fn cancel_fn(ty:Types,g:Int,info:List[Cancel],cancel:List[Int],name:Str,pos:Int)->sir.Func{
+fn cancel_fn(ty:Types,g:Int,resume_fn:Int,info:List[Cancel],cancel:List[Int],name:Str,pos:Int)->sir.Func{
 let frame=frame_ty(ty,g)
 var f=helper("{name}$cancel",[frame],ty.unit,pos)
 f.borrowed=[false]
@@ -1276,19 +1860,45 @@ let u0=push_at(mut f,plain,sir.Inst.IConst(sir.Const.KUnit),ty.unit,0)
 f.blocks[plain].term=some(sir.Term.TReturn(u0))
 var arms:List[(Int,Int)]=[]
 for c in info{
-if c.kind==WAIT{
+if c.kind==WAIT and c.cut<0{
 continue
 }
 let b=f.new_block()
 arms.push((c.state,b))
-let child=push_at(mut f,b,sir.Inst.IVariantField(fr,c.state,c.live),c.child,0)
+var live:List[Int]=[]
+var child=-1
+if c.cut>=0{
+for j in 0..c.live{
+live.push(push_at(mut f,b,sir.Inst.ITakeVariantField(fr,c.state,j),c.tys[j],0))
+}
+if c.kind!=WAIT{
+child=push_at(mut f,b,sir.Inst.ITakeVariantField(fr,c.state,c.live),c.child,0)
+}
+}else{
+child=push_at(mut f,b,sir.Inst.IVariantField(fr,c.state,c.live),c.child,0)
+}
+var cut=-1
+if c.cut>=0{
+cut=push_at(mut f,b,sir.Inst.IReuse(fr,ty.frames[g],c.cut,live),frame,0)
+}else{
 let _d1=push_at(mut f,b,sir.Inst.IDrop(fr),ty.unit,0)
+}
+// The callee first: its defers run before the caller's.
 if c.kind==CALL{
 let _c1=push_at(mut f,b,sir.Inst.ICall(cancel[c.callee],[child]),ty.unit,0)
-}else{
+}else if c.kind==INDIRECT{
 let r=push_at(mut f,b,sir.Inst.ICallIndirect(child,[]),c.next,0)
 let _d2=push_at(mut f,b,sir.Inst.IDrop(r),ty.unit,0)
 let _d3=push_at(mut f,b,sir.Inst.IDrop(child),ty.unit,0)
+}
+if cut>=0{
+// The pad runs with the flag clear: what it calls must run, not unwind.
+let was=push_at(mut f,b,sir.Inst.IBuiltin("task.sys_cancel_flag",[]),int_ty(),0)
+let zero=push_at(mut f,b,sir.Inst.IConst(sir.Const.KInt(0)),int_ty(),0)
+let _s0=push_at(mut f,b,sir.Inst.IBuiltin("task.sys_set_cancel_flag",[zero]),ty.unit,0)
+let out=push_at(mut f,b,sir.Inst.ICall(resume_fn,[cut]),frame,0)
+let _d4=push_at(mut f,b,sir.Inst.IDrop(out),ty.unit,0)
+let _s1=push_at(mut f,b,sir.Inst.IBuiltin("task.sys_set_cancel_flag",[was]),ty.unit,0)
 }
 let u=push_at(mut f,b,sir.Inst.IConst(sir.Const.KUnit),ty.unit,0)
 f.blocks[b].term=some(sir.Term.TReturn(u))
