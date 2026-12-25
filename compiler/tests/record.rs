@@ -215,7 +215,7 @@ fn tasks_channels_threads_and_par_map_replay_in_the_recorded_order() {
 const SLEEPER: &str = r#"use std.env
 use std.time
 fn main() {
-    let n = env.get("REC_MS").unwrap_or("5").int()
+    let n = env.get("REC_MS").unwrap_or("5").int_or(5)
     time.sleep(time.Duration.from_millis(n))
     print("slept {n}")
 }
