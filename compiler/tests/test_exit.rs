@@ -75,8 +75,13 @@ fn proc_exit_inside_a_test_fails_that_test() {
     }
     // A built test program ends for good; the run of it is a failure all the same.
     let (out, status) = siq(&dir, &["test", "t.sq", "--sim", "--native"]);
-    assert_eq!(status, 1, "{out}");
-    assert!(out.contains("0 passed, 6 failed"), "{out}");
+    if cfg!(target_arch = "x86_64") {
+        assert_eq!(status, 1, "{out}");
+        assert!(out.contains("0 passed, 6 failed"), "{out}");
+    } else {
+        // `task.supervise` in a native program is `--contain-traps`, which is x86-64 only.
+        assert!(status == 2 && out.contains("E0526"), "{out}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
