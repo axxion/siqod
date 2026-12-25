@@ -38,6 +38,15 @@ const PURE: &str = "pub fn one() -> Int {\n    1\n}\n";
 const WITH_FS: &str = "pub fn one() -> Int {\n    1\n}\n\npub fn there() -> Bool !fs {\n    fs.exists(\"x\")\n}\n";
 
 fn publish(pkg: &Path, reg: &Path) -> Out {
+    // `publish` runs `siq check`, which needs the dependencies fetched; the manifest that is published stays as written.
+    let manifest = std::fs::read_to_string(pkg.join("siq.toml")).unwrap();
+    for line in manifest.split("[deps]").nth(1).unwrap_or("").lines() {
+        if let Some((name, req)) = line.split_once(" = \"") {
+            let wanted = format!("{name}@{}", req.trim_end_matches('"'));
+            siq(pkg, &["add", &wanted, "--registry", reg.to_str().unwrap(), "--accept-caps"]);
+            std::fs::write(pkg.join("siq.toml"), &manifest).unwrap();
+        }
+    }
     siq(pkg, &["pkg", "publish", "--registry", reg.to_str().unwrap()])
 }
 

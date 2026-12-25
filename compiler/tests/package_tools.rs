@@ -204,6 +204,32 @@ fn semver_asks_for_a_major_version_only_where_a_caller_or_implementor_may_fail()
 }
 
 #[test]
+fn publish_refuses_a_package_that_does_not_check() {
+    let dir = common::scratch("publish-check");
+    let pkg = dir.join("lib");
+    let reg = dir.join("reg");
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    std::fs::write(pkg.join("siq.toml"), "[package]\nname = \"shoplib\"\nversion = \"1.0.0\"\nedition = \"2027\"\n").unwrap();
+    let publish = || common::siq_in(&pkg, &["pkg", "publish", "--registry", reg.to_str().unwrap()]);
+    let good = "pub fn f(a: Int) -> Int {\n    a\n}\n";
+    let bad = "pub fn f(a: Str) -> Int {\n    a.nope()\n}\n";
+    // With and without a `main.sq` beside the library.
+    for main in [false, true] {
+        if main {
+            std::fs::write(pkg.join("src/main.sq"), "fn main() {\n    print(1)\n}\n").unwrap();
+        }
+        std::fs::write(pkg.join("src/lib.sq"), bad).unwrap();
+        let o = publish();
+        assert_ne!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        assert!(o.stderr.contains("nothing was published"), "{}", o.stderr);
+        assert!(!reg.join("index").exists(), "the registry was written");
+    }
+    std::fs::write(pkg.join("src/lib.sq"), good).unwrap();
+    let o = publish();
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+}
+
+#[test]
 fn a_struct_of_another_module_is_taken_apart() {
     let shapes = "pub struct Line {\n    pub name: Str\n    pub cents: Int\n}\n";
     let main = "use pkg.shapes as b\n\nfn main() {\n    let l = b.Line{name: \"tea\", cents: 2}\n    let b.Line{name, cents} = l\n    match l {\n        b.Line{cents: c, ..} => print(\"{name} {cents + c}\")\n    }\n}\n";
