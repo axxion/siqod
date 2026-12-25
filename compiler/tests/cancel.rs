@@ -103,6 +103,21 @@ fn a_cancelled_task_runs_the_defers_that_cannot_wait() {
     }
 }
 
+/// A cancel finds a task running inside the cancelled one: the scope waits for that step to end, so the task takes and writes nothing after it; one started
+/// after the cancel, in the step it found running, is cancelled too. Before, the scope ended at once and a later `recv` of the program found its value gone.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn a_scope_ends_only_after_the_tasks_inside_a_cancelled_one() {
+    let exe = common::build_exe("running_child", &program("running_child"), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    for threads in ["1", "4", "8"] {
+        let mut c = Command::new(&exe);
+        c.env("SIQ_THREADS", threads);
+        let o = common::run_limited(c, 120);
+        assert_eq!((o.status, lf(&o.stdout).as_str(), o.stderr.as_str()), (0, "got 3\nended\n", ""), "{threads} threads");
+    }
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}
+
 /// The programs of 9.632 and how many variants each has (the numbers `0..n` are its argument). `race_supervised` needs `--contain-traps`: x86-64 Windows and Linux only.
 const RACES: [(&str, usize); 2] = [("race_variants", 15), ("race_supervised", 2)];
 

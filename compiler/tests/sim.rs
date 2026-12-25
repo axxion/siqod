@@ -635,13 +635,13 @@ fn race_mutations() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     let nodetach = ("t=task.sys_detach(own t,next)\nlet drop=t.drop[next]", "let drop=t.drop[next]");
     let nosenders = ("let sfirst=st.senders[c]\nlet sh=task.sys_unlink(mut st,sfirst,id)\nst.senders[c]=sh\n", "");
     let gap1 = ("t.result[next]=0\nif r>0{\ndrop(r,task.Turn.Step)", "t.result[next]=0\ntask.sys_put(own t)\nif r>0{\ndrop(r,task.Turn.Step)");
-    let gap2 = ("release(result,task.Turn.Step)\n}\nt=task.sys_finish(own t,next,false)", "release(result,task.Turn.Step)\n}\nt=task.sys_state()\nt=task.sys_finish(own t,next,false)");
+    let gap2 = ("release(result,task.Turn.Step)\n}\nt=task.sys_finish_cancelled(own t,next)", "release(result,task.Turn.Step)\n}\nt=task.sys_state()\nt=task.sys_finish_cancelled(own t,next)");
     let twohold = (
         "if st.count[channel]+st.held[channel]<st.cap[channel]{\nst.held[channel]+=1\ntask.sys_put(own st)\nreturn true\n}",
         "if st.count[channel]<st.cap[channel]{\ntask.sys_put(own st)\nreturn false\n}",
     );
     // The step that ends is no longer counted as running when its frame is released outside the scheduler: no false deadlock, only the shared cancel flag.
-    let flag2 = ("release(result,task.Turn.Step)\n}\nt=task.sys_finish(own t,next,false)", "release(result,task.Turn.Step)\n}\nt=task.sys_state()\nt.running-=1\nt=task.sys_finish(own t,next,false)");
+    let flag2 = ("release(result,task.Turn.Step)\n}\nt=task.sys_finish_cancelled(own t,next)", "release(result,task.Turn.Step)\n}\nt=task.sys_state()\nt.running-=1\nt=task.sys_finish_cancelled(own t,next)");
     let flag3 = ("t.running-=1\nt.active[next]=false", "if not t.cancelled[next]{\nt.running-=1\n}\nt.active[next]=false");
     // Without the place at the cancel flag only the false deadlock of the release outside the scheduler is left.
     let norace = (
