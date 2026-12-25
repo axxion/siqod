@@ -1,6 +1,6 @@
 # Topic: contracts
 
-`requires` and `ensures` on a function, `invariant` on a struct. A contract is a test that runs with the program; it must be pure (`E0442`). The compiler also tries to **prove** each one: a proved contract has no test in the code, a **disproved** one is an error with the values that break it, the rest stay run-time tests. What the program does never changes: only tests that cannot fail are taken out.
+`requires`/`ensures` on a function, `invariant` on a struct. A contract is a run-time test (a failing comparison shows `left:`/`right:`, like `assert`), pure (`E0442`). The compiler tries to **prove** each one: a proved contract has no test in the code, a **disproved** one is an error with breaking values, the rest stay run-time tests. Behaviour never changes: only tests that cannot fail are taken out.
 
 ```siqod
 fn clamp(x: Int, lo: Int, hi: Int) -> Int

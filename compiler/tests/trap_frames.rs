@@ -166,3 +166,16 @@ fn out_of_memory_names_the_function_that_grew_the_list() {
         assert_eq!(err.trim_end(), want, "{flags:?}");
     }
 }
+
+/// 9.1077: a failing contract says the values of the two sides like `assert`, a `Secret` inside them never; the interpreter and
+/// both builds say the same.
+#[test]
+fn a_failing_contract_says_both_sides() {
+    let src = "use std.secret\n@derive(Show)\nstruct Key {\n    name: Str\n    value: secret.Secret[Str]\n}\nimpl Eq for Key {\n    fn eq(self, o: Key) -> Bool {\n        self.name == o.name\n    }\n}\nfn same(a: Key, b: Key) -> Int\nrequires a == b\n{\n    1\n}\npub fn main() {\n    let v = [\"a\", \"b\"]\n    print(same(Key { name: v[0], value: secret.Secret.new(\"hunter2\") }, Key { name: v[1], value: secret.Secret.new(\"hunter3\") }))\n}\n";
+    for (i, flags) in BOTH.iter().enumerate() {
+        let exe = common::build_exe(&format!("sides_{i}"), src, flags).unwrap_or_else(|e| panic!("does not build:\n{e}"));
+        let err = common::text(&common::run_exe(&exe, &[]).stderr).replace("\r\n", "\n");
+        let want = format!("error: requires #1 of `same` failed\n  left: Key {{ name: \"a\", value: <redacted> }}\n  right: Key {{ name: \"b\", value: <redacted> }}\n  in same at sides_{i}.sq:13\n  in main at sides_{i}.sq:19");
+        assert_eq!(err.trim_end(), want, "{flags:?}");
+    }
+}

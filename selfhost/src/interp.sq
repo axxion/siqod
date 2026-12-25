@@ -823,6 +823,8 @@ pub frames:List[Str]
 // Where each of the `frames` was running when the trap passed through it: the program position (`ValueData.at`) of the call or
 // trap, 0 when it has none (library code); one entry for each of `frames`, or fewer (a trace brought from a task has names only).
 pub frame_at:List[Int]
+// The file and line of a failure that `task.sys_rethrow` raises again (`("", 0)` otherwise): its own trace holds names only.
+pub kept_at:(Str,Int)
 // The position the trap left the function it is leaving at (`call` takes it into `frame_at`).
 err_at:Int
 // The position of the last trap in a function that traces hide (a test body): `trace` has no frame for it, `place` names it.
@@ -892,11 +894,11 @@ funcs.map(|f|f.name.starts_with("task.start")or f.name.starts_with("task.Scope.s
 const TRACE_EDGE=10
 pub const COV_SIZE=65536
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,tick_at:-1,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,spawners:spawners_of(funcs),global:0,cancel_flag:0,slots:0,boxes:[Rv.RUnit],free_boxes:[],contained:0,held:[],cells:[],locked:[],user_locks:[],fakes:[0,0,0,0,0,0,0,0],order:lockorder.new(),keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,tick_at:-1,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,kept_at:("",0),spawners:spawners_of(funcs),global:0,cancel_flag:0,slots:0,boxes:[Rv.RUnit],free_boxes:[],contained:0,held:[],cells:[],locked:[],user_locks:[],fakes:[0,0,0,0,0,0,0,0],order:lockorder.new(),keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,tick_at:-1,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:false,host:host,frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,spawners:spawners_of(funcs),global:0,cancel_flag:0,slots:0,boxes:[Rv.RUnit],free_boxes:[],contained:0,held:[],cells:[],locked:[],user_locks:[],fakes:[0,0,0,0,0,0,0,0],order:lockorder.new(),keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,tick_at:-1,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:false,host:host,frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,kept_at:("",0),spawners:spawners_of(funcs),global:0,cancel_flag:0,slots:0,boxes:[Rv.RUnit],free_boxes:[],contained:0,held:[],cells:[],locked:[],user_locks:[],fakes:[0,0,0,0,0,0,0,0],order:lockorder.new(),keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -3466,8 +3468,10 @@ return self.call_closure(a[0],own[a[1],a[2]])
 // A task under `task.supervise`: its trap is kept as a value (a boxed `(message, where, trace)` in the result, `-2 - word`).
 let saved=self.frames
 let saved_at=self.frame_at
+let saved_kept=self.kept_at
 self.frames=[]
 self.frame_at=[]
+self.kept_at=("",0)
 let mark=self.held.len()
 let locks=self.user_locks.len()
 self.contained+=1
@@ -3477,6 +3481,7 @@ match r{
 ok(x)=>{
 self.frames=saved
 self.frame_at=saved_at
+self.kept_at=saved_kept
 ok(x)
 }
 err(msg)=>{
@@ -3513,9 +3518,17 @@ if self.spawn_now!=0 and not self.spawn_frame(false).is_empty(){
 trace.push(Rv.RStr(self.funcs[self.spawn_now>>32].name))
 }
 let at=if self.frames.is_empty(){""}else{self.frames[0]}
-let w=int_arg(self.task_op("task.sys_box",own[Rv.RAgg([Rv.RStr(msg),Rv.RStr(at),Rv.RList(trace)])])?)?
+var spot=self.kept_at
+if spot.1==0 and not self.frame_at.is_empty(){
+let parts=self.place(self.frame_at[0]).split(":")
+if parts.len()==3{
+spot=(parts[0],parts[1].parse_int().unwrap_or(0))
+}
+}
+let w=int_arg(self.task_op("task.sys_box",own[Rv.RAgg([Rv.RStr(msg),Rv.RStr(at),Rv.RList(trace),Rv.RStr(spot.0),Rv.RInt(spot.1)])])?)?
 self.frames=saved
 self.frame_at=saved_at
+self.kept_at=saved_kept
 ok(Rv.RInt(-2-w))
 }
 }
@@ -3542,6 +3555,10 @@ _=>{}
 }
 self.frames=trace
 self.frame_at=[]
+match(xs[3],xs[4]){
+(RStr(file),RInt(line))=>self.kept_at=(file,line)
+_=>{}
+}
 // The names are those of the task that failed, with its spawn: the joiner's own spawn does not belong below them.
 self.spawn_now=0
 match xs[0]{
