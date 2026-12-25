@@ -2,7 +2,7 @@
 
 `with v { .. }` and `with x = v { .. }` call `v.exit()` (trait `Scope`: `fn exit(mut self)`) on every way out of the block: its end, `return`, `break`, `continue`, `?`. A trap runs no `exit`, and a cancelled task runs only the ones that cannot wait (W0026). Write `impl Scope for T` for a type of yours.
 
-`with x = make() { .. }` ends `x` itself. `with v { .. }` ends a copy of `v` taken at the start: the same resource for a handle. A value that changes as it is used keeps what it was then, so what `reload.Plugin`, `asset_fs.Watcher` or `asset_fs.Notifier` makes inside such a block may stay until the program ends: write `with x = v { }` and use `x`.
+`with x = make() { .. }` ends `x` itself. `with v { .. }` ends a copy of `v` taken at the start: the same resource for a handle. A value that changes as it is used keeps what it was then, so what `reload.Plugin`, `asset_fs.Watcher` or `asset_fs.Notifier` makes inside such a block may stay until the program ends: write `with x = v { }` and use `x`. After the block a closed `asset_fs.Notifier` is not active and reports nothing, and a closed `ffi.Lib` (a `reload.Plugin`'s too) gives no symbol.
 
 ## What leaving the block does
 
