@@ -15,6 +15,7 @@ use pkg.coro
 use pkg.ctfe
 use pkg.diag
 use pkg.effects
+use pkg.interp
 use pkg.invsites
 use pkg.bounds
 use pkg.lostwrite
@@ -8803,6 +8804,14 @@ if not mistyped.is_empty(){
 all=all.filter(|f|f.code!="W0001"or not mistyped.contains(f.lo))
 }
 tm.lap(timing.EFFECTS)
+// The constants: each is computed where it is read, so one that cannot be computed is told here, read or not.
+if not diag.has_errors(all)and not diag.has_errors(performed.found){
+let consts=check_constants(ck,items,src)
+for f in consts.0{
+all.push(f)
+}
+ck.cx.open_consts=consts.1
+}
 // The contracts first: a proved one has no test, so `!nopanic` (`bounds.sq`) does not count it.
 let cr=contracts.analyze_proofs(ck,items.len(),verify)
 // An `ensures` without the result is all a function without an effect can get wrong; one with an effect may mean that.
@@ -8901,6 +8910,125 @@ ck.cx.const_methods=Set.new()
 ck.cx.impl_fn_dup=Set.new()
 ck.cx.bypass_memo=Shared.new(Map.new())
 ok(Checked{ck:ck,items:items,found:mine,combined:linked.text,bounded:bc.1,contracts:cv,proofs:proofs})
+}
+// Steps the check gives the initialiser of one constant, and calls it may be deep.
+const CONST_FUEL=2000000
+const CONST_DEPTH=1000
+// Whether computing `e` can do nothing but give a value: literals, and lists and tuples of them.
+fn plain_value(e:ast.Expr)->Bool{
+match e.kind{
+IntLit(_)|FloatLit(_)|CharLit(_)|BoolLit(_)|Unit=>true
+Unary{expr,..}=>match expr.kind{
+IntLit(_)|FloatLit(_)|BoolLit(_)=>true
+_=>false
+}
+StrLit(parts)=>parts.all(|p|match p{
+PartText(_)=>true
+PartExpr(_)=>false
+})
+TupleLit(es)=>es.all(|x|plain_value(x))
+ListLit(es)=>es.all(|x|plain_value(x))
+_=>false
+}
+}
+// The functions that `f` calls or takes as values.
+fn callees(f:sir.Func)->List[Int]{
+var out:List[Int]=[]
+for v in f.values{
+match v.def{
+DInst(ICall(g,_))=>out.push(g)
+DInst(IClosure(g,_))=>out.push(g)
+_=>{}
+}
+}
+out
+}
+// Every function reached from `from` by at least one call.
+fn reached(funcs:List[sir.Func],from:Int)->Set[Int]{
+var seen:Set[Int]=Set.new()
+var stack=callees(funcs[from])
+loop{
+let g=match stack.pop(){
+some(g)=>g
+none=>break
+}
+if seen.insert(g){
+stack=stack+callees(funcs[g])
+}
+}
+seen
+}
+// The initialisers of the constants of the program and its packages run on the interpreter (O4 and O5 of `docs/semantics.md`): what is wrong with those
+// that trap, at the constant that does and not at the ones that read it, and the names of those that could not be run to their end.
+fn check_constants(ck:typeck.Ck,items:List[ast.Item],src:Str)->(List[diag.Diag],List[Str]){
+var found:List[diag.Diag]=[]
+var open:List[Str]=[]
+var todo:List[(ast.ConstDecl,Int)]=[]
+var lw=new_lw(ck)
+lw.src=src
+for item in items{
+match item.kind{
+Const(c)=>if ast.item_pkg(item)!="std"and not plain_value(c.value){
+match lw.const_fn(c.name.name){
+some(id)=>todo.push((c,id))
+none=>{}
+}
+}
+_=>{}
+}
+}
+if todo.is_empty(){
+return(found,open)
+}
+lw.lower_requested()
+lw.dyn_finish()
+if lw.too_deep_at>=0{
+return(found,todo.map(|t|t.0.name.name))
+}
+var it=interp.new_interp(lw.funcs,lw.ck.cx)
+it.max_depth=CONST_DEPTH
+var failed:List[(ast.ConstDecl,Int,Str)]=[]
+for t in todo{
+it.fuel=CONST_FUEL
+match it.call(t.1,own[]){
+ok(_)=>{}
+err(msg)=>failed.push((t.0,t.1,msg))
+}
+}
+let reach=failed.map(|t|reached(lw.funcs,t.1))
+var told:List[Int]=[]
+for k in 0..failed.len(){
+let c=failed[k].0
+let id=failed[k].1
+let msg=failed[k].2
+let circle=0..failed.len()
+let same=circle.filter(|j|reach[k].contains(failed[j].1)and reach[j].contains(id))
+if msg.starts_with("stack overflow")and same.contains(k){
+if not same.any(|j|told.contains(j)){
+told.push(k)
+var d=diag.error("E0444",c.name.span.lo,c.name.span.hi,"constant `{c.name.name}` depends on itself")
+if same.len()>1{
+d.note("through {same.filter(|j|j!=k).map(|j|"`{failed[j].0.name.name}`").join(", ")}")
+}
+found.push(d)
+}
+continue
+}
+// It fails because it reads one that does, which is told on its own.
+if circle.any(|j|j!=k and reach[k].contains(failed[j].1)){
+open.push(c.name.name)
+continue
+}
+if msg.starts_with("stack overflow")or msg.contains("budget")or msg.contains("is not available"){
+open.push(c.name.name)
+continue
+}
+found.push(match c.value.kind{
+Comptime(_)=>diag.error("E0444",c.value.span.lo,c.value.span.hi,"`comptime` evaluation failed: {msg}")
+_=>diag.error("E0444",c.value.span.lo,c.value.span.hi,"constant `{c.name.name}` cannot be computed: {msg}")
+})
+}
+(found,open)
 }
 /// The program lowered and optimized as a build does it (all passes, `comptime` evaluated), and the proof of `noalloc.sq` over the functions that
 /// say `!noalloc`.
