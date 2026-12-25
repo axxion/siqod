@@ -825,3 +825,11 @@ fn siq_test_reports_two_orders_of_the_same_locks() {
         assert!(!o.stdout.contains("is fine\":"), "{args:?}: {}", o.stdout);
     }
 }
+
+/// A connection is a stream: a program that reads a length and then that many bytes passes every seed (refused and timed-out connects and
+/// partitions end it with an error, never with other bytes).
+#[test]
+fn a_length_prefixed_message_over_a_simulated_connection_is_whole_or_an_error() {
+    let out = siq_in(&trace_dir(), &["test", "stream.sq", "--sim"]);
+    assert_eq!(out.status, 0, "{}{}", out.stdout, out.stderr);
+}
