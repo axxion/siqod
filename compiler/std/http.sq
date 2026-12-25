@@ -108,13 +108,15 @@ http.once_within("POST",target,[("Content-Type",http.kind_of(body))],body.to_byt
 pub fn send_within(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes,ms:Int)->Res[http.Response,http.Err]!net{
 http.once_within(method,target,headers,body,ms)
 }
+/// The most bytes of a response body a client takes unless `Client.max_body` says otherwise: 256 MiB.
+pub const MAX_BODY:Int=268435456
 /// The time a client waits by default for a connection or for each read or write, in milliseconds (`Client.timeout`; 0 there means no limit).
 pub const TIMEOUT:Int=30000
 fn once(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
 http.once_within(method,target,headers,body,http.TIMEOUT)
 }
 fn once_within(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes,ms:Int)->Res[http.Response,http.Err]!net{
-var c=http.Client{idle:[],keep:false,timeout:ms,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
+var c=http.Client{idle:[],keep:false,timeout:ms,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
 c.send(method,target,headers,body)
 }
 /// A client that keeps a connection open to each server it talks to (HTTP keep-alive), so that
@@ -138,6 +140,9 @@ pub tls_options:tls.Options
 pub h2:http.H2Mode
 /// The limits and settings of HTTP/2 connections.
 pub h2_options:h2.Options
+/// The most bytes of a response body: 268435456 (256 MiB, `http.MAX_BODY`) at first, 0 is no limit. A longer one is `Err(Bad)`, at once when
+/// `Content-Length` says so, and the connection is closed. Over HTTP/2 it is this too unless `h2_options.max_body` was changed, which then holds.
+pub max_body:Int
 /// Whether a response head may end its lines with a bare LF (RFC 9112 2.2 allows it to a reader that is willing); off at first: a bare LF or a bare CR in a head is an error.
 pub lenient_lines:Bool
 priv conns:List[(Str,http.H2Conn)]
@@ -157,9 +162,17 @@ at:Int
 }
 /// A client with no connection open yet.
 pub fn client()->http.Client{
-http.Client{idle:[],keep:true,timeout:http.TIMEOUT,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,conns:[],max_idle_per_host:http.POOL_PER_HOST,max_idle:http.POOL_IDLE,idle_ms:http.POOL_IDLE_MS,retried:0}
+http.Client{idle:[],keep:true,timeout:http.TIMEOUT,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,conns:[],max_idle_per_host:http.POOL_PER_HOST,max_idle:http.POOL_IDLE,idle_ms:http.POOL_IDLE_MS,retried:0}
 }
 impl http.Client{
+// The options of this client's HTTP/2 connections: `max_body` holds for them too, unless their own was changed.
+fn h2_client_options(self)->h2.Options{
+var o=self.h2_options
+if o.max_body==h2.options().max_body{
+o.max_body=if self.max_body>0{self.max_body}else{9223372036854775807}
+}
+o
+}
 /// The client that accepts (`true`) or refuses (`false`, at first) a response head whose lines end with a bare LF; a bare CR in a head is refused either way.
 pub fn with_lenient_lines(self,on:Bool)->http.Client{
 var c=self
@@ -226,7 +239,7 @@ self.expire()
 match self.take_idle(key){
 some(conn)=>{
 var c=conn
-let(res,seen)=http.exchange(mut c,message,head_only,self.lenient_lines)
+let(res,seen)=http.exchange(mut c,message,head_only,self.lenient_lines,self.max_body)
 match res{
 ok((resp,again))=>{
 self.done(key,c,again)
@@ -246,13 +259,13 @@ none=>{}
 let(conn,is_h2)=self.dial(u,secure)?
 var c=conn
 if is_h2{
-var hc=http.h2_client_conn(c,self.h2_options)
+var hc=http.h2_client_conn(c,self.h2_client_options())
 let call=http.Call{method:method,url:target,headers:headers,body:body}
 let got=http.h2_run(mut hc,[call])
 self.keep_h2(key,hc,got)
 return self.retry_h2(u,secure,key,[call],got)[0]
 }
-let(res,_seen)=http.exchange(mut c,message,head_only,self.lenient_lines)
+let(res,_seen)=http.exchange(mut c,message,head_only,self.lenient_lines,self.max_body)
 match res{
 ok((resp,again))=>{
 self.done(key,c,again)
@@ -301,7 +314,7 @@ var s=st
 s.close()
 return err(http.Err.Bad(http.NO_H2))
 }
-self.open_tunnel(u,key,http.h2_client_conn(st,self.h2_options),protocol,headers)
+self.open_tunnel(u,key,http.h2_client_conn(st,self.h2_client_options()),protocol,headers)
 }
 // The request for a tunnel on `hc` (a connection of this client): its settings first, then the stream and the answer head; the connection is closed when it fails and kept for ordinary requests when the server refuses.
 fn open_tunnel(mut self,u:url.Url,key:Str,conn:http.H2Conn,protocol:Str,headers:List[(Str,Str)])->Res[http.H2Tunnel,http.Err]!net{
@@ -385,7 +398,7 @@ break
 }
 match self.dial(u,secure){
 ok((st,true))=>{
-var h=http.h2_client_conn(st,self.h2_options)
+var h=http.h2_client_conn(st,self.h2_client_options())
 let again=http.h2_run(mut h,idx.map(|j|calls[j]))
 for(n,j)in idx.enumerate(){
 results[j]=again[n]
@@ -597,7 +610,7 @@ group=some(self.conns.remove(k).1)
 }else{
 match self.dial(u,secure){
 ok((st,true))=>{
-group=some(http.h2_client_conn(st,self.h2_options))
+group=some(http.h2_client_conn(st,self.h2_client_options()))
 }
 ok((st,false))=>{
 // Not HTTP/2: the connection waits for the requests, one after the other.
@@ -732,13 +745,14 @@ Bytes.join_all([start,"{body.len().hex()}\r\n".to_bytes(),body,"\r\n0\r\n\r\n".t
 // Sends a request and reads the response: the response, and whether the connection may carry
 // another request.
 // The result, and whether a byte of the response had arrived when it ended (a request that failed before that may be sent again).
-fn exchange(mut c:http.Stream,message:Bytes,head_only:Bool,lenient:Bool)->(Res[(http.Response,Bool),http.Err],Bool)!net{
+fn exchange(mut c:http.Stream,message:Bytes,head_only:Bool,lenient:Bool,max_body:Int)->(Res[(http.Response,Bool),http.Err],Bool)!net{
 match c.write_bytes(message){
 ok(_)=>{}
 err(e)=>return(err(e),false)
 }
 var r=http.reader(c)
 r.crlf=not lenient
+r.max_body=max_body
 let res=http.response(mut r,head_only)
 c=r.c
 (res,r.seen)
@@ -2238,9 +2252,11 @@ idle:Int
 stop:Opt[Atomic[Int]]
 // A reader that is not a server's also wants CR LF at the end of a line (`crlf`): the client's, unless it is told to be lenient.
 crlf:Bool
+// The most bytes `body` takes (0: no limit).
+max_body:Int
 }
 fn reader(c:http.Stream)->http.Reader{
-http.Reader{c:c,seen:false,buf:Bytes.of([]),pos:0,limit:0,maxh:0,by:0,used:0,strict:false,idle:0,stop:none,crlf:false}
+http.Reader{c:c,seen:false,buf:Bytes.of([]),pos:0,limit:0,maxh:0,by:0,used:0,strict:false,idle:0,stop:none,crlf:false,max_body:http.MAX_BODY}
 }
 impl http.Reader{
 // Reads more into the buffer; false at the end of the stream.
@@ -2523,6 +2539,7 @@ return err(http.Err.Bad("a chunked body is not accepted here"))
 return ok((self.chunked()?,true))
 }
 if kind==1{
+self.fits(len)?
 if self.limit>0 and len>65536{
 return err(http.Err.Bad("a request body longer than 64 KiB is not accepted here"))
 }
@@ -2532,6 +2549,8 @@ if not to_end{
 return ok((Bytes.of([]),true))
 }
 var parts=[self.buf[self.pos..self.buf.len()]]
+var total=parts[0].len()
+self.fits(total)?
 self.buf=Bytes.of([])
 self.pos=0
 loop{
@@ -2539,8 +2558,17 @@ let more=self.c.read_bytes_end()?
 if more.is_empty(){
 return ok((Bytes.join_all(parts),false))
 }
+total+=more.len()
+self.fits(total)?
 parts.push(more)
 }
+}
+// `Err` when a body of `n` bytes is longer than `max_body`.
+fn fits(self,n:Int)->Res[(),http.Err]{
+if self.max_body>0 and n>self.max_body{
+return err(http.Err.Bad("the body is longer than the limit (`Client.max_body`)"))
+}
+ok(())
 }
 // The trailer fields of a chunked body and the empty line after them: at most 100 lines and 64 KiB together (9.651, 9.663: RFC 9112 leaves the bound to the recipient). The one place that reads them: the body of a
 // request in pieces (`body_step`, for `serve` and `serve_stream`) and the whole body of a response or of a request (`chunked`) both call it, so that the rule cannot differ between them again. A server's
@@ -2565,12 +2593,18 @@ return err(http.Err.Bad(if self.strict{http.E_HEAD_BIG}else{"trailer lines longe
 }
 fn chunked(mut self)->Res[Bytes,http.Err]!net{
 var parts:List[Bytes]=[]
+var total=0
 loop{
 let size=http.chunk_len_of(self.line()?)?
 if size==0{
 self.trailers()?
 return ok(Bytes.join_all(parts))
 }
+// (compared as a difference: a chunk size near the largest `Int` must not wrap the sum)
+if self.max_body>0 and size>self.max_body-total{
+self.fits(self.max_body+1)?
+}
+total+=size
 parts.push(self.take(size)?)
 if self.line()?!=""{
 return err(http.Err.Bad("no line end after a chunk"))
@@ -2617,7 +2651,7 @@ http.send_h2("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes()
 }
 /// Any request over HTTP/2 only, on a connection of its own.
 pub fn send_h2(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
-var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Only,h2_options:h2.options(),lenient_lines:false,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
+var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Only,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
 let got=c.send(method,target,headers,body)
 c.close()
 got

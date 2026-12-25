@@ -1,0 +1,83 @@
+//! `net.Conn.read_line` has a limit (`with_max_line`) and costs a line its length however it arrives; `http.Client` has a limit on a
+//! response body (`max_body`), whichever way the body is framed.
+
+mod common;
+
+const PROGRAM: &str = r#"use std.http
+use std.net
+use std.task
+fn lines(){
+let l=net.listen("127.0.0.1",0).unwrap()
+task.scope(|s|{
+s.spawn(||{
+let c=l.accept().unwrap()
+let _=c.write("{"x".repeat(3000000)}\n{"ab\r\n".repeat(20000)}tail")
+c.close()
+})
+let c=net.connect("127.0.0.1",l.port()).unwrap()
+match c.with_max_line(1000).read_line(){
+ok(_)=>print("a line")
+err(e)=>print("{e}")
+}
+print(c.read_line().unwrap().unwrap().byte_len())
+var n=0
+var bytes=0
+loop{
+match c.with_max_line(4).read_line().unwrap(){
+some(t)=>{
+n+=1
+bytes+=t.byte_len()
+}
+none=>break
+}
+}
+print("{n} lines, {bytes} bytes")
+c.close()
+})
+l.close()
+}
+fn bodies(){
+with net=net.fake([
+("sized:80",|_q|"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef"),
+("chunked:80",|_q|"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n"),
+("open:80",|_q|"HTTP/1.1 200 OK\r\n\r\nabcdef")
+]){
+for host in ["sized","chunked","open"]{
+for max in [0,5,6]{
+var c=http.client()
+c.max_body=max
+match c.get("http://{host}/"){
+ok(r)=>print("{host} {max}: {r.body.len()}")
+err(e)=>print("{host} {max}: refused {e.text().contains("max_body")}")
+}
+c.close()
+}
+}
+}
+}
+fn main(){
+lines()
+bodies()
+}
+"#;
+
+const WANT: &str = "TooLong\n3000000\n20001 lines, 40004 bytes\nsized 0: 6\nsized 5: refused true\nsized 6: 6\nchunked 0: 6\nchunked 5: refused true\nchunked 6: 6\nopen 0: 6\nopen 5: refused true\nopen 6: 6\n";
+
+#[test]
+fn lines_and_bodies_have_limits() {
+    let dir = common::scratch("net_limits");
+    std::fs::write(dir.join("t.sq"), PROGRAM).unwrap();
+    for how in ["run", "build"] {
+        let (status, out, err) = if how == "run" {
+            let o = common::siq_in(&dir, &["run", "t.sq"]);
+            (o.status, o.stdout, o.stderr)
+        } else {
+            let b = common::siq_in(&dir, &["build", "t.sq", "-o", "t.exe"]);
+            assert_eq!(b.status, 0, "{}{}", b.stdout, b.stderr);
+            let o = common::output_within(&mut std::process::Command::new(dir.join("t.exe"))).unwrap();
+            (o.status.code().unwrap_or(-1), common::text(&o.stdout), common::text(&o.stderr))
+        };
+        assert_eq!(status, 0, "{how}: {out}{err}");
+        assert_eq!(out.replace("\r\n", "\n"), WANT, "{how}: {err}");
+    }
+}

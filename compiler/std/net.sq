@@ -23,6 +23,8 @@ Timeout
 BadAddr(Str)
 /// This way of running the program has no such operation (wasm refuses sockets when built).
 Unsupported
+/// A line is longer than the limit of `read_line` (`Conn.with_max_line`).
+TooLong
 }
 impl net.Err{
 /// The error as one line of text (the `Show` text where no sentence says more): `e.text()`, or `"{e}"`.
@@ -36,6 +38,7 @@ Unreachable=>"the network or the host cannot be reached, or the attempt timed ou
 Other(code)=>"network error {code}"
 Timeout=>"waiting took longer than the time limit"
 BadAddr(a)=>"`{a}` is not an address"
+TooLong=>"the line is longer than the limit (`with_max_line`)"
 _=>"{self}"
 }
 }
@@ -66,7 +69,7 @@ fn new_sock(fd:Int,fake:Bool)->Shared[net.Sock]{
 net.new_sock_own(fd,fake,0,none)
 }
 fn new_conn_own(fd:Int,fake:Bool,owner:Int,tok:Opt[Shared[Int]])->net.Conn{
-net.Conn{sock:net.new_sock_own(fd,fake,owner,tok),limit:0,rest:Shared.new(net.Rest{data:Bytes.of([]),seen:0}),stop:none,stop_at:0}
+net.Conn{sock:net.new_sock_own(fd,fake,owner,tok),limit:0,max_line:net.MAX_LINE,rest:Shared.new(net.Rest{parts:[],off:0,len:0,looked:0,ahead:0}),stop:none,stop_at:0}
 }
 fn new_conn(fd:Int,fake:Bool)->net.Conn{
 net.new_conn_own(fd,fake,0,none)
@@ -81,10 +84,83 @@ net.new_listener_own(fd,fake,0,none)
 fn sock_id(s:Shared[net.Sock])->Int{
 task.sys_cell_id(s)
 }
-// What a connection has received past the last line `read_line` gave, and how much of it was looked at and has no newline.
+// What a connection has received and not handed out: `parts[0]` from `off` and the parts after it, `len` bytes in all. The first `looked` parts hold no
+// newline; they are `ahead` bytes. Parts are only put behind and taken from the front, so that a line costs its length however it arrives.
 struct Rest{
-data:Bytes
-seen:Int
+parts:List[Bytes]
+off:Int
+len:Int
+looked:Int
+ahead:Int
+}
+/// The longest line `read_line` accepts, in bytes before its newline, unless `Conn.with_max_line` says otherwise: 16 MiB.
+pub const MAX_LINE:Int=16777216
+impl net.Rest{
+fn push(mut self,data:Bytes){
+if data.len()>0{
+self.parts.push(data)
+self.len+=data.len()
+}
+}
+// The first `n` bytes (`n` at most `len`), taken out.
+fn take(mut self,n:Int)->Bytes{
+var out:List[Bytes]=[]
+var need=n
+var k=0
+while need>0{
+let p=self.parts[k]
+let have=p.len()-self.off
+if have>need{
+out.push(p[self.off..self.off+need])
+self.off+=need
+need=0
+}else{
+out.push(if self.off==0{p}else{p[self.off..p.len()]})
+need-=have
+self.off=0
+k+=1
+}
+}
+if k>0{
+self.parts=self.parts[k..self.parts.len()]
+}
+self.len-=n
+self.looked=0
+self.ahead=0
+if out.len()==1{out[0]}else{Bytes.join_all(out)}
+}
+// The next line without its newline: (1, line); (0, empty) when none is whole yet; (2, empty) when it is longer than `max` bytes (0: no limit),
+// and then nothing is taken. At the end of the stream (`ended`) what is left is the last line.
+fn line(mut self,ended:Bool,max:Int)->(Int,Bytes){
+let newline="\n".to_bytes()
+while self.looked<self.parts.len(){
+let p=self.parts[self.looked]
+let start=if self.looked==0{self.off}else{0}
+match p.find(newline,start){
+some(i)=>{
+let n=self.ahead+i-start
+if max>0 and n>max{
+return(2,Bytes.of([]))
+}
+let line=self.take(n)
+let _newline=self.take(1)
+return(1,line)
+}
+none=>{
+self.ahead+=p.len()-start
+self.looked+=1
+}
+}
+}
+if max>0 and self.ahead>max{
+return(2,Bytes.of([]))
+}
+if ended and self.len>0{
+let n=self.len
+return(1,self.take(n))
+}
+(0,Bytes.of([]))
+}
 }
 /// A TCP connection. Copies are the same connection. Tasks may share one: every call is safe from any thread, and `read_line` gives each line whole and
 /// to one of its callers, in the order received (a line that came with another one goes to the next call: a task already waiting is not woken for
@@ -94,7 +170,9 @@ pub struct Conn{
 priv sock:Shared[net.Sock]
 /// Milliseconds a read or write may wait (0: no limit).
 priv limit:Int
-/// What `read_line` has read past the last line (shared by the copies of the connection).
+/// The longest line `read_line` accepts (0: no limit).
+priv max_line:Int
+/// What `read_line` has received and not handed out (shared by the copies of the connection).
 priv rest:Shared[net.Rest]
 /// A server's flag (`with_stop`): a read that has to wait fails with `Timeout` once the flag is at least `stop_at`, and does not wait.
 priv stop:Opt[Atomic[Int]]
@@ -429,11 +507,16 @@ impl net.Conn{
 /// The connection, a read or a write failing with `Timeout` after waiting `ms` milliseconds
 /// (0: no limit).
 pub fn with_timeout(self,ms:Int)->net.Conn{
-net.Conn{sock:self.sock,limit:ms,rest:self.rest,stop:self.stop,stop_at:self.stop_at}
+net.Conn{sock:self.sock,limit:ms,max_line:self.max_line,rest:self.rest,stop:self.stop,stop_at:self.stop_at}
 }
 /// For the library (`std.http`, `std.ws`): the connection whose reads that have to wait (no byte has arrived) fail with `Timeout` as soon as `flag` is at least `at`, and at once when it is that already. A server uses it to be told that it is going away without looking every quarter of a second: whoever sets the flag calls `net.wake_all` after, which wakes the tasks that wait for sockets (they look at the flag and fail the read; a task that is not waiting looks the next time it has to). The time limit of `with_timeout` is kept.
 pub(pkg) fn with_stop(self,flag:Atomic[Int],at:Int)->net.Conn{
-net.Conn{sock:self.sock,limit:self.limit,rest:self.rest,stop:some(flag),stop_at:at}
+net.Conn{sock:self.sock,limit:self.limit,max_line:self.max_line,rest:self.rest,stop:some(flag),stop_at:at}
+}
+/// The connection with `read_line` accepting lines of up to `bytes` bytes (`net.MAX_LINE`, 16 MiB, at first; 0: no limit). A longer one is
+/// `Err(TooLong)` and nothing is taken: a connection with a larger limit reads it.
+pub fn with_max_line(self,bytes:Int)->net.Conn{
+net.Conn{sock:self.sock,limit:self.limit,max_line:bytes,rest:self.rest,stop:self.stop,stop_at:self.stop_at}
 }
 // Whether the flag of `with_stop` is up.
 fn stopped(self)->Bool{
@@ -536,15 +619,19 @@ net.wait_sock(self.sock,false,until)?
 }
 /// The next line without its newline (and a carriage return before it), waiting for it; the last line may lack the newline;
 /// `none` once the peer has closed its side and everything was read. What arrives past the line is kept for the
-/// next call (also by the copies of this connection), so `read_line` and `write_line` are all a line protocol needs.
-/// Honours `with_timeout`: after a `Timeout` the part of the line that came is kept. Mix with `read` only when
-/// nothing is pending.
+/// next call (also by the copies of this connection), so `read_line` and `write_line` are all a line
+/// protocol needs. Honours `with_timeout`: after a `Timeout` the part of the line that came is kept. A line longer than `with_max_line`
+/// allows is `Err(TooLong)`. Mix with `read` only when nothing is pending.
 pub fn read_line(self)->Res[Opt[Str],net.Err]!net{
 var ended=false
 loop{
-let(found,line)=self.take_line(ended)
-if found{
+let max=self.max_line
+let(found,line)=self.rest.lock(|mut r|r.line(ended,max))
+if found==1{
 return ok(some(net.line_text(line)))
+}
+if found==2{
+return err(net.Err.TooLong)
 }
 if ended{
 return ok(none)
@@ -553,29 +640,6 @@ if self.receive(some(self.rest))?.len()==0{
 ended=true
 }
 }
-}
-// The next line out of what was kept, in one hold; at the end of the stream (`ended`) what is left is the last line.
-fn take_line(self,ended:Bool)->(Bool,Bytes){
-self.rest.lock(|mut r|{
-var i=r.seen
-while i<r.data.len()and r.data[i]!=10{
-i+=1
-}
-if i<r.data.len(){
-let line=r.data[0..i]
-r.data=r.data[i+1..r.data.len()]
-r.seen=0
-(true,line)
-}else if ended and i>0{
-let line=r.data
-r.data=Bytes.of([])
-r.seen=0
-(true,line)
-}else{
-r.seen=i
-(false,Bytes.of([]))
-}
-})
 }
 /// Sends `text` and a newline.
 pub fn write_line(self,text:Str)->Res[(),net.Err]!net{
@@ -949,7 +1013,7 @@ net.wake(waiters)
 fn keep_bytes(keep:Opt[Shared[net.Rest]],data:Bytes){
 match keep{
 some(rest)=>rest.lock(|mut r|{
-r.data=r.data.plus(data)
+r.push(data)
 })
 none=>{}
 }
