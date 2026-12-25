@@ -1049,6 +1049,11 @@ ok(out)
 // Whether the segment is the name of a Windows device: its base name (before the first dot, spaces at its end dropped) in capitals
 // is `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM` or `LPT` and a digit 0 to 9 or a superscript 1 to 3.
 fn is_device(seg:Str)->Bool{
+// Every one of them begins with one of these letters; most names do not, and are done here.
+let c=seg.byte_at(0)|32
+if c!=99 and c!=112 and c!=97 and c!=110 and c!=108{
+return false
+}
 var base:List[Int]=[]
 for b in seg.to_bytes().to_list(){
 if b==46{
@@ -1184,33 +1189,34 @@ ok(sorted)
 // file: there is no moment between a check and the use. Nothing here falls back to a path.
 /// A directory that was handed over: the files below it, and no others, by their relative names (`/` separates; a name `join_within` refuses is refused, and so
 /// is one that goes through a link or ends in one). A method needs `!fs`; the grant `fs:given` allows these methods and no other way to the files. Made under
-/// `with fs = fs.memory()` it stays in memory; made outside, it reaches the disk, inside a `with` too. It holds no open handle (nothing to close) and tells no
-/// path. On the disk it works in a program built for Windows (x86-64), Linux (x86-64, AArch64) or macOS; elsewhere `fs.dir` is `Unsupported`. See `siq topic paths`.
+/// `with fs = fs.memory()` it stays in memory; made outside, it reaches the disk, inside a `with` too. It holds the directory open: end it with `close()`, or make it in
+/// `with d = fs.dir(path).unwrap() { }`; every copy ends with it, and a `Dir` that `dir` made from it does not. It tells no path. On the disk it works in a program built for Windows (x86-64), Linux (x86-64, AArch64) or macOS; elsewhere `fs.dir` is `Unsupported`. See `siq topic paths`.
 pub struct Dir{
-// The path `fs.dir` was given, the names below it that `Dir.dir` narrowed it by, whether it lives in a memory file system, and the volume and number of the
-// directory itself on the disk: each call opens it again from `base` and refuses another directory in its place.
-priv base:Str
-priv under:List[Str]
+// The open directory, shared by the copies (0 in memory); whether the system resolves a whole name in one call and refuses a link on the way; and for one that
+// lives in a memory file system its path there.
+priv fd:Shared[fs.FdCell]
+priv whole:Bool
 priv mem:Bool
-priv id:(Int,Int)
+priv at:Str
 }
-/// The directory `path` as a value: `Err` when it is not there or is no directory. Links in `path` itself are followed: the caller chose it.
+fn dir_of(h:Int,whole:Bool)->fs.Dir{
+fs.Dir{fd:Shared.new(fs.FdCell{fd:h,users:0,closing:false}),whole:whole,mem:false,at:""}
+}
+fn dir_in_memory(at:Str)->fs.Dir{
+fs.Dir{fd:Shared.new(fs.FdCell{fd:0,users:0,closing:false}),whole:false,mem:true,at:at}
+}
+/// The directory `path` as a value, open until `close()`: `Err` when it is not there or is no directory. Links in `path` itself are followed: the caller chose it.
 pub fn dir(path:Str)->Res[fs.Dir,fs.Err]!fs{
 let base=if path==""{"."}else{path}
 if fs.sys_fake()!=0{
 let _names=fs.mem_list(base)?
-return ok(fs.Dir{base:base,under:[],mem:true,id:(0,0)})
+return ok(fs.dir_in_memory(base))
 }
 let(status,h)=fs.dir_base(base)
 if status!=0{
 return err(fs.dir_err(status,path))
 }
-let id=fs.dir_id(h)
-let _c=fs.sys_fclose(h)
-if id.0<0{
-return err(fs.dir_err(-id.0,path))
-}
-ok(fs.Dir{base:base,under:[],mem:false,id:id})
+ok(fs.dir_of(h,fs.dir_whole(h)))
 }
 // Printing a `Dir` (also inside another value) does not tell its path.
 impl Show for fs.Dir{
@@ -1218,12 +1224,14 @@ fn show(self)->Str{
 "fs.Dir"
 }
 }
-// What `dir_open` opens for: reading a file, writing one (made or emptied), appending, listing a directory, looking whether something is there.
+// What `dir_open` opens for: reading a file, writing one (made or emptied), appending, listing a directory, looking whether something is there, going
+// on from a directory.
 const DIR_READ=0
 const DIR_WRITE=1
 const DIR_APPEND=2
 const DIR_LIST=3
 const DIR_LOOK=4
+const DIR_PASS=5
 // Statuses of the calls below besides those of `failure`.
 const DIR_LINK=-1
 const DIR_NONE=-2
@@ -1235,6 +1243,27 @@ match status{
 -3=>fs.Err.Other(name,fs.kind_words(fs.Kind.IsDir))
 _=>fs.failure(status,name)
 }
+}
+// All of an open file: (status, bytes). One read for a file below `CHUNK` whose size is what the system said, else (a larger one, one that grows, or has no size: `/proc`) piece by piece up to the end.
+fn read_open(fd:Int)->(Int,Bytes)!fs{
+let size=fs.sys_fsize(fd)
+let(status,first)=fs.sys_fpread(fd,0,if size>=fs.CHUNK{fs.CHUNK}else if size>0{size+1}else{65536})
+if status!=0 or(size>0 and first.len()==size){
+return(status,first)
+}
+var data=first
+var parts=[first]
+var at=first.len()
+while data.len()>0{
+let next=fs.sys_fpread(fd,at,fs.CHUNK)
+if next.0!=0{
+return(next.0,data)
+}
+data=next.1
+at+=data.len()
+parts.push(data)
+}
+(0,Bytes.join_all(parts))
 }
 fn named[T](r:Res[T,fs.Err],name:Str)->Res[T,fs.Err]{
 match r{
@@ -1256,68 +1285,87 @@ ok(mine)
 }
 // The name in the memory file system. One that ended is no reason to go to the disk: `fs.taken` stops the program.
 fn mem_path(self,parts:List[Str])->Str{
-let all=self.under+parts
-if all.is_empty(){
-return self.base
+if parts.is_empty(){
+return self.at
 }
-fs.join_parts(self.base,all)
+fs.join_parts(self.at,parts)
 }
-// `f` with a handle of this directory, while the directory of its name is still the one that was handed over.
+// `f` with the handle of the directory, which the system does not get back while it runs (as `File.with_fd`); a `Dir` that was closed is refused, in memory too.
 fn held[U](self,name:Str,f:|Int|->Res[U,fs.Err]!fs)->Res[U,fs.Err]!fs{
-let top=fs.dir_base(self.base)
-var status=top.0
-var h=top.1
-if status==0 and not self.under.is_empty(){
-let(below,d)=fs.dir_open(h,self.under,fs.DIR_LIST)
-let _c=fs.sys_fclose(h)
-status=below
-h=d
+let h=self.fd.modify(|c|{
+if c.fd<0 or c.closing{
+return(c,-1)
 }
-if status!=0{
-return err(fs.dir_err(status,name))
+var n=c
+n.users+=1
+(n,c.fd)
+})
+if h<0{
+return err(fs.Err.Other(name,"the directory is closed"))
 }
-let id=fs.dir_id(h)
-let r=if id==self.id{f(h)}else{err(fs.Err.Other(name,"refused: another directory is in the place of the one that was handed over"))}
-let _c=fs.sys_fclose(h)
+let r=f(h)
+let last=self.fd.modify(|c|{
+var n=c
+n.users-=1
+if n.users==0 and n.closing{
+n.fd=-1
+return(n,c.fd)
+}
+(n,-1)
+})
+if last>=0 and not self.mem{
+let _c=fs.sys_fclose(last)
+}
 r
 }
-/// The directory `name` below this one, narrower: it reaches nothing outside itself.
+/// Gives the directory back to the system, for every copy of this `Dir`; closing it again does nothing. A call that is running in another task finishes first.
+pub fn close(self)!fs{
+let h=self.fd.modify(|c|{
+if c.fd<0 or c.closing{
+return(c,-1)
+}
+var n=c
+if c.users>0{
+n.closing=true
+return(n,-1)
+}
+n.fd=-1
+(n,c.fd)
+})
+if h>=0 and not self.mem{
+let _c=fs.sys_fclose(h)
+}
+}
+/// The directory `name` below this one, narrower: it reaches nothing outside itself. It is open on its own: `close()` it too.
 pub fn dir(self,name:Str)->Res[fs.Dir,fs.Err]!fs{
 let parts=self.parts(name,false)?
-let id=if self.mem{
-let _names=fs.named(fs.mem_list(self.mem_path(parts)),name)?
-(0,0)
-}else{
 self.held(name,|h|{
-let(status,d)=fs.dir_open(h,parts,fs.DIR_LIST)
+if self.mem{
+let at=self.mem_path(parts)
+let _names=fs.named(fs.mem_list(at),name)?
+return ok(fs.dir_in_memory(at))
+}
+let(status,d)=fs.dir_open(h,parts,fs.DIR_PASS,self.whole)
 if status!=0{
 return err(fs.dir_err(status,name))
 }
-let id=fs.dir_id(d)
-let _c=fs.sys_fclose(d)
-if id.0<0{
-return err(fs.dir_err(-id.0,name))
-}
-ok(id)
-})?
-}
-ok(fs.Dir{base:self.base,under:self.under+parts,mem:self.mem,id:id})
+ok(fs.dir_of(d,self.whole))
+})
 }
 /// The whole file as bytes.
 pub fn read_bytes(self,name:Str)->Res[Bytes,fs.Err]!fs{
 let parts=self.parts(name,false)?
+self.held(name,|h|{
 if self.mem{
 return fs.named(fs.mem_read(self.mem_path(parts)),name)
 }
-self.held(name,|h|{
-let(status,fd)=fs.dir_open(h,parts,fs.DIR_READ)
+let(status,fd)=fs.dir_open(h,parts,fs.DIR_READ,self.whole)
 if status!=0{
 return err(fs.dir_err(status,name))
 }
-let f=fs.File{fd:Shared.new(fs.FdCell{fd:fd,users:0,closing:false}),path:name,bits:1,pos:Shared.new(0),mem:false,lk:Shared.new(0)}
-let r=f.read_to_end()
-let _c=f.close()
-r
+let(failed,data)=fs.read_open(fd)
+let _c=fs.sys_fclose(fd)
+if failed==0{ok(data)}else{err(fs.dir_err(failed,name))}
 })
 }
 /// The whole file as text; a file that is not UTF-8 is `NotUtf8`.
@@ -1329,12 +1377,12 @@ none=>err(fs.Err.NotUtf8(name))
 }
 fn put(self,name:Str,data:Bytes,how:Int)->Res[(),fs.Err]!fs{
 let parts=self.parts(name,false)?
+self.held(name,|h|{
 if self.mem{
 let path=self.mem_path(parts)
 return fs.named(if how==fs.DIR_APPEND{fs.mem_append(path,data)}else{fs.mem_write(path,data)},name)
 }
-self.held(name,|h|{
-let(status,fd)=fs.dir_open(h,parts,how)
+let(status,fd)=fs.dir_open(h,parts,how,self.whole)
 if status!=0{
 return err(fs.dir_err(status,name))
 }
@@ -1362,37 +1410,33 @@ let parts=match self.parts(name,true){
 ok(p)=>p
 err(_)=>return false
 }
-if self.mem{
-return fs.mem_exists(self.mem_path(parts))
-}
 self.held(name,|h|{
-let(status,fd)=fs.dir_open(h,parts,fs.DIR_LOOK)
-if status!=0{
-return err(fs.dir_err(status,name))
+if self.mem{
+return if fs.mem_exists(self.mem_path(parts)){ok(())}else{err(fs.Err.NotFound(name))}
 }
-let _c=fs.sys_fclose(fd)
-ok(())
+let status=fs.dir_look(h,parts,self.whole)
+if status==0{ok(())}else{err(fs.dir_err(status,name))}
 }).is_ok()
 }
 /// Creates a directory and any missing parents.
 pub fn create_dir(self,name:Str)->Res[(),fs.Err]!fs{
 let parts=self.parts(name,false)?
+self.held(name,|h|{
 if self.mem{
 return fs.named(fs.mem_mkdir(self.mem_path(parts)),name)
 }
-self.held(name,|h|{
-let status=fs.dir_make(h,parts)
+let status=fs.dir_make(h,parts,self.whole)
 if status==0{ok(())}else{err(fs.dir_err(status,name))}
 })
 }
 /// Removes a file or an empty directory.
 pub fn remove(self,name:Str)->Res[(),fs.Err]!fs{
 let parts=self.parts(name,false)?
+self.held(name,|h|{
 if self.mem{
 return fs.named(fs.mem_remove(self.mem_path(parts)),name)
 }
-self.held(name,|h|{
-let status=fs.dir_remove(h,parts)
+let status=fs.dir_remove(h,parts,self.whole)
 if status==0{ok(())}else{err(fs.dir_err(status,name))}
 })
 }
@@ -1400,22 +1444,22 @@ if status==0{ok(())}else{err(fs.dir_err(status,name))}
 pub fn rename(self,from:Str,to:Str)->Res[(),fs.Err]!fs{
 let a=self.parts(from,false)?
 let b=self.parts(to,false)?
+self.held(from,|h|{
 if self.mem{
 return fs.named(fs.mem_rename(self.mem_path(a),self.mem_path(b)),from)
 }
-self.held(from,|h|{
-let status=fs.dir_rename(h,a,b)
+let status=fs.dir_rename(h,a,b,self.whole)
 if status==0{ok(())}else{err(fs.dir_err(status,from))}
 })
 }
 /// Names of the entries of a directory, sorted; `.` is the directory itself. A name that is not UTF-8 makes it `NotUtf8`.
 pub fn list_dir(self,name:Str)->Res[List[Str],fs.Err]!fs{
 let parts=self.parts(name,true)?
+self.held(name,|h|{
 if self.mem{
 return fs.named(fs.mem_list(self.mem_path(parts)),name)
 }
-self.held(name,|h|{
-let(status,d)=fs.dir_open(h,parts,fs.DIR_LIST)
+let(status,d)=fs.dir_open(h,parts,fs.DIR_LIST,self.whole)
 if status!=0{
 return err(fs.dir_err(status,name))
 }
@@ -1429,6 +1473,11 @@ return err(fs.Err.NotUtf8(name))
 }
 ok(names.sorted())
 })
+}
+}
+impl Scope for fs.Dir{
+fn exit(mut self)!fs{
+self.close()
 }
 }
 // ---- The system's half of `fs.Dir`. `sys_arch`: 1 a program built for Linux on x86-64, 2 for Linux on AArch64, 3 for Windows, 4 for macOS (and iOS), 0 another build, -1 the
@@ -1451,11 +1500,6 @@ fn fsw_code(status:I32)->U32
 fn fsw_path(dos:Ptr[U16],nt:Ptr[Int],part:Ptr[U8],rel:Ptr[U8])->I32
 @symbol("RtlFreeUnicodeString")
 fn fsw_free(nt:Ptr[Int])
-}
-@link("kernel32")
-extern"c"{
-@symbol("GetFileInformationByHandle")
-fn fsw_info(h:Int,out:Ptr[U32])->I32
 }
 @link("c")
 extern"c"{
@@ -1494,59 +1538,77 @@ return fs.p_result(fs.p_openat(fs.p_cwd(),path,fs.p_pass(),0))
 }
 (fs.DIR_NONE,-1)
 }
-// The volume and the number of an open directory; a negative first number is the failed status.
-fn dir_id(h:Int)->(Int,Int)!fs{
-if Int.os_windows(){
-return fs.w_id(h)
+// Whether a whole name is resolved in one call that refuses a link anywhere in it. Windows always does.
+fn dir_whole(h:Int)->Bool!fs{
+if Int.os_linux(){
+let r=fs.p_open2(h,["."],fs.DIR_PASS)
+if r>=0{
+let _c=fs.sys_fclose(r)
 }
-fs.file_id(h)
+return r>=0
+}
+if Int.os_macos(){
+return fs.m_knows_any(h)
+}
+true
 }
 // Opens the name `parts` below the open directory `h`, following no link: (status, handle).
-fn dir_open(h:Int,parts:List[Str],how:Int)->(Int,Int)!fs{
+fn dir_open(h:Int,parts:List[Str],how:Int,whole:Bool)->(Int,Int)!fs{
 if Int.os_windows(){
 return fs.w_open(h,parts,how)
 }
 if Int.os_linux(){
-return fs.p_open(h,parts,how)
+return fs.p_open(h,parts,how,whole)
 }
 if Int.os_macos(){
-return fs.p_open(h,parts,how)
+return fs.p_open(h,parts,how,whole)
 }
 (fs.DIR_NONE,-1)
 }
-fn dir_make(h:Int,parts:List[Str])->Int!fs{
+// Whether the name is there: the status.
+fn dir_look(h:Int,parts:List[Str],whole:Bool)->Int!fs{
+if Int.os_macos(){
+return fs.m_look(h,parts,whole)
+}
+let(status,d)=fs.dir_open(h,parts,fs.DIR_LOOK,whole)
+if status==0{
+let _c=fs.sys_fclose(d)
+}
+status
+}
+fn dir_make(h:Int,parts:List[Str],whole:Bool)->Int!fs{
 if Int.os_windows(){
 return fs.w_make(h,parts)
 }
 if Int.os_linux(){
-return fs.p_make(h,parts)
+return fs.p_make(h,parts,whole)
 }
 if Int.os_macos(){
-return fs.p_make(h,parts)
+return fs.p_make(h,parts,whole)
 }
 fs.DIR_NONE
 }
-fn dir_remove(h:Int,parts:List[Str])->Int!fs{
+fn dir_remove(h:Int,parts:List[Str],whole:Bool)->Int!fs{
 if Int.os_windows(){
 return fs.w_remove(h,parts)
 }
 if Int.os_linux(){
-return fs.p_remove(h,parts)
+return fs.p_remove(h,parts,whole)
 }
 if Int.os_macos(){
-return fs.p_remove(h,parts)
+return fs.p_remove(h,parts,whole)
 }
 fs.DIR_NONE
 }
-fn dir_rename(h:Int,a:List[Str],b:List[Str])->Int!fs{
+fn dir_rename(h:Int,a:List[Str],b:List[Str],whole:Bool)->Int!fs{
 if Int.os_windows(){
 return fs.w_rename(h,a,b)
 }
 if Int.os_linux(){
-return fs.p_rename(h,a,b)
+return fs.p_rename(h,a,b,whole)
 }
 if Int.os_macos(){
-return fs.p_rename(h,a,b)
+return fs.p_rename(h,a,b,whole)
 }
 fs.DIR_NONE
 }
@@ -1685,10 +1747,10 @@ p.free()
 r>=0
 }
 }
-// The directory of the first `n` parts, made on the way when `make`: (status, descriptor), which is `h` itself for none.
-fn p_walk(h:Int,parts:List[Str],n:Int,make:Bool)->(Int,Int)!fs{
+// The directory of the parts one at a time, made on the way when `make`: (status, descriptor), which is `h` itself for none.
+fn p_walk(h:Int,parts:List[Str],make:Bool)->(Int,Int)!fs{
 var at=h
-for i in 0..n{
+for i in 0..parts.len(){
 var made=0
 if make{
 made=fs.p_mkdirat(at,parts[i])
@@ -1697,7 +1759,7 @@ let next=if made<0 and made!=-17{made}else{fs.p_openat(at,parts[i],fs.p_pass()|f
 var status=0
 if next<0{
 // A link is "not a directory" here.
-status=if next==-20 and fs.p_is_link(at,parts[i]){fs.DIR_LINK}else if next==-20 and make and i==n-1{3}else{fs.p_status(next)}
+status=if next==-20 and fs.p_is_link(at,parts[i]){fs.DIR_LINK}else if next==-20 and make and i==parts.len()-1{3}else{fs.p_status(next)}
 }
 if at!=h{
 let _c=fs.sys_fclose(at)
@@ -1709,25 +1771,39 @@ at=next
 }
 (0,at)
 }
-fn p_make(h:Int,parts:List[Str])->Int!fs{
-let(status,d)=fs.p_walk(h,parts,parts.len(),true)
-if status==0 and d!=h{
+// The directory that the last of the parts stands in: (status, descriptor), which is `h` itself for one part. What is done to an entry is done by one name in it.
+fn p_parent(h:Int,parts:List[Str],whole:Bool)->(Int,Int)!fs{
+if parts.len()<2{
+return(0,h)
+}
+let up=parts[0..parts.len()-1]
+if up.len()>1{fs.p_open(h,up,fs.DIR_PASS,whole)}else{fs.p_walk(h,up,false)}
+}
+fn p_make(h:Int,parts:List[Str],whole:Bool)->Int!fs{
+// Most often only the last directory is new.
+let(there,up)=fs.p_parent(h,parts,whole)
+let(status,d)=if there==0{fs.p_walk(up,parts[parts.len()-1..parts.len()],true)}else{fs.p_walk(h,parts,true)}
+if status==0{
 let _c=fs.sys_fclose(d)
+}
+if there==0 and up!=h{
+let _u=fs.sys_fclose(up)
 }
 status
 }
-// What an open for `how` asks for besides O_CLOEXEC: nothing, O_WRONLY O_CREAT O_TRUNC, O_WRONLY O_CREAT O_APPEND, O_DIRECTORY, O_PATH (Linux; `m_look`).
+// What an open for `how` asks for besides O_CLOEXEC: nothing, O_WRONLY O_CREAT O_TRUNC, O_WRONLY O_CREAT O_APPEND, O_DIRECTORY, `p_pass`, O_PATH (Linux).
 fn p_more(how:Int)->Int{
 match how{
 0=>0
 1=>if Int.os_macos(){1537}else{577}
 2=>if Int.os_macos(){521}else{1089}
 3=>fs.p_dirflag()
+5=>fs.p_pass()
 _=>2097152
 }
 }
-// The whole name in one call on Linux: `openat2` (5.6) with RESOLVE_BENEATH, RESOLVE_NO_SYMLINKS and RESOLVE_NO_MAGICLINKS. Negative when it opened nothing, for
-// any reason: the walk then does the work, or says why not (an older kernel, a filter of system calls, a link).
+// The whole name in one call on Linux: `openat2` (5.6) with RESOLVE_BENEATH, RESOLVE_NO_SYMLINKS and RESOLVE_NO_MAGICLINKS. Where a kernel does not have it (or
+// a filter of system calls refuses it) `dir_whole` is false and the walk does the work.
 fn p_open2(h:Int,parts:List[Str],how:Int)->Int!fs{
 unsafe{
 let p=parts.join("/").to_c()
@@ -1750,23 +1826,23 @@ let _c=fs.sys_fclose(r)
 }
 r==-22
 }
-fn p_open(h:Int,parts:List[Str],how:Int)->(Int,Int)!fs{
+fn p_whole(h:Int,parts:List[Str],how:Int)->Int!fs{
 if Int.os_macos(){
-if how==fs.DIR_LOOK{
-return(fs.m_look(h,parts),-1)
+return fs.p_openat(h,parts.join("/"),536870912|fs.p_cloexec()|fs.p_more(how),438)
 }
-// The whole name in one call; its error is the reason.
-if parts.len()>1 and fs.m_knows_any(h){
-return fs.p_result(fs.p_openat(h,parts.join("/"),536870912|fs.p_cloexec()|fs.p_more(how),438))
+fs.p_open2(h,parts,how)
 }
-}else if not parts.is_empty(){
-let r=fs.p_open2(h,parts,how)
-if r>=0{
-return(0,r)
+fn p_open(h:Int,parts:List[Str],how:Int,whole:Bool)->(Int,Int)!fs{
+// One name needs no more than O_NOFOLLOW.
+if whole and(parts.len()>1 or how==fs.DIR_LOOK)and not parts.is_empty(){
+let r=fs.p_whole(h,parts,how)
+// EAGAIN of Linux: something was renamed meanwhile.
+if r!=-11{
+return fs.p_result(r)
 }
 }
 let last=if parts.is_empty(){"."}else{parts[parts.len()-1]}
-let(status,at)=fs.p_walk(h,parts,if parts.is_empty(){0}else{parts.len()-1},false)
+let(status,at)=if parts.len()<2{(0,h)}else{fs.p_walk(h,parts[0..parts.len()-1],false)}
 if status!=0{
 return(status,-1)
 }
@@ -1785,11 +1861,11 @@ let _c=fs.sys_fclose(at)
 out
 }
 // Whether the name is there, on macOS, which has no O_PATH: the status.
-fn m_look(h:Int,parts:List[Str])->Int!fs{
+fn m_look(h:Int,parts:List[Str],whole:Bool)->Int!fs{
 if parts.is_empty(){
 return 0
 }
-let(status,at)=fs.p_walk(h,parts,parts.len()-1,false)
+let(status,at)=fs.p_parent(h,parts,whole)
 if status!=0{
 return status
 }
@@ -1800,9 +1876,9 @@ let _c=fs.sys_fclose(at)
 if kind<0{fs.p_status(kind)}else if kind==160{fs.DIR_LINK}else{0}
 }
 // `unlinkat` and `renameat` name an entry of the open directory and never follow it, so a link that takes its place after the look is removed or moved itself.
-fn p_remove(h:Int,parts:List[Str])->Int!fs{
+fn p_remove(h:Int,parts:List[Str],whole:Bool)->Int!fs{
 let last=parts[parts.len()-1]
-let(status,at)=fs.p_walk(h,parts,parts.len()-1,false)
+let(status,at)=fs.p_parent(h,parts,whole)
 if status!=0{
 return status
 }
@@ -1823,12 +1899,12 @@ let _c=fs.sys_fclose(at)
 }
 out
 }
-fn p_rename(h:Int,a:List[Str],b:List[Str])->Int!fs{
-let(s1,from)=fs.p_walk(h,a,a.len()-1,false)
+fn p_rename(h:Int,a:List[Str],b:List[Str],whole:Bool)->Int!fs{
+let(s1,from)=fs.p_parent(h,a,whole)
 if s1!=0{
 return s1
 }
-let(s2,to)=fs.p_walk(h,b,b.len()-1,false)
+let(s2,to)=fs.p_parent(h,b,whole)
 var out=s2
 if s2==0{
 if fs.p_is_link(from,a[a.len()-1]){
@@ -1968,15 +2044,6 @@ name.free()
 (fs.w_status(r),h)
 }
 }
-fn w_id(h:Int)->(Int,Int)!fs{
-unsafe{
-let b:Ptr[U32]=Ptr.alloc(13)
-let got=fsw_info(h,b)
-let id=(b.offset(7).read().to[Int](),(b.offset(11).read().to[Int]()<<32)|b.offset(12).read().to[Int]())
-b.free()
-if got==0{(-1038,0)}else{id}
-}
-}
 // The name `parts` below `h`: (NT status, handle).
 fn w_below(h:Int,parts:List[Str],access:Int,disposition:Int,options:Int)->(I32,Int)!fs{
 unsafe{
@@ -1993,12 +2060,13 @@ r
 }
 }
 fn w_open(h:Int,parts:List[Str],how:Int)->(Int,Int)!fs{
-// FILE_GENERIC_READ, FILE_GENERIC_WRITE, that without FILE_WRITE_DATA (each write goes to the end), list and wait, attributes and wait
+// FILE_GENERIC_READ, FILE_GENERIC_WRITE, that without FILE_WRITE_DATA (each write goes to the end), list and wait, as `w_base`, attributes and wait
 let(access,disposition,options)=match how{
 0=>(1179785,1,64)
 1=>(1179926,3,64)
 2=>(1179924,3,64)
 3=>(1048705,1,1)
+5=>(1048737,1,1)
 _=>(1048704,1,0)
 }
 let(r,f)=fs.w_below(h,parts,access,disposition,options)
@@ -2081,7 +2149,14 @@ let name:Ptr[U16]=Ptr.from_addr(buf.offset(20).addr())
 for i in 0..units.len(){
 name.offset(i).write(units[i])
 }
-status=fs.w_set(f,buf,if units.len()<2{24}else{20+units.len()*2},10)
+// FileRenameInformationEx: replace at once, also a file that somebody has open (POSIX semantics); FileRenameInformation where the file system has only that.
+let size=if units.len()<2{24}else{20+units.len()*2}
+words.write(3)
+status=fs.w_set(f,buf,size,65)
+if status==1087 or status==1050 or status==1001{
+words.write(1)
+status=fs.w_set(f,buf,size,10)
+}
 buf.free()
 }
 }

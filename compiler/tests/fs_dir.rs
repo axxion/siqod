@@ -36,7 +36,7 @@ fn go(statements: &str) -> String {
     format!("use std.fs\n\npub fn go(d: fs.Dir) -> Str !fs {{\n{statements}\n    \"\"\n}}\n")
 }
 
-const USES: &str = "    let s = d.dir(\"s\").unwrap()\n    let _ = s.create_dir(\"t\")\n    let _ = s.write_text(\"a\", \"x\")\n    let _ = s.rename(\"a\", \"b\")\n    let _ = s.append_text(\"b\", \"y\")\n    let _ = s.read_text(\"b\")\n    let _ = s.read_bytes(\"b\")\n    let _ = s.list_dir(\".\")\n    let _ = s.exists(\"b\")\n    let _ = s.remove(\"b\")";
+const USES: &str = "    let s = d.dir(\"s\").unwrap()\n    let _ = s.create_dir(\"t\")\n    let _ = s.write_text(\"a\", \"x\")\n    let _ = s.rename(\"a\", \"b\")\n    let _ = s.append_text(\"b\", \"y\")\n    let _ = s.read_text(\"b\")\n    let _ = s.read_bytes(\"b\")\n    let _ = s.list_dir(\".\")\n    let _ = s.exists(\"b\")\n    let _ = s.remove(\"b\")\n    s.close()\n    with t = d.dir(\"s\").unwrap() {\n        let _ = t.exists(\"x\")\n    }";
 
 #[test]
 fn a_package_granted_fs_given_uses_the_directory_it_is_handed() {
@@ -56,8 +56,8 @@ fn a_package_granted_fs_given_has_no_other_way_to_the_files() {
         ("bytes", "    let _ = fs.open_bytes(\"x\".to_bytes())"),
         ("value", "    let f = fs.read_text\n    let _ = f(\"x\")"),
         ("fake", "    with fs = fs.memory() {\n        let _ = d.exists(\"x\")\n    }"),
-        ("made", "    let e = fs.Dir{base: \".\", under: [], mem: false, id: (0, 0)}\n    let _ = e.exists(\"x\")"),
-        ("base", "    let _ = d.base"),
+        ("made", "    let e = fs.Dir{at: \".\", mem: true}\n    let _ = e.exists(\"x\")"),
+        ("base", "    let _ = d.at"),
     ];
     for (name, way) in ways {
         let (ok, t) = check(name, "\"fs:given\"", &go(way), MAIN);
@@ -107,19 +107,25 @@ fn main() {
     print("mkdir link/x: {did(d.create_dir("link/x"))}")
     print("dir link: {told(d.dir("link").map(|_| ""))}")
     print("exists link/secret: {d.exists("link/secret")}")
-    // A directory narrowed to `t/s`, and then a tree with a link of the name `s` put in the place of `t`.
+    // A directory narrowed to `t/s`, and then a tree with a link of the name `s` put in the place of `t`. A `Dir` is the directory that was handed over and
+    // not its name: it goes with the directory (on Windows a directory that is open below cannot be moved).
     let s = d.dir("t/s").unwrap()
     print("before: {told(s.read_text("secret"))}")
-    d.rename("t", "old").unwrap()
-    d.rename("p", "t").unwrap()
+    print("moved: {did(d.rename("t", "old"))}")
+    let _ = d.rename("p", "t")
     print("after: {told(s.read_text("secret"))}")
-    print("after write: {did(s.write_text("secret", "PWNED"))}")
-    // The same with a real directory in its place: a `Dir` is the directory that was handed over and not its name.
-    let n = d.dir("n/s").unwrap()
-    d.rename("n", "n1").unwrap()
-    d.rename("m", "n").unwrap()
-    print("other: {told(n.read_text("f"))}")
-    print("other write: {did(n.write_text("f", "x"))}")
+    print("after write: {did(s.write_text("secret", "inside still"))}")
+    print("again: {told(s.read_text("secret"))}")
+    s.close()
+    s.close()
+    print("closed: {told(s.read_text("secret"))} {s.exists("secret")}")
+    // Copies are one open directory; one narrowed from it stays open.
+    let copy = d
+    let n = with e = d.dir("n").unwrap() {
+        e.dir("s").unwrap()
+    }
+    print("narrowed: {told(n.read_text("f"))}")
+    n.close()
     // The ordinary work.
     d.create_dir("new/deep").unwrap()
     d.write_text("new/deep/f", "one").unwrap()
@@ -132,7 +138,9 @@ fn main() {
     // Another directory in the place of the one that was handed over.
     fs.rename("jail", "moved").unwrap()
     fs.create_dir("jail").unwrap()
-    print("replaced: {did(d.write_text("f", "x"))}")
+    print("replaced: {did(d.write_text("late", "x"))} {fs.exists("jail/late")} {fs.exists("moved/late")}")
+    d.close()
+    print("copy: {told(copy.read_text("a"))}")
 }
 "#;
 
@@ -201,17 +209,37 @@ fn a_directory_on_the_disk_follows_no_link_and_no_replacement() {
         assert!(line(&format!("{op} link/: ")).contains("refused: an empty segment"), "{t}");
         assert!(line(&format!("{op} a/..namedfork/rsrc: ")).contains("refused: the way to a hidden part of a file"), "{t}");
     }
-    for start in ["list link: ", "mkdir link/x: ", "dir link: ", "after: ", "after write: "] {
+    for start in ["list link: ", "mkdir link/x: ", "dir link: "] {
         assert!(line(start).contains("refused: a part of the name is a link"), "{t}");
     }
     assert_eq!(line("exists link/secret"), "exists link/secret: false");
     assert_eq!(line("before"), "before: ok inside");
     assert_eq!(line("g: "), "g: ok one two [\"deep\", \"g\"] false");
     assert_eq!(line("empty: "), "empty: 0 [\"g\"]");
-    for start in ["other: ", "other write: ", "replaced: "] {
-        assert!(line(start).contains("refused: another directory"), "{t}");
-    }
+    // Windows does not move a directory while one below it is open.
+    let moved = line("moved: ");
+    assert!(if cfg!(windows) { moved.contains("(permission denied)") || moved.contains("denied") } else { moved == "moved: ok " }, "{t}");
+    assert_eq!(line("after: "), "after: ok inside");
+    assert_eq!(line("again: "), "again: ok inside still");
+    assert!(line("closed: ").contains("the directory is closed") && line("closed: ").ends_with(" false"), "{t}");
+    assert_eq!(line("narrowed: "), "narrowed: ok n");
+    assert_eq!(line("replaced: "), "replaced: ok  false true");
+    assert!(line("copy: ").contains("the directory is closed"), "{t}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file is read in one call up to 1 MiB and in pieces above.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))))]
+#[test]
+fn files_of_every_size_are_read_whole() {
+    let dir = common::scratch("fs-dir-sizes");
+    let src = "use std.fs\nfn main() {\n    with d = fs.dir(\".\").unwrap() {\n        for n in [0, 1, 1048575, 1048576, 1048577, 3145735] {\n            d.write_text(\"f\", \"abcdefg\".repeat(n / 7 + 1).byte_slice(0, n)).unwrap()\n            let got = d.read_text(\"f\").unwrap()\n            print(\"{n} {got.byte_len()} {got == fs.read_text(\"f\").unwrap()}\")\n        }\n    }\n}\n";
+    let exe = common::build_exe("fsdirsizes", src, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let o = Command::new(&exe).current_dir(&dir).output().unwrap();
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    let want: String = [0, 1, 1048575, 1048576, 1048577, 3145735].iter().map(|n| format!("{n} {n} true\n")).collect();
+    assert_eq!(all_text(&o), want);
 }
 
 #[test]
