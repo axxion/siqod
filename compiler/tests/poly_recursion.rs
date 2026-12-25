@@ -6,7 +6,7 @@ mod common;
 
 use std::process::Command;
 
-const CASES: [(&str, &str, bool); 13] = [
+const CASES: [(&str, &str, bool); 14] = [
     (
         "doubling_derived",
         "@derive(Eq, Show, Hash, Ord)\nenum Nest[T] {\n    Nil\n    Cons(T, Nest[(T, T)])\n}\nfn main() {\n    let n = Nest.Cons(1, Nest.Nil)\n    print(n == n)\n    print(n)\n}\n",
@@ -31,6 +31,8 @@ const CASES: [(&str, &str, bool); 13] = [
     ("a_method", "struct B[T] {\n    v: T\n}\nimpl[T] B[T] {\n    fn go(self, n: Int) -> Int {\n        if n == 0 {\n            0\n        } else {\n            B { v: [self.v] }.go(n - 1)\n        }\n    }\n}\nfn main() {\n    print(B { v: 1 }.go(3))\n}\n", false),
     // The calls go through a trait method of a generic receiver: only the limits of a build see it, and they stop both branches.
     ("through_a_trait", "trait Go {\n    fn go(self, n: Int) -> Int\n}\nstruct B[T] {\n    v: T\n}\nstruct C[T] {\n    v: T\n}\nimpl Go for Int {\n    fn go(self, n: Int) -> Int {\n        n\n    }\n}\nimpl[T: Go] Go for B[T] {\n    fn go(self, n: Int) -> Int {\n        if n == 0 {\n            0\n        } else {\n            f(B { v: self }, n - 1) + f(C { v: self }, n - 1)\n        }\n    }\n}\nimpl[T: Go] Go for C[T] {\n    fn go(self, n: Int) -> Int {\n        f(B { v: self }, n)\n    }\n}\nfn f[T: Go](x: T, n: Int) -> Int {\n    x.go(n)\n}\nfn main() {\n    print(f(B { v: 1 }, 3))\n}\n", false),
+    // A function type that grows stays one bracket deep and short: the limit on the instances of one function stops it.
+    ("a_growing_closure_type", "trait Go {\n    fn go(self, n: Int) -> Int\n}\nstruct B[T] {\n    v: T\n}\nimpl[T] Go for B[T] {\n    fn go(self, n: Int) -> Int {\n        if n == 0 {\n            0\n        } else {\n            f(B { v: |_y: Int| self.v }, n - 1)\n        }\n    }\n}\nfn f[X: Go](x: X, n: Int) -> Int {\n    x.go(n)\n}\nfn main() {\n    print(f(B { v: 1 }, 3))\n}\n", false),
     ("an_argument_that_shrinks_back", "fn f[A, B](a: List[A], b: List[B], n: Int) -> Int {\n    if n == 0 {\n        return a.len() + b.len()\n    }\n    f([1], [a], 0)\n}\nfn main() {\n    print(f([\"x\"], [1.5], 1))\n}\n", true),
     ("never_called", "fn f[T](x: T, n: Int) -> Int {\n    if n == 0 {\n        0\n    } else {\n        f([x], n - 1)\n    }\n}\nfn main() {\n    print(1)\n}\n", true),
 ];
@@ -41,7 +43,7 @@ fn a_doubling_type_is_refused_and_a_finite_one_is_not() {
     for (name, source, finite) in CASES {
         std::fs::write(dir.join(format!("{name}.sq")), source).unwrap();
         // `check` and `build` say the same, except where the way back is a trait method or a derived function: only a build sees that.
-        let verbs: &[&str] = if name == "through_a_trait" || name == "doubling_derived" { &["build"] } else { &["check", "build"] };
+        let verbs: &[&str] = if ["through_a_trait", "doubling_derived", "a_growing_closure_type"].contains(&name) { &["build"] } else { &["check", "build"] };
         for verb in verbs {
             let siq = common::siq();
             let file = format!("{name}.sq");
