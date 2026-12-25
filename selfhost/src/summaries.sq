@@ -83,27 +83,6 @@ pub fn primitive(name:Str)->Bool{
 fn scope_call(name:Str)->Bool{
 ["task.scope","task.supervise","task.scope_fail_fast"].contains(name)
 }
-// Whether a branch always leaves the function.
-fn leaves(e:ast.Expr)->Bool{
-match e.kind{
-Return(_)=>true
-BlockExpr(b)=>tail_leaves(b)
-If{then,else_,..}=>match else_{
-some(x)=>tail_leaves(then)and leaves(x)
-none=>false
-}
-_=>false
-}
-}
-fn tail_leaves(b:ast.Block)->Bool{
-if b.stmts.is_empty(){
-return false
-}
-match b.stmts[b.stmts.len()-1].kind{
-ExprStmt(e)=>leaves(e)
-_=>false
-}
-}
 // Whether values of `t` may move to another task: not `Ref`, `Weak`, `Ptr` or what holds them (`Shared` and
 // `Atomic` are made to cross). The type is looked through as deep as it goes (9.181). `seen` is every struct and enum
 // met so far, on this path or another: the answer is a conjunction, so a type met again has either been found sendable
@@ -174,6 +153,9 @@ cx:tyctx.Cx
 done:Map[Int,Sum]
 open:Map[Int,Sum]
 work:List[ast.FnDecl]
+queued:Set[Int]
+callers:Map[Int,List[ast.FnDecl]]
+walking:Opt[ast.FnDecl]
 // The function being walked: what each local may hold (-1: `self`), the closures around, the values of `break`, its summary,
 // what each closure walked gives when called, and whether the next closure is the body of a scope.
 env:Map[Int,Val]
@@ -186,13 +168,15 @@ next_opened:Bool
 // the findings are wanted, the findings.
 crossing:List[Int]
 second:Bool
+// What `break` and `continue` leave in the locals, for each loop being walked.
+jumps:List[Map[Int,Val]]
 report:Bool
 found:List[diag.Diag]
 // Where the findings of the function being walked begin.
 first:Int
 }
 pub fn new(ck:typeck.Ck)->Sums{
-Sums{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,targets:ck.method_targets,cx:ck.cx,done:Map.new(),open:Map.new(),work:[],env:Map.new(),frames:[],breaks:[],cur:nothing(),results:Map.new(),next_opened:false,crossing:[],second:false,report:false,found:[],first:0}
+Sums{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,targets:ck.method_targets,cx:ck.cx,done:Map.new(),open:Map.new(),work:[],queued:Set.new(),callers:Map.new(),walking:none,env:Map.new(),frames:[],breaks:[],cur:nothing(),results:Map.new(),next_opened:false,crossing:[],second:false,jumps:[],report:false,found:[],first:0}
 }
 impl Sums{
 /// The function that `callee` names: by its name, `module.name` or as a method of an `impl`.
@@ -247,27 +231,29 @@ some(s)=>return s
 none=>{}
 }
 let _n=self.demand(f)
-loop{
-var changed=false
-var i=0
-while i<self.work.len(){
-let g=self.work[i]
+// A function is walked again only when the summary of one it calls has grown; the last one found is walked first.
+while not self.work.is_empty(){
+let g=self.work[self.work.len()-1]
+let _t=self.work.pop()
+let at=g.name.span.lo
+let _q=self.queued.remove(at)
+self.walking=some(g)
 let s=self.walk(g)
-if not same(s,self.open.get(g.name.span.lo).unwrap_or(nothing())){
-let _p=self.open.insert(g.name.span.lo,s)
-changed=true
-}
-i+=1
-}
-if not changed{
-break
+self.walking=none
+if not same(s,self.open.get(at).unwrap_or(nothing())){
+let _p=self.open.insert(at,s)
+for c in self.callers.get(at).unwrap_or([]){
+if self.queued.insert(c.name.span.lo){
+self.work.push(c)
 }
 }
-for g in self.work{
-let _p=self.done.insert(g.name.span.lo,self.open.get(g.name.span.lo).unwrap_or(nothing()))
 }
-self.work=[]
+}
+for x in self.open.entries(){
+let _p=self.done.insert(x.0,x.1)
+}
 self.open=Map.new()
+self.callers=Map.new()
 self.done.get(f.name.span.lo).unwrap_or(nothing())
 }
 // The summary of a function called by the one being walked, as far as it is known; it joins the fixed point.
@@ -277,11 +263,23 @@ match self.done.get(at){
 some(s)=>return s
 none=>{}
 }
+match self.walking{
+some(g)=>{
+var by=self.callers.get(at).unwrap_or([])
+if not by.any(|x|x.name.span.lo==g.name.span.lo){
+by.push(g)
+let _c=self.callers.insert(at,by)
+}
+}
+none=>{}
+}
 match self.open.get(at){
 some(s)=>s
 none=>{
 let _p=self.open.insert(at,nothing())
+if self.queued.insert(at){
 self.work.push(f)
+}
 nothing()
 }
 }
@@ -294,6 +292,7 @@ self.results=Map.new()
 self.next_opened=false
 self.crossing=[]
 self.second=false
+self.jumps=[]
 self.cur=nothing()
 for i in 0..f.params.len(){
 var v=empty()
@@ -334,18 +333,6 @@ if ast.item_pkg(it)!="std"{
 user.push(it)
 }
 }
-// Only a local of the program that is not `Send` can make such a closure.
-var any=false
-for l in 0..locals.len(){
-var seen:List[Int]=[]
-if not is_send(self.cx,locals[l],mut seen)and user.any(|it|it.span.lo<=self.rlocals[l].lo and self.rlocals[l].lo<it.span.hi){
-any=true
-break
-}
-}
-if not any{
-return[]
-}
 var fns:List[(ast.FnDecl,ast.Span)]=[]
 var tests:List[(ast.Block,ast.Span)]=[]
 for it in user{
@@ -370,6 +357,17 @@ _=>{}
 Test(t)=>tests.push((t.body,it.span))
 _=>{}
 }
+}
+// Only a closure of the program that captures a value that is not `Send` can make such a closure.
+var bodies=tests.map(|t|t.0)
+for f in fns{
+match f.0.body{
+some(b)=>bodies.push(b)
+none=>{}
+}
+}
+if not self.holds_unsent(bodies,locals){
+return[]
 }
 self.found=[]
 var out:List[diag.Diag]=[]
@@ -406,6 +404,59 @@ self.report=false
 self.keep_new(t.1,known,mut out)
 }
 out
+}
+// Whether a closure written in `bodies` captures a local whose value is not `Send`.
+fn holds_unsent(self,bodies:List[ast.Block],locals:List[types.Ty])->Bool{
+var unsent:Set[Int]=Set.new()
+for l in 0..locals.len(){
+var seen:List[Int]=[]
+if not is_send(self.cx,locals[l],mut seen){
+let _p=unsent.insert(l)
+}
+}
+for b in bodies{
+for e in ast.walk_block(b,[]){
+match e.kind{
+Closure{body,..}=>{
+for x in ast.walk(body,[]){
+let at=match x.kind{
+Ident(_)=>x.span.lo
+StructLit{..}=>-2
+_=>-1
+}
+if at>=0{
+match self.local(at){
+some(l)=>{
+if unsent.contains(l)and self.rlocals[l].lo<e.span.lo{
+return true
+}
+}
+none=>{}
+}
+}else if at==-2{
+match x.kind{
+StructLit{fields,..}=>{
+for f in fields{
+match self.local(f.name.span.lo){
+some(l)=>{
+if f.value.is_none()and unsent.contains(l)and self.rlocals[l].lo<e.span.lo{
+return true
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+}
+false
 }
 // The findings of the item at `span` that ownership has not made: it names the same local there.
 fn keep_new(self,span:ast.Span,known:List[diag.Diag],mut out:List[diag.Diag]){
@@ -656,13 +707,43 @@ _=>none
 // may not run at all.
 fn rounds(mut self,b:ast.Block){
 let before=self.env
+self.jumps.push(Map.new())
 let _a=self.block(b)
 if not self.second{
+self.merge(before)
+self.merge(self.jumps[self.jumps.len()-1])
 self.second=true
 let _b=self.block(b)
 self.second=false
 }
 self.merge(before)
+self.merge(self.jumps[self.jumps.len()-1])
+let _j=self.jumps.pop()
+}
+// A `break` or `continue` takes what the locals hold to the loop.
+fn jump(mut self){
+if self.jumps.is_empty(){
+return
+}
+var out=self.jumps[self.jumps.len()-1]
+for x in self.env.entries(){
+var v=out.get(x.0).unwrap_or(empty())
+join(mut v,x.1)
+let _p=out.insert(x.0,v)
+}
+self.jumps[self.jumps.len()-1]=out
+}
+fn never(self,e:ast.Expr)->Bool{
+match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(TNever)=>true
+_=>false
+}
+}
+fn diverges(self,b:ast.Block)->Bool{
+b.stmts.any(|s|match s.kind{
+ExprStmt(e)=>self.never(e)
+_=>false
+})
 }
 fn whole(self,e:ast.Expr)->Opt[Int]{
 match e.kind{
@@ -770,12 +851,12 @@ let b=match else_{
 some(x)=>self.expr(x)
 none=>empty()
 }
-// What a branch that leaves the function put into a local is not seen after it.
+// What a branch that never comes back put into a local is not seen after it (`break` and `continue` keep theirs).
 let else_leaves=match else_{
-some(x)=>leaves(x)
+some(x)=>self.never(x)
 none=>false
 }
-if not tail_leaves(then){
+if not self.diverges(then){
 if else_leaves{
 self.env=after
 }else{
@@ -800,7 +881,7 @@ none=>{}
 }
 let v=self.expr(arm.body)
 join(mut out,v)
-if leaves(arm.body){
+if self.never(arm.body){
 continue
 }
 match after{
@@ -864,6 +945,11 @@ self.breaks[self.breaks.len()-1]=b
 }
 none=>{}
 }
+self.jump()
+empty()
+}
+Continue=>{
+self.jump()
 empty()
 }
 _=>empty()
@@ -944,8 +1030,8 @@ if literal{
 let _c=self.crossing.pop()
 }
 add(mut self.cur.crosses,v.from)
-// (What a closure written here captures is judged where it is read.)
-if self.report and not literal and v.dirt.is_some(){
+// (What a closure written in `spawn` and its like captures is judged by ownership, which knows that the call crosses.)
+if self.report and not(literal and spawns)and v.dirt.is_some(){
 self.finding(args[k].expr.span,v.dirt.unwrap_or(("","")),"what this value holds")
 }
 }

@@ -27,6 +27,10 @@ fn a_closure_that_is_not_send_is_followed_through_values_and_functions() {
     refused("dirty in one branch, clean in a later one", &spawned("    var f = clean()\n    let a = true\n    if a {\n        f = mk()\n    }\n    if a {\n        f = clean()\n    }\n", "s.spawn(f)"));
     refused("passed to a function that spawns it", &format!("{HEAD}fn go(f: || -> Int) {{\n    task.scope(|s| {{\n        print(s.spawn(f).join())\n    }})\n}}\nfn main() {{\n    go(mk())\n}}\n"));
     refused("passed to a function that captures it in a task", &format!("fn go(s: task.Scope, f: || -> Int) -> Int {{\n    s.spawn(|| f() + 1).join()\n}}\n{}", spawned("    let d = mk()\n", "s.spawn(|| go(s, d))")));
+    let go = "fn go(f: || -> Int) {\n    task.scope(|s| {\n        print(s.spawn(f).join())\n    })\n}\n";
+    refused("written at a call of a function that spawns it", &format!("{HEAD}{go}fn main() {{\n    let p: Ptr[Int] = unsafe {{ Ptr.alloc(1) }}\n    go(|| unsafe {{ p.read() }})\n}}\n"));
+    let k = "struct K {\n    n: Int\n}\nimpl K {\n    fn go(self, s: task.Scope, f: || -> Int) -> Int {\n        s.spawn(|| f() + self.n).join()\n    }\n}\n";
+    refused("written at a call of a method that captures it in a task", &format!("{HEAD}{k}{}", spawned("    let p: Ptr[Int] = unsafe { Ptr.alloc(1) }\n    let k = K { n: 1 }\n", "s.spawn(|| k.go(s, || unsafe { p.read() }))")));
 }
 
 /// What stays on its task, and what is made clean again, is accepted.
@@ -34,4 +38,12 @@ fn a_closure_that_is_not_send_is_followed_through_values_and_functions() {
 fn a_closure_that_is_not_send_is_used_on_its_own_task() {
     let src = format!("{HEAD}fn go(f: || -> Int) -> Int {{\n    task.scope(|s| s.spawn(f).join())\n}}\nfn here(f: || -> Int) -> Int {{\n    f()\n}}\nfn main() {{\n    var f = mk()\n    print(here(f))\n    f = clean()\n    print(go(f))\n    let d = mk()\n    let n = here(d)\n    let l = [n, 2]\n    task.scope(|s| {{\n        print(s.spawn(|| n + l.len()).join())\n        print(s.spawn(clean()).join())\n    }})\n    var h = mk()\n    print(h())\n    if true {{\n        h = clean()\n        print(go(h))\n    }}\n}}\n");
     assert_eq!(common::interp(&src), Ok("7\n1\n9\n1\n7\n1\n".to_string()));
+}
+
+/// What a branch that never comes back put into a local is not seen after it.
+#[test]
+fn a_branch_that_does_not_come_back_leaves_nothing_behind() {
+    let src = format!("{HEAD}fn go(f: || -> Int) -> Int {{\n    task.scope(|s| s.spawn(f).join())\n}}\nfn main() {{\n    var f = clean()\n    for i in 0..2 {{\n        if i == 0 {{\n            f = mk()\n            print(f())\n            f = clean()\n            continue\n        }}\n        print(go(f))\n    }}\n    var g = clean()\n    if false {{\n        g = mk()\n        panic(\"stop\")\n    }}\n    print(go(g))\n}}\n");
+    assert_eq!(common::interp(&src), Ok("7\n1\n1\n".to_string()));
+    refused("kept by a break", &format!("{HEAD}fn main() {{\n    var f = clean()\n    loop {{\n        if true {{\n            f = mk()\n            break\n        }}\n    }}\n    task.scope(|s| {{\n        print(s.spawn(f).join())\n    }})\n}}\n"));
 }
