@@ -195,3 +195,11 @@ fn a_reserved_word_as_a_name_is_explained() {
         assert!(common::codes(&src).is_empty(), "{w}: {:?}", common::codes(&src));
     }
 }
+
+/// `load`, `store` and `add` of an `Atomic` neither trap nor allocate (`add` wraps), so a function that promises both
+/// may use them.
+#[test]
+fn atomic_load_store_and_add_are_nopanic_and_noalloc() {
+    let src = "fn bump(a: Atomic[Int], done: Atomic[Bool]) -> Int !noalloc !nopanic {\n    done.store(false)\n    let before = a.add(1)\n    if done.load() {\n        a.store(before)\n    }\n    a.load()\n}\n\npub fn main() !io {\n    let a = Atomic.new(9223372036854775807)\n    print(\"{bump(a, Atomic.new(true))}\")\n}\n";
+    assert_eq!(same("atomic_bounds.sq", src), "-9223372036854775808\n");
+}
