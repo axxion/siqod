@@ -1,0 +1,691 @@
+// What a `comptime for` over the fields of a type needs of them (`E0428`). The body of the loop is checked once, with the field's type as a parameter that has
+// the bounds of `T`: `T: Field` says that the struct implements `Field`, not that every field of it does. Whether they do is known where `T` is: this
+// pass follows the calls of the program from the code without type parameters into the generic functions, as a build makes instances of them, unrolls each
+// loop for the type it gets, and asks of every field what the body asks of the parameter: the trait of a method, a bound of a function it is given to, an
+// operator, a `dyn`. The error is at the call that gives the type (at the `impl` when a default body of the trait has the loop). The loops of the standard library
+// are not walked: the traits they need are derived, and a derive asks the fields already.
+use pkg.ast
+use pkg.diag
+use pkg.polyrec
+use pkg.typeck
+use pkg.tyctx
+use pkg.types
+// A type that must implement a trait, with the place in the generic code that needs it.
+struct Need{
+ty:types.Ty
+tr:Str
+// `+` of the operands themselves: two texts or two lists have it without the trait.
+adds:Bool
+lo:Int
+hi:Int
+}
+// A method of a trait called on `recv`: which function it is depends on the type.
+struct OnTrait{
+recv:types.Ty
+tr:Str
+name:Str
+given:List[(Str,types.Ty)]
+lo:Int
+hi:Int
+}
+// A `comptime for`: the parameter that stands for the field's type, the type of its base (`TypeInfo[T]` or `VariantInfo[T, V]`), and its extent.
+struct Loop{
+param:Str
+base:types.Ty
+which:Str
+lo:Int
+hi:Int
+}
+struct Node{
+name:Str
+needs:List[Need]
+calls:List[polyrec.CallTo]
+traits:List[OnTrait]
+loops:List[Loop]
+}
+// One unrolled step: the types of the loop parameters, and in words the field the innermost one is at.
+struct Step{
+map:Map[Str,types.Ty]
+at:Str
+// The variant each `variants` loop is at, by its parameter.
+variant:Map[Str,(types.Ty,Int)]
+}
+struct Work{
+key:Str
+map:Map[Str,types.Ty]
+// Where the program gives the type (-1: this code has no parameters itself).
+lo:Int
+hi:Int
+}
+struct Walk{
+ck:typeck.Ck
+nodes:Map[Str,Node]
+todo:List[Work]
+seen:Set[Str]
+found:List[diag.Diag]
+said:Set[Str]
+}
+// The instances looked at, and the length of a type's text, before the pass gives up (a recursion without end is `E0114`).
+const MAX_WORK:Int=20000
+const MAX_TEXT:Int=2000
+/// The findings over the first `nuser` items of the program.
+pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+var w=Walk{ck:ck,nodes:Map.new(),todo:[],seen:Set.new(),found:[],said:Set.new()}
+if not(0..nuser).any(|i|has_loop(ck.cx.items[i])){
+return[]
+}
+var roots:List[Work]=[]
+for i in 0..nuser{
+if ast.item_pkg(ck.cx.items[i])=="std"{
+continue
+}
+match ck.cx.items[i].kind{
+Fn(f)=>{
+let key="I{i}"
+w.add(key,f.name.name,f.body,types.Ty.TError)
+if f.generics.is_empty(){
+roots.push(root(key,Map.new()))
+}
+}
+Impl(im)=>{
+let k=polyrec.impl_of(ck,i)
+if k<0{
+continue
+}
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+let key="M{k}.{f.name.name}"
+w.add(key,f.name.name,f.body,ck.cx.impls[k].target)
+if f.generics.is_empty()and im.generics.is_empty(){
+roots.push(root(key,Map.new()))
+}
+}
+_=>{}
+}
+}
+}
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>{
+w.add("T{t.name.name}.{f.name.name}",f.name.name,f.body,types.Ty.TParam("Self"))
+}
+_=>{}
+}
+}
+}
+Test(t)=>{
+let key="B{i}"
+w.add(key,"test",some(t.body),types.Ty.TError)
+roots.push(root(key,Map.new()))
+}
+_=>{}
+}
+}
+// The default bodies an `impl` without parameters takes over are functions of its type, called or not.
+for im in ck.cx.impls{
+if im.item>=nuser or not im.generics.is_empty(){
+continue
+}
+match im.trait_{
+some(tr)=>w.defaults(im,tr)
+none=>{}
+}
+}
+for r in roots{
+w.push(r)
+}
+var n=0
+while n<w.todo.len()and n<MAX_WORK{
+let job=w.todo[n]
+w.visit(job)
+n+=1
+}
+w.found
+}
+// Whether the code of the item, not one of the library, has a loop over fields or variants.
+fn has_loop(item:ast.Item)->Bool{
+if ast.item_pkg(item)=="std"{
+return false
+}
+match item.kind{
+Fn(f)=>loops_in(f.body)
+Impl(im)=>im.items.any(|it|fn_loops(it))
+Trait(t)=>t.items.any(|it|fn_loops(it))
+Test(t)=>loops_in(some(t.body))
+_=>false
+}
+}
+fn fn_loops(it:ast.Item)->Bool{
+match it.kind{
+Fn(f)=>loops_in(f.body)
+_=>false
+}
+}
+fn loops_in(body:Opt[ast.Block])->Bool{
+match body{
+some(b)=>ast.walk_block(b,[]).any(|e|match e.kind{
+Comptime(x)=>ast.reflect_loop(x).is_some()
+_=>false
+})
+none=>false
+}
+}
+fn root(key:Str,map:Map[Str,types.Ty])->Work{
+Work{key:key,map:map,lo:-1,hi:-1}
+}
+impl Walk{
+// Reads a body.
+fn add(mut self,key:Str,name:Str,body:Opt[ast.Block],self_ty:types.Ty){
+match body{
+some(b)=>{
+let _p=self.nodes.insert(key,read(self.ck,name,b,self_ty))
+}
+none=>{}
+}
+}
+fn push(mut self,job:Work){
+if not self.nodes.contains(job.key){
+return
+}
+var key=job.key
+for p in job.map.keys().sorted(){
+match job.map.get(p){
+some(t)=>key="{key} {p}={self.ck.cx.show(t)}"
+none=>{}
+}
+}
+if key.byte_len()>MAX_TEXT or self.seen.contains(key){
+return
+}
+self.seen.insert(key)
+self.todo.push(job)
+}
+fn defaults(mut self,im:tyctx.ImplDef,tr:Str){
+let def=match self.ck.cx.traits.get(tr){
+some(d)=>d
+none=>return
+}
+for m in def.methods{
+if m.has_default and m.sig.generics.is_empty()and not im.methods.any(|x|x.name==m.sig.name){
+self.push(Work{key:"T{tr}.{m.sig.name}",map:trait_map(def,im,im.target,Map.new()),lo:im.lo,hi:im.hi})
+}
+}
+}
+// Whether a build makes a `default` of the type without an `impl` (`lower.chosen_default`): zeros, empty lists, `none`, and a struct of such parts.
+// A function, a pointer or an enum has none.
+fn has_default(mut self,t:types.Ty)->Bool{
+if self.ck.implements(t,"Default")!=some(false){
+return true
+}
+match t{
+TInt(_)|TFloat(_)|TBool|TChar|TStr|TBytes|TUnit=>true
+TTuple(ts)=>{
+for x in ts{
+if not self.has_default(x){
+return false
+}
+}
+true
+}
+TBuiltin(b,_)=>match types.array_of(t){
+some(ar)=>self.has_default(ar.0)
+none=>b==types.BuiltinTy.List
+}
+TAdt(id,args)=>{
+if id==0{
+return true
+}
+let def=self.ck.cx.adts[id]
+match def.kind{
+StructKind(fs)=>{
+var map:Map[Str,types.Ty]=Map.new()
+for i in 0..def.generics.len(){
+if i<args.len(){
+let _p=map.insert(def.generics[i],args[i])
+}
+}
+for f in fs{
+if not self.has_default(typeck.subst_map(f.ty,map)){
+return false
+}
+}
+true
+}
+EnumKind(_)=>false
+}
+}
+_=>false
+}
+}
+fn visit(mut self,job:Work){
+let node=match self.nodes.get(job.key){
+some(n)=>n
+none=>return
+}
+for x in node.needs{
+for s in self.steps(node,job,x.lo,[x.ty]){
+let t=typeck.subst_map(x.ty,s.map)
+if not is_open(t)and not(x.adds and self.ck.is_seq(t))and self.ck.implements(t,x.tr)==some(false)and not(x.tr=="Default"and self.has_default(t)){
+self.report(job,node,x,t,s)
+}
+}
+}
+for c in node.calls{
+if not self.nodes.contains(c.to){
+continue
+}
+for s in self.steps(node,job,c.lo,c.given.map(|g|g.1)){
+self.go(job,c.to,bound(c.given,s.map),c.lo,c.hi)
+}
+}
+for c in node.traits{
+var tys=c.given.map(|g|g.1)
+tys.push(c.recv)
+for s in self.steps(node,job,c.lo,tys){
+let t=typeck.subst_map(c.recv,s.map)
+if not is_open(t){
+self.go_trait(job,c,t,bound(c.given,s.map))
+}
+}
+}
+}
+fn go(mut self,job:Work,to:Str,map:Map[Str,types.Ty],lo:Int,hi:Int){
+self.push(if job.lo<0{Work{key:to,map:map,lo:lo,hi:hi}}else{Work{key:to,map:map,lo:job.lo,hi:job.hi}})
+}
+// The method of the `impl` for `t`, or the default body of the trait.
+fn go_trait(mut self,job:Work,c:OnTrait,t:types.Ty,given:Map[Str,types.Ty]){
+let head=match self.ck.cx.head(t){
+some(h)=>h
+none=>return
+}
+let def=match self.ck.cx.traits.get(c.tr){
+some(d)=>d
+none=>return
+}
+for i in 0..self.ck.cx.impls.len(){
+let im=self.ck.cx.impls[i]
+if im.trait_!=some(c.tr)or self.ck.cx.head(im.target)!=some(head){
+continue
+}
+if im.methods.any(|m|m.name==c.name){
+var map=given
+polyrec.bind(im.target,t,mut map)
+self.go(job,"M{i}.{c.name}",map,c.lo,c.hi)
+}else{
+self.go(job,"T{c.tr}.{c.name}",trait_map(def,im,t,given),c.lo,c.hi)
+}
+return
+}
+}
+// The types of the loop parameters around the place `at`, one step for each field (one alone where `tys` name no loop parameter).
+fn steps(self,node:Node,job:Work,at:Int,tys:List[types.Ty])->List[Step]{
+let first=Step{map:job.map,at:"",variant:Map.new()}
+if not tys.any(|t|has_loop_param(t)){
+return[first]
+}
+var now=[first]
+for l in node.loops{
+if at<l.lo or at>=l.hi{
+continue
+}
+var next:List[Step]=[]
+for s in now{
+for x in self.unroll(l,s){
+next.push(x)
+}
+}
+now=next
+}
+now
+}
+fn unroll(self,l:Loop,s:Step)->List[Step]{
+var out:List[Step]=[]
+let a=match l.base{
+TAdt(_,a)=>a
+_=>return out
+}
+let owner=typeck.subst_map(a[0],s.map)
+if is_open(owner){
+return out
+}
+let shown=self.ck.cx.show(owner)
+if l.which=="variants"{
+let vs=self.variants(owner)
+for k in 0..vs.len(){
+var next=s
+let _p=next.map.insert(l.param,types.Ty.TTuple(vs[k].1.map(|f|f.1)))
+let _v=next.variant.insert(l.param,(owner,k))
+next.at="the variant `{vs[k].0}` of `{shown}`"
+out.push(next)
+}
+return out
+}
+var fields:List[(Str,types.Ty)]=[]
+var of="`{shown}`"
+if a.len()>1{
+// `v.fields` of a variant.
+match a[1]{
+TParam(p)=>{
+match s.variant.get(p){
+some(v)=>{
+let vs=self.variants(v.0)
+if v.1<vs.len(){
+fields=vs[v.1].1
+of=if vs[v.1].0==""{of}else{"`{shown}.{vs[v.1].0}`"}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}else{
+fields=self.fields(owner)
+}
+for f in fields{
+var next=s
+let _p=next.map.insert(l.param,f.1)
+next.at="the field `{f.0}` of {of}"
+out.push(next)
+}
+out
+}
+fn fields(self,t:types.Ty)->List[(Str,types.Ty)]{
+match t{
+TTuple(ts)=>(0..ts.len()).map(|i|("{i}",ts[i]))
+TAdt(id,args)=>{
+let map=self.adt_args(id,args)
+match self.ck.cx.adts[id].kind{
+StructKind(fs)=>fs.map(|f|(f.name,typeck.subst_map(f.ty,map)))
+EnumKind(_)=>[]
+}
+}
+_=>[]
+}
+}
+fn variants(self,t:types.Ty)->List[(Str,List[(Str,types.Ty)])]{
+match t{
+TAdt(id,args)=>{
+match self.ck.cx.adts[id].kind{
+EnumKind(vs)=>{
+let map=self.adt_args(id,args)
+var out:List[(Str,List[(Str,types.Ty)])]=[]
+for v in vs{
+var fs:List[(Str,types.Ty)]=[]
+for i in 0..v.fields.len(){
+fs.push((if v.named{v.fields[i].name}else{"{i}"},typeck.subst_map(v.fields[i].ty,map)))
+}
+out.push((v.name,fs))
+}
+out
+}
+StructKind(_)=>[("",self.fields(t))]
+}
+}
+TTuple(_)=>[("",self.fields(t))]
+_=>[]
+}
+}
+fn adt_args(self,id:Int,args:List[types.Ty])->Map[Str,types.Ty]{
+var map:Map[Str,types.Ty]=Map.new()
+let gs=self.ck.cx.adts[id].generics
+for i in 0..gs.len(){
+if i<args.len(){
+let _p=map.insert(gs[i],args[i])
+}
+}
+map
+}
+fn report(mut self,job:Work,node:Node,x:Need,t:types.Ty,s:Step){
+let shown=self.ck.cx.show(t)
+if self.said.contains("{s.at} {shown} {x.tr}"){
+return
+}
+self.said.insert("{s.at} {shown} {x.tr}")
+let at=if job.lo<0{(x.lo,x.hi)}else{(job.lo,job.hi)}
+var d=diag.error("E0428",at.0,at.1,"`{shown}` does not implement `{x.tr}`, which `{node.name}` needs of {s.at}")
+let code=self.ck.src.byte_slice(x.lo,x.hi)
+d.note("`{node.name}` goes over the fields with `comptime for`, and `{code}` needs `{x.tr}` for the type of each: write `impl {x.tr} for {shown}`, or leave the field out of the type")
+self.found.push(d)
+}
+}
+// The types of `given` in the instance `map`.
+fn bound(given:List[(Str,types.Ty)],map:Map[Str,types.Ty])->Map[Str,types.Ty]{
+var out:Map[Str,types.Ty]=Map.new()
+for g in given{
+let _p=out.insert(g.0,typeck.subst_map(g.1,map))
+}
+out
+}
+// `Self` and the parameters of the trait `def` as `im` implements it for `t`.
+fn trait_map(def:tyctx.TraitDef,im:tyctx.ImplDef,t:types.Ty,given:Map[Str,types.Ty])->Map[Str,types.Ty]{
+var mine:Map[Str,types.Ty]=Map.new()
+polyrec.bind(im.target,t,mut mine)
+var out=given
+for k in 0..def.generics.len(){
+if k<im.trait_args.len(){
+let _p=out.insert(def.generics[k],typeck.subst_map(im.trait_args[k],mine))
+}
+}
+let _s=out.insert("Self",t)
+out
+}
+fn any_param(t:types.Ty,want:|Str|->Bool)->Bool{
+match t{
+TParam(n)=>want(n)
+TTuple(ts)=>ts.any(|x|any_param(x,want))
+TAdt(_,ts)=>ts.any(|x|any_param(x,want))
+TBuiltin(_,ts)=>ts.any(|x|any_param(x,want))
+TFn(ps,r,_)=>ps.any(|x|any_param(x,want))or any_param(r,want)
+_=>false
+}
+}
+// A type with a parameter nothing gave: no instance to judge.
+fn is_open(t:types.Ty)->Bool{
+any_param(t,|_n|true)
+}
+// The parameter of a loop is named `f@<offset>` (`typeck.reflect_for`).
+fn has_loop_param(t:types.Ty)->Bool{
+any_param(t,|n|n.contains("@"))
+}
+// The traits that are never missing in a build: a value is copied without a `Clone`, and no `Json` or `Send` is written by hand for a type
+// whose parts lack it.
+fn made(tr:Str)->Bool{
+["Json","Send","Clone"].contains(tr)
+}
+fn read(ck:typeck.Ck,name:Str,body:ast.Block,self_ty:types.Ty)->Node{
+let all=ast.walk_block(body,[])
+var loops:List[Loop]=[]
+for e in all{
+match e.kind{
+Comptime(x)=>{
+match ast.reflect_loop(x){
+some((pat,base,which,b))=>{
+let who=match pat.kind{
+Bind(id)=>id.name
+_=>"_"
+}
+match polyrec.type_at(ck,base.span){
+some(t)=>loops.push(Loop{param:"{who}@{pat.span.lo}",base:t,which:which,lo:b.span.lo,hi:b.span.hi})
+none=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+var out=Node{name:name,needs:[],calls:polyrec.calls_of(ck,body),traits:[],loops:loops.sorted_by(|l|l.lo)}
+for c in out.calls{
+for n in call_needs(ck,c){
+out.needs.push(n)
+}
+}
+for e in all{
+match e.kind{
+Field{base,..}=>{
+match ck.method_targets.get(typeck.key(e.span.lo,e.span.hi)){
+some(mt)=>{
+match mt.origin{
+OTrait(tr)=>{
+let recv=receiver(ck,base,self_ty)
+match recv{
+some(t)=>{
+if has_loop_param(t)and not made(tr){
+out.needs.push(Need{ty:t,tr:tr,adds:false,lo:e.span.lo,hi:e.span.hi})
+}
+let given=method_args(ck,tr,mt.name,e)
+out.traits.push(OnTrait{recv:t,tr:tr,name:mt.name,given:given,lo:e.span.lo,hi:e.span.hi})
+}
+none=>{}
+}
+}
+OImpl(_)=>{}
+}
+}
+none=>{}
+}
+}
+Index{base:inner,..}=>{
+match ck.dyn_wraps.get(typeck.key(e.span.lo,e.span.hi)){
+some(tr)=>{
+match inner.kind{
+Field{base:recv,..}=>{
+match polyrec.type_at(ck,recv.span){
+some(t)=>{
+if has_loop_param(t){
+out.needs.push(Need{ty:t,tr:tr,adds:false,lo:e.span.lo,hi:e.span.hi})
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+Binary{op,lhs,..}=>{
+let tr=op_trait(op)
+match polyrec.type_at(ck,lhs.span){
+some(t)=>{
+if tr!=""and has_loop_param(t){
+out.needs.push(Need{ty:t,tr:tr,adds:tr=="Add",lo:e.span.lo,hi:e.span.hi})
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+out
+}
+fn op_trait(op:ast.BinOp)->Str{
+match op{
+Eq=>"Eq"
+Ne=>"Eq"
+Lt=>"Ord"
+Le=>"Ord"
+Gt=>"Ord"
+Ge=>"Ord"
+Add=>"Add"
+Sub=>"Sub"
+Mul=>"Mul"
+Div=>"Div"
+Rem=>"Rem"
+_=>""
+}
+}
+// The type a method of a trait is called on: that of the value, or the type named (`F.read(s)`, `Self.make()`).
+fn receiver(ck:typeck.Ck,base:ast.Expr,self_ty:types.Ty)->Opt[types.Ty]{
+match base.kind{
+Ident(g)=>{
+match ck.uses.get(base.span.lo){
+some(Generic)=>return some(types.Ty.TParam(g))
+_=>{}
+}
+}
+SelfType=>return some(self_ty)
+_=>{}
+}
+polyrec.type_at(ck,base.span)
+}
+// The type arguments of a method of a trait, from the type it is used with.
+fn method_args(ck:typeck.Ck,tr:Str,name:Str,callee:ast.Expr)->List[(Str,types.Ty)]{
+var map:Map[Str,types.Ty]=Map.new()
+match ck.cx.traits.get(tr){
+some(def)=>{
+for m in def.methods{
+if m.sig.name==name and not m.sig.generics.is_empty(){
+match polyrec.type_at(ck,callee.span){
+some(TFn(params,ret,_))=>{
+let n=if m.sig.params.len()<params.len(){m.sig.params.len()}else{params.len()}
+for k in 0..n{
+polyrec.bind(m.sig.params[k].ty,types.unmut(params[k]),mut map)
+}
+polyrec.bind(m.sig.ret,ret,mut map)
+}
+_=>{}
+}
+}
+}
+}
+none=>{}
+}
+let _r=map.remove("Self")
+polyrec.pairs(map)
+}
+// The bounds that the function called has on what it is given of a loop.
+fn call_needs(ck:typeck.Ck,c:polyrec.CallTo)->List[Need]{
+var out:List[Need]=[]
+if not c.given.any(|g|has_loop_param(g.1)){
+return out
+}
+var sigs:List[tyctx.GenericSig]=[]
+let id=c.to.byte_slice(1,c.to.byte_len())
+if c.to.starts_with("I"){
+match ck.cx.items[id.int()].kind{
+Fn(f)=>{
+match ck.cx.fns.get(f.name.name){
+some(s)=>sigs=s.generics
+none=>{}
+}
+}
+_=>{}
+}
+}else{
+let dot=id.find(".").unwrap_or(0)
+let im=ck.cx.impls[id.byte_slice(0,dot).int()]
+let name=id.byte_slice(dot+1,id.byte_len())
+sigs=im.generics
+for m in im.methods{
+if m.name==name{
+for g in m.generics{
+sigs.push(g)
+}
+}
+}
+}
+for g in c.given{
+if not has_loop_param(g.1){
+continue
+}
+for s in sigs{
+if s.name!=g.0{
+continue
+}
+for tr in s.bounds{
+// A bound with operands of its own (`T: Mul[Int, T]`) is not the plain trait.
+if not made(tr)and not s.op_args.any(|o|o.0==tr){
+out.push(Need{ty:g.1,tr:tr,adds:false,lo:c.lo,hi:c.hi})
+}
+}
+}
+}
+out
+}
