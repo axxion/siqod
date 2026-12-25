@@ -122,3 +122,47 @@ fn the_sorts_give_the_order_of_the_old_merge_sorts_on_arm64_and_riscv64_under_qe
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Nearly sorted lists with ties, of every length to 100 and a few longer ones: the comparator sort (which leaves runs that are in order alone
+/// and finds the ends of a merge by binary search) orders them as the keyed sort does, positions with equal keys in their first order.
+const NEARLY: &str = r#"struct Item {
+    key: Int
+    at: Int
+}
+
+fn check(keys: List[Int]) {
+    let items = (0..keys.len()).map(|i| Item { key: keys[i], at: i })
+    let by_cmp = items.sort_by(|a, b| a.key.cmp(b.key))
+    let by_key = items.sort_by(|x| (x.key, x.at))
+    for i in 0..items.len() {
+        if by_cmp[i].at != by_key[i].at {
+            panic("at {i} of {keys}")
+        }
+    }
+}
+
+fn main() {
+    var n = 0
+    while n <= 1100 {
+        let up = (0..n).map(|i| i / 3)
+        check(up)
+        check(up.reversed())
+        check(up + [0])
+        check(up + [n / 6])
+        check([n / 6] + up)
+        check(up + up)
+        check((0..n).map(|i| (i * 7919) % 17))
+        check((0..n).map(|i| if i % 23 == 0 { 0 } else { i / 3 }))
+        n += if n < 100 { 1 } else { 333 }
+    }
+    print("ok")
+}
+"#;
+
+#[test]
+fn nearly_sorted_lists_with_ties_keep_the_order_of_a_stable_sort() {
+    let dir = common::program("nearly.sq", NEARLY);
+    let o = common::siq_in(&dir, &["run", "nearly.sq"]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str()), (0, "ok\n"), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
