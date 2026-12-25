@@ -11,7 +11,7 @@ What a program means: numbered rules with stable IDs. Covers tasks 9.467 (prose 
 - **V1** Every value is a value: `let b = a` is a logical copy, and a change through one name is never seen through another (lists, maps, structs, tuples, text, `Opt`). Sharing for cheap copies (reference counts, copy on write) is not observable. `run.rs::value_semantics`, `places.rs::rows_stored_in_loops_keep_value_semantics`, `str_append.rs::appending_to_a_text_keeps_it_a_value_on_every_backend`.
 - **V2** `Shared[T]` and `Atomic[T]` are the only handles to one changing value: a copy of the handle sees the same value. `get()` returns a copy. `diag/e0464_e0465_e0466_threads.sq`; probe.
 - **V3** A parameter `x: T` is read-only. `mut x: T` changes the caller's variable, field or element; `own x: T` takes the value. The mode is written at the call too (`f(mut x)`, `f(own x)`). `diag/e0405_modes.sq`.
-- **V4** After `f(own x)` the variable is dead until assigned again (`E0450`); `own` of a field or a temporary passes a copy. `diag/e0450_moves.sq`.
+- **V4** After `f(own x)` the variable is dead until assigned again (`E0450`); `own` of a field or a temporary passes a copy. The fix offered is `.clone()`, with `@derive(Clone)` where the type lacks it (`fix_hides.rs::the_copy_of_a_moved_value_compiles`). `diag/e0450_moves.sq`.
 - **V5** While a place is lent as `mut`, the same call cannot reach it another way (`E0452`); two elements with non-literal indexes count as the same place. `diag/e0452_deep_places.sq`, `diag/e0452_field_read.sq`.
 - **V6** A collection being iterated is the value it had when the loop began: changing the variable inside the loop does not change what is iterated. The bounds of `for i in a..b` are computed once. Probe.
 - **V7** A binding of a `match` or `let` pattern is a copy; reassigning the scrutinee does not change it. Probe.
@@ -112,6 +112,7 @@ What a program means: numbered rules with stable IDs. Covers tasks 9.467 (prose 
 
 - **U1** Raw memory (`Ptr`, `asm`, volatile) needs `unsafe { }` or an `!unsafe` function, and the effect shows in every `pub` signature above it; `extern` calls also need `!ffi`. `diag/e0441_unsafe.sq`, `volatile.rs::volatile_accesses_are_unsafe_effects`.
 - **U2** Inside unsafe code the program must keep the rules itself. A read or write out of range and a use after `free` trap on the interpreter and are **undefined in a native build**. `std.rs::raw_memory_errors_trap`. A wrong `extern` declaration or `asm` is undefined too.
+- **U2b** Text crosses to C whole or not at all: `s.to_c()` and `s.to_utf16_c()` trap on a NUL inside the text, where C would end it, and `Str.from_c(p)` traps on bytes that are not UTF-8, on the interpreter and natively. `Bytes.to_c`, `Bytes.from_c` and `Bytes.text_lossy` are the ways to say otherwise. `ffi.open`, `Lib.symbol` and `mmap.map` of a name with a NUL are an error or `none`. `c_text.rs`.
 - **U3** Safe code (no `!unsafe`, no `!ffi`) is meant to have no undefined behaviour. That claim rests on the parts below. Each is trusted, not proved.
 
 | Part | What its users rely on | Established in | Checked by |
