@@ -16,6 +16,10 @@ CInt(Int)
 CRange(Int,Int)
 CStr(Str)
 CFloat(Int)
+// A list of exactly this many elements; `CListMin(n)` is every list of `n` or more, where `n` is past every fixed pattern
+// of the match (see `Matcher.see`).
+CList(Int)
+CListMin(Int)
 }
 pub enum P{
 PWild
@@ -141,6 +145,15 @@ pub adts:List[types.AdtDef]
 // Set when a pattern could not be interpreted (it had a type error); callers then
 // skip coverage findings to avoid follow-up noise.
 pub bad:Bool
+// The list patterns of the match (`see`): the length the constructors stop at, or -1 without one; one past the longest
+// fixed pattern; the longest `pre` and the longest `post` of the `..` patterns.
+pub list_max:Int
+pub list_fixed:Int
+pub list_pre:Int
+pub list_post:Int
+}
+pub fn matcher(adts:List[types.AdtDef])->Matcher{
+Matcher{adts:adts,bad:false,list_max:-1,list_fixed:0,list_pre:0,list_post:0}
 }
 fn subst_map(t:types.Ty,m:Map[Str,types.Ty])->types.Ty{
 if m.is_empty(){
@@ -203,6 +216,17 @@ TTuple(_)=>some([Ctor.CSingle])
 TUnit=>some([Ctor.CSingle])
 TBool=>some([Ctor.CBool(false),Ctor.CBool(true)])
 TNever=>some([])
+TBuiltin(b,_)=>{
+if b!=types.BuiltinTy.List or self.list_max<0{
+return none
+}
+var out:List[Ctor]=[]
+for n in 0..self.list_max{
+out.push(Ctor.CList(n))
+}
+out.push(Ctor.CListMin(self.list_max))
+some(out)
+}
 _=>none
 }
 }
@@ -234,7 +258,117 @@ CSingle=>ts
 _=>[]
 }
 }
+TBuiltin(b,args)=>{
+if b!=types.BuiltinTy.List or args.len()!=1{
+return []
+}
+var out:List[types.Ty]=[]
+match c{
+CList(n)=>{
+for _i in 0..n{
+out.push(args[0])
+}
+}
+CListMin(n)=>{
+for _i in 0..n{
+out.push(args[0])
+}
+}
+_=>{}
+}
+out
+}
 _=>[]
+}
+}
+// Look at a pattern before any of them is lowered: the constructors of a list come from all the list patterns of the match.
+// A list of `list_max` elements or more is matched by the same patterns as every longer one.
+pub fn see(mut self,p:ast.Pat){
+match p.kind{
+Slice{pre,rest,post}=>{
+if rest.is_none(){
+if pre.len()+1>self.list_fixed{
+self.list_fixed=pre.len()+1
+}
+}else{
+if pre.len()>self.list_pre{
+self.list_pre=pre.len()
+}
+if post.len()>self.list_post{
+self.list_post=post.len()
+}
+}
+// Past `list_max` elements a `..` pattern's front and back never overlap, and no fixed pattern matches.
+let both=self.list_pre+self.list_post
+self.list_max=if self.list_fixed>both{self.list_fixed}else{both}
+for q in ast.slice_parts(pre,rest,post){
+self.see(q)
+}
+}
+Tuple(ps)=>{
+for q in ps{
+self.see(q)
+}
+}
+Or(ps)=>{
+for q in ps{
+self.see(q)
+}
+}
+Variant{args,..}=>{
+for q in args{
+self.see(q)
+}
+}
+Struct{fields,..}=>{
+for f in fields{
+match f.1{
+some(q)=>self.see(q)
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+fn lower_slice(mut self,pre:List[ast.Pat],rest:Opt[ast.Pat],post:List[ast.Pat],ty:types.Ty)->P{
+let elem=match ty{
+TBuiltin(b,args)=>{
+if b!=types.BuiltinTy.List or args.len()!=1{
+return self.mark_bad()
+}
+args[0]
+}
+_=>return self.mark_bad()
+}
+var head:List[P]=[]
+for q in pre{
+head.push(self.lower(q,elem))
+}
+var tail_:List[P]=[]
+for q in post{
+tail_.push(self.lower(q,elem))
+}
+if rest.is_none(){
+return P.PCtor(Ctor.CList(head.len()),head)
+}
+// `[pre.., .., post..]` is the lengths from `pre + post` to `list_max`, each with `_` in the middle.
+var alts:List[P]=[]
+let min=head.len()+tail_.len()
+for n in min..self.list_max+1{
+var args=head
+for _i in 0..n-min{
+args.push(P.PWild)
+}
+for t in tail_{
+args.push(t)
+}
+alts.push(P.PCtor(if n==self.list_max{Ctor.CListMin(n)}else{Ctor.CList(n)},args))
+}
+if alts.len()==1{
+alts[0]
+}else{
+P.POr(alts)
 }
 }
 fn mark_bad(mut self)->P{
@@ -289,6 +423,7 @@ out.push(self.lower(a,ty))
 }
 P.POr(out)
 }
+Slice{pre,rest,post}=>self.lower_slice(pre,rest,post,ty)
 }
 }
 fn lower_struct(mut self,name:Str,fields:List[(ast.Ident,Opt[ast.Pat])],ty:types.Ty)->P{
@@ -539,6 +674,8 @@ CInt(x)=>"i{x}"
 CStr(s)=>"t{s}"
 CFloat(x)=>"f{x}"
 CRange(_,_)=>""
+CList(n)=>"l{n}"
+CListMin(n)=>"m{n}"
 }
 }
 fn head_keys(hs:List[Ctor])->Map[Str,Bool]{
@@ -895,6 +1032,18 @@ _=>"_"
 }
 TUnit=>"()"
 _=>{
+match c{
+CList(_)=>return "[{parts.join(", ")}]"
+// `..` after the longest `pre` of the match: the elements before it are the ones at the front of every such list.
+CListMin(_)=>{
+var shown=parts
+let front=self.list_pre==0 and self.list_post==0
+let at=if front or self.list_pre>parts.len(){parts.len()}else{self.list_pre}
+shown.insert(at,"..")
+return "[{shown.join(", ")}]"
+}
+_=>{}
+}
 match c{
 CSingle=>"({parts.join(", ")})"
 CBool(b)=>"{b}"

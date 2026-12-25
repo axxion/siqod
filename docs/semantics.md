@@ -24,6 +24,7 @@ What a program means: numbered rules with stable IDs. Covers tasks 9.467 (prose 
 - **EV4** `and` and `or` evaluate the right side only when needed. Probe.
 - **EV5** `match` evaluates the scrutinee once, then tries the arms in order; a guard runs only when its pattern matched. Probe.
 - **EV6** A block's value is its last expression. A `return`, `break` or tail value is computed before the `defer`s run (D1). Probe.
+- **EV7** A list pattern (`[]`, `[a, b]`, `[x, ..r]`, `[a, .., z]`) matches a `List[T]` only (a `FixList`, `Array` or `Bytes` is `E0412`). Its length is tested first (`==` without `..`, `>=` with it), so reading the elements never traps; `..` is written at most once (`E0109`). `..r` binds a copy of the elements between, built after the other sub-patterns matched; it is an allocation, so `!noalloc` refuses it (`E0511`). A `match` is exhaustive over lists of every length (`E0430` names a missing one, such as `[false, .., true]`), and a `let` whose list pattern can fail is `E0431`. `list_pattern.rs`, `exhaust_oracle.rs`.
 
 ## 3. Numbers
 
