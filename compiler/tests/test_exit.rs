@@ -1,4 +1,5 @@
-//! `proc.exit` in a test, a property or a fuzz block is a failure of that block, in every way of running them.
+//! `proc.exit` in a test, a property or a fuzz block is a failure of that block, in every way of running them; and the call
+//! is typed as not returning, so that it may end a branch of a value.
 
 mod common;
 
@@ -86,6 +87,48 @@ fn proc_exit_in_a_fuzz_block_is_a_crash() {
         let (out, status) = siq(&dir, mode);
         assert_eq!(status, 1, "{mode:?}: {out}");
         assert!(out.contains("CRASH") && out.contains("a test cannot end the program"), "{mode:?}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_branch_that_ends_with_proc_exit_needs_no_value() {
+    let source = r#"use std.proc
+
+fn pick(x: Opt[Int]) -> Int {
+    match x {
+        some(v) => v
+        none => proc.exit(3)
+    }
+}
+
+fn sign(n: Int) -> Str {
+    if n > 0 {
+        "positive"
+    } else {
+        proc.exit(4)
+    }
+}
+
+fn last(n: Int) -> Int {
+    print("{n}")
+    proc.exit(5)
+}
+
+fn main() {
+    let v = match some(1) {
+        some(v) => v
+        none => proc.exit(6)
+    }
+    print("{pick(some(v + 1))} {sign(1)}")
+    let _ = last(pick(none))
+}
+"#;
+    let dir = project("never", source);
+    for args in [&["run", "t.sq"][..], &["run", "t.sq", "--native"][..]] {
+        let (out, status) = siq(&dir, args);
+        assert_eq!(status, 3, "{args:?}: {out}");
+        assert!(out.contains("2 positive"), "{args:?}: {out}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
