@@ -1,6 +1,6 @@
 # Topic: bounds (no allocation, no panic: `!noalloc`, `!nopanic`)
 
-For code that must not wait for the allocator or stop: an audio callback, a frame loop, an interrupt handler. A function, or a function type, says `!noalloc` and `!nopanic` after its return type, like an effect, and the compiler checks it: the body, and every function the body calls. They are promises, not effects: nothing performs them, a caller declares nothing and needs no capability, and a bounded function can stand where an unbounded one is expected.
+For code that must not wait for the allocator or panic: an audio callback, a frame loop, an interrupt handler. A function, or a function type, says `!noalloc` and `!nopanic` after its return type, like an effect, and the compiler checks it: its body and every function it calls. They are promises, not effects: a caller declares nothing and needs no capability, and a bounded function fits where an unbounded one is expected. Stack and memory may still run out.
 
 ```siqod run
 /// The buffers of a callback: one `mut` parameter, so nothing is built to give them back.

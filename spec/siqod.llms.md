@@ -155,7 +155,7 @@ xs.map(|x|x.describe())
 
 ## Compile-time values
 
-`const F=comptime fib(20)`: computed while compiling; pure, no locals; numbers, booleans, characters, text. Reflection (`comptime for` over `type_info[T]`): `siq topic collections`.
+`const F=comptime fib(20)`: computed while compiling; pure, no locals; numbers, booleans, characters, text. A `const` that panics is `E0444`. Reflection (`comptime for` over `type_info[T]`): `siq topic collections`.
 
 ## Errors
 

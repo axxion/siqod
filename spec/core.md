@@ -52,7 +52,7 @@ print(area(Shape.Rect{w:2,h:3}))
 ```
 
 - `match` covers every case (`_` the rest; guard `x if x>0=>`). `?` returns early on `none`/`err` (a `Str` error takes any error's text). `impl Point{ fn len(self)->Int{..} }`: methods.
-- A `pub` function lists all its effects after the return type: `fn f()->Str!fs` (`!stdio !fs !net !env !time !async`; `!io` is the first six; `!panic` inferred).
+- A `pub` function lists all its effects after the return type: `fn f()->Str!fs` (`!io` is `!stdio !fs !net !env !proc !time !rand`; apart: `!async`; `!panic` inferred).
 - `test"name"{ assert f(1)==2 }` (`siq test f.sq`). Fixed fixtures: put `@sim(clean)` first (`--sim` injects faults).
 
 Library (`siq api std.x`, `siq topic collections|text|regex|recipes`); call with `()`:

@@ -71,7 +71,7 @@ The program is compiled whole with every generic instantiated, so the types that
 
 An `impl` needs a trait or a type of its own package (an operator trait: or an operand): `impl Show for dep.T`, `impl dep.Tr for Int` and `impl dep.T { .. }` are `E0423` in every package, the program's too. Write a trait of your own, a function, or a struct around the value.
 
-A call takes the method of the code's own view: an `impl` of the root package is not seen by the code of a dependency, so it cannot change what that code calls. Where the code at the use sees two methods of one name (`impl X` and a trait, or two traits, supertraits and `dyn A + B` included), `x.name()` is `E0429`; neither `use` lines nor the order of declarations picks one. Say which: `A.name(x)` (or `shapes.A.name(x)`) for the trait's, `X.name(x)` for the one of `impl X`; more arguments follow the value (`A.add(x, 2)`). The library's own method of a type (`xs.sum()`) comes before a trait's of the program.
+A call takes the method of the code's own view: an `impl` of the root package is not seen by the code of a dependency, so it cannot change what that code calls. Where the code at the use sees two methods of one name (`impl X` and a trait, or two traits, supertraits and `dyn A + B` included), `x.name()` is `E0429`; neither `use` lines nor the order of declarations picks one. Say which: `A.name(x)` (or `shapes.A.name(x)`) for the trait's, `X.name(x)` for the one of `impl X`; more arguments follow the value (`A.add(x, 2)`). A library type counts too: with a trait of the program that gives `List` a `len`, write `List.len(xs)` or `A.len(xs)`.
 
 ## Generic types
 
