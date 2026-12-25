@@ -29,6 +29,8 @@ ROOT = Path(__file__).resolve().parents[3]
 # text that contains the fragment is accepted without a verbatim match; its tokens, code spans and code blocks are
 # still checked.
 REWORDED = [
+    ("In scope: `print(x)` (any `Show`)", "the same sentence, with `dbg(x)` added after `print`"),
+    ("`with v{..}` (trait `Scope`), effect variables", "the same sentence, with the pointer `siq topic scope` added"),
     ("`Other(path, message)`", "topics/files.md says `Other(path, why)`"),
     ("`b[i] = x`", "topics/collections.md writes `b[i]=x` (no spaces)"),
     ("`comptime embed(\"f.png\")`: a file", "topics/collections.md (`Bytes`), packages.md"),

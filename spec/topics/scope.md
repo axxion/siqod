@@ -1,0 +1,37 @@
+# Topic: scope
+
+`with v { .. }` and `with x = v { .. }` call `v.exit()` (trait `Scope`: `fn exit(mut self)`) on every way out of the block: its end, `return`, `break`, `continue`, `?`. A trap runs no `exit`, and a cancelled task runs only the ones that cannot wait (W0026). Write `impl Scope for T` for a type of yours.
+
+`with x = make() { .. }` ends `x` itself. `with v { .. }` ends a copy of `v` taken at the start: the same resource for a handle. A value that changes as it is used keeps what it was then, so what `reload.Plugin`, `asset_fs.Watcher` or `asset_fs.Notifier` makes inside such a block may stay until the program ends: write `with x = v { }` and use `x`.
+
+## What leaving the block does
+
+A copy of a handle is the same resource: after the block every copy is closed, and closing again does nothing.
+
+| Type | `exit` |
+|---|---|
+| `fs.File`, `fs.BufWriter`, `sqlite.FileDb`, `sqlite.Pager` | closes; a flush or close that fails stops the program. A `Pager` drops a transaction that was not committed |
+| `fs.TempFile`, `fs.TempDir` | closes and removes (failures ignored) |
+| `sqlite.Rw` | closes; a transaction in progress is dropped. `sqlite.Tx` rolls back unless `commit` ran |
+| `net.Conn`, `net.Listener`, `net.Udp`, `netplay.UdpTransport`, `net.Group` | closes |
+| `tls.Half` | sends `close_notify` and closes (both halves), also when the block failed |
+| `http.Server` | stops accepting |
+| `ws.Reader`, `ws.Writer`, `ws.Server` | close handshake with code 1000 (a `Writer` only sends the frame), also when the block failed; stops accepting. The result of the handshake is not reported |
+| `web.Socket`, `web.Source`, `web.Watch`, `web.Element`, `web_task.Stream` | closes, stops, releases the handle, aborts what has not ended |
+| `proc.Child` | ends the program if it runs |
+| `task.JobPool` | waits for the jobs and joins the workers |
+| `mmap.Mapped`, `gguf.Gguf`, `safetensors.Model`, `reload.Plugin`, `asset_fs.Watcher`, `asset_fs.Notifier` | gives the mapping, library or notifier back |
+| `ffi.Lib`, `ffi.Image`, `perf.Counters`, `steam.Api`, `audio_win.Audio` | unloads, frees, closes, shuts down, stops |
+| `gpu.Buffer`, `gpu.Texture`, `vulkan.Device`, `gpusort.VkSort` | destroys (what a device made is destroyed inside its block) |
+
+Not a `Scope`: `tls.Conn`, `ws.Conn`, `pg.Conn`, `http.Client`, `http.Upgraded` and `netplay.Client` count their records in the value, so ending an old copy would seal twice with one nonce; `lightgpu.Lit` replaces its images as it renders, so an old copy would destroy them twice. Close them by their own name: `defer c.close()` (`netplay.Client`: `defer c.disconnect()`; `ws.Conn`: `defer { let _ = c.close(1000, "") }`; `lightgpu.Lit`: `defer lit.destroy()`). On purpose: `http.Writer.end` and a `task.Channel` or `Hub` `close` say that the output is complete, which a block left by `?` must not say; a `web.Abort` cancels; `uefi.File` and `uefi.MemoryMap` have no guard against a second close, and the map outlives `exit_boot_services`.
+
+```siqod
+use std.net
+fn hello(host:Str)->Res[(),net.Err]!net{
+with c=net.connect(host,7)?{
+c.write_line("hello")?
+}
+ok(())
+}
+```

@@ -14,7 +14,7 @@ print(a)
 Top-level statements are the body of `main` (then no `fn main`); items may come before or after.
 
 - A file is a module. `main` needs no `pub` or effect list. `siq run f.sq -- args`, `siq build f.sq` (wasm, devices: `siq topic targets`).
-- In scope: `print(x)` (any `Show`), `args()`, `arg(i)` (`""` if absent), `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`; locals may reuse these names. Modules need no `use` (`fs.read_text(p)`); where one does, `E0200` adds it. Packages: `siq topic packages`.
+- In scope: `print(x)` (any `Show`), `dbg(x)` (trace, gives `x`; `siq topic dbg`), `args()`, `arg(i)` (`""` if absent), `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`; locals may reuse these names. Modules need no `use` (`fs.read_text(p)`); where one does, `E0200` adds it. Packages: `siq topic packages`.
 - No semicolons: a newline ends a statement; a line continues after an operator, `,`, `=`, `->` or `=>`, or before a `.`. Write blocks compact (as `siq fmt`): no indentation or blank lines, a space only where two tokens would merge (`a+b==c`, `}else{`).
 
 ## Names
@@ -187,7 +187,7 @@ ok(lines[0])
 - `!async` (waiting for tasks, `std.task`); `!unsafe` `!ffi` (`unsafe{}`, raw pointers, `extern` calls)
 - `!panic` (`unwrap`, `expect`, `panic(..)`, `assert`; inferred, never written); `!nopanic`, `!noalloc` forbid it and heap growth: `siq topic bounds`
 
-A function with no effects is pure. A `pub` function declares all its effects; private ones without an effect list and `main` have them inferred (a written list binds the function like `pub`). Tests replace effects: `with fs=fs.memory(){..}`, `io.input(s)` (`siq topic testing`). `with v{..}` (trait `Scope`), effect variables `!e`, package `[caps]`: `siq topic errors`.
+A function with no effects is pure. A `pub` function declares all its effects; private ones without an effect list and `main` have them inferred (a written list binds the function like `pub`). Tests replace effects: `with fs=fs.memory(){..}`, `io.input(s)` (`siq topic testing`). `with v{..}` (trait `Scope`; std types: `siq topic scope`), effect variables `!e`, package `[caps]`: `siq topic errors`.
 
 ## Contracts and tests
 
