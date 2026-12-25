@@ -49,7 +49,6 @@ print(isqrt(99))
 - A failing `assert` says what was compared and where: `assert a == [1, 3]` prints `assertion failed: a == [1, 3]`, then `left: [1, 2]`, `right: [1, 3]` and `at file.sq:12:5`; the same for `!=`, `<`, `<=`, `>`, `>=`; `m.is_some()`, `is_none`, `is_ok`, `is_err`, `is_empty` on a name or field show `value:`; any other condition shows the expression and the place. `assert cond, "why"` puts the text first (`assertion failed: why`, then `expression: cond` and the rest). The same message is the trap on every target.
 - A failed test shows what it printed (`print`, `io.eprint`, helpers too) under its message; `--show-output` also for passing; `--json` has `output`. `--json` gives data; `siq test std.net` runs a library module's tests.
 - For a program: a filter that keeps no test is no pass (`no test matched NAME`, status 1; `--allow-empty` for scripts); `--json` has no run times (`--times` adds `micros`), so two runs are the same bytes; the findings of a program that does not compile are `build` records as in `check --json`; `--quiet` prints the failures only (first and last 20 lines of their output) and counts the rest (the `test` tool's default).
-- Code blocks in `///` comments run as tests.
 - A `test`, `prop`, `bench` or `fuzz` is a keyword only before a string at the start of an item.
 
 ## Fuzzing: `fuzz` blocks and `siq fuzz`
