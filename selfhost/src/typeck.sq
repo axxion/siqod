@@ -1,6 +1,7 @@
 // Type inference, written in Siqod: `bootstrap/rust/src/typeck.rs` over the typed tree. Unification
 // without let-generalisation, expected types pushed into expressions, literal variables that
 // default to `Int` and `Float`. Every finding carries the message, notes and fixes of the Rust checker.
+use pkg.qualify as qual
 use std.fs
 use pkg.ast
 use pkg.diag
@@ -87,6 +88,8 @@ pub struct Hit{
 pub sig:tyctx.FnSig
 pub map:Map[Str,types.Ty]
 pub origin:MethodOrigin
+// The other candidates of an ambiguous name: trait names, "" for the type's own method (empty: not ambiguous).
+pub clash:List[Str]
 }
 pub struct Ck{
 pub cx:tyctx.Cx
@@ -109,6 +112,8 @@ pub method_modes:Map[Int,List[ast.ParamMode]]
 // `self` mode of each resolved method, keyed by the callee (`recv.method`) span.
 pub self_modes:Map[Int,ast.ParamMode]
 pub method_targets:Map[Int,MTarget]
+// The calls written `Trait.name(x)` (`qualified_call`), by their span.
+qualified:List[Int]
 // Method names written without `()` that are called (`c.code`; 6.1l), by the span of the expression.
 pub prop_calls:Map[Int,Int]
 // The parameters of closures that take a tuple apart (`|k, v|`; 6.1l), by local id, for the note of E0406.
@@ -567,7 +572,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),qualified:[],prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -2919,6 +2924,13 @@ let kind=if lo.is_some()and hi.is_some(){types.BuiltinTy.List}else{types.Builtin
 types.Ty.TBuiltin(kind,[elem])
 }
 Call{callee,args}=>{
+match self.qualified_call(e,callee,args){
+some(x)=>{
+self.qualified.push(key(x.span.lo,x.span.hi))
+return self.check_expr(x,expected)
+}
+none=>{}
+}
 match callee.kind{
 Ident(_)=>self.call_want=expected
 Field{name,..}=>{
@@ -7109,7 +7121,7 @@ let v=if gi<bound.len(){bound[gi]}else{self.fresh()}
 let _p=map.insert(def.generics[gi],v)
 }
 let _q=map.insert("Self",self_ty)
-return some(Hit{sig:m.sig,map:map,origin:MethodOrigin.OTrait(tr)})
+return some(Hit{sig:m.sig,map:map,origin:MethodOrigin.OTrait(tr),clash:[]})
 }
 }
 for s in def.supertraits{
@@ -7120,26 +7132,40 @@ none=>{}
 }
 none
 }
-fn lookup_method(mut self,t0:types.Ty,name:Str)->Opt[Hit]{
+// The method `name` of `t0`. Only an `impl` the code being checked can see counts: an `impl` of the root package is not seen by the
+// code of another package. Where the type's own method and a trait, or two traits, have the name, the hit says so (`clash`), and
+// `method_type` reports it. `Trait::name` and `::name` are the written forms `Trait.name(x)` and `Type.name(x)` (`qualified_call`).
+fn lookup_method(mut self,t0:types.Ty,name0:Str)->Opt[Hit]{
 let t=self.shallow(t0)
+let cut=name0.find("::")
+let forced:Opt[Str]=match cut{
+some(k)=>some(name0.byte_slice(0,k))
+none=>none
+}
+let name=match cut{
+some(k)=>name0.byte_slice(k+2,name0.byte_len())
+none=>name0
+}
 match t{
 // An unsuffixed literal finds the methods of the default numeric types.
 TVar(v)=>{
 let k=self.kinds[v]
 if k==1 or k==3{
-return self.lookup_method(t_int(),name)
+return self.lookup_method(t_int(),name0)
 }
 if k==2{
-return self.lookup_method(t_float(),name)
+return self.lookup_method(t_float(),name0)
 }
 return none
 }
 TError=>return none
 TNever=>return none
 TParam(p)=>{
-for b in self.bounds_of(p){
-match self.trait_method(b,name,t){
+let hit=self.bound_method(self.bounds_of(p),name,t,forced)
+match hit{
 some(h)=>{
+match h.origin{
+OTrait(b)=>{
 let ops=self.bound_ops_of(p,b)
 if ops.len()==1{
 match self.cx.traits.get(b){
@@ -7152,26 +7178,101 @@ let _o=self.unify(h.map.get(def.generics[1]).unwrap_or(types.Ty.TError),ops[0].o
 none=>{}
 }
 }
-return some(h)
+}
+_=>{}
+}
 }
 none=>{}
 }
+return hit
 }
-return none
-}
-TDyn(tr)=>return self.trait_method(tr,name,t)
+TDyn(tr)=>return self.bound_method([tr],name,t,forced)
 _=>{}
 }
 let head=match self.cx.head(t){
 some(h)=>h
 none=>return none
 }
-for i in self.cx.impls_for(head){
+var seen:List[Int]=[]
+var ids:List[Str]=[]
+var hidden:List[Int]=[]
+var library=false
+let impls=self.cx.impls_for(head)
+for i in impls{
+let im=self.cx.impls[i]
+let has=self.cx.method_of(i,name).is_some()
+if(im.trait_.is_none()and not has)or not self.sees_impl(i)or not self.may_fit(im.target,t){
+continue
+}
+match im.trait_{
+some(tr)=>{
+if has{
+if not ids.contains(tr){
+ids.push(tr)
+}
+}
+self.default_declarers(tr,name,mut ids)
+}
+none=>{
+if has{
+// A method of another module that is not `pub` is no candidate: it is taken only when there is no other, for the message.
+if self.private_method(i,name){
+hidden.push(i)
+continue
+}
+if i<self.cx.prelude_impls or ast.item_pkg(self.cx.items[im.item])=="std"{
+library=true
+}
+if not ids.contains(""){
+ids.push("")
+}
+}
+}
+}
+if has{
+seen.push(i)
+}
+}
+match t{
+TAdt(id,_)=>{
+for tr in self.cx.derives.get(id).unwrap_or([]){
+self.default_declarers(tr,name,mut ids)
+}
+}
+_=>{}
+}
+var clash:List[Str]=[]
+var want:Opt[Str]=forced
+if want.is_none(){
+if library{
+// The library's own method of a type comes first.
+want=some("")
+}else if not ids.is_empty(){
+let sorted=ids.sorted()
+want=some(sorted[0])
+if sorted.len()>1{
+clash=sorted
+}
+}
+}
+for pass in 0..2{
+for i in if pass==0{seen}else{hidden}{
+let im=self.cx.impls[i]
+if pass==0{
+let id=match im.trait_{
+some(tr)=>tr
+none=>""
+}
+if want!=some(id){
+continue
+}
+}else if forced.is_some()or want.is_some(){
+continue
+}
 let sig=match self.cx.method_of(i,name){
 some(s)=>s
 none=>continue
 }
-let im=self.cx.impls[i]
 var map:Map[Str,types.Ty]=Map.new()
 for g in im.generics{
 let v=if g.is_const{self.fresh_kind(4)}else{self.fresh()}
@@ -7182,16 +7283,259 @@ if not self.unify(target,t){
 continue
 }
 let _q=map.insert("Self",t)
-return some(Hit{sig:sig,map:map,origin:MethodOrigin.OImpl(i)})
+return some(Hit{sig:sig,map:map,origin:MethodOrigin.OImpl(i),clash:clash})
+}
+}
+match want{
+some(tr)=>{
+if tr!=""and self.implements(t,tr)!=some(false){
+match self.trait_method(tr,name,t){
+some(h)=>return some(Hit{sig:h.sig,map:h.map,origin:h.origin,clash:clash})
+none=>{}
+}
+}
+if forced.is_some(){
+return none
+}
+}
+none=>{}
 }
 // Default methods of implemented traits, derived and built-in trait methods.
 for tr in self.traits_of(t){
+if self.unseen_trait(tr,t,head){
+continue
+}
 match self.trait_method(tr,name,t){
 some(h)=>return some(h)
 none=>{}
 }
 }
 none
+}
+// The method `name` of a type parameter or a `dyn` with the traits `bounds`: the traits that declare it, themselves or in a supertrait.
+fn bound_method(mut self,bounds:List[Str],name:Str,self_ty:types.Ty,forced:Opt[Str])->Opt[Hit]{
+match forced{
+some(tr)=>{
+if not bounds.any(|b|self.trait_implies(b,tr)){
+return none
+}
+return self.trait_method(tr,name,self_ty)
+}
+none=>{}
+}
+var found:List[Str]=[]
+for b in bounds{
+self.declarers(b,name,mut found)
+}
+if found.is_empty(){
+return none
+}
+let sorted=found.sorted()
+match self.trait_method(sorted[0],name,self_ty){
+some(h)=>some(Hit{sig:h.sig,map:h.map,origin:h.origin,clash:if sorted.len()>1{sorted}else{[]}})
+none=>none
+}
+}
+fn declarers(self,tr:Str,name:Str,mut out:List[Str]){
+match self.cx.traits.get(tr){
+some(def)=>{
+if def.methods.any(|m|m.sig.name==name)and not out.contains(tr){
+out.push(tr)
+}
+for s in def.supertraits{
+self.declarers(s,name,mut out)
+}
+}
+none=>{}
+}
+}
+// The traits among `tr` and its supertraits that give the method `name` a body of their own.
+fn default_declarers(self,tr:Str,name:Str,mut out:List[Str]){
+match self.cx.traits.get(tr){
+some(def)=>{
+if def.methods.any(|m|m.sig.name==name and m.has_default)and not out.contains(tr){
+out.push(tr)
+}
+for s in def.supertraits{
+self.default_declarers(s,name,mut out)
+}
+}
+none=>{}
+}
+}
+// Whether the code being checked sees impl `i`: an impl of the root package is not seen by another package.
+fn sees_impl(self,i:Int)->Bool{
+self.pkg==""or i<self.cx.prelude_impls or ast.item_pkg(self.cx.items[self.cx.impls[i].item])!=""
+}
+// A trait of a program that `t` implements only through impls the code being checked does not see.
+fn unseen_trait(mut self,tr:Str,t:types.Ty,head:Str)->Bool{
+if self.pkg==""{
+return false
+}
+match self.cx.traits.get(tr){
+some(def)=>if def.item.is_none(){
+return false
+}
+none=>return false
+}
+match t{
+TAdt(id,_)=>if self.cx.derives.get(id).unwrap_or([]).contains(tr){
+return false
+}
+_=>{}
+}
+var unseen=false
+for i in self.cx.impls_for(head){
+if self.cx.impls[i].trait_==some(tr){
+if self.sees_impl(i){
+return false
+}
+unseen=true
+}
+}
+unseen
+}
+// Whether the target of an impl may be `t`: false only where the two are plainly different types.
+fn may_fit(mut self,target:types.Ty,t0:types.Ty)->Bool{
+let t=self.shallow(t0)
+match(target,t){
+(TAdt(i,xs),TAdt(j,ys))=>i==j and self.all_fit(xs,ys)
+(TBuiltin(a,xs),TBuiltin(b,ys))=>a==types.BuiltinTy.Lin or b==types.BuiltinTy.Lin or(a==b and self.all_fit(xs,ys))
+(TInt(a),TInt(b))=>a==b
+(TFloat(a),TFloat(b))=>a==b
+(TInt(_),TStr)|(TStr,TInt(_))|(TInt(_),TFloat(_))|(TFloat(_),TInt(_))|(TFloat(_),TStr)|(TStr,TFloat(_))=>false
+(TInt(_),TAdt(_,_))|(TAdt(_,_),TInt(_))|(TStr,TAdt(_,_))|(TAdt(_,_),TStr)=>false
+_=>true
+}
+}
+fn all_fit(mut self,xs:List[types.Ty],ys:List[types.Ty])->Bool{
+if xs.len()!=ys.len(){
+return true
+}
+for i in 0..xs.len(){
+if not self.may_fit(xs[i],ys[i]){
+return false
+}
+}
+true
+}
+// Whether the method `name` of the inherent impl `i` is not `pub` and belongs to another module.
+fn private_method(self,i:Int,name:Str)->Bool{
+let im=self.cx.impls[i]
+if self.cx.items[im.item].origin==self.origin{
+return false
+}
+match self.cx.items[im.item].kind{
+Impl(d)=>{
+for it in self.cx.impl_items_named(im.item,d,name){
+match it.kind{
+Fn(f)=>if f.name.name==name{
+return it.vis==ast.Vis.Private or(it.vis==ast.Vis.PubPkg and self.pkg_foreign(im.item))
+}
+_=>{}
+}
+}
+false
+}
+_=>false
+}
+}
+// E0429 at a use of a name that more than one of the type's own `impl` and its traits give it.
+fn ambiguous_method(mut self,hit:Hit,at:ast.Span){
+let name=hit.sig.name
+let shown=match hit.map.get("Self"){
+some(t)=>self.show(t)
+none=>"the type"
+}
+let base=type_name(shown)
+let who=hit.clash.map(|c|if c==""{"`impl {base}`"}else{"trait `{c}`"})
+var d=diag.error("E0429",at.lo,at.hi,"`{name}` of `{shown}` is ambiguous: {who.join(" and ")} each have it")
+if hit.sig.self_mode.is_none(){
+d.note("it takes no `self`, so no call can say which one: give one of them another name")
+}else{
+// A trait by its last name (as it is written where it is imported: `shapes.A`).
+let forms=hit.clash.map(|c|"`{if c == "" { base } else { last_name(c) }}.{name}(value)`")
+d.note("say which one: {forms.join(" or ")} (a name of another module with its prefix, `shapes.A.{name}(value)`)")
+}
+self.cx.findings.push(d)
+}
+// `Trait.name(x, ..)`, and `Type.name(x, ..)` where a trait has the name the type's own method has: the call `x.name(..)` of that one.
+// The method is written `Trait::name` (`::name`) while it is checked; `drop_qualified` puts the plain name back.
+fn qualified_call(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg])->Opt[ast.Expr]{
+if args.is_empty(){
+return none
+}
+match callee.kind{
+Field{base,name}=>{
+let at=match base.kind{
+Ident(_)=>base.span.lo
+Field{name:n,..}=>n.span.lo
+_=>return none
+}
+var prefix=""
+match self.uses.get(at){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Trait(tr)=>prefix=tr.name.name
+Struct(sd)=>{
+if not self.own_and_trait(sd.name.name,name.name){
+return none
+}
+}
+Enum(ed)=>{
+if not self.own_and_trait(ed.name.name,name.name){
+return none
+}
+}
+_=>return none
+}
+}
+_=>return none
+}
+if name.name.find("::").is_some(){
+return none
+}
+let marked=ast.Ident{name:"{prefix}::{name.name}",span:name.span}
+let field=ast.Expr{kind:ast.ExprKind.Field{base:args[0].expr,name:marked},span:callee.span}
+some(ast.Expr{kind:ast.ExprKind.Call{callee:field,args:args.drop(1)},span:e.span})
+}
+_=>none
+}
+}
+// Whether the type has a method `name` with `self` of its own and a trait it implements has the name too.
+fn own_and_trait(mut self,adt:Str,name:Str)->Bool{
+let id=match self.cx.adt_by_name.get(adt){
+some(i)=>i
+none=>return false
+}
+var mine=false
+var others:List[Str]=[]
+for i in self.cx.impls_for("adt{id}"){
+if not self.sees_impl(i){
+continue
+}
+let im=self.cx.impls[i]
+match im.trait_{
+some(tr)=>{
+if self.cx.method_of(i,name).is_some()and not others.contains(tr){
+others.push(tr)
+}
+self.default_declarers(tr,name,mut others)
+}
+none=>{
+match self.cx.method_of(i,name){
+some(sig)=>if sig.self_mode.is_some()and not self.private_method(i,name){
+mine=true
+}
+none=>{}
+}
+}
+}
+}
+for tr in self.cx.derives.get(id).unwrap_or([]){
+self.default_declarers(tr,name,mut others)
+}
+mine and not others.is_empty()
 }
 // Associated function `name` (no `self`) of type `t`, as a function type.
 fn assoc(mut self,e:ast.Expr,t:types.Ty,name:ast.Ident)->Opt[types.Ty]{
@@ -7239,6 +7583,9 @@ v=self.fresh()
 let _p=map.insert(hit.sig.generics[i].name,v)
 }
 self.check_method_pkg(hit,e.span)
+if not hit.clash.is_empty(){
+self.ambiguous_method(hit,e.span)
+}
 self.oblige_where(hit.sig,map,e.span)
 self.oblige_impl(hit,map,e.span)
 for g in hit.sig.generics{
@@ -9485,6 +9832,19 @@ self.pop_fcx()
 // Check the first `nuser` items of the program: the file itself, not the library.
 pub fn run(mut self,nuser:Int){
 self.run_items(nuser)
+if not self.qualified.is_empty(){
+// The passes after this one see `Trait.name(x)` as the method call it is.
+var calls:Set[Int]=Set.new()
+for k in self.qualified{
+let _new=calls.insert(k)
+}
+for i in 0..nuser{
+let item=self.cx.items[i]
+if self.qualified.any(|k|k/4294967296>=item.span.lo and k/4294967296<item.span.hi){
+self.cx.items.set(i,qual.method_calls(item,calls))
+}
+}
+}
 // Each `dyn Trait` written must be one that can be made (6.3b4a).
 var said:List[Int]=[]
 for r in self.cx.dyn_refs{
@@ -10360,6 +10720,10 @@ match name.lower(){
 "min_positive"|"min_normal"=>some("min_positive")
 _=>none
 }
+}
+fn last_name(path:Str)->Str{
+let parts=path.split(".")
+parts[parts.len()-1]
 }
 fn type_name(shown:Str)->Str{
 match shown.find("["){
