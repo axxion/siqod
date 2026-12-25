@@ -58,6 +58,51 @@ struct TestCfg{
 dir:Str
 cases:Int
 save:Bool
+// `--timeout`: seconds a test may run (0: no limit).
+limit:Int
+// The tests that are running and since when (milliseconds of the clock), for `watch`.
+running:Shared[Map[Str,Int]]
+}
+// The limit of the tests of `dirs`: one run has one.
+fn limit_of(dirs:List[TestCfg])->Int{
+if dirs.is_empty(){0}else{dirs[0].limit}
+}
+// The seconds a test may run when `--timeout` says nothing: far above what a slow correct test takes on the interpreter.
+const TIMEOUT=300
+// After this long a running test is named on standard error, so that a run that seems stuck says where.
+const NOTE_AFTER=30
+// The label of a test among the running ones: its name and file, a line each.
+fn label(name:Str,file:Str)->Str{
+"{name}\n{file}"
+}
+// A thread beside the tests. It names a test that has run for `NOTE_AFTER` seconds. A test past its limit is normally stopped by the
+// interpreter (`host.guarded`); one that sits in a call of the system (a socket, a lock) cannot be, and ends the whole run here.
+fn watch(running:Shared[Map[Str,Int]],limit:Int,json:Bool)!io!time!unsafe!ffi!proc{
+var noted:List[Str]=[]
+loop{
+time.sleep(time.Duration.from_millis(200))
+let now=time.unix_millis()
+let all=running.read(|m|m)
+for k in all.keys(){
+let since=all.get(k).unwrap_or(now)
+let age=(now-since)/1000
+let id="{since} {k}"
+let parts=k.split("\n")
+let shown="\"{parts[0]}\" ({parts[parts.len()-1]})"
+if age>=NOTE_AFTER and not noted.contains(id){
+noted.push(id)
+io.eprint("note: test {shown} is still running after {age} s{if limit>0{" (limit {limit} s, `--timeout`)"}else{""}}")
+}
+if limit>0 and age>=limit+10{
+let why="{host.past_limit(limit)}; it did not stop, so the run ends here and the results not yet printed are lost"
+io.eprint("error: test {shown}: {why}")
+if json{
+print("\{\"passed\":0,\"failed\":1,\"tests\":[\{\"file\":{diag.json_str(parts[parts.len()-1])},\"test\":{diag.json_str(parts[0])},\"ok\":false,\"error\":{diag.json_str(why)}\}]\}")
+}
+proc.quit(1)
+}
+}
+}
 }
 // The lines of what a test printed, under its result: shown for a failed test, and for the others with `--show-output`.
 fn output_lines(r:Ran,quiet:Bool)->Str{
@@ -308,11 +353,25 @@ r
 fn run_one_plain(mut it:interp.Interp,file:Str,t:lower.TestInfo,cfg:TestCfg)->Ran!time!fs{
 let _before=take_output(mut it)
 let saved=it.host
-let exited:Shared[Str]=Shared.new("")
-it.host=host.no_exit(saved,exited)
+let guard:Shared[Str]=Shared.new("")
+it.host=host.guarded(saved,cfg.limit,guard)
+it.tick_at=if cfg.limit>0{9223372036854775807}else{-1}
+let key=label(t.name,file)
+let started=time.unix_millis()
+let _add=cfg.running.modify(|m|{
+var w=m
+w[key]=started
+(w,0)
+})
 var r=run_one_raw(mut it,file,t,cfg)
+let _del=cfg.running.modify(|m|{
+var w=m
+let _o=w.remove(key)
+(w,0)
+})
+it.tick_at=-1
 it.host=saved
-let said=exited.read(|s|s)
+let said=guard.read(|s|s)
 if said!=""and r.failure.is_none(){
 r.failure=some(said)
 }
@@ -546,6 +605,8 @@ none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test d
 // What one native run of a test gave: whether it passed (the program wrote its counters), what it said on the error stream, the number
 // of counters it knew, the counters it counted (index, count) and how long it took in microseconds.
 struct NRun{
+// Stopped at the time limit: it is not run again on the interpreter.
+late:Bool
 ok:Bool
 err:Str
 slots:Int
@@ -570,6 +631,7 @@ pkg:Str
 windows:Bool
 nums:List[Int]
 next:Atomic[Int]
+limit:Int
 }
 fn quoted(s:Str)->Str{
 "\"{s}\""
@@ -599,7 +661,13 @@ let go=if not cwd_made{""}else if j.windows{"cd /d {quoted(cwd)} && set \"SIQ_PA
 var line="{go}{quoted(exe)} --test {num} --out {quoted(out)} < {if j.windows{"NUL"}else{"/dev/null"}} > {quoted(sout)} 2> {quoted(serr)}"
 var refused=""
 var launched="started directly, with no shell, in `{cwd}`, as `{quoted(exe)} --test {num} --out {quoted(out)}`"
-match direct.capture_in(exe,["--test","{num}","--out",out],[("SIQ_PACKAGE_DIR",j.pkg)],false,if cwd_made{cwd}else{""},j.windows){
+var late=false
+match direct.capture_within(exe,["--test","{num}","--out",out],[("SIQ_PACKAGE_DIR",j.pkg)],false,if cwd_made{cwd}else{""},j.windows,j.limit){
+err("timeout")=>{
+late=true
+status=1
+said=host.past_limit(j.limit)
+}
 ok(c)=>{
 status=c.status
 said=c.err.trim()
@@ -653,7 +721,7 @@ let shown=if j.windows and status<0{"{status} (0x{(status+4294967296).hex()})"}e
 let crashed=status!=0 and said==""and printed==""and(if j.windows{status<0}else{status==-1})
 let how=if j.windows{"status 0x{(status+4294967296).hex()}"}else{"a signal"}
 let why=if crashed{"the test executable crashed with {how} before it started: this is not a failure of your tests; run again; if it repeats, report ({launched}; this process's {build.std_handle_kinds()})"}else if said!=""{said}else{"the native program stopped with status {shown}{refused}"}
-NRun{ok:good,err:why,slots:slots,hash:hash,hits:hits,micros:time.elapsed(start).nanos()/1000,printed:printed,crashed:crashed}
+NRun{ok:good,err:why,slots:slots,hash:hash,hits:hits,micros:time.elapsed(start).nanos()/1000,printed:printed,crashed:crashed,late:late}
 }
 fn native_work(j:NJob)->List[(Int,NRun)]!fs!unsafe!ffi!time!env!proc{
 var out:List[(Int,NRun)]=[]
@@ -749,7 +817,7 @@ var nums:List[Int]=[]
 for id in ids{
 nums.push(number.get(id).unwrap_or(-1))
 }
-let job=NJob{exe:exe,work:scratch,pkg:package_dir(main_path),windows:codegen.is_windows(target),nums:nums,next:Atomic.new(0)}
+let job=NJob{exe:exe,work:scratch,pkg:package_dir(main_path),windows:codegen.is_windows(target),nums:nums,next:Atomic.new(0),limit:limit_of(dirs)}
 let ran_native=native_children(job,ids.len(),jobs)
 var it=interp.new_runner(p.0,p.1,host.capturing(host.make([],false)))
 it.src=some(src)
@@ -759,7 +827,9 @@ for k in 0..ids.len(){
 let t=p.5[ids[k]]
 match ran_native.get(k){
 some(r)=>{
-if r.ok{
+if r.late{
+out.push(Ran{file:main_path,name:t.name,failure:some(r.err),micros:r.micros,cases:-1,sim:-1,seed:-1,hash:"",out:r.printed,mode:"",via:""})
+}else if r.ok{
 if r.slots!=lay.slots or r.hash!=lay.hash{
 io.eprint("error: the native program and the interpreter's program do not count the same things ({r.slots} and {lay.slots} counters): the two builds differ")
 proc.quit(2)
@@ -975,7 +1045,7 @@ var crashed_native=0
 var crash_text=""
 let inside=run_dir!=""and exe=="{run_dir}/siq-test{ext}"
 if ready{
-let job=NJob{exe:exe,work:run_dir,pkg:package_dir(main_path),windows:codegen.is_windows(target),nums:nums,next:Atomic.new(0)}
+let job=NJob{exe:exe,work:run_dir,pkg:package_dir(main_path),windows:codegen.is_windows(target),nums:nums,next:Atomic.new(0),limit:limit_of(dirs)}
 ran_native=native_children(job,ids.len(),jobs)
 for k in 0..ids.len(){
 match ran_native.get(k){
@@ -1012,7 +1082,7 @@ var failed_native=0
 for k in 0..ids.len(){
 match ran_native.get(k){
 some(r)=>{
-if not r.ok{
+if not r.ok and not r.late{
 failed_native+=1
 via[k]="interpreter: the native program failed"
 again_ids.push(ids[k])
@@ -1038,8 +1108,8 @@ var out:List[Ran]=[]
 for k in 0..ids.len(){
 match ran_native.get(k){
 some(r)=>{
-if r.ok{
-out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:none,micros:r.micros,cases:-1,sim:-1,seed:-1,hash:"",out:r.printed,mode:"",via:"native"})
+if r.ok or r.late{
+out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:if r.late{some(r.err)}else{none},micros:r.micros,cases:-1,sim:-1,seed:-1,hash:"",out:r.printed,mode:"",via:"native"})
 }else{
 var again=interpreted.get(k).unwrap()
 again.via=via[k]
@@ -1351,7 +1421,7 @@ hash:Int
 hex:Str
 micros:Int
 }
-fn native_sim_one(exe:Str,work:Str,pkg:Str,windows:Bool,num:Int,seed:Int,clean:Bool,race:Bool)->NSimRun!fs!unsafe!ffi!time!proc{
+fn native_sim_one(exe:Str,work:Str,pkg:Str,windows:Bool,num:Int,seed:Int,clean:Bool,race:Bool,limit:Int)->NSimRun!fs!unsafe!ffi!time!proc{
 let start=time.now()
 let wdir=absolute(work)
 let prog=absolute(exe)
@@ -1364,7 +1434,11 @@ var envs:List[(Str,Str)]=[("SIQ_PACKAGE_DIR",pkg),("SIQ_SIM_SEED","{seed}"),("SI
 var status=0
 var said=""
 var printed=""
-match direct.capture_in(prog,["--test","{num}","--out",out],envs,false,if cwd_made{cwd}else{""},windows){
+match direct.capture_within(prog,["--test","{num}","--out",out],envs,false,if cwd_made{cwd}else{""},windows,limit){
+err("timeout")=>{
+status=1
+said=host.past_limit(limit)
+}
 ok(c)=>{
 status=c.status
 said=c.err
@@ -1485,13 +1559,13 @@ var last=""
 var all=0
 var failed:Opt[Ran]=none
 for s in tseeds{
-let r=native_sim_one(exe,run_dir,pkg,windows,num,s,t.sim_clean,o.race)
+let r=native_sim_one(exe,run_dir,pkg,windows,num,s,t.sim_clean,o.race,limit_of(dirs))
 last=r.out
 n+=1
 micros+=r.micros
 all=if n==1{r.hash}else{(all^r.hash).wrap_mul(1099511628211)}
 if o.verify{
-let r2=native_sim_one(exe,run_dir,pkg,windows,num,s,t.sim_clean,o.race)
+let r2=native_sim_one(exe,run_dir,pkg,windows,num,s,t.sim_clean,o.race,limit_of(dirs))
 if r.hash!=r2.hash or r.ok!=r2.ok or r.out!=r2.out or r.err!=r2.err{
 let why="the run is not reproducible: trace {r.hex} then {r2.hex}"
 failed=some(Ran{file:main_path,name:t.name,failure:some("{why}\n  simulated with seed {s}: run it again with `siq test --sim --native{again} --seed {s}` (generator {simhost.GENERATOR}, trace {r.hex})"),micros:micros,cases:-1,sim:n,seed:s,hash:r.hex,out:r.out,mode:mode,via:"native"})
@@ -1592,6 +1666,7 @@ var filters:List[Str]=[]
 var listing=false
 var only_changed=false
 var jobs=1
+var limit=TIMEOUT
 var with_cov=false
 var with_native=false
 var lcov_path=""
@@ -1701,6 +1776,27 @@ save_inputs=false
 accept_all=true
 }else if a.starts_with("--accept="){
 accept.push(a.byte_slice(9,a.byte_len()))
+}else if a=="--timeout"or a.starts_with("--timeout="){
+var text=""
+if a.starts_with("--timeout="){
+text=a.byte_slice(10,a.byte_len())
+}else if k0+1<args0.len(){
+text=args0[k0+1]
+k0+=1
+}
+match text.parse_int(){
+some(n)=>{
+if n<0 or n>1000000{
+io.eprint("error: --timeout needs a number of seconds from 0 (no limit) to 1000000")
+proc.quit(2)
+}
+limit=n
+}
+none=>{
+io.eprint("error: --timeout needs a number of seconds, found `{text}`")
+proc.quit(2)
+}
+}
 }else if a=="--cases"or a.starts_with("--cases="){
 var text=""
 if a.starts_with("--cases="){
@@ -1865,6 +1961,12 @@ sim_seeds.push(s)
 }
 }
 var covered:List[coverage.FileCov]=[]
+let running:Shared[Map[Str,Int]]=Shared.new(Map.new())
+if not listing{
+// Never joined: every way out of this command ends the process.
+let json=o.json
+let _watcher=task.spawn_thread(||watch(running,limit,json))
+}
 var mains:List[Str]=[]
 // The packages named, or found around the working directory, run the tests of all their modules.
 var whole:List[Bool]=[]
@@ -2021,7 +2123,7 @@ kept=fuzzer.corpus_dir(source,t.name)
 }else if t.is_prop and fs.exists(source)and is_own(roots[mi],main_path,source){
 kept=snapshot.prop_dir(source,t.name)
 }
-dirs.push(TestCfg{dir:kept,cases:cases,save:save_inputs})
+dirs.push(TestCfg{dir:kept,cases:cases,save:save_inputs,limit:limit,running:running})
 files.push(file)
 }
 }
