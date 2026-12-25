@@ -1,7 +1,7 @@
 //! The safety net for flat storage of plain-data structs in `List` (9.20, stage S1a). The layout of the elements of a
 //! `List[Struct]` (a heap object per element today, a row of the list tomorrow) is invisible to the language, so every
 //! program in `tests/flatlist/` prints the same on every back end and under every oracle, before and after any layout change:
-//! `pops.sq` and `trap_remove.sq` (9.20 S2e: the join of an `Opt` that a `match` takes apart is skipped, and a `pop` or `remove` of a flat list whose element is read by fields makes no object), `sortmut.sq` (9.20 S2d: `sort_by_mut` moves the rows by the cycles of the permutation, in the list itself), `pairs.sq` (9.20 S2a: a loop over `zip` or `enumerate` reads the source lists and no list of pairs is built), `sink.sq` (9.20 S1e: an element read in one block and put into a list in another), `lcache.sq` (9.20 S1e: the allocator's cache of freed large blocks), `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
+//! `branches.sq` (an element that only some branches use is built in those branches), `pops.sq` and `trap_remove.sq` (9.20 S2e: the join of an `Opt` that a `match` takes apart is skipped, and a `pop` or `remove` of a flat list whose element is read by fields makes no object), `sortmut.sq` (9.20 S2d: `sort_by_mut` moves the rows by the cycles of the permutation, in the list itself), `pairs.sq` (9.20 S2a: a loop over `zip` or `enumerate` reads the source lists and no list of pairs is built), `sink.sq` (9.20 S1e: an element read in one block and put into a list in another), `lcache.sq` (9.20 S1e: the allocator's cache of freed large blocks), `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
 //! fields, mutation while indexing), `order.sq` (push, pop, insert, remove, reverse, `sort_by` stability, slices, `+`, windows,
 //! chunks, filter, map, zip, `==`, Show, hash, nested lists, a large list), `floats.sq` (NaN and `-0.0` in `==`, hash and sorting,
 //! `F32` fields, closures that capture an element, `match` on an element) and two programs that trap in the middle of an update
@@ -19,7 +19,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 17] = [
+const PROGRAMS: [(&str, &str, &str); 18] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
@@ -37,6 +37,7 @@ const PROGRAMS: [(&str, &str, &str); 17] = [
     ("pops", include_str!("flatlist/pops.sq"), include_str!("flatlist/pops.out")),
     ("trap_remove", include_str!("flatlist/trap_remove.sq"), include_str!("flatlist/trap_remove.out")),
     ("tuples", include_str!("flatlist/tuples.sq"), include_str!("flatlist/tuples.out")),
+    ("branches", include_str!("flatlist/branches.sq"), include_str!("flatlist/branches.out")),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
@@ -140,6 +141,39 @@ fn a_pop_loop_makes_no_option_and_no_row_object() {
     }
     assert!(flat.contains("List.drop_at") && !flat.contains("List.remove"), "flat:\n{flat}");
     assert!(boxed.contains("List.remove") && !boxed.contains("List.drop_at"), "boxed:\n{boxed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An element of a flat list that only some branches use is built there, once in each, and never where it was read (`opt.sink_flat_structs`); one that is used in two places of the same
+/// run, or in a loop inside, is built once, where it was read.
+#[test]
+fn a_row_is_built_in_the_branch_that_uses_it() {
+    let dir = common::program("branches.sq", &lf(include_str!("flatlist/branches.sq")));
+    let o = common::siq_in(&dir, &["sir", "branches.sq", "--opt=all,flat,flattup"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    // The blocks of a function that build a `P`, and the block that reads the element.
+    let blocks = |name: &str| {
+        let at = o.stdout.find(&format!("\nfn {name} ")).unwrap_or_else(|| panic!("no {name}"));
+        let text = &o.stdout[at + 1..];
+        let (mut block, mut built, mut read) = (String::new(), vec![], vec![]);
+        for l in text[..text.find("\n}").unwrap()].lines() {
+            if !l.starts_with(' ') {
+                block = l.split('(').next().unwrap().to_string();
+            }
+            if l.contains("= struct P(") {
+                built.push(block.clone());
+            }
+            if l.contains("List.fldu.0(") {
+                read.push(block.clone());
+            }
+        }
+        (built, read)
+    };
+    for (name, sites, sunk) in [("best", 2, true), ("unused", 1, true), ("twice", 1, false), ("inner", 1, false)] {
+        let (built, read) = blocks(name);
+        assert_eq!((built.len(), read.len()), (sites, 1), "{name}: {built:?} {read:?}");
+        assert_eq!(!built.contains(&read[0]), sunk, "{name}: {built:?} {read:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

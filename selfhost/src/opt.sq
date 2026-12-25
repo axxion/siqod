@@ -108,7 +108,7 @@ pub const VMUT_TREE=1<<30
 pub const NOTEST=1<<51
 // Not a pass: `siq build --sim` and `siq test --sim --native` (7.8a): the program is a simulated one (`SIQ_SIM_SEED`): its clocks, randomness and `sim.draw` are the seed's and it reaches no real file, network, environment, process or C function.
 pub const SIM=1<<53
-// Flat tuples for `--flat-lists` (SP.3 M2, internal, default off): `SIQ_FLAT_TUPLES=1` or `--opt=all,flat,flattup`.
+// Flat tuples (SP.3 M2, internal, default off): part of `--flat-lists` (`SIQ_FLAT_TUPLES=0` leaves them out), or `--opt=all,flat,flattup`.
 pub const FLAT_TUPLES=1<<31
 // Deliberate wrong-build mutant for `opt_flat.flat_tuples` (SP.3 M2, refused unless `SIQ_ALLOW_VEC_MUTANT=1`).
 pub const FTMUT=1<<32
@@ -4417,6 +4417,149 @@ f.blocks[user_blk[m.0]].insts=out
 }
 not moves.is_empty()
 }
+// `--flat-lists`: a struct of scalars (the fields of a whole element read) that only other blocks use is built in those blocks, each before its first use, so that a pass of a loop
+// that stores the element nowhere (`if x.age>y.age{b=some(x)}`) makes no object, and one that puts it into one of two lists stores the fields. No run builds more objects than before:
+// from a block that uses it, no block that uses it is reached again without passing the place where it was made (so not a loop inside, not two uses one after the other).
+const SINK_BLOCKS=4
+fn sink_flat_structs(mut f:sir.Func,cx:tyctx.Cx,uses:List[Int])->Bool{
+var home:Map[Int,Int]=Map.new()
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+// (A value that this round made is not in `uses`.)
+if v>=uses.len()or uses[v]==0{
+continue
+}
+match f.values[v].def{
+DInst(IStruct(_,_))=>{
+if cx.flat_words(f.ty(v))>0{
+home[v]=b
+}
+}
+_=>{}
+}
+}
+}
+if home.is_empty(){
+return false
+}
+// The blocks that use each of them, in order; a use in its own block keeps it where it is.
+var users:Map[Int,List[Int]]=Map.new()
+var stay:Set[Int]=Set.new()
+for b in 0..f.blocks.len(){
+var seen:List[Int]=[]
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+if home.contains(u){
+seen.push(u)
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+for u in sir.term_uses(t){
+if home.contains(u){
+seen.push(u)
+}
+}
+}
+none=>{}
+}
+for u in seen{
+if home[u]==b{
+stay.insert(u)
+}else{
+let us=users.get(u).unwrap_or([])
+if us.is_empty()or us[us.len()-1]!=b{
+users[u]=us+[b]
+}
+}
+}
+}
+var changed=false
+for(v,h)in home{
+if stay.contains(v){
+continue
+}
+let us=users.get(v).unwrap_or([])
+if us.is_empty()or us.len()>SINK_BLOCKS or meets_again(f,us,h){
+continue
+}
+f.blocks[h].insts=f.blocks[h].insts.filter(|x|x!=v)
+for k in 0..us.len(){
+let b=us[k]
+var nv=v
+var m:List[Int]=[]
+if k>0{
+nv=f.values.len()
+f.values.push(f.values[v])
+m=identity(nv+1)
+m.set(v,nv)
+}
+var out:List[Int]=[]
+var put=false
+for x in f.blocks[b].insts{
+match f.values[x].def{
+DInst(i)=>{
+if sir.inst_uses(i).contains(v){
+if not put{
+out.push(nv)
+put=true
+}
+if nv!=v{
+f.values[x].def=sir.ValueDef.DInst(remap_inst(i,m))
+}
+}
+}
+DParam(_,_)=>{}
+}
+out.push(x)
+}
+if not put{
+out.push(nv)
+}
+f.blocks[b].insts=out
+if nv!=v{
+match f.blocks[b].term{
+some(t)=>f.blocks[b].term=some(remap_term(t,m))
+none=>{}
+}
+}
+}
+changed=true
+}
+changed
+}
+// Whether a run that leaves one of the blocks `us` can come to one of them again before it passes `home`.
+fn meets_again(f:sir.Func,us:List[Int],home:Int)->Bool{
+var seen:List[Bool]=[]
+for _b in f.blocks{
+seen.push(false)
+}
+var work=us
+while not work.is_empty(){
+let b=work.pop().unwrap_or(0)
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+if us.contains(s){
+return true
+}
+if s!=home and not seen[s]{
+seen.set(s,true)
+work.push(s)
+}
+}
+}
+none=>{}
+}
+}
+false
+}
 // `--flat-lists` (9.20 S2e): `remove` of a flat list (`pop` of a list of structs, `clear`) makes a pair of the element, as an object, and the list; when the element is dropped or only read field by
 // field, it is read before the row goes (`index`, which `elemfld` makes field reads of) and the row goes by `List.drop_at`, which makes neither the pair nor the object. The read comes first, so the
 // trap of an index out of range is the same one; the list is read before it is given on (the optimizer works before the reference counts).
@@ -4542,6 +4685,9 @@ return b
 fn flatrows(mut f:sir.Func,cx:tyctx.Cx)->Bool{
 var uses=use_counts(f)
 var changed=sink_flat_reads(mut f,cx,uses)
+if sink_flat_structs(mut f,cx,uses){
+changed=true
+}
 if changed{
 uses=use_counts(f)
 }
