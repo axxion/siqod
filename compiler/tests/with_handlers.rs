@@ -438,25 +438,64 @@ fn a_trait_method_that_reaches_a_raw_primitive_is_not_answered_by_the_fake() {
     assert!(o.stdout.contains("fs"), "{}{}", o.stdout, o.stderr);
 }
 
-/// An open hole: a closure made in a function and called from a `with` block is judged by its type alone, so what it reaches is not
-/// seen and the block discharges it; the real file is read under `--ceiling stdio`. (A method kept as a value, which is no value
-/// now, was followed to the impls.) A closure written in the block itself, and a function passed by name, are refused.
+/// A closure made in a function, or kept in a field, a list or a tuple, and called from a `with` block (O6): its type says `!fs`, not which function it is, so the call is answered by
+/// the block only when no function value of the program reaches the real system. Called there, handed to a combinator of the library, to a function of the program, or run by a method.
 #[test]
-#[ignore = "open: a closure returned by a function hides a raw primitive from a `with` block"]
 fn a_closure_made_elsewhere_that_reaches_a_raw_primitive_is_not_answered_by_the_fake() {
     let dir = common::scratch("with-raw-closure");
     std::fs::write(dir.join("real.txt"), "REAL-CONTENT").unwrap();
-    let apply = "fn apply(f: |Str| -> Str !fs, p: Str) -> Str !fs {\n  f(p)\n}\n";
-    for (decls, body) in [
-        ("fn keep(r: dyn R) -> |Str| -> Str !fs {\n  |p| r.rd(p)\n}\n", "let a: dyn R = A{v: 1}.to[dyn R]()\n    let f = keep(a)\n    print(apply(f, \"real.txt\"))"),
-        ("fn mk() -> |Str| -> Str !fs {\n  |p| net.sys_file(p).1\n}\n", "let f = mk()\n    print(f(\"real.txt\"))"),
-    ] {
-        let src = format!("{TRAIT_HEAD}{apply}{decls}fn main() {{\n  with fs = fs.memory() {{\n    {body}\n  }}\n}}\n");
+    let decls = "fn apply(f: |Str| -> Str !fs, p: Str) -> Str !fs {\n  f(p)\n}\nfn each[e](h: |Str| -> Str !e, p: Str) -> Str !e {\n  h(p)\n}\nfn plain(h: |Str| -> Str, p: Str) -> Str {\n  h(p)\n}\n\
+        fn keep(r: dyn R) -> |Str| -> Str !fs {\n  |p| r.rd(p)\n}\nstruct Box {\n  f: |Str| -> Str !fs\n}\nimpl Box {\n  fn go(self, p: Str) -> Str !fs {\n    (self.f)(p)\n  }\n}\n\
+        trait W {\n  fn w(self, p: Str) -> Str !fs\n}\nimpl W for Box {\n  fn w(self, p: Str) -> Str !fs {\n    self.go(p)\n  }\n}\n";
+    let raw = "fn mk() -> |Str| -> Str !fs {\n  |p| net.sys_file(p).1\n}\n";
+    let named = "fn rawfn(p: Str) -> Str !fs {\n  net.sys_file(p).1\n}\nfn mk() -> |Str| -> Str !fs {\n  rawfn\n}\n";
+    let faked = "fn mk() -> |Str| -> Str !fs {\n  |p| fs.read_text(p).unwrap_or(\"fake-miss\")\n}\n";
+    let bodies = [
+        "let f = mk()\n    print(f(\"real.txt\"))",
+        "print(mk()(\"real.txt\"))",
+        "print(apply(mk(), \"real.txt\"))",
+        "print(each(mk(), \"real.txt\"))",
+        "print(plain(mk(), \"real.txt\"))",
+        "print([\"real.txt\"].map(mk())[0])",
+        "print(some(\"real.txt\").map(mk()).unwrap())",
+        "let l = [mk()]\n    print(l[0](\"real.txt\"))",
+        "let (f, _n) = (mk(), 1)\n    print(f(\"real.txt\"))",
+        "print(Box{f: mk()}.go(\"real.txt\"))",
+        "let b = Box{f: mk()}\n    print((b.f)(\"real.txt\"))",
+        "let d = Box{f: mk()}.to[dyn W]()\n    print(d.w(\"real.txt\"))",
+    ];
+    let run = |decls: &str, body: &str| {
+        let src = format!("{decls}fn main() {{\n  with fs = fs.memory() {{\n    {body}\n  }}\n}}\n");
         let f = dir.join("p.sq");
         std::fs::write(&f, &src).unwrap();
-        let o = common::siq_in(&dir, &["run", f.to_str().unwrap(), "--ceiling", "stdio"]);
-        assert_eq!(o.status, 2, "{body}: {}{}\n{src}", o.stdout, o.stderr);
-        assert!(!o.stdout.contains("REAL-CONTENT"), "{body}");
+        (common::siq_in(&dir, &["run", f.to_str().unwrap(), "--ceiling", "stdio"]), src)
+    };
+    for body in bodies {
+        for mk in [raw, named] {
+            let (o, src) = run(&format!("{TRAIT_HEAD}{decls}{mk}"), body);
+            assert_eq!(o.status, 2, "{body}: {}{}\n{src}", o.stdout, o.stderr);
+            assert!(!o.stdout.contains("REAL-CONTENT"), "{body}");
+        }
+        // The same program with no function value that reaches the real system: the block answers the call.
+        let head = decls.replace("fn keep(r: dyn R) -> |Str| -> Str !fs {\n  |p| r.rd(p)\n}\n", "");
+        let (o, src) = run(&format!("use std.fs\n{head}{faked}"), body);
+        assert_eq!((o.status, o.stdout.trim()), (0, "fake-miss"), "{body}: {}\n{src}", o.stderr);
+    }
+    let (o, src) = run(&format!("{TRAIT_HEAD}{decls}"), "let a: dyn R = A{v: 1}.to[dyn R]()\n    let f = keep(a)\n    print(apply(f, \"real.txt\"))");
+    assert_eq!(o.status, 2, "{}{}\n{src}", o.stdout, o.stderr);
+    // The effects are told apart: a value that reaches the real network does not take the files from their replacement.
+    let src = "use std.fs\nuse std.net\nuse std.tls\nfn roots() -> || -> Int !net {\n  || tls.system_roots().len()\n}\nfn soft() -> |Str| -> Bool !fs {\n  |p| fs.exists(p)\n}\nfn main() {\n  with fs = fs.memory() {\n    let f = soft()\n    let _a = f(\"x\")\n  }\n  with net = net.fake([]) {\n    let g = roots()\n    let _b = g()\n  }\n}\n";
+    assert_eq!(effects(&dir, "p.sq", src).trim(), "main: net");
+}
+
+/// A method that the program gives to a trait of the library runs when a function of the library calls it: one that reaches the real system is not answered by the block around that call.
+#[test]
+fn a_program_method_of_a_library_trait_is_not_answered_by_the_fake() {
+    let dir = common::scratch("with-raw-library-trait");
+    for (body, want) in [("let _r = tls.system_roots()", "main: net"), ("let _r = net.connect(\"localhost\", 1)", "main: none")] {
+        let src = format!("use std.net\nuse std.netplay\nuse std.tls\nstruct Mine {{\n  n: Int\n}}\nimpl Transport for Mine {{\n  fn send_to(mut self, _to: net.Addr, _data: Bytes) !net {{\n  }}\n  fn recv_from(mut self) -> Opt[(Bytes, net.Addr)] !net {{\n    none\n  }}\n  fn now(self) -> Int !net {{\n    0\n  }}\n  fn random(mut self, n: Int) -> Bytes !net {{\n    {body}\n    Bytes.of([0] * n)\n  }}\n}}\nfn main() {{\n  with net = net.fake([]) {{\n    let _c = netplay.connect(Mine{{n: 1}}, net.Addr{{host: \"127.0.0.1\", port: 1}}, netplay.config())\n  }}\n  let _t = tls.options()\n}}\n");
+        let got = effects(&dir, "p.sq", &src);
+        assert_eq!(got.trim(), want, "{src}");
     }
 }
 
