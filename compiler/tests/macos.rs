@@ -150,9 +150,9 @@ fn programs_run_on_macos_like_on_the_interpreter() {
             Some(msg) => {
                 // The same words as the interpreter's, values included (`index 7 out of bounds for length 3`).
                 assert_eq!(native.status.code(), Some(101), "{name}: exit status");
-                // The message, then the call trace (`  in NAME at FILE:LINE`).
+                // The message, the two sides of a failed contract, then the call trace (`  in NAME at FILE:LINE`).
                 let err = String::from_utf8_lossy(&native.stderr).trim_end().to_string();
-                assert!(err.lines().next() == Some(format!("error: {msg}").as_str()) && err.lines().skip(1).all(|l| l.starts_with("  in ")), "{name}: trap `{err}`, interpreter `{msg}`");
+                assert!(err.lines().next() == Some(format!("error: {msg}").as_str()) && err.lines().skip(1).all(|l| ["  in ", "  left: ", "  right: "].iter().any(|p| l.starts_with(p))), "{name}: trap `{err}`, interpreter `{msg}`");
             }
         }
         compared += 1;
