@@ -47,3 +47,9 @@ fn a_branch_that_does_not_come_back_leaves_nothing_behind() {
     assert_eq!(common::interp(&src), Ok("7\n1\n1\n".to_string()));
     refused("kept by a break", &format!("{HEAD}fn main() {{\n    var f = clean()\n    loop {{\n        if true {{\n            f = mk()\n            break\n        }}\n    }}\n    task.scope(|s| {{\n        print(s.spawn(f).join())\n    }})\n}}\n"));
 }
+
+/// A closure that captures `self` alone.
+#[test]
+fn a_closure_that_captures_self_is_followed() {
+    refused("a method returns a closure over self", "use std.task\nstruct K {\n    p: Ptr[Int]\n}\nimpl K {\n    fn reader(self) -> || -> Int {\n        || unsafe { self.p.read() }\n    }\n}\nfn main() {\n    let f = K { p: unsafe { Ptr.alloc(1) } }.reader()\n    task.scope(|s| {\n        print(s.spawn(f).join())\n    })\n}\n");
+}
