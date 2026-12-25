@@ -67,7 +67,9 @@ A trait with a supertrait that is a user trait is fine when that one follows the
 
 The program is compiled whole with every generic instantiated, so the types that are made a `dyn Shape` are known at the end: `dyn Shape` is the enum with one variant per type, and each method is a function that switches on the variant and calls that type's method. There is no vtable and no pointer to follow, so it behaves the same on the interpreter, natively on every target, on wasm, at compile time (`comptime`) and on 1 or 8 threads, and `--check-leaks` sees nothing special. A call costs a switch: about 6 ns against 1 ns for an inlined static call and 11 ns for a closure (`bench/perf/dyn_calls.sq`). The code grows by one function per method of each trait used as `dyn`, with one arm per type; a trait that nothing converts costs nothing.
 
-## The same name twice
+## Whose `impl`, and the same name twice
+
+An `impl` needs a trait or a type of its own package (an operator trait: or an operand): `impl Show for dep.T`, `impl dep.Tr for Int` and `impl dep.T { .. }` are `E0423` in every package, the program's too. Write a trait of your own, a function, or a struct around the value.
 
 A call takes the method of the code's own view: an `impl` of the root package is not seen by the code of a dependency, so it cannot change what that code calls. Where the code at the use sees two methods of one name (`impl X` and a trait, or two traits, supertraits and `dyn A + B` included), `x.name()` is `E0429`; neither `use` lines nor the order of declarations picks one. Say which: `A.name(x)` (or `shapes.A.name(x)`) for the trait's, `X.name(x)` for the one of `impl X`; more arguments follow the value (`A.add(x, 2)`). The library's own method of a type (`xs.sum()`) comes before a trait's of the program.
 

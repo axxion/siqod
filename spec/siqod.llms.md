@@ -150,6 +150,7 @@ xs.map(|x|x.describe())
 ```
 
 - Bounds: `[T:Ord]`, `[T:Eq+Show]`. Associated functions are called on the type: `Dog.new("rex")`, `Map.new()`.
+- An `impl` needs a trait or a type of your own package (`E0423`). For a type of the library or a dependency: your own trait, a function, or a struct around it.
 - `x.to[dyn Describe]()`: different types in one `List[dyn Describe]` (`siq topic dyn`).
 
 ## Compile-time values

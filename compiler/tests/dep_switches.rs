@@ -169,3 +169,54 @@ fn a_dependency_still_extends_other_types_under_new_names() {
     assert!(o.status.success(), "{}", all_text(&o));
     assert_eq!(all_text(&o), "4 lib\n");
 }
+
+/// `lib` uses its own types with the built-in traits: what it prints, compares and hashes.
+const USES: &str = "use std.time\n\npub struct Bare {\n    pub n: Int\n}\n\n@derive(Show, Eq, Ord, Hash, Default)\npub struct Full {\n    pub n: Int\n}\n\npub trait Extra {\n    fn extra(self) -> Int\n}\n\npub fn full(n: Int) -> Full {\n    Full { n: n }\n}\n\nfn described[T: Show](x: T) -> Str {\n    \"{x}\"\n}\n\npub fn inside() -> Str {\n    \"{described([full(1)])} {full(1) == full(1)} {full(1) < full(2)}\"\n}\n";
+
+/// The program itself is held to the orphan rule: an `impl` of it changes nothing of what a dependency does with its own types.
+#[test]
+fn the_program_does_not_implement_a_foreign_trait_for_a_foreign_type() {
+    let impls = [
+        ("show", "Show", "fn show(self) -> Str {\n        \"root\"\n    }"),
+        ("eq", "Eq", "fn eq(self, other: Self) -> Bool {\n        true\n    }"),
+        ("ord", "Ord", "fn cmp(self, other: Self) -> Order {\n        Order.Less\n    }"),
+        ("hash", "Hash", "fn hash(self) -> Int {\n        0\n    }"),
+        ("default", "Default", "fn default() -> Self {\n        lib.Bare { n: 7 }\n    }"),
+        ("extra", "lib.Extra", "fn extra(self) -> Int {\n        0\n    }"),
+    ];
+    let main = |head: &str, body: &str| format!("use lib\nuse std.time\n\n{head} {{\n    {body}\n}}\n\nfn main() {{\n    print(lib.inside())\n}}\n");
+    for (name, tr, body) in impls {
+        let mut targets = vec!["lib.Bare"];
+        if tr == "lib.Extra" {
+            targets.extend(["Int", "List[Int]", "time.Duration"]);
+        }
+        for target in targets {
+            let c = Case::new(&format!("root-{name}"), "", "", USES, &main(&format!("impl {tr} for {target}"), body));
+            let t = all_text(&c.run(&["check"]));
+            assert!(t.contains("error[E0423]: cannot implement") && t.contains("neither is defined in this package"), "{tr} for {target}:\n{t}");
+        }
+    }
+    for target in ["lib.Bare", "time.Duration"] {
+        let c = Case::new("root-method", "", "", USES, &main(&format!("impl {target}"), "fn more(self) -> Int {\n        1\n    }"));
+        let t = all_text(&c.run(&["check"]));
+        assert!(t.contains("error[E0423]: cannot add methods to"), "{target}:\n{t}");
+    }
+}
+
+/// What the rule leaves the program: its own trait for any type, any trait for its own type, an operator with an operand of its own.
+#[test]
+fn the_program_still_implements_what_is_its_own() {
+    let main = "use lib\n\ntrait Doubled {\n    fn doubled(self) -> Int\n}\n\nimpl Doubled for lib.Full {\n    fn doubled(self) -> Int {\n        self.n * 2\n    }\n}\n\nimpl Doubled for Int {\n    fn doubled(self) -> Int {\n        self * 2\n    }\n}\n\nstruct Mine {\n    full: lib.Full\n}\n\nimpl Show for Mine {\n    fn show(self) -> Str {\n        \"mine {self.full.n}\"\n    }\n}\n\nimpl lib.Extra for Mine {\n    fn extra(self) -> Int {\n        self.full.n\n    }\n}\n\nimpl Mul[Mine, Mine] for lib.Full {\n    fn mul(self, other: Mine) -> Mine {\n        Mine { full: lib.full(self.n * other.full.n) }\n    }\n}\n\nfn main() {\n    let m = Mine { full: lib.full(3) }\n    print(\"{lib.inside()} {m} {m.extra()} {lib.full(2) * m} {lib.full(4).doubled()} {5.doubled()}\")\n}\n";
+    let c = Case::new("root-own", "", "", USES, main);
+    let o = c.run(&["run"]);
+    assert_eq!(all_text(&o), "[lib.lib.Full { n: 1 }] true true mine 3 3 mine 6 8 10\n");
+}
+
+/// A bound that a type of another package does not meet says what the program can do about it.
+#[test]
+fn a_missing_trait_of_a_foreign_type_offers_no_impl() {
+    let main = "use lib\n\nfn main() {\n    print(lib.Bare { n: 1 } == lib.Bare { n: 1 })\n    let seen: Set[lib.Bare] = Set.new()\n    print(seen.len())\n}\n";
+    let c = Case::new("root-note", "", "", USES, main);
+    let t = all_text(&c.run(&["check"]));
+    assert!(t.contains("`lib.lib.Bare` is a type of another package") && !t.contains("implement it: `impl"), "{t}");
+}
