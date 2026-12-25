@@ -47,12 +47,13 @@ fn a_property_past_its_limit_is_not_shrunk_or_saved() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A call of the system that never returns cannot be stopped from inside: the run ends and names the test.
+/// A wait for the system that never ends is cut short by the limit: the test fails, and the line it waits at is named.
 #[test]
-fn a_test_that_waits_in_the_system_ends_the_run_and_is_named() {
+fn a_test_that_waits_in_the_system_fails_and_is_named() {
     let dir = project("wait", "use std.net\n\ntest \"accepts nobody\" {\n    let l = net.listen(\"127.0.0.1\", 0).unwrap()\n    let _c = l.accept()\n}\n");
     let (out, status) = siq(&dir, &["test", "t.sq", "--timeout", "1"]);
     assert_eq!(status, 1, "{out}");
-    assert!(out.contains("error: test \"accepts nobody\" (t.sq): the test ran longer than its limit of 1 s"), "{out}");
+    assert!(out.contains("\"accepts nobody\": the test ran longer than its limit of 1 s"), "{out}");
+    assert!(out.contains("waiting: task 0 at t.sq:5:15") && out.contains("0 passed, 1 failed"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
