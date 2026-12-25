@@ -55,7 +55,7 @@ FAIL  race.sq "one worker gets the job (look, then write)": assertion failed: ra
   left: 2
   right: 1
   at race.sq:71:1
-  simulated with seed 20: run it again with `siq test --sim --seed 20` (generator 5, trace 3fa9c1d27be04e55)
+  simulated with seed 20: run it again with `siq test --sim --seed 20` (generator 6, trace 3fa9c1d27be04e55)
 ```
 
 `--json` adds `"sim"`, `"seed"` (the failing one), `"hash"`. A seed is a number from 0 to 2^63-1.
