@@ -631,12 +631,24 @@
   local.get $s
 )
 
-;; Code points: every byte that is not a UTF-8 continuation byte.
+;; Code points: every byte that is not a UTF-8 continuation byte, eight at a time while the text has eight more.
 (func $str_len (param $s i64) (result i64)
-  (local $a i32) (local $end i32) (local $n i64)
+  (local $a i32) (local $end i32) (local $n i64) (local $w i64)
   local.get $s i32.wrap_i64 local.tee $a i32.load offset=8
   local.get $a i32.const 16 i32.add local.tee $a i32.add local.set $end
   i64.const 0 local.set $n
+  block $words
+    loop $eight
+      local.get $end local.get $a i32.sub i32.const 8 i32.lt_u br_if $words
+      local.get $n i64.const 8 i64.add
+      local.get $a i64.load local.tee $w
+      local.get $w i64.const 1 i64.shl i64.const -1 i64.xor i64.and
+      i64.const -9187201950435737472 i64.and i64.popcnt
+      i64.sub local.set $n
+      local.get $a i32.const 8 i32.add local.set $a
+      br $eight
+    end
+  end
   block $done
     loop $top
       local.get $a local.get $end i32.ge_u br_if $done
