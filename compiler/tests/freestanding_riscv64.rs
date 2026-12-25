@@ -166,3 +166,19 @@ fn freestanding_riscv64_interrupts_without_a_handler() {
     }
     assert_eq!(boot(&build(&program(11, ""), false)), (0, "start\nend\n".to_string()));
 }
+
+/// A handler has no parameters: `check` refuses what no target takes, and the RISC-V build the frame of x86-64 too.
+#[test]
+fn an_interrupt_handler_takes_no_parameters_on_riscv64() {
+    let main = "fn main() {\n}\n";
+    for attr in ["@interrupt(7)", "@interrupt"] {
+        let src = format!("{attr}\nfn tick(p: Ptr[U64], n: U64) !unsafe !noalloc !nopanic {{\n}}\n{main}");
+        let (ok, err) = common::check(&src);
+        assert!(!ok && err.contains("E0529"), "{err}");
+    }
+    let frame = format!("use std.x86\n\n@interrupt(7)\nfn tick(f: Ptr[x86.InterruptFrame]) !unsafe !noalloc !nopanic {{\n}}\n{main}");
+    let (ok, err) = common::check(&frame);
+    assert!(ok, "{err}");
+    let errs = common::build_target("t.sq", &frame, "freestanding-riscv64", false).unwrap().unwrap_err();
+    assert!(errs[0].contains("E0529") && errs[0].contains("no parameters"), "{errs:?}");
+}

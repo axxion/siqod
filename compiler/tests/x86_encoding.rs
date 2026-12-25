@@ -373,11 +373,13 @@ fn the_vector_decides_the_signature_and_the_target_decides_whether_there_are_int
         assert_eq!(build("@interrupt(14)", sig, "freestanding"), "", "{sig}");
         assert_eq!(build("@interrupt(14)", sig, "uefi-x86_64"), "", "{sig}");
     }
-    // A parameter of another type, three parameters, no vector, a vector out of range, two handlers for one vector.
-    let e = build("@interrupt(14)", "(f:Int)", "freestanding");
-    assert!(e.contains("E0529") && e.contains("vector 14, page fault"), "{e}");
-    let e = build("@interrupt(14)", "(f:Ptr[x86.InterruptFrame], code:U64, more:U64)", "freestanding");
-    assert!(e.contains("E0529"), "{e}");
+    // A parameter of another type and three parameters are refused by `check` already (no target takes them).
+    for sig in ["(f:Int)", "(f:Ptr[x86.InterruptFrame], code:U64, more:U64)"] {
+        let src = format!("use std.x86\n\n@interrupt(14)\nfn h{sig} !ring0 !unsafe !noalloc !nopanic {{\n}}\n\nfn main() {{\n}}\n");
+        let (ok, err) = common::check(&src);
+        assert!(!ok && err.contains("E0529"), "{sig}: {err}");
+    }
+    // No vector, a vector out of range, two handlers for one vector.
     let e = build("@interrupt", "()", "freestanding");
     assert!(e.contains("E0529") && e.contains("no vector"), "{e}");
     let e = build("@interrupt(300)", "()", "freestanding");
