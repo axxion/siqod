@@ -211,7 +211,13 @@ pub fn text(b: &[u8]) -> String {
 }
 
 pub fn out_of(o: Output) -> Out {
-    Out { status: o.status.code().unwrap_or(-1), stdout: text(&o.stdout), stderr: text(&o.stderr) }
+    Out { status: o.status.code().unwrap_or(-1), stdout: text(&o.stdout), stderr: without_slow_notes(&text(&o.stderr)) }
+}
+
+/// `siq test` names a test that is still running after 30 s. Whether one is depends on how loaded the machine is, so a test that
+/// compares what a command wrote to stderr does not see these lines.
+fn without_slow_notes(stderr: &str) -> String {
+    stderr.split_inclusive('\n').filter(|l| !(l.starts_with("note: test ") && l.contains(" is still running after "))).collect()
 }
 
 /// The directory the tests make their scratch directories in: `SIQOD_TEST_TMP` when it is set (and not empty), else the system's
