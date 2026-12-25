@@ -125,3 +125,89 @@ fn appending_is_the_same_on_arm64_and_riscv64_under_qemu() {
         assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), want, "{target} under {qemu}");
     }
 }
+
+/// `s = "{s}.."` is one append, like `s = s + ..`: the parts are still made after the old text is read, and no other holder of
+/// the text sees it change.
+const INTERPOLATED: &str = r#"struct Log{
+text:Str
+n:Int
+}
+impl Log{
+fn next(mut self)->Int{
+self.n+=1
+self.text="{self.text}<{self.n}>"
+self.n
+}
+}
+fn tagged(s:Str,x:Int)->Str{
+var out=s
+out="{out}[{x}]"
+out
+}
+fn main(){
+var s="a"
+let s0=s
+s="{s}b"
+let s1=s
+s="{s}{s}-{s}{1+1}é{s0}"
+print("{s0} {s1} {s}")
+var n=""
+for i in 0..5{
+n="{n}{i},"
+}
+print(n)
+var l=Log{text:"t",n:0}
+let kept=l.text
+l.text="{l.text}a{l.next()}b{l.next()}"
+print("{kept} {l.text} {l.n}")
+var p=("q",1)
+let p0=p
+p.0="{p.0}r{p.1}"
+print("{p} {p0}")
+let base="x"*40
+print(tagged(tagged(base,1),2))
+print(base)
+var w="w"
+w="{w}" + "z"
+w="{w}y" + w
+print(w)
+var v="v"
+v="{v}{v.len()}{v}"
+print(v)
+}
+"#;
+
+#[test]
+fn an_interpolation_that_starts_with_the_text_keeps_it_a_value() {
+    let want = r#"a ab abab-ab2éa
+0,1,2,3,4,
+t ta1b2 2
+("qr1", 1) ("q", 1)
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[1][2]
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+wzywz
+v1v
+"#;
+    let got = common::interp_named("interpolated.sq", INTERPOLATED, &[], &[]).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
+    assert_eq!(lf(&got), want);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    {
+        let exe = common::build_exe("interpolated", INTERPOLATED, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+        let out = common::run_exe(&exe, &[]);
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""));
+        assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), want);
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}
+
+#[test]
+fn an_interpolation_in_a_loop_does_not_copy_the_text_each_time() {
+    let src = "fn main(){\nvar s=\"\"\nfor i in 0..20000{\ns=\"{s}x{i%10};\"\n}\nprint(s.len())\n}\n";
+    let dir = common::program("grown.sq", src);
+    let o = common::siq_in(&dir, &["profile", "--allocs", "--json", "grown.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let after = o.stdout.split(r#""allocations":{"#).nth(1).and_then(|s| s.split(r#""bytes":"#).nth(1)).and_then(|s| s.split('}').next());
+    let bytes: u64 = after.and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("no bytes in {}", o.stdout));
+    assert!(bytes < 10_000_000, "{bytes} bytes allocated");
+    let _ = std::fs::remove_dir_all(&dir);
+}
