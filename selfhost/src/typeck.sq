@@ -207,6 +207,8 @@ pub byref:Map[Int,List[Int]]
 pub scoped_changes:List[Int]
 // Whether the program has an operator impl whose right operand or result is not the type itself (`impl Mul[Float] for Vec3`).
 pub mixed_ops:Bool
+// What the operator bounds of the generic parameters in scope take and give, under "param/Trait" (`T: Mul[Int, T]`).
+bound_ops:Map[Str,List[OpImpl]]
 // `x.to[dyn Trait]()`: the trait, by the key of the callee (6.3b4a). `dyn_used`: the program mentions a `dyn` type.
 pub dyn_wraps:Map[Int,Str]
 pub dyn_used:Bool
@@ -565,7 +567,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -1615,9 +1617,7 @@ let map=inst.1
 self.mark_ints(sig.generics,map)
 self.oblige_where(sig,map,span)
 for g in sig.generics{
-for b in g.bounds{
-self.oblige(map.get(g.name).unwrap_or(types.Ty.TError),b,span)
-}
+self.oblige_param(g,map,span,"")
 }
 let ret=params.pop().unwrap_or(types.Ty.TError)
 // A parameter the function changes (`mut`) is one of the function type (7.18).
@@ -3559,6 +3559,15 @@ later=none
 none=>{}
 }
 let slt=self.shallow(lt)
+match slt{
+TParam(p)=>{
+let cands=self.bound_ops_of(p,tr)
+if not cands.is_empty(){
+return self.operands_of(tr,op_text(op),lt,cands,rhs)
+}
+}
+_=>{}
+}
 if self.is_seq(slt)and(tr=="Add"or mul){
 if mul{
 let _t=self.check_expr(rhs,some(types.Ty.TInt(types.IntTy.I64)))
@@ -3649,7 +3658,7 @@ lt
 }
 // Whether an impl of the operator trait `tr` in the program gives another type than its left operand.
 fn gives_other(self,tr:Str)->Bool{
-self.cx.impls.any(|im|other_result(im,tr))
+self.cx.impls.any(|im|other_result(im,tr))or self.bound_ops.keys().any(|k|k.ends_with("/{tr}"))
 }
 // The same for the impls of one head, the head of `t`.
 fn head_gives_other(self,t:types.Ty,tr:Str)->Bool{
@@ -3663,6 +3672,7 @@ none=>false
 fn left_gives_other(self,lt:types.Ty,tr:Str)->Bool{
 var key=self.shallow(lt)
 match key{
+TParam(p)=>return not self.bound_ops_of(p,tr).is_empty()
 TVar(v)=>{
 let k=self.kinds[v]
 if k==1 or k==3{
@@ -3676,6 +3686,76 @@ return false
 _=>{}
 }
 not self.is_seq(key)and types.vector_lane(key).is_none()and self.head_gives_other(key,tr)
+}
+// What the operator bounds of the parameter `p` for `tr` take and give; a bound without arguments beside them is the parameter itself.
+fn bound_ops_of(self,p:Str,tr:Str)->List[OpImpl]{
+var out=self.bound_ops.get("{p}/{tr}").unwrap_or([])
+if not out.is_empty()and self.bounds_of(p).filter(|b|b==tr).len()>out.len(){
+out.push(OpImpl{rhs:types.Ty.TParam(p),out:types.Ty.TParam(p),same:true})
+}
+out
+}
+fn note_bound_ops(mut self,gs:List[tyctx.GenericSig]){
+for g in gs{
+for tr in ["Add","Sub","Mul","Div","Rem"]{
+let ops=g.op_args.filter(|a|a.0==tr).map(|a|OpImpl{rhs:a.1[0],out:a.1[1],same:false})
+if ops.is_empty(){
+let _p=self.bound_ops.remove("{g.name}/{tr}")
+}else{
+let _p=self.bound_ops.insert("{g.name}/{tr}",ops)
+self.mixed_ops=true
+}
+}
+}
+}
+// The bounds of one generic parameter, for the types a call gave: an operator bound that writes its types asks for that operator.
+fn oblige_param(mut self,g:tyctx.GenericSig,map:Map[Str,types.Ty],span:ast.Span,why_of:Str){
+let t=map.get(g.name).unwrap_or(types.Ty.TError)
+for a in g.op_args{
+let asked=types.Ty.TTuple([t,subst_map(a.1[0],map),subst_map(a.1[1],map)])
+self.oblige(asked,"op:{a.0}",span)
+}
+for b in g.bounds{
+if not g.op_args.any(|a|a.0==b){
+let why=if why_of==""{""}else{"{why_of} `{g.name}: {b}`"}
+self.oblige_why(t,b,span,why)
+}
+}
+}
+// The verdict on an operator bound with types: some `impl` (or the numbers, or the parameter's own bound) takes the right operand and gives the result.
+fn judge_op(mut self,o:(types.Ty,Str,ast.Span,Str)){
+let parts=match o.0{
+TTuple(ts)=>ts
+_=>return
+}
+let tr=o.1.byte_slice(3,o.1.byte_len())
+let t=self.shallow(parts[0])
+let rhs=self.zonk(parts[1])
+let res=self.zonk(parts[2])
+let holds=match t{
+TError=>true
+TNever=>true
+TParam(p)=>self.bound_ops_of(p,tr).any(|c|c.rhs==rhs and c.out==res)or(rhs==t and res==t and self.bounds_of(p).contains(tr)and self.bound_ops_of(p,tr).is_empty())
+_=>{
+var found=false
+for c in self.op_impls(t,tr){
+if not found and self.rhs_fits(rhs,c.rhs){
+found=self.unify(c.rhs,rhs)and self.unify(c.out,res)
+}
+}
+found or self.implements(t,tr)==some(true)and self.unify(t,rhs)and self.unify(t,res)
+}
+}
+if not holds{
+let sh=self.show(t)
+let want="{tr}[{self.show(rhs)}, {self.show(res)}]"
+var d=diag.error("E0428",o.2.lo,o.2.hi,"`{sh}` does not implement `{want}`")
+match t{
+TParam(_)=>d.note("add a bound to the generic parameter: `[{sh}: {want}]`")
+_=>d.note("implement it: `impl {want} for {sh} \{ ... \}`")
+}
+self.cx.findings.push(d)
+}
 }
 // The impls of operator trait `tr` for the head of `t`, each as the right operand and the result it takes.
 fn op_impls(mut self,t:types.Ty,tr:Str)->List[OpImpl]{
@@ -4540,9 +4620,7 @@ let _p=map.insert(sig.generics[i].name,v)
 self.oblige_where(sig,map,base.span)
 // The bounds hold for written generic arguments too (`need[F](1)` was taken without them).
 for g in sig.generics{
-for b in g.bounds{
-self.oblige(map.get(g.name).unwrap_or(types.Ty.TError),b,base.span)
-}
+self.oblige_param(g,map,base.span,"")
 }
 let params=sig.params.map(|p|subst_map(p.ty,map))
 let ret=subst_map(sig.ret,map)
@@ -6146,11 +6224,11 @@ self.fcx[c].obligations=[]
 for o in obligations{
 // A bound whose type is still open when a closure ends (the parameter of `|x, y| x == y`, the element of `[x].sorted()`) is the enclosing function's to check: the call that gives
 // the closure its types comes later (F-019 and F-022 of the third review). What the outermost function leaves open is a type nothing fixes, which any type may fill.
-if c>0 and self.has_open_var(o.0)and self.implements(o.0,o.1)!=some(false){
+if c>0 and self.has_open_var(o.0)and(o.1.starts_with("op:")or self.implements(o.0,o.1)!=some(false)){
 self.fcx[c-1].obligations.push(o)
 continue
 }
-if c==0 and self.has_open_var(o.0)and self.implements(o.0,o.1)!=some(false){
+if c==0 and self.has_open_var(o.0)and(o.1.starts_with("op:")or self.implements(o.0,o.1)!=some(false)){
 // The outermost function leaves a type open until the deferred member and index checks have run (`x[0].s == x[1].s`): the bound is judged after them (9.682).
 self.late_obl.push((o,self.fcx[c].bounds))
 continue
@@ -6179,7 +6257,20 @@ return ast.item_pkg(item)
 self.pkg
 }
 fn judge_obl_in(mut self,o:(types.Ty,Str,ast.Span,Str)){
-if self.implements(o.0,o.1)==some(false){
+if o.1.starts_with("op:"){
+self.judge_op(o)
+return
+}
+// A parameter whose operator bound takes other types (`T: Mul[Int, T]`) is not `Mul` with itself.
+var other_op=false
+match self.shallow(o.0){
+TParam(p)=>{
+let ops=self.bound_ops_of(p,o.1)
+other_op=not ops.is_empty()and not ops.any(|c|c.rhs==types.Ty.TParam(p)and c.out==types.Ty.TParam(p))
+}
+_=>{}
+}
+if other_op or self.implements(o.0,o.1)==some(false){
 let sh=self.show(o.0)
 let msg="`{sh}` does not implement `{o.1}`"
 // A bound of an `impl` is one error for the type, not one for each call that needs it.
@@ -6436,10 +6527,7 @@ match hit.origin{
 OImpl(i)=>{
 let im=self.cx.impls[i]
 for g in im.generics{
-for b in g.bounds{
-let why="`{hit.sig.name}` is declared for `{self.cx.show(im.target)}` where `{g.name}: {b}`"
-self.oblige_why(map.get(g.name).unwrap_or(types.Ty.TError),b,span,why)
-}
+self.oblige_param(g,map,span,"`{hit.sig.name}` is declared for `{self.cx.show(im.target)}` where")
 }
 }
 OTrait(_)=>{}
@@ -7051,7 +7139,21 @@ TNever=>return none
 TParam(p)=>{
 for b in self.bounds_of(p){
 match self.trait_method(b,name,t){
-some(h)=>return some(h)
+some(h)=>{
+let ops=self.bound_ops_of(p,b)
+if ops.len()==1{
+match self.cx.traits.get(b){
+some(def)=>{
+if def.generics.len()==2{
+let _r=self.unify(h.map.get(def.generics[0]).unwrap_or(types.Ty.TError),ops[0].rhs)
+let _o=self.unify(h.map.get(def.generics[1]).unwrap_or(types.Ty.TError),ops[0].out)
+}
+}
+none=>{}
+}
+}
+return some(h)
+}
 none=>{}
 }
 }
@@ -7140,9 +7242,7 @@ self.check_method_pkg(hit,e.span)
 self.oblige_where(hit.sig,map,e.span)
 self.oblige_impl(hit,map,e.span)
 for g in hit.sig.generics{
-for b in g.bounds{
-self.oblige(map.get(g.name).unwrap_or(types.Ty.TError),b,e.span)
-}
+self.oblige_param(g,map,e.span,"")
 }
 let params=hit.sig.params.map(|p|subst_map(p.ty,map))
 let ret=subst_map(hit.sig.ret,map)
@@ -9322,6 +9422,7 @@ some(m)=>self_mutable=m==ast.ParamMode.Mut or m==ast.ParamMode.Own
 none=>{}
 }
 var bounds=outer_bounds
+self.note_bound_ops(sig.generics)
 for g in sig.generics{
 let _p=bounds.insert(g.name,g.bounds)
 }
@@ -9537,6 +9638,7 @@ fn check_impl(mut self,idx:Int,im:ast.ImplDecl){
 var impl_bounds:Map[Str,List[Str]]=Map.new()
 for d in self.cx.impls{
 if d.item==idx{
+self.note_bound_ops(d.generics)
 for g in d.generics{
 let _p=impl_bounds.insert(g.name,g.bounds)
 }
