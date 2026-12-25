@@ -81,3 +81,46 @@ fn lines_and_bodies_have_limits() {
         assert_eq!(out.replace("\r\n", "\n"), WANT, "{how}: {err}");
     }
 }
+
+/// `read_exact` and `read_bytes` hand out what `read_line` had received past its line.
+const BODY: &str = r#"use std.net
+use std.task
+fn main(){
+let l=net.listen("127.0.0.1",0).unwrap()
+task.scope(|s|{
+s.spawn(||{
+let c=l.accept().unwrap()
+let _=c.write("head\nabcdefgh\nxyz")
+c.close()
+})
+let c=net.connect("127.0.0.1",l.port()).unwrap()
+print(c.read_line().unwrap().unwrap())
+print(c.read_exact(3).unwrap().text().unwrap())
+print(c.read_line().unwrap().unwrap())
+var rest=Bytes.of([])
+loop{
+let part=c.read_bytes().unwrap()
+if part.is_empty(){
+break
+}
+rest=rest.plus(part)
+}
+print(rest.text().unwrap())
+match c.read_exact(1){
+ok(_)=>print("a byte")
+err(e)=>print("{e}")
+}
+c.close()
+})
+l.close()
+}
+"#;
+
+#[test]
+fn a_body_after_a_line_is_not_lost() {
+    let dir = common::scratch("net_exact");
+    std::fs::write(dir.join("t.sq"), BODY).unwrap();
+    let o = common::siq_in(&dir, &["run", "t.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.stdout.replace("\r\n", "\n"), "head\nabc\ndefgh\nxyz\nReset\n", "{}", o.stderr);
+}
