@@ -58,6 +58,34 @@ fn a_patch_that_changes_the_meaning_is_a_guess() {
     }
 }
 
+/// `.clone()` alone does not compile for a type without `Clone`: the patch derives it, on every type of the program it needs, and
+/// where no derive helps the note says how to copy instead of offering a patch that fails.
+#[test]
+fn the_copy_of_a_moved_value_compiles() {
+    let head = "struct Q {\n    w: List[Int]\n}\n\nstruct P {\n    v: Q\n}\n\nfn eat(own p: P) -> Int {\n    p.v.w.len()\n}\n\n";
+    let bodies = [
+        ("E0450", "fn main() {\n    let p = P { v: Q { w: [1] } }\n    let a = eat(own p)\n    print(a + p.v.w.len())\n}\n"),
+        ("E0453", "fn lend(p: P) -> Int {\n    eat(own p)\n}\n\nfn main() {\n    let p = P { v: Q { w: [1] } }\n    print(lend(p) + p.v.w.len())\n}\n"),
+        ("E0454", "fn main() {\n    let p = P { v: Q { w: [1] } }\n    let f = || eat(own p)\n    print(f() + p.v.w.len())\n}\n"),
+        ("E0450", "fn all(own ps: List[P]) -> Int {\n    ps.len()\n}\n\nfn main() {\n    let ps = [P { v: Q { w: [1] } }]\n    let a = all(own ps)\n    print(a + ps.len() + eat(own ps[0]) - 1)\n}\n"),
+    ];
+    for (code, body) in bodies {
+        let dir = common::program("t.sq", &format!("{head}{body}"));
+        assert!(!patches(&dir, "t.sq", code).is_empty(), "{code}: {body}");
+        common::siq_in(&dir, &["fix", "--all", "t.sq"]);
+        let ran = common::siq_in(&dir, &["run", "t.sq"]);
+        assert_eq!((ran.status, ran.stdout.trim()), (0, "2"), "{}\n{}", ran.stderr, std::fs::read_to_string(dir.join("t.sq")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let file = "use std.fs\n\nstruct F {\n    f: fs.File\n}\n\nfn eat(own f: F) -> Int {\n    1\n}\n\npub fn use_it(own a: F) -> Bool {\n    let n = eat(own a)\n    n == 1 and a.f.is_open()\n}\n\nfn main() {\n}\n";
+    let found = common::check_json(file);
+    let moved = found.iter().find(|d| d.get("code").and_then(|c| c.as_str()) == Some("E0450")).expect("E0450");
+    assert!(moved.get("fix").and_then(|f| f.as_array()).is_none_or(|f| f.is_empty()), "{}", moved.to_json());
+    assert!(moved.to_json().contains("let other = a"), "{}", moved.to_json());
+    let copied = file.replace("let n = eat(own a)", "let other = a\n    let n = eat(own other)");
+    assert!(common::codes(&copied).iter().all(|c| !c.starts_with('E')), "{:?}", common::codes(&copied));
+}
+
 #[test]
 fn a_private_function_still_gets_its_effect() {
     let dir = common::program("t.sq", "fn hello() !fs {\n    print(\"hi\")\n}\n\nfn main() {\n    hello()\n}\n");
