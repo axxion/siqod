@@ -94,3 +94,17 @@ fn a_saved_input_that_is_no_state_of_its_type_is_not_run() {
     assert_eq!(o.status, 1, "{text}");
     assert!(text.contains("a saved input does not fit"), "{text}");
 }
+
+/// A `Bytes` parameter is generated, every byte value, and shrunk; the failing input is saved and run again.
+#[test]
+fn bytes_are_generated_and_shrunk() {
+    let out = run("prop \"short\" (b: Bytes) {\n    assert b.len() < 3\n}\nprop \"low\" (b: Bytes) {\n    for x in b {\n        assert x < 200\n    }\n}\nprop \"round trip\" (b: Bytes, c: List[Bytes]) {\n    assert b[0..b.len()] == b and c.len() >= 0\n}\n");
+    assert!(error(&out[0]).starts_with("falsified by b = [0, 0, 0] "), "{}", error(&out[0]));
+    assert!(error(&out[1]).starts_with("falsified by b = [200] "), "{}", error(&out[1]));
+    assert!(out[2].ok, "{:?}", out[2].error);
+    let dir = common::program("t.sq", "prop \"short\" (b: Bytes) {\n    assert b.len() < 3\n}\n");
+    assert_eq!(common::siq_in(&dir, &["test", "t.sq"]).status, 1);
+    let again = common::siq_in(&dir, &["test", "t.sq"]);
+    assert!(again.stdout.contains("(saved input)"), "{}{}", again.stdout, again.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
