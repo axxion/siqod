@@ -803,6 +803,14 @@ pub max_depth:Int
 pub fuel:Int
 /// `siq test`: once `fuel` is down to this the host is asked whether the test is past its time limit (-1: no limit).
 pub tick_at:Int
+// 9.1077, with a time limit (`watch`): the calls that are running, `(caller << 32) | value`; the call (or the block) `run` is at; where each task last registered a wait (the
+// calls then); the tasks whose steps are running, innermost last; and whether the run ended because its time was up.
+pub watch:Bool
+live:List[Int]
+site:Int
+waits:Map[Int,List[Int]]
+stepping:List[Int]
+pub late:Bool
 mem:List[MemBlock]
 pub kills:List[Opt[Kills]]
 // Per function, once it has run: the function with every operand, block parameter and terminator argument written as a slot (`slot_func`; 9.722).
@@ -892,13 +900,16 @@ funcs.map(|f|f.name.starts_with("task.start")or f.name.starts_with("task.Scope.s
 }
 // Frames of a trace shown at each end when the trace is long.
 const TRACE_EDGE=10
+// The longest wait (milliseconds) of the scheduler while a time limit is on, and the most waiting tasks a report lists.
+const WAIT_SLICE=50
+const WAIT_SHOWN=12
 pub const COV_SIZE=65536
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,tick_at:-1,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,kept_at:("",0),spawners:spawners_of(funcs),global:0,cancel_flag:0,slots:0,boxes:[Rv.RUnit],free_boxes:[],contained:0,held:[],cells:[],locked:[],user_locks:[],fakes:[0,0,0,0,0,0,0,0],order:lockorder.new(),keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,tick_at:-1,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,watch:false,live:[],site:0,waits:Map.new(),stepping:[],late:false,kept_at:("",0),spawners:spawners_of(funcs),global:0,cancel_flag:0,slots:0,boxes:[Rv.RUnit],free_boxes:[],contained:0,held:[],cells:[],locked:[],user_locks:[],fakes:[0,0,0,0,0,0,0,0],order:lockorder.new(),keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,tick_at:-1,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:false,host:host,frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,kept_at:("",0),spawners:spawners_of(funcs),global:0,cancel_flag:0,slots:0,boxes:[Rv.RUnit],free_boxes:[],contained:0,held:[],cells:[],locked:[],user_locks:[],fakes:[0,0,0,0,0,0,0,0],order:lockorder.new(),keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,tick_at:-1,mem:[],kills:no_kills(funcs.len()),rfs:funcs,small:[],memo:Map.new(),pure:false,host:host,frames:[],frame_at:[],err_at:0,lost_at:0,src:none,spawn_now:0,spawn_call:0,watch:false,live:[],site:0,waits:Map.new(),stepping:[],late:false,kept_at:("",0),spawners:spawners_of(funcs),global:0,cancel_flag:0,slots:0,boxes:[Rv.RUnit],free_boxes:[],contained:0,held:[],cells:[],locked:[],user_locks:[],fakes:[0,0,0,0,0,0,0,0],order:lockorder.new(),keep_on:false,kept_fs:[],taken_fs:0,cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new(),copy_all:false,fast_off:false}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -2891,12 +2902,83 @@ v
 impl Interp{
 /// Forget what a run left behind (memory, tables, the trace), keeping what the interpreter learned about the
 /// functions.
-// Asks the host about the time limit of a test; the next question is 100,000 steps on.
+// Asks the host about the time limit of a test or a run; the next question is 100,000 steps on.
 fn tick(mut self)->Res[(),Str]{
 self.tick_at=self.fuel-100000
 let hook=self.host
-let _r=hook("test.tick",[])?
-ok(())
+match hook("test.tick",[]){
+ok(_)=>ok(())
+err(e)=>{
+self.late=true
+err(e)
+}
+}
+}
+// With a time limit no wait of the scheduler is long: it looks again, and the limit is asked about.
+fn sys_wait(mut self,name:Str,a:List[Rv])->Res[Rv,Str]{
+var a=a
+if self.tick_at>=0{
+if name=="task.sys_pause"and int_arg(a[0])?>WAIT_SLICE*1000000{
+a.set(0,Rv.RInt(WAIT_SLICE*1000000))
+}
+if name=="task.sys_poll"{
+let ms=int_arg(a[1])?
+if ms<0 or ms>WAIT_SLICE{
+a.set(1,Rv.RInt(WAIT_SLICE))
+}
+}
+self.tick()?
+}
+let hook=self.host
+hook(name,a)
+}
+// What the scheduler says of a task (`task.sys_note`) while a time limit is on: a step begins (0) or ends (1), the running task registers
+// a wait (6), a task that waited is gone (7). A step that begins forgets the task's last wait: it registers again if it waits again.
+fn watched(mut self,kind:Int,id:Int){
+if kind==0{
+self.stepping.push(id)
+let _old=self.waits.remove(id)
+}else if kind==1{
+let _done=self.stepping.pop()
+}else if kind==6{
+var now=0
+if not self.stepping.is_empty(){
+now=self.stepping[self.stepping.len()-1]
+}
+self.waits.insert(now,self.live)
+}else if kind==7{
+let _old=self.waits.remove(id)
+}
+}
+/// One line for each task that waits, `waiting: task N at FILE:L:C (in f), ...` (the calls in the program's own files, innermost first): the
+/// lines that a run that ran out of time prints below its trace.
+pub fn waiting(self)->List[Str]{
+var ids=self.waits.keys()
+ids.sort()
+var out:List[Str]=[]
+for id in ids{
+if out.len()==WAIT_SHOWN{
+out.push("... {ids.len()-WAIT_SHOWN} more tasks waiting")
+break
+}
+let calls=self.waits.get(id).unwrap_or([])
+var places:List[Str]=[]
+var k=calls.len()
+while k>0{
+k-=1
+let f=self.rfs[calls[k]>>32]
+let v=calls[k]&0xFFFFFFFF
+let w=if v<f.values.len(){self.place(self.at_of(f,v))}else{""}
+let name=f.name
+if not w.is_empty()and not sir.hidden_in_traces(name){
+places.push("{w} (in {name})")
+}
+}
+if not places.is_empty(){
+out.push("waiting: task {id} at {places.join(", ")}")
+}
+}
+out
 }
 /// Whether the test being run is past its time limit: a property stops shrinking then, since every input would look like a failure.
 pub fn expired(self)->Bool{
@@ -2913,6 +2995,11 @@ pub fn reset(mut self){
 self.depth=0
 self.mem=[]
 self.memo=Map.new()
+self.live=[]
+self.site=0
+self.waits=Map.new()
+self.stepping=[]
+self.late=false
 self.frames=[]
 self.frame_at=[]
 self.err_at=0
@@ -3003,10 +3090,20 @@ if self.depth>=self.max_depth{
 return err("stack overflow: recursion too deep")
 }
 self.depth+=1
+if self.watch{
+self.live.push(self.site)
+}
 let r=self.run(fid,own args)
 self.depth-=1
 match r{
 err(_)=>{
+// A run whose time was up stopped at the entry of a block (`site`): the trace of the innermost call starts there.
+if self.late and self.frames.is_empty()and self.err_at==0{
+let f=self.rfs[fid]
+if not f.blocks[self.site].insts.is_empty(){
+self.err_at=self.at_of(f,f.blocks[self.site].insts[0])
+}
+}
 if not self.pure and not sir.hidden_in_traces(self.funcs[fid].name){
 self.frames.push(self.funcs[fid].name)
 self.frame_at.push(self.err_at)
@@ -3015,7 +3112,11 @@ self.lost_at=self.err_at
 }
 self.err_at=0
 }
-ok(_)=>{}
+ok(_)=>{
+if self.watch{
+let _done=self.live.pop()
+}
+}
 }
 r
 }
@@ -3167,6 +3268,7 @@ return err("evaluation budget exhausted")
 }
 self.fuel-=1
 if self.fuel<=self.tick_at{
+self.site=block
 self.tick()?
 }
 let b=f.blocks[block]
@@ -3216,6 +3318,7 @@ var av=gather(mut vals,xs,mask,0)
 if self.spawners[callee]{
 self.spawn_call=(fid<<32)|self.at_of(f,v)
 }
+self.site=(fid<<32)|v
 match self.call(callee,own av){
 ok(r)=>r
 err(e)=>{
@@ -3226,6 +3329,7 @@ return err(e)
 }
 ICallIndirect(c,xs)=>{
 var av=gather(mut vals,xs,0,0)
+self.site=(fid<<32)|v
 match self.call_closure(vals[c],own av){
 ok(r)=>r
 err(e)=>{
@@ -3405,6 +3509,9 @@ return ok(Rv.RInt(self.user_locks.len()))
 // `sim.draw(-16 - ...)` is what the scheduler says of its tasks, for the lock-order check. Nothing is drawn.
 if n<= -16{
 let code= -16-n
+if self.watch{
+self.watched(code&7,code>>3)
+}
 self.order.event(code&7,code>>3,self.spawn_call)
 return ok(Rv.RInt(0))
 }
@@ -3412,8 +3519,7 @@ let hook=self.host
 hook(name,a)
 }
 "task.sys_poll"|"task.sys_now"|"task.sys_wait_now"|"task.sys_pause"=>{
-let hook=self.host
-hook(name,a)
+self.sys_wait(name,a)
 }
 // No epoll under the interpreter: the scheduler polls.
 "task.sys_epoll_new"|"task.sys_epoll_arm"=>ok(Rv.RInt(-1))
@@ -3469,6 +3575,8 @@ return self.call_closure(a[0],own[a[1],a[2]])
 let saved=self.frames
 let saved_at=self.frame_at
 let saved_kept=self.kept_at
+let saved_live=self.live.len()
+let saved_stepping=self.stepping.len()
 self.frames=[]
 self.frame_at=[]
 self.kept_at=("",0)
@@ -3487,7 +3595,7 @@ ok(x)
 err(msg)=>{
 // What no task can survive ends the program as it does without a supervisor (9.349, 9.348): a stack overflow, running out of memory, the
 // scheduler's word or the word of a fake held (its state is gone), a `Shared` value being changed in place.
-var ends=msg.starts_with("stack overflow")or msg.starts_with("out of memory")or msg.starts_with("lock order:")or self.global==0 or self.fakes.any(|w|w==1)
+var ends=self.late or msg.starts_with("stack overflow")or msg.starts_with("out of memory")or msg.starts_with("lock order:")or self.global==0 or self.fakes.any(|w|w==1)
 for i in mark..self.held.len(){
 if self.held[i].2{
 ends=true
@@ -3529,6 +3637,13 @@ let w=int_arg(self.task_op("task.sys_box",own[Rv.RAgg([Rv.RStr(msg),Rv.RStr(at),
 self.frames=saved
 self.frame_at=saved_at
 self.kept_at=saved_kept
+// The calls and the step the trap left behind.
+while self.live.len()>saved_live{
+let _l=self.live.pop()
+}
+while self.stepping.len()>saved_stepping{
+let _s=self.stepping.pop()
+}
 ok(Rv.RInt(-2-w))
 }
 }
