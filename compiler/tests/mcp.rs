@@ -394,7 +394,7 @@ fn run_and_test_stop_at_the_time_limit() {
     let spin = format!("use std.fs\nprint(\"before\")\nwhile true{{\nlet _a=fs.append_text(\"{trail}\",\"x\")\n}}");
     let spin_test = format!("use std.fs\ntest\"spin\"{{\nwhile true{{\nlet _a=fs.append_text(\"{trail}\",\"x\")\n}}\n}}");
     let mut c = Client::start(None);
-    for (tool, source, args) in [("run", &spin, "\"timeout_secs\":8"), ("test", &spin_test, "\"timeout_secs\":2"), ("run", &spin, "\"timeout_secs\":0")] {
+    for (tool, source, args) in [("run", &spin, "\"timeout_secs\":2"), ("test", &spin_test, "\"timeout_secs\":2"), ("run", &spin, "\"timeout_secs\":0")] {
         let _ = std::fs::remove_file(&trail);
         let began = Instant::now();
         c.send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{{\"source\":{},{args}}}}}}}", c.next_id, json::str(source)));
@@ -404,8 +404,7 @@ fn run_and_test_stop_at_the_time_limit() {
         let v = json::parse(&reply).unwrap();
         let res = v.get("result").unwrap_or_else(|| panic!("{reply}"));
         let text = res.get("content").unwrap().as_array().unwrap()[0].get("text").unwrap().as_str().unwrap().to_string();
-        // (The `run` case has longer: its program must have started and printed, also on a loaded machine.)
-        let secs = if args.ends_with(":0") { 1 } else if tool == "run" { 8 } else { 2 };
+        let secs = if args.ends_with('0') { 1 } else { 2 };
         assert!(text.contains(&format!("[timed out after {secs} s")), "{tool} {args}: {text}");
         assert!(!matches!(res.get("isError"), Some(json::Value::Bool(true))), "{text}");
         assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(30), "{tool} {args} took {took:?}");

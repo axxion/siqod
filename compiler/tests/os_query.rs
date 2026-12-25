@@ -1,6 +1,6 @@
 //! A question about the system the program runs on (`Int.os_windows()`, `cheader.host_os`, `reload.plugin_file`, the limit of a
 //! name in `fs.memory()`, the temporary directory, the kind and words of a failure of the disk) has one answer: natively, under
-//! `siq run` on the interpreter and in `siq test`. The interpreter lowered every program as for no system, so on Windows it said
+//! `siq run` on the interpreter and in `siq test`, also with `--sim`. The interpreter lowered every program as for no system, so on Windows it said
 //! "Linux" to the library (`std.fs` read Windows's error numbers as `errno` values and limited a name of the memory file system
 //! by bytes) and `false` to the program.
 
@@ -66,6 +66,8 @@ fn main() !fs !env !stdio {
     disk(env.args()[0])
 }
 
+// (The simulation injects no faults: the question is what the system says, not what a failing disk does.)
+@sim(clean)
 test "the answers" {
     assert answers().join("|") == "EXPECTED"
 }
@@ -101,7 +103,9 @@ fn the_interpreter_and_the_native_program_say_the_same_about_the_system() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert_eq!(o.stdout.replace(&work("interp"), "DIR"), native);
 
-    let t = common::siq_in(&dir, &["test", "os.sq"]);
-    assert_eq!(t.status, 0, "{}{}", t.stdout, t.stderr);
-    assert!(t.stdout.contains("1 passed, 0 failed"), "{}{}", t.stdout, t.stderr);
+    for args in [&["test", "os.sq"][..], &["test", "--sim", "os.sq"]] {
+        let t = common::siq_in(&dir, args);
+        assert_eq!(t.status, 0, "{args:?}: {}{}", t.stdout, t.stderr);
+        assert!(t.stdout.contains("1 passed, 0 failed"), "{args:?}: {}{}", t.stdout, t.stderr);
+    }
 }

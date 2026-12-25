@@ -33,6 +33,8 @@ LOGS = COMPILER / "target" / "run_all"
 # Binaries with a test that asserts how long something takes, or how one time compares with another, or whose recorded output depends on
 # when threads and sockets get their turn (contain, h2: red beside others, green alone): run alone, after the rest.
 SERIAL = ["bench", "bytes_speed", "contain", "h2", "intervals_scale", "native", "task"]
+# Single tests of the same kind in a binary too long to run alone as a whole: left out of the run beside the others, run by name after it.
+ALONE = {"mcp": ["run_and_test_stop_at_the_time_limit"]}
 
 # The order of the first run on a machine (a later run goes by the times of the one before).
 LONG = ["open_member_bounds", "robust", "fuzz_native", "core_agree", "regcheck", "native_test", "cli", "mcp"]
@@ -69,9 +71,9 @@ def kill(child):
             pass
 
 
-def run_one(name, exe, extra, limit):
+def run_one(name, exe, extra, limit, log_name=None):
     """Runs one binary to its log: `(name, seconds, passed, failed, ignored, what went wrong or None)`."""
-    log = LOGS / (name + ".log")
+    log = LOGS / ((log_name or name) + ".log")
     env = dict(os.environ, CARGO_MANIFEST_DIR=str(COMPILER))
     start = time.monotonic()
     with open(log, "wb") as out:
@@ -98,7 +100,7 @@ def run_one(name, exe, extra, limit):
         wrong = "exit status %s" % child.returncode
     print("%7.1f s  %-24s %d passed, %d failed, %d ignored%s" % (seconds, name, passed, failed, ignored,
                                                                  "  <-- " + wrong if wrong else ""), flush=True)
-    return (name, seconds, passed, failed, ignored, wrong)
+    return (log_name or name, seconds, passed, failed, ignored, wrong)
 
 
 def main():
@@ -146,9 +148,15 @@ def main():
         beside = sorted((n for n in names if n not in SERIAL and n != PRIME), key=longest_first)
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             extra = ["--test-threads", str(args.test_threads)]
-            results += list(pool.map(lambda n: run_one(n, binaries[n], extra, args.timeout), beside))
+            def side_by_side(n):
+                left_out = [a for test in ALONE.get(n, []) for a in ("--skip", test)]
+                return run_one(n, binaries[n], extra + left_out + (["--exact"] if left_out else []), args.timeout)
+
+            results += list(pool.map(side_by_side, beside))
         for name in (n for n in SERIAL if n in names):
             results.append(run_one(name, binaries[name], [], args.timeout))
+        for name in (n for n in ALONE if n in names):
+            results.append(run_one(name, binaries[name], ALONE[name] + ["--exact"], args.timeout, name + "-alone"))
     except KeyboardInterrupt:
         with lock:
             for child in list(children):
@@ -159,7 +167,7 @@ def main():
     record.write_text(json.dumps(times, indent=1, sort_keys=True))
     bad = [r for r in results if r[5]]
     print("\n%d binaries: %d passed, %d failed, %d ignored, %.0f s" % (
-        len(results), sum(r[2] for r in results), sum(r[3] for r in results), sum(r[4] for r in results),
+        len(names), sum(r[2] for r in results), sum(r[3] for r in results), sum(r[4] for r in results),
         time.monotonic() - started))
     for r in bad:
         print("FAILED %s (%s): %s" % (r[0], r[5], LOGS / (r[0] + ".log")))
