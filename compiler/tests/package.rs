@@ -1527,7 +1527,7 @@ fn a_pub_pkg_method_of_a_pub_trait_is_private_to_its_package() {
         ("fn main() {\n    print(greet.mk().dflt())\n}\n", "E0211"),
         ("fn g[T: greet.Open](x: T) -> Int {\n    x.go()\n}\nfn main() {\n    print(g(greet.mk()))\n}\n", "E0211"),
         ("fn main() {\n    let d: dyn greet.Open = greet.mk().to[dyn greet.Open]()\n    print(d.go())\n}\n", "E0211"),
-        ("fn main() {\n    print(greet.Open.go(greet.mk()))\n}\n", "E0411"),
+        ("fn main() {\n    print(greet.Open.go(greet.mk()))\n}\n", "E0211"),
     ];
     for (body, code) in bad {
         let app = format!("use greet\n{body}");
