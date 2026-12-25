@@ -4,6 +4,9 @@
 // loop for the type it gets, and asks of every field what the body asks of the parameter: the trait of a method, a bound of a function it is given to, an
 // operator, a `dyn`. The error is at the call that gives the type (at the `impl` when a default body of the trait has the loop). The loops of the standard library
 // are not walked: the traits they need are derived, and a derive asks the fields already.
+//
+// The same walk judges the memory behind a `Ptr[T]` of a generic function (`E0307`): `p.write(v)` with a `T` that has no form there (`Str`) is known to be
+// wrong only where `T` is given.
 use pkg.ast
 use pkg.diag
 use pkg.polyrec
@@ -16,6 +19,12 @@ ty:types.Ty
 tr:Str
 // `+` of the operands themselves: two texts or two lists have it without the trait.
 adds:Bool
+lo:Int
+hi:Int
+}
+// The `T` of a `Ptr[T]` whose memory the code makes, reads or writes, while it is still a parameter.
+struct Mem{
+ty:types.Ty
 lo:Int
 hi:Int
 }
@@ -42,6 +51,7 @@ needs:List[Need]
 calls:List[polyrec.CallTo]
 traits:List[OnTrait]
 loops:List[Loop]
+mem:List[Mem]
 }
 // One unrolled step: the types of the loop parameters, and in words the field the innermost one is at.
 struct Step{
@@ -71,7 +81,7 @@ const MAX_TEXT:Int=2000
 /// The findings over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
 var w=Walk{ck:ck,nodes:Map.new(),todo:[],seen:Set.new(),found:[],said:Set.new()}
-if not(0..nuser).any(|i|has_loop(ck.cx.items[i])){
+if not(0..nuser).any(|i|has_loop(ck.cx.items[i])or has_raw(ck,ck.cx.items[i])){
 return[]
 }
 var roots:List[Work]=[]
@@ -155,6 +165,61 @@ Impl(im)=>im.items.any(|it|fn_loops(it))
 Trait(t)=>t.items.any(|it|fn_loops(it))
 Test(t)=>loops_in(some(t.body))
 _=>false
+}
+}
+// Whether generic code of the item, not one of the library, may use the memory behind a `Ptr` of its parameter.
+fn has_raw(ck:typeck.Ck,item:ast.Item)->Bool{
+if ast.item_pkg(item)=="std"{
+return false
+}
+match item.kind{
+Fn(f)=>raw_in(ck,f.body)
+Impl(im)=>im.items.any(|it|fn_raw(ck,it))
+Trait(t)=>t.items.any(|it|fn_raw(ck,it))
+_=>false
+}
+}
+fn fn_raw(ck:typeck.Ck,it:ast.Item)->Bool{
+match it.kind{
+Fn(f)=>raw_in(ck,f.body)
+_=>false
+}
+}
+fn raw_in(ck:typeck.Ck,body:Opt[ast.Block])->Bool{
+match body{
+some(b)=>ast.walk_block(b,[]).any(|e|match e.kind{
+Field{name,..}=>typeck.uses_memory(name.name)and match polyrec.method_call(ck,e){
+some(c)=>stored(ck,c).is_some()
+none=>false
+}
+_=>false
+})
+none=>false
+}
+}
+// The open type the call stores through a pointer, if it is a method of `Ptr` that touches the memory.
+fn stored(ck:typeck.Ck,c:polyrec.CallTo)->Opt[types.Ty]{
+if not c.to.starts_with("M"){
+return none
+}
+let id=c.to.byte_slice(1,c.to.byte_len())
+let dot=id.find(".").unwrap_or(0)
+if not typeck.uses_memory(id.byte_slice(dot+1,id.byte_len())){
+return none
+}
+match ck.cx.impls[id.byte_slice(0,dot).int()].target{
+TBuiltin(b,a)=>{
+if b!=types.BuiltinTy.Ptr{
+return none
+}
+var map:Map[Str,types.Ty]=Map.new()
+for g in c.given{
+let _p=map.insert(g.0,g.1)
+}
+let t=typeck.subst_map(a[0],map)
+if is_open(t){some(t)}else{none}
+}
+_=>none
 }
 }
 fn fn_loops(it:ast.Item)->Bool{
@@ -263,6 +328,14 @@ fn visit(mut self,job:Work){
 let node=match self.nodes.get(job.key){
 some(n)=>n
 none=>return
+}
+for x in node.mem{
+for s in self.steps(node,job,x.lo,[x.ty]){
+let t=typeck.subst_map(x.ty,s.map)
+if not is_open(t)and t!=types.Ty.TError and self.ck.cx.mem_size(t).is_none(){
+self.report_mem(job,node,x,t)
+}
+}
 }
 for x in node.needs{
 for s in self.steps(node,job,x.lo,[x.ty]){
@@ -438,6 +511,19 @@ let _p=map.insert(gs[i],args[i])
 }
 map
 }
+fn report_mem(mut self,job:Work,node:Node,x:Mem,t:types.Ty){
+let shown=self.ck.cx.show(t)
+let param=self.ck.cx.show(x.ty)
+let at=if job.lo<0{(x.lo,x.hi)}else{(job.lo,job.hi)}
+// One error for the call, not one for each `write` and `read` it leads to.
+if self.said.contains("{at.0} {shown}"){
+return
+}
+self.said.insert("{at.0} {shown}")
+var d=diag.error("E0307",at.0,at.1,"a `{shown}` cannot be stored through a pointer, as `{node.name}` does with its `{param}`: `Ptr[T]` holds numbers, `Bool`, `Char`, `Ptr` and `@layout(c)` structs")
+d.note("`{self.ck.src.byte_slice(x.lo,x.hi)}` in `{node.name}` uses the memory of a `Ptr[{param}]`, and here `{param}` is `{shown}`: keep such values in a `List`, or store a number that stands for one")
+self.found.push(d)
+}
 fn report(mut self,job:Work,node:Node,x:Need,t:types.Ty,s:Step){
 let shown=self.ck.cx.show(t)
 if self.said.contains("{s.at} {shown} {x.tr}"){
@@ -518,8 +604,12 @@ none=>{}
 _=>{}
 }
 }
-var out=Node{name:name,needs:[],calls:polyrec.calls_of(ck,body),traits:[],loops:loops.sorted_by(|l|l.lo)}
+var out=Node{name:name,needs:[],calls:polyrec.calls_of(ck,body),traits:[],loops:loops.sorted_by(|l|l.lo),mem:[]}
 for c in out.calls{
+match stored(ck,c){
+some(t)=>out.mem.push(Mem{ty:t,lo:c.lo,hi:c.hi})
+none=>{}
+}
 for n in call_needs(ck,c){
 out.needs.push(n)
 }
@@ -558,6 +648,18 @@ match polyrec.type_at(ck,recv.span){
 some(t)=>{
 if has_loop_param(t){
 out.needs.push(Need{ty:t,tr:tr,adds:false,lo:e.span.lo,hi:e.span.hi})
+}
+// A build makes every method of the trait for a type a `dyn` is made of.
+for part in tr.split(" + "){
+let one=part.byte_slice(0,part.find("[").unwrap_or(part.byte_len()))
+match ck.cx.traits.get(one){
+some(def)=>{
+for m in def.methods{
+out.traits.push(OnTrait{recv:t,tr:one,name:m.sig.name,given:[],lo:e.span.lo,hi:e.span.hi})
+}
+}
+none=>{}
+}
 }
 }
 none=>{}

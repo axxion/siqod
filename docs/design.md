@@ -427,7 +427,7 @@ Goals: memory safety, no garbage collector, no lifetime annotations, performance
 
 **Very deep values.** Dropping and sharing take a bounded stack for any shape. The derived `eq`, `cmp`, `hash` and `show` of an enum go on in a loop with the last field of a variant when it is of the enum itself (a list, a chain). Every other shape (through `Shared`, `Opt` or `List`, a field before the last, the first branch of a tree) still takes a stack frame per level and end with `stack overflow` on a value of about a million levels.
 
-**Low level.** `Arena` and `Pool` allocators are planned and not built (`Arena.new()` is `E0481`; no value of either can be made). Inside `unsafe { }`: raw `Ptr[T]`, volatile access, `asm`, address arithmetic, permitted only in functions declaring `!unsafe`.
+**Low level.** `Arena` and `Pool` allocators are planned and not built (`Arena.new()` is `E0481`; no value of either can be made). Inside `unsafe { }`: raw `Ptr[T]`, volatile access, `asm`, address arithmetic, permitted only in functions declaring `!unsafe`. The `T` of a `Ptr[T]` whose memory is made, read, written or stepped over has a form there: a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct (`E0307`). A generic function may do it with its own `T`, for which nothing is known where it is written and no bound says it; `reflneeds.sq` follows the calls from the code without type parameters, as a build makes instances, and the error is at the call that gives a type without a form (through other generic functions, a function value, a method of a generic struct, a bound, a `dyn`, a default body). The pass only runs when generic code of the program touches such memory.
 
 **[measure]** Phase 1 benchmarks compare this model against Rust and C.
 
