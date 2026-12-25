@@ -112,3 +112,17 @@ fn a_deferred_res_is_not_given_the_question_mark() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(common::codes(&src.replace("defer save()", "defer save()?")), ["E0432"]);
 }
+
+/// The note on a deferred `close()` leads to a way that keeps its error: `with` for a type that is a `Scope`, else `close()` as the last step. No `let _`.
+#[test]
+fn a_deferred_close_is_led_to_with() {
+    let note = |src: &str| {
+        let d = common::check_json(src);
+        assert_eq!(d.len(), 1, "{d:?}");
+        common::check(src).1
+    };
+    let file = note("use std.fs\n\nfn save() -> Res[(), fs.Err] !fs {\n    let f = fs.create(\"d.tmp\")?\n    defer f.close()\n    ok(())\n}\n\nfn main() {\n    print(save().is_ok())\n}\n");
+    assert!(file.contains("`with name = ..") && !file.contains("let _"), "{file}");
+    let own = note("struct Door {\n    name: Str\n}\n\nimpl Door {\n    fn close(self) -> Res[(), Str] {\n        err(self.name)\n    }\n}\n\nfn main() {\n    let d = Door { name: \"d\" }\n    defer {\n        d.close()\n    }\n}\n");
+    assert!(own.contains("as the last step") && !own.contains("`with") && !own.contains("let _"), "{own}");
+}
