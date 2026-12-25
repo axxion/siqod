@@ -8,7 +8,9 @@ import net from "node:net";
 import path from "node:path";
 import { launch } from "./cdp.mjs";
 
-const [, , browser, site] = process.argv;
+const [, , browser, siteArg] = process.argv;
+// `path.join` gives the separators of the system: the directory has to have them too for the prefix check below
+const site = path.resolve(siteArg);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const kinds = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".wasm": "application/wasm" };
 const todos = ["tea"];
