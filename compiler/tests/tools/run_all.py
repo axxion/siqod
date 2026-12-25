@@ -31,8 +31,8 @@ COMPILER = Path(__file__).resolve().parents[2]
 LOGS = COMPILER / "target" / "run_all"
 
 # Binaries with a test that asserts how long something takes, or how one time compares with another, or whose recorded output depends on
-# when threads and sockets get their turn (contain, h2: red beside others, green alone): run alone, after the rest.
-SERIAL = ["bench", "bytes_speed", "contain", "h2", "intervals_scale", "native", "task"]
+# when threads and sockets get their turn (cancel, contain, h2, shutdown, traps: each has failed on a loaded machine): run alone, after the rest.
+SERIAL = ["bench", "bytes_speed", "cancel", "contain", "h2", "intervals_scale", "native", "shutdown", "task", "traps"]
 # Single tests of the same kind in a binary too long to run alone as a whole: left out of the run beside the others, run by name after it.
 ALONE = {"mcp": ["run_and_test_stop_at_the_time_limit"]}
 
@@ -75,6 +75,8 @@ def run_one(name, exe, extra, limit, log_name=None):
     """Runs one binary to its log: `(name, seconds, passed, failed, ignored, what went wrong or None)`."""
     log = LOGS / ((log_name or name) + ".log")
     env = dict(os.environ, CARGO_MANIFEST_DIR=str(COMPILER))
+    # A program a test starts takes longer beside other binaries: the tests' limit for one (600 s by default) is tripled.
+    env.setdefault("SIQ_TEST_LIMIT", "1800")
     start = time.monotonic()
     with open(log, "wb") as out:
         child = subprocess.Popen([exe] + extra, cwd=COMPILER, env=env, stdout=out, stderr=subprocess.STDOUT,
