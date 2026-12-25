@@ -176,3 +176,15 @@ fn a_test_fails_at_its_end() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Threads detached while they run are joined by a later `spawn_thread` (the call the compiler puts there), with no other `detach` after their end: 40 of
+/// them and then 40 that are held at once pass the 64 places. Natively only: elsewhere a job runs at the call and could not wait for the gate.
+#[test]
+fn spawn_thread_joins_the_threads_detached_while_they_ran() {
+    let src = program(
+        "    let gate = Atomic.new(0)\n    let ran = Atomic.new(0)\n    for _i in 0..40 {\n        task.spawn_thread(|| {\n            while gate.load() == 0 {\n                let _n = task.worker_id()\n            }\n            let _r = ran.add(1)\n            bad(1)\n        }).detach()\n    }\n    print(ran.load())\n    gate.store(1)\n    while ran.load() < 40 {\n        let _n = task.worker_id()\n    }\n    let one = task.spawn_thread(|| bad(1))\n    wait(one)\n    print(one.join().is_err())\n    var held: List[task.Thread[Res[Int, Str]]] = []\n    for _i in 0..40 {\n        held.push(task.spawn_thread(|| {\n            while gate.load() == 1 {\n                let _n = task.worker_id()\n            }\n            bad(1)\n        }))\n    }\n    gate.store(2)\n    var n = 0\n    for t in held {\n        if t.join().is_err() {\n            n += 1\n        }\n    }\n    print(n)",
+    );
+    for (status, stdout, stderr) in natively("gated", &src) {
+        assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, "0\ntrue\n40\nend\n", ""));
+    }
+}
