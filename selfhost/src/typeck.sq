@@ -52,6 +52,8 @@ PInterp(types.Ty,ast.Expr,Bool)
 PLength(types.Ty,ast.Span)
 // The array an `Array.zeroed` gives: its elements must be types that may be built here.
 PZeroed(types.Ty,ast.Span)
+// The `T` of a `Ptr[T]` whose memory is made, read or written: a type with a form in raw memory.
+PStored(types.Ty,ast.Span)
 // `-x` where the type of `x` was not known yet: it must turn out to be a signed number or implement `Neg`.
 PNeg(types.Ty,ast.Span)
 // An operation whose operand type was an open variable when it was written: it is checked again when the variable is known (9.632).
@@ -574,6 +576,17 @@ for _l in r.locals{
 locals.push(none)
 }
 Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),qualified:[],prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
+}
+// Whether the type mentions a type parameter: what it is depends on the instance.
+fn holds_param(t:types.Ty)->Bool{
+match t{
+TParam(_)=>true
+TTuple(ts)=>ts.any(|x|holds_param(x))
+TAdt(_,ts)=>ts.any(|x|holds_param(x))
+TBuiltin(_,ts)=>ts.any(|x|holds_param(x))
+TFn(ps,r,_)=>ps.any(|x|holds_param(x))or holds_param(r)
+_=>false
+}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -7740,6 +7753,21 @@ self.oblige_param(g,map,e.span,"")
 }
 let params=hit.sig.params.map(|p|subst_map(p.ty,map))
 let ret=subst_map(hit.sig.ret,map)
+if ["alloc","offset","read","write","read_volatile","write_volatile"].contains(hit.sig.name){
+match hit.origin{
+OImpl(i)=>{
+match self.cx.impls[i].target{
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.Ptr{
+self.pending.push(Pending.PStored(subst_map(a[0],map),e.span))
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
 if hit.sig.name=="zeroed"{
 match hit.origin{
 OImpl(i)=>{
@@ -8966,6 +8994,12 @@ if not good{
 self.err("E0401",span.lo,span.hi,"negation needs a signed number or a type implementing `Neg`, found `{self.show(t)}`")
 }
 }
+PStored(t0,span)=>{
+let t=self.zonk(t0)
+if t!=types.Ty.TError and not needs_zonk(t)and not holds_param(t)and self.cx.mem_size(t).is_none(){
+self.err("E0307",span.lo,span.hi,"a `{self.show(t)}` cannot be stored through a pointer: `Ptr[T]` holds numbers, `Bool`, `Char`, `Ptr` and `@layout(c)` structs")
+}
+}
 PZeroed(t0,span)=>{
 let t=self.zonk(t0)
 // The pending checks run after every item: the package is the one of the call.
@@ -9377,6 +9411,39 @@ _=>ty=self.zonk(ty)
 let _p=self.cx.consts.insert(c.name.name,some(ty))
 }
 }
+// The types of a foreign function (`E0476`): what a C convention passes, and `Opt[Ptr[T]]`, a pointer that may be null.
+fn check_c_types(mut self,d:ast.FnDecl){
+let sig=match self.cx.fns.get(d.name.name){
+some(s)=>s
+none=>return
+}
+if not d.generics.is_empty(){
+self.err("E0476",d.name.span.lo,d.name.span.hi,"`{d.name.name}` is generic: a C function has one signature")
+return
+}
+for k in 0..sig.params.len(){
+let p=sig.params[k]
+let at=if k<d.params.len(){d.params[k].name.span}else{d.name.span}
+if p.mode!=ast.ParamMode.Borrow{
+self.err("E0476",at.lo,at.hi,"parameter `{p.name}` of `{d.name.name}` is `mut` or `own`: C passes every argument by value; take a `Ptr[T]` for memory the function writes")
+}else if not self.crosses_c(p.ty){
+self.err("E0476",at.lo,at.hi,"parameter `{p.name}` of `{d.name.name}` is `{self.cx.show(p.ty)}`, which C cannot take: use a number, `Bool`, `Char`, `Ptr[T]`, `Opt[Ptr[T]]` or a `@layout(c)` struct{self.c_text(p.ty)}")
+}
+}
+if sig.ret!=types.Ty.TUnit and sig.ret!=types.Ty.TNever and not self.crosses_c(sig.ret){
+let at=match d.ret{
+some(t)=>t.span
+none=>d.name.span
+}
+self.err("E0476",at.lo,at.hi,"`{d.name.name}` returns `{self.cx.show(sig.ret)}`, which C cannot give: use a number, `Bool`, `Char`, `Ptr[T]`, `Opt[Ptr[T]]`, a `@layout(c)` struct or nothing{self.c_text(sig.ret)}")
+}
+}
+fn crosses_c(self,t:types.Ty)->Bool{
+t==types.Ty.TError or c_scalar(t)or types.maybe_ptr(t).is_some()or(self.cx.c_layout(t).is_some()and types.array_of(t).is_none())
+}
+fn c_text(self,t:types.Ty)->Str{
+if t==types.Ty.TStr{" (a C string is a `Ptr[U8]`: `s.to_c()`, `Str.from_c(p)`)"}else{""}
+}
 // The attributes of the functions of an `extern` block: `@symbol` names one symbol as a string (`E0477`), `@fnptr` has the
 // address as its first parameter, a pointer (`E0477`).
 fn check_extern(mut self,e:ast.ExternBlock){
@@ -9404,6 +9471,9 @@ self.err("E0477",a.span.lo,a.span.hi,"`@symbol` takes the name of the symbol as 
 }
 match it.kind{
 Fn(d)=>{
+if e.abi=="c"{
+self.check_c_types(d)
+}
 if d.variadic and(not d.reqs.is_empty()or not d.ens.is_empty()){
 let at=if d.reqs.is_empty(){d.ens[0].cond.span}else{d.reqs[0].span}
 self.err("E0542",at.lo,at.hi,"`{d.name.name}` ends its parameters with `...`: its contracts could not be tested; write them on a function of yours that calls it")

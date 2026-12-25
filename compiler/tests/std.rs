@@ -333,7 +333,8 @@ fn raw_memory_errors_trap() {
     assert!(run("        let p: Ptr[I32] = Ptr.alloc(1)\n        p.free()\n        let _x = p.read()\n").starts_with("use of freed memory"));
     assert_eq!(run("        let p: Ptr[U8] = Ptr.alloc(1)\n        p.free()\n        p.free()\n"), "double free");
     assert!(run("        let p: Ptr[U8] = Ptr.null()\n        let _x = p.read()\n").starts_with("invalid memory access"));
-    assert!(run("        let p: Ptr[List[Int]] = Ptr.alloc(1)\n        p.free()\n").contains("cannot be stored through a pointer"));
+    // A type with no form in raw memory is found by the check, before anything runs.
+    assert_eq!(codes("pub fn main() !unsafe {\n    unsafe {\n        let p: Ptr[List[Int]] = Ptr.alloc(1)\n        p.free()\n    }\n}\n"), vec!["E0307"]);
 }
 
 #[test]
