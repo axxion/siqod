@@ -379,3 +379,15 @@ fn a_missing_key_and_a_reflected_struct_are_tested() {
     let built = "struct A {\n    a: Int\n    b: Int\n    invariant a > b\n}\nfn one[F: Json]() -> F {\n    json.decode[F](\"0\").unwrap()\n}\nfn zero[T: Json]() -> T {\n    comptime for f in type_info[T].fields {\n        one()\n    }\n}\nfn main() {\n    print(1)\n    let x: A = zero[A]()\n    print(x.a)\n}\n";
     expect(built, "1\n", bad);
 }
+
+#[test]
+fn checked_answers_with_a_res_instead_of_a_trap() {
+    let src = "struct R {\n    lo: Int\n    hi: Int\n    invariant lo <= hi\n    invariant hi - lo < 10\n}\nstruct G[T] {\n    v: List[T]\n    invariant v.len() < 3\n}\nfn show(r: Res[R, Str]) {\n    match r {\n        ok(r) => print(\"ok {r.lo} {r.hi}\")\n        err(e) => print(e.contains(\"invariant #1 of\"))\n    }\n}\nfn main() {\n    show(R.checked{lo: 1, hi: 5})\n    show(R.checked{lo: 5, hi: 1})\n    let hi = 100\n    show(R.checked{lo: 0, hi})\n    print(G[Int].checked{v: [1, 2, 3]}.is_err())\n    print(G.checked{v: [\"a\"]}.is_ok())\n}\n";
+    expect(src, "ok 1 5\ntrue\nfalse\ntrue\ntrue\n", None);
+    // Without an invariant there is nothing to check.
+    let found = common::codes("struct P {\n    x: Int\n}\nfn main() {\n    print(P.checked{x: 1}.is_ok())\n}\n");
+    assert_eq!(found, ["E0546"]);
+    // The prover learns nothing from a literal that may answer `err`.
+    let found = common::codes("struct R {\n    lo: Int\n    invariant lo > 0\n}\nfn f(x: Int) -> Int !nopanic {\n    let _r = R.checked{lo: x}\n    10 / x\n}\nfn main() {\n    print(f(1))\n}\n");
+    assert!(found.iter().any(|c| c == "E0512"), "{found:?}");
+}

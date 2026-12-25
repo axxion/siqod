@@ -218,7 +218,7 @@ assert r*r<=n and(r+1)*(r+1)>n
 }
 ```
 
-- `requires`/`ensures`/`invariant` (pure): checked at compile time for constant inputs, else at run time.
+- `requires`/`ensures`/`invariant` (pure): checked at compile time for constant inputs, else at run time; `Span.checked{lo:a,hi:b}` gives `Res[Span,Str]` instead of trapping.
 - `siq test f.sq` runs `test"name"{}`, `prop"name"(x:T){}` (100 shrunk inputs) and `fuzz"name"(d:Bytes){}` (`siq fuzz`). `--filter`, `--list`: `siq topic testing`; `@snapshot`: `siq topic snapshots`; `siq bench`, `siq profile`: `siq topic profile`.
 - A test with fixed fixtures needs `@sim(clean)`, else `siq test --sim` injects file and network faults:
 
