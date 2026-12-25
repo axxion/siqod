@@ -94,6 +94,11 @@ fed_at:Int
 // The `invariant check of T` functions of the program (`lower.sq`) by the type as it is shown, and an interpreter that runs them.
 checks:Map[Str,Int]
 it:interp.Interp
+// A property's inputs take, now and then, a constant the code compares with and, for a `Float`, a value arithmetic treats apart
+// (NaN, the infinities, -0.0). Off for a `fuzz` block, whose words are its input.
+special:Bool
+ints:List[Int]
+texts:List[Str]
 }
 fn checks_of(funcs:List[sir.Func])->Map[Str,Int]{
 var out:Map[Str,Int]=Map.new()
@@ -273,6 +278,20 @@ ok(out)
 fn value(mut self,t:types.Ty,size:Int)->Res[interp.Rv,Str]{
 match t{
 TInt(it)=>{
+if self.special and not self.ints.is_empty()and self.one_in(8){
+// The constant itself or one beside it.
+let k=self.ints[self.below(self.ints.len())].wrap_add(self.below(3)-1)
+if it==types.IntTy.U64{
+if k>=0{
+return ok(interp.Rv.RInt(k))
+}
+}else{
+let bounds=int_range(it)
+if k>=bounds.0 and k<=bounds.1{
+return ok(interp.Rv.RInt(k))
+}
+}
+}
 // Past the first `CASES` (`--cases`): every second integer is any value of its type, so that an error in a high bit is met.
 if self.wide and self.one_in(2){
 return ok(any_int(self.next(),it))
@@ -304,7 +323,11 @@ ok(interp.Rv.RInt(clamp(n,bounds.0,bounds.1)))
 }
 TFloat(ft)=>{
 var x=0.0
-if self.one_in(10){
+if self.special and self.one_in(10){
+// NaN, the infinities and -0.0, by their bits.
+let odd=[9221120237041090560,9218868437227405312,-4503599627370496,-9223372036854775807-1]
+x=Float.from_bits(odd[self.below(4)])
+}else if self.one_in(10){
 let k=self.below(4)
 x=if k==0{0.0}else if k==1{1.0}else if k==2{-1.0}else{0.5}
 }else{
@@ -319,6 +342,9 @@ F64=>ok(interp.Rv.RFloat(x))
 TBool=>ok(interp.Rv.RBool(self.one_in(2)))
 TChar=>ok(interp.Rv.RChar(self.char_code()))
 TStr=>{
+if self.special and not self.texts.is_empty()and self.one_in(8){
+return ok(interp.Rv.RStr(self.texts[self.below(self.texts.len())]))
+}
 let n=self.below(size/2+1)
 ok(interp.Rv.RStr(self.chars_of(n)))
 }
@@ -970,6 +996,10 @@ out.push(interp.Rv.RBig(p-1))
 }
 }
 RFloat(x)=>{
+// NaN, the infinities and -0.0 shrink to 0.0.
+if x!=x or x-x!=0.0 or(x==0.0 and x.bits()!=0){
+out.push(interp.Rv.RFloat(0.0))
+}
 if x!=0.0 and x==x and x-x==0.0{
 var whole=x
 if x>-9000000000000000000.0 and x<9000000000000000000.0{
@@ -1123,7 +1153,7 @@ pub from:Str
 /// byte), every other type is generated from the next bytes as a `prop` generates it, empty input being the smallest value.
 pub fn fuzz_args(run_on:interp.Interp,tys:List[types.Ty],data:List[Int])->Res[List[interp.Rv],Str]{
 let checks=checks_of(run_on.funcs)
-var g=Gen{cx:run_on.cx,state:0,wide:false,feeding:true,fed:data,fed_at:0,checks:checks,it:run_on}
+var g=Gen{cx:run_on.cx,state:0,wide:false,feeding:true,fed:data,fed_at:0,checks:checks,it:run_on,special:false,ints:[],texts:[]}
 var out:List[interp.Rv]=[]
 var at=0
 for i in 0..tys.len(){
@@ -1190,6 +1220,90 @@ var a=args
 match it.call(fid,own a){
 ok(_)=>none
 err(m)=>some(m)
+}
+}
+// ---------------------------------------------------------------- the constants of a program
+/// A constant of a program that an input may have to equal.
+pub enum Constant{
+CInt(Int)
+CText(Str)
+}
+/// The numbers the code under function `root` compares with and its text constants, in the order they are met: what a `fuzz` block
+/// and a `prop` put into their inputs, since chance seldom hits them. With `quiet` the constants of a block that ends in a trap are left out
+/// (the texts of failure messages).
+pub fn constants(funcs:List[sir.Func],root:Int,quiet:Bool)->List[Constant]{
+var seen:List[Bool]=[]
+for _i in 0..funcs.len(){
+seen.push(false)
+}
+var todo=[root]
+seen.set(root,true)
+var out:List[Constant]=[]
+var at=0
+while at<todo.len(){
+let f=funcs[todo[at]]
+at+=1
+var in_trap:Set[Int]=Set.new()
+if quiet{
+for b in f.blocks{
+match b.term{
+some(TTrap(_,_))=>{
+for v in b.insts{
+let _n=in_trap.insert(v)
+}
+}
+_=>{}
+}
+}
+}
+for v in 0..f.values.len(){
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+ICall(c,_)=>{
+if not seen[c]{
+seen.set(c,true)
+todo.push(c)
+}
+}
+IClosure(c,_)=>{
+if not seen[c]{
+seen.set(c,true)
+todo.push(c)
+}
+}
+IBin(op,a,b)=>{
+if compares(op){
+let ks=[int_of(f,a),int_of(f,b)]
+for k in ks{
+match k{
+some(n)=>out.push(Constant.CInt(n))
+none=>{}
+}
+}
+}
+}
+IConst(KStr(s))=>{
+if not in_trap.contains(v){
+out.push(Constant.CText(s))
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+out
+}
+fn compares(op:sir.SBin)->Bool{
+op==sir.SBin.Eq or op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Le or op==sir.SBin.Gt or op==sir.SBin.Ge
+}
+fn int_of(f:sir.Func,v:Int)->Opt[Int]{
+match f.values[v].def{
+DInst(IConst(KInt(n)))=>some(n)
+_=>none
 }
 }
 // ---------------------------------------------------------------- saved inputs (8.10)
@@ -1474,7 +1588,23 @@ shown.join(", ")
 pub fn run(mut template:interp.Interp,name:Str,fid:Int,params:List[Str],cases:Int,saved:List[(Str,Str)])->Outcome{
 let tys=template.funcs[fid].params
 let checks=checks_of(template.funcs)
-var g=Gen{cx:template.cx,state:seed(name),wide:false,feeding:false,fed:[],fed_at:0,checks:checks,it:template}
+var ints:List[Int]=[]
+var texts:List[Str]=[]
+for found in constants(template.funcs,fid,true){
+match found{
+CInt(n)=>{
+if ints.len()<256 and not ints.contains(n){
+ints.push(n)
+}
+}
+CText(s)=>{
+if texts.len()<256 and s.byte_len()<=64 and not texts.contains(s){
+texts.push(s)
+}
+}
+}
+}
+var g=Gen{cx:template.cx,state:seed(name),wide:false,feeding:false,fed:[],fed_at:0,checks:checks,it:template,special:true,ints:ints,texts:texts}
 for file in saved{
 match saved_args(template.cx,tys,file.1){
 some(args)=>{
