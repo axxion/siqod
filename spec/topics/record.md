@@ -33,7 +33,7 @@ Z 9 <sha-256 of every byte before this line>
 
 ## What the replay checks
 
-Before a line of the body is read: the size, the magic, the format (any other is refused, never guessed), that every byte is text, the size of each line, the `Z` line (so a cut or edited file is refused) and that it was recorded from this program (the digest of the program text, imports included; a changed program is a new journal: record it again). Then, for every call: name, number and argument digest.
+Before a line of the body is read: the size, the magic, the format (any other is refused, never guessed), that every byte is text, the size of each line, the `Z` line (so a cut or edited file is refused) and that it was recorded from this program (the digest of its tokens, imports included: comments, spaces and blank lines may change; a changed program is a new journal). Then, for every call: name, number and argument digest.
 
 ```text
 error: replay stopped: entry 2, `time.sys_sleep` number 1: the arguments are not the recorded ones; recorded digest 31e2d0d, now 69b23a7; arguments now (9000000)
