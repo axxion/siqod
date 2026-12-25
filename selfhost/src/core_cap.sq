@@ -66,6 +66,9 @@ hmods:List[Str]
 keeps:Map[Str,List[Bool]]
 bypass:Map[Str,List[Str]]
 raw:Map[Str,Bool]
+// What a function value of the program, and a method it gives to a trait of the library, may perform by a primitive that no replacement answers (`raw_values`).
+of_values:List[Str]
+of_methods:List[Str]
 }
 
 fn known_eff(x:Str)->Bool{
@@ -293,6 +296,7 @@ if hits{ return }
 } }
 CCall{target,args,..}=>{
 target_raw_edge(prog,mut memo,target,mut callees,mut hits)
+if not unanswered(prog,memo,target,args).is_empty(){ hits=true }
 if hits{ return }
 for a in args{
 collect_raw_edges(prog,mut memo,a,mut callees,mut hits)
@@ -321,8 +325,197 @@ else if info.pkg!="std"{ callees.push(info.key) }
 }
 CInvariant{key,..}=>callees.push(key)
 CFnVal{callee,..}=>collect_raw_edges(prog,mut memo,callee,mut callees,mut hits)
-CTraitMethod(_)|CBuiltin{..}=>{}
+CTraitMethod(id)=>{
+for r in prog.trait_targets[id].runs{
+if not r.1{ callees.push(r.0) }
+else if not fn_bypass(prog,mut memo,r.0,[]).is_empty(){ hits=true }
 }
+}
+CBuiltin{..}=>{}
+}
+}
+
+// The effects of the handlers that a function value of the program may perform without asking a replacement (a closure, a function taken as a value, one the library makes), and the same of the
+// methods that the program gives to traits of the library. The type of a value does not say which function it is, so the answer is one for the program.
+fn raw_values(prog:core_ir.CoreProgram,mut memo:Memo)->(List[Str],List[Str]){
+var values:List[core_ir.CoreExpr]=[]
+var methods:List[core_ir.CoreExpr]=[]
+var made:Set[Str]=Set.new()
+for f in prog.fns{
+if f.is_lib{ continue }
+if prog.lent_methods.contains(f.key){ methods.push(f.body) }
+for root in f.contracts+[f.body]{
+for x in every(root){
+match x.kind{
+CClosure{body,..}=>values.push(body)
+CFnRef{..}=>values.push(x)
+CCall{target,..}=>{
+let key=library_key(prog,target)
+if key!=""and may_hold_fn(prog,x.ty){
+for e in fn_bypass(prog,mut memo,key,[]){ let _=made.insert(e) }
+}
+}
+_=>{}
+}
+}
+}
+}
+(raw_effects(prog,mut memo,values,made),raw_effects(prog,mut memo,methods,Set.new()))
+}
+
+fn library_key(prog:core_ir.CoreProgram,t:core_ir.CallTarget)->Str{
+match t{
+CFn(id)=>if prog.fn_targets[id].pkg=="std"{ prog.fn_targets[id].key }else{ "" }
+CImplMethod(id)=>if prog.impl_targets[id].pkg=="std"{ prog.impl_targets[id].key }else{ "" }
+_=>""
+}
+}
+
+fn may_hold_fn(prog:core_ir.CoreProgram,t:types.Ty)->Bool{
+match t{
+TFn(_,_,_)|TDyn(_)=>true
+TAdt(i,xs)=>prog.fn_adts.contains(i)or xs.any(|x|may_hold_fn(prog,x))
+TTuple(xs)=>xs.any(|x|may_hold_fn(prog,x))
+TBuiltin(_,xs)=>xs.any(|x|may_hold_fn(prog,x))
+_=>false
+}
+}
+
+// `root` and every expression inside it, those that a call or a value names included.
+fn every(root:core_ir.CoreExpr)->List[core_ir.CoreExpr]{
+var out:List[core_ir.CoreExpr]=[]
+var stack=[root]
+loop{
+let e=match stack.pop(){
+some(e)=>e
+none=>break
+}
+out.push(e)
+match e.kind{
+CLit|CVar{..}=>{}
+CFnRef{target,..}=>match target{
+CFnVal{callee,..}=>stack.push(callee)
+_=>{}
+}
+CLet{init,..}=>stack.push(init)
+CSeq{items,..}=>for x in items{ stack.push(x) }
+CCall{target,args,..}=>{
+match target{
+CFnVal{callee,..}=>stack.push(callee)
+_=>{}
+}
+for a in args{ stack.push(a) }
+}
+CClosure{body,..}|CUnsafe{body}|CComptime{body}=>stack.push(body)
+CWith{setup,body,..}=>{
+stack.push(setup)
+stack.push(body)
+}
+}
+}
+out
+}
+
+// The effects that the expressions `from`, and the functions of the program they lead to, perform by a primitive that no replacement answers, with those of `known`.
+fn raw_effects(prog:core_ir.CoreProgram,mut memo:Memo,from:List[core_ir.CoreExpr],known:Set[Str])->List[Str]{
+var out=known
+var seen:Set[Str]=Set.new()
+var stack=from
+loop{
+let root=match stack.pop(){
+some(r)=>r
+none=>break
+}
+for x in every(root){
+let target=match x.kind{
+CCall{target,..}=>target
+CFnRef{target,..}=>target
+_=>continue
+}
+var runs:List[(Str,Bool)]=[]
+match target{
+CFn(id)=>{
+let info=prog.fn_targets[id]
+if info.is_raw_prim{
+for e in manifest.expand_effects(info.declared){ let _=out.insert(e) }
+}else{ runs.push((info.key,info.pkg=="std")) }
+}
+CImplMethod(id)=>runs.push((prog.impl_targets[id].key,prog.impl_targets[id].pkg=="std"))
+CTraitMethod(id)=>runs=prog.trait_targets[id].runs
+CInvariant{key,..}=>runs.push((key,false))
+CFnVal{..}|CBuiltin{..}=>{}
+}
+for r in runs{
+if r.1{
+for e in fn_bypass(prog,mut memo,r.0,[]){ let _=out.insert(e) }
+}else if seen.insert(r.0){
+match memo.fn_idx.get(r.0){
+some(i)=>stack.push(prog.fns[i].body)
+none=>{}
+}
+}
+}
+}
+}
+memo.hmods.filter(|e|out.contains(e))
+}
+
+fn carried(prog:core_ir.CoreProgram,t:types.Ty,mut out:Set[Str]){
+match t{
+TAdt(i,xs)=>{
+for x in xs{ carried(prog,x,mut out) }
+for x in prog.carried.get(i).unwrap_or([]){ let _=out.insert(x) }
+}
+TFn(_,r,effects)=>{
+for x in effects{ let _=out.insert(x) }
+carried(prog,r,mut out)
+}
+TTuple(xs)=>for x in xs{ carried(prog,x,mut out) }
+TBuiltin(_,xs)=>for x in xs{ carried(prog,x,mut out) }
+TDyn(_)|TParam(_)=>{ let _=out.insert("own") }
+_=>{}
+}
+}
+
+// The effects of a call that no `with` block answers because a function value may run in it: the one it calls, one it hands on, or one inside what it hands to a function of the library
+// (a function of the program is judged by its own body).
+fn unanswered(prog:core_ir.CoreProgram,memo:Memo,target:core_ir.CallTarget,args:List[core_ir.CoreExpr])->List[Str]{
+if memo.of_values.is_empty()and memo.of_methods.is_empty(){ return [] }
+var plain:List[Str]=[]
+var held:Set[Str]=Set.new()
+let library=library_key(prog,target)!=""
+match target{
+CFnVal{effects,..}=>plain=effects
+_=>{}
+}
+for a in args{
+match a.kind{
+CClosure{..}=>continue
+_=>{}
+}
+match a.ty{
+TFn(_,_,effects)=>plain=plain+effects
+_=>if library{ carried(prog,a.ty,mut held) }
+}
+}
+let direct=manifest.expand_effects(plain.filter(|e|is_eff(e)))
+let inside=manifest.expand_effects(held.to_list().filter(|e|is_eff(e)))
+let performed=manifest.expand_effects(match target{
+CFn(id)=>prog.fn_targets[id].declared
+CImplMethod(id)=>prog.impl_targets[id].declared
+_=>[]
+})
+memo.hmods.filter(|e|(memo.of_values.contains(e)and(direct.contains(e)or(inside.contains(e)and performed.contains(e))))or(held.contains("own")and memo.of_methods.contains(e)and performed.contains(e)))
+}
+
+// Whether a call through a trait may run a function that reaches a primitive which the replacement does not answer.
+fn trait_reaches_raw(prog:core_ir.CoreProgram,mut memo:Memo,runs:List[(Str,Bool)])->Bool{
+for r in runs{
+if r.1{
+if not fn_bypass(prog,mut memo,r.0,[]).is_empty(){ return true }
+}else if fn_reaches_raw(prog,mut memo,r.0,[]){ return true }
+}
+false
 }
 
 fn target_keeps_arg(prog:core_ir.CoreProgram,mut memo:Memo,t:core_ir.CallTarget,j:Int,nargs:Int,busy:List[Str])->Bool{
@@ -1488,9 +1681,10 @@ self.trait_calls+=1
 if not info.eff_params.is_empty(){ self.trait_unknown+=1 }
 if info.is_scope_exit{ self.found.push(diag.error("E0524",sp.lo,sp.hi,"`exit` is called through the trait `Scope` here (a generic parameter or a `dyn` value), so what the impl's `exit` performs would not be seen: use a value of a type the program names")) }
 }
+let raw=not self.handled.is_empty()and trait_reaches_raw(self.prog,mut self.memo,info.runs)
 for e in info.declared{
 if not info.eff_params.contains(e)or is_eff(e){
-self.perform(e,sp,false)
+self.perform(e,sp,raw)
 if e=="fs"or e=="io"{
 self.note_fs_half(info.fs_half,sp)
 for p in info.fs_pkgs{ self.note_fs_half("pkg:{p}",sp) }
@@ -1812,6 +2006,12 @@ self.walk_expr(init,false)
 }
 CSeq{items,..}=>{ for it in items{ self.walk_expr(it,false) } }
 CCall{target,args,mut_args}=>{
+// What a function value that runs in this call may do on the real system: no block around it answers that.
+if not self.handled.is_empty()and not self.is_lib{
+for x in unanswered(self.prog,self.memo,target,args){
+if self.handled.contains(x){ self.facts.sites.push((x,e.span)) }
+}
+}
 for mi in mut_args{
 if mi>=0 and mi<args.len(){
 let a=args[mi]
@@ -2050,6 +2250,13 @@ hmods:builtins.handler_modules(),
 keeps:Map.new(),
 bypass:Map.new(),
 raw:Map.new(),
+of_values:[],
+of_methods:[],
+}
+if has_withs{
+let found_raw=raw_values(prog,mut memo)
+memo.of_values=found_raw.0
+memo.of_methods=found_raw.1
 }
 
 var walks:List[FnWalk]=[]

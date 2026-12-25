@@ -590,3 +590,38 @@ fn pause() {
     }
     judge(differ, skipped, &[], &[]);
 }
+
+/// A function value that reaches the real system is not answered by the `with` block it is called in, wherever it was made (O6): both checkers charge `main` for it, and
+/// for the same program with a value that the replacement answers neither does.
+#[test]
+fn the_core_agrees_on_function_values_that_no_replacement_answers() {
+    let head = "use std.fs\nuse std.net\n\ntrait R {\n    fn rd(self, p: Str) -> Str !fs\n}\n\nstruct A {\n    v: Int\n}\n\nimpl R for A {\n    fn rd(self, p: Str) -> Str !fs {\n        READ\n    }\n}\n\n\
+        struct Box {\n    f: |Str| -> Str !fs\n}\n\nimpl Box {\n    fn go(self, p: Str) -> Str !fs {\n        (self.f)(p)\n    }\n}\n\n\
+        fn apply(f: |Str| -> Str !fs, p: Str) -> Str !fs {\n    f(p)\n}\n\nfn each[e](h: |Str| -> Str !e, p: Str) -> Str !e {\n    h(p)\n}\n\n\
+        fn keep(r: dyn R) -> |Str| -> Str !fs {\n    |p| r.rd(p)\n}\n\nfn mk() -> |Str| -> Str !fs {\n    |p| READ\n}\n\nfn named(p: Str) -> Str !fs {\n    READ\n}\n\nfn mk2() -> |Str| -> Str !fs {\n    named\n}\n\n";
+    let bodies = [
+        "let f = mk()\n        print(f(\"x\"))",
+        "print(mk2()(\"x\"))",
+        "print(apply(mk(), \"x\"))",
+        "print(each(mk2(), \"x\"))",
+        "print([\"x\"].map(mk())[0])",
+        "let l = [mk()]\n        print(l[0](\"x\"))",
+        "print(Box { f: mk() }.go(\"x\"))",
+        "let b = Box { f: mk() }\n        print((b.f)(\"x\"))",
+        "let a: dyn R = A { v: 1 }.to[dyn R]()\n        print(a.rd(\"x\"))",
+        "let a: dyn R = A { v: 1 }.to[dyn R]()\n        print(apply(keep(a), \"x\"))",
+    ];
+    let (mut differ, mut skipped) = (Vec::new(), Vec::new());
+    for (read, charged) in [("net.sys_file(p).1", true), ("fs.read_text(p).unwrap_or(p)", false)] {
+        for (k, body) in bodies.iter().enumerate() {
+            let src = format!("{}fn main() {{\n    with fs = fs.memory() {{\n        {body}\n    }}\n}}\n", head.replace("READ", read));
+            let name = format!("{}{k}", if charged { "raw" } else { "faked" });
+            let file = format!("{name}.sq");
+            let dir = common::program(&file, &src);
+            compare(&dir, &name, &file, &mut differ, &mut skipped);
+            let audit = common::siq_in(&dir, &["check", "--core-cap", &file]);
+            assert_eq!(main_of(&audit.stdout, "core_main").contains("\"fs\""), charged, "{src}\n{}", audit.stdout);
+        }
+    }
+    judge(differ, skipped, &[], &[]);
+}
