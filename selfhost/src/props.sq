@@ -1,6 +1,7 @@
 // Property tests, as `bootstrap/rust/src/prop.rs` runs them: random inputs generated from the parameter types, and
 // shrinking of a failing input to a small one. Generation is deterministic (seeded by the property's name), so
 // a failure reproduces on every run.
+use pkg.covermode
 use pkg.interp
 use pkg.sir
 use pkg.tyctx
@@ -1604,6 +1605,16 @@ texts.push(s)
 }
 }
 }
+// The blocks that lead to the failure of an `assert` of the program: when no case runs one, the property checked nothing.
+let asserts=assert_sites(template,fid)
+let counting=template.tally_on
+if not asserts.is_empty()and not counting{
+template.tally_start()
+}
+var before:List[Int]=[]
+for a in asserts{
+before.push(template.tally[template.tally_base[a.0]+a.1])
+}
 var g=Gen{cx:template.cx,state:seed(name),wide:false,feeding:false,fed:[],fed_at:0,checks:checks,it:template,special:true,ints:ints,texts:texts}
 for file in saved{
 match saved_args(template.cx,tys,file.1){
@@ -1689,5 +1700,138 @@ return Outcome{failure:some("falsified by {shown} (case {case+1}, {steps} shrink
 }
 }
 }
+var reached=asserts.is_empty()or(cases==0 and saved.is_empty())
+for i in 0..asserts.len(){
+let a=asserts[i]
+if template.tally[template.tally_base[a.0]+a.1]>before[i]{
+reached=true
+}
+}
+if not counting and not asserts.is_empty(){
+template.tally_stop()
+}
+if not reached{
+return Outcome{failure:some("none of the {cases} inputs reached an `assert`: the condition before it never held, so nothing was checked (make the parameters fit the condition, or compute the values from them)"),cases:cases,found:"",from:""}
+}
 Outcome{failure:none,cases:cases,found:"",from:""}
+}
+fn successors(f:sir.Func,b:Int)->List[Int]{
+match f.blocks[b].term{
+some(TJump(x,_))=>[x]
+some(TBranch(_,x,_,y,_))=>[x,y]
+some(TSwitch(_,cases,other))=>{
+var out=[other]
+for c in cases{
+out.push(c.1)
+}
+out
+}
+_=>[]
+}
+}
+// A position (as `ValueData.at`) in the function's own text: that of the call, for inlined code.
+fn here(f:sir.Func,p:Int)->Int{
+if p>=sir.INLINED{f.inlined[p-sir.INLINED].at}else{p}
+}
+// `(function, block)` for the blocks under `root` that show that an `assert` of the program's text was reached.
+fn assert_sites(it:interp.Interp,root:Int)->List[(Int,Int)]{
+var out:List[(Int,Int)]=[]
+match it.src{
+some(src)=>{
+var seen:List[Bool]=[]
+for _i in 0..it.funcs.len(){
+seen.push(false)
+}
+var todo=[root]
+seen.set(root,true)
+var at=0
+while at<todo.len(){
+let fid=todo[at]
+let f=it.funcs[fid]
+at+=1
+for v in 0..f.values.len(){
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+ICall(c,_)|IClosure(c,_)=>{
+if not seen[c]{
+seen.set(c,true)
+todo.push(c)
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+// An `assert` ends in a trap whose position is where its statement starts.
+var fails:List[Int]=[]
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(TTrap(_,p))=>{
+let pos=here(f,p)
+if pos>0 and covermode.in_parts(src.parts,pos-1)and pos+5<=src.text.byte_len()and src.text.byte_slice(pos-1,pos+5)=="assert"{
+fails.push(b)
+}
+}
+_=>{}
+}
+}
+// The blocks that can only end in that trap, and then the blocks that go there or past it.
+var doomed=fails
+var more=not fails.is_empty()
+while more{
+more=false
+for b in 0..f.blocks.len(){
+let next=successors(f,b)
+if not doomed.contains(b)and not next.is_empty()and next.all(|x|doomed.contains(x)){
+doomed.push(b)
+more=true
+}
+}
+}
+// Where the `assert` statements of this function are in the text (a statement ends at the end of its line, outside brackets).
+var spans:List[(Int,Int)]=[]
+for b in fails{
+match f.blocks[b].term{
+some(TTrap(_,p))=>{
+let lo=here(f,p)-1
+var hi=lo
+var depth=0
+while hi<src.text.byte_len()and depth>=0 and not(depth==0 and src.text.byte_at(hi)==10){
+let c=src.text.byte_at(hi)
+if c==40 or c==91 or c==123{
+depth+=1
+}else if c==41 or c==93 or c==125{
+depth-=1
+}
+hi+=1
+}
+spans.push((lo,hi))
+}
+_=>{}
+}
+}
+// A block reaches an `assert` when it computes a part of one or goes to the failure of one.
+for b in 0..f.blocks.len(){
+if doomed.contains(b){
+continue
+}
+var at_assert=successors(f,b).any(|x|doomed.contains(x))
+for v in f.blocks[b].insts{
+let pos=here(f,f.values[v].at)-1
+if spans.any(|r|pos>=r.0 and pos<r.1){
+at_assert=true
+}
+}
+if at_assert{
+out.push((fid,b))
+}
+}
+}
+}
+none=>{}
+}
+out
 }
