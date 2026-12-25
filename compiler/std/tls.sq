@@ -186,19 +186,56 @@ self.flush()?
 res?
 }
 }
-/// The next application data as text (U+FFFD is not substituted: invalid UTF-8 is an error).
+/// The next application data as text. A character that arrived in part is kept until the rest of it came; data that is not UTF-8 is
+/// `Err(Net(NotUtf8))` and stays for `read_bytes`.
 pub fn read(mut self)->Res[Str,tls.Err]!net{
-let b=self.read_bytes()?
-match b.text(){
-some(t)=>ok(t)
-none=>err(tls.Err.Bad("data that is not UTF-8"))
+var got=self.read_bytes()?
+loop{
+if got.is_empty(){
+return ok("")
 }
+let cut=net.whole_chars(got)
+if cut>0{
+match got[0..cut].text(){
+some(t)=>{
+self.rest=got[cut..got.len()].plus(self.rest)
+return ok(t)
+}
+none=>break
+}
+}
+match self.read_bytes(){
+ok(more)=>{
+if more.is_empty(){
+break
+}
+got=got.plus(more)
+}
+err(e)=>{
+self.rest=got
+return err(e)
+}
+}
+}
+self.rest=got.plus(self.rest)
+err(tls.Err.Net(net.Err.NotUtf8))
 }
 /// The next line without its newline (and a carriage return before it), waiting for it; the last line may lack the
 /// newline; `none` once the peer has closed and everything was read. What arrives past the line is kept for the next
 /// call (`read_bytes` and `read` give it first), so `read_line` and `write_line` are all a line protocol needs. After
-/// an error (`Net(Timeout)`) the part of the line that came is kept. Bytes that are not UTF-8 are read as Latin-1.
+/// an error (`Net(Timeout)`) the part of the line that came is kept. A line that is not UTF-8 is `Err(Net(NotUtf8))` and stays for
+/// `read_line_bytes`.
 pub fn read_line(mut self)->Res[Opt[Str],tls.Err]!net{
+match self.next_line(true)?{
+some(line)=>ok(some(line.text().unwrap_or("")))
+none=>ok(none)
+}
+}
+/// `read_line` as bytes, whatever they are (`net.latin1(line)` reads them as Latin-1).
+pub fn read_line_bytes(mut self)->Res[Opt[Bytes],tls.Err]!net{
+self.next_line(false)
+}
+fn next_line(mut self,check:Bool)->Res[Opt[Bytes],tls.Err]!net{
 var buf=self.rest
 self.rest=Bytes.of([])
 var from=0
@@ -208,8 +245,13 @@ while i<buf.len()and buf[i]!=10{
 i+=1
 }
 if i<buf.len(){
+let line=tls.without_cr(buf[0..i])
+if check and line.text().is_none(){
+self.rest=buf
+return err(tls.Err.Net(net.Err.NotUtf8))
+}
 self.rest=buf[i+1..buf.len()]
-return ok(some(tls.line_text(buf[0..i])))
+return ok(some(line))
 }
 from=buf.len()
 let more=match self.read_bytes(){
@@ -223,7 +265,12 @@ if more.len()==0{
 if buf.len()==0{
 return ok(none)
 }
-return ok(some(tls.line_text(buf)))
+let line=tls.without_cr(buf)
+if check and line.text().is_none(){
+self.rest=buf
+return err(tls.Err.Net(net.Err.NotUtf8))
+}
+return ok(some(line))
 }
 buf=buf.plus(more)
 }
@@ -322,23 +369,10 @@ let _=self.flush()
 self.c.close()
 }
 }
-// A line of bytes as text: a carriage return at the end dropped, bytes that are not UTF-8 read as Latin-1.
-fn line_text(b:Bytes)->Str{
-var n=b.len()
-if n>0 and b[n-1]==13{
-n-=1
-}
-let part=b[0..n]
-match part.text(){
-some(t)=>t
-none=>{
-var parts:List[Str]=[]
-for i in 0..part.len(){
-parts.push("{Char.from_code_unchecked(part[i])}")
-}
-Str.join_all(parts)
-}
-}
+// A line without the carriage return at its end.
+fn without_cr(b:Bytes)->Bytes{
+let n=b.len()
+if n>0 and b[n-1]==13{b[0..n-1]}else{b}
 }
 // ------------------------------------------------------------------ roots and PEM
 /// The system's trusted root certificates (DER): Windows' `ROOT` and `AuthRoot` stores, the root

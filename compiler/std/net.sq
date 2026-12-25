@@ -25,6 +25,8 @@ BadAddr(Str)
 Unsupported
 /// A line is longer than the limit of `read_line` (`Conn.with_max_line`).
 TooLong
+/// Text was asked for (`read`, `read_all`, `read_line`) and the bytes are not UTF-8. Nothing is taken: `read_bytes` or `read_line_bytes` give them.
+NotUtf8
 }
 impl net.Err{
 /// The error as one line of text (the `Show` text where no sentence says more): `e.text()`, or `"{e}"`.
@@ -133,7 +135,42 @@ fn take_all(mut self)->Bytes{
 let n=self.len
 self.take(n)
 }
-// The next line without its newline: (1, line); (0, empty) when none is whole yet; (2, empty) when it is longer than `max` bytes (0: no limit),
+// `data` put back in front of what is kept.
+fn unread(mut self,data:Bytes){
+var parts:List[Bytes]=[data]
+for i in 0..self.parts.len(){
+parts.push(if i==0 and self.off>0{self.parts[i][self.off..self.parts[i].len()]}else{self.parts[i]})
+}
+self.parts=parts
+self.off=0
+self.len+=data.len()
+self.looked=0
+self.ahead=0
+}
+// What is kept as text: (1, text); (0, empty) when there is nothing, or only the start of a character; (2, empty) when it is not UTF-8, and
+// then nothing is taken. At the end of the stream (`ended`) a character that did not come whole is not UTF-8.
+fn text(mut self,ended:Bool)->(Int,Str){
+if self.len==0{
+return(0,"")
+}
+let all=self.take_all()
+let cut=if ended{all.len()}else{net.whole_chars(all)}
+if cut==0{
+self.unread(all)
+return(0,"")
+}
+match all[0..cut].text(){
+some(t)=>{
+self.push(all[cut..all.len()])
+(1,t)
+}
+none=>{
+self.unread(all)
+(2,"")
+}
+}
+}
+// The next line without its newline: (1, line); (4, line) for a last one that has none; (0, empty) when none is whole yet; (2, empty) when it is longer than `max` bytes (0: no limit),
 // and then nothing is taken. At the end of the stream (`ended`) what is left is the last line.
 fn line(mut self,ended:Bool,max:Int)->(Int,Bytes){
 let newline="\n".to_bytes()
@@ -160,8 +197,7 @@ if max>0 and self.ahead>max{
 return(2,Bytes.of([]))
 }
 if ended and self.len>0{
-let n=self.len
-return(1,self.take(n))
+return(4,self.take_all())
 }
 (0,Bytes.of([]))
 }
@@ -558,21 +594,38 @@ return ok(())
 }
 net.wait_sock(self.sock,true,until)
 }
-/// The bytes that arrived next, as text, waiting for some; `""` once the peer has closed its side. Bytes that are not UTF-8
-/// are read as Latin-1 (a character may arrive in two pieces: `read_bytes` and `read_all` do not mind).
+/// The text that arrived next, waiting for some; `""` once the peer has closed its side. A character that arrived in part is kept until the
+/// rest of it came. Bytes that are not UTF-8 are `Err(NotUtf8)` and stay for `read_bytes` (`net.latin1` reads them as Latin-1).
 pub fn read(self)->Res[Str,net.Err]!net{
-ok(net.text_of(self.read_bytes()?))
-}
-/// Everything until the peer closes its side, as text.
-pub fn read_all(self)->Res[Str,net.Err]!net{
-var parts:List[Bytes]=[]
+var ended=false
 loop{
-let part=self.read_bytes()?
-if part.len()==0{
-return ok(net.text_of(Bytes.join_all(parts)))
+let(state,text)=self.rest.lock(|mut r|r.text(ended))
+if state==1{
+return ok(text)
 }
-parts.push(part)
+if state==2{
+return err(net.Err.NotUtf8)
 }
+if ended{
+return ok("")
+}
+if self.receive(some(self.rest))?.len()==0{
+ended=true
+}
+}
+}
+/// Everything until the peer closes its side, as text (`Err(NotUtf8)` as `read`). After an error what came is kept.
+pub fn read_all(self)->Res[Str,net.Err]!net{
+loop{
+if self.receive(some(self.rest))?.len()==0{
+break
+}
+}
+let(state,text)=self.rest.lock(|mut r|r.text(true))
+if state==2{
+return err(net.Err.NotUtf8)
+}
+ok(text)
 }
 /// Sends all of `data`.
 pub fn write(self,data:Str)->Res[(),net.Err]!net{
@@ -666,17 +719,42 @@ net.wait_sock(self.sock,false,until)?
 /// `none` once the peer has closed its side and everything was read. What arrives past the line is kept for the
 /// next call (also by the copies of this connection, `read_exact` and `read_bytes`), so `read_line` and `write_line` are all a line
 /// protocol needs. Honours `with_timeout`: after a `Timeout` the part of the line that came is kept. A line longer than `with_max_line`
-/// allows is `Err(TooLong)`.
+/// allows is `Err(TooLong)`; one that is not UTF-8 is `Err(NotUtf8)` and stays for `read_line_bytes`.
 pub fn read_line(self)->Res[Opt[Str],net.Err]!net{
+match self.next_line(true)?{
+some(line)=>ok(some(line.text().unwrap_or("")))
+none=>ok(none)
+}
+}
+/// `read_line` as bytes, whatever they are: `net.latin1(line)` reads them as Latin-1.
+pub fn read_line_bytes(self)->Res[Opt[Bytes],net.Err]!net{
+self.next_line(false)
+}
+// The next line without its ending; with `check`, one that is not UTF-8 is an error and is put back.
+fn next_line(self,check:Bool)->Res[Opt[Bytes],net.Err]!net{
 var ended=false
 loop{
 let max=self.max_line
-let(found,line)=self.rest.lock(|mut r|r.line(ended,max))
+let(found,line)=self.rest.lock(|mut r|{
+let(found,line)=r.line(ended,max)
+if found!=1 and found!=4{
+return(found,line)
+}
+let bare=net.without_cr(line)
+if check and bare.text().is_none(){
+r.unread(if found==1{line.plus("\n".to_bytes())}else{line})
+return(3,Bytes.of([]))
+}
+(1,bare)
+})
 if found==1{
-return ok(some(net.line_text(line)))
+return ok(some(line))
 }
 if found==2{
 return err(net.Err.TooLong)
+}
+if found==3{
+return err(net.Err.NotUtf8)
 }
 if ended{
 return ok(none)
@@ -815,25 +893,39 @@ struct Route{
 at:Str
 answer:|Str|->Str
 }
-// A line of bytes as text: a carriage return at the end dropped, bytes that are not UTF-8 read as Latin-1.
-fn line_text(b:Bytes)->Str{
-var n=b.len()
-if n>0 and b[n-1]==13{
-n-=1
+// A line without the carriage return at its end.
+fn without_cr(b:Bytes)->Bytes{
+let n=b.len()
+if n>0 and b[n-1]==13{b[0..n-1]}else{b}
 }
-net.text_of(b[0..n])
+// The length of `b` without the start of a UTF-8 character at its end.
+pub(pkg) fn whole_chars(b:Bytes)->Int{
+let n=b.len()
+var i=n-1
+while i>=0 and i>n-4 and b[i]>=128 and b[i]<192{
+i-=1
 }
-// Bytes as text: UTF-8 as it is, anything else read as Latin-1, so a `Str` is always UTF-8.
-fn text_of(b:Bytes)->Str{
-match b.text(){
-some(t)=>t
-none=>{
+if i<0{
+return n
+}
+let lead=b[i]
+let need=if lead>=194 and lead<224{2}else if lead>=224 and lead<240{3}else if lead>=240 and lead<245{4}else{1}
+if need>n-i{i}else{n}
+}
+/// Bytes read as Latin-1 (ISO 8859-1): each byte is one character, so any bytes give a text. For a peer that is known to send it; `read` and
+/// `read_line` take UTF-8 only.
+pub fn latin1(b:Bytes)->Str{
 var parts:List[Str]=[]
 for i in 0..b.len(){
 parts.push("{Char.from_code_unchecked(b[i])}")
 }
 Str.join_all(parts)
 }
+// Bytes as text: UTF-8 as it is, anything else read as Latin-1, so a `Str` is always UTF-8 (the system's configuration files).
+fn text_of(b:Bytes)->Str{
+match b.text(){
+some(t)=>t
+none=>net.latin1(b)
 }
 }
 // A file of the system's configuration as text (`sys_config`), valid UTF-8 whatever it holds.

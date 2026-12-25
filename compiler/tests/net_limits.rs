@@ -174,3 +174,60 @@ fn get_within_is_a_deadline_for_the_whole_exchange() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert_eq!(o.stdout.replace("\r\n", "\n"), "Net(Timeout)\nin time: true\n40\n", "{}", o.stderr);
 }
+
+/// Text from the network is UTF-8 or `NotUtf8`: a character cut between two pieces is put together, and bytes that are not UTF-8 stay
+/// for `read_bytes` and `read_line_bytes`.
+const UTF8: &str = r#"use std.net
+use std.task
+fn piece(c:net.Conn,b:List[Int])!net!async{
+c.write_bytes(Bytes.of(b)).unwrap()
+task.sleep(100)
+}
+fn main(){
+let l=net.listen("127.0.0.1",0).unwrap()
+task.scope(|s|{
+s.spawn(||{
+let c=l.accept().unwrap()
+piece(c,[97,195])
+piece(c,[169,226,130])
+piece(c,[172,10])
+piece(c,[99,97,102,233,13,10,111,107,10])
+piece(c,[240,159])
+piece(c,[152,128,255])
+c.close()
+})
+let c=net.connect("127.0.0.1",l.port()).unwrap()
+print(c.read().unwrap())
+print(c.read().unwrap())
+print(c.read_line().unwrap().unwrap().len())
+match c.read_line(){
+ok(_)=>print("a line")
+err(e)=>print("{e}")
+}
+print(net.latin1(c.read_line_bytes().unwrap().unwrap()))
+print(c.read_line().unwrap().unwrap())
+match c.read_all(){
+ok(t)=>print(t)
+err(e)=>print("{e}")
+}
+print(c.read_bytes().unwrap().len())
+c.close()
+})
+l.close()
+}
+"#;
+
+#[test]
+fn network_text_is_utf8_or_an_error() {
+    let dir = common::scratch("net_utf8");
+    std::fs::write(dir.join("t.sq"), UTF8).unwrap();
+    let want = "a\n\u{e9}\n1\nNotUtf8\ncaf\u{e9}\nok\nNotUtf8\n5\n";
+    let o = common::siq_in(&dir, &["run", "t.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.stdout.replace("\r\n", "\n"), want, "{}", o.stderr);
+    let exe = dir.join(if cfg!(windows) { "t.exe" } else { "t" });
+    let b = common::siq_in(&dir, &["build", "t.sq", "-o", exe.to_str().unwrap()]);
+    assert_eq!(b.status, 0, "{}{}", b.stdout, b.stderr);
+    let o = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"), want);
+}
