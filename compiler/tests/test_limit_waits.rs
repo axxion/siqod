@@ -44,3 +44,76 @@ fn a_run_out_of_time_says_the_same() {
     assert_eq!(o.status, 101, "{}", o.stderr);
     has(&o.stderr, &["ran longer", "in step at hangrun.sq:", "in main at hangrun.sq:9"]);
 }
+
+/// `siq test FILE --sim --seed 1 --filter NAME` with `more`: the trace file it writes.
+fn sim_trace(work: &std::path::Path, file: &str, name: &str, more: &[&str]) -> String {
+    let mut args = vec!["test", file, "--sim", "--seed", "1", "--filter", name, "--trace", "t.txt"];
+    args.extend_from_slice(more);
+    let o = common::siq_in(work, &args);
+    assert_eq!(o.status, 0, "{name} {more:?}: {}{}", o.stdout, o.stderr);
+    std::fs::read_to_string(work.join("t.txt")).unwrap()
+}
+
+const SLEEPS: &str = "use std.task\nuse std.time\ntest \"task sleep\" {\n    task.sleep(1000)\n}\ntest \"clock sleep\" {\n    time.sleep(time.Duration.from_millis(1000))\n}\ntest \"deadline\" {\n    let ch: task.Channel[Int] = task.channel()\n    let r = task.with_deadline(700, || ch.recv())\n    assert r.is_err()\n}\n";
+
+/// The trace of a simulated run is made of the seed alone: a wait that a time limit cuts short outside the simulation is one entry in it.
+#[test]
+fn a_simulated_trace_is_the_same_with_and_without_a_limit() {
+    let work = common::program("sleeps.sq", SLEEPS);
+    for name in ["task sleep", "clock sleep", "deadline"] {
+        let free = sim_trace(&work, "sleeps.sq", name, &["--timeout", "0"]);
+        assert!(free.contains("sleep "), "{free}");
+        assert_eq!(free, sim_trace(&work, "sleeps.sq", name, &[]), "{name}: the default limit is in the trace");
+        assert_eq!(free, sim_trace(&work, "sleeps.sq", name, &["--timeout", "60"]), "{name}: the limit is in the trace");
+    }
+    let hashes = |more: &[&str]| {
+        let mut args = vec!["test", "sleeps.sq", "--sim", "--native", "--seed", "1", "--json"];
+        args.extend_from_slice(more);
+        let o = common::siq_in(&work, &args);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        let found: Vec<String> = o.stdout.split("\"hash\":\"").skip(1).map(|t| t[..16].to_string()).collect();
+        assert_eq!(found.len(), 3, "{}", o.stdout);
+        found
+    };
+    assert_eq!(hashes(&["--timeout", "0"]), hashes(&[]), "native: the limit is in the trace");
+}
+
+/// A simulated wait takes no real time, so a run that only waits never ends by itself: the limit still ends it and says where it was.
+#[test]
+fn a_simulated_test_out_of_time_says_where_it_was() {
+    let src = format!("use std.time\n{STUCK}test \"stuck\" {{\n    both()\n}}\ntest \"clock\" {{\n    loop {{\n        time.sleep(time.Duration.from_millis(1000))\n    }}\n}}\n{}", HANG);
+    let work = common::program("simhang.sq", &src);
+    for (name, parts) in [
+        ("stuck", &["waiting: task ", "simhang.sq:4:", "(in stuck)", "simhang.sq:8:", "(in beat)"][..]),
+        ("clock", &["simhang.sq:24:"][..]),
+        ("asili", &["simhang.sq:29:", "(in step)", "simhang.sq:35:"][..]),
+    ] {
+        let o = common::siq_in(&work, &["test", "simhang.sq", "--sim", "--seed", "1", "--timeout", "2", "--filter", name]);
+        let all = format!("{}{}", o.stdout, o.stderr);
+        assert_eq!(o.status, 1, "{all}");
+        has(&all, &["limit of 2 s", "simulated with seed 1"]);
+        has(&all, parts);
+    }
+}
+
+/// With `--sim-allow net` a wait for a real socket takes real time: it is one entry of the trace however long it is, and the limit still ends it.
+#[test]
+fn a_simulated_wait_for_a_real_socket_is_one_entry_and_has_a_limit() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((mut c, _)) = l.accept() {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            let _ = std::io::Write::write_all(&mut c, b"late\n");
+        }
+    });
+    let src = format!("use std.net\ntest \"answered\" {{\n    let c = net.connect(\"127.0.0.1\", {port}).unwrap()\n    assert c.read_line().unwrap().unwrap_or(\"\") == \"late\"\n    c.close()\n}}\ntest \"nobody\" {{\n    let l = net.listen(\"127.0.0.1\", 0).unwrap()\n    let _c = l.accept()\n}}\n");
+    let work = common::program("simnet.sq", &src);
+    let trace = sim_trace(&work, "simnet.sq", "answered", &["--sim-allow", "net"]);
+    let polls = trace.lines().filter(|l| l.contains("task.sys_poll")).count();
+    assert!((1..=3).contains(&polls), "{polls} waits:\n{trace}");
+    let o = common::siq_in(&work, &["test", "simnet.sq", "--sim", "--seed", "1", "--sim-allow", "net", "--timeout", "2", "--filter", "nobody"]);
+    let all = format!("{}{}", o.stdout, o.stderr);
+    assert_eq!(o.status, 1, "{all}");
+    has(&all, &["limit of 2 s", "waiting: task 0 at simnet.sq:9:", "simulated with seed 1", "0 passed, 1 failed"]);
+}
