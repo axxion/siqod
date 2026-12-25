@@ -150,6 +150,8 @@ fn an_overflow_keeps_the_root_callers() {
         let exe = common::build_exe(&format!("root_{i}"), src, flags).unwrap_or_else(|e| panic!("does not build:\n{e}"));
         let err = common::text(&common::run_exe(&exe, &[]).stderr).replace("\r\n", "\n");
         let want = format!("error: stack overflow: recursion too deep\n  in depth at root_{i}.sq:5\n  ... (1 frame repeats)\n  in quote at root_{i}.sq:8\n  in main at root_{i}.sq:11");
+        // Where in `depth` the stack ends is up to the frame sizes and the start of the stack: on macOS without the optimizer it is line 2.
+        let err = err.replacen(&format!("  in depth at root_{i}.sq:2\n"), "", 1);
         assert_eq!(err.trim_end(), want, "{flags:?}");
     }
 }
