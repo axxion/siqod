@@ -95,7 +95,7 @@ fn did(r: Res[(), fs.Err]) -> Str {
 
 fn main() {
     let d = fs.dir("jail").unwrap()
-    for name in ["link/secret", "link", "s/link/secret", "../secret", "none"] {
+    for name in ["link/secret", "link", "s/link/secret", "../secret", "link/", "gone", "none", "a/..namedfork/rsrc"] {
         print("read {name}: {told(d.read_text(name))}")
         print("write {name}: {did(d.write_text(name, "PWNED"))}")
         print("append {name}: {did(d.append_text(name, "PWNED"))}")
@@ -149,7 +149,7 @@ fn link(target: &Path, at: &Path) {
     assert!(out.status.success(), "{}", common::text(&out.stderr));
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))))]
 #[test]
 fn a_directory_on_the_disk_follows_no_link_and_no_replacement() {
     let dir = common::scratch("fs-dir-disk");
@@ -170,12 +170,13 @@ fn a_directory_on_the_disk_follows_no_link_and_no_replacement() {
     for at in ["link", "s/link", "p/s"] {
         link(&out, &jail.join(at));
     }
+    link(&dir.join("nowhere"), &jail.join("gone"));
     let exe = common::build_exe("fsdir", PROGRAM, &[]).unwrap_or_else(|e| panic!("{e}"));
     let o = Command::new(&exe).current_dir(&dir).output().unwrap();
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     let t = all_text(&o);
     // The links first, so that removing the tree cannot go through one.
-    for at in ["link", "s/link", "t/s"] {
+    for at in ["link", "s/link", "t/s", "gone"] {
         let at = dir.join("moved").join(at);
         if std::fs::remove_file(&at).is_err() {
             let _ = std::fs::remove_dir(&at);
@@ -186,16 +187,19 @@ fn a_directory_on_the_disk_follows_no_link_and_no_replacement() {
     for f in [&dir.join("secret"), &out.join("secret")] {
         assert_eq!(std::fs::read_to_string(f).unwrap(), "CANARY");
     }
+    assert!(!dir.join("nowhere").exists(), "a dangling link was written through:\n{t}");
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "something was made outside:\n{t}");
     let line = |start: &str| t.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no `{start}`:\n{t}")).to_string();
     for op in ["read", "write", "append", "remove", "rename", "over"] {
-        for name in ["link/secret", "link", "s/link/secret"] {
+        for name in ["link/secret", "link", "s/link/secret", "gone"] {
             let l = line(&format!("{op} {name}: "));
             // To open a junction itself as a file is "is a directory" on Windows.
-            let as_a_file = cfg!(windows) && name == "link" && matches!(op, "read" | "write" | "append") && l.ends_with("is a directory");
+            let as_a_file = cfg!(windows) && (name == "link" || name == "gone") && matches!(op, "read" | "write" | "append") && l.ends_with("is a directory");
             assert!(l.contains("refused: a part of the name is a link") || as_a_file, "{l}");
         }
         assert!(line(&format!("{op} ../secret: ")).contains("refused: a `..` segment"), "{t}");
+        assert!(line(&format!("{op} link/: ")).contains("refused: an empty segment"), "{t}");
+        assert!(line(&format!("{op} a/..namedfork/rsrc: ")).contains("refused: the way to a hidden part of a file"), "{t}");
     }
     for start in ["list link: ", "mkdir link/x: ", "dir link: ", "after: ", "after write: "] {
         assert!(line(start).contains("refused: a part of the name is a link"), "{t}");
