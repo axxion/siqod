@@ -218,6 +218,11 @@ some(task.sys_join_done[T](self.id))
 none
 }
 }
+/// Gives the result up, an `err` too: the task runs on (a scope still waits for it), its result is released and nothing traps for it. Joining or
+/// polling it afterwards fails. Nothing happens when the result was taken already. A trap in the task still ends the program.
+pub fn detach(self){
+task.sys_discard(self.id)
+}
 }
 /// A new channel.
 pub fn channel[T:Send]()->task.Channel[T]{
@@ -690,13 +695,19 @@ priv taken:Atomic[Int]
 /// `wasm` and `freestanding`, where there are no threads, `f` runs at once, to its end, inside this call: `poll` then finds the result.
 pub fn spawn_thread[T:Send,e](f:||->T!e)->task.Thread[T]!e{
 let done:Atomic[Int]=Atomic.new(0)
+let taken:Atomic[Int]=Atomic.new(0)
 let flag=done
+let mine=taken
 let h=task.sys_thread(own|_t|{
 let r=task.sys_run_frame(f)
+if task.sys_is_err(r){
+// (before `flag`: whoever sees the job done finds its `err` noted)
+task.sys_note_err(mine)
+}
 flag.store(1)
 r
 })
-task.Thread{h:h,done:done,taken:Atomic.new(0)}
+task.Thread{h:h,done:done,taken:taken}
 }
 impl[T]task.Thread[T]{
 /// The result when the job is done, `none` while it runs: never waits. The result is given once (a second `poll` or `join` of the job, from any
@@ -715,11 +726,64 @@ self.take()
 pub fn is_done(self)->Bool{
 self.done.load()!=0 and self.taken.load()==0
 }
+/// Gives the result up, an `err` too: the job runs on, its thread is joined after its end (by a later `detach` or `spawn_thread`, or the end of the program) and nothing
+/// traps for its result. `join` or `poll` afterwards stops the program. Nothing happens when the result was taken already.
+pub fn detach(self){
+if self.taken.compare_exchange(0,2){
+let h=self.h
+task.sys_reap(self.done,own|_t,_own|{
+let _v:T=task.sys_thread_join(h)
+})
+}
+}
 fn take(self)->T{
 if not self.taken.compare_exchange(0,1){
-panic("thread: the result was taken already")
+panic(if self.taken.load()==2{"thread: the job was detached, which gave its result up"}else{"thread: the result was taken already"})
 }
 task.sys_thread_join(self.h)
+}
+}
+/// Notes a job that answered `err`, by the word that says whether its result was taken.
+fn sys_note_err(taken:Atomic[Int]){
+var st=task.sys_state_raw()
+if st.errs.len()>=st.errs_max{
+st.errs=st.errs.filter(|t|t.load()==0)
+st.errs_max=st.errs.len()*2+16
+}
+st.errs.push(taken)
+task.sys_put_idle(own st)
+}
+/// Joins the thread of a detached job when it is done (a thread keeps its place among the 64 until then), else keeps it for the next call; joins those kept before that are done by now.
+fn sys_reap(done:Atomic[Int],own join:|task.Turn,Bool|->()){
+if done.load()!=0{
+join(task.Turn.Step,true)
+}else{
+var st=task.sys_state_raw()
+st.gone.push((done,join))
+task.sys_put_idle(own st)
+}
+task.sys_reap_ended()
+}
+/// Joins the threads of detached jobs that are done. The compiler puts a call at the start of `spawn_thread` in a program that detaches (no other program carries the scheduler's state for it).
+fn sys_reap_ended(){
+if task.sys_global()==0{
+return
+}
+var st=task.sys_state_raw()
+let all=st.gone
+var ended:List[|task.Turn,Bool|->()]=[]
+var left:List[(Atomic[Int],|task.Turn,Bool|->())]=[]
+for g in all{
+if g.0.load()!=0{
+ended.push(g.1)
+}else{
+left.push(g)
+}
+}
+st.gone=left
+task.sys_put_idle(own st)
+for join in ended{
+join(task.Turn.Step,true)
 }
 }
 // ---------------------------------------------------------------- a pool of job threads
@@ -805,11 +869,18 @@ impl task.JobPool{
 pub fn submit[T:Send,e](self,f:||->T!e)->task.Job[T]!e{
 let slot:Shared[Opt[T]]=Shared.new(none)
 let done:Atomic[Int]=Atomic.new(0)
+let taken:Atomic[Int]=Atomic.new(0)
 let into=slot
 let flag=done
+let mine=taken
 let run:|task.Turn|->()=|_t|{
 let r=task.sys_run_frame(f)
+if task.sys_is_err(r){
+task.sys_note_err(mine)
+}
+if mine.load()!=2{
 into.set(some(r))
+}
 flag.store(1)
 }
 let n=self.n
@@ -846,7 +917,7 @@ let st=self.st
 let h=task.sys_thread(own|_t|task.sys_pool_work(st,ended))
 self.st.lock(|mut s|s.workers.push((h,ended)))
 }
-task.Job{slot:slot,done:done,taken:Atomic.new(0)}
+task.Job{slot:slot,done:done,taken:taken}
 }
 /// The number of jobs queued and not started.
 pub fn queued(self)->Int{
@@ -902,9 +973,16 @@ self.take()
 pub fn is_done(self)->Bool{
 self.done.load()!=0 and self.taken.load()==0
 }
+/// Gives the result up, an `err` too: the job runs in its turn and nothing traps for its result. `join` or `poll` afterwards stops the program.
+/// Nothing happens when the result was taken already.
+pub fn detach(self){
+if self.taken.compare_exchange(0,2){
+self.slot.set(none)
+}
+}
 fn take(self)->T{
 if not self.taken.compare_exchange(0,1){
-panic("job: the result was taken already")
+panic(if self.taken.load()==2{"job: the job was detached, which gave its result up"}else{"job: the result was taken already"})
 }
 let r=self.slot.modify(|v|(none,v))
 r.unwrap()
@@ -994,6 +1072,8 @@ result:List[Int]
 done:List[Bool]
 failed:List[Bool]
 joined:List[Bool]
+/// Whether `Handle.detach` gave its result up: nobody may join it, and an `err` of it is not lost.
+discarded:List[Bool]
 waiting:List[Bool]
 // Per task: a `sys_unpark` came while the task's step still ran and it had not yet parked (`sys_park` is the next call after the waker's list was
 // filled): the next `sys_park` of the task returns at once, so that the wake is not lost.
@@ -1062,6 +1142,13 @@ polled:List[Int]
 /// it starts (a task of another thread may come to wait after the close, its read having said "not yet" just before), and it is not closed
 /// again.
 shut:List[Bool]
+/// The jobs of threads and pools that answered `err`: the word that says whether somebody took the result (`Job.taken`; 0: not yet). `sys_exit_check` asks them. Those that were taken go when
+/// the list reaches `errs_max`, so a program that takes every result does not grow it.
+errs:List[Atomic[Int]]
+errs_max:Int
+/// The threads of detached jobs, which nobody will join: whether each is done, and how to join it (`sys_reap`; the `Bool` says nothing, it gives these closures a type of their own: a call of
+/// one of type `|task.Turn|->()` could be a pool thread's as far as the optimizer knows, and would bring the whole scheduler into a program that has none).
+gone:List[(Atomic[Int],|task.Turn,Bool|->())]
 }
 const DEADLOCK="deadlock: every task is waiting"
 /// How many times an idle thread gives the processor away looking at the wake count before it sleeps on it (not by the clock: a program for
@@ -1073,7 +1160,7 @@ const FD_TABLE=1048576
 const EP_ENTER=64
 const EP_LEAVE=24
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,sleepers:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[]}
+task.Sched{current:task.sys_zeros(65),running:0,sleepers:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],discarded:[false],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[],errs:[],errs_max:16,gone:[]}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -1282,7 +1369,7 @@ task.sys_grow(task.sys_threads(),true)
 }
 task.sys_work()
 // Every task is done: the threads it started end with it.
-task.sys_end()
+task.sys_end(false)
 }
 /// The threads the environment asks for (0 when `SIQ_THREADS` is not set).
 fn sys_env_threads()->Int{
@@ -1668,7 +1755,10 @@ Done(v)=>{
 let bad=task.sys_is_err(v)
 var st=task.sys_state()
 let me=task.sys_me(st)
+// (a detached task: the result goes with `v`)
+if not st.discarded[me]{
 st.result[me]=task.sys_send_box(v)
+}
 if bad{
 // An `err` nobody may look at: marked in the word a trap is kept in (a task that returned has none), and counted as a trap is under `task.supervise`.
 st.trap[me]=-1
@@ -2386,15 +2476,15 @@ task.sys_put(own all)
 task.sys_rethrow(w)
 return
 }
-if all.trap[t]==-1 and not answers_err and not all.cancelled[t]and not all.supervised[scope]{
+if all.trap[t]==-1 and not answers_err and not all.discarded[t]and not all.cancelled[t]and not all.supervised[scope]{
 task.sys_put(own all)
-task.sys_fail("a task returned `err` and nobody joined it: join it and handle the result, or handle the `Res` inside the task")
+task.sys_fail("a task returned `err` and nobody joined it: join it and handle the result, or handle the `Res` inside the task, or `detach` it")
 return
 }
 let w=all.result[t]
 all.result[t]=0
 let release=all.release[t]
-if not all.cancelled[t]{
+if not all.cancelled[t]and not all.discarded[t]{
 release(w,task.Turn.Step)
 }
 }
@@ -2455,6 +2545,7 @@ st.result.push(0)
 st.done.push(false)
 st.failed.push(false)
 st.joined.push(false)
+st.discarded.push(false)
 st.waiting.push(false)
 st.permit.push(false)
 st.ipos.push(-1)
@@ -2482,6 +2573,7 @@ st.ready.push(id)
 task.sys_put(own st)
 id
 }
+const DETACHED_JOIN="a task was joined after `detach`, which gave its result up"
 const ENDED_JOIN="a task was joined after its scope ended: the scope releases the results nobody joined, so join inside task.scope"
 /// Whether the scope task `id` was started in has been closed.
 fn sys_ended(st:task.Sched,id:Int)->Bool{
@@ -2491,6 +2583,11 @@ sc>=0 and st.open[sc]<0
 fn sys_join[T](id:Int)->T!async{
 loop{
 var st=task.sys_state()
+if st.discarded[id]{
+task.sys_put(own st)
+task.sys_fail(task.DETACHED_JOIN)
+return task.sys_unbox(0)
+}
 if st.done[id]{
 if task.sys_ended(st,id){
 task.sys_put(own st)
@@ -2532,6 +2629,11 @@ task.sys_block()
 fn sys_join_opt[T](id:Int)->Opt[T]!async{
 loop{
 var st=task.sys_state()
+if st.discarded[id]{
+task.sys_put(own st)
+task.sys_fail(task.DETACHED_JOIN)
+return none
+}
 if st.done[id]{
 if task.sys_ended(st,id){
 task.sys_put(own st)
@@ -2580,6 +2682,11 @@ w
 fn sys_try_join[T](id:Int)->Res[T,task.Trap]!async{
 loop{
 var st=task.sys_state()
+if st.discarded[id]{
+task.sys_put(own st)
+task.sys_fail(task.DETACHED_JOIN)
+return err(task.Trap{message:"",where:""})
+}
 if st.done[id]{
 if task.sys_ended(st,id){
 task.sys_put(own st)
@@ -3067,8 +3174,28 @@ head
 fn sys_is_done(id:Int)->Bool{
 let st=task.sys_state()
 let d=st.done[id]
+let discarded=st.discarded[id]
 task.sys_put(own st)
+if discarded{
+task.sys_fail(task.DETACHED_JOIN)
+}
 d
+}
+/// `Handle.detach`: the result is released now when the task is done, else when it ends (`sys_step`).
+fn sys_discard(id:Int){
+var st=task.sys_state()
+if st.joined[id]or st.discarded[id]{
+task.sys_put(own st)
+return
+}
+st.discarded[id]=true
+let w=st.result[id]
+st.result[id]=0
+let release=st.release[id]
+task.sys_put(own st)
+if w!=0{
+release(w,task.Turn.Step)
+}
 }
 /// The result of task `id`, which is done, without waiting.
 fn sys_join_done[T](id:Int)->T{
@@ -3314,13 +3441,52 @@ task.sys_host_wait(d)
 pub fn sys_shutdown(){
 var st=task.sys_state()
 let inside=st.active[st.current[task.sys_worker()]]
+let bad=not inside and task.sys_host_err(st)
 task.sys_put(own st)
+if bad{
+// (an `err` of a task of `start` would go with the scheduler)
+task.sys_fail(task.LOST_ERR)
+}
 if not inside{
-task.sys_end()
+task.sys_end(true)
 }
 }
-/// Stops the scheduler and releases it.
-fn sys_end(){
+const LOST_ERR="a task or job started outside a scope returned `err` and nobody took its result: `join` or `poll` it and handle the result, or give it up with `detach`"
+/// Whether a task of `start` answered `err` and nobody took it, cancelled it or detached it.
+fn sys_host_err(st:task.Sched)->Bool{
+if st.host_scope<0{
+return false
+}
+var t=st.oldest[st.host_scope]
+while t>=0{
+if st.trap[t]==-1 and not st.joined[t]and not st.discarded[t]and not st.cancelled[t]{
+return true
+}
+t=st.sibling[t]
+}
+false
+}
+/// The end of `main` and of a test (the compiler puts the call before each return, in a program that starts something with a `Res` result outside a scope,
+/// or detaches a thread): an `err` nobody took fails the program, unless it answers `err` itself (`answers_err`). A job that still runs is not waited for. A page's `main` returns while its tasks go on: nothing is asked there.
+fn sys_exit_check(answers_err:Bool){
+if task.sys_hosted()>0 or task.sys_global()==0{
+return
+}
+task.sys_reap_ended()
+var st=task.sys_state_raw()
+let bad=not answers_err and(task.sys_host_err(st)or st.errs.any(|t|t.load()==0))
+if not st.active[0]and st.open.is_empty()and st.first.is_empty(){
+// No scheduler runs: the word only held the notes of the jobs.
+task.sys_put_word(0)
+}else{
+task.sys_put_idle(own st)
+}
+if bad{
+task.sys_fail(task.LOST_ERR)
+}
+}
+/// Stops the scheduler and releases it. With `more` the program goes on (`sys_shutdown`): what is noted about jobs is kept, as their handles live.
+fn sys_end(more:Bool){
 var st=task.sys_state()
 st.stopping=true
 task.sys_put(own st)
@@ -3378,7 +3544,14 @@ release(w2,task.Turn.Step)
 }
 }
 // The word is let go: once threads have run, taking it is a lock, and one never put back hangs whoever takes it next.
+if more and(left.errs.len()>0 or left.gone.len()>0){
+var kept=task.sys_fresh()
+kept.errs=left.errs
+kept.gone=left.gone
+task.sys_put_word(task.sys_box(kept))
+}else{
 task.sys_put_word(0)
+}
 }
 /// The page drives the scheduler (`std.web` is linked): `sys_run_main` starts `main` as a task and returns after
 /// the first drive. The page calls `host_drive` after every call into the module and waits for the time it

@@ -8381,17 +8381,8 @@ self.lower_test(t,self.ck.cx.items[i].span.lo,self.ck.cx.items[i].attrs)
 _=>{}
 }
 }
-var again=true
-while again{
-while not self.queue.is_empty()and self.too_deep_at<0{
-match self.queue.pop(){
-some(q)=>self.lower_instance(q.0,q.1)
-none=>{}
-}
-}
-// The dispatch functions of the `dyn` types, once the types they switch over are known (a body may make more).
-again=self.dyn_bodies()and self.too_deep_at<0
-}
+self.lower_requested()
+self.exit_checks()
 self.dyn_finish()
 for h in self.marks{
 var hf=self.funcs[h.0]
@@ -8403,6 +8394,143 @@ self.funcs=coro.strip_pads(self.funcs,mut skipped)
 self.skipped=skipped
 for i in 0..self.funcs.len(){
 self.funcs[i].remove_unreachable()
+}
+}
+fn lower_requested(mut self){
+var again=true
+while again{
+while not self.queue.is_empty()and self.too_deep_at<0{
+match self.queue.pop(){
+some(q)=>self.lower_instance(q.0,q.1)
+none=>{}
+}
+}
+// The dispatch functions of the `dyn` types, once the types they switch over are known (a body may make more).
+again=self.dyn_bodies()and self.too_deep_at<0
+}
+}
+// Whether the program starts a task or a job outside a scope whose result is a `Res` (the end of the program then has something to ask,
+// `task.sys_exit_check`), and whether it detaches one. Known by the instances made, so no other program carries the calls.
+fn starts_unscoped(self)->(Bool,Bool){
+var starts=false
+var detaches=false
+for key in self.inst_keys.values(){
+let gives_res=key.subst.any(|p|p.0=="T"and match p.1{
+TAdt(1,_)=>true
+_=>false
+})
+match key.f{
+FItem(i)=>{
+match self.ck.cx.items[i].kind{
+Fn(f)=>{
+if gives_res and(f.name.name=="task.start"or f.name.name=="task.spawn_thread"){
+starts=true
+}
+}
+_=>{}
+}
+}
+FImpl(ii,name)=>{
+if(gives_res and name=="submit")or name=="detach"{
+let item=self.ck.cx.items[self.ck.cx.impls[ii].item]
+if item.origin==some("task"){
+if name=="detach"{
+detaches=true
+}else{
+starts=true
+}
+}
+}
+}
+_=>{}
+}
+}
+(starts,detaches)
+}
+// The function of the library named `name`, asked for (-1: the program does not link it).
+fn library_fn(mut self,name:Str)->Int{
+for i in 0..self.ck.cx.items.len(){
+match self.ck.cx.items[i].kind{
+Fn(f)=>{
+if f.name.name==name{
+return self.request(FnRef.FItem(i),Map.new())
+}
+}
+_=>{}
+}
+}
+-1
+}
+// Puts the call of `task.sys_exit_check` before each return of `main` and of each test: an `err` of a task or a job outside every scope that nobody
+// took fails there, unless `main` returns an `err` itself. A program that detaches has `task.sys_reap_ended` called by `spawn_thread` first, so
+// that the threads of detached jobs do not keep their places.
+fn exit_checks(mut self){
+let uses=self.starts_unscoped()
+if self.too_deep_at>=0 or not uses.0 and not uses.1{
+return
+}
+let call=self.library_fn("task.sys_exit_check")
+let reap=if uses.1{self.library_fn("task.sys_reap_ended")}else{-1}
+if call<0{
+return
+}
+self.lower_requested()
+if reap>=0{
+for e in self.inst_keys.entries(){
+let starter=match e.1.f{
+FItem(i)=>match self.ck.cx.items[i].kind{
+Fn(f)=>f.name.name=="task.spawn_thread"
+_=>false
+}
+_=>false
+}
+if starter{
+var f=self.funcs[e.0]
+let v=f.values.len()
+f.values.push(sir.ValueData{ty:types.Ty.TUnit,def:sir.ValueDef.DInst(sir.Inst.ICall(reap,[])),at:0})
+f.blocks[0].insts=[v]+f.blocks[0].insts
+self.funcs.set(e.0,f)
+}
+}
+}
+var ends:List[Int]=[]
+for i in 0..self.ck.cx.items.len(){
+let item=self.ck.cx.items[i]
+match item.kind{
+Fn(f)=>{
+if f.name.name=="main"and item.origin.is_none()and f.body.is_some()and f.generics.is_empty(){
+ends.push(self.request(FnRef.FItem(i),Map.new()))
+}
+}
+_=>{}
+}
+}
+for t in self.tests{
+if not t.is_bench{
+ends.push(t.fid)
+}
+}
+for id in ends{
+var f=self.funcs[id]
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(TReturn(v))=>{
+let bad=match f.values[v].ty{
+// (`err` is the second variant of `Res`, the second enum of the prelude.)
+TAdt(1,_)=>{
+let int=types.Ty.TInt(types.IntTy.I64)
+let tag=put_last(mut f,b,sir.Inst.ITag(v),int,f.values[v].at)
+let one=put_last(mut f,b,sir.Inst.IConst(sir.Const.KInt(1)),int,f.values[v].at)
+put_last(mut f,b,sir.Inst.IBin(sir.SBin.Eq,tag,one),types.Ty.TBool,f.values[v].at)
+}
+_=>put_last(mut f,b,sir.Inst.IConst(sir.Const.KBool(false)),types.Ty.TBool,f.values[v].at)
+}
+let _c=put_last(mut f,b,sir.Inst.ICall(call,[bad]),types.Ty.TUnit,f.values[v].at)
+}
+_=>{}
+}
+}
+self.funcs.set(id,f)
 }
 }
 fn lower_test(mut self,t:ast.TestDecl,pos:Int,attrs:List[ast.Attr]){
@@ -8465,6 +8593,13 @@ _=>{}
 }
 self.tests.push(TestInfo{name:t.name,fid:id,is_prop:t.is_prop,is_bench:t.is_bench,is_fuzz:t.is_fuzz,params:names,pos:pos,sim_once:sim_once,sim_clean:sim_clean,sim_off:sim_off,snapshot:snapshot})
 }
+}
+// One more instruction at the end of block `b`.
+fn put_last(mut f:sir.Func,b:Int,inst:sir.Inst,t:types.Ty,at:Int)->Int{
+let v=f.values.len()
+f.values.push(sir.ValueData{ty:t,def:sir.ValueDef.DInst(inst),at:at})
+f.blocks[b].insts.push(v)
+v
 }
 /// The lowered program of a file, with reference counting when asked, and the type context it uses.
 pub fn program(src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int)->Res[(List[sir.Func],tyctx.Cx),Str]!fs{

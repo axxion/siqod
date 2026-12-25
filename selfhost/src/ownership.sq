@@ -77,6 +77,9 @@ handles:Map[Int,ast.Span]
 added:Map[Int,Bool]
 taken:Map[Int,Bool]
 adding:Map[Int,Bool]
+// Those of `handles` whose task runs outside every scope (`E0544`: nothing waits for it, so nothing traps for its `err` before the program ends), with
+// where a `.detach()` would go (-1: nowhere, as in the argument of a `push`).
+unscoped:Map[Int,Int]
 // The `let` locals whose value was made with nothing of a scope in it, with the `mark` of the scope it was so for (`free`).
 free_locals:Map[Int,Int]
 // Whether the body of a scope being checked hands out, by `return` or `?`, something of the scope; and what the last body did.
@@ -392,6 +395,14 @@ return true
 ts.any(|x|lost_res(cx,x))
 }
 _=>false
+}
+}
+// Where `.detach()` goes after `e` (-1: `e` is not a call or a name, so it would need more than that).
+fn fix_place(e:ast.Expr)->Int{
+match e.kind{
+Call{..}=>e.span.hi
+Ident(_)=>e.span.hi
+_=>-1
 }
 }
 // Whether a value of `t` is a `Res`, or a container or tuple of one.
@@ -863,15 +874,20 @@ _=>{}
 }
 }
 match s.kind{
-Let{pat,init,..}=>{
+Let{pat,init,ty,..}=>{
 self.expr(init)
 self.declare_pat(pat)
 match pat.kind{
+Wild=>{
+if not self.second_walk and self.unscoped_res(init){
+self.lost_error(init.span,"`let _` drops the handle of this job",if ty.is_none(){fix_place(init)}else{-1})
+}
+}
 Bind(id)=>{
 match self.local(id.span.lo){
 some(l)=>{
 self.note_tied(l,init)
-self.note_handles(l,id.span,init)
+self.note_handles(l,id.span,init,ty.is_none())
 // The outermost scope for which the value is free: it is then free for every scope inside that one too.
 for mark in self.scopes{
 if not self.is_sink(init)and self.free(init,mark){
@@ -886,13 +902,13 @@ none=>{}
 _=>self.note_pat(pat,init)
 }
 }
-Var{name,init,..}=>{
+Var{name,init,ty,..}=>{
 self.expr(init)
 self.declare(name.span)
 match self.local(name.span.lo){
 some(l)=>{
 self.note_tied(l,init)
-self.note_handles(l,name.span,init)
+self.note_handles(l,name.span,init,ty.is_none())
 }
 none=>{}
 }
@@ -1090,7 +1106,9 @@ none=>{}
 }
 Call{callee,args}=>{
 // The handle of a task whose result holds a `Res`, thrown away: the `err` it answers with is never seen.
-if not self.second_walk and self.is_dropped(e)and not self.is_scope_call(callee)and self.loses_res(e){
+if not self.second_walk and self.is_dropped(e)and not self.is_scope_call(callee)and self.unscoped_res(e){
+self.lost_error(e.span,"the handle of this job is dropped",e.span.hi)
+}else if not self.second_walk and self.is_dropped(e)and not self.is_scope_call(callee)and self.loses_res(e){
 self.lost_warning(e.span,"the handle of this task is dropped")
 }
 // The arguments that are run as the body of a scope, by the call itself or by the function called.
@@ -1448,6 +1466,14 @@ match callee.kind{
 Field{base,name}=>{
 if["push","insert","len","is_empty","clear"].contains(name.name){
 let _a=self.adding.insert(base.span.lo,true)
+match self.local(base.span.lo){
+some(l)=>{
+if args.any(|a|self.unscoped_res(a.expr)){
+let _u=self.unscoped.insert(l,-1)
+}
+}
+none=>{}
+}
 }
 }
 _=>{}
@@ -2072,10 +2098,42 @@ some(t)=>lost_res(self.cx,t)
 none=>false
 }
 }
-fn note_handles(mut self,l:Int,span:ast.Span,value:ast.Expr){
+// Whether `e` is the handle of a task or a job outside every scope whose result holds a `Res`: a thread or a job of a pool by its type, a task by the call
+// of `task.start` (the type of its handle is the one of a scope's task).
+fn unscoped_res(self,e:ast.Expr)->Bool{
+match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
+some(TAdt(id,ts))=>{
+let n=self.cx.adts[id].name
+if not ts.any(|x|holds_res(x)){
+return false
+}
+if n=="task.Thread"or n=="task.Job"{
+return true
+}
+n=="task.Handle"and match e.kind{
+Call{callee,..}=>self.called(callee)=="task.start"
+_=>false
+}
+}
+_=>false
+}
+}
+// `untyped`: the declaration names no type, so `.detach()` after the value (which makes it `()`) still fits.
+fn note_handles(mut self,l:Int,span:ast.Span,value:ast.Expr,untyped:Bool){
 if self.loses_res(value){
 let _p=self.handles.insert(l,span)
+if self.unscoped_res(value){
+let _u=self.unscoped.insert(l,if untyped{fix_place(value)}else{-1})
 }
+}
+}
+fn lost_error(mut self,span:ast.Span,what:Str,at:Int){
+var d=diag.error("E0544",span.lo,span.hi,"{what}, and its `Res` with it: an `err` would be lost")
+d.note("no scope waits for it: take the result (`join`, `poll`) and handle it, or give it up with `.detach()`")
+if at>=0{
+d.guess_fix(at,at,".detach()")
+}
+self.found.push(d)
 }
 fn lost_warning(mut self,span:ast.Span,what:Str){
 var d=diag.warning("W0023",span.lo,span.hi,"{what}, and the `Res` of the task with it: an `err` would go unnoticed")
@@ -2086,13 +2144,18 @@ self.found.push(d)
 fn unjoined(mut self){
 for l in self.handles.keys(){
 if not self.taken.contains(l){
-self.lost_warning(self.handles.get(l).unwrap(),"what is kept here is never joined")
+let span=self.handles.get(l).unwrap()
+match self.unscoped.get(l){
+some(at)=>self.lost_error(span,"what is kept here is never joined",at)
+none=>self.lost_warning(span,"what is kept here is never joined")
+}
 }
 }
 self.handles=Map.new()
 self.added=Map.new()
 self.taken=Map.new()
 self.adding=Map.new()
+self.unscoped=Map.new()
 }
 // A scope or a task started outside one is seen at the call that names it: a `let` or an argument that holds the function hides it.
 fn note_scope_value(mut self,e:ast.Expr){
@@ -2411,7 +2474,7 @@ self.unjoined()
 /// The findings of ownership checking over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
 let tables=adt_tables(ck.cx)
-var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,tables:tables,crossing:[],next_crossing:false,unsent:[],loose_caps:[],loose_closures:Map.new(),loose_locals:Map.new(),second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new(),reaches:Map.new(),called_names:Map.new(),handles:Map.new(),added:Map.new(),taken:Map.new(),adding:Map.new(),sums:summaries.new(ck)}
+var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,tables:tables,crossing:[],next_crossing:false,unsent:[],loose_caps:[],loose_closures:Map.new(),loose_locals:Map.new(),second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new(),reaches:Map.new(),called_names:Map.new(),handles:Map.new(),added:Map.new(),taken:Map.new(),adding:Map.new(),unscoped:Map.new(),sums:summaries.new(ck)}
 for i in 0..nuser{
 match ck.cx.items[i].kind{
 Fn(f)=>c.func(f)
