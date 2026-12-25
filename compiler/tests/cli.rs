@@ -30,8 +30,9 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).replace("\r\n", "\n")
 }
 
+/// A program of the repository that hangs fails its test instead of the suite (`common::output_within`, `SIQ_TEST_LIMIT`).
 fn finish(mut cmd: Command) -> Out {
-    let o = cmd.output().unwrap();
+    let o = common::output_within(&mut cmd).unwrap();
     Out { stdout: text(&o.stdout), stderr: text(&o.stderr), status: o.status.code().unwrap_or(-1) }
 }
 
