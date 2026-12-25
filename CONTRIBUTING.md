@@ -33,7 +33,7 @@ python compiler/tests/tools/run_all.py --jobs 3 cli spec   # these two only; few
 python compiler/tests/tools/run_all.py --list              # the name of every test it runs, without running any
 ```
 
-It runs the same tests as `cargo test --release` and prints what each binary passed, failed and ignored; the logs are in `compiler/target/run_all/`. It needs Python 3 and nothing else. A test that asserts on a duration belongs in a binary that is in the runner's `SERIAL` list, and a test writes only into its own scratch directory: several binaries run side by side.
+It runs the same tests as `cargo test --release` and prints what each binary passed, failed and ignored; the logs are in `compiler/target/run_all/`. It needs Python 3 and nothing else. A test that asserts on a duration, or records an order that depends on scheduling, belongs in a binary that is in the runner's `SERIAL` list, and a test writes only into its own scratch directory: several binaries run side by side.
 
 The same `cargo` commands work on Windows (PowerShell), Linux and macOS. Tests that need something the machine does not have (a GPU, QEMU, a phone, a Mac) skip with a message. Scratch directories go to the system temporary directory, or to `SIQOD_TEST_TMP`. Outputs are compared with recordings in `compiler/tests/expect`; `SIQ_BLESS=1` rewrites a recording, and an update is a decision: read the diff.
 

@@ -30,8 +30,9 @@ from pathlib import Path
 COMPILER = Path(__file__).resolve().parents[2]
 LOGS = COMPILER / "target" / "run_all"
 
-# Binaries with a test that asserts how long something takes, or how one time compares with another: run alone, after the rest.
-SERIAL = ["bench", "bytes_speed", "intervals_scale", "native", "task"]
+# Binaries with a test that asserts how long something takes, or how one time compares with another, or whose recorded output depends on
+# when threads and sockets get their turn (contain, h2: red beside others, green alone): run alone, after the rest.
+SERIAL = ["bench", "bytes_speed", "contain", "h2", "intervals_scale", "native", "task"]
 
 # The order of the first run on a machine (a later run goes by the times of the one before).
 LONG = ["open_member_bounds", "robust", "fuzz_native", "core_agree", "regcheck", "native_test", "cli", "mcp"]
