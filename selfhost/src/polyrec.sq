@@ -1,0 +1,395 @@
+// Polymorphic recursion that never ends (`E0114`): generic functions that call each other and give one of them a larger type each time round
+// (`f([x])` inside `f[T]`, or `a` calls `b([x])` and `b` calls `a`), so that the instances a build makes have no end. A build refuses it when an
+// instance gets too large; this says the same in `check`. The graph is over type PARAMETERS, not functions: a node is (function, parameter), and a
+// call adds an edge from each parameter of the caller that the type given to the callee holds, marked when the parameter is only a part of that
+// type. A cycle through a marked edge is the error. So `f[A, B]` calling `f[B, A]`, or `f[Int, List[A]]`, stays accepted. Only the calls that a
+// function without type parameters (or a test, a constant) leads to count, as a build makes instances for those alone. Followed: named functions
+// and methods of an `impl`. Not followed (the build's limits stand for them): trait methods of a generic receiver, `dyn`, derived functions.
+use pkg.ast
+use pkg.diag
+use pkg.resolver
+use pkg.typeck
+use pkg.types
+// A call of a function with type parameters, as the body of another says it.
+struct CallTo{
+to:Str
+// The type parameters of the callee with the type each is given.
+given:List[(Str,types.Ty)]
+lo:Int
+hi:Int
+}
+struct Node{
+name:Str
+params:List[Str]
+calls:List[CallTo]
+}
+struct Edge{
+to:Str
+grows:Bool
+lo:Int
+hi:Int
+caller:Str
+callee:Str
+param:Str
+}
+/// The findings over the first `nuser` items of the program.
+pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+var nodes:Map[Str,Node]=Map.new()
+var roots:List[Str]=[]
+var any_generic=false
+for i in 0..nuser{
+if ast.item_pkg(ck.cx.items[i])=="std"{
+continue
+}
+match ck.cx.items[i].kind{
+Fn(f)=>{
+let key="I{i}"
+let params=type_params(f.generics)
+if params.is_empty(){
+roots.push(key)
+}else{
+any_generic=true
+}
+let _p=nodes.insert(key,Node{name:f.name.name,params:params,calls:fn_calls(ck,f)})
+}
+Impl(im)=>{
+let outer=type_params(im.generics)
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+var params=outer
+for p in type_params(f.generics){
+params.push(p)
+}
+let k=impl_of(ck,i)
+let key="M{k}.{f.name.name}"
+if params.is_empty(){
+roots.push(key)
+}else{
+any_generic=true
+}
+let _p=nodes.insert(key,Node{name:f.name.name,params:params,calls:fn_calls(ck,f)})
+}
+_=>{}
+}
+}
+}
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>{
+let key="T{i}.{f.name.name}"
+roots.push(key)
+let _p=nodes.insert(key,Node{name:f.name.name,params:[],calls:fn_calls(ck,f)})
+}
+_=>{}
+}
+}
+}
+Test(t)=>{
+let key="B{i}"
+roots.push(key)
+let _p=nodes.insert(key,Node{name:"test",params:[],calls:calls_of(ck,t.body)})
+}
+_=>{}
+}
+}
+if not any_generic{
+return[]
+}
+// The functions that a build would make an instance of.
+var reached:Set[Str]=Set.new()
+var todo=roots
+while not todo.is_empty(){
+let k=todo.pop().unwrap()
+if reached.contains(k){
+continue
+}
+reached.insert(k)
+match nodes.get(k){
+some(n)=>{
+for c in n.calls{
+todo.push(c.to)
+}
+}
+none=>{}
+}
+}
+var edges:Map[Str,List[Edge]]=Map.new()
+var marked:List[(Str,Edge)]=[]
+for k in nodes.keys(){
+if not reached.contains(k){
+continue
+}
+let from=nodes.get(k).unwrap()
+if from.params.is_empty(){
+continue
+}
+for c in from.calls{
+let to=match nodes.get(c.to){
+some(n)=>n
+none=>continue
+}
+for g in c.given{
+if not to.params.contains(g.0){
+continue
+}
+for p in from.params{
+if not holds(g.1,p){
+continue
+}
+let grows=g.1!=types.Ty.TParam(p)
+let src="{k} {p}"
+let e=Edge{to:"{c.to} {g.0}",grows:grows,lo:c.lo,hi:c.hi,caller:from.name,callee:to.name,param:g.0}
+var out=edges.get(src).unwrap_or([])
+out.push(e)
+let _p=edges.insert(src,out)
+if grows{
+marked.push((src,e))
+}
+}
+}
+}
+}
+var first:Opt[Edge]=none
+for m in marked{
+if leads(edges,m.1.to,m.0)and(match first{
+some(f)=>m.1.lo<f.lo
+none=>true
+}){
+first=some(m.1)
+}
+}
+match first{
+some(e)=>{
+let back=if e.caller==e.callee{"`{e.callee}` calls itself"}else{"`{e.callee}` calls back to `{e.caller}`"}
+var d=diag.error("E0114",e.lo,e.hi,"this call gives `{e.callee}` a larger type for `{e.param}` than `{e.caller}` has, and {back}: the instances of these generic functions have no end")
+d.note("pass the type on as it is, or keep the growing data in values of one type (a `List`, an enum) instead of in the type parameter")
+[d]
+}
+none=>[]
+}
+}
+// Whether `to` can be reached from `from`.
+fn leads(edges:Map[Str,List[Edge]],from:Str,to:Str)->Bool{
+var seen:Set[Str]=Set.new()
+var todo=[from]
+while not todo.is_empty(){
+let k=todo.pop().unwrap()
+if k==to{
+return true
+}
+if seen.contains(k){
+continue
+}
+seen.insert(k)
+for e in edges.get(k).unwrap_or([]){
+todo.push(e.to)
+}
+}
+false
+}
+fn type_params(gs:List[ast.GenericParam])->List[Str]{
+gs.filter(|g|not g.is_const).map(|g|g.name.name)
+}
+fn impl_of(ck:typeck.Ck,item:Int)->Int{
+for k in 0..ck.cx.impls.len(){
+if ck.cx.impls[k].item==item{
+return k
+}
+}
+-1
+}
+// Whether the type mentions the type parameter `p`.
+fn holds(t:types.Ty,p:Str)->Bool{
+match t{
+TParam(n)=>n==p
+TTuple(ts)=>ts.any(|x|holds(x,p))
+TAdt(_,ts)=>ts.any(|x|holds(x,p))
+TBuiltin(_,ts)=>ts.any(|x|holds(x,p))
+TFn(ps,r,_)=>ps.any(|x|holds(x,p))or holds(r,p)
+_=>false
+}
+}
+// Bind the parameters in `pat` by structure; the first binding wins (as the lowering binds them).
+fn bind(pat:types.Ty,conc:types.Ty,mut out:Map[Str,types.Ty]){
+match pat{
+TParam(n)=>{
+if not out.contains(n){
+let _p=out.insert(n,conc)
+}
+}
+TTuple(a)=>{
+match conc{
+TTuple(b)=>bind_all(a,b,mut out)
+_=>{}
+}
+}
+TAdt(_,a)=>{
+match conc{
+TAdt(_,b)=>bind_all(a,b,mut out)
+_=>{}
+}
+}
+TBuiltin(_,a)=>{
+match conc{
+TBuiltin(_,b)=>bind_all(a,b,mut out)
+_=>{}
+}
+}
+TFn(a,r,_)=>{
+match conc{
+TFn(b,s,_)=>{
+bind_all(a,b,mut out)
+bind(r,s,mut out)
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+fn bind_all(a:List[types.Ty],b:List[types.Ty],mut out:Map[Str,types.Ty]){
+let n=if a.len()<b.len(){a.len()}else{b.len()}
+for i in 0..n{
+bind(types.unmut(a[i]),types.unmut(b[i]),mut out)
+}
+}
+fn type_at(ck:typeck.Ck,span:ast.Span)->Opt[types.Ty]{
+ck.expr_types.get(typeck.key(span.lo,span.hi))
+}
+// The function item a name (or `module.name`) stands for, with where the name is.
+fn fn_item(ck:typeck.Ck,e:ast.Expr)->Opt[(Int,ast.FnDecl)]{
+let at=match e.kind{
+Ident(_)=>e.span.lo
+Field{name,..}=>name.span.lo
+_=>return none
+}
+match ck.uses.get(at){
+some(Item(i))=>{
+match ck.cx.items[i].kind{
+Fn(f)=>some((i,f))
+_=>none
+}
+}
+_=>none
+}
+}
+fn pairs(map:Map[Str,types.Ty])->List[(Str,types.Ty)]{
+map.keys().sorted().map(|k|(k,map.get(k).unwrap()))
+}
+// The call of a generic function that a name of a function is: its parameters from the type it is used with.
+fn reference(ck:typeck.Ck,e:ast.Expr,explicit:List[ast.Expr])->Opt[CallTo]{
+let found=fn_item(ck,e)?
+let sig=ck.cx.fns.get(found.1.name.name)?
+var map:Map[Str,types.Ty]=Map.new()
+for i in 0..explicit.len(){
+if i<sig.generics.len(){
+match type_at(ck,explicit[i].span){
+some(t)=>{
+let _p=map.insert(sig.generics[i].name,t)
+}
+none=>{}
+}
+}
+}
+match type_at(ck,e.span){
+some(TFn(params,ret,_))=>{
+let n=if sig.params.len()<params.len(){sig.params.len()}else{params.len()}
+for i in 0..n{
+bind(sig.params[i].ty,types.unmut(params[i]),mut map)
+}
+bind(sig.ret,ret,mut map)
+}
+_=>{}
+}
+some(CallTo{to:"I{found.0}",given:pairs(map),lo:e.span.lo,hi:e.span.hi})
+}
+// A call of a method of an `impl`.
+fn method_call(ck:typeck.Ck,callee:ast.Expr)->Opt[CallTo]{
+let target=ck.method_targets.get(typeck.key(callee.span.lo,callee.span.hi))?
+let i=match target.origin{
+OImpl(i)=>i
+OTrait(_)=>return none
+}
+let im=ck.cx.impls[i]
+var map:Map[Str,types.Ty]=Map.new()
+match callee.kind{
+Field{base,..}=>{
+match type_at(ck,base.span){
+some(t)=>bind(im.target,t,mut map)
+none=>{}
+}
+}
+_=>{}
+}
+match type_at(ck,callee.span){
+some(TFn(params,ret,_))=>{
+for m in im.methods{
+if m.name==target.name{
+let n=if m.params.len()<params.len(){m.params.len()}else{params.len()}
+for k in 0..n{
+bind(m.params[k].ty,types.unmut(params[k]),mut map)
+}
+bind(m.ret,ret,mut map)
+}
+}
+}
+_=>{}
+}
+let _r=map.remove("Self")
+some(CallTo{to:"M{i}.{target.name}",given:pairs(map),lo:callee.span.lo,hi:callee.span.hi})
+}
+fn fn_calls(ck:typeck.Ck,f:ast.FnDecl)->List[CallTo]{
+match f.body{
+some(b)=>calls_of(ck,b)
+none=>[]
+}
+}
+fn calls_of(ck:typeck.Ck,body:ast.Block)->List[CallTo]{
+var out:List[CallTo]=[]
+// The names that stand under `f[T]`: the type arguments are read there.
+var done:Set[Int]=Set.new()
+for e in ast.walk_block(body,[]){
+match e.kind{
+Index{base,args}=>{
+match reference(ck,base,args){
+some(c)=>{
+out.push(c)
+done.insert(base.span.lo)
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+for e in ast.walk_block(body,[]){
+match e.kind{
+Call{callee,..}=>{
+match method_call(ck,callee){
+some(c)=>out.push(c)
+none=>{}
+}
+}
+Ident(_)=>{
+if not done.contains(e.span.lo){
+match reference(ck,e,[]){
+some(c)=>out.push(c)
+none=>{}
+}
+}
+}
+Field{..}=>{
+if not done.contains(e.span.lo){
+match reference(ck,e,[]){
+some(c)=>out.push(c)
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+out
+}

@@ -25,6 +25,7 @@ use pkg.nakedasm
 use pkg.noalloc
 use pkg.opt
 use pkg.parser
+use pkg.polyrec
 use pkg.profmode
 use pkg.rc
 use pkg.rename
@@ -319,9 +320,12 @@ const MAX_TYPE_LEVELS=160
 /// The longest key an instance is written with. A type that holds the parameter twice (`(T, T)`) doubles with every step and is far larger
 /// than memory long before it is `MAX_TYPE_LEVELS` deep.
 const MAX_TYPE_TEXT=65536
+/// The most instances of one function. A recursion with two calls that each grow the type (`f(some(x))` and `f([x])`) doubles their number at
+/// every level, and one that grows a function type stays shallow: neither reaches the limits above before memory is short.
+const MAX_INSTANCES=4000
 /// The refusal of a program whose instances do not end (E0114), at the place that asked for the first one that is too deep.
 fn too_deep_error(at:Int)->diag.Diag{
-diag.error("E0114",at,at+1,"this generic function or type is instantiated with ever larger types (more than {MAX_TYPE_LEVELS} levels deep, or a type of over {MAX_TYPE_TEXT} characters): a call that gives a function a larger type than it has itself, as `f[(T, T)]` inside `f[T]`, or a field `Nest[(T, T)]` inside `Nest[T]` that is compared, hashed or shown, makes an endless chain of instances")
+diag.error("E0114",at,at+1,"this generic function or type is instantiated with ever larger types (more than {MAX_TYPE_LEVELS} levels deep, a type of over {MAX_TYPE_TEXT} characters, or more than {MAX_INSTANCES} instances of one function): a call that gives a function a larger type than it has itself, as `f[(T, T)]` inside `f[T]`, or a field `Nest[(T, T)]` inside `Nest[T]` that is compared, hashed or shown, makes an endless chain of instances")
 }
 fn sort_subst(m:Map[Str,types.Ty])->List[(Str,types.Ty)]{
 var names=m.keys().sorted()
@@ -875,10 +879,27 @@ self.funcs.push(sir.new_func(name,[],types.Ty.TUnit,[]))
 self.funcs.len()-1
 }
 // Whether the key of an instance, or of a type a derived function is made for, says that the types grow without end; where is kept for E0114.
+// Once one does, the program is refused and nothing more is made.
 fn endless(mut self,key:Str)->Bool{
+if self.too_deep_at>=0{
+return true
+}
 if key.byte_len()<=MAX_TYPE_TEXT and type_levels(key)<=MAX_TYPE_LEVELS{
 return false
 }
+self.refuse()
+}
+// Whether this is one instance too many of its function.
+fn crowded(mut self,f:FnRef)->Bool{
+let name="*{fn_ref_key(f)}"
+let n=self.inst_counts.get(name).unwrap_or(0)+1
+let _c=self.inst_counts.insert(name,n)
+if n<=MAX_INSTANCES{
+return false
+}
+self.refuse()
+}
+fn refuse(mut self)->Bool{
 if self.too_deep_at<0{
 self.too_deep_at=self.fs.f.pos
 }
@@ -929,7 +950,7 @@ return id
 }
 // `f[List[T]]` inside `f[T]` asks for an instance of a larger type for each one it makes: stop at the first that is too large, as a call
 // to an empty function, and the program is refused when the queue is empty (E0114).
-if self.endless(text){
+if self.endless(text)or self.crowded(f){
 return id
 }
 self.queue.push((id,key))
@@ -8048,14 +8069,14 @@ _=>{}
 }
 var again=true
 while again{
-while not self.queue.is_empty(){
+while not self.queue.is_empty()and self.too_deep_at<0{
 match self.queue.pop(){
 some(q)=>self.lower_instance(q.0,q.1)
 none=>{}
 }
 }
 // The dispatch functions of the `dyn` types, once the types they switch over are known (a body may make more).
-again=self.dyn_bodies()
+again=self.dyn_bodies()and self.too_deep_at<0
 }
 self.dyn_finish()
 for h in self.marks{
@@ -8353,6 +8374,9 @@ for f in lostwrite.check(ck,items.len()){
 all.push(f)
 }
 for f in sleepwarn.check(ck,items.len(),performed.waits){
+all.push(f)
+}
+for f in polyrec.check(ck,items.len()){
 all.push(f)
 }
 for f in shader.check(ck,items.len()){
