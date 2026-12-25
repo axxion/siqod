@@ -573,6 +573,27 @@ let _=self.impl_target_map.insert(mkey,id)
 core_ir.CallTarget.CImplMethod(id)
 }
 
+fn fs_impls(self,tr:Str,method_name:Str)->List[Str]{
+var out:List[Str]=[]
+for i in self.ck.cx.impls_of_trait(tr){
+let item=self.ck.cx.items[self.ck.cx.impls[i].item]
+match item.kind{
+Impl(im)=>{
+for m in im.items{
+match m.kind{
+Fn(f)=>if f.name.name==method_name and f.effects.any(|e|e.name=="fs"or e.name=="io")and not out.contains(item_owner(item)){
+out.push(item_owner(item))
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+out
+}
+
 fn intern_trait_target(mut self,tr:Str,method_name:Str)->core_ir.CallTarget{
 let tkey="{tr}.{method_name}"
 match self.trait_target_map.get(tkey){
@@ -619,6 +640,7 @@ ret_ty:ret_ty,
 is_scope_exit:tr=="Scope"and method_name=="exit",
 has_fn_param:param_tys.any(|t|ty_is_fn_or_param(t)),
 fs_half:half,
+fs_pkgs:self.fs_impls(tr,method_name),
 })
 let _=self.trait_target_map.insert(tkey,id)
 core_ir.CallTarget.CTraitMethod(id)
@@ -901,6 +923,15 @@ push_flat(mut out,cinit)
 }
 Assign{op,place,value}=>{
 let _=_touch_assignop(op)
+if keep{
+match place.kind{
+TupleLit(places)=>{
+self.assign_tuple(places,value,s.span,mut out)
+return
+}
+_=>{}
+}
+}
 let cplace=self.lower_expr(place)
 let cval=self.lower_expr(value)
 if keep{
@@ -950,6 +981,65 @@ ExprStmt(e)=>{
 let ce=self.lower_expr(e)
 if keep{ if not is_pure_lit(ce)or self.has_flows{ out.push(ce) } }else{ push_flat(mut out,ce) }
 }
+}
+}
+
+// `(a, b) = (x, y)`: each part goes into its place where both sides are written as tuples; else the locals get a part of one
+// value, which nothing follows (`*`), and the value goes to a place that is not known.
+fn assign_tuple(mut self,places:List[ast.Expr],value:ast.Expr,at:ast.Span,mut out:List[core_ir.CoreExpr]){
+match value.kind{
+TupleLit(es)=>if es.len()==places.len(){
+for k in 0..places.len(){
+match places[k].kind{
+TupleLit(inner)=>self.assign_tuple(inner,es[k],at,mut out)
+_=>{
+let cval=self.lower_expr(es[k])
+match self.local_of(places[k]){
+some(l)=>out.push(self.mk(core_ir.CoreExprKind.CLet{local_id:l.0,name:l.1,init:cval,is_assign:true,is_typed:false,is_fixed:false},types.Ty.TUnit,at.lo,at.hi))
+none=>{
+out.push(self.lower_expr(places[k]))
+let root=self.root_local_id(places[k]).unwrap_or(-1)
+out.push(self.mk(core_ir.CoreExprKind.CLet{local_id:root,name:"",init:cval,is_assign:true,is_typed:false,is_fixed:false},types.Ty.TUnit,at.lo,at.hi))
+}
+}
+}
+}
+}
+return
+}
+_=>{}
+}
+let cval=self.lower_expr(value)
+out.push(self.mk(core_ir.CoreExprKind.CLet{local_id:-1,name:"",init:cval,is_assign:true,is_typed:false,is_fixed:false},types.Ty.TUnit,at.lo,at.hi))
+for p in places{
+self.unfollow(p,at,mut out)
+}
+}
+
+fn unfollow(mut self,place:ast.Expr,at:ast.Span,mut out:List[core_ir.CoreExpr]){
+match place.kind{
+TupleLit(inner)=>{
+for p in inner{
+self.unfollow(p,at,mut out)
+}
+}
+_=>{
+match self.local_of(place){
+some(l)=>out.push(self.mk(core_ir.CoreExprKind.CLet{local_id:l.0,name:"*",init:self.unit_lit,is_assign:true,is_typed:false,is_fixed:false},types.Ty.TUnit,at.lo,at.hi))
+none=>out.push(self.lower_expr(place))
+}
+}
+}
+}
+
+// The local a place names on its own.
+fn local_of(self,place:ast.Expr)->Opt[(Int,Str)]{
+match place.kind{
+Ident(n)=>match self.def_of(place){
+some(Local(l))=>some((l,n))
+_=>none
+}
+_=>none
 }
 }
 
@@ -1200,11 +1290,12 @@ Binary{op,lhs,rhs}=>{
 let _=_touch_binop(op)
 let cl=self.lower_expr(lhs)
 let cr=self.lower_expr(rhs)
-if self.in_with==0{
+// `fs + [f]` is a list of functions of its own, not one of its sides (E0488).
+if self.in_with==0 and not self.has_flows{
 if is_pure_lit(cl){ return cr }
 if is_pure_lit(cr){ return cl }
 }
-let ty=if self.in_with>0{self.expr_ty(e)}else{types.Ty.TUnit}
+let ty=if self.in_with>0 or self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit}
 self.mk_seq([cl,cr],core_ir.SeqKind.SPlain,ty,lo,hi)
 }
 Range{lo:rlo,hi:rhi,..}=>{
@@ -1228,6 +1319,25 @@ self.mk_seq(items,core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
 Call{callee,args}=>self.lower_call(e,callee,args)
 Index{base,args}=>{
 let cb=self.lower_expr(base)
+// An element of a list written in place is one of those written.
+if self.has_flows and args.len()==1 and not self.ck.flows.contains(typeck.key(base.span.lo,base.span.hi)){
+let in_range=match args[0].kind{
+Range{..}=>true
+_=>false
+}
+match cb.kind{
+CSeq{items,kind}=>{
+let written=match kind{
+SList=>true
+_=>false
+}
+if written and not in_range and not items.is_empty(){
+return self.mk(core_ir.CoreExprKind.CSeq{items:[self.lower_expr(args[0])]+items,kind:core_ir.SeqKind.SBranch(1)},self.expr_ty(e),lo,hi)
+}
+}
+_=>{}
+}
+}
 var cargs:List[core_ir.CoreExpr]=[]
 if not is_pure_lit(cb){ cargs.push(cb) }
 for a in args{
@@ -1501,7 +1611,7 @@ body_items.push(self.lower_block(body))
 }
 let setup=self.mk_seq(setup_items,core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
 let cbody=self.mk_seq(body_items,core_ir.SeqKind.STail,types.Ty.TUnit,body.span.lo,body.span.hi)
-self.mk(core_ir.CoreExprKind.CWith{handler:handler,setup:setup,body:cbody},types.Ty.TUnit,lo,hi)
+self.mk(core_ir.CoreExprKind.CWith{handler:handler,setup:setup,body:cbody},if self.need_vars(){self.expr_ty(e)}else{types.Ty.TUnit},lo,hi)
 }
 }
 }

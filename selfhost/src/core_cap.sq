@@ -1,6 +1,7 @@
 // Capability & effect checker written solely over `core_ir.CoreProgram` (no AST, typeck, tyctx, resolver, or effects.sq imports).
 use pkg.asmtext
 use pkg.builtins
+use pkg.contracts
 use pkg.core_ir
 use pkg.diag
 use pkg.manifest
@@ -27,6 +28,8 @@ pub invariants_with_effs:Int, pub dep_violations:Int, pub nonlit_violations:Int
 pub struct CapReport{
 pub found:List[diag.Diag], pub entries:List[CapEntry]
 pub inferred:Map[Str,List[Str]], pub stats:CapStats
+// Where the names of the functions stand that do more than fail or allocate, and of those that wait (`effects.Report`).
+pub impure:Set[Int], pub waits:Set[Int]
 }
 struct Unfaked{
 span:core_ir.Span
@@ -1207,6 +1210,10 @@ for u in w.facts.escaped{ self.facts.escaped.push(u) }
 for o in w.facts.outside{ self.facts.outside.push(o) }
 for d in w.found{ self.found.push(d) }
 for b in w.facts.bounded{ self.facts.bounded.push(b) }
+for h in w.facts.fs_sites{ self.facts.fs_sites.push(h) }
+for h in w.facts.switch_sites{ self.facts.switch_sites.push(h) }
+for c in w.facts.pure_calls{ self.facts.pure_calls.push(c) }
+for c in w.facts.held_calls{ self.facts.held_calls.push(c) }
 }
 }
 
@@ -1479,12 +1486,15 @@ let info=self.prog.trait_targets[id]
 if is_call{
 self.trait_calls+=1
 if not info.eff_params.is_empty(){ self.trait_unknown+=1 }
-if info.is_scope_exit{ self.found.push(diag.error("E0524",sp.lo,sp.hi,"`exit` called through trait `Scope`: effects of the impl would not be seen")) }
+if info.is_scope_exit{ self.found.push(diag.error("E0524",sp.lo,sp.hi,"`exit` is called through the trait `Scope` here (a generic parameter or a `dyn` value), so what the impl's `exit` performs would not be seen: use a value of a type the program names")) }
 }
 for e in info.declared{
 if not info.eff_params.contains(e)or is_eff(e){
 self.perform(e,sp,false)
-if e=="fs"or e=="io"{ self.note_fs_half(info.fs_half,sp) }
+if e=="fs"or e=="io"{
+self.note_fs_half(info.fs_half,sp)
+for p in info.fs_pkgs{ self.note_fs_half("pkg:{p}",sp) }
+}
 }
 }
 }
@@ -1785,7 +1795,9 @@ self.io_input=sio
 }
 CLet{local_id,name,init,is_assign,is_typed,is_fixed}=>{
 if is_assign{
-if name!=""and self.srcs.contains(local_id){
+if name=="*"{
+self.changed.push(local_id)
+}else if name!=""and self.srcs.contains(local_id){
 var all=self.srcs.get(local_id).unwrap_or([])
 all.push(init)
 let _=self.srcs.insert(local_id,all)
@@ -2227,13 +2239,15 @@ none=>{}
 }
 match prog.pkg_halves.get(f.pkg){
 some(held)=>{
+var seen_fs:List[Int]=[]
 for fs in fw.facts.fs_sites{
 let miss=match fs.0{
 "fs:read"|"fs:write"=>if held.contains(fs.0){""}else{fs.0}
 "fs:both"=>if not held.contains("fs:read"){"fs:read"}else if not held.contains("fs:write"){"fs:write"}else{""}
 "fs"=>"fs", _=>""
 }
-if miss!=""{
+if miss!=""and not seen_fs.contains(fs.1.lo){
+seen_fs.push(fs.1.lo)
 dep_violations+=1
 var d=diag.error("E0214",fs.1.lo,fs.1.hi,"package `{f.pkg}` is not granted the capability `{miss}`")
 if miss=="fs"{
@@ -2364,8 +2378,16 @@ entries.push(CapEntry{kind:"test",name:f.name,lo:f.span.lo,effects:norm_entry_ef
 }
 }
 if has_main{ entries.insert(0,CapEntry{kind:"main",name:"main",lo:main_lo,effects:norm_entry_effs(main_effs),why:main_why}) }
+var impure:Set[Int]=Set.new()
+var waits:Set[Int]=Set.new()
+for fw in walks{
+if fw.f.kind==core_ir.FnKind.KTest or fw.f.kind==core_ir.FnKind.KConst or fw.f.kind==core_ir.FnKind.KInvariant or fw.f.kind==core_ir.FnKind.KContractOnly{ continue }
+let does=if fw.f.is_inferable{eff_map.get(fw.f.key).unwrap_or([])}else{manifest.expand_effects(fw.f.declared)}
+if does.any(|x|contracts.changes(x)){ let _=impure.insert(fw.f.span.lo) }
+if does.contains("async"){ let _=waits.insert(fw.f.span.lo) }
+}
 CapReport{
-found:found, entries:entries, inferred:eff_map,
+found:found, entries:entries, inferred:eff_map, impure:impure, waits:waits,
 stats:CapStats{fns_checked:walks.len(),fnval_calls:fnval_calls,fnval_unknown:fnval_unknown,trait_calls:trait_calls,trait_unknown:trait_unknown,invariants_with_effs:inv_with_effs,dep_violations:dep_violations,nonlit_violations:nonlit_violations},
 }
 }

@@ -466,6 +466,41 @@ fn main() {
     assert_eq!(core, ast);
 }
 
+/// An element of a list written in place is one of those written, for both.
+#[test]
+fn the_core_agrees_on_an_element_of_a_written_list() {
+    let src = "fn run(f: || -> () !fs) !fs {\n    f()\n}\n\nfn main() {\n    run([|| {\n        let _p = fs.exists(\"x\")\n    }][0])\n}\n";
+    let dir = common::program("element.sq", src);
+    let (mut differ, mut skipped) = (Vec::new(), Vec::new());
+    compare(&dir, "element", "element.sq", &mut differ, &mut skipped);
+    judge(differ, skipped, &[], &[]);
+    assert_eq!(verdict(&dir, "--core-enforce", "element.sq").0, 0);
+}
+
+/// A half of `fs` granted to a dependency: a closure it returns, and a method of its trait whose `impl` is the program's.
+#[test]
+fn the_core_holds_a_dependency_to_its_half_of_fs() {
+    let trait_ = "pub trait Wipe {\n    fn wipe(self) !fs\n}\n\n";
+    let own = "use dep\nuse std.fs\n\nstruct W {}\n\nimpl dep.Wipe for W {\n    fn wipe(self) !fs {\n        let _ = fs.remove(\"a\")\n    }\n}\n\nfn main() {\n    dep.go(W{})\n}\n";
+    for (name, lib, main) in [
+        ("closure", "use std.fs\n\npub fn go() -> (|| -> () !fs) {\n    || {\n        let _ = fs.remove(\"a\")\n    }\n}\n".to_string(), "use dep\n\nfn main() {\n    dep.go()()\n}\n"),
+        ("generic", format!("{trait_}pub fn go[T: Wipe](w: T) !fs {{\n    w.wipe()\n}}\n"), own),
+    ] {
+        let dir = common::scratch(&format!("core-half-{name}"));
+        for d in ["app/src", "dep/src"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let head = |n: &str| format!("[package]\nname = \"{n}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+        std::fs::write(dir.join("app/siq.toml"), format!("{}\n[caps]\nallow = [\"io\"]\n\n[deps]\ndep = {{ path = \"../dep\", caps = [\"fs:read\"] }}\n", head("app"))).unwrap();
+        std::fs::write(dir.join("dep/siq.toml"), head("dep")).unwrap();
+        std::fs::write(dir.join("dep/src/lib.sq"), lib).unwrap();
+        std::fs::write(dir.join("app/src/main.sq"), main).unwrap();
+        let ast = verdict(&dir, "--brief", "app");
+        assert!(ast.0 != 0 && ast.1.iter().any(|l| l.contains("E0214")), "{name}: {ast:?}");
+        assert_eq!(verdict(&dir, "--core-enforce", "app"), ast, "{name}");
+    }
+}
+
 /// A package with no file a program starts at is not audited through another of its files.
 #[test]
 fn a_package_without_a_root_file_is_refused_by_name() {
@@ -500,4 +535,58 @@ fn the_core_agrees_on_the_diagnostic_fixtures() {
     });
     let (differ, skipped): (Vec<_>, Vec<_>) = found.into_iter().unzip();
     judge(differ.concat(), skipped.concat(), DIFFER, SKIPPED);
+}
+
+/// Values that are made by a `with` block or an operator and go into a function type that lists its effects, `comptime` in a
+/// test and a waiting closure in a test: each was seen by one of the two checkers only.
+#[test]
+fn the_core_agrees_on_values_that_blocks_and_operators_make() {
+    let head = r#"use std.fs
+use std.http
+use std.net
+use std.task
+
+fn wrap[e](f: || -> () !e) -> (|| -> () !e) {
+    f
+}
+
+fn hidden() {
+    let _p = net.connect("127.0.0.1", 1)
+}
+
+fn all() -> List[|| -> ()] {
+    [hidden]
+}
+
+fn count() -> Int {
+    rand.int(1, 6)
+}
+
+fn pause() {
+    task.sleep(1)
+}
+
+"#;
+    let cases = [
+        ("of_a_block", "E0488", "fn t() -> || -> () !fs {\n    let g = with net = net.fake([]) {\n        wrap(hidden)\n    }\n    g\n}\n\nfn main() {\n    t()()\n}\n"),
+        ("of_a_sum", "E0488", "fn t() -> List[|| -> () !fs] {\n    let g = [hidden] + all()\n    g\n}\n\nfn main() {\n    print(t().len())\n}\n"),
+        ("of_a_product", "E0488", "fn t() -> List[|| -> () !fs] {\n    all() * 2\n}\n\nfn main() {\n    print(t().len())\n}\n"),
+        ("of_a_tuple", "E0488", "fn t(f: || -> () !fs) !fs {\n    f()\n}\n\nfn main() {\n    var f = || {}\n    var n = 0\n    (f, n) = (hidden, 1)\n    t(f)\n    print(n)\n}\n"),
+        ("comptime_in_a_returned_closure", "E0443", "fn t() -> || -> Int !fs {\n    || comptime count()\n}\n\nfn main() {\n    print(t()())\n}\n"),
+        ("comptime_in_a_test", "E0443", "fn main() {\n    print(count())\n}\n\ntest \"t\" {\n    let x = comptime count()\n    assert x > 0\n}\n"),
+        (
+            "a_wait_in_a_test",
+            "E0485",
+            "fn main() {\n    pause()\n}\n\ntest \"t\" {\n    var n = 0\n    match http.listen(\"127.0.0.1\", 0) {\n        ok(server) => {\n            let _ = server.serve(|req| {\n                n += 1\n                pause()\n                http.reply(200, req.path)\n            })\n        }\n        err(_) => {}\n    }\n    assert n == 0\n}\n",
+        ),
+    ];
+    let (mut differ, mut skipped) = (Vec::new(), Vec::new());
+    for (name, code, body) in cases {
+        let file = format!("{name}.sq");
+        let dir = common::program(&file, &format!("{head}{body}"));
+        compare(&dir, name, &file, &mut differ, &mut skipped);
+        let ast = verdict(&dir, "--brief", &file);
+        assert!(ast.0 != 0 && ast.1.iter().any(|l| l.contains(code)), "{name}: {ast:?}");
+    }
+    judge(differ, skipped, &[], &[]);
 }
