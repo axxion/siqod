@@ -69,7 +69,7 @@ fn new_sock(fd:Int,fake:Bool)->Shared[net.Sock]{
 net.new_sock_own(fd,fake,0,none)
 }
 fn new_conn_own(fd:Int,fake:Bool,owner:Int,tok:Opt[Shared[Int]])->net.Conn{
-net.Conn{sock:net.new_sock_own(fd,fake,owner,tok),limit:0,max_line:net.MAX_LINE,rest:Shared.new(net.Rest{parts:[],off:0,len:0,looked:0,ahead:0}),stop:none,stop_at:0}
+net.Conn{sock:net.new_sock_own(fd,fake,owner,tok),limit:0,max_line:net.MAX_LINE,rest:Shared.new(net.Rest{parts:[],off:0,len:0,looked:0,ahead:0}),stop:none,stop_at:0,end_at:0}
 }
 fn new_conn(fd:Int,fake:Bool)->net.Conn{
 net.new_conn_own(fd,fake,0,none)
@@ -181,6 +181,8 @@ priv rest:Shared[net.Rest]
 /// A server's flag (`with_stop`): a read that has to wait fails with `Timeout` once the flag is at least `stop_at`, and does not wait.
 priv stop:Opt[Atomic[Int]]
 priv stop_at:Int
+/// The time of `task.now` after which nothing is read or written (0: none), whatever `limit` leaves (`with_end`).
+priv end_at:Int
 }
 /// A listening TCP socket.
 pub struct Listener{
@@ -511,16 +513,34 @@ impl net.Conn{
 /// The connection, a read or a write failing with `Timeout` after waiting `ms` milliseconds
 /// (0: no limit).
 pub fn with_timeout(self,ms:Int)->net.Conn{
-net.Conn{sock:self.sock,limit:ms,max_line:self.max_line,rest:self.rest,stop:self.stop,stop_at:self.stop_at}
+net.Conn{sock:self.sock,limit:ms,max_line:self.max_line,rest:self.rest,stop:self.stop,stop_at:self.stop_at,end_at:self.end_at}
 }
 /// For the library (`std.http`, `std.ws`): the connection whose reads that have to wait (no byte has arrived) fail with `Timeout` as soon as `flag` is at least `at`, and at once when it is that already. A server uses it to be told that it is going away without looking every quarter of a second: whoever sets the flag calls `net.wake_all` after, which wakes the tasks that wait for sockets (they look at the flag and fail the read; a task that is not waiting looks the next time it has to). The time limit of `with_timeout` is kept.
 pub(pkg) fn with_stop(self,flag:Atomic[Int],at:Int)->net.Conn{
-net.Conn{sock:self.sock,limit:self.limit,max_line:self.max_line,rest:self.rest,stop:some(flag),stop_at:at}
+net.Conn{sock:self.sock,limit:self.limit,max_line:self.max_line,rest:self.rest,stop:some(flag),stop_at:at,end_at:self.end_at}
 }
 /// The connection with `read_line` accepting lines of up to `bytes` bytes (`net.MAX_LINE`, 16 MiB, at first; 0: no limit). A longer one is
 /// `Err(TooLong)` and nothing is taken: `read_bytes` hands it out.
 pub fn with_max_line(self,bytes:Int)->net.Conn{
-net.Conn{sock:self.sock,limit:self.limit,max_line:bytes,rest:self.rest,stop:self.stop,stop_at:self.stop_at}
+net.Conn{sock:self.sock,limit:self.limit,max_line:bytes,rest:self.rest,stop:self.stop,stop_at:self.stop_at,end_at:self.end_at}
+}
+/// For the library (`std.http`): the connection with one deadline for all that follows: past the time `at` of `task.now` (0: none) a read or
+/// a write is `Err(Timeout)`, also when bytes are waiting.
+pub(pkg) fn with_end(self,at:Int)->net.Conn{
+var c=self
+c.end_at=at
+c
+}
+// The time a read or write that starts now must end by (0: no limit), and `Timeout` when the deadline has passed.
+fn until(self)->Res[Int,net.Err]!net{
+let mine=net.deadline(self.limit)
+if self.end_at==0{
+return ok(mine)
+}
+if task.now()>=self.end_at{
+return err(net.Err.Timeout)
+}
+ok(if mine==0 or self.end_at<mine{self.end_at}else{mine})
 }
 // Whether the flag of `with_stop` is up.
 fn stopped(self)->Bool{
@@ -556,6 +576,7 @@ parts.push(part)
 }
 /// Sends all of `data`.
 pub fn write(self,data:Str)->Res[(),net.Err]!net{
+let until=self.until()?
 let st=self.sock.read(|s|s)
 if st.fake{
 return net.fake_write(st.handle,st.owner,data.to_bytes())
@@ -563,7 +584,6 @@ return net.fake_write(st.handle,st.owner,data.to_bytes())
 if st.closed{
 return err(net.Err.Other(9))
 }
-let until=net.deadline(self.limit)
 var from=0
 while from<data.byte_len(){
 let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.sys_write(s.handle,data,from))})
@@ -609,14 +629,14 @@ return err(net.Err.Reset)
 // `read_bytes`; with `keep`, the bytes are also added to it in the hold that takes them from the socket, so that two tasks reading lines
 // cannot add them out of order.
 fn receive(self,keep:Opt[Shared[net.Rest]])->Res[Bytes,net.Err]!net{
+let until=self.until()?
 let st=self.sock.read(|s|s)
 if st.fake{
-return net.fake_read(st.handle,st.owner,net.deadline(self.limit),self.stop,self.stop_at,keep)
+return net.fake_read(st.handle,st.owner,until,self.stop,self.stop_at,keep)
 }
 if st.closed{
 return err(net.Err.Other(9))
 }
-let until=net.deadline(self.limit)
 loop{
 let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0,Bytes.of([]))}else{
 let(n,data)=net.sys_read_bytes(s.handle,16000)
@@ -672,6 +692,7 @@ self.write("{text}\n")
 }
 /// Sends all of `data`.
 pub fn write_bytes(self,data:Bytes)->Res[(),net.Err]!net{
+let until=self.until()?
 let st=self.sock.read(|s|s)
 if st.fake{
 return net.fake_write(st.handle,st.owner,data)
@@ -679,7 +700,6 @@ return net.fake_write(st.handle,st.owner,data)
 if st.closed{
 return err(net.Err.Other(9))
 }
-let until=net.deadline(self.limit)
 var from=0
 while from<data.len(){
 let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.sys_write_bytes(s.handle,data,from))})

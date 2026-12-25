@@ -124,3 +124,53 @@ fn a_body_after_a_line_is_not_lost() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     assert_eq!(o.stdout.replace("\r\n", "\n"), "head\nabc\ndefgh\nxyz\nReset\n", "{}", o.stderr);
 }
+
+/// `get_within` is one deadline for the whole exchange: a peer whose every piece comes in time does not stretch it.
+const SLOW: &str = r#"use std.http
+use std.net
+use std.task
+use std.time
+fn answer(c:net.Conn)!net!async{
+let _=c.read_line()
+let _=c.write("HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n")
+for _i in 0..40{
+task.sleep(100)
+match c.write("x"){
+ok(_)=>{}
+err(_)=>break
+}
+}
+c.close()
+}
+fn main(){
+let l=net.listen("127.0.0.1",0).unwrap()
+let url="http://127.0.0.1:{l.port()}/"
+task.scope(|s|{
+s.spawn(||{
+for _i in 0..2{
+answer(l.accept().unwrap())
+}
+})
+let t=time.now()
+match http.get_within(url,800){
+ok(_)=>print("answered")
+err(e)=>print("{e}")
+}
+print("in time: {time.elapsed(t).millis()<3000}")
+match http.get_within(url,60000){
+ok(r)=>print("{r.body.len()}")
+err(e)=>print("{e}")
+}
+})
+l.close()
+}
+"#;
+
+#[test]
+fn get_within_is_a_deadline_for_the_whole_exchange() {
+    let dir = common::scratch("net_deadline");
+    std::fs::write(dir.join("t.sq"), SLOW).unwrap();
+    let o = common::siq_in(&dir, &["run", "t.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.stdout.replace("\r\n", "\n"), "Net(Timeout)\nin time: true\n40\n", "{}", o.stderr);
+}

@@ -96,28 +96,38 @@ http.once("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes())
 pub fn send(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
 http.once(method,target,headers,body)
 }
-/// `get` with a time limit: the milliseconds connecting, or waiting for each read or write, may take (`Err(Net(Timeout))`; `get` allows `http.TIMEOUT`).
+/// `get` with a deadline: the whole exchange (connecting, TLS, the request and all of the answer) ends within `ms` milliseconds or is
+/// `Err(Net(Timeout))` (0: no limit). Looking a host name up has time limits of its own and can end later; the next step then fails. `get`
+/// has no deadline: it allows `http.TIMEOUT` for each step.
 pub fn get_within(target:Str,ms:Int)->Res[http.Response,http.Err]!net{
-http.once_within("GET",target,[],Bytes.of([]),ms)
+http.once_within("GET",target,[],Bytes.of([]),ms,ms)
 }
-/// `post` with a time limit, as `get_within`.
+/// `post` with a deadline, as `get_within`.
 pub fn post_within(target:Str,body:Str,ms:Int)->Res[http.Response,http.Err]!net{
-http.once_within("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes(),ms)
+http.once_within("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes(),ms,ms)
 }
-/// `send` with a time limit, as `get_within`.
+/// `send` with a deadline, as `get_within`.
 pub fn send_within(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes,ms:Int)->Res[http.Response,http.Err]!net{
-http.once_within(method,target,headers,body,ms)
+http.once_within(method,target,headers,body,ms,ms)
 }
 /// The most bytes of a response body a client takes unless `Client.max_body` says otherwise: 256 MiB.
 pub const MAX_BODY:Int=268435456
 /// The time a client waits by default for a connection or for each read or write, in milliseconds (`Client.timeout`; 0 there means no limit).
 pub const TIMEOUT:Int=30000
 fn once(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
-http.once_within(method,target,headers,body,http.TIMEOUT)
+http.once_within(method,target,headers,body,http.TIMEOUT,0)
 }
-fn once_within(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes,ms:Int)->Res[http.Response,http.Err]!net{
-var c=http.Client{idle:[],keep:false,timeout:ms,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
-c.send(method,target,headers,body)
+// One request on a connection of its own: each step may take `ms`, and all of it `total` milliseconds (0: no limit).
+fn once_within(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes,ms:Int,total:Int)->Res[http.Response,http.Err]!net{
+let end_at=if total>0{task.now()+total*1000000}else{0}
+var c=http.Client{idle:[],keep:false,timeout:ms,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,end_at:0,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
+c.end_at=end_at
+let got=c.send(method,target,headers,body)
+// Past the deadline every failure is the deadline's, whatever step or layer met it.
+if end_at>0 and got.is_err()and task.now()>=end_at{
+return err(http.Err.Net(net.Err.Timeout))
+}
+got
 }
 /// A client that keeps a connection open to each server it talks to (HTTP keep-alive), so that
 /// later requests to it skip connecting.
@@ -146,6 +156,8 @@ pub max_body:Int
 /// Whether a response head may end its lines with a bare LF (RFC 9112 2.2 allows it to a reader that is willing); off at first: a bare LF or a bare CR in a head is an error.
 pub lenient_lines:Bool
 priv conns:List[(Str,http.H2Conn)]
+// The time of `task.now` by which the requests of `http.get_within` and its siblings end (0: none).
+priv end_at:Int
 }
 /// What `client()` starts with for `Client.max_idle_per_host`, `max_idle` and `idle_ms`. Each is the smallest value that loses nothing in the
 /// measurement of 9.270 (docs/tasks.md): one kept connection per server is the most any request path produced once `send_all` stopped dialing past a
@@ -162,7 +174,7 @@ at:Int
 }
 /// A client with no connection open yet.
 pub fn client()->http.Client{
-http.Client{idle:[],keep:true,timeout:http.TIMEOUT,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,conns:[],max_idle_per_host:http.POOL_PER_HOST,max_idle:http.POOL_IDLE,idle_ms:http.POOL_IDLE_MS,retried:0}
+http.Client{idle:[],keep:true,timeout:http.TIMEOUT,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,end_at:0,conns:[],max_idle_per_host:http.POOL_PER_HOST,max_idle:http.POOL_IDLE,idle_ms:http.POOL_IDLE_MS,retried:0}
 }
 impl http.Client{
 // The options of this client's HTTP/2 connections: `max_body` holds for them too, unless their own was changed.
@@ -422,7 +434,7 @@ http.H2Mode.Off=>["http/1.1"]
 http.H2Mode.Only=>["h2"]
 http.H2Mode.Auto=>["h2","http/1.1"]
 }
-let up=http.open(u.host,u.port,secure,self.timeout,mut self.tls_options,alpn)?
+let up=http.open_until(u.host,u.port,secure,self.timeout,self.end_at,mut self.tls_options,alpn)?
 let conn=up.conn()
 let t=up.tls()
 let c=http.Stream{c:conn,t:t}
@@ -1298,7 +1310,21 @@ ok(http.Head{line:line,version:version,status:status,headers:headers})
 }
 /// A connection to `host:port` for a client that talks over it itself (`ws.connect`): TLS for `secure` (ALPN `alpn` unless `o` names some; `o` gets the system's roots when it checks certificates and names none, so later calls need not read them again). Connecting and reading take `timeout` milliseconds at most (0: no limit). `write_bytes` and `read_head` of the result send a request and read the answer.
 pub fn open(host:Str,port:Int,secure:Bool,timeout:Int,mut o:tls.Options,alpn:List[Str])->Res[http.Upgraded,http.Err]!net{
-let conn=net.connect_within(host,port,timeout)?.with_timeout(timeout)
+http.open_until(host,port,secure,timeout,0,mut o,alpn)
+}
+// `open` for a request with a deadline (`end_at`, a time of `task.now`; 0: none), which holds for the connection too.
+fn open_until(host:Str,port:Int,secure:Bool,timeout:Int,end_at:Int,mut o:tls.Options,alpn:List[Str])->Res[http.Upgraded,http.Err]!net{
+var connect=timeout
+if end_at>0{
+let left=(end_at-task.now()+999999)/1000000
+if left<=0{
+return err(http.Err.Net(net.Err.Timeout))
+}
+if timeout==0 or left<timeout{
+connect=left
+}
+}
+let conn=net.connect_within(host,port,connect)?.with_timeout(timeout).with_end(end_at)
 // A connection of a network for tests (`net.fake`) carries plain text.
 if secure and not conn.faked(){
 if o.verify and o.roots.is_empty(){
@@ -2651,7 +2677,7 @@ http.send_h2("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes()
 }
 /// Any request over HTTP/2 only, on a connection of its own.
 pub fn send_h2(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
-var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Only,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
+var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Only,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,end_at:0,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
 let got=c.send(method,target,headers,body)
 c.close()
 got
