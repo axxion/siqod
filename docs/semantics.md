@@ -50,15 +50,15 @@ What a program means: numbered rules with stable IDs. Covers tasks 9.467 (prose 
 - **E1** A failure a program handles is a value, `Res[T,E]` or `Opt[T]`. There are no exceptions. `e?` returns `none` or `err` from the function at once; the error converts to the function's error type by a one-variant wrapper, `From`, or to `Str` by `show`. `run.rs::errors_and_question_mark`, `diag/e0432_try.sq`.
 - **E2** A `Res` that is thrown away is a compile error (`E0437`), also inside a list, tuple or struct; `let _ =` discards it. `discard.rs::a_res_inside_a_discarded_value_is_reported`.
 - **E3** A **trap** is a failed check: an index or slice out of bounds, a missing key in `m[k]`, overflow, division by zero, a failed `to`, `unwrap`/`expect` on nothing, `panic`, `assert`, `todo`, `unreachable`, a broken contract, stack overflow, out of memory, deadlock. It writes `error: <message>` to standard error and ends the program with status 101. It **runs no `defer` and no `with` end**, also when a supervised scope contains it, and cannot be caught otherwise (K7). `diff.rs::every_kind_of_trap_says_the_same_words_on_every_backend`, `with_named.rs::a_trap_inside_the_block_ends_the_program_before_the_cleanup`; the supervised case is a probe.
-- **E4** `proc.exit(n)` ends at once with status `n` and runs no `defer` or `with` end. `main` returning `err(e)` writes `error: {e}` and exits 1; a `main` returning an `Int` exits with it (see O12); otherwise the status is 0. `lost_err.rs::the_result_of_main`.
-- **E5** Recursion depth is limited and ends in the trap `stack overflow: recursion too deep`. The limit depends on the back end; tail calls are **not** guaranteed to be eliminated (see O1). `diff.rs::a_recursion_ten_thousand_deep_runs_on_every_backend_and_a_runaway_one_traps_alike`.
+- **E4** `proc.exit(n)` ends at once with status `n` and runs no `defer` or `with` end. `main` returning `err(e)` writes `error: {e}` and exits 1; a `main` returning an `Int` exits with it; otherwise the status is 0. `lost_err.rs::the_result_of_main`.
+- **E5** Recursion depth is limited and ends in the trap `stack overflow: recursion too deep`. **A tail call is a call**: it takes a level of recursion like any other, on every back end, and no document or program may rely on it becoming a loop. 10,000 levels of a function that does little run on every back end; past that a program may trap, on one back end earlier than on another (`siq run` stops at 12,000). Deeper work is a loop, or a list used as a stack. Why this rule: a trap prints one line for each call that is active, which a call turned into a loop would lose; and one back end that went deeper than the rule promises would only move the trap to another. `diff.rs::a_recursion_ten_thousand_deep_runs_on_every_backend_and_a_runaway_one_traps_alike`.
 - **E6** `requires` is tested on entry, `ensures` on every normal way out, after the `defer`s; a parameter named in `ensures` has its value at that moment, not at entry. A struct `invariant` holds after the literal and after every statement or call that changes a field it reads; inside a function that takes the struct as `mut` it is tested when the function leaves and before the value is used as a whole. A contract proved at compile time has no test; no build mode removes the others. `contracts.rs::a_proved_contract_has_no_test_in_the_code_and_the_program_prints_the_same`, `invariants.rs::a_method_with_mut_self_may_break_the_invariant_until_it_returns`; the order after `defer` is a probe.
-- **E7** `!nopanic` on a function means the checker found no failing check it can reach (index, arithmetic, `unwrap`, `panic`, contracts): `E0512`. It does **not** exclude stack overflow from recursion or running out of memory; O4 is a gap. `invariants.rs::nopanic_refuses_a_change_that_is_not_proved`.
+- **E7** `!nopanic` on a function means the checker found no failing check it can reach (index, arithmetic, `unwrap`, `panic`, contracts): `E0512`. It does **not** exclude stack overflow from recursion or running out of memory. A constant it reads was computed by the check (M3); one the check could not compute to its end counts as one that may fail. `invariants.rs::nopanic_refuses_a_change_that_is_not_proved`, `consts.rs::a_nopanic_function_reads_only_constants_that_are_known`.
 
 ## 6. Cleanup: `defer`, `with`, release
 
 - **D1** `defer s` runs `s` when the enclosing block is left (end, `return`, `?`, `break`, `continue`), in reverse order of the `defer`s reached. It reads variables as they are then. A loop body runs its `defer`s each turn. `run.rs::loop_break_value_and_defer`, `lower_ssa.rs::defers_lowered_at_several_exits`.
-- **D2** `?` is refused inside `defer` (`E0432`). `return`, `break` and `continue` are accepted there and **replace** the pending way out (see O2). Probe.
+- **D2** Nothing in a `defer` leaves it another way: `?` (`E0432`), and `return`, `break` and `continue` that would leave the `defer` (`E0206`), are refused, since they would replace the way out that is pending and lose its error. A loop or a closure written inside the `defer` has its own `break`, `continue` and `return`. `diag/e0206_defer.sq`.
 - **D3** `with v { .. }` is `var w = v; defer w.exit(); ..`: `exit` works on a copy of `v`, scopes leave innermost first, and `with t = v` names that copy `t`. The effects of `exit` are the caller's. `with_named.rs::the_effects_of_the_cleanup_belong_to_the_caller`, `with_close.rs::a_failed_close_at_the_end_of_with_is_not_lost`.
 - **D4** There are no user destructors. Memory is released by reference counting, at a time a program cannot observe; files and connections are closed by `close`, `with` or `defer`. A cycle made through `Shared` is never freed (`--check-leaks` reports it). Probe.
 - **D5** Releasing and sharing very deep values uses a bounded stack. `deep_drop.rs::a_million_links_drop_on_a_bounded_stack`.
@@ -74,7 +74,7 @@ What a program means: numbered rules with stable IDs. Covers tasks 9.467 (prose 
 
 - **TR1** Generic code is monomorphized; `dyn Trait` dispatches at run time over the types converted with `.to[dyn Trait]()`. There is no implicit conversion to `dyn`. `dyn_trait.rs::dyn_programs_print_the_same_on_every_backend`.
 - **TR2** A method name that the type and a trait, or two traits, both supply is ambiguous (`E0429`); write `Trait.name(x)` or `Type.name(x)`. The order of `use` lines and declarations never picks one. `same_name.rs::the_order_of_use_lines_does_not_pick`, `diag/e0429_two_methods.sq`.
-- **TR3** Exception: a method of a **library** type comes before a program trait's method of the same name, while generic code bounded by the trait calls the trait's (O3). Probe.
+- **TR3** TR2 holds for a **library** type too: where a trait of the program (or of a package) gives `List[Int]` a `len`, `xs.len()` is `E0429`, and `List.len(xs)` and `A.len(xs)` say which. Code bounded by the trait calls the trait's; the library's own code never sees the program's `impl`. `same_name.rs::a_trait_method_named_like_one_of_a_library_type_is_told_at_the_call`.
 - **TR4** A default method of a trait is used unless the `impl` overrides it. Probe.
 - **TR5** An `impl` needs its trait or its type (for operators, an operand) to be of the writing package (`E0423`), so no package changes what another does. `diag/e0423_orphan.sq`, `same_name.rs::a_root_impl_does_not_change_what_the_dependency_calls`.
 - **TR6** Operators, interpolation, ordering and hashing are calls of the prelude's traits. An `impl` may not add effects the trait does not declare (`E0524`). `diag/e0524_impl_effect.sq`.
@@ -84,14 +84,14 @@ What a program means: numbered rules with stable IDs. Covers tasks 9.467 (prose 
 
 - **M1** A file is a module. Names are private to their module unless `pub` (`E0211`); struct fields are public unless `priv` (`E0216`). Import cycles are refused (`E0213`). `package.rs::import_cycles_are_rejected`, `package.rs::private_fields_stay_in_their_module`.
 - **M2** Top-level statements are the body of `main`; their bindings are its locals. There are no global variables and no module initialisation order. Probe.
-- **M3** A `const` initialiser must be pure (`E0442`). Without `comptime` it is evaluated **at run time where it is used**, and may trap there (O4, O5). An initialiser that reaches `panic`, `unwrap` or `assert` is refused as impure (`E0442`), but one that can fail arithmetically (`1/0`) is accepted. `comptime` evaluates while compiling; a failure there is `E0444`. `diag/e0442_e0443_pure.sq`; probe.
+- **M3** A `const` initialiser must be pure (`E0442`); one that reaches `panic`, `unwrap` or `assert` is refused as impure. Without `comptime` it is evaluated **at run time where it is used**, but the check computes it first, read or not: one that traps (`1/0`, an index, overflow) or depends on itself is `E0444` at its declaration. One that takes more than 2,000,000 steps or 1,000 nested calls is left to run time, and a `!nopanic` function may not read it (`E0512`). `comptime` evaluates while compiling; a failure there is `E0444`. `consts.rs::a_constant_that_panics_is_reported_whether_it_is_read_or_not`, `consts.rs::a_constant_that_depends_on_itself_is_reported_once`, `diag/e0442_e0443_pure.sq`.
 
 ## 10. Effects and authority
 
 - **FX1** The effects are `stdio fs net env env:args proc time rand async unsafe ffi panic` and the device effects (`ui`, `audio`, `gpu`, `web`, ..). `!io` is `stdio fs net env proc time rand`; it does not include `async`, `unsafe` or `ffi`. `env` covers `env:args`. `effect_ceiling.rs::waiting_for_tasks_is_an_effect_that_a_ceiling_names`, `effect_ceiling.rs::reading_the_arguments_is_the_effect_env_args`.
 - **FX2** A `pub` function declares what it performs (`E0440`); a written list on a private one binds it too; `main` and private functions without a list are inferred. `!panic` is inferred and never required. A function that lists no effect can still cause one by calling a closure it was handed, directly or inside a value (FX3). `effect_positions.rs::no_place_runs_an_effect_it_is_not_charged_with`.
 - **FX3** A closure's effects are charged where the closure is written, or carried by a function type that lists them (`E0488`), not to whoever receives and calls it. So a function that takes a closure and lists no effect may perform what the caller handed it. Effect variables (`!e`) state this in signatures. `effect_values.rs::a_value_that_goes_past_a_listed_type_is_refused`.
-- **FX4** `with fs = fake { .. }` (also `net`, `time`, `rand`, `io`, `web`) replaces an effect inside the block; code that reaches the real primitive is still charged. It is a test tool, not a confinement boundary (O6). `with_handlers.rs::a_raw_primitive_is_not_answered_by_the_fake`.
+- **FX4** `with fs = fake { .. }` (also `net`, `time`, `rand`, `io`, `web`) replaces an effect inside the block; code that reaches the real primitive is still charged: by name, through a trait, or by a function value. The type of a value does not say which function it is, so when any function value of the program reaches a primitive of an effect that the replacement does not answer, no block answers a call that runs a function value with that effect. It is a test tool, not a confinement boundary (O6). `with_handlers.rs::a_raw_primitive_is_not_answered_by_the_fake`, `with_handlers.rs::a_closure_made_elsewhere_that_reaches_a_raw_primitive_is_not_answered_by_the_fake`.
 - **FX5** A dependency performs only what `[deps]` grants (`E0214`), and the root's `[caps] allow` bounds all. `siq run --ceiling LIST` refuses a program whose inferred effects are not all listed, before it runs. Both are static checks of source, not an operating system boundary. `ceiling.rs::hidden_effects_of_a_dependency_are_refused`, `effect_ceiling.rs::the_adversarial_corpus_is_refused_under_a_narrow_ceiling`.
 
 ## 11. Tasks and cancellation
@@ -130,59 +130,24 @@ What a program means: numbered rules with stable IDs. Covers tasks 9.467 (prose 
 
 ## 13. Open points
 
-Implementation, documents and back ends disagree, or the behaviour is surprising and undecided. None is settled by this document.
+What is still open, and what was. The identifiers stay.
 
-- **O1** Tail calls. `siq topic errors` limits "a recursion that is not a tail call", but the interpreter limits tail calls too (about 12,000 deep), while native and wasm builds accept deeper ones (100,000 works) and native still overflows at 1,000,000. So a program can pass as a native build and trap on `siq run`:
+- **O6** `with` replacement (FX4) and `--ceiling` are static checks of source, not a confinement boundary. The gaps known when this was written are closed, for function values too and in both checkers; do not rely on them to confine code you do not trust.
+- **O11** No rule fixes the point where memory runs out, or the exact recursion depth past the 10,000 of E5. Undefined by design: U2.
 
-  ```siqod
-  fn count(n:Int,a:Int)->Int{
-  if n==0{
-  a
-  }else{
-  count(n-1,a+1)
-  }
-  }
-  print(count(100000,0))
-  ```
+Settled:
 
-- **O2** `return`, `break`, `continue` in a `defer` replace the pending way out. The first program prints `ok(0)`: the error that `?` was returning is lost, although `?` itself is refused in `defer`. No document states this.
-
-  ```siqod
-  fn f()->Res[Int,Str]{
-  defer{return ok(0)}
-  let r:Res[Int,Str]=err("lost")
-  let q=r?
-  ok(q+1)
-  }
-  print(f().show())
-  ```
-
-- **O3** A method name means two things for a library type (TR3): below, `[1].len()` is `1` and `g([1])` is `-1`, with no diagnostic.
-
-  ```siqod
-  trait A{
-  fn len(self)->Int
-  }
-  impl A for List[Int]{
-  fn len(self)->Int{
-  -1
-  }
-  }
-  fn g[T:A](x:T)->Int{
-  x.len()
-  }
-  print([1].len())
-  print(g([1]))
-  ```
-
-- **O4** A `!nopanic` function that reads a `const` is not checked against the traps of that constant's initialiser. The promise of E7 does not hold there.
-- **O5** A `const` that depends on itself passes `siq check` and traps with a stack overflow when used; an import cycle is refused. A trapping constant that nothing uses is not reported.
-- **O6** `with` replacement (FX4) and `--ceiling` are not a confinement boundary; known gaps exist. Do not rely on them to confine code you do not trust.
-- **O7** `spec/core.md` says `!io` is "the first six" of `stdio fs net env time async`; the compiler, the reference and the errors sheet say `stdio fs net env proc time rand` (FX1).
-- **O8** `docs/design.md` 2.4 says there is no `Float ** Float`; the errors sheet allows it and every back end runs it.
-- **O9** `docs/design.md` 5 says a panic ends the current task and can be contained at a task boundary; section 7 and K7 say a trap ends the program unless a supervised scope contains it.
-- **O10** `docs/design.md` 3.1 says `net.Conn.read` and `read_all` read bytes that are not UTF-8 as Latin-1; the library returns `NotUtf8` (T1).
-- **O11** No rule fixes the point where memory runs out, or the exact recursion depth (E5). Undefined by design: U2.
-- **O12** `docs/design.md` 5 says an `Int` returned by `main` is not an exit status; the reference (`spec/siqod.llms.md`) says it is, and every back end does that.
-- **O13** `!nopanic` is described as "cannot stop the program" (`siq topic bounds`), but stack overflow and out of memory remain possible (E7).
-- **O14** Stale text in `docs/design.md`: 4 says `Shared.lock(|mut v| ..)` waits for closures with `mut` parameters (it works); 4 rule 5 says the index of a `mut` argument is evaluated again to store back (2.5 says once, which is EV3); 3.2 marks `checked_add` as open (it exists, `checked_add.rs`).
+| | Was | Now |
+|---|---|---|
+| **O1** | tail calls: one text excepted them from the recursion limit, the back ends differ in depth | E5: a tail call is a call |
+| **O2** | `return`, `break`, `continue` in a `defer` could lose an error | D2: refused |
+| **O3** | a method name with two answers for a library type | TR3: `E0429` |
+| **O4** | `!nopanic` did not look at the constants a function reads | E7, M3 |
+| **O5** | a constant that traps or depends on itself passed the check | M3: `E0444` |
+| **O7** | `spec/core.md` had another list for `!io` | corrected: FX1 |
+| **O8** | `docs/design.md` said there is no `Float ** Float` | corrected: there is |
+| **O9** | `docs/design.md` 5 said a panic ends the current task | corrected: K7 |
+| **O10** | `docs/design.md` 3.1 said a socket's bytes are read as Latin-1 | corrected: T1 |
+| **O12** | `docs/design.md` 5 said the `Int` of `main` is no exit status | corrected: E4 |
+| **O13** | `!nopanic` was described as "cannot stop the program" | corrected: E7 |
+| **O14** | stale text in `docs/design.md` on `Shared.lock`, `checked_add` and the index of a `mut` argument | corrected; the index may be evaluated twice, which cannot be seen, as a call there is `E0451` (EV3 is about assignments) |
