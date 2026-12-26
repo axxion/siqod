@@ -52,6 +52,9 @@ const B16=x64.Size.B16
 const B32=x64.Size.B32
 const B64=x64.Size.B64
 const SCRATCH=11
+// The smallest page of the systems, and how many a prologue touches without a loop (`probe_stack`).
+const PAGE=4096
+const PROBES=8
 const MIN_INT=-9223372036854775807-1
 // The one quiet NaN a program can read out of a float (7.1): `Float.bits` and the stores of a `Buf` give these patterns.
 const CANON_NAN=9221120237041090560
@@ -2889,6 +2892,31 @@ pushed+=1
 }
 self.tr_funcs.push((f.name,self.frame+8*pushed,0,0))
 }
+// Touches each page of a frame of `frame` bytes from the top down, before the stack pointer moves over it: the system adds memory to a stack where
+// the page under it is touched, and a frame that steps over that page is an access violation on Windows (9.354) and reaches the memory of another
+// thread past `runtime.GUARD` elsewhere. Only the scratch register is written, no argument is in it.
+fn probe_stack(mut self,frame:Int){
+let least=if self.target==TARGET_WINDOWS{PAGE-8}else{runtime.GUARD/2}
+if frame<least or is_freestanding(self.target){
+return
+}
+let pages=frame/PAGE
+if pages<=PROBES{
+for k in 1..=pages{
+self.a.alu_mi(x64.ALU_CMP,x64.Size.B64,x64.mem_base(RSP,-PAGE*k),0)
+}
+}else{
+// (a loop, as Windows describes at most 255 bytes of a prologue)
+let again=self.a.new_label()
+self.a.mov_ri(SCRATCH,-PAGE)
+self.a.bind(again)
+self.a.alu_rm(x64.ALU_CMP,x64.Size.B64,SCRATCH,x64.mem_indexed(RSP,SCRATCH,1,0))
+self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,SCRATCH,PAGE)
+self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,SCRATCH,-PAGE*pages)
+self.a.jcc(x64.CC_GE,again)
+}
+self.a.alu_mi(x64.ALU_CMP,x64.Size.B64,x64.mem_base(RSP,-frame),0)
+}
 fn prologue(mut self,slots:Int,simple:Bool){
 // The canonical frame address is rsp + 8 at the entry, then rbp + 16 (or rsp plus the pushes).
 var steps:List[(Int,dwarf.Step)]=[]
@@ -2941,6 +2969,7 @@ if frame>0{
 if self.target==TARGET_FREESTANDING_RISCV64 and frame>=runtime.RV_GUARD-4096{
 self.rc_errs.push("error[E0481]: `{self.f.name}` needs a stack frame of {frame} bytes, more than the guard under the stack of a `freestanding-riscv64` image covers")
 }
+self.probe_stack(frame)
 self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,RSP,frame)
 if self.frameless and not arm{
 steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,cfa+frame)))
