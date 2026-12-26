@@ -46,15 +46,16 @@ Run on the real system, by the author's tests:
 - **Linux x86-64**: natively under WSL (Ubuntu), including the software Vulkan driver (lavapipe).
 - **macOS on Apple Silicon**: on a Mac with an M-series chip, and the iOS simulator on it.
 - **Windows on ARM64** (`windows-arm64`): natively on an ARM64 Windows laptop: the examples and benchmarks, `siq test --native`, and the compiler itself, built there to the same bytes as built elsewhere.
+- **Linux arm64** (`linux-arm64`): natively on the same laptop under WSL2 (Ubuntu): the compiler cross-built from Windows builds itself to the same bytes, and the runtime and code-generation tests run there.
 - **iOS arm64 device**: the test programs, on one iPhone.
 - **wasm**: run under a WASI runtime (`wasmtime` or Node.js) when one is installed.
 
 ### Built but not verified on hardware
 
 - **RISC-V** (`linux-riscv64`, `freestanding-riscv64`): only under QEMU.
-- **Linux arm64**: only under QEMU; a seed for it is built but has not been run on AArch64 hardware, so bootstrapping on AArch64 Linux falls back to the frozen Rust seed (see `bootstrap/seeds.sha256`).
+- **Linux arm64 seed**: the compiler of the current tree runs on AArch64 hardware (above), but the published `siq-linux-arm64` seed executables have not all been run there (see `bootstrap/seeds.sha256`).
 - **Android arm64**: the APK is run on an x86-64 emulator, which translates the arm64 code; no arm64 phone.
-- **windows-arm64** and **macos x86-64**: there is no target for either.
+- **macos x86-64**: there is no target for it.
 - GPU work was tried on one NVIDIA card (GTX 1050 Ti) and on lavapipe; other GPUs, game controllers with force feedback and other audio devices are not tested.
 
 ## Quick start
