@@ -396,6 +396,24 @@ fn siq_test_runs_udp_peers() {
     assert!(untimed(&o.stdout).trim_end().ends_with("3 passed, 0 failed"), "{}", o.stdout);
 }
 
+/// 9.1075: `tls.Conn.read_line` has the limit of `net.Conn` (a line without end stops at it, what follows is still read) and joins 20,000 small records without
+/// copying the line for each.
+#[test]
+fn siq_test_reads_lines_over_tls() {
+    let dir = common::scratch("shipped-tls-lines");
+    write_file(&dir, "tls_lines.sq", &lf(include_str!("shipped/tls_lines.sq")));
+    let mut runs = vec![vec!["test", "tls_lines.sq"]];
+    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))) {
+        runs.push(vec!["test", "tls_lines.sq", "--native"]);
+    }
+    for args in runs {
+        let o = common::siq_in(&dir, &args);
+        assert_eq!(o.status, 0, "{args:?}: {}{}", o.stdout, o.stderr);
+        assert!(untimed(&o.stdout).trim_end().ends_with("6 passed, 0 failed"), "{args:?}: {}", o.stdout);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 9.293: the stub resolver against a DNS server of the test on the loopback interface: the honest reply is taken, forged ones (another
 /// source port, identifier, question, owner name, not a response) are not, and a reply cut short is asked again over TCP.
 #[test]

@@ -1,0 +1,122 @@
+// `tls.Conn.read_line` keeps the limit and the linear cost of `net.Conn.read_line` (9.1075), over real sockets.
+use std.net
+use std.task
+use std.tls
+
+fn served(id: tls.Identity, l: net.Listener, parts: List[Bytes]) -> Res[(), tls.Err] {
+    var t = tls.accept(l.accept().unwrap(), id)?
+    for p in parts {
+        t.write_bytes(p)?
+    }
+    t.close()
+    ok(())
+}
+
+// What `read` makes of a connection that is sent `parts`.
+fn over_tls[T: Send](parts: List[Bytes], max: Int, read: |tls.Conn| -> T !net !async) -> T {
+    let (cert, key) = tls.self_signed(["localhost"]).unwrap()
+    let id = tls.identity(cert, key).unwrap()
+    let l = net.listen("127.0.0.1", 0).unwrap()
+    let port = l.port()
+    var o = tls.options()
+    o.verify = false
+    task.scope(|s| {
+        let server = s.spawn(|| served(id, l, parts))
+        let c = net.connect("127.0.0.1", port).unwrap().with_max_line(max)
+        let got = read(tls.client(c, "localhost", o).unwrap())
+        let _ = server.join()
+        got
+    })
+}
+
+fn lines(c: tls.Conn) -> List[Str] {
+    var t = c
+    var out: List[Str] = []
+    loop {
+        match t.read_line() {
+            ok(some(l)) => out.push(l)
+            ok(none) => break
+            err(e) => {
+                out.push(e.show())
+                break
+            }
+        }
+    }
+    out
+}
+
+fn b(s: Str) -> Bytes {
+    s.to_bytes()
+}
+
+@sim(off)
+test "lines cut anywhere" {
+    assert over_tls([b("one\r"), b("\ntw"), b("o\n\nthree\nfo"), b("ur")], 16, lines) == ["one", "two", "", "three", "four"]
+}
+
+@sim(off)
+test "a line over the limit" {
+    let got = over_tls([b("12345678\n123456789"), b("\nnext\n")], 8, |c| {
+        var t = c
+        let first = t.read_line().unwrap().unwrap()
+        let long = t.read_line().show()
+        let again = t.read_line().show()
+        t = t.with_max_line(20)
+        let rest = lines(t)
+        [first, long, again] + rest
+    })
+    assert got[1].contains("TooLong") and got[2].contains("TooLong") and got[3..5] == ["123456789", "next"]
+}
+
+@sim(off)
+test "a line with no end stops at the limit" {
+    let part = Bytes.of([97] * 5000)
+    let got = over_tls([part] * 40, 100000, |c| {
+        var t = c
+        let e = t.read_line().show()
+        var n = 0
+        loop {
+            let more = t.read_bytes().unwrap()
+            if more.is_empty() {
+                break
+            }
+            n += more.len()
+        }
+        (e, n)
+    })
+    assert got.0.contains("TooLong") and got.1 == 200000
+}
+
+@sim(off)
+test "text" {
+    let e = "é".to_bytes()
+    let got = over_tls([b("a\nb").plus(e[0..1]), e[1..2].plus(b("c"))], 0, |c| {
+        var t = c
+        let l = t.read_line().unwrap().unwrap()
+        let x = t.read().unwrap()
+        let y = t.read().unwrap()
+        [l, x, y]
+    })
+    assert got[0] == "a" and got[1] + got[2] == "béc"
+}
+
+@sim(off)
+test "not text" {
+    let got = over_tls([Bytes.of([255, 10]), b("x\n")], 0, |c| {
+        var t = c
+        let a = t.read_line().show()
+        let l = t.read_line_bytes().unwrap().unwrap().to_list()
+        (a, l, t.read_line().unwrap().unwrap())
+    })
+    assert got.0.contains("NotUtf8") and got.1 == [255] and got.2 == "x"
+}
+
+@sim(off)
+test "many small records of one line" {
+    let n = 20000
+    let got = over_tls([b("ab")] * n + [b("\n")], 0, |c| {
+        var t = c
+        t.read_line().unwrap().unwrap().len()
+    })
+    assert got == 2 * n
+}

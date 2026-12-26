@@ -71,7 +71,7 @@ fn new_sock(fd:Int,fake:Bool)->Shared[net.Sock]{
 net.new_sock_own(fd,fake,0,none)
 }
 fn new_conn_own(fd:Int,fake:Bool,owner:Int,tok:Opt[Shared[Int]])->net.Conn{
-net.Conn{sock:net.new_sock_own(fd,fake,owner,tok),limit:0,max_line:net.MAX_LINE,rest:Shared.new(net.Rest{parts:[],off:0,len:0,looked:0,ahead:0}),stop:none,stop_at:0,end_at:0}
+net.Conn{sock:net.new_sock_own(fd,fake,owner,tok),limit:0,max_line:net.MAX_LINE,rest:Shared.new(net.no_rest()),stop:none,stop_at:0,end_at:0}
 }
 fn new_conn(fd:Int,fake:Bool)->net.Conn{
 net.new_conn_own(fd,fake,0,none)
@@ -88,7 +88,8 @@ task.sys_cell_id(s)
 }
 // What a connection has received and not handed out: `parts[0]` from `off` and the parts after it, `len` bytes in all. The first `looked` parts hold no
 // newline; they are `ahead` bytes. Parts are only put behind and taken from the front, so that a line costs its length however it arrives.
-struct Rest{
+// (`std.tls` keeps what its lines leave in one too.)
+pub(pkg) struct Rest{
 parts:List[Bytes]
 off:Int
 len:Int
@@ -97,8 +98,11 @@ ahead:Int
 }
 /// The longest line `read_line` accepts, in bytes before its newline, unless `Conn.with_max_line` says otherwise: 16 MiB.
 pub const MAX_LINE:Int=16777216
+pub(pkg) fn no_rest()->net.Rest{
+net.Rest{parts:[],off:0,len:0,looked:0,ahead:0}
+}
 impl net.Rest{
-fn push(mut self,data:Bytes){
+pub(pkg) fn push(mut self,data:Bytes){
 if data.len()>0{
 self.parts.push(data)
 self.len+=data.len()
@@ -131,12 +135,12 @@ self.looked=0
 self.ahead=0
 if out.len()==1{out[0]}else{Bytes.join_all(out)}
 }
-fn take_all(mut self)->Bytes{
+pub(pkg) fn take_all(mut self)->Bytes{
 let n=self.len
 self.take(n)
 }
 // `data` put back in front of what is kept.
-fn unread(mut self,data:Bytes){
+pub(pkg) fn unread(mut self,data:Bytes){
 var parts:List[Bytes]=[data]
 for i in 0..self.parts.len(){
 parts.push(if i==0 and self.off>0{self.parts[i][self.off..self.parts[i].len()]}else{self.parts[i]})
@@ -172,7 +176,7 @@ self.unread(all)
 }
 // The next line without its newline: (1, line); (4, line) for a last one that has none; (0, empty) when none is whole yet; (2, empty) when it is longer than `max` bytes (0: no limit),
 // and then nothing is taken. At the end of the stream (`ended`) what is left is the last line.
-fn line(mut self,ended:Bool,max:Int)->(Int,Bytes){
+pub(pkg) fn line(mut self,ended:Bool,max:Int)->(Int,Bytes){
 let newline="\n".to_bytes()
 while self.looked<self.parts.len(){
 let p=self.parts[self.looked]
@@ -230,7 +234,8 @@ priv limit:Int
 pub fn connect(host:Str,port:Int)->Res[net.Conn,net.Err]!net{
 net.connect_within(host,port,0)
 }
-/// `connect`, failing with `Timeout` when connecting takes more than `ms` milliseconds (0: no limit).
+/// `connect`, failing with `Timeout` when it takes more than `ms` milliseconds (0: no limit), looking the name up included. (Only the resolver of
+/// Windows, asked for a name that DNS does not have, is not interrupted: its answer may come later than that.)
 pub fn connect_within(host:Str,port:Int,ms:Int)->Res[net.Conn,net.Err]!net{
 if net.sys_fake()!=0{
 // Under `siq test --sim` one connection in sixteen times out and one in sixteen is refused.
@@ -284,7 +289,16 @@ let c=net.new_conn_own(made,true,f.id,some(f.token))
 net.put(own f)
 return ok(c)
 }
-net.connect_addrs(host,net.resolve(host)?,port,ms)
+let until=net.deadline(ms)
+let addrs=net.resolve_until(host,until)?
+if until==0{
+return net.connect_addrs(host,addrs,port,0)
+}
+let left=until-task.now()
+if left<=0{
+return err(net.Err.Timeout)
+}
+net.connect_addrs(host,addrs,port,(left+999999)/1000000)
 }
 /// `connect_within` to the addresses in `addrs` (IP addresses as text, as `resolve` gives them), in turn: a name that has several is tried this way. The limit `ms` (0: none) is shared: each address gets the time left divided by the
 /// addresses left, at least 250 ms (the last one all that is left), so a dead first address (a full backlog, a firewall that drops) does not take the whole limit; an address that fails at once (refused, unreachable) goes to the next at once.
@@ -414,6 +428,10 @@ ok(net.new_listener(fd,false))
 }
 /// The addresses of `host`, as text (`"127.0.0.1"`, `"::1"`): IPv4 ones first.
 pub fn resolve(host:Str)->Res[List[Str],net.Err]!net{
+net.resolve_until(host,0)
+}
+// `resolve`, no server being asked or waited for past `until` (0: no limit).
+fn resolve_until(host:Str,until:Int)->Res[List[Str],net.Err]!net{
 if net.sys_fake()!=0{
 return ok([host])
 }
@@ -423,9 +441,12 @@ return ok([host])
 if host=="localhost"{
 return ok(["127.0.0.1"])
 }
-let found=net.lookup(host)
+let found=net.lookup(host,until)
 if not found.is_empty(){
 return ok(found)
+}
+if until>0 and task.now()>=until{
+return err(net.Err.Timeout)
 }
 // Windows: the system's resolver also knows names DNS does not (LLMNR, NetBIOS, search suffixes).
 let(status,raw)=net.sys_resolve(host)
@@ -571,6 +592,10 @@ net.Conn{sock:self.sock,limit:self.limit,max_line:self.max_line,rest:self.rest,s
 /// `Err(TooLong)` and nothing is taken: `read_bytes` hands it out.
 pub fn with_max_line(self,bytes:Int)->net.Conn{
 net.Conn{sock:self.sock,limit:self.limit,max_line:bytes,rest:self.rest,stop:self.stop,stop_at:self.stop_at,end_at:self.end_at}
+}
+/// For the library (`std.tls`): the limit of `with_max_line`.
+pub(pkg) fn line_limit(self)->Int{
+self.max_line
 }
 /// For the library (`std.http`): the connection with one deadline for all that follows: past the time `at` of `task.now` (0: none) a read or
 /// a write is `Err(Timeout)`, also when bytes are waiting.
@@ -1445,6 +1470,10 @@ ok(())
 fn deadline(ms:Int)->Int{
 if ms>0{task.now()+ms*1000000}else{0}
 }
+// The time `at`, or `end` when there is one (not 0) and it is earlier.
+fn sooner(at:Int,end:Int)->Int{
+if end>0 and end<at{end}else{at}
+}
 fn failure(status:Int,host:Str)->net.Err{
 match status{
 -2=>net.Err.Refused
@@ -1906,8 +1935,8 @@ fn ip_text(raw:Int)->Str{
 }
 // The addresses of `host` in the hosts file, or else from the DNS servers (those the system lists on
 // Windows, those of `/etc/resolv.conf` elsewhere), asked one after another over UDP, each for up
-// to two seconds, while the other tasks run.
-fn lookup(host:Str)->List[Str]!net{
+// to two seconds and none past `until` (0: no limit), while the other tasks run.
+fn lookup(host:Str,until:Int)->List[Str]!net{
 let(ds,listed)=net.sys_dns()
 let windows=ds==0
 let(hs,hosts)=net.file_text(if windows{"C:/Windows/System32/drivers/etc/hosts"}else{"/etc/hosts"})
@@ -1937,8 +1966,8 @@ if qs.is_empty(){
 return[]
 }
 for server in servers{
-if net.is_ip(server){
-let ips=net.dns_ask(server,53,qs)
+if net.is_ip(server)and(until==0 or task.now()<until){
+let ips=net.dns_ask(server,53,qs,until)
 if not ips.is_empty(){
 return ips
 }
@@ -1949,8 +1978,8 @@ return ips
 // The addresses `server` answers on `port` for the two queries, both sent from one UDP socket: the first reply may take two
 // seconds, the other 200 ms more once the A reply came. A datagram counts only when it comes from the address and port that were
 // asked and `dns_read` takes it for the answer to a query; anything else is dropped without a word (a forged reply is not an
-// error, the real one may still come). A reply cut short (TC) is asked again over TCP.
-fn dns_ask(server:Str,port:Int,qs:List[Bytes])->List[Str]!net{
+// error, the real one may still come). A reply cut short (TC) is asked again over TCP. Nothing is waited for past `end` (0: no limit).
+fn dns_ask(server:Str,port:Int,qs:List[Bytes],end:Int)->List[Str]!net{
 let any=if server.contains(":"){"[::]:0"}else{"0.0.0.0:0"}
 let sock=match net.udp_bind(any){
 ok(s)=>s
@@ -1964,7 +1993,7 @@ let _sent=sock.send_to(to,q)
 var found:List[List[Str]]=[[],[]]
 var done=[false,false]
 var cut=[false,false]
-var until=net.deadline(2000)
+var until=net.sooner(net.deadline(2000),end)
 loop{
 match sock.try_recv_from(){
 ok(some(got))=>{
@@ -1977,7 +2006,7 @@ if state==1{
 done[k]=true
 found[k]=ips
 if k==0 and not done[1]and not ips.is_empty(){
-until=net.deadline(200)
+until=net.sooner(net.deadline(200),end)
 }
 break
 }else if state==2{
@@ -2002,19 +2031,23 @@ err(_)=>break
 sock.close()
 for k in 0..2{
 if cut[k]{
-found[k]=net.dns_tcp(server,port,qs[k])
+found[k]=net.dns_tcp(server,port,qs[k],end)
 }
 }
 found[0]+found[1]
 }
 // The reply to `q` over TCP (a 2-byte length before each message), for a server that cut its UDP reply short; nothing when
 // the connection fails, takes over three seconds or gives a message that is not the answer.
-fn dns_tcp(server:Str,port:Int,q:Bytes)->List[Str]!net{
-let c=match net.connect_within(server,port,2000){
-ok(c)=>c.with_timeout(2000)
+fn dns_tcp(server:Str,port:Int,q:Bytes,end:Int)->List[Str]!net{
+let until=net.sooner(net.deadline(3000),end)
+if task.now()>=until{
+return[]
+}
+let left=(until-task.now()+999999)/1000000
+let c=match net.connect_within(server,port,if left<2000{left}else{2000}){
+ok(c)=>c.with_timeout(2000).with_end(until)
 err(_)=>return[]
 }
-let until=net.deadline(3000)
 if c.write_bytes(Bytes.of([q.len()>>8,q.len()&255]).plus(q)).is_err(){
 c.close()
 return[]
@@ -2057,7 +2090,7 @@ let qs=net.dns_queries(host)
 if qs.is_empty(){
 return err(net.Err.NotFound(host))
 }
-let found=net.dns_ask(server.host,server.port,qs)
+let found=net.dns_ask(server.host,server.port,qs,0)
 if found.is_empty(){
 return err(net.Err.NotFound(host))
 }
@@ -2693,4 +2726,24 @@ impl Scope for net.Group{
 fn exit(mut self)!net{
 self.close_all()
 }
+}
+// A DNS server that never answers: the look-up ends with the time limit of what asked, not after two seconds for each server.
+@sim(off)
+test"a silent DNS server is waited for up to the deadline"{
+let quiet=net.udp_bind("127.0.0.1:0").unwrap()
+let qs=net.dns_queries("example.test")
+assert qs.len()==2
+for(ms,least,most)in[(100,90,1500),(0,1900,8000)]{
+let start=task.now()
+assert net.dns_ask("127.0.0.1",quiet.local_addr().port,qs,net.deadline(ms)).is_empty()
+let took=(task.now()-start)/1000000
+assert took>=least and took<most
+}
+// Nothing is asked once the time has passed.
+let start=task.now()
+assert net.lookup("example.test",start-1).is_empty()
+assert net.dns_tcp("127.0.0.1",quiet.local_addr().port,qs[0],start-1).is_empty()
+assert net.resolve_until("example.test",start-1)==err(net.Err.Timeout)
+assert(task.now()-start)/1000000<1000
+quiet.close()
 }
