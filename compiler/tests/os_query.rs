@@ -74,10 +74,11 @@ test "the answers" {
 "#;
 
 fn expected() -> String {
+    // `wide`: whether a name of 200 two-byte letters is refused. Windows and macOS (APFS) count 255 UTF-16 units, Linux 255 bytes.
     let (system, library, wide) = if cfg!(windows) {
         ("windows", "logic.dll", false)
     } else if cfg!(target_os = "macos") {
-        ("macos", "liblogic.dylib", true)
+        ("macos", "liblogic.dylib", false)
     } else {
         ("linux", "liblogic.so", true)
     };
