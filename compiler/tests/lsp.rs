@@ -1300,3 +1300,20 @@ fn rename_reads_unsaved_buffers() {
     finish(c);
     checks(&scratch.0, &now, &out);
 }
+
+/// A method of the library lists its calls (those of the same implementation only) and is renamed by nobody.
+#[test]
+fn a_library_method_lists_its_calls_and_keeps_its_name() {
+    let main = "fn main() {\n    let xs = [1, 2]\n    let s = \"ab\"\n    print(xs.len() + s.len() + xs.len())\n}\n";
+    let (_scratch, mut c, uris) = open_package("lsp_libmethod", &[("src/main.sq", main)]);
+    for method in ["textDocument/references", "textDocument/documentHighlight"] {
+        let r = at(&mut c, method, &uris[0], main, "len() +", ",\"context\":{\"includeDeclaration\":true}");
+        let cols: Vec<i64> = r.get("result").unwrap().as_array().unwrap().iter().map(|x| x.get("range").unwrap().get("start").unwrap().get("character").and_then(Value::as_i64).unwrap()).collect();
+        assert_eq!(cols, [13, 34], "{method}: {r:?}");
+    }
+    let prep = at(&mut c, "textDocument/prepareRename", &uris[0], main, "len() +", "");
+    assert_eq!(prep.get("result"), Some(&Value::Null));
+    let r = at(&mut c, "textDocument/rename", &uris[0], main, "len() +", ",\"newName\":\"size\"");
+    assert!(r.get("error").is_some(), "{r:?}");
+    finish(c);
+}
