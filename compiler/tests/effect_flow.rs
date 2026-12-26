@@ -391,3 +391,16 @@ fn a_function_value_that_no_replacement_answers_is_charged() {
         }
     }
 }
+
+/// A wait inside a private function that writes no effects is `!async` of whoever calls it, through any number of calls, a method and a cycle, and inside a `with`
+/// block that replaces something else.
+#[test]
+fn a_wait_of_a_private_function_is_charged_to_its_callers() {
+    let head = "use std.fs\nuse std.task\n\nstruct S {\n    n: Int\n}\n\nimpl S {\n    fn m(self) {\n        pause()\n    }\n}\n\nfn pause() {\n    task.sleep(1)\n}\n\nfn deeper() {\n    pause()\n}\n\nfn ping(n: Int) {\n    if n > 0 {\n        pong(n - 1)\n    }\n}\n\nfn pong(n: Int) {\n    pause()\n    ping(n)\n}\n\nfn still(n: Int) -> Int {\n    n + 1\n}\n\n";
+    for (k, (call, waits)) in [("pause()", true), ("deeper()", true), ("S { n: 1 }.m()", true), ("ping(2)", true), ("with fs = fs.memory() {\n        deeper()\n    }", true), ("let _ = still(1)", false)].into_iter().enumerate() {
+        let file = format!("wait{k}.sq");
+        let dir = common::program(&file, &format!("{head}fn main() {{\n    {call}\n}}\n"));
+        let o = common::siq_in(&dir, &["check", "--effects", &file]);
+        assert_eq!((o.status, o.stdout.trim()), (0, if waits { "main: async" } else { "main: none" }), "{call}\n{}", o.stderr);
+    }
+}
