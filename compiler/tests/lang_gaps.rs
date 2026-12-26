@@ -294,3 +294,33 @@ fn main() {
     let two = "fn f[T: Mul + Mul[Int, Str]](a: T) -> Str {\n    a.mul(2)\n}\nfn main() {\n    print(1)\n}\n";
     assert!(common::codes(two).contains(&"E0429".to_string()), "{:?}", common::codes(two));
 }
+
+/// 9.1085: `check` looks at the instances of functions that go over the fields of a type (`comptime for`) without a limit on the work that it kept to itself:
+/// 150 types through 150 functions stopped the walk before the one field that has no `impl`, and only `build` saw it. The limits left are those of the build, said
+/// as E0114.
+#[test]
+fn reflection_over_many_instances_is_checked_to_the_end() {
+    fn program(types: usize, steps: usize, bad: bool) -> String {
+        let mut s = "trait Field {\n    fn put(self) -> Int\n}\nimpl Field for Int {\n    fn put(self) -> Int {\n        self\n    }\n}\n".to_string();
+        let odd = |i: usize| bad && i + 1 == types;
+        for i in 0..types {
+            let y = if odd(i) { "Str" } else { "Int" };
+            s += &format!("struct S{i} {{\n    x: Int\n    y: {y}\n}}\nimpl Field for S{i} {{\n    fn put(self) -> Int {{\n        1\n    }}\n}}\n");
+        }
+        s += "fn total[T: Field](v: T) -> Int {\n    var n = 0\n    comptime for f in type_info[T].fields {\n        n += f.get(v).put()\n    }\n    n\n}\n";
+        let mut last = "total".to_string();
+        for k in 0..steps {
+            s += &format!("fn g{k}[T: Field](v: T) -> Int {{\n    {last}(v)\n}}\n");
+            last = format!("g{k}");
+        }
+        s += "fn main() {\n    var n = 0\n";
+        for i in 0..types {
+            let y = if odd(i) { "\"a\"" } else { "1" };
+            s += &format!("    n += {last}(S{i} {{ x: {i}, y: {y} }})\n");
+        }
+        s + "    print(n)\n}\n"
+    }
+    assert_eq!(common::codes(&program(150, 150, true)), ["E0428"]);
+    assert_eq!(common::codes(&program(150, 150, false)), [] as [&str; 0]);
+    assert_eq!(common::codes(&program(2100, 1, false)), ["E0114"]);
+}
