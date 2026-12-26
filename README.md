@@ -9,7 +9,7 @@ Details and the reason for each rule are in [docs/design.md](docs/design.md). Th
 - **The signature is the contract.** Types, errors and effects (`!fs`, `!net`, `!async`, ...) are visible without reading the body.
 - **One way to write things.** No null, no exceptions, no macros, no overloading, no implicit conversions. Naming conventions are enforced by the compiler.
 - **Memory safety without a garbage collector or lifetimes.** Mutable value semantics; the compiler inserts reference counting and removes most of it (borrowed parameters, copy-on-write, in-place update at count 1).
-- **Deterministic.** The same sources, flags and compiler give the same bytes on every host. The interpreter, native executables and wasm are tested against each other; floating-point operations use fixed in-tree algorithms (no system libm, no fused multiply-add), so they give the same bits on every target. The known exceptions and open items are in [docs/capacity-audit.md](docs/capacity-audit.md) and [docs/tasks.md](docs/tasks.md).
+- **Deterministic.** The same sources, flags and compiler give the same bytes on every host. The interpreter, native executables and wasm are tested against each other; floating-point operations use fixed in-tree algorithms (no system libm, no fused multiply-add), so they give the same bits on every target.
 - **Diagnostics are patches.** Every error has a stable code, an exact span and, where possible, a fix that can be applied mechanically (`siq fix`).
 - **Capabilities.** Packages declare the effects they may use; a dependency that reaches for more fails the build.
 
@@ -36,7 +36,7 @@ Siqod is under active development and has not had a stable release; the language
 - **Tools**, all subcommands of `siq`: `run` (interpreter), `build`, `check`, `fmt`, `fix`, `test` (tests and property tests), `fuzz` (coverage-guided, with crash minimisation), `ctx`, `api` and `query` (signatures and types for a model), `explain`, `new`, `lock` and `semver` (packages and lock files), `migrate` (editions), `bind` (a C header into declarations), `lsp` (language server) and `mcp` (a Model Context Protocol server). `siq help` lists them.
 - **Tests**: the suite is in `compiler/tests` (about 90 Rust test files that drive the built compiler). Documentation examples are checked by the suite, and `corpus/` holds 142 programs with their expected output.
 
-Not done, or not claimed: a package registry, a stable language version, and the items listed as open in [docs/tasks.md](docs/tasks.md) and [docs/capacity-audit.md](docs/capacity-audit.md).
+Not done, or not claimed: a package registry and a stable language version.
 
 ### Verified on
 
@@ -102,8 +102,7 @@ To use it from an MCP client, register the command (`.mcp.json` or the client's 
 - [Language design](docs/design.md): the rules and the reason for each.
 - [Reference for code generation](spec/siqod.llms.md): the language on one page; every example is checked by the test suite.
 - [The core](spec/core.md) and the [topic sheets](spec/topics/) (`siq topic list`): the same reference in layers.
-- [Capacity audit](docs/capacity-audit.md): a check of outside requirements against the tree, with what was found.
-- [Task list and development log](docs/tasks.md) and [roadmap](docs/roadmap.md): what was done, how it was checked, what is open.
+- [Roadmap](docs/roadmap.md): what is planned.
 - [Examples](examples/) and [corpus](corpus/INDEX.md).
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [NOTICE](NOTICE).
 
