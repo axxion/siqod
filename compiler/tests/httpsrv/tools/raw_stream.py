@@ -28,7 +28,7 @@ def req(method, path, headers=(), body=None, version='HTTP/1.1'):
 def line_of(c, end):
     """The next line of `c.buf` (without its end), or None when the connection ended."""
     while CRLF not in c.buf:
-        if not c.fill(max(0.05, end - time.time())):
+        if not c.fill(max(0.05, end - time.monotonic())):
             return None
     line, c.buf = c.buf.split(CRLF, 1)
     return line
@@ -37,7 +37,7 @@ def line_of(c, end):
 def chunked_body(c, wait=5):
     """Reads a chunked body off `c.buf` and the socket: (body, trailers dict, pieces), the body None when the connection ended."""
     out, pieces, trailers = b'', 0, {}
-    end = time.time() + wait
+    end = time.monotonic() + wait
     while True:
         line = line_of(c, end)
         if line is None:
@@ -53,7 +53,7 @@ def chunked_body(c, wait=5):
                 k, v = line.decode().split(':', 1)
                 trailers[k.strip().lower()] = v.strip()
         while len(c.buf) < n + 2:
-            if not c.fill(max(0.05, end - time.time())):
+            if not c.fill(max(0.05, end - time.monotonic())):
                 return None, trailers, pieces
         out += c.buf[:n]
         c.buf = c.buf[n + 2:]
@@ -62,7 +62,7 @@ def chunked_body(c, wait=5):
 
 def read_chunk(c, wait=3):
     """The next chunk of a chunked body, as soon as it is whole."""
-    end = time.time() + wait
+    end = time.monotonic() + wait
     while True:
         if CRLF in c.buf:
             line, rest = c.buf.split(CRLF, 1)
@@ -70,15 +70,15 @@ def read_chunk(c, wait=3):
             if len(rest) >= n + 2:
                 c.buf = rest[n + 2:]
                 return rest[:n]
-        if not c.fill(max(0.05, end - time.time())):
+        if not c.fill(max(0.05, end - time.monotonic())):
             return None
 
 
 def head_of(c, wait=5):
     """The head of a response without reading its body: (status line, headers)."""
-    end = time.time() + wait
+    end = time.monotonic() + wait
     while CRLF + CRLF not in c.buf:
-        if not c.fill(max(0.05, end - time.time())):
+        if not c.fill(max(0.05, end - time.monotonic())):
             return None, {}
     head, c.buf = c.buf.split(CRLF + CRLF, 1)
     lines = head.decode('latin-1').split('\r\n')
@@ -191,13 +191,13 @@ def h1():
     line, hs = head_of(c)
     times = []
     text = b''
-    t0 = time.time()
+    t0 = time.monotonic()
     while text.count(b'data:') < 5:
         if not c.fill(3):
             break
         if c.buf:
             text += c.buf
-            times.append(time.time() - t0)
+            times.append(time.monotonic() - t0)
             c.buf = b''
     print('sse: %s %s, events came over %s' % (line, hs.get('content-type'), 'time' if times and times[-1] - times[0] > 0.08 else 'no time'))
     c.close()
@@ -291,8 +291,8 @@ class H2:
             self.c.send(frame(0, 1, sid, b''))
 
     def wait_end(self, sid, wait=8):
-        end = time.time() + wait
-        while not self.info(sid)['end'] and time.time() < end:
+        end = time.monotonic() + wait
+        while not self.info(sid)['end'] and time.monotonic() < end:
             self.pump(0.2)
         return self.info(sid)
 
@@ -312,8 +312,8 @@ def h2():
     x.c.request(5, '/echo', method='POST', end=False)
     for i in range(3):
         x.send_body(5, pattern(i * 1000, 1000), end=False)
-        t = time.time()
-        while len(x.info(5)['body']) < (i + 1) * 1000 and time.time() - t < 3:
+        t = time.monotonic()
+        while len(x.info(5)['body']) < (i + 1) * 1000 and time.monotonic() - t < 3:
             x.pump(0.2)
     got = x.info(5)['body']
     print('h2 echo: %d bytes back before the request ended, status %s' % (len(got), x.info(5)['status']))
@@ -346,8 +346,8 @@ def h2():
     print('h2 sse: %s %s' % (r['status'], r['body'].decode().count('data:')))
     # A stream the client resets: the handler sees it.
     x.c.request(21, '/forever')
-    t = time.time()
-    while x.info(21)['status'] is None and time.time() - t < 3:
+    t = time.monotonic()
+    while x.info(21)['status'] is None and time.monotonic() - t < 3:
         x.pump(0.2)
     x.c.send(frame(3, 0, 21, struct.pack('>I', 8)))
     seen = '0'

@@ -18,9 +18,9 @@ def answers(data):
     c = Raw(int(sys.argv[1]))
     c.send(data)
     got = b''
-    end = time.time() + 3
-    while time.time() < end:
-        r = c.fill(max(0.05, end - time.time()))
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        r = c.fill(max(0.05, end - time.monotonic()))
         if r is False:
             break
         if r:

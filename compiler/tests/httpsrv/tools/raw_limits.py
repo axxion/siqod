@@ -35,9 +35,9 @@ class Raw:
 
     def response(self, wait=5):
         """The next response: (status line, headers as a dict in lowercase, body), or None when the connection ended or `wait` seconds passed before a whole one."""
-        end = time.time() + wait
+        end = time.monotonic() + wait
         while b'\r\n\r\n' not in self.buf:
-            left = end - time.time()
+            left = end - time.monotonic()
             if left <= 0 or not self.fill(left):
                 return None
         head, rest = self.buf.split(b'\r\n\r\n', 1)
@@ -49,7 +49,7 @@ class Raw:
         n = int(hs.get('content-length', '0'))
         while len(rest) < n:
             self.buf = head + b'\r\n\r\n' + rest
-            left = end - time.time()
+            left = end - time.monotonic()
             if left <= 0 or not self.fill(left):
                 return None
             head, rest = self.buf.split(b'\r\n\r\n', 1)
@@ -58,11 +58,11 @@ class Raw:
 
     def ended(self, wait=3):
         """Whether the server closes the connection within `wait` seconds (what it still sends is dropped); and after how long."""
-        t = time.time()
-        while time.time() - t < wait:
-            r = self.fill(max(0.05, wait - (time.time() - t)))
+        t = time.monotonic()
+        while time.monotonic() - t < wait:
+            r = self.fill(max(0.05, wait - (time.monotonic() - t)))
             if r is False:
-                return True, time.time() - t
+                return True, time.monotonic() - t
         return False, wait
 
     def close(self):
@@ -174,14 +174,14 @@ def main():
     c.close()
     # A request that is a byte at a time past the time for a head: 408, closed.
     c = Raw(port)
-    t = time.time()
+    t = time.monotonic()
     for ch in b'GET /hello HTTP/1.1\r\nHost: slow\r\nX-A: b\r\n\r\n':
         c.send(bytes([ch]))
         time.sleep(0.2)
         if c.closed or c.fill(0.01) is not None:
             break
     r = c.response(1)
-    waited = time.time() - t
+    waited = time.monotonic() - t
     print('slow head: %s in time %s' % (status(r), 0.6 < waited < 2.5))
     print('  closed %s' % c.ended()[0])
     c.close()
@@ -195,9 +195,9 @@ def main():
     # A body that stops arriving: 408.
     c = Raw(port)
     c.send(b'POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n0123456789')
-    t = time.time()
+    t = time.monotonic()
     r = c.response(5)
-    print('stalled body: %s in time %s' % (status(r), 1.2 < time.time() - t < 3.5))
+    print('stalled body: %s in time %s' % (status(r), 1.2 < time.monotonic() - t < 3.5))
     c.close()
     # HTTP/1.0 closes after the answer.
     c = Raw(port)

@@ -106,7 +106,7 @@ def main():
     port = int(sys.argv[1])
     mb = int(sys.argv[2])
     total = mb * MIB
-    t = time.time()
+    t = time.monotonic()
     print('upload with a length: %s' % upload_h1(port, total, False))
     print('upload chunked: %s' % upload_h1(port, total, True))
     got, bad = download_h1(port, total, True)
@@ -120,7 +120,7 @@ def main():
     c.send(req('GET', '/quit'))
     c.response()
     c.close()
-    print('seconds %s' % ('few' if time.time() - t < 600 else 'many'))
+    print('seconds %s' % ('few' if time.monotonic() - t < 600 else 'many'))
 
 
 if __name__ == '__main__':

@@ -45,9 +45,9 @@ def main():
     c.start()
     c.request(1, '/hello')
     c.response(1)
-    t = time.time()
+    t = time.monotonic()
     code = c.goaway_code()
-    took = time.time() - t
+    took = time.monotonic() - t
     print('idle: ended %s, in time %s' % (code, 1.0 < took < 4.0))
     c.close()
     # Over the limit of 8 connections: an h2c client gets the 503 of HTTP/1.1 (the server cannot know yet what it speaks), then the end.

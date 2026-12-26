@@ -39,7 +39,7 @@ class Ws:
 
     def frame(self, wait=3):
         """The next frame (opcode, payload), or None at the end of the connection."""
-        end = time.time() + wait
+        end = time.monotonic() + wait
         while True:
             b = self.raw.buf
             if len(b) >= 2:
@@ -47,7 +47,7 @@ class Ws:
                 if len(b) >= 2 + n:
                     self.raw.buf = b[2 + n:]
                     return b[0] & 15, b[2:2 + n]
-            left = end - time.time()
+            left = end - time.monotonic()
             if left <= 0 or not self.raw.fill(left):
                 return None
 
@@ -56,8 +56,8 @@ def h2_read(c, on_goaway=None, wait=6):
     """Reads an HTTP/2 connection to its end: the GOAWAY frames (last stream, code) in order, the PING frames seen, the statuses by stream, and whether it closed. `on_goaway(n)`
     is called after the n-th GOAWAY is read and before the PING that came with it is answered."""
     goaways, pings, statuses, bodies = [], 0, {}, {}
-    end = time.time() + wait
-    while time.time() < end:
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
         f = c.read_frame(0.5)
         if f is None:
             if c.closed:
@@ -106,14 +106,14 @@ def main():
     late2.request(1, '/hello')
     print('HTTP/2 that sends between the GOAWAY frames, before: %s' % late2.response(1)[0])
     time.sleep(0.15)
-    t0 = time.time()
+    t0 = time.monotonic()
     c = Raw(port)
     c.send(get(b'/drain'))
     r = c.response()
     print('the request that starts it: %s' % status(r))
     c.close()
     done, _ = idle1.ended(3)
-    print('idle HTTP/1.1: closed %s within 300 ms %s' % (done, time.time() - t0 < 0.3))
+    print('idle HTTP/1.1: closed %s within 300 ms %s' % (done, time.monotonic() - t0 < 0.3))
     # HTTP/2: the first GOAWAY names no last stream (2^31-1) and the request sent after it is still answered; the second says which stream was the last.
     sent = []
 
@@ -123,13 +123,13 @@ def main():
             late2.request(3, '/hello')
 
     g, pings, st, bodies, closed = h2_read(idle2)
-    print('idle HTTP/2: GOAWAY %s, PING %d, closed %s within 300 ms %s' % (g, pings, closed, time.time() - t0 < 0.3))
+    print('idle HTTP/2: GOAWAY %s, PING %d, closed %s within 300 ms %s' % (g, pings, closed, time.monotonic() - t0 < 0.3))
     g, pings, st, bodies, closed = h2_read(late2, later)
     print('HTTP/2 between the GOAWAY frames: GOAWAY %s, PING %d, stream 3 %s %s, closed %s' % (g, pings, st.get(3), bodies.get(3, b'').decode(), closed))
     # WebSockets: the close frame 1001; the one that answers is closed at once, the other is cut when the grace is over.
     f = polite.frame(3)
     code = struct.unpack('>H', f[1][:2])[0] if f and f[0] == 8 and len(f[1]) >= 2 else None
-    print('WebSocket that answers: close %s, within 300 ms %s' % (code, time.time() - t0 < 0.3))
+    print('WebSocket that answers: close %s, within 300 ms %s' % (code, time.monotonic() - t0 < 0.3))
     polite.send(8, struct.pack('>H', 1001))
     print('  then closed %s' % polite.raw.ended(3)[0])
     r = held1.response(5)
@@ -139,10 +139,10 @@ def main():
     code = struct.unpack('>H', f[1][:2])[0] if f and f[0] == 8 and len(f[1]) >= 2 else None
     print('WebSocket that does not answer: close %s' % code)
     cut, _ = stubborn.raw.ended(5)
-    took = time.time() - t0
+    took = time.monotonic() - t0
     print('  cut %s after the grace %s, in time %s' % (cut, took >= GRACE - 0.1, took < GRACE + 2.5))
     got = stalled.ended(5)
-    took = time.time() - t0
+    took = time.monotonic() - t0
     print('stalled body: closed %s after the grace %s, no status sent %s' % (got[0], took >= GRACE - 0.1, stalled.buf == b''))
     time.sleep(0.2)
     try:

@@ -17,8 +17,8 @@ from raw_limits import Raw, get, status  # noqa: E402
 def h2_wait_end(c, sid, wait=4):
     """Reads until the stream `sid` ended and the connection did: (status, body, GOAWAY code or None, last stream of the GOAWAY, closed)."""
     st, body, code, last = None, b'', None, None
-    end = time.time() + wait
-    while time.time() < end:
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
         f = c.read_frame(0.5)
         if f is None:
             if c.closed:
@@ -55,7 +55,7 @@ def main():
     held2.start()
     held2.request(1, '/hold')
     time.sleep(0.15)
-    t = time.time()
+    t = time.monotonic()
     c = Raw(port)
     c.send(get(b'/drain'))
     r = c.response()
@@ -72,7 +72,7 @@ def main():
     st, body, code, last, closed = h2_wait_end(held2, 1, 4)
     print('in flight HTTP/2: %s %s, GOAWAY %s for stream %s, closed %s' % (st, body, code, last, closed))
     got = stalled.ended(3)
-    print('stalled body: closed %s before the idle time %s, no status sent %s' % (got[0], time.time() - t < 1.3, stalled.buf == b''))
+    print('stalled body: closed %s before the idle time %s, no status sent %s' % (got[0], time.monotonic() - t < 1.3, stalled.buf == b''))
     time.sleep(0.2)
     try:
         n = socket.create_connection(('127.0.0.1', port), timeout=2)

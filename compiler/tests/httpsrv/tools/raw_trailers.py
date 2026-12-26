@@ -24,8 +24,8 @@ def answer(port, data):
     c = Raw(port)
     c.send(data)
     r = c.response()
-    end = time.time() + 2
-    while not c.closed and time.time() < end and c.fill(0.2) is not False:
+    end = time.monotonic() + 2
+    while not c.closed and time.monotonic() < end and c.fill(0.2) is not False:
         pass
     closed = c.closed
     c.close()
