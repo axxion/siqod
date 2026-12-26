@@ -34,9 +34,14 @@ fn ffi_dlerror()->Ptr[U8]
 pub struct Lib{
 pub name:Str
 handle:Ptr[U8]
+// 1 once `close` ran: the handle is unloaded once, whichever copy closes.
+priv closed:Atomic[Int]
 }
 /// Loads the library `name`: `err` with the reason when it cannot be found or loaded.
 pub fn open(name:Str)->Res[ffi.Lib,Str]!ffi!unsafe{
+if name.contains("\0"){
+return err("cannot load a library whose name holds a NUL")
+}
 unsafe{
 let c=name.to_c()
 var h:Ptr[U8]=Ptr.null()
@@ -52,17 +57,26 @@ if Int.os_windows(){
 }else{
 let e=ffi_dlerror()
 if not e.is_null(){
-why="{why}: {Str.from_c(e)}"
+why="{why}: {Bytes.from_c(e).text_lossy()}"
 }
 }
 return err(why)
 }
-ok(ffi.Lib{name:name,handle:h})
+ok(ffi.Lib{name:name,handle:h,closed:Atomic.new(0)})
+}
+}
+/// `with lib = ffi.open(..)? { }` unloads the library when the block is left: no address `symbol` gave may be used after it.
+impl Scope for ffi.Lib{
+fn exit(mut self)!ffi!unsafe{
+self.close()
 }
 }
 impl ffi.Lib{
-/// The address of the symbol `name` of the library, or `none` when it has none; call it through a `@fnptr` function.
+/// The address of the symbol `name` of the library, or `none` when it has none or the library was closed; call it through a `@fnptr` function.
 pub fn symbol(self,name:Str)->Opt[Ptr[U8]]!ffi!unsafe{
+if self.closed.load()!=0 or name.contains("\0"){
+return none
+}
 unsafe{
 let c=name.to_c()
 var p:Ptr[U8]=Ptr.null()
@@ -79,8 +93,11 @@ some(p)
 }
 }
 }
-/// Unloads the library: the addresses `symbol` gave must not be called afterwards.
+/// Unloads the library (for every copy of the handle; closing it again does nothing): the addresses `symbol` gave must not be called afterwards.
 pub fn close(self)!ffi!unsafe{
+if self.closed.swap(1)!=0{
+return
+}
 unsafe{
 if Int.os_windows(){
 let _r=ffi_w32_free(self.handle)
@@ -99,6 +116,14 @@ let _r=ffi_dlclose(self.handle)
 pub struct Image{
 p:Ptr[U8]
 pub size:Int
+// 1 once `free` ran: the memory goes back once, whichever copy frees it.
+priv freed:Atomic[Int]
+}
+/// `with img = ffi.Image.new(16) { }` frees the memory when the block is left: C must not keep its address.
+impl Scope for ffi.Image{
+fn exit(mut self)!unsafe{
+self.free()
+}
 }
 impl ffi.Image{
 /// A zeroed image of `size` bytes (at least 1).
@@ -106,11 +131,14 @@ pub fn new(size:Int)->ffi.Image!unsafe
 requires size>=1
 {
 unsafe{
-ffi.Image{p:Ptr.alloc(size),size:size}
+ffi.Image{p:Ptr.alloc(size),size:size,freed:Atomic.new(0)}
 }
 }
-/// Releases the memory.
+/// Releases the memory (for every copy of the image; freeing it again does nothing).
 pub fn free(self)!unsafe{
+if self.freed.swap(1)!=0{
+return
+}
 unsafe{
 self.p.free()
 }

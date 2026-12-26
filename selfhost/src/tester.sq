@@ -356,7 +356,8 @@ let saved=it.host
 let guard:Shared[Str]=Shared.new("")
 it.host=host.guarded(saved,cfg.limit,guard)
 it.tick_at=if cfg.limit>0{9223372036854775807}else{-1}
-it.watch=cfg.limit>0
+it.watch=true
+it.sim=host.simulated(saved)
 let key=label(t.name,file)
 let started=time.unix_millis()
 let _add=cfg.running.modify(|m|{
@@ -372,6 +373,7 @@ let _o=w.remove(key)
 })
 it.tick_at=-1
 it.watch=false
+it.sim=false
 it.host=saved
 let said=guard.read(|s|s)
 if said!=""and r.failure.is_none(){
@@ -418,11 +420,19 @@ out="{out}\n  at {line[i+4..line.len()]} (in {line[0..i]})"
 none=>{}
 }
 }
+return with_waiting(it,out)
+}
+let said=placed(it,m)
+if it.is_deadlock(m){with_waiting(it,said)}else{said}
+}
+fn with_waiting(it:interp.Interp,m:Str)->Str{
+var out=m
 for line in it.waiting(){
 out="{out}\n  {line}"
 }
-return out
+out
 }
+fn placed(it:interp.Interp,m:Str)->Str{
 if m.contains("\n  at "){
 return m
 }
@@ -989,7 +999,7 @@ if t.is_prop{
 // `run_all` with the plain tests run by a native program built without counters (`covermode.sq`), a child process for each, `jobs` at a time. The
 // program is kept for the next run when the package is known (`native_scratch`, named by `cache_key`). What the program cannot run (a `prop`, a
 // `fuzz` block), and every test when it cannot be built, runs on the interpreter; so does a test that failed natively, for its message and trace.
-fn run_native_plain(p:lower.Lowered,ids:List[Int],dirs:List[TestCfg],main_path:Str,src:diag.Source,root:Opt[Str],stddir:Str,passes:Int,whole:Bool,jobs:Int)->List[Ran]!io!fs!env!time!net!unsafe!ffi!async{
+fn run_native_plain(p:lower.Lowered,ids:List[Int],dirs:List[TestCfg],main_path:Str,src:diag.Source,root:Opt[Str],stddir:Str,passes:Int,whole:Bool,jobs:Int,check_ptr:Bool)->List[Ran]!io!fs!env!time!net!unsafe!ffi!async{
 var number:Map[Int,Int]=Map.new()
 var n=0
 for ti in 0..p.5.len(){
@@ -1025,8 +1035,9 @@ var ready=false
 var cached=false
 var built_ms=0
 var stop=""
+let built_with=if check_ptr{passes|opt.CHECKPTR}else{passes}
 if refused<ids.len(){
-let key=cache_key(root,main_path,whole,stddir,passes,target,p)
+let key=cache_key(root,main_path,whole,stddir,built_with,target,p)
 (scratch,local)=native_scratch(base,key)
 let kept=if local{""}else{"{scratch}/siq-test-{key.byte_slice(0,32)}{ext}"}
 run_dir=rundir.fresh(scratch)
@@ -1039,7 +1050,7 @@ ready=true
 cached=true
 }else{
 let t0=time.now()
-match build.executable_in(main_path,build.std_dir(stddir),target,false,false,"",passes|opt.COVN|opt.NATT,whole){
+match build.executable_in(main_path,build.std_dir(stddir),target,false,false,"",built_with|opt.COVN|opt.NATT,whole){
 ok(built)=>{
 // The program is written whole and closed under a name of this run alone, checked by its size, and only then moved to the name of its key and run.
 let mine="{run_dir}/siq-test{ext}"
@@ -1086,6 +1097,10 @@ left="{exe}.crashed"
 }
 io.eprint("native: {crash_text} ({crashed_native} test(s)); the executable is left at `{left}`")
 }
+}else if stop!=""and check_ptr{
+// The interpreter checks no pointer: a program that cannot be built has no verdict.
+io.eprint("error: --check-ptr: the program was not built natively ({stop})")
+proc.quit(2)
 }else if stop!=""{
 io.eprint("native: the program was not built natively ({stop}): every test runs on the interpreter")
 for k in 0..ids.len(){
@@ -1102,7 +1117,7 @@ var failed_native=0
 for k in 0..ids.len(){
 match ran_native.get(k){
 some(r)=>{
-if not r.ok and not r.late{
+if not r.ok and not r.late and not check_ptr{
 failed_native+=1
 via[k]="interpreter: the native program failed"
 again_ids.push(ids[k])
@@ -1128,8 +1143,8 @@ var out:List[Ran]=[]
 for k in 0..ids.len(){
 match ran_native.get(k){
 some(r)=>{
-if r.ok or r.late{
-out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:if r.late{some(r.err)}else{none},micros:r.micros,cases:-1,sim:-1,seed:-1,hash:"",out:r.printed,mode:"",via:"native"})
+if r.ok or r.late or check_ptr{
+out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:if r.late or not r.ok{some(r.err)}else{none},micros:r.micros,cases:-1,sim:-1,seed:-1,hash:"",out:r.printed,mode:"",via:"native"})
 }else{
 var again=interpreted.get(k).unwrap()
 again.via=via[k]
@@ -1328,7 +1343,7 @@ for s in seeds{
 let kd=if o.keep_dir!=""and o.keep_all{"{o.keep_dir}/seed-{s}"}else{""}
 it.keep_on=kd!=""
 it.kept_fs=[]
-let w=simhost.make(base,s,keep,o.allow,t.sim_clean,o.race)
+let w=simhost.make(host.polled(base,cfg.limit),s,keep,o.allow,t.sim_clean,o.race)
 it.host=w.host
 let r=run_one_plain(mut it,file,t,cfg)
 it.host=base
@@ -1348,7 +1363,7 @@ let body=simhost.trace_log(w).map(|l|"{l}\n").join("")
 let _w=fs.append_text(o.trace,"{head}{body}")
 }
 if o.verify{
-let w2=simhost.make(base,s,true,o.allow,t.sim_clean,o.race)
+let w2=simhost.make(host.polled(base,cfg.limit),s,true,o.allow,t.sim_clean,o.race)
 it2.host=w2.host
 let r2=run_one_plain(mut it2,file,t,cfg)
 it2.host=base
@@ -1366,7 +1381,7 @@ kept="{o.keep_dir}/seed-{s}"
 if not o.keep_all{
 it2.keep_on=true
 it2.kept_fs=[]
-let wk=simhost.make(base,s,false,o.allow,t.sim_clean,o.race)
+let wk=simhost.make(host.polled(base,cfg.limit),s,false,o.allow,t.sim_clean,o.race)
 it2.host=wk.host
 let _again=run_one_plain(mut it2,file,t,cfg)
 it2.host=base
@@ -1744,6 +1759,7 @@ var jobs=1
 var limit=TIMEOUT
 var with_cov=false
 var with_native=false
+var with_check_ptr=false
 var lcov_path=""
 var cov_min=-1
 var with_sim=false
@@ -1803,6 +1819,8 @@ proc.quit(2)
 with_cov=true
 }else if a=="--native"{
 with_native=true
+}else if a=="--check-ptr"{
+with_check_ptr=true
 }else if a=="--lcov"or a.starts_with("--lcov="){
 if a.starts_with("--lcov="){
 lcov_path=a.byte_slice(7,a.byte_len())
@@ -1991,6 +2009,19 @@ o.passes=opt.COVER
 if with_native and only_changed{
 io.eprint("error: --native cannot be used with --changed")
 proc.quit(2)
+}
+if with_check_ptr{
+if not with_native or with_cov or with_sim{
+io.eprint("error: --check-ptr checks the tests of `siq test --native`, without --coverage and --sim")
+proc.quit(2)
+}
+match build.check_ptr_refusal(build.host_target(),false,false){
+some(e)=>{
+io.eprint("error: {e}")
+proc.quit(2)
+}
+none=>{}
+}
 }
 if with_native and with_sim and(sim_trace!=""or keep_fs!=""){
 io.eprint("error: --native with --sim does not support {if sim_trace!=""{"--trace"}else{"--keep-fs"}} (interpreter only)")
@@ -2238,7 +2269,7 @@ ran=run_simulated_native(p,ids,dirs,main_path,checked.2,roots[mi],o.stddir,o.pas
 ran=run_simulated(p,ids,dirs,main_path,checked.2,sim_seeds,sopts)
 }
 }else if with_native{
-ran=run_native_plain(p,ids,dirs,main_path,checked.2,roots[mi],o.stddir,o.passes,whole[mi],jobs)
+ran=run_native_plain(p,ids,dirs,main_path,checked.2,roots[mi],o.stddir,o.passes,whole[mi],jobs,with_check_ptr)
 }else{
 ran=run_all(p,ids,dirs,main_path,checked.2,o.stddir,o.passes,whole[mi],jobs)
 }

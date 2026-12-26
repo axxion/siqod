@@ -43,7 +43,7 @@ pub fn crc32(crc:U64,buf:Ptr[U8],len:U32)->U64
 }
 fn checksum(text:Str)->U64!ffi!unsafe{
 unsafe{
-let p=text.to_c()
+let p=text.to_bytes().to_c()
 let sum=crc32(0,p,text.byte_len().to[U32]())
 p.free()
 sum

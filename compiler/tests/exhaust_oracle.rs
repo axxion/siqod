@@ -27,6 +27,7 @@ enum Ty {
     Opt(Box<Ty>),
     Res(Box<Ty>, Box<Ty>),
     Tup(Vec<Ty>),
+    List(Box<Ty>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +36,7 @@ enum V {
     I(i64),
     C(usize, Vec<V>),
     T(Vec<V>),
+    L(Vec<V>),
 }
 
 /// A pattern. `Rng(lo, hi, exclusive_style)` matches `lo..=hi`.
@@ -48,6 +50,8 @@ enum Pt {
     Var(usize, Vec<Pt>, bool),
     Tup(Vec<Pt>),
     Or(Vec<Pt>),
+    /// `[pre.., .., post..]`; without the middle (`None`) a fixed length. `Some(true)` binds the rest.
+    Slice(Vec<Pt>, Option<bool>, Vec<Pt>),
 }
 
 /// The variants of an enum type: name, field types, and the field names of a named variant.
@@ -75,6 +79,7 @@ fn name(t: &Ty) -> String {
         Ty::Opt(a) => format!("Opt[{}]", name(a)),
         Ty::Res(a, b) => format!("Res[{},{}]", name(a), name(b)),
         Ty::Tup(ts) => format!("({})", ts.iter().map(name).collect::<Vec<_>>().join(",")),
+        Ty::List(a) => format!("List[{}]", name(a)),
     }
 }
 
@@ -84,6 +89,7 @@ fn has_int(t: &Ty) -> bool {
         Ty::Opt(a) => has_int(a),
         Ty::Res(a, b) => has_int(a) || has_int(b),
         Ty::Tup(ts) => ts.iter().any(has_int),
+        Ty::List(a) => has_int(a),
         _ => false,
     }
 }
@@ -92,6 +98,17 @@ fn values(t: &Ty) -> Vec<V> {
     match t {
         Ty::Bool => vec![V::B(false), V::B(true)],
         Ty::I8 => (-128..=127).map(V::I).collect(),
+        // The patterns name at most three elements, so lists of up to five stand for every longer one.
+        Ty::List(a) => {
+            let vs = values(a);
+            let mut all = vec![V::L(vec![])];
+            let mut last: Vec<Vec<V>> = vec![vec![]];
+            for _ in 0..5 {
+                last = last.into_iter().flat_map(|p| vs.iter().map(move |v| [p.clone(), vec![v.clone()]].concat())).collect();
+                all.extend(last.iter().cloned().map(V::L));
+            }
+            all
+        }
         Ty::Tup(ts) => {
             let mut out = vec![vec![]];
             for t in ts {
@@ -124,6 +141,10 @@ fn matches(p: &Pt, v: &V) -> bool {
         (Pt::Var(i, ps, _), V::C(j, vs)) => i == j && ps.len() == vs.len() && ps.iter().zip(vs).all(|(p, v)| matches(p, v)),
         (Pt::Tup(ps), V::T(vs)) => ps.iter().zip(vs).all(|(p, v)| matches(p, v)),
         (Pt::Or(ps), v) => ps.iter().any(|p| matches(p, v)),
+        (Pt::Slice(pre, rest, post), V::L(vs)) => {
+            let fits = if rest.is_some() { vs.len() >= pre.len() + post.len() } else { vs.len() == pre.len() };
+            fits && pre.iter().zip(vs).all(|(p, v)| matches(p, v)) && post.iter().rev().zip(vs.iter().rev()).all(|(p, v)| matches(p, v))
+        }
         _ => false,
     }
 }
@@ -161,6 +182,15 @@ fn show(p: &Pt, t: &Ty) -> String {
             format!("({})", ps.iter().zip(ts).map(|(p, t)| show(p, t)).collect::<Vec<_>>().join(","))
         }
         Pt::Or(ps) => ps.iter().map(|p| show(p, t)).collect::<Vec<_>>().join("|"),
+        Pt::Slice(pre, rest, post) => {
+            let Ty::List(e) = t else { panic!("list pattern on {t:?}") };
+            let mut parts: Vec<String> = pre.iter().map(|p| show(p, e)).collect();
+            if let Some(bind) = rest {
+                parts.push(if *bind { format!("..r{}", pre.len() * 3 + post.len()) } else { "..".into() });
+            }
+            parts.extend(post.iter().map(|p| show(p, e)));
+            format!("[{}]", parts.join(","))
+        }
     }
 }
 
@@ -184,7 +214,7 @@ impl Rng {
 const INTS: [i64; 8] = [-128, -1, 0, 1, 2, 5, 100, 127];
 
 fn gen_ty(r: &mut Rng, depth: usize) -> Ty {
-    let k = r.below(if depth > 1 { 6 } else { 12 });
+    let k = r.below(if depth > 1 { 6 } else { 15 });
     match k {
         0 => Ty::Bool,
         1 => Ty::I8,
@@ -196,6 +226,9 @@ fn gen_ty(r: &mut Rng, depth: usize) -> Ty {
         8 => Ty::Tup(vec![Ty::Bool, Ty::Bool, Ty::Bool]),
         9 => Ty::Opt(Box::new(Ty::Opt(Box::new(Ty::Opt(Box::new(Ty::Bool)))))),
         10 => Ty::Tup(vec![Ty::Color, Ty::Sh]),
+        12 => Ty::List(Box::new(Ty::Bool)),
+        13 => Ty::Opt(Box::new(Ty::List(Box::new(Ty::Color)))),
+        14 => Ty::Tup(vec![Ty::List(Box::new(Ty::Bool)), Ty::Bool]),
         _ => Ty::Opt(Box::new(Ty::Sh)),
     }
 }
@@ -228,6 +261,14 @@ fn gen_pat(r: &mut Rng, t: &Ty, depth: usize, in_or: bool, binds: &mut usize) ->
             }
         }
         Ty::Tup(ts) => Pt::Tup(ts.iter().map(|t| gen_pat(r, t, depth + 1, in_or, binds)).collect()),
+        Ty::List(e) => {
+            let dots = r.chance(55);
+            let (a, b) = if dots { (r.below(3), r.below(3)) } else { (r.below(4), 0) };
+            let pre = (0..a).map(|_| gen_pat(r, e, depth + 1, true, binds)).collect();
+            let post = (0..b).map(|_| gen_pat(r, e, depth + 1, true, binds)).collect();
+            // A rest that binds is a name: not inside an or-pattern, whose sides must bind the same names.
+            Pt::Slice(pre, dots.then(|| !in_or && r.chance(20)), post)
+        }
         _ => {
             let vs = variants(t);
             let i = r.below(vs.len());
@@ -244,6 +285,7 @@ fn value_pat(v: &V) -> Pt {
         V::I(i) => Pt::I(*i),
         V::C(i, a) => Pt::Var(*i, a.iter().map(value_pat).collect(), false),
         V::T(a) => Pt::Tup(a.iter().map(value_pat).collect()),
+        V::L(a) => Pt::Slice(a.iter().map(value_pat).collect(), None, vec![]),
     }
 }
 
@@ -338,6 +380,29 @@ impl Parser<'_> {
                 ps.push(self.pat(t)?);
             }
             return if self.eat(b')') { Ok(Pt::Tup(ps)) } else { Err("a closing parenthesis".into()) };
+        }
+        if self.eat(b'[') {
+            let Ty::List(e) = t else { return Err(format!("a list witness for {t:?}")) };
+            let (mut pre, mut post, mut rest) = (vec![], vec![], None);
+            loop {
+                if self.eat(b']') {
+                    return Ok(Pt::Slice(pre, rest, post));
+                }
+                if self.eat(b',') {
+                    continue;
+                }
+                if self.eat(b'.') {
+                    self.eat(b'.');
+                    rest = Some(false);
+                    continue;
+                }
+                let p = self.pat(e)?;
+                if rest.is_some() {
+                    post.push(p);
+                } else {
+                    pre.push(p);
+                }
+            }
         }
         let id = self.ident();
         match id.as_str() {

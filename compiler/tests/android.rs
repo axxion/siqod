@@ -488,7 +488,8 @@ fn programs_run_on_android_like_on_the_interpreter() {
                     Some(msg) => {
                         assert_eq!(status, Some(101), "{abi} {name}: exit status");
                         let err = stderr.trim_end();
-                        assert!(err.starts_with("error: ") && err.lines().skip(1).all(|l| l.starts_with("  in ")), "{abi} {name}: trap `{err}`, interpreter `{msg}`");
+                        // The message, the two sides of a failed contract, then the call trace (as in macos.rs).
+                        assert!(err.starts_with("error: ") && err.lines().skip(1).all(|l| ["  in ", "  left: ", "  right: "].iter().any(|p| l.starts_with(p))), "{abi} {name}: trap `{err}`, interpreter `{msg}`");
                     }
                 }
             }

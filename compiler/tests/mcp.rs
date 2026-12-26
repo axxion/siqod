@@ -198,7 +198,7 @@ fn the_mcp_server_answers_what_was_recorded() {
     c.request("ping", "{}");
     let list = c.request("tools/list", "{}");
     let names: Vec<String> = json::parse(&list).unwrap().get("result").unwrap().get("tools").unwrap().as_array().unwrap().iter().map(|t| t.get("name").unwrap().as_str().unwrap().to_string()).collect();
-    assert_eq!(names, ["check", "fix", "ctx", "api", "query", "explain", "topic", "run", "test", "fmt", "build"]);
+    assert_eq!(names, ["check", "fix", "ctx", "api", "query", "rename", "explain", "topic", "run", "test", "fmt", "build"]);
 
     // check: brief by default, one line per finding
     let (text, failed) = c.tool("check", &format!("{{\"source\":{}}}", json::str("print(1)")));
@@ -2168,6 +2168,7 @@ fn the_tool_hints_are_labels_that_are_true() {
         ("ctx", [true, false, true, false]),
         ("api", [true, false, true, false]),
         ("query", [true, false, true, false]),
+        ("rename", [false, true, true, false]),
         ("explain", [true, false, true, false]),
         ("topic", [true, false, true, false]),
         ("run", [false, true, false, true]),

@@ -95,6 +95,16 @@ pub origin:MethodOrigin
 // The other candidates of an ambiguous name: trait names, "" for the type's own method (empty: not ambiguous).
 pub clash:List[Str]
 }
+// One of them: where its error and its call are, what it can have left out, what was taken, and the patch for each choice.
+struct ShortCall{
+at:Int
+group:Str
+fits:List[Int]
+used:Int
+points:List[Int]
+types_of:List[Str]
+args:List[(Int,Int)]
+}
 pub struct Ck{
 pub cx:tyctx.Cx
 pub uses:Map[Int,resolver.Def]
@@ -210,6 +220,12 @@ pub json_seen:List[Int]
 // argument, and the outer variables each closure changes through a cell (by the key of its body).
 pub cap_changes:List[CapChange]
 pub closure_calls:List[ast.Expr]
+// The E0405 of calls that lack `mut`, by the function and the parameter: (`name i`, where the argument starts); and the parameters that a
+// call gives a temporary, which were meant as local copies.
+pub lent_calls:List[(Str,Int)]
+// The calls of a declared function that lack one argument (`settle_short_calls`).
+short_calls:List[ShortCall]
+pub copy_params:Set[Str]
 pub byref:Map[Int,List[Int]]
 // The closures (offsets of their bodies) that change an outer variable and are given to a parameter the callee hands to the
 // tasks of a `task.scope` (`http.Server.serve`): they must not wait (E0485, `effects.sq`).
@@ -576,7 +592,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),qualified:[],prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),qualified:[],prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],lent_calls:[],short_calls:[],copy_params:Set.new(),byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
 }
 // Whether the type mentions a type parameter: what it is depends on the instance.
 /// Whether the method `name` of a `Ptr[T]` needs a `T` with a form in raw memory.
@@ -2532,7 +2548,43 @@ for a in alts{
 self.check_pat(a,expected)
 }
 }
+Slice{pre,rest,post}=>self.check_slice_pat(p,pre,rest,post,expected)
 }
+}
+// A list pattern: the value is a `List[T]`; an element pattern matches a `T`, `..r` the rest as a `List[T]`.
+fn check_slice_pat(mut self,p:ast.Pat,pre:List[ast.Pat],rest:Opt[ast.Pat],post:List[ast.Pat],expected:types.Ty){
+var elem=types.Ty.TError
+match self.shallow(expected){
+TError=>{}
+TBuiltin(b,args)=>{
+if b==types.BuiltinTy.List and args.len()==1{
+elem=args[0]
+}else{
+self.slice_refused(p,expected)
+}
+}
+TVar(_)=>{
+elem=self.fresh()
+self.mismatch(p.span,expected,types.Ty.TBuiltin(types.BuiltinTy.List,[elem]))
+}
+_=>self.slice_refused(p,expected)
+}
+for q in pre{
+self.check_pat(q,elem)
+}
+match rest{
+some(r)=>self.check_pat(r,if elem==types.Ty.TError{types.Ty.TError}else{types.Ty.TBuiltin(types.BuiltinTy.List,[elem])})
+none=>{}
+}
+for q in post{
+self.check_pat(q,elem)
+}
+}
+fn slice_refused(mut self,p:ast.Pat,expected:types.Ty){
+let sh=self.show(expected)
+var d=diag.error("E0412",p.span.lo,p.span.hi,"a list pattern matches a `List`, found `{sh}`")
+d.note("a `FixList`, `Array` or `Bytes` has no list patterns: test `xs.len()` and read `xs[i]`")
+self.cx.findings.push(d)
 }
 fn check_struct_pat(mut self,p:ast.Pat,path:List[ast.Ident],fields:List[(ast.Ident,Opt[ast.Pat])],rest:Bool,expected:types.Ty){
 let last=path[path.len()-1]
@@ -3096,6 +3148,22 @@ d.note("a closure with two parameters where one pair is given takes the pair apa
 }
 }
 none=>{}
+}
+}
+_=>{}
+}
+// `xs.pop().0`: the pair is inside the `Opt`.
+match bt{
+TAdt(id,args)=>{
+if(id==0 or id==1)and not args.is_empty(){
+match self.shallow(args[0]){
+TTuple(ts)=>{
+if index<ts.len(){
+d.guess_fix(base.span.hi,base.span.hi,".unwrap()")
+}
+}
+_=>{}
+}
 }
 }
 _=>{}
@@ -4154,6 +4222,54 @@ if mode==ast.ParamMode.Mut{
 d.note("applying the fix lets the function change the caller's variable; `mut` on a parameter is not a local copy: drop it from the parameter and write `var y=x` in the body when the caller's variable must stay as it is")
 }
 }
+// `print(a, b)` prints the values with a space between them elsewhere: one text with the values inside, `print("{a} {b}")`. Not for a text with
+// placeholders (`"{} items"`), whose values go where the placeholders stand.
+fn print_values_fix(self,mut d:diag.Diag,e:ast.Expr,args:List[ast.Arg]){
+var parts:List[Str]=[]
+for a in args{
+let t=self.src.byte_slice(a.expr.span.lo,a.expr.span.hi)
+if t.contains("\n")or t.contains("\{}")or t.contains("%"){
+return
+}
+match a.expr.kind{
+StrLit(_)=>parts.push(t.byte_slice(1,t.byte_len()-1))
+_=>parts.push("\{{t}}")
+}
+}
+d.fix(args[0].expr.span.lo,args[args.len()-1].expr.span.hi,"\"{parts.join(" ")}\"")
+}
+// A temporary is given for the `mut` parameter `i` of a function of this package: no caller's variable was meant to change there, so the likely
+// patch is the local copy that Rust's `mut x` is: the parameter without `mut`, and `var x=x` first in the body.
+fn local_copy_fix(self,mut d:diag.Diag,callee:ast.Expr,i:Int){
+let f=match callee.kind{
+Ident(_)=>{
+match self.uses.get(callee.span.lo){
+some(Item(k))=>{
+match self.cx.items[k].kind{
+Fn(f)=>f
+_=>return
+}
+}
+_=>return
+}
+}
+_=>return
+}
+let body=match f.body{
+some(b)=>b
+none=>return
+}
+if i>=f.params.len()or self.pkg_at(f.name.span.lo)!=self.pkg_at(callee.span.lo){
+return
+}
+let p=f.params[i]
+let at=p.name.span.lo
+if at<4 or self.src.byte_slice(at-4,at)!="mut "or self.src.byte_slice(body.span.lo,body.span.lo+1)!="\{"{
+return
+}
+d.guess_fix(at-4,at,"")
+d.guess_fix(body.span.lo+1,body.span.lo+1,"\nvar {p.name.name}={p.name.name}")
+}
 fn arith_impl(mut self,e:ast.Expr,tr:Str,lt:types.Ty,op:Str){
 match self.implements(lt,tr){
 some(good)=>{
@@ -4309,6 +4425,8 @@ _=>{}
 let ct=self.shallow(ct0)
 match ct{
 TFn(params,ret,_)=>{
+// The parameter a call lacks, when it is not the last one: the arguments are read against the others.
+var lacking=-1
 // `ok(VI(1))` where a `Res[Val, E]` is wanted: the argument is expected to be a `Val` (so the bare `VI` is a variant).
 match callee.kind{
 Ident(n)=>{
@@ -4338,7 +4456,19 @@ self.err("E0404",e.span.lo,e.span.hi,"`{fname}` takes at least {params.len()} ar
 }else if not variadic and params.len()!=args.len(){
 let fname=src_text(callee)
 var d=diag.error("E0404",e.span.lo,e.span.hi,"`{fname}` takes {params.len()} argument{if params.len()==1{""}else{"s"}}, but {args.len()} were given")
+if(fname=="max"or fname=="min")and args.len()!=2 and not args.is_empty(){
+// `max(xs)`, `max(a, b, c)` of Python: the largest of a list is its method (an `Opt`: a list may be empty).
+if args.len()==1{
+d.guess_fix(e.span.lo,args[0].expr.span.lo,"")
+d.guess_fix(args[0].expr.span.hi,e.span.hi,".{fname}().unwrap()")
+}else{
+d.guess_fix(e.span.lo,args[0].expr.span.lo,"[")
+d.guess_fix(args[args.len()-1].expr.span.hi,e.span.hi,"].{fname}().unwrap()")
+}
+d.note("`{fname}(a,b)` takes two values; the {if fname=="max"{"largest"}else{"smallest"}} of a list is `xs.{fname}()`, an `Opt` (`none` for an empty list)")
+}
 if fname=="print"and args.len()>1{
+self.print_values_fix(mut d,e,args)
 // `print("{} items", n)`: the other values go inside the text (9.543).
 if is_place_expr(args[1].expr){
 let shown=src_text(args[1].expr)
@@ -4354,20 +4484,67 @@ if types.is_mut_arg(params[i]){
 lent=true
 }
 }
-if args.len()<params.len()and not lent and fname!="cli.parse"and fname!="cli.try_parse"{
+if args.len()<params.len()and not lent and d.fixes.is_empty()and fname!="cli.parse"and fname!="cli.try_parse"{
 var text=""
 var specs:List[(Str,Str)]=[]
 for i in args.len()..params.len(){
 text="{text}{if i>0{", "}else{""}}todo()"
 specs.push(("arg{i + 1}",self.cx.show(types.unmut(params[i]))))
 }
-let at=if args.is_empty(){e.span.hi-1}else{args[args.len()-1].expr.span.hi}
+var at=if args.is_empty(){e.span.hi-1}else{args[args.len()-1].expr.span.hi}
+let callee_id=self.callee_id(callee)
+if callee_id!=""{
+d.group="{callee_id}/{params.len()}/{args.len()}"
+}
+if args.len()+1==params.len()and not args.is_empty(){
+// One argument is missing: the last place that fits what stands, unless the other calls of the function say else (`settle_short_calls`).
+let fits=self.lacking_fits(params,args)
+let used=if fits.is_empty(){args.len()}else{fits[fits.len()-1]}
+var open=callee.span.hi
+while open<e.span.hi and self.src.byte_at(open)!=40{
+open+=1
+}
+var points:List[Int]=[open+1]
+for a in args{
+points.push(a.expr.span.hi)
+}
+let types_of=params.map(|p|self.cx.show(types.unmut(p)))
+if used<args.len(){
+lacking=used
+}
+at=points[used]
+text=if used==0{"todo(), "}else{", todo()"}
+specs=[("arg{used + 1}",types_of[used])]
+if d.group!=""{
+self.short_calls.push(ShortCall{at:e.span.lo,group:d.group,fits:fits,used:used,points:points,types_of:types_of,args:args.map(|a|(a.expr.span.lo,a.expr.span.hi))})
+}
+}
 d.fix(at,at,text)
 d.name_holes(specs)
 }
 self.cx.findings.push(d)
 }
 var modes=self.param_modes(callee)
+var slots=params
+if lacking>=0{
+var rest:List[types.Ty]=[]
+for i in 0..params.len(){
+if i!=lacking{
+rest.push(params[i])
+}
+}
+slots=rest
+match modes{
+some(ms)=>{
+if lacking<ms.len(){
+var left=ms
+let _gone=left.remove(lacking)
+modes=some(left)
+}
+}
+none=>{}
+}
+}
 if modes.is_none(){
 // A closure or function value: its type says which parameters are lent for change (7.18).
 modes=some(params.map(|p|if types.is_mut_arg(p){ast.ParamMode.Mut}else if types.is_own_arg(p){ast.ParamMode.Own}else{ast.ParamMode.Borrow}))
@@ -4382,8 +4559,8 @@ var first_t=types.Ty.TError
 for i in 0..args.len(){
 let a=args[i]
 var pt:Opt[types.Ty]=none
-if i<params.len(){
-pt=some(types.unmut(params[i]))
+if i<slots.len(){
+pt=some(types.unmut(slots[i]))
 }
 let at0=self.check_expr(a.expr,pt)
 if i==0{
@@ -4417,11 +4594,23 @@ self.cx.findings.push(d)
 // parameter is most likely a local copy that was meant.
 var d=diag.error("E0405",at.lo,at.hi,"parameter {i + 1} takes `mut`, but this argument is not a variable")
 d.note("the function changes its own copy of a parameter marked `mut`; if that is all it needs, drop `mut` from the parameter and write `var y=p` in the body; if the caller's variable must change, pass a variable, a field of one or an element of a list")
+self.local_copy_fix(mut d,callee,i)
+if not d.fixes.is_empty(){
+// One cause, one error: the calls that lack `mut` for this parameter are right once it is a local copy.
+let which="{src_text(callee)} {i}"
+let _new=self.copy_params.insert(which)
+let gone=self.lent_calls.filter(|c|c.0==which).map(|c|c.1)
+self.cx.findings=self.cx.findings.filter(|x|x.code!="E0405"or x.fixes.is_empty()or not gone.contains(x.lo))
+}
 self.cx.findings.push(d)
 }else{
 var d=diag.fixed("E0405",at.lo,at.hi,"parameter {i + 1} takes `{kw_text(ms[i]).trim()}`; the call must say so",at.lo,at.lo,kw_text(ms[i]))
 self.mut_param_note(mut d,ms[i])
+let which="{src_text(callee)} {i}"
+if not self.copy_params.contains(which)or ms[i]!=ast.ParamMode.Mut{
+self.lent_calls.push((which,at.lo))
 self.cx.findings.push(d)
+}
 }
 }
 }
@@ -4494,6 +4683,129 @@ let _t=self.check_expr(a.expr,none)
 self.fresh()
 }
 // Parameter passing modes of a directly named function.
+// What a type and a written value have in common when it can be told without checking the value: "" when it cannot.
+fn kind_word(self,t:types.Ty)->Str{
+match self.shallow(t){
+TInt(_)=>"int"
+TFloat(_)=>"float"
+TStr=>"str"
+TBool=>"bool"
+TChar=>"char"
+TAdt(id,_)=>"adt {id}"
+// A variable so far bound by a number only.
+TVar(v)=>if self.kinds[v]==1 or self.kinds[v]==3{"int"}else if self.kinds[v]==2{"float"}else{""}
+TBytes|TUnit|TNever|TTuple(_)|TBuiltin(_,_)|TConst(_)|TFn(_,_,_)|TParam(_)|TDyn(_)|TError=>""
+}
+}
+// A call with one argument fewer than its parameters: the parameters it can have left out, by what its literals and
+// variables are.
+fn lacking_fits(self,params:List[types.Ty],args:List[ast.Arg])->List[Int]{
+var words:List[Str]=[]
+for a in args{
+words.push(match a.expr.kind{
+IntLit(_)=>"int"
+FloatLit(_)=>"float"
+StrLit(_)=>"str"
+BoolLit(_)=>"bool"
+CharLit(_)=>"char"
+Ident(_)=>match self.uses.get(a.expr.span.lo){
+some(Local(lid))=>if lid>=0 and lid<self.locals.len(){
+match self.locals[lid]{
+some(t)=>self.kind_word(t)
+none=>""
+}
+}else{
+""
+}
+_=>""
+}
+_=>""
+})
+}
+var fits:List[Int]=[]
+for k in 0..params.len(){
+var good=true
+for i in 0..args.len(){
+let want=self.kind_word(types.unmut(params[if i<k{i}else{i+1}]))
+if words[i]!=""and want!=""and words[i]!=want{
+good=false
+}
+}
+if good{
+fits.push(k)
+}
+}
+fits
+}
+// The function or method a call names, the same text for every call of it, after the place of its declaration (a library one
+// is ungrouped, `lower`): "" for a value that is called and for what the prelude declares.
+fn callee_id(self,callee:ast.Expr)->Str{
+var at=callee.span.lo
+match callee.kind{
+Field{name,..}=>{
+match self.method_targets.get(key(callee.span.lo,callee.span.hi)){
+some(mt)=>{
+let tr=match mt.origin{
+OImpl(i)=>match self.cx.impls[i].trait_{
+some(t)=>t
+none=>return "{self.cx.impls[i].lo}|impl {i}.{mt.name}"
+}
+OTrait(t)=>t
+}
+return match self.cx.traits.get(tr){
+some(def)=>match def.item{
+some(ix)=>"{self.cx.items[ix].span.lo}|trait {tr}.{mt.name}"
+none=>""
+}
+none=>""
+}
+}
+none=>{}
+}
+at=name.span.lo
+}
+_=>{}
+}
+match self.uses.get(at){
+some(Item(ix))=>"{self.cx.items[ix].span.lo}|item {ix}"
+_=>""
+}
+}
+// The calls that lack one argument of one function get the same patch: the last parameter every one of them can have left
+// out. A mismatch that only the other choice made (an argument read against the wrong parameter) is not reported.
+fn settle_short_calls(mut self){
+var common:Map[Str,List[Int]]=Map.new()
+for c in self.short_calls{
+if c.fits.is_empty(){
+continue
+}
+common[c.group]=match common.get(c.group){
+some(had)=>had.filter(|k|c.fits.contains(k))
+none=>c.fits
+}
+}
+for c in self.short_calls{
+let both=common.get(c.group).unwrap_or([])
+if both.is_empty(){
+continue
+}
+let k=both[both.len()-1]
+if k==c.used{
+continue
+}
+for i in 0..self.cx.findings.len(){
+if self.cx.findings[i].code=="E0404"and self.cx.findings[i].lo==c.at and self.cx.findings[i].group==c.group{
+var d=self.cx.findings[i]
+d.fixes=[]
+d.holes=[]
+d.fix(c.points[k],c.points[k],if k==0{"todo(), "}else{", todo()"})
+d.name_holes([("arg{k + 1}",c.types_of[k])])
+self.cx.findings.set(i,d)
+}
+}
+self.cx.findings=self.cx.findings.filter(|d|d.code!="E0400"or not c.args.any(|a|a.0==d.lo and a.1==d.hi))
+}
+}
 fn param_modes(self,callee:ast.Expr)->Opt[List[ast.ParamMode]]{
 match callee.kind{
 Ident(n)=>{
@@ -6172,9 +6484,36 @@ none=>{}
 none=>{}
 }
 }
+// Whether `e` names a struct type (`Range`, `m.Range`): what `.checked{..}` follows.
+fn names_struct(mut self,e:ast.Expr)->Bool{
+var name=n_of(e)
+match e.kind{
+Field{..}=>name=self.type_path(e).unwrap_or("")
+_=>{}
+}
+match self.cx.adt_by_name.get(name){
+some(id)=>match self.cx.adts[id].kind{
+StructKind(_)=>true
+_=>false
+}
+none=>false
+}
+}
 fn struct_lit(mut self,e:ast.Expr,ty:ast.Expr,fields:List[ast.FieldInit])->types.Ty{
 let before=self.cx.findings.len()
-let target=match self.struct_target(ty){
+// `T.checked{..}`: the literal of the struct `T`, whose invariants are answered with a `Res[T,Str]` instead of a trap.
+var lit_ty=ty
+var checked=false
+match ast.checked_base(ty){
+some(b)=>{
+if self.names_struct(b){
+lit_ty=b
+checked=true
+}
+}
+none=>{}
+}
+let target=match self.struct_target(lit_ty){
 some(t)=>t
 none=>{
 if self.cx.findings.len()==before{
@@ -6257,6 +6596,19 @@ let sep=if fields.is_empty(){" "}else{", "}
 var d=diag.fixed("E0402",e.span.lo,e.span.hi,"missing field{if missing.len()==1{""}else{"s"}} {names.join(", ")} in `{target.owner}`",close,close,"{sep}{insert.join(", ")} ")
 d.name_holes(missing.map(|m|(m.name,self.cx.show(m.ty))))
 self.cx.findings.push(d)
+}
+if checked{
+let has=match self.struct_decls.get(target.owner){
+some(sd)=>not sd.invariants.is_empty()
+none=>false
+}
+if not has{
+var d=diag.error("E0546",ty.span.lo,ty.span.hi,"`{target.owner}.checked` needs an `invariant` in `{target.owner}`")
+d.note("without one there is nothing to check: write `{target.owner} \{ .. \}`, or give the struct an `invariant`")
+d.guess_fix(lit_ty.span.hi,ty.span.hi,"")
+self.cx.findings.push(d)
+}
+return types.Ty.TAdt(1,[target.t,types.Ty.TStr])
 }
 match self.struct_decls.get(target.owner){
 some(sd)=>{
@@ -6608,6 +6960,34 @@ target=r.1
 return if target>=0{(none,target)}else{(some(t),0-1)}
 }
 _=>return(some(t),0-1)
+}
+}
+/// What makes `x.clone()` compile for a value of type `t`: nothing for a type that has `Clone` (or one with a type parameter, whose bound has a
+/// fix of its own), else the patches that derive it on the types of the program it needs; `none` when no derive helps.
+pub fn clone_patches(mut self,t:types.Ty)->Opt[List[(Int,Int,Str)]]{
+var out:List[(Int,Int,Str)]=[]
+if self.has_param(t){
+return some(out)
+}
+while self.implements(t,"Clone")==some(false){
+let plan=self.derive_plan(t,"Clone",[])
+if plan.0.is_some()or plan.1<0{
+return none
+}
+out.push(self.derive_patch(plan.1,"Clone")?)
+var has=self.cx.derives.get(plan.1).unwrap_or([])
+has.push("Clone")
+let _d=self.cx.derives.insert(plan.1,has)
+}
+some(out)
+}
+fn has_param(self,t0:types.Ty)->Bool{
+match self.shallow(t0){
+TParam(_)=>true
+TAdt(_,xs)=>xs.any(|x|self.has_param(x))
+TBuiltin(_,xs)=>xs.any(|x|self.has_param(x))
+TTuple(xs)=>xs.any(|x|self.has_param(x))
+_=>false
 }
 }
 // The note of an `E0428` for `t` lacking `tr` where a derive can help: the derive and its patch (`offer`), or why none helps.
@@ -7288,7 +7668,18 @@ bound=e.1
 }
 }
 }
-_=>{}
+TParam(p)=>{
+// `T: Mul` without types is `Mul[T, T]`; what a bound with types gives is `lookup_method`'s to say.
+if tyctx.is_operator_trait(tr)and self.bound_ops_of(p,tr).is_empty(){
+bound=[self_ty,self_ty]
+}
+}
+_=>{
+// The operators the language gives a number or a vector take and give its own type (`3.mul(4)`).
+if tyctx.is_operator_trait(tr)and self.builtin_impl(self_ty,tr)==some(true){
+bound=[self_ty,self_ty]
+}
+}
 }
 for m in def.methods{
 if m.sig.name==name{
@@ -7654,6 +8045,25 @@ d.note("say which one: {forms.join(" or ")} (a name of another module with its p
 }
 self.cx.findings.push(d)
 }
+// E0429 for `a.mul(b)` where the parameter has several bounds of that operator: the operator looks at its right operand, the method does not.
+fn one_operator(mut self,hit:Hit,at:ast.Span){
+match hit.origin{
+OTrait(tr)=>{
+match hit.map.get("Self"){
+some(TParam(p))=>{
+let n=if tyctx.is_operator_trait(tr){self.bound_ops_of(p,tr).len()}else{0}
+if n>1{
+var d=diag.error("E0429",at.lo,at.hi,"`{hit.sig.name}` of `{p}` is ambiguous: `{p}` has {n} bounds of `{tr}`")
+d.note("write the operator instead of the method: it takes the bound that fits its right operand")
+self.cx.findings.push(d)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
 // `Trait.name(x, ..)`, and `Type.name(x, ..)` where a trait has the name the type's own method has: the call `x.name(..)` of that one.
 // The method is written `Trait::name` (`::name`) while it is checked; `drop_qualified` puts the plain name back.
 fn qualified_call(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg])->Opt[ast.Expr]{
@@ -7843,6 +8253,7 @@ self.check_method_pkg(hit,e.span)
 if not hit.clash.is_empty(){
 self.ambiguous_method(hit,e.span)
 }
+self.one_operator(hit,e.span)
 self.oblige_where(hit.sig,map,e.span)
 self.oblige_impl(hit,map,e.span)
 for g in hit.sig.generics{
@@ -8543,7 +8954,10 @@ let ty=self.zonk(ty0)
 if ty==types.Ty.TError{
 return
 }
-var m=exhaust.Matcher{adts:self.cx.adts,bad:false}
+var m=exhaust.matcher(self.cx.adts)
+for a in arms{
+m.see(a.pat)
+}
 var lowered:List[exhaust.P]=[]
 for a in arms{
 lowered.push(m.lower(a.pat,ty))
@@ -9188,7 +9602,8 @@ self.cx.findings.push(d)
 PIrrefutable(ty0,pat,what)=>{
 let ty=self.zonk(ty0)
 if ty!=types.Ty.TError{
-var m=exhaust.Matcher{adts:self.cx.adts,bad:false}
+var m=exhaust.matcher(self.cx.adts)
+m.see(pat)
 let lp=m.lower(pat,ty)
 if not m.bad and m.missing([lp],ty){
 let list=m.missing_list([lp],ty,3).map(|w|"`{w}`")
@@ -9312,6 +9727,7 @@ self.cx.findings.push(d)
 }
 }
 pub fn finish(mut self){
+self.settle_short_calls()
 self.flatten_vars()
 // Default literal variables.
 for v in 0..self.vars.len(){
@@ -9541,6 +9957,28 @@ t==types.Ty.TError or c_scalar(t)or types.maybe_ptr(t).is_some()or(self.cx.c_lay
 fn c_text(self,t:types.Ty)->Str{
 if t==types.Ty.TStr{" (a C string is a `Ptr[U8]`: `s.to_c()`, `Str.from_c(p)`)"}else{""}
 }
+// The library an `extern` block names goes into the image as a C string: a name with a NUL in it would be another library (`E0477`).
+fn check_link(mut self,item:ast.Item){
+for a in item.attrs{
+if a.name.name=="link"and a.args.len()>0{
+match a.args[0].kind{
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartText(t)=>{
+if t.contains("\0"){
+self.err("E0477",a.span.lo,a.span.hi,"the name of a library holds no NUL: `@link(\"m\")`")
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+}
 // The attributes of the functions of an `extern` block: `@symbol` names one symbol as a string (`E0477`), `@fnptr` has the
 // address as its first parameter, a pointer (`E0477`).
 fn check_extern(mut self,e:ast.ExternBlock){
@@ -9553,7 +9991,7 @@ match a.args[0].kind{
 StrLit(parts)=>{
 if parts.len()==1{
 match parts[0]{
-PartText(t)=>good=t.byte_len()>0
+PartText(t)=>good=t.byte_len()>0 and not t.contains("\0")
 _=>{}
 }
 }
@@ -9562,7 +10000,7 @@ _=>{}
 }
 }
 if not good{
-self.err("E0477",a.span.lo,a.span.hi,"`@symbol` takes the name of the symbol as a plain string: `@symbol(\"objc_msgSend\")`")
+self.err("E0477",a.span.lo,a.span.hi,"`@symbol` takes the name of the symbol as a plain string without a NUL: `@symbol(\"objc_msgSend\")`")
 }
 }
 }
@@ -10252,7 +10690,10 @@ none=>{}
 }
 }
 Impl(im)=>self.check_impl(idx,im)
-Extern(e)=>self.check_extern(e)
+Extern(e)=>{
+self.check_link(item)
+self.check_extern(e)
+}
 Trait(t)=>{
 var env=tyctx.env_for(t.generics)
 let self_ty=types.Ty.TParam("Self")
@@ -10949,6 +11390,11 @@ self.outside_pat(q)
 }
 Variant{args,..}=>{
 for q in args{
+self.outside_pat(q)
+}
+}
+Slice{pre,rest,post}=>{
+for q in ast.slice_parts(pre,rest,post){
 self.outside_pat(q)
 }
 }

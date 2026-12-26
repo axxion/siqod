@@ -17,6 +17,7 @@ const WARNINGS: &[(&str, &str)] = &[
     ("W0011", "fn main() {\n  let xs = [\"a\", \"b\"]\n  print(\"{xs.join(\\\", \\\")}\")\n}\n"),
     ("W0012", "fn main() {\n  let c = \"x\"\n  print(\"{c == \"{\"}\")\n}\n"),
     ("W0013", "fn main() {\n  print(\"{}\")\n}\n"),
+    ("W0030", "fn main() {\n  let a = 1;\n  let b = a == 2 || a == 1 && !(a == 3)\n  if a == 2 {\n    print(\"two\")\n  } elif b == !false {\n    print(\"{b}\")\n  }\n}\n"),
 ];
 
 /// 9.646: the patch of W0005 removes the clause (the keyword, the expression and the line), whatever the layout, and keeps the other clauses and the body.

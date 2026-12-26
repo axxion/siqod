@@ -40,6 +40,8 @@ pub struct Counters{
 pub mode:Int
 pub fds:List[Int]
 pub note:Str
+// 1 once `close` ran: the descriptors are closed once (a number that was closed may name another file by now).
+priv closed:Atomic[Int]
 }
 const MODE_NONE:Int=0
 const MODE_PERF:Int=1
@@ -72,11 +74,11 @@ r.instructions>=0
 }
 /// A set of counters that gives nothing, for the reason `note`.
 pub fn unavailable(note:Str)->perf.Counters{
-perf.Counters{mode:perf.MODE_NONE,fds:[-1,-1,-1,-1],note:note}
+perf.Counters{mode:perf.MODE_NONE,fds:[-1,-1,-1,-1],note:note,closed:Atomic.new(0)}
 }
 /// The counters of a mode and descriptors an earlier `open` made (the profiler keeps them in the program's words between `start` and `stop`).
 pub fn attach(mode:Int,fds:List[Int])->perf.Counters{
-perf.Counters{mode:mode,fds:fds,note:""}
+perf.Counters{mode:mode,fds:fds,note:"",closed:Atomic.new(0)}
 }
 /// Opens what the system has: the counters count from here on.
 pub fn open()->perf.Counters!ffi!unsafe{
@@ -88,10 +90,10 @@ let r=perf.rusage_reading()
 if r.instructions<0{
 return perf.unavailable("proc_pid_rusage gave no counters")
 }
-return perf.Counters{mode:perf.MODE_RUSAGE,fds:[-1,-1,-1,-1],note:"branch and cache misses are not available on this system"}
+return perf.Counters{mode:perf.MODE_RUSAGE,fds:[-1,-1,-1,-1],note:"branch and cache misses are not available on this system",closed:Atomic.new(0)}
 }
 if Int.os_windows(){
-return perf.Counters{mode:perf.MODE_CYCLES,fds:[-1,-1,-1,-1],note:"instructions, branch and cache misses are not available on Windows (cycles only)"}
+return perf.Counters{mode:perf.MODE_CYCLES,fds:[-1,-1,-1,-1],note:"instructions, branch and cache misses are not available on Windows (cycles only)",closed:Atomic.new(0)}
 }
 perf.unavailable("no counters on this target")
 }
@@ -136,7 +138,7 @@ var note=""
 if failed>0{
 note="{failed} of 4 counters are not available on this processor"
 }
-perf.Counters{mode:perf.MODE_PERF,fds:fds,note:note}
+perf.Counters{mode:perf.MODE_PERF,fds:fds,note:note,closed:Atomic.new(0)}
 }
 // The 64-bit word at `at` bytes of a buffer.
 fn word(buf:Ptr[U8],at:Int)->Int!unsafe{
@@ -193,6 +195,12 @@ out=value
 buf.free()
 out
 }
+/// `with c = perf.open() { }` closes the descriptors when the block is left.
+impl Scope for perf.Counters{
+fn exit(mut self)!ffi!unsafe{
+self.close()
+}
+}
 impl perf.Counters{
 /// The counters now: the count since the program started (or since they were opened); take two and subtract (`perf.between`).
 pub fn read(self)->perf.Reading!ffi!unsafe{
@@ -240,8 +248,11 @@ best=perf.Reading{instructions:perf.lowest(best.instructions,d.instructions),cyc
 }
 best
 }
-/// Closes the descriptors.
+/// Closes the descriptors (for every copy of the counters; closing them again does nothing).
 pub fn close(self)!ffi!unsafe{
+if self.closed.swap(1)!=0{
+return
+}
 if Int.os_linux(){
 if self.mode==perf.MODE_PERF{
 for fd in self.fds{

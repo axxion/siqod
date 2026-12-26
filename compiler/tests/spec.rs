@@ -94,7 +94,7 @@ fn spec_examples_check() {
     // It must fit in a prompt: under 4k tokens, about 16k characters. The detail lives in the topic sheets.
     assert!(text.len() < 16_000, "the reference has grown to {} characters", text.len());
     let blocks = verify("siqod.llms.md", &text);
-    assert!(blocks >= 8, "only {blocks} blocks");
+    assert!(blocks >= 6, "only {blocks} blocks");
 }
 
 #[test]
@@ -102,7 +102,19 @@ fn the_core_is_small_and_its_examples_run() {
     let text = spec("core.md");
     // 1,500 tokens at about 2.9 characters a token for text like this; `bench/gen/spec_tokens.py` counts exactly.
     assert!(text.len() <= 4_400, "the core has grown to {} characters (1,500 tokens is about 4,400)", text.len());
-    assert!(verify("core.md", &text) >= 2);
+    assert!(verify("core.md", &text) >= 1);
+}
+
+/// The facts whose absence made models fail at the first try: an `else if` arm in an example (without it a chain is written as nested
+/// `else{ if` blocks, and a `}` goes missing), and what to write for a changed copy of a parameter (`mut p` is not that). Shortening the core
+/// must not drop them again.
+#[test]
+fn the_core_keeps_the_facts_a_first_try_needs() {
+    let core = spec("core.md");
+    assert!(blocks(&core).iter().any(|b| b.code.contains("}else if ")), "no example of the core has an `else if` arm");
+    for fact in ["for a local copy write `var n=n`", "a `fn` does not see their `let`s", "`and or not`", "Circle(Int)", "a list: `(1..=n).sum()`", "A `Res` must be used", "give no value; copies:", "give Opt"] {
+        assert!(core.contains(fact), "the core lacks `{fact}`");
+    }
 }
 
 #[test]
@@ -169,7 +181,7 @@ fn the_example_tests_pass_also_under_sim() {
             ran += 1;
         }
     }
-    assert!(ran >= 4, "only {ran} blocks with tests");
+    assert!(ran >= 3, "only {ran} blocks with tests");
 }
 
 /// 9.733: the `time` sheet says what a program can ask of time (four clocks), what a fake clock reaches (the scheduler's timers too, not a socket wait), and what

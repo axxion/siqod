@@ -699,8 +699,8 @@ pub fn main() !fs {
 
     // Local `a` -> `b` (local collision)
     expect_err(&mut c, 12, 8, "b");
-    // Local `a` -> `helper` (shadows item used in scope)
-    expect_err(&mut c, 12, 8, "helper");
+    // Local `a` -> `other` (shadows the function the next line calls)
+    expect_err(&mut c, 12, 8, "other");
     // Local `a` -> `fn` (keyword)
     expect_err(&mut c, 12, 8, "fn");
     // Item `helper` -> `other` (item collision)
@@ -844,7 +844,8 @@ fn version_keyed_cache_avoids_rechecking_unchanged_documents() {
     let stderr = finish_with_stderr(c);
     // Exactly 3 type-checks total: didOpen + change(v2a) + change(v2b).
     assert_eq!(parse_stat(&stderr, "checks"), 3, "stderr={stderr}");
-    assert!(parse_stat(&stderr, "hits") >= 12, "stderr={stderr}");
+    // (`rename` checks the program as it is and as it would be, past the cache)
+    assert!(parse_stat(&stderr, "hits") >= 11, "stderr={stderr}");
     assert_eq!(parse_stat(&stderr, "ws_parses"), 1, "stderr={stderr}");
     assert_eq!(parse_stat(&stderr, "ws_hits"), 1, "stderr={stderr}");
 }
@@ -1174,5 +1175,145 @@ fn completion_details_skip_attributes() {
     let items = r.get("result").unwrap().as_array().unwrap();
     let item = items.iter().find(|i| i.get("label").and_then(Value::as_str) == Some("twice")).unwrap_or_else(|| panic!("{r:?}"));
     assert_eq!(item.get("detail").and_then(Value::as_str), Some("fn twice(x: Int) -> Int"), "{r:?}");
+    finish(c);
+}
+
+/// A package on disk with every file of it open, and a client on it.
+fn open_package(tag: &str, files: &[(&str, &str)]) -> (ScratchDir, Client, Vec<String>) {
+    let scratch = ScratchDir::new(tag);
+    std::fs::create_dir_all(scratch.0.join("src")).unwrap();
+    std::fs::write(scratch.0.join("siq.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    let mut c = Client::start();
+    c.request("initialize", &format!("{{\"rootUri\":{},\"capabilities\":{{}}}}", json::str(&path_to_uri(&scratch.0))));
+    let mut uris = Vec::new();
+    for (name, text) in files {
+        let path = scratch.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        uris.push(path_to_uri(&path));
+    }
+    for ((_, text), uri) in files.iter().zip(&uris) {
+        c.open(uri, text);
+    }
+    (scratch, c, uris)
+}
+
+fn at(c: &mut Client, method: &str, uri: &str, text: &str, needle: &str, extra: &str) -> Value {
+    let off = text.find(needle).unwrap_or_else(|| panic!("no {needle:?}"));
+    let line = text[..off].matches('\n').count();
+    let col = off - text[..off].rfind('\n').map_or(0, |i| i + 1);
+    c.request(method, &format!("{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{line},\"character\":{col}}}{extra}}}", json::str(uri)))
+}
+
+/// The files of a package after the edits of a `rename` reply.
+fn renamed(reply: &Value, files: &[(&str, &str)], uris: &[String]) -> Vec<String> {
+    let changes = reply.get("result").unwrap_or_else(|| panic!("{reply:?}")).get("changes").unwrap();
+    files
+        .iter()
+        .zip(uris)
+        .map(|((_, text), uri)| match changes.get(uri) {
+            Some(edits) => apply_edits(text, edits.as_array().unwrap()),
+            None => text.to_string(),
+        })
+        .collect()
+}
+
+fn checks(dir: &std::path::Path, files: &[(&str, &str)], texts: &[String]) {
+    for ((name, _), text) in files.iter().zip(texts) {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let chk = Command::new(common::siq()).arg("check").current_dir(dir).output().unwrap();
+    assert!(chk.status.success(), "siq check failed: {}{}", String::from_utf8_lossy(&chk.stdout), String::from_utf8_lossy(&chk.stderr));
+}
+
+/// Types of one name in two modules, and their members, are not each other's.
+#[test]
+fn rename_keeps_same_named_types_of_two_modules_apart() {
+    let alpha = "pub struct Item {\n    size: Int\n}\nimpl Item {\n    pub fn weight(self) -> Int {\n        self.size\n    }\n}\n";
+    let beta = "pub struct Item {\n    size: Int\n}\nimpl Item {\n    pub fn weight(self) -> Int {\n        self.size * 2\n    }\n}\n";
+    let main = "use pkg.alpha\nuse pkg.beta\n\nfn main() {\n    let a = alpha.Item{size: 1}\n    let b = beta.Item{size: 2}\n    print(a.weight() + b.weight() + a.size + b.size)\n}\n";
+    let files = [("src/main.sq", main), ("src/alpha.sq", alpha), ("src/beta.sq", beta)];
+    for (needle, new, in_alpha, in_main) in [
+        ("weight(self)", "mass", "pub fn mass(self)", "a.mass() + b.weight()"),
+        ("size: Int", "len", "self.len\n", "alpha.Item{len: 1}\n    let b = beta.Item{size: 2}"),
+        ("Item {", "Entry", "impl Entry {", "alpha.Entry{size: 1}\n    let b = beta.Item{"),
+    ] {
+        let (scratch, mut c, uris) = open_package("lsp_twins", &files);
+        let refs = at(&mut c, "textDocument/references", &uris[1], alpha, needle, ",\"context\":{\"includeDeclaration\":true}");
+        let locs = refs.get("result").unwrap().as_array().unwrap();
+        assert!(!locs.is_empty() && locs.iter().all(|l| l.get("uri").and_then(Value::as_str) != Some(uris[2].as_str())), "{needle}: {refs:?}");
+        let reply = at(&mut c, "textDocument/rename", &uris[1], alpha, needle, &format!(",\"newName\":\"{new}\""));
+        let out = renamed(&reply, &files, &uris);
+        assert!(out[1].contains(in_alpha), "{needle}: {}", out[1]);
+        assert!(out[0].contains(in_main), "{needle}: {}", out[0]);
+        assert_eq!(out[2], beta, "{needle}");
+        finish(c);
+        checks(&scratch.0, &files, &out);
+    }
+}
+
+/// A method a trait of the library requires keeps its name, at its declaration and at a call of it.
+#[test]
+fn rename_refuses_a_method_of_a_library_trait() {
+    let main = "struct Tile {\n    side: Int\n}\n\nimpl Show for Tile {\n    fn show(self) -> Str {\n        \"Tile({self.side})\"\n    }\n}\n\nfn main() {\n    let t = Tile{side: 2}\n    print(t.show())\n}\n";
+    let (_scratch, mut c, uris) = open_package("lsp_stdtrait", &[("src/main.sq", main)]);
+    for needle in ["show(self)", "show())"] {
+        let prep = at(&mut c, "textDocument/prepareRename", &uris[0], main, needle, "");
+        assert_eq!(prep.get("result"), Some(&Value::Null), "{needle}: {prep:?}");
+        let r = at(&mut c, "textDocument/rename", &uris[0], main, needle, ",\"newName\":\"fmt\"");
+        let message = r.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or_else(|| panic!("{needle}: {r:?}"));
+        assert!(message.contains("required by a trait of the library"), "{message}");
+    }
+    finish(c);
+}
+
+/// A case or a field named by a pattern of a `match` that is an argument of a call is renamed with the rest.
+#[test]
+fn rename_reaches_matches_inside_call_arguments() {
+    let main = "struct P {\n    x: Int\n}\n\nenum Shape {\n    Dot\n    Circle(Int)\n}\n\nfn twice(n: Int) -> Int {\n    n * 2\n}\n\nfn main() {\n    let s = Shape.Circle(3)\n    let p = P{x: 4}\n    print(twice(match s {\n        Shape.Dot => 0\n        Shape.Circle(r) => r\n    }))\n    print(twice(match p {\n        P{x: v} => v\n    }))\n}\n";
+    let files = [("src/main.sq", main)];
+    for (needle, new, want) in [("Circle(Int)", "Round", "Shape.Round(r) => r"), ("x: Int", "side", "P{side: v} => v")] {
+        let (scratch, mut c, uris) = open_package("lsp_callargs", &files);
+        let reply = at(&mut c, "textDocument/rename", &uris[0], main, needle, &format!(",\"newName\":\"{new}\""));
+        let out = renamed(&reply, &files, &uris);
+        assert!(out[0].contains(want), "{}", out[0]);
+        finish(c);
+        checks(&scratch.0, &files, &out);
+    }
+}
+
+/// The edits are those of the editor's buffers, not of the files under them; a library function still lists its calls.
+#[test]
+fn rename_reads_unsaved_buffers() {
+    let main = "use std.math\nuse pkg.helper\n\nfn main() {\n    print(helper.one() + math.max(1, 2))\n}\n";
+    let helper = "pub fn one() -> Int {\n    1\n}\n";
+    let files = [("src/main.sq", main), ("src/helper.sq", helper)];
+    let (scratch, mut c, uris) = open_package("lsp_unsaved", &files);
+    let typed = "// typed and not saved\npub fn one() -> Int {\n    1\n}\n\npub fn two() -> Int {\n    one() + one()\n}\n";
+    change(&mut c, &uris[1], typed);
+    let now = [("src/main.sq", main), ("src/helper.sq", typed)];
+    let reply = at(&mut c, "textDocument/rename", &uris[0], main, "one()", ",\"newName\":\"unit\"");
+    let out = renamed(&reply, &now, &uris);
+    assert!(out[0].contains("helper.unit() + math.max"), "{}", out[0]);
+    assert!(out[1].starts_with("// typed and not saved\npub fn unit()") && out[1].contains("unit() + unit()"), "{}", out[1]);
+    let max = at(&mut c, "textDocument/references", &uris[0], main, "max(1", ",\"context\":{\"includeDeclaration\":true}");
+    assert_eq!(max.get("result").unwrap().as_array().unwrap().len(), 1, "{max:?}");
+    finish(c);
+    checks(&scratch.0, &now, &out);
+}
+
+/// A method of the library lists its calls (those of the same implementation only) and is renamed by nobody.
+#[test]
+fn a_library_method_lists_its_calls_and_keeps_its_name() {
+    let main = "fn main() {\n    let xs = [1, 2]\n    let s = \"ab\"\n    print(xs.len() + s.len() + xs.len())\n}\n";
+    let (_scratch, mut c, uris) = open_package("lsp_libmethod", &[("src/main.sq", main)]);
+    for method in ["textDocument/references", "textDocument/documentHighlight"] {
+        let r = at(&mut c, method, &uris[0], main, "len() +", ",\"context\":{\"includeDeclaration\":true}");
+        let cols: Vec<i64> = r.get("result").unwrap().as_array().unwrap().iter().map(|x| x.get("range").unwrap().get("start").unwrap().get("character").and_then(Value::as_i64).unwrap()).collect();
+        assert_eq!(cols, [13, 34], "{method}: {r:?}");
+    }
+    let prep = at(&mut c, "textDocument/prepareRename", &uris[0], main, "len() +", "");
+    assert_eq!(prep.get("result"), Some(&Value::Null));
+    let r = at(&mut c, "textDocument/rename", &uris[0], main, "len() +", ",\"newName\":\"size\"");
+    assert!(r.get("error").is_some(), "{r:?}");
     finish(c);
 }

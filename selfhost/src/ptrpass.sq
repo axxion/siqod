@@ -1,0 +1,140 @@
+// `--check-ptr` (`siq build` and `siq test --native`): a call of `std.ptrcheck` before each raw pointer operation of the program, and in the
+// place of `Ptr.alloc`, `Ptr.free` and `Bytes.to_c` (`Str.to_c` is written over it). Run on the SIR after `comptime` and before the optimizer, so that no access is taken
+// out or merged before it is checked. Without the flag nothing here runs and the program is built as before.
+use pkg.ast
+use pkg.parser
+use pkg.sir
+use pkg.types
+use pkg.tyctx
+/// The program with `std.ptrcheck` in it.
+pub fn apply(user:List[ast.Item],src:Str)->(List[ast.Item],Str){
+let gen="\nuse std.ptrcheck\n"
+let all="{src}{gen}"
+let parsed=parser.parse_with(all,src.byte_len(),all.byte_len(),[])
+var out=user
+for item in parsed.0.items{
+out.push(item)
+}
+(out,all)
+}
+fn u64_t()->types.Ty{
+types.Ty.TInt(types.IntTy.U64)
+}
+fn int_t()->types.Ty{
+types.Ty.TInt(types.IntTy.I64)
+}
+struct Fns{
+alloc:Int
+free:Int
+access:Int
+cstr:Int
+to_c:Int
+}
+fn find(funcs:List[sir.Func],name:Str)->Int{
+for i in 0..funcs.len(){
+if funcs[i].name==name{
+return i
+}
+}
+-1
+}
+// A new value in the block, before the one being rewritten (its position is that one's).
+fn made(mut f:sir.Func,mut insts:List[Int],inst:sir.Inst,ty:types.Ty,at:Int)->Int{
+let v=f.values.len()
+f.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(inst),at:at})
+insts.push(v)
+v
+}
+fn redefine(mut f:sir.Func,v:Int,inst:sir.Inst){
+let d=f.values[v]
+f.values.set(v,sir.ValueData{ty:d.ty,def:sir.ValueDef.DInst(inst),at:d.at})
+}
+// The bytes of the value a `Ptr[T]` of type `ty` points to.
+fn pointee_size(cx:tyctx.Cx,ty:types.Ty)->Int{
+cx.mem_size(ty).unwrap_or(8)
+}
+fn elem(cx:tyctx.Cx,ptr:types.Ty)->Int{
+match ptr{
+TBuiltin(_,a)=>pointee_size(cx,a[0])
+_=>8
+}
+}
+fn access(mut f:sir.Func,mut insts:List[Int],fns:Fns,p:Int,size:Int,write:Int,at:Int){
+let addr=made(mut f,mut insts,sir.Inst.IBuiltin("Ptr.addr",[p]),u64_t(),at)
+let n=made(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(size)),int_t(),at)
+let w=made(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(write)),int_t(),at)
+let _c=made(mut f,mut insts,sir.Inst.ICall(fns.access,[addr,n,w]),types.Ty.TUnit,at)
+}
+// Rewrites one instruction; whether it was a raw pointer operation.
+fn rewrite(cx:tyctx.Cx,mut f:sir.Func,mut insts:List[Int],fns:Fns,v:Int,name:Str,args:List[Int])->Bool{
+let at=f.values[v].at
+if name=="Ptr.alloc"{
+let size=made(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(elem(cx,f.ty(v)))),int_t(),at)
+let a=made(mut f,mut insts,sir.Inst.ICall(fns.alloc,[args[0],size]),u64_t(),at)
+redefine(mut f,v,sir.Inst.IBuiltin("Ptr.from_addr",[a]))
+}else if name=="Ptr.free"{
+let a=made(mut f,mut insts,sir.Inst.IBuiltin("Ptr.addr",[args[0]]),u64_t(),at)
+redefine(mut f,v,sir.Inst.ICall(fns.free,[a]))
+}else if name=="Bytes.to_c"{
+let a=made(mut f,mut insts,sir.Inst.ICall(fns.to_c,[args[0]]),u64_t(),at)
+redefine(mut f,v,sir.Inst.IBuiltin("Ptr.from_addr",[a]))
+}else if name=="Bytes.from_c"{
+let a=made(mut f,mut insts,sir.Inst.IBuiltin("Ptr.addr",[args[0]]),u64_t(),at)
+let _c=made(mut f,mut insts,sir.Inst.ICall(fns.cstr,[a]),types.Ty.TUnit,at)
+}else if name=="Ptr.read"or name=="Ptr.read_volatile"{
+access(mut f,mut insts,fns,args[0],pointee_size(cx,f.ty(v)),0,at)
+}else if name=="Ptr.write"or name=="Ptr.write_volatile"{
+access(mut f,mut insts,fns,args[0],pointee_size(cx,f.ty(args[1])),1,at)
+}else{
+return false
+}
+true
+}
+/// `funcs` with every raw pointer operation checked, but those of `std.ptrcheck` itself.
+pub fn insert(cx:tyctx.Cx,own funcs:List[sir.Func])->Res[List[sir.Func],Str]{
+var out=funcs
+let fns=Fns{alloc:find(out,"ptrcheck.alloc"),free:find(out,"ptrcheck.free"),access:find(out,"ptrcheck.access"),cstr:find(out,"ptrcheck.cstr"),to_c:find(out,"ptrcheck.to_c")}
+if fns.alloc<0 or fns.free<0 or fns.access<0 or fns.cstr<0 or fns.to_c<0{
+return err("`--check-ptr` needs `std.ptrcheck`, which the standard library given does not have")
+}
+for i in 0..out.len(){
+var f=out[i]
+if f.name.starts_with("ptrcheck."){
+continue
+}
+if f.marks.any(|m|m.0=="interrupt"){
+return err("`--check-ptr` is refused for a program with interrupt handlers (`{f.name}`): the checks take a lock a handler could find held")
+}
+var changed=false
+for b in 0..f.blocks.len(){
+var insts:List[Int]=[]
+var found=false
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+IBuiltin(name,args)=>{
+if rewrite(cx,mut f,mut insts,fns,v,name,args){
+found=true
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+insts.push(v)
+}
+if found{
+var blk=f.blocks[b]
+blk.insts=insts
+f.blocks.set(b,blk)
+changed=true
+}
+}
+if changed{
+out.set(i,f)
+}
+}
+ok(out)
+}

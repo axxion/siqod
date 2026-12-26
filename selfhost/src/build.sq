@@ -14,6 +14,7 @@ use pkg.manifest
 use pkg.package
 use pkg.lockfile
 use pkg.codegen
+use pkg.dbgwarn
 use pkg.sir
 use pkg.elf
 use pkg.pe
@@ -319,6 +320,20 @@ passes|opt.HOSTED|(target_passes(host_target(),0)&(opt.OS_WINDOWS|opt.OS_MACOS|o
 }
 // `task.supervise`, `Handle.try_join`, `Scope.failures` and `http.Server.isolate` keep the failure of a task as a value: only the interpreter can (E0526). The refusal of
 // any other build, when the program calls one of them (the library functions are lowered where something calls them).
+// `siq build` refuses a program that calls `dbg` outside its tests, unless `--allow-dbg`: a trace that was left in must not ship.
+fn refuse_dbg(passes:Int,found:List[diag.Diag],source:diag.Source)->Res[(),List[Str]]{
+if passes&codegen.NODBG==0{
+return ok(())
+}
+var left=found.filter(|d|dbgwarn.ships(d))
+if left.is_empty(){
+return ok(())
+}
+for k in 0..left.len(){
+left[k].warning=false
+}
+err([diag.render_human(left,source),"`siq build` does not build a program that calls `dbg`: take the calls out (`siq fix`), or build it with `--allow-dbg`"])
+}
 fn refuse_supervision(funcs:List[sir.Func],contain:Bool,target:Int)->Res[(),List[Str]]{
 if contain{
 if target!=codegen.TARGET_WINDOWS and target!=codegen.TARGET_LINUX{
@@ -347,6 +362,18 @@ if target!=codegen.TARGET_WINDOWS and target!=codegen.TARGET_WINDOWS_ARM64 and t
 return err(["`--sim` is for `--target windows`, `windows-arm64`, `linux`, `linux-arm64`, `macos` and `wasm`: the others have no simulation runtime (see `siq topic sim`)"])
 }
 ok(())
+}
+/// Why `--check-ptr` cannot be had for `target` with these other flags, or none.
+pub fn check_ptr_refusal(target:Int,check_leaks:Bool,sim:Bool)->Opt[Str]{
+if target!=codegen.TARGET_WINDOWS and target!=codegen.TARGET_LINUX{
+some("`--check-ptr` is for `--target windows` and `--target linux` (x86-64) so far")
+}else if check_leaks{
+some("`--check-ptr` cannot be used with `--check-leaks`: the freed blocks it keeps would be reported")
+}else if sim{
+some("`--check-ptr` cannot be used with `--sim`")
+}else{
+none
+}
 }
 // A build of an executable leaves the `test` blocks out of the lowering (9.620), unless it is a build that runs them (`--bench`, the fuzzer, the coverage of tests).
 fn without_tests(passes:Int)->Int{
@@ -385,6 +412,7 @@ return err([f.message])
 return err([diag.render_human(f.diags,f.source)])
 }
 }
+refuse_dbg(passes0,checked.1,checked.2)?
 let p=checked.0
 refuse_supervision(p.0,contain,target)?
 let warnings=if checked.1.is_empty(){""}else{diag.render_human(checked.1,checked.2)}
@@ -465,7 +493,12 @@ unsafe{
 let b:Ptr[U8]=Ptr.alloc(4096)
 let r=if Int.os_windows(){win_getcwd(b,4096)}else{getcwd(b,4096.to[U64]())}
 if not r.is_null(){
-s=Str.from_c(b)
+// (a name in the code page is not UTF-8, and `Str.from_c` traps on it)
+var raw:List[Int]=[]
+while b.offset(raw.len()).read().to[Int]()!=0{
+raw.push(b.offset(raw.len()).read().to[Int]())
+}
+s=Bytes.of(raw).text().unwrap_or("?".repeat(raw.len()))
 }
 b.free()
 }
@@ -1226,6 +1259,7 @@ return err([diag.render_human(f.diags,f.source)])
 }
 }
 tm.lap(timing.AFTER_FRONT)
+refuse_dbg(passes0,checked.1,checked.2)?
 let p=checked.0
 let warnings=if checked.1.is_empty(){""}else{diag.render_human(checked.1,checked.2)}
 let m=match p.2{
@@ -1669,6 +1703,7 @@ var out=""
 var target=host_target()
 var std_given=""
 var leaks=false
+var check_ptr=false
 var debug=false
 var kind=ANDROID_APK
 var kind_flag=""
@@ -1680,6 +1715,7 @@ var bundle=""
 var profile=""
 var identity=""
 var stats=false
+var allow_dbg=false
 // `--base ADDRESS` of `--target x86_64-none` (9.638), or -1.
 var base=-1
 var k=1
@@ -1749,6 +1785,9 @@ k+=2
 }else if a=="--check-leaks"{
 leaks=true
 k+=1
+}else if a=="--check-ptr"{
+check_ptr=true
+k+=1
 }else if a=="-g"{
 debug=true
 k+=1
@@ -1774,6 +1813,9 @@ k+=1
 k+=1
 }else if a=="--verify-regs"{
 passes=passes|codegen.REGCHECK
+k+=1
+}else if a=="--allow-dbg"{
+allow_dbg=true
 k+=1
 }else if a=="--contain-traps"{
 // 9.350: a trap in a task under `task.supervise` is contained, natively (x86-64 Windows and Linux).
@@ -1819,9 +1861,23 @@ k+=1
 if flat{
 passes=passes|opt.FLAT
 }
+if not allow_dbg{
+passes=passes|codegen.NODBG
+}
 // Set last: `--no-opt` and `--opt=` replace the passes, and a `--sim` build must never come out as a plain one.
 if sim_wanted{
 passes=passes|opt.SIM
+}
+// Likewise set last, so that a build asked to check its pointers never comes out unchecked.
+if check_ptr{
+match check_ptr_refusal(target,leaks,sim_wanted){
+some(e)=>fail(e)
+none=>{}
+}
+if kind_flag!=""{
+fail("`--check-ptr` is for programs: `--exe`, `--lib` and `--apk` have no checks yet")
+}
+passes=passes|opt.CHECKPTR
 }
 let dbg_cfg=match optdbg.parse_cli(args){
 ok(c)=>c

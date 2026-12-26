@@ -51,6 +51,7 @@ use pkg.benchcli
 use pkg.fuzzcli
 use pkg.profcli
 use pkg.pkgcli
+use pkg.refcli
 use pkg.auditcli
 use pkg.shadercli
 // What `siq help` prints (and `siq` alone, and an unknown command after its error).
@@ -70,7 +71,7 @@ fn help()->Str{
 "    siq check [--json|--brief] [--max N] [--offset K] [--max-chars C] [--effects] [file.sq...]",
 "                                      Check files and report diagnostics (--brief: one line each; --effects: what `main` and each test block perform, inferred, as a host holds it to a ceiling)",
 "                                      --max N, --max-chars C: keep whole findings (errors first) and end with the count left out and the --offset K that continues",
-"    siq build [file.sq] [-o out] [--target windows|windows-arm64|linux|linux-arm64|macos|ios-arm64|ios-sim|android-arm64|android-x64|android|freestanding|linux-riscv64|freestanding-riscv64|uefi-x86_64|x86_64-none|wasm] [--web] [--check-leaks] [--contain-traps] [--sim] [-g]",
+"    siq build [file.sq] [-o out] [--target windows|windows-arm64|linux|linux-arm64|macos|ios-arm64|ios-sim|android-arm64|android-x64|android|freestanding|linux-riscv64|freestanding-riscv64|uefi-x86_64|x86_64-none|wasm] [--web] [--check-leaks] [--check-ptr] [--contain-traps] [--allow-dbg] [--sim] [-g]",
 "                                      Compile to a native executable (default: host;",
 "                                      -g: with debug information for debuggers)",
 "                                      x86_64-none: an ELF64 for Ring 3 of your own kernel (--base ADDRESS, default 0x400000; `siq topic targets`)",
@@ -91,7 +92,7 @@ fn help()->Str{
 "                                      --quiet prints the failures only and counts the rest; --json has no run times (--times adds them) and puts compile findings under \"build\"",
 "                                      --jobs N runs them on N threads; --changed runs the files changed since the last green run",
 "                                      --deps (or --all) adds the tests of the dependencies; by default only the package's own run",
-"                                      --native runs the plain tests as native programs, a process each (a `prop`, a `fuzz` block and a failure go back to the interpreter; siq topic testing)",
+"                                      --native runs the plain tests as native programs, a process each (a `prop`, a `fuzz` block and a failure go back to the interpreter; --check-ptr checks raw pointers and takes the native result; siq topic testing)",
 "                                      --timeout S: a test that runs longer than S seconds fails (1800; 0: no limit)",
 "                                      a failing `prop` input is saved in testdata/prop and replayed first (--no-save: not); --cases N runs N cases (100)",
 "                                      --accept[=NAME] writes the snapshots of `@snapshot` tests (testdata/snap) that differ or are missing",
@@ -113,9 +114,11 @@ fn help()->Str{
 "    siq migrate [--to EDITION] [--dry-run|--check]",
 "                                      Rewrite the package for the next edition (or EDITION) with the patches of `fix`, check it whole, then change `edition` in siq.toml (all or nothing)",
 "    siq ctx <file.sq> <symbol>        Signatures and docs needed to use a symbol",
-"    siq api <file.sq | std.module>    Public API without bodies",
+"    siq api <file.sq | std.module[.name]> [--full]  Public API without bodies",
 "    siq query type <file.sq:line:col> Type of the expression at a position",
 "    siq query callers <file.sq> <fn>  Uses of a function or `Type.method` in the whole package",
+"    siq query refs <name>             Every reference to a declaration in the package (--json)",
+"    siq rename <old> <new> [--dry-run]  Rename it everywhere, checked before and after",
 "    siq lsp                           Language server on standard input and output",
 "    siq mcp [--exe PATH] [--corpus DIR] [--allow LIST] [--http PORT [--host HOST]]",
 "                                      Model Context Protocol server for agents (check, fix, run, ...): standard input and output, or Streamable HTTP; --corpus: the verified programs as resources; --allow: `run` and `test` refuse programs whose inferred effects exceed LIST",
@@ -253,7 +256,7 @@ print(command_help(command))
 }else if command=="check"{
 check.cli(lockfile.without_flags(args()))
 }else if command=="build"{
-// build [PATH] [-o OUT] [--target windows|windows-arm64|linux|linux-arm64|macos|ios-arm64|ios-sim|android-arm64|android-x64|android|freestanding|linux-riscv64|freestanding-riscv64|uefi-x86_64|x86_64-none|wasm] [--exe|--lib|--apk] [--bundle-id ID] [--profile FILE] [--sign IDENTITY] [--std DIR] [--check-leaks] [--contain-traps]
+// build [PATH] [-o OUT] [--target windows|windows-arm64|linux|linux-arm64|macos|ios-arm64|ios-sim|android-arm64|android-x64|android|freestanding|linux-riscv64|freestanding-riscv64|uefi-x86_64|x86_64-none|wasm] [--exe|--lib|--apk] [--bundle-id ID] [--profile FILE] [--sign IDENTITY] [--std DIR] [--check-leaks] [--contain-traps] [--allow-dbg]
 build.cli(lockfile.without_flags(args()))
 }else if command=="run"{
 // run [FILE|DIR] [--no-opt] [-- ARGS...]; run ... --watch [--interval MS] [--max-runs N] [--for SECONDS]: hotrun.sq
@@ -296,6 +299,8 @@ toolcli.ctx_cli(args())
 toolcli.api_cli(args())
 }else if command=="query"{
 toolcli.query_cli(args())
+}else if command=="rename"{
+refcli.rename_cli(args())
 }else if command=="migrate"{
 migrate.cli(args())
 }else if command=="lock"{
@@ -452,14 +457,17 @@ err(message)=>dump_failed(message)
 }else{
 let dbg_on=start_optdbg()
 let lowered=args().contains("--lowered")
+let only_checked=args().contains("--verify")or args().contains("--verify-each")
 let out=if lowered{
 front.dump(path,std_arg(),args().contains("--rc"),false,passes_of(0)&opt.VERIFY)
+}else if only_checked{
+front.program_at(path,std_arg(),true,true,passes_of(opt.ALL)|(if has("opt-again"){opt.AGAIN}else{0})).map(|_p|"")
 }else{
 front.dump(path,std_arg(),true,true,passes_of(opt.ALL)|(if has("opt-again"){opt.AGAIN}else{0}))
 }
 optdbg.finish(dbg_on)
 match out{
-ok(text)=>emit(if args().contains("--verify")or args().contains("--verify-each"){"ok"}else{text})
+ok(text)=>emit(if only_checked{"ok"}else{text})
 err(message)=>dump_failed(message)
 }
 }

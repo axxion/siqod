@@ -92,6 +92,8 @@ break_latest:Int
 dropped:Map[Int,Bool]
 // What the named functions do with what they are given (`summaries.sq`).
 sums:summaries.Sums
+// The findings (by place in `found`) whose fix passes a copy of a local, and that local.
+copies:List[(Int,Int)]
 }
 // Whether a value of `t` may hold a closure, which may hold what it captured (`carries`): a function, what is not known here, or
 // what holds one of them.
@@ -652,6 +654,11 @@ for x in args{
 self.declare_pat(x)
 }
 }
+Slice{pre,rest,post}=>{
+for x in ast.slice_parts(pre,rest,post){
+self.declare_pat(x)
+}
+}
 Or(ps)=>{
 for x in ps{
 self.declare_pat(x)
@@ -810,6 +817,7 @@ let at=self.moved.get(l).unwrap_or(span)
 var d=diag.error("E0450",span.lo,span.hi,"`{self.rlocals[l].name}` is used after it was moved")
 d.guess_fix(at.hi,at.hi,".clone()")
 d.note("`own` hands the value over; pass a copy with `own x.clone()` to keep using it")
+self.copies.push((self.found.len(),l))
 self.found.push(d)
 }
 }
@@ -826,6 +834,7 @@ none=>return
 if not self.closure_outer.is_empty()and self.declared_before(l,self.closure_outer[self.closure_outer.len()-1]){
 var d=diag.error("E0454",arg.span.lo,arg.span.hi,"`{n}` is captured by this closure and cannot be moved out of it")
 d.guess_fix(arg.span.hi,arg.span.hi,".clone()")
+self.copies.push((self.found.len(),l))
 self.found.push(d)
 return
 }
@@ -833,6 +842,7 @@ if self.borrowed.contains(l){
 var d=diag.error("E0453",arg.span.lo,arg.span.hi,"`{n}` is borrowed from the caller and cannot be moved")
 d.guess_fix(arg.span.hi,arg.span.hi,".clone()")
 d.note("move a copy, or take the parameter as `own {n}: T`")
+self.copies.push((self.found.len(),l))
 self.found.push(d)
 return
 }
@@ -1995,6 +2005,11 @@ for x in args{
 self.tie_pat(x,latest,at)
 }
 }
+Slice{pre,rest,post}=>{
+for x in ast.slice_parts(pre,rest,post){
+self.tie_pat(x,latest,at)
+}
+}
 Or(ps)=>{
 for x in ps{
 self.tie_pat(x,latest,at)
@@ -2471,10 +2486,35 @@ self.block(b)
 self.unjoined()
 }
 }
+// `.clone()` needs a type that has `Clone`: the patch derives it where it is missing, and where no derive helps the note says how to copy.
+fn copy_fixes(ck0:typeck.Ck,mut c:Checker){
+for(at,l)in c.copies{
+var ck=ck0
+if l>=ck.local_types.len(){
+continue
+}
+match ck.clone_patches(ck.local_types[l]){
+some(ps)=>{
+for p in ps{
+c.found[at].guess_fix(p.0,p.1,p.2)
+}
+if not ps.is_empty(){
+c.found[at].note("its type has no `Clone` yet: the fix derives it")
+}
+}
+none=>{
+let n=c.rlocals[l].name
+c.found[at].fixes=[]
+c.found[at].guess=false
+c.found[at].notes=["`{n}` has no `clone()`, as its type has no `Clone` and cannot derive it; a plain copy is one too: `let other = {n}` before the move, then move `other`"]
+}
+}
+}
+}
 /// The findings of ownership checking over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
 let tables=adt_tables(ck.cx)
-var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,tables:tables,crossing:[],next_crossing:false,unsent:[],loose_caps:[],loose_closures:Map.new(),loose_locals:Map.new(),second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new(),reaches:Map.new(),called_names:Map.new(),handles:Map.new(),added:Map.new(),taken:Map.new(),adding:Map.new(),unscoped:Map.new(),sums:summaries.new(ck)}
+var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,tables:tables,crossing:[],next_crossing:false,unsent:[],loose_caps:[],loose_closures:Map.new(),loose_locals:Map.new(),second_walk:false,scopes:[],next_scope:false,tied_caps:[],tied_closures:Map.new(),tied_locals:Map.new(),free_locals:Map.new(),leaky:[],body_leak:true,break_latest:-1,dropped:Map.new(),reaches:Map.new(),called_names:Map.new(),handles:Map.new(),added:Map.new(),taken:Map.new(),adding:Map.new(),unscoped:Map.new(),sums:summaries.new(ck),copies:[]}
 for i in 0..nuser{
 match ck.cx.items[i].kind{
 Fn(f)=>c.func(f)
@@ -2510,6 +2550,7 @@ c.unjoined()
 _=>{}
 }
 }
+copy_fixes(ck,mut c)
 let more=c.sums.unsent(ck.cx.items.take(nuser),ck.local_types,c.found)
 for d in more{
 c.found.push(d)

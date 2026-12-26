@@ -203,3 +203,124 @@ fn atomic_load_store_and_add_are_nopanic_and_noalloc() {
     let src = "fn bump(a: Atomic[Int], done: Atomic[Bool]) -> Int !noalloc !nopanic {\n    done.store(false)\n    let before = a.add(1)\n    if done.load() {\n        a.store(before)\n    }\n    a.load()\n}\n\npub fn main() !io {\n    let a = Atomic.new(9223372036854775807)\n    print(\"{bump(a, Atomic.new(true))}\")\n}\n";
     assert_eq!(same("atomic_bounds.sq", src), "-9223372036854775808\n");
 }
+
+/// 9.1049: the methods of the operator traits and of `Eq`, `Ord`, `Hash` and `Default` on what the language provides, called through a bound and
+/// directly: what `check` accepts runs and builds, with the same values. (`a.mul(b)` on an `Int` passed `check`, then failed in both.)
+#[test]
+fn the_methods_of_built_in_trait_impls_run_and_build() {
+    let src = r#"struct V {
+    x: Int,
+}
+
+impl Mul for V {
+    fn mul(self, other: V) -> V {
+        V { x: self.x * other.x }
+    }
+}
+
+impl Mul[Int, Str] for V {
+    fn mul(self, other: Int) -> Str {
+        "{self.x}*{other}"
+    }
+}
+
+impl Mul[V, Str] for Int {
+    fn mul(self, other: V) -> Str {
+        "{self} times {other.x}"
+    }
+}
+
+trait Num: Add {
+    fn twice(self) -> Self {
+        self.add(self)
+    }
+}
+
+impl Num for Int {}
+
+fn four[T: Add + Sub + Mul + Div + Show](a: T, b: T) -> Str {
+    let sum = a.add(b)
+    "{sum.show()} {a.sub(b).show()} {a.mul(b).show()} {a.div(b).show()}"
+}
+
+fn rest[T: Rem + Neg + Show](a: T, b: T) -> Str {
+    "{a.rem(b).show()} {a.neg().show()}"
+}
+
+fn values[T: Eq + Ord + Hash](a: T, b: T) -> Str {
+    "{a.eq(b)} {a.eq(a)} {a.cmp(b).show()} {a.hash() == a.hash()}"
+}
+
+fn text[T: Mul[Int, Str]](a: T) -> Str {
+    a.mul(2)
+}
+
+fn same[T: Mul](a: T, b: T) -> T {
+    a.mul(b)
+}
+
+fn main() {
+    print(four(7, 2))
+    let b: U8 = 9
+    print(four(b, 3))
+    print(four(7.5, 2.0))
+    let f: F32 = 0.1
+    print(four(f, 0.2))
+    print(four(F64x2.splat(3.0), F64x2.splat(2.0)))
+    print(rest(-7, 2))
+    print(rest(7.5, 2.0))
+    print(values(1, 2))
+    print(values("b", "a"))
+    print(values((), ()))
+    print(values((1, "a"), (1, "b")))
+    print(values([1, 2], [1]))
+    print(3.add(4))
+    print(5.twice())
+    print(text(V { x: 2 }))
+    print(same(V { x: 2 }, V { x: 3 }).x)
+    print(same(5, 6))
+}
+"#;
+    let out = same("operator-methods", src);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "9 5 14 3");
+    assert_eq!(lines[1], "12 6 27 3");
+    assert_eq!(lines[2], "9.5 5.5 15.0 3.75");
+    assert_eq!(&lines[5..], ["-1 7", "1.5 -7.5", "false true Less true", "false true Greater true", "true true Equal true", "false true Less true", "false true Greater true", "7", "10", "2*2", "6", "30"]);
+    // The bound says the types (it used to leave them open), an overflow traps as the operator does, and two bounds of one operator need the operator.
+    assert!(common::codes("fn f[T: Add](a: T) -> Str {\n    a.add(\"x\")\n}\nfn main() {\n    print(f(1))\n}\n").contains(&"E0400".to_string()));
+    let e = common::interp("fn f[T: Add](a: T, b: T) -> T {\n    a.add(b)\n}\nfn main() {\n    let x: U8 = 200\n    print(f(x, 100))\n}\n").unwrap_err();
+    assert!(e.contains("integer overflow"), "{e}");
+    let two = "fn f[T: Mul + Mul[Int, Str]](a: T) -> Str {\n    a.mul(2)\n}\nfn main() {\n    print(1)\n}\n";
+    assert!(common::codes(two).contains(&"E0429".to_string()), "{:?}", common::codes(two));
+}
+
+/// 9.1085: `check` looks at the instances of functions that go over the fields of a type (`comptime for`) without a limit on the work that it kept to itself:
+/// 150 types through 150 functions stopped the walk before the one field that has no `impl`, and only `build` saw it. The limits left are those of the build, said
+/// as E0114.
+#[test]
+fn reflection_over_many_instances_is_checked_to_the_end() {
+    fn program(types: usize, steps: usize, bad: bool) -> String {
+        let mut s = "trait Field {\n    fn put(self) -> Int\n}\nimpl Field for Int {\n    fn put(self) -> Int {\n        self\n    }\n}\n".to_string();
+        let odd = |i: usize| bad && i + 1 == types;
+        for i in 0..types {
+            let y = if odd(i) { "Str" } else { "Int" };
+            s += &format!("struct S{i} {{\n    x: Int\n    y: {y}\n}}\nimpl Field for S{i} {{\n    fn put(self) -> Int {{\n        1\n    }}\n}}\n");
+        }
+        s += "fn total[T: Field](v: T) -> Int {\n    var n = 0\n    comptime for f in type_info[T].fields {\n        n += f.get(v).put()\n    }\n    n\n}\n";
+        let mut last = "total".to_string();
+        for k in 0..steps {
+            s += &format!("fn g{k}[T: Field](v: T) -> Int {{\n    {last}(v)\n}}\n");
+            last = format!("g{k}");
+        }
+        s += "fn main() {\n    var n = 0\n";
+        for i in 0..types {
+            let y = if odd(i) { "\"a\"" } else { "1" };
+            s += &format!("    n += {last}(S{i} {{ x: {i}, y: {y} }})\n");
+        }
+        s + "    print(n)\n}\n"
+    }
+    assert_eq!(common::codes(&program(150, 150, true)), ["E0428"]);
+    assert_eq!(common::codes(&program(150, 150, false)), [] as [&str; 0]);
+    assert_eq!(common::codes(&program(2100, 1, false)), ["E0114"]);
+}

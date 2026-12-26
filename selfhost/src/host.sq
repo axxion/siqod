@@ -191,7 +191,11 @@ return WROTE
 }
 var out=WROTE
 unsafe{
-let buf=text.to_c()
+// (not `to_c`: a text that is written may hold a NUL)
+let buf:Ptr[U8]=Ptr.alloc(left)
+for i in 0..left{
+buf.offset(i).write(text.byte_at(i).to[U8]())
+}
 var at=buf
 if Int.os_windows(){
 let h=host_std_handle(if fd==1{4294967285.to[U32]()}else{4294967284.to[U32]()})
@@ -514,9 +518,11 @@ _=>inner(name,a)
 }
 /// The host of a test, a property or a fuzz target. A test cannot end the program, so `proc.exit` is a trap of the test. With a
 /// `limit` (seconds, 0: none) the interpreter's question `test.tick` is a trap once the test has run that long. `said` keeps the
-/// message of either: the test fails also where `task.supervise` contains the trap.
+/// message of either: the test fails also where `task.supervise` contains the trap. Under `--sim` a sleep takes no real time and is an
+/// entry of the trace, so it is not cut into slices.
 pub fn guarded(inner:Host,limit:Int,said:Shared[Str])->Host!time{
 let start=time.now()
+let sim=simulated(inner)
 |name,a|{
 if name=="proc.exit"{
 let text="`proc.exit({int_of(a[0])})` inside a test: a test cannot end the program"
@@ -534,7 +540,7 @@ err(text)
 ok(interp.Rv.RUnit)
 }
 }else if name=="time.sys_sleep"and limit>0{
-let r=sleep_within(inner,int_of(a[0]),start,limit,past_limit(limit))
+let r=sleep_within(inner,int_of(a[0]),start,limit,past_limit(limit),not sim)
 match r{
 err(text)=>{
 let _s=said.modify(|_t|(text,0))
@@ -558,20 +564,55 @@ err("the program ran longer than its limit of {limit} s (`--timeout`)")
 ok(interp.Rv.RUnit)
 }
 }else if name=="time.sys_sleep"{
-sleep_within(inner,int_of(a[0]),start,limit,"the program ran longer than its limit of {limit} s (`--timeout`)")
+sleep_within(inner,int_of(a[0]),start,limit,"the program ran longer than its limit of {limit} s (`--timeout`)",true)
 }else{
 inner(name,a)
 }
 }
 }
-// `time.sleep` while a time limit is on: in slices of 50 ms, and a trap with `late` as soon as the limit has passed.
-fn sleep_within(inner:Host,nanos:Int,start:time.Instant,limit:Int,late:Str)->Res[interp.Rv,Str]!time{
+/// Whether `h` is a simulated world (`simhost.make`): its answer to `sim.draw(-1)`, which draws nothing and goes into no trace.
+pub fn simulated(h:Host)->Bool{
+match h("task.sys_sim_draw",[interp.Rv.RInt(-1)]){
+ok(v)=>int_of(v)>=0
+err(_)=>false
+}
+}
+/// The real world below a simulated one while a time limit (seconds, 0: none) is on. A wait for real sockets (`--sim-allow net`) is cut into
+/// slices of 50 ms here, where the trace does not see them; past the limit it gives no socket, and the interpreter asks about the limit next.
+pub fn polled(inner:Host,limit:Int)->Host!time{
+if limit<=0{
+return inner
+}
+let start=time.now()
+|name,a|{
+if name!="task.sys_poll"{
+return inner(name,a)
+}
+var left=int_of(a[1])
+loop{
+let slice=if left<0 or left>50{50}else{left}
+let r=inner(name,[a[0],interp.Rv.RInt(slice)])?
+let none_ready=match r{
+RList(xs)=>xs.is_empty()
+_=>false
+}
+if left>=0{
+left-=slice
+}
+if not none_ready or left==0 or time.elapsed(start).nanos()/1000000>=limit*1000{
+return ok(r)
+}
+}
+}
+}
+// `time.sleep` while a time limit is on: in slices of 50 ms (`sliced`; else whole), and a trap with `late` as soon as the limit has passed.
+fn sleep_within(inner:Host,nanos:Int,start:time.Instant,limit:Int,late:Str,sliced:Bool)->Res[interp.Rv,Str]!time{
 var left=nanos
 loop{
 if time.elapsed(start).nanos()/1000000>=limit*1000{
 return err(late)
 }
-let slice=if left>50000000{50000000}else{left}
+let slice=if sliced and left>50000000{50000000}else{left}
 let r=inner("time.sys_sleep",[interp.Rv.RInt(slice)])?
 left-=slice
 if left<=0{

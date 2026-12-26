@@ -47,3 +47,40 @@ fn the_call_limit_is_the_counters() {
     let (out, trap) = common::interp_full(endless, &["--no-opt"]).expect("it compiles");
     assert_eq!((out.as_str(), trap.as_deref()), ("", Some("stack overflow: recursion too deep")));
 }
+
+/// 9.354: a frame larger than the pages the system has ready (`main` with 80 arrays, not optimized) stepped over the guard page and the program crashed. The
+/// frame is touched page by page, so the stack grows, and one that ends is `stack overflow` as with small frames, on a thread too.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn frames_larger_than_the_guard_of_the_stack() {
+    let arrays = |n: usize, len: usize, from: &str| -> String {
+        (0..n).map(|i| format!("    let a{i}: Array[Int, {len}] = [{}]\n", (0..len).map(|j| format!("{from}{}", (i * j) % 97)).collect::<Vec<_>>().join(", "))).collect()
+    };
+    let sum = |n: usize, at: &str| (0..n).map(|i| format!("a{i}[{at}]")).collect::<Vec<_>>().join(" + ");
+    let wide = |n: usize, len: usize| format!("fn main() {{\n{}    print({})\n}}\n", arrays(n, len, ""), sum(n, "7"));
+    let deep = |main: &str| {
+        let body = arrays(30, 256, "n + ");
+        format!("use std.task\nfn deep(n: Int) -> Int {{\n{body}    let r = if n == 0 {{ 0 }} else {{ deep(n - 1) }}\n    r + {}\n}}\nfn main() {{\n    {main}\n}}\n", sum(30, "n % 256"))
+    };
+    let cases = [
+        ("80 arrays", wide(80, 256), true),
+        ("150 arrays", wide(150, 300), true),
+        ("a few calls", deep("print(deep(9))"), true),
+        ("a few calls on a thread", deep("print(task.spawn_thread(|| deep(9)).join())"), true),
+        ("without end", deep("print(deep(100000000))"), false),
+        ("without end on a thread", deep("print(task.spawn_thread(|| deep(100000000)).join())"), false),
+    ];
+    common::parallel(&cases, |(name, src, ends)| {
+        let want = if *ends { common::interp(src).unwrap_or_else(|e| panic!("{name}: {e}")) } else { String::new() };
+        for flags in [vec!["--no-opt"], vec![]] {
+            let exe = common::build_exe("frame", src, &flags).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let o = common::run_limited(std::process::Command::new(&exe), 60);
+            if *ends {
+                assert_eq!((o.status, lf(&o.stdout), o.stderr.as_str()), (0, lf(&want), ""), "{name} {flags:?}");
+            } else {
+                assert!(o.status == 101 && o.stderr.contains("stack overflow"), "{name} {flags:?}: {} {}", o.status, o.stderr);
+            }
+            let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        }
+    });
+}

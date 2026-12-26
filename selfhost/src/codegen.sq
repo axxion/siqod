@@ -52,6 +52,9 @@ const B16=x64.Size.B16
 const B32=x64.Size.B32
 const B64=x64.Size.B64
 const SCRATCH=11
+// The smallest page of the systems, and how many a prologue touches without a loop (`probe_stack`).
+const PAGE=4096
+const PROBES=8
 const MIN_INT=-9223372036854775807-1
 // The one quiet NaN a program can read out of a float (7.1): `Float.bits` and the stores of a `Buf` give these patterns.
 const CANON_NAN=9221120237041090560
@@ -538,14 +541,15 @@ _=>return false
 "memo.load"=>return true
 "memo.store"=>return true
 "memo.add"=>return true
+"memo.xadd"=>return true
 "uefi.sys_fixed"=>return true
 "uefi.sys_sp"=>return true
 "List.sum"=>return is_sum_list(t0)
 "List.sum_from"|"List.sum_step"|"List.count_from"|"List.min_int"|"List.max_int"=>return t0==types.Ty.TBuiltin(types.BuiltinTy.List,[types.Ty.TInt(types.IntTy.I64)])
 "List.min_float"|"List.max_float"=>return t0==types.Ty.TBuiltin(types.BuiltinTy.List,[types.Ty.TFloat(types.FloatTy.F64)])
 "Ptr.free"=>return true
-"Str.to_c"=>return true
-"Str.from_c"=>return true
+"Bytes.to_c"=>return true
+"Bytes.from_c"=>return true
 "Str.byte_len"=>return true
 "Str.byte_at"=>return true
 "Str.word_at"=>return true
@@ -2890,6 +2894,31 @@ pushed+=1
 }
 self.tr_funcs.push((f.name,self.frame+8*pushed,0,0))
 }
+// Touches each page of a frame of `frame` bytes from the top down, before the stack pointer moves over it: the system adds memory to a stack where
+// the page under it is touched, and a frame that steps over that page is an access violation on Windows (9.354) and reaches the memory of another
+// thread past `runtime.GUARD` elsewhere. Only the scratch register is written, no argument is in it.
+fn probe_stack(mut self,frame:Int){
+let least=if self.target==TARGET_WINDOWS{PAGE-8}else{runtime.GUARD/2}
+if frame<least or is_freestanding(self.target){
+return
+}
+let pages=frame/PAGE
+if pages<=PROBES{
+for k in 1..=pages{
+self.a.alu_mi(x64.ALU_CMP,x64.Size.B64,x64.mem_base(RSP,-PAGE*k),0)
+}
+}else{
+// (a loop, as Windows describes at most 255 bytes of a prologue)
+let again=self.a.new_label()
+self.a.mov_ri(SCRATCH,-PAGE)
+self.a.bind(again)
+self.a.alu_rm(x64.ALU_CMP,x64.Size.B64,SCRATCH,x64.mem_indexed(RSP,SCRATCH,1,0))
+self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,SCRATCH,PAGE)
+self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,SCRATCH,-PAGE*pages)
+self.a.jcc(x64.CC_GE,again)
+}
+self.a.alu_mi(x64.ALU_CMP,x64.Size.B64,x64.mem_base(RSP,-frame),0)
+}
 fn prologue(mut self,slots:Int,simple:Bool){
 // The canonical frame address is rsp + 8 at the entry, then rbp + 16 (or rsp plus the pushes).
 var steps:List[(Int,dwarf.Step)]=[]
@@ -2942,6 +2971,7 @@ if frame>0{
 if self.target==TARGET_FREESTANDING_RISCV64 and frame>=runtime.RV_GUARD-4096{
 self.rc_errs.push("error[E0481]: `{self.f.name}` needs a stack frame of {frame} bytes, more than the guard under the stack of a `freestanding-riscv64` image covers")
 }
+self.probe_stack(frame)
 self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,RSP,frame)
 if self.frameless and not arm{
 steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,cfa+frame)))
@@ -10625,11 +10655,11 @@ self.store(v,RAX)
 }
 "Ptr.read"|"Ptr.read_volatile"=>self.ptr_read(v,args)
 "Ptr.write"|"Ptr.write_volatile"=>self.ptr_write(v,args)
-"Str.to_c"=>{
+"Bytes.to_c"=>{
 self.call_rt(h.to_c,slice(args,0,1))
 self.store(v,RAX)
 }
-"Str.from_c"=>{
+"Bytes.from_c"=>{
 self.call_rt(h.from_c,slice(args,0,1))
 self.store(v,RAX)
 }
@@ -10678,6 +10708,13 @@ self.a.store(B64,x64.mem_base(RAX,0),RCX)
 self.load(RCX,args[0])
 self.load(RAX,args[1])
 self.a.lock_xadd(x64.mem_base(RCX,0),RAX)
+}
+"memo.xadd"=>{
+// `[at] += n` as one atomic step, the value before (the lock of `std.ptrcheck`).
+self.load(RCX,args[0])
+self.load(RAX,args[1])
+self.a.lock_xadd(x64.mem_base(RCX,0),RAX)
+self.store(v,RAX)
 }
 "uefi.sys_sp"=>{
 // The stack pointer (`std.uefi`'s `stack_left`).
@@ -10740,7 +10777,7 @@ self.store(v,RAX)
 let parts=name.split(".")
 let off=self.memo_table(name,parts[parts.len()-1].int())
 self.a.lea(RAX,x64.mem_data(off))
-if self.threads and not name.starts_with("memo.table.9000000.")and not name.starts_with("memo.table.9000003."){
+if self.threads and not name.starts_with("memo.table.9000000.")and not name.starts_with("memo.table.9000003.")and not name.starts_with("memo.table.9000004."){
 // Once threads run, a table whose flag says the cache is off (`runtime.D_MEMO_OFF`): an entry is several
 // words, which threads could write over each other. (Not the counters of `siq fuzz --native`, `fuzzmode.sq`: a table of its
 // own that threads share and count into without a lock.)
@@ -12279,8 +12316,22 @@ self.memo.push((name,off))
 self.memo_bytes+=(bytes+63)/64*64
 off
 }
+// Whether the function has to do with a frame (`coro`): it waits, or starts one that does.
+fn f_waits(self)->Bool{
+for x in self.f.values{
+match x.ty{
+TAdt(id,_)=>{
+if self.cx.adts[id].name.ends_with("$frame"){
+return true
+}
+}
+_=>{}
+}
+}
+false
+}
 // `Shared[T]`: `[count | lock | value]`; `Atomic[T]`: `[count | value]`. Both are made shared (an atomic count)
-// from the start: they are there to cross threads. The lock is a word: 0 free, 1 held.
+// from the start: they are there to cross threads. The lock is a word: 0 free, else held (`threads.sq`, `lock_routines`).
 fn cell_builtin(mut self,v:Int,name:Str,args:List[Int]){
 if name=="Shared.new"or name=="Atomic.new"{
 let shared=name=="Shared.new"
@@ -12318,7 +12369,8 @@ self.load(RDI,args[0])
 self.a.push(RDI)
 self.a.push(RDI)
 self.a.lea(RDI,x64.mem_base(RDI,8))
-self.a.call(self.th.lock)
+// The cell of a captured `var` stays taken across the waits of a function that waits, which may go on on another thread: no thread is its owner there.
+self.a.call(if args[0]==args[1]and self.f_waits(){self.th.lock_any}else{self.th.lock})
 self.uses_threads=true
 self.a.pop(RCX)
 self.a.pop(RCX)
@@ -14252,6 +14304,8 @@ pub const TIMEPASSES=1<<41
 pub const CONTAIN=1<<42
 // `--no-flat-lists` (9.20 S1e): the elements of a `List` of structs are objects, not rows; `build.sq` takes the bit out before the passes see it.
 pub const NOFLAT=1<<43
+/// `siq build` without `--allow-dbg`: a program that calls `dbg` is refused (W0029 as an error).
+pub const NODBG=1<<54
 // `--lib` (5.12w1; bit 39, no longer 44, which `opt.VEC` holds: `compiler/tests/pass_bits.rs` keeps the bits of `opt.sq` and `codegen.sq` apart) on a desktop target: the build is a shared library (a DLL); `build.sq` takes the bit out before the passes see it.
 pub const LIB=1<<39
 pub const TARGET_LINUX=0
@@ -15048,7 +15102,9 @@ let libc=os==threads.OS_LINUX and not android and not g.imports.is_empty()
 var im=netsys.Imports{names:g.imports,libs:g.libs}
 // Where `waits_for_wake` holds the idle threads sleep on the wake count; elsewhere (Android, the iOS app: `__ulock_wait` is not for an app store's eyes) the scheduler polls (`task.sys_can_wait`).
 let real_wait=g.waits
-threads.emit(mut g.a,g.rt,g.th,os,libc,allow,real_wait,mut g.st,mut im,g.profiling)
+// The threads that wait for a `Shared` (-1: the program starts none).
+let waits=if g.threads{g.memo_table("shared.waits",threads.WAITS)}else{-1}
+threads.emit(mut g.a,g.rt,g.th,os,libc,allow,real_wait,mut g.st,mut im,g.profiling,waits)
 g.imports=im.names
 g.libs=im.libs
 }

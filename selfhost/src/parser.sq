@@ -123,7 +123,8 @@ fn is_type_path(e:ast.Expr)->Bool{
 match e.kind{
 Ident(name)=>is_upper(name)
 SelfType=>true
-Field{base,name}=>is_upper(name.name)and is_path(base)
+// `T.checked{..}` (a struct literal that answers with a `Res`) ends in a lowercase word.
+Field{base,name}=>(is_upper(name.name)and is_path(base))or(name.name=="checked"and is_type_path(base))
 Index{base,..}=>is_type_path(base)
 _=>false
 }
@@ -157,6 +158,13 @@ match kind{
 "Slash"=>some((ast.BinOp.Div,10))
 "Percent"=>some((ast.BinOp.Rem,10))
 _=>none
+}
+}
+// Whether the token is an operator with two sides that binds tighter than `not` (a comparison, a bit operator, arithmetic).
+fn binds_tighter(kind:Str)->Bool{
+match binop(kind){
+some(found)=>found.1>=4
+none=>false
 }
 }
 fn assign_op(kind:Str)->Opt[ast.AssignOp]{
@@ -2039,8 +2047,7 @@ op=ast.UnOp.Neg
 }else if self.at("Tilde"){
 op=ast.UnOp.BitNot
 }else if self.at("Bang"){
-self.diags.push(diag.fixed("E0106",lo,self.hi(),"use `not` instead of `!`",lo,self.hi(),"not "))
-op=ast.UnOp.Not
+return self.bang(lo)
 }else{
 // `**` binds tighter than a prefix operator on its left and is right-associative.
 let base=self.postfix()
@@ -2054,6 +2061,24 @@ return base
 let _tok=self.bump()
 let e=self.unary()
 self.mk(ast.ExprKind.Unary{op:op,expr:e},lo)
+}
+// `!x` of other languages, read as `not x` (W0030). It binds as a prefix operator does there, tighter than any operator with two sides, and
+// `not` binds looser than a comparison: next to one the fix writes `(not x)`.
+fn bang(mut self,lo:Int)->ast.Expr{
+let hi=self.hi()
+let before=if self.pos>0{self.toks[self.pos-1].kind}else{""}
+let _tok=self.bump()
+let e=self.unary()
+let tight=binds_tighter(before)or binds_tighter(self.kind())
+let b=if lo>0{self.src.byte_at(lo-1)}else{32}
+let gap=if(b>=48 and b<=57)or(b>=65 and b<=90)or b==95 or(b>=97 and b<=122){" "}else{""}
+var d=diag.warning("W0030",lo,hi,"`!` is read as `not`; write `not`")
+d.fix(lo,hi,if tight{"{gap}(not "}else{"{gap}not "})
+if tight{
+d.fix(e.span.hi,e.span.hi,")")
+}
+self.diags.push(d)
+self.mk(ast.ExprKind.Unary{op:ast.UnOp.Not,expr:e},lo)
 }
 // A primary expression with its calls, fields and indexes. A bare `_` argument (`add(_, 2)`) belongs to the
 // enclosing call argument if there is one (`xs.map(add(_, 2))`); otherwise the whole chain becomes the closure.
@@ -2569,7 +2594,7 @@ return false
 }
 var kept:List[diag.Diag]=[]
 for d in self.diags{
-if not(d.code=="E0103"and d.lo>=lo and d.lo<hi){
+if not((d.code=="E0103"or d.code=="W0030")and d.lo>=lo and d.lo<hi){
 kept.push(d)
 }
 }
@@ -2943,6 +2968,49 @@ alts.push(self.pat_single()?)
 }
 ok(ast.pat(ast.PatKind.Or(alts),lo,self.prev_hi()))
 }
+// `[p, q, ..r, s]`: the elements before the `..`, the rest and the elements after it.
+fn pat_slice(mut self)->Res[ast.PatKind,Str]{
+let _open=self.bump()
+var pre:List[ast.Pat]=[]
+var post:List[ast.Pat]=[]
+var rest:Opt[ast.Pat]=none
+while true{
+self.skip_nl()
+if self.at("RBracket")or self.at("Eof"){
+break
+}
+if self.at("DotDot"){
+let lo=self.lo()
+if rest.is_some(){
+self.error_here("E0109","a list pattern has one `..` at most")
+return err("")
+}
+let _dots=self.bump()
+var r=ast.pat(ast.PatKind.Wild,lo,self.prev_hi())
+if self.at("Ident"){
+let id=self.ident()?
+if id.name!="_"{
+r=ast.pat(ast.PatKind.Bind(id),lo,self.prev_hi())
+}
+}
+rest=some(r)
+}else{
+let p=self.pat()?
+if rest.is_some(){
+post.push(p)
+}else{
+pre.push(p)
+}
+}
+self.skip_nl()
+if not self.eat("Comma"){
+break
+}
+}
+self.skip_nl()
+self.expect("RBracket")?
+ok(ast.PatKind.Slice{pre:pre,rest:rest,post:post})
+}
 // A field of a struct pattern, or `..`.
 fn pat_field(mut self)->Res[(Opt[(ast.Ident,Opt[ast.Pat])],Bool),Str]{
 if self.eat("DotDot"){
@@ -3020,6 +3088,8 @@ break
 }
 self.expect("RParen")?
 kind=ast.PatKind.Tuple(ps)
+}else if k=="LBracket"{
+kind=self.pat_slice()?
 }else if k=="Ident"or k=="SelfType"{
 var path:List[ast.Ident]=[]
 if self.at("SelfType"){
@@ -3055,16 +3125,6 @@ let found=self.describe()
 match self.reserved_decl("E0109","expected a pattern, found {found}"){
 some(id)=>return ok(ast.pat(ast.PatKind.Bind(id),lo,self.prev_hi()))
 none=>{}
-}
-if self.at("LBracket"){
-self.error_here("E0109","expected a pattern, found `[`: a pattern cannot match the elements of a list")
-if not self.diags.is_empty(){
-var d=self.diags[self.diags.len()-1]
-d.note("there are no list patterns: test `xs.len()` and read `xs[i]`, `xs.get(i)` or `xs.first()` (an `Opt`: `match xs.get(0)\{ some(x)=>.. none=>.. }`); a `match` takes literals, tuples, enums and structs")
-let at=self.diags.len()-1
-self.diags.set(at,d)
-}
-return err("")
 }
 self.error_here("E0109","expected a pattern, found {found}")
 self.reserved_note()
@@ -3212,6 +3272,10 @@ d.note("`{b.item}` (line {b.item_line}) begins while these blocks are open: a `\
 }
 }
 d.note("the blocks between line {b.open[0].line} and {if b.item.is_empty(){"the end"}else{"line {b.item_line}"}} have {b.lbraces} `\{` and {b.rbraces} `\}`")
+let nested=delim.nested_else_ifs(toks,b.open[0].at,b.point)
+if nested>=2{
+d.note("{nested} of these blocks are an `else\{` that holds only the next `if` of a chain, and each needs its own `\}`: write the chain as `}else if c\{`, with one `\}` at its end")
+}
 if not found.patches.is_empty()and found.named{
 let pt=found.patches[0]
 d.fix(pt.at,pt.at+pt.del,pt.text)

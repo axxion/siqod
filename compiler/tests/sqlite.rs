@@ -470,17 +470,23 @@ fn camp(exe: &Path, first: u32, count: u32, mutant: u32) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
-/// `src/pager.sq`: commit, rollback, the header numbers, a hot journal rolled back on open, a failed sync that kills the pager, damaged journals (every byte of the
+/// `src/pager.sq`: commit, rollback, the header numbers, a hot journal rolled back on open, a failed sync that kills the pager, calls after `close`, damaged journals (every byte of the
 /// header and the first record changed, cut at every length, a count of -1) never a trap; the same under 8 seeds of `--sim`.
 #[test]
 fn the_pager_commits_rolls_back_and_recovers() {
     let pkg = package("sqlite-pager");
     let o = common::siq_in(&pkg, &["test", "src/pager.sq"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
-    assert!(o.stdout.contains("5 passed, 0 failed"), "{}", o.stdout);
+    assert!(o.stdout.contains("7 passed, 0 failed"), "{}", o.stdout);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    {
+        let o = common::siq_in(&pkg, &["test", "src/pager.sq", "--native"]);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("7 passed, 0 failed"), "{}", o.stdout);
+    }
     let o = common::siq_in(&pkg, &["test", "src/pager.sq", "--sim", "--sim-runs", "8"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
-    assert!(o.stdout.contains("5 passed, 0 failed"), "{}", o.stdout);
+    assert!(o.stdout.contains("7 passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&pkg);
 }
 

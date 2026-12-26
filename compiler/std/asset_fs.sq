@@ -138,6 +138,12 @@ priv safe_ms:Int
 priv notify:Bool
 priv note:Opt[asset_fs.Notifier]
 }
+/// `with w = asset_fs.watcher(..).with_notify(true) { }` gives back the system's notifier when the block is left.
+impl Scope for asset_fs.Watcher{
+fn exit(mut self)!fs{
+self.close()
+}
+}
 impl asset_fs.Watcher{
 /// A watcher of nothing yet that looks every `every_ms` milliseconds (0: at every poll).
 pub fn new(every_ms:Int)->asset_fs.Watcher{
@@ -707,17 +713,25 @@ priv bufs:List[Ptr[U8]]
 priv ovs:List[Ptr[U8]]
 priv scratch:Opt[Ptr[U8]]
 priv watched:List[Str]
+// 1 once `close` ran: the handles go back once, whichever copy closes.
+priv gone:Atomic[Int]
+}
+/// `with n = .. { }` closes the notifier when the block is left.
+impl Scope for asset_fs.Notifier{
+fn exit(mut self)!fs{
+self.close()
+}
 }
 impl asset_fs.Notifier{
 /// A notifier that watches nothing: `active` is false and `fired` never is.
 pub fn off()->asset_fs.Notifier!fs{
 unsafe{
-asset_fs.Notifier{kind:0,fd:-1,lib:Ptr.null(),fns:[],hs:[],deep:[],bufs:[],ovs:[],scratch:none,watched:[]}
+asset_fs.Notifier{kind:0,fd:-1,lib:Ptr.null(),fns:[],hs:[],deep:[],bufs:[],ovs:[],scratch:none,watched:[],gone:Atomic.new(0)}
 }
 }
 /// Whether the system is reporting for this notifier.
 pub fn active(self)->Bool{
-self.kind!=0
+self.kind!=0 and self.gone.load()==0
 }
 /// The milliseconds between two looks of a quiet watcher: eight intervals, and not less than two seconds.
 pub fn safety(every_ms:Int)->Int{
@@ -881,6 +895,10 @@ p.addr().to[Int]()
 /// Asks the system to report changes in the directories `dirs` (each with whether the directories below it count) and in the files `files`; a notifier that is not active when the
 /// system has no such call here, a path it cannot open or the limit of 256 is reached.
 pub fn open(dirs:List[(Str,Bool)],files:List[Str])->asset_fs.Notifier!fs{
+// (a path with a NUL in it names nothing; the system would watch another one)
+if dirs.any(|d|d.0.contains("\0"))or files.any(|f|f.contains("\0")){
+return asset_fs.Notifier.off()
+}
 if dirs.is_empty()and files.is_empty(){
 return asset_fs.Notifier.off()
 }
@@ -1029,6 +1047,10 @@ self.hs=[]
 /// Whether the system reported a change in a watched place since the last call, without waiting; false when it is not active. On macOS the descriptors are opened again (a file that was
 /// replaced is another file).
 pub fn fired(mut self)->Bool!fs{
+// (closed by a copy, as at the end of `with n { }`: what `close` gave back is not to be looked at again)
+if self.gone.load()!=0{
+return false
+}
 if self.kind==1{
 var any=false
 let scratch=self.scratch.unwrap()
@@ -1067,8 +1089,12 @@ return false
 }
 false
 }
-/// Gives the handles back; the notifier is not active afterwards.
+/// Gives the handles back (for every copy of the notifier; closing it again does nothing); the notifier is not active afterwards.
 pub fn close(mut self)!fs{
+if self.gone.swap(1)!=0{
+self.kind=0
+return
+}
 if self.kind==1{
 // The call that is pending writes into its buffer and its OVERLAPPED when it ends: cancel it and wait for the end before the memory goes back.
 let scratch=self.scratch.unwrap()

@@ -38,8 +38,9 @@ pub const OS_MACOS=2
 // Entry points: `start(rdi: closure |Turn| -> T) -> rax: slot`, `join(rdi: slot) -> rax, xmm0: result`,
 // `count() -> rax: threads to run tasks on`, `idle()`, `worker() -> rax: 0 on the main thread, else the slot + 1`,
 // `acquire(rdi: address of a word) -> rax`: the word's value, leaving 1 in it until the holder stores another;
-// `lock(rdi: address of the lock of a `Shared`)`: takes it (a lock held while no thread runs is held by a task
-// that waits, which no other task can wake: a trap). `wait(rdi: the wake count the caller read, rsi: nanoseconds at
+// `lock(rdi: address of the lock of a `Shared`)`: takes it and leaves the thread's mark in it (`lock_routines`); `lock_any` leaves 1, for a lock that a
+// task keeps while it waits: it may go on on another thread. (A lock held while no thread runs is held by a task that waits, which no other task can
+// wake: a trap.) `wait(rdi: the wake count the caller read, rsi: nanoseconds at
 // most)`: sleeps until the wake count is no longer that one (`wake` makes it so), the time is up or the system wakes the thread
 // (`WaitOnAddress` on Windows, a futex on Linux, `__ulock_wait` on macOS; where the scheduler polls instead, Android and iOS, see `task.sys_can_wait`). `wake(rdi: 1 for every sleeper, 0 for two)`: counts a wake and wakes
 // the sleepers, if any (nothing before the first thread).
@@ -51,13 +52,14 @@ pub idle:Int
 pub worker:Int
 pub acquire:Int
 pub lock:Int
+pub lock_any:Int
 pub wait:Int
 pub wake:Int
 // Releases a closure whose count reached zero (rdi); written by `codegen.sq`, which knows the drop functions.
 pub release:Int
 }
 pub fn new_threads(mut a:x64.Asm)->Threads{
-Threads{start:a.new_label(),join:a.new_label(),count:a.new_label(),idle:a.new_label(),worker:a.new_label(),acquire:a.new_label(),lock:a.new_label(),wait:a.new_label(),wake:a.new_label(),release:a.new_label()}
+Threads{start:a.new_label(),join:a.new_label(),count:a.new_label(),idle:a.new_label(),worker:a.new_label(),acquire:a.new_label(),lock:a.new_label(),lock_any:a.new_label(),wait:a.new_label(),wake:a.new_label(),release:a.new_label()}
 }
 // Linux system calls (x86-64 numbers; the AArch64 shim maps them).
 const SYS_MMAP=9
@@ -150,7 +152,7 @@ a.mov_ri(R11,-4096)
 a.alu_rr(x64.ALU_CMP,B64,RAX,R11)
 a.jcc(x64.CC_A,fail)
 }
-pub fn emit(mut a:x64.Asm,rt:runtime.Runtime,th:Threads,os:Int,libc:Bool,allow:Bool,real_wait:Bool,mut strings:runtime.Strings,mut im:netsys.Imports,profiling:Bool){
+pub fn emit(mut a:x64.Asm,rt:runtime.Runtime,th:Threads,os:Int,libc:Bool,allow:Bool,real_wait:Bool,mut strings:runtime.Strings,mut im:netsys.Imports,profiling:Bool,waits:Int){
 // Threads the C library makes and ends (else the system calls of Linux, or Windows).
 let pthreads=os==OS_MACOS or libc
 let too_many=runtime.str_label(mut a,mut strings,"too many threads: at most 64 run at once")
@@ -918,34 +920,260 @@ a.pop(R12)
 a.pop(RBX)
 a.ret()
 }
-// lock(rdi: lock word): 0 free, 1 held.
+lock_routines(mut a,rt,th,os,mut strings,waits)
+a.bind(fail)
+a.lea(RDI,x64.Mem.MLabel(no_thread))
+a.call(rt.fatal)
+}
+// ------------------------------------------------------------ the locks of `Shared`
+// The word of a lock: 0 free, 1 held by a task (`lock_any`), else held by the thread whose mark it is. The mark costs no more than the 1 it stands
+// for: a stack pointer of the thread (Linux, macOS: `norm` makes it the slot the stack lies in, or 1 for the main thread), or the address of its
+// environment block (Windows). A closure under a lock does not wait (`E0465`), so the thread that took a lock is the one that lets it go.
+//
+// A thread that finds a lock held by its own mark waits for itself: a trap. One that finds it held by another spins, then says in its row of the table `waits`
+// which lock it waits for, and at times follows the rows: the owner of the lock, the lock that the owner waits for, its owner, and so on. A walk that comes back to this
+// thread is a deadlock only when it is all true at one time, so it is looked at again from its end, where the lock is this thread's own: the row before is
+// read (count, lock, mark), then the owner of its lock, then the lock and the count again. The same count says that the thread waited all the while: the lock is
+// alive, its owner is the one that was read and, as that one is stuck for ever, so is this thread. That holds for one row after the other, down to the lock that is wanted here.
+// (On the way there the lock of a row may be one that was given back: its cell is a small block, whose memory stays mapped, and what is read there does
+// not survive the second look.)
+const W_MARK=0
+const W_LOCK=8
+const W_COUNT=16
+const W_SHIFT=5
+pub const WAITS=(runtime.MAX_THREADS+1)*32
+// The walk, kept on the stack: the lock, the row of its owner and the owner's mark.
+const P_LOCK=0
+const P_ROW=8
+const P_MARK=16
+const P_SIZE=24
+// The frame of the slow path: the word that is stored (0) and the walk (from 16 on).
+const L_WORD=0
+const L_PATH=16
+const L_FRAME=L_PATH+(runtime.MAX_THREADS+2)*P_SIZE
+// How many times the thread gives the processor away between two walks.
+const L_EVERY=16
+// rcx = the mark of the running thread.
+fn mark(mut a:x64.Asm,os:Int){
+if os!=OS_WINDOWS{
+a.mov_rr(B64,RCX,RSP)
+}else if a.winarm{
+a.teb_addr(RCX)
+}else{
+// mov rcx, gs:[0x30]
+a.data([0x65,0x48,0x8B,0x0C,0x25,0x30,0,0,0])
+}
+}
+// rax = the thread the word in rax names, the same for every mark of it (0: none, or not known). Clobbers rcx.
+fn norm(mut a:x64.Asm,os:Int){
+let known=a.new_label()
+let done=a.new_label()
+a.alu_ri(x64.ALU_CMP,B64,RAX,1)
+a.jcc(x64.CC_A,known)
+a.mov_ri(RAX,0)
+a.jmp(done)
+a.bind(known)
+if os!=OS_WINDOWS{
+let main=a.new_label()
+a.mov_rr(B64,RCX,RAX)
+a.alu_rm(x64.ALU_SUB,B64,RCX,x64.mem_data(runtime.D_REGION))
+a.alu_ri(x64.ALU_CMP,B64,RCX,runtime.MAX_THREADS*runtime.SLOT)
+a.jcc(x64.CC_AE,main)
+a.alu_ri(x64.ALU_AND,B64,RAX,-runtime.SLOT)
+a.jmp(done)
+a.bind(main)
+a.mov_ri(RAX,1)
+}
+a.bind(done)
+}
+// The row at r13 is empty again: no lock, and no mark (Windows gives the address of an ended thread's block to a new thread, which has another row).
+fn unwait(mut a:x64.Asm){
+a.mov_ri(RAX,0)
+a.store_release(x64.mem_base(R13,W_LOCK),RAX)
+a.store_release(x64.mem_base(R13,W_MARK),RAX)
+}
+fn lock_routines(mut a:x64.Asm,rt:runtime.Runtime,th:Threads,os:Int,mut strings:runtime.Strings,waits:Int){
+let held=runtime.str_label(mut a,mut strings,"deadlock: a `Shared` value is locked by a task that waits")
+// A program that starts no thread: a lock that is held is held for ever.
+let single=waits<0
+let circle=if single{held}else{runtime.str_label(mut a,mut strings,"deadlock: threads that hold a `Shared` value wait for each other's")}
+let take=a.new_label()
+let busy=a.new_label()
+let alone=a.new_label()
+a.align(16,0xCC)
+a.bind(th.lock_any)
+a.mov_ri(RCX,1)
+a.jmp(take)
 a.align(16,0xCC)
 a.bind(th.lock)
-{
-let held=runtime.str_label(mut a,mut strings,"deadlock: a `Shared` value is locked by a task that waits")
-let busy=a.new_label()
-let got=a.new_label()
-a.mov_ri(RAX,1)
-a.xchg(x64.mem_base(RDI,0),RAX)
-a.test_rr(B64,RAX,RAX)
-a.jcc(x64.CC_NE,busy)
-a.bind(got)
-a.ret()
-a.bind(busy)
-let alone=a.new_label()
-a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(runtime.D_THREADS),0)
-a.jcc(x64.CC_E,alone)
-a.push(RDI)
-a.push(RDI)
-a.call(th.acquire)
-a.pop(RDI)
-a.pop(RDI)
+mark(mut a,os)
+a.bind(take)
+a.mov_ri(RAX,0)
+a.lock_cmpxchg(x64.mem_base(RDI,0),RCX)
+a.jcc(x64.CC_NE,if single{alone}else{busy})
 a.ret()
 a.bind(alone)
 a.lea(RDI,x64.Mem.MLabel(held))
 a.call(rt.fatal)
+if single{
+return
 }
-a.bind(fail)
-a.lea(RDI,x64.Mem.MLabel(no_thread))
+a.bind(busy)
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(runtime.D_THREADS),0)
+a.jcc(x64.CC_E,alone)
+// rbx = the lock, r12 = this thread, r13 = its row, r14 = looks at the word, r15 = times the processor was given away.
+let mine=a.new_label()
+let attempt=a.new_label()
+let spin=a.new_label()
+let give=a.new_label()
+let rest=a.new_label()
+let got=a.new_label()
+let dead=a.new_label()
+enter(mut a,L_FRAME)
+a.mov_rr(B64,RBX,RDI)
+a.store(B64,x64.mem_base(RSP,L_WORD),RCX)
+mark(mut a,os)
+a.mov_rr(B64,RAX,RCX)
+norm(mut a,os)
+a.mov_rr(B64,R12,RAX)
+a.load_acquire(RAX,x64.mem_base(RBX,0))
+norm(mut a,os)
+a.alu_rr(x64.ALU_CMP,B64,RAX,R12)
+a.jcc(x64.CC_E,mine)
+a.mov_ri(R13,0)
+a.mov_ri(R14,0)
+a.mov_ri(R15,0)
+a.bind(attempt)
+a.load(B64,RAX,x64.mem_base(RBX,0))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,spin)
+a.load(B64,RCX,x64.mem_base(RSP,L_WORD))
+a.lock_cmpxchg(x64.mem_base(RBX,0),RCX)
+a.jcc(x64.CC_E,got)
+a.bind(spin)
+a.plain("pause")
+a.alu_ri(x64.ALU_ADD,B64,R14,1)
+a.alu_ri(x64.ALU_CMP,B64,R14,64)
+a.jcc(x64.CC_B,attempt)
+a.bind(give)
+a.mov_ri(R14,0)
+a.alu_ri(x64.ALU_ADD,B64,R15,1)
+a.alu_ri(x64.ALU_CMP,B64,R15,L_EVERY)
+a.jcc(x64.CC_B,rest)
+a.mov_ri(R15,0)
+{
+let told=a.new_label()
+a.test_rr(B64,R13,R13)
+a.jcc(x64.CC_NE,told)
+a.call(th.worker)
+a.shift_ri(x64.SH_SHL,B64,RAX,W_SHIFT)
+a.lea(R13,x64.mem_data(waits))
+a.alu_rr(x64.ALU_ADD,B64,R13,RAX)
+a.load(B64,RAX,x64.mem_base(R13,W_COUNT))
+a.alu_ri(x64.ALU_ADD,B64,RAX,1)
+a.store_release(x64.mem_base(R13,W_COUNT),RAX)
+a.store_release(x64.mem_base(R13,W_MARK),R12)
+a.store_release(x64.mem_base(R13,W_LOCK),RBX)
+a.bind(told)
+}
+walk(mut a,os,waits,rest,dead)
+a.bind(rest)
+a.call(th.idle)
+a.jmp(attempt)
+a.bind(got)
+{
+let quiet=a.new_label()
+a.test_rr(B64,R13,R13)
+a.jcc(x64.CC_E,quiet)
+unwait(mut a)
+a.bind(quiet)
+}
+leave(mut a,L_FRAME)
+// The frame is given back first: the trace of the trap starts at the caller. (`fatal` ends the program under a supervisor too, so the row may stay.)
+for t in[(mine,held),(dead,circle)]{
+a.bind(t.0)
+a.alu_ri(x64.ALU_ADD,B64,RSP,L_FRAME)
+for r in[R15,R14,R13,R12,RBX]{
+a.pop(r)
+}
+a.lea(RDI,x64.Mem.MLabel(t.1))
 a.call(rt.fatal)
+}
+}
+// Follows the rows from the lock in rbx; goes on at `dead` when they come back to the thread in r12 and at `out` else. Clobbers the caller-saved registers.
+fn walk(mut a:x64.Asm,os:Int,waits:Int,out:Int,dead:Int){
+let step=a.new_label()
+let find=a.new_label()
+let row=a.new_label()
+let back=a.new_label()
+let again=a.new_label()
+// rsi = the lock, r10 = the place in the walk, r8 = rows that may still come.
+a.mov_rr(B64,RSI,RBX)
+a.lea(R10,x64.mem_base(RSP,L_PATH))
+a.mov_ri(R8,runtime.MAX_THREADS+1)
+a.bind(step)
+a.load_acquire(RAX,x64.mem_base(RSI,0))
+norm(mut a,os)
+a.store(B64,x64.mem_base(R10,P_LOCK),RSI)
+a.store(B64,x64.mem_base(R10,P_MARK),RAX)
+a.alu_rr(x64.ALU_CMP,B64,RAX,R12)
+a.jcc(x64.CC_E,back)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,out)
+a.alu_ri(x64.ALU_SUB,B64,R8,1)
+a.test_rr(B64,R8,R8)
+a.jcc(x64.CC_E,out)
+a.lea(RDX,x64.mem_data(waits))
+a.mov_ri(R9,runtime.MAX_THREADS+1)
+a.bind(find)
+a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_base(RDX,W_MARK))
+a.jcc(x64.CC_E,row)
+a.alu_ri(x64.ALU_ADD,B64,RDX,1<<W_SHIFT)
+a.alu_ri(x64.ALU_SUB,B64,R9,1)
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_NE,find)
+a.jmp(out)
+a.bind(row)
+a.store(B64,x64.mem_base(R10,P_ROW),RDX)
+a.load_acquire(RSI,x64.mem_base(RDX,W_LOCK))
+a.test_rr(B64,RSI,RSI)
+a.jcc(x64.CC_E,out)
+a.alu_ri(x64.ALU_ADD,B64,R10,P_SIZE)
+a.jmp(step)
+// From the end back: rsi = the lock of the later place, r9 = its owner; r8 = the count of the row before it (rdx).
+a.bind(back)
+a.bind(again)
+a.load(B64,RSI,x64.mem_base(R10,P_LOCK))
+a.load(B64,R9,x64.mem_base(R10,P_MARK))
+let first=a.new_label()
+a.lea(RAX,x64.mem_base(RSP,L_PATH))
+a.alu_rr(x64.ALU_CMP,B64,R10,RAX)
+a.jcc(x64.CC_E,first)
+a.alu_ri(x64.ALU_SUB,B64,R10,P_SIZE)
+a.load(B64,RDX,x64.mem_base(R10,P_ROW))
+a.load_acquire(R8,x64.mem_base(RDX,W_COUNT))
+a.load_acquire(RAX,x64.mem_base(RDX,W_LOCK))
+a.alu_rr(x64.ALU_CMP,B64,RAX,RSI)
+a.jcc(x64.CC_NE,out)
+a.load_acquire(RAX,x64.mem_base(RDX,W_MARK))
+a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_base(R10,P_MARK))
+a.jcc(x64.CC_NE,out)
+a.load_acquire(RAX,x64.mem_base(RSI,0))
+norm(mut a,os)
+a.alu_rr(x64.ALU_CMP,B64,RAX,R9)
+a.jcc(x64.CC_NE,out)
+a.load_acquire(RAX,x64.mem_base(RDX,W_LOCK))
+a.alu_rr(x64.ALU_CMP,B64,RAX,RSI)
+a.jcc(x64.CC_NE,out)
+a.load_acquire(RAX,x64.mem_base(RDX,W_COUNT))
+a.alu_rr(x64.ALU_CMP,B64,RAX,R8)
+a.jcc(x64.CC_NE,out)
+a.jmp(again)
+// The first place is the lock that is wanted here.
+a.bind(first)
+a.load_acquire(RAX,x64.mem_base(RSI,0))
+norm(mut a,os)
+a.alu_rr(x64.ALU_CMP,B64,RAX,R9)
+a.jcc(x64.CC_E,dead)
+a.jmp(out)
 }

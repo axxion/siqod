@@ -77,7 +77,7 @@ fn check_roundtrip(dir: &std::path::Path, name: &str, src: &str, expect_equal_ex
 }
 
 /// Nested closures such as `|p| |x: Int| ...` must keep a space between the closing `|` and
-/// the next opening `|` so the lexer does not read `||` after a value token as `E0106`.
+/// the next opening `|` so the lexer does not read `||` after a value token as an `or` (`W0030`).
 #[test]
 fn nested_closures_preserve_pipe_separation() {
     let tmp = common::scratch("fmt_nested_closures");

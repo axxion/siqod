@@ -234,3 +234,51 @@ fn the_frame_loop_of_the_example_stays_under_a_frame() {
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     assert!(ok, "a frame took 16 ms or more:\n{last}");
 }
+
+/// `src` with `siq run` and natively (each with a limit of 60 s, as what is tested is a hang): the same status and output, and the errors of each.
+fn both_ways(name: &str, src: &str) -> (i32, String, Vec<String>) {
+    let dir = common::program(&format!("{name}.sq"), src);
+    let mut c = Command::new(common::siq());
+    c.current_dir(&dir).args(["run", &format!("{name}.sq")]);
+    let o = common::run_limited(c, 60);
+    let mut errs = vec![lines(&o.stderr)];
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    {
+        let exe = common::build_exe(name, src, &[]).unwrap();
+        for _ in 0..10 {
+            let n = common::run_limited(Command::new(&exe), 60);
+            assert_eq!((n.status, lines(&n.stdout)), (o.status, lines(&o.stdout)), "{name}: {}", n.stderr);
+            errs.push(lines(&n.stderr));
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    (o.status, lines(&o.stdout), errs)
+}
+
+/// A job that joins one queued behind it on a full pool hung for ever, on both; a job that closes its pool did natively.
+#[test]
+fn a_pool_whose_threads_wait_for_its_own_jobs_is_a_deadlock() {
+    let full = "error: deadlock: every thread of the job pool waits in `join` for a job of the pool\n";
+    let one = "use std.task\nfn main() {\n    let p = task.job_pool(1)\n    let a = p.submit(|| {\n        let b = p.submit(|| 2)\n        b.join() + 1\n    })\n    print(a.join())\n    p.close()\n}\n";
+    let deep = "use std.task\nfn down(p: task.JobPool, n: Int) -> Int {\n    if n == 0 {\n        return 0\n    }\n    p.submit(|| down(p, n - 1)).join() + 1\n}\nfn main() {\n    let p = task.job_pool(3)\n    print(down(p, 3))\n    print(down(p, 4))\n}\n";
+    let close = "use std.task\nfn main() {\n    let p = task.job_pool(2)\n    let a = p.submit(|| {\n        p.close()\n        1\n    })\n    print(a.join())\n}\n";
+    for (name, src, out, want) in [
+        ("pool_one", one, "", full),
+        ("pool_deep", deep, "3\n", full),
+        ("pool_close", close, "", "error: deadlock: a job closes the pool that runs it, and `close` waits for the job\n"),
+    ] {
+        let (status, stdout, errs) = both_ways(name, src);
+        assert_eq!((status, stdout.as_str()), (101, out), "{name}: {errs:?}");
+        assert!(errs.iter().all(|e| e.starts_with(want)), "{name}: {errs:?}");
+    }
+}
+
+/// What looks like it and is none: jobs that wait for jobs while a thread of the pool is free or busy, for a job of another pool, and
+/// for one that takes long.
+#[test]
+fn a_pool_that_can_go_on_is_no_deadlock() {
+    let src = "use std.task\nuse std.time\nfn slow(n: Int) -> Int !time {\n    time.sleep(time.Duration.from_millis(60))\n    n\n}\nfn main() !time {\n    let p = task.job_pool(3)\n    let q = task.job_pool(1)\n    var hs: List[task.Job[Int]] = []\n    for i in 0..2 {\n        hs.push(p.submit(|| p.submit(|| slow(i)).join() + q.submit(|| slow(10)).join()))\n    }\n    var sum = 0\n    for h in hs {\n        sum += h.join()\n    }\n    let one = task.job_pool(1)\n    let other = task.job_pool(1)\n    sum += one.submit(|| other.submit(|| slow(100)).join()).join()\n    print(sum)\n}\n";
+    let (status, stdout, errs) = both_ways("pool_fine", src);
+    assert_eq!((status, stdout.as_str()), (0, "121\n"), "{errs:?}");
+}

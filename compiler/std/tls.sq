@@ -64,8 +64,10 @@ tls.Options{roots:[],verify:true,alpn:[],timeout:0,record_limit:0,pq:tls.Pq.Pref
 pub struct Conn{
 priv c:net.Conn
 priv s:tls.Session
-/// What `read_line` has read past the last line.
-priv rest:Bytes
+/// What `read_line` has read past the last line, or of a line that is not whole.
+priv rest:net.Rest
+/// The longest line `read_line` accepts (0: no limit).
+priv max_line:Int
 }
 /// Connects to `host` on `port` and makes a TLS connection, with `tls.options()`.
 pub fn connect(host:Str,port:Int)->Res[tls.Conn,tls.Err]!net{
@@ -88,7 +90,7 @@ let roots=if o.verify and o.roots.is_empty(){tls.system_roots()}else{o.roots}
 // 128 random bytes: the random of the hello, the X25519 key, and the two seeds of the ML-KEM key (which must not come from the X25519 key: a quantum computer finds that from its share)
 var s=tls.start_client_with(host,o.alpn,net.sys_random(128),net.sys_random(32),roots,o.verify,tls.now_text(tls.wall_ns()),tls.pq_level(o.pq),true)
 s.record_limit=o.record_limit
-var t=tls.Conn{c:c,s:s,rest:Bytes.of([])}
+var t=tls.Conn{c:c,s:s,rest:net.no_rest(),max_line:c.line_limit()}
 t.handshake()?
 ok(t)
 }
@@ -120,7 +122,7 @@ none=>err(tls.Err.Cert("the key is not a P-256 key"))
 /// The server side of a TLS connection on the accepted connection `c`.
 pub fn accept(c:net.Conn,id:tls.Identity)->Res[tls.Conn,tls.Err]!net{
 // 96 random bytes: the random of the hello, the X25519 key and the message of the ML-KEM encapsulation
-var t=tls.Conn{c:c,s:tls.start_server(id,net.sys_random(96)),rest:Bytes.of([])}
+var t=tls.Conn{c:c,s:tls.start_server(id,net.sys_random(96)),rest:net.no_rest(),max_line:c.line_limit()}
 t.handshake()?
 ok(t)
 }
@@ -158,11 +160,13 @@ ok(())
 /// The application data that arrived next, waiting for some; empty once the peer has closed with `close_notify`; `Err.Truncated` when the transport closed without one. What `read_line` read
 /// past its line comes first.
 pub fn read_bytes(mut self)->Res[Bytes,tls.Err]!net{
-if not self.rest.is_empty(){
-let kept=self.rest
-self.rest=Bytes.of([])
-return ok(kept)
+if self.rest.len>0{
+return ok(self.rest.take_all())
 }
+self.next_data()
+}
+// The application data that arrived next, whatever is kept.
+fn next_data(mut self)->Res[Bytes,tls.Err]!net{
 loop{
 if not self.s.app.is_empty(){
 return ok(self.s.app.remove(0))
@@ -198,13 +202,15 @@ let cut=net.whole_chars(got)
 if cut>0{
 match got[0..cut].text(){
 some(t)=>{
-self.rest=got[cut..got.len()].plus(self.rest)
+if cut<got.len(){
+self.rest.unread(got[cut..got.len()])
+}
 return ok(t)
 }
 none=>break
 }
 }
-match self.read_bytes(){
+match self.next_data(){
 ok(more)=>{
 if more.is_empty(){
 break
@@ -212,18 +218,19 @@ break
 got=got.plus(more)
 }
 err(e)=>{
-self.rest=got
+self.rest.unread(got)
 return err(e)
 }
 }
 }
-self.rest=got.plus(self.rest)
+self.rest.unread(got)
 err(tls.Err.Net(net.Err.NotUtf8))
 }
 /// The next line without its newline (and a carriage return before it), waiting for it; the last line may lack the
 /// newline; `none` once the peer has closed and everything was read. What arrives past the line is kept for the next
 /// call (`read_bytes` and `read` give it first), so `read_line` and `write_line` are all a line protocol needs. After
-/// an error (`Net(Timeout)`) the part of the line that came is kept. A line that is not UTF-8 is `Err(Net(NotUtf8))` and stays for
+/// an error (`Net(Timeout)`) the part of the line that came is kept. A line longer than `with_max_line` allows is `Err(Net(TooLong))` and nothing
+/// is taken: `read_bytes` hands it out. One that is not UTF-8 is `Err(Net(NotUtf8))` and stays for
 /// `read_line_bytes`.
 pub fn read_line(mut self)->Res[Opt[Str],tls.Err]!net{
 match self.next_line(true)?{
@@ -236,44 +243,35 @@ pub fn read_line_bytes(mut self)->Res[Opt[Bytes],tls.Err]!net{
 self.next_line(false)
 }
 fn next_line(mut self,check:Bool)->Res[Opt[Bytes],tls.Err]!net{
-var buf=self.rest
-self.rest=Bytes.of([])
-var from=0
+var ended=false
 loop{
-var i=from
-while i<buf.len()and buf[i]!=10{
-i+=1
+let(found,line)=self.rest.line(ended,self.max_line)
+if found==2{
+return err(tls.Err.Net(net.Err.TooLong))
 }
-if i<buf.len(){
-let line=tls.without_cr(buf[0..i])
-if check and line.text().is_none(){
-self.rest=buf
+if found!=0{
+let bare=tls.without_cr(line)
+if check and bare.text().is_none(){
+self.rest.unread(if found==1{line.plus("\n".to_bytes())}else{line})
 return err(tls.Err.Net(net.Err.NotUtf8))
 }
-self.rest=buf[i+1..buf.len()]
-return ok(some(line))
+return ok(some(bare))
 }
-from=buf.len()
-let more=match self.read_bytes(){
-ok(m)=>m
-err(e)=>{
-self.rest=buf
-return err(e)
-}
-}
-if more.len()==0{
-if buf.len()==0{
+if ended{
 return ok(none)
 }
-let line=tls.without_cr(buf)
-if check and line.text().is_none(){
-self.rest=buf
-return err(tls.Err.Net(net.Err.NotUtf8))
+let more=self.next_data()?
+if more.is_empty(){
+ended=true
+}else{
+self.rest.push(more)
 }
-return ok(some(line))
 }
-buf=buf.plus(more)
 }
+/// The connection with `read_line` accepting lines of up to `bytes` bytes (0: no limit); at first the limit of the connection under it
+/// (`net.Conn.with_max_line`: `net.MAX_LINE`, 16 MiB, unless it was changed).
+pub fn with_max_line(self,bytes:Int)->tls.Conn{
+tls.Conn{c:self.c,s:self.s,rest:self.rest,max_line:bytes}
 }
 /// Sends `text` and a newline.
 pub fn write_line(mut self,text:Str)->Res[(),tls.Err]!net{
@@ -356,11 +354,11 @@ self.s.export_key("EXPORTER-Channel-Binding",Bytes.of([]),32).ok()
 }
 /// The connection, a read or a write failing with `Net(Timeout)` after `ms` milliseconds.
 pub fn with_timeout(self,ms:Int)->tls.Conn{
-tls.Conn{c:self.c.with_timeout(ms),s:self.s,rest:self.rest}
+tls.Conn{c:self.c.with_timeout(ms),s:self.s,rest:self.rest,max_line:self.max_line}
 }
 /// For the library: the connection whose reads that have to wait fail with `Net(Timeout)` once `flag` is at least `at` (`net.Conn.with_stop`).
 pub(pkg) fn with_stop(self,flag:Atomic[Int],at:Int)->tls.Conn{
-tls.Conn{c:self.c.with_stop(flag,at),s:self.s,rest:self.rest}
+tls.Conn{c:self.c.with_stop(flag,at),s:self.s,rest:self.rest,max_line:self.max_line}
 }
 /// Sends close_notify and closes the connection.
 pub fn close(mut self)!net{
@@ -3500,9 +3498,16 @@ priv rest:Bytes
 impl tls.Conn{
 /// The two halves of the connection: the same value twice, to be given to the task that reads and the task that writes. The connection must not be used after this.
 pub fn split(own self)->(tls.Half,tls.Half){
-let h=tls.Half{c:self.c,s:Shared.new(self.s),wl:Atomic.new(0),rest:self.rest}
+var kept=self.rest
+let h=tls.Half{c:self.c,s:Shared.new(self.s),wl:Atomic.new(0),rest:kept.take_all()}
 let w=tls.Half{c:self.c,s:h.s,wl:h.wl,rest:Bytes.of([])}
 (h,w)
+}
+}
+/// `with h = .. { }` closes both halves when the block is left.
+impl Scope for tls.Half{
+fn exit(mut self)!net{
+self.close()
 }
 }
 impl tls.Half{

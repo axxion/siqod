@@ -1,0 +1,161 @@
+// `with` over the closable types of the library: what leaving the block does, by its end and by `return` and `?`.
+use std.ffi
+use std.fs
+use std.http
+use std.net
+use std.perf
+use std.sqlite
+use std.task
+
+fn greet(l: net.Listener) -> Res[(), net.Err] !net {
+    with c = l.accept()? {
+        c.write_line("hi")?
+    }
+    ok(())
+}
+
+fn early(c: net.Conn) -> Int !net {
+    with d = c {
+        return 1
+    }
+    0
+}
+
+fn failing(c: net.Conn) -> Res[(), net.Err] !net {
+    with c {
+        let _ = net.connect("nowhere.invalid", 1)?
+    }
+    ok(())
+}
+
+fn closed(c: net.Conn) -> Bool !net {
+    c.write_line("x").is_err()
+}
+
+@sim(clean)
+test "a connection and a listener are closed for every copy, on every way out" {
+    with net = net.fake([]) {
+        task.scope(|t| {
+            let l = net.listen("127.0.0.1", 80).unwrap()
+            t.spawn(|| {
+                let _r = greet(l)
+                let _r2 = greet(l)
+            })
+            let a = net.connect("127.0.0.1", 80).unwrap()
+            assert a.read_line().unwrap() == some("hi")
+            assert early(a) == 1
+            assert closed(a)
+            a.close()
+            let b = net.connect("127.0.0.1", 80).unwrap()
+            assert failing(b).is_err()
+            assert closed(b)
+            with l {
+            }
+        })
+    }
+}
+
+fn pages() -> Res[(), sqlite.Err] !fs {
+    with p = sqlite.pager_open("a.db", 4096)? {
+        p.begin()?
+        p.write_page(1, Bytes.of([0] * 4096))?
+        p.commit()?
+        p.begin()?
+        p.write_page(2, Bytes.of([7] * 4096))?
+    }
+    let q = sqlite.pager_open("a.db", 4096)?
+    with q {
+        assert q.page_count() == 1
+    }
+    ok(())
+}
+
+test "a pager that is left drops what was not committed, and a file database closes" {
+    with fs = fs.memory() {
+        pages().unwrap()
+        with made = sqlite.create_rw("b.db", 4096).unwrap() {
+        }
+        let db = sqlite.open_file("b.db").unwrap()
+        with db {
+        }
+    }
+}
+
+test "what has no error to give is closed once, whichever copy closes it" {
+    let img = ffi.Image.new(8)
+    with copy = img {
+        unsafe {
+            copy.set_u8(0, 1)
+            copy.free()
+        }
+    }
+    unsafe {
+        img.free()
+    }
+    let c = perf.unavailable("none")
+    with d = c {
+        unsafe {
+            d.close()
+        }
+    }
+    unsafe {
+        c.close()
+    }
+}
+
+test "a server in a with" {
+    with net = net.fake([]) {
+        with s = http.listen("127.0.0.1", 81).unwrap() {
+            assert s.port() == 81
+        }
+    }
+}
+
+@sim(clean)
+test "a write after a buffered writer was closed is an error, and nothing is lost in silence" {
+    with fs = fs.memory() {
+        let w = fs.buf_writer(fs.create("a.txt").unwrap())
+        w.write_text("kept").unwrap()
+        w.close().unwrap()
+        assert not w.write_text("lost").is_ok()
+        let v = fs.buf_writer(fs.create("b.txt").unwrap())
+        with v {
+            v.write_text("kept").unwrap()
+        }
+        assert not v.write_text("lost").is_ok()
+        let f = fs.create("c.txt").unwrap()
+        let u = fs.buf_writer(f)
+        f.close().unwrap()
+        assert not u.write_text("lost").is_ok()
+        assert fs.read_text("a.txt").unwrap() == "kept"
+        assert fs.read_text("b.txt").unwrap() == "kept"
+    }
+}
+
+@sim(clean)
+test "trailers given after the response has ended are an error, not dropped" {
+    with net = net.fake([]) {
+        let seen: Shared[List[Bool]] = Shared.new([])
+        let srv = http.listen("127.0.0.1", 82).unwrap()
+        let url = "http://127.0.0.1:82/"
+        task.scope(|t| {
+            t.spawn(|| {
+                let _ = srv.serve_stream(|_req, x| {
+                    match x.start(200, []) {
+                        ok(w) => {
+                            w.write_text("body").unwrap()
+                            w.end().unwrap()
+                            let again = w.end().is_ok()
+                            let dropped = not w.end_with([("x-sum", "1")]).is_ok()
+                            seen.update(|v| v + [again, dropped])
+                        }
+                        err(_) => {}
+                    }
+                })
+            })
+            assert http.get(url).unwrap().status == 200
+            srv.shutdown(1000)
+        })
+        assert seen.get() == [true, true]
+    }
+}

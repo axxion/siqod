@@ -1,0 +1,168 @@
+// `exit_err` of `Scope`: it runs before `exit` when the block is left with an `err` or by a cancel, and on no other way out.
+use std.task
+
+struct Tx {
+    name: Str
+    log: Shared[List[Str]]
+    bad: Bool
+}
+
+impl Scope for Tx {
+    fn exit(mut self) {
+        let end = if self.bad { "rollback" } else { "commit" }
+        self.log.lock(|mut l| l.push("{end} {self.name}"))
+    }
+    fn exit_err(mut self) {
+        self.bad = true
+    }
+}
+
+struct Plain {
+    log: Shared[List[Str]]
+}
+
+impl Scope for Plain {
+    fn exit(mut self) {
+        self.log.lock(|mut l| l.push("plain"))
+    }
+}
+
+// An `exit` that waits: a cancel cannot run it, and runs `exit_err` alone.
+struct Slow {
+    log: Shared[List[Str]]
+}
+
+impl Scope for Slow {
+    fn exit(mut self) !async {
+        task.sleep(1)
+        self.log.lock(|mut l| l.push("goodbye"))
+    }
+    fn exit_err(mut self) {
+        self.log.lock(|mut l| l.push("cut"))
+    }
+}
+
+fn plain(log: Shared[List[Str]]) -> Plain {
+    Plain { log: log }
+}
+
+fn tx(log: Shared[List[Str]], name: Str) -> Tx {
+    Tx { name: name, log: log, bad: false }
+}
+
+fn step(n: Int) -> Res[Int, Str] {
+    if n < 0 { err("below zero") } else { ok(n) }
+}
+
+fn by_question_mark(log: Shared[List[Str]], n: Int) -> Res[Int, Str] {
+    with t = tx(log, "question") {
+        let x = step(n)?
+        t.log.lock(|mut l| l.push("did {x}"))
+    }
+    ok(1)
+}
+
+fn by_return(log: Shared[List[Str]], n: Int) -> Res[Int, Str] {
+    with tx(log, "outer") {
+        with plain(log) {
+            with _t = tx(log, "inner") {
+                return step(n)
+            }
+        }
+    }
+}
+
+fn by_value(log: Shared[List[Str]], n: Int) -> Res[Int, Str] {
+    let r = with tx(log, "value") { step(n) }
+    with tx(log, "after") {
+        let _x = 0
+    }
+    r
+}
+
+fn by_loop(log: Shared[List[Str]], n: Int) -> Res[Int, Str] {
+    loop {
+        with tx(log, "loop") {
+            break step(n)
+        }
+    }
+}
+
+// No `Res`, or an `err` that stays inside the block: the block ended well.
+fn no_err(log: Shared[List[Str]]) -> Opt[Int] {
+    with tx(log, "kept") {
+        let r = step(-1)
+        log.lock(|mut l| l.push("saw {r.is_err()}"))
+    }
+    for i in 0..2 {
+        with tx(log, "turn") {
+            if i == 0 { continue }
+            break
+        }
+    }
+    with tx(log, "none") {
+        return none
+    }
+}
+
+fn waits(log: Shared[List[Str]], c: task.Channel[Int]) {
+    with tx(log, "cancelled") {
+        let _x = c.recv()
+    }
+}
+
+fn slow(log: Shared[List[Str]]) -> Slow {
+    Slow { log: log }
+}
+
+fn waits_slow(log: Shared[List[Str]], c: task.Channel[Int]) -> Res[Int, Str] {
+    with tx(log, "around") {
+        with slow(log) {
+            step(c.recv().unwrap_or(0))
+        }
+    }
+}
+
+fn show(log: Shared[List[Str]]) {
+    print(log.get().join(", "))
+    log.set([])
+}
+
+fn main() {
+    let log: Shared[List[Str]] = Shared.new([])
+    for n in [1, -1] {
+        for f in [by_question_mark, by_return, by_value, by_loop] {
+            let r = f(log, n)
+            print("{r.is_err()}")
+            show(log)
+        }
+    }
+    print("{no_err(log).is_none()}")
+    show(log)
+    let c: task.Channel[Int] = task.channel()
+    task.scope(|s| {
+        let h = s.spawn(|| waits(log, c))
+        task.yield_now()
+        h.cancel()
+    })
+    show(log)
+    task.scope(|s| {
+        s.spawn(|| waits(log, c))
+        c.send(1)
+    })
+    show(log)
+    task.scope(|s| {
+        let h = s.spawn(|| waits_slow(log, c))
+        task.yield_now()
+        h.cancel()
+    })
+    show(log)
+    for n in [1, -1] {
+        task.scope(|s| {
+            let h = s.spawn(|| waits_slow(log, c))
+            c.send(n)
+            print("{h.join().is_err()}")
+        })
+        show(log)
+    }
+}

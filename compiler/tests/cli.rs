@@ -256,7 +256,7 @@ fn tests_of_library_modules_run() {
     let mut rec = Recording::open("cli/test_std");
     let dir = scratch("test-std");
     let o = siq(&dir, &["test", "std.net", "std.regex"]);
-    assert!(o.status == 0 && o.stdout.contains("std.net \"a DNS query") && o.stdout.contains("19 passed, 0 failed"), "{}", o.stdout);
+    assert!(o.status == 0 && o.stdout.contains("std.net \"a DNS query") && o.stdout.contains("20 passed, 0 failed"), "{}", o.stdout);
     rec.check("test std.net std.regex", &shown_test(&o, &dir));
     std::fs::write(dir.join("u.sq"), "use std.net\nuse std.regex\ntest \"mine\" {\n    assert net.resolve(\"1.2.3.4\").is_ok()\n}\n").unwrap();
     let o = siq(&dir, &["test", "u.sq"]);
@@ -958,15 +958,42 @@ fn api_of_a_library_module_prints_the_methods_of_its_types() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `siq api std.Char` (and `std.Int`, `std.Str`, the other types of the language) says where the methods of a type are, not only which modules
-/// exist (9.451); an unknown name still lists the modules.
+/// The public API of a large module is read by a model that pays for each word: every declaration stays, the documentation is cut to its first
+/// sentence, and the last line says how to get the rest. `--full` prints all of it; a short module is printed whole.
 #[test]
-fn api_of_a_type_name_points_at_the_core() {
+fn api_of_a_large_module_is_short_and_full_on_request() {
+    let dir = scratch("api_short");
+    let short = siq(&dir, &["api", "std.fs"]);
+    let full = siq(&dir, &["api", "std.fs", "--full"]);
+    assert!(short.status == 0 && full.status == 0, "{}{}", short.stderr, full.stderr);
+    assert!(short.stdout.len() * 10 < full.stdout.len() * 6, "{} of {} bytes", short.stdout.len(), full.stdout.len());
+    let decls = |t: &str| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with("//")).collect::<Vec<_>>();
+    assert_eq!(decls(&short.stdout), decls(&full.stdout), "a declaration went missing");
+    assert!(short.stdout.trim_end().lines().last().unwrap().contains("--full"), "{}", short.stdout);
+    let json = siq(&dir, &["api", "std.json"]);
+    assert_eq!(json.stdout, siq(&dir, &["api", "std.json", "--full"]).stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `siq api std.Char` (and `std.Int`, `std.Str`, the other types of the language) prints the methods of the type, `std.Str.find` one of them; an
+/// unknown name still lists the modules, an unknown item says where to look.
+#[test]
+fn api_of_a_type_name_prints_its_methods() {
     let dir = scratch("api_type_names");
     for ty in ["Char", "Int", "Str", "Float", "List", "Map", "Set", "Opt", "Res", "Bool"] {
         let o = siq(&dir, &["api", &format!("std.{ty}")]);
-        assert_eq!(o.status, 1, "{ty}");
-        assert!(o.stderr.contains(&format!("`{ty}` is a type, not a module: its methods are in `std.core`")), "{ty}: {}", o.stderr);
+        assert_eq!(o.status, 0, "{ty}: {}", o.stderr);
+        assert!(o.stdout.contains("impl") && o.stdout.contains(ty), "{ty}: {}", o.stdout);
+    }
+    let one = siq(&dir, &["api", "std.Str.find"]);
+    assert!(one.status == 0 && one.stdout.contains("pub fn find(self,part:Str)->Opt[Int]") && !one.stdout.contains("fn trim"), "{}{}", one.stdout, one.stderr);
+    let copy = siq(&dir, &["api", "std.fs.copy"]);
+    assert!(copy.status == 0 && copy.stdout.contains("pub fn copy(") && !copy.stdout.contains("fn rename"), "{}{}", copy.stdout, copy.stderr);
+    let method = siq(&dir, &["api", "std.fs.File.close"]);
+    assert!(method.status == 0 && method.stdout.contains("fn close(") && !method.stdout.contains("fn read"), "{}{}", method.stdout, method.stderr);
+    for (name, said) in [("std.Str.nope", "`siq api std.Str` lists what it has"), ("std.fs.nope", "`std.fs` has no public `nope`")] {
+        let o = siq(&dir, &["api", name]);
+        assert!(o.status == 1 && o.stderr.contains(said), "{name}: {}{}", o.stdout, o.stderr);
     }
     let o = siq(&dir, &["api", "std.nosuch"]);
     assert_eq!(o.status, 1);
