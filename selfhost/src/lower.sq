@@ -5323,6 +5323,17 @@ return self.cmp_const(tag,sir.Const.KInt(1),int)
 _=>return self.emit(sir.Inst.IConst(sir.Const.KBool(false)),t)
 }
 }
+// The same for an `err` anywhere in the value, and whether the result of a closure can hold one at all.
+if name=="task.sys_holds_err"{
+return self.holds_err(vals[0],self.vty(vals[0]),false)
+}
+if name=="task.sys_may_err"{
+let may=match self.vty(vals[0]){
+TFn(_,ret,_)=>self.may_err(ret)
+_=>false
+}
+return self.emit(sir.Inst.IConst(sir.Const.KBool(may)),t)
+}
 if name.ends_with(".sys_box")and name!="task.sys_box"{
 return self.emit(sir.Inst.IBuiltin("task.sys_box",vals),t)
 }
@@ -5334,6 +5345,199 @@ if name.ends_with(".sys_unbox")and name!="task.sys_unbox"{
 return self.emit(sir.Inst.IBuiltin("task.sys_unbox",vals),t)
 }
 self.emit(sir.Inst.IBuiltin(name,vals),t)
+}
+// Whether a value of type `t` can hold a `Res`: itself, in a tuple, an `Opt`, a list, an array, a map, a struct or an enum of the program. Not looked
+// into, as for `E0437`: function values, `dyn`, pointers and handles; and no other type of the library. A type whose parts are ever larger instances of
+// itself (`Nest[(T, T)]` inside `Nest[T]`) is not looked into either: there would be no end of functions to ask.
+fn may_err(self,t:types.Ty)->Bool{
+var seen:List[types.Ty]=[]
+var todo=[t]
+var kinds:Map[Int,Int]=Map.new()
+var found=false
+while not todo.is_empty(){
+let x=todo.pop().unwrap()
+match x{
+TTuple(ts)=>todo=todo+ts
+TBuiltin(b,ts)=>{
+if b==types.BuiltinTy.List{
+todo.push(ts[0])
+}else{
+match types.array_of(x){
+some(a)=>todo.push(a.0)
+none=>{}
+}
+}
+}
+TAdt(id,args)=>{
+if id==1{
+found=true
+todo.push(args[0])
+}else if id==0{
+todo.push(args[0])
+}else if self.ck.library_adt(id){
+if typeck.json_map_name(self.ck.cx.adts[id].name)and args.len()==2{
+todo.push(args[1])
+}
+}else if not seen.contains(x){
+seen.push(x)
+let n=kinds.get(id).unwrap_or(0)+1
+if n>32{
+return false
+}
+let _o=kinds.insert(id,n)
+for fs in self.parts_of(id,args){
+todo=todo+fs
+}
+}
+}
+_=>{}
+}
+}
+found
+}
+// The types of the fields of a struct (one list) or of each variant of an enum, for the arguments `args`.
+fn parts_of(self,id:Int,args:List[types.Ty])->List[List[types.Ty]]{
+let def=self.ck.cx.adts[id]
+var map:Map[Str,types.Ty]=Map.new()
+for i in 0..def.generics.len(){
+if i<args.len(){
+let _p=map.insert(def.generics[i],args[i])
+}
+}
+match def.kind{
+StructKind(fs)=>[fs.map(|f|typeck.subst_map(f.ty,map))]
+EnumKind(vs)=>vs.map(|v|v.fields.map(|f|typeck.subst_map(f.ty,map)))
+}
+}
+// Whether `v`, of type `t`, holds an `err` (`may_err` says where one can be). What is behind a test of the variant or a loop is asked by a function of
+// `std.task`, which comes back here for the type inside; and so is a struct or an enum
+// that is a part (`part`) of `t`: one function for each type, however the types hold each other.
+fn holds_err(mut self,v:Int,t:types.Ty,part:Bool)->Int{
+let int=types.Ty.TInt(types.IntTy.I64)
+let bool_t=types.Ty.TBool
+var parts:List[Int]=[]
+if self.may_err(t){
+match t{
+TTuple(ts)=>{
+for i in 0..ts.len(){
+if self.may_err(ts[i]){
+let x=self.emit(sir.Inst.ITupleGet(v,i),ts[i])
+parts.push(self.holds_err(x,ts[i],true))
+}
+}
+}
+TBuiltin(_,ts)=>{
+match types.array_of(t){
+some(a)=>{
+for i in 0..a.1{
+let x=self.emit(sir.Inst.ITupleGet(v,i),a.0)
+parts.push(self.holds_err(x,a.0,true))
+}
+}
+none=>return self.asked("task.sys_list_err",[("T",ts[0])],v)
+}
+}
+TAdt(id,args)=>{
+if id==1{
+if self.may_err(args[0]){
+return self.asked("task.sys_res_err",[("T",args[0]),("E",args[1])],v)
+}
+let tag=self.emit(sir.Inst.ITag(v),int)
+return self.cmp_const(tag,sir.Const.KInt(1),int)
+}
+if id==0{
+return self.asked("task.sys_opt_err",[("T",args[0])],v)
+}
+if self.ck.library_adt(id){
+let ordered=self.ck.cx.adts[id].name!="Map"
+return self.asked(if ordered{"task.sys_ordmap_err"}else{"task.sys_map_err"},[("K",args[0]),("V",args[1])],v)
+}
+if part{
+return self.asked("task.sys_part_err",[("T",t)],v)
+}
+let all=self.parts_of(id,args)
+let is_enum=match self.ck.cx.adts[id].kind{
+EnumKind(_)=>true
+StructKind(_)=>false
+}
+if is_enum{
+return self.variants_err(v,all)
+}
+for i in 0..all[0].len(){
+if self.may_err(all[0][i]){
+let x=self.emit(sir.Inst.IField(v,i),all[0][i])
+parts.push(self.holds_err(x,all[0][i],true))
+}
+}
+}
+_=>{}
+}
+}
+if parts.is_empty(){
+return self.emit(sir.Inst.IConst(sir.Const.KBool(false)),bool_t)
+}
+var out=parts[0]
+for p in parts.drop(1){
+out=self.either(out,p)
+}
+out
+}
+// Whether one of two `Bool`s is true (`SBin.Or` is for integers).
+fn either(mut self,a:Int,b:Int)->Int{
+let rest=self.new_block()
+let join=self.new_block()
+let p=self.add_param(join,types.Ty.TBool)
+self.term(sir.Term.TBranch(a,join,[a],rest,[]))
+self.seal(rest)
+self.switch_to(rest)
+self.jump(join,[b])
+self.seal(join)
+self.switch_to(join)
+p
+}
+// `holds_err` for an enum of the program: the fields of the variant it is.
+fn variants_err(mut self,v:Int,all:List[List[types.Ty]])->Int{
+let int=types.Ty.TInt(types.IntTy.I64)
+let bool_t=types.Ty.TBool
+let join=self.new_block()
+let out=self.add_param(join,bool_t)
+let tag=self.emit(sir.Inst.ITag(v),int)
+for k in 0..all.len(){
+if not all[k].any(|x|self.may_err(x)){
+continue
+}
+let here=self.new_block()
+let next=self.new_block()
+let is_k=self.cmp_const(tag,sir.Const.KInt(k),int)
+self.term(sir.Term.TBranch(is_k,here,[],next,[]))
+self.seal(here)
+self.seal(next)
+self.switch_to(here)
+var bad=self.emit(sir.Inst.IConst(sir.Const.KBool(false)),bool_t)
+for i in 0..all[k].len(){
+if self.may_err(all[k][i]){
+let x=self.emit(sir.Inst.IVariantField(v,k,i),all[k][i])
+let e=self.holds_err(x,all[k][i],true)
+bad=self.either(bad,e)
+}
+}
+self.jump(join,[bad])
+self.switch_to(next)
+}
+let no=self.emit(sir.Inst.IConst(sir.Const.KBool(false)),bool_t)
+self.jump(join,[no])
+self.seal(join)
+self.switch_to(join)
+out
+}
+// The call of the library function `name`, which answers a `Bool` for `v`.
+fn asked(mut self,name:Str,given:List[(Str,types.Ty)],v:Int)->Int{
+var map:Map[Str,types.Ty]=Map.new()
+for g in given{
+let _p=map.insert(g.0,g.1)
+}
+let f=self.library_instance(name,map)
+self.emit(sir.Inst.ICall(f,[v]),types.Ty.TBool)
 }
 // `json.to_value` and `json.from_at` for the type at hand: a call of the library function
 // for its kind (`json.struct_to`, `json.list_from`, ...); numbers go through `Float`.
@@ -8546,16 +8750,13 @@ none=>{}
 again=self.dyn_bodies()and self.too_deep_at<0
 }
 }
-// Whether the program starts a task or a job outside a scope whose result is a `Res` (the end of the program then has something to ask,
+// Whether the program starts a task or a job outside a scope whose result can hold a `Res` (the end of the program then has something to ask,
 // `task.sys_exit_check`), and whether it detaches one. Known by the instances made, so no other program carries the calls.
 fn starts_unscoped(self)->(Bool,Bool){
 var starts=false
 var detaches=false
 for key in self.inst_keys.values(){
-let gives_res=key.subst.any(|p|p.0=="T"and match p.1{
-TAdt(1,_)=>true
-_=>false
-})
+let gives_res=key.subst.any(|p|p.0=="T"and self.may_err(p.1))
 match key.f{
 FItem(i)=>{
 match self.ck.cx.items[i].kind{
@@ -8586,11 +8787,14 @@ _=>{}
 }
 // The function of the library named `name`, asked for (-1: the program does not link it).
 fn library_fn(mut self,name:Str)->Int{
+self.library_instance(name,Map.new())
+}
+fn library_instance(mut self,name:Str,given:Map[Str,types.Ty])->Int{
 for i in 0..self.ck.cx.items.len(){
 match self.ck.cx.items[i].kind{
 Fn(f)=>{
 if f.name.name==name{
-return self.request(FnRef.FItem(i),Map.new())
+return self.request(FnRef.FItem(i),given)
 }
 }
 _=>{}

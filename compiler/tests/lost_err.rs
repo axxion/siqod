@@ -1,7 +1,7 @@
 //! 9.1006: an `err` of a task or a job outside every scope (`task.start`, `task.spawn_thread`, `JobPool.submit`) is not lost: `E0544` where the check
 //! sees it (`compiler/tests/diag/e0544_lost_job_err.sq`), else the program fails when `main` or the test returns, on the interpreter, natively (with the
-//! leak check) and on wasm, and `detach` gives the result up. Natively a program waits for its jobs first (`is_done`): one that still runs when
-//! `main` returns is not asked.
+//! leak check) and on wasm, and `detach` gives the result up. The end waits for a job that still runs; a task of `start` that has not ended fails it.
+//! The `err` may be anywhere in the result (9.1088): in a tuple, an `Opt`, a list, a map, a struct or an enum of the program, in a scope too.
 
 mod common;
 
@@ -19,9 +19,14 @@ fn program(body: &str) -> String {
 
 /// The status, standard output and standard error natively, with 1 thread and 4.
 fn natively(name: &str, src: &str) -> Vec<(i32, String, String)> {
+    natively_with(name, src, &["--check-leaks"])
+}
+
+/// `natively` with the given flags of `siq build`: a handle that is kept to the end and never taken keeps its result, which `--check-leaks` reports.
+fn natively_with(name: &str, src: &str, flags: &[&str]) -> Vec<(i32, String, String)> {
     #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
     {
-        let exe = common::build_exe("t", src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{name} did not build:\n{e}\n{src}"));
+        let exe = common::build_exe("t", src, flags).unwrap_or_else(|e| panic!("{name} did not build:\n{e}\n{src}"));
         let out = ["1", "4"]
             .iter()
             .map(|threads| {
@@ -36,7 +41,7 @@ fn natively(name: &str, src: &str) -> Vec<(i32, String, String)> {
     }
     #[cfg(not(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))))]
     {
-        let _ = (name, src);
+        let _ = (name, src, flags);
         Vec::new()
     }
 }
@@ -186,5 +191,127 @@ fn spawn_thread_joins_the_threads_detached_while_they_ran() {
     );
     for (status, stdout, stderr) in natively("gated", &src) {
         assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, "0\ntrue\n40\nend\n", ""));
+    }
+}
+
+const STILL: &str = "a task or job started outside a scope was still running when the program ended";
+
+const NESTED: &str = "use std.task\nstruct Kept {\n    n: Int\n    last: Opt[Res[Int, Str]]\n}\nstruct Chain {\n    next: List[Chain]\n    r: Res[Int, Str]\n}\nenum Tree {\n    Leaf(Res[Int, Str])\n    Fork(Tree, Tree)\n}\nstruct Turn {\n    r: Res[Int, Str]\n    e: Way\n}\nenum Way {\n    Stop(Res[Str, Str])\n    Go(Turn)\n}\nenum Ended {\n    Quiet\n    Some(Int, Res[Str, Str])\n    Tagged { r: Res[(), Int] }\n}\nfn bad(n: Int) -> Res[Int, Str] {\n    if n > 0 {\n        err(\"boom {n}\")\n    } else {\n        ok(n)\n    }\n}\n";
+
+/// Results that hold a `Res` inside; `N` is 1 for an `err` and 0 for none.
+const SHAPES: [(&str, &str); 17] = [
+    ("(Int, Res[Int, Str])", "(7, bad(N))"),
+    ("(Str, (Bool, Res[Int, Str]))", "(\"a{N}\", (true, bad(N)))"),
+    ("Opt[Res[Int, Str]]", "some(bad(N))"),
+    ("List[Res[Int, Str]]", "[bad(0), bad(N), bad(0)]"),
+    ("Array[Res[Int, Str], 3]", "[bad(0), bad(0), bad(N)]"),
+    ("Res[Res[Int, Str], Str]", "ok(bad(N))"),
+    ("Res[List[(Int, Res[Int, Str])], Str]", "ok([(1, bad(0)), (2, bad(N))])"),
+    ("Kept", "Kept { n: 1, last: some(bad(N)) }"),
+    ("Ended", "Ended.Some(2, bad(N).map(|x| \"{x}\"))"),
+    ("Ended", "Ended.Tagged { r: if N > 0 { err(N) } else { ok(()) } }"),
+    ("(Ended, Ended)", "(Ended.Quiet, if N > 0 { Ended.Some(1, err(\"x{N}\")) } else { Ended.Quiet })"),
+    ("Map[Str, Res[Int, Str]]", "{\n        var m: Map[Str, Res[Int, Str]] = Map.new()\n        let _ = m.insert(\"a\", bad(0))\n        let _ = m.insert(\"b\", bad(N))\n        m\n    }"),
+    ("Chain", "Chain { next: [], r: bad(N) }"),
+    ("Chain", "Chain { next: [Chain { next: [], r: bad(0) }, Chain { next: [], r: bad(N) }], r: bad(0) }"),
+    ("Tree", "Tree.Fork(Tree.Leaf(bad(0)), Tree.Fork(Tree.Leaf(bad(N)), Tree.Leaf(bad(0))))"),
+    ("Turn", "Turn { r: bad(0), e: Way.Go(Turn { r: bad(N), e: Way.Stop(ok(\"x\")) }) }"),
+    ("Opt[(Str, List[Kept])]", "some((\"k\", [Kept { n: 1, last: none }, Kept { n: 2, last: some(bad(N)) }]))"),
+];
+
+/// 9.1088: an `err` inside the result of a task is as lost as one that is the result.
+#[test]
+fn an_err_inside_a_result_is_not_lost() {
+    const IN_SCOPE: &str = "a task returned `err` and nobody joined it";
+    let mut cases: Vec<(String, String, &str)> = Vec::new();
+    for (ty, value) in SHAPES {
+        for bad in [true, false] {
+            let make = format!("fn make() -> {ty} {{\n    {}\n}}\n", value.replace('N', if bad { "1" } else { "0" }));
+            for (how, body, says) in [
+                ("scope", "    task.scope(|s| {\n        let h = s.spawn(|| make())\n        if false {\n            let _ = h.join()\n        }\n    })\n", IN_SCOPE),
+                ("start", "    let h = task.start(|| make())\n    while task.sys_drive().live > 0 {\n    }\n    if false {\n        let _ = h.join()\n    }\n", LOST),
+                ("thread", "    let h = task.spawn_thread(|| make())\n    if false {\n        let _ = h.join()\n    }\n", LOST),
+                ("job", "    let pool = task.job_pool(2)\n    let h = pool.submit(|| make())\n    pool.close()\n    if false {\n        let _ = h.join()\n    }\n", LOST),
+            ] {
+                cases.push((format!("{ty}, {bad}, {how}"), format!("{NESTED}{make}fn main() {{\n{body}    print(\"end\")\n}}\n"), if bad { says } else { "" }));
+            }
+        }
+    }
+    common::parallel(&cases, |(name, src, says)| {
+        match common::interp(src) {
+            Ok(out) => assert!(says.is_empty() && out == "end\n", "{name}: {out}\n{src}"),
+            Err(e) => assert!(!says.is_empty() && e.contains(says), "{name}: {e}\n{src}"),
+        }
+        for (status, stdout, stderr) in natively_with(name, src, if name.ends_with("scope") { &["--check-leaks"] } else { &[] }) {
+            if says.is_empty() {
+                assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, "end\n", ""), "{name} natively");
+            } else {
+                assert!(status == 101 && stderr.contains(says), "{name} natively: {status} {stdout}{stderr}");
+            }
+        }
+    });
+}
+
+/// A nested result that was joined, detached or cancelled is nobody's loss.
+#[test]
+fn a_nested_result_that_was_taken_or_given_up_is_fine() {
+    let src = format!("{NESTED}fn main() {{\n    task.scope(|s| {{\n        let (n, r) = s.spawn(|| (3, bad(1))).join()\n        print(\"{{n}} {{r.is_err()}}\")\n        s.spawn(|| (3, bad(1))).detach()\n    }})\n    let t = task.spawn_thread(|| [bad(1)])\n    print(t.join()[0].is_err())\n    let done = task.start(|| (4, bad(0)))\n    while task.sys_drive().live > 0 {{\n    }}\n    print(done.poll().is_some())\n    let later = task.start(|| {{\n        task.sleep(1)\n        bad(0)\n    }})\n    print(later.join().is_ok())\n    task.spawn_thread(|| [bad(1)]).detach()\n    let h = task.start(|| {{\n        task.sleep(1000)\n        (1, bad(1))\n    }})\n    task.yield_now()\n    h.cancel()\n}}\n");
+    assert_eq!(common::interp(&src), Ok("3 true\ntrue\ntrue\ntrue\n".to_string()));
+    for (status, stdout, stderr) in natively_with("taken", &src, &[]) {
+        assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, "3 true\ntrue\ntrue\ntrue\n", ""));
+    }
+}
+
+/// 9.1088: a task that has not ended when the program does fails it (its `err`, or that it did nothing, would go unseen); a cancelled or detached one, or one
+/// whose result can hold no `err`, does not.
+#[test]
+fn a_task_that_still_runs_at_the_end_is_not_lost() {
+    let start = |ret: &str, rest: &str| program(&format!("    let h = task.start(|| {{\n        task.sleep(60000)\n        {ret}\n    }})\n    task.sleep(1)\n    print(h.poll().is_some())\n{rest}"));
+    for (name, src, lost) in [
+        ("a `Res`", start("bad(1)", ""), true),
+        ("an `ok`", start("bad(0)", ""), true),
+        ("inside", start("(1, bad(0))", ""), true),
+        ("never driven", program("    let h = task.start(|| bad(1))\n    if false {\n        print(h.poll().is_some())\n    }"), true),
+        ("cancelled", start("bad(1)", "    h.cancel()"), false),
+        ("detached", start("bad(1)", "    h.detach()"), false),
+        ("a number", start("1", ""), false),
+    ] {
+        match common::interp(&src) {
+            Ok(out) => assert!(!lost && out == "false\nend\n", "{name}: {out}"),
+            Err(e) => assert!(lost && e.contains(STILL), "{name}: {e}"),
+        }
+        for (status, _, stderr) in natively_with(name, &src, &[]) {
+            assert!(if lost { status == 101 && stderr.contains(STILL) } else { status == 0 && stderr.is_empty() }, "{name} natively: {status} {stderr}");
+        }
+    }
+}
+
+/// A task of `start` that a thread of the pool is stepping when `main` returns is heard as a job is: the end waits for the step.
+#[test]
+fn the_end_waits_for_a_step_of_another_thread() {
+    let src = |n: i32| format!("use std.time\n{HEAD}fn main() {{\n    let in_it = Atomic.new(0)\n    let h = task.start(|| {{\n        in_it.store(1)\n        let from = time.now()\n        while time.now().since(from).millis() < 300 {{\n        }}\n        bad({n})\n    }})\n    let from = time.now()\n    while in_it.load() == 0 and time.now().since(from).millis() < 200 {{\n        task.yield_now()\n    }}\n    if false {{\n        print(h.join().is_ok())\n    }}\n    print(\"end\")\n}}\n");
+    for (n, status, says) in [(1, 101, LOST), (0, 0, "")] {
+        for (got, stdout, stderr) in natively_with("a step", &src(n), &[]) {
+            assert!(got == status && stdout == "end\n" && if says.is_empty() { stderr.is_empty() } else { stderr.contains(says) }, "{n}: {got} {stdout}{stderr}");
+        }
+    }
+}
+
+/// 9.1088: the end of a native program waits for a job that still runs, so it says what the interpreter says whichever thread is faster; a job that never ends
+/// is named after five seconds, not waited for without end. A detached one is not waited for.
+#[test]
+fn the_end_waits_for_the_jobs() {
+    let spin = "fn spin(ms: Int) {\n    let from = time.now()\n    while time.now().since(from).millis() < ms {\n        let _n = task.worker_id()\n    }\n}\n";
+    let with = |body: &str| format!("use std.time\n{HEAD}{spin}fn main() {{\n{body}\n    print(\"end\")\n}}\n");
+    for (name, body, status, says) in [
+        ("an `err` that comes late", "    let t = task.spawn_thread(|| {\n        spin(300)\n        bad(1)\n    })\n    if false {\n        print(t.is_done())\n    }", 101, LOST),
+        ("an `ok` that comes late", "    let t = task.spawn_thread(|| {\n        spin(300)\n        bad(0)\n    })\n    if false {\n        print(t.is_done())\n    }", 0, ""),
+        ("a job of a pool", "    let pool = task.job_pool(1)\n    let a = pool.submit(|| {\n        spin(200)\n        bad(0)\n    })\n    let b = pool.submit(|| (1, bad(1)))\n    if false {\n        print(a.is_done() and b.is_done())\n    }", 101, LOST),
+        ("a job without end", "    let t = task.spawn_thread(|| {\n        spin(40000)\n        bad(0)\n    })\n    if false {\n        print(t.is_done())\n    }", 101, STILL),
+        ("a detached job without end", "    task.spawn_thread(|| {\n        spin(40000)\n        bad(0)\n    }).detach()", 0, ""),
+    ] {
+        for (got, stdout, stderr) in natively_with(name, &with(body), &[]) {
+            assert!(got == status && stdout == "end\n" && if says.is_empty() { stderr.is_empty() } else { stderr.contains(says) }, "{name}: {got} {stdout}{stderr}");
+        }
     }
 }
