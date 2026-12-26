@@ -101,13 +101,13 @@ fn the_supervised_rows_say_what_the_interpreter_says() {
 }
 
 /// What no step can give away ends the program with status 101 and the trap's own report, as the interpreter does under a supervisor: a change in place of a `Shared` value
-/// (`lock`, `update_owned`), a stack overflow, out of memory and a deadlock.
+/// (`lock`, `update_owned`), a stack overflow, out of memory, a deadlock and a `Shared` value taken again while it is held.
 #[test]
 fn what_always_ends_the_program_still_ends_it() {
     if !here() {
         return;
     }
-    for name in ["s06_supervise_shared_lock", "s07_supervise_update_owned", "s08_supervise_always_ends", "s09_supervise_out_of_memory", "s11_supervise_deadlock"] {
+    for name in ["s06_supervise_shared_lock", "s07_supervise_update_owned", "s08_supervise_always_ends", "s09_supervise_out_of_memory", "s11_supervise_deadlock", "s16_supervise_shared_again"] {
         let want = interp(&traps_dir(), name);
         let (_scratch, exe) = build(&traps_dir(), name, &[]);
         for threads in ["1", "4", "8"] {
