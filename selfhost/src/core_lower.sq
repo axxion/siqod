@@ -47,18 +47,8 @@ fn_has_fn_param:Bool
 // `fn_depths`.
 fn_least:List[Int]
 unit_lit:core_ir.CoreExpr
-// Stats
-n_exprs:Int
-n_calls_fn:Int
-n_calls_impl:Int
-n_calls_trait:Int
-n_calls_fnval:Int
-n_calls_builtin:Int
-n_calls_inv:Int
-n_closures:Int
+// How many `with` blocks were lowered.
 n_withs:Int
-n_invariants:Int
-n_trait_defaults:Int
 }
 
 fn is_lib_item(item:ast.Item)->Bool{
@@ -98,20 +88,16 @@ _=>false
 }
 }
 
+// The effect a library module of the system's own backends stands for, or "": the window and the gamepads (`ui`: XInput, evdev), Windows sound output (`audio`), `proc` (starting a program), `tz` and `asset_fs` (`fs`: the zone files; the notices of the system that a file changed, 5.12w4). Their code calls the system's libraries.
 fn owned_effect(item:ast.Item,name:Str)->Str{
 match item.origin{
-some(o)=>{
-if o=="window"or o=="input_win"or o=="input_evdev"or o=="input_mac"{"ui"}
-else if o=="audio_win"{"audio"}
-else if o=="gpu"or o=="vulkan"{"gpu"}
-else if o=="steam"{"net"}
-else if o=="proc"{"proc"}
-else if o=="tz"or o=="asset_fs"or o=="mmap"{"fs"}
-else if o=="task"and(name=="task.input_ready"or name=="task.poll_fd0"){"stdio"}
-else{""}
-}
+some(o)=>if o=="window"or o=="input_win"or o=="input_evdev"or o=="input_mac"{"ui"}else if o=="audio_win"{"audio"}else if o=="gpu"or o=="vulkan"{"gpu"}else if o=="steam"{"net"}else if o=="proc"{"proc"}else if o=="tz"or o=="asset_fs"or o=="mmap"{"fs"}else if o=="task"{task_owned(name)}else{""}
 none=>""
 }
+}
+// The functions of `std.task` that call the system's libraries, by their qualified name (`task.input_ready`: library items are named with their module; an allow list: the stdin check behind `read_line_within`, `PeekNamedPipe` and `poll`; their effect is `stdio`). A new function of `task` that calls the system is not charged as `stdio` until it is named here (`compiler/tests/externs.rs` lists every extern of the library with its class and fails for one with no row).
+fn task_owned(name:Str)->Str{
+if name=="task.input_ready"or name=="task.poll_fd0"{"stdio"}else{""}
 }
 
 fn switch_cap_for_item(item:ast.Item,name:Str)->Str{
@@ -216,7 +202,7 @@ out.push(n.byte_slice(5,n.byte_len()))
 if marked{some(out)}else{none}
 }
 
-// The rule of `effects.sq`: a private function or inherent method has its effects inferred when it writes none (the bounds
+// A private function or inherent method has its effects inferred when it writes none (the bounds
 // `!noalloc` and `!nopanic` are promises, not effects); a written list binds it as it binds a `pub` one.
 fn inferable_fn(f:ast.FnDecl)->Bool{
 f.effects.all(|e|manifest.is_bound(e.name))
@@ -410,7 +396,6 @@ self.has_flows or self.has_lent or self.in_with>0 or self.fn_has_fn_param
 }
 
 fn mk(mut self,kind:core_ir.CoreExprKind,ty:types.Ty,lo:Int,hi:Int)->core_ir.CoreExpr{
-self.n_exprs+=1
 core_ir.expr(kind,ty,lo,hi)
 }
 
@@ -418,7 +403,8 @@ fn mk_seq(mut self,items:List[core_ir.CoreExpr],kind:core_ir.SeqKind,ty:types.Ty
 match kind{
 SPlain|STail|SStmts=>{
 if items.is_empty(){
-return self.unit_lit
+// (`Mine{n:1}` runs nothing, but a library function it is handed to may call its methods: the type stays)
+return if self.need_vars(){self.mk(core_ir.CoreExprKind.CLit,ty,lo,hi)}else{self.unit_lit}
 }
 if items.len()==1 and not self.need_vars(){
 return items[0]
@@ -446,14 +432,6 @@ CBuiltin{..}|CInvariant{..}=>false
 }
 
 fn mk_call(mut self,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],mut_args:List[Int],ty:types.Ty,lo:Int,hi:Int)->core_ir.CoreExpr{
-match target{
-CFn(_)=>self.n_calls_fn+=1
-CImplMethod(_)=>self.n_calls_impl+=1
-CTraitMethod(_)=>self.n_calls_trait+=1
-CFnVal{..}=>self.n_calls_fnval+=1
-CBuiltin{..}=>self.n_calls_builtin+=1
-CInvariant{..}=>self.n_calls_inv+=1
-}
 var final_args=args
 if not self.need_vars()and mut_args.is_empty()and not self.target_needs_pos_args(target){
 var slim:List[core_ir.CoreExpr]=[]
@@ -732,7 +710,7 @@ _=>false
 }
 }
 
-// The functions that the `call` and `jmp` of a naked text name run like called ones, as in `effects.sq`: what they perform is the
+// The functions that the `call` and `jmp` of a naked text name run like called ones: what they perform is the
 // naked function's. A target in a register or in memory is not known and counts for nothing.
 fn naked_calls(mut self,args:List[ast.Arg])->List[core_ir.CoreExpr]{
 var out:List[core_ir.CoreExpr]=[]
@@ -1286,7 +1264,7 @@ self.mk(core_ir.CoreExprKind.CFnRef{target:tgt,is_intrinsic:item.attrs.any(|a|a.
 _=>self.typed_lit(e)
 }
 }
-_=>self.unit_lit
+_=>if self.need_vars(){ self.mk(core_ir.CoreExprKind.CLit,self.expr_ty(e),lo,hi) }else{ self.unit_lit }
 }
 }
 StrLit(parts)=>{
@@ -1319,13 +1297,12 @@ let ty=if keep{self.expr_ty(e)}else{types.Ty.TUnit}
 self.mk_seq(items,kind,ty,lo,hi)
 }
 StructLit{ty:sty,fields}=>{
-let _=sty
 var items:List[core_ir.CoreExpr]=[]
 var fnames:List[Str]=[]
 let need_ty=self.has_invs or self.need_vars()
 let ty=if need_ty{self.expr_ty(e)}else{types.Ty.TUnit}
 var struct_id=-1
-if self.has_flows{
+if self.has_flows and ast.checked_base(sty).is_none(){
 match ty{
 TAdt(id,_)=>{
 struct_id=id
@@ -1342,13 +1319,18 @@ none=>self.lower_expr(ast.expr(ast.ExprKind.Ident(f.name.name),f.name.span.lo,f.
 if struct_id>=0{
 items.push(fexpr)
 fnames.push(f.name.name)
-}else if not is_pure_lit(fexpr){
+}else if self.has_flows or not is_pure_lit(fexpr){
 items.push(fexpr)
 }
 }
 // Emit explicit call to struct invariant if this struct defines invariants!
 if self.has_invs{
-match ty{
+// (`T.checked{..}` gives a `Res` of the struct)
+let built=match(ast.checked_base(sty),ty){
+(some(_),TAdt(_,xs))=>if xs.is_empty(){ty}else{xs[0]}
+_=>ty
+}
+match built{
 TAdt(id,_)=>{
 let sname=self.ck.cx.adts[id].name
 if self.inv_structs.contains(sname){
@@ -1632,7 +1614,6 @@ cb
 }
 BlockExpr(b)=>self.lower_block(b)
 Closure{params,ret:_,body}=>{
-self.n_closures+=1
 let ty=self.expr_ty(e)
 var cparams:List[(Int,types.Ty)]=[]
 for p in params{
@@ -1689,7 +1670,7 @@ Comptime(inner)=>{
 if ast.reflect_loop(inner).is_some(){
 return self.lower_expr(inner)
 }
-self.mk(core_ir.CoreExprKind.CComptime{body:self.lower_expr(inner)},types.Ty.TUnit,lo,hi)
+self.mk(core_ir.CoreExprKind.CComptime{body:self.lower_expr(inner)},if self.need_vars(){self.expr_ty(e)}else{types.Ty.TUnit},lo,hi)
 }
 Unsafe(b)=>{
 self.mk(core_ir.CoreExprKind.CUnsafe{body:self.lower_block(b)},if self.need_vars(){self.expr_ty(e)}else{types.Ty.TUnit},lo,hi)
@@ -1927,7 +1908,6 @@ self.lower_fn_decl(idx,item,f,core_ir.FnKind.KFn,f.name.name,item.vis!=ast.Vis.P
 }
 Struct(st)=>{
 if not st.invariants.is_empty(){
-self.n_invariants+=1
 var inv_exprs:List[core_ir.CoreExpr]=[]
 for inv in st.invariants{
 inv_exprs.push(self.lower_alone(inv))
@@ -1967,7 +1947,6 @@ for sub in tr.items{
 match sub.kind{
 Fn(f)=>{
 if f.body.is_some(){
-self.n_trait_defaults+=1
 self.lower_fn_decl(idx,item,f,core_ir.FnKind.KTraitDefault,"trait#{tr.name.name}.{f.name.name}",true,true,sub.attrs)
 }else{
 self.lower_fn_decl(idx,item,f,core_ir.FnKind.KContractOnly,"trait#{tr.name.name}.{f.name.name}",true,true,sub.attrs)
@@ -2113,12 +2092,12 @@ if holds{ least[i]=d }
 least
 }
 
-/// Lower the checked module (`ck`, `nuser` items, root text byte `limit`, and optional package capability grants)
+/// Lower the checked module (`ck`, `nuser` items, root text byte `limit`)
 /// into `core_ir.CoreProgram` before monomorphization.
-pub fn lower(ck:typeck.Ck,nuser:Int,limit:Int,pkg_caps_in:Map[Str,List[Str]])->core_ir.CoreProgram{
+pub fn lower(ck:typeck.Ck,nuser:Int,limit:Int)->core_ir.CoreProgram{
 var inferred:Map[Str,Bool]=Map.new()
 var inv_structs:Set[Str]=Set.new()
-var pkg_caps=pkg_caps_in
+var pkg_caps:Map[Str,List[Str]]=Map.new()
 var pkg_halves:Map[Str,List[Str]]=Map.new()
 var pkg_switches:Map[Str,List[Str]]=Map.new()
 
@@ -2275,17 +2254,7 @@ in_with:0,
 fn_has_fn_param:false,
 fn_least:yes,
 unit_lit:core_ir.unit(0,0),
-n_exprs:0,
-n_calls_fn:0,
-n_calls_impl:0,
-n_calls_trait:0,
-n_calls_fnval:0,
-n_calls_builtin:0,
-n_calls_inv:0,
-n_closures:0,
 n_withs:0,
-n_invariants:0,
-n_trait_defaults:0,
 }
 
 for i in 0..nuser{
@@ -2343,19 +2312,6 @@ lent:ck.lent,
 pkg_caps:low.pkg_caps,
 pkg_halves:low.pkg_halves,
 pkg_switches:low.pkg_switches,
-stats:core_ir.LowerStats{
-fns:low.fns.len(),
-exprs:low.n_exprs,
-calls_fn:low.n_calls_fn,
-calls_impl:low.n_calls_impl,
-calls_trait:low.n_calls_trait,
-calls_fnval:low.n_calls_fnval,
-calls_builtin:low.n_calls_builtin,
-calls_inv:low.n_calls_inv,
-closures:low.n_closures,
-withs:low.n_withs,
-invariants:low.n_invariants,
-trait_defaults:low.n_trait_defaults,
-},
+has_with:low.n_withs>0,
 }
 }

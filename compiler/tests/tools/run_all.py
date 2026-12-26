@@ -38,7 +38,7 @@ SERIAL = ["bench", "bytes_speed", "cancel", "contain", "h2", "intervals_scale", 
 ALONE = {"lost_err": ["detached_threads_give_their_places_back"], "mcp": ["run_and_test_stop_at_the_time_limit"]}
 
 # The order of the first run on a machine (a later run goes by the times of the one before).
-LONG = ["open_member_bounds", "robust", "fuzz_native", "core_agree", "regcheck", "native_test", "cli", "mcp"]
+LONG = ["open_member_bounds", "robust", "fuzz_native", "regcheck", "native_test", "cli", "mcp"]
 
 # Run first and alone, so that the others find the compiler under test built: it has one quick test that asks for it.
 PRIME = "linetables"

@@ -381,7 +381,7 @@ fn the_raw_primitives_of_the_handler_modules_are_listed() {
         }
     }
     let want: std::collections::BTreeSet<String> = ["net.sys_file", "io.print", "io.eprint", "io.write"].iter().map(|s| s.to_string()).collect();
-    assert_eq!(found, want, "a `pub` primitive of a handler module: is it answered by the replacement (then it is no primitive of the system) or not (then a wrapper of it must not be discharged: `reaches_raw` in effects.sq reads `raw_prim`)?");
+    assert_eq!(found, want, "a `pub` primitive of a handler module: is it answered by the replacement (then it is no primitive of the system) or not (then a wrapper of it must not be discharged: `fn_reaches_raw` in core_cap.sq reads `is_raw_prim`)?");
 }
 
 /// The trait `R` of the third review, with an impl that reads the real disk (`A`), one that uses the faked effect only (`B`), and a default method that reads it too.
@@ -492,8 +492,11 @@ fn a_closure_made_elsewhere_that_reaches_a_raw_primitive_is_not_answered_by_the_
 #[test]
 fn a_program_method_of_a_library_trait_is_not_answered_by_the_fake() {
     let dir = common::scratch("with-raw-library-trait");
-    for (body, want) in [("let _r = tls.system_roots()", "main: net"), ("let _r = net.connect(\"localhost\", 1)", "main: none")] {
-        let src = format!("use std.net\nuse std.netplay\nuse std.tls\nstruct Mine {{\n  n: Int\n}}\nimpl Transport for Mine {{\n  fn send_to(mut self, _to: net.Addr, _data: Bytes) !net {{\n  }}\n  fn recv_from(mut self) -> Opt[(Bytes, net.Addr)] !net {{\n    none\n  }}\n  fn now(self) -> Int !net {{\n    0\n  }}\n  fn random(mut self, n: Int) -> Bytes !net {{\n    {body}\n    Bytes.of([0] * n)\n  }}\n}}\nfn main() {{\n  with net = net.fake([]) {{\n    let _c = netplay.connect(Mine{{n: 1}}, net.Addr{{host: \"127.0.0.1\", port: 1}}, netplay.config())\n  }}\n  let _t = tls.options()\n}}\n");
+    let bodies = [("let _r = tls.system_roots()", "main: net"), ("let _r = net.connect(\"localhost\", 1)", "main: none")];
+    // (a value that is written out runs nothing by itself: what the call may run is told from its type)
+    let values = ["Mine{n: 1}", "comptime Mine{n: 1}", "MINE", "[Mine{n: 1}][0]", "if tls.options().verify { Mine{n: 1} } else { MINE }"];
+    for ((body, want), value) in bodies.into_iter().flat_map(|b| values.map(|v| (b, v))) {
+        let src = format!("use std.net\nuse std.netplay\nuse std.tls\nstruct Mine {{\n  n: Int\n}}\nimpl Transport for Mine {{\n  fn send_to(mut self, _to: net.Addr, _data: Bytes) !net {{\n  }}\n  fn recv_from(mut self) -> Opt[(Bytes, net.Addr)] !net {{\n    none\n  }}\n  fn now(self) -> Int !net {{\n    0\n  }}\n  fn random(mut self, n: Int) -> Bytes !net {{\n    {body}\n    Bytes.of([0] * n)\n  }}\n}}\nconst MINE: Mine = Mine{{n: 2}}\nfn main() {{\n  with net = net.fake([]) {{\n    let _c = netplay.connect({value}, net.Addr{{host: \"127.0.0.1\", port: 1}}, netplay.config())\n  }}\n  let _t = tls.options()\n}}\n");
         let got = effects(&dir, "p.sq", &src);
         assert_eq!(got.trim(), want, "{src}");
     }

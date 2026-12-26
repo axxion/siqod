@@ -7,7 +7,7 @@
 //! `tests/externs.table` (module, name, class). The test fails
 //!
 //!   - for an extern with no row (a new call into the system says what it is charged as) and a row with no extern;
-//!   - for a row whose class differs from what the sources say: `effects.sq` for a module that owns its calls, the callers for `std.task` (an extern
+//!   - for a row whose class differs from what the sources say: `core_lower.sq` for a module that owns its calls, the callers for `std.task` (an extern
 //!     is `stdio` only when every function that calls it is on the allow list, else `declared`), `tyctx` for `"host"`;
 //!   - for a function of `std.task` that has an `unsafe` block and is not in the allow list, and an allow-list name that has none.
 
@@ -90,10 +90,10 @@ fn externs() -> BTreeMap<(String, String), &'static str> {
     found
 }
 
-/// What `effects.sq` charges each module that owns its calls into the system (the chain of `owned_effect`, read as text; `task` apart: its
+/// What `core_lower.sq` charges each module that owns its calls into the system (the chain of `owned_effect`, read as text; `task` apart: its
 /// allow list is `task_owned`), and the names of that list.
 fn charged() -> (BTreeMap<String, String>, BTreeSet<String>) {
-    let src = std::fs::read_to_string(common::root().join("selfhost/src/effects.sq")).unwrap().replace("\r\n", "\n");
+    let src = std::fs::read_to_string(common::root().join("selfhost/src/core_lower.sq")).unwrap().replace("\r\n", "\n");
     let at = src.find("fn owned_effect(").expect("owned_effect");
     let chain = src[at..].lines().find(|l| l.contains("some(o)=>")).expect("the chain of owned_effect");
     let mut map = BTreeMap::new();

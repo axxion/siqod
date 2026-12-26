@@ -1024,23 +1024,24 @@ def cmd_main(a):
 
 # ---------------------------------------------------------------- mutants of the checker (the test of the oracle itself)
 
-# (name, old text, new text): one edit of `selfhost/src/effects.sq`; the compiler built from it must be caught by the oracle
+# (name, old text, new text): one edit of `selfhost/src/core_cap.sq`; the compiler built from it must be caught by the oracle
+_SITE = 'if bypass or not self.handled.contains(e){ self.facts.sites.push((e,sp)) }'
+_WITH = 'else if handler!=""{ for h in manifest.expand_effects([handler]){ self.handled.push(h) } }'
+_HOLDS = 'if method and i==0{\nif holds_fn(prog,a.ty,0){ return true }'
 _EFFECT_MUTANTS = [
-    ('drop-time', 'if not self.handled.contains(e){\nself.body.sites.push((e,span))', 'if not self.handled.contains(e)and e!="time"{\nself.body.sites.push((e,span))'),
-    ('drop-net', 'if not self.handled.contains(e){\nself.body.sites.push((e,span))', 'if not self.handled.contains(e)and e!="net"{\nself.body.sites.push((e,span))'),
-    ('drop-stdio', 'if not self.handled.contains(e){\nself.body.sites.push((e,span))', 'if not self.handled.contains(e)and e!="stdio"{\nself.body.sites.push((e,span))'),
-    ('drop-env', 'if not self.handled.contains(e){\nself.body.sites.push((e,span))', 'if not self.handled.contains(e)and e!="env"{\nself.body.sites.push((e,span))'),
-    ('closure-escapes-with', 'if not self.direct.contains(e.span.lo){\nvar kept:List[Str]=[]\nfor h in outer_handled{\nif h=="async"{\nkept.push(h)\n}\n}\nself.handled=kept\nself.io_input=0\n}\nif self.ret_los',
-     'if false{\nvar kept:List[Str]=[]\nfor h in outer_handled{\nif h=="async"{\nkept.push(h)\n}\n}\nself.handled=kept\nself.io_input=0\n}\nif self.ret_los'),
-    ('private-call-loses-fs', 'for c in f.body.calls{\nfor x in effects.get(c.0).unwrap_or([]){\nset.push(x)\n}\n}',
-     'for c in f.body.calls{\nfor x in effects.get(c.0).unwrap_or([]){\nif x!="fs"{\nset.push(x)\n}\n}\n}'),
-    ('with-discharges-stdio', 'for h in expand([name.name]){\nself.handled.push(h)\n}', 'for h in expand([name.name]){\nself.handled.push(h)\n}\nself.handled.push("stdio")'),
+    ('drop-time', _SITE, _SITE.replace('){ self', ')and e!="time"{ self')),
+    ('drop-net', _SITE, _SITE.replace('){ self', ')and e!="net"{ self')),
+    ('drop-stdio', _SITE, _SITE.replace('){ self', ')and e!="stdio"{ self')),
+    ('drop-env', _SITE, _SITE.replace('){ self', ')and e!="env"{ self')),
+    ('closure-escapes-with', 'self.candidate(e.span,w)\n}\nself.handled=kept\nself.io_input=0\n}\nif is_returned', 'self.candidate(e.span,w)\n}\n}\nif is_returned'),
+    ('private-call-loses-fs', 'if mask.is_empty()and not quiet_async{ return es }', 'if mask.is_empty()and not quiet_async{ return es.filter(|e|e!="fs") }'),
+    ('with-discharges-stdio', _WITH, _WITH.replace('self.handled.push(h) } }', 'self.handled.push(h) }\nself.handled.push("stdio") }')),
     # 9.280: the effect variables (the places t_var_*)
-    ('variable-shadows-effect', '"fs"|"net"|"env"|"env:args"|"proc"|"time"|"rand"|"stdio"|"io"', '"net"|"env"|"env:args"|"proc"|"time"|"rand"|"io"'),
-    ('argument-holding-function-ignored', 'some(TFn(_,_,_))=>{}\nsome(t)=>{\nif self.holds_fn(t,0){\nreturn true\n}\n}', 'some(TFn(_,_,_))=>{}\nsome(t)=>{\nif false{\nreturn true\n}\n}'),
-    ('receiver-holding-function-ignored', 'if not module{\nmatch self.etypes.get(typeck.key(base.span.lo,base.span.hi)){\nsome(t)=>{\nif self.holds_fn(t,0){', 'if not module{\nmatch self.etypes.get(typeck.key(base.span.lo,base.span.hi)){\nsome(t)=>{\nif false{'),
-    ('kept-closure-discharged-by-with', 'match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){\nsome(t)=>{\nif self.holds_fn(t,0){\nreturn true\n}\n}\nnone=>return true\n}', 'match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){\nsome(t)=>{\nif false{\nreturn true\n}\n}\nnone=>return true\n}'),
-    ('with-discharges-everything', 'for h in expand([name.name]){\nself.handled.push(h)\n}', 'for h in expand([name.name]){\nself.handled.push(h)\n}\nself.handled.push("fs")\nself.handled.push("time")'),
+    ('variable-shadows-effect', 'if not is_eff(eff){\nif not manifest', 'if not is_eff(eff)or eff=="fs"or eff=="stdio"{\nif not manifest'),
+    ('argument-holding-function-ignored', 'TFn(_,_,_)=>{}\n_=>if holds_fn(prog,a.ty,0){ return true }', 'TFn(_,_,_)=>{}\n_=>{}'),
+    ('receiver-holding-function-ignored', _HOLDS, _HOLDS.replace('if holds_fn(prog,a.ty,0)', 'if false')),
+    ('kept-closure-discharged-by-with', 'if holds_fn(prog,ret_ty,0){ return true }', 'if false{ return true }'),
+    ('with-discharges-everything', _WITH, _WITH.replace('self.handled.push(h) } }', 'self.handled.push(h) }\nself.handled.push("fs")\nself.handled.push("time") }')),
 ]
 
 
@@ -1053,23 +1054,23 @@ def _m(file, name, old, new, places):
 _EFFECTS = ['oracle', 'effect_ceiling']
 _PKG = ['package', 'ceiling', 'lock']
 _GATE = ['gate']
-MUTANTS = [(n, 'effects.sq', o, w, _EFFECTS) for n, o, w in _EFFECT_MUTANTS] + [
-    # effects.sq: the walk of the bodies
-    _m('effects.sq', 'drop-fs', 'if not self.handled.contains(e){\nself.body.sites.push((e,span))', 'if not self.handled.contains(e)and e!="fs"{\nself.body.sites.push((e,span))', _EFFECTS),
-    _m('effects.sq', 'drop-rand', 'if not self.handled.contains(e){\nself.body.sites.push((e,span))', 'if not self.handled.contains(e)and e!="rand"{\nself.body.sites.push((e,span))', _EFFECTS),
-    _m('effects.sq', 'function-value-escapes-with', 'self.handled=kept\nself.io_input=0\n}\nself.fn_item(n,e.span)', 'self.handled=kept\nself.io_input=0\n}\nself.handled=outer_handled\nself.fn_item(n,e.span)', _EFFECTS),
-    _m('effects.sq', 'call-of-inferred-function-is-quiet', 'if self.handled.contains("async"){\nself.body.quiet.push((name,span))', 'if true{\nself.body.quiet.push((name,span))', _EFFECTS),
-    _m('effects.sq', 'unsafe-block-not-charged', 'Unsafe(b)=>{\nself.perform("unsafe",e.span)\n', 'Unsafe(b)=>{\n', ['effect_ceiling', 'ceiling']),
-    _m('effects.sq', 'with-io-discharges-everything', 'if name.name=="io"{\nself.io_input+=1\n}else{\nfor h in expand([name.name]){', 'if false{\nself.io_input+=1\n}else{\nfor h in expand([name.name]){', _EFFECTS),
-    _m('effects.sq', 'comptime-may-perform', 'if s.0!="panic"{\nvar d=diag.error("E0443"', 'if false{\nvar d=diag.error("E0443"', _EFFECTS + ['effect_ceiling']),
-    _m('effects.sq', 'every-argument-is-kept-by-no-one', 'if not self.hands_on(e,callee,args){\nfor a in args{\nself.direct.push(a.expr.span.lo)', 'if true{\nfor a in args{\nself.direct.push(a.expr.span.lo)', _EFFECTS),
-    _m('effects.sq', 'function-argument-of-effect-variable-ignored', 'if named and not closure{', 'if false{', _EFFECTS),
-    _m('effects.sq', 'primitive-as-value-not-charged', 'some(Item(i))=>self.intrinsic_item(i,e.span)', 'some(Item(_))=>{}', ['ceiling', 'effect_ceiling', 'primitives']),
-    _m('effects.sq', 'any-reader-is-discharged-by-input-fake', 'if self.io_input>0 and(e=="stdio"or e=="io")and input_reader(name){', 'if self.io_input>0 and(e=="stdio"or e=="io"){', _EFFECTS),
+MUTANTS = [(n, 'core_cap.sq', o, w, _EFFECTS) for n, o, w in _EFFECT_MUTANTS] + [
+    # core_cap.sq, core_lower.sq: the walk of the bodies
+    _m('core_cap.sq', 'drop-fs', _SITE, _SITE.replace('){ self', ')and e!="fs"{ self'), _EFFECTS),
+    _m('core_cap.sq', 'drop-rand', _SITE, _SITE.replace('){ self', ')and e!="rand"{ self'), _EFFECTS),
+    _m('core_cap.sq', 'function-value-escapes-with', 'self.candidate(e.span,w)\n}\nself.handled=kept\nself.io_input=0\n}\nself.check_target', 'self.candidate(e.span,w)\n}\n}\nself.check_target', _EFFECTS),
+    _m('core_cap.sq', 'call-of-inferred-function-is-quiet', 'es.filter(|e|not mask.contains(e)and not(quiet_async and e=="async"))\n}', 'es.filter(|e|not mask.contains(e)and e!="async")\n}', _EFFECTS),
+    _m('core_cap.sq', 'unsafe-block-not-charged', 'CUnsafe{body}=>{\nself.perform("unsafe",e.span,false)\n', 'CUnsafe{body}=>{\n', ['effect_ceiling', 'ceiling']),
+    _m('core_cap.sq', 'with-io-discharges-everything', 'if handler=="io"{ self.io_input+=1 }', 'if false{ self.io_input+=1 }', _EFFECTS),
+    _m('core_cap.sq', 'comptime-may-perform', 'CComptime{body}=>self.walk_pure(body,"E0443","`comptime` code")', 'CComptime{..}=>{}', _EFFECTS + ['effect_ceiling']),
+    _m('core_cap.sq', 'every-argument-is-kept-by-no-one', 'let is_dir=can_dir and not target_keeps_arg(self.prog,mut self.memo,target,i,args.len(),[])', 'let is_dir=true', _EFFECTS),
+    _m('core_cap.sq', 'function-argument-of-effect-variable-ignored', 'if poly and not is_clos{', 'if false{', _EFFECTS),
+    _m('core_cap.sq', 'primitive-as-value-not-charged', 'if not is_lib or(is_pub_pkg and not self.is_lib){ self.perform("unsafe",e.span,false) }', '', ['ceiling', 'effect_ceiling', 'primitives']),
+    _m('core_cap.sq', 'any-reader-is-discharged-by-input-fake', 'if self.io_input>0 and(e=="stdio"or e=="io")and is_input_reader(info.origin,info.name){', 'if self.io_input>0 and(e=="stdio"or e=="io"){', _EFFECTS),
     # the transforms of `meta` (effect monotonicity) are held to these two as well
-    _m('effects.sq', 'function-value-taken-is-free', 'self.fn_item(n,e.span)\nself.handled=outer_handled', 'self.handled=outer_handled', _EFFECTS + ['meta']),
-    _m('effects.sq', 'callee-type-effects-dropped', 'some(TFn(_,_,effects))=>{\nfor eff in effects{\nself.perform(eff,e.span)\n}\n}', 'some(TFn(_,_,effects))=>{\nfor eff in effects.filter(|x|false){\nself.perform(eff,e.span)\n}\n}', _EFFECTS + ['meta']),
-    _m('effects.sq', 'invariants-need-not-be-pure', 'for inv in s.invariants{\nlet r=walk_expr', 'for inv in s.invariants.filter(|x|false){\nlet r=walk_expr', ['oracle']),
+    _m('core_cap.sq', 'function-value-taken-is-free', 'self.check_target(target,e.span,false,true)\n// Private function', '// Private function', _EFFECTS + ['meta']),
+    _m('core_cap.sq', 'callee-type-effects-dropped', 'if is_call{\nfor e in effects{', 'if false{\nfor e in effects{', _EFFECTS + ['meta']),
+    _m('core_lower.sq', 'invariants-need-not-be-pure', 'for inv in st.invariants{', 'for inv in st.invariants.filter(|x|false){', ['oracle']),
     # package.sq: the grant walk
     _m('package.sq', 'grant-of-net-is-always-there', 'and not manifest.covers(granted,e.name){', 'and not manifest.covers(granted+["net"],e.name){', _PKG),
     _m('package.sq', 'extern-needs-no-unsafe-grant', 'for e in["ffi","unsafe"]{\nif not granted.contains(e){', 'for e in["ffi"]{\nif not granted.contains(e){', _PKG),
@@ -1176,7 +1177,7 @@ def cmd_mutants(a):
         print('%d mutants' % len(chosen))
         return
     if a.baseline:
-        chosen = [('unchanged-compiler', 'effects.sq', '', '', ['oracle', 'meta'] + sorted(SUITES))] + chosen
+        chosen = [('unchanged-compiler', 'core_cap.sq', '', '', ['oracle', 'meta'] + sorted(SUITES))] + chosen
     for name, fname, old, new, places in chosen:
         dst = os.path.join(work, 'm-' + name)
         shutil.rmtree(dst, ignore_errors=True)

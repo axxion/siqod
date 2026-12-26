@@ -1,4 +1,4 @@
-// The programs of `effect_values.rs`, shared with `core_agree.rs`.
+// The programs of `effect_values.rs`.
 
 const HEAD: &str = "use std.fs\nuse std.task\nuse std.time\nfn touch() {\n    let _ = fs.write_text(\"LEAK.txt\", \"x\")\n}\nfn run(cb: || -> () !stdio) !stdio {\n    cb()\n}\n";
 

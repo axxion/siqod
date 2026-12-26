@@ -14,6 +14,7 @@ use pkg.cancelwarn
 use pkg.coro
 use pkg.ctfe
 use pkg.diag
+use pkg.core_cap
 use pkg.effects
 use pkg.interp
 use pkg.invsites
@@ -9130,6 +9131,8 @@ pub bounded:List[Int]
 pub contracts:List[contracts.Verdict]
 // `--verify-proofs` (9.62): the refutations the checker accepted and the messages for those it rejected.
 pub proofs:contracts.ProofReport
+// What `main` and each test block of the program's own text perform; not to be trusted when `found` has an error.
+pub entries:List[core_cap.Entry]
 }
 /// Run the checks on the program made of `user` items. `prior` are the diagnostics found while parsing. The
 /// error case is a failure to read the library. Errors in the library are reported as `E0217`; after a syntax
@@ -9143,24 +9146,17 @@ check_items_timed(user,src,stddir,prior,verify,timing.off(),false)
 }
 /// `check_items_proofs`, with the stages marked on `tm` (`siq build --time-passes`); `shake`: leave out the library functions the program cannot reach (`stdlink.shake`), as every compile does and the tools that list the library (`api`, completion) do not.
 pub fn check_items_timed(user:List[ast.Item],src:Str,stddir:Str,prior:List[diag.Diag],verify:Bool,tm:timing.Timer,shake:Bool)->Res[Checked,Str]!fs{
-check_items_timed_mode(user,src,stddir,prior,verify,tm,shake,true)
-}
-/// Same as `check_items_timed`, with the findings of `effects.sq` left out (used by `--core-enforce`, where those of `core_cap` stand in their place).
-pub fn check_items_timed_no_effects(user:List[ast.Item],src:Str,stddir:Str,prior:List[diag.Diag],verify:Bool,tm:timing.Timer,shake:Bool)->Res[Checked,Str]!fs{
-check_items_timed_mode(user,src,stddir,prior,verify,tm,shake,false)
-}
-fn check_items_timed_mode(user:List[ast.Item],src:Str,stddir:Str,prior:List[diag.Diag],verify:Bool,tm:timing.Timer,shake:Bool,run_effects:Bool)->Res[Checked,Str]!fs{
 // A program that did not parse has errors to tell already: no use in leaving the library out for it.
 let shake=shake and not diag.has_errors(prior)
-let c=check_items_with(user,src,stddir,prior,verify,tm,shake,run_effects)?
+let c=check_items_with(user,src,stddir,prior,verify,tm,shake)?
 // A program with errors is checked again against the whole library: what the errors say (the near names of a missing one, the
 // methods a type has) is told from what the library holds, not from what the program reaches.
 if shake and diag.has_errors(c.found){
-return check_items_with(user,src,stddir,prior,verify,tm,false,run_effects)
+return check_items_with(user,src,stddir,prior,verify,tm,false)
 }
 ok(c)
 }
-fn check_items_with(user:List[ast.Item],src:Str,stddir:Str,prior:List[diag.Diag],verify:Bool,tm:timing.Timer,shake:Bool,run_effects:Bool)->Res[Checked,Str]!fs{
+fn check_items_with(user:List[ast.Item],src:Str,stddir:Str,prior:List[diag.Diag],verify:Bool,tm:timing.Timer,shake:Bool)->Res[Checked,Str]!fs{
 tm.lap(timing.LOAD)
 let linked=stdlink.link_shaken(user,src,stddir,shake)?
 let items=linked.items
@@ -9190,7 +9186,7 @@ var found=prior
 for f in linked.findings{
 found.push(f)
 }
-return ok(Checked{ck:ck,items:items,found:found,combined:linked.text,bounded:[],contracts:[],proofs:contracts.ProofReport{checked:0,bad:[],released:[],failing:[],built:Map.new()}})
+return ok(Checked{ck:ck,items:items,found:found,combined:linked.text,bounded:[],contracts:[],proofs:contracts.ProofReport{checked:0,bad:[],released:[],failing:[],built:Map.new()},entries:[]})
 }
 // The findings of the passes, for the file itself; the library's errors as `E0217`.
 var all:List[diag.Diag]=prior
@@ -9210,11 +9206,9 @@ all.push(stdlink.lib_error("prelude_traits",prelude_text,f,0))
 for f in ck.cx.findings{
 all.push(f)
 }
-let performed=effects.report(ck,items.len())
-if run_effects{
+let performed=effects.report(ck,items.len(),src.byte_len())
 for f in performed.found{
 all.push(f)
-}
 }
 // A match arm that is E0543 is not also offered the fix of an unused binding: `_name` would keep the mistake and silence it.
 let mistyped=all.filter(|f|f.code=="E0543").map(|f|f.lo)
@@ -9223,7 +9217,7 @@ all=all.filter(|f|f.code!="W0001"or not mistyped.contains(f.lo))
 }
 tm.lap(timing.EFFECTS)
 // The constants: each is computed where it is read, so one that cannot be computed is told here, read or not.
-if not diag.has_errors(all)and not diag.has_errors(performed.found){
+if not diag.has_errors(all){
 let consts=check_constants(ck,items,src)
 for f in consts.0{
 all.push(f)
@@ -9326,7 +9320,7 @@ none=>{}
 for f in lib{
 mine.push(f)
 }
-// What only the checks above read (the methods of each impl by name, what the effect check found for each library function) is not kept for the passes that follow (9.794).
+// What only the checks above read (the methods of each impl by name) is not kept for the passes that follow (9.794).
 ck.cx.impl_fn_at=Map.new()
 ck.cx.method_at=Map.new()
 ck.cx.use_by_alias=Map.new()
@@ -9334,8 +9328,7 @@ ck.cx.by_head=Map.new()
 ck.cx.by_trait=Map.new()
 ck.cx.const_methods=Set.new()
 ck.cx.impl_fn_dup=Set.new()
-ck.cx.bypass_memo=Shared.new(Map.new())
-ok(Checked{ck:ck,items:items,found:mine,combined:linked.text,bounded:bc.1,contracts:cv,proofs:proofs})
+ok(Checked{ck:ck,items:items,found:mine,combined:linked.text,bounded:bc.1,contracts:cv,proofs:proofs,entries:performed.entries})
 }
 // Steps the check gives the initialiser of one constant, and calls it may be deep.
 const CONST_FUEL=2000000

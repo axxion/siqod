@@ -1,4 +1,4 @@
-// Capability & effect checker written solely over `core_ir.CoreProgram` (no AST, typeck, tyctx, resolver, or effects.sq imports).
+// Capability & effect checker written solely over `core_ir.CoreProgram` (no AST, typeck, tyctx or resolver imports).
 use pkg.asmtext
 use pkg.builtins
 use pkg.contracts
@@ -7,29 +7,26 @@ use pkg.diag
 use pkg.manifest
 use pkg.types
 
-pub struct CapWhy{
+/// One effect of an entry point: where it happens, and the functions from the entry down to the one whose own body performs it.
+pub struct Why{
 pub effect:Str
 pub lo:Int
 pub hi:Int
 pub chain:List[Str]
 }
-pub struct CapEntry{
+/// An entry point of the program: `kind` is `main`, `test`, `bench` or `dep-test` (a test block of a dependency).
+pub struct Entry{
 pub kind:Str
 pub name:Str
 pub lo:Int
-pub effects:List[Str]
-pub why:List[CapWhy]
+pub effects:List[Why]
 }
-pub struct CapStats{
-pub fns_checked:Int, pub fnval_calls:Int, pub fnval_unknown:Int
-pub trait_calls:Int, pub trait_unknown:Int
-pub invariants_with_effs:Int, pub dep_violations:Int, pub nonlit_violations:Int
-}
-pub struct CapReport{
-pub found:List[diag.Diag], pub entries:List[CapEntry]
-pub inferred:Map[Str,List[Str]], pub stats:CapStats
-// Where the names of the functions stand that do more than fail or allocate, and of those that wait (`effects.Report`).
-pub impure:Set[Int], pub waits:Set[Int]
+pub struct Report{
+pub found:List[diag.Diag]
+pub entries:List[Entry]
+// Where the names of the functions stand that do more than fail or allocate, and of those that wait.
+pub impure:Set[Int]
+pub waits:Set[Int]
 }
 struct Unfaked{
 span:core_ir.Span
@@ -90,12 +87,7 @@ let loc=name.strip_prefix("io.").unwrap_or(name)
 loc=="read_line"or loc=="read_all"or loc=="read_bytes"or loc=="lines"
 }
 fn empty_facts()->BodyFacts{ BodyFacts{sites:[],vars:[],calls:[],pure_calls:[],bounded:[],held_calls:[],fs_sites:[],switch_sites:[],escaped:[],outside:[],input:[]} }
-fn norm_entry_effs(xs:List[Str])->List[Str]{
-let u=xs.sorted().unique()
-if u.contains("env"){ u.filter(|x|x!="env:args") }else{ u }
-}
-
-// --- Effect-value type comparison helpers (matching effects.sq) ---
+// --- Effect-value type comparison helpers ---
 fn lists_of(t:types.Ty)->Str{
 match t{
 TFn(ps,r,effects)=>"({effects.join(" ")};{ps.map(|x|lists_of(x)).join(",")};{lists_of(r)})"
@@ -742,11 +734,6 @@ fixed:List[Int]
 done:Map[Str,Bool]
 judged:Map[Str,Bool]
 cands:List[Unfaked]
-fnval_calls:Int
-fnval_unknown:Int
-trait_calls:Int
-trait_unknown:Int
-nonlit_violations:Int
 }
 
 fn make_walker(prog:core_ir.CoreProgram,inferred:Set[Str],memo:Memo,pkg:Str,is_lib:Bool,in_test:Bool,ret_effects:List[Str])->Walker{
@@ -758,7 +745,7 @@ facts:empty_facts(),found:[],handled:[],io_input:0,unsafe_depth:0,
 ret_effects:ret_effects,direct_los:[],limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
 cands:[],
-fnval_calls:0,fnval_unknown:0,trait_calls:0,trait_unknown:0,nonlit_violations:0,
+
 }
 }
 
@@ -799,7 +786,7 @@ facts:empty_facts(),found:[],handled:self.handled,io_input:self.io_input,unsafe_
 ret_effects:[],direct_los:self.direct_los,limit:limit,
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
 cands:[],
-fnval_calls:0,fnval_unknown:0,trait_calls:0,trait_unknown:0,nonlit_violations:0,
+
 }
 }
 
@@ -812,7 +799,7 @@ facts:empty_facts(),found:[],handled:[],io_input:0,unsafe_depth:self.unsafe_dept
 ret_effects:[],direct_los:self.direct_los,limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
 cands:[],
-fnval_calls:0,fnval_unknown:0,trait_calls:0,trait_unknown:0,nonlit_violations:0,
+
 }
 }
 
@@ -1358,7 +1345,6 @@ let held=e.ty
 if types.lists_effects(held){
 match exceeds(param,held,self.is_lib){
 some(_)=>{
-self.nonlit_violations+=1
 var d=diag.error("E0488",e.span.lo,e.span.hi,"this is lent as `mut` to a parameter whose type lists more effects than this variable's, or none: the callee could put any function into it")
 d.note("write the effects on the function type it goes into and on the types it comes from (`|| -> () !fs`), or keep the value within the list")
 self.found.push(d)
@@ -1372,7 +1358,6 @@ fn refuse(mut self,sp:core_ir.Span,allowed:List[Str],what:Str){
 let k="{sp.lo}:{sp.hi}"
 if self.done.contains(k){ return }
 let _=self.done.insert(k,true)
-self.nonlit_violations+=1
 let shown=allowed.map(|x|"`!{x}`").join(" ")
 var d=diag.error("E0488",sp.lo,sp.hi,"{what}, but it goes where the function type allows only {shown}")
 d.note("write the effects on the function type it goes into and on the types it comes from (`|| -> () !fs`), or keep the value within the list")
@@ -1782,8 +1767,6 @@ if e=="fs"or e=="io"{ self.note_fs_half(info.fs_half,sp) }
 CTraitMethod(id)=>{
 let info=self.prog.trait_targets[id]
 if is_call{
-self.trait_calls+=1
-if not info.eff_params.is_empty(){ self.trait_unknown+=1 }
 if info.is_scope_exit{ self.found.push(diag.error("E0524",sp.lo,sp.hi,"`{info.method}` is called through the trait `Scope` here (a generic parameter or a `dyn` value), so what the impl's `{info.method}` performs would not be seen: use a value of a type the program names")) }
 }
 let raw=not self.handled.is_empty()and trait_reaches_raw(self.prog,mut self.memo,info.runs)
@@ -1802,14 +1785,10 @@ if not self.limit.is_empty(){
 self.bound_value(callee)
 }
 if is_call{
-self.fnval_calls+=1
-var has_var=false
 for e in effects{
-if not is_eff(e)and not manifest.is_bound(e){ has_var=true }
 self.perform(e,sp,false)
 if e=="fs"or e=="io"{ self.note_fs_half("fs",sp) }
 }
-if has_var{ self.fnval_unknown+=1 }
 }
 self.walk_expr(callee,false)
 }
@@ -2295,23 +2274,23 @@ return leaf_span(walks,walk_idx,eff_map,c.0,eff,depth+1)
 none
 }
 
-fn why_of(walks:List[FnWalk],walk_idx:Map[Str,Int],eff_map:Map[Str,List[Str]],fw:FnWalk,top:Str)->List[CapWhy]{
-var out:List[CapWhy]=[]
+fn why_of(walks:List[FnWalk],walk_idx:Map[Str,Int],eff_map:Map[Str,List[Str]],fw:FnWalk,top:Str)->List[Why]{
+var out:List[Why]=[]
 for s in fw.facts.sites{
 if s.0!="panic"and is_eff(s.0)and not out.any(|w|w.effect==s.0){
-out.push(CapWhy{effect:s.0,lo:s.1.lo,hi:s.1.hi,chain:[top]})
+out.push(Why{effect:s.0,lo:s.1.lo,hi:s.1.hi,chain:[top]})
 }
 }
 for pe in fw.f.performs{
 if pe!="panic"and is_eff(pe)and not out.any(|w|w.effect==pe){
-out.push(CapWhy{effect:pe,lo:fw.f.span.lo,hi:fw.f.span.hi,chain:[top]})
+out.push(Why{effect:pe,lo:fw.f.span.lo,hi:fw.f.span.hi,chain:[top]})
 }
 }
 for c in fw.facts.calls{
 for x in masked_effs(eff_map,c.0,c.2,c.3){
 if x!="panic"and is_eff(x)and not out.any(|w|w.effect==x){
 let at=leaf_span(walks,walk_idx,eff_map,c.0,x,0).unwrap_or(c.1)
-out.push(CapWhy{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(walks,walk_idx,eff_map,c.0,x,0)})
+out.push(Why{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(walks,walk_idx,eff_map,c.0,x,0)})
 }
 }
 }
@@ -2320,7 +2299,7 @@ out.filter(|w|not(has_env and w.effect=="env:args"))
 }
 
 /// Run the capability & effect checker solely over `prog: core_ir.CoreProgram`.
-pub fn check(prog:core_ir.CoreProgram)->CapReport{
+pub fn check(prog:core_ir.CoreProgram)->Report{
 var found:List[diag.Diag]=[]
 
 // 1. Inline `asm("...")` text & operand checks (E0457).
@@ -2356,7 +2335,7 @@ break
 
 var inferred_set:Set[Str]=Set.new()
 var fn_idx:Map[Str,Int]=Map.new()
-let has_withs=prog.stats.withs>0
+let has_withs=prog.has_with
 for i in 0..prog.fns.len(){
 let f=prog.fns[i]
 if has_withs{ let _=fn_idx.insert(f.key,i) }
@@ -2380,11 +2359,6 @@ memo.of_methods=found_raw.1
 
 var walks:List[FnWalk]=[]
 var walk_idx:Map[Str,Int]=Map.new()
-var fnval_calls=0
-var fnval_unknown=0
-var trait_calls=0
-var trait_unknown=0
-var nonlit_violations=0
 var w=make_walker(prog,inferred_set,memo,"",false,false,[])
 for f in prog.fns{
 w.fn_pkg=f.pkg
@@ -2405,11 +2379,6 @@ if not w.fixed.is_empty(){ w.fixed=[] }
 if not w.done.is_empty(){ w.done=Map.new() }
 if not w.judged.is_empty(){ w.judged=Map.new() }
 if not w.cands.is_empty(){ w.cands=[] }
-w.fnval_calls=0
-w.fnval_unknown=0
-w.trait_calls=0
-w.trait_unknown=0
-w.nonlit_violations=0
 for c in f.contracts{ w.walk_pure(c,"E0442","contracts") }
 if f.kind!=core_ir.FnKind.KContractOnly{
 w.walk_expr(f.body,false)
@@ -2417,15 +2386,11 @@ if not w.obs.is_empty(){
 w.judge_all()
 }
 }
+// The calls into the system that code of those modules makes (`ffi`, `unsafe`) are their effect to its callers: `!ui` is all a program declares to open a window or poll a pad, `!audio` to play a sound. In `gpu` the wait of the bands of a pass for its tasks (`async`) is `!gpu` too: `queue.submit` says `!gpu` only.
 if f.owned_eff!=""{
 w.facts.sites=w.facts.sites.map(|s|if s.0=="ffi"or s.0=="unsafe"or(f.owned_eff=="gpu"and s.0=="async"){(f.owned_eff,s.1)}else{s})
 }
 for d in w.found{ found.push(d) }
-fnval_calls+=w.fnval_calls
-fnval_unknown+=w.fnval_unknown
-trait_calls+=w.trait_calls
-trait_unknown+=w.trait_unknown
-nonlit_violations+=w.nonlit_violations
 let wi=walks.len()
 if f.is_inferable{ let _=walk_idx.insert(f.key,wi) }
 walks.push(FnWalk{f:f,facts:w.facts})
@@ -2482,13 +2447,11 @@ changed=true
 if not changed{ break }
 }
 
-var entries:List[CapEntry]=[]
+var entries:List[Entry]=[]
 var main_effs:List[Str]=[]
-var main_why:List[CapWhy]=[]
+var main_why:List[Why]=[]
 var main_lo=0
 var has_main=false
-var inv_with_effs=0
-var dep_violations=0
 var unfaked_seen:List[Int]=[]
 for fw in walks{
 let f=fw.f
@@ -2532,7 +2495,6 @@ for c in fw.facts.calls{ if c.3==quiet{ for x in masked_effs(eff_map,c.0,c.2,c.3
 }
 
 if f.kind==core_ir.FnKind.KInvariant{
-if performed.any(|p|p.0!="panic"){ inv_with_effs+=1 }
 if not f.is_lib{
 if not performed.is_empty(){
 let p=performed[0]
@@ -2560,7 +2522,6 @@ for c in fw.facts.calls{ for x in masked_effs(eff_map,c.0,c.2,false){ at_entry.p
 for p in at_entry{
 if p.0=="panic"or not is_eff(p.0)or manifest.is_bound(p.0)or seen_dep.contains(p.0)or manifest.allows_effect(granted,p.0)or(p.0=="env:args"and seen_dep.contains("env")){ continue }
 seen_dep.push(p.0)
-dep_violations+=1
 var d=diag.error("E0214",p.1.lo,p.1.hi,"package `{f.pkg}` is not granted the capability `{p.0}`")
 d.note("this code of the package runs without a call from its public functions (a test block under `siq test --deps`, an interrupt handler, an export), so its effects are held to the grant too")
 d.note("remove the call first (the caller can do it); granting comes second, for a person to review: `{f.pkg} = \{ path = \"..\", caps = [\"{p.0}\"] \}` in [deps]")
@@ -2580,7 +2541,6 @@ let miss=match fs.0{
 }
 if miss!=""and not seen_fs.contains(fs.1.lo){
 seen_fs.push(fs.1.lo)
-dep_violations+=1
 var d=diag.error("E0214",fs.1.lo,fs.1.hi,"package `{f.pkg}` is not granted the capability `{miss}`")
 if miss=="fs"{
 d.note("`fs:read` and `fs:write` allow the functions of `std.fs` that only read or only write, called by name, and the methods of their files; this needs the whole of `fs`")
@@ -2598,7 +2558,6 @@ var seen_sw:List[Int]=[]
 for sw in fw.facts.switch_sites{
 if held.contains(sw.0)or seen_sw.contains(sw.1.lo){ continue }
 seen_sw.push(sw.1.lo)
-dep_violations+=1
 var d=diag.error("E0214",sw.1.lo,sw.1.hi,"package `{f.pkg}` is not granted the capability `{sw.0}`")
 if sw.0=="unsafe"{
 d.note("this switches how the whole program computes, not only the package's own calls")
@@ -2699,10 +2658,10 @@ if f.kind==core_ir.FnKind.KTest and(f.is_dep_entry or f.in_root_file){
 let kind=f.name.split(":")[0]
 let title=f.name.byte_slice(kind.byte_len()+1,f.name.byte_len())
 let tw=why_of(walks,walk_idx,eff_map,fw,"test \"{title}\"")
-entries.push(CapEntry{kind:kind,name:title,lo:f.span.lo,effects:norm_entry_effs(tw.map(|w|w.effect)),why:tw})
+entries.push(Entry{kind:kind,name:title,lo:f.span.lo,effects:tw})
 }
 }
-if has_main{ entries.insert(0,CapEntry{kind:"main",name:"main",lo:main_lo,effects:norm_entry_effs(main_effs),why:main_why}) }
+if has_main{ entries.insert(0,Entry{kind:"main",name:"main",lo:main_lo,effects:main_why}) }
 var impure:Set[Int]=Set.new()
 var waits:Set[Int]=Set.new()
 for fw in walks{
@@ -2711,8 +2670,7 @@ let does=if fw.f.is_inferable{eff_map.get(fw.f.key).unwrap_or([])}else{manifest.
 if does.any(|x|contracts.changes(x)){ let _=impure.insert(fw.f.span.lo) }
 if does.contains("async"){ let _=waits.insert(fw.f.span.lo) }
 }
-CapReport{
-found:found, entries:entries, inferred:eff_map, impure:impure, waits:waits,
-stats:CapStats{fns_checked:walks.len(),fnval_calls:fnval_calls,fnval_unknown:fnval_unknown,trait_calls:trait_calls,trait_unknown:trait_unknown,invariants_with_effs:inv_with_effs,dep_violations:dep_violations,nonlit_violations:nonlit_violations},
+Report{
+found:found,entries:entries,impure:impure,waits:waits
 }
 }

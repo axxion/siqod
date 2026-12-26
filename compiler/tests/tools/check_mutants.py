@@ -53,13 +53,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 TESTS = os.path.join(ROOT, "compiler", "tests")
 FUZZ = os.path.join(TESTS, "fuzz")
-MODULES = ["typeck", "effects", "ownership", "bounds", "exhaust", "resolver", "contracts", "linarith", "rc"]
+MODULES = ["typeck", "core_cap", "core_lower", "ownership", "bounds", "exhaust", "resolver", "contracts", "linarith", "rc"]
 BUILD_TIER = {"rc", "ownership", "contracts", "bounds"}
 # tier S: the fast cargo tests that exercise the module (`SIQ=mutant cargo test --release --test NAME`); only those that pass with the
 # unmutated compiler are used
 CARGO_TESTS = {
     "typeck": ["lang_gaps", "first_try", "places", "trust", "editions", "dyn_trait", "task", "constgen"],
-    "effects": ["lang_gaps", "first_try", "task", "trust"],
+    "core_cap": ["lang_gaps", "first_try", "task", "trust", "effect_flow", "effect_values"],
+    "core_lower": ["lang_gaps", "first_try", "task", "trust", "effect_flow", "effect_values"],
     "ownership": ["places", "deep", "first_try", "lang_gaps"],
     "bounds": ["bounds", "bounds_exact", "lang_gaps"],
     "exhaust": ["lang_gaps", "first_try", "editions"],
