@@ -64,6 +64,8 @@ struct Memo{
 fn_idx:Map[Str,Int]
 hmods:List[Str]
 keeps:Map[Str,List[Bool]]
+// The functions a judgement of `keeps` came back to while it was made: an answer that leans on one of them is not remembered before it is judged.
+open:List[Str]
 bypass:Map[Str,List[Str]]
 raw:Map[Str,Bool]
 // What a function value of the program, and a method it gives to a trait of the library, may perform by a primitive that no replacement answers (`raw_values`).
@@ -178,37 +180,63 @@ none
 }
 
 // --- Lazy on-demand bypass, raw-primitive, and escape analysis ---
-fn fn_bypass(prog:core_ir.CoreProgram,mut memo:Memo,key:Str,busy:List[Str])->List[Str]{
+// The effects of the handlers (`fs`, `net`, ...) that the library function `key` reaches by a primitive without a look at the replacement of that effect
+// (`sys_fake`, `faked`, ...): the least fixed point over the library functions it leads to, remembered for all of them.
+fn fn_bypass(prog:core_ir.CoreProgram,mut memo:Memo,key:Str)->List[Str]{
 match memo.bypass.get(key){
 some(v)=>return v
 none=>{}
 }
-if busy.contains(key){
-return []
-}
-let fi=match memo.fn_idx.get(key){
-some(i)=>i
-none=>return []
-}
-let f=prog.fns[fi]
-if not f.is_lib{
-return []
-}
+var keys=[key]
+var index:Map[Str,Int]=Map.new()
+let _=index.insert(key,0)
+var result:List[List[Str]]=[]
+var looked:List[List[Str]]=[]
+var edges:List[List[Int]]=[]
+var at=0
+while at<keys.len(){
 var dir:List[Str]=[]
 var seen:List[Str]=[]
-var edges:List[Str]=[]
-collect_bypass_edges(prog,f.body,memo.hmods,mut dir,mut seen,mut edges)
-let nb=busy+[key]
-var res=dir.filter(|x|not seen.contains(x))
-for c in edges{
-for eff in fn_bypass(prog,mut memo,c,nb){
-if not res.contains(eff)and not seen.contains(eff){
-res.push(eff)
+var calls:List[Str]=[]
+match memo.bypass.get(keys[at]){
+some(v)=>dir=v
+none=>match memo.fn_idx.get(keys[at]){
+some(i)=>if prog.fns[i].is_lib{ collect_bypass_edges(prog,prog.fns[i].body,memo.hmods,mut dir,mut seen,mut calls) }
+none=>{}
+}
+}
+var to:List[Int]=[]
+for c in calls{
+match index.get(c){
+some(k)=>to.push(k)
+none=>{
+let _=index.insert(c,keys.len())
+to.push(keys.len())
+keys.push(c)
 }
 }
 }
-let _=memo.bypass.insert(key,res)
-res
+result.push(dir.filter(|x|not seen.contains(x)))
+looked.push(seen)
+edges.push(to)
+at+=1
+}
+var changed=true
+while changed{
+changed=false
+for i in 0..keys.len(){
+for k in edges[i]{
+for x in result[k]{
+if not result[i].contains(x)and not looked[i].contains(x){
+result[i].push(x)
+changed=true
+}
+}
+}
+}
+}
+for i in 0..keys.len(){ let _=memo.bypass.insert(keys[i],result[i]) }
+result[0]
 }
 
 fn collect_bypass_edges(prog:core_ir.CoreProgram,e:core_ir.CoreExpr,hmods:List[Str],mut dir:List[Str],mut seen:List[Str],mut edges:List[Str]){
@@ -252,36 +280,52 @@ CTraitMethod(_)|CBuiltin{..}|CInvariant{..}=>{}
 }
 }
 
-fn fn_reaches_raw(prog:core_ir.CoreProgram,mut memo:Memo,key:Str,busy:List[Str])->Bool{
+// Whether the function `key` of the program reaches a primitive that no replacement answers, through its own body or the functions it calls. One search with a
+// list of the functions seen: when it finds none, none of what it saw reaches one; when it does, each function on the way to the one that found it does.
+fn fn_reaches_raw(prog:core_ir.CoreProgram,mut memo:Memo,key:Str)->Bool{
 match memo.raw.get(key){
 some(v)=>return v
 none=>{}
 }
-if busy.contains(key){
-return false
+var via:Map[Str,Str]=Map.new()
+let _=via.insert(key,"")
+var stack=[key]
+loop{
+let cur=match stack.pop(){
+some(c)=>c
+none=>break
 }
-let fi=match memo.fn_idx.get(key){
-some(i)=>i
-none=>return false
+let f=match memo.fn_idx.get(cur){
+some(i)=>prog.fns[i]
+none=>continue
 }
-let f=prog.fns[fi]
-if f.is_lib{
-return false
-}
+if f.is_lib{ continue }
 var callees:List[Str]=[]
 var hits=false
 collect_raw_edges(prog,mut memo,f.body,mut callees,mut hits)
 if not hits{
-let nb=busy+[key]
 for c in callees{
-if fn_reaches_raw(prog,mut memo,c,nb){
+if memo.raw.get(c)==some(true){
 hits=true
 break
 }
+if not via.contains(c)and not memo.raw.contains(c){
+let _=via.insert(c,cur)
+stack.push(c)
 }
 }
-let _=memo.raw.insert(key,hits)
-hits
+}
+if hits{
+var at=cur
+while at!=""{
+let _=memo.raw.insert(at,true)
+at=via.get(at).unwrap_or("")
+}
+return true
+}
+}
+for k in via.keys(){ let _=memo.raw.insert(k,false) }
+false
 }
 
 fn collect_raw_edges(prog:core_ir.CoreProgram,mut memo:Memo,e:core_ir.CoreExpr,mut callees:List[Str],mut hits:Bool){
@@ -315,12 +359,12 @@ fn target_raw_edge(prog:core_ir.CoreProgram,mut memo:Memo,t:core_ir.CallTarget,m
 match t{
 CFn(id)=>{
 let info=prog.fn_targets[id]
-if info.is_raw_prim or(info.pkg=="std"and not fn_bypass(prog,mut memo,info.key,[]).is_empty()){ hits=true }
+if info.is_raw_prim or(info.pkg=="std"and not fn_bypass(prog,mut memo,info.key).is_empty()){ hits=true }
 else if info.pkg!="std"{ callees.push(info.key) }
 }
 CImplMethod(id)=>{
 let info=prog.impl_targets[id]
-if info.pkg=="std"and not fn_bypass(prog,mut memo,info.key,[]).is_empty(){ hits=true }
+if info.pkg=="std"and not fn_bypass(prog,mut memo,info.key).is_empty(){ hits=true }
 else if info.pkg!="std"{ callees.push(info.key) }
 }
 CInvariant{key,..}=>callees.push(key)
@@ -328,7 +372,7 @@ CFnVal{callee,..}=>collect_raw_edges(prog,mut memo,callee,mut callees,mut hits)
 CTraitMethod(id)=>{
 for r in prog.trait_targets[id].runs{
 if not r.1{ callees.push(r.0) }
-else if not fn_bypass(prog,mut memo,r.0,[]).is_empty(){ hits=true }
+else if not fn_bypass(prog,mut memo,r.0).is_empty(){ hits=true }
 }
 }
 CBuiltin{..}=>{}
@@ -351,8 +395,8 @@ CClosure{body,..}=>values.push(body)
 CFnRef{..}=>values.push(x)
 CCall{target,..}=>{
 let key=library_key(prog,target)
-if key!=""and may_hold_fn(prog,x.ty){
-for e in fn_bypass(prog,mut memo,key,[]){ let _=made.insert(e) }
+if key!=""and holds_fn(prog,x.ty,0){
+for e in fn_bypass(prog,mut memo,key){ let _=made.insert(e) }
 }
 }
 _=>{}
@@ -371,12 +415,14 @@ _=>""
 }
 }
 
-fn may_hold_fn(prog:core_ir.CoreProgram,t:types.Ty)->Bool{
+// Whether a value of type `t` may hold a function value (`core_lower.fn_depths` has the answer for the structs and enums).
+fn holds_fn(prog:core_ir.CoreProgram,t:types.Ty,depth:Int)->Bool{
+if depth>4{ return true }
 match t{
-TFn(_,_,_)|TDyn(_)=>true
-TAdt(i,xs)=>prog.fn_adts.contains(i)or xs.any(|x|may_hold_fn(prog,x))
-TTuple(xs)=>xs.any(|x|may_hold_fn(prog,x))
-TBuiltin(_,xs)=>xs.any(|x|may_hold_fn(prog,x))
+TFn(_,_,_)|TDyn(_)|TVar(_)|TError=>true
+TTuple(xs)=>xs.any(|x|holds_fn(prog,x,depth+1))
+TBuiltin(_,xs)=>xs.any(|x|holds_fn(prog,x,depth+1))
+TAdt(i,xs)=>depth>=prog.fn_adts.get(i).unwrap_or(5)or xs.any(|x|holds_fn(prog,x,depth+1))
 _=>false
 }
 }
@@ -447,7 +493,7 @@ CFnVal{..}|CBuiltin{..}=>{}
 }
 for r in runs{
 if r.1{
-for e in fn_bypass(prog,mut memo,r.0,[]){ let _=out.insert(e) }
+for e in fn_bypass(prog,mut memo,r.0){ let _=out.insert(e) }
 }else if seen.insert(r.0){
 match memo.fn_idx.get(r.0){
 some(i)=>stack.push(prog.fns[i].body)
@@ -512,10 +558,62 @@ memo.hmods.filter(|e|(memo.of_values.contains(e)and(direct.contains(e)or(inside.
 fn trait_reaches_raw(prog:core_ir.CoreProgram,mut memo:Memo,runs:List[(Str,Bool)])->Bool{
 for r in runs{
 if r.1{
-if not fn_bypass(prog,mut memo,r.0,[]).is_empty(){ return true }
-}else if fn_reaches_raw(prog,mut memo,r.0,[]){ return true }
+if not fn_bypass(prog,mut memo,r.0).is_empty(){ return true }
+}else if fn_reaches_raw(prog,mut memo,r.0){ return true }
 }
 false
+}
+
+// Whether the call waits, or is given a closure that does: it may run one on another task or thread, where the replacement of a `with` block is not in place.
+// (`task.start` does not wait itself, but its closure may: the parameter is `||->T !async`; `task.scope` runs its body here, and what it spawns is judged at
+// the `spawn`.)
+fn runs_elsewhere(prog:core_ir.CoreProgram,t:core_ir.CallTarget)->Bool{
+let (effs,ptys)=match t{
+CFn(id)=>{
+let info=prog.fn_targets[id]
+if info.origin==some("task")and info.name=="task.scope"{ return false }
+(info.declared,info.param_tys)
+}
+CImplMethod(id)=>(prog.impl_targets[id].declared,prog.impl_targets[id].param_tys)
+CTraitMethod(id)=>(prog.trait_targets[id].declared,prog.trait_targets[id].param_tys)
+CFnVal{param_tys,effects,..}=>(effects,param_tys)
+CBuiltin{..}|CInvariant{..}=>([],[])
+}
+effs.contains("async")or ptys.any(|q|match q{
+TFn(_,_,inner)=>inner.contains("async")
+_=>false
+})
+}
+
+// Whether the result of the call, its receiver or another argument can hold what it is given (`list.push(||..)`, `id(||..)`, `keep(mut holder,||..)`).
+fn hands_back(prog:core_ir.CoreProgram,ret_ty:types.Ty,t:core_ir.CallTarget,args:List[core_ir.CoreExpr])->Bool{
+if holds_fn(prog,ret_ty,0){ return true }
+let method=match t{
+CImplMethod(_)|CTraitMethod(_)=>true
+_=>false
+}
+for i in 0..args.len(){
+let a=args[i]
+if method and i==0{
+if holds_fn(prog,a.ty,0){ return true }
+continue
+}
+match a.kind{
+CClosure{..}=>continue
+_=>{}
+}
+match a.ty{
+TFn(_,_,_)=>{}
+_=>if holds_fn(prog,a.ty,0){ return true }
+}
+}
+false
+}
+
+// Whether the function called may keep argument `at` past the call. The body of a function or method of the program tells, also when it waits: a helper that opens a
+// `task.scope`, serves a task and calls the closure itself has run it when it returns. Without a body to read, it may.
+fn may_keep(prog:core_ir.CoreProgram,mut memo:Memo,ret_ty:types.Ty,t:core_ir.CallTarget,args:List[core_ir.CoreExpr],explicit:Bool,at:Int,busy:List[Str])->Bool{
+explicit or hands_back(prog,ret_ty,t,args)or target_keeps_arg(prog,mut memo,t,at,args.len(),busy)
 }
 
 fn target_keeps_arg(prog:core_ir.CoreProgram,mut memo:Memo,t:core_ir.CallTarget,j:Int,nargs:Int,busy:List[Str])->Bool{
@@ -539,6 +637,8 @@ some(ks)=>return if ks.len()==nargs and j>=0 and j<nargs{ ks[j] }else{ true }
 none=>{}
 }
 if busy.contains(key){
+// A call back to a function being judged keeps nothing by itself: what else that function does with the parameter decides.
+if not memo.open.contains(key){ memo.open.push(key) }
 return false
 }
 let fi=match memo.fn_idx.get(key){
@@ -546,7 +646,7 @@ some(i)=>i
 none=>return true
 }
 let f=prog.fns[fi]
-if f.params.len()!=nargs or j<0 or j>=nargs{
+if f.params.len()!=nargs or j<0 or j>=nargs or f.kind==core_ir.FnKind.KContractOnly{
 return true
 }
 let nb=busy+[key]
@@ -556,7 +656,8 @@ let pid=f.params[i].0
 let esc=pid<0 or expr_escapes(prog,mut memo,f.body,pid,false,nb)
 ks.push(esc)
 }
-let _=memo.keeps.insert(key,ks)
+memo.open=memo.open.filter(|k|k!=key)
+if memo.open.is_empty(){ let _=memo.keeps.insert(key,ks) }
 ks[j]
 }
 
@@ -571,7 +672,7 @@ if expr_escapes(prog,mut memo,it,pid,in_clos,busy){ return true }
 }
 false
 }
-CCall{target,args,..}=>{
+CCall{target,args,explicit,..}=>{
 let callee_esc=match target{
 CFnVal{callee,..}=>{
 match callee.kind{
@@ -582,9 +683,14 @@ _=>expr_escapes(prog,mut memo,callee,pid,in_clos,busy)
 CFn(_)|CImplMethod(_)|CTraitMethod(_)|CBuiltin{..}|CInvariant{..}=>false
 }
 if callee_esc{ return true }
+let method=match target{
+CImplMethod(_)|CTraitMethod(_)=>true
+_=>false
+}
 for j in 0..args.len(){
 let a=args[j]
-let kept=in_clos or target_keeps_arg(prog,mut memo,target,j,args.len(),busy)
+// (what a method does with its receiver is not followed: `h.is_done()` in a function given `h` does not wait for it)
+let kept=in_clos or(method and j==0)or may_keep(prog,mut memo,e.ty,target,args,explicit,j,busy)
 if not kept{
 match a.kind{
 CVar{local_id,..}=>{ if local_id==pid{ continue } }
@@ -599,6 +705,15 @@ false
 CClosure{body,..}=>expr_escapes(prog,mut memo,body,pid,true,busy)
 CWith{setup,body,..}=>expr_escapes(prog,mut memo,setup,pid,in_clos,busy)or expr_escapes(prog,mut memo,body,pid,in_clos,busy)
 CUnsafe{body}|CComptime{body}=>expr_escapes(prog,mut memo,body,pid,in_clos,busy)
+}
+}
+
+// The parts of a value that holds the closure go into the locals of a pattern.
+fn bind_locals(mut f:Flow,locals:List[Int],handle:Bool){
+if locals.is_empty()and handle{ f.out=true }
+for l in locals{
+f.holds.push(l)
+if handle{ f.handles.push(l) }
 }
 }
 
@@ -650,7 +765,12 @@ fnval_calls:0,fnval_unknown:0,trait_calls:0,trait_unknown:0,nonlit_violations:0,
 fn is_value_expr(e:core_ir.CoreExpr)->Bool{
 match e.kind{
 CClosure{..}|CFnRef{..}|CLit=>false
-CVar{..}=>true
+// (a constant, or an element of one: it was held to be pure where it is declared)
+CSeq{items,kind}=>match kind{
+SPlain=>not items.is_empty()
+SMethod=>false
+_=>true
+}
 _=>true
 }
 }
@@ -715,23 +835,12 @@ _=>false
 }
 }
 
-fn holds_fn(self,t:types.Ty,depth:Int)->Bool{
-if depth>4{ return true }
-match t{
-TFn(_,_,_)=>true
-TTuple(xs)=>xs.any(|x|self.holds_fn(x,depth+1))
-TBuiltin(_,xs)=>xs.any(|x|self.holds_fn(x,depth+1))
-TAdt(i,xs)=>self.prog.fn_adts.contains(i)or xs.any(|x|self.holds_fn(x,depth+1))
-_=>false
-}
-}
-
 fn is_handle(self,e:core_ir.CoreExpr)->Bool{
 self.holds_handle(e.ty,0)
 }
 
 fn may_hold(self,e:core_ir.CoreExpr)->Bool{
-self.holds_fn(e.ty,0)or self.holds_handle(e.ty,0)
+holds_fn(self.prog,e.ty,0)or self.holds_handle(e.ty,0)
 }
 
 fn collect_in_block(self,e:core_ir.CoreExpr,mut s:Set[Int]){
@@ -741,7 +850,13 @@ CLet{local_id,init,is_assign,..}=>{
 if not is_assign and local_id>=0{ s.insert(local_id) }
 self.collect_in_block(init,mut s)
 }
-CSeq{items,..}=>{ for it in items{ self.collect_in_block(it,mut s) } }
+CSeq{items,kind}=>{
+match kind{
+SMatch(_,locals)|SFor(locals)|SBind(locals)=>{ for l in locals{ s.insert(l) } }
+_=>{}
+}
+for it in items{ self.collect_in_block(it,mut s) }
+}
 CCall{target,args,..}=>{
 match target{
 CFnVal{callee,..}=>self.collect_in_block(callee,mut s)
@@ -765,7 +880,7 @@ fn expr_mentions_lid(self,e:core_ir.CoreExpr,lid:Int)->Bool{
 match e.kind{
 CLit|CFnRef{..}=>false
 CVar{local_id,..}=>local_id==lid
-CLet{init,..}=>self.expr_mentions_lid(init,lid)
+CLet{local_id,init,is_assign,..}=>(is_assign and local_id==lid)or self.expr_mentions_lid(init,lid)
 CSeq{items,..}=>items.any(|it|self.expr_mentions_lid(it,lid))
 CCall{target,args,..}=>{
 let c=match target{
@@ -784,7 +899,7 @@ if e.span.lo==target{ return true }
 match e.kind{
 CLit|CFnRef{..}=>false
 CVar{local_id,..}=>holds.contains(local_id)
-CLet{init,..}=>self.expr_mentions_target_or_holds(init,target,holds)
+CLet{local_id,init,is_assign,..}=>(is_assign and holds.contains(local_id))or self.expr_mentions_target_or_holds(init,target,holds)
 CSeq{items,..}=>items.any(|it|self.expr_mentions_target_or_holds(it,target,holds))
 CCall{target:ct,args,..}=>{
 let c=match ct{
@@ -827,12 +942,12 @@ CLit|CVar{..}|CFnRef{..}=>false
 CLet{init,..}=>self.expr_joined(init,lid)
 CSeq{items,kind}=>{
 match kind{
-SFor=>{
+SFor(_)=>{
 if items.len()>=2 and self.expr_mentions_lid(items[0],lid)and self.expr_has_wait_method(items[items.len()-1]){
 return true
 }
 }
-SBranch(n)=>{
+SMatch(n,_)=>{
 if n>0 and self.expr_mentions_lid(items[0],lid)and self.expr_has_wait_method(e){
 return true
 }
@@ -909,7 +1024,9 @@ match e.kind{
 CVar{local_id,..}=>if local_id>=0{some(local_id)}else{none}
 CSeq{items,kind}=>{
 match kind{
-SPlain|STail=>if items.len()==1{ self.root_local(items[0]) }else{ none }
+// (`x.f`, `x[i]`: the place is in `x`)
+SPlain|SField|SMethod=>if items.is_empty(){ none }else{ self.root_local(items[0]) }
+STail=>if items.len()==1{ self.root_local(items[0]) }else{ none }
 _=>none
 }
 }
@@ -931,51 +1048,7 @@ none=>f.out=true
 }
 }
 
-fn hands_on(self,target:core_ir.CallTarget,ret_ty:types.Ty,args:List[core_ir.CoreExpr])->Bool{
-let (is_scope,effs,ptys,has_recv)=match target{
-CFn(id)=>{
-let info=self.prog.fn_targets[id]
-(info.origin==some("task")and info.name=="task.scope",info.declared,info.param_tys,false)
-}
-CImplMethod(id)=>{
-let info=self.prog.impl_targets[id]
-(false,info.declared,info.param_tys,true)
-}
-CTraitMethod(id)=>{
-let info=self.prog.trait_targets[id]
-(false,info.declared,info.param_tys,true)
-}
-CFnVal{param_tys,effects,..}=>(false,effects,param_tys,false)
-CBuiltin{..}|CInvariant{..}=>(false,[],[],false)
-}
-if not is_scope{
-if effs.contains("async"){ return true }
-for q in ptys{
-match q{
-TFn(_,_,inner)=>if inner.contains("async"){ return true }
-_=>{}
-}
-}
-}
-if self.holds_fn(ret_ty,0){ return true }
-let start=if has_recv and not args.is_empty(){
-if self.holds_fn(args[0].ty,0){ return true }
-1
-}else{ 0 }
-for i in start..args.len(){
-let a=args[i]
-let is_clos=match a.kind{ CClosure{..}=>true, _=>false }
-if not is_clos{
-match a.ty{
-TFn(_,_,_)=>{}
-t=>if self.holds_fn(t,0){ return true }
-}
-}
-}
-false
-}
-
-fn call_out(mut self,mut f:Flow,user:core_ir.CoreExpr,e:core_ir.CoreExpr,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],mut_args:List[Int])->Bool{
+fn call_out(mut self,mut f:Flow,user:core_ir.CoreExpr,e:core_ir.CoreExpr,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],mut_args:List[Int],explicit:Bool)->Bool{
 let (has_recv,mname,module,owner)=match target{
 CFn(id)=>{
 let info=self.prog.fn_targets[id]
@@ -996,11 +1069,23 @@ let info=self.prog.trait_targets[id]
 CFnVal{..}|CBuiltin{..}|CInvariant{..}=>(false,"","","")
 }
 var holds=false
+// The local that has the function called as a field: it may keep what it is given.
+var held_by:Opt[Opt[Int]]=none
 if has_recv{
 holds=self.flows_out(mut f,user,args[0])
+held_by=some(self.root_local(args[0]))
 }else{
 match target{
-CFnVal{callee,..}=>holds=self.flows_out(mut f,user,callee)
+CFnVal{callee,..}=>{
+holds=self.flows_out(mut f,user,callee)
+match callee.kind{
+CSeq{kind,..}=>match kind{
+SField=>held_by=some(self.root_local(callee))
+_=>{}
+}
+_=>{}
+}
+}
 _=>{}
 }
 }
@@ -1023,7 +1108,7 @@ _=>{}
 for i in arg_start..args.len(){
 let a=args[i]
 if not self.flows_out(mut f,user,a){ continue }
-if waits or(owner!=""and owner.starts_with("{f.handler}."))or not(self.hands_on(target,e.ty,args)or target_keeps_arg(self.prog,mut self.memo,target,i,args.len(),[])){
+if waits or(owner!=""and owner.starts_with("{f.handler}."))or not may_keep(self.prog,mut self.memo,e.ty,target,args,explicit,i,[]){
 if self.may_hold(e){ result=true }
 continue
 }
@@ -1051,9 +1136,12 @@ result=true
 continue
 }
 var kept=false
-if has_recv{
-self.flow_store(mut f,self.root_local(args[0]),self.is_handle(a))
+match held_by{
+some(root)=>{
+self.flow_store(mut f,root,self.is_handle(a))
 kept=true
+}
+none=>{}
 }
 for mi in mut_args{
 if mi!=i and mi>=0 and mi<args.len(){
@@ -1105,9 +1193,30 @@ SLoop=>{
 for it in items{ let _=self.flows_out(mut f,user,it) }
 false
 }
-SFor=>{
-for it in items{ let _=self.flows_out(mut f,user,it) }
+SFor(locals)=>{
+for k in 0..items.len(){
+if self.flows_out(mut f,user,items[k])and k==0{ bind_locals(mut f,locals,false) }
+}
 false
+}
+SBind(locals)=>{
+if self.flows_out(mut f,user,items[0]){ bind_locals(mut f,locals,self.is_handle(items[0])) }
+false
+}
+SStmts=>{
+for it in items{
+if self.flows_out(mut f,user,it)and self.is_handle(it){ f.out=true }
+}
+false
+}
+SMatch(n,locals)=>{
+if self.flows_out(mut f,user,items[0]){ bind_locals(mut f,locals,false) }
+for k in 1..n{ let _=self.flows_out(mut f,user,items[k]) }
+var c=false
+for k in n..items.len(){
+if self.flows_out(mut f,user,items[k]){ c=true }
+}
+c
 }
 SBranch(n)=>{
 for k in 0..n{
@@ -1139,21 +1248,17 @@ f.out=true
 }
 last
 }
-SPlain=>{
+SPlain|SField|SMethod=>{
 var any=false
 for k in 0..items.len(){
 let it=items[k]
-let c=self.flows_out(mut f,user,it)
-if c{
-any=true
-if self.is_handle(it){ f.out=true }
-}
+if self.flows_out(mut f,user,it){ any=true }
 }
 any and self.may_hold(e)
 }
 }
 }
-CCall{target,args,mut_args}=>self.call_out(mut f,user,e,target,args,mut_args)
+CCall{target,args,mut_args,explicit}=>self.call_out(mut f,user,e,target,args,mut_args,explicit)
 CClosure{body,..}=>{
 f.inner+=1
 let inner=self.flows_out(mut f,user,body)
@@ -1494,7 +1599,7 @@ if not items.is_empty(){
 self.judge(items[items.len()-1],want,mut seen)
 }
 }
-SBranch(n)=>{
+SBranch(n)|SMatch(n,_)=>{
 for k in n..items.len(){
 self.judge(items[k],want,mut seen)
 }
@@ -1539,7 +1644,7 @@ _=>{}
 SLoop=>{
 self.judge_breaks(e,want,mut seen)
 }
-SPlain|SReturn|SBreak|SFor=>self.leaf(e,want)
+SPlain|SField|SMethod|SReturn|SBreak|SFor(_)|SBind(_)|SStmts=>self.leaf(e,want)
 }
 }
 CUnsafe{body}|CComptime{body}=>self.judge(body,want,mut seen)
@@ -1640,9 +1745,9 @@ d.guess_fix(sp.lo,sp.lo,"unsafe \{ ")
 d.fix(sp.hi,sp.hi," \}")
 self.found.push(d)
 }
-if info.is_intrinsic and(info.origin.is_none()or(info.is_pub_pkg and not self.is_lib)){ self.perform("unsafe",sp,false) }
-let raw=not self.handled.is_empty()and(info.is_raw_prim or fn_reaches_raw(self.prog,mut self.memo,info.key,[]))
-let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,info.key,[])}
+if info.is_intrinsic and(info.pkg!="std"or(info.is_pub_pkg and not self.is_lib)){ self.perform("unsafe",sp,false) }
+let raw=not self.handled.is_empty()and(info.is_raw_prim or fn_reaches_raw(self.prog,mut self.memo,info.key))
+let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,info.key)}
 if self.inferred.contains(info.key){
 let mask=if raw or not byp.is_empty(){[]}else{self.handled_mask()}
 self.facts.calls.push((info.key,sp,mask,self.handled.contains("async")))
@@ -1660,8 +1765,8 @@ if e=="fs"or e=="io"{ self.note_fs_half(info.fs_half,sp) }
 CImplMethod(id)=>{
 let info=self.prog.impl_targets[id]
 self.note_input(info.key)
-let raw=not self.handled.is_empty()and fn_reaches_raw(self.prog,mut self.memo,info.key,[])
-let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,info.key,[])}
+let raw=not self.handled.is_empty()and fn_reaches_raw(self.prog,mut self.memo,info.key)
+let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,info.key)}
 if self.inferred.contains(info.key){
 let mask=if raw or not byp.is_empty(){[]}else{self.handled_mask()}
 self.facts.calls.push((info.key,sp,mask,self.handled.contains("async")))
@@ -1679,7 +1784,7 @@ let info=self.prog.trait_targets[id]
 if is_call{
 self.trait_calls+=1
 if not info.eff_params.is_empty(){ self.trait_unknown+=1 }
-if info.is_scope_exit{ self.found.push(diag.error("E0524",sp.lo,sp.hi,"`exit` is called through the trait `Scope` here (a generic parameter or a `dyn` value), so what the impl's `exit` performs would not be seen: use a value of a type the program names")) }
+if info.is_scope_exit{ self.found.push(diag.error("E0524",sp.lo,sp.hi,"`{info.method}` is called through the trait `Scope` here (a generic parameter or a `dyn` value), so what the impl's `{info.method}` performs would not be seen: use a value of a type the program names")) }
 }
 let raw=not self.handled.is_empty()and trait_reaches_raw(self.prog,mut self.memo,info.runs)
 for e in info.declared{
@@ -1696,7 +1801,6 @@ CFnVal{callee,param_tys:_,ret_ty:_,effects}=>{
 if not self.limit.is_empty(){
 self.bound_value(callee)
 }
-self.walk_expr(callee,false)
 if is_call{
 self.fnval_calls+=1
 var has_var=false
@@ -1707,6 +1811,7 @@ if e=="fs"or e=="io"{ self.note_fs_half("fs",sp) }
 }
 if has_var{ self.fnval_unknown+=1 }
 }
+self.walk_expr(callee,false)
 }
 CBuiltin{name}=>{
 if name=="panic"or name=="todo"or name=="unreachable"or name=="assert"{ self.perform("panic",sp,false) }
@@ -1731,7 +1836,8 @@ var sub=self.child([])
 sub.walk_expr(e,true)
 self.memo=sub.memo
 var calls:List[(Str,core_ir.Span)]=[]
-for c in sub.facts.calls{ calls.push((c.0,c.1)) }
+// (a call whose waits a scheduler takes does not wait here)
+for c in sub.facts.calls{ if not c.3{ calls.push((c.0,c.1)) } }
 (sub.facts.sites,calls)
 }
 
@@ -1775,7 +1881,7 @@ _=>{}
 }
 }
 
-fn check_call_args(mut self,target:core_ir.CallTarget,args:List[core_ir.CoreExpr]){
+fn check_call_args(mut self,target:core_ir.CallTarget,ret_ty:types.Ty,args:List[core_ir.CoreExpr],explicit:Bool){
 let (ptys,decl,eparams,spawn_what,is_lock)=match target{
 CFn(id)=>{
 let info=self.prog.fn_targets[id]
@@ -1793,10 +1899,11 @@ CFnVal{param_tys,effects,..}=>(param_tys,effects,[],"",false)
 CBuiltin{..}|CInvariant{..}=>([],[],[],"",false)
 }
 let off=match target{ CImplMethod(_)|CTraitMethod(_)=>if args.len()>ptys.len(){1}else{0}, _=>0 }
-let check_dir=not self.handled.is_empty()or self.io_input>0
+// (a call that writes its type arguments is not followed into the function: it may keep what it is given)
+let can_dir=(not self.handled.is_empty()or self.io_input>0)and not explicit and not runs_elsewhere(self.prog,target)and not hands_back(self.prog,ret_ty,target,args)
 for i in 0..args.len(){
 let a=args[i]
-let is_dir=check_dir and not target_keeps_arg(self.prog,mut self.memo,target,i,args.len(),[])
+let is_dir=can_dir and not target_keeps_arg(self.prog,mut self.memo,target,i,args.len(),[])
 let pi=i-off
 var sched=false
 if pi>=0 and pi<ptys.len(){
@@ -1841,15 +1948,20 @@ _=>{}
 match a.kind{
 CClosure{is_scoped_mut,..}=>{
 if is_scoped_mut{
-let s=self.summarize(a)
-for site in s.0{
+// (a wait that a `with` block replaces is a wait here too)
+var sub=self.child_unfaked()
+sub.unsafe_depth=0
+sub.direct_los=[]
+sub.walk_expr(a,false)
+self.memo=sub.memo
+for site in sub.facts.sites{
 if site.0=="async"or site.0=="net"{
 var d=diag.error("E0485",site.1.lo,site.1.hi,"this waits inside a closure that changes a variable of the function around it for the tasks of a scope")
 d.note("while the closure waits, the next task that calls it would find the variable taken: take what it needs out, wait outside the closure, or keep the state in a `Shared` (`s.update(|v| ...)`)")
 self.found.push(d)
 }
 }
-for ck in s.1{ self.facts.held_calls.push((ck.0,ck.1)) }
+for ck in sub.facts.calls{ self.facts.held_calls.push((ck.0,ck.1)) }
 }
 if sched{
 self.handled.push("async")
@@ -1916,14 +2028,14 @@ fn walk_test_with_setup(mut self,e:core_ir.CoreExpr){
 match e.kind{
 CSeq{items,..}=>{ for it in items{ self.walk_test_with_setup(it) } }
 CLet{init,..}=>self.walk_test_with_setup(init)
-CCall{target,args,..}=>{
+CCall{target,args,explicit,..}=>{
 let is_sw=match target{
 CFn(id)=>self.prog.fn_targets[id].switch_cap!=""and args.len()==1
 _=>false
 }
 if is_sw{
 self.check_target(target,e.span,true,false)
-self.check_call_args(target,args)
+self.check_call_args(target,e.ty,args,explicit)
 }else{
 self.walk_expr(e,false)
 }
@@ -2005,7 +2117,7 @@ self.fixed.push(local_id)
 self.walk_expr(init,false)
 }
 CSeq{items,..}=>{ for it in items{ self.walk_expr(it,false) } }
-CCall{target,args,mut_args}=>{
+CCall{target,args,mut_args,explicit}=>{
 // What a function value that runs in this call may do on the real system: no block around it answers that.
 if not self.handled.is_empty()and not self.is_lib{
 for x in unanswered(self.prog,self.memo,target,args){
@@ -2034,7 +2146,7 @@ self.bound_value(a)
 }
 }
 self.check_target(target,e.span,true,true)
-self.check_call_args(target,args)
+self.check_call_args(target,e.ty,args,explicit)
 }
 CClosure{body,is_returned,..}=>{
 let sh=self.handled
@@ -2064,8 +2176,14 @@ self.handled=sh
 self.io_input=sio
 }
 CWith{handler,setup,body}=>{
-if self.in_test and handler!=""{
-self.walk_test_with_setup(setup)
+let parts=match setup.kind{
+CSeq{items,..}=>items
+_=>[setup]
+}
+if self.in_test and handler!=""and not parts.is_empty(){
+// (the value first, as any other expression; then the `install` that the block stands for)
+self.walk_expr(parts[0],false)
+for k in 1..parts.len(){ self.walk_test_with_setup(parts[k]) }
 }else{
 self.walk_expr(setup,false)
 }
@@ -2248,6 +2366,7 @@ var memo=Memo{
 fn_idx:fn_idx,
 hmods:builtins.handler_modules(),
 keeps:Map.new(),
+open:[],
 bypass:Map.new(),
 raw:Map.new(),
 of_values:[],
@@ -2347,6 +2466,8 @@ changed=true
 }
 if not changed{ break }
 }
+// (in one order, whichever function is written first: a message names the first)
+for k in eff_map.keys(){ let _=eff_map.insert(k,eff_map.get(k).unwrap_or([]).sorted()) }
 
 // The functions that may read the real standard input, directly or through what they call (W0019).
 var readers:Set[Str]=Set.new()
@@ -2406,7 +2527,9 @@ found.push(d)
 var performed:List[(Str,core_ir.Span)]=fw.facts.sites
 for v in fw.facts.vars{ if f.eff_params.contains(v.0){ performed.push(v) } }
 for pe in f.performs{ performed.push((pe,f.span)) }
-for c in fw.facts.calls{ for x in masked_effs(eff_map,c.0,c.2,c.3){ performed.push((x,c.1)) } }
+for quiet in[false,true]{
+for c in fw.facts.calls{ if c.3==quiet{ for x in masked_effs(eff_map,c.0,c.2,c.3){ performed.push((x,c.1)) } } }
+}
 
 if f.kind==core_ir.FnKind.KInvariant{
 if performed.any(|p|p.0!="panic"){ inv_with_effs+=1 }
@@ -2427,17 +2550,19 @@ break
 }
 }
 if f.pkg!=""and f.pkg!="std"{
-match prog.pkg_caps.get(f.pkg){
+// What an entry point of a dependency performs must be granted to its package (E0214, 9.112): it runs without a call from the public functions, whose
+// lists `package.sq` holds to the grant.
+match if f.is_dep_entry{prog.pkg_caps.get(f.pkg)}else{none}{
 some(granted)=>{
 var seen_dep:List[Str]=[]
-for p in performed{
-if p.0=="panic"or not is_eff(p.0)or manifest.is_bound(p.0)or seen_dep.contains(p.0)or manifest.allows_effect(granted,p.0){ continue }
+var at_entry=fw.facts.sites
+for c in fw.facts.calls{ for x in masked_effs(eff_map,c.0,c.2,false){ at_entry.push((x,c.1)) } }
+for p in at_entry{
+if p.0=="panic"or not is_eff(p.0)or manifest.is_bound(p.0)or seen_dep.contains(p.0)or manifest.allows_effect(granted,p.0)or(p.0=="env:args"and seen_dep.contains("env")){ continue }
 seen_dep.push(p.0)
 dep_violations+=1
 var d=diag.error("E0214",p.1.lo,p.1.hi,"package `{f.pkg}` is not granted the capability `{p.0}`")
-if f.is_dep_entry{
 d.note("this code of the package runs without a call from its public functions (a test block under `siq test --deps`, an interrupt handler, an export), so its effects are held to the grant too")
-}
 d.note("remove the call first (the caller can do it); granting comes second, for a person to review: `{f.pkg} = \{ path = \"..\", caps = [\"{p.0}\"] \}` in [deps]")
 found.push(d)
 }
@@ -2556,14 +2681,12 @@ found.push(w)
 }
 }
 if f.is_root and f.kind==core_ir.FnKind.KFn and(f.name=="main"or f.name=="entry_main")and not f.is_status_wrapper{
+if not has_main{ main_lo=f.span.lo }
 has_main=true
-main_lo=f.span.lo
-main_why=why_of(walks,walk_idx,eff_map,fw,f.name)
-for w in main_why{
-if not is_eff(w.effect){
-found.push(diag.error("E0440",w.lo,w.hi,"internal: effect variable `{w.effect}` leaked into `main`"))
-}else if not main_effs.contains(w.effect){
+for w in why_of(walks,walk_idx,eff_map,fw,f.name){
+if not main_effs.contains(w.effect){
 main_effs.push(w.effect)
+main_why.push(w)
 }
 }
 }
@@ -2572,16 +2695,11 @@ var seen_t:List[Int]=[]
 warn_unfaked(fw.facts.escaped,eff_map,readers,[],true,mut seen_t,mut found)
 }
 if f.kind==core_ir.FnKind.KTest and(f.is_dep_entry or f.in_root_file){
-let tw=why_of(walks,walk_idx,eff_map,fw,f.name)
-var te:List[Str]=[]
-for w in tw{
-if not is_eff(w.effect){
-found.push(diag.error("E0440",w.lo,w.hi,"internal: effect variable `{w.effect}` leaked into `{f.name}`"))
-}else if not te.contains(w.effect){
-te.push(w.effect)
-}
-}
-entries.push(CapEntry{kind:"test",name:f.name,lo:f.span.lo,effects:norm_entry_effs(te),why:tw})
+// (the name is `test:NAME`, `bench:NAME` or `dep-test:NAME`)
+let kind=f.name.split(":")[0]
+let title=f.name.byte_slice(kind.byte_len()+1,f.name.byte_len())
+let tw=why_of(walks,walk_idx,eff_map,fw,"test \"{title}\"")
+entries.push(CapEntry{kind:kind,name:title,lo:f.span.lo,effects:norm_entry_effs(tw.map(|w|w.effect)),why:tw})
 }
 }
 if has_main{ entries.insert(0,CapEntry{kind:"main",name:"main",lo:main_lo,effects:norm_entry_effs(main_effs),why:main_why}) }

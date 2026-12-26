@@ -42,7 +42,10 @@ performs_errs:List[core_ir.PerformsErr]
 adt_fields:Map[Int,core_ir.AdtFields]
 ret_los:List[Int]
 in_with:Int
+// Whether a parameter of the function being lowered may hold a function value or the handle of a task: what its body does with it is asked at the calls.
 fn_has_fn_param:Bool
+// `fn_depths`.
+fn_least:List[Int]
 unit_lit:core_ir.CoreExpr
 // Stats
 n_exprs:Int
@@ -330,12 +333,23 @@ _=>false
 }
 }
 
+// A constant of the program, or an element of one (`typed_lit`).
+fn is_constant(e:core_ir.CoreExpr)->Bool{
+match e.kind{
+CSeq{items,kind}=>match kind{
+SPlain=>items.is_empty()
+_=>false
+}
+_=>false
+}
+}
+
 fn push_flat(mut out:List[core_ir.CoreExpr],e:core_ir.CoreExpr){
 match e.kind{
 CLit=>{}
 CSeq{items,kind}=>{
 match kind{
-SPlain|STail=>{
+SPlain|STail|SStmts=>{
 for it in items{ push_flat(mut out,it) }
 }
 _=>out.push(e)
@@ -383,6 +397,14 @@ let m=self.std_module_of(ast.expr(ast.ExprKind.Ident(name.name),name.span.lo,nam
 if builtins.handler_modules().contains(m){m}else{""}
 }
 
+// A leaf that runs nothing, with its type and place where a check reads them (a constant may hold a function value).
+fn typed_lit(mut self,e:ast.Expr)->core_ir.CoreExpr{
+if not self.need_vars(){
+return self.unit_lit
+}
+self.mk(core_ir.CoreExprKind.CSeq{items:[],kind:core_ir.SeqKind.SPlain},self.expr_ty(e),e.span.lo,e.span.hi)
+}
+
 fn need_vars(self)->Bool{
 self.has_flows or self.has_lent or self.in_with>0 or self.fn_has_fn_param
 }
@@ -394,11 +416,11 @@ core_ir.expr(kind,ty,lo,hi)
 
 fn mk_seq(mut self,items:List[core_ir.CoreExpr],kind:core_ir.SeqKind,ty:types.Ty,lo:Int,hi:Int)->core_ir.CoreExpr{
 match kind{
-SPlain|STail=>{
+SPlain|STail|SStmts=>{
 if items.is_empty(){
 return self.unit_lit
 }
-if items.len()==1 and not self.has_flows and self.in_with==0{
+if items.len()==1 and not self.need_vars(){
 return items[0]
 }
 }
@@ -440,7 +462,7 @@ if not is_pure_lit(a){ slim.push(a) }
 }
 final_args=slim
 }
-self.mk(core_ir.CoreExprKind.CCall{target:target,args:final_args,mut_args:mut_args},ty,lo,hi)
+self.mk(core_ir.CoreExprKind.CCall{target:target,args:final_args,mut_args:mut_args,explicit:false},ty,lo,hi)
 }
 
 fn intern_fn_target(mut self,i:Int,fallback_name:Str)->core_ir.CallTarget{
@@ -655,7 +677,7 @@ declared:declared,
 eff_params:eff_params,
 param_tys:param_tys,
 ret_ty:ret_ty,
-is_scope_exit:tr=="Scope"and method_name=="exit",
+is_scope_exit:tr=="Scope"and(method_name=="exit"or method_name=="exit_err"),
 has_fn_param:param_tys.any(|t|ty_is_fn_or_param(t)),
 fs_half:half,
 fs_pkgs:self.fs_impls(tr,method_name),
@@ -802,6 +824,37 @@ if not is_pure_lit(ce){ acc.push(ce) }
 }
 
 // Exhaustive over ast.PatKind (no wildcard): patterns can carry expressions in Lit and Range.
+// The locals a pattern binds.
+fn pat_locals(self,p:ast.Pat)->List[Int]{
+var out:List[Int]=[]
+self.add_locals(p,mut out)
+out
+}
+
+fn add_locals(self,p:ast.Pat,mut out:List[Int]){
+match p.kind{
+Bind(id)=>out.push(self.local_id_of_ident(id))
+Tuple(ps)|Or(ps)=>{
+for q in ps{ self.add_locals(q,mut out) }
+}
+Variant{args,..}=>{
+for q in args{ self.add_locals(q,mut out) }
+}
+Slice{pre,rest,post}=>{
+for q in ast.slice_parts(pre,rest,post){ self.add_locals(q,mut out) }
+}
+Struct{fields,..}=>{
+for x in fields{
+match x.1{
+some(q)=>self.add_locals(q,mut out)
+none=>out.push(self.local_id_of_ident(x.0))
+}
+}
+}
+_=>{}
+}
+}
+
 fn lower_pat(mut self,p:ast.Pat,mut acc:List[core_ir.CoreExpr]){
 match p.kind{
 Wild=>{}
@@ -902,7 +955,7 @@ _=>{}
 self.lower_stmt(s,mut items)
 }
 let ty=if not keep or items.is_empty(){types.Ty.TUnit}else{items[items.len()-1].ty}
-let kind=if last_is_expr{core_ir.SeqKind.STail}else{core_ir.SeqKind.SPlain}
+let kind=if last_is_expr{core_ir.SeqKind.STail}else{core_ir.SeqKind.SStmts}
 self.mk_seq(items,kind,ty,b.span.lo,b.span.hi)
 }
 
@@ -925,7 +978,9 @@ return
 }
 _=>{}
 }
-if not is_pure_lit(cinit)or self.has_flows{
+if self.in_with>0{
+out.push(self.mk(core_ir.CoreExprKind.CSeq{items:[cinit],kind:core_ir.SeqKind.SBind(self.pat_locals(pat))},types.Ty.TUnit,s.span.lo,s.span.hi))
+}else if not is_pure_lit(cinit)or self.has_flows{
 out.push(cinit)
 }
 }else{
@@ -1228,7 +1283,7 @@ let item=self.ck.cx.items[i]
 let tgt=self.intern_fn_target(i,n)
 self.mk(core_ir.CoreExprKind.CFnRef{target:tgt,is_intrinsic:item.attrs.any(|a|a.name.name=="intrinsic"),is_lib:is_lib_item(item),is_pub_pkg:item.vis==ast.Vis.PubPkg},self.expr_ty(e),lo,hi)
 }
-_=>self.unit_lit
+_=>self.typed_lit(e)
 }
 }
 _=>self.unit_lit
@@ -1243,7 +1298,7 @@ self.mk_seq(items,core_ir.SeqKind.SPlain,types.Ty.TStr,lo,hi)
 }
 TupleLit(es)=>{
 var items:List[core_ir.CoreExpr]=[]
-let keep=self.has_flows or self.in_with>0
+let keep=self.need_vars()
 for x in es{
 let cx=self.lower_expr(x)
 if keep or not is_pure_lit(cx){ items.push(cx) }
@@ -1254,7 +1309,7 @@ self.mk_seq(items,kind,ty,lo,hi)
 }
 ListLit(es)=>{
 var items:List[core_ir.CoreExpr]=[]
-let keep=self.has_flows or self.in_with>0
+let keep=self.need_vars()
 for x in es{
 let cx=self.lower_expr(x)
 if keep or not is_pure_lit(cx){ items.push(cx) }
@@ -1267,7 +1322,7 @@ StructLit{ty:sty,fields}=>{
 let _=sty
 var items:List[core_ir.CoreExpr]=[]
 var fnames:List[Str]=[]
-let need_ty=self.has_invs or self.has_flows or self.in_with>0
+let need_ty=self.has_invs or self.need_vars()
 let ty=if need_ty{self.expr_ty(e)}else{types.Ty.TUnit}
 var struct_id=-1
 if self.has_flows{
@@ -1315,11 +1370,11 @@ let _=_touch_binop(op)
 let cl=self.lower_expr(lhs)
 let cr=self.lower_expr(rhs)
 // `fs + [f]` is a list of functions of its own, not one of its sides (E0488).
-if self.in_with==0 and not self.has_flows{
+if not self.need_vars(){
 if is_pure_lit(cl){ return cr }
 if is_pure_lit(cr){ return cl }
 }
-let ty=if self.in_with>0 or self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit}
+let ty=if self.need_vars(){self.expr_ty(e)}else{types.Ty.TUnit}
 self.mk_seq([cl,cr],core_ir.SeqKind.SPlain,ty,lo,hi)
 }
 Range{lo:rlo,hi:rhi,..}=>{
@@ -1340,7 +1395,20 @@ none=>{}
 }
 self.mk_seq(items,core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
 }
-Call{callee,args}=>self.lower_call(e,callee,args)
+Call{callee,args}=>{
+let call=self.lower_call(e,callee,args)
+let typed=match callee.kind{
+Index{..}=>true
+_=>false
+}
+if not typed{
+return call
+}
+match call.kind{
+CCall{target,args:cargs,mut_args,..}=>core_ir.CoreExpr{kind:core_ir.CoreExprKind.CCall{target:target,args:cargs,mut_args:mut_args,explicit:true},ty:call.ty,span:call.span}
+_=>call
+}
+}
 Index{base,args}=>{
 let cb=self.lower_expr(base)
 // An element of a list written in place is one of those written.
@@ -1368,11 +1436,19 @@ for a in args{
 let ca=self.lower_expr(a)
 if not is_pure_lit(ca){ cargs.push(ca) }
 }
-if is_pure_lit(cb)and cargs.is_empty(){
-return self.unit_lit
+if cargs.is_empty()or(cargs.len()==1 and is_constant(cb)){
+return self.typed_lit(e)
 }
 let ty=if self.need_vars(){self.expr_ty(e)}else{types.Ty.TUnit}
-if self.has_flows or self.has_lent{
+match cb.kind{
+// (`x.to[T]`: the brackets hold a type)
+CSeq{items,kind}=>match kind{
+SMethod=>return self.mk(core_ir.CoreExprKind.CSeq{items:items,kind:kind},ty,lo,hi)
+_=>{}
+}
+_=>{}
+}
+if self.need_vars(){
 return self.mk(core_ir.CoreExprKind.CSeq{items:cargs,kind:core_ir.SeqKind.SPlain},ty,lo,hi)
 }
 self.mk_seq(cargs,core_ir.SeqKind.SPlain,ty,lo,hi)
@@ -1430,14 +1506,17 @@ EnumKind(_)=>false
 }
 _=>false
 }
-if not is_struct_field{
-return self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
-}
 let cb=self.lower_expr(base)
+if not is_struct_field{
+if is_pure_lit(cb){
+return self.mk(core_ir.CoreExprKind.CLit,self.expr_ty(e),lo,hi)
+}
+return if self.need_vars(){self.mk(core_ir.CoreExprKind.CSeq{items:[cb],kind:core_ir.SeqKind.SMethod},self.expr_ty(e),lo,hi)}else{cb}
+}
 let ty=self.expr_ty(e)
-if self.has_flows or self.has_lent{
+if self.need_vars(){
 let items=if is_pure_lit(cb){[]}else{[cb]}
-return self.mk(core_ir.CoreExprKind.CSeq{items:items,kind:core_ir.SeqKind.SPlain},ty,lo,hi)
+return self.mk(core_ir.CoreExprKind.CSeq{items:items,kind:core_ir.SeqKind.SField},ty,lo,hi)
 }
 match ty{
 TFn(_,_,_)=>{
@@ -1450,7 +1529,7 @@ _=>cb
 TupleField{base,..}=>{
 let cb=self.lower_expr(base)
 let ty=self.expr_ty(e)
-if self.has_flows or self.has_lent{
+if self.need_vars(){
 let items=if is_pure_lit(cb){[]}else{[cb]}
 return self.mk(core_ir.CoreExprKind.CSeq{items:items,kind:core_ir.SeqKind.SPlain},ty,lo,hi)
 }
@@ -1462,7 +1541,14 @@ self.mk(core_ir.CoreExprKind.CSeq{items:items,kind:core_ir.SeqKind.SPlain},ty,lo
 _=>cb
 }
 }
-Try(inner)=>self.lower_expr(inner)
+Try(inner)=>{
+let ci=self.lower_expr(inner)
+// (the value of `x?` has a place and a type of its own: it may go into a function type that lists its effects)
+if not self.need_vars(){
+return ci
+}
+self.mk(core_ir.CoreExprKind.CSeq{items:if is_pure_lit(ci){[]}else{[ci]},kind:core_ir.SeqKind.SPlain},self.expr_ty(e),lo,hi)
+}
 If{cond,then,else_}=>{
 let ccond=self.lower_expr(cond)
 let cthen=self.lower_block(then)
@@ -1481,7 +1567,7 @@ match else_{
 some(el)=>items.push(self.lower_expr(el))
 none=>{}
 }
-let ty=if self.has_flows{self.expr_ty(e)}else{cthen.ty}
+let ty=self.expr_ty(e)
 self.mk_seq(items,core_ir.SeqKind.SBranch(1),ty,lo,hi)
 }
 Match{scrutinee,arms}=>{
@@ -1499,10 +1585,11 @@ push_flat(mut items,self.lower_expr(a.body))
 return self.mk_seq(items,core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
 }
 var prefix:List[core_ir.CoreExpr]=[]
-let cscrut=self.lower_expr(scrutinee)
-if not is_pure_lit(cscrut){ prefix.push(cscrut) }
+prefix.push(self.lower_expr(scrutinee))
 var bodies:List[core_ir.CoreExpr]=[]
+var locals:List[Int]=[]
 for a in arms{
+self.add_locals(a.pat,mut locals)
 self.lower_pat(a.pat,mut prefix)
 match a.guard{
 some(g)=>{
@@ -1516,8 +1603,7 @@ bodies.push(self.lower_expr(a.body))
 let nprefix=prefix.len()
 var items=prefix
 for bd in bodies{ items.push(bd) }
-let ty=if self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit}
-self.mk_seq(items,core_ir.SeqKind.SBranch(nprefix),ty,lo,hi)
+self.mk_seq(items,core_ir.SeqKind.SMatch(nprefix,locals),self.expr_ty(e),lo,hi)
 }
 For{pat,iter,body}=>{
 var items:List[core_ir.CoreExpr]=[]
@@ -1526,7 +1612,7 @@ if self.in_with>0 or not is_pure_lit(citer){ items.push(citer) }
 self.lower_pat(pat,mut items)
 let cbody=self.lower_block(body)
 if self.in_with>0 or not is_pure_lit(cbody){ items.push(cbody) }
-let kind=if self.in_with>0{core_ir.SeqKind.SFor}else{core_ir.SeqKind.SPlain}
+let kind=if self.in_with>0{core_ir.SeqKind.SFor(self.pat_locals(pat))}else{core_ir.SeqKind.SPlain}
 self.mk_seq(items,kind,types.Ty.TUnit,lo,hi)
 }
 While{cond,body}=>{
@@ -1539,9 +1625,8 @@ self.mk_seq(items,core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
 }
 Loop(b)=>{
 let cb=self.lower_block(b)
-if self.has_flows or self.in_with>0{
-let ty=if self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit}
-return self.mk(core_ir.CoreExprKind.CSeq{items:[cb],kind:core_ir.SeqKind.SLoop},ty,lo,hi)
+if self.need_vars(){
+return self.mk(core_ir.CoreExprKind.CSeq{items:[cb],kind:core_ir.SeqKind.SLoop},self.expr_ty(e),lo,hi)
 }
 cb
 }
@@ -1591,7 +1676,7 @@ Break(v)=>{
 match v{
 some(x)=>{
 let cx=self.lower_expr(x)
-if self.has_flows or self.in_with>0{
+if self.need_vars(){
 return self.mk(core_ir.CoreExprKind.CSeq{items:[cx],kind:core_ir.SeqKind.SBreak},types.Ty.TUnit,lo,hi)
 }
 cx
@@ -1607,7 +1692,7 @@ return self.lower_expr(inner)
 self.mk(core_ir.CoreExprKind.CComptime{body:self.lower_expr(inner)},types.Ty.TUnit,lo,hi)
 }
 Unsafe(b)=>{
-self.mk(core_ir.CoreExprKind.CUnsafe{body:self.lower_block(b)},if self.has_flows{self.expr_ty(e)}else{types.Ty.TUnit},lo,hi)
+self.mk(core_ir.CoreExprKind.CUnsafe{body:self.lower_block(b)},if self.need_vars(){self.expr_ty(e)}else{types.Ty.TUnit},lo,hi)
 }
 With{name,value,body}=>{
 self.n_withs+=1
@@ -1640,13 +1725,23 @@ self.mk(core_ir.CoreExprKind.CWith{handler:handler,setup:setup,body:cbody},if se
 }
 }
 
+// An expression outside every body (a contract, a constant, an invariant).
+fn lower_alone(mut self,e:ast.Expr)->core_ir.CoreExpr{
+self.has_flows=has_in_range(self.flow_los,e.span.lo,e.span.hi)
+self.has_lent=has_in_range(self.lent_los,e.span.lo,e.span.hi)
+let c=self.lower_expr(e)
+self.has_flows=false
+self.has_lent=false
+c
+}
+
 fn lower_fn_decl(mut self,item_idx:Int,item:ast.Item,decl:ast.FnDecl,kind:core_ir.FnKind,key:Str,is_pub:Bool,is_trait_impl:Bool,attrs:List[ast.Attr]){
 var contracts:List[core_ir.CoreExpr]=[]
 for req in decl.reqs{
-contracts.push(self.lower_expr(req))
+contracts.push(self.lower_alone(req))
 }
 for ens in decl.ens{
-contracts.push(self.lower_expr(ens.cond))
+contracts.push(self.lower_alone(ens.cond))
 }
 let b=match decl.body{
 some(x)=>x
@@ -1730,7 +1825,7 @@ var fhp=false
 for p in decl.params{
 let lid=self.local_id_of_ident(p.name)
 let pty=if lid>=0 and lid<self.ck.local_types.len(){self.ck.local_types[lid]}else{types.Ty.TError}
-if ty_is_fn_or_param(pty){ fhp=true }
+if ty_is_fn_or_param(pty)or types.is_own_arg(pty)or types.is_mut_arg(pty)or ty_holds_fn(pty,0,self.fn_least)or ty_holds_handle(pty,0,self.ck.cx){ fhp=true }
 params.push((lid,pty))
 }
 let is_naked=self.has_naked and self.ck.cx.naked_spans.any(|s|b.span.lo>=s.0 and b.span.hi<=s.1)
@@ -1744,7 +1839,8 @@ self.ret_los.push(-1)
 }
 }
 self.fn_has_fn_param=fhp
-self.has_flows=has_in_range(self.flow_los,b.span.lo,b.span.hi)
+// (a closure that the function returns is held to the list of the return type, and so are the values it calls: they need their types)
+self.has_flows=has_in_range(self.flow_los,b.span.lo,b.span.hi)or not ret_effects.is_empty()
 self.has_lent=has_in_range(self.lent_los,b.span.lo,b.span.hi)
 let cbody=self.lower_block(b)
 self.has_flows=false
@@ -1782,11 +1878,7 @@ in_root_file:item.span.lo<self.limit,
 }
 
 fn lower_const_decl(mut self,key:Str,item:ast.Item,c:ast.ConstDecl){
-self.has_flows=has_in_range(self.flow_los,c.value.span.lo,c.value.span.hi)
-self.has_lent=has_in_range(self.lent_los,c.value.span.lo,c.value.span.hi)
-let cval=self.lower_expr(c.value)
-self.has_flows=false
-self.has_lent=false
+let cval=self.lower_alone(c.value)
 self.fns.push(core_ir.CoreFn{
 key:key,
 name:c.name.name,
@@ -1838,7 +1930,7 @@ if not st.invariants.is_empty(){
 self.n_invariants+=1
 var inv_exprs:List[core_ir.CoreExpr]=[]
 for inv in st.invariants{
-inv_exprs.push(self.lower_expr(inv))
+inv_exprs.push(self.lower_alone(inv))
 }
 let body=self.mk_seq(inv_exprs,core_ir.SeqKind.SPlain,types.Ty.TBool,item.span.lo,item.span.hi)
 self.fns.push(core_ir.CoreFn{
@@ -1975,23 +2067,50 @@ _=>{}
 out.to_list()
 }
 
-fn ty_holds_fn(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
+// Whether a value of type `t`, `depth` levels into another, may hold a function value: a type parameter does not (a closure written in a body is never of a
+// parameter's type), a `dyn` and a type that is not known may, and so may what is nested deeper than four levels. `least` has the answer for the structs and
+// enums one level further in: the least depth at which it is yes.
+fn ty_holds_fn(t:types.Ty,depth:Int,least:List[Int])->Bool{
 if depth>4{ return true }
 match t{
-TFn(_,_,_)=>true
-TTuple(xs)=>xs.any(|x|ty_holds_fn(cx,x,depth+1))
-TBuiltin(_,xs)=>xs.any(|x|ty_holds_fn(cx,x,depth+1))
-TAdt(i,xs)=>xs.any(|x|ty_holds_fn(cx,x,depth+1))or ty_adt_holds_fn(cx,i,depth+1)
+TFn(_,_,_)|TDyn(_)|TVar(_)|TError=>true
+TTuple(xs)=>xs.any(|x|ty_holds_fn(x,depth+1,least))
+TBuiltin(_,xs)=>xs.any(|x|ty_holds_fn(x,depth+1,least))
+TAdt(i,xs)=>depth>=least[i]or xs.any(|x|ty_holds_fn(x,depth+1,least))
 _=>false
 }
 }
 
-fn ty_adt_holds_fn(cx:tyctx.Cx,id:Int,depth:Int)->Bool{
-if depth>4{ return true }
-match cx.adts[id].kind{
-StructKind(fields)=>fields.any(|f|ty_holds_fn(cx,f.ty,depth+1))
-EnumKind(vs)=>vs.any(|v|v.fields.any(|f|ty_holds_fn(cx,f.ty,depth+1)))
+// Whether a value of type `t` is, or holds, the handle of a task or a thread.
+fn ty_holds_handle(t:types.Ty,depth:Int,cx:tyctx.Cx)->Bool{
+if depth>3{ return false }
+match t{
+TAdt(i,xs)=>is_handle_name(cx.adts[i].name)or xs.any(|x|ty_holds_handle(x,depth+1,cx))
+TBuiltin(_,xs)=>xs.any(|x|ty_holds_handle(x,depth+1,cx))
+TTuple(xs)=>xs.any(|x|ty_holds_handle(x,depth+1,cx))
+_=>false
 }
+}
+
+fn is_handle_name(n:Str)->Bool{
+n=="task.Handle"or n=="task.Thread"or n=="task.Job"or n=="task.FailHandle"
+}
+
+// For each struct and enum the least depth of nesting at which a value of it may hold a function value (5 when it does not at depths 0 to 4).
+fn fn_depths(cx:tyctx.Cx)->List[Int]{
+var least=cx.adts.map(|_a|5)
+for k in 0..5{
+let d=4-k
+let deeper=least
+for i in 0..cx.adts.len(){
+let holds=match cx.adts[i].kind{
+StructKind(fields)=>fields.any(|f|ty_holds_fn(f.ty,d+1,deeper))
+EnumKind(vs)=>vs.any(|v|v.fields.any(|f|ty_holds_fn(f.ty,d+1,deeper)))
+}
+if holds{ least[i]=d }
+}
+}
+least
 }
 
 /// Lower the checked module (`ck`, `nuser` items, root text byte `limit`, and optional package capability grants)
@@ -2074,19 +2193,30 @@ continue
 }
 match im.trait_{
 some(tn)=>{
-if tn=="Scope"{
-continue
-}
 match ck.cx.traits.get(tn){
 some(td)=>{
 for m in im.methods{
+// `exit` of `Scope` is the one exception: `with value { }` is `value.exit()` written out, on a value whose type the program names, so the effects of
+// the impl's `exit` are the ones the call shows; a call through the trait itself is E0524 where it is made.
+if tn=="Scope"and m.name=="exit"{
+continue
+}
 for tm in td.methods{
 if tm.sig.name==m.name{
+// (no call of `exit_err` is written: the `with` shows what `exit` performs)
+var allowed=tm.sig.effects
+if tn=="Scope"and m.name=="exit_err"{
+for x in im.methods{
+if x.name=="exit"{
+allowed=x.effects
+}
+}
+}
 trait_checks.push(core_ir.TraitImplCheck{
 trait_name:tn,
 method:m.name,
 impl_effects:m.effects,
-trait_effects:tm.sig.effects,
+trait_effects:allowed,
 span:core_ir.span(m.lo,m.hi),
 })
 }
@@ -2112,6 +2242,7 @@ lent_los.push(k/4294967296)
 }
 lent_los=lent_los.sorted()
 
+let yes=fn_depths(ck.cx)
 var low=Lowerer{
 ck:ck,
 nuser:nuser,
@@ -2142,6 +2273,7 @@ adt_fields:Map.new(),
 ret_los:[],
 in_with:0,
 fn_has_fn_param:false,
+fn_least:yes,
 unit_lit:core_ir.unit(0,0),
 n_exprs:0,
 n_calls_fn:0,
@@ -2161,7 +2293,7 @@ low.lower_item(i,ck.cx.items[i])
 }
 
 var handle_adts:Set[Int]=Set.new()
-var fn_adts:Set[Int]=Set.new()
+var fn_adts:Map[Int,Int]=Map.new()
 var carried:Map[Int,List[Str]]=Map.new()
 var lent_methods:Set[Str]=Set.new()
 if low.n_withs>0{
@@ -2184,11 +2316,11 @@ for i in 0..ck.cx.adts.len(){
 let inside=carried_by(ck.cx,i)
 if not inside.is_empty(){ carried.insert(i,inside) }
 let n=ck.cx.adts[i].name
-if n=="task.Handle"or n=="task.Thread"or n=="task.Job"or n=="task.FailHandle"{
+if is_handle_name(n){
 handle_adts.insert(i)
 }
-if ty_adt_holds_fn(ck.cx,i,0){
-fn_adts.insert(i)
+if yes[i]<5{
+let _=fn_adts.insert(i,yes[i])
 }
 }
 }
