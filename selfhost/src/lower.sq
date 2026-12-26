@@ -28,6 +28,7 @@ use pkg.lexer
 use pkg.nakedasm
 use pkg.noalloc
 use pkg.opt
+use pkg.ptrpass
 use pkg.parser
 use pkg.polyrec
 use pkg.reflneeds
@@ -233,6 +234,8 @@ pub prove_all:Bool
 pub skip_tests:Bool
 // A build for the simulation: `racepoints.sq` puts places between the cell operations.
 cell_points:Bool
+// `--check-ptr`: the functions of `std.ptrcheck` are lowered too.
+check_ptr:Bool
 // The closures that must be `!noalloc` (where their bodies start): marked like the functions that say it.
 pub noalloc_closures:List[Int]
 // The deferred expressions a cancel skips (W0026), by where they start (`coro.strip_pads`).
@@ -406,7 +409,7 @@ Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),va
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],naked_item:-1,tests_itself:false,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),show_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],checks:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,many_name:"",inst_counts:Map.new(),no_simd:false,proved:Map.new(),built:Map.new(),invs:contracts.invariants_of(ck),os_windows:false,os_macos:false,os_linux:false,hosted:false,cover_all:false,prove_all:false,skip_tests:false,cell_points:false,noalloc_closures:[],skipped:[],pads:false,saw_defer:false,src:"",parts:[],nl:[],nl_done:false,cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
+Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],naked_item:-1,tests_itself:false,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),show_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],checks:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,many_name:"",inst_counts:Map.new(),no_simd:false,proved:Map.new(),built:Map.new(),invs:contracts.invariants_of(ck),os_windows:false,os_macos:false,os_linux:false,hosted:false,cover_all:false,prove_all:false,skip_tests:false,cell_points:false,check_ptr:false,noalloc_closures:[],skipped:[],pads:false,saw_defer:false,src:"",parts:[],nl:[],nl_done:false,cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
 }
 // Expressions nested in `e`, pre-order (`ast.walk`).
 fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
@@ -5295,6 +5298,13 @@ self.term(sir.Term.TUnreachable)
 return self.unit()
 }
 // The counter of `secret.reveal` (9.516): one word of a memo table, read and written like those of the coverage and fuzzing runtimes.
+// The words and the lock of `std.ptrcheck` (`--check-ptr`): a memo table of its own, kept when threads run.
+if name=="ptrcheck.sys_area"{
+return self.emit(sir.Inst.IBuiltin("memo.table.9000004.48",[]),t)
+}
+if name=="ptrcheck.sys_xadd"{
+return self.emit(sir.Inst.IBuiltin("memo.xadd",vals),t)
+}
 if name=="secret.sys_area"{
 return self.emit(sir.Inst.IBuiltin("memo.table.9000000.8",[]),t)
 }
@@ -8381,6 +8391,21 @@ _=>{}
 if run_main>=0{
 let _r=self.request(FnRef.FItem(run_main),Map.new())
 }
+// What `--check-ptr` calls before the raw pointer operations (`ptrpass.sq`).
+if self.check_ptr{
+for i in 0..n{
+match self.ck.cx.items[i].kind{
+Fn(f)=>{
+// Every function of it but its intrinsics. (Its names are not written here: `stdroots.sq` would take them for library
+// functions to keep in every program.)
+if f.name.name.starts_with("ptrcheck.")and f.body.is_some(){
+let _c=self.request(FnRef.FItem(i),Map.new())
+}
+}
+_=>{}
+}
+}
+}
 // The place `--sim-race` puts between the cell operations of the program (`racepoints.sq`), in a build for the simulation.
 if self.cell_points{
 for i in 0..n{
@@ -9225,6 +9250,12 @@ user=b.0
 src=b.1
 fuzz_names=b.2
 }
+// `--check-ptr`: the checks of raw pointer operations.
+if passes&opt.CHECKPTR!=0{
+let b=ptrpass.apply(user,src)
+user=b.0
+src=b.1
+}
 // `siq test --coverage --native`: the driver that runs one `test` block.
 var cover_names:List[Str]=[]
 if passes&opt.COVN!=0{
@@ -9327,6 +9358,7 @@ lw.hosted=passes&opt.HOSTED!=0
 lw.cover_all=passes&opt.COVER!=0
 lw.skip_tests=passes&opt.NOTEST!=0
 lw.cell_points=passes&opt.SIM!=0
+lw.check_ptr=passes&opt.CHECKPTR!=0
 lw.noalloc_closures=c.bounded
 if passes&opt.KEEPC==0{
 lw.proved=contracts.proved_set(c.contracts)
@@ -9387,6 +9419,13 @@ return err(diag.sorted(mine))
 }
 tm.lap(timing.COMPTIME)
 let pre_opt=funcs
+// Before the optimizer, so that no access is taken out or merged before it is checked; after `pre_opt`, which `!noalloc` is proved on.
+if passes&opt.CHECKPTR!=0{
+match ptrpass.insert(lw.ck.cx,own funcs){
+ok(checked)=>funcs=checked
+err(msg)=>return err([diag.error("E0209",0,0,msg)])
+}
+}
 // Not before the proofs above and below: the call allocates, and only a build for the simulation has it.
 if lw.cell_points{
 funcs=racepoints.insert(own funcs,parts)

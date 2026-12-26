@@ -111,7 +111,7 @@ What a program means: numbered rules with stable IDs. Covers tasks 9.467 (prose 
 ## 12. Unsafe, foreign code and what memory safety rests on
 
 - **U1** Raw memory (`Ptr`, `asm`, volatile) needs `unsafe { }` or an `!unsafe` function, and the effect shows in every `pub` signature above it; `extern` calls also need `!ffi`. `diag/e0441_unsafe.sq`, `volatile.rs::volatile_accesses_are_unsafe_effects`.
-- **U2** Inside unsafe code the program must keep the rules itself. A read or write out of range and a use after `free` trap on the interpreter and are **undefined in a native build**. `std.rs::raw_memory_errors_trap`. A wrong `extern` declaration or `asm` is undefined too.
+- **U2** Inside unsafe code the program must keep the rules itself. A read or write out of range and a use after `free` trap on the interpreter and are **undefined in a native build** (but see U4). `std.rs::raw_memory_errors_trap`. A wrong `extern` declaration or `asm` is undefined too.
 - **U2b** Text crosses to C whole or not at all: `s.to_c()` and `s.to_utf16_c()` trap on a NUL inside the text, where C would end it, and `Str.from_c(p)` traps on bytes that are not UTF-8, on the interpreter and natively. `Bytes.to_c`, `Bytes.from_c` and `Bytes.text_lossy` are the ways to say otherwise. `ffi.open`, `Lib.symbol` and `mmap.map` of a name with a NUL are an error or `none`. `c_text.rs`.
 - **U3** Safe code (no `!unsafe`, no `!ffi`) is meant to have no undefined behaviour. That claim rests on the parts below. Each is trusted, not proved.
 
@@ -120,7 +120,7 @@ What a program means: numbered rules with stable IDs. Covers tasks 9.467 (prose 
 | Reference counts, moves | a value is released exactly once, after its last use | `rc.sq` (`insert`, `builtin_consumes`, `borrowed_loads`), `ownership.sq` (`check`) | `rc.rs::unused_values_and_tuples_are_released`, `--check-leaks`, `verify.rs::broken_sir_is_caught` |
 | In-place change | a value is changed in place only when it has one owner | `rc.sq`, the runtime's uniqueness test | `rc.rs::a_helper_that_changes_a_copy_leaves_every_other_holder_as_it_was`, `siq run --always-copy` in `fuzz_diff.rs` |
 | Bounds and overflow checks | a check is removed only when proved redundant | inserted by `lower.sq` (`check_index`) and the code generators, removed by the optimizer (`opt*.sq`) and the prover (`contracts.sq`) | `opt.rs::folding_never_removes_a_trap`, `contracts.rs`, `diff.rs` |
-| `Ptr`, `asm`, volatile | the pointer is valid and in range, the text of `asm` is right | the writer of the unsafe code (U2); checks only in `interp.sq` | `std.rs::raw_memory_errors_trap` (interpreter); none natively |
+| `Ptr`, `asm`, volatile | the pointer is valid and in range, the text of `asm` is right | the writer of the unsafe code (U2); checks in `interp.sq`, natively only with `--check-ptr` (U4) | `std.rs::raw_memory_errors_trap` (interpreter), `check_ptr.rs` |
 | `Shared` | the value is moved in and out under the lock; the caller keeps no unshared reference to what it put in | `compiler/std/core.sq` (`Shared`), `rc.sq` | `contain.rs::the_supervised_rows_say_what_the_interpreter_says`, `send_closures.rs`; no test isolates the invariant |
 | `Atomic` | sequentially consistent | the code generators | `litmus.rs::an_atomic_litmus_test_never_shows_a_forbidden_outcome` |
 | `Send` | no unshared mutable object is reachable from two threads | `ownership.sq` (`check`), the share functions of `codegen.sq` (`share_label`) | `send_closures.rs`, `diag/e0466_send_depth.sq` |
@@ -131,6 +131,8 @@ What a program means: numbered rules with stable IDs. Covers tasks 9.467 (prose 
 | The compiler itself | the code it emits means what this document says | `selfhost/src` | `diff.rs`, `regcheck.rs::corpus_has_no_findings`, `docs/verification.md` |
 
 `Ref`, `Weak`, `Arena` and `Pool` are reserved names with no values, so nothing rests on them. Still open from 9.146: a script that lists every `!unsafe` function of `compiler/std` and fails when one has no entry.
+
+- **U4** `siq build --check-ptr` and `siq test --native --check-ptr` (x86-64 Windows and Linux) check the raw pointers of a native build: a read or write through an address below 65536, of a freed block, or past the end of (or just before) a block of `Ptr.alloc` or `Str.to_c`, a free of anything but the start of such a block, and a second free, all trap (status 101). What C code and `asm` do is not looked at, and other memory the runtime did not give is let through: the check finds errors, it is not a proof that there are none (an address far enough past a block may be another block's). A freed block is kept until those kept take 256 MiB. Under `test --native` the native trap is the test's result, and a `prop`, `fuzz` or `@snapshot` test runs on the interpreter as before. Refused with `--check-leaks`, `--sim` and interrupt handlers. A build without the flag is the same bytes as if the flag did not exist. `check_ptr.rs`.
 
 ## 13. Open points
 

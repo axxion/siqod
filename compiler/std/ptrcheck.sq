@@ -1,0 +1,252 @@
+// The runtime of `siq build --check-ptr` and `siq test --native --check-ptr` (`siq topic ffi`). The compiler puts a call of these before each
+// raw pointer operation of a program (`ptrpass.sq`); nothing here is for a program to call, and nothing here is checked itself.
+//
+// Each block of `Ptr.alloc` (and of `to_c`) is made with a guard zone on each side: `[link | size | user bytes, to a multiple of
+// 8 | guard]`, the user bytes 16 in. A shadow byte for each 8 bytes of memory says what may be read and written: 0 all of it (also the
+// memory this module never saw), 1 to 7 only that many, else none. A freed block is kept, poisoned, until the blocks kept take more than
+// `QUARANTINE` bytes, and only then handed back to the allocator.
+@intrinsic
+pub(pkg) fn sys_area()->Int
+/// `[at] += n` as one atomic step; the value before.
+@intrinsic
+pub(pkg) fn sys_xadd(at:Int,n:Int)->Int
+const QUARANTINE=268435456
+const MAX_BYTES=140737488355328
+const LOW=65536
+// Shadow codes of memory that may not be touched.
+const LEFT=250
+const HEAD=241
+const RIGHT=251
+const FREED=253
+// The words of the area: the lock (of the allocations and frees only), the first table, the quarantine (oldest, newest, bytes).
+const LOCK=0
+const TABLE=16
+const OLDEST=24
+const NEWEST=32
+const KEPT=40
+// Volatile reads: `access` reads the shadow without the lock (each block has its own shadow bytes, and a table is zeroed before it is named).
+fn word(at:Int)->Int!unsafe{
+unsafe{
+let p:Ptr[Int]=Ptr.from_addr(at.to[U64]())
+p.read_volatile()
+}
+}
+fn set_word(at:Int,v:Int)!unsafe{
+unsafe{
+let p:Ptr[Int]=Ptr.from_addr(at.to[U64]())
+p.write(v)
+}
+}
+fn byte(at:Int)->Int!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(at.to[U64]())
+p.read_volatile().to[Int]()
+}
+}
+fn set_byte(at:Int,v:Int)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(at.to[U64]())
+p.write(v.to[U8]())
+}
+}
+fn raw_alloc(n:Int)->Int!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.alloc(n)
+p.addr().to[Int]()
+}
+}
+fn raw_free(at:Int)!unsafe{
+unsafe{
+let p:Ptr[U8]=Ptr.from_addr(at.to[U64]())
+p.free()
+}
+}
+// Not a queue: with more threads than cores, a lock handed on in turn waits for each thread to be scheduled again.
+fn lock(){
+let at=ptrcheck.sys_area()+ptrcheck.LOCK
+while ptrcheck.sys_xadd(at,1)!=0{
+let _back=ptrcheck.sys_xadd(at,-1)
+while ptrcheck.sys_xadd(at,0)!=0{
+}
+}
+}
+fn unlock(){
+let _was=ptrcheck.sys_xadd(ptrcheck.sys_area()+ptrcheck.LOCK,-1)
+}
+// The shadow byte of the 8 bytes at `at` (0 where none was ever written).
+fn shadow(at:Int)->Int!unsafe{
+let top=ptrcheck.word(ptrcheck.sys_area()+ptrcheck.TABLE)
+if top==0{
+return 0
+}
+let mid=ptrcheck.word(top+((at>>30)&131071)*8)
+if mid==0{
+return 0
+}
+let leaf=ptrcheck.word(mid+((at>>16)&16383)*8)
+if leaf==0{
+return 0
+}
+ptrcheck.byte(leaf+((at>>3)&8191))
+}
+// The table that the word at `slot` names, made (`bytes` zeroed bytes) when it names none.
+fn table_at(slot:Int,bytes:Int)->Int!unsafe{
+var t=ptrcheck.word(slot)
+if t==0{
+t=ptrcheck.raw_alloc(bytes)
+ptrcheck.set_word(slot,t)
+}
+t
+}
+fn set_shadow(at:Int,code:Int)!unsafe{
+let top=ptrcheck.table_at(ptrcheck.sys_area()+ptrcheck.TABLE,131072*8)
+let mid=ptrcheck.table_at(top+((at>>30)&131071)*8,16384*8)
+let leaf=ptrcheck.table_at(mid+((at>>16)&16383)*8,8192)
+ptrcheck.set_byte(leaf+((at>>3)&8191),code)
+}
+// The shadow of the 8-byte units from `from` (a multiple of 8) up to `to`.
+fn mark(from:Int,to:Int,code:Int)!unsafe{
+var at=from
+while at<to{
+ptrcheck.set_shadow(at,code)
+at+=8
+}
+}
+// The bytes a block of `n` user bytes takes.
+fn total(n:Int)->Int{
+(n+7)/8*8+32
+}
+/// `Ptr.alloc(count)` of values of `size` bytes: the address of the user bytes.
+pub(pkg) fn alloc(count:Int,size:Int)->U64!unsafe{
+if count<0{
+panic("cannot allocate a negative number of values")
+}
+if size>0 and count>ptrcheck.MAX_BYTES/size{
+panic("out of memory")
+}
+let n=count*size
+let all=ptrcheck.total(n)
+ptrcheck.lock()
+let base=ptrcheck.raw_alloc(all)
+let user=base+16
+ptrcheck.set_word(base+8,n)
+ptrcheck.mark(base,base+8,ptrcheck.LEFT)
+ptrcheck.mark(base+8,user,ptrcheck.HEAD)
+ptrcheck.mark(user,user+n/8*8,0)
+var after=user+n/8*8
+if n%8!=0{
+ptrcheck.set_shadow(after,n%8)
+after+=8
+}
+ptrcheck.mark(after,base+all,ptrcheck.RIGHT)
+ptrcheck.unlock()
+user.to[U64]()
+}
+/// `Ptr.free`: the block is poisoned and kept; a null pointer is nothing, as without the checks.
+pub(pkg) fn free(addr:U64)!unsafe{
+let user=addr.to[Int]()
+if user==0{
+return
+}
+var why=0
+ptrcheck.lock()
+let s=if user>=ptrcheck.LOW and user%8==0{ptrcheck.shadow(user-8)}else{0}
+if s==ptrcheck.FREED{
+why=1
+}else if s!=ptrcheck.HEAD{
+why=2
+}else{
+ptrcheck.keep(user-16)
+}
+ptrcheck.unlock()
+if why==1{
+panic("check-ptr: double free")
+}
+if why==2{
+panic("check-ptr: free of memory that `Ptr.alloc` did not give (or of a pointer into a block)")
+}
+}
+// Poisons the block at `base` and puts it in the quarantine, handing the oldest back while it holds too much.
+fn keep(base:Int)!unsafe{
+let area=ptrcheck.sys_area()
+let all=ptrcheck.total(ptrcheck.word(base+8))
+ptrcheck.mark(base,base+all,ptrcheck.FREED)
+ptrcheck.set_word(base,0)
+let newest=ptrcheck.word(area+ptrcheck.NEWEST)
+if newest==0{
+ptrcheck.set_word(area+ptrcheck.OLDEST,base)
+}else{
+ptrcheck.set_word(newest,base)
+}
+ptrcheck.set_word(area+ptrcheck.NEWEST,base)
+var kept=ptrcheck.word(area+ptrcheck.KEPT)+all
+while kept>ptrcheck.QUARANTINE{
+let old=ptrcheck.word(area+ptrcheck.OLDEST)
+if old==0{
+break
+}
+let next=ptrcheck.word(old)
+let gone=ptrcheck.total(ptrcheck.word(old+8))
+ptrcheck.mark(old,old+gone,0)
+ptrcheck.raw_free(old)
+ptrcheck.set_word(area+ptrcheck.OLDEST,next)
+if next==0{
+ptrcheck.set_word(area+ptrcheck.NEWEST,0)
+}
+kept-=gone
+}
+ptrcheck.set_word(area+ptrcheck.KEPT,kept)
+}
+/// A read (`write` 0) or a write (1) of `size` bytes at `addr`.
+pub(pkg) fn access(addr:U64,size:Int,write:Int)!unsafe{
+let at=addr.to[Int]()
+let what=if write==0{"read"}else{"write"}
+if at>=0 and at<ptrcheck.LOW{
+panic("check-ptr: {what} of {size} bytes through a null or low address")
+}
+if at<0 or at>=ptrcheck.MAX_BYTES{
+return
+}
+var why=0
+var x=at
+let end=at+size
+while x<end and why==0{
+let s=ptrcheck.shadow(x)
+let unit=x-x%8
+if s==ptrcheck.FREED{
+why=1
+}else if s>=8{
+why=2
+}else if s!=0 and(if end<unit+8{end}else{unit+8})-unit>s{
+why=2
+}
+x=unit+8
+}
+if why==1{
+panic("check-ptr: {what} of {size} bytes of freed memory (use after free)")
+}
+if why==2{
+panic("check-ptr: {what} of {size} bytes outside the block it starts in (guard zone)")
+}
+}
+/// The bytes `from_c(p)` reads, up to and with its NUL.
+pub(pkg) fn cstr(addr:U64)!unsafe{
+var at=addr.to[Int]()
+while true{
+ptrcheck.access(at.to[U64](),1,0)
+if ptrcheck.byte(at)==0{
+break
+}
+at+=1
+}
+}
+/// `to_c` of a `Str` or of `Bytes`: a tracked copy of the bytes and a NUL.
+pub(pkg) fn to_c(b:Bytes)->U64!unsafe{
+let n=b.len()
+let user=ptrcheck.alloc(n+1,1)
+let at=user.to[Int]()
+for i in 0..n{
+ptrcheck.set_byte(at+i,b[i])
+}
+user
+}
