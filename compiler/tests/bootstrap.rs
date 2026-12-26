@@ -11,16 +11,6 @@ use std::process::Command;
 
 const TARGETS: [&str; 4] = ["windows", "linux", "linux-arm64", "macos"];
 
-fn host() -> &'static str {
-    if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    }
-}
-
 fn ext(target: &str) -> &'static str {
     if target == "windows" { ".exe" } else { "" }
 }
@@ -57,7 +47,7 @@ fn stage2(target: &str) -> PathBuf {
 /// must be the same bytes for each. The targets are built at the same time.
 #[test]
 fn the_compiler_compiles_itself_and_the_result_compiles_itself_to_the_same_bytes() {
-    let compiler = stage2(host());
+    let compiler = stage2(common::host_target());
     let dir = common::scratch("stage3");
     common::parallel(&TARGETS, |target| {
         let stage3 = dir.join(format!("stage3-{target}{}", ext(target)));
@@ -91,6 +81,6 @@ fn the_bootstrap_script_builds_siq_from_a_seed() {
     assert!(text.contains("stage 2 = stage 3"), "{text}");
     assert_eq!(text.lines().filter(|l| l.starts_with("stage ") && l.contains(": ")).count(), 3, "{text}");
     let installed = install.join(if cfg!(windows) { "siq.exe" } else { "siq" });
-    assert!(std::fs::read(&installed).unwrap() == std::fs::read(stage2(host())).unwrap(), "the installed compiler is not stage 2");
+    assert!(std::fs::read(&installed).unwrap() == std::fs::read(stage2(common::host_target())).unwrap(), "the installed compiler is not stage 2");
     let _ = std::fs::remove_dir_all(&install);
 }
