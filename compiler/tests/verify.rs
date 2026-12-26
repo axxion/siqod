@@ -29,13 +29,20 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every program of the repository that may compile: examples and the test programs (not the diagnostics tests, which are
-/// broken on purpose; a program that does not check is skipped below).
+/// Every program of the repository that may compile: examples, the test programs that show what a pass must keep, and every program of the
+/// tests that waits or leaves something behind (`task`, `net`, `with`, `defer`): what a cancel does to a function is written by the last
+/// pass, and it was wrong once in programs that nobody verified. A program that does not check is skipped below.
 fn programs() -> Vec<PathBuf> {
     let mut files = vec![];
     for dir in ["../examples", "tests/opt", "tests/opt_traps", "tests/heap", "tests/lib", "tests/comptime", "tests/slow", "tests/cli/run", "tests/png", "tests/embed"] {
         sources(&root().join(dir), &mut files);
     }
+    let mut others = vec![];
+    sources(&root().join("tests"), &mut others);
+    let waits = |f: &PathBuf| std::fs::read_to_string(f).is_ok_and(|t| ["std.task", "std.net", "std.http", "std.ws", "with ", "defer "].iter().any(|w| t.contains(w)));
+    files.extend(others.into_iter().filter(|f| waits(f)));
+    files.sort();
+    files.dedup();
     files
 }
 
@@ -43,8 +50,10 @@ fn programs() -> Vec<PathBuf> {
 fn every_program_of_the_repository_is_sound_after_every_pass() {
     let files = programs();
     let results = parallel(&files, |f| {
-        let dir = f.parent().unwrap().to_path_buf();
-        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        // A module of a package is read from where the package is.
+        let own = f.parent().unwrap();
+        let dir = own.ancestors().take_while(|d| *d != root()).find(|d| d.join("siq.toml").exists()).unwrap_or(own).to_path_buf();
+        let name = f.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/");
         let o = siq_in(&dir, &["sir", &name, "--verify"]);
         (f.clone(), o.status, format!("{}{}", o.stdout, o.stderr))
     });
@@ -59,7 +68,7 @@ fn every_program_of_the_repository_is_sound_after_every_pass() {
         // Anything else is a program that does not compile (on purpose: `error.sq`) and has no SIR.
     }
     assert!(broken.is_empty(), "the verifier found unsound SIR:\n{}", broken.join("\n"));
-    assert!(verified >= 150, "only {verified} programs were verified");
+    assert!(verified >= 700, "only {verified} programs were verified");
 }
 
 #[test]
@@ -73,7 +82,7 @@ fn the_compiler_is_sound_after_every_pass_when_it_builds_itself() {
 }
 
 /// The kinds of damage the mutants make; each must be caught on some program of the set below.
-const KINDS: [&str; 20] = [
+const KINDS: [&str; 24] = [
     "no-terminator",
     "jump-out-of-range",
     "jump-arg-count",
@@ -81,6 +90,10 @@ const KINDS: [&str; 20] = [
     "binop-type",
     "use-before-def",
     "use-not-dominated",
+    "defined-twice",
+    "never-defined",
+    "frame-defined-twice",
+    "frame-never-defined",
     "call-arity",
     "call-bad-target",
     "return-type",
@@ -98,7 +111,7 @@ const KINDS: [&str; 20] = [
 
 #[test]
 fn broken_sir_is_caught() {
-    let set = ["../examples/shapes.sq", "../examples/users.sq", "tests/lib/buf.sq", "tests/heap/linked_list.sq", "tests/heap/mut_field_updates.sq", "tests/heap/enum_in_struct.sq", "tests/heap/tuple_recursion.sq", "tests/heap/closure_env.sq"];
+    let set = ["../examples/shapes.sq", "../examples/users.sq", "tests/lib/buf.sq", "tests/heap/linked_list.sq", "tests/heap/mut_field_updates.sq", "tests/heap/enum_in_struct.sq", "tests/heap/tuple_recursion.sq", "tests/heap/closure_env.sq", "tests/cancel/after_pad.sq", "tests/cancel/endless.sq"];
     let files: Vec<PathBuf> = set.iter().map(|p| root().join(p)).collect();
     let results = parallel(&files, |f| {
         let dir = f.parent().unwrap().to_path_buf();

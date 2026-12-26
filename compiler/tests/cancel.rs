@@ -1,6 +1,6 @@
 //! 9.272, cancellation and deadlines in `std.task`: `task.scope_fail_fast` (the first failure of a task cancels the others, the scope answers it), `task.with_deadline`
 //! (the result or `TimedOut` by the clock of the scheduler, the virtual one under `--sim`), `net.Group` (the connections a cancelled task would leave open). `tests/cancel/`:
-//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `after_pad.sq` waits after the end of a `with`; `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
+//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `after_pad.sq` waits after the end of a `with`; `endless.sq` waits in loops without an end; `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
 //! cancelled task, or one that ends, closes what a `defer` closes on a cancel (9.344) and else nothing); `fanout.sq` runs on every backend.
 
 mod common;
@@ -133,6 +133,29 @@ fn a_wait_after_the_end_of_a_with_goes_on_with_every_value() {
             let o = common::run_limited(c, 60);
             assert_eq!((o.status, lf(&o.stdout).as_str(), o.stderr.as_str()), (0, want.as_str(), ""), "native, {flags:?}, {threads} threads");
         }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}
+
+/// A task that waits in a loop without an end kept nothing of what it was given once it had used it for the last time in its text, so a cancel
+/// left that behind; of two `defer`s that wait beside each other a cancel skipped the later one and started the other; the value of the last
+/// line of a function without a result was never released.
+#[test]
+fn a_cancel_releases_a_loop_without_an_end_and_starts_no_defer_that_waits() {
+    let want = expected("endless");
+    let scratch = common::scratch("cancel-endless");
+    std::fs::write(scratch.join("endless.sq"), program("endless")).unwrap();
+    for flags in [&["run", "endless.sq"][..], &["run", "endless.sq", "--no-opt"][..]] {
+        let o = common::siq_in(&scratch, flags);
+        assert_eq!((o.status, o.stdout.as_str()), (0, want.as_str()), "{flags:?}: {}", o.stderr);
+    }
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    for flags in [&["--check-leaks"][..], &["--check-leaks", "--no-opt"][..]] {
+        let exe = common::build_exe("endless", &program("endless"), flags).unwrap_or_else(|e| panic!("{e}"));
+        let mut c = Command::new(&exe);
+        c.env("SIQ_THREADS", "1");
+        let o = common::run_limited(c, 60);
+        assert_eq!((o.status, lf(&o.stdout).as_str(), o.stderr.as_str()), (0, want.as_str(), ""), "native, {flags:?}");
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
 }
