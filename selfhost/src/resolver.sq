@@ -460,6 +460,12 @@ item_ptypes:List[List[Str]]
 member_arity:Int
 member_lits:List[Str]
 current_origin:Opt[Str]
+// The names that `main` binds outside any inner block (the `let`s at the top of a file), where each stands, and whether `main` is being read:
+// a function that uses one is told so.
+main_lets:List[(Str,Int)]
+main_origin:Opt[Str]
+main_used:List[Int]
+in_main:Bool
 // Inside a `test`, `prop`, `fuzz` or `bench` block: where `std.testing` may be used (E0538).
 in_test:Bool
 }
@@ -1512,6 +1518,9 @@ none=>{}
 }
 // A trait of the language (`Neg`, `Add`, `Show`) is no value: a variant of the program with that name is the name
 // (`Neg(e)` in an expression language), where the expected type says which enum (6.1s).
+if self.main_let(name,span){
+return
+}
 let trait_only=["Eq","Ord","Hash","Show","Clone","Default","Add","Sub","Mul","Div","Rem","Neg","Index","From","Iter","Send","Json","Scope","CmpResult"].contains(name)and self.variants.contains(name)
 if not trait_only and(builtin_values().contains(name)or builtin_types().contains(name)){
 self.uses.insert(span.lo,Def.Builtin)
@@ -1552,7 +1561,7 @@ let exported=self.exporters(name)
 if not exported.is_empty(){
 // `Cmd.Ping` after `use pkg.protocol`: the module exports the name.
 d=self.module_export_error("E0200",span,"unknown name `{name}`",name,exported)
-}else if stdlink.modules_known().contains(name)and name!="core"and name!="prelude"{
+}else if stdlink.modules_known().contains(name)and name!="core"and name!="prelude"and(name!="input"or self.call_arity<0){
 // A library module used without its `use`.
 d.fix(0,0,"use std.{name}\n")
 d.note("`{name}` is a standard library module: it needs `use std.{name}` at the top of the file")
@@ -1564,6 +1573,11 @@ d.note("`{lit}` is written in lower case")
 }else if name=="null"or name=="nil"or name=="NULL"or name=="undefined"{
 // No null in Siqod: a value that may be missing is an `Opt`.
 d.note("Siqod has no `{name}`: a value that may be missing is an `Opt[T]`, `none` when it is missing and `some(x)` when it is not (`siq topic errors`)")
+}else if self.call_arity==1 and["sqrt","sin","cos","tan","exp","log","log2","log10","floor","ceil"].contains(name){
+d.fix(span.lo,span.hi,"math.{name}")
+d.note("`{name}` is a function of `std.math` over `Float`: `math.{name}(x)`")
+}else if name=="input"and self.call_arity>=0{
+d.note("a line of standard input is `io.read_line()`, an `Opt[Str]` (`none` at the end); all of it is `io.read_all()`")
 }else if name=="eprint"or name=="eprintln"{
 // Standard error is `io.eprint`; the nearest name, `print`, writes to standard output.
 d.guess_fix(span.lo,span.hi,"io.eprint")
@@ -1587,6 +1601,86 @@ let _p=self.bare.insert(span.lo,d)
 }else{
 self.findings.push(d)
 }
+}
+// `len(xs)`, `str(n)`, `range(a, b)`: a call of a function that other languages have and the program does not, with the patch that writes it
+// the way Siqod does. False when the name is something here, or no such function.
+fn foreign_call(mut self,e:ast.Expr,callee:ast.Expr,name:Str,args:List[ast.Arg])->Bool{
+let f=match foreign_fn(name){
+some(f)=>f
+none=>return false
+}
+if self.in_std or self.lookup_local(name).is_some()or self.items.contains(name)or self.is_generic(name)or self.variants.contains(name)or not self.exporters(name).is_empty(){
+return false
+}
+if not(args.len()==1 or(name=="range"and args.len()==2)){
+return false
+}
+var d=diag.error("E0200",callee.span.lo,callee.span.hi,"there is no function `{name}`")
+var exact=f.2
+let a=args[0].expr
+let next=if e.span.hi<self.text.byte_len(){self.text.byte_at(e.span.hi)}else{10}
+// `range(3).map(..)`: the range is one operand there.
+let whole=name=="range"and(next==46 or next==91)
+let wrap=f.0.is_empty()and match a.kind{
+Binary{..}=>true
+Unary{..}=>true
+Range{..}=>true
+Closure{..}=>true
+_=>false
+}
+var before=if args.len()==2{""}else{f.0}
+var after=f.1
+if wrap{
+before="{before}("
+after="){after}"
+}
+if whole{
+before="({before}"
+after="{after})"
+}
+if args.len()==2{
+d.fix(callee.span.lo,a.span.lo,before)
+d.fix(a.span.hi,args[1].expr.span.lo,"..")
+d.fix(args[1].expr.span.hi,e.span.hi,after)
+}else if name=="ord"and one_char_text(self.text.byte_slice(a.span.lo,a.span.hi)){
+// `ord("a")`: the text of one character is the character `'a'` here.
+d.fix(callee.span.lo,a.span.lo+1,"'")
+d.fix(a.span.hi-1,e.span.hi,"'.code()")
+exact=true
+}else{
+d.fix(callee.span.lo,a.span.lo,before)
+d.fix(a.span.hi,e.span.hi,after)
+}
+d.guess=not exact
+d.note(f.3)
+self.findings.push(d)
+true
+}
+// A function that uses a name bound at the top of the file: `main`'s own, not a global.
+fn main_let(mut self,name:Str,span:ast.Span)->Bool{
+if self.in_main or self.in_std or self.current_origin!=self.main_origin{
+return false
+}
+var at=-1
+for l in self.main_lets{
+if l.0==name{
+at=l.1
+}
+}
+if at<0{
+return false
+}
+var line=1
+for k in 0..at{
+if self.text.byte_at(k)==10{
+line+=1
+}
+}
+var d=diag.error("E0200",span.lo,span.hi,"`{name}` belongs to `main`: a function does not see it")
+d.note("statements at the top of a file are the body of `main` (`{name}` is its local): pass the value as a parameter, or make a fixed value a constant, `const {name.upper()}=..`, which every function sees")
+self.findings.push(d)
+self.main_used.push(at)
+true
 }
 // The closest name for an unknown name in a call (6.2d2): the spelling decides, and the number of arguments breaks a tie and
 // reaches a little further, among the program's own functions that take as many arguments as the call gives.
@@ -1881,10 +1975,12 @@ Ident(n)=>{
 if shadowable_builtin(n)and self.lookup_local(n).is_some(){
 let _prev=self.uses.insert(callee.span.lo,Def.Builtin)
 }else{
+if not self.foreign_call(e,callee,n,args){
 self.call_arity=args.len()
 self.expr(callee)
 self.call_arity=-1
 self.module_called(n,callee)
+}
 }
 }
 Field{base,..}=>{
@@ -2432,13 +2528,81 @@ member_arity:-1,
 member_lits:[],
 item_variants:items.map(|i|item_variants_of(i)),
 current_origin:none,
+main_lets:[],
+main_origin:none,
+main_used:[],
+in_main:false,
 in_test:false,
 }
 r.collect(items)
 for k in 0..nuser{
+match items[k].kind{
+Fn(f)=>{
+if f.name.name=="main"{
+r.main_lets=lets_of(f)
+r.main_origin=items[k].origin
+}
+}
+_=>{}
+}
+}
+for k in 0..nuser{
+r.in_main=match items[k].kind{
+Fn(f)=>f.name.name=="main"
+_=>false
+}
 r.item(items[k])
 }
+if not r.main_used.is_empty(){
+// (one cause, one message: such a `let` is not reported as unused)
+let used=r.main_used
+r.findings=r.findings.filter(|f|f.code!="W0001"or not used.contains(f.lo))
+}
 r
+}
+// The names a function binds with `let` and `var` directly in its body, and where.
+fn lets_of(f:ast.FnDecl)->List[(Str,Int)]{
+var out:List[(Str,Int)]=[]
+match f.body{
+some(b)=>{
+for s in b.stmts{
+match s.kind{
+Let{pat,..}=>{
+match pat.kind{
+Bind(id)=>out.push((id.name,id.span.lo))
+_=>{}
+}
+}
+Var{name,..}=>out.push((name.name,name.span.lo))
+_=>{}
+}
+}
+}
+none=>{}
+}
+out
+}
+// Whether the source of a literal is a text of one plain character (`"a"`).
+fn one_char_text(t:Str)->Bool{
+t.len()==3 and t.starts_with("\"")and t.ends_with("\"")and not["'","\\","\{"].contains(t[1..2])
+}
+/// A free function of another language that is a method or an expression here: what stands before and after its one argument, whether the
+/// patch is certain, and a note.
+fn foreign_fn(name:Str)->Opt[(Str,Str,Bool,Str)]{
+match name{
+"len"=>some(("",".len()",true,"the length is a method: `x.len()`"))
+"ord"=>some(("",".code()",false,"the code of a character is `c.code()`, the value of a digit `c.digit()`"))
+"chr"=>some(("Char.from_code(",")",true,"the character with a code is `Char.from_code(n)`"))
+"str"=>some(("\"\{","}\"",true,"the text of a value is `\"\{x}\"`"))
+"sum"=>some(("",".sum()",true,"the sum of a list is `xs.sum()`"))
+"sorted"=>some(("",".sorted()",true,"a sorted copy is `xs.sorted()`; `xs.sort()` as a statement sorts `xs`"))
+"reversed"=>some(("",".reversed()",true,"a reversed copy is `xs.reversed()`"))
+"enumerate"=>some(("",".enumerate()",true,"`for (i,x) in xs.enumerate()` counts from 0"))
+"range"=>some(("0..","",true,"`0..n` counts from 0 and does not reach `n`; `a..b` starts at `a`"))
+"int"=>some(("",".int()",false,"a text is read with `s.int()` (0 when it is no number) or `s.parse_int()` (an `Opt`); a `Float` becomes an `Int` with `x.to[Int]()`"))
+"float"=>some(("",".to[Float]()",false,"an `Int` becomes a `Float` with `n.to[Float]()`; a text is read with `s.parse_float()` (an `Opt`)"))
+_=>none
+}
 }
 pub fn resolve_dump(src:Str,stddir:Str)->Res[Str,Str]!fs{
 let user=parser.parse_module(src)?

@@ -210,6 +210,10 @@ pub json_seen:List[Int]
 // argument, and the outer variables each closure changes through a cell (by the key of its body).
 pub cap_changes:List[CapChange]
 pub closure_calls:List[ast.Expr]
+// The E0405 of calls that lack `mut`, by the function and the parameter: (`name i`, where the argument starts); and the parameters that a
+// call gives a temporary, which were meant as local copies.
+pub lent_calls:List[(Str,Int)]
+pub copy_params:Set[Str]
 pub byref:Map[Int,List[Int]]
 // The closures (offsets of their bodies) that change an outer variable and are given to a parameter the callee hands to the
 // tasks of a `task.scope` (`http.Server.serve`): they must not wait (E0485, `effects.sq`).
@@ -576,7 +580,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),qualified:[],prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),qualified:[],prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],lent_calls:[],copy_params:Set.new(),byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
 }
 // Whether the type mentions a type parameter: what it is depends on the instance.
 /// Whether the method `name` of a `Ptr[T]` needs a `T` with a form in raw memory.
@@ -3136,6 +3140,22 @@ none=>{}
 }
 _=>{}
 }
+// `xs.pop().0`: the pair is inside the `Opt`.
+match bt{
+TAdt(id,args)=>{
+if(id==0 or id==1)and not args.is_empty(){
+match self.shallow(args[0]){
+TTuple(ts)=>{
+if index<ts.len(){
+d.guess_fix(base.span.hi,base.span.hi,".unwrap()")
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
 self.cx.findings.push(d)
 self.unwrap_note(e,bt)
 types.Ty.TError
@@ -4190,6 +4210,54 @@ if mode==ast.ParamMode.Mut{
 d.note("applying the fix lets the function change the caller's variable; `mut` on a parameter is not a local copy: drop it from the parameter and write `var y=x` in the body when the caller's variable must stay as it is")
 }
 }
+// `print(a, b)` prints the values with a space between them elsewhere: one text with the values inside, `print("{a} {b}")`. Not for a text with
+// placeholders (`"{} items"`), whose values go where the placeholders stand.
+fn print_values_fix(self,mut d:diag.Diag,e:ast.Expr,args:List[ast.Arg]){
+var parts:List[Str]=[]
+for a in args{
+let t=self.src.byte_slice(a.expr.span.lo,a.expr.span.hi)
+if t.contains("\n")or t.contains("\{}")or t.contains("%"){
+return
+}
+match a.expr.kind{
+StrLit(_)=>parts.push(t.byte_slice(1,t.byte_len()-1))
+_=>parts.push("\{{t}}")
+}
+}
+d.fix(args[0].expr.span.lo,args[args.len()-1].expr.span.hi,"\"{parts.join(" ")}\"")
+}
+// A temporary is given for the `mut` parameter `i` of a function of this package: no caller's variable was meant to change there, so the likely
+// patch is the local copy that Rust's `mut x` is: the parameter without `mut`, and `var x=x` first in the body.
+fn local_copy_fix(self,mut d:diag.Diag,callee:ast.Expr,i:Int){
+let f=match callee.kind{
+Ident(_)=>{
+match self.uses.get(callee.span.lo){
+some(Item(k))=>{
+match self.cx.items[k].kind{
+Fn(f)=>f
+_=>return
+}
+}
+_=>return
+}
+}
+_=>return
+}
+let body=match f.body{
+some(b)=>b
+none=>return
+}
+if i>=f.params.len()or self.pkg_at(f.name.span.lo)!=self.pkg_at(callee.span.lo){
+return
+}
+let p=f.params[i]
+let at=p.name.span.lo
+if at<4 or self.src.byte_slice(at-4,at)!="mut "or self.src.byte_slice(body.span.lo,body.span.lo+1)!="\{"{
+return
+}
+d.guess_fix(at-4,at,"")
+d.guess_fix(body.span.lo+1,body.span.lo+1,"\nvar {p.name.name}={p.name.name}")
+}
 fn arith_impl(mut self,e:ast.Expr,tr:Str,lt:types.Ty,op:Str){
 match self.implements(lt,tr){
 some(good)=>{
@@ -4374,7 +4442,19 @@ self.err("E0404",e.span.lo,e.span.hi,"`{fname}` takes at least {params.len()} ar
 }else if not variadic and params.len()!=args.len(){
 let fname=src_text(callee)
 var d=diag.error("E0404",e.span.lo,e.span.hi,"`{fname}` takes {params.len()} argument{if params.len()==1{""}else{"s"}}, but {args.len()} were given")
+if(fname=="max"or fname=="min")and args.len()!=2 and not args.is_empty(){
+// `max(xs)`, `max(a, b, c)` of Python: the largest of a list is its method (an `Opt`: a list may be empty).
+if args.len()==1{
+d.guess_fix(e.span.lo,args[0].expr.span.lo,"")
+d.guess_fix(args[0].expr.span.hi,e.span.hi,".{fname}().unwrap()")
+}else{
+d.guess_fix(e.span.lo,args[0].expr.span.lo,"[")
+d.guess_fix(args[args.len()-1].expr.span.hi,e.span.hi,"].{fname}().unwrap()")
+}
+d.note("`{fname}(a,b)` takes two values; the {if fname=="max"{"largest"}else{"smallest"}} of a list is `xs.{fname}()`, an `Opt` (`none` for an empty list)")
+}
 if fname=="print"and args.len()>1{
+self.print_values_fix(mut d,e,args)
 // `print("{} items", n)`: the other values go inside the text (9.543).
 if is_place_expr(args[1].expr){
 let shown=src_text(args[1].expr)
@@ -4390,7 +4470,7 @@ if types.is_mut_arg(params[i]){
 lent=true
 }
 }
-if args.len()<params.len()and not lent and fname!="cli.parse"and fname!="cli.try_parse"{
+if args.len()<params.len()and not lent and d.fixes.is_empty()and fname!="cli.parse"and fname!="cli.try_parse"{
 var text=""
 var specs:List[(Str,Str)]=[]
 for i in args.len()..params.len(){
@@ -4453,11 +4533,23 @@ self.cx.findings.push(d)
 // parameter is most likely a local copy that was meant.
 var d=diag.error("E0405",at.lo,at.hi,"parameter {i + 1} takes `mut`, but this argument is not a variable")
 d.note("the function changes its own copy of a parameter marked `mut`; if that is all it needs, drop `mut` from the parameter and write `var y=p` in the body; if the caller's variable must change, pass a variable, a field of one or an element of a list")
+self.local_copy_fix(mut d,callee,i)
+if not d.fixes.is_empty(){
+// One cause, one error: the calls that lack `mut` for this parameter are right once it is a local copy.
+let which="{src_text(callee)} {i}"
+let _new=self.copy_params.insert(which)
+let gone=self.lent_calls.filter(|c|c.0==which).map(|c|c.1)
+self.cx.findings=self.cx.findings.filter(|x|x.code!="E0405"or x.fixes.is_empty()or not gone.contains(x.lo))
+}
 self.cx.findings.push(d)
 }else{
 var d=diag.fixed("E0405",at.lo,at.hi,"parameter {i + 1} takes `{kw_text(ms[i]).trim()}`; the call must say so",at.lo,at.lo,kw_text(ms[i]))
 self.mut_param_note(mut d,ms[i])
+let which="{src_text(callee)} {i}"
+if not self.copy_params.contains(which)or ms[i]!=ast.ParamMode.Mut{
+self.lent_calls.push((which,at.lo))
 self.cx.findings.push(d)
+}
 }
 }
 }
