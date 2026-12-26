@@ -521,3 +521,16 @@ fn dynamically_linked_images_have_no_padding_to_a_page() {
     assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stdout).as_ref()), (Some(0), "hello 3\n"), "{}", String::from_utf8_lossy(&o.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The drop of a recursive type keeps its queue as `next address | type index << 48` in the count word of the queued
+/// object. An AArch64 Linux puts the heap above 2^47, so the next address must be widened with zeros: a sign extension
+/// (`asr x, x, #16`) made the compiler itself fault on such a machine (qemu on x86-64 keeps the addresses low and does
+/// not show it, so the image is read).
+#[test]
+fn the_drop_queue_widens_addresses_with_zeros() {
+    let text = "enum Tree{\n    Leaf,\n    Node(Tree,Tree),\n}\nfn build(d:Int)->Tree{\n    if d==0{Tree.Leaf}else{Tree.Node(build(d-1),build(d-1))}\n}\nfn main(){\n    let t=build(3)\n}\n";
+    let image = executable(text, "drop_queue.sq", "linux-arm64", false, false).expect("checks").expect("builds");
+    // `sbfm Xd, Xn, #16, #63`, the word of `asr xd, xn, #16`.
+    let found = image.chunks_exact(4).filter(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) & 0xFFFF_FC00 == 0x9350_FC00).count();
+    assert_eq!(found, 0, "the image extends an address from bit 47");
+}
