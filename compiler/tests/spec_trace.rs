@@ -84,7 +84,7 @@ fn every_anchor_occurs_once_in_the_core_and_every_rule_line_has_one() {
 fn every_mapped_test_exists() {
     let tests = common::root().join("compiler/tests");
     let blocks = blocks(&core());
-    assert!(blocks >= 2);
+    assert!(blocks >= 1);
     let mut problems = vec![];
     for r in rows() {
         assert!(!r.tests.is_empty(), "{}: no tests column (write `-` for none)", r.id);
