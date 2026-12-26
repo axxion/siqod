@@ -1,0 +1,1730 @@
+// The index of names of one checked program (`siq query refs`, `siq rename`): every identifier token of the user's files
+// mapped to the declaration it means. Resolution is the compiler's own (`ck.uses`, `ck.method_targets`, `ck.bare_ok`,
+// `ck.expr_types`), never the text. A token that nothing explains stays in `unresolved`: a rename refuses while one of
+// them has its name, so a gap here costs a refusal and not a wrong edit.
+use pkg.ast
+use pkg.builtins
+use pkg.lexer
+use pkg.resolver
+use pkg.stdlink
+use pkg.tools
+use pkg.typeck
+use pkg.types
+/// What a token is to its symbol, and how a new name is written over it.
+pub struct Ref{
+pub lo:Int
+pub hi:Int
+// The offset of the declaring token, which is the symbol.
+pub decl:Int
+// 0 the name; 1 a field written `Point{x}` (becomes `new: x`); 2 a local written `Point{x}` (`x: new`); 3 a module named by
+// the last part of its path (`use pkg.rates`, becomes `rates as new`).
+pub mode:Int
+pub is_decl:Bool
+}
+@derive(Clone)
+pub struct Sym{
+// function, method, struct, enum, trait, constant, type, field, case, module, parameter, variable.
+pub kind:Str
+pub name:Str
+// The spellings a user can name it by, the fullest first.
+pub spellings:List[Str]
+pub decl:Int
+// Why it cannot be renamed, or "".
+pub fixed:Str
+// Something a rename changes that `check` cannot see, or "".
+pub note:Str
+}
+pub struct Names{
+pub refs:List[Ref]
+pub syms:Map[Int,Sym]
+// Identifier tokens (offset, end) that name nothing this index knows.
+pub unresolved:List[(Int,Int)]
+}
+struct Ctx{
+origin:Str
+generics:Map[Str,Int]
+// The item index of the type of an `impl` block, -1 outside one.
+self_item:Int
+// The function, for the spellings of its locals.
+owner:Str
+}
+struct Walk{
+p:tools.Project
+// Identifier tokens of the user's text, sorted by offset.
+toks:List[(Int,Int)]
+seen:Set[Int]
+refs:List[Ref]
+syms:Map[Int,Sym]
+// The full name of every item (user and library) to its index.
+by_name:Map[Str,Int]
+locals_at:Map[Int,Int]
+// Module aliases: "origin|alias" to (offset of the declaring token, the module id).
+aliases:Map[Str,(Int,Str)]
+}
+fn key(s:ast.Span)->Int{
+s.lo*4294967296+s.hi
+}
+fn short(name:Str)->Str{
+resolver.plain_name(name)
+}
+fn origin_of(item:ast.Item)->Str{
+match item.origin{
+some(o)=>o
+none=>""
+}
+}
+fn name_of(item:ast.Item)->Opt[ast.Ident]{
+match item.kind{
+Fn(f)=>some(f.name)
+Struct(s)=>some(s.name)
+Enum(e)=>some(e.name)
+Trait(t)=>some(t.name)
+Const(c)=>some(c.name)
+TypeAlias(t)=>some(t.name)
+_=>none
+}
+}
+fn kind_of(item:ast.Item)->Str{
+match item.kind{
+Fn(_)=>"function"
+Struct(_)=>"struct"
+Enum(_)=>"enum"
+Trait(_)=>"trait"
+Const(_)=>"constant"
+TypeAlias(_)=>"type"
+_=>""
+}
+}
+// `name`, and `module.name` in a module.
+fn spelled(origin:Str,name:Str)->List[Str]{
+if origin==""{
+return[name]
+}
+let parts=origin.split(".")
+var out=["{parts[parts.len()-1]}.{name}"]
+if parts.len()>2{
+out.push("{origin}.{name}")
+}
+out.push(name)
+out
+}
+fn member_spelled(origin:Str,owner:Str,name:Str)->List[Str]{
+var out:List[Str]=[]
+for s in spelled(origin,owner){
+out.push("{s}.{name}")
+}
+out.push(name)
+out
+}
+fn has_attr(item:ast.Item,name:Str)->Bool{
+item.attrs.any(|a|a.name.name==name)
+}
+// The identifier tokens of `text[lo..hi]`, those inside interpolations of strings included.
+fn ident_tokens(text:Str,lo:Int,hi:Int,mut out:List[(Int,Int)]){
+for t in lexer.lex_range(text,lo,hi).toks{
+if t.kind=="Ident"{
+let word=text.byte_slice(t.lo,t.hi)
+if word!="_"and word!="noalloc"and word!="nopanic"and word!="where"{
+out.push((t.lo,t.hi))
+}
+}else if t.kind=="Str"{
+for p in t.pieces{
+if not p.lit{
+ident_tokens(text,p.lo,p.hi,mut out)
+}
+}
+}
+}
+}
+impl Walk{
+fn text(self,t:(Int,Int))->Str{
+self.p.text.byte_slice(t.0,t.1)
+}
+// The index of the first token at or after `at`.
+fn first_tok(self,at:Int)->Int{
+var lo=0
+var hi=self.toks.len()
+while lo<hi{
+let mid=(lo+hi)/2
+if self.toks[mid].0<at{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+lo
+}
+fn tokens_in(self,lo:Int,hi:Int)->List[(Int,Int)]{
+var out:List[(Int,Int)]=[]
+var k=self.first_tok(lo)
+while k<self.toks.len()and self.toks[k].0<hi{
+out.push(self.toks[k])
+k+=1
+}
+out
+}
+// The identifier token at `lo`, when it is one of the user's and spells `name`.
+fn token_at(self,lo:Int,name:Str)->Opt[(Int,Int)]{
+let k=self.first_tok(lo)
+if k<self.toks.len()and self.toks[k].0==lo and self.text(self.toks[k])==name{
+some(self.toks[k])
+}else{
+none
+}
+}
+fn ignore(mut self,lo:Int,hi:Int){
+for t in self.tokens_in(lo,hi){
+let _n=self.seen.insert(t.0)
+}
+}
+fn add(mut self,lo:Int,name:Str,decl:Int,mode:Int,is_decl:Bool)->Bool{
+if decl<0{
+let _n=self.seen.insert(lo)
+return true
+}
+match self.token_at(lo,name){
+some(t)=>{
+let _n=self.seen.insert(t.0)
+self.refs.push(Ref{lo:t.0,hi:t.1,decl:decl,mode:mode,is_decl:is_decl})
+true
+}
+none=>false
+}
+}
+fn add_ident(mut self,id:ast.Ident,decl:Int,is_decl:Bool){
+let _ok=self.add(id.span.lo,short(id.name),decl,0,is_decl)
+}
+fn sym(mut self,decl:Int,kind:Str,name:Str,spellings:List[Str],fixed:Str,note:Str){
+if not self.syms.contains(decl){
+self.syms[decl]=Sym{kind:kind,name:name,spellings:spellings,decl:decl,fixed:fixed,note:note}
+}
+}
+fn user(self,item:ast.Item)->Bool{
+item.span.lo<self.p.user_len
+}
+// The symbol of item `ix`: its declaring offset, -1 for the library.
+fn item_decl(self,ix:Int)->Int{
+if ix<0 or ix>=self.p.items.len()or not self.user(self.p.items[ix]){
+return-1
+}
+match name_of(self.p.items[ix]){
+some(id)=>id.span.lo
+none=>-1
+}
+}
+// The item a path of names means, written in `origin`: by its full name, in the same module, or through a module alias.
+// The second value is how many names at the front are the module.
+fn item_path(self,origin:Str,names:List[Str])->Opt[(Int,Int)]{
+if names.is_empty(){
+return none
+}
+let joined=names.join(".")
+if origin!=""{
+match self.by_name.get("{origin}.{joined}"){
+some(ix)=>return some((ix,0))
+none=>{}
+}
+}
+match self.by_name.get(joined){
+some(ix)=>return some((ix,names.len()-1))
+none=>{}
+}
+if names.len()>=2 and origin.ends_with(".{short(names[0])}"){
+match self.by_name.get("{origin}.{names.drop(1).join(".")}"){
+some(ix)=>return some((ix,1))
+none=>{}
+}
+}
+if names.len()>=2{
+match self.aliases.get("{origin}|{short(names[0])}"){
+some(a)=>{
+match self.by_name.get("{a.1}.{names.drop(1).join(".")}"){
+some(ix)=>return some((ix,1))
+none=>{}
+}
+}
+none=>{}
+}
+}
+none
+}
+// The first name of a qualified path when it is a module alias.
+fn alias_ref(mut self,origin:Str,id:ast.Ident){
+match self.aliases.get("{origin}|{short(id.name)}"){
+some(a)=>{
+let _ok=self.add(id.span.lo,short(id.name),a.0,0,false)
+}
+// A module's own name in front of what it declares (`rates.Rate` in `rates.sq`).
+none=>self.ignore(id.span.lo,id.span.hi)
+}
+}
+fn path_ref(mut self,c:Ctx,path:List[ast.Ident])->Opt[Int]{
+let names=path.map(|x|x.name)
+let found=self.item_path(c.origin,names)?
+let last=path[path.len()-1]
+let item=self.p.items[found.0]
+let _ok=self.add(last.span.lo,short(last.name),self.item_decl(found.0),0,false)
+if not self.user(item){
+self.ignore(path[0].span.lo,last.span.hi)
+}
+if path.len()>1{
+self.alias_ref(c.origin,path[0])
+}else{
+// One name token that stands for `module.name`.
+let inside=self.tokens_in(last.span.lo,last.span.hi)
+if inside.len()>1{
+let shown=self.text(inside[inside.len()-1])
+let _ok=self.add(inside[inside.len()-1].0,shown,self.item_decl(found.0),0,false)
+self.alias_ref(c.origin,ast.ident(self.text(inside[0]),inside[0].0,inside[0].1))
+}
+}
+some(found.0)
+}
+fn ty(mut self,c:Ctx,t:ast.Type){
+match t.kind{
+Path{path,args}=>{
+for a in args{
+match a{
+TypeArgType(x)=>self.ty(c,x)
+TypeArgConst(e)=>self.expr(c,e)
+}
+}
+if path.is_empty(){
+return
+}
+if path.len()==1{
+match c.generics.get(path[0].name){
+some(d)=>{
+self.add_ident(path[0],d,false)
+return
+}
+none=>{}
+}
+}
+if self.path_ref(c,path).is_none(){
+// A type of the language or the library: nothing of the user's.
+let library=if path.len()==1{
+typeck_type_name(path[0].name)or builtins.builtin_types().contains(path[0].name)
+}else{
+self.library_module(c.origin,path[0].name)
+}
+if library{
+self.ignore(t.span.lo,path[path.len()-1].span.hi)
+}
+}
+}
+SelfType=>self.ignore(t.span.lo,t.span.hi)
+Unit=>{}
+Tuple(ts)=>{
+for x in ts{
+self.ty(c,x)
+}
+}
+Fn{params,ret,effects}=>{
+for x in params{
+self.ty(c,x)
+}
+self.ty(c,ret)
+for e in effects{
+self.ignore(e.span.lo,e.span.hi)
+}
+}
+MutParam(x)=>self.ty(c,x)
+OwnParam(x)=>self.ty(c,x)
+Dyn(x)=>self.ty(c,x)
+Error=>{}
+}
+}
+// A binding that a pattern, a `let` or a parameter declares.
+fn local_decl(mut self,c:Ctx,id:ast.Ident,kind:Str){
+match self.locals_at.get(id.span.lo){
+some(lid)=>{
+let l=self.p.ck.rlocals[lid]
+self.local_sym(c,l.lo,l.name,kind)
+self.add_ident(id,l.lo,true)
+}
+none=>{}
+}
+}
+fn local_sym(mut self,c:Ctx,decl:Int,name:Str,kind:Str){
+let spellings=if c.owner==""{[name]}else{["{c.owner}.{name}",name]}
+self.sym(decl,kind,name,spellings,if name=="self"{"`self` is a word of the language"}else{""},"")
+}
+fn local_use(mut self,c:Ctx,at:Int,lid:Int,mode:Int){
+if lid<0 or lid>=self.p.ck.rlocals.len(){
+return
+}
+let l=self.p.ck.rlocals[lid]
+if l.lo>=self.p.user_len{
+let _n=self.seen.insert(at)
+return
+}
+self.local_sym(c,l.lo,l.name,"variable")
+let _ok=self.add(at,l.name,l.lo,mode,false)
+}
+// The declaration of field `name` of struct item `ix`, or of the struct variant `case` of enum item `ix`.
+fn field_decl(mut self,ix:Int,case:Str,name:Str)->Int{
+if ix<0 or ix>=self.p.items.len(){
+return-1
+}
+let item=self.p.items[ix]
+match item.kind{
+Struct(s)=>{
+for f in s.fields{
+if f.name.name==name{
+return if self.user(item){f.name.span.lo}else{-1}
+}
+}
+}
+Enum(e)=>{
+for v in e.variants{
+if v.name.name==case{
+match v.kind{
+ast.VariantKind.Struct(fields)=>{
+for f in fields{
+if f.name.name==name{
+return if self.user(item){f.name.span.lo}else{-1}
+}
+}
+}
+_=>{}
+}
+}
+}
+}
+_=>{}
+}
+-2
+}
+fn case_decl(self,ix:Int,name:Str)->Int{
+if ix<0 or ix>=self.p.items.len(){
+return-2
+}
+match self.p.items[ix].kind{
+Enum(e)=>{
+for v in e.variants{
+if v.name.name==name{
+return if self.user(self.p.items[ix]){v.name.span.lo}else{-1}
+}
+}
+}
+_=>{}
+}
+-2
+}
+fn trait_method(self,ix:Int,name:Str)->Int{
+match self.p.items[ix].kind{
+Trait(t)=>{
+for m in t.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==name{
+return if self.user(self.p.items[ix]){f.name.span.lo}else{-1}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+-2
+}
+// The method `name` as impl block item `ix` has it: a method of a trait of the user's is the trait's (a rename moves all
+// of them), any other is its own. -1 for the library, -2 when the block does not say.
+fn impl_method(self,ix:Int,name:Str)->Int{
+if ix<0 or ix>=self.p.items.len(){
+return-2
+}
+let item=self.p.items[ix]
+match item.kind{
+Impl(im)=>{
+var tr=-1
+match im.trait_{
+some(t)=>match t.kind{
+Path{path,..}=>match self.item_path(origin_of(item),path.map(|x|x.name)){
+some(f)=>tr=f.0
+none=>{}
+}
+_=>{}
+}
+none=>{}
+}
+if tr>=0 and self.user(self.p.items[tr]){
+let d=self.trait_method(tr,name)
+if d>=0{
+return d
+}
+}
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==name{
+return if self.user(item){f.name.span.lo}else{-1}
+}
+}
+_=>{}
+}
+}
+if tr>=0{
+return self.trait_method(tr,name)
+}
+if im.trait_.is_some(){-1}else{-2}
+}
+_=>-1
+}
+}
+fn method_decl(self,t:typeck.MTarget)->Int{
+match t.origin{
+OImpl(i)=>{
+if i<0 or i>=self.p.ck.cx.impls.len(){
+return-1
+}
+self.impl_method(self.p.ck.cx.impls[i].item,t.name)
+}
+OTrait(tr)=>{
+match self.by_name.get(tr){
+some(ix)=>{
+let d=self.trait_method(ix,t.name)
+if d==-2{-1}else{d}
+}
+none=>-1
+}
+}
+}
+}
+// The method or associated function `name` of the type that item `ix` declares.
+fn member_fn(self,ix:Int,name:Str)->Int{
+for i in 0..self.p.items.len(){
+let item=self.p.items[i]
+match item.kind{
+Impl(im)=>{
+match im.target.kind{
+Path{path,..}=>{
+match self.item_path(origin_of(item),path.map(|x|x.name)){
+some(f)=>{
+if f.0==ix and im.items.any(|m|name_of(m).map(|n|n.name==name).unwrap_or(false)){
+return self.impl_method(i,name)
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+-2
+}
+// The item of an expression's type: -1 a type that is none of the program's items, -2 not known.
+fn type_item(self,c:Ctx,e:ast.Expr)->Int{
+match self.p.ck.expr_types.get(key(e.span)){
+some(t)=>{
+var cur=t
+for _step in 0..64{
+match cur{
+TAdt(id,_)=>{
+if id<0 or id>=self.p.ck.cx.adts.len(){
+return-1
+}
+return match self.p.ck.cx.adts[id].item{
+some(ix)=>ix
+none=>-1
+}
+}
+TVar(v)=>{
+if v>=0 and v<self.p.ck.vars.len(){
+match self.p.ck.vars[v]{
+some(next)=>cur=next
+none=>return-2
+}
+}else{
+return-2
+}
+}
+_=>return-1
+}
+}
+-2
+}
+none=>match e.kind{
+SelfValue=>if c.self_item>=0{c.self_item}else{-2}
+_=>-2
+}
+}
+}
+// The item that an expression names (`Color`, `shapes.Color`), if it names one.
+fn expr_item(self,c:Ctx,e:ast.Expr)->Opt[Int]{
+match e.kind{
+Ident(n)=>{
+match self.p.ck.uses.get(e.span.lo){
+some(Item(ix))=>some(ix)
+some(Local(_))=>none
+_=>self.item_path(c.origin,[n]).map(|f|f.0)
+}
+}
+Field{base,name}=>{
+match self.p.ck.uses.get(name.span.lo){
+some(Item(ix))=>some(ix)
+_=>match base.kind{
+Ident(m)=>self.item_path(c.origin,[m,name.name]).map(|f|f.0)
+_=>none
+}
+}
+}
+_=>none
+}
+}
+fn is_module(self,c:Ctx,e:ast.Expr)->Bool{
+match e.kind{
+Ident(n)=>match self.p.ck.uses.get(e.span.lo){
+some(Import(_))=>true
+some(Local(_))=>false
+_=>self.aliases.contains("{c.origin}|{short(n)}")
+}
+_=>false
+}
+}
+fn ident_expr(mut self,c:Ctx,e:ast.Expr,n:Str){
+let inside=self.tokens_in(e.span.lo,e.span.hi)
+if inside.is_empty(){
+return
+}
+let last=inside[inside.len()-1]
+let shown=self.text(last)
+if inside.len()>1{
+self.alias_ref(c.origin,ast.ident(self.text(inside[0]),inside[0].0,inside[0].1))
+}
+var def=self.p.ck.uses.get(e.span.lo)
+if def.is_none(){
+def=self.p.ck.uses.get(last.0)
+}
+match def{
+some(Local(lid))=>self.local_use(c,last.0,lid,0)
+some(Item(ix))=>{
+let _ok=self.add(last.0,shown,self.item_decl(ix),0,false)
+}
+some(Import(_))=>{
+if self.aliases.contains("{c.origin}|{short(shown)}"){
+self.alias_ref(c.origin,ast.ident(shown,last.0,last.1))
+}else{
+// A module of the library that needs no `use` here.
+let _n=self.seen.insert(last.0)
+}
+}
+some(Generic)=>{
+match c.generics.get(n){
+some(d)=>{
+let _ok=self.add(last.0,shown,d,0,false)
+}
+none=>{}
+}
+}
+some(Builtin)=>{
+let _n=self.seen.insert(last.0)
+}
+none=>{
+if self.bare_case(e.span.lo,last,shown){
+return
+}
+match c.generics.get(n){
+some(d)=>{
+let _ok=self.add(last.0,shown,d,0,false)
+return
+}
+none=>{}
+}
+match self.item_path(c.origin,[n]){
+some(f)=>{
+let _ok=self.add(last.0,shown,self.item_decl(f.0),0,false)
+}
+none=>{
+if typeck_value_name(n)or stdlink.modules_known().contains(n){
+let _n=self.seen.insert(last.0)
+}
+}
+}
+}
+}
+}
+// A case written without its enum, which the type checker settled.
+fn bare_case(mut self,at:Int,tok:(Int,Int),shown:Str)->Bool{
+match self.p.ck.bare_ok.get(at){
+some(b)=>{
+if b.0<0 or b.0>=self.p.ck.cx.adts.len(){
+return false
+}
+match self.p.ck.cx.adts[b.0].item{
+some(ix)=>{
+let d=self.case_decl(ix,shown)
+d!=-2 and self.add(tok.0,shown,d,0,false)
+}
+none=>{
+let _n=self.seen.insert(tok.0)
+true
+}
+}
+}
+none=>false
+}
+}
+// `Order.Less`, `Int.max`: a type the language or the library has, not a value or a type of the program.
+fn library_type(self,base:ast.Expr,name:Str)->Bool{
+if self.by_name.contains(name)and self.item_decl(self.by_name.get(name).unwrap_or(-1))>=0{
+return false
+}
+match self.p.ck.uses.get(base.span.lo){
+none=>builtins.builtin_types().contains(name)or name=="Order"
+some(Builtin)=>true
+some(Local(_))|some(Item(_))|some(Import(_))|some(Generic)=>false
+}
+}
+fn field_expr(mut self,c:Ctx,e:ast.Expr,base:ast.Expr,name:ast.Ident){
+let n=name.name
+match self.p.ck.method_targets.get(key(e.span)){
+some(mt)=>{
+if mt.name==n{
+let d=self.method_decl(mt)
+if d!=-2{
+let _ok=self.add(name.span.lo,n,d,0,false)
+}
+// `Trait.name(x, ..)`: the check rewrote it to `x.name(..)`, so the trait stands before the receiver.
+if base.span.lo>name.span.lo{
+let before=self.tokens_in(e.span.lo,name.span.lo)
+if not before.is_empty(){
+let t=before[before.len()-1]
+match mt.origin{
+OTrait(tr)=>{
+let _ok=self.add(t.0,self.text(t),self.by_name.get(tr).map(|ix|self.item_decl(ix)).unwrap_or(-1),0,false)
+}
+OImpl(i)=>{
+match self.item_path(c.origin,before.map(|x|self.text(x))){
+some(f)=>{
+let _ok=self.add(t.0,self.text(t),self.item_decl(f.0),0,false)
+}
+none=>{}
+}
+let _used=i
+}
+}
+if before.len()>1{
+self.alias_ref(c.origin,ast.ident(self.text(before[0]),before[0].0,before[0].1))
+}
+}
+}
+self.expr(c,base)
+return
+}
+}
+none=>{}
+}
+match self.p.ck.uses.get(name.span.lo){
+some(Item(ix))=>{
+let _ok=self.add(name.span.lo,n,self.item_decl(ix),0,false)
+self.expr(c,base)
+return
+}
+_=>{}
+}
+match base.kind{
+Ident(b)=>{
+if self.library_type(base,b){
+let _n=self.seen.insert(name.span.lo)
+self.expr(c,base)
+return
+}
+}
+_=>{}
+}
+match self.expr_item(c,base){
+some(ix)=>{
+var d=self.case_decl(ix,n)
+if d==-2{
+d=self.member_fn(ix,n)
+}
+if d!=-2{
+let _ok=self.add(name.span.lo,n,d,0,false)
+}else if not self.user(self.p.items[ix]){
+let _n=self.seen.insert(name.span.lo)
+}
+self.expr(c,base)
+return
+}
+none=>{}
+}
+if self.is_module(c,base){
+// A module of the library has names no alias of the program reaches.
+match base.kind{
+Ident(m)=>{
+match self.aliases.get("{c.origin}|{short(m)}"){
+some(a)=>{
+if a.1.starts_with("std."){
+let _n=self.seen.insert(name.span.lo)
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+self.expr(c,base)
+return
+}
+self.expr(c,base)
+let ix=self.type_item(c,base)
+if ix>=0{
+let d=self.field_decl(ix,"",n)
+if d!=-2{
+let _ok=self.add(name.span.lo,n,d,0,false)
+}else{
+let m=self.member_fn(ix,n)
+if m!=-2{
+let _ok=self.add(name.span.lo,n,m,0,false)
+}
+}
+}else if ix==-1{
+let _n=self.seen.insert(name.span.lo)
+}
+}
+fn struct_lit(mut self,c:Ctx,e:ast.Expr,ty:ast.Expr,fields:List[ast.FieldInit]){
+var owner=-2
+var case=""
+var base=ty
+match ast.checked_base(ty){
+some(b)=>{
+base=b
+match ty.kind{
+Field{name,..}=>self.ignore(name.span.lo,name.span.hi)
+_=>{}
+}
+}
+none=>{}
+}
+match base.kind{
+Field{base:b,name}=>{
+match self.expr_item(c,b){
+some(ix)=>{
+let d=self.case_decl(ix,name.name)
+if d!=-2{
+owner=ix
+case=name.name
+let _ok=self.add(name.span.lo,name.name,d,0,false)
+self.expr(c,b)
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+if owner==-2{
+match self.expr_item(c,base){
+some(ix)=>owner=ix
+none=>owner=self.type_item(c,e)
+}
+self.expr(c,base)
+}
+for f in fields{
+let n=f.name.name
+let d=if owner>=0{self.field_decl(owner,case,n)}else if owner==-1{-1}else{-2}
+let short_form=f.value.is_none()
+if d!=-2{
+let _ok=self.add(f.name.span.lo,n,d,if short_form and d>=0{1}else{0},false)
+}
+match f.value{
+some(v)=>self.expr(c,v)
+none=>{
+match self.p.ck.uses.get(f.name.span.lo){
+some(Local(lid))=>self.local_use(c,f.name.span.lo,lid,2)
+some(Item(ix))=>{
+let _ok=self.add(f.name.span.lo,n,self.item_decl(ix),2,false)
+}
+_=>{}
+}
+}
+}
+}
+}
+// Whether `name` is written for a module of the library: an alias of one, or `io` and the like that need no `use`.
+fn library_module(self,origin:Str,name:Str)->Bool{
+match self.aliases.get("{origin}|{short(name)}"){
+some(a)=>a.1.starts_with("std.")
+none=>stdlink.modules_known().contains(name)
+}
+}
+// The struct or case a pattern path names: (item, case name). The names of the path are accounted on the way.
+fn pat_path(mut self,c:Ctx,p:ast.Pat,path:List[ast.Ident],want:Int)->(Int,Str){
+if path.is_empty(){
+return(-2,"")
+}
+let last=path[path.len()-1]
+// A case of a module of the library (`fs.Err.NotFound`).
+if path.len()>1 and self.library_module(c.origin,path[0].name){
+self.ignore(path[0].span.lo,last.span.hi)
+return(-1,"")
+}
+let n=short(last.name)
+if path.len()>=2{
+let front=path.take(path.len()-1)
+match self.item_path(c.origin,front.map(|x|x.name)){
+some(f)=>{
+let d=self.case_decl(f.0,n)
+if d!=-2{
+let _k=self.path_ref(c,front)
+let _ok=self.add(last.span.lo,n,d,0,false)
+return(f.0,n)
+}
+}
+none=>{}
+}
+match self.path_ref(c,path){
+some(ix)=>return(ix,"")
+none=>return(-2,"")
+}
+}
+for at in[p.span.lo,last.span.lo]{
+match self.p.ck.bare_ok.get(at){
+some(b)=>{
+if b.0>=0 and b.0<self.p.ck.cx.adts.len(){
+let ix=self.p.ck.cx.adts[b.0].item.unwrap_or(-1)
+let d=if ix>=0{self.case_decl(ix,n)}else{-1}
+if d!=-2{
+let _ok=self.add(last.span.lo,n,d,0,false)
+return(ix,n)
+}
+}
+}
+none=>{}
+}
+}
+if want>=0{
+let d=self.case_decl(want,n)
+if d!=-2{
+let _ok=self.add(last.span.lo,n,d,0,false)
+return(want,n)
+}
+}
+match self.path_ref(c,path){
+some(ix)=>(ix,"")
+none=>{
+if typeck_value_name(n){
+let _n=self.seen.insert(last.span.lo)
+}
+(-2,"")
+}
+}
+}
+// The checked type of an expression, `TError` when it is not known.
+fn expr_ty(self,c:Ctx,e:ast.Expr)->types.Ty{
+match self.p.ck.expr_types.get(key(e.span)){
+some(t)=>self.shallow(t)
+none=>match e.kind{
+SelfValue=>match self.adt_of_item(c.self_item){
+some(id)=>types.Ty.TAdt(id,[])
+none=>types.Ty.TError
+}
+_=>types.Ty.TError
+}
+}
+}
+fn shallow(self,t:types.Ty)->types.Ty{
+var cur=t
+for _step in 0..64{
+match cur{
+TVar(v)=>{
+if v<0 or v>=self.p.ck.vars.len(){
+return types.Ty.TError
+}
+match self.p.ck.vars[v]{
+some(next)=>cur=next
+none=>return types.Ty.TError
+}
+}
+TInt(_)|TFloat(_)|TBool|TChar|TStr|TBytes|TUnit|TNever|TTuple(_)|TAdt(_,_)|TBuiltin(_,_)|TConst(_)|TFn(_,_,_)|TParam(_)|TDyn(_)|TError=>return cur
+}
+}
+types.Ty.TError
+}
+fn adt_of_item(self,ix:Int)->Opt[Int]{
+if ix<0 or ix>=self.p.items.len(){
+return none
+}
+match name_of(self.p.items[ix]){
+some(id)=>self.p.ck.cx.adt_by_name.get(id.name)
+none=>none
+}
+}
+// The item that declares the enum or struct of type `t`: -1 a type of none of them, -2 not known.
+fn ty_item(self,t:types.Ty)->Int{
+match self.shallow(t){
+TAdt(id,_)=>{
+if id<0 or id>=self.p.ck.cx.adts.len(){
+return-1
+}
+self.p.ck.cx.adts[id].item.unwrap_or(-1)
+}
+TError=>-2
+TVar(_)=>-2
+TInt(_)|TFloat(_)|TBool|TChar|TStr|TBytes|TUnit|TNever|TTuple(_)|TBuiltin(_,_)|TConst(_)|TFn(_,_,_)|TParam(_)|TDyn(_)=>-1
+}
+}
+// The types of the parts of a value of type `t` that is case `case` (of a struct: its fields, `case` empty), by name.
+fn part_types(self,t:types.Ty,case:Str)->List[(Str,types.Ty)]{
+var out:List[(Str,types.Ty)]=[]
+match self.shallow(t){
+TAdt(id,args)=>{
+if id<0 or id>=self.p.ck.cx.adts.len(){
+return out
+}
+let def=self.p.ck.cx.adts[id]
+var fields:List[types.FieldDef]=[]
+match def.kind{
+StructKind(fs)=>fields=fs
+EnumKind(vs)=>{
+for v in vs{
+if v.name==case{
+fields=v.fields
+}
+}
+}
+}
+for f in fields{
+var ft=f.ty
+match ft{
+TParam(n)=>{
+for k in 0..def.generics.len(){
+if def.generics[k]==n and k<args.len(){
+ft=args[k]
+}
+}
+}
+_=>{}
+}
+out.push((f.name,ft))
+}
+}
+TBuiltin(_,args)=>{
+// `some(x)`, `ok(x)`, `err(e)`: the value is the first type argument, the error the second.
+let k=if case=="err"{1}else{0}
+if k<args.len(){
+out.push(("",args[k]))
+}
+}
+_=>{}
+}
+out
+}
+// `of` is the type the pattern is matched against, `TError` when the walk does not know it.
+fn pat(mut self,c:Ctx,p:ast.Pat,of:types.Ty){
+let want=self.ty_item(of)
+match p.kind{
+Wild=>{}
+Bind(id)=>{
+match self.p.ck.uses.get(id.span.lo){
+some(Local(lid))=>{
+if lid>=0 and lid<self.p.ck.rlocals.len()and self.p.ck.rlocals[lid].lo==id.span.lo{
+self.local_decl(c,id,"variable")
+}else{
+self.local_use(c,id.span.lo,lid,0)
+}
+}
+some(Item(ix))=>self.add_ident(id,self.item_decl(ix),false)
+_=>{
+if self.p.ck.bare_ok.contains(id.span.lo){
+match self.token_at(id.span.lo,id.name){
+some(t)=>{
+let _ok=self.bare_case(id.span.lo,t,id.name)
+}
+none=>{}
+}
+}else if self.locals_at.contains(id.span.lo)or not self.case_bind(want,id){
+self.local_decl(c,id,"variable")
+}
+}
+}
+}
+Lit(e)=>self.expr(c,e)
+Range{lo,hi,..}=>{
+self.expr(c,lo)
+self.expr(c,hi)
+}
+Tuple(ps)=>{
+var parts:List[types.Ty]=[]
+match self.shallow(of){
+TTuple(ts)=>parts=ts
+_=>{}
+}
+for k in 0..ps.len(){
+self.pat(c,ps[k],if k<parts.len(){parts[k]}else{types.Ty.TError})
+}
+}
+Path(path)=>{
+let _f=self.pat_path(c,p,path,want)
+}
+Variant{path,args}=>{
+let found=self.pat_path(c,p,path,want)
+var whole=of
+if self.ty_item(of)==-2{
+match self.adt_of_item(found.0){
+some(id)=>whole=types.Ty.TAdt(id,[])
+none=>{}
+}
+}
+let parts=self.part_types(whole,if path.is_empty(){""}else{short(path[path.len()-1].name)})
+for k in 0..args.len(){
+self.pat(c,args[k],if k<parts.len(){parts[k].1}else{types.Ty.TError})
+}
+}
+Struct{path,fields,..}=>{
+let found=self.pat_path(c,p,path,want)
+var whole=of
+if self.ty_item(of)==-2{
+match self.adt_of_item(found.0){
+some(id)=>whole=types.Ty.TAdt(id,[])
+none=>{}
+}
+}
+let parts=self.part_types(whole,found.1)
+for f in fields{
+let n=f.0.name
+let d=if found.0>=0{self.field_decl(found.0,found.1,n)}else if found.0==-1{-1}else{-2}
+let short_form=f.1.is_none()
+if d!=-2{
+let _ok=self.add(f.0.span.lo,n,d,if short_form and d>=0{1}else{0},false)
+}
+match f.1{
+some(sub)=>{
+var t=types.Ty.TError
+for x in parts{
+if x.0==n{
+t=x.1
+}
+}
+self.pat(c,sub,t)
+}
+none=>{
+match self.locals_at.get(f.0.span.lo){
+some(lid)=>{
+let l=self.p.ck.rlocals[lid]
+self.local_sym(c,l.lo,l.name,"variable")
+let _ok=self.add(l.lo,l.name,l.lo,2,true)
+}
+none=>{}
+}
+}
+}
+}
+}
+Or(ps)=>{
+for x in ps{
+self.pat(c,x,of)
+}
+}
+Slice{pre,rest,post}=>{
+var element=types.Ty.TError
+match self.shallow(of){
+TBuiltin(_,args)=>{
+if not args.is_empty(){
+element=args[0]
+}
+}
+_=>{}
+}
+for x in ast.slice_parts(pre,rest,post){
+self.pat(c,x,element)
+}
+}
+Error=>{}
+}
+}
+fn opt_expr(mut self,c:Ctx,e:Opt[ast.Expr]){
+match e{
+some(x)=>self.expr(c,x)
+none=>{}
+}
+}
+fn exprs(mut self,c:Ctx,es:List[ast.Expr]){
+for e in es{
+self.expr(c,e)
+}
+}
+fn block(mut self,c:Ctx,b:ast.Block){
+for s in b.stmts{
+match s.kind{
+Let{pat,ty,init}=>{
+self.pat(c,pat,self.expr_ty(c,init))
+match ty{
+some(t)=>self.ty(c,t)
+none=>{}
+}
+self.expr(c,init)
+}
+Var{name,ty,init}=>{
+self.local_decl(c,name,"variable")
+match ty{
+some(t)=>self.ty(c,t)
+none=>{}
+}
+self.expr(c,init)
+}
+Assign{place,value,..}=>{
+self.expr(c,place)
+self.expr(c,value)
+}
+Defer(x)=>self.expr(c,x)
+Assert{cond,msg}=>{
+self.expr(c,cond)
+self.opt_expr(c,msg)
+}
+ExprStmt(x)=>self.expr(c,x)
+}
+}
+}
+// A unit case written alone in a pattern (`Red => ..`), which parses as a binding.
+fn case_bind(mut self,want:Int,id:ast.Ident)->Bool{
+if want<0{
+return false
+}
+let d=self.case_decl(want,id.name)
+if d==-2{
+return false
+}
+self.add_ident(id,d,false)
+true
+}
+fn expr(mut self,c:Ctx,e:ast.Expr){
+match e.kind{
+IntLit(_)=>{}
+FloatLit(_)=>{}
+CharLit(_)=>{}
+BoolLit(_)=>{}
+Unit=>{}
+Error=>{}
+Continue=>{}
+SelfValue=>self.ignore(e.span.lo,e.span.hi)
+SelfType=>self.ignore(e.span.lo,e.span.hi)
+Ident(n)=>self.ident_expr(c,e,n)
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartExpr(x)=>self.expr(c,x)
+PartText(_)=>{}
+}
+}
+}
+TupleLit(xs)=>self.exprs(c,xs)
+ListLit(xs)=>self.exprs(c,xs)
+StructLit{ty,fields}=>self.struct_lit(c,e,ty,fields)
+Unary{expr,..}=>self.expr(c,expr)
+Binary{lhs,rhs,..}=>{
+self.expr(c,lhs)
+self.expr(c,rhs)
+}
+Range{lo,hi,..}=>{
+self.opt_expr(c,lo)
+self.opt_expr(c,hi)
+}
+Call{callee,args}=>{
+self.expr(c,callee)
+for a in args{
+self.expr(c,a.expr)
+}
+}
+Index{base,args}=>{
+// `v.to[dyn Trait]()`, the conversion the language has.
+match base.kind{
+Field{name,..}=>{
+if name.name=="to"and not self.p.ck.method_targets.contains(key(base.span)){
+self.ignore(name.span.lo,name.span.hi)
+}
+}
+_=>{}
+}
+self.expr(c,base)
+self.exprs(c,args)
+// (the words of the traits of the library in `dyn Walk + Show`)
+for t in self.tokens_in(e.span.lo,e.span.hi){
+if not self.by_name.contains(self.text(t))and["Show","Iter","Eq","Ord","Hash"].contains(self.text(t)){
+let _n=self.seen.insert(t.0)
+}
+}
+}
+Field{base,name}=>self.field_expr(c,e,base,name)
+TupleField{base,..}=>self.expr(c,base)
+Try(x)=>self.expr(c,x)
+If{cond,then,else_}=>{
+self.expr(c,cond)
+self.block(c,then)
+self.opt_expr(c,else_)
+}
+Match{scrutinee,arms}=>{
+self.expr(c,scrutinee)
+let of=self.expr_ty(c,scrutinee)
+for a in arms{
+self.pat(c,a.pat,of)
+self.opt_expr(c,a.guard)
+self.expr(c,a.body)
+}
+}
+For{pat,iter,body}=>{
+self.expr(c,iter)
+self.pat(c,pat,types.Ty.TError)
+self.block(c,body)
+}
+While{cond,body}=>{
+self.expr(c,cond)
+self.block(c,body)
+}
+Loop(b)=>self.block(c,b)
+BlockExpr(b)=>self.block(c,b)
+Unsafe(b)=>self.block(c,b)
+Closure{params,ret,body}=>{
+for p in params{
+self.local_decl(c,p.name,"parameter")
+match p.ty{
+some(t)=>self.ty(c,t)
+none=>{}
+}
+}
+match ret{
+some(t)=>self.ty(c,t)
+none=>{}
+}
+self.expr(c,body)
+}
+Return(v)=>self.opt_expr(c,v)
+Break(v)=>self.opt_expr(c,v)
+Comptime(x)=>{
+// `comptime for f in type_info[T].fields`: the words of reflection.
+match ast.reflect_loop(x){
+some(_)=>{
+match x.kind{
+For{iter,..}=>match iter.kind{
+Field{name,..}=>self.ignore(name.span.lo,name.span.hi)
+_=>{}
+}
+_=>{}
+}
+}
+none=>{}
+}
+self.expr(c,x)
+}
+With{name,value,body}=>{
+if self.locals_at.contains(name.span.lo){
+self.local_decl(c,name,"variable")
+}else{
+self.ignore(name.span.lo,name.span.hi)
+}
+self.expr(c,value)
+self.block(c,body)
+}
+}
+}
+// The generic parameters of `gs` added to those in scope.
+fn generics(mut self,c:Ctx,gs:List[ast.GenericParam])->Ctx{
+var table=c.generics
+for g in gs{
+let d=g.name.span.lo
+self.sym(d,"type parameter",g.name.name,if c.owner==""{[g.name.name]}else{["{c.owner}.{g.name.name}",g.name.name]},"","")
+table[g.name.name]=d
+self.add_ident(g.name,d,true)
+// `const N: Int`: the type is not kept in the tree.
+if g.is_const{
+let k=self.first_tok(g.name.span.hi)
+if k<self.toks.len()and self.text(self.toks[k])=="Int"{
+let _n=self.seen.insert(self.toks[k].0)
+}
+}
+}
+let inner=Ctx{origin:c.origin,generics:table,self_item:c.self_item,owner:c.owner}
+for g in gs{
+for b in g.bounds{
+self.ty(inner,b)
+}
+}
+inner
+}
+fn fn_decl(mut self,c0:Ctx,f:ast.FnDecl){
+let c=self.generics(c0,f.generics)
+for p in f.params{
+if p.name.name=="self"{
+self.ignore(p.name.span.lo,p.name.span.hi)
+}else{
+self.local_decl(c,p.name,"parameter")
+}
+match p.ty{
+some(t)=>self.ty(c,t)
+none=>{}
+}
+for a in p.attrs{
+self.ignore(a.span.lo,a.span.hi)
+}
+}
+match f.ret{
+some(t)=>self.ty(c,t)
+none=>{}
+}
+for x in f.effects{
+self.ignore(x.span.lo,x.span.hi)
+}
+self.exprs(c,f.reqs)
+self.exprs(c,f.wheres)
+for en in f.ens{
+match en.binding{
+some(b)=>self.local_decl(c,b,"variable")
+none=>{}
+}
+self.expr(c,en.cond)
+}
+match f.body{
+some(b)=>self.block(c,b)
+none=>{}
+}
+}
+fn attrs(mut self,item:ast.Item){
+for a in item.attrs{
+self.ignore(a.span.lo,a.span.hi)
+}
+}
+// The declarations of an item: the symbols that other code refers to.
+fn declare(mut self,ix:Int){
+let item=self.p.items[ix]
+let origin=origin_of(item)
+match item.kind{
+Fn(f)=>{
+let plain=short(f.name.name)
+let fixed=if plain=="main"and origin==""{"`main` is the entry of the program"}else if has_attr(item,"export"){"an `@export` function is named by the programs that load it"}else{""}
+self.sym(f.name.span.lo,"function",plain,spelled(origin,plain),fixed,"")
+self.add_ident(f.name,f.name.span.lo,true)
+}
+Struct(s)=>{
+let plain=short(s.name.name)
+let derived=if has_attr(item,"derive"){"a derived implementation (`@derive`) may put names of this declaration into what the program writes (JSON keys, printed text)"}else{""}
+self.sym(s.name.span.lo,"struct",plain,spelled(origin,plain),"","")
+self.add_ident(s.name,s.name.span.lo,true)
+for f in s.fields{
+self.sym(f.name.span.lo,"field",f.name.name,member_spelled(origin,plain,f.name.name),"",derived)
+self.add_ident(f.name,f.name.span.lo,true)
+}
+}
+Enum(e)=>{
+let plain=short(e.name.name)
+let derived=if has_attr(item,"derive"){"a derived implementation (`@derive`) may put names of this declaration into what the program writes (JSON keys, printed text)"}else{""}
+self.sym(e.name.span.lo,"enum",plain,spelled(origin,plain),"","")
+self.add_ident(e.name,e.name.span.lo,true)
+for v in e.variants{
+self.sym(v.name.span.lo,"case",v.name.name,member_spelled(origin,plain,v.name.name),"",derived)
+self.add_ident(v.name,v.name.span.lo,true)
+match v.kind{
+ast.VariantKind.Struct(fields)=>{
+for f in fields{
+self.sym(f.name.span.lo,"field",f.name.name,member_spelled(origin,"{plain}.{v.name.name}",f.name.name),"",derived)
+self.add_ident(f.name,f.name.span.lo,true)
+}
+}
+_=>{}
+}
+}
+}
+Trait(t)=>{
+let plain=short(t.name.name)
+self.sym(t.name.span.lo,"trait",plain,spelled(origin,plain),"","")
+self.add_ident(t.name,t.name.span.lo,true)
+for m in t.items{
+match m.kind{
+Fn(f)=>{
+self.sym(f.name.span.lo,"method",f.name.name,member_spelled(origin,plain,f.name.name),"","")
+self.add_ident(f.name,f.name.span.lo,true)
+}
+_=>{}
+}
+}
+}
+Const(k)=>{
+let plain=short(k.name.name)
+self.sym(k.name.span.lo,"constant",plain,spelled(origin,plain),"","")
+self.add_ident(k.name,k.name.span.lo,true)
+}
+TypeAlias(t)=>{
+let plain=short(t.name.name)
+self.sym(t.name.span.lo,"type",plain,spelled(origin,plain),"","")
+self.add_ident(t.name,t.name.span.lo,true)
+}
+Extern(x)=>{
+for f in x.items{
+match f.kind{
+Fn(d)=>{
+let plain=short(d.name.name)
+self.sym(d.name.span.lo,"function",plain,spelled(origin,plain),"an `extern` function is named by the library it is in","")
+self.add_ident(d.name,d.name.span.lo,true)
+}
+_=>{}
+}
+}
+}
+Use(u)=>{
+if u.path.is_empty(){
+return
+}
+let last=u.path[u.path.len()-1]
+let module=u.path.map(|x|x.name).join(".")
+let id=match u.alias{
+some(a)=>a
+none=>last
+}
+let plain=short(id.name)
+for part in u.path{
+self.ignore(part.span.lo,part.span.hi)
+}
+self.ignore(item.span.lo,item.span.hi)
+let d=id.span.lo
+self.aliases["{origin}|{plain}"]=(d,module)
+self.sym(d,"module",plain,spelled(origin,plain),"","")
+// `use pkg.rates` without `as`: the alias is the path's last name, and renaming it writes `as`.
+let implicit=d==last.span.lo
+self.refs.push(Ref{lo:d,hi:id.span.hi,decl:d,mode:if implicit{3}else{0},is_decl:true})
+}
+_=>{}
+}
+}
+// Associated items of an `impl` block, declared after every type and trait is known.
+fn declare_impl(mut self,ix:Int){
+let item=self.p.items[ix]
+let origin=origin_of(item)
+match item.kind{
+Impl(im)=>{
+var owner=""
+var owner_origin=origin
+match im.target.kind{
+Path{path,..}=>{
+if not path.is_empty(){
+owner=short(path[path.len()-1].name)
+match self.item_path(origin,path.map(|x|x.name)){
+some(f)=>owner_origin=origin_of(self.p.items[f.0])
+none=>{}
+}
+}
+}
+_=>{}
+}
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+let n=f.name.name
+let d=self.impl_method(ix,n)
+if d>=0{
+let required=if im.trait_.is_some()and d==f.name.span.lo{"`{n}` is required by a trait of the library"}else{""}
+self.sym(d,"method",n,member_spelled(owner_origin,owner,n),required,"")
+self.add_ident(f.name,d,true)
+// A method of a trait of the user's is also named by each type that has it.
+match self.syms.get(d){
+some(s0)=>{
+var s=s0
+for spelling in member_spelled(owner_origin,owner,n){
+if not s.spellings.contains(spelling){
+s.spellings.push(spelling)
+}
+}
+self.syms[d]=s
+}
+none=>{}
+}
+}else if d==-1{
+let _n=self.seen.insert(f.name.span.lo)
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+fn item(mut self,ix:Int){
+let item=self.p.items[ix]
+let origin=origin_of(item)
+var c=Ctx{origin:origin,generics:Map.new(),self_item:-1,owner:""}
+self.attrs(item)
+match item.kind{
+Fn(f)=>{
+c=Ctx{origin:origin,generics:c.generics,self_item:-1,owner:short(f.name.name)}
+self.fn_decl(c,f)
+}
+Struct(s)=>{
+let inner=self.generics(Ctx{origin:origin,generics:c.generics,self_item:ix,owner:short(s.name.name)},s.generics)
+for f in s.fields{
+self.ty(inner,f.ty)
+for a in f.attrs{
+self.ignore(a.span.lo,a.span.hi)
+}
+}
+// An invariant reads the fields by their names: the resolver made them locals declared where the field is.
+self.exprs(inner,s.invariants)
+}
+Enum(e)=>{
+let inner=self.generics(Ctx{origin:origin,generics:c.generics,self_item:ix,owner:short(e.name.name)},e.generics)
+for v in e.variants{
+match v.kind{
+ast.VariantKind.Tuple(ts)=>{
+for t in ts{
+self.ty(inner,t)
+}
+}
+ast.VariantKind.Struct(fields)=>{
+for f in fields{
+self.ty(inner,f.ty)
+}
+}
+_=>{}
+}
+}
+}
+Trait(t)=>{
+let owner=short(t.name.name)
+let inner=self.generics(Ctx{origin:origin,generics:c.generics,self_item:-1,owner:owner},t.generics)
+for s in t.supertraits{
+self.ty(inner,s)
+}
+for m in t.items{
+self.attrs(m)
+match m.kind{
+Fn(f)=>self.fn_decl(Ctx{origin:origin,generics:inner.generics,self_item:-1,owner:"{owner}.{f.name.name}"},f)
+_=>{}
+}
+}
+}
+Impl(im)=>{
+var self_item=-1
+var owner=""
+match im.target.kind{
+Path{path,..}=>{
+if not path.is_empty(){
+owner=short(path[path.len()-1].name)
+match self.item_path(origin,path.map(|x|x.name)){
+some(f)=>self_item=f.0
+none=>{}
+}
+}
+}
+_=>{}
+}
+let inner=self.generics(Ctx{origin:origin,generics:c.generics,self_item:self_item,owner:owner},im.generics)
+self.ty(inner,im.target)
+match im.trait_{
+some(t)=>self.ty(inner,t)
+none=>{}
+}
+for m in im.items{
+self.attrs(m)
+match m.kind{
+Fn(f)=>self.fn_decl(Ctx{origin:origin,generics:inner.generics,self_item:self_item,owner:"{owner}.{f.name.name}"},f)
+Const(k)=>{
+self.ignore(k.name.span.lo,k.name.span.hi)
+self.expr(inner,k.value)
+}
+_=>{}
+}
+}
+}
+Const(k)=>{
+c=Ctx{origin:origin,generics:c.generics,self_item:-1,owner:short(k.name.name)}
+match k.ty{
+some(t)=>self.ty(c,t)
+none=>{}
+}
+self.expr(c,k.value)
+}
+TypeAlias(t)=>{
+let inner=self.generics(Ctx{origin:origin,generics:c.generics,self_item:-1,owner:short(t.name.name)},t.generics)
+self.ty(inner,t.ty)
+}
+Test(t)=>{
+for p in t.params{
+self.local_decl(c,p.name,"parameter")
+match p.ty{
+some(x)=>self.ty(c,x)
+none=>{}
+}
+}
+self.block(c,t.body)
+}
+Extern(x)=>{
+for f in x.items{
+self.attrs(f)
+match f.kind{
+Fn(d)=>self.fn_decl(Ctx{origin:origin,generics:c.generics,self_item:-1,owner:short(d.name.name)},d)
+_=>{}
+}
+}
+}
+Use(_)=>{}
+}
+}
+}
+// The names of types that the language itself has.
+fn typeck_type_name(n:Str)->Bool{
+["Int","Float","Bool","Str","Char","Unit","List","Map","Set","Opt","Res","Bytes","I8","I16","I32","U8","U16","U32","U64","F32","Ptr","Self"].contains(n)
+}
+fn typeck_value_name(n:Str)->Bool{
+["some","none","ok","err","print","assert","panic","todo","min","max","abs","args","len","range","dbg","unreachable","comptime","embed","true","false","Map","Set","List","Str","Int","Float","Bytes","Char","Bool","Opt","Res"].contains(n)
+}
+/// The index of the program `p`.
+pub fn index(p:tools.Project)->Names{
+var toks:List[(Int,Int)]=[]
+for part in p.source.parts{
+ident_tokens(p.text,part.lo,part.hi,mut toks)
+}
+var by_name:Map[Str,Int]=Map.new()
+for i in 0..p.items.len(){
+match name_of(p.items[i]){
+some(id)=>{
+if not by_name.contains(id.name){
+by_name[id.name]=i
+}
+}
+none=>{}
+}
+}
+var locals_at:Map[Int,Int]=Map.new()
+for i in 0..p.ck.rlocals.len(){
+let l=p.ck.rlocals[i]
+if l.lo>=0 and l.lo<p.user_len and not locals_at.contains(l.lo){
+locals_at[l.lo]=i
+}
+}
+var w=Walk{p:p,toks:toks,seen:Set.new(),refs:[],syms:Map.new(),by_name:by_name,locals_at:locals_at,aliases:Map.new()}
+var mine:List[Int]=[]
+for i in 0..p.items.len(){
+if w.user(p.items[i]){
+mine.push(i)
+}
+}
+for i in mine{
+match p.items[i].kind{
+Use(_)=>w.declare(i)
+_=>{}
+}
+}
+for i in mine{
+match p.items[i].kind{
+Use(_)=>{}
+_=>w.declare(i)
+}
+}
+for i in mine{
+w.declare_impl(i)
+}
+for i in mine{
+w.item(i)
+}
+var unresolved:List[(Int,Int)]=[]
+for t in w.toks{
+if not w.seen.contains(t.0){
+unresolved.push(t)
+}
+}
+Names{refs:w.refs,syms:w.syms,unresolved:unresolved}
+}

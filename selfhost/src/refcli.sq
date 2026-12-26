@@ -1,0 +1,428 @@
+// `siq query refs NAME [PATH]`: the references of a declaration, by the index of the program (`refs.sq`). A package is one program from its root and
+// another from `src/lib.sq`; both are read, with every module of `src/`, so "no references" means none in the package.
+use std.fs
+use pkg.build
+use pkg.cliout
+use pkg.diag
+use pkg.front
+use pkg.lower
+use pkg.package
+use pkg.parser
+use pkg.refs
+use pkg.runner
+use pkg.srcread
+use pkg.tools
+// One reference, by file and offset in the file.
+@derive(Clone)
+struct Rec{
+file:Str
+lo:Int
+len:Int
+line:Int
+col:Int
+// The symbol, `file:offset` of its declaration.
+key:Str
+dfile:Str
+dlo:Int
+mode:Int
+is_decl:Bool
+}
+struct Spot{
+file:Str
+lo:Int
+line:Int
+col:Int
+text:Str
+}
+struct World{
+recs:List[Rec]
+seen:Set[Str]
+syms:Map[Str,refs.Sym]
+// Canonical path to the path as shown and the text of the file.
+paths:Map[Str,Str]
+texts:Map[Str,Str]
+editable:Set[Str]
+// Identifiers no program resolves.
+unresolved:List[Spot]
+unresolved_seen:Set[Str]
+// "CODE file:offset", and what `check` prints for it.
+diags:List[(Str,Str,Int,Str)]
+diags_seen:Set[Str]
+errors:Bool
+}
+struct Where{
+root:Str
+entries:List[Str]
+}
+fn new_world()->World{
+World{recs:[],seen:Set.new(),syms:Map.new(),paths:Map.new(),texts:Map.new(),editable:Set.new(),unresolved:[],unresolved_seen:Set.new(),diags:[],diags_seen:Set.new(),errors:false}
+}
+fn places(path:Str)->Res[Where,Str]!fs{
+var given=path
+if given==""{
+match runner.find_package(){
+some(r)=>given=r
+none=>return err("no `siq.toml` in this directory or above: name a file or a package")
+}
+}
+let file=front.main_file(given)
+if not fs.exists(file){
+return err("cannot read `{file}`")
+}
+var root=""
+var entries=[file]
+match package.root_of(file){
+some(r)=>{
+root=r
+entries=[]
+for e in[front.main_file(r),"{r}/src/lib.sq"]{
+if fs.exists(e)and not entries.any(|x|tools.canon_path(x)==tools.canon_path(e)){
+entries.push(e)
+}
+}
+if not entries.any(|x|tools.canon_path(x)==tools.canon_path(file)){
+entries.push(file)
+}
+}
+none=>{}
+}
+ok(Where{root:root,entries:entries})
+}
+// The program that starts at `entry`, with the files of `over` read from memory.
+fn load(entry:Str,root:Str,stddir:Str,over:List[(Str,Str)])->Res[(tools.Project,List[diag.Diag]),front.Failure]!fs!net!env!stdio{
+var items=[]
+var user_text=""
+var prior:List[diag.Diag]=[]
+var source=diag.source(entry,"")
+if root==""{
+var text=""
+var found=false
+for o in over{
+if tools.canon_path(o.0)==tools.canon_path(entry){
+text=o.1
+found=true
+}
+}
+if not found{
+match srcread.text(entry){
+ok(t)=>text=t
+err(_)=>return err(front.failed("cannot read `{entry}`"))
+}
+}
+source=diag.source(entry,text)
+let parsed=parser.parse_text(text,0,text.byte_len(),[])
+items=parsed.0.items
+user_text=text
+prior=parsed.1
+}else{
+match package.load_over(root,entry,true,over,""){
+ok(p)=>{
+source=diag.source_parts(p.text,p.parts)
+items=p.items
+user_text=p.text
+prior=p.diags
+}
+err(e)=>return err(front.failed(e))
+}
+}
+if diag.has_syntax_errors(prior){
+return err(front.Failure{message:"",diags:diag.sorted(prior),source:source})
+}
+match lower.check_items(items,user_text,stddir,prior){
+ok(c)=>ok((tools.Project{ck:c.ck,items:c.items,text:c.combined,user_len:user_text.byte_len(),source:source},c.found))
+err(m)=>err(front.failed(m))
+}
+}
+impl World{
+// What the program that starts at `entry` knows, added.
+fn read(mut self,entry:Str,root:Str,p:tools.Project,found:List[diag.Diag]){
+var src=p.source
+var files:List[Str]=[]
+var src_dir=""
+if root!=""{
+let probe=tools.canon_path("{root}/src/x")
+src_dir=probe.byte_slice(0,probe.byte_len()-1)
+}
+for i in 0..src.parts.len(){
+let part=src.parts[i]
+let shown=if i==0 or root==""{if i==0{entry}else{part.name}}else{"{root}/{part.name}"}
+let file=tools.canon_path(shown)
+files.push(file)
+// (a root that is read as a module has an empty first part)
+if part.hi>part.lo{
+self.paths[file]=file
+self.texts[file]=p.text.byte_slice(part.lo,part.hi)
+if root==""or file.starts_with(src_dir){
+let _e=self.editable.insert(file)
+}
+}
+}
+let ix=refs.index(p)
+for r in ix.refs{
+if r.decl>=p.user_len or r.lo>=p.user_len{
+continue
+}
+let k=src.part_at(r.lo)
+let dk=src.part_at(r.decl)
+let file=files[k]
+let dfile=files[dk]
+let lo=r.lo-src.parts[k].lo
+let dlo=r.decl-src.parts[dk].lo
+let key="{dfile}:{dlo}"
+if not self.syms.contains(key){
+match ix.syms.get(r.decl){
+some(found_sym)=>{
+var s=found_sym
+// What the root file declares is also named after the file: `main.width` beside `other.width`.
+if dk==0 and s.kind!="module"{
+let cut=dfile.split("/")
+let stem=cut[cut.len()-1].replace(".sq","")
+s.spellings.push("{stem}.{s.spellings[0]}")
+}
+self.syms[key]=s
+}
+none=>{}
+}
+}
+let id="{file}:{lo}:{key}"
+if not self.seen.contains(id){
+let _n=self.seen.insert(id)
+let at=src.locate(r.lo)
+self.recs.push(Rec{file:file,lo:lo,len:r.hi-r.lo,line:at.1,col:at.2,key:key,dfile:dfile,dlo:dlo,mode:r.mode,is_decl:r.is_decl})
+}
+}
+for u in ix.unresolved{
+let k=src.part_at(u.0)
+let lo=u.0-src.parts[k].lo
+let id="{files[k]}:{lo}"
+if not self.unresolved_seen.contains(id){
+let _n=self.unresolved_seen.insert(id)
+let at=src.locate(u.0)
+self.unresolved.push(Spot{file:files[k],lo:lo,line:at.1,col:at.2,text:p.text.byte_slice(u.0,u.1)})
+}
+}
+for d in found{
+if d.lo>=p.user_len{
+continue
+}
+if not d.warning{
+self.errors=true
+}
+let k=src.part_at(d.lo)
+let lo=d.lo-src.parts[k].lo
+let id="{d.code} {files[k]}:{lo} {d.msg}"
+if not self.diags_seen.contains(id){
+let _n=self.diags_seen.insert(id)
+let at=src.locate(d.lo)
+self.diags.push((d.code,files[k],lo,"{files[k]}:{at.1}:{at.2}: {d.code}: {d.msg}"))
+}
+}
+}
+// A token one program cannot resolve and another does (a module read twice) is resolved.
+fn settle(mut self){
+var named:Set[Str]=Set.new()
+for r in self.recs{
+let _n=named.insert("{r.file}:{r.lo}")
+}
+var left:List[Spot]=[]
+for u in self.unresolved{
+if not named.contains("{u.file}:{u.lo}"){
+left.push(u)
+}
+}
+self.unresolved=left
+}
+fn line_text(self,file:Str,line:Int)->Str{
+match self.texts.get(file){
+some(t)=>{
+let ls=t.split("\n")
+if line>=1 and line<=ls.len(){
+ls[line-1].trim()
+}else{
+""
+}
+}
+none=>""
+}
+}
+}
+fn gather(w:Where,stddir:Str,over:List[(Str,Str)])->Res[World,cliout.Out]!fs!net!env!stdio{
+var out=new_world()
+var held:Set[Str]=Set.new()
+for entry in w.entries{
+if held.contains(tools.canon_path(entry)){
+continue
+}
+match load(entry,w.root,stddir,over){
+ok(loaded)=>{
+out.read(entry,w.root,loaded.0,loaded.1)
+for f in out.texts.keys(){
+let _n=held.insert(f)
+}
+}
+err(f)=>{
+if f.message!=""{
+return err(cliout.Out{status:2,out:"",errs:cliout.line(build.error_text(f.message))})
+}
+return err(cliout.Out{status:1,out:"",errs:cliout.line(diag.render_human(f.diags,f.source).trim())})
+}
+}
+}
+out.settle()
+ok(out)
+}
+fn described(w:World,key:Str)->Str{
+match w.syms.get(key){
+some(s)=>{
+var at=""
+for r in w.recs{
+if r.key==key and r.is_decl and at==""{
+at=" ({r.file}:{r.line}:{r.col})"
+}
+}
+"{s.kind} `{s.spellings[0]}`{at}"
+}
+none=>key
+}
+}
+// The symbols `name` can mean: a spelling, or `file:line:col` of any reference.
+fn lookup(w:World,name:Str)->List[Str]{
+let parts=name.split(":")
+if parts.len()>=3{
+let col=parts[parts.len()-1]
+let line=parts[parts.len()-2]
+match(line.parse_int(),col.parse_int()){
+(some(l),some(c))=>{
+let file=tools.canon_path(name.byte_slice(0,name.byte_len()-col.byte_len()-line.byte_len()-2))
+var hits:List[Str]=[]
+for r in w.recs{
+if r.file==file and r.line==l and c>=r.col and c<r.col+r.len and not hits.contains(r.key){
+hits.push(r.key)
+}
+}
+return hits
+}
+_=>{}
+}
+}
+var items:List[Str]=[]
+var members:List[Str]=[]
+var locals:List[Str]=[]
+var library:List[Str]=[]
+for key in w.syms.keys().sorted(){
+let s=match w.syms.get(key){
+some(x)=>x
+none=>continue
+}
+if not s.spellings.contains(name){
+continue
+}
+let cut=key.split(":")
+let file=key.byte_slice(0,key.byte_len()-cut[cut.len()-1].byte_len()-1)
+if not w.editable.contains(file){
+library.push(key)
+}else if s.kind=="method"or s.kind=="field"or s.kind=="case"{
+members.push(key)
+}else if s.kind=="variable"or s.kind=="parameter"or s.kind=="type parameter"{
+locals.push(key)
+}else{
+items.push(key)
+}
+}
+if not items.is_empty(){
+items
+}else if not members.is_empty(){
+members
+}else if not locals.is_empty(){
+locals
+}else{
+library
+}
+}
+fn one(w:World,name:Str)->Res[Str,Str]{
+let hits=lookup(w,name)
+if hits.len()==1{
+return ok(hits[0])
+}
+if hits.is_empty(){
+return err("nothing named `{name}` is declared in the sources of the package")
+}
+let shown=hits.take(12).map(|k|described(w,k)).join(", ")
+err("`{name}` names {hits.len()} things: {shown}; write the qualified name (`Type.method`, `module.name`, `fn.local`) or `file.sq:line:col` of one")
+}
+// The references of symbol `key`, by file and place.
+fn of(w:World,key:Str)->List[Rec]{
+var by:Map[Str,List[Rec]]=Map.new()
+for r in w.recs{
+if r.key==key{
+var l=by.get(r.file).unwrap_or([])
+var at=l.len()
+while at>0 and l[at-1].lo>r.lo{
+at-=1
+}
+l.insert(at,r)
+by[r.file]=l
+}
+}
+var out:List[Rec]=[]
+for f in by.keys().sorted(){
+for r in by.get(f).unwrap_or([]){
+out.push(r)
+}
+}
+out
+}
+fn spot_json(u:Spot)->Str{
+"\{\"file\":{diag.json_str(u.file)},\"line\":{u.line},\"col\":{u.col},\"offset\":{u.lo},\"name\":{diag.json_str(u.text)}\}"
+}
+/// `siq query refs NAME [PATH] [--json]`.
+pub fn refs_run(args:List[Str],positional:List[Str],stddir:Str)->cliout.Out!fs!net!env!stdio{
+if positional.len()<2 or positional.len()>3{
+return cliout.Out{status:2,out:"",errs:cliout.line("usage: siq query refs <name> [file.sq|package] [--json]")}
+}
+let name=positional[1]
+let at=match places(if positional.len()==3{positional[2]}else{""}){
+ok(x)=>x
+err(m)=>return cliout.failure(2,m)
+}
+let w=match gather(at,build.std_dir(stddir),[]){
+ok(x)=>x
+err(o)=>return o
+}
+let key=match one(w,name){
+ok(k)=>k
+err(m)=>return cliout.failure(1,m)
+}
+let found=of(w,key)
+let sym=match w.syms.get(key){
+some(s)=>s
+none=>return cliout.failure(1,"no symbol")
+}
+let bare=sym.name
+var unsure:List[Spot]=[]
+for u in w.unresolved{
+if u.text==bare{
+unsure.push(u)
+}
+}
+if args.contains("--json"){
+var list:List[Str]=[]
+for r in found{
+list.push("\{\"file\":{diag.json_str(r.file)},\"line\":{r.line},\"col\":{r.col},\"offset\":{r.lo},\"len\":{r.len},\"decl\":{r.is_decl},\"text\":{diag.json_str(w.line_text(r.file,r.line))}\}")
+}
+let text="\{\"symbol\":\{\"kind\":{diag.json_str(sym.kind)},\"name\":{diag.json_str(sym.spellings[0])}\},\"complete\":{unsure.is_empty()},\"refs\":[{list.join(",")}],\"unresolved\":[{unsure.map(|u|spot_json(u)).join(",")}]\}"
+return cliout.Out{status:0,out:cliout.line(text),errs:""}
+}
+var lines:List[Str]=["{sym.kind} `{sym.spellings[0]}`: {found.len()} reference{if found.len()==1{""}else{"s"}}\n"]
+for r in found{
+lines.push("{r.file}:{r.line}:{r.col}: {if r.is_decl{"decl: "}else{""}}{w.line_text(r.file, r.line)}\n")
+}
+for u in unsure{
+lines.push("{u.file}:{u.line}:{u.col}: unresolved `{bare}`: {w.line_text(u.file, u.line)}\n")
+}
+var errs=""
+if not unsure.is_empty(){
+errs=cliout.line("note: the unresolved ones may or may not mean this {sym.kind} (`siq check`)")
+}
+cliout.Out{status:0,out:Str.join_all(lines),errs:errs}
+}

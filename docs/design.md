@@ -839,6 +839,7 @@ Tools and agents talk to the compiler directly.
 | `siq explain E0430` | Explanation of a diagnostic code. |
 | `siq ctx <symbol>` | The minimum context needed to use a symbol: signatures, types, docs, no bodies. |
 | `siq query type <file:line:col>` | Type of an expression. |
+| `siq query refs <name> [path] [--json]` | Every reference to one declaration (function, method, type, field, case, constant, module alias, local as `fn.local` or `file:line:col`) in the package and its tests, by the compiler's resolution (`selfhost/src/refs.sq`): strings and comments never count, a field is not the local of its name. An identifier that resolves to nothing is listed as unresolved and `--json` says `complete: false`. |
 | `siq query callers <file> <fn>` | Call sites and references of a function, `module.fn` or `Type.method` in all sources of the package of the file (not in packages that depend on it). An unknown name is an error, not "no uses". |
 | `siq api <file \| std.module>` | Compressed public API: signatures and docs, no bodies, no private fields. |
 | `siq expand <item>` | Code after `comptime` and derives. |
