@@ -87,6 +87,55 @@ REWORDED = [
     ("List[T]: with_capacity(n)", "siqod.llms.md: the same block with `abs()  bits()` added to the `Float` line (9.543)"),
     ("`fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`)", "core.md: the same list of modules, after a colon"),
     ("Library (more: `siq api std.x`, `siq topic collections|text`):", "core.md: the same line, then a note that a method call keeps its `()`"),
+    # The first-try work after run 2: the core states `else if` and the `mut` copy again, W0030 reads foreign spellings.
+    ("`siq run f.sq -- args`, `siq check f.sq` (errors carry fixes: `siq fix`), `siq topic list`", "core.md (shorter wording, same facts): the first line, with `siq api std.Str`"),
+    ("Library (`siq api std.x`, `siq topic collections|text|regex|recipes`)", "core.md (shorter wording, same facts): the topics are named in the first line"),
+    ("No semicolons", "core.md (shorter wording, same facts): `A newline ends a statement`; `;` between statements is read as a line break (W0030)"),
+    ("braces make blocks", "core.md (shorter wording, same facts): every example shows it"),
+    ("`siq fmt` layout: no indentation or blank lines", "core.md (shorter wording, same facts): `No indentation, no blank lines`"),
+    ("a changed one is a `var`)", "core.md (shorter wording, same facts): `var` changes"),
+    ("A call `mod.f(..)` needs no `use std.mod` (`E0200` adds it where one does): `fs env time math json task net http csv date`, etc", "core.md (shorter wording, same facts): `Modules need no `use``, with the list, at the end of the library block"),
+    ("give a `Res`", "core.md (shorter wording, same facts): the calls of the library block, marked `(->Res)`"),
+    ("`fs.exists(p)`, `json.print(v)`, `json.encode(x)`, `d.iso()` (+time)", "core.md (shorter wording, same facts): the library block; `d.iso()` is in topics/time.md"),
+    ("Names: `snake_case`, types `PascalCase`, unused `_x`", "core.md (shorter wording, same facts): the same without the colon"),
+    ("Reserved: the syntax words here and `const type trait as own requires ensures invariant comptime unsafe extern defer with dyn Self true false`", "core.md (shorter wording, same facts): `const` is in the first bullet"),
+    ("Types: `Int` (64-bit), `Float`, `Bool`, `Char`, `Str`, `List[T]`", "core.md (shorter wording, same facts): the same list, the plain types in one code span"),
+    ("`\"n={n}\"` interpolates (not `\"n=\"+n`)", "core.md (shorter wording, same facts): the same example after `Text:`"),
+    ("bit ops `& | ^ << >> ~`", "core.md (shorter wording, same facts): the operators bullet"),
+    ("logic is `and or not`", "core.md (shorter wording, same facts): the operators bullet"),
+    ("`xs[i][j]=v`, `xs[i].push(x)` change `xs`", "core.md (shorter wording, same facts): `change in place`"),
+    ("`for x in xs`, `for i in 0..n` (`0..=n` inclusive)", "core.md (shorter wording, same facts): the loops bullet"),
+    ("Tuples: `(a,b)=(b,a+b)`, `for (i,x) in xs.enumerate()`", "core.md (shorter wording, same facts): the loops bullet"),
+    ("`|k,v|` splits a pair", "core.md (shorter wording, same facts): `|k,v|` for a pair"),
+    ("`sort_by`, `min_by`, `max_by` take a key", "core.md (shorter wording, same facts): the closures bullet"),
+    ("copies are `sorted() sorted_by(f) reversed()`", "core.md (shorter wording, same facts): the closures bullet"),
+    ("`mut p:T` parameters change the caller's `var`: `f(mut x)`", "core.md (shorter wording, same facts): the same, next to what to write for a local copy"),
+    ("`match` covers every case (`_` the rest", "core.md (shorter wording, same facts): `match` covers every case (`_`; a guard)"),
+    ("`?` returns early on `none`/`err` (a `Str` error takes any error's text)", "core.md (shorter wording, same facts): the `match` bullet; siqod.llms.md: where the error type is `Str`, any showable error becomes its text"),
+    ("`impl Point{ fn len(self)->Int{..} }`: methods", "core.md (shorter wording, same facts): the same example"),
+    ("A `pub` function lists all its effects after the return type", "core.md (shorter wording, same facts): the effects bullet"),
+    ("`!panic` inferred)", "core.md (shorter wording, same facts): siqod.llms.md, Effects"),
+    ("`test\"name\"{ assert f(1)==2 }` (`siq test f.sq`)", "core.md (shorter wording, same facts): the effects bullet"),
+    ("Fixed fixtures: put `@sim(clean)` first (`--sim` injects faults)", "siqod.llms.md, Contracts and tests, and topics/recipes.md"),
+    ("call with `()`:", "core.md (shorter wording, same facts): `methods take `()``"),
+    ("IO", "core.md writes `io.read_line()` and the other calls in the library block"),
+    ("/// Prints the arguments.", "siqod.llms.md: `args()` and `for x in list` are in the bullets; top-level statements are the text below"),
+    ("fn sum_to(n:Int)->Int{", "siqod.llms.md: the same block without `sum_to` (the range loop is in the bullets)"),
+    ("fn describe_all[T:Describe](xs:List[T])->List[Str]{", "siqod.llms.md: the same block without `describe_all` (a bound is shown by `largest[T:Ord]`)"),
+    ("fn isqrt(n:Int)->Int", "siqod.llms.md: `requires`, `ensures`, `invariant`, `test` in the bullets; the whole program is in topics/testing.md"),
+    ("for a local copy write `var y=p`", "siqod.llms.md: `var p=p`, the name the compiler's patch uses (E0405)"),
+    ("`requires`/`ensures`/`invariant` (pure): checked at compile time for constant inputs, else at run time", "siqod.llms.md: the same bullet with the place of each clause"),
+    ("`siq test f.sq` runs `test\"name\"{}`", "siqod.llms.md: the same bullet with a whole test"),
+    ("A test with fixed fixtures needs `@sim(clean)`, else", "siqod.llms.md: `@sim(clean)` before it"),
+    ("`std.io`: `print(text)`, `eprint(text)`", "siqod.llms.md: the same line without `print`, which needs no module"),
+    ("Write blocks compact (as `siq fmt`): no indentation or blank lines", "siqod.llms.md: the same sentence without its first words"),
+    ("Everything is an expression", "siqod.llms.md: the last expression of a block is its value"),
+    ("the last expression of a block is its value", "siqod.llms.md: the same with a capital"),
+    ("`std.env`: `args()->List[Str]`, `get(name)->Opt[Str]`", "siqod.llms.md: `get` on the `std.proc` line; `args()` is in scope"),
+    ("`std.net`: `connect(host,port)`, `listen(host,port)`", "topics/net.md, and the pointer `TCP` in siqod.llms.md"),
+    ("Whole examples (CSV import, `net.fake` clients, server state): `siq topic recipes`", "siqod.llms.md: `Whole examples`; the sheet's title lists them"),
+    ("retry with a fake clock: `siq topic time`", "topics/recipes.md, first line"),
+    ("`a&&b||!c` is `a and b or not c`", "siqod.llms.md, Not Siqod: the same with W0030"),
 ]
 
 PIPE = "\x01"  # stands for an escaped pipe inside a table cell
@@ -162,7 +211,13 @@ def main():
     reworded = []
 
     tokens = sorted(set(TOKEN.findall(old)))
-    bad += [("token", t) for t in tokens if t not in new_tokens]
+    for t in tokens:
+        if t not in new_tokens:
+            hit = [w for frag, w in REWORDED if t in TOKEN.findall(frag)]
+            if hit:
+                reworded.append((t, hit[0]))
+            else:
+                bad.append(("token", t))
 
     spans = sorted(set(norm(s.replace("\\|", "|")) for s in re.findall(r"`([^`\n]+)`", prose)))
     for s in spans:

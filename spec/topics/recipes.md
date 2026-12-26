@@ -2,6 +2,8 @@
 
 Whole programs for common application tasks. Retry with a fake clock and ISO dates: `siq topic time`.
 
+Short forms: `cli.parse(["--n N  help"],args())?.get("n")` (`.flag`). `regex.compile(p)?.find(s)` is an `Opt`; `m.group(1)`. `task.select`: `Opt`; `with_deadline`, `scope_fail_fast`: `Res`.
+
 ## A CSV import that continues after a bad line
 
 `csv.parse_lines` gives each row with the line it began on. A bad row is reported and skipped; only a broken quote is an `err` for the whole text (it names the line).

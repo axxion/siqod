@@ -1,21 +1,14 @@
 # Siqod reference for code generation
 
-Each `siqod` block compiles. An error's fix is usually exact. `siq topic` prints the core, `siq topic NAME` a sheet (`list`: all), `siq topic full` this.
+Each `siqod` block compiles. An error's fix is usually exact. `siq topic` prints the core, `siq topic NAME` a sheet (`list`: all), `siq topic full` this; `siq api std.fs`, `siq api std.Str`, `siq api std.fs.copy` the signatures of a module, a type, one item.
 
 ## Program
 
-```siqod
-/// Prints the arguments.
-for a in args(){
-print(a)
-}
-```
-
-Top-level statements are the body of `main` (then no `fn main`); items may come before or after.
+Top-level statements are the body of `main` (then no `fn main`); items may come before or after. A `fn` does not see the `let`s of `main`: pass them, or write a `const`.
 
 - A file is a module. `main` needs no `pub` or effect list. `siq run f.sq -- args`, `siq build f.sq` (wasm, devices: `siq topic targets`).
 - In scope: `print(x)` (any `Show`), `dbg(x)` (trace, gives `x`; `siq topic dbg`), `args()`, `arg(i)` (`""` if absent), `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`; locals may reuse these names. Modules need no `use` (`fs.read_text(p)`); where one does, `E0200` adds it. Packages: `siq topic packages`.
-- No semicolons: a newline ends a statement; a line continues after an operator, `,`, `=`, `->` or `=>`, or before a `.`. Write blocks compact (as `siq fmt`): no indentation or blank lines, a space only where two tokens would merge (`a+b==c`, `}else{`).
+- A newline ends a statement; a line continues after an operator, `,`, `=`, `->` or `=>`, or before a `.`. No indentation or blank lines, a space only where two tokens would merge (`a+b==c`, `}else{`).
 
 ## Names
 
@@ -40,13 +33,6 @@ Not usable as names: `fn let var const type struct enum trait impl pub use as if
 ## Control flow
 
 ```siqod
-fn sum_to(n:Int)->Int{
-var total=0
-for i in 0..n+1{
-total+=i
-}
-total
-}
 fn first_negative(xs:List[Int])->Opt[Int]{
 for x in xs{
 if x<0{
@@ -57,7 +43,7 @@ none
 }
 ```
 
-- Everything is an expression; the last expression of a block is its value.
+- The last expression of a block is its value.
 - `for x in list` (a `Set`; `for (k,v) in map`: key order), `for (i,x) in xs.enumerate()`, `for i in 0..n` (excludes `n`), `0..=n`, `while c{}`, `loop{}`, `break`, `continue`, `return`.
 - `if a{}else if b{}else{}`. Logic is `and`, `or`, `not`. Comparisons do not chain: `a<b and b<c`.
 - A struct literal in the head of `if`/`while`/`for`/`match` needs parentheses.
@@ -82,7 +68,7 @@ twice(inc,c)+add(1,2)
 }
 ```
 
-- Parameters are read-only, except `mut p:T` (changes the caller's variable; the call says `f(mut x)`, `x` a `var`; for a local copy write `var y=p`) and `own p:T` (takes ownership and may change it: `f(own x)`).
+- Parameters are read-only, except `mut p:T` (changes the caller's variable; the call says `f(mut x)`, `x` a `var`; for a local copy write `var p=p`) and `own p:T` (takes ownership and may change it: `f(own x)`).
 - Closures: `|x| x+1`, `|a,b|{..}`, `||0`. Type `|Int|->Int`; `|mut v| v.push(1)`, type `|mut T|->R`, changes its argument in place (`s.lock`, `m.edit`); `|own v|`, `|own T|->R`, owns it.
 - `_` in a call argument makes it a closure: `xs.map(_*2)`, `xs.filter(_>3)`, `xs.sort_by(_.len())`, `xs.fold(0,_+_)` (each `_` is the next parameter). Elsewhere `_` is E0113.
 - A closure may split a tuple: `pairs.map(|(i,x)| i*x)`, or `|k,v|` for one pair (`m.entries().map(|k,v| ..)`).
@@ -111,8 +97,8 @@ Rect{w,h}=>w*h
 Empty=>0.0
 }
 }
-fn shapes(p:Point)->Float{
-area(Shape.Circle(p.x))+area(Shape.Rect{w:p.x,h:p.y})
+fn box(p:Point)->Float{
+area(Shape.Rect{w:p.x,h:p.y})
 }
 ```
 
@@ -143,9 +129,6 @@ Dog{name:name}
 }
 fn largest[T:Ord](a:T,b:T)->T{
 if a>b{a}else{b}
-}
-fn describe_all[T:Describe](xs:List[T])->List[Str]{
-xs.map(|x|x.describe())
 }
 ```
 
@@ -191,36 +174,9 @@ A function with no effects is pure. A `pub` function declares all its effects; p
 
 ## Contracts and tests
 
-```siqod
-fn isqrt(n:Int)->Int
-requires n>=0
-ensures|r|r*r<=n
-{
-var r=0
-while(r+1)*(r+1)<=n{
-r+=1
-}
-r
-}
-struct Span{
-lo:Int
-hi:Int
-invariant lo<=hi
-}
-test"isqrt rounds down"{
-assert isqrt(10)==3
-}
-prop"isqrt is the floor"(n:Int){
-if n>=0 and n<1000000{
-let r=isqrt(n)
-assert r*r<=n and(r+1)*(r+1)>n
-}
-}
-```
-
-- `requires`/`ensures`/`invariant` (pure): checked at compile time for constant inputs, else at run time; `Span.checked{lo:a,hi:b}` gives `Res[Span,Str]` instead of trapping.
-- `siq test f.sq` runs `test"name"{}`, `prop"name"(x:T){}` (100 shrunk inputs) and `fuzz"name"(d:Bytes){}` (`siq fuzz`). `--filter`, `--list`: `siq topic testing`; `@snapshot`: `siq topic snapshots`; `siq bench`, `siq profile`: `siq topic profile`.
-- A test with fixed fixtures needs `@sim(clean)`, else `siq test --sim` injects file and network faults:
+- `requires n>=0` and `ensures|r|r*r<=n` stand between the signature and the `{` (on a line of its own), `invariant lo<=hi` after the fields of a struct `Span`. Pure; checked at compile time for constant inputs, else at run time. `Span.checked{lo:a,hi:b}` gives `Res[Span,Str]` instead of trapping.
+- `siq test f.sq` runs `test"isqrt rounds down"{assert isqrt(10)==3}`, `prop"name"(x:T){}` (100 shrunk inputs) and `fuzz"name"(d:Bytes){}` (`siq fuzz`). `--filter`, `--list`: `siq topic testing`; `@snapshot`: `siq topic snapshots`; `siq bench`, `siq profile`: `siq topic profile`.
+- A test with fixed fixtures needs `@sim(clean)` before it, else `siq test --sim` injects file and network faults:
 
 ```siqod
 @sim(clean)
@@ -264,19 +220,17 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `abs(n)`. A
 
 Modules:
 
-- `std.io`: `print(text)`, `eprint(text)`, `write(text)`, `read_line()->Opt[Str]`, `read_all()`, `lines()`; `!stdio`
-- `std.proc`: `exit(code)`; `main` may return an `Int` (the status) or a `Res` (1 on `err`)
-- `std.env`: `args()->List[Str]`, `get(name)->Opt[Str]`
+- `std.io`: `eprint(text)`, `write(text)`, `read_line()->Opt[Str]`, `read_all()`, `lines()`; `!stdio`. A failed print traps (closed pipe: quiet status 141)
+- `std.proc`: `exit(code)`; `std.env`: `get(name)->Opt[Str]`; `main` may return an `Int` (the status) or a `Res` (1 on `err`)
 - `std.fs`: `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_,fs.Err]`), `exists(path)->Bool`; `rename`, `copy`, `metadata`, `env.data_dir(app)`: `siq topic files`
 - `std.time`: `now()->time.Instant`, `elapsed(start)->time.Duration`, `unix_millis()`, `sleep(d)` (`!time`); `time.Duration.from_secs(n)`, `d.millis()`. `std.date` (UTC, ISO 8601): `siq topic time`
 - `std.json`: `parse(text)->Res[json.Value,json.Err]`, `print(v)->Str`; `encode(x)->Str`, `decode[T](text)->Res[T,json.Err]` for `@derive(Json)` types; `json.Value`: `siq topic text`
 - `std.task`: `task.scope(|s|..)`, `s.spawn(||..)`, `h.join()`, `task.channel()`, `xs.par_map(f)`; waiting needs `!async`: `siq topic tasks`
 - `std.math`: `PI`, `E`, `clamp`, `sqrt`; `sin`, `vec`, `noise`: `siq topic math`
-- `std.net`: `connect(host,port)`, `listen(host,port)`, `l.accept()`, `c.read_line()`: `siq topic net`, `netplay`
 - `std.http`: `get(url)`, `post(url,text)`->`Res[http.Response,_]` (`status`, `text()`); `http.listen(host,port)?.serve(|req| http.reply(200,text))`
 
-Window `std.window`, `std.ui` (`!ui`): `siq topic window`; sound (`!audio`): `siq topic audio`; gamepads: `siq topic input`; `sdf surf art asset sprite light plane` (with `atlas`), `tensor`, `des`: `siq topic NAME`. `url base64 hash csv date cli log compress png template crypto tls`: `siq topic text`; `regex`: `siq topic regex`; `siq api std.x` lists any module.
-Whole examples (CSV import, `net.fake` clients, server state): `siq topic recipes`; retry with a fake clock: `siq topic time`.
+Window `std.window`, `std.ui` (`!ui`): `siq topic window`; sound (`!audio`): `siq topic audio`; gamepads: `siq topic input`; TCP: `siq topic net`, `netplay`; `sdf surf art asset sprite light plane` (with `atlas`), `tensor`, `des`: `siq topic NAME`. `url base64 hash csv date cli log compress png template crypto tls`: `siq topic text`; `regex`: `siq topic regex`; `siq api std.x` lists any module.
+Whole examples: `siq topic recipes`.
 
 ## Low level
 
@@ -284,4 +238,4 @@ C (`extern "c"{}`, `@link`, `Ptr[T]`, `@layout(c)`, `unsafe{}`, effects `!ffi !u
 
 ## Not Siqod
 
-`x.to_string()` is `"{x}"`; `s.parse::<Int>()` is `s.parse_int()`; `n.digits(2)` is `n.radix(2)`; `for i,x in xs` is `for (i,x) in xs.enumerate()`; `a&&b||!c` is `a and b or not c`.
+`x.to_string()` is `"{x}"`; `s.parse::<Int>()` is `s.parse_int()`; `n.digits(2)` is `n.radix(2)`; `for i,x in xs` is `for (i,x) in xs.enumerate()`. `a&&b||!c`, `elif` and a `;` between statements are read as `a and b or not c`, `else if` and a line break, with the warning W0030.
