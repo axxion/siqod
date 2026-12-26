@@ -73,6 +73,33 @@ fn tokens_of(dir: &Path, name: &str, src: &str) -> Vec<String> {
     spans(dir, name).into_iter().map(|(lo, hi)| src[lo..hi].to_string()).collect()
 }
 
+/// Whether `siq fmt` gave `after` the tokens of `before`. A text with a spelling that is read with W0030 is formatted in the
+/// Siqod one (`!` as `not`, `&&` as `and`, `||` as `or`, `elif` as `else if`, no `;`, parentheses where the binding differs),
+/// so those are compared in one spelling and without parentheses; every other text token for token.
+fn same_tokens(before: &[String], after: &[String]) -> bool {
+    if before == after {
+        return true;
+    }
+    if !before.iter().any(|t| matches!(t.as_str(), "!" | "&&" | "||" | "elif" | ";")) {
+        return false;
+    }
+    let one = |tokens: &[String]| -> Vec<String> {
+        let mut out = vec![];
+        for t in tokens {
+            match t.as_str() {
+                "!" => out.push("not".to_string()),
+                "&&" => out.push("and".to_string()),
+                "||" => out.push("or".to_string()),
+                "elif" => out.extend(["else".to_string(), "if".to_string()]),
+                ";" | "(" | ")" => {}
+                _ => out.push(t.clone()),
+            }
+        }
+        out
+    };
+    one(before) == one(after)
+}
+
 /// What is wrong with the compiler's answer to the program `text`, if anything.
 fn problem(dir: &Path, text: &str) -> Option<String> {
     std::fs::write(dir.join("m.sq"), text).unwrap();
@@ -87,7 +114,7 @@ fn problem(dir: &Path, text: &str) -> Option<String> {
     if f.stdout.trim_end() != "!" {
         // `fmtdump` prints the text with a line break after it.
         let out = f.stdout.strip_suffix('\n').unwrap_or(&f.stdout);
-        if tokens_of(dir, "f.sq", out) != tokens_of(dir, "m.sq", text) {
+        if !same_tokens(&tokens_of(dir, "m.sq", text), &tokens_of(dir, "f.sq", out)) {
             return Some(format!("formatting changed the tokens:\n{out}"));
         }
     }

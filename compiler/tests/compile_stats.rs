@@ -72,7 +72,8 @@ fn grew(stats: &str, stage: &str) -> f64 {
 
 /// 9.805: the library functions a program cannot reach by name are not parsed (the library is shaken, `stdlink.sq`), so the library text of a small
 /// program takes 10 MiB where the whole of `core`, `math` and `io` took 14, and a program of a few hundred lines of the library's
-/// `std.hash` and `std.fs` takes 29 MiB where the whole library took 41.
+/// `std.hash` and `std.fs` takes 29 MiB where the whole library took 41. The library has grown since (`core` by 18 percent: a small
+/// program's library text is 12.4 MiB on Linux, this package's 32.5 MiB), so the gates are 15 and 36; losing the shaking costs far more.
 #[test]
 fn the_library_a_program_does_not_reach_is_not_parsed() {
     if !cfg!(any(windows, target_os = "linux")) {
@@ -81,11 +82,11 @@ fn the_library_a_program_does_not_reach_is_not_parsed() {
     let small = run("stats-shake-small", SMALL, &["check", "--stats", "m.sq"]);
     assert!(small.0, "{}", small.2);
     let g = grew(&small.2, "link library text");
-    assert!(g < 12.0, "hello world: the library text grew by {g} MiB, the gate is under 12:\n{}", small.2);
+    assert!(g < 15.0, "hello world: the library text grew by {g} MiB, the gate is under 15:\n{}", small.2);
     let kv = common::root().join("examples/kvstore");
     let o = common::output_within(Command::new(common::siq()).current_dir(&kv).args(["check", "--stats"])).unwrap();
     let err = common::text(&o.stderr);
     assert!(o.status.success(), "{err}");
     let g = grew(&err, "link library text");
-    assert!(g < 32.0, "kvstore: the library text grew by {g} MiB (41 MiB with the whole library), the gate is under 32:\n{err}");
+    assert!(g < 36.0, "kvstore: the library text grew by {g} MiB, the gate is under 36:\n{err}");
 }

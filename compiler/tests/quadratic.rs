@@ -90,11 +90,11 @@ fn a_long_list_takes_linear_time() {
 
 #[test]
 fn a_very_long_line_with_many_diagnostics_takes_linear_time() {
-    // `|x||x|...` is `||` many times: a diagnostic each, all on one line, and the column of each is counted from its start.
+    // `|x||x|...` is `||` many times (`W0030`): one record with a patch for each, all on one line, and the column of each is counted from its start.
     let src = format!("fn main(){{\nlet f={}1\n}}\n", "|x|".repeat(40000));
     let o = run("quad-line", &["check", "--brief"], &src, 10);
     answers("one long line", &o, 10);
-    assert!(o.stderr.lines().count() > 1000, "diagnostics expected");
+    assert!(o.stderr.matches("||=> or").count() > 1000, "a patch for each `||` expected");
 }
 
 #[test]
