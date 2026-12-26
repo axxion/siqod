@@ -106,7 +106,9 @@ fn main() {
     print("list link: {told(d.list_dir("link").map(|n| n.join(" ")))}")
     print("mkdir link/x: {did(d.create_dir("link/x"))}")
     print("dir link: {told(d.dir("link").map(|_| ""))}")
-    print("exists link/secret: {d.exists("link/secret")}")
+    for name in ["link/secret", "link", "s/link", "s/link/secret", "gone", "s/none", "a/none", "a", "s", "t/s", "t/s/secret", "."] {
+        print("exists {name}: {d.exists(name)}")
+    }
     // A directory narrowed to `t/s`, and then a tree with a link of the name `s` put in the place of `t`. A `Dir` is the directory that was handed over and
     // not its name: it goes with the directory (on Windows a directory that is open below cannot be moved).
     let s = d.dir("t/s").unwrap()
@@ -160,7 +162,47 @@ fn link(target: &Path, at: &Path) {
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))))]
 #[test]
 fn a_directory_on_the_disk_follows_no_link_and_no_replacement() {
-    let dir = common::scratch("fs-dir-disk");
+    follows_no_link(false);
+}
+
+/// The way of a kernel without `openat2`: one part of the name at a time.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_on_the_disk_follows_no_link_without_openat2() {
+    follows_no_link(true);
+}
+
+/// The program from now on gets "no such system call" for `openat2` (a seccomp filter), as on a kernel before 5.6.
+#[cfg(target_os = "linux")]
+fn without_openat2(c: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    #[repr(C)]
+    struct Step(u16, u8, u8, u32);
+    #[repr(C)]
+    struct Filter(u16, *const Step);
+    unsafe extern "C" {
+        fn prctl(option: i32, a: usize, b: usize, c: usize, d: usize) -> i32;
+        fn syscall(nr: i64, a: usize, b: usize, c: usize, d: usize) -> i64;
+    }
+    // The number of the call; is it 437; ENOSYS; allowed.
+    static STEPS: [Step; 4] = [Step(0x20, 0, 0, 0), Step(0x15, 0, 1, 437), Step(6, 0, 0, 0x0005_0026), Step(6, 0, 0, 0x7fff_0000)];
+    let set = || {
+        let f = Filter(4, STEPS.as_ptr());
+        // PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP with SECCOMP_MODE_FILTER; and a look that it works.
+        let ok = unsafe { prctl(38, 1, 0, 0, 0) == 0 && prctl(22, 2, &raw const f as usize, 0, 0) == 0 && syscall(437, 0, 0, 0, 0) == -1 };
+        if ok && std::io::Error::last_os_error().raw_os_error() == Some(38) { Ok(()) } else { Err(std::io::Error::other("no seccomp filter")) }
+    };
+    unsafe { c.pre_exec(set) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn without_openat2(_: &mut Command) {
+    unreachable!()
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))))]
+fn follows_no_link(walk: bool) {
+    let dir = common::scratch(if walk { "fs-dir-walk" } else { "fs-dir-disk" });
     let jail = dir.join("jail");
     let out = dir.join("outside");
     for d in [&jail.join("s"), &jail.join("t/s"), &jail.join("p"), &out] {
@@ -179,8 +221,12 @@ fn a_directory_on_the_disk_follows_no_link_and_no_replacement() {
         link(&out, &jail.join(at));
     }
     link(&dir.join("nowhere"), &jail.join("gone"));
-    let exe = common::build_exe("fsdir", PROGRAM, &[]).unwrap_or_else(|e| panic!("{e}"));
-    let o = Command::new(&exe).current_dir(&dir).output().unwrap();
+    let exe = common::build_exe(if walk { "fsdirwalk" } else { "fsdir" }, PROGRAM, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let mut c = Command::new(&exe);
+    if walk {
+        without_openat2(&mut c);
+    }
+    let o = c.current_dir(&dir).output().unwrap();
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     let t = all_text(&o);
     // The links first, so that removing the tree cannot go through one.
@@ -212,7 +258,9 @@ fn a_directory_on_the_disk_follows_no_link_and_no_replacement() {
     for start in ["list link: ", "mkdir link/x: ", "dir link: "] {
         assert!(line(start).contains("refused: a part of the name is a link"), "{t}");
     }
-    assert_eq!(line("exists link/secret"), "exists link/secret: false");
+    for (name, there) in [("link/secret", false), ("link", false), ("s/link", false), ("s/link/secret", false), ("gone", false), ("s/none", false), ("a/none", false), ("a", true), ("s", true), ("t/s", true), ("t/s/secret", true), (".", true)] {
+        assert_eq!(line(&format!("exists {name}: ")), format!("exists {name}: {there}"));
+    }
     assert_eq!(line("before"), "before: ok inside");
     assert_eq!(line("g: "), "g: ok one two [\"deep\", \"g\"] false");
     assert_eq!(line("empty: "), "empty: 0 [\"g\"]");
@@ -226,6 +274,133 @@ fn a_directory_on_the_disk_follows_no_link_and_no_replacement() {
     assert_eq!(line("replaced: "), "replaced: ok  false true");
     assert!(line("copy: ").contains("the directory is closed"), "{t}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const RACE: &str = r#"use std.fs
+
+struct Seen {
+    good: Int
+    refused: Int
+    escaped: Int
+}
+
+fn main() {
+    var s = Seen{good: 0, refused: 0, escaped: 0}
+    let d = fs.dir("jail").unwrap()
+    for i in 0..ROUNDS {
+        // `here/s` is now a directory of the tree and now a link that leads out of it. `only` is outside alone.
+        match d.read_text("here/s/secret") {
+            ok(t) => if t == "inside" { s.good += 1 } else { s.escaped += 1 }
+            err(_) => s.refused += 1
+        }
+        match d.read_text("here/s/deep/secret") {
+            ok(t) => if t == "inside" { s.good += 1 } else { s.escaped += 1 }
+            err(_) => s.refused += 1
+        }
+        for name in ["here/s/only", "here/s/deep/only"] {
+            if d.exists(name) { s.escaped += 1 }
+            if d.read_bytes(name).is_ok() { s.escaped += 1 }
+            if d.remove(name).is_ok() { s.escaped += 1 }
+            if d.rename(name, "taken").is_ok() { s.escaped += 1 }
+        }
+        if d.list_dir("here/s").unwrap_or([]).contains("only") { s.escaped += 1 }
+        match d.dir("here/s") {
+            ok(e) => {
+                if e.exists("only") { s.escaped += 1 }
+                e.close()
+            }
+            err(_) => {}
+        }
+        // What these make must be in the tree: the test looks outside when the program has ended.
+        let _ = d.write_text("here/s/w{i % 4}", "x")
+        let _ = d.append_text("here/s/deep/w", "")
+        let _ = d.create_dir("here/s/made/two")
+        let _ = d.write_text("file", "y")
+        let _ = d.rename("file", "here/s/moved")
+    }
+    print("{s.good} {s.refused} {s.escaped}")
+}
+"#;
+
+/// A part of the name is a directory of the tree and a link out of it in turns, as fast as another thread can rename them, while the program works through it.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))))]
+fn race(walk: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = common::scratch(if walk { "fs-dir-race-walk" } else { "fs-dir-race" });
+    let here = dir.join("jail/here");
+    let out = dir.join("outside");
+    for (d, text) in [(here.join("s"), "inside"), (out.clone(), "CANARY")] {
+        std::fs::create_dir_all(d.join("deep")).unwrap();
+        for f in ["secret", "deep/secret"] {
+            std::fs::write(d.join(f), text).unwrap();
+        }
+    }
+    for f in ["only", "deep/only"] {
+        std::fs::write(out.join(f), "CANARY").unwrap();
+    }
+    link(&out, &here.join("link"));
+    let src = RACE.replace("ROUNDS", if cfg!(windows) { "2000" } else { "20000" });
+    let exe = common::build_exe(if walk { "fsdirracewalk" } else { "fsdirrace" }, &src, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let stop = AtomicBool::new(false);
+    let (o, turns) = std::thread::scope(|scope| {
+        let swap = scope.spawn(|| {
+            // (Windows refuses to move a directory while a file below it is open: again until it goes.)
+            // `create_dir` makes the parents that are missing, so between two renames it may make an `s` of its own: that goes.
+            let again = |a: &str, b: &str| {
+                while std::fs::rename(here.join(a), here.join(b)).is_err() {
+                    if b == "s" {
+                        let _ = std::fs::remove_dir_all(here.join(b));
+                    }
+                }
+            };
+            let mut turns = 0;
+            while !stop.load(Ordering::Relaxed) {
+                again("s", "real");
+                again("link", "s");
+                std::thread::yield_now();
+                again("s", "link");
+                again("real", "s");
+                std::thread::yield_now();
+                turns += 1;
+            }
+            turns
+        });
+        let mut c = Command::new(&exe);
+        if walk {
+            without_openat2(&mut c);
+        }
+        let o = c.current_dir(&dir).output();
+        stop.store(true, Ordering::Relaxed);
+        (o.unwrap(), swap.join().unwrap())
+    });
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    let _ = std::fs::remove_file(here.join("link")).or_else(|_| std::fs::remove_dir(here.join("link")));
+    let t = all_text(&o);
+    assert!(o.status.success(), "{t}");
+    let seen: Vec<u64> = t.split_whitespace().map(|w| w.parse().unwrap()).collect();
+    println!("{turns} turns; good, refused, escaped: {seen:?}");
+    assert_eq!(seen[2], 0, "a name led out of the directory: {t}");
+    assert!(seen[0] > 0 && seen[1] > 0 && turns > 10, "nothing raced: {turns} turns, {t}");
+    let mut names: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["deep", "only", "secret"], "something was made or removed outside");
+    assert_eq!(std::fs::read_dir(out.join("deep")).unwrap().count(), 2, "something was made or removed outside");
+    for f in ["secret", "only", "deep/secret", "deep/only"] {
+        assert_eq!(std::fs::read_to_string(out.join(f)).unwrap(), "CANARY");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))))]
+#[test]
+fn a_name_that_becomes_a_link_while_it_is_used_leads_nowhere() {
+    race(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_becomes_a_link_while_it_is_used_leads_nowhere_without_openat2() {
+    race(true);
 }
 
 /// A file is read in one call up to 1 MiB and in pieces above.
@@ -256,5 +431,5 @@ fn where_the_system_has_no_such_call_a_directory_of_the_disk_is_refused() {
 fn a_directory_in_memory_is_the_memory_file_system() {
     let o = siq(&common::root().join("compiler/tests/fs_dir"), &["test", "memory.sq"]);
     let t = all_text(&o);
-    assert!(o.status.success() && t.contains("3 passed, 0 failed"), "{t}");
+    assert!(o.status.success() && t.contains("4 passed, 0 failed"), "{t}");
 }
