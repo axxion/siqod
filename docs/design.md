@@ -840,6 +840,7 @@ Tools and agents talk to the compiler directly.
 | `siq ctx <symbol>` | The minimum context needed to use a symbol: signatures, types, docs, no bodies. |
 | `siq query type <file:line:col>` | Type of an expression. |
 | `siq query refs <name> [path] [--json]` | Every reference to one declaration (function, method, type, field, case, constant, module alias, local as `fn.local` or `file:line:col`) in the package and its tests, by the compiler's resolution (`selfhost/src/refs.sq`): strings and comments never count, a field is not the local of its name. An identifier that resolves to nothing is listed as unresolved and `--json` says `complete: false`. |
+| `siq rename <old> <new> [path] [--dry-run] [--json]` | Renames that declaration (a trait method with its impls). Refused, with nothing written: an unresolved identifier of the old name, `main`, `extern`, `@export`, a method a library trait requires, or an edit after which the diagnostics or the meaning of any identifier differ (a taken or shadowing name). The whole package is checked again with the edits in memory before a file is written. |
 | `siq query callers <file> <fn>` | Call sites and references of a function, `module.fn` or `Type.method` in all sources of the package of the file (not in packages that depend on it). An unknown name is an error, not "no uses". |
 | `siq api <file \| std.module>` | Compressed public API: signatures and docs, no bodies, no private fields. |
 | `siq expand <item>` | Code after `comptime` and derives. |

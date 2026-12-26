@@ -1,15 +1,20 @@
-// `siq query refs NAME [PATH]`: the references of a declaration, by the index of the program (`refs.sq`). A package is one program from its root and
+// `siq query refs NAME [PATH]` and `siq rename OLD NEW [PATH]`: the references of a declaration and a rename that is
+// checked against the index of the program before and after (`refs.sq`). A package is one program from its root and
 // another from `src/lib.sq`; both are read, with every module of `src/`, so "no references" means none in the package.
 use std.fs
 use pkg.build
+use pkg.builtins
 use pkg.cliout
 use pkg.diag
 use pkg.front
+use pkg.lexer
 use pkg.lower
+use pkg.manifest
 use pkg.package
 use pkg.parser
 use pkg.refs
 use pkg.runner
+use pkg.shaderadapt
 use pkg.srcread
 use pkg.tools
 // One reference, by file and offset in the file.
@@ -425,4 +430,354 @@ if not unsure.is_empty(){
 errs=cliout.line("note: the unresolved ones may or may not mean this {sym.kind} (`siq check`)")
 }
 cliout.Out{status:0,out:Str.join_all(lines),errs:errs}
+}
+// ------------------------------------------------------------ rename
+struct Edit{
+file:Str
+lo:Int
+len:Int
+line:Int
+col:Int
+mode:Int
+text:Str
+}
+fn ident_ok(s:Str)->Bool{
+if s.is_empty()or s=="_"{
+return false
+}
+for i in 0..s.byte_len(){
+let b=s.byte_at(i)
+let letter=(b>=65 and b<=90)or(b>=97 and b<=122)or b==95
+if not(letter or(i>0 and b>=48 and b<=57)){
+return false
+}
+}
+true
+}
+// Why `new` cannot name a symbol of this kind, or "".
+fn bad_name(kind:Str,new:Str)->Str{
+if not ident_ok(new){
+return "`{new}` is not an identifier"
+}
+if lexer.keyword(new)!=""or new=="self"or new=="Self"{
+return "`{new}` is a word of the language"
+}
+if builtins.builtin_values().contains(new)or builtins.builtin_types().contains(new){
+return "`{new}` is a built-in name"
+}
+let first=new.byte_at(0)
+let upper=first>=65 and first<=90
+if["struct","enum","trait","type","case","type parameter"].contains(kind)and not upper{
+return "the name of a {kind} starts with an uppercase letter"
+}
+if kind=="constant"{
+for i in 0..new.byte_len(){
+let b=new.byte_at(i)
+if b>=97 and b<=122{
+return "a constant is SCREAMING_SNAKE_CASE"
+}
+}
+}else if not["struct","enum","trait","type","case","type parameter"].contains(kind)and upper{
+return "the name of a {kind} starts with a lowercase letter"
+}
+""
+}
+fn replacement(mode:Int,old:Str,new:Str)->Str{
+if mode==1{
+"{new}: {old}"
+}else if mode==2{
+"{old}: {new}"
+}else if mode==3{
+"{old} as {new}"
+}else{
+new
+}
+}
+// Where the token of `key` that was at `file:lo` is after the edits.
+fn moved(edits:Map[Str,List[Edit]],at:Map[Str,Int],file:Str,lo:Int,key:Str,target:Str,old:Str,new:Str)->Int{
+var out=lo
+match edits.get(file){
+some(list)=>{
+for e in list{
+if e.lo<lo{
+out+=e.text.byte_len()-e.len
+}
+}
+}
+none=>{}
+}
+match at.get("{file}:{lo}"){
+some(mode)=>{
+if mode==1 and key!=target{
+out+=new.byte_len()+2
+}else if mode==2 and key!=target{
+out+=old.byte_len()+2
+}else if mode==3{
+out+=old.byte_len()+4
+}
+}
+none=>{}
+}
+out
+}
+fn applied(text:Str,list:List[Edit])->Str{
+var parts:List[Str]=[]
+var from=0
+for e in list{
+parts.push(text.byte_slice(from,e.lo))
+parts.push(e.text)
+from=e.lo+e.len
+}
+parts.push(text.byte_slice(from,text.byte_len()))
+Str.join_all(parts)
+}
+// The diff of one file whose lines keep their number.
+fn patch_of(file:Str,old:Str,new:Str)->Str{
+let a=old.split("\n")
+let b=new.split("\n")
+var out:List[Str]=["--- {file}\n+++ {file}\n"]
+var k=0
+while k<a.len()and k<b.len(){
+if a[k]==b[k]{
+k+=1
+continue
+}
+var end=k
+while end<a.len()and end<b.len()and a[end]!=b[end]{
+end+=1
+}
+out.push("@@ -{k + 1},{end - k} +{k + 1},{end - k} @@\n")
+for i in k..end{
+out.push("-{a[i].trim_end()}\n")
+}
+for i in k..end{
+out.push("+{b[i].trim_end()}\n")
+}
+k=end
+}
+Str.join_all(out)
+}
+fn refused(json:Bool,why:Str,spots:List[Str])->cliout.Out{
+if json{
+let text="\{\"renamed\":false,\"error\":{diag.json_str(why)},\"places\":[{spots.map(|s|diag.json_str(s)).join(",")}]\}"
+return cliout.Out{status:1,out:cliout.line(text),errs:""}
+}
+var lines=[cliout.line("error: {why}")]
+for s in spots.take(20){
+lines.push(cliout.line("  {s}"))
+}
+if spots.len()>20{
+lines.push(cliout.line("  ... {spots.len() - 20} more"))
+}
+cliout.Out{status:1,out:"",errs:Str.join_all(lines)}
+}
+// What differs between the program before the edits (mapped) and after them: empty when it means the same.
+fn differences(before:World,after:World,edits:Map[Str,List[Edit]],target:Str,old:Str,new:Str)->List[Str]{
+var at:Map[Str,Int]=Map.new()
+for f in edits.keys(){
+for e in edits.get(f).unwrap_or([]){
+at["{e.file}:{e.lo}"]=e.mode
+}
+}
+var out:List[Str]=[]
+var had:Set[Str]=Set.new()
+for d in before.diags{
+let _n=had.insert("{d.0} {d.1}:{moved(edits, at, d.1, d.2, "", target, old, new)}")
+}
+var has:Set[Str]=Set.new()
+for d in after.diags{
+let id="{d.0} {d.1}:{d.2}"
+let _n=has.insert(id)
+if not had.contains(id){
+out.push("new: {d.3}")
+}
+}
+for d in before.diags{
+if not has.contains("{d.0} {d.1}:{moved(edits, at, d.1, d.2, "", target, old, new)}"){
+out.push("gone: {d.3}")
+}
+}
+var meant:Set[Str]=Set.new()
+var from:Map[Str,Rec]=Map.new()
+for r in before.recs{
+let lo=moved(edits,at,r.file,r.lo,r.key,target,old,new)
+let dlo=moved(edits,at,r.dfile,r.dlo,r.key,target,old,new)
+let id="{r.file}:{lo} {r.dfile}:{dlo}"
+let _n=meant.insert(id)
+from[id]=r
+}
+var means:Set[Str]=Set.new()
+for r in after.recs{
+let id="{r.file}:{r.lo} {r.dfile}:{r.dlo}"
+let _n=means.insert(id)
+if not meant.contains(id){
+out.push("{r.file}:{r.line}:{r.col} would mean {described(after, r.key)}")
+}
+}
+for id in meant{
+if not means.contains(id){
+match from.get(id){
+some(r)=>out.push("{r.file}:{r.line}:{r.col} would no longer mean {described(before, r.key)}")
+none=>{}
+}
+}
+}
+var lost:Set[Str]=Set.new()
+for u in before.unresolved{
+let _n=lost.insert("{u.file}:{moved(edits, at, u.file, u.lo, "", target, old, new)}")
+}
+for u in after.unresolved{
+if not lost.contains("{u.file}:{u.lo}"){
+out.push("{u.file}:{u.line}:{u.col}: `{u.text}` would no longer resolve")
+}
+}
+out
+}
+/// `siq rename OLD NEW [PATH] [--dry-run] [--json]`.
+pub fn rename_run(args:List[Str])->cliout.Out!fs!net!env!stdio{
+var pos:List[Str]=[]
+var std=""
+var k=1
+while k<args.len(){
+if args[k]=="--std"and k+1<args.len(){
+std=args[k+1]
+k+=1
+}else if not args[k].starts_with("--"){
+pos.push(args[k].replace("\\","/"))
+}else if args[k]!="--dry-run"and args[k]!="--json"{
+return cliout.failure(2,"unknown option `{args[k]}`")
+}
+k+=1
+}
+if pos.len()<2 or pos.len()>3{
+return cliout.Out{status:2,out:"",errs:cliout.line("usage: siq rename <old> <new> [file.sq|package] [--dry-run] [--json]")}
+}
+let json=args.contains("--json")
+let dry=args.contains("--dry-run")
+let new=pos[1]
+let at=match places(if pos.len()==3{pos[2]}else{""}){
+ok(x)=>x
+err(m)=>return cliout.failure(2,m)
+}
+// (as `siq fix`: a link under `src/` is not followed, nothing is written through one)
+if at.root!=""{
+let why=manifest.source_link_refusal(at.root)
+if why!=""{
+return cliout.failure(2,"{why}. Nothing was written")
+}
+}
+let stddir=build.std_dir(std)
+let before=match gather(at,stddir,[]){
+ok(x)=>x
+err(o)=>return o
+}
+let target=match one(before,pos[0]){
+ok(x)=>x
+err(m)=>return refused(json,m,[])
+}
+let sym=match before.syms.get(target){
+some(s)=>s
+none=>return refused(json,"no symbol",[])
+}
+let old=sym.name
+if sym.fixed!=""{
+return refused(json,"cannot rename {described(before, target)}: {sym.fixed}",[])
+}
+if new==old{
+return refused(json,"`{new}` is its name already",[])
+}
+let why=bad_name(sym.kind,new)
+if why!=""{
+return refused(json,why,[])
+}
+var unsure:List[Str]=[]
+for u in before.unresolved{
+if u.text==old{
+unsure.push("{u.file}:{u.line}:{u.col}: {before.line_text(u.file, u.line)}")
+}
+}
+if not unsure.is_empty(){
+return refused(json,"`{old}` stands where the program does not say what it means (fix the errors there first; `siq check`)",unsure)
+}
+var edits:Map[Str,List[Edit]]=Map.new()
+var total=0
+for r in of(before,target){
+if not before.editable.contains(r.file){
+return refused(json,"{r.file}:{r.line}:{r.col} is outside the sources of the package",[])
+}
+var list=edits.get(r.file).unwrap_or([])
+if list.any(|e|e.lo==r.lo){
+continue
+}
+list.push(Edit{file:r.file,lo:r.lo,len:r.len,line:r.line,col:r.col,mode:r.mode,text:replacement(r.mode,old,new)})
+edits[r.file]=list
+total+=1
+}
+var over:List[(Str,Str)]=[]
+var originals:Map[Str,Str]=Map.new()
+let files=edits.keys().sorted()
+for f in files{
+let text=match srcread.text(f){
+ok(t)=>t
+err(_)=>return cliout.failure(2,"cannot read `{f}`")
+}
+// (the offsets are of the text the compiler read)
+if before.texts.get(f)!=some(text){
+return refused(json,"`{f}` is not the text the compiler reads (a shader file, or it changed)",[])
+}
+originals[f]=text
+let changed=applied(text,edits.get(f).unwrap_or([]))
+if shaderadapt.expand(changed)!=changed{
+return refused(json,"`{f}` is rewritten by the compiler before it reads it",[])
+}
+over.push((overlay_path(at.root,f),changed))
+}
+let after=match gather(at,stddir,over){
+ok(x)=>x
+err(o)=>return refused(json,"`{new}` breaks the program",[(o.errs+o.out).trim()])
+}
+let wrong=differences(before,after,edits,target,old,new)
+if not wrong.is_empty(){
+return refused(json,"renaming {described(before, target)} to `{new}` would change what the program means (a name is taken, or one would hide the other)",wrong)
+}
+if not dry{
+for i in 0..files.len(){
+match fs.write_text_atomic(files[i],over[i].1){
+ok(_)=>{}
+err(_)=>return cliout.failure(2,"cannot write `{files[i]}`; {i} of {files.len()} files were written")
+}
+}
+}
+var warn=sym.note
+if json{
+var list:List[Str]=[]
+for f in files{
+for e in edits.get(f).unwrap_or([]){
+list.push("\{\"file\":{diag.json_str(f)},\"line\":{e.line},\"col\":{e.col},\"offset\":{e.lo},\"len\":{e.len},\"text\":{diag.json_str(e.text)}\}")
+}
+}
+let text="\{\"renamed\":{not dry},\"dry_run\":{dry},\"from\":{diag.json_str(sym.spellings[0])},\"to\":{diag.json_str(new)},\"edits\":[{list.join(",")}],\"note\":{diag.json_str(warn)}\}"
+return cliout.Out{status:0,out:cliout.line(text),errs:""}
+}
+var out:List[Str]=[]
+if dry{
+for i in 0..files.len(){
+out.push(patch_of(files[i],originals.get(files[i]).unwrap_or(""),over[i].1))
+}
+}
+out.push("{if dry{"would rename"}else{"renamed"}} {sym.kind} `{sym.spellings[0]}` to `{new}`: {total} place{if total==1{""}else{"s"}} in {files.len()} file{if files.len()==1{""}else{"s"}}{if dry{" (dry run, nothing written)"}else{""}}\n")
+cliout.Out{status:0,out:Str.join_all(out),errs:if warn==""{""}else{cliout.line("note: {warn}")}}
+}
+// The path under which the package loader reads `file` (a canonical path).
+fn overlay_path(root:Str,file:Str)->Str{
+if root==""{
+return file
+}
+let probe=tools.canon_path("{root}/x")
+let prefix=probe.byte_slice(0,probe.byte_len()-1)
+"{root}/{file.byte_slice(prefix.byte_len(), file.byte_len())}"
+}
+/// `rename`, printed.
+pub fn rename_cli(args:List[Str])!fs!io!net!unsafe!ffi!env!stdio{
+cliout.show(rename_run(args))
 }

@@ -55,7 +55,7 @@ The package is named `siq` and builds `target/siq` (`target/siq.exe` on Windows)
 | `siq check [PATH...] [--json\|--brief]` | diagnostics (`ok`, or status 1 on errors) |
 | `siq build [PATH] [-o OUT] [--target windows\|linux\|linux-arm64\|macos\|ios-arm64\|ios-sim\|android-arm64\|android-x64\|android\|freestanding\|wasm] [--web] [--exe\|--lib\|--apk] [--bundle-id ID] [--profile FILE] [--sign IDENTITY] [--check-leaks] [-g]` | executables (with the execute bit on Linux and macOS hosts); for Android an APK, its shared object (`--lib`) or an executable for `adb shell` (`--exe`); for iOS an `.app` bundle (for a device with `--bundle-id`, `--profile` and `--sign`) or an executable for `xcrun simctl spawn` (`--exe`) |
 | `siq fmt [--check] [FILE...]`, `siq fix [--all] [--dry-run] [FILE...]` | formats in place, applies the machine-applicable fixes |
-| `siq ctx FILE SYMBOL`, `siq api FILE\|std.MODULE`, `siq query type FILE:LINE:COL`, `siq query refs NAME`, `siq query callers FILE FN` | signatures, public API, types and references |
+| `siq ctx FILE SYMBOL`, `siq api FILE\|std.MODULE`, `siq query type FILE:LINE:COL`, `siq query refs NAME`, `siq query callers FILE FN`, `siq rename OLD NEW` | signatures, public API, types, references and renaming |
 | `siq explain [CODE]`, `siq new NAME`, `siq version`, `siq help` | diagnostic codes, a new package, the version, the usage |
 | `siq lock [--release]`, `siq semver` | `siq.lock` and the public API check |
 | `siq migrate [--to EDITION] [--dry-run]` | rewrites the package for the next edition with the patches of `fix`, then changes `edition` in `siq.toml` (6.7) |

@@ -175,6 +175,7 @@ A function with no effects is pure. A `pub` function declares all its effects; p
 ## Contracts and tests
 
 - `requires n>=0` and `ensures|r|r*r<=n` stand between the signature and the `{` (on a line of its own), `invariant lo<=hi` after the fields of a struct `Span`. Pure; checked at compile time for constant inputs, else at run time. `Span.checked{lo:a,hi:b}` gives `Res[Span,Str]` instead of trapping.
+- To change a name, `siq rename old new` (`--dry-run`; `Type.member`, `module.item`, `fn.local`); `siq query refs name` lists its uses.
 - `siq test f.sq` runs `test"isqrt rounds down"{assert isqrt(10)==3}`, `prop"name"(x:T){}` (100 shrunk inputs) and `fuzz"name"(d:Bytes){}` (`siq fuzz`). `--filter`, `--list`: `siq topic testing`; `@snapshot`: `siq topic snapshots`; `siq bench`, `siq profile`: `siq topic profile`.
 - A test with fixed fixtures needs `@sim(clean)` before it, else `siq test --sim` injects file and network faults:
 
