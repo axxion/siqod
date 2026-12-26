@@ -24,6 +24,7 @@ const SKIPPED: &[&str] = &[
     "e0005_brace_by_indent.sq",
     "e0005_brackets.sq",
     "e0005_comma_line.sq",
+    "e0005_else_if_chain.sq",
     "e0005_missing_last_brace.sq",
     "e0005_one_missing_depth1.sq",
     "e0005_one_missing_depth3.sq",
@@ -69,13 +70,10 @@ const SKIPPED: &[&str] = &[
     "e0101_item.sq",
     "e0102_endline.sq",
     "e0102_main.sq",
-    "e0103_one_line_block.sq",
-    "e0103_semicolon.sq",
+    "e0103_in_brackets.sq",
     "e0104_chained.sq",
     "e0105_body.sq",
     "e0105_fnptr_top.sq",
-    "e0106_operators.sq",
-    "e0106_tight_operators.sq",
     "e0107_testname.sq",
     "e0108_type.sq",
     "e0109_keyword_name.sq",
@@ -535,6 +533,16 @@ fn the_core_agrees_on_the_diagnostic_fixtures() {
     });
     let (differ, skipped): (Vec<_>, Vec<_>) = found.into_iter().unzip();
     judge(differ.concat(), skipped.concat(), DIFFER, SKIPPED);
+}
+
+/// `--core-enforce --effects` prints the errors itself: one record for each cause there too, as `--brief` has it.
+#[test]
+fn the_core_gathers_repeated_errors_where_it_prints_the_effects() {
+    let dir = common::root().join("compiler/tests/diag");
+    let ast = common::siq_in(&dir, &["check", "--brief", "e0405_local_copy.sq"]);
+    let core = common::siq_in(&dir, &["check", "--core-enforce", "--effects", "e0405_local_copy.sq"]);
+    assert!(ast.stderr.contains("E0405"), "{}{}", ast.stdout, ast.stderr);
+    assert_eq!((core.status, core.stderr), (ast.status, ast.stderr));
 }
 
 /// Values that are made by a `with` block or an operator and go into a function type that lists its effects, `comptime` in a
