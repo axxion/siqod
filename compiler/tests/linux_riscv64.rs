@@ -192,8 +192,11 @@ fn programs_run_on_linux_riscv64_like_on_the_interpreter() {
         let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         // The servers (`http_server`, `netplay_echo/src/server`) serve until they are stopped; C needs a library.
+        // `concat` (a tool of `examples/forge`) returns an error without its arguments, which `interp_status` reads as a program that
+        // does not compile. A program of `std.vulkan` names the device it finds, and `regex_kernel` says whether there is a matching
+        // kernel, which only the interpreter has.
         // These print measured frame times, so two runs differ (`opt.rs` and `macos.rs` leave them out for the same reason).
-        if name == "background_worker" || name == "chunk_queue" || name == "http_server" || name == "server" || text.contains("extern \"c\"") {
+        if name == "background_worker" || name == "chunk_queue" || name == "http_server" || name == "server" || name == "concat" || name == "regex_kernel" || text.contains("use std.vulkan") || text.contains("extern \"c\"") {
             continue;
         }
         let Some(Ok(image)) = executable(&text, &format!("{name}.sq"), "linux-riscv64", true, false) else { continue };
@@ -207,7 +210,7 @@ fn programs_run_on_linux_riscv64_like_on_the_interpreter() {
             assert_eq!(stdout, std::fs::read_to_string(&expected).unwrap().replace("\r\n", "\n"), "{name}: output");
             assert_eq!(native.status.code(), Some(0), "{name}: {stderr}");
         } else {
-            let (out, trap, status) = common::interp_status(&text, &[]).expect("the interpreter runs it");
+            let (out, trap, status) = common::interp_status(&text, &[]).unwrap_or_else(|| panic!("the interpreter does not run {}", path.display()));
             assert_eq!(stdout, out, "{name}: output");
             match trap {
                 None => assert_eq!(native.status.code(), Some(status), "{name}: {stderr}"),

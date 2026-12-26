@@ -31,8 +31,8 @@ COMPILER = Path(__file__).resolve().parents[2]
 LOGS = COMPILER / "target" / "run_all"
 
 # Binaries with a test that asserts how long something takes, or how one time compares with another, or whose recorded output depends on
-# when threads and sockets get their turn (cancel, contain, h2, shutdown, traps: each has failed on a loaded machine): run alone, after the rest.
-SERIAL = ["bench", "bytes_speed", "cancel", "contain", "h2", "intervals_scale", "native", "quadratic", "shutdown", "task", "traps"]
+# when threads and sockets get their turn (cancel, contain, determinism, h2, shutdown, traps: each has failed on a loaded machine): run alone, after the rest.
+SERIAL = ["bench", "bytes_speed", "cancel", "contain", "determinism", "h2", "intervals_scale", "native", "quadratic", "shutdown", "task", "traps"]
 # Single tests of the same kind in a binary too long to run alone as a whole: left out of the run beside the others, run by name after it.
 # (`detached_threads_..` starts 600 threads against a limit of 60 s: under a second on a free machine, past the limit on a loaded one)
 ALONE = {"lost_err": ["detached_threads_give_their_places_back"], "mcp": ["run_and_test_stop_at_the_time_limit"]}
