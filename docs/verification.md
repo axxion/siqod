@@ -539,7 +539,8 @@ A ceiling (`siq run --ceiling`, `siq mcp --allow`, the grants of a dependency) i
 | 1 | `d67c533`, the second seed | the Rust compiler, stage 1 from the tree with the 7-line patch | the pinned files of 4 systems |
 | 2 | `557ed90`, the third seed | link 1 | the pinned files of 3 systems and the unpinned `siq-linux-arm64` |
 | 3 | `a599253a`, a bridge (no release): the last commit that link 2 builds (the next one uses `std.proc.run`, which the seed's library lacks) | link 2 | the hashes the chain wrote the first time |
-| tree | the working tree | link 3 (`-Tree`) | stage 2 = stage 3 |
+| 4 | `852f38f77`, a bridge (no release): the first commit whose compiler builds itself in half the memory (1,455 MiB of commit instead of 3,040 on Windows). Link 3 needs about 3.6 GiB to build the sources of 2026-12-26 and passes the 4 GiB heap limit where it builds them for macOS; this link builds them in 1.8 GiB | link 3 | the hashes the chain wrote the first time |
+| tree | the working tree | link 4 (`-Tree`) | stage 2 = stage 3 |
 
 Each link is three stages as `bootstrap.ps1` does them (stage 1 by the compiler of the link before, stage 2 by stage 1, stage 3 by stage 2; stage 2 and 3 must be equal), the other three systems' files are cross-built by stage 2, and every hash must be the recorded one. The script stops at the first link and file that differ, names the recorded and the rebuilt hash and says that every link before matched. The sources are `git archive COMMIT selfhost`, never the working tree. A new seed or bridge is added with `-Add COMMIT` (`docs/seed-release.md`); `the_chain_manifest_agrees_with_the_pins_and_the_history` (`compiler/tests/repro.rs`) keeps the manifest, the pins and the history consistent without the hour a rebuild takes.
 
@@ -550,7 +551,7 @@ Each link is three stages as `bootstrap.ps1` does them (stage 1 by the compiler 
 
 **What it does not prove.** That the sources are honest (the chain ties binaries to sources; reading the sources is review); that `rustc`, the linker, the processor or the operating system are (they are the root: a defect in the Rust compiler's own code that is also the same defect in the seed is not a divergence); that a miscompilation that all links share is absent (the differential tests below look for those); that a bridge is a release (a bridge is a commit nobody published: its hashes are what the chain made when it was recorded, and the only check is that they come out again); anything about the AArch64 Linux file of the third release, which no machine has run (`docs/seed-release.md`).
 
-**When the chain breaks.** A link whose compiler cannot build the next release's tree needs a bridge: the last commit it builds (found by trying commits in order, binary search is enough: the language only grows) built first, its hashes recorded with `-Add`. A commit whose sources use what its own compiler introduced, so that no earlier compiler can read it, needs a bridge patch for stage 1, as `d67c533` does: the smallest renames, applied to stage 1 only, so that the commit's own stage 2 and 3 are the commit.
+**When the chain breaks.** A link whose compiler cannot build the next release's tree (the language moved, or the sources have grown until the link is `out of memory`) needs a bridge: the last commit it builds (found by trying commits in order, binary search is enough: the language only grows) built first, its hashes recorded with `-Add`. A commit whose sources use what its own compiler introduced, so that no earlier compiler can read it, needs a bridge patch for stage 1, as `d67c533` does: the smallest renames, applied to stage 1 only, so that the commit's own stage 2 and 3 are the commit.
 
 ## Reproducible builds: what was checked and what depends on what (6.3, 6.3d)
 
