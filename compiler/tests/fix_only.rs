@@ -35,7 +35,7 @@ fn every_record_with_a_patch_says_how_certain_it_is() {
 }
 
 /// Two safe patches of different codes, both warnings: an unused binding (W0001) and a backslash that starts no escape (W0010). A third
-/// program has a stray `;` (E0103), which stops the checker before it reports the unused binding.
+/// program has a stray `;` (W0030) next to an unused binding.
 const TWO: &str = "fn main() {\n    let spare = 3\n    print(\"a\\d\")\n}\n";
 const SEMI: &str = "fn main() {\n    let spare = 3\n    print(1);\n}\n";
 
@@ -65,7 +65,7 @@ fn only_applies_the_patches_of_the_codes_given() {
     let (text, said, _) = run(&["--only", "W0001,W0010"]);
     assert_eq!(text, escaped.replace("let spare", "let _spare"), "{said}");
     // The `;` goes, and what the checker reports afterwards (the unused binding) is not one of the codes asked for.
-    let (text, said, _) = run_on(SEMI, &["--only", "E0103"]);
+    let (text, said, _) = run_on(SEMI, &["--only", "W0030"]);
     assert_eq!(text, SEMI.replace("print(1);", "print(1)"), "{said}");
 }
 

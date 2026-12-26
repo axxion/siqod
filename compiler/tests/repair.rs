@@ -79,7 +79,7 @@ fn the_repair_loop_script_measures_deterministically() {
     // Every code whose fix is exact must be repaired by one `siq fix`.
     for row in a.get("codes").and_then(|c| c.as_array()).unwrap() {
         let code = row.get("code").and_then(|c| c.as_str()).unwrap();
-        if ["E0103", "E0106", "E0440"].contains(&code) {
+        if ["E0103", "W0030", "E0440"].contains(&code) {
             let n = row.get("programs").and_then(|c| c.as_i64()).unwrap();
             let ok = row.get("compiles_after_fix").and_then(|c| c.as_i64()).unwrap();
             assert_eq!(n, ok, "{code}: {ok} of {n} programs compile after one `siq fix`");
