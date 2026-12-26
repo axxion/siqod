@@ -2,6 +2,20 @@
 
 `with v { .. }` and `with x = v { .. }` call `v.exit()` (trait `Scope`: `fn exit(mut self)`) on every way out of the block: its end, `return`, `break`, `continue`, `?`. A trap runs no `exit`, and a cancelled task runs only the ones that cannot wait (W0026). Write `impl Scope for T` for a type of yours.
 
+`exit` is the same on every way out. A type that must end differently after a failure also writes `fn exit_err(mut self)`: it runs just before `exit` when `return`, `?`, `break` or the block itself gives an `err`, or a cancel stops the task (not for `none`, nor for an `err` handled in the block). It has only effects that `exit` has. It notes the failure in `self`, or ends the value at once: when `exit` can wait, a cancel runs `exit_err` alone.
+
+```siqod
+struct Tx{done:Shared[Str],bad:Bool}
+impl Scope for Tx{
+fn exit_err(mut self){
+self.bad=true
+}
+fn exit(mut self){
+self.done.set(if self.bad{"rolled back"}else{"committed"})
+}
+}
+```
+
 `with x = make() { .. }` ends `x` itself. `with v { .. }` ends a copy of `v` taken at the start: the same resource for a handle. A value that changes as it is used keeps what it was then, so what `reload.Plugin`, `asset_fs.Watcher` or `asset_fs.Notifier` makes inside such a block may stay until the program ends: write `with x = v { }` and use `x`. After the block a closed `asset_fs.Notifier` is not active and reports nothing, and a closed `ffi.Lib` (a `reload.Plugin`'s too) gives no symbol.
 
 ## What leaving the block does

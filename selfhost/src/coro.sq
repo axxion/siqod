@@ -160,23 +160,6 @@ keep.push(v)
 }
 f.blocks[b].insts=keep
 }
-fn retarget(mut f:sir.Func,from:Int,to:Int){
-for b in 0..f.blocks.len(){
-match f.blocks[b].term{
-some(TJump(x,a))=>{
-if x==from{
-f.blocks[b].term=some(sir.Term.TJump(to,a))
-}
-}
-some(TBranch(c,x,a,y,d))=>{
-let nx=if x==from{to}else{x}
-let ny=if y==from{to}else{y}
-f.blocks[b].term=some(sir.Term.TBranch(c,nx,a,ny,d))
-}
-_=>{}
-}
-}
-}
 /// Whether the program cancels tasks: a lowered function calls what a handle's or a scope's `cancel` does.
 pub fn cancels(funcs:List[sir.Func])->Bool{
 for f in funcs{
@@ -241,49 +224,19 @@ without(mut f,b,"task.sys_unwind_mark")
 f.blocks[b].term=some(sir.Term.TJump(p.1,[]))
 without(mut f,p.1,"task.sys_unwind_end")
 }else{
-// The defers that wait themselves are jumped over. The mark is put back for `transform`.
-let body=reach(f,p.0)
-var starts:List[Int]=[]
-var last=-1
-for x in body{
-for v in f.blocks[x].insts{
-if is_builtin(f,v,"task.sys_seg_begin"){
-starts.push(x)
-}
-if is_builtin(f,v,"task.sys_seg_end"){
-last=x
-}
-}
-}
-starts=starts.sorted()
-var k=starts.len()-1
-// Where the part of a defer that is left out goes on: the next one that stays, or the end.
-var goes_on=last
-while k>=0 and last>=0{
-let s=starts[k]
-let next=if k+1<starts.len(){starts[k+1]}else{last}
-var waiting=false
-for x in s..next{
-for v in f.blocks[x].insts{
-if is_point(f,v,a){
-waiting=true
-}
-}
-}
-if waiting{
-match seg_at(f,s){
-some(at)=>{
-if not main_only[i]{
+// The defers that wait themselves are jumped over.
+for x in reach(f,p.0){
+match part_at(f,x){
+some((at,body,next))=>{
+if part_waits(f,body,next,a){
+if at>=0 and not main_only[i]{
 skipped.push(at)
+}
+take_branch(mut f,x,false)
 }
 }
 none=>{}
 }
-retarget(mut f,s,goes_on)
-}else{
-goes_on=s
-}
-k-=1
 }
 }
 }
@@ -291,8 +244,12 @@ none=>{}
 }
 }
 for b in 0..f.blocks.len(){
+if part_at(f,b).is_some(){
+take_branch(mut f,b,true)
+}
+}
+for b in 0..f.blocks.len(){
 without(mut f,b,"task.sys_seg_begin")
-without(mut f,b,"task.sys_seg_end")
 }
 funcs[i]=f
 }
@@ -381,21 +338,54 @@ _=>{}
 }
 }
 // Where the deferred expression whose segment starts in block `b` stands in the program (the marker's argument).
-fn seg_at(f:sir.Func,b:Int)->Opt[Int]{
-for v in f.blocks[b].insts{
-match inst_of(f,v){
+// A part of a pad that begins at the end of the block `b`: where in the source, its first block and the block after it.
+fn part_at(f:sir.Func,b:Int)->Opt[(Int,Int,Int)]{
+match f.blocks[b].term{
+some(TBranch(c,x,_,y,_))=>match inst_of(f,c){
 some(IBuiltin(n,xs))=>{
-if n=="task.sys_seg_begin"and xs.len()==1{
+if n!="task.sys_seg_begin"or xs.len()!=1{
+return none
+}
 match inst_of(f,xs[0]){
-some(IConst(KInt(at)))=>return some(at)
+some(IConst(KInt(at)))=>some((at,x,y))
+_=>none
+}
+}
+_=>none
+}
+_=>none
+}
+}
+// Whether the part from `body` up to `next` can wait.
+fn part_waits(f:sir.Func,body:Int,next:Int,a:Analysis)->Bool{
+var seen=[false]*f.blocks.len()
+seen[body]=true
+seen[next]=true
+var work=[body]
+while not work.is_empty(){
+let b=work.pop().unwrap()
+for v in f.blocks[b].insts{
+if is_point(f,v,a){
+return true
+}
+}
+for s in successors_of(f,b){
+if not seen[s]{
+seen[s]=true
+work.push(s)
+}
+}
+}
+false
+}
+// The branch at the end of `b` goes one way always.
+fn take_branch(mut f:sir.Func,b:Int,first:Bool){
+match f.blocks[b].term{
+some(TBranch(_,x,xs,y,ys))=>{
+f.blocks[b].term=some(if first{sir.Term.TJump(x,xs)}else{sir.Term.TJump(y,ys)})
+}
 _=>{}
 }
-}
-}
-_=>{}
-}
-}
-none
 }
 // For each block, the mark block whose pad covers its start (-1: none): from the continuation of a mark branch to the end marker.
 fn covered(f:sir.Func)->List[Int]{
@@ -901,7 +891,7 @@ fn scrub(mut f:sir.Func){
 for v in 0..f.values.len(){
 match inst_of(f,v){
 some(IBuiltin(n,_))=>{
-if n=="task.sys_unwind_mark"or n=="task.sys_unwind_end"or n=="task.sys_seg_begin"or n=="task.sys_seg_end"or n=="task.sys_abandoned"{
+if n=="task.sys_unwind_mark"or n=="task.sys_unwind_end"or n=="task.sys_seg_begin"or n=="task.sys_abandoned"{
 f.values[v].def=sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit))
 }
 }
@@ -1149,6 +1139,9 @@ let used=pad_uses(f,p.pad)
 let body=reach(f,p.pad)
 var inside:List[Int]=[]
 for b in body{
+for x in f.blocks[b].params{
+inside.push(x)
+}
 for x in f.blocks[b].insts{
 inside.push(x)
 }

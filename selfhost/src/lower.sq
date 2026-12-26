@@ -1265,7 +1265,8 @@ let _t=self.emit(sir.Inst.IBuiltin("Array.oob",[i,len]),types.Ty.TUnit)
 self.term(sir.Term.TTrap("panic",self.fs.f.pos))
 self.switch_to(ok_b)
 }
-fn run_defers(mut self,down_to:Int){
+// `leaves`: the value the block is left with, if any (what `return` and `?` give back, or the value of the block).
+fn run_defers(mut self,down_to:Int,leaves:Opt[Int]){
 let saved=self.fs.defers
 var k=saved.len()
 while k>down_to{
@@ -1279,17 +1280,97 @@ var rest=saved.take(k)
 rest.push(scope.take(j))
 self.fs.defers=rest
 if self.fs.in_pad{
-let part=self.new_block()
-self.jump(part,[])
-self.seal(part)
-self.switch_to(part)
-let at=self.int_const(scope[j].span.lo,types.Ty.TInt(types.IntTy.I64))
-let _b=self.emit(sir.Inst.IBuiltin("task.sys_seg_begin",[at]),types.Ty.TUnit)
+var at=scope[j].span.lo
+let told=self.pad_part(at)
+if self.tell_scope(scope[j],leaves){
+// (an `exit` that can wait is skipped: `exit_err` is what a cancel runs)
+at=-1
 }
+self.pad_part_end(told)
+let part=self.pad_part(at)
+let _v=self.expr(scope[j])
+self.pad_part_end(part)
+}else{
+let _t=self.tell_scope(scope[j],leaves)
 let _v=self.expr(scope[j])
 }
 }
+}
 self.fs.defers=saved
+}
+// Begins a part of an unwind pad: a cancel runs it whole, or, where it can wait, not at all (then W0026 at `at`, unless that is -1). It is a branch around
+// the part, so what follows finds the variables as they are on either way; `coro.strip_pads` takes one of the two. Gives the block that follows.
+fn pad_part(mut self,at:Int)->Int{
+let from=self.int_const(at,types.Ty.TInt(types.IntTy.I64))
+let runs=self.emit(sir.Inst.IBuiltin("task.sys_seg_begin",[from]),types.Ty.TBool)
+let part=self.new_block()
+let next=self.new_block()
+self.term(sir.Term.TBranch(runs,part,[],next,[]))
+self.seal(part)
+self.switch_to(part)
+next
+}
+fn pad_part_end(mut self,next:Int){
+self.jump(next,[])
+self.seal(next)
+self.switch_to(next)
+self.fs.pcache=Map.new()
+self.fs.icache=Map.new()
+self.fs.ptake=Map.new()
+}
+// The `exit` that ends a `with`, where the type writes `exit_err` of `Scope`: that is called first when the block is left with an `err` or by a cancel.
+fn tell_scope(mut self,leave:ast.Expr,leaves:Opt[Int])->Bool{
+match leave.kind{
+Call{callee,..}=>match callee.kind{
+Field{base,name}=>{
+// (the nodes the parser makes for `with` have a callee shorter than its name; one that a program writes ends with it)
+if name.name!="exit"or callee.span.hi>=name.span.hi{
+return false
+}
+match self.ck.method_targets.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(target)=>match target.origin{
+OImpl(i)=>{
+if not self.ck.cx.impls[i].methods.any(|m|m.name=="exit_err"){
+return false
+}
+let told=typeck.MTarget{origin:target.origin,name:"exit_err"}
+if self.fs.in_pad{
+let _c=self.method_call(callee,base,told,[],types.Ty.TUnit)
+return true
+}
+let v=match leaves{
+some(x)=>x
+none=>return true
+}
+match self.vty(v){
+TAdt(1,_)=>{
+let int=types.Ty.TInt(types.IntTy.I64)
+let tag=self.emit(sir.Inst.ITag(v),int)
+let is_ok=self.cmp_const(tag,sir.Const.KInt(0),int)
+let failed=self.new_block()
+let on=self.new_block()
+self.term(sir.Term.TBranch(is_ok,on,[],failed,[]))
+self.seal(failed)
+self.switch_to(failed)
+let _c=self.method_call(callee,base,told,[],types.Ty.TUnit)
+self.jump(on,[])
+self.seal(on)
+self.switch_to(on)
+}
+_=>{}
+}
+return true
+}
+OTrait(_)=>{}
+}
+none=>{}
+}
+}
+_=>{}
+}
+_=>{}
+}
+false
 }
 /// What a cancel runs when the task stops in the call that follows (`coro.sq`): the pending defers, last first, behind a branch on an
 /// opaque mark. `coro.strip_pads` removes it where the call cannot wait.
@@ -1308,12 +1389,7 @@ self.term(sir.Term.TBranch(mark,pad,[],cont,[]))
 self.seal(pad)
 self.seal(cont)
 self.switch_to(pad)
-self.run_defers(0)
-let last=self.new_block()
-self.jump(last,[])
-self.seal(last)
-self.switch_to(last)
-let _e=self.emit(sir.Inst.IBuiltin("task.sys_seg_end",[]),types.Ty.TUnit)
+self.run_defers(0,none)
 let ret_ty=self.fs.ret_ty
 let r=self.emit(sir.Inst.IBuiltin("task.sys_abandoned",[]),ret_ty)
 self.term(sir.Term.TReturn(r))
@@ -1324,7 +1400,7 @@ self.fs.icache=icache
 self.fs.ptake=ptake
 }
 fn ret(mut self,v:Int){
-self.run_defers(0)
+self.run_defers(0,some(v))
 for r in self.fs.roots{
 self.check_root(r.local)
 }
@@ -1402,7 +1478,7 @@ some(x)=>x
 none=>self.unit()
 }
 let depth=self.fs.defers.len()-1
-self.run_defers(depth)
+self.run_defers(depth,some(v))
 let _p=self.fs.defers.pop()
 v
 }
@@ -2799,7 +2875,7 @@ none=>{}
 }
 if not self.fs.loops.is_empty(){
 let lp=self.fs.loops[self.fs.loops.len()-1]
-self.run_defers(lp.defer_depth)
+self.run_defers(lp.defer_depth,val)
 var args:List[Int]=[]
 if lp.has_value{
 match val{
@@ -2814,7 +2890,7 @@ self.unit()
 Continue=>{
 if not self.fs.loops.is_empty(){
 let lp=self.fs.loops[self.fs.loops.len()-1]
-self.run_defers(lp.defer_depth)
+self.run_defers(lp.defer_depth,none)
 self.jump(lp.cont,[])
 }
 self.unit()

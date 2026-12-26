@@ -1092,6 +1092,10 @@ deadlock:Bool
 /// Tasks ready to run, first come first served, from `head` on.
 ready:List[Int]
 head:Int
+/// How many tasks were taken since the list was last empty and are cut off it (`sys_took`), and where in the list its round ends: when that
+/// place is reached, every task that was ready has had its step and the timers and sockets are looked at (`sys_round_over`).
+passed:Int
+round:Int
 /// Threads asked for and made besides the main one, their handles (joined when the program ends), and
 /// whether every task may run on them (a pool asked for) or only the parts of `par_map` and the like (`pooled`).
 started:Int
@@ -1226,7 +1230,7 @@ jobs_max:Int
 /// The threads of detached jobs, which nobody will join: whether each is done, and how to join it (`sys_reap`; the `Bool` says nothing, it gives these closures a type of their own: a call of
 /// one of type `|task.Turn|->()` could be a pool thread's as far as the optimizer knows, and would bring the whole scheduler into a program that has none).
 gone:List[(Atomic[Int],|task.Turn,Bool|->())]
-/// The real time (`sys_wait_now`) a task that yielded last looked at the timers and sockets (`sys_look`).
+/// The real time (`sys_wait_now`) at which the timers and sockets were last looked at beside ready tasks (`sys_look`, `sys_round_over`).
 looked:Int
 }
 const DEADLOCK="deadlock: every task is waiting"
@@ -1240,7 +1244,7 @@ const FD_TABLE=1048576
 const EP_ENTER=64
 const EP_LEAVE=24
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,sleepers:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],discarded:[false],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[],jobs:[],jobs_max:16,gone:[],looked:0}
+task.Sched{current:task.sys_zeros(65),running:0,sleepers:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,passed:0,round:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],discarded:[false],waiting:[false],permit:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[],jobs:[],jobs_max:16,gone:[],looked:0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -1529,7 +1533,7 @@ let whole=me==0 or s.everywhere
 // Tasks waiting for sockets or times: when no task is ready (and none runs) the program waits for
 // the first of them; otherwise it looks at them, without waiting, once per round of the ready queue.
 let none_ready=s.head>=s.ready.len()
-if whole and(s.io.len()>0 or s.hu.len()>0)and(s.head==0 or none_ready){
+if whole and(s.io.len()>0 or s.hu.len()>0)and(s.head+s.passed==0 or none_ready or task.sys_round_over(mut s)){
 let block=none_ready and s.running==0
 s=task.sys_wake_io(own s,block)
 // Other threads ran tasks while this one waited: task 0 may be done.
@@ -1600,6 +1604,44 @@ s.watcher=-1
 task.sys_run(me,own s,next)
 }
 }
+/// The first ready task was taken: the list starts at the next one. Where tasks make each other ready without a pause the list is never empty, so
+/// the part that was taken is cut off once it is the larger half.
+fn sys_took(own from:task.Sched)->task.Sched{
+var s=from
+s.head+=1
+if s.head==s.ready.len(){
+s.ready.clear()
+s.head=0
+s.passed=0
+s.round=0
+}else if s.head>=1024 and s.head*2>=s.ready.len(){
+s.ready=s.ready.drop(s.head)
+s.passed+=s.head
+s.round-=s.head
+s.head=0
+}
+s
+}
+/// Whether every task that was ready at the last look has had its step, so that the timers and sockets get theirs: tasks that hand values to
+/// each other and never pause must not keep a sleeping task from waking. At most once a millisecond of real time; under an installed clock at the
+/// end of every round. Not in the simulation, whose order is the seed's.
+fn sys_round_over(mut s:task.Sched)->Bool{
+if s.head<s.round or sim.active(){
+return false
+}
+s.round=s.ready.len()
+match time.faked(){
+some(_)=>true
+none=>{
+let now=task.sys_wait_now()
+if now-s.looked<1000000{
+return false
+}
+s.looked=now
+true
+}
+}
+}
 /// The first task `me` may take off the ready queue (under `--sim`, the one the seed picks), taken off it; -1 when there is none. When every task waits and
 /// none runs, task 0 is resumed to fail (`deadlock`).
 fn sys_pick(me:Int,own from:task.Sched)->(task.Sched,Int){
@@ -1634,11 +1676,7 @@ skip-=1
 }else if(if t==0{any and mine}else{any or s.pooled[t]}){
 next=t
 if at==s.head{
-s.head+=1
-if s.head==s.ready.len(){
-s.ready.clear()
-s.head=0
-}
+s=task.sys_took(own s)
 }else{
 let _gone=s.ready.remove(at)
 }
@@ -3214,6 +3252,8 @@ rest.push(st.ready[i])
 }
 st.ready=rest
 st.head=0
+st.passed=0
+st.round=0
 }
 task.sys_io_del(mut st,id)
 task.sys_timer_del(mut st,id)
@@ -3297,6 +3337,8 @@ rest.push(st.ready[i])
 }
 st.ready=rest
 st.head=0
+st.passed=0
+st.round=0
 }
 for c in 0..st.receivers.len(){
 let first=st.receivers[c]
@@ -3473,7 +3515,7 @@ var steps=0
 loop{
 var s=task.sys_state()
 let none_ready=s.head>=s.ready.len()
-if(s.io.len()>0 or s.hu.len()>0)and(s.head==0 or none_ready){
+if(s.io.len()>0 or s.hu.len()>0)and(s.head+s.passed==0 or none_ready or task.sys_round_over(mut s)){
 s=task.sys_wake_io(own s,false)
 }
 if s.head>=s.ready.len()or steps>=task.DRIVE_STEPS{
@@ -3481,11 +3523,7 @@ task.sys_put(own s)
 break
 }
 let next=s.ready[s.head]
-s.head+=1
-if s.head==s.ready.len(){
-s.ready.clear()
-s.head=0
-}
+s=task.sys_took(own s)
 steps+=1
 task.sys_run(me,own s,next)
 }
