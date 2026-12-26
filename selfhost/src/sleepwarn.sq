@@ -3,8 +3,10 @@
 // `!async` (by its signature, or a private one inferred so; not `main` by inference), in a closure given to `spawn` or
 // `task.start`, or in a closure that runs under the lock. A call of a named function or method of the program that sleeps counts
 // as the call of `time.sleep` it makes, when a call of it comes to the sleep: written in its body or in that of a function it
-// calls, not in a closure, a branch or an arm, and with no `return` or `?` before it (the backoff of a retry is not one). A
-// function that is itself `!async` is reported at its own sleep. A function value or a closure kept in a local is not followed. Quiet inside
+// calls, not in a closure, a branch or an arm, and with no `return`, `?`, `break` or `continue` before it (the backoff of a retry is not
+// one). A function that is itself `!async` is reported at its own sleep. A method of a trait (`dyn`, a generic parameter) sleeps when that
+// of every `impl` does; a closure or a function that a `let` names, or that is given by its name to `spawn`, is followed; a parameter that is
+// a function is not. Quiet inside
 // `with time = ..` (the sleep moves a fake clock) and in a closure that runs on a thread of the system (`task.spawn_thread`,
 // `JobPool.submit`, the data-parallel helpers).
 use pkg.ast
@@ -48,8 +50,8 @@ w.found
 // What the body of a function says about sleeping.
 struct Scan{
 sleeps:List[ast.Span]
-// The calls of functions of the program, with their callee.
-calls:List[(ast.Span,ast.FnDecl)]
+// The calls of functions of the program, with those the call may come to.
+calls:List[(ast.Span,List[ast.FnDecl])]
 // The closures, those that run under a lock, as tasks, and on threads of the system; the blocks with a fake clock.
 closures:List[ast.Span]
 locked:List[ast.Span]
@@ -66,8 +68,58 @@ sleeps:Map[Int,Bool]
 found:List[diag.Diag]
 }
 impl Walk{
+// The functions of the program that `callee` may come to; `lets`: what each `let` of the body names.
+fn comes_to(self,callee:ast.Expr,lets:Map[Int,ast.Expr])->List[ast.FnDecl]{
+var out:List[ast.FnDecl]=[]
+for t in self.sums.targets(callee){
+// (one of the library: not known to sleep, and then the call does not always)
+if t.std!=""{
+return[]
+}
+out.push(t.decl)
+}
+if not out.is_empty(){
+return out
+}
+match callee.kind{
+Ident(n)=>match self.ck.uses.get(callee.span.lo){
+some(Local(l))=>match lets.get(l){
+some(x)=>match x.kind{
+Closure{body,..}=>{
+let b=match body.kind{
+BlockExpr(b)=>b
+_=>ast.block([ast.stmt(ast.StmtKind.ExprStmt(body),body.span.lo,body.span.hi)],body.span.lo,body.span.hi)
+}
+out.push(ast.FnDecl{name:ast.ident(n,x.span.lo,x.span.lo),generics:[],params:[],variadic:false,ret:none,effects:[],reqs:[],ens:[],wheres:[],body:some(b),sig_end:x.span.lo})
+}
+Ident(_)=>out=self.comes_to(x,lets)
+Field{..}=>out=self.comes_to(x,lets)
+_=>{}
+}
+none=>{}
+}
+_=>{}
+}
+_=>{}
+}
+out
+}
 fn scan(self,b:ast.Block)->Scan{
+var lets:Map[Int,ast.Expr]=Map.new()
+self.lets_of(b,mut lets)
 var out=Scan{sleeps:[],calls:[],closures:[],locked:[],tasks:[],threads:[],faked:[]}
+for e in ast.walk_block(b,[]){
+match e.kind{
+BlockExpr(x)=>self.lets_of(x,mut lets)
+Unsafe(x)=>self.lets_of(x,mut lets)
+If{then,..}=>self.lets_of(then,mut lets)
+For{body,..}=>self.lets_of(body,mut lets)
+While{body,..}=>self.lets_of(body,mut lets)
+Loop(body)=>self.lets_of(body,mut lets)
+With{body,..}=>self.lets_of(body,mut lets)
+_=>{}
+}
+}
 for e in ast.walk_block(b,[]){
 match e.kind{
 Closure{..}=>out.closures.push(e.span)
@@ -75,13 +127,9 @@ Call{callee,args}=>{
 if std_fn(self.ck,callee)=="time.sleep"{
 out.sleeps.push(e.span)
 }else{
-match self.sums.target(callee){
-some(t)=>{
-if t.std==""{
-out.calls.push((e.span,t.decl))
-}
-}
-none=>{}
+let to=self.comes_to(callee,lets)
+if not to.is_empty(){
+out.calls.push((e.span,to))
 }
 }
 let kind=closure_runs(self.ck,callee)
@@ -97,7 +145,18 @@ out.tasks.push(a.expr.span)
 out.threads.push(a.expr.span)
 }
 }
-_=>{}
+_=>{
+// A function given by its name is called there.
+let to=if kind=="thread"{[]}else{self.comes_to(a.expr,lets)}
+if not to.is_empty(){
+out.calls.push((a.expr.span,to))
+if kind=="lock"{
+out.locked.push(a.expr.span)
+}else{
+out.tasks.push(a.expr.span)
+}
+}
+}
 }
 }
 }
@@ -116,6 +175,23 @@ _=>{}
 }
 }
 out
+}
+// What the `let`s of `b` itself name.
+fn lets_of(self,b:ast.Block,mut lets:Map[Int,ast.Expr]){
+for s in b.stmts{
+match s.kind{
+Let{pat,init,..}=>match pat.kind{
+Bind(id)=>match self.ck.uses.get(id.span.lo){
+some(Local(l))=>{
+let _l=lets.insert(l,init)
+}
+_=>{}
+}
+_=>{}
+}
+_=>{}
+}
+}
 }
 // The calls that a run through `b` comes to when nothing returns first; false once something may have returned.
 fn always_block(self,b:ast.Block,mut out:List[ast.Expr])->Bool{
@@ -163,9 +239,10 @@ false
 }
 If{cond,..}=>self.always(cond,mut out)and not may_return(e)
 Match{scrutinee,..}=>self.always(scrutinee,mut out)and not may_return(e)
-While{cond,body}=>self.always(cond,mut out)and self.always_block(body,mut out)
-For{iter,body,..}=>self.always(iter,mut out)and self.always_block(body,mut out)
-Loop(body)=>self.always_block(body,mut out)
+// (a `break` ends the turn it is in, and the run goes on after the loop)
+While{cond,body}=>self.always(cond,mut out)and(self.always_block(body,mut out)or not may_return(e))
+For{iter,body,..}=>self.always(iter,mut out)and(self.always_block(body,mut out)or not may_return(e))
+Loop(body)=>self.always_block(body,mut out)or not may_return(e)
 BlockExpr(b)=>self.always_block(b,mut out)
 Unsafe(b)=>self.always_block(b,mut out)
 With{name,body,..}=>match self.ck.uses.get(name.span.lo){
@@ -195,12 +272,13 @@ var work=[f]
 var seen:Set[Int]=Set.new()
 let _f=seen.insert(f.name.span.lo)
 var here:List[Bool]=[]
-var calls:List[List[Int]]=[]
+// (per call, the functions it may come to: it sleeps when all of them do)
+var calls:List[List[List[Int]]]=[]
 var i=0
 while i<work.len(){
 let g=work[i]
 var direct=false
-var to:List[Int]=[]
+var to:List[List[Int]]=[]
 match g.body{
 some(b)=>{
 if not self.is_waiting(g){
@@ -213,10 +291,11 @@ for c in s.calls{
 if not comes.contains(c.0.lo){
 continue
 }
-let at=c.1.name.span.lo
-to.push(at)
-if self.sleeps.get(at).is_none()and seen.insert(at){
-work.push(c.1)
+to.push(c.1.map(|d|d.name.span.lo))
+for d in c.1{
+if self.sleeps.get(d.name.span.lo).is_none()and seen.insert(d.name.span.lo){
+work.push(d)
+}
 }
 }
 }
@@ -234,7 +313,7 @@ loop{
 var changed=false
 for k in 0..work.len(){
 let at=work[k].name.span.lo
-if not self.sleeps.get(at).unwrap_or(false)and calls[k].any(|c|self.sleeps.get(c).unwrap_or(false)){
+if not self.sleeps.get(at).unwrap_or(false)and calls[k].any(|c|c.all(|d|self.sleeps.get(d).unwrap_or(false))){
 let _p=self.sleeps.insert(at,true)
 changed=true
 }
@@ -257,8 +336,21 @@ for x in s.sleeps{
 self.judge(s,x,waits,"")
 }
 for c in s.calls{
-if(waits or s.locked.any(|x|inside(x,c.0))or s.tasks.any(|x|inside(x,c.0)))and self.sleeping(c.1){
-let parts=c.1.name.name.split(".")
+if(waits or s.locked.any(|x|inside(x,c.0))or s.tasks.any(|x|inside(x,c.0))){
+// (a closure of a body that waits is reported at its own sleep)
+if waits and inside(b.span,c.1[0].name.span){
+continue
+}
+var all=true
+for d in c.1{
+if not self.sleeping(d){
+all=false
+}
+}
+if not all{
+continue
+}
+let parts=c.1[0].name.name.split(".")
 self.judge(s,c.0,waits,parts[parts.len()-1])
 }
 }
@@ -282,9 +374,19 @@ self.found.push(d)
 }
 }
 fn may_return(e:ast.Expr)->Bool{
-ast.walk(e,[]).any(|x|match x.kind{
+let all=ast.walk(e,[])
+// (the loops written in `e` keep their own `break` and `continue`)
+let loops=all.filter(|x|match x.kind{
+For{..}=>true
+While{..}=>true
+Loop(_)=>true
+_=>false
+})
+all.any(|x|match x.kind{
 Return(_)=>true
 Try(_)=>true
+Break(_)=>not loops.any(|l|inside(l.span,x.span))
+Continue=>not loops.any(|l|inside(l.span,x.span))
 _=>false
 })
 }
