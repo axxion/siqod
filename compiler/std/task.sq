@@ -804,6 +804,9 @@ head:Int
 active:Int
 workers:List[(Int,Atomic[Int])]
 closed:Bool
+// The threads (`sys_worker`) of the running workers that took a job, and the `done` of the job of this pool each worker in `join` waits for.
+ids:List[Int]
+stuck:List[(Int,Atomic[Int])]
 }
 /// A job queued on a pool (`JobPool.submit`): `poll` (never waits), `join` and `is_done` as for `task.Thread`. Copies are handles to the same
 /// job; the result is given once.
@@ -811,6 +814,7 @@ pub struct Job[T]{
 priv slot:Shared[Opt[T]]
 priv done:Atomic[Int]
 priv taken:Atomic[Int]
+priv pool:Shared[task.PoolState]
 }
 /// A pool of `n` job threads (at least 1; more than 32 is 32, as the `par_*` pool's threads and those of `spawn_thread` count in the 64 that may run at once). No thread is made until a job is
 /// submitted, and a thread ends when the queue is empty, so an idle pool holds nothing.
@@ -819,7 +823,7 @@ requires n>=1
 {
 // At most 32 workers, so that the 64 threads that may run at once are not used up by one pool (the others are for `par_*` and `spawn_thread`).
 let w=if n>32{32}else{n}
-task.JobPool{st:Shared.new(task.PoolState{jobs:[],head:0,active:0,workers:[],closed:false}),n:w}
+task.JobPool{st:Shared.new(task.PoolState{jobs:[],head:0,active:0,workers:[],closed:false,ids:[],stuck:[]}),n:w}
 }
 /// A pool with one job thread for each processor (`SIQ_THREADS` when set; 1 in the interpreter), at most 32 and no more than what the pool of
 /// `par_map` (one thread for each processor) leaves of the 64 threads that may run at once, less 4 for `spawn_thread`: with 48 processors, 12.
@@ -831,9 +835,13 @@ task.job_pool(if c<=left{c}else if left>=1{left}else{1})
 // What a worker does: takes the next job and runs it until none is left (it then counts itself out under the same lock that found the queue empty,
 // so a job submitted after that starts a worker of its own), and sets `ended` last.
 fn sys_pool_work(st:Shared[task.PoolState],ended:Atomic[Int]){
+let me=task.sys_worker()
 loop{
 let next=st.lock(|mut s|{
 if s.head<s.jobs.len(){
+if not s.ids.contains(me){
+s.ids.push(me)
+}
 let j=s.jobs[s.head]
 s.jobs[s.head]=none
 s.head+=1
@@ -854,6 +862,7 @@ s.head=0
 j
 }else{
 s.active-=1
+s.ids=s.ids.filter(|x|x!=me)
 none
 }
 })
@@ -919,18 +928,23 @@ let st=self.st
 let h=task.sys_thread(own|_t|task.sys_pool_work(st,ended))
 self.st.lock(|mut s|s.workers.push((h,ended)))
 }
-task.Job{slot:slot,done:done,taken:taken}
+task.Job{slot:slot,done:done,taken:taken,pool:self.st}
 }
 /// The number of jobs queued and not started.
 pub fn queued(self)->Int{
 self.st.lock(|mut s|s.jobs.len()-s.head)
 }
 /// Waits until every job submitted is done and the worker threads are joined: after it the pool holds no thread. A job submitted after `close`
-/// stops the program. Stops this thread (use it where `join` may be used).
+/// stops the program, and so does a job that closes its own pool. Stops this thread (use it where `join` may be used).
 pub fn close(self){
-self.st.lock(|mut s|{
+let me=task.sys_worker()
+let inside=self.st.lock(|mut s|{
 s.closed=true
+s.ids.contains(me)
 })
+if inside{
+panic("deadlock: a job closes the pool that runs it, and `close` waits for the job")
+}
 loop{
 let w=self.st.lock(|mut s|s.workers.pop())
 match w{
@@ -957,19 +971,52 @@ return none
 }
 some(self.take())
 }
-/// Waits for the job and returns its result: stops this thread until it is done (use `poll` in a task). Once, like `poll`.
+/// Waits for the job and returns its result: stops this thread until it is done (use `poll` in a task). Once, like `poll`. A job that waits for one
+/// queued behind it stops the program with `deadlock: ...` once every running thread of the pool waits so: none is left to run what they wait for.
 pub fn join(self)->T{
 // A short job is awaited by giving the processor away, a long one by short sleeps (a sleep lasts a timer tick on some systems).
 var spins=0
+var listed=false
 while self.done.load()==0{
 if spins<2000{
+if spins==0 and task.sys_any_thread()==0{
+// No other thread: nothing runs while this waits.
+panic(task.POOL_DEADLOCK)
+}
 spins+=1
 task.sys_idle()
 }else{
+if not listed{
+listed=true
+if self.stuck_now(){
+panic(task.POOL_DEADLOCK)
+}
+}
 task.sys_pause(200000)
 }
 }
+if listed{
+let me=task.sys_worker()
+self.pool.lock(|mut s|{
+s.stuck=s.stuck.filter(|w|w.0!=me)
+})
+}
 self.take()
+}
+// Lists this thread, when it is a worker of the job's own pool, as waiting for the job; whether every running worker of the pool now waits for a job of
+// the pool that is not done. Each of those jobs is queued, or held by a worker that waits itself, so none of them is ever done. (With fewer workers than
+// the pool may have, the queue is empty: `submit` starts one for a job it queues. A worker that has not taken a job yet counts as running.)
+fn stuck_now(self)->Bool{
+let me=task.sys_worker()
+let mine=self.done
+self.pool.lock(|mut s|{
+if s.ids.contains(me){
+s.stuck.push((me,mine))
+s.stuck.len()==s.active and s.stuck.all(|w|w.1.load()==0)
+}else{
+false
+}
+})
 }
 /// Whether the job is done (its result not taken yet): never waits.
 pub fn is_done(self)->Bool{
@@ -1155,6 +1202,7 @@ gone:List[(Atomic[Int],|task.Turn,Bool|->())]
 looked:Int
 }
 const DEADLOCK="deadlock: every task is waiting"
+const POOL_DEADLOCK="deadlock: every thread of the job pool waits in `join` for a job of the pool"
 /// How many times an idle thread gives the processor away looking at the wake count before it sleeps on it (not by the clock: a program for
 /// `freestanding` has none, and the scheduler's code is in it too).
 const SPIN=100

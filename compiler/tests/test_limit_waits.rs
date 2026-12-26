@@ -117,3 +117,38 @@ fn a_simulated_wait_for_a_real_socket_is_one_entry_and_has_a_limit() {
     assert_eq!(o.status, 1, "{all}");
     has(&all, &["limit of 2 s", "waiting: task 0 at simnet.sq:9:", "simulated with seed 1", "0 passed, 1 failed"]);
 }
+
+const DEAD: &str = "use std.task\nfn take(ch: task.Channel[Int]) -> Int !async {\n    ch.recv().unwrap_or(0)\n}\nfn both() !async !stdio {\n    let a: task.Channel[Int] = task.channel()\n    let b: task.Channel[Int] = task.channel()\n    task.scope(|s| {\n        let _x = s.spawn(|| take(a))\n        let h = s.spawn(|| take(b))\n        print(h.join())\n    })\n}\n";
+
+/// A deadlock says where each task waits, with a time limit and without one, as a run out of time does.
+#[test]
+fn a_deadlock_names_every_waiting_task() {
+    let parts = ["deadlock: every task is waiting\n", "waiting: task ", "dead.sq:3:", "(in take)", "dead.sq:11"];
+    let work = common::program("dead.sq", &format!("{DEAD}fn main() {{\n    both()\n}}\ntest \"dead\" {{\n    both()\n}}\n"));
+    for more in [vec![], vec!["--timeout", "20"]] {
+        let mut args = vec!["run", "dead.sq"];
+        args.extend_from_slice(&more);
+        let o = common::siq_in(&work, &args);
+        let said = o.stderr.replace("\r\n", "\n");
+        assert_eq!(o.status, 101, "{said}");
+        has(&said, &parts);
+        assert_eq!(said.matches("waiting: task ").count(), 2, "{said}");
+    }
+    for more in [vec![], vec!["--timeout", "0"], vec!["--sim", "--seed", "1"]] {
+        let mut args = vec!["test", "dead.sq"];
+        args.extend_from_slice(&more);
+        let o = common::siq_in(&work, &args);
+        let said = format!("{}{}", o.stdout, o.stderr).replace("\r\n", "\n");
+        assert_eq!(o.status, 1, "{said}");
+        has(&said, &parts);
+    }
+}
+
+/// Programs that wait for what still comes are not stopped: a timer, a thread's job, a socket, and a loop of `yield` that another task ends.
+#[test]
+fn a_wait_that_ends_is_no_deadlock() {
+    let src = "use std.task\nuse std.net\nfn main() !async !net {\n    let ch: task.Channel[Int] = task.channel()\n    let flag = Shared.new(false)\n    task.scope(|s| {\n        s.spawn(|| {\n            task.sleep(50)\n            ch.send(1)\n            flag.set(true)\n        })\n        s.spawn(|| {\n            while not flag.get() {\n                task.yield_now()\n            }\n        })\n        print(ch.recv().unwrap_or(0))\n    })\n    print(task.spawn_thread(|| 2).join())\n    let l = net.listen(\"127.0.0.1\", 0).unwrap()\n    task.scope(|s| {\n        s.spawn(|| {\n            var c = l.accept().unwrap()\n            print(c.read_line().unwrap().unwrap_or(\"\"))\n            c.close()\n        })\n        task.sleep(30)\n        var c = net.connect(\"127.0.0.1\", l.port()).unwrap()\n        task.sleep(30)\n        c.write(\"3\\n\").unwrap()\n        c.close()\n    })\n}\n";
+    let work = common::program("fine.sq", src);
+    let o = common::siq_in(&work, &["run", "fine.sq"]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str()), (0, "1\n2\n3\n"), "{}", o.stderr);
+}
