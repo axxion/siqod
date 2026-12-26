@@ -241,6 +241,14 @@ left.push(u)
 }
 self.unresolved=left
 }
+// The lines of each file, for what a list of references shows of each.
+fn lines(self)->Map[Str,List[Str]]{
+var out:Map[Str,List[Str]]=Map.new()
+for f in self.texts.keys(){
+out[f]=self.texts.get(f).unwrap_or("").split("\n")
+}
+out
+}
 fn line_text(self,file:Str,line:Int)->Str{
 match self.texts.get(file){
 some(t)=>{
@@ -361,25 +369,32 @@ err("`{name}` names {hits.len()} things: {shown}; write the qualified name (`Typ
 }
 // The references of symbol `key`, by file and place.
 pub fn of(w:World,key:Str)->List[Rec]{
-var by:Map[Str,List[Rec]]=Map.new()
-for r in w.recs{
-if r.key==key{
-var l=by.get(r.file).unwrap_or([])
-var at=l.len()
-while at>0 and l[at-1].lo>r.lo{
-at-=1
+// Where each one is in `w.recs`, by file and offset (no list is copied for each reference).
+var by:Map[Str,Map[Int,Int]]=Map.new()
+for i in 0..w.recs.len(){
+if w.recs[i].key==key{
+let file=w.recs[i].file
+if not by.contains(file){
+by[file]=Map.new()
 }
-l.insert(at,r)
-by[r.file]=l
+by[file][w.recs[i].lo]=i
 }
 }
 var out:List[Rec]=[]
 for f in by.keys().sorted(){
-for r in by.get(f).unwrap_or([]){
-out.push(r)
+let here=by.get(f).unwrap_or(Map.new())
+for lo in here.keys().sorted(){
+out.push(w.recs[here[lo]])
 }
 }
 out
+}
+fn line_at(lines:Map[Str,List[Str]],file:Str,line:Int)->Str{
+if line>=1 and lines.contains(file)and line<=lines[file].len(){
+lines[file][line-1].trim()
+}else{
+""
+}
 }
 fn spot_json(u:Spot)->Str{
 "\{\"file\":{diag.json_str(u.file)},\"line\":{u.line},\"col\":{u.col},\"offset\":{u.lo},\"name\":{diag.json_str(u.text)}\}"
@@ -414,20 +429,21 @@ if u.text==bare{
 unsure.push(u)
 }
 }
+let lines_of=w.lines()
 if args.contains("--json"){
 var list:List[Str]=[]
 for r in found{
-list.push("\{\"file\":{diag.json_str(r.file)},\"line\":{r.line},\"col\":{r.col},\"offset\":{r.lo},\"len\":{r.len},\"decl\":{r.is_decl},\"text\":{diag.json_str(w.line_text(r.file,r.line))}\}")
+list.push("\{\"file\":{diag.json_str(r.file)},\"line\":{r.line},\"col\":{r.col},\"offset\":{r.lo},\"len\":{r.len},\"decl\":{r.is_decl},\"text\":{diag.json_str(line_at(lines_of,r.file,r.line))}\}")
 }
 let text="\{\"symbol\":\{\"kind\":{diag.json_str(sym.kind)},\"name\":{diag.json_str(sym.spellings[0])}\},\"complete\":{unsure.is_empty()},\"refs\":[{list.join(",")}],\"unresolved\":[{unsure.map(|u|spot_json(u)).join(",")}]\}"
 return cliout.Out{status:0,out:cliout.line(text),errs:""}
 }
 var lines:List[Str]=["{sym.kind} `{sym.spellings[0]}`: {found.len()} reference{if found.len()==1{""}else{"s"}}\n"]
 for r in found{
-lines.push("{r.file}:{r.line}:{r.col}: {if r.is_decl{"decl: "}else{""}}{w.line_text(r.file, r.line)}\n")
+lines.push("{r.file}:{r.line}:{r.col}: {if r.is_decl{"decl: "}else{""}}{line_at(lines_of, r.file, r.line)}\n")
 }
 for u in unsure{
-lines.push("{u.file}:{u.line}:{u.col}: unresolved `{bare}`: {w.line_text(u.file, u.line)}\n")
+lines.push("{u.file}:{u.line}:{u.col}: unresolved `{bare}`: {line_at(lines_of, u.file, u.line)}\n")
 }
 var errs=""
 if not unsure.is_empty(){
@@ -497,20 +513,49 @@ if mode==1{
 new
 }
 }
+// What the edits do to the offsets of one file: the places edited, in order, and what each adds up to there.
+struct Shift{
+los:List[Int]
+// `sums[i]`: the bytes the first `i` edits add.
+sums:List[Int]
+modes:Map[Int,Int]
+}
+// (the edits of a file come in the order of their places, as `of` gives them)
+fn shifts_of(edits:Map[Str,List[Edit]])->Map[Str,Shift]{
+var out:Map[Str,Shift]=Map.new()
+for f in edits.keys(){
+var los:List[Int]=[]
+var sums=[0]
+var modes:Map[Int,Int]=Map.new()
+var sum=0
+for e in edits.get(f).unwrap_or([]){
+los.push(e.lo)
+sum+=e.text.byte_len()-e.len
+sums.push(sum)
+modes[e.lo]=e.mode
+}
+out[f]=Shift{los:los,sums:sums,modes:modes}
+}
+out
+}
 // Where the token of `key` that was at `file:lo` is after the edits.
-fn moved(edits:Map[Str,List[Edit]],at:Map[Str,Int],file:Str,lo:Int,key:Str,target:Str,old:Str,new:Str)->Int{
-var out=lo
-match edits.get(file){
-some(list)=>{
-for e in list{
-if e.lo<lo{
-out+=e.text.byte_len()-e.len
+fn moved(shifts:Map[Str,Shift],file:Str,lo:Int,key:Str,target:Str,old:Str,new:Str)->Int{
+if not shifts.contains(file){
+return lo
+}
+// (how many edits are before `lo`)
+var a=0
+var b=shifts[file].los.len()
+while a<b{
+let mid=(a+b)/2
+if shifts[file].los[mid]<lo{
+a=mid+1
+}else{
+b=mid
 }
 }
-}
-none=>{}
-}
-match at.get("{file}:{lo}"){
+var out=lo+shifts[file].sums[a]
+match shifts[file].modes.get(lo){
 some(mode)=>{
 if mode==1 and key!=target{
 out+=new.byte_len()+2
@@ -577,16 +622,11 @@ cliout.Out{status:1,out:"",errs:Str.join_all(lines)}
 }
 // What differs between the program before the edits (mapped) and after them: empty when it means the same.
 fn differences(before:World,after:World,edits:Map[Str,List[Edit]],target:Str,old:Str,new:Str)->List[Str]{
-var at:Map[Str,Int]=Map.new()
-for f in edits.keys(){
-for e in edits.get(f).unwrap_or([]){
-at["{e.file}:{e.lo}"]=e.mode
-}
-}
+let shifts=shifts_of(edits)
 var out:List[Str]=[]
 var had:Set[Str]=Set.new()
 for d in before.diags{
-let _n=had.insert("{d.0} {d.1}:{moved(edits, at, d.1, d.2, "", target, old, new)}")
+let _n=had.insert("{d.0} {d.1}:{moved(shifts, d.1, d.2, "", target, old, new)}")
 }
 var has:Set[Str]=Set.new()
 for d in after.diags{
@@ -597,15 +637,15 @@ out.push("new: {d.3}")
 }
 }
 for d in before.diags{
-if not has.contains("{d.0} {d.1}:{moved(edits, at, d.1, d.2, "", target, old, new)}"){
+if not has.contains("{d.0} {d.1}:{moved(shifts, d.1, d.2, "", target, old, new)}"){
 out.push("gone: {d.3}")
 }
 }
 var meant:Set[Str]=Set.new()
 var from:Map[Str,Rec]=Map.new()
 for r in before.recs{
-let lo=moved(edits,at,r.file,r.lo,r.key,target,old,new)
-let dlo=moved(edits,at,r.dfile,r.dlo,r.key,target,old,new)
+let lo=moved(shifts,r.file,r.lo,r.key,target,old,new)
+let dlo=moved(shifts,r.dfile,r.dlo,r.key,target,old,new)
 let id="{r.file}:{lo} {r.dfile}:{dlo}"
 let _n=meant.insert(id)
 from[id]=r
@@ -628,7 +668,7 @@ none=>{}
 }
 var lost:Set[Str]=Set.new()
 for u in before.unresolved{
-let _n=lost.insert("{u.file}:{moved(edits, at, u.file, u.lo, "", target, old, new)}")
+let _n=lost.insert("{u.file}:{moved(shifts, u.file, u.lo, "", target, old, new)}")
 }
 for u in after.unresolved{
 if not lost.contains("{u.file}:{u.lo}"){
@@ -685,16 +725,21 @@ return no("`{old}` stands where the program does not say what it means (fix the 
 }
 var edits:Map[Str,List[Edit]]=Map.new()
 var total=0
+var last=""
+// (by file and offset: a place that comes twice comes right after itself)
 for r in of(before,target){
 if not before.editable.contains(r.file){
 return no("{r.file}:{r.line}:{r.col} is outside the sources of the package",[])
 }
-var list=edits.get(r.file).unwrap_or([])
-if list.any(|e|e.lo==r.lo){
+let place="{r.file}:{r.lo}"
+if place==last{
 continue
 }
-list.push(Edit{file:r.file,lo:r.lo,len:r.len,line:r.line,col:r.col,mode:r.mode,text:replacement(r.mode,old,new)})
-edits[r.file]=list
+last=place
+if not edits.contains(r.file){
+edits[r.file]=[]
+}
+edits[r.file].push(Edit{file:r.file,lo:r.lo,len:r.len,line:r.line,col:r.col,mode:r.mode,text:replacement(r.mode,old,new)})
 total+=1
 }
 var over:List[(Str,Str)]=[]
