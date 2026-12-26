@@ -484,6 +484,16 @@ pub fl_remove:Int
 pub fl_drop_at:Int
 pub fl_set:Int
 pub fl_slice:Int
+// The same for rows that hold texts (`emit_str_row_helpers`; a description, `row_desc`, for `n`), and the references of `rsi` rows from the word at `rdi` on: one more (`fs_dup`) or one less (`fs_drop`).
+pub fs_unique:Int
+pub fs_push:Int
+pub fs_insert:Int
+pub fs_remove:Int
+pub fs_drop_at:Int
+pub fs_set:Int
+pub fs_slice:Int
+pub fs_dup:Int
+pub fs_drop:Int
 // (rdi: Bytes, rsi: lo, rdx: hi) -> Bytes; traps when out of bounds
 pub bytes_slice:Int
 // (rdi: List[Int]) -> Bytes of the low bytes of the values
@@ -530,7 +540,7 @@ pub fn trap_text(mut a:x64.Asm,mut st:Strings)->TrapText{
 TrapText{index:str_label(mut a,mut st,"index %1 out of bounds for length %2"),slice:str_label(mut a,mut st,"slice %1..%2 out of bounds for length %3"),bytes:str_label(mut a,mut st,"byte range %1..%2 is not within a text of %3 bytes at character boundaries")}
 }
 pub fn new_helpers(mut a:x64.Asm)->Helpers{
-Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),str_append:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),str_word:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),fl_unique:a.new_label(),fl_push:a.new_label(),fl_insert:a.new_label(),fl_remove:a.new_label(),fl_drop_at:a.new_label(),fl_set:a.new_label(),fl_slice:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),sha_hw:a.new_label(),sha256_ni:a.new_label(),aes_hw:a.new_label(),aes_keys:a.new_label(),gcm_ni:a.new_label(),bits_pc:a.new_label(),bits_clz:a.new_label(),bits_bswap:a.new_label(),bits_rbit:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label(),trap_fmt:a.new_label()}
+Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),str_append:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),str_word:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),fl_unique:a.new_label(),fl_push:a.new_label(),fl_insert:a.new_label(),fl_remove:a.new_label(),fl_drop_at:a.new_label(),fl_set:a.new_label(),fl_slice:a.new_label(),fs_unique:a.new_label(),fs_push:a.new_label(),fs_insert:a.new_label(),fs_remove:a.new_label(),fs_drop_at:a.new_label(),fs_set:a.new_label(),fs_slice:a.new_label(),fs_dup:a.new_label(),fs_drop:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),sha_hw:a.new_label(),sha256_ni:a.new_label(),aes_hw:a.new_label(),aes_keys:a.new_label(),gcm_ni:a.new_label(),bits_pc:a.new_label(),bits_clz:a.new_label(),bits_bswap:a.new_label(),bits_rbit:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label(),trap_fmt:a.new_label()}
 }
 // Static string objects, laid out like heap strings: `[rc = -1 | len | bytes]`.
 pub struct Strings{
@@ -3545,6 +3555,487 @@ a.ret()
 a.bind(bad)
 trap_slice(mut a,h,tt.slice,0)
 }
+}
+/// What the `fs_*` helpers get in place of the `n` of the `fl_*` ones: the words of a row in bits 0 to 7, in bits 8 to 15 which of them are texts
+/// (`tyctx.Cx.str_row`), and `ROW_OWNED` when the caller hands over the references of the texts of the element.
+pub fn row_desc(words:Int,mask:Int)->Int{
+words+mask*256
+}
+pub const ROW_OWNED=65536
+// `dst` = the words of a row, from the description at `d`.
+fn row_words(mut a:x64.Asm,dst:Int,d:x64.Mem){
+a.load(B64,dst,d)
+a.alu_ri(x64.ALU_AND,B64,dst,255)
+}
+// `dst` = which words of a row are texts (bit `k`: word `k`), from the description in the register `src`.
+fn row_mask(mut a:x64.Asm,dst:Int,src:Int){
+if dst!=src{
+a.mov_rr(B64,dst,src)
+}
+a.shift_ri(x64.SH_SHR,B64,dst,8)
+a.alu_ri(x64.ALU_AND,B64,dst,255)
+}
+/// The helpers of a list whose rows hold texts (`--flat-lists`, `tyctx.Cx.str_row`): as the `fl_*` ones, with a description (`row_desc`) for `n`. A row owns a
+/// reference to each of its texts: a row that is copied takes one more, a row that goes gives them up (`drop`: the drop function of `Str`), a row that moves changes none.
+/// The words of an element that goes in are read, and its texts referenced, before the list is made unique or a row is released: the element may be a row of the same list.
+pub fn emit_str_row_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,tt:TrapText,drop:Int){
+// fs_dup (rdi: the first word of the first row, rsi: rows, rdx: description): one more reference to each text. Changes rax, rcx, rdx, rsi, rdi, r8 to r11.
+a.align(16,0xCC)
+a.bind(h.fs_dup)
+{
+let rows=a.new_label()
+let words=a.new_label()
+let skip=a.new_label()
+let next=a.new_label()
+let done=a.new_label()
+a.mov_rr(B64,RCX,RDX)
+a.alu_ri(x64.ALU_AND,B64,RCX,255)
+row_mask(mut a,RDX,RDX)
+a.bind(rows)
+a.test_rr(B64,RSI,RSI)
+a.jcc(x64.CC_E,done)
+a.mov_rr(B64,R9,RDX)
+a.mov_rr(B64,R10,RDI)
+a.bind(words)
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_E,next)
+a.mov_rr(B64,RAX,R9)
+a.alu_ri(x64.ALU_AND,B64,RAX,1)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,skip)
+a.load(B64,R8,x64.mem_base(R10,0))
+emit_dup(mut a,R8)
+a.bind(skip)
+a.alu_ri(x64.ALU_ADD,B64,R10,8)
+a.shift_ri(x64.SH_SHR,B64,R9,1)
+a.jmp(words)
+a.bind(next)
+a.lea(RDI,x64.mem_indexed(RDI,RCX,8,0))
+a.alu_ri(x64.ALU_SUB,B64,RSI,1)
+a.jmp(rows)
+a.bind(done)
+a.ret()
+}
+// fs_drop (rdi, rsi, rdx as fs_dup): one reference less to each text, which goes when it was the last. Changes what a call may.
+a.align(16,0xCC)
+a.bind(h.fs_drop)
+{
+// Frame: [rsp] row, [rsp+8] rows left, [rsp+16] description, [rsp+24] word, [rsp+32] mask left.
+let last=a.new_label()
+let rows=a.new_label()
+let words=a.new_label()
+let skip=a.new_label()
+let next=a.new_label()
+let done=a.new_label()
+a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+a.store(B64,x64.mem_base(RSP,0),RDI)
+a.store(B64,x64.mem_base(RSP,8),RSI)
+a.store(B64,x64.mem_base(RSP,16),RDX)
+a.bind(rows)
+a.load(B64,RSI,x64.mem_base(RSP,8))
+a.test_rr(B64,RSI,RSI)
+a.jcc(x64.CC_E,done)
+a.load(B64,R10,x64.mem_base(RSP,0))
+a.load(B64,R9,x64.mem_base(RSP,16))
+row_mask(mut a,R9,R9)
+a.bind(words)
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_E,next)
+a.mov_rr(B64,RAX,R9)
+a.alu_ri(x64.ALU_AND,B64,RAX,1)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,skip)
+a.store(B64,x64.mem_base(RSP,24),R10)
+a.store(B64,x64.mem_base(RSP,32),R9)
+a.load(B64,RDI,x64.mem_base(R10,0))
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RDI,0),1)
+a.jcc(x64.CC_LE,last)
+a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RDI,0),1)
+a.jmp(skip)
+a.bind(last)
+a.call(drop)
+a.load(B64,R10,x64.mem_base(RSP,24))
+a.load(B64,R9,x64.mem_base(RSP,32))
+a.bind(skip)
+a.alu_ri(x64.ALU_ADD,B64,R10,8)
+a.shift_ri(x64.SH_SHR,B64,R9,1)
+a.jmp(words)
+a.bind(next)
+a.load(B64,RDI,x64.mem_base(RSP,0))
+row_words(mut a,RCX,x64.mem_base(RSP,16))
+a.lea(RDI,x64.mem_indexed(RDI,RCX,8,0))
+a.store(B64,x64.mem_base(RSP,0),RDI)
+a.load(B64,RSI,x64.mem_base(RSP,8))
+a.alu_ri(x64.ALU_SUB,B64,RSI,1)
+a.store(B64,x64.mem_base(RSP,8),RSI)
+a.jmp(rows)
+a.bind(done)
+a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+a.ret()
+}
+// fs_unique (rdi: list, rsi: description, rdx: extra rows): as fl_unique. A list that grows moves its rows; a copy of a shared one references their texts.
+a.align(16,0xCC)
+a.bind(h.fs_unique)
+{
+// Frame: [rsp] list, [rsp+8] description, [rsp+16] new list or capacity.
+a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+a.store(B64,x64.mem_base(RSP,0),RDI)
+a.store(B64,x64.mem_base(RSP,8),RSI)
+let copy_shared=a.new_label()
+let copy_grow=a.new_label()
+let copy_alloc=a.new_label()
+let done=a.new_label()
+a.load(B64,RAX,x64.mem_base(RDI,0))
+a.alu_ri(x64.ALU_CMP,B64,RAX,1)
+a.jcc(x64.CC_NE,copy_shared)
+a.load(B64,RCX,x64.mem_base(RDI,8))
+a.alu_rr(x64.ALU_ADD,B64,RCX,RDX)
+a.alu_rm(x64.ALU_CMP,B64,RCX,x64.mem_base(RDI,16))
+a.jcc(x64.CC_A,copy_grow)
+a.mov_rr(B64,RAX,RDI)
+a.jmp(done)
+a.bind(copy_shared)
+a.load(B64,RCX,x64.mem_base(RDI,8))
+a.alu_rr(x64.ALU_ADD,B64,RCX,RDX)
+a.mov_rr(B64,RDX,RCX)
+a.shift_ri(x64.SH_SHR,B64,RDX,2)
+a.alu_rr(x64.ALU_ADD,B64,RCX,RDX)
+a.jmp(copy_alloc)
+a.bind(copy_grow)
+a.alu_rr(x64.ALU_ADD,B64,RCX,RCX)
+a.bind(copy_alloc)
+a.mov_ri(RDX,4)
+a.alu_rr(x64.ALU_CMP,B64,RCX,RDX)
+a.cmov(x64.CC_B,B64,RCX,RDX)
+a.store(B64,x64.mem_base(RSP,16),RCX)
+a.mov_rr(B64,RDI,RCX)
+row_words(mut a,RSI,x64.mem_base(RSP,8))
+a.imul_rr(B64,RDI,RSI)
+a.shift_ri(x64.SH_SHL,B64,RDI,3)
+a.alu_ri(x64.ALU_ADD,B64,RDI,24)
+a.call(rt.alloc)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.load(B64,RCX,x64.mem_base(RSP,16))
+a.store(B64,x64.mem_base(RAX,16),RCX)
+a.load(B64,RSI,x64.mem_base(RSP,0))
+a.load(B64,RCX,x64.mem_base(RSI,8))
+a.store(B64,x64.mem_base(RAX,8),RCX)
+row_words(mut a,RDX,x64.mem_base(RSP,8))
+a.imul_rr(B64,RCX,RDX)
+a.lea(R9,x64.mem_base(RSI,24))
+a.lea(R10,x64.mem_base(RAX,24))
+copy_words(mut a,R10,R9)
+a.store(B64,x64.mem_base(RSP,16),RAX)
+let shared=a.new_label()
+let neg=a.new_label()
+let free=a.new_label()
+let released=a.new_label()
+a.load(B64,R9,x64.mem_base(RSI,0))
+a.alu_ri(x64.ALU_CMP,B64,R9,1)
+a.jcc(x64.CC_NE,shared)
+a.bind(free)
+a.load(B64,RDI,x64.mem_base(RSP,0))
+a.call(rt.free)
+a.jmp(released)
+a.bind(shared)
+// The copy references the texts while the old list still holds them; then the old list has one owner less.
+a.lea(RDI,x64.mem_base(RAX,24))
+a.load(B64,RSI,x64.mem_base(RAX,8))
+a.load(B64,RDX,x64.mem_base(RSP,8))
+a.call(h.fs_dup)
+a.load(B64,RSI,x64.mem_base(RSP,0))
+a.load(B64,R9,x64.mem_base(RSI,0))
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_S,neg)
+a.alu_ri(x64.ALU_SUB,B64,R9,1)
+a.store(B64,x64.mem_base(RSI,0),R9)
+a.jmp(released)
+a.bind(neg)
+a.alu_ri(x64.ALU_CMP,B64,R9,IMMORTAL_MIN)
+a.jcc(x64.CC_GE,released)
+a.mov_ri(R9,-1)
+a.lock_xadd(x64.mem_base(RSI,0),R9)
+a.mov_ri(R10,SHARED+1)
+a.alu_rr(x64.ALU_CMP,B64,R9,R10)
+a.jcc(x64.CC_NE,released)
+// The last of the threads that held it: its texts, then the block.
+a.lea(RDI,x64.mem_base(RSI,24))
+a.load(B64,RSI,x64.mem_base(RSI,8))
+a.load(B64,RDX,x64.mem_base(RSP,8))
+a.call(h.fs_drop)
+a.jmp(free)
+a.bind(released)
+a.load(B64,RAX,x64.mem_base(RSP,16))
+a.bind(done)
+a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+a.ret()
+}
+// fs_push (rdi: list, rsi: the element (its words at +8), rdx: description) -> the list with the element as a new last row.
+a.align(16,0xCC)
+a.bind(h.fs_push)
+{
+// Frame: [rsp] list, [rsp+8] description, [rsp+24] the words of the element.
+let frame=ROW_FRAME
+a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
+a.store(B64,x64.mem_base(RSP,0),RDI)
+a.store(B64,x64.mem_base(RSP,8),RDX)
+row_in(mut a,h,RSI)
+a.load(B64,RDI,x64.mem_base(RSP,0))
+a.load(B64,RSI,x64.mem_base(RSP,8))
+a.mov_ri(RDX,1)
+a.call(h.fs_unique)
+a.load(B64,RCX,x64.mem_base(RAX,8))
+row_out(mut a,RAX,RCX)
+a.load(B64,RCX,x64.mem_base(RAX,8))
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.store(B64,x64.mem_base(RAX,8),RCX)
+a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
+a.ret()
+}
+// fs_insert (rdi: list, rsi: index, rdx: element, rcx: description) -> the pair (0, list).
+a.align(16,0xCC)
+a.bind(h.fs_insert)
+{
+// Frame: [rsp] list, [rsp+8] description, [rsp+16] index, [rsp+24] the words of the element, then zero.
+let frame=ROW_FRAME
+a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
+a.store(B64,x64.mem_base(RSP,0),RDI)
+a.store(B64,x64.mem_base(RSP,16),RSI)
+a.store(B64,x64.mem_base(RSP,8),RCX)
+a.mov_rr(B64,R8,RDX)
+bounds(mut a,h,tt,RDI,RSI,true,frame)
+row_in(mut a,h,R8)
+a.load(B64,RDI,x64.mem_base(RSP,0))
+a.load(B64,RSI,x64.mem_base(RSP,8))
+a.mov_ri(RDX,1)
+a.call(h.fs_unique)
+a.store(B64,x64.mem_base(RSP,0),RAX)
+row_words(mut a,R9,x64.mem_base(RSP,8))
+a.load(B64,R8,x64.mem_base(RAX,8))
+a.imul_rr(B64,R8,R9)
+a.load(B64,R10,x64.mem_base(RSP,16))
+a.imul_rr(B64,R10,R9)
+a.mov_rr(B64,RCX,R8)
+a.alu_rr(x64.ALU_SUB,B64,RCX,R10)
+a.lea(RSI,x64.mem_indexed(RAX,R8,8,24))
+a.lea(RDX,x64.mem_indexed(RSI,R9,8,0))
+copy_words_back(mut a,RDX,RSI)
+a.load(B64,RCX,x64.mem_base(RSP,16))
+row_out(mut a,RAX,RCX)
+a.load(B64,RCX,x64.mem_base(RAX,8))
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.store(B64,x64.mem_base(RAX,8),RCX)
+a.store_imm(B64,x64.mem_base(RSP,24),0)
+result_pair(mut a,rt,x64.mem_base(RSP,24),x64.mem_base(RSP,0))
+a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
+a.ret()
+}
+// fs_remove (rdi: list, rsi: index, rdx: description, rcx: in_regs): as fl_remove; the references of the row move to the object.
+a.align(16,0xCC)
+a.bind(h.fs_remove)
+{
+// Frame: [rsp] list, [rsp+8] description, [rsp+16] index, [rsp+24] the object, [rsp+32] in_regs.
+a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+a.store(B64,x64.mem_base(RSP,16),RSI)
+a.store(B64,x64.mem_base(RSP,8),RDX)
+a.store(B64,x64.mem_base(RSP,32),RCX)
+bounds(mut a,h,tt,RDI,RSI,false,40)
+a.load(B64,RSI,x64.mem_base(RSP,8))
+a.mov_ri(RDX,0)
+a.call(h.fs_unique)
+a.store(B64,x64.mem_base(RSP,0),RAX)
+row_words(mut a,RDI,x64.mem_base(RSP,8))
+a.shift_ri(x64.SH_SHL,B64,RDI,3)
+a.alu_ri(x64.ALU_ADD,B64,RDI,8)
+a.call(rt.alloc)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.store(B64,x64.mem_base(RSP,24),RAX)
+a.load(B64,RSI,x64.mem_base(RSP,0))
+row_words(mut a,RCX,x64.mem_base(RSP,8))
+a.load(B64,RDX,x64.mem_base(RSP,16))
+a.imul_rr(B64,RDX,RCX)
+a.lea(R9,x64.mem_indexed(RSI,RDX,8,24))
+a.lea(R10,x64.mem_base(RAX,8))
+copy_words(mut a,R10,R9)
+close_gap(mut a)
+let make_pair=a.new_label()
+let ret_done=a.new_label()
+a.load(B64,R9,x64.mem_base(RSP,32))
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_E,make_pair)
+a.load(B64,RAX,x64.mem_base(RSP,24))
+a.load(B64,RDX,x64.mem_base(RSP,0))
+a.jmp(ret_done)
+a.bind(make_pair)
+result_pair(mut a,rt,x64.mem_base(RSP,24),x64.mem_base(RSP,0))
+a.bind(ret_done)
+a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+a.ret()
+}
+// fs_drop_at (rdi: list, rsi: index, rdx: description) -> the list without row `index`, whose texts are given up.
+a.align(16,0xCC)
+a.bind(h.fs_drop_at)
+{
+// Frame: [rsp] list, [rsp+8] description, [rsp+16] index.
+a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+a.store(B64,x64.mem_base(RSP,16),RSI)
+a.store(B64,x64.mem_base(RSP,8),RDX)
+bounds(mut a,h,tt,RDI,RSI,false,40)
+a.load(B64,RSI,x64.mem_base(RSP,8))
+a.mov_ri(RDX,0)
+a.call(h.fs_unique)
+a.store(B64,x64.mem_base(RSP,0),RAX)
+row_release(mut a,h,RAX)
+close_gap(mut a)
+a.load(B64,RAX,x64.mem_base(RSP,0))
+a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+a.ret()
+}
+// fs_set (rdi: list, rsi: index, rdx: element, rcx: description) -> the list (unique) with the element in row `index`; the texts of the old row are given up.
+a.align(16,0xCC)
+a.bind(h.fs_set)
+{
+// Frame: [rsp] list, [rsp+8] description, [rsp+16] index, [rsp+24] the words of the element.
+let frame=ROW_FRAME
+a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
+a.store(B64,x64.mem_base(RSP,0),RDI)
+a.store(B64,x64.mem_base(RSP,16),RSI)
+a.store(B64,x64.mem_base(RSP,8),RCX)
+a.mov_rr(B64,R8,RDX)
+bounds(mut a,h,tt,RDI,RSI,false,frame)
+row_in(mut a,h,R8)
+a.load(B64,RDI,x64.mem_base(RSP,0))
+a.load(B64,RSI,x64.mem_base(RSP,8))
+a.mov_ri(RDX,0)
+a.call(h.fs_unique)
+a.store(B64,x64.mem_base(RSP,0),RAX)
+row_release(mut a,h,RAX)
+a.load(B64,RAX,x64.mem_base(RSP,0))
+a.load(B64,RCX,x64.mem_base(RSP,16))
+row_out(mut a,RAX,RCX)
+a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
+a.ret()
+}
+// fs_slice (rdi: list, rsi: lo, rdx: hi, rcx: description) -> a new list of the rows lo..hi, which references their texts.
+a.align(16,0xCC)
+a.bind(h.fs_slice)
+{
+let bad=a.new_label()
+a.test_rr(B64,RSI,RSI)
+a.jcc(x64.CC_S,bad)
+a.alu_rr(x64.ALU_CMP,B64,RSI,RDX)
+a.jcc(x64.CC_G,bad)
+a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(RDI,8))
+a.jcc(x64.CC_A,bad)
+// Frame: [rsp] the first source word, then the new list, [rsp+8] description, [rsp+16] rows.
+a.alu_ri(x64.ALU_SUB,B64,RSP,24)
+a.alu_rr(x64.ALU_SUB,B64,RDX,RSI)
+a.store(B64,x64.mem_base(RSP,16),RDX)
+a.store(B64,x64.mem_base(RSP,8),RCX)
+a.alu_ri(x64.ALU_AND,B64,RCX,255)
+a.imul_rr(B64,RSI,RCX)
+a.lea(R9,x64.mem_indexed(RDI,RSI,8,24))
+a.store(B64,x64.mem_base(RSP,0),R9)
+a.mov_rr(B64,RDI,RDX)
+a.imul_rr(B64,RDI,RCX)
+a.shift_ri(x64.SH_SHL,B64,RDI,3)
+a.alu_ri(x64.ALU_ADD,B64,RDI,24)
+a.call(rt.alloc)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.load(B64,RSI,x64.mem_base(RSP,16))
+a.store(B64,x64.mem_base(RAX,8),RSI)
+a.store(B64,x64.mem_base(RAX,16),RSI)
+row_words(mut a,RCX,x64.mem_base(RSP,8))
+a.imul_rr(B64,RCX,RSI)
+a.load(B64,R9,x64.mem_base(RSP,0))
+a.lea(R10,x64.mem_base(RAX,24))
+copy_words(mut a,R10,R9)
+a.store(B64,x64.mem_base(RSP,0),RAX)
+a.lea(RDI,x64.mem_base(RAX,24))
+a.load(B64,RSI,x64.mem_base(RSP,16))
+a.load(B64,RDX,x64.mem_base(RSP,8))
+a.call(h.fs_dup)
+a.load(B64,RAX,x64.mem_base(RSP,0))
+a.alu_ri(x64.ALU_ADD,B64,RSP,24)
+a.ret()
+a.bind(bad)
+trap_slice(mut a,h,tt.slice,0)
+}
+emit_cold_dups(mut a)
+}
+// The frame of the helpers that hold an element: three words, `tyctx.STR_ROW_WORDS` for the element and the alignment.
+const ROW_FRAME=88
+// The words of the element in `e` (at +8) into the frame at +24, with a reference to each text unless the description at +8 says that the caller gives his.
+fn row_in(mut a:x64.Asm,h:Helpers,e:Int){
+let top=a.new_label()
+let end=a.new_label()
+let owned=a.new_label()
+row_words(mut a,R11,x64.mem_base(RSP,8))
+a.mov_ri(R10,0)
+a.lea(R9,x64.mem_base(RSP,24))
+a.bind(top)
+a.alu_rr(x64.ALU_CMP,B64,R10,R11)
+a.jcc(x64.CC_AE,end)
+a.load(B64,RAX,x64.mem_indexed(e,R10,8,8))
+a.store(B64,x64.mem_indexed(R9,R10,8,0),RAX)
+a.alu_ri(x64.ALU_ADD,B64,R10,1)
+a.jmp(top)
+a.bind(end)
+a.load(B64,RDX,x64.mem_base(RSP,8))
+a.mov_rr(B64,RAX,RDX)
+a.shift_ri(x64.SH_SHR,B64,RAX,16)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,owned)
+a.mov_rr(B64,RDI,R9)
+a.mov_ri(RSI,1)
+a.call(h.fs_dup)
+a.bind(owned)
+}
+// The words of the frame at +24 into row `i` of `list` (neither is r8 to r11 or rdx; `i` is changed).
+fn row_out(mut a:x64.Asm,list:Int,i:Int){
+let top=a.new_label()
+let end=a.new_label()
+row_words(mut a,R11,x64.mem_base(RSP,8))
+a.imul_rr(B64,i,R11)
+a.lea(RDX,x64.mem_indexed(list,i,8,24))
+a.lea(R9,x64.mem_base(RSP,24))
+a.mov_ri(R10,0)
+a.bind(top)
+a.alu_rr(x64.ALU_CMP,B64,R10,R11)
+a.jcc(x64.CC_AE,end)
+a.load(B64,R8,x64.mem_indexed(R9,R10,8,0))
+a.store(B64,x64.mem_indexed(RDX,R10,8,0),R8)
+a.alu_ri(x64.ALU_ADD,B64,R10,1)
+a.jmp(top)
+a.bind(end)
+}
+// The texts of the row that the frame names (description at +8, index at +16) of `list` are given up.
+fn row_release(mut a:x64.Asm,h:Helpers,list:Int){
+a.load(B64,RDX,x64.mem_base(RSP,8))
+a.mov_rr(B64,RCX,RDX)
+a.alu_ri(x64.ALU_AND,B64,RCX,255)
+a.load(B64,RDI,x64.mem_base(RSP,16))
+a.imul_rr(B64,RDI,RCX)
+a.lea(RDI,x64.mem_indexed(list,RDI,8,24))
+a.mov_ri(RSI,1)
+a.call(h.fs_drop)
+}
+// The list of the frame (at +0; description at +8, index at +16) loses row `index`, whose words are gone already: the rows after it move down.
+fn close_gap(mut a:x64.Asm){
+a.load(B64,RSI,x64.mem_base(RSP,0))
+row_words(mut a,RCX,x64.mem_base(RSP,8))
+a.load(B64,RDX,x64.mem_base(RSP,16))
+a.imul_rr(B64,RDX,RCX)
+a.load(B64,R8,x64.mem_base(RSI,8))
+a.alu_ri(x64.ALU_SUB,B64,R8,1)
+a.store(B64,x64.mem_base(RSI,8),R8)
+a.imul_rr(B64,R8,RCX)
+a.mov_rr(B64,R9,R8)
+a.alu_rr(x64.ALU_SUB,B64,R9,RDX)
+a.lea(R10,x64.mem_indexed(RSI,RDX,8,24))
+a.lea(R11,x64.mem_indexed(R10,RCX,8,0))
+a.mov_rr(B64,RCX,R9)
+copy_words(mut a,R10,R11)
 }
 // Insert, remove and set on lists, and string ordering.
 fn emit_list_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,tt:TrapText){

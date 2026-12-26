@@ -136,6 +136,24 @@ fn a_trap_in_a_callback_that_c_called_ends_the_program() {
     }
 }
 
+/// Rows that hold texts (`--flat-lists`, 9.1096): 420 contained traps in a store, an insertion, a removal, a slice and a field update of a shared list leave its other owner whole.
+#[test]
+fn a_trap_in_a_change_of_text_rows_leaves_the_other_owner_whole() {
+    if !here() {
+        return;
+    }
+    let want = interp(&contain_dir(), "k06_text_rows");
+    assert!(want.stdout.starts_with("traps 420 ok 140 bad 0 "), "{}{}", want.stdout, want.stderr);
+    for flags in [&["--flat-lists"][..], &["--no-flat-lists"][..]] {
+        let (_scratch, exe) = build(&contain_dir(), "k06_text_rows", flags);
+        for threads in ["1", "4", "8"] {
+            let got = run_exe(&exe, threads);
+            assert_eq!(got.status, 0, "{flags:?} with {threads} threads: {}{}", got.stdout, got.stderr);
+            assert_eq!(lf(&got.stdout), lf(&want.stdout), "{flags:?} with {threads} threads");
+        }
+    }
+}
+
 fn expected_of(dir: &std::path::Path, name: &str) -> String {
     lf(&std::fs::read_to_string(dir.join(format!("expected/{name}.txt"))).unwrap())
 }

@@ -927,7 +927,8 @@ return 0
 if name=="List.set"{
 match f.ty(args[0]){
 TBuiltin(_,a)=>{
-if not rc.is_heap(cx,a[0])or(cx.flat_lists and cx.flat_words(a[0])>0){
+// (A row with texts gives up those of the old row: a call.)
+if not rc.is_heap(cx,a[0])or(cx.flat_lists and cx.flat_words(a[0])>0 and cx.str_row(a[0]).0==0){
 return 0
 }
 }
@@ -2138,6 +2139,8 @@ pos:Int
 // `--flat-lists` (9.20 S1c): an element that goes into a flat list where it is made (`rc.flat_fusions`): the instruction that puts it -> the
 // element (a whole element read or a struct built, neither emitted).
 fuse:Map[Int,Int]
+// The drop function of `Str` when the program has a list whose rows hold texts (the `fs_*` helpers are emitted), else -1.
+row_drop:Int
 }
 // A path that returns before the prologue, with nothing saved (AArch64: the return address stays in
 // x30): the entry block only compares integers held in argument registers or constants, and one side of
@@ -6693,7 +6696,7 @@ rc.is_heap(self.cx,t)
 // `out of memory` would read it, and a record is 24 bytes of every program.
 fn record(mut self,target:Int){
 let h=self.h
-if[h.str_eq,h.str_cmp,h.list_eq,h.unique,h.buf_unique,h.list_push,h.fl_push,h.show_int,h.show_char,h.bytes_of,h.to_c,h.from_c,h.sha_hw,h.sha256_ni,h.aes_hw,h.aes_keys,h.gcm_ni].contains(target){
+if[h.str_eq,h.str_cmp,h.list_eq,h.unique,h.buf_unique,h.list_push,h.fl_push,h.fs_push,h.show_int,h.show_char,h.bytes_of,h.to_c,h.from_c,h.sha_hw,h.sha256_ni,h.aes_hw,h.aes_keys,h.gcm_ni].contains(target){
 return
 }
 let below=self.below
@@ -6991,6 +6994,41 @@ self.a.mov_rr(B64,RSI,R12)
 self.a.call(l)
 }
 }
+// Each text of each row of the flat list in rbx, whose elements are of type `et`: walked by its share function (`force` in r12) or released.
+fn row_texts(mut self,et:types.Ty,share:Bool){
+let row=self.cx.str_row(et)
+let l=if share{self.share_child_label(types.Ty.TStr)}else{self.child_label(types.Ty.TStr)}
+let i=if share{R13}else{R12}
+if not share{
+self.a.push(R12)
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+}
+self.a.mov_ri(i,0)
+let top=self.a.new_label()
+let done=self.a.new_label()
+self.a.bind(top)
+self.a.alu_rm(x64.ALU_CMP,B64,i,x64.mem_base(RBX,8))
+self.a.jcc(x64.CC_AE,done)
+for k in 0..row.0{
+if(row.1>>k)&1==1{
+self.a.imul_rri(B64,RDI,i,8*row.0)
+self.a.load(B64,RDI,x64.mem_indexed(RBX,RDI,1,24+8*k))
+if share{
+self.a.mov_rr(B64,RSI,R12)
+self.a.call(l)
+}else{
+self.release_text(l)
+}
+}
+}
+self.a.alu_ri(x64.ALU_ADD,B64,i,1)
+self.a.jmp(top)
+self.a.bind(done)
+if not share{
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+self.a.pop(R12)
+}
+}
 fn share_children(mut self,t:types.Ty){
 match t{
 TBuiltin(b,args)=>{
@@ -7002,8 +7040,10 @@ self.share_at(8+8*k,fts[k])
 }
 if b==types.BuiltinTy.List{
 let et=args[0]
-// A flat list's rows own nothing: there is nothing to share.
-if self.is_heap(et)and self.flat_words_of(et)==0{
+// The rows of a flat list own nothing but their texts.
+if self.str_mask_of(et)!=0{
+self.row_texts(et,true)
+}else if self.is_heap(et)and self.flat_words_of(et)==0{
 let l=self.share_child_label(et)
 self.a.mov_ri(R13,0)
 let top=self.a.new_label()
@@ -7376,8 +7416,10 @@ self.release(16,args[0])
 }
 if b==types.BuiltinTy.List{
 let et=args[0]
-// A flat list is one block: no element to release.
-if self.is_heap(et)and self.flat_words_of(et)==0{
+// A flat list is one block: no element to release, only the texts of its rows.
+if self.str_mask_of(et)!=0{
+self.row_texts(et,false)
+}else if self.is_heap(et)and self.flat_words_of(et)==0{
 let l=self.child_label(et)
 self.a.push(12)
 self.a.alu_ri(x64.ALU_SUB,B64,RSP,8)
@@ -8076,6 +8118,27 @@ return 0
 }
 self.cx.flat_words(t)
 }
+// Which words of a row of `t` are texts that the row owns (`tyctx.Cx.str_row`); 0 for a type that a list does not hold as rows.
+fn str_mask_of(self,t:types.Ty)->Int{
+if not self.cx.flat_lists{
+return 0
+}
+self.cx.str_row(t).1
+}
+// The description (`runtime.row_desc`) of the rows of a list for the `fs_*` helpers when they hold texts, else 0; the program gets the helpers.
+fn text_rows(mut self,list:Int)->Int{
+if self.elem_flat(list)==0{
+return 0
+}
+let row=self.cx.str_row(self.elem_ty(list))
+if row.0==0{
+return 0
+}
+if self.row_drop<0{
+self.row_drop=self.drop_label(types.Ty.TStr)
+}
+runtime.row_desc(row.0,row.1)
+}
 fn elem_ty_of(self,t:types.Ty)->types.Ty{
 match t{
 TBuiltin(_,a)=>a[0]
@@ -8112,11 +8175,14 @@ fn row_base(mut self,dst:Int,n:Int,lr:Int,ir:Int){
 self.a.imul_rri(B64,dst,ir,8*n)
 self.a.alu_rr(x64.ALU_ADD,B64,dst,lr)
 }
-// Copy the `n` fields of the struct object in `obj` to the row at `row+24`; uses SCRATCH.
-fn obj_to_row(mut self,row:Int,obj:Int,n:Int){
+// Copy the `n` fields of the struct object in `obj` to the row at `row+24`, with a reference to each text (`texts`: which words are); uses SCRATCH.
+fn obj_to_row(mut self,row:Int,obj:Int,n:Int,texts:Int){
 for j in 0..n{
 self.a.load(B64,SCRATCH,x64.mem_base(obj,8+8*j))
 self.a.store(B64,x64.mem_base(row,24+8*j),SCRATCH)
+if(texts>>j)&1==1{
+self.dup_inline(SCRATCH)
+}
 }
 }
 // Size of the values a `Ptr[T]` type points to.
@@ -9714,6 +9780,7 @@ return
 }
 let fw=self.flat_of(self.f.ty(v))
 if fw>0 and n>0{
+let texts=self.str_mask_of(self.elem_ty_of(self.f.ty(v)))
 // Rows: the fields of each element object are copied in, then the objects (the literal took them over) are released.
 self.alloc_obj(24+8*fw*n)
 self.a.store_imm(B64,x64.mem_base(RAX,8),n)
@@ -9723,6 +9790,9 @@ self.load(RCX,args[k])
 for j in 0..fw{
 self.a.load(B64,RDX,x64.mem_base(RCX,8+8*j))
 self.a.store(B64,x64.mem_base(RAX,24+8*(k*fw+j)),RDX)
+if(texts>>j)&1==1{
+self.dup_inline(RDX)
+}
 }
 }
 let drop=self.drop_label(self.elem_ty_of(self.f.ty(v)))
@@ -9988,18 +10058,23 @@ none=>{}
 }
 let fw=self.elem_flat(args[0])
 if fw>0{
+let d=self.text_rows(args[0])
 // A new last row, in place when the list is unique and has room; the helper grows or copies.
 let lr=self.src(args[0],RAX)
 let er=self.src(args[1],RDX)
 let slow=self.a.new_label()
 let back=self.a.new_label()
+if d!=0{
+self.later(slow,Cold.CoCall(h.fs_push,[args[0],args[1]],[RtArg.RtImm(d)],v,back))
+}else{
 self.later(slow,Cold.CoCall(h.fl_push,[args[0],args[1]],[RtArg.RtImm(fw)],v,back))
+}
 self.test_owners(v,lr,slow)
 self.a.load(B64,RCX,x64.mem_base(lr,8))
 self.a.alu_rm(x64.ALU_CMP,B64,RCX,x64.mem_base(lr,16))
 self.a.jcc(x64.CC_AE,slow)
 self.row_base(R10,fw,lr,RCX)
-self.obj_to_row(R10,er,fw)
+self.obj_to_row(R10,er,fw,d/256)
 self.a.alu_ri(x64.ALU_ADD,B64,RCX,1)
 self.a.store(B64,x64.mem_base(lr,8),RCX)
 self.store(v,lr)
@@ -10044,7 +10119,12 @@ self.a.bind(back)
 "List.insert"=>{
 let fw=self.elem_flat(args[0])
 if fw>0{
+let d=self.text_rows(args[0])
+if d!=0{
+self.call_rt_gen(h.fs_insert,slice(args,0,3),[RtArg.RtImm(d)],true)
+}else{
 self.call_rt_gen(h.fl_insert,slice(args,0,3),[RtArg.RtImm(fw)],true)
+}
 self.store(v,RAX)
 return
 }
@@ -10056,7 +10136,12 @@ self.store(v,RAX)
 // 9.20 S2e (`opt.flat_pops`): `remove` of a flat list whose element is read by fields before it goes: the list without the row, no pair and no object. Only a flat build makes it.
 let fw=self.elem_flat(args[0])
 if fw>0{
+let d=self.text_rows(args[0])
+if d!=0{
+self.call_rt_imm(h.fs_drop_at,slice(args,0,2),d)
+}else{
 self.call_rt_imm(h.fl_drop_at,slice(args,0,2),fw)
+}
 self.store(v,RAX)
 }else{
 self.a.plain("ud2")
@@ -10066,7 +10151,12 @@ self.a.plain("ud2")
 let fw=self.elem_flat(args[0])
 let in_regs=name=="List.remove_pair"
 if fw>0{
+let d=self.text_rows(args[0])
+if d!=0{
+self.call_rt_then(h.fs_remove,slice(args,0,2),[RtArg.RtImm(d),RtArg.RtImm(if in_regs{1}else{0})])
+}else{
 self.call_rt_then(h.fl_remove,slice(args,0,2),[RtArg.RtImm(fw),RtArg.RtImm(if in_regs{1}else{0})])
+}
 self.store(v,RAX)
 return
 }
@@ -10095,6 +10185,11 @@ return
 none=>{}
 }
 let fw=self.elem_flat(args[0])
+let texts=self.text_rows(args[0])
+if texts!=0{
+self.text_set(v,args,-1,fw,texts/256)
+return
+}
 if fw>0{
 // The fields of the element copied into the row, in place when the list is unique and the index in range; the helper copies a shared list. Nothing is released: the old row owns nothing.
 let lr=self.src(args[0],RAX)
@@ -10109,7 +10204,7 @@ self.a.jcc(x64.CC_AE,slow)
 }
 let er=self.src(args[2],RDX)
 self.row_base(R10,fw,lr,ir)
-self.obj_to_row(R10,er,fw)
+self.obj_to_row(R10,er,fw,0)
 self.store(v,lr)
 self.a.bind(back)
 return
@@ -10600,7 +10695,12 @@ self.call_rt(h.str_slice,slice(args,0,3))
 }else{
 let fw=self.elem_flat(args[0])
 if fw>0{
+let d=self.text_rows(args[0])
+if d!=0{
+self.call_rt_imm(h.fs_slice,slice(args,0,3),d)
+}else{
 self.call_rt_imm(h.fl_slice,slice(args,0,3),fw)
+}
 }else{
 let heap=if self.elem_heap(args[0]){1}else{0}
 self.call_rt_imm(h.list_slice,slice(args,0,3),heap)
@@ -10841,6 +10941,10 @@ self.float_from_mem(v,at)
 }else{
 let w=self.dest(v)
 self.a.load(B64,w,at)
+// A text (only a flat build reads one so): a reference of its own, unless the list holds it for as long as it is used.
+if self.is_heap(self.f.ty(v))and not borrowed_load(self.f,v){
+self.dup_inline(w)
+}
 self.store(v,w)
 }
 self.ec_prune()
@@ -10990,9 +11094,10 @@ self.a.alu_ri(x64.ALU_SUB,B64,RSP,32)
 self.a.store(B64,x64.mem_base(RSP,0),RDX)
 self.a.store(B64,x64.mem_base(RSP,8),R10)
 self.a.mov_rr(B64,RDI,RCX)
-self.a.mov_ri(RSI,n)
+let d=self.text_rows(args[0])
+self.a.mov_ri(RSI,if d!=0{d}else{n})
 self.a.mov_ri(RDX,0)
-self.a.call(h.fl_unique)
+self.a.call(if d!=0{h.fs_unique}else{h.fl_unique})
 self.a.load(B64,RDX,x64.mem_base(RSP,0))
 self.a.load(B64,R10,x64.mem_base(RSP,8))
 self.row_base(RDX,n,RAX,RDX)
@@ -11296,6 +11401,7 @@ self.a.alu_ri(x64.ALU_ADD,B64,RSP,bytes)
 // (and has room, or the index is in range); else out of line (`fused_slow`), which builds the object for the helper.
 fn fused_put(mut self,v:Int,kind:Int,args:List[Int],e:Int){
 let fw=self.elem_flat(args[0])
+let texts=self.text_rows(args[0])/256
 var from_row=false
 match self.f.values[e].def{
 DInst(IBuiltin(name,xs))=>{
@@ -11313,6 +11419,10 @@ self.row_base(R10,fw,yr,ir)
 self.locate(self.f.values[v].at)
 }
 _=>{}
+}
+if texts!=0 and kind==1{
+self.text_set(v,args,e,fw,texts)
+return
 }
 let slow=self.a.new_label()
 let back=self.a.new_label()
@@ -11340,6 +11450,10 @@ if from_row{
 for j in 0..fw{
 self.a.load(B64,SCRATCH,x64.mem_base(R10,24+8*j))
 self.a.store(B64,x64.mem_base(RDX,24+8*j),SCRATCH)
+// (The texts of a struct that is not built move into the row: it had taken them over.)
+if(texts>>j)&1==1{
+self.dup_inline(SCRATCH)
+}
 }
 }else{
 match self.f.values[e].def{
@@ -11366,11 +11480,138 @@ self.a.store(B64,x64.mem_base(lr,8),RCX)
 self.store(v,lr)
 self.a.bind(back)
 }
+// `List.set` of a list whose rows hold texts (`texts`: which words are), of the object `args[2]` or, with `e` not -1, of the element of `fused_put` (a row that is read is at
+// R10). In place when the list is unique and the index in range, else by `fs_set`. The new texts are referenced before the old ones are given up (`xs[i]=xs[i]`), and all words
+// are stored before the first of those goes: the operands may be in registers that a call changes (`builtin_kind`: a call).
+fn text_set(mut self,v:Int,args:List[Int],e:Int,fw:Int,texts:Int){
+let slow=self.a.new_label()
+let back=self.a.new_label()
+if e<0{
+self.later(slow,Cold.CoCall(self.h.fs_set,slice(args,0,3),[RtArg.RtImm(runtime.row_desc(fw,texts))],v,back))
+}else{
+self.later(slow,Cold.CoFused(1,args,e,fw,v,back))
+}
+let lr=self.src(args[0],RAX)
+let ir=self.src(args[1],RCX)
+self.test_owners(v,lr,slow)
+if not self.checked.contains((args[0],args[1])){
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
+self.a.jcc(x64.CC_AE,slow)
+}
+self.row_base(RDX,fw,lr,ir)
+// The fields of a struct that is not built (they are the row's now), else the address that the words of the element are 24 bytes after.
+var fs:List[Int]=[]
+if e<0{
+self.a.lea(R10,x64.mem_base(self.src(args[2],R10),-16))
+}else{
+match self.f.values[e].def{
+DInst(IStruct(_,xs))=>fs=xs
+_=>{}
+}
+}
+let owned=not fs.is_empty()
+var olds:List[Int]=[]
+for j in 0..fw{
+if(texts>>j)&1==1{
+olds.push(j)
+if not owned{
+self.a.load(B64,SCRATCH,x64.mem_base(R10,24+8*j))
+self.dup_inline(SCRATCH)
+}
+}
+}
+// The list and the old texts wait on the stack.
+let size=(8+8*olds.len()+15)/16*16
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,size)
+self.a.store(B64,x64.mem_base(RSP,0),lr)
+var at=8
+for j in 0..fw{
+if(texts>>j)&1==1{
+self.a.load(B64,RCX,x64.mem_base(RDX,24+8*j))
+self.a.store(B64,x64.mem_base(RSP,at),RCX)
+at+=8
+}
+if owned{
+self.into(SCRATCH,fs[j])
+}else{
+self.a.load(B64,SCRATCH,x64.mem_base(R10,24+8*j))
+}
+self.a.store(B64,x64.mem_base(RDX,24+8*j),SCRATCH)
+}
+let drop=self.row_drop
+for k in 0..olds.len(){
+self.a.load(B64,RDI,x64.mem_base(RSP,8+8*k))
+self.release_text(drop)
+}
+self.a.load(B64,RAX,x64.mem_base(RSP,0))
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,size)
+self.store(v,RAX)
+self.a.bind(back)
+}
+// The text in rdi loses a reference: in line when others remain, else by its drop function `drop` (the last one, an immortal text, one that threads share).
+fn release_text(mut self,drop:Int){
+let last=self.a.new_label()
+let done=self.a.new_label()
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RDI,0),1)
+self.a.jcc(x64.CC_LE,last)
+self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RDI,0),1)
+self.a.jmp(done)
+self.a.bind(last)
+self.a.call(drop)
+self.a.bind(done)
+}
+// rax = the list with the element `e` (as in `fused_put`; a row that is read is at R10) put into it by `fs_push` or `fs_set`, for rows with texts: the helper reads the words
+// of the element before it changes anything, so it gets the address of the row that is copied, or of the fields on the stack with their texts (`runtime.ROW_OWNED`).
+// `kept`: the bytes that `save_live` took.
+fn fused_call(mut self,kind:Int,args:List[Int],e:Int,fw:Int,kept:Int){
+let h=self.h
+var d=self.text_rows(args[0])
+let size=16+8*fw+(if fw%2==1{8}else{0})
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,size)
+self.into(RCX,args[0])
+self.a.store(B64,x64.mem_base(RSP,0),RCX)
+if kind==1{
+self.into(RCX,args[1])
+self.a.store(B64,x64.mem_base(RSP,8),RCX)
+}
+match self.f.values[e].def{
+DInst(IStruct(_,fs))=>{
+d=d|runtime.ROW_OWNED
+for j in 0..fw{
+self.into(RCX,fs[j])
+self.a.store(B64,x64.mem_base(RSP,16+8*j),RCX)
+}
+self.a.lea(R10,x64.mem_base(RSP,8))
+}
+// The address that is given is 8 bytes before the words, as an object's.
+_=>self.a.alu_ri(x64.ALU_ADD,B64,R10,16)
+}
+self.a.load(B64,RDI,x64.mem_base(RSP,0))
+if kind==0{
+self.a.mov_rr(B64,RSI,R10)
+self.a.mov_ri(RDX,d)
+self.a.call(h.fs_push)
+}else{
+self.a.load(B64,RSI,x64.mem_base(RSP,8))
+self.a.mov_rr(B64,RDX,R10)
+self.a.mov_ri(RCX,d)
+self.a.call(h.fs_set)
+self.site(kept+size)
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,size)
+}
 // The out-of-line part of `fused_put`: the element is built (from the row at R10, or from the fields) for the helper of the plain instruction,
 // which grows or copies the list, and given up afterwards.
 fn fused_slow(mut self,kind:Int,args:List[Int],e:Int,fw:Int,result:Int,back:Int){
 let h=self.h
 let kept=self.save_live()
+if self.text_rows(args[0])!=0{
+self.fused_call(kind,args,e,fw,kept)
+self.restore_live(kept)
+self.store(result,RAX)
+self.a.jmp(back)
+return
+}
 let size=32+8*fw+(if fw%2==1{8}else{0})
 self.a.alu_ri(x64.ALU_SUB,B64,RSP,size)
 var from_row=false
@@ -11577,9 +11818,13 @@ self.alloc_obj(8+8*fw)
 let lr2=self.src(args[0],RCX)
 let ir2=self.src(args[1],RDX)
 self.row_base(R8,fw,lr2,ir2)
+let texts=self.str_mask_of(self.elem_ty(args[0]))
 for j in 0..fw{
 self.a.load(B64,R9,x64.mem_base(R8,24+8*j))
 self.a.store(B64,x64.mem_base(RAX,8+8*j),R9)
+if(texts>>j)&1==1{
+self.dup_inline(R9)
+}
 }
 self.store(v,RAX)
 return
@@ -14267,7 +14512,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
+var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),row_drop:-1,tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
@@ -15035,6 +15280,9 @@ runtime.emit_buf_helpers(mut g.a,g.rt,g.h,tt,neg)
 }
 if g.cx.flat_lists{
 runtime.emit_flat_helpers(mut g.a,g.rt,g.h,tt)
+if g.row_drop>=0{
+runtime.emit_str_row_helpers(mut g.a,g.rt,g.h,tt,g.row_drop)
+}
 }
 let windows=target==TARGET_WINDOWS
 let use_sim=cx.sim

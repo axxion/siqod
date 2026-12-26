@@ -1965,6 +1965,37 @@ The log program of one million lines (`List` of a struct with two `Str` fields) 
 
 **Tests.** `compiler/tests/fuzz/flatops.py` made no list of pairs, so the flat tuples had no random test: it now keeps lists of `(Int, S)` and `(S, S)` (made by `enumerate` and `zip`, changed by a push, a store, a remove, an alias, a slice) and uses elements in some branches only. Windows: 524 of its programs and 400 of `fuzz/run.py` (interpreter, flat with and without the optimizer, boxed) with no difference; `flatlist`, `opt`, `opt_bisect`, `opt_exh`, `fusion`, `hof`, `static_kernels`, `trap_frames`, `bounds`, `bounds_exact`, `wasm`, `pass_bits`, `spec`, `expect`, `cli`; stage 2 = stage 3; the compiler built with flat lists and tuples builds the same bytes of a boxed compiler as the boxed one. Linux x86-64: 200 programs of `flatops.py` and the goldens `branches`, `tuples`, `pairs`, `rows` and `tasks` on 1 and 8 threads with the leak check. Four programs built without the flag are the same bytes as before for Windows, and for `linux-arm64`; three of them for wasm (the fourth does not build there). Not run: the whole `cargo test`, the whole tree with the flag on, a flat program on macOS, AArch64 or RISC-V, `--lib` with flat lists. By reading only: a struct with `@layout(c)`, or with a field that is no plain scalar (`secret.Secret` holds a closure), is never flat (`Cx.flat_struct_words`).
 
+### 9.20 S2g: rows that hold texts (2026-12-26)
+
+**What is flat now.** With `--flat-lists`, a `List` of a struct of at most eight fields, each a scalar or a `Str` and at least one a `Str`, holds the fields as rows (`Cx.str_row`). Before, one `Str` field kept the whole list boxed. The row owns a reference to each of its texts; the texts themselves stay objects of their own. A tuple with such a struct in it, and a struct with a list, a map or another struct, stay boxed.
+
+**How.** The scalar helpers are untouched. `runtime.sq` has a second family (`fs_push`, `fs_insert`, `fs_remove`, `fs_set`, `fs_slice`, ...), emitted only into a program that has such a list. They read the element and reference its texts before they copy, grow or release anything, so an element that is a row of the same list is safe. A list that goes to another thread marks the texts of its rows as shared, as it did for its objects; a task that copies a shared list and finds itself the last owner releases the rows of the old one. A read of a text by field (`xs[i].name`) is borrowed from the list as an element is, and an element built only to be stored goes into the row without an object.
+
+**Measured** (Windows x86-64, interleaved, minima of 15, of 9 for the two logs; cycles of the process, ratio to boxed, peak committed memory; two copies of the boxed program differ by at most 0.02; 200,000 rows of `{Int, Str, Int, Str}` unless said). The flag before this change is boxed for these programs: 0.96 to 1.02 in every row.
+
+| workload | flat against boxed | memory, flat against boxed |
+|---|---:|---:|
+| `map` to a new struct | 0.42 | 34 / 34 MB |
+| a field update in place, `xs[i].name = t` | 0.52 | 27 / 19 MB |
+| growing one list of 5 million rows | 0.62 | 317 / 403 MB |
+| make 300,000 rows of eight fields, two of them texts, and sort them four times | 0.90 | 69 / 58 MB |
+| `sort_by_mut` on a text, `sort_by` on a computed key | 0.94, 1.01 | 32 / 25, 44 / 39 MB |
+| a loop that reads two fields | 1.07 | 27 / 19 MB |
+| `filter` that keeps nearly every row | 1.17 | 27 / 22 MB |
+| an element given to a function that is not inlined | **1.39** | 27 / 19 MB |
+| copy of a shared list, then one change | **1.45** | 35 / 23 MB |
+| `remove` and `insert` in the middle of 1,000 rows | **1.47** | 2 / 2 MB |
+| swap of two elements | **1.99** (1.08 for a row of four `Int`) | 14 / 10 MB |
+| elements into one of two lists | **2.18** | 35 / 22 MB |
+| `bench/perf/flat/log_rows.sq`, a log of one million lines | 0.93 | 329 / 357 MB |
+| the same log, its lines taken from `lines()` | 0.96 | 316 / 357 MB |
+
+The program behind the 345 MB of S2f is not in the repository; `log_rows.sq` is a new one of the same shape. It saves 8 percent (11 with `lines()`), not more, because most of its memory is the texts, and each of them is still an object of its own. Ten of the other thirteen programs take more memory than boxed, not less: a row of four words is 32 bytes for each place of the capacity where a pointer was 8, so a list with room to grow, or a second list of the same elements, costs more. Texts stored inside the row, or a slice of the log in place of a copy, is what would lower the log further: not tried.
+
+**Decision: `FLAT_BY_DEFAULT` stays `false`.** The bold rows are everyday code. Three of the shapes were slow with scalar rows already (S2f); the swap is slow only with texts, where each text of the two rows has a reference taken and one given up. A default needs a row passed to a function without an object, cheaper growth, and a swap that moves its rows.
+
+**Tests.** Goldens `texts.sq` (aliases, a change of one row, a text shared by rows, a row put into its own list), `text_tasks.sq`, `trap_text.sq` and `trap_text_mid.sq` (a trap after rows were copied); the traces of the store, `insert`, `remove` and the field update; `contain/k06_text_rows.sq` (420 contained traps in changes of a shared list leave its other owner whole); `flatops.py` makes structs with `Str` fields. Eight faults put into the helpers one at a time (a reference not taken, not released, not shared between threads, ...) are all found by these goldens; two were not at first, and `text_tasks.sq` got a part for each. Windows: 450 programs of `flatops.py` with no difference. Linux x86-64, and `linux-arm64` and `linux-riscv64` under qemu: the goldens and 100 programs, with and without the optimizer, with the leak check. The compiler built with `--flat-lists` writes the same bytes as the boxed one. Without the flag, 200 programs for seven targets are the same bytes as before (1,317 images). Not run: a flat program on macOS (built only), real ARM or RISC-V hardware.
+
 ### 9.93 and 7.9d2: calls of known closures are direct, and library functions get a copy for the closure (2026-12-11)
 
 **What was slow.** `xs.filter(|x| ..)`, `map`, `fold`, `any`, `all`, `count` and the other combinators of `List` call their closure argument through `call_indirect` in a loop: an indirect call per element, the closure object built at the call site, and with `--flat-lists` an object per element for the callee (the finding of 9.20 S1c). `opt.sq` never turned a call of a closure value that is made in the same function into a call, and the loops of the library are not inlined into the caller (P.6d), so the closure stayed a value.

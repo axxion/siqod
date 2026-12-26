@@ -66,7 +66,7 @@ def once(cmd):
 
 
 work = tempfile.mkdtemp(prefix="siqod-flat-")
-names = args or ["sort_structs", "nbody", "rows", "particles"]
+names = args or ["sort_structs", "nbody", "rows", "particles", "log_rows"]
 print(f"{'workload':14} {'system':8} {'min ms':>8} {'median':>8} {'MiB':>7} {'vs Rust':>8}")
 failed = False
 for name in names:

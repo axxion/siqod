@@ -4,7 +4,7 @@ native code built with `--flat-lists` (rows and pairs of rows in the list) and w
 
     python flatops.py --siq PATH --work DIR [--seeds FIRST COUNT] [--jobs 4]
 
-A program has structs of one to six scalar fields (Int, I16, U8, Float, F32, Bool, Char), two or three lists of each that start
+A program has structs of one to six fields (Int, I16, U8, Float, F32, Bool, Char and Str, whose texts are made while the program runs, so that they are counted), two or three lists of each that start
 equal and are updated through aliases (`let b = a` then a change of one of them), and a random sequence of: push of a literal, of an
 element read from a list, insert, remove, pop, set, a field update, a compound update, a swap of two elements, a slice, `+`,
 `extend`-like loops, `reverse`, `sort_by` on one field, `clear`, a list handed to a function that changes its copy, a list captured by
@@ -30,7 +30,10 @@ FIELD_TYPES = [
     ('F32', lambda r: r.choice(['0.5', '-1.5', '2.0', '0.25', '8.0'])),
     ('Bool', lambda r: r.choice(['true', 'false'])),
     ('Char', lambda r: "'" + r.choice('abcxyz') + "'"),
+    ('Str', lambda r: f'text({r.randint(0, 9)})'),
+    ('Str', lambda r: r.choice(['text(3)', 'text(12)', '"lit"', '""'])),
 ]
+TEXT = "fn text(n: Int) -> Str {\n    var s = \"t\"\n    for i in 0..n % 4 + 1 {\n        s += \"{(n * 7 + i) % 10}\"\n    }\n    s\n}\n\nfn glue(a: Str, b: Str) -> Str {\n    if a.len() + b.len() > 9 { b } else { a + b }\n}\n"
 NUM = ('Int', 'I16', 'U8', 'Float', 'F32')
 
 
@@ -55,6 +58,8 @@ class Gen:
             return f"{a} + {b}"
         if ft == 'Bool':
             return f"{a} and {b}"
+        if ft == 'Str':
+            return f"glue({a}, {b})"
         return b
 
     def lit(self, st):
@@ -62,7 +67,7 @@ class Gen:
         return f"{name} {{ " + ", ".join(f"{f}: {t[1](self.r)}" for f, t in fields) + " }"
 
     def decl(self):
-        out = []
+        out = [TEXT]
         for name, fields in self.structs:
             out.append(f"struct {name} {{\n" + "".join(f"    {f}: {t[0]}\n" for f, t in fields) + "}\n")
             out.append(f"fn show_{name.lower()}(xs: List[{name}]) -> Str {{\n    var s = \"\"\n    for i in 0..xs.len() {{\n        s = \"{{s}}(\" + "
@@ -72,7 +77,7 @@ class Gen:
                 return ' + "," + '.join(f"\"{{{e}.{f}}}\"" for f, _ in fields)
             for kind, ty, text in (('p', f'(Int, {name})', '"{xs[i].0}" + ":" + ' + parts('xs[i].1')), ('q', f'({name}, {name})', parts('xs[i].0') + ' + ":" + ' + parts('xs[i].1'))):
                 out.append(f"fn show{kind}_{name.lower()}(xs: List[{ty}]) -> Str {{\n    var s = \"\"\n    for i in 0..xs.len() {{\n        s = \"{{s}}(\" + {text} + \")\"\n    }}\n    \"{{xs.len()}}:{{s}}\"\n}}\n")
-            nf = [f for f, t in fields if t[0] in NUM]
+            nf = [f for f, t in fields if t[0] in NUM or t[0] == 'Str']
             # a function that changes its copy
             if nf:
                 f = nf[0]
@@ -134,7 +139,7 @@ class Gen:
             elif op == 11:
                 body.append(f"    {x}.reverse()")
             elif op == 12:
-                nf = [f for f, t in fields if t[0] in ('Int', 'I16', 'U8')]
+                nf = [f for f, t in fields if t[0] in ('Int', 'I16', 'U8', 'Str')]
                 if nf:
                     f = nf[0]
                     body.append(f"    {x}.sort_by_mut(|p| p.{f})")

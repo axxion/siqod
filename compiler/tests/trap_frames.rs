@@ -74,6 +74,11 @@ fn the_helpers_of_flat_lists() {
     for which in ["set", "insert", "remove", "field"] {
         same_trace(&format!("flat_{which}"), src, &[which], &[&["--flat-lists"], &["--flat-lists", "--no-opt"]]);
     }
+    // The same with a text in the row (9.1096: `fs_set`, `fs_insert`, `fs_remove`).
+    let texts = src.replace("y: Int }", "y: Int, s: Str }").replace("y: 4 }", "y: 4, s: \"a{i}\" }").replace("y: 2 }", "y: 2, s: \"b{which}\" }");
+    for which in ["set", "insert", "remove", "field"] {
+        same_trace(&format!("flat_text_{which}"), &texts, &[which], &[&["--flat-lists"], &["--flat-lists", "--no-opt"]]);
+    }
 }
 
 /// `out of memory` from a list of too great a capacity, after deeper calls that have left their return addresses on the stack: the trace
