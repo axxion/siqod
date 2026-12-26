@@ -95,6 +95,16 @@ pub origin:MethodOrigin
 // The other candidates of an ambiguous name: trait names, "" for the type's own method (empty: not ambiguous).
 pub clash:List[Str]
 }
+// One of them: where its error and its call are, what it can have left out, what was taken, and the patch for each choice.
+struct ShortCall{
+at:Int
+group:Str
+fits:List[Int]
+used:Int
+points:List[Int]
+types_of:List[Str]
+args:List[(Int,Int)]
+}
 pub struct Ck{
 pub cx:tyctx.Cx
 pub uses:Map[Int,resolver.Def]
@@ -213,6 +223,8 @@ pub closure_calls:List[ast.Expr]
 // The E0405 of calls that lack `mut`, by the function and the parameter: (`name i`, where the argument starts); and the parameters that a
 // call gives a temporary, which were meant as local copies.
 pub lent_calls:List[(Str,Int)]
+// The calls of a declared function that lack one argument (`settle_short_calls`).
+short_calls:List[ShortCall]
 pub copy_params:Set[Str]
 pub byref:Map[Int,List[Int]]
 // The closures (offsets of their bodies) that change an outer variable and are given to a parameter the callee hands to the
@@ -580,7 +592,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),qualified:[],prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],lent_calls:[],copy_params:Set.new(),byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),qualified:[],prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],lent_calls:[],short_calls:[],copy_params:Set.new(),byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false}
 }
 // Whether the type mentions a type parameter: what it is depends on the instance.
 /// Whether the method `name` of a `Ptr[T]` needs a `T` with a form in raw memory.
@@ -4413,6 +4425,8 @@ _=>{}
 let ct=self.shallow(ct0)
 match ct{
 TFn(params,ret,_)=>{
+// The parameter a call lacks, when it is not the last one: the arguments are read against the others.
+var lacking=-1
 // `ok(VI(1))` where a `Res[Val, E]` is wanted: the argument is expected to be a `Val` (so the bare `VI` is a variant).
 match callee.kind{
 Ident(n)=>{
@@ -4477,13 +4491,60 @@ for i in args.len()..params.len(){
 text="{text}{if i>0{", "}else{""}}todo()"
 specs.push(("arg{i + 1}",self.cx.show(types.unmut(params[i]))))
 }
-let at=if args.is_empty(){e.span.hi-1}else{args[args.len()-1].expr.span.hi}
+var at=if args.is_empty(){e.span.hi-1}else{args[args.len()-1].expr.span.hi}
+let callee_id=self.callee_id(callee)
+if callee_id!=""{
+d.group="{callee_id}/{params.len()}/{args.len()}"
+}
+if args.len()+1==params.len()and not args.is_empty(){
+// One argument is missing: the last place that fits what stands, unless the other calls of the function say else (`settle_short_calls`).
+let fits=self.lacking_fits(params,args)
+let used=if fits.is_empty(){args.len()}else{fits[fits.len()-1]}
+var open=callee.span.hi
+while open<e.span.hi and self.src.byte_at(open)!=40{
+open+=1
+}
+var points:List[Int]=[open+1]
+for a in args{
+points.push(a.expr.span.hi)
+}
+let types_of=params.map(|p|self.cx.show(types.unmut(p)))
+if used<args.len(){
+lacking=used
+}
+at=points[used]
+text=if used==0{"todo(), "}else{", todo()"}
+specs=[("arg{used + 1}",types_of[used])]
+if d.group!=""{
+self.short_calls.push(ShortCall{at:e.span.lo,group:d.group,fits:fits,used:used,points:points,types_of:types_of,args:args.map(|a|(a.expr.span.lo,a.expr.span.hi))})
+}
+}
 d.fix(at,at,text)
 d.name_holes(specs)
 }
 self.cx.findings.push(d)
 }
 var modes=self.param_modes(callee)
+var slots=params
+if lacking>=0{
+var rest:List[types.Ty]=[]
+for i in 0..params.len(){
+if i!=lacking{
+rest.push(params[i])
+}
+}
+slots=rest
+match modes{
+some(ms)=>{
+if lacking<ms.len(){
+var left=ms
+let _gone=left.remove(lacking)
+modes=some(left)
+}
+}
+none=>{}
+}
+}
 if modes.is_none(){
 // A closure or function value: its type says which parameters are lent for change (7.18).
 modes=some(params.map(|p|if types.is_mut_arg(p){ast.ParamMode.Mut}else if types.is_own_arg(p){ast.ParamMode.Own}else{ast.ParamMode.Borrow}))
@@ -4498,8 +4559,8 @@ var first_t=types.Ty.TError
 for i in 0..args.len(){
 let a=args[i]
 var pt:Opt[types.Ty]=none
-if i<params.len(){
-pt=some(types.unmut(params[i]))
+if i<slots.len(){
+pt=some(types.unmut(slots[i]))
 }
 let at0=self.check_expr(a.expr,pt)
 if i==0{
@@ -4622,6 +4683,129 @@ let _t=self.check_expr(a.expr,none)
 self.fresh()
 }
 // Parameter passing modes of a directly named function.
+// What a type and a written value have in common when it can be told without checking the value: "" when it cannot.
+fn kind_word(self,t:types.Ty)->Str{
+match self.shallow(t){
+TInt(_)=>"int"
+TFloat(_)=>"float"
+TStr=>"str"
+TBool=>"bool"
+TChar=>"char"
+TAdt(id,_)=>"adt {id}"
+// A variable so far bound by a number only.
+TVar(v)=>if self.kinds[v]==1 or self.kinds[v]==3{"int"}else if self.kinds[v]==2{"float"}else{""}
+TBytes|TUnit|TNever|TTuple(_)|TBuiltin(_,_)|TConst(_)|TFn(_,_,_)|TParam(_)|TDyn(_)|TError=>""
+}
+}
+// A call with one argument fewer than its parameters: the parameters it can have left out, by what its literals and
+// variables are.
+fn lacking_fits(self,params:List[types.Ty],args:List[ast.Arg])->List[Int]{
+var words:List[Str]=[]
+for a in args{
+words.push(match a.expr.kind{
+IntLit(_)=>"int"
+FloatLit(_)=>"float"
+StrLit(_)=>"str"
+BoolLit(_)=>"bool"
+CharLit(_)=>"char"
+Ident(_)=>match self.uses.get(a.expr.span.lo){
+some(Local(lid))=>if lid>=0 and lid<self.locals.len(){
+match self.locals[lid]{
+some(t)=>self.kind_word(t)
+none=>""
+}
+}else{
+""
+}
+_=>""
+}
+_=>""
+})
+}
+var fits:List[Int]=[]
+for k in 0..params.len(){
+var good=true
+for i in 0..args.len(){
+let want=self.kind_word(types.unmut(params[if i<k{i}else{i+1}]))
+if words[i]!=""and want!=""and words[i]!=want{
+good=false
+}
+}
+if good{
+fits.push(k)
+}
+}
+fits
+}
+// The function or method a call names, the same text for every call of it, after the place of its declaration (a library one
+// is ungrouped, `lower`): "" for a value that is called and for what the prelude declares.
+fn callee_id(self,callee:ast.Expr)->Str{
+var at=callee.span.lo
+match callee.kind{
+Field{name,..}=>{
+match self.method_targets.get(key(callee.span.lo,callee.span.hi)){
+some(mt)=>{
+let tr=match mt.origin{
+OImpl(i)=>match self.cx.impls[i].trait_{
+some(t)=>t
+none=>return "{self.cx.impls[i].lo}|impl {i}.{mt.name}"
+}
+OTrait(t)=>t
+}
+return match self.cx.traits.get(tr){
+some(def)=>match def.item{
+some(ix)=>"{self.cx.items[ix].span.lo}|trait {tr}.{mt.name}"
+none=>""
+}
+none=>""
+}
+}
+none=>{}
+}
+at=name.span.lo
+}
+_=>{}
+}
+match self.uses.get(at){
+some(Item(ix))=>"{self.cx.items[ix].span.lo}|item {ix}"
+_=>""
+}
+}
+// The calls that lack one argument of one function get the same patch: the last parameter every one of them can have left
+// out. A mismatch that only the other choice made (an argument read against the wrong parameter) is not reported.
+fn settle_short_calls(mut self){
+var common:Map[Str,List[Int]]=Map.new()
+for c in self.short_calls{
+if c.fits.is_empty(){
+continue
+}
+common[c.group]=match common.get(c.group){
+some(had)=>had.filter(|k|c.fits.contains(k))
+none=>c.fits
+}
+}
+for c in self.short_calls{
+let both=common.get(c.group).unwrap_or([])
+if both.is_empty(){
+continue
+}
+let k=both[both.len()-1]
+if k==c.used{
+continue
+}
+for i in 0..self.cx.findings.len(){
+if self.cx.findings[i].code=="E0404"and self.cx.findings[i].lo==c.at and self.cx.findings[i].group==c.group{
+var d=self.cx.findings[i]
+d.fixes=[]
+d.holes=[]
+d.fix(c.points[k],c.points[k],if k==0{"todo(), "}else{", todo()"})
+d.name_holes([("arg{k + 1}",c.types_of[k])])
+self.cx.findings.set(i,d)
+}
+}
+self.cx.findings=self.cx.findings.filter(|d|d.code!="E0400"or not c.args.any(|a|a.0==d.lo and a.1==d.hi))
+}
+}
 fn param_modes(self,callee:ast.Expr)->Opt[List[ast.ParamMode]]{
 match callee.kind{
 Ident(n)=>{
@@ -9543,6 +9727,7 @@ self.cx.findings.push(d)
 }
 }
 pub fn finish(mut self){
+self.settle_short_calls()
 self.flatten_vars()
 // Default literal variables.
 for v in 0..self.vars.len(){
