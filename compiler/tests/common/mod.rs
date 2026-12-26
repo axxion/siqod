@@ -183,11 +183,20 @@ fn build_siqod() -> PathBuf {
     let _ = std::fs::write(exe.with_extension("seed"), fnv(0xcbf2_9ce4_8422_2325, &std::fs::read(&seed).unwrap()).to_string());
     compile_selfhost(&stage1, &tmp);
     let _ = std::fs::remove_file(&stage1);
-    if std::fs::rename(&tmp, &exe).is_err() {
-        // Another run put it there first.
-        let _ = std::fs::remove_file(&tmp);
-    }
+    publish(&tmp, &exe);
     exe
+}
+
+/// Gives the file `tmp` the name `to` unless that name is taken, and removes `tmp`: of several runs that built the same compiler at
+/// once the first wins. A later one must not replace its file (a rename does, on every system when nothing holds the file open): the
+/// compiler's identity has its time of modification (`selfhost/src/selfid.sq`), so a replaced file makes every record and cache that
+/// a running test wrote with it stale.
+pub fn publish(tmp: &Path, to: &Path) {
+    // A hard link fails where the name is taken; a file system without them gets a rename.
+    if std::fs::hard_link(tmp, to).is_err() && !to.exists() {
+        let _ = std::fs::rename(tmp, to);
+    }
+    let _ = std::fs::remove_file(tmp);
 }
 
 /// Whether `seed` (the executable at that path) is the one that built the compiler under test from `selfhost/` in this tree:

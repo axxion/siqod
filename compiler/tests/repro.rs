@@ -413,3 +413,19 @@ fn the_chain_manifest_agrees_with_the_pins_and_the_history() {
         assert!(doc.contains(f[0]), "docs/seed-release.md does not list {} of {newest} ({})", f[1], f[0]);
     }
 }
+
+/// Two runs that build the compiler under test at once: the second leaves the first one's file as it is (bytes and time).
+#[test]
+fn a_compiler_built_twice_keeps_the_first_file() {
+    let dir = common::scratch("publish-once");
+    let (first, second, to) = (dir.join("a"), dir.join("b"), dir.join("siq"));
+    std::fs::write(&first, "first").unwrap();
+    common::publish(&first, &to);
+    let made = std::fs::metadata(&to).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(&second, "second").unwrap();
+    common::publish(&second, &to);
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "first");
+    assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(), made);
+    assert!(!first.exists() && !second.exists());
+}
