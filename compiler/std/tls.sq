@@ -60,14 +60,30 @@ pub pq:tls.Pq
 pub fn options()->tls.Options{
 tls.Options{roots:[],verify:true,alpn:[],timeout:0,record_limit:0,pq:tls.Pq.Prefer}
 }
-/// A TLS connection.
+/// A TLS connection. A copy is another handle to the same connection, as of a `net.Conn`: whichever handle writes, the records leave in the order
+/// they were sealed, and closing any of them closes the connection. Tasks may share it: a write goes out whole, and what arrives goes to one
+/// reader at a time.
 pub struct Conn{
 priv c:net.Conn
-priv s:tls.Session
+priv k:tls.Wire
 /// What `read_line` has read past the last line, or of a line that is not whole.
-priv rest:net.Rest
+priv rest:Shared[net.Rest]
 /// The longest line `read_line` accepts (0: no limit).
 priv max_line:Int
+}
+// What the handles of one connection share: the session (the keys and counters of both directions), locked only for the time of a seal or an unseal, never
+// while waiting on the socket; and who writes and who reads it (0 free, 1 held).
+struct Wire{
+s:Shared[tls.Session]
+// From sealing a record to the last byte of it on the socket, so that the records leave in the order of their numbers.
+wl:Atomic[Int]
+// From asking the socket for bytes to giving them to the session, so that they are opened in the order they came.
+rl:Atomic[Int]
+// 1 once part of a record may be on the socket and the rest will not come (the task that wrote it was cancelled, the write failed): nothing can be sent any more.
+torn:Atomic[Int]
+}
+fn wire(s:tls.Session)->tls.Wire{
+tls.Wire{s:Shared.new(s),wl:Atomic.new(0),rl:Atomic.new(0),torn:Atomic.new(0)}
 }
 /// Connects to `host` on `port` and makes a TLS connection, with `tls.options()`.
 pub fn connect(host:Str,port:Int)->Res[tls.Conn,tls.Err]!net{
@@ -90,7 +106,7 @@ let roots=if o.verify and o.roots.is_empty(){tls.system_roots()}else{o.roots}
 // 128 random bytes: the random of the hello, the X25519 key, and the two seeds of the ML-KEM key (which must not come from the X25519 key: a quantum computer finds that from its share)
 var s=tls.start_client_with(host,o.alpn,net.sys_random(128),net.sys_random(32),roots,o.verify,tls.now_text(tls.wall_ns()),tls.pq_level(o.pq),true)
 s.record_limit=o.record_limit
-var t=tls.Conn{c:c,s:s,rest:net.no_rest(),max_line:c.line_limit()}
+let t=tls.Conn{c:c,k:tls.wire(s),rest:Shared.new(net.no_rest()),max_line:c.line_limit()}
 t.handshake()?
 ok(t)
 }
@@ -122,73 +138,46 @@ none=>err(tls.Err.Cert("the key is not a P-256 key"))
 /// The server side of a TLS connection on the accepted connection `c`.
 pub fn accept(c:net.Conn,id:tls.Identity)->Res[tls.Conn,tls.Err]!net{
 // 96 random bytes: the random of the hello, the X25519 key and the message of the ML-KEM encapsulation
-var t=tls.Conn{c:c,s:tls.start_server(id,net.sys_random(96)),rest:net.no_rest(),max_line:c.line_limit()}
+let t=tls.Conn{c:c,k:tls.wire(tls.start_server(id,net.sys_random(96))),rest:Shared.new(net.no_rest()),max_line:c.line_limit()}
 t.handshake()?
 ok(t)
 }
 impl tls.Conn{
 // Runs the handshake to its end.
-fn handshake(mut self)->Res[(),tls.Err]!net{
+fn handshake(self)->Res[(),tls.Err]!net{
 loop{
-self.flush()?
-if self.s.state==tls.CONNECTED{
+tls.flush(self.c,self.k)?
+if self.k.s.read(|v|v.state==tls.CONNECTED){
 return ok(())
 }
 let data=self.c.read_bytes()?
 if data.is_empty(){
 return err(tls.Err.Alert(0))
 }
-self.s.feed(data)
-match self.s.process(){
+match self.k.s.lock(|mut v|{
+v.feed(data)
+v.process()
+}){
 ok(_)=>{}
 err(e)=>{
-let _=self.flush()
+let _=tls.flush(self.c,self.k)
 return err(e)
 }
 }
 }
 }
-// Sends what the session has to send.
-fn flush(mut self)->Res[(),tls.Err]!net{
-if not self.s.out.is_empty(){
-let all=Bytes.join_all(self.s.out)
-self.s.out.clear()
-self.c.write_bytes(all)?
-}
-ok(())
-}
 /// The application data that arrived next, waiting for some; empty once the peer has closed with `close_notify`; `Err.Truncated` when the transport closed without one. What `read_line` read
 /// past its line comes first.
 pub fn read_bytes(mut self)->Res[Bytes,tls.Err]!net{
-if self.rest.len>0{
-return ok(self.rest.take_all())
+let kept=self.rest.lock(|mut r|if r.len>0{r.take_all()}else{Bytes.of([])})
+if not kept.is_empty(){
+return ok(kept)
 }
 self.next_data()
 }
 // The application data that arrived next, whatever is kept.
-fn next_data(mut self)->Res[Bytes,tls.Err]!net{
-loop{
-if not self.s.app.is_empty(){
-return ok(self.s.app.remove(0))
-}
-if self.s.closed{
-if self.s.cut{
-return err(tls.Err.Truncated)
-}
-return ok(Bytes.of([]))
-}
-let data=self.c.read_bytes()?
-if data.is_empty(){
-// Closed without close_notify: the data may have been cut short (RFC 9846 6.1), which is not an end.
-self.s.closed=true
-self.s.cut=true
-return err(tls.Err.Truncated)
-}
-self.s.feed(data)
-let res=self.s.process()
-self.flush()?
-res?
-}
+fn next_data(self)->Res[Bytes,tls.Err]!net{
+tls.next_data(self.c,self.k)
 }
 /// The next application data as text. A character that arrived in part is kept until the rest of it came; data that is not UTF-8 is
 /// `Err(Net(NotUtf8))` and stays for `read_bytes`.
@@ -203,7 +192,8 @@ if cut>0{
 match got[0..cut].text(){
 some(t)=>{
 if cut<got.len(){
-self.rest.unread(got[cut..got.len()])
+let more=got[cut..got.len()]
+self.rest.lock(|mut r|r.unread(more))
 }
 return ok(t)
 }
@@ -218,12 +208,14 @@ break
 got=got.plus(more)
 }
 err(e)=>{
-self.rest.unread(got)
+let all=got
+self.rest.lock(|mut r|r.unread(all))
 return err(e)
 }
 }
 }
-self.rest.unread(got)
+let all=got
+self.rest.lock(|mut r|r.unread(all))
 err(tls.Err.Net(net.Err.NotUtf8))
 }
 /// The next line without its newline (and a carriage return before it), waiting for it; the last line may lack the
@@ -245,14 +237,14 @@ self.next_line(false)
 fn next_line(mut self,check:Bool)->Res[Opt[Bytes],tls.Err]!net{
 var ended=false
 loop{
-let(found,line)=self.rest.line(ended,self.max_line)
+let(found,line)=self.rest.lock(|mut r|r.line(ended,self.max_line))
 if found==2{
 return err(tls.Err.Net(net.Err.TooLong))
 }
 if found!=0{
 let bare=tls.without_cr(line)
 if check and bare.text().is_none(){
-self.rest.unread(if found==1{line.plus("\n".to_bytes())}else{line})
+self.rest.lock(|mut r|r.unread(if found==1{line.plus("\n".to_bytes())}else{line}))
 return err(tls.Err.Net(net.Err.NotUtf8))
 }
 return ok(some(bare))
@@ -264,14 +256,14 @@ let more=self.next_data()?
 if more.is_empty(){
 ended=true
 }else{
-self.rest.push(more)
+self.rest.lock(|mut r|r.push(more))
 }
 }
 }
 /// The connection with `read_line` accepting lines of up to `bytes` bytes (0: no limit); at first the limit of the connection under it
 /// (`net.Conn.with_max_line`: `net.MAX_LINE`, 16 MiB, unless it was changed).
 pub fn with_max_line(self,bytes:Int)->tls.Conn{
-tls.Conn{c:self.c,s:self.s,rest:self.rest,max_line:bytes}
+tls.Conn{c:self.c,k:self.k,rest:self.rest,max_line:bytes}
 }
 /// Sends `text` and a newline.
 pub fn write_line(mut self,text:Str)->Res[(),tls.Err]!net{
@@ -279,19 +271,13 @@ self.write("{text}\n")
 }
 /// Sends all of `data` as application data.
 pub fn write_bytes(mut self,data:Bytes)->Res[(),tls.Err]!net{
-if self.s.exhausted{
-return err(tls.Err.Bad(tls.E_LIMIT))
-}
-self.s.send(tls.APP,data)
-self.flush()?
-if self.s.exhausted{
-return err(tls.Err.Bad(tls.E_LIMIT))
-}
-ok(())
+tls.send_data(self.c,self.k,data)
 }
 /// Changes the number of records sent under one key before a KeyUpdate (`Options.record_limit`; 0: the cipher's limit), for the server side of a test.
 pub fn set_record_limit(mut self,n:Int){
-self.s.record_limit=n
+self.k.s.lock(|mut v|{
+v.record_limit=n
+})
 }
 /// Sends the bytes of `text`.
 pub fn write(mut self,text:Str)->Res[(),tls.Err]!net{
@@ -299,23 +285,23 @@ self.write_bytes(text.to_bytes())
 }
 /// The KeyUpdates this side has sent (one before the record limit of a key, one in answer to the peer's request).
 pub fn key_updates(self)->Int{
-self.s.epoch
+self.k.s.read(|v|v.epoch)
 }
 /// The application protocol agreed (ALPN), or `""`.
 pub fn protocol(self)->Str{
-self.s.protocol
+self.k.s.read(|v|v.protocol)
 }
 /// The key exchange group that was agreed: `"X25519MLKEM768"` (the hybrid post-quantum group), `"x25519"` or `"secp256r1"` (`""` before the handshake is done).
 pub fn group(self)->Str{
-tls.group_name(self.s.group)
+tls.group_name(self.k.s.read(|v|v.group))
 }
 /// Whether the key exchange was the hybrid post-quantum group (`group()` is `"X25519MLKEM768"`).
 pub fn post_quantum(self)->Bool{
-self.s.group==0x11EC
+self.k.s.read(|v|v.group)==0x11EC
 }
 /// The cipher suite in use, as its IANA name.
 pub fn cipher(self)->Str{
-match self.s.suite{
+match self.k.s.read(|v|v.suite){
 0x1301=>"TLS_AES_128_GCM_SHA256"
 0x1302=>"TLS_AES_256_GCM_SHA384"
 _=>"TLS_CHACHA20_POLY1305_SHA256"
@@ -323,49 +309,180 @@ _=>"TLS_CHACHA20_POLY1305_SHA256"
 }
 /// The peer's leaf certificate in DER (on a client connection; `none` on a server).
 pub fn peer_cert(self)->Opt[Bytes]{
-if self.s.certs.is_empty(){
-none
-}else{
-some(self.s.certs[0])
-}
+self.k.s.read(|v|v.certs.first())
 }
 /// The `tls-server-end-point` channel binding data (RFC 5929 section 4): the digest of the server's leaf certificate.
 pub fn tls_server_end_point(self)->Opt[Bytes]{
-let der=if self.s.server{
-if self.s.chain.is_empty(){
-return none
+match self.k.s.read(|v|if v.server{v.chain.first()}else{v.certs.first()}){
+some(der)=>tls.cert_end_point(der)
+none=>none
 }
-self.s.chain[0]
-}else{
-if self.s.certs.is_empty(){
-return none
-}
-self.s.certs[0]
-}
-tls.cert_end_point(der)
 }
 /// Exports `len` bytes of keying material from the TLS 1.3 exporter master secret (RFC 8446 / RFC 9846 section 7.5).
 pub fn export_key(self,label:Str,context:Bytes,len:Int)->Res[Bytes,tls.Err]{
-self.s.export_key(label,context,len)
+self.k.s.read(|v|v.export_key(label,context,len))
 }
 /// The `tls-exporter` channel binding data (RFC 9266): 32 bytes exported with label `"EXPORTER-Channel-Binding"` and empty context.
 pub fn tls_exporter(self)->Opt[Bytes]{
-self.s.export_key("EXPORTER-Channel-Binding",Bytes.of([]),32).ok()
+self.k.s.read(|v|v.export_key("EXPORTER-Channel-Binding",Bytes.of([]),32)).ok()
 }
 /// The connection, a read or a write failing with `Net(Timeout)` after `ms` milliseconds.
 pub fn with_timeout(self,ms:Int)->tls.Conn{
-tls.Conn{c:self.c.with_timeout(ms),s:self.s,rest:self.rest,max_line:self.max_line}
+tls.Conn{c:self.c.with_timeout(ms),k:self.k,rest:self.rest,max_line:self.max_line}
 }
 /// For the library: the connection whose reads that have to wait fail with `Net(Timeout)` once `flag` is at least `at` (`net.Conn.with_stop`).
 pub(pkg) fn with_stop(self,flag:Atomic[Int],at:Int)->tls.Conn{
-tls.Conn{c:self.c.with_stop(flag,at),s:self.s,rest:self.rest,max_line:self.max_line}
+tls.Conn{c:self.c.with_stop(flag,at),k:self.k,rest:self.rest,max_line:self.max_line}
 }
-/// Sends close_notify and closes the connection.
+/// Sends close_notify and closes the connection, for every handle of it; closing again does nothing. A task that is blocked in a write does not hold
+/// this up: after a quarter of a second the socket is closed without the close_notify (the blocked write fails).
 pub fn close(mut self)!net{
-self.s.send(tls.ALERT,Bytes.of([1,0]))
-let _=self.flush()
+tls.shut(self.c,self.k,true)
+}
+}
+/// `with c = .. { }` closes the connection when the block is left. When the block is left with an `err` the peer gets no `close_notify`, so that what
+/// was sent does not look complete to it.
+impl Scope for tls.Conn{
+fn exit_err(mut self)!net{
 self.c.close()
 }
+fn exit(mut self)!net{
+self.close()
+}
+}
+// The write lock, waited for while the other tasks run: the holder may be blocked in a write, so this waits for the socket to be writable, and gives up (false) after `ms` milliseconds.
+fn take(c:net.Conn,k:tls.Wire,ms:Int)->Bool!net{
+let until=task.now()+ms*1000000
+while not k.wl.compare_exchange(0,1){
+if task.now()>until{
+return false
+}
+// A wait on a socket that was closed meanwhile is not woken again: look again every 50 ms.
+let soon=task.now()+50000000
+let at=if soon<until{soon}else{until}
+let _w=c.pause_write(at)
+}
+true
+}
+// Sends what the session has to send. The caller holds the write lock.
+fn flush_locked(c:net.Conn,k:tls.Wire)->Res[(),tls.Err]!net{
+let all=k.s.lock(|mut v|{
+let joined=Bytes.join_all(v.out)
+v.out.clear()
+joined
+})
+if all.is_empty(){
+return ok(())
+}
+if k.torn.load()==1{
+return err(tls.Err.Net(net.Err.Reset))
+}
+// (stays so when the write fails, or the task is cancelled in it)
+k.torn.store(1)
+c.write_bytes(all)?
+k.torn.store(0)
+ok(())
+}
+fn flush(c:net.Conn,k:tls.Wire)->Res[(),tls.Err]!net{
+if k.s.read(|v|v.out.is_empty()){
+return ok(())
+}
+if not tls.take(c,k,30000){
+return err(tls.Err.Net(net.Err.Timeout))
+}
+defer k.wl.store(0)
+tls.flush_locked(c,k)
+}
+fn send_data(c:net.Conn,k:tls.Wire,data:Bytes)->Res[(),tls.Err]!net{
+if not tls.take(c,k,30000){
+return err(tls.Err.Net(net.Err.Timeout))
+}
+defer k.wl.store(0)
+if k.torn.load()==1{
+return err(tls.Err.Net(net.Err.Reset))
+}
+if k.s.read(|v|v.exhausted){
+return err(tls.Err.Bad(tls.E_LIMIT))
+}
+k.s.lock(|mut v|{
+v.send(tls.APP,data)
+})
+tls.flush_locked(c,k)?
+if k.s.read(|v|v.exhausted){
+return err(tls.Err.Bad(tls.E_LIMIT))
+}
+ok(())
+}
+// The application data that arrived next, for one reader at a time.
+fn next_data(c:net.Conn,k:tls.Wire)->Res[Bytes,tls.Err]!net{
+var by=0
+loop{
+let(state,data)=k.s.lock(|mut v|{
+if not v.app.is_empty(){
+(1,v.app.remove(0))
+}else if v.closed{
+(if v.cut{3}else{2},Bytes.of([]))
+}else{
+(0,Bytes.of([]))
+}
+})
+match state{
+1=>return ok(data)
+2=>return ok(Bytes.of([]))
+3=>return err(tls.Err.Truncated)
+_=>{
+if by==0{
+by=c.read_by()?
+}
+tls.read_more(c,k,by)?
+}
+}
+}
+}
+// Gives the session what the socket has next, or what another reader took meanwhile is there.
+fn read_more(c:net.Conn,k:tls.Wire,by:Int)->Res[(),tls.Err]!net{
+if not k.rl.compare_exchange(0,1){
+// Another task reads: what it takes may be for this one too, so only a moment is waited here and the session looked at again.
+return ok(c.pause_read(by)?)
+}
+defer k.rl.store(0)
+if k.s.read(|v|v.closed or not v.app.is_empty()){
+return ok(())
+}
+// Nothing the lock of the session holds is waited for here.
+let got=c.read_bytes()?
+if got.is_empty(){
+// Closed without close_notify: the data may have been cut short (RFC 9846 6.1), which is not an end.
+k.s.lock(|mut v|{
+v.closed=true
+v.cut=true
+})
+return ok(())
+}
+let res=k.s.lock(|mut v|{
+v.feed(got)
+v.process()
+})
+tls.flush(c,k)?
+res
+}
+// Closes the socket, after a close_notify when the connection ends well and nobody is blocked in a write.
+fn shut(c:net.Conn,k:tls.Wire,well:Bool)!net{
+if well and k.torn.load()==0 and tls.take(c,k,250){
+defer k.wl.store(0)
+let first=k.s.lock(|mut v|{
+let first=not v.bye
+v.bye=true
+if first{
+v.send(tls.ALERT,Bytes.of([1,0]))
+}
+first
+})
+if first{
+let _f=tls.flush_locked(c,k)
+}
+}
+c.close()
 }
 // A line without the carriage return at its end.
 fn without_cr(b:Bytes)->Bytes{
@@ -2013,6 +2130,8 @@ pub app:List[Bytes]
 pub closed:Bool
 // Whether the transport closed without a close_notify.
 cut:Bool
+// Whether our close_notify was sealed.
+bye:Bool
 // Records sent under one key before a KeyUpdate (0: the cipher's limit), the KeyUpdates sent, and whether the limit was reached where none can be sent (a close_notify went out, nothing more is sent).
 pub record_limit:Int
 pub epoch:Int
@@ -2072,7 +2191,7 @@ pub protocol:Str
 fn blank_session(server:Bool,state:Int,random:Bytes)->tls.Session{
 let none_key=crypto.aead(crypto.Cipher.ChaCha20Poly1305,Bytes.of([0]*32))
 let empty=Bytes.of([])
-tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,cut:false,record_limit:0,epoch:0,exhausted:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],x_pub:empty,p_key:empty,group:0,sent:[],pq:0,kem_seed:tls.kem_seed_of(random),kem_dk:empty,hrr_group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,exporter:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
+tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,cut:false,bye:false,record_limit:0,epoch:0,exhausted:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],x_pub:empty,p_key:empty,group:0,sent:[],pq:0,kem_seed:tls.kem_seed_of(random),kem_dk:empty,hrr_group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,exporter:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
 }
 // A client session for `host`: `secret` gives the random (32 bytes), the X25519 key (32) and, when there are 128 bytes of it, the seeds of the ML-KEM key (64: not derivable from
 // the X25519 key); `session` the legacy session id; its ClientHello is in `out`. The hybrid group is offered first (`start_client_with` can switch it off or require it).
@@ -3486,26 +3605,25 @@ let pkcs8=tls.der_seq([tls.der_tlv(2,Bytes.of([0])),tls.der_seq([tls.der_oid("2a
 ok((tls.ss_pem("CERTIFICATE",cert),tls.ss_pem("PRIVATE KEY",pkcs8)))
 }
 // ------------------------------------------------------------------ the two halves of one connection
-/// One side of a TLS connection that `Conn.split` cut in two: one task reads (`read_bytes`) and another writes (`write_bytes`, `close`) the same connection. Both halves keep the one session (the keys and counters of both directions) in a `Shared`, so a record that the reader's side has to answer (a KeyUpdate, an alert) and the records the writer seals leave in the order they were sealed: the socket is written only while holding the write lock, and the session is locked only for the time of a seal or an unseal, never while waiting on the socket.
+/// One side of a TLS connection that `Conn.split` cut in two: one task reads (`read_bytes`) and another writes (`write_bytes`, `close`) the same connection. The halves are handles of the one connection, as copies of a `Conn` are; what `read_line` had read ahead is the reader's.
 pub struct Half{
 priv c:net.Conn
-priv s:Shared[tls.Session]
-// 0 free, 1 held: one writer at a time, from sealing a record to the last byte of it on the socket.
-priv wl:Atomic[Int]
+priv k:tls.Wire
 // What `read_line` had read past its last line: the reader gives it first.
 priv rest:Bytes
 }
 impl tls.Conn{
 /// The two halves of the connection: the same value twice, to be given to the task that reads and the task that writes. The connection must not be used after this.
 pub fn split(own self)->(tls.Half,tls.Half){
-var kept=self.rest
-let h=tls.Half{c:self.c,s:Shared.new(self.s),wl:Atomic.new(0),rest:kept.take_all()}
-let w=tls.Half{c:self.c,s:h.s,wl:h.wl,rest:Bytes.of([])}
-(h,w)
+let kept=self.rest.lock(|mut r|r.take_all())
+(tls.Half{c:self.c,k:self.k,rest:kept},tls.Half{c:self.c,k:self.k,rest:Bytes.of([])})
 }
 }
 /// `with h = .. { }` closes both halves when the block is left.
 impl Scope for tls.Half{
+fn exit_err(mut self)!net{
+self.c.close()
+}
 fn exit(mut self)!net{
 self.close()
 }
@@ -3513,44 +3631,7 @@ self.close()
 impl tls.Half{
 /// The half, a read or a write failing with `Net(Timeout)` after `ms` milliseconds.
 pub fn with_timeout(self,ms:Int)->tls.Half{
-tls.Half{c:self.c.with_timeout(ms),s:self.s,wl:self.wl,rest:self.rest}
-}
-// The write lock, waited for while the other tasks run: the holder may be blocked in a write, so this waits for the socket to be writable, and gives up (false) after `ms` milliseconds.
-fn lock_within(self,ms:Int)->Bool!net{
-let until=task.now()+ms*1000000
-while not self.wl.compare_exchange(0,1){
-if task.now()>until{
-return false
-}
-// A wait on a socket that was closed meanwhile is not woken again: look again every 50 ms.
-let soon=task.now()+50000000
-let _w=self.c.pause_write(if soon<until{soon}else{until})
-}
-true
-}
-fn unlock(self){
-self.wl.store(0)
-}
-// Sends what the session has to send. The caller holds the write lock.
-fn flush_locked(self)->Res[(),tls.Err]!net{
-let all=self.s.lock(|mut v|{
-let joined=Bytes.join_all(v.out)
-v.out.clear()
-joined
-})
-if all.is_empty(){
-return ok(())
-}
-self.c.write_bytes(all)?
-ok(())
-}
-fn flush(self)->Res[(),tls.Err]!net{
-if not self.lock_within(30000){
-return err(tls.Err.Net(net.Err.Timeout))
-}
-let r=self.flush_locked()
-self.unlock()
-r
+tls.Half{c:self.c.with_timeout(ms),k:self.k,rest:self.rest}
 }
 /// The application data that arrived next, waiting for some (the reader's call): empty once the peer has closed with `close_notify`; `Err.Truncated` when the transport closed without one.
 pub fn read_bytes(mut self)->Res[Bytes,tls.Err]!net{
@@ -3559,76 +3640,15 @@ let kept=self.rest
 self.rest=Bytes.of([])
 return ok(kept)
 }
-loop{
-let(state,data)=self.s.lock(|mut v|{
-if not v.app.is_empty(){
-(1,v.app.remove(0))
-}else if v.closed{
-(if v.cut{3}else{2},Bytes.of([]))
-}else{
-(0,Bytes.of([]))
-}
-})
-if state==1{
-return ok(data)
-}
-if state==2{
-return ok(Bytes.of([]))
-}
-if state==3{
-return err(tls.Err.Truncated)
-}
-// Nothing the lock holds is waited for here.
-let got=self.c.read_bytes()?
-if got.is_empty(){
-self.s.lock(|mut v|{
-v.closed=true
-v.cut=true
-})
-return err(tls.Err.Truncated)
-}
-let res=self.s.lock(|mut v|{
-v.feed(got)
-v.process()
-})
-self.flush()?
-res?
-}
+tls.next_data(self.c,self.k)
 }
 /// Sends all of `data` as application data (the writer's call).
 pub fn write_bytes(self,data:Bytes)->Res[(),tls.Err]!net{
-if not self.lock_within(30000){
-return err(tls.Err.Net(net.Err.Timeout))
-}
-let r=self.write_locked(data)
-self.unlock()
-r
-}
-fn write_locked(self,data:Bytes)->Res[(),tls.Err]!net{
-if self.s.read(|v|v.exhausted){
-return err(tls.Err.Bad(tls.E_LIMIT))
-}
-self.s.lock(|mut v|{
-v.send(tls.APP,data)
-})
-self.flush_locked()?
-if self.s.read(|v|v.exhausted){
-return err(tls.Err.Bad(tls.E_LIMIT))
-}
-ok(())
+tls.send_data(self.c,self.k,data)
 }
 /// Sends close_notify and closes the socket: both halves are over. A writer that is blocked in a write does not hold this up: after a quarter of a second the socket is closed without the close_notify (the blocked write fails).
 pub fn close(self)!net{
-if self.lock_within(250){
-self.s.lock(|mut v|{
-v.send(tls.ALERT,Bytes.of([1,0]))
-})
-let _f=self.flush_locked()
-self.c.close()
-self.unlock()
-}else{
-self.c.close()
-}
+tls.shut(self.c,self.k,true)
 }
 }
 test"DER lengths round trip at the edges of each form"{

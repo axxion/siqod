@@ -126,7 +126,7 @@ n+=1
 b[0..n].text().unwrap_or("")
 }
 // The server of tests: gives `handler` the first connection and answers with what it says (`""`: all went as the test expected).
-fn run(handler:|net.Conn|->Str!net!async,client:|Int|->()!net)->Str!net!async{
+fn run(handler:|net.Conn|->Str!net!async,client:|Int|->()!net!async)->Str!net!async{
 with net=net.fake([]){
 let l=net.listen("",0).unwrap().with_timeout(5000)
 let port=l.port()
@@ -1011,4 +1011,117 @@ let n=got.unwrap()
 assert n.channel=="jobs"and n.payload=="42"and n.pid==55
 })
 assert wait==""
+}
+// Answers `slow` after 200 ms, and the rest as `session` does; the log at the end.
+fn slow_server(c:net.Conn)->Str!net!async{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+var log:List[Str]=[]
+loop{
+match front(mut p){
+some((81,body))=>{
+let sql=cstring(body)
+log.push(sql)
+if sql=="slow"{
+task.sleep(200)
+}
+send(p,joined(canned(if sql=="slow"{"select 1"}else{sql},false)))
+}
+some((88,_))=>{
+log.push("X")
+return log.join("|")
+}
+some((t,_))=>return "unexpected message {t}"
+none=>{
+log.push("end")
+return log.join("|")
+}
+}
+}
+}
+test"copies are handles of one connection: a transaction and prepared state are seen by all, and one close is for all"{
+let said=run(session,|port|{
+var a=pg.connect(opts(port)).unwrap()
+var b=a
+a.begin().unwrap()
+assert b.in_transaction()
+assert b.query("select 1").unwrap().len()==1
+b.commit().unwrap()
+assert not a.in_transaction()
+a.close()
+assert not b.is_open()
+assert b.query("select 1")==err(pg.Err.Closed)
+b.close()
+})
+assert said=="BEGIN|select 1|COMMIT|X"
+}
+test"an operation of a second task is refused while one runs, and the connection goes on"{
+let said=run(slow_server,|port|{
+var a=pg.connect(opts(port)).unwrap()
+task.scope(|s|{
+let h=s.spawn(||{
+var c=a
+c.query("slow").unwrap().len()
+})
+task.sleep(50)
+match a.query("select 1"){
+err(pg.Err.Param(why))=>assert why.contains("busy")
+_=>panic("two operations at once")
+}
+assert h.join()==1
+})
+assert a.query("select 1").unwrap().len()==1
+a.close()
+})
+assert said=="slow|select 1|X"
+}
+test"a cancel in the middle of an operation ends the connection for every copy; one in a wait for a notification does not"{
+let said=run(slow_server,|port|{
+var a=pg.connect(opts(port)).unwrap()
+task.scope(|s|{
+let w=s.spawn(||{
+var c=a
+c.wait_notification().is_ok()
+})
+task.sleep(50)
+w.cancel()
+})
+assert a.query("select 1").unwrap().len()==1
+task.scope(|s|{
+let h=s.spawn(||{
+var c=a
+c.query("slow").is_ok()
+})
+task.sleep(50)
+h.cancel()
+})
+assert not a.is_open()
+assert a.query("select 1")==err(pg.Err.Closed)
+})
+assert said=="select 1|slow|end"
+}
+test"`with` says goodbye when the block is left, and a copy is closed with it"{
+let said=run(session,|port|{
+let a=pg.connect(opts(port)).unwrap()
+with c=a{
+assert c.query("select 1").unwrap().len()==1
+}
+assert not a.is_open()
+})
+assert said=="select 1|X"
+let said2=run(slow_server,|port|{
+let a=pg.connect(opts(port)).unwrap()
+task.scope(|s|{
+let h=s.spawn(||{
+with c=a{
+let _r=c.query("slow")
+}
+})
+task.sleep(50)
+h.cancel()
+})
+assert not a.is_open()
+})
+assert said2=="slow|end"
 }

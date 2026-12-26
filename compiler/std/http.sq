@@ -120,7 +120,7 @@ http.once_within(method,target,headers,body,http.TIMEOUT,0)
 // One request on a connection of its own: each step may take `ms`, and all of it `total` milliseconds (0: no limit).
 fn once_within(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes,ms:Int,total:Int)->Res[http.Response,http.Err]!net{
 let end_at=if total>0{task.now()+total*1000000}else{0}
-var c=http.Client{idle:[],keep:false,timeout:ms,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,end_at:0,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
+var c=http.Client{pool:http.no_pool(),keep:false,timeout:ms,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,end_at:0,max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
 c.end_at=end_at
 let got=c.send(method,target,headers,body)
 // Past the deadline every failure is the deadline's, whatever step or layer met it.
@@ -130,9 +130,11 @@ return err(http.Err.Net(net.Err.Timeout))
 got
 }
 /// A client that keeps a connection open to each server it talks to (HTTP keep-alive), so that
-/// later requests to it skip connecting.
+/// later requests to it skip connecting. A copy is a client with settings of its own that shares the kept connections: a request takes one out and
+/// puts it back, so requests from several tasks never meet on one connection, and `close` closes what is kept for every copy. An `https` connection is
+/// used again only under the same `tls_options` it was checked with.
 pub struct Client{
-priv idle:List[http.Idle]
+priv pool:Shared[http.Pool]
 priv keep:Bool
 /// The most kept connections to one server (HTTP/1.1 and HTTP/2 together; the oldest of them is closed past it): `http.POOL_PER_HOST` at first, 0 is no limit.
 pub max_idle_per_host:Int
@@ -155,7 +157,6 @@ pub h2_options:h2.Options
 pub max_body:Int
 /// Whether a response head may end its lines with a bare LF (RFC 9112 2.2 allows it to a reader that is willing); off at first: a bare LF or a bare CR in a head is an error.
 pub lenient_lines:Bool
-priv conns:List[(Str,http.H2Conn)]
 // The time of `task.now` by which the requests of `http.get_within` and its siblings end (0: none).
 priv end_at:Int
 }
@@ -166,15 +167,106 @@ priv end_at:Int
 pub const POOL_PER_HOST:Int=1
 pub const POOL_IDLE:Int=32
 pub const POOL_IDLE_MS:Int=3000
-// A kept HTTP/1.1 connection: the server it is for, the connection and when it was parked (`task.now`).
+// The connections a client keeps, HTTP/1.1 and HTTP/2, each list in the order they were kept.
+struct Pool{
+idle:List[http.Idle]
+conns:List[http.IdleH2]
+}
+// A kept HTTP/1.1 connection: the server it is for, the options its TLS was made with, the connection and when it was parked (`task.now`).
 struct Idle{
 key:Str
+trust:tls.Options
 st:http.Stream
 at:Int
 }
+// What an HTTP/2 connection was made with: a client uses a kept one only when it would have made the same.
+struct Made{
+trust:tls.Options
+limits:h2.Options
+}
+struct IdleH2{
+key:Str
+made:http.Made
+hc:http.H2Conn
+}
+fn no_pool()->Shared[http.Pool]{
+Shared.new(http.Pool{idle:[],conns:[]})
+}
+// Whether a connection to `key` made with `a` is as good as one made with `b`: one that was not checked, or checked against other roots, is not.
+fn same_trust(key:Str,a:tls.Options,b:tls.Options)->Bool{
+not key.starts_with("https:")or(a.verify==b.verify and a.pq==b.pq and a.record_limit==b.record_limit and a.alpn==b.alpn and a.roots==b.roots)
+}
+impl http.Pool{
+fn len(self)->Int{
+self.idle.len()+self.conns.len()
+}
+// The oldest kept connection (of `key`; any when it is `""`), taken out: `none` when there is none.
+fn oldest(mut self,key:Str)->Opt[http.Old]{
+var a=-1
+for i in 0..self.idle.len(){
+if a<0 and(key==""or self.idle[i].key==key){
+a=i
+}
+}
+var b=-1
+for i in 0..self.conns.len(){
+if b<0 and(key==""or self.conns[i].key==key){
+b=i
+}
+}
+if a<0 and b<0{
+return none
+}
+if b<0 or(a>=0 and self.idle[a].at<=self.conns[b].hc.idle_at){
+some(http.Old.H1(self.idle.remove(a).st))
+}else{
+some(http.Old.H2(self.conns.remove(b).hc))
+}
+}
+// The oldest one, when it waited since before `limit`.
+fn stale(mut self,limit:Int)->Opt[http.Old]{
+if not self.idle.is_empty()and self.idle[0].at<limit{
+return some(http.Old.H1(self.idle.remove(0).st))
+}
+if not self.conns.is_empty()and self.conns[0].hc.idle_at<limit{
+return some(http.Old.H2(self.conns.remove(0).hc))
+}
+none
+}
+// How many connections are kept for `key`.
+fn kept_at(self,key:Str)->Int{
+self.idle.count(|e|e.key==key)+self.conns.count(|e|e.key==key)
+}
+}
+// A connection that was taken out of the pool to be closed.
+enum Old{
+H1(http.Stream)
+H2(http.H2Conn)
+}
+impl http.Old{
+// Closes the socket at once.
+fn cut(self){
+match self{
+H1(s)=>s.c.close()
+H2(h)=>h.st.c.close()
+}
+}
+fn close(self)!net{
+match self{
+H1(s)=>{
+var x=s
+x.close()
+}
+H2(h)=>{
+var x=h
+x.close()
+}
+}
+}
+}
 /// A client with no connection open yet.
 pub fn client()->http.Client{
-http.Client{idle:[],keep:true,timeout:http.TIMEOUT,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,end_at:0,conns:[],max_idle_per_host:http.POOL_PER_HOST,max_idle:http.POOL_IDLE,idle_ms:http.POOL_IDLE_MS,retried:0}
+http.Client{pool:http.no_pool(),keep:true,timeout:http.TIMEOUT,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,end_at:0,max_idle_per_host:http.POOL_PER_HOST,max_idle:http.POOL_IDLE,idle_ms:http.POOL_IDLE_MS,retried:0}
 }
 impl http.Client{
 // The options of this client's HTTP/2 connections: `max_body` holds for them too, unless their own was changed.
@@ -219,9 +311,9 @@ let key="{u.scheme}://{host}"
 // An HTTP/2 connection kept for this server carries the request.
 if self.h2!=http.H2Mode.Off{
 self.expire()
-let k=self.conn_at(key)
-if k>=0{
-var hc=self.conns.remove(k).1
+match self.take_h2(key){
+some(kept)=>{
+var hc=kept
 let got=http.h2_run(mut hc,[http.Call{method:method,url:target,headers:headers,body:body}])
 self.keep_h2(key,hc,got)
 // A connection the server closed meanwhile: the request goes again on a new one, once, if its method is idempotent (RFC 9110 9.2.2).
@@ -234,6 +326,8 @@ let call=http.Call{method:method,url:target,headers:headers,body:body}
 return self.retry_h2(u,secure,key,[call],got)[0]
 }
 self.retried+=1
+}
+none=>{}
 }
 }
 var head=["{method} {u.target()} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: siqod\r\n"]
@@ -309,16 +403,15 @@ err(why)=>return err(http.Err.Bad(why))
 let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
 let key="{u.scheme}://{host}"
 self.expire()
-let k=self.conn_at(key)
-if k>=0{
-let kept=self.conns.remove(k).1
-match self.open_tunnel(u,key,kept,protocol,headers){
+match self.take_h2(key){
+some(kept)=>match self.open_tunnel(u,key,kept,protocol,headers){
 ok(t)=>return ok(t)
 err(http.Err.Net(net.Err.Timeout))=>return err(http.Err.Net(net.Err.Timeout))
 // The server closed the kept connection meanwhile: once more, on a new one.
 err(http.Err.Net(_))=>{}
 err(e)=>return err(e)
 }
+none=>{}
 }
 let(st,is_h2)=self.dial(u,secure)?
 if not is_h2{
@@ -388,7 +481,7 @@ return err(http.Err.Bad("HTTP/2: the stream was reset before the server answered
 }
 return err(http.Err.Bad("the server answered {b.status}, not 200"))
 }
-ok(http.H2Tunnel{cell:Shared.new(some(hc)),sid:sid,solo:false,key:key,status:b.status,fields:b.fields,sock:hc.st.c,stop:none,stop_at:0})
+ok(http.H2Tunnel{cell:Shared.new(some(hc)),sid:sid,solo:false,key:key,made:some(self.made()),status:b.status,fields:b.fields,sock:hc.st.c,stop:none,stop_at:0})
 }
 // The calls whose answers say the server did not handle them are sent again, up to twice, each time on a new connection (an unsent one whatever its method, a refused one when its method is idempotent): the answers in the order of `calls`, with the new ones in place of the old.
 fn retry_h2(mut self,u:url.Url,secure:Bool,key:Str,calls:List[http.Call],got:List[Res[http.Response,http.Err]])->List[Res[http.Response,http.Err]]!net{
@@ -452,127 +545,106 @@ ok((c,false))
 none=>ok((c,self.h2==http.H2Mode.Only and not secure))
 }
 }
-fn conn_at(self,key:Str)->Int{
-for i in 0..self.conns.len(){
-if self.conns[i].0==key{
-return i
+// The HTTP/2 connection kept for `key` that was made with the limits of this client, taken out of the pool, with the time limit of this client.
+fn take_h2(self,key:Str)->Opt[http.H2Conn]{
+let limits=self.h2_client_options()
+self.pool.lock(|mut p|{
+for i in 0..p.conns.len(){
+if p.conns[i].key==key and p.conns[i].made.limits==limits and http.same_trust(key,p.conns[i].made.trust,self.tls_options){
+var h=p.conns.remove(i).hc
+h.st=h.st.with_timeout(self.timeout)
+return some(h)
 }
 }
--1
+none
+})
 }
 // Keeps an HTTP/2 connection that is still good for later requests.
 fn keep_h2(mut self,key:Str,hc:http.H2Conn,results:List[Res[http.Response,http.Err]])!net{
 var h=hc
 if self.keep and not h.core.is_dead()and not h.core.peer_gone()and results.all(_.is_ok()){
-self.park_h2(key,h)
+self.park_h2(key,h,self.made())
 }else{
 h.st.close()
 }
 }
+// What the HTTP/2 connections of this client are made with now.
+fn made(self)->http.Made{
+http.Made{trust:self.tls_options,limits:self.h2_client_options()}
+}
 // Keeps an HTTP/2 connection: the pool's limits are applied first (the oldest connections are closed to make room).
-fn park_h2(mut self,key:Str,hc:http.H2Conn)!net{
+fn park_h2(mut self,key:Str,hc:http.H2Conn,made:http.Made)!net{
 var h=hc
 self.make_room(key)
 h.idle_at=task.now()
-self.conns.push((key,h))
+let kept=http.IdleH2{key:key,made:made,hc:h}
+self.pool.lock(|mut p|p.conns.push(kept))
 }
 // Keeps an HTTP/1.1 connection.
 fn park(mut self,key:Str,s:http.Stream)!net{
 self.make_room(key)
-self.idle.push(http.Idle{key:key,st:s,at:task.now()})
+let kept=http.Idle{key:key,trust:self.tls_options,st:s,at:task.now()}
+self.pool.lock(|mut p|p.idle.push(kept))
 }
 // Closes the kept connections that waited longer than `idle_ms` (both lists are in the order they were kept, the oldest first).
 fn expire(mut self)!net{
 if self.idle_ms<=0{
 return
 }
-let now=task.now()
-let ns=self.idle_ms*1000000
-while not self.idle.is_empty()and now-self.idle[0].at>ns{
-var s=self.idle.remove(0).st
-s.close()
-}
-while not self.conns.is_empty()and now-self.conns[0].1.idle_at>ns{
-var h=self.conns.remove(0).1
-h.close()
+let limit=task.now()-self.idle_ms*1000000
+loop{
+match self.pool.lock(|mut p|p.stale(limit)){
+some(c)=>c.close()
+none=>break
 }
 }
-// Whether an HTTP/1.1 connection to `key` is kept.
+}
+// Whether an HTTP/1.1 connection to `key` is kept (a client that takes nothing but HTTP/2 does not see it).
 fn has_idle(self,key:Str)->Bool{
-for e in self.idle{
-if e.key==key{
-return true
+if self.h2==http.H2Mode.Only{
+return false
 }
+self.pool.read(|p|p.idle.any(|e|e.key==key and http.same_trust(key,e.trust,self.tls_options)))
 }
-false
+// The newest kept HTTP/1.1 connection to `key`, taken out of the pool (the newest is the one the server is least likely to have closed), with the time limit of this client.
+fn take_idle(self,key:Str)->Opt[http.Stream]{
+if self.h2==http.H2Mode.Only{
+return none
 }
-// The newest kept HTTP/1.1 connection to `key`, taken out of the pool (the newest is the one the server is least likely to have closed).
-fn take_idle(mut self,key:Str)->Opt[http.Stream]{
-var i=self.idle.len()
+self.pool.lock(|mut p|{
+var i=p.idle.len()
 while i>0{
 i-=1
-if self.idle[i].key==key{
-return some(self.idle.remove(i).st)
+if p.idle[i].key==key and http.same_trust(key,p.idle[i].trust,self.tls_options){
+return some(p.idle.remove(i).st.with_timeout(self.timeout))
 }
 }
 none
+})
 }
 // Room for one more kept connection to `key`: while the server has `max_idle_per_host` of them or the pool `max_idle`, the oldest is closed.
 fn make_room(mut self,key:Str)!net{
 self.expire()
-if self.max_idle_per_host>0{
-while self.kept_at(key)>=self.max_idle_per_host and self.drop_oldest(key){
-}
-}
-if self.max_idle>0{
-while self.idle.len()+self.conns.len()>=self.max_idle and self.drop_oldest(""){
-}
-}
-}
-// How many connections are kept for `key`.
-fn kept_at(self,key:Str)->Int{
-var n=0
-for e in self.idle{
-if e.key==key{
-n+=1
-}
-}
-for(k,_h)in self.conns{
-if k==key{
-n+=1
-}
-}
-n
-}
-// Closes the oldest kept connection (of `key`; any when it is `""`): false when there is none.
-fn drop_oldest(mut self,key:Str)->Bool!net{
-var a=-1
-for i in 0..self.idle.len(){
-if a<0 and(key==""or self.idle[i].key==key){
-a=i
-}
-}
-var b=-1
-for i in 0..self.conns.len(){
-if b<0 and(key==""or self.conns[i].0==key){
-b=i
-}
-}
-if a<0 and b<0{
-return false
-}
-if b<0 or(a>=0 and self.idle[a].at<=self.conns[b].1.idle_at){
-var s=self.idle.remove(a).st
-s.close()
+let(host,all)=(self.max_idle_per_host,self.max_idle)
+loop{
+let old=self.pool.lock(|mut p|{
+if host>0 and p.kept_at(key)>=host{
+p.oldest(key)
+}else if all>0 and p.len()>=all{
+p.oldest("")
 }else{
-var h=self.conns.remove(b).1
-h.close()
+none
 }
-true
+})
+match old{
+some(c)=>c.close()
+none=>break
+}
+}
 }
 /// How many connections the client keeps now (HTTP/1.1 and HTTP/2): a number from 0 to `max_idle` between requests.
 pub fn kept(self)->Int{
-self.idle.len()+self.conns.len()
+self.pool.read(|p|p.len())
 }
 /// Several requests, answered in the order given. Requests to the same server go on one connection and, when it speaks HTTP/2, are in flight together (a stream each); else one after the other.
 pub fn send_all(mut self,calls:List[http.Call])->List[Res[http.Response,http.Err]]!net{
@@ -614,9 +686,8 @@ err(_)=>{}
 var group:Opt[http.H2Conn]=none
 if self.h2!=http.H2Mode.Off and(u.scheme=="http"or secure){
 self.expire()
-let k=self.conn_at(hkey)
-if k>=0{
-group=some(self.conns.remove(k).1)
+group=self.take_h2(hkey)
+if group.is_some(){
 }else if self.has_idle(hkey){
 // A kept HTTP/1.1 connection says what the server speaks: no new connection (a second one would sit in the pool beside it).
 }else{
@@ -666,18 +737,14 @@ self.park(key,s)
 s.close()
 }
 }
-/// Closes the open connections.
+/// Closes the kept connections, for every copy of the client. A request that is being made goes on; a later one connects again.
 pub fn close(mut self)!net{
-for e in self.idle{
-var s=e.st
-s.close()
+loop{
+match self.pool.lock(|mut p|p.oldest("")){
+some(c)=>c.close()
+none=>break
 }
-self.idle.clear()
-for(_h,c)in self.conns{
-var s=c
-s.close()
 }
-self.conns.clear()
 }
 /// The protocol of the kept connection to the server of `target` (`"h2"` or `"http/1.1"`), or `""` when none is open.
 pub fn protocol(self,target:Str)->Str{
@@ -686,15 +753,11 @@ ok(u)=>{
 let secure=u.scheme=="https"
 let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
 let key="{u.scheme}://{host}"
-if self.conn_at(key)>=0{
+let limits=self.h2_client_options()
+if self.h2!=http.H2Mode.Off and self.pool.read(|p|p.conns.any(|e|e.key==key and e.made.limits==limits and http.same_trust(key,e.made.trust,self.tls_options))){
 return"h2"
 }
-for e in self.idle{
-if e.key==key{
-return"http/1.1"
-}
-}
-""
+if self.has_idle(key){"http/1.1"}else{""}
 }
 err(_)=>""
 }
@@ -1199,15 +1262,40 @@ none=>self.st.c.close()
 pub fn switching(headers:List[(Str,Str)])->http.Response{
 http.Response{status:101,headers:headers,body:Bytes.of([])}
 }
-/// A connection that was taken out of HTTP: for a protocol that goes on over it (WebSocket). `serve_upgrade` hands one to its `takeover` closure after sending the 101; `read_request` returns one at once. The task that has it reads and writes it, and closes it.
+/// A connection that was taken out of HTTP: for a protocol that goes on over it (WebSocket). `serve_upgrade` hands one to its `takeover` closure after sending the 101; `read_request` returns one at once. The task that has it reads and writes it, and closes it. A copy is another handle to the same connection.
 pub struct Upgraded{
 priv st:http.Stream
-priv rest:Bytes
+priv rest:Shared[Bytes]
 priv version:Str
 priv line:Str
 priv tun:Opt[http.H2Tunnel]
 // The mode of the server that took the connection over (`none`: no server): above 0 the server is going away.
 priv stop:Opt[Atomic[Int]]
+}
+/// `with u = .. { }` closes the connection when the block is left.
+impl Scope for http.Upgraded{
+fn exit_err(mut self)!net{
+if self.tun.is_none(){
+self.st.c.close()
+}
+}
+fn exit(mut self)!net{
+self.close()
+}
+}
+/// `with c = http.client() { }` closes the kept connections when the block is left.
+impl Scope for http.Client{
+fn exit_err(mut self)!net{
+loop{
+match self.pool.lock(|mut p|p.oldest("")){
+some(c)=>c.cut()
+none=>break
+}
+}
+}
+fn exit(mut self)!net{
+self.close()
+}
 }
 impl http.Upgraded{
 /// For `ws.take`: the flag that says the server is going away (1) or is done waiting (2), so that a WebSocket sends the close frame 1001 and ends.
@@ -1228,7 +1316,7 @@ self.st.t
 }
 /// The bytes the client sent after the request that were read already (a first frame, or a pipelined request): they come before anything read from the connection now.
 pub fn pending(self)->Bytes{
-self.rest
+self.rest.get()
 }
 /// The HTTP version of the request (`HTTP/1.1`).
 pub fn version(self)->Str{
@@ -1272,7 +1360,7 @@ if head_ms>0{
 r.by=task.now()+head_ms*1000000
 }
 match http.request(mut r,http.peer_text(c)){
-ok((req,version,line))=>ok((req,http.Upgraded{st:r.c,rest:r.buf[r.pos..r.buf.len()],version:version,line:line,tun:none,stop:none}))
+ok((req,version,line))=>ok((req,http.Upgraded{st:r.c,rest:Shared.new(r.buf[r.pos..r.buf.len()]),version:version,line:line,tun:none,stop:none}))
 err(e)=>{
 match e{
 http.Err.Bad(why)=>{
@@ -1304,12 +1392,11 @@ self.st.write_bytes(data)
 pub fn read_head(mut self)->Res[http.Head,http.Err]!net{
 var r=http.reader(self.st)
 r.crlf=true
-r.buf=self.rest
+r.buf=self.rest.get()
 r.limit=16388
 r.maxh=100
 let got=r.status_head()
-self.st=r.c
-self.rest=r.buf[r.pos..r.buf.len()]
+self.rest.set(r.buf[r.pos..r.buf.len()])
 let(line,version,status,headers)=got?
 ok(http.Head{line:line,version:version,status:status,headers:headers})
 }
@@ -1341,14 +1428,14 @@ if x.alpn.is_empty(){
 x.alpn=alpn
 }
 match tls.client(conn,host,x){
-ok(t)=>return ok(http.Upgraded{st:http.Stream{c:conn,t:some(t)},rest:Bytes.of([]),version:"",line:"",tun:none,stop:none})
+ok(t)=>return ok(http.Upgraded{st:http.Stream{c:conn,t:some(t)},rest:Shared.new(Bytes.of([])),version:"",line:"",tun:none,stop:none})
 err(e)=>{
 conn.close()
 return err(http.Err.Tls(e))
 }
 }
 }
-ok(http.Upgraded{st:http.Stream{c:conn,t:none},rest:Bytes.of([]),version:"",line:"",tun:none,stop:none})
+ok(http.Upgraded{st:http.Stream{c:conn,t:none},rest:Shared.new(Bytes.of([])),version:"",line:"",tun:none,stop:none})
 }
 // The requests of one connection, answered until the client closes it or asks to.
 fn serve_conn[e](c:net.Conn,id:Opt[tls.Identity],h2on:Bool,h2o:h2.Options,lim:http.Limits,ctl:http.Ctl,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,sh:Opt[|http.Request,http.Exchange|->()!e])!net!e{
@@ -1590,7 +1677,7 @@ let _=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: cl
 return ok(0)
 }
 r.c.write_bytes(http.encode(["HTTP/1.1 101 Switching Protocols\r\n"],resp.headers,Bytes.of([]),false,false))?
-takeover(req,http.Upgraded{st:r.c,rest:r.buf[r.pos..r.buf.len()],version:version,line:line,tun:none,stop:some(ctl.mode)})
+takeover(req,http.Upgraded{st:r.c,rest:Shared.new(r.buf[r.pos..r.buf.len()]),version:version,line:line,tun:none,stop:some(ctl.mode)})
 return ok(2)
 }
 let open=keep and version=="HTTP/1.1"and not http.says_close(req.headers)and not http.says_close(resp.headers)and ctl.mode.load()==0
@@ -2687,7 +2774,7 @@ http.send_h2("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes()
 }
 /// Any request over HTTP/2 only, on a connection of its own.
 pub fn send_h2(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
-var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Only,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,end_at:0,conns:[],max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
+var c=http.Client{pool:http.no_pool(),keep:false,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Only,h2_options:h2.options(),lenient_lines:false,max_body:http.MAX_BODY,end_at:0,max_idle_per_host:0,max_idle:0,idle_ms:0,retried:0}
 let got=c.send(method,target,headers,body)
 c.close()
 got
@@ -2917,6 +3004,8 @@ priv cell:Shared[Opt[http.H2Conn]]
 priv sid:Int
 priv solo:Bool
 priv key:Str
+// What the connection of a client was made with (none: a server's, which no client keeps).
+priv made:Opt[http.Made]
 priv status:Int
 priv fields:List[(Str,Str)]
 priv sock:net.Conn
@@ -2927,7 +3016,7 @@ priv stop_at:Int
 impl http.H2Tunnel{
 // The tunnel whose reads that have to wait are cut once `flag` is at least `at` (the server is going away); a write is not.
 pub(pkg) fn with_stop(self,flag:Atomic[Int],at:Int)->http.H2Tunnel{
-http.H2Tunnel{cell:self.cell,sid:self.sid,solo:self.solo,key:self.key,status:self.status,fields:self.fields,sock:self.sock,stop:some(flag),stop_at:at}
+http.H2Tunnel{cell:self.cell,sid:self.sid,solo:self.solo,key:self.key,made:self.made,status:self.status,fields:self.fields,sock:self.sock,stop:some(flag),stop_at:at}
 }
 fn lend(self)->Opt[http.H2Conn]{
 self.cell.modify(|v|(none,v))
@@ -3036,7 +3125,7 @@ self.sock
 }
 /// The tunnel that closes the connection too when it ends (`finish`, `cancel`): for one whose connection nobody else uses.
 pub fn owning(self)->http.H2Tunnel{
-http.H2Tunnel{cell:self.cell,sid:self.sid,solo:true,key:self.key,status:self.status,fields:self.fields,sock:self.sock,stop:self.stop,stop_at:self.stop_at}
+http.H2Tunnel{cell:self.cell,sid:self.sid,solo:true,key:self.key,made:self.made,status:self.status,fields:self.fields,sock:self.sock,stop:self.stop,stop_at:self.stop_at}
 }
 /// The next bytes the peer sent on the stream, waiting for them; empty once the peer ended its side, reset the stream or the connection is gone. A timeout (`set_timeout`) fails with `Net(Timeout)` and what came is kept. The connection's other streams go on meanwhile (a client's answers are kept for `send_all`); a server's requests wait: `read_with` answers them.
 pub fn read(self)->Res[Bytes,http.Err]!net{
@@ -3223,10 +3312,10 @@ var hc=h
 hc.tuns.remove(self.sid)
 // The limit of the WebSocket (`set_timeout`) was the connection's while it lasted.
 hc.st=hc.st.with_timeout(client.timeout)
-if self.key!=""and client.keep and not hc.core.is_dead()and not hc.core.peer_gone()and hc.tuns.is_empty(){
-client.park_h2(self.key,hc)
-}else{
-hc.close()
+let good=client.keep and not hc.core.is_dead()and not hc.core.peer_gone()and hc.tuns.is_empty()
+match self.made{
+some(made)if good=>client.park_h2(self.key,hc,made)
+_=>hc.close()
 }
 }
 none=>{}
@@ -3614,7 +3703,7 @@ some(f)=>{
 // While the handler runs the connection's reads wait as long as the idle time (not the quarter of a second of the loop): a pause of the peer is not an error for `read` or `write`, a stall of the idle time is.
 hc.st=hc.st.with_timeout(lim.idle_ms)
 let cell=Shared.new(some(hc))
-let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",status:0,fields:[],sock:stream.c,stop:none,stop_at:0}
+let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",made:none,status:0,fields:[],sock:stream.c,stop:none,stop_at:0}
 let x=http.Exchange{h1:Shared.new(none),tun:some(tun),st:Atomic.new(0),got:Atomic.new(0),cap:Atomic.new(lim.max_body),why:Atomic.new(0),head_only:r.req.method=="HEAD"}
 f(r.req,x)
 match cell.modify(|v|(none,v)){
@@ -3655,8 +3744,8 @@ let resp=handler(r.req)
 if r.tunnel and resp.status==101{
 http.h2_grant(mut hc.core,r.id,resp)
 let cell=Shared.new(some(hc))
-let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",status:200,fields:[],sock:stream.c,stop:none,stop_at:0}
-takeover(r.req,http.Upgraded{st:stream,rest:Bytes.of([]),version:"HTTP/2",line:"",tun:some(tun),stop:some(ctl.mode)})
+let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",made:none,status:200,fields:[],sock:stream.c,stop:none,stop_at:0}
+takeover(r.req,http.Upgraded{st:stream,rest:Shared.new(Bytes.of([])),version:"HTTP/2",line:"",tun:some(tun),stop:some(ctl.mode)})
 match cell.modify(|v|(none,v)){
 some(h)=>{
 hc=h

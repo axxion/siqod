@@ -1,0 +1,137 @@
+// Copies of a TLS connection are handles of one connection: what they send leaves in order, what arrives goes to one reader, and closing one closes all.
+use std.net
+use std.task
+use std.time
+use std.tls
+
+fn pair(l: net.Listener, id: tls.Identity) -> (tls.Conn, tls.Conn) {
+    task.scope(|s| {
+        let server = s.spawn(|| tls.accept(l.accept().unwrap(), id).unwrap())
+        var o = tls.options()
+        o.verify = false
+        let c = tls.connect_with("127.0.0.1", l.port(), o).unwrap()
+        (c, server.join())
+    })
+}
+
+// The lines until the end, and how it ended.
+fn lines(from: tls.Conn) -> (List[Str], Str) {
+    var c = from
+    var out: List[Str] = []
+    loop {
+        match c.read_line() {
+            ok(some(x)) => out.push(x)
+            ok(none) => return (out, "closed")
+            err(tls.Err.Truncated) => return (out, "cut")
+            err(e) => return (out, "{e}")
+        }
+    }
+}
+
+fn sent_with(c: tls.Conn, fails: Bool) -> Res[Int, Str] {
+    with d = c {
+        d.write_line("inside").unwrap()
+        if fails { return err("failed") }
+    }
+    ok(1)
+}
+
+fn main() {
+    let (cert, key) = tls.self_signed(["localhost"]).unwrap()
+    let id = tls.identity(cert, key).unwrap()
+    let l = net.listen("127.0.0.1", 0).unwrap()
+
+    // One after the other through an old copy and the new one.
+    let (a1, b1) = pair(l, id)
+    var a = a1
+    var old = a
+    a.write_line("one").unwrap()
+    old.write_line("two").unwrap()
+    a.write_line("three").unwrap()
+    old.close()
+    old.close()
+    a.close()
+    print("after the close: {a.write_line("x").is_err()} {old.read_line().is_err()}")
+    print("{lines(b1)}")
+
+    // Several tasks write at once, and two read at once.
+    let (a2, b2) = pair(l, id)
+    let got = task.scope(|s| {
+        let rs = [s.spawn(|| lines(b2)), s.spawn(|| lines(b2))]
+        task.scope(|w| {
+            for t in 0..4 {
+                w.spawn(|| {
+                    var c = a2
+                    for i in 0..50 {
+                        c.write_line("{t} {i} " + "x".repeat(i * 40)).unwrap()
+                    }
+                })
+            }
+        })
+        var c = a2
+        c.close()
+        rs.map(|r| r.join())
+    })
+    let all = got[0].0 + got[1].0
+    var whole = 0
+    for t in 0..4 {
+        for i in 0..50 {
+            if all.contains("{t} {i} " + "x".repeat(i * 40)) { whole += 1 }
+        }
+    }
+    print("{all.len()} lines, {whole} whole, {got[0].1} {got[1].1}")
+
+    // A cancelled reader leaves the connection to the next one.
+    let (a3, b3) = pair(l, id)
+    task.scope(|s| {
+        let h = s.spawn(|| lines(b3))
+        task.sleep(20)
+        h.cancel()
+    })
+    var c3 = a3
+    c3.write_line("still here").unwrap()
+    c3.close()
+    print("{lines(b3)}")
+
+    // A cancelled writer that was blocked: part of a record is on the wire, so the connection takes nothing more, and nobody waits for it.
+    let (a4, b4) = pair(l, id)
+    task.scope(|s| {
+        let h = s.spawn(|| {
+            var c = a4
+            loop {
+                if c.write("y".repeat(1000000)).is_err() { break }
+            }
+        })
+        task.sleep(300)
+        h.cancel()
+    })
+    var c4 = a4
+    let t0 = time.unix_millis()
+    print("after a cut write: {c4.write_line("z").is_err()}")
+    c4.close()
+    var d4 = b4
+    d4.close()
+    print("at once: {time.unix_millis() - t0 < 2000}")
+
+    // The end of a `with`: a goodbye when the block ended well, none after an `err`.
+    for fails in [false, true] {
+        let (a5, b5) = pair(l, id)
+        let r = sent_with(a5, fails)
+        var c5 = a5
+        print("{r.is_ok()} {lines(b5)} {c5.write_line("x").is_err()}")
+    }
+
+    // A cancel inside the block closes the socket: the goodbye would have to wait.
+    let (a6, b6) = pair(l, id)
+    task.scope(|s| {
+        let h = s.spawn(|| {
+            with d = a6 {
+                let _x = d.read_line()
+            }
+        })
+        task.sleep(20)
+        h.cancel()
+    })
+    var c6 = a6
+    print("{lines(b6)} {c6.write_line("x").is_err()}")
+}

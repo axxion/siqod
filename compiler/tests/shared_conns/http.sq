@@ -1,0 +1,112 @@
+// Copies of an HTTP client share the connections it keeps, and an `https` one is used again only under the options it was checked with.
+use std.http
+use std.net
+use std.task
+use std.tls
+
+fn sent_with(c: http.Client, url: Str) -> Int {
+    with k = c {
+        k.get(url).unwrap().status
+    }
+}
+
+fn main() {
+    // Plain: the copies use one connection in turn, and closing one copy closes what all keep.
+    let s = http.listen("127.0.0.1", 0).unwrap()
+    let url = "http://127.0.0.1:{s.port()}/"
+    task.scope(|t| {
+        t.spawn(|| s.serve(|r| http.reply(200, r.path)))
+        var a = http.client()
+        a.h2 = http.H2Mode.Off
+        var b = a
+        a.get(url).unwrap()
+        print("one kept: {a.kept()} {b.kept()}")
+        b.get(url).unwrap()
+        print("the same one: {a.kept()} {b.kept()}")
+        // Eight tasks at once: each request has a connection for itself.
+        let got = task.scope(|w| {
+            let hs = (0..8).map(|i| w.spawn(|| {
+                var c = a
+                var good = 0
+                for n in 0..20 {
+                    if c.get("{url}{i}-{n}").unwrap().text() == "/{i}-{n}" { good += 1 }
+                }
+                good
+            }))
+            hs.map(|h| h.join())
+        })
+        print("{got}")
+        b.close()
+        print("after the close: {a.kept()} {b.kept()}")
+        print("usable: {a.get(url).unwrap().status}")
+        print("{sent_with(a, url)} {a.kept()}")
+        s.shutdown(1000)
+    })
+
+    // TLS: a client that does not check the certificate keeps a connection; a copy that checks must not get it.
+    let (cert, key) = tls.self_signed(["localhost"]).unwrap()
+    let id = tls.identity(cert, key).unwrap()
+    for mode in [http.H2Mode.Off, http.H2Mode.Auto] {
+        let base = http.listen_tls("127.0.0.1", 0, id).unwrap()
+        let ts = if mode == http.H2Mode.Off { base } else { base.h2() }
+        let turl = "https://localhost:{ts.port()}/"
+        task.scope(|t| {
+            t.spawn(|| ts.serve(|r| http.reply(200, r.path)))
+            var loose = http.client()
+            loose.h2 = mode
+            loose.tls_options.verify = false
+            var strict = loose
+            strict.tls_options.verify = true
+            strict.tls_options.roots = tls.pem(cert, "CERTIFICATE")
+            print("{loose.get(turl).unwrap().status} {loose.protocol(turl)} [{strict.protocol(turl)}]")
+            var wrong = strict
+            let (other, _k) = tls.self_signed(["localhost"]).unwrap()
+            wrong.tls_options.roots = tls.pem(other, "CERTIFICATE")
+            print("other roots: {wrong.get(turl).is_err()}")
+            print("the right roots: {strict.get(turl).unwrap().status} {strict.kept()}")
+            loose.close()
+            print("{strict.kept()}")
+            ts.shutdown(1000)
+        })
+    }
+
+    // HTTP/2: a kept connection has the limits it was made with, so a copy with other limits makes its own.
+    let two = http.listen("127.0.0.1", 0).unwrap().h2()
+    let at = "http://127.0.0.1:{two.port()}/"
+    task.scope(|t| {
+        t.spawn(|| two.serve(|_r| http.reply(200, "x".repeat(5000))))
+        var big = http.client()
+        big.h2 = http.H2Mode.Only
+        print("{big.get(at).unwrap().body.len()} [{big.protocol(at)}]")
+        var small = big
+        small.max_body = 1000
+        print("[{small.protocol(at)}] too long: {small.get(at).is_err()}")
+        big.close()
+        // A copy that takes nothing but HTTP/2 does not use the HTTP/1.1 connection of the other.
+        var one = http.client()
+        one.h2 = http.H2Mode.Off
+        one.get(at).unwrap()
+        var only = one
+        only.h2 = http.H2Mode.Only
+        only.get(at).unwrap()
+        print("[{one.protocol(at)}] [{only.protocol(at)}] {one.kept()}")
+        one.close()
+        two.shutdown(1000)
+    })
+
+    // A tunnel opened without a check of the certificate goes back as such, whatever client takes it.
+    let ups = http.listen_tls("127.0.0.1", 0, id).unwrap().h2()
+    let uurl = "https://localhost:{ups.port()}/"
+    task.scope(|t| {
+        t.spawn(|| ups.serve_upgrade(|r| if r.method == "CONNECT" { http.switching([]) } else { http.reply(200, r.path) }, |_r, _u| {}))
+        var loose = http.client()
+        loose.tls_options.verify = false
+        var strict = http.client()
+        strict.tls_options.roots = tls.pem(cert, "CERTIFICATE")
+        let w = loose.tunnel(uurl, "websocket", []).unwrap()
+        w.release(mut strict)
+        print("{strict.kept()} [{strict.protocol(uurl)}]")
+        strict.close()
+        ups.shutdown(1000)
+    })
+}

@@ -2417,14 +2417,27 @@ fn fmt_bad(cols:List[pg.Col])->Bool{
 cols.any(|c|c.fmt!=0 and c.fmt!=1)
 }
 // ------------------------------------------------------------------ the connection
-/// A connection to a server. Its methods change it, so keep it in a `var`. For one task at a time. Any failure of the socket (also a time limit) ends the connection: it cannot be told how far the server got.
+/// A connection to a server. A copy is another handle to the same connection. It runs one operation at a time: one that is started while another task's runs
+/// is refused (`Err.Param`, the connection stays good), and closing any handle closes the connection. A cancel in the middle of an operation ends the
+/// connection, as any failure of the socket does. Its methods take it as `mut`, so keep it in a `var`. Any failure of the socket (also a time limit) ends the connection: it cannot be told how far the server got.
 pub struct Conn{
 priv c:net.Conn
 priv t:Opt[tls.Conn]
-priv core:pg.Core
+priv core:Shared[pg.Core]
 priv host:Str
 priv port:Int
-priv live:Bool
+// Whether it is open, and whether an operation runs (0 or 1).
+priv live:Atomic[Int]
+priv busy:Atomic[Int]
+}
+/// `with c = pg.connect(..)? { }` closes the connection when the block is left: with a goodbye, or, after an `err` or a cancel, the socket at once (the server rolls back what was not committed).
+impl Scope for pg.Conn{
+fn exit_err(mut self)!net{
+self.cut()
+}
+fn exit(mut self)!net{
+self.close()
+}
 }
 // A TLS failure of the socket is the socket's failure, as without TLS.
 fn from_tls(e:tls.Err)->pg.Err{
@@ -2491,13 +2504,13 @@ return err(pg.Err.Proto("the answer to the SSLRequest is neither S nor N"))
 }
 }
 let nonce=if o.nonce.len()>0{o.nonce}else{net.sys_random(18)}
-var c=pg.Conn{c:sock,t:t,core:pg.core(o,nonce),host:o.host,port:o.port,live:true}
-c.core.set_tls(t.is_some())
+let c=pg.Conn{c:sock,t:t,core:Shared.new(pg.core(o,nonce)),host:o.host,port:o.port,live:Atomic.new(1),busy:Atomic.new(0)}
+c.core.lock(|mut k|k.set_tls(t.is_some()))
 match t{
 some(x)=>{
 if binding!=pg.ChannelBinding.Disable{
 match x.tls_server_end_point(){
-some(cb)=>c.core.set_channel_binding("tls-server-end-point",cb)
+some(cb)=>c.core.lock(|mut k|k.set_channel_binding("tls-server-end-point",cb))
 none=>{
 if binding==pg.ChannelBinding.Require{
 c.shut()
@@ -2514,8 +2527,10 @@ return err(pg.Err.Auth("channel binding is required, which needs TLS"))
 }
 }
 }
-c.core.start()
-match c.drive(){
+match c.op(|mut k|{
+k.start()
+ok(())
+}){
 ok(_)=>ok(c)
 err(e)=>{
 c.shut()
@@ -2528,13 +2543,34 @@ pub fn connect_url(link:secret.Secret[Str])->Res[pg.Conn,pg.Err]!net{
 pg.connect(pg.options_from_url(link)?)
 }
 impl pg.Conn{
-fn read_raw(mut self)->Res[Bytes,pg.Err]!net{
+// Takes the connection for one operation; `leave` gives it back.
+fn enter(self)->Res[(),pg.Err]{
+if self.live.load()==0{
+return err(pg.Err.Closed)
+}
+if not self.busy.compare_exchange(0,1){
+return err(pg.Err.Param("the connection is busy with an operation of another task"))
+}
+ok(())
+}
+// Ends an operation. One that did not end (a cancel) leaves an answer on the wire that nobody will read, so it ends the connection.
+fn leave(self){
+let good=self.core.lock(|mut k|{
+if not k.is_idle(){
+k.hangup()
+}
+k.is_idle()
+})
+if not good{
+self.cut()
+}
+self.busy.store(0)
+}
+fn read_raw(self)->Res[Bytes,pg.Err]!net{
 match self.t{
 some(t)=>{
 var x=t
-let got=x.read_bytes()
-self.t=some(x)
-match got{
+match x.read_bytes(){
 ok(b)=>ok(b)
 // PostgreSQL frames its own messages and ends a session with Terminate, so a transport that closes without a close_notify is the server ending the stream, as without TLS (an end here).
 err(tls.Err.Truncated)=>ok(Bytes.of([]))
@@ -2547,13 +2583,11 @@ err(e)=>err(pg.Err.Net(e))
 }
 }
 }
-fn write_raw(mut self,data:Bytes)->Res[(),pg.Err]!net{
+fn write_raw(self,data:Bytes)->Res[(),pg.Err]!net{
 match self.t{
 some(t)=>{
 var x=t
-let done=x.write_bytes(data)
-self.t=some(x)
-match done{
+match x.write_bytes(data){
 ok(_)=>ok(())
 err(e)=>err(pg.from_tls(e))
 }
@@ -2564,10 +2598,14 @@ err(e)=>err(pg.Err.Net(e))
 }
 }
 }
+// Closes the socket at once. (It cannot wait, so a cancel runs it.)
+fn cut(self){
+self.live.store(0)
+self.c.close()
+}
 // Closes the socket (and the TLS session) without a word to the server.
-fn shut(mut self){
-if self.live{
-self.live=false
+fn shut(self){
+if self.live.compare_exchange(1,0){
 match self.t{
 some(t)=>{
 var x=t
@@ -2578,46 +2616,65 @@ none=>{}
 self.c.close()
 }
 }
-// Sends what the core has to send and reads until the operation ends.
-fn drive(mut self)->Res[List[pg.Rows],pg.Err]!net{
-loop{
-let out=self.core.take()
+// Sends what the core has to send; a failure ends the connection.
+fn send_out(self)->Res[(),pg.Err]!net{
+let out=self.core.lock(|mut k|k.take())
 if out.len()>0{
 match self.write_raw(out){
 ok(_)=>{}
-err(e)=>{
-self.core.broke(e)
+err(e)=>return err(self.lost(e))
+}
+}
+ok(())
+}
+// The transport failed.
+fn lost(self,e:pg.Err)->pg.Err{
+self.core.lock(|mut k|k.broke(e))
+self.cut()
+e
+}
+// The result, once the operation has ended.
+fn ended(self)->Opt[Res[List[pg.Rows],pg.Err]]{
+let(got,dead)=self.core.lock(|mut k|{
+let g=k.finish()
+(g,k.is_dead())
+})
+if got.is_some()and dead{
 self.shut()
-return err(e)
 }
+got
 }
-}
-match self.core.finish(){
-some(r)=>{
-if self.core.is_dead(){
-self.shut()
-}
-return r
-}
-none=>{}
-}
+// Waits for bytes and gives them to the core.
+fn read_in(self)->Res[(),pg.Err]!net{
 match self.read_raw(){
 ok(data)=>{
+self.core.lock(|mut k|{
 if data.len()==0{
-self.core.hangup()
+k.hangup()
 }else{
-self.core.feed(data)
+k.feed(data)
+}
+})
+ok(())
+}
+err(e)=>err(self.lost(e))
 }
 }
-err(e)=>{
-self.core.broke(e)
-self.shut()
-return err(e)
+// Starts an operation with `start`, sends what the core has to send and reads until it ends.
+fn op(self,start:|mut pg.Core|->Res[(),pg.Err])->Res[List[pg.Rows],pg.Err]!net{
+self.enter()?
+defer self.leave()
+self.core.lock(start)?
+loop{
+self.send_out()?
+match self.ended(){
+some(r)=>return r
+none=>{}
+}
+self.read_in()?
 }
 }
-}
-}
-fn one(mut self,r:Res[List[pg.Rows],pg.Err])->Res[pg.Rows,pg.Err]{
+fn one(self,r:Res[List[pg.Rows],pg.Err])->Res[pg.Rows,pg.Err]{
 let sets=r?
 if sets.len()!=1{
 return err(pg.Err.Proto("{sets.len()} answers to one statement"))
@@ -2626,62 +2683,42 @@ ok(sets[0])
 }
 /// Whether the connection is open.
 pub fn is_open(self)->Bool{
-self.live and not self.core.is_dead()
+self.live.load()==1 and self.core.read(|k|not k.is_dead())
 }
 /// Whether this connection authenticated using `SCRAM-SHA-256-PLUS` with TLS channel binding.
 pub fn channel_bound(self)->Bool{
-self.core.channel_bound()
+self.core.read(|k|k.channel_bound())
 }
 /// A statement or several, as text (the simple query protocol: no parameters; the values come in text form decoded by type); one `Rows` for each statement.
 pub fn query(mut self,sql:Str)->Res[List[pg.Rows],pg.Err]!net{
-if not self.live{
-return err(pg.Err.Closed)
-}
-self.core.query(sql)?
-self.drive()
+self.op(|mut k|k.query(sql))
 }
 /// One statement with parameters `$1`, `$2`, ...; `Int`, `Float`, `Bool`, `Raw`, `Dec`, `Date` and `Timestamp` are sent in binary where the server's type for the parameter allows and as text otherwise, `Text` is sent as text for any type (the server reads it), `Null` is NULL.
 pub fn exec(mut self,sql:Str,params:List[pg.Value])->Res[pg.Rows,pg.Err]!net{
-if not self.live{
-return err(pg.Err.Closed)
-}
-self.core.exec(sql,params)?
-let r=self.drive()
+let r=self.op(|mut k|k.exec(sql,params))
 self.one(r)
 }
 /// Prepares the statement `name` (kept for the connection) and says what it takes and gives.
 pub fn prepare(mut self,name:Str,sql:Str)->Res[pg.Stmt,pg.Err]!net{
-if not self.live{
-return err(pg.Err.Closed)
-}
-self.core.prepare(name,sql)?
-self.drive()?
-match self.core.statement(name){
+let _ran=self.op(|mut k|k.prepare(name,sql))?
+match self.statement(name){
 some(s)=>ok(s)
 none=>err(pg.Err.Proto("the statement was not kept"))
 }
 }
 /// Runs a prepared statement with the values.
 pub fn run(mut self,name:Str,params:List[pg.Value])->Res[pg.Rows,pg.Err]!net{
-if not self.live{
-return err(pg.Err.Closed)
-}
-self.core.run(name,params)?
-let r=self.drive()
+let r=self.op(|mut k|k.run(name,params))
 self.one(r)
 }
 /// Forgets a prepared statement.
 pub fn close_statement(mut self,name:Str)->Res[(),pg.Err]!net{
-if not self.live{
-return err(pg.Err.Closed)
-}
-self.core.close_statement(name)?
-self.drive()?
+let _ran=self.op(|mut k|k.close_statement(name))?
 ok(())
 }
 /// The statement `name` as prepared on this connection.
 pub fn statement(self,name:Str)->Opt[pg.Stmt]{
-self.core.statement(name)
+self.core.read(|k|k.statement(name))
 }
 /// `BEGIN`.
 pub fn begin(mut self)->Res[(),pg.Err]!net{
@@ -2723,132 +2760,60 @@ err(why)
 }
 /// Whether a transaction is open (also a failed one, which only `rollback` leaves).
 pub fn in_transaction(self)->Bool{
-self.core.tx_status()!=73
+self.core.read(|k|k.tx_status())!=73
 }
 /// Whether the open transaction has failed (every statement is refused until `rollback`).
 pub fn transaction_failed(self)->Bool{
-self.core.tx_status()==69
+self.core.read(|k|k.tx_status())==69
 }
 /// Sends `data` to a `COPY table FROM STDIN` statement; the answer says how many rows it took (`affected`).
 pub fn copy_in(mut self,sql:Str,data:Bytes)->Res[pg.Rows,pg.Err]!net{
-if not self.live{
-return err(pg.Err.Closed)
-}
-self.core.copy_from(sql,data)?
-let r=self.drive()
+let r=self.op(|mut k|k.copy_from(sql,data))
 self.one(r)
 }
 /// A `COPY ... FROM STDIN` statement whose data comes from `next`, piece by piece (nothing is kept: a file of any size can be loaded). `next` gives `ok(some(bytes))`, then `ok(none)` at the end, or `err(why)` to fail the COPY (the statement then fails with `57014`). When the server drops the COPY (an error in a row) `next` is not called again and the error is the result. The answer says how many rows were taken (`affected`).
 pub fn copy_in_stream[e](mut self,sql:Str,next:||->Res[Opt[Bytes],Str]!e)->Res[pg.Rows,pg.Err]!net!e{
-if not self.live{
-return err(pg.Err.Closed)
-}
-self.core.copy_start(sql)?
+self.enter()?
+defer self.leave()
+self.core.lock(|mut k|k.copy_start(sql))?
 loop{
-while self.core.copy_ready(){
+while self.core.read(|k|k.copy_ready()){
 match next(){
 ok(some(chunk))=>{
-self.core.copy_send(chunk)?
-let out=self.core.take()
-if out.len()>0{
-match self.write_raw(out){
-ok(_)=>{}
-err(e)=>{
-self.core.broke(e)
-self.shut()
-return err(e)
+self.core.lock(|mut k|k.copy_send(chunk))?
+self.send_out()?
+}
+ok(none)=>self.core.lock(|mut k|k.copy_end())
+err(why)=>self.core.lock(|mut k|k.copy_abort(why))
 }
 }
-}
-}
-ok(none)=>self.core.copy_end()
-err(why)=>self.core.copy_abort(why)
-}
-}
-let out=self.core.take()
-if out.len()>0{
-match self.write_raw(out){
-ok(_)=>{}
-err(e)=>{
-self.core.broke(e)
-self.shut()
-return err(e)
-}
-}
-}
-match self.core.finish(){
-some(r)=>{
-if self.core.is_dead(){
-self.shut()
-}
-return self.one(r)
-}
+self.send_out()?
+match self.ended(){
+some(r)=>return self.one(r)
 none=>{}
 }
-match self.read_raw(){
-ok(data)=>{
-if data.len()==0{
-self.core.hangup()
-}else{
-self.core.feed(data)
-}
-}
-err(e)=>{
-self.core.broke(e)
-self.shut()
-return err(e)
-}
-}
+self.read_in()?
 }
 }
 /// A `COPY ... TO STDOUT` statement whose data goes to `sink` piece by piece, as it arrives (nothing is kept). `sink` gives `false` to stop: the server is asked to cancel (`cancel`), the rest is dropped and the result is the server's `57014`. The answer has the tag and `affected`, and no `data`.
 pub fn copy_out_stream[e](mut self,sql:Str,sink:|Bytes|->Bool!e)->Res[pg.Rows,pg.Err]!net!e{
-if not self.live{
-return err(pg.Err.Closed)
-}
-self.core.copy_to(sql)?
+self.enter()?
+defer self.leave()
+self.core.lock(|mut k|k.copy_to(sql))?
 var stopped=false
 loop{
-let out=self.core.take()
-if out.len()>0{
-match self.write_raw(out){
-ok(_)=>{}
-err(e)=>{
-self.core.broke(e)
-self.shut()
-return err(e)
-}
-}
-}
-for chunk in self.core.take_copy(){
+self.send_out()?
+for chunk in self.core.lock(|mut k|k.take_copy()){
 if not stopped and not sink(chunk){
 stopped=true
 let _asked=self.cancel()
 }
 }
-match self.core.finish(){
-some(r)=>{
-if self.core.is_dead(){
-self.shut()
-}
-return self.one(r)
-}
+match self.ended(){
+some(r)=>return self.one(r)
 none=>{}
 }
-match self.read_raw(){
-ok(data)=>{
-if data.len()==0{
-self.core.hangup()
-}else{
-self.core.feed(data)
-}
-}
-err(e)=>{
-self.core.broke(e)
-self.shut()
-return err(e)
-}
-}
+self.read_in()?
 }
 }
 /// What a `COPY ... TO STDOUT` statement sends, in one piece.
@@ -2861,56 +2826,57 @@ ok(r[0].data)
 }
 /// A server parameter (`server_version`, `TimeZone`, ...).
 pub fn param(self,name:Str)->Opt[Str]{
-self.core.param(name)
+self.core.read(|k|k.param(name))
 }
 /// The backend's process id.
 pub fn backend_pid(self)->Int{
-self.core.backend_key().0
+self.core.read(|k|k.backend_key().0)
 }
 /// The warnings the server sent since the last call.
 pub fn take_notices(mut self)->List[pg.DbError]{
-self.core.take_notices()
+self.core.lock(|mut k|k.take_notices())
 }
 /// The notifications (`LISTEN`) that arrived since the last call; they are read with the answers of the next statements, or by `wait_notification`.
 pub fn take_notifications(mut self)->List[pg.Notification]{
-self.core.take_notifications()
+self.core.lock(|mut k|k.take_notifications())
 }
 /// Waits for a notification (after `LISTEN channel`): the first one that arrived or arrives. With a time limit (`Options.timeout`) it fails with `Net(Timeout)` and the connection stays open.
 pub fn wait_notification(mut self)->Res[pg.Notification,pg.Err]!net{
+self.enter()?
+defer self.leave()
 loop{
-let got=self.core.take_notifications()
-if got.len()>0{
-// The others stay for the next call.
-self.core.requeue(got.drop(1))
-return ok(got[0])
+// The first; the others stay for the next call.
+let got=self.core.lock(|mut k|{
+let all=k.take_notifications()
+if all.is_empty(){
+return none
 }
-if not self.live or self.core.is_dead(){
+k.requeue(all.drop(1))
+some(all[0])
+})
+match got{
+some(n)=>return ok(n)
+none=>{}
+}
+if not self.is_open(){
 return err(pg.Err.Closed)
 }
 match self.read_raw(){
 ok(data)=>{
 if data.len()==0{
-self.core.hangup()
-self.shut()
-return err(pg.Err.Closed)
+return err(self.lost(pg.Err.Closed))
 }
-self.core.feed(data)
+self.core.lock(|mut k|k.feed(data))
 }
-err(e)=>{
 // A wait that timed out lost nothing: the connection stays open.
-if e==pg.Err.Net(net.Err.Timeout){
-return err(e)
-}
-self.core.broke(e)
-self.shut()
-return err(e)
-}
+err(pg.Err.Net(net.Err.Timeout))=>return err(pg.Err.Net(net.Err.Timeout))
+err(e)=>return err(self.lost(e))
 }
 }
 }
 /// Asks the server (on a new connection, as the protocol has it) to cancel the statement this connection is running; call it from another task. The server does not answer; the running statement fails with `57014`.
 pub fn cancel(self)->Res[(),pg.Err]!net{
-let(pid,key)=self.core.backend_key()
+let(pid,key)=self.core.read(|k|k.backend_key())
 let sock=match net.connect_within(self.host,self.port,5000){
 ok(c)=>c.with_timeout(5000)
 err(e)=>return err(pg.Err.Net(e))
@@ -2922,15 +2888,25 @@ ok(_)=>ok(())
 err(e)=>err(pg.Err.Net(e))
 }
 }
-/// Says goodbye (Terminate) and closes the socket.
+/// Says goodbye (Terminate) and closes the socket, for every handle. An operation of another task that runs is cut off and fails.
 pub fn close(mut self)!net{
-if self.live{
-if not self.core.is_dead(){
-self.core.terminate()
-let bye=self.core.take()
+if self.live.load()==1 and self.busy.compare_exchange(0,1){
+// (the defers: a cancel here must not leave the handles of others waiting or refused)
+defer self.busy.store(0)
+defer self.cut()
+let bye=self.core.lock(|mut k|{
+if k.is_dead(){
+return Bytes.of([])
+}
+k.terminate()
+k.take()
+})
+if bye.len()>0{
 let _sent=self.write_raw(bye)
 }
 self.shut()
+return
 }
+self.shut()
 }
 }

@@ -1,0 +1,136 @@
+// Copies of a WebSocket are handles of one connection: whole messages from every handle, each message to one reader, and one close for all.
+use std.net
+use std.task
+use std.time
+use std.ws
+
+fn pair(l: net.Listener, frag: Int) -> (ws.Conn, ws.Conn) {
+    task.scope(|s| {
+        let server = s.spawn(|| ws.accept(l.accept().unwrap(), ws.options()).unwrap())
+        let c = ws.connect("ws://127.0.0.1:{l.port()}/x").unwrap()
+        (c.with_fragment_size(frag), server.join())
+    })
+}
+
+// The texts until the end.
+fn texts(from: ws.Conn) -> (List[Str], Str) {
+    var c = from
+    var out: List[Str] = []
+    loop {
+        match c.recv() {
+            ok(ws.Msg.Text(t)) => out.push(t)
+            ok(ws.Msg.Close(code, _why)) => return (out, "close {code}")
+            ok(_) => {}
+            err(e) => return (out, "{e}")
+        }
+    }
+}
+
+fn sent_with(c: ws.Conn, fails: Bool) -> Res[Int, Str] {
+    with d = c {
+        d.send_text("inside").unwrap()
+        if fails { return err("failed") }
+    }
+    ok(1)
+}
+
+fn main() {
+    let l = net.listen("127.0.0.1", 0).unwrap()
+    let (a1, b1) = pair(l, 0)
+    task.scope(|s| {
+        let got = s.spawn(|| texts(b1))
+        var a = a1
+        var old = a
+        a.send_text("one").unwrap()
+        old.send_text("two").unwrap()
+        a.send_text("three").unwrap()
+        old.close(1000, "").unwrap()
+        a.close(1000, "").unwrap()
+        print("after the close: {a.is_closed()} {a.send_text("x").is_err()} {old.recv().is_err()}")
+        print("{got.join()}")
+    })
+
+    // Several tasks send long messages in small frames, and two read.
+    let (a2, b2) = pair(l, 100)
+    let got = task.scope(|s| {
+        let rs = [s.spawn(|| texts(b2)), s.spawn(|| texts(b2))]
+        task.scope(|w| {
+            for t in 0..4 {
+                w.spawn(|| {
+                    var c = a2
+                    for i in 0..30 {
+                        c.send_text("{t} {i} " + "x".repeat(i * 40)).unwrap()
+                    }
+                })
+            }
+        })
+        var c = a2
+        c.close(1000, "").unwrap()
+        rs.map(|r| r.join())
+    })
+    let all = got[0].0 + got[1].0
+    var whole = 0
+    for t in 0..4 {
+        for i in 0..30 {
+            if all.contains("{t} {i} " + "x".repeat(i * 40)) { whole += 1 }
+        }
+    }
+    print("{all.len()} messages, {whole} whole")
+
+    // A cancelled reader leaves the connection to the next one.
+    let (a3, b3) = pair(l, 0)
+    task.scope(|s| {
+        let h = s.spawn(|| texts(b3))
+        task.sleep(20)
+        h.cancel()
+        let k = s.spawn(|| texts(b3))
+        var c = a3
+        c.send_text("still here").unwrap()
+        c.close(1000, "").unwrap()
+        print("{k.join()}")
+    })
+
+    // A cancelled writer that was blocked cut a frame short: the connection is over, and ends at once.
+    let (a4, b4) = pair(l, 0)
+    task.scope(|s| {
+        let h = s.spawn(|| {
+            var c = a4
+            loop {
+                if c.send_text("y".repeat(1000000)).is_err() { break }
+            }
+        })
+        task.sleep(300)
+        h.cancel()
+    })
+    var c4 = a4
+    let t0 = time.unix_millis()
+    print("after a cut write: {c4.is_closed()} {c4.send_text("z").is_err()}")
+    c4.close(1000, "").unwrap()
+    var d4 = b4
+    d4.abort()
+    print("at once: {time.unix_millis() - t0 < 3000}")
+
+    for fails in [false, true] {
+        let (a5, b5) = pair(l, 0)
+        task.scope(|s| {
+            let got = s.spawn(|| texts(b5))
+            let r = sent_with(a5, fails)
+            var c5 = a5
+            print("{r.is_ok()} {got.join()} {c5.send_text("x").is_err()}")
+        })
+    }
+
+    // A cancel inside the block closes the socket: the goodbye would have to wait.
+    let (a6, b6) = pair(l, 0)
+    task.scope(|s| {
+        let h = s.spawn(|| {
+            with d = a6 {
+                let _x = d.recv()
+            }
+        })
+        task.sleep(20)
+        h.cancel()
+    })
+    var c6 = a6
+    print("{texts(b6)} {c6.send_text("x").is_err()}")
+}
