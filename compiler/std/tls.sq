@@ -2345,6 +2345,30 @@ self.take(n)
 fn left(self)->Int{
 self.end-self.at
 }
+// Whether every field was there and nothing follows them.
+fn done(self)->Bool{
+self.ok and self.at==self.end
+}
+}
+// The one vector with a length of `size` bytes that `b` is, or `none` when it is cut short or something follows it.
+fn whole(b:Bytes,size:Int)->Opt[Bytes]{
+var r=tls.reader(b)
+let v=r.vec(size)
+if r.done(){some(v)}else{none}
+}
+// The numbers of 16 bits in the vector (a length of `size` bytes) that `b` is, or `none` when it is malformed or has none (each such list of a ClientHello has at least one).
+fn list16(b:Bytes,size:Int)->Opt[List[Int]]{
+let v=tls.whole(b,size)?
+if v.is_empty()or v.len()%2!=0{
+return none
+}
+var out:List[Int]=List.with_capacity(v.len()/2)
+var i=0
+while i<v.len(){
+out.push(v[i]*256+v[i+1])
+i+=2
+}
+some(out)
 }
 // The extensions of a message as (type, body), or `none` when malformed or repeated.
 fn extensions(data:Bytes)->Opt[List[(Int,Bytes)]]{
@@ -2632,16 +2656,19 @@ fn client_message(mut self,kind:Int,body:Bytes,msg:Bytes)->Res[(),tls.Err]{
 match(self.state,kind){
 (0,2)=>self.server_hello(body,msg)
 (1,8)=>{
-let exts=match tls.extensions(tls.reader(body).vec(2)){
+let exts=match tls.whole(body,2).and_then(|b|tls.extensions(b)){
 some(x)=>x
 none=>return self.bad(50,"EncryptedExtensions")
 }
 match tls.find_ext(exts,16){
 some(b)=>{
-var r=tls.reader(b)
-var names=tls.reader(r.vec(2))
-let p=names.vec(1).text().unwrap_or("")
-if not r.ok or not names.ok or not self.offer.contains(p){
+// A list of exactly one name (RFC 7301 3.1).
+let name=match tls.whole(b,2).and_then(|l|tls.whole(l,1)){
+some(x)=>x
+none=>return self.bad(50,"the application protocol of the server")
+}
+let p=name.text().unwrap_or("")
+if not self.offer.contains(p){
 return self.bad(47,"an application protocol not offered")
 }
 self.protocol=p
@@ -2654,7 +2681,12 @@ ok(())
 }
 (2,13)=>{
 var r=tls.reader(body)
-self.ask_context=r.vec(1)
+let context=r.vec(1)
+let exts=tls.extensions(r.vec(2))
+if not r.done()or exts.is_none(){
+return self.bad(50,"CertificateRequest")
+}
+self.ask_context=context
 self.asked=true
 self.add(msg)
 ok(())
@@ -2666,12 +2698,14 @@ var list=tls.reader(r.vec(3))
 var certs:List[Bytes]=[]
 while list.left()>0 and list.ok{
 certs.push(list.vec(3))
-let _exts=list.vec(2)
+if tls.extensions(list.vec(2)).is_none(){
+return self.bad(50,"Certificate")
+}
 if certs.len()>tls.MAX_CERTS{
 return self.bad(50,"a Certificate with more than {tls.MAX_CERTS} certificates")
 }
 }
-if not r.ok or not list.ok or certs.is_empty(){
+if not r.done()or not list.ok or certs.is_empty(){
 return self.bad(50,"Certificate")
 }
 self.certs=certs
@@ -2683,7 +2717,7 @@ ok(())
 var r=tls.reader(body)
 let scheme=r.int(2)
 let sig=r.vec(2)
-if not r.ok or r.left()!=0{
+if not r.done(){
 return self.bad(50,"CertificateVerify")
 }
 let leaf=match tls.parse_cert(self.certs[0]){
@@ -2783,7 +2817,7 @@ let exts=match tls.extensions(r.vec(2)){
 some(x)=>x
 none=>return self.bad(50,"ServerHello")
 }
-if not r.ok or r.left()!=0 or version!=0x0303 or compression!=0{
+if not r.done()or version!=0x0303 or compression!=0{
 return self.bad(50,"ServerHello")
 }
 if session!=self.session{
@@ -2813,9 +2847,23 @@ none=>return self.bad(109,"no key_share")
 var sr=tls.reader(share)
 let group=sr.int(2)
 if retry{
+// The group and nothing after it.
+if not sr.done(){
+return self.bad(50,"the key_share of a HelloRetryRequest")
+}
 // HelloRetryRequest: the group must be one the client listed and has not sent a share for (RFC 8446 4.2.8); hash the first hello into a message_hash, send the share of that group alone.
 if self.retried or not tls.groups_of(self.pq).contains(group)or self.offered(group){
 return self.bad(47,"a HelloRetryRequest for group {group}")
+}
+// The cookie is sent back as it came, its length in front: a vector that is not empty (RFC 8446 4.2.2).
+let cookie=match tls.find_ext(exts,44){
+some(c)=>{
+if tls.whole(c,2).unwrap_or(Bytes.of([])).is_empty(){
+return self.bad(50,"the cookie of a HelloRetryRequest")
+}
+c
+}
+none=>Bytes.of([])
 }
 self.retried=true
 let first=self.hash()
@@ -2824,10 +2872,6 @@ self.transcript.update(Bytes.join_all([Bytes.of([254,0,0,first.len()]),first]))
 self.transcript.update(msg)
 self.group=group
 self.sent=[group]
-let cookie=match tls.find_ext(exts,44){
-some(c)=>c
-none=>Bytes.of([])
-}
 let hello=tls.client_hello(self,[(group,self.own_share(group))],cookie)
 self.hello=hello
 self.transcript.update(hello)
@@ -2838,7 +2882,11 @@ self.out.push(Bytes.join_all([tls.unhex("160303"),tls.u16(hello.len()),hello]))
 return ok(())
 }
 let key=sr.vec(2)
-if not sr.ok or not self.offered(group){
+// One share, whole, and nothing after it.
+if not sr.done(){
+return self.bad(50,"the key_share of a ServerHello")
+}
+if not self.offered(group){
 return self.bad(47,"a key share of group {group}")
 }
 self.group=group
@@ -2947,24 +2995,20 @@ let exts=match tls.extensions(r.vec(2)){
 some(x)=>x
 none=>return self.bad(50,"ClientHello")
 }
-if not r.ok or r.left()!=0{
+if not r.done()or suites.len()%2!=0{
 return self.bad(50,"ClientHello")
 }
 if session.len()>32 or compression!=Bytes.of([0]){
 return self.bad(47,"a ClientHello with a session id over 32 bytes or compression")
 }
-let versions=tls.find_ext(exts,43).unwrap_or(Bytes.of([]))
-var vr=tls.reader(versions)
-let vlist=vr.vec(1)
-var tls13=false
-var i=0
-while i+1<vlist.len(){
-if vlist[i]==3 and vlist[i+1]==4{
-tls13=true
+let versions:List[Int]=match tls.find_ext(exts,43){
+some(b)=>match tls.list16(b,1){
+some(l)=>l
+none=>return self.bad(50,"the supported_versions of a ClientHello")
 }
-i+=2
+none=>[]
 }
-if not tls13{
+if not versions.contains(0x0304){
 return self.bad(70,"a client without TLS 1.3")
 }
 // The client's first suite the server has.
@@ -2986,40 +3030,34 @@ return self.bad(47,"a second ClientHello with another cipher suite")
 return self.bad(40,"no cipher suite in common")
 }
 let algs=match tls.find_ext(exts,13){
-some(a)=>a
+some(a)=>match tls.list16(a,2){
+some(l)=>l
+none=>return self.bad(50,"the signature_algorithms of a ClientHello")
+}
 none=>return self.bad(109,"a ClientHello without signature_algorithms")
 }
-var ar=tls.reader(tls.reader(algs).vec(2))
-var has_ecdsa=false
-while ar.left()>0 and ar.ok{
-if ar.int(2)==0x0403{
-has_ecdsa=true
-}
-}
-if not ar.ok or not has_ecdsa{
+if not algs.contains(0x0403){
 return self.bad(40,"a client without ecdsa_secp256r1_sha256")
 }
 // The groups the client lists, and the shares it sent (RFC 8446 4.2.7, 4.2.8): the group of the key exchange is the first of ours (the hybrid group, then X25519, then P-256, as the mode allows) that
 // has a share; with no share of a group we take but a listing of one, a HelloRetryRequest asks for it (RFC 8446 4.1.4).
-var listed:List[Int]=[]
-let groups_ext=tls.find_ext(exts,10)
-match groups_ext{
-some(b)=>{
-var gr=tls.reader(tls.reader(b).vec(2))
-while gr.left()>0 and gr.ok{
-listed.push(gr.int(2))
-}
-if not gr.ok{
-return self.bad(50,"the supported_groups of a ClientHello")
-}
-}
-none=>{}
-}
+// Neither extension comes without the other (RFC 8446 9.2), and a share is of a group that is listed (4.2.8).
 let shares_ext=match tls.find_ext(exts,51){
 some(s)=>s
 none=>return self.bad(109,"a ClientHello without key_share")
 }
-var sr=tls.reader(tls.reader(shares_ext).vec(2))
+let groups_ext=match tls.find_ext(exts,10){
+some(b)=>b
+none=>return self.bad(109,"a ClientHello without supported_groups")
+}
+let listed=match tls.list16(groups_ext,2){
+some(l)=>l
+none=>return self.bad(50,"the supported_groups of a ClientHello")
+}
+var sr=match tls.whole(shares_ext,2){
+some(b)=>tls.reader(b)
+none=>return self.bad(50,"the key_share of a ClientHello")
+}
 var shares:List[(Int,Bytes)]=[]
 while sr.left()>0 and sr.ok{
 let g=sr.int(2)
@@ -3036,7 +3074,12 @@ shares.push((g,kx))
 if not sr.ok{
 return self.bad(50,"the key_share of a ClientHello")
 }
-let core=Bytes.join_all([random,tls.vec8(session),tls.vec16(suites),groups_ext.unwrap_or(Bytes.of([]))])
+for(g,_k)in shares{
+if not listed.contains(g){
+return self.bad(47,"a ClientHello with a key share of group {g}, which it does not list")
+}
+}
+let core=Bytes.join_all([random,tls.vec8(session),tls.vec16(suites),groups_ext])
 if self.retried{
 if core!=self.hello{
 return self.bad(47,"a second ClientHello that changes more than the key share")
@@ -3114,10 +3157,17 @@ self.kem_seed=Bytes.of([])
 // ALPN: the server's first protocol the client offers.
 match tls.find_ext(exts,16){
 some(b)=>{
-var pr=tls.reader(tls.reader(b).vec(2))
+var pr=tls.reader(tls.whole(b,2).unwrap_or(Bytes.of([])))
 var theirs_p:List[Str]=[]
-while pr.left()>0 and pr.ok{
-theirs_p.push(pr.vec(1).text().unwrap_or(""))
+// One name or more, none of them empty (RFC 7301 3.1); one that is not UTF-8 is a name we do not have.
+var good=pr.left()>0
+while good and pr.left()>0{
+let name=pr.vec(1)
+good=pr.ok and not name.is_empty()
+theirs_p.push(name.text().unwrap_or(""))
+}
+if not good{
+return self.bad(50,"the application protocols of a ClientHello")
 }
 for p in self.offer{
 if self.protocol==""and theirs_p.contains(p){
