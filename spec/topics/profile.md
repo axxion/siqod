@@ -13,7 +13,7 @@ siq profile --allocs app.sq        # also count allocations and bytes, and charg
 siq profile --budget 16.7 game.sq  # the frame budget in ms for the frame-time report
 ```
 
-Options before the program belong to `siq profile`; everything after the program name goes to the program (`siq profile --json game.sq --level 3`).
+Options before the program belong to `siq profile`; everything after the program name goes to the program (`siq profile --json game.sq --level 3`), without the first `--`. `--ceiling` is refused here (it belongs to `siq run` and `siq test`); a program that takes such an option gets it after `--`.
 
 ## Reading the report
 
