@@ -9,11 +9,11 @@ Details and the reason for each rule are in [docs/design.md](docs/design.md). Th
 - **The signature is the contract.** Types, errors and effects (`!fs`, `!net`, `!async`, ...) are visible without reading the body.
 - **One way to write things.** No null, no exceptions, no macros, no overloading, no implicit conversions. Naming conventions are enforced by the compiler.
 - **Memory safety without a garbage collector or lifetimes.** Mutable value semantics; the compiler inserts reference counting and removes most of it (borrowed parameters, copy-on-write, in-place update at count 1).
-- **Deterministic.** The same sources, flags and compiler give the same bytes on every host. The interpreter, native executables and wasm are tested against each other; floating-point operations use fixed in-tree algorithms (no system libm, no fused multiply-add), so they give the same bits on every target.
+- **Deterministic.** The same sources, flags and compiler give the same bytes on every host. The interpreter, native executables and wasm are tested against each other; floating-point operations use fixed in-tree algorithms (no system libm, no multiply-add fused unless the program asks for it), so they give the same bits on every target.
 - **Diagnostics are patches.** Every error has a stable code, an exact span and, where possible, a fix that can be applied mechanically (`siq fix`).
 - **Capabilities.** Packages declare the effects they may use; a dependency that reaches for more fails the build.
 
-A non-exhaustive `match`, as reported by `siq check --json`:
+A non-exhaustive `match`, as reported by `siq check --json` (abridged):
 
 ```json
 {
@@ -30,13 +30,13 @@ A non-exhaustive `match`, as reported by `siq check --json`:
 
 Siqod is under active development and has not had a stable release; the language and the library can still change. What exists today:
 
-- **The compiler is written in Siqod** (`selfhost/`) and builds itself; stage 2 and stage 3 must be the same bytes. The Rust compiler it started from is frozen in `bootstrap/rust/` as a seed of last resort.
-- **Targets** (`siq build --target ...`): `windows`, `windows-arm64`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` (Apple Silicon), `android-arm64`, `android-x64`, `android` (an APK with both), `ios-sim`, `ios-arm64`, `wasm` (WASI preview 1), `freestanding` and `freestanding-riscv64` (a QEMU `virt` kernel). See [spec/topics/targets.md](spec/topics/targets.md). How far each is verified is in "Verified on" below.
-- **Standard library** (`compiler/std`, inside the executable): collections, strings and Unicode (normalisation, segmentation, case folding), numbers (`BigInt`, `Decimal`, `std.math`), dates and time zones, JSON, TOML, CBOR, CSV, regular expressions, hashing and cryptography, compression (`zstd`, deflate), PNG, JPEG and glTF models, texture compression (BC1, BC5 and BC7 encoders and decoders), Ogg Vorbis, files and processes, a C header reader (`siq bind`), tasks and channels with structured concurrency, TCP, UDP, TLS, HTTP/1.1, HTTP/2 and WebSocket, a SQLite file reader in Siqod, and for graphics and games a software renderer (`std.gfx`) and a software and a Vulkan `std.gpu`, windows and input, audio, sprites, animation and a deterministic simulation and netplay kit; a UI toolkit (`std.ui`) is not there yet. Each module with a topic sheet is listed by `siq topic list`.
-- **Tools**, all subcommands of `siq`: `run` (interpreter), `build`, `check`, `fmt`, `fix`, `test` (tests and property tests), `fuzz` (coverage-guided, with crash minimisation), `ctx`, `api` and `query` (signatures and types for a model), `explain`, `new`, `lock` and `semver` (packages and lock files), `migrate` (editions), `bind` (a C header into declarations), `lsp` (language server) and `mcp` (a Model Context Protocol server). `siq help` lists them.
-- **Tests**: the suite is in `compiler/tests` (about 90 Rust test files that drive the built compiler). Documentation examples are checked by the suite, and `corpus/` holds 142 programs with their expected output.
+- **The compiler is written in Siqod** (`selfhost/`) and builds itself; stage 2 and stage 3 must be the same bytes.
+- **Targets** (`siq build --target ...`): `windows`, `windows-arm64`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` (Apple Silicon), `android-arm64`, `android-x64`, `android` (an APK with both), `ios-sim`, `ios-arm64`, `wasm` (WASI preview 1), `freestanding` and `freestanding-riscv64` (a QEMU `virt` kernel), `uefi-x86_64` (a UEFI application) and `x86_64-none` (a program for your own kernel). See [spec/topics/targets.md](spec/topics/targets.md). How far each is verified is in "Verified on" below.
+- **Standard library** (`compiler/std`, inside the executable): collections, strings and Unicode (normalisation, segmentation, case folding), numbers (`BigInt`, `Decimal`, `std.math`), dates and time zones, JSON, TOML, CBOR, CSV, regular expressions, hashing and cryptography (with the post-quantum ML-KEM, ML-DSA and SLH-DSA), compression (`zstd`, deflate), PNG, JPEG and glTF models, texture compression (BC1, BC5 and BC7 encoders and decoders), Ogg Vorbis, files and processes, a C header reader (`siq bind`), tasks and channels with structured concurrency, TCP, UDP, TLS, HTTP/1.1, HTTP/2 and WebSocket, SQLite files (read and written) and a PostgreSQL client, both in Siqod, tensors and quantised model files (GGUF, safetensors), and for graphics and games a software renderer (`std.gfx`) and a software and a Vulkan `std.gpu`, windows and input, audio, sprites, animation and a deterministic simulation and netplay kit; a UI toolkit (`std.ui`: layout, widgets, text fields, light, dark and high-contrast themes) that draws and is tested, but is not yet connected to a system window. Each module with a topic sheet is listed by `siq topic list`.
+- **Tools**, all subcommands of `siq`: `run` (interpreter), `build`, `check`, `fmt`, `fix`, `test` (tests and property tests), `fuzz` (coverage-guided, with crash minimisation), `ctx`, `api` and `query` (signatures and types for a model), `rename`, `explain`, `bench` and `profile`, `new`, `add`, `lock` and `semver` (packages and lock files), `audit` and `sbom` (dependencies), `migrate` (editions), `bind` (a C header into declarations), `lsp` (language server) and `mcp` (a Model Context Protocol server). `siq help` lists them.
+- **Tests**: the suite in `compiler/tests` drives the built compiler. Documentation examples are checked by the suite, and `corpus/` holds 142 programs with their expected output.
 
-Not done, or not claimed: a package registry and a stable language version.
+Not done, or not claimed: a public package registry (today a registry is a directory that `siq pkg publish` writes and `siq add` reads) and a stable language version.
 
 ### Verified on
 
@@ -83,7 +83,7 @@ Cargo only runs the tests. They build the compiler from `selfhost/` with `bin/si
 
 ## For agents
 
-Models that have never seen Siqod learn it in layers: `siq topic` prints the core in about 1,300 tokens, then topic sheets (`siq topic collections`); [llms.txt](llms.txt) points at them and at `corpus/`. A model uses the compiler as a tool through `siq mcp`, a Model Context Protocol server over standard input and output or Streamable HTTP. Its tools are `check`, `fix`, `ctx`, `api`, `query`, `explain`, `topic`, `run`, `test`, `fmt` and `build`; long output is cut at `max_chars` (default 8,000) with the `offset` that continues. Programs may be given as `path` or as `source` text.
+Models that have never seen Siqod learn it in layers: `siq topic` prints the core in about 1,500 tokens, then topic sheets (`siq topic collections`); [llms.txt](llms.txt) points at them and at `corpus/`. A model uses the compiler as a tool through `siq mcp`, a Model Context Protocol server over standard input and output or Streamable HTTP. Its tools are `check`, `fix`, `ctx`, `api`, `query`, `rename`, `explain`, `topic`, `run`, `test`, `fmt` and `build`; long output is cut at `max_chars` (default 8,000) with the `offset` that continues. Programs may be given as `path` or as `source` text.
 
 To use it from an MCP client, register the command (`.mcp.json` or the client's own settings):
 
