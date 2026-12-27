@@ -71,6 +71,14 @@ const TRAPS: &[(u32, &str)] = &[
     (17, "integer overflow: does not fit in Int"),
     (18, "integer overflow: does not fit in Int"),
     (19, "fp.round_exact: the exponent is within 2^30 of zero, not -9223372036854775808"),
+    (20, "mlkem.ntt: 3329 is not in 0..3328"),
+    (21, "mlkem.ntt: -1 is not in 0..3328"),
+    (22, "mlkem.inv_ntt: 4095 is not in 0..3328"),
+    (23, "mlkem.mul_ntt: 3329 is not in 0..3328"),
+    (24, "mlkem.mul_ntt: 9223372036854775807 is not in 0..3328"),
+    (25, "mlkem.byte_encode: 3329 is not in 0..3328"),
+    (26, "mlkem.byte_encode: 16 is not in 0..15"),
+    (27, "mlkem.byte_encode: -1 is not in 0..1"),
 ];
 
 fn first_error(stderr: &str) -> String {
