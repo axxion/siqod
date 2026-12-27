@@ -61,15 +61,38 @@ sum
 | `size_t`, `ssize_t`, `ptrdiff_t`, `intptr_t`, `int32_t`, `bool`, `_Bool` | `U64`, `I64`, `I64`, `I64`, `I32`, `Bool` (the names of `stdint.h`, `stddef.h`, `stdbool.h` are known) |
 | `float`, `double` | `F32`, `F64` |
 | `T *`, `T a[]` parameter | `Ptr[T]` |
-| `void *`, `char *`, `FILE *`, a function pointer | `Ptr[U8]` |
+| `void *`, `char *`, `FILE *` | `Ptr[U8]` |
+| a function pointer `R (*)(A, B)` | `Ptr[\|A,B\|->R]`; `Ptr[U8]` if variadic, `()` (parameters left open) or a type that cannot be passed by value |
 | `T a[N]` member; `T a[M][N]` | `Array[T,N]`; `Array[T,M*N]` (noted) |
 | `struct s { .. }`, `typedef struct { .. } s` | `@layout(c) pub struct S`, members in order; `@packed` for `packed` and `#pragma pack(1)` |
-| `struct s;` (incomplete), `typedef struct s *h` | `pub type S=U8`, `pub type H=Ptr[S]` |
+| `struct s;` (incomplete), `typedef struct s *h` | `@layout(c) pub struct S{}` (an opaque type of its own), `pub type H=Ptr[S]` |
 | `union u { .. }` | a struct with `raw: Array[U32,n]` of the union's size and alignment (`siq topic ffi`: `F32.bits()`) |
 | `enum e { A, B = 4 }` | `pub type E=I32`, `pub const A:I32=0`, `pub const B:I32=4` |
-| `typedef int (*cb)(int)` | `pub type Cb=Ptr[U8]` and `@fnptr pub fn call_cb(f:Ptr[U8],a0:I32)->I32` (a callback is an `@export(c)` function, `Ptr.of(f)`) |
+| `typedef int (*cb)(int)` | `pub type Cb=Ptr[\|I32\|->I32]` and `@fnptr pub fn call_cb(f:Ptr[\|I32\|->I32],a0:I32)->I32` |
 | `int f(int, ...)` | `pub fn f(a0:I32,...)->I32` |
 | `#define N 3`, `(1<<4)`, `0xFFu`, `'a'`, `1.5`, `"text"` | `pub const N:I32=3` (the type C gives it: `U32`, `I64`, ...), `Float` or `F32`, `Str` |
+
+Pointers are typed, so mixing them is `E0400`: each opaque struct is a type of its own (a `Ptr[U8]` or another handle is not taken for it). A callback is an `@export(c)` function, `Ptr.of(f)`, and `f` must have the parameters and result of the pointer it is passed as; a `Ptr[U8]` there (C's `void *`) may be declared as any `Ptr[T]`. `Ptr.null()` fits every pointer. An address that arrives as another pointer (`lib.symbol`, a `void *`) is converted on purpose: `Ptr.from_addr(p.addr())`.
+
+```siqod
+@layout(c)
+pub struct Db{}
+extern"c"{
+pub fn db_visit(db:Ptr[Db],f:Ptr[|Ptr[U8],I32|->I32],arg:Ptr[U8])->I32
+}
+@export(c)
+fn count(total:Ptr[I64],n:I32)->I32!unsafe{
+unsafe{
+total.write(total.read()+n.to[Int]())
+}
+0
+}
+pub fn visit(db:Ptr[Db],total:Ptr[I64])->I32!ffi!unsafe{
+unsafe{
+db_visit(db,Ptr.of(count),Ptr.from_addr(total.addr()))
+}
+}
+```
 
 Names: types are `PascalCase` of the C name (`z_stream` is `ZStream`), constants `SCREAMING_CASE`, members and parameters `snake_case` (a keyword gets a `_`: `type_`). A function whose name is a Siqod keyword or a module (`abs`, `log`, `time`, `type`) is declared as `name_c` with `@symbol("name")`. Two C names that become one are not both written (a note says which). An unnamed parameter is `a0`, `a1`; `f()` is taken as no parameters (noted).
 

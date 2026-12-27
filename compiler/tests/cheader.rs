@@ -251,3 +251,40 @@ fn runtime() -> Option<Vec<String>> {
     }
     None
 }
+
+/// Handles of different incomplete structs and `Ptr[U8]` are not mixed, and `Ptr.of(f)` passed as a callback needs `f` to have the
+/// callback's signature (a `void *` of it, `Ptr[U8]`, takes any pointer).
+#[test]
+fn handles_and_callbacks_of_the_bindings_are_type_checked() {
+    let scratch = common::scratch("cheader-typed");
+    let header = "typedef struct db db;\ntypedef struct stmt stmt;\ntypedef int (*row_fn)(void *user, int n);\nint db_close(db *d);\nint db_exec(db *d, row_fn row, void *user);\nvoid db_hook(void (*done)(stmt *s));\n";
+    std::fs::write(scratch.join("db.h"), header).unwrap();
+    let o = common::siq_in(&scratch, &["bind", "db.h", "--os", "linux"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let bindings = o.stdout;
+    let callbacks = "@export(c)\nfn row(total:Ptr[I64],n:I32)->I32!unsafe{\nunsafe{\ntotal.write(n.to[Int]())\n}\n0\n}\n@export(c)\nfn wrong_param(user:Ptr[U8],n:I64)->I32{\n0\n}\n@export(c)\nfn wrong_arity(user:Ptr[U8])->I32{\n0\n}\n@export(c)\nfn wrong_result(user:Ptr[U8],n:I32){\n}\n@export(c)\nfn done(s:Ptr[Stmt]){\n}\n@export(c)\nfn done_db(d:Ptr[Db]){\n}\n";
+    let check = |name: &str, body: &str| {
+        let src = format!("{bindings}{callbacks}fn use_it(d:Ptr[Db],s:Ptr[Stmt],raw:Ptr[U8])!ffi!unsafe{{\nunsafe{{\n{body}\n}}\n}}\nfn main(){{\n}}\n");
+        let file = scratch.join(format!("{name}.sq"));
+        std::fs::write(&file, src).unwrap();
+        common::siq_in(&scratch, &["check", &file.to_string_lossy()])
+    };
+    let good = "let _a=db_close(d)\nlet _b=db_exec(d,Ptr.of(row),raw)\ndb_hook(Ptr.of(done))\nlet cb:RowFn=Ptr.of(row)\nlet _c=call_row_fn(cb,raw,1)\nlet _d=db_exec(d,Ptr.null(),raw)\nlet _e=db_close(Ptr.from_addr(raw.addr()))\nlet _f=s";
+    let o = check("good", good);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    for (name, body) in [
+        ("handle", "let _a=db_close(s)"),
+        ("raw", "let _a=db_close(raw)"),
+        ("data_as_callback", "let _a=db_exec(d,raw,raw)"),
+        ("param", "let _a=db_exec(d,Ptr.of(wrong_param),raw)"),
+        ("arity", "let _a=db_exec(d,Ptr.of(wrong_arity),raw)"),
+        ("result", "let _a=db_exec(d,Ptr.of(wrong_result),raw)"),
+        ("through_let", "let p=Ptr.of(wrong_param)\nlet _a=call_row_fn(p,raw,1)"),
+        ("through_pointer", "let t:Ptr[RowFn]=Ptr.alloc(1)\nt.write(Ptr.of(wrong_arity))"),
+        ("handle_in_callback", "db_hook(Ptr.of(done_db))"),
+    ] {
+        let o = check(name, body);
+        let text = format!("{}{}", o.stdout, o.stderr);
+        assert!(o.status != 0 && text.contains("E0400"), "{name}: {text}");
+    }
+}
