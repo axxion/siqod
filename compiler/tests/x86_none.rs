@@ -259,6 +259,9 @@ fn what_an_image_without_an_operating_system_cannot_have_is_refused() {
     assert!(e.contains("E0218") && e.contains("@interrupt"), "{e}");
     let e = refused("use std.x86\n\n@naked\nfn e() !ring0 !unsafe !noalloc !nopanic {\nunsafe {\nasm(\"ret\")\n}\n}\n\nfn main() {\n}\n");
     assert!(e.contains("E0218") && e.contains("@naked"), "{e}");
+    // Nor is there a C library that calls back.
+    let e = refused("@export(c)\nfn cb(x: Int) -> Int {\nx + 1\n}\n\nfn main() !unsafe {\nlet p = unsafe { Ptr.of(cb) }\nio.print(\"{p.is_null()}\")\n}\n");
+    assert!(e.contains("E0218") && e.contains("x86_64-none") && e.contains("Ptr.of"), "{e}");
     // The plain program builds, with `proc.exit`, the console, text, lists, maps.
     let ok = "use std.proc\n\nfn main() {\nlet m: Map[Str, Int] = Map.new()\nlet xs = [3, 1, 2]\nio.print(\"{xs.len()} {m.len()}\")\nproc.exit(2)\n}\n";
     assert_eq!(refused(ok), "");
@@ -502,4 +505,56 @@ fn the_image_of_a_lean_ui_program_stays_under_its_budget() {
         assert!(n <= NOTEPAD_LIMIT, "os/user/ui_notepad is {n} bytes, over the budget of {NOTEPAD_LIMIT} (the loader's limit is 1,048,576); the biggest functions: {biggest:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The sections of an image: name, type, address, offset, size.
+fn sections(b: &[u8]) -> Vec<(String, u32, u64, u64, u64)> {
+    let (at, n, names) = (u64_at(b, 40) as usize, u16_at(b, 60) as usize, u16_at(b, 62) as usize);
+    let head = |k: usize| at + 64 * k;
+    let strings = u64_at(b, head(names) + 24) as usize;
+    (0..n)
+        .map(|k| {
+            let h = head(k);
+            let name = strings + u32_at(b, h) as usize;
+            let end = b[name..].iter().position(|&c| c == 0).unwrap();
+            (String::from_utf8_lossy(&b[name..name + end]).into_owned(), u32_at(b, h + 4), u64_at(b, h + 16), u64_at(b, h + 24), u64_at(b, h + 32))
+        })
+        .collect()
+}
+
+#[test]
+fn the_sections_of_g_say_where_the_code_is_at_every_base() {
+    for (flags, base) in [(&["-g"][..], 0x400000u64), (&["-g", "--base", "0x800000"][..], 0x800000)] {
+        let img = build(HELLO, flags).expect("builds");
+        let e = parse(&img).unwrap();
+        validate(&img, &e).unwrap();
+        let code = e.segs.iter().find(|s| s.kind == 1 && s.flags == 5).unwrap();
+        assert_eq!(code.vaddr, base);
+        let all = sections(&img);
+        for s in &all {
+            assert!(s.3 + s.4 <= img.len() as u64, "{} ends outside the file: {s:x?}", s.0);
+        }
+        let text = all.iter().find(|s| s.0 == ".text").unwrap();
+        assert_eq!(text.2 - code.vaddr, text.3 - code.offset, "the address and the offset of .text name one byte");
+        assert!(text.2 >= base && text.2 + text.4 <= base + code.filesz, ".text is outside its segment: {text:x?}");
+        // Every function lies in `.text`, and one of them holds the entry.
+        let syms = all.iter().find(|s| s.0 == ".symtab").unwrap();
+        let funcs: Vec<(u64, u64)> = (1..syms.4 / 24).map(|k| (syms.3 + 24 * k) as usize).map(|at| (u64_at(&img, at + 8), u64_at(&img, at + 16))).collect();
+        assert!(!funcs.is_empty() && funcs.iter().all(|f| f.0 >= text.2 && f.0 + f.1 <= text.2 + text.4), "{base:x}: {funcs:x?}");
+        // The compile unit of `.debug_info` begins where the code does: DW_AT_low_pc, after the header (11), the abbreviation, two strings and a language.
+        let info = all.iter().find(|s| s.0 == ".debug_info").unwrap().3 as usize;
+        assert_eq!(u64_at(&img, info + 11 + 1 + 4 + 2 + 4), text.2, "{base:x}");
+    }
+}
+
+/// The unwind information of an image without an operating system is that of its processor: the column of the return address in `.debug_frame` (the
+/// CIE: length, id, version, augmentation, the two factors, then the column) is `ra` (1) for RISC-V and the one of `rip` (16) for x86-64.
+#[test]
+fn the_debug_frames_are_those_of_the_processor() {
+    for (target, column) in [("freestanding-riscv64", 1u8), ("freestanding", 16), ("x86_64-none", 16)] {
+        let img = common::build_target_with("t.sq", HELLO, target, &["-g"]).unwrap().unwrap_or_else(|e| panic!("{target}: {e:?}"));
+        let frame = sections(&img).into_iter().find(|s| s.0 == ".debug_frame").unwrap_or_else(|| panic!("{target}: no .debug_frame")).3 as usize;
+        assert_eq!((img[frame + 8], img[frame + 9]), (1, 0), "{target}: version 1, no augmentation");
+        assert_eq!(img[frame + 12], column, "{target}");
+    }
 }

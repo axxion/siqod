@@ -97,10 +97,8 @@ fn build_in(compiler: &Path, program: &str, label: &str, flags: &[&str], hostile
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(root().join("compiler/tests/repro").join(format!("{program}.sq")), dir.join("p.sq")).unwrap();
     let mut cmd = Command::new(compiler);
-    // The debug information (`-g`) names the source as it was given on the command line, so a build with `-g` is the same everywhere only for a
-    // relative name; without `-g` the place of the source is in no byte, and the worst case gives it as an absolute path.
-    let debug_info = args_of(label, flags).iter().any(|a| a == "-g");
-    let source = if hostile && !debug_info { dir.join("p.sq") } else { PathBuf::from("p.sq") };
+    // The place of the source is in no byte, with `-g` neither (`package.debug_name`), so the worst case gives it as an absolute path.
+    let source = if hostile { dir.join("p.sq") } else { PathBuf::from("p.sq") };
     if hostile {
         let other = base.join("other-home");
         std::fs::create_dir_all(&other).unwrap();
@@ -428,4 +426,38 @@ fn a_compiler_built_twice_keeps_the_first_file() {
     assert_eq!(std::fs::read_to_string(&to).unwrap(), "first");
     assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(), made);
     assert!(!first.exists() && !second.exists());
+}
+
+/// `-g` names the sources from the root of their package, whichever way the package was named on the command line and wherever it is.
+#[test]
+fn debug_information_does_not_say_where_a_package_is() {
+    let base = scratch("repro-package-g");
+    let make = |place: &str| -> PathBuf {
+        let root = base.join(place);
+        std::fs::create_dir_all(root.join("src/util")).unwrap();
+        std::fs::write(root.join("siq.toml"), "[package]\nname = \"prog\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+        std::fs::write(root.join("src/main.sq"), "use pkg.util.a\nfn main() {\n    print(a.f(3))\n}\n").unwrap();
+        std::fs::write(root.join("src/util/a.sq"), "pub fn f(x: Int) -> Int {\n    x + 1\n}\n").unwrap();
+        root
+    };
+    let (near, far) = (make("p"), make("another-place/deeper/p"));
+    let build = |cwd: &Path, what: &str, target: &str| -> Vec<u8> {
+        let out = base.join("out.bin");
+        let mut cmd = Command::new(siq());
+        cmd.current_dir(cwd).args(["build", what, "--target", target, "-g", "-o"]).arg(&out);
+        let o = run_limited(cmd, 300);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        let mut all = std::fs::read(&out).unwrap();
+        if target == "windows" {
+            all.extend(std::fs::read(out.with_extension("pdb")).unwrap());
+        }
+        all
+    };
+    for target in ["linux", "windows", "macos"] {
+        let want = build(&near, ".", target);
+        assert!(want.windows(11).any(|w| w == b"src/main.sq"), "{target}: the source is not named");
+        for (cwd, what) in [(&base, near.to_string_lossy().into_owned()), (&base, far.to_string_lossy().into_owned()), (&far, far.join("src/main.sq").to_string_lossy().into_owned())] {
+            assert!(build(cwd, &what, target) == want, "{target}: {what} gives other bytes");
+        }
+    }
 }

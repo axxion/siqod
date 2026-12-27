@@ -210,3 +210,44 @@ fn the_image_is_the_same_bytes_every_time() {
     let src = "fn main(){\nio.print(\"hi\")\n}\n";
     assert_eq!(build(src, false), build(src, false));
 }
+
+/// The numbers of the system calls in code: `mov eax, NUMBER` before `syscall`; -1 for one with another instruction before it.
+fn system_calls(code: &[u8]) -> Vec<i64> {
+    let at = |k: usize| code[k..k + 2] == [0x0F, 0x05];
+    (5..code.len() - 1).filter(|&k| at(k)).map(|k| if code[k - 5] == 0xB8 { u32::from_le_bytes(code[k - 4..k].try_into().unwrap()) as i64 } else { -1 }).collect()
+}
+
+/// A value behind a lock, which on a system waits with a system call.
+const SHARED: &str = "fn main() {\nlet sh = Shared.new(0)\nfor i in 0..5 {\nsh.update(|x| x + i)\n}\nio.print(\"{sh.read(|x| x)}\")\n}\n";
+
+#[test]
+fn shared_values_need_no_system_where_there_is_none() {
+    // The firmware has no system calls at all, the kernel of `x86_64-none` has its own write (10) and exit (0), and the bare machine none.
+    let image = build(SHARED, false);
+    assert_eq!(system_calls(&image), Vec::<i64>::new(), "uefi-x86_64");
+    assert_eq!(boot(&image), (0, "10\r\n".to_string(), String::new()));
+    let user = common::build_target("t.sq", SHARED, "x86_64-none", false).unwrap().unwrap();
+    assert!(system_calls(&user).iter().all(|n| [-1, 0, 10].contains(n)), "x86_64-none: {:?}", system_calls(&user));
+    let plain = common::build_target("t.sq", "fn main() {\nio.print(\"x\")\n}\n", "x86_64-none", false).unwrap().unwrap();
+    assert_eq!(system_calls(&user).len(), system_calls(&plain).len(), "the lock adds no system call");
+    let bare = common::build_target("t.sq", SHARED, "freestanding", false).unwrap().unwrap();
+    assert_eq!(system_calls(&bare), Vec::<i64>::new(), "freestanding");
+}
+
+#[test]
+fn an_arena_that_the_headers_cannot_say_is_refused() {
+    let image = |n: &str, target: &str| common::build_target("t.sq", &format!("@arena({n})\nfn main() {{\nio.print(\"hi\")\n}}\n"), target, false).unwrap();
+    // The fields of a PE image are 32 bits wide.
+    for n in ["4294950912", "4294967296", "140737488355328"] {
+        let e = image(n, "uefi-x86_64").unwrap_err().join("\n");
+        assert!(e.contains("smaller than 4 GiB") && e.contains("@arena"), "{n}: {e}");
+    }
+    assert!(image("1073741824", "uefi-x86_64").is_ok());
+    // And no target adds to a size that no address space has.
+    for target in ["uefi-x86_64", "x86_64-none", "freestanding", "freestanding-riscv64"] {
+        for n in ["9223372036854775807", "9223372036854771711"] {
+            let e = image(n, target).unwrap_err().join("\n");
+            assert!(e.contains("does not fit in the address space") && !e.contains("overflow"), "{target} {n}: {e}");
+        }
+    }
+}
