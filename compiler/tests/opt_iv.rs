@@ -199,3 +199,44 @@ fn ivmut_is_refused_without_env_and_caught_by_i8_sweep() {
     let got = lf(&String::from_utf8_lossy(&out.stdout));
     assert_ne!(got, lf(&base), "ivmut must be caught by exhaustive I8 sweep");
 }
+
+/// `--opt=all` and `--opt=all,iv` of the interpreter: status, output and error output are the same; gives the output.
+fn same_with_iv(name: &str, src: &str) -> (i32, String, String) {
+    let dir = common::program("t.sq", src);
+    let interpreted = std::ffi::OsStr::new("1");
+    let off = common::siq_in_env(&dir, &["run", "--opt=all", "t.sq"], "SIQ_RUN_INTERPRETER", interpreted);
+    let on = common::siq_in_env(&dir, &["run", "--opt=all,iv", "t.sq"], "SIQ_RUN_INTERPRETER", interpreted);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((off.status, lf(&off.stdout), lf(&off.stderr)), (on.status, lf(&on.stdout), lf(&on.stderr)), "{name}");
+    (on.status, lf(&on.stdout), lf(&on.stderr))
+}
+
+#[test]
+fn a_threaded_backedge_skips_no_effect_and_no_trap() {
+    // The step after an odd number is even, so the test of the next round is known; what else that round does is not to be skipped with it.
+    let printed = "fn f(start: Int) -> Int {\n    var n = start\n    var steps = 0\n    while n != 1 {\n        print(n)\n        n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }\n        steps += 1\n    }\n    steps\n}\nfn main() { print(\"steps={f(3)}\") }\n";
+    let (status, out, _) = same_with_iv("print", printed);
+    assert_eq!((status, out.as_str()), (0, "3\n10\n5\n16\n8\n4\n2\nsteps=7\n"));
+    let trap = "fn f(start: Int, k: Int) -> Int {\n    var n = start\n    var steps = 0\n    while n != 1 {\n        let _q = 100 / (n - k)\n        n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }\n        steps += 1\n    }\n    steps\n}\nfn main() { print(\"steps={f(3, 16)}\") }\n";
+    let (status, _, err) = same_with_iv("trap", trap);
+    assert!(status == 101 && err.contains("division by zero"), "{status} {err}");
+}
+
+#[test]
+fn a_lower_bound_that_no_round_of_the_proof_confirmed_is_not_used() {
+    // Each variable takes the value of the next one: after k rounds the k-th is negative, and a division by two rounds the other way there.
+    let src = "fn f(n: Int) -> Int {\n    var a = 5\n    var b = 5\n    var c = 5\n    var d = 5\n    var s = 0\n    var i = 0\n    while i < n {\n        s += d / 2\n        d = c\n        c = b\n        b = a\n        a = a - 10\n        i += 1\n    }\n    s\n}\nfn main() { print(f(10)) }\n";
+    let (status, out, _) = same_with_iv("chain", src);
+    let want: i64 = {
+        let (mut a, mut b, mut c, mut d, mut s) = (5i64, 5i64, 5i64, 5i64, 0i64);
+        for _ in 0..10 {
+            s += d / 2;
+            d = c;
+            c = b;
+            b = a;
+            a -= 10;
+        }
+        s
+    };
+    assert_eq!((status, out), (0, format!("{want}\n")));
+}

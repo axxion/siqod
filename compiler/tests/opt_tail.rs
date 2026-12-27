@@ -174,3 +174,23 @@ fn tailmut_is_refused_without_env_and_caught_with_env() {
     let got = lf(&String::from_utf8_lossy(&out.stdout));
     assert_ne!(got, lf(&base), "tailmut must change output so the test suite catches it");
 }
+
+#[test]
+fn what_a_call_does_before_it_decides_is_done_once_and_in_its_own_frame() {
+    // (name, program, status, output, lines `in f` of the trace): `--opt=all,tail` shows the same as `--opt=all`.
+    let cases = [
+        ("print", "fn f(n: Int) -> Int {\n    print(n)\n    if n < 1 { 1 } else { f(n - 1) + f(n - 2) }\n}\nfn main() { print(\"res={f(2)}\") }\n", 0, "2\n1\n0\n-1\n0\nres=3\n", 0),
+        ("constant", "fn f(n: Int) -> Int {\n    print(n)\n    if n < 1 { 1 } else { 1 + f(n - 1) }\n}\nfn main() { print(\"res={f(2)}\") }\n", 0, "2\n1\n0\nres=3\n", 0),
+        ("trap_first", "fn f(n: Int, k: Int) -> Int {\n    let _z = 100 / (n - k)\n    if n < 1 { 1 } else { 1 + f(n - 1, k) }\n}\nfn main() { print(f(5, 2)) }\n", 101, "", 4),
+        ("overflow", "fn f(n: Int) -> Int {\n    if n < 1 { 1 } else { 4611686018427387904 + f(n - 1) }\n}\nfn main() { print(f(5)) }\n", 101, "", 4),
+    ];
+    for (name, src, status, out, frames) in cases {
+        let dir = common::program("t.sq", src);
+        let run = |opt: &str| common::siq_in_env(&dir, &["run", opt, "t.sq"], "SIQ_RUN_INTERPRETER", std::ffi::OsStr::new("1"));
+        let (off, on) = (run("--opt=all"), run("--opt=all,tail"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((off.status, lf(&off.stdout)), (status, out.to_string()), "{name}: {}", off.stderr);
+        assert_eq!((off.status, lf(&off.stdout), lf(&off.stderr)), (on.status, lf(&on.stdout), lf(&on.stderr)), "{name}");
+        assert_eq!(on.stderr.matches("  in f at ").count(), frames, "{name}: {}", on.stderr);
+    }
+}

@@ -14,6 +14,8 @@
 // 3. `index(xs, i) -> index_unchecked(xs, i)` when `0 <= i < len(xs)` is proved from range/IV facts.
 use pkg.sir
 use pkg.types
+// How many times the bounds of the parameters of a loop are tried together.
+const PROOF_TRIES=8
 const I64_MAX=9223372036854775807
 const I64_MIN=-9223372036854775807-1
 struct Fact{
@@ -39,6 +41,14 @@ Fact{lo:lo,hi:hi,zero:a.zero|b.zero,one:a.one|b.one}
 fn is_signed_int(t:types.Ty)->Bool{
 match t{
 TInt(I8)|TInt(I16)|TInt(I32)|TInt(I64)=>true
+_=>false
+}
+}
+// Whether the facts speak of values of this type: they are signed 64-bit intervals, and a `U64` compares, divides and overflows as unsigned.
+fn has_facts(t:types.Ty)->Bool{
+match t{
+TInt(U64)=>false
+TInt(_)=>true
 _=>false
 }
 }
@@ -141,7 +151,7 @@ if same{
 fn eval_inst_fact(f:sir.Func,v:Int,facts:List[Fact])->Fact{
 let ty=f.values[v].ty
 let bits=int_bits_of(ty)
-if bits==0{
+if not has_facts(ty){
 return top_fact()
 }
 match f.values[v].def{
@@ -275,7 +285,9 @@ match const_int(f,b){
 some(k)=>{
 if k>=0 and k<bits{
 let mask=if k==0{0}else if k==63{I64_MAX}else{(1<<k)-1}
-Fact{lo:I64_MIN,hi:I64_MAX,zero:(fa.zero<<k)|mask,one:fa.one<<k}
+// The bits of a narrow integer from its sign on are not those of the wide shift.
+let keep=if bits==64{-1}else{(1<<(bits-1))-1}
+Fact{lo:I64_MIN,hi:I64_MAX,zero:((fa.zero<<k)|mask)&keep,one:(fa.one<<k)&keep}
 }else{
 top_fact()
 }
@@ -295,6 +307,9 @@ fn refine_cond(f:sir.Func,cond:Int,taken:Bool,facts:List[Fact])->List[(Int,Fact)
 var out:List[(Int,Fact)]=[]
 match f.values[cond].def{
 DInst(IBin(op,a,b))=>{
+if not has_facts(f.values[a].ty){
+return out
+}
 // Case 1: `(x & mask) == 0` or `!= 0` (either operand order).
 var and_v=-1
 var is_eq_zero=false
@@ -428,6 +443,9 @@ fn eval_cond_static(f:sir.Func,cond:Int,facts:List[Fact])->Opt[Bool]{
 match f.values[cond].def{
 DInst(IConst(KBool(b)))=>some(b)
 DInst(IBin(op,a,b))=>{
+if not has_facts(f.values[a].ty){
+return none
+}
 let fa=facts[a]
 let fb=facts[b]
 match op{
@@ -783,9 +801,11 @@ none=>{}
 if cand.is_empty(){
 continue
 }
-// Try to prove all candidates simultaneously; drop any that fails and retry once.
+// Try to prove all candidates together; one that fails is weakened or dropped and the others, which were shown with its help, are shown again. The bounds only go down
+// (each at most twice), and what is not shown when the tries end is not used.
 var active=cand
-for _try in 0..3{
+var proved=false
+for _try in 0..PROOF_TRIES{
 if active.is_empty(){
 break
 }
@@ -902,8 +922,12 @@ next_active.push((pi,0))
 }
 active=next_active
 if all_ok{
+proved=true
 break
 }
+}
+if not proved{
+continue
 }
 for c in active{
 let pv=hparams[c.0]
@@ -1054,6 +1078,63 @@ _=>return false
 }
 }
 true
+}
+// Whether nothing is lost when the instruction `v` does not run: it computes a value from numbers and cannot trap, whatever its operands are.
+fn is_skippable(f:sir.Func,v:Int)->Bool{
+match f.values[v].def{
+DInst(IConst(_))=>true
+DInst(IUn(op,a))=>{
+match op{
+Neg=>int_bits_of(f.values[a].ty)==0
+Not|BitNot=>true
+}
+}
+DInst(IBin(op,a,b))=>{
+let bits=int_bits_of(f.values[a].ty)
+match op{
+And|Or|Xor|Eq|Ne|Lt|Le|Gt|Ge=>true
+Add|Sub|Mul=>bits==0
+Div|Rem=>{
+if bits==0{
+return true
+}
+match const_int(f,b){
+// (-1 divides the least number into an overflow)
+some(k)=>k!=0 and k!=-1
+none=>false
+}
+}
+Shl|Shr=>{
+match const_int(f,b){
+some(k)=>k>=0 and k<bits
+none=>false
+}
+}
+}
+}
+_=>false
+}
+}
+// Whether an instruction of block `b` or one of `more` uses a value marked in `defs`.
+fn uses_marked(f:sir.Func,b:Int,more:List[Int],defs:List[Bool])->Bool{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+if defs[u]{
+return true
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in more{
+if defs[u]{
+return true
+}
+}
+false
 }
 // Clone all instructions of `src_b` into `dst_b`, updating `val_map` in place.
 fn clone_block_insts(mut f:sir.Func,src_b:Int,dst_b:Int,mut val_map:List[Int]){
@@ -1213,33 +1294,37 @@ arm_args=xs
 }
 _=>continue
 }
-// Check that `arm_b` does not reference values defined in `body_b` (only constants, `H` params, or values dominating `H`).
-var body_def:List[Bool]=[]
-for _v in 0..f.values.len(){
-body_def.push(false)
+// `H` and `body_b` do not run in the threaded iteration: nothing in them may have an effect or a trap.
+var skippable=true
+for v in f.blocks[h].insts{
+if not is_skippable(f,v){
+skippable=false
+}
 }
 for v in f.blocks[body_b].insts{
-body_def.set(v,true)
+if not is_skippable(f,v){
+skippable=false
 }
-var uses_body=false
-for v in f.blocks[arm_b].insts{
+}
+if not skippable{
+continue
+}
+// The clones of `arm_b` and of the second `J` use no value of the blocks left out: the one there is belongs to the iteration before (a constant of `H` is the
+// same in every iteration, and `H` is above every block of the loop).
+var left_out:List[Bool]=[]
+for _v in 0..f.values.len(){
+left_out.push(false)
+}
+for v in f.blocks[h].insts{
 match f.values[v].def{
-DInst(inst)=>{
-for u in sir.inst_uses(inst){
-if u<body_def.len()and body_def[u]{
-uses_body=true
+DInst(IConst(_))=>{}
+_=>left_out.set(v,true)
 }
 }
+for v in f.blocks[body_b].insts{
+left_out.set(v,true)
 }
-DParam(_,_)=>{}
-}
-}
-for u in arm_args{
-if u<body_def.len()and body_def[u]{
-uses_body=true
-}
-}
-if uses_body{
+if uses_marked(f,arm_b,arm_args,left_out)or uses_marked(f,l,j_args,left_out){
 continue
 }
 // All checks passed! Thread `b`:
