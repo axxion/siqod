@@ -307,33 +307,26 @@ task.sys_block()
 }
 }
 /// `f` applied to every element, on all the threads tasks run on: the list is cut in parts (`par_chunk(n)` elements, whatever the
-/// number of threads), taken one after the other by the tasks of the threads (`sys_par_parts`); results keep the order of `xs`.
+/// number of threads), taken one after the other by the tasks of the threads (`sys_par_lists`); results keep the order of `xs`.
 pub fn par_map[T:Send,U:Send,e](xs:List[T],f:|T|->U!e)->List[U]!e!async{
-let mapped=task.sys_par_parts(xs.len(),|lo,hi|task.par_map_range(xs,lo,hi,f))
-var out:List[U]=List.with_capacity(xs.len())
-for part in mapped{
-for y in part{
-out.push(y)
-}
-}
-out
+let n=xs.len()
+task.sys_par_lists(n,task.par_chunk(n),||xs.map(f),|lo,hi,mut out|task.par_map_into(xs,lo,hi,f,mut out))
 }
 /// The elements for which `keep` holds, in order, tested on all the threads tasks run on.
 pub fn par_filter[T:Send,e](xs:List[T],keep:|T|->Bool!e)->List[T]!e!async{
-let kept=task.sys_par_parts(xs.len(),|lo,hi|task.par_filter_range(xs,lo,hi,keep))
-var out:List[T]=[]
-for part in kept{
-for y in part{
-out.push(y)
-}
-}
-out
+let n=xs.len()
+task.sys_par_lists(n,task.par_chunk(n),||xs.filter(keep),|lo,hi,mut out|task.par_filter_into(xs,lo,hi,keep,mut out))
 }
 /// `xs` combined by `f` on all the threads tasks run on: each part (`par_chunk(n)` elements, a cut of `n` alone) folded from `init`, then
 /// the results of the parts folded from `init` in order. The grouping does not depend on the threads: a float sum has the same bits with
 /// any `SIQ_THREADS`. `f` must be associative and `init` its identity (`0` for `+`, `1` for `*`).
 pub fn par_reduce[T:Send,e](xs:List[T],init:T,f:|T,T|->T!e)->T!e!async{
-let partial=task.sys_par_parts(xs.len(),|lo,hi|task.par_fold_range(xs,lo,hi,init,f))
+let n=xs.len()
+let size=task.par_chunk(n)
+let partial=task.sys_par_chunks(task.par_count(0,n,size),|c|{
+let lo=c*size
+task.par_fold_range(xs,lo,if n-lo>size{lo+size}else{n},init,f)
+})
 partial.fold(init,f)
 }
 /// `xs[lo..hi].fold(init, f)` without the copy of the slice: the same elements in the same order, so the same bits.
@@ -346,19 +339,16 @@ i+=1
 }
 acc
 }
-/// `xs[lo..hi].map(f)` without the copy of the slice.
-fn par_map_range[T,U,e](xs:List[T],lo:Int,hi:Int,f:|T|->U!e)->List[U]!e{
-var out:List[U]=List.with_capacity(hi-lo)
+/// Appends `xs[lo..hi].map(f)` to `out`, without the copy of the slice.
+fn par_map_into[T,U,e](xs:List[T],lo:Int,hi:Int,f:|T|->U!e,mut out:List[U])!e{
 var i=lo
 while i<hi{
 out.push(f(xs[i]))
 i+=1
 }
-out
 }
-/// `xs[lo..hi].filter(keep)` without the copy of the slice.
-fn par_filter_range[T,e](xs:List[T],lo:Int,hi:Int,keep:|T|->Bool!e)->List[T]!e{
-var out:List[T]=[]
+/// Appends `xs[lo..hi].filter(keep)` to `out`, without the copy of the slice.
+fn par_filter_into[T,e](xs:List[T],lo:Int,hi:Int,keep:|T|->Bool!e,mut out:List[T])!e{
 var i=lo
 while i<hi{
 let x=xs[i]
@@ -367,22 +357,120 @@ out.push(x)
 }
 i+=1
 }
+}
+/// The threads for `count` pieces of work of a data-parallel helper: 1 when the calling task does them itself, one after the other
+/// (one piece or none, or no threads: `SIQ_THREADS=1`, the interpreter, `wasm`), else as many as the pool has, made here when they are not there yet.
+fn sys_par_threads(count:Int)->Int{
+if count<2{
+return 1
+}
+let threads=task.sys_threads()
+if threads>1{
+task.sys_grow(threads,false)
+}
+threads
+}
+/// How many results a thread gathers in one list before it starts another: short parts share a list, a long part has one of its own (one
+/// list that grows to all a thread makes is copied and mapped anew each time it doubles, twice the time of a call over a million numbers).
+const PAR_BLOCK=1024
+/// The results of `n` elements cut in parts of `size`: `part(lo, hi, out)` appends those of the part `lo..hi`, and the parts meet in order.
+/// Without threads there are no parts: `whole()` gives the same list by one loop. With threads one task per thread (at most) takes
+/// the next part from a counter until none is left, so that a part costs an atomic add and not a round of the scheduler (which several
+/// threads share one at a time: about 3 microseconds a part with 24 threads).
+fn sys_par_lists[U:Send,e](n:Int,size:Int,whole:||->List[U]!e,part:|Int,Int,mut List[U]|->()!e)->List[U]!e!async{
+let count=task.par_count(0,n,size)
+let threads=task.sys_par_threads(count)
+task.scope(|s|{
+if threads<2{
+whole()
+}else{
+let workers=if count<threads{count}else{threads}
+// A thread that will fill a list takes the room for it at once.
+let room=if n>=workers*task.PAR_BLOCK and size<task.PAR_BLOCK{task.PAR_BLOCK}else{size}
+let next=Atomic.new(0)
+var handles:List[task.Handle[(List[Int],List[List[U]])]]=[]
+for _w in 0..workers{
+handles.push(s.spawn_part(||{
+// Three numbers for each part this thread took: the part, the list of `blocks` its results are in, and where they end there.
+var took:List[Int]=[]
+var blocks:List[List[U]]=[]
+var mine:List[U]=[]
+loop{
+let i=next.add(1)
+if i>=count{
+break
+}
+if took.is_empty(){
+mine=List.with_capacity(room)
+}else if not mine.is_empty()and mine.len()+size>task.PAR_BLOCK{
+blocks.push(mine)
+mine=List.with_capacity(room)
+}
+let lo=i*size
+part(lo,if n-lo>size{lo+size}else{n},mut mine)
+took.push(i)
+took.push(blocks.len())
+took.push(mine.len())
+}
+blocks.push(mine)
+(took,blocks)
+}))
+}
+// Where the results of each part are: the list, and the range in it.
+var at:List[Int]=task.sys_zeros(count)
+var from=at
+var to=at
+var lists:List[List[U]]=[]
+var total=0
+for h in handles{
+let r=h.join()
+let took=r.0
+let first=lists.len()
+var block=-1
+var end=0
+var k=0
+while k<took.len(){
+if took[k+1]!=block{
+block=took[k+1]
+end=0
+}
+let i=took[k]
+at[i]=first+block
+from[i]=end
+end=took[k+2]
+to[i]=end
+total+=end-from[i]
+k+=3
+}
+for b in r.1{
+lists.push(b)
+}
+}
+var out:List[U]=List.with_capacity(total)
+for i in 0..count{
+let block=lists[at[i]]
+let a=from[i]
+let b=to[i]
+if a==0 and b==block.len(){
+for y in block{
+out.push(y)
+}
+}else{
+for j in a..b{
+out.push(block[j])
+}
+}
+}
 out
 }
-/// `run(lo, hi)` for each part `lo..hi` of `n` elements (`sys_parts`), the results in the order of the parts.
-fn sys_par_parts[U:Send,e](n:Int,run:|Int,Int|->U!e)->List[U]!e!async{
-let parts=task.sys_parts(n)
-task.sys_par_chunks(parts.len(),|i|run(parts[i].0,parts[i].1))
+})
 }
-/// `run(c)` for each chunk number `c` of `count`, the results in the order of the numbers. With threads the chunks are not
-/// tasks of their own: one task per thread (at most) takes the next number from a counter until none is left, so that a chunk costs an
-/// atomic add and not a round of the scheduler (which several threads share one at a time: about 3 microseconds a chunk with 24
-/// threads). Without threads they run one after the other in this task.
+/// `run(c)` for each chunk number `c` of `count`, the results in the order of the numbers: the chunks are taken from a counter as in
+/// `sys_par_lists`; without threads they run one after the other in this task.
 fn sys_par_chunks[U:Send,e](count:Int,run:|Int|->U!e)->List[U]!e!async{
-let threads=task.sys_threads()
-task.sys_grow(threads,false)
+let threads=task.sys_par_threads(count)
 task.scope(|s|{
-if threads<2 or count<2{
+if threads<2{
 var out:List[U]=List.with_capacity(count)
 for c in 0..count{
 out.push(run(c))
@@ -391,35 +479,36 @@ out
 }else{
 let workers=if count<threads{count}else{threads}
 let next=Atomic.new(0)
-var handles:List[task.Handle[List[(Int,U)]]]=[]
+var handles:List[task.Handle[(List[Int],List[U])]]=[]
 for _w in 0..workers{
 handles.push(s.spawn_part(||{
-var mine:List[(Int,U)]=[]
+var took:List[Int]=[]
+var mine:List[U]=[]
 loop{
 let i=next.add(1)
 if i>=count{
 break
 }
-mine.push((i,run(i)))
+mine.push(run(i))
+took.push(i)
 }
-mine
+(took,mine)
 }))
 }
-var slots:List[Opt[U]]=[]
-for _i in 0..count{
-slots.push(none)
-}
+var who:List[Int]=task.sys_zeros(count)
+var at=who
+var lists:List[List[U]]=[]
 for h in handles{
-for found in h.join(){
-slots[found.0]=some(found.1)
+let r=h.join()
+for k in 0..r.0.len(){
+who[r.0[k]]=lists.len()
+at[r.0[k]]=k
 }
+lists.push(r.1)
 }
-var out:List[U]=[]
-for slot in slots{
-match slot{
-some(v)=>out.push(v)
-none=>{}
-}
+var out:List[U]=List.with_capacity(count)
+for c in 0..count{
+out.push(lists[who[c]][at[c]])
 }
 out
 }
@@ -430,7 +519,8 @@ out
 // cut that does not depend on the threads, so the same chunks make the same partial results with 1 thread or 64. `0..n` written as an
 // argument is a `List` (every index is stored), so the loops take `lo` and `hi`. Without a chunk size the chunk is `n/1024` rounded
 // up (at least 1): at most 1024 chunks, which keeps 64 threads busy and costs about a microsecond a chunk.
-/// The chunk size for `n` indexes when none is given.
+/// The chunk size for `n` indexes when none is given, and the size of a part of a list of `n` elements: one element up to 1024 (elements that wait
+/// for one another all run where there are the threads), never a number that depends on the threads (`par_reduce` has the same bits with any of them).
 fn par_chunk(n:Int)->Int{
 if n<=1024{
 1
@@ -476,27 +566,23 @@ task.parallel_map_range_chunked(lo,hi,task.par_chunk(hi-lo),f)
 /// `parallel_map_range` with chunks of `chunk` indexes.
 pub fn parallel_map_range_chunked[U:Send,e](lo:Int,hi:Int,chunk:Int,f:|Int|->U!e)->List[U]!e!async{
 let count=task.par_count(lo,hi,chunk)
-var out:List[U]=List.with_capacity(if hi>lo{hi-lo}else{0})
 if count==0{
-return out
+return[]
 }
-let parts=task.sys_par_chunks(count,|c|{
-let a=lo+c*chunk
-let b=if hi-a>chunk{a+chunk}else{hi}
-var mine:List[U]=List.with_capacity(b-a)
-var i=a
-while i<b{
-mine.push(f(i))
+let n=hi-lo
+task.sys_par_lists(n,chunk,||{
+var out:List[U]=List.with_capacity(n)
+task.par_index_into(lo,hi,f,mut out)
+out
+},|a,b,mut out|task.par_index_into(lo+a,lo+b,f,mut out))
+}
+/// Appends `f(i)` for every `i` in `lo..hi` to `out`.
+fn par_index_into[U,e](lo:Int,hi:Int,f:|Int|->U!e,mut out:List[U])!e{
+var i=lo
+while i<hi{
+out.push(f(i))
 i+=1
 }
-mine
-})
-for part in parts{
-for y in part{
-out.push(y)
-}
-}
-out
 }
 /// The indexes `lo..hi` combined, deterministically: `f(acc, i)` folds the indexes of each chunk in order, starting from `init`, and
 /// `combine` joins the results of the chunks in a tree whose shape depends only on the number of chunks (first with second, third
@@ -630,20 +716,6 @@ task.par_filter(self,keep)
 pub fn par_reduce[e](self,init:T,f:|T,T|->T!e)->T!e!async{
 task.par_reduce(self,init,f)
 }
-}
-/// The parts of `n` elements for the data-parallel helpers: a cut that depends on `n` only (`par_chunk`: one element each up to 1024
-/// elements, then 1024 parts), never on the threads, so that `par_reduce` joins the same partial results in the same order
-/// (the same bits for a float) with `SIQ_THREADS=1` or 64.
-fn sys_parts(n:Int)->List[(Int,Int)]{
-let size=task.par_chunk(n)
-var out:List[(Int,Int)]=[]
-var lo=0
-while lo<n{
-let hi=if lo+size<n{lo+size}else{n}
-out.push((lo,hi))
-lo=hi
-}
-out
 }
 /// Which thread of a native program this code runs on: 0 on the main thread, else the number of the thread's slot (1 to 64), so two threads that run at the same time have different numbers (a slot is used again when its thread has ended). It is what a test reads to see that a pool, a
 /// `spawn_thread` or `par_map` really used more than one thread. Always 0 in the interpreter (`siq run`, `siq test`), under `--sim` (the same in every run of a seed, tasks and jobs run on the one thread, in the order the seed gives), on `wasm` and `freestanding`. A native
