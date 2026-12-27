@@ -2,13 +2,14 @@
 // safe answer: whatever the block names is taken to be called (a function, a method of any type by its name, a constant, a type with
 // an invariant), so the warning says only that no check is anywhere near the test.
 //
-// A check is, anywhere: `assert` (not a bare `assert true`), `panic`, `todo`, `unreachable`, `unwrap`, `expect`, `unwrap_err`,
+// A check is, anywhere: `assert` (not a bare `assert true`), `panic`, `todo`, `unreachable`, `unwrap`, `expect`, `unwrap_err`, `expect_err`,
 // `quit`, `exit`, a function with a `requires` or `ensures`, a struct with an invariant. In the test block itself also an index or a slice
 // (`?` is not allowed there). A `@snapshot` test compares what it prints. `assert true, "why"` says that running is the test.
 use pkg.ast
 use pkg.diag
 use pkg.resolver
 use pkg.typeck
+use pkg.types
 struct Unit{
 body:Opt[ast.Block]
 value:Opt[ast.Expr]
@@ -21,7 +22,9 @@ units:List[Unit]
 of_item:Map[Int,Int]
 methods:Map[Str,List[Int]]
 checked_types:Set[Int]
-// What the language calls without a name: the methods of an `impl` of a trait of the library (`{x}`, `for`, operators).
+// What the language calls without a name: the methods of an `impl` of a trait of the library (`{x}`, `for`, operators), by the
+// struct or enum they are for, and those of an `impl` for any other type.
+of_type:Map[Int,List[Int]]
 implicit:List[Int]
 }
 /// The warnings for the `test` blocks among the first `nuser` items of the program; `found` are the findings so far (a test that
@@ -64,7 +67,7 @@ _=>{}
 out
 }
 fn collect(ck:typeck.Ck)->Reach{
-var r=Reach{ck:ck,units:[],of_item:Map.new(),methods:Map.new(),checked_types:Set.new(),implicit:[]}
+var r=Reach{ck:ck,units:[],of_item:Map.new(),methods:Map.new(),checked_types:Set.new(),of_type:Map.new(),implicit:[]}
 for i in 0..ck.cx.items.len(){
 let item=ck.cx.items[i]
 // (the library is asked by name alone: what of it fails on purpose is in the list above)
@@ -85,8 +88,14 @@ if not s.invariants.is_empty(){
 let _c=r.checked_types.insert(i)
 }
 }
-Impl(im)=>r.members(im.items,library_trait(ck,im))
-Trait(t)=>r.members(t.items,false)
+Impl(im)=>{
+let first=r.units.len()
+r.members(im.items)
+if library_trait(ck,im){
+r.implicit_of(i,first)
+}
+}
+Trait(t)=>r.members(t.items)
 _=>{}
 }
 }
@@ -109,7 +118,7 @@ none=>false
 }
 }
 impl Reach{
-fn members(mut self,items:List[ast.Item],implicit:Bool){
+fn members(mut self,items:List[ast.Item]){
 for it in items{
 match it.kind{
 Fn(f)=>{
@@ -118,12 +127,73 @@ self.units.push(function(f))
 var same=self.methods.get(f.name.name).unwrap_or([])
 same.push(k)
 let _m=self.methods.insert(f.name.name,same)
-if implicit{
-self.implicit.push(k)
-}
 }
 _=>{}
 }
+}
+}
+// The units from `first` on are the methods of the `impl` at item `item`, which runs without being named.
+fn implicit_of(mut self,item:Int,first:Int){
+var adt=-1
+for im in self.ck.cx.impls{
+if im.item==item{
+match im.target{
+TAdt(id,_)=>adt=id
+_=>{}
+}
+}
+}
+for k in first..self.units.len(){
+if adt<0{
+self.implicit.push(k)
+}else{
+var of=self.of_type.get(adt).unwrap_or([])
+of.push(k)
+let _o=self.of_type.insert(adt,of)
+}
+}
+}
+// Adds to `work` the implicit methods of the structs and enums that a value of type `t` is or holds.
+fn holds(self,t:types.Ty,mut work:List[Int],mut seen:Set[Int],mut adts:Set[Int]){
+match t{
+TTuple(ts)=>{
+for x in ts{
+self.holds(x,mut work,mut seen,mut adts)
+}
+}
+TBuiltin(_,ts)=>{
+for x in ts{
+self.holds(x,mut work,mut seen,mut adts)
+}
+}
+TAdt(id,ts)=>{
+for x in ts{
+self.holds(x,mut work,mut seen,mut adts)
+}
+if not adts.insert(id){
+return
+}
+for k in self.of_type.get(id).unwrap_or([]){
+if seen.insert(k){
+work.push(k)
+}
+}
+match self.ck.cx.adts[id].kind{
+StructKind(fields)=>{
+for f in fields{
+self.holds(f.ty,mut work,mut seen,mut adts)
+}
+}
+EnumKind(vs)=>{
+for v in vs{
+for f in v.fields{
+self.holds(f.ty,mut work,mut seen,mut adts)
+}
+}
+}
+}
+}
+_=>{}
 }
 }
 // Whether a run of the test block `body` comes to a check.
@@ -135,7 +205,8 @@ let _s=seen.insert(k)
 }
 var exprs:List[ast.Expr]=[]
 ast.walk_block_into(body,mut exprs)
-if asserts(body,exprs)or self.named(exprs,mut work,mut seen)or exprs.any(|e|self.fails_here(e)){
+var adts:Set[Int]=Set.new()
+if asserts(body,exprs)or self.named(exprs,mut work,mut seen,mut adts)or exprs.any(|e|self.fails_here(e)){
 return true
 }
 var i=0
@@ -159,15 +230,21 @@ match u.value{
 some(v)=>ast.walk_into(v,mut inner)
 none=>{}
 }
-if self.named(inner,mut work,mut seen){
+if self.named(inner,mut work,mut seen,mut adts){
 return true
 }
 }
 false
 }
 // Adds to `work` what `exprs` name; true when one of the names is a check itself.
-fn named(self,exprs:List[ast.Expr],mut work:List[Int],mut seen:Set[Int])->Bool{
+fn named(self,exprs:List[ast.Expr],mut work:List[Int],mut seen:Set[Int],mut adts:Set[Int])->Bool{
 for e in exprs{
+if not self.of_type.is_empty(){
+match self.ck.expr_types.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>self.holds(t,mut work,mut seen,mut adts)
+none=>{}
+}
+}
 var more:List[Int]=[]
 match e.kind{
 Ident(n)=>{
@@ -243,7 +320,7 @@ _=>false
 }
 }
 fn fails_by_name(n:Str)->Bool{
-["panic","todo","unreachable","unwrap","expect","unwrap_err","quit","exit"].contains(n)
+["panic","todo","unreachable","unwrap","expect","unwrap_err","expect_err","quit","exit"].contains(n)
 }
 // Whether a statement of `b`, or of a block written inside it, asserts something.
 fn asserts(b:ast.Block,exprs:List[ast.Expr])->Bool{
