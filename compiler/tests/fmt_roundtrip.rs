@@ -166,3 +166,50 @@ fn invalid_inputs_do_not_crash_fmt() {
     let r2 = run_siq(&["fmt", bad_utf8.to_str().unwrap()]);
     assert_eq!(r2.status.code(), Some(2));
 }
+
+/// What `check` accepts, `fmt` writes: `!` after another prefix operator is `not(not a)`, for there is no `not not a`; and the fixes of the warning (W0030)
+/// give a program too.
+#[test]
+fn a_bang_after_a_prefix_operator_is_written_in_brackets() {
+    let tmp = common::scratch("fmt_bang");
+    for (name, value, want) in [
+        ("two", "!!a", "not(not a)"),
+        ("three", "!!!a", "not(not(not a))"),
+        ("after_not", "not !a", "not(not a)"),
+        ("before_and", "!!a and !a", "not(not a)and not a"),
+        ("compared", "!!a==a", "(not(not a))==a"),
+        ("in_text", "\"{!!a}\"==\"true\"", ""),
+    ] {
+        let src = format!("let a = true\nlet b = {value}\nprint(b)\n");
+        let path = tmp.join(format!("{name}.sq"));
+        fs::write(&path, &src).unwrap();
+        let file = path.to_str().unwrap();
+        let before = run_siq(&["run", file]);
+        assert!(before.status.success(), "{name}: {}", String::from_utf8_lossy(&before.stderr));
+        // `fix` until nothing is left to fix.
+        for _ in 0..4 {
+            run_siq(&["fix", file]);
+        }
+        let fixed = run_siq(&["check", file]);
+        let said = format!("{}{}", String::from_utf8_lossy(&fixed.stdout), String::from_utf8_lossy(&fixed.stderr));
+        assert!(fixed.status.success() && !said.contains("W0030"), "{name}: after `fix`:\n{}\n{said}", fs::read_to_string(&path).unwrap());
+        assert_eq!(run_siq(&["run", file]).stdout, before.stdout, "{name}: after `fix`");
+        fs::write(&path, &src).unwrap();
+        check_roundtrip(&tmp, name, &src, false);
+        let formatted = fs::read_to_string(&path).unwrap();
+        assert!(formatted.contains(want), "{name}: want {want} in\n{formatted}");
+        assert_eq!(run_siq(&["run", file]).stdout, before.stdout, "{name}: after `fmt`");
+    }
+}
+
+/// A `|` at the start of a line inside brackets is the operator: it opens no parameter list, so the empty lists after it stay `||`.
+#[test]
+fn a_bit_or_that_starts_a_line_leaves_the_closures_after_it_alone() {
+    let tmp = common::scratch("fmt_pipe");
+    let src = "let c = (1\n| 2)\nfn apply(f: || -> Int) -> Int {\nf()\n}\nlet g = [\n|x: Int| x + c,\n|y: Int| y\n| 4,\n]\nprint(c + apply(|| 5) + g[0](1) + g[1](2))\n";
+    check_roundtrip(&tmp, "pipe", src, true);
+    let formatted = fs::read_to_string(tmp.join("pipe.sq")).unwrap();
+    for want in ["\n|2)", "f:||->Int", "apply(||5)", "\n|x:Int|x+c,", "\n|y:Int|y\n|4,"] {
+        assert!(formatted.contains(want), "want {want:?} in\n{formatted}");
+    }
+}
