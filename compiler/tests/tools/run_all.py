@@ -32,10 +32,31 @@ LOGS = COMPILER / "target" / "run_all"
 
 # Binaries with a test that asserts how long something takes, or how one time compares with another, or whose recorded output depends on
 # when threads and sockets get their turn (cancel, contain, determinism, h2, shutdown, traps: each has failed on a loaded machine): run alone, after the rest.
-SERIAL = ["bench", "bytes_speed", "cancel", "contain", "determinism", "h2", "intervals_scale", "native", "quadratic", "shutdown", "task", "traps"]
+# (A limit of tens of seconds around work of a moment only ends a hang or tells linear from quadratic: such a test stays with the others. `ctcheck` compiles
+# the library within its 20 s, so it does not.)
+SERIAL = ["audio_win", "bench", "bigint_text", "bytes_speed", "cancel", "contain", "determinism", "fixed_clock_sockets", "h2", "http_hardening", "intervals_scale",
+          "native", "notify", "proc_capture", "proc_spawn", "proc_talk", "quadratic", "shared_conns", "shutdown", "spawn_thread",
+          "str_append", "task", "text_speed", "traps", "yield_timers"]
 # Single tests of the same kind in a binary too long to run alone as a whole: left out of the run beside the others, run by name after it.
 # (`detached_threads_..` starts 600 threads against a limit of 60 s: under a second on a free machine, past the limit on a loaded one)
-ALONE = {"lost_err": ["detached_threads_give_their_places_back"], "mcp": ["run_and_test_stop_at_the_time_limit"]}
+ALONE = {
+    "art": ["the_baked_sprite_cache_holds"],
+    "cli": ["run_prints_what_was_recorded_on_hand_written_programs"],
+    "ctcheck": ["the_secret_handling_code_of_std_crypto_has_no_finding"],
+    "fake_vs_real": ["every_pair_of_the_table_is_equal_or_pinned_with_its_reason"],
+    "fastcrypto": ["the_interpreter_runs_the_kernels"],
+    "fs_atomic": ["write_atomic_waits_for_a_held_target_and_not_for_a_hopeless_one"],
+    "hashes": ["the_switch_of_the_sha_instructions_works"],
+    "job_pool": ["poll_never_waits_for_a_running_or_a_queued_job", "the_frame_loop_of_the_example_stays_under_a_frame"],
+    "lost_err": ["detached_threads_give_their_places_back"],
+    "mcp": ["run_and_test_stop_at_the_time_limit"],
+    "net_limits": ["get_within_is_a_deadline_for_the_whole_exchange"],
+    "security": ["a_child_does_not_inherit_the_sockets_of_its_parent"],
+    "shipped": ["udp_sockets_on_the_loopback_interface"],
+    "sim": ["writes_into_a_big_memory_file_cost_the_bytes_written"],
+    "tls_hybrid": ["the_hybrid_handshake_costs_what_was_measured"],
+    "window": ["a_window_shows_its_surface_and_answers_events"],
+}
 
 # The order of the first run on a machine (a later run goes by the times of the one before).
 LONG = ["open_member_bounds", "robust", "fuzz_native", "regcheck", "native_test", "cli", "mcp"]
@@ -59,6 +80,16 @@ def build(cargo_args, jobs):
         if message.get("reason") == "compiler-artifact" and message.get("executable") and message["profile"]["test"]:
             found[message["target"]["name"]] = message["executable"]
     return found
+
+
+def check_lists():
+    """Ends the run when `SERIAL` or `ALONE` names something that is not there: it would run beside the others without a word."""
+    for name in SERIAL + list(ALONE):
+        source = COMPILER / "tests" / (name + ".rs")
+        text = source.read_text(encoding="utf-8") if source.exists() else sys.exit("run_all: no tests/%s.rs (SERIAL, ALONE)" % name)
+        for test in ALONE.get(name, []):
+            if not re.search(r"^fn %s\(" % test, text, re.M):
+                sys.exit("run_all: no test %s in tests/%s.rs (ALONE)" % (test, name))
 
 
 def kill(child):
@@ -118,6 +149,7 @@ def main():
     parser.add_argument("--list", action="store_true", help="print `binary::test` of every test and run none")
     args = parser.parse_args()
 
+    check_lists()
     started = time.monotonic()
     LOGS.mkdir(parents=True, exist_ok=True)
     binaries = build(["--no-default-features"] if args.no_default_features else [], args.build_jobs)
