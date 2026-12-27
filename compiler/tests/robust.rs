@@ -27,12 +27,25 @@ impl Rng {
 
 const POOL: &[&str] = &["(", ")", "{", "}", "[", "]", ",", ".", "=", "==", "->", "=>", "|", "-", "*", "fn", "let", "var", "if", "else", "match", "for", "in", "while", "return", "struct", "0", "1.5", "\"x\"", "'c'", "x", "Str", "Int", ":", "!", "?", "..", "@", "comptime", "pub", "use"];
 
+/// What `siq ARGS` answered in `dir`, or how it ended when that was not with one of the statuses `good` (or not in time).
+fn siq(dir: &Path, args: &[&str], good: &[i32]) -> Result<common::Out, String> {
+    let what = format!("`siq {}`", args.join(" "));
+    let r = common::siq_watched(dir, args).map_err(|e| format!("{what} did not start: {e}"))?;
+    if r.timed_out || !r.output.status.code().is_some_and(|c| good.contains(&c)) {
+        return Err(format!("{what}: {}", r.describe()));
+    }
+    // A refusal names its reason: status 1 without a word is the end of a process that something else killed.
+    if r.output.status.code() == Some(1) && r.output.stderr.is_empty() {
+        return Err(format!("{what} refused the program without a message: {}", r.describe()));
+    }
+    Ok(common::out_of(r.output))
+}
+
 /// The tokens of the file `name` in `dir` as `siq lex` prints them (`T Kind lo hi text`): their byte spans,
 /// without line breaks and the end.
-fn spans(dir: &Path, name: &str) -> Vec<(usize, usize)> {
-    let o = common::siq_in(dir, &["lex", name]);
-    assert_eq!(o.status, 0, "`siq lex` failed:\n{}", o.stderr);
-    o.stdout
+fn spans(dir: &Path, name: &str) -> Result<Vec<(usize, usize)>, String> {
+    let o = siq(dir, &["lex", name], &[0])?;
+    Ok(o.stdout
         .lines()
         .filter_map(|l| {
             let mut w = l.strip_prefix("T ")?.splitn(4, ' ');
@@ -40,18 +53,18 @@ fn spans(dir: &Path, name: &str) -> Vec<(usize, usize)> {
             let (lo, hi) = (w.next()?.parse().ok()?, w.next()?.parse().ok()?);
             (kind != "Newline" && kind != "Eof").then_some((lo, hi))
         })
-        .collect()
+        .collect())
 }
 
-fn mutate(dir: &Path, src: &str, rng: &mut Rng) -> String {
+fn mutate(dir: &Path, src: &str, rng: &mut Rng) -> Result<String, String> {
     std::fs::write(dir.join("m.sq"), src).unwrap();
-    let toks = spans(dir, "m.sq");
+    let toks = spans(dir, "m.sq")?;
     if toks.is_empty() {
-        return src.to_string();
+        return Ok(src.to_string());
     }
     let i = rng.below(toks.len());
     let (lo, hi) = toks[i];
-    match rng.below(5) {
+    Ok(match rng.below(5) {
         0 => format!("{}{}", &src[..lo], &src[hi..]),
         1 => format!("{}{} {}", &src[..hi], &src[lo..hi], &src[hi..]),
         2 if i + 1 < toks.len() => {
@@ -65,12 +78,12 @@ fn mutate(dir: &Path, src: &str, rng: &mut Rng) -> String {
             let end = src[hi..].find('\n').map_or(src.len(), |p| hi + p + 1);
             format!("{}{}", &src[..start], &src[end..])
         }
-    }
+    })
 }
 
-fn tokens_of(dir: &Path, name: &str, src: &str) -> Vec<String> {
+fn tokens_of(dir: &Path, name: &str, src: &str) -> Result<Vec<String>, String> {
     std::fs::write(dir.join(name), src).unwrap();
-    spans(dir, name).into_iter().map(|(lo, hi)| src[lo..hi].to_string()).collect()
+    Ok(spans(dir, name)?.into_iter().map(|(lo, hi)| src[lo..hi].to_string()).collect())
 }
 
 /// Whether `siq fmt` gave `after` the tokens of `before`. A text with a spelling that is read with W0030 is formatted in the
@@ -100,25 +113,19 @@ fn same_tokens(before: &[String], after: &[String]) -> bool {
     one(before) == one(after)
 }
 
-/// What is wrong with the compiler's answer to the program `text`, if anything.
-fn problem(dir: &Path, text: &str) -> Option<String> {
+/// `Err` with what is wrong with the compiler's answer to the program `text`, if anything.
+fn problem(dir: &Path, text: &str) -> Result<(), String> {
     std::fs::write(dir.join("m.sq"), text).unwrap();
-    let o = common::siq_in(dir, &["sir", "m.sq"]);
-    if o.status != 0 && o.status != 1 {
-        return Some(format!("`siq sir` ended with status {}:\n{}", o.status, o.stderr));
-    }
-    let f = common::siq_in(dir, &["fmtdump", "m.sq"]);
-    if f.status != 0 {
-        return Some(format!("`siq fmtdump` ended with status {}:\n{}", f.status, f.stderr));
-    }
+    siq(dir, &["sir", "m.sq"], &[0, 1])?;
+    let f = siq(dir, &["fmtdump", "m.sq"], &[0])?;
     if f.stdout.trim_end() != "!" {
         // `fmtdump` prints the text with a line break after it.
         let out = f.stdout.strip_suffix('\n').unwrap_or(&f.stdout);
-        if !same_tokens(&tokens_of(dir, "m.sq", text), &tokens_of(dir, "f.sq", out)) {
-            return Some(format!("formatting changed the tokens:\n{out}"));
+        if !same_tokens(&tokens_of(dir, "m.sq", text)?, &tokens_of(dir, "f.sq", out)?) {
+            return Err(format!("formatting changed the tokens:\n{out}"));
         }
     }
-    None
+    Ok(())
 }
 
 #[test]
@@ -140,11 +147,18 @@ fn mutated_programs_never_crash_the_compiler() {
                     for round in 0..25 {
                         let mut text = src.clone();
                         // One to three mutations per program.
+                        let mut answer = Ok(());
                         for _ in 0..1 + rng.below(3) {
-                            text = mutate(&work, &text, &mut rng);
+                            match mutate(&work, &text, &mut rng) {
+                                Ok(t) => text = t,
+                                Err(p) => {
+                                    answer = Err(p);
+                                    break;
+                                }
+                            }
                         }
-                        if let Some(p) = problem(&work, &text) {
-                            failures.lock().unwrap().push(format!("{name} round {round}: {p}\n{text}"));
+                        if let Err(p) = answer.and_then(|()| problem(&work, &text)) {
+                            failures.lock().unwrap().push(format!("{name} round {round}: {p}\nthe program:\n{text}"));
                             break;
                         }
                     }

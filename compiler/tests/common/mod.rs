@@ -345,6 +345,11 @@ pub fn siq_in(dir: &Path, args: &[&str]) -> Out {
     out_of(output_within(Command::new(siq()).current_dir(dir).args(args).env("SIQ_CACHE_DIR", cache_dir())).unwrap())
 }
 
+/// `siq ARGS` in `dir`, with how it ended (see `run_watched`).
+pub fn siq_watched(dir: &Path, args: &[&str]) -> std::io::Result<Ran> {
+    run_watched(Command::new(siq()).current_dir(dir).args(args).env("SIQ_CACHE_DIR", cache_dir()), None)
+}
+
 /// `siq ARGS` in `dir` with the environment variable `key` set to `value`.
 pub fn siq_in_env(dir: &Path, args: &[&str], key: &str, value: &std::ffi::OsStr) -> Out {
     out_of(output_within(Command::new(siq()).current_dir(dir).args(args).env("SIQ_CACHE_DIR", cache_dir()).env(key, value)).unwrap())
@@ -364,6 +369,43 @@ pub fn output_within(cmd: &mut Command) -> std::io::Result<Output> {
 /// `output_within` with `input` as the program's standard input (written from a thread of its own, then closed: the
 /// program sees the end); without input, standard input is empty (`/dev/null`).
 pub fn output_within_input(cmd: &mut Command, input: Option<&[u8]>) -> std::io::Result<Output> {
+    let r = run_watched(cmd, input)?;
+    if r.timed_out {
+        panic!("{:?} was killed after running for {} s (SIQ_TEST_LIMIT)", cmd, limit());
+    }
+    Ok(r.output)
+}
+
+/// How a program ended that `run_watched` ran.
+pub struct Ran {
+    pub output: Output,
+    /// It ran longer than the limit and was killed for it: `output` is what it had written until then.
+    pub timed_out: bool,
+    pub elapsed: std::time::Duration,
+    pub pid: u32,
+}
+
+impl Ran {
+    /// The end of the program for the message of a failed test: `timed out` when that is what happened, the exit status, the time, the
+    /// process id and both streams, also where they are empty. (On Windows a program that another one ends has the status it was given,
+    /// 1 from `taskkill /F`, and no message.)
+    pub fn describe(&self) -> String {
+        let head = if self.timed_out { format!("timed out after the limit of {} s (SIQ_TEST_LIMIT), ended with ", limit()) } else { String::new() };
+        format!(
+            "{head}{} after {:.3} s (process {})\n--- stdout ({} bytes)\n{}\n--- stderr ({} bytes)\n{}\n---",
+            self.output.status,
+            self.elapsed.as_secs_f64(),
+            self.pid,
+            self.output.stdout.len(),
+            text(&self.output.stdout),
+            self.output.stderr.len(),
+            text(&self.output.stderr)
+        )
+    }
+}
+
+/// `output_within_input` for a test that says itself what went wrong: a program that was killed at the limit is an answer too.
+pub fn run_watched(cmd: &mut Command, input: Option<&[u8]>) -> std::io::Result<Ran> {
     use std::io::Write;
     use std::process::Stdio;
     // On Unix the program leads a process group of its own, so that the limit also ends what it started (a
@@ -373,6 +415,7 @@ pub fn output_within_input(cmd: &mut Command, input: Option<&[u8]>) -> std::io::
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    let start = std::time::Instant::now();
     let mut child = cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     if let Some(bytes) = input {
         // From a thread: a program that writes a lot before it reads would otherwise fill its pipes and wait.
@@ -398,11 +441,10 @@ pub fn output_within_input(cmd: &mut Command, input: Option<&[u8]>) -> std::io::
         }
     });
     let out = child.wait_with_output();
+    let elapsed = start.elapsed();
     let _ = done.send(());
-    if watch.join().unwrap_or(false) {
-        panic!("{:?} was killed after running for {secs} s (SIQ_TEST_LIMIT)", cmd);
-    }
-    out
+    let timed_out = watch.join().unwrap_or(false);
+    Ok(Ran { output: out?, timed_out, elapsed, pid })
 }
 
 /// `src` written as `name` in a new directory, which is returned.
