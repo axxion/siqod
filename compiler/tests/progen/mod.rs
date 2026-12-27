@@ -41,7 +41,7 @@ pub const FEATURES: &[&str] = &[
     "json", "json-value", "regex", "simd-i32x4", "simd-i64x2", "simd-f64x2", "simd-f32x4", "simd-u8x16",
 ];
 
-/// What the generator does not make, and why: the item that counts it (`docs/tasks.md` 6.3b4).
+/// What the generator does not make, and why: the item that counts it (item 6.3b4).
 pub const NOT_GENERATED: &[(&str, &str)] = &[];
 
 pub struct Rng(u64);

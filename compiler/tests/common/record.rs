@@ -1,7 +1,7 @@
 //! Recorded outputs: what the compiler of record printed for a command, kept in `tests/expect/NAME.txt` as one
 //! entry per label (`@@ label` and the text after it), so that a test compares against them instead of running
 //! a second compiler. They were written by the Siqod compiler when it still agreed with the Rust one on every
-//! command (R.2e1 in `docs/tasks.md`).
+//! command (R.2e1).
 //!
 //! An entry `@@ label @os` (`windows`, `linux`, `macos`) is used on that system instead of the plain one, for
 //! the few outputs that differ by system. `SIQ_BLESS=1` writes the plain entries from the compiler under test

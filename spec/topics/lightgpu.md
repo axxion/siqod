@@ -54,7 +54,7 @@ A frame of 160 by 96 (a ground, two walls, ao, sky openness and emissive varying
 
 ## Not yet
 
-The height plane of a G-buffer (`sprite.Frame` has none; the depth gives the place), compute for the shadow march, a Linux window. `docs/tasks.md` 5.11h3.
+The height plane of a G-buffer (`sprite.Frame` has none; the depth gives the place), compute for the shadow march, a Linux window (item 5.11h3).
 
 ## Errors
 

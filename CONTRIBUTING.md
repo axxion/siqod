@@ -46,7 +46,7 @@ For a program of your own: `bin/siq check FILE`, `bin/siq run FILE`, `bin/siq te
 - **A new `extern "c"` function** of `compiler/std` (a call into the system): add its row to `compiler/tests/externs.table` (module, name, class); `compiler/tests/externs.rs` fails without it and checks the class against `selfhost/src/core_lower.sq`. The module's own functions that call the system stand for an effect there (`owned_effect`; in `std.task` only the functions named in `task_owned`): a new one is not charged as that effect until it is named. Extern names are global: start them with the module's prefix.
 - **Generated files** (`selfhost/src/stdsrc.sq`, `compiler/std/unicode_data.sq`, recorded expectations) say in their header which script writes them. Run the script; do not edit them by hand.
 - **Spec size limits** (checked by `compiler/tests/spec.rs`): `spec/siqod.llms.md` under 16,000 characters, `spec/core.md` at most 4,400, each sheet in `spec/topics/` under 9,000. They are read whole by a model, so a sentence added must pay for itself. Every code example in them is compiled by the suite.
-- **Docs**: a finished item adds one entry to the Log in `docs/tasks.md` with what was checked and on which systems. Do not claim a target or system as verified unless a test ran there.
+- **Docs**: the commit message or pull request says what was checked and on which systems. Do not claim a target or system as verified unless a test ran there.
 - **Behaviour is deterministic**: the same program gives the same output on the interpreter, native and wasm. A change that makes them differ needs a stated reason.
 
 ## Spec budget

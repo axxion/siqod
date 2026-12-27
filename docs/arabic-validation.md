@@ -1,6 +1,6 @@
 # Arabic shaping: how it is validated
 
-The Arabic shaper (`std.shape_ar`, item 9.815 of `docs/tasks.md`) is checked against three things: rules written from the Unicode data by code that shares nothing with it, fonts made byte by byte, and the output of a reference shaper on real faces. This page says what each covers and how to make the third, because that one needs a program and fonts that are not in the tree.
+The Arabic shaper (`std.shape_ar`, item 9.815) is checked against three things: rules written from the Unicode data by code that shares nothing with it, fonts made byte by byte, and the output of a reference shaper on real faces. This page says what each covers and how to make the third, because that one needs a program and fonts that are not in the tree.
 
 ## What runs without anything private
 

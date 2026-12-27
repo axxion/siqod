@@ -1,4 +1,4 @@
-//! The equality corpus of the vector paths (item 9.210 of docs/tasks.md): a vector way to compute what a scalar loop computes must
+//! The equality corpus of the vector paths (item 9.210): a vector way to compute what a scalar loop computes must
 //! give the same bits, in the same order of operations, with the same trap. The program is `lib/vec_equal.sq`; its sections run on
 //! the interpreter (the oracle) and as a native executable, and the two outputs must be the same text.
 //!

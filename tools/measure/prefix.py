@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Can the compiler judge a half-written program? (docs/tasks.md 9.205; no model, no network.)
+"""Can the compiler judge a half-written program? (item 9.205; no model, no network.)
 
     python tools/measure/prefix.py --siq PATH/TO/siq [--out FILE] [--jobs N]
 

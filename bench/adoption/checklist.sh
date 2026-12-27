@@ -1,7 +1,7 @@
 #!/bin/sh
 # The day-one tooling checklist (item 9.124): what a new user's first hour needs, on a fresh `siq new` package.
 #     sh bench/adoption/checklist.sh path/to/siq
-# Each row is `ok`, `open: <item>` (a task in docs/tasks.md), `not planned` or `deferred`. A row that fails prints `FAIL` with the
+# Each row is `ok`, `open: <item>` (a task of the task list), `not planned` or `deferred`. A row that fails prints `FAIL` with the
 # command's output and the script exits 1. Offline: nothing is fetched; the registry is a directory in the scratch folder.
 set -u
 [ $# -eq 1 ] || { echo "usage: sh bench/adoption/checklist.sh path/to/siq" >&2; exit 2; }

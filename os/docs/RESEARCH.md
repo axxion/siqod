@@ -8,15 +8,15 @@
 
 ## 1. Synthesis of Existing Siqod Research
 
-Direct lessons carried from the repository's existing research tracks into the SiqodOS design:
+Direct lessons carried from the project's earlier research (the R notes themselves are not part of this repository) into the SiqodOS design:
 
 | Source | Verified Finding | SiqodOS Design Decision |
 |---|---|---|
-| [R27: Effect Ceilings](../../docs/deepsearch/R27%20Effect%20Ceilings%20for%20Agentic%20Code.md) | Language-only sandboxes fail against compiler/runtime escapes; static effect ceilings require an OS kernel backstop. Meta's **Agents Rule of Two** is a key session invariant. | Siqod's static effect lattice maps 1-to-1 onto the kernel's hardware-enforced Capability Table (`CSpace`). `CapMgr` enforces Rule of Two at the capability/IPC boundary. |
-| [R2: Confidential & Hardware Safety](../../docs/research/R2-confidential-and-hardware-safety.md) | Siqod `std.task` uses stackless state machines, naturally compatible with x86-64 CET shadow stacks. Async hardware memory tagging is bypassable; language checks must never be traded away. | Kernel enables **PML4 + NX + SMEP + SMAP** (and CET when present) while keeping all Siqod memory and bounds checks intact. |
-| [R10: Information Flow](../../docs/research/R10-information-flow.md) | `Secret[T]` enforces explicit secrecy against logs/formatters/encoders; physical memory scrubbing requires explicit zeroing on release. | Kernel PMM enforces **zero-on-free** for all released user and secret physical frames. |
-| [R1: Energy](../../docs/research/R1-energy.md) | Idle wakeups dominate energy waste; hardware energy counters (RAPL) are a side channel (PLATYPUS). | Kernel uses a **tickless one-shot APIC timer** and halts idle cores (`hlt`); performance/energy counters require explicit capability. |
-| [R5: Accelerators](../../docs/research/R5-accelerators.md) | Hardware matrix units are not bit-identical across vendors; integer accumulation and fixed-order CPU SIMD preserve bit identity. | Default kernel and service logic stays bit-exact and deterministic; future accelerated paths are explicitly opt-in. |
+| R27: Effect Ceilings | Language-only sandboxes fail against compiler/runtime escapes; static effect ceilings require an OS kernel backstop. Meta's **Agents Rule of Two** is a key session invariant. | Siqod's static effect lattice maps 1-to-1 onto the kernel's hardware-enforced Capability Table (`CSpace`). `CapMgr` enforces Rule of Two at the capability/IPC boundary. |
+| R2: Confidential & Hardware Safety | Siqod `std.task` uses stackless state machines, naturally compatible with x86-64 CET shadow stacks. Async hardware memory tagging is bypassable; language checks must never be traded away. | Kernel enables **PML4 + NX + SMEP + SMAP** (and CET when present) while keeping all Siqod memory and bounds checks intact. |
+| R10: Information Flow | `Secret[T]` enforces explicit secrecy against logs/formatters/encoders; physical memory scrubbing requires explicit zeroing on release. | Kernel PMM enforces **zero-on-free** for all released user and secret physical frames. |
+| R1: Energy | Idle wakeups dominate energy waste; hardware energy counters (RAPL) are a side channel (PLATYPUS). | Kernel uses a **tickless one-shot APIC timer** and halts idle cores (`hlt`); performance/energy counters require explicit capability. |
+| R5: Accelerators | Hardware matrix units are not bit-identical across vendors; integer accumulation and fixed-order CPU SIMD preserve bit identity. | Default kernel and service logic stays bit-exact and deterministic; future accelerated paths are explicitly opt-in. |
 | [Verification](../../docs/verification.md) | Keep the trusted checker small (`proofcheck.sq`), and back every critical invariant with independent oracles, property tests, and mutation checks. | Keep Ring 0 TCB minimal; test every hardware-independent kernel module on the host with reference oracles, `prop` tests, and `siq test --sim`. |
 
 ---
@@ -42,7 +42,7 @@ Audit of the existing Siqod compiler for bare-metal x86-64 UEFI support:
 * **Freestanding runtime** ([runtime.sq](../../selfhost/src/runtime.sq)): Static `@arena` allocator, stackless `std.task`, trap handling, and `Ptr.from_addr` MMIO.
 * **Static checkers**: `--verify-regs`, `--verify-proofs`, `!noalloc`, `!nopanic`, `siq selfcheck-ct`.
 
-### Compiler Work Tracked by the Main Siqod Compiler Team (`docs/tasks.md` 9.566+)
+### Compiler Work Tracked by the Main Siqod Compiler Team (items 9.566+)
 Tracked and coordinated via [../REQUESTS.md](../REQUESTS.md):
 1. `--target uefi-x86_64` PE32+ output (`Subsystem = 10`, no `.idata`/`.rsrc`, valid `.reloc`, MS x64 `efi_main`).
 2. Privileged x86-64 operations designed as typed `std.x86` primitives (port I/O, `CR0/2/3/4`, `GDT/IDT/TSS`, `MSR`, `invlpg`, `cpuid`, `swapgs`, `syscall/sysretq`, `iretq`, atomics).

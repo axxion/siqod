@@ -1,12 +1,12 @@
 # Compiler Requests (`os/` -> Main Siqod Compiler Track)
 
 This file tracks every compiler/stdlib feature required by `os/` (Phases 0–4).
-All compiler implementation is owned by the main Siqod compiler track (`docs/tasks.md` 9.566+); `os/` does not touch `selfhost/`, `compiler/`, `spec/`, or `docs/tasks.md`.
+All compiler implementation is owned by the main Siqod compiler track (items 9.566+); `os/` does not touch `selfhost/`, `compiler/`, or `spec/`.
 
 ---
 
 ## REQ-001: `--target uefi-x86_64` PE32+ Application Output
-- **Status:** Delivered (`docs/tasks.md` 9.566+)
+- **Status:** Delivered (items 9.566+)
 - **Why:** Required to produce `\EFI\BOOT\BOOTX64.EFI` for both WSL Ubuntu QEMU+OVMF and real x86-64 UEFI PC boot.
 - **Details:**
   - PE32+ image with `Subsystem = 10` (`IMAGE_SUBSYSTEM_EFI_APPLICATION`), no `.idata` (DLL imports) and no `.rsrc` (Windows manifest).
@@ -25,7 +25,7 @@ let _st = system_table
 ---
 
 ## REQ-002: Typed Privileged x86-64 Operations (`std.x86`)
-- **Status:** Accepted / Designed as typed `std.x86` on compiler track (`docs/tasks.md` 9.566+)
+- **Status:** Accepted / Designed as typed `std.x86` on compiler track (items 9.566+)
 - **Why:** Phase 1–2 kernel code needs safe, typed access to x86-64 hardware control instructions without raw stringly-typed inline assembly.
 - **Required primitives (Phase 1):**
   - Port I/O: `in8(port: U16) -> U8`, `out8(port: U16, val: U8)`, `in16`/`out16`, `in32`/`out32` (COM1 serial, legacy 8259 PIC masking).
@@ -52,7 +52,7 @@ x86.out8(0x3F8, b)
 ---
 
 ## REQ-003: x86-64 `@interrupt(N)` ISR Framing
-- **Status:** Accepted / In progress on compiler track (`docs/tasks.md` 9.566+)
+- **Status:** Accepted / In progress on compiler track (items 9.566+)
 - **Why:** Currently `interrupt_handlers` is wired only for `freestanding-riscv64`. Phase 1 needs x86-64 exception (`#PF`, `#GP`, `#DF`) and Local APIC timer interrupt handlers.
 - **Details:**
   - Saves/restores all clobbered general-purpose registers, distinguishes exceptions with vs. without hardware error codes, returns via `iretq`.
@@ -93,7 +93,7 @@ x86.enter_user(x86.fn_addr(kernel_cont), 0xFFFF880000105000, 0x002, 0x08, 0x10)
 ---
 
 ## REQ-006: `@naked` (Prologue-Free Entry) Function Attribute
-- **Status:** Delivered (`docs/tasks.md` 9.637; verified in `os/kernel` `lstar_entry`)
+- **Status:** Delivered (item 9.637; verified in `os/kernel` `lstar_entry`)
 - **Why:** `IA32_LSTAR` `syscall` entry, SMP Application Processor (AP) 64-bit entry points after SIPI, and low-level context-switch stubs enter with no valid compiler stack frame (`RSP` is either still the user stack or a freshly loaded per-CPU stack). Without `@naked`, the compiler emits a prologue and stack-limit check (`D_UEFI_STACK`) before `swapgs` and stack switching can run, forcing `os/libs/user_bin` to emit hand-encoded byte trampolines.
 - **Minimal example:**
 ```siqod
@@ -110,7 +110,7 @@ x86.swapgs()
 ---
 
 ## REQ-007: Freestanding Ring 3 User-Space Target (`--target x86_64-none` / ELF64)
-- **Status:** Delivered (`docs/tasks.md` 9.638; verified with `os/user/hello_user.sq` and `kernel_core.elf_loader`)
+- **Status:** Delivered (item 9.638; verified with `os/user/hello_user.sq` and `kernel_core.elf_loader`)
 - **Why:** Currently `os/kernel` embeds flat x86-64 machine-code programs from `os/libs/user_bin` for Ring 3 services (IPC clients, VirtIO-blk driver, filesystem service). Compiling pure Siqod packages like `os/libs/fs` (`cas_fs`) and `os/libs/hw_model` (`virtio_blk`) directly into freestanding Ring 3 ELF64 binaries (no UEFI boot services, no `std.io` host syscalls, custom syscall runtime) will allow full Siqod user-space services without hand-encoded binaries.
 - **Minimal example:**
 ```siqod

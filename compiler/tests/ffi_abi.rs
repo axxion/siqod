@@ -4,7 +4,7 @@
 //! as `@export(c)` functions, is called by it); both sides fold every field into a number and the program compares
 //! them with numbers Python computed. The samples here are 40 cases of each kind (`sample_posix.*` through `dlopen`,
 //! `sample_win.*` through `LoadLibraryA` and a DLL named by `@link`); thousands are run by hand with `gen.py`
-//! (see the log of 5.6c5d in `docs/tasks.md`). The C library is built by the C compiler of the host (`cl`, `gcc`, `clang`);
+//! (item 5.6c5d). The C library is built by the C compiler of the host (`cl`, `gcc`, `clang`);
 //! without one the test is skipped.
 #![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 

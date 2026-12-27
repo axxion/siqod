@@ -1,4 +1,4 @@
-"""A measurement harness that layout noise cannot fool (items 9.192 and 9.314 of docs/tasks.md).
+"""A measurement harness that layout noise cannot fool (items 9.192 and 9.314).
 
     python layout.py [--siq A] [--siq-b B] [--suite scaled,float,gaps,beat-rust,perf | FILE.sq | DIR ...] [--only a,b]
                      [--seeds K] [--seed-base N] [--runs R] [--axes code,stack,heap,all] [--div D] [--cpu N | --no-pin]

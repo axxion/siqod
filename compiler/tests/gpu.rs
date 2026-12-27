@@ -1361,7 +1361,7 @@ fn cs(i: CI, @group(0) @binding(0) mut s: gpu.Storage[P]) {
 
 /// 5.9g2d2, the oracle: Khronos' `spirv-val` accepts every module of the corpus (all 40 goldens, SPIR-V 1.3 under Vulkan 1.1's rules, and under the plain 1.3
 /// rules). The tool is not part of the compiler: where it is not installed (Windows, macOS; Linux: `apt install spirv-tools`) the test says so and passes. The
-/// Linux run is part of the documented check (`docs/tasks.md`, 5.9g2d2).
+/// Linux run is part of the documented check (item 5.9g2d2).
 #[test]
 fn spirv_val_accepts_every_golden_module_where_it_is_installed() {
     let tool = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".to_string());

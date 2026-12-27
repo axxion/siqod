@@ -1,4 +1,4 @@
-"""Fourteen programs of an independent audit (items 9.318 to 9.329 of docs/tasks.md): each is `gNN_name.sq` and a std-only Rust twin
+"""Fourteen programs of an independent audit (items 9.318 to 9.329): each is `gNN_name.sq` and a std-only Rust twin
 `gNN_name.rs` that print the same line.
 
     python run.py [--siq path/to/siq] [--runs N] [--only g06,g13] [--smoke] [--md out.md]

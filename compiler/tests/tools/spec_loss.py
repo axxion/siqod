@@ -63,7 +63,7 @@ REWORDED = [
     ("a `main` may return an `Int` (the status) or a `Res` (status 1 on `err`)", "siqod.llms.md: `main` may return an `Int` (the status) or a `Res` (1 on `err`)"),
     ("`csv`, `regex`, `date`, `cli`", "siqod.llms.md: the same modules, `regex` last with its own pointer (`siq topic regex`)"),
     ("Library (more: `siq api std.x`, `siq topic collections|text`)", "core.md: the same line, `collections|text|regex`"),
-    # 9.448 to 9.452 (the sheet after run 2: every cut has a census number in docs/eval-run2.md and the Log).
+    # 9.448 to 9.452 (the sheet after run 2: every cut has a census number).
     ("\\n \\t \\\\ \\\"", "siqod.llms.md lists the escapes (`\\n \\r \\t \\0 \\\\ \\\" \\'`); the core keeps `\\{` (14, 5, 0 and 6 of the 120 programs of run 2 use `\\n`, `\\t`, `\\\\`, `\\\"`; no compile error of run 2 is an escape error)"),
     ("`max(a,b)`", "core.md and siqod.llms.md write `max` and `gcd` after `min(a,b)`: the same two arguments"),
     ("`gcd(a,b)`", "core.md and siqod.llms.md write `max` and `gcd` after `min(a,b)`: the same two arguments"),

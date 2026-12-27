@@ -1,4 +1,4 @@
-//! The two-wide float loops (item 9.213 of docs/tasks.md). On the native x86-64 and AArch64 targets `opt.vector_loops` makes an
+//! The two-wide float loops (item 9.213). On the native x86-64 and AArch64 targets `opt.vector_loops` makes an
 //! elementwise loop over `List[Float]` two elements at a time (`mulpd`, `addpd`, never a fused operation) behind a test before the loop,
 //! and the scalar loop does the rest. What this file holds: (1) the program `lib/vec_loops.sq` runs on the interpreter (which never
 //! vectorises: the definition), as a native executable and as one built with `--opt=all,novec`, for every kernel, length from 0 to 257 and

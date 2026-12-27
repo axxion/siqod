@@ -241,7 +241,7 @@ fn the_pinned_seed_writes_the_recorded_bytes() {
 }
 
 /// A seed that cannot build the tree makes a fresh clone unbuildable (the sources started to use something the pinned
-/// compiler refuses): the rule in `docs/tasks.md` (R.2g) is a new seed whenever that happens. Stage 1 only; stage 2 = stage 3
+/// compiler refuses): the rule of `docs/seed-release.md` (R.2g) is a new seed whenever that happens. Stage 1 only; stage 2 = stage 3
 /// is `bootstrap.rs`. Once the tree has outgrown the seed (the chain of `bootstrap/chain.sha256` is what builds it then:
 /// `docs/verification.md`, "The trust chain"), the test does not pretend: it builds what the seed can still build, the
 /// commit that the chain names after the seed's own (the bridge, built by this seed), and says so; without that commit in
@@ -284,7 +284,7 @@ fn the_pinned_seed_builds_the_tree() {
     let errors = |e: &str| e.lines().filter(|l| l.starts_with("error")).take(5).collect::<Vec<_>>().join("\n");
     if links.is_empty() {
         let _ = std::fs::remove_dir_all(&dir);
-        panic!("the pinned seed {tag} cannot build selfhost/ and bootstrap/chain.sha256 names no bridge after it: pin a new seed (docs/tasks.md R.2g)\n{}", errors(&o.stderr));
+        panic!("the pinned seed {tag} cannot build selfhost/ and bootstrap/chain.sha256 names no bridge after it: pin a new seed (docs/seed-release.md)\n{}", errors(&o.stderr));
     }
     let git = |args: &[&str]| Command::new("git").arg("-C").arg(root()).args(args).output();
     let mut compiler = seed;

@@ -1,4 +1,4 @@
-//! Vectors in registers on x86-64 (9.422 of docs/tasks.md): an operation of two vectors is made in the register of its result (`op d, y`
+//! Vectors in registers on x86-64 (9.422): an operation of two vectors is made in the register of its result (`op d, y`
 //! after `d = x`, not through xmm0 and xmm1 with a copy in and a copy out), the result takes the register of the first operand when it
 //! dies, a block parameter and its argument share a register, the store of a vector into a list is no call for the allocator (its
 //! out-of-line path keeps every register) and xmm15 is allocatable. The answers must be the interpreter's, to the bit, and the code must

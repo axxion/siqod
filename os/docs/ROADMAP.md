@@ -1,7 +1,7 @@
 # SiqodOS — Phased Engineering Roadmap & Verification Gates
 
 > **Status:** **Phases 0–2 are accepted and active.** Phases 4–5 (built-in local LLM engine, AI-first intent shell) are explicitly **deferred** until Phases 0–2 pass all gates and the Siqod language/SIMD stack matures.
-> **Boundary Rule:** All OS work stays strictly under `os/`. Compiler changes (`selfhost/`, `compiler/`, `spec/`, `docs/tasks.md` 9.566+) are owned by the main Siqod compiler track and coordinated via [../REQUESTS.md](../REQUESTS.md).
+> **Boundary Rule:** All OS work stays strictly under `os/`. Compiler changes (`selfhost/`, `compiler/`, `spec/`; items 9.566+) are owned by the main Siqod compiler track and coordinated via [../REQUESTS.md](../REQUESTS.md).
 
 ---
 
@@ -31,7 +31,7 @@ flowchart LR
 | 0.A6 | Canonical IPC codec & channel model | `os/libs/ipc` | Round-trip properties, <=256B fast path, cap/VMO handle transfer validation. |
 | 0.A7 | Safe QEMU+OVMF WSL Ubuntu runner draft | `os/tools/run_qemu.sh` | Guarded with `/root/.siq` check, `flock`, `timeout`, `mktemp -d`, no `rm -rf` on vars/globs. |
 
-### Track B — Compiler Side (Owned by Main Siqod Track, `docs/tasks.md` 9.566+)
+### Track B — Compiler Side (Owned by Main Siqod Track, items 9.566+)
 * `--target uefi-x86_64` PE32+ output (`Subsystem = 10`, MS x64 `efi_main`).
 * Typed privileged x86-64 operations (`std.x86`).
 * x86-64 `@interrupt(N)` ISR framing (`!noalloc !nopanic`).

@@ -728,7 +728,7 @@ fn validator(python: &str, args: &[&Path]) -> Out {
 
 /// The bills and the SARIF of several trees against the official JSON schemas (items 7.13, 9.116, 9.886). The schema files are not
 /// in the repository (their licences are not ours): they are read from `SIQOD_STANDARDS_DIR`, else from
-/// `docs/kituplar/serbest5/standartlar`, and without them (or without Python) the check is skipped with a message. The licence list
+/// the default path below, and without them (or without Python) the check is skipped with a message. The licence list
 /// that the CycloneDX schema refers to (`spdx.schema.json`) is not among the files: `license.id` is reported as unchecked.
 #[test]
 fn bills_and_sarif_follow_the_official_schemas() {

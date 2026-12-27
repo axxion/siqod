@@ -1,4 +1,4 @@
-//! The fixed-tree sums `sum_tree` and `dot` (item 9.214 of docs/tasks.md). The order is part of the definition: four accumulators take the elements by place
+//! The fixed-tree sums `sum_tree` and `dot` (item 9.214). The order is part of the definition: four accumulators take the elements by place
 //! modulo 4, the up to three elements that are left are added to the first in order, the result is `(a0 + a1) + (a2 + a3)`. This file computes the same
 //! numbers in Rust (IEEE doubles, no fused operation) and compares them with what `lib/dot_tree.sq` prints on the interpreter and as native
 //! executables with and without the vector loops, at every length from 0 to 70 and at 10^6.

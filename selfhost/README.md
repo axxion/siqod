@@ -3,8 +3,8 @@
 This is the compiler of record: it builds itself, and new features of the language, the library and the tools
 go into it alone. It was written part by part after the Rust compiler of the project's beginnings and checked
 against it on every source file of the repository and on broken copies of them, until the two agreed exactly on
-every command, program and executable; the Rust compiler is now frozen in `bootstrap/rust/` (R.2f in
-`docs/tasks.md`), a seed of last resort. The table says what each part was made to match.
+every command, program and executable; the Rust compiler is now frozen in `bootstrap/rust/` (item
+R.2f), a seed of last resort. The table says what each part was made to match.
 
 | Part | Status |
 |---|---|

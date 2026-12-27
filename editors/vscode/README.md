@@ -56,7 +56,7 @@ What this does not prove: the extension was never loaded in VS Code in this repo
 4. The packaging tool `vsce` (`npm install --save-dev @vscode/vsce`), then `npx vsce package` to produce `siqod-0.0.1.vsix`, installed with `code --install-extension siqod-0.0.1.vsix`.
 5. A publisher account to publish to a marketplace under the name `siqod` (the `publisher` in `package.json` is a placeholder).
 
-These steps need network access and a decision by the maintainer, so they are listed in `docs/tasks.md` as open.
+These steps need network access and a decision by the maintainer, so they are still open.
 
 ## Licence
 

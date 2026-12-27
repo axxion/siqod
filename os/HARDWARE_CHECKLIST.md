@@ -63,7 +63,7 @@ Read the fixed top-right **Stage Banner** and any red/amber `[ERR]` / `[WARN]` l
    - Add empty file `\SQDIR001\XHCI.ON` to force the live xHCI USBLEGSUP handoff + scratchpads + Enable Slot even where a PS/2 controller exists (on a machine without PS/2 the live path is already chosen automatically: `KBD_POLICY ... xhci=auto live_by_policy=1`; `XHCI.OFF` forbids it). If `SHELL_READY` shows but the keyboard is dead and `KBD_POLICY` says `ps2=1`, the firmware may have stopped emulating PS/2: put `XHCI.ON` on the stick and boot again.
    - There is no write opt-in file: a disk with real data on it is never approved by the `PartitionGate`.
 
-### 7. Hardware Result Matrix (Record One Row Per Machine in `os/HARDWARE_LIST.md`)
+### 7. Hardware Result Matrix (Record One Row Per Machine)
 Fill in every field from the screen photos and inventory:
 - Machine maker / model / BIOS vendor & version
 - GOP resolution & stride; RAM total & `above4g_pages`

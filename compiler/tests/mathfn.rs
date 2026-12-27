@@ -4,7 +4,7 @@
 //! The package `tests/mathfn` prints 32 digest lines (per function the results over 3000 arguments drawn by a fixed generator, and over about 70 special
 //! values: zeros, infinities, NaN, the edges of every branch). `expected_math.txt` holds the lines: the program's own output, accepted only after
 //! `tools/measure_math.py` (mpmath at 60 digits, exact Fractions for `fmod` and `rem`) found every function within 2 ulp of the correctly rounded result
-//! (the committed table in `docs/tasks.md` is the 10^6-argument run); they must be the same on the interpreter, natively (1, 2 and 8 threads), on `wasm`
+//! (the reference table is that of the 10^6-argument run); they must be the same on the interpreter, natively (1, 2 and 8 threads), on `wasm`
 //! and under qemu for `linux-arm64` and `linux-riscv64` where it is there. `src/props.sq` holds the special values of IEEE 754 and C99, exact cases,
 //! the odd and even symmetry and the monotonicity (`prop`).
 

@@ -2,7 +2,7 @@
 //! calls, with the structures laid out as the public documentation describes them (a C compiler lays them out, so an offset the module reads wrong shows here),
 //! raises a session request that the module must accept, and sends every message back. The library is built by the C compiler of the host; without one
 //! the test is skipped. Linux on x86-64 and macOS on Apple Silicon (both run by hand with the cross-built program); Windows differs in the library name and the export macro only and was not run.
-//! With the real library, see the manual list of 5.12f in `docs/tasks.md`.
+//! With the real library, see `siq topic steam` (manual check, item 5.12f).
 #![cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 
 mod common;

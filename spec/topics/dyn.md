@@ -81,4 +81,4 @@ An `impl` of a generic type declares the parameters again, with their bounds: `i
 
 ## Not yet
 
-`Json` of a `dyn`, and a generic trait with a type parameter as argument (`dyn Get[T]`), are errors with a way out, not crashes; `docs/tasks.md` 6.3b4a lists them.
+`Json` of a `dyn`, and a generic trait with a type parameter as argument (`dyn Get[T]`), are errors with a way out, not crashes (open item 6.3b4a).

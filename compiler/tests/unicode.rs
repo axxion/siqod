@@ -99,7 +99,7 @@ fn the_official_break_tests_agree_except_where_the_version_differs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The compacted copies are what `tools/conformance.py` makes of the archives (the archives are private, in `docs/kituplar`: skipped without them or without Python).
+/// The compacted copies are what `tools/conformance.py` makes of the archives (the archives are not tracked: skipped without them or without Python).
 #[test]
 fn the_compacted_conformance_files_are_what_the_archives_give() {
     let (a, b) = (common::root().join("docs/kituplar/serbest5/unicode-16.0.0-ucd.zip"), common::root().join("docs/kituplar/free3/unicode/UCD-18.0.0.zip"));
