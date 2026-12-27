@@ -150,6 +150,19 @@ fn a_pop_loop_makes_no_option_and_no_row_object() {
 
 /// An element of a flat list that only some branches use is built there, once in each, and never where it was read (`opt.sink_flat_structs`); one that is used in two places of the same
 /// run, or in a loop inside, is built once, where it was read.
+/// A struct that is already just before the push that takes it is not "moved" there (`opt.sink_flat_reads`): the move changed nothing, was counted as a change on every
+/// round, and ran the optimizer to its limit (a flat self-build took 23 percent longer than a boxed one, 3 percent without it).
+#[test]
+fn a_struct_already_before_its_push_is_not_moved_again() {
+    let src = "struct V {\n    a: Int\n    b: Int\n}\n\nfn main() {\n    var xs: List[V] = []\n    for i in 0..10 {\n        xs.push(V { a: i, b: i * 2 })\n    }\n    var h = 0\n    for x in xs {\n        h += x.a + x.b\n    }\n    print(\"{h}\")\n}\n";
+    let dir = common::program("settle.sq", src);
+    let o = common::siq_in(&dir, &["sir", "settle.sq", "--opt=all,flat", "--opt-stats"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let fired = o.stderr.lines().find_map(|l| l.strip_prefix("OPT-STAT: pass:flatrows ")).unwrap_or_else(|| panic!("no count of flatrows: {}", o.stderr));
+    assert_eq!(fired.trim(), "0", "flatrows reports a change in a program it has nothing to change in");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_row_is_built_in_the_branch_that_uses_it() {
     let dir = common::program("branches.sq", &lf(include_str!("flatlist/branches.sq")));
