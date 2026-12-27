@@ -33,6 +33,11 @@ fn word(b: &[u8], at: usize, n: usize) -> u64 {
 
 /// Load the `PT_LOAD` segments of `image` and call its entry: the status and the console's text.
 fn boot(image: &[u8]) -> (i64, String) {
+    boot_then(image, |_| ())
+}
+
+/// `boot`, and `look` at the console's text while the memory of the image is still there.
+fn boot_then(image: &[u8], look: impl Fn(&str)) -> (i64, String) {
     let entry = word(image, 0x18, 8);
     let (phoff, phsize, phnum) = (word(image, 0x20, 8) as usize, word(image, 0x36, 2) as usize, word(image, 0x38, 2) as usize);
     let mut loads = vec![];
@@ -58,6 +63,7 @@ fn boot(image: &[u8]) -> (i64, String) {
         let exit = start();
         let len = (exit.console as *const u64).read() as usize;
         let text = String::from_utf8_lossy(std::slice::from_raw_parts(exit.console.add(8), len)).into_owned();
+        look(&text);
         #[cfg(windows)]
         VirtualFree(mem, 0, 0x8000);
         #[cfg(target_os = "linux")]
@@ -106,6 +112,42 @@ fn freestanding_limits_and_failures() {
     assert!(errs[0].contains("no operating system"), "{errs:?}");
     let errs = common::build_target("t.sq", "print(io.read_line().unwrap_or(\"\"))\n", "freestanding", false).unwrap().unwrap_err();
     assert!(errs[0].contains("no standard input"), "{errs:?}");
+}
+
+/// The program runs on a stack of the image (1 MiB) and checks it: a recursion ten thousand deep runs, one without end is the trap with its message and trace, the caller gets
+/// its registers and stack back, and nothing was written further below the limit than a small frame needs: with small frames, with frames of 60 KB (they are compared before they
+/// are taken, whichever way they are entered), and with calls that pass a hundred arguments on the stack.
+#[test]
+fn a_stack_overflow_traps_and_writes_nothing_below_the_stack() {
+    let small = "fn down(n: Int) -> Int {\nif n == 0 {\n0\n} else {\n1 + down(n - 1)\n}\n}\n".to_string();
+    let sum = |n: usize, at: &str| (0..n).map(|i| format!("a{i}{at}")).collect::<Vec<_>>().join(" + ");
+    let arrays: String = (0..30).map(|i| format!("let a{i}: Array[Int, 256] = [{}]\n", (0..256).map(|j| format!("n + {}", (i * j) % 97)).collect::<Vec<_>>().join(", "))).collect();
+    let large = format!("fn down(n: Int) -> Int {{\n{arrays}let r = if n == 0 {{ 0 }} else {{ down(n - 1) }}\nr + {}\n}}\n", sum(30, "[n % 256]"));
+    let params: Vec<String> = (0..100).map(|i| format!("a{i}: Int")).collect();
+    let turned: Vec<String> = (0..100).map(|i| format!("a{}", (i + 1) % 100)).collect();
+    let many = format!("fn turn(n: Int, {}) -> Int {{\nif n == 0 {{\n{}\n}} else {{\n1 + turn(n - 1, {})\n}}\n}}\nfn down(n: Int) -> Int {{\nturn(n, {})\n}}\n", params.join(", "), sum(100, ""), turned.join(", "), (0..100).map(|i| format!("n + {i}")).collect::<Vec<_>>().join(", "));
+    for (name, f, fits, named) in [("small frames", &small, 10_000, "down"), ("large frames", &large, 9, "down"), ("many arguments", &many, 200, "turn")] {
+        for flags in [&[][..], &["--no-opt"]] {
+            let program = |n: u64| {
+                let src = format!("use std.x86\n{f}fn main() !ring0 !unsafe {{\nunsafe {{\nio.print(\"{{x86.stack_limit()}}\")\n}}\nio.print(\"{{down({n})}}\")\n}}\n");
+                common::build_target_with("t.sq", &src, "freestanding", flags).expect("it checks").unwrap_or_else(|e| panic!("{name}: {e:?}"))
+            };
+            let clean = |text: &str| {
+                let limit: usize = text.lines().next().unwrap().parse().unwrap();
+                // The room below the limit (8 KiB) but for its first 512 bytes: the memory was zero when the image was loaded.
+                let room = unsafe { std::slice::from_raw_parts((limit - 8192) as *const u8, 8192 - 512) };
+                assert!(room.iter().all(|&b| b == 0), "{name} {flags:?}: written below the stack");
+            };
+            let (status, out) = boot_then(&program(fits), clean);
+            assert_eq!((status, out.lines().count()), (0, 2), "{name} {flags:?}: {out}");
+            for _ in 0..2 {
+                let (status, out) = boot_then(&program(1 << 40), clean);
+                let rest = out.split_once('\n').unwrap().1;
+                assert_eq!(status, 101, "{name} {flags:?}: {out}");
+                assert!(rest.starts_with(&format!("error: stack overflow: recursion too deep for the stack of the image\n  in {named} at t.sq:")) && out.contains("  in main at t.sq:"), "{name} {flags:?}: {out}");
+            }
+        }
+    }
 }
 
 /// 7.9: the callbacks of `tests/bounds/ok_callbacks.sq` (bounded, so they neither allocate nor stop) print the same console on a

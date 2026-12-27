@@ -162,6 +162,8 @@ CoCall(Int,List[Int],List[RtArg],Int,Int)
 // The release of an object whose count is 1 or below (`IDrop`): nothing for an immortal object (9.16: the static empty list), else the drop
 // function of the target with the object, then the jump back.
 CoDrop(Int,Int,Int)
+// The stack overflow found in the prologue (`stack_trap`): the frame that was not taken, or -1.
+CoStack(Int)
 // A call like `CoCall` (the operands travel as bits) that keeps every register the function allocates: the instruction is not a
 // call for the allocator (`builtin_kind`), so values stay in caller-saved registers across it (`save_live`).
 CoCallKeep(Int,List[Int],List[RtArg],Int,Int)
@@ -2920,6 +2922,39 @@ self.a.jcc(x64.CC_GE,again)
 }
 self.a.alu_mi(x64.ALU_CMP,x64.Size.B64,x64.mem_base(RSP,-frame),0)
 }
+// The most bytes of arguments a call of the function puts on the stack (`push_stack_args`), rounded up: none for the calls whose arguments fit in the registers.
+fn outgoing(self)->Int{
+var most=0
+for b in self.order{
+for v in self.f.blocks[b].insts{
+match self.f.values[v].def{
+DInst(ICall(_,args))=>{
+if args.len()>6 and args.len()>most{
+most=args.len()
+}
+}
+// (the closure's own pointer may be one more)
+DInst(ICallIndirect(_,args))=>{
+if args.len()>5 and args.len()+1>most{
+most=args.len()+1
+}
+}
+_=>{}
+}
+}
+}
+if most==0{
+0
+}else{
+8*most+16
+}
+}
+// The out-of-line report of a stack overflow in the prologue (after the function's code): `frame` is the frame that was not taken, or -1 when it was.
+fn stack_trap(mut self,frame:Int)->Int{
+let l=self.a.new_label()
+self.cold.push((l,Cold.CoStack(frame)))
+l
+}
 fn prologue(mut self,slots:Int,simple:Bool){
 // The canonical frame address is rsp + 8 at the entry, then rbp + 16 (or rsp plus the pushes).
 var steps:List[(Int,dwarf.Step)]=[]
@@ -2967,6 +3002,20 @@ pushed+=1
 if not simple and(pushed*8+frame)%16!=8{
 frame+=8
 }
+// An x86-64 image without an operating system has no guard page under its stack: a function compares its frame with the limit in `runtime.D_STACK_LIMIT` (the entry sets it;
+// `std.uefi` and `std.x86` may move it) and traps instead of writing over what is below. A small frame is taken first, as `runtime.STACK_ROOM` has room for it, and a function that
+// calls nothing needs no check for one; a large frame, or one of a function that passes many arguments on the stack, is compared before the stack pointer moves, so that neither
+// the function nor an interrupt writes there.
+let need=if bare_x86(self.target){frame+self.outgoing()}else{0}
+if need>runtime.SMALL_FRAME{
+let over=self.stack_trap(frame)
+self.a.mov_rr(x64.Size.B64,SCRATCH,RSP)
+self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,SCRATCH,need)
+// (a frame larger than the address of the stack)
+self.a.jcc(x64.CC_B,over)
+self.a.alu_rm(x64.ALU_CMP,x64.Size.B64,SCRATCH,x64.mem_data(runtime.D_STACK_LIMIT))
+self.a.jcc(x64.CC_B,over)
+}
 if frame>0{
 // (the guard under the stack of a `freestanding-riscv64` image catches what grows into it, not what steps over it)
 if self.target==TARGET_FREESTANDING_RISCV64 and frame>=runtime.RV_GUARD-4096{
@@ -2979,11 +3028,9 @@ steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,cfa+frame)))
 }
 steps.push((self.a.pos(),dwarf.Step.SAlloc(frame)))
 }
-// A UEFI application runs on the firmware's stack, which has no guard page: a function that calls something first checks that its frame did not go
-// below the limit the entry set (`runtime.UEFI_STACK_BUDGET` under the entry's stack pointer; `std.uefi` may move it), and traps instead of writing over the firmware.
-if self.target==TARGET_UEFI_X86_64 and not simple{
-self.a.alu_rm(x64.ALU_CMP,x64.Size.B64,RSP,x64.mem_data(runtime.D_UEFI_STACK))
-self.trap_if(x64.CC_B,"stack overflow: recursion too deep for the firmware's stack")
+if bare_x86(self.target)and not simple and need<=runtime.SMALL_FRAME{
+self.a.alu_rm(x64.ALU_CMP,x64.Size.B64,RSP,x64.mem_data(runtime.D_STACK_LIMIT))
+self.a.jcc(x64.CC_B,self.stack_trap(-1))
 }
 // AArch64: x28 takes the frame now, in the lowest push when it can.
 self.a.settle()
@@ -3176,6 +3223,15 @@ self.trap(msg)
 CoTrapV(tpl,at,vals)=>{
 self.locate(at)
 self.trap_vals(tpl,vals)
+}
+CoStack(frame)=>{
+// (a call says which function it is, in five bytes: every function that calls something has one)
+if frame>=0{
+self.a.lea(SCRATCH,x64.mem_base(RSP,-frame))
+self.a.call(self.rt.overflow_big)
+}else{
+self.a.call(self.rt.overflow)
+}
 }
 CoCall(target,args,extra,result,back)=>{
 self.call_rt_then(target,args,extra)
@@ -3692,6 +3748,7 @@ CoCallKeep(_,_,_,_,_)=>{}
 CoSetFld(_,_,_,_,_,_,_)=>{}
 CoPut2(_,_,_)=>{}
 CoDup(_,_)=>{}
+CoStack(_)=>{}
 CoFenv(_)=>{}
 CoFused(_,_,_,_,_,_)=>{}
 }
@@ -10819,7 +10876,7 @@ self.store(v,RAX)
 }
 "uefi.sys_fixed"=>{
 // `std.uefi` (9.578): the address of the runtime's fixed words of a UEFI application (the block of the image handle, the system table and the
-// heap and stack words at +0, the stack limit at +`UEFI_STACK_AT-UEFI_WORDS_AT`).
+// heap and stack words at +0, the stack limit at +`D_STACK_LIMIT-D_UEFI_WORDS`).
 self.a.lea(RAX,x64.mem_data(runtime.D_UEFI_WORDS))
 self.store(v,RAX)
 }
@@ -12193,6 +12250,20 @@ self.into(RAX,args[0])
 self.a.seg_base_op(if op=="wrfsbase"{2}else{3},RAX)
 self.x86_unit(v)
 }
+"stack_limit"=>{
+self.a.load(B64,RAX,x64.mem_data(runtime.D_STACK_LIMIT))
+self.store(v,RAX)
+}
+"set_stack_limit"=>{
+self.into(RAX,args[0])
+self.a.store(B64,x64.mem_data(runtime.D_STACK_LIMIT),RAX)
+self.x86_unit(v)
+}
+"set_interrupt_stack"=>{
+self.into(RAX,args[0])
+self.a.store(B64,x64.mem_data(runtime.D_INT_STACK),RAX)
+self.x86_unit(v)
+}
 "read_rflags"=>{
 self.a.rflags_to_rax()
 self.store(v,RAX)
@@ -12314,7 +12385,7 @@ _=>self.rc_errs.push("internal error: `{f.name}` is `@naked` and holds an instru
 // is on the interrupted code's own stack. The entry (1) clears the direction flag, (2) saves the 15 general registers, and the 16 `xmm` registers when
 // the handler or a function it reaches uses a float or a vector (the others it cannot spoil), (3) gives the handler the address of the frame in `rdi`, and the
 // error code in `rsi` when it takes one, (4) aligns the stack to 16 (the interrupted code may have any `rsp`: `rbp`, which the entry saved, keeps the old one),
-// (5) calls the handler, (6) restores everything, drops the error code and returns with `iretq`.
+// (5) calls the handler with the stack limit of the stack it runs on, (6) restores everything, drops the error code and returns with `iretq`.
 fn emit_interrupt_stub(mut self,funcs:List[sir.Func],fid:Int,vector:Int){
 let has_code=x86_has_code(vector)
 let n=funcs[fid].params.len()
@@ -12357,8 +12428,28 @@ self.a.lea(7,x64.mem_base(5,at))
 if n==2 and has_code{
 self.a.load(B64,6,x64.mem_base(5,120))
 }
+// The limit of the stack check is that of the interrupted code's stack. When the processor changed stacks (an entry of the interrupt stack table, or the one of ring 0
+// for code of another ring: the `rsp` it pushed is not where the frame ends) the handler's own begins here and has the size the program gave (`x86.set_interrupt_stack`): the
+// limit is its low end while the handler runs. A check that is off (0) stays off, and a size that reaches below address 0 turns it off for the handler. rbx keeps the old limit.
+let kept=self.a.new_label()
+self.a.load(B64,RBX,x64.mem_data(runtime.D_STACK_LIMIT))
+self.a.test_rr(B64,RBX,RBX)
+self.a.jcc(x64.CC_E,kept)
+self.a.lea(RCX,x64.mem_base(5,at+40))
+self.a.load(B64,RAX,x64.mem_base(5,at+24))
+self.a.alu_rr(x64.ALU_SUB,B64,RAX,RCX)
+// (the processor aligns `rsp` to 16 before it pushes)
+self.a.alu_ri(x64.ALU_CMP,B64,RAX,16)
+self.a.jcc(x64.CC_B,kept)
+self.a.mov_ri(RDX,0)
+self.a.alu_ri(x64.ALU_ADD,B64,RCX,runtime.INT_ROOM)
+self.a.alu_rm(x64.ALU_SUB,B64,RCX,x64.mem_data(runtime.D_INT_STACK))
+self.a.cmov(x64.CC_B,B64,RCX,RDX)
+self.a.store(B64,x64.mem_data(runtime.D_STACK_LIMIT),RCX)
+self.a.bind(kept)
 self.a.alu_ri(x64.ALU_AND,B64,RSP,-16)
 self.a.call(self.labels[fid])
+self.a.store(B64,x64.mem_data(runtime.D_STACK_LIMIT),RBX)
 if float_use{
 for i in 0..16{
 self.a.movdqu_load(i,x64.mem_base(5,-256+16*i))
@@ -14518,7 +14609,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),row_drop:-1,tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
+var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0,overflow:0,overflow_big:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),row_drop:-1,tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
@@ -14581,6 +14672,10 @@ target==TARGET_WINDOWS or target==TARGET_WINDOWS_ARM64
 pub fn waits_for_wake(target:Int)->Bool{
 target==TARGET_WINDOWS or target==TARGET_WINDOWS_ARM64 or target==TARGET_MACOS or target==TARGET_LINUX or target==TARGET_LINUX_ARM64 or target==TARGET_LINUX_RISCV64
 }
+/// An x86-64 image without an operating system: its stack has no guard page, so its functions check it (`prologue`).
+pub fn bare_x86(target:Int)->Bool{
+target==TARGET_FREESTANDING or target==TARGET_UEFI_X86_64 or target==TARGET_X86_64_NONE
+}
 pub fn is_freestanding(target:Int)->Bool{
 target==TARGET_FREESTANDING or target==TARGET_FREESTANDING_RISCV64 or target==TARGET_UEFI_X86_64 or target==TARGET_X86_64_NONE
 }
@@ -14590,20 +14685,27 @@ fn android_area(base:Int)->Int{
 }
 /// The data area of a `freestanding` program after `base` bytes: the console (its length, then
 /// `runtime.CONSOLE` bytes), then the arena on a page: (console, arena, data size).
-/// The data area of a `--target x86_64-none` program: the runtime's words, then the arena on a page, nothing else (the output is a system call): (words, arena, data size).
+/// The data area of a `--target x86_64-none` program: the runtime's words, the stacks (`bare_stacks`), then the arena on a page, nothing else (the output is a system
+/// call): (words, arena, data size).
 fn user_layout(base:Int,arena_size:Int)->(Int,Int,Int){
 let words=(base+7)/8*8
-let arena=(words+4095)/4096*4096
+let arena=bare_stacks(words)+runtime.TRAP_STACK+runtime.STACK_ROOM+runtime.NONE_STACK
 (words,arena,arena+arena_size)
+}
+/// Where the stacks of an x86-64 image without an operating system start in its data, `end` being the end of what is before them, on a page: the stack a stack overflow is
+/// reported on (`runtime.TRAP_STACK`), then the room below the limit (`runtime.STACK_ROOM`) and the program's own stack. A UEFI application has the first only (`runtime.UEFI_TRAP_STACK`).
+fn bare_stacks(end:Int)->Int{
+(end+4095)/4096*4096
 }
 pub fn freestanding_layout(base:Int,rv:Bool,arena_size:Int,uefi:Bool)->(Int,Int,Int){
 if uefi{
 // Two words (the image handle and the system table), no console buffer: the output goes to the firmware.
 let words=(base+7)/8*8
-return(words,(words+runtime.UEFI_WORDS+4095)/4096*4096,(words+runtime.UEFI_WORDS+4095)/4096*4096+arena_size)
+let arena=bare_stacks(words+runtime.UEFI_WORDS)+runtime.UEFI_TRAP_STACK
+return(words,arena,arena+arena_size)
 }
 let console=(base+63)/64*64
-let arena=(console+8+runtime.CONSOLE+4095)/4096*4096
+let arena=bare_stacks(console+8+runtime.CONSOLE)+if rv{0}else{runtime.TRAP_STACK+runtime.STACK_ROOM+runtime.IMAGE_STACK}
 // RISC-V: a smaller arena, then the guard and the stack after it.
 (console,arena,if rv{(arena+arena_size+4095)/4096*4096+runtime.RV_GUARD+runtime.RV_STACK+runtime.RV_TRAP_STACK}else{arena+arena_size})
 }
@@ -14897,16 +14999,16 @@ cx.agg_mut=if mutant=="swap_int"{1}else if mutant=="swap_float"{2}else{0}
 let app=wanted==TARGET_IOS_APP
 let winarm=wanted==TARGET_WINDOWS_ARM64
 let target=if app{TARGET_MACOS}else if winarm{TARGET_WINDOWS}else{wanted}
-let bare_x86=wanted==TARGET_FREESTANDING or wanted==TARGET_UEFI_X86_64
-let handlers=if wanted==TARGET_FREESTANDING_RISCV64 or bare_x86{interrupt_handlers(funcs)}else{[]}
+let ring0=wanted==TARGET_FREESTANDING or wanted==TARGET_UEFI_X86_64
+let handlers=if wanted==TARGET_FREESTANDING_RISCV64 or ring0{interrupt_handlers(funcs)}else{[]}
 // An interrupt handler of a program that runs under an operating system would be dead code that looks live (9.581).
-if not(wanted==TARGET_FREESTANDING_RISCV64 or bare_x86){
+if not(wanted==TARGET_FREESTANDING_RISCV64 or ring0){
 let hosted=interrupt_handlers(funcs)
 if not hosted.is_empty(){
 return err(["error[E0218]: `{funcs[hosted[0].0].name}` is an `@interrupt` handler: only `--target freestanding`, `--target uefi-x86_64` and `--target freestanding-riscv64` have interrupts (see `siq explain E0218`)"])
 }
 }
-if not bare_x86{
+if not ring0{
 for f in funcs{
 if f.marks.any(|m|m.0=="naked"){
 return err(["error[E0218]: `{f.name}` is a `@naked` function: only `--target freestanding` and `--target uefi-x86_64` run code that has no prologue (see `siq explain E0218`)"])
@@ -14920,7 +15022,7 @@ return err(["error[E0529]: `{funcs[h.0].name}`: a RISC-V `@interrupt` handler ta
 }
 }
 }
-if bare_x86{
+if ring0{
 let he=x86_handler_errors(funcs,handlers)
 if not he.is_empty(){
 return err(he)
@@ -15046,7 +15148,7 @@ let l=g.a.new_label()
 g.labels.push(l)
 }
 // The entry of each handler of an x86-64 image (9.581): a label for `x86.handler_addr`, bound where `emit_interrupt_stub` writes the code.
-if bare_x86{
+if ring0{
 for h in handlers{
 let l=g.a.new_label()
 g.stubs.insert(h.0,l)
@@ -15187,7 +15289,7 @@ let t=g.tr_funcs[g.tr_funcs.len()-1]
 g.tr_funcs.set(g.tr_funcs.len()-1,(t.0,t.1,start,g.a.pos()))
 }
 let funcs_end=g.a.pos()
-if bare_x86{
+if ring0{
 for h in handlers{
 g.emit_interrupt_stub(funcs,h.0,h.1)
 }
@@ -15379,7 +15481,7 @@ handler_labels.push((if h.1<0{7}else{h.1},g.labels[h.0]))
 }
 }
 let entry=if is_freestanding(target){
-runtime.emit_freestanding(mut g.a,g.labels[m],g.rt,mut g.st,opts,layout.0,layout.1,boot,layout.2-16-runtime.RV_TRAP_STACK,handler_labels,arena_size,if uefi{layout.0}else{-1},user)
+runtime.emit_freestanding(mut g.a,g.labels[m],g.rt,mut g.st,opts,layout.0,layout.1,boot,layout.2-16-runtime.RV_TRAP_STACK,handler_labels,arena_size,if uefi{layout.0}else{-1},user,bare_stacks(layout.0+if user{0}else if uefi{runtime.UEFI_WORDS}else{8+runtime.CONSOLE}))
 }else if windows and cx.lib{
 runtime.emit_windows_dll(mut g.a,g.rt,mut g.st,opts)
 }else if target==TARGET_LINUX and cx.lib{

@@ -1796,6 +1796,34 @@ io.print(\"{down(10000000)}\")
     assert!(run.err.contains("in down"), "{:?}", run.err);
 }
 
+/// Uses 512 KiB of this thread's stack page by page. Windows commits a stack one guard page at a time, and a program made for UEFI, where the whole stack is mapped, does not
+/// touch the pages of a large frame in order.
+#[inline(never)]
+fn commit_stack() {
+    let mut pages = [0u8; 512 << 10];
+    std::hint::black_box(&mut pages);
+}
+
+/// A frame larger than what is left of the stack is found before it is taken (that nothing is written under the limit is tested in `freestanding.rs`, the prologue is the same), and
+/// the report (its message and its trace go through the firmware's calls) runs on a stack of the image. A frame that fits runs.
+#[test]
+fn a_frame_larger_than_the_stack_that_is_left_traps_before_it_is_taken() {
+    let arrays: String = (0..30).map(|i| format!("let a{i}: Array[Int, 256] = [{}]\n", (0..256).map(|j| format!("n + {}", (i * j) % 97)).collect::<Vec<_>>().join(", "))).collect();
+    let sum: Vec<String> = (0..30).map(|i| format!("a{i}[n % 256]")).collect();
+    let program = |fits: &str| format!("use std.uefi\nfn wide(n:Int)->Int{{\n{arrays}let r=if n==0{{0}}else{{wide(n-1)}}\nr+{}\n}}\nfn main()!unsafe{{\nlet n=if uefi.stack_pointer()>0{{0}}else{{1}}\n{fits}uefi.set_stack_limit(uefi.stack_pointer()-30000)\nio.print(\"now one\")\nio.print(\"{{wide(n)}}\")\n}}\n", sum.join("+"));
+    let traps = |src: &str, out: &str| {
+        let run = boot_with(src, Setup::new());
+        assert_eq!(run.status, ERROR_BIT | 101, "{}", run.err);
+        assert_eq!(run.out, out);
+        assert!(run.err.starts_with("error: stack overflow: recursion too deep for the firmware's stack\n  in wide at t.sq:"), "{:?}", run.err);
+        assert!(run.err.contains("  in main at t.sq:"), "{:?}", run.err);
+    };
+    // The refused frame touches nothing, so this one needs no stack that is committed.
+    traps(&program(""), "now one\n");
+    commit_stack();
+    traps(&program("uefi.set_stack_limit(uefi.stack_pointer()-200000)\nio.print(\"{wide(n+1)>0}\")\n"), "true\nnow one\n");
+}
+
 /// A pattern of bytes of `n` that is not periodic in a small number (the sum and the bytes tell a wrong offset or length).
 fn pattern(n: usize, mul: usize, add: usize) -> Vec<u8> {
     (0..n).map(|i| ((i * mul + add + i / 251) % 256) as u8).collect()

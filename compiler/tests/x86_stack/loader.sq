@@ -1,0 +1,140 @@
+// The loader of `compiler/tests/x86_stack.rs`: a UEFI application that puts each `freestanding` image of the test into pages of its own and calls its entry in ring 0, one after the
+// other, with no firmware in between, and writes to COM1 what the image left on its console, its status, and how many of the words under its interrupt stack changed.
+// The words of its block (`gs:[k*8]`): 0 the entry, 1 the status, 2 the console, 3 the stack the entry is called on, 4 the number of the image, 5 where the images go,
+// 6 the pages of the interrupt stacks below the image, 7 those above it; and what an image says: 8 and 9 the words under its interrupt stack (address, count).
+// 12 and 13 are the firmware's table of descriptors, which an image may have replaced with one in its own memory.
+use std.x86
+use std.uefi
+use std.serial
+
+const PAGES: Int = 1024
+const CANARY: U64 = 0x5A5A5A5A5A5A5A5A
+
+IMAGES
+
+@naked
+fn run_image() !ring0 !unsafe !noalloc !nopanic {
+  unsafe {
+    asm("mov rax, gs:[0]; call rax; mov gs:[8], rax; mov gs:[16], rdx; mov rsp, gs:[24]; call finish; ud2")
+  }
+}
+
+fn word(e: Bytes, at: Int, n: Int) -> U64 {
+  var v: U64 = 0
+  for k in 0..n {
+    v = v | (e[at + k].to[U64]() << (8 * k).to[U64]())
+  }
+  v
+}
+
+fn line(name: Str, v: U64) !ring0 !unsafe {
+  serial.write(name)
+  serial.dec(v)
+  serial.newline()
+}
+
+fn finish() !ring0 !unsafe {
+  unsafe {
+    x86.lgdt(x86.gs_read(96), x86.gs_read(104).to[U16]())
+    let console = x86.gs_read(16)
+    let n: Ptr[U64] = Ptr.from_addr(console)
+    for k in 0..n.read() {
+      let p: Ptr[U8] = Ptr.from_addr(console + 8 + k)
+      serial.put(p.read())
+    }
+    line("status ", x86.gs_read(8))
+    var changed: U64 = 0
+    for k in 0..x86.gs_read(72) {
+      let p: Ptr[U64] = Ptr.from_addr(x86.gs_read(64) + 8 * k)
+      if p.read() != CANARY {
+        changed += 1
+      }
+    }
+    line("changed ", changed)
+    x86.gs_write(32, x86.gs_read(32) + 1)
+    next()
+  }
+}
+
+// Load the next image and enter it, or end the machine.
+fn next() !ring0 !unsafe {
+  unsafe {
+    let k = x86.gs_read(32).to[Int]()
+    if k == COUNT {
+      serial.write("all done")
+      serial.newline()
+      x86.out8(0xF4, 21)
+    }
+    line("image ", k.to[U64]())
+    let elf = image(k)
+    let to = x86.gs_read(40)
+    for i in 0..PAGES * 512 {
+      let p: Ptr[U64] = Ptr.from_addr(to + i.to[U64]() * 8)
+      p.write(0)
+    }
+    for area in [x86.gs_read(48), x86.gs_read(56)] {
+      for i in 0..16 * 512 {
+        let p: Ptr[U64] = Ptr.from_addr(area + i.to[U64]() * 8)
+        p.write(CANARY)
+      }
+    }
+    x86.gs_write(72, 0)
+    let phoff = word(elf, 32, 8).to[Int]()
+    var low: U64 = 0xFFFFFFFFFFFFFFFF
+    for pass in 0..2 {
+      for s in 0..word(elf, 56, 2).to[Int]() {
+        let h = phoff + 56 * s
+        if word(elf, h, 4) != 1 {
+          continue
+        }
+        let vaddr = word(elf, h + 16, 8)
+        if pass == 0 {
+          low = if vaddr < low { vaddr } else { low }
+          continue
+        }
+        assert vaddr - low + word(elf, h + 40, 8) <= (PAGES * 4096).to[U64]()
+        let from = word(elf, h + 8, 8).to[Int]()
+        for i in 0..word(elf, h + 32, 8).to[Int]() {
+          let p: Ptr[U8] = Ptr.from_addr(to + (vaddr - low) + i.to[U64]())
+          p.write(elf[from + i].to[U8]())
+        }
+      }
+    }
+    x86.gs_write(0, to + (word(elf, 24, 8) - low))
+    x86.enter_user(x86.fn_addr(run_image), x86.gs_read(24), 2, x86.read_cs().to[U64](), x86.read_ss().to[U64]())
+  }
+}
+
+fn pages(below: U64, n: Int) -> U64 !unsafe {
+  match uefi.allocate_pages_below(below, n, uefi.LOADER_CODE) {
+    ok(a) => a
+    err(e) => panic("no pages: {e}")
+  }
+}
+
+@arena(33554432)
+fn main() !ring0 !unsafe {
+  unsafe {
+    uefi.disable_stack_check()
+    let block: Ptr[U64] = Ptr.alloc(16)
+    for k in 0..16 {
+      block.offset(k).write(0)
+    }
+    let stack: Ptr[U8] = Ptr.alloc(262144)
+    block.offset(3).write((stack.addr() + 262144) & ~15)
+    let above = pages(0xFFFFFFFF, 16)
+    let to = pages(above, PAGES)
+    block.offset(7).write(above)
+    block.offset(5).write(to)
+    block.offset(6).write(pages(to, 16))
+    let gdt: Ptr[x86.Dtr] = Ptr.alloc(1)
+    x86.sgdt(gdt)
+    let d = gdt.read()
+    block.offset(12).write(d.base)
+    block.offset(13).write(d.limit.to[U64]())
+    io.print("loader")
+    x86.cli()
+    x86.wrmsr(0xC0000101, block.addr())
+    next()
+  }
+}

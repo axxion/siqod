@@ -425,6 +425,9 @@ pub sim_sleep:Int
 pub sim_random:Int
 pub sim_note_print:Int
 pub sim_report:Int
+// The stack overflow of an x86-64 image without an operating system (`emit_freestanding`): the frame was taken, and it was not.
+pub overflow:Int
+pub overflow_big:Int
 }
 // Precomputed FNV-1a host-call code matching `simhost.mix_str(0, name)`.
 fn sim_host_code(name:Str)->Int{
@@ -455,9 +458,9 @@ let sr=a.new_label()
 let sp=a.new_label()
 let srep=a.new_label()
 if contain{
-Runtime{print:print,eprint:eprint,write:write,exit:exit,trap:trap,trap_code:trap_code,alloc:alloc,free:free,trace:trace,code:code,fatal:a.new_label(),contained:a.new_label(),carea:a.new_label(),hold:a.new_label(),unhold:a.new_label(),sched:a.new_label(),note:a.new_label(),sim_init:si,sim_draw:sd,sim_monotonic:sm,sim_wall:sw,sim_sleep:ss,sim_random:sr,sim_note_print:sp,sim_report:srep}
+Runtime{print:print,eprint:eprint,write:write,exit:exit,trap:trap,trap_code:trap_code,alloc:alloc,free:free,trace:trace,code:code,fatal:a.new_label(),contained:a.new_label(),carea:a.new_label(),hold:a.new_label(),unhold:a.new_label(),sched:a.new_label(),note:a.new_label(),sim_init:si,sim_draw:sd,sim_monotonic:sm,sim_wall:sw,sim_sleep:ss,sim_random:sr,sim_note_print:sp,sim_report:srep,overflow:a.new_label(),overflow_big:a.new_label()}
 }else{
-Runtime{print:print,eprint:eprint,write:write,exit:exit,trap:trap,trap_code:trap_code,alloc:alloc,free:free,trace:trace,code:code,fatal:trap,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:si,sim_draw:sd,sim_monotonic:sm,sim_wall:sw,sim_sleep:ss,sim_random:sr,sim_note_print:sp,sim_report:srep}
+Runtime{print:print,eprint:eprint,write:write,exit:exit,trap:trap,trap_code:trap_code,alloc:alloc,free:free,trace:trace,code:code,fatal:trap,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:si,sim_draw:sd,sim_monotonic:sm,sim_wall:sw,sim_sleep:ss,sim_random:sr,sim_note_print:sp,sim_report:srep,overflow:a.new_label(),overflow_big:a.new_label()}
 }
 }
 // Labels of the target-independent helpers used by generated code.
@@ -5490,10 +5493,27 @@ pub const UW_REGIONS=64
 pub const UW_STACK=320
 pub const UW_QUIET=328
 pub const UW_COMINIT=336
-/// The words of the runtime's own data that a UEFI application uses (the ones macOS and Windows use for a directory and a TLS slot): the address of the words block
-/// and the lowest address the stack may reach (a function whose frame would go below it traps: `stack overflow`).
+/// The word of the runtime's own data that holds the address of the words block of a UEFI application (macOS keeps a directory there).
 pub const D_UEFI_WORDS=144
-pub const D_UEFI_STACK=216
+/// The stack check of the x86-64 images without an operating system (`freestanding`, `uefi-x86_64`, `x86_64-none`), whose stacks have no guard page: the word at
+/// `D_STACK_LIMIT` is the lowest address the stack in use may reach (0: no check), and a function whose frame would go below it traps (`stack overflow`, `codegen.prologue`).
+/// `D_INT_STACK` is the size of the stacks the processor switches to for an interrupt (`codegen.emit_interrupt_stub`). (Windows has the TLS words there.)
+pub const D_STACK_LIMIT=216
+pub const D_INT_STACK=176
+/// The stack a `freestanding` image and a `x86_64-none` program run on, in their own data: what the caller or the kernel gives has a size nobody says.
+pub const IMAGE_STACK=1048576
+pub const NONE_STACK=131072
+/// Below the limit of that stack, room for what is not checked: the pushes and the small frame of the function that finds the overflow (`SMALL_FRAME`), a routine
+/// of the runtime, the registers an interrupt saves.
+pub const STACK_ROOM=8192
+/// The stack a stack overflow is reported on, under that room (the one that is full is only read); a UEFI application calls the firmware there, which wants more.
+pub const TRAP_STACK=8192
+pub const UEFI_TRAP_STACK=32768
+/// A frame of at most this many bytes is taken first and compared with the limit after; a larger one is compared before the stack pointer moves.
+pub const SMALL_FRAME=256
+/// The size of an interrupt stack when the program does not say (`x86.set_interrupt_stack`): the smallest in use, a page; and the room below its limit.
+pub const INT_STACK=4096
+pub const INT_ROOM=1024
 /// How far below its entry the stack may grow before the check traps, in bytes. The firmware's stack is 128 KiB under EDK2 with no guard page; the application
 /// starts some way into it (measured: `siq topic uefi`), and the trap itself needs a few KiB.
 pub const UEFI_STACK_BUDGET=65536
@@ -5557,7 +5577,8 @@ a.bind(done)
 /// The runtime of the `freestanding` target, as `runtime::emit_freestanding`: the entry is a function
 /// returning the status (0, or 101 after a trap) and the console's address; output goes to the
 /// console, memory comes from the arena. Returns the entry label.
-pub fn emit_freestanding(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,console:Int,arena:Int,start:Int,stack_top:Int,handlers:List[(Int,Int)],arena_bytes:Int,uefi:Int,user:Bool)->Int{
+/// On x86-64 `stacks` is where the data holds the trap stack and, but for UEFI, the room and the program's own stack above it (`codegen.bare_stacks`).
+pub fn emit_freestanding(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,console:Int,arena:Int,start:Int,stack_top:Int,handlers:List[(Int,Int)],arena_bytes:Int,uefi:Int,user:Bool,stacks:Int)->Int{
 let rv=a.rv
 let puts=a.new_label()
 let sink=if rv{CONSOLE_UART}else if user{CONSOLE_USER-puts}else if uefi>=0{CONSOLE_UEFI-2*puts}else{console}
@@ -5625,18 +5646,30 @@ a.lea(RAX,x64.mem_data(uefi))
 a.store(B64,x64.mem_data(D_UEFI_WORDS),RAX)
 a.store(B64,x64.mem_data(uefi+UW_STACK),RSP)
 a.lea(RAX,x64.mem_base(RSP,-UEFI_STACK_BUDGET))
-a.store(B64,x64.mem_data(D_UEFI_STACK),RAX)
+a.store(B64,x64.mem_data(D_STACK_LIMIT),RAX)
 a.mov_ri(RAX,UEFI_STACK_BUDGET)
 a.store(B64,x64.mem_data(uefi+UW_BUDGET),RAX)
+a.store_imm(B64,x64.mem_data(D_INT_STACK),INT_STACK)
 }else{
 if user{
-// A user-mode program is started, not called: the kernel gives it a stack with no return address on it, so the entry makes one (rsp is then 8 mod 16, as after a call).
-a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+// A user-mode program is started, not called: it leaves the stack the kernel gave it for its own at once, with nothing on it to come back to.
+a.lea(RSP,x64.mem_data(stacks+TRAP_STACK+STACK_ROOM+NONE_STACK))
 a.mov_ri(RAX,0)
 a.push(RAX)
 }
 for r in saved{
 a.push(r)
+}
+if not rv{
+if not user{
+// The caller's stack pointer is the first word of the image's own stack; `leave` goes back through it.
+a.mov_rr(B64,RAX,RSP)
+a.lea(RSP,x64.mem_data(stacks+TRAP_STACK+STACK_ROOM+IMAGE_STACK))
+a.push(RAX)
+a.store_imm(B64,x64.mem_data(D_INT_STACK),INT_STACK)
+}
+a.lea(RAX,x64.mem_data(stacks+TRAP_STACK+STACK_ROOM))
+a.store(B64,x64.mem_data(D_STACK_LIMIT),RAX)
 }
 a.store(B64,x64.mem_data(D_START),RSP)
 a.alu_ri(x64.ALU_SUB,B64,RSP,8)
@@ -5679,6 +5712,9 @@ for r in uefi_saved().reversed(){
 a.pop(r)
 }
 }else{
+if not rv and not user{
+a.load(B64,RSP,x64.mem_base(RSP,0))
+}
 for r in saved.reversed(){
 a.pop(r)
 }
@@ -5770,6 +5806,9 @@ if rv{
 // full, and is not interrupted.
 a.word(0x30047073)
 a.lea(RSP,x64.mem_data(stack_top+RV_TRAP_STACK))
+}else if not user{
+// The program is over: a handler that interrupts the report is not stopped by the limit of the stack it reports on.
+a.store_imm(B64,x64.mem_data(D_STACK_LIMIT),0)
 }
 a.alu_ri(x64.ALU_AND,B64,RSP,-16)
 a.alu_ri(x64.ALU_SUB,B64,RSP,TRACE_ROOM)
@@ -5783,6 +5822,47 @@ console_write(mut a,sink_err,R10)
 emit_trace(mut a,rt,mut strings,newline,false,false,sink_err,-1,-1)
 a.mov_rr(B64,RAX,RBP)
 a.jmp(leave)
+if not rv{
+// A stack overflow (`codegen.prologue`), called from the function; the stack pointer its body would have had is the one before the call, or in r11 when the
+// frame was not taken (`overflow_big`). But for that return address nothing is written on the stack that is full: the report has a stack of its own, and the trace
+// reads the full one as it does for a crash. The place of the crash is the function's first instruction (its record of the trace table, in the order of the code, is
+// the first that ends at the return address or after it), whose line is that of the start of its body.
+let report=a.new_label()
+let text=str_label(mut a,mut strings,if uefi>=0{"stack overflow: recursion too deep for the firmware's stack"}else{"stack overflow: recursion too deep for the stack of the image"})
+a.align(16,0xCC)
+a.bind(rt.overflow_big)
+a.pop(R14)
+a.mov_rr(B64,R12,R11)
+a.jmp(report)
+a.bind(rt.overflow)
+a.pop(R14)
+a.mov_rr(B64,R12,RSP)
+a.bind(report)
+// The check is off before the stack changes: an interrupt from here on runs its handler below the limit, and the handler would report an overflow of its own over this one.
+if not user{
+a.store_imm(B64,x64.mem_data(D_STACK_LIMIT),0)
+}
+// (a word of the area stays above it: the end of the data has no address when the arena is empty)
+a.lea(RSP,x64.mem_data(stacks+if uefi>=0{UEFI_TRAP_STACK}else{TRAP_STACK}-16))
+let look=a.new_label()
+let here=a.new_label()
+a.lea(RCX,x64.Mem.MLabel(rt.code))
+a.alu_rr(x64.ALU_SUB,B64,R14,RCX)
+a.lea(RDX,x64.Mem.MLabel(rt.trace))
+a.load(B32,RAX,x64.mem_base(RDX,0))
+a.imul_rri(B64,RAX,RAX,24)
+a.lea(RBX,x64.mem_indexed(RDX,RAX,1,16))
+a.bind(look)
+a.alu_rm(x64.ALU_CMP,B32,R14,x64.mem_base(RBX,12))
+a.jcc(x64.CC_BE,here)
+a.alu_ri(x64.ALU_ADD,B64,RBX,16)
+a.jmp(look)
+a.bind(here)
+a.load(B32,R14,x64.mem_base(RBX,8))
+a.alu_rr(x64.ALU_ADD,B64,R14,RCX)
+a.lea(RDI,x64.Mem.MLabel(text))
+a.jmp(crash)
+}
 if rv{
 // The vector of every trap. An exception never returns: it takes no register and no word of the interrupted stack (which may
 // be what failed) before it is on the trap stack. The faulting instruction (mepc, `csrr r14`) and stack pointer start the

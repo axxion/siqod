@@ -143,13 +143,16 @@ fn the_image_is_an_elf64_a_loader_accepts() {
     assert_eq!(img, build(HELLO, &[]).expect("builds"));
 }
 
+/// The stack of the program (128 KiB), the room below its limit and the stack an overflow is reported on (8 KiB each).
+const STACKS: u64 = 131072 + 2 * 8192;
+
 #[test]
 fn the_arena_is_the_size_main_asks_for() {
     let src = "@arena(2097152)\nfn main() {\nio.print(\"x\")\n}\n";
     let img = build(src, &[]).expect("builds");
     let e = parse(&img).unwrap();
     let bss = e.segs.iter().find(|s| s.kind == 1 && s.flags == 6).unwrap();
-    assert!(bss.memsz >= 2 << 20 && bss.memsz < (2 << 20) + 8192, "{}", bss.memsz);
+    assert!(bss.memsz >= (2 << 20) + STACKS && bss.memsz < (2 << 20) + STACKS + 8192, "{}", bss.memsz);
 }
 
 #[test]
@@ -230,10 +233,14 @@ fn the_code_writes_in_chunks_with_the_system_call_and_leaves_with_exit() {
     assert!(find(&img, &[0x49, 0x81, 0xFD, 0x00, 0x01, 0x00, 0x00]).is_some(), "no limit of 256 bytes");
     // The end of the program: `mov rdi, rax; mov eax, 0; syscall; ud2` (SYS_EXIT with the status).
     assert!(find(&img, &[0x48, 0x89, 0xC7, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0x0F, 0x0B]).is_some(), "no SYS_EXIT");
-    // The entry has no return address: it makes one (`and rsp, -16; xor eax, eax; push rax`), the program never executes `ret` at its top.
+    // The entry leaves the stack of the kernel for the program's own (`lea rsp, [rip + top]`, in the zero-filled segment) and makes a return address (`xor eax, eax; push rax`):
+    // the program never executes `ret` at its top.
     let e = parse(&img).unwrap();
     let at = (e.entry - 0x400000) as usize;
-    assert_eq!(&img[at..at + 4], &[0x48, 0x83, 0xE4, 0xF0], "{:02X?}", &img[at..at + 12]);
+    assert_eq!(&img[at..at + 3], &[0x48, 0x8D, 0x25], "{:02X?}", &img[at..at + 12]);
+    let top = e.entry + 7 + u32_at(&img, at + 3) as u64;
+    let bss = e.segs.iter().find(|s| s.kind == 1 && s.flags == 6).unwrap();
+    assert!(top % 16 == 0 && top >= bss.vaddr + STACKS && top <= bss.vaddr + STACKS + 4096, "{top:x}");
 }
 
 #[test]
@@ -317,10 +324,19 @@ fn run_qemu(image: &Path) -> Option<(i32, String, String)> {
     Some((code, String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned()))
 }
 
+/// `deep.sq` with thirty arrays of 256 numbers in the frame of `down`.
+fn wide() -> String {
+    let arrays: String = (0..30).map(|i| format!("  let a{i}: Array[Int, 256] = [{}]\n", (0..256).map(|j| format!("n + {}", (i * j) % 97)).collect::<Vec<_>>().join(", "))).collect();
+    let sum: Vec<String> = (0..30).map(|i| format!("a{i}[n % 256]")).collect();
+    let src = src_of("deep.sq").replace("\r\n", "\n");
+    let (head, tail) = src.split_once("fn down(n: Int) -> Int {\n").unwrap();
+    format!("{head}fn down(n: Int) -> Int {{\n{arrays}  if {} < 0 {{\n    return 0\n  }}\n{}", sum.join(" + "), tail.replace("down(1000)", "500500"))
+}
+
 /// The program `user` (a file of `tests/x86_none`) built for Ring 3 at `0x7F0000400000` and run by the kernel of `tests/x86_none/kernel.sq` under QEMU: (the serial text after the
 /// kernel's own line, QEMU's status), or `None` where the machine is not there.
 fn run_in_ring_3(user: &str) -> Option<(String, i32)> {
-    let program = src_of(user);
+    let program = if user == "wide.sq" { wide() } else { src_of(user) };
     let elf = build(&program, &["--base", "0x7F0000400000"]).expect("the program builds");
     let dir: PathBuf = std::env::temp_dir().join(format!("siq-x86-none-{}-{}", std::process::id(), user.trim_end_matches(".sq")));
     std::fs::create_dir_all(&dir).unwrap();
@@ -368,6 +384,16 @@ fn a_trap_three_calls_deep_prints_every_frame_of_its_trace_under_qemu() {
     assert_eq!(status, 203, "2 * 101 + 1: {text}");
     // The trace loop keeps its state across the calls that write each line: all four frames are there, in order.
     assert!(text.contains("\ndeep\nerror: index 7 out of bounds for length 3\n  in level3 at t.sq:2\n  in level2 at t.sq:6\n  in level1 at t.sq:10\n  in main at t.sq:17\n"), "{text}");
+}
+
+/// The kernel of the test gives the program a stack of 16 KiB with nothing said about it; the program runs on its own and checks it, small frames and frames of 60 KB.
+#[test]
+fn a_recursion_without_end_in_ring_3_is_a_trap_under_qemu() {
+    for user in ["deep.sq", "wide.sq"] {
+        let Some((text, status)) = run_in_ring_3(user) else { return };
+        assert_eq!(status, 203, "2 * 101 + 1: {user}: {text}");
+        assert!(text.contains("\n500500\nerror: stack overflow: recursion too deep for the stack of the image\n  in down at t.sq:") && text.contains("  in main at t.sq:"), "{user}: {text}");
+    }
 }
 
 // ---- 9.639: `std.sysc`, the raw system call of a Ring 3 program
@@ -486,9 +512,10 @@ fn ui_image(dir: &Path, out: &Path, args: &[&str]) -> (u64, Vec<(u64, String)>) 
 fn the_image_of_a_lean_ui_program_stays_under_its_budget() {
     // A window with a label, drawn once: what every `std.ui` program for the kernel carries (9.785: 943,648 bytes before, 789,704 after the size policy of the inliner, the deflated Regular face and
     // the bidirectional algorithm left out of `Ui.lean`).
-    const HELLO_LIMIT: u64 = 800_000;
-    // The SiqodOS client with a text field (`os/user/ui_notepad`): the loader's limit is 1,048,576 and the target is a margin below it.
-    const NOTEPAD_LIMIT: u64 = 930_000;
+    // The check of the stack in every function that calls something is 7,040 bytes of it (798,240 without, 805,280 with).
+    const HELLO_LIMIT: u64 = 807_000;
+    // The SiqodOS client with a text field (`os/user/ui_notepad`): the loader's limit is 1,048,576 and the target is a margin below it (926,576 without the check of the stack, 934,720 with).
+    const NOTEPAD_LIMIT: u64 = 938_000;
     let dir = common::scratch("ui-budget");
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(dir.join("siq.toml"), "[package]\nname = \"ui_budget\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"ui\"]\n").unwrap();
