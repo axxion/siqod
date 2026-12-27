@@ -79,6 +79,11 @@ const TRAPS: &[(u32, &str)] = &[
     (25, "mlkem.byte_encode: 3329 is not in 0..3328"),
     (26, "mlkem.byte_encode: 16 is not in 0..15"),
     (27, "mlkem.byte_encode: -1 is not in 0..1"),
+    (28, "mldsa.ntt: 8380417 is not in 0..q-1"),
+    (29, "mldsa.ntt: -1 is not in 0..q-1"),
+    (30, "mldsa.inv_ntt: 9223372036854775807 is not in 0..q-1"),
+    (31, "mldsa.mul_ntt: 8380417 is not in 0..q-1"),
+    (32, "mldsa.mul_ntt: -1 is not in 0..q-1"),
 ];
 
 fn first_error(stderr: &str) -> String {
