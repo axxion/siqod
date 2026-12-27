@@ -1,7 +1,7 @@
 // The lines `src/main.sq` prints for what node's ICU answers: Turkish case mapping, White_Space, Cased and Case_Ignorable, and the
 // grapheme clusters of Intl.Segmenter (the independent check of std.unicode, 6.6c). Node has Unicode 17, the tables of the case
 // mappings 15: the code points Python's unicodedata (15.0.0) does not assign are left out of the lines that look at every code point
-// (`assigned` below, asked of Python), and the grapheme tables are 17's. Usage: node golden_node.mjs [quick]
+// (`assigned` below, asked of Python), and the grapheme tables are 17's. `PYTHON` names it (`python` when it is not set). Usage: node golden_node.mjs [quick]
 import { execFileSync } from 'node:child_process';
 const quick = process.argv.includes('quick');
 const stride = quick ? 64 : 1;
@@ -14,7 +14,7 @@ function fnv(s) {
   return BigInt.asIntN(64, h).toString();
 }
 // The code points Python (Unicode 15.0.0) gives the category Cn, as a bitmap.
-const py = execFileSync('python', ['-I', '-c', 'import unicodedata as u\nprint("".join("1" if u.category(chr(c))!="Cn" else "0" for c in range(0x110000)))'], { maxBuffer: 1 << 24 }).toString().trim();
+const py = execFileSync(process.env.PYTHON || 'python', ['-I', '-c', 'import unicodedata as u\nprint("".join("1" if u.category(chr(c))!="Cn" else "0" for c in range(0x110000)))'], { maxBuffer: 1 << 24 }).toString().trim();
 const assigned = (cp) => py[cp] === '1';
 let rs = 0n;
 let rstate = 0n;

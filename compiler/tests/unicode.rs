@@ -195,17 +195,15 @@ fn icu_agrees_on_lines_where_it_can() {
 /// assigned code points, and node with ICU 78 and Unicode 17).
 #[test]
 fn node_agrees_with_the_expected_lines() {
-    if !node() || python().is_none() {
+    let (true, Some(py)) = (node(), python()) else {
         return eprintln!("skipped: no node or no Python");
-    }
-    let script = common::root().join("compiler/tests/unicode/tools/golden_node.mjs");
-    let o = Command::new("node").arg(&script).output().unwrap();
-    if !o.status.success() {
-        return eprintln!("skipped: {}", String::from_utf8_lossy(&o.stderr).trim());
-    }
+    };
     if process_icu() != "78.3 17.0" {
         return eprintln!("skipped: node's ICU is not 78.3 (Unicode 17.0)");
     }
+    let script = common::root().join("compiler/tests/unicode/tools/golden_node.mjs");
+    let o = Command::new("node").arg(&script).env("PYTHON", py).output().unwrap();
+    assert!(o.status.success(), "golden_node.mjs: {}", String::from_utf8_lossy(&o.stderr).trim());
     assert_oracle(&common::text(&o.stdout), "expected.txt", "golden_node.mjs");
 }
 
