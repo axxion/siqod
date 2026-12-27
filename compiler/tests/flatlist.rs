@@ -290,6 +290,9 @@ fn a_whole_element_read_is_an_allocation_for_noalloc_with_flat_lists() {
             assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)).trim(), "5 6 5", "{flags:?} default {default}");
         }
     }
+    // A flag wins over the variable: with `SIQ_FLAT_LISTS=1`, `--no-flat-lists` still builds boxed elements, which the proof accepts (it built flat rows before).
+    let flags_win = common::siq_in_env(&dir, &["build", "noalloc.sq", "-o", exe_s.as_str(), "--no-flat-lists"], "SIQ_FLAT_LISTS", std::ffi::OsStr::new("1"));
+    assert_eq!(flags_win.status, 0, "--no-flat-lists under SIQ_FLAT_LISTS=1: {}", flags_win.stderr);
     // The proof is of the program: with every pass and with none (`--no-opt` keeps the whole `index` of `xs[0].x`, which is not a finding).
     for flags in [vec!["--flat-lists"], vec!["--flat-lists", "--no-opt"]] {
         let mut args = vec!["build", "noalloc.sq", "-o", exe_s.as_str()];
