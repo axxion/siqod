@@ -38,7 +38,7 @@ Siqod is under active development and has not had a stable release; the language
 - **Tools**, all subcommands of `siq`: `run` (interpreter), `build`, `check`, `fmt`, `fix`, `test` (tests and property tests), `fuzz` (coverage-guided, with crash minimisation), `ctx`, `api` and `query` (signatures and types for a model), `rename`, `explain`, `bench` and `profile`, `new`, `add`, `lock` and `semver` (packages and lock files), `audit` and `sbom` (dependencies), `migrate` (editions), `bind` (a C header into declarations), `lsp` (language server) and `mcp` (a Model Context Protocol server). `siq help` lists them.
 - **Tests**: the suite in `compiler/tests` drives the built compiler. Documentation examples are checked by the suite, and `corpus/` holds 142 programs with their expected output.
 
-Not done, or not claimed: a public package registry (today a registry is a directory that `siq pkg publish` writes and `siq add` reads) and a stable language version.
+Not done, or not claimed: a public package registry (today a registry is a directory that `siq pkg publish` writes and `siq add` reads) and a stable language version. The cryptography in `std.crypto` and `std.tls` has not had an independent audit; do not rely on it for anything that matters without one (see [SECURITY.md](SECURITY.md)).
 
 ### Verified on
 
