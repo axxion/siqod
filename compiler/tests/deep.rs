@@ -169,3 +169,51 @@ fn polymorphic_recursion_is_refused_not_unrolled() {
         assert!(o.stdout.len() + o.stderr.len() < 5000);
     }
 }
+
+/// Types that double at every line: 40 lines would be 2^40 parts. One error at the line that passes the limit, in no time, whatever the tool.
+#[test]
+fn a_type_that_doubles_at_every_line_is_one_error() {
+    let chain = |first: &str, line: &dyn Fn(usize) -> String| format!("{first}\n{}\n", (1..40).map(line).collect::<Vec<_>>().join("\n"));
+    let programs = [
+        ("lets", chain("let x0 = (1, 1)", &|k| format!("let x{k} = (x{}, x{})", k - 1, k - 1))),
+        ("aliases", chain("type T0 = (Int, Int)", &|k| format!("type T{k} = (T{}, T{})", k - 1, k - 1))),
+        ("generic_alias", format!("type D[T] = (T, T)\nfn f(_x: {}Int{}) {{\n}}\n", "D[".repeat(40), "]".repeat(40))),
+        ("calls", chain("fn two[T](x: T) -> (T, T) {\n    (x, x)\n}\nlet x0 = two(1)", &|k| format!("let x{k} = two(x{})", k - 1))),
+        ("closures", chain("let x0 = |a: Int| a", &|k| format!("let x{k} = (x{}, x{})", k - 1, k - 1))),
+    ];
+    let dir = scratch("deep-types");
+    for (name, src) in programs {
+        std::fs::write(dir.join("p.sq"), src + "print(1)\n").unwrap();
+        for args in [vec!["check", "p.sq"], vec!["build", "p.sq", "-o", "p.exe"], vec!["run", "p.sq"]] {
+            let o = run_in(&dir, &args, 60);
+            let all = format!("{}{}", o.stdout, o.stderr);
+            let head = all.chars().take(800).collect::<String>();
+            assert_eq!(o.status, 1, "{name}: `siq {}`:\n{head}", args.join(" "));
+            assert_eq!((count(&all, "error[E0114]"), count(&all, "error[")), (1, 1), "{name}: `siq {}`:\n{head}", args.join(" "));
+        }
+    }
+    // Ten times is 2,047 parts, and fine.
+    let small = format!("let x0 = (1, 1)\n{}\nlet (_, last) = x9\nlet ((_, b), _) = last\nlet (_, c) = b\nlet (_, d) = c\nlet (_, e) = d\nlet (_, f) = e\nlet (_, g) = f\nlet (_, h) = g\nprint(h == (1, 1))\n", (1..10).map(|k| format!("let x{k} = (x{}, x{})", k - 1, k - 1)).collect::<Vec<_>>().join("\n"));
+    std::fs::write(dir.join("p.sq"), small).unwrap();
+    let o = run_in(&dir, &["run", "p.sq"], 60);
+    assert_eq!((o.status, o.stdout.trim()), (0, "true"), "{}", o.stderr);
+}
+
+/// A step of `comptime` can make a text of any size: the budget counts what is written, and what the program keeps has a limit of its own.
+#[test]
+fn a_comptime_text_without_end_is_an_error_and_not_the_end_of_the_compiler() {
+    let dir = scratch("deep-comptime");
+    let doubled = "fn f() -> Str {\n    var s = \"ab\"\n    for _ in 0..45 {\n        s = s + s\n    }\n    s\n}\nconst X = comptime f()\nprint(X.byte_len())\n";
+    let many = "fn f() -> Int {\n    var l: List[Str] = []\n    let s = \"a\".repeat(1000000)\n    for i in 0..1000000 {\n        l.push(s + \"{i}\")\n    }\n    l.len()\n}\nconst X = comptime f()\nprint(X)\n";
+    for (name, src) in [("repeat", "const X = comptime \"a\".repeat(1000000000)\nprint(X.byte_len())\n"), ("too_long", "const X = comptime \"a\".repeat(20000000)\nprint(X.byte_len())\n"), ("doubled", doubled), ("many", many)] {
+        std::fs::write(dir.join("p.sq"), src).unwrap();
+        for args in [vec!["build", "p.sq", "-o", "p.exe"], vec!["run", "p.sq"]] {
+            let o = run_in(&dir, &args, 120);
+            let all = format!("{}{}", o.stdout, o.stderr);
+            assert!(o.status == 1 && count(&all, "error[E0444]") == 1, "{name}: `siq {}` ended with {}:\n{}", args.join(" "), o.status, all.chars().take(800).collect::<String>());
+        }
+    }
+    std::fs::write(dir.join("p.sq"), "const X = comptime \"ab\".repeat(500000)\nprint(X.byte_len())\n").unwrap();
+    let o = run_in(&dir, &["run", "p.sq"], 120);
+    assert_eq!((o.status, o.stdout.trim()), (0, "1000000"), "{}", o.stderr);
+}
