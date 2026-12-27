@@ -1786,6 +1786,30 @@ fn a_blank_ceiling_variable_never_opens_the_server() {
     c.finish();
 }
 
+/// An option `siq mcp` does not know, one with no value and a port that is no port end the server with status 2 before it reads anything: an `--allow` that was not read was a server
+/// with no ceiling. `--allow=LIST` is the list, as `--allow LIST` is.
+#[test]
+fn an_option_mcp_does_not_know_never_opens_the_server() {
+    let own = PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
+    for (args, says) in [
+        (vec!["--alow", "stdio"], "unknown option `--alow`"),
+        (vec!["--ceiling", "stdio"], "--allow LIST"),
+        (vec!["--allow"], "`--allow` needs a value"),
+        (vec!["--allow", "stdio", "--root"], "`--root` needs a value"),
+        (vec!["--http", "x"], "`--http` takes a port"),
+        (vec!["stdio"], "unknown option `stdio`"),
+    ] {
+        let out = Command::new(&own).arg("mcp").args(&args).stdin(Stdio::null()).env_remove("SIQ_EFFECT_CEILING").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: the server must not start; stderr: {err}");
+        assert!(err.contains(says) && out.stdout.is_empty(), "{args:?}: {err}");
+    }
+    let mut c = Client::start_with(None, &["--allow=time"], None);
+    let (text, failed) = c.tool("run", "{\"source\":\"print(1)\"}");
+    assert!(failed && text.starts_with("refused (effects)"), "{text}");
+    c.finish();
+}
+
 /// 9.367: `--allow io` is a group that includes `fs`, `net`, `proc` and `env` (not the console alone): one note on the error stream,
 /// never on the protocol stream.
 #[test]

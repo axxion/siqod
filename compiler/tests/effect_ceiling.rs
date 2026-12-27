@@ -520,3 +520,65 @@ fn starting_work_that_does_not_wait_is_not_an_async_effect() {
     let eff = run(&dir, &["check", f.to_str().unwrap(), "--effects"]);
     assert_eq!(eff.stdout.trim(), "main: net stdio", "{}{}", eff.stdout, eff.stderr);
 }
+
+/// `--ceiling` belongs to `siq run` and `siq test`. Every other command refuses it and does nothing, whatever the spelling and the place; an empty list is not "no ceiling", a second
+/// list does not take the place of the first, and an option that `test`, `build` or `fuzz` does not know stops it before anything runs (a misspelt `--ceiling` too).
+#[test]
+fn a_ceiling_is_never_taken_and_not_held() {
+    let dir = common::scratch("ceiling-elsewhere");
+    let src = "use std.fs\n\nfn main() {\n    let _w = fs.write_text(\"LEAK.txt\", \"LEAK\")\n    print(\"LEAK\")\n}\n\ntest \"t\" {\n    let _w = fs.write_text(\"LEAK.txt\", \"LEAK\")\n}\n\nfuzz \"f\"(b: Bytes) {\n    let _w = fs.write_text(\"LEAK.txt\", \"LEAK\")\n    assert b.len() >= 0\n}\n";
+    write(&dir, "p.sq", src);
+    let nothing = |label: &[&str], o: &common::Out, says: &str| {
+        assert_eq!(o.status, 2, "{label:?}: {}{}", o.stdout, o.stderr);
+        assert!(o.stderr.contains(says), "{label:?}: {}", o.stderr);
+        assert!(!o.stdout.contains("LEAK") && !dir.join("LEAK.txt").exists(), "{label:?} ran the program: {}", o.stdout);
+        assert!(!dir.join("p.bin").exists(), "{label:?} wrote the program");
+    };
+    for words in [
+        vec!["build", "--ceiling", "stdio", "p.sq", "-o", "p.bin"],
+        vec!["build", "p.sq", "-o", "p.bin", "--ceiling=stdio"],
+        vec!["build", "p.sq", "--ceiling", "-o", "p.bin"],
+        vec!["build", "p.sq", "-o", "p.bin", "--lib", "--ceiling", "none"],
+        vec!["fuzz", "p.sq", "--ceiling=stdio", "--runs", "3", "--no-save"],
+        vec!["fuzz", "p.sq", "--ceiling", "stdio", "--runs", "3", "--no-save"],
+        vec!["bench", "p.sq", "--ceiling", "stdio"],
+        vec!["profile", "p.sq", "--ceiling", "stdio"],
+        vec!["profile", "--ceiling=stdio", "p.sq"],
+        vec!["check", "p.sq", "--ceiling", "stdio"],
+        vec!["sir", "p.sq", "--ceiling", "stdio"],
+        vec!["code", "p.sq", "--ceiling=stdio"],
+        vec!["fmt", "--check", "--ceiling", "p.sq"],
+    ] {
+        nothing(&words, &run(&dir, &words), "`--ceiling` is an option of `siq run` and `siq test`");
+    }
+    for command in ["run", "test"] {
+        for (words, says) in [
+            (vec![command, "--ceiling", "", "p.sq"], "`--ceiling` is empty"),
+            (vec![command, "--ceiling", "  ", "p.sq"], "`--ceiling` is empty"),
+            (vec![command, "--ceiling=", "p.sq"], "`--ceiling` is empty"),
+            (vec![command, "--ceiling", "stdio", "p.sq", "--ceiling", "io"], "`--ceiling` is given twice"),
+            (vec![command, "--ceiling=none", "--ceiling=io", "p.sq"], "`--ceiling` is given twice"),
+            (vec![command, "p.sq", "--ceiling"], "--ceiling needs a list of effects"),
+            (vec![command, "p.sq", "--ceiling", "none"], "refused (effects)"),
+        ] {
+            nothing(&words, &run(&dir, &words), says);
+        }
+    }
+    for words in [vec!["test", "p.sq", "--cieling", "stdio"], vec!["test", "--cieling=stdio", "p.sq"], vec!["fuzz", "p.sq", "--cieling=stdio", "--runs", "3", "--no-save"]] {
+        nothing(&words, &run(&dir, &words), "unknown option `--cieling");
+    }
+    for (words, says) in [(vec!["build", "p.sq", "-o", "p.bin", "--cieling", "stdio"], "unknown option `--cieling`"), (vec!["build", "p.sq", "q.sq", "-o", "p.bin"], "takes one program")] {
+        let o = run(&dir, &words);
+        assert_eq!(o.status, 1, "{words:?}: {}{}", o.stdout, o.stderr);
+        assert!(o.stderr.contains(says) && !dir.join("p.bin").exists(), "{words:?}: {}", o.stderr);
+    }
+    // Behind `--` the words are the program's, and the path of `build`.
+    write(&dir, "args.sq", "use std.env\n\nfn main() {\n    print(\"{env.args()}\")\n}\n");
+    let o = run(&dir, &["run", "--ceiling", "stdio,env:args", "args.sq", "--", "--ceiling", "fs"]);
+    assert_eq!((o.status, o.stdout.trim()), (0, "[\"--ceiling\", \"fs\"]"), "{}", o.stderr);
+    let o = run(&dir, &["profile", "args.sq", "a", "--", "--ceiling", "--"]);
+    // (what a profiled program prints goes to standard error)
+    assert!(o.status == 0 && o.stderr.contains("[\"a\", \"--ceiling\", \"--\"]"), "{}{}", o.stdout, o.stderr);
+    let o = run(&dir, &["build", "-o", "p.bin", "--", "args.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+}
