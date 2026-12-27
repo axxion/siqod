@@ -874,12 +874,16 @@ fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// A link to the directory `target` at `link`: a symbolic link, or a junction on Windows (no privilege needed). False where the
-/// system does not allow it.
+/// A link to the directory `target` at `link`: a symbolic link, or a junction on Windows. A junction needs no privilege, so one that is
+/// not made there fails the test, which would pass without having seen a link. False where the system does not allow it.
 fn make_dir_link(link: &Path, target: &Path) -> bool {
     #[cfg(windows)]
     {
-        Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().map(|o| o.status.success()).unwrap_or(false)
+        // `mklink` reads a `/` as the start of a switch.
+        let back = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let o = Command::new("cmd").args(["/C", "mklink", "/J", &back(link), &back(target)]).output().unwrap();
+        assert!(o.status.success(), "no junction at {}: {}{}", link.display(), common::text(&o.stdout), common::text(&o.stderr));
+        true
     }
     #[cfg(unix)]
     {
