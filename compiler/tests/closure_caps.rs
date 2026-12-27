@@ -14,6 +14,8 @@ fn lf(s: &str) -> String {
 const SHAPES: &str = include_str!("closure_caps/shapes.sq");
 const WANT: &str = include_str!("closure_caps/shapes.out");
 const TRAP: &str = include_str!("closure_caps/trap.sq");
+const WAITS: &str = include_str!("closure_caps/waits.sq");
+const WAITS_WANT: &str = include_str!("closure_caps/waits.out");
 
 #[test]
 fn the_interpreter_prints_the_recorded_lines() {
@@ -72,5 +74,25 @@ fn a_trap_in_the_closure_ends_the_program_the_same_way() {
     assert!(first.3.starts_with("start\nfold "), "{first:?}");
     for s in &seen {
         assert_eq!((s.1, &s.2, &s.3), (first.1, &first.2, &first.3), "{} differs from {}", s.0, first.0);
+    }
+}
+
+/// A closure that waits, with an `own` or `mut` parameter: its frame takes over what the caller hands it (`coro.sq`, `start_fn`). It took a copy and
+/// kept the caller's reference for ever, so without the optimizer (which calls most closures directly) every such call leaked its argument.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn a_waiting_closure_releases_what_it_is_handed() {
+    for flags in [vec![], vec!["--no-opt"]] {
+        let (out, trap) = common::interp_full(&lf(WAITS), &flags).expect("it compiles");
+        assert_eq!((lf(&out), trap), (lf(WAITS_WANT), None), "{flags:?}");
+    }
+    for (tag, flags) in [("opt", vec!["--check-leaks"]), ("noopt", vec!["--no-opt", "--check-leaks"])] {
+        let exe = common::build_exe(&format!("waits_{tag}"), &lf(WAITS), &flags).expect("it builds");
+        for threads in ["1", "4"] {
+            let out = common::run_exe_env(&exe, &[], &[("SIQ_THREADS", std::ffi::OsStr::new(threads))]);
+            assert_eq!(out.status.code(), Some(0), "{tag}, {threads} threads: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), lf(WAITS_WANT), "{tag}, {threads} threads");
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
 }
