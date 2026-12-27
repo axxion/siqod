@@ -4,6 +4,11 @@
 
 mod common;
 
+/// The status of a refused command line: `siq build` ends with 1, as for any build that fails.
+fn refused(command: &str) -> i32 {
+    if command == "build" { 1 } else { 2 }
+}
+
 /// Commands and spellings that `help` does not list.
 const UNLISTED: &[&[&str]] = &[
     &["--version"],
@@ -58,8 +63,10 @@ fn sections(help: &str) -> Vec<(Vec<String>, String)> {
     out
 }
 
-/// The options written in `text`, each with a value to give it where it is written `--x=`.
+/// The options written in `text`, each with a value to give it where it is written `--x=`. A command line quoted in backquotes
+/// (`lock --release`) is another command's and is left out.
 fn options_in(text: &str) -> Vec<String> {
+    let text: String = text.split('`').enumerate().filter(|(k, part)| k % 2 == 0 || !part.contains(' ')).map(|(_, part)| part).collect::<Vec<_>>().join(" ");
     let mut out = vec![];
     for (at, _) in text.match_indices("--") {
         let rest = &text[at + 2..];
@@ -100,7 +107,7 @@ fn every_command_refuses_an_option_it_does_not_take() {
             let mut args: Vec<&str> = command.iter().map(|w| w.as_str()).collect();
             args.push(option);
             let o = common::siq_in(&dir, &args);
-            if o.status != 2 || !o.stderr.contains(&format!("unknown option `{option}`")) {
+            if o.status != refused(args[0]) || !o.stderr.contains(&format!("unknown option `{option}`")) {
                 bad.push(format!("{args:?}: status {}: {}{}", o.status, o.stdout.lines().next().unwrap_or(""), o.stderr.lines().next().unwrap_or("")));
             }
         }
@@ -183,7 +190,7 @@ fn an_option_that_has_lost_its_value_is_refused() {
         for tail in [&["--std"][..], &["--std", ""], &["--std", "--"]] {
             let args = [*command, tail].concat();
             let o = common::siq_in(&dir, &args);
-            assert_eq!(o.status, 2, "{args:?}: {}{}", o.stdout, o.stderr);
+            assert_eq!(o.status, refused(args[0]), "{args:?}: {}{}", o.stdout, o.stderr);
             assert!(o.stderr.contains("`--std` needs a value"), "{args:?}: {}", o.stderr);
             assert!(o.stdout.is_empty(), "{args:?}: {}", o.stdout);
         }
@@ -207,7 +214,7 @@ fn the_words_after_the_program_of_run_are_the_programs() {
     }
     for command in ["build", "check", "test"] {
         let o = common::siq_in(&dir, &[command, "p.sq", "--accept-caps"]);
-        assert_eq!(o.status, 2, "{command}: {}{}", o.stdout, o.stderr);
+        assert_eq!(o.status, refused(command), "{command}: {}{}", o.stdout, o.stderr);
         assert!(o.stderr.contains("unknown option `--accept-caps`"), "{command}: {}", o.stderr);
     }
 }
