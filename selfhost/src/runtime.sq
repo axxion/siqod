@@ -84,6 +84,12 @@ pub const D_SIM_FLAGS=424
 pub const D_SIM_ARMED=432
 // How many `Shared` methods hold their lock now (`sim.draw(-5)`, for `--sim-race`).
 pub const D_SIM_HELD=440
+// How many bytes of addresses the heap of a simulated run has been given (it only grows): `sim_heap_at`.
+const D_SIM_HEAP=448
+/// The bytes of all those words.
+pub const SIM_BYTES=128
+// Where the heap of a simulated run begins: far from where the systems put images, stacks and libraries.
+const SIM_HEAP=1<<45
 // The allocator block of a thread: the count of live objects, the free lists and the chunk, laid out as
 // the runtime's data from offset 0 (the block of the main thread); then the thread's closure, its result
 // (integer and float), its handle (Linux: the thread id, cleared by the kernel when the thread is gone) and its
@@ -4411,9 +4417,31 @@ a.alu_rr(x64.ALU_SUB,B64,R9,RAX)
 a.jmp(top)
 a.bind(done)
 }
+// `out` = the address to ask for the next `size` bytes (a register, kept) of the heap of a simulated run: one mapping after the other from `SIM_HEAP` on, so that a pointer is the same
+// number in every run of one seed (a system that has the place taken gives another). Never the same address twice: the bytes given back are not counted off. Clobbers r11.
+fn sim_heap_at(mut a:x64.Asm,out:Int,size:Int){
+a.lea(R11,x64.mem_base(size,65535))
+a.alu_ri(x64.ALU_AND,B64,R11,-65536)
+a.lock_xadd(x64.mem_data(D_SIM_HEAP),R11)
+a.mov_ri(out,SIM_HEAP)
+a.alu_rr(x64.ALU_ADD,B64,out,R11)
+}
+// `linux_mmap` for the heap: at a fixed place in a simulated run.
+fn linux_heap_map(mut a:x64.Asm,sim:Bool,fail:Int){
+if sim{
+sim_heap_at(mut a,RDI,RSI)
+}else{
+a.mov_ri(RDI,0)
+}
+linux_mmap_at(mut a,fail)
+}
 // `rax = mmap(0, rsi, READ|WRITE, PRIVATE|ANONYMOUS, -1, 0)`; jumps to `fail` on error.
 fn linux_mmap(mut a:x64.Asm,fail:Int){
 a.mov_ri(RDI,0)
+linux_mmap_at(mut a,fail)
+}
+// The same with the address asked for in rdi.
+fn linux_mmap_at(mut a:x64.Asm,fail:Int){
 a.mov_ri(RDX,3)
 a.mov_ri(R10,0x22)
 a.mov_ri(R8,-1)
@@ -5293,7 +5321,7 @@ a.mov_ri(RSI,CHUNK)
 if count_heap{
 linux_heap_take(mut a,threads,RSI,fail)
 }
-linux_mmap(mut a,fail)
+linux_heap_map(mut a,sim,fail)
 a.pop(R8)
 a.pop(RDX)
 a.pop(RCX)
@@ -5341,7 +5369,7 @@ if count_heap{
 linux_heap_take(mut a,threads,RSI,fail)
 }
 a.push(RSI)
-linux_mmap(mut a,fail)
+linux_heap_map(mut a,sim,fail)
 a.pop(RSI)
 a.store_imm(B64,x64.mem_base(RAX,0),LARGE)
 a.store(B64,x64.mem_base(RAX,8),RSI)
@@ -7059,6 +7087,33 @@ const STDERR=-12
 // Stack frame of the output routines: 32 bytes of shadow space, the 5th argument of `WriteFile` at +32,
 // its `written` counter at +40, the handle at +48.
 const FRAME=56
+// `rax = VirtualAlloc(0, rdx, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)`, or 0; in a simulated run at a fixed place (`sim_heap_at`), and anywhere when that is taken. The stack has the
+// room of the call's arguments below what the caller keeps there, and 32 bytes of it are the call's own.
+fn windows_heap_map(mut a:x64.Asm,sim:Bool){
+if sim{
+let done=a.new_label()
+a.push(RDX)
+a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+sim_heap_at(mut a,RCX,RDX)
+a.mov_ri(R8,0x3000)
+a.mov_ri(R9,4)
+a.call_m(x64.Mem.MSym(VIRTUAL_ALLOC))
+a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+a.pop(RDX)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,done)
+a.mov_ri(RCX,0)
+a.mov_ri(R8,0x3000)
+a.mov_ri(R9,4)
+a.call_m(x64.Mem.MSym(VIRTUAL_ALLOC))
+a.bind(done)
+}else{
+a.mov_ri(RCX,0)
+a.mov_ri(R8,0x3000)
+a.mov_ri(R9,4)
+a.call_m(x64.Mem.MSym(VIRTUAL_ALLOC))
+}
+}
 // `WriteFile(handle at [rsp+48], str.bytes, str.len, &written, null)` for the string object whose
 // address is in `ptr`.
 // Windows: count `r10` more bytes taken from the system (atomically with threads), or jump to `fail` past
@@ -8435,11 +8490,8 @@ a.alu_ri(x64.ALU_SUB,B64,RSP,56)
 a.store(B64,x64.mem_base(RSP,32),RCX)
 a.store(B64,x64.mem_base(RSP,40),RDX)
 a.store(B64,x64.mem_base(RSP,48),R8)
-a.mov_ri(RCX,0)
 a.mov_ri(RDX,CHUNK)
-a.mov_ri(R8,0x3000)
-a.mov_ri(R9,4)
-a.call_m(x64.Mem.MSym(VIRTUAL_ALLOC))
+windows_heap_map(mut a,opts.sim)
 a.load(B64,RCX,x64.mem_base(RSP,32))
 a.load(B64,RDX,x64.mem_base(RSP,40))
 a.load(B64,R8,x64.mem_base(RSP,48))
@@ -8490,10 +8542,7 @@ lc_take(mut a,opts.lcache,opts.threads,RDX,cached)
 }
 a.alu_ri(x64.ALU_SUB,B64,RSP,56)
 a.store(B64,x64.mem_base(RSP,32),RDX)
-a.mov_ri(RCX,0)
-a.mov_ri(R8,0x3000)
-a.mov_ri(R9,4)
-a.call_m(x64.Mem.MSym(VIRTUAL_ALLOC))
+windows_heap_map(mut a,opts.sim)
 a.load(B64,RDX,x64.mem_base(RSP,32))
 a.alu_ri(x64.ALU_ADD,B64,RSP,56)
 a.test_rr(B64,RAX,RAX)

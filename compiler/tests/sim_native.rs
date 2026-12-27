@@ -623,3 +623,62 @@ fn cancelling_a_task_in_wasm_keeps_the_fake_input() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The draws, the clock and the hash are the words of the simulation and nobody else's: a run that gives back blocks of more than 64 KiB (the allocator keeps
+/// their addresses, which differ from run to run) is the same run every time, and the interpreter's.
+#[test]
+fn blocks_given_back_change_no_draw_of_a_simulated_run() {
+    let dir = common::scratch("sim-native-blocks");
+    let src = "use std.sim\ntest \"blocks\" {\n    var seen: List[Int] = []\n    for k in 1..6 {\n        let t = \"d\".repeat(6000 * k)\n        seen.push(sim.draw(1000000) + t.byte_len())\n    }\n    print(seen)\n    assert seen.len() == 5\n}\n";
+    std::fs::write(dir.join("t.sq"), src).unwrap();
+    let line = |args: &[&str]| -> (String, String) {
+        let o = siq_in(&dir, args);
+        let all = format!("{}{}", o.stdout, o.stderr);
+        assert_eq!(o.status, 0, "{all}");
+        let trace = all.split("trace ").nth(1).unwrap_or_else(|| panic!("no trace in {all}")).chars().take(16).collect();
+        (trace, all.lines().find(|l| l.trim_start().starts_with('[')).unwrap_or_else(|| panic!("no output in {all}")).trim().to_string())
+    };
+    for seed in ["1", "5", "42"] {
+        let want = line(&["test", "--sim", "--seed", seed, "--show-output", "t.sq"]);
+        for _ in 0..3 {
+            assert_eq!(line(&["test", "--sim", "--native", "--seed", seed, "--show-output", "t.sq"]), want, "seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn the_power_loss_tests_run_natively_as_they_do_interpreted() {
+    let traces = |native: bool| -> Vec<String> {
+        let mut args = vec!["test", "--sim", "--seed", "5", "power.sq"];
+        if native {
+            args.insert(2, "--native");
+        }
+        let o = siq_in(&sim_dir(), &args);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        format!("{}{}", o.stdout, o.stderr).split("trace ").skip(1).map(|t| t.chars().take(16).collect()).collect()
+    };
+    let want = traces(false);
+    assert!(want.len() >= 6, "{want:?}");
+    for _ in 0..3 {
+        assert_eq!(traces(true), want);
+    }
+}
+
+/// An address is a number that a program can print or order by: in a simulated run it is the same in every run.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn an_address_is_the_same_in_every_run_of_a_simulation() {
+    let dir = common::scratch("sim-native-addr");
+    let src = "fn main() !unsafe {\n    unsafe {\n        let small: Ptr[Int] = Ptr.alloc(1)\n        let big: Ptr[Int] = Ptr.alloc(100000)\n        big.free()\n        let bigger: Ptr[Int] = Ptr.alloc(3000000)\n        var xs = [1]\n        for i in 0..200000 {\n            xs.push(i)\n        }\n        let last: Ptr[Int] = Ptr.alloc(50000)\n        print(\"{small.addr()} {big.addr()} {bigger.addr()} {last.addr()} {xs.len()}\")\n    }\n}\n";
+    std::fs::write(dir.join("a.sq"), src).unwrap();
+    let o = siq_in(&dir, &["build", "--sim", "a.sq", "-o", "a.exe"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let run = || run_cmd(&dir.join("a.exe"), &[("SIQ_SIM_SEED", "42")]);
+    let first = run();
+    assert_eq!(first.status, 0, "{}", first.stderr);
+    let words: Vec<i64> = first.stdout.split_whitespace().map(|w| w.parse().unwrap()).collect();
+    assert!(words[..4].iter().all(|a| a % 16 == 0 && *a > 0), "{words:?}");
+    for _ in 0..4 {
+        assert_eq!(run().stdout, first.stdout);
+    }
+}
