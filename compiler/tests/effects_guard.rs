@@ -11,12 +11,12 @@ fn effects(tag: &str, src: &str) -> String {
     o.stdout
 }
 
-const ROOTS: &str = "use std.net\nuse std.tls\n\nfn roots() -> Int {\n    let _r = tls.system_roots()\n    1\n}\n";
+const HANDSHAKE: &str = "use std.net\nuse std.tls\n\nfn handshake() -> Int {\n    let _r = tls.connect_with(\"localhost\", 1, tls.options())\n    1\n}\n";
 
 #[test]
-fn a_function_that_reaches_the_real_store_is_charged_outside_and_inside_a_with_block() {
-    let outside = format!("{ROOTS}\nfn main() {{\n    let _a = roots()\n}}\n");
-    let inside = format!("{ROOTS}\nfn main() {{\n    with net = net.fake([]) {{\n        let _a = roots()\n    }}\n}}\n");
+fn a_function_that_reaches_the_real_system_is_charged_outside_and_inside_a_with_block() {
+    let outside = format!("{HANDSHAKE}\nfn main() {{\n    let _a = handshake()\n}}\n");
+    let inside = format!("{HANDSHAKE}\nfn main() {{\n    with net = net.fake([]) {{\n        let _a = handshake()\n    }}\n}}\n");
     for (tag, src) in [("guard-outside", outside), ("guard-inside", inside)] {
         let out = effects(tag, &src);
         assert!(out.lines().any(|l| l.starts_with("main:") && l.contains("net")), "{tag}: {out}");

@@ -333,7 +333,8 @@ return err(net.Err.NotFound(a))
 }
 net.connect_addrs(addrs[0],addrs,port,ms)
 }
-// Closes a socket that tasks may wait for: `task.sys_close_socket` first.
+// Closes a socket that tasks may wait for: `task.sys_close_socket` first. (The one call on a socket of the system that a network for tests
+// does not refuse, see `real_connect`: the handle is given back, not used, and refusing it would keep the socket open for good.)
 fn close_socket(fd:Int)!net{
 if task.sys_close_socket(fd){
 net.sys_close(fd)
@@ -355,31 +356,33 @@ if mine>until{
 mine=until
 }
 }
-let fd=net.sys_connect(net.sockaddr(addrs[i],port))
+let fd=net.real_connect(net.sockaddr(addrs[i],port))
 if fd>=0{
 task.sys_socket_opened(fd)
 // Woken by the time limit (or by a wake that was not for this socket), the socket may still be connecting:
 // asked again until it can be written, or the time has come.
 var writable=false
-var late=false
-while not writable and not late{
-if net.wait(fd,true,mine).is_err(){
-late=true
-}else{
-writable=net.sys_wait(fd,true,0)!=0
+var failed:Opt[net.Err]=none
+while not writable and failed.is_none(){
+match net.wait(fd,true,mine){
+ok(_)=>writable=net.real_wait(fd,true,0)!=0
+err(e)=>failed=some(e)
 }
 }
-if late{
+match failed{
+some(e)=>{
 net.close_socket(fd)
-last=net.Err.Timeout
-}else{
-let status=net.sys_connected(fd)
+last=e
+}
+none=>{
+let status=net.real_connected(fd)
 if status==0{
 net.nodelay(fd,true)
 return ok(net.new_conn(fd,false))
 }
 net.close_socket(fd)
 last=net.failure(status,host)
+}
 }
 }else{
 last=net.failure(fd,host)
@@ -431,7 +434,7 @@ net.put(own f)
 return ok(l)
 }
 let ip=if host==""{"0.0.0.0"}else{net.resolve(host)?[0]}
-let fd=net.sys_listen(Bytes.join_all([net.sockaddr(ip,port),net.int_bytes(opts.backlog),net.int_bytes(if opts.reuse_port{1}else{0})]))
+let fd=net.real_listen(Bytes.join_all([net.sockaddr(ip,port),net.int_bytes(opts.backlog),net.int_bytes(if opts.reuse_port{1}else{0})]))
 if fd<0{
 return err(net.failure(fd,host))
 }
@@ -464,7 +467,7 @@ if until>0 and task.now()>=until{
 return err(net.Err.Timeout)
 }
 // Windows: the system's resolver also knows names DNS does not (LLMNR, NetBIOS, search suffixes).
-let(status,raw)=net.sys_resolve(host)
+let(status,raw)=net.real_resolve(host)
 if status<0 or raw.is_empty(){
 return err(net.Err.NotFound(host))
 }
@@ -476,7 +479,7 @@ fn wait_sock(sock:Shared[net.Sock],write:Bool,until:Int)->Res[(),net.Err]!net{
 if until>0 and task.now()>=until{
 return err(net.Err.Timeout)
 }
-let r=sock.read(|s| if s.closed or s.handle<0 {1}else{
+let r=sock.read(|s| if s.closed or s.handle<0 {1}else if net.sys_fake()!=0{2}else{
 task.sys_wait_socket(s.handle,write,until)
 0
 })
@@ -486,11 +489,14 @@ net.sys_yield()
 if r==1{
 return err(net.Err.Other(9))
 }
+if r==2{
+return err(net.failure(net.REFUSED,""))
+}
 ok(())
 }
 // The address of the other end of the system's socket `fd`.
 fn addr_of_fd(fd:Int)->Opt[net.Addr]!net{
-let w=net.sys_port(fd+(1<<40))
+let w=net.real_port(fd+(1<<40))
 if w<=0{
 return none
 }
@@ -500,7 +506,7 @@ let port=((w>>16)&255)*256+((w>>24)&255)
 if b0==10 or b0==23 or b1==30{
 var raw:List[Int]=[]
 for k in 3..7{
-let x=net.sys_port(fd+(k<<40))
+let x=net.real_port(fd+(k<<40))
 if x<0{
 return none
 }
@@ -509,11 +515,11 @@ raw.push((x>>8)&255)
 raw.push((x>>16)&255)
 raw.push((x>>24)&255)
 }
-let zone=net.sys_port(fd+(7<<40))
+let zone=net.real_port(fd+(7<<40))
 let host=net.ip6_text(raw)
 return some(net.Addr{host:if zone<=0{host}else{"{host}%{zone}"},port:port})
 }
-let x=net.sys_port(fd+(2<<40))
+let x=net.real_port(fd+(2<<40))
 if x<0{
 return none
 }
@@ -532,7 +538,10 @@ let st=self.sock.read(|s|s)
 if st.fake{
 return net.fake_port(st.handle,st.owner)
 }
-let w=self.sock.read(|s| if s.closed or s.handle<0 {0}else{net.sys_port(s.handle)})
+let w=self.sock.read(|s| if s.closed or s.handle<0 {0}else{net.real_port(s.handle)})
+if w<0{
+return 0
+}
 ((w>>16)&255)*256+((w>>24)&255)
 }
 /// The listener, its `accept` failing with `Timeout` after waiting `ms` milliseconds (0: no limit).
@@ -547,7 +556,7 @@ if st.fake{
 return net.fake_accept(st.handle,st.owner,until)
 }
 loop{
-let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.sys_accept(s.handle))})
+let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.real_accept(s.handle))})
 if r.0==1{
 return err(net.Err.Other(9))
 }
@@ -714,7 +723,7 @@ return err(net.Err.Other(9))
 }
 var from=0
 while from<data.byte_len(){
-let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.sys_write(s.handle,data,from))})
+let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.real_write(s.handle,data,from))})
 if r.0==1{
 return err(net.Err.Other(9))
 }
@@ -767,7 +776,7 @@ return err(net.Err.Other(9))
 }
 loop{
 let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0,Bytes.of([]))}else{
-let(n,data)=net.sys_read_bytes(s.handle,16000)
+let(n,data)=net.real_read_bytes(s.handle,16000)
 if n>0{
 net.keep_bytes(keep,data)
 }
@@ -855,7 +864,7 @@ return err(net.Err.Other(9))
 }
 var from=0
 while from<data.len(){
-let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.sys_write_bytes(s.handle,data,from))})
+let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.real_write_bytes(s.handle,data,from))})
 if r.0==1{
 return err(net.Err.Other(9))
 }
@@ -889,7 +898,7 @@ return ok(())
 if st.closed{
 return err(net.Err.Other(9))
 }
-let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.sys_opt(s.handle,6,1,net.int_bytes(if on{1}else{0})))})
+let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.real_opt(s.handle,6,1,net.int_bytes(if on{1}else{0})))})
 if r.0==1{
 return err(net.Err.Other(9))
 }
@@ -906,7 +915,7 @@ net.fake_end(st.handle,st.owner,false)
 return
 }
 let _r=self.sock.read(|s| if s.closed or s.handle<0 {0}else{
-net.sys_shutdown(s.handle)
+net.real_shutdown(s.handle)
 0
 })
 }
@@ -935,6 +944,10 @@ net.close_socket(old)
 pub fn faked(self)->Bool{
 self.sock.read(|s|s.fake)
 }
+/// For the library: the network this connection belongs to, as `net.place` numbers them.
+pub(pkg) fn home(self)->Int{
+self.sock.read(|s| if s.fake{s.owner}else{-1})
+}
 /// The address of the other end (a server: the client's), `none` when the system does not say. On a network for tests (`net.fake`): the end
 /// of a connection between two tasks has one (a client the listener's, a server the client's: `127.0.0.1` and a port of its own, the same on
 /// every run of a test, the next one for each connection); the end of a route has none.
@@ -955,6 +968,9 @@ self.sock.read(|s| if s.closed or s.handle<0 {none}else{net.addr_of_fd(s.handle)
 /// and returns what the connection reads next (then the end, until it writes again). Other hosts are not
 /// found unless a task of the program listens there: `net.listen` is a loopback inside the process (`accept`, `connect`, reads and writes
 /// between tasks, under `siq test --sim` with faults of the seed). `https` URLs of `std.http` go over such connections as plain text.
+/// The network is the whole program's while the block runs, every task's: a socket of the system that was opened before fails with
+/// `Unreachable` until the block ends (`close` works), and the system's name servers and certificates are not read. Blocks of several
+/// tasks may overlap and end in any order: the one entered last counts, and the system's network is back when the last of them has ended.
 pub struct Fake{
 priv routes:List[net.Route]
 priv conns:List[net.Pipe]
@@ -963,6 +979,8 @@ priv next_port:Int
 // This network's identity, and a shared word whose address it is: handles keep a copy of it, so a later network never gets the same number.
 priv id:Int
 priv token:Shared[Int]
+// The word this network was put over (`install`): the network of a block that is still open, or 0.
+priv under:Int
 }
 struct Route{
 at:Str
@@ -1005,7 +1023,7 @@ none=>net.latin1(b)
 }
 // A file of the system's configuration as text (`sys_config`), valid UTF-8 whatever it holds.
 fn file_text(path:Str)->(Int,Str){
-let(status,raw)=net.sys_config(path)
+let(status,raw)=net.real_config(path)
 if status!=0{
 return(status,"")
 }
@@ -1048,30 +1066,76 @@ for r in routes{
 rs.push(net.Route{at:r.0,answer:r.1})
 }
 let tok=Shared.new(0)
-let id=task.sys_cell_id(tok)
-net.Fake{routes:rs,conns:[],lis:[],next_port:49152,id:id,token:tok}
+net.Fake{routes:rs,conns:[],lis:[],next_port:49152,id:task.sys_cell_id(tok),token:tok,under:0}
 }
-/// What `with net = network { }` holds while its block runs: what was in the place of the network before.
+/// What `with net = network { }` holds while its block runs: which of the networks in place is its own.
 pub struct Installed{
-priv old:Int
+priv id:Int
+priv token:Shared[Int]
 }
 /// Puts `network` in the place of the system's until the scope it gives is left (`with net = network { }`
 /// calls this).
 pub fn install(network:net.Fake)->net.Installed{
+// Each block has an identity of its own, also when two of them are given one network: the block takes its own away when it ends, and
+// a handle of one is none of the other's.
+let tok=Shared.new(0)
+let id=task.sys_cell_id(tok)
+var f=network
+f.id=id
+f.token=tok
 // Once threads run, what the network holds is shared (atomic counts): tasks on every thread reach it, each under the word's lock.
-net.sys_share(network)
-let old=net.sys_take_fake()
-net.sys_put_fake(net.sys_box(network))
-net.Installed{old:old}
+net.sys_share(f)
+f.under=net.sys_take_fake()
+net.sys_put_fake(net.sys_box(f))
+net.Installed{id:id,token:tok}
 }
 impl Scope for net.Installed{
 fn exit(mut self){
 let w=net.sys_take_fake()
-net.sys_put_fake(self.old)
-if w!=0{
-let _gone:net.Fake=net.sys_unbox(w)
+if w==1{
+panic("net.fake: the network of the test is already in use")
+}
+let(rest,mine)=net.without(w,self.id)
+net.sys_put_fake(rest)
+if mine!=0{
+let _gone:net.Fake=net.sys_unbox(mine)
 }
 }
+}
+// The networks of the word `w` (each keeps the word it was put over) without the one a block installed, and that one's word (0: it is not
+// there). Blocks of different tasks end in any order, so it may lie under others: those stay as they are.
+fn without(w:Int,id:Int)->(Int,Int){
+if w==0{
+return(0,0)
+}
+var f:net.Fake=net.sys_unbox(w)
+if f.id==id{
+let under=f.under
+return(under,net.sys_box(f))
+}
+let(rest,mine)=net.without(f.under,id)
+f.under=rest
+(net.sys_box(f),mine)
+}
+/// For the library: which network is in place now, the one of a test by its number or -1 for the system's (`Conn.home`): a connection that is
+/// kept for later is of use only where it was made.
+pub(pkg) fn place()->Int{
+if net.sys_fake()==0{
+return -1
+}
+let w=net.sys_take_fake()
+if w==0{
+// The block ended on another thread after the look above.
+net.sys_put_fake(0)
+return -1
+}
+if w==1{
+panic("net.fake: the network of the test is already in use")
+}
+let f:net.Fake=net.sys_unbox(w)
+let id=f.id
+net.sys_put_fake(net.sys_box(f))
+id
 }
 // The network for tests out of its word, which is held (a lock: 1 in the word, so the program still counts as faked) until `put`, so that
 // no other thread works on the network meanwhile. The region between the two takes no other `net.taken`, calls no closure of the program,
@@ -1500,6 +1564,9 @@ fn wait(fd:Int,write:Bool,until:Int)->Res[(),net.Err]!net{
 if until>0 and task.now()>=until{
 return err(net.Err.Timeout)
 }
+if net.sys_fake()!=0{
+return err(net.failure(net.REFUSED,""))
+}
 task.sys_wait_socket(fd,write,until)
 net.sys_yield()
 ok(())
@@ -1598,12 +1665,12 @@ let a=match net.addr(if text.starts_with(":"){"0.0.0.0{text}"}else{text}){
 some(a)=>a
 none=>return err(net.Err.BadAddr(text))
 }
-let fd=net.sys_udp_open(net.sockaddr(a.host,a.port),if shared{1}else{0})
+let fd=net.real_udp_open(net.sockaddr(a.host,a.port),if shared{1}else{0})
 if fd<0{
 return err(net.failure(fd,text))
 }
 task.sys_socket_opened(fd)
-let w=net.sys_port(fd)
+let w=net.real_port(fd)
 let port=if w<0{a.port}else{((w>>16)&255)*256+((w>>24)&255)}
 ok(net.Udp{sock:net.new_sock(fd,false),limit:0,size:2048,bound:net.Addr{host:a.host,port:port},peer:none})
 }
@@ -1684,7 +1751,7 @@ return err(net.Err.BadAddr(to.host))
 let until=net.deadline(self.limit)
 let at=net.sockaddr(to.host,to.port)
 loop{
-let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.sys_sendto(s.handle,at,data))})
+let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.real_sendto(s.handle,at,data))})
 if r.0==1{
 return err(net.Err.Other(9))
 }
@@ -1706,7 +1773,7 @@ if st.closed{
 return err(net.Err.Other(9))
 }
 let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0,Bytes.of([]))}else{
-let(n,raw)=net.sys_recvfrom(s.handle,self.size+1)
+let(n,raw)=net.real_recvfrom(s.handle,self.size+1)
 (0,n,raw)
 })
 if r.0==1{
@@ -1789,7 +1856,7 @@ self.option(0,name,Bytes.of(group.split(".").ints()+[0,0,0,0]))
 }
 }
 fn option(self,level:Int,name:Int,value:Bytes)->Res[(),net.Err]!net{
-let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.sys_opt(s.handle,level,name,value))})
+let r=self.sock.read(|s| if s.closed or s.handle<0 {(1,0)}else{(0,net.real_opt(s.handle,level,name,value))})
 if r.0==1{
 err(net.Err.Other(9))
 }else if r.1<0{
@@ -1831,7 +1898,7 @@ if net.bsd_numbers(){32}else{6}
 // `TCP_NODELAY` (level `IPPROTO_TCP` 6, option 1: the same numbers on every system) on a connection: a failure is not told, the connection
 // works with Nagle's algorithm on.
 fn nodelay(fd:Int,on:Bool){
-let _r=net.sys_opt(fd,6,1,net.int_bytes(if on{1}else{0}))
+let _r=net.real_opt(fd,6,1,net.int_bytes(if on{1}else{0}))
 }
 // An `int` option value.
 fn int_bytes(v:Int)->Bytes{
@@ -1978,7 +2045,7 @@ fn ip_text(raw:Int)->Str{
 // Windows, those of `/etc/resolv.conf` elsewhere), asked one after another over UDP, each for up
 // to two seconds and none past `until` (0: no limit), while the other tasks run.
 fn lookup(host:Str,until:Int)->List[Str]!net{
-let(ds,listed)=net.sys_dns()
+let(ds,listed)=net.real_dns()
 let windows=ds==0
 let(hs,hosts)=net.file_text(if windows{"C:/Windows/System32/drivers/etc/hosts"}else{"/etc/hosts"})
 if hs==0{
@@ -2391,6 +2458,67 @@ out.push(net.ip6_text(r[s..s+16].to_list()))
 }
 }
 (1,out)
+}
+// The system's network, as the library uses it: each call of the system that touches it stands here once, and is refused while a network for
+// tests is in place (`with net = ..`), whoever makes it and whenever its socket was opened. The rest of the library calls these and never the
+// `sys_` functions below (`compiler/tests/fake_overlap.rs` looks); closing a socket is the one exception (`close_socket`).
+const REFUSED:Int=-6
+fn real_connect(addr:Bytes)->Int!net{
+if net.sys_fake()!=0{net.REFUSED}else{net.sys_connect(addr)}
+}
+fn real_connected(fd:Int)->Int!net{
+if net.sys_fake()!=0{net.REFUSED}else{net.sys_connected(fd)}
+}
+fn real_listen(addr:Bytes)->Int!net{
+if net.sys_fake()!=0{net.REFUSED}else{net.sys_listen(addr)}
+}
+fn real_accept(fd:Int)->Int!net{
+if net.sys_fake()!=0{net.REFUSED}else{net.sys_accept(fd)}
+}
+fn real_read_bytes(fd:Int,max:Int)->(Int,Bytes)!net{
+if net.sys_fake()!=0{(net.REFUSED,Bytes.of([]))}else{net.sys_read_bytes(fd,max)}
+}
+fn real_write(fd:Int,data:Str,from:Int)->Int!net{
+if net.sys_fake()!=0{net.REFUSED}else{net.sys_write(fd,data,from)}
+}
+fn real_write_bytes(fd:Int,data:Bytes,from:Int)->Int!net{
+if net.sys_fake()!=0{net.REFUSED}else{net.sys_write_bytes(fd,data,from)}
+}
+fn real_shutdown(fd:Int)!net{
+if net.sys_fake()==0{
+net.sys_shutdown(fd)
+}
+}
+// (Refused, the socket counts as ready: the call that follows says why.)
+fn real_wait(fd:Int,write:Bool,ms:Int)->Int!net{
+if net.sys_fake()!=0{1}else{net.sys_wait(fd,write,ms)}
+}
+fn real_port(fd:Int)->Int!net{
+if net.sys_fake()!=0{net.REFUSED}else{net.sys_port(fd)}
+}
+fn real_resolve(host:Str)->(Int,List[Int])!net{
+if net.sys_fake()!=0{(net.REFUSED,[])}else{net.sys_resolve(host)}
+}
+fn real_dns()->(Int,List[Str])!net{
+if net.sys_fake()!=0{(net.REFUSED,[])}else{net.sys_dns()}
+}
+fn real_udp_open(addr:Bytes,reuse:Int)->Int!net{
+if net.sys_fake()!=0{net.REFUSED}else{net.sys_udp_open(addr,reuse)}
+}
+fn real_opt(fd:Int,level:Int,name:Int,value:Bytes)->Int!net{
+if net.sys_fake()!=0{net.REFUSED}else{net.sys_opt(fd,level,name,value)}
+}
+fn real_sendto(fd:Int,addr:Bytes,data:Bytes)->Int!net{
+if net.sys_fake()!=0{net.REFUSED}else{net.sys_sendto(fd,addr,data)}
+}
+fn real_recvfrom(fd:Int,max:Int)->(Int,Bytes)!net{
+if net.sys_fake()!=0{(net.REFUSED,Bytes.of([]))}else{net.sys_recvfrom(fd,max)}
+}
+pub(pkg) fn real_config(path:Str)->(Int,Str)!net{
+if net.sys_fake()!=0{(net.REFUSED,"")}else{net.sys_config(path)}
+}
+pub(pkg) fn real_roots()->(Int,List[Bytes])!net{
+if net.sys_fake()!=0{(net.REFUSED,[])}else{net.sys_roots()}
 }
 // System interface. Results below zero are statuses: -1 not ready yet, -2 refused, -3 reset, -4 in
 // use, -5 not found, -6 unreachable, -7 no system resolver, or -1000 minus the system error code.

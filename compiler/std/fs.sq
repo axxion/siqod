@@ -389,13 +389,17 @@ return ok(())
 }
 err(fs.failure(st,path))
 }
-// `sync` of the file `path` in the memory file system: noted (what is written so far is durable), or a fault of `with_faults`.
-fn mem_sync_path(path:Str)->Res[(),fs.Err]!fs{
+// `sync` of the file `path` in the memory file system (for an open file, of the block `of`; -1: the one in place): noted (what is written so far is durable), or a fault of `with_faults`.
+fn mem_sync_path(path:Str,of:Int)->Res[(),fs.Err]!fs{
 if fs.sys_fake()==0{
 return err(fs.Err.Other(path,"the memory file system is gone"))
 }
 let name=fs.plain(path)
 var m=fs.taken()
+if of>=0 and m.id!=of{
+fs.put(own m)
+return err(fs.elsewhere(path))
+}
 if m.fails(8){
 fs.put(own m)
 return err(fs.Err.Other(path,"simulated sync failure"))
@@ -645,7 +649,7 @@ let _gone=fs.remove(tmp)
 return err(e)
 }
 }
-match fs.mem_sync_path(tmp){
+match fs.mem_sync_path(tmp,-1){
 ok(_)=>{}
 err(e)=>{
 let _gone=fs.remove(tmp)
@@ -1156,7 +1160,7 @@ if fs.sys_fake()!=0 and not path.is_utf8(){
 return err(fs.absent(shown))
 }
 match fs.open(raw){
-ok(f)=>ok(fs.File{fd:f.fd,path:shown,bits:f.bits,pos:f.pos,mem:f.mem,lk:f.lk})
+ok(f)=>ok(fs.File{fd:f.fd,path:shown,bits:f.bits,pos:f.pos,mem:f.mem,lk:f.lk,of:f.of,token:f.token})
 err(e)=>err(e.at(shown))
 }
 }
@@ -1234,6 +1238,9 @@ ok(sorted)
 /// A file system in memory, for tests: `with fs = fs.memory() { ... }` makes every operation of this module
 /// inside the block (in everything the block calls) work on it, and nothing is read from or written to the disk.
 /// Directories exist once made or once a file lies in them; `""` and `"."` name the top.
+/// It is the whole program's file system while the block runs, every task's: a file that was opened before, on the disk or in another
+/// memory file system, fails until the block ends (`close` works). Blocks of several tasks may overlap and end in any order: the one entered
+/// last counts, and the disk is back when the last of them has ended.
 pub struct Memory{
 priv files:Map[Str,Bytes]
 priv dirs:List[Str]
@@ -1244,6 +1251,10 @@ priv modes:Map[Str,Int]
 priv seq:Int
 // The byte-range locks held on the files (`try_lock`).
 priv locks:List[fs.Held]
+// The block that installed it (`install`; an open file keeps a copy, see `File.of`) and the word it was put over: the file system of a block that is still open, or 0.
+priv id:Int
+priv token:Opt[Shared[Int]]
+priv under:Int
 }
 // A byte-range lock of a memory file system: the file, the handle that holds it (its owner number), the range and whether it is exclusive.
 struct Held{
@@ -1255,7 +1266,7 @@ excl:Bool
 }
 /// An empty file system in memory. No call of it fails by chance unless the test runs under `siq test --sim` (`siq topic sim`): then one write in eight fails, one in sixteen is torn and one read in sixteen is short.
 pub fn memory()->fs.Memory{
-fs.Memory{files:Map.new(),dirs:[],pl:fs.no_loss(),modes:Map.new(),seq:0,locks:[]}
+fs.Memory{files:Map.new(),dirs:[],pl:fs.no_loss(),modes:Map.new(),seq:0,locks:[],id:0,token:none,under:0}
 }
 // ---- The disk that can lose power (9.232): `fs.memory().with_power_loss()` records what the program does to its files and `fs.power_cut_at(k, variant)`
 // computes the disk a restart would find if the power had failed after the first `k` operations. Nothing here changes a memory file system that did
@@ -1643,7 +1654,7 @@ r=res.1
 }
 files.insert(name,bytes)
 }
-fs.Memory{files:files,dirs:dirs,pl:fs.no_loss(),modes:Map.new(),seq:0,locks:[]}
+fs.Memory{files:files,dirs:dirs,pl:fs.no_loss(),modes:Map.new(),seq:0,locks:[],id:0,token:none,under:0}
 }
 impl fs.Memory{
 /// This file system with the file `path` holding `text` (to prepare what a test reads).
@@ -1753,26 +1764,54 @@ out.push(first)
 out.sorted()
 }
 }
-/// What `with fs = files { }` holds while its block runs: what was in the place of the disk before.
+/// What `with fs = files { }` holds while its block runs: which of the file systems in place is its own.
 pub struct Installed{
-priv old:Int
+priv id:Int
+priv token:Shared[Int]
 }
 /// Puts `files` in the place of the disk until the scope it gives is left (`with fs = files { }` calls this).
 pub fn install(files:fs.Memory)->fs.Installed{
+// Each block has an identity of its own, also when two of them are given the same files: the block takes its own away when it ends, and
+// a file opened in one is none of the other's.
+let tok=Shared.new(0)
+let id=task.sys_cell_id(tok)
+var m=files
+m.id=id
+m.token=some(tok)
 // Once threads run, what the files hold is shared (atomic counts): tasks on every thread reach it, each under the word's lock.
-fs.sys_share(files)
-let old=fs.sys_take_fake()
-fs.sys_put_fake(fs.sys_box(files))
-fs.Installed{old:old}
+fs.sys_share(m)
+m.under=fs.sys_take_fake()
+fs.sys_put_fake(fs.sys_box(m))
+fs.Installed{id:id,token:tok}
 }
 impl Scope for fs.Installed{
 fn exit(mut self){
 let w=fs.sys_take_fake()
-fs.sys_put_fake(self.old)
-if w!=0{
-let _gone:fs.Memory=fs.sys_unbox(w)
+if w==1{
+panic("fs.memory: the file system of the test is already in use")
+}
+let(rest,mine)=fs.without(w,self.id)
+fs.sys_put_fake(rest)
+if mine!=0{
+let _gone:fs.Memory=fs.sys_unbox(mine)
 }
 }
+}
+// The file systems of the word `w` (each keeps the word it was put over) without the one a block installed, and that one's word (0: it is not
+// there). Blocks of different tasks end in any order, so it may lie under others: those stay as they are.
+// (Its word is made again right after it was opened: `siq test --sim --keep-fs` looks there for the files when the disk comes back.)
+fn without(w:Int,id:Int)->(Int,Int){
+if w==0{
+return(0,0)
+}
+var m:fs.Memory=fs.sys_unbox(w)
+if m.id==id{
+let under=m.under
+return(under,fs.sys_box(m))
+}
+let(rest,mine)=fs.without(m.under,id)
+m.under=rest
+(fs.sys_box(m),mine)
 }
 // The file system in memory out of its word, which is held (a lock: 1 in the word, so the program still counts as faked) until `put`, so that
 // no other thread works on it meanwhile. The region between the two takes no other `fs.taken`, calls no closure of the program and does not
@@ -2050,6 +2089,9 @@ priv mem:Bool
 // The lock state of this handle (`try_lock`): bits 0 to 2 the level (0 unlocked to 4 exclusive), bit 3 classic locks, bits 8 to 17 the shared byte on Windows
 // (1 to 509, 0 none), bits 20 and up the owner number in a memory file system.
 priv lk:Shared[Int]
+// The block whose memory file system the file is in (`Memory.id` and its token, kept so that no later block gets the number).
+priv of:Int
+priv token:Opt[Shared[Int]]
 }
 /// Opens an existing file for reading.
 pub fn open(path:Str)->Res[fs.File,fs.Err]!fs{
@@ -2105,6 +2147,7 @@ let there=m.files.contains(name)
 let dir=m.has_dir(name)
 m.seq+=1
 let owner=m.seq
+let home=(m.id,m.token)
 var failure:Opt[fs.Err]=none
 if dir and not there{
 failure=some(fs.Err.Other(path,"is a directory"))
@@ -2125,7 +2168,7 @@ m.set_perm(name,if o.private{384}else{420})
 fs.put(own m)
 return match failure{
 some(e)=>err(e)
-none=>ok(fs.File{fd:Shared.new(fs.FdCell{fd:0,users:0,closing:false}),path:path,bits:bits,pos:Shared.new(0),mem:true,lk:Shared.new(owner<<20)})
+none=>ok(fs.File{fd:Shared.new(fs.FdCell{fd:0,users:0,closing:false}),path:path,bits:bits,pos:Shared.new(0),mem:true,lk:Shared.new(owner<<20),of:home.0,token:home.1})
 }
 }
 let(status,fd)=fs.sys_fopen(path,bits)
@@ -2150,7 +2193,7 @@ let _c=fs.sys_fclose(fd)
 return err(if probe==1021{fs.Err.Other(path,"is a directory")}else{fs.hfailure(probe,path)})
 }
 }
-ok(fs.File{fd:Shared.new(fs.FdCell{fd:fd,users:0,closing:false}),path:path,bits:bits,pos:Shared.new(0),mem:false,lk:Shared.new(0)})
+ok(fs.File{fd:Shared.new(fs.FdCell{fd:fd,users:0,closing:false}),path:path,bits:bits,pos:Shared.new(0),mem:false,lk:Shared.new(0),of:0,token:none})
 }
 /// `count` bytes of the file `path` from `offset` (fewer at the end of the file), without keeping it open.
 pub fn read_range(path:Str,offset:Int,count:Int)->Res[Bytes,fs.Err]!fs{
@@ -2211,6 +2254,10 @@ some(e)=>err(e)
 none=>ok(())
 }
 }
+// The error of a file that is not in the file system in place: opened before a `with fs = ..` block that has not ended yet, or in another one.
+fn elsewhere(path:Str)->fs.Err{
+fs.Err.Other(path,"the file was opened in another file system than the one in place now (`with fs = ...`)")
+}
 // The handle of a file and the calls that are running on it, shared by the copies.
 struct FdCell{
 // -1 once the system has the handle back.
@@ -2233,9 +2280,14 @@ fn live(self)->Res[Int,fs.Err]{
 let fd=self.fd.read(|c|if c.closing{-1}else{c.fd})
 if fd<0{err(fs.Err.Other(self.path,"the file is closed"))}else{ok(fd)}
 }
+// Every call on an open file of the disk comes through here, and is refused while a file system in memory is in place (`close` works: it gives
+// the handle back).
 // Runs `f` with the handle, which the system does not get back while it runs: a call after `close` fails and never hands the
 // old number to the system. No lock is held during the call, so calls run at the same time and `close` never waits.
 fn with_fd[U,e](self,f:|Int|->Res[U,fs.Err]!e)->Res[U,fs.Err]!fs!e{
+if fs.sys_fake()!=0 and self.is_open(){
+return err(fs.elsewhere(self.path))
+}
 let fd=self.fd.modify(|c|{
 if c.fd<0 or c.closing{
 return(c,-1)
@@ -2276,9 +2328,13 @@ if fs.sys_fake()==0{
 return err(fs.Err.Other(self.path,"the memory file system is gone"))
 }
 let m=fs.taken()
+let here=m.id==self.of
 let found=m.files.get(fs.plain(self.path))
 fs.sys_share(found)
 fs.put(own m)
+if not here{
+return err(fs.elsewhere(self.path))
+}
 match found{
 some(d)=>ok(d)
 none=>err(fs.Err.NotFound(self.path))
@@ -2296,6 +2352,10 @@ let name=fs.plain(self.path)
 fs.sys_share(name)
 fs.sys_share(data)
 var m=fs.taken()
+if m.id!=self.of{
+fs.put(own m)
+return err(fs.elsewhere(self.path))
+}
 let old=match m.files.remove(name){
 some(d)=>d
 none=>{
@@ -2637,7 +2697,7 @@ fn mem_sync(self)->Res[(),fs.Err]!fs{
 if(self.bits&6)==0{
 return ok(())
 }
-fs.mem_sync_path(self.path)
+fs.mem_sync_path(self.path,self.of)
 }
 /// Cuts the file to `size` bytes or grows it with zeros (a hole where the system has them). The position does not move.
 /// A handle opened with `append` and not `write` may not change the size: `Other` (`the file is not open for writing (not for appending)`) on every system; with `write` and `append` it cuts and grows (Windows opens such a handle with the right to write as well as to append: SetEndOfFile is denied without it).
@@ -2962,7 +3022,8 @@ self.unlock_posix(cur,want)
 // One range: `mode` 0 unlock, 1 shared, 2 exclusive. `ok(true)` for a range that is held by another handle, `ok(false)` for done, else an `Err`.
 fn busy(self,mode:Int,start:Int,len:Int)->Res[Bool,fs.Err]!fs{
 if self.mem{
-return ok(self.mem_range(mode,start,len)!=0)
+let r=self.mem_range(mode,start,len)
+return if r==2{err(fs.elsewhere(self.path))}else{ok(r!=0)}
 }
 if(self.lk.get()&8)==0{
 let r=self.with_fd(|fd|ok(fs.sys_lockrange(fd,mode,start,len)))
@@ -3145,7 +3206,7 @@ let _p=self.busy(0,fs.LOCK_PENDING,1)?
 let _r=self.busy(0,fs.LOCK_RESERVED,1)?
 ok(())
 }
-// A memory file system's ranges: 0 done, 1 held by another handle. The handle's own entry for the same range is replaced; an unlock drops its entries inside the range.
+// A memory file system's ranges: 0 done, 1 held by another handle, 2 the file is not in the file system in place. The handle's own entry for the same range is replaced; an unlock drops its entries inside the range.
 fn mem_range(self,mode:Int,start:Int,len:Int)->Int{
 if fs.sys_fake()==0{
 return 0
@@ -3153,6 +3214,10 @@ return 0
 let owner=self.lk.get()>>20
 let name=fs.plain(self.path)
 var m=fs.taken()
+if m.id!=self.of{
+fs.put(own m)
+return 2
+}
 var held=m.locks
 var out=0
 if mode==0{
@@ -3179,7 +3244,9 @@ return
 let owner=self.lk.get()>>20
 let name=fs.plain(self.path)
 var m=fs.taken()
+if m.id==self.of{
 m.locks=m.locks.filter(|h|not(h.file==name and h.owner==owner))
+}
 fs.put(own m)
 }
 }

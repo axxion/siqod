@@ -18,12 +18,13 @@ use std::process::Command;
 /// The programs and the lines each prints, whatever the schedule. `rand.sq` draws the first 200 words of one stream (which task gets
 /// which depends on the schedule, so it prints the sum and the xor, which do not): a fake generator under `par_*` is one shared stream,
 /// not one stream per task, by design.
-const PROGRAMS: [(&str, &str); 5] = [
+const PROGRAMS: [(&str, &str); 6] = [
     ("net", "bad 0 of 200\nnot found\n"),
     ("fs", "pieces wrote 200 whole true\ngood 4000 files 4000 log 200\n"),
     ("rand", "words 200 sum 2198125794282328641 xor -6887200103223376401\n"),
     ("time", "clock 1200 early 0\n"),
     ("io", "lines 200 distinct 200 bytes 1290 next end\n"),
+    ("overlap", "bad 0 of 200, on the disk 0, clock true, socket true\n"),
 ];
 
 fn runs() -> usize {

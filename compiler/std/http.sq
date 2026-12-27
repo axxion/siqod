@@ -178,6 +178,8 @@ key:Str
 trust:tls.Options
 st:http.Stream
 at:Int
+// The network the connection was made on (`net.Conn.home`): on another one it is as if it were not there.
+home:Int
 }
 // What an HTTP/2 connection was made with: a client uses a kept one only when it would have made the same.
 struct Made{
@@ -188,6 +190,7 @@ struct IdleH2{
 key:Str
 made:http.Made
 hc:http.H2Conn
+home:Int
 }
 fn no_pool()->Shared[http.Pool]{
 Shared.new(http.Pool{idle:[],conns:[]})
@@ -200,17 +203,17 @@ impl http.Pool{
 fn len(self)->Int{
 self.idle.len()+self.conns.len()
 }
-// The oldest kept connection (of `key`; any when it is `""`), taken out: `none` when there is none.
-fn oldest(mut self,key:Str)->Opt[http.Old]{
+// The oldest kept connection (of `key` on the network `home`; any when `key` is `""`), taken out: `none` when there is none.
+fn oldest(mut self,key:Str,home:Int)->Opt[http.Old]{
 var a=-1
 for i in 0..self.idle.len(){
-if a<0 and(key==""or self.idle[i].key==key){
+if a<0 and(key==""or(self.idle[i].key==key and self.idle[i].home==home)){
 a=i
 }
 }
 var b=-1
 for i in 0..self.conns.len(){
-if b<0 and(key==""or self.conns[i].key==key){
+if b<0 and(key==""or(self.conns[i].key==key and self.conns[i].home==home)){
 b=i
 }
 }
@@ -233,9 +236,9 @@ return some(http.Old.H2(self.conns.remove(0).hc))
 }
 none
 }
-// How many connections are kept for `key`.
-fn kept_at(self,key:Str)->Int{
-self.idle.count(|e|e.key==key)+self.conns.count(|e|e.key==key)
+// How many connections are kept for `key` on the network `home`.
+fn kept_at(self,key:Str,home:Int)->Int{
+self.idle.count(|e|e.key==key and e.home==home)+self.conns.count(|e|e.key==key and e.home==home)
 }
 }
 // A connection that was taken out of the pool to be closed.
@@ -548,9 +551,10 @@ none=>ok((c,self.h2==http.H2Mode.Only and not secure))
 // The HTTP/2 connection kept for `key` that was made with the limits of this client, taken out of the pool, with the time limit of this client.
 fn take_h2(self,key:Str)->Opt[http.H2Conn]{
 let limits=self.h2_client_options()
+let home=net.place()
 self.pool.lock(|mut p|{
 for i in 0..p.conns.len(){
-if p.conns[i].key==key and p.conns[i].made.limits==limits and http.same_trust(key,p.conns[i].made.trust,self.tls_options){
+if p.conns[i].key==key and p.conns[i].home==home and p.conns[i].made.limits==limits and http.same_trust(key,p.conns[i].made.trust,self.tls_options){
 var h=p.conns.remove(i).hc
 h.st=h.st.with_timeout(self.timeout)
 return some(h)
@@ -575,15 +579,17 @@ http.Made{trust:self.tls_options,limits:self.h2_client_options()}
 // Keeps an HTTP/2 connection: the pool's limits are applied first (the oldest connections are closed to make room).
 fn park_h2(mut self,key:Str,hc:http.H2Conn,made:http.Made)!net{
 var h=hc
-self.make_room(key)
+let home=h.st.c.home()
+self.make_room(key,home)
 h.idle_at=task.now()
-let kept=http.IdleH2{key:key,made:made,hc:h}
+let kept=http.IdleH2{key:key,made:made,hc:h,home:home}
 self.pool.lock(|mut p|p.conns.push(kept))
 }
 // Keeps an HTTP/1.1 connection.
 fn park(mut self,key:Str,s:http.Stream)!net{
-self.make_room(key)
-let kept=http.Idle{key:key,trust:self.tls_options,st:s,at:task.now()}
+let home=s.c.home()
+self.make_room(key,home)
+let kept=http.Idle{key:key,trust:self.tls_options,st:s,at:task.now(),home:home}
 self.pool.lock(|mut p|p.idle.push(kept))
 }
 // Closes the kept connections that waited longer than `idle_ms` (both lists are in the order they were kept, the oldest first).
@@ -604,18 +610,20 @@ fn has_idle(self,key:Str)->Bool{
 if self.h2==http.H2Mode.Only{
 return false
 }
-self.pool.read(|p|p.idle.any(|e|e.key==key and http.same_trust(key,e.trust,self.tls_options)))
+let home=net.place()
+self.pool.read(|p|p.idle.any(|e|e.key==key and e.home==home and http.same_trust(key,e.trust,self.tls_options)))
 }
 // The newest kept HTTP/1.1 connection to `key`, taken out of the pool (the newest is the one the server is least likely to have closed), with the time limit of this client.
 fn take_idle(self,key:Str)->Opt[http.Stream]{
 if self.h2==http.H2Mode.Only{
 return none
 }
+let home=net.place()
 self.pool.lock(|mut p|{
 var i=p.idle.len()
 while i>0{
 i-=1
-if p.idle[i].key==key and http.same_trust(key,p.idle[i].trust,self.tls_options){
+if p.idle[i].key==key and p.idle[i].home==home and http.same_trust(key,p.idle[i].trust,self.tls_options){
 return some(p.idle.remove(i).st.with_timeout(self.timeout))
 }
 }
@@ -623,15 +631,15 @@ none
 })
 }
 // Room for one more kept connection to `key`: while the server has `max_idle_per_host` of them or the pool `max_idle`, the oldest is closed.
-fn make_room(mut self,key:Str)!net{
+fn make_room(mut self,key:Str,home:Int)!net{
 self.expire()
 let(host,all)=(self.max_idle_per_host,self.max_idle)
 loop{
 let old=self.pool.lock(|mut p|{
-if host>0 and p.kept_at(key)>=host{
-p.oldest(key)
+if host>0 and p.kept_at(key,home)>=host{
+p.oldest(key,home)
 }else if all>0 and p.len()>=all{
-p.oldest("")
+p.oldest("",-1)
 }else{
 none
 }
@@ -740,7 +748,7 @@ s.close()
 /// Closes the kept connections, for every copy of the client. A request that is being made goes on; a later one connects again.
 pub fn close(mut self)!net{
 loop{
-match self.pool.lock(|mut p|p.oldest("")){
+match self.pool.lock(|mut p|p.oldest("",-1)){
 some(c)=>c.close()
 none=>break
 }
@@ -754,7 +762,8 @@ let secure=u.scheme=="https"
 let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
 let key="{u.scheme}://{host}"
 let limits=self.h2_client_options()
-if self.h2!=http.H2Mode.Off and self.pool.read(|p|p.conns.any(|e|e.key==key and e.made.limits==limits and http.same_trust(key,e.made.trust,self.tls_options))){
+let home=net.place()
+if self.h2!=http.H2Mode.Off and self.pool.read(|p|p.conns.any(|e|e.key==key and e.home==home and e.made.limits==limits and http.same_trust(key,e.made.trust,self.tls_options))){
 return"h2"
 }
 if self.has_idle(key){"http/1.1"}else{""}
@@ -1287,7 +1296,7 @@ self.close()
 impl Scope for http.Client{
 fn exit_err(mut self)!net{
 loop{
-match self.pool.lock(|mut p|p.oldest("")){
+match self.pool.lock(|mut p|p.oldest("",-1)){
 some(c)=>c.cut()
 none=>break
 }
