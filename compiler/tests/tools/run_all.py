@@ -13,6 +13,9 @@ their names without running them, to compare with `cargo test --release -- --lis
 
 The environment is passed on (`SIQ_SEED`, `SIQ`, `SIQOD_TEST_TMP`). The log of each binary is in `compiler/target/run_all/`;
 the exit status is 1 when a test failed, a binary did not end in time or ended without a result.
+
+A test that leaves something out for want of a tool passes and prints why (`skipped: no Python`). `cargo test` does not show what a
+passed test prints; the binaries run here with `--show-output`, and the summary counts the tests that said so and lists the reasons.
 """
 
 import argparse
@@ -61,6 +64,9 @@ ALONE = {
 # The order of the first run on a machine (a later run goes by the times of the one before).
 LONG = ["open_member_bounds", "robust", "fuzz_native", "regcheck", "native_test", "cli", "mcp"]
 
+# What a test prints when it leaves out all or a part of its work.
+LEFT_OUT = re.compile(r"^(?:\w+: )?skipped\b|: skipped\b|\bskipped(?: \(|$)|\bnot run\b|\bis not checked\b")
+
 # Run first and alone, so that the others find the compiler under test built: it has one quick test that asks for it.
 PRIME = "linetables"
 
@@ -103,15 +109,33 @@ def kill(child):
             pass
 
 
+def left_out(text, binary):
+    """The tests of a log that passed and said they left something out: `{reason: [binary::test, ..]}`."""
+    failed = set(re.findall(r"^test (\S+)(?: - .*)? \.\.\. FAILED", text, re.M))
+    # `---- name stdout ----`, what the test printed, up to the next one or the list of names that follows
+    parts = re.split(r"^---- (\S+) stdout ----$", text, flags=re.M)
+    said = {}
+    for test, printed in zip(parts[1::2], parts[2::2]):
+        if test in failed:
+            continue
+        for line in re.split(r"^(?:successes|failures):$", printed, flags=re.M)[0].splitlines():
+            line = line.strip()
+            if LEFT_OUT.search(line):
+                tests = said.setdefault(line, [])
+                if binary + "::" + test not in tests:
+                    tests.append(binary + "::" + test)
+    return said
+
+
 def run_one(name, exe, extra, limit, log_name=None):
-    """Runs one binary to its log: `(name, seconds, passed, failed, ignored, what went wrong or None)`."""
+    """Runs one binary to its log: `(name, seconds, passed, failed, ignored, what went wrong or None, what was left out)`."""
     log = LOGS / ((log_name or name) + ".log")
     env = dict(os.environ, CARGO_MANIFEST_DIR=str(COMPILER))
     # A program a test starts takes longer beside other binaries: the tests' limit for one (600 s by default) is tripled.
     env.setdefault("SIQ_TEST_LIMIT", "1800")
     start = time.monotonic()
     with open(log, "wb") as out:
-        child = subprocess.Popen([exe] + extra, cwd=COMPILER, env=env, stdout=out, stderr=subprocess.STDOUT,
+        child = subprocess.Popen([exe, "--show-output"] + extra, cwd=COMPILER, env=env, stdout=out, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, start_new_session=os.name != "nt")
         with lock:
             children.add(child)
@@ -132,9 +156,11 @@ def run_one(name, exe, extra, limit, log_name=None):
     passed, failed, ignored = (int(n) for n in results[-1]) if results else (0, 0, 0)
     if wrong is None and (child.returncode != 0 or not results):
         wrong = "exit status %s" % child.returncode
-    print("%7.1f s  %-24s %d passed, %d failed, %d ignored%s" % (seconds, name, passed, failed, ignored,
-                                                                 "  <-- " + wrong if wrong else ""), flush=True)
-    return (log_name or name, seconds, passed, failed, ignored, wrong)
+    said = left_out(text, name)
+    skipping = len({t for tests in said.values() for t in tests})
+    print("%7.1f s  %-24s %d passed%s, %d failed, %d ignored%s" % (seconds, name, passed, " (%d left something out)" % skipping if skipping else "",
+                                                                   failed, ignored, "  <-- " + wrong if wrong else ""), flush=True)
+    return (log_name or name, seconds, passed, failed, ignored, wrong, said)
 
 
 def main():
@@ -201,7 +227,16 @@ def main():
     times.update({r[0]: round(r[1], 1) for r in results})
     record.write_text(json.dumps(times, indent=1, sort_keys=True))
     bad = [r for r in results if r[5]]
-    print("\n%d binaries: %d passed, %d failed, %d ignored, %.0f s" % (
+    said = {}
+    for r in results:
+        for line, tests in r[6].items():
+            said.setdefault(line, []).extend(tests)
+    if said:
+        print("\nleft out, in whole or in part (these tests passed):")
+        for line, tests in sorted(said.items(), key=lambda e: (-len(e[1]), e[0])):
+            print("%5d  %s\n       %s" % (len(tests), line[:300], ", ".join(tests)))
+    print("\n%d tests left something out" % len({t for tests in said.values() for t in tests}))
+    print("%d binaries: %d passed, %d failed, %d ignored, %.0f s" % (
         len(names), sum(r[2] for r in results), sum(r[3] for r in results), sum(r[4] for r in results),
         time.monotonic() - started))
     for r in bad:
