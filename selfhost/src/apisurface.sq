@@ -1,4 +1,4 @@
-// The public API of a package as `siq lock --release` records it and `siq semver` compares it: one record per public item, method,
+// The public API of a package as `siq lock --release` records it and `siq semver` and `siq pkg publish` compare it: one record per public item, method,
 // trait method and trait `impl` (a derived trait is an `impl`), keyed `module: head`. A record is a list of tagged fields, separated
 // by tabs, so that a change can be judged: what a caller or an implementor can no longer do is breaking, what only adds to what they
 // may do is an addition, and a name is nothing.
@@ -12,6 +12,7 @@ use pkg.effects
 use pkg.lexer
 use pkg.manifest
 use pkg.parser
+use pkg.pkgsolve
 use pkg.srcread
 /// The record that says which format the others are in: a lock without it was written before.
 pub const MARK="!api"
@@ -36,17 +37,24 @@ let _old=s.records.insert(at,all)
 /// The records of the package, keys sorted, or why a source of it cannot be read: a file left out would pass as compared.
 pub fn surface(p:manifest.Package)->Res[(List[Str],List[Str]),Str]!fs{
 let src="{p.root}/src/"
-var records:Map[Str,List[Str]]=Map.new()
+var files:List[(Str,Str)]=[]
 for path in manifest.sources(p){
 let text=match srcread.text(path){
 ok(t)=>t
 err(_)=>return err("cannot read `{path}`")
 }
+files.push((path.byte_slice(src.byte_len(),path.byte_len()),text))
+}
+surface_of(files,src)
+}
+/// The same of sources that are in memory, as an archive holds them: each file is its name below `src/` and its text. `at` is what an error puts before the name.
+pub fn surface_of(files:List[(Str,Str)],at:Str)->Res[(List[Str],List[Str]),Str]{
+var records:Map[Str,List[Str]]=Map.new()
+for(rel,text)in files{
 let parsed=match parser.parse_module(text){
 ok(m)=>m
-err(e)=>return err("`{path}` does not parse ({e}); `siq check` says where")
+err(e)=>return err("`{at}{rel}` does not parse ({e}); `siq check` says where")
 }
-let rel=path.byte_slice(src.byte_len(),path.byte_len())
 var s=Surface{src:text,module:rel.byte_slice(0,rel.byte_len()-3),records:records,hidden:[]}
 for item in parsed.items{
 if item.vis!=ast.Vis.Pub{
@@ -383,8 +391,9 @@ if names_before[0].split(",").sorted()==names_now[0].split(",").sorted(){
 return BREAKS
 }
 }
-let e0=tagged(old,"E")
-let e1=tagged(new,"E")
+// (`!panic` is inferred and never required in a signature: writing it or taking it out changes nothing for a caller or an implementor; `!nopanic` is the promise, a `P`)
+let e0=tagged(old,"E").filter(|e|e!="panic")
+let e1=tagged(new,"E").filter(|e|e!="panic")
 let p0=tagged(old,"P")
 let p1=tagged(new,"P")
 let r0=tagged(old,"R")
@@ -490,4 +499,68 @@ out.added.push(key)
 }
 }
 out
+}
+// ------------------------------------------------------------ what a change asks of the version
+// 0 none, 1 patch, 2 minor, 3 major.
+fn part(v:Str,i:Int)->Int{
+let ps=v.split(".")
+if i<ps.len(){
+ps[i].int()
+}else{
+0
+}
+}
+/// How far `new` is from `old`: a major, minor or patch step (before 1.0 each is one step down; a step into another breaking line, as the solver draws them, is a major one:
+/// every `0.0.patch` is its own).
+pub fn bump_between(old:Str,new:Str)->Int{
+let o=[part(old,0),part(old,1),part(old,2)]
+let n=[part(new,0),part(new,1),part(new,2)]
+if pkgsolve.cmp(n,o)<=0{
+return 0
+}
+if pkgsolve.line(n)!=pkgsolve.line(o){
+return 3
+}
+let step=if n[1]>o[1]{2}else{1}
+// Before 1.0 a patch step may add.
+if o[0]==0{
+return 2
+}
+step
+}
+/// The step the version must take for `c`: 3 where a caller or an implementor may fail, 2 for what only adds, 0 for nothing.
+pub fn need(c:Changes)->Int{
+if not c.removed.is_empty()or not c.changed.is_empty(){
+3
+}else if not c.added.is_empty()or not c.widened.is_empty(){
+2
+}else{
+0
+}
+}
+fn list(label:Str,v:List[Str])->Str{
+if v.is_empty(){
+""
+}else{
+"\n  {label}: {v.join(", ")}"
+}
+}
+/// The items of `c`, a line for each kind that has any.
+pub fn detail(c:Changes)->Str{
+"{list("removed", c.removed)}{list("changed", c.changed)}{list("widened", c.widened)}{list("added", c.added)}"
+}
+/// The lowest version after `old` that takes the step `need`.
+pub fn lowest_after(old:Str,need:Int)->Str{
+let major=part(old,0)
+let minor=part(old,1)
+let patch=part(old,2)
+if major==0 and minor==0{
+"0.0.{patch+1}"
+}else if need==3{
+if major==0{"0.{minor+1}.0"}else{"{major+1}.0.0"}
+}else if major==0{
+"0.{minor}.{patch+1}"
+}else{
+"{major}.{minor+1}.0"
+}
 }

@@ -627,3 +627,141 @@ fn a_bad_size_or_requirement_in_the_index_is_refused() {
     }
     done(&dir);
 }
+
+/// Every file of a registry with its bytes: what a refused publish must leave as it was.
+fn files_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                out.push((p.clone(), std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn publish_accepting(pkg: &Path, reg: &Path) -> Out {
+    siq(pkg, &["pkg", "publish", "--registry", reg.to_str().unwrap(), "--accept-api"])
+}
+
+/// `tidy` of `version` with the sources `src` is refused with `said` in the message, and the registry stays byte for byte.
+fn too_small(dir: &Path, version: &str, src: &str, said: &[&str]) {
+    let reg = dir.join("reg");
+    let before = files_of(&reg);
+    let o = publish(&lib(dir, "tidy", version, "", "", src), &reg);
+    assert_ne!(o.status, 0, "{version}: {}", o.out);
+    for s in said.iter().chain(&["nothing was published", "--accept-api"]) {
+        assert!(o.err.contains(s), "{version}: no `{s}` in {}", o.err);
+    }
+    assert_eq!(files_of(&reg), before, "{version}: a refused publish wrote");
+}
+
+fn published(dir: &Path, version: &str, src: &str) {
+    let o = publish(&lib(dir, "tidy", version, "", "", src), &dir.join("reg"));
+    assert_eq!(o.status, 0, "{version}: {}\n{}", o.out, o.err);
+    assert!(!o.err.contains("--accept-api"), "{version}: {}", o.err);
+}
+
+const TWO: &str = "pub fn one() -> Int {\n    1\n}\n\npub fn two() -> Int {\n    2\n}\n";
+
+/// `publish` compares the public API with that of the release before the version, and refuses a version too small for the change.
+#[test]
+fn publish_refuses_a_version_too_small_for_the_change() {
+    let dir = scratch("bump");
+    published(&dir, "1.0.0", TWO);
+    for v in ["1.0.1", "1.1.0"] {
+        too_small(&dir, v, PURE, &["breaks callers of 1.0.0", "needs 2.0.0 or higher", "removed: lib: pub fn two"]);
+    }
+    too_small(&dir, "1.0.1", &format!("{TWO}\npub fn three() -> Int {{\n    3\n}}\n"), &["adds to the public API of 1.0.0", "needs 1.1.0 or higher", "added: lib: pub fn three"]);
+    // A body is no part of the API, and nor is a written `!panic`, which callers do not see.
+    published(&dir, "1.0.1", &TWO.replace("    2\n", "    1 + 1\n"));
+    published(&dir, "1.0.2", "pub fn one() -> Int {\n    1\n}\n\npub fn two() -> Int !panic {\n    panic(\"no\")\n}\n");
+    published(&dir, "1.1.0", &format!("{TWO}\npub fn three() -> Int {{\n    3\n}}\n"));
+    published(&dir, "2.0.0", PURE);
+    // A fix of the older line is compared with its own line, not with the last release published.
+    published(&dir, "1.1.1", &format!("{TWO}\npub fn three() -> Int {{\n    2 + 1\n}}\n"));
+    too_small(&dir, "1.1.2", TWO, &["breaks callers of 1.1.1", "needs 2.0.0 or higher"]);
+    // The same release again is checked, not written, and not compared.
+    let o = publish(&lib(&dir, "tidy", "2.0.0", "", "", PURE), &dir.join("reg"));
+    assert!(o.status == 0 && o.out.contains("already published"), "{}\n{}", o.out, o.err);
+    // The override publishes and says what it let pass.
+    let o = publish_accepting(&lib(&dir, "tidy", "2.0.1", "", "", "pub fn other() -> Int {\n    1\n}\n"), &dir.join("reg"));
+    assert_eq!(o.status, 0, "{}", o.err);
+    assert!(o.err.contains("published as it is") && o.err.contains("removed: lib: pub fn one") && o.out.contains("published tidy 2.0.1"), "{}\n{}", o.out, o.err);
+    done(&dir);
+}
+
+/// Before 1.0 the minor is the breaking line, and below 0.1 every patch is its own.
+#[test]
+fn publish_judges_versions_before_one_by_their_breaking_lines() {
+    let dir = scratch("bump0");
+    published(&dir, "0.0.1", TWO);
+    published(&dir, "0.0.2", PURE);
+    published(&dir, "0.1.0", PURE);
+    // (a patch may add)
+    published(&dir, "0.1.1", TWO);
+    too_small(&dir, "0.1.2", PURE, &["breaks callers of 0.1.1", "needs 0.2.0 or higher"]);
+    published(&dir, "0.2.0", PURE);
+    done(&dir);
+}
+
+/// A release before the new one that cannot be read is an error, with and without the override; it is never taken as nothing to compare.
+#[test]
+fn publish_does_not_pass_what_it_cannot_compare() {
+    let dir = scratch("bumpread");
+    let reg = dir.join("reg");
+    published(&dir, "1.0.0", PURE);
+    let index = reg.join("index/ti/tidy");
+    let good = std::fs::read_to_string(&index).unwrap();
+    let blob = reg.join(format!("blobs/{}.siqpkg", hash_in(&good)));
+    let archive = std::fs::read(&blob).unwrap();
+    let mut damaged = archive.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    // A release with a source that does not parse (`pack` does not check), listed by hand.
+    let broken = lib(&dir, "tidy", "1.0.0", "", "", "pub fn one( {\n");
+    let packed = dir.join("broken.siqpkg");
+    let o = siq(&broken, &["pkg", "pack", "-o", packed.to_str().unwrap()]);
+    assert_eq!(o.status, 0, "{}", o.err);
+    let broken_hash = hash_in(&o.out);
+    let broken_size = o.out.split(" files, ").nth(1).and_then(|s| s.split(' ').next()).unwrap().to_string();
+    std::fs::copy(&packed, reg.join(format!("blobs/{broken_hash}.siqpkg"))).unwrap();
+    let broken_line = format!("format 1\npackage tidy\nrelease 1.0.0 {broken_hash} size={broken_size} edition=2027 caps=- uses=- deps=-\n");
+    let next = lib(&dir, "tidy", "1.0.1", "", "", PURE);
+    let cases: [(&str, Option<&[u8]>, String); 4] = [
+        ("has no archive", None, good.clone()),
+        ("is damaged or replaced", Some(&damaged), good.clone()),
+        ("is not what its archive says", Some(&archive), good.replace("edition=2027", "edition=2028")),
+        ("does not parse", Some(&archive), broken_line),
+    ];
+    for (said, bytes, line) in cases {
+        match bytes {
+            Some(b) => std::fs::write(&blob, b).unwrap(),
+            None => std::fs::remove_file(&blob).unwrap(),
+        }
+        std::fs::write(&index, line).unwrap();
+        let before = files_of(&reg);
+        for o in [publish(&next, &reg), publish_accepting(&next, &reg)] {
+            assert!(o.status != 0 && o.err.contains("cannot compare with tidy 1.0.0") && o.err.contains(said), "{said}: {}\n{}", o.out, o.err);
+        }
+        assert_eq!(files_of(&reg), before, "{said}: a refused publish wrote");
+    }
+    done(&dir);
+}
+
+/// A first release is read as every later one is compared with it: a source that does not parse, imported or not, publishes nothing and makes no registry.
+#[test]
+fn a_first_release_with_a_source_that_does_not_parse_is_not_published() {
+    let dir = scratch("bumpfirst");
+    let p = lib(&dir, "tidy", "0.1.0", "", "", PURE);
+    std::fs::write(p.join("src/broken.sq"), "pub fn two( {\n").unwrap();
+    let o = publish(&p, &dir.join("reg"));
+    assert!(o.status != 0 && o.err.contains("nothing was published"), "{}\n{}", o.out, o.err);
+    assert!(!dir.join("reg").exists(), "a refused package makes no registry");
+    done(&dir);
+}
