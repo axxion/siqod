@@ -101,6 +101,53 @@ fn real_tools_are_read() {
     }
 }
 
+/// A program whose path is past `MAX_PATH` (260 characters on Windows) starts as any other, named with or without its `.exe` and with either separator, by `run`, `output`
+/// and `status`; a path of that length with no program is `NotFound`.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_program_at_a_long_path_starts() {
+    let dir = common::scratch("proc-long");
+    std::fs::write(dir.join("child.sq"), "use std.proc\n\nfn main() !io !proc {\n    print(\"child {args().join(\",\")}\")\n    proc.exit(7)\n}\n").unwrap();
+    std::fs::write(
+        dir.join("parent.sq"),
+        "use std.proc\n\nfn main() !io !proc {\n    let p = args()[0]\n    match proc.run(p, [\"a b\", \"c\"]) {\n        ok(s) => print(\"run {s}\")\n        err(_) => print(\"run failed\")\n    }\n    match proc.command(p).args([\"x\"]).output() {\n        ok(o) => print(\"output {o.status} {o.stdout.text().unwrap_or(\"?\").trim()}\")\n        err(NotFound(_)) => print(\"output not found\")\n        err(e) => print(\"output {e.message()}\")\n    }\n    match proc.command(p).args([\"y\"]).timeout(60000).status() {\n        ok(s) => print(\"status {s}\")\n        err(NotFound(_)) => print(\"status not found\")\n        err(e) => print(\"status {e.message()}\")\n    }\n}\n",
+    )
+    .unwrap();
+    let (child, parent) = (build(&dir, "child"), build(&dir, "parent"));
+    let name = child.file_name().unwrap().to_string_lossy().to_string();
+    let base = dir.to_string_lossy().encode_utf16().count();
+    for total in [258, 259, 260, 261, 420] {
+        // one directory of the length that is missing, in parts that fit in a name
+        let mut missing = (total - 1 - name.len()).checked_sub(base + 1).expect("the scratch directory is short enough");
+        let mut deep = dir.clone();
+        while missing > 100 {
+            deep = deep.join("k".repeat(60));
+            missing -= 61;
+        }
+        let deep = deep.join("m".repeat(missing));
+        std::fs::create_dir_all(&deep).unwrap();
+        let at = deep.join(&name);
+        std::fs::copy(&child, &at).unwrap();
+        let whole = at.to_string_lossy().to_string();
+        assert_eq!(whole.encode_utf16().count(), total);
+        let mut names = vec![whole.clone()];
+        if cfg!(windows) {
+            names.push(whole.replace('\\', "/"));
+            names.push(whole[..whole.len() - 4].to_string());
+        }
+        for n in &names {
+            let mut cmd = Command::new(&parent);
+            cmd.arg(n);
+            let o = common::run_limited(cmd, 120);
+            assert_eq!(o.stdout, "child a b,c\nrun 7\noutput 7 child x\nchild y\nstatus 7\n", "{total} characters, {n}: {}", o.stderr);
+        }
+        let mut cmd = Command::new(&parent);
+        cmd.arg(format!("{whole}x"));
+        let o = common::run_limited(cmd, 120);
+        assert_eq!(o.stdout, "run failed\noutput not found\nstatus not found\n", "{total} characters, nothing there: {}", o.stderr);
+    }
+}
+
 /// The interpreter does not start programs: it answers `Unsupported`, as `run` answers `err` (`siq run` builds such a program, so the test keeps it on the interpreter with
 /// `SIQ_RUN_INTERPRETER`).
 #[test]

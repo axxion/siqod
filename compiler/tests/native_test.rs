@@ -586,9 +586,28 @@ fn a_program_that_is_built_and_run_takes_no_library_from_the_package() {
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn a_killed_siq_takes_the_native_program_with_it() {
+    killed_in(&scratch("native-test-killed"));
+}
+
+/// The same from a directory so deep that the path of the program `siq run` builds in it is past `MAX_PATH`: it is started by `siq` itself there too, not by a shell
+/// that outlives it.
+#[cfg(windows)]
+#[test]
+fn a_killed_siq_takes_the_native_program_with_it_from_a_deep_directory() {
+    let mut dir = scratch("native-test-deep");
+    let long = dir.to_string_lossy().encode_utf16().count();
+    // (a directory of 240 characters: the system takes one of at most 257 as the current one)
+    if long < 238 {
+        dir = dir.join("d".repeat(239 - long));
+        std::fs::create_dir_all(&dir).unwrap();
+    }
+    killed_in(&dir);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn killed_in(dir: &Path) {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    let dir = scratch("native-test-killed");
     let beat = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
     let body = |file: &str| format!("    let start = time.now()\n    var n = 0\n    while time.elapsed(start).nanos() < 40000000000 {{\n        n += 1\n        let _w = fs.write_text(\"{file}\", \"{{n}}\")\n        time.sleep(time.Duration.from_millis(20))\n    }}\n");
     let test = format!("use std.fs\nuse std.time\n\ntest \"beats\" {{\n{}}}\n", body(&beat("test.beat")));
@@ -598,7 +617,7 @@ fn a_killed_siq_takes_the_native_program_with_it() {
     std::fs::write(dir.join("r.sq"), run).unwrap();
     for (args, file) in [(vec!["test", "t.sq", "--native"], "test.beat"), (vec!["run", "r.sq"], "run.beat")] {
         let file = dir.join(file);
-        let mut siq = Command::new(common::siq()).args(&args).current_dir(&dir).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut siq = Command::new(common::siq()).args(&args).current_dir(dir).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let start = Instant::now();
         while !file.exists() {
             assert!(siq.try_wait().unwrap().is_none(), "{args:?} ended before its program wrote");
