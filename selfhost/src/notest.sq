@@ -1,0 +1,273 @@
+// W0031: a `test` block that reaches no check, so it passes whatever the code does, unless the code happens to trap. Silence is the
+// safe answer: whatever the block names is taken to be called (a function, a method of any type by its name, a constant, a type with
+// an invariant), so the warning says only that no check is anywhere near the test.
+//
+// A check is, anywhere: `assert` (not a bare `assert true`), `panic`, `todo`, `unreachable`, `unwrap`, `expect`, `unwrap_err`,
+// `quit`, `exit`, a function with a `requires` or `ensures`, a struct with an invariant. In the test block itself also an index or a slice
+// (`?` is not allowed there). A `@snapshot` test compares what it prints. `assert true, "why"` says that running is the test.
+use pkg.ast
+use pkg.diag
+use pkg.resolver
+use pkg.typeck
+struct Unit{
+body:Opt[ast.Block]
+value:Opt[ast.Expr]
+contracted:Bool
+}
+struct Reach{
+ck:typeck.Ck
+units:List[Unit]
+// The unit of an item (a function or a constant), the units of the methods by name, and the structs with an invariant.
+of_item:Map[Int,Int]
+methods:Map[Str,List[Int]]
+checked_types:Set[Int]
+// What the language calls without a name: the methods of an `impl` of a trait of the library (`{x}`, `for`, operators).
+implicit:List[Int]
+}
+/// The warnings for the `test` blocks among the first `nuser` items of the program; `found` are the findings so far (a test that
+/// has a W0027 is told that already).
+pub fn check(ck:typeck.Ck,nuser:Int,found:List[diag.Diag])->List[diag.Diag]{
+var tests:List[Int]=[]
+for i in 0..nuser{
+if ast.item_pkg(ck.cx.items[i])=="std"{
+continue
+}
+match ck.cx.items[i].kind{
+Test(t)=>{
+if not(t.is_prop or t.is_bench or t.is_fuzz)and not ck.cx.items[i].attrs.any(|a|a.name.name=="snapshot"){
+tests.push(i)
+}
+}
+_=>{}
+}
+}
+var out:List[diag.Diag]=[]
+if tests.is_empty(){
+return out
+}
+let r=collect(ck)
+for i in tests{
+let item=ck.cx.items[i]
+match item.kind{
+Test(t)=>{
+let body=t.body
+if found.any(|d|d.code=="W0027"and d.lo>=body.span.lo and d.lo<body.span.hi)or r.test_checks(body){
+continue
+}
+var d=diag.warning("W0031",item.span.lo,body.span.lo,"the test `{t.name}` checks nothing: it passes unless the code happens to trap")
+d.note("`assert` what the code should do; where running without a trap is the whole test, say so with `assert true, \"why\"` (`siq explain W0031`)")
+out.push(d)
+}
+_=>{}
+}
+}
+out
+}
+fn collect(ck:typeck.Ck)->Reach{
+var r=Reach{ck:ck,units:[],of_item:Map.new(),methods:Map.new(),checked_types:Set.new(),implicit:[]}
+for i in 0..ck.cx.items.len(){
+let item=ck.cx.items[i]
+// (the library is asked by name alone: what of it fails on purpose is in the list above)
+if ast.item_pkg(item)=="std"{
+continue
+}
+match item.kind{
+Fn(f)=>{
+let _u=r.of_item.insert(i,r.units.len())
+r.units.push(function(f))
+}
+Const(c)=>{
+let _u=r.of_item.insert(i,r.units.len())
+r.units.push(Unit{body:none,value:some(c.value),contracted:false})
+}
+Struct(s)=>{
+if not s.invariants.is_empty(){
+let _c=r.checked_types.insert(i)
+}
+}
+Impl(im)=>r.members(im.items,library_trait(ck,im))
+Trait(t)=>r.members(t.items,false)
+_=>{}
+}
+}
+r
+}
+fn function(f:ast.FnDecl)->Unit{
+Unit{body:f.body,value:none,contracted:not f.reqs.is_empty()or not f.ens.is_empty()}
+}
+// Whether `im` implements a trait that the program does not declare.
+fn library_trait(ck:typeck.Ck,im:ast.ImplDecl)->Bool{
+match im.trait_{
+some(t)=>{
+let at=t.span.lo
+match ck.uses.get(at){
+some(Item(i))=>ast.item_pkg(ck.cx.items[i])=="std"
+_=>true
+}
+}
+none=>false
+}
+}
+impl Reach{
+fn members(mut self,items:List[ast.Item],implicit:Bool){
+for it in items{
+match it.kind{
+Fn(f)=>{
+let k=self.units.len()
+self.units.push(function(f))
+var same=self.methods.get(f.name.name).unwrap_or([])
+same.push(k)
+let _m=self.methods.insert(f.name.name,same)
+if implicit{
+self.implicit.push(k)
+}
+}
+_=>{}
+}
+}
+}
+// Whether a run of the test block `body` comes to a check.
+fn test_checks(self,body:ast.Block)->Bool{
+var work=self.implicit
+var seen:Set[Int]=Set.new()
+for k in work{
+let _s=seen.insert(k)
+}
+var exprs:List[ast.Expr]=[]
+ast.walk_block_into(body,mut exprs)
+if asserts(body,exprs)or self.named(exprs,mut work,mut seen)or exprs.any(|e|self.fails_here(e)){
+return true
+}
+var i=0
+while i<work.len(){
+let u=self.units[work[i]]
+i+=1
+if u.contracted{
+return true
+}
+var inner:List[ast.Expr]=[]
+match u.body{
+some(b)=>{
+ast.walk_block_into(b,mut inner)
+if asserts(b,inner){
+return true
+}
+}
+none=>{}
+}
+match u.value{
+some(v)=>ast.walk_into(v,mut inner)
+none=>{}
+}
+if self.named(inner,mut work,mut seen){
+return true
+}
+}
+false
+}
+// Adds to `work` what `exprs` name; true when one of the names is a check itself.
+fn named(self,exprs:List[ast.Expr],mut work:List[Int],mut seen:Set[Int])->Bool{
+for e in exprs{
+var more:List[Int]=[]
+match e.kind{
+Ident(n)=>{
+if fails_by_name(n){
+return true
+}
+match self.ck.uses.get(e.span.lo){
+some(Item(i))=>{
+if self.checked_types.contains(i){
+return true
+}
+match self.of_item.get(i){
+some(k)=>more.push(k)
+none=>{}
+}
+}
+_=>{}
+}
+}
+Field{name,..}=>{
+if fails_by_name(name.name){
+return true
+}
+match self.ck.uses.get(name.span.lo){
+some(Item(i))=>{
+if self.checked_types.contains(i){
+return true
+}
+match self.of_item.get(i){
+some(k)=>more.push(k)
+none=>{}
+}
+}
+_=>{}
+}
+for k in self.methods.get(name.name).unwrap_or([]){
+more.push(k)
+}
+}
+_=>{}
+}
+for k in more{
+if seen.insert(k){
+work.push(k)
+}
+}
+}
+false
+}
+// What fails a test only where the block itself writes it.
+fn fails_here(self,e:ast.Expr)->Bool{
+match e.kind{
+Index{base,..}=>{
+// (`f[Int](..)` and `Set[Int].new()` name a type, they index nothing)
+let at=match base.kind{
+Field{name,..}=>name.span.lo
+_=>base.span.lo
+}
+match self.ck.uses.get(at){
+some(Local(_))=>true
+some(Item(i))=>match self.ck.cx.items[i].kind{
+Const(_)=>true
+_=>false
+}
+_=>match base.kind{
+Ident(_)=>false
+_=>true
+}
+}
+}
+_=>false
+}
+}
+}
+fn fails_by_name(n:Str)->Bool{
+["panic","todo","unreachable","unwrap","expect","unwrap_err","quit","exit"].contains(n)
+}
+// Whether a statement of `b`, or of a block written inside it, asserts something.
+fn asserts(b:ast.Block,exprs:List[ast.Expr])->Bool{
+var blocks:List[ast.Block]=[b]
+for e in exprs{
+match e.kind{
+If{then,..}=>blocks.push(then)
+For{body,..}=>blocks.push(body)
+While{body,..}=>blocks.push(body)
+Loop(x)=>blocks.push(x)
+BlockExpr(x)=>blocks.push(x)
+Unsafe(x)=>blocks.push(x)
+With{body,..}=>blocks.push(body)
+_=>{}
+}
+}
+blocks.any(|bl|bl.stmts.any(|s|match s.kind{
+Assert{cond,msg}=>msg.is_some()or not is_true(cond)
+_=>false
+}))
+}
+fn is_true(e:ast.Expr)->Bool{
+match e.kind{
+BoolLit(v)=>v
+_=>false
+}
+}
