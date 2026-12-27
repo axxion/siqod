@@ -1,7 +1,7 @@
 //! The safety net for flat storage of plain-data structs in `List` (9.20, stage S1a). The layout of the elements of a
 //! `List[Struct]` (a heap object per element today, a row of the list tomorrow) is invisible to the language, so every
 //! program in `tests/flatlist/` prints the same on every back end and under every oracle, before and after any layout change:
-//! `texts.sq`, `text_tasks.sq`, `trap_text.sq` and `trap_text_mid.sq` (9.1096: rows that hold texts, whose references a copy, a store, a removal, a slice, a sort, a thread and a trap must keep right), `branches.sq` (an element that only some branches use is built in those branches), `pops.sq` and `trap_remove.sq` (9.20 S2e: the join of an `Opt` that a `match` takes apart is skipped, and a `pop` or `remove` of a flat list whose element is read by fields makes no object), `sortmut.sq` (9.20 S2d: `sort_by_mut` moves the rows by the cycles of the permutation, in the list itself), `pairs.sq` (9.20 S2a: a loop over `zip` or `enumerate` reads the source lists and no list of pairs is built), `sink.sq` (9.20 S1e: an element read in one block and put into a list in another), `lcache.sq` (9.20 S1e: the allocator's cache of freed large blocks), `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
+//! `texts.sq`, `text_tasks.sq`, `trap_text.sq` and `trap_text_mid.sq` (9.1096: rows that hold texts, whose references a copy, a store, a removal, a slice, a sort, a thread and a trap must keep right), `branches.sq` (an element that only some branches use is built in those branches), `pops.sq` and `trap_remove.sq` (9.20 S2e: the join of an `Opt` that a `match` takes apart is skipped, and a `pop` or `remove` of a flat list whose element is read by fields makes no object), `sortmut.sq` (9.20 S2d: `sort_by_mut` moves the rows by the cycles of the permutation, in the list itself), `pairs.sq` (9.20 S2a: a loop over `zip` or `enumerate` reads the source lists and no list of pairs is built), `tuple_words.sq` (the scalar parts of a flat tuple behind a struct, whose word in the row is not their number: read alone, updated one by one), `sink.sq` (9.20 S1e: an element read in one block and put into a list in another), `lcache.sq` (9.20 S1e: the allocator's cache of freed large blocks), `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
 //! fields, mutation while indexing), `order.sq` (push, pop, insert, remove, reverse, `sort_by` stability, slices, `+`, windows,
 //! chunks, filter, map, zip, `==`, Show, hash, nested lists, a large list), `floats.sq` (NaN and `-0.0` in `==`, hash and sorting,
 //! `F32` fields, closures that capture an element, `match` on an element) and two programs that trap in the middle of an update
@@ -19,7 +19,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 22] = [
+const PROGRAMS: [(&str, &str, &str); 23] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
@@ -37,6 +37,7 @@ const PROGRAMS: [(&str, &str, &str); 22] = [
     ("pops", include_str!("flatlist/pops.sq"), include_str!("flatlist/pops.out")),
     ("trap_remove", include_str!("flatlist/trap_remove.sq"), include_str!("flatlist/trap_remove.out")),
     ("tuples", include_str!("flatlist/tuples.sq"), include_str!("flatlist/tuples.out")),
+    ("tuple_words", include_str!("flatlist/tuple_words.sq"), include_str!("flatlist/tuple_words.out")),
     ("branches", include_str!("flatlist/branches.sq"), include_str!("flatlist/branches.out")),
     ("texts", include_str!("flatlist/texts.sq"), include_str!("flatlist/texts.out")),
     ("text_tasks", include_str!("flatlist/text_tasks.sq"), include_str!("flatlist/text_tasks.out")),

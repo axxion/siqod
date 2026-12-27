@@ -9,7 +9,8 @@ equal and are updated through aliases (`let b = a` then a change of one of them)
 element read from a list, insert, remove, pop, set, a field update, a compound update, a swap of two elements, a slice, `+`,
 `extend`-like loops, `reverse`, `sort_by` on one field, `clear`, a list handed to a function that changes its copy, a list captured by
 a closure, `List.with_capacity`; lists of pairs `(Int, S)` and `(S, S)` that are kept (the flat tuples: `enumerate`, `zip`, a push, a store, a remove, an alias, a
-slice) and an element that only some branches use. After every few steps every list is printed. Operations that would trap are guarded by length tests,
+slice); lists of tuples with a scalar behind a struct, `(S, Int)`, `(Int, S, Float)` and `(S, Bool, S)`, whose scalar parts are also read alone (the word of such
+a part in the row is not its number) and whose parts are updated one by one (`xs[i].1 = ..`, `xs[i].0.f = ..`, `xs[i].0 = ..`); and an element that only some branches use. After every few steps every list is printed. Operations that would trap are guarded by length tests,
 so a program ends normally (a trap would end the comparison at the same place on both sides and prints the message).
 """
 import argparse
@@ -49,6 +50,11 @@ class Gen:
             n = r.choice([1, 1, 2, 3, 4, 6])
             fields = [(f'f{i}', r.choice(FIELD_TYPES)) for i in range(n)]
             self.structs.append((f'S{k}', fields))
+        # One struct at least has more than one field and no text: only the row of such a struct is a part of a flat tuple, and only a
+        # struct of more than one word moves the parts behind it.
+        plain = [t for t in FIELD_TYPES if t[0] != 'Str']
+        k = r.randrange(len(self.structs))
+        self.structs[k] = (f'S{k}', [(f'f{i}', r.choice(plain)) for i in range(r.randint(2, 5))])
 
     def comb(self, ft, a, b):
         """An expression of the type `ft` made of `a` and `b` (no overflow, so a program does not trap)."""
@@ -77,6 +83,14 @@ class Gen:
                 return ' + "," + '.join(f"\"{{{e}.{f}}}\"" for f, _ in fields)
             for kind, ty, text in (('p', f'(Int, {name})', '"{xs[i].0}" + ":" + ' + parts('xs[i].1')), ('q', f'({name}, {name})', parts('xs[i].0') + ' + ":" + ' + parts('xs[i].1'))):
                 out.append(f"fn show{kind}_{name.lower()}(xs: List[{ty}]) -> Str {{\n    var s = \"\"\n    for i in 0..xs.len() {{\n        s = \"{{s}}(\" + {text} + \")\"\n    }}\n    \"{{xs.len()}}:{{s}}\"\n}}\n")
+            for kind, ty, text, alone in (
+                    ('u', f'({name}, Int)', parts('xs[i].0') + ' + ":{xs[i].1}"', ['1']),
+                    ('v', f'(Int, {name}, Float)', '"{xs[i].0}:" + ' + parts('xs[i].1') + ' + ":{xs[i].2}"', ['0', '2']),
+                    ('w', f'({name}, Bool, {name})', parts('xs[i].0') + ' + ":{xs[i].1}:" + ' + parts('xs[i].2'), ['1'])):
+                # the parts with the structs, then the scalar parts and one field of each struct alone
+                out.append(f"fn show{kind}_{name.lower()}(xs: List[{ty}]) -> Str {{\n    var s = \"\"\n    for i in 0..xs.len() {{\n        s = \"{{s}}(\" + {text} + \")\"\n    }}\n"
+                           + "".join(f"    for i in 0..xs.len() {{\n        s = \"{{s}} {{xs[i].{k}}}\"\n    }}\n" for k in alone)
+                           + f"    \"{{xs.len()}}:{{s}}\"\n}}\n")
             nf = [f for f, t in fields if t[0] in NUM or t[0] == 'Str']
             # a function that changes its copy
             if nf:
@@ -99,6 +113,9 @@ class Gen:
             body.append(f"    var {n.lower()}c: List[{n}] = List.with_capacity({r.randint(0, 6)})")
             body.append(f"    var {n.lower()}p: List[(Int, {n})] = []")
             body.append(f"    var {n.lower()}q: List[({n}, {n})] = []")
+            body.append(f"    var {n.lower()}u: List[({n}, Int)] = [({self.lit(st)}, {r.randint(-9, 99)})]")
+            body.append(f"    var {n.lower()}v: List[(Int, {n}, Float)] = [({r.randint(-9, 99)}, {self.lit(st)}, 0.75)]")
+            body.append(f"    var {n.lower()}w: List[({n}, Bool, {n})] = [({self.lit(st)}, true, {self.lit(st)})]")
         steps = r.randint(25, 60)
         for step in range(steps):
             st = r.choice(self.structs)
@@ -107,8 +124,9 @@ class Gen:
             x = r.choice(L)
             y = r.choice(L)
             name, fields = st
-            op = r.randint(0, 33)
+            op = r.randint(0, 39)
             P, Q = f"{n.lower()}p", f"{n.lower()}q"
+            U, V, W = (f"{n.lower()}{x}" for x in 'uvw')
             k = r.randint(0, 7)
             if op == 0:
                 body.append(f"    {x}.push({self.lit(st)})")
@@ -195,6 +213,24 @@ class Gen:
                 # an element that one branch keeps, another pushes and a third one does not use
                 f = fields[0][0]
                 body.append(f"    var m{step}: Opt[{name}] = none\n    var n{step} = {k}\n    for e in {x} {{\n        n{step} += 1\n        if n{step} % 3 == 0 {{\n            m{step} = some(e)\n        }} else if n{step} % 3 == 1 and {y}.len() < 14 {{\n            {y}.push(e)\n        }}\n    }}\n    match m{step} {{\n        some(e) => print(\"m {{e.{f}}}\")\n        none => {{}}\n    }}")
+            elif op == 34:
+                # a scalar part behind a struct, read alone and added up
+                body.append(f"    var t{step} = 0\n    for i in 0..{U}.len() {{\n        t{step} = (t{step} + {U}[i].1) % 1000\n    }}\n    var z{step} = 0.0\n    for i in 0..{V}.len() {{\n        z{step} += {V}[i].2\n    }}\n    print(\"t {{t{step}}} {{z{step}}} {{{W}.len() > 0 and {W}[0].1}}\")")
+            elif op == 35:
+                body.append(f"    if {U}.len() < 9 {{\n        {U}.push(({self.lit(st)}, {step}))\n        {V}.push(({k}, {self.lit(st)}, {step}.5))\n        {W}.insert({k} % ({W}.len() + 1), ({self.lit(st)}, {r.choice(['true', 'false'])}, {self.lit(st)}))\n    }}")
+            elif op == 36:
+                # one part of an element of a list that another name shares
+                f, t = r.choice(fields)
+                body.append(f"    var h{step} = {U}\n    if h{step}.len() > 0 {{\n        h{step}[{k} % h{step}.len()].{r.choice(['1 = ' + str(step), '1 += 3', '0 = ' + self.lit(st), '0.' + f + ' = ' + t[1](r)])}\n        print(\"hu \" + showu_{name.lower()}(h{step}))\n    }}\n    {r.choice([f'{U} = h{step}', 'print(' + chr(34) + 'kept' + chr(34) + ')'])}")
+            elif op == 37:
+                f, t = r.choice(fields)
+                body.append(f"    if {V}.len() > 0 {{\n        {V}[{k} % {V}.len()].{r.choice(['0 = ' + str(step), '2 = 9.25', '2 += 0.5', '1 = ' + self.lit(st), '1.' + f + ' = ' + t[1](r)])}\n    }}")
+            elif op == 38:
+                f, t = r.choice(fields)
+                body.append(f"    if {W}.len() > 0 {{\n        {W}[{k} % {W}.len()].{r.choice(['1 = false', '1 = true', '0 = ' + self.lit(st), '2 = ' + self.lit(st), '0.' + f + ' = ' + t[1](r), '2.' + f + ' = ' + t[1](r)])}\n    }}")
+            elif op == 39:
+                # an element taken out of which only the scalar part is used, a slice and a literal of a list
+                body.append(f"    if {U}.len() > 1 {{\n        let g{step} = {U}.remove({k} % {U}.len())\n        print(\"g {{g{step}.1}}\")\n    }}\n    if {V}.len() > 2 {{\n        {V} = {V}[1..{V}.len()]\n        {V}.reverse()\n    }}\n    let o{step} = [({self.lit(st)}, {step})]\n    print(\"o {{o{step}[0].1}} {{o{step}[0].0.{fields[-1][0]}}}\")")
             else:
                 # the same list read and written at once: a row to a row of one list
                 body.append(f"    if {x}.len() > 1 and {x}.len() < 8 {{\n        for i in 0..{x}.len() {{\n            {x}.push({x}[{x}.len() - 1 - i])\n        }}\n    }}\n    if {x}.len() > 1 {{\n        {x}[0] = {x}[{x}.len() - 1]\n        {x}[{x}.len() - 1] = {x}[1]\n    }}")
@@ -202,7 +238,7 @@ class Gen:
                 for s2 in self.structs:
                     for z in 'abc':
                         body.append(f"    print(\"{s2[0].lower()}{z} \" + show_{s2[0].lower()}({s2[0].lower()}{z}))")
-                    for z in 'pq':
+                    for z in 'pquvw':
                         body.append(f"    print(\"{s2[0].lower()}{z} \" + show{z}_{s2[0].lower()}({s2[0].lower()}{z}))")
         return self.decl() + "\nfn main() {\n" + "\n".join(body) + "\n}\n"
 
