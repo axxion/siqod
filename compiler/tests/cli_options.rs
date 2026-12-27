@@ -121,10 +121,17 @@ fn every_command_refuses_an_option_it_does_not_take() {
 fn every_option_the_usage_names_is_taken() {
     let help = help();
     let dir = common::scratch("options-named");
-    let mut cases: Vec<(Vec<String>, String)> = vec![];
-    for (command, text) in sections(&help) {
-        for option in options_in(&text) {
-            cases.push((command.clone(), option));
+    // Each option with the commands of the text that names it: a line of several (`pkg pack|publish`) is held to one of them taking it.
+    let mut cases: Vec<(Vec<Vec<String>>, String)> = vec![];
+    let all = sections(&help);
+    for (command, text) in &all {
+        let line = text.lines().next().unwrap_or("");
+        let shared: Vec<Vec<String>> = all.iter().filter(|s| s.1.lines().next() == Some(line)).map(|s| s.0.clone()).collect();
+        for option in options_in(text) {
+            let case = (if line.contains('|') && !line.contains("[--") { shared.clone() } else { vec![command.clone()] }, option);
+            if !cases.contains(&case) {
+                cases.push(case);
+            }
         }
     }
     // `    (build, run) [--x]`: an option of each of the commands in the brackets.
@@ -132,24 +139,32 @@ fn every_option_the_usage_names_is_taken() {
         let (commands, options) = line.split_once(')').unwrap();
         for command in commands.split(',') {
             for option in options_in(options) {
-                cases.push((vec![command.trim().to_string()], option));
+                cases.push((vec![vec![command.trim().to_string()]], option));
             }
         }
     }
     assert!(cases.len() > 100, "the usage names too few options: {cases:?}");
     let mut bad = vec![];
-    for (command, option) in cases {
-        // (`x` is no file and no number: the command stops at it, if it has not stopped before)
-        let mut args: Vec<&str> = command.iter().map(|w| w.as_str()).collect();
-        args.push(&option);
-        // (a watch waits for changes for ever: a count that is none stops the command after the option was taken)
-        if option == "--watch" {
-            args.push("--max-runs");
-        }
-        args.push("x");
-        let o = common::siq_in(&dir, &args);
-        if o.stderr.contains("unknown option") {
-            bad.push(format!("{args:?}: {}", o.stderr.lines().next().unwrap_or("")));
+    for (commands, option) in cases {
+        let mut refusals = vec![];
+        let taken = commands.iter().any(|command| {
+            // (`x` is no file and no number: the command stops at it, if it has not stopped before)
+            let mut args: Vec<&str> = command.iter().map(|w| w.as_str()).collect();
+            args.push(&option);
+            // (a watch waits for changes for ever: a count that is none stops the command after the option was taken)
+            if option == "--watch" {
+                args.push("--max-runs");
+            }
+            args.push("x");
+            let o = common::siq_in(&dir, &args);
+            if o.stderr.contains("unknown option") {
+                refusals.push(format!("{args:?}: {}", o.stderr.lines().next().unwrap_or("")));
+                return false;
+            }
+            true
+        });
+        if !taken {
+            bad.append(&mut refusals);
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
