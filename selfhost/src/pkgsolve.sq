@@ -4,6 +4,7 @@
 // treats it). The build holds, for each name and line, the SMALLEST release that is at least the largest minimum anybody asked for: a newer release never enters a build by itself, `siq add NAME`
 // is what writes a higher minimum. Two lines of one name in one build are an error that names both paths; so is a minimum no release reaches and a name the registry does not hold.
 use pkg.pkgnames
+use pkg.textcut
 /// One release as the index lists it: what the solver needs (`deps` are `name@requirement`) and what the audit compares (`caps` the package declares in `[caps]`, `uses` the effects its code declares).
 pub struct Rel{
 pub name:Str
@@ -56,10 +57,7 @@ line(v)==line(r)and cmp(v,r)>=0
 }
 /// Splits `name@requirement`.
 pub fn split_dep(dep:Str)->(Str,Str){
-match dep.find("@"){
-some(i)=>(dep.byte_slice(0,i),dep.byte_slice(i+1,dep.byte_len()))
-none=>(dep,"0")
-}
+textcut.split_once(dep,"@").unwrap_or((dep,"0"))
 }
 /// The versions of a name, highest first, as text.
 pub fn newest_first(releases:List[Rel])->List[Rel]{
@@ -73,10 +71,8 @@ out.insert(at,r)
 }
 out
 }
+// A release the build holds, and the way to it from the root.
 struct Pick{
-name:Str
-min:List[Int]
-min_text:Str
 rel:Rel
 path:List[Str]
 }
@@ -90,12 +86,80 @@ return"no release"
 let sorted=newest_first(releases)
 "releases {sorted[sorted.len()-1].version} to {sorted[0].version}"
 }
+// The smallest release of `there` that meets `wanted` within its breaking line.
+fn smallest(there:List[Rel],wanted:List[Int])->Opt[Rel]{
+var best:Opt[Rel]=none
+for r in there{
+let v=parts(r.version)
+if line(v)!=line(wanted)or cmp(v,wanted)<0{
+continue
+}
+let better=match best{
+some(b)=>cmp(v,parts(b.version))<0
+none=>true
+}
+if better{
+best=some(r)
+}
+}
+best
+}
+// The highest release any requirement reaches, by `name@line`. Every release a requirement selects is followed once, whatever is selected after it, so the result is the same for every
+// order; a requirement that nothing meets adds nothing here (whether it matters is known when the build is walked).
+fn reached(roots:List[(Str,Str)],index:Map[Str,List[Rel]])->Map[Str,Rel]{
+var top:Map[Str,Rel]=Map.new()
+var seen:Set[Str]=Set.new()
+var queue=roots
+var head=0
+while head<queue.len(){
+let(name,req)=queue[head]
+head+=1
+if not seen.insert("{name}@{req}"){
+continue
+}
+let wanted=parts(req)
+match smallest(index.get_or(name,[]),wanted){
+some(r)=>{
+let key="{name}@{line(wanted)}"
+let higher=match top.get(key){
+some(t)=>cmp(parts(r.version),parts(t.version))>0
+none=>true
+}
+if higher{
+let _old=top.insert(key,r)
+}
+for d in r.deps{
+queue.push(split_dep(d))
+}
+}
+none=>{}
+}
+}
+top
+}
+// Why no release meets the requirement `req` of `name` that `path` leads to.
+fn unmet(name:Str,req:Str,path:List[Str],index:Map[Str,List[Rel]])->Str{
+let there=match index.get(name){
+some(r)=>r
+none=>{
+let near=pkgnames.nearest(name,index.keys())
+let hint=if near.is_empty(){""}else{"; the nearest names are {near.join(", ")}"}
+return "`{name}` {req} ({shown(path)}): the registry has no package `{name}`{hint}"
+}
+}
+let wanted=line(parts(req))
+let lines=there.filter(|r|line(parts(r.version))==wanted)
+let have=if lines.is_empty(){"no release of the line {wanted}, which `{name} {req}` asks for; it has {range(there)}"}else{"the line {wanted} has {range(lines)}, below {req}"}
+"`{name}` {req} ({shown(path)}): {have}"
+}
 /// Solves: `roots` are the requirements of the root package `root` as (name, requirement) pairs, `index` the releases of every name that can be reached. The result is the build list sorted by name,
 /// or why there is none: `err` carries one message with the paths from the root.
+///
+/// First the highest release that any requirement reaches is found for each name and line, then the build is walked from the root through those alone. A release that a higher one has replaced
+/// keeps its say in the minimum (else raising one name could lower another that asked for the raise, and the selection would not settle), but what it asked for is not in the build and cannot fail it.
 pub fn solve(root:Str,roots:List[(Str,Str)],index:Map[Str,List[Rel]])->Res[List[Rel],Str]{
-// by `name@line`
-var picks:Map[Str,Pick]=Map.new()
-var keys:List[Str]=[]
+let top=reached(roots,index)
+var held:Map[Str,Pick]=Map.new()
 var queue:List[(Str,Str,List[Str])]=[]
 var sorted_roots=roots
 sorted_roots.sort()
@@ -103,78 +167,30 @@ for r in sorted_roots{
 queue.push((r.0,r.1,[root]))
 }
 var head=0
-var steps=0
 while head<queue.len(){
-steps+=1
-if steps>200000{
-return err("the requirements do not settle (more than 200000 steps)")
-}
 let(name,req,path)=queue[head]
 head+=1
 let wanted=parts(req)
-let key="{name}@{line(wanted)}"
-let there=match index.get(name){
+if smallest(index.get_or(name,[]),wanted).is_none(){
+return err(unmet(name,req,path,index))
+}
+let chosen=match top.get("{name}@{line(wanted)}"){
 some(r)=>r
-none=>{
-let near=pkgnames.nearest(name,index.keys())
-let hint=if near.is_empty(){""}else{"; the nearest names are {near.join(", ")}"}
-return err("`{name}` {req} ({shown(path)}): the registry has no package `{name}`{hint}")
+none=>return err(unmet(name,req,path,index))
 }
-}
-let known=picks.get(key)
-match known{
-some(k)=>{
-if cmp(k.min,wanted)>=0{
-continue
-}
-}
-none=>{}
-}
-var best:Opt[Rel]=none
-for r in there{
-let v=parts(r.version)
-if line(v)==line(wanted)and cmp(v,wanted)>=0{
-match best{
-some(b)=>{
-if cmp(v,parts(b.version))<0{
-best=some(r)
-}
-}
-none=>best=some(r)
-}
-}
-}
-let chosen=match best{
-some(b)=>b
-none=>{
-var lines:List[Rel]=[]
-for r in there{
-if line(parts(r.version))==line(wanted){
-lines.push(r)
-}
-}
-let have=if lines.is_empty(){"no release of the line {line(wanted)}, which `{name} {req}` asks for; it has {range(there)}"}else{"the line {line(wanted)} has {range(lines)}, below {req}"}
-return err("`{name}` {req} ({shown(path)}): {have}")
-}
-}
-// two lines of one name
-for k in keys{
-match picks.get(k){
+match held.get(name){
 some(other)=>{
-if other.name==name and k!=key{
+// two lines of one name
+if other.rel.version!=chosen.version{
 return err("two breaking lines of `{name}` are asked for: {other.rel.version} (line {line(parts(other.rel.version))}, wanted by {shown(other.path)}) and {chosen.version} (line {line(wanted)}, wanted by {shown(path)}); a build holds one: raise one requirement to the other's line")
 }
+continue
 }
 none=>{}
 }
-}
-if known.is_none(){
-keys.push(key)
-}
-let step="{name} {chosen.version}"
+let _old=held.insert(name,Pick{rel:chosen,path:path})
 var now=path
-now.push(step)
-let _old=picks.insert(key,Pick{name:name,min:wanted,min_text:req,rel:chosen,path:path})
+now.push("{name} {chosen.version}")
 var ds=chosen.deps
 ds.sort()
 for d in ds{
@@ -182,25 +198,13 @@ let(dn,dr)=split_dep(d)
 queue.push((dn,dr,now))
 }
 }
-var names:List[Str]=[]
-for k in keys{
-match picks.get(k){
-some(p)=>names.push(p.name)
-none=>{}
-}
-}
+var names=held.keys()
 names.sort()
 var out:List[Rel]=[]
 for n in names{
-for k in keys{
-match picks.get(k){
-some(p)=>{
-if p.name==n{
-out.push(p.rel)
-}
-}
+match held.get(n){
+some(p)=>out.push(p.rel)
 none=>{}
-}
 }
 }
 ok(out)

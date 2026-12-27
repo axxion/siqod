@@ -5,6 +5,7 @@ use std.fs
 use pkg.stdlink
 use pkg.srcread
 use pkg.pkgsolve
+use pkg.textcut
 /// The directory of a file's path (`""` for a bare name), with its `/`.
 pub fn dir_of(file:Str)->Str{
 var cut=-1
@@ -344,18 +345,13 @@ let _new=root_names.insert(name)
 current=some(name)
 continue
 }
-let eq=match line.find("="){
-some(i)=>i
+let(left,right)=match textcut.split_once(line,"="){
+some(t)=>t
 none=>return err("line {n}: expected `key = value`")
 }
-// `find` counts characters; the key and value split at the byte of the first `=`.
-var at=0
-while line.byte_at(at)!=61{
-at+=1
-}
-let key=line.byte_slice(0,at).trim()
-let rest=line.byte_slice(at+1,line.byte_len()).trim()
-if eq<0 or not is_key(key){
+let key=left.trim()
+let rest=right.trim()
+if not is_key(key){
 return err("line {n}: `{key}` is not a key")
 }
 var reader=Reader{s:rest,pos:0,depth:0}
@@ -407,10 +403,12 @@ pub deps:List[Dep]
 // The real effects (`fs`, `net`, `env`, `proc`) the simulated tests of this package may use (`[sim] allow`, `siq test --sim`, 9.357).
 pub sim_allow:List[Str]
 }
+// The most digits of one part of a version: a longer one is past an `Int`, and versions are compared as numbers.
+const PART_DIGITS=18
 /// A requirement: a version, optionally cut short (`1.2`, `1`).
 pub fn valid_requirement(v:Str)->Bool{
 let parts=v.split(".")
-parts.len()<=3 and parts.all(|p|all_digits(p)and p.byte_len()<=9)
+parts.len()<=3 and parts.all(|p|all_digits(p)and p.byte_len()<=PART_DIGITS)
 }
 /// `major.minor.patch` with numeric parts.
 pub fn valid_version(v:Str)->Bool{
@@ -419,7 +417,7 @@ if parts.len()!=3{
 return false
 }
 for p in parts{
-if not all_digits(p)or(p.byte_len()>1 and p.starts_with("0")){
+if not all_digits(p)or p.byte_len()>PART_DIGITS or(p.byte_len()>1 and p.starts_with("0")){
 return false
 }
 }
@@ -771,12 +769,7 @@ return"a path with the segment `{seg}`, which has a `~` and a digit (the short f
 // of `fs.join_within` in the library, kept in text here because the compiler is built by an older compiler that has no such function; judged by
 // the text on every system, so a package builds or is refused alike everywhere.
 pub fn windows_device(seg:Str)->Bool{
-var base=seg
-let dot=seg.find(".")
-match dot{
-some(i)=>base=seg.byte_slice(0,i)
-none=>{}
-}
+var base=textcut.before(seg,".")
 while base.ends_with(" "){
 base=base.byte_slice(0,base.byte_len()-1)
 }
@@ -1079,8 +1072,9 @@ shown(normalize(join(root,path.replace("\\","/"))))
 }
 // The directory of a dependency by version: `.siq/pkg/NAME` below this package's directory or the nearest one above it that has it (a vendored package asks for its own dependencies from the
 // root's `.siq/pkg`, where `siq add` put them all).
-fn vendored(root:Str,name:Str)->Opt[Str]!fs{
-var at=root
+fn vendored(root:Str,name:Str,registry:Bool)->Opt[Str]!fs{
+// (a package of a registry lies in a `.siq/pkg` itself: the search starts at the package that has it, so that nothing the release brought along stands in for a dependency)
+var at=if registry{settled(root,"../../..")}else{root}
 for _k in 0..40{
 let dir=settled(at,".siq/pkg/{name}")
 if fs.exists("{dir}/siq.toml"){
@@ -1105,23 +1099,32 @@ return some("`{m.name}` grants `{d.name}` the capability `{c}`, which `{m.name}`
 }
 none
 }
+/// Why a release of a registry has no `path` dependency: said when one is published, when an archive is judged and when a copy is loaded.
+pub fn path_dep_refusal(name:Str,dep:Str,path:Str)->Str{
+"dependency `{dep}` of `{name}` is a path dependency (`{path}`): a published package names its dependencies by version, so that anyone can build it"
+}
 /// Every package this one depends on, directly or not, with the effects it is granted. A package's grants cannot
 /// exceed what its dependent holds, and a package reached from several dependents holds the union of their grants.
 pub fn resolve_deps(p:Package)->Res[List[Resolved],Str]!fs{
 var out:List[Resolved]=[]
 var stack=[p.manifest.name]
-collect_deps(p,none,mut stack,mut out)?
+collect_deps(p,none,false,mut stack,mut out)?
 ok(out)
 }
-// `held` is what this package may do: `none` for the root, whose own grants `package.load` holds to its `[caps]` (`siq audit` reads the graph as it is, to report it).
-fn collect_deps(p:Package,held:Opt[List[Str]],mut stack:List[Str],mut out:List[Resolved])->Res[(),Str]!fs{
+// `held` is what this package may do: `none` for the root, whose own grants `package.load` holds to its `[caps]` (`siq audit` reads the graph as it is, to report it). `registry`: the package came from a registry.
+fn collect_deps(p:Package,held:Opt[List[Str]],registry:Bool,mut stack:List[Str],mut out:List[Resolved])->Res[(),Str]!fs{
 for dep in p.manifest.deps{
 var from_registry=false
 var dir=""
 match dep.path{
-some(x)=>dir=settled(p.root,x)
+some(x)=>{
+if registry{
+return err(path_dep_refusal(p.manifest.name,dep.name,x))
+}
+dir=settled(p.root,x)
+}
 none=>{
-match vendored(p.root,dep.name){
+match vendored(p.root,dep.name,registry){
 some(at)=>{
 dir=at
 from_registry=true
@@ -1211,7 +1214,7 @@ grants=dep.caps
 }
 if walk{
 stack.push(dep.name)
-collect_deps(package,some(grants),mut stack,mut out)?
+collect_deps(package,some(grants),from_registry,mut stack,mut out)?
 let _gone=stack.pop()
 }
 }

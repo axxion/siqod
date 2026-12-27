@@ -15,6 +15,7 @@ use pkg.lockfile
 use pkg.pkgnames
 use pkg.pkgsolve
 use pkg.siqpkg
+use pkg.textcut
 /// The format of the index lines and of `registry.toml`.
 pub const FORMAT=1
 /// A name a registry accepts: lower-case letters, digits and `_`, a letter first, up to 64 bytes (the rule of `siq.toml`, so nothing can climb out of `index/`).
@@ -96,10 +97,9 @@ return err("index of `{name}` line {n}: version {words[1]} is listed twice")
 }
 var rel=pkgsolve.Rel{name:name,version:words[1],hash:words[2],size:0,edition:"",caps:[],uses:[],deps:[]}
 for w in words.drop(3){
-match w.find("="){
-some(i)=>{
-let k=w.byte_slice(0,i)
-let v=w.byte_slice(i+1,w.byte_len())
+match textcut.split_once(w,"="){
+some(kv)=>{
+let(k,v)=kv
 if k=="size"{
 match v.parse_int(){
 some(bytes)=>if bytes>=0{
@@ -123,6 +123,9 @@ none=>{}
 }
 }
 for d in rel.deps{
+if not valid_name(pkgsolve.split_dep(d).0){
+return err("index of `{name}` line {n}: dependency `{d}`: not a package name (lower-case letters, digits and `_`, a letter first, at most 64 bytes)")
+}
 if not manifest.valid_requirement(pkgsolve.split_dep(d).1){
 return err("index of `{name}` line {n}: dependency `{d}`: the version must look like `1`, `1.2` or `1.2.3`")
 }
@@ -175,10 +178,22 @@ let text=match fs.read_text(file){
 ok(t)=>t
 err(_)=>return err("`{dir}` is not a registry (no registry.toml); `siq pkg publish --registry {dir}` makes one in a new directory")
 }
-if not text.contains("format = {FORMAT}\n"){
-return err("`{file}`: the registry's format is not one this siq reads (format {FORMAT})")
+let table=match manifest.parse_toml(text){
+ok(t)=>t
+err(why)=>return err("`{file}` is not the file of a registry: {why}")
 }
-ok(())
+match table.get("format"){
+some(VInt(n))=>{
+if n!=FORMAT{
+return err("`{file}`: the registry's format {n} is not one this siq reads (format {FORMAT})")
+}
+}
+_=>return err("`{file}` has no `format = {FORMAT}`: not a registry whose format this siq reads")
+}
+match table.get("kind"){
+some(VStr("directory"))|none=>ok(())
+_=>err("`{file}`: the registry's `kind` is not one this siq reads (`directory`)")
+}
 }
 /// The releases of a name, in the order published; empty when the name is not there.
 pub fn releases(dir:Str,name:Str)->Res[List[pkgsolve.Rel],Str]!fs{
@@ -228,11 +243,91 @@ let data=match fs.read_bytes(file){
 ok(d)=>d
 err(_)=>return err("the registry has no archive {hash} (`{file}`)")
 }
-let found=siqpkg.identity(data)?
+let found=siqpkg.identity(data).map_err(|e|"the archive `{file}` is damaged or replaced: {e}")?
 if found!=hash{
 return err("the archive `{file}` is damaged or replaced: its content hashes to {found}, not {hash}")
 }
 ok(data)
+}
+// `items` sorted, each once.
+fn sorted_set(items:List[Str])->List[Str]{
+items.sorted().unique()
+}
+/// What a package says of itself: `m` its manifest, `uses` the effects its sources declare. An index line repeats this; where the two could differ, this is what counts.
+fn facts(m:manifest.Manifest,hash:Str,size:Int,uses:List[Str])->pkgsolve.Rel{
+let deps=m.deps.map(|d|"{d.name}@{d.version.unwrap_or("0")}")
+pkgsolve.Rel{name:m.name,version:m.version,hash:hash,size:size,edition:m.edition,caps:sorted_set(m.allow),uses:uses,deps:sorted_set(deps)}
+}
+/// The release that an archive holds, read from the archive alone. Refuses a manifest that cannot be read and one with a `path` dependency.
+pub fn archive_facts(u:siqpkg.Unpacked)->Res[pkgsolve.Rel,Str]{
+let m=match u.entries[0].data.text(){
+some(t)=>match manifest.parse(t){
+ok(x)=>x
+err(e)=>return err("the archive {u.hash.byte_slice(0,12)} holds a manifest that cannot be read: {e}")
+}
+none=>return err("the archive {u.hash.byte_slice(0,12)} holds a manifest that is not text")
+}
+for d in m.deps{
+match d.path{
+some(at)=>return err(manifest.path_dep_refusal(m.name,d.name,at))
+none=>{}
+}
+}
+var texts:List[Str]=[]
+for e in u.entries{
+if not e.embedded and e.name.ends_with(".sq"){
+texts.push(e.data.text().unwrap_or(""))
+}
+}
+ok(facts(m,u.hash,u.stream_len,lockfile.effects_in(texts)))
+}
+/// The same of a package on disk (its size is not asked for: 0).
+pub fn tree_facts(p:manifest.Package)->pkgsolve.Rel!fs!net{
+facts(p.manifest,lockfile.package_hash(p),0,lockfile.used_effects(p))
+}
+/// Whether the capability `c` is covered by `have` (`io` covers `fs`, ...).
+pub fn held(have:List[Str],c:Str)->Bool{
+have.contains(c)or manifest.covers(have,c)
+}
+/// The capabilities `now` declares or uses that `before` neither declared nor used: the one comparison of two releases, of `siq add` and `siq pkg audit`, and of an index line with its archive.
+pub fn gained(before:pkgsolve.Rel,now:pkgsolve.Rel)->List[Str]{
+var out:List[Str]=[]
+for c in now.caps{
+if not held(before.caps,c)and not out.contains(c){
+out.push(c)
+}
+}
+for u in now.uses{
+if not held(before.uses,u)and not manifest.allows_effect(before.caps,u)and not out.contains(u){
+out.push(u)
+}
+}
+out
+}
+/// Where the index line `listed` differs from the release `real` that the archive holds, or `""`. The used effects are not among it: another siq may have counted them another way (`gained` of
+/// the two says which the line leaves out).
+pub fn disagreement(listed:pkgsolve.Rel,real:pkgsolve.Rel)->Str{
+var out:List[Str]=[]
+for f in[("name",listed.name,real.name),("version",listed.version,real.version),("size","{listed.size}","{real.size}"),("edition",listed.edition,real.edition),("caps",list_text(sorted_set(listed.caps)),list_text(real.caps)),("deps",list_text(sorted_set(listed.deps)),list_text(real.deps))]{
+if f.1!=f.2{
+out.push("{f.0}={f.1} in the index, {f.0}={f.2} in the archive")
+}
+}
+out.join("; ")
+}
+/// What the archive of an index line really is: read, checked against the hash and against the line.
+pub fn release(dir:Str,listed:pkgsolve.Rel)->Res[pkgsolve.Rel,Str]!fs{
+let real=archive_facts(siqpkg.unpack(blob(dir,listed.hash)?)?)?
+agree(listed,real)?
+ok(real)
+}
+/// An error when the index line `listed` is not what its archive says.
+pub fn agree(listed:pkgsolve.Rel,real:pkgsolve.Rel)->Res[(),Str]{
+let why=disagreement(listed,real)
+if why!=""{
+return err("the index line of `{listed.name}` {listed.version} is not what its archive says ({why}): the registry is damaged or was changed")
+}
+ok(())
 }
 /// What a publish did.
 pub struct Published{
@@ -307,23 +402,6 @@ lines.push("]")
 lines.push("}")
 lines.join("\n")+"\n"
 }
-/// The release a package would be: from its manifest and the archive that was packed.
-pub fn release_of(p:manifest.Package,archive:Bytes)->Res[pkgsolve.Rel,Str]!fs!net{
-let u=siqpkg.unpack(archive)?
-var deps:List[Str]=[]
-for d in p.manifest.deps{
-if d.path.is_some(){
-return err("dependency `{d.name}` is a path dependency (`{d.path.unwrap_or("")}`): a published package names its dependencies by version, so that anyone can build it")
-}
-deps.push("{d.name}@{d.version.unwrap_or("0")}")
-}
-deps.sort()
-var caps=p.manifest.allow
-caps.sort()
-var uses=lockfile.used_effects(p)
-uses.sort()
-ok(pkgsolve.Rel{name:p.manifest.name,version:p.manifest.version,hash:u.hash,size:u.stream_len,edition:p.manifest.edition,caps:caps,uses:uses,deps:deps})
-}
 // Writes a file that must not be there: a blob that is already there is compared and left alone.
 fn write_blob(dir:Str,hash:Str,archive:Bytes)->Res[(),Str]!fs{
 let file=blob_path(dir,hash)
@@ -349,14 +427,18 @@ let name=p.manifest.name
 if not valid_name(name){
 return err("`{name}` is not a package name")
 }
-init(dir)?
+if exists(dir){
 open(dir)?
+}
 let first=siqpkg.pack(p)?
 let second=siqpkg.pack(p)?
 if first!=second{
 return err("packing twice gives different bytes: the package cannot be published until it does")
 }
-var rel=release_of(p,first)?
+let rel=archive_facts(siqpkg.unpack(first)?)?
+// (the registry is made only for a package that can be published)
+init(dir)?
+open(dir)?
 // The index, the archive and the bill are written inside the registry: a link below its directory would lead them elsewhere. The directory itself may be a link.
 let head_dir=if name.byte_len()>=2{name.byte_slice(0,2)}else{name}
 for below in[("index/{head_dir}/{name}",3),("blobs/{rel.hash}.siqpkg",2),("sbom/{name}/{rel.version}.json",3)]{
@@ -373,6 +455,12 @@ return err(verdict.errors.join("; "))
 for r in there{
 if r.version==rel.version{
 if r.hash==rel.hash{
+// Nothing is written, and nothing is said to be there that is not: the archive and the line are what this package gives.
+let kept=blob(dir,r.hash)?
+if kept!=first{
+return err("`{blob_path(dir,r.hash)}` is there with other bytes than this archive of the same hash: the registry is damaged; nothing was written")
+}
+agree(r,rel)?
 return ok(Published{rel:r,fresh:false,notes:verdict.notes})
 }
 return err("{name} {rel.version} is published with hash {r.hash}; this package hashes to {rel.hash}: a version is never reused, raise the version")
@@ -402,10 +490,6 @@ err(_)=>return err("cannot create `{sub}`")
 }
 none=>{}
 }
-match fs.write_atomic(file,"{base}{render_line(rel)}\n".to_bytes()){
-ok(_)=>{}
-err(_)=>return err("cannot write `{file}`")
-}
 var needs:List[Str]=[]
 for d in rel.deps{
 let(dn,dr)=pkgsolve.split_dep(d)
@@ -422,6 +506,11 @@ err(_)=>return err("cannot create `{sdir}`")
 match fs.write_atomic(sbom_path(dir,name,rel.version),bill.to_bytes()){
 ok(_)=>{}
 err(_)=>return err("cannot write the bill of materials of {name} {rel.version}")
+}
+// The line of the index is last: it is what makes the release one.
+match fs.write_atomic(file,"{base}{render_line(rel)}\n".to_bytes()){
+ok(_)=>{}
+err(_)=>return err("cannot write `{file}`")
 }
 ok(Published{rel:rel,fresh:true,notes:verdict.notes})
 }

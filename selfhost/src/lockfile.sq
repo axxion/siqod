@@ -21,6 +21,12 @@ pub const LOCK="siq.lock"
 /// content gives the same bytes on every machine. Each file is `PATH NUL LENGTH NUL BODY`, an embedded file `embed PATH NUL LENGTH NUL
 /// BYTES` after the source that names it. The hash of a package is the SHA-256 of this stream (`siqpkg.sq` writes it as an archive).
 pub fn canonical_stream(p:manifest.Package)->Str!fs!net{
+stream_of(p).0
+}
+/// The canonical stream and the files of the package that cannot be read. One of those is the record `PATH NUL unreadable NUL`, which no file has (its length is no number): a package
+/// that lost a file, an empty one too, never has the hash of the whole package.
+pub fn stream_of(p:manifest.Package)->(Str,List[Str])!fs!net{
+var lost:List[Str]=[]
 var files=[manifest.join(p.root,"siq.toml")]
 for f in manifest.sources(p){
 files.push(f)
@@ -34,7 +40,11 @@ let rel0=if f.starts_with(prefix){f.byte_slice(prefix.byte_len(),f.byte_len())}e
 let rel=if rel0.starts_with("./"){rel0.byte_slice(2,rel0.byte_len())}else{rel0}
 let raw=match fs.read_text(f){
 ok(t)=>t
-err(_)=>""
+err(_)=>{
+parts.push("{rel}\0unreadable\0")
+lost.push(rel)
+continue
+}
 }
 let body=raw.replace("\r\n","\n")
 parts.push("{rel}\0{body.byte_len()}\0")
@@ -54,18 +64,22 @@ if embedded.contains(path){
 continue
 }
 embedded.push(path)
-let bytes=match srcread.raw(path){
-ok(t)=>t
-err(_)=>""
-}
 let erel0=if path.starts_with(prefix){path.byte_slice(prefix.byte_len(),path.byte_len())}else{path}
 let erel=if erel0.starts_with("./"){erel0.byte_slice(2,erel0.byte_len())}else{erel0}
+match srcread.raw(path){
+ok(bytes)=>{
 parts.push("embed {erel}\0{bytes.byte_len()}\0")
 parts.push(bytes)
 }
+err(_)=>{
+parts.push("embed {erel}\0unreadable\0")
+lost.push(erel)
 }
 }
-Str.join_all(parts)
+}
+}
+}
+(Str.join_all(parts),lost)
 }
 /// The hash of a package: the SHA-256 of its canonical stream, as 64 hexadecimal digits.
 pub fn package_hash(p:manifest.Package)->Str!fs!net{
@@ -280,16 +294,20 @@ _=>{}
 }
 /// The effects a package's code declares, over every module of its `src/` (not only the ones a build imports, so that the set is
 /// the same for every program that uses the package), sorted and each once.
-pub fn used_effects(p:manifest.Package)->List[Str]!fs!net{
-var all:List[Str]=[]
+pub fn used_effects(p:manifest.Package)->List[Str]!fs{
+var texts:List[Str]=[]
 for f in manifest.sources(p){
-if not f.ends_with(".sq"){
-continue
+match srcread.text(f){
+ok(t)=>texts.push(t)
+err(_)=>{}
 }
-let text=match srcread.text(f){
-ok(t)=>t
-err(_)=>continue
 }
+effects_in(texts)
+}
+/// `used_effects` of sources that are texts already (the ones in an archive).
+pub fn effects_in(texts:List[Str])->List[Str]{
+var all:List[Str]=[]
+for text in texts{
 let parsed=parser.parse_embedding(text,0,text.byte_len(),[],[])
 declared(parsed.0.items,[],mut all)
 }
@@ -460,6 +478,10 @@ out.push((old.name,"","is no longer a dependency"))
 }
 }
 out
+}
+/// The effects in `current` that are past the ceiling `lock` records: (dependency, effect, what changed). The one comparison of `siq lock`, a build and `siq add`.
+pub fn growths(lock:Lock,current:List[LockDep])->List[(Str,Str,Str)]{
+differences(lock,current).filter(|f|f.1!="")
 }
 // The dependencies on disk, held to the record of the lock except for what `one` accepts: a ceiling that was not named stays as it was.
 fn accepted(lock:Lock,current:List[LockDep],one:List[Str])->List[LockDep]{
