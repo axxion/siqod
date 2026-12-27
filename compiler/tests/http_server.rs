@@ -117,52 +117,6 @@ fn raw_run(py: &str, dir: &Path, how: &How, prog: &str, script: &str, extra: &[&
     raw_run_peak(py, dir, how, prog, script, extra).0
 }
 
-/// The most memory the process `pid` has used, in KiB (0 when the system does not say): the peak working set on Windows, `VmHWM` on Linux, the resident size on macOS.
-fn memory_kb(pid: u32) -> u64 {
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        #[repr(C)]
-        struct Pmc {
-            cb: u32,
-            page_faults: u32,
-            peak_working_set: usize,
-            working_set: usize,
-            rest: [usize; 6],
-        }
-        unsafe extern "system" {
-            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-            fn K32GetProcessMemoryInfo(h: *mut c_void, p: *mut Pmc, cb: u32) -> i32;
-            fn CloseHandle(h: *mut c_void) -> i32;
-        }
-        unsafe {
-            let h = OpenProcess(0x1000 | 0x0010, 0, pid);
-            if h.is_null() {
-                return 0;
-            }
-            let mut m = Pmc { cb: std::mem::size_of::<Pmc>() as u32, page_faults: 0, peak_working_set: 0, working_set: 0, rest: [0; 6] };
-            let ok = K32GetProcessMemoryInfo(h, &mut m, m.cb);
-            CloseHandle(h);
-            if ok != 0 { (m.peak_working_set / 1024) as u64 } else { 0 }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let t = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-        t.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|n| n.parse().ok()).unwrap_or(0)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let o = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output();
-        o.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or(0)
-    }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        0
-    }
-}
-
 /// `raw_run`, and the most memory the server used while the peer ran, in KiB.
 fn raw_run_peak(py: &str, dir: &Path, how: &How, prog: &str, script: &str, extra: &[&str]) -> (String, u64) {
     let portfile = dir.join("port.txt");
@@ -180,7 +134,7 @@ fn raw_run_peak(py: &str, dir: &Path, how: &How, prog: &str, script: &str, extra
         let (stop, peak) = (stop.clone(), peak.clone());
         std::thread::spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                peak.fetch_max(memory_kb(pid), std::sync::atomic::Ordering::Relaxed);
+                peak.fetch_max(common::memory_kb(pid), std::sync::atomic::Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(20));
             }
         })

@@ -279,6 +279,35 @@ fn a_socket_server_replaying_the_recordings_gives_the_same_answers_natively_for_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Answers that once cost many times their size: `src/mem.sq` feeds one to the core and waits, and the peak of its memory is measured. A date value,
+/// a command tag and a SCRAM message of 16 MB of separators, a `bytea` shown as text and in text form, and 3,200,000 empty answers.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "linux")))]
+#[test]
+fn a_hostile_answer_costs_a_few_times_its_size_and_no_more() {
+    let dir = package("pg-mem");
+    let exe = dir.join(if cfg!(windows) { "mem.exe" } else { "mem" });
+    let o = common::siq_in(&dir, &["build", "src/mem.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let mut over = vec![];
+    // the mode, the line it prints, and the most memory in MiB (the messages alone take up to 70)
+    for (mode, says, limit) in [("date", "ok 1", 200), ("tag", "ok 1", 200), ("sasl", "auth", 200), ("hex", "8000002", 100), ("bytea", "ok 1", 120), ("answers", "proto", 160)] {
+        let mut child = Command::new(&exe).arg(mode).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let peak = common::memory_kb(child.id()) / 1024;
+        drop(child.stdin.take());
+        let status = wait_for(&mut child, 60, mode);
+        assert!(status.success(), "{mode}: {status}");
+        assert_eq!(line.trim(), says, "{mode}");
+        assert!(peak > 0, "{mode}: no measure");
+        if peak > limit {
+            over.push(format!("{mode}: {peak} MiB, at most {limit}"));
+        }
+    }
+    assert!(over.is_empty(), "{over:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ------------------------------------------------------------------ a real server
 
 fn tool(dir: &Path, name: &str) -> Option<PathBuf> {

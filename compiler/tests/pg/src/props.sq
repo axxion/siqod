@@ -803,7 +803,7 @@ assert one_value(1184,0,"2024-01-01 00:00:00+15:59:59".to_bytes())=="Timestamp({
 assert one_value(1184,0,"2024-01-01 00:00:00-15:59:59".to_bytes())=="Timestamp({1704067200000000+57599*1000000})"
 // a day near the limit of the library with the widest offset does not overflow
 assert one_value(1184,0,"292000-01-01 00:00:00-15:59:59".to_bytes()).starts_with("Timestamp(")
-assert one_value(1184,0,"294000-01-01 00:00:00-15:59:59".to_bytes()).starts_with("Text(")
+assert one_value(1184,0,"294247-01-10 04:00:54-15:59:59".to_bytes()).starts_with("Text(")
 }
 test"a date or a clock with a sign, a blank or a wrong field width stays text, the calendar is real"{
 let bad=["2024-01-01 -1:00:00","2024-01-01 +1:00:00","2024-01-01 00:-1:00","2024-01-01 00:00:-1.5","2024-+1-01 00:00:00","2024-01-01 -01:00:00","2024-01-01 00:00:+1","2024-01-01 00:00:00.-5","2024-01-01 00:00:00.+5","2024-01-01 00:00:00.","2024-01-01 00:00:00.1234567","2024-01-01 00:00:60","2024-01-01 24:00:01","2024-01-01 24:01:00","2024-01-01 24:00:00.5","2024-01-01 25:00:00","2024-01-01 00:60:00","2024-02-30 00:00:00","2023-02-29 00:00:00","1900-02-29 00:00:00","2024-04-31 00:00:00","2024-00-10 00:00:00","2024-01-00 00:00:00","-024-01-01 00:00:00","+024-01-01 00:00:00","2024-1-01 00:00:00","2024-01-1 00:00:00","2024-01-01 0:00:00","2024-01-01 00:00:0"," 024-01-01 00:00:00","2024-01-01  00:00:00","2024-01-01 00:00: 0"]
@@ -902,4 +902,152 @@ break
 }
 }
 assert not c.is_idle()
+}
+// The options of `postgres://` + `tail`.
+fn url_of(tail:Str)->Res[pg.Options,pg.Err]{
+pg.options_from_url(secret.Secret.new("postgres://"+tail))
+}
+test"a repeated sslmode never weakens a require"{
+for q in["sslmode=require&sslmode=disable","sslmode=require&sslmode=prefer","sslmode=disable&sslmode=require","sslmode=require&sslmode=disable&sslmode=prefer"]{
+assert url_of("u:p@h/d?{q}").unwrap().ssl==pg.Ssl.Require
+}
+assert url_of("u:p@h/d?sslmode=prefer&sslmode=disable").unwrap().ssl==pg.Ssl.Disable
+assert url_of("u:p@h/d?sslmode=require&sslmode=no").is_err()
+}
+test"a # after the user and password is refused, not read as part of what it is in"{
+for tail in["h/db#frag","h#frag/db","u:p@h#frag","h/db?application_name=a#frag","h/db?password=a#b&sslmode=require"]{
+assert url_of(tail).is_err()
+}
+assert url_of("u:p#w@h/db").unwrap().password.reveal()=="p#w"
+assert url_of("h/db?password=a%23b").unwrap().password.reveal()=="a#b"
+}
+test"a + in a query value is a plus sign"{
+let o=url_of("u@h/db?password=a+b%2Bc%20d&TimeZone=Etc/GMT+3").unwrap()
+assert o.password.reveal()=="a+b+c d"
+assert o.params.len()==1 and o.params[0].0=="TimeZone"and o.params[0].1=="Etc/GMT+3"
+}
+test"a port that is written is the port, however it is written; none written is 5432"{
+for(tail,port)in[("h/db",5432),("h:80/db",80),("h:080/db",80),("h:0080/db",80),("h:6543/db",6543),("u:p@h/db",5432),("[::1]/db",5432),("[::1]:80/db",80),("[::1]:080/db",80)]{
+assert url_of(tail).unwrap().port==port
+}
+}
+// What an exec of one parameter ends with when the server says the parameter has the type `oid`.
+fn bound(oid:Int,v:pg.Value)->Str{
+var c=idle()
+c.exec("select $1",[v]).unwrap()
+let _p=c.take()
+c.feed(Bytes.join_all([m(49,[]),m(116,b16(1)+b32(oid)),m(110,[])]))
+let out=c.take()
+if out.len()==5{
+c.feed(ready())
+return ended(c)
+}
+"sent"
+}
+test"dates and timestamps at the ends of Int are written and refused without a trap"{
+assert pg.date_text(0)=="1970-01-01"
+assert pg.date_text(-719162)=="0001-01-01"
+assert pg.date_text(-719163)=="0001-12-31 BC"
+for d in[9223372036854775806,9223372036854000000]{
+assert not pg.date_text(d).ends_with(" BC")
+assert pg.Value.Date(d).show_text()==pg.date_text(d)
+assert pg.date_text(-d).ends_with(" BC")
+assert pg.Value.Date(-d).show_text()==pg.date_text(-d)
+assert bound(1082,pg.Value.Date(d)).starts_with("param ")
+assert bound(1082,pg.Value.Date(-d)).starts_with("param ")
+assert bound(25,pg.Value.Date(d))=="sent"
+}
+// finite, and on the wire it would be -infinity
+assert bound(1114,pg.Value.Timestamp(-9223372036854775807-1+946684800000000)).starts_with("param ")
+}
+test"text dates and timestamps are read as far as the binary form reads them"{
+let d=one_value(1082,0,"1000000-01-01".to_bytes())
+assert d.starts_with("Date(")
+assert d==one_value(1082,1,Bytes.of(b32(364522972-10957)))
+assert one_value(1082,0,"9999999-12-31".to_bytes()).starts_with("Date(")
+assert one_value(1082,0,"10000000-01-01".to_bytes())=="Text(\"10000000-01-01\")"
+assert one_value(1114,0,"294000-01-01 00:00:00".to_bytes())=="Timestamp(9215576668800000000)"
+assert one_value(1114,1,be64(9215576668800000000-946684800000000))=="Timestamp(9215576668800000000)"
+let last=pg.timestamp_text(9223372036854775806)
+assert one_value(1114,0,last.to_bytes())=="Timestamp(9223372036854775806)"
+// the next microsecond is the number that means infinity, so it stays text, in both forms
+assert one_value(1114,0,"294247-01-10 04:00:54.775807".to_bytes())=="Text(\"294247-01-10 04:00:54.775807\")"
+assert one_value(1114,1,be64(9223372036854775807-946684800000000))=="Text(\"294247-01-10 04:00:54.775807\")"
+for t in["infinity 00:00:00","-infinity 00:00:00"]{
+assert one_value(1114,0,t.to_bytes())=="Text(\"{t}\")"
+}
+}
+// What the operation that was started ends with when the server answers `reply`, and whether the core is then dead.
+fn answered(start:|mut pg.Core|->(),reply:List[Bytes])->(Str,Bool){
+var c=idle()
+start(mut c)
+let _q=c.take()
+c.feed(Bytes.join_all(reply))
+let dead=c.is_dead()
+(ended(c),dead)
+}
+fn a_query(mut c:pg.Core){
+c.query("select").unwrap()
+}
+fn an_exec(mut c:pg.Core){
+c.exec("select",[]).unwrap()
+}
+fn a_prepare(mut c:pg.Core){
+c.prepare("p","select").unwrap()
+}
+fn a_close(mut c:pg.Core){
+c.close_statement("p").unwrap()
+}
+fn breaks(start:|mut pg.Core|->(),reply:List[Bytes]){
+let(what,dead)=answered(start,reply)
+assert dead
+assert what.starts_with("proto ")
+}
+test"an answer that lacks a message the protocol requires, or has one too many, is a break that ends the connection"{
+let parsed=m(49,[])
+let params=m(116,b16(0))
+let nodata=m(110,[])
+let bind=m(50,[])
+let row=datarow([some("1".to_bytes())])
+let desc=rowdesc([("c",23,0)])
+breaks(a_query,[ready()])
+breaks(a_query,[desc,row,ready()])
+breaks(a_query,[done("SET"),desc,row,ready()])
+breaks(a_query,[done("SET"),m(100,"one".to_bytes().to_list()),ready()])
+breaks(a_prepare,[parsed,ready()])
+breaks(a_prepare,[parsed,params,ready()])
+breaks(a_prepare,[parsed,nodata,ready()])
+breaks(a_prepare,[parsed,desc,ready()])
+breaks(an_exec,[parsed,nodata,bind,done("SET"),ready()])
+breaks(an_exec,[parsed,params,nodata,bind,ready()])
+breaks(an_exec,[parsed,params,nodata,bind,done("SET"),done("SET"),ready()])
+breaks(a_close,[ready()])
+assert answered(a_prepare,[parsed,params,nodata,ready()])==("ok 0",false)
+assert answered(an_exec,[parsed,params,nodata,bind,m(73,[]),ready()])==("ok 1",false)
+assert answered(a_close,[m(51,[]),ready()])==("ok 0",false)
+}
+test"the answers of one operation are limited, and max_rows counts the rows of all of them"{
+var o=opts()
+o.max_answers=3
+o.max_rows=3
+let row=datarow([some("1".to_bytes())])
+let desc=rowdesc([("c",23,0)])
+let empty=m(73,[])
+let start=||->pg.Core{
+var c=pg.core(o,o.nonce)
+c.start()
+c.feed(Bytes.join_all([auth(0,[]),ready()]))
+let _s=c.finish()
+c.query("x").unwrap()
+c
+}
+let ends=|reply:List[Bytes]|->Str{
+var c=start()
+c.feed(Bytes.join_all(reply))
+ended(c)
+}
+assert ends([empty,empty,empty,ready()])=="ok 3"
+assert ends([empty,empty,empty,empty]).starts_with("proto ")
+assert ends([desc,row,row,done("SELECT 2"),desc,row,done("SELECT 1"),ready()])=="ok 2"
+assert ends([desc,row,row,done("SELECT 2"),desc,row,row]).starts_with("proto ")
 }

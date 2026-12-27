@@ -335,8 +335,10 @@ pub allow_cleartext:Bool
 pub allow_md5:Bool
 /// The largest message taken in, in bytes; a bigger one is a protocol error (64 MiB).
 pub max_message:Int
-/// The most rows (and COPY data messages) one operation keeps; one more is a protocol error (10,000,000).
+/// The most rows (and COPY data messages) one operation keeps, over all its answers; one more is a protocol error (10,000,000).
 pub max_rows:Int
+/// The most answers (one for each statement of a `query`) one operation keeps; one more is a protocol error (100,000).
+pub max_answers:Int
 /// The most server parameters (`ParameterStatus`) kept; a message that makes one more is a protocol error (1,024; a server sends about thirty).
 pub max_params:Int
 /// The most bytes the names and values of the server parameters take together; more is a protocol error (1 MiB).
@@ -346,7 +348,7 @@ pub nonce:Bytes
 }
 /// The defaults: `127.0.0.1:5432`, user `postgres`, no password, no TLS, channel binding preferred, no time limit.
 pub fn options()->pg.Options{
-pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:secret.Secret.new(""),database:"",ssl:pg.Ssl.Disable,channel_binding:pg.ChannelBinding.Prefer,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,allow_md5:true,max_message:67108864,max_rows:10000000,max_params:1024,max_params_bytes:1048576,nonce:Bytes.of([])}
+pg.Options{host:"127.0.0.1",port:5432,user:"postgres",password:secret.Secret.new(""),database:"",ssl:pg.Ssl.Disable,channel_binding:pg.ChannelBinding.Prefer,tls:tls.options(),timeout:0,params:[],allow_cleartext:false,allow_md5:true,max_message:67108864,max_rows:10000000,max_answers:100000,max_params:1024,max_params_bytes:1048576,nonce:Bytes.of([])}
 }
 // The name of the setting in a URL; a startup parameter of this name is refused.
 const BINDING:Str="channel_binding"
@@ -425,28 +427,56 @@ o.user=url.decode(info)
 }
 }
 let hostpart=at[at.len()-1]
+// Not taken for a fragment to be dropped: what follows it may be the rest of a password, or `sslmode=require`.
+if hostpart.contains("#")or path.contains("#")or query.contains("#"){
+return err(pg.Err.Url("a # after the user and password: percent-encode it as %23"))
+}
 let u=match url.parse("http://{hostpart}/"){
 ok(u)=>u
 err(_)=>return err(pg.Err.Url("the host or port of the URL is not valid"))
 }
 o.host=u.host
-o.port=if u.port==80 and not hostpart.ends_with(":80"){5432}else{u.port}
+// `url.parse` gives the scheme's port when none is written, so whether one is written is looked up: a `:` after the `]` of an IPv6 address, or anywhere.
+let after=match hostpart.find("]"){
+some(i)=>hostpart[i+1..hostpart.len()]
+none=>hostpart
+}
+o.port=if after.contains(":"){u.port}else{5432}
 if path!=""{
 o.database=url.decode(path)
 }
-for(k,v)in url.query(query){
+// Percent-decoded only: a `+` is a plus sign here, not the space it is in a form (`url.query`).
+for part in query.split("&"){
+if part==""{
+continue
+}
+var k=part
+var v=""
+match part.find("="){
+some(i)=>{
+k=part[0..i]
+v=part[i+1..part.len()]
+}
+none=>{}
+}
+k=url.decode(k)
+v=url.decode(v)
 if k.contains("@")or k.contains("/")or k==""{
 return err(pg.Err.Url("a parameter name with an @ or a / in it: percent-encode @, / and ? in a password"))
 }
 if k=="sslmode"{
-if v=="disable"{
-o.ssl=pg.Ssl.Disable
+let mode=if v=="disable"{
+pg.Ssl.Disable
 }else if v=="prefer"{
-o.ssl=pg.Ssl.Prefer
+pg.Ssl.Prefer
 }else if v=="require"{
-o.ssl=pg.Ssl.Require
+pg.Ssl.Require
 }else{
 return err(pg.Err.Url("sslmode is not disable, prefer or require"))
+}
+// Twice in one URL: the last one does not weaken a `require` before it.
+if o.ssl!=pg.Ssl.Require{
+o.ssl=mode
 }
 }else if k==pg.BINDING{
 // Twice in one URL: the last one does not weaken a `require` before it.
@@ -514,20 +544,22 @@ Bytes.of([tag]).plus(pg.be32(body.len()+4)).plus(body)
 const HEXD:Str="0123456789abcdef"
 /// The bytes as lower-case hexadecimal.
 pub fn hex(b:Bytes)->Str{
-var parts:List[Str]=[]
+// One buffer of the text's size: a list of one-digit texts costs a hundred times the bytes.
+let digits:Buf[U8]=pg.HEXD.to_bytes().to_buf()
+var out:Buf[U8]=Buf.new(2*b.len())
 for i in 0..b.len(){
 let x=b.byte_at(i)
-parts.push(pg.HEXD.byte_slice(x>>4,(x>>4)+1))
-parts.push(pg.HEXD.byte_slice(x&15,(x&15)+1))
+out[2*i]=digits[x>>4]
+out[2*i+1]=digits[x&15]
 }
-Str.join_all(parts)
+out.to_bytes().text_unchecked()
 }
 fn unhex(s:Str)->Opt[Bytes]{
 let n=s.byte_len()
 if n%2!=0{
 return none
 }
-var out:List[Int]=List.with_capacity(n/2)
+var out:Buf[U8]=Buf.new(n/2)
 var i=0
 while i<n{
 let a=pg.nibble(s.byte_at(i))
@@ -535,10 +567,10 @@ let b=pg.nibble(s.byte_at(i+1))
 if a<0 or b<0{
 return none
 }
-out.push(a*16+b)
+out[i/2]=(a*16+b).to[U8]()
 i+=2
 }
-some(Bytes.of(out))
+some(out.to_bytes())
 }
 fn nibble(c:Int)->Int{
 if c>=48 and c<=57{
@@ -653,9 +685,10 @@ let doe=yoe*365+yoe/4-yoe/100+doy
 era*146097+doe-719468
 }
 fn civil_from_days(z0:Int)->(Int,Int,Int){
-let z=z0+719468
-let era=(if z>=0{z}else{z-146096})/146097
-let doe=z-era*146097
+// whole eras of 146,097 days are taken out before the shift to 1 March of year 0, so that no `Int` overflows
+let z=pg.floor_mod(z0,146097)+719468
+let era=pg.floor_div(z0,146097)+z/146097
+let doe=z%146097
 let yoe=(doe-doe/1460+doe/36524-doe/146096)/365
 let doy=doe-(365*yoe+yoe/4-yoe/100)
 let mp=(5*doy+2)/153
@@ -673,8 +706,26 @@ fn floor_mod(a:Int,b:Int)->Int{
 let r=a%b
 if r<0{r+b}else{r}
 }
-// The largest day count the library takes (year 294000), so that no calendar arithmetic overflows.
-const DAY_LIMIT:Int=106000000
+const DAY_US:Int=86400000000
+// `us` microseconds (a few days at most) after the day `days` since 1970, as one count; `none` when that does not fit between the two
+// numbers that mean `-infinity` and `infinity` (the smallest and the largest `Int`).
+fn join_us(days:Int,us:Int)->Opt[Int]{
+let first=pg.floor_div(pg.INT_MIN,pg.DAY_US)
+let last=pg.floor_div(pg.INT_MAX,pg.DAY_US)
+if days<first-2 or days>last+2{
+return none
+}
+let d=days+pg.floor_div(us,pg.DAY_US)
+let r=pg.floor_mod(us,pg.DAY_US)
+if d<first or(d==first and r<=pg.floor_mod(pg.INT_MIN,pg.DAY_US)){
+return none
+}
+if d>last or(d==last and r>=pg.floor_mod(pg.INT_MAX,pg.DAY_US)){
+return none
+}
+// (`first*DAY_US` itself is below the smallest `Int`)
+some(if d<0{(d+1)*pg.DAY_US+(r-pg.DAY_US)}else{d*pg.DAY_US+r})
+}
 /// A day as `2024-03-01` (`infinity` and `-infinity` for the largest and smallest `Int`; a year before 1 is written as the server does, `0044-03-15 BC`).
 pub fn date_text(days:Int)->Str{
 if days==pg.INT_MAX{
@@ -731,8 +782,12 @@ return some(pg.INT_MAX)
 if s=="-infinity"{
 return some(pg.INT_MIN)
 }
+// the longest is `9999999-12-31`: a longer text is not cut into pieces
+if s.byte_len()>13{
+return none
+}
 let p=s.split("-")
-if p.len()!=3 or p[0].len()<4 or p[0].len()>6 or p[1].len()!=2 or p[2].len()!=2{
+if p.len()!=3 or p[0].len()<4 or p[0].len()>7 or p[1].len()!=2 or p[2].len()!=2{
 return none
 }
 let y=pg.digits(p[0])?
@@ -848,7 +903,7 @@ total+=sec
 }
 some(sign*total)
 }
-// A timestamp or timestamptz as the server writes it (ISO): microseconds since 1970 in UTC, `none` when it is not that form (BC dates, years over 294000, an offset over 15:59:59, a text longer than 64 bytes: the longest the server writes is 37).
+// A timestamp or timestamptz as the server writes it (ISO): microseconds since 1970 in UTC, `none` when it is not that form (BC dates, a time too late for 64 bits, an offset over 15:59:59, a text longer than 64 bytes: the longest the server writes is 37).
 fn parse_timestamp(s:Str,zoned:Bool)->Opt[Int]{
 if s=="infinity"{
 return some(pg.INT_MAX)
@@ -885,10 +940,7 @@ off=pg.parse_offset(clock.byte_slice(cut,clock.byte_len()))?
 clock=clock.byte_slice(0,cut)
 }
 let us=pg.parse_clock(clock)?
-if days>pg.DAY_LIMIT or days<-pg.DAY_LIMIT{
-return none
-}
-some(days*86400000000+us-off*1000000)
+pg.join_us(days,us-off*1000000)
 }
 // ------------------------------------------------------------------ values
 /// A float as the server's text form reads it (`NaN`, `Infinity`, `-Infinity`).
@@ -1130,7 +1182,7 @@ if t==pg.INT_MAX or t==pg.INT_MIN{
 return ok(pg.Value.Timestamp(t))
 }
 let days=pg.floor_div(t,86400000000)
-if t>pg.INT_MAX-pg.EPOCH_US or days+pg.EPOCH_DAYS<-719162{
+if t>=pg.INT_MAX-pg.EPOCH_US or days+pg.EPOCH_DAYS<-719162{
 return ok(pg.Value.Text(pg.parts_text(days+pg.EPOCH_DAYS,pg.floor_mod(t,86400000000))))
 }
 return ok(pg.Value.Timestamp(t+pg.EPOCH_US))
@@ -1204,7 +1256,7 @@ return ok((1,some(pg.be32(2147483647))))
 if d==pg.INT_MIN{
 return ok((1,some(pg.be32(-2147483648))))
 }
-if d-pg.EPOCH_DAYS<-2147483647 or d-pg.EPOCH_DAYS>2147483646{
+if d<pg.EPOCH_DAYS-2147483647 or d>pg.EPOCH_DAYS+2147483646{
 return err(pg.Err.Param("{what} is a date out of range"))
 }
 ok((1,some(pg.be32(d-pg.EPOCH_DAYS))))
@@ -1216,7 +1268,7 @@ return ok((0,some(pg.timestamp_text(t).to_bytes())))
 if t==pg.INT_MAX or t==pg.INT_MIN{
 return ok((1,some(pg.be64(t))))
 }
-if t<pg.INT_MIN+pg.EPOCH_US{
+if t<=pg.INT_MIN+pg.EPOCH_US{
 return err(pg.Err.Param("{what} is a timestamp out of range"))
 }
 ok((1,some(pg.be64(t-pg.EPOCH_US))))
@@ -1253,7 +1305,7 @@ pub fn scram_client_final_with(password:secret.Secret[Str],gs2_header:Str,cb_dat
 var rn=""
 var salt=""
 var iter=0
-for f in server_first.split(","){
+for f in server_first.split_iter(","){
 if f.starts_with("r="){
 rn=f[2..f.len()]
 }else if f.starts_with("s="){
@@ -1450,10 +1502,15 @@ priv stage:Int
 priv op_name:Str
 priv op_params:List[pg.Value]
 priv desc_params:List[Int]
+// Whether the ParameterDescription (of a statement that was asked to be described) and the CloseComplete have come.
+priv got_params:Bool
+priv got_close:Bool
 priv desc_cols:List[pg.Col]
 priv cols:List[pg.Col]
 priv rows:List[List[pg.Value]]
 priv sets:List[pg.Rows]
+// The rows and the COPY data messages of `sets`, for `max_rows`.
+priv kept:Int
 priv fail:Opt[pg.Err]
 priv copy_in:Opt[Bytes]
 priv copy_out:List[Bytes]
@@ -1470,7 +1527,7 @@ priv notes:List[pg.Notification]
 }
 /// A core for the options and the nonce (at least 12 random bytes; SCRAM sends them in base 64). Call `start` next.
 pub fn core(o:pg.Options,nonce:Bytes)->pg.Core{
-pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),cb_kind:"",cb_data:Bytes.of([]),gs2:"n,,",use_cb:false,binding:o.channel_binding,params:Map.new(),params_bytes:0,pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],desc_cols:[],cols:[],rows:[],sets:[],fail:none,copy_in:none,copy_out:[],tls:false,feeding:0,sink:false,sunk:[],res:none,notices:[],notes:[]}
+pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),cb_kind:"",cb_data:Bytes.of([]),gs2:"n,,",use_cb:false,binding:o.channel_binding,params:Map.new(),params_bytes:0,pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],got_params:false,got_close:false,desc_cols:[],cols:[],rows:[],sets:[],kept:0,fail:none,copy_in:none,copy_out:[],tls:false,feeding:0,sink:false,sunk:[],res:none,notices:[],notes:[]}
 }
 /// The bytes that ask whether the server speaks TLS (the answer is one byte, `S` or `N`).
 pub fn ssl_request()->Bytes{
@@ -1505,10 +1562,13 @@ self.stage=0
 self.op_name=""
 self.op_params=[]
 self.desc_params=[]
+self.got_params=false
+self.got_close=false
 self.desc_cols=[]
 self.cols=[]
 self.rows=[]
 self.sets=[]
+self.kept=0
 self.fail=none
 self.copy_in=none
 self.copy_out=[]
@@ -1731,6 +1791,10 @@ self.on_complete("")
 let ps=self.desc_params
 self.on_described(ps,[])
 }else if tag==116{
+if not((self.kind==3 or self.kind==4)and self.stage==1){
+self.die(pg.Err.Proto("a description nobody asked for"))
+return
+}
 let n=r.i16()
 var ps:List[Int]=[]
 for _i in 0..n{
@@ -1741,8 +1805,11 @@ self.bad_msg(tag)
 return
 }
 self.desc_params=ps
-}else if tag==49 or tag==50 or tag==51 or tag==118{
-// ParseComplete, BindComplete, CloseComplete, NegotiateProtocolVersion: nothing to do.
+self.got_params=true
+}else if tag==51{
+self.got_close=true
+}else if tag==49 or tag==50 or tag==118{
+// ParseComplete, BindComplete, NegotiateProtocolVersion: nothing to do.
 }else if tag==71{
 self.on_copy_in()
 }else if tag==72{
@@ -1759,8 +1826,8 @@ if self.sink{
 self.sunk.push(body)
 return
 }
-if self.copy_out.len()>=self.o.max_rows{
-self.die(pg.Err.Proto("more than {self.o.max_rows} COPY data messages in one answer"))
+if self.kept+self.copy_out.len()>=self.o.max_rows{
+self.die(pg.Err.Proto("more than {self.o.max_rows} COPY data messages in one operation"))
 return
 }
 self.copy_out.push(body)
@@ -2026,7 +2093,7 @@ return
 if self.kind==2{
 self.cols=cols
 self.rows=[]
-}else if(self.kind==3 and self.stage==1)or self.kind==4{
+}else if(self.kind==3 or self.kind==4)and self.stage==1{
 let ps=self.desc_params
 self.on_described(ps,cols)
 }else{
@@ -2040,7 +2107,7 @@ if self.kind==2{
 self.die(pg.Err.Proto("NoData in a simple query"))
 return
 }
-if not((self.kind==3 and self.stage==1)or self.kind==4){
+if not((self.kind==3 or self.kind==4)and self.stage==1 and self.got_params){
 self.die(pg.Err.Proto("a description nobody asked for"))
 return
 }
@@ -2050,6 +2117,7 @@ cs.push(pg.Col{name:c.name,oid:c.oid,fmt:if pg.binary_ok(c.oid){1}else{0}})
 }
 self.desc_cols=cs
 if self.kind==4{
+self.stage=2
 return
 }
 // One-shot extended query: bind and run with what the server said the parameters are.
@@ -2103,8 +2171,8 @@ return
 if self.fail.is_some(){
 return
 }
-if self.rows.len()>=self.o.max_rows{
-self.die(pg.Err.Proto("more than {self.o.max_rows} rows in one answer"))
+if self.kept+self.rows.len()>=self.o.max_rows{
+self.die(pg.Err.Proto("more than {self.o.max_rows} rows in one operation"))
 return
 }
 var r=pg.Rd{b:body,pos:0,bad:false}
@@ -2151,11 +2219,21 @@ return
 if self.fail.is_some(){
 return
 }
-var affected=0
-let words=tag.split(" ")
-if words.len()>0{
-affected=words[words.len()-1].parse_int().unwrap_or(0)
+if(self.kind==3 or self.kind==5)and not self.sets.is_empty(){
+self.die(pg.Err.Proto("two answers to one statement"))
+return
 }
+if self.sets.len()>=self.o.max_answers{
+self.die(pg.Err.Proto("more than {self.o.max_answers} answers in one operation"))
+return
+}
+// the number after the last space, found from the end: the tag may be as long as a message
+var at=tag.byte_len()
+while at>0 and tag.byte_at(at-1)!=32{
+at-=1
+}
+let affected=tag.byte_slice(at,tag.byte_len()).parse_int().unwrap_or(0)
+self.kept+=self.rows.len()+self.copy_out.len()
 let data=Bytes.join_all(self.copy_out)
 self.copy_out=[]
 self.sets.push(pg.Rows{cols:self.cols,rows:self.rows,tag:tag,affected:affected,data:data})
@@ -2203,8 +2281,17 @@ if self.sc==1 or self.sc==2{
 self.die(pg.Err.Auth("the server was ready before SCRAM was finished"))
 return
 }
-if kind==3 and self.stage!=2{
+if(kind==3 or kind==4)and self.stage!=2{
 self.die(pg.Err.Proto("ready before the statement was described"))
+return
+}
+// every statement is answered: with a CommandComplete (or EmptyQueryResponse) or an error
+if((kind==3 or kind==5)and self.sets.is_empty())or(kind==2 and(self.sets.is_empty()or not self.cols.is_empty()or not self.rows.is_empty()or not self.copy_out.is_empty())){
+self.die(pg.Err.Proto("ready before the statement was answered"))
+return
+}
+if kind==6 and not self.got_close{
+self.die(pg.Err.Proto("ready before the statement was closed"))
 return
 }
 }
@@ -2315,6 +2402,7 @@ self.out.push(pg.msg(80,pg.cstr(name).plus(pg.cstr(sql)).plus(pg.be16(0))))
 self.out.push(pg.msg(68,Bytes.of([83]).plus(pg.cstr(name))))
 self.out.push(pg.msg(83,Bytes.of([])))
 self.begin(4)
+self.stage=1
 self.op_name=name
 ok(())
 }
@@ -2676,8 +2764,10 @@ self.read_in()?
 }
 fn one(self,r:Res[List[pg.Rows],pg.Err])->Res[pg.Rows,pg.Err]{
 let sets=r?
+// Only the simple protocol of a COPY can give more: the text held several statements (they have run). `Core` breaks the connection
+// for a second answer of `exec` and `run`.
 if sets.len()!=1{
-return err(pg.Err.Proto("{sets.len()} answers to one statement"))
+return err(pg.Err.Param("{sets.len()} statements were run where a COPY takes one"))
 }
 ok(sets[0])
 }
@@ -2735,12 +2825,14 @@ pub fn rollback(mut self)->Res[(),pg.Err]!net{
 self.query("ROLLBACK")?
 ok(())
 }
-/// Runs `body` in a transaction: `BEGIN`, then `body(mut c)`, then `COMMIT` when it gives `ok`; when it gives `err` the transaction is rolled back and the error is the result (a failed `COMMIT` is the result too; a `COMMIT` of a transaction the server had already failed is an error, not a quiet rollback). The connection is not left in a transaction unless it was lost.
+/// Runs `body` in a transaction: `BEGIN`, then `body(mut c)`, then `COMMIT` when it gives `ok`; when it gives `err` the transaction is rolled back and the error is the result (a failed `COMMIT` is the result too; a `COMMIT` of a transaction the server had already failed is an error, not a quiet rollback). The connection is not left in a transaction: where it cannot be ended (a cancel in `body`, a `ROLLBACK` that does not go through) the connection is closed, and the server rolls back.
 pub fn transaction[T,e](mut self,body:|mut pg.Conn|->Res[T,pg.Err]!e)->Res[T,pg.Err]!net!e{
 if self.in_transaction(){
 return err(pg.Err.Param("a transaction is already open"))
 }
 self.begin()?
+// A cancel cannot wait for a ROLLBACK to be sent: the socket is closed.
+defer self.abandon_transaction()
 let r=body(mut self)
 match r{
 ok(v)=>{
@@ -2758,13 +2850,19 @@ err(why)
 }
 }
 }
-/// Whether a transaction is open (also a failed one, which only `rollback` leaves).
+// What is left of a `transaction` that could not be ended.
+fn abandon_transaction(self){
+if self.in_transaction(){
+self.cut()
+}
+}
+/// Whether a transaction is open (also a failed one, which only `rollback` leaves); `false` once the connection is closed.
 pub fn in_transaction(self)->Bool{
-self.core.read(|k|k.tx_status())!=73
+self.is_open()and self.core.read(|k|k.tx_status())!=73
 }
 /// Whether the open transaction has failed (every statement is refused until `rollback`).
 pub fn transaction_failed(self)->Bool{
-self.core.read(|k|k.tx_status())==69
+self.is_open()and self.core.read(|k|k.tx_status())==69
 }
 /// Sends `data` to a `COPY table FROM STDIN` statement; the answer says how many rows it took (`affected`).
 pub fn copy_in(mut self,sql:Str,data:Bytes)->Res[pg.Rows,pg.Err]!net{
@@ -2820,7 +2918,7 @@ self.read_in()?
 pub fn copy_out(mut self,sql:Str)->Res[Bytes,pg.Err]!net{
 let r=self.query(sql)?
 if r.len()!=1{
-return err(pg.Err.Proto("{r.len()} answers to one statement"))
+return err(pg.Err.Param("{r.len()} statements were run where a COPY takes one"))
 }
 ok(r[0].data)
 }

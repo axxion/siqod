@@ -938,7 +938,7 @@ assert hostile(joined([rowdesc([("n",23,1)]),datarow([some(Bytes.of([1,2]))])]),
 assert hostile(m(84,b16(1000)+[0,0,0,0]),|mut _o|{})=="proto a message with tag 84 that is cut short"
 // more rows than the limit
 let three=joined([rowdesc([("n",23,0)]),datarow([txt("1")]),datarow([txt("2")]),datarow([txt("3")]),done("SELECT 3"),ready(73)])
-assert hostile(three,|mut o|{o.max_rows=2})=="proto more than 2 rows in one answer"
+assert hostile(three,|mut o|{o.max_rows=2})=="proto more than 2 rows in one operation"
 assert hostile(three,|mut o|{o.max_rows=3})=="ok 1 open"
 // a ReadyForQuery with a state that is not one
 assert hostile(m(90,[88]),|mut _o|{})=="proto a message with tag 90 that is cut short"
@@ -1124,4 +1124,78 @@ h.cancel()
 assert not a.is_open()
 })
 assert said2=="slow|end"
+}
+// Two command tags for one statement.
+fn two_tags(c:net.Conn)->Str!net{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+match front(mut p){
+some((80,_))=>{}
+_=>return "no Parse"
+}
+send(p,joined([m(49,[]),m(116,b16(0)),m(110,[]),m(50,[]),done("SET"),done("SET"),ready(73)]))
+while front(mut p).is_some(){}
+""
+}
+// A COPY with a second statement after it: two answers, as the simple protocol gives them.
+fn two_statements(c:net.Conn)->Str!net{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+match front(mut p){
+some((81,_))=>{}
+_=>return "no query"
+}
+send(p,joined([m(72,[0]+b16(0)),m(100,"one\n".to_bytes().to_list()),m(99,[]),done("COPY 1"),done("SET"),ready(73)]))
+match front(mut p){
+some((81,_))=>{}
+_=>return "no second query"
+}
+send(p,joined(canned("select 1",false)))
+while front(mut p).is_some(){}
+""
+}
+test"a break of the protocol closes the connection; several statements where one was wanted do not"{
+let said=run(two_tags,|port|{
+var c=pg.connect(opts(port)).unwrap()
+match c.exec("set x",[]){
+err(pg.Err.Proto(_))=>{}
+_=>panic("two tags for one statement were taken")
+}
+assert not c.is_open()
+assert c.query("select 1")==err(pg.Err.Closed)
+})
+assert said==""
+let kept=run(two_statements,|port|{
+var c=pg.connect(opts(port)).unwrap()
+match c.copy_out("copy t to stdout; set x"){
+err(pg.Err.Param(why))=>assert why.contains("2 statements")
+_=>panic("two answers of a COPY were taken")
+}
+assert c.is_open()
+assert c.query("select 1").unwrap().len()==1
+c.close()
+})
+assert kept==""
+}
+test"a cancel in the body of a transaction closes the connection: it is not left in the transaction"{
+let said=run(session,|port|{
+var a=pg.connect(opts(port)).unwrap()
+task.scope(|s|{
+let h=s.spawn(||{
+var c=a
+c.transaction(|mut _t|{
+task.sleep(500)
+ok(1)
+}).is_ok()
+})
+task.sleep(100)
+h.cancel()
+})
+assert not a.is_open()
+assert not a.in_transaction()
+assert a.transaction(|mut _t|ok(1))==err(pg.Err.Closed)
+})
+assert said=="BEGIN|end"
 }
