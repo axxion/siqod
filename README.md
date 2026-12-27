@@ -65,6 +65,13 @@ Run on the real system, by the author's tests:
 The compiler is written in Siqod, so a fresh clone needs a seed: a `siq` executable that compiles it the first time. Seeds are assets of the repository's GitHub releases (the `seed-*` prereleases); the SHA-256 of each is pinned in `bootstrap/seeds.sha256` and checked before the seed runs.
 
 ```
+git clone https://github.com/axxion/siqod.git
+cd siqod
+```
+
+Clone the whole history: the seed may first have to build a few earlier commits, so a ZIP download or a shallow clone (`--depth 1`) can stop with an error. In a shallow clone, `git fetch --unshallow` repairs it. Then run the script for your system:
+
+```
 bootstrap/bootstrap.sh                       # Linux (x86-64, AArch64) and macOS (Apple Silicon): installs bin/siq
 powershell -File bootstrap\bootstrap.ps1     # Windows (x86-64): installs bin\siq.exe
 ```
