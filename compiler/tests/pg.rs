@@ -488,12 +488,15 @@ fn a_real_server_gives_what_the_recordings_have() {
     assert_ne!(o.status, 0);
     assert!(o.stderr.contains("connect: tls Cert("), "{}", o.stderr);
     // Another task cancels a statement that would run for half a minute: 57014, and the connection is good afterwards.
-    let o = common::siq_in(&dir, &["run", "src/cancel.sq", "--", &port]);
-    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
-    assert_text(&o.stdout, "cancelled: server 57014 QueryCanceled
+    // The same over TLS, where the cancel request goes over TLS too.
+    for mode in ["plain", "require"] {
+        let o = common::siq_in(&dir, &["run", "src/cancel.sq", "--", &port, mode]);
+        assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{mode}: {}", o.stdout);
+        assert_text(&o.stdout, "cancelled: server 57014 QueryCanceled
 quick: true
 then Text(\"still here\")
-", "cancel");
+", &format!("cancel, {mode}"));
+    }
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }

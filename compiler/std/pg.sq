@@ -2514,6 +2514,8 @@ priv t:Opt[tls.Conn]
 priv core:Shared[pg.Core]
 priv host:Str
 priv port:Int
+// What TLS checks, for the connection of a `cancel`.
+priv tls:tls.Options
 // Whether it is open, and whether an operation runs (0 or 1).
 priv live:Atomic[Int]
 priv busy:Atomic[Int]
@@ -2534,6 +2536,31 @@ tls.Err.Net(n)=>pg.Err.Net(n)
 _=>pg.Err.Tls(e)
 }
 }
+fn no_tls()->pg.Err{
+pg.Err.Tls(tls.Err.Bad("the server does not speak TLS"))
+}
+// Asks the server on the new connection `sock` for TLS (an SSLRequest) and makes the TLS connection: none when it says that it does not speak TLS. The caller closes the socket after an error.
+fn ask_tls(sock:net.Conn,host:Str,o:tls.Options)->Res[Opt[tls.Conn],pg.Err]!net{
+match sock.write_bytes(pg.ssl_request()){
+ok(_)=>{}
+err(e)=>return err(pg.Err.Net(e))
+}
+let answer=match sock.read_bytes(){
+ok(a)=>a
+err(e)=>return err(pg.Err.Net(e))
+}
+if answer.len()!=1{
+return err(if answer.len()==0{pg.Err.Closed}else{pg.Err.Proto("more than one byte answers the SSLRequest")})
+}
+match answer.byte_at(0){
+83=>match tls.client(sock,host,o){
+ok(x)=>ok(some(x))
+err(e)=>err(pg.from_tls(e))
+}
+78=>ok(none)
+_=>err(pg.Err.Proto("the answer to the SSLRequest is neither S nor N"))
+}
+}
 /// Connects, speaks TLS as `Options.ssl` says, and logs in. Errors of the server are `Err.Server` (`28P01` for a wrong password, `3D000` for a missing database).
 pub fn connect(o:pg.Options)->Res[pg.Conn,pg.Err]!net{
 if o.user==""{
@@ -2552,47 +2579,22 @@ err(e)=>return err(pg.Err.Net(e))
 }
 var t:Opt[tls.Conn]=none
 if o.ssl!=pg.Ssl.Disable{
-match sock.write_bytes(pg.ssl_request()){
-ok(_)=>{}
-err(e)=>{
-sock.close()
-return err(pg.Err.Net(e))
-}
-}
-let answer=match sock.read_bytes(){
-ok(a)=>a
-err(e)=>{
-sock.close()
-return err(pg.Err.Net(e))
-}
-}
-if answer.len()!=1{
-sock.close()
-return err(if answer.len()==0{pg.Err.Closed}else{pg.Err.Proto("more than one byte answers the SSLRequest")})
-}
-let a=answer.byte_at(0)
-if a==83{
-match tls.client(sock,o.host,o.tls){
+match pg.ask_tls(sock,o.host,o.tls){
 ok(x)=>{
-t=some(x)
+t=x
 }
 err(e)=>{
 sock.close()
-return err(pg.from_tls(e))
+return err(e)
 }
 }
-}else if a==78{
-if o.ssl==pg.Ssl.Require{
+if t.is_none()and o.ssl==pg.Ssl.Require{
 sock.close()
-return err(pg.Err.Tls(tls.Err.Bad("the server does not speak TLS")))
-}
-}else{
-sock.close()
-return err(pg.Err.Proto("the answer to the SSLRequest is neither S nor N"))
+return err(pg.no_tls())
 }
 }
 let nonce=if o.nonce.len()>0{o.nonce}else{net.sys_random(18)}
-let c=pg.Conn{c:sock,t:t,core:Shared.new(pg.core(o,nonce)),host:o.host,port:o.port,live:Atomic.new(1),busy:Atomic.new(0)}
+let c=pg.Conn{c:sock,t:t,core:Shared.new(pg.core(o,nonce)),host:o.host,port:o.port,tls:o.tls,live:Atomic.new(1),busy:Atomic.new(0)}
 c.core.lock(|mut k|k.set_tls(t.is_some()))
 match t{
 some(x)=>{
@@ -2973,17 +2975,34 @@ err(e)=>return err(self.lost(e))
 }
 }
 /// Asks the server (on a new connection, as the protocol has it) to cancel the statement this connection is running; call it from another task. The server does not answer; the running statement fails with `57014`.
+/// When this connection is over TLS the new one is too, with the same checks (`Options.tls`), or the request is not sent (an `err`).
 pub fn cancel(self)->Res[(),pg.Err]!net{
 let(pid,key)=self.core.read(|k|k.backend_key())
 let sock=match net.connect_within(self.host,self.port,5000){
 ok(c)=>c.with_timeout(5000)
 err(e)=>return err(pg.Err.Net(e))
 }
-let sent=sock.write_bytes(pg.cancel_request(pid,key))
-sock.close()
-match sent{
+defer sock.close()
+let ask=pg.cancel_request(pid,key)
+if self.t.is_none(){
+return match sock.write_bytes(ask){
 ok(_)=>ok(())
 err(e)=>err(pg.Err.Net(e))
+}
+}
+match pg.ask_tls(sock,self.host,self.tls)?{
+some(x)=>{
+var t=x
+match t.write_bytes(ask){
+ok(_)=>{}
+err(e)=>return err(pg.from_tls(e))
+}
+// The server closes the connection once it has read the request. Closed here before that, with its session tickets not read, the socket would be reset and the request could be lost.
+let _end=t.read_bytes()
+t.close()
+ok(())
+}
+none=>err(pg.no_tls())
 }
 }
 /// Says goodbye (Terminate) and closes the socket, for every handle. An operation of another task that runs is cut off and fails.

@@ -370,6 +370,89 @@ srv.join()
 l.close()
 assert srv_err==""
 }
+// The server's side of a login over TLS without a password: SSLRequest, handshake, startup, backend 77 with the key 00000063.
+fn tls_login(raw:net.Conn,id:tls.Identity)->tls.Conn!net{
+assert raw.read_bytes().unwrap()==pg.ssl_request()
+raw.write_bytes(Bytes.of([83])).unwrap()
+var st=tls.accept(raw,id).unwrap()
+let(head,rest)=read_exact_tls(mut st,Bytes.of([]),4).unwrap()
+let _startup=read_exact_tls(mut st,rest,be(head,0)-4).unwrap()
+let key=Bytes.of([75,0,0,0,12,0,0,0,77,0,0,0,99])
+st.write_bytes(Bytes.join_all([auth(0,[]),key,ready()])).unwrap()
+st
+}
+// What a second connection for `Conn.cancel` brings when the first is over TLS: the result of `cancel`, and what the server saw. The server answers the SSLRequest with `answer` and, for `S`,
+// has the certificate of `other`; the client checks certificates when `verify` is set.
+fn cancel_over_tls(ssl:pg.Ssl,answer:Int,verify:Bool,same:Bool)->(Str,Str)!net!async!rand!time{
+let(cert,key)=tls.self_signed(["localhost"]).unwrap()
+let id=tls.identity(cert,key).unwrap()
+let(cert2,key2)=tls.self_signed(["localhost"]).unwrap()
+let other=if same{id}else{tls.identity(cert2,key2).unwrap()}
+let l=net.listen("127.0.0.1",0).unwrap().with_timeout(5000)
+let port=l.port()
+let out=task.scope(|s|{
+let srv=s.spawn(||{
+var st=tls_login(l.accept().unwrap().with_timeout(5000),id)
+let raw=l.accept().unwrap().with_timeout(5000)
+let first=raw.read_bytes().unwrap()
+if first!=pg.ssl_request(){
+raw.close()
+return"in clear: {pg.hex(first)}"
+}
+raw.write_bytes(Bytes.of([answer])).unwrap()
+let saw=if answer==83{
+match tls.accept(raw,other){
+ok(x)=>{
+var t=x
+match read_exact_tls(mut t,Bytes.of([]),16){
+some((b,rest))=>"over TLS: {pg.hex(b)}{pg.hex(rest)}"
+none=>"nothing over TLS"
+}
+}
+err(_)=>"no handshake"
+}
+}else{
+let more=raw.read_bytes().unwrap_or(Bytes.of([]))
+"after N: {pg.hex(more)}"
+}
+raw.close()
+let _bye=st.read_bytes()
+st.close()
+saw
+})
+var o=pg.options()
+o.host="localhost"
+o.port=port
+o.user="siq"
+o.ssl=ssl
+o.tls.verify=verify
+o.tls.roots=[id.chain[0]]
+o.timeout=5000
+var c=pg.connect(o).unwrap()
+let res=match c.cancel(){
+ok(_)=>"ok"
+err(pg.Err.Tls(tls.Err.Bad(why)))=>why
+err(pg.Err.Tls(tls.Err.Cert(_)))=>"cert"
+err(e)=>"{e}"
+}
+c.close()
+(res,srv.join())
+})
+l.close()
+out
+}
+test"a cancel of a connection over TLS goes over TLS, checked as the connection was, or is not sent"{
+let request="00000010"+"04d2162e"+"0000004d"+"00000063"
+assert cancel_over_tls(pg.Ssl.Require,83,false,true)==("ok","over TLS: {request}")
+assert cancel_over_tls(pg.Ssl.Prefer,83,false,true)==("ok","over TLS: {request}")
+assert cancel_over_tls(pg.Ssl.Require,83,true,true)==("ok","over TLS: {request}")
+// a server that says it does not speak TLS (now): nothing more is sent, with Prefer too
+assert cancel_over_tls(pg.Ssl.Require,78,false,true)==("the server does not speak TLS","after N: ")
+assert cancel_over_tls(pg.Ssl.Prefer,78,false,true)==("the server does not speak TLS","after N: ")
+// another certificate than the trusted one
+let(res,saw)=cancel_over_tls(pg.Ssl.Require,83,true,false)
+assert res=="cert"and not saw.contains("over TLS: ")
+}
 test"pg.connect with channel_binding=Require over plain TCP fails immediately"{
 var o=pg.options()
 o.ssl=pg.Ssl.Disable
