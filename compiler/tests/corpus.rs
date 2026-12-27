@@ -233,7 +233,7 @@ fn llms_text(all: &[Entry]) -> String {
     topics.sort();
     let pin = common::pin_line();
     let mut s = format!(
-        "# Siqod\n\n{pin}\n\n> Siqod is a statically typed systems language that models write: no null, no exceptions, no implicit conversions, effects in signatures, and a compiler that answers every error with a machine-applicable fix. One binary (`siq`) is compiler, linker, formatter, test runner, language server and tool server for agents.\n\nWrite Siqod from the core below; fetch a topic sheet only when the task needs it. Check every program with `siq check --json FILE` and apply `siq fix`.\n\n## Language reference, in layers\n\n- [Core](spec/core.md): the language in about 1,300 tokens; `siq topic` prints it\n- [Full reference](spec/siqod.llms.md): everything in one document; `siq topic full`\n",
+        "# Siqod\n\n{pin}\n\n> Siqod is a statically typed systems language that models write: no null, no exceptions, no implicit conversions, effects in signatures, and a compiler that answers every error with a machine-applicable fix. One binary (`siq`) is compiler, linker, formatter, test runner, language server and tool server for agents.\n\nWrite Siqod from the core below; fetch a topic sheet only when the task needs it. Check every program with `siq check --json FILE` and apply `siq fix`.\n\n## Language reference, in layers\n\n- [Core](spec/core.md): the language in about 1,500 tokens; `siq topic` prints it\n- [Full reference](spec/siqod.llms.md): everything in one document; `siq topic full`\n",
     );
     for t in &topics {
         s.push_str(&format!("- [Topic: {t}](spec/topics/{t}.md): `siq topic {t}`\n"));

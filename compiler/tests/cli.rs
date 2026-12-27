@@ -958,8 +958,8 @@ fn api_of_a_library_module_prints_the_methods_of_its_types() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The public API of a large module is read by a model that pays for each word: every declaration stays, the documentation is cut to its first
-/// sentence, and the last line says how to get the rest. `--full` prints all of it; a short module is printed whole.
+/// The public API of a large module is read by a model that pays for each word: every declaration stays, the documentation is left out,
+/// and the last line says how to get it: one item by name, or `--full` for all of it. A short module is printed whole.
 #[test]
 fn api_of_a_large_module_is_short_and_full_on_request() {
     let dir = scratch("api_short");
@@ -969,7 +969,11 @@ fn api_of_a_large_module_is_short_and_full_on_request() {
     assert!(short.stdout.len() * 10 < full.stdout.len() * 6, "{} of {} bytes", short.stdout.len(), full.stdout.len());
     let decls = |t: &str| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with("//")).collect::<Vec<_>>();
     assert_eq!(decls(&short.stdout), decls(&full.stdout), "a declaration went missing");
-    assert!(short.stdout.trim_end().lines().last().unwrap().contains("--full"), "{}", short.stdout);
+    let last = short.stdout.trim_end().lines().last().unwrap();
+    assert!(last.contains("--full") && last.contains("std.fs.NAME"), "{}", short.stdout);
+    assert!(short.stdout.len() < 6_000 && !short.stdout.contains("///"), "{} bytes", short.stdout.len());
+    let one = siq(&dir, &["api", "std.fs.read_text"]);
+    assert!(one.stdout.contains("///") && one.stdout.contains("NotUtf8"), "{}{}", one.stdout, one.stderr);
     let json = siq(&dir, &["api", "std.json"]);
     assert_eq!(json.stdout, siq(&dir, &["api", "std.json", "--full"]).stdout);
     let _ = std::fs::remove_dir_all(&dir);

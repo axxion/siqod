@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[3]
 # text that contains the fragment is accepted without a verbatim match; its tokens, code spans and code blocks are
 # still checked.
 REWORDED = [
+    ("`siq api std.fs`, `siq api std.Str`, `siq api std.fs.copy` the signatures of a module, a type, one item", "the intro of the reference, the same three commands, saying that one item has its documentation"),
     ("In scope: `print(x)` (any `Show`)", "the same sentence, with `dbg(x)` added after `print`"),
     ("`with v{..}` (trait `Scope`), effect variables", "the same sentence, with the pointer `siq topic scope` added"),
     ("`Other(path, message)`", "topics/files.md says `Other(path, why)`"),

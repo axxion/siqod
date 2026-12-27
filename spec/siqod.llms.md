@@ -1,6 +1,6 @@
 # Siqod reference for code generation
 
-Each `siqod` block compiles. An error's fix is usually exact. `siq topic` prints the core, `siq topic NAME` a sheet (`list`: all), `siq topic full` this; `siq api std.fs`, `siq api std.Str`, `siq api std.fs.copy` the signatures of a module, a type, one item.
+Each `siqod` block compiles. An error's fix is usually exact. `siq topic` prints the core, `siq topic NAME` a sheet (`list`: all), `siq topic full` this; `siq api std.fs.copy` one item with its docs, `siq api std.fs`, `siq api std.Str` a module (a long one: signatures alone), a type.
 
 ## Program
 
@@ -230,7 +230,7 @@ Modules:
 - `std.math`: `PI`, `E`, `clamp`, `sqrt`; `sin`, `vec`, `noise`: `siq topic math`
 - `std.http`: `get(url)`, `post(url,text)`->`Res[http.Response,_]` (`status`, `text()`); `http.listen(host,port)?.serve(|req| http.reply(200,text))`
 
-Window `std.window`, `std.ui` (`!ui`): `siq topic window`; sound (`!audio`): `siq topic audio`; gamepads: `siq topic input`; TCP: `siq topic net`, `netplay`; `sdf surf art asset sprite light plane` (with `atlas`), `tensor`, `des`: `siq topic NAME`. `url base64 hash csv date cli log compress png template crypto tls`: `siq topic text`; `regex`: `siq topic regex`; `siq api std.x` lists any module.
+Window `std.window`, `std.ui` (`!ui`): `siq topic window`; sound (`!audio`): `siq topic audio`; gamepads: `siq topic input`; TCP: `siq topic net`, `netplay`; `sdf surf art asset sprite light plane` (with `atlas`), `tensor`, `des`: `siq topic NAME`. `url base64 hash csv date cli log compress png template crypto tls`: `siq topic text`; `regex`: `siq topic regex`; `siq api std.x` lists any module (`std.x.NAME`: one item with docs).
 Whole examples: `siq topic recipes`.
 
 ## Low level

@@ -1,6 +1,6 @@
 # Siqod core
 
-`siq run f.sq -- args`, `siq check f.sq` (errors carry fixes: `siq fix`). More: `siq topic list` (`collections text regex recipes`), `siq api std.fs`, `siq api std.Str`.
+`siq run f.sq -- args`, `siq check f.sq` (fixes: `siq fix`). More: `siq topic list` (`collections tasks text regex recipes`), `siq api std.fs.read_text` (one item), `std.fs`, `std.Str`.
 
 ```siqod
 @derive(Eq,Show)
@@ -63,3 +63,19 @@ fs.read_text(p) json.parse(s) json.decode[T](s) date.parse(s) (->Res) fs.exists(
 ```
 
 Modules need no `use`: `fs env time math json task net http regex csv date cli`.
+
+`fs.Err`: `NotFound Denied Exists NotUtf8` (path), `Other(path,why)`; `e.kind()` has more. A scope waits for its tasks; `h.join()` gives one's result. Tasks copy outer `var`s: share with `Shared` (`get set update`) or `task.channel()` (`send recv->Opt close`).
+
+```siqod
+let hits=Shared.new(0)
+task.scope(|s|{
+for i in 1..=3{
+s.spawn(||hits.update(_+i))
+}
+})
+match fs.read_text("in.txt"){
+ok(t)=>print("{t} {hits.get()}")
+err(NotFound(_))=>print("none")
+err(e)=>print("{e}")
+}
+```
