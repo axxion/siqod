@@ -1008,6 +1008,176 @@ fn api_of_a_type_name_prints_its_methods() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `siq api` of the one-file program `text`.
+fn api_of_text(name: &str, text: &str) -> String {
+    let dir = scratch(name);
+    std::fs::write(dir.join("m.sq"), text).unwrap();
+    let o = siq(&dir, &["api", "m.sq"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    o.stdout
+}
+
+/// `pub(pkg)` is private to the package: it is no part of the public API, of a file or of a library module.
+#[test]
+fn api_leaves_out_what_is_private_to_the_package() {
+    let out = api_of_text("api_pkg", "pub(pkg) fn inside() -> Int { 1 }
+pub(pkg) struct Hidden {
+    pub x: Int
+}
+impl Hidden {
+    pub fn get(self) -> Int { self.x }
+}
+pub struct S {
+    pub x: Int
+}
+impl S {
+    pub(pkg) fn inner(self) -> Int { 1 }
+    pub fn get(self) -> Int { self.x }
+}
+pub fn outside() -> Int { 2 }
+");
+    assert!(out.contains("pub fn outside") && out.contains("pub fn get"), "{out}");
+    assert!(!out.contains("pub(pkg)") && !out.contains("inside") && !out.contains("Hidden"), "{out}");
+    let dir = scratch("api_pkg_std");
+    let io = siq(&dir, &["api", "std.io", "--full"]);
+    assert!(io.status == 0 && !io.stdout.contains("pub(pkg)"), "{}{}", io.stdout, io.stderr);
+    assert_eq!(siq(&dir, &["api", "std.io.is_fake"]).status, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The prelude is listed whole, not only what the program that asks happens to call.
+#[test]
+fn api_of_the_prelude_lists_its_functions() {
+    let dir = scratch("api_prelude");
+    let o = siq(&dir, &["api", "std.prelude"]);
+    assert!(o.status == 0 && o.stdout.contains("pub fn print") && o.stdout.contains("pub fn gcd("), "{}{}", o.stdout, o.stderr);
+    let one = siq(&dir, &["api", "std.prelude.print"]);
+    assert!(one.status == 0 && one.stdout.contains("pub fn print") && !one.stdout.contains("fn gcd"), "{}{}", one.stdout, one.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `priv` field of the program's own struct is no part of its public API.
+#[test]
+fn api_of_a_file_leaves_out_private_fields() {
+    let out = api_of_text("api_priv", "pub struct A {
+    pub id: Int
+    /// Do not tell.
+    priv token: Str
+}
+pub struct B { pub id: Int, priv key: Str }
+pub struct C {
+    priv all: Int
+}
+");
+    assert!(!out.contains("priv") && !out.contains("token") && !out.contains("key") && !out.contains("tell"), "{out}");
+    assert!(out.matches("pub id: Int").count() == 2 && out.contains("pub struct C\n"), "{out}");
+}
+
+/// A type of the program named like one of an imported module does not take that module's methods.
+#[test]
+fn api_of_a_file_takes_no_impl_of_an_imported_type() {
+    let out = api_of_text("api_collision", "use std.fs
+
+pub struct File {
+    pub id: Int
+}
+impl File {
+    pub fn my_id(self) -> Int { self.id }
+}
+pub trait Tag {}
+impl Tag for fs.File {}
+");
+    assert!(out.contains("fn my_id") && out.contains("impl Tag for fs.File { ... }"), "{out}");
+    assert!(!out.contains("impl fs.File") && !out.contains("is_open"), "{out}");
+}
+
+/// A public trait implemented for a type the file or module does not declare is listed; one for a private type is not.
+#[test]
+fn api_lists_the_impls_of_a_trait_for_other_types() {
+    let out = api_of_text("api_foreign_impl", "pub trait Tag {}
+struct Own {
+    x: Int
+}
+impl Tag for Int {}
+impl Tag for Own {}
+");
+    assert!(out.contains("impl Tag for Int { ... }") && !out.contains("Own"), "{out}");
+    let dir = scratch("api_foreign_std");
+    let o = siq(&dir, &["api", "std.tensor", "--full"]);
+    assert!(o.status == 0 && o.stdout.contains("impl Scalar for Float { ... }"), "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `pub` functions of an `extern` block are part of the public API.
+#[test]
+fn api_lists_the_public_functions_of_an_extern_block() {
+    let out = api_of_text("api_extern", "extern \"c\" {
+    pub fn c_add(a: Int, b: Int) -> Int
+    fn c_hidden(a: Int) -> Int
+}
+");
+    assert!(out.contains("extern \"c\" {\n    pub fn c_add(a: Int, b: Int) -> Int\n}") && !out.contains("c_hidden"), "{out}");
+}
+
+/// A default method of a public trait shows its signature, not its body.
+#[test]
+fn api_leaves_out_the_default_bodies_of_a_trait() {
+    let out = api_of_text("api_default_body", "pub trait Greeter {
+    fn name(self) -> Str
+    fn greet(self) -> Str {
+        let n = self.name()
+        \"hello \" + n
+    }
+}
+");
+    assert!(out.contains("fn name(self) -> Str\n") && out.contains("fn greet(self) -> Str { ... }"), "{out}");
+    assert!(!out.contains("hello"), "{out}");
+}
+
+/// The head of an `impl` ends with its type, and the `impl` of a private trait is private.
+#[test]
+fn api_writes_the_head_of_an_impl_and_leaves_out_private_traits() {
+    let out = api_of_text("api_impl_head", "pub struct Boxed {
+    pub val: Int
+}
+trait Quiet {
+    fn secret(self) -> Int
+}
+pub trait Marker {}
+impl Boxed {
+    // internal note
+    pub fn get(self) -> Int { self.val }
+}
+impl Quiet for Boxed {
+    fn secret(self) -> Int { self.val }
+}
+impl Marker for Boxed {}
+");
+    assert!(out.contains("impl Boxed {\n    pub fn get") && out.contains("impl Marker for Boxed { ... }"), "{out}");
+    assert!(!out.contains("Quiet") && !out.contains("internal note") && !out.contains("Boxed {}"), "{out}");
+}
+
+/// A library that cannot be read is an error of `siq api`, with its exit status.
+#[test]
+fn api_of_an_unreadable_library_fails() {
+    let dir = scratch("api_no_std");
+    let o = siq(&dir, &["api", "std.fs", "--std", "no_such_dir"]);
+    assert!(o.status == 1 && o.stderr.contains("cannot read the library module"), "{} {}{}", o.status, o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A name with a segment too many is no item.
+#[test]
+fn api_refuses_a_segment_after_the_method() {
+    let dir = scratch("api_segments");
+    for name in ["std.fs.File.close.extra", "std.Str.find.extra"] {
+        let o = siq(&dir, &["api", name]);
+        assert!(o.status == 1 && o.stdout.is_empty(), "{name}: {} {}{}", o.status, o.stdout, o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 9.449: the E0405 fix (`mut ` at the call) still applies and the program runs; its record says what the fix lets the function do. 9.448: a
 /// `}` lost in an unindented block gets no patch, not even from `fix --all` (the places that parse again change the program), and the
 /// diagnostic is one record that counts the braces; a surplus `}` is still deleted.

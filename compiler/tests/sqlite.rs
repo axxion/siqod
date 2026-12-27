@@ -1601,3 +1601,60 @@ fn a_write_ahead_log_is_read_as_sqlite_recovers_it() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// A closed `FileDb` answers no read, from its cache or from the file, through any copy; a second `close` does nothing.
+#[test]
+fn a_closed_file_db_answers_nothing() {
+    let dir = common::scratch("sqlite-closed");
+    std::fs::write(
+        dir.join("c.sq"),
+        r#"use std.sqlite
+
+fn said[T](r: Res[T, sqlite.Err]) -> Str {
+    match r {
+        ok(_) => "answered"
+        err(e) => "{e}"
+    }
+}
+
+fn run() -> Res[(), sqlite.Err]!fs!stdio {
+    let db = sqlite.create_rw("t.db", 512)?
+    db.create_table("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+    db.create_index("CREATE INDEX tv ON t(v)")?
+    db.insert("t", [sqlite.Value.Int(1), sqlite.Value.Text("a")])?
+    db.close()?
+
+    var f = sqlite.open_file("t.db")?
+    var copy = f
+    let key = [sqlite.Value.Text("a")]
+    let _ = f.lookup("t", 1)?
+    let _ = f.index_range("tv", key, key)?
+    f.close()?
+    print(said(f.lookup("t", 1)))
+    print(said(copy.lookup("t", 1)))
+    print(said(f.lookup_key("t", key)))
+    print(said(f.scan("t")))
+    print(said(f.scan_with_rowid("t")))
+    print(said(f.scan_each("t", |_row| true)))
+    print(said(f.index_range("tv", key, key)))
+    print(said(f.index_rows("tv", key, key)))
+    print(said(copy.close()))
+    ok(())
+}
+
+fn main() {
+    with fs = fs.memory() {
+        run().unwrap()
+    }
+}
+"#,
+    )
+    .unwrap();
+    let o = common::siq_in(&dir, &["run", "c.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert_eq!(lines.len(), 9, "{}", o.stdout);
+    assert!(lines[..8].iter().all(|l| l.contains("the database is closed")), "{}", o.stdout);
+    assert_eq!(lines[8], "answered");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -597,7 +597,8 @@ err(m)=>err(front.failed(m))
 }
 /// The project of a library module (`std.fs`): a program that imports it.
 pub fn load_module(name:Str,stddir:Str)->Res[Project,front.Failure]!fs{
-let text="use std.{name}\n"
+// (a program takes of the prelude only what it calls; the one that tests it takes it whole)
+let text=if name=="prelude"{stdlink.test_program(name)}else{"use std.{name}\n"}
 let parsed=parser.parse_text(text,0,text.byte_len(),[])
 match lower.check_items(parsed.0.items,text,stddir,parsed.1){
 ok(c)=>ok(Project{ck:c.ck,items:c.items,text:c.combined,user_len:text.byte_len(),source:diag.source("api.sq",text)})
@@ -648,11 +649,15 @@ lo=a.span.lo
 }
 lo
 }
-/// The item's source without its body: attributes (except `@intrinsic` and `@inline`, which say nothing to a caller),
-/// signature, contracts. Library structs hide their private fields.
-fn header(p:Project,item:ast.Item)->Str{
+/// The item's source without bodies: attributes (except `@intrinsic` and `@inline`, which say nothing to a caller), signature, contracts; a default
+/// method of a trait keeps its signature and `\{ ... \}`. Private fields are left out of a library struct, and of every struct for a reader outside
+/// the program (`outside`).
+fn header(p:Project,item:ast.Item,outside:Bool)->Str{
 let src=p.text
 var end=item.span.hi
+// What is left out of the source: (from, to, what stands there), in the order of the text.
+var cuts:List[(Int,Int,Str)]=[]
+var fields=false
 match item.kind{
 Fn(f)=>{
 match f.body{
@@ -660,49 +665,110 @@ some(b)=>end=b.span.lo
 none=>{}
 }
 }
+Trait(t)=>{
+for m in t.items{
+match m.kind{
+Fn(f)=>{
+match f.body{
+some(b)=>cuts.push((b.span.lo,b.span.hi,if src.byte_at(b.span.lo-1)==32{"\{ ... \}"}else{" \{ ... \}"}))
+none=>{}
+}
+}
 _=>{}
 }
-let lo=item_lo(item)
-// Lines holding private fields of a library struct.
-var hidden:List[Int]=[]
-match item.kind{
+}
+}
 Struct(st)=>{
-if item.origin.is_some(){
+if outside or item.origin.is_some(){
 for f in st.fields{
 if f.vis==ast.Vis.Private{
-hidden.push(f.name.span.lo)
+fields=true
+let cut=field_range(src,f)
+cuts.push((cut.0,cut.1,""))
 }
 }
 }
 }
 _=>{}
 }
+var at=item_lo(item)
+var kept:List[Str]=[]
+for cut in cuts{
+kept.push(src.byte_slice(at,cut.0))
+kept.push(cut.2)
+at=cut.1
+}
+kept.push(src.byte_slice(at,end))
 var lines:List[Str]=[]
-var at=lo
-for line in trim_end(src.byte_slice(lo,end)).split("\n"){
-let next=at+line.byte_len()+1
-var private=false
-for h in hidden{
-if h>=at and h<next{
-private=true
-}
-}
-if not private and line.trim()!="@intrinsic"and line.trim()!="@inline"{
+for line in trim_end(Str.join_all(kept)).split("\n"){
+let t=line.trim()
+if t!="@intrinsic"and t!="@inline"and not(fields and t.is_empty()){
 lines.push(trim_end(line))
 }
-at=next
 }
+let text=lines.join("\n")
 // A struct whose fields are all hidden shows as `pub struct Name[T]`.
-if not hidden.is_empty()and lines.len()>=2 and lines[lines.len()-1].trim()=="\}"and trim_end(lines[lines.len()-2]).ends_with("\{"){
-lines.pop()
-let head=lines.pop().unwrap_or("")
-lines.push(trim_end(trim_braces(trim_end(head))))
+if fields and text.ends_with("\}"){
+let open=trim_end(text.byte_slice(0,text.byte_len()-1))
+if open.ends_with("\{"){
+return trim_end(trim_braces(open))
 }
-lines.join("\n")
 }
-fn render(p:Project,item:ast.Item,indent:Str)->Str{
+text
+}
+// The bytes of a private field: its documentation and attributes on the lines before, `priv name: Type`, its comma and a comment after it.
+fn field_range(src:Str,f:ast.Field)->(Int,Int){
+var lo=f.priv_at
+for a in f.attrs{
+if a.span.lo<lo{
+lo=a.span.lo
+}
+}
+loop{
+var start=lo
+while start>0 and src.byte_at(start-1)!=10{
+start-=1
+}
+if start==0 or not src.byte_slice(start,lo).trim().is_empty(){
+break
+}
+var before=start-1
+while before>0 and src.byte_at(before-1)!=10{
+before-=1
+}
+let line=src.byte_slice(before,start).trim()
+if not(line.starts_with("//")or line.starts_with("@")){
+lo=start
+break
+}
+lo=before
+while src.byte_at(lo)==32 or src.byte_at(lo)==9{
+lo+=1
+}
+}
+var hi=f.ty.span.hi
+var next=hi
+while next<src.byte_len()and(src.byte_at(next)==32 or src.byte_at(next)==9){
+next+=1
+}
+if next<src.byte_len()and src.byte_at(next)==44{
+next+=1
+hi=next
+while next<src.byte_len()and(src.byte_at(next)==32 or src.byte_at(next)==9){
+next+=1
+}
+}
+if next+1<src.byte_len()and src.byte_at(next)==47 and src.byte_at(next+1)==47{
+while next<src.byte_len()and src.byte_at(next)!=10{
+next+=1
+}
+hi=next
+}
+(lo,hi)
+}
+fn render(p:Project,item:ast.Item,indent:Str,outside:Bool)->Str{
 var out=doc_text(item.doc,indent)
-for line in header(p,item).split("\n"){
+for line in header(p,item,outside).split("\n"){
 let body=if line.starts_with(indent){line.byte_slice(indent.byte_len(),line.byte_len())}else{line}
 out="{out}{indent}{body}\n"
 }
@@ -780,7 +846,7 @@ Impl(im)=>{
 if type_head(im.target)!=some(ty)and type_full(im.target)!=some(ty){
 continue
 }
-out="{out}{impl_text(p,item,im,only_pub,method)}"
+out="{out}{impl_text(p,item,im,only_pub,method,false)}"
 }
 _=>{}
 }
@@ -788,10 +854,10 @@ _=>{}
 out
 }
 /// One impl: its head and the signatures of its methods (a trait impl is summarized), or nothing.
-fn impl_text(p:Project,item:ast.Item,im:ast.ImplDecl,only_pub:Bool,method:Opt[Str])->Str{
-let open=if im.items.is_empty(){item.span.hi}else{item_start(p,im.items[0])}
+fn impl_text(p:Project,item:ast.Item,im:ast.ImplDecl,only_pub:Bool,method:Opt[Str],outside:Bool)->Str{
+// The head ends with the type: what stands between it and the first method (the brace, comments) is no part of it.
 // (the library's sources are written compactly: `impl From[Int]for Rat` reads `impl From[Int] for Rat`)
-let head=trim_end(trim_braces(trim_end(p.text.byte_slice(item.span.lo,open).trim()))).replace("]for ","] for ")
+let head=p.text.byte_slice(item.span.lo,im.target.span.hi).trim().replace("]for ","] for ")
 var methods:List[ast.Item]=[]
 for m in im.items{
 match m.kind{
@@ -800,7 +866,8 @@ let named=match method{
 some(n)=>f.name.name==n
 none=>true
 }
-if named and(not only_pub or m.vis!=ast.Vis.Private or im.trait_.is_some()){
+let visible=if outside{m.vis==ast.Vis.Pub}else{m.vis!=ast.Vis.Private}
+if named and(not only_pub or visible or im.trait_.is_some()){
 methods.push(m)
 }
 }
@@ -816,7 +883,7 @@ return "{head} \{ ... \}\n"
 }
 var out="{head} \{\n"
 for m in methods{
-out="{out}{render(p,m,"    ")}"
+out="{out}{render(p,m,"    ",outside)}"
 }
 "{out}\}\n"
 }
@@ -930,7 +997,7 @@ return err("no item named `{symbol}`{hint}")
 }
 }
 let item=p.items[at]
-var out=render(p,item,"")
+var out=render(p,item,"",false)
 match item.kind{
 Fn(f)=>{
 var tys:List[Str]=[]
@@ -951,7 +1018,7 @@ TypeAlias(_)=>shown=true
 _=>{}
 }
 if shown and di!=at{
-out="{out}\n{render(p,def,"")}"
+out="{out}\n{render(p,def,"",false)}"
 }
 }
 none=>{}
@@ -974,45 +1041,138 @@ out
 }
 }
 // ------------------------------------------------------------ api
+// What `api` shows is what a reader outside the module (or the program of the file) can name. One rule:
+// a declaration, a method of a plain `impl` and a function of an `extern` block when written `pub` (not `pub(pkg)`); a field unless written
+// `priv`; the methods of a trait with the trait; an `impl` of the module or file itself, and only when the trait and the types of its head are
+// none that the module or file declares without `pub`. A type of a library module lists what the other modules add to it, too.
+// Whether one of `names`, written in `origin` as a trait (`traits`) or as a type, is a declaration of the program that is not `pub`.
+fn withheld(p:Project,origin:Opt[Str],names:List[Str],generics:List[ast.GenericParam],traits:Bool)->Bool{
+for name in names{
+if generics.any(|g|g.name.name==name){
+continue
+}
+let local=match origin{
+some(m)=>"{m}.{name}"
+none=>name
+}
+for item in p.items{
+let is_trait=match item.kind{
+Trait(_)=>true
+_=>false
+}
+match item_name(item){
+some(n)=>{
+if is_trait==traits and item.vis!=ast.Vis.Pub and(n==local or(n==name and(item.origin==origin or name.contains(".")))){
+return true
+}
+}
+none=>{}
+}
+}
+}
+false
+}
+// An `impl` as a reader outside sees it, or nothing.
+fn outer_impl(p:Project,item:ast.Item,im:ast.ImplDecl,method:Opt[Str])->Str{
+var named:List[Str]=[]
+walk_type(im.target,mut named)
+if withheld(p,item.origin,named,im.generics,false){
+return ""
+}
+match im.trait_{
+some(t)=>{
+var traits:List[Str]=[]
+walk_type(t,mut traits)
+// (the first name is the trait, the others are its arguments)
+if withheld(p,item.origin,traits.take(1),im.generics,true)or withheld(p,item.origin,traits.drop(1),im.generics,false){
+return ""
+}
+}
+none=>{}
+}
+impl_text(p,item,im,true,method,true)
+}
+// Whether the `impl` of the module `module` is on the type named `ty` (`fs.File` may be written `File` inside `fs`).
+fn on_type(module:Opt[Str],target:ast.Type,ty:Str)->Bool{
+let full=type_full(target).unwrap_or("")
+if full==ty{
+return true
+}
+match module{
+some(m)=>"{m}.{full}"==ty
+none=>false
+}
+}
+// The `pub` functions of an `extern` block, inside its head; only the one named `only`, when given.
+fn extern_text(p:Project,item:ast.Item,block:ast.ExternBlock,only:Opt[Str])->Str{
+var out=""
+for m in block.items{
+let named=match only{
+some(n)=>item_name(m)==some(n)
+none=>true
+}
+if named and m.vis==ast.Vis.Pub{
+out="{out}{render(p,m,"    ",true)}"
+}
+}
+if out.is_empty(){
+return out
+}
+var open=item.span.lo
+while open<item.span.hi and p.text.byte_at(open)!=123{
+open+=1
+}
+"{doc_text(item.doc,"")}{p.text.byte_slice(item_lo(item),open).trim()} \{\n{out}\}\n"
+}
+// Whether `item`, an `impl`, adds to the type `ty` of the module: written in it, or in another library module that names the type whole.
+fn adds_to(module:Opt[Str],item:ast.Item,target:ast.Type,ty:Str)->Bool{
+if item.origin==module{
+return on_type(module,target,ty)
+}
+match module{
+some(m)=>item.origin.is_some()and m!="core"and type_full(target)==some(if ty.contains("."){ty}else{"{m}.{ty}"})
+none=>false
+}
+}
 /// The public API of the user file, or of a library module (`std.fs`).
 pub fn api(p:Project,module:Opt[Str])->Str{
 var out=""
 var heads:List[Str]=[]
 for item in p.items{
-let wanted=match module{
-none=>item.origin.is_none()
-some(m)=>item.origin==some(m)
-}
-if not wanted or item.vis==ast.Vis.Private{
+if item.origin!=module{
 continue
 }
-var skip=false
+var text=""
 match item.kind{
-Use(_)=>skip=true
-Test(_)=>skip=true
-Impl(_)=>skip=true
-Extern(_)=>skip=true
-_=>{}
-}
-if skip{
-continue
-}
-if not out.is_empty(){
-out="{out}\n"
-}
-out="{out}{render(p,item,"")}"
+Use(_)=>{}
+Test(_)=>{}
+Impl(_)=>{}
+Extern(x)=>text=extern_text(p,item,x,none)
+_=>{
+if item.vis==ast.Vis.Pub{
+text=render(p,item,"",true)
 match item.kind{
 Struct(_)=>heads.push(item_name(item).unwrap_or(""))
 Enum(_)=>heads.push(item_name(item).unwrap_or(""))
 _=>{}
 }
 }
-// Methods: of this module's types, and for `core`, of the built-in types.
+}
+}
+if text.is_empty(){
+continue
+}
+if not out.is_empty(){
+out="{out}\n"
+}
+out="{out}{text}"
+}
+// Methods: first of this module's types (and for `core`, of the built-in types), then what the module adds to other types.
 if module==some("core"){
 for item in p.items{
 match item.kind{
 Impl(im)=>{
-if item.origin==some("core"){
+if item.origin==module{
 match type_head(im.target){
 some(t)=>{
 if not heads.contains(t){
@@ -1028,18 +1188,26 @@ _=>{}
 }
 }
 for t in heads{
-let impls=impls_of(p,t,true,none)
+var impls=""
+for item in p.items{
+match item.kind{
+Impl(im)=>{
+if adds_to(module,item,im.target,t){
+impls="{impls}{outer_impl(p,item,im,none)}"
+}
+}
+_=>{}
+}
+}
 if not impls.is_empty(){
 out="{out}\n{impls}"
 }
 }
-// A module that adds methods to a type it does not define (`impl[T:Send] List[T]`).
-if module.is_some()and module!=some("core"){
 for item in p.items{
 match item.kind{
 Impl(im)=>{
-if item.origin==module and im.trait_.is_none()and not heads.contains(type_full(im.target).unwrap_or("")){
-let text=impl_text(p,item,im,true,none)
+if item.origin==module and not heads.any(|t|on_type(module,im.target,t)){
+let text=outer_impl(p,item,im,none)
 if not text.is_empty(){
 out="{out}\n{text}"
 }
@@ -1048,38 +1216,39 @@ out="{out}\n{text}"
 _=>{}
 }
 }
-}
 out
 }
 /// One item of a library module with its whole documentation (`std.fs.read_text`, `std.fs.File`: the methods too, `std.fs.File.close`; `std.core.Str`
 /// and the other types of the language), or "" when the module has no such public item.
 pub fn api_item(p:Project,module:Str,name:Str)->Str{
-var ty=name
-var method:Opt[Str]=none
-match name.find("."){
-some(_)=>{
 let parts=name.split(".")
-ty=parts[0]
-method=some(parts[1])
+if parts.len()>2{
+return ""
 }
-none=>{}
-}
+let ty=parts[0]
+let method:Opt[Str]=if parts.len()>1{some(parts[1])}else{none}
 var out=""
-if method.is_none(){
+var impls=""
 for item in p.items{
-let named=item_name(item).unwrap_or("")
-if item.origin==some(module)and item.vis!=ast.Vis.Private and(named==ty or named=="{module}.{ty}"){
 match item.kind{
-Impl(_)=>{}
+Impl(im)=>{
+if adds_to(some(module),item,im.target,ty)or(item.origin==some(module)and on_type(none,im.target,"{module}.{ty}")){
+impls="{impls}{outer_impl(p,item,im,method)}"
+}
+}
+Extern(x)=>{
+if method.is_none()and item.origin==some(module){
+out="{out}{extern_text(p,item,x,some(ty))}"
+}
+}
 Use(_)=>{}
-_=>out="{out}{render(p,item,"")}"
+_=>{
+let named=item_name(item).unwrap_or("")
+if method.is_none()and item.origin==some(module)and item.vis==ast.Vis.Pub and(named==ty or named=="{module}.{ty}"){
+out="{out}{render(p,item,"",true)}"
 }
 }
 }
-}
-var impls=impls_of(p,ty,true,method)
-if impls.is_empty(){
-impls=impls_of(p,"{module}.{ty}",true,method)
 }
 if out.is_empty()or impls.is_empty(){"{out}{impls}"}else{"{out}\n{impls}"}
 }
