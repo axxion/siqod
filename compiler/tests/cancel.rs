@@ -157,6 +157,29 @@ fn a_cancel_ends_a_function_with_mut_parameters() {
     on_both("mut_params");
 }
 
+/// A task whose step was running when it was cancelled joined a task it had started, which was cancelled with it, and the program ended with `a task that was cancelled
+/// was joined`: seen when the deadline of `with_deadline` fell while the task in it collected the parts of a `par_reduce` on 24 threads. Here the task cancels itself.
+#[test]
+fn a_cancelled_task_ends_where_it_joins_a_task_cancelled_with_it() {
+    on_both("own_children");
+}
+
+/// The same found by threads: 400 deadlines of 0 to 3 ms over a `par_reduce`. Before the fix every run of the program ended with the trap.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn a_deadline_may_fall_while_the_parts_of_a_reduction_are_joined() {
+    let exe = common::build_exe("deadline_parts", &program("deadline_parts"), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    for threads in ["2", "4", "24"] {
+        for _ in 0..5 {
+            let mut c = Command::new(&exe);
+            c.env("SIQ_THREADS", threads);
+            let o = common::run_limited(c, 120);
+            assert_eq!((o.status, lf(&o.stdout).as_str(), o.stderr.as_str()), (0, "cut true\n", ""), "{threads} threads");
+        }
+    }
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}
+
 /// The interpreter and the native program, with and without the optimizer, print what `expected/NAME.txt` holds; the native one leaks nothing.
 fn on_both(name: &str) {
     let want = expected(name);
