@@ -119,7 +119,8 @@ def left_out(text, binary):
         if test in failed:
             continue
         for line in re.split(r"^(?:successes|failures):$", printed, flags=re.M)[0].splitlines():
-            line = line.strip()
+            # (without the scratch directory of the test: one reason is one line of the summary)
+            line = re.sub(r"\S*[/\\]siqod-\S+", "(scratch)", line.strip())
             if LEFT_OUT.search(line):
                 tests = said.setdefault(line, [])
                 if binary + "::" + test not in tests:
