@@ -793,6 +793,81 @@ fn sim_failure_hints_clean_and_real_fs_hints_fs_memory() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
+/// The note of a failed `--sim` test names what the seed did in that run, on the interpreter and natively alike: `@sim(clean)` is advised
+/// only when a fault fired, latency and the order of tasks are named as what `clean` does not turn off, and a failure with neither has none.
+#[test]
+fn sim_failure_notes_name_what_the_seed_did() {
+    let src = r#"use std.fs
+use std.task
+use std.time
+
+test "plain" {
+    assert 1 == 2
+}
+
+test "latency" {
+    with time = time.fixed(1000) {
+        task.sleep(25)
+        assert time.unix_millis() == 1025
+    }
+}
+
+@sim(clean)
+test "clean latency" {
+    with time = time.fixed(1000) {
+        task.sleep(25)
+        assert time.unix_millis() == 1025
+    }
+}
+
+test "fault" {
+    with fs = fs.memory() {
+        for i in 0..200 {
+            fs.write_text("a", "x").unwrap()
+        }
+    }
+}
+
+test "order" {
+    let log: Shared[List[Int]] = Shared.new([])
+    task.scope(|s| {
+        let a = s.spawn(|| log.update(|l| {
+            var x = l
+            x.push(1)
+            x
+        }))
+        let b = s.spawn(|| log.update(|l| {
+            var x = l
+            x.push(2)
+            x
+        }))
+        a.join()
+        b.join()
+    })
+    assert log.get().len() == 3
+}
+"#;
+    let dir = common::program("sim_notes.sq", src);
+    let fault = "note: the seed injected a fault; if this test expects none, mark it `@sim(clean)`";
+    let late = "note: the seed added latency to `task.sleep`; `@sim(clean)` does not turn that off";
+    let order = "note: the seed chose the order of tasks; `@sim(clean)` does not turn that off";
+    for native in [false, true] {
+        for (test, notes) in [("plain", vec![]), ("latency", vec![late]), ("clean latency", vec![late]), ("fault", vec![fault]), ("order", vec![order])] {
+            let mut args = vec!["--filter", test, "--seed", "1"];
+            if native {
+                args.push("--native");
+            }
+            // "latency" is also a part of the name of "clean latency": both fail the same way, with the one note each.
+            let o = sim(&dir, "sim_notes.sq", &args);
+            assert_eq!(o.status, 1, "{test} {native}: {}{}", o.stdout, o.stderr);
+            let got: Vec<&str> = o.stdout.lines().map(str::trim).filter(|l| l.starts_with("note: the seed")).collect();
+            let want = if test == "latency" { vec![late, late] } else { notes };
+            assert_eq!(got, want, "{test} {native}: {}", o.stdout);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- 9.664: `--sim-race` also switches between the `Shared` and `Atomic` operations of the program; the lock order of `siq test` ----
 
 /// A get and a set of one task with another task between them: `--sim` passes 100 seeds, `--sim-race` finds every lost update of
