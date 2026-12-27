@@ -42,3 +42,19 @@ fn the_system_tells_a_watcher_what_changed_and_when() {
     println!("{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Inside `with fs = fs.memory()` the system is not asked: it reports on its own disk. A notifier opened there is not active, a watcher there polls the replacement, and one that was
+/// opened before the block says nothing in it and goes on after it.
+#[test]
+fn a_replaced_disk_has_no_notices() {
+    let src = "use std.asset_fs\nuse std.fs\nuse std.time\n\nfn main() {\n    let _d = fs.create_dir(\"real\")\n    var outer = asset_fs.Notifier.open([(\"real\", false)], [])\n    print(\"outer {outer.active()}\")\n    let _w = fs.write_text(\"real/a.txt\", \"one\")\n    time.sleep(time.Duration.from_millis(200))\n    with fs = fs.memory() {\n        print(\"there {fs.exists(\"real\")}\")\n        var n = asset_fs.Notifier.open([(\"real\", false)], [])\n        print(\"inner {n.active()} {n.fired()} {outer.fired()}\")\n        n.close()\n        let _a = fs.write_text(\"real/a.txt\", \"one\")\n        var w = asset_fs.Watcher.new(0).with_deep(true).with_notify(true).watch(\"a\", \"real/a.txt\")\n        w.prime()\n        let _b = fs.write_text(\"real/a.txt\", \"two\")\n        print(\"watcher {w.notifying()} {w.poll(0)} {w.poll(1)}\")\n        w.close()\n    }\n    print(\"after {outer.active()} {outer.fired()}\")\n    outer.close()\n}\n";
+    let dir = common::program("p.sq", src);
+    let exe = dir.join(if cfg!(windows) { "p.exe" } else { "p" });
+    let o = common::siq_in(&dir, &["build", "p.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let ran = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
+    let out = common::text(&ran.stdout);
+    assert_eq!(ran.status.code(), Some(0), "{out}{}", String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(out, "outer true\nthere false\ninner false false false\nwatcher false [\"a\"] []\nafter true true\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

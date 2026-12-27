@@ -68,6 +68,8 @@ raw:Map[Str,Bool]
 // What a function value of the program, and a method it gives to a trait of the library, may perform by a primitive that no replacement answers (`raw_values`).
 of_values:List[Str]
 of_methods:List[Str]
+// The same for the methods the library gives to its own traits, together.
+of_impls:List[Str]
 }
 
 fn known_eff(x:Str)->Bool{
@@ -173,7 +175,8 @@ none
 
 // --- Lazy on-demand bypass, raw-primitive, and escape analysis ---
 // The effects of the handlers (`fs`, `net`, ...) that the library function `key` reaches by a primitive without a look at the replacement of that effect
-// (`sys_fake`, `faked`, ...): the least fixed point over the library functions it leads to, remembered for all of them.
+// (`sys_fake`, `faked`, ...): the least fixed point over the library functions it leads to, remembered for all of them. A primitive is an intrinsic with the effect, a
+// function of the page (`extern "host"`), and, in a module that stands for its calls into the system (`owned_effect`: `tz`, `mmap`, `asset_fs`, `steam`), each such call.
 fn fn_bypass(prog:core_ir.CoreProgram,mut memo:Memo,key:Str)->List[Str]{
 match memo.bypass.get(key){
 some(v)=>return v
@@ -193,7 +196,7 @@ var calls:List[Str]=[]
 match memo.bypass.get(keys[at]){
 some(v)=>dir=v
 none=>match memo.fn_idx.get(keys[at]){
-some(i)=>if prog.fns[i].is_lib{ collect_bypass_edges(prog,prog.fns[i].body,memo.hmods,mut dir,mut seen,mut calls) }
+some(i)=>if prog.fns[i].is_lib{ collect_bypass_edges(prog,prog.fns[i].body,prog.fns[i].owned_eff,memo.hmods,mut dir,mut seen,mut calls) }
 none=>{}
 }
 }
@@ -231,25 +234,25 @@ for i in 0..keys.len(){ let _=memo.bypass.insert(keys[i],result[i]) }
 result[0]
 }
 
-fn collect_bypass_edges(prog:core_ir.CoreProgram,e:core_ir.CoreExpr,hmods:List[Str],mut dir:List[Str],mut seen:List[Str],mut edges:List[Str]){
+fn collect_bypass_edges(prog:core_ir.CoreProgram,e:core_ir.CoreExpr,owned:Str,hmods:List[Str],mut dir:List[Str],mut seen:List[Str],mut edges:List[Str]){
 match e.kind{
 CLit|CVar{..}=>{}
-CFnRef{target,..}=>target_bypass_edge(prog,target,hmods,mut dir,mut seen,mut edges)
-CLet{init,..}=>collect_bypass_edges(prog,init,hmods,mut dir,mut seen,mut edges)
-CSeq{items,..}=>{ for it in items{ collect_bypass_edges(prog,it,hmods,mut dir,mut seen,mut edges) } }
+CFnRef{target,..}=>target_bypass_edge(prog,target,owned,hmods,mut dir,mut seen,mut edges)
+CLet{init,..}=>collect_bypass_edges(prog,init,owned,hmods,mut dir,mut seen,mut edges)
+CSeq{items,..}=>{ for it in items{ collect_bypass_edges(prog,it,owned,hmods,mut dir,mut seen,mut edges) } }
 CCall{target,args,..}=>{
-target_bypass_edge(prog,target,hmods,mut dir,mut seen,mut edges)
-for a in args{ collect_bypass_edges(prog,a,hmods,mut dir,mut seen,mut edges) }
+target_bypass_edge(prog,target,owned,hmods,mut dir,mut seen,mut edges)
+for a in args{ collect_bypass_edges(prog,a,owned,hmods,mut dir,mut seen,mut edges) }
 }
-CClosure{body,..}|CUnsafe{body}|CComptime{body}=>collect_bypass_edges(prog,body,hmods,mut dir,mut seen,mut edges)
+CClosure{body,..}|CUnsafe{body}|CComptime{body}=>collect_bypass_edges(prog,body,owned,hmods,mut dir,mut seen,mut edges)
 CWith{setup,body,..}=>{
-collect_bypass_edges(prog,setup,hmods,mut dir,mut seen,mut edges)
-collect_bypass_edges(prog,body,hmods,mut dir,mut seen,mut edges)
+collect_bypass_edges(prog,setup,owned,hmods,mut dir,mut seen,mut edges)
+collect_bypass_edges(prog,body,owned,hmods,mut dir,mut seen,mut edges)
 }
 }
 }
 
-fn target_bypass_edge(prog:core_ir.CoreProgram,t:core_ir.CallTarget,hmods:List[Str],mut dir:List[Str],mut seen:List[Str],mut edges:List[Str]){
+fn target_bypass_edge(prog:core_ir.CoreProgram,t:core_ir.CallTarget,owned:Str,hmods:List[Str],mut dir:List[Str],mut seen:List[Str],mut edges:List[Str]){
 match t{
 CFn(id)=>{
 let info=prog.fn_targets[id]
@@ -257,19 +260,33 @@ let m=info.origin.unwrap_or("")
 let short=info.name.split(".").last().unwrap_or("")
 if hmods.contains(m)and(short=="sys_fake"or short=="faked"or short=="is_fake"or short=="fake_text"){
 if not seen.contains(m){ seen.push(m) }
+}else if info.is_extern{
+bypass_owned(owned,hmods,mut dir)
+}else if info.is_host{
+bypass_owned(if info.name.starts_with("audio_"){"audio"}else{"web"},hmods,mut dir)
 }else if info.is_intrinsic{
 for eff in info.declared{ if hmods.contains(eff)and not dir.contains(eff){ dir.push(eff) } }
 }else if info.pkg=="std"{
+if info.declared.contains("ffi"){ bypass_owned(owned,hmods,mut dir) }
 if not edges.contains(info.key){ edges.push(info.key) }
 }
 }
 CImplMethod(id)=>{
 let info=prog.impl_targets[id]
-if info.pkg=="std"and not edges.contains(info.key){ edges.push(info.key) }
+if info.pkg=="std"{
+if info.declared.contains("ffi"){ bypass_owned(owned,hmods,mut dir) }
+if not edges.contains(info.key){ edges.push(info.key) }
 }
-CFnVal{callee,..}=>collect_bypass_edges(prog,callee,hmods,mut dir,mut seen,mut edges)
+}
+CFnVal{callee,..}=>collect_bypass_edges(prog,callee,owned,hmods,mut dir,mut seen,mut edges)
+// (which impl runs is told from the types at the call that a block is around: `unanswered`)
 CTraitMethod(_)|CBuiltin{..}|CInvariant{..}=>{}
 }
+}
+
+// A call into the system stands for the effect `eff` ("": none); no replacement answers it.
+fn bypass_owned(eff:Str,hmods:List[Str],mut dir:List[Str]){
+if hmods.contains(eff)and not dir.contains(eff){ dir.push(eff) }
 }
 
 // Whether the function `key` of the program reaches a primitive that no replacement answers, through its own body or the functions it calls. One search with a
@@ -332,7 +349,7 @@ if hits{ return }
 } }
 CCall{target,args,..}=>{
 target_raw_edge(prog,mut memo,target,mut callees,mut hits)
-if not unanswered(prog,memo,target,args).is_empty(){ hits=true }
+if not unanswered(prog,mut memo,target,args).is_empty(){ hits=true }
 if hits{ return }
 for a in args{
 collect_raw_edges(prog,mut memo,a,mut callees,mut hits)
@@ -465,11 +482,22 @@ some(r)=>r
 none=>break
 }
 for x in every(root){
+var given:List[types.Ty]=[]
 let target=match x.kind{
-CCall{target,..}=>target
-CFnRef{target,..}=>target
+CCall{target,args,..}=>{
+given=args.map(|a|a.ty)
+target
+}
+CFnRef{target,..}=>{
+match x.ty{
+TFn(ps,_,_)=>given=ps
+_=>{}
+}
+target
+}
 _=>continue
 }
+for e in impl_effects(prog,mut memo,target,given){ let _=out.insert(e) }
 var runs:List[(Str,Bool)]=[]
 match target{
 CFn(id)=>{
@@ -510,15 +538,43 @@ carried(prog,r,mut out)
 }
 TTuple(xs)=>for x in xs{ carried(prog,x,mut out) }
 TBuiltin(_,xs)=>for x in xs{ carried(prog,x,mut out) }
-TDyn(_)|TParam(_)=>{ let _=out.insert("own") }
+TDyn(_)|TParam(_)=>{
+let _=out.insert("own")
+let _=out.insert("dyn")
+}
 _=>{}
 }
 }
 
+// What the function of the library `target`, given values of the types `given`, performs through a method that the library gives to a trait of its own for one of those types, by a
+// primitive that no replacement answers (`steam.Net[steam.Api]` sends through the system's library, `steam.Net[steam.User]` does not).
+fn impl_effects(prog:core_ir.CoreProgram,mut memo:Memo,target:core_ir.CallTarget,given:List[types.Ty])->List[Str]{
+if memo.of_impls.is_empty()or library_key(prog,target)==""{ return [] }
+var held:Set[Str]=Set.new()
+for t in given{ carried(prog,t,mut held) }
+var found:List[Str]=[]
+if held.contains("dyn"){ found=memo.of_impls }
+else{
+for h in held.to_list(){
+match h.strip_prefix("impl:"){
+some(key)=>found=found+fn_bypass(prog,mut memo,key)
+none=>{}
+}
+}
+}
+let performed=manifest.expand_effects(match target{
+CFn(id)=>prog.fn_targets[id].declared
+CImplMethod(id)=>prog.impl_targets[id].declared
+_=>[]
+})
+memo.hmods.filter(|e|found.contains(e)and performed.contains(e))
+}
+
 // The effects of a call that no `with` block answers because a function value may run in it: the one it calls, one it hands on, or one inside what it hands to a function of the library
-// (a function of the program is judged by its own body).
-fn unanswered(prog:core_ir.CoreProgram,memo:Memo,target:core_ir.CallTarget,args:List[core_ir.CoreExpr])->List[Str]{
-if memo.of_values.is_empty()and memo.of_methods.is_empty(){ return [] }
+// (a function of the program is judged by its own body). A method that the library gives to a trait of its own runs in the same way when a function of the library is given a value of
+// its type (`impl_effects`).
+fn unanswered(prog:core_ir.CoreProgram,mut memo:Memo,target:core_ir.CallTarget,args:List[core_ir.CoreExpr])->List[Str]{
+if memo.of_values.is_empty()and memo.of_methods.is_empty()and memo.of_impls.is_empty(){ return [] }
 var plain:List[Str]=[]
 var held:Set[Str]=Set.new()
 let library=library_key(prog,target)!=""
@@ -543,7 +599,12 @@ CFn(id)=>prog.fn_targets[id].declared
 CImplMethod(id)=>prog.impl_targets[id].declared
 _=>[]
 })
-memo.hmods.filter(|e|(memo.of_values.contains(e)and(direct.contains(e)or(inside.contains(e)and performed.contains(e))))or(held.contains("own")and memo.of_methods.contains(e)and performed.contains(e)))
+let impls=impl_effects(prog,mut memo,target,args.filter(|a|match a.kind{
+CClosure{..}=>false
+_=>true
+}).map(|a|a.ty))
+let (values,methods)=(memo.of_values,memo.of_methods)
+memo.hmods.filter(|e|(values.contains(e)and(direct.contains(e)or(inside.contains(e)and performed.contains(e))))or(held.contains("own")and methods.contains(e)and performed.contains(e))or impls.contains(e))
 }
 
 // Whether a call through a trait may run a function that reaches a primitive which the replacement does not answer.
@@ -2099,7 +2160,7 @@ CSeq{items,..}=>{ for it in items{ self.walk_expr(it,false) } }
 CCall{target,args,mut_args,explicit}=>{
 // What a function value that runs in this call may do on the real system: no block around it answers that.
 if not self.handled.is_empty()and not self.is_lib{
-for x in unanswered(self.prog,self.memo,target,args){
+for x in unanswered(self.prog,mut self.memo,target,args){
 if self.handled.contains(x){ self.facts.sites.push((x,e.span)) }
 }
 }
@@ -2350,8 +2411,12 @@ bypass:Map.new(),
 raw:Map.new(),
 of_values:[],
 of_methods:[],
+of_impls:[],
 }
 if has_withs{
+for key in prog.library_impls{
+for e in fn_bypass(prog,mut memo,key){ if not memo.of_impls.contains(e){ memo.of_impls.push(e) } }
+}
 let found_raw=raw_values(prog,mut memo)
 memo.of_values=found_raw.0
 memo.of_methods=found_raw.1

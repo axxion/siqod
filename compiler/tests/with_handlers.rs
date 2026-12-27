@@ -215,6 +215,55 @@ fn a_raw_primitive_is_not_answered_by_the_fake() {
     assert_eq!(effects(&dir, "p.sq", src).trim(), "main: none");
 }
 
+/// The library modules that call the system themselves and stand for it with one effect (`tz`, `mmap`, `asset_fs`: `!fs`; `steam`: `!net`): a call of theirs that reaches the system
+/// inside `with fs = fs.memory()` or `with net = net.fake(..)` is the program's effect, through a function, a method, a private function and an impl of a trait; what asks for the
+/// replacement first, and what is answered by it, is not.
+#[test]
+fn a_library_module_that_calls_the_system_is_not_answered_by_the_fake() {
+    let dir = common::scratch("with-owned");
+    let fs = |uses: &str, body: &str| format!("use std.fs\n{uses}fn main() {{\n  with fs = fs.memory() {{\n{body}  }}\n}}\n");
+    let net = |uses: &str, head: &str, body: &str| format!("use std.net\nuse std.steam\n{uses}{head}fn main() {{\n  with net = net.fake([]) {{\n{body}  }}\n}}\n");
+    let notifier = "var n = asset_fs.Notifier.open([(\"d\", false)], [])\n";
+    let cases = [
+        // the zone of a Windows machine is asked of the system
+        (fs("use std.tz\n", "    let _z = tz.local()\n"), "main: env fs"),
+        // giving back what the system gave (a file that `fs.memory()` answered is read into memory: the checker does not know)
+        (fs("use std.mmap\n", "    match mmap.map(\"x\") {\n      ok(m) => m.close()\n      err(_) => {}\n    }\n"), "main: fs"),
+        (fs("use std.asset_fs\n", &format!("    {notifier}    n.close()\n")), "main: fs"),
+        (net("", "", "    match steam.open() {\n      ok(a) => a.shutdown()\n      err(_) => {}\n    }\n"), "main: net"),
+        // the impl of a trait of the library, called by the library
+        (net("", "pub fn go(a: steam.Api) !net {\n  with net = net.fake([]) {\n    var n = steam.net(a, 0)\n    n.send_to(steam.addr(5, 0), \"x\".to_bytes())\n  }\n}\n", "    match steam.open() {\n      ok(a) => go(a)\n      err(_) => {}\n    }\n"), "main: net"),
+        // which impl it is is not known: any may run
+        (net("", "pub fn go[B: Backend](b: B) !net {\n  with net = net.fake([]) {\n    var n = steam.net(b, 0)\n    n.send_to(steam.addr(5, 0), \"x\".to_bytes())\n  }\n}\n", "    go(steam.fake().user(1))\n"), "main: net"),
+        // the impl that runs is one that reaches no system
+        (net("", "", "    var n = steam.net(steam.fake().user(1), 0)\n    n.send_to(steam.addr(5, 0), \"x\".to_bytes())\n"), "main: none"),
+        // asked first, or answered by the replacement
+        (fs("use std.mmap\n", "    let _m = mmap.map(\"x\")\n"), "main: none"),
+        (fs("use std.tz\n", "    let _z = tz.local_with(none, \"/etc/localtime\", \"/etc/timezone\", [])\n"), "main: none"),
+        (fs("use std.asset_fs\n", &format!("    {notifier}    print(\"{{n.active()}} {{n.fired()}}\")\n")), "main: stdio"),
+        (fs("use std.asset_fs\n", "    var w = asset_fs.Watcher.new(0).with_notify(true).watch(\"a\", \"a.txt\")\n    w.prime()\n    print(\"{w.poll(0)} {w.notifying()}\")\n"), "main: stdio"),
+    ];
+    for (src, want) in &cases {
+        assert_eq!(effects(&dir, "p.sq", src).trim(), *want, "{src}");
+    }
+    // The declaration of a function that reaches the system only inside a block is not called unneeded: by a call, a closure and a function value.
+    let go = |head: &str, body: &str| format!("use std.net\nuse std.steam\n{head}pub fn go(a: steam.Api) !net {{\n  with net = net.fake([]) {{\n    var n = steam.net(a, 0)\n{body}  }}\n}}\nfn main() {{}}\n");
+    let made = "fn mk(n: steam.Net[steam.Api]) -> || -> () !net {\n  || {\n    var m = n\n    m.send_to(steam.addr(5, 0), \"x\".to_bytes())\n  }\n}\n";
+    let asked = "fn ask(n: steam.Net[steam.Api]) -> Int !net {\n  n.now()\n}\nfn pick() -> |steam.Net[steam.Api]| -> Int !net {\n  ask\n}\n";
+    for src in [go("", "    n.send_to(steam.addr(5, 0), \"x\".to_bytes())\n"), go(made, "    let f = mk(n)\n    f()\n"), go(asked, "    let f = pick()\n    let _t = f(n)\n    n.send_to(steam.addr(5, 0), \"x\".to_bytes())\n")] {
+        std::fs::write(dir.join("q.sq"), &src).unwrap();
+        let o = common::siq_in(&dir, &["check", "q.sq"]);
+        assert_eq!(o.status, 0, "{}{}\n{src}", o.stdout, o.stderr);
+        assert!(!o.stderr.contains("W0006") && !o.stdout.contains("W0006"), "{}{}\n{src}", o.stdout, o.stderr);
+    }
+    // The ceiling follows.
+    let f = dir.join("p.sq");
+    std::fs::write(&f, &cases[0].0).unwrap();
+    let o = common::siq_in(&dir, &["run", f.to_str().unwrap(), "--ceiling", "stdio,env"]);
+    assert_eq!(o.status, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.starts_with("refused (effects)") && o.stderr.contains("`!fs`"), "{}", o.stderr);
+}
+
 /// A dependency cannot take the name of a library module (the origin of its items would then be read as the library's).
 #[test]
 fn a_dependency_cannot_be_called_like_a_library_module() {
