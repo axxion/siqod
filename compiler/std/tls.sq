@@ -147,8 +147,13 @@ impl tls.Conn{
 fn handshake(self)->Res[(),tls.Err]!net{
 loop{
 tls.flush(self.c,self.k)?
-if self.k.s.read(|v|v.state==tls.CONNECTED){
+let(done,ended)=self.k.s.read(|v|(v.state==tls.CONNECTED,v.ended))
+if done{
 return ok(())
+}
+// The peer ended the connection before the handshake was done: no connection.
+if ended{
+return err(tls.Err.Alert(0))
 }
 let data=self.c.read_bytes()?
 if data.is_empty(){
@@ -2130,6 +2135,8 @@ pub app:List[Bytes]
 pub closed:Bool
 // Whether the transport closed without a close_notify.
 cut:Bool
+// Whether the peer's close_notify came: nothing after it is read (RFC 9846 6.1).
+ended:Bool
 // Whether our close_notify was sealed.
 bye:Bool
 // Records sent under one key before a KeyUpdate (0: the cipher's limit), the KeyUpdates sent, and whether the limit was reached where none can be sent (a close_notify went out, nothing more is sent).
@@ -2191,7 +2198,7 @@ pub protocol:Str
 fn blank_session(server:Bool,state:Int,random:Bytes)->tls.Session{
 let none_key=crypto.aead(crypto.Cipher.ChaCha20Poly1305,Bytes.of([0]*32))
 let empty=Bytes.of([])
-tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,cut:false,bye:false,record_limit:0,epoch:0,exhausted:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],x_pub:empty,p_key:empty,group:0,sent:[],pq:0,kem_seed:tls.kem_seed_of(random),kem_dk:empty,hrr_group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,exporter:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
+tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,cut:false,ended:false,bye:false,record_limit:0,epoch:0,exhausted:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],x_pub:empty,p_key:empty,group:0,sent:[],pq:0,kem_seed:tls.kem_seed_of(random),kem_dk:empty,hrr_group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,exporter:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
 }
 // A client session for `host`: `secret` gives the random (32 bytes), the X25519 key (32) and, when there are 128 bytes of it, the seeds of the ML-KEM key (64: not derivable from
 // the X25519 key); `session` the legacy session id; its ClientHello is in `out`. The hybrid group is offered first (`start_client_with` can switch it off or require it).
@@ -2535,6 +2542,10 @@ fn process(mut self)->Res[(),tls.Err]{
 if self.state<0{
 return err(tls.Err.Bad("the connection failed before"))
 }
+if self.ended{
+self.inbuf=Bytes.of([])
+return ok(())
+}
 var at=0
 let n=self.inbuf.len()
 while n-at>=5{
@@ -2552,7 +2563,8 @@ break
 let head=self.inbuf[at..at+5]
 let body=self.inbuf[at+5..at+5+len]
 at+=5+len
-if kind==tls.CCS and self.state!=tls.CONNECTED and body==Bytes.of([1]){
+// A change cipher spec is skipped from the first ClientHello to the peer's Finished (RFC 8446 5): not by a server that has no ClientHello yet.
+if kind==tls.CCS and self.state!=tls.CONNECTED and self.state!=10 and body==Bytes.of([1]){
 continue
 }
 var inner_kind=kind
@@ -2596,6 +2608,9 @@ return self.bad(50,"an alert of {data.len()} bytes")
 }
 if data[1]==0{
 self.closed=true
+self.ended=true
+self.inbuf=Bytes.of([])
+return ok(())
 }else if data[1]==90{
 // user_canceled: no error; the peer's close_notify follows (RFC 9846 6.1).
 }else{
@@ -2607,6 +2622,10 @@ return err(tls.Err.Alert(data[1]))
 23=>{
 if self.state!=tls.CONNECTED{
 return self.bad(10,"application data before the handshake")
+}
+// RFC 8446 5.1: no other record between the parts of a handshake message.
+if not self.hsbuf.is_empty(){
+return self.bad(10,"application data inside a handshake message")
 }
 if not data.is_empty(){
 self.app.push(data)
@@ -2639,14 +2658,14 @@ let msg=self.hsbuf[0..4+len]
 self.hsbuf=self.hsbuf[4+len..n]
 let kind=msg[0]
 let body=msg[4..4+len]
-let before=self.reading
+let before=self.read_iv
 if self.server{
 self.server_message(kind,body,msg)?
 }else{
 self.client_message(kind,body,msg)?
 }
-// A change of keys may not split a message.
-if self.reading!=before and not self.hsbuf.is_empty(){
+// A message that changes the keys (a hello, a Finished, a KeyUpdate) ends its record: what follows it there is not under the new key (RFC 8446 5.1).
+if self.read_iv!=before and not self.hsbuf.is_empty(){
 return self.bad(10,"a handshake message across a change of keys")
 }
 }
@@ -2680,6 +2699,10 @@ self.state=2
 ok(())
 }
 (2,13)=>{
+// One at most (RFC 8446 4.3.2).
+if self.asked{
+return self.bad(10,"a second CertificateRequest")
+}
 var r=tls.reader(body)
 let context=r.vec(1)
 let exts=tls.extensions(r.vec(2))
@@ -2852,7 +2875,10 @@ if not sr.done(){
 return self.bad(50,"the key_share of a HelloRetryRequest")
 }
 // HelloRetryRequest: the group must be one the client listed and has not sent a share for (RFC 8446 4.2.8); hash the first hello into a message_hash, send the share of that group alone.
-if self.retried or not tls.groups_of(self.pq).contains(group)or self.offered(group){
+if self.retried{
+return self.bad(10,"a second HelloRetryRequest")
+}
+if not tls.groups_of(self.pq).contains(group)or self.offered(group){
 return self.bad(47,"a HelloRetryRequest for group {group}")
 }
 // The cookie is sent back as it came, its length in front: a vector that is not empty (RFC 8446 4.2.2).

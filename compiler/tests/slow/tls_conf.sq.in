@@ -147,7 +147,7 @@ t.feed(tls.conf_shello("0303",hrr_random,"00","1301","00","003300020017"+tls.con
 assert t.process().is_ok() and t.retried and t.out.len()==1
 t.out.clear()
 // and again
-assert tls.conf_outcome(t,tls.conf_shello("0303",hrr_random,"00","1301","00","003300020017"+tls.conf_versions(),""))=="47 a HelloRetryRequest for group 23"
+assert tls.conf_outcome(t,tls.conf_shello("0303",hrr_random,"00","1301","00","003300020017"+tls.conf_versions(),""))=="10 a second HelloRetryRequest"
 }
 test"records the TLS 1.3 specification forbids are refused with their alert (client)"{
 let s=tls.conf_client()
@@ -398,8 +398,8 @@ assert tls.conf_outcome(s,tls.unhex("160303000414000000"))=="10 handshake messag
 assert tls.conf_outcome(s,tls.unhex("180303000100"))=="10 bytes that are not a TLS record"
 assert tls.conf_outcome(s,tls.unhex("1603034101"))=="22 a record of 16641 bytes"
 assert tls.conf_outcome(s,tls.unhex("1603010000"))=="10 an empty handshake record"
-// the change cipher spec of a middlebox-compatible client is skipped, anywhere before the keys
-assert tls.conf_outcome(s,tls.unhex("140303000101"))=="ok 10"
+// a change cipher spec before the first ClientHello (it is skipped after it: see the test of the HelloRetryRequest)
+assert tls.conf_outcome(s,tls.unhex("140303000101"))=="10 a record of type 20"
 // a fatal alert, a warning that is not a close, a close_notify, a cut alert
 assert tls.conf_outcome(s,tls.unhex("1503030002022a"))=="peer alert 42"
 assert tls.conf_outcome(s,tls.unhex("15030300020100"))=="closed"
@@ -511,5 +511,153 @@ assert say([ee,tls.message(13,tls.unhex(body))])=="50 CertificateRequest"
 assert say([ee,tls.message(11,tls.unhex("00000006000001aa0000"))])=="ok 3"
 for body in["00000006000001aa000000","00000005000001aa00","00000008000001aa00020000"+"00","00000008000001aa00020005","00000007000001aa000000"]{
 assert say([ee,tls.message(11,tls.unhex(body))])=="50 Certificate"
+}
+}
+test"a second CertificateRequest, or one after the Certificate, is out of order (client)"{
+let t=tls.conf_after_hello()
+let ee=tls.conf_ee(Bytes.of([]))
+let ask=tls.message(13,tls.unhex("000008000d000400020403"))
+let cert=tls.message(11,tls.unhex("00000006000001aa0000"))
+let say=|messages:List[Bytes]|->Str{
+tls.conf_outcome(t,tls.conf_seal(t,t.s_secret,0,22,Bytes.join_all(messages)))
+}
+assert say([ask])=="10 handshake message 13 in state 1"
+assert say([ee,ask,cert])=="ok 3"
+assert say([ee,ask,ask])=="10 a second CertificateRequest"
+assert say([ee,cert,ask])=="10 handshake message 13 in state 3"
+assert say([ee,ee])=="10 handshake message 8 in state 2"
+assert say([ee,cert,cert])=="10 handshake message 11 in state 3"
+// the same in records of their own
+let two=tls.conf_seal(t,t.s_secret,0,22,ee.plus(ask)).plus(tls.conf_seal(t,t.s_secret,1,22,ask))
+assert tls.conf_outcome(t,two)=="10 a second CertificateRequest"
+}
+test"the server skips a change cipher spec after the first ClientHello, and takes no second ClientHello it did not ask for"{
+let sv=tls.conf_sv()
+let sa=tls.conf_sa("0403")
+let nob=Bytes.of([])
+let ccs=tls.unhex("140303000101")
+// a listed group without a share of it: a HelloRetryRequest
+var s=tls.conf_server()
+s.feed(tls.conf_hello("1301","00",nob,[sv,sa,tls.conf_gr("001d"),tls.ext(51,tls.unhex("0000"))],nob))
+assert s.process().is_ok()and s.state==12
+assert tls.conf_outcome(s,ccs)=="ok 12"
+let hello=tls.conf_hello("1301","00",nob,[sv,sa,tls.conf_gr("001d"),tls.conf_x()],nob)
+assert tls.conf_outcome(s,ccs.plus(hello))=="ok 11"
+// the keys are set: a ClientHello is a plain record, and sealed it is out of order
+s.feed(hello)
+assert s.process().is_ok()and s.state==11
+assert tls.conf_outcome(s,ccs)=="ok 11"
+assert tls.conf_outcome(s,hello)=="10 a record of type 22 after the keys were set"
+for kind in[1,2,4,5,8,11,13,15,24]{
+assert tls.conf_outcome(s,tls.conf_seal(s,s.hs_secret,0,22,tls.message(kind,Bytes.of([0]))))=="10 handshake message {kind} in state 11"
+}
+}
+// The record `rec`, the first under the key of `secret`, with `more` behind its handshake messages.
+fn conf_longer(t:tls.Session,secret:Bytes,rec:Bytes,more:Bytes)->Bytes{
+var r=tls.blank_session(true,0,Bytes.of([0]*64))
+r.alg=t.alg
+r.cipher=t.cipher
+r.set_read(secret)
+let p=r.read_key.open(tls.nonce(r.read_iv,0),rec[0..5],rec[5..rec.len()]).unwrap()
+tls.conf_seal(t,secret,0,22,p[0..p.len()-1].plus(more))
+}
+test"a Finished and a KeyUpdate end their record: a message behind one of them there is refused"{
+let(cert,key)=tls.self_signed(["localhost"]).unwrap()
+let id=tls.identity(cert,key).unwrap()
+var c=tls.start_client("localhost",[],Bytes.of([3]*128),Bytes.of([]),[],false,"20260601000000")
+var s=tls.start_server(id,Bytes.of([5]*96))
+s.feed(Bytes.join_all(c.out))
+c.out.clear()
+assert s.process().is_ok()and s.out.len()==2
+let flight=s.out[1]
+c.feed(s.out[0])
+assert c.process().is_ok()and c.state==1
+let ticket=tls.message(4,Bytes.of([0]*9))
+let update=tls.message(24,Bytes.of([0]))
+let why="10 a handshake message across a change of keys"
+// the server's Finished, honest and with a ticket or the start of one behind it
+assert tls.conf_outcome(c,flight)=="ok 5"
+assert tls.conf_outcome(c,tls.conf_longer(c,c.s_secret,flight,ticket))==why
+assert tls.conf_outcome(c,tls.conf_longer(c,c.s_secret,flight,ticket[0..2]))==why
+// the client's
+c.feed(flight)
+assert c.process().is_ok()and c.out.len()==1
+let fin=c.out[0]
+assert tls.conf_outcome(s,fin)=="ok 5"
+assert tls.conf_outcome(s,tls.conf_longer(s,s.hs_secret,fin,update))==why
+// after the handshake: two tickets share a record, nothing follows a KeyUpdate in its own
+let(d,_u)=tls.test_pair()
+assert tls.conf_outcome(d,tls.conf_seal(d,d.s_secret,0,22,ticket.plus(ticket)))=="ok 5"
+assert tls.conf_outcome(d,tls.conf_seal(d,d.s_secret,0,22,ticket.plus(update)))=="ok 5"
+assert tls.conf_outcome(d,tls.conf_seal(d,d.s_secret,0,22,update.plus(ticket)))==why
+assert tls.conf_outcome(d,tls.conf_seal(d,d.s_secret,0,22,update.plus(update)))==why
+}
+test"application data does not come between the parts of a handshake message"{
+let(c,_s)=tls.test_pair()
+let ticket=tls.message(4,Bytes.of([0]*9))
+let part=|seq:Int,kind:Int,data:Bytes|->Bytes{
+tls.conf_seal(c,c.s_secret,seq,kind,data)
+}
+let n=ticket.len()
+assert tls.conf_outcome(c,Bytes.join_all([part(0,22,ticket[0..3]),part(1,22,ticket[3..n]),part(2,23,Bytes.of([7]))]))=="ok 5"
+assert tls.conf_outcome(c,Bytes.join_all([part(0,22,ticket[0..3]),part(1,23,Bytes.of([7])),part(2,22,ticket[3..n])]))=="10 application data inside a handshake message"
+}
+test"a close_notify is the end: nothing after it is read, and before the handshake is done there is no connection"{
+let(c0,s0)=tls.test_pair()
+var c=c0
+var s=s0
+s.send(tls.APP,Bytes.of([5]))
+s.send(tls.ALERT,Bytes.of([1,0]))
+s.send(tls.APP,Bytes.of([7]))
+c.feed(Bytes.join_all(s.out))
+assert c.process().is_ok()and c.closed and c.app==[Bytes.of([5])]
+s.out.clear()
+s.send(tls.APP,Bytes.of([8]))
+c.feed(Bytes.join_all(s.out))
+assert c.process().is_ok()and c.app==[Bytes.of([5])]
+// a plain one in front of an honest ServerHello, in one piece or two: the handshake does not go on
+let bye=tls.unhex("15030300020100")
+var t=tls.conf_client()
+t.feed(bye.plus(tls.conf_good_hello()))
+assert t.process().is_ok()and t.ended and t.state==0
+t.feed(tls.conf_good_hello())
+assert t.process().is_ok()and t.state==0 and not t.reading
+}
+test"a client and a server whose peer says close_notify in the handshake have no connection"{
+let bye=tls.unhex("15030300020100")
+with net=net.fake([]){
+let l=net.listen("",0).unwrap().with_timeout(5000)
+let port=l.port()
+let(at_server,at_client)=task.scope(|s|{
+let srv=s.spawn(||{
+let a=l.accept().unwrap().with_timeout(5000)
+let _hello=a.read_bytes().unwrap()
+a.write_bytes(bye).unwrap()
+let b=l.accept().unwrap().with_timeout(5000)
+let res=tls.accept(b,tls.Identity{chain:[],key:Bytes.of([1]*32),alpn:[],pq:tls.Pq.Prefer})
+a.close()
+b.close()
+match res{
+err(e)=>"{e}"
+ok(_)=>"connected"
+}
+})
+var o=tls.options()
+o.verify=false
+// (the sockets stay open: it is the alert that ends the handshake, not their end)
+let a=net.connect("",port).unwrap().with_timeout(5000)
+let first=match tls.client(a,"localhost",o){
+err(e)=>"{e}"
+ok(_)=>"connected"
+}
+let b=net.connect("",port).unwrap().with_timeout(5000)
+b.write_bytes(bye).unwrap()
+let got=srv.join()
+a.close()
+b.close()
+(got,first)
+})
+l.close()
+assert at_server=="Alert(0)"and at_client=="Alert(0)"
 }
 }
