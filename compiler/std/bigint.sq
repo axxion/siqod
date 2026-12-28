@@ -9,6 +9,8 @@ const BASE:Int=0x40000000
 // The digits a text is read in one quadratic step of (`parse_radix`); a longer one is halved.
 const PARSE_BLOCK:Int=1024
 const KARATSUBA:Int=40
+// From this many limbs of the longer operand on, a sum or a difference is written over a copy of it; below, a loop that pushes the limbs one by one is as fast or faster.
+const IN_PLACE_LIMBS:Int=256
 // Below this limb count, Knuth's algorithm D is faster than Burnikel-Ziegler recursive division.
 const BZ_LIMIT:Int=80
 // Below this limb count, repeated small division is faster than divide-and-conquer text formatting.
@@ -31,11 +33,11 @@ refused.len()
 }
 // ------------------------------------------------------------------ Magnitudes (no sign, no high zero limbs)
 fn mag_trim(a:List[Int])->List[Int]{
-var n=a.len()
-while n>0 and a[n-1]==0{
-n-=1
+var out=a
+while not out.is_empty()and out[out.len()-1]==0{
+let _=out.pop()
 }
-if n==a.len(){a}else{a[0..n]}
+out
 }
 fn mag_cmp(a:List[Int],b:List[Int])->Int{
 if a.len()!=b.len(){
@@ -61,8 +63,36 @@ x=x>>30
 }
 out
 }
+// `x + y` written over a copy of `x`, which is not shorter than `y`.
+fn mag_add_in_place(x:List[Int],y:List[Int])->List[Int]{
+var out=x
+let yn=y.len()
+let xn=out.len()
+var c=0
+for i in 0..yn{
+let s=out[i].wrap_add(y[i]).wrap_add(c)
+out[i]=s&bigint.MASK
+c=s>>30
+}
+var i=yn
+while c!=0 and i<xn{
+let s=out[i].wrap_add(c)
+out[i]=s&bigint.MASK
+c=s>>30
+i=i.wrap_add(1)
+}
+if c!=0{
+out.push(c)
+}
+out
+}
 fn mag_add(a:List[Int],b:List[Int])->List[Int]{
 let(x,y)=if a.len()>=b.len(){(a,b)}else{(b,a)}
+let xn=x.len()
+let yn=y.len()
+if yn>0 and xn>=bigint.IN_PLACE_LIMBS{
+return bigint.mag_add_in_place(x,y)
+}
 var out:List[Int]=List.with_capacity(x.len()+1)
 var c=0
 for i in 0..x.len(){
@@ -78,8 +108,33 @@ out.push(c)
 }
 out
 }
+// `a - b`, for `a >= b`, written over a copy of `a`.
+fn mag_sub_in_place(a:List[Int],b:List[Int])->List[Int]{
+var out=a
+let bn=b.len()
+let an=out.len()
+var c=0
+for i in 0..bn{
+let d=out[i].wrap_sub(b[i]).wrap_add(c)
+out[i]=d&bigint.MASK
+c=d>>63
+}
+var i=bn
+while c!=0 and i<an{
+let d=out[i].wrap_add(c)
+out[i]=d&bigint.MASK
+c=d>>63
+i=i.wrap_add(1)
+}
+bigint.mag_trim(out)
+}
 // `a - b`, for `a >= b`.
 fn mag_sub(a:List[Int],b:List[Int])->List[Int]{
+let xn=a.len()
+let yn=b.len()
+if yn>0 and xn>=bigint.IN_PLACE_LIMBS{
+return bigint.mag_sub_in_place(a,b)
+}
 var out:List[Int]=List.with_capacity(a.len())
 var c=0
 for i in 0..a.len(){
@@ -99,11 +154,15 @@ bigint.mag_trim(out)
 }
 // `a * m + add`, for `m` and `add` below 2^30.
 fn mag_mul_small(a:List[Int],m:Int,add:Int)->List[Int]{
-var out:List[Int]=List.with_capacity(a.len()+1)
+if m==0{
+return if add==0{[]}else{[add]}
+}
+var out=a
+let n=out.len()
 var c=add
-for x in a{
-let t=x*m+c
-out.push(t&bigint.MASK)
+for i in 0..n{
+let t=out[i].wrap_mul(m).wrap_add(c)
+out[i]=t&bigint.MASK
 c=t>>30
 }
 if c>0{
@@ -113,14 +172,90 @@ bigint.mag_trim(out)
 }
 // The quotient and the remainder of `a / d`, for `d` from 1 to 2^30 - 1.
 fn mag_divmod_small(a:List[Int],d:Int)->(List[Int],Int){
-var q=[0]*a.len()
+if a.is_empty(){
+return([],0)
+}
+if d==1{
+return(a,0)
+}
+var q=a
 var r=0
-var i=a.len()
+var i=q.len()
+if d<8192{
+// 50-bit chunks (3 divisions per 5 limbs): r < 2^13 => (r << 50) | chunk50 < 2^63.
+while i>=5{
+i=i.wrap_sub(5)
+let a4=q[i.wrap_add(4)]
+let a3=q[i.wrap_add(3)]
+let a2=q[i.wrap_add(2)]
+let a1=q[i.wrap_add(1)]
+let a0=q[i]
+let t2=(r<<50)|(a4<<20)|(a3>>10)
+let q2=t2/d
+let r2=t2.wrap_sub(q2.wrap_mul(d))
+let t1=(r2<<50)|((a3&0x3ff)<<40)|(a2<<10)|(a1>>20)
+let q1=t1/d
+let r1=t1.wrap_sub(q1.wrap_mul(d))
+let t0=(r1<<50)|((a1&0xfffff)<<30)|a0
+let q0=t0/d
+r=t0.wrap_sub(q0.wrap_mul(d))
+q[i.wrap_add(4)]=q2>>20
+q[i.wrap_add(3)]=((q2&0xfffff)<<10)|(q1>>40)
+q[i.wrap_add(2)]=(q1>>10)&bigint.MASK
+q[i.wrap_add(1)]=((q1&0x3ff)<<20)|(q0>>30)
+q[i]=q0&bigint.MASK
+}
 while i>0{
-i-=1
-let t=r*bigint.BASE+a[i]
-q[i]=t/d
-r=t%d
+i=i.wrap_sub(1)
+let t=(r<<30)|q[i]
+let qi=t/d
+r=t.wrap_sub(qi.wrap_mul(d))
+q[i]=qi
+}
+return(bigint.mag_trim(q),r)
+}
+if d<262144{
+// 45-bit chunks (2 divisions per 3 limbs): r < 2^18 => (r << 45) | chunk45 < 2^63.
+while i>=3{
+i=i.wrap_sub(3)
+let a2=q[i.wrap_add(2)]
+let a1=q[i.wrap_add(1)]
+let a0=q[i]
+let t1=(r<<45)|(a2<<15)|(a1>>15)
+let q1=t1/d
+let r1=t1.wrap_sub(q1.wrap_mul(d))
+let t2=(r1<<45)|((a1&0x7fff)<<30)|a0
+let q2=t2/d
+r=t2.wrap_sub(q2.wrap_mul(d))
+q[i.wrap_add(2)]=q1>>15
+q[i.wrap_add(1)]=((q1&0x7fff)<<15)|(q2>>30)
+q[i]=q2&bigint.MASK
+}
+while i>0{
+i=i.wrap_sub(1)
+let t=(r<<30)|q[i]
+let qi=t/d
+r=t.wrap_sub(qi.wrap_mul(d))
+q[i]=qi
+}
+return(bigint.mag_trim(q),r)
+}
+// Precomputed 1-correction branchless reciprocal multiply for 2^18 <= d < 2^30.
+let s=30-bigint.limb_bits(d)
+let dn=d<<s
+let inv=(1<<61)/dn
+let sh=28-s
+let dm1=d.wrap_sub(1)
+while i>0{
+i=i.wrap_sub(1)
+let t=(r<<30)|q[i]
+var qi=((t>>sh).wrap_mul(inv))>>33
+var rem=t.wrap_sub(qi.wrap_mul(d))
+let m=(dm1.wrap_sub(rem))>>63
+qi=qi.wrap_sub(m)
+rem=rem.wrap_sub(d&m)
+q[i]=qi
+r=rem
 }
 (bigint.mag_trim(q),r)
 }
@@ -132,7 +267,7 @@ let ai=a[i]
 if ai!=0{
 var c=0
 for j in 0..n{
-let t=ai*b[j]+out[i+j]+c
+let t=ai.wrap_mul(b[j]).wrap_add(out[i+j]).wrap_add(c)
 out[i+j]=t&bigint.MASK
 c=t>>30
 }
@@ -171,13 +306,7 @@ bigint.mag_add(bigint.mag_add(z0,bigint.mag_limbs(z1,h)),bigint.mag_limbs(z2,2*h
 }
 // The number of bits of the limb `x` (0 for 0).
 fn limb_bits(x:Int)->Int{
-var v=x
-var n=0
-while v>0{
-v=v>>1
-n+=1
-}
-n
+if x==0{0}else{64-x.leading_zeros()}
 }
 fn mag_bits(a:List[Int])->Int{
 if a.is_empty(){
@@ -1062,6 +1191,10 @@ fn div(self,other:bigint.Big)->bigint.Big{
 if other.is_zero(){
 panic("bigint: division by zero")
 }
+if other.mag.len()==1{
+let(q,_r)=bigint.mag_divmod_small(self.mag,other.mag[0])
+return bigint.make(self.isneg!=other.isneg,q)
+}
 let(q,_r)=self.divmod(other)
 q
 }
@@ -1070,6 +1203,10 @@ impl Rem for bigint.Big{
 fn rem(self,other:bigint.Big)->bigint.Big{
 if other.is_zero(){
 panic("bigint: division by zero")
+}
+if other.mag.len()==1{
+let(_q,r)=bigint.mag_divmod_small(self.mag,other.mag[0])
+return bigint.make(self.isneg,if r==0{[]}else{[r]})
 }
 let(_q,r)=self.divmod(other)
 r

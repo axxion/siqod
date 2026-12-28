@@ -129,3 +129,172 @@ fn the_numbers_are_the_same_on_wasm() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Runs `program` on the interpreter and, built with `--check-leaks`, natively: it ends with `done` on both and says nothing else.
+fn runs_clean(tag: &str, program: &str) {
+    let dir = common::scratch(tag);
+    std::fs::write(dir.join("main.sq"), program).unwrap();
+    let o = common::siq_in(&dir, &["run", "main.sq"]);
+    assert_eq!((o.status, o.stderr.as_str(), o.stdout.trim()), (0, "", "done"), "interpreter");
+    let exe = dir.join(if cfg!(windows) { "main.exe" } else { "main" });
+    let b = common::siq_in(&dir, &["build", "main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(b.status, 0, "{}", b.stderr);
+    let ran = common::output_within(&mut Command::new(&exe)).unwrap();
+    assert_eq!((ran.status.code(), common::text(&ran.stderr), common::text(&ran.stdout).trim().to_string()), (Some(0), String::new(), "done".into()), "native");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Division by a number of one limb takes another path for divisors below 2^13, below 2^18 and above, several limbs at a
+/// step; the dividends have every length from 0 to 12 limbs and remainders of 0, 1 and one less than the divisor.
+const ONE_LIMB_DIVISORS: &str = r#"use std.bigint
+
+fn check_divmod(a:bigint.Big,d:bigint.Big){
+let(q,r)=a.divmod(d)
+assert q*d+r==a
+assert a/d==q
+assert a%d==r
+assert r.abs()<d.abs()
+if not r.is_zero(){
+assert r.is_neg()==a.is_neg()
+}
+}
+
+fn main(){
+let divisors=[1,2,3,5,7,25,255,256,4096,8191,8192,8193,57121,65535,65536,131072,262143,262144,262145,536870911,536870912,536870913,1000000000,1073741822,1073741823]
+var base=bigint.zero()
+for limbs in 0..13{
+let below=if base.is_zero(){bigint.zero()}else{base-bigint.one()}
+for d in divisors{
+let db=bigint.of(d)
+for x in [base,base+bigint.one(),below]{
+check_divmod(x,db)
+check_divmod(-x,db)
+check_divmod(x,-db)
+check_divmod(-x,-db)
+}
+for rest in [0,1,d-1]{
+if rest<d{
+let a=base*db+bigint.of(rest)
+assert a/db==base
+assert a%db==bigint.of(rest)
+assert (-a)/db==-base
+assert (-a)%db==-bigint.of(rest)
+}
+}
+}
+base=base.shl(30)+bigint.of(1073741823-limbs*7919)
+}
+// Carries and borrows that run through every limb.
+for k in [30,60,90,120,600,7650,7680,7710,20000]{
+let p=bigint.one().shl(k)
+let below=p-bigint.one()
+assert below+bigint.one()==p
+assert bigint.one()+below==p
+assert p-below==bigint.one()
+assert (p+below)-below==p
+}
+print("done")
+}
+"#;
+
+#[test]
+fn one_limb_divisors_give_the_quotient_and_the_remainder() {
+    runs_clean("bigint-one-limb", ONE_LIMB_DIVISORS);
+}
+
+/// The sum, the difference and the division by one limb write their result over a copy of an operand's limbs: the operand,
+/// also when it is both sides, held twice or held in a struct or a list, is the same afterwards.
+const OPERANDS: &str = r#"use std.bigint
+
+struct Pair{
+a:bigint.Big
+b:bigint.Big
+}
+
+fn main(){
+// From 256 limbs on (7680 bits) a sum and a difference take the path that writes over a copy.
+for bits in [1,29,30,31,90,200,3000,7650,7680,7710,20000]{
+let x=bigint.one().shl(bits)-bigint.one()
+let same=x
+let held=[x,x]
+let pair=Pair{a:x,b:-x}
+let text=x.hex()
+let minus="-{text}"
+let twice=x*bigint.of(2)
+assert x+x==twice
+assert x-x==bigint.zero()
+assert x+(-x)==bigint.zero()
+assert x*x==same*same
+assert x/x==bigint.one()
+assert x%x==bigint.zero()
+assert (x+bigint.one())-bigint.one()==x
+assert (x-bigint.one())+bigint.one()==x
+let short=bigint.of(12345)
+assert (x+short)-short==x
+assert short+x-x==short
+assert x.shl(30)-x+x==x.shl(30)
+for d in [1,3,8191,8192,262143,262144,1073741823]{
+let db=bigint.of(d)
+assert x/db*db+x%db==x
+assert pair.a/db*db+pair.a%db==x
+assert held[0]/db*db+held[0]%db==x
+let _text=x.radix(10)
+}
+var y=x
+y=y+y
+assert y==twice
+y=y-x
+assert y==x
+assert x.hex()==text
+assert same.hex()==text
+assert held[0].hex()==text and held[1].hex()==text
+assert pair.a.hex()==text and pair.b.hex()==minus
+assert bigint.parse(x.radix(10))==some(x)
+}
+print("done")
+}
+"#;
+
+#[test]
+fn an_operation_leaves_its_operands_as_they_were() {
+    runs_clean("bigint-operands", OPERANDS);
+}
+
+/// `List.times`, which the arithmetic builds its limbs with, has its own path for a list of one element.
+const REPEATED: &str = r#"fn main(){
+for n in [0,1,2,3,4,5,6,7,8,9,15,16,17,1000]{
+let zeros=[0]*n
+assert zeros.len()==n
+for v in zeros{
+assert v==0
+}
+let texts=["a{n}"]*n
+assert texts.len()==n
+for v in texts{
+assert v=="a{n}"
+}
+let lists=[[n,1]]*n
+assert lists.len()==n
+for v in lists{
+assert v==[n,1]
+}
+if n>1{
+var first=lists[0]
+first.push(2)
+assert first==[n,1,2]
+assert lists[0]==[n,1] and lists[1]==[n,1]
+}
+assert ([1,2,3]*n).len()==3*n
+}
+assert ([7]*(-3)).is_empty()
+assert (["x"]*(-9223372036854775807)).is_empty()
+let none_:List[Int]=[]
+assert (none_*9223372036854775807).is_empty()
+print("done")
+}
+"#;
+
+#[test]
+fn a_repeated_list_holds_every_copy() {
+    runs_clean("bigint-repeated", REPEATED);
+}

@@ -436,18 +436,31 @@ fn text_and_division_grow_slower_than_the_square_of_the_length() {
     let exe = dir.join(if cfg!(windows) { "perf.exe" } else { "perf" });
     let build = common::siq_in(&dir, &["build", "perf.sq", "-o", &exe.to_string_lossy()]);
     assert_eq!(build.status, 0, "perf build failed: {}", build.stderr);
-    let ran = common::output_within(&mut Command::new(&exe)).unwrap();
-    assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
-    let out = common::text(&ran.stdout).replace("\r\n", "\n");
-    eprintln!("{out}");
     // Eight times the length: 64 for a quadratic method, about 27 for Karatsuba, 8 for a linear one.
     let limits = [("dec", 45), ("hex", 24), ("b36", 45), ("div", 45)];
-    assert_eq!(out.lines().count(), limits.len(), "unexpected output:\n{out}");
-    for (line, (name, limit)) in out.lines().zip(limits) {
-        let f: Vec<&str> = line.split(' ').collect();
-        assert_eq!(f[0], name, "{out}");
-        let (small, big): (u64, u64) = (f[1].parse().unwrap(), f[2].parse().unwrap());
-        assert!(big < limit * small, "{name}: eight times the length took {big} ns against {small} ns (limit {limit} times):\n{out}");
+    // The times are of the clock on the wall, so another process that takes the processor in the middle of a long operation
+    // makes it look slower. What counts is the least time of each size over the runs so far; a further run is made only while
+    // a ratio is over its limit, and more runs cannot bring a quadratic method under it.
+    let mut least = [(u64::MAX, u64::MAX); 4];
+    let mut seen = String::new();
+    for _run in 0..6 {
+        let ran = common::output_within(&mut Command::new(&exe)).unwrap();
+        assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+        let out = common::text(&ran.stdout).replace("\r\n", "\n");
+        eprintln!("{out}");
+        assert_eq!(out.lines().count(), limits.len(), "unexpected output:\n{out}");
+        for ((line, (name, _)), best) in out.lines().zip(limits).zip(&mut least) {
+            let f: Vec<&str> = line.split(' ').collect();
+            assert_eq!(f[0], name, "{out}");
+            *best = (best.0.min(f[1].parse().unwrap()), best.1.min(f[2].parse().unwrap()));
+        }
+        seen += &out;
+        if limits.iter().zip(least).all(|(&(_, limit), (small, big))| big < limit * small) {
+            break;
+        }
+    }
+    for ((name, limit), (small, big)) in limits.into_iter().zip(least) {
+        assert!(big < limit * small, "{name}: eight times the length took {big} ns against {small} ns (limit {limit} times); every run:\n{seen}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
