@@ -453,6 +453,53 @@ assert cancel_over_tls(pg.Ssl.Prefer,78,false,true)==("the server does not speak
 let(res,saw)=cancel_over_tls(pg.Ssl.Require,83,true,false)
 assert res=="cert"and not saw.contains("over TLS: ")
 }
+test"a streamed COPY FROM STDIN over TLS sees the server's error before the next piece"{
+let(cert,key)=tls.self_signed(["localhost"]).unwrap()
+let id=tls.identity(cert,key).unwrap()
+let l=net.listen("127.0.0.1",0).unwrap().with_timeout(5000)
+let port=l.port()
+let failed=Atomic.new(0)
+task.scope(|s|{
+let srv=s.spawn(||{
+var st=tls_login(l.accept().unwrap().with_timeout(5000),id)
+let _query=st.read_bytes().unwrap()
+st.write_bytes(m(71,[0,0,0])).unwrap()
+let _first=st.read_bytes().unwrap()
+st.write_bytes(Bytes.join_all([m(69,[83]+cs("ERROR")+[67]+cs("22P04")+[77]+cs("bad row")+[0]),ready()])).unwrap()
+failed.store(1)
+while st.read_bytes().unwrap_or(Bytes.of([])).len()>0{}
+st.close()
+})
+var o=pg.options()
+o.host="localhost"
+o.port=port
+o.user="siq"
+o.ssl=pg.Ssl.Require
+o.tls.verify=false
+o.timeout=5000
+var c=pg.connect(o).unwrap()
+var n=0
+let r=c.copy_in_stream("copy t from stdin",||{
+n+=1
+if n==2{
+while failed.load()==0{
+task.sleep(5)
+}
+task.sleep(100)
+}
+ok(if n<50{some("x\n".to_bytes())}else{none})
+})
+match r{
+err(pg.Err.Server(d))=>assert d.code=="22P04"
+_=>panic("no error")
+}
+assert n==2
+assert c.is_open()
+c.close()
+srv.join()
+})
+l.close()
+}
 test"pg.connect with channel_binding=Require over plain TCP fails immediately"{
 var o=pg.options()
 o.ssl=pg.Ssl.Disable

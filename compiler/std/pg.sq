@@ -20,7 +20,7 @@ Auth(Str)
 Proto(Str)
 /// A parameter or a statement cannot be used: why. The connection is still good.
 Param(Str)
-/// The server answered with an error: the connection is still good.
+/// The server answered with an error: the connection is still good, unless the server ended it (an error of the login, or one that came with no operation under way: `is_open` says).
 Server(pg.DbError)
 /// The connection is closed (`close`, or the server ended it).
 Closed
@@ -335,7 +335,7 @@ pub allow_cleartext:Bool
 pub allow_md5:Bool
 /// The largest message taken in, in bytes; a bigger one is a protocol error (64 MiB).
 pub max_message:Int
-/// The most rows (and COPY data messages) one operation keeps, over all its answers; one more is a protocol error (10,000,000).
+/// The most rows (and COPY data messages) one operation keeps, over all its answers; one more is a protocol error (10,000,000). A streamed COPY (`copy_out_stream`, `Core.copy_to`) keeps none and has no such limit.
 pub max_rows:Int
 /// The most answers (one for each statement of a `query`) one operation keeps; one more is a protocol error (100,000).
 pub max_answers:Int
@@ -632,7 +632,8 @@ r
 fn left(self)->Int{
 self.b.len()-self.pos
 }
-fn cstr(mut self)->Str{
+// The bytes up to the next 0, which is read too.
+fn cbytes(mut self)->Bytes{
 var i=self.pos
 while i<self.b.len()and self.b.byte_at(i)!=0{
 i+=1
@@ -640,17 +641,24 @@ i+=1
 if i>=self.b.len(){
 self.bad=true
 self.pos=self.b.len()
-return""
+return Bytes.of([])
 }
 let raw=self.b[self.pos..i]
 self.pos=i+1
-match raw.text(){
+raw
+}
+fn cstr(mut self)->Str{
+match self.cbytes().text(){
 some(s)=>s
 none=>{
 self.bad=true
 ""
 }
 }
+}
+// Whether the message was read to its last byte and no further.
+fn whole(self)->Bool{
+not self.bad and self.pos==self.b.len()
 }
 }
 // A big-endian two's complement number of 1 to 8 bytes (the sign taken from the first).
@@ -977,6 +985,31 @@ oid==pg.T_BOOL or oid==pg.T_BYTEA or oid==pg.T_INT8 or oid==pg.T_INT2 or oid==pg
 fn bad_value(what:Str)->pg.Err{
 pg.Err.Proto("a {what} value that is not well formed")
 }
+// The most characters of a numeric in text: a sign, the 131,072 digits before the point and the 16,383 after it that the type holds.
+const NUMERIC_LONGEST:Int=147457
+// Whether `s` is a number as the server writes a numeric: `-12.50`, digits on both sides of a point, never an exponent.
+fn numeric_form(s:Str)->Bool{
+let n=s.byte_len()
+if n>pg.NUMERIC_LONGEST{
+return false
+}
+var i=if n>0 and s.byte_at(0)==45{1}else{0}
+var digits=0
+var point=false
+while i<n{
+let c=s.byte_at(i)
+if c>=48 and c<=57{
+digits+=1
+}else if c==46 and not point and digits>0{
+point=true
+digits=0
+}else{
+return false
+}
+i+=1
+}
+digits>0
+}
 // A value as text (format 0).
 fn decode_text(oid:Int,b:Bytes)->Res[pg.Value,pg.Err]{
 let s=match b.text(){
@@ -1005,6 +1038,9 @@ none=>err(pg.bad_value("float"))
 }
 }
 if oid==pg.T_NUMERIC{
+if not pg.numeric_form(s){
+return ok(pg.Value.Text(s))
+}
 return match decimal.parse(s){
 some(d)=>ok(pg.Value.Dec(d))
 none=>ok(pg.Value.Text(s))
@@ -1415,19 +1451,47 @@ pub fn md5_digest(data:Bytes)->Bytes{
 pg.md5(data)
 }
 // ------------------------------------------------------------------ the protocol core
-// What an ErrorResponse or NoticeResponse says: a list of (field byte, text) up to the 0 byte.
-fn read_error(body:Bytes)->pg.DbError{
+// Whether `s` is a SQLSTATE: five digits or capital letters.
+fn is_sqlstate(s:Str)->Bool{
+if s.byte_len()!=5{
+return false
+}
+for i in 0..5{
+let c=s.byte_at(i)
+if not((c>=48 and c<=57)or(c>=65 and c<=90)){
+return false
+}
+}
+true
+}
+// What an ErrorResponse or NoticeResponse says: a list of (field byte, text) up to a 0 byte, the last of the message. `none` when it is not that, or
+// when a severity, a code or a message, which every one has, is missing. With `any_text` (the login: the server does not know our encoding yet and may
+// write in its own) a text that is not UTF-8 is read as Latin-1. A field of an unknown letter is passed over, as the protocol asks.
+fn read_error(body:Bytes,any_text:Bool)->Opt[pg.DbError]{
 var e=pg.DbError{severity:"",code:"",message:"",detail:"",hint:"",position:0,context:"",schema:"",table:"",column:"",datatype:"",constraint:""}
 var r=pg.Rd{b:body,pos:0,bad:false}
 var vsev=""
+var has_message=false
 loop{
 let f=r.u8()
-if f==0 or r.bad{
+if r.bad{
+return none
+}
+if f==0{
 break
 }
-let v=r.cstr()
+let raw=r.cbytes()
 if r.bad{
-break
+return none
+}
+let v=match raw.text(){
+some(t)=>t
+none=>{
+if not any_text{
+return none
+}
+net.latin1(raw)
+}
 }
 if f==83{
 e.severity=v
@@ -1437,12 +1501,17 @@ vsev=v
 e.code=v
 }else if f==77{
 e.message=v
+has_message=true
 }else if f==68{
 e.detail=v
 }else if f==72{
 e.hint=v
 }else if f==80{
-e.position=v.parse_int().unwrap_or(0)
+let at=v.parse_int()?
+if at<0{
+return none
+}
+e.position=at
 }else if f==87{
 e.context=v
 }else if f==115{
@@ -1460,8 +1529,43 @@ e.constraint=v
 if vsev!=""{
 e.severity=vsev
 }
-e
+if not r.whole()or not has_message or e.severity==""or not pg.is_sqlstate(e.code){
+return none
 }
+some(e)
+}
+// What the next message of the operation may be (`Core.turn`). NoticeResponse, ParameterStatus and NotificationResponse may come at any time, and an
+// ErrorResponse in place of any of them; after it only the ReadyForQuery is left.
+// Nothing: no operation runs.
+const TURN_NONE:Int=0
+// The login: the authentication, then the key of the backend and ReadyForQuery.
+const TURN_LOGIN:Int=1
+// ParseComplete.
+const TURN_PARSED:Int=2
+// ParameterDescription.
+const TURN_PARAMS:Int=3
+// RowDescription or NoData.
+const TURN_COLS:Int=4
+// BindComplete.
+const TURN_BOUND:Int=5
+// DataRow, or the CommandComplete after the last.
+const TURN_ROWS:Int=6
+// CommandComplete or EmptyQueryResponse, of a statement without rows.
+const TURN_TAG:Int=7
+// The answer to the next statement of a simple query, or, after at least one, ReadyForQuery.
+const TURN_ANSWER:Int=8
+// Nothing until the data of a COPY FROM STDIN has ended.
+const TURN_FEED:Int=9
+// The CommandComplete of a COPY.
+const TURN_COPIED:Int=10
+// The error of a COPY that was failed with CopyFail.
+const TURN_FAILED:Int=11
+// CopyData or CopyDone.
+const TURN_DATA:Int=12
+// CloseComplete.
+const TURN_CLOSED:Int=13
+// ReadyForQuery.
+const TURN_READY:Int=14
 /// The protocol, one side of it. Make one with `core`, call `start`, then `feed` what arrives, `take` what to send, and `finish` to learn that the operation ended.
 pub struct Core{
 priv o:pg.Options
@@ -1476,7 +1580,11 @@ priv out:List[Bytes]
 // 0 new, 1 starting up, 2 idle, 3 busy, 4 dead.
 priv phase:Int
 priv fatal:Opt[pg.Err]
+// Whether an operation has given `fatal` as its result.
+priv told:Bool
 priv authed:Bool
+// Whether the server has asked for a password (clear or md5): it asks once.
+priv asked:Bool
 // SCRAM: 0 not started, 1 first message sent, 2 final sent, 3 server verified.
 priv sc:Int
 priv cnonce:Str
@@ -1494,17 +1602,17 @@ priv params_bytes:Int
 priv pid:Int
 priv secret:Bytes
 priv tx:Int
-priv stmts:Map[Str,pg.Stmt]
+// The prepared statements, and whether each gives rows.
+priv stmts:Map[Str,(pg.Stmt,Bool)]
 // The operation: 0 none, 1 startup, 2 simple query, 3 one-shot extended query, 4 prepare, 5 run a prepared statement, 6 close a statement.
 priv kind:Int
-// For 3: 1 waiting for the description, 2 bound, 3 failed (waiting for the Sync).
-priv stage:Int
+// What the server's next message may be: one of `TURN_NONE` to `TURN_READY`.
+priv turn:Int
 priv op_name:Str
 priv op_params:List[pg.Value]
 priv desc_params:List[Int]
-// Whether the ParameterDescription (of a statement that was asked to be described) and the CloseComplete have come.
-priv got_params:Bool
-priv got_close:Bool
+// Whether the statement gives rows (a RowDescription, which may have no columns, and not NoData).
+priv gives_rows:Bool
 priv desc_cols:List[pg.Col]
 priv cols:List[pg.Col]
 priv rows:List[List[pg.Value]]
@@ -1527,7 +1635,7 @@ priv notes:List[pg.Notification]
 }
 /// A core for the options and the nonce (at least 12 random bytes; SCRAM sends them in base 64). Call `start` next.
 pub fn core(o:pg.Options,nonce:Bytes)->pg.Core{
-pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,authed:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),cb_kind:"",cb_data:Bytes.of([]),gs2:"n,,",use_cb:false,binding:o.channel_binding,params:Map.new(),params_bytes:0,pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,stage:0,op_name:"",op_params:[],desc_params:[],got_params:false,got_close:false,desc_cols:[],cols:[],rows:[],sets:[],kept:0,fail:none,copy_in:none,copy_out:[],tls:false,feeding:0,sink:false,sunk:[],res:none,notices:[],notes:[]}
+pg.Core{o:o,nonce:nonce,buf:Bytes.of([]),pos:0,parts:[],queued:0,need:0,out:[],phase:0,fatal:none,told:false,authed:false,asked:false,sc:0,cnonce:"",first_bare:"",want_sig:Bytes.of([]),cb_kind:"",cb_data:Bytes.of([]),gs2:"n,,",use_cb:false,binding:o.channel_binding,params:Map.new(),params_bytes:0,pid:0,secret:Bytes.of([]),tx:73,stmts:Map.new(),kind:0,turn:0,op_name:"",op_params:[],desc_params:[],gives_rows:false,desc_cols:[],cols:[],rows:[],sets:[],kept:0,fail:none,copy_in:none,copy_out:[],tls:false,feeding:0,sink:false,sunk:[],res:none,notices:[],notes:[]}
 }
 /// The bytes that ask whether the server speaks TLS (the answer is one byte, `S` or `N`).
 pub fn ssl_request()->Bytes{
@@ -1551,19 +1659,20 @@ self.pos=0
 self.parts=[]
 self.queued=0
 self.need=0
+self.turn=pg.TURN_NONE
+self.feeding=0
 }
 fn bad_msg(mut self,tag:Int){
-self.die(pg.Err.Proto("a message with tag {tag} that is cut short"))
+self.die(pg.Err.Proto("a message with tag {tag} that is not well formed"))
 }
-// Sets an operation going.
-fn begin(mut self,kind:Int){
+// Sets an operation going; `turn` is what the server answers first.
+fn begin(mut self,kind:Int,turn:Int){
 self.kind=kind
-self.stage=0
+self.turn=turn
 self.op_name=""
 self.op_params=[]
 self.desc_params=[]
-self.got_params=false
-self.got_close=false
+self.gives_rows=false
 self.desc_cols=[]
 self.cols=[]
 self.rows=[]
@@ -1636,7 +1745,7 @@ parts.push(pg.cstr(v))
 parts.push(Bytes.of([0]))
 let body=Bytes.join_all(parts)
 self.out.push(pg.be32(body.len()+4).plus(body))
-self.begin(1)
+self.begin(1,pg.TURN_LOGIN)
 self.phase=1
 }
 /// What the core has to send now (empty: nothing); each call empties it.
@@ -1679,6 +1788,15 @@ self.die(pg.Err.Closed)
 /// A failure of the transport: the core is dead.
 pub fn broke(mut self,e:pg.Err){
 self.die(e)
+self.told=true
+}
+// Why a dead core died, for the first operation that hears of it; `Closed` for the ones after.
+fn reason(mut self)->pg.Err{
+if self.told or self.phase!=4{
+return pg.Err.Closed
+}
+self.told=true
+self.fatal.unwrap_or(pg.Err.Closed)
 }
 fn process(mut self){
 self.need=0
@@ -1705,6 +1823,32 @@ self.pos+=1+len
 self.handle(tag,body)
 }
 }
+// Whether the message `tag`, one of an answer, is what may come now.
+fn due(self,tag:Int)->Bool{
+let t=self.turn
+match tag{
+// ParseComplete, BindComplete, CloseComplete, NoData
+49=>t==pg.TURN_PARSED
+50=>t==pg.TURN_BOUND
+51=>t==pg.TURN_CLOSED
+110=>t==pg.TURN_COLS
+// ParameterDescription, RowDescription, DataRow
+116=>t==pg.TURN_PARAMS
+// (a statement of a simple query whose table has rules may give the rows of several queries, each with its description, and one tag: the last ones are kept)
+84=>t==pg.TURN_COLS or t==pg.TURN_ANSWER or(t==pg.TURN_ROWS and self.kind==2)
+68=>t==pg.TURN_ROWS
+// CommandComplete, EmptyQueryResponse
+67=>t==pg.TURN_ROWS or t==pg.TURN_TAG or t==pg.TURN_ANSWER or t==pg.TURN_COPIED
+73=>t==pg.TURN_TAG or t==pg.TURN_ANSWER
+// CopyInResponse, CopyOutResponse, CopyData, CopyDone
+71|72=>t==pg.TURN_ANSWER
+100|99=>t==pg.TURN_DATA
+// BackendKeyData, ReadyForQuery
+75=>t==pg.TURN_LOGIN and self.secret.len()==0
+90=>t==pg.TURN_LOGIN or t==pg.TURN_READY or(t==pg.TURN_ANSWER and not self.sets.is_empty())
+_=>false
+}
+}
 // What the messages do.
 fn handle(mut self,tag:Int,body:Bytes){
 if not self.authed and tag!=82 and tag!=69 and tag!=78 and tag!=118{
@@ -1712,13 +1856,77 @@ self.die(pg.Err.Proto("message {tag} before the server accepted us"))
 return
 }
 var r=pg.Rd{b:body,pos:0,bad:false}
-if tag==82{
-self.on_auth(body)
-}else if tag==83{
+match tag{
+82=>self.on_auth(body)
+83=>self.on_status(body)
+69=>match pg.read_error(body,self.phase==1){
+none=>self.bad_msg(tag)
+some(e)=>{
+if self.phase!=3{
+// The login failed, or no operation runs: a server says why it ends the connection.
+self.die(pg.Err.Server(e))
+}else{
+self.on_error(pg.Err.Server(e))
+}
+}
+}
+78=>match pg.read_error(body,self.phase==1){
+none=>self.bad_msg(tag)
+some(e)=>{
+if self.notices.len()<64{
+self.notices.push(e)
+}
+}
+}
+65=>{
+let pid=r.i32()
+let ch=r.cstr()
+let pl=r.cstr()
+if not r.whole(){
+self.bad_msg(tag)
+return
+}
+if self.notes.len()<1024{
+self.notes.push(pg.Notification{pid:pid,channel:ch,payload:pl})
+}
+}
+118=>{
+// NegotiateProtocolVersion: the newest minor version the server speaks and the options it does not know, before it lets us in.
+let _minor=r.i32()
+let n=r.i32()
+for _i in 0..n{
+let _option=r.cstr()
+if r.bad{
+break
+}
+}
+if not r.whole()or n<0{
+self.bad_msg(tag)
+}else if self.authed{
+self.die(pg.Err.Proto("message {tag} after the server accepted us"))
+}
+}
+49|50|51|67|68|71|72|73|75|84|90|99|100|110|116=>{
+if self.due(tag){
+self.on_answer(tag,body)
+}else if tag==90 and self.turn!=pg.TURN_NONE{
+self.die(pg.Err.Proto("ready before the statement was answered"))
+}else if tag==71 or tag==72 or tag==99 or tag==100{
+self.die(pg.Err.Proto("COPY data nobody asked for"))
+}else{
+self.die(pg.Err.Proto("message {tag} out of turn"))
+}
+}
+_=>self.die(pg.Err.Proto("a message with the unknown tag {tag}"))
+}
+}
+// ParameterStatus.
+fn on_status(mut self,body:Bytes){
+var r=pg.Rd{b:body,pos:0,bad:false}
 let k=r.cstr()
 let v=r.cstr()
-if r.bad{
-self.bad_msg(tag)
+if not r.whole(){
+self.bad_msg(83)
 return
 }
 let old=self.params.get(k)
@@ -1738,91 +1946,101 @@ return
 }
 self.params_bytes=bytes
 self.params.insert(k,v)
-}else if tag==75{
-self.pid=r.i32()
-self.secret=r.rest()
-if r.bad or self.secret.len()<4{
-self.bad_msg(tag)
 }
-}else if tag==90{
+// A message of an answer that is due.
+fn on_answer(mut self,tag:Int,body:Bytes){
+var r=pg.Rd{b:body,pos:0,bad:false}
+match tag{
+49|50|51|73|99|110=>{
+if body.len()!=0{
+self.bad_msg(tag)
+return
+}
+match tag{
+49=>{
+self.turn=pg.TURN_PARAMS
+}
+50=>{
+self.turn=if self.gives_rows{pg.TURN_ROWS}else{pg.TURN_TAG}
+}
+51=>{
+self.turn=pg.TURN_READY
+}
+73=>self.on_complete("")
+99=>{
+self.turn=pg.TURN_COPIED
+}
+_=>self.on_described([],false)
+}
+}
+75=>{
+// The key has four bytes in version 3.0 of the protocol and up to 256 later.
+let pid=r.i32()
+let key=r.rest()
+if r.bad or key.len()<4 or key.len()>256{
+self.bad_msg(tag)
+return
+}
+self.pid=pid
+self.secret=key
+}
+90=>{
 let st=r.u8()
-if r.bad or(st!=73 and st!=84 and st!=69){
+if not r.whole()or(st!=73 and st!=84 and st!=69){
 self.bad_msg(tag)
 return
 }
 self.tx=st
 self.ready()
-}else if tag==69{
-let e=pg.read_error(body)
-if self.phase==1{
-self.die(pg.Err.Server(e))
-}else{
-self.on_error(pg.Err.Server(e))
 }
-}else if tag==78{
-if self.notices.len()<64{
-self.notices.push(pg.read_error(body))
-}
-}else if tag==65{
-let pid=r.i32()
-let ch=r.cstr()
-let pl=r.cstr()
-if r.bad{
-self.bad_msg(tag)
-return
-}
-if self.notes.len()<1024{
-self.notes.push(pg.Notification{pid:pid,channel:ch,payload:pl})
-}
-}else if tag==84{
-self.on_row_description(body)
-}else if tag==68{
-self.on_data_row(body)
-}else if tag==67{
+84=>self.on_row_description(body)
+68=>self.on_data_row(body)
+67=>{
 let t=r.cstr()
-if r.bad{
+if not r.whole(){
 self.bad_msg(tag)
 return
 }
 self.on_complete(t)
-}else if tag==73{
-self.on_complete("")
-}else if tag==110{
-let ps=self.desc_params
-self.on_described(ps,[])
-}else if tag==116{
-if not((self.kind==3 or self.kind==4)and self.stage==1){
-self.die(pg.Err.Proto("a description nobody asked for"))
-return
 }
+116=>{
 let n=r.i16()
 var ps:List[Int]=[]
 for _i in 0..n{
 ps.push(r.i32()&4294967295)
 }
-if r.bad or n<0 or r.left()!=0{
+if not r.whole()or n<0{
 self.bad_msg(tag)
 return
 }
 self.desc_params=ps
-self.got_params=true
-}else if tag==51{
-self.got_close=true
-}else if tag==49 or tag==50 or tag==118{
-// ParseComplete, BindComplete, NegotiateProtocolVersion: nothing to do.
-}else if tag==71{
-self.on_copy_in()
-}else if tag==72{
-if self.kind!=2{
-self.die(pg.Err.Proto("COPY data nobody asked for"))
+self.turn=pg.TURN_COLS
 }
-}else if tag==100{
-if self.kind!=2{
-self.die(pg.Err.Proto("COPY data nobody asked for"))
+71|72=>{
+// The format of the whole and of each column: 0 text, 1 binary (a text COPY has text columns only).
+let all=r.u8()
+let n=r.i16()
+var good=all<=1 and n>=0
+for _i in 0..n{
+let f=r.i16()
+if f!=0 and f!=all{
+good=false
+}
+}
+if not r.whole()or not good{
+self.bad_msg(tag)
 return
 }
+if tag==72{
+self.turn=pg.TURN_DATA
+}else{
+self.on_copy_in()
+}
+}
+// CopyData
+_=>{
 if self.sink{
-// Taken by the caller as it comes (`take_copy`): what one read brings is all that waits.
+// Taken by the caller as it comes (`take_copy`) and not kept, so `max_rows` does not count it: what one read brings is all that waits.
 self.sunk.push(body)
 return
 }
@@ -1831,12 +2049,7 @@ self.die(pg.Err.Proto("more than {self.o.max_rows} COPY data messages in one ope
 return
 }
 self.copy_out.push(body)
-}else if tag==99{
-if self.kind!=2{
-self.die(pg.Err.Proto("COPY data nobody asked for"))
 }
-}else{
-self.die(pg.Err.Proto("a message with the unknown tag {tag}"))
 }
 }
 fn on_auth(mut self,body:Bytes){
@@ -1848,6 +2061,14 @@ return
 }
 if self.authed{
 self.die(pg.Err.Proto("an authentication message after the server accepted us"))
+return
+}
+if(code==0 or code==3)and not r.whole(){
+self.bad_msg(82)
+return
+}
+if self.asked and(code==3 or code==5 or code==10){
+self.die(pg.Err.Proto("the server asked for a password twice"))
 return
 }
 if code==0{
@@ -1878,6 +2099,7 @@ if pw==""{
 self.die(pg.Err.Auth("the server asks for a password and there is none"))
 return
 }
+self.asked=true
 self.out.push(pg.msg(112,pg.cstr(pw)))
 }else if code==5{
 if self.sc!=0{
@@ -1902,6 +2124,7 @@ if pw==""{
 self.die(pg.Err.Auth("the server asks for a password and there is none"))
 return
 }
+self.asked=true
 self.out.push(pg.msg(112,pg.cstr(pg.md5_password(self.o.user,pw,salt))))
 }else if code==10{
 self.sasl_start(r)
@@ -1935,6 +2158,10 @@ has_plain=true
 }else if m=="SCRAM-SHA-256-PLUS"{
 has_plus=true
 }
+}
+if not r.whole(){
+self.bad_msg(82)
+return
 }
 let has_cb=self.cb_kind!=""and self.cb_data.len()>0
 var mech=""
@@ -2063,11 +2290,11 @@ if self.feeding==2{
 self.out.push(pg.msg(99,Bytes.of([])))
 }
 self.feeding=0
-if self.kind==3 and self.stage==1{
+if self.kind==3 and(self.turn==pg.TURN_PARSED or self.turn==pg.TURN_PARAMS or self.turn==pg.TURN_COLS){
 // Only a Flush was sent: the Sync that ends the failed exchange.
 self.out.push(pg.msg(83,Bytes.of([])))
-self.stage=3
 }
+self.turn=pg.TURN_READY
 }
 fn on_row_description(mut self,body:Bytes){
 var r=pg.Rd{b:body,pos:0,bad:false}
@@ -2086,41 +2313,32 @@ break
 }
 cols.push(pg.Col{name:name,oid:oid,fmt:fmt})
 }
-if r.bad or n<0 or r.left()!=0 or(pg.fmt_bad(cols)){
+if not r.whole()or n<0 or pg.fmt_bad(cols){
 self.bad_msg(84)
 return
 }
 if self.kind==2{
 self.cols=cols
 self.rows=[]
-}else if(self.kind==3 or self.kind==4)and self.stage==1{
-let ps=self.desc_params
-self.on_described(ps,cols)
+self.turn=pg.TURN_ROWS
 }else{
-self.die(pg.Err.Proto("a row description nobody asked for"))
+self.on_described(cols,true)
 }
 }
 // The description of a statement (Describe S gave its parameters, then its columns or NoData).
-fn on_described(mut self,ps:List[Int],cols:List[pg.Col]){
-if self.kind==2{
-// NoData has no meaning for a simple query.
-self.die(pg.Err.Proto("NoData in a simple query"))
-return
-}
-if not((self.kind==3 or self.kind==4)and self.stage==1 and self.got_params){
-self.die(pg.Err.Proto("a description nobody asked for"))
-return
-}
+fn on_described(mut self,cols:List[pg.Col],gives_rows:Bool){
 var cs:List[pg.Col]=[]
 for c in cols{
 cs.push(pg.Col{name:c.name,oid:c.oid,fmt:if pg.binary_ok(c.oid){1}else{0}})
 }
 self.desc_cols=cs
+self.gives_rows=gives_rows
 if self.kind==4{
-self.stage=2
+self.turn=pg.TURN_READY
 return
 }
 // One-shot extended query: bind and run with what the server said the parameters are.
+let ps=self.desc_params
 let vals=self.op_params
 self.bind_and_run("",ps,cs,vals)
 }
@@ -2129,7 +2347,7 @@ fn bind_and_run(mut self,name:Str,ps:List[Int],cs:List[pg.Col],vals:List[pg.Valu
 if ps.len()!=vals.len(){
 self.fail=some(pg.Err.Param("the statement has {ps.len()} parameters and {vals.len()} values were given"))
 self.out.push(pg.msg(83,Bytes.of([])))
-self.stage=3
+self.turn=pg.TURN_READY
 return
 }
 var fmts:List[Bytes]=[]
@@ -2146,7 +2364,7 @@ none=>vs.push(pg.be32(-1))
 err(e)=>{
 self.fail=some(e)
 self.out.push(pg.msg(83,Bytes.of([])))
-self.stage=3
+self.turn=pg.TURN_READY
 return
 }
 }
@@ -2161,16 +2379,9 @@ self.out.push(pg.msg(69,pg.cstr("").plus(pg.be32(0))))
 self.out.push(pg.msg(83,Bytes.of([])))
 self.cols=cs
 self.rows=[]
-self.stage=2
+self.turn=pg.TURN_BOUND
 }
 fn on_data_row(mut self,body:Bytes){
-if self.kind==0 or self.kind==1 or self.kind==4 or self.kind==6 or(self.kind==3 and self.stage!=2){
-self.die(pg.Err.Proto("a row nobody asked for"))
-return
-}
-if self.fail.is_some(){
-return
-}
 if self.kept+self.rows.len()>=self.o.max_rows{
 self.die(pg.Err.Proto("more than {self.o.max_rows} rows in one operation"))
 return
@@ -2212,17 +2423,6 @@ return
 self.rows.push(row)
 }
 fn on_complete(mut self,tag:Str){
-if self.kind==0 or self.kind==1 or self.kind==4 or self.kind==6 or(self.kind==3 and self.stage!=2){
-self.die(pg.Err.Proto("a command tag nobody asked for"))
-return
-}
-if self.fail.is_some(){
-return
-}
-if(self.kind==3 or self.kind==5)and not self.sets.is_empty(){
-self.die(pg.Err.Proto("two answers to one statement"))
-return
-}
 if self.sets.len()>=self.o.max_answers{
 self.die(pg.Err.Proto("more than {self.o.max_answers} answers in one operation"))
 return
@@ -2232,23 +2432,24 @@ var at=tag.byte_len()
 while at>0 and tag.byte_at(at-1)!=32{
 at-=1
 }
-let affected=tag.byte_slice(at,tag.byte_len()).parse_int().unwrap_or(0)
+let last=tag.byte_slice(at,tag.byte_len()).parse_int().unwrap_or(0)
+let affected=if last<0{0}else{last}
 self.kept+=self.rows.len()+self.copy_out.len()
 let data=Bytes.join_all(self.copy_out)
 self.copy_out=[]
 self.sets.push(pg.Rows{cols:self.cols,rows:self.rows,tag:tag,affected:affected,data:data})
+self.rows=[]
 if self.kind==2{
 self.cols=[]
+self.turn=pg.TURN_ANSWER
+}else{
+self.turn=pg.TURN_READY
 }
-self.rows=[]
 }
 fn on_copy_in(mut self){
-if self.kind!=2{
-self.die(pg.Err.Proto("COPY data nobody asked for"))
-return
-}
 if self.feeding==1{
 self.feeding=2
+self.turn=pg.TURN_FEED
 return
 }
 match self.copy_in{
@@ -2261,45 +2462,23 @@ at=end
 }
 self.out.push(pg.msg(99,Bytes.of([])))
 self.copy_in=none
+self.turn=pg.TURN_COPIED
 }
 none=>{
 self.out.push(pg.msg(102,pg.cstr("no data to copy in")))
+self.turn=pg.TURN_FAILED
 }
 }
 }
 // ReadyForQuery: the operation is over.
 fn ready(mut self){
-if self.kind==0{
-if self.phase==1{
-self.phase=2
-}
-return
-}
-let kind=self.kind
 if self.fail.is_none(){
-if self.sc==1 or self.sc==2{
-self.die(pg.Err.Auth("the server was ready before SCRAM was finished"))
-return
+if self.kind==4{
+self.stmts.insert(self.op_name,(pg.Stmt{name:self.op_name,params:self.desc_params,cols:self.desc_cols},self.gives_rows))
 }
-if(kind==3 or kind==4)and self.stage!=2{
-self.die(pg.Err.Proto("ready before the statement was described"))
-return
-}
-// every statement is answered: with a CommandComplete (or EmptyQueryResponse) or an error
-if((kind==3 or kind==5)and self.sets.is_empty())or(kind==2 and(self.sets.is_empty()or not self.cols.is_empty()or not self.rows.is_empty()or not self.copy_out.is_empty())){
-self.die(pg.Err.Proto("ready before the statement was answered"))
-return
-}
-if kind==6 and not self.got_close{
-self.die(pg.Err.Proto("ready before the statement was closed"))
-return
-}
-}
-if kind==4 and self.fail.is_none(){
-self.stmts.insert(self.op_name,pg.Stmt{name:self.op_name,params:self.desc_params,cols:self.desc_cols})
-}
-if kind==6 and self.fail.is_none(){
+if self.kind==6{
 self.stmts.remove(self.op_name)
+}
 }
 let result=match self.fail{
 some(e)=>err(e)
@@ -2307,7 +2486,7 @@ none=>ok(self.sets)
 }
 self.res=some(result)
 self.kind=0
-self.stage=0
+self.turn=pg.TURN_NONE
 self.phase=2
 self.cols=[]
 self.rows=[]
@@ -2325,6 +2504,7 @@ self.res=none
 return r
 }
 if self.phase==4{
+self.told=true
 return some(err(self.fatal.unwrap_or(pg.Err.Closed)))
 }
 none
@@ -2366,7 +2546,7 @@ self.notes=rest+self.notes
 }
 /// The prepared statement `name`, if it was prepared.
 pub fn statement(self,name:Str)->Opt[pg.Stmt]{
-self.stmts.get(name)
+self.stmts.get(name).map(|s|s.0)
 }
 /// Starts a simple query: `sql` may hold several statements and gives one `Rows` for each; the values come as text.
 pub fn query(mut self,sql:Str)->Res[(),pg.Err]{
@@ -2375,7 +2555,7 @@ if not pg.clean(sql){
 return err(pg.Err.Param("the statement has a NUL character"))
 }
 self.out.push(pg.msg(81,pg.cstr(sql)))
-self.begin(2)
+self.begin(2,pg.TURN_ANSWER)
 ok(())
 }
 /// Starts a statement with parameters (`$1`, `$2`, ...): Parse, Describe, then Bind and Execute with the types the server found for the parameters. One statement, one `Rows`.
@@ -2387,8 +2567,7 @@ return err(pg.Err.Param("the statement has a NUL character"))
 self.out.push(pg.msg(80,pg.cstr("").plus(pg.cstr(sql)).plus(pg.be16(0))))
 self.out.push(pg.msg(68,Bytes.of([83]).plus(pg.cstr(""))))
 self.out.push(pg.msg(72,Bytes.of([])))
-self.begin(3)
-self.stage=1
+self.begin(3,pg.TURN_PARSED)
 self.op_params=vals
 ok(())
 }
@@ -2401,15 +2580,14 @@ return err(pg.Err.Param("a statement needs a name without a NUL character, and t
 self.out.push(pg.msg(80,pg.cstr(name).plus(pg.cstr(sql)).plus(pg.be16(0))))
 self.out.push(pg.msg(68,Bytes.of([83]).plus(pg.cstr(name))))
 self.out.push(pg.msg(83,Bytes.of([])))
-self.begin(4)
-self.stage=1
+self.begin(4,pg.TURN_PARSED)
 self.op_name=name
 ok(())
 }
 /// Starts a run of the prepared statement `name` with the values.
 pub fn run(mut self,name:Str,vals:List[pg.Value])->Res[(),pg.Err]{
 self.idle()?
-let st=match self.stmts.get(name){
+let(st,gives_rows)=match self.stmts.get(name){
 some(s)=>s
 none=>return err(pg.Err.Param("no statement called `{name}` was prepared"))
 }
@@ -2419,8 +2597,9 @@ return err(pg.Err.Param("the statement `{name}` has {st.params.len()} parameters
 for i in 0..vals.len(){
 pg.encode_param(vals[i],st.params[i],i)?
 }
-self.begin(5)
+self.begin(5,pg.TURN_BOUND)
 self.op_name=name
+self.gives_rows=gives_rows
 self.bind_and_run(name,st.params,st.cols,vals)
 ok(())
 }
@@ -2432,7 +2611,7 @@ return err(pg.Err.Param("a statement needs a name"))
 }
 self.out.push(pg.msg(67,Bytes.of([83]).plus(pg.cstr(name))))
 self.out.push(pg.msg(83,Bytes.of([])))
-self.begin(6)
+self.begin(6,pg.TURN_CLOSED)
 self.op_name=name
 ok(())
 }
@@ -2470,6 +2649,7 @@ pub fn copy_end(mut self){
 if self.feeding==2{
 self.out.push(pg.msg(99,Bytes.of([])))
 self.feeding=0
+self.turn=pg.TURN_COPIED
 }
 }
 /// Fails the COPY with a reason (CopyFail); the statement then fails with `57014`.
@@ -2478,6 +2658,7 @@ if self.feeding==2{
 let text=if pg.clean(why){why}else{"aborted"}
 self.out.push(pg.msg(102,pg.cstr(text)))
 self.feeding=0
+self.turn=pg.TURN_FAILED
 }
 }
 /// Starts a `COPY ... TO STDOUT` statement whose data is taken with `take_copy` as it arrives (the `Rows` at the end has no `data`).
@@ -2636,7 +2817,7 @@ impl pg.Conn{
 // Takes the connection for one operation; `leave` gives it back.
 fn enter(self)->Res[(),pg.Err]{
 if self.live.load()==0{
-return err(pg.Err.Closed)
+return err(self.core.lock(|mut k|k.reason()))
 }
 if not self.busy.compare_exchange(0,1){
 return err(pg.Err.Param("the connection is busy with an operation of another task"))
@@ -2738,6 +2919,14 @@ got
 fn read_in(self)->Res[(),pg.Err]!net{
 match self.read_raw(){
 ok(data)=>{
+self.arrived(data)
+ok(())
+}
+err(e)=>err(self.lost(e))
+}
+}
+// Gives the core what a read gave (nothing: the end of the stream).
+fn arrived(self,data:Bytes){
 self.core.lock(|mut k|{
 if data.len()==0{
 k.hangup()
@@ -2745,8 +2934,20 @@ k.hangup()
 k.feed(data)
 }
 })
+}
+// Gives the core what the server has sent already, if anything; waits for nothing.
+fn read_waiting(self)->Res[(),pg.Err]!net{
+// A flag that is up: a read that would have to wait is a `Timeout` at once.
+let up=Atomic.new(1)
+var now=self
+now.c=self.c.with_stop(up,1)
+now.t=self.t.map(|t|t.with_stop(up,1))
+match now.read_raw(){
+ok(data)=>{
+self.arrived(data)
 ok(())
 }
+err(pg.Err.Net(net.Err.Timeout))=>ok(())
 err(e)=>err(self.lost(e))
 }
 }
@@ -2871,13 +3072,20 @@ pub fn copy_in(mut self,sql:Str,data:Bytes)->Res[pg.Rows,pg.Err]!net{
 let r=self.op(|mut k|k.copy_from(sql,data))
 self.one(r)
 }
-/// A `COPY ... FROM STDIN` statement whose data comes from `next`, piece by piece (nothing is kept: a file of any size can be loaded). `next` gives `ok(some(bytes))`, then `ok(none)` at the end, or `err(why)` to fail the COPY (the statement then fails with `57014`). When the server drops the COPY (an error in a row) `next` is not called again and the error is the result. The answer says how many rows were taken (`affected`).
+/// A `COPY ... FROM STDIN` statement whose data comes from `next`, piece by piece (nothing is kept: a file of any size can be loaded). `next` gives `ok(some(bytes))`, then `ok(none)` at the end, or `err(why)` to fail the COPY (the statement then fails with `57014`). When the server drops the COPY (an error in a row) `next` is not called again once that error has arrived (it is looked for before every piece), and the error is the result. The answer says how many rows were taken (`affected`).
 pub fn copy_in_stream[e](mut self,sql:Str,next:||->Res[Opt[Bytes],Str]!e)->Res[pg.Rows,pg.Err]!net!e{
 self.enter()?
 defer self.leave()
 self.core.lock(|mut k|k.copy_start(sql))?
 loop{
-while self.core.read(|k|k.copy_ready()){
+loop{
+// The server may have failed the COPY meanwhile.
+if self.core.read(|k|k.copy_ready()){
+self.read_waiting()?
+}
+if not self.core.read(|k|k.copy_ready()){
+break
+}
 match next(){
 ok(some(chunk))=>{
 self.core.lock(|mut k|k.copy_send(chunk))?
@@ -2895,7 +3103,7 @@ none=>{}
 self.read_in()?
 }
 }
-/// A `COPY ... TO STDOUT` statement whose data goes to `sink` piece by piece, as it arrives (nothing is kept). `sink` gives `false` to stop: the server is asked to cancel (`cancel`), the rest is dropped and the result is the server's `57014`. The answer has the tag and `affected`, and no `data`.
+/// A `COPY ... TO STDOUT` statement whose data goes to `sink` piece by piece, as it arrives (nothing is kept). `sink` gives `false` to stop: the server is asked to cancel (`cancel`), the rest is dropped and the result is an `err`: the server's `57014`, or `Err.Param` when the server had sent everything before the request reached it. When the request cannot be sent, its error is the result and the connection is closed, which stops the server. The answer has the tag and `affected`, and no `data`.
 pub fn copy_out_stream[e](mut self,sql:Str,sink:|Bytes|->Bool!e)->Res[pg.Rows,pg.Err]!net!e{
 self.enter()?
 defer self.leave()
@@ -2906,11 +3114,20 @@ self.send_out()?
 for chunk in self.core.lock(|mut k|k.take_copy()){
 if not stopped and not sink(chunk){
 stopped=true
-let _asked=self.cancel()
+// (nothing is left to cancel when the server has ended the statement already)
+if self.core.read(|k|not k.is_idle()and not k.is_dead()){
+match self.cancel(){
+ok(_)=>{}
+err(e)=>return err(self.lost(e))
+}
+}
 }
 }
 match self.ended(){
-some(r)=>return self.one(r)
+some(r)=>{
+let row=self.one(r)?
+return if stopped{err(pg.Err.Param("the sink stopped the COPY and the server had sent all of it"))}else{ok(row)}
+}
 none=>{}
 }
 self.read_in()?
@@ -2940,13 +3157,9 @@ self.core.lock(|mut k|k.take_notices())
 pub fn take_notifications(mut self)->List[pg.Notification]{
 self.core.lock(|mut k|k.take_notifications())
 }
-/// Waits for a notification (after `LISTEN channel`): the first one that arrived or arrives. With a time limit (`Options.timeout`) it fails with `Net(Timeout)` and the connection stays open.
-pub fn wait_notification(mut self)->Res[pg.Notification,pg.Err]!net{
-self.enter()?
-defer self.leave()
-loop{
-// The first; the others stay for the next call.
-let got=self.core.lock(|mut k|{
+// The first notification that has arrived; the others stay.
+fn next_note(self)->Opt[pg.Notification]{
+self.core.lock(|mut k|{
 let all=k.take_notifications()
 if all.is_empty(){
 return none
@@ -2954,9 +3167,27 @@ return none
 k.requeue(all.drop(1))
 some(all[0])
 })
-match got{
+}
+/// Waits for a notification (after `LISTEN channel`): the first one that arrived or arrives. With a time limit (`Options.timeout`) it fails with `Net(Timeout)` and the connection stays open. When the server ends the connection the notifications that had arrived are given first, then its reason (`Err.Server`) or `Closed`.
+pub fn wait_notification(mut self)->Res[pg.Notification,pg.Err]!net{
+// Those that came with the end of the connection.
+if self.live.load()==0{
+match self.next_note(){
 some(n)=>return ok(n)
 none=>{}
+}
+}
+self.enter()?
+defer self.leave()
+loop{
+match self.next_note(){
+some(n)=>return ok(n)
+none=>{}
+}
+// The server ended the connection, or broke the protocol: why.
+match self.ended(){
+some(err(e))=>return err(e)
+_=>{}
 }
 if not self.is_open(){
 return err(pg.Err.Closed)

@@ -786,6 +786,202 @@ c.close()
 })
 assert said2==""
 }
+test"COPY FROM STDIN streamed: the producer is not called again once the server's error has arrived"{
+let failed=Atomic.new(0)
+let said=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+let _q=front(mut p)
+send(p,m(71,[0]+b16(0)))
+let _first=front(mut p)
+send(p,joined([error("22P04","extra data after last expected column"),ready(73)]))
+failed.store(1)
+var datas=1
+loop{
+match front(mut p){
+some((100,_))=>{
+datas+=1
+}
+some((99,_))=>break
+_=>return"no CopyDone"
+}
+}
+match front(mut p){
+some((81,_))=>send(p,joined(canned("select 1",false)))
+_=>return "no second query"
+}
+if datas<=2{""}else{"{datas} pieces"}
+},|port|{
+var c=pg.connect(opts(port)).unwrap()
+var n=0
+let r=c.copy_in_stream("copy t from stdin",||{
+n+=1
+if n==2{
+// the error is on its way before the second piece is given
+for _i in 0..1000{
+if failed.load()==1{
+break
+}
+task.sleep(5)
+}
+}
+ok(if n<50{some(Bytes.of([49,10]))}else{none})
+})
+match r{
+err(pg.Err.Server(d))=>assert d.code=="22P04"
+_=>panic("a COPY the server dropped gave no error")
+}
+assert n==2
+assert c.query("select 1").unwrap().len()==1
+})
+assert said==""
+// a server that goes away ends the feeding too
+let gone=Atomic.new(0)
+let said2=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+let _q=front(mut p)
+send(p,m(71,[0]+b16(0)))
+let _first=front(mut p)
+c.close()
+gone.store(1)
+""
+},|port|{
+var c=pg.connect(opts(port)).unwrap()
+var n=0
+let r=c.copy_in_stream("copy t from stdin",||{
+n+=1
+for _i in 0..1000{
+if n==1 or gone.load()==1{
+break
+}
+task.sleep(5)
+}
+ok(if n<50{some(Bytes.of([49,10]))}else{none})
+})
+assert r.is_err()
+assert n==2
+assert not c.is_open()
+})
+assert said2==""
+}
+// A COPY TO STDOUT that the sink stops at its first piece, from a server that sends `first`, then `last` when `wait` says so (or at once); `alone`: the server takes no other
+// connection. The result as text, whether the connection is open, and the pieces the sink had.
+fn stopped_copy(first:Bytes,last:Bytes,alone:Bool)->(Str,Bool,Int)!net!async{
+with net=net.fake([]){
+let l=net.listen("",0).unwrap().with_timeout(5000)
+let port=l.port()
+task.scope(|s|{
+let srv=s.spawn(||{
+let c1=l.accept().unwrap().with_timeout(5000)
+var p=peer(c1)
+let _s=startup(mut p)
+send(p,welcome())
+let _q=front(mut p)
+if alone{
+l.close()
+}
+send(p,first)
+if not alone and last.len()>0{
+// the cancel request, then an answer that does not mind it
+let c2=l.accept().unwrap().with_timeout(5000)
+var q=peer(c2)
+let _ask=need(mut q,16)
+c2.close()
+send(p,last)
+}
+while front(mut p).is_some(){}
+c1.close()
+l.close()
+})
+var c=pg.connect(opts(port)).unwrap()
+var n=0
+let r=c.copy_out_stream("copy t to stdout",|_b|{
+n+=1
+false
+})
+let open=c.is_open()
+c.close()
+srv.join()
+(match r{
+ok(x)=>"ok {x.tag}"
+err(pg.Err.Net(_))=>"net"
+err(pg.Err.Param(why))=>"param {why}"
+err(pg.Err.Server(d))=>"server {d.code}"
+err(e)=>"{e}"
+},open,n)
+})
+}
+}
+test"a COPY TO STDOUT that its sink stopped is never ok"{
+let start=joined([m(72,[0]+b16(0)),m(100,[49,10]),m(100,[50,10])])
+let rest=joined([m(100,[51,10]),m(99,[]),done("COPY 3"),ready(73)])
+let ended="param the sink stopped the COPY and the server had sent all of it"
+// the request came too late, and the server had ended before the sink was asked
+assert stopped_copy(start,rest,false)==(ended,true,1)
+assert stopped_copy(start.plus(rest),Bytes.of([]),false)==(ended,true,1)
+assert stopped_copy(start.plus(rest),Bytes.of([]),true)==(ended,true,1)
+assert stopped_copy(start,joined([error("57014","canceling statement due to user request"),ready(73)]),false)==("server 57014",true,1)
+// the request cannot be sent: its error is the result, and the connection is closed so that the server stops
+assert stopped_copy(start,rest,true)==("net",false,1)
+}
+test"a wait for a notification says why the connection ended"{
+for(last,want)in[(error("57P01","terminating connection due to administrator command"),"server 57P01"),(ready(84),"proto"),(m(50,[]),"proto"),(Bytes.of([]),"closed")]{
+let said=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+send(p,last)
+""
+},|port|{
+var c=pg.connect(opts(port)).unwrap()
+let got=match c.wait_notification(){
+err(pg.Err.Server(d))=>"server {d.code}"
+err(pg.Err.Proto(_))=>"proto"
+err(pg.Err.Closed)=>"closed"
+r=>"{r.is_ok()}"
+}
+assert got==want
+assert not c.is_open()
+assert c.query("select 1")==err(pg.Err.Closed)
+})
+assert said==""
+}
+// the notifications that came before the end are given first, whether a wait or a statement read them
+for by_query in[false,true]{
+let note=|s:Str|m(65,b32(55)+cs("jobs")+cs(s))
+let last=joined([note("1"),note("2"),error("57P01","terminating connection due to administrator command")])
+let said=run(|c|{
+var p=peer(c)
+let _s=startup(mut p)
+send(p,welcome())
+let _q=front(mut p)
+send(p,joined([done("LISTEN"),ready(73),if by_query{last}else{note("0")}]))
+if not by_query{
+let _again=front(mut p)
+send(p,joined([done("SET"),ready(73),last]))
+}
+""
+},|port|{
+var c=pg.connect(opts(port)).unwrap()
+c.query("listen jobs").unwrap()
+if not by_query{
+assert c.wait_notification().unwrap().payload=="0"
+c.query("set x").unwrap()
+}
+assert c.wait_notification().unwrap().payload=="1"
+assert c.wait_notification().unwrap().payload=="2"
+match c.wait_notification(){
+err(pg.Err.Server(d))=>assert d.code=="57P01"
+_=>panic("no reason")
+}
+assert c.wait_notification()==err(pg.Err.Closed)
+})
+assert said==""
+}
+}
 test"a cancel request is the 16 bytes of the protocol on a new connection, with the backend's pid and key"{
 with net=net.fake([]){
 let l=net.listen("",0).unwrap().with_timeout(5000)
@@ -925,23 +1121,23 @@ assert hostile(Bytes.of([68]+b32(100)+[0,1,0,0]),|mut _o|{})=="closed"
 // an unknown tag
 assert hostile(m(107,[1,2,3]),|mut _o|{})=="proto a message with the unknown tag 107"
 // a DataRow whose field is longer than the message
-assert hostile(joined([rowdesc([("n",23,0)]),m(68,b16(1)+b32(1000)+[49])]),|mut _o|{})=="proto a message with tag 68 that is cut short"
+assert hostile(joined([rowdesc([("n",23,0)]),m(68,b16(1)+b32(1000)+[49])]),|mut _o|{})=="proto a message with tag 68 that is not well formed"
 // a DataRow of two fields for one column
 assert hostile(joined([rowdesc([("n",23,0)]),datarow([txt("1"),txt("2")])]),|mut _o|{})=="proto a row of 2 columns for 1"
 // a field of a negative length that is not NULL
-assert hostile(joined([rowdesc([("n",23,0)]),m(68,b16(1)+b32(-2&4294967295))]),|mut _o|{})=="proto a message with tag 68 that is cut short"
+assert hostile(joined([rowdesc([("n",23,0)]),m(68,b16(1)+b32(-2&4294967295))]),|mut _o|{})=="proto a message with tag 68 that is not well formed"
 // a row without a description
-assert hostile(datarow([txt("1")]),|mut _o|{})=="proto a row of 1 columns for 0"
+assert hostile(datarow([txt("1")]),|mut _o|{})=="proto message 68 out of turn"
 // a value that is not well formed for its type
 assert hostile(joined([rowdesc([("n",23,1)]),datarow([some(Bytes.of([1,2]))])]),|mut _o|{})=="proto a int4 value that is not well formed"
 // a RowDescription that says 1,000 columns in 10 bytes
-assert hostile(m(84,b16(1000)+[0,0,0,0]),|mut _o|{})=="proto a message with tag 84 that is cut short"
+assert hostile(m(84,b16(1000)+[0,0,0,0]),|mut _o|{})=="proto a message with tag 84 that is not well formed"
 // more rows than the limit
 let three=joined([rowdesc([("n",23,0)]),datarow([txt("1")]),datarow([txt("2")]),datarow([txt("3")]),done("SELECT 3"),ready(73)])
 assert hostile(three,|mut o|{o.max_rows=2})=="proto more than 2 rows in one operation"
 assert hostile(three,|mut o|{o.max_rows=3})=="ok 1 open"
 // a ReadyForQuery with a state that is not one
-assert hostile(m(90,[88]),|mut _o|{})=="proto a message with tag 90 that is cut short"
+assert hostile(joined([done("SET"),m(90,[88])]),|mut _o|{})=="proto a message with tag 90 that is not well formed"
 }
 test"a server that stalls: connecting, a statement and a wait for a notification end at the time limit"{
 // the server reads the startup and then says nothing

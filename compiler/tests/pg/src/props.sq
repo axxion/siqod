@@ -161,10 +161,10 @@ c2.feed(auth(5,[1,2,3,4]))
 assert ended(c2).starts_with("auth the server asks for an md5 password hash and allow_md5 is off")
 var c3=started(false)
 c3.feed(auth(5,[1,2,3]))
-assert ended(c3).starts_with("proto a message with tag 82 that is cut short")
+assert ended(c3).starts_with("proto a message with tag 82 that is not well formed")
 var c4=started(false)
 c4.feed(auth(5,[1,2,3,4,5]))
-assert ended(c4).starts_with("proto a message with tag 82 that is cut short")
+assert ended(c4).starts_with("proto a message with tag 82 that is not well formed")
 var o5=opts()
 o5.password=secret.Secret.new("")
 var c5=pg.core(o5,o5.nonce)
@@ -273,11 +273,13 @@ var f=idle()
 f.feed(Bytes.of([33,0,0,0,4]))
 assert ended(f).starts_with("proto a message with the unknown tag 33")
 var g=idle()
-g.feed(m(90,[]))
-assert ended(g).starts_with("proto a message with tag 90 that is cut short")
+g.query("x").unwrap()
+g.feed(done("SET").plus(m(90,[])))
+assert ended(g).starts_with("proto a message with tag 90 that is not well formed")
 var h=idle()
-h.feed(m(90,[88]))
-assert ended(h).starts_with("proto a message with tag 90 that is cut short")
+h.query("x").unwrap()
+h.feed(done("SET").plus(m(90,[88])))
+assert ended(h).starts_with("proto a message with tag 90 that is not well formed")
 }
 test"a dead core says why, and a new operation is refused"{
 var c=idle()
@@ -338,15 +340,15 @@ test"a row that does not match its description breaks the protocol"{
 let(a,_s)=answer([rowdesc([("a",23,0)]),datarow([some("1".to_bytes()),some("2".to_bytes())])])
 assert a.starts_with("proto a row of 2 columns for 1")
 let(b,_t)=answer([datarow([some("1".to_bytes())])])
-assert b.starts_with("proto a row of 1 columns for 0")
+assert b.starts_with("proto message 68 out of turn")
 let(c,_u)=answer([rowdesc([("a",23,0)]),m(68,b16(1)+b32(10)+[49])])
-assert c.starts_with("proto a message with tag 68 that is cut short")
+assert c.starts_with("proto a message with tag 68 that is not well formed")
 let(d,_v)=answer([rowdesc([("a",23,0)]),datarow([some("x".to_bytes())])])
 assert d.starts_with("proto a integer value that is not well formed")
 let(e,_w)=answer([rowdesc([("a",23,7)])])
 assert e.starts_with("proto a message with tag 84")
 let(f,_x)=answer([m(110,[])])
-assert f.starts_with("proto NoData in a simple query")
+assert f.starts_with("proto message 110 out of turn")
 }
 test"integers in binary form, with the sign taken from the first byte"{
 assert one_value(21,1,Bytes.of([255,254]))=="Int(-2)"
@@ -1050,4 +1052,356 @@ assert ends([empty,empty,empty,ready()])=="ok 3"
 assert ends([empty,empty,empty,empty]).starts_with("proto ")
 assert ends([desc,row,row,done("SELECT 2"),desc,row,done("SELECT 1"),ready()])=="ok 2"
 assert ends([desc,row,row,done("SELECT 2"),desc,row,row]).starts_with("proto ")
+}
+// ------------------------------------------------------------------ what may come, state by state
+// A well formed message of every kind by its letter: the tag itself for most; `0` AuthenticationOk, `o` NoticeResponse.
+fn sample(k:Str)->Bytes{
+match k{
+"1"=>m(49,[])
+"2"=>m(50,[])
+"3"=>m(51,[])
+"n"=>m(110,[])
+"t"=>m(116,b16(0))
+"T"=>rowdesc([("c",25,0)])
+"D"=>datarow([some("1".to_bytes())])
+"C"=>done("SELECT 1")
+"I"=>m(73,[])
+"G"=>m(71,[0]+b16(1)+b16(0))
+"H"=>m(72,[1]+b16(1)+b16(1))
+"d"=>m(100,[49])
+"c"=>m(99,[])
+"K"=>m(75,b32(7)+b32(8))
+"Z"=>ready()
+"0"=>auth(0,[])
+"v"=>m(118,b32(196608)+b32(1)+cs("_pq_.x"))
+"S"=>m(83,cs("a")+cs("b"))
+"A"=>m(65,b32(7)+cs("ch")+cs("text"))
+"o"=>m(78,[83]+cs("NOTICE")+[67]+cs("00000")+[77]+cs("hello")+[0])
+"E"=>error("22012","division by zero")
+"s"=>m(115,[])
+"W"=>m(87,[0]+b16(0))
+_=>panic("no message {k}")
+}
+}
+const EVERY:Str="123ntTDCIGHdcKZ0vSAoEsW"
+fn letters(t:Str)->List[Str]{
+var out:List[Str]=[]
+for i in 0..t.byte_len(){
+out.push(t.byte_slice(i,i+1))
+}
+out
+}
+// After `before`, exactly the messages of `may` (and the ones that may come at any time) are taken; any other is a break of the protocol.
+fn holds(what:Str,make:||->pg.Core,before:Str,may:Str){
+for k in letters(EVERY){
+var c=make()
+let _q=c.take()
+for b in letters(before){
+c.feed(sample(b))
+}
+if c.is_dead(){
+panic("{what} `{before}`: ended before `{k}`")
+}
+c.feed(sample(k))
+let fine=may.contains(k)or"SAoE".contains(k)
+if c.is_dead()==fine{
+panic("{what} `{before}` then `{k}`: dead is {c.is_dead()}")
+}
+if not fine and not ended(c).starts_with("proto "){
+panic("{what} `{before}` then `{k}`: {ended(c)}")
+}
+}
+}
+fn with_query()->pg.Core{
+var c=idle()
+c.query("x").unwrap()
+c
+}
+fn with_exec()->pg.Core{
+var c=idle()
+c.exec("x",[]).unwrap()
+c
+}
+// A prepared statement (one that gives rows, or not), and a run of it.
+fn with_run(rows:Bool)->pg.Core{
+var c=idle()
+c.prepare("p","x").unwrap()
+for k in letters(if rows{"1tTZ"}else{"1tnZ"}){
+c.feed(sample(k))
+}
+assert ended_ok(mut c)
+c.run("p",[]).unwrap()
+c
+}
+fn ended_ok(mut c:pg.Core)->Bool{
+match c.finish(){
+some(ok(_))=>true
+_=>false
+}
+}
+test"each state of an operation takes the messages the protocol has there, and no other"{
+for(before,may)in[("","TCIGH"),("T","TDC"),("TD","TDC"),("TDT","TDC"),("TDC","TCIGHZ"),("C","TCIGHZ"),("I","TCIGHZ"),("H","dc"),("Hd","dc"),("Hdc","C"),("HdcC","TCIGHZ"),("G",""),("E","Z"),("TDE","Z"),("CE","Z"),("oSA","TCIGH")]{
+holds("query",with_query,before,may)
+}
+for(before,may)in[("","1"),("1","t"),("1t","Tn"),("1tT","2"),("1tn","2"),("1tT2","DC"),("1tT2D","DC"),("1tT2DC","Z"),("1tn2","CI"),("1tn2C","Z"),("1tn2I","Z"),("E","Z"),("1E","Z"),("1tE","Z"),("1tT2DE","Z"),("1tn2CE","Z")]{
+holds("exec",with_exec,before,may)
+}
+for(before,may)in[("","1"),("1","t"),("1t","Tn"),("1tT","Z"),("1tn","Z"),("1E","Z")]{
+holds("prepare",||{
+var c=idle()
+c.prepare("p","x").unwrap()
+c
+},before,may)
+}
+for(before,may)in[("","2"),("2","DC"),("2D","DC"),("2DC","Z"),("E","Z")]{
+holds("run with rows",||with_run(true),before,may)
+}
+for(before,may)in[("","2"),("2","CI"),("2C","Z")]{
+holds("run without rows",||with_run(false),before,may)
+}
+for(before,may)in[("","3"),("3","Z"),("E","Z")]{
+holds("close",||{
+var c=idle()
+c.close_statement("p").unwrap()
+c
+},before,may)
+}
+}
+test"a statement with rules may give several descriptions and one tag: the rows of the last are its rows"{
+let(what,sets)=answer([rowdesc([("a",23,0)]),datarow([some("1".to_bytes())]),rowdesc([("b",23,0),("c",23,0)]),datarow([some("2".to_bytes()),some("3".to_bytes())]),done("INSERT 0 1"),ready()])
+assert what=="ok"and sets.len()==1
+assert sets[0].tag=="INSERT 0 1"and sets[0].rows==[[pg.Value.Int(2),pg.Value.Int(3)]]
+}
+test"a COPY FROM STDIN is answered after its data has ended and not before"{
+holds("copy_from",||{
+var c=idle()
+c.copy_from("x","1".to_bytes()).unwrap()
+c
+},"G","C")
+let feeding=||->pg.Core{
+var c=idle()
+c.copy_start("x").unwrap()
+c.feed(sample("G"))
+assert c.copy_ready()
+c
+}
+holds("copy_start",feeding,"","")
+holds("copy_end",||{
+var c=feeding()
+c.copy_end()
+c
+},"","C")
+holds("copy_abort",||{
+var c=feeding()
+c.copy_abort("no")
+c
+},"","")
+// the server's error, and the end of the core, end the feeding too
+var c=feeding()
+c.feed(sample("E"))
+assert not c.copy_ready()
+var d=feeding()
+d.hangup()
+assert not d.copy_ready()
+}
+test"the login takes its messages once and in order, and nothing else"{
+let last=|before:Str|->pg.Core{
+var c=started(false)
+for k in letters(before){
+c.feed(sample(k))
+}
+c
+}
+for k in letters(EVERY){
+assert last(k).is_dead()!="0vo".contains(k)
+assert last("0"+k).is_dead()=="0123ntTDCIGHdcvEsW".contains(k)
+assert last("0K"+k).is_dead()=="0123ntTDCIGHdcvEsWK".contains(k)
+}
+assert last("0Z").is_idle()
+// a password is asked for once
+var o=opts()
+o.allow_cleartext=true
+for(first,second)in[(auth(3,[]),auth(3,[])),(auth(5,[1,2,3,4]),auth(5,[1,2,3,4])),(auth(5,[1,2,3,4]),auth(3,[])),(auth(3,[]),auth(10,cs("SCRAM-SHA-256")+[0]))]{
+var c=pg.core(o,o.nonce)
+c.start()
+let _s=c.take()
+c.feed(first)
+assert c.take().byte_at(0)==112
+c.feed(second)
+assert c.take().len()==0
+assert ended(c).starts_with("proto")
+}
+}
+test"with no operation under way only what the server may say at any time is taken, and an error is why it ends the connection"{
+for k in letters(EVERY){
+var c=idle()
+c.feed(sample(k))
+assert c.is_dead()!="SAo".contains(k)
+assert ended(c).starts_with(if"SAo".contains(k){"waiting"}else if k=="E"{"server 22012"}else{"proto "})
+}
+// a second ReadyForQuery changes nothing of what the first said
+var c=with_query()
+c.feed(Bytes.join_all([sample("C"),ready(),m(90,[84])]))
+assert c.tx_status()==73
+assert c.is_dead()
+}
+test"a statement of no columns gives rows of none, and one that gives no rows none"{
+let none_row=datarow([])
+var c=with_query()
+c.feed(Bytes.join_all([rowdesc([]),none_row,none_row,done("SELECT 2"),ready()]))
+assert c.finish().unwrap().unwrap()[0].rows.len()==2
+breaks(a_query,[none_row,done("SELECT 1"),ready()])
+breaks(a_query,[rowdesc([]),ready()])
+let head=[sample("1"),sample("t")]
+assert answered(an_exec,head+[rowdesc([]),sample("2"),none_row,done("SELECT 1"),ready()])==("ok 1",false)
+breaks(an_exec,head+[sample("n"),sample("2"),none_row,done("SELECT 1"),ready()])
+}
+test"every message is read to its last byte and has every byte it needs"{
+let state=|k:Str|->(||->pg.Core,Str){
+match k{
+"1"=>(with_exec,"")
+"t"=>(with_exec,"1")
+"n"=>(with_exec,"1t")
+"2"=>(with_exec,"1tT")
+"D"=>(with_query,"T")
+"Z"=>(with_query,"C")
+"c"=>(with_query,"H")
+"K"=>(||started(false),"0")
+"0"|"v"=>(||started(false),"")
+"3"=>(||{
+var c=idle()
+c.close_statement("p").unwrap()
+c
+},"")
+_=>(with_query,"")
+}
+}
+for k in letters("123ntTDCIGHcKZ0vSAoE"){
+let(make,before)=state(k)
+let whole=sample(k).to_list()
+let tag=whole[0]
+let body=whole[5..whole.len()]
+let end=|b:List[Int]|->Str{
+var c=make()
+let _q=c.take()
+for x in letters(before){
+c.feed(sample(x))
+}
+c.feed(m(tag,b))
+if c.is_dead(){ended(c)}else{"open"}
+}
+assert end(body)=="open"
+if k!="K"{
+// (a longer key is a key)
+assert end(body+[0]).starts_with("proto ")
+}
+if body.len()>0{
+assert end(body[0..body.len()-1]).starts_with("proto ")
+assert end([]).starts_with("proto ")
+}
+}
+breaks(a_query,[m(75,b32(7)+[1]*257)])
+for bad in[[2]+b16(0),[0]+b16(1)+b16(1),[1]+b16(1)+b16(2),[0]+b16(-1&65535),[0]+b16(2)+b16(0)]{
+breaks(a_query,[m(71,bad)])
+breaks(a_query,[m(72,bad)])
+}
+}
+// An ErrorResponse of these fields, the 0 at the end not added.
+fn fields(xs:List[(Str,List[Int])])->List[Int]{
+var out:List[Int]=[]
+for(k,v)in xs{
+out=out+k.to_bytes().to_list()+v
+}
+out
+}
+test"an error or a notice that is not well formed is a break of the protocol, whatever it lacks"{
+let sev=("S",cs("ERROR"))
+let code=("C",cs("23505"))
+let text=("M",cs("dup"))
+let good=fields([sev,code,text])
+let bad=[
+good,
+good+[0,0],
+good+[0]+good+[0],
+fields([sev,code,("M",[98,255,0])])+[0],
+fields([sev,code,text,("D",[195,0])])+[0],
+fields([sev,code,("M",[100,117,112])]),
+fields([sev,code])+[0],
+fields([sev,text])+[0],
+fields([code,text])+[0],
+fields([sev,("C",cs("2350")),text])+[0],
+fields([sev,("C",cs("23 05")),text])+[0],
+fields([sev,code,text,("P",cs("x"))])+[0],
+fields([sev,code,text,("P",cs("-1"))])+[0],
+[0],
+[]
+]
+for b in bad{
+breaks(a_query,[m(69,b),ready()])
+breaks(a_query,[m(78,b),done("SET"),ready()])
+}
+assert answered(a_query,[m(69,good+[0]),ready()])==("server 23505",false)
+// a field of a letter nobody knows yet is passed over
+assert answered(a_query,[m(69,good+[122]+cs("new")+[0]),ready()])==("server 23505",false)
+// the notices past the ones that are kept are read too
+var c=with_query()
+for _i in 0..70{
+c.feed(sample("o"))
+}
+assert c.take_notices().len()==64
+var d=with_query()
+for _i in 0..70{
+d.feed(sample("o"))
+}
+d.feed(m(78,good))
+assert ended(d).starts_with("proto ")
+}
+test"an error of the login may be in the server's own encoding: its code is kept"{
+var c=started(false)
+c.feed(m(69,fields([("S",[214,76,220,77,67,220,76,0]),("V",cs("FATAL")),("C",cs("28P01")),("M",[254,105,102,114,101,0])])+[0]))
+match c.finish(){
+some(err(pg.Err.Server(d)))=>{
+assert d.code=="28P01"and d.severity=="FATAL"and d.message=="\u{fe}ifre"
+}
+_=>panic("no server error")
+}
+var e=started(false)
+e.feed(m(69,fields([("S",cs("FATAL")),("C",cs("28P01")),("M",cs("x"))])))
+assert ended(e).starts_with("proto ")
+}
+test"a numeric in text is a number as the server writes one; anything else stays its text"{
+for t in["0","-0.5","12.50","00012","123456789012345678901234567890.000001"]{
+assert one_value(1700,0,t.to_bytes()).starts_with("Dec(")
+}
+for t in["1e5","1E5","1e-5","1e999999","-1e-99999","1.5e3","+1",".5","5.","-","","1.2.3","NaN","Infinity","-Infinity"," 1","1_0"]{
+assert one_value(1700,0,t.to_bytes())==pg.Value.Text(t).show()
+}
+// longer than the 131,072 and 16,383 digits the type holds
+let whole="9".repeat(131072)
+let part="9".repeat(16384)
+assert one_value(1700,0,"-{whole}.{part}".to_bytes()).starts_with("Text(")
+assert one_value(1700,0,"9".repeat(5000).to_bytes()).starts_with("Dec(")
+}
+test"max_rows counts what an operation keeps: a streamed COPY keeps nothing and has no such limit"{
+var o=opts()
+o.max_rows=2
+let piece=sample("d")
+for stream in[true,false]{
+var c=pg.core(o,o.nonce)
+c.start()
+c.feed(Bytes.join_all([auth(0,[]),ready()]))
+assert ended_ok(mut c)
+if stream{
+c.copy_to("x").unwrap()
+}else{
+c.query("x").unwrap()
+}
+c.feed(Bytes.join_all([sample("H"),piece,piece,piece,sample("c"),done("COPY 3"),ready()]))
+if stream{
+assert c.take_copy().len()==3
+assert ended(c)=="ok 1"
+}else{
+assert ended(c).starts_with("proto more than 2 COPY data messages")
+}
+}
 }
