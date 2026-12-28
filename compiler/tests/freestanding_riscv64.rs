@@ -86,7 +86,7 @@ fn images_are_loadable_kernels() {
     }
     // Files, the network and C are refused as on `freestanding`.
     let errs = common::build_target("t.sq", "use std.fs\nprint(fs.exists(\"x\"))\n", "freestanding-riscv64", false).unwrap().unwrap_err();
-    assert!(errs[0].contains("no operating system"), "{errs:?}");
+    assert!(errs[0].contains("E0218") && errs[0].contains("no operating system"), "{errs:?}");
 }
 
 /// The task programs give the interpreter's output on the UART, without leaks.

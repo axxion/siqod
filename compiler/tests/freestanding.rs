@@ -109,7 +109,7 @@ fn freestanding_limits_and_failures() {
     // `io.write` has no newline and `proc.exit` ends the entry with its status; standard input is refused.
     assert_eq!(boot(&build("use std.proc\nio.write(\"a\")\nio.write(\"b\")\nproc.exit(5)\nprint(\"not reached\")\n", true)), (5, "ab".to_string()));
     let errs = common::build_target("t.sq", "use std.fs\nprint(fs.exists(\"x\"))\n", "freestanding", false).unwrap().unwrap_err();
-    assert!(errs[0].contains("no operating system"), "{errs:?}");
+    assert!(errs[0].contains("E0218") && errs[0].contains("no operating system"), "{errs:?}");
     let errs = common::build_target("t.sq", "print(io.read_line().unwrap_or(\"\"))\n", "freestanding", false).unwrap().unwrap_err();
     assert!(errs[0].contains("no standard input"), "{errs:?}");
 }

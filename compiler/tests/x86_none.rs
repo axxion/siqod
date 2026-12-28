@@ -415,13 +415,11 @@ fn the_raw_system_call_loads_number_and_arguments_and_makes_the_call() {
 
 #[test]
 fn the_raw_system_call_is_refused_on_every_other_target_and_the_interpreter_stops() {
-    for target in ["linux", "windows", "macos", "wasm", "linux-arm64", "linux-riscv64", "freestanding", "uefi-x86_64"] {
+    for target in ["linux", "windows", "macos", "wasm", "linux-arm64", "linux-riscv64", "freestanding", "freestanding-riscv64", "freestanding-riscv32", "uefi-x86_64"] {
         match common::build_target("t.sq", SYSC_SRC, target, false) {
             Some(Err(errs)) => {
                 let all = errs.join("\n");
-                // The wasm backend has its own refusal of a builtin it has no code for.
-                let ok = if target == "wasm" { all.contains("sysc.syscall4") && all.contains("not supported") } else { all.contains("E0218") && all.contains("x86_64-none") };
-                assert!(ok, "{target}: {all}");
+                assert!(all.contains("E0218") && all.contains("x86_64-none"), "{target}: {all}");
             }
             other => panic!("{target}: expected E0218, got {:?}", other.map(|r| r.map(|b| b.len()))),
         }
@@ -436,7 +434,7 @@ const SYSC_DEAD_SRC: &str = "use std.sysc\n\nfn unused_call() -> Int !unsafe {\n
 
 #[test]
 fn the_raw_system_call_in_a_function_nobody_calls_is_refused_on_every_other_target() {
-    for target in ["linux", "windows", "macos", "linux-arm64", "linux-riscv64", "freestanding", "uefi-x86_64"] {
+    for target in ["linux", "windows", "macos", "wasm", "linux-arm64", "linux-riscv64", "freestanding", "freestanding-riscv64", "freestanding-riscv32", "uefi-x86_64"] {
         match common::build_target("t.sq", SYSC_DEAD_SRC, target, false) {
             Some(Err(errs)) => {
                 let all = errs.join("\n");
