@@ -404,6 +404,24 @@ compress.Tables{lbase:[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,8
 fn fixed_lengths()->List[Int]{
 [8]*144+[9]*112+[7]*24+[8]*8
 }
+// The fixed literal/length code (RFC 1951, 3.2.6) as `huff(fixed_lengths())` builds it, written entry by entry: every block with fixed
+// codes needs it, and short streams are mostly such blocks. Its codes have at most nine bits, so every entry of `fast` is filled.
+fn fixed_literals()->compress.Huff{
+var fast:Buf[U16]=Buf.new(1024)
+for i in 0..1024{
+// The bits of `i`, the first one read at the top.
+let r=i.to[U16]().reverse_bits().to[Int]()
+let c7=r>>9
+let c8=r>>8
+let e=if c7<24{(256+c7)*16+7}else if c8<192{(c8-48)*16+8}else if c8<200{(280+c8-192)*16+8}else{(144+(r>>7)-400)*16+9}
+fast[i]=e.to[U16]()
+}
+var counts=[0]*16
+counts[7]=24
+counts[8]=152
+counts[9]=112
+compress.Huff{fast:fast,counts:counts,symbols:[]}
+}
 // Inflates the stream starting at byte `from`. The bytes go into a buffer of about `size` bytes (the length the stream is expected to
 // have; 0 when not known: three times the input; with no limit a size over 2^26 starts at 2^26) that grows when the stream is longer. The answer is the buffer, how many of its
 // bytes the stream wrote and the offset after the stream. Past the written bytes the buffer has room (and anything): the copies of
@@ -452,7 +470,7 @@ olen+=len
 r.pos+=len
 }else if kind==1{
 if fixed.is_empty(){
-fixed.push(compress.huff(compress.fixed_lengths()).unwrap_or(compress.no_code()))
+fixed.push(compress.fixed_literals())
 fixed.push(compress.huff([5]*30).unwrap_or(compress.no_code()))
 }
 olen=compress.decode_block(mut r,mut out,olen,fixed[0],fixed[1],t,lim,max)?
@@ -774,8 +792,9 @@ fn hash3(data:Bytes,i:Int)->Int{
 ((data[i]<<10)^(data[i+1]<<5)^data[i+2])&32767
 }
 // The longest earlier match of the bytes at `i` longer than `shorter`, following the chain from `first`:
-// its length and distance, or (0, 0).
-fn longest(data:Bytes,i:Int,first:Int,prev:List[Int],shorter:Int)->(Int,Int){
+// its length and distance, or (0, 0). `hash` is the hash at `i`. With a table of heads smaller than the hash (`mask` below 32767) a
+// chain also holds positions of other hashes: they are passed without counting against `MAX_CHAIN`, so the answer is the one of the full table.
+fn longest(data:Bytes,i:Int,first:Int,prev:List[Int],shorter:Int,hash:Int,mask:Int)->(Int,Int){
 let most=data.len().min(i+258)-i
 var best=shorter.max(2)
 var dist=0
@@ -799,18 +818,28 @@ let next=prev[c&32767]
 if next>=c{
 return if dist==0{(0,0)}else{(best,dist)}
 }
-c=next
+if mask==32767 or compress.hash3(data,c)==hash{
 chain-=1
+}
+c=next
 }
 if dist==0{(0,0)}else{(best,dist)}
 }
 // Compresses `data` into blocks, the last one final.
 fn deflate_into(mut w:compress.Writer,data:Bytes){
 let n=data.len()
-let codes=compress.lookups()
-var head=[-1]*32768
-var prev=[-1]*32768
-var tokens:List[Int]=List.with_capacity(compress.BLOCK+2)
+// A short input has tables of its own size: filling 32768 entries would cost more than compressing it.
+var heads=32768
+if n<=4096{
+heads=256
+while heads<n{
+heads*=2
+}
+}
+let mask=heads-1
+var head=[-1]*heads
+var prev=[-1]*n.min(32768)
+var tokens:List[Int]=List.with_capacity(n.min(compress.BLOCK)+2)
 var block_start=0
 var done=0
 // A match found at `i - 1`, kept while the one at `i` may be longer.
@@ -824,10 +853,10 @@ var dist=0
 if i+2<n{
 let h=compress.hash3(data,i)
 if not pending or plen<compress.LAZY{
-(len,dist)=compress.longest(data,i,head[h],prev,if pending{plen}else{2})
+(len,dist)=compress.longest(data,i,head[h&mask],prev,if pending{plen}else{2},h,mask)
 }
-prev[i&32767]=head[h]
-head[h]=i
+prev[i&32767]=head[h&mask]
+head[h&mask]=i
 }
 if pending and plen>=3 and len<=plen{
 tokens.push(256+((plen-3)<<15)+pdist-1)
@@ -835,8 +864,8 @@ let stop=i-1+plen
 for k in i+1..stop{
 if k+2<n{
 let hk=compress.hash3(data,k)
-prev[k&32767]=head[hk]
-head[hk]=k
+prev[k&32767]=head[hk&mask]
+head[hk&mask]=k
 }
 }
 i=stop
@@ -854,7 +883,7 @@ pdist=dist
 i+=1
 }
 if tokens.len()>=compress.BLOCK{
-compress.block(mut w,data,block_start,done,tokens,false,codes)
+compress.block(mut w,data,block_start,done,tokens,false)
 tokens.clear()
 block_start=done
 }
@@ -862,44 +891,53 @@ block_start=done
 if pending{
 tokens.push(data[n-1])
 }
-compress.block(mut w,data,block_start,n,tokens,true,codes)
+compress.block(mut w,data,block_start,n,tokens,true)
 }
-// Codes of lengths 3 to 258 (`lcode`, 0 to 28) and of distances (`dcode`: distance - 1 below 256,
-// then 256 + (distance - 1) >> 7), with the tables of bases and extra bits.
-struct Lookups{
-lcode:List[Int]
-dcode:List[Int]
-t:compress.Tables
-fixed:List[Int]
+// The codes of a length (3 to 258: 0 to 28) and of a distance (1 to 32768: 0 to 29), and back from a code its base and the number
+// of its extra bits (the tables of RFC 1951, 3.2.5, computed: a table would be built again at every call of `deflate`).
+fn length_code(len:Int)->Int{
+let l=len-3
+if l<8{
+return l
 }
-fn lookups()->compress.Lookups{
-let t=compress.tables()
-var lcode=[0]*259
-for c in 0..29{
-let top=if c==28{259}else{t.lbase[c+1]}
-for len in t.lbase[c]..top{
-lcode[len]=c
+if l==255{
+return 28
 }
+let n=63-l.leading_zeros()
+4*(n-1)+((l>>(n-2))&3)
 }
-lcode[258]=28
-var dcode=[0]*512
-for c in 0..30{
-let top=if c==29{32769}else{t.dbase[c+1]}
-for d in t.dbase[c]..top{
-if d<=256{
-dcode[d-1]=c
-}else{
-dcode[256+((d-1)>>7)]=c
+fn length_extra(c:Int)->Int{
+if c<8 or c==28{0}else{(c>>2)-1}
 }
+fn length_base(c:Int)->Int{
+if c<8{
+return c+3
 }
+if c==28{
+return 258
 }
-compress.Lookups{lcode:lcode,dcode:dcode,t:t,fixed:compress.fixed_lengths()}
+((4+(c&3))<<((c>>2)-1))+3
 }
-fn dist_code(c:compress.Lookups,d:Int)->Int{
-if d<=256{c.dcode[d-1]}else{c.dcode[256+((d-1)>>7)]}
+fn dist_code(d:Int)->Int{
+let x=d-1
+if x<4{
+return x
+}
+let n=63-x.leading_zeros()
+2*n+((x>>(n-1))&1)
+}
+fn dist_extra(c:Int)->Int{
+if c<4{0}else{(c>>1)-1}
+}
+fn dist_base(c:Int)->Int{
+if c<4{c+1}else{((2+(c&1))<<((c>>1)-1))+1}
+}
+// The length of the fixed code of a literal/length symbol below 286 (`fixed_lengths`).
+fn fixed_length(sym:Int)->Int{
+if sym<144{8}else if sym<256{9}else if sym<280{7}else{8}
 }
 // Writes the tokens of `data[from..to]` as one block: stored, fixed or dynamic, whichever is shortest.
-fn block(mut w:compress.Writer,data:Bytes,from:Int,to:Int,tokens:List[Int],last:Bool,c:compress.Lookups){
+fn block(mut w:compress.Writer,data:Bytes,from:Int,to:Int,tokens:List[Int],last:Bool){
 var lf=[0]*286
 var df=[0]*30
 for tok in tokens{
@@ -907,8 +945,8 @@ if tok<256{
 lf[tok]+=1
 }else{
 let x=tok-256
-lf[257+c.lcode[(x>>15)+3]]+=1
-df[compress.dist_code(c,(x&32767)+1)]+=1
+lf[257+compress.length_code((x>>15)+3)]+=1
+df[compress.dist_code((x&32767)+1)]+=1
 }
 }
 lf[256]=1
@@ -939,15 +977,15 @@ var dynamic=0
 var fix=0
 for sym in 0..286{
 dynamic+=lf[sym]*ll[sym]
-fix+=lf[sym]*c.fixed[sym]
+fix+=lf[sym]*compress.fixed_length(sym)
 }
 for sym in 265..286{
-extra+=lf[sym]*c.t.lextra[sym-257]
+extra+=lf[sym]*compress.length_extra(sym-257)
 }
 for d in 0..30{
 dynamic+=df[d]*dl[d]
 fix+=df[d]*5
-extra+=df[d]*c.t.dextra[d]
+extra+=df[d]*compress.dist_extra(d)
 }
 dynamic+=17+3*hclen
 for r in runs{
@@ -979,7 +1017,8 @@ return
 w.put(final,1)
 if fix<=dynamic{
 w.put(1,2)
-compress.write_symbols(mut w,tokens,c,compress.codes_of(c.fixed),c.fixed,compress.codes_of([5]*30),[5]*30)
+let fixed=compress.fixed_lengths()
+compress.write_symbols(mut w,tokens,compress.codes_of(fixed),fixed,compress.codes_of([5]*30),[5]*30)
 }else{
 w.put(2,2)
 w.put(hlit-257,5)
@@ -996,11 +1035,11 @@ if sym>=16{
 w.put(r>>5,[2,3,7][sym-16])
 }
 }
-compress.write_symbols(mut w,tokens,c,compress.codes_of(ll),ll,compress.codes_of(dl),dl)
+compress.write_symbols(mut w,tokens,compress.codes_of(ll),ll,compress.codes_of(dl),dl)
 }
 }
 // The tokens, then the end of the block, in the given codes.
-fn write_symbols(mut w:compress.Writer,tokens:List[Int],c:compress.Lookups,lcodes:List[Int],llens:List[Int],dcodes:List[Int],dlens:List[Int]){
+fn write_symbols(mut w:compress.Writer,tokens:List[Int],lcodes:List[Int],llens:List[Int],dcodes:List[Int],dlens:List[Int]){
 for tok in tokens{
 if tok<256{
 w.put(lcodes[tok],llens[tok])
@@ -1008,17 +1047,17 @@ w.put(lcodes[tok],llens[tok])
 let x=tok-256
 let len=(x>>15)+3
 let d=(x&32767)+1
-let lc=c.lcode[len]
+let lc=compress.length_code(len)
 w.put(lcodes[257+lc],llens[257+lc])
-let le=c.t.lextra[lc]
+let le=compress.length_extra(lc)
 if le>0{
-w.put(len-c.t.lbase[lc],le)
+w.put(len-compress.length_base(lc),le)
 }
-let dc=compress.dist_code(c,d)
+let dc=compress.dist_code(d)
 w.put(dcodes[dc],dlens[dc])
-let de=c.t.dextra[dc]
+let de=compress.dist_extra(dc)
 if de>0{
-w.put(d-c.t.dbase[dc],de)
+w.put(d-compress.dist_base(dc),de)
 }
 }
 }

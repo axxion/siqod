@@ -52,3 +52,16 @@ fn duration_reads_back_what_duration_text_writes() {
     assert!(o.stdout.contains("2 passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The paths for short inputs of `std.compress` and `std.hash` give the bytes and the values of the general paths.
+#[test]
+fn short_inputs_give_what_the_general_paths_give() {
+    let dir = common::scratch("short-inputs");
+    std::fs::write(dir.join("s.sq"), include_str!("lib/short_inputs.sq").replace("\r\n", "\n")).unwrap();
+    let native = cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))));
+    let args: &[&str] = if native { &["test", "--native", "s.sq"] } else { &["test", "s.sq"] };
+    let o = common::siq_in(&dir, args);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("3 passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
