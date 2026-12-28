@@ -156,14 +156,7 @@ fn help()->Str{
 // `default`; a list that does not parse ends the process with status 2.
 fn passes_of(default:Int)->Int!io!env!unsafe!ffi{
 match opt.from_args(args(),default){
-ok(p)=>{
-var extra=0
-match optdbg.parse_cli(args()){
-ok(c)=>if c.active{extra=opt.OPTDBG}
-err(_)=>{}
-}
-p|extra
-}
+ok(p)=>p
 err(e)=>{
 io.eprint("error: {e}")
 proc.quit(2)
@@ -228,22 +221,14 @@ out.push(line)
 }
 out.join("\n")
 }
-fn start_optdbg()->Bool!fs!env!io!unsafe!ffi{
+// What the command line and its variables ask of the optimizer (`optdbg.sq`); flags that cannot be read end the process with status 2.
+fn optdbg_session()->optdbg.Session!env!io!unsafe!ffi{
 match optdbg.parse_cli(args()){
-ok(cfg)=>{
-match optdbg.begin(cfg){
-ok(b)=>b
+ok(c)=>optdbg.session(c)
 err(e)=>{
 io.eprint("error: {e}")
 proc.quit(2)
-false
-}
-}
-}
-err(e)=>{
-io.eprint("error: {e}")
-proc.quit(2)
-false
+optdbg.no_session()
 }
 }
 }
@@ -275,7 +260,6 @@ check.cli(lockfile.without_flags(args()))
 build.cli(lockfile.without_flags(args()))
 }else if command=="run"{
 // run [FILE|DIR] [--no-opt] [-- ARGS...]; run ... --watch [--interval MS] [--max-runs N] [--for SECONDS]: hotrun.sq
-let dbg_on=start_optdbg()
 let run_args=lockfile.without_flags(args())
 if hotrun.wants(run_args){
 // (`--watch` builds with a `siq build` of its own, which the optimizer debugging flags do not reach: it refuses them as unknown.)
@@ -283,7 +267,6 @@ hotrun.cli(run_args)
 }else{
 runner.cli(run_args)
 }
-optdbg.finish(dbg_on)
 }else if command=="test"{
 // test [FILE...] [--json] [--no-opt]
 tester.cli(lockfile.without_flags(args()))
@@ -426,8 +409,11 @@ stdgen.cli(args())
 stdgen.topics_cli(args())
 }else if command=="psir"{
 // psir PATH STDDIR [rc]: the lowered program of a file or package.
-match front.dump(args()[1],args()[2],args().contains("rc"),args().contains("comptime"),passes_of(0)){
-ok(out)=>print(out)
+let dbg=optdbg_session()
+let out=front.dump(args()[1],args()[2],args().contains("rc"),args().contains("comptime"),passes_of(0),dbg)
+optdbg.flush(dbg)
+match out{
+ok(text)=>print(text)
 err(message)=>print(build.error_text(message))
 }
 }else if not["lex","parse","resolve","types","typeck","effects","ownership","sir","code","fmtdump"].contains(command){
@@ -441,12 +427,18 @@ proc.quit(2)
 match srcread.text(args()[1]){
 ok(text)=>{
 if args().contains("async"){
-match lower.dump_async(text,args()[2],passes_of(opt.ALL)){
+let dbg=optdbg_session()
+let waiting=lower.dump_async(text,args()[2],passes_of(opt.ALL),dbg)
+optdbg.flush(dbg)
+match waiting{
 ok(out)=>print(out)
 err(message)=>print(build.error_text(message))
 }
 }else{
-match lower.dump(text,args()[2],args().contains("rc"),args().contains("comptime"),passes_of(0)){
+let dbg=optdbg_session()
+let out=lower.dump(text,args()[2],args().contains("rc"),args().contains("comptime"),passes_of(0),dbg)
+optdbg.flush(dbg)
+match out{
 ok(out)=>print(out)
 err(message)=>print(build.error_text(message))
 }
@@ -461,7 +453,10 @@ let path=args()[1].replace("\\","/")
 if has("async"){
 match srcread.text(path){
 ok(text)=>{
-match lower.dump_async(text,std_arg(),passes_of(opt.ALL)){
+let dbg=optdbg_session()
+let waiting=lower.dump_async(text,std_arg(),passes_of(opt.ALL),dbg)
+optdbg.flush(dbg)
+match waiting{
 ok(out)=>emit(out)
 err(message)=>dump_failed(message)
 }
@@ -477,17 +472,17 @@ ok(text)=>emit(text)
 err(message)=>dump_failed(message)
 }
 }else{
-let dbg_on=start_optdbg()
+let dbg=optdbg_session()
 let lowered=args().contains("--lowered")
 let only_checked=args().contains("--verify")or args().contains("--verify-each")
 let out=if lowered{
-front.dump(path,std_arg(),args().contains("--rc"),false,passes_of(0)&opt.VERIFY)
+front.dump(path,std_arg(),args().contains("--rc"),false,passes_of(0)&opt.VERIFY,dbg)
 }else if only_checked{
-front.program_at(path,std_arg(),true,true,passes_of(opt.ALL)|(if has("opt-again"){opt.AGAIN}else{0})).map(|_p|"")
+front.program_at(path,std_arg(),true,true,passes_of(opt.ALL)|(if has("opt-again"){opt.AGAIN}else{0}),dbg).map(|_p|"")
 }else{
-front.dump(path,std_arg(),true,true,passes_of(opt.ALL)|(if has("opt-again"){opt.AGAIN}else{0}))
+front.dump(path,std_arg(),true,true,passes_of(opt.ALL)|(if has("opt-again"){opt.AGAIN}else{0}),dbg)
 }
-optdbg.finish(dbg_on)
+optdbg.flush(dbg)
 match out{
 ok(text)=>emit(if only_checked{"ok"}else{text})
 err(message)=>dump_failed(message)
@@ -532,18 +527,18 @@ err(message)=>print("error: {message}")
 }else if command=="code"{
 // Without the runtime there is no data area for the caches of `memo`.
 // (The older spelling leaves `memo` out: the tests compare the code of every function.)
-let dbg_on=start_optdbg()
+let dbg=optdbg_session()
 let rt=has("rt")
-match lower.program_main(text,std_arg(),true,true,passes_of(if rt or not old_spelling(){opt.ALL}else{opt.ALL-opt.MEMO})){
+match lower.program_main(text,std_arg(),true,true,passes_of(if rt or not old_spelling(){opt.ALL}else{opt.ALL-opt.MEMO}),dbg){
 ok(prog)=>{
-optdbg.finish(dbg_on)
+optdbg.flush(dbg)
 match codegen.dump(prog,text,rt){
 ok(out)=>show(out)
 err(message)=>print("error: {message}")
 }
 }
 err(message)=>{
-optdbg.finish(dbg_on)
+optdbg.flush(dbg)
 print("error: {message}")
 }
 }

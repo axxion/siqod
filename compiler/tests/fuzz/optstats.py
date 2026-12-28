@@ -3,8 +3,7 @@
 
     python optstats.py --siq PATH/TO/siq --work DIR --seeds 1 1000 [--batch 20] [--jobs 4] [--json OUT.json]
 
-Each batch is compiled in its own scratch directory so `.siq-optdbg.cfg`/`.siq-optdbg.log` never collide across
-workers. Honors `SIQ_FUZZ_POLICY`, `SIQ_FUZZ_SWARM`, and `SIQ_FUZZ_BLOCKS` via `blocks.build_file`.
+Each batch is compiled in its own scratch directory. Honors `SIQ_FUZZ_POLICY`, `SIQ_FUZZ_SWARM`, and `SIQ_FUZZ_BLOCKS` via `blocks.build_file`.
 """
 import argparse
 import collections

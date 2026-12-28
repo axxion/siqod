@@ -110,6 +110,92 @@ rem_test
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const FLAGGED: &str = "fn f(x: Int) -> Int {\n    if x % 8 == 0 { x * 2 } else { x + 3 }\n}\nfn main() {\n    var s = 0\n    for i in 0..100 { s += f(i) + 0 }\n    print(\"{s}\")\n}\n";
+
+/// The flags of the variants of `builds_side_by_side_keep_their_own_flags`: two disabled passes, none, the reports and two limits.
+const VARIANTS: [&[&str]; 7] = [
+    &["--disable-pass=rem_test"],
+    &["--disable-pass=inline"],
+    &[],
+    &["--opt-stats"],
+    &["--opt-trace"],
+    &["--opt-bisect-limit=0"],
+    &["--opt-bisect-limit=5"],
+];
+
+/// Builds and dumps that run side by side in one directory, each with flags of its own, give what each gives alone: the settings of
+/// one never reach another, and none of them goes without its own (they were once kept in one file of the working directory).
+#[test]
+fn builds_side_by_side_keep_their_own_flags() {
+    let dir = common::program("t.sq", FLAGGED);
+    // What a run gives: its status, the SIR or the image, and what it said apart from where it wrote.
+    let once = |variant: usize, copy: usize, sir: bool| {
+        let out = format!("v{variant}_{copy}{}", if cfg!(windows) { ".exe" } else { "" });
+        let mut args = if sir { vec!["sir", "t.sq"] } else { vec!["build", "t.sq", "-o", &out] };
+        args.extend_from_slice(VARIANTS[variant]);
+        let o = siq_in(&dir, &args);
+        assert_eq!(o.status, 0, "{args:?}: {}", o.stderr);
+        let made = if sir { o.stdout.into_bytes() } else { std::fs::read(dir.join(&out)).unwrap() };
+        let said: Vec<String> = o.stderr.lines().filter(|l| !l.starts_with("wrote ")).map(str::to_string).collect();
+        (made, said)
+    };
+    let alone: Vec<_> = (0..VARIANTS.len()).map(|v| [once(v, 0, false), once(v, 0, true)]).collect();
+    // The flags tell: a disabled pass and a limit give other images, a report gives lines and the same image.
+    for v in [0, 1, 5, 6] {
+        assert_ne!(alone[v][0].0, alone[2][0].0, "{:?} had no effect", VARIANTS[v]);
+    }
+    for v in [3, 4, 5, 6] {
+        assert!(!alone[v][0].1.is_empty(), "{:?} said nothing", VARIANTS[v]);
+    }
+    let jobs: Vec<(usize, usize, bool)> = (1..7).flat_map(|c| (0..VARIANTS.len()).map(move |v| (v, c, c % 3 == 0))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..10 {
+            s.spawn(|| {
+                while let Some(&(v, c, sir)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let got = once(v, c, sir);
+                    let want = &alone[v][usize::from(sir)];
+                    assert!(got.0 == want.0, "{:?} (sir: {sir}) side by side gave another output than alone", VARIANTS[v]);
+                    assert_eq!(got.1, want.1, "{:?} (sir: {sir}) side by side said something else than alone", VARIANTS[v]);
+                }
+            });
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The flags use no file of the working directory: files with the names they once had are neither read, written nor removed.
+#[test]
+fn the_flags_leave_the_working_directory_alone() {
+    let dir = common::program("t.sq", FLAGGED);
+    for name in [".siq-optdbg.cfg", ".siq-optdbg.log"] {
+        std::fs::write(dir.join(name), "mine\n").unwrap();
+    }
+    let o = siq_in(&dir, &["build", "t.sq", "-o", "t.out", "--disable-pass=rem_test", "--opt-trace"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    assert!(!o.stderr.contains("mine"), "{}", o.stderr);
+    for name in [".siq-optdbg.cfg", ".siq-optdbg.log"] {
+        assert_eq!(std::fs::read_to_string(dir.join(name)).ok().as_deref(), Some("mine\n"), "{name} was touched");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `siq run` reports once, on what runs: the compilation it interprets, or the native build of a program it has to build (one that
+/// opens a file).
+#[test]
+fn run_reports_once_on_what_runs() {
+    let report = |err: &str| err.lines().filter(|l| l.starts_with("OPT-STAT: pass:fold ")).count();
+    let plain = common::program("t.sq", "fn main() {\n    print(\"ran\")\n}\n");
+    let o = siq_in(&plain, &["run", "--opt-stats", "t.sq"]);
+    assert_eq!((o.status, o.stdout.trim(), report(&o.stderr)), (0, "ran", 1), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&plain);
+    let dir = common::program("t.sq", "fn main() {\n    let w = fs.write_text(\"made.txt\", \"x\")\n    match fs.open(\"made.txt\") {\n        ok(f) => print(\"opened\")\n        err(e) => print(\"not opened\")\n    }\n}\n");
+    let o = siq_in(&dir, &["run", "--opt-stats", "t.sq"]);
+    assert_eq!((o.status, o.stdout.trim()), (0, "opened"), "{}", o.stderr);
+    assert_eq!(report(&o.stderr), 1, "one report, of the build that ran: {}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn disable_pass_accepts_every_known_pass_and_rejects_unknown() {
     let dir = common::program("t.sq", "fn f(x: Int) -> Int {\n    if x % 8 == 0 { x * 2 } else { x + 3 }\n}\nfn main() {\n    print(\"{f(16)}\")\n}\n");

@@ -12,16 +12,15 @@
 // - `--opt-stats` (or `SIQ_OPT_STATS=1`): print per-pass and per-rule fire counts to stderr
 //   (`OPT-STAT: <name> <count>`); changes no compiler output.
 //
-// Fast path: when none of these options are active, `begin` writes nothing, `load` does one
-// `fs.exists` check at the entry of `opt.run_checked`, and every pass gate in `opt.sq` is a
-// single boolean check (`if not self.active`).
+// The settings and what a compilation says about them never go through a file: a command makes one `Session` from its command line
+// (and variables), hands it down to `opt.run_checked`, which adds its lines to the log of the session, and prints the log with `flush`.
+// Builds that run side by side share nothing.
+//
+// Fast path: when none of these options are active, `state` is `off()` and every pass gate in `opt.sq` is a single boolean check
+// (`if not self.active`).
 use std.env
-use std.fs
 use std.io
-use pkg.manifest
 use pkg.sir
-const CFG_PATH=".siq-optdbg.cfg"
-const LOG_PATH=".siq-optdbg.log"
 /// Canonical names of every named pass gated by `optdbg`.
 pub fn all_passes()->List[Str]{
 [
@@ -271,45 +270,32 @@ none=>{}
 }
 ok(cfg)
 }
-/// Activate `cfg` for the upcoming compilation; returns whether a session was started.
-pub fn begin(cfg:Cfg)->Res[Bool,Str]!fs{
-if not cfg.active{
-return ok(false)
+/// What one command asked of the optimizer and the lines its compilations have to say, in the order they ran. A value: whoever
+/// compiles is handed it.
+pub struct Session{
+pub cfg:Cfg
+pub log:Shared[List[Str]]
 }
-let _rm=fs.remove(LOG_PATH)
-let lines=[
-if cfg.has_limit{"1"}else{"0"},
-"{cfg.limit}",
-if cfg.trace{"1"}else{"0"},
-cfg.trace_fn,
-cfg.disabled.join(","),
-"{cfg.gvn_limit}",
-if cfg.stats{"1"}else{"0"},
-]
-// Made new: a link with this name is taken away, not written through.
-let _old=fs.remove(CFG_PATH)
-match fs.write_text(CFG_PATH,lines.join("\n")+"\n"){
-ok(_)=>ok(true)
-err(_)=>err("cannot write `{CFG_PATH}` for optimizer debugging")
+/// The session of `cfg`, with nothing said yet.
+pub fn session(cfg:Cfg)->Session{
+Session{cfg:cfg,log:Shared.new([])}
 }
+/// The session that asks for nothing.
+pub fn no_session()->Session{
+session(empty_cfg())
 }
-/// Flush any recorded bisect/trace lines to stderr and remove temporary session files.
-pub fn finish(active:Bool)!fs!stdio{
-if not active{
+/// Print the recorded bisect/trace/stats lines to stderr; they are printed once.
+pub fn flush(dbg:Session)!stdio{
+if not dbg.cfg.active{
 return
 }
-match fs.read_text(LOG_PATH){
-ok(text)=>{
-for line in text.lines(){
+let lines=dbg.log.read(|l|l)
+dbg.log.update(|_l|[])
+for line in lines{
 if line!=""{
 io.eprint(line)
 }
 }
-}
-err(_)=>{}
-}
-let _rm1=fs.remove(CFG_PATH)
-let _rm2=fs.remove(LOG_PATH)
 }
 /// Mutable runtime state inside `opt.run_checked`.
 pub struct State{
@@ -349,51 +335,21 @@ last_fn:"none",
 logs:[],
 }
 }
-/// Load active state at the start of `opt.run_checked` (fast path when no session is active).
-pub fn load()->State!fs{
-if not fs.exists(CFG_PATH){
-return off()
+/// The state of one run of `opt.run_checked` (the counts start at nothing in each).
+pub fn state(dbg:Session)->State{
+var st=off()
+let c=dbg.cfg
+if c.active{
+st.active=true
+st.has_limit=c.has_limit
+st.limit=c.limit
+st.disabled=c.disabled
+st.trace=c.trace
+st.trace_fn=c.trace_fn
+st.gvn_limit=c.gvn_limit
+st.stats=c.stats
 }
-match fs.read_text(CFG_PATH){
-ok(text)=>{
-let ls=text.lines()
-if ls.len()<5{
-return off()
-}
-let has_lim=ls[0]=="1"
-let lim=ls[1].parse_int().unwrap_or(-1)
-let tr=ls[2]=="1"
-let tf=ls[3]
-var dis:List[Str]=[]
-if ls[4]!=""{
-for d in ls[4].split(","){
-if d!=""{
-dis.push(d)
-}
-}
-}
-let glim=if ls.len()>=6{ls[5].parse_int().unwrap_or(-1)}else{-1}
-let st_on=ls.len()>=7 and ls[6]=="1"
-State{
-active:true,
-has_limit:has_lim,
-limit:lim,
-disabled:dis,
-trace:tr,
-trace_fn:tf,
-gvn_limit:glim,
-gvn_used:0,
-stats:st_on,
-stat_counts:Map.new(),
-seen:0,
-applied:0,
-last_pass:"none",
-last_fn:"none",
-logs:[],
-}
-}
-err(_)=>off()
-}
+st
 }
 /// Count total instructions in `f` (only called when tracing is enabled).
 pub fn func_insts(f:sir.Func)->Int{
@@ -441,8 +397,8 @@ if st.trace_fn==""or st.trace_fn==fn_name{
 st.logs.push("OPT-TRACE: {pass} {fn_name} (insts: {bi}->{ai}, blocks: {bb}->{ab})")
 }
 }
-/// Persist bisect/trace/stats output at the end of `opt.run_checked`.
-pub fn save(mut st:State)!fs{
+/// Add the bisect/trace/stats lines of this run to the log of the session, at the end of `opt.run_checked`.
+pub fn save(mut st:State,dbg:Session){
 if not st.active{
 return
 }
@@ -460,12 +416,12 @@ st.logs.push("OPT-STAT: {r} {n}")
 if st.logs.is_empty(){
 return
 }
-var prior=""
-match fs.read_text(LOG_PATH){
-ok(t)=>prior=t
-err(_)=>{}
+let new=st.logs
+dbg.log.update(|l0|{
+var l=l0
+for line in new{
+l.push(line)
 }
-if not manifest.linked(LOG_PATH){
-let _w=fs.write_text(LOG_PATH,prior+st.logs.join("\n")+"\n")
-}
+l
+})
 }
