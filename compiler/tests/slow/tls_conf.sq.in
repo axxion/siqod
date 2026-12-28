@@ -88,6 +88,10 @@ out=out+s
 }
 out
 }
+// A NewSessionTicket with a ticket of one byte and the extensions `exts` (hex).
+fn conf_ticket(exts:Str)->Bytes{
+tls.message(4,Bytes.join_all([tls.unhex("00000e100102030401aa0001bb"),tls.vec16(tls.unhex(exts))]))
+}
 // EncryptedExtensions: with the extension list `exts`.
 fn conf_ee(exts:Bytes)->Bytes{
 tls.message(8,tls.vec16(exts))
@@ -267,7 +271,7 @@ assert s.state==tls.CONNECTED
 s.out.clear()
 let app=s.s_secret
 // a session ticket is taken and ignored
-assert tls.conf_outcome(s,tls.conf_seal(s,app,0,22,tls.message(4,Bytes.of([0]*20))))=="ok 5"
+assert tls.conf_outcome(s,tls.conf_seal(s,app,0,22,tls.conf_ticket("")))=="ok 5"
 // a KeyUpdate that does not ask for one: the read key moves on, nothing is sent
 var u=s
 u.feed(tls.conf_seal(u,app,0,22,tls.message(24,Bytes.of([0]))))
@@ -582,7 +586,7 @@ assert s.process().is_ok()and s.out.len()==2
 let flight=s.out[1]
 c.feed(s.out[0])
 assert c.process().is_ok()and c.state==1
-let ticket=tls.message(4,Bytes.of([0]*9))
+let ticket=tls.conf_ticket("")
 let update=tls.message(24,Bytes.of([0]))
 let why="10 a handshake message across a change of keys"
 // the server's Finished, honest and with a ticket or the start of one behind it
@@ -604,7 +608,7 @@ assert tls.conf_outcome(d,tls.conf_seal(d,d.s_secret,0,22,update.plus(update)))=
 }
 test"application data does not come between the parts of a handshake message"{
 let(c,_s)=tls.test_pair()
-let ticket=tls.message(4,Bytes.of([0]*9))
+let ticket=tls.conf_ticket("")
 let part=|seq:Int,kind:Int,data:Bytes|->Bytes{
 tls.conf_seal(c,c.s_secret,seq,kind,data)
 }
@@ -939,4 +943,96 @@ let(cert,_key)=tls.self_signed([good]).unwrap()
 let c=tls.parse_cert(tls.pem(cert,"CERTIFICATE")[0]).unwrap()
 assert c.dns==[good.lower()]
 }
+}
+test"a HelloRetryRequest with a cookie and no group is answered with the same ClientHello and the cookie; one that changes nothing is refused"{
+let hrr_random="cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+let cookie="002c00050003aabbcc"
+let retry=|exts:Str|tls.conf_shello("0303",hrr_random,"00","1301","00",exts+tls.conf_versions(),"")
+for pq in[0,1,2]{
+var c=tls.start_client_with("host.test",["h2"],Bytes.of([3]*128),Bytes.of([]),[],false,"20260601000000",pq,true)
+let first=c.hello
+let sent=c.sent
+assert tls.conf_outcome(c,retry(""))=="47 a HelloRetryRequest that changes nothing"
+c.out.clear()
+c.feed(retry(cookie))
+assert c.process().is_ok()and c.retried and c.state==0 and c.sent==sent and c.out.len()==1
+let(head,a)=tls.hello_parts(first[4..first.len()]).unwrap()
+let(again,b)=tls.hello_parts(c.hello[4..c.hello.len()]).unwrap()
+assert head==again and b==a.plus([(44,tls.unhex("0003aabbcc"))])
+assert tls.conf_outcome(c,retry(cookie))=="10 a second HelloRetryRequest"
+// the server may then take any of the shares
+let hello=tls.conf_shello("0303",tls.conf_random(),"00","1301","00",tls.conf_key_share()+tls.conf_versions(),"")
+assert tls.conf_outcome(c,hello)==(if pq==2{"47 a key share of group 29"}else{"ok 1"})
+}
+// with a group and a cookie the share is of that group alone
+var c=tls.start_client("host.test",[],Bytes.of([3]*128),Bytes.of([]),[],false,"20260601000000")
+c.feed(retry(cookie+"003300020017"))
+assert c.process().is_ok()and c.sent==[0x17]
+}
+test"a NewSessionTicket is read whole: one that is cut short, too long or without a ticket is a decode error"{
+let(c,s)=tls.test_pair()
+let say=|m:Bytes|tls.conf_outcome(c,tls.conf_seal(c,c.s_secret,0,22,m))
+for good in["","002a000400004000","1234000101","0a0a0000002a0004ffffffff"]{
+assert say(tls.conf_ticket(good))=="ok 5"
+}
+// nothing, no nonce, a nonce past the end, no ticket in it, a ticket past the end, no extensions, extensions past the end, a byte behind them, half an extension
+for body in["","00000e1001020304","00000e100102030405aa","00000e100102030401aa00000000","00000e100102030401aa0005bb0000","00000e100102030401aa0001bb","00000e100102030401aa0001bb0004","00000e100102030401aa0001bb000000","00000e100102030401aa0001bb0002002a"]{
+assert say(tls.message(4,tls.unhex(body)))=="50 NewSessionTicket"
+}
+assert say(tls.conf_ticket("1234000012340000"))=="50 NewSessionTicket"
+assert say(tls.conf_ticket("002a00020000"))=="50 the early_data of a NewSessionTicket"
+assert say(tls.conf_ticket("00330002001d"))=="47 an extension that does not belong in a NewSessionTicket"
+// a server takes none
+assert tls.conf_outcome(s,tls.conf_seal(s,s.c_secret,0,22,tls.conf_ticket("")))=="10 handshake message 4 in state 5"
+}
+test"a server drops the early data it does not take, up to a bound, and goes on with the handshake"{
+let nob=Bytes.of([])
+let base=[tls.conf_sv(),tls.conf_sa("0403"),tls.conf_gr("001d")]
+let none_yet=tls.ext(51,tls.unhex("0000"))
+let resume=[tls.ext(42,nob),tls.ext(45,tls.unhex("0101")),tls.ext(41,Bytes.of([1]*8))]
+let start=|exts:List[Bytes]|->tls.Session{
+var s=tls.conf_server()
+s.feed(tls.conf_hello("1301","00",nob,exts,nob))
+assert s.process().is_ok()
+s
+}
+// a record of `n` bytes that does not open
+let early=|n:Int|tls.unhex("170303").plus(tls.vec16(Bytes.of([9]*n)))
+let fin=|s:tls.Session|->Bytes{
+let mac=crypto.hmac(s.alg,tls.expand(s.alg,s.hs_secret,"finished",nob,s.alg.size()),s.hash())
+tls.conf_seal(s,s.hs_secret,0,22,tls.message(20,mac))
+}
+let some_early=early(100).plus(early(3)).plus(early(0)).plus(early(16640))
+let unread="20 a record that does not decrypt"
+let s=start(base+[tls.conf_x()]+resume)
+assert s.state==11
+assert tls.conf_outcome(s,fin(s))=="ok 5"
+assert tls.conf_outcome(s,some_early)=="ok 11"
+assert tls.conf_outcome(s,some_early.plus(fin(s)))=="ok 5"
+// the client's flight has begun: nothing more is dropped
+assert tls.conf_outcome(s,fin(s).plus(early(100)))==unread
+// the bound counts whole records
+let most=Bytes.join_all([early(16379)]*4)
+assert most.len()==tls.EARLY_MAX
+assert tls.conf_outcome(s,most.plus(fin(s)))=="ok 5"
+assert tls.conf_outcome(s,most.plus(early(0)))==unread
+assert tls.conf_outcome(s,early(16641))=="22 a record of 16641 bytes"
+// a client that did not offer early data has none dropped
+let plain=start(base+[tls.conf_x()])
+assert tls.conf_outcome(plain,early(100))==unread
+// after a HelloRetryRequest: records of application data until the second ClientHello
+let before="10 application data before the handshake"
+let r=start(base+[none_yet]+resume)
+assert r.state==12
+let second=tls.conf_hello("1301","00",nob,base+[tls.conf_x()]+resume[1..3],nob)
+assert tls.conf_outcome(r,some_early)=="ok 12"
+assert tls.conf_outcome(r,some_early.plus(second))=="ok 11"
+assert tls.conf_outcome(r,second.plus(early(100)))==unread
+assert tls.conf_outcome(r,most)=="ok 12"
+assert tls.conf_outcome(r,most.plus(early(0)))==before
+assert tls.conf_outcome(r,early(16641))=="22 a record of 16641 bytes"
+let msg=second[5..second.len()]
+let part=|b:Bytes|tls.unhex("160303").plus(tls.vec16(b))
+assert tls.conf_outcome(r,part(msg[0..9]).plus(early(100)).plus(part(msg[9..msg.len()])))==before
+assert tls.conf_outcome(start(base+[none_yet]),early(100))==before
 }
