@@ -104,6 +104,7 @@
 
 ;; `proc.exit`: the program ends with the status.
 (func $exit (param $code i64)
+;;@sim call $sim_report
   local.get $code i32.wrap_i64 call $proc_exit
 )
 
@@ -138,6 +139,7 @@
   i32.const 2 str "error: " call $write_str
   i32.const 2 local.get $msg call $write_str
   i32.const 2 str "\n" call $write_str
+;;@sim call $sim_report
   local.get $code i32.wrap_i64 call $proc_exit
   unreachable
 )
@@ -1676,7 +1678,7 @@
 
 ;;@sim ;; Deterministic simulation runtime (7.8a): memory words 360-407.
 ;;@sim ;; 360: init (0 uninit, 1 inactive, 2 active), 368: splitmix64 state, 376: virtual clock (ns),
-;;@sim ;; 384: FNV-1a trace hash, 392: entries, 400: flags (bit 0 clean, bit 1 race).
+;;@sim ;; 384: FNV-1a trace hash, 392: entries, 400: flags (bit 0 clean, bit 1 race, bit 2 report).
 ;;@sim (func $sim_mix (param $h i64) (param $v i64) (result i64)
 ;;@sim local.get $h local.get $v i64.xor i64.const 1099511628211 i64.mul
 ;;@sim )
@@ -1792,6 +1794,16 @@
 ;;@sim end
 ;;@sim end
 ;;@sim end
+;;@sim local.get $p str "SIQ_SIM_REPORT=" call $sim_match_prefix local.tee $v
+;;@sim if
+;;@sim local.get $v i32.load8_u i32.const 49 i32.eq
+;;@sim if
+;;@sim local.get $v i32.const 1 i32.add i32.load8_u i32.eqz
+;;@sim if
+;;@sim i32.const 400 i32.const 400 i64.load i64.const 4 i64.or i64.store
+;;@sim end
+;;@sim end
+;;@sim end
 ;;@sim br $entry
 ;;@sim end
 ;;@sim end
@@ -1808,6 +1820,33 @@
 ;;@sim if
 ;;@sim str "a program built with `--sim` needs SIQ_SIM_SEED, a number from 0 to 9223372036854775807" call $trap
 ;;@sim end
+;;@sim )
+
+;;@sim ;; With SIQ_SIM_REPORT=1, the last line of the run on standard error: "\n__siq_sim_trace__ <hex16>\n" (`simrt.sq`, `sim_report`). It never asks `$sim_ensure`, which
+;;@sim ;; traps when there is no seed: a trap reports. The digits are written at 200.
+;;@sim (func $sim_report
+;;@sim (local $h i64) (local $k i32) (local $d i32)
+;;@sim i32.const 360 i64.load i64.const 2 i64.ne
+;;@sim if
+;;@sim return
+;;@sim end
+;;@sim i32.const 400 i64.load i64.const 4 i64.and i64.eqz
+;;@sim if
+;;@sim return
+;;@sim end
+;;@sim i32.const 384 i64.load local.set $h
+;;@sim loop $digit
+;;@sim local.get $h i64.const 60 i64.shr_u i32.wrap_i64 local.set $d
+;;@sim i32.const 200 local.get $k i32.add
+;;@sim local.get $d i32.const 48 i32.add local.get $d i32.const 87 i32.add local.get $d i32.const 10 i32.lt_u select
+;;@sim i32.store8
+;;@sim local.get $h i64.const 4 i64.shl local.set $h
+;;@sim local.get $k i32.const 1 i32.add local.tee $k
+;;@sim i32.const 16 i32.lt_u br_if $digit
+;;@sim end
+;;@sim i32.const 216 i32.const 10 i32.store8
+;;@sim i32.const 2 str "\n__siq_sim_trace__ " call $write_str
+;;@sim i32.const 2 i32.const 200 i32.const 17 call $write_bytes
 ;;@sim )
 
 ;;@sim (func $sim_draw (param $n i64) (result i64)
@@ -1840,6 +1879,10 @@
 ;;@sim local.get $n i64.const -6 i64.eq
 ;;@sim if
 ;;@sim i32.const 408 i64.const 0 i64.store i64.const 0 return
+;;@sim end
+;;@sim local.get $n i64.const -10 i64.eq local.get $n i64.const -11 i64.eq i32.or
+;;@sim if
+;;@sim i64.const 1 return
 ;;@sim end
 ;;@sim local.get $n i64.const 1 i64.le_s
 ;;@sim if

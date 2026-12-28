@@ -22,7 +22,7 @@ fn wasm_runner() -> Option<Vec<String>> {
     let works = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
     if works("wasmtime") {
         return Some(
-            ["wasmtime", "-W", "max-wasm-stack=67108864", "--env", "SIQ_SIM_SEED", "--env", "SIQ_SIM_CLEAN", "--env", "SIQ_SIM_RACE"]
+            ["wasmtime", "-W", "max-wasm-stack=67108864", "--env", "SIQ_SIM_SEED", "--env", "SIQ_SIM_CLEAN", "--env", "SIQ_SIM_RACE", "--env", "SIQ_SIM_REPORT"]
                 .map(String::from)
                 .to_vec(),
         );
@@ -689,4 +689,118 @@ fn an_address_is_the_same_in_every_run_of_a_simulation() {
     for _ in 0..4 {
         assert_eq!(run().stdout, first.stdout);
     }
+}
+
+/// `SIQ_SIM_REPORT=1` writes the trace hash as the last line of standard error, in a native program and in a wasm module, however the program ends: `main` returns, a trap, `proc.exit`,
+/// a program that draws nothing. Without the variable nothing is written.
+#[test]
+fn the_report_of_the_trace_is_the_same_natively_and_in_wasm() {
+    let cases = [
+        ("end", 0, "use std.rand\n\nfn main() !rand {\n    print(rand.int(0, 1000))\n}\n"),
+        ("trap", 101, "use std.rand\n\nfn main() !rand {\n    let xs = [1]\n    print(xs[rand.int(5, 9)])\n}\n"),
+        ("exit", 3, "use std.proc\nuse std.rand\n\nfn main() !rand !proc {\n    print(rand.int(0, 1000))\n    proc.exit(3)\n}\n"),
+        ("no draw", 0, "fn main() {\n    print(1)\n}\n"),
+    ];
+    let trace = |o: &Out| o.stderr.lines().last().and_then(|l| l.strip_prefix("__siq_sim_trace__ ")).unwrap_or("").to_string();
+    for (what, status, src) in cases {
+        let dir = common::program("p.sq", src);
+        let exe = dir.join("p.exe");
+        let module = dir.join("p.wasm");
+        for (out, target) in [(&exe, "host"), (&module, "wasm")] {
+            let out = out.to_string_lossy();
+            let mut args = vec!["build", "p.sq", "--sim", "-o", &out];
+            if target == "wasm" {
+                args.extend(["--target", "wasm"]);
+            }
+            let b = siq_in(&dir, &args);
+            assert_eq!(b.status, 0, "{what} {target}: {}", b.stderr);
+        }
+        let env = [("SIQ_SIM_SEED", "42"), ("SIQ_SIM_REPORT", "1")];
+        let n = run_cmd(&exe, &env);
+        assert_eq!(n.status, status, "{what}: {}", n.stderr);
+        let want = trace(&n);
+        assert!(want.len() == 16 && want.bytes().all(|b| b.is_ascii_hexdigit()), "{what}: {}", n.stderr);
+        if let Some(w) = run_wasm(&module, &env) {
+            assert_eq!((w.status, &w.stdout, trace(&w)), (status, &n.stdout, want), "{what}: {}", w.stderr);
+            let quiet = run_wasm(&module, &env[..1]).unwrap();
+            assert!(!quiet.stderr.contains("__siq_sim_trace__"), "{what}: {}", quiet.stderr);
+            // No seed: the message, once, and no report of a run that did not start.
+            let none = run_wasm(&module, &env[1..]).unwrap();
+            assert_eq!(none.status, 101, "{what}: {}", none.stderr);
+            assert!(none.stdout.is_empty() && none.stderr.matches("needs SIQ_SIM_SEED").count() == 1 && !none.stderr.contains("__siq_sim_trace__"), "{what}: {}", none.stderr);
+        }
+        assert!(!run_cmd(&exe, &env[..1]).stderr.contains("__siq_sim_trace__"), "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The tests of `lock_order.sq` give the verdict of the interpreter under `--sim --native` as well, with and without `--sim-race`: a native program has no check of the order of locks, so a seed
+/// in which a `Shared` was taken while another was held is run again by the interpreter.
+#[test]
+fn locks_in_opposite_orders_fail_natively_too() {
+    // The verdict of each test (its name, whether it passed) and the first line of what it failed with.
+    let verdicts = |args: &[&str]| {
+        let mut all = vec!["test", "lock_order.sq", "--sim", "--seed", "1"];
+        all.extend(args);
+        let o = siq_in(&sim_dir(), &all);
+        let v: Vec<String> = o
+            .stdout
+            .lines()
+            .filter(|l| l.starts_with("ok ") || l.starts_with("FAIL "))
+            .map(|l| if l.starts_with("ok ") { l.split('(').next().unwrap().trim().to_string() } else { l.to_string() })
+            .collect();
+        assert!(v.len() > 5, "{}{}", o.stdout, o.stderr);
+        v
+    };
+    for race in [&[][..], &["--sim-race"][..]] {
+        let interp = verdicts(race);
+        let native = verdicts(&[&["--native"][..], race].concat());
+        assert_eq!(native, interp, "{race:?}");
+        assert!(native.iter().any(|l| l.contains("\"inversion between two tasks\": lock order:")), "{native:?}");
+    }
+}
+
+/// A simulated test that reaches a program, a signal or a device ends with the same words on the interpreter, natively and in wasm. `std.proc` answered `Unsupported` in the interpreter (which has
+/// no system to start a program on), so a test that expected the `err` passed there and failed natively.
+#[test]
+fn a_test_that_reaches_proc_or_a_device_fails_alike() {
+    let cases = [
+        ("proc.run(\"x\", []).is_err()", "proc", "real proc: proc.run(\"x\")"),
+        ("proc.command(\"x\").output().is_err()", "proc", "real proc: proc.command(\"x\")"),
+        ("proc.command(\"x\").status().is_err()", "proc", "real proc: proc.command(\"x\")"),
+        ("proc.command(\"x\").spawn().is_err()", "proc", "real proc: proc.spawn(\"x\")"),
+        ("proc.signals().is_err()", "proc", "real proc: proc.signals()"),
+        ("window.screen_size().0 == 0", "window", "real screen: window.screen_size()"),
+        ("audio_win.open().is_err()", "audio_win", "real sound device: audio_win.open()"),
+    ];
+    for (call, module, words) in cases {
+        let words = format!("simulated test touched the {words}");
+        let dir = common::program("p.sq", &format!("use std.{module}\n\ntest \"t\" {{\n    assert {call}\n}}\n"));
+        for way in [&[][..], &["--native"][..]] {
+            let o = siq_in(&dir, &[&["test", "p.sq", "--sim", "--seed", "1"][..], way].concat());
+            assert_eq!(o.status, 1, "{call} {way:?}: {}{}", o.stdout, o.stderr);
+            assert!(o.stdout.contains(&words), "{call} {way:?}: {}{}", o.stdout, o.stderr);
+        }
+        // `--sim-allow proc` leaves the answer of the interpreter; nothing allows a device.
+        let o = siq_in(&dir, &["test", "p.sq", "--sim", "--seed", "1", "--sim-allow", "fs,net,env,proc"]);
+        assert_eq!(o.stdout.contains(&words), module != "proc", "{call}: {}{}", o.stdout, o.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // The fakes stay usable, and a module of wasm says the same.
+    let dir = common::program(
+        "p.sq",
+        "use std.proc\n\nfn main() {\n    print(proc.run(\"x\", []).is_err())\n}\n\ntest \"fake\" {\n    let c = proc.Child.fake().says(\"a\").exits(1)\n    assert c.wait().unwrap().status == 1\n}\n",
+    );
+    for way in [&[][..], &["--native"][..]] {
+        let o = siq_in(&dir, &[&["test", "p.sq", "--sim", "--seed", "1"][..], way].concat());
+        assert_eq!(o.status, 0, "{way:?}: {}{}", o.stdout, o.stderr);
+    }
+    let module = dir.join("p.wasm");
+    let b = siq_in(&dir, &["build", "p.sq", "--sim", "--target", "wasm", "-o", &module.to_string_lossy()]);
+    assert_eq!(b.status, 0, "{}", b.stderr);
+    if let Some(w) = run_wasm(&module, &[("SIQ_SIM_SEED", "1")]) {
+        assert_eq!(w.status, 101, "{}{}", w.stdout, w.stderr);
+        assert!(w.stderr.contains("simulated test touched the real proc: proc.run(\"x\")"), "{}", w.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
