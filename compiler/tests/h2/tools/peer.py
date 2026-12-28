@@ -13,6 +13,8 @@ sys.path.insert(0, __file__.rsplit('\\', 1)[0] if '\\' in __file__ else '.')
 from golden_codec import Decoder, Encoder  # noqa: E402
 
 PREFACE = b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'
+# How long an answer that must come is waited for: an upper limit for a loaded machine, not a time anything is expected to take.
+LIMIT = 30.0
 NAMES = {0: 'DATA', 1: 'HEADERS', 2: 'PRIORITY', 3: 'RST_STREAM', 4: 'SETTINGS', 5: 'PUSH_PROMISE', 6: 'PING', 7: 'GOAWAY', 8: 'WINDOW_UPDATE', 9: 'CONTINUATION'}
 
 
@@ -27,7 +29,7 @@ def settings(pairs, ack=False):
 
 class Conn:
     def __init__(self, port):
-        self.s = socket.create_connection(('127.0.0.1', port), timeout=5)
+        self.s = socket.create_connection(('127.0.0.1', port), timeout=LIMIT)
         self.buf = b''
         self.enc = Encoder(4096, huffman=True, index=True)
         self.dec = Decoder(4096)
@@ -46,7 +48,7 @@ class Conn:
         fields = [(':method', method), (':scheme', 'http'), (':path', path), (':authority', 'peer.test')] + list(extra)
         self.send(frame(1, 4 | (1 if end else 0), sid, self.enc.encode(fields)))
 
-    def read_frame(self, wait=3.0):
+    def read_frame(self, wait=LIMIT):
         """The next frame (kind, flags, stream, payload), or None at the end of the connection or after `wait` seconds of silence."""
         self.s.settimeout(wait)
         while True:
@@ -65,11 +67,12 @@ class Conn:
                 return None
             self.buf += more
 
-    def response(self, sid, ack_settings=True, wait=3.0):
-        """Reads until stream `sid` ends: (status, body length, body, GOAWAY or RST code seen)."""
+    def response(self, sid, ack_settings=True, quiet=None):
+        """Reads until stream `sid` ends: (status, body length, body, GOAWAY or RST code seen). With `quiet`, a stream that is not to end: after its
+        headers, `quiet` seconds of silence end the reading."""
         status, body, trouble = None, b'', None
         while True:
-            f = self.read_frame(wait)
+            f = self.read_frame(quiet if quiet and status is not None else LIMIT)
             if f is None:
                 return status, len(body), body, trouble or 'no end'
             kind, flags, stream, payload = f
@@ -117,6 +120,40 @@ class Conn:
             pass
 
 
+def keeps_sending(port, first, more, answer, refused):
+    """Sends `first` (which the server refuses), then `more` 48 times with short pauses, then reads the answer. The server reads and drops what comes
+    until the line is quiet for 100 ms; a loaded machine can stretch one of our pauses past that, and such a run says nothing about the server, so it is
+    made again. A run whose answer is not the refusal and whose pauses all stayed under 80 ms is the result."""
+    for _attempt in range(20):
+        c = Conn(port)
+        c.send(first)
+        last, longest = time.monotonic(), 0.0
+        for _ in range(48):
+            c.send(more)
+            time.sleep(0.005)
+            now = time.monotonic()
+            longest, last = max(longest, now - last), now
+        got = answer(c)
+        c.close()
+        if got == refused or longest < 0.08:
+            break
+    return got
+
+
+def status_line(c):
+    c.s.settimeout(LIMIT)
+    line = b''
+    try:
+        while b'\r\n' not in line:
+            more = c.s.recv(4096)
+            if not more:
+                break
+            line += more
+    except OSError:
+        pass
+    return line.split(b'\r\n')[0].decode()
+
+
 def main():
     port = int(sys.argv[1])
     # A request answered.
@@ -144,9 +181,17 @@ def main():
     c.start([(4, 100)])
     c.request(1, '/big')
     seen = {}
-    for _ in range(3):
-        for k, v in c.drain(0.5).items():
-            seen[k] = seen.get(k, 0) + v
+    # The 100 bytes are waited for; then nothing more may come for a while.
+    while seen.get(1, 0) < 100:
+        f = c.read_frame()
+        if f is None:
+            break
+        if f[0] == 4 and not f[1] & 1:
+            c.send(settings([], ack=True))
+        elif f[0] == 0:
+            seen[f[2]] = seen.get(f[2], 0) + len(f[3])
+    for k, v in c.drain(1.5).items():
+        seen[k] = seen.get(k, 0) + v
     print(f'window: before any update the server sent {seen.get(1, 0)} bytes of 300000')
     c.send(frame(8, 0, 1, struct.pack('>I', 150000)) + frame(8, 0, 0, struct.pack('>I', 400000)))
     total = seen.get(1, 0)
@@ -169,7 +214,7 @@ def main():
     c.response(1)
     c.send(settings([(4, 0)]))
     c.request(3, '/hello')
-    status, n, body, trouble = c.response(3, ack_settings=False, wait=1.0)
+    status, n, body, trouble = c.response(3, ack_settings=False, quiet=1.0)
     print(f'zero window: {status} {n} {trouble}')
     c.close()
     # Frames the RFC forbids: the server answers each with GOAWAY and an error code.
@@ -200,31 +245,11 @@ def main():
     # The peer goes on sending after the server has refused it: a socket closed with unread input resets the connection, and the peer loses the GOAWAY it was
     # sent but had not read. The server half-closes and reads what comes for a moment, so the GOAWAY always arrives.
     for name, first in [('zero window update', frame(8, 0, 0, struct.pack('>I', 0))), ('data on stream 0', frame(0, 0, 0, b'x'))]:
-        c = Conn(port)
-        c.send(PREFACE + settings([]) + first)
-        for _ in range(48):
-            c.send(frame(0, 0, 1, b'x' * 16000))
-            time.sleep(0.005)
-        print(f'flood after {name}: goaway {c.goaway_code()}')
-        c.close()
+        got = keeps_sending(port, PREFACE + settings([]) + first, frame(0, 0, 1, b'x' * 16000), Conn.goaway_code, 1)
+        print(f'flood after {name}: goaway {got}')
     # The same for HTTP/1: a head that is too long is answered with 400 and the connection closed, and the rest of what the client sends is not read as a request.
-    c = Conn(port)
-    c.send(b'GET /hello HTTP/1.1\r\nHost: peer.test\r\nX-Long: ' + b'a' * 20000)
-    for _ in range(48):
-        c.send(b'a' * 16000)
-        time.sleep(0.005)
-    c.s.settimeout(5)
-    line = b''
-    try:
-        while b'\r\n' not in line:
-            more = c.s.recv(4096)
-            if not more:
-                break
-            line += more
-    except OSError:
-        pass
-    print('http/1 refused: ' + line.split(b'\r\n')[0].decode())
-    c.close()
+    head = b'GET /hello HTTP/1.1\r\nHost: peer.test\r\nX-Long: ' + b'a' * 20000
+    print('http/1 refused: ' + keeps_sending(port, head, b'a' * 16000, status_line, 'HTTP/1.1 400 Bad Request'))
     # More streams than the server allows (100): the 101st is refused with REFUSED_STREAM (7), the others are served.
     c = Conn(port)
     c.start()
@@ -232,7 +257,7 @@ def main():
         c.send(frame(1, 4, 1 + 2 * i, c.enc.encode([(':method', 'POST'), (':scheme', 'http'), (':path', '/sum'), (':authority', 'peer.test')])))
     refused = None
     for _ in range(300):
-        f = c.read_frame(1.0)
+        f = c.read_frame()
         if f is None:
             break
         if f[0] == 3:
