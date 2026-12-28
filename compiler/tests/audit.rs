@@ -521,7 +521,19 @@ fn audit_licence_key_escapes_advisories_sarif_and_sbom() {
     assert_eq!(results[0].get("level").and_then(Value::as_str), Some("error"));
     assert!(results[0].get("message").and_then(|m| m.get("text")).and_then(Value::as_str).unwrap().contains("SIQ-2"));
 
-    // A file that cannot be read as advisories is an error, never a clean audit.
+    // A byte order mark, which some editors write, is no part of the first line.
+    write(&file, "\u{feff}mid * SIQ-5 vulnerability\n");
+    let o = siq(&app, &["audit", "--json", "--advisories", &path]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("SIQ-5"), "{}", o.stdout);
+
+    // A file that cannot be read as advisories is an error, never a clean audit: a name that no package has would match nothing.
+    for name in ["\u{feff}\u{feff}mid", "\u{a0}mid", "Mid", "mid,leaf", "*"] {
+        write(&file, &format!("{name} * SIQ-6 vulnerability\n"));
+        let o = siq(&app, &["audit", "--advisories", &path]);
+        assert_eq!((o.status, o.stdout.as_str()), (2, ""), "{name}: {}", o.stderr);
+        assert!(o.stderr.contains("line 1"), "{name}: {}", o.stderr);
+    }
     write(&file, "mid ~1 SIQ-4 vulnerability\n");
     let o = siq(&app, &["audit", "--advisories", &path]);
     assert_eq!((o.status, o.stdout.as_str()), (2, ""), "{}", o.stderr);
