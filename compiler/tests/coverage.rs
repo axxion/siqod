@@ -461,6 +461,56 @@ test \"closure branch\" {
 }
 ";
 
+/// What waits in the program, and tests that wait.
+const WAITS: &str = "use std.task
+
+fn work(n: Int) -> Int {
+    if n > 2 {
+        task.sleep(1)
+    }
+    n + 1
+}
+
+fn both(a: Int, b: Int) -> Int {
+    task.scope(|s| {
+        let x = s.spawn(|| work(a))
+        let y = s.spawn(|| work(b))
+        x.join() + y.join()
+    })
+}
+
+test \"joins\" {
+    task.pool(4)
+    assert both(1, 5) == 8
+    let t = task.scope(|s| {
+        let h = s.spawn(|| both(3, 1))
+        h.join()
+    })
+    assert t == 6
+}
+";
+
+/// The lines of a test that waits are left out as those of another one are, and whether a task was done when it was joined is neither a branch nor a
+/// run of the line: the report does not depend on the threads.
+#[test]
+fn a_wait_is_no_branch_and_a_test_that_waits_is_left_out() {
+    let dir = project(WAITS);
+    for native in [false, true] {
+        for _ in 0..4 {
+            let mut args = vec!["--lcov", "w.info"];
+            if native {
+                args.push("--native");
+            }
+            let o = cov(&dir, &args);
+            assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+            let info = std::fs::read_to_string(dir.join("w.info")).unwrap().replace("\r\n", "\n");
+            let rows: Vec<&str> = info.lines().filter(|l| l.starts_with("DA:") || l.starts_with("BRDA:")).collect();
+            assert_eq!(rows, ["DA:4,4", "DA:5,2", "DA:7,4", "DA:11,2", "DA:12,2", "DA:13,2", "DA:14,2", "BRDA:4,0,0,2", "BRDA:4,0,1,2"], "native {native}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_native_run_counts_what_the_interpreter_counts() {
     for (name, src) in [("some", SRC), ("rich", RICH), ("andor", ANDOR), ("tasks", TASKS)] {
