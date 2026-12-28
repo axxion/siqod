@@ -1890,6 +1890,30 @@ fn a_helper_of_a_replacement_asks_for_no_half() {
     }
 }
 
+/// A dependency with no grant may use a replacement in its tests, and is asked for the effect of what a call in the block leaves to run after it.
+#[test]
+fn what_a_replacement_does_not_answer_needs_the_grant_in_a_dependency() {
+    let app = "use greet\n\nfn main() {\n    print(greet.n())\n}\n";
+    let help = "fn h() {\n    let _w = fs.write_text(\"a\", \"b\")\n}\nfn mk() -> || -> () {\n    || h()\n}\nfn put(mut f: || -> ()) {\n    f = || h()\n}\n";
+    let under = |b: &str| format!("with fs = fs.memory() {{\n        {b}\n    }}");
+    for (k, (body, good)) in [
+        (under("h()"), true),
+        (format!("let f = {}\n    f()", under("mk()")), false),
+        (format!("var f: || -> () = || {{}}\n    {}\n    f()", under("put(mut f)")), false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let lib = format!("use std.fs\n\npub fn n() -> Int {{\n    1\n}}\n\n{help}\ntest \"t\" {{\n    {body}\n}}\n");
+        let pkg = with_dep(&format!("dep-left-{k}"), "greet = { path = \"../libs/greet\" }", app, &lib, "");
+        let out = siq(&pkg, &["test", "--deps"]);
+        let err = text(&out.stdout) + &text(&out.stderr);
+        assert_eq!(out.status.success(), *good, "{body}: {err}");
+        assert!(*good || err.contains("E0214"), "{body}: {err}");
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    }
+}
+
 /// The methods of a trait that is not `pub` belong to its module (E0211), whatever type has them; its own module calls them, and a function that is `pub` hands them on.
 #[test]
 fn the_methods_of_a_private_trait_are_private_to_its_module() {

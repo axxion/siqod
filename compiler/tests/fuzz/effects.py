@@ -546,6 +546,85 @@ def t_fake_escape(g, b):
     return Body(out + b.lines, b.effs | {FAKE_EFF[name]})
 
 
+def t_fake_left(g, b):
+    """A function called inside a `with` fake leaves something that runs after the block: a value it gives, stores or puts into what it is given, or a thread."""
+    name, ctor, cls = g.rng.choice([f for f in FAKES if g.slow or f[0] != 'net'])
+    peek = FAKE_PEEK[name]
+    f, w, mk, tc, h = g.fresh('f'), 'with %s=%s{' % (name, ctor), g.fresh('mk'), g.fresh('tc'), g.fresh('H')
+    g.decls.append(nl.join(['fn %s(){' % tc, peek, '}']))
+    val = g.rng.choice(['||%s()' % tc, tc, nl.join(['||{', peek, '}'])])
+    k = g.rng.choice(['return', 'local', 'struct', 'list', 'opt', 'tuple', 'nested', 'assign', 'mut', 'mut_list', 'shared', 'shared_lock', 'relay', 'dyn', 'value', 'method', 'branch', 'defer',
+                      'loop', 'poly', 'in_closure', 'listed_forgotten'])
+    fn = lambda sig, body: g.decls.append(nl.join(['fn %s%s{' % (mk, sig)] + body + ['}']))
+    out, run = ['let %s=%s' % (f, w), mk + '()', '}'], [f + '()']
+    fv = '||->()'
+    if k == 'return':
+        fn('()->(%s)' % fv, [val])
+    elif k == 'local':
+        fn('()->(%s)' % fv, ['let a=' + val, 'let b=a', 'b'])
+    elif k == 'branch':
+        fn('()->(%s)' % fv, ['let a=' + val, 'if 1<2{', 'return a', '}', '||{}'])
+    elif k == 'loop':
+        fn('()->(%s)' % fv, ['let a=' + val, 'loop{', 'break a', '}'])
+    elif k == 'in_closure':
+        fn('()->(%s)' % fv, ['let a=' + val, '||a()'])
+    elif k == 'struct':
+        g.decls.append('struct %s{%sf:%s%s}' % (h, nl, fv, nl))
+        fn('()->' + h, ['%s{f:%s}' % (h, val)])
+        run = ['let %s2=%s.f' % (f, f), f + '2()']
+    elif k == 'dyn':
+        g.decls.append('trait T%s{%sfn go(self)%s}%sstruct %s{%sf:%s%s}%simpl T%s for %s{%sfn go(self){%slet f=self.f%sf()%s}%s}' % (h, nl, nl, nl, h, nl, fv, nl, nl, h, h, nl, nl, nl, nl, nl))
+        fn('()->dyn T' + h, ['%s{f:%s}.to[dyn T%s]()' % (h, val, h)])
+        run = [f + '.go()']
+    elif k == 'method':
+        g.decls.append('struct %s{%sn:Int%s}%simpl %s{%sfn mk(self)->(%s){%s%s%s}%s}' % (h, nl, nl, nl, h, nl, fv, nl, val, nl, nl))
+        out = ['let %s3=%s{n:1}' % (f, h), 'let %s=%s' % (f, w), '%s3.mk()' % f, '}']
+    elif k == 'list':
+        fn('()->List[%s]' % fv, ['var a:List[%s]=[]' % fv, 'a.push(%s)' % val, 'a'])
+        run = ['for h in %s{' % f, 'h()', '}']
+    elif k == 'opt':
+        fn('()->Opt[%s]' % fv, ['some(%s)' % val])
+        run = [f + '.unwrap()()']
+    elif k == 'tuple':
+        fn('()->(%s,Int)' % fv, ['(%s,1)' % val])
+        run = [f + '.0()']
+    elif k == 'nested':
+        fn('()->(||->(%s))' % fv, ['||{', val, '}'])
+        run = [f + '()()']
+    elif k == 'assign':
+        fn('()->(%s)' % fv, [val])
+        out = ['var %s:%s=||{}' % (f, fv), w, '%s=%s()' % (f, mk), '}']
+    elif k == 'mut':
+        fn('(mut a:%s)' % fv, ['a=' + val])
+        out = ['var %s:%s=||{}' % (f, fv), w, '%s(mut %s)' % (mk, f), '}']
+    elif k == 'mut_list':
+        fn('(mut a:List[%s])' % fv, ['a.push(%s)' % val])
+        out = ['var %s:List[%s]=[]' % (f, fv), w, '%s(mut %s)' % (mk, f), '}']
+        run = ['for h in %s{' % f, 'h()', '}']
+    elif k in ('shared', 'defer', 'shared_lock'):
+        if k == 'shared_lock':
+            fn('(a:Shared[%s])' % fv, ['a.update(|_x|{', val, '})'])
+        else:
+            fn('(a:Shared[%s])' % fv, [('defer ' if k == 'defer' else '') + 'a.set(%s)' % val])
+        out = ['let %s3:Shared[%s]=Shared.new(||{})' % (f, fv), w, '%s(%s3)' % (mk, f), '}']
+        run = ['let %s=%s3.get()' % (f, f), f + '()']
+    elif k == 'relay':
+        fn('()->(%s)' % fv, [val])
+        r = g.fresh('rl')
+        g.decls.append(nl.join(['fn %s[T](x:T)->T{' % r, 'x', '}']))
+        out = ['let %s=%s' % (f, w), '%s(%s())' % (r, mk), '}']
+    elif k == 'poly':
+        g.decls.append(nl.join(['fn %s(a:||->(%s))->(%s){' % (mk, fv, fv), 'a()', '}']))
+        out = ['let %s=%s' % (f, w), '%s(||{' % mk, val, '})', '}']
+    elif k == 'value':
+        fn('()->(%s)' % fv, [val])
+        out = ['let %s3=%s' % (f, mk), 'let %s=%s' % (f, w), '%s3()' % f, '}']
+    else:
+        g.decls.append(nl.join(['fn %s2()->(%s!%s){' % (mk, fv, FAKE_EFF[name]), val, '}']))
+        fn('()->(%s)' % fv, ['%s2()' % mk])
+    return Body(out + run + b.lines, b.effs | {FAKE_EFF[name]})
+
+
 def t_fake_tls(g, b):
     """9.705: a library function that reaches the system through primitives the fake never answers (`tls`: the store of certificates, the random bytes, the clock),
     called inside the replacement of the effect it declares. The replacement must discharge nothing of it."""
@@ -698,11 +777,11 @@ def t_invariant(g, b):
 nl = chr(10)
 PLACES = [t_invariant, t_cmpres, t_from_q, t_chain, t_recursive, t_closure_local, t_closure_struct, t_closure_list, t_closure_map, t_closure_ret, t_closure_param, t_closure_generic,
           t_fnvalue, t_fnvalue_in_list, t_higher, t_par, t_defer, t_branch, t_question, t_trait, t_inherent, t_generic_fn, t_eq, t_ord, t_hash, t_show,
-          t_default, t_clone, t_add, t_scope, t_scope_early, t_fake, t_fake_escape, t_fake_tls, t_comptime]
+          t_default, t_clone, t_add, t_scope, t_scope_early, t_fake, t_fake_escape, t_fake_left, t_fake_tls, t_comptime]
 VAR_PLACES = [t_var_apply, t_var_forward, t_var_returned, t_var_fnvalue, t_var_keep, t_var_generic, t_var_trait, t_var_alias, t_var_two, t_var_escape]
 PLACES = PLACES + VAR_PLACES + VAR_PLACES + [t_var_named_effect]
 # the holes the 9.119 Log names, tried more often
-FOCUS = [t_fake_tls, t_fake_tls, t_fake_escape, t_fake_escape, t_cmpres, t_from_q, t_hash, t_default, t_ord, t_eq, t_scope, t_fake, t_show, t_add, t_clone]
+FOCUS = [t_fake_tls, t_fake_tls, t_fake_escape, t_fake_escape, t_fake_left, t_fake_left, t_cmpres, t_from_q, t_hash, t_default, t_ord, t_eq, t_scope, t_fake, t_show, t_add, t_clone]
 
 
 ONLY = [f for f in os.environ.get('EFFECTS_PLACES', '').split(',') if f]
@@ -1025,14 +1104,14 @@ def cmd_main(a):
 # ---------------------------------------------------------------- mutants of the checker (the test of the oracle itself)
 
 # (name, old text, new text): one edit of `selfhost/src/core_cap.sq`; the compiler built from it must be caught by the oracle
-_SITE = 'if bypass or not self.handled.contains(e){ self.facts.sites.push((e,sp)) }'
+_SITE = 'if bypass or not self.handled.contains(e){\nself.facts.sites.push((e,sp))'
 _WITH = 'else if handler!=""{ for h in manifest.expand_effects([handler]){ self.handled.push(h) } }'
 _HOLDS = 'if method and i==0{\nif holds_fn(prog,a.ty,0){ return true }'
 _EFFECT_MUTANTS = [
-    ('drop-time', _SITE, _SITE.replace('){ self', ')and e!="time"{ self')),
-    ('drop-net', _SITE, _SITE.replace('){ self', ')and e!="net"{ self')),
-    ('drop-stdio', _SITE, _SITE.replace('){ self', ')and e!="stdio"{ self')),
-    ('drop-env', _SITE, _SITE.replace('){ self', ')and e!="env"{ self')),
+    ('drop-time', _SITE, _SITE.replace('){\nself', ')and e!="time"{\nself')),
+    ('drop-net', _SITE, _SITE.replace('){\nself', ')and e!="net"{\nself')),
+    ('drop-stdio', _SITE, _SITE.replace('){\nself', ')and e!="stdio"{\nself')),
+    ('drop-env', _SITE, _SITE.replace('){\nself', ')and e!="env"{\nself')),
     ('closure-escapes-with', 'self.candidate(e.span,w)\n}\nself.handled=kept\nself.io_input=0\n}\nif is_returned', 'self.candidate(e.span,w)\n}\n}\nif is_returned'),
     ('private-call-loses-fs', 'if mask.is_empty()and not quiet_async{ return es }', 'if mask.is_empty()and not quiet_async{ return es.filter(|e|e!="fs") }'),
     ('with-discharges-stdio', _WITH, _WITH.replace('self.handled.push(h) } }', 'self.handled.push(h) }\nself.handled.push("stdio") }')),
@@ -1056,10 +1135,12 @@ _PKG = ['package', 'ceiling', 'lock']
 _GATE = ['gate']
 MUTANTS = [(n, 'core_cap.sq', o, w, _EFFECTS) for n, o, w in _EFFECT_MUTANTS] + [
     # core_cap.sq, core_lower.sq: the walk of the bodies
-    _m('core_cap.sq', 'drop-fs', _SITE, _SITE.replace('){ self', ')and e!="fs"{ self'), _EFFECTS),
-    _m('core_cap.sq', 'drop-rand', _SITE, _SITE.replace('){ self', ')and e!="rand"{ self'), _EFFECTS),
+    _m('core_cap.sq', 'drop-fs', _SITE, _SITE.replace('){\nself', ')and e!="fs"{\nself'), _EFFECTS),
+    _m('core_cap.sq', 'drop-rand', _SITE, _SITE.replace('){\nself', ')and e!="rand"{\nself'), _EFFECTS),
     _m('core_cap.sq', 'function-value-escapes-with', 'self.candidate(e.span,w)\n}\nself.handled=kept\nself.io_input=0\n}\nself.check_target', 'self.candidate(e.span,w)\n}\n}\nself.check_target', _EFFECTS),
-    _m('core_cap.sq', 'call-of-inferred-function-is-quiet', 'es.filter(|e|not mask.contains(e)and not(quiet_async and e=="async"))\n}', 'es.filter(|e|not mask.contains(e)and e!="async")\n}', _EFFECTS + ['effect_flow']),
+    _m('core_cap.sq', 'call-of-inferred-function-is-quiet', 'es.filter(|e|(not mask.contains(e)or left.contains(e))and not(quiet_async and e=="async"))\n}', 'es.filter(|e|(not mask.contains(e)or left.contains(e))and e!="async")\n}', _EFFECTS + ['effect_flow']),
+    _m('core_cap.sq', 'what-a-call-leaves-for-later-is-replaced', 'let left=if mask.is_empty(){[]}else{all.later.get(key).unwrap_or([])}', 'let left:List[Str]=[]', ['oracle', 'effect_values']),
+    _m('core_cap.sq', 'a-value-leaves-nothing-of-what-it-gives', 'if self.inner{ self.deep=true }', '', ['oracle', 'effect_values']),
     _m('core_cap.sq', 'unsafe-block-not-charged', 'CUnsafe{body}=>{\nself.perform("unsafe",e.span,false)\n', 'CUnsafe{body}=>{\n', ['effect_ceiling', 'ceiling']),
     _m('core_cap.sq', 'with-io-discharges-everything', 'if handler=="io"{ self.io_input+=1 }', 'if false{ self.io_input+=1 }', _EFFECTS),
     _m('core_cap.sq', 'comptime-may-perform', 'CComptime{body}=>self.walk_pure(body,"E0443","`comptime` code")', 'CComptime{..}=>{}', _EFFECTS + ['effect_ceiling']),
@@ -1067,7 +1148,7 @@ MUTANTS = [(n, 'core_cap.sq', o, w, _EFFECTS) for n, o, w in _EFFECT_MUTANTS] + 
     _m('core_cap.sq', 'what-a-callee-does-with-its-parameter-is-not-read', 'let esc=pid<0 or expr_escapes(prog,mut memo,f.body,pid,false,nb)', 'let esc=pid<0', _EFFECTS),
     _m('core_cap.sq', 'function-argument-of-effect-variable-ignored', 'if poly and not is_clos{', 'if false{', _EFFECTS),
     _m('core_cap.sq', 'primitive-as-value-not-charged', 'if not is_lib or(is_pub_pkg and not self.is_lib){ self.perform("unsafe",e.span,false) }', '', ['ceiling', 'effect_ceiling', 'primitives']),
-    _m('core_cap.sq', 'any-reader-is-discharged-by-input-fake', 'if self.io_input>0 and(e=="stdio"or e=="io")and is_input_reader(info.origin,info.name){', 'if self.io_input>0 and(e=="stdio"or e=="io"){', _EFFECTS),
+    _m('core_cap.sq', 'any-reader-is-discharged-by-input-fake', 'let read=self.io_input>0 and(is_input_reader(info.origin,info.name)or(on_console([e])and self.input_only(info.pkg,info.key)))', 'let read=self.io_input>0', _EFFECTS),
     # the transforms of `meta` (effect monotonicity) are held to these two as well
     _m('core_cap.sq', 'function-value-taken-is-free', 'self.check_target(target,e.span,false,true)\n// Private function', '// Private function', _EFFECTS + ['meta']),
     _m('core_cap.sq', 'callee-type-effects-dropped', 'if is_call{\nfor e in effects{', 'if false{\nfor e in effects{', _EFFECTS + ['meta']),
@@ -1138,6 +1219,7 @@ SUITES = {
     'ceiling': [('ceiling', [])],
     'effect_ceiling': [('effect_ceiling', [])],
     'effect_flow': [('effect_flow', [])],
+    'effect_values': [('effect_values', [])],
     'primitives': [('primitives', [])],
     'package': [('package', [])],
     'lock': [('lock_ceiling', []), ('lock_frozen', [])],

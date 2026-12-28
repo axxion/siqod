@@ -44,6 +44,10 @@ handles:List[Int]
 out:Bool
 inner:Int
 handler:Str
+// The value followed is what the call that spans up to here gives or puts into its `mut` arguments (-1: a function value written at `target`).
+call_end:Int
+// How it leaves, the first way found.
+how:Str
 }
 struct BodyFacts{
 sites:List[(Str,core_ir.Span)], vars:List[(Str,core_ir.Span)]
@@ -55,6 +59,51 @@ escaped:List[Unfaked], outside:List[core_ir.Span]
 input:List[Str]
 // The functions of the package called or taken as a value here, and whether a file system in memory answers what each does with `fs` (for a package that holds halves of `fs`).
 reach:List[(Str,Bool)]
+// What may run after the function has returned (a closure or a function value that it does not just call, a value handed on without its list): the effects, and the calls of private functions
+// there, with what a block inside answers. `deep` is the same of the function values written here, for a call of one: what may run after that call.
+later:List[Str], later_calls:List[(Str,List[Str])]
+deep:List[Str], deep_calls:List[(Str,List[Str])]
+// The functions called or taken as a value, for what they leave to run later.
+leads:List[Lead]
+// The calls in a `with` block whose result may hold a function value, for the message of what leaves it.
+given:List[Given]
+// What a replacement around a call answers, unless the function called leaves it to run later.
+hidden:List[Hidden]
+}
+// What a call may leave to run later: of the function `key`, or of any function value (`VALUES`) or method lent to the library (`METHODS`) of the program, within `limit`.
+struct Lead{
+key:Str
+limit:List[Str]
+// `limit` are the effects of a value given for an effect parameter: they are left when the function leaves those of its parameter.
+given:Bool
+// Inside a function value, or itself taken as one: a call of the value leaves it.
+inner:Bool
+// Inside a closure whose type lists its effects: nothing of the function around it.
+told:Bool
+}
+struct Given{
+leads:List[Lead]
+// The function called, as a message names it.
+name:Str
+call:core_ir.CoreExpr
+handler:Str
+block:core_ir.CoreExpr
+}
+struct Hidden{
+lead:Lead
+span:core_ir.Span
+effects:List[Str]
+}
+const VALUES:Str="#values"
+const METHODS:Str="#methods"
+// The effects of an effect parameter, in what a function leaves to run later.
+const OF_PARAMETER:Str="$"
+// The effects that a `with` block can answer.
+fn answerable(x:Str)->Bool{
+match x{
+"fs"|"net"|"time"|"rand"|"web"|"stdio"=>true
+_=>false
+}
 }
 struct FnWalk{ f:core_ir.CoreFn, facts:BodyFacts }
 
@@ -92,7 +141,7 @@ if origin!=some("io"){ return false }
 let loc=name.strip_prefix("io.").unwrap_or(name)
 loc=="read_line"or loc=="read_all"or loc=="read_bytes"or loc=="lines"
 }
-fn empty_facts()->BodyFacts{ BodyFacts{sites:[],vars:[],calls:[],pure_calls:[],bounded:[],held_calls:[],fs_sites:[],switch_sites:[],escaped:[],outside:[],input:[],reach:[]} }
+fn empty_facts()->BodyFacts{ BodyFacts{sites:[],vars:[],calls:[],pure_calls:[],bounded:[],held_calls:[],fs_sites:[],switch_sites:[],escaped:[],outside:[],input:[],reach:[],later:[],later_calls:[],deep:[],deep_calls:[],leads:[],given:[],hidden:[]} }
 // --- Effect-value type comparison helpers ---
 fn lists_of(t:types.Ty)->Str{
 match t{
@@ -623,6 +672,26 @@ _=>{}
 (raw_effects(prog,mut memo,values,made),raw_effects(prog,mut memo,methods,Set.new()))
 }
 
+// The function called, as a message names it.
+fn target_name(prog:core_ir.CoreProgram,t:core_ir.CallTarget)->Str{
+match t{
+CFn(id)=>"`{prog.fn_targets[id].name}`"
+CImplMethod(id)=>"`{prog.impl_targets[id].method}`"
+CTraitMethod(id)=>"`{prog.trait_targets[id].method}`"
+CFnVal{..}|CBuiltin{..}|CInvariant{..}=>"the function value called here"
+}
+}
+
+// The functions that a call may run, by key.
+fn keys_of(prog:core_ir.CoreProgram,t:core_ir.CallTarget)->List[Str]{
+match t{
+CFn(id)=>[prog.fn_targets[id].key]
+CImplMethod(id)=>[prog.impl_targets[id].key]
+CTraitMethod(id)=>prog.trait_targets[id].runs.map(|r|r.0)
+CFnVal{..}|CBuiltin{..}|CInvariant{..}=>[]
+}
+}
+
 fn library_key(prog:core_ir.CoreProgram,t:core_ir.CallTarget)->Str{
 match t{
 CFn(id)=>if prog.fn_targets[id].pkg=="std"{ prog.fn_targets[id].key }else{ "" }
@@ -824,6 +893,10 @@ if not fn_bypass(prog,mut memo,r.0).is_empty(){ return true }
 false
 }
 
+fn is_scope_name(name:Str)->Bool{
+name=="task.scope"or name=="task.scope_fail_fast"or name=="task.supervise"
+}
+
 // Whether the call waits, or is given a closure that does: it may run one on another task or thread, where the replacement of a `with` block is not in place.
 // (`task.start` does not wait itself, but its closure may: the parameter is `||->T !async`; `task.scope` runs its body here, and what it spawns is judged at
 // the `spawn`.)
@@ -950,7 +1023,8 @@ _=>false
 for j in 0..args.len(){
 let a=args[j]
 // (what a method does with its receiver is not followed: `h.is_done()` in a function given `h` does not wait for it)
-let kept=in_clos or(method and j==0)or may_keep(prog,mut memo,e.ty,target,args,explicit,j,busy)
+// (nor what else the call gives: the body of the function called tells where the parameter goes)
+let kept=in_clos or(method and j==0)or explicit or target_keeps_arg(prog,mut memo,target,j,args.len(),busy)
 if not kept{
 match a.kind{
 CVar{local_id,..}=>{ if local_id==pid{ continue } }
@@ -966,6 +1040,13 @@ CClosure{body,..}=>expr_escapes(prog,mut memo,body,pid,true,busy)
 CWith{setup,body,..}=>expr_escapes(prog,mut memo,setup,pid,in_clos,busy)or expr_escapes(prog,mut memo,body,pid,in_clos,busy)
 CUnsafe{body}|CComptime{body}=>expr_escapes(prog,mut memo,body,pid,in_clos,busy)
 }
+}
+
+const TO_A_CALL:Str="into a function that may keep it"
+
+fn go_out(mut f:Flow,how:Str){
+f.out=true
+if f.how==""{ f.how=how }
 }
 
 // The parts of a value that holds the closure go into the locals of a pattern.
@@ -1002,6 +1083,17 @@ fixed:List[Int]
 done:Map[Str,Bool]
 judged:Map[Str,Bool]
 cands:List[Unfaked]
+// Where the walk is: inside a function value, in what may run after the function, in what may run after a function value inside it was called, in a closure whose type lists its effects.
+inner:Bool
+later:Bool
+deep:Bool
+told:Bool
+// The effect that the module of the function stands for with its calls into the system ("": none).
+owned:Str
+// Where the function values start that have run, if at all, when the function returns; the scopes of `task.scope` that it opens; its body.
+called:Set[Int]
+scopes:List[Int]
+root:core_ir.CoreExpr
 }
 
 fn make_walker(prog:core_ir.CoreProgram,inferred:Set[Str],memo:Memo,pkg:Str,is_lib:Bool,in_test:Bool,ret_effects:List[Str])->Walker{
@@ -1013,7 +1105,7 @@ facts:empty_facts(),found:[],handled:[],io_input:0,unsafe_depth:0,
 ret_effects:ret_effects,direct_los:[],limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
 cands:[],
-
+inner:false,later:false,deep:false,told:false,owned:"",called:Set.new(),scopes:[],root:core_ir.unit(0,0),
 }
 }
 
@@ -1061,7 +1153,7 @@ facts:empty_facts(),found:[],handled:self.handled,io_input:self.io_input,unsafe_
 ret_effects:[],direct_los:self.direct_los,limit:limit,
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
 cands:[],
-
+inner:false,later:false,deep:false,told:false,owned:self.owned,called:self.called,scopes:self.scopes,root:self.root,
 }
 }
 
@@ -1074,7 +1166,7 @@ facts:empty_facts(),found:[],handled:[],io_input:0,unsafe_depth:self.unsafe_dept
 ret_effects:[],direct_los:self.direct_los,limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
 cands:[],
-
+inner:false,later:false,deep:false,told:false,owned:self.owned,called:self.called,scopes:self.scopes,root:self.root,
 }
 }
 
@@ -1303,10 +1395,10 @@ if f.in_block.contains(d){
 if not f.holds.contains(d){ f.holds.push(d) }
 if handle and not f.handles.contains(d){ f.handles.push(d) }
 }else{
-f.out=true
+go_out(mut f,"in a variable outside it")
 }
 }
-none=>f.out=true
+none=>go_out(mut f,"in a place that is not a variable of it")
 }
 }
 
@@ -1414,16 +1506,22 @@ kept=true
 if self.may_hold(e){
 result=true
 }else if not kept{
-f.out=true
+go_out(mut f,TO_A_CALL)
 }
 }
 result
 }
 
 fn flows_out(mut self,mut f:Flow,user:core_ir.CoreExpr,e:core_ir.CoreExpr)->Bool{
-if e.span.lo==f.target{
+if e.span.lo==f.target and(f.call_end<0 or f.call_end==e.span.hi){
 match e.kind{
-CClosure{..}|CFnRef{..}=>return true
+CClosure{..}|CFnRef{..}=>if f.call_end<0{ return true }
+CCall{args,mut_args,..}=>if f.call_end>=0{
+for i in mut_args{
+if i>=0 and i<args.len()and holds_fn(self.prog,args[i].ty,0){ self.flow_store(mut f,self.root_local(args[i]),false) }
+}
+return self.may_hold(e)
+}
 _=>{}
 }
 }
@@ -1441,7 +1539,7 @@ CSeq{items,kind}=>{
 match kind{
 SReturn=>{
 if not items.is_empty()and self.flows_out(mut f,user,items[0])and f.inner==0{
-f.out=true
+go_out(mut f,"by `return`")
 }
 false
 }
@@ -1539,13 +1637,22 @@ false
 }
 }
 
+// How what the call `g` gives leaves its block ("": it is not seen to leave).
+fn way_out(mut self,g:Given)->Str{
+var in_block:Set[Int]=Set.new()
+self.collect_in_block(g.block,mut in_block)
+var f=Flow{target:g.call.span.lo,in_block:in_block,holds:[],handles:[],out:false,inner:0,handler:g.handler,call_end:g.call.span.hi,how:""}
+if self.flows_out(mut f,g.block,g.block){ go_out(mut f,"as the value of the block") }
+if f.out and f.how==""{ "to run later" }else{ f.how }
+}
+
 fn note_escapes(mut self,user:core_ir.CoreExpr,handler:Str,mark:Int){
 if mark>=self.cands.len(){ return }
 var in_block:Set[Int]=Set.new()
 self.collect_in_block(user,mut in_block)
 for k in mark..self.cands.len(){
 let c=self.cands[k]
-var f=Flow{target:c.span.lo,in_block:in_block,holds:[],handles:[],out:false,inner:0,handler:handler}
+var f=Flow{target:c.span.lo,in_block:in_block,holds:[],handles:[],out:false,inner:0,handler:handler,call_end:-1,how:""}
 if self.flows_out(mut f,user,user){
 f.out=true
 }
@@ -1560,12 +1667,77 @@ self.facts.escaped.push(Unfaked{span:c.span,handler:handler,sites:c.sites,calls:
 
 fn perform(mut self,eff:Str,sp:core_ir.Span,bypass:Bool){
 if not is_eff(eff){
-if not manifest.is_bound(eff){ self.facts.vars.push((eff,sp)) }
+if not manifest.is_bound(eff){
+self.facts.vars.push((eff,sp))
+self.leave(OF_PARAMETER)
+}
 return
 }
 for e in manifest.expand_effects([eff]){
-if bypass or not self.handled.contains(e){ self.facts.sites.push((e,sp)) }
+if bypass or not self.handled.contains(e){
+self.facts.sites.push((e,sp))
+let named=if e=="ffi"or e=="unsafe"{self.owned}else{e}
+if answerable(named){ self.leave(named) }
 }
+}
+}
+
+fn leave(mut self,x:Str){
+if self.later and not self.told and not self.facts.later.contains(x){ self.facts.later.push(x) }
+if self.deep and not self.facts.deep.contains(x){ self.facts.deep.push(x) }
+}
+
+// Notes that the function `key` is called or taken as a value at `sp`, for what it leaves to run later: `hidden` are the effects of the call that a block around it answers.
+fn lead(mut self,key:Str,limit:List[Str],given:Bool,is_value:Bool,sp:core_ir.Span,hidden:List[Str]){
+if not self.prog.has_fake{ return }
+let l=Lead{key:key,limit:limit,given:given,inner:self.inner or is_value,told:self.told}
+self.facts.leads.push(l)
+let effects=hidden.filter(|x|answerable(x))
+if not effects.is_empty(){ self.facts.hidden.push(Hidden{lead:l,span:sp,effects:effects}) }
+}
+
+// Those of `effects` that a block around answers.
+fn answered(self,effects:List[Str])->List[Str]{
+if self.handled.is_empty()and self.io_input==0{ return [] }
+manifest.expand_effects(effects.filter(|x|is_eff(x))).filter(|x|self.handled.contains(x)or(x=="stdio"and self.io_input>0))
+}
+
+fn call_private(mut self,key:Str,sp:core_ir.Span,mask:List[Str]){
+self.facts.calls.push((key,sp,mask,self.handled.contains("async")))
+if self.later and not self.told{ self.facts.later_calls.push((key,mask)) }
+if self.deep{ self.facts.deep_calls.push((key,mask)) }
+}
+
+// What a function value that runs in this call may leave to run later: the one it calls, one it is given, one inside what a function of the library is given.
+fn lead_values(mut self,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],sp:core_ir.Span){
+var plain:List[Str]=[]
+var held:Set[Str]=Set.new()
+let library=library_key(self.prog,target)!=""
+match target{
+CFnVal{effects,..}=>plain=effects
+_=>{}
+}
+for a in args{
+match a.kind{
+CClosure{..}=>continue
+_=>{}
+}
+match a.ty{
+TFn(_,_,effects)=>plain=plain+effects
+_=>if library{ carried(self.prog,a.ty,mut held) }
+}
+}
+let performed=if library{ manifest.expand_effects(match target{
+CFn(id)=>self.prog.fn_targets[id].declared
+CImplMethod(id)=>self.prog.impl_targets[id].declared
+_=>[]
+}).filter(|x|answerable(x)) }else{ [] }
+let inside=manifest.expand_effects(held.to_list().filter(|e|is_eff(e)))
+var values=manifest.expand_effects(plain.filter(|e|is_eff(e))).filter(|x|answerable(x))
+for x in performed{ if inside.contains(x)and not values.contains(x){ values.push(x) } }
+if plain.any(|x|not is_eff_or_bound(x)){ values.push(OF_PARAMETER) }
+if not values.is_empty(){ self.lead(VALUES,values,false,false,sp,self.answered(values)) }
+if held.contains("own")and not performed.is_empty(){ self.lead(METHODS,performed,false,false,sp,self.answered(performed)) }
 }
 
 // The effect `eff` that the signature of the function called lists, part by part (`io` is a group): `raw` or an effect of `byp` is answered by no replacement, and
@@ -1637,7 +1809,7 @@ none=>return
 }
 let held=e.ty
 if types.lists_effects(held)or types.lists_effects(param){
-for x in forgotten(self.prog,param,held,true){ self.perform(x,e.span,false) }
+self.untold(forgotten(self.prog,param,held,true),e.span)
 match exceeds(self.prog,param,held,self.is_lib){
 some(_)=>{
 var d=diag.error("E0488",e.span.lo,e.span.hi,"this is lent as `mut` to a parameter whose type lists more effects than this variable's, or none: the callee could put any function into it")
@@ -1753,6 +1925,10 @@ for h in w.facts.reach{ self.facts.reach.push(h) }
 for h in w.facts.switch_sites{ self.facts.switch_sites.push(h) }
 for c in w.facts.pure_calls{ self.facts.pure_calls.push(c) }
 for c in w.facts.held_calls{ self.facts.held_calls.push(c) }
+for x in w.facts.deep{ if not self.facts.deep.contains(x){ self.facts.deep.push(x) } }
+for c in w.facts.deep_calls{ self.facts.deep_calls.push(c) }
+for l in w.facts.leads{ self.facts.leads.push(Lead{key:l.key,limit:l.limit,given:l.given,inner:l.inner,told:true}) }
+for h in w.facts.hidden{ self.facts.hidden.push(h) }
 }
 }
 
@@ -1816,10 +1992,7 @@ self.io_input=0
 fn hand_to_impls(mut self,e:core_ir.CoreExpr){
 for t in self.prog.through.get(e.span.lo).unwrap_or([]){
 if t.0>e.span.hi{ continue }
-for x in forgotten(self.prog,t.1,t.2,true){
-self.perform(x,e.span,false)
-if(x=="fs"or x=="io")and not self.handled.contains("fs"){ self.note_fs_half("fs",e.span) }
-}
+self.untold(forgotten(self.prog,t.1,t.2,true),e.span)
 match exceeds(self.prog,t.1,t.2,self.is_lib){
 some(x)=>self.refuse(e.span,x.1,"the value given to this `impl` performs more than the type of the `impl` says")
 none=>{}
@@ -1845,19 +2018,35 @@ _=>not is_method_val_expr(e)and not is_fn_ref(e)
 }
 let lost=forgotten(self.prog,e.ty,want,whole)
 if lost.is_empty(){ return }
-let sh=self.handled
-let sio=self.io_input
-if not direct and not sh.is_empty(){
-self.facts.outside.push(e.span)
-self.handled=sh.filter(|h|h=="async")
-self.io_input=0
+if not direct{
+self.untold(lost,e.span)
+return
 }
 for x in lost{
 self.perform(x,e.span,false)
 if(x=="fs"or x=="io")and not self.handled.contains("fs"){ self.note_fs_half("fs",e.span) }
 }
+}
+
+// The effects `lost` of a value that goes at `sp` where nothing tells them any more: it may run at any time after, so no block around answers them.
+fn untold(mut self,lost:List[Str],sp:core_ir.Span){
+if lost.is_empty(){ return }
+let (sh,sio,sl,sd)=(self.handled,self.io_input,self.later,self.deep)
+if not sh.is_empty(){
+self.facts.outside.push(sp)
+self.handled=sh.filter(|h|h=="async")
+self.io_input=0
+}
+self.deep=sd or self.inner
+self.later=true
+for x in lost{
+self.perform(x,sp,false)
+if(x=="fs"or x=="io")and not self.handled.contains("fs"){ self.note_fs_half("fs",sp) }
+}
 self.handled=sh
 self.io_input=sio
+self.later=sl
+self.deep=sd
 }
 
 fn judge(mut self,e:core_ir.CoreExpr,want:types.Ty,mut seen:List[Int]){
@@ -2068,8 +2257,10 @@ let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,inf
 if self.inferred.contains(info.key){
 var mask=if raw or not byp.is_empty(){[]}else{self.handled_mask()}
 if self.input_only(info.pkg,info.key){ mask.push("stdio") }
-self.facts.calls.push((info.key,sp,mask,self.handled.contains("async")))
+self.call_private(info.key,sp,mask)
+self.lead(info.key,[],false,not is_call,sp,[])
 }else{
+self.lead(info.key,[],false,not is_call,sp,self.answered(info.declared))
 for e in info.declared{
 if not info.eff_params.contains(e)or is_eff(e){
 let read=self.io_input>0 and(is_input_reader(info.origin,info.name)or(on_console([e])and self.input_only(info.pkg,info.key)))
@@ -2088,8 +2279,10 @@ let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,inf
 if self.inferred.contains(info.key){
 var mask=if raw or not byp.is_empty(){[]}else{self.handled_mask()}
 if self.input_only(info.pkg,info.key){ mask.push("stdio") }
-self.facts.calls.push((info.key,sp,mask,self.handled.contains("async")))
+self.call_private(info.key,sp,mask)
+self.lead(info.key,[],false,not is_call,sp,[])
 }else{
+self.lead(info.key,[],false,not is_call,sp,self.answered(info.declared))
 for e in info.declared{
 if not info.eff_params.contains(e)or is_eff(e){
 let read=on_console([e])and self.input_only(info.pkg,info.key)
@@ -2105,6 +2298,7 @@ if is_call{
 if info.is_scope_exit{ self.found.push(diag.error("E0524",sp.lo,sp.hi,"`{info.method}` is called through the trait `Scope` here (a generic parameter or a `dyn` value), so what the impl's `{info.method}` performs would not be seen: use a value of a type the program names")) }
 }
 let raw=not self.handled.is_empty()and trait_reaches_raw(self.prog,mut self.memo,info.runs)
+for r in info.runs{ self.lead(r.0,[],false,not is_call,sp,self.answered(info.declared)) }
 for e in info.declared{
 if not info.eff_params.contains(e)or is_eff(e){
 self.perform(e,sp,raw)
@@ -2116,6 +2310,7 @@ for p in info.fs_pkgs{ self.note_fs_half("pkg:{p}",sp) }
 }
 }
 CFnVal{callee,param_tys:_,ret_ty:_,effects}=>{
+if not is_call{ self.lead(VALUES,manifest.expand_effects(effects.filter(|x|is_eff(x))),false,true,sp,[]) }
 if not self.limit.is_empty(){
 self.bound_value(callee)
 }
@@ -2140,7 +2335,7 @@ self.perform("unsafe",sp,false)
 }
 }
 CInvariant{key,..}=>{
-self.facts.calls.push((key,sp,self.handled_mask(),self.handled.contains("async")))
+self.call_private(key,sp,self.handled_mask())
 }
 }
 }
@@ -2195,6 +2390,49 @@ _=>{}
 }
 }
 
+// Whether the function value given as argument `at` has run, if at all, when the function around the call returns: the function called keeps it nowhere, or waits for the tasks that run it.
+fn runs_now(mut self,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],explicit:Bool,at:Int)->Bool{
+match target{
+CFn(id)=>{
+let info=self.prog.fn_targets[id]
+if info.origin==some("task")and info.pkg=="std"and is_scope_name(info.name){
+match args[at].kind{
+CClosure{params,..}=>for p in params{ self.scopes.push(p.0) }
+_=>{}
+}
+}
+}
+_=>{}
+}
+self.waits_for(target,args)or(not explicit and not target_keeps_arg(self.prog,mut self.memo,target,at,args.len(),[]))
+}
+
+// Whether the function called is one of the library that has waited for every task it gave its arguments to when it returns, or whose scope does before the function around the call returns.
+fn waits_for(self,target:core_ir.CallTarget,args:List[core_ir.CoreExpr])->Bool{
+match target{
+CFn(id)=>{
+let info=self.prog.fn_targets[id]
+let name=info.name.strip_prefix("task.").unwrap_or(info.name)
+info.origin==some("task")and info.pkg=="std"and(is_scope_name(info.name)or name=="with_deadline"or name.starts_with("par_")or name.starts_with("parallel_"))
+}
+CImplMethod(id)=>{
+let info=self.prog.impl_targets[id]
+if info.pkg!="std"or args.is_empty(){ return false }
+if info.method=="spawn"and(info.target_ty=="task.Scope"or info.target_ty=="task.FailScope"){
+return match args[0].kind{
+CVar{local_id,..}=>self.scopes.contains(local_id)
+_=>false
+}
+}
+match args[0].ty{
+TBuiltin(b,_)=>info.method.starts_with("par_")or(b==types.BuiltinTy.Shared and(info.method=="read"or info.method=="update"or info.method=="modify"or info.method=="lock"or info.method=="update_owned"))
+_=>false
+}
+}
+_=>false
+}
+}
+
 fn check_call_args(mut self,target:core_ir.CallTarget,ret_ty:types.Ty,args:List[core_ir.CoreExpr],explicit:Bool){
 let (ptys,decl,eparams,spawn_what,is_lock)=match target{
 CFn(id)=>{
@@ -2218,6 +2456,7 @@ let can_dir=(not self.handled.is_empty()or self.io_input>0)and not explicit and 
 for i in 0..args.len(){
 let a=args[i]
 let is_dir=can_dir and not target_keeps_arg(self.prog,mut self.memo,target,i,args.len(),[])
+if self.prog.has_fake and not is_dir and self.runs_now(target,args,explicit,i){ self.called.insert(a.span.lo) }
 let pi=i-off
 var sched=false
 if pi>=0 and pi<ptys.len(){
@@ -2228,7 +2467,11 @@ let poly=listed.any(|x|eparams.contains(x)and decl.contains(x))
 let is_clos=match a.kind{ CClosure{..}=>true, _=>false }
 if poly and not is_clos{
 match a.ty{
-TFn(_,_,aeffs)=>{ for eff in aeffs{ if not(sched and eff=="async"){ self.perform(eff,a.span,false) } } }
+TFn(_,_,aeffs)=>{
+for eff in aeffs{ if not(sched and eff=="async"){ self.perform(eff,a.span,false) } }
+let given=manifest.expand_effects(aeffs.filter(|x|is_eff(x))).filter(|x|answerable(x))+(if aeffs.any(|x|not is_eff_or_bound(x)){[OF_PARAMETER]}else{[]})
+if not given.is_empty()and not self.waits_for(target,args){ for k in keys_of(self.prog,target){ self.lead(k,given,true,false,a.span,self.answered(given)) } }
+}
 _=>{}
 }
 }
@@ -2286,6 +2529,22 @@ self.walk_expr(a,is_dir)
 }
 }
 _=>self.walk_expr(a,is_dir)
+}
+}
+}
+
+// A function value that is not just called where it stands starts here: what it does may run later, and nobody but its type tells it.
+fn enter_value(mut self,e:core_ir.CoreExpr){
+if self.called.contains(e.span.lo){ return }
+if self.inner{ self.deep=true }
+self.later=true
+if self.has_flows{
+match self.prog.flows.get(core_ir.span_key(e.span)){
+some(want)=>match want{
+TFn(_,_,effects)=>if bound_of(effects).is_some(){ self.told=true }
+_=>{}
+}
+none=>{}
 }
 }
 }
@@ -2389,6 +2648,8 @@ if not is_lib or(is_pub_pkg and not self.is_lib){ self.perform("unsafe",e.span,f
 let sh=self.handled
 let sio=self.io_input
 let is_dir=direct or self.direct_los.contains(e.span.lo)
+let (sl,sd,st)=(self.later,self.deep,self.told)
+if not is_dir{ self.enter_value(e) }
 if not is_dir and(not sh.is_empty()or sio>0){
 let kept=sh.filter(|h|h=="async")
 if kept.len()<sh.len()or sio>0{
@@ -2416,6 +2677,9 @@ _=>{}
 }
 self.handled=sh
 self.io_input=sio
+self.later=sl
+self.deep=sd
+self.told=st
 }
 CLet{local_id,name,init,is_assign,is_typed,is_fixed}=>{
 if is_assign{
@@ -2426,7 +2690,15 @@ var all=self.srcs.get(local_id).unwrap_or([])
 all.push(init)
 let _=self.srcs.insert(local_id,all)
 }
-}else if not is_typed{
+}else{
+let named=match init.kind{
+CClosure{..}|CFnRef{..}=>true
+_=>false
+}
+// (a function value with a name that the body only calls)
+if named and self.prog.has_fake and not expr_escapes(self.prog,mut self.memo,self.root,local_id,false,[]){ self.called.insert(init.span.lo) }
+}
+if not is_assign and not is_typed{
 let _=self.srcs.insert(local_id,[init])
 if is_fixed{
 self.fixed.push(local_id)
@@ -2463,13 +2735,23 @@ _=>{}
 self.bound_value(a)
 }
 }
+let lmark=self.facts.leads.len()
+if self.prog.has_fake{ self.lead_values(target,args,e.span) }
 self.check_target(target,e.span,true,true)
+if self.prog.has_fake and not self.is_lib and(self.io_input>0 or self.handled.any(|h|h!="async")){
+var leads:List[Lead]=[]
+for k in lmark..self.facts.leads.len(){ leads.push(self.facts.leads[k]) }
+if not leads.is_empty(){ self.facts.given.push(Given{leads:leads,name:target_name(self.prog,target),call:e,handler:"",block:e}) }
+}
 self.check_call_args(target,e.ty,args,explicit)
 }
 CClosure{body,is_returned,..}=>{
 let sh=self.handled
 let sio=self.io_input
 let is_dir=direct or self.direct_los.contains(e.span.lo)
+let (sl,sd,st,si)=(self.later,self.deep,self.told,self.inner)
+if not is_dir{ self.enter_value(e) }
+self.inner=true
 if not is_dir and(not sh.is_empty()or sio>0){
 let kept=sh.filter(|h|h=="async")
 if kept.len()<sh.len()or sio>0{
@@ -2492,6 +2774,10 @@ self.ret_effects=saved_ret
 }
 self.handled=sh
 self.io_input=sio
+self.later=sl
+self.deep=sd
+self.told=st
+self.inner=si
 }
 CWith{handler,setup,body}=>{
 let parts=match setup.kind{
@@ -2509,6 +2795,7 @@ let before=self.handled.len()
 if handler=="io"{ self.io_input+=1 }
 else if handler!=""{ for h in manifest.expand_effects([handler]){ self.handled.push(h) } }
 let mark=self.cands.len()
+let gmark=self.facts.given.len()
 self.walk_expr(body,false)
 if handler=="io"{ self.io_input-=1 }
 while self.handled.len()>before{ let _=self.handled.pop() }
@@ -2518,6 +2805,17 @@ CSeq{items,..}=>if not items.is_empty(){ items[items.len()-1] }else{ body }
 _=>body
 }
 self.note_escapes(user,handler,mark)
+// (a call in a block of a block is told of each)
+var told:Set[Int]=Set.new()
+for k in gmark..self.facts.given.len(){
+let g=self.facts.given[k]
+if g.handler==""{
+self.facts.given[k].handler=handler
+self.facts.given[k].block=user
+}else if told.insert(core_ir.span_key(g.call.span)){
+self.facts.given.push(Given{leads:g.leads,name:g.name,call:g.call,handler:handler,block:user})
+}
+}
 }
 if self.handled.is_empty()and self.io_input==0{
 while self.cands.len()>mark{ let _=self.cands.pop() }
@@ -2540,12 +2838,12 @@ let parts=key.split(".")
 if parts.len()==2 and parts[0].parse_int().is_some(){parts[1]}else{key}
 }
 
-fn warn_unfaked(body:List[Unfaked],eff_map:Map[Str,List[Str]],readers:Set[Str],listed:List[Str],all:Bool,mut seen:List[Int],mut found:List[diag.Diag]){
+fn warn_unfaked(body:List[Unfaked],all:Performed,readers:Set[Str],listed:List[Str],every_one:Bool,mut seen:List[Int],mut found:List[diag.Diag]){
 for u in body{
 if seen.contains(u.span.lo){ continue }
 var performed:List[Str]=u.sites.map(|s|s.0)
 for c in u.calls{
-for x in eff_map.get(c.0).unwrap_or([]){
+for x in all.effects.get(c.0).unwrap_or([]){
 performed.push(x)
 }
 }
@@ -2554,7 +2852,7 @@ if u.handler=="io"{
 if u.input.any(|k|k==""or readers.contains(k)){ leaked.push("io") }
 }else{
 for x in manifest.expand_effects([u.handler]){
-if x!="async"and performed.contains(x)and(all or listed.contains(x)){
+if x!="async"and performed.contains(x)and(every_one or listed.contains(x)){
 leaked.push(x)
 }
 }
@@ -2568,10 +2866,57 @@ found.push(d)
 }
 }
 
-fn masked_effs(eff_map:Map[Str,List[Str]],key:Str,mask:List[Str],quiet_async:Bool)->List[Str]{
-let es=eff_map.get(key).unwrap_or([])
+// The same for what a function called in the block gives (`let f = with fs = fs.memory() { make() }`).
+fn warn_left(here:List[Left],listed:List[Str],every_one:Bool,mut seen:List[Int],mut found:List[diag.Diag]){
+for l in here{
+let sp=l.given.call.span
+let real=l.effects.filter(|x|every_one or listed.contains(x))
+// (a call that may keep a struct with a function value somewhere in it says too little)
+if l.how==""or l.how==TO_A_CALL or real.is_empty()or seen.contains(sp.lo){ continue }
+seen.push(sp.lo)
+var d=diag.warning("W0019",sp.lo,sp.hi,"what {l.given.name} gives leaves the `with {l.given.handler}` block {l.how}, and when it runs after the block it reaches the real `!{real[0]}`, not the replacement")
+d.note("call it inside the block, or keep the whole use of it inside the block")
+found.push(d)
+}
+}
+
+// What the private functions perform, and what every function leaves to run later, by key.
+struct Performed{
+effects:Map[Str,List[Str]]
+later:Map[Str,List[Str]]
+}
+
+fn masked_effs(all:Performed,key:Str,mask:List[Str],quiet_async:Bool)->List[Str]{
+let es=all.effects.get(key).unwrap_or([])
 if mask.is_empty()and not quiet_async{ return es }
-es.filter(|e|not mask.contains(e)and not(quiet_async and e=="async"))
+let left=if mask.is_empty(){[]}else{all.later.get(key).unwrap_or([])}
+es.filter(|e|(not mask.contains(e)or left.contains(e))and not(quiet_async and e=="async"))
+}
+
+// What the functions of `l` leave to run later.
+fn left_by(all:Performed,l:Lead)->List[Str]{
+let left=all.later.get(l.key).unwrap_or([])
+if left.is_empty(){ return left }
+if l.given{ return if left.contains(OF_PARAMETER){l.limit}else{[]} }
+if l.limit.is_empty(){ return left.filter(|x|x!=OF_PARAMETER) }
+if left.contains(OF_PARAMETER){l.limit}else{l.limit.filter(|x|left.contains(x))}
+}
+
+// A call in a `with` block that leaves something to run later: what of it the block replaces, and how it goes out of the block ("": not seen to).
+struct Left{
+given:Given
+effects:List[Str]
+how:Str
+}
+
+fn add_to(mut m:Map[Str,List[Str]],key:Str,xs:List[Str])->Bool{
+let had=m.get(key).unwrap_or([])
+let new=xs.filter(|x|not had.contains(x))
+if new.is_empty(){ return false }
+var all=had
+for x in new{ if not all.contains(x){ all.push(x) } }
+let _=m.insert(key,all)
+true
 }
 
 // The private functions, by key, that run only while a file system in memory is in place: some call is made there, and none that `real` ones make is made elsewhere. (A function that nothing
@@ -2624,7 +2969,7 @@ out
 }
 
 // --- Provenance (Why) computation using O(1) walk_idx lookup ---
-fn chain_of(walks:List[FnWalk],walk_idx:Map[Str,Int],eff_map:Map[Str,List[Str]],key:Str,eff:Str,depth:Int)->List[Str]{
+fn chain_of(walks:List[FnWalk],walk_idx:Map[Str,Int],all:Performed,key:Str,eff:Str,depth:Int)->List[Str]{
 let idx=match walk_idx.get(key){
 some(i)=>i
 none=>return []
@@ -2634,14 +2979,14 @@ if depth>12 or fw.facts.sites.any(|x|x.0==eff)or fw.f.performs.contains(eff){
 return [fw.f.name]
 }
 for c in fw.facts.calls{
-if masked_effs(eff_map,c.0,c.2,c.3).contains(eff){
-return [fw.f.name]+chain_of(walks,walk_idx,eff_map,c.0,eff,depth+1)
+if masked_effs(all,c.0,c.2,c.3).contains(eff){
+return [fw.f.name]+chain_of(walks,walk_idx,all,c.0,eff,depth+1)
 }
 }
 [fw.f.name]
 }
 
-fn leaf_span(walks:List[FnWalk],walk_idx:Map[Str,Int],eff_map:Map[Str,List[Str]],key:Str,eff:Str,depth:Int)->Opt[core_ir.Span]{
+fn leaf_span(walks:List[FnWalk],walk_idx:Map[Str,Int],all:Performed,key:Str,eff:Str,depth:Int)->Opt[core_ir.Span]{
 if depth>12{ return none }
 let idx=match walk_idx.get(key){
 some(i)=>i
@@ -2655,14 +3000,14 @@ if fw.f.performs.contains(eff){
 return some(fw.f.span)
 }
 for c in fw.facts.calls{
-if masked_effs(eff_map,c.0,c.2,c.3).contains(eff){
-return leaf_span(walks,walk_idx,eff_map,c.0,eff,depth+1)
+if masked_effs(all,c.0,c.2,c.3).contains(eff){
+return leaf_span(walks,walk_idx,all,c.0,eff,depth+1)
 }
 }
 none
 }
 
-fn why_of(walks:List[FnWalk],walk_idx:Map[Str,Int],eff_map:Map[Str,List[Str]],fw:FnWalk,top:Str)->List[Why]{
+fn why_of(walks:List[FnWalk],walk_idx:Map[Str,Int],all:Performed,fw:FnWalk,top:Str)->List[Why]{
 var out:List[Why]=[]
 for s in fw.facts.sites{
 if s.0!="panic"and is_eff(s.0)and not out.any(|w|w.effect==s.0){
@@ -2675,10 +3020,10 @@ out.push(Why{effect:pe,lo:fw.f.span.lo,hi:fw.f.span.hi,chain:[top]})
 }
 }
 for c in fw.facts.calls{
-for x in masked_effs(eff_map,c.0,c.2,c.3){
+for x in masked_effs(all,c.0,c.2,c.3){
 if x!="panic"and is_eff(x)and not out.any(|w|w.effect==x){
-let at=leaf_span(walks,walk_idx,eff_map,c.0,x,0).unwrap_or(c.1)
-out.push(Why{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(walks,walk_idx,eff_map,c.0,x,0)})
+let at=leaf_span(walks,walk_idx,all,c.0,x,0).unwrap_or(c.1)
+out.push(Why{effect:x,lo:at.lo,hi:at.hi,chain:[top]+chain_of(walks,walk_idx,all,c.0,x,0)})
 }
 }
 }
@@ -3013,6 +3358,10 @@ var w=make_walker(prog,inferred_set,memo,"",false,false,[])
 for f in prog.fns{
 w.fn_pkg=f.pkg
 w.is_lib=f.is_lib
+w.owned=f.owned_eff
+w.root=f.body
+if not w.called.is_empty(){ w.called=Set.new() }
+if not w.scopes.is_empty(){ w.scopes=[] }
 w.in_test=f.kind==core_ir.FnKind.KTest
 w.ret_effects=f.ret_effects
 w.facts=empty_facts()
@@ -3046,17 +3395,22 @@ if f.is_inferable{ let _=walk_idx.insert(f.key,wi) }
 walks.push(FnWalk{f:f,facts:w.facts})
 }
 
-// Fast fixpoint over inferred functions (private fns, private methods, struct invariants).
-var eff_map:Map[Str,List[Str]]=Map.new()
+// The least fixed point of what the private functions perform (private fns, private methods, struct invariants) and, for a program with a `with`, of what each function leaves to run later.
+var all=Performed{effects:Map.new(),later:Map.new()}
 var work_idxs:List[Int]=[]
 for i in 0..walks.len(){
 let fw=walks[i]
-if not fw.f.is_inferable{ continue }
+if prog.has_fake{
+if fw.f.key!=""and not fw.facts.later.is_empty(){ add_to(mut all.later,fw.f.key,fw.facts.later) }
+if not fw.facts.deep.is_empty(){ add_to(mut all.later,VALUES,fw.facts.deep.filter(|x|not fw.f.is_lib or x!=OF_PARAMETER)) }
+}
+if fw.f.is_inferable{
 var base:List[Str]=manifest.expand_effects(fw.f.declared)
 for pe in fw.f.performs{ if not base.contains(pe){ base.push(pe) } }
 for s in fw.facts.sites{ if not base.contains(s.0){ base.push(s.0) } }
-let _=eff_map.insert(fw.f.key,base)
-if not fw.facts.calls.is_empty(){
+let _=all.effects.insert(fw.f.key,base)
+}
+if(fw.f.is_inferable and not fw.facts.calls.is_empty())or not fw.facts.leads.is_empty()or not fw.facts.later_calls.is_empty()or not fw.facts.deep_calls.is_empty(){
 work_idxs.push(i)
 }
 }
@@ -3064,25 +3418,58 @@ loop{
 var changed=false
 for i in work_idxs{
 let fw=walks[i]
-var cur=eff_map.get(fw.f.key).unwrap_or([])
-var upd=false
-for c in fw.facts.calls{
-for x in masked_effs(eff_map,c.0,c.2,c.3){
-if not cur.contains(x){
-cur.push(x)
-upd=true
+if fw.f.is_inferable{
+var more:List[Str]=[]
+for c in fw.facts.calls{ more=more+masked_effs(all,c.0,c.2,c.3) }
+for h in fw.facts.hidden{ more=more+left_by(all,h.lead).filter(|x|h.effects.contains(x)) }
+if add_to(mut all.effects,fw.f.key,more){ changed=true }
 }
+if not prog.has_fake{ continue }
+var later:List[Str]=[]
+var deep:List[Str]=[]
+for c in fw.facts.later_calls{ later=later+masked_effs(all,c.0,c.1,false).filter(|x|answerable(x)) }
+for c in fw.facts.deep_calls{ deep=deep+masked_effs(all,c.0,c.1,false).filter(|x|answerable(x)) }
+for l in fw.facts.leads{
+let left=left_by(all,l)
+if left.is_empty(){ continue }
+if not l.told{ later=later+left }
+if l.inner{ deep=deep+left }
 }
+// (what a block inside a closure with a list does not answer is not in the list)
+for h in fw.facts.hidden{ if h.lead.told{ later=later+left_by(all,h.lead).filter(|x|h.effects.contains(x)) } }
+if fw.f.key!=""and add_to(mut all.later,fw.f.key,later){ changed=true }
+// (the library calls what it makes with its own parameters, never with those of a value of the program)
+if add_to(mut all.later,VALUES,if fw.f.is_lib{deep.filter(|x|x!=OF_PARAMETER)}else{deep}){ changed=true }
 }
-if upd{
-let _=eff_map.insert(fw.f.key,cur)
-changed=true
-}
+if prog.has_fake{
+for k in prog.lent_methods.to_list()+prog.library_impls{ if add_to(mut all.later,METHODS,all.later.get(k).unwrap_or([])){ changed=true } }
 }
 if not changed{ break }
 }
+// What a replacement does not answer is performed where the call is.
+for i in work_idxs{
+let fw=walks[i]
+if fw.facts.hidden.is_empty(){ continue }
+var sites=fw.facts.sites
+for h in fw.facts.hidden{
+for x in left_by(all,h.lead){ if h.effects.contains(x)and not sites.contains((x,h.span)){ sites.push((x,h.span)) } }
+}
+if sites.len()>fw.facts.sites.len(){ walks[i].facts.sites=sites }
+}
+var left:List[List[Left]]=[]
+for fw in walks{
+var here:List[Left]=[]
+for g in fw.facts.given{
+var es:List[Str]=[]
+for l in g.leads{ for x in left_by(all,l){ if not es.contains(x){ es.push(x) } } }
+let covered=manifest.expand_effects([if g.handler=="io"{"stdio"}else{g.handler}])
+es=es.filter(|x|covered.contains(x))
+if not es.is_empty(){ here.push(Left{given:g,effects:es,how:w.way_out(g)}) }
+}
+left.push(here)
+}
 // (in one order, whichever function is written first: a message names the first)
-for k in eff_map.keys(){ let _=eff_map.insert(k,eff_map.get(k).unwrap_or([]).sorted()) }
+for k in all.effects.keys(){ let _=all.effects.insert(k,all.effects.get(k).unwrap_or([]).sorted()) }
 
 // The functions that may read the real standard input, directly or through what they call (W0019).
 var readers:Set[Str]=Set.new()
@@ -3106,10 +3493,11 @@ var main_why:List[Why]=[]
 var main_lo=0
 var has_main=false
 var unfaked_seen:List[Int]=[]
-for fw in walks{
+for wi in 0..walks.len(){
+let fw=walks[wi]
 let f=fw.f
 for pc in fw.facts.pure_calls{
-for x in eff_map.get(pc.0).unwrap_or([]){
+for x in all.effects.get(pc.0).unwrap_or([]){
 if pc.2=="E0442"or x!="panic"{
 var d=diag.error(pc.2,pc.1.lo,pc.1.hi,"{pc.3} must be pure, but {if pc.2=="E0443"{"it"}else{"this"}} performs `!{x}`")
 if pc.2=="E0443"{ d.note("move the effect out of the `comptime` expression") }
@@ -3119,8 +3507,8 @@ break
 }
 }
 for b in fw.facts.bounded{
-for x in eff_map.get(b.1).unwrap_or([]){
-if x!="panic"and not b.0.contains(x)and not b.4.contains(x){
+for x in all.effects.get(b.1).unwrap_or([]){
+if x!="panic"and not b.0.contains(x)and not(b.4.contains(x)and not all.later.get(b.1).unwrap_or([]).contains(x)){
 if not found.any(|d|d.code=="E0488"and d.lo==b.2.lo and d.hi==b.2.hi){
 let shown=b.0.map(|e|"`!{e}`").join(" ")
 let where=if b.3{"it goes"}else{"the closure is passed"}
@@ -3133,7 +3521,7 @@ break
 }
 }
 for hc in fw.facts.held_calls{
-let pe=eff_map.get(hc.0).unwrap_or([])
+let pe=all.effects.get(hc.0).unwrap_or([])
 if pe.contains("async")or pe.contains("net"){
 var d=diag.error("E0485",hc.1.lo,hc.1.hi,"this waits inside a closure that changes a variable of the function around it for the tasks of a scope")
 d.note("while the closure waits, the next task that calls it would find the variable taken: take what it needs out, wait outside the closure, or keep the state in a `Shared` (`s.update(|v| ...)`)")
@@ -3144,7 +3532,7 @@ var performed:List[(Str,core_ir.Span)]=fw.facts.sites
 for v in fw.facts.vars{ if f.eff_params.contains(v.0){ performed.push(v) } }
 for pe in f.performs{ performed.push((pe,f.span)) }
 for quiet in[false,true]{
-for c in fw.facts.calls{ if c.3==quiet{ for x in masked_effs(eff_map,c.0,c.2,c.3){ performed.push((x,c.1)) } } }
+for c in fw.facts.calls{ if c.3==quiet{ for x in masked_effs(all,c.0,c.2,c.3){ performed.push((x,c.1)) } } }
 }
 
 if f.kind==core_ir.FnKind.KInvariant{
@@ -3171,7 +3559,7 @@ match if f.is_dep_entry{prog.pkg_caps.get(f.pkg)}else{none}{
 some(granted)=>{
 var seen_dep:List[Str]=[]
 var at_entry=fw.facts.sites
-for c in fw.facts.calls{ for x in masked_effs(eff_map,c.0,c.2,false){ at_entry.push((x,c.1)) } }
+for c in fw.facts.calls{ for x in masked_effs(all,c.0,c.2,false){ at_entry.push((x,c.1)) } }
 for p in at_entry{
 if p.0=="panic"or not is_eff(p.0)or manifest.is_bound(p.0)or seen_dep.contains(p.0)or manifest.allows_effect(granted,p.0)or(p.0=="env:args"and seen_dep.contains("env")){ continue }
 seen_dep.push(p.0)
@@ -3227,7 +3615,8 @@ none=>{}
 }
 if f.kind==core_ir.FnKind.KFn or f.kind==core_ir.FnKind.KMethod or f.kind==core_ir.FnKind.KTraitDefault{
 let inferred_list=f.is_inferable or(f.kind==core_ir.FnKind.KFn and f.name=="main")
-warn_unfaked(fw.facts.escaped,eff_map,readers,manifest.expand_effects(f.declared),inferred_list,mut unfaked_seen,mut found)
+warn_unfaked(fw.facts.escaped,all,readers,manifest.expand_effects(f.declared),inferred_list,mut unfaked_seen,mut found)
+warn_left(left[wi],manifest.expand_effects(f.declared),inferred_list,mut unfaked_seen,mut found)
 }
 if(f.kind==core_ir.FnKind.KFn or f.kind==core_ir.FnKind.KMethod or f.kind==core_ir.FnKind.KTraitDefault)and not(f.kind==core_ir.FnKind.KFn and f.name=="main"){
 if not f.is_inferable{
@@ -3252,11 +3641,26 @@ missing.push(("io",sp))
 }
 }
 for m in missing{
+let from=left[wi].filter(|l|l.given.call.span==m.1 and l.effects.contains(m.0))
 let what=if f.is_pub{"declare"}else{"declare (or remove the effect list to have it inferred)"}
 var d=diag.fixed("E0440",m.1.lo,m.1.hi,"`{f.name}` performs `!{m.0}` here, but its signature does not {what} it",f.sig_end,f.sig_end," !{m.0}")
-d.guess=f.is_pub
+d.guess=f.is_pub or not from.is_empty()
 if fw.facts.outside.any(|o|o.lo<=m.1.lo and m.1.hi<=o.hi){
 d.note("this is inside a closure that may run after the `with` block ended (it is kept, returned or handed to a function that keeps or defers it, such as a thread or a task), so the fake does not cover it: finish the work inside the block (join the thread or the task before it ends), or declare the effect")
+}
+if not from.is_empty(){
+let g=from[0].given
+let out=if from[0].how==""or from[0].how==TO_A_CALL{"may run after the block"}else{"leaves the block {from[0].how}"}
+if holds_fn(prog,g.call.ty,0){
+d.note("{g.name} gives a function value that performs `!{m.0}` and whose type does not say so. `with {g.handler} = ..` replaces the effect only while the block runs, and the value {out}: then it reaches the real resource")
+d.note("list the effect in the type that {g.name} gives (`|| -> () !{m.0}`): each call of the value is judged where it stands then, and one inside the block is replaced; or declare the effect")
+}else if from[0].how!=""{
+d.note("{g.name} puts a function value that performs `!{m.0}` into what it is given, whose type does not say so. `with {g.handler} = ..` replaces the effect only while the block runs, and the value {out}: then it reaches the real resource")
+d.note("list the effect in the type of that place (`|| -> () !{m.0}`): each call of the value is judged where it stands then, and one inside the block is replaced; or declare the effect")
+}else{
+d.note("{g.name} keeps a function value that performs `!{m.0}`, or starts a task or a thread with it, and that may run after the `with {g.handler}` block has ended, on the real resource")
+d.note("let {g.name} call it, or start the task in a `task.scope` of its own, which waits for it (the `join` of a thread or of another task is not seen); or declare the effect")
+}
 }
 if m.0=="env:args"{
 d.note("`!env:args` is reading the program's arguments (`args()`, `arg(n)`); `!env` covers it and the environment variables too")
@@ -3296,7 +3700,7 @@ found.push(w)
 if f.is_root and f.kind==core_ir.FnKind.KFn and(f.name=="main"or f.name=="entry_main")and not f.is_status_wrapper{
 if not has_main{ main_lo=f.span.lo }
 has_main=true
-for w in why_of(walks,walk_idx,eff_map,fw,f.name){
+for w in why_of(walks,walk_idx,all,fw,f.name){
 if not main_effs.contains(w.effect){
 main_effs.push(w.effect)
 main_why.push(w)
@@ -3305,13 +3709,14 @@ main_why.push(w)
 }
 if f.kind==core_ir.FnKind.KTest{
 var seen_t:List[Int]=[]
-warn_unfaked(fw.facts.escaped,eff_map,readers,[],true,mut seen_t,mut found)
+warn_unfaked(fw.facts.escaped,all,readers,[],true,mut seen_t,mut found)
+warn_left(left[wi],[],true,mut seen_t,mut found)
 }
 if f.kind==core_ir.FnKind.KTest and(f.is_dep_entry or f.in_root_file){
 // (the name is `test:NAME`, `bench:NAME`, `dep-test:NAME` or `dep-bench:NAME`)
 let kind=f.name.split(":")[0]
 let title=f.name.byte_slice(kind.byte_len()+1,f.name.byte_len())
-let tw=why_of(walks,walk_idx,eff_map,fw,"test \"{title}\"")
+let tw=why_of(walks,walk_idx,all,fw,"test \"{title}\"")
 entries.push(Entry{kind:kind,name:title,lo:f.span.lo,effects:tw})
 }
 }
@@ -3320,7 +3725,7 @@ var impure:Set[Int]=Set.new()
 var waits:Set[Int]=Set.new()
 for fw in walks{
 if fw.f.kind==core_ir.FnKind.KTest or fw.f.kind==core_ir.FnKind.KConst or fw.f.kind==core_ir.FnKind.KInvariant or fw.f.kind==core_ir.FnKind.KContractOnly{ continue }
-let does=if fw.f.is_inferable{eff_map.get(fw.f.key).unwrap_or([])}else{manifest.expand_effects(fw.f.declared)}
+let does=if fw.f.is_inferable{all.effects.get(fw.f.key).unwrap_or([])}else{manifest.expand_effects(fw.f.declared)}
 if does.any(|x|contracts.changes(x)){ let _=impure.insert(fw.f.span.lo) }
 if does.contains("async"){ let _=waits.insert(fw.f.span.lo) }
 }

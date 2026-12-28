@@ -5,6 +5,7 @@ mod common;
 
 include!("effect_values/cases.rs");
 include!("effect_values/forgotten.rs");
+include!("effect_values/left.rs");
 
 /// The error codes of `HEAD` and `body`, each once.
 fn codes(name: &str, body: &str) -> Vec<String> {
@@ -115,4 +116,91 @@ fn a_cell_of_one_function_type_is_none_of_another() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `body` in a function `go` that `main` calls: `pub` (a signature that must say what it performs), or with its effects inferred.
+fn in_go(public: bool, waits: bool, decls: &str, body: &str) -> String {
+    let head = if public { "pub fn go()" } else { "fn go()" };
+    let list = if public && waits { " !async" } else { "" };
+    format!("{decls}{head}{list} {{\n    {body}\n}}\nfn main() {{\n    go()\n}}")
+}
+
+/// `with fs = fs.memory()` answers what a call performs while the block runs, never what the call leaves to run later.
+#[test]
+fn what_a_call_leaves_for_later_is_not_replaced() {
+    let wrong: Vec<String> = LEFT
+        .iter()
+        .filter_map(|(name, waits, decls, body)| {
+            let got = codes(&format!("left_{name}"), &in_go(true, *waits, decls, body));
+            (got != ["E0440"]).then(|| format!("{name}: {got:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_call_that_leaves_nothing_is_replaced() {
+    let wrong: Vec<String> = DONE
+        .iter()
+        .filter_map(|(name, waits, decls, body)| {
+            let got = codes(&format!("done_{name}"), &in_go(true, *waits, decls, body));
+            (!got.is_empty()).then(|| format!("{name}: {got:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The effect is real: each program writes the file on the disk when it runs, and a ceiling without `fs` refuses it before it does. One whose calls leave nothing runs under that
+/// ceiling and writes nothing.
+#[test]
+fn what_is_left_for_later_reaches_the_disk_and_the_ceiling_knows() {
+    let mut wrong: Vec<String> = Vec::new();
+    for (rows, real) in [(LEFT, true), (DONE, false)] {
+        for (name, waits, decls, body) in rows {
+            let file = format!("{}_{name}.sq", if real { "real" } else { "fake" });
+            let dir = common::program(&file, &format!("{HEAD}{}\n", in_go(false, *waits, decls, body)));
+            let leak = dir.join("LEAK.txt");
+            let _ = std::fs::remove_file(&leak);
+            let held = common::siq_in(&dir, &["run", &file, "--ceiling", "stdio,async"]);
+            if held.stderr.contains("refused (effects)") != real || leak.exists() {
+                wrong.push(format!("{name} under the ceiling: {}", held.stderr));
+            }
+            // (a thread of the interpreter that nobody waits for may run while the block does)
+            if real && !waits {
+                let _ = common::siq_in(&dir, &["run", &file]);
+                if !leak.exists() {
+                    wrong.push(format!("{name}: nothing was written"));
+                }
+                let _ = std::fs::remove_file(&leak);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The message names the call, says how the value leaves the block and gives the repair; the signature is not widened by `siq fix` unasked.
+#[test]
+fn the_message_says_what_leaves_the_block_and_how() {
+    let find = |name: &str| LEFT.iter().find(|c| c.0 == name).unwrap();
+    for (name, says) in [
+        ("closure", vec!["`mk` gives a function value that performs `!fs`", "leaves the block as the value of the block", "list the effect in the type that `mk` gives"]),
+        ("variable_outside", vec!["`mk` gives", "leaves the block in a variable outside it"]),
+        ("mut_argument", vec!["`put` puts a function value that performs `!fs` into what it is given", "list the effect in the type of that place"]),
+        ("thread", vec!["`put` keeps a function value that performs `!fs`, or starts a task or a thread with it", "start the task in a `task.scope` of its own"]),
+    ] {
+        let (_, waits, decls, body) = find(name);
+        let file = format!("says_{name}.sq");
+        let text = format!("{HEAD}{}\n", in_go(true, *waits, decls, body));
+        let dir = common::program(&file, &text);
+        let o = common::siq_in(&dir, &["check", &file]);
+        let got = o.stdout + &o.stderr;
+        for s in says {
+            assert!(got.contains(s), "{name}: `{s}` is not in\n{got}");
+        }
+        let json = common::siq_in(&dir, &["check", &file, "--json"]).stdout;
+        assert!(json.contains("\"code\":\"E0440\"") && json.contains("\"applicability\":\"guess\""), "{name}: {json}");
+        let _ = common::siq_in(&dir, &["fix", &file]);
+        let fixed = std::fs::read_to_string(dir.join(&file)).unwrap();
+        assert!(!fixed.lines().any(|l| l.starts_with("pub fn go(") && l.contains("!fs")), "{name}: `siq fix` widened the signature\n{fixed}");
+    }
 }
