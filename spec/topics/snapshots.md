@@ -30,3 +30,8 @@ first: 3
 - A failing input is shrunk and written to `testdata/prop/NAME/fail-HASH`. Every later run tries those files first (`(saved input)` in the message), so it stays a regression test. Delete the file to forget it; `--no-save` writes none.
 - When the parameters of the property change, the old file is reported: delete it.
 - `--cases N` (default 100) runs more inputs; past 100 every second integer is any value of its type. Use `--cases 1000` to hunt an error in one bit.
+
+## `fuzz`: crashes and the corpus
+
+- A crash is cut down (pieces removed, bytes zeroed, the same trap) and saved as `testdata/fuzz/NAME/crash-HASH` beside the file; inputs that reached new code are saved there too (`--no-save` keeps nothing) and start the next run. Put a file there to seed a block (a valid PNG for a decoder).
+- `siq test` runs each `fuzz` block on the empty input and every file of its directory, so a saved crash fails until the bug is fixed and stays as a regression test. `--list` says `fuzz`.

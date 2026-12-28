@@ -7,6 +7,11 @@
 // has (`memo.table`, `memo.load` and `memo.store` of the optimizer), by the same arithmetic: the hash of the function's name and the
 // block, xor the hash of the block before, the count up to 255, and the block's hash shifted right by one kept for the next. The
 // driver reaches the block through intrinsics that are replaced here: the call of the block, the table's address and its words.
+// The tasks of the program run on this one thread, in the order the interpreter runs them, whatever `SIQ_THREADS`, `task.pool` and the
+// processors say, and a job of `spawn_thread` or `job_pool` runs at once, inside the call, as there (`rewrite`). With threads the edges
+// are no function of the input: which worker takes which part of a `par_map` is a race (and how many workers there are depends on the
+// machine), an idle thread's loop counts its turns, and the block before is one word for the whole program, so two threads count pairs
+// of blocks that are no edge. A crash is run again on the interpreter, where one that needs two threads would not be found anyway.
 // A loop that runs too long is a trap: a poll on every edge back to the head of a loop counts and checks the fuel.
 use pkg.ast
 use pkg.parser
@@ -21,6 +26,12 @@ const STATE=131072
 const STEPS=131080
 const LIMIT=131088
 const DIRTY=131104
+// The question the scheduler asks of `sim.draw` (`task.sys_every_round`).
+pub const EVERY_ROUND=-12
+// Whether the block that runs has a clock of its own (`fuzzrt.now`), and where that starts and how far a look moves it (the interpreter's too).
+const OWN=139320
+pub const CLOCK_START=1000000000
+pub const CLOCK_LOOK=50000
 const OFF=65536
 /// Whether a block with parameters of these types can be run by the native driver: one to three parameters, each `Bytes` or `Str`.
 pub fn native_ok(tys:List[types.Ty])->Bool{
@@ -101,7 +112,7 @@ k+=1
 _=>{}
 }
 }
-gen="{gen}}\nfn entry_main()\{\nvar __run=fuzzrt.start()\n__fuzz_run(__run.block,Bytes.of([]))\nfuzzrt.reset()\nvar __i=0\nwhile __i<__run.count\{\nlet __d=__run.input(__i)\n__run.begin()\n__fuzz_run(__run.block,__d)\n__run.end(__d)\n__i+=1\n}\n__run.finish()\n}\n"
+gen="{gen}}\nfn entry_main()\{\nvar __run=fuzzrt.start()\nfuzzrt.slot(0)\nlet __t=fuzzrt.now()\nfuzzrt.pause(0)\n__fuzz_run(__run.block,Bytes.of([]))\nfuzzrt.reset()\nvar __i=0\nwhile __i<__run.count\{\nlet __d=__run.input(__i)\n__run.begin()\n__fuzz_run(__run.block,__d)\n__run.end(__d)\n__i+=1\n}\n__run.finish()\n}\n"
 let all="{src}{gen}"
 let parsed=parser.parse_with(all,src.byte_len(),all.byte_len(),[])
 var out=user
@@ -272,16 +283,87 @@ f.borrowed_loads.push(false)
 }
 f
 }
+// What the interpreter says of threads: there is one. (`SIQ_THREADS` is not asked: `task.pool` and `par_map` make none.)
+fn one_thread(name:Str)->Opt[Int]{
+match name{
+"task.sys_threads"=>some(1)
+"task.sys_threads_set"|"task.sys_any_thread"|"task.sys_worker"|"task.sys_can_wait"|"task.sys_wake_gen"=>some(0)
+_=>none
+}
+}
+// Whether `x==y` in `f` asks whether a frame was built where the last one was (`coro.step_fn`: the closure over it then goes on, else the step
+// gives a new one, which means the same). That is the allocator's business, and what it did for earlier inputs decides: not an edge of this one.
+fn same_place(f:sir.Func,x:Int,y:Int)->Bool{
+f.name.ends_with("$step")and f.blocks[0].params.contains(y)and(match f.values[x].def{
+DInst(IBuiltin(name,_))=>name=="task.sys_box"
+_=>false
+})
+}
+/// Whether block `root` runs on a clock of its own: nothing it reaches (by calls and closures) is outside the program, a socket, a file, a
+/// process or a C function, whose waits take real time that such a clock would not see.
+pub fn own_clock(funcs:List[sir.Func],root:Int)->Bool{
+var seen:List[Bool]=funcs.map(|_f|false)
+seen.set(root,true)
+var todo=[root]
+loop{
+let next=match todo.pop(){
+some(x)=>x
+none=>return true
+}
+for b in funcs[next].blocks{
+for v in b.insts{
+var to=-1
+match funcs[next].values[v].def{
+DInst(ICall(g,_))=>to=g
+DInst(IClosure(g,_))=>to=g
+DInst(ICallExtern(_,_))=>return false
+DInst(IBuiltin(name,_))=>{
+if name.starts_with("net.")or name.starts_with("fs.")or name.starts_with("proc."){
+return false
+}
+}
+_=>{}
+}
+if to>=0 and not seen[to]{
+seen.set(to,true)
+todo.push(to)
+}
+}
+}
+}
+}
+// The functions of the driver that take the place of an operation of the system.
+struct Stand{
+slot:Int
+now:Int
+pause:Int
+}
+// The instruction `inst` before the value being rewritten.
+fn before(mut f:sir.Func,mut insts:List[Int],inst:sir.Inst,ty:types.Ty,at:Int)->Int{
+let d=f.values.len()
+f.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(inst),at:at})
+insts.push(d)
+d
+}
 // `f` with the driver's intrinsics replaced: the call of block `k` (`fuzz_fids[k]`), the address of the table and its words. A block
 // owns its parameters (as the test runner passes them) while the driver's intrinsic only borrowed what it was given, so each argument
 // gets a reference of its own for the call.
-fn rewrite(f0:sir.Func,fuzz_fids:List[Int],owned:List[List[Bool]])->Res[sir.Func,Str]{
+fn rewrite(f0:sir.Func,fuzz_fids:List[Int],owned:List[List[Bool]],stand:Stand,tasks:Bool,clocks:List[Bool])->Res[sir.Func,Str]{
 var f=f0
 for b in 0..f.blocks.len(){
 var insts:List[Int]=[]
 for v in f.blocks[b].insts{
 var made:Opt[sir.Inst]=none
+let at=f.values[v].at
+let unit=types.Ty.TUnit
+// Put after `v`.
+var after:List[sir.Inst]=[]
 match f.values[v].def{
+DInst(IBin(Eq,x,y))=>{
+if same_place(f,x,y){
+made=some(sir.Inst.IConst(sir.Const.KBool(false)))
+}
+}
 DInst(IBuiltin(name,args))=>{
 if name=="fuzzrt.sys_area"{
 made=some(sir.Inst.IBuiltin("memo.table.{TABLE_ID}.{TABLE_BYTES}",[]))
@@ -293,6 +375,51 @@ made=some(sir.Inst.IBuiltin("memo.store",args))
 // The interpreter has no SHA-256 instructions: the program that counts edges runs the portable code too, whatever the CPU has, so
 // that both count the edges of the same blocks (the instructions replace the compression's loops, which hold edges).
 made=some(sir.Inst.IConst(sir.Const.KInt(0)))
+}else if one_thread(name).is_some(){
+made=some(sir.Inst.IConst(sir.Const.KInt(one_thread(name).unwrap_or(0))))
+}else if not f.name.starts_with("fuzzrt.")and(name=="task.sys_now"or name=="task.sys_wait_now"or name=="time.sys_monotonic"){
+made=some(sir.Inst.ICall(stand.now,[]))
+}else if not f.name.starts_with("fuzzrt.")and(name=="task.sys_pause"or name=="time.sys_sleep"){
+made=some(sir.Inst.ICall(stand.pause,args))
+}else if name=="task.sys_sim_draw"{
+// `sim.draw(-12)` is 1 here (`task.sys_every_round`) and any other question -1, as in every program that is not simulated: with `d` 0 for
+// -12 alone, `(d|-d)>>63` is 0 for it and -1 for the rest.
+let me=before(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(EVERY_ROUND)),int_t(),at)
+let d=before(mut f,mut insts,sir.Inst.IBin(sir.SBin.Xor,args[0],me),int_t(),at)
+let zero=before(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(0)),int_t(),at)
+let neg=before(mut f,mut insts,sir.Inst.IBin(sir.SBin.Sub,zero,d),int_t(),at)
+let both=before(mut f,mut insts,sir.Inst.IBin(sir.SBin.Or,d,neg),int_t(),at)
+let k63=before(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(63)),int_t(),at)
+let sign=before(mut f,mut insts,sir.Inst.IBin(sir.SBin.Shr,both,k63),int_t(),at)
+let one=before(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(1)),int_t(),at)
+let two=before(mut f,mut insts,sir.Inst.IBin(sir.SBin.Add,sign,sign),int_t(),at)
+made=some(sir.Inst.IBin(sir.SBin.Add,two,one))
+}else if name=="task.sys_thread"{
+// The job runs here and its handle holds the result, boxed. It counts as a thread until it is joined (the interpreter's limit).
+let job=args[0]
+let parts=match f.values[job].ty{
+TFn(ps,r,_)=>if ps.len()==1{some((ps[0],r))}else{none}
+_=>none
+}
+match parts{
+some((turn,ret))=>{
+let turn_id=match turn{
+TAdt(id,_)=>id
+_=>-1
+}
+let one=before(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(1)),int_t(),at)
+let _s=before(mut f,mut insts,sir.Inst.ICall(stand.slot,[one]),unit,at)
+let step=before(mut f,mut insts,sir.Inst.IVariant(turn_id,0,[]),turn,at)
+let got=before(mut f,mut insts,sir.Inst.ICallIndirect(job,[step]),ret,at)
+let _d=before(mut f,mut insts,sir.Inst.IDrop(job),unit,at)
+made=some(sir.Inst.IBuiltin("task.sys_box",[got]))
+}
+none=>return err("the native fuzzing driver cannot run a job of `{f.name}`")
+}
+}else if name=="task.sys_thread_join"{
+let less=before(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(-1)),int_t(),at)
+let _s=before(mut f,mut insts,sir.Inst.ICall(stand.slot,[less]),unit,at)
+made=some(sir.Inst.IBuiltin("task.sys_unbox",args))
 }else if name.starts_with("fuzzrt.sys_run"){
 var k=-1
 match f.values[args[0]].def{
@@ -311,7 +438,17 @@ f.values.push(sir.ValueData{ty:types.Ty.TUnit,def:sir.ValueDef.DInst(sir.Inst.ID
 insts.push(d)
 }
 }
+let t=before(mut f,mut insts,sir.Inst.IBuiltin("memo.table.{TABLE_ID}.{TABLE_BYTES}",[]),int_t(),at)
+let word=before(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(OWN)),int_t(),at)
+let place=before(mut f,mut insts,sir.Inst.IBin(sir.SBin.Add,t,word),int_t(),at)
+let mark=before(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(if clocks[k]{1}else{0})),int_t(),at)
+let _s=before(mut f,mut insts,sir.Inst.IBuiltin("memo.store",[place,mark]),unit,at)
 made=some(sir.Inst.ICall(fuzz_fids[k],rest))
+if tasks{
+// What the block noted in the scheduler's word outside a run of the scheduler (a channel, a job) is not there for the next input.
+let zero=before(mut f,mut insts,sir.Inst.IConst(sir.Const.KInt(0)),int_t(),at)
+after.push(sir.Inst.IBuiltin("task.sys_put_word",[zero]))
+}
 }
 }
 _=>{}
@@ -321,6 +458,9 @@ some(inst)=>f.values.set(v,sir.ValueData{ty:f.values[v].ty,def:sir.ValueDef.DIns
 none=>{}
 }
 insts.push(v)
+for inst in after{
+let _a=before(mut f,mut insts,inst,unit,at)
+}
 }
 f.blocks[b].insts=insts
 }
@@ -341,13 +481,42 @@ var owned:List[List[Bool]]=[]
 for f in funcs{
 owned.push(f.borrowed.map(|b|not b))
 }
+// The count of the jobs whose results are still held, and whether the program keeps a scheduler.
+var stand=Stand{slot:-1,now:-1,pause:-1}
+var tasks=false
+for i in 0..funcs.len(){
+if not funcs[i].blocks.is_empty(){
+match funcs[i].name{
+"fuzzrt.slot"=>stand.slot=i
+"fuzzrt.now"=>stand.now=i
+"fuzzrt.pause"=>stand.pause=i
+_=>{}
+}
+}
+for b in funcs[i].blocks{
+for v in b.insts{
+match funcs[i].values[v].def{
+DInst(IBuiltin(name,_))=>{
+if name=="task.sys_put_word"{
+tasks=true
+}
+}
+_=>{}
+}
+}
+}
+}
+if stand.slot<0 or stand.now<0 or stand.pause<0{
+return err("the native fuzzing driver is not whole")
+}
+let clocks=fuzz_fids.map(|k|own_clock(funcs,k))
 var out:List[sir.Func]=[]
 for f in funcs{
 if f.blocks.is_empty(){
 out.push(f)
 continue
 }
-let g=rewrite(f,fuzz_fids,owned)?
+let g=rewrite(f,fuzz_fids,owned,stand,tasks,clocks)?
 out.push(if driver_own(g.name){g}else{instrument(g)})
 }
 ok(out)
