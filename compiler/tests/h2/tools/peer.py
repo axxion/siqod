@@ -122,12 +122,14 @@ class Conn:
 
 def keeps_sending(port, first, more, answer, refused):
     """Sends `first` (which the server refuses), then `more` 48 times with short pauses, then reads the answer. The server reads and drops what comes
-    until the line is quiet for 100 ms; a loaded machine can stretch one of our pauses past that, and such a run says nothing about the server, so it is
-    made again. A run whose answer is not the refusal and whose pauses all stayed under 80 ms is the result."""
+    until the line is quiet for 100 ms, and for 1 s at most; a loaded machine can stretch one of our pauses, or all our sending, past that, and such a
+    run says nothing about the server, so it is made again. A run whose answer is not the refusal although no pause reached 80 ms and the sending took less
+    than half a second is the result."""
     for _attempt in range(20):
         c = Conn(port)
         c.send(first)
         last, longest = time.monotonic(), 0.0
+        began = last
         for _ in range(48):
             c.send(more)
             time.sleep(0.005)
@@ -135,7 +137,7 @@ def keeps_sending(port, first, more, answer, refused):
             longest, last = max(longest, now - last), now
         got = answer(c)
         c.close()
-        if got == refused or longest < 0.08:
+        if got == refused or (longest < 0.08 and last - began < 0.5):
             break
     return got
 
