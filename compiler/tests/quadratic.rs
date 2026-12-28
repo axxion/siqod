@@ -52,6 +52,15 @@ fn the_bound_is_of_processor_time() {
 }
 
 #[test]
+fn the_interpreter_joins_many_byte_parts_in_linear_time() {
+    // 2 MiB from 4,096 parts, as a body read in pieces is. Each part was once added to a new copy of all before it.
+    let src = "fn main() {\n    var one: List[Int] = []\n    for i in 0..512 {\n        one.push(i % 251)\n    }\n    let piece = Bytes.of(one)\n    var parts: List[Bytes] = []\n    for _i in 0..4096 {\n        parts.push(piece)\n    }\n    print(Bytes.join_all(parts).len())\n}\n";
+    let o = run("quad-join", &["run"], src, 10);
+    answers("many byte parts", &o, 10);
+    assert_eq!((o.status, o.stdout.as_str()), (0, "2097152\n"), "{}", o.stderr);
+}
+
+#[test]
 fn a_match_of_many_arms_takes_linear_time() {
     // Integer arms (the matrix has a row for each), alternatives (`a | b | c`), and a match on a literal, whose type is
     // a variable that every arm meets.

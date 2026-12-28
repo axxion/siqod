@@ -12,8 +12,8 @@ sys.path.insert(0, __file__.rsplit('\\', 1)[0] if '\\' in __file__ else '.')
 from raw_limits import Raw, get, status  # noqa: E402
 
 MIB = 1 << 20
-# How long an answer may take before the run counts as hung. It says nothing about speed: the interpreted server takes over 20 s of a loaded machine to read
-# a body of 4 MiB, and a wait ends as soon as the answer or the end of the connection is there.
+# How long an answer may take before the run counts as hung. It says nothing about speed (that of the interpreter on a body in pieces is `quadratic.rs`'s);
+# a wait ends as soon as the answer or the end of the connection is there.
 HUNG = 600
 
 
