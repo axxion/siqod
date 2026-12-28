@@ -64,7 +64,7 @@ def sha256():
     a("at=from+64*n")
     a("}")
     a("while at<to{")
-    words = ["(data[at+%d]<<24)|(data[at+%d]<<16)|(data[at+%d]<<8)|data[at+%d]" % (4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3) for i in range(16)]
+    words = ["data.read_u32_be(at.wrap_add(%d))" % (4 * i) for i in range(16)]
     a("crypto.sha256_compress(mut h,%s)" % ",".join(words))
     a("at+=64")
     a("}")
@@ -108,7 +108,7 @@ def sha512():
     a("var h=state")
     a("var at=from")
     a("while at<to{")
-    words = ["(data[at+%d]<<56)|(data[at+%d]<<48)|(data[at+%d]<<40)|(data[at+%d]<<32)|(data[at+%d]<<24)|(data[at+%d]<<16)|(data[at+%d]<<8)|data[at+%d]" % tuple(8 * i + k for k in range(8)) for i in range(16)]
+    words = ["data.read_u64_be(at.wrap_add(%d))" % (8 * i) for i in range(16)]
     a("crypto.sha512_compress(mut h,%s)" % ",".join(words))
     a("at+=128")
     a("}")

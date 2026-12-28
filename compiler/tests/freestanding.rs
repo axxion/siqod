@@ -92,6 +92,15 @@ fn task_programs_run_freestanding() {
     }
 }
 
+/// The wide loads and stores, and constant lists in the static data of the image.
+#[test]
+fn wide_words_and_constant_lists_run_freestanding() {
+    for src in [include_str!("lib/wide_words.sq"), include_str!("lib/const_lists.sq")] {
+        let (status, out) = boot(&build(src, true));
+        assert_eq!((status, out), (0, interpret(src)));
+    }
+}
+
 /// A hundred thousand tasks in a ring fit the arena; a trap returns 101 with the message and the trace
 /// on the console, a deadlock too; files and the network are refused.
 #[test]

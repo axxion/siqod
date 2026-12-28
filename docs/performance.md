@@ -3673,3 +3673,31 @@ After 5 ms of sleep before each call (the threads of the pool asleep), 1,000 ele
 **A leak found on the way.** A closure that waits and has an `own` or `mut` parameter leaked that argument whenever it was called through its value: the caller hands such an argument over, and the frame of the closure took a copy of it. Fixed in `coro.sq` (`start_fn`); `closure_caps/waits.sq`.
 
 **Tests.** `compiler/tests/par_parts.rs`: the recorded bits as before, the order of the calls (recorded from the library before), calls cancelled where an element waits under `--check-leaks` on 1, 2, 4 and 24 threads, elements that wait for one another, and the allocations of a call on one thread.
+
+## Wide loads and stores, and constant lists that exist once (2026-12-28)
+
+**Wide loads and stores.** `read_u16_be` to `read_u64_le` of `Bytes` and `Buf[U8]` and `write_u16_be` to `write_u64_le` of `Buf[U8]` are builtins: the test of the index (`at < len`, then `at + N <= len`, which cannot overflow after the first), one load or store and one exchange of the bytes (`bswap`, `rev`; on wasm shifts and masks). RISC-V moves the bytes one at a time after the same test, because an access that is not aligned may trap there. The index a trap names is the first byte that is not there, as reading the bytes in order says.
+
+In the portable SHA-256 the loop that reads a block and calls the compression went from 1,543 instructions a block to 207, a block as a whole from about 6,240 to 4,904 (x86-64, counted in the machine code). 16 MiB on Windows x86-64 with other work on the machine, 15 interleaved runs, median cycles: 350.8 million before, 316.2 million after, 318.1 million for the same program in Rust.
+
+**Constant lists.** A constant list was a function that built the list at each read. A list of numbers, `Bool`s or `Char`s is now an object in the data of the program with the count that is never changed (`ctfe.static_lists`; `docs/design.md`, object layout). 2 million reads of a 64-number constant in a loop: 305 million cycles before, 26 million after. The library binds its tables once a call, so it gains little: `jpeg.decode` of a small picture 5%; `mlkem` and `mldsa` nothing that could be told from the noise.
+
+**The library** (median cycles of 7 interleaved runs, 8 MiB of input unless said, the CPU's crypto instructions off, start-up and input subtracted; other work on the machine, so differences below 5% mean nothing). "Before" has neither change:
+
+| | before | after |
+|---|---|---|
+| SHA-512 | 123.0 M | 97.1 M |
+| BLAKE2b | 95.0 M | 79.8 M |
+| ChaCha20 | 171.6 M | 141.5 M |
+| ChaCha20-Poly1305 seal | 245.8 M | 195.8 M |
+| AES-128-GCM seal, 1 MiB | 274.9 M | 254.6 M |
+| SHA3-256 | 205.4 M | 182.9 M |
+| CRC-32 | 24.1 M | 15.2 M |
+| xxHash64 | 23.5 M | 4.6 M |
+| `zstd.decompress`, `t` / `m` of `zstd_data.js` | 179.2 / 101.4 M | 155.7 / 83.9 M |
+| `cbor.decode`, 200,000 numbers, 10 times | 752.8 M | 631.4 M |
+| `compress.gunzip`, `t` (25 runs) | 177.6 M | 170.1 M |
+
+The gain of `compress.gunzip` is within the noise, and PNG was not measured: they use the wide reads because the code is shorter.
+
+**Tests.** `compiler/tests/wide.rs` (every operation at every edge of the data against a model, on the interpreter, natively, on wasm and under qemu), `lib/wide_words.sq`, `lib/const_lists.sq`, and the wide forms among the seeded leaks of `ctcheck.rs`.

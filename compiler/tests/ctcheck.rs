@@ -77,7 +77,7 @@ fn the_memo_pass_makes_a_secret_dependent_lookup_and_the_check_reports_it() {
     }
 }
 
-const LEAKS: [(&str, &str); 12] = [
+const LEAKS: [(&str, &str); 15] = [
     ("leak_branch", "a branch on a tainted value"),
     ("leak_table", "a list, bytes or buffer index that is tainted"),
     ("leak_checked_sum", "checked arithmetic on a tainted integer"),
@@ -90,12 +90,15 @@ const LEAKS: [(&str, &str); 12] = [
     ("leak_compare", "the builtin `eq` on a tainted value"),
     ("leak_loop", "a branch on a tainted value"),
     ("leak_memo", "the memo cache of a pure function"),
+    ("leak_wide_index", "a list, bytes or buffer index that is tainted"),
+    ("leak_wide_word", "a branch on a tainted value"),
+    ("leak_wide_store", "a branch on a tainted value"),
 ];
 
 #[test]
 fn every_seeded_mutant_is_reported_and_the_safe_forms_are_not() {
     let mut extra: Vec<String> = vec!["--only-seeds".into()];
-    for name in LEAKS.iter().map(|l| l.0).chain(["select_mask", "sum_wrapped", "narrow_masked"]) {
+    for name in LEAKS.iter().map(|l| l.0).chain(["select_mask", "sum_wrapped", "narrow_masked", "wide_mixed"]) {
         extra.push("--seed".into());
         extra.push(format!("{name}:0"));
     }
@@ -105,7 +108,7 @@ fn every_seeded_mutant_is_reported_and_the_safe_forms_are_not() {
     for (name, what) in LEAKS {
         assert!(lines.iter().any(|l| l.starts_with(&format!("{name} ")) && l.contains(what)), "{name} was not reported as `{what}`:\n{text}");
     }
-    for safe in ["select_mask", "sum_wrapped", "narrow_masked"] {
+    for safe in ["select_mask", "sum_wrapped", "narrow_masked", "wide_mixed"] {
         assert!(!lines.iter().any(|l| l.starts_with(&format!("{safe} "))), "{safe} was reported:\n{text}");
     }
     assert!(lines.last().unwrap().contains(" notes ("), "{text}");

@@ -673,6 +673,39 @@
   local.get $s i32.wrap_i64 local.get $i i32.wrap_i64 i32.add i64.load8_u offset=16
 )
 
+;; The address (before the 16 bytes of the header) of the `n` bytes of `b` from `i` on, which must all be there: the index a trap names is the first that is not.
+(func $wide_at (param $b i64) (param $i i64) (param $n i64) (result i32)
+  (local $len i64)
+  local.get $b i32.wrap_i64 i64.load offset=8 local.set $len
+  local.get $i local.get $len i64.ge_u
+  if
+    str "index %1 out of bounds for length %2" local.get $i local.get $len i64.const 0 call $trap_fmt
+  end
+  local.get $i local.get $n i64.add local.get $len i64.gt_u
+  if
+    str "index %1 out of bounds for length %2" local.get $len local.get $len i64.const 0 call $trap_fmt
+  end
+  local.get $b i32.wrap_i64 local.get $i i32.wrap_i64 i32.add
+)
+
+;; The low 2, 4 or 8 bytes of `x` in reverse order, zeros above them.
+(func $swap16 (param $x i64) (result i64)
+  local.get $x i64.const 8 i64.shr_u i64.const 255 i64.and
+  local.get $x i64.const 255 i64.and i64.const 8 i64.shl
+  i64.or
+)
+(func $swap32 (param $x i64) (result i64)
+  local.get $x i64.const 24 i64.shr_u i64.const 255 i64.and
+  local.get $x i64.const 8 i64.shr_u i64.const 65280 i64.and i64.or
+  local.get $x i64.const 65280 i64.and i64.const 8 i64.shl i64.or
+  local.get $x i64.const 255 i64.and i64.const 24 i64.shl i64.or
+)
+(func $swap64 (param $x i64) (result i64)
+  local.get $x call $swap32 i64.const 32 i64.shl
+  local.get $x i64.const 32 i64.shr_u call $swap32
+  i64.or
+)
+
 ;; The eight bytes of the string `s` from byte `i` (0 to its length) as a little-endian number; the bytes past the end are zero.
 (func $str_word (param $s i64) (param $i i64) (result i64)
   (local $a i32) (local $k i32) (local $w i64) (local $j i32)

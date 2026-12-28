@@ -483,6 +483,9 @@ return buf0
 if name=="Bytes.to_buf"{
 return true
 }
+if sir.wide_op(name).is_some(){
+return true
+}
 if name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"or name=="crypto.sys_sha_hw"or name=="crypto.sys_sha256_ni"or name=="fastk.sys_on"or name=="fastk.sys_run"or name=="fastk.sys_text"or name=="crypto.sys_aes_hw"or name=="crypto.sys_aes_keys"or name=="crypto.sys_gcm_ni"or is_bit_op(name){
 return true
 }
@@ -875,7 +878,7 @@ return 2
 }
 // The store of a vector into a list or a buffer: its out-of-line path (the list is shared) keeps every register (`save_live`), as
 // `List.setfld` does, so it is not a call for the allocator (9.422: a vector that lives across the stores of a loop keeps its register).
-if vstore_op(name){
+if vstore_op(name)or sir.wide_op(name).is_some(){
 return 0
 }
 if vector_op(name).is_some()or name=="Int.trailing_zeros"or name=="Int.rotr32"or name=="Int.rotr64"or is_bit_op(name){
@@ -2561,6 +2564,88 @@ self.a.mov_rr(B64,w,x)
 self.a.bswap(w)
 }
 self.store(v,w)
+}
+// `b.read_u32_be(at)`, `b.write_u64_le(at, x)`, ...: the bounds test, then one load or store of the whole word and the exchange of its bytes. The index a
+// trap names is the first byte that is not there, as reading them one by one would. A store makes the buffer its only owner's first. RISC-V may trap
+// on (or emulate) an access that is not aligned, and has no byte exchange: there the bytes move one at a time, after the same test.
+fn wide_access(mut self,v:Int,w:sir.WideOp,args:List[Int]){
+var l=RCX
+if w.store{
+self.uses_buf=true
+let slow=self.a.new_label()
+let back=self.a.new_label()
+self.later(slow,Cold.CoCallKeep(self.h.buf_unique,slice(args,0,1),[RtArg.RtImm(1)],-1,back))
+self.load(RAX,args[0])
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RAX,0),1)
+self.a.jcc(x64.CC_NE,slow)
+self.a.bind(back)
+self.a.mov_rr(B64,RCX,RAX)
+}else{
+l=self.src(args[0],RCX)
+}
+let ir=self.src(args[1],RAX)
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(l,8))
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(l,8)])
+self.a.lea(RDX,x64.mem_base(ir,w.size))
+self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
+self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaMem(l,8),TArg.TaMem(l,8)])
+let at=x64.mem_indexed(l,ir,1,16)
+if self.a.rv{
+self.a.lea(R10,at)
+if w.store{
+self.into(RAX,args[2])
+for k in 0..w.size{
+if k>0{
+self.a.shift_ri(x64.SH_SHR,B64,RAX,8)
+}
+self.a.store(B8,x64.mem_base(R10,if w.big{w.size-1-k}else{k}),RAX)
+}
+self.store(v,l)
+}else{
+for k in 0..w.size{
+let m=x64.mem_base(R10,if w.big{k}else{w.size-1-k})
+if k==0{
+self.a.load(B8,RAX,m)
+}else{
+self.a.shift_ri(x64.SH_SHL,B64,RAX,8)
+self.a.load(B8,RDX,m)
+self.a.alu_rr(x64.ALU_OR,B64,RAX,RDX)
+}
+}
+self.store(v,RAX)
+}
+return
+}
+if w.store{
+var r=0
+if w.big{
+self.into(RDX,args[2])
+self.swap_word(RDX,w.size)
+r=RDX
+}else{
+r=self.src(args[2],RDX)
+}
+self.a.store(byte_size(w.size),at,r)
+self.store(v,l)
+}else{
+let r=self.dest(v)
+self.a.load(byte_size(w.size),r,at)
+if w.big{
+self.swap_word(r,w.size)
+}
+self.store(v,r)
+}
+}
+// The low `size` bytes of `r` in reverse order; zeros above them.
+fn swap_word(mut self,r:Int,size:Int){
+if size==8{
+self.a.bswap(r)
+return
+}
+self.a.bswap32(r)
+if size==2{
+self.a.shift_ri(x64.SH_SHR,B64,r,16)
+}
 }
 fn string_label(mut self,s:Str)->Int{
 runtime.str_label(mut self.a,mut self.st,s)
@@ -10168,6 +10253,12 @@ self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaRegAdd
 self.vload(0,args[2])
 self.a.movdqu_store(x64.mem_indexed(RCX,ir,size,16),0)
 self.store(v,RCX)
+}
+"Bytes.read_u16_be"|"Bytes.read_u16_le"|"Bytes.read_u32_be"|"Bytes.read_u32_le"|"Bytes.read_u64_be"|"Bytes.read_u64_le"|"Buf.read_u16_be"|"Buf.read_u16_le"|"Buf.read_u32_be"|"Buf.read_u32_le"|"Buf.read_u64_be"|"Buf.read_u64_le"|"Buf.write_u16_be"|"Buf.write_u16_le"|"Buf.write_u32_be"|"Buf.write_u32_le"|"Buf.write_u64_be"|"Buf.write_u64_le"=>{
+match sir.wide_op(name){
+some(w)=>self.wide_access(v,w,args)
+none=>{}
+}
 }
 "Buf.copy_from"=>{
 self.uses_buf=true
