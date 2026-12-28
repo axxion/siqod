@@ -1,0 +1,868 @@
+// What the values of a function can be, for the native code generator: an interval per integer value that holds wherever
+// the value exists, and per instruction what follows from the intervals of its operands at that place, so that a test
+// that cannot fail is not written and a division takes its short form. Nothing here changes the program: a test is left
+// out only where it would have passed.
+//
+// The intervals are those of the numbers, not of the machine words: an operation that would leave its type traps, so its
+// result, where there is one, is in the type. `U64` has no interval (its numbers do not fit the signed words used here).
+// An operand is looked at where it is used: the branches on comparisons that lead there, and the elements read at an
+// index before, narrow it (`at`). A branch counts when the block it leads to has no other entry and dominates the use.
+//
+// The parameters of blocks are solved from below: an interval starts as what the first edge passes and grows to what all
+// edges pass, a bound that moves twice jumping to 0 or to the end of the type, so that it ends after a few rounds; two
+// more rounds take back what the jumps gave away, and a last one checks that the result explains itself (if not, the
+// one before them is used, which does).
+use pkg.sir
+use pkg.types
+const TOP=9223372036854775807
+const BOT=-9223372036854775807-1
+// The longest list or text: an index that was accepted is below it.
+const LEN=1<<60
+// Rounds of growing before every parameter still growing is given its whole type.
+const ROUNDS=12
+/// The dividend is never negative.
+pub const POS=1
+/// The divisor is never zero.
+pub const NONZERO=2
+/// The quotient fits its type: the divisor is never -1 or the dividend never the least number.
+pub const QUOT=4
+/// The index is in the list: 0 or more and below its length.
+pub const INSIDE=8
+/// The result of the arithmetic fits its type.
+pub const FITS=16
+struct Cond{
+// The block the branch leads to, what holds of the value there (`value op y`), and the other value.
+to:Int
+op:sir.SBin
+y:Int
+}
+struct Dom{
+pre:List[Int]
+post:List[Int]
+}
+struct Set{
+lo:List[Int]
+hi:List[Int]
+// Whether the value has been met.
+met:List[Bool]
+}
+struct Info{
+f:sir.Func
+order:List[Int]
+dom:Dom
+// The block of each value and its place in it (-1 for a parameter).
+home:List[Int]
+place:List[Int]
+// Per value: the comparisons with it that hold somewhere, and the reads of a list at it.
+conds:List[List[Cond]]
+reads:List[List[Int]]
+// Per value, whether it has an interval, and the ends of its type.
+int:List[Bool]
+tlo:List[Int]
+thi:List[Int]
+}
+fn sat_add(a:Int,b:Int)->Int{
+if b>0 and a>TOP-b{
+TOP
+}else if b<0 and a<BOT-b{
+BOT
+}else{
+a+b
+}
+}
+fn sat_sub(a:Int,b:Int)->Int{
+if b<0 and a>TOP+b{
+TOP
+}else if b>0 and a<BOT+b{
+BOT
+}else{
+a-b
+}
+}
+fn add_exact(a:Int,b:Int)->Bool{
+not((b>0 and a>TOP-b)or(b<0 and a<BOT-b))
+}
+fn sub_exact(a:Int,b:Int)->Bool{
+not((b<0 and a>TOP+b)or(b>0 and a<BOT+b))
+}
+// The magnitude, at most `TOP`.
+fn mag(x:Int)->Int{
+if x==BOT{TOP}else if x<0{-x}else{x}
+}
+// The product, or the end of the 64-bit numbers it goes past; whether it is exact.
+fn sat_mul(a:Int,b:Int)->(Int,Bool){
+if a==0 or b==0{
+return(0,true)
+}
+if a==1{
+return(b,true)
+}
+if b==1{
+return(a,true)
+}
+let neg=(a<0)!=(b<0)
+if a==BOT or b==BOT or mag(a)>TOP/mag(b){
+return(if neg{BOT}else{TOP},false)
+}
+(a*b,true)
+}
+fn min2(a:Int,b:Int)->Int{
+if a<b{a}else{b}
+}
+fn max2(a:Int,b:Int)->Int{
+if a>b{a}else{b}
+}
+// All ones up to the highest bit of `x`, which is not negative.
+fn ones(x:Int)->Int{
+var m=x
+for k in[1,2,4,8,16,32]{
+m=m|(m>>k)
+}
+m
+}
+fn has_interval(t:types.Ty)->Bool{
+match t{
+TInt(U64)=>false
+TInt(_)=>true
+_=>false
+}
+}
+fn is_int(t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+_=>false
+}
+}
+fn type_ends(t:types.Ty)->(Int,Int){
+match t{
+TInt(k)=>{
+let bits=types.int_bits(k)
+match k{
+I8|I16|I32=>(-(1<<(bits-1)),(1<<(bits-1))-1)
+U8|U16|U32=>(0,(1<<bits)-1)
+I64|U64=>(BOT,TOP)
+}
+}
+_=>(BOT,TOP)
+}
+}
+fn is_len(n:Str)->Bool{
+n=="len"or n=="List.len"or n=="Str.len"or n=="Str.byte_len"or n=="Bytes.len"
+}
+fn is_list(t:types.Ty)->Bool{
+match t{
+TBuiltin(List,_)=>true
+_=>false
+}
+}
+// What holds of `a op b` turned round, `b op' a`.
+fn flip(op:sir.SBin)->sir.SBin{
+match op{
+Lt=>sir.SBin.Gt
+Gt=>sir.SBin.Lt
+Le=>sir.SBin.Ge
+Ge=>sir.SBin.Le
+_=>op
+}
+}
+fn negate(op:sir.SBin)->sir.SBin{
+match op{
+Lt=>sir.SBin.Ge
+Ge=>sir.SBin.Lt
+Gt=>sir.SBin.Le
+Le=>sir.SBin.Gt
+Eq=>sir.SBin.Ne
+Ne=>sir.SBin.Eq
+_=>op
+}
+}
+fn is_compare(op:sir.SBin)->Bool{
+match op{
+Eq|Ne|Lt|Le|Gt|Ge=>true
+_=>false
+}
+}
+// The comparison `c` (or its opposite, `taken` false): (operand, operation, operand).
+fn compared(f:sir.Func,c:Int,taken:Bool)->Opt[(Int,sir.SBin,Int)]{
+match f.values[c].def{
+DInst(IBin(op,x,y))=>{
+if is_compare(op)and is_int(f.ty(x)){some((x,if taken{op}else{negate(op)},y))}else{none}
+}
+DInst(IUn(Not,d))=>compared(f,d,not taken)
+_=>none
+}
+}
+// `r` where `r op y` holds, for some `y` in `y`; `r` itself when nothing is left (the place is never reached).
+fn narrow(r:(Int,Int),op:sir.SBin,y:(Int,Int))->(Int,Int){
+var lo=r.0
+var hi=r.1
+match op{
+Lt=>hi=min2(hi,if y.1==BOT{BOT}else{y.1-1})
+Le=>hi=min2(hi,y.1)
+Gt=>lo=max2(lo,if y.0==TOP{TOP}else{y.0+1})
+Ge=>lo=max2(lo,y.0)
+Eq=>{
+lo=max2(lo,y.0)
+hi=min2(hi,y.1)
+}
+Ne=>{
+if y.0==y.1{
+if lo==y.0 and lo<TOP{
+lo+=1
+}
+if hi==y.0 and hi>BOT{
+hi-=1
+}
+}
+}
+_=>{}
+}
+if lo>hi{r}else{(lo,hi)}
+}
+/// The interval of `a op b` for `a` in `p` and `b` in `q`, values of a type with the ends `t`, where it does not trap; and whether a sum, a
+/// difference or a product always fits the type.
+pub fn result(op:sir.SBin,p:(Int,Int),q:(Int,Int),t:(Int,Int))->((Int,Int),Bool){
+var r=t
+var fits=true
+match op{
+Add=>{
+r=(sat_add(p.0,q.0),sat_add(p.1,q.1))
+fits=add_exact(p.0,q.0)and add_exact(p.1,q.1)
+}
+Sub=>{
+r=(sat_sub(p.0,q.1),sat_sub(p.1,q.0))
+fits=sub_exact(p.0,q.1)and sub_exact(p.1,q.0)
+}
+Mul=>{
+var lo=TOP
+var hi=BOT
+for a in[p.0,p.1]{
+for c in[q.0,q.1]{
+let m=sat_mul(a,c)
+lo=min2(lo,m.0)
+hi=max2(hi,m.0)
+if not m.1{
+fits=false
+}
+}
+}
+r=(lo,hi)
+}
+Div=>{
+if p.0>=0 and q.0>0{
+r=(p.0/q.1,p.1/q.0)
+}else if q.0>0{
+r=(min2(p.0/q.0,p.0/q.1),max2(p.1/q.0,p.1/q.1))
+}else{
+let m=max2(mag(p.0),mag(p.1))
+// (The least number by 1 is itself: `mag` cannot say it.)
+r=(min2(-m,p.0),m)
+}
+}
+Rem=>{
+let m=if q.0==BOT{TOP}else{max2(max2(mag(q.0),mag(q.1))-1,0)}
+r=(if p.0>=0{0}else{max2(p.0,-m)},if p.1<=0{0}else{min2(p.1,m)})
+}
+And=>{
+if p.0>=0 and q.0>=0{
+r=(0,min2(p.1,q.1))
+}else if p.0>=0{
+r=(0,p.1)
+}else if q.0>=0{
+r=(0,q.1)
+}
+}
+Or=>{
+if p.0>=0 and q.0>=0{
+r=(max2(p.0,q.0),ones(p.1|q.1))
+}
+}
+Xor=>{
+if p.0>=0 and q.0>=0{
+r=(0,ones(p.1|q.1))
+}
+}
+Shr=>{
+if q.0==q.1 and q.0>=0 and q.0<64{
+r=(p.0>>q.0,p.1>>q.0)
+}else{
+r=(min2(p.0,0),max2(p.1,if p.0<0{-1}else{0}))
+}
+}
+Shl=>{
+// The bits that leave the type are lost, there is no trap: only what stays inside is known.
+if q.0==q.1 and q.0>=0 and q.0<63{
+let a=sat_mul(p.0,1<<q.0)
+let c=sat_mul(p.1,1<<q.0)
+if a.1 and c.1 and a.0>=t.0 and c.0<=t.1{
+r=(a.0,c.0)
+}
+}
+}
+_=>{}
+}
+if r.0<t.0 or r.1>t.1{
+fits=false
+}
+// What is outside traps.
+let lo=max2(r.0,t.0)
+let hi=min2(r.1,t.1)
+(if lo>hi{t}else{(lo,hi)},fits)
+}
+impl Info{
+fn dominates(self,a:Int,b:Int)->Bool{
+self.dom.pre[a]<=self.dom.pre[b]and self.dom.post[a]>=self.dom.post[b]
+}
+// Whether the instruction `r` has run whenever place `at` of block `b` is reached.
+fn before(self,r:Int,b:Int,at:Int)->Bool{
+let h=self.home[r]
+if h==b{self.place[r]<at}else{self.dominates(h,b)}
+}
+// The interval of `x` at place `at` of block `b`.
+fn at(self,s:Set,x:Int,b:Int,at:Int)->(Int,Int){
+var r=(s.lo[x],s.hi[x])
+for c in self.conds[x]{
+if s.met[c.y]and self.dominates(c.to,b){
+r=narrow(r,c.op,(s.lo[c.y],s.hi[c.y]))
+}
+}
+if r.0<0 or r.1>=LEN{
+for v in self.reads[x]{
+if self.before(v,b,at){
+let q=(max2(r.0,0),min2(r.1,LEN-1))
+if q.0<=q.1{
+r=q
+}
+break
+}
+}
+}
+r
+}
+// Whether `i` is below the length of the list `xs` at a place, by at most `depth` comparisons in a row.
+fn below_len(self,s:Set,i:Int,xs:Int,b:Int,at:Int,strict:Bool,depth:Int)->Bool{
+if depth<0{
+return false
+}
+if strict{
+for v in self.reads[i]{
+if self.list_of(v)==xs and self.before(v,b,at){
+return true
+}
+}
+}
+match self.f.values[i].def{
+DInst(IBuiltin(n,ys))=>{
+if is_len(n)and ys[0]==xs{
+return not strict
+}
+}
+DInst(IBin(Sub,x,k))=>{
+// `len - k` is at most the length, and below it when `k` is positive (and the difference fits: a trap otherwise).
+let kr=self.at(s,k,b,at)
+if kr.0>=0 and self.below_len(s,x,xs,b,at,strict and kr.0==0,depth-1){
+return true
+}
+}
+DInst(IBin(Rem,_,y))=>{
+// A remainder is below a divisor that is not negative (nor 0: a trap).
+if self.int[i]and self.at(s,y,b,at).0>=0 and self.below_len(s,y,xs,b,at,false,depth-1){
+return true
+}
+}
+_=>{}
+}
+for c in self.conds[i]{
+if self.dominates(c.to,b){
+var good=false
+var need=strict
+match c.op{
+Lt=>{
+good=true
+need=false
+}
+Le=>good=true
+Eq=>good=true
+_=>{}
+}
+if good and self.below_len(s,c.y,xs,b,at,need,depth-1){
+return true
+}
+}
+}
+false
+}
+fn list_of(self,v:Int)->Int{
+match self.f.values[v].def{
+DInst(IBuiltin(_,xs))=>xs[0]
+_=>-1
+}
+}
+// The interval of the result of the instruction `v` at place `at` of block `b`, and whether its arithmetic fits its type.
+fn eval(self,s:Set,v:Int,b:Int,at:Int)->((Int,Int),Bool){
+let t=(self.tlo[v],self.thi[v])
+match self.f.values[v].def{
+DInst(IConst(KInt(k)))=>((k,k),true)
+DInst(IBuiltin(n,xs))=>{
+if is_len(n){
+return((0,LEN),false)
+}
+match n{
+"Char.code"=>return((0,1114111),false)
+"Str.byte_at"|"Bytes.byte_at"=>return((0,255),false)
+"Int.trailing_zeros"|"Int.sys_popcount"|"Int.sys_clz"=>return((0,64),false)
+_=>{}
+}
+if n.starts_with("Int.if_")and self.int[xs[2]]{
+let r=self.at(s,xs[2],b,at)
+return((min2(r.0,0),max2(r.1,0)),true)
+}
+if n.ends_with(".to")and xs.len()==1 and self.int[xs[0]]{
+let r=self.at(s,xs[0],b,at)
+if r.0>=t.0 and r.1<=t.1{
+return(r,true)
+}
+}
+(t,false)
+}
+DInst(IBin(op,x,y))=>{
+if not self.int[x]or not self.int[y]{
+return(t,false)
+}
+let p=self.at(s,x,b,at)
+let q=self.at(s,y,b,at)
+result(op,p,q,t)
+}
+_=>(t,false)
+}
+}
+// What the comparisons that lead to block `b` say of the `U64` operation `x op y` (its values have no interval).
+fn unsigned(self,op:sir.SBin,x:Int,y:Int,b:Int)->Int{
+let k=self.constant(y)
+var out=0
+match op{
+Add|Sub=>{
+if k>=0{
+for c in self.conds[x]{
+if self.dominates(c.to,b){
+let e=self.constant(c.y)
+let good=match c.op{
+Lt=>op==sir.SBin.Add and(k==1 or(e>=0 and e<=TOP-k))
+Le|Eq=>op==sir.SBin.Add and e>=0 and e<=TOP-k
+Gt=>op==sir.SBin.Sub and(k<=1 or e>=k-1)
+Ge=>op==sir.SBin.Sub and e>=k
+_=>false
+}
+if good{
+out=FITS
+}
+}
+}
+}
+}
+Div|Rem=>{
+for c in self.conds[y]{
+if self.dominates(c.to,b){
+let e=self.constant(c.y)
+let good=match c.op{
+Gt=>true
+Ne=>e==0
+Ge|Eq=>e>0
+_=>false
+}
+if good{
+out=NONZERO
+}
+}
+}
+}
+_=>{}
+}
+out
+}
+// The constant `v`, or -1 (a constant that is not one of `Int` from 0 up too).
+fn constant(self,v:Int)->Int{
+match self.f.values[v].def{
+DInst(IConst(KInt(k)))=>if k>=0{k}else{-1}
+_=>-1
+}
+}
+// What the edge from block `p` to `b` passes as `x`.
+fn passed(self,s:Set,x:Int,p:Int,b:Int)->(Int,Int){
+var r=self.at(s,x,p,TOP)
+match self.f.blocks[p].term{
+some(TBranch(c,t,_,e,_))=>{
+if t!=e{
+match compared(self.f,c,b==t){
+some(k)=>{
+if not self.int[x]{}else if k.0==x and s.met[k.2]{
+r=narrow(r,k.1,(s.lo[k.2],s.hi[k.2]))
+}else if k.2==x and s.met[k.0]{
+r=narrow(r,flip(k.1),(s.lo[k.0],s.hi[k.0]))
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+r
+}
+}
+fn is_const(f:sir.Func,v:Int)->Bool{
+match f.values[v].def{
+DInst(IConst(_))=>true
+_=>false
+}
+}
+fn dominators(f:sir.Func,order:List[Int])->Dom{
+let n=f.blocks.len()
+var num:List[Int]=[]
+var idom:List[Int]=[]
+var kids:List[List[Int]]=[]
+var pre:List[Int]=[]
+var post:List[Int]=[]
+for _b in 0..n{
+num.push(-1)
+idom.push(-1)
+kids.push([])
+pre.push(-1)
+post.push(-1)
+}
+for i in 0..order.len(){
+num.set(order[i],i)
+}
+let preds=f.preds()
+idom.set(0,0)
+var changed=true
+while changed{
+changed=false
+for oi in 1..order.len(){
+let b=order[oi]
+var cur=-1
+for p in preds[b]{
+if num[p]>=0 and idom[p]>=0{
+if cur<0{
+cur=p
+}else{
+var x=p
+while x!=cur{
+while num[x]>num[cur]{
+x=idom[x]
+}
+while num[cur]>num[x]{
+cur=idom[cur]
+}
+}
+}
+}
+}
+if cur!=idom[b]{
+idom.set(b,cur)
+changed=true
+}
+}
+}
+for oi in 1..order.len(){
+let b=order[oi]
+kids[idom[b]].push(b)
+}
+var clock=1
+var stack:List[(Int,Int)]=[(0,0)]
+pre.set(0,0)
+while not stack.is_empty(){
+let top=stack.pop().unwrap_or((0,0))
+let b=top.0
+if top.1<kids[b].len(){
+stack.push((b,top.1+1))
+let c=kids[b][top.1]
+pre.set(c,clock)
+clock+=1
+stack.push((c,0))
+}else{
+post.set(b,clock)
+clock+=1
+}
+}
+Dom{pre:pre,post:post}
+}
+/// What is known at each instruction of `f`: the sum of the constants above that hold (`POS`, ...).
+pub fn facts(f:sir.Func)->List[Int]{
+let nv=f.values.len()
+var out:List[Int]=[]
+var worth=false
+for v in 0..nv{
+out.push(0)
+match f.values[v].def{
+DInst(IBin(op,_,_))=>{
+match op{
+Add|Sub|Mul|Div|Rem=>worth=worth or is_int(f.ty(v))
+_=>{}
+}
+}
+DInst(IBuiltin(n,_))=>worth=worth or n=="index"
+_=>{}
+}
+}
+if not worth{
+return out
+}
+let order=f.rpo()
+var home:List[Int]=[]
+var place:List[Int]=[]
+var conds:List[List[Cond]]=[]
+var reads:List[List[Int]]=[]
+var int:List[Bool]=[]
+var tlo:List[Int]=[]
+var thi:List[Int]=[]
+var s=Set{lo:[],hi:[],met:[]}
+for v in 0..nv{
+let t=f.ty(v)
+let e=type_ends(t)
+home.push(-1)
+place.push(-1)
+conds.push([])
+reads.push([])
+int.push(has_interval(t))
+tlo.push(e.0)
+thi.push(e.1)
+s.lo.push(e.0)
+s.hi.push(e.1)
+s.met.push(false)
+}
+var entries:List[Int]=[]
+for _b in 0..f.blocks.len(){
+entries.push(0)
+}
+for b in order{
+for p in f.blocks[b].params{
+home.set(p,b)
+}
+let is=f.blocks[b].insts
+for i in 0..is.len(){
+let v=is[i]
+home.set(v,b)
+place.set(v,i)
+match f.values[v].def{
+DInst(IBuiltin(n,xs))=>{
+if n=="index"and is_list(f.ty(xs[0])){
+reads[xs[1]].push(v)
+}
+}
+_=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+for d in sir.term_successors(t){
+entries.set(d,entries[d]+1)
+}
+}
+none=>{}
+}
+}
+for b in order{
+match f.blocks[b].term{
+some(TBranch(c,t,_,e,_))=>{
+if t!=e{
+for taken in[true,false]{
+let to=if taken{t}else{e}
+if entries[to]==1 and to!=0{
+match compared(f,c,taken){
+some(k)=>{
+// (Nothing is learned about a constant.)
+if not is_const(f,k.0){
+conds[k.0].push(Cond{to:to,op:k.1,y:k.2})
+}
+if not is_const(f,k.2){
+conds[k.2].push(Cond{to:to,op:flip(k.1),y:k.0})
+}
+}
+none=>{}
+}
+}
+}
+}
+}
+_=>{}
+}
+}
+let g=Info{f:f,order:order,dom:dominators(f,order),home:home,place:place,conds:conds,reads:reads,int:int,tlo:tlo,thi:thi}
+// The edges into each block, with what they pass.
+var into:List[List[(Int,List[Int])]]=[]
+for _b in 0..f.blocks.len(){
+into.push([])
+}
+for b in order{
+match f.blocks[b].term{
+some(TJump(t,xs))=>into[t].push((b,xs))
+some(TBranch(_,t,ta,e,ea))=>{
+into[t].push((b,ta))
+into[e].push((b,ea))
+}
+_=>{}
+}
+}
+for p in f.blocks[0].params{
+s.met.set(p,true)
+}
+// Up.
+var stable=false
+for round in 0..ROUNDS+1{
+if stable{
+break
+}
+stable=true
+for b in order{
+if b!=0{
+let ps=f.blocks[b].params
+for k in 0..ps.len(){
+let p=ps[k]
+if int[p]{
+var lo=TOP
+var hi=BOT
+for ed in into[b]{
+if k<ed.1.len()and s.met[ed.1[k]]{
+let r=g.passed(s,ed.1[k],ed.0,b)
+lo=min2(lo,r.0)
+hi=max2(hi,r.1)
+}
+}
+if lo<=hi{
+if not s.met[p]{
+s.met.set(p,true)
+s.lo.set(p,lo)
+s.hi.set(p,hi)
+stable=false
+}else{
+if lo<s.lo[p]{
+s.lo.set(p,if round==ROUNDS or lo<0{tlo[p]}else{0})
+stable=false
+}
+if hi>s.hi[p]{
+s.hi.set(p,thi[p])
+stable=false
+}
+}
+}
+}else{
+s.met.set(p,true)
+}
+}
+}
+let is=f.blocks[b].insts
+for i in 0..is.len(){
+let v=is[i]
+if int[v]{
+let e=g.eval(s,v,b,i)
+let r=e.0
+s.lo.set(v,r.0)
+s.hi.set(v,r.1)
+}
+s.met.set(v,true)
+}
+}
+}
+if not stable{
+// Never expected: every bound moves at most twice.
+return out
+}
+// Down.
+let safe=s
+var good=true
+for round in 0..3{
+for b in order{
+if b!=0{
+let ps=f.blocks[b].params
+for k in 0..ps.len(){
+let p=ps[k]
+if int[p]and s.met[p]{
+var lo=TOP
+var hi=BOT
+for ed in into[b]{
+if k<ed.1.len(){
+let r=g.passed(s,ed.1[k],ed.0,b)
+lo=min2(lo,r.0)
+hi=max2(hi,r.1)
+}
+}
+if round==2{
+if lo<s.lo[p]or hi>s.hi[p]{
+good=false
+}
+}else if lo<=hi{
+s.lo.set(p,lo)
+s.hi.set(p,hi)
+}
+}
+}
+}
+let is=f.blocks[b].insts
+for i in 0..is.len(){
+let v=is[i]
+if int[v]{
+let e=g.eval(s,v,b,i)
+let r=e.0
+if round==2 and(r.0<s.lo[v]or r.1>s.hi[v]){
+good=false
+}
+if round<2{
+s.lo.set(v,r.0)
+s.hi.set(v,r.1)
+}
+}
+}
+}
+}
+if not good{
+s=safe
+}
+for b in order{
+let is=f.blocks[b].insts
+for i in 0..is.len(){
+let v=is[i]
+match f.values[v].def{
+DInst(IBin(op,x,y))=>{
+if int[x]and int[y]{
+match op{
+Add|Sub|Mul=>{
+let e=g.eval(s,v,b,i)
+if e.1{
+out.set(v,FITS)
+}
+}
+Div|Rem=>{
+let p=g.at(s,x,b,i)
+let q=g.at(s,y,b,i)
+var k=0
+if p.0>=0{
+k=k|POS
+}
+if q.0>0 or q.1<0{
+k=k|NONZERO
+}
+if q.0> -1 or q.1< -1 or p.0>tlo[x]{
+k=k|QUOT
+}
+out.set(v,k)
+}
+_=>{}
+}
+}else if is_int(f.ty(x)){
+out.set(v,g.unsigned(op,x,y,b))
+}
+}
+DInst(IBuiltin(n,xs))=>{
+if n=="index"and is_list(f.ty(xs[0])){
+if g.at(s,xs[1],b,i).0>=0 and g.below_len(s,xs[1],xs[0],b,i,true,3){
+out.set(v,INSIDE)
+}
+}
+}
+_=>{}
+}
+}
+}
+out
+}

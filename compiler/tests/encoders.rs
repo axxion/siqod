@@ -554,6 +554,20 @@ fn a64_rows() -> Rows {
     t.add("a64.mov_sp 28 31".into(), "add x28, sp, #0".into());
     t.add("a64.ldst_index 0 1 30 28 -8".into(), "str x30, [x28, #-8]!".into());
     t.add("a64.ldst_index 1 0 30 28 8".into(), "ldr x30, [x28], #8".into());
+    for cond in 0..16 {
+        let wide = t.pick(&[true, false]);
+        let (d, n, m) = (t.reg(), t.reg(), t.reg());
+        t.add(format!("a64.csneg {} {d} {n} {m} {cond}", bx(wide)), format!("csneg {}, {}, {}, {}", rz(wide, d), rz(wide, n), rz(wide, m), CONDS[cond as usize]));
+        let (imm, nzcv) = (t.range(0, 31), t.range(0, 15));
+        t.add(format!("a64.ccmp_ri {} {n} {imm} {nzcv} {cond}", bx(wide)), format!("ccmp {}, #{imm}, #{nzcv}, {}", rz(wide, n), CONDS[cond as usize]));
+    }
+    for (mode, name) in ["frintn", "frintp", "frintm", "frintz", "frinta"].iter().enumerate() {
+        for double in [true, false] {
+            let (d, n) = (t.range(0, 31), t.range(0, 31));
+            let p = if double { "d" } else { "s" };
+            t.add(format!("a64.frint {} {mode} {d} {n}", bx(double)), format!("{name} {p}{d}, {p}{n}"));
+        }
+    }
     t
 }
 

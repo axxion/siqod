@@ -2,7 +2,7 @@
 //! `compiler/tests/tools/opt_oracle.py`): see `docs/verification.md`. The harness runs natively inside the compiler.
 //!
 //! Rule families covered (9.21 / 9.30 / SP.7):
-//! - Integer `SBin`/`SUn` constant folding, algebraic identities, `is_pure`, `range_add`/`range_mul`, `codegen.magic`
+//! - Integer `SBin`/`SUn` constant folding, algebraic identities, `is_pure`, `ranges.result`, `codegen.magic`
 //! - `rem_test` (`x % 2^k == 0` -> bitmask test): exhaustive 8-bit (`I8`, `U8`) + sampled 16/64-bit
 //! - `imul` 3/5/9 -> `lea`: exhaustive 8-bit (`I8`, `U8`) + sampled 16/64-bit including overflow boundaries
 //! - `thread_cond`: 8-bit condition sweep + `thrmut` mutant check
@@ -45,7 +45,7 @@ fn python() -> Option<&'static str> {
 
 /// Every integer `SBin` and `SUn` rule of `simplify` against a separate model of the language: constants (all pairs of the
 /// 8-bit types, boundary and drawn pairs of the others), identities with an unknown operand, which operations `is_pure` lets
-/// the optimizer drop, the absence of float rules, and `range_add` / `range_mul` against exact arithmetic.
+/// the optimizer drop, the absence of float rules, and the intervals of `ranges.result` against exact arithmetic.
 #[test]
 fn the_rules_of_the_optimizer_agree_with_the_model() {
     let start = Instant::now();

@@ -23,6 +23,7 @@ use pkg.opt_clone
 use pkg.opt_flat
 use pkg.opt_gvn
 use pkg.opt_iv
+use pkg.opt_sum
 use pkg.opt_tail
 use pkg.sir
 use pkg.tyctx
@@ -120,6 +121,10 @@ pub const IVMUT=1<<36
 // SP.8 (Lane L8): dominator-tree scoped GVN (`gvn`, `SIQ_GVN=1`, `SIQ_GVN_LIMIT=N`), off by default, plus deliberate mutant (`gvnmut`).
 pub const GVN=1<<55
 pub const GVNMUT=1<<56
+// Not a pass: the target is AArch64 (`round_with_instructions`).
+pub const ARM=1<<58
+/// Not a pass: the target has a conditional move (`opt_sum`): x86-64 and AArch64.
+pub const SUMS=1<<59
 const ROUNDS=16
 // A group of texts of one length is switched on the first byte from this many texts on.
 const TEXT_BYTE=3
@@ -231,9 +236,30 @@ pub fn run(funcs:List[sir.Func],cx:tyctx.Cx,passes:Int,roots:List[Int])->List[si
 var found:List[Str]=[]
 run_checked(funcs,cx,passes,roots,mut found,optdbg.no_session())
 }
+// AArch64 rounds to a whole number in one instruction (`frintm` and its like), which gives what the library's functions give for every
+// value: a zero keeps its sign, a value of 2^52 and more, an infinity and a `NaN` come back (no program sees which `NaN`). x86-64 has one from SSE4.1 on, more than
+// the generated code asks of a processor.
+fn round_with_instructions(funcs:List[sir.Func])->List[sir.Func]{
+var out=funcs
+for i in 0..out.len(){
+for r in["floor","ceil","trunc","round"]{
+if out[i].name=="Float.{r}"and out[i].blocks[0].params.len()==1{
+var f=out[i]
+let x=f.blocks[0].params[0]
+f.pos=f.values[x].at
+f.blocks=[sir.Blk{params:[x],insts:[],term:none}]
+let ret=f.ret
+let v=f.push(0,sir.Inst.IBuiltin("math.sys_{r}",[x]),ret)
+f.blocks.set(0,sir.Blk{params:[x],insts:[v],term:some(sir.Term.TReturn(v))})
+out.set(i,f)
+}
+}
+}
+out
+}
 /// `run`; with `VERIFY` among the passes, what `verify.check` finds after each pass is added to `found`.
 pub fn run_checked(funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str],session:optdbg.Session)->List[sir.Func]{
-let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL|NOGUARD|VEC|NOVEC|VMUT_TAIL|VMUT_LEN|PMUT_LEN|PMUT_CONS|TMUT|SIZE|VECX|VMUT_UNROLL|VMUT_TREE|FLAT_TUPLES|FTMUT|TAIL|IV|TAILMUT|IVMUT|GVN|GVNMUT)
+let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL|NOGUARD|VEC|NOVEC|VMUT_TAIL|VMUT_LEN|PMUT_LEN|PMUT_CONS|TMUT|SIZE|VECX|VMUT_UNROLL|VMUT_TREE|FLAT_TUPLES|FTMUT|TAIL|IV|TAILMUT|IVMUT|GVN|GVNMUT|ARM|SUMS)
 let checking=passes0&VERIFY!=0
 if passes&(VERIFY-1|TAIL|IV|GVN)==0{
 return funcs
@@ -251,8 +277,11 @@ out.push(f)
 }
 cur=out
 }else{
+if passes&ARM!=0{
+cur=round_with_instructions(cur)
+}
 // Callees before callers: a function is optimized before it is copied anywhere.
-var info=call_info(funcs,roots,passes&SIZE!=0)
+var info=call_info(cur,roots,passes&SIZE!=0)
 let scope=noalloc_scope(funcs)
 var total=0
 for g in funcs{
@@ -473,6 +502,21 @@ for mf in cur{
 bi_m+=optdbg.func_insts(mf)
 }
 }
+if passes&FOLD!=0 and passes&WASM==0 and passes&DCE!=0{
+let pure=pure_functions(cur)
+for i in 0..cur.len(){
+var f=cur[i]
+var merged=same_calls(mut f,pure)
+if merged{
+// What is computed from the one result is the same computation too, a further call among it.
+while merged{
+optimize_with_dbg(mut f,cx,passes,if checking{some(cur)}else{none},mut found,mut dbg)
+merged=same_calls(mut f,pure)
+}
+cur.set(i,f)
+}
+}
+}
 cur=memoize(cur,cx,passes,roots)
 if dbg.stats{
 var ai_m=0
@@ -656,10 +700,10 @@ const MEMO_ENTRIES=16384
 // Library operations that have no effect besides their result (and a trap): what a function may use
 // to count as pure.
 fn memo_builtin(name:Str)->Bool{
-if sir.wide_op(name).is_some()or name.ends_with(".to")or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul"){
+if sir.wide_op(name).is_some()or name.starts_with("Int.if_")or name.ends_with(".to")or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul"){
 return true
 }
-for n in["list","len","concat","Str.append","eq","cmp","show","index","slice","panic","List.len","List.is_empty","List.push","List.insert","List.remove","List.set","List.with_capacity","List.zeros","List.sum","List.sum_from","List.sum_step","List.count_from","List.min_int","List.max_int","List.min_float","List.max_float","Str.len","Str.byte_len","Str.byte_at","Str.word_at","Array.at","Array.set","Str.byte_slice","Str.join_all","Char.code","Char.from_code_unchecked","Float.bits","F32.bits","F32.round","F32.sqrt","F32.from_bits","Float.from_bits","math.sqrt","Bytes.len","Bytes.byte_at","Bytes.slice","Bytes.join_all","Bytes.of","Bytes.text_unchecked","Str.to_bytes","Buf.new","Buf.set","Buf.copy_from","Buf.store16","Buf.to_bytes","Bytes.to_buf","Int.rotr32","Int.rotr64","Int.trailing_zeros","Int.sys_popcount","Int.sys_clz","Int.sys_bswap","Int.sys_rbit"]{
+for n in["list","len","concat","Str.append","eq","cmp","show","index","slice","panic","List.len","List.is_empty","List.push","List.insert","List.remove","List.set","List.with_capacity","List.zeros","List.sum","List.sum_from","List.sum_step","List.count_from","List.min_int","List.max_int","List.min_float","List.max_float","Str.len","Str.byte_len","Str.byte_at","Str.word_at","Array.at","Array.set","Str.byte_slice","Str.join_all","Char.code","Char.from_code_unchecked","Float.bits","F32.bits","F32.round","F32.sqrt","math.sys_floor","math.sys_ceil","math.sys_trunc","math.sys_round","F32.from_bits","Float.from_bits","math.sqrt","Bytes.len","Bytes.byte_at","Bytes.slice","Bytes.join_all","Bytes.of","Bytes.text_unchecked","Str.to_bytes","Buf.new","Buf.set","Buf.copy_from","Buf.store16","Buf.to_bytes","Bytes.to_buf","Int.rotr32","Int.rotr64","Int.trailing_zeros","Int.sys_popcount","Int.sys_clz","Int.sys_bswap","Int.sys_rbit"]{
 if n==name{
 return true
 }
@@ -714,6 +758,42 @@ changed=true
 }
 }
 pure
+}
+// Within a block: a call of a pure function (`pure_functions`) with the scalars of an earlier call is that call's value. The earlier one ran to
+// its end, so the later one would not trap and would give the same.
+fn same_calls(mut f:sir.Func,pure:List[Bool])->Bool{
+var rep=identity(f.values.len())
+var changed=false
+for b in 0..f.blocks.len(){
+var seen:Map[Str,Int]=Map.new()
+var ints:Map[Int,Int]=Map.new()
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(ICall(g,args))=>{
+if pure[g]and flat_scalar(f.ty(v))and args.all(|a|flat_scalar(f.ty(a))){
+var key="{g}"
+for a in args{
+key="{key} {first_const(f,mut ints,find(rep,a))}"
+}
+match seen.get(key){
+some(w)=>{
+rep.set(v,w)
+changed=true
+}
+none=>{
+let _n=seen.insert(key,v)
+}
+}
+}
+}
+_=>{}
+}
+}
+}
+if changed{
+apply(mut f,rep)
+}
+changed
 }
 // Give the pure functions that call themselves twice or more, and take and return `Int`s, a cache.
 // The function keeps its body; a new entry block looks the arguments up in the table (a direct mapped
@@ -1383,6 +1463,20 @@ break
 }
 }else{
 break
+}
+}
+}
+if passes&SUMS!=0 and passes&BRANCH!=0 and optdbg.allow(mut dbg,"sums",f.name){
+if opt_sum.run(mut f){
+optdbg.bump(mut dbg,"pass:sums")
+if passes&CFG!=0{
+let _c=cfg(mut f,mut dbg)
+}
+if passes&DCE!=0{
+let _d=dce(mut f)
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"sums")
 }
 }
 }
@@ -4863,7 +4957,7 @@ IUn(_,_)=>quiet=true
 IBuiltin(name,args)=>{
 let op=fld_op(name)
 if op.1==0{
-quiet=name=="math.sqrt"or name=="F32.sqrt"or name=="len"or name=="List.len"
+quiet=name=="math.sqrt"or name=="F32.sqrt"or name.starts_with("math.sys_")or name=="len"or name=="List.len"
 }else{
 quiet=true
 let k=op.0
@@ -5117,7 +5211,7 @@ some(IConst(_))=>{}
 some(IBuiltin(name,a))=>{
 if name=="List.put2u"and a.len()==4{
 puts.push(v)
-}else if not(name=="index_unchecked"or name=="math.sqrt"or name=="F32.sqrt"or name=="math.abs"or name=="Int.to"or is_pure(f,sir.Inst.IBuiltin(name,a))){
+}else if not(name=="index_unchecked"or name=="math.sqrt"or name=="F32.sqrt"or name.starts_with("math.sys_")or name=="math.abs"or name=="Int.to"or is_pure(f,sir.Inst.IBuiltin(name,a))){
 ok=false
 }
 }
@@ -5448,7 +5542,7 @@ rows.push(v)
 }else{
 elems.push(v)
 }
-}else if not(name=="math.sqrt"or name=="F32.sqrt"or name=="math.abs"or name=="Int.to"or is_pure(f,sir.Inst.IBuiltin(name,a))){
+}else if not(name=="math.sqrt"or name=="F32.sqrt"or name.starts_with("math.sys_")or name=="math.abs"or name=="Int.to"or is_pure(f,sir.Inst.IBuiltin(name,a))){
 bok=false
 }
 }
@@ -5814,6 +5908,20 @@ Gt=>15
 Ge=>16
 }
 }
+fn first_const(f:sir.Func,mut ints:Map[Int,Int],v:Int)->Int{
+match const_of(f,v){
+some(KInt(k))=>{
+match ints.get(k){
+some(w)=>if f.ty(w)==f.ty(v){w}else{v}
+none=>{
+ints.insert(k,v)
+v
+}
+}
+}
+_=>v
+}
+}
 // Within a block: an operation on the same operands as an earlier one is that one's value. The earlier one ran first, so a trap
 // (overflow, a division by zero, an index out of range) that the later one would take was taken there: the same message, the same
 // place for the run, and nothing in between could have changed an operand (values are never changed). `index` is taken only on
@@ -5828,11 +5936,13 @@ var rep=identity(nv)
 var changed=false
 for b in 0..f.blocks.len(){
 var seen:Map[Int,Int]=Map.new()
+// The first of the equal constants of the block: each use of a constant in the source is a value of its own.
+var ints:Map[Int,Int]=Map.new()
 for v in f.blocks[b].insts{
 var key=-1
 match inst_of(f,v){
 some(IBin(op,x,y))=>{
-key=((bin_code(op)*2)*nv+find(rep,x))*nv+find(rep,y)
+key=((bin_code(op)*2)*nv+first_const(f,mut ints,find(rep,x)))*nv+first_const(f,mut ints,find(rep,y))
 }
 some(IUn(op,x))=>{
 let c=match op{
@@ -5847,7 +5957,7 @@ if(name=="List.len"or name=="len")and args.len()==1 and list_elem(f.ty(args[0]))
 key=((20*2+1)*nv+find(rep,args[0]))*nv+1
 }
 if name=="index"and args.len()==2 and list_elem(f.ty(args[0])).is_some()and flat_scalar(f.ty(v)){
-key=((21*2+1)*nv+find(rep,args[0]))*nv+find(rep,args[1])
+key=((21*2+1)*nv+find(rep,args[0]))*nv+first_const(f,mut ints,find(rep,args[1]))
 }
 }
 _=>{}

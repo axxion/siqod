@@ -1,0 +1,205 @@
+// `if c { s += x }` without a branch: `s += (c ? x : 0)`. Where `c` is hard to predict (a filter over data) the branch costs more than everything
+// else in the loop. The sum is still tested for overflow, and adding 0 cannot overflow, so the program traps where it did and nowhere else.
+//
+// What is made conditional is the number added and not the sum: the chain from one round of the loop to the next is the addition alone, as with a
+// branch that is predicted, so a condition that is easy to predict loses only the instruction (a conditional move of the sum itself was slower:
+// `docs/performance.md`, 9.43). For the same reason nothing is done when the condition or the number is made from the sum.
+//
+// `c ? x : 0` is the library operation `Int.if_eq(a, b, x)` and its like (`x` when `a == b`, else 0): the comparison is inside it, so that the
+// machine code is a comparison and one conditional instruction.
+use pkg.sir
+use pkg.types
+// The most sums of one branch.
+const SUMS=2
+// How far back a condition is followed.
+const DEPTH=24
+fn op_name(op:sir.SBin,taken:Bool)->Opt[Str]{
+let n=match op{
+Eq=>if taken{"eq"}else{"ne"}
+Ne=>if taken{"ne"}else{"eq"}
+Lt=>if taken{"lt"}else{"ge"}
+Ge=>if taken{"ge"}else{"lt"}
+Le=>if taken{"le"}else{"gt"}
+Gt=>if taken{"gt"}else{"le"}
+_=>return none
+}
+some("Int.if_{n}")
+}
+/// The comparison of a builtin made here.
+pub fn op_of(name:Str)->Opt[sir.SBin]{
+match name{
+"Int.if_eq"=>some(sir.SBin.Eq)
+"Int.if_ne"=>some(sir.SBin.Ne)
+"Int.if_lt"=>some(sir.SBin.Lt)
+"Int.if_ge"=>some(sir.SBin.Ge)
+"Int.if_le"=>some(sir.SBin.Le)
+"Int.if_gt"=>some(sir.SBin.Gt)
+_=>none
+}
+}
+fn is_int(f:sir.Func,v:Int)->Bool{
+match f.ty(v){
+TInt(_)=>true
+_=>false
+}
+}
+// Where a side of a branch comes together with the other: the instructions of its own block (which nothing else enters), the join and what it gets.
+struct Side{
+insts:List[Int]
+to:Int
+args:List[Int]
+}
+fn side(f:sir.Func,entries:List[Int],t:Int,args:List[Int])->Side{
+let blk=f.blocks[t]
+if t!=0 and entries[t]==1 and blk.params.is_empty(){
+match blk.term{
+some(TJump(j,xs))=>return Side{insts:blk.insts,to:j,args:xs}
+_=>{}
+}
+}
+Side{insts:[],to:t,args:args}
+}
+// Whether `v` is made from `s` by operations that only compute (at most `DEPTH` of them are followed; more counts as yes).
+fn made_from(f:sir.Func,v:Int,s:Int)->Bool{
+var work=[v]
+var k=0
+while k<work.len(){
+let x=work[k]
+if x==s or k>=DEPTH{
+return true
+}
+k+=1
+match f.values[x].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+if not work.contains(u){
+work.push(u)
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+false
+}
+// The branch that ends `b`, made into sums; whether it was.
+fn convert(mut f:sir.Func,b:Int,entries:List[Int])->Bool{
+let br=match f.blocks[b].term{
+some(TBranch(c,t,ta,e,ea))=>(c,side(f,entries,t,ta),side(f,entries,e,ea))
+_=>return false
+}
+let c=br.0
+let st=br.1
+let se=br.2
+if st.to!=se.to or st.to==b or st.insts.is_empty()==se.insts.is_empty()or st.args.len()!=se.args.len(){
+return false
+}
+let taken=se.insts.is_empty()
+let arm=if taken{st}else{se}
+let other=if taken{se}else{st}
+var test=(0,0,"")
+match f.values[c].def{
+DInst(IBin(op,x,y))=>{
+if not is_int(f,x)and f.ty(x)!=types.Ty.TChar{
+return false
+}
+match op_name(op,taken){
+some(n)=>test=(x,y,n)
+none=>return false
+}
+}
+_=>return false
+}
+// The arm: constants and sums. Per sum: (it, what it adds to, what it adds, whether it subtracts).
+var sums:List[(Int,Int,Int,Bool)]=[]
+var consts:List[Int]=[]
+for v in arm.insts{
+match f.values[v].def{
+DInst(IConst(KInt(_)))=>consts.push(v)
+DInst(IBin(op,x,y))=>{
+if not is_int(f,v)or sums.len()==SUMS{
+return false
+}
+var s=-1
+var a=-1
+for k in 0..arm.args.len(){
+if arm.args[k]==v{
+if other.args[k]==x{
+s=x
+a=y
+}else if other.args[k]==y and op==sir.SBin.Add{
+s=y
+a=x
+}else{
+return false
+}
+}
+}
+if s<0 or op!=sir.SBin.Add and op!=sir.SBin.Sub{
+return false
+}
+sums.push((v,s,a,op==sir.SBin.Sub))
+}
+_=>return false
+}
+}
+if sums.is_empty(){
+return false
+}
+for k in 0..arm.args.len(){
+let x=arm.args[k]
+if x!=other.args[k]and not sums.any(|m|m.0==x){
+return false
+}
+}
+for m in sums{
+if sums.any(|o|o.0==m.2)or made_from(f,m.2,m.1)or made_from(f,test.0,m.1)or made_from(f,test.1,m.1){
+return false
+}
+}
+var insts=f.blocks[b].insts
+for v in consts{
+insts.push(v)
+}
+for m in sums{
+let t=f.values.len()
+f.values.push(sir.ValueData{ty:f.values[m.0].ty,def:sir.ValueDef.DInst(sir.Inst.IBuiltin(test.2,[test.0,test.1,m.2])),at:f.values[m.0].at})
+insts.push(t)
+f.values[m.0].def=sir.ValueDef.DInst(sir.Inst.IBin(if m.3{sir.SBin.Sub}else{sir.SBin.Add},m.1,t))
+insts.push(m.0)
+}
+f.blocks[b].insts=insts
+f.blocks[b].term=some(sir.Term.TJump(arm.to,arm.args))
+true
+}
+/// Whether something was made. The arms are left without an entry, the comparison maybe without a use.
+pub fn run(mut f:sir.Func)->Bool{
+var any=false
+var again=true
+while again{
+again=false
+var entries:List[Int]=[]
+for _b in 0..f.blocks.len(){
+entries.push(0)
+}
+let order=f.rpo()
+for b in order{
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+entries.set(s,entries[s]+1)
+}
+}
+none=>{}
+}
+}
+for b in order{
+if convert(mut f,b,entries){
+any=true
+again=true
+break
+}
+}
+}
+any
+}

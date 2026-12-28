@@ -16,6 +16,8 @@ use pkg.cabi
 use pkg.types
 use pkg.rc
 use pkg.opt
+use pkg.opt_sum
+use pkg.ranges
 use pkg.regalloc
 use pkg.runtime
 use pkg.simrt
@@ -582,6 +584,8 @@ none=>return false
 "Char.from_code_unchecked"=>return true
 "slice"=>return list0 or str0
 "math.sqrt"=>return true
+"math.sys_floor"|"math.sys_ceil"|"math.sys_trunc"|"math.sys_round"=>return true
+"Int.if_eq"|"Int.if_ne"|"Int.if_lt"|"Int.if_ge"|"Int.if_le"|"Int.if_gt"=>return true
 "fs.sys_read"=>return true
 "fs.sys_write"=>return true
 "fs.sys_write_bytes"=>return true
@@ -963,10 +967,10 @@ if unchecked_k(name)>=0{
 return 0
 }
 // `std.x86` (9.580): an instruction or a few, in the scratch registers (rax, rcx, rdx, r10, r11) only.
-if name.starts_with("x86.")or name.starts_with("closure_is:")or name.starts_with("closure_cap:"){
+if name.starts_with("x86.")or name.starts_with("Int.if_")or name.starts_with("closure_is:")or name.starts_with("closure_cap:"){
 return 0
 }
-for n in["len","List.len","List.is_empty","Str.len","Array.oob","Array.at","index","index_unchecked","math.sqrt","Ptr.null","Ptr.from_addr","Ptr.addr","Ptr.is_null","Ptr.read","Ptr.write","Ptr.read_volatile","Ptr.write_volatile","Ptr.offset"]{
+for n in["len","List.len","List.is_empty","Str.len","Array.oob","Array.at","index","index_unchecked","math.sqrt","math.sys_floor","math.sys_ceil","math.sys_trunc","math.sys_round","Ptr.null","Ptr.from_addr","Ptr.addr","Ptr.is_null","Ptr.read","Ptr.write","Ptr.read_volatile","Ptr.write_volatile","Ptr.offset"]{
 if name==n{
 return 0
 }
@@ -1075,489 +1079,28 @@ let pow=mag>=1 and(mag&(mag-1))==0
 let in_range=(mag>=2 and mag<=2147483647)or(pow and mag>=2 and mag<=4611686018427387904)
 if in_range and(d>0 or signed)and(signed or not wide or pow){d}else{0}
 }
-// The edges of a terminator: (target, arguments).
-fn term_edges(t:sir.Term)->List[(Int,List[Int])]{
-match t{
-TJump(b,a)=>[(b,a)]
-TBranch(_,b,ba,e,ea)=>[(b,ba),(e,ea)]
-_=>[]
+// How many times each value of `f` is read.
+fn use_counts(f:sir.Func,order:List[Int])->List[Int]{
+var out:List[Int]=[]
+for _v in 0..f.values.len(){
+out.push(0)
 }
-}
-// Arithmetic that cannot overflow, so it needs no test. Where a branch on a comparison took one of its
-// edges, `a < b` or `a <= b` holds (`x < y` false is `y <= x`), so:
-// - `a + k` cannot overflow when `a < b` and `k` is 1, or when `b` is a constant at most the type's
-//   maximum minus `k` (plus one if strict), and `b - k` likewise;
-// - a 64-bit signed `a * b` of operands that are constants from zero up or counters bounded that way
-//   (block parameters that only ever receive constants from zero up or themselves plus such constants,
-//   below a constant there) cannot overflow when the product of the bounds fits.
-// The target of the edge must have the branch as its only entry; the blocks it dominates are those the
-// entry cannot reach without it.
-const RMAX=9223372036854775807
-fn iabs(x:Int)->Int{
-if x<0{0-x}else{x}
-}
-// The range of an `Int` value, with both ends within +-`RMAX` (`none`: unknown).
-pub fn range_add(a:(Int,Int),b:(Int,Int))->Opt[(Int,Int)]{
-if(b.0<0 and a.0<0-RMAX-b.0)or(b.1>0 and a.1>RMAX-b.1){
-return none
-}
-some((a.0+b.0,a.1+b.1))
-}
-pub fn range_mul(a:(Int,Int),b:(Int,Int))->Opt[(Int,Int)]{
-var lo=RMAX
-var hi=0-RMAX
-for p in[a.0,a.1]{
-for q in[b.0,b.1]{
-if p!=0 and q!=0 and iabs(p)>RMAX/iabs(q){
-return none
-}
-let c=p*q
-if c<lo{
-lo=c
-}
-if c>hi{
-hi=c
-}
-}
-}
-some((lo,hi))
-}
-fn nonneg(r:Opt[(Int,Int)])->Opt[(Int,Int)]{
-match r{
-some(x)=>if x.0>=0{some(x)}else{none}
-none=>none
-}
-}
-fn is_int64(t:types.Ty)->Bool{
-match t{
-TInt(I64)=>true
-_=>false
-}
-}
-// `Int` arithmetic that cannot overflow by the ranges of its operands: constants, list and text lengths
-// (0 to 2^60), `x & m` with `m` from zero up (0 to `m`), `x >> k` for a constant `k` from 1 to 63,
-// `x % c` for a constant `c` (below `c` in magnitude), the sums, differences and products of values with
-// ranges when those fit, and block parameters: the hull of what their edges pass, found by assuming
-// those hulls and checking them (a parameter whose hull grows past what was assumed has none; at most
-// eight rounds).
-fn bounded_arith(f:sir.Func,order:List[Int],has_imm:List[Bool],imm:List[Int])->List[Bool]{
-let nv=f.values.len()
-var assumed:List[Opt[(Int,Int)]]=[]
-var given_up:List[Bool]=[]
-for _v in 0..nv{
-assumed.push(none)
-given_up.push(false)
-}
-for _round in 0..8{
-let pass=range_pass(f,order,has_imm,imm,assumed)
-let ranges=pass.1
-// Per parameter: the hull of what its edges pass (unknown once one passes an unknown value).
-var hull:List[Opt[(Int,Int)]]=[]
-var known:List[Bool]=[]
-for _v in 0..nv{
-hull.push(none)
-known.push(true)
-}
-for b in order{
-var edges:List[(Int,List[Int])]=[]
-match f.blocks[b].term{
-some(TJump(t,a))=>edges=[(t,a)]
-some(TBranch(_,t,ta,e,ea))=>edges=[(t,ta),(e,ea)]
-_=>{}
-}
-for ed in edges{
-let ps=f.blocks[ed.0].params
-for k in 0..ps.len(){
-if k<ed.1.len(){
-let p=ps[k]
-match ranges[ed.1[k]]{
-none=>known.set(p,false)
-some(r)=>{
-match hull[p]{
-none=>hull.set(p,some(r))
-some(h)=>hull.set(p,some((if r.0<h.0{r.0}else{h.0},if r.1>h.1{r.1}else{h.1})))
-}
-}
-}
-}
-}
-}
-}
-var stable=true
-for b in order{
-if b==0{
-continue
-}
-for p in f.blocks[b].params{
-if given_up[p]or not is_int64(f.ty(p)){
-continue
-}
-let h=if known[p]{hull[p]}else{none}
-match assumed[p]{
-none=>{
-match h{
-some(x)=>{
-assumed.set(p,some(x))
-stable=false
-}
-none=>{}
-}
-}
-some(a)=>{
-var inside=false
-match h{
-some(x)=>inside=a.0<=x.0 and x.1<=a.1
-none=>{}
-}
-if not inside{
-given_up.set(p,true)
-assumed.set(p,none)
-stable=false
-}
-}
-}
-}
-}
-if stable{
-return pass.0
-}
-}
-var nothing:List[Opt[(Int,Int)]]=[]
-for _v in 0..nv{
-nothing.push(none)
-}
-range_pass(f,order,has_imm,imm,nothing).0
-}
-// One pass of `bounded_arith` over `order` with the given ranges of block parameters: the operations
-// that cannot overflow, and the range of each value.
-fn range_pass(f:sir.Func,order:List[Int],has_imm:List[Bool],imm:List[Int],params:List[Opt[(Int,Int)]])->(List[Bool],List[Opt[(Int,Int)]]){
-let nv=f.values.len()
-var out:List[Bool]=[]
-var ranges:List[Opt[(Int,Int)]]=[]
-for _v in 0..nv{
-out.push(false)
-ranges.push(none)
-}
-let min=0-RMAX-1
-for b in order{
-for p in f.blocks[b].params{
-ranges.set(p,params[p])
-}
-for v in f.blocks[b].insts{
-var is_int=false
-match f.ty(v){
-TInt(I64)=>is_int=true
-_=>{}
-}
-if not is_int{
-continue
-}
-var r:Opt[(Int,Int)]=none
-match f.values[v].def{
-DInst(IConst(_))=>{
-if has_imm[v]and imm[v]!=min{
-r=some((imm[v],imm[v]))
-}
-}
-DInst(IBuiltin(n,_))=>{
-if n=="len"or n=="List.len"or n=="Str.len"or n=="Str.byte_len"or n=="Bytes.len"{
-r=some((0,1<<60))
-}
-}
-DInst(IBin(op,x,y))=>{
-let rx=ranges[x]
-let ry=ranges[y]
-match op{
-And=>{
-match nonneg(rx){
-some(a)=>{
-match nonneg(ry){
-some(c)=>r=some((0,if a.1<c.1{a.1}else{c.1}))
-none=>r=some((0,a.1))
-}
-}
-none=>{
-match nonneg(ry){
-some(c)=>r=some((0,c.1))
-none=>{}
-}
-}
-}
-}
-Shr=>{
-if has_imm[y]and imm[y]>=1 and imm[y]<=63{
-let k=imm[y]
-match rx{
-some(a)=>r=some((a.0>>k,a.1>>k))
-none=>r=some((min>>k,RMAX>>k))
-}
-}
-}
-Rem=>{
-if has_imm[y]and imm[y]!=0 and imm[y]!=min{
-let m=iabs(imm[y])-1
-r=if nonneg(rx).is_some(){some((0,m))}else{some((0-m,m))}
-}
-}
-Add=>{
-match(rx,ry){
-(some(a),some(c))=>r=range_add(a,c)
-_=>{}
-}
-if r.is_some(){
-out.set(v,true)
-}
-}
-Sub=>{
-match(rx,ry){
-(some(a),some(c))=>r=range_add(a,(0-c.1,0-c.0))
-_=>{}
-}
-if r.is_some(){
-out.set(v,true)
-}
-}
-Mul=>{
-match(rx,ry){
-(some(a),some(c))=>r=range_mul(a,c)
-_=>{}
-}
-if r.is_some(){
-out.set(v,true)
-}
-}
-_=>{}
-}
-}
-_=>{}
-}
-ranges.set(v,r)
-}
-}
-(out,ranges)
-}
-fn no_overflow(f:sir.Func,order:List[Int],has_imm:List[Bool],imm:List[Int])->List[Bool]{
-let nv=f.values.len()
-let nb=f.blocks.len()
-var out:List[Bool]=[]
-var block_of:List[Int]=[]
-for _v in 0..nv{
-out.push(false)
-block_of.push(-1)
-}
-// (x, x + k or x - k, k, whether it is the addition)
-var steps:List[(Int,Int,Int,Bool)]=[]
-// (a * b, a, b, the bounds of a and b found so far)
-var muls:List[(Int,Int,Int,Int,Int)]=[]
 for b in order{
 for v in f.blocks[b].insts{
-block_of.set(v,b)
 match f.values[v].def{
-DInst(IBin(op,x,y))=>{
-match class_of(f.ty(v)){
-some(ClsInt(t))=>{
-let kx=has_imm[x]
-let ky=has_imm[y]
-match op{
-Add=>{
-if not kx and ky and imm[y]>=1{
-steps.push((x,v,imm[y],true))
-}else if not ky and kx and imm[x]>=1{
-steps.push((y,v,imm[x],true))
+DInst(i)=>{
+for u in sir.inst_uses(i){
+out.set(u,out[u]+1)
 }
 }
-Sub=>{
-if not kx and ky and imm[y]>=1{
-steps.push((x,v,imm[y],false))
+DParam(_,_)=>{}
 }
 }
-Mul=>{
-if t==types.IntTy.I64 and(not kx or not ky){
-let ba=if kx and imm[x]>=0{imm[x]}else{-1}
-let bb=if ky and imm[y]>=0{imm[y]}else{-1}
-muls.push((v,x,y,ba,bb))
-}
-}
-_=>{}
-}
-}
-_=>{}
-}
-}
-_=>{}
-}
-}
-}
-if steps.is_empty()and muls.is_empty(){
-return out
-}
-var entries:List[Int]=[]
-for _b in 0..nb{
-entries.push(0)
-}
-for b in order{
-for s in sir.term_successors(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
-entries.set(s,entries[s]+1)
-}
-}
-// Block parameters that are never negative: every edge passes a constant from zero up or the parameter
-// plus such a constant.
-var counter:List[Bool]=[]
-for _v in 0..nv{
-counter.push(false)
-}
-if not muls.is_empty(){
-for b in order{
-for p in f.blocks[b].params{
-counter.set(p,b!=0)
-}
-}
-for b in order{
-for ed in term_edges(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
-let ps=f.blocks[ed.0].params
-let n=if ed.1.len()<ps.len(){ed.1.len()}else{ps.len()}
-for k in 0..n{
-let p=ps[k]
-let a=ed.1[k]
-var good=a==p
-if not good{
-if has_imm[a]{
-good=imm[a]>=0
-}else{
-match f.values[a].def{
-DInst(IBin(Add,x,y))=>good=(x==p and has_imm[y]and imm[y]>=0)or(y==p and has_imm[x]and imm[x]>=0)
-_=>{}
-}
-}
-}
-if not good{
-counter.set(p,false)
-}
-}
-}
-}
-}
-for b in order{
-match f.blocks[b].term.unwrap_or(sir.Term.TUnreachable){
-TBranch(c,t,_,e,_)=>{
-match f.values[c].def{
-DInst(IBin(op,x,y))=>{
-match class_of(f.ty(x)){
-some(ClsInt(it))=>{
-if t!=e{
-// The type's bounds, the maximum at most that of `Int`.
-let tmin=int_lo(it)
-let tmax=int_hi(it)
-let signed=int_signed(it)
-// Per edge: (target, a, b, strict) for `a < b` or `a <= b`.
-var facts:List[(Int,Int,Int,Bool)]=[]
-match op{
-Lt=>facts=[(t,x,y,true),(e,y,x,false)]
-Gt=>facts=[(t,y,x,true),(e,x,y,false)]
-Le=>facts=[(t,x,y,false),(e,y,x,true)]
-Ge=>facts=[(t,y,x,false),(e,x,y,true)]
-_=>{}
-}
-for fact in facts{
-let target=fact.0
-let a=fact.1
-let bv=fact.2
-let strict=fact.3
-if entries[target]!=1{
-continue
-}
-let sbit=if strict{1}else{0}
-// Constants of the comparison, as values of its type.
-let ka=has_imm[a]and(signed or imm[a]>=0)
-let kb=has_imm[bv]and(signed or imm[bv]>=0)
-// `a` is from 0 to `limit` there, or `limit` is -1.
-var limit=-1
-if kb and imm[bv]>=sbit and counter[a]{
-limit=imm[bv]-sbit
-}
-var wanted=false
-for st in steps{
-if safe_step(st,a,bv,strict,ka,kb,imm,tmin,tmax){
-wanted=true
-}
-}
-if limit>=0{
-for m in muls{
-if m.1==a or m.2==a{
-wanted=true
-}
-}
-}
-if not wanted{
-continue
-}
-// The blocks the entry reaches without passing the target.
-var seen:List[Bool]=[]
-for _b in 0..nb{
-seen.push(false)
-}
-var stack=[0]
-seen.set(0,true)
-while not stack.is_empty(){
-let blk=stack.pop().unwrap_or(0)
-for sc in sir.term_successors(f.blocks[blk].term.unwrap_or(sir.Term.TUnreachable)){
-if sc!=target and not seen[sc]{
-seen.set(sc,true)
-stack.push(sc)
-}
-}
-}
-for st in steps{
-if safe_step(st,a,bv,strict,ka,kb,imm,tmin,tmax)and not seen[block_of[st.1]]{
-out.set(st.1,true)
-}
-}
-if limit>=0{
-for j in 0..muls.len(){
-let m=muls[j]
-if not seen[block_of[m.0]]{
-var ba=m.3
-var bb=m.4
-if m.1==a and(ba<0 or limit<ba){
-ba=limit
-}
-if m.2==a and(bb<0 or limit<bb){
-bb=limit
-}
-muls.set(j,(m.0,m.1,m.2,ba,bb))
-}
-}
-}
-}
-}
-}
-_=>{}
-}
-}
-_=>{}
-}
-}
-_=>{}
-}
-}
-for m in muls{
-// The product of the bounds is at most 2^63 - 1.
-if m.3>=0 and m.4>=0 and(m.3==0 or m.4<=9223372036854775807/m.3){
-out.set(m.0,true)
+for u in sir.term_uses(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
+out.set(u,out[u]+1)
 }
 }
 out
-}
-// Whether `a < b` (`strict`) or `a <= b` makes the step `st` of `no_overflow` safe (`ka`, `kb`: whether
-// `a`, `b` are constants of the comparison's type, which spans `min` to `max`).
-fn safe_step(st:(Int,Int,Int,Bool),a:Int,b:Int,strict:Bool,ka:Bool,kb:Bool,imm:List[Int],lo:Int,hi:Int)->Bool{
-let k=st.2
-let s=if strict{1}else{0}
-if st.3{
-st.0==a and((strict and k==1)or(kb and imm[b]<=hi-k+s))
-}else{
-st.0==b and((strict and k==1)or(ka and imm[a]>=lo+k-s))
-}
 }
 // AArch64: the constants that the loops of `order` use where an instruction cannot take them as an
 // immediate, or where building them takes more than one instruction (`divide_const` needs the magic
@@ -1779,7 +1322,7 @@ match i{
 IBin(_,_,_)=>operand=true
 // The count of a rotate is an immediate when it is a constant.
 IBuiltin(n,xs)=>{
-if n=="Int.rotr32"or n=="Int.rotr64"or is_wrap(n){
+if n=="Int.rotr32"or n=="Int.rotr64"or is_wrap(n)or n.starts_with("Int.if_"){
 operand=true
 }
 // A constant index of a list is the displacement of the access (`index_list`, `list_put2u`).
@@ -1905,7 +1448,7 @@ match i{
 IConst(_)=>true
 IBin(_,_,_)=>true
 IUn(_,_)=>true
-IBuiltin(n,_)=>n=="math.sqrt"or n=="F32.sqrt"or n.starts_with("List.fld")or n.starts_with("List.setfld")
+IBuiltin(n,_)=>n=="math.sqrt"or n.starts_with("math.sys_")or n=="F32.sqrt"or n.starts_with("List.fld")or n.starts_with("List.setfld")
 _=>false
 }
 }
@@ -2095,8 +1638,10 @@ tr_clines:List[(Int,Int,Int,Int)]
 files:List[sir.SrcFile]
 index:Int
 at:Int
-// Additions and subtractions of one, and multiplications, that cannot overflow (`no_overflow`).
-no_overflow:List[Bool]
+// How many times each value is read.
+uses:List[Int]
+// What `ranges.facts` knows of each instruction.
+known:List[Int]
 // AArch64: constants held in registers from the entry to a position (`loop_constants`): (value,
 // register, position).
 consts:List[(Int,Int,Int)]
@@ -2842,14 +2387,8 @@ for i in 0..self.order.len(){
 ends.insert(self.order[i],ends_at[i])
 }
 self.ends=ends
-var nof=no_overflow(f,self.order,self.has_imm,self.imm)
-let bounded=bounded_arith(f,self.order,self.has_imm,self.imm)
-for v in 0..nof.len(){
-if bounded[v]{
-nof.set(v,true)
-}
-}
-self.no_overflow=nof
+self.uses=use_counts(f,self.order)
+self.known=ranges.facts(f)
 var loc:List[Loc]=[]
 for v in 0..nv{
 // 9.720: an `F32` in an xmm register is a single there (the register check above and the save of live registers read `al.loc`, which does not say so).
@@ -5223,9 +4762,9 @@ let tmp=x
 x=y
 y=tmp
 }
-// x86-64 (9.437): a 64-bit addition that cannot overflow (`wrap_add`, or a sum `no_overflow` has proved), whose result is in neither
+// x86-64 (9.437): a 64-bit addition that cannot overflow (`wrap_add`, or a sum `ranges.facts` has proved), whose result is in neither
 // operand's register, is one `lea` instead of a move and an addition.
-if alu==x64.ALU_ADD and wide and not self.a.arm and not self.a.rv and(not checked or self.no_overflow[v])and not self.has_imm[x]{
+if alu==x64.ALU_ADD and wide and not self.a.arm and not self.a.rv and(not checked or self.knows(v,ranges.FITS))and not self.has_imm[x]{
 match self.loc[x]{
 LocReg(xr)=>{
 if xr!=w{
@@ -5251,13 +4790,53 @@ _=>{}
 _=>{}
 }
 }
+let tested=checked and not self.knows(v,ranges.FITS)
+if self.a.arm and wide and not tested and self.sum_of_product(v,w,alu,x,y){
+return
+}
 self.into(w,x)
 let yo=self.operand(y,RCX)
+self.a.noflags=not tested or not wide
 self.alu(alu,w,yo)
-if checked and not self.no_overflow[v]{
+self.a.noflags=false
+if tested{
 self.add_check(w,wide,signed,t)
 }
 self.store(v,w)
+}
+// AArch64: `v = x + y` or `x - y` where one side is the product made just before and used nowhere else, as one instruction (the test for the
+// overflow of both is not wanted here: `madd` sets no flags).
+fn sum_of_product(mut self,v:Int,w:Int,alu:Int,x:Int,y:Int)->Bool{
+let add=alu==x64.ALU_ADD
+if not add and alu!=x64.ALU_SUB{
+return false
+}
+for k in 0..2{
+let p=if k==0{y}else{x}
+let other=if k==0{x}else{y}
+if k==1 and not add{
+return false
+}
+if self.has_imm[p]or self.uses[p]!=1{
+continue
+}
+let pr=match self.loc[p]{
+LocReg(r)=>r
+_=>-1
+}
+var ar=self.const_reg(other)
+if not self.has_imm[other]{
+ar=match self.loc[other]{
+LocReg(r)=>r
+_=>-1
+}
+}
+if pr>=0 and ar>=0 and self.a.mul_into_sum(w,ar,pr,not add){
+self.store(v,w)
+return true
+}
+}
+false
 }
 fn add_check(mut self,w:Int,wide:Bool,signed:Bool,t:types.IntTy){
 if wide{
@@ -5288,7 +4867,7 @@ y=a
 }
 let w=self.dest(v)
 // Narrow types check the range of the result, not the flags.
-let flags=wide and not self.no_overflow[v]
+let flags=wide and not self.knows(v,ranges.FITS)
 if self.has_imm[y]and self.imm[y]>=-2147483648 and self.imm[y]<=2147483647{
 let xr=self.src(x,w)
 if flags{
@@ -5310,7 +4889,7 @@ self.a.mul_rr(x64.Size.B64,w,yr)
 }
 if flags{
 self.trap_if(x64.CC_O,overflow_text(t))
-}else if not wide{
+}else if not wide and not self.knows(v,ranges.FITS){
 self.check_range(w,t)
 }
 self.store(v,w)
@@ -5326,17 +4905,20 @@ if d!=0{
 self.divide_const(v,not is_div,x,d,signed)
 return
 }
+if self.a.arm{
+self.divide_arm(v,is_div,x,y,t)
+return
+}
 self.into(RAX,x)
 self.into(RCX,y)
-// A constant divisor needs no zero (or -1) test.
-let known=self.has_imm[y]and self.imm[y]!=0
-if not known{
+// A constant divisor, or one that is known never to be zero, needs no test.
+if not(self.has_imm[y]and self.imm[y]!=0)and not self.knows(v,ranges.NONZERO){
 let l=self.trap_label("division by zero")
 self.a.jz(RCX,true,l)
 }
 if signed{
 var past=-1
-if wide and(not known or self.imm[y]==-1){
+if wide and not self.knows(v,ranges.QUOT)and not(self.has_imm[y]and self.imm[y]!=0 and self.imm[y]!=-1){
 let good=self.a.new_label()
 self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,RCX,-1)
 self.a.jcc(x64.CC_NE,good)
@@ -5369,6 +4951,31 @@ if not wide and is_div{
 self.check_range(RAX,t)
 }
 self.store(v,RAX)
+}
+// AArch64: the operands where they are, the result where it goes.
+fn divide_arm(mut self,v:Int,is_div:Bool,x:Int,y:Int,t:types.IntTy){
+let signed=int_signed(t)
+let wide=types.int_bits(t)==64
+let xr=self.src(x,RAX)
+let yr=self.src(y,RCX)
+if not(self.has_imm[y]and self.imm[y]!=0)and not self.knows(v,ranges.NONZERO){
+let l=self.trap_label("division by zero")
+self.a.jz(yr,true,l)
+}
+if signed and wide and is_div and not self.knows(v,ranges.QUOT)and not(self.has_imm[y]and self.imm[y]!=-1){
+self.a.arm_quotient_test(xr,yr)
+self.trap_if(x64.CC_O,overflow_text(t))
+}
+let w=self.dest(v)
+self.a.arm_divide(w,xr,yr,signed,not is_div)
+if not wide and is_div and not self.knows(v,ranges.QUOT){
+self.check_range(w,t)
+}
+self.store(v,w)
+}
+// Whether `ranges.facts` found `fact` for the instruction `v`.
+fn knows(self,v:Int,fact:Int)->Bool{
+self.known[v]&fact!=0
 }
 fn shift(mut self,v:Int,left:Bool,x:Int,y:Int,t:types.IntTy){
 let signed=int_signed(t)
@@ -5416,23 +5023,46 @@ fn divide_const(mut self,v:Int,rem:Bool,x:Int,d0:Int,signed:Bool){
 // cannot overflow: the dividend's magnitude is halved at least).
 let negate=d0<0 and not rem
 let d=if d0<0{-d0}else{d0}
+// A dividend that is never negative needs no rounding toward zero.
+let pos=not signed or self.knows(v,ranges.POS)
 if(d&(d-1))==0{
 var k=0
 while(1<<k)<d{
 k+=1
 }
-self.into(RCX,x)
-if not signed{
-// Unsigned: a shift or a mask.
+if pos{
+// A shift or a mask.
+let w=self.dest(v)
+self.into(w,x)
 if rem{
-self.and_mask(RCX,d-1)
+self.a.noflags=true
+self.and_mask(w,d-1)
+self.a.noflags=false
 }else{
-self.a.shift_ri(x64.SH_SHR,x64.Size.B64,RCX,k)
+self.a.shift_ri(x64.SH_SHR,x64.Size.B64,w,k)
+if negate{
+self.a.unary(x64.UN_NEG,x64.Size.B64,w)
 }
-self.store(v,RCX)
+}
+self.store(v,w)
 return
 }
-// Signed: bias a negative dividend by d - 1 so that the shift rounds toward zero.
+if self.a.arm{
+let xr=self.src(x,RCX)
+let w=self.dest(v)
+if rem{
+self.a.arm_rem_pow2(w,xr,k)
+}else{
+self.a.arm_div_pow2(w,xr,k)
+if negate{
+self.a.unary(x64.UN_NEG,x64.Size.B64,w)
+}
+}
+self.store(v,w)
+return
+}
+// Bias a negative dividend by d - 1 so that the shift rounds toward zero.
+self.into(RCX,x)
 self.a.mov_rr(x64.Size.B64,RAX,RCX)
 self.a.shift_ri(x64.SH_SAR,x64.Size.B64,RAX,63)
 self.a.shift_ri(x64.SH_SHR,x64.Size.B64,RAX,64-k)
@@ -5453,17 +5083,28 @@ self.store(v,RAX)
 return
 }
 let ms=magic(d)
-if self.a.arm and rem{
-// AArch64 takes the dividend and leaves the remainder in any register.
+if self.a.arm{
+// AArch64 takes the dividend from any register and leaves the result in any.
 let xr=self.src(x,RCX)
-self.a.magic_quotient_of(xr,ms.0,ms.1)
 let w=self.dest(v)
+if rem{
+self.a.magic_quotient_of(RDX,xr,ms.0,ms.1,pos)
 self.a.sub_product_of(w,xr,RDX,d)
+}else{
+let q=if w==xr{RDX}else{w}
+self.a.magic_quotient_of(q,xr,ms.0,ms.1,pos)
+if negate{
+self.a.unary(x64.UN_NEG,x64.Size.B64,q)
+}
+if q!=w{
+self.a.mov_rr(x64.Size.B64,w,q)
+}
+}
 self.store(v,w)
 return
 }
 self.into(RCX,x)
-self.a.magic_quotient(ms.0,ms.1)
+self.a.magic_quotient(ms.0,ms.1,pos)
 if rem{
 self.a.sub_product(RCX,RDX,d)
 self.store(v,RCX)
@@ -8688,7 +8329,7 @@ if lane==types.Lane.Single{
 self.a.cvtsd2ss(1,1)
 }
 }
-if not self.a.arm and not self.a.rv{
+if not self.a.rv{
 rd=self.vdst(v)
 }
 self.a.vsplatf(p,rd,src)
@@ -8709,7 +8350,7 @@ self.a.lea(RDX,x64.mem_base(i,types.lane_count(lane)))
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
 self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaRegAdd(RDX,-1),TArg.TaMem(l,8)])
 }
-if not self.a.arm and not self.a.rv{
+if not self.a.rv{
 rd=self.vdst(v)
 }
 self.a.movdqu_load(rd,x64.mem_indexed(l,i,scale,off))
@@ -8723,7 +8364,7 @@ self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(i
 self.a.lea(RDX,x64.mem_base(i,16/size))
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
 self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaRegAdd(RDX,-1),TArg.TaMem(l,8)])
-if not self.a.arm and not self.a.rv{
+if not self.a.rv{
 rd=self.vdst(v)
 }
 self.a.movdqu_load(rd,x64.mem_indexed(l,i,size,16))
@@ -8826,7 +8467,7 @@ let o=match op{
 "min"=>x64.Vop.VMin
 _=>x64.Vop.VMax
 }
-if not self.a.arm and not self.a.rv{
+if not self.a.rv{
 self.vbin(v,o,p,args[0],args[1])
 return
 }
@@ -8898,7 +8539,7 @@ self.a.vnot(0,13)
 }
 self.vstore(v,rd)
 }
-// The register a vector or float result is made in on x86-64: its own when it has one, else xmm0.
+// The register a vector or float result is made in: its own when it has one, else xmm0.
 fn vdst(self,v:Int)->Int{
 let r=self.xmm_of(v)
 if r<0{0}else{r}
@@ -8908,6 +8549,23 @@ if r<0{0}else{r}
 // register is `y`'s and not `x`'s, `x` must not be copied over it: xmm0 does the work, as in `fbin`. The operands are not swapped
 // (a NaN operand gives the first one's payload).
 fn vbin(mut self,v:Int,o:x64.Vop,p:x64.Pk,x:Int,y:Int){
+if self.a.arm{
+// Three operands, each where it is.
+var a=self.xmm_of(x)
+if a<0{
+self.vload(0,x)
+a=0
+}
+var b=self.xmm_of(y)
+if b<0{
+self.vload(1,y)
+b=1
+}
+let d=self.vdst(v)
+self.a.vop3(o,p,d,a,b)
+self.vstore(v,d)
+return
+}
 var w=self.xmm_of(v)
 let xr=self.xmm_of(x)
 let yr=self.xmm_of(y)
@@ -8984,7 +8642,7 @@ if packed or wide{
 // One 16-byte move.
 if store{
 var sr=0
-if not(packed and types.lane_float(lane))and not self.a.arm and not self.a.rv{
+if not(packed and types.lane_float(lane))and not self.a.rv{
 // The vector is stored from the register it is in.
 sr=self.xmm_of(args[2])
 }
@@ -8997,7 +8655,7 @@ self.canon_nan(lane)
 }
 self.a.movdqu_store(at,sr)
 }else{
-if not self.a.arm and not self.a.rv{
+if not self.a.rv{
 rd=self.vdst(v)
 }
 self.a.movdqu_load(rd,at)
@@ -10126,7 +9784,7 @@ self.a.jmp(top)
 self.a.bind(done)
 self.store(v,RAX)
 }
-"index"=>self.index_list(v,args,true,0)
+"index"=>self.index_list(v,args,not self.knows(v,ranges.INSIDE),0)
 "index_unchecked"=>self.index_list(v,args,false,0)
 "Array.at"=>self.array_at(v,args)
 "Array.set"=>self.array_set(v,args)
@@ -10982,6 +10640,41 @@ self.a.test_rr(B64,RAX,RAX)
 self.a.setcc(x64.CC_E,RAX)
 self.a.movzx_rr(B8,RAX,RAX)
 self.store(v,RAX)
+}
+"Int.if_eq"|"Int.if_ne"|"Int.if_lt"|"Int.if_ge"|"Int.if_le"|"Int.if_gt"=>{
+// `opt_sum`: `args[2]` when the comparison holds, else 0.
+let op=opt_sum.op_of(name).unwrap_or(sir.SBin.Eq)
+let signed=match self.f.ty(args[0]){
+TInt(k)=>int_signed(k)
+_=>true
+}
+let x=self.src(args[2],RDX)
+if self.a.arm{
+let c=self.compare(op,args[0],args[1],signed)
+let w=self.dest(v)
+self.a.arm_keep(c,w,x)
+self.store(v,w)
+}else{
+// The 0 before the comparison: `xor` sets the flags.
+self.a.mov_ri(R10,0)
+let c=self.compare(op,args[0],args[1],signed)
+self.a.cmov(c,B64,R10,x)
+self.store(v,R10)
+}
+}
+"math.sys_floor"|"math.sys_ceil"|"math.sys_trunc"|"math.sys_round"=>{
+// AArch64 (`opt.round_with_instructions`).
+var s=self.xmm_of(args[0])
+if s<0{
+self.fload(0,args[0])
+s=0
+}
+var w=self.xmm_of(v)
+if w<0{
+w=0
+}
+self.a.arm_round(if name=="math.sys_ceil"{1}else if name=="math.sys_floor"{2}else if name=="math.sys_trunc"{3}else{4},w,s)
+self.fstore(v,w)
 }
 "math.sqrt"=>{
 if not self.a.rv{
@@ -14864,7 +14557,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0,overflow:0,overflow_big:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,late:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),row_drop:-1,tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
+var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0,overflow:0,overflow_big:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,late:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,uses:[],known:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),row_drop:-1,tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
@@ -14918,6 +14611,14 @@ pub const TARGET_UEFI_X86_64=12
 pub const TARGET_X86_64_NONE=13
 /// Windows on ARM64 (5.8): the code generator of `TARGET_WINDOWS` (the runtime, the system layer and every kernel32 call) with the AArch64 translation of `x64.Asm` and its calling of imports (`winarm`), in a PE of machine type ARM64 (`pe.link_arm`). `compile_native` runs it as `TARGET_WINDOWS`.
 pub const TARGET_WINDOWS_ARM64=14
+/// Whether `target` is an x86-64 one.
+pub fn x86_target(target:Int)->Bool{
+target==TARGET_WINDOWS or target==TARGET_LINUX or target==TARGET_ANDROID_X64 or bare_x86(target)
+}
+/// Whether `target` is an AArch64 one.
+pub fn arm_target(target:Int)->Bool{
+target==TARGET_MACOS or target==TARGET_IOS_APP or target==TARGET_LINUX_ARM64 or target==TARGET_ANDROID_ARM64 or target==TARGET_WINDOWS_ARM64
+}
 /// Whether `target` is a Windows one, x86-64 or ARM64 (the host a program runs on: names the executable's extension, the line ends and the system calls of the tools).
 pub fn is_windows(target:Int)->Bool{
 target==TARGET_WINDOWS or target==TARGET_WINDOWS_ARM64

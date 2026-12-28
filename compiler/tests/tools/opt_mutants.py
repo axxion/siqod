@@ -8,7 +8,7 @@ oracle (`opt_oracle.py --quick`) fails; otherwise it survived, which is a gap in
     python opt_mutants.py --seed PATH --work DIR [--jobs N] [--only m01,m02]
 
 PATH is a compiler that can build `selfhost/` (the pinned seed), DIR a scratch directory (deleted at the end).
-Nothing in the repository is changed. A new rule in `opt.sq`, `codegen.sq` (the interval functions, `magic`) or
+Nothing in the repository is changed. A new rule in `opt.sq`, `ranges.sq`, `codegen.sq` (`magic`) or
 `interp.sq` should come with a mutant here. Standard library only.
 """
 import concurrent.futures
@@ -54,10 +54,10 @@ MUTANTS = [
     ("m15", "is_pure: a shift by the width droppable", [("opt.sq", "some(KInt(i))=>return i>=0 and i<types.int_bits(t)", "some(KInt(i))=>return i>=0 and i<=types.int_bits(t)")]),
     ("m16", "1 * x rewritten to the wrong operand", [("opt.sq", "if kx==some(1){\nreturn Fold.FCopy(b)", "if kx==some(1){\nreturn Fold.FCopy(a)")]),
     ("m17", "3-way compare says less for equal", [("opt.sq", "fn cmp3(x:Int,y:Int)->Int{\nif x<y{", "fn cmp3(x:Int,y:Int)->Int{\nif x<=y{")]),
-    ("m18", "range_add: upper test one too weak (the sum overflows)", [("codegen.sq", "(b.1>0 and a.1>RMAX-b.1)", "(b.1>0 and a.1>RMAX-b.1+1)")]),
-    ("m19", "range_add: gives up one value early (sound, less precise)", [("codegen.sq", "a.0<0-RMAX-b.0)", "a.0<=0-RMAX-b.0)")]),
-    ("m20", "range_mul: upper end one too small (unsound)", [("codegen.sq", "some((lo,hi))\n}\nfn nonneg", "some((lo,hi-1))\n}\nfn nonneg")]),
-    ("m21", "range_mul: a corner left out (unsound)", [("codegen.sq", "for q in[b.0,b.1]{", "for q in[b.0,b.0]{")]),
+    ("m18", "ranges.result, sum: upper test one too weak (the sum overflows)", [("ranges.sq", "not((b>0 and a>TOP-b)", "not((b>1 and a>TOP-b+1)")]),
+    ("m19", "ranges.result, sum: gives up one value early (sound, less precise)", [("ranges.sq", "not((b>0 and a>TOP-b)", "not((b>0 and a>=TOP-b)")]),
+    ("m20", "ranges.result, product: upper end one too small (unsound)", [("ranges.sq", "r=(lo,hi)\n}\nDiv", "r=(lo,hi-1)\n}\nDiv")]),
+    ("m21", "ranges.result, product: a corner left out (unsound)", [("ranges.sq", "for c in[q.0,q.1]{", "for c in[q.0,q.0]{")]),
     ("m22", "magic: shift off by one", [("codegen.sq", "(ms,p-64)", "(ms,p-63)")]),
     ("m23", "magic: multiplier off by one", [("codegen.sq", "let m=q2+1\n", "let m=q2+2\n")]),
     ("m24", "interpreter: a shift by the width accepted", [("interp.sq", "if y>=0 and y<bits{\nreturn ok(y)", "if y>=0 and y<=bits{\nreturn ok(y)")]),

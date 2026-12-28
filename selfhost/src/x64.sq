@@ -240,6 +240,8 @@ last_a:Int
 last_b:Int
 // The high register of `LAST_PUSH_PAIR` (`stp last_a, last_c, [x28, #last_b]` of two pushes).
 last_c:Int
+// AArch64: nothing reads the flags of the arithmetic asked for: it is the form that sets none.
+pub noflags:Bool
 // AArch64: x9 holds `[base + disp]` of this size (log2 of bytes) after a `cmp` of memory, until another
 // instruction than a conditional branch follows: (base, disp, size), or base -1.
 t2_mem:(Int,Int,Int)
@@ -268,8 +270,10 @@ const LAST_POP=2
 const LAST_MOV=3
 const LAST_SETCC=4
 const LAST_PUSH_PAIR=5
+// `mul last_a, last_b, last_c` (64-bit, its flags not wanted), which an addition may take in (`madd`).
+const LAST_MUL=6
 pub fn new_asm()->Asm{
-Asm{code:bytes.vec(),labels:[],fixups:[],relocs:[],arm:false,winarm:false,rv:false,fk:0,fsz:Size.B64,fa:0,fb:0,fbi:false,fdbl:true,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:"",sp_off:0,last:LAST_NONE,last_a:0,last_b:0,last_c:0,t2_mem:(-1,0,0),arm_consts:[],pop_start:-1,pop_start_off:0,pop_end:0,stubs:[],cold_dups:[],trace:false,pushes:[],pops:[]}
+Asm{code:bytes.vec(),labels:[],fixups:[],relocs:[],arm:false,winarm:false,rv:false,fk:0,fsz:Size.B64,fa:0,fb:0,fbi:false,fdbl:true,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:"",sp_off:0,last:LAST_NONE,last_a:0,last_b:0,last_c:0,noflags:false,t2_mem:(-1,0,0),arm_consts:[],pop_start:-1,pop_start_off:0,pop_end:0,stubs:[],cold_dups:[],trace:false,pushes:[],pops:[]}
 }
 fn low(r:Int)->Int{
 r&7
@@ -829,7 +833,7 @@ if dst==src{
 s=self.arm_source(d,-1)
 }
 let k=self.arm_imm(a64.T3,v)
-self.word(a64.madd(wide(size),false,d,s,k,a64.ZR))
+self.arm_mul(size,d,s,k)
 return
 }
 self.imul_rri(size,dst,src,v)
@@ -845,17 +849,89 @@ self.arm_sp_regs([dst,src])
 let d=a64.gpr(dst)
 let m=a64.gpr(src)
 let s=self.arm_source(d,m)
-self.word(a64.madd(wide(size),false,d,s,m,a64.ZR))
+self.arm_mul(size,d,s,m)
 return
 }
 self.imul_rr(size,dst,src)
 }
+fn arm_mul(mut self,size:Size,d:Int,n:Int,m:Int){
+self.word(a64.madd(wide(size),false,d,n,m,a64.ZR))
+if size==Size.B64{
+self.last=LAST_MUL
+self.last_a=d
+self.last_b=n
+self.last_c=m
+}
+}
+/// AArch64: `dst = a + r` or `dst = a - r` (`minus`) as one `madd` or `msub`, when the last instruction is the multiplication that
+/// made `r` and nothing else reads `r`; whether it was.
+pub fn mul_into_sum(mut self,dst:Int,a:Int,r:Int,minus:Bool)->Bool{
+if not self.arm or self.last!=LAST_MUL or self.last_a!=a64.gpr(r)or a==r or a==RSP{
+return false
+}
+let n=self.last_b
+let m=self.last_c
+self.drop_word()
+self.word(a64.madd(true,minus,a64.gpr(dst),n,m,a64.gpr(a)))
+true
+}
+/// AArch64: `dst = src % 2^k`, signed, 1 <= k <= 62: the low bits of the magnitude with the sign of `src`.
+pub fn arm_rem_pow2(mut self,dst:Int,src:Int,k:Int){
+let d=a64.gpr(dst)
+let x=a64.gpr(src)
+let low=(1,0,k-1)
+self.word(a64.logic_ri(true,0,a64.T0,x,low))
+if k==1{
+self.word(a64.addsub_ri(true,1,true,a64.ZR,x,0,false))
+self.word(a64.csneg(true,d,a64.T0,a64.T0,a64.GE))
+}else{
+self.word(a64.addsub_rr(true,1,true,a64.T1,a64.ZR,x,0,0))
+self.word(a64.logic_ri(true,0,a64.T1,a64.T1,low))
+self.word(a64.csneg(true,d,a64.T0,a64.T1,a64.MI))
+}
+self.flags=FL_SUB
+}
+/// AArch64: `dst = src / 2^k`, signed, 1 <= k <= 62.
+pub fn arm_div_pow2(mut self,dst:Int,src:Int,k:Int){
+let d=a64.gpr(dst)
+let x=a64.gpr(src)
+if k==1{
+self.word(a64.addsub_rr(true,0,false,a64.T0,x,x,1,63))
+}else if k<=12{
+self.word(a64.addsub_ri(true,0,false,a64.T0,x,(1<<k)-1,false))
+self.word(a64.addsub_ri(true,1,true,a64.ZR,x,0,false))
+self.word(a64.csel(true,false,a64.T0,a64.T0,x,a64.LT))
+self.flags=FL_SUB
+}else{
+self.word(a64.bfm(true,0,a64.T0,x,63,63))
+self.word(a64.addsub_rr(true,0,false,a64.T0,x,a64.T0,1,64-k))
+}
+self.word(a64.bfm(true,0,d,a64.T0,k,63))
+}
+/// AArch64: `dst = x / y` or `x % y`, 64-bit; no division traps there: by zero it gives 0, and the least number by -1 itself (remainder 0).
+pub fn arm_divide(mut self,dst:Int,x0:Int,y0:Int,signed:Bool,rem:Bool){
+let d=a64.gpr(dst)
+let x=a64.gpr(x0)
+let y=a64.gpr(y0)
+if rem{
+self.word(a64.div(true,signed,a64.T0,x,y))
+self.word(a64.madd(true,true,d,a64.T0,y,x))
+}else{
+self.word(a64.div(true,signed,d,x,y))
+}
+}
+/// AArch64: the overflow flag (`CC_O`) says whether `x / y` is the least number by -1.
+pub fn arm_quotient_test(mut self,x:Int,y:Int){
+self.word(a64.addsub_ri(true,0,true,a64.ZR,a64.gpr(y),1,false))
+self.word(a64.ccmp_ri(true,a64.gpr(x),1,0,a64.EQ))
+self.flags=FL_SUB
+}
 // rdx = the quotient of rcx by the divisor whose magic number and shift are `m` and `s` (Hacker's Delight
 // 10-4: the high half of rcx * m, plus rcx when m is negative, shifted right, plus one when negative).
-// Clobbers rax and the flags.
-pub fn magic_quotient(mut self,m:Int,s:Int){
+// Clobbers rax and the flags. `pos`: rcx is never negative.
+pub fn magic_quotient(mut self,m:Int,s:Int,pos:Bool){
 if self.arm{
-self.magic_quotient_of(RCX,m,s)
+self.magic_quotient_of(RDX,RCX,m,s,pos)
 return
 }
 self.mov_ri(RAX,m)
@@ -866,25 +942,29 @@ self.alu_rr(ALU_ADD,Size.B64,RDX,RCX)
 if s>0{
 self.shift_ri(SH_SAR,Size.B64,RDX,s)
 }
+if pos{
+return
+}
 self.mov_rr(Size.B64,RAX,RDX)
 self.shift_ri(SH_SHR,Size.B64,RAX,63)
 self.alu_rr(ALU_ADD,Size.B64,RDX,RAX)
 }
-// AArch64 only: `magic_quotient` of `x` instead of rcx (rdx must not be `x`).
-pub fn magic_quotient_of(mut self,x0:Int,m:Int,s:Int){
-let rax=a64.gpr(RAX)
-let rdx=a64.gpr(RDX)
+// AArch64 only: `magic_quotient` of `x` instead of rcx, into `q0` instead of rdx (which must not be `x`).
+pub fn magic_quotient_of(mut self,q0:Int,x0:Int,m:Int,s:Int,pos:Bool){
+let q=a64.gpr(q0)
 let x=a64.gpr(x0)
-let k=self.arm_imm(rax,m)
-self.word(a64.mulh(true,rdx,k,x))
+let k=self.arm_imm(a64.T3,m)
+self.word(a64.mulh(true,q,k,x))
 if m<0{
-self.word(a64.addsub_rr(true,0,false,rdx,rdx,x,0,0))
+self.word(a64.addsub_rr(true,0,false,q,q,x,0,0))
 }
 if s>0{
-self.word(a64.bfm(true,0,rdx,rdx,s,63))
+self.word(a64.bfm(true,0,q,q,s,63))
 }
-// add rdx, rdx, rdx, lsr #63
-self.word(a64.addsub_rr(true,0,false,rdx,rdx,rdx,1,63))
+if not pos{
+// add q, q, q, lsr #63
+self.word(a64.addsub_rr(true,0,false,q,q,q,1,63))
+}
 }
 // `dst -= src * v`; clobbers rax and the flags.
 pub fn sub_product(mut self,dst:Int,src:Int,v:Int){
@@ -1673,6 +1753,10 @@ return
 }
 let code=if op==SSE_ADD{2}else if op==SSE_SUB{3}else if op==SSE_MUL{0}else{1}
 self.word(a64.farith(true,code,a64.fpr(dst),a64.fpr(a),a64.fpr(b)))
+}
+/// AArch64 only: the double `a` rounded to a whole number (`mode` as `a64.frint`).
+pub fn arm_round(mut self,mode:Int,dst:Int,a:Int){
+self.word(a64.frint(true,mode,a64.fpr(dst),a64.fpr(a)))
 }
 // AArch64 only: `dst = a op b` of scalar singles, in one three-operand instruction (add, sub, mul, div).
 pub fn sse_ss3(mut self,op:Int,dst:Int,a:Int,b:Int){
@@ -3615,13 +3699,16 @@ SImm(_)=>self.arm_source(d,-1)
 }
 if op==ALU_ADD or op==ALU_SUB or op==ALU_CMP{
 let sub=if op!=ALU_ADD{1}else{0}
+let sets=op==ALU_CMP or not self.noflags
+if sets{
 self.flags=if op==ALU_ADD{FL_ADD}else{FL_SUB}
+}
 match y{
-SReg(r)=>self.word(a64.addsub_rr(w,sub,true,rd,n,r,0,0))
+SReg(r)=>self.word(a64.addsub_rr(w,sub,sets,rd,n,r,0,0))
 SImm(v)=>{
 match arith_imm(v){
 some(f)=>{
-self.word(a64.addsub_ri(w,sub,true,rd,n,f.0,f.1))
+self.word(a64.addsub_ri(w,sub,sets,rd,n,f.0,f.1))
 return
 }
 none=>{}
@@ -3629,17 +3716,17 @@ none=>{}
 // The opposite operation of the negated immediate sets the same carry.
 match arith_imm(-v){
 some(f)=>{
-self.word(a64.addsub_ri(w,1-sub,true,rd,n,f.0,f.1))
+self.word(a64.addsub_ri(w,1-sub,sets,rd,n,f.0,f.1))
 return
 }
 none=>{}
 }
 let k=self.arm_imm(a64.T3,v)
-self.word(a64.addsub_rr(w,sub,true,rd,n,k,0,0))
+self.word(a64.addsub_rr(w,sub,sets,rd,n,k,0,0))
 }
 }
 }else if op==ALU_AND or op==ALU_OR or op==ALU_XOR{
-let opc=if op==ALU_AND{3}else if op==ALU_OR{1}else{2}
+let opc=if op==ALU_AND{if self.noflags{0}else{3}}else if op==ALU_OR{1}else{2}
 match y{
 SImm(v)=>{
 match a64.bitmask(v,w){
@@ -3651,6 +3738,9 @@ self.word(a64.logic_rr(w,opc,false,d,n,k,0,0))
 }
 }
 SReg(r)=>self.word(a64.logic_rr(w,opc,false,d,n,r,0,0))
+}
+if self.noflags{
+return
 }
 // `orr` and `eor` set no flags: test the result.
 if op!=ALU_AND{
@@ -3817,6 +3907,11 @@ fn arm_cmov(mut self,c:Int,size:Size,dst:Int,src:Int){
 let d=a64.gpr(dst)
 let cond=self.arm_cond(c)
 self.word(a64.csel(wide(size),false,d,a64.gpr(src),d,cond))
+}
+/// AArch64: `dst = c ? src : 0`.
+pub fn arm_keep(mut self,c:Int,dst:Int,src:Int){
+let cond=self.arm_cond(c)
+self.word(a64.csel(true,false,a64.gpr(dst),a64.gpr(src),a64.ZR,cond))
 }
 fn arm_cbz(mut self,r:Int,zero:Bool,l:Int){
 self.arm_sp_regs([r])
@@ -4064,12 +4159,17 @@ a64.ldst_imm(0,true,opc,t,b,0)
 self.word(w)
 }
 fn arm_vop(mut self,op:Vop,p:Pk,dst:Int,src:Int){
+self.vop3(op,p,dst,dst,src)
+}
+/// AArch64 only: `dst = first op src`, one instruction (three for `VMin` and `VMax`).
+pub fn vop3(mut self,op:Vop,p:Pk,dst:Int,first:Int,src:Int){
 let d=a64.fpr(dst)
+let a=a64.fpr(first)
 let s=a64.fpr(src)
 let size=a64.simd_size(pk_bits(p))<<22
 let sz=if p==Pk.PkPd{1<<22}else{0}
 let fl=pk_float(p)
-let w=|base:Int|a64.simd3(base,d,d,s)
+let w=|base:Int|a64.simd3(base,d,a,s)
 let word=match op{
 VAdd=>if fl{w(1310774272|sz)}else{w(1310753792|size)}
 VSub=>if fl{w(1319162880|sz)}else{w(1847624704|size)}
@@ -4080,17 +4180,17 @@ VDiv=>w(1847655424|sz)
 VAnd=>w(1310727168)
 VOr=>w(1319115776)
 VXor=>w(1847598080)
-VAndNot=>a64.simd3(1314921472,d,s,d)
+VAndNot=>a64.simd3(1314921472,d,s,a)
 VEq=>w(1847626752|size)
 VGt=>w(1310733312|size)
 VMaxU=>w(1847616512)
 _=>{
 // As on x86-64: `dst` where it is less (greater), else `src` (also when either is NaN).
 let ft=a64.FT
-let n=if op==Vop.VMin{s}else{d}
-let m=if op==Vop.VMin{d}else{s}
+let n=if op==Vop.VMin{s}else{a}
+let m=if op==Vop.VMin{a}else{s}
 self.word(a64.simd3(1856037888|sz,ft,n,m))
-self.word(a64.simd3(1851792384,ft,d,s))
+self.word(a64.simd3(1851792384,ft,a,s))
 a64.simd3(1319115776,d,ft,ft)
 }
 }
