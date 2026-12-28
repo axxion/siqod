@@ -108,6 +108,21 @@ fn the_body_is_the_whole_code_and_its_address_is_its_first_instruction() {
     }
 }
 
+/// Without the optimizer the code is the same: the text of an `asm` is a value of its own there, which is no instruction.
+#[test]
+fn a_naked_function_is_the_same_code_without_the_optimizer() {
+    let bodies = [("asm(\"mov rax, rdi; ret\")", &[0x48, 0x89, 0xF8, 0xC3][..]), ("x86.swapgs()\nasm(\"mov rax, rcx\")\nx86.cli()\nasm(\"sysretq\")", &[0x0F, 0x01, 0xF8, 0x48, 0x89, 0xC8, 0xFA, 0x48, 0x0F, 0x07])];
+    for target in ["freestanding", "uefi-x86_64"] {
+        for (body, code) in bodies {
+            let img = common::build_target_with("t.sq", &program(body), target, &["--no-opt"]).unwrap().unwrap_or_else(|e| panic!("{target}: {e:?}"));
+            let at = (0..img.len()).step_by(16).find(|&i| img[i..].starts_with(code)).unwrap_or_else(|| panic!("{target}: `{body}` is not there"));
+            assert_eq!(&img[at + code.len()..at + code.len() + 3], &[0xCC, 0xCC, 0xCC], "{target}: bytes after the last instruction");
+        }
+        let called = program("asm(\"mov rax, 1; call helper; ud2\")");
+        assert!(common::build_target_with("t.sq", &called, target, &["--no-opt"]).unwrap().is_ok(), "{target}: a call");
+    }
+}
+
 #[test]
 fn call_and_jmp_name_a_function_of_the_program_and_it_is_kept_in_the_image() {
     for (op, byte) in [("call", 0xE8u8), ("jmp", 0xE9u8)] {

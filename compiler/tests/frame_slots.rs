@@ -86,7 +86,7 @@ fn frames_larger_than_the_guard_of_the_stack() {
 }
 
 /// The C memory of a struct that a call passes by value, or gets back, is touched page by page as a frame is, on both sides of the call: a struct larger than the guard of the
-/// stack works, on a thread too, and a recursion through such calls ends as `stack overflow` on Windows.
+/// stack works, on a thread too, and a recursion through such calls ends as `stack overflow`, whatever the size of the struct is against the guard.
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn structs_by_value_larger_than_the_guard_of_the_stack() {
@@ -98,10 +98,12 @@ fn structs_by_value_larger_than_the_guard_of_the_stack() {
         cases.push((words, "again(3)", true));
         cases.push((words, "task.spawn_thread(|| again(3)).join()", true));
     }
-    // (The handler of a fault elsewhere calls one that is more than 64 KiB below the stack pointer an invalid access, and its trace may not finish from the C entry.)
-    if cfg!(windows) {
-        cases.push((9000, "again(1099511627776)", false));
-        cases.push((9000, "task.spawn_thread(|| again(1099511627776)).join()", false));
+    // (The handler of macOS calls a fault that is more than 64 KiB below the stack pointer an invalid access.)
+    if !cfg!(target_os = "macos") {
+        for words in [300, 2000, 9000] {
+            cases.push((words, "again(1099511627776)", false));
+            cases.push((words, "task.spawn_thread(|| again(1099511627776)).join()", false));
+        }
     }
     common::parallel(&cases, |(words, main, ends)| {
         let exe = common::build_exe("byvalue", &program(*words, main), &[]).unwrap_or_else(|e| panic!("{words} {main}: {e}"));
@@ -113,4 +115,17 @@ fn structs_by_value_larger_than_the_guard_of_the_stack() {
         }
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     });
+}
+
+/// A bad access is not called an overflow, however the address is to the stack: one near zero, and one far below the stack of the program, with pages between the two that are not there.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+fn an_access_far_below_the_stack_is_not_an_overflow() {
+    for call in ["peek(16)", "peek(at)", "task.spawn_thread(|| peek(16)).join()", "task.spawn_thread(|| peek(at)).join()"] {
+        let src = format!("use std.fs\nuse std.task\n\nfn peek(at: Int) -> U64 {{\n    unsafe {{\n        let p: Ptr[U64] = Ptr.from_addr(at.to[U64]())\n        p.read()\n    }}\n}}\n\nfn hex(s: Str) -> Int {{\n    var n = 0\n    for b in s.bytes() {{\n        let d = b.to[Int]()\n        n = n * 16 + (if d > 96 {{ d - 87 }} else {{ d - 48 }})\n    }}\n    n\n}}\n\nfn main() {{\n    let line = fs.read_text(\"/proc/self/maps\").unwrap().lines().filter(|l| l.ends_with(\"[stack]\"))[0]\n    let low = hex(line.split(\"-\")[0])\n    let at = low - 67108864\n    if at < 0 {{\n        return\n    }}\n    print(\"start\")\n    print({call})\n}}\n");
+        let exe = common::build_exe("wild", &src, &[]).unwrap_or_else(|e| panic!("{call}: {e}"));
+        let o = common::run_limited(std::process::Command::new(&exe), 60);
+        assert!(o.status == 101 && o.stderr.starts_with("error: invalid memory access\n  in peek at wild.sq:"), "{call}: {} {}", o.status, o.stderr);
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
 }

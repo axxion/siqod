@@ -4943,7 +4943,9 @@ a.bind(no_stack)
 a.lea(RDI,x64.Mem.MLabel(oom))
 a.call(rt.fatal)
 // handler(rdi: signal, rsi: siginfo, rdx: ucontext): a fault within 64 KiB of the faulting
-// code's stack pointer is a stack overflow. The trace starts at the faulting instruction and
+// code's stack pointer is a stack overflow, and so is one farther below it with nothing but readable
+// pages between the two: a larger frame or area is touched page by page from above, and the first page that
+// fails is the one under the stack. The trace starts at the faulting instruction and
 // stack pointer (rip and rsp of the saved registers, at 168 and 160; on AArch64 the kernel calls the handler
 // on `sp`, and the machine context at 176 has x28 at 408 and pc at 440).
 a.align(16,0xCC)
@@ -4962,10 +4964,27 @@ a.load(B64,R12,x64.mem_base(RDX,160))
 a.load(B64,R14,x64.mem_base(RDX,168))
 }
 a.mov_rr(B64,RAX,R12)
-a.alu_rm(x64.ALU_SUB,B64,RAX,x64.mem_base(RSI,16))
+a.load(B64,R13,x64.mem_base(RSI,16))
+a.alu_rr(x64.ALU_SUB,B64,RAX,R13)
 a.alu_ri(x64.ALU_ADD,B64,RAX,1<<16)
 a.alu_ri(x64.ALU_CMP,B64,RAX,2<<16)
+let over=a.new_label()
+a.jcc(x64.CC_B,over)
+// (Above the stack pointer the subtraction has wrapped. AArch64 kernels have pages of up to 64 KiB.)
+a.alu_ri(x64.ALU_CMP,B64,RAX,1<<30)
 a.jcc(x64.CC_AE,other)
+let page=if a.arm{1<<16}else{4096}
+a.mov_rr(B64,RBX,R13)
+a.alu_ri(x64.ALU_AND,B64,RBX,-page)
+a.alu_ri(x64.ALU_ADD,B64,RBX,page)
+let between=a.new_label()
+a.bind(between)
+a.alu_rr(x64.ALU_CMP,B64,RBX,R12)
+a.jcc(x64.CC_A,over)
+linux_unreadable(mut a,RBX,other)
+a.alu_ri(x64.ALU_ADD,B64,RBX,4096)
+a.jmp(between)
+a.bind(over)
 a.lea(RDI,x64.Mem.MLabel(overflow))
 a.jmp(crash)
 a.bind(other)
@@ -4986,6 +5005,18 @@ fn arm64_calls()->List[(Int,Int)]{
 // setsockopt, getsockopt, exit, sigaltstack, futex, sched_getaffinity, getdents64, clock_gettime, exit_group,
 // accept4, getrandom, pread64, pwrite64, ftruncate, fchmod, fcntl (the byte-range locks of std.fs; the layout of its `struct flock` is the same), and perf_event_open (std.perf)
 [(0,63),(1,64),(3,57),(5,80),(9,222),(10,226),(11,215),(13,134),(24,124),(25,216),(17,67),(18,68),(35,101),(41,198),(42,203),(44,206),(45,207),(48,210),(49,200),(50,201),(51,204),(52,205),(54,208),(55,209),(60,93),(72,25),(74,82),(75,83),(77,46),(91,52),(131,132),(202,98),(204,123),(217,61),(228,113),(231,94),(288,242),(318,278),(298,241)]
+}
+// Jump to `bad` when nothing can be read at the address in `at`: `rt_sigaction` of the signal 0, which does not exist, reads the action there (EFAULT) before it
+// refuses the signal (EINVAL), and changes nothing. Uses rax, rcx, rdx, rsi, rdi, r10 and r11.
+fn linux_unreadable(mut a:x64.Asm,at:Int,bad:Int){
+a.mov_rr(B64,RSI,at)
+a.mov_ri(RDI,0)
+a.mov_ri(RDX,0)
+a.mov_ri(R10,8)
+a.mov_ri(RAX,SYS_RT_SIGACTION)
+a.syscall()
+a.alu_ri(x64.ALU_CMP,B64,RAX,-14)
+a.jcc(x64.CC_E,bad)
 }
 const AT_FDCWD=-100
 /// The shim of `linux-arm64`: the x86-64 Linux system call in rax (arguments rdi, rsi, rdx, r10, r8, r9) as the
@@ -5260,7 +5291,7 @@ log_write(mut a,2,R10,log)
 log_write(mut a,2,RBX,log)
 a.lea(R10,x64.Mem.MLabel(newline))
 log_write(mut a,2,R10,log)
-emit_trace(mut a,rt,mut strings,newline,false,threads,-1,log,-1)
+emit_trace(mut a,rt,mut strings,newline,false,threads,-1,log,-1,count_heap)
 if sim{
 a.call(rt.sim_report)
 }
@@ -5822,7 +5853,7 @@ console_write(mut a,sink_err,R10)
 console_write(mut a,sink_err,RBX)
 a.lea(R10,x64.Mem.MLabel(newline))
 console_write(mut a,sink_err,R10)
-emit_trace(mut a,rt,mut strings,newline,false,false,sink_err,-1,-1)
+emit_trace(mut a,rt,mut strings,newline,false,false,sink_err,-1,-1,false)
 a.mov_rr(B64,RAX,RBP)
 a.jmp(leave)
 if not rv{
@@ -7494,7 +7525,7 @@ a.store(B64,x64.mem_base(RSP,144),RAX)
 // The file and the line of the same frame, at [rsp+176] and [rsp+184] (empty and 0 where the walk finds none).
 a.store(B64,x64.mem_base(RSP,176),RAX)
 a.store_imm(B64,x64.mem_base(RSP,184),0)
-emit_trace(mut a,rt,mut strings,newline,windows,false,-1,-1,144)
+emit_trace(mut a,rt,mut strings,newline,windows,false,-1,-1,144,false)
 {
 let keep=a.new_label()
 a.load(B64,RAX,x64.mem_base(RSP,160))
@@ -7574,7 +7605,9 @@ const TRACE_ROOM=TRACE_OUT+TRACE_ROOTS*16
 // memory), is taken like the faulting instruction of a crash.
 // `capture` (9.350, -1 for a trace that is written): the frame offset where the name of the first
 // function is kept, and nothing is written.
-fn emit_trace(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,windows:Bool,threads:Bool,console:Int,log:Int,capture:Int){
+// `linux`: the system calls are those of Linux. After a stack overflow the stack pointer may be in the guard or in pages that are not there (an area was taken and
+// not written yet): the search starts at the first page above it that can be read, and goes on until it finds a call.
+fn emit_trace(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,windows:Bool,threads:Bool,console:Int,log:Int,capture:Int,linux:Bool){
 let inn=str_label(mut a,mut strings,"  in ")
 let at=str_label(mut a,mut strings," at ")
 let colon=str_label(mut a,mut strings,":")
@@ -7585,6 +7618,7 @@ let rep_many=str_label(mut a,mut strings," frames repeat)")
 let find=a.new_label()
 let find_off=a.new_label()
 let scan=a.new_label()
+let search=a.new_label()
 let walk=a.new_label()
 let done=a.new_label()
 let frame=a.new_label()
@@ -7723,6 +7757,20 @@ a.mov_ri(RAX,0)
 a.jmp(frame)
 a.bind(unknown)
 a.mov_ri(R15,64)
+a.bind(search)
+if linux{
+let up=a.new_label()
+a.lea(RAX,x64.mem_base(R12,8))
+a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_base(RSP,56))
+a.jcc(x64.CC_A,scan)
+linux_unreadable(mut a,R12,up)
+a.jmp(scan)
+a.bind(up)
+a.alu_ri(x64.ALU_AND,B64,R12,-4096)
+a.alu_ri(x64.ALU_ADD,B64,R12,4096)
+a.mov_ri(R15,SLOT/8)
+a.jmp(search)
+}
 a.bind(scan)
 a.call(find)
 a.test_rr(B64,RAX,RAX)
@@ -7875,14 +7923,19 @@ a.jmp(try_spawn)
 a.bind(crashed)
 a.load(B32,RAX,x64.mem_base(RBX,4))
 a.alu_rr(x64.ALU_ADD,B64,R12,RAX)
+let not_there=a.new_label()
+if linux{
+linux_unreadable(mut a,R12,not_there)
+}
 a.call(find)
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_NE,walk)
+a.bind(not_there)
 a.load(B32,RAX,x64.mem_base(RBX,4))
 a.alu_rr(x64.ALU_SUB,B64,R12,RAX)
 a.shift_ri(x64.SH_SHR,B64,RAX,3)
 a.lea(R15,x64.mem_base(RAX,33))
-a.jmp(scan)
+a.jmp(search)
 // Append the running task's spawn site (if any) once the stack walk ends at the scheduler.
 a.bind(try_spawn)
 if capture>=0{
@@ -8515,7 +8568,7 @@ write_str(mut a,RAX,-1)
 write_str(mut a,RDI,-1)
 a.lea(RAX,x64.Mem.MLabel(newline))
 write_str(mut a,RAX,-1)
-emit_trace(mut a,rt,mut strings,newline,true,opts.threads,-1,-1,-1)
+emit_trace(mut a,rt,mut strings,newline,true,opts.threads,-1,-1,-1,false)
 if opts.sim{
 a.call(rt.sim_report)
 }

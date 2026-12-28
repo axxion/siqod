@@ -281,6 +281,33 @@ fn native_code_with_flat_lists_prints_the_same() {
     }
 }
 
+/// An element that is made where a flat list takes it is built out of line, in an area below the frame, when the list is shared or full (`codegen.fused_slow`). The rows have more words
+/// than the mask of the texts of a row has bits, and the largest area is larger than what a function may take without touching the pages.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn a_long_row_is_put_into_a_shared_or_full_list() {
+    for words in [6usize, 600, 4200] {
+        let fields: String = (0..words).map(|i| format!("    f{i}: Int\n")).collect();
+        let values: Vec<String> = (0..words).map(|i| format!("f{i}: k + {i}")).collect();
+        let (row, last) = (values.join(", "), words - 1);
+        let src = format!("struct Row {{\n{fields}}}\n\nfn main() {{\n    var xs: List[Row] = []\n    for k in 0..9 {{\n        xs.push(Row {{ {row} }})\n    }}\n    let old = xs\n    for k in 20..23 {{\n        xs.set(k - 20, Row {{ {row} }})\n    }}\n    var ys: List[Row] = []\n    for i in 0..9 {{\n        ys.push(xs[8 - i])\n    }}\n    print(\"{{old[1].f{last}}} {{xs[1].f{last}}} {{xs[8].f0}} {{ys[7].f{last}}} {{ys[0].f1}} {{ys.len()}}\")\n}}\n");
+        let want = format!("{} {} 8 {} 9 9\n", words, words + 20, words + 20);
+        assert_eq!(interp("long", &src, &[]), want, "{words} words");
+        for flags in [vec!["--flat-lists", "--check-leaks", "--verify"], vec!["--flat-lists", "--no-opt", "--check-leaks"]] {
+            let exe = common::build_exe("long", &src, &flags).unwrap_or_else(|e| panic!("{words} {flags:?}: {e}"));
+            // `sub rsp, 32 + 8 * words`: the area is taken for the push, the store and the row that is copied.
+            if cfg!(target_arch = "x86_64") && words > 6 && flags.len() == 3 && !flags.contains(&"--no-opt") {
+                let area = [&[0x48, 0x81, 0xEC][..], &(32 + 8 * words as u32).to_le_bytes()].concat();
+                let taken = std::fs::read(&exe).unwrap().windows(area.len()).filter(|w| *w == area).count();
+                assert_eq!(taken, 3, "{words}: the areas for a row");
+            }
+            let out = common::run_exe(&exe, &[]);
+            assert_eq!((out.status.code(), lf(&String::from_utf8_lossy(&out.stdout)), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), want.clone(), ""), "{words} {flags:?}");
+            let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        }
+    }
+}
+
 /// `!noalloc` counts what a flat layout builds: a whole element read of a list of structs allocates an object with `--flat-lists`, so
 /// a function that reads one and is `!noalloc` is refused (`E0511`) there and accepted without the flag (the optimizer leaves no object when
 /// the element is only read field by field: `first_x` passes in both, and `mid`, where two elements meet in a variable, since S1c).

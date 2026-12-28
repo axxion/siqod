@@ -215,3 +215,27 @@ fn an_interrupt_handler_takes_no_parameters_on_riscv64() {
     let errs = common::build_target("t.sq", &frame, "freestanding-riscv64", false).unwrap().unwrap_err();
     assert!(errs[0].contains("E0529") && errs[0].contains("no parameters"), "{errs:?}");
 }
+
+/// The guard under the stack of the image is one region of a fixed size, so a function that could step over it is refused (E0481): what a call takes for its arguments counts with the frame.
+/// Here the frame alone would do: 129,000 numbers that are alive together, and a call with 4,000 arguments on the stack. A stack slot for each of so many values is the only way to a frame of
+/// this size, and the compiler takes time that grows with their square (more than half an hour), so the limit of the tests must go up too:
+/// `SIQ_TEST_LIMIT=7200 cargo test --release --test freestanding_riscv64 -- --ignored`.
+#[test]
+#[ignore = "slow"]
+fn the_arguments_of_a_call_count_with_the_frame_against_the_guard() {
+    const REFUSED_FROM: usize = (1 << 20) - 4096;
+    let (values, stack_args) = (129_000, 4_000);
+    let count = stack_args + 6;
+    let params: Vec<String> = (0..count).map(|i| format!("p{i}: Int")).collect();
+    let src = format!(
+        "fn many({}) -> Int {{\n    if p0 > 5 {{\n        return p1\n    }}\n    p{}\n}}\nfn wide(k: Int) -> Int {{\n    let xs = [{}]\n    many({}) + xs[k]\n}}\nfn main() {{\n    print(wide(3))\n}}\n",
+        params.join(", "),
+        count - 1,
+        vec!["k & 7"; values].join(", "),
+        vec!["k"; count].join(", ")
+    );
+    let errors = common::build_target_with("t.sq", &src, "freestanding-riscv64", &["--no-opt"]).expect("it checks").expect_err("it is refused");
+    let text = errors.join("\n");
+    let bytes: usize = text.split("error[E0481]: `wide` needs a stack frame of ").nth(1).and_then(|t| t.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"));
+    assert!(bytes >= REFUSED_FROM && bytes - 8 * stack_args < REFUSED_FROM, "{bytes}: the frame alone, or no reason to refuse");
+}

@@ -156,15 +156,17 @@ fn a_stack_overflow_traps_and_writes_nothing_below_the_stack() {
 fn what_a_call_takes_of_the_stack_is_checked() {
     let head = "use std.x86\n@layout(c)\nstruct Big {\na: Array[U64, 300]\n}\nextern \"c\" {\n@fnptr\nfn give(f: Ptr[U8], s: Big) -> U64\n@fnptr\nfn get(f: Ptr[U8]) -> Big\n}\n@naked\nfn same() !ring0 !unsafe !noalloc !nopanic {\nunsafe {\nasm(\"mov rax, rdi; ret\")\n}\n}\n";
     for (name, call) in [("an argument", "give(Ptr.from_addr(x86.fn_addr(same)), Big { a: Array.fill(0x1122334455667788) })"), ("a result", "get(Ptr.from_addr(x86.fn_addr(same))).a[0]")] {
-        let program = |n: u64| {
-            let src = format!("{head}fn down(n: Int) -> Int !ring0 !unsafe !ffi {{\nlet k = unsafe {{ {call} }}\nif n == 0 {{ 0 }} else {{ 1 + down(n - 1) + (k & 0).to[Int]() }}\n}}\n@arena(67108864)\nfn main() !ring0 !unsafe !ffi {{\nunsafe {{\nio.print(\"{{x86.stack_limit()}}\")\nio.print(\"{{down({n})}}\")\n}}\n}}\n");
-            build(&src, false)
-        };
-        let (status, out) = boot_then(&program(50), |t| nothing_below(name, t, 512));
-        assert_eq!((status, out.lines().nth(1)), (0, Some("50")), "{name}: {out}");
-        let (status, out) = boot_then(&program(1 << 40), |t| nothing_below(name, t, 512));
-        assert_eq!(status, 101, "{name}: {out}");
-        assert!(out.contains("\nerror: stack overflow: recursion too deep for the stack of the image\n  in down at t.sq:") && out.contains("  in main at t.sq:"), "{name}: {out}");
+        for flags in [&[][..], &["--no-opt"]] {
+            let program = |n: u64| {
+                let src = format!("{head}fn down(n: Int) -> Int !ring0 !unsafe !ffi {{\nlet k = unsafe {{ {call} }}\nif n == 0 {{ 0 }} else {{ 1 + down(n - 1) + (k & 0).to[Int]() }}\n}}\n@arena(67108864)\nfn main() !ring0 !unsafe !ffi {{\nunsafe {{\nio.print(\"{{x86.stack_limit()}}\")\nio.print(\"{{down({n})}}\")\n}}\n}}\n");
+                common::build_target_with("t.sq", &src, "freestanding", flags).unwrap().unwrap_or_else(|e| panic!("{name} {flags:?}: {e:?}"))
+            };
+            let (status, out) = boot_then(&program(50), |t| nothing_below(name, t, 512));
+            assert_eq!((status, out.lines().nth(1)), (0, Some("50")), "{name}: {out}");
+            let (status, out) = boot_then(&program(1 << 40), |t| nothing_below(name, t, 512));
+            assert_eq!(status, 101, "{name}: {out}");
+            assert!(out.contains("\nerror: stack overflow: recursion too deep for the stack of the image\n  in down at t.sq:") && out.contains("  in main at t.sq:"), "{name}: {out}");
+        }
     }
 }
 

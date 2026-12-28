@@ -249,12 +249,16 @@ fn crashes_end_with_a_message_and_a_trace() {
         eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64");
         return;
     };
-    let cases = [
+    // A recursion through C entries that takes the memory of a struct in areas below the frame, smaller and larger than the guard of the stack.
+    let by_value = |words: usize, main: &str| format!("use std.task\n@layout(c)\nstruct Big {{\n    a: Array[U64, {words}]\n}}\nextern \"c\" {{\n    @fnptr\n    fn turn(f: Ptr[U8], b: Big) -> Big\n}}\n@export(c)\nfn next(b: Big) -> Big {{\n    Big {{ a: Array.fill(again(b.a[0]) + 1) }}\n}}\nfn again(n: U64) -> U64 {{\n    unsafe {{ turn(Ptr.from_addr(Ptr.of(next).addr()), Big {{ a: Array.fill(n) }}).a[7] }}\n}}\nfn main() {{\n    print({main})\n}}\n");
+    let areas: Vec<String> = [300, 2000, 9000].iter().flat_map(|w| [by_value(*w, "again(1)"), by_value(*w, "task.spawn_thread(|| again(1)).join()")]).collect();
+    let mut cases = vec![
         ("fn depth(n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + depth(n - 1) }\n}\npub fn main() {\n    let _x = depth(100000000)\n}\n", "error: stack overflow: recursion too deep", "  in depth"),
         ("use std.io\nfn peek(n: Int) -> Int !io !unsafe {\n    if n > 0 {\n        return peek(n - 1) + 1\n    }\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(16)\n        p.read()\n    }\n}\npub fn main() !io !unsafe {\n    io.print(\"{peek(3)}\")\n}\n", "error: invalid memory access", "  in peek at c.sq:8"),
         // 2^45 words: more than the 48-bit address space.
         ("use std.io\npub fn main() !io {\n    let xs: List[Int] = List.with_capacity(1 << 45)\n    io.print(\"{xs.len()}\")\n}\n", "error: out of memory", ""),
     ];
+    cases.extend(areas.iter().map(|s| (s.as_str(), "error: stack overflow: recursion too deep", "")));
     let dir = common::tmp_base().join(format!("siqod-arm64-crash-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (i, (text, want, frame)) in cases.iter().enumerate() {
