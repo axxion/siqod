@@ -1826,3 +1826,33 @@ fn a_ceiling_holds_the_blocks_of_a_dependency_that_run() {
         }
     }
 }
+
+/// The methods of a trait that is not `pub` belong to its module (E0211), whatever type has them; its own module calls them, and a function that is `pub` hands them on.
+#[test]
+fn the_methods_of_a_private_trait_are_private_to_its_module() {
+    let lib = |vis: &str| {
+        format!("pub struct P {{\n    pub n: Int\n}}\n\n{vis}trait Poke {{\n    fn poke(self) -> Int\n\n    fn dflt(self) -> Int {{\n        7\n    }}\n\n    fn make() -> Int\n}}\n\nimpl Poke for P {{\n    fn poke(self) -> Int {{\n        self.n\n    }}\n\n    fn make() -> Int {{\n        3\n    }}\n}}\n\nimpl Poke for Int {{\n    fn poke(self) -> Int {{\n        self\n    }}\n\n    fn make() -> Int {{\n        4\n    }}\n}}\n\nfn twice[T: Poke](x: T) -> Int {{\n    x.poke() + x.dflt()\n}}\n\npub fn mk() -> P {{\n    P {{ n: 1 }}\n}}\n\npub fn total() -> Int {{\n    twice(mk()) + 5.poke() + P.make()\n}}\n")
+    };
+    let deps = "greet = { path = \"../libs/greet\", version = \"1.4\" }";
+    for call in ["greet.mk().poke()", "5.poke()", "greet.mk().dflt()", "greet.P.make()", "greet.mk().poke"] {
+        for vis in ["", "pub "] {
+            let app = format!("use greet\nfn main() {{\n    print({call})\n}}\n");
+            let pkg = with_dep("private-trait", deps, &app, &lib(vis), "");
+            let out = siq(&pkg, &["check"]);
+            let err = text(&out.stderr);
+            assert_eq!(out.status.success(), vis == "pub ", "{vis}{call}: {err}");
+            assert!(vis == "pub " || err.contains("E0211") && err.contains("a method of the trait"), "{call}: {err}");
+            let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+        }
+    }
+    let app = "use greet\nfn main() {\n    print(greet.total())\n}\n";
+    let pkg = with_dep("private-trait-own", deps, app, &lib(""), "");
+    let out = siq(&pkg, &["run"]);
+    assert_eq!(text(&out.stdout), "16\n", "{}", text(&out.stderr));
+    // Another module of the same package is another module too, as it is for a method of an `impl` without a trait.
+    std::fs::write(pkg.join("src/m.sq"), lib("")).unwrap();
+    std::fs::write(pkg.join("src/main.sq"), "use pkg.m\nfn main() {\n    print(m.mk().poke())\n}\n").unwrap();
+    let err = text(&siq(&pkg, &["check"]).stderr);
+    assert!(err.contains("E0211"), "{err}");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
