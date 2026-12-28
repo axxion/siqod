@@ -252,6 +252,20 @@ fn allocs_per_op(name: &str, src: &str) -> Result<f64, String> {
     }
 }
 
+/// The figures the two tables below rest on are of the block alone. A body that takes longer than a batch is measured one iteration a
+/// batch, so anything the harness allocates between its batches (a reading of the processor's counters, the lists of its results) would
+/// be a figure of the block here: a stalled machine brought the batch of a quick body down to a few iterations in the same way, and the
+/// rows of the tables then changed from run to run.
+#[test]
+fn what_the_harness_allocates_is_not_counted() {
+    let busy = "    for i in 0..3000000 {\n        x = bench.black_box(x.wrap_add(i))\n    }\n    bench.black_box(x)\n";
+    for (name, setup, own) in [("nothing", "", 0.0), ("one buffer", "    let a: Buf[Float] = Buf.new(8)\n    bench.black_box(a.len())\n", 1.0)] {
+        let src = format!("bench \"k\" {{\n{setup}    var x = bench.black_box(1)\n{busy}}}\n");
+        let got = allocs_per_op(name, &src).unwrap();
+        assert!((got - own).abs() < 0.01, "{name}: {got} allocs/op where the block makes {own}");
+    }
+}
+
 #[test]
 fn what_the_check_accepts_costs_nothing_and_what_it_refuses_allocates() {
     let cases = table();
