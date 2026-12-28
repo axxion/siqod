@@ -86,6 +86,7 @@ fn table() -> Vec<(&'static str, Want)> {
         ("texc_mips_bc5", Traps("error: assertion failed: texc.mips: more levels than a chain of this size has")),
         ("texc_mips_bc7", Traps("error: requires #1 of `texc.mips_bc7` failed")),
         ("texc_ok", Prints("8 2 16")),
+        ("damage_tile", Prints("1")),
         ("row_at_long", Prints("true")),
         ("row_at_same", Prints("0 true")),
         ("frames", Traps("error: web_fake: 2147483648 frames pass the page's time limit")),
