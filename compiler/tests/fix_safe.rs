@@ -430,6 +430,7 @@ fn nothing_is_concluded_from_what_could_not_be_resolved() {
         ("name", "pub fn f() -> Int !rand {\n  nothere()\n}\nfn main() {\n  print(\"{f()}\")\n}\n", &["E0200"]),
         ("through", "fn h() -> Int {\n  nothere()\n}\npub fn f() -> Int !rand {\n  h()\n}\nfn main() {\n  print(\"{f()}\")\n}\n", &["E0200"]),
         ("method", "pub fn f(x: Int) -> Int !rand {\n  x.nothere()\n}\nfn main() {\n  print(\"{f(1)}\")\n}\n", &["E0425"]),
+        ("comptime", "use std.rand\npub fn f() -> Int !rand {\n  comptime for _x in 0..3 {\n    let _a = rand.int(0, 5)\n  }\n  0\n}\nfn main() !rand !io {\n  print(\"{f()}\")\n}\n", &["E0443"]),
         // a type error and an effect error leave the calls known: the unused effect is still told
         ("types", "pub fn f() !net {\n  let n: Int = \"x\"\n  let _m = n\n}\nfn main() !net {\n  f()\n}\n", &["E0400", "W0006"]),
         ("effects", "pub fn f() !net {\n  print(\"x\")\n}\nfn main() {\n  f()\n}\n", &["E0440", "W0006"]),
