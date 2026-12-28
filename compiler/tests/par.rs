@@ -133,3 +133,72 @@ fn the_loops_give_the_same_lines_on_wasm() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every range helper over a range that an `Int` cannot count stops with its own message, not `integer overflow`; `hi <= lo` is an empty range however far apart the two
+/// are, and a short range at either end of `Int` gives what it says.
+#[test]
+fn a_range_longer_than_an_int_is_refused_and_a_reversed_one_is_empty() {
+    const SRC: &str = r#"use std.task
+fn run(which: Int, lo: Int, hi: Int) !async !stdio {
+    if which == 0 {
+        task.parallel_for(lo, hi, |_i| {})
+    } else if which == 1 {
+        task.parallel_for_chunked(lo, hi, 5, |_i| {})
+    } else if which == 2 {
+        print(task.parallel_map_range(lo, hi, |i| i))
+    } else if which == 3 {
+        print(task.parallel_map_range_chunked(lo, hi, 5, |i| i))
+    } else if which == 4 {
+        print(task.parallel_reduce_range(lo, hi, 0, |a, _i| a + 1, |a, b| a + b))
+    } else if which == 5 {
+        print(task.parallel_reduce_range_chunked(lo, hi, 5, 0, |a, _i| a + 1, |a, b| a + b))
+    } else if which == 6 {
+        print(task.parallel_find_first(lo, hi, |i| i == hi - 1).is_some())
+    } else {
+        print(task.parallel_find_first_chunked(lo, hi, 5, |i| i == hi - 1).is_some())
+    }
+}
+
+fn main() !async !env !stdio {
+    let which = args()[0].parse_int().unwrap()
+    let max = 9223372036854775807
+    let min = -9223372036854775807 - 1
+    if which < 8 {
+        run(which, min, max)
+    } else if which < 16 {
+        run(which - 8, -1, max)
+    } else {
+        for w in 0..8 {
+            run(w, max, min)
+            run(w, min, min + 3)
+            run(w, max - 3, max)
+        }
+        print("end")
+    }
+}
+"#;
+    let dir = common::program("t.sq", SRC);
+    let exe = dir.join(if cfg!(windows) { "t.exe" } else { "t" });
+    let o = common::siq_in(&dir, &["build", "t.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    // For `parallel_map_range` and its chunked form: the reversed range, three indexes at the bottom of `Int`, three at the top; then the counts and the finds.
+    let map = "[]\n[-9223372036854775808, -9223372036854775807, -9223372036854775806]\n[9223372036854775804, 9223372036854775805, 9223372036854775806]\n";
+    let want = format!("{map}{map}0\n3\n3\n0\n3\n3\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\nend\n");
+    let check = |status: i32, stdout: String, stderr: String, which: usize, what: &str| {
+        if which < 16 {
+            assert!(status == 101 && stderr.contains("task: the range has more indexes than an Int holds"), "{what}, case {which}: {status} {stdout}{stderr}");
+        } else {
+            assert_eq!((status, stdout.replace("\r\n", "\n").as_str(), stderr.as_str()), (0, want.as_str(), ""), "{what}");
+        }
+    };
+    common::parallel(&(0..17usize).collect::<Vec<_>>(), |&which| {
+        let n = which.to_string();
+        let o = common::siq_in(&dir, &["run", "t.sq", "--", &n]);
+        check(o.status, o.stdout, o.stderr, which, "interpreter");
+        for threads in ["1", "8"] {
+            let ran = common::output_within(Command::new(&exe).arg(&n).env("SIQ_THREADS", threads)).unwrap();
+            check(ran.status.code().unwrap_or(-1), common::text(&ran.stdout), String::from_utf8_lossy(&ran.stderr).into_owned(), which, threads);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
