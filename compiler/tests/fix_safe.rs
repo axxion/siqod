@@ -400,3 +400,49 @@ fn a_to_string_patch_with_a_receiver_on_several_lines_is_a_guess() {
     let f = common::siq_in(&dir, &["fix", "p.sq"]);
     assert_eq!(std::fs::read_to_string(dir.join("p.sq")).unwrap(), multi, "{}{}", f.stdout, f.stderr);
 }
+
+/// `siq fix` of a module of a package sees what `siq check` sees: an effect performed by a call into another module is not removed as unused.
+#[test]
+fn a_fix_of_a_module_keeps_the_effects_of_calls_into_the_package() {
+    let dir = common::scratch("fix-module-effects");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[caps]\nallow = [\"io\", \"rand\"]\n").unwrap();
+    std::fs::write(dir.join("src/x.sq"), "pub fn g() -> Int !rand {\n  rand.int(0, 5)\n}\n").unwrap();
+    let main = "use pkg.x\npub fn f() -> Int !rand {\n  x.g()\n}\nfn main() {\n  print(\"{f()}\")\n}\n";
+    std::fs::write(dir.join("src/main.sq"), main).unwrap();
+    for (from, file) in [("", "src/main.sq"), ("", "src/x.sq"), ("src", "main.sq")] {
+        let fixed = common::siq_in(&dir.join(from), &["fix", file]);
+        assert_eq!(fixed.status, i32::from(!from.is_empty()), "{file}: {}{}", fixed.stdout, fixed.stderr);
+        assert_eq!(std::fs::read_to_string(dir.join("src/main.sq")).unwrap(), main, "{file}");
+        let checked = common::siq_in(&dir, &["check", "--json"]);
+        assert!(checked.status == 0 && codes_of(&checked.stdout).is_empty(), "{file}: {}{}", checked.stdout, checked.stderr);
+    }
+}
+
+/// With a call that could not be resolved an effect is not known to be unused: no W0006, so no patch that removes it. And the names reached
+/// through an import that names no module are not reported after its E0212.
+#[test]
+fn nothing_is_concluded_from_what_could_not_be_resolved() {
+    let dir = common::scratch("fix-unresolved");
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("import", "use pkg.x\npub fn f() -> Int !rand {\n  x.g()\n}\nfn main() {\n  print(\"{f()}\")\n}\n", &["E0212"]),
+        ("literal", "use pkg.x\nfn main() {\n  let p = x.P { a: 1 }\n  let q = x.E.V { a: 2 }\n  match q {\n    x.E.V { a } => print(\"{a}\")\n    _ => print(\"{p.a}\")\n  }\n}\n", &["E0212"]),
+        ("name", "pub fn f() -> Int !rand {\n  nothere()\n}\nfn main() {\n  print(\"{f()}\")\n}\n", &["E0200"]),
+        ("through", "fn h() -> Int {\n  nothere()\n}\npub fn f() -> Int !rand {\n  h()\n}\nfn main() {\n  print(\"{f()}\")\n}\n", &["E0200"]),
+        // an effect error leaves the calls known: the unused effect is still told
+        ("effects", "pub fn f() !net {\n  print(\"x\")\n}\nfn main() {\n  f()\n}\n", &["E0440", "W0006"]),
+    ];
+    for (name, src, want) in cases {
+        let file = format!("{name}.sq");
+        std::fs::write(dir.join(&file), src).unwrap();
+        let checked = common::siq_in(&dir, &["check", "--json", &file]);
+        let mut codes = codes_of(&checked.stdout);
+        codes.sort();
+        assert_eq!(&codes, want, "{name}: {}", checked.stdout);
+        if !want.contains(&"W0006") {
+            let fixed = common::siq_in(&dir, &["fix", &file]);
+            assert!(fixed.status == 1 && fixed.stderr.contains("0 fixes applied, 1 error left"), "{name}: {}", fixed.stderr);
+            assert_eq!(std::fs::read_to_string(dir.join(&file)).unwrap(), *src, "{name}: `fix` changed the file");
+        }
+    }
+}
