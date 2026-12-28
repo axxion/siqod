@@ -9,6 +9,12 @@ mod common;
 
 use std::time::Instant;
 
+/// The status of `siq selfcheck-ct` says whether it found something: 1 with a finding, 0 with none (a `note:` is not one).
+fn assert_status(o: &common::Out) {
+    let found = o.stdout.lines().last().is_some_and(|l| !l.starts_with("0 findings, "));
+    assert_eq!(o.status, i32::from(found), "{}{}", o.stdout, o.stderr);
+}
+
 fn run(file: &str, extra: &[&str]) -> (Vec<String>, f64) {
     let path = common::root().join("compiler/tests/ct").join(file);
     let mut args = vec!["selfcheck-ct".to_string(), path.to_string_lossy().into_owned()];
@@ -17,7 +23,7 @@ fn run(file: &str, extra: &[&str]) -> (Vec<String>, f64) {
     let t = Instant::now();
     let o = common::siq_in(&common::root(), &refs);
     let secs = t.elapsed().as_secs_f64();
-    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert_status(&o);
     (o.stdout.lines().map(String::from).collect(), secs)
 }
 
@@ -106,6 +112,22 @@ fn every_seeded_mutant_is_reported_and_the_safe_forms_are_not() {
     assert!(lines.iter().all(|l| !l.starts_with("note:")), "a seed was lost:\n{text}");
 }
 
+/// A finding is status 1, no finding status 0, and a program that does not compile status 1 with its error: a script or CI step can ask the status alone.
+#[test]
+fn the_status_says_whether_there_is_a_finding() {
+    let path = common::root().join("compiler/tests/ct/mutants.sq").to_string_lossy().into_owned();
+    let status = |seed: &str| common::siq_in(&common::root(), &["selfcheck-ct", &path, "--only-seeds", "--seed", seed]);
+    let leak = status(&format!("{}:0", LEAKS[0].0));
+    assert_eq!(leak.status, 1, "{}{}", leak.stdout, leak.stderr);
+    let safe = status("select_mask:0");
+    assert_eq!(safe.status, 0, "{}{}", safe.stdout, safe.stderr);
+    assert!(safe.stdout.lines().last().is_some_and(|l| l.starts_with("0 findings, ")), "{}", safe.stdout);
+    let dir = common::program("t.sq", "fn main() {\n    nothing()\n}\n");
+    let broken = common::siq_in(&dir, &["selfcheck-ct", "t.sq"]);
+    assert_eq!(broken.status, 1, "{}{}", broken.stdout, broken.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A seed that is not in the program is a note, so that a check that sees nothing cannot pass for one that found nothing.
 #[test]
 fn a_seed_that_is_not_in_the_program_is_said() {
@@ -150,7 +172,7 @@ fn the_leaks_of_the_elliptic_curve_code_are_reported() {
         assert_eq!(crypto.matches(from).count(), 1, "the mutant `{from}` does not apply: the code changed");
         std::fs::write(dir.join("crypto.sq"), crypto.replace(from, to)).unwrap();
         let o = common::siq_in(&common::root(), &["selfcheck-ct", &prog.to_string_lossy(), "--std", &dir.to_string_lossy()]);
-        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
         assert!(o.stdout.lines().any(|l| l.starts_with(func)), "the leak `{to}` was not reported in {func}:\n{}", o.stdout);
     }
 }
@@ -195,6 +217,6 @@ fn a_division_in_the_mlkem_reduction_is_reported_by_the_default_seeds() {
     std::fs::write(dir.join("mlkem.sq"), src.replace(from, "fn div_q(x:Int)->Int{\nx/3329\n}")).unwrap();
     let prog = common::root().join("compiler/tests/ct/primitives.sq");
     let o = common::siq_in(&common::root(), &["selfcheck-ct", &prog.to_string_lossy(), "--std", &dir.to_string_lossy()]);
-    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.lines().any(|l| l.starts_with("mlkem.") && l.contains("a division or remainder with a tainted operand")), "{}", o.stdout);
 }

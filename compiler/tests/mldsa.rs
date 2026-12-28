@@ -331,7 +331,9 @@ fn ct_args(program: &Path, prefix: &str) -> Vec<String> {
 
 /// The findings of `siq selfcheck-ct` as (function without its package prefix, the rest of the line).
 fn findings(o: &common::Out) -> Vec<(String, String)> {
-    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    // status 1 with a finding, 0 with none
+    let found = o.stdout.lines().any(|l| !l.contains(" findings, ") && !l.starts_with("note:"));
+    assert_eq!(o.status, i32::from(found), "{}{}", o.stdout, o.stderr);
     let lines: Vec<&str> = o.stdout.lines().collect();
     assert!(lines.iter().all(|l| !l.starts_with("note:")), "a seed was lost:\n{}", o.stdout);
     lines

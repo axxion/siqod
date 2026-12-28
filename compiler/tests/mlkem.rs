@@ -273,7 +273,8 @@ fn the_taint_check_finds_nothing_in_the_secret_path() {
     }
     let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let o = common::siq_in(&common::root(), &refs);
-    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    // the findings in the public parts are findings to the command: status 1
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
     let lines: Vec<&str> = o.stdout.lines().collect();
     assert!(lines.iter().all(|l| !l.starts_with("note:")), "a seed was lost:\n{}", o.stdout);
     // every line that is not the summary is a finding, and one in `std.sha3` (the secret seeds go through it) would be one too
