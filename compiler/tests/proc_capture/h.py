@@ -68,7 +68,8 @@ elif mode == "tree":
     while waited < 200 and (not os.path.exists(beat) or os.path.getsize(beat) == 0):
         time.sleep(0.1)
         waited += 1
-    out.write(b"started")
+    # With a third argument the word is a whole line, for a reader that waits for it before the program ends.
+    out.write(b"started\n" if len(sys.argv) > 3 else b"started")
     out.flush()
     time.sleep(120)
 elif mode == "hang":
@@ -93,6 +94,17 @@ elif mode == "nap":
     out.flush()
     time.sleep(float(sys.argv[2]))
     out.write(b"woke\n")
+elif mode == "meet":
+    # Says it is here (the file argv[2]) and ends only when the other one (argv[3]) has: two of these end with status 0 only if both run at once.
+    open(sys.argv[2], "w").close()
+    out.write(b"awake\n")
+    out.flush()
+    end = time.time() + 60
+    while not os.path.exists(sys.argv[3]):
+        if time.time() > end:
+            sys.exit(1)
+        time.sleep(0.02)
+    out.write(b"woke\n")
 elif mode == "beat":
     # Writes "ready", then beats a file until it is killed (at most 120 s).
     end = time.time() + 120
@@ -104,7 +116,10 @@ elif mode == "beat":
         time.sleep(0.05)
 elif mode == "daemon":
     # Leaves a grandchild that keeps the pipes open after this program ends.
+    # Without arguments it stays 8 s. With two it stays until the first file exists (at most 60 s), then writes the second.
     code = "import time\ntime.sleep(8)\n"
-    subprocess.Popen([sys.executable, "-c", code])
+    if len(sys.argv) > 2:
+        code = "import os,sys,time\nend=time.time()+60\nwhile time.time()<end and not os.path.exists(sys.argv[1]):\n    time.sleep(0.05)\nopen(sys.argv[2],'w').close()\n"
+    subprocess.Popen([sys.executable, "-c", code] + sys.argv[2:4])
     out.write(b"parent-done")
     out.flush()

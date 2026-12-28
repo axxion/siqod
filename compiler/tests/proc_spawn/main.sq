@@ -169,35 +169,40 @@ fn main() -> Int !proc !fs !time !env !async !panic {
         _ => false
     })
 
-    // The other tasks run while one waits.
-    var ticks = 0
-    var during = 0
+    // The other tasks run while one waits: the program ends only once this task, which starts counting while the reader waits for its
+    // second line, has written the file it looks for.
+    let awake: Shared[Bool] = Shared.new(false)
     task.scope(|s| {
         let h = s.spawn(|| {
-            let w = start(py(interp, dir, ["nap", "1.0"]))
+            let w = start(py(interp, dir, ["meet", "{dir}/meet_reader", "{dir}/meet_ticks"]))
             let first = line(w)
+            awake.set(true)
             let second = line(w)
-            let st = status(w).status
-            first == "awake" and second == "woke" and st == 0
+            (first == "awake" and second == "woke", status(w).status)
         })
-        let began = time.unix_millis()
-        while time.unix_millis() - began < 900 {
+        while not awake.get() {
             task.sleep(10)
-            ticks += 1
         }
-        during = ticks
-        bad += t("the reader got its lines", h.join())
+        for _i in 0..20 {
+            task.sleep(10)
+        }
+        bad += t("another task ran meanwhile", fs.write_text("{dir}/meet_ticks", "").is_ok())
+        let (lines, st) = h.join()
+        bad += t("the reader got its lines", lines and st == 0)
     })
-    bad += t("another task ran meanwhile", during >= 20)
 
-    // Two programs that sleep 1.5 s each, waited for at the same time.
-    let began = time.unix_millis()
+    // Two programs waited for at the same time.
     task.scope(|s| {
-        let x = s.spawn(|| status(start(py(interp, dir, ["nap", "1.5"]))).status)
-        let y = s.spawn(|| status(start(py(interp, dir, ["nap", "1.5"]))).status)
+        let x = s.spawn(|| status(start(py(interp, dir, ["nap", "0.2"]))).status)
+        let y = s.spawn(|| status(start(py(interp, dir, ["nap", "0.2"]))).status)
         bad += t("two at once", x.join() == 0 and y.join() == 0)
     })
-    bad += t("waited together", time.unix_millis() - began < 2900)
+    // Each of these ends only once the other has started, so both end well only if the wait for one does not hold back the other.
+    task.scope(|s| {
+        let x = s.spawn(|| status(start(py(interp, dir, ["meet", "{dir}/meet_x", "{dir}/meet_y"]))).status)
+        let y = s.spawn(|| status(start(py(interp, dir, ["meet", "{dir}/meet_y", "{dir}/meet_x"]))).status)
+        bad += t("waited together", x.join() == 0 and y.join() == 0)
+    })
 
     // try_wait does not wait.
     let p = start(py(interp, dir, ["nap", "0.8"]))
@@ -266,7 +271,15 @@ fn main() -> Int !proc !fs !time !env !async !panic {
     bad += t("gone after the block", stopped("{dir}/beat_scope"))
 
     // The time limit ends the program and what it started.
-    let hang = start(py(interp, dir, ["tree", "{dir}/beat_tree"]).timeout(3000))
+    // The limit counts from the start of the program, so it is taken from what a start to the same point costs on this machine now: the limit must not
+    // fall before the program has said "started".
+    let began = time.unix_millis()
+    let probe = start(py(interp, dir, ["tree", "{dir}/beat_probe", "line"]))
+    bad += t("the tree starts", line(probe) == "started")
+    let limit = 3000 + 4 * (time.unix_millis() - began)
+    probe.kill()
+    let _op = probe.wait()
+    let hang = start(py(interp, dir, ["tree", "{dir}/beat_tree"]).timeout(limit))
     bad += t("what came before the limit", line(hang) == "started")
     bad += t("then the limit", line(hang).starts_with("<err the program did not end in time"))
     bad += t("wait says timeout", match hang.wait() {
@@ -275,12 +288,12 @@ fn main() -> Int !proc !fs !time !env !async !panic {
     })
     bad += t("the tree is gone", stopped("{dir}/beat_tree"))
 
-    // A grandchild that keeps the pipes open does not delay the end.
-    let began2 = time.unix_millis()
-    let d = start(py(interp, dir, ["daemon"]))
+    // A grandchild that keeps the pipes open does not delay the end: it leaves only when told to, which is after the end of its parent.
+    let d = start(py(interp, dir, ["daemon", "{dir}/daemon_go", "{dir}/daemon_gone"]))
     bad += t("daemon output", line(d) == "parent-done")
     bad += t("daemon status", status(d).status == 0)
-    bad += t("daemon does not delay", time.unix_millis() - began2 < 6000)
+    bad += t("daemon does not delay", fs.read_bytes("{dir}/daemon_gone").is_err())
+    bad += t("the daemon is let go", fs.write_text("{dir}/daemon_go", "").is_ok())
 
     // Eight at once, each with input (on several threads with `SIQ_THREADS`).
     var total = 0

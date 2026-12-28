@@ -32,7 +32,7 @@ fn a_spawned_program_is_read_waited_for_and_killed() {
     let dir_s = dir.to_string_lossy().replace('\\', "/");
     // One thread, then several.
     for threads in ["1", "4"] {
-        for f in ["beat_kill", "beat_task", "beat_scope", "beat_tree"] {
+        for f in ["beat_kill", "beat_task", "beat_scope", "beat_tree", "meet_x", "meet_y", "meet_reader", "meet_ticks", "beat_probe", "daemon_go", "daemon_gone"] {
             let _ = std::fs::remove_file(dir.join(f));
         }
         let mut cmd = Command::new(&exe);
@@ -45,8 +45,21 @@ fn a_spawned_program_is_read_waited_for_and_killed() {
     }
 }
 
+// The fakes' times are on the clock of the test (the simulation's, else a fixed one), so what has ended when is the same on a loaded machine.
 const FAKE: &str = r#"use std.proc
+use std.sim
 use std.task
+use std.time
+
+fn on_a_clock_of_the_test(body: || -> () !proc !time !async !panic) !proc !time !async !panic {
+    if sim.active() {
+        body()
+    } else {
+        with time = time.fixed(0) {
+            body()
+        }
+    }
+}
 
 fn lines(c: proc.Child) -> List[Str] !proc !async {
     var out: List[Str] = []
@@ -60,6 +73,10 @@ fn lines(c: proc.Child) -> List[Str] !proc !async {
 }
 
 test "a fake tells its lines and ends" {
+    on_a_clock_of_the_test(tells_its_lines)
+}
+
+fn tells_its_lines() {
     let c = proc.Child.fake().says("a").warns("w").takes(30).says("b").exits(3)
     assert c.try_wait() == ok(none)
     assert lines(c) == ["a", "b"]
@@ -70,6 +87,10 @@ test "a fake tells its lines and ends" {
 }
 
 test "one task reads a fake that another kills" {
+    on_a_clock_of_the_test(reads_and_kills)
+}
+
+fn reads_and_kills() {
     let c = proc.Child.fake().says("ready").hangs()
     task.scope(|s| {
         let r = s.spawn(|| lines(c))
@@ -82,6 +103,10 @@ test "one task reads a fake that another kills" {
 }
 
 test "two fakes finish in the order of their clocks" {
+    on_a_clock_of_the_test(in_order)
+}
+
+fn in_order() {
     let order: Shared[List[Str]] = Shared.new([])
     task.scope(|s| {
         s.spawn(|| {
