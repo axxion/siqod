@@ -499,6 +499,13 @@ fn a_malicious_archive_is_refused_at_unpack_and_writes_nothing_outside_the_targe
         ("empty segment", archive(0, &[("siq.toml", TOML.len(), TOML), ("src//x", 1, b"x")]), "empty segment"),
         ("duplicate", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a.sq", 1, b"x"), ("src/a.sq", 1, b"y")]), "appears twice"),
         ("case duplicate", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a.sq", 1, b"x"), ("src/A.sq", 1, b"y")]), "appears twice"),
+        // One name on some system: a letter of any script in another case or another normal form, a directory in two spellings, a file where a directory is.
+        ("case beyond ascii", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/\u{c4}.sq", 1, b"x"), ("src/\u{e4}.sq", 1, b"y")]), "appears twice"),
+        ("case cyrillic", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/\u{416}.sq", 1, b"x"), ("src/\u{436}.sq", 1, b"y")]), "appears twice"),
+        ("normal form", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/\u{e4}.sq", 1, b"x"), ("src/a\u{308}.sq", 1, b"y")]), "appears twice"),
+        ("directory in two cases", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a/x.sq", 1, b"x"), ("src/A/y.sq", 1, b"y")]), "directories that differ only by case"),
+        ("file then directory", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a", 1, b"x"), ("src/A/y.sq", 1, b"y")]), "which is a file"),
+        ("directory then file", archive(0, &[("siq.toml", TOML.len(), TOML), ("src/a/y.sq", 1, b"x"), ("src/A", 1, b"y")]), "is a file and a directory"),
         ("not first", archive(0, &[("src/a.sq", 1, b"x"), ("siq.toml", TOML.len(), TOML)]), "not `siq.toml`"),
         ("huge declared size", archive(0, &[("siq.toml", 999_999_999, TOML)]), "limit is 4194304"),
         ("over one file", archive(0, &[("siq.toml", big, TOML)]), "limit is 4194304"),
@@ -561,6 +568,11 @@ fn a_malicious_archive_is_refused_at_unpack_and_writes_nothing_outside_the_targe
     let o = siq(&p, &["pkg", "pack"]);
     assert_ne!(o.status, 0, "{}", o.out);
     assert!(o.err.contains("PROGRA~1.sq") && o.err.contains("short form of a name"), "{}", o.err);
+    // Names of other scripts that are two names everywhere are two files.
+    let two = archive(0, &[("siq.toml", TOML.len(), TOML), ("src/\u{e4}.sq", 3, b"//\n"), ("src/\u{f6}.sq", 3, b"//\n"), ("src/a/b.sq", 3, b"//\n"), ("src/a/c.sq", 3, b"//\n")]);
+    std::fs::write(dir.join("two.siqpkg"), &two).unwrap();
+    let o = siq(&dir, &["pkg", "unpack", dir.join("two.siqpkg").to_str().unwrap(), "--into", dir.join("out/two").to_str().unwrap()]);
+    assert!(o.status == 0 && o.out.contains("wrote 5 files"), "{}{}", o.out, o.err);
     // A good archive extracts, below the target only.
     let good = archive(0, &[("siq.toml", TOML.len(), TOML), ("src/lib.sq", 3, b"//\n")]);
     std::fs::write(dir.join("good.siqpkg"), &good).unwrap();
