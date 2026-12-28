@@ -110,7 +110,8 @@ rem_test
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const FLAGGED: &str = "fn f(x: Int) -> Int {\n    if x % 8 == 0 { x * 2 } else { x + 3 }\n}\nfn main() {\n    var s = 0\n    for i in 0..100 { s += f(i) + 0 }\n    print(\"{s}\")\n}\n";
+/// The program of the two tests below. `x` is negative too: where it cannot be, AArch64 code has the same mask for the remainder with and without `rem_test`.
+const FLAGGED: &str = "fn f(x: Int) -> Int {\n    if x % 8 == 0 { x * 2 } else { x + 3 }\n}\nfn main() {\n    var s = 0\n    for i in -50..100 { s += f(i) + 0 }\n    print(\"{s}\")\n}\n";
 
 /// The flags of the variants of `builds_side_by_side_keep_their_own_flags`: two disabled passes, none, the reports and two limits.
 const VARIANTS: [&[&str]; 7] = [
