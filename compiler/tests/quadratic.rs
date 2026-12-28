@@ -12,7 +12,10 @@
 //! * the arms of a `match` were each compared with all the arms before them (usefulness against the whole matrix);
 //! * a column was counted from the start of its line, for each diagnostic;
 //! * the resolver searched all the locals of a function for a name, the ownership pass searched all the locals
-//!   declared so far at each use, the checker searched lists of expression offsets for each expression.
+//!   declared so far at each use, the checker searched lists of expression offsets for each expression;
+//! * the variants of an enum were compared by name for each arm, and for each other variant (a duplicate); the local of
+//!   each unused binding was searched among all the locals; the fixes of a gathered finding were each compared with all
+//!   the fixes before them.
 
 mod common;
 
@@ -80,7 +83,7 @@ fn a_match_of_many_arms_takes_linear_time() {
 #[test]
 fn a_match_on_a_big_enum_takes_linear_time() {
     // Every variant has its arm: the exhaustiveness check asks, for each variant, which rows start with it.
-    let n = 16000;
+    let n = 40000;
     let vs: String = (0..n).map(|i| format!("V{i}\n")).collect();
     let arms: String = (0..n).map(|i| format!("E.V{i}=>{i}\n")).collect();
     let src = format!("enum E{{\n{vs}}}\nfn f(e:E)->Int{{\nmatch e{{\n{arms}}}\n}}\n");
@@ -90,12 +93,13 @@ fn a_match_on_a_big_enum_takes_linear_time() {
 #[test]
 fn a_long_block_takes_linear_time() {
     // Many statements; many bindings that nothing uses (a warning each, rendered); a late use of an early local.
-    let n = 40000;
+    let n = 100000;
     let lets: String = (0..n).map(|i| format!("let a{i}={i}\n")).collect();
     let src = format!("fn main(){{\n{lets}}}\n");
     let o = run("quad-lets", &["check", "--brief"], &src, 10);
     answers("many unused bindings", &o, 10);
     assert!(o.stderr.lines().filter(|l| l.contains("W0001")).count() == n, "one warning for each binding");
+    let n = 40000;
     let uses: String = "t=t+1\n".repeat(n);
     let src = format!("fn main(){{\nvar t=0\n{uses}print(t)\n}}\n");
     let o = run("quad-uses", &["check", "--brief"], &src, 10);
@@ -117,7 +121,7 @@ fn a_long_list_takes_linear_time() {
 #[test]
 fn a_very_long_line_with_many_diagnostics_takes_linear_time() {
     // `|x||x|...` is `||` many times (`W0030`): one record with a patch for each, all on one line, and the column of each is counted from its start.
-    let src = format!("fn main(){{\nlet f={}1\n}}\n", "|x|".repeat(40000));
+    let src = format!("fn main(){{\nlet f={}1\n}}\n", "|x|".repeat(100000));
     let o = run("quad-line", &["check", "--brief"], &src, 10);
     answers("one long line", &o, 10);
     assert!(o.stderr.matches("||=> or").count() > 1000, "a patch for each `||` expected");
