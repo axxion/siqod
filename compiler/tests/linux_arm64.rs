@@ -189,9 +189,6 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
         write_exe(&exe, &image);
         let mut cmd = command(&runner, &exe);
         cmd.current_dir(&dir);
-        // One thread (what the test configuration of cargo used to say for every test): AArch64 under qemu loses a few runs of
-        // the programs on 24 threads to a race that is older than this test (the pool of 5.1; item 5.1a3).
-        cmd.env("SIQ_THREADS", "1");
         let native = output(cmd);
         let stdout = String::from_utf8_lossy(&native.stdout).to_string();
         let stderr = String::from_utf8_lossy(&native.stderr).to_string();
@@ -238,6 +235,48 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(compared >= 100, "{compared} programs compared");
+}
+
+/// Many threads, many times: the scheduler's test program and the programs whose values cross between threads (`crossing.rs`), on 24 threads and with the
+/// threads the program starts itself, eight runs at once. (The runs on many threads used to end now and then with a leak or a bad access: the spawner of a
+/// task kept a reference to closures that the scheduler had already handed on.) qemu keeps the memory order of its host, so a missing barrier shows only on
+/// an AArch64 machine: `crossing/stress.sh`.
+#[test]
+fn programs_on_many_threads_run_the_same_every_time() {
+    let Some(runner) = runner() else {
+        eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64");
+        return;
+    };
+    let dir = common::tmp_base().join(format!("siqod-arm64-threads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let programs = [
+        ("threads_tasks", include_str!("lib/threads_tasks.sq")),
+        ("borrowed", include_str!("crossing/borrowed.sq")),
+        ("cell", include_str!("crossing/cell.sq")),
+        ("channel", include_str!("crossing/channel.sq")),
+        ("pool", include_str!("crossing/pool.sq")),
+        ("result", include_str!("crossing/result.sq")),
+        ("stress", include_str!("crossing/stress.sq")),
+    ];
+    for (name, src) in programs {
+        let image = executable(&src.replace("\r\n", "\n"), &format!("{name}.sq"), "linux-arm64", true, false).unwrap().unwrap();
+        let exe = dir.join(name);
+        write_exe(&exe, &image);
+        let want = output(command(&runner, &exe));
+        assert_eq!(want.status.code(), Some(0), "{name}: {}", String::from_utf8_lossy(&want.stderr));
+        let runs: Vec<usize> = (0..if name == "threads_tasks" { 200 } else { 24 }).collect();
+        common::parallel(&runs, |run| {
+            let mut c = command(&runner, &exe);
+            c.env_remove("SIQ_THREADS");
+            if run % 4 != 3 {
+                c.env("SIQ_THREADS", "24");
+            }
+            let out = output(c);
+            assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""), "{name}, run {run}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout), "{name}, run {run}");
+        });
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The crash handler (`sigaltstack` and `rt_sigaction` with the AArch64 machine context): a stack
