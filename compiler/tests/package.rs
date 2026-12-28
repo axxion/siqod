@@ -1732,3 +1732,97 @@ fn a_module_called_like_a_library_module_is_the_programs_own() {
     assert_eq!(text(&out.stdout), "45\n");
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
+
+/// What a dependency starts is a command it made itself: one that reaches it as a value names a program its grant was not read for (E0220), whatever way it comes.
+#[test]
+fn a_dependency_starts_only_commands_it_made() {
+    let head = "use std.proc\n\npub struct Job {\n    pub what: proc.Command\n}\n\npub enum Step {\n    Run(proc.Command)\n    Stop\n}\n\nfn same(c: proc.Command) -> proc.Command {\n    c\n}\n\nfn made() -> proc.Command {\n    proc.command(\"siqhelper\").arg(\"x\")\n}\n\nfn picked(n: Int) -> proc.Command {\n    if n > 0 {\n        return made()\n    }\n    proc.command(\"siqhelper\")\n}\n\nfn either(n: Int, c: proc.Command) -> proc.Command {\n    if n > 0 {\n        return c\n    }\n    made()\n}\n\nfn swap(mut c: proc.Command, d: proc.Command) {\n    c = d\n}\n\ntrait Put {\n    fn put(mut self, d: proc.Command)\n}\n\nimpl Put for proc.Command {\n    fn put(mut self, d: proc.Command) {\n        self = d\n    }\n}\n\n";
+    let app = "use greet\nuse std.proc\n\nfn main() {\n    let c = proc.command(\"other\")\n    print(greet.go(c, greet.Job { what: c }, greet.Step.Run(c), || c, 1))\n}\n";
+    let sig = "pub fn go(c: proc.Command, j: Job, s: Step, f: || -> proc.Command, n: Int) -> Bool !proc {\n    ";
+    let refused = [
+        "c.output().is_ok()",
+        "c.status().is_ok()",
+        "c.spawn().is_ok()",
+        "c.arg(\"x\").timeout(5).output().is_ok()",
+        "let d = c\n    d.output().is_ok()",
+        "var d = made()\n    d = c\n    d.output().is_ok()",
+        "var d = made()\n    swap(mut d, c)\n    d.output().is_ok()",
+        "j.what.output().is_ok()",
+        "var d = c\n    late(mut d, n)\n}\n\nfn late(mut c: proc.Command, n: Int) -> Bool !proc {\n    if n > 9 {\n        c = made()\n    }\n    c.output().is_ok()",
+        "var d = made()\n    d.put(c)\n    d.output().is_ok()",
+        "match s {\n        Run(d) => d.output().is_ok()\n        Stop => false\n    }",
+        "f().output().is_ok()",
+        "same(c).output().is_ok()",
+        "either(n, c).output().is_ok()",
+        "(if n > 0 { c } else { made() }).output().is_ok()",
+        "let all = [made(), c]\n    all[1].output().is_ok()",
+        "let run = c.output\n    run().is_ok()",
+        "let go = |d: proc.Command| d.output().is_ok()\n    go(c)",
+        "for d in [c] {\n        let _o = d.output()\n    }\n    true",
+    ];
+    let accepted = [
+        "proc.command(\"siqhelper\").arg(\"x\").timeout(5).output().is_ok()",
+        "let d = proc.command(\"siqhelper\")\n    d.arg(\"x\").output().is_ok()",
+        "var d = made()\n    d = d.arg(\"y\")\n    d.output().is_ok()",
+        "picked(n).status().is_ok()",
+        "(if n > 0 { made() } else { picked(n) }).output().is_ok()",
+        "let run = || made().output().is_ok()\n    run()",
+    ];
+    let grants = ["[{ proc = [\"siqhelper\"] }]", "[\"proc\"]"];
+    for (k, body) in refused.iter().chain(&accepted).enumerate() {
+        let good = k >= refused.len();
+        for (g, grant) in grants.iter().enumerate() {
+            // (a plain grant of `proc` starts nothing: the literal of the helpers is refused with it)
+            if good && g == 1 {
+                continue;
+            }
+            let lib = format!("{head}{sig}{body}\n}}\n");
+            let pkg = with_dep(&format!("proc-made-{k}-{g}"), &format!("greet = {{ path = \"../libs/greet\", caps = {grant} }}"), app, &lib, "");
+            let out = siq(&pkg, &["check"]);
+            let err = text(&out.stderr);
+            assert_eq!(out.status.success(), good, "{body} granted {grant}: {err}");
+            assert!(good || (err.contains("E0220") || g == 1) && err.contains("greet/src/lib.sq:"), "{body} granted {grant}: {err}");
+            let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+        }
+    }
+    // A test of the dependency is held too, and a grant of `proc` alone starts nothing that is handed over.
+    let lib = "use std.proc\n\npub fn go(c: proc.Command) -> Bool !proc {\n    c.output().is_ok()\n}\n";
+    let root = "use greet\nuse std.proc\n\nfn main() {\n    print(greet.go(proc.command(\"other\")))\n}\n";
+    let pkg = with_dep("proc-made-plain", "greet = { path = \"../libs/greet\", caps = [\"proc\"] }", root, lib, "");
+    let err = text(&siq(&pkg, &["check"]).stderr);
+    assert!(err.contains("E0220"), "{err}");
+    // The root starts what it is handed, and what a closure of the root does in a dependency is the root's.
+    let lib = "use std.proc\n\npub fn ready() -> proc.Command {\n    proc.command(\"siqhelper\")\n}\n\npub fn twice(run: || -> Bool !proc) -> Bool !proc {\n    run() and run()\n}\n";
+    let root = "use greet\nuse std.proc\n\nfn start(c: proc.Command) -> Bool {\n    c.output().is_ok()\n}\n\nfn main() {\n    print(start(greet.ready()))\n    print(greet.twice(|| proc.command(\"other\").output().is_ok()))\n}\n";
+    std::fs::write(pkg.join("../libs/greet/src/lib.sq"), lib).unwrap();
+    std::fs::write(pkg.join("src/main.sq"), root).unwrap();
+    std::fs::write(pkg.join("siq.toml"), std::fs::read_to_string(pkg.join("siq.toml")).unwrap().replace("caps = [\"proc\"]", "caps = [{ proc = [\"siqhelper\"] }]")).unwrap();
+    let _ = std::fs::remove_file(pkg.join("siq.lock"));
+    let out = siq(&pkg, &["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+/// The ceiling of `siq test --deps` holds the blocks of a dependency that the command runs: its tests, and not its benches, which `check --effects` lists as what they are. A
+/// `with fs = fs.memory()` in one asks for no half of `fs`, and both kinds stay inside the grant.
+#[test]
+fn a_ceiling_holds_the_blocks_of_a_dependency_that_run() {
+    let app = "use greet\n\nfn main() {\n    print(greet.n())\n}\n";
+    for kind in ["test", "bench"] {
+        let lib = format!("use std.fs\n\npub fn n() -> Int {{\n    1\n}}\n\n{kind} \"t\" {{\n    let _w = fs.exists(\"x\")\n}}\n");
+        let pkg = with_dep(&format!("dep-{kind}-ceiling"), "greet = { path = \"../libs/greet\", caps = [\"fs\"] }", app, &lib, "");
+        let out = siq(&pkg, &["test", "--deps", "--ceiling", "none"]);
+        assert_eq!(out.status.code(), Some(if kind == "test" { 2 } else { 0 }), "{kind}: {}{}", text(&out.stdout), text(&out.stderr));
+        assert_eq!(text(&out.stderr).starts_with("refused (effects)"), kind == "test", "{kind}: {}", text(&out.stderr));
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+        // The half is asked only by what reaches the system.
+        for (body, good) in [("with fs = fs.memory() {\n        let _w = fs.write_text(\"a\", \"b\")\n    }", true), ("let _w = fs.write_text(\"a\", \"b\")", false), ("with time = time.fixed(1) {\n        let _w = fs.write_text(\"a\", \"b\")\n    }", false)] {
+            let lib = format!("use std.fs\nuse std.time\n\npub fn n() -> Int {{\n    1\n}}\n\n{kind} \"t\" {{\n    {body}\n}}\n");
+            let pkg = with_dep(&format!("dep-{kind}-half"), "greet = { path = \"../libs/greet\", caps = [\"fs:read\"] }", app, &lib, "");
+            let out = siq(&pkg, &["check"]);
+            assert_eq!(out.status.success(), good, "{kind} {body}: {}", text(&out.stderr));
+            assert!(good || text(&out.stderr).contains("E0214"), "{}", text(&out.stderr));
+            let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+        }
+    }
+}

@@ -2567,6 +2567,195 @@ let has_env=out.any(|w|w.effect=="env")
 out.filter(|w|not(has_env and w.effect=="env:args"))
 }
 
+// --- The programs a dependency starts ---
+// `package.check_programs` holds the name in every `proc.command("git")` of a dependency to its grant. What `output`, `status` and `spawn` then start has to be such a command:
+// one that the package made, seen from the call back through the builder methods, the variables and the functions of the package. A command that another package made (a
+// parameter, a field, what a closure gives) names a program that nobody granted this one: E0220.
+struct Starts{
+prog:core_ir.CoreProgram
+idx:Map[Str,Int]
+// The functions judged, by key, and those being judged.
+made:Map[Str,Bool]
+open:List[Str]
+}
+
+// The values each variable of a body is given; none for one that has another too (a parameter, what a pattern binds) or that another function may change.
+fn sources(prog:core_ir.CoreProgram,body:core_ir.CoreExpr)->Map[Int,List[core_ir.CoreExpr]]{
+var out:Map[Int,List[core_ir.CoreExpr]]=Map.new()
+var lost:Set[Int]=Set.new()
+var bound:Set[Int]=Set.new()
+for x in every(body){
+match x.kind{
+CLet{local_id,name,init,is_assign,..}=>{
+if is_assign and(name=="*"or name==""){ lost.insert(local_id) }
+else{
+if not is_assign{ bound.insert(local_id) }
+var all=out.get(local_id).unwrap_or([])
+all.push(init)
+out.insert(local_id,all)
+}
+}
+CCall{target,args,mut_args,..}=>{
+// (a method that the program gives to a type of the library may change its receiver)
+let may_change=match target{
+CImplMethod(id)=>prog.impl_targets[id].pkg!="std"
+CTraitMethod(_)=>true
+_=>false
+}
+for i in if may_change{mut_args+[0]}else{mut_args}{
+if i>=0 and i<args.len(){
+match args[i].kind{
+CVar{local_id,..}=>lost.insert(local_id)
+_=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+for l in out.keys(){ if lost.contains(l)or not bound.contains(l){ let _=out.remove(l) } }
+out
+}
+
+fn is_command(prog:core_ir.CoreProgram,t:core_ir.CallTarget)->Opt[core_ir.ImplTargetInfo]{
+match t{
+CImplMethod(id)=>{
+let info=prog.impl_targets[id]
+if info.pkg=="std"and info.target_ty=="proc.Command"{some(info)}else{none}
+}
+_=>none
+}
+}
+
+fn starts(method:Str)->Bool{
+method=="output"or method=="status"or method=="spawn"
+}
+
+impl Starts{
+// Whether every value of `e` (a command, in a body whose variables have the values `vars`) was made by the package `pkg`.
+fn is_made(mut self,e:core_ir.CoreExpr,pkg:Str,vars:Map[Int,List[core_ir.CoreExpr]],seen:List[Int])->Bool{
+match e.kind{
+CVar{local_id,..}=>{
+if seen.contains(local_id){ return true }
+let from=match vars.get(local_id){
+some(l)=>l
+none=>return false
+}
+for x in from{ if not self.is_made(x,pkg,vars,seen+[local_id]){ return false } }
+true
+}
+CSeq{items,kind}=>match kind{
+STail=>not items.is_empty()and self.is_made(items[items.len()-1],pkg,vars,seen)
+SBranch(n)|SMatch(n,_)=>{
+for k in n..items.len(){ if not self.is_made(items[k],pkg,vars,seen){ return false } }
+items.len()>n
+}
+// (the value goes out of the function there, and is judged there)
+SReturn=>true
+_=>false
+}
+CUnsafe{body}|CComptime{body}=>self.is_made(body,pkg,vars,seen)
+CCall{target,args,..}=>match target{
+CFn(id)=>{
+let info=self.prog.fn_targets[id]
+if info.pkg=="std"{ info.origin==some("proc")and info.name=="proc.command" }else{ info.pkg==pkg and self.makes(info.key) }
+}
+CImplMethod(id)=>{
+let info=self.prog.impl_targets[id]
+match is_command(self.prog,target){
+some(_)=>not args.is_empty()and self.is_made(args[0],pkg,vars,seen)
+none=>info.pkg==pkg and self.makes(info.key)
+}
+}
+_=>false
+}
+_=>false
+}
+}
+
+// Whether the function `key` gives only commands it made.
+fn makes(mut self,key:Str)->Bool{
+match self.made.get(key){
+some(v)=>return v
+none=>{}
+}
+// (what a function gives by calling itself is what its other ways out give)
+if self.open.contains(key){ return true }
+let f=match self.idx.get(key){
+some(i)=>self.prog.fns[i]
+none=>return false
+}
+self.open.push(key)
+let vars=sources(self.prog,f.body)
+var good=self.is_made(f.body,f.pkg,vars,[])
+for x in returned(f.body){ if good and not self.is_made(x,f.pkg,vars,[]){ good=false } }
+let _=self.open.pop()
+if self.open.is_empty()or not good{ self.made.insert(key,good) }
+good
+}
+}
+
+// What the `return`s of a body give, those of the closures inside left out.
+fn returned(body:core_ir.CoreExpr)->List[core_ir.CoreExpr]{
+var out:List[core_ir.CoreExpr]=[]
+var stack=[body]
+loop{
+let e=match stack.pop(){
+some(e)=>e
+none=>break
+}
+match e.kind{
+CLit|CVar{..}|CFnRef{..}|CClosure{..}=>{}
+CLet{init,..}=>stack.push(init)
+CSeq{items,kind}=>{
+match kind{
+SReturn=>if not items.is_empty(){ out.push(items[0]) }
+_=>{}
+}
+for x in items{ stack.push(x) }
+}
+CCall{args,..}=>for a in args{ stack.push(a) }
+CWith{setup,body:inner,..}=>{
+stack.push(setup)
+stack.push(inner)
+}
+CUnsafe{body:inner}|CComptime{body:inner}=>stack.push(inner)
+}
+}
+out
+}
+
+fn check_starts(prog:core_ir.CoreProgram,mut found:List[diag.Diag]){
+if prog.pkg_deps.is_empty()or not prog.impl_targets.any(|t|t.pkg=="std"and t.target_ty=="proc.Command"and starts(t.method)){ return }
+var idx:Map[Str,Int]=Map.new()
+for i in 0..prog.fns.len(){ if prog.fns[i].key!=""{ idx.insert(prog.fns[i].key,i) } }
+var s=Starts{prog:prog,idx:idx,made:Map.new(),open:[]}
+for f in prog.fns{
+if f.is_lib or not prog.pkg_deps.contains(f.pkg){ continue }
+let vars=sources(prog,f.body)
+for x in every(f.body){
+let bad=match x.kind{
+CCall{target,args,..}=>match is_command(prog,target){
+some(info)=>starts(info.method)and(args.is_empty()or not s.is_made(args[0],f.pkg,vars,[]))
+none=>false
+}
+CFnRef{target,..}=>match is_command(prog,target){
+some(info)=>starts(info.method)
+none=>false
+}
+_=>false
+}
+if bad{
+var d=diag.error("E0220",x.span.lo,x.span.hi,"package `{f.pkg}` may only start a command that it made itself with `proc.command(\"NAME\")`")
+d.note("a command that comes from elsewhere (a parameter, a field, the result of a closure or of another package) names a program that this package was not granted")
+d.note("make the command where it is started, or in a function of the package that gives it back; or let the caller start it (take what the program wrote, or a closure that runs it)")
+found.push(d)
+}
+}
+}
+}
+
 /// Run the capability & effect checker solely over `prog: core_ir.CoreProgram`.
 pub fn check(prog:core_ir.CoreProgram)->Report{
 var found:List[diag.Diag]=[]
@@ -2720,6 +2909,8 @@ changed=true
 }
 if not changed{ break }
 }
+
+check_starts(prog,mut found)
 
 var entries:List[Entry]=[]
 var main_effs:List[Str]=[]

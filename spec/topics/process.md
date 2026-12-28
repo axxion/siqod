@@ -43,7 +43,7 @@ fn lint(dir:Str,file:Str)->Str!proc{
 - No shell is involved: each argument reaches the program as it is, whatever it holds. A name with no `/` or `\` is looked up in the `PATH` of this program (a `PATH` set with `env` reaches the tool, not the search; on Windows `.exe` is added, the working directory is never searched). It is found before the directory changes: `command("./tool").cwd(dir)` runs the `tool` of this program's directory.
 - `.status()` runs the tool as `proc.run` does (it shares this program's output and error; `Res[Int, proc.Err]`), with the arguments, environment, directory, input and time limit of the command. `proc.run(program, args)` stays: `Res[Int, Str]`.
 - Native builds for Windows, Linux and macOS. `siq run` builds a program that starts one and runs it; `siq test` and `wasm` answer `err(proc.Err.Unsupported(..))`. `output` and `status` stop every task of `std.task` until the tool ends: `spawn` does not.
-- A dependency needs `caps = [{ proc = ["verilator"] }]`; `proc.command("verilator")`, `proc.output` and `proc.spawn` must name the program as a string literal (`E0219`, `E0220`) as `proc.run` does; the fields of a command are private, so the literal is the program that runs.
+- A dependency needs `caps = [{ proc = ["verilator"] }]`; `proc.command("verilator")`, `proc.output` and `proc.spawn` must name the program as a string literal (`E0219`, `E0220`) as `proc.run` does; the fields of a command are private, so the literal is what runs, and it starts only commands it made.
 
 ## A tool that runs on: `spawn`
 
