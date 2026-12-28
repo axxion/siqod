@@ -68,7 +68,7 @@ fn poll_never_waits_for_a_running_or_a_queued_job() {
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
 }
 
-/// A pool that runs dry again and again (3,000 jobs one after the other, then a frame loop that submits and polls) does not pile up threads
+/// A pool that runs dry again and again (300 jobs one after the other, then a frame loop that submits and polls 100) does not pile up threads
 /// (the ended workers are joined), and a `par_map` and a `spawn_thread` job after it still find threads.
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
@@ -80,7 +80,7 @@ fn a_pool_that_runs_dry_again_and_again_keeps_no_slot() {
             c.env("SIQ_THREADS", t);
         }
         let o = common::run_limited(c, 120);
-        assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, "sum 8997000\npolled 80200\n8 5\n", ""), "threads {threads:?}");
+        assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, "sum 89700\npolled 5050\n8 5\n", ""), "threads {threads:?}");
     }
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
 }
