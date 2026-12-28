@@ -63,3 +63,15 @@ fn the_copies_of_the_bits_in_vecloop_are_those_of_opt() {
     }
     assert!(seen >= 5, "only {seen} copies were found");
 }
+
+/// `--no-opt` and `--opt=` replace `passes` while the arguments are read, so a flag of `siq build` that is a bit of it must not be set there: `--contain-traps --no-opt` lost the first.
+/// The flags go to `marks` (or a `Bool`), which is added after the last argument.
+#[test]
+fn no_flag_of_a_build_is_set_in_the_passes_while_the_arguments_are_read() {
+    let text = std::fs::read_to_string(root().join("selfhost/src/build.sq")).unwrap();
+    let from = text.find("\nvar marks=0\n").expect("`marks` in `cli`");
+    let to = from + text[from..].find("\npasses=passes|marks\n").expect("the marks are added to the passes");
+    let args = &text[from..to];
+    assert!(args.contains("\npasses=0\n") && args.matches("\nmarks=marks|").count() >= 7, "the reading of the arguments has moved");
+    assert!(!args.contains("passes=passes|"), "a flag is a bit of `passes` before the last argument: `--no-opt` after it takes it out");
+}
