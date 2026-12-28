@@ -971,7 +971,7 @@ return
 }
 _=>{}
 }
-if self.in_with>0{
+if self.in_with>0 or self.follows{
 out.push(self.mk(core_ir.CoreExprKind.CSeq{items:[cinit],kind:core_ir.SeqKind.SBind(self.pat_locals(pat))},types.Ty.TUnit,s.span.lo,s.span.hi))
 }else if not is_pure_lit(cinit)or self.has_flows{
 out.push(cinit)
@@ -1018,7 +1018,7 @@ _=>{}
 }
 }
 _=>{
-if self.in_with>0{
+if self.in_with>0 or self.follows{
 match self.root_local_id(place){
 some(lid)=>{
 if not is_pure_lit(cplace){ out.push(cplace) }
@@ -1098,7 +1098,15 @@ self.unfollow(p,at,mut out)
 _=>{
 match self.local_of(place){
 some(l)=>out.push(self.mk(core_ir.CoreExprKind.CLet{local_id:l.0,name:"*",init:self.unit_lit,is_assign:true,is_typed:false,is_fixed:false},types.Ty.TUnit,at.lo,at.hi))
-none=>out.push(self.lower_expr(place))
+none=>{
+out.push(self.lower_expr(place))
+if self.follows{
+match self.root_local_id(place){
+some(l)=>out.push(self.mk(core_ir.CoreExprKind.CLet{local_id:l,name:"*",init:self.unit_lit,is_assign:true,is_typed:false,is_fixed:false},types.Ty.TUnit,at.lo,at.hi))
+none=>{}
+}
+}
+}
 }
 }
 }
@@ -1279,6 +1287,8 @@ self.mk(core_ir.CoreExprKind.CFnRef{target:tgt,is_intrinsic:item.attrs.any(|a|a.
 _=>self.typed_lit(e)
 }
 }
+// (an `Opt` with nothing inside, which a constant of another package is not known to be)
+some(Builtin)=>if self.follows and n=="none"{ self.mk(core_ir.CoreExprKind.CSeq{items:[],kind:core_ir.SeqKind.SList},self.expr_ty(e),lo,hi) }else if self.need_vars(){ self.mk(core_ir.CoreExprKind.CLit,self.expr_ty(e),lo,hi) }else{ self.unit_lit }
 _=>if self.need_vars(){ self.mk(core_ir.CoreExprKind.CLit,self.expr_ty(e),lo,hi) }else{ self.unit_lit }
 }
 }
@@ -1605,11 +1615,12 @@ self.mk_seq(items,core_ir.SeqKind.SMatch(nprefix,locals),self.expr_ty(e),lo,hi)
 For{pat,iter,body}=>{
 var items:List[core_ir.CoreExpr]=[]
 let citer=self.lower_expr(iter)
-if self.in_with>0 or not is_pure_lit(citer){ items.push(citer) }
+let bound=self.in_with>0 or self.follows
+if bound or not is_pure_lit(citer){ items.push(citer) }
 self.lower_pat(pat,mut items)
 let cbody=self.lower_block(body)
-if self.in_with>0 or not is_pure_lit(cbody){ items.push(cbody) }
-let kind=if self.in_with>0{core_ir.SeqKind.SFor(self.pat_locals(pat))}else{core_ir.SeqKind.SPlain}
+if bound or not is_pure_lit(cbody){ items.push(cbody) }
+let kind=if bound{core_ir.SeqKind.SFor(self.pat_locals(pat))}else{core_ir.SeqKind.SPlain}
 self.mk_seq(items,kind,types.Ty.TUnit,lo,hi)
 }
 While{cond,body}=>{
@@ -2155,6 +2166,34 @@ if not last{ all=all.map(|l|l.map(|w|if w==0{3}else{w})) }
 }
 all
 }
+
+// Whether a value of type `t` may hold a `proc.Command` whatever its parameters are: one of the structs and enums `known` does.
+fn holds_command(t:types.Ty,command:Int,known:Set[Int])->Bool{
+match t{
+TAdt(i,xs)=>i==command or known.contains(i)or xs.any(|x|holds_command(x,command,known))
+TTuple(xs)=>xs.any(|x|holds_command(x,command,known))
+TBuiltin(_,xs)=>xs.any(|x|holds_command(x,command,known))
+TFn(_,_,_)|TDyn(_)|TError=>true
+_=>false
+}
+}
+
+fn command_adts(cx:tyctx.Cx,command:Int)->Set[Int]{
+var known:Set[Int]=Set.new()
+if command<0{ return known }
+loop{
+var changed=false
+for i in 0..cx.adts.len(){
+if i!=command and not known.contains(i)and field_types(cx.adts[i]).any(|t|holds_command(t,command,known)){
+known.insert(i)
+changed=true
+}
+}
+if not changed{ break }
+}
+known
+}
+
 // For each struct and enum the least depth of nesting at which a value of it may hold a function value (5 when it does not at depths 0 to 4).
 fn fn_depths(cx:tyctx.Cx)->List[Int]{
 var least=cx.adts.map(|_a|5)
@@ -2305,6 +2344,8 @@ lent_los.push(k/4294967296)
 lent_los=lent_los.sorted()
 
 let yes=fn_depths(ck.cx)
+var command=-1
+for i in 0..ck.cx.adts.len(){ if ck.cx.adts[i].name=="proc.Command"{ command=i } }
 var low=Lowerer{
 ck:ck,
 nuser:nuser,
@@ -2322,7 +2363,7 @@ pkg_caps:pkg_caps,
 pkg_halves:pkg_halves,
 pkg_switches:pkg_switches,
 pkg_deps:pkg_deps,
-has_command:ck.cx.adts.any(|a|a.name=="proc.Command"),
+has_command:command>=0,
 follows:false,
 fns:[],
 fn_targets:[],
@@ -2401,6 +2442,8 @@ performs_errs:low.performs_errs,
 adt_fields:low.adt_fields,
 through:ck.through,
 ways:ways(ck.cx),
+command_adts:command_adts(ck.cx,if pkg_deps.is_empty(){-1}else{command}),
+command_id:command,
 handle_adts:handle_adts,
 fn_adts:fn_adts,
 carried:carried,

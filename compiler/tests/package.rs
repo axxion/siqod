@@ -1738,6 +1738,7 @@ fn a_module_called_like_a_library_module_is_the_programs_own() {
 fn a_dependency_starts_only_commands_it_made() {
     let head = "use std.proc\n\npub struct Job {\n    pub what: proc.Command\n}\n\npub enum Step {\n    Run(proc.Command)\n    Stop\n}\n\nfn same(c: proc.Command) -> proc.Command {\n    c\n}\n\nfn made() -> proc.Command {\n    proc.command(\"siqhelper\").arg(\"x\")\n}\n\nfn picked(n: Int) -> proc.Command {\n    if n > 0 {\n        return made()\n    }\n    proc.command(\"siqhelper\")\n}\n\nfn either(n: Int, c: proc.Command) -> proc.Command {\n    if n > 0 {\n        return c\n    }\n    made()\n}\n\nfn swap(mut c: proc.Command, d: proc.Command) {\n    c = d\n}\n\ntrait Put {\n    fn put(mut self, d: proc.Command)\n}\n\nimpl Put for proc.Command {\n    fn put(mut self, d: proc.Command) {\n        self = d\n    }\n}\n\n";
     let app = "use greet\nuse std.proc\n\nfn main() {\n    let c = proc.command(\"other\")\n    print(greet.go(c, greet.Job { what: c }, greet.Step.Run(c), || c, 1))\n}\n";
+    let head = &format!("{head}fn maybe(n: Int) -> Opt[proc.Command] {{\n    if n > 0 {{ some(made()) }} else {{ none }}\n}}\n\nfn tried(n: Int) -> Res[proc.Command, Str] {{\n    if n > 0 {{\n        return ok(made())\n    }}\n    err(\"no\")\n}}\n\nfn list() -> List[proc.Command] {{\n    [made(), made()]\n}}\n\nfn pair(c: proc.Command) -> (proc.Command, Int) {{\n    (c, 0)\n}}\n\nfn fill(mut xs: List[proc.Command], c: proc.Command) {{\n    xs[0] = c\n}}\n\n");
     let sig = "pub fn go(c: proc.Command, j: Job, s: Step, f: || -> proc.Command, n: Int) -> Bool !proc {\n    ";
     let refused = [
         "c.output().is_ok()",
@@ -1759,6 +1760,21 @@ fn a_dependency_starts_only_commands_it_made() {
         "let run = c.output\n    run().is_ok()",
         "let go = |d: proc.Command| d.output().is_ok()\n    go(c)",
         "for d in [c] {\n        let _o = d.output()\n    }\n    true",
+        // One in a container holds the rest too: what it is given anywhere is what may come out of it.
+        "match some(c) {\n        some(d) => d.output().is_ok()\n        none => false\n    }",
+        "maybe(n).unwrap_or(c).output().is_ok()",
+        "var all = [made()]\n    all.push(c)\n    all[0].output().is_ok()",
+        "var all = [made()]\n    all[0] = c\n    all[0].output().is_ok()",
+        "var all = [made()]\n    fill(mut all, c)\n    all[0].output().is_ok()",
+        "let (d, _) = (c, 1)\n    d.output().is_ok()",
+        "var all = [made()]\n    var k = 0\n    (all[0], k) = (c, 1)\n    all[k].output().is_ok()",
+        "var all = [made()]\n    var k = 0\n    (all[0], k) = pair(c)\n    all[k].output().is_ok()",
+        "var all = [made()]\n    let add = |mut l: List[proc.Command]| l.push(c)\n    add(mut all)\n    all[0].output().is_ok()",
+        "let all = [made()].map(|_d| c)\n    all[0].output().is_ok()",
+        "let all = Shared.new([made()])\n    all.set([c])\n    all.get()[0].output().is_ok()",
+        "[j].map(|x| x.what)[0].output().is_ok()",
+        "([made()] + [c])[1].output().is_ok()",
+        "let more = [[made()], [c]]\n    for l in more {\n        for d in l {\n            let _o = d.output()\n        }\n    }\n    true",
     ];
     let accepted = [
         "proc.command(\"siqhelper\").arg(\"x\").timeout(5).output().is_ok()",
@@ -1767,6 +1783,14 @@ fn a_dependency_starts_only_commands_it_made() {
         "picked(n).status().is_ok()",
         "(if n > 0 { made() } else { picked(n) }).output().is_ok()",
         "let run = || made().output().is_ok()\n    run()",
+        "match maybe(n) {\n        some(d) => d.output().is_ok()\n        none => false\n    }",
+        "match tried(n) {\n        ok(d) => d.output().is_ok()\n        err(_) => false\n    }",
+        "maybe(n).unwrap().output().is_ok()",
+        "maybe(n).unwrap_or(made()).output().is_ok()",
+        "for d in list() {\n        let _o = d.output()\n    }\n    true",
+        "let all = list()\n    all[0].output().is_ok()",
+        "var all = [made()]\n    all.push(made())\n    all[0] = made()\n    all[1].output().is_ok()",
+        "let (d, _) = (made(), 1)\n    d.output().is_ok()",
     ];
     let grants = ["[{ proc = [\"siqhelper\"] }]", "[\"proc\"]"];
     for (k, body) in refused.iter().chain(&accepted).enumerate() {
@@ -1824,6 +1848,45 @@ fn a_ceiling_holds_the_blocks_of_a_dependency_that_run() {
             assert!(good || text(&out.stderr).contains("E0214"), "{}", text(&out.stderr));
             let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
         }
+    }
+}
+
+/// A private function that runs only while a file system in memory is in place asks for no half of `fs`; one that a call reaches without it does.
+#[test]
+fn a_helper_of_a_replacement_asks_for_no_half() {
+    let app = "use greet\n\nfn main() {\n    print(greet.n())\n}\n";
+    let help = "fn h() {\n    let _w = fs.write_text(\"a\", \"b\")\n}\n";
+    let deep = "fn g() {\n    h()\n}\n";
+    let under = |b: &str| format!("with fs = fs.memory() {{\n        {b}\n    }}");
+    for (k, (more, body, good)) in [
+        ("", under("h()"), true),
+        (deep, under("g()"), true),
+        // (what nothing calls is asked as it is written)
+        (deep, under("h()"), false),
+        ("", format!("{}\n    h()", under("h()")), false),
+        (deep, format!("{}\n    g()", under("h()")), false),
+        ("", format!("{}\n    let f = h\n    f()", under("h()")), false),
+        ("", "let _x = 1".to_string(), false),
+        ("", "var f: || -> () = || {}\n    with fs = fs.memory() {\n        f = h\n    }\n    f()".to_string(), false),
+        ("", under("[1].for_each(|_x| h())"), true),
+        ("pub fn mk() -> || -> () !fs {\n    || h()\n}\n", under("h()"), false),
+        ("pub fn open() !fs {\n    h()\n}\n", under("h()"), false),
+        ("struct S {\n    n: Int\n}\n\nimpl S {\n    pub fn go(self) !fs {\n        h()\n    }\n}\n", under("h()"), false),
+        // What a helper gives back or keeps runs when the replacement is gone.
+        ("fn late() -> || -> () {\n    || {\n        let _w = fs.write_text(\"a\", \"b\")\n    }\n}\n", format!("let f = {}\n    f()", under("late()")), false),
+        ("fn late() -> || -> () {\n    h\n}\n", format!("let f = {}\n    f()", under("late()")), false),
+        ("fn late(s: Shared[|| -> ()]) {\n    s.set(|| {\n        let _w = fs.write_text(\"a\", \"b\")\n    })\n}\n", format!("let s: Shared[|| -> ()] = Shared.new(|| {{}})\n    {}\n    s.get()()", under("late(s)")), false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let lib = format!("use std.fs\n\npub fn n() -> Int {{\n    1\n}}\n\n{help}\n{more}\ntest \"t\" {{\n    {body}\n}}\n");
+        let pkg = with_dep(&format!("dep-helper-half-{k}"), "greet = { path = \"../libs/greet\", caps = [\"fs:read\"] }", app, &lib, "");
+        let out = siq(&pkg, &["check"]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.success(), *good, "{more}{body}: {err}");
+        assert!(*good || err.contains("E0214") && err.contains("fs:write"), "{more}{body}: {err}");
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
     }
 }
 

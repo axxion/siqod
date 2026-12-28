@@ -53,6 +53,8 @@ fs_sites:List[(Str,core_ir.Span)], switch_sites:List[(Str,core_ir.Span)]
 escaped:List[Unfaked], outside:List[core_ir.Span]
 // What may read the real standard input, outside any `with io` of the body: "" for a reading function of `std.io` called here, else the key of a function or method called here.
 input:List[Str]
+// The functions of the package called or taken as a value here, and whether a file system in memory answers what each does with `fs` (for a package that holds halves of `fs`).
+reach:List[(Str,Bool)]
 }
 struct FnWalk{ f:core_ir.CoreFn, facts:BodyFacts }
 
@@ -90,7 +92,7 @@ if origin!=some("io"){ return false }
 let loc=name.strip_prefix("io.").unwrap_or(name)
 loc=="read_line"or loc=="read_all"or loc=="read_bytes"or loc=="lines"
 }
-fn empty_facts()->BodyFacts{ BodyFacts{sites:[],vars:[],calls:[],pure_calls:[],bounded:[],held_calls:[],fs_sites:[],switch_sites:[],escaped:[],outside:[],input:[]} }
+fn empty_facts()->BodyFacts{ BodyFacts{sites:[],vars:[],calls:[],pure_calls:[],bounded:[],held_calls:[],fs_sites:[],switch_sites:[],escaped:[],outside:[],input:[],reach:[]} }
 // --- Effect-value type comparison helpers ---
 fn lists_of(t:types.Ty)->Str{
 match t{
@@ -1591,6 +1593,11 @@ return
 self.facts.fs_sites.push((half,sp))
 }
 
+fn note_reach(mut self,pkg:Str,key:Str){
+if self.prog.pkg_halves.is_empty()or pkg!=self.fn_pkg or not self.prog.pkg_halves.contains(pkg){ return }
+self.facts.reach.push((key,self.handled.contains("fs")and not fn_reaches_raw(self.prog,mut self.memo,key)))
+}
+
 // Whether a `with io` around the call of the function `key` of the package `pkg` answers all the `!stdio` it performs: a function of the program that only reads.
 fn input_only(mut self,pkg:Str,key:Str)->Bool{
 self.io_input>0 and pkg!="std"and not fn_talks(self.prog,mut self.memo,key)
@@ -1742,6 +1749,7 @@ for o in w.facts.outside{ self.facts.outside.push(o) }
 for d in w.found{ self.found.push(d) }
 for b in w.facts.bounded{ self.facts.bounded.push(b) }
 for h in w.facts.fs_sites{ self.facts.fs_sites.push(h) }
+for h in w.facts.reach{ self.facts.reach.push(h) }
 for h in w.facts.switch_sites{ self.facts.switch_sites.push(h) }
 for c in w.facts.pure_calls{ self.facts.pure_calls.push(c) }
 for c in w.facts.held_calls{ self.facts.held_calls.push(c) }
@@ -2029,6 +2037,7 @@ fn check_target(mut self,t:core_ir.CallTarget,sp:core_ir.Span,is_call:Bool,check
 match t{
 CFn(id)=>{
 let info=self.prog.fn_targets[id]
+self.note_reach(info.pkg,info.key)
 self.note_input(if is_input_reader(info.origin,info.name){""}else{info.key})
 if check_switch and info.switch_cap!=""{
 self.facts.switch_sites.push((info.switch_cap,sp))
@@ -2072,6 +2081,7 @@ if(e=="fs"or e=="io")and(raw or byp.contains("fs")or not self.handled.contains("
 }
 CImplMethod(id)=>{
 let info=self.prog.impl_targets[id]
+self.note_reach(info.pkg,info.key)
 self.note_input(info.key)
 let raw=not self.handled.is_empty()and fn_reaches_raw(self.prog,mut self.memo,info.key)
 let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,info.key)}
@@ -2564,6 +2574,55 @@ if mask.is_empty()and not quiet_async{ return es }
 es.filter(|e|not mask.contains(e)and not(quiet_async and e=="async"))
 }
 
+// The private functions, by key, that run only while a file system in memory is in place: some call is made there, and none that `real` ones make is made elsewhere. (A function that nothing
+// calls is judged as if something did, and so is one that writes a closure or names a function as a value: what it gives back or keeps may run when the replacement is gone.)
+fn answered_fns(walks:List[FnWalk])->Set[Str]{
+var calls:Map[Str,List[(Str,Bool)]]=Map.new()
+var called:Set[Str]=Set.new()
+var under:List[Str]=[]
+for fw in walks{
+if fw.facts.reach.is_empty(){ continue }
+calls.insert(fw.f.key,calls.get(fw.f.key).unwrap_or([])+fw.facts.reach)
+for r in fw.facts.reach{
+if r.0!=fw.f.key{ called.insert(r.0) }
+if r.1{ under.push(r.0) }
+}
+}
+var real:List[Str]=[]
+for fw in walks{
+let f=fw.f
+let hidden=not f.is_pub and not f.is_trait_impl and not f.is_dep_entry and(f.kind==core_ir.FnKind.KFn or f.kind==core_ir.FnKind.KMethod)
+if not hidden or not called.contains(f.key)or(not fw.facts.reach.is_empty()or not fw.facts.fs_sites.is_empty())and leaves_code(f.body){ real.push(f.key) }
+}
+let open=closure_of(calls,real,false)
+var out=closure_of(calls,under,true)
+for k in open.to_list(){ let _=out.remove(k) }
+out
+}
+
+// Whether a body makes a function value, which may run after the call of its function.
+fn leaves_code(body:core_ir.CoreExpr)->Bool{
+every(body).any(|e|match e.kind{
+CClosure{..}|CFnRef{..}=>true
+_=>false
+})
+}
+
+// `from` and what they lead to through `calls`: through all of them, or through those that nothing answers.
+fn closure_of(calls:Map[Str,List[(Str,Bool)]],from:List[Str],all:Bool)->Set[Str]{
+var out:Set[Str]=Set.new()
+var stack=from
+loop{
+let k=match stack.pop(){
+some(k)=>k
+none=>break
+}
+if not out.insert(k){ continue }
+for r in calls.get(k).unwrap_or([]){ if all or not r.1{ stack.push(r.0) } }
+}
+out
+}
+
 // --- Provenance (Why) computation using O(1) walk_idx lookup ---
 fn chain_of(walks:List[FnWalk],walk_idx:Map[Str,Int],eff_map:Map[Str,List[Str]],key:Str,eff:Str,depth:Int)->List[Str]{
 let idx=match walk_idx.get(key){
@@ -2639,7 +2698,7 @@ made:Map[Str,Bool]
 open:List[Str]
 }
 
-// The values each variable of a body is given; none for one that has another too (a parameter, what a pattern binds) or that another function may change.
+// The values each variable of a body is given, or is taken out of (what a pattern binds); none for one that has another too (a parameter) or that another function may change.
 fn sources(prog:core_ir.CoreProgram,body:core_ir.CoreExpr)->Map[Int,List[core_ir.CoreExpr]]{
 var out:Map[Int,List[core_ir.CoreExpr]]=Map.new()
 var lost:Set[Int]=Set.new()
@@ -2647,28 +2706,38 @@ var bound:Set[Int]=Set.new()
 for x in every(body){
 match x.kind{
 CLet{local_id,name,init,is_assign,..}=>{
-if is_assign and(name=="*"or name==""){ lost.insert(local_id) }
+// (no name: a part of the variable, `xs[0] = c`, which holds what it held and `c`)
+if is_assign and name=="*"{ lost.insert(local_id) }
 else{
 if not is_assign{ bound.insert(local_id) }
-var all=out.get(local_id).unwrap_or([])
-all.push(init)
-out.insert(local_id,all)
+out.insert(local_id,out.get(local_id).unwrap_or([])+[init])
+}
+}
+CSeq{items,kind}=>{
+let locals=match kind{
+SMatch(_,l)|SFor(l)|SBind(l)=>l
+_=>[]
+}
+for l in locals{
+if items.is_empty(){ continue }
+bound.insert(l)
+out.insert(l,out.get(l).unwrap_or([])+[items[0]])
 }
 }
 CCall{target,args,mut_args,..}=>{
-// (a method that the program gives to a type of the library may change its receiver)
-let may_change=match target{
-CImplMethod(id)=>prog.impl_targets[id].pkg!="std"
-CTraitMethod(_)=>true
-_=>false
+// (a method that the program gives to a type of the library may change its receiver; one of the library puts nothing into it but what it is given)
+let (ours,library)=match target{
+CImplMethod(id)=>(prog.impl_targets[id].pkg!="std",prog.impl_targets[id].pkg=="std")
+CTraitMethod(_)=>(true,false)
+_=>(false,false)
 }
-for i in if may_change{mut_args+[0]}else{mut_args}{
-if i>=0 and i<args.len(){
-match args[i].kind{
-CVar{local_id,..}=>lost.insert(local_id)
-_=>{}
+for i in if ours{mut_args+[0]}else{mut_args}{
+if i>=0 and i<args.len(){ for l in locals_in(args[i]){ lost.insert(l) } }
 }
-}
+if library and args.len()>1{
+var given:List[core_ir.CoreExpr]=[]
+for i in 1..args.len(){ given.push(args[i]) }
+for l in locals_in(args[0]){ out.insert(l,out.get(l).unwrap_or([])+given) }
 }
 }
 _=>{}
@@ -2676,6 +2745,45 @@ _=>{}
 }
 for l in out.keys(){ if lost.contains(l)or not bound.contains(l){ let _=out.remove(l) } }
 out
+}
+
+fn locals_in(e:core_ir.CoreExpr)->List[Int]{
+var out:List[Int]=[]
+for x in every(e){
+match x.kind{
+CVar{local_id,..}=>out.push(local_id)
+_=>{}
+}
+}
+out
+}
+
+// What a value of the type `t` may hold of commands: 0 none, 1 it is one or an `Opt`, a `Res` (not as its error, which `?` hands on), a list or a tuple of such, 2 any other way.
+fn wraps(prog:core_ir.CoreProgram,t:types.Ty)->Int{
+match t{
+TAdt(i,xs)=>{
+if i==prog.command_id{ return 1 }
+if prog.command_adts.contains(i)and i>1{ return 2 }
+let inside=wraps_most(prog,xs)
+if inside==0{0}else if i<2 and(xs.len()<2 or wraps(prog,xs[1])==0){inside}else{2}
+}
+TTuple(xs)=>wraps_most(prog,xs)
+TBuiltin(b,xs)=>{
+let inside=wraps_most(prog,xs)
+if inside==0 or b==types.BuiltinTy.List{inside}else{2}
+}
+TFn(_,_,_)|TDyn(_)|TParam(_)|TVar(_)|TError=>2
+_=>0
+}
+}
+
+fn wraps_most(prog:core_ir.CoreProgram,ts:List[types.Ty])->Int{
+var most=0
+for t in ts{
+let w=wraps(prog,t)
+if w>most{ most=w }
+}
+most
 }
 
 fn is_command(prog:core_ir.CoreProgram,t:core_ir.CallTarget)->Opt[core_ir.ImplTargetInfo]{
@@ -2693,8 +2801,22 @@ method=="output"or method=="status"or method=="spawn"
 }
 
 impl Starts{
-// Whether every value of `e` (a command, in a body whose variables have the values `vars`) was made by the package `pkg`.
+fn all_made(mut self,es:List[core_ir.CoreExpr],pkg:Str,vars:Map[Int,List[core_ir.CoreExpr]],seen:List[Int])->Bool{
+for x in es{ if not self.is_made(x,pkg,vars,seen){ return false } }
+true
+}
+
+// Whether every command that is the value of `e`, or inside it, was made by the package `pkg` (`vars`: the values of the variables of the body).
 fn is_made(mut self,e:core_ir.CoreExpr,pkg:Str,vars:Map[Int,List[core_ir.CoreExpr]],seen:List[Int])->Bool{
+let holds=wraps(self.prog,e.ty)
+if holds==0{
+// (a node with no type of its own says nothing, a literal is one)
+return e.ty!=types.Ty.TUnit or match e.kind{
+CLit=>true
+_=>false
+}
+}
+if holds==2{ return false }
 match e.kind{
 CVar{local_id,..}=>{
 if seen.contains(local_id){ return true }
@@ -2711,6 +2833,9 @@ SBranch(n)|SMatch(n,_)=>{
 for k in n..items.len(){ if not self.is_made(items[k],pkg,vars,seen){ return false } }
 items.len()>n
 }
+SList|STuple=>self.all_made(items,pkg,vars,seen)
+// (a part of the first: `x?`, `xs[i]`, `t.0`; or `xs + ys`. A constant is left out, so that the first is an index then)
+SPlain=>not items.is_empty()and wraps(self.prog,items[0].ty)==1 and self.all_made(items,pkg,vars,seen)
 // (the value goes out of the function there, and is judged there)
 SReturn=>true
 _=>false
@@ -2725,9 +2850,11 @@ CImplMethod(id)=>{
 let info=self.prog.impl_targets[id]
 match is_command(self.prog,target){
 some(_)=>not args.is_empty()and self.is_made(args[0],pkg,vars,seen)
-none=>info.pkg==pkg and self.makes(info.key)
+// (`o.unwrap()`, `xs.get(i)`: the library has no command but those it is given)
+none=>if info.pkg=="std"{ not args.is_empty()and wraps(self.prog,args[0].ty)==1 and self.all_made(args,pkg,vars,seen) }else{ info.pkg==pkg and self.makes(info.key) }
 }
 }
+CBuiltin{name}=>(name=="some"or name=="ok"or name=="err")and self.all_made(args,pkg,vars,seen)
 _=>false
 }
 _=>false
@@ -2971,6 +3098,7 @@ if not changed{ break }
 }
 
 check_starts(prog,mut found)
+let answered:Set[Str]=if prog.pkg_halves.is_empty(){Set.new()}else{answered_fns(walks)}
 
 var entries:List[Entry]=[]
 var main_effs:List[Str]=[]
@@ -3058,7 +3186,8 @@ none=>{}
 match prog.pkg_halves.get(f.pkg){
 some(held)=>{
 var seen_fs:List[Int]=[]
-for fs in fw.facts.fs_sites{
+// (a call of `std.fs` that has a half is done when it returns; another function may keep something for later)
+for fs in if answered.contains(f.key){fw.facts.fs_sites.filter(|s|s.0=="fs")}else{fw.facts.fs_sites}{
 let miss=match fs.0{
 "fs:read"|"fs:write"=>if held.contains(fs.0){""}else{fs.0}
 "fs:both"=>if not held.contains("fs:read"){"fs:read"}else if not held.contains("fs:write"){"fs:write"}else{""}
