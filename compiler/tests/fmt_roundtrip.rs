@@ -213,3 +213,33 @@ fn a_bit_or_that_starts_a_line_leaves_the_closures_after_it_alone() {
         assert!(formatted.contains(want), "want {want:?} in\n{formatted}");
     }
 }
+
+/// The tree `siq parse` shows of `path`, without the places in the file.
+fn tree_of(path: &std::path::Path) -> String {
+    let out = run_siq(&["parse", path.to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.starts_with("Module"), "{}: {}", path.display(), &text[..text.len().min(400)]);
+    let place = |l: &&str| ["lo: ", "hi: ", "sig_end: "].iter().any(|p| l.trim_start().starts_with(p));
+    text.lines().filter(|l| !place(l)).collect::<Vec<_>>().join("\n")
+}
+
+/// `compiler/std/core.sq`, where `pub(pkg) fn` follows `@intrinsic` functions without a body: `fmt` is idempotent on it and keeps its tree,
+/// and keeps the visibility of each such function apart from the declaration before it.
+#[test]
+fn core_formats_without_changing_what_it_says() {
+    let tmp = common::scratch("fmt_core");
+    let original = common::root().join("compiler/std/core.sq");
+    let path = tmp.join("core.sq");
+    fs::copy(&original, &path).unwrap();
+    assert!(run_siq(&["fmt", path.to_str().unwrap()]).status.success());
+    let once = fs::read_to_string(&path).unwrap();
+    assert!(run_siq(&["fmt", path.to_str().unwrap()]).status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), once, "fmt of core.sq is not idempotent");
+    let (before, after) = (tree_of(&original), tree_of(&path));
+    let first = before.lines().zip(after.lines()).position(|(a, b)| a != b);
+    assert!(before == after, "fmt changed the meaning of core.sq: the trees differ at line {first:?}");
+    let count = |t: &str| t.lines().filter(|l| l.trim_end() == "@intrinsic").count();
+    let source = fs::read_to_string(&original).unwrap().replace("\r\n", "\n");
+    assert_eq!(count(&once.replace("\r\n", "\n")), count(&source));
+    assert!(once.contains("@intrinsic\npub(pkg) fn "), "{}", &once[..once.len().min(2000)]);
+}
