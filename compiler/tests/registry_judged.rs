@@ -21,10 +21,18 @@ fn read(p: PathBuf) -> String {
 }
 
 /// Every file and directory below `dir` with the bytes of the files, sorted: what a refused command must leave as it was.
+fn only_the_lock(target: &Path) -> bool {
+    std::fs::read_dir(target).unwrap().all(|e| e.unwrap().file_name() == "siq-pkg.lock")
+}
+
 fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
     fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, Vec<u8>)>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let e = e.unwrap();
+            // The lock `siq add` and `siq pkg fetch` take in `target/` is no part of what the package is.
+            if rel.is_empty() && e.file_name() == "target" && only_the_lock(&e.path()) {
+                continue;
+            }
             let at = format!("{rel}/{}", e.file_name().to_string_lossy());
             if e.file_type().unwrap().is_dir() {
                 out.push((at.clone(), Vec::new()));

@@ -2,6 +2,7 @@
 use std.fs
 use std.io
 use std.env
+use std.time
 use pkg.build
 use pkg.dbgwarn
 use pkg.diag
@@ -13,6 +14,7 @@ use pkg.registry
 use pkg.pkgsolve
 use pkg.pkgnames
 use pkg.proc
+use pkg.rundir
 use pkg.textcut
 // The value after a flag (`--registry DIR`), if the flag is there.
 fn option(args:List[Str],flag:Str)->Opt[Str]{
@@ -131,7 +133,7 @@ err(_)=>err("cannot create the directory `{path}`")
 }
 }
 /// `siq pkg SUBCOMMAND ...`.
-pub fn cli(args:List[Str])!fs!net!io!unsafe!ffi!env{
+pub fn cli(args:List[Str])!fs!net!io!unsafe!ffi!env!time{
 let sub=if args.len()>1{args[1]}else{""}
 let rest=args.drop(2)
 let result=if sub=="pack"{
@@ -541,6 +543,24 @@ return err(e)
 write_cache(root,l)?
 ok("fetched")
 }
+// `siq add` and `siq pkg fetch` read the manifest, the lock and `.siq` and write them: one at a time in a package, so that none takes
+// back what another added or removes what another holds in `ASIDE`. Another one is waited for.
+fn hold(root:Str)->Res[fs.File,Str]!fs!io!time{
+let path=manifest.join(root,"target/siq-pkg.lock")
+let _made=fs.create_dir(manifest.join(root,"target"))
+for tried in 0..1200{
+match rundir.lock(path)?{
+some(f)=>return ok(f)
+none=>{
+if tried==0{
+io.eprint("waiting for another `siq add` or `siq pkg fetch` in this package")
+}
+time.sleep(time.Duration.from_millis(100))
+}
+}
+}
+err("another `siq add` or `siq pkg fetch` has held `{path}` for two minutes: nothing is changed")
+}
 // Where `siq add` keeps the copies it replaces until everything is written.
 const ASIDE=".siq/old"
 // What `siq add` has changed on disk, so that all of it can be taken back when a later step fails.
@@ -634,13 +654,13 @@ left.push(c.dirs[k])
 }
 left.join(", ")
 }
-fn add_cmd(args:List[Str])->Res[Int,Str]!fs!net!io!env!stdio{
+fn add_cmd(args:List[Str])->Res[Int,Str]!fs!net!io!env!stdio!time{
 let free=plain(args)
 if free.is_empty(){
 return err("usage: siq add NAME[@REQ] --registry DIR [--grant LIST] [--accept-cap NAME:CAP] [--accept-caps] [--accept-registry]")
 }
 let(name,asked)=textcut.split_once(free[0],"@").unwrap_or((free[0],""))
-let p=the_package(".")?
+let found=the_package(".")?
 if not registry.valid_name(name){
 return err("`{name}` is not a package name (lower-case letters, digits and `_`)")
 }
@@ -648,6 +668,9 @@ return err("`{name}` is not a package name (lower-case letters, digits and `_`)"
 if free[0].contains("@")and not manifest.valid_requirement(asked){
 return err("requirement `{asked}` must look like `1`, `1.2` or `1.2.3`")
 }
+// (the manifest is read again under the lock: what another `siq add` wrote meanwhile is in it)
+let _held=hold(found.root)?
+let p=the_package(".")?
 // A registry is written into `siq.toml` with `/` (a `\` would be an escape there), which every system reads.
 let reg=match registry_of(args,p){
 some(r)=>r.replace("\\","/")
@@ -864,7 +887,7 @@ lockfile.write(root,lockfile.Lock{deps:current,api:before.api})?
 ok((report,current))
 }
 /// `siq add NAME[@REQ] --registry DIR [--grant LIST] [--accept-cap NAME:CAP] [--accept-caps] [--accept-registry]`.
-pub fn add_cli(args:List[Str])!fs!net!io!unsafe!ffi!env!stdio{
+pub fn add_cli(args:List[Str])!fs!net!io!unsafe!ffi!env!stdio!time{
 match add_cmd(args.drop(1)){
 ok(_)=>{}
 err(message)=>die(message,1)
@@ -876,7 +899,8 @@ some(l)=>ok(l)
 none=>err("no {lockfile.LOCK}: nothing is pinned yet (`siq add NAME --registry DIR` or `siq lock`)")
 }
 }
-fn fetch_cmd(args:List[Str])->Res[Int,Str]!fs!net!io!env{
+fn fetch_cmd(args:List[Str])->Res[Int,Str]!fs!net!io!env!time{
+let _held=hold(the_package(".")?.root)?
 let p=the_package(".")?
 let l=lock_of(p)?
 let reg=registry_of(args,p)

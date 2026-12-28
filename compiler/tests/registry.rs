@@ -647,6 +647,10 @@ fn files_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     while let Some(d) = todo.pop() {
         for e in std::fs::read_dir(&d).unwrap() {
             let p = e.unwrap().path();
+            // The lock `siq add` and `siq pkg fetch` take in `target/` is no part of what the package is.
+            if p.ends_with("target/siq-pkg.lock") {
+                continue;
+            }
             if p.is_dir() {
                 todo.push(p);
             } else {
