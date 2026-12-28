@@ -37,7 +37,7 @@ LOGS = COMPILER / "target" / "run_all"
 # when threads and sockets get their turn (cancel, contain, determinism, h2, shutdown, traps: each has failed on a loaded machine): run alone, after the rest.
 # (A limit of tens of seconds around work of a moment only ends a hang or tells linear from quadratic: such a test stays with the others. `ctcheck` compiles
 # the library within its 20 s, so it does not.)
-SERIAL = ["audio_win", "bench", "bigint_text", "bytes_speed", "cancel", "contain", "determinism", "fixed_clock_sockets", "h2", "http_hardening", "intervals_scale",
+SERIAL = ["audio_win", "bench", "bigint_text", "bytes_speed", "cancel", "contain", "crossing", "determinism", "fixed_clock_sockets", "h2", "http_hardening", "intervals_scale",
           "native", "notify", "proc_capture", "proc_spawn", "proc_talk", "quadratic", "shared_conns", "shutdown", "spawn_thread",
           "str_append", "task", "text_speed", "traps", "yield_timers"]
 # Single tests of the same kind in a binary too long to run alone as a whole: left out of the run beside the others, run by name after it.

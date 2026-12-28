@@ -1,0 +1,105 @@
+// What the threads of the runtime hand to each other, a little of everything, for a machine whose processors order memory weakly (AArch64): thread
+// ends and what they leave (results, counts of live objects, free lists of the slot the next thread gets), counts of values that two threads hold,
+// the scheduler's word, sleeping and waking, short `par_map` calls, a job pool, locks. Built with `--check-leaks`; `stress.sh` runs it many times.
+// The output is the same on any number of threads.
+use std.io
+use std.env
+use std.task
+
+fn touch(v: List[Str], n: Int) -> Int {
+    var t = 0
+    for i in 0..n {
+        let pair = [v, v]
+        t += pair[i % 2].len()
+    }
+    t
+}
+
+// Threads that end at once: the joiner often finds them gone and asks nothing of the system.
+fn ends(rounds: Int) -> Int {
+    var t = 0
+    for k in 0..rounds {
+        let a = task.spawn_thread(|| ["r{k}", "s{k}"])
+        let b = task.spawn_thread(|| "t{k}".len())
+        var spin = 0
+        while not a.is_done() and spin < 100000 {
+            spin += 1
+        }
+        let r = a.join()
+        t += r.len() + (if r[0] == "r{k}" { 1 } else { 0 }) + b.join()
+    }
+    t
+}
+
+fn held(rounds: Int) -> Int {
+    var t = 0
+    for k in 0..rounds {
+        let v = ["a{k}", "b{k}"]
+        let s = Shared.new(v)
+        let h = task.spawn_thread(|| s.read(|w| touch(w, 3000)))
+        t += touch(v, 3000) + h.join()
+    }
+    t
+}
+
+fn jobs(rounds: Int) -> Int {
+    let pool = task.job_pool(4)
+    var all: List[task.Job[List[Str]]] = []
+    for k in 0..rounds {
+        let v = ["j{k}"]
+        all.push(pool.submit(|| v))
+    }
+    var t = 0
+    for j in all {
+        t += j.join().len()
+    }
+    pool.close()
+    t
+}
+
+fn channels(rounds: Int) -> Int !async {
+    let ch: task.Channel[List[Str]] = task.channel()
+    let kept = ["x{rounds}", "y"]
+    task.scope(|s| {
+        let takers = [1, 2, 3, 4].map(|_n| s.spawn(|| {
+            var t = 0
+            loop {
+                match ch.recv() {
+                    some(v) => t += touch(v, 5)
+                    none => break
+                }
+            }
+            t
+        }))
+        let givers = [1, 2, 3, 4].map(|_n| s.spawn(|| {
+            for i in 0..rounds {
+                ch.send(kept)
+                if i % 16 == 0 {
+                    task.yield_now()
+                }
+            }
+        }))
+        for g in givers {
+            g.join()
+        }
+        ch.close()
+        takers.map(|h| h.join()).sum()
+    })
+}
+
+pub fn main() !io !async {
+    let n = match env.args().first() {
+        some(a) => a.parse_int().unwrap_or(1)
+        none => 1
+    }
+    for _r in 0..n {
+        var few = 0
+        for k in 0..200 {
+            let names = ["a{k}", "bb{k}", "ccc{k}"]
+            few += task.par_map(names, |x| "<{x}>").join("").len()
+        }
+        let c = channels(200)
+        task.sleep(1)
+        io.print("{few} {c} {ends(60)} {held(60)} {jobs(200)}")
+    }
+}

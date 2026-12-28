@@ -2022,6 +2022,8 @@ spushes:List[(Int,Int,Int)]
 sdrain:Int
 squeuing:Bool
 threads:Bool
+// Whether a thread may start after values exist (`starts_late`): what crosses is then marked shared though no thread runs yet.
+late:Bool
 // The thread routines (`threads.sq`), and whether the program calls them.
 th:threads.Threads
 uses_threads:Bool
@@ -6767,6 +6769,38 @@ out.push(k)
 }
 }
 out
+}
+/// Whether a program may start a thread after it has made values: a place other than the one of `sys_run_main` (the pool that `SIQ_THREADS` asks for, made
+/// before the first step of `main`) makes one or lets `sys_grow` make some. A second place in `sys_run_main` is one the optimizer brought there.
+fn starts_late(funcs:List[sir.Func],needed:List[Int])->Bool{
+for k in needed{
+let from=funcs[k].name
+var own_places=if from=="task.sys_run_main"{1}else{0}
+for blk in funcs[k].blocks{
+for x in blk.insts{
+match funcs[k].values[x].def{
+DInst(IBuiltin(n,_))=>{
+if n=="task.sys_thread"and from!="task.sys_grow"{
+if own_places==0{
+return true
+}
+own_places-=1
+}
+}
+DInst(ICall(g,_))=>{
+if funcs[g].name=="task.sys_grow"{
+if own_places==0{
+return true
+}
+own_places-=1
+}
+}
+_=>{}
+}
+}
+}
+}
+false
 }
 impl Gen{
 fn is_heap(self,t:types.Ty)->Bool{
@@ -12714,18 +12748,97 @@ _=>{}
 }
 false
 }
+// The object in rdi, of type `t`, may be reached by another thread from here on (`share_T`, `force` its rsi). The mark cannot wait for the first
+// thread: the scheduler keeps values in words whose types are gone, and cells and frames that threads made later reach hold them. Only where every
+// thread there will be is made before `main` begins (`starts_late`) does a program that has none leave its counts plain.
+fn share_crossing(mut self,t:types.Ty,force:Int){
+let alone=self.a.new_label()
+if not self.late{
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(runtime.D_THREADS),0)
+self.a.jcc(x64.CC_E,alone)
+}
+self.a.mov_ri(RSI,force)
+let l=self.share_label(t)
+self.a.call(l)
+self.a.bind(alone)
+}
+// Whether the closure `f`, for which `take` takes a lock, may still hold its captures when a lock is let go: a way from `take` to a
+// `Shared.sys_put` without the `drop` of `f` (of any cell: the answer yes only costs a mark that was not needed).
+fn closure_outlives_lock(self,take:Int,f:Int)->Bool{
+var seen:Set[Int]=Set.new()
+var todo:List[Int]=[]
+for b in 0..self.f.blocks.len(){
+if self.f.blocks[b].insts.contains(take){
+todo.push(b)
+}
+}
+var first=true
+loop{
+match todo.pop(){
+some(b)=>{
+var on=not first
+first=false
+var gone=false
+for x in self.f.blocks[b].insts{
+if x==take{
+if on{
+// Round a loop to the lock again: `f` was not dropped on the way.
+return true
+}
+on=true
+continue
+}
+if not on{
+continue
+}
+match self.f.values[x].def{
+DInst(IDrop(d))=>{
+if d==f{
+gone=true
+break
+}
+}
+DInst(IBuiltin(n,_))=>{
+if n=="Shared.sys_put"{
+return true
+}
+}
+_=>{}
+}
+}
+if not gone{
+match self.f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+if seen.insert(s){
+todo.push(s)
+}
+}
+}
+none=>{}
+}
+}
+}
+none=>return false
+}
+}
+}
 // `Shared[T]`: `[count | lock | value]`; `Atomic[T]`: `[count | value]`. Both are made shared (an atomic count)
 // from the start: they are there to cross threads. The lock is a word: 0 free, else held (`threads.sq`, `lock_routines`).
 fn cell_builtin(mut self,v:Int,name:Str,args:List[Int]){
 if name=="Shared.new"or name=="Atomic.new"{
 let shared=name=="Shared.new"
 let x=args[0]
-if shared and self.threads and self.is_heap(self.f.ty(x)){
-// What the value holds with other owners is shared (it may cross with the cell).
+let kept=shared and self.is_heap(self.f.ty(x))
+if kept{
+// The value is the cell's now (`rc.builtin_consumes`: the operand may live in a register a call takes, so it is kept on the stack). It is
+// marked shared when its maker keeps it too, and so is what it holds with other owners: another thread may reach them through the cell.
 self.load(RDI,x)
-self.a.mov_ri(RSI,0)
-let l=self.share_label(self.f.ty(x))
-self.a.call(l)
+self.a.push(RDI)
+self.a.push(RDI)
+if self.threads{
+self.share_crossing(self.f.ty(x),0)
+}
 }
 self.a.mov_ri(RDI,if shared{24}else{16})
 self.a.call(self.rt.alloc)
@@ -12734,20 +12847,21 @@ self.a.store(B64,x64.mem_base(RAX,0),RCX)
 if shared{
 self.a.store_imm(B64,x64.mem_base(RAX,8),0)
 }
+if kept{
+self.a.pop(RCX)
+self.a.pop(RCX)
+self.a.store(B64,x64.mem_base(RAX,16),RCX)
+}else{
 self.cell_store(RAX,if shared{16}else{8},x)
-// The value is borrowed: the cell holds a new reference to it.
-if shared and self.is_heap(self.f.ty(x)){
-self.a.load(B64,RCX,x64.mem_base(RAX,16))
-self.dup_inline(RCX)
 }
 self.store(v,RAX)
 }else if name=="Shared.sys_take"or name=="Shared.sys_take_in_place"{
-// What the closure holds may go into the value: shared first. Then the lock, and the value out of the cell.
-if self.threads{
+// What the closure holds may go into the value: shared first. Then the lock, and the value out of the cell. What the closure alone holds needs
+// no mark when the closure is gone before the lock is let go (the cell is then its only owner); else it has two owners when another thread looks.
+if self.threads and args[0]!=args[1]{
 self.load(RDI,args[1])
-self.a.mov_ri(RSI,0)
-let l=self.share_label(self.f.ty(args[1]))
-self.a.call(l)
+let force=if self.closure_outlives_lock(v,args[1]){1}else{0}
+self.share_crossing(self.f.ty(args[1]),force)
 }
 self.load(RDI,args[0])
 self.a.push(RDI)
@@ -12813,9 +12927,7 @@ if self.threads and self.is_heap(t){
 self.load(RDI,x)
 self.a.push(RDI)
 self.a.push(RDI)
-self.a.mov_ri(RSI,0)
-let l=self.share_label(t)
-self.a.call(l)
+self.share_crossing(t,0)
 self.a.pop(RAX)
 self.a.pop(RAX)
 self.store(v,RAX)
@@ -13063,30 +13175,17 @@ self.a.store(B64,x64.mem_data(task_word()),RAX)
 }else if name=="task.sys_share_all"{
 let t=self.f.ty(args[0])
 if self.threads and self.is_heap(t){
-let alone=self.a.new_label()
-self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(runtime.D_THREADS),0)
-self.a.jcc(x64.CC_E,alone)
 self.load(RDI,args[0])
-self.a.mov_ri(RSI,1)
-let l=self.share_label(t)
-self.a.call(l)
-self.a.bind(alone)
+self.share_crossing(t,1)
 }
 }else if name=="task.sys_send_box"{
-// A value another task may take, on another thread: once threads run, what it holds is shared first (tasks
-// start on other threads only after `sys_run_main` started them).
+// A value another task may take, on another thread: what it holds is shared first.
 let t=self.f.ty(args[0])
 if self.threads and self.is_heap(t){
-let alone=self.a.new_label()
 self.load(RDI,args[0])
 self.a.push(RDI)
 self.a.push(RDI)
-self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(runtime.D_THREADS),0)
-self.a.jcc(x64.CC_E,alone)
-self.a.mov_ri(RSI,0)
-let l=self.share_label(t)
-self.a.call(l)
-self.a.bind(alone)
+self.share_crossing(t,0)
 self.a.pop(RAX)
 self.a.pop(RAX)
 self.store(v,RAX)
@@ -14668,7 +14767,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0,overflow:0,overflow_big:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),row_drop:-1,tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
+var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0,overflow:0,overflow_big:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,late:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),row_drop:-1,tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
@@ -15281,6 +15380,7 @@ _=>{}
 }
 }
 }
+g.late=g.threads and not cx.sim and starts_late(funcs,needed)
 }
 // 5.12w1: a library has the thread of its host and no other: the pool of threads (`par_map`, `task.thread`) is started by the runtime of a program.
 if cx.lib and g.threads{
