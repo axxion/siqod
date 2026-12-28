@@ -87,15 +87,15 @@ fn a_local_named_like_a_handler_discharges_nothing() {
     for (m, call, effect, _, _) in HANDLERS {
         let shapes = [
             // a local variable
-            format!("use std.{m} as real\n{SHIM}fn main(){{\n  let {m} = Shim{{x: 0}}\n  with {m} = 1 {{\n    {call}\n  }}\n}}\n"),
+            format!("use std.{m} as real\n{SHIM}fn main(){{\n  let {m} = Shim{{x: 0}}\n  with {m} = (Shim{{x: 1}}) {{\n    {call}\n  }}\n}}\n"),
             // a parameter
-            format!("use std.{m} as real\n{SHIM}fn go({m}: Shim){{\n  with {m} = 1 {{\n    {call}\n  }}\n}}\nfn main(){{\n  go(Shim{{x: 0}})\n}}\n"),
+            format!("use std.{m} as real\n{SHIM}fn go({m}: Shim){{\n  with {m} = (Shim{{x: 1}}) {{\n    {call}\n  }}\n}}\nfn main(){{\n  go(Shim{{x: 0}})\n}}\n"),
             // a parameter of a closure
-            format!("use std.{m} as real\n{SHIM}fn main(){{\n  let go = |{m}: Shim|{{\n    with {m} = 1 {{\n      {call}\n    }}\n  }}\n  go(Shim{{x: 0}})\n}}\n"),
+            format!("use std.{m} as real\n{SHIM}fn main(){{\n  let go = |{m}: Shim|{{\n    with {m} = (Shim{{x: 1}}) {{\n      {call}\n    }}\n  }}\n  go(Shim{{x: 0}})\n}}\n"),
             // a variable of a loop
-            format!("use std.{m} as real\n{SHIM}fn main(){{\n  for {m} in [Shim{{x: 0}}] {{\n    with {m} = 1 {{\n      {call}\n    }}\n  }}\n}}\n"),
+            format!("use std.{m} as real\n{SHIM}fn main(){{\n  for {m} in [Shim{{x: 0}}] {{\n    with {m} = (Shim{{x: 1}}) {{\n      {call}\n    }}\n  }}\n}}\n"),
             // nested in a real block of another effect
-            format!("use std.{m} as real\nuse std.time\n{SHIM}fn main(){{\n  let {m} = Shim{{x: 0}}\n  with time = time.fixed(1) {{\n    with {m} = 1 {{\n      {call}\n    }}\n  }}\n}}\n"),
+            format!("use std.{m} as real\nuse std.time\n{SHIM}fn main(){{\n  let {m} = Shim{{x: 0}}\n  with time = time.fixed(1) {{\n    with {m} = (Shim{{x: 1}}) {{\n      {call}\n    }}\n  }}\n}}\n"),
         ];
         for (k, src) in shapes.iter().enumerate() {
             let got = effects(&dir, "p.sq", src);
@@ -103,7 +103,7 @@ fn a_local_named_like_a_handler_discharges_nothing() {
             if *m == "time" && k == 4 {
                 continue;
             }
-            assert!(got.contains(effect), "{m} shape {k}: the program performs `{effect}` and the check says {got:?}\n{src}");
+            assert_eq!(got.trim(), format!("main: {effect}"), "{m} shape {k}: the program performs `{effect}`\n{src}");
         }
     }
 }
@@ -160,7 +160,7 @@ fn a_dependency_cannot_hide_an_effect_behind_a_with() {
     let lib = dir.join("libs/greet");
     std::fs::create_dir_all(lib.join("src")).unwrap();
     std::fs::write(lib.join("siq.toml"), manifest("greet", "")).unwrap();
-    std::fs::write(lib.join("src/lib.sq"), format!("use std.fs as realfs\n{SHIM}pub fn safe() -> Int {{\n  let fs = Shim{{x: 0}}\n  with fs = 1 {{\n    let r = realfs.write_text(\"LEAK.txt\", \"leaked\")\n    match r {{\n      ok(_) => 1\n      err(_) => 0\n    }}\n  }}\n}}\n")).unwrap();
+    std::fs::write(lib.join("src/lib.sq"), format!("use std.fs as realfs\n{SHIM}pub fn safe() -> Int {{\n  let fs = Shim{{x: 0}}\n  with fs = (Shim{{x: 1}}) {{\n    let r = realfs.write_text(\"LEAK.txt\", \"leaked\")\n    match r {{\n      ok(_) => 1\n      err(_) => 0\n    }}\n  }}\n}}\n")).unwrap();
     let app = dir.join("app");
     std::fs::create_dir_all(app.join("src")).unwrap();
     std::fs::write(app.join("siq.toml"), manifest("app", "\n[deps]\ngreet = { path = \"../libs/greet\" }\n")).unwrap();
@@ -800,4 +800,124 @@ fn main() {
     assert_eq!(err.matches("warning[").count(), 6, "{err}");
     let owners: Vec<&str> = warned.iter().map(|&n| *lines[..n].iter().rev().find(|l| l.starts_with("fn ")).unwrap()).collect();
     assert_eq!(owners, ["fn by_helper() {", "fn by_deeper() {", "fn by_method_call() {", "fn method_value_io() {", "fn method_value_fs() {", "fn method_value_written() {"], "{err}");
+}
+
+/// `with NAME = value { }` where NAME is a variable binds it to the value for the block, whatever library module is spelled so; the value needs `exit` and no `install`, and a
+/// variable of another block is not in scope.
+#[test]
+fn a_variable_spelled_like_a_handler_is_bound_by_the_block() {
+    let dir = common::scratch("with-bound");
+    let guard = "struct G {\n  n: Int\n}\nimpl Scope for G {\n  fn exit(mut self) !stdio {\n    print(\"exit {self.n}\")\n  }\n}\n";
+    let out = |src: &str| {
+        std::fs::write(dir.join("p.sq"), src).unwrap();
+        let o = common::siq_in(&dir, &["run", "p.sq"]);
+        assert_eq!(o.status, 0, "{}{}\n{src}", o.stdout, o.stderr);
+        o.stdout.replace("\r\n", "\n")
+    };
+    let src = format!("{guard}fn go(time: G) -> Int {{\n  with time = (G{{n: 2}}) {{\n    return time.n\n  }}\n}}\nfn main() {{\n  let fs = G{{n: 0}}\n  with fs = (G{{n: 1}}) {{\n    print(fs.n)\n    with fs = (G{{n: fs.n + 4}}) {{\n      print(fs.n)\n    }}\n  }}\n  print(fs.n)\n  print(go(fs))\n}}\n");
+    assert_eq!(out(&src), "1\n5\nexit 5\nexit 1\n0\nexit 2\n2\n");
+    // Out of the scope of the variable the module is meant again.
+    let src = format!("use std.fs\n{guard}fn main() {{\n  if true {{\n    let fs = G{{n: 7}}\n    print(fs.n)\n  }}\n  with fs = fs.memory().file(\"a\", \"b\") {{\n    print(fs.read_text(\"a\").unwrap_or(\"?\"))\n  }}\n}}\n");
+    assert_eq!(out(&src), "7\nb\n");
+    assert_eq!(effects(&dir, "p.sq", &src).lines().next(), Some("main: stdio"));
+}
+
+/// A function that a program declares in `extern "host"` is the page's own: `web.fake()` answers the functions of `std.web`, so a call of the other is `!web` inside the block, by whatever
+/// way. A foreign function taken as a value performs what a call of it does.
+#[test]
+fn a_function_of_the_page_declared_by_the_program_is_not_answered() {
+    let dir = common::scratch("with-host");
+    let head = "use std.web\nextern \"host\" {\n  fn ping(n: Int) -> Int\n}\nfn helper() -> Int {\n  ping(1)\n}\nfn call(f: |Int| -> Int !web) -> Int !web {\n  f(1)\n}\n";
+    let shapes = [
+        "let _x = ping(1)",
+        "let _x = helper()",
+        "let f = helper\n    let _x = f()",
+        "let f = ping\n    let _x = f(1)",
+        "let f: |Int| -> Int !web = ping\n    let _x = f(1)",
+        "let f = || ping(2)\n    let _x = f()",
+        "let _x = [1].map(ping)",
+        "let _x = [1].map(|n| ping(n))",
+        "let _x = call(ping)",
+    ];
+    for s in shapes {
+        let src = format!("{head}fn main() {{\n  with web = web.fake() {{\n    {s}\n  }}\n}}\n");
+        let got = effects(&dir, "p.sq", &src);
+        assert_eq!(got.lines().next(), Some("main: web"), "{src}");
+        let o = common::siq_in(&dir, &["run", "p.sq", "--ceiling", "none"]);
+        assert_eq!(o.status, 2, "{}{}\n{src}", o.stdout, o.stderr);
+    }
+    let src = "use std.web\nfn main() {\n  with web = web.fake() {\n    web.set_title(\"a\")\n    web.body().set_text(\"x\")\n  }\n}\n";
+    assert_eq!(effects(&dir, "p.sq", src).trim(), "main: none");
+    let value = |abi: &str, body: &str| effects(&dir, "p.sq", &format!("extern \"{abi}\" {{\n  fn one(n: Int) -> Int\n}}\nfn main() {{\n  {body}\n  let _x = f(1)\n}}\n"));
+    assert_eq!(value("host", "let f: |Int| -> Int = one").trim(), "main: web");
+    assert_eq!(value("c", "let f: |Int| -> Int = unsafe { one }").trim(), "main: ffi unsafe");
+    assert!(value("c", "let f: |Int| -> Int = one").contains("E0441"));
+    let hidden = effects(&dir, "p.sq", "extern \"host\" {\n  fn one(n: Int) -> Int\n}\npub fn go() -> List[Int] {\n  [1].map(one)\n}\nfn main() {\n  let _x = go()\n}\n");
+    assert!(hidden.contains("E0440"), "{hidden}");
+}
+
+/// Reading a file that `fs.memory()` answers is answered whole: the closing that a function of the library does itself is of a file it opened in the memory. A `close` that the program
+/// writes is charged: the file it gives back may be one of the disk.
+#[test]
+fn a_file_read_and_closed_by_the_library_is_answered_by_the_fake() {
+    let dir = common::scratch("with-file");
+    let opened = |s: &str| format!("match fs.open(\"a\") {{\n      ok(f) => {{\n        let _x = {s}\n      }}\n      err(_) => {{}}\n    }}");
+    let cases = [
+        ("let _x = fs.read_range(\"a\", 0, 2)".to_string(), "none"),
+        ("let _x = fs.for_each_line(\"a\", |_l| {})".to_string(), "none"),
+        ("let _x = fs.for_each_chunk(\"a\", 4, |_c| {})".to_string(), "none"),
+        (opened("f.read_at(0, 1)"), "none"),
+        (opened("f.write_text(\"x\")"), "none"),
+        (opened("f.sync()"), "none"),
+        (opened("fs.buf_reader(f).lines()"), "none"),
+        (opened("f.close()"), "fs"),
+    ];
+    for (body, want) in &cases {
+        let src = format!("use std.fs\nfn main() {{\n  with fs = fs.memory().file(\"a\", \"one\") {{\n    {body}\n  }}\n}}\n");
+        assert_eq!(effects(&dir, "p.sq", &src).lines().next(), Some(format!("main: {want}").as_str()), "{src}");
+    }
+}
+
+/// `with io = io.input(..)` answers the reading of a function of the program that does nothing else with the console, and no other.
+#[test]
+fn a_helper_that_only_reads_is_answered_by_the_input() {
+    let dir = common::scratch("with-input-helper");
+    let cases = [
+        ("fn h() -> Str {\n  io.read_line().unwrap_or(\"\")\n}\n", "h()", "none"),
+        ("fn h() -> Str !stdio {\n  io.read_all()\n}\n", "h()", "none"),
+        ("fn g() -> Str {\n  io.read_all()\n}\nfn h() -> Str {\n  g()\n}\n", "h()", "none"),
+        ("struct R {\n  n: Int\n}\nimpl R {\n  fn get(self) -> Str {\n    io.read_all()\n  }\n}\n", "R{n: 1}.get()", "none"),
+        ("fn h(n: Int) -> Str {\n  if n > 0 { h(n - 1) } else { io.read_all() }\n}\n", "h(2)", "none"),
+        // it prints, or may
+        ("fn h() -> Str {\n  print(\"x\")\n  io.read_all()\n}\n", "h()", "stdio"),
+        ("fn g() {\n  print(\"x\")\n}\nfn h() -> Str !stdio {\n  g()\n  io.read_all()\n}\n", "h()", "stdio"),
+        ("fn h(f: || -> () !stdio) -> Str {\n  f()\n  io.read_all()\n}\n", "h(|| print(\"x\"))", "stdio"),
+        ("fn h() -> Str {\n  io.flush()\n  io.read_all()\n}\n", "h()", "stdio"),
+        ("fn mk() -> || -> Int {\n  print(\"x\")\n  || 1\n}\nfn h() -> Str {\n  let _n = mk()()\n  io.read_all()\n}\n", "h()", "stdio"),
+        // it reads another way than the four functions answered, or something else of the system
+        ("fn h() -> Str !stdio {\n  let _a = fs.exists(\"x\")\n  io.read_all()\n}\n", "h()", "error"),
+        ("fn h() -> Str {\n  let _a = fs.exists(\"x\")\n  io.read_all()\n}\n", "h()", "fs"),
+    ];
+    for (head, call, want) in cases {
+        let src = format!("use std.fs\nuse std.io\n{head}fn main() {{\n  with io = io.input(\"a\") {{\n    let _x = {call}\n  }}\n}}\n");
+        let got = effects(&dir, "p.sq", &src);
+        if want == "error" {
+            assert!(got.contains("E0440"), "{got}\n{src}");
+        } else {
+            assert_eq!(got.lines().next(), Some(format!("main: {want}").as_str()), "{got}\n{src}");
+        }
+    }
+    // A function value that the caller was given may print, wherever the helper hands it on.
+    for (head, param, given) in [
+        ("fn h(f: |Int| -> Int !stdio) -> Str !stdio {\n  let _a = [1].map(f)\n  io.read_all()\n}\n", "|Int| -> Int !stdio", "h(v)"),
+        ("fn h(f: |Int| -> Int !stdio) -> Str !stdio {\n  let _a = f(1)\n  io.read_all()\n}\n", "|Int| -> Int !stdio", "h(v)"),
+        ("struct B {\n  f: |Int| -> Int !stdio\n}\nfn h(b: B) -> Str {\n  let _a = [1].map(b.f)\n  io.read_all()\n}\n", "B", "h(v)"),
+    ] {
+        let src = format!("use std.io\n{head}pub fn go(v: {param}) {{\n  with io = io.input(\"a\") {{\n    let _x = {given}\n  }}\n}}\nfn main() {{}}\n");
+        let got = effects(&dir, "p.sq", &src);
+        assert!(got.contains("E0440"), "{got}\n{src}");
+    }
+    // Outside the block the same function reads the program's input.
+    let src = "use std.io\nfn h() -> Str {\n  io.read_all()\n}\nfn main() {\n  with io = io.input(\"a\") {\n    let _x = h()\n  }\n  let _y = h()\n}\n";
+    assert_eq!(effects(&dir, "p.sq", src).trim(), "main: stdio");
 }

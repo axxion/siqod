@@ -14,7 +14,7 @@ pub lo:Int
 pub hi:Int
 pub chain:List[Str]
 }
-/// An entry point of the program: `kind` is `main`, `test`, `bench` or `dep-test` (a test block of a dependency).
+/// An entry point of the program: `kind` is `main`, `test`, `bench`, `dep-test` or `dep-bench` (a test or bench block of a dependency).
 pub struct Entry{
 pub kind:Str
 pub name:Str
@@ -65,6 +65,8 @@ keeps:Map[Str,List[Bool]]
 open:List[Str]
 bypass:Map[Str,List[Str]]
 raw:Map[Str,Bool]
+// Whether a function of the program performs `!stdio` by more than reading the input (`fn_talks`).
+talks:Map[Str,Bool]
 // What a function value of the program, and a method it gives to a trait of the library, may perform by a primitive that no replacement answers (`raw_values`).
 of_values:List[Str]
 of_methods:List[Str]
@@ -188,17 +190,36 @@ let _=index.insert(key,0)
 var result:List[List[Str]]=[]
 var looked:List[List[Str]]=[]
 var edges:List[List[Int]]=[]
+// The closures handed to a function that looks at the replacement before it calls them (`guards`), each a node of its own: body, effect of its module, what is looked at.
+var held:Map[Str,(core_ir.CoreExpr,Str,List[Str])]=Map.new()
 var at=0
 while at<keys.len(){
 var dir:List[Str]=[]
 var seen:List[Str]=[]
 var calls:List[Str]=[]
+var lent:List[(core_ir.CoreExpr,List[Str])]=[]
+var owned=""
 match memo.bypass.get(keys[at]){
 some(v)=>dir=v
+none=>match held.get(keys[at]){
+some(h)=>{
+seen=h.2
+owned=h.1
+collect_bypass_edges(prog,memo.fn_idx,h.0,owned,memo.hmods,mut dir,mut seen,mut calls,mut lent)
+}
 none=>match memo.fn_idx.get(keys[at]){
-some(i)=>if prog.fns[i].is_lib{ collect_bypass_edges(prog,prog.fns[i].body,prog.fns[i].owned_eff,memo.hmods,mut dir,mut seen,mut calls) }
+some(i)=>if prog.fns[i].is_lib{
+owned=prog.fns[i].owned_eff
+collect_bypass_edges(prog,memo.fn_idx,prog.fns[i].body,owned,memo.hmods,mut dir,mut seen,mut calls,mut lent)
+}
 none=>{}
 }
+}
+}
+for c in lent{
+let k="closure:{c.0.span.lo}:{c.0.span.hi}:{c.1.join(",")}"
+let _=held.insert(k,(c.0,owned,c.1))
+calls.push(k)
 }
 var to:List[Int]=[]
 for c in calls{
@@ -230,40 +251,99 @@ changed=true
 }
 }
 }
-for i in 0..keys.len(){ let _=memo.bypass.insert(keys[i],result[i]) }
+for i in 0..keys.len(){ if not held.contains(keys[i]){ let _=memo.bypass.insert(keys[i],result[i]) } }
 result[0]
 }
 
-fn collect_bypass_edges(prog:core_ir.CoreProgram,e:core_ir.CoreExpr,owned:Str,hmods:List[Str],mut dir:List[Str],mut seen:List[Str],mut edges:List[Str]){
+// The effect of a function of the page (`extern "host"`).
+fn host_effect(info:core_ir.FnTargetInfo)->Str{
+if info.name.starts_with("audio_"){"audio"}else{"web"}
+}
+
+// Whether the function called asks which replacement of its module's effect is in place.
+fn is_look(info:core_ir.FnTargetInfo,hmods:List[Str])->Bool{
+let m=info.origin.unwrap_or("")
+if not hmods.contains(m){ return false }
+match info.name.split(".").last().unwrap_or(""){
+"sys_fake"|"faked"|"is_fake"|"fake_text"=>true
+// (what `std.web` asks before it calls the page: the page for tests, or its answer)
+"host_of"|"sys_call"=>m=="web"
+_=>false
+}
+}
+
+// The handler modules whose replacement the library function `t` of that module looks at in its own body, before it runs a closure it is given
+// (`fs.File.with_fd` refuses while a file system in memory is in place): what the closure does by a primitive is answered as the function's own primitives are.
+fn guards(prog:core_ir.CoreProgram,idx:Map[Str,Int],t:core_ir.CallTarget)->List[Str]{
+let (key,origin,pkg)=match t{
+CFn(id)=>(prog.fn_targets[id].key,prog.fn_targets[id].origin,prog.fn_targets[id].pkg)
+CImplMethod(id)=>(prog.impl_targets[id].key,prog.impl_targets[id].origin,prog.impl_targets[id].pkg)
+_=>return []
+}
+let m=origin.unwrap_or("")
+if pkg!="std"or not builtins.handler_modules().contains(m){ return [] }
+let body=match idx.get(key){
+some(i)=>prog.fns[i].body
+none=>return []
+}
+for x in every(body){
+match x.kind{
+CCall{target,..}=>match target{
+CFn(id)=>if prog.fn_targets[id].origin==some(m)and is_look(prog.fn_targets[id],[m]){ return [m] }
+_=>{}
+}
+_=>{}
+}
+}
+[]
+}
+
+fn collect_bypass_edges(prog:core_ir.CoreProgram,idx:Map[Str,Int],e:core_ir.CoreExpr,owned:Str,hmods:List[Str],mut dir:List[Str],mut seen:List[Str],mut edges:List[Str],mut lent:List[(core_ir.CoreExpr,List[Str])]){
 match e.kind{
 CLit|CVar{..}=>{}
-CFnRef{target,..}=>target_bypass_edge(prog,target,owned,hmods,mut dir,mut seen,mut edges)
-CLet{init,..}=>collect_bypass_edges(prog,init,owned,hmods,mut dir,mut seen,mut edges)
-CSeq{items,..}=>{ for it in items{ collect_bypass_edges(prog,it,owned,hmods,mut dir,mut seen,mut edges) } }
+CFnRef{target,..}=>target_bypass_edge(prog,idx,target,owned,hmods,mut dir,mut seen,mut edges,mut lent)
+CLet{init,..}=>collect_bypass_edges(prog,idx,init,owned,hmods,mut dir,mut seen,mut edges,mut lent)
+CSeq{items,..}=>{ for it in items{ collect_bypass_edges(prog,idx,it,owned,hmods,mut dir,mut seen,mut edges,mut lent) } }
 CCall{target,args,..}=>{
-target_bypass_edge(prog,target,owned,hmods,mut dir,mut seen,mut edges)
-for a in args{ collect_bypass_edges(prog,a,owned,hmods,mut dir,mut seen,mut edges) }
+target_bypass_edge(prog,idx,target,owned,hmods,mut dir,mut seen,mut edges,mut lent)
+var looks:Opt[List[Str]]=none
+for a in args{
+match a.kind{
+CClosure{body,..}=>{
+let g=match looks{
+some(l)=>l
+none=>guards(prog,idx,target)
 }
-CClosure{body,..}|CUnsafe{body}|CComptime{body}=>collect_bypass_edges(prog,body,owned,hmods,mut dir,mut seen,mut edges)
+looks=some(g)
+if not g.is_empty(){
+lent.push((body,g))
+continue
+}
+}
+_=>{}
+}
+collect_bypass_edges(prog,idx,a,owned,hmods,mut dir,mut seen,mut edges,mut lent)
+}
+}
+CClosure{body,..}|CUnsafe{body}|CComptime{body}=>collect_bypass_edges(prog,idx,body,owned,hmods,mut dir,mut seen,mut edges,mut lent)
 CWith{setup,body,..}=>{
-collect_bypass_edges(prog,setup,owned,hmods,mut dir,mut seen,mut edges)
-collect_bypass_edges(prog,body,owned,hmods,mut dir,mut seen,mut edges)
+collect_bypass_edges(prog,idx,setup,owned,hmods,mut dir,mut seen,mut edges,mut lent)
+collect_bypass_edges(prog,idx,body,owned,hmods,mut dir,mut seen,mut edges,mut lent)
 }
 }
 }
 
-fn target_bypass_edge(prog:core_ir.CoreProgram,t:core_ir.CallTarget,owned:Str,hmods:List[Str],mut dir:List[Str],mut seen:List[Str],mut edges:List[Str]){
+fn target_bypass_edge(prog:core_ir.CoreProgram,idx:Map[Str,Int],t:core_ir.CallTarget,owned:Str,hmods:List[Str],mut dir:List[Str],mut seen:List[Str],mut edges:List[Str],mut lent:List[(core_ir.CoreExpr,List[Str])]){
 match t{
 CFn(id)=>{
 let info=prog.fn_targets[id]
 let m=info.origin.unwrap_or("")
-let short=info.name.split(".").last().unwrap_or("")
-if hmods.contains(m)and(short=="sys_fake"or short=="faked"or short=="is_fake"or short=="fake_text"){
+if is_look(info,hmods){
 if not seen.contains(m){ seen.push(m) }
+}else if info.is_host{
+bypass_owned(host_effect(info),hmods,mut dir)
 }else if info.is_extern{
 bypass_owned(owned,hmods,mut dir)
-}else if info.is_host{
-bypass_owned(if info.name.starts_with("audio_"){"audio"}else{"web"},hmods,mut dir)
 }else if info.is_intrinsic{
 for eff in info.declared{ if hmods.contains(eff)and not dir.contains(eff){ dir.push(eff) } }
 }else if info.pkg=="std"{
@@ -278,7 +358,7 @@ if info.declared.contains("ffi"){ bypass_owned(owned,hmods,mut dir) }
 if not edges.contains(info.key){ edges.push(info.key) }
 }
 }
-CFnVal{callee,..}=>collect_bypass_edges(prog,callee,owned,hmods,mut dir,mut seen,mut edges)
+CFnVal{callee,..}=>collect_bypass_edges(prog,idx,callee,owned,hmods,mut dir,mut seen,mut edges,mut lent)
 // (which impl runs is told from the types at the call that a block is around: `unanswered`)
 CTraitMethod(_)|CBuiltin{..}|CInvariant{..}=>{}
 }
@@ -385,6 +465,117 @@ else if not fn_bypass(prog,mut memo,r.0).is_empty(){ hits=true }
 }
 }
 CBuiltin{..}=>{}
+}
+}
+
+// Whether the function `key` of the program performs `!stdio` by anything but reading the input through `std.io`, in its own body or in the functions it calls.
+// A `with io = io.input(..)` answers the reading and no more, so only the call of a function that does nothing else of the kind is answered by it.
+// What is not known counts: a function value, a trait, any other function of the library, a reader inside a closure or taken as a value (it may run later).
+fn fn_talks(prog:core_ir.CoreProgram,mut memo:Memo,key:Str)->Bool{
+match memo.talks.get(key){
+some(v)=>return v
+none=>{}
+}
+// (each function with whether it is called from a closure, where a reader counts)
+var seen:Set[Str]=Set.new()
+seen.insert("false:{key}")
+var stack=[(key,false)]
+loop{
+let cur=match stack.pop(){
+some(c)=>c
+none=>break
+}
+if not cur.1 and memo.talks.get(cur.0)==some(false){ continue }
+var next:List[(Str,Bool)]=[]
+let talks=match memo.fn_idx.get(cur.0){
+some(i)=>{
+let f=prog.fns[i]
+f.is_lib or on_console(f.performs)or body_talks(prog,f.body,cur.1,mut next)
+}
+none=>true
+}
+if talks{
+let _=memo.talks.insert(key,true)
+return true
+}
+for n in next{ if seen.insert("{n.1}:{n.0}"){ stack.push(n) } }
+}
+let _=memo.talks.insert(key,false)
+false
+}
+
+fn on_console(effects:List[Str])->Bool{
+effects.contains("stdio")or effects.contains("io")
+}
+
+fn body_talks(prog:core_ir.CoreProgram,e:core_ir.CoreExpr,in_closure:Bool,mut next:List[(Str,Bool)])->Bool{
+match e.kind{
+CLit|CVar{..}=>false
+CFnRef{target,..}=>target_talks(prog,target,true,mut next)
+CLet{init,..}=>body_talks(prog,init,in_closure,mut next)
+CSeq{items,..}=>{
+for x in items{ if body_talks(prog,x,in_closure,mut next){ return true } }
+false
+}
+CCall{target,args,..}=>{
+if target_talks(prog,target,in_closure,mut next){ return true }
+match target{
+// (the value called is an expression of its own: `make()()`)
+CFnVal{callee,..}=>if body_talks(prog,callee,in_closure,mut next){ return true }
+_=>{}
+}
+let library=library_key(prog,target)!=""
+for a in args{ if body_talks(prog,a,in_closure,mut next)or value_talks(prog,a,library){ return true } }
+false
+}
+CClosure{body,..}=>body_talks(prog,body,true,mut next)
+CUnsafe{body}|CComptime{body}=>body_talks(prog,body,in_closure,mut next)
+CWith{setup,body,..}=>body_talks(prog,setup,in_closure,mut next)or body_talks(prog,body,in_closure,mut next)
+}
+}
+
+// Whether a value handed to a call may be, or for a function of the library hold, a function that performs `!stdio`: it may run there. (What a closure written there does is read in its body.)
+fn value_talks(prog:core_ir.CoreProgram,a:core_ir.CoreExpr,library:Bool)->Bool{
+match a.kind{
+CClosure{..}=>return false
+_=>{}
+}
+match a.ty{
+TFn(_,_,effects)=>effects.any(|x|x=="stdio"or x=="io"or not is_eff_or_bound(x))
+_=>{
+var held:Set[Str]=Set.new()
+if library{ carried(prog,a.ty,mut held) }
+held.contains("stdio")or held.contains("io")
+}
+}
+}
+
+fn target_talks(prog:core_ir.CoreProgram,t:core_ir.CallTarget,later:Bool,mut next:List[(Str,Bool)])->Bool{
+match t{
+CFn(id)=>{
+let info=prog.fn_targets[id]
+if info.pkg!="std"{
+if info.is_extern or info.is_host or info.is_intrinsic{ return on_console(info.declared) }
+next.push((info.key,later))
+return false
+}
+on_console(info.declared)and(later or not is_input_reader(info.origin,info.name))
+}
+CImplMethod(id)=>{
+let info=prog.impl_targets[id]
+if info.pkg!="std"{
+next.push((info.key,later))
+return false
+}
+on_console(info.declared)
+}
+CTraitMethod(id)=>on_console(prog.trait_targets[id].declared)or not prog.trait_targets[id].eff_params.is_empty()
+CFnVal{effects,..}=>effects.any(|x|x=="stdio"or x=="io"or not is_eff_or_bound(x))
+CBuiltin{..}=>false
+CInvariant{key,..}=>{
+next.push((key,later))
+false
+}
 }
 }
 
@@ -503,7 +694,7 @@ match target{
 CFn(id)=>{
 let info=prog.fn_targets[id]
 if info.is_raw_prim{
-for e in manifest.expand_effects(info.declared){ let _=out.insert(e) }
+for e in manifest.expand_effects(if info.is_host{[host_effect(info)]}else{info.declared}){ let _=out.insert(e) }
 }else{ runs.push((info.key,info.pkg=="std")) }
 }
 CImplMethod(id)=>runs.push((prog.impl_targets[id].key,prog.impl_targets[id].pkg=="std"))
@@ -1354,6 +1545,15 @@ if bypass or not self.handled.contains(e){ self.facts.sites.push((e,sp)) }
 }
 }
 
+// The effect `eff` that the signature of the function called lists, part by part (`io` is a group): `raw` or an effect of `byp` is answered by no replacement, and
+// `read` says that a `with io` answers its `!stdio`.
+fn perform_declared(mut self,eff:Str,sp:core_ir.Span,raw:Bool,byp:List[Str],read:Bool){
+for x in if eff=="io"{manifest.expand_effects([eff])}else{[eff]}{
+if x!="stdio"or not read{ self.perform(x,sp,raw or byp.contains(x)) }
+}
+}
+
+// Which half of `fs` the call at `sp` asks of the grant of its package. (Not asked for what a file system in memory answers: `with fs = ..` needs the whole grant itself, but in a test.)
 fn note_fs_half(mut self,half:Str,sp:core_ir.Span){
 if self.fn_pkg==""or self.fn_pkg=="std"or not self.prog.pkg_halves.contains(self.fn_pkg)or half==""{ return }
 if half.starts_with("pkg:"){
@@ -1368,6 +1568,11 @@ self.facts.fs_sites.push(("fs",sp))
 return
 }
 self.facts.fs_sites.push((half,sp))
+}
+
+// Whether a `with io` around the call of the function `key` of the package `pkg` answers all the `!stdio` it performs: a function of the program that only reads.
+fn input_only(mut self,pkg:Str,key:Str)->Bool{
+self.io_input>0 and pkg!="std"and not fn_talks(self.prog,mut self.memo,key)
 }
 
 fn handled_mask(self)->List[Str]{
@@ -1772,11 +1977,12 @@ self.note_input(if is_input_reader(info.origin,info.name){""}else{info.key})
 if check_switch and info.switch_cap!=""{
 self.facts.switch_sites.push((info.switch_cap,sp))
 }
-if info.is_host{ self.perform(if info.name.starts_with("audio_"){"audio"}else{"web"},sp,false)
+// (a page for tests answers the functions of `std.web`, not one that the program declares itself)
+if info.is_host{ self.perform(host_effect(info),sp,true)
 return }
 if info.is_extern{
 if self.unsafe_depth==0{
-var d=diag.error("E0441",sp.lo,sp.hi,"the foreign call `{info.name}` must be inside an `unsafe \{ \}` block")
+var d=diag.error("E0441",sp.lo,sp.hi,"{if is_call{"the foreign call `{info.name}`"}else{"the foreign function `{info.name}` taken as a value"}} must be inside an `unsafe \{ \}` block")
 d.guess_fix(sp.lo,sp.lo,"unsafe \{ ")
 d.fix(sp.hi,sp.hi," \}")
 self.found.push(d)
@@ -1795,15 +2001,15 @@ if info.is_intrinsic and(info.pkg!="std"or(info.is_pub_pkg and not self.is_lib))
 let raw=not self.handled.is_empty()and(info.is_raw_prim or fn_reaches_raw(self.prog,mut self.memo,info.key))
 let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,info.key)}
 if self.inferred.contains(info.key){
-let mask=if raw or not byp.is_empty(){[]}else{self.handled_mask()}
+var mask=if raw or not byp.is_empty(){[]}else{self.handled_mask()}
+if self.input_only(info.pkg,info.key){ mask.push("stdio") }
 self.facts.calls.push((info.key,sp,mask,self.handled.contains("async")))
 }else{
 for e in info.declared{
 if not info.eff_params.contains(e)or is_eff(e){
-if self.io_input>0 and(e=="stdio"or e=="io")and is_input_reader(info.origin,info.name){
-for x in manifest.expand_effects([e]){ if x!="stdio"and not self.handled.contains(x){ self.facts.sites.push((x,sp)) } }
-}else{ self.perform(e,sp,raw or byp.contains(e)) }
-if e=="fs"or e=="io"{ self.note_fs_half(info.fs_half,sp) }
+let read=self.io_input>0 and(is_input_reader(info.origin,info.name)or(on_console([e])and self.input_only(info.pkg,info.key)))
+self.perform_declared(e,sp,raw,byp,read)
+if(e=="fs"or e=="io")and(raw or byp.contains("fs")or not self.handled.contains("fs")){ self.note_fs_half(info.fs_half,sp) }
 }
 }
 }
@@ -1814,13 +2020,15 @@ self.note_input(info.key)
 let raw=not self.handled.is_empty()and fn_reaches_raw(self.prog,mut self.memo,info.key)
 let byp=if self.handled.is_empty(){[]}else{fn_bypass(self.prog,mut self.memo,info.key)}
 if self.inferred.contains(info.key){
-let mask=if raw or not byp.is_empty(){[]}else{self.handled_mask()}
+var mask=if raw or not byp.is_empty(){[]}else{self.handled_mask()}
+if self.input_only(info.pkg,info.key){ mask.push("stdio") }
 self.facts.calls.push((info.key,sp,mask,self.handled.contains("async")))
 }else{
 for e in info.declared{
 if not info.eff_params.contains(e)or is_eff(e){
-self.perform(e,sp,raw or byp.contains(e))
-if e=="fs"or e=="io"{ self.note_fs_half(info.fs_half,sp) }
+let read=on_console([e])and self.input_only(info.pkg,info.key)
+self.perform_declared(e,sp,raw,byp,read)
+if(e=="fs"or e=="io")and(raw or byp.contains("fs")or not self.handled.contains("fs")){ self.note_fs_half(info.fs_half,sp) }
 }
 }
 }
@@ -1834,7 +2042,7 @@ let raw=not self.handled.is_empty()and trait_reaches_raw(self.prog,mut self.memo
 for e in info.declared{
 if not info.eff_params.contains(e)or is_eff(e){
 self.perform(e,sp,raw)
-if e=="fs"or e=="io"{
+if(e=="fs"or e=="io")and(raw or not self.handled.contains("fs")){
 self.note_fs_half(info.fs_half,sp)
 for p in info.fs_pkgs{ self.note_fs_half("pkg:{p}",sp) }
 }
@@ -1848,7 +2056,7 @@ self.bound_value(callee)
 if is_call{
 for e in effects{
 self.perform(e,sp,false)
-if e=="fs"or e=="io"{ self.note_fs_half("fs",sp) }
+if(e=="fs"or e=="io")and not self.handled.contains("fs"){ self.note_fs_half("fs",sp) }
 }
 }
 self.walk_expr(callee,false)
@@ -2409,6 +2617,7 @@ keeps:Map.new(),
 open:[],
 bypass:Map.new(),
 raw:Map.new(),
+talks:Map.new(),
 of_values:[],
 of_methods:[],
 of_impls:[],
@@ -2719,7 +2928,7 @@ var seen_t:List[Int]=[]
 warn_unfaked(fw.facts.escaped,eff_map,readers,[],true,mut seen_t,mut found)
 }
 if f.kind==core_ir.FnKind.KTest and(f.is_dep_entry or f.in_root_file){
-// (the name is `test:NAME`, `bench:NAME` or `dep-test:NAME`)
+// (the name is `test:NAME`, `bench:NAME`, `dep-test:NAME` or `dep-bench:NAME`)
 let kind=f.name.split(":")[0]
 let title=f.name.byte_slice(kind.byte_len()+1,f.name.byte_len())
 let tw=why_of(walks,walk_idx,eff_map,fw,"test \"{title}\"")
