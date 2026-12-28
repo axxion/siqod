@@ -19,6 +19,9 @@ errors:List[diag.Diag]
 keep:Bool
 // The calls, by span, that `method_calls` writes as method calls.
 calls:Set[Int]
+// For `local_withs`: the variables in scope where the pass is (a block, an arm, a closure takes its own away when it ends), and whether it is that pass.
+scope:List[Str]
+scoped:Bool
 }
 fn item_name(item:ast.Item)->Opt[ast.Ident]{
 match item.kind{
@@ -82,7 +85,7 @@ _=>{}
 }
 prepared.push(ast.Item{doc:item.doc,attrs:item.attrs,vis:item.vis,kind:kind,span:item.span,origin:item.origin})
 }
-var q=Q{id:id,names:names,generics:[],locals:[],errors:errors,keep:false,calls:Set.new()}
+var q=Q{id:id,names:names,generics:[],locals:[],errors:errors,keep:false,calls:Set.new(),scope:[],scoped:false}
 var out:List[ast.Item]=[]
 for item in prepared{
 out.push(q.item(item,true))
@@ -158,7 +161,7 @@ out
 pub const SHADOW_ID:Str="main"
 /// The program's items with the names of `only` (from `shadowing`) qualified as `main.Name` everywhere they are written.
 pub fn shadow_library(items:List[ast.Item],only:Set[Str])->List[ast.Item]{
-var q=Q{id:SHADOW_ID,names:only,generics:[],locals:[],errors:[],keep:true,calls:Set.new()}
+var q=Q{id:SHADOW_ID,names:only,generics:[],locals:[],errors:[],keep:true,calls:Set.new(),scope:[],scoped:false}
 var out:List[ast.Item]=[]
 for item in items{
 let mine=match item.kind{
@@ -176,8 +179,34 @@ out
 }
 /// `item` with the calls of `calls` (by span) written as method calls of their first argument.
 pub fn method_calls(item:ast.Item,calls:Set[Int])->ast.Item{
-var q=Q{id:"",names:Set.new(),generics:[],locals:[],errors:[],keep:true,calls:calls}
+var q=Q{id:"",names:Set.new(),generics:[],locals:[],errors:[],keep:true,calls:calls,scope:[],scoped:false}
 q.item(item,false)
+}
+/// `item` with each `with NAME = value { }` whose NAME is a variable there written as the block that binds NAME (`ast.named_with`): the parser goes by the spelling of a library
+/// module (`fs`, `time`), and what NAME stands for is told by what it resolves to.
+pub fn local_withs(item:ast.Item)->ast.Item{
+var q=Q{id:"",names:Set.new(),generics:[],locals:[],errors:[],keep:true,calls:Set.new(),scope:[],scoped:true}
+q.item(item,false)
+}
+// The value and the block of the program in what the parser wrote for `with NAME = value { }` (`var #with = NAME.install(value); defer ..; { block }`).
+fn installed_parts(body:ast.Block)->Opt[(ast.Expr,ast.Block)]{
+if body.stmts.len()!=3{
+return none
+}
+let value=match body.stmts[0].kind{
+Var{init,..}=>match init.kind{
+Call{args,..}=>if args.len()==1{args[0].expr}else{return none}
+_=>return none
+}
+_=>return none
+}
+match body.stmts[2].kind{
+ExprStmt(x)=>match x.kind{
+BlockExpr(b)=>some((value,b))
+_=>none
+}
+_=>none
+}
 }
 impl Q{
 fn qualified(self,name:Str)->Opt[Str]{
@@ -192,8 +221,16 @@ ast.Ident{name:"{self.id}.{i.name}",span:i.span}
 }
 // A name introduced by a binding: it stands for the local from here on, also when an item has the name.
 fn binding(mut self,i:ast.Ident){
+if self.scoped{
+self.scope.push(i.name)
+}
 if self.names.contains(i.name){
 self.locals.push(i.name)
+}
+}
+fn leave(mut self,before:Int){
+while self.scope.len()>before{
+let _gone=self.scope.pop()
 }
 }
 fn first_name(self,path:List[ast.Ident])->List[ast.Ident]{
@@ -305,12 +342,14 @@ kind=ast.ItemKind.TypeAlias(ast.TypeAlias{name:name,generics:t.generics,ty:alias
 }
 Test(t)=>{
 let locals_before=self.locals.len()
+let scope_before=self.scope.len()
 var params:List[ast.Param]=[]
 for p in t.params{
 self.binding(p.name)
 params.push(ast.Param{attrs:p.attrs,mode:p.mode,name:p.name,ty:self.opt_ty(p.ty),span:p.span})
 }
 kind=ast.ItemKind.Test(ast.TestDecl{name:t.name,params:params,is_prop:t.is_prop,is_bench:t.is_bench,is_fuzz:t.is_fuzz,body:self.block(t.body)})
+self.leave(scope_before)
 while self.locals.len()>locals_before{
 let _gone=self.locals.pop()
 }
@@ -329,6 +368,7 @@ ast.Item{doc:item.doc,attrs:item.attrs,vis:item.vis,kind:kind,span:item.span,ori
 fn fn_decl(mut self,f:ast.FnDecl)->ast.FnDecl{
 let before=self.push_generics(f.generics)
 let locals_before=self.locals.len()
+let scope_before=self.scope.len()
 var params:List[ast.Param]=[]
 for p in f.params{
 if p.name.name!="self"{
@@ -351,6 +391,7 @@ some(b)=>some(self.block(b))
 none=>none
 }
 self.pop_generics(before)
+self.leave(scope_before)
 while self.locals.len()>locals_before{
 let _gone=self.locals.pop()
 }
@@ -462,6 +503,7 @@ ast.PatKind.Struct{path:np,fields:out,rest:rest}
 ast.Pat{kind:kind,span:p.span}
 }
 fn block(mut self,b:ast.Block)->ast.Block{
+let scope_before=self.scope.len()
 var stmts:List[ast.Stmt]=[]
 for s in b.stmts{
 let kind=match s.kind{
@@ -489,6 +531,7 @@ ast.StmtKind.Assert{cond:nc,msg:self.opt_expr(msg)}
 }
 stmts.push(ast.Stmt{kind:kind,span:s.span})
 }
+self.leave(scope_before)
 ast.Block{stmts:stmts,span:b.span,bounds:b.bounds}
 }
 fn expr(mut self,e:ast.Expr)->ast.Expr{
@@ -572,16 +615,21 @@ Match{scrutinee,arms}=>{
 let ns=self.expr(scrutinee)
 var out:List[ast.Arm]=[]
 for arm in arms{
+let scope_before=self.scope.len()
 let np=self.pat(arm.pat)
 let ng=self.opt_expr(arm.guard)
 out.push(ast.Arm{pat:np,guard:ng,body:self.expr(arm.body),span:arm.span})
+self.leave(scope_before)
 }
 ast.ExprKind.Match{scrutinee:ns,arms:out}
 }
 For{pat,iter,body}=>{
 let ni=self.expr(iter)
+let scope_before=self.scope.len()
 let np=self.pat(pat)
-ast.ExprKind.For{pat:np,iter:ni,body:self.block(body)}
+let nb=self.block(body)
+self.leave(scope_before)
+ast.ExprKind.For{pat:np,iter:ni,body:nb}
 }
 While{cond,body}=>{
 let nc=self.expr(cond)
@@ -591,17 +639,33 @@ Loop(b)=>ast.ExprKind.Loop(self.block(b))
 BlockExpr(b)=>ast.ExprKind.BlockExpr(self.block(b))
 Unsafe(b)=>ast.ExprKind.Unsafe(self.block(b))
 Closure{params,ret,body}=>{
+let scope_before=self.scope.len()
 var out:List[ast.ClosureParam]=[]
 for p in params{
 self.binding(p.name)
 out.push(ast.ClosureParam{name:p.name,ty:self.opt_ty(p.ty),mode:p.mode})
 }
 let nr=self.opt_ty(ret)
-ast.ExprKind.Closure{params:out,ret:nr,body:self.expr(body)}
+let nb=self.expr(body)
+self.leave(scope_before)
+ast.ExprKind.Closure{params:out,ret:nr,body:nb}
 }
 Return(x)=>ast.ExprKind.Return(self.opt_expr(x))
 Break(x)=>ast.ExprKind.Break(self.opt_expr(x))
 With{name,value,body}=>{
+if self.scoped and self.scope.contains(name.name){
+match installed_parts(body){
+some(p)=>{
+let nv=self.expr(p.0)
+let before=self.scope.len()
+self.binding(name)
+let nb=self.block(p.1)
+self.leave(before)
+return ast.named_with(e.span.lo,name,nv,nb,e.span.hi)
+}
+none=>{}
+}
+}
 // `with rand = rand.seeded(1) { .. }` names the module `rand` (an import of this file, qualified like every use), and the body
 // the parser wrote (`rand.install(..)`) too: the name is no local binding.
 let nv=self.expr(value)
