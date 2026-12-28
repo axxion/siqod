@@ -324,3 +324,18 @@ fn reflection_over_many_instances_is_checked_to_the_end() {
     assert_eq!(common::codes(&program(150, 150, false)), [] as [&str; 0]);
     assert_eq!(common::codes(&program(2100, 1, false)), ["E0114"]);
 }
+
+/// The most parts a type may have (`types.MAX_TYPE_PARTS`) are allowed, and one more is not: aliases that double make each size in a few lines.
+#[test]
+fn a_type_of_the_largest_size_is_allowed() {
+    // A tuple of two is one part and those of its members: `t(n)` has 2^(n+1)-1, so a list of `t(13)` has 2^14 and a list of that one more. (The function type that names it has one more too.)
+    let program = |lists: usize| {
+        let mut s = "type T0 = Int\n".to_string();
+        for i in 1..=13 {
+            s += &format!("type T{i} = (T{0}, T{0})\n", i - 1);
+        }
+        s + &format!("type Whole = {}T13{}\nfn main() {{\n    print(1)\n}}\n", "List[".repeat(lists), "]".repeat(lists))
+    };
+    assert_eq!(common::codes(&program(1)), [] as [&str; 0]);
+    assert!(common::codes(&program(2)).contains(&"E0114".to_string()));
+}
