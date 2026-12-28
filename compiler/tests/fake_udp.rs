@@ -105,6 +105,17 @@ fn the_ports_of_listen_go_round_and_run_out() {
     assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str(), o.stderr.as_str()), (0, want, ""));
 }
 
+/// The library's DNS client runs on the network for tests: answered by a task of the program, asked again after a loss, over TCP when the
+/// reply was cut short; under `--sim` the seed loses datagrams and asking again gets the addresses.
+#[test]
+fn the_dns_client_asks_a_server_of_the_program() {
+    let dir = program("dns", "dns.sq");
+    let o = common::siq_in(&dir, &["test", "dns.sq"]);
+    assert!(o.status == 0 && o.stdout.contains("5 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
+    let o = common::siq_in(&dir, &["test", "dns.sq", "--sim", "--sim-runs", "100"]);
+    assert!(o.status == 0 && o.stdout.contains("5 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
+}
+
 /// Natively only: the interpreter takes a minute over the binds.
 #[test]
 fn the_ports_of_port_zero_go_round() {

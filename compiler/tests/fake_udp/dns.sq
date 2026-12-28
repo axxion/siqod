@@ -1,0 +1,130 @@
+// The library's DNS client (`net.resolve_via`) against a server that is a task of the program, on the network for tests: the answer is
+// taken, a lost query or reply is asked again by the caller, and a reply that is cut short is asked again over TCP.
+use std.net
+use std.task
+
+// The reply of a server to the query `q`: the question as it came and one address of the kind asked.
+fn reply(q: Bytes) -> Bytes {
+    let kind = q[q.len() - 4] * 256 + q[q.len() - 3]
+    let data = if kind == 1 { [192, 0, 2, 7] } else { [32, 1, 13, 184] + [0] * 11 + [7] }
+    let head = [q[0], q[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]
+    let rr = [192, 12, 0, kind, 0, 1, 0, 0, 0, 60, 0, data.len()] + data
+    Bytes.of(head).plus(q[12..q.len()]).plus(Bytes.of(rr))
+}
+
+// Answers until no query came for `quiet` milliseconds; the first `deaf` queries are not answered.
+fn serve(sock: net.Udp, deaf: Int, quiet: Int) -> Int !net {
+    var seen = 0
+    loop {
+        match sock.with_timeout(quiet).recv_from() {
+            ok(got) => {
+                seen += 1
+                if seen > deaf {
+                    let _sent = sock.send_to(got.1, reply(got.0))
+                }
+            }
+            err(_) => break
+        }
+    }
+    seen
+}
+
+// Asks until there is an answer, at most `tries` times: the number of the try that got it (0: none did).
+fn ask(at: net.Addr, tries: Int) -> (Int, List[Str]) !net {
+    for n in 1..tries + 1 {
+        match net.resolve_via(at, "Example.Test") {
+            ok(ips) => return (n, ips)
+            err(_) => {}
+        }
+    }
+    (0, [])
+}
+
+fn run(deaf: Int, tries: Int) -> (Int, List[Str], Int) !net !async {
+    with net = net.fake([]) {
+        let server = net.udp_bind("127.0.0.1:53").unwrap()
+        let at = server.local_addr()
+        task.scope(|s| {
+            let h = s.spawn(|| serve(server, deaf, 5000))
+            let got = ask(at, tries)
+            (got.0, got.1, h.join())
+        })
+    }
+}
+
+@sim(clean)
+test "the answer of a server of the program is taken" {
+    assert run(0, 1) == (1, ["192.0.2.7", "2001:db8::7"], 2)
+}
+
+@sim(clean)
+test "a lost query leaves the name unresolved, and asking again gets it" {
+    let got = run(2, 3)
+    assert got.0 == 2
+    assert got.1 == ["192.0.2.7", "2001:db8::7"]
+    assert got.2 == 4
+}
+
+test "with datagrams lost, doubled and late, asking again gets the addresses" {
+    let got = run(0, 20)
+    assert got.0 >= 1
+    // (the AAAA reply may be the one that was lost: the A record alone is an answer)
+    assert got.1.contains("192.0.2.7") or got.1.contains("2001:db8::7")
+}
+
+@sim(clean)
+test "a server that is not there is not found" {
+    with net = net.fake([]) {
+        assert net.resolve_via(net.Addr { host: "127.0.0.1", port: 53 }, "a.test") == err(net.Err.NotFound("a.test"))
+    }
+}
+
+fn cut_short(sock: net.Udp) -> Int !net {
+    var n = 0
+    loop {
+        match sock.with_timeout(3000).recv_from() {
+            ok(got) => {
+                let (q, from) = got
+                let head = [q[0], q[1], 0x83, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]
+                let _s = sock.send_to(from, Bytes.of(head).plus(q[12..q.len()]))
+                n += 1
+            }
+            err(_) => break
+        }
+    }
+    n
+}
+
+fn over_tcp(l: net.Listener) -> Int !net {
+    var served = 0
+    loop {
+        match l.with_timeout(3000).accept() {
+            ok(c) => {
+                let c2 = c.with_timeout(2000)
+                let n = c2.read_exact(2).unwrap()
+                let r = reply(c2.read_exact(n[0] * 256 + n[1]).unwrap())
+                let _w = c2.write_bytes(Bytes.of([r.len() >> 8, r.len() & 255]).plus(r))
+                c2.close()
+                served += 1
+            }
+            err(_) => break
+        }
+    }
+    served
+}
+
+@sim(clean)
+test "a reply cut short is asked again over TCP" {
+    with net = net.fake([]) {
+        let l = net.listen("127.0.0.1", 53).unwrap()
+        let sock = net.udp_bind("127.0.0.1:53").unwrap()
+        let at = sock.local_addr()
+        task.scope(|s| {
+            let u = s.spawn(|| cut_short(sock))
+            let t = s.spawn(|| over_tcp(l))
+            assert net.resolve_via(at, "tcp.test") == ok(["192.0.2.7", "2001:db8::7"])
+            assert u.join() == 2
+            assert t.join() == 2
+        })
+    }
+}
