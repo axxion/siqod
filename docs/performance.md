@@ -3701,3 +3701,83 @@ In the portable SHA-256 the loop that reads a block and calls the compression we
 The gain of `compress.gunzip` is within the noise, and PNG was not measured: they use the wide reads because the code is shorter.
 
 **Tests.** `compiler/tests/wide.rs` (every operation at every edge of the data against a model, on the interpreter, natively, on wasm and under qemu), `lib/wide_words.sq`, `lib/const_lists.sq`, and the wide forms among the seeded leaks of `ctcheck.rs`.
+
+## AArch64 code beside Rust's: ranges, instruction forms, sums under a condition (2026-12-28)
+
+34 pairs of small programs (Siqod and Rust, the same work and the same output) ran at 0.93 of the speed of `rustc -O` on an x86-64 PC and at 0.68 to 0.79 on an Apple M1 (geometric mean, by the outliers that are left out). The AArch64 back end translates the instruction stream made for x86-64, so the question was how much of the gap is that translation.
+
+**Where the time went** (each cause changed alone, M1). `rustc -O` tests no sum for overflow; `-C overflow-checks=on` does, and is the ceiling for a program with Siqod's meaning. Both are given.
+
+| cause | programs | share |
+|---|---|---|
+| a branch on data that no predictor learns, around one sum | `flat_map` | 42 of 62 ms |
+| overflow tests of sums and products whose operands are remainders, masks, counters or lengths | integer loops, `x % k` | 33 of 55 ms (`divmod`, with the next line) |
+| a division by a constant with the fix for a negative dividend it cannot have; `mul` and `add` apart | the same | (above) |
+| `floor`, `ceil`, `trunc`, `round` as library code where the CPU has `frintm`, `frintp`, `frintz`, `frinta` | `floor` in a loop | 16 of 28 ms |
+| the same pure call twice in a block (`r % 64` had two constants, so the arguments did not look equal) | `pure_iterative` | 16 to 23 of 72 ms |
+| two rows of a list swapped with reference counts | `row_swap` | 5.5 of 14 ms |
+| vectors copied through two fixed registers | `dot` | 2.5 of 21 ms |
+| overflow tests that stay (Rust without them, and with vectors in their place) | `sum_range`, `flat_map` | 21 of 31 ms and 38 of 47 ms in Rust's own programs |
+| the program is written another way | `tree_persistent_update` | all: a Rust program that shares nodes as the Siqod one does takes 67 ms, ours 27, the pair's Rust program (in place) 12 |
+
+Only the lines with `frint*`, `madd` and vector registers belong to AArch64; the others cost x86-64 as well, and their changes are in the shared optimizer or in both code generators.
+
+**What was done.**
+
+- `ranges.sq`: an interval for every integer value of a function, from constants, lengths, remainders, masks, `Char.code`, bytes, loop counters, the conditions that hold where a block is reached and the indexes already accepted. It replaces `no_overflow`, `bounded_arith` and `range_pass` of the code generator. From it come: sums and products without the test, division by a constant without the sign fix, `x % 2^k` as a mask, and an `index` without its bounds test. A trap that can happen stays, with its message and position.
+- AArch64 forms: `madd` for a product used by one sum, the remainder by a power of two in four instructions, `frint*` for the rounding of floats (the results are those of the library bit for bit: NaN, infinities, signed zeros, values past 2^52), and vector operations with three operands where the values are.
+- `opt_sum.sq`: `if c { s += x }` adds `x` or 0 (`csel`; `xor` and `cmov` on x86-64), at most two sums in a branch, integer comparisons only. The sum is tested for overflow as before: adding 0 cannot trap. A program that counts edges or lines (`siq fuzz --native`, `siq test --coverage --native`) keeps the branch.
+- Within a block equal constants count as one operand, and a call of a pure function with the same scalars is made once.
+
+**Numbers.** Apple M1, macOS 27, load average about 2, processor time in ms, least of 11 interleaved runs (the median is within 6% of it for all programs above 3 ms); the outputs of the programs of a line were compared. A second copy of the old programs in the same runs came out at 1.000 of the first on the geometric mean, and within 2% on every line.
+
+| program | before | after | Rust | Rust, overflow tested |
+|---|---|---|---|---|
+| `struct_update_list` | 12.2 | 12.1 | 5.8 | 6.4 |
+| `struct_update_fn` | 27.4 | 20.0 | 25.9 | 25.7 |
+| `temp_struct_loop` | 33.2 | 27.2 | 27.6 | 29.4 |
+| `nested_grid_update` | 57.3 | 57.4 | 47.3 | 47.3 |
+| `nested_ragged_sum` | 16.7 | 16.7 | 21.7 | 20.9 |
+| `nested_row_swap` | 14.6 | 13.1 | 6.2 | 6.2 |
+| `text_split_parse` | 29.7 | 28.9 | 24.9 | 25.1 |
+| `text_join_words` | 29.9 | 29.2 | 29.8 | 29.8 |
+| `text_replace_count` | 27.8 | 27.5 | 15.9 | 16.2 |
+| `text_revcomp` | 31.2 | 27.8 | 22.7 | 22.5 |
+| `map_int` | 25.5 | 24.2 | 14.8 | 14.9 |
+| `map_str` | 24.2 | 24.0 | 33.1 | 33.4 |
+| `map_word_count` | 27.5 | 26.7 | 31.3 | 31.6 |
+| `tree_build_sum` | 12.5 | 12.6 | 26.5 | 26.1 |
+| `tree_persistent_update` | 28.1 | 27.7 | 12.3 | 12.4 |
+| `tree_ast_eval` | 15.7 | 15.6 | 18.2 | 18.5 |
+| `chain_map_filter` | 36.5 | **39.2** | 20.1 | 29.8 |
+| `chain_map_map_filter` | 33.6 | 28.2 | 19.5 | 29.0 |
+| `chain_flat_map` | 62.2 | 17.2 | 8.6 | 47.0 |
+| `pure_recursive` | 1.8 | 1.8 | 53.4 | 67.3 |
+| `pure_iterative` | 72.4 | 33.2 | 10.6 | 10.6 |
+| `pure_alloc` | 40.6 | 40.6 | 59.6 | 59.5 |
+| `contract_bounds` | 10.3 | 8.9 | 8.6 | 9.0 |
+| `contract_sum_range` | 46.0 | 33.4 | 9.7 | 31.0 |
+| `contract_ensures_index` | 23.4 | 17.8 | 15.9 | 15.1 |
+| `cow_list_modify` | 11.3 | 11.1 | 8.8 | 10.7 |
+| `cow_struct_list_copy` | 2.2 | 2.2 | 4.1 | 4.1 |
+| `temp_list_pair` | 24.6 | 20.6 | 24.6 | 26.3 |
+| `index_loop_int` | 78.8 | 64.2 | 84.4 | 64.8 |
+| `divmod_int_loop` | 55.0 | 22.0 | 24.1 | 24.0 |
+| `float_dot_loop` | 21.3 | 18.5 | 11.7 | 11.6 |
+| `float_nested_loop` | 33.7 | 33.4 | 31.8 | 32.1 |
+| `float_transcend_loop` | 28.8 | 12.0 | 11.5 | 11.4 |
+| `dyn_dispatch` | 44.3 | 44.1 | 49.2 | 49.7 |
+
+Geometric mean of all 34: 1.20 times as fast as before; 0.95 of the speed of `rustc -O` (0.79 before) and 1.06 of `rustc -O` with overflow tests (0.89 before).
+
+A small core (Snapdragon 7c, Windows on ARM64, 9 interleaved runs, a clock that counts in steps of 15.6 ms, with a build of the compiler one small change before the last, so only the large differences mean something): 1.13 on the mean of the 32 programs that take longer than one step; `float_transcend_loop` 78 to 31 ms, `pure_iterative` 188 to 78, `chain_flat_map` 109 to 63, `contract_sum_range` 94 to 63, `contract_ensures_index` 203 to 156, `divmod_int_loop` 141 to 109; no program slower by more than a step.
+
+The programs of `bench/perf/scaled` (22 of them, 9 interleaved runs): 1.06 times as fast as before on the geometric mean (a second copy of the old programs: 0.997). `loops` 121.4 to 80.7 ms, `alloc` 688.9 to 564.9, `sort` 40.1 to 35.3, `mapbuild` 84.2 to 73.7, `parselong` 129.2 to 116.8, `mapget` 110.1 to 100.2, `floattext` 129.4 to 121.7; the others that take more than 2 ms within 2% except `grid_set` below. (`deque_bfs` does not compile: it calls `List.zeros`, which is private now.) The compiler building itself on the M1 with an empty cache: 31.4 s before and after (least of 2 interleaved runs, 31.42 and 31.30); it does more work and is itself built with the new code.
+
+**What got slower.** `chain_map_filter` by 7%: its filter gives the same answers in every round, the M1 learns them, and the branch cost less than the select. Nothing in the program says which it is; the same rule makes `flat_map` 3.7 times as fast. `grid_set` by 8% (9.9 against 9.2 ms, with 1% fewer instructions) and `find` by 2%.
+
+**Measured and not done.** Unrolling and vectors for sums that keep the overflow test: with the tests on, Rust takes 30.7 ms for `contract_sum_range`, with or without vectors, against 32.7 here. Swapping two rows without reference counts: the swaps of `row_swap` cost 5.5 ms more than Rust's; the change belongs in `rc.sq`.
+
+**What is left**, by the expected gain: parameter ranges between functions (`pure_iterative`, 33 to about 19 ms: the callee tests a sum whose operands every caller keeps small); rows swapped without counts (`row_swap`, 13 to about 8); boxed structs in a list (`struct_update_list`, a matter of layout); address arithmetic and copies left over from the x86-64 stream. That last item is what a code generator of its own for AArch64 would remove. In the loops read here it is one to four instructions of ten to thirty, and the M1 runs copies for nothing, so it would give an estimated 3 to 8% on the mean, more on small cores that run in order. It would cost a second instruction selector (about the size of `codegen.sq`) and its own tests for traps, frames and coroutines. It could be done in steps: (1) an instruction list with virtual registers for the arithmetic of one block, (2) loads and stores with index and offset, (3) calls and frames, (4) vectors, each compared with today's output before the next.
+
+**Tests.** `int_ranges.rs`, `cond_sums.rs`, `same_calls.rs` (interpreter against native, edge values, traps, and that the wanted form is or is not in the machine code), the encoder table, and `optcheck` part 9 (6.1 million cases of the intervals). Besides these, random programs with integer arithmetic, loops, conditions and lists that grow and shrink were run natively on the M1 and by the interpreter without the optimizer: 12,320 runs, 3,528 of them ending in a trap, no difference in output, message or trace.
