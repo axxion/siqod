@@ -374,3 +374,42 @@ fn programs_that_trap_without_a_supervisor_end_the_program_as_before() {
         }
     }
 }
+
+/// The flags of a build that are no pass keep their effect on either side of `--no-opt` and `--opt=`, which replace the set of passes (`--contain-traps --no-opt` was refused with
+/// `E0526`, as if the first were not there): both orders write the same file, and the table of the stages is printed in both.
+#[test]
+fn no_opt_and_opt_keep_the_flags_that_are_no_pass() {
+    if !here() {
+        return;
+    }
+    let dir = common::program(
+        "p.sq",
+        "use std.task\n\nfn main() {\n    let r = task.supervise(|_s| {\n        let xs = [1]\n        xs[xs.len()]\n    })\n    print(r)\n}\n",
+    );
+    let build = |file: &str, flags: &[&str]| {
+        let out = dir.join("out.bin").to_string_lossy().into_owned();
+        let mut args = vec!["build", file];
+        args.extend(flags);
+        args.extend(["-o", &out]);
+        let o = common::siq_in(&dir, &args);
+        assert_eq!(o.status, 0, "{flags:?}: {}{}", o.stdout, o.stderr);
+        (std::fs::read(&out).unwrap(), o.stderr)
+    };
+    for set in ["--no-opt", "--opt=dce", "--opt=none"] {
+        let (after, _) = build("p.sq", &[set, "--contain-traps"]);
+        let (before, _) = build("p.sq", &["--contain-traps", set]);
+        assert!(before == after, "{set}: the order of --contain-traps changes the file");
+    }
+    std::fs::write(dir.join("q.sq"), "fn main() {\n    let xs = [(1, 2), (3, 4)]\n    for x in xs {\n        print(x.0 + x.1)\n    }\n}\n").unwrap();
+    for flag in ["--no-flat-lists", "--verify-regs", "--sim", "--verify", "--verify-each"] {
+        let (after, _) = build("q.sq", &["--no-opt", flag]);
+        let (before, _) = build("q.sq", &[flag, "--no-opt"]);
+        assert!(before == after, "the order of {flag} changes the file");
+    }
+    for flag in ["--time-passes", "--stats"] {
+        for order in [["--no-opt", flag], [flag, "--no-opt"]] {
+            assert!(build("q.sq", &order).1.contains("codegen"), "{order:?}: no table of the stages");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
