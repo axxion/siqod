@@ -154,15 +154,15 @@ fn a_detached_result_cannot_be_taken() {
     }
 }
 
-/// Detached threads give their places back: 70 of them, one at a time, and then 70 that are joined, meet no `too many threads` (there are 64 places, so a place
-/// kept stops the program at the 65th). A program that takes every `err` holds nothing (the leak check is on). No more than that: on a busy machine a thread
-/// waits its turn for a large part of a second, and 600 of them took longer than the limit of a run.
+/// Detached threads give their places back: 80 of them, 16 at a time, and then 80 that are joined, meet no `too many threads` (there are 64 places, so a place
+/// kept stops the program at the 65th). A program that takes every `err` holds nothing (the leak check is on). No more than that, and 16 of them start
+/// together: on a busy machine a thread waits its turn for a large part of a second, and 600 one after the other took longer than the limit of a run.
 #[test]
 fn detached_threads_give_their_places_back() {
-    let src = program("    for i in 0..70 {\n        let t = task.spawn_thread(|| bad(i))\n        wait(t)\n        t.detach()\n    }\n    var n = 0\n    for i in 0..70 {\n        if task.spawn_thread(|| bad(i)).join().is_err() {\n            n += 1\n        }\n    }\n    print(n)");
-    assert_eq!(common::interp(&src), Ok("69\nend\n".to_string()));
+    let src = program("    for b in 0..5 {\n        var ts: List[task.Thread[Res[Int, Str]]] = []\n        for i in 0..16 {\n            ts.push(task.spawn_thread(|| bad(b * 16 + i)))\n        }\n        for t in ts {\n            wait(t)\n            t.detach()\n        }\n    }\n    var n = 0\n    for b in 0..5 {\n        var ts: List[task.Thread[Res[Int, Str]]] = []\n        for i in 0..16 {\n            ts.push(task.spawn_thread(|| bad(b * 16 + i)))\n        }\n        for t in ts {\n            if t.join().is_err() {\n                n += 1\n            }\n        }\n    }\n    print(n)");
+    assert_eq!(common::interp(&src), Ok("79\nend\n".to_string()));
     for (status, stdout, stderr) in natively("many", &src) {
-        assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, "69\nend\n", ""));
+        assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, "79\nend\n", ""));
     }
 }
 

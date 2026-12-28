@@ -41,7 +41,7 @@ SERIAL = ["audio_win", "bench", "bigint_text", "bytes_speed", "cancel", "contain
           "native", "notify", "proc_capture", "proc_spawn", "proc_talk", "quadratic", "shared_conns", "shutdown", "spawn_thread",
           "str_append", "task", "text_speed", "traps", "yield_timers"]
 # Single tests of the same kind in a binary too long to run alone as a whole: left out of the run beside the others, run by name after it.
-# (`detached_threads_..` starts 140 threads a run against a limit of 60 s: well under a second on a free machine, many seconds on a loaded one)
+# (`detached_threads_..` starts 160 threads a run against a limit of 60 s: well under a second on a free machine, many seconds on a loaded one)
 ALONE = {
     "art": ["the_baked_sprite_cache_holds"],
     "cli": ["run_prints_what_was_recorded_on_hand_written_programs"],
