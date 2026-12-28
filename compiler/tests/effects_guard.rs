@@ -23,6 +23,29 @@ fn a_function_that_reaches_the_real_system_is_charged_outside_and_inside_a_with_
     }
 }
 
+/// What `std.http` opens and closes under `net.fake` is of that network, so a request there needs no `!net`; the program's own `close` of a
+/// connection it may have made on the system's network is charged as before, inside the block too.
+#[test]
+fn a_request_to_a_fake_host_needs_no_net_and_an_explicit_close_does() {
+    let head = "use std.http\nuse std.net\n\nfn main() {\n    with net = net.fake([(\"a.test:80\", |_q| \"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok\")]) {\n";
+    for (tag, call) in [
+        ("get", "print(http.get(\"http://a.test/\").unwrap().text())"),
+        ("post", "print(http.post(\"http://a.test/\", \"x\").unwrap().text())"),
+        ("deadline", "print(http.get_within(\"http://a.test/\", 1000).unwrap().text())"),
+        ("client", "var c = http.client()\n        print(c.get(\"http://a.test/\").unwrap().text())"),
+        ("send-all", "var c = http.client()\n        print(c.send_all([http.Call { method: \"GET\", url: \"http://a.test/\", headers: [], body: Bytes.of([]) }]).len())"),
+    ] {
+        let out = effects(&format!("guard-http-{tag}"), &format!("{head}        {call}\n    }}\n}}\n"));
+        assert!(!out.lines().any(|l| l.starts_with("main:") && l.contains("net")), "{tag}: {out}");
+    }
+    for (tag, ty, call) in [("close-conn", "net.Conn", "c.close()"), ("close-listener", "net.Listener", "c.close()"), ("close-udp", "net.Udp", "c.close()")] {
+        let dir = common::scratch(&format!("guard-{tag}"));
+        std::fs::write(dir.join("m.sq"), format!("use std.net\n\npub fn quiet(c: {ty}) {{\n    with net = net.fake([]) {{\n        {call}\n    }}\n}}\n")).unwrap();
+        let o = common::siq_in(&dir, &["check", "m.sq"]);
+        assert!(o.status != 0 && o.stderr.contains("E0440") && o.stderr.contains("`!net`"), "{tag}: {}{}", o.stdout, o.stderr);
+    }
+}
+
 #[test]
 fn a_replaced_effect_is_discharged_inside_a_with_block_only() {
     // The same private function called inside the block and outside it: `main` performs `!fs` only for the second.

@@ -207,17 +207,18 @@ impl http.Pool{
 fn len(self)->Int{
 self.idle.len()+self.conns.len()
 }
-// The oldest kept connection (of `key` on the network `home`; any when `key` is `""`), taken out: `none` when there is none.
-fn oldest(mut self,key:Str,home:Int)->Opt[http.Old]{
+// The oldest kept connection (of `key` on the network `home`; any when `key` is `""`), taken out: `none` when there is none. `here` is the
+// network in place (`net.place`): the pool closes a socket of the system on its own only while no network for tests is (`here` -1).
+fn oldest(mut self,key:Str,home:Int,here:Int)->Opt[http.Old]{
 var a=-1
 for i in 0..self.idle.len(){
-if a<0 and(key==""or(self.idle[i].key==key and self.idle[i].home==home)){
+if a<0 and(here<0 or self.idle[i].home>=0)and(key==""or(self.idle[i].key==key and self.idle[i].home==home)){
 a=i
 }
 }
 var b=-1
 for i in 0..self.conns.len(){
-if b<0 and(key==""or(self.conns[i].key==key and self.conns[i].home==home)){
+if b<0 and(here<0 or self.conns[i].home>=0)and(key==""or(self.conns[i].key==key and self.conns[i].home==home)){
 b=i
 }
 }
@@ -230,13 +231,23 @@ some(http.Old.H1(self.idle.remove(a).st))
 some(http.Old.H2(self.conns.remove(b).hc))
 }
 }
-// The oldest one, when it waited since before `limit`.
-fn stale(mut self,limit:Int)->Opt[http.Old]{
-if not self.idle.is_empty()and self.idle[0].at<limit{
-return some(http.Old.H1(self.idle.remove(0).st))
+// The oldest one that may be closed (`oldest`), when it waited since before `limit`.
+fn stale(mut self,limit:Int,here:Int)->Opt[http.Old]{
+for i in 0..self.idle.len(){
+if self.idle[i].at>=limit{
+break
 }
-if not self.conns.is_empty()and self.conns[0].hc.idle_at<limit{
-return some(http.Old.H2(self.conns.remove(0).hc))
+if here<0 or self.idle[i].home>=0{
+return some(http.Old.H1(self.idle.remove(i).st))
+}
+}
+for i in 0..self.conns.len(){
+if self.conns[i].hc.idle_at>=limit{
+break
+}
+if here<0 or self.conns[i].home>=0{
+return some(http.Old.H2(self.conns.remove(i).hc))
+}
 }
 none
 }
@@ -300,6 +311,9 @@ self.send("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes())
 }
 /// Any request, as `http.send`, on an open connection to the server when there is one.
 pub fn send(mut self,method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
+// Under a network for tests a request opens, uses and closes connections of that network only (a connection of the system that the
+// pool keeps stays in it: `oldest`), so `http.get` there needs no `!net`: this look tells the effect check so.
+let _faked=net.is_fake()
 let u=match url.parse(target){
 ok(u)=>u
 err(why)=>return err(http.Err.Url(why))
@@ -602,8 +616,9 @@ if self.idle_ms<=0{
 return
 }
 let limit=task.now()-self.idle_ms*1000000
+let here=net.place()
 loop{
-match self.pool.lock(|mut p|p.stale(limit)){
+match self.pool.lock(|mut p|p.stale(limit,here)){
 some(c)=>c.close()
 none=>break
 }
@@ -638,12 +653,13 @@ none
 fn make_room(mut self,key:Str,home:Int)!net{
 self.expire()
 let(host,all)=(self.max_idle_per_host,self.max_idle)
+let here=net.place()
 loop{
 let old=self.pool.lock(|mut p|{
 if host>0 and p.kept_at(key,home)>=host{
-p.oldest(key,home)
+p.oldest(key,home,here)
 }else if all>0 and p.len()>=all{
-p.oldest("",-1)
+p.oldest("",-1,here)
 }else{
 none
 }
@@ -660,6 +676,8 @@ self.pool.read(|p|p.len())
 }
 /// Several requests, answered in the order given. Requests to the same server go on one connection and, when it speaks HTTP/2, are in flight together (a stream each); else one after the other.
 pub fn send_all(mut self,calls:List[http.Call])->List[Res[http.Response,http.Err]]!net{
+// (as in `send`)
+let _faked=net.is_fake()
 var results:List[Res[http.Response,http.Err]]=[]
 var done:List[Bool]=[]
 for _c in calls{
@@ -752,7 +770,7 @@ s.close()
 /// Closes the kept connections, for every copy of the client. A request that is being made goes on; a later one connects again.
 pub fn close(mut self)!net{
 loop{
-match self.pool.lock(|mut p|p.oldest("",-1)){
+match self.pool.lock(|mut p|p.oldest("",-1,-1)){
 some(c)=>c.close()
 none=>break
 }
@@ -1391,7 +1409,7 @@ self.close()
 impl Scope for http.Client{
 fn exit_err(mut self)!net{
 loop{
-match self.pool.lock(|mut p|p.oldest("",-1)){
+match self.pool.lock(|mut p|p.oldest("",-1,-1)){
 some(c)=>c.cut()
 none=>break
 }
