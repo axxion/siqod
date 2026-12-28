@@ -971,3 +971,82 @@ pub fn memory_kb(pid: u32) -> u64 {
         0
     }
 }
+
+/// The processor time (user and system, every thread) the process `child` has used so far; `None` where it cannot be read.
+#[cfg(windows)]
+fn cpu_time(child: &std::process::Child) -> Option<std::time::Duration> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessTimes(process: *mut std::ffi::c_void, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    }
+    let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+    let ok = unsafe { GetProcessTimes(child.as_raw_handle().cast(), &mut created, &mut exited, &mut kernel, &mut user) };
+    // In units of 100 ns.
+    (ok != 0).then(|| std::time::Duration::from_nanos((kernel + user) * 100))
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_time(child: &std::process::Child) -> Option<std::time::Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).ok()?;
+    // After the name in parentheses: the state is the first field, `utime` and `stime` the 12th and 13th, in ticks of 10 ms.
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let ticks = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+    Some(std::time::Duration::from_millis(ticks * 10))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn cpu_time(child: &std::process::Child) -> Option<std::time::Duration> {
+    let o = Command::new("ps").args(["-o", "time=", "-p", &child.id().to_string()]).output().ok()?;
+    // `[[hh:]mm:]ss.cc`
+    let mut secs = 0.0;
+    for part in String::from_utf8_lossy(&o.stdout).trim().split(':') {
+        secs = secs * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Some(std::time::Duration::from_secs_f64(secs))
+}
+
+/// `run_limited` where the limit is on the processor time the command uses, which does not grow while other programs have the
+/// processors: the status is `TIMED_OUT` when it used more than `cpu_secs`. The time on the clock is bounded too, far out, so
+/// that a command that waits for ever ends the test.
+pub fn run_cpu_limited(mut cmd: Command, cpu_secs: u64) -> Out {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let t1 = std::thread::spawn(move || {
+        let mut b = vec![];
+        let _ = stdout.read_to_end(&mut b);
+        b
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut b = vec![];
+        let _ = stderr.read_to_end(&mut b);
+        b
+    });
+    let budget = Duration::from_secs(cpu_secs);
+    let guard = Duration::from_secs(cpu_secs * 60);
+    let start = Instant::now();
+    let mut used = Duration::ZERO;
+    let status = loop {
+        // Read before the child is reaped: on Linux its figures go with it.
+        used = used.max(cpu_time(&child).unwrap_or_default());
+        if let Some(s) = child.try_wait().unwrap() {
+            if cfg!(windows) {
+                // The handle keeps the figures of a process that ended: these are the whole of them.
+                used = used.max(cpu_time(&child).unwrap_or_default());
+            }
+            break if used > budget { TIMED_OUT } else { s.code().unwrap_or(-1) };
+        }
+        if used > budget || start.elapsed() > guard {
+            let _ = child.kill();
+            let _ = child.wait();
+            break TIMED_OUT;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let (out, err) = (t1.join().unwrap(), t2.join().unwrap());
+    Out { status, stdout: text(&out), stderr: text(&err) }
+}

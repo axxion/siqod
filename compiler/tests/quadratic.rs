@@ -2,7 +2,8 @@
 //! (a `match` of tens of thousands of arms, a block of tens of thousands of statements, a list of tens of thousands of
 //! elements, a very long line, a long chain) and must answer within a bound. Each size is chosen so that the compiler
 //! before the fix needed several times the bound and the compiler now needs a small part of it; the bounds are generous
-//! (they guard against the growth, not against a slow machine). What was found, and what it was:
+//! (they guard against the growth, not against a slow machine) and are of processor time, which a loaded machine does not
+//! stretch as it stretches the time on the clock. What was found, and what it was:
 //!
 //! * `fmt` parsed the file and printed the whole syntax tree (indented by depth) only to learn that the file parses;
 //! * a diagnostic was rendered on a copy of the source whose table of line starts was built again for each one;
@@ -15,23 +16,39 @@
 
 mod common;
 
-use common::{Out, TIMED_OUT, run_limited, scratch, siq};
+use common::{Out, TIMED_OUT, run_cpu_limited, scratch, siq};
 use std::process::Command;
 
-/// `siq ARGS FILE` on a file with the text `src`, killed after `secs`.
+/// `siq ARGS FILE` on a file with the text `src`, killed after `secs` of processor time.
 fn run(tag: &str, cmd: &[&str], src: &str, secs: u64) -> Out {
     let dir = scratch(tag);
     let file = dir.join("m.sq");
     std::fs::write(&file, src).unwrap();
     let mut c = Command::new(siq());
     c.args(cmd).arg(&file);
-    run_limited(c, secs)
+    run_cpu_limited(c, secs)
 }
 
 /// The compiler answered (0: fine, 1: diagnostics) in time.
 fn answers(what: &str, o: &Out, secs: u64) {
-    assert_ne!(o.status, TIMED_OUT, "{what}: no answer in {secs} s");
+    assert_ne!(o.status, TIMED_OUT, "{what}: no answer in {secs} s of processor time");
     assert!(o.status == 0 || o.status == 1, "{what}: status {}: {}", o.status, o.stderr.lines().rev().take(3).collect::<Vec<_>>().join(" | "));
+}
+
+/// The bound is on what the compiler computes: a program that waits longer than it passes, one that computes longer does not.
+#[test]
+fn the_bound_is_of_processor_time() {
+    let run = |src: &str| {
+        let dir = scratch("quad-bound");
+        std::fs::write(dir.join("m.sq"), src).unwrap();
+        let mut c = Command::new(siq());
+        c.current_dir(&dir).args(["run", "m.sq"]);
+        run_cpu_limited(c, 3)
+    };
+    let waits = run("use std.time\ntime.sleep(time.Duration.from_millis(4000))\nprint(1)\n");
+    assert_eq!((waits.status, waits.stdout.as_str()), (0, "1\n"), "{}", waits.stderr);
+    let computes = run("var x = 0\nwhile true {\n    x = x.wrap_add(1)\n}\n");
+    assert_eq!(computes.status, TIMED_OUT, "{}{}", computes.stdout, computes.stderr);
 }
 
 #[test]
@@ -132,7 +149,7 @@ fn an_index_of_many_releases_is_read_in_linear_time() {
     std::fs::write(dir.join("app/src/main.sq"), "fn main() {\n}\n").unwrap();
     let mut c = Command::new(siq());
     c.current_dir(dir.join("app")).args(["add", "tidy", "--registry", "../reg"]);
-    let o = run_limited(c, 10);
+    let o = run_cpu_limited(c, 10);
     answers("a long index", &o, 10);
     assert!(o.stderr.contains("the registry has no archive"), "the newest release was chosen: {}", o.stderr);
 }
