@@ -429,7 +429,9 @@ fn nothing_is_concluded_from_what_could_not_be_resolved() {
         ("literal", "use pkg.x\nfn main() {\n  let p = x.P { a: 1 }\n  let q = x.E.V { a: 2 }\n  match q {\n    x.E.V { a } => print(\"{a}\")\n    _ => print(\"{p.a}\")\n  }\n}\n", &["E0212"]),
         ("name", "pub fn f() -> Int !rand {\n  nothere()\n}\nfn main() {\n  print(\"{f()}\")\n}\n", &["E0200"]),
         ("through", "fn h() -> Int {\n  nothere()\n}\npub fn f() -> Int !rand {\n  h()\n}\nfn main() {\n  print(\"{f()}\")\n}\n", &["E0200"]),
-        // an effect error leaves the calls known: the unused effect is still told
+        ("method", "pub fn f(x: Int) -> Int !rand {\n  x.nothere()\n}\nfn main() {\n  print(\"{f(1)}\")\n}\n", &["E0425"]),
+        // a type error and an effect error leave the calls known: the unused effect is still told
+        ("types", "pub fn f() !net {\n  let n: Int = \"x\"\n  let _m = n\n}\nfn main() !net {\n  f()\n}\n", &["E0400", "W0006"]),
         ("effects", "pub fn f() !net {\n  print(\"x\")\n}\nfn main() {\n  f()\n}\n", &["E0440", "W0006"]),
     ];
     for (name, src, want) in cases {
