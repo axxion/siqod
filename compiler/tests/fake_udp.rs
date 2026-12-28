@@ -89,6 +89,22 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// `listen` on port 0 goes round as `udp_bind` does, passes over the ports that are held and is an error when none is free (natively:
+/// the interpreter takes minutes over the listeners).
+#[test]
+fn the_ports_of_listen_go_round_and_run_out() {
+    if !NATIVE {
+        return;
+    }
+    let dir = program("listen-ports", "listen_ports.sq");
+    let exe = dir.join(if cfg!(windows) { "p.exe" } else { "p.bin" });
+    let o = common::siq_in(&dir, &["build", "listen_ports.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let o = common::run_limited(Command::new(&exe), 120);
+    let want = "ports go round 49152 65535, the held one handed out 0 times\nall taken: true\nhanded out again true\n";
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str(), o.stderr.as_str()), (0, want, ""));
+}
+
 /// Natively only: the interpreter takes a minute over the binds.
 #[test]
 fn the_ports_of_port_zero_go_round() {
