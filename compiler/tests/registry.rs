@@ -801,3 +801,45 @@ fn publish_sees_an_impl_of_another_modules_type() {
     assert_eq!(o.status, 0, "{}{}", o.out, o.err);
     done(&dir);
 }
+
+/// An `@` asks for a version: with nothing behind it the command is wrong, and nothing is chosen in its place.
+#[test]
+fn a_requirement_left_empty_is_an_error() {
+    let dir = scratch("emptyreq");
+    let reg = dir.join("reg");
+    assert_eq!(publish(&lib(&dir, "tidy", "0.1.0", "", "", PURE), &reg).status, 0);
+    let user = app(&dir, "print(1)\n");
+    let before = files_of(&user);
+    for asked in ["tidy@", "tidy@@0.1", "tidy@ "] {
+        let o = siq(&user, &["add", asked, "--registry", reg.to_str().unwrap()]);
+        assert!(o.status == 1 && o.err.contains("must look like `1`, `1.2` or `1.2.3`"), "{asked}: {}{}", o.out, o.err);
+        assert_eq!(files_of(&user), before, "{asked}");
+    }
+    assert_eq!(siq(&user, &["add", "tidy@0.1", "--registry", reg.to_str().unwrap()]).status, 0);
+    done(&dir);
+}
+
+/// An index says whose it is before it lists a release.
+#[test]
+fn an_index_without_its_package_line_is_refused() {
+    let dir = scratch("noowner");
+    let reg = dir.join("reg");
+    assert_eq!(publish(&lib(&dir, "tidy", "0.1.0", "", "", PURE), &reg).status, 0);
+    let index = reg.join("index/ti/tidy");
+    let good = read(&index);
+    let line = good.lines().last().unwrap().to_string();
+    let user = app(&dir, "print(1)\n");
+    for (bad, said) in [
+        (format!("format 1\n{line}\n"), "before the line `package tidy`"),
+        (format!("format 1\n{line}\npackage tidy\n"), "before the line `package tidy`"),
+        ("format 1\n".to_string(), "no `package tidy` line"),
+        (format!("format 1\npackage other\n{line}\n"), "another package's index"),
+    ] {
+        std::fs::write(&index, &bad).unwrap();
+        let o = siq(&user, &["add", "tidy", "--registry", reg.to_str().unwrap()]);
+        assert!(o.status == 1 && o.err.contains(said), "{bad}: {}{}", o.out, o.err);
+    }
+    std::fs::write(&index, &good).unwrap();
+    assert_eq!(siq(&user, &["add", "tidy", "--registry", reg.to_str().unwrap()]).status, 0);
+    done(&dir);
+}

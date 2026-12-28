@@ -644,6 +644,10 @@ let p=the_package(".")?
 if not registry.valid_name(name){
 return err("`{name}` is not a package name (lower-case letters, digits and `_`)")
 }
+// (an `@` with nothing behind it is a requirement left out by mistake, not none)
+if free[0].contains("@")and not manifest.valid_requirement(asked){
+return err("requirement `{asked}` must look like `1`, `1.2` or `1.2.3`")
+}
 // A registry is written into `siq.toml` with `/` (a `\` would be an escape there), which every system reads.
 let reg=match registry_of(args,p){
 some(r)=>r.replace("\\","/")
@@ -655,11 +659,6 @@ if rels.is_empty(){
 let near=pkgnames.nearest(name,registry.names(reg))
 let hint=if near.is_empty(){""}else{"; the nearest names are {near.join(", ")}"}
 return err("the registry has no package `{name}`{hint} (a name is never guessed)")
-}
-if asked!=""{
-if not manifest.valid_requirement(asked){
-return err("requirement `{asked}` must look like `1`, `1.2` or `1.2.3`")
-}
 }
 // The newest release that meets the request (the build then holds the smallest that meets the minimum written here).
 let sorted=pkgsolve.newest_first(rels)
@@ -943,6 +942,37 @@ err(_)=>out.push(r)
 err(_)=>{}
 }
 }
+// What differs between the copy of a release in `dir` and its archive, file by file, a file that only the copy has too.
+fn copy_findings(dir:Str,u:siqpkg.Unpacked)->List[Str]!fs{
+var out:List[Str]=[]
+var on_disk:List[Str]=[]
+files_under(dir,"",mut on_disk)
+var listed:Set[Str]=Set.new()
+for e in u.entries{
+let _new=listed.insert(e.name)
+match fs.read_bytes("{dir}/{e.name}"){
+ok(now)=>{
+// An embedded file is its bytes; a source and the manifest are text, whose line ends are the system's.
+let same=if e.embedded{now==e.data}else{now.text().unwrap_or("").replace("\r\n","\n").to_bytes()==e.data}
+if not same{
+out.push("`{e.name}` differs from the archive")
+}
+}
+err(_)=>out.push("`{e.name}` of the archive is missing in the copy")
+}
+}
+for f in on_disk{
+if not listed.contains(f){
+out.push("`{f}` is in the copy but not in the archive")
+}
+}
+out
+}
+// The whole archive with the identity `hash` in the registry `dir`, or why there is none.
+fn registry_archive(dir:Str,hash:Str)->Res[siqpkg.Unpacked,Str]!fs{
+registry.open(dir)?
+siqpkg.unpack(registry.blob(dir,hash)?)
+}
 fn verify_cmd(args:List[Str])->Res[Int,Str]!fs!net!io!env{
 let p=the_package(".")?
 let l=lock_of(p)?
@@ -973,37 +1003,17 @@ let tree=lockfile.package_hash(r.package)
 if tree!=d.hash{
 findings.push("`{name}` {d.version}: the copy in `{r.package.root}` hashes to {short(tree)}, the lock pins {short(d.hash)}: the copy was changed (or the lock was)")
 }
+// The copy is compared with an archive whichever place has a whole one: the cache, else the registry.
+var archive:Opt[siqpkg.Unpacked]=none
 let cached=cache_path(p.root,d.hash)
 if fs.exists(cached){
 match fs.read_bytes(cached){
 ok(data)=>{
 match siqpkg.unpack(data){
-ok(u)=>{
-if u.hash!=d.hash{
-findings.push("`{name}` {d.version}: the archive in the cache hashes to {short(u.hash)}, not {short(d.hash)}: it was replaced")
+ok(u)=>if u.hash==d.hash{
+archive=some(u)
 }else{
-var on_disk:List[Str]=[]
-files_under(r.package.root,"",mut on_disk)
-var listed:List[Str]=[]
-for e in u.entries{
-listed.push(e.name)
-match fs.read_bytes("{r.package.root}/{e.name}"){
-ok(now)=>{
-// An embedded file is its bytes; a source and the manifest are text, whose line ends are the system's.
-let same=if e.embedded{now==e.data}else{now.text().unwrap_or("").replace("\r\n","\n").to_bytes()==e.data}
-if not same{
-findings.push("`{name}` {d.version}: `{e.name}` differs from the archive")
-}
-}
-err(_)=>findings.push("`{name}` {d.version}: `{e.name}` of the archive is missing in the copy")
-}
-}
-for f in on_disk{
-if not listed.contains(f){
-findings.push("`{name}` {d.version}: `{f}` is in the copy but not in the archive")
-}
-}
-}
+findings.push("`{name}` {d.version}: the archive in the cache hashes to {short(u.hash)}, not {short(d.hash)}: it was replaced")
 }
 err(why)=>findings.push("`{name}` {d.version}: the archive in the cache cannot be read: {why}")
 }
@@ -1012,6 +1022,23 @@ err(_)=>findings.push("`{name}` {d.version}: the archive in the cache cannot be 
 }
 }else if reg.is_none(){
 findings.push("`{name}` {d.version}: no archive in `.siq/cache` and no registry to compare with (`--registry DIR`)")
+}
+if archive.is_none(){
+match reg{
+some(dir)=>{
+match registry_archive(dir,d.hash){
+ok(u)=>archive=some(u)
+err(why)=>findings.push("`{name}` {d.version}: the copy cannot be compared with its archive: {why}")
+}
+}
+none=>{}
+}
+}
+match archive{
+some(u)=>for f in copy_findings(r.package.root,u){
+findings.push("`{name}` {d.version}: {f}")
+}
+none=>{}
 }
 match reg{
 some(dir)=>{
@@ -1030,9 +1057,9 @@ findings.push("`{name}` {d.version}: the registry lists hash {short(x.hash)} for
 // The line and the archive it names: whole, and saying the same.
 match registry.release(dir,x){
 ok(real)=>{
-let hidden=registry.gained(x,real)
-if not hidden.is_empty(){
-findings.push("`{name}` {d.version}: the index line of the registry leaves out {hidden.join(", ")}, which the code of the release declares")
+let other=registry.uses_disagreement(x,real)
+if other!=""{
+findings.push("`{name}` {d.version}: the index line of the registry {other}")
 }
 }
 err(why)=>findings.push("`{name}` {d.version}: {why}")
@@ -1062,9 +1089,9 @@ ok(1)
 fn audited(dir:Str,x:pkgsolve.Rel,mut errors:Int)->Opt[pkgsolve.Rel]!fs!io{
 match registry.release(dir,x){
 ok(real)=>{
-let hidden=registry.gained(x,real)
-if not hidden.is_empty(){
-print("  FLAGGED: the index line of {x.version} leaves out {hidden.join(", ")}, which its code declares")
+let other=registry.uses_disagreement(x,real)
+if other!=""{
+print("  FLAGGED: the index line of {x.version} {other}")
 errors+=1
 }
 some(real)
@@ -1147,10 +1174,7 @@ some(dir)=>{
 match registry.open(dir){
 ok(_)=>{
 let rels=pkgsolve.newest_first(registry.releases(dir,name)?)
-var asc:List[pkgsolve.Rel]=[]
-for x in rels{
-asc.insert(0,x)
-}
+let asc=rels.reversed()
 // The versions in order: the one held, against the one before it; the ones after it, against the one held. What each one asks for is read from its archive; the one held is the copy on disk.
 let h=real
 var is_listed=false
@@ -1179,6 +1203,7 @@ none=>{}
 }
 if not is_listed{
 print("  warning: the registry does not list {name} {h.version}: the copy held is compared instead")
+warnings+=1
 }
 let recorded=recorded_registry(p,name)
 let moved=match recorded{
@@ -1223,10 +1248,20 @@ errors+=1
 }
 }
 }
-err(why)=>print("  warning: {why}")
+// A comparison that was asked for and cannot be made is no clean audit; the registry that `siq.toml` records may be on another machine.
+err(why)=>if given.is_some(){
+print("  FLAGGED: not compared with a registry: {why}")
+errors+=1
+}else{
+print("  warning: not compared with a registry: {why}")
+warnings+=1
 }
 }
-none=>{}
+}
+none=>{
+print("  warning: not compared with a registry: none is named (`--registry DIR` or SIQ_REGISTRY) and {name} has none in `siq.toml`")
+warnings+=1
+}
 }
 }
 }

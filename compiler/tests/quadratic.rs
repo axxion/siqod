@@ -116,3 +116,23 @@ fn fmt_takes_linear_time() {
     let src = format!("fn main(){{\nlet x=\"a\"{}\n}}\n", " + \"b\"".repeat(1400));
     answers("a long concatenation", &run("quad-fmt-cat", &["fmt"], &src, 10), 10);
 }
+
+#[test]
+fn an_index_of_many_releases_is_read_in_linear_time() {
+    // `siq add` reads the whole index, looks for a version listed twice and puts the releases in order.
+    let n = 40000;
+    let dir = scratch("quad-index");
+    std::fs::create_dir_all(dir.join("reg/index/ti")).unwrap();
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    std::fs::write(dir.join("reg/registry.toml"), "format = 1\nkind = \"directory\"\n").unwrap();
+    let hash = "0123456789abcdef".repeat(4);
+    let lines: String = (0..n).map(|i| format!("release 1.0.{i} {hash} size=10 edition=2027 caps=- uses=- deps=-\n")).collect();
+    std::fs::write(dir.join("reg/index/ti/tidy"), format!("format 1\npackage tidy\n{lines}")).unwrap();
+    std::fs::write(dir.join("app/siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dir.join("app/src/main.sq"), "fn main() {\n}\n").unwrap();
+    let mut c = Command::new(siq());
+    c.current_dir(dir.join("app")).args(["add", "tidy", "--registry", "../reg"]);
+    let o = run_limited(c, 10);
+    answers("a long index", &o, 10);
+    assert!(o.stderr.contains("the registry has no archive"), "the newest release was chosen: {}", o.stderr);
+}

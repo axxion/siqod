@@ -203,6 +203,14 @@ fn an_index_line_that_is_not_what_its_archive_says_is_refused() {
     r.uses = "fs".into();
     registry(&root.join("reg"), &[&old, &r]);
     ok(&siq(&user, &["pkg", "verify", "--registry", &reg]));
+    // One that lists an effect the code does not use says something else than the archive too.
+    r.uses = "fs,net".into();
+    registry(&root.join("reg"), &[&old, &r]);
+    for command in ["verify", "audit"] {
+        let o = siq(&user, &["pkg", command, "--registry", &reg]);
+        refused(&o, "lists net, which the code of the release does not declare");
+        assert!(!o.out.contains("leaves out"), "{}", o.out);
+    }
     // `verify` compares the line of the release that is held with its archive.
     r.caps = "net".into();
     registry(&root.join("reg"), &[&old, &r]);
@@ -654,4 +662,77 @@ fn publish_tells_the_dbg_of_the_package_from_that_of_a_dependency() {
     ok(&siq(&user, &["add", "tidy", "--registry", &reg]));
     write(&user, "siq.toml", toml("user", "0.1.0", "", "tidy = \"0.1.0\""));
     ok(&siq(&user, &["pkg", "publish", "--registry", &out]));
+}
+
+/// What a declared capability covers is still left out of the line.
+#[test]
+fn the_used_effects_of_an_index_line_are_compared_name_by_name() {
+    let root = common::scratch("judged-uses");
+    let mut r = release("tidy", "0.1.0", "\"fs\"", "", WITH_FS, "fs");
+    let reg = registry(&root.join("reg"), &[&r]);
+    let user = app(&root, "\"fs\"", "");
+    ok(&siq(&user, &["add", "tidy", "--registry", &reg, "--grant", "fs"]));
+    for (line, words) in [("-", "leaves out fs"), ("io", "leaves out fs, which the code of the release declares and lists io"), ("net", "lists net")] {
+        r.uses = line.into();
+        registry(&root.join("reg"), &[&r]);
+        refused(&siq(&user, &["pkg", "verify", "--registry", &reg]), words);
+        refused(&siq(&user, &["pkg", "audit", "--registry", &reg]), words);
+    }
+}
+
+/// An audit that was to compare with a registry and could not is not clean, and every warning it prints is in its count.
+#[test]
+fn an_audit_says_when_it_did_not_compare_with_a_registry() {
+    let root = common::scratch("judged-unread");
+    let old = release("tidy", "0.1.0", "", "", PURE, "");
+    let reg = registry(&root.join("reg"), &[&old]);
+    let user = app(&root, "", "");
+    ok(&siq(&user, &["add", "tidy", "--registry", &reg]));
+    let clean = siq(&user, &["pkg", "audit", "--registry", &reg]);
+    ok(&clean);
+    assert!(clean.out.contains("ok: 1 dependencies, 0 warnings"), "{}", clean.out);
+    // One that is not there, one of another format.
+    write(&root, "odd/registry.toml", "format = 2\n");
+    for named in ["no-such-registry", "../odd"] {
+        let o = siq(&user, &["pkg", "audit", "--registry", named]);
+        assert_eq!(o.status, 1, "{named}: {}{}", o.out, o.err);
+        assert!(o.out.contains("FLAGGED: not compared with a registry") && !o.out.contains("ok:"), "{named}: {}", o.out);
+    }
+    // A registry that does not list the release that is held: a warning, counted.
+    registry(&root.join("reg"), &[&release("tidy", "0.1.1", "", "", PURE, "")]);
+    let o = siq(&user, &["pkg", "audit", "--registry", &reg]);
+    ok(&o);
+    assert!(o.out.contains("does not list tidy 0.1.0") && o.out.contains(", 1 warnings"), "{}", o.out);
+    // The one `siq.toml` records may be on another machine: the audit of the copy holds, with a warning.
+    std::fs::remove_dir_all(root.join("reg")).unwrap();
+    let o = siq(&user, &["pkg", "audit"]);
+    ok(&o);
+    assert!(o.out.contains("warning: not compared with a registry") && o.out.contains(", 1 warnings"), "{}", o.out);
+}
+
+/// The copy is compared file by file with the archive of the registry when the cache has none.
+#[test]
+fn verify_compares_the_copy_without_a_cache() {
+    let root = common::scratch("judged-nocache");
+    let old = release("tidy", "0.1.0", "", "", PURE, "");
+    let reg = registry(&root.join("reg"), &[&old]);
+    let user = app(&root, "", "");
+    ok(&siq(&user, &["add", "tidy", "--registry", &reg]));
+    let cached = user.join(".siq/cache").join(format!("{}.siqpkg", old.hash()));
+    let extra = user.join(".siq/pkg/tidy/extra.txt");
+    let verify = || siq(&user, &["pkg", "verify", "--registry", &reg]);
+    std::fs::write(&extra, "x").unwrap();
+    refused(&verify(), "`extra.txt` is in the copy but not in the archive");
+    // A damaged archive in the cache is a finding, and does not hide the others.
+    std::fs::write(&cached, "junk").unwrap();
+    let o = verify();
+    refused(&o, "`extra.txt` is in the copy but not in the archive");
+    assert!(o.out.contains("the archive in the cache cannot be read"), "{}", o.out);
+    std::fs::remove_file(&cached).unwrap();
+    refused(&verify(), "`extra.txt` is in the copy but not in the archive");
+    std::fs::remove_file(&extra).unwrap();
+    ok(&verify());
+    // Neither has it.
+    std::fs::remove_file(root.join("reg/blobs").join(format!("{}.siqpkg", old.hash()))).unwrap();
+    refused(&verify(), "the copy cannot be compared with its archive");
 }
