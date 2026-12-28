@@ -49,7 +49,7 @@ pub roots:List[Bytes]
 pub verify:Bool
 /// Application protocols to offer (ALPN), in order of preference.
 pub alpn:List[Str]
-/// Milliseconds connecting, or waiting for each read or write, may take (0: no limit).
+/// Milliseconds connecting, or waiting for each read or write, may take (0: no limit; for `tls.client`, the limit its connection has).
 pub timeout:Int
 /// Records sent under one key before the client starts a KeyUpdate (RFC 9846 5.5); 0: the limit of the cipher (about 23.7 million for AES-GCM, 2^24.5), which a test lowers to cross it in a few records.
 pub record_limit:Int
@@ -106,7 +106,8 @@ let roots=if o.verify and o.roots.is_empty(){tls.system_roots()}else{o.roots}
 // 128 random bytes: the random of the hello, the X25519 key, and the two seeds of the ML-KEM key (which must not come from the X25519 key: a quantum computer finds that from its share)
 var s=tls.start_client_with(host,o.alpn,net.sys_random(128),net.sys_random(32),roots,o.verify,tls.now_text(tls.wall_ns()),tls.pq_level(o.pq),true)
 s.record_limit=o.record_limit
-let t=tls.Conn{c:c,k:tls.wire(s),rest:Shared.new(net.no_rest()),max_line:c.line_limit()}
+let conn=if o.timeout>0{c.with_timeout(o.timeout)}else{c}
+let t=tls.Conn{c:conn,k:tls.wire(s),rest:Shared.new(net.no_rest()),max_line:c.line_limit()}
 t.handshake()?
 ok(t)
 }
@@ -172,7 +173,7 @@ return err(e)
 }
 }
 /// The application data that arrived next, waiting for some; empty once the peer has closed with `close_notify`; `Err.Truncated` when the transport closed without one. What `read_line` read
-/// past its line comes first.
+/// past its line comes first. A connection that failed (an alert, a broken record) gives its error on every later call, after the data that came before.
 pub fn read_bytes(mut self)->Res[Bytes,tls.Err]!net{
 let kept=self.rest.lock(|mut r|if r.len>0{r.take_all()}else{Bytes.of([])})
 if not kept.is_empty(){
@@ -403,6 +404,11 @@ if not tls.take(c,k,30000){
 return err(tls.Err.Net(net.Err.Timeout))
 }
 defer k.wl.store(0)
+// After a fatal alert, sent or received, nothing more is sent (RFC 9846 6.2).
+match k.s.read(|v|v.failure){
+some(e)=>return err(e)
+none=>{}
+}
 if k.torn.load()==1{
 return err(tls.Err.Net(net.Err.Reset))
 }
@@ -422,20 +428,16 @@ ok(())
 fn next_data(c:net.Conn,k:tls.Wire)->Res[Bytes,tls.Err]!net{
 var by=0
 loop{
-let(state,data)=k.s.lock(|mut v|{
+let got:Opt[Res[Bytes,tls.Err]]=k.s.lock(|mut v|{
 if not v.app.is_empty(){
-(1,v.app.remove(0))
-}else if v.closed{
-(if v.cut{3}else{2},Bytes.of([]))
+some(ok(v.app.remove(0)))
 }else{
-(0,Bytes.of([]))
+v.over()
 }
 })
-match state{
-1=>return ok(data)
-2=>return ok(Bytes.of([]))
-3=>return err(tls.Err.Truncated)
-_=>{
+match got{
+some(res)=>return res
+none=>{
 if by==0{
 by=c.read_by()?
 }
@@ -468,15 +470,19 @@ let res=k.s.lock(|mut v|{
 v.feed(got)
 v.process()
 })
-tls.flush(c,k)?
-res
+let sent=tls.flush(c,k)
+// A failure is kept in the session: `next_data` gives what was read before it, then the failure, for as long as it is asked.
+if res.is_ok(){
+sent?
+}
+ok(())
 }
 // Closes the socket, after a close_notify when the connection ends well and nobody is blocked in a write.
 fn shut(c:net.Conn,k:tls.Wire,well:Bool)!net{
 if well and k.torn.load()==0 and tls.take(c,k,250){
 defer k.wl.store(0)
 let first=k.s.lock(|mut v|{
-let first=not v.bye
+let first=not v.bye and v.failure.is_none()
 v.bye=true
 if first{
 v.send(tls.ALERT,Bytes.of([1,0]))
@@ -1391,9 +1397,7 @@ return err("the certificate is not valid now (from {leaf.not_before} to {leaf.no
 if not tls.names_host(leaf,host){
 return err("the certificate is not for {host}")
 }
-let server_auth=tls.unhex("2b06010505070301")
-let any=tls.unhex("551d2500")
-if not leaf.eku.is_empty()and not leaf.eku.contains(server_auth)and not leaf.eku.contains(any){
+if not tls.for_servers(leaf){
 return err("the certificate is not for servers")
 }
 // RFC 8446 4.4.2.2: with a key usage, digitalSignature (bit 0) must be in it.
@@ -1452,6 +1456,10 @@ top=top>>1
 fn key_weak(c:tls.Cert)->Bool{
 c.key.rsa and tls.rsa_bits(c.key)<2048
 }
+// Whether the extended key usage of a certificate, when it has one, allows a server (serverAuth or any purpose).
+fn for_servers(c:tls.Cert)->Bool{
+c.eku.is_empty()or c.eku.contains(tls.unhex("2b06010505070301"))or c.eku.contains(tls.unhex("551d2500"))
+}
 // The checks of a certificate that signs another one, made where it is found: it is a CA that may sign, the CAs below it are
 // not more than its path length allows (`below`: those that are not self-issued), it is valid now, it is for servers.
 fn ca_checks(up:tls.Cert,below:Int,now:Str)->Res[(),Str]{
@@ -1470,9 +1478,7 @@ return err("a certificate authority has no name (RFC 5280 4.1.2.6)")
 if tls.key_weak(up){
 return err("the key of {tls.who(up)} is a weak RSA key (under 2048 bits)")
 }
-let server_auth=tls.unhex("2b06010505070301")
-let any=tls.unhex("551d2500")
-if not up.eku.is_empty()and not up.eku.contains(server_auth)and not up.eku.contains(any){
+if not tls.for_servers(up){
 return err("the certificate of {tls.who(up)} is not for servers")
 }
 ok(())
@@ -1575,9 +1581,12 @@ if root.path_len>=0 and below>root.path_len{
 return err("the chain below {tls.common_name(root.subject)} is too long")
 }
 // A root is the user's choice, so it need not be what a CA certificate must be (an old root may have no basicConstraints), but it must not say that it is not allowed to sign
-// certificates (cA false, or a key usage without keyCertSign), it is valid now (an expired root is given up, another path to a root may exist), it has a name and a key that is not weak.
+// certificates (cA false, or a key usage without keyCertSign) or that it is for something else than servers (an extended key usage without serverAuth), it is valid now (an expired root is given up, another path to a root may exist), it has a name and a key that is not weak.
 if(root.basic_seen and not root.ca)or(root.usage>=0 and((root.usage&32)==0 or not root.ca)){
 return err("the root {tls.who(root)} is not allowed to sign certificates")
+}
+if not tls.for_servers(root){
+return err("the root {tls.who(root)} is not for servers")
 }
 if w.now<root.not_before or w.now>root.not_after{
 return err("the root {tls.who(root)} is not valid now (from {root.not_before} to {root.not_after} UTC)")
@@ -2137,6 +2146,8 @@ pub closed:Bool
 cut:Bool
 // Whether the peer's close_notify came: nothing after it is read (RFC 9846 6.1).
 ended:Bool
+// Why the connection failed, once a fatal alert was sent or received.
+failure:Opt[tls.Err]
 // Whether our close_notify was sealed.
 bye:Bool
 // Records sent under one key before a KeyUpdate (0: the cipher's limit), the KeyUpdates sent, and whether the limit was reached where none can be sent (a close_notify went out, nothing more is sent).
@@ -2198,7 +2209,7 @@ pub protocol:Str
 fn blank_session(server:Bool,state:Int,random:Bytes)->tls.Session{
 let none_key=crypto.aead(crypto.Cipher.ChaCha20Poly1305,Bytes.of([0]*32))
 let empty=Bytes.of([])
-tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,cut:false,ended:false,bye:false,record_limit:0,epoch:0,exhausted:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],x_pub:empty,p_key:empty,group:0,sent:[],pq:0,kem_seed:tls.kem_seed_of(random),kem_dk:empty,hrr_group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,exporter:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
+tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,cut:false,ended:false,failure:none,bye:false,record_limit:0,epoch:0,exhausted:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],x_pub:empty,p_key:empty,group:0,sent:[],pq:0,kem_seed:tls.kem_seed_of(random),kem_dk:empty,hrr_group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,exporter:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
 }
 // A client session for `host`: `secret` gives the random (32 bytes), the X25519 key (32) and, when there are 128 bytes of it, the seeds of the ML-KEM key (64: not derivable from
 // the X25519 key); `session` the legacy session id; its ClientHello is in `out`. The hybrid group is offered first (`start_client_with` can switch it off or require it).
@@ -2399,6 +2410,46 @@ return some(b)
 }
 none
 }
+// The extension types with a meaning here that belong to certain messages only (the table of RFC 8446 4.2): server_name, supported_groups, signature_algorithms, ALPN, pre_shared_key, early_data,
+// supported_versions, cookie, psk_key_exchange_modes and key_share.
+fn known_ext(kind:Int)->Bool{
+[0,10,13,16,41,42,43,44,45,51].contains(kind)
+}
+// The fields of a ClientHello before its extensions, as they came, and the extensions; `none` when the body is malformed.
+fn hello_parts(body:Bytes)->Opt[(Bytes,List[(Int,Bytes)])]{
+var r=tls.reader(body)
+let _version_random=r.take(34)
+let _session=r.vec(1)
+let _suites=r.vec(2)
+let _compression=r.vec(1)
+let head=body[0..r.at]
+let exts=tls.extensions(r.vec(2))?
+if r.done(){some((head,exts))}else{none}
+}
+// Whether the body `again` of a ClientHello repeats `first`, as the answer to a HelloRetryRequest without a cookie must (RFC 8446 4.1.2). What may differ: the key share, padding, early_data (which
+// goes away), the pre_shared_key (computed again, or dropped, not added) and the payload of an Encrypted Client Hello, which is sealed again. The order of the extensions has no meaning, so it is not compared.
+fn repeats(first:Bytes,again:Bytes)->Bool{
+let(head,a)=match tls.hello_parts(first){
+some(x)=>x
+none=>return false
+}
+let(head2,b)=match tls.hello_parts(again){
+some(x)=>x
+none=>return false
+}
+let fixed=|l:List[(Int,Bytes)]|l.filter(|e|not[21,41,42,51,0xfe0d].contains(e.0))
+let x=fixed(a)
+let y=fixed(b)
+if head!=head2 or x.len()!=y.len()or tls.find_ext(b,42).is_some()or(tls.find_ext(b,41).is_some()and tls.find_ext(a,41).is_none()){
+return false
+}
+for(k,v)in x{
+if tls.find_ext(y,k)!=some(v){
+return false
+}
+}
+true
+}
 // The expansion of a TLS label (HKDF-Expand-Label).
 fn expand(alg:crypto.Hash,secret:Bytes,label:Str,context:Bytes,len:Int)->Bytes{
 let info=Bytes.join_all([tls.u16(len),tls.vec8("tls13 {label}".to_bytes()),tls.vec8(context)])
@@ -2437,6 +2488,27 @@ g==self.group
 }else{
 self.sent.contains(g)
 }
+}
+// The alert for the extensions `exts` of a message of the server that answers the ClientHello, 0 when each may be there: a type known here that is not one of `here` (those the message may have) is an
+// illegal_parameter, one the ClientHello did not have an unsupported_extension (RFC 8446 4.2).
+fn answer_alert(self,exts:List[(Int,Bytes)],here:List[Int])->Int{
+if exts.is_empty(){
+return 0
+}
+let sent=if self.hello.len()>4{tls.hello_parts(self.hello[4..self.hello.len()])}else{none}
+let offered=match sent{
+some((_head,l))=>l
+none=>[]
+}
+for(k,_b)in exts{
+if tls.known_ext(k)and not here.contains(k){
+return 47
+}
+if tls.find_ext(offered,k).is_none(){
+return 110
+}
+}
+0
 }
 // The handshake starting with the ClientHello `hello` (sent, and kept for the transcript).
 fn begin_client(mut self,hello:Bytes){
@@ -2527,10 +2599,24 @@ self.write_iv=tls.expand(self.alg,secret,"iv",Bytes.of([]),12)
 self.write_seq=0
 self.writing=true
 }
+// What a read gets once nothing more will arrive (`none`: more may): the end is clean (empty) only after the peer's close_notify.
+fn over(self)->Opt[Res[Bytes,tls.Err]]{
+if self.failure.is_some(){
+return self.failure.map(|e|err(e))
+}
+if self.cut{
+return some(err(tls.Err.Truncated))
+}
+if self.ended{
+return some(ok(Bytes.of([])))
+}
+if self.closed{some(err(tls.Err.Bad(tls.E_LIMIT)))}else{none}
+}
 // Fails with `e` after queueing the fatal alert `alert`.
 fn fail(mut self,alert:Int,e:tls.Err)->Res[(),tls.Err]{
 self.send(tls.ALERT,Bytes.of([2,alert]))
 self.closed=true
+self.failure=some(e)
 self.state=-1
 err(e)
 }
@@ -2554,7 +2640,8 @@ let len=self.inbuf[at+3]*256+self.inbuf[at+4]
 if kind<20 or kind>23 or self.inbuf[at+1]!=3{
 return self.bad(10,"bytes that are not a TLS record")
 }
-if len>16384+256{
+// 2^14 bytes in a plain record, 2^14 and 256 in a sealed one (RFC 8446 5.1, 5.2).
+if len>(if self.reading and kind==tls.APP{16384+256}else{16384}){
 return self.bad(22,"a record of {len} bytes")
 }
 if n-at<5+len{
@@ -2578,6 +2665,10 @@ some(p)=>p
 none=>return self.bad(20,"a record that does not decrypt")
 }
 self.read_seq+=1
+// The content, its type and the padding together (RFC 8446 5.4).
+if plain.len()>16384+1{
+return self.bad(22,"a record of {plain.len()-1} bytes")
+}
 var end=plain.len()
 while end>0 and plain[end-1]==0{
 end-=1
@@ -2587,9 +2678,6 @@ return self.bad(10,"a record with no content type")
 }
 inner_kind=plain[end-1]
 data=plain[0..end-1]
-if data.len()>16384{
-return self.bad(22,"a record of {data.len()} bytes")
-}
 }else if kind==tls.APP{
 return self.bad(10,"application data before the handshake")
 }
@@ -2612,11 +2700,16 @@ self.ended=true
 self.inbuf=Bytes.of([])
 return ok(())
 }else if data[1]==90{
-// user_canceled: no error; the peer's close_notify follows (RFC 9846 6.1).
+// user_canceled: no error; the peer's close_notify follows (RFC 9846 6.1). Like any record but a change cipher spec, which is dropped wherever it is, it does not come between the parts of a handshake message (RFC 8446 5, 5.1).
+if not self.hsbuf.is_empty(){
+return self.bad(10,"an alert inside a handshake message")
+}
 }else{
+let e=tls.Err.Alert(data[1])
 self.closed=true
+self.failure=some(e)
 self.state=-1
-return err(tls.Err.Alert(data[1]))
+return err(e)
 }
 }
 23=>{
@@ -2679,6 +2772,14 @@ let exts=match tls.whole(body,2).and_then(|b|tls.extensions(b)){
 some(x)=>x
 none=>return self.bad(50,"EncryptedExtensions")
 }
+let alert=self.answer_alert(exts,[0,10,16,42])
+if alert!=0{
+return self.bad(alert,if alert==47{"an extension that does not belong in EncryptedExtensions"}else{"an extension of EncryptedExtensions that the ClientHello did not offer"})
+}
+// The answer to a server_name is empty (RFC 6066 3).
+if not tls.find_ext(exts,0).unwrap_or(Bytes.of([])).is_empty(){
+return self.bad(50,"the server_name of EncryptedExtensions")
+}
 match tls.find_ext(exts,16){
 some(b)=>{
 // A list of exactly one name (RFC 7301 3.1).
@@ -2705,9 +2806,24 @@ return self.bad(10,"a second CertificateRequest")
 }
 var r=tls.reader(body)
 let context=r.vec(1)
-let exts=tls.extensions(r.vec(2))
-if not r.done()or exts.is_none(){
+let exts=match tls.extensions(r.vec(2)){
+some(x)=>x
+none=>return self.bad(50,"CertificateRequest")
+}
+if not r.done(){
 return self.bad(50,"CertificateRequest")
+}
+// A request, not an answer: a type that is not known is ignored, one that belongs in other messages is not, and signature_algorithms must be there (RFC 8446 4.2, 4.3.2).
+for(k,_b)in exts{
+if tls.known_ext(k)and k!=13{
+return self.bad(47,"an extension that does not belong in a CertificateRequest")
+}
+}
+match tls.find_ext(exts,13){
+some(b)=>if tls.list16(b,2).is_none(){
+return self.bad(50,"the signature_algorithms of a CertificateRequest")
+}
+none=>return self.bad(109,"a CertificateRequest without signature_algorithms")
 }
 self.ask_context=context
 self.asked=true
@@ -2721,8 +2837,13 @@ var list=tls.reader(r.vec(3))
 var certs:List[Bytes]=[]
 while list.left()>0 and list.ok{
 certs.push(list.vec(3))
-if tls.extensions(list.vec(2)).is_none(){
-return self.bad(50,"Certificate")
+let exts=match tls.extensions(list.vec(2)){
+some(x)=>x
+none=>return self.bad(50,"Certificate")
+}
+let alert=self.answer_alert(exts,[])
+if alert!=0{
+return self.bad(alert,if alert==47{"an extension that does not belong in a Certificate"}else{"an extension of a Certificate that the ClientHello did not offer"})
 }
 if certs.len()>tls.MAX_CERTS{
 return self.bad(50,"a Certificate with more than {tls.MAX_CERTS} certificates")
@@ -2992,8 +3113,8 @@ _=>self.bad(10,"handshake message {kind} in state {self.state}")
 }
 }
 // A HelloRetryRequest (RFC 8446 4.1.4) for `group`: the first ClientHello is hashed into a message_hash, the request goes out as a ServerHello with the fixed random, and the second ClientHello
-// is waited for (state 12). `core` (the random, the session id, the suites and the groups of the first hello) is what the second must repeat.
-fn hello_retry(mut self,group:Int,session:Bytes,suite:Int,msg:Bytes,core:Bytes)->Res[(),tls.Err]{
+// is waited for (state 12); the first (`body`) is kept, for the second must repeat it (`repeats`).
+fn hello_retry(mut self,group:Int,session:Bytes,suite:Int,msg:Bytes,body:Bytes)->Res[(),tls.Err]{
 self.add(msg)
 let first=self.hash()
 self.transcript=crypto.hasher(self.alg)
@@ -3006,14 +3127,14 @@ self.out.push(tls.unhex("140303000101"))
 }
 self.retried=true
 self.hrr_group=group
-self.hello=core
+self.hello=body
 self.state=12
 ok(())
 }
 fn client_hello_in(mut self,body:Bytes,msg:Bytes)->Res[(),tls.Err]{
 var r=tls.reader(body)
 let _version=r.int(2)
-let random=r.take(32)
+let _random=r.take(32)
 let session=r.vec(1)
 let suites=r.vec(2)
 let compression=r.vec(1)
@@ -3026,6 +3147,15 @@ return self.bad(50,"ClientHello")
 }
 if session.len()>32 or compression!=Bytes.of([0]){
 return self.bad(47,"a ClientHello with a session id over 32 bytes or compression")
+}
+// No session is resumed here, but a pre_shared_key that is not the last extension, or that comes without psk_key_exchange_modes, ends the handshake with any server (RFC 8446 4.2.11, 4.2.9).
+if tls.find_ext(exts,41).is_some(){
+if exts[exts.len()-1].0!=41{
+return self.bad(47,"a ClientHello whose pre_shared_key is not its last extension")
+}
+if tls.find_ext(exts,45).is_none(){
+return self.bad(109,"a ClientHello with a pre_shared_key and no psk_key_exchange_modes")
+}
 }
 let versions:List[Int]=match tls.find_ext(exts,43){
 some(b)=>match tls.list16(b,1){
@@ -3105,9 +3235,8 @@ if not listed.contains(g){
 return self.bad(47,"a ClientHello with a key share of group {g}, which it does not list")
 }
 }
-let core=Bytes.join_all([random,tls.vec8(session),tls.vec16(suites),groups_ext])
 if self.retried{
-if core!=self.hello{
+if not tls.repeats(self.hello,body){
 return self.bad(47,"a second ClientHello that changes more than the key share")
 }
 if shares.len()!=1 or shares[0].0!=self.hrr_group{
@@ -3128,7 +3257,7 @@ theirs=k
 }
 // The hybrid group is the server's first choice: a client that lists it without a share of it is asked for the share (one round trip more), not served with a classical group.
 if group!=0x11EC and self.pq!=0 and not self.retried and listed.contains(0x11EC){
-return self.hello_retry(0x11EC,session,suite,msg,core)
+return self.hello_retry(0x11EC,session,suite,msg,body)
 }
 if group==0{
 var ask=0
@@ -3140,7 +3269,7 @@ ask=g
 if ask==0 or self.retried{
 return self.bad(40,if self.pq==2{"no key share for X25519MLKEM768"}else{"no key share for X25519 or P-256"})
 }
-return self.hello_retry(ask,session,suite,msg,core)
+return self.hello_retry(ask,session,suite,msg,body)
 }
 let(shared,mine)=if group==0x11EC{
 // The client's share is the ML-KEM-768 encapsulation key (1,184 bytes) and its X25519 share (32): the length first, then the modulus check of FIPS 203 7.2 on the key, each an illegal_parameter; the
@@ -3549,33 +3678,11 @@ out.push(g&255)
 }
 some(Bytes.of(out))
 }
-// Whether `h` is a DNS name a certificate may carry: letters, digits, `-` and `_` in labels of 1 to 63 bytes separated by dots, 253 bytes at most, and `*` as the whole first label.
+// Whether `h` is a DNS name a certificate may carry, by the rule the certificate is read with (`dns_syntax`), and `*` only as the whole first label.
 fn ss_dns_ok(h:Str)->Bool{
-let n=h.byte_len()
-if n==0 or n>253{
-return false
-}
-var label=0
-for i in 0..n{
-let c=h.byte_at(i)
-if c==46{
-if label==0{
-return false
-}
-label=0
-}else{
-let letter=(c>=48 and c<=57)or(c>=65 and c<=90)or(c>=97 and c<=122)or c==45 or c==95
-let star=c==42 and i==0 and n>1 and h.byte_at(1)==46
-if not letter and not star{
-return false
-}
-label+=1
-if label>63{
-return false
-}
-}
-}
-label>0
+let n=h.lower()
+let rest=if n.starts_with("*."){n[2..n.len()]}else{n}
+tls.dns_syntax(n)and not rest.contains("*")
 }
 // The private scalar of a P-256 key: 32 random bytes that are not 0 and below the group order.
 fn ss_secret()->Bytes!rand{
@@ -3642,7 +3749,7 @@ continue
 none=>{}
 }
 if not tls.ss_dns_ok(h){
-return err(tls.Err.Cert("host name number {i} is not a DNS name or an IP address (letters, digits, `-`, `_` and dots, at most 253 bytes)"))
+return err(tls.Err.Cert("host name number {i} is not a DNS name or an IP address (letters, digits, dots and, inside a label, `-`; at most 253 bytes)"))
 }
 names.push(tls.der_tlv(130,h.to_bytes()))
 }

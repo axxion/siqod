@@ -92,6 +92,10 @@ out
 fn conf_ee(exts:Bytes)->Bytes{
 tls.message(8,tls.vec16(exts))
 }
+// A ClientHello that offers a server name and the application protocol `p`.
+fn conf_alpn_hello(p:Str)->Bytes{
+tls.start_client("host.test",[p],Bytes.of([3]*128),Bytes.of([]),[],false,"20260601000000").hello
+}
 test"RFC 8448's ServerHello made from its parts is the honest one, and the client's state moves on"{
 let s=tls.conf_after_hello()
 assert s.s_secret.len()==32
@@ -204,7 +208,12 @@ let secret=t.s_secret
 let dup=tls.ext(0,Bytes.of([]))
 assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,tls.conf_ee(dup.plus(dup))))=="50 EncryptedExtensions"
 let alpn=tls.ext(16,tls.vec16(tls.vec8("h2".to_bytes())))
-assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,tls.conf_ee(alpn)))=="47 an application protocol not offered"
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,tls.conf_ee(alpn)))=="110 an extension of EncryptedExtensions that the ClientHello did not offer"
+// offered, and the server names another
+var o=t
+o.offer=["http/1.1"]
+o.hello=tls.conf_alpn_hello("http/1.1")
+assert tls.conf_outcome(o,tls.conf_seal(o,secret,0,22,tls.conf_ee(alpn)))=="47 an application protocol not offered"
 // a length that runs over the end
 assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,tls.message(8,tls.unhex("0004000a00ff"))))=="50 EncryptedExtensions"
 // the honest one, then a Finished before Certificate and CertificateVerify
@@ -488,6 +497,7 @@ assert t.hello.hex().contains("002c00050003aabbcc")
 test"a vector of the server's sealed messages that is cut short or that something follows is a decode error"{
 var t=tls.conf_after_hello()
 t.offer=["h2"]
+t.hello=tls.conf_alpn_hello("h2")
 let secret=t.s_secret
 let say=|messages:List[Bytes]|->Str{
 tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,Bytes.join_all(messages)))
@@ -659,5 +669,274 @@ b.close()
 })
 l.close()
 assert at_server=="Alert(0)"and at_client=="Alert(0)"
+}
+}
+test"the extensions of EncryptedExtensions and Certificate answer the ClientHello, those of a CertificateRequest need not (client)"{
+let t=tls.conf_after_hello()
+let say=|messages:List[Bytes]|->Str{
+tls.conf_outcome(t,tls.conf_seal(t,t.s_secret,0,22,Bytes.join_all(messages)))
+}
+let nob=Bytes.of([])
+let ee=tls.conf_ee(nob)
+// the hello of RFC 8448 offers a server name, groups and a record size limit: each may be answered, a type that is not known here too
+for good in["","00000000","000a00040002001d","001c00024001","00000000000a00040002001d001c00024001"]{
+assert say([tls.conf_ee(tls.unhex(good))])=="ok 2"
+}
+// not offered: a type that is not known, early_data, status_request
+for body in["1234000101","002a0000","000500050100000000"]{
+assert say([tls.conf_ee(tls.unhex(body))])=="110 an extension of EncryptedExtensions that the ClientHello did not offer"
+}
+// of other messages: signature_algorithms, supported_versions, cookie, key_share, pre_shared_key
+for body in["000d000400020403","002b00020304","002c00030001aa","00330002001d","002900020000"]{
+assert say([tls.conf_ee(tls.unhex(body))])=="47 an extension that does not belong in EncryptedExtensions"
+}
+assert say([tls.conf_ee(tls.unhex("0000000161"))])=="50 the server_name of EncryptedExtensions"
+// a CertificateRequest: a type that is not known is ignored (a reserved one of RFC 8701 and certificate_authorities here), signature_algorithms must be there
+let ask=|exts:Str|->Bytes{
+tls.message(13,Bytes.of([0]).plus(tls.vec16(tls.unhex(exts))))
+}
+let algs="000d000400020403"
+assert say([ee,ask(algs+"1234000101"+"0a0a0000"+"002f00050003000161")])=="ok 2"
+assert say([ee,ask("")])=="109 a CertificateRequest without signature_algorithms"
+assert say([ee,ask("1234000101")])=="109 a CertificateRequest without signature_algorithms"
+assert say([ee,ask("000d00020000")])=="50 the signature_algorithms of a CertificateRequest"
+assert say([ee,ask(algs+"00330002001d")])=="47 an extension that does not belong in a CertificateRequest"
+// an entry of the Certificate, the first or a later one
+let entry=|exts:Str|->Bytes{
+tls.unhex("000001aa").plus(tls.vec16(tls.unhex(exts)))
+}
+let cert=|entries:List[Bytes]|->Bytes{
+tls.message(11,Bytes.of([0]).plus(tls.vec24(Bytes.join_all(entries))))
+}
+assert say([ee,cert([entry(""),entry("")])])=="ok 3"
+for body in["12340000","000500050100000000"]{
+assert say([ee,cert([entry(body)])])=="110 an extension of a Certificate that the ClientHello did not offer"
+assert say([ee,cert([entry(""),entry(body)])])=="110 an extension of a Certificate that the ClientHello did not offer"
+}
+assert say([ee,cert([entry("002b00020304")])])=="47 an extension that does not belong in a Certificate"
+}
+test"the ClientHello that answers a HelloRetryRequest repeats the first but for what RFC 8446 4.1.2 lets change"{
+let nob=Bytes.of([])
+let sv=tls.conf_sv()
+let sa=tls.conf_sa("0403")
+let gr=tls.conf_gr("001d")
+let x=tls.conf_x()
+let none_yet=tls.ext(51,tls.unhex("0000"))
+let h2=tls.ext(16,tls.vec16(tls.vec8("h2".to_bytes())))
+let name=|n:Str|tls.ext(0,tls.vec16(Bytes.of([0]).plus(tls.vec16(n.to_bytes()))))
+let modes=tls.ext(45,tls.unhex("0101"))
+let psk=|b:Int|tls.ext(41,Bytes.of([b]*8))
+let ech=|b:Int|tls.ext(0xfe0d,Bytes.of([b]*8))
+let early=tls.ext(42,nob)
+let pad=|n:Int|tls.ext(21,Bytes.of([0]*n))
+// what the server says to a first hello with `a` and a second one with `b`, both with the versions, the algorithms and the groups
+let id=tls.identity_of_test()
+let say=|a:List[Bytes],b:List[Bytes]|->Str{
+var s=tls.start_server(id,Bytes.of([5]*64))
+s.feed(tls.conf_hello("1301","00",nob,[sv,sa,gr,none_yet]+a,nob))
+assert s.process().is_ok()and s.state==12
+tls.conf_outcome(s,tls.conf_hello("1301","00",nob,b,nob))
+}
+let why="47 a second ClientHello that changes more than the key share"
+let same=[sv,sa,gr,x]
+assert say([],same)=="ok 11"
+assert say([h2,name("a.test")],same+[h2,name("a.test")])=="ok 11"
+// the order has no meaning
+assert say([h2,name("a.test")],[name("a.test"),x,h2,gr,sa,sv])=="ok 11"
+// an extension that is added, dropped or changed, known here or not
+assert say([],same+[h2])==why
+assert say([h2],same)==why
+assert say([name("a.test")],same+[name("b.test")])==why
+assert say([],[sv,tls.conf_sa("04030804"),gr,x])==why
+assert say([],[tls.ext(43,tls.vec8(tls.unhex("03040303"))),sa,gr,x])==why
+assert say([],[sv,sa,tls.conf_gr("001d0017"),x])==why
+assert say([tls.ext(0x1234,Bytes.of([1]))],same+[tls.ext(0x1234,Bytes.of([2]))])==why
+// a cookie, which the request did not have
+assert say([],same+[tls.ext(44,tls.unhex("0001aa"))])==why
+// what may change: padding, the payload of an Encrypted Client Hello, early_data (away, not in), the pre_shared_key (computed again or dropped, not added)
+assert say([],same+[pad(9)])=="ok 11"and say([pad(9)],same+[pad(3)])=="ok 11"and say([pad(9)],same)=="ok 11"
+assert say([ech(1)],same+[ech(2)])=="ok 11"
+assert say([modes,early,psk(1)],same+[modes,psk(2)])=="ok 11"
+assert say([modes,psk(1)],same+[modes])=="ok 11"
+assert say([modes,early,psk(1)],same+[modes,early,psk(1)])==why
+assert say([modes],same+[modes,psk(1)])==why
+}
+// An identity for a server whose signature is not looked at.
+fn identity_of_test()->tls.Identity{
+tls.Identity{chain:[],key:Bytes.of([1]*32),alpn:["h2"],pq:tls.Pq.Prefer}
+}
+test"a pre_shared_key is the last extension of a ClientHello and comes with psk_key_exchange_modes; the server resumes nothing"{
+let s=tls.conf_server()
+let nob=Bytes.of([])
+let modes=tls.ext(45,tls.unhex("0101"))
+let psk=tls.ext(41,Bytes.of([1]*8))
+let more=tls.ext(0x1234,nob)
+let say=|exts:List[Bytes]|->Str{
+tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[tls.conf_sv(),tls.conf_sa("0403"),tls.conf_gr("001d"),tls.conf_x()]+exts,nob))
+}
+assert say([modes,psk])=="ok 11"
+assert say([modes,psk,more])=="47 a ClientHello whose pre_shared_key is not its last extension"
+assert say([psk,modes])=="47 a ClientHello whose pre_shared_key is not its last extension"
+assert say([psk])=="109 a ClientHello with a pre_shared_key and no psk_key_exchange_modes"
+// early_data is ignored, which RFC 8446 4.2.10 allows
+assert say([tls.ext(42,nob)])=="ok 11"
+}
+test"a plain record holds 2^14 bytes at most, a sealed one 2^14 of content, type and padding together"{
+let nob=Bytes.of([])
+let s=tls.conf_server()
+// a hello that fills one record of `n` bytes
+let hello=|n:Int|->Bytes{
+let exts=[tls.conf_sv(),tls.conf_sa("0403"),tls.conf_gr("001d"),tls.conf_x()]
+let base=tls.conf_hello("1301","00",nob,exts,nob).len()-5
+tls.conf_hello("1301","00",nob,exts+[tls.ext(0x1234,Bytes.of([7]*(n-base-4)))],nob)
+}
+assert hello(16384).len()==16389
+assert tls.conf_outcome(s,hello(16384))=="ok 11"
+for n in[16385,16640,16641]{
+assert tls.conf_outcome(s,hello(n))=="22 a record of {n} bytes"
+// the head is enough
+assert tls.conf_outcome(s,hello(n)[0..5])=="22 a record of {n} bytes"
+assert tls.conf_outcome(tls.conf_client(),hello(n)[0..5])=="22 a record of {n} bytes"
+}
+// sealed: `pad` zeros behind the content and its type
+let(c,_s)=tls.test_pair()
+let sealed=|size:Int,pad:Int|->Bytes{
+let data=Bytes.of([7]*size)
+if pad==0{
+tls.conf_seal(c,c.s_secret,0,23,data)
+}else{
+tls.conf_seal(c,c.s_secret,0,0,data.plus(Bytes.of([23]+[0]*(pad-1))))
+}
+}
+assert tls.conf_outcome(c,sealed(16384,0))=="ok 5"
+assert tls.conf_outcome(c,sealed(16385,0))=="22 a record of 16385 bytes"
+assert tls.conf_outcome(c,sealed(10,16374))=="ok 5"
+assert tls.conf_outcome(c,sealed(10,16375))=="22 a record of 16385 bytes"
+assert tls.conf_outcome(c,sealed(16384,1))=="22 a record of 16385 bytes"
+}
+test"an alert that is no error does not come between the parts of a handshake message, a change cipher spec is dropped there"{
+let t=tls.conf_after_hello()
+let ee=tls.conf_ee(Bytes.of([]))
+let part=|seq:Int,kind:Int,data:Bytes|->Bytes{
+tls.conf_seal(t,t.s_secret,seq,kind,data)
+}
+let n=ee.len()
+let cancel=Bytes.of([1,90])
+assert tls.conf_outcome(t,Bytes.join_all([part(0,22,ee[0..3]),part(1,21,cancel),part(2,22,ee[3..n])]))=="10 an alert inside a handshake message"
+assert tls.conf_outcome(t,Bytes.join_all([part(0,21,cancel),part(1,22,ee)]))=="ok 2"
+// RFC 8446 5: a change cipher spec may come at any time until the peer's Finished and is dropped without further processing
+assert tls.conf_outcome(t,Bytes.join_all([part(0,22,ee[0..3]),tls.unhex("140303000101"),part(1,22,ee[3..n])]))=="ok 2"
+// a fatal alert is what it says, and a close_notify ends the connection, wherever they are
+assert tls.conf_outcome(t,part(0,22,ee[0..3]).plus(part(1,21,Bytes.of([2,40]))))=="peer alert 40"
+assert tls.conf_outcome(t,part(0,22,ee[0..3]).plus(part(1,21,Bytes.of([1,0]))))=="closed"
+}
+// What a connection over `net.fake` whose session is the client's of `tls.test_pair` gives for four reads and then a write, when the peer sends `wire` and closes (`half`: read by a `tls.Half`).
+fn conf_reads(wire:Bytes,half:Bool)->List[Str]{
+with net=net.fake([]){
+let l=net.listen("",0).unwrap().with_timeout(5000)
+let port=l.port()
+let got=task.scope(|s|{
+let srv=s.spawn(||{
+let raw=l.accept().unwrap().with_timeout(5000)
+raw.write_bytes(wire).unwrap()
+raw.close()
+})
+let raw=net.connect("",port).unwrap().with_timeout(5000)
+srv.join()
+let(cs,_ss)=tls.test_pair()
+var conn=tls.Conn{c:raw,k:tls.wire(cs),rest:Shared.new(net.no_rest()),max_line:raw.line_limit()}
+var side=tls.Half{c:conn.c,k:conn.k,rest:Bytes.of([])}
+var out:List[Str]=[]
+for _k in 0..4{
+out.push(match if half{side.read_bytes()}else{conn.read_bytes()}{
+ok(b)=>"{b.to_list()}"
+err(e)=>"{e}"
+})
+}
+out.push(match if half{side.write_bytes(Bytes.of([1]))}else{conn.write_bytes(Bytes.of([1]))}{
+err(tls.Err.Net(_))=>"net"
+err(e)=>"{e}"
+ok(_)=>"sent"
+})
+raw.close()
+out
+})
+l.close()
+got
+}
+}
+test"a connection that failed gives the data that came before and then its error on every read and write; only a close_notify is a clean end"{
+let(c,_s)=tls.test_pair()
+let part=|seq:Int,kind:Int,data:Bytes|->Bytes{
+tls.conf_seal(c,c.s_secret,seq,kind,data)
+}
+let data=part(0,23,Bytes.of([5]))
+for half in[false,true]{
+// a plain record after the keys were set, a record that does not open, a fatal alert
+let plain="Bad(\"a record of type 22 after the keys were set\")"
+assert tls.conf_reads(tls.unhex("160303000100"),half)==[plain,plain,plain,plain,plain]
+assert tls.conf_reads(data.plus(tls.unhex("160303000100")),half)==["[5]",plain,plain,plain,plain]
+let sealed="Bad(\"a record that does not decrypt\")"
+assert tls.conf_reads(data.plus(part(7,23,Bytes.of([6]))),half)==["[5]",sealed,sealed,sealed,sealed]
+assert tls.conf_reads(data.plus(part(1,21,Bytes.of([2,80]))),half)==["[5]","Alert(80)","Alert(80)","Alert(80)","Alert(80)"]
+// the peer's close_notify, and an end without one
+assert tls.conf_reads(data.plus(part(1,21,Bytes.of([1,0]))),half)[0..4]==["[5]","[]","[]","[]"]
+assert tls.conf_reads(data,half)[0..4]==["[5]","Truncated","Truncated","Truncated"]
+}
+// a session that ended itself at its last key is not at the peer's end either
+var last=c
+last.record_limit=2
+last.epoch=tls.EPOCH_MAX
+last.send(tls.APP,Bytes.of([1]))
+last.send(tls.APP,Bytes.of([2]))
+assert last.exhausted and last.over()==some(err(tls.Err.Bad(tls.E_LIMIT)))
+}
+test"the handshake of `tls.client` keeps the time limit of its options, and with none the limit of its connection"{
+with net=net.fake([]){
+let l=net.listen("",0).unwrap().with_timeout(5000)
+let port=l.port()
+for(mine,given)in[(0,60),(60,0),(5000,60)]{
+let got=task.scope(|s|{
+let srv=s.spawn(||{
+let a=l.accept().unwrap().with_timeout(5000)
+// reads what comes and says nothing until the client has gone
+loop{
+match a.read_bytes(){
+ok(b)=>if b.is_empty(){
+break
+}
+err(_)=>break
+}
+}
+a.close()
+})
+var o=tls.options()
+o.verify=false
+o.timeout=given
+let raw=net.connect("",port).unwrap().with_timeout(mine)
+let res=match tls.client(raw,"localhost",o){
+ok(_)=>"connected"
+err(e)=>"{e}"
+}
+raw.close()
+srv.join()
+res
+})
+assert got=="Net(Timeout)"
+}
+l.close()
+}
+}
+test"`self_signed` refuses a DNS name that a certificate is not read with, and what it makes parses"{
+for bad in["a_b.test","_x.test","-a.test","a-.test","a.-b.test","a.b-","*.a_b.test","*.-a.test","a.*.test","*","**.test","\u{212a}.test"]{
+match tls.self_signed([bad]){
+err(tls.Err.Cert(_))=>{}
+_=>panic(bad)
+}
+}
+for good in["a-b.test","A-B.Test","a--b.test","*.a-b.test","xn--bcher-kva.test","1a.test","a"]{
+let(cert,_key)=tls.self_signed([good]).unwrap()
+let c=tls.parse_cert(tls.pem(cert,"CERTIFICATE")[0]).unwrap()
+assert c.dns==[good.lower()]
 }
 }
