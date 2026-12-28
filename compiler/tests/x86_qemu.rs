@@ -34,7 +34,7 @@ fn run_qemu_for(image: &Path, limit: Option<&str>) -> Option<(i32, String, Strin
         }
     }
     let o = if cfg!(windows) {
-        let distro = std::env::var("SIQ_QEMU_WSL").ok().filter(|d| !d.is_empty())?;
+        let distro = common::qemu_wsl()?;
         // `E:\x\y` is `/mnt/e/x/y` inside WSL.
         let wsl_path = |p: &Path| {
             let s = p.to_string_lossy().replace('\\', "/");
@@ -50,7 +50,7 @@ fn run_qemu_for(image: &Path, limit: Option<&str>) -> Option<(i32, String, Strin
         }
         args.extend(["bash".into(), wsl_path(&script), wsl_path(image)]);
         args.extend(limit.map(|l| l.to_string()));
-        Command::new("wsl").args(args).output().ok()?
+        Command::new("wsl").args(args).output().expect("wsl")
     } else {
         let mut c = Command::new("bash");
         c.arg(&script).arg(image);

@@ -19,13 +19,13 @@ fn run_qemu_with(image: &Path, env: &[(&str, String)]) -> Option<(i32, String, S
         }
     }
     let o = if cfg!(windows) {
-        let distro = std::env::var("SIQ_QEMU_WSL").ok().filter(|d| !d.is_empty())?;
+        let distro = common::qemu_wsl()?;
         let mut cmd = Command::new("wsl");
         cmd.args(["-d", &distro, "--", "env"]);
         for (k, v) in &vars {
             cmd.arg(format!("{k}={v}"));
         }
-        cmd.args(["bash", &wsl_path(&script), &wsl_path(image), "150"]).output().ok()?
+        cmd.args(["bash", &wsl_path(&script), &wsl_path(image), "150"]).output().expect("wsl")
     } else {
         Command::new("bash").envs(vars.iter().map(|(k, v)| (k.as_str(), v.as_str()))).arg(&script).arg(image).arg("150").output().ok()?
     };

@@ -13,10 +13,14 @@ fn qemu() -> Option<Vec<String>> {
     static Q: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
     Q.get_or_init(|| {
         let mut ways = vec![vec!["qemu-system-riscv64".to_string()]];
-        if let Some(d) = std::env::var("SIQ_QEMU_WSL").ok().filter(|d| cfg!(windows) && !d.is_empty()) {
-            ways.push(["wsl", "-d", &d, "--", "qemu-system-riscv64"].map(String::from).to_vec());
+        let works = |w: &Vec<String>| Command::new(&w[0]).args(&w[1..]).arg("--version").output().is_ok_and(|o| o.status.success());
+        if cfg!(windows) && !works(&ways[0]) {
+            // Stops the test when the distribution is named and does not answer.
+            if let Some(d) = common::qemu_wsl() {
+                ways.push(["wsl", "-d", &d, "--", "qemu-system-riscv64"].map(String::from).to_vec());
+            }
         }
-        ways.into_iter().find(|w| Command::new(&w[0]).args(&w[1..]).arg("--version").output().is_ok_and(|o| o.status.success()))
+        ways.into_iter().find(works)
     })
     .clone()
 }

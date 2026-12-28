@@ -376,6 +376,29 @@ pub fn output_within_input(cmd: &mut Command, input: Option<&[u8]>) -> std::io::
     Ok(r.output)
 }
 
+/// The WSL distribution that `SIQ_QEMU_WSL` names, for the tests that boot a machine inside it (Windows). Not set: `None`, and a `skipped:` line says why. Set: the
+/// distribution has to answer, or the test fails: a machine that was asked for and could not be reached is not a pass. Asked once for a test binary.
+pub fn qemu_wsl() -> Option<String> {
+    let Some(distro) = std::env::var("SIQ_QEMU_WSL").ok().filter(|d| !d.is_empty()) else {
+        eprintln!("skipped: SIQ_QEMU_WSL is not set, so no machine is booted");
+        return None;
+    };
+    static ANSWER: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    let answer = ANSWER.get_or_init(|| {
+        let mut cmd = Command::new("wsl");
+        cmd.args(["-d", &distro, "--", "true"]);
+        match run_watched(&mut cmd, None) {
+            Ok(r) if !r.timed_out && r.output.status.success() => Ok(()),
+            Ok(r) => Err(r.describe()),
+            Err(e) => Err(format!("`wsl` did not start: {e}")),
+        }
+    });
+    if let Err(why) = answer {
+        panic!("SIQ_QEMU_WSL={distro}: WSL did not answer, so no machine can be booted (unset SIQ_QEMU_WSL to leave these tests out)\n{why}");
+    }
+    Some(distro)
+}
+
 /// How a program ended that `run_watched` ran.
 pub struct Ran {
     pub output: Output,

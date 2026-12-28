@@ -27,8 +27,8 @@ fn run_qemu(image: &Path) -> Option<String> {
     let mut vars = vec!["SIQ_QEMU_EXIT_DEVICE=1".to_string()];
     vars.extend(FORWARDED.iter().filter_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| format!("{k}={v}"))));
     let o = if cfg!(windows) {
-        let distro = std::env::var("SIQ_QEMU_WSL").ok().filter(|d| !d.is_empty())?;
-        Command::new("wsl").args(["-d", &distro, "--", "env"]).args(&vars).arg("bash").arg(wsl_path(&script)).arg(wsl_path(image)).output().ok()?
+        let distro = common::qemu_wsl()?;
+        Command::new("wsl").args(["-d", &distro, "--", "env"]).args(&vars).arg("bash").arg(wsl_path(&script)).arg(wsl_path(image)).output().expect("wsl")
     } else {
         Command::new("env").args(&vars).arg("bash").arg(&script).arg(image).output().ok()?
     };

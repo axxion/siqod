@@ -301,13 +301,13 @@ fn run_qemu(image: &Path) -> Option<(i32, String, String)> {
         }
     }
     let o = if cfg!(windows) {
-        let distro = std::env::var("SIQ_QEMU_WSL").ok().filter(|d| !d.is_empty())?;
+        let distro = common::qemu_wsl()?;
         let mut args: Vec<String> = vec!["-d".into(), distro, "--".into(), "env".into()];
         for (k, v) in &vars {
             args.push(format!("{k}={v}"));
         }
         args.extend(["bash".into(), wsl_path(&script), wsl_path(image)]);
-        Command::new("wsl").args(args).output().ok()?
+        Command::new("wsl").args(args).output().expect("wsl")
     } else {
         let mut c = Command::new("bash");
         c.arg(&script).arg(image);
