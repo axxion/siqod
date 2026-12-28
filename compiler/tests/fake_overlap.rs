@@ -87,6 +87,11 @@ fn the_blocks_of_the_other_effects_end_in_any_order() {
 }
 
 #[test]
+fn a_replacement_is_ended_once_by_whichever_copy() {
+    runs("ended_once", "r1\n", "fs true\nnet true\ntime true\nrand true\nio true some(\"r1\")\nweb true\n");
+}
+
+#[test]
 fn a_file_is_refused_under_another_file_system_than_its_own() {
     runs(
         "fs_handles",
