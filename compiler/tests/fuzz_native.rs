@@ -185,10 +185,15 @@ fn a_block_in_a_module_of_a_package_and_a_block_that_uses_threads() {
     std::fs::write(pkg.join("siq.toml"), "[package]\nname = \"fuzzpkg\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
     std::fs::write(pkg.join("src/main.sq"), "fn main() {\n    print(\"hi\")\n}\n").unwrap();
     std::fs::write(pkg.join("src/reader.sq"), "pub fn check(data: Bytes) {\n    if data.len() > 1 and data.byte_at(0) == 77 and data.byte_at(1) == 78 {\n        panic(\"module reached\")\n    }\n}\n\nfuzz \"module\" (data: Bytes) {\n    check(data)\n}\n\nfuzz \"par\" (data: Bytes) {\n    let xs: List[Int] = [1, 2, 3]\n    let ys = xs.par_map(|x| x + data.len())\n    assert ys.len() == 3\n}\n").unwrap();
-    let o = siq_in(&pkg, &["fuzz", "--native", "--no-save", "--runs", "20000", "--seed", "1"]);
+    let o = siq_in(&pkg, &["fuzz", ".", "module", "--native", "--no-save", "--runs", "20000", "--seed", "1"]);
     assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("module reached"), "{}", o.stdout);
-    assert!(o.stdout.contains("fuzz \"par\": 20000 execs"), "{}", o.stdout);
+    // Few inputs, on purpose: each input of a block that runs tasks starts a scheduler and its threads and joins them, which takes
+    // about a tenth of a second on a machine whose processors are all busy (20,000 of them took over 1,800 s). What is checked is
+    // that such a block runs natively, to the end of several rounds (64, 128 and the rest, a child process each).
+    let o = siq_in(&pkg, &["fuzz", ".", "par", "--native", "--no-save", "--runs", "200", "--seed", "1"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("fuzz \"par\": 200 execs"), "{}", o.stdout);
     // The counts of a block that runs tasks are not the interpreter's (the pool's own code runs in the threads while counting is on), so
     // only that it runs is asserted.
 }
