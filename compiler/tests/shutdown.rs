@@ -218,3 +218,12 @@ mod native {
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
 }
+
+/// The rule for a kept-alive connection (`siq topic httpserver`), on the network for tests.
+#[test]
+fn a_request_that_arrived_before_the_shutdown_was_told_is_answered_with_close() {
+    let dir = common::scratch("shutdown-kept");
+    std::fs::copy(common::root().join("compiler/tests/httpsrv/fake/kept.sq"), dir.join("kept.sq")).unwrap();
+    let o = common::siq_in(&dir, &["test", "kept.sq"]);
+    assert!(o.status == 0 && o.stdout.contains("1 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
+}

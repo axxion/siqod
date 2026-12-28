@@ -1,0 +1,47 @@
+// The rule of `siq topic httpserver` for a shutdown and a kept-alive connection: a request that arrives before the connection has been told
+// is answered, with `Connection: close`; a connection that waits for a request is closed.
+use std.http
+use std.net
+use std.task
+
+// One request on the connection and its answer: the head lines and the body.
+fn exchange(c: net.Conn, path: Str) -> (List[Str], Str) !net {
+    c.write("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap()
+    var head: List[Str] = []
+    loop {
+        let line = c.read_line().unwrap().unwrap()
+        if line.is_empty() {
+            break
+        }
+        head.push(line)
+    }
+    (head, c.read_exact(("hi " + path).byte_len()).unwrap().text().unwrap())
+}
+
+// (the order of the tasks is the point: under `--sim` the server may take the request before the shutdown, which is as right)
+@sim(off)
+test "a request that arrived before its connection was told is answered with Connection: close" {
+    with net = net.fake([]) {
+        let srv = http.listen("127.0.0.1", 0).unwrap()
+        task.scope(|t| {
+            t.spawn(|| {
+                let _ = srv.serve(|req| http.reply(200, "hi {req.path}"))
+            })
+            let busy = net.connect("127.0.0.1", srv.port()).unwrap().with_timeout(5000)
+            let idle = net.connect("127.0.0.1", srv.port()).unwrap().with_timeout(5000)
+            for c in [busy, idle] {
+                let (head, body) = exchange(c, "/a")
+                assert body == "hi /a"
+                assert not head.contains("Connection: close")
+            }
+            // written, and not yet read: nothing here waits before the shutdown
+            busy.write("GET /b HTTP/1.1\r\nHost: x\r\n\r\n").unwrap()
+            srv.shutdown(2000)
+            let answer = busy.read_all().unwrap()
+            assert answer.starts_with("HTTP/1.1 200 OK\r\n")
+            assert answer.contains("Connection: close\r\n")
+            assert answer.ends_with("\r\n\r\nhi /b")
+            assert idle.read_all().unwrap() == ""
+        })
+    }
+}
