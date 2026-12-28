@@ -1,18 +1,33 @@
 //! The `freestanding-riscv64` target (5.4a): the programs of `freestanding.rs` run as the image of a kernel on the
 //! `virt` machine of QEMU (`qemu-system-riscv64 -machine virt -bios none -kernel`), writing to its UART and ending it
-//! with their status (the test finisher). Skipped where there is no `qemu-system-riscv64`.
+//! with their status (the test finisher). Skipped where there is no `qemu-system-riscv64`; on Windows
+//! the machine of the WSL distribution that `SIQ_QEMU_WSL` names is used.
 
 mod common;
 
 use std::path::PathBuf;
 use std::process::Command;
 
-fn qemu() -> Option<&'static str> {
-    static Q: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-    *Q.get_or_init(|| {
-        let name = "qemu-system-riscv64";
-        Command::new(name).arg("--version").output().ok().filter(|o| o.status.success()).map(|_| name)
+/// The command that starts the emulator: itself, or `wsl` with the distribution of `SIQ_QEMU_WSL`.
+fn qemu() -> Option<Vec<String>> {
+    static Q: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    Q.get_or_init(|| {
+        let mut ways = vec![vec!["qemu-system-riscv64".to_string()]];
+        if let Some(d) = std::env::var("SIQ_QEMU_WSL").ok().filter(|d| cfg!(windows) && !d.is_empty()) {
+            ways.push(["wsl", "-d", &d, "--", "qemu-system-riscv64"].map(String::from).to_vec());
+        }
+        ways.into_iter().find(|w| Command::new(&w[0]).args(&w[1..]).arg("--version").output().is_ok_and(|o| o.status.success()))
     })
+    .clone()
+}
+
+/// `path` as the emulator sees it (`/mnt/c/..` in WSL).
+fn seen_by(cmd: &[String], path: &std::path::Path) -> String {
+    let s = path.to_string_lossy().into_owned();
+    match s.replace('\\', "/").trim_start_matches("//?/").split_once(':') {
+        Some((d, rest)) if cmd[0] == "wsl" => format!("/mnt/{}{rest}", d.to_lowercase()),
+        _ => s,
+    }
 }
 
 fn build(src: &str, leaks: bool) -> Vec<u8> {
@@ -55,8 +70,10 @@ fn boot(image: &[u8]) -> (i32, String) {
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path: PathBuf = common::tmp_base().join(format!("siqod-rv64-boot-{}-{n}.elf", std::process::id()));
     std::fs::write(&path, image).unwrap();
-    let mut cmd = Command::new(qemu().unwrap());
-    cmd.args(["-machine", "virt", "-bios", "none", "-m", "512M", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", "-kernel"]).arg(&path);
+    let q = qemu().unwrap();
+    let mut cmd = Command::new(&q[0]);
+    cmd.args(&q[1..]);
+    cmd.args(["-machine", "virt", "-bios", "none", "-m", "512M", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", "-kernel"]).arg(seen_by(&q, &path));
     let out = common::output_within(&mut cmd).unwrap();
     let _ = std::fs::remove_file(&path);
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"))
@@ -112,6 +129,22 @@ fn freestanding_riscv64_limits_and_failures() {
     let (status, out) = boot(&build(wild, false));
     assert_eq!(status, 101);
     assert!(out.starts_with("error: invalid memory access\n  in peek at t.sq:8\n"), "{out}");
+}
+
+/// `io.write` puts its text on the UART as `io.print` and `io.eprint` do (it wrote nothing here and ended with status 0), in the order of the calls: with the passes and without them.
+#[test]
+fn every_way_to_write_reaches_the_uart() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv64");
+        return;
+    }
+    let src = "fn main() {\n    io.write(\"w1 \")\n    io.eprint(\"e\")\n    io.write(\"w2\\n\")\n    print(\"p\")\n    io.write(\"\")\n    let xs = [1, 2, 3]\n    let i = xs.len()\n    io.write(\"{xs}\\n\")\n    print(xs[i])\n}\n";
+    for flags in [&[][..], &["--no-opt"][..]] {
+        let image = common::build_target_with("t.sq", src, "freestanding-riscv64", flags).unwrap().unwrap();
+        let (status, out) = boot(&image);
+        assert_eq!(status, 101, "{flags:?}: {out}");
+        assert!(out.starts_with("w1 e\nw2\np\n[1, 2, 3]\nerror: index 3 out of bounds for length 3\n"), "{flags:?}: {out}");
+    }
 }
 
 /// A kernel with a timer interrupt (`@interrupt(7)`, the machine timer of the `virt` machine) and tasks: the handler
