@@ -1,0 +1,117 @@
+// A wake that comes when the wait it was for is over ends no other wait of the task. The library takes the waiters off a connection or a listener of `net.fake`, lets the network go and wakes
+// them; meanwhile the time of the wait may run out and the task go on to wait for something else. That wake cut a `sleep` short, and stepped a task again after its end
+// ("unbox of an empty word" on the interpreter, an invalid access natively). Driven by `compiler/tests/sim.rs` with `--sim-race`, natively on threads by `fake_threads/late_wake.sq`.
+use std.net
+use std.task
+use std.time
+// A task waits at most 5 ms for a connection and then does `after`; a client connects at about the end of the 5 ms.
+fn meet(after:||->()!async!time)->()!async!net!time{
+with net=net.fake([]){
+let l=net.listen("127.0.0.1",0).unwrap()
+let port=l.port()
+task.scope(|s|{
+let _a=s.spawn(||{
+let _r=l.with_timeout(5).accept()
+after()
+})
+let _c=s.spawn(||{
+task.sleep(4)
+let _k=net.connect("127.0.0.1",port)
+})
+})
+}
+}
+test"late: a sleep lasts as long as it says"{
+meet(||{
+let t=time.now()
+task.sleep(100)
+assert time.elapsed(t).millis()>=100
+})
+}
+test"late: a task that waits for the end of its scope ends once"{
+let ends=Atomic.new(0)
+meet(||{
+task.scope(|s|{
+let _h=s.spawn(||task.sleep(3))
+})
+let _n=ends.add(1)
+})
+assert ends.load()==1
+}
+test"late: a task that waits for a value gets it once"{
+let c:task.Channel[Int]=task.channel()
+meet(||{
+task.scope(|s|{
+let _h=s.spawn(||{
+task.sleep(3)
+c.send(1)
+})
+assert c.recv()==some(1)
+})
+})
+}
+// The same with the wake made here (`task.sys_unpark` is what the library calls): the task it names never parked.
+fn woken(after:||->()!async!time)->()!async!time{
+let id=Atomic.new(-1)
+task.scope(|s|{
+let _a=s.spawn(||{
+id.store(task.sys_task_id())
+after()
+})
+let _b=s.spawn(||{
+task.sleep(5)
+task.sys_unpark(id.load())
+})
+})
+}
+test"named: a sleep"{
+woken(||{
+let t=time.now()
+task.sleep(100)
+assert time.elapsed(t).millis()>=100
+})
+}
+test"named: the end of a scope"{
+let ends=Atomic.new(0)
+woken(||{
+task.scope(|s|{
+let _h=s.spawn(||task.sleep(30))
+})
+let _n=ends.add(1)
+})
+assert ends.load()==1
+}
+test"named: a value and a task"{
+let c:task.Channel[Int]=task.channel()
+woken(||{
+task.scope(|s|{
+let h=s.spawn(||{
+task.sleep(30)
+c.send(1)
+task.sleep(30)
+7
+})
+assert c.recv()==some(1)
+assert h.join()==7
+})
+})
+}
+// A wake for a task that does park still ends its wait, before and after the park.
+test"a wake ends the park it is for"{
+let id=Atomic.new(-1)
+let t=time.now()
+task.scope(|s|{
+let _a=s.spawn(||{
+id.store(task.sys_task_id())
+task.sys_park(task.sys_now()+60000000000)
+net.sys_yield()
+})
+let _b=s.spawn(||{
+while id.load()<0{
+task.sleep(1)
+}
+task.sys_unpark(id.load())
+})
+})
+assert time.elapsed(t).millis()<30000
+}

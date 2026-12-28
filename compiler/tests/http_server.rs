@@ -372,12 +372,11 @@ fn a_place_and_a_time_limit_that_meet_lose_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The same line under `siq test` and `--sim`, 100 seeds: never more handlers than places, no place is lost, nobody waits past a shutdown. (Not with `--sim-race`: a plain `serve` with `get_within` over `net.fake` stops there with "unbox of an empty word" for some seeds, with or without a line. Overlapping threads are
-/// `a_full_server_has_a_line_with_an_end`, natively with 2 and 8.)
+/// The same line under `siq test` and `--sim`, 100 seeds: never more handlers than places, no place is lost, nobody waits past a shutdown. With `--sim-race` too: a wake that `shutdown` sent twice stepped a task again after its end.
 #[test]
 fn the_line_holds_under_the_simulation() {
     let dir = package("httpsrv-line-sim");
-    for how in [&[][..], &["--sim"][..]] {
+    for how in [&[][..], &["--sim"][..], &["--sim", "--sim-race"][..]] {
         let mut args = vec!["test", "tests/overload_sim.sq"];
         args.extend_from_slice(how);
         let o = common::siq_in(&dir, &args);

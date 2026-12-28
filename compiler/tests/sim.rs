@@ -780,6 +780,28 @@ fn a_simulation_with_overlapping_steps_finds_the_races_native_threads_found() {
     }
 }
 
+/// A wake that comes when the wait it was for is over (`task.sys_unpark` after the time of an `accept` ran out) ends no other wait of the task: a `sleep` lasts, and a task that waits
+/// in a list is made ready once. `std.task` without the rule fails each of the six tests on a seed.
+#[test]
+fn a_wake_that_comes_too_late_ends_no_other_wait() {
+    let run = |std: &str, extra: &[&str]| {
+        let mut args = vec!["test", "late_wake.sq", "--sim", "--std", std];
+        args.extend_from_slice(extra);
+        siq_in(&trace_dir(), &args)
+    };
+    let current = root().join("compiler/std").to_string_lossy().into_owned();
+    for how in [&["--sim-race", "--sim-runs", "300"][..], &["--sim-runs", "100"][..], &["--sim-race", "--native", "--sim-runs", "20"][..]] {
+        let o = run(&current, how);
+        assert_eq!(o.status, 0, "{how:?}\n{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("7 passed, 0 failed"), "{how:?}\n{}", o.stdout);
+    }
+    let old = mutated_std("sim-late-wake", &[("if not st.parked[id]{\ntask.sys_put(own st)\nreturn\n}\n", "")]);
+    let o = run(&old.to_string_lossy(), &["--sim-race", "--sim-runs", "300"]);
+    let _ = std::fs::remove_dir_all(&old);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("1 passed, 6 failed"), "{}", o.stdout);
+}
+
 /// 9.664: a program that does not ask for `--sim-race` runs as before (the flag needs `--sim`), and the trace of a seed with it is another run, the same on every host.
 #[test]
 fn sim_race_needs_sim_and_changes_the_run_only_when_asked() {

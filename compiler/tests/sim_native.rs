@@ -804,3 +804,113 @@ fn a_test_that_reaches_proc_or_a_device_fails_alike() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One seed is one trace: every file of this directory, twice on the interpreter and twice natively (each time built and run anew), plain and with `--sim-race`, has the same hash
+/// and the same verdict for each of its tests. What is not of the seed (an address, the time, a thread, what the allocator keeps) shows here as a hash that moves.
+#[test]
+fn every_simulated_test_has_one_trace_hash_however_often_and_wherever_it_runs() {
+    let mut files: Vec<String> = std::fs::read_dir(sim_dir()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".sq")).collect();
+    files.sort();
+    let jobs: Vec<(String, bool)> = files.iter().flat_map(|f| [(f.clone(), false), (f.clone(), true)]).collect();
+    // The results of one run: `test name`, verdict and hash of each test, as the JSON has them.
+    let run = |file: &str, race: bool, native: bool| -> Vec<(String, bool, String)> {
+        let mut args = vec!["test", file, "--sim", "--seed", "5", "--json"];
+        if race {
+            args.push("--sim-race");
+        }
+        if native {
+            args.push("--native");
+        }
+        let o = siq_in(&sim_dir(), &args);
+        assert!(o.status == 0 || o.status == 1, "{args:?}: {}{}", o.stdout, o.stderr);
+        let text = |part: &str, key: &str| part.split(&format!("\"{key}\":\"")).nth(1).and_then(|s| s.split("\",").next()).unwrap_or("").to_string();
+        o.stdout.split("{\"file\":").skip(1).map(|t| (text(t, "test"), t.contains("\"ok\":true"), text(t, "hash"))).collect()
+    };
+    let bad: Vec<String> = common::parallel(&jobs, |(file, race)| {
+        // `task.supervise` needs containment natively, which x86-64 Windows and Linux have.
+        let supervises = std::fs::read_to_string(sim_dir().join(file)).unwrap().contains("supervise");
+        let natively = !supervises || cfg!(all(target_arch = "x86_64", any(windows, target_os = "linux")));
+        let first = run(file, *race, false);
+        let mut out = Vec::new();
+        for native in [false, true, true] {
+            if native && !natively {
+                continue;
+            }
+            let next = run(file, *race, native);
+            if next != first {
+                out.push(format!("{file} race={race} native={native}:\n  {first:?}\n  {next:?}"));
+            }
+        }
+        if first.iter().any(|t| t.2.len() != 16 && !t.2.is_empty()) {
+            out.push(format!("{file}: no hash in {first:?}"));
+        }
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(files.len() >= 28, "{files:?}");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// The same in wasm, for the tests that need no files and no sockets: each as the `main` of a module built with `--sim`, run twice, has the interpreter's trace hash.
+#[test]
+fn a_test_as_a_wasm_module_has_the_trace_hash_of_the_interpreter() {
+    if wasm_runner().is_none() {
+        eprintln!("no WASI runtime (wasmtime or node): skipped");
+        return;
+    }
+    let cases = [
+        ("broadcast.sq", ""),
+        ("fixed_clock.sq", ""),
+        ("par_order.sq", ""),
+        ("select_order.sq", ""),
+        ("threads.sq", ""),
+        // (a wake for a wait that is over called a function that is not there)
+        ("late_wake.sq", "named: "),
+    ];
+    let bad: Vec<String> = common::parallel(&cases, |(file, only)| {
+        let text = std::fs::read_to_string(sim_dir().join(file)).unwrap().replace("\r\n", "\n").replace("fn main()", "fn own_main()");
+        let dir = common::scratch(&format!("sim-wasm-{}", file.trim_end_matches(".sq")));
+        let mut out = Vec::new();
+        let mut n = 0;
+        for (at, _) in text.match_indices("\ntest") {
+            // `test "name" {` or `test"name"{`, as the formatter or a person wrote it.
+            let head = text[at + 5..].trim_start();
+            let Some(rest) = head.strip_prefix('"') else { continue };
+            let name = &rest[..rest.find('"').unwrap()];
+            if !name.starts_with(only) || text[..at].ends_with(')') {
+                continue;
+            }
+            n += 1;
+            let body = &rest[rest.find('{').unwrap()..];
+            std::fs::write(dir.join("m.sq"), format!("{}\nfn main(){body}", &text[..at])).unwrap();
+            let wasm = dir.join("m.wasm");
+            let b = siq_in(&dir, &["build", "m.sq", "--target", "wasm", "--sim", "-o", &wasm.to_string_lossy()]);
+            assert_eq!(b.status, 0, "{file} `{name}`: {}{}", b.stdout, b.stderr);
+            for (race, seed) in [("0", "5"), ("1", "5"), ("1", "13")] {
+                let mut args = vec!["test", *file, "--sim", "--seed", seed, "--filter", name, "--json"];
+                if race == "1" {
+                    args.push("--sim-race");
+                }
+                let i = siq_in(&sim_dir(), &args);
+                let want = hash_from_json(&i.stdout);
+                assert_eq!(want.len(), 16, "{file} `{name}`: {}{}", i.stdout, i.stderr);
+                for _ in 0..2 {
+                    let r = run_wasm(&wasm, &[("SIQ_SIM_SEED", seed), ("SIQ_SIM_RACE", race), ("SIQ_SIM_REPORT", "1")]).unwrap();
+                    let got = r.stderr.split("__siq_sim_trace__ ").nth(1).map_or("", |t| t.get(..16).unwrap_or(t));
+                    if got != want {
+                        out.push(format!("{file} `{name}` seed {seed} race {race}: {got} is not {want}: {}", r.stderr));
+                    }
+                }
+            }
+        }
+        assert!(n > 0, "{file} has no test");
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
