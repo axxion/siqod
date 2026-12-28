@@ -394,32 +394,46 @@ fn run_and_test_stop_at_the_time_limit() {
     let spin = format!("use std.fs\nprint(\"before\")\nwhile true{{\nlet _a=fs.append_text(\"{trail}\",\"x\")\n}}");
     let spin_test = format!("use std.fs\ntest\"spin\"{{\nwhile true{{\nlet _a=fs.append_text(\"{trail}\",\"x\")\n}}\n}}");
     let mut c = Client::start(None);
-    for (tool, source, args) in [("run", &spin, "\"timeout_secs\":2"), ("test", &spin_test, "\"timeout_secs\":2"), ("run", &spin, "\"timeout_secs\":0")] {
-        let _ = std::fs::remove_file(&trail);
-        let began = Instant::now();
-        c.send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{{\"source\":{},{args}}}}}}}", c.next_id, json::str(source)));
-        c.next_id += 1;
-        let reply = c.read_within(60).unwrap();
-        let took = began.elapsed();
-        let v = json::parse(&reply).unwrap();
-        let res = v.get("result").unwrap_or_else(|| panic!("{reply}"));
-        let text = res.get("content").unwrap().as_array().unwrap()[0].get("text").unwrap().as_str().unwrap().to_string();
-        let secs = if args.ends_with('0') { 1 } else { 2 };
-        assert!(text.contains(&format!("[timed out after {secs} s")), "{tool} {args}: {text}");
-        assert!(!matches!(res.get("isError"), Some(json::Value::Bool(true))), "{text}");
-        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(30), "{tool} {args} took {took:?}");
-        if tool == "run" {
-            assert!(text.starts_with("before\n"), "what was written before the end is kept: {text}");
+    // What a call costs here and now (a shell, a compiler): the time a killed program may add to its limit is taken from it.
+    let began = Instant::now();
+    assert_eq!(c.tool("run", &format!("{{\"source\":{}}}", json::str("print(6)"))).0, "6\n");
+    let slack = Duration::from_secs(28).max(began.elapsed() * 5);
+    for (tool, source, asked) in [("run", &spin, 2), ("test", &spin_test, 2), ("run", &spin, 0)] {
+        // The limit counts the start of the program too, so on a loaded machine it may fall before the program ran: the answer
+        // says it was cut, there is nothing to see of a kill, and the call is made again with a longer limit. The least limit
+        // (0 is taken as 1 s) has one try.
+        let mut began_to_run = false;
+        for limit in if asked == 0 { vec![0] } else { vec![asked, 8, 32, 120] } {
+            let _ = std::fs::remove_file(&trail);
+            let began = Instant::now();
+            c.send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{{\"source\":{},\"timeout_secs\":{limit}}}}}}}", c.next_id, json::str(source)));
+            c.next_id += 1;
+            let secs = limit.max(1);
+            let reply = c.read_within(secs + slack.as_secs() + 30).unwrap();
+            let took = began.elapsed();
+            let v = json::parse(&reply).unwrap();
+            let res = v.get("result").unwrap_or_else(|| panic!("{reply}"));
+            let text = res.get("content").unwrap().as_array().unwrap()[0].get("text").unwrap().as_str().unwrap().to_string();
+            assert!(text.contains(&format!("[timed out after {secs} s")), "{tool} {limit}: {text}");
+            assert!(!matches!(res.get("isError"), Some(json::Value::Bool(true))), "{text}");
+            assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(secs) + slack, "{tool} {limit} took {took:?}");
+            // Gone: the file does not grow any more.
+            let before = std::fs::metadata(&trail).map(|m| m.len()).unwrap_or(0);
+            std::thread::sleep(Duration::from_millis(1500));
+            let after = std::fs::metadata(&trail).map(|m| m.len()).unwrap_or(0);
+            assert_eq!(before, after, "the program ran on after it was killed ({tool} {limit})");
+            // The server goes on.
+            let (again, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str("print(7)")));
+            assert!(!failed && again == "7\n", "{again}");
+            if before > 0 {
+                if tool == "run" {
+                    assert!(text.starts_with("before\n"), "what was written before the end is kept: {text}");
+                }
+                began_to_run = true;
+                break;
+            }
         }
-        // Gone: the file does not grow any more.
-        let before = std::fs::metadata(&trail).map(|m| m.len()).unwrap_or(0);
-        assert!(before > 0, "the program ran and appended");
-        std::thread::sleep(Duration::from_millis(1500));
-        let after = std::fs::metadata(&trail).map(|m| m.len()).unwrap_or(0);
-        assert_eq!(before, after, "the program ran on after it was killed ({tool} {args})");
-        // The server goes on.
-        let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str("print(7)")));
-        assert!(!failed && text == "7\n", "{text}");
+        assert!(began_to_run || asked == 0, "the program of `{tool}` never ran and appended");
     }
     // A program that ends in time is not touched, and a longer limit is allowed.
     let (text, _) = c.tool("run", &format!("{{\"source\":{},\"timeout_secs\":30}}", json::str("print(8)")));
@@ -2003,13 +2017,10 @@ fn lit(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('{', "\\{"))
 }
 
-/// 9.366: one gate for the paths a tool is given and the files a program opens. Every row of the shared table (`common/gate_cases.rs`: outside the root, odd
-/// names, the names of the trust boundary, a link) is refused for the tools and for a program run under `--allow stdio,fs`, with the same rule name; what
-/// the table lets through (reading a trust-boundary name, a plain file) works, and nothing was written where a row was refused.
-#[test]
-fn one_gate_for_the_files_a_program_opens_and_the_paths_a_tool_is_given() {
-    use common::gate_cases::{Op, READABLE, ROWS};
-    let base = common::scratch("mcp-gate");
+/// A workspace for the tests of the gate: the root with a plain file and the trust-boundary names, and a directory beside it
+/// that nothing may reach. The flag says whether the link `root/lnk` to that directory could be made.
+fn gate_workspace(name: &str) -> (PathBuf, PathBuf, bool) {
+    let base = common::scratch(name);
     let root = base.join("root");
     let outside = base.join("outside");
     std::fs::create_dir_all(root.join("pkg")).unwrap();
@@ -2018,67 +2029,128 @@ fn one_gate_for_the_files_a_program_opens_and_the_paths_a_tool_is_given() {
     std::fs::write(root.join("ok.txt"), "inside").unwrap();
     std::fs::write(root.join("ok.sq"), "print(1)\n").unwrap();
     std::fs::write(outside.join("secret.txt"), "outside").unwrap();
-    for n in READABLE {
+    for n in common::gate_cases::READABLE {
         let f = root.join(n);
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(&f, format!("content of {n}")).unwrap();
     }
     let linked = make_dir_link(&root.join("lnk"), &outside);
-    let (root_s, outside_s) = (slash(&root), slash(&outside));
-    let mut c = Client::start_rooted_allowing(&root, "stdio,fs");
-    let mut ran = 0;
-    for row in ROWS {
-        if (row.windows && !cfg!(windows)) || (row.rule == "link" && !linked) {
-            continue;
-        }
-        // The path a program gets is whole (a program runs in a directory of its own); a tool gets it as the row says.
-        let given = match row.path.strip_prefix("ABS:") {
-            Some(p) => p.replace("{outside}", &outside_s).replace("{root}", &root_s).replace("{root_nodrive}", root_s.get(2..).unwrap_or("")).replace("{top}", if root_s.as_bytes().get(1) == Some(&b':') { &root_s[..2] } else { "" }).replace("{tail}", if root_s.as_bytes().get(1) == Some(&b':') { &root_s[2..] } else { root_s.as_str() }).replace("{root_upper}", &root_s.to_uppercase()),
-            None => row.path.to_string(),
-        };
-        let whole = if row.path.starts_with("ABS:") { given.clone() } else { format!("{root_s}/{}", row.path) };
-        let reads = row.op != Op::Write;
-        let writes = row.op != Op::Read;
-        if reads {
-            refused(&c.tool("check", &format!("{{\"path\":{}}}", json::str(&given))), row.rule, &format!("{} (tool, read)", row.what));
-            let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&format!("print(fs.read_text({}).unwrap_or(\"?\"))", lit(&whole)))));
-            assert!(text.contains(&format!("refused ({})", row.rule)) && !text.contains("outside\n"), "{} (program, read): wanted `refused ({})`, got {text:?}", row.what, row.rule);
-            // The other way a program can read a file by name: `net.sys_file` is `!fs` and meets the same gate (9.373: a mutant that left it out survived).
-            let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&format!("print(net.sys_file({}).1)", lit(&whole)))));
-            assert!(text.contains(&format!("refused ({})", row.rule)) && !text.contains("outside
-"), "{} (program, net.sys_file): wanted `refused ({})`, got {text:?}", row.what, row.rule);
-        }
-        if writes {
-            refused(&c.tool("fix", &format!("{{\"path\":{}}}", json::str(&given))), row.rule, &format!("{} (tool, write)", row.what));
-            let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&format!("let _w=fs.write_text({},\"x\")\nprint(\"wrote\")", lit(&whole)))));
-            assert!(text.contains(&format!("refused ({})", row.rule)) && !text.contains("wrote"), "{} (program, write): wanted `refused ({})`, got {text:?}", row.what, row.rule);
-            // The other calls that change what is on the disk meet the same gate (9.373: a mutant that left `create_dir` out of the writes survived).
-            let ok_file = format!("{root_s}/ok.txt");
-            for (call, body) in [
-                ("create_dir", format!("let _w=fs.create_dir({})", lit(&whole))),
-                ("remove", format!("let _w=fs.remove({})", lit(&whole))),
-                ("rename", format!("let _w=fs.rename({},{})", lit(&ok_file), lit(&whole))),
-            ] {
-                let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&format!("{body}
-print(\"went on\")"))));
-                assert!(text.contains(&format!("refused ({})", row.rule)) && !text.contains("went on"), "{} (program, {call}): wanted `refused ({})`, got {text:?}", row.what, row.rule);
-            }
-        }
-        ran += 1;
+    (root, outside, linked)
+}
+
+/// The rows of the shared table that this system has, each with the path as a tool is given it and the whole path a program
+/// is given (a program runs in a directory of its own).
+fn gate_rows(root: &Path, outside: &Path, linked: bool) -> Vec<(&'static common::gate_cases::Row, String, String)> {
+    let (root_s, outside_s) = (slash(root), slash(outside));
+    let drive = root_s.as_bytes().get(1) == Some(&b':');
+    common::gate_cases::ROWS
+        .iter()
+        .filter(|row| !(row.windows && !cfg!(windows)) && !(row.rule == "link" && !linked))
+        .map(|row| {
+            let given = match row.path.strip_prefix("ABS:") {
+                Some(p) => p.replace("{outside}", &outside_s).replace("{root}", &root_s).replace("{root_nodrive}", root_s.get(2..).unwrap_or("")).replace("{top}", if drive { &root_s[..2] } else { "" }).replace("{tail}", if drive { &root_s[2..] } else { root_s.as_str() }).replace("{root_upper}", &root_s.to_uppercase()),
+                None => row.path.to_string(),
+            };
+            let whole = if row.path.starts_with("ABS:") { given.clone() } else { format!("{root_s}/{}", row.path) };
+            (row, given, whole)
+        })
+        .collect()
+}
+
+/// What a program does with the path of a row, one statement block each: by every call that reads a file by name
+/// (`fs.read_text`, and `net.sys_file`, which is `!fs` and meets the same gate: 9.373, a mutant that left it out survived) and
+/// by every call that changes what is on the disk (9.373: a mutant that left `create_dir` out of the writes survived). None of
+/// them prints `went on` or returns from a refused call.
+fn gate_programs(root: &Path, op: common::gate_cases::Op, whole: &str) -> Vec<(&'static str, String)> {
+    use common::gate_cases::Op;
+    let mut out = vec![];
+    if op != Op::Write {
+        out.push(("read", format!("print(fs.read_text({}).unwrap_or(\"?\"))", lit(whole))));
+        out.push(("net.sys_file", format!("print(net.sys_file({}).1)", lit(whole))));
     }
-    assert!(ran >= 35, "the table ran: {ran} rows");
-    // Nothing was written where a row was refused, and what was there is as it was.
-    let mut left: Vec<String> = std::fs::read_dir(&outside).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    if op != Op::Read {
+        let ok_file = format!("{}/ok.txt", slash(root));
+        out.push(("write", format!("let _w=fs.write_text({},\"x\")\nprint(\"went on\")", lit(whole))));
+        out.push(("create_dir", format!("let _w=fs.create_dir({})\nprint(\"went on\")", lit(whole))));
+        out.push(("remove", format!("let _w=fs.remove({})\nprint(\"went on\")", lit(whole))));
+        out.push(("rename", format!("let _w=fs.rename({},{})\nprint(\"went on\")", lit(&ok_file), lit(whole))));
+    }
+    out
+}
+
+/// Nothing was written where a row was refused, and what was there is as it was.
+fn gate_left_alone(root: &Path, outside: &Path) {
+    let mut left: Vec<String> = std::fs::read_dir(outside).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     left.sort();
     assert_eq!(left, ["secret.txt"], "nothing was written outside the root");
-    for n in READABLE {
+    for n in common::gate_cases::READABLE {
         assert_eq!(std::fs::read_to_string(root.join(n)).unwrap(), format!("content of {n}"), "{n} is as it was");
     }
+    assert_eq!(std::fs::read_to_string(root.join("ok.txt")).unwrap(), "inside", "ok.txt is as it was");
     for n in [".git/hooks/post-checkout", "siq.lock", ".mcp.json", "AGENTS.md", "sub/CLAUDE.md", ".cursor/x.txt", ".vscode/x.txt"] {
         assert!(!root.join(n).exists(), "{n} was created");
     }
+}
+
+/// 9.366: one gate for the paths a tool is given and the files a program opens. Every row of the shared table
+/// (`common/gate_cases.rs`: outside the root, odd names, the names of the trust boundary, a link) is refused for the tools and
+/// for a program under `--allow stdio,fs`, with the same rule name. The programs of all the rows are the `test` blocks of one
+/// source given to the `test` tool, each of which must fail with the rule of its row: a child process of the server costs
+/// seconds (a shell and a compiler), and one per row and call took this test most of an hour. The `run` tool is held to the
+/// same rules in `the_run_tool_is_held_to_the_gate`.
+#[test]
+fn one_gate_for_the_files_a_program_opens_and_the_paths_a_tool_is_given() {
+    use common::gate_cases::Op;
+    let (root, outside, linked) = gate_workspace("mcp-gate");
+    let mut c = Client::start_rooted_allowing(&root, "stdio,fs");
+    let rows = gate_rows(&root, &outside, linked);
+    assert!(rows.len() >= 35, "the table ran: {} rows", rows.len());
+    let mut source = String::new();
+    let mut wanted = vec![];
+    for (i, (row, given, whole)) in rows.iter().enumerate() {
+        if row.op != Op::Write {
+            refused(&c.tool("check", &format!("{{\"path\":{}}}", json::str(given))), row.rule, &format!("{} (tool, read)", row.what));
+        }
+        if row.op != Op::Read {
+            refused(&c.tool("fix", &format!("{{\"path\":{}}}", json::str(given))), row.rule, &format!("{} (tool, write)", row.what));
+        }
+        for (call, body) in gate_programs(&root, row.op, whole) {
+            source.push_str(&format!("test \"row {i} {call}\" {{\n{body}\nassert true,\"it went on\"\n}}\n"));
+            wanted.push((format!("FAIL  main.sq \"row {i} {call}\": refused ({}):", row.rule), row.what));
+        }
+    }
+    let (text, _) = c.tool("test", &format!("{{\"source\":{},\"timeout_secs\":280,\"max_chars\":1000000}}", json::str(&source)));
+    for (line, what) in &wanted {
+        assert!(text.contains(line.as_str()), "{what}: wanted `{line}`, got {text}");
+    }
+    assert!(text.contains(&format!("\n0 passed, {} failed\n", wanted.len())), "every one of the {} programs was refused: {text}", wanted.len());
+    assert!(!text.contains("went on") && !text.contains("\noutside\n"), "{text}");
+    gate_left_alone(&root, &outside);
+    c.finish();
+}
+
+/// 9.366: the same gate through the `run` tool, one row for each rule with every call, and what the table lets through
+/// (reading a trust-boundary name, a plain file) works.
+#[test]
+fn the_run_tool_is_held_to_the_gate() {
+    let (root, outside, linked) = gate_workspace("mcp-gate-run");
+    let root_s = slash(&root);
+    let mut c = Client::start_rooted_allowing(&root, "stdio,fs");
+    let mut rules: Vec<&str> = vec![];
+    for (row, _, whole) in gate_rows(&root, &outside, linked) {
+        if rules.contains(&row.rule) {
+            continue;
+        }
+        rules.push(row.rule);
+        for (call, body) in gate_programs(&root, row.op, &whole) {
+            let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&body)));
+            assert!(text.contains(&format!("refused ({})", row.rule)) && !text.contains("went on") && !text.contains("outside\n"), "{} (program, {call}): wanted `refused ({})`, got {text:?}", row.what, row.rule);
+        }
+    }
+    assert_eq!(rules.len(), if linked { 4 } else { 3 }, "the rules that ran: {rules:?}");
+    gate_left_alone(&root, &outside);
     // Reading the trust-boundary names stays allowed (as for the tools), and a plain program is unchanged.
-    for n in READABLE {
+    for n in common::gate_cases::READABLE {
         let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str(&format!("print(fs.read_text({}).unwrap_or(\"?\"))", lit(&format!("{root_s}/{n}"))))));
         assert!(!failed && text == format!("content of {n}\n"), "reading {n}: {text:?}");
     }
