@@ -20,7 +20,7 @@ Auth(Str)
 Proto(Str)
 /// A parameter or a statement cannot be used: why. The connection is still good.
 Param(Str)
-/// The server answered with an error: the connection is still good, unless the server ended it (an error of the login, or one that came with no operation under way: `is_open` says).
+/// The server answered with an error: the connection is still good, unless the server ended it with that error (`is_open` says).
 Server(pg.DbError)
 /// The connection is closed (`close`, or the server ended it).
 Closed
@@ -1781,13 +1781,23 @@ self.queued=0
 self.pos=0
 self.process()
 }
-/// The server's end of the stream came: the core is dead (an operation under way fails with `Closed`).
-pub fn hangup(mut self){
-self.die(pg.Err.Closed)
+// Why the connection ended with `e`: an error of the server that no ReadyForQuery followed is its reason (it said so and closed); a time limit is a time limit.
+fn why(self,e:pg.Err)->pg.Err{
+if e==pg.Err.Net(net.Err.Timeout){
+return e
 }
-/// A failure of the transport: the core is dead.
+match self.fail{
+some(pg.Err.Server(d))=>pg.Err.Server(d)
+_=>e
+}
+}
+/// The server's end of the stream came: the core is dead (an operation under way fails with the error the server sent before it, else `Closed`).
+pub fn hangup(mut self){
+self.die(self.why(pg.Err.Closed))
+}
+/// A failure of the transport: the core is dead (an error the server sent just before is the reason, as for `hangup`).
 pub fn broke(mut self,e:pg.Err){
-self.die(e)
+self.die(self.why(e))
 self.told=true
 }
 // Why a dead core died, for the first operation that hears of it; `Closed` for the ones after.
@@ -2717,6 +2727,20 @@ tls.Err.Net(n)=>pg.Err.Net(n)
 _=>pg.Err.Tls(e)
 }
 }
+// Reads a connection that carried a cancel request until the server has closed it, in whatever way; only the time limit is an error.
+fn until_closed(read:||->Res[Bytes,pg.Err]!net)->Res[(),pg.Err]!net{
+loop{
+match read(){
+ok(b)=>{
+if b.len()==0{
+return ok(())
+}
+}
+err(pg.Err.Net(net.Err.Timeout))=>return err(pg.Err.Net(net.Err.Timeout))
+err(_)=>return ok(())
+}
+}
+}
 fn no_tls()->pg.Err{
 pg.Err.Tls(tls.Err.Bad("the server does not speak TLS"))
 }
@@ -2828,7 +2852,7 @@ ok(())
 fn leave(self){
 let good=self.core.lock(|mut k|{
 if not k.is_idle(){
-k.hangup()
+k.die(pg.Err.Closed)
 }
 k.is_idle()
 })
@@ -2893,16 +2917,25 @@ let out=self.core.lock(|mut k|k.take())
 if out.len()>0{
 match self.write_raw(out){
 ok(_)=>{}
-err(e)=>return err(self.lost(e))
+err(e)=>{
+// A server that ended the connection may have said why.
+if e!=pg.Err.Net(net.Err.Timeout){
+self.hear()
+}
+return err(self.lost(e))
+}
 }
 }
 ok(())
 }
-// The transport failed.
+// The transport failed: the reason to give.
 fn lost(self,e:pg.Err)->pg.Err{
-self.core.lock(|mut k|k.broke(e))
+let why=self.core.lock(|mut k|{
+k.broke(e)
+k.fatal.unwrap_or(e)
+})
 self.cut()
-e
+why
 }
 // The result, once the operation has ended.
 fn ended(self)->Opt[Res[List[pg.Rows],pg.Err]]{
@@ -2935,20 +2968,42 @@ k.feed(data)
 }
 })
 }
-// Gives the core what the server has sent already, if anything; waits for nothing.
-fn read_waiting(self)->Res[(),pg.Err]!net{
+// What the server has sent already (`none`: nothing); waits for nothing.
+fn waiting(self)->Res[Opt[Bytes],pg.Err]!net{
 // A flag that is up: a read that would have to wait is a `Timeout` at once.
 let up=Atomic.new(1)
 var now=self
 now.c=self.c.with_stop(up,1)
 now.t=self.t.map(|t|t.with_stop(up,1))
 match now.read_raw(){
-ok(data)=>{
+ok(data)=>ok(some(data))
+err(pg.Err.Net(net.Err.Timeout))=>ok(none)
+err(e)=>err(e)
+}
+}
+// Gives the core what the server has sent already, if anything.
+fn read_waiting(self)->Res[(),pg.Err]!net{
+match self.waiting(){
+ok(some(data))=>{
 self.arrived(data)
 ok(())
 }
-err(pg.Err.Net(net.Err.Timeout))=>ok(())
+ok(none)=>ok(())
 err(e)=>err(self.lost(e))
+}
+}
+// Gives the core the last things a server said, after a write failed: all that is there (at most 64 reads).
+fn hear(self)!net{
+for _i in 0..64{
+match self.waiting(){
+ok(some(data))=>{
+self.arrived(data)
+if data.len()==0{
+return
+}
+}
+_=>return
+}
 }
 }
 // Starts an operation with `start`, sends what the core has to send and reads until it ends.
@@ -3205,21 +3260,26 @@ err(e)=>return err(self.lost(e))
 }
 }
 }
-/// Asks the server (on a new connection, as the protocol has it) to cancel the statement this connection is running; call it from another task. The server does not answer; the running statement fails with `57014`.
+/// Asks the server (on a new connection, as the protocol has it) to cancel the statement this connection is running; call it from another task. The server does not answer; the running statement fails with `57014`. The call returns when the server has closed the new connection, which it does after it has passed the request on, so a statement started after that is not the one cancelled; a server that has not closed it five seconds after it was opened is `Net(Timeout)`, and the request may still take effect.
 /// When this connection is over TLS the new one is too, with the same checks (`Options.tls`), or the request is not sent (an `err`).
 pub fn cancel(self)->Res[(),pg.Err]!net{
 let(pid,key)=self.core.read(|k|k.backend_key())
 let sock=match net.connect_within(self.host,self.port,5000){
-ok(c)=>c.with_timeout(5000)
+// one time limit for all that follows, however often the server sends something
+ok(c)=>c.with_timeout(5000).with_end(task.now()+5000000000)
 err(e)=>return err(pg.Err.Net(e))
 }
 defer sock.close()
 let ask=pg.cancel_request(pid,key)
 if self.t.is_none(){
-return match sock.write_bytes(ask){
-ok(_)=>ok(())
-err(e)=>err(pg.Err.Net(e))
+match sock.write_bytes(ask){
+ok(_)=>{}
+err(e)=>return err(pg.Err.Net(e))
 }
+return pg.until_closed(||match sock.read_bytes(){
+ok(b)=>ok(b)
+err(e)=>err(pg.Err.Net(e))
+})
 }
 match pg.ask_tls(sock,self.host,self.tls)?{
 some(x)=>{
@@ -3228,10 +3288,13 @@ match t.write_bytes(ask){
 ok(_)=>{}
 err(e)=>return err(pg.from_tls(e))
 }
-// The server closes the connection once it has read the request. Closed here before that, with its session tickets not read, the socket would be reset and the request could be lost.
-let _end=t.read_bytes()
+// (Closed here before the server does, with its session tickets not read, the socket would be reset and the request could be lost.)
+let r=pg.until_closed(||match t.read_bytes(){
+ok(b)=>ok(b)
+err(e)=>err(pg.from_tls(e))
+})
 t.close()
-ok(())
+r
 }
 none=>err(pg.no_tls())
 }

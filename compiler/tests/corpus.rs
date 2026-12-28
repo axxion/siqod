@@ -265,8 +265,8 @@ fn on_disk() -> Vec<String> {
     out
 }
 
-#[test]
-fn the_corpus_is_what_the_sources_give() {
+/// What `corpus/` and `llms.txt` have to be: the programs, the text of each, `INDEX.md` and `llms.txt`.
+fn given() -> (Vec<Entry>, Vec<String>, String, String) {
     let all = entries();
     let built = common::parallel(&all, build);
     let mut bytes = 0;
@@ -274,14 +274,20 @@ fn the_corpus_is_what_the_sources_give() {
         bytes += b.len();
     }
     assert!(bytes <= MAX_BYTES, "the corpus has grown to {bytes} bytes (limit {MAX_BYTES}): drop programs from the `LIBRARY` table");
-    let want_files: Vec<String> = {
-        let mut v: Vec<String> = all.iter().map(|e| format!("{}/{}.sq", e.group, e.id)).collect();
-        v.sort();
-        v
-    };
     let index = index_text(&all);
     let llms = llms_text(&all);
-    if bless() {
+    (all, built, index, llms)
+}
+
+/// Under `SIQ_BLESS` writes the corpus, once for the tests of this file, which run side by side: each calls it before it reads `corpus/`, so none
+/// reads files that another is writing. Whether it is `SIQ_BLESS`.
+fn blessed() -> bool {
+    static WRITTEN: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if !bless() {
+        return false;
+    }
+    WRITTEN.get_or_init(|| {
+        let (all, built, index, llms) = given();
         let _ = std::fs::remove_dir_all(corpus_dir().join("tasks"));
         let _ = std::fs::remove_dir_all(corpus_dir().join("examples"));
         let _ = std::fs::remove_dir_all(corpus_dir().join("library"));
@@ -292,8 +298,21 @@ fn the_corpus_is_what_the_sources_give() {
         }
         std::fs::write(corpus_dir().join("INDEX.md"), &index).unwrap();
         std::fs::write(root().join("llms.txt"), &llms).unwrap();
+    });
+    true
+}
+
+#[test]
+fn the_corpus_is_what_the_sources_give() {
+    if blessed() {
         return;
     }
+    let (all, built, index, llms) = given();
+    let want_files: Vec<String> = {
+        let mut v: Vec<String> = all.iter().map(|e| format!("{}/{}.sq", e.group, e.id)).collect();
+        v.sort();
+        v
+    };
     assert_eq!(on_disk(), want_files, "the files of corpus/ are not the programs the sources name; run `SIQ_BLESS=1 cargo test --release --test corpus`");
     for (e, text) in all.iter().zip(&built) {
         assert!(read(&file_of(e)) == *text, "corpus/{}/{}.sq is not what {} gives now; run `SIQ_BLESS=1 cargo test --release --test corpus`", e.group, e.id, e.src.display());
@@ -336,6 +355,7 @@ fn header_of(text: &str) -> Header {
 /// Every program of the corpus compiles, runs and prints what its header says.
 #[test]
 fn every_corpus_program_compiles_and_prints_its_expected_output() {
+    blessed();
     let mut files = vec![];
     for g in ["tasks", "examples", "library"] {
         let mut v: Vec<PathBuf> = std::fs::read_dir(corpus_dir().join(g)).unwrap().map(|e| e.unwrap().path()).collect();

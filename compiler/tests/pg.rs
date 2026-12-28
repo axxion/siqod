@@ -495,6 +495,8 @@ fn a_real_server_gives_what_the_recordings_have() {
         assert_text(&o.stdout, "cancelled: server 57014 QueryCanceled
 quick: true
 then Text(\"still here\")
+cancelled later: 0
+ended: server 57P01 Shutdown, open: false
 ", &format!("cancel, {mode}"));
     }
     drop(server);
