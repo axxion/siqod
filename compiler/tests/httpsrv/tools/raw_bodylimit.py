@@ -12,6 +12,9 @@ sys.path.insert(0, __file__.rsplit('\\', 1)[0] if '\\' in __file__ else '.')
 from raw_limits import Raw, get, status  # noqa: E402
 
 MIB = 1 << 20
+# How long an answer may take before the run counts as hung. It says nothing about speed: the interpreted server takes over 20 s of a loaded machine to read
+# a body of 4 MiB, and a wait ends as soon as the answer or the end of the connection is there.
+HUNG = 600
 
 
 def push(c, data):
@@ -26,15 +29,15 @@ def push(c, data):
 def main():
     port = int(sys.argv[1])
     total = int(sys.argv[2]) * MIB
-    c = Raw(port, wait=120)
+    c = Raw(port, wait=HUNG)
     c.send(b'POST /len HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n' % total)
-    r = c.response(10)
+    r = c.response(HUNG)
     print('length of %s: %s' % ('the size' if total > 8 * MIB else '?', status(r)))
     sent = 0
     while sent < total and push(c, b'x' * MIB):
         sent += MIB
     c.close()
-    c = Raw(port, wait=120)
+    c = Raw(port, wait=HUNG)
     c.send(b'POST /len HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n')
     sent = 0
     ok = True
@@ -44,18 +47,18 @@ def main():
             break
         ok = push(c, b'100000\r\n' + b'x' * MIB + b'\r\n')
         sent += MIB
-    r = c.response(10)
+    r = c.response(HUNG)
     print('chunked: %s' % status(r))
     c.close()
-    c = Raw(port)
+    c = Raw(port, wait=HUNG)
     body = b'y' * (4 * MIB)
     c.send(b'POST /len HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
-    r = c.response(60)
+    r = c.response(HUNG)
     print('4 MiB: %s %s' % (status(r), r[2] if r else ''))
     c.close()
     c = Raw(port)
     c.send(get(b'/quit'))
-    c.response()
+    c.response(HUNG)
     c.close()
 
 
