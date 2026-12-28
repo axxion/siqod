@@ -561,6 +561,10 @@ let is_shared_lock=match imp.target{
 TBuiltin(b,_)=>b==types.BuiltinTy.Shared and(method_name=="read"or method_name=="update"or method_name=="lock"or method_name=="update_owned")
 _=>false
 }
+let is_new_cell=match imp.target{
+TBuiltin(b,_)=>b==types.BuiltinTy.Shared and method_name=="new"
+_=>false
+}
 let is_job_submit=ty_name=="task.JobPool"and method_name=="submit"
 let half=if is_lib_item(item){fs_half_for_std_method(ty_name,method_name)}else{"pkg:{pkg}"}
 let id=self.impl_targets.len()
@@ -576,6 +580,7 @@ param_tys:param_tys,
 ret_ty:ret_ty,
 is_shared_lock:is_shared_lock,
 is_job_submit:is_job_submit,
+is_new_cell:is_new_cell,
 has_fn_param:param_tys.any(|t|ty_is_fn_or_param(t)),
 fs_half:half,
 })
@@ -2093,6 +2098,63 @@ fn is_handle_name(n:Str)->Bool{
 n=="task.Handle"or n=="task.Thread"or n=="task.Job"or n=="task.FailHandle"
 }
 
+fn field_types(a:types.AdtDef)->List[types.Ty]{
+match a.kind{
+StructKind(fields)=>fields.map(|f|f.ty)
+EnumKind(vs)=>{
+var out:List[types.Ty]=[]
+for v in vs{ for f in v.fields{ out.push(f.ty) } }
+out
+}
+}
+}
+
+fn flipped(way:Int)->Int{
+if way==1{2}else if way==2{1}else{way}
+}
+
+// Adds to `mine` how the type `t`, which is met `way`, uses each of the parameters `names`.
+fn use_ways(t:types.Ty,way:Int,names:List[Str],all:List[List[Int]],mut mine:List[Int]){
+match t{
+TParam(n)=>for k in 0..names.len(){
+if names[k]==n and mine[k]!=way and mine[k]!=3{ mine[k]=if mine[k]==0{way}else{3} }
+}
+TFn(ps,r,_)=>{
+for p in ps{ use_ways(p,flipped(way),names,all,mut mine) }
+use_ways(r,way,names,all,mut mine)
+}
+TTuple(xs)=>for x in xs{ use_ways(x,way,names,all,mut mine) }
+TBuiltin(b,xs)=>for x in xs{ use_ways(x,if types.is_alias(b){3}else{way},names,all,mut mine) }
+TAdt(i,xs)=>for k in 0..xs.len(){
+let inner=if k<all[i].len(){all[i][k]}else{3}
+if inner!=0{ use_ways(xs[k],if inner==1{way}else if inner==2{flipped(way)}else{3},names,all,mut mine) }
+}
+_=>{}
+}
+}
+
+// For each parameter of each struct and enum how a value of it is used (`core_ir.CoreProgram.ways`): the least fixed point. A parameter that no field has is one of a
+// handle (`task.Channel[T]` is a number): both ways.
+fn ways(cx:tyctx.Cx)->List[List[Int]]{
+var all=cx.adts.map(|a|a.generics.map(|_g|0))
+for last in[false,true]{
+loop{
+var changed=false
+for i in 0..cx.adts.len(){
+if all[i].is_empty(){ continue }
+var mine=all[i]
+for t in field_types(cx.adts[i]){ use_ways(t,1,cx.adts[i].generics,all,mut mine) }
+if mine!=all[i]{
+all[i]=mine
+changed=true
+}
+}
+if not changed{ break }
+}
+if not last{ all=all.map(|l|l.map(|w|if w==0{3}else{w})) }
+}
+all
+}
 // For each struct and enum the least depth of nesting at which a value of it may hold a function value (5 when it does not at depths 0 to 4).
 fn fn_depths(cx:tyctx.Cx)->List[Int]{
 var least=cx.adts.map(|_a|5)
@@ -2234,6 +2296,7 @@ var flow_los:List[Int]=[]
 for k in ck.flows.keys(){
 flow_los.push(k/4294967296)
 }
+for lo in ck.through.keys(){ flow_los.push(lo) }
 flow_los=flow_los.sorted()
 var lent_los:List[Int]=[]
 for k in ck.lent.keys(){
@@ -2336,6 +2399,8 @@ trait_checks:low.trait_checks,
 asm_checks:low.asm_checks,
 performs_errs:low.performs_errs,
 adt_fields:low.adt_fields,
+through:ck.through,
+ways:ways(ck.cx),
 handle_adts:handle_adts,
 fn_adts:fn_adts,
 carried:carried,

@@ -4,6 +4,7 @@
 mod common;
 
 include!("effect_values/cases.rs");
+include!("effect_values/forgotten.rs");
 
 /// The error codes of `HEAD` and `body`, each once.
 fn codes(name: &str, body: &str) -> Vec<String> {
@@ -82,4 +83,36 @@ fn a_closure_given_by_a_loop_or_taken_from_a_literal_list_is_judged() {
     assert!(codes("loop_bad", bad).contains(&"E0488".to_string()));
     let bad = "fn main() {\n    run([|| {}, touch][1])\n}";
     assert!(codes("index_bad", bad).contains(&"E0488".to_string()));
+}
+
+/// Every place a value with a listed type can go: where the place does not tell the effect, the function that puts it there performs it.
+#[test]
+fn a_list_that_a_place_does_not_tell_is_charged_there() {
+    let mut wrong = Vec::new();
+    for (name, body) in FORGOTTEN {
+        let body = format!("{MAKER}{body}");
+        let bad = codes(&format!("forgot_{name}"), &body);
+        let told = body.replace("pub fn go() {", "pub fn go() !fs {").replace("pub fn go(cb: || -> () !fs) {", "pub fn go(cb: || -> () !fs) !fs {");
+        assert_ne!(told, body, "{name}");
+        let good = codes(&format!("told_{name}"), &told);
+        if bad != ["E0440"] || !good.is_empty() {
+            wrong.push(format!("{name}: {bad:?}, with the effect {good:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What two names reach has one type: a function put in through the one is called through the other.
+#[test]
+fn a_cell_of_one_function_type_is_none_of_another() {
+    let mut wrong = Vec::new();
+    for (name, body, same) in CELLS {
+        let bad = codes(&format!("cell_{name}"), &format!("{MAKER}{body}"));
+        let good = codes(&format!("cell_ok_{name}"), &format!("{MAKER}{same}"));
+        // (a cell whose type lists nothing takes the effect from the function that has it too)
+        if !bad.contains(&"E0488".to_string()) || !good.is_empty() {
+            wrong.push(format!("{name}: {bad:?}, with one type {good:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

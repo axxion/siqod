@@ -1,6 +1,6 @@
 // The programs of `effect_values.rs`.
 
-const HEAD: &str = "use std.fs\nuse std.task\nuse std.time\nfn touch() {\n    let _ = fs.write_text(\"LEAK.txt\", \"x\")\n}\nfn run(cb: || -> () !stdio) !stdio {\n    cb()\n}\n";
+const HEAD: &str = "use std.des\nuse std.fs\nuse std.task\nuse std.time\nfn touch() {\n    let _ = fs.write_text(\"LEAK.txt\", \"x\")\n}\nfn run(cb: || -> () !stdio) !stdio {\n    cb()\n}\n";
 
 /// (name, what follows `HEAD`): each was accepted and writes a file under `!stdio`.
 const REFUSED: &[(&str, &str)] = &[
@@ -61,6 +61,8 @@ const REFUSED: &[(&str, &str)] = &[
 
 /// (name, what follows `HEAD`): values that stay within the list.
 const ACCEPTED: &[(&str, &str)] = &[
+    ("a_new_cell", "fn put(w: Shared[|| -> () !stdio]) {\n    w.set(|| print(\"a\"))\n}\nfn main() {\n    let s: Shared[|| -> () !stdio] = Shared.new(|| {})\n    put(s)\n    s.get()()\n    let f: || -> () !stdio = || {}\n    let w: Shared[|| -> () !stdio !fs] = Shared.new(f)\n    w.set(touch)\n    w.get()()\n}"),
+    ("a_wider_list_of_values", "fn main() {\n    let f: || -> () !stdio = || {}\n    let ys: List[|| -> () !stdio] = [f]\n    let zs: List[|| -> () !stdio !fs] = ys\n    zs[0]()\n}"),
     ("functions_and_closures", "fn hello() !stdio {\n    print(\"h\")\n}\nfn main() {\n    let f = hello\n    run(f)\n    let g = || {\n        print(\"x\")\n    }\n    run(g)\n    var h = || {}\n    h = hello\n    run(h)\n    run(hello)\n}"),
     ("from_listed_slots", "fn fwd(cb: || -> () !stdio) !stdio {\n    run(cb)\n}\nstruct S {\n    cb: || -> () !stdio\n}\nfn main() {\n    let s = S { cb: || { print(\"s\") } }\n    run(s.cb)\n    fwd(s.cb)\n    let xs: List[|| -> () !stdio] = [|| {}]\n    for x in xs {\n        run(x)\n    }\n    let pair: (|| -> () !stdio, Int) = (|| {}, 1)\n    run(pair.0)\n    let o: Opt[|| -> () !stdio] = some(|| {})\n    match o {\n        some(g) => run(g)\n        none => {}\n    }\n}"),
     ("calls_that_are_no_values", "enum A {\n    Add(Int)\n}\nfn main() {\n    let half = 0.5\n    var xs: List[A] = []\n    run(|| {\n        print(\"{half.to[Int]()}\")\n        let a = A.Add(1)\n        match a {\n            Add(n) => print(\"{n}\")\n        }\n    })\n}"),

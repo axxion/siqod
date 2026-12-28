@@ -110,69 +110,83 @@ let l=manifest.expand_effects(effects).filter(|x|x!="noalloc"and x!="nopanic")
 if l.is_empty(){none}else{some(l)}
 }
 
-fn exceeds(have:types.Ty,want:types.Ty,lib:Bool)->Opt[(Str,List[Str])]{
-match want{
-TFn(wp,wr,effects)=>{
-match have{
-TFn(hp,hr,has)=>{
-match bound_of(effects){
-some(allowed)=>{
-if manifest.expand_effects(has).is_empty()or(not lib and has.any(|x|not is_eff_or_bound(x))){
-return some(("",allowed))
+// Two function types that meet where a value goes into a place: what a value of the one performs, and what a call through the other says it performs.
+struct Met{
+have:List[Str]
+want:List[Str]
+// Whether the value goes the other way, through a second name of the same place (`Shared`, `mut`).
+back:Bool
 }
-for x in manifest.expand_effects(has.filter(|x|is_eff_or_bound(x))){
-if x!="panic"and x!="noalloc"and x!="nopanic"and not allowed.contains(x){
-return some((x,allowed))
+
+// The function types that meet where a value of the type `have` goes into a place of the type `want`, the outermost first. A parameter of a function type goes the other way; what another
+// name can change goes both ways: a value written through one name is called through the other.
+fn meetings(prog:core_ir.CoreProgram,have:types.Ty,want:types.Ty,back:Bool,mut out:List[Met]){
+match(have,want){
+(TFn(hp,hr,he),TFn(wp,wr,we))=>{
+out.push(Met{have:he,want:we,back:back})
+if hp.len()==wp.len(){ for i in 0..hp.len(){ meetings(prog,wp[i],hp[i],back,mut out) } }
+meetings(prog,hr,wr,back,mut out)
 }
-}
-}
-none=>{}
-}
-if wp.len()==hp.len(){
-for i in 0..wp.len(){
-match exceeds(wp[i],hp[i],lib){
-some(x)=>return some(x)
-none=>{}
-}
-}
-}
-exceeds(hr,wr,lib)
-}
-_=>none
+(TTuple(hs),TTuple(ws))=>if hs.len()==ws.len(){ for i in 0..hs.len(){ meetings(prog,hs[i],ws[i],back,mut out) } }
+(TAdt(a,hs),TAdt(_,ws))=>if hs.len()==ws.len(){
+for i in 0..hs.len(){
+if not types.has_fn(hs[i]){ continue }
+let way=if a<prog.ways.len()and i<prog.ways[a].len(){prog.ways[a][i]}else{3}
+if way!=2{ meetings(prog,hs[i],ws[i],back,mut out) }
+if way!=1{ meetings(prog,ws[i],hs[i],back or way==3,mut out) }
 }
 }
-TTuple(ws)=>{
-match have{
-TTuple(hs)=>exceeds_all(hs,ws,lib)
-_=>none
+(TBuiltin(b,hs),TBuiltin(_,ws))=>if hs.len()==ws.len(){
+for i in 0..hs.len(){
+if not types.has_fn(hs[i]){ continue }
+meetings(prog,hs[i],ws[i],back,mut out)
+if types.is_alias(b){ meetings(prog,ws[i],hs[i],true,mut out) }
 }
 }
-TAdt(_,ws)=>{
-match have{
-TAdt(_,hs)=>exceeds_all(hs,ws,lib)
-_=>none
-}
-}
-TBuiltin(_,ws)=>{
-match have{
-TBuiltin(_,hs)=>exceeds_all(hs,ws,lib)
-_=>none
-}
-}
-_=>none
+_=>{}
 }
 }
 
-fn exceeds_all(have:List[types.Ty],want:List[types.Ty],lib:Bool)->Opt[(Str,List[Str])]{
-if have.len()==want.len(){
-for i in 0..want.len(){
-match exceeds(have[i],want[i],lib){
-some(x)=>return some(x)
-none=>{}
+// The first effect ("": they are not known) that goes past a list, with the list.
+fn exceeds(prog:core_ir.CoreProgram,have:types.Ty,want:types.Ty,lib:Bool)->Opt[(Str,List[Str])]{
+var met:List[Met]=[]
+meetings(prog,have,want,false,mut met)
+past(met,lib)
 }
+
+fn past(met:List[Met],lib:Bool)->Opt[(Str,List[Str])]{
+for m in met{
+let allowed=match bound_of(m.want){
+some(a)=>a
+none=>continue
+}
+let performs=manifest.expand_effects(m.have.filter(|x|not manifest.is_bound(x)))
+if performs.is_empty()or(not lib and m.have.any(|x|not is_eff_or_bound(x))){ return some(("",allowed)) }
+for x in performs{
+if is_eff(x)and x!="panic"and not allowed.contains(x){ return some((x,allowed)) }
 }
 }
 none
+}
+
+// The effects that no list tells any more where a value of the type `have` goes into a place of the type `want`: the place lists none, or an effect parameter in their stead. (Where it lists
+// effects the value is held to them.) `whole`: also those of the value itself.
+fn forgotten(prog:core_ir.CoreProgram,have:types.Ty,want:types.Ty,whole:Bool)->List[Str]{
+var met:List[Met]=[]
+meetings(prog,have,want,false,mut met)
+let itself=match have{
+TFn(_,_,_)=>true
+_=>false
+}
+var out:List[Str]=[]
+for i in 0..met.len(){
+if(i==0 and itself and not whole)or bound_of(met[i].want).is_some(){ continue }
+let told=manifest.expand_effects(met[i].want)
+for x in manifest.expand_effects(met[i].have){
+if x!="panic"and not manifest.is_bound(x)and not told.contains(x)and not out.contains(x){ out.push(x) }
+}
+}
+out
 }
 
 // --- Lazy on-demand bypass, raw-primitive, and escape analysis ---
@@ -1014,6 +1028,13 @@ _=>true
 }
 }
 
+fn is_fn_ref(e:core_ir.CoreExpr)->Bool{
+match e.kind{
+CFnRef{..}=>true
+_=>false
+}
+}
+
 fn is_method_val_expr(e:core_ir.CoreExpr)->Bool{
 match e.kind{
 CFnRef{target,..}=>match target{
@@ -1608,8 +1629,9 @@ some(t)=>t
 none=>return
 }
 let held=e.ty
-if types.lists_effects(held){
-match exceeds(param,held,self.is_lib){
+if types.lists_effects(held)or types.lists_effects(param){
+for x in forgotten(self.prog,param,held,true){ self.perform(x,e.span,false) }
+match exceeds(self.prog,param,held,self.is_lib){
 some(_)=>{
 var d=diag.error("E0488",e.span.lo,e.span.hi,"this is lent as `mut` to a parameter whose type lists more effects than this variable's, or none: the callee could put any function into it")
 d.note("write the effects on the function type it goes into and on the types it comes from (`|| -> () !fs`), or keep the value within the list")
@@ -1631,7 +1653,7 @@ self.found.push(d)
 }
 
 fn leaf(mut self,e:core_ir.CoreExpr,want:types.Ty){
-match exceeds(e.ty,want,self.is_lib){
+match exceeds(self.prog,e.ty,want,self.is_lib){
 some(x)=>{
 let what=if x.0==""{"the effects of this function value are not known here (its type lists none, or names an effect parameter)"}else{"this function value performs `!{x.0}`"}
 self.refuse(e.span,x.1,what)
@@ -1655,72 +1677,32 @@ return
 }
 }
 
-fn judge_shape(mut self,sp:core_ir.Span,param_tys:List[types.Ty],ret_ty:types.Ty,wp:List[types.Ty],wr:types.Ty){
-var over=exceeds_all(wp,param_tys,self.is_lib)
-if over.is_none(){
-over=exceeds(ret_ty,wr,self.is_lib)
-}
-match over{
-some(x)=>self.refuse(sp,x.1,"what this function takes or returns does not stay within the lists of the type it goes into")
+// What a function taken as a value takes and gives, by the type `ty` it has here.
+fn judge_shape(mut self,sp:core_ir.Span,ty:types.Ty,want:types.Ty,what:Str){
+var met:List[Met]=[]
+meetings(self.prog,ty,want,false,mut met)
+if not met.is_empty(){ let _=met.remove(0) }
+match past(met,self.is_lib){
+some(x)=>self.refuse(sp,x.1,"what this {what} takes or returns does not stay within the lists of the type it goes into")
 none=>{}
 }
 }
 
-fn judge_fn(mut self,info:core_ir.FnTargetInfo,sp:core_ir.Span,want:types.Ty){
-let (wp,wr,effects)=match want{
-TFn(p,r,f)=>(p,r,f)
+// The same for the effects that the function `key` lists or, for one that lists none, is found to perform.
+fn judge_target(mut self,key:Str,name:Str,declared:List[Str],sp:core_ir.Span,want:types.Ty){
+let effects=match want{
+TFn(_,_,f)=>f
 _=>return
 }
 match bound_of(effects){
 some(a)=>{
 let allowed=a+self.replaced(sp)
-if self.inferred.contains(info.key){
-self.facts.bounded.push((allowed,info.key,sp,true,[]))
+if key!=""and self.inferred.contains(key){
+self.facts.bounded.push((allowed,key,sp,true,[]))
 }else{
-self.judge_sig(info.name,sp,info.declared,allowed)
+self.judge_sig(name,sp,declared,allowed)
 }
 }
-none=>{}
-}
-self.judge_shape(sp,info.param_tys,info.ret_ty,wp,wr)
-}
-
-fn judge_impl_method(mut self,info:core_ir.ImplTargetInfo,sp:core_ir.Span,want:types.Ty){
-let (wr,effects)=match want{
-TFn(_,r,f)=>(r,f)
-_=>return
-}
-match bound_of(effects){
-some(a)=>{
-let allowed=a+self.replaced(sp)
-if self.inferred.contains(info.key){
-self.facts.bounded.push((allowed,info.key,sp,true,[]))
-return
-}
-self.judge_sig(info.method,sp,info.declared,allowed)
-}
-none=>{}
-}
-match exceeds(info.ret_ty,wr,self.is_lib){
-some(x)=>self.refuse(sp,x.1,"what this method returns does not stay within the lists of the type it goes into")
-none=>{}
-}
-}
-
-fn judge_trait_method(mut self,info:core_ir.TraitTargetInfo,sp:core_ir.Span,want:types.Ty){
-let (wr,effects)=match want{
-TFn(_,r,f)=>(r,f)
-_=>return
-}
-match bound_of(effects){
-some(a)=>{
-let allowed=a+self.replaced(sp)
-self.judge_sig(info.method,sp,info.declared,allowed)
-}
-none=>{}
-}
-match exceeds(info.ret_ty,wr,self.is_lib){
-some(x)=>self.refuse(sp,x.1,"what this method returns does not stay within the lists of the type it goes into")
 none=>{}
 }
 }
@@ -1821,8 +1803,57 @@ self.handled=[]
 self.io_input=0
 }
 
+// A call by a bound (`fn use[T: Go](x: T)`) or an operator hands its value to the method of an `impl`: one that is for a type that tells less than the value's own (`impl Go for Box[|| -> ()]`)
+// forgets as a parameter of that type does.
+fn hand_to_impls(mut self,e:core_ir.CoreExpr){
+for t in self.prog.through.get(e.span.lo).unwrap_or([]){
+if t.0>e.span.hi{ continue }
+for x in forgotten(self.prog,t.1,t.2,true){
+self.perform(x,e.span,false)
+if(x=="fs"or x=="io")and not self.handled.contains("fs"){ self.note_fs_half("fs",e.span) }
+}
+match exceeds(self.prog,t.1,t.2,self.is_lib){
+some(x)=>self.refuse(e.span,x.1,"the value given to this `impl` performs more than the type of the `impl` says")
+none=>{}
+}
+}
+}
+
+// Whether another name can reach a function value inside a value of the type `t` and change it.
+fn aliased(self,t:types.Ty)->Bool{
+var met:List[Met]=[]
+meetings(self.prog,t,t,false,mut met)
+met.any(|m|m.back)
+}
+
+// Effects that a list told and that are not told any more where `e` goes into a place of the type `want` are performed there, as those of a function are where it is taken as a value: whoever
+// has the value from here on calls it without a word of them.
+fn forget(mut self,e:core_ir.CoreExpr,want:types.Ty,direct:Bool){
+if e.ty==want{ return }
+// (what a closure does is charged where it is written, a function where it is named)
+let whole=match e.kind{
+CClosure{..}=>false
+_=>not is_method_val_expr(e)and not is_fn_ref(e)
+}
+let lost=forgotten(self.prog,e.ty,want,whole)
+if lost.is_empty(){ return }
+let sh=self.handled
+let sio=self.io_input
+if not direct and not sh.is_empty(){
+self.facts.outside.push(e.span)
+self.handled=sh.filter(|h|h=="async")
+self.io_input=0
+}
+for x in lost{
+self.perform(x,e.span,false)
+if(x=="fs"or x=="io")and not self.handled.contains("fs"){ self.note_fs_half("fs",e.span) }
+}
+self.handled=sh
+self.io_input=sio
+}
+
 fn judge(mut self,e:core_ir.CoreExpr,want:types.Ty,mut seen:List[Int]){
-if not types.lists_effects(want){
+if not types.lists_effects(want)and not types.lists_effects(e.ty){
 return
 }
 let ktag=match e.kind{
@@ -1914,9 +1945,21 @@ _=>{}
 }
 CFnRef{target,..}=>{
 match target{
-CFn(id)=>self.judge_fn(self.prog.fn_targets[id],e.span,want)
-CImplMethod(id)=>self.judge_impl_method(self.prog.impl_targets[id],e.span,want)
-CTraitMethod(id)=>self.judge_trait_method(self.prog.trait_targets[id],e.span,want)
+CFn(id)=>{
+let info=self.prog.fn_targets[id]
+self.judge_target(info.key,info.name,info.declared,e.span,want)
+self.judge_shape(e.span,e.ty,want,"function")
+}
+CImplMethod(id)=>{
+let info=self.prog.impl_targets[id]
+self.judge_target(info.key,info.method,info.declared,e.span,want)
+self.judge_shape(e.span,e.ty,want,"method")
+}
+CTraitMethod(id)=>{
+let info=self.prog.trait_targets[id]
+self.judge_target("",info.method,info.declared,e.span,want)
+self.judge_shape(e.span,e.ty,want,"method")
+}
 CFnVal{..}|CBuiltin{..}|CInvariant{..}=>self.leaf(e,want)
 }
 }
@@ -1925,7 +1968,8 @@ let is_fn=match e.ty{
 TFn(_,_,_)=>true
 _=>false
 }
-if self.srcs.contains(local_id)and not self.changed.contains(local_id)and(is_fn or self.fixed.contains(local_id)){
+// (what another name can change is not what the variable was given)
+if self.srcs.contains(local_id)and not self.changed.contains(local_id)and(is_fn or self.fixed.contains(local_id)and not self.aliased(want)){
 if not seen.contains(local_id){
 seen.push(local_id)
 for x in self.srcs.get(local_id).unwrap_or([]){
@@ -1952,6 +1996,18 @@ return
 }
 }
 _=>{}
+}
+}
+// (a new cell has no other name yet: what it is given is what it holds)
+CImplMethod(id)=>{
+if self.prog.impl_targets[id].is_new_cell and not args.is_empty(){
+match want{
+TBuiltin(_,a)=>if a.len()==1{
+self.judge(args[args.len()-1],a[0],mut seen)
+return
+}
+_=>{}
+}
 }
 }
 _=>{}
@@ -2299,10 +2355,14 @@ self.direct_los.push(e.span.lo)
 }
 if self.has_flows{
 match self.prog.flows.get(core_ir.span_key(e.span)){
-some(want)=>self.meet(e,want)
+some(want)=>{
+self.meet(e,want)
+self.forget(e,want,direct or self.direct_los.contains(e.span.lo))
+}
 none=>{}
 }
 }
+if not self.prog.through.is_empty(){ self.hand_to_impls(e) }
 match e.kind{
 CLit|CVar{..}=>{}
 CFnRef{target,is_intrinsic,is_lib,is_pub_pkg}=>{
