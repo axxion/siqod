@@ -1190,6 +1190,29 @@ fn the_empty_list_is_one_static_object() {
     on_threads("empty_list_threads", src, &want);
 }
 
+/// A constant list of scalar values is one static object: every way to change a copy of it leaves it alone, on 2, 4 and 8 threads too.
+#[test]
+fn constant_lists_are_static_objects() {
+    let src = include_str!("lib/const_lists.sq");
+    let want = include_str!("lib/const_lists.out").replace("\r\n", "\n");
+    assert_eq!(same("const-lists", src), want);
+    on_threads("const_lists_threads", src, &want);
+}
+
+/// Reading a constant list, written or computed, is a constant of the function that reads it: no call and no list.
+#[test]
+fn a_constant_list_is_not_built_where_it_is_read() {
+    let src = "const T: List[Int] = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3]\nconst SQ: List[Int] = squares(40)\nfn squares(n: Int) -> List[Int] {\n    var out: List[Int] = []\n    for i in 0..n {\n        out.push(i * i)\n    }\n    out\n}\nfn at(i: Int) -> Int !noalloc {\n    T[i % 10] + SQ[i % 40]\n}\nfn main() {\n    var s = 0\n    for i in 0..1000 {\n        s += at(i)\n    }\n    print(s)\n}\n";
+    let dir = common::program("t.sq", src);
+    let o = common::siq_in(&dir, &["sir", "t.sq"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("fn at -> Int {") && !o.stdout.contains("call const "), "{}", o.stdout);
+    let at = o.stdout.split("fn at -> Int {").nth(1).and_then(|t| t.split("\n}\n").next()).unwrap();
+    assert!(at.contains(" = const [3, 1, 4, 1, 5, 9, 2, 6, 5, 3]") && at.contains(" = const [0, 1, 4, 9, ") && !at.contains("call "), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(same("const-list-reads", src), "517400\n");
+}
+
 #[test]
 fn inline_set_out_of_range_traps() {
     let (code, _, err) = run("set-oob", "fn f(xs: List[Int], i: Int) -> List[Int] {\n    var ys = xs\n    ys.set(i, 1)\n    ys\n}\npub fn main() {\n    let _x = f([1, 2, 3], 3)\n}\n");

@@ -7,6 +7,7 @@ use pkg.diag
 use pkg.interp
 use pkg.sir
 use pkg.tyctx
+use pkg.types
 /// Steps one `comptime` expression may take.
 pub const FUEL=100000000
 /// The bytes of text all `comptime` values of a program may have together: they are in the program, and the compiler writes them one by one.
@@ -25,6 +26,109 @@ _=>none
 }
 fn contains_text(s:Str,part:Str)->Bool{
 s.contains(part)
+}
+// Steps the initialiser of a list constant may take here, all of them together, and the elements a list that is computed may have (one that is
+// written out has as many as the program wrote).
+const LIST_FUEL=200000
+const LIST_TOTAL=2000000
+const LIST_COMPUTED=4096
+fn scalar_list(t:types.Ty)->Bool{
+match t{
+TBuiltin(b,a)=>b==types.BuiltinTy.List and a.len()==1 and match a[0]{
+TInt(_)|TFloat(_)|TBool|TChar=>true
+_=>false
+}
+_=>false
+}
+}
+// The elements of the list that `f` writes out, when they are all constants and it does nothing else.
+fn written_list(f:sir.Func)->Opt[List[sir.Const]]{
+if f.blocks.len()!=1{
+return none
+}
+let r=match f.blocks[0].term{
+some(TReturn(r))=>r
+_=>return none
+}
+var out:List[sir.Const]=[]
+for v in f.blocks[0].insts{
+match f.values[v].def{
+DInst(IConst(_))=>{}
+DInst(IBuiltin("list",_))=>{
+if v!=r{
+return none
+}
+}
+_=>return none
+}
+}
+match f.values[r].def{
+DInst(IBuiltin(_,xs))=>{
+for x in xs{
+match f.values[x].def{
+DInst(IConst(c))=>out.push(c)
+_=>return none
+}
+}
+some(out)
+}
+_=>none
+}
+}
+/// The constants (functions of no arguments, `consts`) that are lists of numbers, booleans or characters become static data: each is computed here, once, and
+/// a read of it is the immortal list instead of a call that builds a new one. One that traps, takes too many steps or computes more than `LIST_COMPUTED`
+/// elements stays a call.
+pub fn static_lists(funcs:List[sir.Func],cx:tyctx.Cx,consts:List[Int])->List[sir.Func]{
+var values:Map[Int,sir.Const]=Map.new()
+var todo:List[Int]=[]
+for c in consts{
+if not scalar_list(funcs[c].ret){
+continue
+}
+match written_list(funcs[c]){
+some(xs)=>{
+if not xs.is_empty(){
+values.insert(c,sir.Const.KList(xs))
+}
+}
+none=>todo.push(c)
+}
+}
+if not todo.is_empty(){
+var it=interp.new_interp(funcs,cx)
+it.max_depth=100
+var left=LIST_TOTAL
+for c in todo{
+it.fuel=min(left,LIST_FUEL)
+let before=it.fuel
+let r=it.call(c,own[])
+left-=before-it.fuel
+match r{
+ok(RList(xs))=>{
+if not xs.is_empty()and xs.len()<=LIST_COMPUTED{
+values.insert(c,sir.Const.KList(xs.map(|x|constant(x).unwrap_or(sir.Const.KUnit))))
+}
+}
+_=>{}
+}
+}
+}
+if values.is_empty(){
+return funcs
+}
+var out=with_values(funcs,values)
+for c in consts{
+match values.get(c){
+some(k)=>{
+var f=sir.new_func(funcs[c].name,[],funcs[c].ret,[])
+let v=f.push(0,sir.Inst.IConst(k),funcs[c].ret)
+f.blocks[0].term=some(sir.Term.TReturn(v))
+out.set(c,f)
+}
+none=>{}
+}
+}
+out
 }
 /// Evaluate every `comptime` expression of the program and replace its call by the value. The
 /// `comptimes` are (function, start, end) as lowering recorded them; the errors are diagnostics at the
@@ -70,6 +174,10 @@ errors.push(diag.error("E0444",c.1,c.2,"`comptime` evaluation failed: {why}"))
 if not errors.is_empty(){
 return err(errors)
 }
+ok(with_values(funcs,values))
+}
+// The functions with every call of a function in `values` (it has no arguments) replaced by its value.
+fn with_values(funcs:List[sir.Func],values:Map[Int,sir.Const])->List[sir.Func]{
 var out:List[sir.Func]=[]
 for f in funcs{
 var changed=false
@@ -105,5 +213,5 @@ out.push(g)
 out.push(f)
 }
 }
-ok(out)
+out
 }
