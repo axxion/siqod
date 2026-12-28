@@ -250,7 +250,8 @@ print("after {m.u8(40000).unwrap_or(-1)} {m.len()}")
 "#;
     std::fs::write(dir.join("cut.sq"), src).unwrap();
     let elf = dir.join("cut.elf");
-    let o = common::siq_in(&dir, &["build", "cut.sq", "--target", "linux", "-o", &elf.to_string_lossy()]);
+    let target = if cfg!(windows) { "linux" } else { common::host_target() };
+    let o = common::siq_in(&dir, &["build", "cut.sq", "--target", target, "-o", &elf.to_string_lossy()]);
     assert_eq!(o.status, 0, "{}", o.stderr);
     let script = |elf: &str, out: &str| {
         format!(

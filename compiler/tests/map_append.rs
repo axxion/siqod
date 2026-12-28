@@ -1,7 +1,7 @@
 //! `m[k] += x` of a list or a text appends to the value in place: linear, and a value or a map that another name holds is
 //! unchanged.
 
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

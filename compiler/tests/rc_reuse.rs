@@ -1,7 +1,7 @@
 //! 9.152: Perceus match-cell reuse, reuse specialization, and drop specialization.
 //! Every program is checked natively with `--check-leaks`, on the interpreter, and on `--always-copy`.
 
-#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
 mod common;
 

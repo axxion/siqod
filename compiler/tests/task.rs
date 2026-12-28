@@ -211,9 +211,13 @@ fn idle_timers_cost_nothing_per_scheduling_turn_natively() {
 
 /// 9.58, x86-64 Linux (epoll; elsewhere the system's `poll` is linear in the sockets): 2,000 idle connections, each with a task waiting with a
 /// time limit, slow the round trips of one busy connection by at most a factor of four against 100 (polling every socket made it 40).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn idle_sockets_cost_nothing_per_scheduling_turn_on_linux() {
+    if !cfg!(target_arch = "x86_64") {
+        eprintln!("skipped: the runtime waits with epoll on x86-64 only, here each turn polls every socket");
+        return;
+    }
     let exe = common::build_exe("idle_conns", include_str!("../../bench/tasks/idle.sq"), &[]).unwrap_or_else(|e| panic!("{e}"));
     let best = |n: usize| (0..3).map(|_| idle_rate(&exe, "conns", n, 3000)).fold(0.0, f64::max);
     let (few, many) = (best(100), best(2000));

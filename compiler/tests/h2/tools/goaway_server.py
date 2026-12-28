@@ -19,6 +19,9 @@ from golden_codec import Decoder, Encoder  # noqa: E402
 PREFACE = b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'
 lock = threading.Lock()
 done = threading.Event()
+# Set once the end of the tunnel on connection 6 is in the log. The client does not wait for the server's end of it (`H2Tunnel.end`: the stream is no longer
+# read), so its next request on connection 2 may come first: its line waits for this one.
+tunnel_over = threading.Event()
 
 
 def say(text):
@@ -85,8 +88,8 @@ class Conn:
                     if payload:
                         self.s.sendall(frame(0, 0, sid, payload))
                     if flags & 1:
-                        # Said before the end goes out: the client that has read the end knows the line is printed.
                         say(f'connection {self.n}: tunnel ended')
+                        tunnel_over.set()
                         self.s.sendall(frame(0, 1, sid, b''))
                         tunnel = 0
                     continue
@@ -122,6 +125,8 @@ class Conn:
                     order.remove(i)
                     del reqs[i]
                     path = f[':path']
+                    if path == '/h':
+                        tunnel_over.wait(15)
                     say(f'connection {self.n}: {f[":method"]} {path}' + (f' ({size} bytes)' if f[':method'] == 'POST' else ''))
                     count += 1
                     if self.n == 5:

@@ -675,6 +675,7 @@ fn the_main_task_stays_on_its_thread_on_a_pool() {
         ("extern \"c\" {\n    fn pthread_self() -> I64\n}\n", "unsafe { pthread_self().to[Int]() }", "!io !async !ffi !unsafe")
     } else {
         // Linux: the runtime reads a file by its size (zero for `/proc`), and a program that links C (`gettid`) runs on one thread: no way to ask.
+        eprintln!("skipped: a program on Linux cannot ask for its thread");
         return;
     };
     let src = format!(

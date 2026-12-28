@@ -246,7 +246,11 @@ fn without_times(s: &str) -> String {
 
 /// A test run as it is recorded: `shown`, without the times.
 fn shown_test(o: &Out, dir: &Path) -> String {
-    without_times(&shown_in(o, dir))
+    // `note: test ... is still running after 10 s` on standard error is a time as well: a slow machine prints it, a fast one does not.
+    let kept = |l: &&str| !(l.starts_with("note: test \"") && l.contains(" is still running after "));
+    let err: String = o.stderr.split_inclusive('\n').filter(kept).collect();
+    let o = Out { status: o.status, stdout: o.stdout.clone(), stderr: err };
+    without_times(&shown_in(&o, dir))
 }
 
 /// `test std.net std.regex`: the tests inside library modules, which reach their private functions; a program

@@ -145,7 +145,7 @@ fn an_effect_anywhere_in_the_shapes_of_the_optional_passes_stays_where_it_is() {
     assert!(ran.iter().filter(|r| r.0 == 101).count() > 5);
 }
 
-#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn the_same_holds_for_the_compiled_programs() {
     // Every shape with a print, a call and a trap in each place, all optional passes at once.

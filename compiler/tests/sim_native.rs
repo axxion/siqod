@@ -536,6 +536,7 @@ fn steps_overlap_again_after_a_contained_trap() {
         if native && !cfg!(target_arch = "x86_64") {
             // `task.supervise` in a native program is `--contain-traps`, which is x86-64 only.
             assert!(o.status == 2 && o.stderr.contains("E0526"), "{}\n{}", o.stdout, o.stderr);
+            eprintln!("skipped the native half: `--contain-traps` is x86-64 only");
             return;
         }
         assert!(o.status != 0 && o.stdout.contains("right: 40"), "native={native}\n{}{}", o.stdout, o.stderr);
@@ -738,11 +739,21 @@ fn the_report_of_the_trace_is_the_same_natively_and_in_wasm() {
 /// in which a `Shared` was taken while another was held is run again by the interpreter.
 #[test]
 fn locks_in_opposite_orders_fail_natively_too() {
+    let mut src = std::fs::read_to_string(sim_dir().join("lock_order.sq")).unwrap().replace("\r\n", "\n");
+    if !cfg!(target_arch = "x86_64") {
+        // `task.supervise` in a native program is `--contain-traps`, which is x86-64 only: a file with it does not build here (E0526).
+        eprintln!("skipped the test with a supervisor: `--contain-traps` is x86-64 only");
+        let at = src.find("test \"a supervisor does not keep the report\"").unwrap();
+        let end = at + src[at..].find("\n}\n").unwrap() + 3;
+        src.replace_range(at..end, "");
+        assert!(!src.contains("task.supervise"));
+    }
+    let dir = common::program("lock_order.sq", &src);
     // The verdict of each test (its name, whether it passed) and the first line of what it failed with.
     let verdicts = |args: &[&str]| {
         let mut all = vec!["test", "lock_order.sq", "--sim", "--seed", "1"];
         all.extend(args);
-        let o = siq_in(&sim_dir(), &all);
+        let o = siq_in(&dir, &all);
         let v: Vec<String> = o
             .stdout
             .lines()
@@ -758,6 +769,7 @@ fn locks_in_opposite_orders_fail_natively_too() {
         assert_eq!(native, interp, "{race:?}");
         assert!(native.iter().any(|l| l.contains("\"inversion between two tasks\": lock order:")), "{native:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A simulated test that reaches a program, a signal or a device ends with the same words on the interpreter, natively and in wasm. `std.proc` answered `Unsupported` in the interpreter (which has

@@ -666,6 +666,9 @@ mod live {
 #[cfg(any(windows, unix))]
 #[test]
 fn a_dll_is_loaded_called_unloaded_and_loaded_again_by_a_c_caller() {
+    if common::no_library_here() {
+        return;
+    }
     use live::*;
     let (dir, dll) = build("dll-load");
     let lib = Lib::open(&dll);
@@ -700,6 +703,9 @@ fn a_dll_is_loaded_called_unloaded_and_loaded_again_by_a_c_caller() {
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 #[test]
 fn a_trap_in_a_call_does_not_end_the_host() {
+    if common::no_library_here() {
+        return;
+    }
     use live::*;
     let (dir, dll) = build("dll-trap");
     let lib = Lib::open(&dll);
@@ -731,6 +737,9 @@ fn a_trap_in_a_call_does_not_end_the_host() {
 #[cfg(any(windows, unix))]
 #[test]
 fn calls_from_several_threads_are_taken_one_at_a_time() {
+    if common::no_library_here() {
+        return;
+    }
     use live::*;
     let (dir, dll) = build("dll-threads");
     let lib = std::sync::Arc::new(Lib::open(&dll));
@@ -765,6 +774,9 @@ fn calls_from_several_threads_are_taken_one_at_a_time() {
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 #[test]
 fn unloading_gives_the_memory_back() {
+    if common::no_library_here() {
+        return;
+    }
     use live::*;
     let (dir, dll) = build("dll-memory");
     let working_set = || -> usize {
@@ -826,6 +838,9 @@ fn unloading_gives_the_memory_back() {
 #[cfg(any(windows, unix))]
 #[test]
 fn a_siqod_program_opens_the_library_and_calls_it_through_function_pointers() {
+    if common::no_library_here() {
+        return;
+    }
     let (dir, dll) = live::build("dll-host");
     let exe = dir.join("host.exe");
     let o = common::siq_in(&dir, &["build", &common::root().join("compiler/tests/dll/host.sq").to_string_lossy(), "-o", &exe.to_string_lossy()]);

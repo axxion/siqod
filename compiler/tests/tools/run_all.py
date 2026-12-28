@@ -132,7 +132,7 @@ def run_one(name, exe, extra, limit, log_name=None):
     """Runs one binary to its log: `(name, seconds, passed, failed, ignored, what went wrong or None, what was left out)`."""
     log = LOGS / ((log_name or name) + ".log")
     env = dict(os.environ, CARGO_MANIFEST_DIR=str(COMPILER))
-    # A program a test starts takes longer beside other binaries: the tests' limit for one (600 s by default) is tripled.
+    # Less than `--timeout`, so that a program that hangs fails its test with a message and does not end the whole binary.
     env.setdefault("SIQ_TEST_LIMIT", "1800")
     start = time.monotonic()
     with open(log, "wb") as out:

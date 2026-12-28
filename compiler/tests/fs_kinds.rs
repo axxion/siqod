@@ -143,7 +143,7 @@ fn sh(script: &str) -> bool {
 
 /// What the kernel says to a full disk, a second mount, a read-only mount and too many open files (needs the right to `mount`; the volumes are
 /// the temporary file systems of the test and are unmounted at the end).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn a_full_disk_a_second_mount_a_read_only_mount_and_too_many_files() {
     let pkg = package("fsk-linux");

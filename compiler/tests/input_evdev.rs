@@ -6,7 +6,7 @@
 
 mod common;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn a_virtual_pad_is_found_read_remapped_and_removed() {
     let src = std::fs::read_to_string(common::root().join("compiler/tests/input_evdev/uinput.sq")).unwrap().replace("\r\n", "\n");
@@ -17,6 +17,13 @@ fn a_virtual_pad_is_found_read_remapped_and_removed() {
     assert_eq!(o.status, 0, "{}", o.stderr);
     let ran = common::run_exe(&exe, &[]);
     let out = common::text(&ran.stdout);
+    // A kernel can have uinput and no evdev (`CONFIG_INPUT_EVDEV`): the pad is made and never gets an `eventN` node. The kernel lists its input handlers.
+    let handlers = std::fs::read_to_string("/proc/bus/input/handlers").unwrap_or_default();
+    if !handlers.is_empty() && !handlers.contains("Name=evdev") && out.contains("found false") {
+        eprintln!("skipped: this kernel has no evdev, a virtual pad gets no node in /dev/input");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()), "{out}");
     if !out.starts_with("skipped:") {
         assert_eq!(out, want);
@@ -25,7 +32,7 @@ fn a_virtual_pad_is_found_read_remapped_and_removed() {
 }
 
 /// The backend polls with or without nodes: nothing to find is no pad and no error, on any Linux.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn polling_without_a_pad_finds_none() {
     let src = "use std.input\nuse std.input_evdev\n\nfn main() !ui {\n    var pads = input.pads()\n    var ev = input_evdev.open()\n    for _n in 0..5 {\n        input_evdev.poll(mut ev, mut pads)\n    }\n    print(pads.connected() <= 4)\n    input_evdev.close(mut ev)\n}\n";

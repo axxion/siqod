@@ -17,7 +17,15 @@ fn lf(s: &str) -> String {
 
 fn exe() -> PathBuf {
     static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    EXE.get_or_init(|| common::build_exe("std_limits", &lf(SRC), &[]).unwrap_or_else(|e| panic!("{e}"))).clone()
+    // In a directory of the whole run: the test that asks first may end first, and its own scratch directory goes with it.
+    EXE.get_or_init(|| {
+        let dir = common::scratch_shared("std-limits");
+        std::fs::write(dir.join("std_limits.sq"), lf(SRC)).unwrap();
+        let o = common::siq_in(&dir, &["build", "std_limits.sq", "-o", "std_limits.exe"]);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        dir.join("std_limits.exe")
+    })
+    .clone()
 }
 
 enum Want {

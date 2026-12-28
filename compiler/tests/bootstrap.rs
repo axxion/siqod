@@ -19,8 +19,33 @@ fn selfhost() -> PathBuf {
     common::root().join("selfhost")
 }
 
+/// A turn to build the compiler, given back when dropped. A build takes 1.8 GB, and with more of them at once than fit in the memory the
+/// machine swaps (an hour in place of twenty minutes, on one of 6 GB). Linux tells its memory; elsewhere all run at once.
+struct Turn;
+static FREE: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> = std::sync::OnceLock::new();
+
+fn turn() -> Turn {
+    let (free, given) = FREE.get_or_init(|| {
+        let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let kb = info.lines().find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix(" kB")?.parse::<usize>().ok());
+        (std::sync::Mutex::new(kb.map_or(8, |kb| (kb / 2_000_000).max(1))), std::sync::Condvar::new())
+    });
+    let mut n = given.wait_while(free.lock().unwrap(), |n| *n == 0).unwrap();
+    *n -= 1;
+    Turn
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let (free, given) = FREE.get().unwrap();
+        *free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        given.notify_one();
+    }
+}
+
 /// `compiler build selfhost -o OUT --target TARGET`.
 fn compile_selfhost(compiler: &Path, target: &str, out: &Path) {
+    let _turn = turn();
     let run = Command::new(compiler).arg("build").arg(selfhost()).arg("-o").arg(out).arg("--target").arg(target).output().unwrap();
     let text = common::text(&run.stdout) + &common::text(&run.stderr);
     assert!(run.status.success() && text.lines().any(|l| l.starts_with("wrote ")), "{} failed on the selfhost package for {target}:\n{text}", compiler.display());
@@ -75,7 +100,10 @@ fn the_bootstrap_script_builds_siq_from_a_seed() {
         c.arg(root.join("bootstrap/bootstrap.sh"));
         c
     };
-    let out = cmd.env("SIQ_SEED", common::siq()).env("SIQ_INSTALL", &install).output().unwrap();
+    let siq = common::siq();
+    let turn = turn();
+    let out = cmd.env("SIQ_SEED", siq).env("SIQ_INSTALL", &install).output().unwrap();
+    drop(turn);
     let text = common::text(&out.stdout) + &common::text(&out.stderr);
     assert!(out.status.success(), "{text}");
     assert!(text.contains("stage 2 = stage 3"), "{text}");

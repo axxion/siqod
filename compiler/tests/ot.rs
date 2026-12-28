@@ -40,9 +40,17 @@ fn expected() -> String {
 }
 
 /// The guard for growth of a native image, in KB. A Mach-O image pads each segment to the 16 KB page of arm64 macOS (the other targets pad to 512 bytes or 4 KB), so the
-/// difference of two images there is the growth rounded up to a page: one page more is allowed, which is the 66,048 and 33,024 bytes a Mac measured against 61,952 and 23,552.
+/// difference of two images there is the growth rounded up to a page: one page more is allowed, which is the 66,048 and 33,024 bytes a Mac measured against 61,952 and 23,552. The
+/// instructions of AArch64 are 4 bytes each and the same code is a tenth larger than on x86-64 (67,872 bytes were measured on Linux): 4 KB more there.
 fn limit(kb: i64) -> i64 {
-    kb * 1024 + if cfg!(target_os = "macos") { 16 * 1024 } else { 0 }
+    let more = if cfg!(target_os = "macos") {
+        16
+    } else if cfg!(target_arch = "aarch64") {
+        4
+    } else {
+        0
+    };
+    (kb + more) * 1024
 }
 
 #[test]

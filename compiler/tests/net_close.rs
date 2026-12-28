@@ -4,7 +4,7 @@
 mod common;
 
 /// Builds the program `name` of `tests/net_close` and runs it `runs` times: every run ends by itself and says `ok`.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 fn ends_well(name: &str, runs: usize) {
     use std::process::Command;
     let dir = common::scratch(name);
@@ -21,7 +21,7 @@ fn ends_well(name: &str, runs: usize) {
 }
 
 /// A copy of a closed socket answers as closed and a second close does not close the socket that got its number.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 #[test]
 fn a_closed_copy_does_not_touch_a_newer_socket() {
     ends_well("reuse", 3);
@@ -29,7 +29,7 @@ fn a_closed_copy_does_not_touch_a_newer_socket() {
 
 /// A socket closed from a job on another thread while the only other thread waits for it in a poll: the close waits
 /// for the poll and the waiter gets a closed error.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 #[test]
 fn a_socket_closed_from_a_job_ends_the_wait_of_the_other_thread() {
     ends_well("threadclose", 2);
@@ -41,7 +41,7 @@ fn a_socket_its_task_closes_is_not_in_a_wait_of_another_thread() {
     ends_well("owner", 8);
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 #[test]
 fn tasks_end_when_other_tasks_close_their_sockets() {
     ends_well("cross", 5);

@@ -262,7 +262,15 @@ fn node_to_ours(k: &Kit, node: &str, groups: &str, mode: &str) -> (String, Strin
     let port = ours.line("port ").trim_start_matches("port ").to_string();
     let theirs = common::output_within(Command::new(node).current_dir(&k.dir).args(["tls_interop_node.js", "client", &port, &cert.to_string_lossy(), groups])).unwrap();
     // node names the groups its own way (`X25519`, `prime256v1`): compared in lower case, with the name of the standard
-    (ours.rest(), text(&theirs.stdout).to_lowercase().replace("prime256v1", "secp256r1"))
+    let mut said = text(&theirs.stdout).to_lowercase().replace("prime256v1", "secp256r1");
+    let ours = ours.rest();
+    // Some versions of node (22) have no name for a group that is no Diffie-Hellman group (`getEphemeralKeyInfo` gives an empty object) and the program prints
+    // `group ?`. The handshake ended and data came over it, so node has the keys of the group our server names; it is one node was allowed to use.
+    if said.contains("group ?") && said.contains("data hi") && ours.contains("group X25519MLKEM768 ") && groups.contains("X25519MLKEM768") {
+        eprintln!("this node does not name the hybrid group: taken from the server ({groups}, {mode})");
+        said = said.replace("group ?", "group x25519mlkem768");
+    }
+    (ours, said)
 }
 
 #[test]

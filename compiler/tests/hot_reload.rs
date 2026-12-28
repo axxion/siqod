@@ -120,6 +120,7 @@ fn run_watch_checks_its_options() {
 fn the_window_demo_reloads_its_files() {
     // Windows, and the Mac when asked for (`SIQ_WINDOW_TESTS=1`: the window is hidden, but it belongs to the logged-in session; with none the program says `no window`).
     if !cfg!(windows) && !(cfg!(target_os = "macos") && std::env::var("SIQ_WINDOW_TESTS").is_ok_and(|v| v == "1")) {
+        eprintln!("skipped: the demo with a window is run on Windows, and on macOS with SIQ_WINDOW_TESTS=1");
         return;
     }
     let dir = demo("hotreload-window");
