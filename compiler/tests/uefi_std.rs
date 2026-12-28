@@ -1824,6 +1824,19 @@ fn a_frame_larger_than_the_stack_that_is_left_traps_before_it_is_taken() {
     traps(&program("uefi.set_stack_limit(uefi.stack_pointer()-200000)\nio.print(\"{wide(n+1)>0}\")\n"), "true\nnow one\n");
 }
 
+/// The C memory of a struct that a call passes by value or gets back has the check of a frame, also when it is larger than what is left, and one that fits runs.
+#[test]
+fn a_struct_larger_than_the_stack_that_is_left_traps_before_the_call() {
+    let head = "use std.uefi\nuse std.x86\n@layout(c)\nstruct Big {\na: Array[U64, 1300]\n}\nextern \"c\" {\n@fnptr\nfn give(f: Ptr[U8], s: Big) -> U64\n@fnptr\nfn get(f: Ptr[U8]) -> Big\n}\n@naked\nfn same() !ring0 !unsafe !noalloc !nopanic {\nunsafe {\nasm(\"mov rax, rcx; ret\")\n}\n}\n";
+    commit_stack();
+    for call in ["give(Ptr.from_addr(x86.fn_addr(same)), Big { a: Array.fill(7) }) > 0", "get(Ptr.from_addr(x86.fn_addr(same))).a[0] >= 0"] {
+        let src = format!("{head}fn once() -> Bool !ring0 !unsafe !ffi {{\nunsafe {{ {call} }}\n}}\nfn main() !ring0 !unsafe !ffi {{\nuefi.set_stack_limit(uefi.stack_pointer() - 60000)\nio.print(\"{{unsafe {{ once() }}}}\")\nuefi.set_stack_limit(uefi.stack_pointer() - 6000)\nio.print(\"{{unsafe {{ once() }}}}\")\n}}\n");
+        let run = boot_with(&src, Setup::new());
+        assert_eq!((run.status, run.out.as_str()), (ERROR_BIT | 101, "true\n"), "{call}: {}", run.err);
+        assert!(run.err.starts_with("error: stack overflow: recursion too deep for the firmware's stack\n") && run.err.contains("  in main at t.sq:"), "{call}: {:?}", run.err);
+    }
+}
+
 /// A pattern of bytes of `n` that is not periodic in a small number (the sum and the bytes tell a wrong offset or length).
 fn pattern(n: usize, mul: usize, add: usize) -> Vec<u8> {
     (0..n).map(|i| ((i * mul + add + i / 251) % 256) as u8).collect()

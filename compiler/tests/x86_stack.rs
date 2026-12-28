@@ -43,7 +43,7 @@ fn run_qemu(image: &Path) -> Option<String> {
 
 struct Case {
     name: &'static str,
-    /// 0 the interrupted stack, 6 an interrupt stack below the image's own, 7 one above it; its bytes.
+    /// 0 the interrupted stack, 6 an interrupt stack below the image's own, 7 one above it, 1 one that begins where the interrupted code's stack pointer is; its bytes.
     area: u64,
     size: u64,
     depth: u64,
@@ -76,6 +76,11 @@ fn a_handler_that_goes_too_deep_traps_on_every_stack_under_qemu() {
         case("32 KiB above, said", 7, 32768, 500, "down", "x86.set_interrupt_stack(32768)", Some(OWN)),
         case("32 KiB below, two large frames", 6, 32768, 1, "wide", "x86.set_interrupt_stack(32768)", Some(OWN)),
         case("32 KiB below, large frames without end", 6, 32768, endless, "wide", "x86.set_interrupt_stack(32768)", None),
+        // An interrupt stack is one wherever it begins.
+        case("a page from the stack pointer on", 1, 4096, 20, "down", "", Some(OWN)),
+        case("a page from the stack pointer on, without end", 1, 4096, endless, "down", "", None),
+        case("32 KiB from the stack pointer on, not said", 1, 32768, 500, "down", "", None),
+        case("32 KiB from the stack pointer on, said", 1, 32768, 500, "down", "x86.set_interrupt_stack(32768)", Some(OWN)),
         // Off is off in the handler too; a size no stack has turns the check off for the handler only.
         case("the check off", 6, 4096, 20, "down", "x86.set_stack_limit(0)", Some(OFF)),
         case("the check off for handlers", 6, 4096, 20, "down", "x86.set_interrupt_stack(0xFFFFFFFFFFFFFFFF)", Some("handled true limit back true same inside false off inside true\n")),
@@ -117,7 +122,7 @@ fn a_handler_that_goes_too_deep_traps_on_every_stack_under_qemu() {
         let text = from.split(&format!("image {}\n", k + 1)).next().unwrap();
         let text = text.trim_end_matches("all done\nqemu-exit: 43\n");
         let below = match c.area {
-            0 => "",
+            0 | 1 => "",
             6 => "stack below the image's true\n",
             _ => "stack below the image's false\n",
         };

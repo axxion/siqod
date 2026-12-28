@@ -55,6 +55,8 @@ const SCRATCH=11
 // The smallest page of the systems, and how many a prologue touches without a loop (`probe_stack`).
 const PAGE=4096
 const PROBES=8
+// An x86-64 image without an operating system: how many drop functions, which do not check the stack, may call each other (at most 40 bytes each, in `runtime.STACK_ROOM`).
+const DROP_CALLS=64
 const MIN_INT=-9223372036854775807-1
 // The one quiet NaN a program can read out of a float (7.1): `Float.bits` and the stores of a `Buf` give these patterns.
 const CANON_NAN=9221120237041090560
@@ -2901,10 +2903,22 @@ self.tr_funcs.push((f.name,self.frame+8*pushed,0,0))
 // the page under it is touched, and a frame that steps over that page is an access violation on Windows (9.354) and reaches the memory of another
 // thread past `runtime.GUARD` elsewhere. Only the scratch register is written, no argument is in it.
 fn probe_stack(mut self,frame:Int){
-let least=if self.target==TARGET_WINDOWS{PAGE-8}else{runtime.GUARD/2}
-if frame<least or is_freestanding(self.target){
+if frame<self.probe_from()or is_freestanding(self.target){
 return
 }
+self.touch_pages(frame,SCRATCH)
+}
+// The smallest frame that is touched. On Windows the first access below the last page that is ready must be to the page next to it: 512 bytes are for what the body takes on top
+// without a look (`save_live`, a row of a few words).
+fn probe_from(self)->Int{
+if self.target==TARGET_WINDOWS{
+PAGE-512
+}else{
+runtime.GUARD/2
+}
+}
+// Touch each page of the `frame` bytes below the stack pointer, from the top down; `r` is a register that holds nothing.
+fn touch_pages(mut self,frame:Int,r:Int){
 let pages=frame/PAGE
 if pages<=PROBES{
 for k in 1..=pages{
@@ -2913,40 +2927,55 @@ self.a.alu_mi(x64.ALU_CMP,x64.Size.B64,x64.mem_base(RSP,-PAGE*k),0)
 }else{
 // (a loop, as Windows describes at most 255 bytes of a prologue)
 let again=self.a.new_label()
-self.a.mov_ri(SCRATCH,-PAGE)
+self.a.mov_ri(r,-PAGE)
 self.a.bind(again)
-self.a.alu_rm(x64.ALU_CMP,x64.Size.B64,SCRATCH,x64.mem_indexed(RSP,SCRATCH,1,0))
-self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,SCRATCH,PAGE)
-self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,SCRATCH,-PAGE*pages)
+self.a.alu_rm(x64.ALU_CMP,x64.Size.B64,r,x64.mem_indexed(RSP,r,1,0))
+self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,r,PAGE)
+self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,r,-PAGE*pages)
 self.a.jcc(x64.CC_GE,again)
 }
 self.a.alu_mi(x64.ALU_CMP,x64.Size.B64,x64.mem_base(RSP,-frame),0)
 }
-// The most bytes of arguments a call of the function puts on the stack (`push_stack_args`), rounded up: none for the calls whose arguments fit in the registers.
-fn outgoing(self)->Int{
-var most=0
-for b in self.order{
-for v in self.f.blocks[b].insts{
-match self.f.values[v].def{
-DInst(ICall(_,args))=>{
-if args.len()>6 and args.len()>most{
-most=args.len()
+// Take `bytes` more of the stack below the frame of the function being emitted: the arguments and the results of a call, a row that waits. The prologue does not know them, so the
+// area has the checks of a frame: compared with the limit before the stack pointer moves (an x86-64 image without an operating system; an area of at most `runtime.SMALL_FRAME`
+// has the room below the limit), touched page by page where there is a guard page. `above`: the bytes the body took already. `r` is a register that holds nothing.
+// Every area whose size comes from the program is taken here.
+fn take_stack(mut self,bytes:Int,above:Int,r:Int){
+if bytes<=0{
+return
 }
-}
-// (the closure's own pointer may be one more)
-DInst(ICallIndirect(_,args))=>{
-if args.len()>5 and args.len()+1>most{
-most=args.len()+1
-}
-}
-_=>{}
-}
-}
-}
-if most==0{
-0
+if bare_x86(self.target)and bytes>runtime.SMALL_FRAME{
+let over=self.a.new_label()
+let fits=self.a.new_label()
+self.a.mov_rr(B64,r,RSP)
+self.a.alu_ri(x64.ALU_SUB,B64,r,bytes)
+self.a.jcc(x64.CC_B,over)
+self.a.alu_rm(x64.ALU_CMP,B64,r,x64.mem_data(runtime.D_STACK_LIMIT))
+self.a.jcc(x64.CC_AE,fits)
+self.a.bind(over)
+if above>0{
+self.a.lea(SCRATCH,x64.mem_base(RSP,above))
+self.a.call(self.rt.overflow_big)
 }else{
-8*most+16
+self.a.call(self.rt.overflow)
+}
+self.a.bind(fits)
+}
+self.guard_covers(self.frame+above+bytes)
+let least=self.probe_from()
+if self.frame+above+bytes>=least and not is_freestanding(self.target){
+if self.frame+above<least{
+// (nothing touched the end of a frame that is smaller)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RSP,0),0)
+}
+self.touch_pages(bytes,r)
+}
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,bytes)
+}
+// The guard under the stack of a `freestanding-riscv64` image catches what grows into it, not what steps over it.
+fn guard_covers(mut self,bytes:Int){
+if self.target==TARGET_FREESTANDING_RISCV64 and bytes>=runtime.RV_GUARD-4096{
+self.rc_errs.push("error[E0481]: `{self.f.name}` needs a stack frame of {bytes} bytes, more than the guard under the stack of a `freestanding-riscv64` image covers")
 }
 }
 // The out-of-line report of a stack overflow in the prologue (after the function's code): `frame` is the frame that was not taken, or -1 when it was.
@@ -3004,9 +3033,9 @@ frame+=8
 }
 // An x86-64 image without an operating system has no guard page under its stack: a function compares its frame with the limit in `runtime.D_STACK_LIMIT` (the entry sets it;
 // `std.uefi` and `std.x86` may move it) and traps instead of writing over what is below. A small frame is taken first, as `runtime.STACK_ROOM` has room for it, and a function that
-// calls nothing needs no check for one; a large frame, or one of a function that passes many arguments on the stack, is compared before the stack pointer moves, so that neither
-// the function nor an interrupt writes there.
-let need=if bare_x86(self.target){frame+self.outgoing()}else{0}
+// calls nothing needs no check for one; a large frame is compared before the stack pointer moves, so that neither the function nor an interrupt writes there. What the body takes
+// below its frame is compared where it is taken (`take_stack`).
+let need=if bare_x86(self.target){frame}else{0}
 if need>runtime.SMALL_FRAME{
 let over=self.stack_trap(frame)
 self.a.mov_rr(x64.Size.B64,SCRATCH,RSP)
@@ -3017,10 +3046,7 @@ self.a.alu_rm(x64.ALU_CMP,x64.Size.B64,SCRATCH,x64.mem_data(runtime.D_STACK_LIMI
 self.a.jcc(x64.CC_B,over)
 }
 if frame>0{
-// (the guard under the stack of a `freestanding-riscv64` image catches what grows into it, not what steps over it)
-if self.target==TARGET_FREESTANDING_RISCV64 and frame>=runtime.RV_GUARD-4096{
-self.rc_errs.push("error[E0481]: `{self.f.name}` needs a stack frame of {frame} bytes, more than the guard under the stack of a `freestanding-riscv64` image covers")
-}
+self.guard_covers(frame)
 self.probe_stack(frame)
 self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,RSP,frame)
 if self.frameless and not arm{
@@ -5026,9 +5052,7 @@ none=>{}
 // the reserved part. Returns the area's size.
 fn push_stack_args(mut self,reserved:Int,stack:List[Int],named:List[Bool])->Int{
 let frame=(reserved+8*stack.len()+15)&-16
-if frame>0{
-self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,RSP,frame)
-}
+self.take_stack(frame,0,SCRATCH)
 for i in 0..stack.len(){
 let at=x64.mem_base(RSP,reserved+8*i)
 if self.is_float(stack[i]){
@@ -7296,7 +7320,8 @@ if e.0==t{
 return e.1
 }
 }
-let found=rc.cyclic(self.cx,t)
+// (types nested deeper than the room below the limit of a checked stack has calls for are dropped by the list too)
+let found=rc.cyclic(self.cx,t)or(bare_x86(self.target)and rc.owns_many(self.cx,t,DROP_CALLS))
 self.cyc_of.push((t,found))
 found
 }
@@ -11676,7 +11701,7 @@ self.a.jmp(back)
 return
 }
 let size=32+8*fw+(if fw%2==1{8}else{0})
-self.a.alu_ri(x64.ALU_SUB,B64,RSP,size)
+self.take_stack(size,kept,SCRATCH)
 var from_row=false
 match self.f.values[e].def{
 DInst(IBuiltin(_,_))=>from_row=true
@@ -12428,19 +12453,37 @@ self.a.lea(7,x64.mem_base(5,at))
 if n==2 and has_code{
 self.a.load(B64,6,x64.mem_base(5,120))
 }
-// The limit of the stack check is that of the interrupted code's stack. When the processor changed stacks (an entry of the interrupt stack table, or the one of ring 0
-// for code of another ring: the `rsp` it pushed is not where the frame ends) the handler's own begins here and has the size the program gave (`x86.set_interrupt_stack`): the
-// limit is its low end while the handler runs. A check that is off (0) stays off, and a size that reaches below address 0 turns it off for the handler. rbx keeps the old limit.
+// The limit of the stack check is that of the interrupted code's stack. When the processor changed stacks the handler's own begins here and has the size the program gave
+// (`x86.set_interrupt_stack`): the limit is its low end while the handler runs. A check that is off (0) stays off, and a size that reaches below address 0 turns it off for the
+// handler. rbx keeps the old limit. The processor changes stacks for code of another ring (the `cs` it pushed says so) and for a gate that names an entry of the interrupt
+// stack table. The `rsp` it pushed is then as a rule not where the frame ends, which is quick to see; where it is, the new stack begins where the old one was, and the gate of
+// the vector is read.
 let kept=self.a.new_label()
+let fresh=self.a.new_label()
 self.a.load(B64,RBX,x64.mem_data(runtime.D_STACK_LIMIT))
 self.a.test_rr(B64,RBX,RBX)
 self.a.jcc(x64.CC_E,kept)
 self.a.lea(RCX,x64.mem_base(5,at+40))
+self.a.load(B64,RAX,x64.mem_base(5,at+8))
+self.a.alu_ri(x64.ALU_AND,B64,RAX,3)
+self.a.jcc(x64.CC_NE,fresh)
 self.a.load(B64,RAX,x64.mem_base(5,at+24))
 self.a.alu_rr(x64.ALU_SUB,B64,RAX,RCX)
 // (the processor aligns `rsp` to 16 before it pushes)
 self.a.alu_ri(x64.ALU_CMP,B64,RAX,16)
+self.a.jcc(x64.CC_AE,fresh)
+// The table: its limit (2 bytes), then its address (8 bytes). Bits 32 to 34 of a gate are its entry of the interrupt stack table, 0 for none.
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,16)
+self.a.table_op(1,x64.mem_base(RSP,0))
+self.a.load(B16,RAX,x64.mem_base(RSP,0))
+self.a.load(B64,RDX,x64.mem_base(RSP,2))
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,16)
+self.a.alu_ri(x64.ALU_CMP,B64,RAX,16*vector+15)
 self.a.jcc(x64.CC_B,kept)
+self.a.load(B32,RAX,x64.mem_base(RDX,16*vector+4))
+self.a.alu_ri(x64.ALU_AND,B64,RAX,7)
+self.a.jcc(x64.CC_E,kept)
+self.a.bind(fresh)
 self.a.mov_ri(RDX,0)
 self.a.alu_ri(x64.ALU_ADD,B64,RCX,runtime.INT_ROOM)
 self.a.alu_rm(x64.ALU_SUB,B64,RCX,x64.mem_data(runtime.D_INT_STACK))
@@ -13466,7 +13509,7 @@ let eight=at
 at+=8
 let spill=(at+15)&-16
 let frame=spill+16*((self.c_depth(rt)*8+15)/16)
-self.a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
+self.take_stack(frame,0,SCRATCH)
 for k in 0..args.len(){
 if params[k].kind==3{
 self.c_write(self.f.ty(args[k]),args[k],0,[],-1,imgs[k])
@@ -13738,9 +13781,7 @@ off+=size
 }
 let temp=(off+7)&-8
 let frame=(temp+(if eighth>=0{8}else{0})+15)&-16
-if frame>0{
-self.a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
-}
+self.take_stack(frame,0,SCRATCH)
 for i in 0..stack.len(){
 let m=x64.mem_base(RSP,places[i].0)
 if self.is_float(stack[i]){
@@ -14243,7 +14284,9 @@ depth=d
 }
 }
 let frame=spill+16*((depth*8+15)/16)
-self.a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
+// (the entry has no frame of its own; it saved rbx, and r11 may hold an argument)
+self.frame=0
+self.take_stack(frame,0,RBX)
 let inb=inb0+frame
 for k in 0..iregs.len(){
 self.a.store(B64,x64.mem_base(RSP,hi+8*k),iregs[k])

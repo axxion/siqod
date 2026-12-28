@@ -150,6 +150,45 @@ fn a_stack_overflow_traps_and_writes_nothing_below_the_stack() {
     }
 }
 
+/// What a function takes of the stack below its frame has the check of a frame: the C memory of a struct that goes to a C function by value, and that of a struct that comes back.
+/// Nothing is written further below the limit than a small frame needs.
+#[test]
+fn what_a_call_takes_of_the_stack_is_checked() {
+    let head = "use std.x86\n@layout(c)\nstruct Big {\na: Array[U64, 300]\n}\nextern \"c\" {\n@fnptr\nfn give(f: Ptr[U8], s: Big) -> U64\n@fnptr\nfn get(f: Ptr[U8]) -> Big\n}\n@naked\nfn same() !ring0 !unsafe !noalloc !nopanic {\nunsafe {\nasm(\"mov rax, rdi; ret\")\n}\n}\n";
+    for (name, call) in [("an argument", "give(Ptr.from_addr(x86.fn_addr(same)), Big { a: Array.fill(0x1122334455667788) })"), ("a result", "get(Ptr.from_addr(x86.fn_addr(same))).a[0]")] {
+        let program = |n: u64| {
+            let src = format!("{head}fn down(n: Int) -> Int !ring0 !unsafe !ffi {{\nlet k = unsafe {{ {call} }}\nif n == 0 {{ 0 }} else {{ 1 + down(n - 1) + (k & 0).to[Int]() }}\n}}\n@arena(67108864)\nfn main() !ring0 !unsafe !ffi {{\nunsafe {{\nio.print(\"{{x86.stack_limit()}}\")\nio.print(\"{{down({n})}}\")\n}}\n}}\n");
+            build(&src, false)
+        };
+        let (status, out) = boot_then(&program(50), |t| nothing_below(name, t, 512));
+        assert_eq!((status, out.lines().nth(1)), (0, Some("50")), "{name}: {out}");
+        let (status, out) = boot_then(&program(1 << 40), |t| nothing_below(name, t, 512));
+        assert_eq!(status, 101, "{name}: {out}");
+        assert!(out.contains("\nerror: stack overflow: recursion too deep for the stack of the image\n  in down at t.sq:") && out.contains("  in main at t.sq:"), "{name}: {out}");
+    }
+}
+
+/// The room below the limit that the first line of `text` names is as it was when the image was loaded, zero, but for its first `spare` bytes.
+fn nothing_below(name: &str, text: &str, spare: usize) {
+    let limit: usize = text.lines().next().unwrap().parse().unwrap();
+    let room = unsafe { std::slice::from_raw_parts((limit - 8192) as *const u8, 8192 - spare) };
+    assert!(room.iter().all(|&b| b == 0), "{name}: written below the stack");
+}
+
+/// The drop functions do not compare the stack: a value whose type is nested hundreds deep, with no recursive type in it, is dropped in the room below the limit too.
+#[test]
+fn a_value_of_a_deeply_nested_type_is_dropped_on_a_bounded_stack() {
+    let n = 600;
+    let types: String = (1..n).map(|i| format!("struct S{i} {{\na: S{}\nb: Int\n}}\nfn m{i}(n: Int) -> S{i} {{\nS{i} {{ a: m{}(n), b: n }}\n}}\n", i - 1, i - 1)).collect();
+    // Once the value is made the limit goes up to a little below the stack pointer, and the 8 KiB under it are cleared.
+    let src = format!(
+        "use std.x86\nstruct S0 {{\na: List[Int]\n}}\nfn m0(n: Int) -> S0 {{\nS0 {{ a: [n, n] }}\n}}\n{types}@arena(67108864)\nfn main() !ring0 !unsafe {{\nvar kept = [m{}(3)]\nunsafe {{\nx86.set_stack_limit(x86.stack_limit() + 1048576 - 1000)\nlet from = x86.stack_limit() - 8192\nfor k in 0..1024 {{\nlet p: Ptr[U64] = Ptr.from_addr(from + 8 * k.to[U64]())\np.write(0)\n}}\nio.print(\"{{x86.stack_limit()}}\")\n}}\nkept.clear()\nio.print(\"{{kept.len()}}\")\n}}\n",
+        n - 1
+    );
+    let (status, out) = boot_then(&build(&src, false), |t| nothing_below("a drop", t, 4096));
+    assert_eq!((status, out.lines().nth(1)), (0, Some("0")), "a drop: {out}");
+}
+
 /// 7.9: the callbacks of `tests/bounds/ok_callbacks.sq` (bounded, so they neither allocate nor stop) print the same console on a
 /// machine without an operating system as on the interpreter.
 #[test]

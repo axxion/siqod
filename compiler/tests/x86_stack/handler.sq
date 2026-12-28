@@ -1,5 +1,6 @@
 // A `freestanding` image of `compiler/tests/x86_stack.rs`: `int3` enters a handler that calls itself DEPTH deep, on the interrupted stack (AREA 0) or on a stack of the interrupt
-// stack table, SIZE bytes long, in the loader's pages below the image (AREA 6) or above it (AREA 7), with 8 KiB of canaries under it.
+// stack table, SIZE bytes long, in the loader's pages below the image (AREA 6) or above it (AREA 7), with 8 KiB of canaries under it. AREA 1: the stack ends where the
+// interrupted code's stack pointer is, which a first `int3` tells.
 use std.x86
 
 const DEPTH: U64 = DEPTH_
@@ -20,8 +21,12 @@ WIDE_
 }
 
 @interrupt(3)
-fn on_breakpoint() !ring0 !unsafe !noalloc !nopanic {
+fn on_breakpoint(f: Ptr[x86.InterruptFrame]) !ring0 !unsafe !noalloc !nopanic {
   unsafe {
+    if AREA == 1 and x86.gs_read(112) == 0 {
+      x86.gs_write(112, x86.frame_rsp(f))
+      return
+    }
     x86.gs_write(80, x86.stack_limit())
     x86.gs_write(88, CALL_(DEPTH))
   }
@@ -59,7 +64,7 @@ fn load_tss(top: U64) !ring0 !unsafe {
 fn main() !ring0 !unsafe {
   unsafe {
     var ist = 0
-    if AREA != 0 {
+    if AREA > 1 {
       let base = x86.gs_read(AREA * 8)
       x86.gs_write(64, base)
       x86.gs_write(72, 1024)
@@ -72,7 +77,25 @@ fn main() !ring0 !unsafe {
     let idt = x86.Idt.new()
     idt.set(3, x86.handler_addr(on_breakpoint), x86.read_cs(), ist, x86.GATE_INTERRUPT, 0)
     idt.load()
-    asm("int3")
+    if AREA == 1 {
+      x86.gs_write(112, 0)
+      asm("int3")
+      let end = x86.gs_read(112) & ~15
+      // Under the page the handler has, words that stay as they are.
+      x86.gs_write(64, end - 4096 - 8192)
+      if SIZE == 4096 {
+        for k in 0..1024 {
+          let p: Ptr[U64] = Ptr.from_addr(end - 4096 - 8192 + 8 * k.to[U64]())
+          p.write(0x5A5A5A5A5A5A5A5A)
+        }
+        x86.gs_write(72, 1024)
+      }
+      load_tss(end)
+      idt.set(3, x86.handler_addr(on_breakpoint), x86.read_cs(), 1, x86.GATE_INTERRUPT, 0)
+      asm("int3")
+    } else {
+      asm("int3")
+    }
     let inside = x86.gs_read(80)
     io.print("handled {x86.gs_read(88) == CALL_(DEPTH)} limit back {x86.stack_limit() == limit} same inside {inside == limit} off inside {inside == 0}")
   }

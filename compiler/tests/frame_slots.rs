@@ -84,3 +84,33 @@ fn frames_larger_than_the_guard_of_the_stack() {
         }
     });
 }
+
+/// The C memory of a struct that a call passes by value, or gets back, is touched page by page as a frame is, on both sides of the call: a struct larger than the guard of the
+/// stack works, on a thread too, and a recursion through such calls ends as `stack overflow` on Windows.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn structs_by_value_larger_than_the_guard_of_the_stack() {
+    let program = |words: usize, main: &str| {
+        format!("use std.task\n@layout(c)\nstruct Big {{\n    a: Array[U64, {words}]\n}}\nextern \"c\" {{\n    @fnptr\n    fn turn(f: Ptr[U8], b: Big) -> Big\n}}\n@export(c)\nfn next(b: Big) -> Big {{\n    let n = b.a[0]\n    Big {{ a: Array.fill(if n == 0 {{ 7 }} else {{ again(n - 1) + 1 }}) }}\n}}\nfn again(n: U64) -> U64 {{\n    unsafe {{ turn(Ptr.from_addr(Ptr.of(next).addr()), Big {{ a: Array.fill(n) }}).a[7] }}\n}}\nfn main() {{\n    print({main})\n}}\n")
+    };
+    let mut cases = vec![];
+    for words in [300, 2000, 9000] {
+        cases.push((words, "again(3)", true));
+        cases.push((words, "task.spawn_thread(|| again(3)).join()", true));
+    }
+    // (The handler of a fault elsewhere calls one that is more than 64 KiB below the stack pointer an invalid access, and its trace may not finish from the C entry.)
+    if cfg!(windows) {
+        cases.push((9000, "again(1099511627776)", false));
+        cases.push((9000, "task.spawn_thread(|| again(1099511627776)).join()", false));
+    }
+    common::parallel(&cases, |(words, main, ends)| {
+        let exe = common::build_exe("byvalue", &program(*words, main), &[]).unwrap_or_else(|e| panic!("{words} {main}: {e}"));
+        let o = common::run_limited(std::process::Command::new(&exe), 60);
+        if *ends {
+            assert_eq!((o.status, lf(&o.stdout).as_str(), o.stderr.as_str()), (0, "10\n", ""), "{words} {main}");
+        } else {
+            assert!(o.status == 101 && o.stderr.contains("stack overflow"), "{words} {main}: {} {}", o.status, o.stderr);
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    });
+}
