@@ -93,6 +93,248 @@ r
 err(_)=>"no listener"
 }
 }
+// ---- UDP, more: who gets a datagram, what a socket holds and what is refused (the sockets are on loopback or wildcard addresses).
+fn bound(at:Str)->Opt[net.Udp]!net{
+match net.udp_bind(at){
+ok(u)=>some(u)
+err(_)=>none
+}
+}
+fn outcome(r:Res[net.Udp,net.Err])->Str!net{
+match r{
+ok(u)=>{
+u.close()
+"ok"
+}
+err(e)=>"err {variant(e)}"
+}
+}
+/// What `u` receives next within a second: the text, or the error.
+fn got(u:net.Udp)->Str!net{
+match u.with_timeout(1000).recv_from(){
+ok(r)=>r.0.text().unwrap_or("?")
+err(e)=>"err {variant(e)}"
+}
+}
+fn nothing_more(u:net.Udp)->Str!net{
+match u.try_recv_from(){
+ok(some(r))=>"some {r.0.len()}"
+ok(none)=>"none"
+err(e)=>"err {variant(e)}"
+}
+}
+/// A datagram of `n` bytes from a fresh socket at `from` to one at `to`: what the send says and what arrives.
+fn sized(from:Str,to:Str,n:Int)->Str!net{
+match(bound(from),bound(to)){
+(some(a),some(b0))=>{
+let b=b0.with_max_size(65535)
+let sent=a.send_to(b.local_addr(),"s".repeat(n).to_bytes())
+let r=match sent{
+ok(_)=>match b.with_timeout(1000).recv_from(){
+ok(x)=>"arrived {x.0.len()}"
+err(e)=>"err {variant(e)}"
+}
+err(e)=>"refused {variant(e)}"
+}
+a.close()
+b.close()
+r
+}
+_=>"no socket"
+}
+}
+/// Whether a datagram sent from a socket at `from` to the address `host` and the port of a socket at `at` arrives there, and from whom.
+fn delivers(from:Str,at:Str,host:Str)->Str!net{
+match(bound(from),bound(at)){
+(some(a),some(b))=>{
+let r=match a.send_to(net.Addr{host:host,port:b.local_addr().port},"d".to_bytes()){
+ok(_)=>match b.with_timeout(300).recv_from(){
+ok(x)=>"from {x.1.host}"
+err(e)=>"err {variant(e)}"
+}
+err(e)=>"refused {variant(e)}"
+}
+a.close()
+b.close()
+r
+}
+_=>"no socket"
+}
+}
+/// A second socket beside one at `first`, on its port at the address `second`.
+fn beside(first:Str,second:Str)->Str!net{
+match bound(first){
+some(a)=>{
+let r=outcome(net.udp_bind(net.Addr{host:second,port:a.local_addr().port}.text()))
+a.close()
+r
+}
+none=>"no socket"
+}
+}
+/// `count` datagrams of `size` bytes numbered from 0 to a socket that reads after the last was sent: how many it holds, and whether they are the first, in order.
+fn flood(count:Int,size:Int)->(Int,Bool)!net{
+match(bound("127.0.0.1:0"),bound("127.0.0.1:0")){
+(some(a),some(b0))=>{
+let b=b0.with_max_size(size)
+let to=b.local_addr()
+for i in 0..count{
+var d=[0]*size
+d[0]=i/256
+d[1]=i%256
+let _r=a.send_to(to,Bytes.of(d))
+}
+var held=0
+var in_order=true
+loop{
+match b.recv_from_within(100){
+ok(x)=>{
+if x.0[0]*256+x.0[1]!=held{
+in_order=false
+}
+held+=1
+}
+err(_)=>break
+}
+}
+a.close()
+b.close()
+(held,in_order)
+}
+_=>(-1,false)
+}
+}
+fn udp_rows(mut out:List[(Str,Str)])->()!net!async{
+out.push(("net.udp_bind_port_0_gives_a_port",match bound("127.0.0.1:0"){
+some(a)=>{
+let p=a.local_addr().port
+a.close()
+"{p>0} {a.local_addr().host}"
+}
+none=>"no socket"
+}))
+out.push(("net.udp_bind_again_after_close",match bound("127.0.0.1:0"){
+some(a)=>{
+let at=a.local_addr().text()
+a.close()
+a.close()
+outcome(net.udp_bind(at))
+}
+none=>"no socket"
+}))
+out.push(("net.udp_bind_bad_text",outcome(net.udp_bind("nowhere"))))
+out.push(("net.udp_bind_an_address_of_another_machine",outcome(net.udp_bind("192.0.2.7:0"))))
+out.push(("net.udp_bind_another_loopback_address_beside",beside("127.0.0.1:0","127.0.0.2")))
+out.push(("net.udp_bind_ipv6_beside_ipv4",beside("127.0.0.1:0","::1")))
+out.push(("net.udp_bind_wildcard_over_loopback",beside("127.0.0.1:0","0.0.0.0")))
+out.push(("net.udp_bind_loopback_over_wildcard",beside("0.0.0.0:0","127.0.0.1")))
+out.push(("net.udp_bind_dual_wildcard_over_ipv4",beside("127.0.0.1:0","::")))
+out.push(("net.udp_bind_shared_twice",match net.udp_bind_shared("127.0.0.1:0"){
+ok(a)=>{
+let r=outcome(net.udp_bind_shared(a.local_addr().text()))
+a.close()
+r
+}
+err(e)=>"err {variant(e)}"
+}))
+match(bound("127.0.0.1:0"),bound("127.0.0.1:0")){
+(some(a),some(b))=>{
+let to=b.local_addr()
+let _r=a.send_to(to,"once".to_bytes())
+out.push(("net.udp_one_datagram_arrives",got(b)))
+out.push(("net.udp_one_datagram_is_delivered_once",nothing_more(b)))
+for i in 0..5{
+let _s=a.send_to(to,"{i}".to_bytes())
+}
+out.push(("net.udp_datagrams_arrive_in_order","{got(b)}{got(b)}{got(b)}{got(b)}{got(b)}"))
+let _q=a.send_to(to,"who".to_bytes())
+out.push(("net.udp_reply_to_the_sender",match b.with_timeout(1000).recv_from(){
+ok(x)=>{
+let same=x.1==a.local_addr()
+let _t=b.send_to(x.1,"reply".to_bytes())
+"{same} {got(a)}"
+}
+err(e)=>"err {variant(e)}"
+}))
+let _l=a.send_to(to,"longer".to_bytes())
+let _m=a.send_to(to,"ok".to_bytes())
+out.push(("net.udp_a_datagram_over_the_receive_size_is_dropped",got(b.with_max_size(3))))
+out.push(("net.udp_a_dropped_datagram_is_gone",nothing_more(b)))
+match bound("127.0.0.1:0"){
+some(c)=>{
+let only=b.connect(a.local_addr())
+let _x=c.send_to(to,"other".to_bytes())
+let _y=a.send_to(to,"mine".to_bytes())
+out.push(("net.udp_connected_socket_takes_its_peer_only",match only.with_timeout(1000).recv(){
+ok(d)=>d.text().unwrap_or("?")
+err(e)=>"err {variant(e)}"
+}))
+c.close()
+}
+none=>{}
+}
+out.push(("net.udp_send_to_port_0",unit(a.send_to(net.Addr{host:"127.0.0.1",port:0},"x".to_bytes()))))
+out.push(("net.udp_ipv4_socket_to_an_ipv6_address",unit(a.send_to(net.Addr{host:"::1",port:to.port},"x".to_bytes()))))
+out.push(("net.udp_set_broadcast",unit(a.set_broadcast(true))))
+out.push(("net.udp_join_multicast_with_a_bad_group",unit(a.join_multicast("nowhere"))))
+b.close()
+out.push(("net.udp_try_recv_after_close",nothing_more(b)))
+out.push(("net.udp_recv_after_close",got(b)))
+out.push(("net.udp_send_from_a_closed_socket",unit(b.send_to(a.local_addr(),"z".to_bytes()))))
+a.close()
+}
+_=>{}
+}
+out.push(("net.udp_close_wakes_a_waiting_receive",match bound("127.0.0.1:0"){
+some(a)=>{
+let said=Shared.new("")
+task.scope(|s|{
+let _h=s.spawn(||{
+said.set(got(a))
+})
+let _k=s.spawn(||{
+task.sleep(30)
+a.close()
+})
+})
+said.read(|x|x)
+}
+none=>"no socket"
+}))
+out.push(("net.udp_a_waiting_receive_gets_what_is_sent_later",match(bound("127.0.0.1:0"),bound("127.0.0.1:0")){
+(some(a),some(b))=>{
+let said=Shared.new("")
+task.scope(|s|{
+let _h=s.spawn(||{
+said.set(got(b))
+})
+let _k=s.spawn(||{
+task.sleep(30)
+let _r=a.send_to(b.local_addr(),"late".to_bytes())
+})
+})
+a.close()
+b.close()
+said.read(|x|x)
+}
+_=>"no socket"
+}))
+out.push(("net.udp_65507_bytes",sized("127.0.0.1:0","127.0.0.1:0",65507)))
+out.push(("net.udp_65508_bytes",sized("127.0.0.1:0","127.0.0.1:0",65508)))
+out.push(("net.udp_65527_bytes_over_ipv6",sized("[::1]:0","[::1]:0",65527)))
+out.push(("net.udp_65528_bytes_over_ipv6",sized("[::1]:0","[::1]:0",65528)))
+out.push(("net.udp_wildcard_socket_gets_from_loopback",delivers("127.0.0.1:0","0.0.0.0:0","127.0.0.1")))
+out.push(("net.udp_wildcard_sender_is_seen_as_loopback",delivers("0.0.0.0:0","127.0.0.1:0","127.0.0.1")))
+out.push(("net.udp_ipv6_loopback",delivers("[::1]:0","[::1]:0","0:0::1")))
+out.push(("net.udp_dual_wildcard_gets_ipv4",delivers("127.0.0.1:0","[::]:0","127.0.0.1")))
+out.push(("net.udp_dual_wildcard_sends_ipv4",delivers("[::]:0","127.0.0.1:0","127.0.0.1")))
+out.push(("net.udp_ipv6_loopback_socket_to_ipv4",delivers("[::1]:0","127.0.0.1:0","127.0.0.1")))
+out.push(("net.udp_to_the_wildcard_address",delivers("127.0.0.1:0","127.0.0.1:0","0.0.0.0")))
+let(burst,first)=flood(50,100)
+out.push(("net.udp_queue_holds_a_burst","{burst} {first}"))
+let(held,kept)=flood(1000,1000)
+out.push(("net.udp_queue_drops_what_is_over","{held>0} {held<1000} first {kept}"))
+}
 pub fn rows()->List[(Str,Str)]!net!async{
 var out:List[(Str,Str)]=[]
 // ---- connect and listen
@@ -314,13 +556,13 @@ out.push(("net.udp_empty_datagram_arrives",match b.with_timeout(1000).recv_from(
 ok(r)=>"ok {r.0.len()}"
 err(e)=>"err {variant(e)}"
 }))
-out.push(("net.udp_try_recv_with_nothing_there",match b.try_recv(){
+out.push(("net.udp_try_recv_with_nothing_there",match b.try_recv_from(){
 ok(some(_))=>"some"
 ok(none)=>"none"
 err(e)=>"err {variant(e)}"
 }))
-out.push(("net.udp_recv_with_nothing_times_out",match b.with_timeout(100).recv(){
-ok(x)=>"ok {x.len()}"
+out.push(("net.udp_recv_with_nothing_times_out",match b.with_timeout(100).recv_from(){
+ok(x)=>"ok {x.0.len()}"
 err(e)=>"err {variant(e)}"
 }))
 out.push(("net.udp_datagram_over_the_limit",unit(a.send_to(to,"u".repeat(70000).to_bytes()))))
@@ -354,6 +596,7 @@ a.close()
 }
 err(_)=>{}
 }
+udp_rows(mut out)
 // ---- which names a listener takes, and `connect_any` (9.749: the fake took every name at a wildcard listener and every loopback family at a loopback one, and `connect_any` opened real sockets)
 out.push(("net.wildcard_listener_takes_the_loopback_address",reaches("0.0.0.0","127.0.0.1")))
 out.push(("net.wildcard_listener_takes_localhost",reaches("0.0.0.0","localhost")))

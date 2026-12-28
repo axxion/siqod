@@ -135,6 +135,7 @@ fn a_damaged_fake_turns_a_row_red() {
         ("net: the end of the stream is not reported", "net.read_after_the_peer_closed", vec![("net.sq", "if p.eof{\nnet.put(own f)\nreturn ok(Bytes.of([]))\n}", "if p.eof and false{\nnet.put(own f)\nreturn ok(Bytes.of([]))\n}")]),
         ("net: the loopback families are one host", "net.loopback_listener_does_not_take_the_ipv6_loopback", vec![("net.sq", "if a==b{\nreturn true\n}\nif a==\"\"or a==\"0.0.0.0\"{", "if a==b or(a==\"127.0.0.1\"and b==\"::1\"){\nreturn true\n}\nif a==\"\"or a==\"0.0.0.0\"{")]),
         ("net: connect_any does not look at the fake", "net.connect_any_reaches_the_listener", vec![("net.sq", "if net.sys_fake()!=0{\n// A network for tests answers each address", "if false{\n// A network for tests answers each address")]),
+        ("net: a datagram arrives twice with no fault turned on", "net.udp_one_datagram_is_delivered_once", vec![("net.sq", "let copies=if sim.chance(12){2}else{1}", "let copies=if sim.chance(12){2}else{2}")]),
         ("time: a sleep does not move the clock", "time.sleep_30_ms_lasts_at_least_30_ms", vec![("time.sq", "if time.sys_fake()!=0{\ntime.advance(d.nanos)\n}", "if time.sys_fake()!=0{\ntime.advance(0)\n}")]),
     ];
     for (what, row, edits) in mutants {

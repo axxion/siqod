@@ -1,0 +1,70 @@
+// A small protocol over datagrams that survives a network that loses, duplicates and reorders them (`siq test --sim`, over `net.fake`).
+// The client has numbers to add up at the server. It sends them four at a time, sends again those that were not acknowledged, and the server
+// acknowledges every copy it gets but adds a number only once. `fake_udp.rs` runs the same program without that check, which the seeds find.
+use std.net
+use std.sim
+use std.task
+
+const COUNT: Int = 24
+
+// Adds the numbers until the client says it has all its acknowledgements; answers each datagram with its own text.
+fn serve(sock: net.Udp, done: Atomic[Int], total: Atomic[Int]) !net {
+    var seen: List[Int] = []
+    while done.load() == 0 {
+        match sock.recv_from_within(50) {
+            ok((data, from)) => {
+                let n = data.text().unwrap_or("0").int()
+                if not seen.contains(n) {
+                    seen.push(n)
+                    let _t = total.add(n)
+                }
+                let _a = sock.send_to(from, data)
+            }
+            err(_) => {}
+        }
+    }
+}
+
+// Sends the numbers 1 to COUNT until each is acknowledged.
+fn send_all(sock: net.Udp) !net {
+    var base = 1
+    while base <= COUNT {
+        var pending = [base, base + 1, base + 2, base + 3]
+        var rounds = 0
+        while not pending.is_empty() {
+            rounds += 1
+            assert rounds < 100, "gave up"
+            for n in pending {
+                let _s = sock.send("{n}".to_bytes())
+            }
+            while not pending.is_empty() {
+                match sock.with_timeout(20).recv() {
+                    ok(ack) => {
+                        let n = ack.text().unwrap_or("0").int()
+                        pending = pending.filter(_ != n)
+                    }
+                    err(_) => break
+                }
+            }
+        }
+        base += 4
+    }
+}
+
+test "every number is added once" {
+    let done = Atomic.new(0)
+    let total = Atomic.new(0)
+    with net = net.fake([]) {
+        let server = net.udp_bind("127.0.0.1:0").unwrap()
+        let client = net.udp_bind("127.0.0.1:0").unwrap().connect(server.local_addr())
+        task.scope(|s| {
+            let _h = s.spawn(|| serve(server, done, total))
+            let _c = s.spawn(|| {
+                send_all(client)
+                done.store(1)
+            })
+        })
+    }
+    let want = COUNT * (COUNT + 1) / 2
+    assert total.load() == want, "added twice: {total.load()} where {want} is right"
+}
