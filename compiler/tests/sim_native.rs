@@ -158,7 +158,7 @@ assert false,"OUT:{s}"
 "#;
 
 /// Wasm-compatible standalone program exercising tasks, channels, select, virtual clock,
-/// seeded randomness, `sim.pick`/`sim.chance`, and trace hash (no `std.fs` or sockets).
+/// seeded randomness, `sim.pick`/`sim.chance`, the order of the parts of a `par_map`, and trace hash (no `std.fs` or sockets).
 const WASM_PROG: &str = r#"use std.rand
 use std.sim
 use std.task
@@ -201,10 +201,15 @@ let picked=task.select([c1,c2])
 let r=rand.hex(6)
 let picks=[sim.pick(100),sim.pick(100),sim.pick(100)]
 let ch=[sim.chance(2),sim.chance(2),sim.chance(2)]
+let parts:Shared[List[Int]]=Shared.new([])
+let _d=(0..6).par_map(|i|{
+parts.lock(|mut l|l.push(i))
+i
+})
 let ms=time.elapsed(t0).millis()
 let h=if sim.active(){hex16(sim.draw(-3))}else{"none"}
 let ent=if sim.active(){sim.draw(-4)}else{-1}
-"{log.get().join(" ")} | sel {picked.show()} | {r} | {picks} | {ch} | active {sim.active()} | faults {sim.faults()} | w0 {w0} | {ms} ms | hash {h} | entries {ent}"
+"{log.get().join(" ")} | sel {picked.show()} | {r} | {picks} | {ch} | parts {parts.get()} | active {sim.active()} | faults {sim.faults()} | w0 {w0} | {ms} ms | hash {h} | entries {ent}"
 }
 
 fn main(){
@@ -305,6 +310,7 @@ fn standalone_wasm_matches_interpreter_and_native_output_and_trace_hash() {
     }
 
     let mut seen = std::collections::BTreeSet::new();
+    let mut orders = std::collections::BTreeSet::new();
     for seed in ["0", "1", "2", "7", "4611686018427387905"] {
         let interp_human = siq_in(&dir, &["test", "sim_wasm.sq", "--sim", "--seed", seed]);
         let interp_line = interp_human
@@ -327,8 +333,10 @@ fn standalone_wasm_matches_interpreter_and_native_output_and_trace_hash() {
         let w2 = run_wasm(&wasm, &[("SIQ_SIM_SEED", seed)]).unwrap();
         assert_eq!(w2.stdout.trim(), w_line, "wasm did not replay for seed {seed}");
 
+        orders.insert(w_line.split("| parts ").nth(1).and_then(|l| l.split(" |").next()).expect("the order of the parts").to_string());
         seen.insert(w_line);
     }
+    assert!(orders.len() > 1, "every seed ran the parts of par_map in one order: {orders:?}");
     assert_eq!(seen.len(), 5, "five seeds should produce five distinct wasm runs");
 
     // SIQ_SIM_CLEAN=1 matches native.

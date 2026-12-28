@@ -136,6 +136,66 @@ fn threads_run_in_the_order_of_the_seed_whatever_the_environment_asks_for() {
         seen.insert(first);
     }
     assert!(seen.len() >= 5, "six seeds made {} different orders:\n{seen:#?}", seen.len());
+    // Each half of the line by itself: the tasks of the pool alone would make the lines differ.
+    for half in ["par_map [", "pool ["] {
+        let orders: std::collections::BTreeSet<&str> = seen.iter().map(|l| l.split(half).nth(1).unwrap().split(']').next().unwrap()).collect();
+        assert!(orders.len() >= 5, "six seeds made {} different orders of {half}..]:\n{seen:#?}", orders.len());
+    }
+}
+
+/// The parts of every data-parallel helper are taken in the order of the seed though no element waits (`par_order.sq`; from 8.6 on they ran in the order of
+/// their numbers whatever the seed was), natively in the same order, and tasks beside a call run among its parts. `--sim-race` lets the parts overlap.
+#[test]
+fn the_parts_of_the_data_parallel_helpers_run_in_the_order_of_the_seed() {
+    let helpers = ["par_map", "par_filter", "par_reduce", "parallel_for", "parallel_map_range", "parallel_reduce_range", "parallel_find_first", "beside"];
+    let lines = |seed: u32, native: bool, threads: &str| -> Vec<String> {
+        let s = seed.to_string();
+        let mut args = vec!["test", "par_order.sq", "--sim", "--seed", &s, "--show-output"];
+        if native {
+            args.push("--native");
+        }
+        let o = common::siq_in_env(&trace_dir(), &args, "SIQ_THREADS", std::ffi::OsStr::new(threads));
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        let line = |h: &str| o.stdout.lines().map(str::trim).find(|l| l.starts_with(&format!("{h} "))).unwrap_or_else(|| panic!("no {h}:\n{}", o.stdout)).to_string();
+        helpers.iter().map(|h| line(h)).collect()
+    };
+    let runs: Vec<Vec<String>> = (1..=6).map(|seed| lines(seed, false, "1")).collect();
+    for (k, h) in helpers.iter().enumerate() {
+        let orders: std::collections::BTreeSet<&String> = runs.iter().map(|r| &r[k]).collect();
+        assert!(orders.len() >= 5, "six seeds made {} different orders of {h}:\n{orders:#?}", orders.len());
+    }
+    assert_eq!(lines(3, false, "8"), runs[2], "SIQ_THREADS changed seed 3");
+    if cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))) {
+        assert_eq!(lines(3, true, "8"), runs[2], "native seed 3 is not the interpreter's");
+    }
+    let o = sim(&trace_dir(), "par_order.sq", &["--sim-runs", "50", "--verify"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let o = sim(&trace_dir(), "par_order.sq", &["--sim-race", "--sim-runs", "50"]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("3 passed, 1 failed") && o.stdout.contains("\"elements lose an update\": assertion failed"), "{}{}", o.stdout, o.stderr);
+}
+
+/// `with time = time.fixed(ms)` replaces the clock of the simulation inside its block: a sleep there lasts what it says on every seed, and no slow step of
+/// `--sim-race` moves the clock.
+#[test]
+fn a_fixed_clock_is_exact_under_simulation() {
+    for args in [&["--sim-runs", "100"][..], &["--sim-race", "--sim-runs", "100"], &["--native", "--sim-runs", "10"], &["--native", "--sim-race", "--sim-runs", "10"]] {
+        if args[0] == "--native" && !cfg!(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))) {
+            continue;
+        }
+        let o = sim(&trace_dir(), "fixed_clock.sq", args);
+        assert_eq!(o.status, 0, "{args:?}: {}{}", o.stdout, o.stderr);
+    }
+}
+
+/// `sim.chance(1)` is true every time in the simulation, `sim.chance(0)` never, and both never without it or in a clean test.
+#[test]
+fn a_chance_of_one_in_one_is_certain_only_under_simulation() {
+    for args in [&["test", "chance.sq", "--sim", "--sim-runs", "10"][..], &["test", "chance.sq"]] {
+        let o = siq_in(&trace_dir(), args);
+        assert_eq!(o.status, 0, "{args:?}: {}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("2 passed, 0 failed"), "{args:?}: {}", o.stdout);
+    }
 }
 
 #[test]
@@ -806,18 +866,16 @@ test "plain" {
 }
 
 test "latency" {
-    with time = time.fixed(1000) {
-        task.sleep(25)
-        assert time.unix_millis() == 1025
-    }
+    let t = time.now()
+    task.sleep(25)
+    assert time.elapsed(t).millis() == 25
 }
 
 @sim(clean)
 test "clean latency" {
-    with time = time.fixed(1000) {
-        task.sleep(25)
-        assert time.unix_millis() == 1025
-    }
+    let t = time.now()
+    task.sleep(25)
+    assert time.elapsed(t).millis() == 25
 }
 
 test "fault" {

@@ -113,4 +113,4 @@ print("{out} after {time.unix_millis()} ms")
 
 ## Under `--sim`
 
-One virtual clock serves `time.now`, `time.unix_millis`, `time.sleep`, `task.sleep` and every timer. It moves only when the program sleeps or every task waits for a time, so a run takes no real time; the wall time is a fixed start plus the virtual time, so it never steps back and has no drift or suspend. Each task's sleep is made a little longer by an amount the seed picks, which is what makes two close timers meet in different orders. Clock skew between nodes and jumps of the wall clock are not simulated yet (9.361).
+One virtual clock serves `time.now`, `time.unix_millis`, `time.sleep`, `task.sleep` and every timer. It moves only when the program sleeps or every task waits for a time, so a run takes no real time; the wall time is a fixed start plus the virtual time, so it never steps back and has no drift or suspend. Each task's sleep (not inside `time.fixed`) is made a little longer by an amount the seed picks, which is what makes two close timers meet in different orders. Clock skew between nodes and jumps of the wall clock are not simulated yet (9.361).

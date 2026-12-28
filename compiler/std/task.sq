@@ -360,15 +360,40 @@ i+=1
 }
 /// The threads for `count` pieces of work of a data-parallel helper: 1 when the calling task does them itself, one after the other
 /// (one piece or none, or no threads: `SIQ_THREADS=1`, the interpreter, `wasm`), else as many as the pool has, made here when they are not there yet.
+/// Under `siq test --sim`, on its one thread, `PAR_SIM`.
 fn sys_par_threads(count:Int)->Int{
 if count<2{
 return 1
+}
+if sim.active(){
+return task.PAR_SIM
 }
 let threads=task.sys_threads()
 if threads>1{
 task.sys_grow(threads,false)
 }
 threads
+}
+/// How many tasks take the parts of a call under `siq test --sim`: the threads of a machine that is the same in every run, whatever this one has.
+const PAR_SIM=8
+/// The order in which the parts of a call are taken: the one the seed picks under `siq test --sim`, else none (empty: the order of their numbers).
+fn sys_par_turns(count:Int)->List[Int]{
+if not sim.active(){
+return[]
+}
+var order=task.sys_zeros(count)
+for i in 1..count{
+let j=sim.draw(i+1)
+order[i]=order[j]
+order[j]=i
+}
+let _none=sim.draw(-9)
+order
+}
+/// Whether the task that took part `k` of `count` under `siq test --sim` lets the others run now, as threads do that are not equally fast: after each part, but
+/// at most 64 times a call (a simulated round costs far more than a small part).
+fn sys_par_pause(k:Int,count:Int)->Bool{
+k%((count-1)/64+1)==0
 }
 /// How many results a thread gathers in one list before it starts another: short parts share a list, a long part has one of its own (one
 /// list that grows to all a thread makes is copied and mapped anew each time it doubles, twice the time of a call over a million numbers).
@@ -387,6 +412,7 @@ whole()
 let workers=if count<threads{count}else{threads}
 // A thread that will fill a list takes the room for it at once.
 let room=if n>=workers*task.PAR_BLOCK and size<task.PAR_BLOCK{task.PAR_BLOCK}else{size}
+let turns=task.sys_par_turns(count)
 let next=Atomic.new(0)
 var handles:List[task.Handle[(List[Int],List[List[U]])]]=[]
 for _w in 0..workers{
@@ -396,10 +422,11 @@ var took:List[Int]=[]
 var blocks:List[List[U]]=[]
 var mine:List[U]=[]
 loop{
-let i=next.add(1)
-if i>=count{
+let k=next.add(1)
+if k>=count{
 break
 }
+let i=if turns.is_empty(){k}else{turns[k]}
 if took.is_empty(){
 mine=List.with_capacity(room)
 }else if not mine.is_empty()and mine.len()+size>task.PAR_BLOCK{
@@ -411,6 +438,9 @@ part(lo,if n-lo>size{lo+size}else{n},mut mine)
 took.push(i)
 took.push(blocks.len())
 took.push(mine.len())
+if not turns.is_empty()and task.sys_par_pause(k,count){
+task.sys_yield()
+}
 }
 blocks.push(mine)
 (took,blocks)
@@ -469,15 +499,22 @@ out
 /// `sys_par_lists`; without threads they run one after the other in this task.
 fn sys_par_chunks[U:Send,e](count:Int,run:|Int|->U!e)->List[U]!e!async{
 let threads=task.sys_par_threads(count)
-task.scope(|s|{
-if threads<2{
+if threads>1{
+return task.sys_par_spread(count,threads,run)
+}
+task.scope(|_s|{
 var out:List[U]=List.with_capacity(count)
 for c in 0..count{
 out.push(run(c))
 }
 out
-}else{
+})
+}
+/// `sys_par_chunks` on `threads` threads (or tasks, in the simulation), apart from the loop of one thread, which its size slows down.
+fn sys_par_spread[U:Send,e](count:Int,threads:Int,run:|Int|->U!e)->List[U]!e!async{
+task.scope(|s|{
 let workers=if count<threads{count}else{threads}
+let turns=task.sys_par_turns(count)
 let next=Atomic.new(0)
 var handles:List[task.Handle[(List[Int],List[U])]]=[]
 for _w in 0..workers{
@@ -485,12 +522,16 @@ handles.push(s.spawn_part(||{
 var took:List[Int]=[]
 var mine:List[U]=[]
 loop{
-let i=next.add(1)
-if i>=count{
+let k=next.add(1)
+if k>=count{
 break
 }
+let i=if turns.is_empty(){k}else{turns[k]}
 mine.push(run(i))
 took.push(i)
+if not turns.is_empty()and task.sys_par_pause(k,count){
+task.sys_yield()
+}
 }
 (took,mine)
 }))
@@ -511,7 +552,6 @@ for c in 0..count{
 out.push(lists[who[c]][at[c]])
 }
 out
-}
 })
 }
 // ---------------------------------------------------------------- loops over index ranges
@@ -739,8 +779,9 @@ task.sys_yield()
 return
 }
 // Under `siq test --sim` a wait lasts a little longer than asked, by an amount the seed picks: the latency that makes two tasks
-// whose waits are close to each other meet in different orders from one seed to the next.
-let late=sim.draw(ms/2+1)
+// whose waits are close to each other meet in different orders from one seed to the next. Not by the clock of a test (`with time = time.fixed(ms) { }`),
+// which moves by what the program asked for.
+let late=if time.faked().is_some(){0}else{sim.draw(ms/2+1)}
 // `draw(-8)` and `draw(-9)` draw nothing: they tell the simulation that the seed added latency, or chose what runs next, for the note
 // of a failed test.
 if late>0{
@@ -1406,8 +1447,9 @@ var picked=task.sys_pick(me,own st)
 st=picked.0
 var next=picked.1
 // Nothing for another thread to run: time may pass while this step runs, up to the time of the first timer when that is near (a step that takes
-// that long is a slow one, not a stall of every other thread): the timer's task is made ready, and this thread takes it.
-if next<0 and st.hu.len()>0 and sim.draw(2)==0{
+// that long is a slow one, not a stall of every other thread): the timer's task is made ready, and this thread takes it. The clock of a test
+// (`with time = time.fixed(ms) { }`) stands still while a step runs.
+if next<0 and st.hu.len()>0 and time.faked().is_none()and sim.draw(2)==0{
 let clock=st.clock
 let now=clock(task.Turn.Step,0)
 let first=st.hu[0]
