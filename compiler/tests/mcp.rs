@@ -1715,6 +1715,23 @@ fn the_environment_variable_can_only_narrow() {
     }
 }
 
+/// An option of the server is given once: a second value would leave open which of the two holds.
+#[test]
+fn an_option_of_the_server_given_twice_is_refused() {
+    let dir = common::scratch("mcp-twice");
+    let d = dir.to_string_lossy().to_string();
+    for args in [
+        vec!["--allow", "none", "--allow", "stdio"],
+        vec!["--allow=none", "--allow=stdio"],
+        vec!["--allow", "stdio", "--allow=stdio"],
+        vec!["--root", &d, "--root", &d],
+    ] {
+        let out = Command::new(common::siq()).arg("mcp").args(&args).stdin(Stdio::null()).env_remove("SIQ_EFFECT_CEILING").output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("given twice"), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 /// With `fs` granted a program may open files in the root (and in the directory the server made for it) and nowhere else.
 #[test]
 fn fs_is_confined_to_the_root_when_granted() {
