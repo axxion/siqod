@@ -33,6 +33,7 @@ python effects.py reduce --siq PATH/TO/siq SCRATCH/findings/seed-N.sq   # shrink
 python effects.py mutants --seed PINNED_SEED --work SCRATCH --seeds 1 300   # builds the checker with one wrong edit at a time: each must be caught
 ```
 
+- `python ranges.py --siq PATH --work SCRATCH --seeds 1 1000 --flat` runs programs of its own, aimed at the integer ranges, the sums under a condition and the equal calls of the native code (`compiler/tests/range_programs.rs` runs 60 seeds of each kind).
 - Needs Python 3.10 or later (3.12 is what the seeds were made with: the same seed is the same program with the same minor version). Set `PYTHONUTF8=1` on Windows.
 - A finding is a line of `findings.jsonl` and the program `seed-N.sq`. A line `CHECKFAIL ...` in a program's output is a law the program checks itself (`feat4.py`): a bug even where all backends agree.
 - The run is bounded by programs, not by time: split a long one into chunks of a few thousand seeds. Each batch builds and runs in its own directory under `--work` and removes it.

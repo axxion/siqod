@@ -70,3 +70,14 @@ fn the_number_added_is_chosen_and_not_the_branch() {
     assert!(kept(&trap("x % k == 0", "+=", "[4], 2, 0")) > none, "the sum of a filter has a branch");
     assert_eq!(kept(&trap("s != k", "+=", "[4], 2, 0")), none, "a condition made from the sum: its branch is predicted, the sum is not waited for");
 }
+
+/// Without the pass that takes blocks away (`cfg`) the arm stays in the function, and must not still hold what was moved out of it.
+#[test]
+fn the_arm_is_left_empty_when_no_later_pass_removes_it() {
+    let dir = common::program("t.sq", &lf(SRC));
+    for passes in ["--opt=branch", "--opt=branch,inline", "--opt=fold,params,branch,dce,inline,memo"] {
+        let o = common::siq_in(&dir, &["build", "t.sq", "-o", "t.exe", "--verify-each", passes]);
+        assert_eq!(o.status, 0, "{passes}\n{}{}", o.stdout, o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

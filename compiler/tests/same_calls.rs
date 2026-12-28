@@ -70,3 +70,45 @@ fn the_program_does_the_same() {
         assert_eq!(got, want, "BAD = {bad}");
     }
 }
+
+/// The arguments and the result may be any scalars: equal calls with `I8`, `Bool` and `Char` are one call, and a call that differs in one of them is not.
+#[test]
+fn equal_calls_with_narrow_arguments_are_made_once() {
+    let src = "fn small(a: I8, k: I8) -> I8 {
+    var t = a
+    for _i in 0..5 { t = t / 2 + k }
+    if t % 5 == 4 { t / 0 } else { t }
+}
+
+fn flag(b: Bool, n: Int) -> Int {
+    var t = n
+    for i in 0..6 { t = if b { (t * 31 + i) % 1009 } else { (t * 17 + i) % 2003 } }
+    if t % 5 == 7 { t / 0 } else { t }
+}
+
+fn letter(c: Char, n: Int) -> Int {
+    var t = c.code()
+    for i in 0..6 { t = (t * 31 + i + n) % 10007 }
+    if t % 5 == 7 { t / 0 } else { t }
+}
+
+fn work(a: I8, b: Bool, c: Char) -> Int {
+    small(a, 3).to[Int]() * small(a, 3).to[Int]() + flag(b, 5) * flag(b, 5) + flag(not b, 5) + letter(c, 1) * letter(c, 1)
+}
+
+fn main() {
+    let n = args().len()
+    print(work(n.to[I8](), n > 0, 'a'))
+}
+";
+    let dir = common::program("t.sq", src);
+    let dump = common::siq_in(&dir, &["sir", "t.sq", "--opt=all"]);
+    let want = common::siq_in(&dir, &["run", "t.sq", "--no-opt"]);
+    let got = common::siq_in(&dir, &["run", "t.sq", "--opt=all"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((want.status, got.status, want.stdout), (0, 0, got.stdout));
+    let text = format!("\n{}", dump.stdout.replace("\r\n", "\n"));
+    let work = text.split("\nfn ").find(|f| f.starts_with("work ")).expect("`work` in the dump");
+    let count = |what: &str| work.matches(what).count();
+    assert_eq!((count("call small("), count("call flag("), count("call letter(")), (1, 2, 1), "{work}");
+}

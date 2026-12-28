@@ -8,7 +8,7 @@ oracle (`opt_oracle.py --quick`) fails; otherwise it survived, which is a gap in
     python opt_mutants.py --seed PATH --work DIR [--jobs N] [--only m01,m02]
 
 PATH is a compiler that can build `selfhost/` (the pinned seed), DIR a scratch directory (deleted at the end).
-Nothing in the repository is changed. A new rule in `opt.sq`, `ranges.sq`, `codegen.sq` (`magic`) or
+Nothing in the repository is changed. A new rule in `opt.sq`, `ranges.sq`, `opt_sum.sq`, `codegen.sq` (`magic`) or
 `interp.sq` should come with a mutant here. Standard library only.
 """
 import concurrent.futures
@@ -87,6 +87,33 @@ MUTANTS = [
     ("m34", "vector_loops: skips scalar tail element",
      [("opt.sq", "if passes&VMUT_TAIL!=0{", "if true{")],
      "vector_loops_unit_stride_sweep_and_mutants"),
+    # Caught by programs whose output is recorded (`BINARY::TEST`):
+    ("m35", "sums: one sum given to two variables keeps the second one's number where the condition is false",
+     [("opt_sum.sq", "if s>=0 and other.args[k]!=s{\nreturn false\n}\n", "")], "range_programs::native_code_prints_the_same"),
+    ("m36", "sums: x - s taken for s - x", [("opt_sum.sq", "}else if other.args[k]==y and op==sir.SBin.Add{", "}else if other.args[k]==y{")],
+     "range_programs::generated_programs_agree_with_the_interpreter"),
+    ("m37", "sums: the opposite of `<` is `>`", [("opt_sum.sq", 'Lt=>if taken{"lt"}else{"ge"}', 'Lt=>if taken{"lt"}else{"gt"}')],
+     "range_programs::generated_programs_agree_with_the_interpreter"),
+    ("m38", "sums: a variable that gets another number in the arm is not looked at",
+     [("opt_sum.sq", "if x!=other.args[k]and not sums.any(|m|m.0==x){", "if false and x!=other.args[k]and not sums.any(|m|m.0==x){")],
+     "range_programs::generated_programs_agree_with_the_interpreter"),
+    ("m39", "equal calls: a call with an effect is made once", [("opt.sq", "if pure[g]and flat_scalar(f.ty(v))and args.all(", "if flat_scalar(f.ty(v))and args.all(")],
+     "same_calls::an_equal_operation_or_pure_call_is_made_once"),
+    ("m40", "equal calls: the arguments are not compared", [("opt.sq", 'key="{key} {first_const(f,mut ints,find(rep,a))}"', 'key="{key} {first_const(f,mut ints,find(rep,a))*0}"')],
+     "range_programs::native_code_prints_the_same"),
+    # (The test of the types in `first_const` has no mutant: the other operand, or the parameter of the function, gives both constants one type.)
+    ("m41", "rounding (AArch64 hosts): `floor` and `ceil` change places",
+     [("codegen.sq", 'if name=="math.sys_ceil"{1}else if name=="math.sys_floor"{2}', 'if name=="math.sys_ceil"{2}else if name=="math.sys_floor"{1}')],
+     "range_programs::native_code_prints_the_same"),
+    ("m42", "rounding (AArch64 hosts): a program's own `floor` of `Float` is taken for the library's",
+     [("opt.sq", 'if out[i].library and out[i].name=="Float.{r}"', 'if out[i].name=="Float.{r}"')], "range_programs::native_code_prints_the_same"),
+    ("m43", "fusion: a program's own `filter` of `List` is taken for the library's",
+     [("opt.sq", "if g>=funcs.len()or args.len()<2 or not funcs[g].library{", "if g>=funcs.len()or args.len()<2{")], "range_programs::native_code_prints_the_same"),
+    ("m44", "fusion: a program's own `zip` of `List` is taken for the library's",
+     [("opt.sq", "if g>=funcs.len()or zbad[v]or not funcs[g].library{", "if g>=funcs.len()or zbad[v]{"),
+      ("opt.sq", "if h>=funcs.len()or not funcs[h].library or not(funcs[h].name", "if h>=funcs.len()or not(funcs[h].name")], "range_programs::native_code_prints_the_same"),
+    ("m45", "ranges: a read of 4 bytes is said to have 31 bits", [("ranges.sq", "return((0,(1<<(8*w.size))-1),false)", "return((0,(1<<(8*w.size-1))-1),false)")],
+     "range_programs::native_code_prints_the_same"),
 ]
 
 
@@ -114,14 +141,18 @@ def mutant(seed, work, m):
     if code != 0:
         return name, what, "BROKEN", "the mutant does not build: " + (out + err)[:300]
     if exh_test:
+        binary, _, test = exh_test.rpartition("::")
+        binary = binary or "opt_exh"
         env = dict(os.environ)
         env["SIQ"] = exe
         p = subprocess.run(
-            ["cargo", "test", "--release", "--offline", "--test", "opt_exh", "--", exh_test, "--exact"],
-            cwd=os.path.join(ROOT, "compiler"), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300,
+            ["cargo", "test", "--release", "--offline", "--test", binary, "--", test, "--exact"],
+            cwd=os.path.join(ROOT, "compiler"), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800,
         )
         verdict = "CAUGHT" if p.returncode != 0 else "SURVIVED"
-        detail = f"opt_exh::{exh_test} exit={p.returncode}"
+        detail = f"{binary}::{test} exit={p.returncode}"
+        if "running 1 test" not in p.stdout.decode("utf-8", "replace"):
+            verdict, detail = "BROKEN", f"{binary}::{test} did not run"
         shutil.rmtree(dst, ignore_errors=True)
         return name, what, verdict, detail
     fails, crashed, loose = [], [], ""

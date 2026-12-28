@@ -29,7 +29,7 @@ The model (`ref_bin`, `ref_un`) is plain `Int` arithmetic with explicit overflow
 siq selfcheck-opt                                   # the rules: seconds
 python compiler/tests/tools/opt_oracle.py --siq PATH --quick      # the oracle, reduced (about 15 s)
 python compiler/tests/tools/opt_oracle.py --siq PATH magic        # the oracle, full division check (about 5 minutes)
-python compiler/tests/tools/opt_mutants.py --seed SEED --work DIR # the 28 mutants (about 35 minutes with 3 builds at a time)
+python compiler/tests/tools/opt_mutants.py --seed SEED --work DIR # the mutants (about 45 minutes with 3 builds at a time)
 cargo test --release --test opt_exh                 # the same and the float builtins, in CI (about 35 s)
 cargo test --release --test opt_exh -- --ignored    # the full division check (about 5 minutes; the limit of a test is 10)
 ```
@@ -38,7 +38,7 @@ cargo test --release --test opt_exh -- --ignored    # the full division check (a
 
 ## Mutants: does the check catch what it claims?
 
-The check is run against deliberately broken copies of the compiler: `compiler/tests/tools/opt_mutants.py` holds 28 edits of `opt.sq`, `codegen.sq`, `interp.sq` and `wide.sq` (each is applied to a scratch copy of `selfhost/` and built with a seed; nothing in the repository changes). A mutant is caught when a part prints a `FAIL` line, when a part ends with a trap (reported by `opt_exh.rs` as a `FAIL part` line), when the interval line shows a change of precision (a looser but sound interval is no `FAIL`; `opt_exh.rs` asserts that both functions are exact), or when the oracle fails; the script lists which, and the result of a run is written down with the change that made it. A new rule in `simplify` should come with a mutant of it in the same way.
+The check is run against deliberately broken copies of the compiler: `compiler/tests/tools/opt_mutants.py` holds 45 edits of `opt.sq`, `opt_sum.sq`, `ranges.sq`, `codegen.sq`, `interp.sq` and `wide.sq` (each is applied to a scratch copy of `selfhost/` and built with a seed; nothing in the repository changes). A mutant is caught when a part prints a `FAIL` line, when a part ends with a trap (reported by `opt_exh.rs` as a `FAIL part` line), when the interval line shows a change of precision (a looser but sound interval is no `FAIL`; `opt_exh.rs` asserts that both functions are exact), or when the oracle fails; the ones from `m29` on name a test instead (`opt_exh.rs`, `range_programs.rs`, `same_calls.rs`) that must fail (`m41` and `m42` only on an AArch64 host); the script lists which, and the result of a run is written down with the change that made it. A new rule in `simplify` should come with a mutant of it in the same way.
 
 ## What it cannot catch
 
