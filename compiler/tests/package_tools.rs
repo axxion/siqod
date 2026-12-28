@@ -241,3 +241,56 @@ fn a_struct_of_another_module_is_taken_apart() {
     let o = common::siq_in(&dir, &["check"]);
     assert!(o.stderr.contains("E0402"), "{}", o.stderr);
 }
+
+/// What callers can reach is recorded, whatever name the module that adds it uses for it, and what they cannot is not.
+#[test]
+fn semver_sees_what_a_private_name_does_not_hide() {
+    let dir = package("semver-shown", &[("src/other.sq", "pub struct Ty {\n    pub x: Int\n}\n\npub struct Tz {\n    pub x: Int\n}\n\npub trait Tr {\n    fn t(self) -> Int\n}\n\npub(pkg) struct PS {\n    pub x: Int\n}\n")]);
+    let method = |head: &str, name: &str| format!("impl {head} {{\n    pub fn {name}(self) -> Int {{\n        1\n    }}\n}}\n\n");
+    let same = "use pkg.other\n\nstruct Ty {\n    y: Int\n}\n\ntrait Tr {\n    fn z(self) -> Int\n}\n\n";
+    let alias = "use pkg.other\n\ntype A = other.Ty\n\n";
+    let shown = |fields: &str, value: &str| format!("struct P {{\n{fields}}}\n\npub type Q = P\n\npub fn mk() -> Q {{\n    P {{ {value} }}\n}}\n\n");
+    let p = shown("    pub x: Int\n", "x: 1");
+    let deep = "struct In {\n    pub v: Int\n}\n\nstruct P {\n    pub p: In\n}\n\npub type Q = P\n\npub fn mk() -> Q {\n    P { p: In { v: 1 } }\n}\n\n";
+    let uses = |of: &str| format!("type A = {of}\n\npub fn f(a: A) {{\n}}\n");
+    let hidden = "struct H {\n    x: Int\n}\n\npub enum Kind {\n    H\n    I\n}\n\n";
+    let impl_tr = "impl other.Tr for other.Ty {\n    fn t(self) -> Int {\n        self.x\n    }\n}\n";
+    // A signature with the type of another module, beside a private type of the same name.
+    let beside = |head: &str, sig: &str, field: &str, name: &str| format!("{head}struct {name} {{\n    y: {field}\n}}\n\npub fn f({sig}) -> Int {{\n    1\n}}\n");
+    let rows: Vec<(String, String, &str)> = vec![
+        (beside("use pkg.other\n\n", "t: other.Ty", "Int", "Ty"), beside("use pkg.other\n\n", "t: other.Ty", "Str", "Ty"), ""),
+        (beside("use std.fs\n\n", "t: fs.Err", "Int", "Err"), beside("use std.fs\n\n", "t: fs.Err", "Str", "Err"), ""),
+        // A type that the package keeps to itself, shown by another module of it, by the name that module has for the first one.
+        ("use pkg.other as o\n\npub type Open = o.PS\n\nimpl o.PS {\n    pub fn extra(self) -> Int {\n        1\n    }\n}\n".to_string(), "use pkg.other as o\n\npub type Open = o.PS\n".to_string(), "removed: lib: impl o::PS.extra"),
+        // The type and the trait of another module, under names this module has for its own.
+        (format!("{same}{}", method("other.Ty", "extra")), same.to_string(), "removed: lib: impl other::Ty.extra"),
+        (format!("{same}{impl_tr}"), same.to_string(), "removed: lib: impl other::Tr for other::Ty"),
+        // Through a private alias, and the alias turned to another type.
+        (format!("{alias}{}", method("A", "extra")), alias.to_string(), "removed: lib: impl A.extra"),
+        (format!("{alias}{}", method("A", "extra")), format!("{}{}", alias.replace("other.Ty", "other.Tz"), method("A", "extra")), "changed: lib: type A"),
+        (uses("Int"), uses("Str"), "changed: lib: type A"),
+        // A private type shown on purpose, with its methods, its fields and what these show in turn.
+        (format!("{p}{}", method("P", "extra")), p.clone(), "removed: lib: impl P.extra"),
+        (p.clone(), shown("    pub y: Int\n", "y: 1"), "changed: lib: struct P"),
+        (format!("{deep}{}", method("In", "extra")), deep.to_string(), "removed: lib: impl In.extra"),
+        // Nobody outside writes its literal, so a field more breaks nobody; and it may become public.
+        (p.clone(), shown("    pub x: Int\n    pub y: Int\n", "x: 1, y: 2"), ""),
+        (p.clone(), p.replace("struct P", "pub struct P"), ""),
+        (p.replace("struct P", "pub struct P"), p.clone(), "removed: lib: pub struct P"),
+        // What nothing public shows stays out, a variant of the same name too.
+        (format!("{hidden}{}", method("H", "extra")), hidden.to_string(), ""),
+    ];
+    for (old, new, line) in rows {
+        let o = semver(&dir, &old, &new);
+        if line.is_empty() {
+            assert_eq!(o.status, 0, "{old}---\n{new}---\n{}{}", o.stdout, o.stderr);
+        } else {
+            assert!(o.status == 1 && o.stderr.contains("needs a major bump") && o.stderr.contains(line), "{line}: {old}---\n{new}---\n{}{}", o.stdout, o.stderr);
+        }
+    }
+    // The fields of such a type are recorded in its own module.
+    std::fs::write(dir.join("src/lib.sq"), "use pkg.other as o\n\npub type Open = o.PS\n").unwrap();
+    assert_eq!(common::siq_in(&dir, &["lock", "--release"]).status, 0);
+    let lock = std::fs::read_to_string(dir.join("siq.lock")).unwrap();
+    assert!(lock.contains("other: struct PS\t") && lock.contains("F x: Int"), "{lock}");
+}

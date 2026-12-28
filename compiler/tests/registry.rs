@@ -765,3 +765,27 @@ fn a_first_release_with_a_source_that_does_not_parse_is_not_published() {
     assert!(!dir.join("reg").exists(), "a refused package makes no registry");
     done(&dir);
 }
+
+/// The methods a package adds to a type of another module are its API, whatever else the module calls by that name.
+#[test]
+fn publish_sees_an_impl_of_another_modules_type() {
+    let dir = scratch("bumpimpl");
+    let reg = dir.join("reg");
+    let other = "pub struct Ty {\n    pub x: Int\n}\n";
+    let private = "use pkg.other\n\nstruct Ty {\n    y: Int\n}\n";
+    let with = format!("{private}\nimpl other.Ty {{\n    pub fn extra(self) -> Int {{\n        self.x\n    }}\n}}\n");
+    let package = |version: &str, src: &str| {
+        let p = lib(&dir, "tidy", version, "", "", src);
+        std::fs::write(p.join("src/other.sq"), other).unwrap();
+        p
+    };
+    let o = publish(&package("1.0.0", &with), &reg);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    let before = files_of(&reg);
+    let o = publish(&package("1.0.1", private), &reg);
+    assert!(o.status != 0 && o.err.contains("breaks callers of 1.0.0") && o.err.contains("removed: lib: impl other::Ty.extra"), "{}{}", o.out, o.err);
+    assert_eq!(files_of(&reg), before);
+    let o = publish(&package("2.0.0", private), &reg);
+    assert_eq!(o.status, 0, "{}{}", o.out, o.err);
+    done(&dir);
+}

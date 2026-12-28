@@ -14,6 +14,7 @@ use pkg.manifest
 use pkg.parser
 use pkg.pkgsolve
 use pkg.srcread
+use pkg.textcut
 /// The record that says which format the others are in: a lock without it was written before.
 pub const MARK="!api"
 const FORMAT="2"
@@ -21,10 +22,84 @@ struct Surface{
 src:Str
 module:Str
 records:Map[Str,List[Str]]
-// The names of the module that are not public: what their `impl` blocks hold is not API.
-hidden:List[Str]
+// The types, traits and aliases of the package that are not public, `module: Name`, and whether each is an alias. Such a name and the `impl` blocks of it are API
+// only once something public shows it (`pub type Open = Hidden`): until then they wait.
+private:Map[Str,Bool]
+// What a local alias stands for, by `module: Name`.
+aliases:Map[Str,ast.Type]
+// The modules of the package that this one imports, by the name it writes them with (`use pkg.a.b as m` is `m`, for `a/b`).
+imports:Map[Str,Str]
+shown:Set[Str]
+// The private names public records have shown, in the order found.
+named:List[Str]
+// The items that wait: the module and the item by their places, and the one before it that waits for the same name (-1: none). `last` is the newest by name.
+waiting:List[(Int,Int,Int)]
+last:Map[Str,Int]
+}
+// A module of the package as it was read.
+struct Module{
+name:Str
+src:Str
+items:List[ast.Item]
+imports:Map[Str,Str]
+}
+// The words of `text` that name a private type of the package are shown by what is public. With `aliases` only an alias counts: a key names a type without handing it out, but what an alias in it
+// stands for is part of the key.
+fn show(mut s:Surface,text:Str,aliases:Bool){
+var i=0
+// The identifier before the one that is read, and where it ends (`m` of `m::Name`).
+var before=""
+var before_end=-1
+let n=text.byte_len()
+while i<n{
+let b=text.byte_at(i)
+if not(b>=65 and b<=90 or b>=97 and b<=122 or b==95 or b>=48 and b<=57){
+i+=1
+continue
+}
+let lo=i
+while i<n{
+let c=text.byte_at(i)
+if not(c>=65 and c<=90 or c>=97 and c<=122 or c==95 or c>=48 and c<=57){
+break
+}
+i+=1
+}
+let word=text.byte_slice(lo,i)
+// A name after `::` is one of the module before it; of another package or of the library, nothing here is meant.
+let module=if lo>=2 and text.byte_at(lo-1)==58 and text.byte_at(lo-2)==58{
+if before_end==lo-2{s.imports.get(before)}else{none}
+}else{
+some(s.module)
+}
+before=word
+before_end=i
+if b<65 or b>90{
+continue
+}
+match module{
+some(m)=>{
+let key="{m}: {word}"
+match s.private.get(key){
+some(alias)=>if(alias or not aliases)and not s.shown.contains(key){
+s.named.push(key)
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
 }
 fn add(mut s:Surface,key:Str,fields:List[Str]){
+for f in fields{
+if f.starts_with("S ")or f.starts_with("F ")or f.starts_with("B "){
+show(mut s,f.byte_slice(2,f.byte_len()),false)
+}
+}
+record(mut s,key,fields)
+}
+fn record(mut s:Surface,key:Str,fields:List[Str]){
 let at="{s.module}: {key}"
 var all:List[Str]=s.records.get(at).unwrap_or([])
 for f in fields{
@@ -45,33 +120,74 @@ err(_)=>return err("cannot read `{path}`")
 }
 files.push((path.byte_slice(src.byte_len(),path.byte_len()),text))
 }
-surface_of(files,src)
+surface_of(files,src,p.manifest.name)
 }
-/// The same of sources that are in memory, as an archive holds them: each file is its name below `src/` and its text. `at` is what an error puts before the name.
-pub fn surface_of(files:List[(Str,Str)],at:Str)->Res[(List[Str],List[Str]),Str]{
-var records:Map[Str,List[Str]]=Map.new()
+/// The same of sources that are in memory, as an archive holds them: each file is its name below `src/` and its text. `at` is what an error puts before the name,
+/// `package` the name of the package, which its modules may import themselves by.
+pub fn surface_of(files:List[(Str,Str)],at:Str,package:Str)->Res[(List[Str],List[Str]),Str]{
+var s=Surface{src:"",module:"",records:Map.new(),private:Map.new(),aliases:Map.new(),imports:Map.new(),shown:Set.new(),named:[],waiting:[],last:Map.new()}
+var modules:List[Module]=[]
 for(rel,text)in files{
 let parsed=match parser.parse_module(text){
 ok(m)=>m
 err(e)=>return err("`{at}{rel}` does not parse ({e}); `siq check` says where")
 }
-var s=Surface{src:text,module:rel.byte_slice(0,rel.byte_len()-3),records:records,hidden:[]}
+let module=rel.byte_slice(0,rel.byte_len()-3)
+var imports:Map[Str,Str]=Map.new()
 for item in parsed.items{
-if item.vis!=ast.Vis.Pub{
 match item.kind{
-Struct(d)=>s.hidden.push(d.name.name)
-Enum(d)=>s.hidden.push(d.name.name)
-Trait(d)=>s.hidden.push(d.name.name)
-TypeAlias(d)=>s.hidden.push(d.name.name)
+Use(u)=>if u.path.len()>1 and["pkg",package].contains(u.path[0].name){
+let name=match u.alias{
+some(a)=>a.name
+none=>u.path[u.path.len()-1].name
+}
+let _i=imports.insert(name,u.path.drop(1).map(|p|p.name).join("/"))
+}
 _=>{}
 }
+let name=private_name(item)
+if name==""{
+continue
+}
+var alias=false
+match item.kind{
+TypeAlias(a)=>{
+alias=true
+let _a=s.aliases.insert("{module}: {name}",a.ty)
+}
+_=>{}
+}
+let _p=s.private.insert("{module}: {name}",alias)
+}
+modules.push(Module{name:module,src:text,items:parsed.items,imports:imports})
+}
+for m in 0..modules.len(){
+s.module=modules[m].name
+s.src=modules[m].src
+s.imports=modules[m].imports
+for k in 0..modules[m].items.len(){
+take(mut s,modules[m].items[k],m,k)
 }
 }
-for item in parsed.items{
-collect(mut s,item)
+// What a public record shows is public too, with what that shows in turn.
+var head=0
+while head<s.named.len(){
+let key=s.named[head]
+head+=1
+if not s.shown.insert(key){
+continue
 }
-records=s.records
+var at=s.last.get_or(key,-1)
+while at>=0{
+let(m,k,before)=s.waiting[at]
+at=before
+s.module=modules[m].name
+s.src=modules[m].src
+s.imports=modules[m].imports
+take(mut s,modules[m].items[k],m,k)
 }
+}
+var records=s.records
 let _mark=records.insert(MARK,[FORMAT])
 let keys=records.keys().sorted()
 ok((keys,keys.map(|k|records.get(k).unwrap_or([]).join("\t"))))
@@ -213,8 +329,63 @@ add(mut s,"impl {trait_} for {target}",fields)
 }
 out
 }
+// The name of a type, trait or alias that is not public, "" for any other item.
+fn private_name(item:ast.Item)->Str{
+if item.vis==ast.Vis.Pub{
+return""
+}
+match item.kind{
+Struct(d)=>d.name.name
+Enum(d)=>d.name.name
+Trait(d)=>d.name.name
+TypeAlias(d)=>d.name.name
+_=>""
+}
+}
+// Whether the private name `name` of the module is one nothing public has shown.
+fn unseen(s:Surface,name:Str)->Bool{
+let key="{s.module}: {name}"
+s.private.contains(key)and not s.shown.contains(key)
+}
+// The private name that keeps `item` out of the API, or "".
+fn hidden_by(s:Surface,item:ast.Item)->Str{
+let mine=private_name(item)
+if mine!=""{
+return if unseen(s,mine){mine}else{""}
+}
+match item.kind{
+Impl(d)=>{
+let target=own_name(s,d.target)
+if unseen(s,target){
+return target
+}
+match d.trait_{
+some(t)=>{
+let name=own_name(s,t)
+if unseen(s,name){name}else{""}
+}
+none=>""
+}
+}
+_=>""
+}
+}
+// Records `item`, or puts it among those that wait for a name to be shown.
+fn take(mut s:Surface,item:ast.Item,module:Int,place:Int){
+let name=hidden_by(s,item)
+if name==""{
+collect(mut s,item)
+return
+}
+let key="{s.module}: {name}"
+s.waiting.push((module,place,s.last.get_or(key,-1)))
+let _old=s.last.insert(key,s.waiting.len()-1)
+}
 fn collect(mut s:Surface,item:ast.Item){
-let public=item.vis==ast.Vis.Pub
+// (a private type that got here is one a public record shows: its key says that it has no public name of its own)
+let shown=private_name(item)!=""
+let public=item.vis==ast.Vis.Pub or shown
+let pub_=if shown{""}else{"pub "}
 match item.kind{
 Fn(f)=>if public{
 add(mut s,"pub fn {f.name.name}",function(s.src,f,item.attrs,[]))
@@ -224,13 +395,14 @@ let ty=match c.ty{
 some(t)=>type_words(s.src,t,[])
 none=>""
 }
-add(mut s,"pub const {c.name.name}",["S {attrs_words(s.src, item.attrs)}{ty} = {words(s.src, c.value.span.lo, c.value.span.hi, [])}"])
+show(mut s,if ty==""{words(s.src,c.value.span.lo,c.value.span.hi,[])}else{ty},false)
+record(mut s,"pub const {c.name.name}",["S {attrs_words(s.src, item.attrs)}{ty} = {words(s.src, c.value.span.lo, c.value.span.hi, [])}"])
 }
 TypeAlias(a)=>if public{
 let names=a.generics.map(|g|g.name.name)
 var fields:List[Str]=["S [{generic_shape(a.generics)}] = {type_words(s.src, a.ty, names)}"]
 bounds(s.src,a.generics,names,0,mut fields)
-add(mut s,"pub type {a.name.name}",fields)
+add(mut s,"{pub_}type {a.name.name}",fields)
 }
 Struct(d)=>if public{
 let names=d.generics.map(|g|g.name.name)
@@ -241,9 +413,13 @@ for x in d.fields{
 if x.vis==ast.Vis.Pub{
 fields.push("F {attrs_words(s.src, x.attrs)}{x.name.name}: {type_words(s.src, x.ty, names)}")
 order.push(x.name.name)
-}else if not fields.contains("H"){
+}else if not shown and not fields.contains("H"){
 fields.push("H")
 }
+}
+// (nobody outside can write the literal of a type that is shown under another name)
+if shown{
+fields.push("H")
 }
 var holds:List[contractlock.Clause]=[]
 for inv in d.invariants{
@@ -255,7 +431,7 @@ fields.push("I {c.key}")
 if derived(mut s,item,d.name.name,d.generics).contains("Ord"){
 fields.push("O {order.join(",")}")
 }
-add(mut s,"pub struct {d.name.name}",fields)
+add(mut s,"{pub_}struct {d.name.name}",fields)
 }
 Enum(d)=>if public{
 let names=d.generics.map(|g|g.name.name)
@@ -266,24 +442,29 @@ Unit=>""
 Tuple(ts)=>"({ts.map(|t|type_words(s.src, t, names)).join(", ")})"
 Struct(fs_)=>"\{{fs_.map(|x|"{x.name.name}: {type_words(s.src, x.ty, names)}").join(", ")}\}"
 }
+// (the payload shows types, the name of the variant none)
+show(mut s,held,false)
 variants.push("{v.name.name}{held}")
 }
 var fields:List[Str]=["S {attrs_words(s.src, item.attrs)}enum[{generic_shape(d.generics)}] {variants.join(" | ")}"]
 bounds(s.src,d.generics,names,0,mut fields)
+for f in fields.drop(1){
+show(mut s,f,false)
+}
 let _traits=derived(mut s,item,d.name.name,d.generics)
-add(mut s,"pub enum {d.name.name}",fields)
+record(mut s,"{pub_}enum {d.name.name}",fields)
 }
 Trait(d)=>if public{
 let names=d.generics.map(|g|g.name.name)
 var fields:List[Str]=["S {attrs_words(s.src, item.attrs)}trait[{generic_shape(d.generics)}]: {d.supertraits.map(|t|type_words(s.src, t, names)).join(" + ")}"]
 bounds(s.src,d.generics,names,0,mut fields)
-add(mut s,"pub trait {d.name.name}",fields)
+add(mut s,"{pub_}trait {d.name.name}",fields)
 for it in d.items{
 match it.kind{
 Fn(f)=>{
 var method=function(s.src,f,it.attrs,d.generics)
 method.push(if f.body.is_some(){"Q default"}else{"Q required"})
-add(mut s,"pub trait {d.name.name}.{f.name.name}",method)
+add(mut s,"{pub_}trait {d.name.name}.{f.name.name}",method)
 }
 _=>{}
 }
@@ -301,24 +482,30 @@ _=>{}
 _=>{}
 }
 }
-// The last name of the path a type starts with (`m.Box[Int]` is `Box`).
-fn head_name(t:ast.Type)->Str{
-match t.kind{
-Path{path,..}=>if path.is_empty(){""}else{path[path.len()-1].name}
+// The name of this module that a type starts with (`Box[Int]` is `Box`), a private alias followed to what it stands for; "" for a type of another module (`m.Box`, whatever this module calls `Box`)
+// and one without a name.
+fn own_name(s:Surface,t:ast.Type)->Str{
+var at=t
+var name=""
+for _k in 0..s.aliases.len()+1{
+name=match at.kind{
+Path{path,..}=>if path.len()==1{path[0].name}else{""}
 _=>""
 }
+match s.aliases.get("{s.module}: {name}"){
+some(to)=>at=to
+none=>return name
+}
+}
+name
 }
 fn implementation(mut s:Surface,d:ast.ImplDecl){
-if s.hidden.contains(head_name(d.target)){
-return
-}
 let names=d.generics.map(|g|g.name.name)
 let target=type_words(s.src,d.target,names)
+show(mut s,target,true)
 match d.trait_{
 some(t)=>{
-if s.hidden.contains(head_name(t)){
-return
-}
+show(mut s,type_words(s.src,t,names),true)
 let head="impl {type_words(s.src, t, names)} for {target}"
 var fields:List[Str]=["S impl[{generic_shape(d.generics)}]"]
 bounds(s.src,d.generics,names,0,mut fields)
@@ -442,13 +629,25 @@ verdict
 // `module: impl Trait for T` of the key of one of its methods, "" for any other key.
 fn impl_of(key:Str)->Str{
 if not key.contains(": impl ")or not key.contains(" for "){
-return ""
+return""
 }
 let parts=key.split(".")
 if parts.len()<2{
-return ""
+return""
 }
 key.byte_slice(0,key.byte_len()-parts[parts.len()-1].byte_len()-1)
+}
+// The key a private type that was shown has once it is `pub`, "" for any other key.
+fn opened(key:Str)->Str{
+for kind in["struct","enum","trait","type"]{
+match textcut.split_once(key,": {kind} "){
+some((module,rest))=>if not module.contains(" "){
+return"{module}: pub {kind} {rest}"
+}
+none=>{}
+}
+}
+""
 }
 /// The records of a release against those of the sources now.
 pub fn compare(old_keys:List[Str],old_values:List[Str],new_keys:List[Str],new_values:List[Str])->Changes{
@@ -465,7 +664,8 @@ for key in old_keys{
 if key==MARK{
 continue
 }
-match now.get(key){
+let same=if now.contains(key){key}else{opened(key)}
+match now.get(same){
 some(v)=>{
 let how=judge(key,before.get(key).unwrap_or("").split("\t"),v.split("\t"))
 if how==BREAKS{
