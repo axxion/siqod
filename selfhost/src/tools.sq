@@ -910,7 +910,7 @@ match type_head(im.target){
 some(t)=>{
 for m in im.items{
 match m.kind{
-Fn(f)=>out.push("{t}.{f.name.name}")
+Fn(f)=>out.push("{as_written(t)}.{f.name.name}")
 _=>{}
 }
 }
@@ -989,7 +989,7 @@ let impls=impls_of(p,symbol,true,none)
 if not impls.is_empty(){
 return ok(impls)
 }
-let hint=match resolver.suggest(symbol,names(p)){
+let hint=match resolver.suggest(symbol,names(p).map(|n|as_written(n))){
 some(s)=>"; did you mean `{s}`?"
 none=>""
 }
@@ -1426,7 +1426,7 @@ _=>{}
 OTrait(t)=>owner=some(t)
 }
 let same=match(owner,ty){
-(some(o),some(t))=>resolver.plain_name(o)==resolver.plain_name(t)
+(some(o),some(t))=>same_type(o,t)
 _=>false
 }
 if ty.is_none()or same{
@@ -1459,13 +1459,17 @@ fn module_of(name:Str)->Str{
 let parts=name.split(".")
 if parts.len()<2{""}else{parts[parts.len()-2]}
 }
+// Whether the type `declared` is the one `asked` names: by its full name, or by its own name alone.
+fn same_type(declared:Str,asked:Str)->Bool{
+if asked.contains("."){declared==asked}else{resolver.plain_name(declared)==asked}
+}
 fn has_method(p:Project,ty:Opt[Str],method:Str)->Bool{
 for item in p.items{
 match item.kind{
 Impl(im)=>{
 let right=match ty{
 some(t)=>match type_head(im.target){
-some(h)=>resolver.plain_name(h)==t
+some(h)=>same_type(h,t)
 none=>false
 }
 none=>true
@@ -1476,7 +1480,7 @@ return true
 }
 Trait(tr)=>{
 let right=match ty{
-some(t)=>resolver.plain_name(tr.name.name)==t
+some(t)=>same_type(tr.name.name,t)
 none=>true
 }
 if right and tr.items.any(|m|item_name(m).unwrap_or("")==method){
@@ -1491,7 +1495,7 @@ false
 /// `name` with a module that the file `text` imports under another name (`use pkg.rates as r`) written as the module is named.
 pub fn unaliased(text:Str,name:Str)->Str{
 let segs=name.split(".")
-if segs.len()!=2{
+if segs.len()<2{
 return name
 }
 match parser.parse_module(text){
@@ -1501,7 +1505,7 @@ match item.kind{
 Use(u)=>match u.alias{
 some(a)=>{
 if a.name==segs[0]and u.path.len()>0{
-return "{u.path[u.path.len()-1].name}.{segs[1]}"
+return "{u.path[u.path.len()-1].name}.{segs.drop(1).join(".")}"
 }
 }
 none=>{}
@@ -1563,10 +1567,102 @@ let ty=if segs.len()==2{some(segs[0])}else{none}
 if segs.len()<=2 and has_method(p,ty,last){
 return ok(some(name))
 }
+if segs.len()==3{
+match resolve_name(p,lo,hi,"{segs[0]}.{segs[1]}")?{
+some(full)=>if find(p,full).is_some()and has_method(p,some(full),last){
+return ok(some("{full}.{last}"))
+}
+none=>{}
+}
+}
 if find(p,name).is_some(){
 return ok(some(name))
 }
 ok(none)
+}
+/// The name `ctx` looks up for `name` as the file that holds `text`, at `lo..hi` of the program, writes it: `twice`,
+/// `maths.twice`, `maths.Point.origin`, `m.twice` after `use pkg.maths as m`, `std.fs.exists`. A name the file takes from the
+/// library (written `std.`, or through a module it imports from `std`) is the library's, whatever the package declares. `name`
+/// itself when the program declares nothing of that name; an error when it is of several modules.
+pub fn written_name(p:Project,text:Str,lo:Int,hi:Int,name:Str)->Res[Str,Str]{
+var written=unaliased(text,name)
+if written.starts_with("std."){
+written=written.byte_slice(4,written.byte_len())
+}
+let first=name.split(".")[0]
+let from=if first==name{0}else{imported_from(text,first)}
+if name.starts_with("std.")or from==1{
+return ok(written)
+}
+let segs=written.split(".")
+if segs.len()<=2{
+match declared(p,lo,hi,written,from==2)?{
+some(full)=>return ok(full)
+none=>{}
+}
+}
+if segs.len()==2 or segs.len()==3{
+let last=segs[segs.len()-1]
+match declared(p,lo,hi,written.byte_slice(0,written.byte_len()-last.byte_len()-1),from==2)?{
+some(full)=>return ok("{full}.{last}")
+none=>{}
+}
+}
+ok(written)
+}
+// Where the file that holds `text` imports the module it calls `module` from: 1 the library, 2 elsewhere, 0 it imports none.
+fn imported_from(text:Str,module:Str)->Int{
+match parser.parse_module(text){
+ok(m)=>{
+for item in m.items{
+match item.kind{
+Use(u)=>{
+if u.path.len()>0{
+let called=match u.alias{
+some(a)=>a.name
+none=>u.path[u.path.len()-1].name
+}
+if called==module{
+return if u.path[0].name=="std"{1}else{2}
+}
+}
+}
+_=>{}
+}
+}
+}
+err(_)=>{}
+}
+0
+}
+// The item that `name` (`item`, `module.item`) means in the file at `lo..hi`, by its name in the program. A bare name is the
+// file's own declaration, then what every file has (`print`), then the one module of the package that declares it; a name
+// with a module that the file does not import from the package (`package` false) is the library's when the library has it.
+fn declared(p:Project,lo:Int,hi:Int,name:Str,package:Bool)->Res[Opt[Str],Str]{
+if not name.contains("."){
+for item in p.items{
+if item.span.lo>=lo and item.span.lo<hi{
+match item_name(item){
+some(full)=>if resolver.plain_name(full)==name{
+return ok(some(full))
+}
+none=>{}
+}
+}
+}
+}
+if not package and find(p,name).is_some(){
+return ok(some(name))
+}
+match resolve_name(p,lo,hi,name)?{
+some(full)=>ok(if find(p,full).is_some(){some(full)}else{none})
+none=>ok(none)
+}
+}
+// `name` without the name of the package: an item as another file writes it, `module.item`.
+fn as_written(name:Str)->Str{
+let segs=name.split(".")
+if segs.len()<3{name}else{segs.drop(segs.len()-2).join(".")}
 }
 /// Check the single file `text` named `name`, without its package.
 pub fn load_plain(name:Str,text:Str,stddir:Str)->Res[Project,front.Failure]!fs{

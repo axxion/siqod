@@ -152,3 +152,68 @@ fn queries_find_types_and_callers() {
     assert_eq!(places("dist"), vec![(26, 5), (26, 27)]);
     assert_eq!(places("P.sum"), vec![(23, 7)]);
 }
+
+/// `ctx` (and `query`) take a name as the named file writes it: through a module, bare, through an alias, a type's method.
+#[test]
+fn ctx_takes_a_name_as_the_file_writes_it() {
+    let dir = common::scratch("ctx-names");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2028\"\n").unwrap();
+    std::fs::write(
+        dir.join("src/maths.sq"),
+        "/// A point.\npub struct Point {\n    pub x: Int\n}\n\nimpl Point {\n    pub fn sum(self) -> Int {\n        self.x\n    }\n}\n\n/// Twice `n`.\npub fn twice(n: Int) -> Int {\n    n * 2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/other.sq"), "/// The other one.\npub fn twice(n: Int) -> Int {\n    n + n\n}\n").unwrap();
+    std::fs::write(
+        dir.join("src/main.sq"),
+        "use pkg.maths\nuse pkg.maths as m\nuse pkg.other\nuse std.fs\nuse std.math as mm\n\nfn main() !fs {\n    let p = maths.Point { x: m.twice(1) }\n    print(maths.twice(p.sum()) + other.twice(2))\n    print(fs.exists(\"x\"))\n    print(mm.sqrt(2.0))\n}\n",
+    )
+    .unwrap();
+    let ctx = |file: &str, name: &str| {
+        let o = common::siq_in(&dir, &["ctx", file, name]);
+        if o.status == 0 { Ok(o.stdout) } else { Err(o.stderr.trim_end().to_string()) }
+    };
+    let twice = "/// Twice `n`.\npub fn twice(n: Int) -> Int\n";
+    for name in ["maths.twice", "m.twice"] {
+        assert_eq!(ctx("src/main.sq", name).unwrap(), twice, "{name}");
+    }
+    assert_eq!(ctx("src/maths.sq", "twice").unwrap(), twice);
+    assert!(ctx("src/other.sq", "twice").unwrap().contains("The other one"));
+    for name in ["maths.Point", "m.Point", "Point"] {
+        assert!(ctx("src/main.sq", name).unwrap().contains("pub struct Point {"), "{name}");
+    }
+    for name in ["maths.Point.sum", "m.Point.sum", "Point.sum"] {
+        assert_eq!(ctx("src/main.sq", name).unwrap(), "impl Point {\n    pub fn sum(self) -> Int\n}\n", "{name}");
+    }
+    for name in ["fs.exists", "std.fs.exists"] {
+        assert!(ctx("src/main.sq", name).unwrap().contains("pub fn exists(path:Str)->Bool!fs"), "{name}");
+    }
+    assert!(ctx("src/main.sq", "mm.sqrt").unwrap().contains("pub fn sqrt(x:Float)->Float"));
+    assert_eq!(ctx("src/main.sq", "twice").unwrap_err(), "error: `twice` is declared in several modules: maths.twice, other.twice; name the module or give its file");
+    assert_eq!(ctx("src/main.sq", "maths.Pont").unwrap_err(), "error: no item named `maths.Pont`; did you mean `maths.Point`?");
+    // A name the file takes from the library is the library's, whatever a module of the package declares.
+    std::fs::write(dir.join("src/math.sq"), "/// Not the library's.\npub fn sqrt(n: Int) -> Int {\n    n\n}\n").unwrap();
+    std::fs::write(dir.join("src/shout.sq"), "/// Not the builtin.\npub fn print(n: Int) -> Int {\n    n\n}\n\npub struct Point {\n    pub x: Int\n}\n\nimpl Point {\n    pub fn sum(self) -> Int {\n        self.x\n    }\n}\n").unwrap();
+    let main = std::fs::read_to_string(dir.join("src/main.sq")).unwrap();
+    let more = "\nfn more() {\n    let q = shout.Point { x: math.sqrt(1) }\n    print(q.sum() + shout.print(2))\n}\n";
+    std::fs::write(dir.join("src/main.sq"), format!("use pkg.math\nuse pkg.shout\n{main}{more}")).unwrap();
+    for name in ["std.math.sqrt", "mm.sqrt"] {
+        assert!(ctx("src/main.sq", name).unwrap().contains("pub fn sqrt(x:Float)->Float"), "{name}");
+    }
+    assert!(ctx("src/main.sq", "math.sqrt").unwrap().contains("Not the library's"));
+    assert!(ctx("src/main.sq", "print").unwrap().contains("to standard output"));
+    assert!(ctx("src/shout.sq", "print").unwrap().contains("Not the builtin"));
+    // A method asked through its module is that module's: the other `Point.sum` and a module that is not there are not.
+    let sums = common::siq_in(&dir, &["query", "callers", "src/main.sq", "maths.Point.sum"]);
+    assert!(sums.status == 0 && sums.stdout.contains("p.sum()") && !sums.stdout.contains("q.sum()"), "{}{}", sums.stdout, sums.stderr);
+    let none = common::siq_in(&dir, &["query", "callers", "src/main.sq", "bogus.Point.sum"]);
+    assert!(none.status == 1, "{}{}", none.stdout, none.stderr);
+    let refs = common::siq_in(&dir, &["query", "refs", "m.twice", "src/main.sq"]);
+    assert!(refs.status == 0 && refs.stdout.starts_with("function `maths.twice`"), "{}{}", refs.stdout, refs.stderr);
+    let callers = common::siq_in(&dir, &["query", "callers", "src/main.sq", "m.Point.sum"]);
+    assert!(callers.status == 0 && callers.stdout.contains("p.sum()"), "{}{}", callers.stdout, callers.stderr);
+    let renamed = common::siq_in(&dir, &["rename", "m.twice", "double", "src/main.sq", "--dry-run"]);
+    assert!(renamed.status == 0 && renamed.stdout.contains("maths.double("), "{}{}", renamed.stdout, renamed.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
