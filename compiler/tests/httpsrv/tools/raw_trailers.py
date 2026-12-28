@@ -50,7 +50,7 @@ def main():
             x.request(1, path, method='POST', end=False)
             x.send(frame(0, 0, 1, b'hello'))
             x.trailers(1, [('x-t%d' % i, 'y' * size) for i in range(99)])
-            status, n, body, trouble = x.response(1)
+            status, n, body, trouble = x.response(1, wait=30.0)
             print('h2, 99 trailer fields of %d bytes: %s %s' % (size, status, trouble))
     c = Raw(port)
     c.send(get(b'/quit'))

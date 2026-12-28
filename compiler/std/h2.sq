@@ -157,6 +157,8 @@ headed:Bool
 trailed:Bool
 declared:Int
 got:Int
+// Bytes given to the layer above that it has not said it is done with (`Core.consumed`; with `hold_credit` only).
+held:Int
 // No body is expected (the answer to HEAD, 204, 304).
 bodiless:Bool
 // A CONNECT stream: its DATA is a byte stream with no length and no limit of the body.
@@ -206,11 +208,14 @@ priv now:Int
 priv reset_used:Int
 priv reset_at:Int
 priv ctl:Int
+// The layer above gives the windows back itself (`hold_credit`), and the bytes it was given, over all streams, and has not given back.
+priv hold:Bool
+priv held:Int
 }
 fn new_core(server:Bool,o:h2.Options)->h2.Core{
 let local=h2.Set{table:o.table,push:0,streams:o.max_streams,window:o.window,frame:o.max_frame,list:o.max_list,connect:if o.connect_protocol{1}else{0}}
 let peer=h2.Set{table:4096,push:1,streams:2147483647,window:65535,frame:16384,list:2147483647,connect:0}
-var c=h2.Core{server:server,buf:Bytes.of([]),pos:0,out:[],need_preface:server,got_settings:false,local:local,peer:peer,opts:o,enc:hpack.encoder(4096),dec:hpack.decoder(o.table,o.max_list),streams:Map.new(),send_win:65535,recv_win:65535,conn_unacked:0,acked:false,next_id:if server{2}else{1},last_in:0,hdr_sid:0,hdr_end:false,hdr_parts:[],hdr_size:0,hdr_frames:0,sent_goaway:false,noticed:false,gone:false,dead:false,fatal:h2.Err{code:0,why:""},events:[],cheap:0,hdr_since:-1,now:0,reset_used:0,reset_at:0,ctl:0}
+var c=h2.Core{server:server,buf:Bytes.of([]),pos:0,out:[],need_preface:server,got_settings:false,local:local,peer:peer,opts:o,enc:hpack.encoder(4096),dec:hpack.decoder(o.table,o.max_list),streams:Map.new(),send_win:65535,recv_win:65535,conn_unacked:0,acked:false,next_id:if server{2}else{1},last_in:0,hdr_sid:0,hdr_end:false,hdr_parts:[],hdr_size:0,hdr_frames:0,sent_goaway:false,noticed:false,gone:false,dead:false,fatal:h2.Err{code:0,why:""},events:[],cheap:0,hdr_since:-1,now:0,reset_used:0,reset_at:0,ctl:0,hold:false,held:0}
 if not server{
 c.out.push(h2.preface())
 }
@@ -408,6 +413,80 @@ if now_ms>self.now{
 self.now=now_ms
 }
 }
+/// From now on the windows are given back by the host and not as data arrives: the bytes of a `Data` event stay on the account of their stream and of the connection until the host says with `consumed` that it is done with them, so what a peer can make the host keep is the windows and no more. Call it before the first `feed`, with a `conn_window` of at least `max_streams` windows: with less, streams nobody reads can use up the connection's window and hold up the one that is read. (Padding, and data of a stream that is over, are given back by the core.)
+pub fn hold_credit(mut self){
+self.hold=true
+}
+/// The host is done with `n` bytes that `Data` events of stream `sid` gave it (it read them, or dropped them): the windows of the stream, while it is open, and of the connection are given back, in steps and not byte by byte. Every byte is to be given back once, also those of a stream that has ended or was reset. Nothing without `hold_credit`.
+pub fn consumed(mut self,sid:Int,n:Int){
+if not self.hold or n<=0{
+return
+}
+self.held-=if n<self.held{n}else{self.held}
+match self.streams.get(sid){
+some(s)=>{
+var t=s
+t.held-=if n<t.held{n}else{t.held}
+self.streams.insert(sid,t)
+self.grant(sid)
+}
+none=>{}
+}
+self.grant_conn()
+}
+// With `hold_credit`: gives a stream the part of its window that is neither open nor held, once that is half of it.
+fn grant(mut self,sid:Int){
+match self.streams.get(sid){
+some(s)=>{
+let size=if self.acked{self.local.window}else{65535}
+let back=size-s.recv_win-s.held
+if s.remote_end or back<=0 or back*2<size{
+return
+}
+var t=s
+t.recv_win+=back
+self.streams.insert(sid,t)
+self.out.push(h2.encode_frame(8,0,sid,h2.u32(back)))
+}
+none=>{}
+}
+}
+// The same for the connection. A quarter of one stream's window is enough here: what other streams hold can keep the half from ever being reached.
+fn grant_conn(mut self){
+let back=self.opts.conn_window-self.recv_win-self.held
+if back>0 and(back*2>=self.opts.conn_window or back*4>=self.local.window){
+self.recv_win+=back
+self.out.push(h2.encode_frame(8,0,0,h2.u32(back)))
+}
+}
+// The bytes `take` would return.
+pub(pkg) fn queued(self)->Int{
+var n=0
+for b in self.out{
+n+=b.len()
+}
+n
+}
+// The data that waits for the windows: over all streams, and the most on one of them.
+pub(pkg) fn waiting(self)->(Int,Int){
+var n=0
+var most=0
+for id in self.streams.keys(){
+let k=self.streams[id].pend.len()
+n+=k
+if k>most{
+most=k
+}
+}
+(n,most)
+}
+// The data of one stream that waits for the windows.
+pub(pkg) fn waiting_on(self,sid:Int)->Int{
+match self.streams.get(sid){
+some(s)=>s.pend.len()
+none=>0
+}
+}
 // Queues a frame the core sends on its own (not an answer to something the host asked for): they are counted until `take`, so that a peer that sends and never reads cannot make them grow without bound.
 fn queue_ctl(mut self,frame:Bytes){
 self.out.push(frame)
@@ -556,7 +635,7 @@ if n==":method"{
 method=v
 }
 }
-self.streams.insert(sid,h2.Stream{id:sid,local_end:end,remote_end:false,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:false,trailed:false,declared:-1,got:0,bodiless:method=="HEAD",tunnel:method=="CONNECT",trail:none,answered:false})
+self.streams.insert(sid,h2.Stream{id:sid,local_end:end,remote_end:false,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:false,trailed:false,declared:-1,got:0,held:0,bodiless:method=="HEAD",tunnel:method=="CONNECT",trail:none,answered:false})
 self.write_block(sid,fields,end)?
 ok(sid)
 }
@@ -811,7 +890,7 @@ ok(ev)
 /// The milliseconds left of `Options.header_ms` for the header block that is arriving; -1 when none is, or there is no limit.
 pub fn header_left(self)->Int{
 if self.hdr_since<0 or self.opts.header_ms<=0{
-return -1
+return-1
 }
 let left=self.opts.header_ms-(self.now-self.hdr_since)
 if left>0{left}else{0}
@@ -1160,6 +1239,10 @@ return ok(())
 }
 t.trailed=true
 t.remote_end=true
+if t.declared>=0 and t.got!=t.declared{
+self.refuse(sid,h2.PROTOCOL_ERROR)
+return ok(())
+}
 self.streams.insert(sid,t)
 self.events.push(h2.Event.Headers(sid,fields,true))
 self.close_if_done(sid)
@@ -1251,7 +1334,7 @@ method=v
 }
 // A tunnel has no length: its content-length (if any) means nothing.
 let len=if method=="CONNECT"{-1}else{checked}
-let st=h2.Stream{id:sid,local_end:false,remote_end:end,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:true,trailed:false,declared:len,got:0,bodiless:method=="HEAD",tunnel:method=="CONNECT",trail:none,answered:false}
+let st=h2.Stream{id:sid,local_end:false,remote_end:end,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:true,trailed:false,declared:len,got:0,held:0,bodiless:method=="HEAD",tunnel:method=="CONNECT",trail:none,answered:false}
 if end and len>0{
 self.queue_ctl(h2.encode_frame(3,0,sid,h2.u32(h2.PROTOCOL_ERROR)))
 return ok(())
@@ -1318,7 +1401,10 @@ return ok(())
 }
 // What the layer above is given is consumed: the windows are given back as they run low.
 var back=0
-if not end and t.recv_win<=self.local.window/2{
+if self.hold{
+t.held+=b-a
+self.held+=b-a
+}else if not end and t.recv_win<=self.local.window/2{
 back=self.local.window-t.recv_win
 t.recv_win+=back
 }
@@ -1327,6 +1413,9 @@ if back>0{
 self.out.push(h2.encode_frame(8,0,f.stream,h2.u32(back)))
 }
 self.credit_conn(n)
+if self.hold and b-a<n{
+self.grant(f.stream)
+}
 self.events.push(h2.Event.Data(f.stream,f.payload.slice(a,b),end))
 self.close_if_done(f.stream)
 ok(())
@@ -1343,6 +1432,10 @@ ok(())
 }
 // The connection window is given back as it runs low.
 fn credit_conn(mut self,n:Int){
+if self.hold{
+self.grant_conn()
+return
+}
 self.conn_unacked+=n
 if self.recv_win<=self.opts.conn_window/2 or self.conn_unacked>=self.opts.conn_window/2{
 let back=self.opts.conn_window-self.recv_win

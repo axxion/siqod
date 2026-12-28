@@ -326,6 +326,66 @@ fn a_draining_server_finishes_what_it_started() {
     check("limits", "raw_drain.py", &[], "drain.txt");
 }
 
+/// Flow control: a body nobody reads stops at the window of its stream while the others go on, reset streams and padding give their windows back, a body a byte at a time costs what it holds, what
+/// `serve` reads whole is let in as far as two of the largest fit, answers nobody reads stop the handlers; and the trailers of a request, on both protocols and both ways to serve. The peak memory of
+/// the native server is that of the bounds (about 2 MiB of crumbs, 19 MiB of bodies, 16 MiB of answers and their copies), where the peers asked it to hold 335 MiB and 96 MiB.
+#[test]
+fn a_peer_that_never_reads_or_never_ends_holds_little_memory() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3");
+        return;
+    };
+    let dir = package("httpsrv-flow");
+    let want = expected("flow.txt");
+    let small: String = want.lines().filter(|l| !l.starts_with("bodies ") && !l.starts_with("answers ") && !l.starts_with("  one ended") && !l.starts_with("  a small one") && !l.starts_with("  the slow one") && !l.starts_with("  read at last")).map(|l| format!("{l}\n")).collect();
+    let (out, _) = raw_run_peak(py, &dir, &How::Interpreter, "flow", "raw_flow.py", &["0"]);
+    assert_text(&out, &small, "interpreter");
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    {
+        let exe = build(&dir, "flow");
+        for threads in ["1", "2", "8"] {
+            let (out, peak) = raw_run_peak(py, &dir, &How::Exe(exe.clone(), threads), "flow", "raw_flow.py", &["1"]);
+            assert_text(&out, &want, &format!("native, {threads} threads"));
+            eprintln!("native, {threads} threads: peak memory {peak} KiB");
+            assert!(peak == 0 || peak < 96 * 1024, "native, {threads} threads: the server used {peak} KiB");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Server.with_queue`: a connection waits for a place in the order of the line, 503 when the line is full or its time is over, a shutdown empties the line.
+#[test]
+fn a_full_server_has_a_line_with_an_end() {
+    check("queue", "raw_queue.py", &[], "queue.txt");
+}
+
+/// A time limit that ends just as a place is handed on, many times over, on eight threads: every client has an answer or a 503, and at the end both places are free.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn a_place_and_a_time_limit_that_meet_lose_nothing() {
+    let dir = package("httpsrv-handoff");
+    let exe = build(&dir, "handoff");
+    for threads in ["2", "8"] {
+        let o = common::output_within(&mut How::Exe(exe.clone(), threads).command(&dir, "handoff", &[])).unwrap();
+        assert_eq!((o.status.code(), common::text(&o.stdout).trim()), (Some(0), "all answered, 0 open, 0 wait, then 200 200"), "{threads} threads: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same line under `siq test` and `--sim`, 100 seeds: never more handlers than places, no place is lost, nobody waits past a shutdown. (Not with `--sim-race`: a plain `serve` with `get_within` over `net.fake` stops there with "unbox of an empty word" for some seeds, with or without a line. Overlapping threads are
+/// `a_full_server_has_a_line_with_an_end`, natively with 2 and 8.)
+#[test]
+fn the_line_holds_under_the_simulation() {
+    let dir = package("httpsrv-line-sim");
+    for how in [&[][..], &["--sim"][..]] {
+        let mut args = vec!["test", "tests/overload_sim.sq"];
+        args.extend_from_slice(how);
+        let o = common::siq_in(&dir, &args);
+        assert!(o.status == 0 && o.stdout.contains("3 passed, 0 failed"), "{how:?}: {}{}", o.stdout, o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The fuzz blocks find nothing (a few seconds each; `siq fuzz` for longer), on the interpreter and natively: what a client may send a server with limits.
 #[test]
 fn the_server_survives_fuzzing() {

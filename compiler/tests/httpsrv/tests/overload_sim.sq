@@ -1,0 +1,119 @@
+// The line of a server that is full, over `net.fake`, under `siq test` and under `--sim` with seeds that reorder the tasks, move the clock and cut connections: what is asserted holds for every seed.
+use std.http
+use std.sim
+use std.task
+use std.time
+fn small(srv:http.Server,places:Int)->http.Server{
+    var l=http.limits()
+    l.max_conns=places
+    l.idle_ms=2000
+    srv.with_limits(l)
+}
+test "a full server answers in turn, never over its places, and loses none of them"{
+    with net=net.fake([]){
+        // On the virtual clock the time of the line runs out for some; on the real one it must not, however slow the machine is, for the counts at the end to hold.
+        let(line,work,patience)=if sim.active() {(400,50,3000)} else {(60000,300,60000)}
+        let srv=small(http.listen("127.0.0.1",0).unwrap(),2).with_queue(3,line)
+        let base="http://127.0.0.1:{srv.port()}"
+        let busy=Atomic.new(0)
+        let most=Atomic.new(0)
+        let served=task.scope(|s|{
+            let _h=s.spawn(||{
+                let _e=srv.serve(|_r|{
+                    let n=busy.add(1)+1
+                    if n>most.load() {
+                        most.store(n)
+                    }
+                    task.sleep(work)
+                    let _n=busy.add(-1)
+                    http.reply(200,"ok")
+                })
+            })
+            let out=task.scope(|c|{
+                let hs=(0..12).map(|i|c.spawn(||{
+                    task.sleep(i*10)
+                    match http.get_within("{base}/{i}",patience) {
+                        ok(r)=>r.status
+                        err(_)=>0
+                    }
+                }))
+                hs.map(_.join())
+            })
+            assert(out.all(|x|x==200 or x==503 or x==0))
+            assert(srv.waiting()<=3)
+            // Whatever became of them, both places are free again: two clients that come one after the other are not refused.
+            task.sleep(6000)
+            assert(srv.connections()==0 and srv.waiting()==0)
+            for _ in 0..4 {
+                match http.get_within("{base}/after",3000) {
+                    ok(r)=>assert(r.status==200)
+                    err(_)=>{}
+                }
+            }
+            srv.shutdown(100)
+            out
+        })
+        assert(most.load()<=2)
+        if not sim.active() {
+            assert(served.count(|x|x==200)>=5)
+            assert(served.count(|x|x==503)>=1)
+        }
+    }
+}
+test "a shutdown empties the line at once"{
+    with net=net.fake([]){
+        let srv=small(http.listen("127.0.0.1",0).unwrap(),1).with_queue(5,60000)
+        let base="http://127.0.0.1:{srv.port()}"
+        task.scope(|s|{
+            let _h=s.spawn(||{
+                let _e=srv.serve(|_r|{
+                    task.sleep(300)
+                    http.reply(200,"ok")
+                })
+            })
+            let hs=(0..4).map(|i|s.spawn(||{
+                task.sleep(i*5)
+                match http.get_within(base,5000) {
+                    ok(r)=>r.status
+                    err(_)=>0
+                }
+            }))
+            task.sleep(100)
+            let t=time.now()
+            srv.shutdown(2000)
+            // (a minute is what each would have waited)
+            assert(time.now().since(t).millis()<10000)
+            assert(srv.waiting()==0)
+            let got=hs.map(_.join())
+            assert(got.all(|x|x==200 or x==503 or x==0))
+        })
+    }
+}
+test "no line: one more is told so at once"{
+    with net=net.fake([]){
+        let srv=small(http.listen("127.0.0.1",0).unwrap(),1).with_queue(0,1000)
+        let base="http://127.0.0.1:{srv.port()}"
+        task.scope(|s|{
+            let _h=s.spawn(||{
+                let _e=srv.serve(|_r|{
+                    task.sleep(300)
+                    http.reply(200,"ok")
+                })
+            })
+            let first=s.spawn(||match http.get_within(base,5000) {
+                ok(r)=>r.status
+                err(_)=>0
+            })
+            task.sleep(100)
+            let second=match http.get_within(base,5000) {
+                ok(r)=>r.status
+                err(_)=>0
+            }
+            let a=first.join()
+            if not sim.active() {
+                assert(a==200 and second==503)
+            }
+            srv.shutdown(100)
+        })
+    }
+}

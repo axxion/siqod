@@ -1,0 +1,83 @@
+// Two servers of std.http for tools/raw_flow.py: `siq run src/flow.sq PORTFILE` writes their ports ("STREAM WHOLE") to PORTFILE. The first is `serve_stream` (`/hold` reads its body only
+// after somebody asked for `/go`), the second `serve` with the default limits; both speak h2c, with an idle time of 10 s (a peer on a loaded machine is late by seconds, which must not end its request). A request for `/quit` at the first ends both.
+use std.env
+use std.fs
+use std.h2
+use std.http
+use std.task
+use std.url
+fn count(x:http.Exchange)->Str!net{
+var n=0
+loop{
+match x.read(){
+ok(b)=>{
+if b.is_empty(){
+return "n={n} trailers={shown(x.trailers())}"
+}
+n+=b.len()
+}
+err(_)=>return "failed after {n}"
+}
+}
+}
+fn shown(fields:List[(Str,Str)])->Str{
+fields.map(|f|"{f.0}={f.1}").join(";")
+}
+fn main()!io!net!env!fs!async{
+let a=env.args()
+var l=http.limits()
+l.idle_ms=10000
+l.max_requests=0
+var ls=l
+ls.max_body=0
+var o=h2.options()
+o.max_body=1<<40
+let streams=http.listen("127.0.0.1",0).unwrap().h2().with_limits(ls).with_h2_options(o).with_timeout(300000)
+let whole=http.listen("127.0.0.1",0).unwrap().h2().with_limits(l).with_timeout(300000)
+fs.write_text(a[0],"{streams.port()} {whole.port()}").unwrap()
+let gone=Atomic.new(0)
+let made=Atomic.new(0)
+task.scope(|t|{
+let _h=t.spawn(||{
+let _r=whole.serve(|req|{
+if req.path=="/big"{
+let _n=made.add(1)
+let n=url.query(req.query).filter(_.0=="n").map(_.1.int_or(0)).first().unwrap_or(0)
+http.reply_bytes(200,"application/octet-stream","x".repeat(n).to_bytes())
+}else if req.path=="/mirror"{
+http.Response{status:200,headers:req.headers,body:"mirrored".to_bytes()}
+}else if req.path=="/made"{
+http.reply(200,"{made.load()}")
+}else{
+http.reply(200,"{req.method} n={req.body.len()} trailers={shown(req.trailers())} as header={req.header("x-sum").is_some()}")
+}
+})
+})
+let _s=streams.serve_stream(|req,x|{
+if req.path=="/hold"{
+let seen=gone.load()
+var spent=0
+while gone.load()==seen and spent<60000{
+task.sleep(10)
+spent+=10
+}
+let _=x.send(http.reply(200,count(x)))
+}else if req.path=="/go"{
+let _=gone.add(1)
+let _=x.send(http.reply(200,"gone"))
+}else if req.path=="/gen"{
+let _=x.stream(200,[],|w|{
+let _=w.write("y".repeat(200000).to_bytes())
+})
+}else if req.path=="/early"{
+let _=x.send(http.reply(200,"early"))
+}else if req.path=="/quit"{
+streams.close()
+whole.close()
+let _=x.send(http.reply(200,"bye"))
+}else{
+let _=x.send(http.reply(200,count(x)))
+}
+})
+})
+}
