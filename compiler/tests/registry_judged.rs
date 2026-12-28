@@ -631,3 +631,27 @@ fn a_part_of_a_version_past_a_number_is_refused() {
     ok(&siq(&user, &["add", "tidy", "--registry", &reg]));
     ok(&siq(&user, &["check"]));
 }
+
+/// A package is judged by its own calls of `dbg`, wherever its directory is, and not by those of a release it depends on.
+#[test]
+fn publish_tells_the_dbg_of_the_package_from_that_of_a_dependency() {
+    const TRACED: &str = "pub fn one() -> Int {\n    dbg(1)\n}\n";
+    let root = common::scratch("judged-dbg");
+    let out = root.join("out").to_str().unwrap().replace('\\', "/");
+    write(&root, ".siq/pkg/mine/siq.toml", toml("mine", "0.1.0", "", ""));
+    write(&root, ".siq/pkg/mine/src/lib.sq", TRACED);
+    let absolute = root.join(".siq/pkg/mine").to_str().unwrap().replace('\\', "/");
+    for at in [".siq/pkg/mine", "./.siq/pkg/mine", &absolute] {
+        let o = siq(&root, &["pkg", "publish", at, "--registry", &out]);
+        refused(&o, "the package calls `dbg`");
+        assert!(!root.join("out").exists(), "{at}: something was published");
+    }
+    // The dependency has one (published by a tool that let it pass): not this package's to mend.
+    let reg = registry(&root.join("reg"), &[&release("tidy", "0.1.0", "", "", TRACED, "")]);
+    write(&root, "user/siq.toml", toml("user", "0.1.0", "", ""));
+    write(&root, "user/src/lib.sq", "use tidy\n\npub fn two() -> Int {\n    tidy.one() + 1\n}\n");
+    let user = root.join("user");
+    ok(&siq(&user, &["add", "tidy", "--registry", &reg]));
+    write(&user, "siq.toml", toml("user", "0.1.0", "", "tidy = \"0.1.0\""));
+    ok(&siq(&user, &["pkg", "publish", "--registry", &out]));
+}
