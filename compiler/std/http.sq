@@ -65,6 +65,10 @@ impl http.Response{
 pub fn header(self,name:Str)->Opt[Str]{
 http.find_header(self.headers,name)
 }
+/// The trailers of a response that `http` received: the fields that came after its body (a chunked body of HTTP/1.1, or HTTP/2), `[]` when there were none. As for a request (`Request.trailers`), they are apart from `headers` and `header` does not find them, and there are at most 100 fields and 64 KiB of them (more is `Err.Bad`); one that belongs in the head (RFC 9110 6.5.1) or is not a field is dropped. They are kept as the pseudo headers `:sent-after-NAME`, which are not sent on. Not those of `with_trailers`, which are to be sent.
+pub fn trailers(self)->List[(Str,Str)]{
+http.plain_trailers(self.headers)
+}
 /// The body as text (U+FFFD for bytes that are not UTF-8).
 pub fn text(self)->Str{
 http.text_of(self.body)
@@ -872,8 +876,16 @@ return err(http.Err.Net(net.Err.Reset))
 let(_line,version,status,headers)=r.status_head()?
 let bodiless=head_only or status==204 or status==304 or(status>=100 and status<200)
 let(body,framed)=if bodiless{(Bytes.of([]),true)}else{r.body(headers,true)?}
+var fields:List[(Str,Str)]=[]
+for l in r.after{
+match l.find(":"){
+some(i)=>fields.push((l[0..i],l[i+1..l.len()]))
+none=>{}
+}
+}
+let after=http.received_trailers(fields)?
 let again=framed and version=="HTTP/1.1"and not http.says_close(headers)
-ok((http.Response{status:status,headers:headers,body:body},again))
+ok((http.Response{status:status,headers:headers+after,body:body},again))
 }
 fn says_close(headers:List[(Str,Str)])->Bool{
 http.find_header(headers,"Connection").unwrap_or("").lower().contains("close")
@@ -2587,9 +2599,11 @@ stop:Opt[Atomic[Int]]
 crlf:Bool
 // The most bytes `body` takes (0: no limit).
 max_body:Int
+// The trailer lines of the chunked body that `body` read last.
+after:List[Str]
 }
 fn reader(c:http.Stream)->http.Reader{
-http.Reader{c:c,seen:false,buf:Bytes.of([]),pos:0,limit:0,maxh:0,by:0,used:0,strict:false,idle:0,stop:none,crlf:false,max_body:http.MAX_BODY}
+http.Reader{c:c,seen:false,buf:Bytes.of([]),pos:0,limit:0,maxh:0,by:0,used:0,strict:false,idle:0,stop:none,crlf:false,max_body:http.MAX_BODY,after:[]}
 }
 impl http.Reader{
 // Reads more into the buffer; false at the end of the stream.
@@ -2926,9 +2940,7 @@ return err(http.Err.Bad(if self.strict{http.E_HEAD_BIG}else{"more than 100 trail
 if bytes>65536{
 return err(http.Err.Bad(if self.strict{http.E_HEAD_BIG}else{"trailer lines longer than 64 KiB together"}))
 }
-if self.strict{
 out.push(t)
-}
 }
 }
 fn chunked(mut self)->Res[Bytes,http.Err]!net{
@@ -2937,7 +2949,7 @@ var total=0
 loop{
 let size=http.chunk_len_of(self.line()?)?
 if size==0{
-let _t=self.trailers()?
+self.after=self.trailers()?
 return ok(Bytes.join_all(parts))
 }
 // (compared as a difference: a chunk size near the largest `Int` must not wrap the sum)
@@ -3395,6 +3407,22 @@ out.push((http.AFTER_PREFIX+k,v.trim()))
 ok(out)
 }
 // The lines after a chunked request body as fields. No space may stand before the colon and no line may go on in the next, as in a head.
+// The trailers of a response as they are kept in `Response.headers`: like `trailers_of`, but a field that may not be a trailer is dropped and the rest of the response stands.
+fn received_trailers(fields:List[(Str,Str)])->Res[List[(Str,Str)],http.Err]{
+var out:List[(Str,Str)]=[]
+var size=0
+for(k,v)in fields{
+size+=k.byte_len()+v.byte_len()+4
+if out.len()>=100 or size>65536{
+return err(http.Err.Bad("more than 100 trailer fields, or 64 KiB of them"))
+}
+if not http.is_token(k)or not http.hdr_value_ok(v)or http.NOT_TRAILERS.contains(k.lower()){
+continue
+}
+out.push((http.AFTER_PREFIX+k,v.trim()))
+}
+ok(out)
+}
 fn trailer_lines(lines:List[Str])->Res[List[(Str,Str)],http.Err]{
 var fields:List[(Str,Str)]=[]
 for line in lines{
@@ -3954,7 +3982,18 @@ st=v.int_or(0)
 plain.push((k,v))
 }
 }
-if st>=200 and status[i]==0{
+if status[i]>0{
+// The second head of an answer: its trailers.
+match http.received_trailers(plain){
+ok(tr)=>heads[i].extend(tr)
+err(e)=>{
+results[i]=err(e)
+state[i]=2
+left-=1
+continue
+}
+}
+}else if st>=200{
 status[i]=st
 heads[i]=plain
 }
