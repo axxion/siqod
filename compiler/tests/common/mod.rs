@@ -29,20 +29,6 @@ pub fn host_target() -> &'static str {
     }
 }
 
-/// Whether `siq build --lib` makes no library for this host (AArch64 Linux so far), which it is asked; it says so, for a test that has to load one.
-pub fn no_library_here() -> bool {
-    if !cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        return false;
-    }
-    let dir = program("probe.sq", "@export(c)\nfn one() -> I32 {\n    1\n}\n");
-    let o = siq_in(&dir, &["build", "probe.sq", "--lib", "-o", "probe.so"]);
-    let none = o.status != 0 && o.stderr.contains("`--lib` writes a shared library for");
-    if none {
-        eprintln!("skipped: `siq build --lib` has no shared library for linux-arm64 yet, so none is loaded");
-    }
-    none
-}
-
 /// The repository root.
 pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")

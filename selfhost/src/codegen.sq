@@ -13751,7 +13751,8 @@ fn c_param_locs(self,tys:List[types.Ty])->Opt[List[Loc]]{
 var out:List[Loc]=[]
 var ni=0
 var nf=0
-let win=self.target==TARGET_WINDOWS
+// (Windows on ARM64 has the registers of AAPCS64, each kind counted by itself)
+let win=self.target==TARGET_WINDOWS and not self.a.arm
 let ints=if self.a.arm{[7,6,2,1,8,9,10,11]}else if win{[1,2,8,9]}else{[7,6,2,1,8,9]}
 for k in 0..tys.len(){
 let fl=is_float_ty(tys[k])
@@ -13880,7 +13881,7 @@ fn lib_enter(mut self){
 let at=self.memo_table("lib.lock",16)
 let mine=self.a.new_label()
 let spin=self.a.new_label()
-if self.target==TARGET_LINUX{
+if self.target==TARGET_LINUX and not self.a.arm{
 // The thread pointer (`mov rax, fs:[0]`: the loader of the host set it): a system call would change rcx.
 self.a.data([0x64,0x48,0x8B,0x04,0x25,0,0,0,0])
 }else{
@@ -13969,6 +13970,14 @@ self.a.bind(done)
 self.a.store_imm(B8,x64.mem_base(RDX,0),0)
 self.a.mov_ri(RAX,0)
 self.a.movq_xr(0,RAX)
+if self.a.arm{
+// Where C looks for a result on AArch64: x0 and x1, d0 to d3 (the fields of a struct of floats).
+self.a.mov_ri(RDI,0)
+self.a.mov_ri(RSI,0)
+for k in 1..4{
+self.a.movq_xr(k,RAX)
+}
+}
 }
 self.a.bind(after)
 let out=self.a.new_label()
@@ -13976,7 +13985,13 @@ self.a.load(B64,R10,x64.mem_data(lock+8))
 self.a.alu_ri(x64.ALU_SUB,B64,R10,1)
 self.a.store(B64,x64.mem_data(lock+8),R10)
 self.a.jcc(x64.CC_NE,out)
+if self.a.arm{
+// The next owner, on another core, sees what this call wrote: a plain store may pass the ones before it on AArch64.
+self.a.mov_ri(R10,0)
+self.a.store_release(x64.mem_data(lock),R10)
+}else{
 self.a.store_imm(B64,x64.mem_data(lock),0)
+}
 self.a.bind(out)
 }
 fn lib_unrecord(mut self){
@@ -14035,6 +14050,13 @@ self.fenv_guard_here()
 // 5.12w1: the entry of a function a library exports (not the address `Ptr.of` took of a function of a program): one thread at a time (the owner word), and a step that contains a trap.
 let export=self.cx.lib and self.is_lib_export(fid)
 let land=self.a.new_label()
+// AArch64: x8 (the address of a result in memory), x6 and x7 (the seventh and eighth argument) are rax, r10 and r11 here, which the entry below uses: they wait in the frame.
+let keep_args=arm and self.cx.lib
+if keep_args{
+self.a.store(B64,x64.mem_base(RSP,0),RAX)
+self.a.store(B64,x64.mem_base(RSP,8),R10)
+self.a.store(B64,x64.mem_base(RSP,16),R11)
+}
 if export{
 self.lib_enter()
 }
@@ -14054,6 +14076,12 @@ self.a.load(B64,R10,x64.mem_base(RAX,runtime.C_TOP))
 self.a.push(RAX)
 self.a.push(R10)
 self.a.store_imm(B64,x64.mem_base(RAX,runtime.C_TOP),0)
+}
+let above=if not self.cx.contain{0}else if export{runtime.R_SIZE}else{16}
+if keep_args{
+self.a.load(B64,RAX,x64.mem_base(RSP,above))
+self.a.load(B64,R10,x64.mem_base(RSP,above+8))
+self.a.load(B64,R11,x64.mem_base(RSP,above+16))
 }
 if simple{
 var moves:List[(Loc,Loc,Bool)]=[]
@@ -14083,7 +14111,7 @@ if arm{
 self.a.mov_rr(B64,RDI,RAX)
 }
 }else{
-let in_base=if arm{40+160}else{extra+8*saved.len()+8+(if win{32}else{0})+(if export{runtime.R_SIZE}else if self.cx.contain{16}else{0})}
+let in_base=if arm{40+160+above}else{extra+8*saved.len()+8+(if win{32}else{0})+(if export{runtime.R_SIZE}else if self.cx.contain{16}else{0})}
 self.cthunk_agg(f,fid,in_base)
 }
 if export{
@@ -14566,6 +14594,28 @@ pub const TARGET_FREESTANDING=3
 /// Static Linux AArch64: the Linux runtime translated to AArch64 like the macOS one, its system calls
 /// renumbered (and the x86-64 calls AArch64 lacks rewritten) by a shim (`runtime.emit_linux_shim`).
 pub const TARGET_LINUX_ARM64=5
+/// The targets `siq build --lib` writes a library for (the Android targets have their own shared object, an app).
+pub fn lib_target(t:Int)->Bool{
+t==TARGET_WINDOWS or t==TARGET_WINDOWS_ARM64 or t==TARGET_LINUX or t==TARGET_LINUX_ARM64 or t==TARGET_MACOS
+}
+// Whether one of the functions `needed` uses the builtin `name`.
+fn uses_builtin(funcs:List[sir.Func],needed:List[Int],name:Str)->Bool{
+for k in needed{
+for blk in funcs[k].blocks{
+for x in blk.insts{
+match funcs[k].values[x].def{
+DInst(IBuiltin(n,_))=>{
+if n==name{
+return true
+}
+}
+_=>{}
+}
+}
+}
+}
+false
+}
 /// An Android app's shared object for x86-64 (the emulator) and AArch64: the Linux runtime of `TARGET_LINUX` and
 /// `TARGET_LINUX_ARM64` with the entry and output of `runtime.emit_android`. Android executables (for `adb shell`)
 /// are the Linux ones, linked against bionic (`elf.link_android`).
@@ -14974,11 +15024,8 @@ return err(he)
 // 5.12w1 (`siq build --lib`): a library has no `main`; its roots are the `@export(c)` functions, whose C entries are its exports.
 var lib_exports:List[(Str,Int)]=[]
 if cx.lib{
-if winarm{
-return err(["error[E0218]: `--lib` is not made for `--target windows-arm64` yet: a DLL needs the entry of the system (see `siq explain E0218`)"])
-}
-if wanted!=TARGET_WINDOWS and wanted!=TARGET_LINUX and wanted!=TARGET_MACOS{
-return err(["error[E0218]: `--lib` writes a shared library for `--target windows` (a DLL), `--target linux` (a shared object) and `--target macos` (a dynamic library) (see `siq explain E0218`)"])
+if not lib_target(wanted){
+return err(["error[E0218]: `--lib` writes a shared library for `--target windows` and `windows-arm64` (a DLL), `linux` and `linux-arm64` (a shared object) and `macos` (a dynamic library) (see `siq explain E0218`)"])
 }
 match c_exports(cx,funcs){
 ok(e)=>lib_exports=e
@@ -15051,6 +15098,8 @@ if winarm{
 g.a.arm=true
 g.a.winarm=true
 }
+// The host of a library has signal handlers of its own, and a program that takes signals has the stub of `proc`: neither runs on another stack.
+g.a.sp_low=g.a.arm and(cx.lib or uses_builtin(funcs,needed,"proc.sys_signal_stub"))
 g.tm=tm
 g.rc_on=regs
 g.a.trace=regs
@@ -15241,7 +15290,7 @@ return err(["the profiler's `prof.sample` is not in the program"])
 g.emit_prof_stub(sample)
 }
 // Without an operating system there are no files, clocks, processes, sockets or C library.
-if winarm and g.uses_callbacks{
+if winarm and g.uses_callbacks and not cx.lib{
 return err(["error[E0218]: a `windows-arm64` program has no C callbacks yet: `Ptr.of` and `@export(c)` are not there (the entry of a C caller is not made for ARM64; see `siq explain E0218`)"])
 }
 if target==TARGET_UEFI_X86_64 and(g.uses_sys or g.uses_net or not g.imports.is_empty()){
@@ -15417,7 +15466,7 @@ let entry=if is_freestanding(target){
 runtime.emit_freestanding(mut g.a,g.labels[m],g.rt,mut g.st,opts,layout.0,layout.1,boot,layout.2-16-runtime.RV_TRAP_STACK,handler_labels,arena_size,if uefi{layout.0}else{-1},user,bare_stacks(layout.0+if user{0}else if uefi{runtime.UEFI_WORDS}else{8+runtime.CONSOLE}))
 }else if windows and cx.lib{
 runtime.emit_windows_dll(mut g.a,g.rt,mut g.st,opts)
-}else if target==TARGET_LINUX and cx.lib{
+}else if(target==TARGET_LINUX or target==TARGET_LINUX_ARM64)and cx.lib{
 runtime.emit_linux_dll(mut g.a,g.rt,mut g.st,opts,lib_fini)
 }else if windows{
 runtime.emit_windows(mut g.a,g.labels[m],g.rt,mut g.st,opts)
@@ -15464,7 +15513,7 @@ var lib_entries:List[(Str,Int)]=[]
 for e in lib_labels{
 lib_entries.push((e.0,g.a.label_pos(e.1)))
 }
-ok(Native{a:g.a,traps:g.traps,needed:needed,starts:starts,funcs_end:funcs_end,entry:g.a.label_pos(entry),data_size:data_size,imports:imports,debug:debug,cstrings:cstrings,exports:lib_entries,fini:if cx.lib and target==TARGET_LINUX{g.a.label_pos(lib_fini)}else{-1}})
+ok(Native{a:g.a,traps:g.traps,needed:needed,starts:starts,funcs_end:funcs_end,entry:g.a.label_pos(entry),data_size:data_size,imports:imports,debug:debug,cstrings:cstrings,exports:lib_entries,fini:if cx.lib and(target==TARGET_LINUX or target==TARGET_LINUX_ARM64){g.a.label_pos(lib_fini)}else{-1}})
 }
 // The program compiled with the runtime for Linux, in the format of `siq code --rt`: `F name` and the
 // hex of each function `main` reaches, `H` and the hex of everything after them (drop functions,

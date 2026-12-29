@@ -141,10 +141,19 @@ fn host() -> Option<Host> {
 
 /// Run `exe` (a file of `dir`) on the host with `args`: its status and its two streams.
 fn run_there(h: &Host, exe: &Path, args: &str) -> common::Out {
+    run_command(h, exe, &[], &format!("{} {args}", exe.file_name().unwrap().to_string_lossy()))
+}
+
+/// Run `command` in a directory of the host that holds `exe` and `files`: its status and its two streams, in files named after `exe`.
+fn run_command(h: &Host, exe: &Path, files: &[&Path], command: &str) -> common::Out {
     match h {
         Host::Here => {
-            let o = Command::new(exe).current_dir(exe.parent().unwrap()).args(args.split_whitespace()).output().unwrap();
-            common::out_of(o)
+            let mut c = Command::new("cmd");
+            c.arg("/d").arg("/c").current_dir(exe.parent().unwrap());
+            for w in command.split_whitespace() {
+                c.arg(w);
+            }
+            common::out_of(c.output().unwrap())
         }
         Host::Remote { ssh, key, dir } => {
             let name = exe.file_name().unwrap().to_string_lossy().to_string();
@@ -152,8 +161,17 @@ fn run_there(h: &Host, exe: &Path, args: &str) -> common::Out {
             cp.args(ssh_options(key)).arg(exe).arg(format!("{ssh}:{}/{name}", dir.replace('\\', "/")));
             let c = common::run_limited(cp, 120);
             assert_eq!(c.status, 0, "scp: {}", c.stderr);
+            let mut names = String::new();
+            for f in files {
+                let n = f.file_name().unwrap().to_string_lossy().to_string();
+                let mut cp = Command::new("scp");
+                cp.args(ssh_options(key)).arg(f).arg(format!("{ssh}:{}/{n}", dir.replace('\\', "/")));
+                let c = common::run_limited(cp, 120);
+                assert_eq!(c.status, 0, "scp: {}", c.stderr);
+                names += &format!(" {n}");
+            }
             // The standard streams go to files and come back, so that the status is the program's and not the shell's.
-            let cmd = format!("cd /d {dir} && {name} {args} > {name}.out 2> {name}.err & call echo %^errorlevel% > {name}.rc");
+            let cmd = format!("cd /d {dir} && {command} > {name}.out 2> {name}.err & call echo %^errorlevel% > {name}.rc");
             let mut r = Command::new("ssh");
             r.args(ssh_options(key)).arg(ssh).arg(cmd);
             let o = common::run_limited(r, 300);
@@ -168,7 +186,7 @@ fn run_there(h: &Host, exe: &Path, args: &str) -> common::Out {
             };
             let (out, err, rc) = (fetch("out"), fetch("err"), fetch("rc"));
             let mut rm = Command::new("ssh");
-            rm.args(ssh_options(key)).arg(ssh).arg(format!("cd /d {dir} && del /q {name} {name}.out {name}.err {name}.rc"));
+            rm.args(ssh_options(key)).arg(ssh).arg(format!("cd /d {dir} && del /q {name} {name}.out {name}.err {name}.rc{names}"));
             let _ = common::run_limited(rm, 60);
             common::Out { status: String::from_utf8_lossy(&rc).trim().parse().unwrap_or(-1), stdout: common::text(&out), stderr: common::text(&err) }
         }
@@ -208,4 +226,33 @@ fn programs_run_natively_and_print_what_the_interpreter_prints() {
     let s = run_there(&h, &exe, "deep");
     assert_eq!(s.status, 101, "{}", s.stderr);
     assert!(s.stderr.starts_with("error: stack overflow: recursion too deep\n"), "{}", s.stderr);
+}
+
+/// `siq build --lib --target windows-arm64`: a DLL whose exports are called by code of the system and not of Siqod (`winarm64/callers.ps1`): .NET with integers and floats mixed, more arguments than
+/// registers, structs in registers and in memory, traps, threads that .NET and the system started, `qsort` with an export as its comparison, and 200 loads; then by a Siqod program (`dll/host.sq`).
+#[test]
+fn a_dll_is_called_by_dotnet_the_c_runtime_the_system_and_a_siqod_program() {
+    let dir = common::scratch("winarm64-dll");
+    let lib = |name: &str| {
+        let o = common::siq_in(&dir, &["build", source("compiler/tests/dll/mathlib.sq").to_str().unwrap(), "--target", "windows-arm64", "--lib", "-o", name]);
+        assert_eq!(o.status, 0, "{}", o.stderr);
+        dir.join(name)
+    };
+    let (dll, copy) = (lib("wmath.dll"), lib("wmath2.dll"));
+    let Some(h) = host() else {
+        eprintln!("no Windows on ARM64 machine (this host is not one, SIQ_WINARM_SSH and SIQ_WINARM_DIR are not set): the run test is skipped");
+        return;
+    };
+    let script = dir.join("callers.ps1");
+    std::fs::copy(source("compiler/tests/winarm64/callers.ps1"), &script).unwrap();
+    let o = run_command(&h, &dll, &[&copy, &script], "powershell -NoProfile -ExecutionPolicy Bypass -File callers.ps1 .\\wmath.dll .\\wmath2.dll");
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.stdout.replace("\r\n", "\n"), "process Arm64\nevery export\ntraps\nthreads\nthread start\nqsort\nloaded and freed 200 times\n");
+    let exe = dir.join("whost.exe");
+    std::fs::write(&exe, build(&dir, &source("compiler/tests/dll/host.sq"), "windows-arm64", &[]).unwrap()).unwrap();
+    let dll = lib("wmath3.dll");
+    let o = run_command(&h, &exe, &[&dll], "set SIQ_DLL_LIB=.\\wmath3.dll&& set SIQ_DLL_TRAPS=1&& whost.exe");
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let round = |n: u32| format!("round {n}: missing true\nadd 5 -2147483648 0\nscale 6.0\nfact 2432902008176640000 0\ntraps 2 integer overflow: does not fit in Int\nfill 4080 240 255 0 15\n");
+    assert_eq!(o.stdout, format!("{}{}missing library: err\n", round(1), round(2)));
 }

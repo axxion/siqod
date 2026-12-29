@@ -32,6 +32,7 @@ struct Section {
 /// A PE32+ image as the loader reads it.
 struct Pe {
     bytes: Vec<u8>,
+    machine: usize,
     sections: Vec<Section>,
     characteristics: usize,
     dll_characteristics: usize,
@@ -45,7 +46,7 @@ fn parse(bytes: Vec<u8>) -> Pe {
     assert_eq!(&bytes[0..2], b"MZ");
     let pe = u32_at(&bytes, 60);
     assert_eq!(&bytes[pe..pe + 4], b"PE\0\0");
-    assert_eq!(u16_at(&bytes, pe + 4), 0x8664, "machine: x86-64");
+    let machine = u16_at(&bytes, pe + 4);
     let nsec = u16_at(&bytes, pe + 6);
     let opt_size = u16_at(&bytes, pe + 20);
     let characteristics = u16_at(&bytes, pe + 22);
@@ -63,7 +64,7 @@ fn parse(bytes: Vec<u8>) -> Pe {
         let name = String::from_utf8_lossy(&bytes[s..s + 8]).trim_end_matches('\0').to_string();
         sections.push(Section { name, vsize: u32_at(&bytes, s + 8), rva: u32_at(&bytes, s + 12), raw: u32_at(&bytes, s + 16), ptr: u32_at(&bytes, s + 20), flags: u32_at(&bytes, s + 36) });
     }
-    Pe { bytes, sections, characteristics, dll_characteristics, entry, base, image_size, dirs }
+    Pe { bytes, machine, sections, characteristics, dll_characteristics, entry, base, image_size, dirs }
 }
 
 impl Pe {
@@ -148,17 +149,18 @@ impl Pe {
 }
 
 const NAMES: &[&str] = &[
-    "add_i32", "checked_add", "divide", "dot", "fact", "fill", "flip", "half", "make_buffer", "mixed", "narrow", "next_char", "release", "scale", "squares_total", "sum6", "swap", "wide",
+    "add_i32", "checked_add", "compare", "deep", "divide", "dot", "fact", "fill", "flip", "half", "make_buffer", "mixed", "narrow", "next_char", "release", "scale", "squares_total", "stretch", "sum10",
+    "sum6", "swap", "three", "wide",
 ];
 
 fn mathlib() -> PathBuf {
     common::root().join("compiler/tests/dll/mathlib.sq")
 }
 
-/// The DLL of `mathlib.sq`, built for Windows (on any host), once for the tests that only read it.
-fn windows_dll() -> Vec<u8> {
+/// The DLL of `mathlib.sq`, built for Windows (`target`, on any host), once for the tests that only read it.
+fn windows_dll(target: &str) -> Vec<u8> {
     let dir = common::scratch("dll-image");
-    let o = common::siq_in(&dir, &["build", &mathlib().to_string_lossy(), "--target", "windows", "--lib", "-o", "mathlib.dll"]);
+    let o = common::siq_in(&dir, &["build", &mathlib().to_string_lossy(), "--target", target, "--lib", "-o", "mathlib.dll"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     let bytes = std::fs::read(dir.join("mathlib.dll")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -168,10 +170,17 @@ fn windows_dll() -> Vec<u8> {
 /// The headers of the DLL are what a loader needs, and the export table is a table `GetProcAddress` can search.
 #[test]
 fn a_dll_has_the_headers_and_the_export_table_of_a_library() {
-    let bytes = windows_dll();
-    let again = windows_dll();
+    for (target, machine) in [("windows", 0x8664), ("windows-arm64", 0xAA64)] {
+        check_dll(target, machine);
+    }
+}
+
+fn check_dll(target: &str, machine: usize) {
+    let bytes = windows_dll(target);
+    let again = windows_dll(target);
     assert!(bytes == again, "two builds differ");
     let pe = parse(bytes);
+    assert_eq!(pe.machine, machine, "{target}");
     assert_eq!(pe.characteristics & 0x2000, 0x2000, "IMAGE_FILE_DLL");
     assert_eq!(pe.characteristics & 0x0002, 0x0002, "an executable image");
     assert_eq!(pe.characteristics & 0x0020, 0x0020, "addresses above 2 GiB");
@@ -255,12 +264,18 @@ fn elf_hash(name: &str) -> u32 {
 /// `dlsym` finds them (a bucket, then the chain), each a function of the code segment; the soname, the initial and final functions.
 #[test]
 fn a_shared_object_has_the_tables_the_loader_searches() {
+    for (target, machine, page) in [("linux", 62, 4096), ("linux-arm64", 183, 65536)] {
+        check_shared_object(target, machine, page);
+    }
+}
+
+fn check_shared_object(target: &str, machine: usize, page: u64) {
     let dir = common::scratch("so-image");
-    let o = common::siq_in(&dir, &["build", &mathlib().to_string_lossy(), "--target", "linux", "--lib", "-o", "libmath.so"]);
+    let o = common::siq_in(&dir, &["build", &mathlib().to_string_lossy(), "--target", target, "--lib", "-o", "libmath.so"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     let b = std::fs::read(dir.join("libmath.so")).unwrap();
     let again = {
-        let o = common::siq_in(&dir, &["build", &mathlib().to_string_lossy(), "--target", "linux", "--lib", "-o", "libmath.so"]);
+        let o = common::siq_in(&dir, &["build", &mathlib().to_string_lossy(), "--target", target, "--lib", "-o", "libmath.so"]);
         assert_eq!(o.status, 0);
         std::fs::read(dir.join("libmath.so")).unwrap()
     };
@@ -268,7 +283,7 @@ fn a_shared_object_has_the_tables_the_loader_searches() {
     assert_eq!(&b[0..4], b"\x7fELF");
     assert_eq!((b[4], b[5], b[7]), (2, 1, 0), "64-bit, little-endian, System V");
     assert_eq!(u16_at(&b, 16), 3, "ET_DYN");
-    assert_eq!(u16_at(&b, 18), 62, "x86-64");
+    assert_eq!(u16_at(&b, 18), machine, "{target}: machine");
     assert_eq!(u64_at(&b, 24), 0, "no entry point: a library");
     let phoff = u64_at(&b, 32) as usize;
     let (phentsize, phnum) = (u16_at(&b, 54), u16_at(&b, 56));
@@ -282,7 +297,8 @@ fn a_shared_object_has_the_tables_the_loader_searches() {
             1 => {
                 assert!(memsz >= filesz && off + filesz <= b.len() as u64);
                 assert_eq!(off % align, vaddr % align, "file offset and address agree modulo the page");
-                loads.push((flags, vaddr, memsz));
+                assert_eq!(align, page, "{target}: the largest page of the kernels of the target");
+                loads.push((flags, vaddr, memsz, off));
             }
             2 => dynamic = Some((off as usize, filesz as usize)),
             0x6474e551 => stack = Some(flags),
@@ -292,6 +308,7 @@ fn a_shared_object_has_the_tables_the_loader_searches() {
     assert_eq!(loads.len(), 2);
     assert_eq!(loads[0].0, 5, "read and execute");
     assert_eq!(loads[1].0, 6, "read and write");
+    assert!(loads[1].1 / page > (loads[0].1 + loads[0].2 - 1) / page, "{target}: the two segments share no page");
     assert_eq!(stack, Some(6), "the stack is not executable");
     let (doff, dsize) = dynamic.unwrap();
     let mut tags = std::collections::HashMap::new();
@@ -520,6 +537,10 @@ mod live {
     #[cfg(all(unix, not(target_os = "macos")))]
     const NOLOAD: i32 = 4;
 
+    unsafe extern "C" {
+        fn qsort(base: *mut i64, n: usize, size: usize, compare: *const c_void);
+    }
+
     pub struct Lib(pub *mut c_void);
     unsafe impl Send for Lib {}
     unsafe impl Sync for Lib {}
@@ -596,6 +617,14 @@ mod live {
         pub b: i32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Big {
+        pub a: i64,
+        pub b: i64,
+        pub c: i64,
+    }
+
     pub fn build(tag: &str) -> (PathBuf, PathBuf) {
         let dir = common::scratch(tag);
         let name = format!("{tag}.{}", if cfg!(windows) { "dll" } else if cfg!(target_os = "macos") { "dylib" } else { "so" });
@@ -633,6 +662,18 @@ mod live {
             assert_eq!(mixed(1, 2.0, 3, 4.0, 5), 54321.0);
             let fact: extern "C" fn(i64) -> i64 = lib.get("fact");
             assert_eq!((fact(0), fact(1), fact(20)), (1, 1, 2432902008176640000));
+            let sum10: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = lib.get("sum10");
+            assert_eq!(sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 385);
+            let three: extern "C" fn(i64) -> Big = lib.get("three");
+            assert_eq!(three(7), Big { a: 7, b: 14, c: 21 });
+            let stretch: extern "C" fn(Vec2, f64) -> Vec2 = lib.get("stretch");
+            assert_eq!(stretch(Vec2 { x: 3.0, y: 4.0 }, 2.0), Vec2 { x: 6.0, y: 8.0 });
+            let mut v: Vec<i64> = (0..500i64).map(|k| (k * 48271 + 11) % 65537 - 30000).collect();
+            let mut want = v.clone();
+            want.sort();
+            let compare: *const c_void = lib.get("compare");
+            qsort(v.as_mut_ptr(), v.len(), 8, compare);
+            assert_eq!(v, want, "the C library sorts with an export as its comparison");
             let dot: extern "C" fn(Vec2, Vec2) -> f64 = lib.get("dot");
             assert_eq!(dot(Vec2 { x: 1.0, y: 2.0 }, Vec2 { x: 3.0, y: 4.0 }), 11.0);
             let swap: extern "C" fn(Pair) -> Pair = lib.get("swap");
@@ -666,9 +707,6 @@ mod live {
 #[cfg(any(windows, unix))]
 #[test]
 fn a_dll_is_loaded_called_unloaded_and_loaded_again_by_a_c_caller() {
-    if common::no_library_here() {
-        return;
-    }
     use live::*;
     let (dir, dll) = build("dll-load");
     let lib = Lib::open(&dll);
@@ -699,13 +737,10 @@ fn a_dll_is_loaded_called_unloaded_and_loaded_again_by_a_c_caller() {
 }
 
 /// A trap in a call does not end the host (it is contained at the entry of the export: the call gives 0 and the runtime of the library says what happened), a deep
-/// recursion and a division by zero too; the library goes on after it. Where the containment of 9.350 exists: x86-64 Windows and Linux, not macOS.
+/// recursion and a division by zero too; the library goes on after it. On Windows and Linux; not on macOS.
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 #[test]
 fn a_trap_in_a_call_does_not_end_the_host() {
-    if common::no_library_here() {
-        return;
-    }
     use live::*;
     let (dir, dll) = build("dll-trap");
     let lib = Lib::open(&dll);
@@ -728,6 +763,13 @@ fn a_trap_in_a_call_does_not_end_the_host() {
             assert_eq!(add(i32::MIN, -1), 0);
         }
         assert_eq!(count(), 3 + 20_000);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // The whole of a struct is 0, not its first register only.
+            let stretch: extern "C" fn(Vec2, f64) -> Vec2 = lib.get("stretch");
+            assert_eq!(stretch(Vec2 { x: 3.0, y: 4.0 }, -1.0), Vec2 { x: 0.0, y: 0.0 });
+            assert_eq!(message(), "a negative factor");
+        }
     }
     assert!(lib.close());
     let _ = std::fs::remove_dir_all(&dir);
@@ -737,9 +779,6 @@ fn a_trap_in_a_call_does_not_end_the_host() {
 #[cfg(any(windows, unix))]
 #[test]
 fn calls_from_several_threads_are_taken_one_at_a_time() {
-    if common::no_library_here() {
-        return;
-    }
     use live::*;
     let (dir, dll) = build("dll-threads");
     let lib = std::sync::Arc::new(Lib::open(&dll));
@@ -774,9 +813,6 @@ fn calls_from_several_threads_are_taken_one_at_a_time() {
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 #[test]
 fn unloading_gives_the_memory_back() {
-    if common::no_library_here() {
-        return;
-    }
     use live::*;
     let (dir, dll) = build("dll-memory");
     let working_set = || -> usize {
@@ -838,9 +874,6 @@ fn unloading_gives_the_memory_back() {
 #[cfg(any(windows, unix))]
 #[test]
 fn a_siqod_program_opens_the_library_and_calls_it_through_function_pointers() {
-    if common::no_library_here() {
-        return;
-    }
     let (dir, dll) = live::build("dll-host");
     let exe = dir.join("host.exe");
     let o = common::siq_in(&dir, &["build", &common::root().join("compiler/tests/dll/host.sq").to_string_lossy(), "-o", &exe.to_string_lossy()]);
@@ -875,12 +908,60 @@ fn the_standard_library_exports_are_not_the_libraries() {
 fn the_default_name_of_a_library_is_the_one_a_host_looks_for() {
     let dir = common::scratch("dll-default-name");
     std::fs::write(dir.join("logic.sq"), "@export(c)\npub fn one() -> Int {\n    1\n}\n").unwrap();
-    for (target, want) in [("windows", "logic.dll"), ("linux", "liblogic.so"), ("macos", "liblogic.dylib")] {
+    for (target, want) in [("windows", "logic.dll"), ("windows-arm64", "logic.dll"), ("linux", "liblogic.so"), ("linux-arm64", "liblogic.so"), ("macos", "liblogic.dylib")] {
         let o = common::siq_in(&dir, &["build", "logic.sq", "--target", target, "--lib"]);
         assert_eq!(o.status, 0, "{target}: {}{}", o.stdout, o.stderr);
         assert!(dir.join(want).exists(), "{target}: {want} is not there");
     }
     let host = if cfg!(windows) { "logic.dll" } else if cfg!(target_os = "macos") { "liblogic.dylib" } else { "liblogic.so" };
     assert!(dir.join(host).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A host has handlers of signals, and most run on the stack of the thread they interrupt (no `SA_ONSTACK`): the system writes their frame below the stack pointer. In translated code (AArch64) the
+/// stack of Siqod is at another register, so the real stack pointer has to stay below it, or the handler writes over the frames of the library (it did, on macOS, until 2026-12-29).
+#[cfg(unix)]
+#[test]
+fn a_signal_of_the_host_in_the_middle_of_a_call_leaves_the_frames_alone() {
+    use live::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    unsafe extern "C" {
+        fn signal(n: i32, handler: extern "C" fn(i32)) -> usize;
+        fn pthread_self() -> usize;
+        fn pthread_kill(thread: usize, n: i32) -> i32;
+    }
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn on_signal(_: i32) {
+        let mut room = [0x5au8; 512];
+        std::hint::black_box(&mut room);
+        HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    const SIGURG: i32 = if cfg!(target_os = "macos") { 16 } else { 23 };
+    let (dir, dll) = build("dll-signals");
+    let lib = Lib::open(&dll);
+    let deep: extern "C" fn(i64) -> i64 = unsafe { lib.get("deep") };
+    let squares: extern "C" fn(i64) -> i64 = unsafe { lib.get("squares_total") };
+    unsafe { signal(SIGURG, on_signal) };
+    let me = unsafe { pthread_self() };
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let kicker = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                unsafe { pthread_kill(me, SIGURG) };
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+        })
+    };
+    let begin = std::time::Instant::now();
+    let mut wrong = 0;
+    while HITS.load(Ordering::Relaxed) < 2000 && begin.elapsed().as_secs() < 60 {
+        wrong += (deep(200) != 60300) as usize + (squares(500) != 41_541_750) as usize;
+    }
+    stop.store(true, Ordering::Relaxed);
+    kicker.join().unwrap();
+    assert_eq!(wrong, 0);
+    assert!(HITS.load(Ordering::Relaxed) >= 500, "too few signals to say anything: {}", HITS.load(Ordering::Relaxed));
+    assert!(lib.close());
     let _ = std::fs::remove_dir_all(&dir);
 }

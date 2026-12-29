@@ -748,14 +748,14 @@ bytes.put32(mut o,c)
 }
 o
 }
-/// Link a Linux x86-64 shared object `soname` (`ET_DYN`, 5.12w2): the functions `exports` (name, offset in `code`) are in its `.dynsym` with a `DT_HASH` table that finds them,
+/// Link a Linux shared object `soname` for x86-64 or, with `arm`, AArch64 (`ET_DYN`, 5.12w2): the functions `exports` (name, offset in `code`) are in its `.dynsym` with a `DT_HASH` table that finds them,
 /// `entry` and `fini` (offsets in `code`) are its `DT_INIT` and `DT_FINI`, `imports` (library, function) are bound at load through `GLOB_DAT` slots (`DT_NEEDED` the libraries; the `.so`
 /// of the runtime of the program makes none of its own). The layout is `link_android`'s: one read+execute segment with the headers, tables and code, one read+write segment with the dynamic
-/// section, the global offset table and the zero-filled data; 4 KiB pages; section headers (`.dynsym`, `.dynstr`, `.hash`, `.rela.dyn`, `.text`, `.dynamic`, `.got`, `.bss`) for the tools
+/// section, the global offset table and the zero-filled data; 4 KiB pages (64 KiB on AArch64, where the code starts on a 4 KiB one as the `adrp` offsets assume); section headers (`.dynsym`, `.dynstr`, `.hash`, `.rela.dyn`, `.text`, `.dynamic`, `.got`, `.bss`) for the tools
 /// that read them (`readelf`, `gdb`; the loader does not). Static: no interpreter, no `PT_PHDR` is needed.
-pub fn link_shared(code:bytes.ByteVec,entry:Int,fini:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)],soname:Str,exports:List[(Str,Int)],debug:Bool,d:dwarf.Debug)->Res[bytes.ByteVec,Str]{
+pub fn link_shared(code:bytes.ByteVec,entry:Int,fini:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)],soname:Str,exports:List[(Str,Int)],debug:Bool,d:dwarf.Debug,arm:Bool)->Res[bytes.ByteVec,Str]{
 let phnum=4
-let page=4096
+let page=if arm{ARM_PAGE}else{4096}
 let n=imports.len()
 let nsym=1+n+exports.len()
 var dynstr:List[Int]=[0]
@@ -788,16 +788,16 @@ let dynsym_off=bytes.next_multiple(HEADER+phnum*PHDR,8)
 let dynstr_off=dynsym_off+24*nsym
 let hash_off=bytes.next_multiple(dynstr_off+dynstr.len(),8)
 let rela_off=bytes.next_multiple(hash_off+hash.len(),8)
-let code_off=bytes.next_multiple(rela_off+24*n,16)
+let code_off=bytes.next_multiple(rela_off+24*n,if arm{4096}else{16})
 let rx_end=code_off+code.len()
-let rw_off=bytes.next_multiple(rx_end,page)
+let(rw_off,rw_va)=writable_place(rx_end,page,arm)
 // DT_NEEDED each, DT_SONAME, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT, DT_INIT, DT_FINI, the three of the relocations, DT_FLAGS, DT_FLAGS_1 and the end (14 more).
 let ndyn=needed.len()+14
 let dynamic_size=16*ndyn
-let got=rw_off+dynamic_size
+let got=rw_va+dynamic_size
 let data=bytes.next_multiple(got+8*n,16)
-let rw_filesz=got+8*n-rw_off
-let rw_memsz=data+data_room(data_size)-rw_off
+let rw_filesz=got+8*n-rw_va
+let rw_memsz=data+data_room(data_size)-rw_va
 var image=code
 for r in relocs{
 var target=0
@@ -809,6 +809,12 @@ target=got+8*r.sym
 return err("unsupported relocation to symbol {r.sym}")
 }
 let p=code_off+r.offset
+if arm{
+let w=image.at(r.offset)|(image.at(r.offset+1)<<8)|(image.at(r.offset+2)<<16)|(image.at(r.offset+3)<<24)
+let fixed=arm_fixup(w,r.kind,p,target+r.addend)?
+image.patch32(r.offset,fixed)
+continue
+}
 if r.kind!=x64.REL32{
 return err("only RIP-relative relocations are supported")
 }
@@ -821,7 +827,7 @@ image.patch32(r.offset,v)
 var o=bytes.vec()
 elf_ident(mut o)
 o.put16(3)
-o.put16(62)
+o.put16(machine(arm))
 o.put32(1)
 o.put64(0)
 o.put64(HEADER)
@@ -834,8 +840,8 @@ o.put16(64)
 o.put16(0)
 o.put16(0)
 dphdr(mut o,1,5,0,rx_end,rx_end,page)
-dphdr(mut o,1,6,rw_off,rw_filesz,rw_memsz,page)
-dphdr(mut o,2,6,rw_off,dynamic_size,dynamic_size,8)
+sphdr(mut o,1,6,rw_off,rw_va,rw_filesz,rw_memsz,page)
+sphdr(mut o,2,6,rw_off,rw_va,dynamic_size,dynamic_size,8)
 dphdr(mut o,1685382481,6,0,0,0,16)
 // Symbols: the null symbol, one undefined global function per import, one defined per export (in `.text`, section 5).
 o.resize(dynsym_off+24)
@@ -853,11 +859,11 @@ o.put64(0)
 o.put_list(dynstr)
 o.resize(hash_off)
 o.put_list(hash)
-// One R_X86_64_GLOB_DAT per slot.
+// One R_X86_64_GLOB_DAT (R_AARCH64_GLOB_DAT) per slot.
 o.resize(rela_off)
 for i in 0..n{
 o.put64(got+8*i)
-o.put64(((i+1)<<32)|6)
+o.put64(((i+1)<<32)|(if arm{1025}else{6}))
 o.put64(0)
 }
 o.resize(code_off)
@@ -889,11 +895,11 @@ headers.push((add_str(mut shstr,".dynstr"),3,2,dynstr_off,dynstr_off,dynstr.len(
 headers.push((add_str(mut shstr,".hash"),5,2,hash_off,hash_off,hash.len(),1,0,8,4))
 headers.push((add_str(mut shstr,".rela.dyn"),4,2,rela_off,rela_off,24*n,1,0,8,24))
 headers.push((add_str(mut shstr,".text"),1,6,code_off,code_off,code.len(),0,0,16,0))
-headers.push((add_str(mut shstr,".dynamic"),6,3,rw_off,rw_off,dynamic_size,2,0,8,16))
-headers.push((add_str(mut shstr,".got"),1,3,got,got,8*n,0,0,8,8))
-headers.push((add_str(mut shstr,".bss"),8,3,data,data,data_room(data_size),0,0,16,0))
+headers.push((add_str(mut shstr,".dynamic"),6,3,rw_va,rw_off,dynamic_size,2,0,8,16))
+headers.push((add_str(mut shstr,".got"),1,3,got,got-rw_va+rw_off,8*n,0,0,8,8))
+headers.push((add_str(mut shstr,".bss"),8,3,data,if arm{rw_off+rw_filesz}else{data},data_room(data_size),0,0,16,0))
 if debug{
-for sec in dwarf.sections(d,code_off,code.len(),false){
+for sec in dwarf.sections(d,code_off,code.len(),arm){
 let at=put_at(mut o,sec.1,8)
 let is_str=sec.0==".debug_str"
 headers.push((add_str(mut shstr,sec.0),1,if is_str{0x30}else{0},0,at,sec.1.len(),0,0,1,if is_str{1}else{0}))

@@ -4,7 +4,7 @@
 
 | Target | Output | Notes |
 |---|---|---|
-| `windows`, `windows-arm64`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` | executable | `macos` is a signed Mach-O for Apple Silicon; `windows-arm64` is `windows` in AArch64 (no `-g`, `--lib`, `Ptr.of`); `linux-riscv64` is RV64GC, static, no C library (`E0218`), `std.simd` works; `windows` has an `asInvoker` manifest; `--lib`: `.dll`, `.so`, `.dylib` of the `@export(c)` functions (`siq topic ffi`) |
+| `windows`, `windows-arm64`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` | executable | `macos` is a signed Mach-O for Apple Silicon; `windows-arm64` is `windows` in AArch64 (no `-g`, no `Ptr.of`); `linux-riscv64` is RV64GC, static, no C library (`E0218`), `std.simd` works; `windows` has an `asInvoker` manifest; `--lib`: `.dll`, `.so`, `.dylib` of the `@export(c)` functions (`siq topic ffi`) |
 | `android-arm64`, `android-x64`, `android` | `.apk` (`android` holds both) | `NativeActivity`, no Java; logcat tag `siq`; `--exe` for `adb shell`; `--lib` the shared object |
 | `ios-sim`, `ios-arm64` | `NAME.app` bundle | `--exe` writes the executable alone (`xcrun simctl spawn`) |
 | `wasm` | `NAME.wasm` | WASI preview 1; no sockets, files, C, `Ptr` or `asm` (`E0218`); tasks work; `@export(host)` functions are exports (below) |

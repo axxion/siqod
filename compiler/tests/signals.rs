@@ -83,6 +83,40 @@ mod native {
         assert_eq!(text(&o), "restored\n");
     }
 
+    /// A signal that comes in the middle of a computation leaves its frames alone: the handler runs on the stack of the program, below what it uses (on AArch64 the first signal ended the
+    /// program with `invalid memory access` until 2026-12-29).
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_in_the_middle_of_a_computation_changes_nothing() {
+        let src = "use std.io\nuse std.proc\nfn deep(n:Int)->Int{\nif n==0{\n0\n}else{\nlet a=n*3\nlet b=deep(n-1)\na+b+(n-a/3)\n}\n}\nfn main()!io !proc{\nvar sg=proc.signals().unwrap()\nio.print(\"ready\")\nvar wrong=0\nvar seen=0\nwhile seen<200{\nif deep(300)!=135450{\nwrong+=1\n}\nmatch sg.poll(){\nsome(_)=>seen+=1\nnone=>{}\n}\n}\nio.print(\"wrong {wrong}\")\n}\n";
+        let exe = common::build_exe("busy", src, &[]).unwrap_or_else(|e| panic!("{e}"));
+        let mut child = Command::new(&exe).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut out, &mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        unsafe extern "C" {
+            fn kill(pid: i32, n: i32) -> i32;
+        }
+        let begin = std::time::Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if begin.elapsed().as_secs() > 60 {
+                let _ = child.kill();
+            }
+            // SIGHUP to the child of this test, which has not been waited for: the number is still its own.
+            unsafe { kill(child.id() as i32, 1) };
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        };
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        let (mut rest, mut errors) = (String::new(), String::new());
+        std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut errors).unwrap();
+        assert_eq!((status.code(), rest.as_str()), (Some(0), "wrong 0\n"), "{errors}");
+    }
+
     #[test]
     fn a_server_ends_by_itself_on_the_signal() {
         let exe = common::build_exe("t", &source("graceful.sq"), &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));

@@ -179,18 +179,12 @@ fn held(child: &Child) -> Held {
 /// the version), the state the host keeps in its own memory goes on across every reload, and the process holds no more handles, images or files after the twentieth than after the first.
 #[test]
 fn the_logic_library_is_rebuilt_twenty_times_while_the_host_runs() {
-    if common::no_library_here() {
-        return;
-    }
     rebuilt_while_the_host_runs("hotlib-20", 20, false);
 }
 
 /// The same with the notices of the system in place of the look every 20 ms (`asset_fs.Plugin.with_notify`): `ReadDirectoryChangesW`, `inotify` or `kqueue` says the file was written.
 #[test]
 fn the_logic_library_reloads_on_a_notice_of_the_system_too() {
-    if common::no_library_here() {
-        return;
-    }
     rebuilt_while_the_host_runs("hotlib-notify", 8, true);
 }
 
@@ -246,9 +240,6 @@ fn rebuilt_while_the_host_runs(tag: &str, reloads: usize, notify: bool) {
 /// goes on with what it has, then loads the good one.
 #[test]
 fn the_library_may_come_later_and_a_broken_file_is_not_loaded() {
-    if common::no_library_here() {
-        return;
-    }
     let dir = demo("hotlib-late");
     let mut host = Host::start(&dir, 2, 0, false);
     let first = host.wait_for("not loaded yet");
