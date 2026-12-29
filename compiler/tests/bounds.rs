@@ -745,3 +745,26 @@ fn a_function_value_in_a_compound_type_is_held_to_its_bounds() {
         assert_eq!(codes(&kept), Vec::<String>::new(), "{what}, kept");
     }
 }
+
+/// An element of a list of functions is called: its index is proved as any other is, a constant list, a variable and a field alike.
+#[test]
+fn a_function_taken_from_a_list_is_called_with_a_proved_index() {
+    let head = "fn one() -> Int !noalloc !nopanic {\n    1\n}\nconst F: List[|| -> Int !nopanic] = [one]\nstruct B {\n    fs: List[|| -> Int !nopanic]\n}\n";
+    let proved = [
+        ("a constant list", "fn f(k: Int) -> Int !nopanic {\n    if k >= 0 and k < F.len() {\n        F[k]()\n    } else {\n        0\n    }\n}"),
+        ("a constant list after a test that leaves", "fn f(k: Int) -> Int !nopanic {\n    if k < 0 or k >= F.len() {\n        return 0\n    }\n    F[k]()\n}"),
+        ("a variable", "fn f(fs: List[|| -> Int !nopanic], k: Int) -> Int !nopanic {\n    if k >= 0 and k < fs.len() {\n        fs[k]()\n    } else {\n        0\n    }\n}"),
+    ];
+    for (what, body) in proved {
+        assert_eq!(codes(&format!("{head}{body}\nfn main() {{}}\n")), Vec::<String>::new(), "{what}");
+    }
+    // (a list in a field is never proved, called or read: the index is counted as such, not as a call that cannot be seen into)
+    let unproved = [
+        ("a constant list", "fn f(k: Int) -> Int !nopanic {\n    F[k]()\n}"),
+        ("a variable", "fn f(fs: List[|| -> Int !nopanic], k: Int) -> Int !nopanic {\n    fs[k]()\n}"),
+        ("a field", "fn f(b: B, k: Int) -> Int !nopanic {\n    b.fs[k]()\n}"),
+    ];
+    for (what, body) in unproved {
+        assert_eq!(codes(&format!("{head}{body}\nfn main() {{}}\n")), vec!["E0512".to_string()], "{what}");
+    }
+}
