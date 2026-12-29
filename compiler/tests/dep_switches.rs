@@ -143,6 +143,8 @@ fn hijack(name: &str, dep: &str, code: &str) {
     let o = c.run(&["run"]);
     let t = all_text(&o);
     assert!(!o.status.success() && t.contains(code), "{name}: expected {code}:\n{t}");
+    // The impl is refused, and that is all: no code of another package sees it, the standard library's least of all.
+    assert!(!t.contains("E0217") && !t.contains("E0429"), "{name}: {code} alone expected:\n{t}");
 }
 
 #[test]
