@@ -1,6 +1,6 @@
 //! 9.272, cancellation and deadlines in `std.task`: `task.scope_fail_fast` (the first failure of a task cancels the others, the scope answers it), `task.with_deadline`
 //! (the result or `TimedOut` by the clock of the scheduler, the virtual one under `--sim`), `net.Group` (the connections a cancelled task would leave open). `tests/cancel/`:
-//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `after_pad.sq` waits after the end of a `with`; `endless.sq` waits in loops without an end; `skipped_var.sq` a `defer` that is skipped and changes a variable; `mut_params.sq` a cancel inside functions with `mut` parameters; `many_waits.sq` a cancel at each wait of a function inlined under a `defer`; `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
+//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `after_pad.sq` waits after the end of a `with`; `endless.sq` waits in loops without an end; `skipped_var.sq` a `defer` that is skipped and changes a variable; `mut_params.sq` a cancel inside functions with `mut` parameters; `many_waits.sq` a cancel at each wait of a function inlined under a `defer`; `folded_defer.sq` a program whose only `defer` is folded away; `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
 //! cancelled task, or one that ends, closes what a `defer` closes on a cancel (9.344) and else nothing); `fanout.sq` runs on every backend.
 
 mod common;
@@ -162,6 +162,20 @@ fn a_cancel_ends_a_function_with_mut_parameters() {
 #[test]
 fn a_defer_reads_a_variable_that_the_call_changes_over_many_waits() {
     on_both("many_waits");
+}
+
+/// Whether a program has pads was asked twice, before the optimizer for the scheduler and after it for the frames. With the only `defer` behind a condition that folds to false
+/// the answers differed: frames were released with other threads running, all with one cancel flag for the program, so that a cancelled task could run on past its wait or
+/// leave behind what it held (59 of 100 runs of this program on 2 threads of a loaded machine). The flags are looked for, as the race is rare.
+#[test]
+fn a_defer_that_is_folded_away_leaves_each_thread_its_cancel_flag() {
+    on_both("folded_defer");
+    let scratch = common::scratch("cancel-folded-defer");
+    std::fs::write(scratch.join("folded_defer.sq"), program("folded_defer")).unwrap();
+    let o = common::siq_in(&scratch, &["sir", "folded_defer.sq"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("task.sys_thread_flag(") && o.stdout.contains("task.sys_set_thread_flag("), "no flag of the thread");
+    assert!(!o.stdout.contains("task.sys_cancel_flag(") && !o.stdout.contains("task.sys_set_cancel_flag("), "a flag of the program");
 }
 
 /// A task whose step was running when it was cancelled joined a task it had started, which was cancelled with it, and the program ended with `a task that was cancelled
