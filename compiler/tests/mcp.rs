@@ -1347,7 +1347,7 @@ fn an_http_server_off_this_machine_needs_a_token_and_checks_it() {
     let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
     let bearer = format!("Bearer {strong}");
     let lower = format!("bearer {strong}");
-    for bad in [None, Some("Bearer wrong-token-0123456789"), Some("Bearer"), Some("Basic 0123456789abcdef-token"), Some("0123456789abcdef-token")] {
+    for bad in [None, Some("Bearer wrong-token-0123456789"), Some("Bearer"), Some("Basic 0123456789abcdef-token"), Some("0123456789abcdef-token"), Some("Beareré"), Some("Beare€ 0123456789abcdef-token")] {
         let headers: Vec<(&str, &str)> = bad.map(|b| vec![("Authorization", b)]).unwrap_or_default();
         let (status, _, body, hs) = http(port, "POST", "/mcp", &headers, init);
         assert_eq!(status, 401, "{bad:?}: {body}");

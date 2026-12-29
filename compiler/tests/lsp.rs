@@ -135,6 +135,18 @@ fn diagnostics_hover_formatting_and_shutdown() {
     assert!(c.child.wait().unwrap().success());
 }
 
+/// A header line of another name, or one that only looks like a length, is passed over, also when byte 15, where the
+/// length's name would end, is inside a character.
+#[test]
+fn a_header_line_with_a_character_across_byte_15_is_passed_over() {
+    let mut c = Client::start();
+    write!(c.stdin, "abcdefghijklmné: 1\r\nContent-Lengt€: 2\r\n").unwrap();
+    c.request("initialize", "{\"capabilities\":{}}");
+    c.request("shutdown", "null");
+    c.notify("exit", "null");
+    assert!(c.child.wait().unwrap().success());
+}
+
 /// C35: a name in a type position that is no type (a function, a variant, a path of three names) is E0202 in the
 /// editor too, at the path, with the guessed fix of a variant to its enum.
 #[test]
