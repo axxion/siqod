@@ -185,8 +185,93 @@ fn taken(head: Str) -> Str !net !async {
     })
 }
 
+// A client that is slow: it sends what is refused, goes on sending after the refusal is on its way, and reads only then.
+fn late(port: Int, first: Bytes, more: Bytes) -> Str !net !time !async {
+    let c = match net.connect("127.0.0.1", port) {
+        ok(c) => c.with_timeout(3000)
+        err(_) => return "connect"
+    }
+    let _a = c.write_bytes(first)
+    for _i in 0..3 {
+        task.sleep(400)
+        let _b = c.write_bytes(more)
+    }
+    task.sleep(200)
+    var got = Bytes.of([])
+    var end = "end"
+    loop {
+        match c.read_bytes() {
+            ok(b) => {
+                if b.is_empty() {
+                    break
+                }
+                got = got.plus(b)
+            }
+            err(_) => {
+                end = "lost"
+                break
+            }
+        }
+    }
+    c.close()
+    if got.len() >= 12 and got[0..5] == "HTTP/".to_bytes() {
+        return "{got[9..12].text().unwrap_or("?")} {end}"
+    }
+    var code = -1
+    var i = 0
+    while i + 9 <= got.len() {
+        let n = got[i] * 65536 + got[i + 1] * 256 + got[i + 2]
+        if got[i + 3] == 7 and i + 17 <= got.len() {
+            code = got[i + 16]
+        }
+        i += 9 + n
+    }
+    "goaway={code} {end}"
+}
+
+// A client that was refused and never stops sending: the server lets go of it in a bounded time.
+fn never_stops(server: http.Server, port: Int) -> Str !net !time !async {
+    let c = match net.connect("127.0.0.1", port) {
+        ok(c) => c.with_timeout(100)
+        err(_) => return "connect"
+    }
+    let _a = c.write_bytes("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 999999\r\n\r\n".to_bytes())
+    task.sleep(100)
+    let start = time.now()
+    while server.connections() > 0 and time.now().since(start).millis() < 40000 {
+        let _b = c.write_bytes("x".to_bytes())
+        task.sleep(200)
+    }
+    let ms = time.now().since(start).millis()
+    c.close()
+    "released={ms > 5000 and ms < 30000}"
+}
+
+fn refusals() -> List[Str] !net !async !time {
+    let s = match http.listen("127.0.0.1", 0) {
+        ok(s) => s
+        err(e) => return ["listen {e.text()}"]
+    }
+    let server = s.h2().with_limits(http.Limits { max_head: 65536, max_headers: 100, max_body: 1000, head_ms: 10000, idle_ms: 30000, max_requests: 0, max_conns: 0 })
+    let port = server.port()
+    task.scope(|sc| {
+        let _served = sc.spawn(|| server.serve(|_r| http.reply(200, "ok")).text())
+        let big = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 999999\r\n\r\n".to_bytes()
+        let one = late(port, big, Bytes.of([97] * 400))
+        // DATA on stream 0 is a connection error.
+        let bad = h2.preface().plus(frame(4, 0, 0, [])).plus(frame(0, 0, 0, [1]))
+        let two = late(port, bad, frame(6, 0, 0, [0, 0, 0, 0, 0, 0, 0, 0]))
+        let three = never_stops(server, port)
+        server.shutdown(100)
+        [one, two, three]
+    })
+}
+
 fn main() !net !async !stdio {
     print(header_block())
+    for line in refusals() {
+        print(line)
+    }
     print(slow_or_stalled(true))
     print(slow_or_stalled(false))
     print(taken("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"))

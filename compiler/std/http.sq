@@ -1005,6 +1005,10 @@ const NOTICE_NS:Int=1000000000
 const STOP_OFF:Int=1000000
 // The connections that may be told 503 at once besides those that waited; one more is closed without a word.
 const MAX_REFUSALS:Int=64
+// A connection a server ends with a refusal (`Stream.linger`): the milliseconds of silence that end the reading, the milliseconds in all, and the bytes read and dropped in all.
+const LINGER_QUIET_MS:Int=5000
+const LINGER_MS:Int=10000
+const LINGER_BYTES:Int=16777216
 impl http.Ctl{
 // Waits until no connection is left or `until` (`task.now`). Where threads run, a connection that began to wait just as the mode changed on another thread can have missed the wake: it is woken again every 50 ms.
 fn wait_ended(self,until:Int)!net!async{
@@ -1229,7 +1233,8 @@ x.close()
 },none,false,peer,self.lim,self.ctl)
 match res{
 ok(2)=>{}
-_=>r.c.finish()
+ok(_)=>r.c.finish()
+err(_)=>r.c.linger(self.ctl.mode)
 }
 match res{
 ok(_)=>ok(())
@@ -1488,10 +1493,10 @@ match e{
 http.Err.Bad(why)=>{
 let body=why+"\n"
 let _w=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {body.byte_len()}\r\nConnection: close\r\n\r\n{body}")
+r.c.linger(Atomic.new(0))
 }
-_=>{}
+_=>r.c.finish()
 }
-r.c.finish()
 err(e)
 }
 }
@@ -1632,7 +1637,10 @@ served+=1
 match http.answer(mut r,handler,takeover,sh,lim.max_requests==0 or served<lim.max_requests,peer,lim,ctl){
 ok(1)=>{}
 ok(2)=>return
-_=>break
+_=>{
+r.c.linger(ctl.mode)
+return
+}
 }
 }
 r.c.finish()
@@ -1776,6 +1784,40 @@ err(_)=>break
 self.c.close()
 }
 }
+}
+// `finish` after a refusal (an error status, a GOAWAY that says why) or a last answer: a peer that is slow, and may still be sending what was refused, gets the time to read it. What is sent is ended at once, so that a peer that reads sees the end; what it sends is dropped until it closes, is silent for `LINGER_QUIET_MS`, or `LINGER_MS` or `LINGER_BYTES` are over, so a hostile one holds the connection for a bounded time and no memory. A server that is going away does not wait (`mode`, see `Ctl`).
+fn linger(mut self,mode:Atomic[Int])!net{
+if mode.load()>0{
+self.finish()
+return
+}
+match self.t{
+some(t)=>{
+var x=t
+x.end_writes()
+}
+none=>self.c.shutdown()
+}
+let until=task.now()+http.LINGER_MS*1000000
+var dropped=0
+while dropped<=http.LINGER_BYTES{
+let left=(until-task.now())/1000000
+if left<=0{
+break
+}
+// The socket itself, over TLS too: nothing of it is looked at.
+let wait=if left<http.LINGER_QUIET_MS{left}else{http.LINGER_QUIET_MS}
+match self.c.with_timeout(wait).with_stop(mode,1).read_bytes(){
+ok(b)=>{
+if b.is_empty(){
+break
+}
+dropped+=b.len()
+}
+err(_)=>break
+}
+}
+self.close()
 }
 }
 // Reads a request and answers it: whether the connection stays open (only when `keep`).
@@ -4121,6 +4163,8 @@ var draining=false
 var noticed=0
 var ponged=false
 var final=false
+// The connection ends with a GOAWAY that says why.
+var refused=false
 while live{
 while not hc.ready.is_empty()and not hc.is_full(){
 if hc.core.queued()>65536 and hc.flush().is_err(){
@@ -4217,6 +4261,7 @@ err(_)=>break
 }
 }
 if hc.core.is_dead(){
+refused=true
 break
 }
 if limit>0 and served>=limit and not hc.core.has_pending(){
@@ -4285,6 +4330,7 @@ hc.core.tick(task.now()/1000000)
 if hc.core.expire().is_err(){
 let out=hc.core.take()
 let _w=hc.st.write_bytes(out)
+refused=true
 break
 }
 continue
@@ -4312,6 +4358,7 @@ hc.cut_stalled()
 err(_)=>{
 let last=hc.core.take()
 let _w=hc.st.write_bytes(last)
+refused=true
 break
 }
 }
@@ -4322,7 +4369,11 @@ let tail=hc.core.take()
 if not tail.is_empty(){
 let _w=hc.st.write_bytes(tail)
 }
+if refused{
+hc.st.linger(ctl.mode)
+}else{
 hc.st.finish()
+}
 }
 // Whether a connection that has just been accepted starts with the HTTP/2 preface (`PRI * HTTP/2.0`): waits for the first bytes.
 fn sniff_h2(mut r:http.Reader)->Res[Bool,http.Err]!net{
