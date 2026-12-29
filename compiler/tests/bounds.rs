@@ -705,3 +705,43 @@ fn a_generic_used_with_a_trait_object_takes_the_word_of_the_trait() {
     let refused = format!("{head}fn f(s: dyn Show) -> Str !nopanic {{\n    text(s)\n}}\nfn main() {{}}\n");
     assert_eq!(codes(&refused), vec!["E0513".to_string()]);
 }
+
+/// A function value inside a tuple, an optional, a result, a list, a struct or a variant is held to the bounds its type states there, as
+/// one that is on its own is; also through the arms of an `if` or a `match`.
+#[test]
+fn a_function_value_in_a_compound_type_is_held_to_its_bounds() {
+    let head = "type G = |Int| -> Int !noalloc\nfn f(x: Int) -> Int {\n    [x].len()\n}\nfn good(x: Int) -> Int !noalloc {\n    x\n}\nstruct S {\n    g: (G, Int)\n}\nstruct W[T] {\n    v: T\n}\nenum E {\n    One(G)\n    Two { h: G }\n}\nfn use_it(_t: (G, Int)) {\n}\n";
+    let cases: [(&str, &str); 24] = [
+        ("a tuple", "fn t(_c: Bool) {\n    let _a: (G, Int) = (f, 1)\n}"),
+        ("an optional", "fn t(_c: Bool) {\n    let _a: Opt[G] = some(f)\n}"),
+        ("an ok", "fn t(_c: Bool) {\n    let _a: Res[G, Str] = ok(f)\n}"),
+        ("an err", "fn t(_c: Bool) {\n    let _a: Res[Str, G] = err(f)\n}"),
+        ("a list of tuples", "fn t(_c: Bool) {\n    let _a: List[(G, Int)] = [(f, 1)]\n}"),
+        ("a tuple in a struct", "fn t(_c: Bool) {\n    let _a = S { g: (f, 2) }\n}"),
+        ("a variant", "fn t(_c: Bool) {\n    let _a = E.One(f)\n}"),
+        ("a struct variant", "fn t(_c: Bool) {\n    let _a = E.Two { h: f }\n}"),
+        ("a generic struct", "fn t(_c: Bool) {\n    let _a: W[G] = W { v: f }\n}"),
+        ("a push", "fn t(_c: Bool) {\n    var a: List[G] = []\n    a.push(f)\n}"),
+        ("a variable that holds a tuple", "fn t(_c: Bool) {\n    let v = (f, 1)\n    let _a: (G, Int) = v\n}"),
+        ("a variable that holds an optional", "fn t(_c: Bool) {\n    let v = some(f)\n    let _a: Opt[G] = v\n}"),
+        ("an argument", "fn t(_c: Bool) {\n    use_it((f, 1))\n}"),
+        ("a `return`", "fn t(_c: Bool) -> Opt[G] {\n    return some(f)\n}"),
+        ("a last value", "fn t(_c: Bool) -> Opt[G] {\n    some(f)\n}"),
+        ("the arms of an `if`", "fn t(c: Bool) {\n    let _a: (G, Int) = if c { (good, 1) } else { (f, 2) }\n}"),
+        ("the arms of a `match`", "fn t(c: Bool) {\n    let _a: Opt[G] = match c {\n        true => some(f)\n        _ => none\n    }\n}"),
+        ("a block", "fn t(_c: Bool) {\n    let _a: (G, Int) = {\n        (f, 1)\n    }\n}"),
+        ("a closure in a tuple", "fn t(_c: Bool) {\n    let _a: (G, Int) = (|x| [x].len(), 1)\n}"),
+        ("an assignment", "fn t(_c: Bool) {\n    var a: (G, Int) = (good, 1)\n    a = (f, 1)\n}"),
+        ("a method's last value", "struct M {}\nimpl M {\n    fn t(self) -> Opt[G] {\n        some(f)\n    }\n}"),
+        ("a call of a function value", "fn t(_c: Bool) {\n    let h: |(G, Int)| -> () = use_it\n    h((f, 1))\n}"),
+        ("a map", "fn t(_c: Bool) {\n    var m: Map[Int, G] = Map.new()\n    let _o = m.insert(1, f)\n}"),
+        ("a field written short", "struct N {\n    h: Opt[G]\n}\nfn t(_c: Bool) {\n    let h = some(f)\n    let _a = N { h }\n}"),
+    ];
+    for (what, body) in cases {
+        let got = codes(&format!("{head}{body}\nfn main() {{}}\n"));
+        assert!(!got.is_empty() && got.iter().all(|c| ["E0511", "E0513", "E0514"].contains(&c.as_str())), "{what}: a refusal expected, got {got:?}");
+        // The same place takes a function that keeps the bound.
+        let kept = format!("{head}{}\nfn main() {{}}\n", body.replace("(f,", "(good,").replace("(f)", "(good)").replace("h: f }", "h: good }").replace("v: f }", "v: good }").replace("(1, f)", "(1, good)").replace("|x| [x].len()", "|x| x"));
+        assert_eq!(codes(&kept), Vec::<String>::new(), "{what}, kept");
+    }
+}

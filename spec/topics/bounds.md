@@ -44,7 +44,7 @@ fn main() {
 
 ## Where it is written
 
-`fn f() -> T !noalloc !nopanic` (either, or both; with effects: `!fs !noalloc`), and in a function type: `f: |Int| -> Int !noalloc`. A trait method that says it binds every `impl`; a call through `[T: Trait]` or `dyn Trait` takes the bound the trait's method declares. A closure written where a function type has a bound is checked as a bounded function; a function name or a variable given there must have the bound in its own signature or type (`E0514`): as an argument, a struct field, an annotated `let`, an assignment or a result. A bounded function that also declares the effect it forbids (`!alloc`, `!panic`) is `E0515`.
+`fn f() -> T !noalloc !nopanic` (either, or both; with effects: `!fs !noalloc`), and in a function type: `f: |Int| -> Int !noalloc`. A trait method that says it binds every `impl`; a call through `[T: Trait]` or `dyn Trait` takes the bound the trait's method declares. A closure written where a function type has a bound is checked as a bounded function; a function name or a variable given there must have the bound in its own signature or type (`E0514`) wherever a type states it, inside a tuple, `Opt`, list or variant too. A bounded function that also declares the effect it forbids (`!alloc`, `!panic`) is `E0515`.
 
 ## A block
 

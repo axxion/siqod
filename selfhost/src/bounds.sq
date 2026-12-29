@@ -226,6 +226,43 @@ out=bind(a[i],b[i],out)
 }
 out
 }
+// Whether a type states a bound on a function it holds: in a tuple, an argument of an optional, a result, a list, a struct or an enum,
+// or the result of a function type.
+fn has_bound(t:types.Ty)->Bool{
+match t{
+TFn(_,r,effs)=>not bounds_of(effs).is_empty()or has_bound(r)
+TTuple(a)=>a.any(has_bound(_))
+TBuiltin(_,a)=>a.any(has_bound(_))
+TAdt(_,a)=>a.any(has_bound(_))
+_=>false
+}
+}
+// A bound that `want` states and `src`, the type of a value that goes there, does not.
+fn lacks(src:types.Ty,want:types.Ty)->Opt[Str]{
+match(types.unmut(src),types.unmut(want)){
+(TFn(_,r1,have),TFn(_,r2,need))=>{
+for p in bounds_of(need){
+if not have.contains(p){
+return some(p)
+}
+}
+lacks(r1,r2)
+}
+(TTuple(a),TTuple(b))=>lacks_any(a,b)
+(TBuiltin(_,a),TBuiltin(_,b))=>lacks_any(a,b)
+(TAdt(_,a),TAdt(_,b))=>lacks_any(a,b)
+_=>none
+}
+}
+fn lacks_any(a:List[types.Ty],b:List[types.Ty])->Opt[Str]{
+for i in 0..min(a.len(),b.len()){
+match lacks(a[i],b[i]){
+some(p)=>return some(p)
+none=>{}
+}
+}
+none
+}
 // The traits whose impl is chosen by the parts of a type that has none of its own.
 fn structural_trait(tr:Str)->Bool{
 tr=="Eq"or tr=="Ord"or tr=="Show"or tr=="Hash"
@@ -289,8 +326,10 @@ proofs:List[(Int,Int,Int,Int)]
 self_mut:Bool
 // The traits run on type parameters (`Use`).
 runs:List[Use]
-// The bounds of the function type this function returns.
-ret_want:List[Str]
+// The type this function returns.
+ret_want:Opt[types.Ty]
+// The values that were held to bounds, so that one place is judged once.
+flowed:Set[Str]
 // The effect parameters of this function (`e` of `fn fold[U,e](.., f: |U,T| -> U !e)`): a call of a value whose type lists one is
 // bounded when the caller's argument is (7.9d), which `poly_arg` charges to the caller.
 epar:List[Str]
@@ -734,13 +773,13 @@ Let{pat,init,..}=>{
 self.expr(init)
 self.rest_copies(pat)
 match pat.kind{
-Bind(id)=>self.flow(init,self.want_of(self.local_type_at(id.span.lo)))
+Bind(id)=>self.flow_local(init,id.span.lo)
 _=>{}
 }
 }
 Var{name,init,..}=>{
 self.expr(init)
-self.flow(init,self.want_of(self.local_type_at(name.span.lo)))
+self.flow_local(init,name.span.lo)
 }
 Assign{op,place,value}=>{
 if not self.invs.is_empty(){
@@ -767,7 +806,10 @@ _=>{}
 }
 }
 self.expr(value)
-self.flow(value,self.want_of(self.ty_of(place)))
+match self.ty_of(place){
+some(t)=>self.flow_into(value,t)
+none=>{}
+}
 match place.kind{
 Ident(_)=>{
 let id=self.local_of(place)
@@ -1561,6 +1603,33 @@ Ident(n)=>n.byte_len()>0 and n.byte_at(0)>=65 and n.byte_at(0)<=90
 _=>false
 }
 }
+// The return type of the function or the method `r` is.
+fn return_type(self,r:Rec)->Opt[types.Ty]{
+match self.cx.items[r.item].kind{
+Fn(_)=>match self.cx.fns.get(r.name){
+some(sg)=>some(sg.ret)
+none=>none
+}
+Impl(_)=>{
+for i in 0..self.cx.impls.len(){
+if self.cx.impls[i].item==r.item{
+match self.cx.method_of(i,r.name){
+some(sg)=>return some(sg.ret)
+none=>{}
+}
+}
+}
+none
+}
+_=>none
+}
+}
+fn flow_local(mut self,init:ast.Expr,at:Int){
+match self.local_type_at(at){
+some(t)=>self.flow_into(init,t)
+none=>{}
+}
+}
 // A call of a function value: its type must carry the bounds.
 fn value_call(mut self,e:ast.Expr,callee:ast.Expr){
 match self.ty_of(callee){
@@ -1614,6 +1683,14 @@ self.reassigned.push(k)
 }
 self.expr(a.expr)
 self.flow(a.expr,want)
+match sig{
+some(s)=>{
+if at<s.params.len(){
+self.flow_into(a.expr,s.params[at].ty)
+}
+}
+none=>{}
+}
 if through{
 self.poly_arg(a.expr)
 }
@@ -1660,6 +1737,9 @@ fn flow(mut self,x:ast.Expr,want:List[Str]){
 if want.is_empty(){
 return
 }
+if not self.flowed.insert("{x.span.lo}:{x.span.hi}:{want.join(",")}"){
+return
+}
 match x.kind{
 Closure{body,..}=>{
 self.roots.push(ClosureRoot{body:body,bounds:want,what:show_fn_type(want),owner:""})
@@ -1693,11 +1773,285 @@ self.argreqs.push(site(x.span,"E0514","this function value does not say `!{p}`, 
 _=>{}
 }
 }
-// The bounds of the function type of `t`, if it is one.
-fn want_of(self,t:Opt[types.Ty])->List[Str]{
+// A value that goes where the type `want` is wanted: every function in it that the type states a bound for is held to it. What builds the
+// value (a tuple, a list, a struct, a variant, the arms of an `if` or a `match`) is followed to what goes into it; any other value
+// must say the bounds in its own type.
+fn flow_into(mut self,x:ast.Expr,want0:types.Ty){
+if not has_bound(want0){
+return
+}
+let want=types.unmut(want0)
+match x.kind{
+If{then,else_,..}=>{
+self.flow_tail(then,want)
+match else_{
+some(y)=>self.flow_into(y,want)
+none=>{}
+}
+return
+}
+Match{arms,..}=>{
+for a in arms{
+self.flow_into(a.body,want)
+}
+return
+}
+BlockExpr(b)=>{
+self.flow_tail(b,want)
+return
+}
+Unsafe(b)=>{
+self.flow_tail(b,want)
+return
+}
+Return(_)=>return
+Break(_)=>return
+Continue=>return
+Closure{body,..}=>{
+match want{
+TFn(_,r,effs)=>{
+self.flow(x,bounds_of(effs))
+self.flow_into(body,r)
+return
+}
+_=>{}
+}
+}
+TupleLit(es)=>{
+match want{
+TTuple(ts)=>{
+for i in 0..min(es.len(),ts.len()){
+self.flow_into(es[i],ts[i])
+}
+return
+}
+_=>{}
+}
+}
+ListLit(es)=>{
+match want{
+TBuiltin(_,a)=>{
+if a.len()==1{
+for y in es{
+self.flow_into(y,a[0])
+}
+return
+}
+}
+_=>{}
+}
+}
+StructLit{ty,fields}=>{
+match want{
+TAdt(id,a)=>{
+let d=self.cx.adts[id]
+let defs=self.fields_of(d,ty)
+for f in fields{
+for fd in defs{
+if fd.name==f.name.name{
+self.flow_field(f,types.subst(fd.ty,d.generics,a))
+}
+}
+}
+return
+}
+_=>{}
+}
+}
+Call{callee,args}=>{
+match want{
+TAdt(id,a)=>{
+let d=self.cx.adts[id]
+match self.variant_of(d,callee){
+some(v)=>{
+for i in 0..min(args.len(),v.fields.len()){
+self.flow_into(args[i].expr,types.subst(v.fields[i].ty,d.generics,a))
+}
+return
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+match want{
+TFn(_,r,effs)=>{
+let need=bounds_of(effs)
+self.flow(x,need)
+if need.is_empty()or has_bound(r){
+self.require(x,want)
+}
+}
+_=>self.require(x,want)
+}
+}
+fn flow_tail(mut self,b:ast.Block,want:types.Ty){
+if b.stmts.is_empty(){
+return
+}
+match b.stmts[b.stmts.len()-1].kind{
+ExprStmt(y)=>self.flow_into(y,want)
+_=>{}
+}
+}
+fn require(mut self,x:ast.Expr,want:types.Ty){
+match self.ty_of(x){
+some(t)=>{
+match lacks(t,want){
+some(p)=>{
+if self.flowed.insert("{x.span.lo}:{x.span.hi}:{p}"){
+self.argreqs.push(site(x.span,"E0514","this value holds a function that does not say `!{p}`, and it is used where `!{p}` is required"))
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+// A field written `name: value`, or `name` for the variable of that name.
+fn flow_field(mut self,f:ast.FieldInit,want:types.Ty){
+match f.value{
+some(v)=>self.flow_into(v,want)
+none=>{
+if not has_bound(want){
+return
+}
+match self.uses.get(f.name.span.lo){
+some(Local(id))=>{
+match self.local_type_at(self.rlocals[id].lo){
+some(t)=>{
+match lacks(t,want){
+some(p)=>self.argreqs.push(site(f.name.span,"E0514","this value holds a function that does not say `!{p}`, and it is used where `!{p}` is required"))
+none=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+}
+// The fields a literal of `d` writes: the struct's, or those of the variant its path names.
+fn fields_of(self,d:types.AdtDef,path:ast.Expr)->List[types.FieldDef]{
+var none_of:List[types.FieldDef]=[]
+match d.kind{
+StructKind(fs)=>fs
+EnumKind(vs)=>{
+let name=match path.kind{
+Field{name,..}=>name.name
+Ident(n)=>n
+_=>""
+}
+for v in vs{
+if v.name==name{
+return v.fields
+}
+}
+none_of
+}
+}
+}
+// The variant of `d` that a call of `callee` builds, if it builds one (`some(x)`, `E.V(x)`).
+fn variant_of(self,d:types.AdtDef,callee:ast.Expr)->Opt[types.VariantDef]{
+let name=match callee.kind{
+Ident(n)=>match self.uses.get(callee.span.lo){
+some(Local(_))=>return none
+some(Item(i))=>match self.cx.items[i].kind{
+Fn(_)=>return none
+_=>n
+}
+_=>n
+}
+Field{base,name}=>match self.uses.get(base.span.lo){
+some(Item(i))=>match self.cx.items[i].kind{
+Enum(_)=>name.name
+_=>return none
+}
+_=>name.name
+}
+_=>return none
+}
+match d.kind{
+EnumKind(vs)=>{
+for v in vs{
+if v.name==name{
+return some(v)
+}
+}
+none
+}
+StructKind(_)=>none
+}
+}
+// What a call that is not of a function known by name puts where: the fields of a variant, the parameters of a function value, the
+// element a method of a `List` or a `Map` adds.
+fn built_args(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg]){
+match self.ty_of(e){
+some(TAdt(id,_))=>{
+let d=self.cx.adts[id]
+match self.variant_of(d,callee){
+some(v)=>{
+// (the types the variant declares: what its type arguments say is judged where the value goes)
+for i in 0..min(args.len(),v.fields.len()){
+self.flow_into(args[i].expr,v.fields[i].ty)
+}
+return
+}
+none=>{}
+}
+}
+_=>{}
+}
+match callee.kind{
+Field{base,name}=>{
+match self.ty_of(base){
+some(t0)=>{
+let t=types.unmut(t0)
 match t{
-some(TFn(_,_,effs))=>bounds_of(effs)
-_=>[]
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.List and a.len()==1 and args.len()>0{
+if name.name=="push"or name.name=="insert"{
+self.flow_into(args[args.len()-1].expr,a[0])
+}else if name.name=="extend"{
+self.flow_into(args[0].expr,t)
+}
+}
+}
+TAdt(id,a)=>{
+if self.cx.adts[id].name=="Map"and a.len()==2 and args.len()==2 and name.name=="insert"{
+self.flow_into(args[1].expr,a[1])
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+match self.ty_of(callee){
+some(TFn(ps,_,_))=>{
+let by_name=match callee.kind{
+Ident(_)=>match self.uses.get(callee.span.lo){
+some(Item(_))=>true
+_=>false
+}
+_=>false
+}
+if not by_name and ps.len()==args.len(){
+for i in 0..args.len(){
+self.flow_into(args[i].expr,ps[i])
+}
+}
+}
+_=>{}
 }
 }
 // The test of invariant `k` of `name` stays at `span`: what its expression runs is run there (it is walked once, `Checker.facts_of`).
@@ -1794,6 +2148,7 @@ self.default_site(e)
 match e.kind{
 Call{callee,args}=>{
 self.call(e,callee,args)
+self.built_args(e,callee,args)
 var inner=callee
 match callee.kind{
 Index{base,..}=>inner=base
@@ -1829,9 +2184,10 @@ self.exprs(es)
 // (an element whose place says a bound is held to it, like an argument)
 match self.ty_of(e){
 some(TBuiltin(_,a))=>{
-let want=self.want_of(a.first())
+if a.len()==1{
 for x in es{
-self.flow(x,want)
+self.flow_into(x,a[0])
+}
 }
 }
 _=>{}
@@ -1840,7 +2196,7 @@ if not self.is_array(self.ty_of(e)){
 self.site_alloc(e.span,"a list literal builds a `List`")
 }
 }
-StructLit{fields,..}=>{
+StructLit{ty,fields}=>{
 var def:Opt[types.AdtDef]=none
 match self.ty_of(e){
 some(TAdt(id,_))=>def=some(self.cx.adts[id])
@@ -1866,22 +2222,15 @@ none=>{}
 }
 for f in fields{
 match f.value{
-some(v)=>{
-self.expr(v)
+some(v)=>self.expr(v)
+none=>{}
+}
 match def{
 some(d)=>{
-match d.kind{
-StructKind(fs)=>{
-for fd in fs{
+for fd in self.fields_of(d,ty){
 if fd.name==f.name.name{
-self.flow(v,self.want_of(some(fd.ty)))
+self.flow_field(f,fd.ty)
 }
-}
-}
-_=>{}
-}
-}
-none=>{}
 }
 }
 none=>{}
@@ -2038,8 +2387,10 @@ Return(v)=>{
 match v{
 some(x)=>{
 self.expr(x)
-let rw=self.ret_want
-self.flow(x,rw)
+match self.ret_want{
+some(t)=>self.flow_into(x,t)
+none=>{}
+}
 }
 none=>{}
 }
@@ -2124,7 +2475,7 @@ _=>{}
 }
 }
 fn new_w(ck:typeck.Ck,recs:Map[Str,Rec],by_lo:Map[Int,Int],invs:Map[Str,List[ast.Expr]],built:Map[Int,Bool])->W{
-W{ck:ck,invs:invs,built:built,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,by_lo:by_lo,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],bmarks:[],pending:[],reassigned:[],proofs:[],self_mut:true,runs:[],ret_want:[],epar:[]}
+W{ck:ck,invs:invs,built:built,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,by_lo:by_lo,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],bmarks:[],pending:[],reassigned:[],proofs:[],self_mut:true,runs:[],ret_want:none,flowed:Set.new(),epar:[]}
 }
 fn finish(w:W)->Facts{
 var ps=w.panic
@@ -2223,21 +2574,15 @@ return f
 }
 none=>{}
 }
-match self.ck.cx.fns.get(r.decl.name.name){
-some(sg)=>w.ret_want=w.want_of(some(sg.ret))
-none=>{}
+if r.decl.ret.is_some(){
+w.ret_want=w.return_type(r)
 }
 match r.decl.body{
 some(b)=>{
 w.block(b)
-if not w.ret_want.is_empty()and not b.stmts.is_empty(){
-match b.stmts[b.stmts.len()-1].kind{
-ExprStmt(x)=>{
-let rw=w.ret_want
-w.flow(x,rw)
-}
-_=>{}
-}
+match w.ret_want{
+some(t)=>w.flow_tail(b,t)
+none=>{}
 }
 }
 none=>{}
@@ -2950,8 +3295,7 @@ if types.has_fn(t){
 // The functions it holds are held to the bounds of its type, as where a variable is made.
 var w=new_w(ck,c.recs,c.by_lo,c.invs,c.built)
 w.expr(k.value)
-let want=w.want_of(some(t))
-w.flow(k.value,want)
+w.flow_into(k.value,t)
 let f=finish(w)
 let _f=c.facts.insert("init:{i}",f)
 nodes.push("init:{i}")
