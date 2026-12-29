@@ -20,7 +20,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 30] = [
+const PROGRAMS: [(&str, &str, &str); 33] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
@@ -51,6 +51,9 @@ const PROGRAMS: [(&str, &str, &str); 30] = [
     ("trap_rowarg", include_str!("flatlist/trap_rowarg.sq"), include_str!("flatlist/trap_rowarg.out")),
     ("trap_swap", include_str!("flatlist/trap_swap.sq"), include_str!("flatlist/trap_swap.out")),
     ("trap_move", include_str!("flatlist/trap_move.sq"), include_str!("flatlist/trap_move.out")),
+    ("trap_swap_late", include_str!("flatlist/trap_swap_late.sq"), include_str!("flatlist/trap_swap_late.out")),
+    ("chain", include_str!("flatlist/chain.sq"), include_str!("flatlist/chain.out")),
+    ("waits", include_str!("flatlist/waits.sq"), include_str!("flatlist/waits.out")),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
