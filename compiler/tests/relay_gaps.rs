@@ -63,7 +63,7 @@ fn both(name: &str, threads: &[&str]) -> String {
 fn a_split_connection_reads_in_one_task_and_writes_in_another() {
     let out = both("split", &["1", "2", "4", "8"]);
     assert!(out.contains("wss: [\"echo m0\", \"echo m1\", \"echo m2\""), "{out}");
-    assert!(out.contains("abort: reader: Closed writer closed true send true"), "{out}");
+    assert!(out.contains("abort: reader: the WebSocket connection is closed writer closed true send true"), "{out}");
 }
 
 #[test]

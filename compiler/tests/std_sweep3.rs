@@ -90,14 +90,14 @@ fn cases() -> Vec<(&'static str, &'static str, Want)> {
         ("asset_frames_in", MAX, Out("ok 0 1")),
         ("asset_frames_in", "7", Out("ok 1 1")),
         // The files: a valid small header that claims a size no file of that length has.
-        ("png_header", "2147483648", Out("err Bad(\"an image of 2147483648 by 2147483648 pixels\")")),
-        ("png_header_wide", "2147483647", Out("err Bad(\"an image of 2147483647 by 1 pixels is too large\")")),
-        ("jpeg_header", "65535", Out("err Bad(\"an image of 65535 by 65535 pixels is too large\")")),
-        ("zstd_fcs", "1152921504606846976", Out("err TooLarge(1048576)")),
+        ("png_header", "2147483648", Out("err PNG: an image of 2147483648 by 2147483648 pixels")),
+        ("png_header_wide", "2147483647", Out("err PNG: an image of 2147483647 by 1 pixels is too large")),
+        ("jpeg_header", "65535", Out("err bad JPEG: an image of 65535 by 65535 pixels is too large")),
+        ("zstd_fcs", "1152921504606846976", Out("err zstd: the output would be more than 1048576 bytes: raise the limit if the data is trusted")),
         ("zstd_window", "255", Out("ok 0")),
         ("wav_size", "4294967295", Out("ok 4")),
-        ("wav_rate", "4294967295", Out("err Bad(\"sample rate 4294967295\")")),
-        ("ogg_books", "256", Out("err Unsupported(\"the codebooks of the file are more than 33554432 entries and values together\")")),
+        ("wav_rate", "4294967295", Out("err bad WAV file: sample rate 4294967295")),
+        ("ogg_books", "256", Out("err Ogg Vorbis of a kind this decoder does not read: the codebooks of the file are more than 33554432 entries and values together")),
     ]
 }
 
