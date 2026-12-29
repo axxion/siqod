@@ -817,6 +817,8 @@ const F_SETFD=2
 const F_SETFL=4
 const O_NONBLOCK=4
 const FD_CLOEXEC=1
+// The bytes of a `struct kevent`: the socket at 0, the filter (16 bits, -1 to read, -2 to write) at 8, the flags (16 bits) at 10, then what is not used here.
+const KEVENT=32
 // A call of the libSystem function `name`, imported on first use.
 fn lc(mut a:x64.Asm,mut im:Imports,name:Str){
 var index=-1
@@ -836,6 +838,12 @@ fn errno_status(mut a:x64.Asm,n:Net){
 a.call_m(runtime.mac("__error"))
 a.load_signed(B32,RDI,x64.mem_base(RAX,0))
 a.call(n.status)
+}
+// `rax = -errno`.
+fn m_negative_errno(mut a:x64.Asm){
+a.call_m(runtime.mac("__error"))
+a.load_signed(B32,RAX,x64.mem_base(RAX,0))
+a.unary(x64.UN_NEG,B64,RAX)
 }
 // `rax = socket(AF_INET, kind, 0)`, closed on `exec`; jumps to `failed` when it fails.
 fn m_socket(mut a:x64.Asm,mut im:Imports,kind:Int,failed:Int){
@@ -1126,6 +1134,121 @@ a.mov_rr(B64,RDX,R12)
 lc(mut a,mut im,"poll")
 a.movsx_rr(B32,RAX,RAX)
 poll_ready(mut a,rt,s,M_FRAME,3,B32)
+// epnew: a kqueue (close on exec), or -errno.
+sys.start(mut a,n.epnew)
+if true{
+let failed=a.new_label()
+sys.enter(mut a,M_FRAME)
+lc(mut a,mut im,"kqueue")
+w_check(mut a,failed)
+a.mov_rr(B64,R12,RAX)
+m_fcntl(mut a,mut im,R12,F_SETFD,FD_CLOEXEC)
+a.mov_rr(B64,RAX,R12)
+sys.leave(mut a,M_FRAME)
+a.bind(failed)
+m_negative_errno(mut a)
+sys.leave(mut a,M_FRAME)
+}
+// eparm: makes the kqueue rdi tell once (EV_ONESHOT) when the socket rsi has one of the events rdx (1 to read, 4 to write): a filter for each, which
+// EV_ADD makes or arms again, and which tells at once what is ready already. A filter armed before for the other direction stays and tells once for nobody.
+// No room is given for events, so a change that is refused (a closed socket) is the error of the call. Its result is 0 or -errno.
+sys.start(mut a,n.eparm)
+if true{
+let failed=a.new_label()
+let no_read=a.new_label()
+let no_write=a.new_label()
+let frame=80
+sys.enter(mut a,frame)
+a.mov_ri(RCX,0)
+a.lea(R8,x64.mem_base(RSP,0))
+for(bit,filter,skip)in[(1,0xFFFF,no_read),(4,0xFFFE,no_write)]{
+a.mov_rr(B64,RAX,RDX)
+a.alu_ri(x64.ALU_AND,B64,RAX,bit)
+a.jcc(x64.CC_E,skip)
+a.store(B64,x64.mem_base(R8,0),RSI)
+// The filter (16 bits), then EV_ADD|EV_ONESHOT.
+a.mov_ri(RAX,filter|(0x11<<16))
+a.store(B64,x64.mem_base(R8,8),RAX)
+a.store_imm(B64,x64.mem_base(R8,16),0)
+a.store_imm(B64,x64.mem_base(R8,24),0)
+a.alu_ri(x64.ALU_ADD,B64,R8,KEVENT)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.bind(skip)
+}
+a.lea(RSI,x64.mem_base(RSP,0))
+a.mov_rr(B64,RDX,RCX)
+a.mov_ri(RCX,0)
+a.mov_ri(R8,0)
+a.mov_ri(R9,0)
+lc(mut a,mut im,"kevent")
+w_check(mut a,failed)
+a.mov_ri(RAX,0)
+sys.leave(mut a,frame)
+a.bind(failed)
+m_negative_errno(mut a)
+sys.leave(mut a,frame)
+}
+// epwait: waits at most rsi milliseconds (-1: for ever) at the kqueue rdi; a list with `socket * 4 + 1` for each socket that can be read (or has an
+// error, or was closed by the peer: EV_EOF) and `+ 2` for one that can be written, a socket in both in two entries.
+sys.start(mut a,n.epwait)
+if true{
+let scan=a.new_label()
+let done=a.new_label()
+let forever=a.new_label()
+sys.enter(mut a,M_FRAME)
+a.mov_rr(B64,R12,RDI)
+a.mov_rr(B64,R13,RSI)
+a.mov_ri(RDI,256*KEVENT)
+a.call(rt.alloc)
+a.mov_rr(B64,R14,RAX)
+a.mov_ri(R9,0)
+a.test_rr(B64,R13,R13)
+a.jcc(x64.CC_S,forever)
+a.mov_rr(B64,RAX,R13)
+a.mov_ri(R11,1000)
+a.cqo()
+a.unary(x64.UN_IDIV,B64,R11)
+a.imul_rri(B64,RDX,RDX,1000000)
+a.store(B64,x64.mem_base(RSP,16),RAX)
+a.store(B64,x64.mem_base(RSP,24),RDX)
+a.lea(R9,x64.mem_base(RSP,16))
+a.bind(forever)
+a.mov_rr(B64,RDI,R12)
+a.mov_ri(RSI,0)
+a.mov_ri(RDX,0)
+a.mov_rr(B64,RCX,R14)
+a.mov_ri(R8,256)
+lc(mut a,mut im,"kevent")
+a.movsx_rr(B32,RBX,RAX)
+a.call(s.empty_list)
+a.mov_rr(B64,R15,RAX)
+a.alu_ri(x64.ALU_CMP,B64,RBX,0)
+a.jcc(x64.CC_LE,done)
+a.mov_ri(R12,0)
+a.bind(scan)
+a.alu_rr(x64.ALU_CMP,B64,R12,RBX)
+a.jcc(x64.CC_AE,done)
+a.mov_rr(B64,R9,R12)
+a.shift_ri(x64.SH_SHL,B64,R9,5)
+a.load(B64,RDX,x64.mem_indexed(R14,R9,1,0))
+a.load(x64.Size.B16,RAX,x64.mem_indexed(R14,R9,1,8))
+a.shift_ri(x64.SH_SHL,B64,RDX,2)
+a.mov_ri(R10,1)
+a.mov_ri(R11,2)
+a.alu_ri(x64.ALU_CMP,B64,RAX,0xFFFE)
+a.cmov(x64.CC_E,B64,R10,R11)
+a.alu_rr(x64.ALU_OR,B64,RDX,R10)
+a.mov_rr(B64,RDI,R15)
+a.mov_rr(B64,RSI,RDX)
+a.call(s.append)
+a.mov_rr(B64,R15,RAX)
+a.alu_ri(x64.ALU_ADD,B64,R12,1)
+a.jmp(scan)
+a.bind(done)
+sys.free(mut a,rt,R14)
+a.mov_rr(B64,RAX,R15)
+sys.leave(mut a,M_FRAME)
+}
 // udp_open: a non-blocking datagram socket bound to the address (rdi), its address and port reusable when rsi is
 // not 0 (on BSD systems both options let several sockets share a port).
 sys.start(mut a,n.ubind)

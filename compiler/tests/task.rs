@@ -209,11 +209,11 @@ fn idle_timers_cost_nothing_per_scheduling_turn_natively() {
     assert!(many * 4.0 > few, "300 sleepers: {few:.0} round trips a second, 30000 sleepers: {many:.0}: the cost of a turn grows with the timers");
 }
 
-/// 9.58, Linux (epoll; elsewhere the system's `poll` is linear in the sockets): 2,000 idle connections, each with a task waiting with a
+/// 9.58, Linux (epoll) and macOS (a kqueue); Windows' `WSAPoll` is linear in the sockets: 2,000 idle connections, each with a task waiting with a
 /// time limit, slow the round trips of one busy connection by at most a factor of four against 100 (polling every socket made it 40).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn idle_sockets_cost_nothing_per_scheduling_turn_on_linux() {
+fn idle_sockets_cost_nothing_per_scheduling_turn_on_linux_and_macos() {
     let exe = common::build_exe("idle_conns", include_str!("../../bench/tasks/idle.sq"), &[]).unwrap_or_else(|e| panic!("{e}"));
     let best = |n: usize| (0..3).map(|_| idle_rate(&exe, "conns", n, 3000)).fold(0.0, f64::max);
     let (few, many) = (best(100), best(2000));

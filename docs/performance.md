@@ -3784,17 +3784,26 @@ The programs of `bench/perf/scaled` (22 of them, 9 interleaved runs): 1.06 times
 
 **Tests.** `int_ranges.rs`, `cond_sums.rs`, `same_calls.rs`, `range_programs.rs` (interpreter against native, edge values, traps, `--flat-lists`, and that the wanted form is or is not in the machine code), the encoder table, and `optcheck` part 9 (6.1 million cases of the intervals). Besides these, random programs with integer arithmetic, loops, conditions and lists that grow and shrink were run natively on the M1 and by the interpreter without the optimizer: 12,320 runs, 3,528 of them ending in a trap, no difference in output, message or trace. `compiler/tests/fuzz/ranges.py` makes programs that aim at these passes (one sum given to several variables, indexes near a length, values at the ends of their types); on the M1 it compared 45,000 calls, 21,490 of them ending in a trap, and found no difference.
 
-## Waiting for sockets with epoll on every Linux (2026-12-29)
+## Waiting for sockets on AArch64, RISC-V and macOS (2026-12-29)
 
-P.16 gave the scheduler epoll on x86-64 Linux and left the other systems with a `poll` over every waiting socket each turn. The runtimes of `linux-arm64` and `linux-riscv64` have it now too: the same routines, through the shim that turns the x86-64 system calls into those of the generic table (`epoll_create1`, `epoll_ctl`; `epoll_wait` does not exist there and becomes `epoll_pwait` without a signal mask), with a `struct epoll_event` of 16 bytes and its data at 8 (only x86-64 packs it into 12). The code for x86-64 is the same bytes as before.
+P.16 gave the scheduler epoll on x86-64 Linux and left the other systems with a `poll` over every waiting socket each turn.
 
-`bench/tasks/idle.sq conns N R`, round trips a second, medians of three runs, eight Kryo cores (Snapdragon 7c, WSL 2):
+**Linux.** The runtimes of `linux-arm64` and `linux-riscv64` have epoll now too: the same routines, through the shim that turns the x86-64 system calls into those of the generic table (`epoll_create1`, `epoll_ctl`; `epoll_wait` does not exist there and becomes `epoll_pwait` without a signal mask), with a `struct epoll_event` of 16 bytes and its data at 8 (only x86-64 packs it into 12). The code for x86-64 is the same bytes as before. Android still polls.
 
-| idle connections | before | after |
-|---|---:|---:|
-| 100 | 15,396 | 38,744 |
-| 1,000 | 675 | 38,331 |
-| 2,000 | 297 | 38,549 |
-| 10,000 (one run) | 105 | 38,748 |
+**macOS.** A kqueue, through `kqueue` and `kevent` of libSystem, behind the same three intrinsics, so the scheduler does not know the difference: from 64 waits until fewer than 24 are left, 256 events a call, tasks woken in the order they waited. A wait arms a filter for each direction somebody waits for (`EVFILT_READ`, `EVFILT_WRITE`) with `EV_ADD|EV_ONESHOT`: `EV_ADD` arms a known filter again, and what is ready already is told at once, so nothing is lost between a read that said "not yet" and the wait. The end or the failure of a connection (`EV_EOF`) wakes the task, whose read or write then sees it. The call that arms has no room for events, so a refused socket is the error of the call (not an event with `EV_ERROR`), and its tasks look again at the next turn, as with epoll. A closed descriptor leaves a kqueue without a word, as it leaves epoll: `std.net` wakes the tasks that wait for a socket before it closes it. A filter armed for a wait that was cancelled stays until it tells once, for nobody.
 
-**Tests.** `task.rs`: the round trips beside 2,000 idle connections against those beside 100 on every Linux host, and the system calls of both targets under `qemu -strace` (no `ppoll` over more sockets than the scheduler polls before it goes over to epoll). `net_many.sq`: thousands of sockets whose waits end with data, with the other end closed, with a close by another task, with a cancelled task and at a time limit, in rounds that use the numbers of the sockets again.
+`bench/tasks/idle.sq conns N R`, round trips a second, medians of three runs (one run for the 10,000 of the columns "before"):
+
+| idle connections | Linux AArch64 before | after | macOS before | after |
+|---|---:|---:|---:|---:|
+| 100 | 15,396 | 38,744 | 15,482 | 46,715 |
+| 1,000 | 675 | 38,331 | 2,026 | 46,993 |
+| 2,000 | 297 | 38,549 | | |
+| 3,000 | | | 550 | 46,779 |
+| 10,000 | 105 | 38,748 | 141 | 47,275 |
+
+Linux: Snapdragon 7c, WSL 2. macOS: Apple M1; with 20 connections (below the threshold, `poll` in both) 31,749 and 31,665.
+
+**Windows, measured only.** `WSAPoll`, the same program: 5,726, 482 and 79 round trips a second with 100, 1,000 and 3,000 connections on x86-64 (a machine with other work), 4,645, 260 and 37 on ARM64; with 10,000 the connections were not all made in a minute. It is linear in the sockets, 12 to 27 ms a turn at 3,000: a server with more than about 1,000 connections there needs completion ports.
+
+**Tests.** `task.rs`: the round trips beside 2,000 idle connections against those beside 100, on Linux and macOS, and the system calls of both Linux targets under `qemu -strace` (no `ppoll` over more sockets than the scheduler polls before it goes over to epoll). `net_many.sq`: thousands of sockets whose waits end with data, with the other end closed, with a close by another task, with a cancelled task and at a time limit, in rounds that use the numbers of the sockets again.

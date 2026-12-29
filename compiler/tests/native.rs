@@ -1499,7 +1499,7 @@ fn tcp_over_the_loopback_interface() {
 
 /// 9.58: 300 idle connections with time limits, written to in the reverse order, wake their tasks in the order the tasks waited (as when the
 /// sockets were polled one list), a wait with a limit times out, closing a listener wakes `accept`; the same on the interpreter (which polls) and
-/// natively (Linux: epoll).
+/// natively (Linux: epoll, macOS: a kqueue).
 #[test]
 fn many_waits_for_sockets_wake_in_the_order_they_started() {
     let out = same("net-idle", include_str!("lib/net_idle.sq"));
@@ -1509,14 +1509,14 @@ fn many_waits_for_sockets_wake_in_the_order_they_started() {
 
 /// Many sockets waited for at once whose waits end in every way (data, the other end closed, closed by another task meanwhile, cancelled, a time limit), in rounds
 /// that use the numbers of the sockets again, beside a connection waited for in both directions and a task that has to go on running: 100 on the interpreter
-/// (which polls) and natively, then 3,000 natively.
+/// (which polls) and natively, then up to 3,000 natively.
 #[test]
 fn many_sockets_open_close_and_cancel() {
     let src = include_str!("lib/net_many.sq");
     let out = same("net-many", src);
     assert_eq!(out, "data 60 closed 60 failed 60 timeout 60 turns 150 read 3 written 3\n");
-    // (Windows polls the whole list each turn, so thousands take minutes there.)
-    let n = if cfg!(windows) { 500 } else { 3000 };
+    // (Windows polls the whole list each turn, so thousands take minutes there; macOS has 16,384 ports for connections and keeps each for a while after its close.)
+    let n = if cfg!(windows) { 500 } else if cfg!(target_os = "macos") { 1000 } else { 3000 };
     let exe = common::build_exe("net-many-more", src, &[]).unwrap_or_else(|e| panic!("{e}"));
     let o = common::output_within(std::process::Command::new(&exe).args([n.to_string().as_str(), "3"])).unwrap();
     let each = n / 5 * 3;
