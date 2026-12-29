@@ -1,0 +1,119 @@
+// Many sockets that open, end in every way a wait can end, and close, in rounds (the numbers of the sockets are given out again each round): `net_many N ROUNDS`
+// (100 and 3 without arguments). Of every ten waiting tasks two get data, two see the other end close, two have their connection closed by another task of the
+// program while they wait, two are cancelled and two run into their time limit. Beside them one connection is waited for in both directions at once (a reader and a
+// writer whose peer does not read yet), and a task that only yields counts its turns: the waits must not keep it from running.
+use std.net
+use std.task
+enum End{
+Data
+Closed
+Failed
+Timeout
+}
+fn wait(c:net.Conn,limit:Int)->End!net{
+match c.with_timeout(limit).read(){
+ok(d)=>if d==""{End.Closed}else{End.Data}
+err(net.Err.Timeout)=>End.Timeout
+err(_)=>End.Failed
+}
+}
+fn round(l:net.Listener,n:Int)->List[Int]!net!async{
+let port=l.port()
+task.scope(|s|{
+var near:List[net.Conn]=[]
+var far:List[net.Conn]=[]
+for _i in 0..n+1{
+far.push(net.connect("127.0.0.1",port).unwrap())
+near.push(l.accept().unwrap())
+}
+let both=near[n]
+let reader=s.spawn(||both.with_timeout(60000).read().unwrap_or("failed"))
+let size=6000000
+let writer=s.spawn(||both.with_timeout(60000).write("x".repeat(size)).is_ok())
+var hs:List[task.Handle[End]]=[]
+for i in 0..n{
+let c=near[i]
+let limit=if i%10>=8{150}else{60000}
+hs.push(s.spawn(||wait(c,limit)))
+}
+// Every task waits now, and a turn of the scheduler looks at them.
+for _i in 0..5{
+task.yield_now()
+}
+task.sleep(1)
+let turns=s.spawn(||{
+var k=0
+while k<50{
+task.yield_now()
+k+=1
+}
+k
+})
+for i in 0..n{
+match i%10{
+0|1=>{
+let _w=far[i].write("hello")
+}
+2|3=>far[i].close()
+4|5=>near[i].close()
+6|7=>hs[i].cancel()
+_=>{}
+}
+}
+var data=0
+var closed=0
+var failed=0
+var timeout=0
+for i in 0..n{
+if i%10==6 or i%10==7{
+continue
+}
+match hs[i].join(){
+End.Data=>data+=1
+End.Closed=>closed+=1
+End.Failed=>failed+=1
+End.Timeout=>timeout+=1
+}
+}
+let went=turns.join()
+// The reader of the connection that is waited for in both directions gets its line first, then the peer reads what the writer has for it.
+let _w=far[n].write("line")
+let line=if reader.join()=="line"{1}else{0}
+var got=0
+let from=far[n].with_timeout(60000)
+while got<size{
+match from.read(){
+ok(d)=>{
+if d==""{
+break
+}
+got+=d.len()
+}
+err(_)=>break
+}
+}
+let wrote=if writer.join()and got==size{1}else{0}
+for c in near{
+c.close()
+}
+for c in far{
+c.close()
+}
+[data,closed,failed,timeout,went,line,wrote]
+})
+}
+fn main(){
+let given=args()
+let n=if given.len()>0{given[0].int()}else{100}
+let rounds=if given.len()>1{given[1].int()}else{3}
+let l=net.listen("127.0.0.1",0).unwrap()
+var sum=[0,0,0,0,0,0,0]
+for _r in 0..rounds{
+let one=round(l,n)
+for k in 0..7{
+sum.set(k,sum[k]+one[k])
+}
+}
+l.close()
+print("data {sum[0]} closed {sum[1]} failed {sum[2]} timeout {sum[3]} turns {sum[4]} read {sum[5]} written {sum[6]}")
+}

@@ -3783,3 +3783,18 @@ The programs of `bench/perf/scaled` (22 of them, 9 interleaved runs): 1.06 times
 **Whose function it is.** The rounding instruction stands for the library's `Float.floor`, not for a function of that name: a program may give `Float` a trait with a `floor` of its own. A function carries a mark for a declaration of the library (`sir.Func.library`), and the passes that know what a library function does ask for it. The passes that join `map`, `filter`, `zip` and the like into one loop had gone by the name alone as well.
 
 **Tests.** `int_ranges.rs`, `cond_sums.rs`, `same_calls.rs`, `range_programs.rs` (interpreter against native, edge values, traps, `--flat-lists`, and that the wanted form is or is not in the machine code), the encoder table, and `optcheck` part 9 (6.1 million cases of the intervals). Besides these, random programs with integer arithmetic, loops, conditions and lists that grow and shrink were run natively on the M1 and by the interpreter without the optimizer: 12,320 runs, 3,528 of them ending in a trap, no difference in output, message or trace. `compiler/tests/fuzz/ranges.py` makes programs that aim at these passes (one sum given to several variables, indexes near a length, values at the ends of their types); on the M1 it compared 45,000 calls, 21,490 of them ending in a trap, and found no difference.
+
+## Waiting for sockets with epoll on every Linux (2026-12-29)
+
+P.16 gave the scheduler epoll on x86-64 Linux and left the other systems with a `poll` over every waiting socket each turn. The runtimes of `linux-arm64` and `linux-riscv64` have it now too: the same routines, through the shim that turns the x86-64 system calls into those of the generic table (`epoll_create1`, `epoll_ctl`; `epoll_wait` does not exist there and becomes `epoll_pwait` without a signal mask), with a `struct epoll_event` of 16 bytes and its data at 8 (only x86-64 packs it into 12). The code for x86-64 is the same bytes as before.
+
+`bench/tasks/idle.sq conns N R`, round trips a second, medians of three runs, eight Kryo cores (Snapdragon 7c, WSL 2):
+
+| idle connections | before | after |
+|---|---:|---:|
+| 100 | 15,396 | 38,744 |
+| 1,000 | 675 | 38,331 |
+| 2,000 | 297 | 38,549 |
+| 10,000 (one run) | 105 | 38,748 |
+
+**Tests.** `task.rs`: the round trips beside 2,000 idle connections against those beside 100 on every Linux host, and the system calls of both targets under `qemu -strace` (no `ppoll` over more sockets than the scheduler polls before it goes over to epoll). `net_many.sq`: thousands of sockets whose waits end with data, with the other end closed, with a close by another task, with a cancelled task and at a time limit, in rounds that use the numbers of the sockets again.

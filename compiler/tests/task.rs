@@ -209,19 +209,40 @@ fn idle_timers_cost_nothing_per_scheduling_turn_natively() {
     assert!(many * 4.0 > few, "300 sleepers: {few:.0} round trips a second, 30000 sleepers: {many:.0}: the cost of a turn grows with the timers");
 }
 
-/// 9.58, x86-64 Linux (epoll; elsewhere the system's `poll` is linear in the sockets): 2,000 idle connections, each with a task waiting with a
+/// 9.58, Linux (epoll; elsewhere the system's `poll` is linear in the sockets): 2,000 idle connections, each with a task waiting with a
 /// time limit, slow the round trips of one busy connection by at most a factor of four against 100 (polling every socket made it 40).
 #[cfg(target_os = "linux")]
 #[test]
 fn idle_sockets_cost_nothing_per_scheduling_turn_on_linux() {
-    if !cfg!(target_arch = "x86_64") {
-        eprintln!("skipped: the runtime waits with epoll on x86-64 only, here each turn polls every socket");
-        return;
-    }
     let exe = common::build_exe("idle_conns", include_str!("../../bench/tasks/idle.sq"), &[]).unwrap_or_else(|e| panic!("{e}"));
     let best = |n: usize| (0..3).map(|_| idle_rate(&exe, "conns", n, 3000)).fold(0.0, f64::max);
     let (few, many) = (best(100), best(2000));
     assert!(many * 4.0 > few, "100 idle connections: {few:.0} round trips a second, 2000: {many:.0}: the cost of a turn grows with the sockets");
+}
+
+/// The Linux runtimes of AArch64 and RISC-V wait with epoll as the x86-64 one does: the system calls of 300 idle connections and 200 round trips, as
+/// `qemu -strace` lists them. No `ppoll` is given more sockets than the scheduler polls before it goes over to epoll, and the round trips are waits of `epoll_pwait`.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_arm64_and_riscv64_wait_with_epoll() {
+    for (qemu, target) in [("qemu-aarch64-static", "linux-arm64"), ("qemu-riscv64-static", "linux-riscv64")] {
+        if !std::process::Command::new(qemu).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: no {qemu} to list the system calls of a {target} program");
+            continue;
+        }
+        let image = common::build_target_with("idle.sq", include_str!("../../bench/tasks/idle.sq"), target, &[]).unwrap().unwrap_or_else(|e| panic!("{e:?}"));
+        let dir = common::program("unused.sq", "");
+        let exe = dir.join(format!("idle-{target}"));
+        std::fs::write(&exe, image).unwrap();
+        let mut cmd = std::process::Command::new(qemu);
+        let o = common::output_within(cmd.arg("-strace").arg(&exe).args(["conns", "300", "200"])).unwrap();
+        let trace = common::text(&o.stderr);
+        assert!(o.status.success(), "{target}: {}", common::text(&o.stdout));
+        let most = trace.lines().filter_map(|l| l.split_once(" ppoll(")?.1.split(',').nth(1)?.trim().parse::<usize>().ok()).max();
+        assert!(most.is_some_and(|m| m < 100), "{target}: a `ppoll` over {most:?} sockets");
+        let waits = trace.lines().filter(|l| l.contains(" epoll_pwait(")).count();
+        assert!(waits >= 200, "{target}: {waits} calls of `epoll_pwait`");
+    }
 }
 
 /// 9.60: a streaming response (the head, a piece, the end of the chunked body: three small writes) on a kept connection does not wait for the
