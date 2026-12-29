@@ -1808,7 +1808,8 @@ fn commit_stack() {
 /// the report (its message and its trace go through the firmware's calls) runs on a stack of the image. A frame that fits runs.
 #[test]
 fn a_frame_larger_than_the_stack_that_is_left_traps_before_it_is_taken() {
-    let arrays: String = (0..30).map(|i| format!("let a{i}: Array[Int, 256] = [{}]\n", (0..256).map(|j| format!("n + {}", (i * j) % 97)).collect::<Vec<_>>().join(", "))).collect();
+    // (every element another number: equal ones are computed once and the frame shrinks to a few values, which would test nothing)
+    let arrays: String = (0..30).map(|i| format!("let a{i}: Array[Int, 256] = [{}]\n", (0..256).map(|j| format!("n + {}", i * 256 + j)).collect::<Vec<_>>().join(", "))).collect();
     let sum: Vec<String> = (0..30).map(|i| format!("a{i}[n % 256]")).collect();
     let program = |fits: &str| format!("use std.uefi\nfn wide(n:Int)->Int{{\n{arrays}let r=if n==0{{0}}else{{wide(n-1)}}\nr+{}\n}}\nfn main()!unsafe{{\nlet n=if uefi.stack_pointer()>0{{0}}else{{1}}\n{fits}uefi.set_stack_limit(uefi.stack_pointer()-30000)\nio.print(\"now one\")\nio.print(\"{{wide(n)}}\")\n}}\n", sum.join("+"));
     let traps = |src: &str, out: &str| {

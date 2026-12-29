@@ -326,7 +326,8 @@ fn run_qemu(image: &Path) -> Option<(i32, String, String)> {
 
 /// `deep.sq` with thirty arrays of 256 numbers in the frame of `down`.
 fn wide() -> String {
-    let arrays: String = (0..30).map(|i| format!("  let a{i}: Array[Int, 256] = [{}]\n", (0..256).map(|j| format!("n + {}", (i * j) % 97)).collect::<Vec<_>>().join(", "))).collect();
+    // (every element another number: equal ones are computed once and the frame shrinks to a few values, which would test nothing)
+    let arrays: String = (0..30).map(|i| format!("  let a{i}: Array[Int, 256] = [{}]\n", (0..256).map(|j| format!("n + {}", i * 256 + j)).collect::<Vec<_>>().join(", "))).collect();
     let sum: Vec<String> = (0..30).map(|i| format!("a{i}[n % 256]")).collect();
     let src = src_of("deep.sq").replace("\r\n", "\n");
     let (head, tail) = src.split_once("fn down(n: Int) -> Int {\n").unwrap();

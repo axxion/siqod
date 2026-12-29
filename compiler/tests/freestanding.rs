@@ -138,7 +138,8 @@ fn an_arena_that_is_used_up_is_a_value() {
 fn a_stack_overflow_traps_and_writes_nothing_below_the_stack() {
     let small = "fn down(n: Int) -> Int {\nif n == 0 {\n0\n} else {\n1 + down(n - 1)\n}\n}\n".to_string();
     let sum = |n: usize, at: &str| (0..n).map(|i| format!("a{i}{at}")).collect::<Vec<_>>().join(" + ");
-    let arrays: String = (0..30).map(|i| format!("let a{i}: Array[Int, 256] = [{}]\n", (0..256).map(|j| format!("n + {}", (i * j) % 97)).collect::<Vec<_>>().join(", "))).collect();
+    // (every element another number: equal ones are computed once and the frame shrinks to a few values, which would test nothing)
+    let arrays: String = (0..30).map(|i| format!("let a{i}: Array[Int, 256] = [{}]\n", (0..256).map(|j| format!("n + {}", i * 256 + j)).collect::<Vec<_>>().join(", "))).collect();
     let large = format!("fn down(n: Int) -> Int {{\n{arrays}let r = if n == 0 {{ 0 }} else {{ down(n - 1) }}\nr + {}\n}}\n", sum(30, "[n % 256]"));
     let params: Vec<String> = (0..100).map(|i| format!("a{i}: Int")).collect();
     let turned: Vec<String> = (0..100).map(|i| format!("a{}", (i + 1) % 100)).collect();
