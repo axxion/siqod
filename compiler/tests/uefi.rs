@@ -185,6 +185,14 @@ fn the_status_and_the_failures_reach_the_firmware() {
     assert!(err.starts_with("error: index 7 out of bounds for length 3\r\n  in f at t.sq:3\r\n  in main at t.sq:7\r\n"), "{err:?}");
 }
 
+/// 9.895: the arena is used up: the fallible functions of a list say so as a value, and a trap keeps its message.
+#[test]
+fn an_arena_that_is_used_up_is_a_value() {
+    let (status, out, err) = boot(&build(include_str!("bare/no_memory.sq"), false));
+    assert_eq!(out, "err(OutOfMemory) err(OutOfMemory) ok(0)\r\ntrue\r\ntrue true true true\r\ntrue true true true\r\ntrue true true true\r\nitem 999\r\n", "{err}");
+    assert_eq!((status, err.lines().next()), (ERROR_BIT | 101, Some("error: index 1000 out of bounds for length 1000")), "{err}");
+}
+
 #[test]
 fn programs_with_tasks_floats_maps_and_big_lists_run_as_on_the_interpreter() {
     for src in [include_str!("cli/run/task_order.sq"), include_str!("cli/run/task_pingpong.sq"), include_str!("lib/task_channels.sq"), include_str!("lib/task_float_result.sq")] {

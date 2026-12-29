@@ -336,7 +336,7 @@ fn wide() -> String {
 /// The program `user` (a file of `tests/x86_none`) built for Ring 3 at `0x7F0000400000` and run by the kernel of `tests/x86_none/kernel.sq` under QEMU: (the serial text after the
 /// kernel's own line, QEMU's status), or `None` where the machine is not there.
 fn run_in_ring_3(user: &str) -> Option<(String, i32)> {
-    let program = if user == "wide.sq" { wide() } else { src_of(user) };
+    let program = if user == "wide.sq" { wide() } else if user == "no_memory.sq" { include_str!("bare/no_memory.sq").to_string() } else { src_of(user) };
     let elf = build(&program, &["--base", "0x7F0000400000"]).expect("the program builds");
     let dir: PathBuf = std::env::temp_dir().join(format!("siq-x86-none-{}-{}", std::process::id(), user.trim_end_matches(".sq")));
     std::fs::create_dir_all(&dir).unwrap();
@@ -368,6 +368,14 @@ fn a_trap_in_ring_3_prints_its_message_and_exits_with_101_under_qemu() {
     let Some((text, status)) = run_in_ring_3("trap.sq") else { return };
     assert_eq!(status, 203, "2 * 101 + 1: {text}");
     assert!(text.contains("\nbefore\nerror: index 7 out of bounds for length 3\n  in main at t.sq:5\n"), "{text}");
+}
+
+/// 9.895: the arena is used up: the fallible functions of a list say so as a value, and a trap keeps its message.
+#[test]
+fn an_arena_that_is_used_up_is_a_value_under_qemu() {
+    let Some((text, status)) = run_in_ring_3("no_memory.sq") else { return };
+    assert_eq!(status, 203, "2 * 101 + 1: {text}");
+    assert!(text.contains("\nerr(OutOfMemory) err(OutOfMemory) ok(0)\ntrue\ntrue true true true\ntrue true true true\ntrue true true true\nitem 999\nerror: index 1000 out of bounds for length 1000\n"), "{text}");
 }
 
 #[test]

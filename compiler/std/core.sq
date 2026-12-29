@@ -49,7 +49,7 @@ impl[T]List[T]{
 /// An empty list with room for `n` elements.
 @intrinsic
 pub fn with_capacity(n:Int)->List[T]
-/// An empty list with room for `n` elements, `err(AllocErr.CapacityOverflow)` when `n` is negative or at least 2^40, or `err(AllocErr.OutOfMemory)` when a test allocation limit (`std.testing.alloc_limit`) is exceeded. Below 2^40 a real OS out-of-memory in production builds can still trap.
+/// An empty list with room for `n` elements, `err(AllocErr.CapacityOverflow)` when `n` is negative or at least 2^40, or `err(AllocErr.OutOfMemory)` when there is no memory for it: the system refuses it, the heap limit of a program (4 GiB) does, or, in a test, `std.testing.alloc_limit`. (Linux may grant memory it does not have and end the program when it is written: no program can see that.)
 pub fn try_with_capacity(n:Int)->Res[List[T],AllocErr]!nopanic{
 if n<0 or n>=1099511627776{
 return err(AllocErr.CapacityOverflow)
@@ -60,7 +60,40 @@ if not alloc_budget_take(need){
 return err(AllocErr.OutOfMemory)
 }
 }
-ok(List.with_capacity(n))
+let c=if n<1{1}else{n}
+let xs:List[T]=List.sys_try_new(c)
+if xs.sys_room()<c{
+return err(AllocErr.OutOfMemory)
+}
+ok(xs)
+}
+// 9.895: a new list of capacity `n` (1 or more), or, when there is no memory for it, one without room (`sys_room` gives 0). The answers of the `try_` functions are small objects
+// themselves, so both primitives keep some room for small objects and say no while there is some left (`runtime.emit_try_helpers`).
+@intrinsic
+fn sys_try_new(n:Int)->List[T]!nopanic
+// How many elements can be added without memory: 0 for a list with another owner (a change of it is a copy), and, where the elements are objects, when no small object can be made.
+@intrinsic
+fn sys_room(self)->Int!nopanic
+// The same elements in a list with room for `n` more, or a list without that room. The list is left as it is. The room is twice the length, or an eighth of it when there is no memory
+// for twice, or just `n` when that is an eighth itself: a list that grows element by element near the end of the memory is not copied for every one (it is refused a little early).
+fn sys_moved(self,n:Int)->List[T]!nopanic{
+let least=self.len().wrap_add(n)
+let twice=self.len().wrap_mul(2)
+let small=if least<4{4}else{least}
+var ys:List[T]=List.sys_try_new(if twice>small{twice}else{small})
+if ys.sys_room()<least{
+ys=List.sys_try_new(least.wrap_add(least>>3))
+if ys.sys_room()<least and n.wrap_mul(8)>=self.len(){
+ys=List.sys_try_new(least)
+}
+if ys.sys_room()<least{
+return ys
+}
+}
+for x in self{
+ys.push(x)
+}
+ys
 }
 /// Number of elements.
 @intrinsic
@@ -70,7 +103,7 @@ pub fn is_empty(self)->Bool!noalloc!nopanic
 /// Appends `item` at the end.
 @intrinsic
 pub fn push(mut self,item:T)
-/// Appends `x` at the end, `err(AllocErr.CapacityOverflow)` at the 2^40 element limit, or `err(AllocErr.OutOfMemory)` when a test allocation limit (`std.testing.alloc_limit`) is exceeded, leaving `self` unchanged. Below 2^40 a real OS out-of-memory in production builds can still trap.
+/// Appends `x` at the end, `err(AllocErr.CapacityOverflow)` at the 2^40 element limit, or `err(AllocErr.OutOfMemory)` when there is no memory for it (see `try_with_capacity`), leaving `self` unchanged. A list that grows holds the old and the new elements for a moment.
 pub fn try_push(mut self,own x:T)->Res[(),AllocErr]!nopanic{
 if self.len()>=1099511627775{
 return err(AllocErr.CapacityOverflow)
@@ -80,22 +113,37 @@ if not alloc_budget_take(8){
 return err(AllocErr.OutOfMemory)
 }
 }
+if self.sys_room()<1{
+let ys=self.sys_moved(1)
+if ys.sys_room()<1{
+return err(AllocErr.OutOfMemory)
+}
+self=ys
+}
 self.push(x)
 ok(())
 }
-/// Appends every element of `other`, `err(AllocErr.CapacityOverflow)` if the combined length would reach 2^40, or `err(AllocErr.OutOfMemory)` when a test allocation limit (`std.testing.alloc_limit`) is exceeded, leaving `self` unchanged. Below 2^40 a real OS out-of-memory in production builds can still trap.
+/// Appends every element of `other`, `err(AllocErr.CapacityOverflow)` if the combined length would reach 2^40, or `err(AllocErr.OutOfMemory)` when there is no memory for it (see `try_with_capacity`), leaving `self` unchanged.
 pub fn try_extend(mut self,other:List[T])->Res[(),AllocErr]!nopanic{
 let n=other.len()
 if self.len()>=1099511627776.wrap_sub(n){
 return err(AllocErr.CapacityOverflow)
 }
+if n==0{
+return ok(())
+}
 if Int.test_alloc_limit(){
-if n>0{
 let need=n.wrap_mul(8)
 if not alloc_budget_take(need){
 return err(AllocErr.OutOfMemory)
 }
 }
+if self.sys_room()<n{
+let ys=self.sys_moved(n)
+if ys.sys_room()<n{
+return err(AllocErr.OutOfMemory)
+}
+self=ys
 }
 for x in other{
 self.push(x)

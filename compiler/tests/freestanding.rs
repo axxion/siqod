@@ -123,6 +123,14 @@ fn freestanding_limits_and_failures() {
     assert!(errs[0].contains("no standard input"), "{errs:?}");
 }
 
+/// 9.895: the arena is used up: the fallible functions of a list say so as a value, and a trap keeps its message.
+#[test]
+fn an_arena_that_is_used_up_is_a_value() {
+    let (status, out) = boot(&build(include_str!("bare/no_memory.sq"), false));
+    assert_eq!(out.lines().take(7).collect::<Vec<_>>(), ["err(OutOfMemory) err(OutOfMemory) ok(0)", "true", "true true true true", "true true true true", "true true true true", "item 999", "error: index 1000 out of bounds for length 1000"], "{out}");
+    assert_eq!(status, 101, "{out}");
+}
+
 /// The program runs on a stack of the image (1 MiB) and checks it: a recursion ten thousand deep runs, one without end is the trap with its message and trace, the caller gets
 /// its registers and stack back, and nothing was written further below the limit than a small frame needs: with small frames, with frames of 60 KB (they are compared before they
 /// are taken, whichever way they are entered), and with calls that pass a hundred arguments on the stack.

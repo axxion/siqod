@@ -13,6 +13,8 @@ use pkg.live
 const WI32=127
 const WI64=126
 const WF64=124
+// The name of the memo table that holds the last small objects of a module without memory (`$ready` in `wasm.wat`).
+const LAST_ROOM="alloc.last"
 // Where the memo tables start; the program's static data follows them.
 const MEMO_BASE=2560
 // The parts of a `concat` (at most `CONCAT_MAX`; more go through a block of their own).
@@ -586,6 +588,14 @@ out.push(line)
 }
 out.join("\n")
 }
+// The runtime text without what stands between its two `;;@try` lines, for a program that has none of the `try_` functions of a list (9.895).
+fn without_try(text:Str)->Str{
+let parts=text.split("\n;;@try")
+if parts.len()==3{
+return "{parts[0]}{parts[2]}"
+}
+text
+}
 // Assemble the runtime text into `m`: its imports and functions, in order, from index 0.
 fn assemble_runtime(mut m:Module,text:Str)->Res[(),Str]{
 let toks=tokens(text)
@@ -817,7 +827,7 @@ fn unavailable(what:Str)->Str{
 }
 fn builtin_supported(name:Str)->Bool{
 match name{
-"io.print"|"io.eprint"|"io.write"|"io.sys_read_bytes"|"proc.exit"|"list"|"List.with_capacity"|"List.zeros"|"len"|"List.len"|"List.is_empty"|"Str.len"|"Str.byte_len"|"Bytes.len"|"index"|"index_unchecked"=>true
+"io.print"|"io.eprint"|"io.write"|"io.sys_read_bytes"|"proc.exit"|"list"|"List.with_capacity"|"List.zeros"|"List.sys_try_new"|"List.sys_room"|"len"|"List.len"|"List.is_empty"|"Str.len"|"Str.byte_len"|"Bytes.len"|"index"|"index_unchecked"=>true
 "List.push"|"List.insert"|"List.remove"|"List.set"|"concat"|"Str.append"|"show"|"eq"|"cmp"|"panic"|"env.sys_args"|"env.sys_get"=>true
 "net.sys_random"|"time.sys_monotonic"|"time.sys_wall"|"time.sys_sleep"|"task.sys_now"|"task.sys_wait_now"|"task.sys_pause"|"List.sum"|"List.sum_from"|"List.sum_step"|"List.count_from"|"List.min_int"|"List.max_int"|"List.min_float"|"List.max_float"=>true
 "task.sys_global"|"task.sys_set_global"|"task.sys_cancel_flag"|"task.sys_set_cancel_flag"|"task.sys_thread_flag"|"task.sys_set_thread_flag"|"task.sys_spawn_site"|"task.sys_set_spawn"|"task.sys_cell_id"|"task.sys_box"|"task.sys_unbox"|"task.sys_try_step"|"task.sys_poll"|"task.sys_epoll_new"|"task.sys_epoll_arm"|"task.sys_epoll_wait"|"task.sys_fail"|"task.sys_rethrow"=>true
@@ -1057,6 +1067,11 @@ let bytes=last_part(n).parse_int().unwrap_or(0)
 memo.push((n,MEMO_BASE+memo_bytes))
 memo_bytes+=(bytes+63)/64*64
 }
+// 9.895: what `ready` lends when the memory has run out.
+if n.starts_with("List.sys_")and not memo.any(|x|x.0==LAST_ROOM){
+memo.push((LAST_ROOM,MEMO_BASE+memo_bytes))
+memo_bytes+=4160
+}
 }
 _=>{}
 }
@@ -1089,7 +1104,8 @@ DParam(_,_)=>{}
 }
 }
 }
-match assemble_runtime(mut m,sim_text(rt_text,cx.sim)){
+let rt=if m.memo.any(|x|x.0==LAST_ROOM){rt_text}else{without_try(rt_text)}
+match assemble_runtime(mut m,sim_text(rt,cx.sim)){
 ok(_)=>{}
 err(e)=>return err([e])
 }
@@ -1154,9 +1170,10 @@ let d=gen_drain(mut m)
 let at=m.drain
 m.define(at,d)
 }
-ok(write_module(m,start))
+ok(write_module(m,start,cx.heap_limit))
 }
-fn write_module(m:Module,start:Int)->List[Int]{
+// `most`: the most bytes the memory may grow to, 0 for no limit but that of 32 bits (`tyctx.Cx.heap_limit`).
+fn write_module(m:Module,start:Int,most:Int)->List[Int]{
 var out=[0,97,115,109,1,0,0,0]
 var s:List[Int]=[]
 uleb(mut s,m.types.len())
@@ -1192,8 +1209,15 @@ uleb(mut s,m.table.len())
 section(mut out,4,s)
 // Memory: the static data, then the heap grows.
 let end=m.data_base+m.data.len()
+let pages=(end+65535)/65536
+if most>0{
+s=[1,1]
+uleb(mut s,pages)
+uleb(mut s,if most/65536>pages{most/65536}else{pages})
+}else{
 s=[1,0]
-uleb(mut s,(end+65535)/65536)
+uleb(mut s,pages)
+}
 section(mut out,5,s)
 s=[]
 uleb(mut s,2+m.exports.len())
@@ -1541,6 +1565,15 @@ uleb(mut self.code,self.pc+k)
 fn tee_s(mut self,k:Int){
 self.code.push(34)
 uleb(mut self.code,self.pc+k)
+}
+// Where the module has the room that `ready` lends (`LAST_ROOM`).
+fn last_room(self)->Int{
+for x in self.m.memo{
+if x.0==LAST_ROOM{
+return x.1
+}
+}
+0
 }
 fn i64c(mut self,x:Int){
 self.code.push(66)
@@ -2673,6 +2706,21 @@ self.mem(55,3,16)
 for k in 0..n{
 self.store_at(v,24+8*k,args[k])
 }
+}
+"List.sys_try_new"=>{
+self.get(args[0])
+let nil=self.m.static_list([])
+self.i64c(nil)
+self.i64c(self.last_room())
+self.call_rt("try_list")
+self.set(v)
+}
+"List.sys_room"=>{
+self.get(args[0])
+self.i64c(if self.is_heap(self.elem_of(args[0])){1}else{0})
+self.i64c(self.last_room())
+self.call_rt("list_room")
+self.set(v)
 }
 "List.with_capacity"|"List.zeros"=>{
 self.get(args[0])

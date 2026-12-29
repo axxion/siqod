@@ -135,6 +135,18 @@ fn freestanding_riscv64_limits_and_failures() {
     assert!(out.starts_with("error: invalid memory access\n  in peek at t.sq:8\n"), "{out}");
 }
 
+/// 9.895: the arena is used up: the fallible functions of a list say so as a value, and a trap keeps its message.
+#[test]
+fn an_arena_that_is_used_up_is_a_value_on_riscv64() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv64");
+        return;
+    }
+    let (status, out) = boot(&build(include_str!("bare/no_memory.sq"), false));
+    assert_eq!(out.lines().take(7).collect::<Vec<_>>(), ["err(OutOfMemory) err(OutOfMemory) ok(0)", "true", "true true true true", "true true true true", "true true true true", "item 999", "error: index 1000 out of bounds for length 1000"], "{out}");
+    assert_eq!(status, 101, "{out}");
+}
+
 /// `io.write` puts its text on the UART as `io.print` and `io.eprint` do (it wrote nothing here and ended with status 0), in the order of the calls: with the passes and without them.
 #[test]
 fn every_way_to_write_reaches_the_uart() {

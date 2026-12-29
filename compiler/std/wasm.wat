@@ -14,7 +14,7 @@
 ;; Memory: 0-511 the runtime's words and scratch space, 512-2559 the parts of a `concat`, then the memo
 ;; tables of the program, its static data, and the heap, which grows with `memory.grow`.
 ;;   8 live blocks (i64)      16 free lists of the 13 size classes (16 to 65536 bytes, i32 each in 8)
-;;   120 chunk pointer        128 chunk end            136 free large blocks (i32)
+;;   120 chunk pointer        128 chunk end            136 free large blocks (i32)      140 1 while `try_alloc` runs (i32)
 ;;   144 the scheduler's word (`task.sys_global`)      152 the element `list_set` replaced
 ;;   160 iovec  168 count  176, 180 sizes  184 a clock  200-232 digits  256 a poll subscription
 ;;   320 its event  352 the number of events  416-471 what replaces the effects of fs, net, time, io (word 4), rand (word 6: 464)
@@ -155,7 +155,13 @@
   (local $neg i32) (local $u i32) (local $x i64) (local $out i64)
   local.get $tpl i32.wrap_i64 local.set $t
   local.get $t i64.load offset=8 i32.wrap_i64 local.set $n
-  local.get $n i64.extend_i32_u i64.const 96 i64.add call $alloc_obj local.set $out
+  ;; 9.895: the report of a trap needs no memory: without any the message is written where the parts of a `concat` are.
+  local.get $n i64.extend_i32_u i64.const 96 i64.add call $try_alloc local.tee $out
+  i64.eqz
+  if
+    i64.const 512 local.set $out
+  end
+  local.get $out i32.wrap_i64 i64.const 1 i64.store
   local.get $out i32.wrap_i64 i32.const 16 i32.add local.set $o
   block $done
     loop $top
@@ -201,7 +207,7 @@
   local.get $out call $trap
 )
 
-;; `bytes` (a multiple of 64 KiB) more memory: the address of the first new byte.
+;; `bytes` (a multiple of 64 KiB) more memory: the address of the first new byte (0 for `try_alloc` when there is none).
 (func $grow (param $bytes i32) (result i32)
   (local $old i32)
   local.get $bytes i32.const 16 i32.shr_u
@@ -209,9 +215,49 @@
   local.tee $old
   i32.const -1 i32.eq
   if
-    str "out of memory" call $trap
+    i32.const 140 i32.load i32.eqz
+    if
+      str "out of memory" call $trap
+    end
+    i32.const 0
+    return
   end
   local.get $old i32.const 16 i32.shl
+)
+
+;; New room for small blocks, up to the chunk end it sets: 1 MiB of new memory, else of a freed large block (the whole of it when it is no larger), else 64 KiB (0 for `try_alloc`
+;; when there is none).
+(func $chunk (result i32)
+  (local $b i32) (local $n i32)
+  i32.const 16 memory.grow local.tee $b
+  i32.const -1 i32.ne
+  if
+    local.get $b i32.const 16 i32.shl local.set $b
+    i32.const 128 local.get $b i32.const 1048576 i32.add i32.store
+    local.get $b
+    return
+  end
+  i32.const 136 i32.load local.tee $b
+  if
+    local.get $b i32.load offset=8 local.tee $n
+    i32.const 1048576 i32.gt_u
+    if
+      local.get $n i32.const 1048576 i32.sub local.set $n
+      local.get $b local.get $n i32.store offset=8
+      local.get $b local.get $n i32.add local.set $b
+      i32.const 1048576 local.set $n
+    else
+      i32.const 136 local.get $b i32.load offset=16 i32.store
+    end
+    i32.const 128 local.get $b local.get $n i32.add i32.store
+    local.get $b
+    return
+  end
+  i32.const 65536 call $grow local.tee $b
+  if
+    i32.const 128 local.get $b i32.const 65536 i32.add i32.store
+  end
+  local.get $b
 )
 
 ;; A block of `size` bytes (its header written, not its count).
@@ -220,7 +266,12 @@
   (local $best i32) (local $bestp i32) (local $prev i32) (local $n i32)
   local.get $size i64.const 2147483647 i64.gt_u
   if
-    str "out of memory" call $trap
+    i32.const 140 i32.load i32.eqz
+    if
+      str "out of memory" call $trap
+    end
+    i64.const 0
+    return
   end
   i32.const 8 i32.const 8 i64.load i64.const 1 i64.add i64.store
   local.get $size i32.wrap_i64 i32.const 16 i32.add local.set $need
@@ -264,7 +315,13 @@
       local.get $best local.set $b
     else
       local.get $need call $grow local.tee $b
-      local.get $need i32.store offset=8
+      i32.eqz
+      if
+        i32.const 8 i32.const 8 i64.load i64.const 1 i64.sub i64.store
+        i64.const 0
+        return
+      end
+      local.get $b local.get $need i32.store offset=8
     end
     local.get $b i64.const 99 i64.store
     local.get $b i32.const 16 i32.add i64.extend_i32_u
@@ -282,14 +339,126 @@
     i32.or
     if
       ;; The rest of the old chunk is abandoned; small blocks never span chunks.
-      i32.const 1048576 call $grow local.set $b
-      i32.const 128 local.get $b i32.const 1048576 i32.add i32.store
+      call $chunk local.tee $b
+      i32.eqz
+      if
+        i32.const 8 i32.const 8 i64.load i64.const 1 i64.sub i64.store
+        i64.const 0
+        return
+      end
     end
     i32.const 120 local.get $b local.get $cs i32.add i32.store
   end
   local.get $b local.get $c i64.extend_i32_u i64.store
   local.get $b i32.const 16 i32.add i64.extend_i32_u
 )
+
+;; `alloc`, or 0 where `alloc` ends the program (9.895).
+(func $try_alloc (param $size i64) (result i64)
+  i32.const 140 i32.const 1 i32.store
+  local.get $size call $alloc
+  i32.const 140 i32.const 0 i32.store
+)
+
+;;@try (up to the next line like this one: only in a module of a program that uses them, `wasm.without_try`)
+;; The routines under `List.try_with_capacity`, `List.try_push` and `List.try_extend` (the native `emit_try_helpers` of `runtime.sq`, which says why). `at`: 4,112 bytes
+;; of the module, a word that says whether the 4,096 behind it (from +16) were lent.
+;; `ready`: 1 when 16 KiB of small objects can be made without more memory, or the memory for them was there; else 0.
+(func $ready (param $at i32) (result i32)
+  (local $p i64) (local $b i32)
+  i32.const 128 i32.load i32.const 120 i32.load i32.sub i32.const 16384 i32.ge_s
+  if
+    i32.const 1
+    return
+  end
+  i64.const 65520 call $try_alloc local.tee $p
+  i64.eqz
+  if
+    i32.const 128 i32.load i32.const 120 i32.load i32.sub i32.const 1024 i32.lt_s
+    local.get $at i32.load i32.eqz
+    i32.and
+    if
+      local.get $at i32.const 1 i32.store
+      i32.const 120 local.get $at i32.const 16 i32.add i32.store
+      i32.const 128 local.get $at i32.const 4112 i32.add i32.store
+    end
+    i32.const 0
+    return
+  end
+  local.get $p call $free
+  i32.const 128 i32.load i32.const 120 i32.load i32.sub i32.const 16384 i32.lt_s
+  if
+    ;; It was a freed block: it becomes the chunk.
+    i32.const 112 i32.load local.set $b
+    i32.const 112 local.get $b i32.load offset=8 i32.store
+    i32.const 120 local.get $b i32.store
+    i32.const 128 local.get $b i32.const 65536 i32.add i32.store
+  end
+  i32.const 1
+)
+
+;; A new list of capacity `n` (1 or more), or `nil` (the static empty list) when there is no memory for it.
+(func $try_list (param $n i64) (param $nil i64) (param $at i64) (result i64)
+  (local $l i64) (local $p i64) (local $a i32)
+  local.get $n i64.const 268435456 i64.gt_u
+  if
+    local.get $nil
+    return
+  end
+  local.get $at i32.wrap_i64 call $ready i32.eqz
+  if
+    local.get $nil
+    return
+  end
+  local.get $n i64.const 3 i64.shl i64.const 24 i64.add call $try_alloc local.tee $l
+  i64.eqz
+  if
+    local.get $nil
+    return
+  end
+  local.get $l i32.wrap_i64 local.tee $a i64.const 1 i64.store
+  local.get $a i64.const 0 i64.store offset=8
+  local.get $a local.get $n i64.store offset=16
+  i32.const 128 i32.load i32.const 120 i32.load i32.sub i32.const 16384 i32.lt_s
+  if
+    ;; The room is there after the list too, or the list is not given: its block was the front of what the chunk had, and goes back there.
+    i64.const 65520 call $try_alloc local.tee $p
+    i64.eqz
+    if
+      local.get $l call $free
+      local.get $a i32.const 16 i32.sub local.tee $a
+      i32.load i32.const 3 i32.shl i32.const 16 i32.add
+      local.get $a i32.load offset=8 i32.store
+      i32.const 120 local.get $a i32.store
+      local.get $nil
+      return
+    end
+    local.get $p call $free
+    local.get $at i32.wrap_i64 call $ready drop
+  end
+  local.get $l
+)
+
+;; How many elements can be added to `l` without memory: 0 when it has another owner, and, for elements that are objects (`heap`), when no small object can be made.
+(func $list_room (param $l i64) (param $heap i64) (param $at i64) (result i64)
+  (local $a i32) (local $ok i32)
+  local.get $l i32.wrap_i64 local.tee $a
+  i64.load i64.const 1 i64.ne
+  if
+    i64.const 0
+    return
+  end
+  local.get $at i32.wrap_i64 call $ready local.set $ok
+  local.get $ok i32.eqz
+  local.get $heap i32.wrap_i64
+  i32.and
+  if
+    i64.const 0
+    return
+  end
+  local.get $a i64.load offset=16 local.get $a i64.load offset=8 i64.sub
+)
+;;@try
 
 ;; A new object of `size` bytes with a count of 1.
 (func $alloc_obj (param $size i64) (result i64)

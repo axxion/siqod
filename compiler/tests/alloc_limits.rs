@@ -154,6 +154,9 @@ fn wasm(module: &Path, rt: &[String], site: &str, n: i64) -> Ended {
     let mut c = Command::new(&rt[0]);
     c.args(&rt[1..]).arg(module).arg(site).arg(n.to_string());
     let o = common::output_within(&mut c).unwrap();
+    // A module leaves by `proc_exit(101)` only. 143 is 128 + SIGTERM: a POSIX shell on Windows gives it to the native children of a process it ends (`timeout`, a stopped job), also
+    // when the module had written its report already; seen once here and reproduced that way (9.895).
+    assert_ne!(o.status.code(), Some(143), "the runtime was ended from outside (a time limit around the test run?), not by the module: {site}({n})\n{}", String::from_utf8_lossy(&o.stderr));
     ended(o.status.code().unwrap_or(-1), &String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr))
 }
 
