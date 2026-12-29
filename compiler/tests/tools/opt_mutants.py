@@ -318,6 +318,9 @@ MUTANTS = [
     ("m124", "native: a row store from an object writes a list that others hold",
      [("codegen.sq", "self.later(slow,Cold.CoCallKeep(h.fl_set,slice(args,0,3),[RtArg.RtImm(fw)],v,back))\nself.test_owners(v,lr,slow)\n",
        "self.later(slow,Cold.CoCallKeep(h.fl_set,slice(args,0,3),[RtArg.RtImm(fw)],v,back))\n")], "opt_drawn::drawn_programs_do_natively_what_the_interpreter_says"),
+    ("m125", "flat_swaps: the second element may be read after the first store",
+     [("opt.sq", "if insts.index_of(x).unwrap_or(-1)>insts.index_of(last.0).unwrap_or(-1){\ncontinue\n}\n",
+       "")]),
 ]
 
 
