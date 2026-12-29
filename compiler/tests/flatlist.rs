@@ -20,7 +20,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 34] = [
+const PROGRAMS: [(&str, &str, &str); 35] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
@@ -55,6 +55,7 @@ const PROGRAMS: [(&str, &str, &str); 34] = [
     ("chain", include_str!("flatlist/chain.sq"), include_str!("flatlist/chain.out")),
     ("waits", include_str!("flatlist/waits.sq"), include_str!("flatlist/waits.out")),
     ("big_texts", include_str!("flatlist/big_texts.sq"), include_str!("flatlist/big_texts.out")),
+    ("frames", include_str!("flatlist/frames.sq"), include_str!("flatlist/frames.out")),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
@@ -100,8 +101,10 @@ fn the_interpreter_prints_the_same_without_the_optimizer_and_with_every_update_a
 fn native_code_prints_the_same_with_and_without_the_optimizer() {
     for (name, src, want) in PROGRAMS {
         for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"], vec!["--no-flat-lists", "--check-leaks", "--verify"], vec!["--no-flat-lists", "--no-opt", "--check-leaks"], vec!["--flat-lists", "--disable-pass=flatrows", "--check-leaks"]] {
-            // (The last one: rows stay whole elements that are read and put into a list.)
-            let exe = common::build_exe(name, &lf(src), &flags).unwrap_or_else(|e| panic!("{name} {flags:?}: {e}"));
+            // (The last one: rows stay whole elements that are read and put into a list, so `!noalloc` code that reads one is refused, as it should be: without the promise there.)
+            let whole = flags.contains(&"--disable-pass=flatrows");
+            let src = if whole { lf(src).replace(" !noalloc", "") } else { lf(src) };
+            let exe = common::build_exe(name, &src, &flags).unwrap_or_else(|e| panic!("{name} {flags:?}: {e}"));
             let out = common::run_exe(&exe, &[]);
             let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
             let trap = if out.status.code() == Some(0) { None } else { Some(common::trap_message(&stderr)) };
@@ -258,6 +261,120 @@ fn rows_go_to_functions_and_move_without_an_object() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 9.20 S2i: `--flat-lists=scalars` keeps a struct that holds a text an object and is `--flat-lists` for everything else; the variable says the same, and so does the layout that would be the default.
+#[test]
+fn rows_of_scalars_only_are_a_layout_of_their_own() {
+    let texts = "struct T {\n    id: Int\n    name: Str\n}\n\nfn main() {\n    var ts: List[T] = []\n    for i in 0..10 {\n        ts.push(T { id: i, name: \"n{i}\" })\n    }\n    let u = ts[3]\n    ts[4] = u\n    var n = 0\n    for t in ts {\n        n += t.id + t.name.len()\n    }\n    print(\"{n} {ts.filter(|t| t.id == 3).len()}\")\n}\n";
+    let plain = texts.replace("name: Str", "name: Float").replace("\"n{i}\"", "0.5").replace("t.name.len()", "t.name.to[Int]()");
+    let dir = common::program("t.sq", texts);
+    std::fs::write(dir.join("p.sq"), &plain).unwrap();
+    let sir = |file: &str, flag: &str| {
+        let o = common::siq_in(&dir, &["sir", file, flag]);
+        assert_eq!(o.status, 0, "{file} {flag}: {}{}", o.stdout, o.stderr);
+        o.stdout
+    };
+    let (boxed, all, scalars) = ("--opt=all", "--opt=all,flat,flattup", "--opt=all,flat,flattup,flatscalars");
+    assert_eq!(sir("t.sq", scalars), sir("t.sq", boxed), "a struct with a text is no row");
+    assert_ne!(sir("t.sq", all), sir("t.sq", boxed));
+    assert_eq!(sir("p.sq", scalars), sir("p.sq", all), "a struct of scalars is a row in both");
+    assert_ne!(sir("p.sq", scalars), sir("p.sq", boxed));
+    let image = |file: &str, flags: &[&str], env: Option<&str>| {
+        let args = [&["build", file, "--target", "linux", "-o", "x.elf"], flags].concat();
+        let o = match env {
+            Some(v) => common::siq_in_env(&dir, &args, "SIQ_FLAT_LISTS", std::ffi::OsStr::new(v)),
+            None => common::siq_in(&dir, &args),
+        };
+        assert_eq!(o.status, 0, "{file} {flags:?} {env:?}: {}{}", o.stdout, o.stderr);
+        std::fs::read(dir.join("x.elf")).unwrap()
+    };
+    for file in ["t.sq", "p.sq"] {
+        let want = image(file, &["--flat-lists=scalars"], None);
+        assert_eq!(want, image(file, &[], Some("scalars")), "{file}");
+        assert_eq!(want, image(file, &[], Some("default")), "{file}");
+        assert_eq!(want, image(file, &["--flat-lists=scalars"], Some("1")), "{file}: the flag wins");
+        assert_ne!(want, image(file, &["--no-flat-lists"], Some("scalars")), "{file}: the flag wins");
+        let both = image(file, &["--flat-lists"], None);
+        assert_eq!(both, image(file, &[], Some("1")), "{file}");
+        assert_eq!(want == both, file == "p.sq", "{file}");
+    }
+    let o = common::siq_in(&dir, &["build", "p.sq", "--flat-lists=rows"]);
+    assert!(o.status != 0 && o.stderr.contains("unknown option"), "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 9.20 S2i: a recursion that takes an element goes as deep with rows as with objects (its caller makes the struct in its own frame, `struct.frame`), and one that takes a new element at each
+/// level about two thirds as deep, however many fields there are (`opt.whole_rows`). By fields the first ones ended at a tenth of these depths.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn a_recursion_over_elements_keeps_its_depth() {
+    let fields: Vec<String> = (0..12).map(|i| format!("f{i}")).collect();
+    let decl: String = fields.iter().map(|f| format!("    {f}: Int\n")).collect();
+    let init = fields.iter().enumerate().map(|(i, f)| format!("{f}: i + {i}")).collect::<Vec<_>>().join(", ");
+    let sum = |n: usize| fields[..n].iter().map(|f| format!("p.{f}")).collect::<Vec<_>>().join(" + ");
+    let src = format!(
+        "struct P {{\n{decl}}}\n\nfn after(p: P, k: Int) -> Int {{\n    if k <= 0 {{ return 0 }}\n    (after(p, k - 1) + {all}) % 1000\n}}\n\nfn last(p: P, k: Int) -> Int {{\n    if k <= 0 {{ return {five} }}\n    last(p, k - 1) % 1000 + 1\n}}\n\nfn ho(p: P, k: Int) -> Int {{\n    if k <= 0 {{ return p.f0 }}\n    (go(p, k - 1) + {five}) % 1000\n}}\n\nfn go(p: P, k: Int) -> Int {{\n    if k <= 0 {{ return p.f1 }}\n    ho(p, k - 1) % 1000 + 1\n}}\n\nfn next(xs: List[P], p: P, k: Int) -> Int {{\n    if k <= 0 {{ return p.f0 }}\n    (next(xs, xs[k % 4], k - 1) + {all}) % 1000\n}}\n\nfn main() {{\n    var xs: List[P] = []\n    for i in 0..4 {{\n        xs.push(P {{ {init} }})\n    }}\n    print(\"{{after(xs[1], 400000)}} {{last(xs[2], 400000)}} {{go(xs[3], 400000)}} {{next(xs, xs[0], 130000)}}\")\n}}\n",
+        all = sum(12),
+        five = sum(5)
+    );
+    let mut seen = vec![];
+    for flag in ["--no-flat-lists", "--flat-lists=scalars", "--flat-lists"] {
+        let exe = common::build_exe("depth", &src, &[flag, "--check-leaks"]).unwrap_or_else(|e| panic!("{flag}: {e}"));
+        let out = common::run_exe(&exe, &[]);
+        assert_eq!(out.status.code(), Some(0), "{flag}: {}", String::from_utf8_lossy(&out.stderr));
+        seen.push(String::from_utf8_lossy(&out.stdout).into_owned());
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+    assert!(seen[0] == seen[1] && seen[0] == seen[2], "{seen:?}");
+}
+
+/// 9.20 S2i: what `!noalloc` code may do with an element of a list of structs of scalars. The first list is accepted by both layouts; the second is accepted with boxed elements and refused with
+/// rows, because the element is needed as an object (docs/performance.md): a build of the default layout falls back to boxed elements for those.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn what_noalloc_code_may_do_with_an_element() {
+    let head = "struct P {\n    x: Int\n    y: Int\n    z: Float\n}\n\n";
+    let tail = "\nfn main() {\n    let xs = [P { x: 1, y: 2, z: 0.5 }, P { x: 3, y: 4, z: 1.5 }, P { x: 5, y: 6, z: 2.5 }]\n    print(\"{f(xs, 1)}\")\n}\n";
+    let both = [
+        ("recursion that is noalloc", "fn g(p: P, n: Int) -> Int !noalloc {\n    if n > 0 { g(p, n - 1) + 1 } else { p.x }\n}\n\nfn f(xs: List[P], i: Int) -> Int !noalloc {\n    g(xs[i], 3)\n}\n", "6"),
+        ("ring", "fn g(p: P, n: Int) -> Int {\n    if n > 0 { h(p, n - 1) + 1 } else { p.x }\n}\n\nfn h(p: P, n: Int) -> Int {\n    if n > 0 { g(p, n - 1) + p.y } else { p.x }\n}\n\nfn f(xs: List[P], i: Int) -> Int !noalloc {\n    g(xs[i], 3)\n}\n", "9"),
+        ("next element", "fn g(xs: List[P], p: P, n: Int) -> Int !noalloc {\n    if n > 0 { g(xs, xs[n], n - 1) + p.y } else { p.x }\n}\n\nfn f(xs: List[P], i: Int) -> Int !noalloc {\n    g(xs, xs[i], 2)\n}\n", "13"),
+        ("block", "fn g(p: P, n: Int) -> Int {\n    if n > 0 { g(p, n - 1) + 1 } else { p.x }\n}\n\nfn f(xs: List[P], i: Int) -> Int {\n    var r = 0\n    noalloc { r = g(xs[i], 3) }\n    r\n}\n", "6"),
+        ("kept over a loop", "fn f(xs: List[P], i: Int) -> Int !noalloc {\n    let a = xs[i]\n    var t = 0\n    for p in xs {\n        t += p.x * a.y\n    }\n    t\n}\n", "36"),
+    ];
+    let refused = [
+        ("the best so far", "fn f(xs: List[P], i: Int) -> Int !noalloc {\n    var best = xs[0]\n    for p in xs {\n        if p.x * i > best.x { best = p }\n    }\n    best.y\n}\n", "6"),
+        ("given back", "fn g(xs: List[P], i: Int) -> P !noalloc {\n    xs[i]\n}\n\nfn f(xs: List[P], i: Int) -> Int !noalloc {\n    g(xs, i).x\n}\n", "3"),
+        ("given back by a recursion", "fn g(p: P, n: Int) -> P {\n    if n > 0 { g(p, n - 1) } else { p }\n}\n\nfn f(xs: List[P], i: Int) -> Int !noalloc {\n    g(xs[i], 3).x\n}\n", "3"),
+        ("get", "fn f(xs: List[P], i: Int) -> Int !noalloc {\n    match xs.get(i) {\n        some(p) => p.x\n        none => 0\n    }\n}\n", "3"),
+    ];
+    for (accepted, list) in [(true, &both[..]), (false, &refused[..])] {
+        for (name, body, want) in list {
+            let dir = common::program("p.sq", &format!("{head}{body}{tail}"));
+            let exe = dir.join(if cfg!(windows) { "p.exe" } else { "p.out" });
+            let build = |flag: &str, env: &str| common::siq_in_env(&dir, &["build", "p.sq", "-o", &exe.to_string_lossy(), flag, "--check-leaks"], "SIQ_FLAT_LISTS", std::ffi::OsStr::new(env));
+            for (flag, env, ok) in [("--no-flat-lists", "", true), ("--flat-lists=scalars", "", accepted), ("--check-leaks", "default", true)] {
+                let o = build(flag, env);
+                assert_eq!(o.status == 0, ok, "{name} {flag} {env}: {}", o.stderr);
+                if ok {
+                    let out = common::run_exe(&exe, &[]);
+                    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), *want, "{name} {flag} {env}");
+                } else {
+                    assert!(o.stderr.contains("E0511") && o.stderr.contains("whole element"), "{name}: {}", o.stderr);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Every edit of `flat_mutants.py` still matches the sources in one place (nothing is built here).
+#[test]
+fn the_mutants_of_the_flat_lists_still_match_the_sources() {
+    let python = ["python", "python3"].into_iter().find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success())).expect("python");
+    let o = Command::new(python).arg(common::root().join("compiler/tests/tools/flat_mutants.py")).arg("--check").output().unwrap();
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
 /// A wrong build that hands the fields of an element over in the wrong order (`rowmut`, refused unless `SIQ_ALLOW_VEC_MUTANT=1`) changes what `rowargs.sq` prints.
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[test]
@@ -323,7 +440,7 @@ fn wrong_builds_of_the_pair_fusion_and_the_threading_are_caught() {
 #[test]
 fn native_code_with_flat_lists_prints_the_same() {
     for (name, src, want) in PROGRAMS {
-        for flags in [vec!["--flat-lists", "--check-leaks", "--verify"], vec!["--flat-lists", "--no-opt", "--check-leaks"]] {
+        for flags in [vec!["--flat-lists", "--check-leaks", "--verify"], vec!["--flat-lists", "--no-opt", "--check-leaks"], vec!["--flat-lists=scalars", "--check-leaks", "--verify"]] {
             let exe = common::build_exe(name, &lf(src), &flags).unwrap_or_else(|e| panic!("{name} {flags:?}: {e}"));
             for threads in ["1", "2", "8"] {
                 let out = common::run_exe_env(&exe, &[], &[("SIQ_THREADS", std::ffi::OsStr::new(threads))]);

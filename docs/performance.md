@@ -2057,6 +2057,25 @@ Peak memory, flat against boxed, MB (footprint on the M1, working set on Windows
 
 **Tests.** Goldens `rowargs.sq`, `moves.sq`, `trap_rowarg.sq`, `trap_swap.sq`, `trap_move.sq` (recursion, two functions in a ring, more fields than registers, the list changed, emptied, grown and replaced by the callee, texts that outlive their element, function values, closures, `dyn`), a test of the forms in the SIR, one of blocks whose pages went back, `evict.sq` with more freed blocks and bytes than the cache holds, `last_owner.sq` (tasks that copy one list at the same time, where the last one gives up the old rows; it and `evict.sq` also run on six threads), a program near its heap limit that needs every block of the cache back, rows of 600 and 4,200 words put in by `insert`, the wrong build `rowmut`. `flatops.py` hands elements to functions that read, store or destroy, moves them and exchanges them.
 
+### 9.20 S2i: rows of scalars as a layout of their own, and what a recursion over elements costs (2026-12-29)
+
+**The switch says which rows.** `--flat-lists=scalars` (`SIQ_FLAT_LISTS=scalars`): structs and tuples of scalars are rows of the list, a struct that holds a text is an object as in the boxed layout. `--flat-lists` (`SIQ_FLAT_LISTS=1`) is both kinds, as before. `SIQ_FLAT_LISTS=default` does what the default would do: scalars, and boxed elements where `!noalloc` code of the program is refused with rows. For a program without texts in rows the first two are the same bytes. `FLAT_BY_DEFAULT` is `false`.
+
+**A struct in the frame of the caller (`struct.frame`).** `row_args` gives a function the fields of a struct in the place of the struct. In a function that calls itself every field is a value that lives over the call, so a level of the recursion took a word for each: with 12 fields 8 MB of stack ended after 52,000 calls instead of 516,000. A function in a cycle of calls takes the struct as before now where the fields would make its frame larger, and the caller outside the cycle builds the struct in its own frame, with a count of -1 (the count of the static objects, which nobody changes), so nothing is allocated or freed. A callee may keep nothing of it: the parameter is only read, the same rule as for the fields. Not for a function that waits, because the frame it is called from is gone when it goes on, and not for a struct with texts, whose references would need an owner; a function with such a struct in its frame is not made a loop by the tail call pass.
+
+**A new element at each level (`opt.whole_rows`).** `f(xs, xs[k], n - 1)` inside `f` reads the row as a whole again when the fields would be what lives over the call: one object, freed when the call is back.
+
+| calls until 8 MB of stack are used (Windows), 12 fields | boxed | rows before | rows now |
+|---|---:|---:|---:|
+| the element goes down unchanged (read after the call, in a ring of two, as the last thing) | 512,561 | from 43,209 | 512,561 |
+| a new element at each level | 252,833 | 26,976 | 157,844 |
+
+The second line is 48 bytes a level against 32 whatever the number of fields. The time of the recursive call of S2h against boxed: 0.88 on the M1 (1.07 before) and 0.75 on x86-64.
+
+**`!noalloc`.** `row_args` left out a callee that promises `!noalloc`, so `f(xs[i])` was refused when `f` had the bound and accepted when it had none. It does not matter now. What code with the bound may do with boxed elements and still not with rows of scalars, because the element is needed as an object that lives longer than the read: keep the best element so far over a loop (`best = p`), give an element back whole, also through a recursion, and `xs.get(i)` or `xs.last()` taken apart by a `match`. The message names the place; the test `what_noalloc_code_may_do_with_an_element` holds the list.
+
+**Tests.** `frames.sq` (twelve fields and more, rings, elements that change, functions that wait, tasks, texts), depth against boxed, the layouts by their images. `compiler/tests/tools/flat_mutants.py` builds the wrong compilers for the rules of S2h to S2j by name and says which program notices. The four loads after the release of a text in `fs_drop` are each needed on one system at least: rdi and r9 on both, rdx on Windows, rsi on Linux.
+
 ### 9.93 and 7.9d2: calls of known closures are direct, and library functions get a copy for the closure (2026-12-11)
 
 **What was slow.** `xs.filter(|x| ..)`, `map`, `fold`, `any`, `all`, `count` and the other combinators of `List` call their closure argument through `call_indirect` in a loop: an indirect call per element, the closure object built at the call site, and with `--flat-lists` an object per element for the callee (the finding of 9.20 S1c). `opt.sq` never turned a call of a closure value that is made in the same function into a call, and the loops of the library are not inlined into the caller (P.6d), so the closure stayed a value.

@@ -6,12 +6,21 @@
 // the callee too) cannot be seen through the parameter. The original function stays for every other use: closures, tasks, methods of a `dyn`, exports, a caller
 // that holds an object already. The copy starts by making the struct of its parameters again, so its body means what it meant whatever it does with the struct; which
 // functions get a copy (`readers`) decides only whether that struct is then removed.
+//
+// A function that calls itself, or is in a ring of calls, keeps its struct: fields that are kept through the calls, or that do not go in registers, make its frame larger and end the
+// stack at a tenth of the depth. Its caller outside the ring makes the struct in its own frame (`struct.frame`): one object for the whole recursion, no allocation, and the frames of
+// the recursion are those of boxed elements. The object lives as long as the frame that made it, so this is only for a function that reads the struct and that never waits (`coro`: the
+// frame of a function that waits is gone while it does), and for structs of scalars (nothing to release). Its count is -1, as that of a constant: nobody changes or frees it.
+use pkg.coro
 use pkg.opt_clone
 use pkg.sir
 use pkg.tyctx
 use pkg.types
 // The most fields that the parameters of one function are taken apart into, counting the ones it reads: six integers and eight floats go in registers, the others on the stack.
 const MAX_FIELDS=12
+// The registers the integers and the floats of a call go in.
+const INT_REGS=6
+const FLOAT_REGS=8
 // The most fields of a struct that is taken apart (the ones that are read are bits of an Int).
 const MAX_WIDTH=60
 // A push or a store of `p` as the element.
@@ -36,8 +45,11 @@ x=x>>1
 }
 n
 }
+// A function that says `!noalloc` can be copied as well: its copy says the same, at the same place of the program, and is proved like it.
 fn copyable(f:sir.Func)->Bool{
-if not opt_clone.is_eligible_base(f)or f.params.any(|t|types.vector_lane(t).is_some()){
+var g=f
+g.marks=f.marks.filter(|m|not(m.0=="noalloc"or m.0.starts_with("noalloc_block:")))
+if not opt_clone.is_eligible_base(g)or f.params.any(|t|types.vector_lane(t).is_some()){
 return false
 }
 for blk in f.blocks{
@@ -59,10 +71,112 @@ DInst(_)|DParam(_,_)=>{}
 }
 true
 }
+// The fields that block `b` reads from instruction `from` on, for each parameter.
+fn reads(f:sir.Func,ps:List[Int],mask:List[Int],b:Int,from:Int,mut into:List[Int]){
+for i in from..f.blocks[b].insts.len(){
+match f.values[f.blocks[b].insts[i]].def{
+DInst(IField(s,k))=>{
+for j in 0..ps.len(){
+if ps[j]==s and mask[j]>=0{
+into.set(j,into[j]|(1<<k))
+}
+}
+}
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+for j in 0..ps.len(){
+if ps[j]==u and mask[j]>=0{
+into.set(j,into[j]|mask[j])
+}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+// Whether the frame of a function of a call cycle gets larger when the parameters `mask` are taken apart, so that a recursion ends the stack earlier: where the function calls
+// itself (or another function of a cycle) and reads the struct after that call, the pointer to the struct is kept through the call, one word, and by fields each field that is read
+// then is; and what does not go in registers is passed in the frame of the caller.
+fn grows(f:sir.Func,cx:tyctx.Cx,mask:List[Int],cyclic:List[Bool])->Bool{
+var ints=0
+var floats=0
+for j in 0..f.params.len(){
+var tys:List[types.Ty]=[f.params[j]]
+if mask[j]>=0{
+tys=[]
+let ft=field_types(cx,f.params[j]).1
+for k in 0..ft.len(){
+if mask[j]&(1<<k)!=0{
+tys.push(ft[k])
+}
+}
+}
+for t in tys{
+match t{
+TFloat(_)=>floats+=1
+_=>ints+=1
+}
+}
+}
+if ints>INT_REGS or floats>FLOAT_REGS{
+return true
+}
+let ps=f.blocks[0].params
+for b in 0..f.blocks.len(){
+for i in 0..f.blocks[b].insts.len(){
+var calls=false
+match f.values[f.blocks[b].insts[i]].def{
+DInst(ICall(g,_))=>calls=cyclic[g]
+DInst(_)|DParam(_,_)=>{}
+}
+if not calls{
+continue
+}
+var later:List[Int]=mask.map(|_m|0)
+reads(f,ps,mask,b,i+1,mut later)
+var seen:List[Bool]=f.blocks.map(|_b|false)
+var work:List[Int]=[]
+match f.blocks[b].term{
+some(t)=>work=sir.term_successors(t)
+none=>{}
+}
+while not work.is_empty(){
+let s=work.pop().unwrap_or(0)
+if seen[s]{
+continue
+}
+seen.set(s,true)
+reads(f,ps,mask,s,0,mut later)
+match f.blocks[s].term{
+some(t)=>{
+for x in sir.term_successors(t){
+work.push(x)
+}
+}
+none=>{}
+}
+}
+var fields=0
+var structs=0
+for m in later{
+if m>0{
+fields+=count_bits(m)
+structs+=1
+}
+}
+if fields>structs{
+return true
+}
+}
+}
+false
+}
 /// The parameters that are structs of flat rows and only read: every use is a field, one store into a list (a row copy), or an argument in the place of such a
 /// parameter. The last is assumed first and taken back until nothing changes, so functions that call themselves or each other count. Gives, for each function and
-/// parameter, the fields that are read (a bit for each), or -1 for a parameter that stays as it is.
-pub fn readers(funcs:List[sir.Func],cx:tyctx.Cx)->List[List[Int]]{
+/// parameter, the fields that are read (a bit for each), or -1 for a parameter that stays as it is: first for a call that gives a pointer to the struct, then for one that
+/// gives the fields, which some functions do not take (`too_wide`, and `grows` for those that `cyclic` says are in a cycle of calls).
+pub fn readers(funcs:List[sir.Func],cx:tyctx.Cx,cyclic:List[Bool])->(List[List[Int]],List[List[Int]]){
 var read:List[List[Int]]=[]
 // (function, parameter, callee, parameter of the callee) of each struct that is passed on.
 var passed:List[(Int,Int,Int,Int)]=[]
@@ -150,6 +264,22 @@ none=>{}
 }
 read.push(mine)
 }
+let pointer=settle(funcs,cx,cyclic,read,passed,false)
+(pointer,settle(funcs,cx,cyclic,pointer,passed,true))
+}
+fn too_wide(mask:List[Int])->Bool{
+var total=0
+for m in mask{
+if m>0{
+total+=count_bits(m)
+}
+}
+total>MAX_FIELDS
+}
+// `read` with the fields that are read by the functions the structs are passed on to (`passed`), where all of those only read them. `by_fields`: a function that does not take the
+// fields keeps its structs, and so do the functions that pass one on to it.
+fn settle(funcs:List[sir.Func],cx:tyctx.Cx,cyclic:List[Bool],read0:List[List[Int]],passed:List[(Int,Int,Int,Int)],by_fields:Bool)->List[List[Int]]{
+var read=read0
 var again=true
 while again{
 again=false
@@ -165,16 +295,9 @@ read[p.0].set(p.1,now)
 again=true
 }
 }
-if not again{
-// Too many fields for one function: its parameters stay, and so do those of the functions that pass a struct on to it.
+if by_fields and not again{
 for fi in 0..read.len(){
-var total=0
-for m in read[fi]{
-if m>0{
-total+=count_bits(m)
-}
-}
-if total>MAX_FIELDS{
+if read[fi].any(|m|m>=0)and(too_wide(read[fi])or cyclic[fi]and grows(funcs[fi],cx,read[fi],cyclic)){
 read.set(fi,read[fi].map(|_m|-1))
 again=true
 }
@@ -236,41 +359,64 @@ g.mut_params=f.mut_params.map(|m|place[m])
 g.borrowed=lent
 g
 }
-/// Calls with a struct made on the spot, of functions that only read it, become calls of a copy that takes the fields. Gives the functions that changed (the copies are
-/// at the end of `funcs`). `mutant` passes the fields of a struct turned by one (a wrong build for the tests to catch).
-pub fn row_args(mut funcs:List[sir.Func],cx:tyctx.Cx,mutant:Bool)->List[Int]{
-let read=readers(funcs,cx)
+// Whether every field of `t` is a scalar (a text would have to be released).
+fn scalars(cx:tyctx.Cx,t:types.Ty)->Bool{
+cx.str_row(t).0==0
+}
+/// Calls with a struct made on the spot, of functions that only read it, become calls of a copy that takes the fields, or get a struct in the frame of the caller where the function
+/// is in a cycle of calls (`cyclic`) or takes no fields (see the top). Inside a cycle a struct that cannot go by its fields stays an object, because a frame of the cycle would hold it, but for
+/// a function that `!noalloc` rules (`bounded`), which must not make one. Gives the functions that changed (the copies are at the end of `funcs`). `mutant` passes the fields of a
+/// struct turned by one (a wrong build for the tests to catch).
+pub fn row_args(mut funcs:List[sir.Func],cx:tyctx.Cx,cyclic:List[Bool],bounded:List[Bool],mutant:Bool)->List[Int]{
+let rd=readers(funcs,cx,cyclic)
+let pointer=rd.0
+let fields=rd.1
 let n=funcs.len()
-if not read.any(|r|r.any(|m|m>=0)){
+if not pointer.any(|r|r.any(|m|m>=0)){
 return[]
 }
+let waits=coro.analyze(funcs).suspends
 var copies:Map[Str,Int]=Map.new()
+// The function a copy was made of.
+var origin:List[Int]=[]
+for i in 0..n{
+origin.push(i)
+}
 var changed:List[Int]=[]
 var fi=0
 // The copies are looked at as well: what they pass on is a struct made on the spot.
 while fi<funcs.len(){
 let f=funcs[fi]
-var calls:List[(Int,Int,List[Int])]=[]
+let me=origin[fi]
+// (the call, the callee, the parameters that go by their fields, those that get a struct in the frame)
+var calls:List[(Int,Int,List[Int],List[Int])]=[]
 for blk in f.blocks{
 for v in blk.insts{
 match f.values[v].def{
 DInst(ICall(g,args))=>{
-if g<n and args.len()==read[g].len(){
+if g<n and args.len()==pointer[g].len(){
 var sel:List[Int]=[]
+var held:List[Int]=[]
 for j in 0..args.len(){
-if read[g][j]>=0{
+if pointer[g][j]<0{
+continue
+}
 match f.values[args[j]].def{
 DInst(IStruct(_,_))=>{
 if f.ty(args[j])==funcs[g].params[j]{
+let framed=scalars(cx,funcs[g].params[j])and not waits[g]and(not cyclic[me]or bounded[me])
+if framed and(cyclic[g]and not cyclic[me]or fields[g][j]<0){
+held.push(j)
+}else if fields[g][j]>=0{
 sel.push(j)
+}
 }
 }
 DInst(_)|DParam(_,_)=>{}
 }
 }
-}
-if not sel.is_empty(){
-calls.push((v,g,sel))
+if not sel.is_empty()or not held.is_empty(){
+calls.push((v,g,sel,held))
 }
 }
 }
@@ -281,31 +427,42 @@ DInst(_)|DParam(_,_)=>{}
 if not calls.is_empty(){
 var nf=f
 for c in calls{
+var to=c.1
+if not c.2.is_empty(){
 let key="{c.1}:{c.2}"
-var to=copies.get(key).unwrap_or(-1)
+to=copies.get(key).unwrap_or(-1)
 if to<0{
 to=funcs.len()
 copies[key]=to
+origin.push(c.1)
 funcs.push(by_fields(funcs[c.1],cx,c.2))
+}
 }
 match f.values[c.0].def{
 DInst(ICall(_,args))=>{
 var out:List[Int]=[]
 for j in 0..args.len(){
 var parts:List[Int]=[]
-if c.2.contains(j){
 match f.values[args[j]].def{
 DInst(IStruct(_,xs))=>parts=xs
 DInst(_)|DParam(_,_)=>{}
 }
-if mutant and parts.len()>1{
+let taken=c.2.contains(j)
+let held=c.3.contains(j)
+if mutant and(taken or held)and parts.len()>1{
 parts=parts.drop(1)+[parts[0]]
 }
-}else{
-parts=[args[j]]
-}
+if held{
+let made=nf.values.len()
+nf.values.push(sir.ValueData{ty:f.ty(args[j]),def:sir.ValueDef.DInst(sir.Inst.IBuiltin("struct.frame",parts)),at:f.values[c.0].at})
+place_before(mut nf,c.0,made)
+out.push(made)
+}else if taken{
 for x in parts{
 out.push(x)
+}
+}else{
+out.push(args[j])
 }
 }
 nf.values[c.0].def=sir.ValueDef.DInst(sir.Inst.ICall(to,out))
@@ -321,4 +478,20 @@ changed.push(fi)
 fi+=1
 }
 changed
+}
+// Puts the instruction `v` right before the instruction `at`.
+fn place_before(mut f:sir.Func,at:Int,v:Int){
+for b in 0..f.blocks.len(){
+if f.blocks[b].insts.contains(at){
+var out:List[Int]=[]
+for x in f.blocks[b].insts{
+if x==at{
+out.push(v)
+}
+out.push(x)
+}
+f.blocks[b].insts=out
+return
+}
+}
 }

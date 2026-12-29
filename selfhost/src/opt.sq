@@ -128,6 +128,8 @@ pub const GVNMUT=1<<56
 pub const ARM=1<<58
 /// Not a pass: the target has a conditional move (`opt_sum`): x86-64 and AArch64.
 pub const SUMS=1<<59
+// Not a pass: with `FLAT`, only structs and tuples of scalars are rows and a struct that holds a text stays an object (`--flat-lists=scalars`, `tyctx.Cx.text_rows`).
+pub const FLAT_SCALARS=1<<60
 const ROUNDS=16
 // A group of texts of one length is switched on the first byte from this many texts on.
 const TEXT_BYTE=3
@@ -163,6 +165,9 @@ mask=mask|KEEPC
 }else if name=="flat"{
 // `--flat-lists` (9.20, internal): `siq sir FILE --opt=all,flat` shows what a flat build optimizes.
 mask=mask|FLAT
+}else if name=="flatscalars"{
+// `--flat-lists=scalars`: `siq sir FILE --opt=all,flat,flattup,flatscalars`.
+mask=mask|FLAT|FLAT_SCALARS
 }else if name=="flattup"{
 mask=mask|FLAT_TUPLES
 }else if name=="ftmut"{
@@ -428,7 +433,7 @@ record(mut info,fi,cur[fi])
 }
 // A struct that a function only reads goes to it by its fields (before the parameters that are not used are taken out).
 if passes&FLAT!=0 and passes&FOLD!=0 and passes&SROA!=0 and optdbg.allow(mut dbg,"row_args","<module>"){
-let rows=opt_row.row_args(mut cur,cx,passes&ROWMUT!=0)
+let rows=opt_row.row_args(mut cur,cx,call_info(cur,roots,false).recursive,noalloc_scope(cur),passes&ROWMUT!=0)
 if dbg.stats and not rows.is_empty(){
 optdbg.bump(mut dbg,"pass:row_args")
 }
@@ -581,6 +586,20 @@ let bb=if dbg.stats{cur[fi].blocks.len()}else{0}
 budget=fold_rounds(mut cur,cx,fi,passes,budget)
 if dbg.stats and(optdbg.func_insts(cur[fi])!=bi or cur[fi].blocks.len()!=bb){
 optdbg.bump(mut dbg,"pass:fold_pure_calls")
+}
+}
+}
+}
+// Last, since the passes above want the fields of a row.
+if passes&FLAT!=0{
+let cyclic=call_info(cur,roots,false).recursive
+for fi in 0..cur.len(){
+if cyclic[fi]and optdbg.allow(mut dbg,"whole_rows",cur[fi].name){
+var f=cur[fi]
+if whole_rows(mut f,cx){
+optdbg.bump(mut dbg,"pass:whole_rows")
+note(mut found,cur,f,cx,"whole_rows")
+cur.set(fi,f)
 }
 }
 }
@@ -5015,6 +5034,69 @@ out.push(v)
 }
 if touched{
 f.blocks[b].insts=out
+changed=true
+}
+}
+changed
+}
+// The way back from `flatrows`, for a function that is in a cycle of calls: a struct that is still built of all the fields of one row, read for nothing else and right before it, is the
+// read of the whole element again. The code generator copies the row into the object, where the fields would all be held through the allocation: a word of the frame for
+// each, and the recursion ends the stack earlier.
+fn whole_rows(mut f:sir.Func,cx:tyctx.Cx)->Bool{
+let uses=use_counts(f)
+var changed=false
+for b in 0..f.blocks.len(){
+let insts=f.blocks[b].insts
+var gone:List[Int]=[]
+for k in 0..insts.len(){
+let v=insts[k]
+match f.values[v].def{
+DInst(IStruct(_,fs))=>{
+let n=fs.len()
+if n==0 or k<n or cx.flat_words(f.ty(v))!=n{
+continue
+}
+var list=-1
+var at=-1
+var tested=false
+var fits=true
+for j in 0..n{
+// (the reads are the instructions right before the struct, in the order of the fields)
+if insts[k-n+j]!=fs[j]or uses[fs[j]]!=1{
+fits=false
+break
+}
+match f.values[fs[j]].def{
+DInst(IBuiltin(name,a))=>{
+let op=fld_op(name)
+if(op.1!=1 and op.1!=2)or op.0!=j or a.len()!=2 or j>0 and(a[0]!=list or a[1]!=at)or op.1==1 and j>0{
+fits=false
+break
+}
+if j==0{
+list=a[0]
+at=a[1]
+tested=op.1==1
+}
+}
+DInst(_)|DParam(_,_)=>{
+fits=false
+break
+}
+}
+}
+if fits and list_elem(f.ty(list))==some(f.ty(v)){
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(if tested{"index"}else{"index_unchecked"},[list,at]))
+for x in fs{
+gone.push(x)
+}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+if not gone.is_empty(){
+f.blocks[b].insts=insts.filter(|x|not gone.contains(x))
 changed=true
 }
 }
