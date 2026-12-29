@@ -290,9 +290,33 @@ found:List[diag.Diag]
 first:Int
 // Whether the fields of a struct or enum can hold a function, a scope or a handle, as far as it was asked (`may_hold`).
 held:Map[Int,Bool]
+// Whether a struct or enum without type arguments is `Send`, as far as it was asked (`sends`).
+crossable:Map[Int,Bool]
+}
+// What the text of a function does that a finding of `unsent` is made of, and what the functions it can come to do too.
+const UNSENT=1
+const OPENS=2
+const CROSSES=4
+const OUTLIVES=8
+struct Node{
+decl:ast.FnDecl
+bits:Int
+// The functions whose text names this one.
+callers:List[Int]
 }
 pub fn new(ck:typeck.Ck)->Sums{
-Sums{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,targets:ck.method_targets,cx:ck.cx,done:Map.new(),open:Map.new(),work:[],queued:Set.new(),callers:Map.new(),calls:Set.new(),walking:none,here:-1,named:Map.new(),owners:Map.new(),current:none,depth:0,ltypes:ck.local_types,outs:[],env:Map.new(),frames:[],breaks:[],cur:nothing(),results:Map.new(),next_opened:false,crossing:[],second:false,jumps:[],report:false,found:[],first:0,held:Map.new()}
+Sums{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,targets:ck.method_targets,cx:ck.cx,done:Map.new(),open:Map.new(),work:[],queued:Set.new(),callers:Map.new(),calls:Set.new(),walking:none,here:-1,named:Map.new(),owners:Map.new(),current:none,depth:0,ltypes:ck.local_types,outs:[],env:Map.new(),frames:[],breaks:[],cur:nothing(),results:Map.new(),next_opened:false,crossing:[],second:false,jumps:[],report:false,found:[],first:0,held:Map.new(),crossable:Map.new()}
+}
+// The number of function `f` among `nodes`.
+fn node_of(f:ast.FnDecl,mut nodes:List[Node],mut number:Map[Int,Int])->Int{
+match number.get(f.name.span.lo){
+some(k)=>k
+none=>{
+nodes.push(Node{decl:f,bits:0,callers:[]})
+number.insert(f.name.span.lo,nodes.len()-1)
+nodes.len()-1
+}
+}
 }
 impl Sums{
 /// The function that `callee` names: by its name, `module.name` or as a method of an `impl`.
@@ -590,12 +614,16 @@ none=>{}
 }
 }
 self.ltypes=locals
-if not self.holds_unsent(bodies,locals)and not self.starts_beside_scopes(bodies){
+if not self.holds_unsent(bodies)and not self.starts_beside_scopes(bodies){
 return[]
 }
 self.found=[]
 var out:List[diag.Diag]=[]
+let can=self.can_find(fns.map(|f|f.0))
 for f in fns{
+if not can.contains(f.0.name.span.lo){
+continue
+}
 let _s=self.of(f.0)
 self.first=self.found.len()
 self.report=true
@@ -628,34 +656,143 @@ return true
 }
 false
 }
-fn sends(self,t:types.Ty)->Bool{
+fn sends(mut self,t:types.Ty)->Bool{
+let id=match t{
+TAdt(id,ts)=>if ts.is_empty(){id}else{-1}
+_=>-1
+}
+match self.crossable.get(id){
+some(known)=>return known
+none=>{}
+}
 var seen:List[Int]=[]
-is_send(self.cx,t,mut seen)
+let yes=is_send(self.cx,t,mut seen)
+if id>=0{
+let _p=self.crossable.insert(id,yes)
+}
+yes
+}
+// The functions among `fns` whose walk can make a finding, by where their names stand. One needs a value that is not `Send` and a task it crosses to, or a scope and
+// a task that outlives it; each of these is in the text of the function or of one that a value goes to or comes back from: what a summary holds came from such a text.
+fn can_find(mut self,fns:List[ast.FnDecl])->Set[Int]{
+var nodes:List[Node]=[]
+var number:Map[Int,Int]=Map.new()
+for f in fns{
+let _n=node_of(f,mut nodes,mut number)
+}
+// (the list grows as the texts name functions)
+var i=0
+while i<nodes.len(){
+match nodes[i].decl.body{
+some(b)=>{
+let r=self.text_of(b)
+nodes[i].bits=r.0
+for d in r.1{
+let k=node_of(d,mut nodes,mut number)
+if nodes[k].callers.last()!=some(i){
+nodes[k].callers.push(i)
+}
+}
+}
+none=>{}
+}
+i+=1
+}
+var work=(0..nodes.len()).filter(|k|nodes[k].bits!=0)
+while not work.is_empty(){
+let k=work.pop().unwrap_or(0)
+for c in nodes[k].callers{
+let more=nodes[c].bits|nodes[k].bits
+if more!=nodes[c].bits{
+nodes[c].bits=more
+work.push(c)
+}
+}
+}
+var out:Set[Int]=Set.new()
+for n in nodes{
+if n.bits&(UNSENT|CROSSES)==UNSENT|CROSSES or n.bits&(OPENS|OUTLIVES)==OPENS|OUTLIVES{
+let _p=out.insert(n.decl.name.span.lo)
+}
+}
+out
+}
+// What the text `b` does by itself, and the functions it names: those `call` and `function` ask the summaries of.
+fn text_of(mut self,b:ast.Block)->(Int,List[ast.FnDecl]){
+var bits=if self.holds_unsent([b]){UNSENT}else{0}
+var named:List[ast.FnDecl]=[]
+// Where the names of the functions called stand: a call of one is no use of it as a value.
+var called:Set[Int]=Set.new()
+for e in ast.walk_block(b,[]){
+match e.kind{
+Call{callee,args}=>{
+let on=self.on_task(callee)
+if on!=""{
+bits=bits|CROSSES
+}
+let ts=self.targets(callee)
+if ts.is_empty(){
+continue
+}
+let _p=called.insert(typeck.key(callee.span.lo,callee.span.hi))
+let idle=self.brings_nothing(e,callee,args)
+match callee.kind{
+Index{base,..}=>{
+let _q=called.insert(typeck.key(base.span.lo,base.span.hi))
+}
+_=>{}
+}
+for t in ts{
+if primitive(t.std){
+bits=bits|(if scope_call(t.std){OPENS}else{CROSSES|OUTLIVES})
+}else if on==""and not idle{
+named.push(t.decl)
+}
+}
+}
+Ident(_)=>self.text_name(e,called,mut named)
+Field{..}=>self.text_name(e,called,mut named)
+Index{..}=>self.text_name(e,called,mut named)
+_=>{}
+}
+}
+(bits,named)
+}
+fn text_name(self,e:ast.Expr,called:Set[Int],mut named:List[ast.FnDecl]){
+if called.contains(typeck.key(e.span.lo,e.span.hi)){
+return
+}
+match self.named_fn(e){
+some(i)=>match self.cx.items[i].kind{
+Fn(f)=>named.push(f)
+_=>{}
+}
+none=>{}
+}
+}
+fn type_unsent(mut self,e:ast.Expr)->Bool{
+match self.type_of(e){
+some(t)=>not self.sends(t)
+none=>false
+}
 }
 fn type_of(self,e:ast.Expr)->Opt[types.Ty]{
 self.etypes.get(typeck.key(e.span.lo,e.span.hi))
 }
 // Whether a closure written in `bodies` captures a local whose value is not `Send`, or such a value is an argument or made a `dyn`.
-fn holds_unsent(self,bodies:List[ast.Block],locals:List[types.Ty])->Bool{
-var unsent:Set[Int]=Set.new()
-for l in 0..locals.len(){
-var seen:List[Int]=[]
-if not is_send(self.cx,locals[l],mut seen){
-let _p=unsent.insert(l)
-}
-}
+fn holds_unsent(mut self,bodies:List[ast.Block])->Bool{
 for b in bodies{
 for e in ast.walk_block(b,[]){
 match e.kind{
 Call{callee,args}=>{
-if args.any(|a|not self.type_of(a.expr).map_or(true,|t|self.sends(t))){
+for a in args{
+if self.type_unsent(a.expr){
 return true
+}
 }
 match dyn_source(callee){
-some(x)=>{
-if not self.type_of(x).map_or(true,|t|self.sends(t)){
+some(x)=>if self.type_unsent(x){
 return true
-}
 }
 none=>{}
 }
@@ -665,11 +802,8 @@ for x in ast.walk(body,[]){
 // (`self` is no local of its own: judged by its type here.)
 match x.kind{
 SelfValue=>match self.etypes.get(typeck.key(x.span.lo,x.span.hi)){
-some(t)=>{
-var seen:List[Int]=[]
-if not is_send(self.cx,t,mut seen){
+some(t)=>if not self.sends(t){
 return true
-}
 }
 none=>{}
 }
@@ -683,7 +817,7 @@ _=>-1
 if at>=0{
 match self.local(at){
 some(l)=>{
-if unsent.contains(l)and self.rlocals[l].lo<e.span.lo{
+if self.rlocals[l].lo<e.span.lo and not self.sends(self.ltypes[l]){
 return true
 }
 }
@@ -695,7 +829,7 @@ StructLit{fields,..}=>{
 for f in fields{
 match self.local(f.name.span.lo){
 some(l)=>{
-if f.value.is_none()and unsent.contains(l)and self.rlocals[l].lo<e.span.lo{
+if f.value.is_none()and self.rlocals[l].lo<e.span.lo and not self.sends(self.ltypes[l]){
 return true
 }
 }
@@ -1081,7 +1215,7 @@ none=>self.function(e)
 }
 SelfValue=>self.read(-1,e)
 Call{callee,args}=>{
-var v=self.call(callee,args)
+var v=self.call(callee,args,self.brings_nothing(e,callee,args))
 // A `dyn` value does not say that what is in it is not `Send`.
 match(dyn_source(callee),self.type_of(e)){
 (some(x),some(TDyn(_)))=>match self.type_of(x){
@@ -1478,7 +1612,36 @@ feed(mut self.cur.fed,x.f,x.arg,given[k])
 }
 }
 }
-fn call(mut self,callee:ast.Expr,args:List[ast.Arg])->Val{
+// Whether nothing that the walk follows goes into the call `e` or comes out of it, by the types: what the function called does with it is then of no use here.
+fn brings_nothing(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg])->Bool{
+match self.type_of(e){
+some(t)=>if self.may_hold(t){
+return false
+}
+none=>return false
+}
+match callee.kind{
+Field{base,..}=>if self.self_modes.contains(typeck.key(callee.span.lo,callee.span.hi))and not self.inert(base){
+return false
+}
+_=>{}
+}
+for a in args{
+if not self.inert(a.expr){
+return false
+}
+}
+true
+}
+// Whether the value of `e` can hold no function, scope or handle, and is `Send`.
+fn inert(mut self,e:ast.Expr)->Bool{
+match self.type_of(e){
+some(t)=>not self.may_hold(t)and self.sends(t)
+none=>false
+}
+}
+// `idle`: what the function called does is not asked for (`brings_nothing`).
+fn call(mut self,callee:ast.Expr,args:List[ast.Arg],idle:Bool)->Val{
 let ts=self.targets(callee)
 let target=ts.first()
 var name=""
@@ -1494,7 +1657,7 @@ if t.recv{
 shift=1
 }
 if not primitive(name)and self.on_task(callee)==""{
-for x in ts{
+for x in if idle{[]}else{ts}{
 let s=self.demand(x.decl)
 sum=either(s,sum)
 for i in 0..x.decl.params.len(){
