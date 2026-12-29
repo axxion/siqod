@@ -283,3 +283,91 @@ fn the_library_still_reaches_its_own_primitives() {
     assert_eq!(out.status, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.stdout, "4 true\n");
 }
+
+/// `@intrinsic` belongs to the library: wherever a program or a package writes it (a function, a trait, a method of a built-in type, of a generic type or of
+/// its own, a foreign function), with or without a body, it is E0207 by every command that reads the program.
+#[test]
+fn a_program_declares_no_primitive() {
+    let cases = [
+        ("function", "@intrinsic\nfn sys_popcount(x: Int) -> Int\n\nfn main() {\n    print(sys_popcount(7))\n}\n"),
+        ("with a body", "@intrinsic\nfn twice(x: Int) -> Int {\n    x * 2\n}\n\nfn main() {\n    print(twice(7))\n}\n"),
+        ("trait", "trait Bits {\n    @intrinsic\n    fn sys_popcount(self) -> Int\n}\n\nimpl Bits for Int {\n    fn sys_popcount(self) -> Int {\n        1\n    }\n}\n\nfn main() {\n    print(7.sys_popcount())\n}\n"),
+        ("built-in type", "trait Bits {\n    fn sys_popcount(self) -> Int\n}\n\nimpl Bits for Int {\n    @intrinsic\n    fn sys_popcount(self) -> Int\n}\n\nfn main() {\n    print(7.sys_popcount())\n}\n"),
+        ("generic impl", "trait Size {\n    fn len(self) -> Int\n}\n\nimpl[T] Size for List[T] {\n    @intrinsic\n    fn len(self) -> Int\n}\n\nfn main() {\n    print(Size.len([1, 2]))\n}\n"),
+        ("own type", "struct P {\n    x: Int\n}\n\nimpl P {\n    @intrinsic\n    fn go(self) -> Int\n}\n\nfn main() {\n    print(P { x: 1 }.go())\n}\n"),
+        ("foreign", "extern \"c\" {\n    @intrinsic\n    fn getpid() -> Int\n}\n\nfn main() {\n    print(1)\n}\n"),
+    ];
+    for (what, src) in cases {
+        let dir = common::program("p.sq", src);
+        for args in [&["check", "p.sq"][..], &["run", "p.sq"], &["build", "p.sq", "-o", "p.out"], &["build", "p.sq", "--target", "wasm", "-o", "p.wasm"]] {
+            let o = common::siq_in(&dir, args);
+            let said = format!("{}{}", o.stdout, o.stderr);
+            assert!(o.status != 0 && said.contains("E0207") && said.contains("is for the standard library only"), "{what}: {args:?}: {said}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn package(dir: &std::path::Path, name: &str, more: &str, files: &[(&str, &str)]) {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{more}")).unwrap();
+    for (f, t) in files {
+        std::fs::write(dir.join("src").join(f), t).unwrap();
+    }
+}
+
+/// The same in a module of the package and in a dependency, whatever it is granted: `unsafe` is a grant to use what the library has, not to declare it.
+#[test]
+fn a_module_and_a_granted_dependency_declare_no_primitive() {
+    let dir = common::scratch("primitive-package");
+    let lib = "@intrinsic\nfn sys_popcount(x: Int) -> Int\n\npub fn ones(x: Int) -> Int {\n    sys_popcount(x)\n}\n";
+    package(&dir.join("dep"), "dep", "", &[("lib.sq", lib)]);
+    let main = "use dep\n\nfn main() {\n    print(dep.ones(7))\n}\n";
+    package(&dir.join("app"), "app", "\n[caps]\nallow = [\"unsafe\", \"io\"]\n\n[deps]\ndep = { path = \"../dep\", caps = [\"unsafe\"] }\n", &[("main.sq", main)]);
+    package(&dir.join("own"), "own", "", &[("main.sq", &main.replace("use dep", "use pkg.dep")), ("dep.sq", lib)]);
+    for pkg in ["app", "own"] {
+        for cmd in ["check", "run"] {
+            let o = common::siq_in(&dir.join(pkg), &[cmd]);
+            assert!(o.status != 0 && o.stderr.contains("E0207"), "{pkg} {cmd}: {}{}", o.stdout, o.stderr);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The name of a library module gives nothing of the library: `use fs` says neither `std.fs` nor `pkg.fs` and is E0212 with the fix, in a file alone and in a
+/// package that has a `src/fs.sq`; `use pkg.fs` is that file, with its own functions, types and constants and none of the library's.
+#[test]
+fn a_module_named_like_one_of_the_library_is_the_programs_own() {
+    let alone = "use fs\n\nfn main() !fs {\n    print(fs.exists(\"no such file\"))\n}\n";
+    let dir = common::program("p.sq", alone);
+    for cmd in ["check", "run"] {
+        let o = common::siq_in(&dir, &[cmd, "p.sq"]);
+        assert!(o.status != 0 && o.stderr.contains("E0212") && o.stderr.contains("`use std.fs`") && !o.stderr.contains("E0209"), "{cmd}: {}{}", o.stdout, o.stderr);
+    }
+    let fixed = common::siq_in(&dir, &["fix", "p.sq"]);
+    assert!(std::fs::read_to_string(dir.join("p.sq")).unwrap().starts_with("use std.fs\n"), "{}{}", fixed.stdout, fixed.stderr);
+    assert_eq!(common::siq_in(&dir, &["run", "p.sq"]).stdout, "false\n");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = common::scratch("module-named-fs");
+    let own = "pub fn quiet() -> Int {\n    3\n}\n\npub struct Dir {\n    pub n: Int\n}\n\nimpl Dir {\n    pub fn read(self) -> Int {\n        self.n\n    }\n}\n\npub const NEXT: |Int| -> Int = |x| x + 1\n";
+    let main = |import: &str, call: &str| format!("{import}\n\nfn main() {{\n    print(fs.quiet())\n    print({call})\n}}\n");
+    package(&dir, "app", "", &[("fs.sq", own), ("main.sq", &main("use fs", "fs.Dir { n: 4 }.read()"))]);
+    for cmd in ["check", "run"] {
+        let o = common::siq_in(&dir, &[cmd]);
+        assert!(o.status != 0 && o.stderr.matches("error[").count() == 1 && o.stderr.contains("E0212") && o.stderr.contains("`use pkg.fs`"), "{cmd}: {}{}", o.stdout, o.stderr);
+    }
+    for (call, out) in [("fs.Dir { n: 4 }.read()", "3\n4\n"), ("fs.NEXT(4)", "3\n5\n")] {
+        std::fs::write(dir.join("src/main.sq"), main("use pkg.fs", call)).unwrap();
+        let o = common::siq_in(&dir, &["run"]);
+        assert_eq!((o.status, o.stdout.as_str()), (0, out), "{call}: {}", o.stderr);
+        let exe = dir.join("p.out");
+        let b = common::siq_in(&dir, &["build", "-o", &exe.to_string_lossy()]);
+        assert_eq!(b.status, 0, "{call}: {}", b.stderr);
+        assert_eq!(common::text(&common::run_exe(&exe, &[]).stdout), out, "{call}");
+    }
+    std::fs::write(dir.join("src/main.sq"), main("use pkg.fs", "fs.exists(\"a\")")).unwrap();
+    let o = common::siq_in(&dir, &["check"]);
+    assert!(o.status != 0 && o.stderr.contains("E0209"), "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}

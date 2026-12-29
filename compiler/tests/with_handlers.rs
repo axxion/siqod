@@ -264,6 +264,39 @@ fn a_library_module_that_calls_the_system_is_not_answered_by_the_fake() {
     assert!(o.stderr.starts_with("refused (effects)") && o.stderr.contains("`!fs`"), "{}", o.stderr);
 }
 
+/// The look of the library at a replacement (`is_fake`, `faked`, `sys_fake`, ..) is the library's: a module of the program or of a dependency that is called
+/// `net` or `fs` and has functions of these names is charged for what it does after it asked them, called by its name, as a method, from a closure or as a value.
+#[test]
+fn a_module_called_like_a_handler_with_a_look_of_its_own_is_charged() {
+    let dir = common::scratch("with-own-look");
+    let own = |look: &str| {
+        format!("use std.tls\n\npub fn {look}() -> Bool {{\n  true\n}}\n\npub struct Link {{\n  pub n: Int\n}}\n\nimpl Link {{\n  pub fn {look}(self) -> Bool {{\n    true\n  }}\n\n  pub fn load(self) -> Int !net {{\n    if self.{look}() and {look}() {{\n      load()\n    }} else {{\n      0\n    }}\n  }}\n}}\n\npub fn load() -> Int !net {{\n  if not {look}() {{\n    return 0\n  }}\n  if tls.connect_with(\"localhost\", 1, tls.options()).is_ok() {{\n    1\n  }} else {{\n    0\n  }}\n}}\n")
+    };
+    let app = dir.join("app");
+    let lib = dir.join("libs/greet");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::create_dir_all(lib.join("src")).unwrap();
+    std::fs::write(lib.join("siq.toml"), manifest("greet", "")).unwrap();
+    std::fs::write(lib.join("src/lib.sq"), "use pkg.net as mine\n\npub fn load() -> Int !net {\n  mine.load()\n}\n\npub fn link() -> Int !net {\n  mine.Link { n: 1 }.load()\n}\n").unwrap();
+    std::fs::write(app.join("siq.toml"), manifest("app", "\n[deps]\ngreet = { path = \"../libs/greet\", caps = [\"net\"] }\n")).unwrap();
+    for look in ["is_fake", "faked", "sys_fake", "fake_text"] {
+        std::fs::write(lib.join("src/net.sq"), own(look)).unwrap();
+        std::fs::write(app.join("src/net.sq"), own(look)).unwrap();
+        for call in ["mine.load()", "mine.Link { n: 1 }.load()", "[1].map(|_x| mine.load())", "[mine.load].map(|f| f())", "greet.load()", "greet.link()"] {
+            let main = format!("use greet\nuse pkg.net as mine\nuse std.net\n\nfn main() {{\n  with net = net.fake([]) {{\n    let _r = {call}\n  }}\n}}\n");
+            std::fs::write(app.join("src/main.sq"), &main).unwrap();
+            let _ = std::fs::remove_file(app.join("siq.lock"));
+            let o = common::siq_in(&app, &["check", "--effects"]);
+            assert_eq!(o.status, 0, "{look} {call}: {}{}", o.stdout, o.stderr);
+            assert!(o.stdout.lines().any(|l| l.starts_with("main:") && l.contains("net")), "{look} {call}: {}", o.stdout);
+            let o = common::siq_in(&app, &["run", "--ceiling", "stdio"]);
+            assert_eq!(o.status, 2, "{look} {call}: {}{}", o.stdout, o.stderr);
+            assert!(o.stderr.starts_with("refused (effects)") && o.stderr.contains("`!net`"), "{look} {call}: {}", o.stderr);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A dependency cannot take the name of a library module (the origin of its items would then be read as the library's).
 #[test]
 fn a_dependency_cannot_be_called_like_a_library_module() {

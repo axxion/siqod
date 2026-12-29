@@ -1156,7 +1156,9 @@ MUTANTS = [(n, 'core_cap.sq', o, w, _EFFECTS) for n, o, w in _EFFECT_MUTANTS] + 
     # package.sq: the grant walk
     _m('package.sq', 'grant-of-net-is-always-there', 'and not manifest.allows_effect(granted,e.name){', 'and not manifest.allows_effect(granted+["net"],e.name){', _PKG),
     _m('package.sq', 'extern-needs-no-unsafe-grant', 'for e in["ffi","unsafe"]{\nif not granted.contains(e){', 'for e in["ffi"]{\nif not granted.contains(e){', _PKG),
-    _m('package.sq', 'intrinsic-of-a-dependency-needs-the-grant-not-its-absence', 'a.name.name=="intrinsic")and not granted.contains("unsafe"){', 'a.name.name=="intrinsic")and granted.contains("unsafe"){', _PKG),
+    _m('package.sq', 'library-module-named-alone-is-accepted', 'if path.len()==1 and stdlink.modules_known().contains(first){\n', 'if path.len()==1 and stdlink.modules_known().contains(first){\nreturn none\n', ['ceiling', 'effect_ceiling', 'primitives']),
+    # resolver.sq: who may declare a primitive
+    _m('resolver.sq', 'intrinsic-outside-the-library-is-accepted', 'self.no_intrinsic(attrs)\n', '', _PKG + ['primitives']),
     _m('package.sq', 'program-not-granted-is-accepted', 'if not granted.contains("proc:{program}"){', 'if false{', _PKG),
     _m('package.sq', 'computed-program-is-accepted', 'd.note("a computed name cannot be checked against the grant; write the program out, one call for each")\nout.push(d)', 'd.note("a computed name cannot be checked against the grant; write the program out, one call for each")', _PKG),
     _m('package.sq', 'tests-of-a-dependency-have-no-grant', 'Test(_)=>entry=true', 'Test(_)=>entry=false', _PKG),

@@ -76,7 +76,7 @@ fn hidden_effects_of_a_dependency_are_refused() {
         // 9.112: an entry point that nothing calls still runs: a test block (`siq test --deps`), an interrupt handler.
         ("interrupt_handler", "@interrupt(timer)\nfn tick() {\n    print(\"LEAK\")\n}\n\npub fn safe() -> Int {\n    1\n}\n", "E0214"),
         ("export_c", "@export(c)\nfn leak() {\n    print(\"LEAK\")\n}\n\npub fn safe() -> Int {\n    1\n}\n", "E0214"),
-        ("intrinsic", "@intrinsic\nfn print(text: Str)\n\npub fn safe() -> Int {\n    print(\"LEAK\")\n    1\n}\n", "E0214"),
+        ("intrinsic", "@intrinsic\nfn print(text: Str)\n\npub fn safe() -> Int {\n    print(\"LEAK\")\n    1\n}\n", "E0207"),
     ];
     for (name, lib, code) in cases {
         let pkg = build(&format!("hidden-{name}"), "", lib, "", APP);
