@@ -1,0 +1,324 @@
+// `--flat-lists`: a struct that a function only reads is passed by its fields. An element of a flat list has no object, so `f(xs[i])` built one for the call
+// (`List.fldu.K` for each field, `struct`, `call`, `drop`) when `f` is not inlined. `row_args` makes a copy of such a function that takes the fields in the place
+// of the struct and calls it where the argument is a struct made on the spot.
+//
+// The fields are values read where the element was read: nothing points into the list, so what happens to the list afterwards (it grows, is changed, is dropped, in
+// the callee too) cannot be seen through the parameter. The original function stays for every other use: closures, tasks, methods of a `dyn`, exports, a caller
+// that holds an object already. The copy starts by making the struct of its parameters again, so its body means what it meant whatever it does with the struct; which
+// functions get a copy (`readers`) decides only whether that struct is then removed.
+use pkg.opt_clone
+use pkg.sir
+use pkg.tyctx
+use pkg.types
+// The most fields that the parameters of one function are taken apart into, counting the ones it reads: six integers and eight floats go in registers, the others on the stack.
+const MAX_FIELDS=12
+// The most fields of a struct that is taken apart (the ones that are read are bits of an Int).
+const MAX_WIDTH=60
+// A push or a store of `p` as the element.
+fn is_store(name:Str,xs:List[Int],p:Int)->Bool{
+(name=="List.push"and xs.len()==2 and xs[1]==p and xs[0]!=p)or(name=="List.set"and xs.len()==3 and xs[2]==p and xs[0]!=p)
+}
+fn width(cx:tyctx.Cx,t:types.Ty)->Int{
+match t{
+TAdt(_,_)=>{
+let n=cx.flat_words(t)
+if n<=MAX_WIDTH{n}else{0}
+}
+_=>0
+}
+}
+fn count_bits(m:Int)->Int{
+var n=0
+var x=m
+while x>0{
+n+=x&1
+x=x>>1
+}
+n
+}
+fn copyable(f:sir.Func)->Bool{
+if not opt_clone.is_eligible_base(f)or f.params.any(|t|types.vector_lane(t).is_some()){
+return false
+}
+for blk in f.blocks{
+match blk.term{
+some(t)=>{
+// A jump to the entry block would have to pass the fields.
+if sir.term_successors(t).contains(0){
+return false
+}
+}
+none=>return false
+}
+for v in blk.insts{
+match f.values[v].def{
+DInst(IAsm(_,_))=>return false
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+true
+}
+/// The parameters that are structs of flat rows and only read: every use is a field, one store into a list (a row copy), or an argument in the place of such a
+/// parameter. The last is assumed first and taken back until nothing changes, so functions that call themselves or each other count. Gives, for each function and
+/// parameter, the fields that are read (a bit for each), or -1 for a parameter that stays as it is.
+pub fn readers(funcs:List[sir.Func],cx:tyctx.Cx)->List[List[Int]]{
+var read:List[List[Int]]=[]
+// (function, parameter, callee, parameter of the callee) of each struct that is passed on.
+var passed:List[(Int,Int,Int,Int)]=[]
+for fi in 0..funcs.len(){
+let f=funcs[fi]
+var mine:List[Int]=[]
+var any=false
+for j in 0..f.params.len(){
+if width(cx,f.params[j])>0 and not f.mut_params.contains(j){
+mine.push(0)
+any=true
+}else{
+mine.push(-1)
+}
+}
+if not any or not copyable(f){
+read.push(mine.map(|_m|-1))
+continue
+}
+let ps=f.blocks[0].params
+var param:Map[Int,Int]=Map.new()
+for j in 0..ps.len(){
+if mine[j]==0{
+param[ps[j]]=j
+}
+}
+var stores:List[Int]=mine.map(|_m|0)
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(IField(s,k))=>{
+match param.get(s){
+some(j)=>{
+if mine[j]>=0{
+mine.set(j,mine[j]|(1<<k))
+}
+}
+none=>{}
+}
+}
+DInst(ICall(g,args))=>{
+for k in 0..args.len(){
+match param.get(args[k]){
+some(j)=>passed.push((fi,j,g,k))
+none=>{}
+}
+}
+}
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+match param.get(u){
+some(j)=>{
+var stored=false
+match inst{
+IBuiltin(name,xs)=>stored=is_store(name,xs,u)
+_=>{}
+}
+stores.set(j,stores[j]+1)
+if stored and stores[j]==1{
+if mine[j]>=0{
+mine.set(j,mine[j]|((1<<width(cx,f.params[j]))-1))
+}
+}else{
+mine.set(j,-1)
+}
+}
+none=>{}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+match param.get(u){
+some(j)=>mine.set(j,-1)
+none=>{}
+}
+}
+}
+none=>{}
+}
+}
+read.push(mine)
+}
+var again=true
+while again{
+again=false
+for p in passed{
+let have=read[p.0][p.1]
+if have<0{
+continue
+}
+let there=if p.3<read[p.2].len(){read[p.2][p.3]}else{-1}
+let now=if there<0{-1}else{have|there}
+if now!=have{
+read[p.0].set(p.1,now)
+again=true
+}
+}
+if not again{
+// Too many fields for one function: its parameters stay, and so do those of the functions that pass a struct on to it.
+for fi in 0..read.len(){
+var total=0
+for m in read[fi]{
+if m>0{
+total+=count_bits(m)
+}
+}
+if total>MAX_FIELDS{
+read.set(fi,read[fi].map(|_m|-1))
+again=true
+}
+}
+}
+}
+read
+}
+fn field_types(cx:tyctx.Cx,t:types.Ty)->(Int,List[types.Ty]){
+match t{
+TAdt(id,args)=>{
+let def=cx.adts[id]
+match def.kind{
+StructKind(flds)=>(id,flds.map(|fl|types.subst(fl.ty,def.generics,args)))
+EnumKind(_)=>(-1,[])
+}
+}
+_=>(-1,[])
+}
+}
+// The function `f` with the parameters `sel` taken apart into their fields, each at the place of its struct.
+fn by_fields(f:sir.Func,cx:tyctx.Cx,sel:List[Int])->sir.Func{
+var g=f
+let old=f.blocks[0].params
+var tys:List[types.Ty]=[]
+var ps:List[Int]=[]
+var made:List[Int]=[]
+var place:List[Int]=[]
+// A field is lent or given as its struct was (it counts for a text).
+var lent:List[Bool]=[]
+for j in 0..old.len(){
+let p=old[j]
+place.push(ps.len())
+let vd=g.values[p]
+if sel.contains(j){
+let ft=field_types(cx,f.params[j])
+var parts:List[Int]=[]
+for t in ft.1{
+let nv=g.values.len()
+g.values.push(sir.ValueData{ty:t,def:sir.ValueDef.DParam(0,ps.len()),at:vd.at})
+ps.push(nv)
+tys.push(t)
+lent.push(f.borrowed[j])
+parts.push(nv)
+}
+g.values.set(p,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(sir.Inst.IStruct(ft.0,parts)),at:vd.at})
+made.push(p)
+}else{
+g.values.set(p,sir.ValueData{ty:vd.ty,def:sir.ValueDef.DParam(0,ps.len()),at:vd.at})
+ps.push(p)
+tys.push(f.params[j])
+lent.push(f.borrowed[j])
+}
+}
+g.blocks[0].params=ps
+g.blocks[0].insts=made+f.blocks[0].insts
+g.params=tys
+g.mut_params=f.mut_params.map(|m|place[m])
+g.borrowed=lent
+g
+}
+/// Calls with a struct made on the spot, of functions that only read it, become calls of a copy that takes the fields. Gives the functions that changed (the copies are
+/// at the end of `funcs`). `mutant` passes the fields of a struct turned by one (a wrong build for the tests to catch).
+pub fn row_args(mut funcs:List[sir.Func],cx:tyctx.Cx,mutant:Bool)->List[Int]{
+let read=readers(funcs,cx)
+let n=funcs.len()
+if not read.any(|r|r.any(|m|m>=0)){
+return[]
+}
+var copies:Map[Str,Int]=Map.new()
+var changed:List[Int]=[]
+var fi=0
+// The copies are looked at as well: what they pass on is a struct made on the spot.
+while fi<funcs.len(){
+let f=funcs[fi]
+var calls:List[(Int,Int,List[Int])]=[]
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(ICall(g,args))=>{
+if g<n and args.len()==read[g].len(){
+var sel:List[Int]=[]
+for j in 0..args.len(){
+if read[g][j]>=0{
+match f.values[args[j]].def{
+DInst(IStruct(_,_))=>{
+if f.ty(args[j])==funcs[g].params[j]{
+sel.push(j)
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+if not sel.is_empty(){
+calls.push((v,g,sel))
+}
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+if not calls.is_empty(){
+var nf=f
+for c in calls{
+let key="{c.1}:{c.2}"
+var to=copies.get(key).unwrap_or(-1)
+if to<0{
+to=funcs.len()
+copies[key]=to
+funcs.push(by_fields(funcs[c.1],cx,c.2))
+}
+match f.values[c.0].def{
+DInst(ICall(_,args))=>{
+var out:List[Int]=[]
+for j in 0..args.len(){
+var parts:List[Int]=[]
+if c.2.contains(j){
+match f.values[args[j]].def{
+DInst(IStruct(_,xs))=>parts=xs
+DInst(_)|DParam(_,_)=>{}
+}
+if mutant and parts.len()>1{
+parts=parts.drop(1)+[parts[0]]
+}
+}else{
+parts=[args[j]]
+}
+for x in parts{
+out.push(x)
+}
+}
+nf.values[c.0].def=sir.ValueDef.DInst(sir.Inst.ICall(to,out))
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+funcs.set(fi,nf)
+}
+if not calls.is_empty()or fi>=n{
+changed.push(fi)
+}
+fi+=1
+}
+changed
+}

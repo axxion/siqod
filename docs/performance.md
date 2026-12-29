@@ -1996,6 +1996,67 @@ The program behind the 345 MB of S2f is not in the repository; `log_rows.sq` is 
 
 **Tests.** Goldens `texts.sq` (aliases, a change of one row, a text shared by rows, a row put into its own list), `text_tasks.sq`, `trap_text.sq` and `trap_text_mid.sq` (a trap after rows were copied); the traces of the store, `insert`, `remove` and the field update; `contain/k06_text_rows.sq` (420 contained traps in changes of a shared list leave its other owner whole); `flatops.py` makes structs with `Str` fields. Eight faults put into the helpers one at a time (a reference not taken, not released, not shared between threads, ...) are all found by these goldens; two were not at first, and `text_tasks.sq` got a part for each. Windows: 450 programs of `flatops.py` with no difference. Linux x86-64, and `linux-arm64` and `linux-riscv64` under qemu: the goldens and 100 programs, with and without the optimizer, with the leak check. The compiler built with `--flat-lists` writes the same bytes as the boxed one. Without the flag, 200 programs for seven targets are the same bytes as before (1,317 images). Not run: a flat program on macOS (built only), real ARM or RISC-V hardware.
 
+### 9.20 S2h: an element goes to a function by its fields, rows move without an object, and which rows still block the default (2026-12-29)
+
+**An element given to a function** (`opt_row.sq`, `opt.row_args`). `f(xs[i])` of a flat list read the fields, built an object for them, called and dropped it. A function that only reads a struct parameter now gets a copy that takes the fields, one parameter each, in the place of the struct, and a call whose argument is a struct made on the spot goes to the copy. "Only reads" is: fields, one store of the whole into a list, or an argument in the place of such a parameter (a greatest fixpoint, so functions that call themselves or each other count). The fields are values, not a pointer into the list. A borrowed row would be one register whatever the width, but every growth, write and drop of the list while the callee runs would have to be excluded, through closures, tasks and aliases, and a mistake there is a silent wrong result; with values there is nothing to exclude. The copy starts by building the struct from its parameters again, so its body means the same whatever it does with it: the rule for "only reads" decides what is gained, not what is right. The original stays for function values, tasks, methods behind `dyn`, exports and callers that hold an object. Not taken apart: a `mut` parameter, more than 12 fields read in all parameters of a function (six integers and eight floats go in registers, the rest on the stack), functions with vectors or assembly. The test of the index stays where the element was read, also when the callee never looks at the first field.
+
+**Rows that move.** `remove` whose element is used as a whole reads the row and lets it go by `List.drop_at`; `insert` is `List.insert_at` (no pair of `()` and the list), and a struct made for it is written into the row from the stack. The exchange `let t=xs[i]; xs[i]=xs[j]; xs[j]=t` of rows with texts is `List.swap_rows` (`opt.flat_swaps`): the words change places and no text is counted; the two tests of the indexes stay where the reads were.
+
+**Growth and the cache of freed blocks.** A full list grew to twice what it needed, not twice what it had: 4, 10, 22 rows and on, 393,214 places for 200,000 rows where a list of pointers takes 262,144. It doubles its capacity now. The cache holds 128 blocks, 48 MiB, blocks of up to 20 MiB in a flat build (8, 16 and 10 before and without the flag): two lists that grow side by side, or a hundred groups, found nothing in it and faulted their pages in again at each pass. On Windows the pages of an old block above the limit of the cache go back while it is copied (9.793); that limit is the one of the build.
+
+**Measured.** Cycles of the process, minima of 7 interleaved runs, ratio to the boxed build; "before" is the flat build of the compiler before this change. M1: two copies of the boxed programs differ by at most 0.03. Windows x86-64: other work kept the machine at full load and two copies differ by 0.1 and more in some rows (marked `~`: 0.2 and more), so only large differences mean something. Lists of 200,000 rows of four words unless said.
+
+| workload | M1 before | M1 now | x86-64 before | x86-64 now |
+|---|---:|---:|---:|---:|
+| an element given to a function that is not inlined | 1.28 | 0.92 | 1.35 | 0.86 |
+| the same, a function that calls itself up to eight deep | 1.85 | **1.07** | 1.50 | 0.89 |
+| the same with texts | 1.37 | 0.93 | 1.14 | 0.83 |
+| elements into one of two lists | 1.63 | 0.60 | 2.27 | 0.79 |
+| the same with texts | 1.13 | 0.82 | ~3.26 | ~**2.44** |
+| the same with texts, 20,000 rows | 1.48 | **1.51** | 1.22 | **1.26** |
+| `filter` that keeps nearly every row | 1.54 | 0.85 | 1.27 | 0.60 |
+| the same, 300,000 rows | 1.22 | 0.97 | 1.04 | 0.78 |
+| the same with texts | 0.83 | 0.70 | ~1.93 | ~**1.51** |
+| `remove` and `insert` in the middle of 1,000 rows | 1.56 | 0.91 | 1.14 | 0.98 |
+| the same with texts | 1.58 | 0.93 | 1.19 | 0.95 |
+| swap of two elements | 0.67 | 0.66 | 0.84 | 0.98 |
+| the same with texts | 1.52 | 0.87 | 1.52 | 0.85 |
+| copy of a shared list, then one change | 0.26 | 0.24 | 0.30 | 0.23 |
+| the same with texts | 0.73 | 0.71 | ~2.55 | ~**2.42** |
+| the same with texts, 20,000 rows | 2.27 | **1.65** | 1.80 | **1.55** |
+| group into `Map[Int, List[S]]` | 0.99 | 0.94 | 1.13 | **1.07** |
+| `for (a,b) in xs.zip(ys)` | 0.89 | 0.89 | 0.38 | 0.39 |
+| `for (i,x) in xs.enumerate()` | 1.01 | 1.00 | 0.77 | 0.77 |
+| a kept `zip` | 0.64 | 0.39 | ~0.66 | ~0.31 |
+| `map` of a kept `zip` | 0.51 | 0.33 | 0.59 | 0.28 |
+| `zip(..).map(..).sum()` | 0.40 | 0.39 | 0.38 | 0.40 |
+| `enumerate().map(..).sum()` | 0.67 | 0.66 | 0.35 | 0.31 |
+| a kept `enumerate` | 0.23 | 0.23 | 0.17 | 0.20 |
+| growing one list of 8 million rows | 0.67 | 0.53 | 0.65 | 0.53 |
+| 20 million rows | 0.55 | 0.64 | 0.52 | 0.65 |
+| `xs + ys` | 0.71 | 0.49 | 0.76 | 0.34 |
+| `pop` until empty, push again | 0.69 | 0.68 | 0.55 | 0.57 |
+| `clear` | 0.80 | 0.78 | 0.73 | 0.74 |
+| `map` to a new struct | 0.33 | 0.32 | 0.28 | 0.27 |
+| the same with texts | 0.56 | 0.56 | 0.46 | 0.49 |
+| update of `Map[Int, S]` | 0.84 | 0.84 | 0.91 | 0.95 |
+| the best element in an `Opt` | 0.91 | 0.91 | 0.66 | 0.65 |
+| `sort_by` on two fields | 0.66 | 0.64 | 0.66 | 0.64 |
+| make and sort 100,000 rows of eight fields | 0.71 | 0.57 | ~0.76 | ~0.51 |
+| sort by a text | 0.98 | 0.97 | ~1.07 | ~**1.17** |
+| a loop that reads two fields, with texts | 1.04 | 1.04 | 0.56 | 0.55 |
+| `rows` | 0.71 | 0.71 | 0.63 | 0.62 |
+| `particles` | 0.90 | 0.89 | 0.57 | 0.56 |
+| `sort_structs` | 0.51 | 0.49 | 0.33 | 0.45 |
+| `nbody` | 0.92 | 0.92 | 0.91 | 0.93 |
+| `log_rows` | 0.98 | 0.97 | 1.05 | **1.17** |
+
+Peak memory, flat against boxed, MB (footprint on the M1, working set on Windows): `rows` 75 / 85 and 77 / 96, `particles` 64 / 70 and 66 / 80, `sort_structs` 25 / 43 and 27 / 50, 20 million rows 1,058 / 1,375 and 1,060 / 1,389 (782 before, and 0.55 of the time instead of 0.64 on the M1: the capacity is a power of two now, which is a bad fit for that length, where the old growth happened to end close to it), `split` 23 / 17 and 25 / 21, `filter` of 300,000 rows 36 / 24 and 38 / 30, `group` 34 / 21 and 34 / 24, rows with texts 1.05 to 1.2 times boxed.
+
+**Decision: `FLAT_BY_DEFAULT` stays `false`.** The bar is 5 percent in every line and 7 percent of memory, and it is not met. Rows of scalars miss it in two places: a function that calls itself with the element (1.07 on the M1, where two copies of one program are equal to 0.002, so this is real) and the groups on x86-64 (1.07, within the noise there); their memory is above boxed in the lists that grow by pushes side by side or are left over from a filter. Rows with texts miss it clearly: a copy of a shared list, a `filter` that keeps nearly everything and the split count two texts for each row where a boxed element is one count. On the M1 that shows for lists that fit in its caches (20,000 rows: 1.5 to 1.65), on x86-64 at every size. The loop over the texts of a copied list now takes them a column at a time (1.4 against 2.1 times the instructions of boxed), which is what could be done in place; the rest needs a row that owns one count for all its texts, or texts inside the row. The other way is a default for rows of scalars alone, with texts boxed as before S2g; it still needs the recursive call accepted or made faster, and the memory of `filter`, `group` and `split` looked at.
+
+**Tests.** Goldens `rowargs.sq`, `moves.sq`, `trap_rowarg.sq`, `trap_swap.sq`, `trap_move.sq` (recursion, two functions in a ring, more fields than registers, the list changed, emptied, grown and replaced by the callee, texts that outlive their element, function values, closures, `dyn`), a test of the forms in the SIR, one of blocks whose pages went back, `evict.sq` with more freed blocks and bytes than the cache holds, `last_owner.sq` (tasks that copy one list at the same time, where the last one gives up the old rows; it and `evict.sq` also run on six threads), a program near its heap limit that needs every block of the cache back, rows of 600 and 4,200 words put in by `insert`, the wrong build `rowmut`. `flatops.py` hands elements to functions that read, store or destroy, moves them and exchanges them.
+
 ### 9.93 and 7.9d2: calls of known closures are direct, and library functions get a copy for the closure (2026-12-11)
 
 **What was slow.** `xs.filter(|x| ..)`, `map`, `fold`, `any`, `all`, `count` and the other combinators of `List` call their closure argument through `call_indirect` in a loop: an indirect call per element, the closure object built at the call site, and with `--flat-lists` an object per element for the callee (the finding of 9.20 S1c). `opt.sq` never turned a call of a closure value that is made in the same function into a call, and the loops of the library are not inlined into the caller (P.6d), so the closure stayed a value.

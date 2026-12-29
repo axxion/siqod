@@ -544,6 +544,8 @@ match name{
 "List.remove"=>return list0
 "List.remove_pair"=>return list0
 "List.drop_at"=>return list0 and is_int_ty(t1)
+"List.insert_at"=>return list0 and is_int_ty(t1)
+"List.swap_rows"=>return list0 and is_int_ty(t1)
 "List.set"=>return list0
 "List.unique"=>return list0
 "Str.len"=>return str0
@@ -10006,6 +10008,34 @@ let heap=if self.elem_heap(args[0]){1}else{0}
 self.call_rt_gen(h.insert,slice(args,0,3),[RtArg.RtImm(heap)],true)
 self.store(v,RAX)
 }
+"List.insert_at"=>{
+// `opt.flat_pops`: `insert` into a flat list, the list alone as the result. Only a flat build makes it.
+let fw=self.elem_flat(args[0])
+let d=self.text_rows(args[0])
+match self.fuse.get(v){
+some(e)=>self.fused_insert(args,e,fw,d)
+none=>{
+if d!=0{
+self.call_rt_gen(h.fs_insert_at,slice(args,0,3),[RtArg.RtImm(d)],true)
+}else if fw>0{
+self.call_rt_gen(h.fl_insert_at,slice(args,0,3),[RtArg.RtImm(fw)],true)
+}else{
+self.a.plain("ud2")
+}
+}
+}
+self.store(v,RAX)
+}
+"List.swap_rows"=>{
+// `opt.flat_swaps`: two rows with texts change places; the indexes are in range. Only a flat build makes it.
+let d=self.text_rows(args[0])
+if d!=0{
+self.call_rt_imm(h.fs_swap,slice(args,0,3),d)
+self.store(v,RAX)
+}else{
+self.a.plain("ud2")
+}
+}
 "List.drop_at"=>{
 // 9.20 S2e (`opt.flat_pops`): `remove` of a flat list whose element is read by fields before it goes: the list without the row, no pair and no object. Only a flat build makes it.
 let fw=self.elem_flat(args[0])
@@ -11509,6 +11539,30 @@ self.a.mov_ri(RCX,d)
 self.a.call(h.fs_set)
 self.site(kept+size)
 }
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,size)
+}
+// rax = the list with the element `e` (a struct or tuple that is not built, `rc.flat_fusions`) put in at an index by `fl_insert_at` or `fs_insert_at`: the helper gets the
+// address of the fields on the stack, where an object would have them (its first word, the count, is not read).
+fn fused_insert(mut self,args:List[Int],e:Int,fw:Int,d:Int){
+let size=16+8*fw+(if fw%2==1{8}else{0})
+self.take_stack(size,0,SCRATCH)
+var fs:List[Int]=[]
+match self.f.values[e].def{
+DInst(IStruct(_,xs))=>fs=xs
+_=>fs=rc.flat_tuple_fields(self.cx,self.f,e).1
+}
+for j in 0..fw{
+self.into(RCX,fs[j])
+self.a.store(B64,x64.mem_base(RSP,16+8*j),RCX)
+}
+self.into(RCX,args[0])
+self.a.store(B64,x64.mem_base(RSP,0),RCX)
+self.into(RSI,args[1])
+self.a.load(B64,RDI,x64.mem_base(RSP,0))
+self.a.lea(RDX,x64.mem_base(RSP,8))
+self.a.mov_ri(RCX,if d!=0{d|runtime.ROW_OWNED}else{fw})
+self.a.call(if d!=0{self.h.fs_insert_at}else{self.h.fl_insert_at})
+self.site(size)
 self.a.alu_ri(x64.ALU_ADD,B64,RSP,size)
 }
 // The out-of-line part of `fused_put`: the element is built (from the row at R10, or from the fields) for the helper of the plain instruction,
@@ -15192,7 +15246,7 @@ return err(["internal error: the words of the simulation are at {sim_at} of the 
 }
 var lcache_at=-1
 if(target==TARGET_LINUX or target==TARGET_WINDOWS or cx.flat_lists)and not cx.lib{
-lcache_at=g.memo_table("alloc.lcache",runtime.LC_BYTES)
+lcache_at=g.memo_table("alloc.lcache",runtime.large_cache_bytes(cx.flat_lists))
 }
 var census_at=-1
 if cx.census and target==TARGET_LINUX and not cx.lib{
@@ -15378,7 +15432,7 @@ return err(["error[E0218]: a `freestanding` program has no C library to call it 
 }
 let tt=runtime.trap_text(mut g.a,mut g.st)
 // (a simulated run copies a list that grows: where `mremap` moves it to is the kernel's choice)
-runtime.emit_helpers(mut g.a,g.rt,g.h,tt,target!=TARGET_WINDOWS and not is_freestanding(target)and not cx.sim,target!=TARGET_WINDOWS and target!=TARGET_MACOS and not is_freestanding(target),target==TARGET_WINDOWS)
+runtime.emit_helpers(mut g.a,g.rt,g.h,tt,target!=TARGET_WINDOWS and not is_freestanding(target)and not cx.sim,target!=TARGET_WINDOWS and target!=TARGET_MACOS and not is_freestanding(target),if target==TARGET_WINDOWS{runtime.large_cache(0,cx.flat_lists).keep}else{-1})
 if g.uses_sha and not g.a.arm and not g.a.rv{
 runtime.emit_sha_helpers(mut g.a,g.rt,g.h)
 }
@@ -15461,7 +15515,7 @@ contain_at=m.1
 }
 }
 let pool_at=if g.threads and not cx.sim{g.memo_table("alloc.pool",runtime.POOL_BYTES)}else{-1}
-let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads,count_at:count_at,stack_pad:if cx.layout_stack>0{16*layout_draw(cx.layout_stack-1,1,257)}else{-1},heap_pad:if cx.layout_heap>0{16*layout_draw(cx.layout_heap-1,2,256)}else{0},contain:contain_at,lcache:lcache_at,pool:pool_at,lib:lib_at,census:census_at,prof_at:prof_at,sim:use_sim}
+let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads,count_at:count_at,stack_pad:if cx.layout_stack>0{16*layout_draw(cx.layout_stack-1,1,257)}else{-1},heap_pad:if cx.layout_heap>0{16*layout_draw(cx.layout_heap-1,2,256)}else{0},contain:contain_at,lcache:runtime.large_cache(lcache_at,cx.flat_lists),pool:pool_at,lib:lib_at,census:census_at,prof_at:prof_at,sim:use_sim}
 var base_data=if g.memo_bytes>0{memo_base()+g.memo_bytes}else if g.uses_fakes{fake_word(8)}else if g.uses_tasks{cancel_word()+8}else{runtime.DATA_SIZE}
 if g.uses_callbacks and base_data<memo_base(){
 base_data=memo_base()

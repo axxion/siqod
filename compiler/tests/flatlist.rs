@@ -1,7 +1,8 @@
 //! The safety net for flat storage of plain-data structs in `List` (9.20, stage S1a). The layout of the elements of a
 //! `List[Struct]` (a heap object per element today, a row of the list tomorrow) is invisible to the language, so every
 //! program in `tests/flatlist/` prints the same on every back end and under every oracle, before and after any layout change:
-//! `texts.sq`, `text_tasks.sq`, `trap_text.sq` and `trap_text_mid.sq` (9.1096: rows that hold texts, whose references a copy, a store, a removal, a slice, a sort, a thread and a trap must keep right), `branches.sq` (an element that only some branches use is built in those branches), `pops.sq` and `trap_remove.sq` (9.20 S2e: the join of an `Opt` that a `match` takes apart is skipped, and a `pop` or `remove` of a flat list whose element is read by fields makes no object), `sortmut.sq` (9.20 S2d: `sort_by_mut` moves the rows by the cycles of the permutation, in the list itself), `pairs.sq` (9.20 S2a: a loop over `zip` or `enumerate` reads the source lists and no list of pairs is built), `tuple_words.sq` (the scalar parts of a flat tuple behind a struct, whose word in the row is not their number: read alone, updated one by one), `sink.sq` (9.20 S1e: an element read in one block and put into a list in another), `lcache.sq` (9.20 S1e: the allocator's cache of freed large blocks), `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
+//! `rowargs.sq` and `trap_rowarg.sq` (an element handed to a function that stays a call), `moves.sq`, `trap_move.sq` and `trap_swap.sq` (rows that move or change places),
+//! `texts.sq`, `text_tasks.sq`, `trap_text.sq` and `trap_text_mid.sq` (9.1096: rows that hold texts, whose references a copy, a store, a removal, a slice, a sort, a thread and a trap must keep right), `branches.sq` (an element that only some branches use is built in those branches), `pops.sq` and `trap_remove.sq` (9.20 S2e: the join of an `Opt` that a `match` takes apart is skipped, and a `pop` or `remove` of a flat list whose element is read by fields makes no object), `sortmut.sq` (9.20 S2d: `sort_by_mut` moves the rows by the cycles of the permutation, in the list itself), `pairs.sq` (9.20 S2a: a loop over `zip` or `enumerate` reads the source lists and no list of pairs is built), `tuple_words.sq` (the scalar parts of a flat tuple behind a struct, whose word in the row is not their number: read alone, updated one by one), `sink.sq` (9.20 S1e: an element read in one block and put into a list in another), `lcache.sq` (9.20 S1e: the allocator's cache of freed large blocks), `evict.sq` (9.20 S2h: more freed blocks and more bytes than that cache holds in a flat build), `last_owner.sq` (9.20 S2h: tasks that copy a list of rows with texts which others give up at the same time), `fuse.sq` and `trap_fuse*.sq` (9.20 S1c: row copies and struct fields into rows), `alias.sq` (value semantics under aliasing, copies out of the list, in-place field updates, swaps, growth, closures, narrow
 //! fields, mutation while indexing), `order.sq` (push, pop, insert, remove, reverse, `sort_by` stability, slices, `+`, windows,
 //! chunks, filter, map, zip, `==`, Show, hash, nested lists, a large list), `floats.sq` (NaN and `-0.0` in `==`, hash and sorting,
 //! `F32` fields, closures that capture an element, `match` on an element) and two programs that trap in the middle of an update
@@ -19,7 +20,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 23] = [
+const PROGRAMS: [(&str, &str, &str); 30] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
@@ -31,6 +32,8 @@ const PROGRAMS: [(&str, &str, &str); 23] = [
     ("trap_fuse", include_str!("flatlist/trap_fuse.sq"), include_str!("flatlist/trap_fuse.out")),
     ("trap_fuse_set", include_str!("flatlist/trap_fuse_set.sq"), include_str!("flatlist/trap_fuse_set.out")),
     ("lcache", include_str!("flatlist/lcache.sq"), include_str!("flatlist/lcache.out")),
+    ("evict", include_str!("flatlist/evict.sq"), include_str!("flatlist/evict.out")),
+    ("last_owner", include_str!("flatlist/last_owner.sq"), include_str!("flatlist/last_owner.out")),
     ("sink", include_str!("flatlist/sink.sq"), include_str!("flatlist/sink.out")),
     ("pairs", include_str!("flatlist/pairs.sq"), include_str!("flatlist/pairs.out")),
     ("sortmut", include_str!("flatlist/sortmut.sq"), include_str!("flatlist/sortmut.out")),
@@ -43,6 +46,11 @@ const PROGRAMS: [(&str, &str, &str); 23] = [
     ("text_tasks", include_str!("flatlist/text_tasks.sq"), include_str!("flatlist/text_tasks.out")),
     ("trap_text", include_str!("flatlist/trap_text.sq"), include_str!("flatlist/trap_text.out")),
     ("trap_text_mid", include_str!("flatlist/trap_text_mid.sq"), include_str!("flatlist/trap_text_mid.out")),
+    ("rowargs", include_str!("flatlist/rowargs.sq"), include_str!("flatlist/rowargs.out")),
+    ("moves", include_str!("flatlist/moves.sq"), include_str!("flatlist/moves.out")),
+    ("trap_rowarg", include_str!("flatlist/trap_rowarg.sq"), include_str!("flatlist/trap_rowarg.out")),
+    ("trap_swap", include_str!("flatlist/trap_swap.sq"), include_str!("flatlist/trap_swap.out")),
+    ("trap_move", include_str!("flatlist/trap_move.sq"), include_str!("flatlist/trap_move.out")),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
@@ -74,8 +82,8 @@ fn the_interpreter_prints_the_recorded_lines() {
 fn the_interpreter_prints_the_same_without_the_optimizer_and_with_every_update_a_copy() {
     for (name, src, want) in PROGRAMS {
         for flags in [vec!["--no-opt"], vec!["--always-copy"], vec!["--always-copy", "--no-opt"]] {
-            // `lcache` makes lists of millions of words: a copy for every update is not a test of anything there.
-            if name == "lcache" && flags.contains(&"--always-copy") {
+            // `lcache` and `evict` make lists of millions of words: a copy for every update is not a test of anything there.
+            if (name == "lcache" || name == "evict") && flags.contains(&"--always-copy") {
                 continue;
             }
             assert_eq!(interp(name, &lf(src), &flags), lf(want), "{name} {flags:?}");
@@ -87,7 +95,8 @@ fn the_interpreter_prints_the_same_without_the_optimizer_and_with_every_update_a
 #[test]
 fn native_code_prints_the_same_with_and_without_the_optimizer() {
     for (name, src, want) in PROGRAMS {
-        for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"], vec!["--no-flat-lists", "--check-leaks", "--verify"], vec!["--no-flat-lists", "--no-opt", "--check-leaks"]] {
+        for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"], vec!["--no-flat-lists", "--check-leaks", "--verify"], vec!["--no-flat-lists", "--no-opt", "--check-leaks"], vec!["--flat-lists", "--disable-pass=flatrows", "--check-leaks"]] {
+            // (The last one: rows stay whole elements that are read and put into a list.)
             let exe = common::build_exe(name, &lf(src), &flags).unwrap_or_else(|e| panic!("{name} {flags:?}: {e}"));
             let out = common::run_exe(&exe, &[]);
             let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -167,7 +176,8 @@ fn a_struct_already_before_its_push_is_not_moved_again() {
 #[test]
 fn a_row_is_built_in_the_branch_that_uses_it() {
     let dir = common::program("branches.sq", &lf(include_str!("flatlist/branches.sq")));
-    let o = common::siq_in(&dir, &["sir", "branches.sq", "--opt=all,flat,flattup"]);
+    // (`row_args` hands these elements over by their fields, which leaves some of them no object to place.)
+    let o = common::siq_in(&dir, &["sir", "branches.sq", "--opt=all,flat,flattup", "--disable-pass=row_args"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     // The blocks of a function that build a `P`, and the block that reads the element.
     let blocks = |name: &str| {
@@ -210,6 +220,53 @@ fn a_flat_build_without_noalloc_code_makes_no_proof() {
         assert_eq!(o.stderr.contains("flat-lists proof"), proof, "{}", o.stderr);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// 9.20 S2h: with `--flat-lists` an element goes to a function that only reads it as its fields (`opt.row_args`), an element taken out and put in again makes neither object nor pair
+/// (`List.drop_at`, `List.insert_at`), and two rows with texts change places by `List.swap_rows` behind the two tests of the indexes. Without the flag none of it happens.
+#[test]
+fn rows_go_to_functions_and_move_without_an_object() {
+    let src = "struct P {\n    a: Int\n    b: Int\n}\n\nstruct T {\n    id: Int\n    name: Str\n}\n\nfn sum(p: P, n: Int) -> Int {\n    if n <= 0 { p.b } else { sum(p, n - 1) + p.a }\n}\n\nfn give(p: P, n: Int) -> P {\n    if n <= 0 { p } else { give(p, n - 1) }\n}\n\nfn calls(xs: List[P], i: Int) -> Int {\n    sum(xs[i], 3)\n}\n\nfn whole(xs: List[P], i: Int) -> Int {\n    give(xs[i], 3).a\n}\n\nfn moved(mut xs: List[P], i: Int, j: Int) {\n    let e = xs.remove(i)\n    xs.insert(j, e)\n}\n\nfn swapped(mut xs: List[T], i: Int, j: Int) {\n    let t = xs[i]\n    xs[i] = xs[j]\n    xs[j] = t\n}\n\nfn main() {\n    var xs: List[P] = []\n    var ts: List[T] = []\n    for i in 0..10 {\n        xs.push(P { a: i, b: i * 2 })\n        ts.push(T { id: i, name: \"n{i}\" })\n    }\n    moved(mut xs, 1, 2)\n    swapped(mut ts, 1, 2)\n    print(\"{calls(xs, 3)} {whole(xs, 4)} {ts[1].id}\")\n}\n";
+    let dir = common::program("rowmoves.sq", src);
+    let dump = |flags: &[&str]| {
+        let o = common::siq_in(&dir, &[&["sir", "rowmoves.sq"], flags].concat());
+        assert_eq!(o.status, 0, "{flags:?}: {}{}", o.stdout, o.stderr);
+        o.stdout
+    };
+    let body = |text: &str, name: &str| {
+        let at = text.find(&format!("fn {name} ")).unwrap_or_else(|| panic!("no {name}:\n{text}"));
+        let end = text[at..].find("\n}\n").map_or(text.len(), |e| at + e);
+        text[at..end].to_string()
+    };
+    let flat = dump(&["--opt=all,flat,flattup"]);
+    let calls = body(&flat, "calls");
+    assert!(!calls.contains("struct P") && calls.contains("call ") && calls.contains("List.fld.0"), "{calls}");
+    let whole = body(&flat, "whole");
+    assert!(whole.contains("struct P"), "{whole}");
+    let moved = body(&flat, "moved");
+    assert!(moved.contains("List.drop_at") && moved.contains("List.insert_at") && !moved.contains("List.insert(") && !moved.contains("List.remove"), "{moved}");
+    let swapped = body(&flat, "swapped");
+    assert!(swapped.contains("List.swap_rows") && !swapped.contains("List.set") && swapped.matches("List.fld.0").count() == 2, "{swapped}");
+    let off = body(&dump(&["--opt=all,flat,flattup", "--disable-pass=row_args"]), "calls");
+    assert!(off.contains("struct P"), "{off}");
+    let boxed = dump(&["--opt=all"]);
+    assert!(!boxed.contains("List.swap_rows") && !boxed.contains("List.insert_at") && !boxed.contains("List.fld.0(v0, v1)"), "{boxed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A wrong build that hands the fields of an element over in the wrong order (`rowmut`, refused unless `SIQ_ALLOW_VEC_MUTANT=1`) changes what `rowargs.sq` prints.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn a_wrong_order_of_the_fields_of_a_call_is_caught() {
+    let dir = common::program("rowargs.sq", &lf(include_str!("flatlist/rowargs.sq")));
+    let exe = dir.join(if cfg!(windows) { "m.exe" } else { "m.out" }).to_string_lossy().into_owned();
+    let args = ["build", "rowargs.sq", "-o", exe.as_str(), "--flat-lists", "--opt=all,flat,flattup,rowmut"];
+    assert_ne!(common::siq_in(&dir, &args).status, 0, "rowmut must be refused without SIQ_ALLOW_VEC_MUTANT=1");
+    let o = common::siq_in_env(&dir, &args, "SIQ_ALLOW_VEC_MUTANT", std::ffi::OsStr::new("1"));
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let out = common::run_exe(std::path::Path::new(&exe), &[]);
+    assert_ne!(lf(&String::from_utf8_lossy(&out.stdout)), lf(include_str!("flatlist/rowargs.out")), "the golden did not catch the wrong build");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 9.20 S2: deliberately wrong builds of the new passes (refused unless `SIQ_ALLOW_VEC_MUTANT=1`, like the vector-loop mutants of 9.213) change what the goldens print: the pair list as long as
@@ -281,6 +338,53 @@ fn native_code_with_flat_lists_prints_the_same() {
     }
 }
 
+/// Tasks run on one thread unless there is a pool (`SIQ_THREADS`). On six threads: two that copy one list at the same time, of which the last gives up the texts of the old rows (`fs_unique`),
+/// and the cache of freed blocks behind its lock.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn flat_lists_of_tasks_on_several_threads() {
+    for name in ["last_owner", "text_tasks", "evict"] {
+        let (_, src, want) = PROGRAMS.iter().find(|p| p.0 == name).unwrap();
+        let exe = common::build_exe(name, &lf(src), &["--flat-lists", "--check-leaks"]).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for round in 0..4 {
+            let out = common::run_exe_env(&exe, &[], &[("SIQ_THREADS", std::ffi::OsStr::new("6"))]);
+            let got = (out.status.code(), lf(&String::from_utf8_lossy(&out.stdout)), String::from_utf8_lossy(&out.stderr).into_owned());
+            assert_eq!(got, (Some(0), lf(want), String::new()), "{name}, run {round}");
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}
+
+/// A program near its heap limit gets back every block that the cache of freed blocks holds, also in a flat build, where the cache has more slots (`runtime.lc_flush`): a hundred freed blocks
+/// of 160 KB are in it when one list asks for nearly the whole limit.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn a_full_heap_takes_back_all_blocks_of_the_cache() {
+    let src = "struct P {\n    a: Int\n    b: Int\n}\n\nfn many(n: Int) -> Int {\n    var keep: List[List[P]] = []\n    for k in 0..n {\n        var xs: List[P] = List.with_capacity(10000)\n        for j in 0..10000 {\n            xs.push(P { a: k, b: j })\n        }\n        keep.push(xs)\n    }\n    keep.map(|xs| xs[0].a).sum()\n}\n\nfn most(n: Int) -> Res[Int, AllocErr] {\n    let xs: List[P] = List.try_with_capacity(n)?\n    ok(xs.len())\n}\n\nfn main() {\n    print(\"{many(100)}\")\n    match most(1900000) {\n        ok(n) => print(\"{n}\")\n        err(_) => print(\"no memory\")\n    }\n}\n";
+    let dir = common::scratch("flat_flush");
+    std::fs::write(dir.join("flush.sq"), src).unwrap();
+    let o = common::siq_in_env(&dir, &["build", "flush.sq", "--flat-lists", "-o", "flush.exe"], "SIQ_HEAP_LIMIT", "33554432".as_ref());
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let out = common::run_exe_env(&dir.join("flush.exe"), &[], &[]);
+    assert_eq!((out.status.code(), lf(&String::from_utf8_lossy(&out.stdout))), (Some(0), "4950\n0\n".to_string()), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A list of numbers that grows past 16 MiB beside flat lists: Windows gives the pages of the old block back while they are copied (9.793), so such a block must not go into the
+/// cache of freed blocks, whose limits are higher in a flat build (`runtime.large_cache`).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn a_block_whose_pages_went_back_is_not_used_again() {
+    let src = "struct P {\n    a: Int\n    b: Int\n}\n\nfn grow(n: Int, k: Int) -> Int {\n    var xs: List[Int] = []\n    for i in 0..n {\n        xs.push(i * k)\n    }\n    var ps: List[P] = []\n    for i in 0..n / 2 {\n        ps.push(P { a: i, b: k })\n    }\n    var t = 0\n    for i in 0..ps.len() {\n        t = (t * 31 + xs[i * 2] + ps[i].a * ps[i].b) % 1000000007\n    }\n    t\n}\n\nfn main() {\n    for k in 1..4 {\n        print(\"{grow(3000000, k)}\")\n    }\n}\n";
+    let run = |flags: &[&str]| {
+        let exe = common::build_exe("bigblocks", src, flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+        let out = common::run_exe(&exe, &[]);
+        assert_eq!(out.status.code(), Some(0), "{flags:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        lf(&String::from_utf8_lossy(&out.stdout))
+    };
+    assert_eq!(run(&["--flat-lists", "--check-leaks"]), run(&["--no-flat-lists"]));
+}
+
 /// An element that is made where a flat list takes it is built out of line, in an area below the frame, when the list is shared or full (`codegen.fused_slow`). The rows have more words
 /// than the mask of the texts of a row has bits, and the largest area is larger than what a function may take without touching the pages.
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
@@ -290,16 +394,20 @@ fn a_long_row_is_put_into_a_shared_or_full_list() {
         let fields: String = (0..words).map(|i| format!("    f{i}: Int\n")).collect();
         let values: Vec<String> = (0..words).map(|i| format!("f{i}: k + {i}")).collect();
         let (row, last) = (values.join(", "), words - 1);
-        let src = format!("struct Row {{\n{fields}}}\n\nfn main() {{\n    var xs: List[Row] = []\n    for k in 0..9 {{\n        xs.push(Row {{ {row} }})\n    }}\n    let old = xs\n    for k in 20..23 {{\n        xs.set(k - 20, Row {{ {row} }})\n    }}\n    var ys: List[Row] = []\n    for i in 0..9 {{\n        ys.push(xs[8 - i])\n    }}\n    print(\"{{old[1].f{last}}} {{xs[1].f{last}}} {{xs[8].f0}} {{ys[7].f{last}}} {{ys[0].f1}} {{ys.len()}}\")\n}}\n");
-        let want = format!("{} {} 8 {} 9 9\n", words, words + 20, words + 20);
+        let src = format!("struct Row {{\n{fields}}}\n\nfn main() {{\n    var xs: List[Row] = []\n    for k in 0..9 {{\n        xs.push(Row {{ {row} }})\n    }}\n    let old = xs\n    for k in 20..23 {{\n        xs.set(k - 20, Row {{ {row} }})\n    }}\n    var ys: List[Row] = []\n    for i in 0..9 {{\n        ys.push(xs[8 - i])\n    }}\n    var zs = ys\n    for k in 40..43 {{\n        zs.insert(k - 38, Row {{ {row} }})\n    }}\n    print(\"{{zs[1].f{last}}} {{zs[2].f0}} {{zs[3].f{last}}} {{zs[4].f1}} {{zs[5].f{last}}} {{zs[11].f{last}}} {{zs.len()}} {{ys[2].f0}}\")\n    print(\"{{old[1].f{last}}} {{xs[1].f{last}}} {{xs[8].f0}} {{ys[7].f{last}}} {{ys[0].f1}} {{ys.len()}}\")\n}}\n");
+        // `ys` is the reversed `xs` (rows of 8 down to 3, then 22, 21, 20); three rows go in from place 2 on.
+        let want = format!("{} 40 {} 43 {} {} 12 6\n{} {} 8 {} 9 9\n", words + 6, words + 40, words + 5, words + 19, words, words + 20, words + 20);
         assert_eq!(interp("long", &src, &[]), want, "{words} words");
         for flags in [vec!["--flat-lists", "--check-leaks", "--verify"], vec!["--flat-lists", "--no-opt", "--check-leaks"]] {
             let exe = common::build_exe("long", &src, &flags).unwrap_or_else(|e| panic!("{words} {flags:?}: {e}"));
-            // `sub rsp, 32 + 8 * words`: the area is taken for the push, the store and the row that is copied.
+            // `sub rsp, 32 + 8 * words`: the area is taken for the push, the store and the row that is copied; `sub rsp, 16 + 8 * words` for the row that is inserted.
             if cfg!(target_arch = "x86_64") && words > 6 && flags.len() == 3 && !flags.contains(&"--no-opt") {
-                let area = [&[0x48, 0x81, 0xEC][..], &(32 + 8 * words as u32).to_le_bytes()].concat();
-                let taken = std::fs::read(&exe).unwrap().windows(area.len()).filter(|w| *w == area).count();
-                assert_eq!(taken, 3, "{words}: the areas for a row");
+                let code = std::fs::read(&exe).unwrap();
+                let taken = |size: usize| {
+                    let area = [&[0x48, 0x81, 0xEC][..], &(size as u32).to_le_bytes()].concat();
+                    code.windows(area.len()).filter(|w| *w == area).count()
+                };
+                assert_eq!((taken(32 + 8 * words), taken(16 + 8 * words)), (3, 1), "{words}: the areas for a row");
             }
             let out = common::run_exe(&exe, &[]);
             assert_eq!((out.status.code(), lf(&String::from_utf8_lossy(&out.stdout)), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), want.clone(), ""), "{words} {flags:?}");
@@ -328,7 +436,7 @@ fn a_whole_element_read_is_an_allocation_for_noalloc_with_flat_lists() {
             let plain = if default { common::siq_in_env(&dir, &args, "SIQ_FLAT_LISTS", std::ffi::OsStr::new("default")) } else { common::siq_in(&dir, &args) };
             assert_eq!(plain.status, 0, "{flags:?} default {default}: {}", plain.stderr);
             let out = common::run_exe(&exe, &[]);
-            assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)).trim(), "5 6 5", "{flags:?} default {default}");
+            assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)).trim(), "5 6 5 5", "{flags:?} default {default}");
         }
     }
     // A flag wins over the variable: with `SIQ_FLAT_LISTS=1`, `--no-flat-lists` still builds boxed elements, which the proof accepts (it built flat rows before).
@@ -341,7 +449,7 @@ fn a_whole_element_read_is_an_allocation_for_noalloc_with_flat_lists() {
         let flat = common::siq_in(&dir, &args);
         assert_ne!(flat.status, 0, "{flags:?}: the flat build must refuse it");
         assert!(flat.stderr.contains("E0511") && flat.stderr.contains("whole element"), "{flags:?}: {}", flat.stderr);
-        assert!(flat.stderr.contains("in `whole`") && !flat.stderr.contains("in `first_x`") && !flat.stderr.contains("in `mid`"), "{flags:?}: {}", flat.stderr);
+        assert!(flat.stderr.contains("in `whole`") && !flat.stderr.contains("in `first_x`") && !flat.stderr.contains("in `mid`") && !flat.stderr.contains("in `reads`"), "{flags:?}: {}", flat.stderr);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -448,8 +556,11 @@ fn arm64_riscv64_and_macos_flat_lists_cross_build_and_other_targets_stay_boxed()
         ("sortmut", include_str!("flatlist/sortmut.sq")),
         ("pops", include_str!("flatlist/pops.sq")),
         ("lcache", include_str!("flatlist/lcache.sq")),
+        ("evict", include_str!("flatlist/evict.sq")),
         ("tuples", include_str!("flatlist/tuples.sq")),
         ("texts", include_str!("flatlist/texts.sq")),
+        ("rowargs", include_str!("flatlist/rowargs.sq")),
+        ("moves", include_str!("flatlist/moves.sq")),
     ];
     for target in ["linux-arm64", "linux-riscv64", "macos"] {
         for (name, src) in sample {

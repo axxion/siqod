@@ -10,7 +10,7 @@ element read from a list, insert, remove, pop, set, a field update, a compound u
 `extend`-like loops, `reverse`, `sort_by` on one field, `clear`, a list handed to a function that changes its copy, a list captured by
 a closure, `List.with_capacity`; lists of pairs `(Int, S)` and `(S, S)` that are kept (the flat tuples: `enumerate`, `zip`, a push, a store, a remove, an alias, a
 slice); lists of tuples with a scalar behind a struct, `(S, Int)`, `(Int, S, Float)` and `(S, Bool, S)`, whose scalar parts are also read alone (the word of such
-a part in the row is not its number) and whose parts are updated one by one (`xs[i].1 = ..`, `xs[i].0.f = ..`, `xs[i].0 = ..`); and an element that only some branches use. After every few steps every list is printed. Operations that would trap are guarded by length tests,
+a part in the row is not its number) and whose parts are updated one by one (`xs[i].1 = ..`, `xs[i].0.f = ..`, `xs[i].0 = ..`); an element that only some branches use; and an element handed to functions that are not inlined, which read it, store it, or change and empty its list first. After every few steps every list is printed. Operations that would trap are guarded by length tests,
 so a program ends normally (a trap would end the comparison at the same place on both sides and prints the message).
 """
 import argparse
@@ -98,6 +98,14 @@ class Gen:
                 out.append(f"fn touch_{name.lower()}(xs: List[{name}], k: Int) -> List[{name}] {{\n    var ys = xs\n    if ys.len() > 0 {{\n        ys[k % ys.len()].{f} = ys[0].{f}\n    }}\n    ys\n}}\n")
             else:
                 out.append(f"fn touch_{name.lower()}(xs: List[{name}], k: Int) -> List[{name}] {{\n    var ys = xs\n    ys\n}}\n")
+            # functions that call themselves (so they stay calls) with an element: read, stored, and read again after its list was changed and emptied
+            some = self.r.sample(fields, self.r.randint(1, len(fields)))
+            text = ' + "," + '.join(f"\"{{e.{f}}}\"" for f, _ in some)
+            f, t = self.r.choice(fields)
+            low = name.lower()
+            out.append(f"fn read_{low}(n: Int, e: {name}, d: {name}) -> Str {{\n    if n <= 0 {{ {text} + \"|{{d.{f}}}\" }} else {{ read_{low}(n - 1, d, e) + \"{{e.{f}}}\" }}\n}}\n")
+            out.append(f"fn store_{low}(mut xs: List[{name}], e: {name}, n: Int) {{\n    if n > 0 {{\n        store_{low}(mut xs, e, n - 1)\n    }} else if xs.len() < 14 {{\n        xs.push(e)\n    }} else {{\n        xs[n + 1] = e\n    }}\n}}\n")
+            out.append(f"fn spoil_{low}(mut xs: List[{name}], e: {name}, n: Int) -> Str {{\n    if n > 0 {{\n        xs[xs.len() - 1] = xs[0]\n        xs[0].{f} = {t[1](self.r)}\n        return spoil_{low}(mut xs, e, n - 1)\n    }}\n    xs.clear()\n    for i in 0..5 {{\n        xs.push({self.lit((name, fields))})\n    }}\n    {text}\n}}\n")
         return "\n".join(out)
 
     def program(self):
@@ -124,7 +132,7 @@ class Gen:
             x = r.choice(L)
             y = r.choice(L)
             name, fields = st
-            op = r.randint(0, 39)
+            op = r.randint(0, 45)
             P, Q = f"{n.lower()}p", f"{n.lower()}q"
             U, V, W = (f"{n.lower()}{x}" for x in 'uvw')
             k = r.randint(0, 7)
@@ -228,6 +236,20 @@ class Gen:
             elif op == 38:
                 f, t = r.choice(fields)
                 body.append(f"    if {W}.len() > 0 {{\n        {W}[{k} % {W}.len()].{r.choice(['1 = false', '1 = true', '0 = ' + self.lit(st), '2 = ' + self.lit(st), '0.' + f + ' = ' + t[1](r), '2.' + f + ' = ' + t[1](r)])}\n    }}")
+            elif op == 40:
+                body.append(f"    if {x}.len() > 0 and {y}.len() > 0 {{\n        print(\"rd \" + read_{n.lower()}({r.randint(0, 3)}, {x}[{k} % {x}.len()], {y}[{y}.len() - 1]))\n    }}")
+            elif op == 41:
+                body.append(f"    if {x}.len() > 0 {{\n        store_{n.lower()}(mut {y}, {x}[{k} % {x}.len()], {r.randint(0, 2)})\n        store_{n.lower()}(mut {x}, {x}[0], 1)\n    }}")
+            elif op == 42:
+                body.append(f"    if {x}.len() > 0 {{\n        var s{step} = {x}\n        print(\"sp \" + spoil_{n.lower()}(mut s{step}, s{step}[{k} % s{step}.len()], {r.randint(0, 2)}))\n        {y} = s{step}\n    }}")
+            elif op == 43:
+                # an element that moves in its list
+                body.append(f"    if {x}.len() > 0 {{\n        let e{step} = {x}.remove({k} % {x}.len())\n        {x}.insert({r.randint(0, 7)} % ({x}.len() + 1), e{step})\n    }}")
+            elif op == 44:
+                body.append(f"    if {x}.len() > 0 {{\n        {x}.insert({k} % ({x}.len() + 1), {x}[{r.randint(0, 7)} % {x}.len()])\n        {y} = {x}\n        if {x}.len() > 9 {{\n            let e{step} = {x}.remove(1)\n            {x} = [e{step}]\n        }}\n    }}")
+            elif op == 45:
+                # two elements change places, each time round in a list of its own or a shared one
+                body.append(f"    var o{step} = {x}\n    for i in 0..{x}.len() / 2 {{\n        let t = {x}[i]\n        {x}[i] = {x}[{x}.len() - 1 - i]\n        {x}[{x}.len() - 1 - i] = t\n    }}\n    {y} = o{step}")
             elif op == 39:
                 # an element taken out of which only the scalar part is used, a slice and a literal of a list
                 body.append(f"    if {U}.len() > 1 {{\n        let g{step} = {U}.remove({k} % {U}.len())\n        print(\"g {{g{step}.1}}\")\n    }}\n    if {V}.len() > 2 {{\n        {V} = {V}[1..{V}.len()]\n        {V}.reverse()\n    }}\n    let o{step} = [({self.lit(st)}, {step})]\n    print(\"o {{o{step}[0].1}} {{o{step}[0].0.{fields[-1][0]}}}\")")

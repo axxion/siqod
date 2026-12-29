@@ -9,7 +9,7 @@ use common::{root, scratch, siq, siq_in, siq_in_env};
 use std::ffi::OsStr;
 use std::process::Command;
 
-const ALL_PASSES: [&str; 43] = [
+const ALL_PASSES: [&str; 45] = [
     "fuse",
     "inline",
     "specialize",
@@ -37,6 +37,8 @@ const ALL_PASSES: [&str; 43] = [
     "elemfld",
     "nested_sets",
     "flat_pops",
+    "flat_swaps",
+    "row_args",
     "flatrows",
     "elem_cse",
     "cell_fwd",

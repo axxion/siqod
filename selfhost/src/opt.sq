@@ -21,6 +21,7 @@ use pkg.interp
 use pkg.optdbg
 use pkg.opt_clone
 use pkg.opt_flat
+use pkg.opt_row
 use pkg.opt_gvn
 use pkg.opt_iv
 use pkg.opt_sum
@@ -113,6 +114,8 @@ pub const SIM=1<<53
 pub const FLAT_TUPLES=1<<31
 // Deliberate wrong-build mutant for `opt_flat.flat_tuples` (SP.3 M2, refused unless `SIQ_ALLOW_VEC_MUTANT=1`).
 pub const FTMUT=1<<32
+// Deliberate wrong-build mutant for `opt_row.row_args` (the fields of a struct are passed in the wrong order), refused unless `SIQ_ALLOW_VEC_MUTANT=1`.
+pub const ROWMUT=1<<37
 // SP.5 (Lane L5): self tail-call to loop (`tail`, `SIQ_TAIL=1`) and IV/range analysis (`iv`, `SIQ_IV=1`), off by default, plus deliberate mutants (`tailmut`, `ivmut`) for the test suite.
 pub const TAIL=1<<33
 pub const IV=1<<34
@@ -164,6 +167,8 @@ mask=mask|FLAT
 mask=mask|FLAT_TUPLES
 }else if name=="ftmut"{
 mask=mask|FTMUT
+}else if name=="rowmut"{
+mask=mask|ROWMUT
 }else if name=="nofuse"{
 mask=mask|NOFUSE
 }else if name=="nounroll"{
@@ -259,7 +264,7 @@ out
 }
 /// `run`; with `VERIFY` among the passes, what `verify.check` finds after each pass is added to `found`.
 pub fn run_checked(own funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str],session:optdbg.Session)->List[sir.Func]{
-let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL|NOGUARD|VEC|NOVEC|VMUT_TAIL|VMUT_LEN|PMUT_LEN|PMUT_CONS|TMUT|SIZE|VECX|VMUT_UNROLL|VMUT_TREE|FLAT_TUPLES|FTMUT|TAIL|IV|TAILMUT|IVMUT|GVN|GVNMUT|ARM|SUMS)
+let passes=passes0&(VERIFY-1|WASM|FLAT|NOFUSE|NOUNROLL|NOGUARD|VEC|NOVEC|VMUT_TAIL|VMUT_LEN|PMUT_LEN|PMUT_CONS|TMUT|SIZE|VECX|VMUT_UNROLL|VMUT_TREE|FLAT_TUPLES|FTMUT|ROWMUT|TAIL|IV|TAILMUT|IVMUT|GVN|GVNMUT|ARM|SUMS)
 let checking=passes0&VERIFY!=0
 if passes&(VERIFY-1|TAIL|IV|GVN)==0{
 return funcs
@@ -420,6 +425,23 @@ optdbg.note_change(mut dbg,"fold_pure_calls",cur[fi].name,bi,ai,bb,ab)
 }
 }
 record(mut info,fi,cur[fi])
+}
+// A struct that a function only reads goes to it by its fields (before the parameters that are not used are taken out).
+if passes&FLAT!=0 and passes&FOLD!=0 and passes&SROA!=0 and optdbg.allow(mut dbg,"row_args","<module>"){
+let rows=opt_row.row_args(mut cur,cx,passes&ROWMUT!=0)
+if dbg.stats and not rows.is_empty(){
+optdbg.bump(mut dbg,"pass:row_args")
+}
+if checking and not rows.is_empty(){
+for p in verify.check(cur,cx,verify.PLAIN){
+found.push("after row_args: {p}")
+}
+}
+for fi in rows{
+var f=cur[fi]
+optimize_with_dbg(mut f,cx,passes,if checking{some(cur)}else{none},mut found,mut dbg)
+cur.set(fi,f)
+}
 }
 if passes&FOLD!=0 and optdbg.allow(mut dbg,"clone_args","<module>"){
 let emod=opt_clone.elim_const_and_dead(mut cur,roots)
@@ -1256,6 +1278,18 @@ optdbg.bump(mut dbg,"pass:flat_pops")
 if dbg.trace{optdbg.note_change(mut dbg,"flat_pops",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
 if not broken{
 broken=check_pass(mut found,chk,f,cx,"flat_pops")
+}
+}
+}
+if optdbg.allow(mut dbg,"flat_swaps",f.name){
+let bi=if dbg.trace{optdbg.func_insts(f)}else{0}
+let bb=if dbg.trace{f.blocks.len()}else{0}
+if flat_swaps(mut f,cx){
+changed=true
+optdbg.bump(mut dbg,"pass:flat_swaps")
+if dbg.trace{optdbg.note_change(mut dbg,"flat_swaps",f.name,bi,optdbg.func_insts(f),bb,f.blocks.len())}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"flat_swaps")
 }
 }
 }
@@ -4531,7 +4565,7 @@ DInst(IStruct(_,_))=>{
 if cx.flat_words(f.ty(v))>0 and not(k+1<insts.len()and insts[k+1]==user_val[v]){
 match f.values[user_val[v]].def{
 DInst(IBuiltin(n2,xs))=>{
-if(n2=="List.push"and xs.len()==2 and xs[1]==v)or(n2=="List.set"and xs.len()==3 and xs[2]==v){
+if(n2=="List.push"and xs.len()==2 and xs[1]==v)or((n2=="List.set"or n2=="List.insert_at")and xs.len()==3 and xs[2]==v){
 moves.push((v,b,user_val[v]))
 }
 }
@@ -4699,16 +4733,13 @@ none=>{}
 }
 false
 }
-// `--flat-lists` (9.20 S2e): `remove` of a flat list (`pop` of a list of structs, `clear`) makes a pair of the element, as an object, and the list; when the element is dropped or only read field by
-// field, it is read before the row goes (`index`, which `elemfld` makes field reads of) and the row goes by `List.drop_at`, which makes neither the pair nor the object. The read comes first, so the
-// trap of an index out of range is the same one; the list is read before it is given on (the optimizer works before the reference counts).
+// `--flat-lists` (9.20 S2e): `remove` of a flat list (`pop` of a list of structs, `clear`) makes a pair of the element, as an object, and the list. The element is read before the
+// row goes (`index`, which `elemfld` and `flatrows` make field reads of, and a struct where the element is used as a whole) and the row goes by `List.drop_at`, which makes neither the
+// pair nor an object. The read comes first, so the trap of an index out of range is the same one; the list is read before it is given on (the optimizer works before the reference
+// counts). `insert` gives a pair of `()` and the list: `List.insert_at` is the list alone.
 fn flat_pops(mut f:sir.Func,cx:tyctx.Cx)->Bool{
 let uses=use_counts(f)
 var gets:Map[Int,List[(Int,Int)]]=Map.new()
-var field_uses:List[Int]=[]
-for _v in 0..f.values.len(){
-field_uses.push(0)
-}
 for b in 0..f.blocks.len(){
 for v in f.blocks[b].insts{
 match f.values[v].def{
@@ -4721,7 +4752,6 @@ none=>{}
 cur.push((v,i))
 let _g=gets.insert(x,cur)
 }
-DInst(IField(x,_))=>field_uses[x]=field_uses[x]+1
 _=>{}
 }
 }
@@ -4733,9 +4763,12 @@ for k in 0..insts.len(){
 let v=insts[k]
 var xs=0
 var at=0
+var put=-1
 match f.values[v].def{
 DInst(IBuiltin(name,args))=>{
-if name!="List.remove"or args.len()!=2{
+if name=="List.insert"and args.len()==3{
+put=args[2]
+}else if name!="List.remove"or args.len()!=2{
 continue
 }
 xs=args[0]
@@ -4759,6 +4792,10 @@ match gets.get(v){
 some(g)=>{
 for x in g{
 seen+=1
+// (A part taken twice: the next round finds the two gets joined.)
+if x.1==0 and e>=0 or x.1==1 and l>=0{
+ok=false
+}
 if x.1==0{
 e=x.0
 }else if x.1==1{
@@ -4771,15 +4808,21 @@ none=>ok=false
 if not ok or l<0 or seen!=uses[v]{
 continue
 }
-// The element: not used, or used by field reads only.
-if e>=0 and uses[e]!=field_uses[e]{
-continue
-}
 let eb=pos_block(f,e)
 let lb=pos_block(f,l)
 var keep:List[Int]=[]
 for w in f.blocks[b].insts{
 if w==v{
+if put>=0{
+// The first part of the pair of an `insert` is `()`.
+if e>=0{
+f.values[e].def=sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit))
+keep.push(e)
+}
+f.values[l].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.insert_at",[xs,at,put]))
+keep.push(l)
+continue
+}
 if e>=0 and uses[e]>0{
 f.values[e].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("index",[xs,at]))
 keep.push(e)
@@ -4803,6 +4846,87 @@ break
 }
 }
 changed
+}
+// `--flat-lists`, rows with texts: `let t=xs[i]; xs[i]=xs[j]; xs[j]=t` reads two elements and stores each in the other's place, so every text of both got a reference and gave
+// one up. `List.swap_rows` moves the rows. The reads become reads of the first field, which nothing uses and which keep the test of the index and its trap where they were;
+// the exchange is where the second store was. Both elements have no other use, the list between the two stores neither, all in one block.
+fn flat_swaps(mut f:sir.Func,cx:tyctx.Cx)->Bool{
+let uses=use_counts(f)
+var changed=false
+for b in 0..f.blocks.len(){
+let insts=f.blocks[b].insts
+for w in insts{
+// w: set(l, j, x); l: set(xs, i, y); x: index(xs, i); y: index(xs, j).
+let last=set_of(f,w)
+if last.0<0 or uses[last.0]!=1{
+continue
+}
+let first=set_of(f,last.0)
+let xs=first.0
+if xs<0 or not insts.contains(last.0){
+continue
+}
+let x=last.2
+let y=first.2
+if x==y or uses[x]!=1 or uses[y]!=1 or not insts.contains(x)or not insts.contains(y){
+continue
+}
+if not reads_row(f,x,xs,first.1)or not reads_row(f,y,xs,last.1){
+continue
+}
+var t0=types.Ty.TError
+match list_elem(f.ty(xs)){
+some(et)=>{
+if cx.flat_words(et)==0 or cx.str_row(et).1==0{
+continue
+}
+match et{
+TAdt(id,args)=>{
+match cx.adts[id].kind{
+StructKind(flds)=>t0=types.subst(flds[0].ty,cx.adts[id].generics,args)
+EnumKind(_)=>{}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+if t0==types.Ty.TError{
+continue
+}
+for r in[(x,first.1),(y,last.1)]{
+f.values[r.0].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.fld.0",[xs,r.1]))
+f.values[r.0].ty=t0
+}
+f.values[w].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("List.swap_rows",[xs,first.1,last.1]))
+let gone=last.0
+f.blocks[b].insts=insts.filter(|k|k!=gone)
+changed=true
+// The use counts and the block are those of before: the next round goes on.
+break
+}
+}
+changed
+}
+// The list, the index and the element of a `List.set`, or -1.
+fn set_of(f:sir.Func,v:Int)->(Int,Int,Int){
+match f.values[v].def{
+DInst(IBuiltin(name,xs))=>{
+if name=="List.set"and xs.len()==3{
+return(xs[0],xs[1],xs[2])
+}
+}
+_=>{}
+}
+(-1,-1,-1)
+}
+// `v` is the element `at` of the list `xs`.
+fn reads_row(f:sir.Func,v:Int,xs:Int,at:Int)->Bool{
+match f.values[v].def{
+DInst(IBuiltin(name,a))=>(name=="index"or name=="index_unchecked")and a==[xs,at]
+_=>false
+}
 }
 // The block whose instructions hold `v` (-1: none).
 fn pos_block(f:sir.Func,v:Int)->Int{
