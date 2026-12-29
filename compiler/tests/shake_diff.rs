@@ -155,3 +155,37 @@ fn the_shaken_library_runs_the_same_programs_on_the_interpreter() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(agreed >= 10, "only {agreed} programs ran both ways");
 }
+
+#[test]
+fn a_program_without_errors_is_checked_once_and_says_the_same_as_with_the_whole_library() {
+    // `siq check` links what the program names and what the checker asks for by a name of its own (`CHECK_ROOTS` in `stdlink.sq`). One that is missing there makes an error
+    // of a right program, which the check against the whole library then takes back: the answer is right and the time is twice what it was. The library is linked once, then.
+    let std_dir = common::root().join("compiler/std");
+    let mut bad = vec![];
+    let mut clean = 0;
+    for p in &programs() {
+        let check = |more: &[&str]| {
+            let mut c = Command::new(common::siq());
+            c.arg("check").arg(p).args(more).current_dir(common::root());
+            common::output_within(&mut c).unwrap()
+        };
+        let a = check(&["--json"]);
+        let b = check(&["--json", "--std", std_dir.to_str().unwrap()]);
+        let name = p.strip_prefix(common::root()).unwrap_or(p).display().to_string();
+        if (a.status.code(), &a.stdout) != (b.status.code(), &b.stdout) {
+            bad.push(format!("{name}: the findings differ"));
+        }
+        if !a.status.success() {
+            continue;
+        }
+        clean += 1;
+        let s = check(&["--stats"]);
+        let s = common::text(&s.stdout) + &common::text(&s.stderr);
+        let line = s.lines().find(|l| l.trim().starts_with("link library text")).unwrap_or_else(|| panic!("no row in\n{s}"));
+        if !line.contains(" 1 marks") {
+            bad.push(format!("{name}: {}", line.trim()));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert!(clean > 0);
+}
