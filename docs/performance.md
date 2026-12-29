@@ -3807,3 +3807,17 @@ Linux: Snapdragon 7c, WSL 2. macOS: Apple M1; with 20 connections (below the thr
 **Windows, measured only.** `WSAPoll`, the same program: 5,726, 482 and 79 round trips a second with 100, 1,000 and 3,000 connections on x86-64 (a machine with other work), 4,645, 260 and 37 on ARM64; with 10,000 the connections were not all made in a minute. It is linear in the sockets, 12 to 27 ms a turn at 3,000: a server with more than about 1,000 connections there needs completion ports.
 
 **Tests.** `task.rs`: the round trips beside 2,000 idle connections against those beside 100, on Linux and macOS, and the system calls of both Linux targets under `qemu -strace` (no `ppoll` over more sockets than the scheduler polls before it goes over to epoll). `net_many.sq`: thousands of sockets whose waits end with data, with the other end closed, with a close by another task, with a cancelled task and at a time limit, in rounds that use the numbers of the sockets again.
+
+## Memory freed by another thread
+
+A block went to the free list of the thread that freed it and stayed there, so a program in which one thread allocates and another frees grew with the work done, not with what was alive (`docs/design.md`, "Blocks across threads"). Most memory held, Apple M1:
+
+| program | before | after |
+|---|---:|---:|
+| one thread makes texts of 1,000 bytes, one drops them, at most 64 alive: 100,000 | 220 MB | 2.1 MB |
+| the same, 400,000 | 874 MB | 2.1 MB |
+| texts of 16,000 bytes, 100,000 | 1.67 GB | 2.3 MB |
+| the flow control test of the HTTP server, 1 thread | 64 to 66 MB | 64 MB |
+| the same, 8 threads | 123 to 144 MB | 66 to 68 MB |
+
+The price, programs that do nothing but allocate and free (medians of 11 interleaved runs): trees of small nodes +2.1 % on one thread and +1.7 % on eight, lists of short texts +2.7 % and +2.8 %, blocks of 20 KB -0.2 % and +0.1 %. A program without threads has the allocator it had before.

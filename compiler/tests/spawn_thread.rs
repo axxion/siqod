@@ -199,3 +199,22 @@ fn a_program_that_links_c_runs_par_map_on_several_threads() {
     assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, "true\n15\n790\n", ""));
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
 }
+
+/// What one thread allocates and another frees is allocated again: three pairs of threads hand 30,000 byte strings (170 MB) over with at most 32 a pair alive. The blocks freed stayed on the list of
+/// the thread that freed them, for ever, and the program held all of it.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn blocks_freed_by_another_thread_are_used_again() {
+    use std::io::{BufRead, BufReader};
+    let exe = native("handed_over", &source("handed_over"));
+    let mut child = Command::new(&exe).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let peak = common::memory_kb(child.id());
+    drop(child.stdin.take());
+    let status = child.wait().unwrap();
+    assert_eq!((line.trim(), status.code()), ("30000 made, 0 wrong", Some(0)));
+    eprintln!("peak memory {peak} KiB");
+    assert!(peak < 48 * 1024, "the program used {peak} KiB");
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}

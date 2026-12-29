@@ -104,8 +104,10 @@ pub const B_RESULT=136
 pub const B_RESULT_F=144
 pub const B_HANDLE=152
 pub const B_ALT=160
-// Windows: the blocks are this far apart (a power of two so `threads.sq` shifts by 9).
-pub const BLOCK=512
+// The spare free lists of a thread that is not the main one, a word a class (`pool_spare`): past the words that the code generator keeps in a block.
+const B_SPARE=512
+// Windows: the blocks are this far apart (a power of two so `threads.sq` shifts by 10).
+pub const BLOCK=1024
 // Linux and macOS: a thread's slot is `SLOT` bytes, aligned to it: the block at the bottom, `GUARD` bytes
 // that fault below the stack, which fills the rest (`STACK_LOW` to `SLOT`). At most `MAX_THREADS` threads
 // run besides the main one.
@@ -128,6 +130,8 @@ pub heap_pad:Int
 pub contain:Int
 // 9.20 S1e: where the data holds the cache of freed large blocks (`LC_BYTES` bytes, see `lc_lock`), or -1 (no cache: every target but x86-64 Windows and Linux).
 pub lcache:Int
+// Where the data holds the pool of free lists that the threads share (`POOL_BYTES` bytes, see `pool_take`), or -1 (a program without threads).
+pub pool:Int
 // 5.12w1 (a shared library): the data offset of the word that heads the chain of the allocator's chunks (the first word of a chunk is the one before it, blocks start 16 bytes in)
 // so that unloading gives them back, or -1 for a program. The two words after it are zero: the initial stack of a library that has no arguments and no environment.
 pub lib:Int
@@ -387,6 +391,122 @@ lc_unlock(mut a,at,threads)
 a.test_rr(B64,R10,R10)
 a.jcc(x64.CC_E,kept)
 a.bind(out)
+}
+// The free lists of a program with threads. A block goes to the list of the thread that frees it, so where one thread allocates and another frees (a producer and its consumer, a request
+// read on one thread and answered on the next) the one would map fresh chunks for ever and the other gather the freed blocks: with 64 blocks alive, 800,000 texts of 1,000 bytes took 1.7 GB.
+// So a list is bounded, in the way of the magazines of Bonwick and Adams: `limit` blocks (64 KiB of them, at least 2). A thread has two lists a class, the one it works on and a full or empty spare
+// (so that a program that goes to and fro over the bound takes no lock); a third full list goes to the pool, one lock and a stack of lists a class, and a thread whose two lists are empty takes one from there
+// before it cuts a chunk. The first word of a block, its class while it is in use (`alloc` writes it), holds in a list how many blocks the list has room for on top of this one, so `alloc` is as it was; in the
+// first block of a list in the pool it is the next list. Data at `at`: the lock, the stacks, the spares of the main thread.
+pub const POOL_BYTES=216
+const POOL_LISTS=8
+const POOL_SPARE=112
+// `limit` for blocks of 16 bytes; half as many for each class up.
+const POOL_LIMIT=4096
+// r11 = the address of the spare list of class rcx of the thread whose block is r8.
+fn pool_spare(mut a:x64.Asm,at:Int){
+let other=a.new_label()
+let have=a.new_label()
+a.lea(R11,x64.mem_data(0))
+a.alu_rr(x64.ALU_CMP,B64,R8,R11)
+a.jcc(x64.CC_NE,other)
+a.lea(R11,x64.mem_data(at+POOL_SPARE))
+a.jmp(have)
+a.bind(other)
+a.lea(R11,x64.mem_base(R8,B_SPARE))
+a.bind(have)
+a.lea(R11,x64.mem_indexed(R11,RCX,8,0))
+}
+// Takes the lock of the pool: spin on `xchg`. Clobbers r11.
+fn pool_lock(mut a:x64.Asm,at:Int){
+let top=a.new_label()
+let got=a.new_label()
+a.bind(top)
+a.mov_ri(R11,1)
+a.xchg(x64.mem_data(at),R11)
+a.test_rr(B64,R11,R11)
+a.jcc(x64.CC_E,got)
+a.plain("pause")
+a.jmp(top)
+a.bind(got)
+}
+// Clobbers r11.
+fn pool_unlock(mut a:x64.Asm,at:Int){
+a.mov_ri(R11,0)
+a.store_release(x64.mem_data(at),R11)
+}
+// `alloc`, the list of class rcx of the thread's block r8 is empty: rax = another one, not empty, and on at `pop`; or on at `bump`. Clobbers rax, r9, r10 and r11.
+fn pool_take(mut a:x64.Asm,at:Int,pop:Int,bump:Int){
+let shared=a.new_label()
+let nothing=a.new_label()
+pool_spare(mut a,at)
+a.load(B64,RAX,x64.mem_base(R11,0))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,shared)
+a.store_imm(B64,x64.mem_base(R11,0),0)
+a.jmp(pop)
+a.bind(shared)
+// (looked at without the lock first: a program that only allocates takes it never)
+a.lea(R9,x64.mem_data(at+POOL_LISTS))
+a.load(B64,RAX,x64.mem_indexed(R9,RCX,8,0))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,bump)
+pool_lock(mut a,at)
+a.load(B64,RAX,x64.mem_indexed(R9,RCX,8,0))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,nothing)
+a.load(B64,R10,x64.mem_base(RAX,0))
+a.store(B64,x64.mem_indexed(R9,RCX,8,0),R10)
+pool_unlock(mut a,at)
+a.jmp(pop)
+a.bind(nothing)
+pool_unlock(mut a,at)
+a.jmp(bump)
+}
+// `free`: puts the block rax of class rcx on the list of the thread's block r8, and returns. Clobbers r9, r10 and r11.
+fn pool_put(mut a:x64.Asm,at:Int){
+let first=a.new_label()
+let full=a.new_label()
+let put=a.new_label()
+a.load(B64,R9,x64.mem_indexed(R8,RCX,8,B_LISTS))
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_E,first)
+a.load(B64,R10,x64.mem_base(R9,0))
+a.test_rr(B64,R10,R10)
+a.jcc(x64.CC_E,full)
+a.alu_ri(x64.ALU_SUB,B64,R10,1)
+a.bind(put)
+a.store(B64,x64.mem_base(RAX,8),R9)
+a.store(B64,x64.mem_base(RAX,0),R10)
+a.store(B64,x64.mem_indexed(R8,RCX,8,B_LISTS),RAX)
+bump_block_live(mut a,-1)
+a.ret()
+// The block starts a list.
+a.bind(first)
+a.mov_ri(R10,POOL_LIMIT)
+a.shift_cl(x64.SH_SHR,B64,R10)
+a.alu_ri(x64.ALU_SUB,B64,R10,1)
+a.alu_ri(x64.ALU_CMP,B64,R10,1)
+a.jcc(x64.CC_GE,put)
+a.mov_ri(R10,1)
+a.jmp(put)
+// The list is full: it becomes the spare, and the spare of before, a full one, goes to the pool.
+a.bind(full)
+let keep=a.new_label()
+pool_spare(mut a,at)
+a.load(B64,R10,x64.mem_base(R11,0))
+a.store(B64,x64.mem_base(R11,0),R9)
+a.test_rr(B64,R10,R10)
+a.jcc(x64.CC_E,keep)
+a.lea(R9,x64.mem_data(at+POOL_LISTS))
+pool_lock(mut a,at)
+a.load(B64,R11,x64.mem_indexed(R9,RCX,8,0))
+a.store(B64,x64.mem_base(R10,0),R11)
+a.store(B64,x64.mem_indexed(R9,RCX,8,0),R10)
+pool_unlock(mut a,at)
+a.bind(keep)
+a.mov_ri(R9,0)
+a.jmp(first)
 }
 // Runtime entry points the generated code calls.
 pub struct Runtime{
@@ -4925,7 +5045,7 @@ emit_linux_shim(mut a)
 }else{
 emit_x64_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census,opts.prof_at,opts.sim)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.pool,opts.lib,true,opts.census,opts.prof_at,opts.sim)
 entry
 }
 // Emit the Linux entry point and runtime routines; returns the entry label.
@@ -5125,7 +5245,7 @@ a.jmp(crash)
 if a.arm or a.rv{
 emit_linux_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,true,opts.census,opts.prof_at,opts.sim)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.pool,opts.lib,true,opts.census,opts.prof_at,opts.sim)
 entry
 }
 // x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
@@ -5320,7 +5440,7 @@ a.ret()
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
 // With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
 // status) instead of the process.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,lib:Int,count_heap:Bool,census:Int,prof_at:Int,sim:Bool){
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int,heap_pad:Int,contain:Int,lcache:Int,pool:Int,lib:Int,count_heap:Bool,census:Int,prof_at:Int,sim:Bool){
 // A library leaves a failed write alone (a host decides what its handles are), an app writes to the system log.
 let checked=lib<0 and log<0
 let failed=if checked{str_label(mut a,mut strings,STDOUT_FAILED)}else{-1}
@@ -5479,10 +5599,17 @@ a.bind(found)
 thread_block(mut a,threads,false)
 a.load(B64,RAX,x64.mem_indexed(R8,RCX,8,B_LISTS))
 a.test_rr(B64,RAX,RAX)
-a.jcc(x64.CC_E,bump)
+let empty=if pool>=0{a.new_label()}else{bump}
+let pop=a.new_label()
+a.jcc(x64.CC_E,empty)
+a.bind(pop)
 a.load(B64,R9,x64.mem_base(RAX,8))
 a.store(B64,x64.mem_indexed(R8,RCX,8,B_LISTS),R9)
 a.jmp(have)
+if pool>=0{
+a.bind(empty)
+pool_take(mut a,pool,pop,bump)
+}
 a.bind(bump)
 let refill=a.new_label()
 a.load(B64,RAX,x64.mem_base(R8,B_CHUNK_PTR))
@@ -5597,11 +5724,15 @@ a.load(B64,RCX,x64.mem_base(RAX,0))
 a.alu_ri(x64.ALU_CMP,B64,RCX,LARGE)
 a.jcc(x64.CC_E,free_large)
 thread_block(mut a,threads,false)
+if pool>=0{
+pool_put(mut a,pool)
+}else{
 a.load(B64,R9,x64.mem_indexed(R8,RCX,8,B_LISTS))
 a.store(B64,x64.mem_base(RAX,8),R9)
 a.store(B64,x64.mem_indexed(R8,RCX,8,B_LISTS),RAX)
 bump_block_live(mut a,-1)
 a.ret()
+}
 a.bind(free_large)
 a.load(B64,RSI,x64.mem_base(RAX,8))
 let unmap=a.new_label()
@@ -5771,11 +5902,14 @@ a.alu_ri(x64.ALU_ADD,B64,RSP,24)
 a.ret()
 a.bind(undo)
 a.load(B64,RDI,x64.mem_base(RSP,16))
+// Its class, read while the block is in use: a free one has something else there (`pool_put`).
+a.load(B64,RAX,x64.mem_base(RDI,-16))
+a.store(B64,x64.mem_base(RSP,8),RAX)
 a.call(rt.free)
 thread_block(mut a,threads,windows)
 a.load(B64,RAX,x64.mem_base(RSP,16))
 a.alu_ri(x64.ALU_SUB,B64,RAX,16)
-a.load(B64,RCX,x64.mem_base(RAX,0))
+a.load(B64,RCX,x64.mem_base(RSP,8))
 a.load(B64,R9,x64.mem_base(RAX,8))
 a.store(B64,x64.mem_indexed(R8,RCX,8,B_LISTS),R9)
 a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
@@ -7077,7 +7211,7 @@ if app>=0{
 emit_ios_log(mut a,log,quit,app,formats[0],formats[1])
 }
 // The shim counts the bytes of `mmap`, `munmap` and `mremap` against `HEAP_LIMIT` itself.
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.lib,false,opts.census,opts.prof_at,opts.sim)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at,opts.heap_pad,opts.contain,opts.lcache,opts.pool,opts.lib,false,opts.census,opts.prof_at,opts.sim)
 entry
 }
 // macOS: `r` bytes fewer taken from the system (atomically when threads run). Clobbers `t`.
@@ -8964,10 +9098,17 @@ a.bind(found)
 thread_block(mut a,opts.threads,true)
 a.load(B64,RAX,x64.mem_indexed(R8,RCX,8,B_LISTS))
 a.test_rr(B64,RAX,RAX)
-a.jcc(x64.CC_E,bump)
+let empty=if opts.pool>=0{a.new_label()}else{bump}
+let pop=a.new_label()
+a.jcc(x64.CC_E,empty)
+a.bind(pop)
 a.load(B64,R9,x64.mem_base(RAX,8))
 a.store(B64,x64.mem_indexed(R8,RCX,8,B_LISTS),R9)
 a.jmp(have)
+if opts.pool>=0{
+a.bind(empty)
+pool_take(mut a,opts.pool,pop,bump)
+}
 a.bind(bump)
 let refill=a.new_label()
 a.load(B64,RAX,x64.mem_base(R8,B_CHUNK_PTR))
@@ -9072,11 +9213,15 @@ a.load(B64,RCX,x64.mem_base(RAX,0))
 a.alu_ri(x64.ALU_CMP,B64,RCX,LARGE)
 a.jcc(x64.CC_E,free_large)
 thread_block(mut a,opts.threads,true)
+if opts.pool>=0{
+pool_put(mut a,opts.pool)
+}else{
 a.load(B64,R9,x64.mem_indexed(R8,RCX,8,B_LISTS))
 a.store(B64,x64.mem_base(RAX,8),R9)
 a.store(B64,x64.mem_indexed(R8,RCX,8,B_LISTS),RAX)
 bump_block_live(mut a,-1)
 a.ret()
+}
 a.bind(free_large)
 a.load(B64,R9,x64.mem_base(RAX,8))
 a.unary(x64.UN_NEG,B64,R9)
