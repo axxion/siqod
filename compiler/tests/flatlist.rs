@@ -432,6 +432,19 @@ fn room_before_a_loop_lowers_the_most_memory_and_is_given_back() {
     assert!(ends[0] == ends[1] && ends[0].contains("index"), "{ends:?}");
 }
 
+/// 9.20 S2j: 2,000 lists of 130 rows (4 KiB and a little) that are all held fit under 36 MiB: their blocks are 8 KiB, not 16.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn many_lists_that_are_held_take_the_next_block_only() {
+    let src = "struct P {\n    a: Int\n    b: Int\n    c: Int\n    d: Int\n}\n\nfn main() {\n    var ls: List[List[P]] = []\n    for k in 0..2000 {\n        ls.push([])\n    }\n    for i in 0..260000 {\n        ls[i % 2000].push(P { a: i, b: i, c: i, d: 1 })\n    }\n    print(\"{ls.map(|l| l.len() + l[129].a).sum()}\")\n}\n";
+    let dir = common::scratch("flat_held");
+    std::fs::write(dir.join("p.sq"), src).unwrap();
+    let o = common::siq_in_env(&dir, &["build", "p.sq", "--flat-lists=scalars", "-o", "p.exe"], "SIQ_HEAP_LIMIT", "37748736".as_ref());
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let out = common::run_exe_env(&dir.join("p.exe"), &[], &[]);
+    assert_eq!((out.status.code(), lf(&String::from_utf8_lossy(&out.stdout))), (Some(0), "518259000\n".to_string()), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// Every edit of `flat_mutants.py` still matches the sources in one place (nothing is built here).
 #[test]
 fn the_mutants_of_the_flat_lists_still_match_the_sources() {

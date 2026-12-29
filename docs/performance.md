@@ -1950,14 +1950,47 @@ The std.ui frame of `demos/editor` (`siq bench`, allocations per run of one fram
 | a kept `zip` | 0.78 | 0.73 |
 | `map` to a new struct | 0.55 | |
 | `nbody`, `List[(Int, Int)]`, a sieve on `List[Bool]`, reads of `Map[Int, S]` | 0.93 to 0.99 | |
-| the best element in an `Opt` | **2.50** | 1.08 |
-| update of `Map[Int, S]` | 1.06 | 0.77 |
-| group into `Map[Int, List[S]]` | 1.24 (42 against 27 MB) | 0.80 (42 against 27 MB) |
-| `filter` that keeps nearly every row | 1.64 | 1.50 (0.77 over 200 passes, which keep fewer rows) |
-| elements into one of two lists | 3.62 | **3.00** |
-| make and sort 100,000 rows of eight fields | 1.90 (29 against 19 MB) | **2.16** |
-| an element given to a function that is not inlined | 2.08 | **2.26** |
-| `remove` and `insert` in the middle of 1,000 rows | **2.05** | **1.49** over 2 million moves |
+| the best element in an `Opt` | 0.91 | 0.91 | 7 / 15 / 15 | 0.76 | 0.91 | 9 / 19 / 17 |
+| an element given to a function that is not inlined | 0.91 | 0.92 | 7 / 15 / 15 | 0.86 | 0.85 | 9 / 19 / 17 |
+| the same, a function that calls itself | 0.86 | 0.87 | 7 / 15 / 15 | 0.80 | 0.81 | 9 / 19 / 17 |
+| `clear` | 0.69 | 0.70 | 3 / 5 / 5 | 0.66 | 0.67 | 5 / 7 / 7 |
+| `xs + ys` | 0.46 | 0.47 | 26 / 32 / 32 | 0.35 | 0.34 | 28 / 36 / 34 |
+| copy of a shared list, then one change | 0.23 | 0.23 | 13 / 16 / 16 | 0.27 | 0.21 | 15 / 21 / 18 |
+| `for (i,x) in xs.enumerate()` | 1.00 | 0.99 | 7 / 15 / 15 | 0.67 | 0.73 | 9 / 19 / 17 |
+| a kept `enumerate` | 0.21 | 0.22 | 15 / 29 / 29 | 0.21 | 0.21 | 17 / 33 / 31 |
+| `enumerate().map(..).sum()` | 0.61 | 0.61 | 9 / 16 / 16 | 0.45 | 0.44 | 11 / 21 / 18 |
+| `filter`, 300,000 rows | 0.48 | 0.52 | 19 / 24 / 24 | 0.36 | 0.42 | 22 / 30 / 26 |
+| `filter` that keeps nearly every row | 0.58 | 0.60 | 13 / 16 / 16 | 0.45 | 0.54 | 15 / 21 / 18 |
+| group into `Map[Int, List[S]]` | 0.94 | 0.94 | 18 / 21 / 21 | 0.95 | 0.96 | 20 / 24 / 22 |
+| growing one list of 8 million rows | 0.31 | 0.36 | 245 / 551 / 551 | 0.27 | 0.30 | 247 / 565 / 552 |
+| 20 million rows | 0.27 | 0.36 | 612 / 1375 / 1375 | 0.26 | 0.30 | 613 / 1389 / 1376 |
+| 1,000 results of a `filter` that keeps 1 in 200, all held | 0.83 | 0.82 | **20** / 16 / 12 | 0.99 | 1.02 | **22** / 16 / 14 |
+| `map` to a new struct | 0.29 | 0.30 | 13 / 29 / 29 | 0.19 | 0.20 | 15 / 34 / 31 |
+| update of `Map[Int, S]` | 0.85 | 0.85 | 1 / 1 / 1 | 0.81 | 0.99 | 3 / 3 / 3 |
+| `remove` and `insert` in the middle of 1,000 rows | 0.92 | 0.93 | 1 / 1 / 1 | **1.51** | 0.84 | 3 / 3 / 3 |
+| `nbody` | 0.92 | 0.92 | 1 / 1 / 1 | 0.95 | 0.93 | 3 / 3 / 3 |
+| `particles` | 0.85 | 0.86 | 32 / 70 / 70 | 0.70 | 0.67 | 34 / 80 / 72 |
+| `pop` until empty, push again | 0.67 | 0.67 | 4 / 8 / 8 | 0.56 | 0.54 | 6 / 11 / 10 |
+| `rows` | 0.68 | 0.69 | 55 / 85 / 85 | 0.57 | 0.61 | 57 / 96 / 87 |
+| `sort_by` on two fields | 0.62 | 0.63 | 16 / 18 / 18 | 0.42 | 0.37 | 19 / 22 / 20 |
+| make and sort 100,000 rows of eight fields | 0.52 | 0.53 | 9 / 16 / 16 | 0.25 | 0.31 | 11 / 19 / 18 |
+| `sort_structs` | 0.48 | 0.49 | 16 / 43 / 43 | 0.47 | 0.43 | 19 / 50 / 45 |
+| elements into one of two lists | 0.49 | 0.49 | 16 / 17 / 17 | 0.45 | 0.38 | 18 / 21 / 19 |
+| swap of two elements | 0.65 | 0.65 | 4 / 8 / 8 | 0.81 | 0.85 | 6 / 11 / 10 |
+| `for (a,b) in xs.zip(ys)` | 0.89 | 0.90 | 13 / 29 / 29 | 0.34 | 0.35 | 15 / 33 / 31 |
+| a kept `zip` | 0.38 | 0.38 | 26 / 42 / 42 | 0.32 | 0.33 | 28 / 47 / 44 |
+| `map` of a kept `zip` | 0.31 | 0.31 | 27 / 44 / 44 | 0.24 | 0.27 | 29 / 48 / 46 |
+| `zip(..).map(..).sum()` | 0.39 | 0.39 | 15 / 30 / 30 | 0.29 | 0.32 | 17 / 34 / 32 |
+| 2,000 lists of 20 rows with four fields, all held | 0.91 | 0.93 | 5 / 5 / 5 | 0.80 | 0.83 | 7 / 7 / 7 |
+| the same, 130 rows | 0.80 | 0.80 | 32 / 32 / 32 | 0.43 | 0.46 | 34 / 34 / 34 |
+| the same, 300 rows | 0.78 | 0.77 | 63 / 69 / 69 | 0.51 | 0.59 | 57 / 68 / 68 |
+| the same, 600 rows | 0.90 | 0.89 | 126 / 137 / 137 | 0.53 | 0.58 | 104 / 124 / 124 |
+| the same, 1,100 rows | 0.89 | 0.88 | 157 / 230 / 230 | 0.56 | 0.54 | 136 / 216 / 216 |
+| the same, 140 rows with two fields | 0.66 | 0.67 | 16 / 34 / 34 | 0.33 | 0.38 | 19 / 36 / 36 |
+| the same, 70 rows with eight fields | 0.96 | 0.96 | **32** / 26 / 26 | 0.71 | 0.70 | **34** / 28 / 28 |
+| 40 lists of the same 50,000 elements, two fields | 0.96 | 0.96 | **32** / 20 / 20 | 1.01 | 1.03 | **36** / 25 / 24 |
+| the same, four fields | 1.00 | 1.01 | **64** / 20 / 20 | **1.39** | **1.41** | **67** / 25 / 24 |
+| the same, eight fields | **1.07** | **1.08** | **127** / 24 / 23 | **1.91** | **1.88** | **129** / 28 / 27 |
 
 The log program of one million lines (`List` of a struct with two `Str` fields) uses 345 MB in either layout and the time differs by less than a tenth: a struct with a `Str` is not flat. `List[Bool]` and lists of small integers are not packed by this layout.
 
@@ -2087,9 +2120,9 @@ Room is no part of what a list is, and every push tests it as before, so a wrong
 
 It is on in a build with rows and off in one with boxed elements, whose images are the same as before; `SIQ_ROOM=1` gives it to a boxed build, `SIQ_ROOM=0` takes it from one with rows.
 
-**Blocks that are full (`runtime.double_rows`, rows only).** A power of two of rows and the two headers, 40 bytes, are just more than a size class, so up to 64 KiB half of each block was never used. A list takes what fits in its block now, and goes from 4 KiB to 16 and to 64 at once: a hundred groups that grew side by side left as much behind in small blocks as they held.
+**Blocks that are full (`runtime.double_rows`, rows only).** A power of two of rows and the two headers, 40 bytes, are just more than a size class, so up to 64 KiB half of each block was never used. A list takes what fits in its block now, and goes from 16 KiB to 64 at once: a hundred groups that grew side by side left as much behind in small blocks as they held. (The first version, `3d9f59344`, went from 4 KiB to 16 at once too. A page of the M1 is 16 KiB, so 2,000 lists of 130 rows with four fields that are all held took 1.47 times boxed there, and 70 rows with eight fields 1.84 times.)
 
-**Measured.** Scalar rows (`--flat-lists=scalars`) against boxed elements; "with room" is the boxed build with `SIQ_ROOM=1`. Cycles of the process, minima of 7 (M1) and 9 (Windows x86-64) interleaved runs. Two copies of the boxed program differ by 0.007 in the median on the M1 (at most 0.10), and by 0.04 on x86-64, which had other work (six programs by 0.1 to 0.29). Bold: over 1.05 in time or 1.07 in memory.
+**Measured.** Scalar rows (`--flat-lists=scalars`) against boxed elements; "with room" is the boxed build with `SIQ_ROOM=1`. Cycles of the process, minima of 7 (M1) and 9 (Windows x86-64) interleaved runs. Two copies of the boxed program differ by 0.004 in the median on the M1 (at most 0.07), and by 0.04 on x86-64, which had other work (ten programs by 0.1 to 0.24). Bold: over 1.05 in time or 1.07 in memory.
 
 | workload | M1: time to boxed | to boxed with room | MB: rows / boxed / boxed with room | x86-64: time to boxed | to boxed with room | MB: rows / boxed / boxed with room |
 |---|---:|---:|---:|---:|---:|---:|
@@ -2130,11 +2163,15 @@ It is on in a build with rows and off in one with boxed elements, whose images a
 
 `filter`, group, split and the 20 million rows, which were 1.3 to 1.6 times boxed or larger than before in S2h, are under boxed now, also under boxed with the room.
 
-**What misses, and stays.** *The same elements in many lists.* With boxed elements 40 lists of the same 50,000 structs hold one object for each struct and 40 pointers to it; with rows each list has its own copy. The memory is up to the number of words of the struct times boxed: 1.6, 3.1 and 5.4 for two, four and eight fields on the M1. With eight fields, reading all of them misses the caches more often: 1.08 on the M1 and 1.33 on x86-64. That is the layout and nothing that growth or room can change; the results of a `filter` that are all kept while their source is are the everyday case. A default needs an answer to it: accept it, a limit on the width of a row, or a way to ask for objects.
+**What misses, and stays.** *The same elements in many lists.* With boxed elements 40 lists of the same 50,000 structs hold one object for each struct and 40 pointers to it; with rows each list has its own copy. The memory is up to the number of words of the struct times boxed: 1.6, 3.1 and 5.4 for two, four and eight fields on the M1. Reading all of them misses the caches more often: 1.07 with eight fields on the M1, and on x86-64 1.09 to 1.39 with four and 1.33 to 1.95 with eight in runs under different load. That is the layout and nothing that growth or room can change; the results of a `filter` that are all kept while their source is are the everyday case. A default needs an answer to it: accept it, a limit on the width of a row, or a way to ask for objects.
 
-*`remove` and `insert` on x86-64* depend on where the code of the helpers comes to lie: with some lines more that never run, the boxed program takes between 1,780 and 3,209 million cycles, and the one with rows about 2,500 every time. The ratio is 0.77 to 1.41 for one and the same work, 0.92 on the M1. The two loops that move one word at a time in `list_insert` and `list_remove` are the likely cause (not measured alone); lists of rows have helpers of their own.
+*`remove` and `insert` on x86-64*: runs of one and the same work gave 0.77 to 1.51 times boxed with compilers that differ in helpers this program does not run; it is 0.92 on the M1. In the run of the table the boxed program with `SIQ_ROOM=1`, which gives room only to the list that is filled at the start, took 1.79 times the boxed one. Where the code comes to lie is the likely cause, and the two loops that move one word at a time in `list_insert` and `list_remove` the likely place; neither was measured alone, so it counts as a miss.
 
-**Tests.** `taken.sq` (lists of rows in the fields of a struct, taken out and put back under other names, also over a wait), `room.sq` and `a_loop_whose_rounds_are_counted_gets_room_for_its_list` (which loops get which kind), `room_before_a_loop_lowers_the_most_memory_and_is_given_back` (limits, `--check-leaks`, a loop with 2^63 rounds that ends in a trap), `flatops.py` with functions that fill lists in ten ways up to 9,000 times and builds of both layouts with the room, `progcheck.sq` with the passes `room` and `whole_rows` alone, and mutants of the room and of the trim in `flat_mutants.py`.
+*Many short lists of wide rows.* 2,000 lists of 70 rows with eight fields, all held, take 1.2 times boxed on both systems (32 and 34 MB against 26 and 28): 4.5 KB of rows in blocks of 8 KiB. Boxed elements waste less, because only the list of pointers has a block with room.
+
+**The limit of the heap.** The smallest `SIQ_HEAP_LIMIT` with which a program ends (MiB, x86-64, before the change from 4 to 16 KiB was taken back; boxed / boxed with room / rows without room / rows with room): split 18.6 / 17.9 / 19.0 / 18.0; `filter` of 300,000 rows 31.5 / 29.0 / 41.0 / 35.0; group 22.5 / 21.8 / 18.9 / 17.9; 1,000 held results 15.2 / 12.8 / 20.0 / 19.5; six tasks that each put 200,000 rows into two lists 20.4 / 20.5 / 22.1 / 16.0. The room does not raise it for rows; rows need more than boxed for `filter` and for the held results.
+
+**Tests.** `taken.sq` (lists of rows in the fields of a struct, taken out and put back under other names, also over a wait), `room.sq` and `a_loop_whose_rounds_are_counted_gets_room_for_its_list` (which loops get which kind), `room_before_a_loop_lowers_the_most_memory_and_is_given_back` (limits, `--check-leaks`, a loop with 2^63 rounds that ends in a trap), `flatops.py` with functions that fill lists in ten ways up to 9,000 times and builds of both layouts with the room, `progcheck.sq` with the passes `room` and `whole_rows` alone, and mutants of the room and of the trim in `flat_mutants.py`. The drawn programs of `progcheck.sq` do not notice two wrong rules (room for a list that is not empty, a whole row with its fields in another order); the goldens do. `many_lists_that_are_held_take_the_next_block_only` keeps the growth.
 
 ### 9.93 and 7.9d2: calls of known closures are direct, and library functions get a copy for the closure (2026-12-11)
 
