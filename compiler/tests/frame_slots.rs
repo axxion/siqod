@@ -53,8 +53,9 @@ fn the_call_limit_is_the_counters() {
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn frames_larger_than_the_guard_of_the_stack() {
+    // (every element another number: equal ones are computed once and the frame of an optimized build shrinks, which would test nothing)
     let arrays = |n: usize, len: usize, from: &str| -> String {
-        (0..n).map(|i| format!("    let a{i}: Array[Int, {len}] = [{}]\n", (0..len).map(|j| format!("{from}{}", (i * j) % 97)).collect::<Vec<_>>().join(", "))).collect()
+        (0..n).map(|i| format!("    let a{i}: Array[Int, {len}] = [{}]\n", (0..len).map(|j| format!("{from}{}", i * len + j)).collect::<Vec<_>>().join(", "))).collect()
     };
     let sum = |n: usize, at: &str| (0..n).map(|i| format!("a{i}[{at}]")).collect::<Vec<_>>().join(" + ");
     let wide = |n: usize, len: usize| format!("fn main() {{\n{}    print({})\n}}\n", arrays(n, len, ""), sum(n, "7"));
