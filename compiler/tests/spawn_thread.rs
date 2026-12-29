@@ -237,3 +237,14 @@ fn blocks_freed_by_another_thread_are_used_again() {
     assert!(peak < 48 * 1024, "the program used {peak} KiB");
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
 }
+
+/// `task.worker_id` names the slot of a thread, 1 to 64, and the scheduler has a row for each. On Windows the numbers went up in twos after the blocks of the threads had grown, and a program with more
+/// than 32 threads trapped in the library.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn every_thread_has_the_number_of_its_slot() {
+    let exe = native("ids", &source("ids"));
+    let o = common::run_limited(Command::new(&exe), 60);
+    assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, "64 0 wrong 0\n", ""));
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}
