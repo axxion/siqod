@@ -3,6 +3,8 @@
 counts what it was allowed to send, so what it prints is what the server let it hold: a stream nobody reads stops at its window, the one that is read goes on beside others that are not, streams
 that were reset give their windows back, padding too; bodies `serve` reads whole are let in as far as two of the largest fit; answers nobody reads stop the handlers. SCALE 1 is the whole test, 0 a small
 one for the interpreter. The last asks for /quit."""
+import select
+import socket
 import struct
 import sys
 import time
@@ -15,11 +17,46 @@ from raw_limits import Raw  # noqa: E402
 WINDOW = 65535
 
 
+class Patient(Conn):
+    """A connection whose sends never wait. The server reads a connection only when a handler does, so what the windows allow (1.3 MB in `unread`) may be more than the system keeps for a reader that does
+    not read: 1.9 MB on Linux, 0.5 to 1.2 on macOS. A peer that waits in its send there cannot ask for the thing that would free it. What the socket does not take is kept here and goes on
+    with the next read or send; the small send buffer makes that happen on every system and in every run."""
+
+    def __init__(self, port):
+        self.out = b''
+        super().__init__(port)
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+
+    def send(self, data):
+        self.out += data
+        self.flush()
+
+    def flush(self):
+        self.s.settimeout(0)
+        try:
+            while self.out:
+                self.out = self.out[self.s.send(self.out[:65536]):]
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.closed = True
+
+    def read_frame(self, wait=3.0):
+        end = time.monotonic() + wait
+        while True:
+            self.flush()
+            left = max(0.0, end - time.monotonic())
+            f = super().read_frame(0.0 if self.out else left)
+            if f is not None or self.closed or not self.out or left == 0.0:
+                return f
+            select.select([self.s], [self.s], [], left)
+
+
 class Peer:
     """An HTTP/2 client that keeps the windows: `give(sid, n)` queues n bytes of body, `turn` sends what may go and takes in what came."""
 
     def __init__(self, port, pairs=()):
-        self.c = Conn(port)
+        self.c = Patient(port)
         self.c.start(pairs)
         self.conn = WINDOW
         self.win, self.left, self.sent, self.fin = {}, {}, {}, {}
