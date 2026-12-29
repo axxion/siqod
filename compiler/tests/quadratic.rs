@@ -17,6 +17,9 @@
 //!   each unused binding was searched among all the locals; the fixes of a gathered finding were each compared with all
 //!   the fixes before them;
 //! * at every `if`, the pass that follows what is not `Send` joined all the locals of the function, with nothing to follow in almost all of them (9.807);
+//! * the optimizer walked a whole function for each branch it could thread and for each loop, and for each question about the length of a list (9.1178);
+//! * the lists that a call changes were looked for in all functions again for each step of a chain of calls, and a value on the stack was passed by every later one when registers were given (9.1178);
+//! * a constant that never ends took its full share of the interpreter's steps, however many of them a program has (9.1172);
 //! * at every arithmetic operator the checker asked every impl of the program for one that gives another type than its left operand (9.807).
 
 mod common;
@@ -191,4 +194,43 @@ fn many_operators_beside_many_operator_impls_take_linear_time() {
     let o = run("quad-operator-impls", &["check", "--brief"], &src, 10);
     answers("many operators and impls", &o, 10);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+}
+
+/// `siq build` of `src`; the program is not run.
+fn builds(what: &str, tag: &str, src: &str, secs: u64) {
+    let dir = scratch(tag);
+    std::fs::write(dir.join("m.sq"), src).unwrap();
+    let mut c = Command::new(siq());
+    c.current_dir(&dir).args(["build", "-o", "m.exe", "m.sq"]);
+    let o = run_cpu_limited(c, secs);
+    assert_ne!(o.status, TIMED_OUT, "{what}: no image in {secs} s of processor time");
+    assert_eq!(o.status, 0, "{what}: {}", o.stderr);
+}
+
+#[test]
+fn a_function_of_many_loops_and_branches_is_optimized_in_time_that_grows_with_its_size() {
+    // 1,600 groups took 95 s in the optimizer alone, and take 3.
+    let n = 1600;
+    let groups: String = (0..n)
+        .map(|i| format!("xs.push(t+{i})\nlet p{i}=P{{x:t,y:{i}}}\nif xs[{i}]>p{i}.y{{\nt+=xs[{}]\ns=s+\"a\"\n}}\nfor j in 0..3{{\nt+=xs[j%xs.len()]+p{i}.x\n}}\n", i / 2))
+        .collect();
+    let src = format!("struct P{{\nx:Int\ny:Int\n}}\nfn main(){{\nvar xs:List[Int]=[]\nvar t=0\nvar s=\"\"\n{groups}print(\"{{t}} {{s.len()}}\")\n}}\n");
+    builds("many loops and branches", "quad-optimize", &src, 40);
+}
+
+#[test]
+fn a_long_chain_of_calls_that_change_a_list_takes_linear_time() {
+    // Which functions change the list they are lent was found one step of the chain at a time, each over all of them.
+    let n = 3000;
+    let chain: String = (0..n).map(|i| format!("fn f{i}(xs:List[Int],k:Int)->Int{{\nif k>100{{\nprint(k)\nprint(xs.len())\n}}\nf{}(xs,k+1)+f{}(xs,k+2)\n}}\n", i + 1, i + 1)).collect();
+    let src = format!("{chain}fn f{n}(xs:List[Int],k:Int)->Int{{\nvar ys=xs\nys.set(0,k)\nys[0]\n}}\nfn main(){{\nprint(f{}([1,2,3],1))\nprint(f0([1],1000000))\n}}\n", n - 3);
+    builds("a chain of calls", "quad-chain", &src, 20);
+}
+
+#[test]
+fn many_constants_that_never_end_share_what_a_build_gives_them() {
+    let n = 120;
+    let consts: String = (0..n).map(|i| format!("fn f{i}()->List[Int]{{\nvar x=[1]\nvar i=0\nwhile i<1000000000000{{\nx.set(0,(x[0]*3+{i})%1000)\ni+=1\n}}\nx\n}}\nconst C{i}:List[Int]=f{i}()\n")).collect();
+    let reads: String = (0..n).map(|i| format!("print(C{i}[0])\n")).collect();
+    builds("constants that never end", "quad-consts", &format!("{consts}fn main(){{\n{reads}}}\n"), 30);
 }
