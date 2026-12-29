@@ -15,7 +15,9 @@
 //!   declared so far at each use, the checker searched lists of expression offsets for each expression;
 //! * the variants of an enum were compared by name for each arm, and for each other variant (a duplicate); the local of
 //!   each unused binding was searched among all the locals; the fixes of a gathered finding were each compared with all
-//!   the fixes before them.
+//!   the fixes before them;
+//! * at every `if`, the pass that follows what is not `Send` joined all the locals of the function, with nothing to follow in almost all of them (9.807);
+//! * at every arithmetic operator the checker asked every impl of the program for one that gives another type than its left operand (9.807).
 
 mod common;
 
@@ -165,4 +167,28 @@ fn an_index_of_many_releases_is_read_in_linear_time() {
     let o = run_cpu_limited(c, 10);
     answers("a long index", &o, 10);
     assert!(o.stderr.contains("the registry has no archive"), "the newest release was chosen: {}", o.stderr);
+}
+
+#[test]
+fn many_locals_beside_a_task_take_linear_time() {
+    // 24 s of processor time in the ownership checks before the fix, half a second after it.
+    let body: String = (0..8000).map(|k| format!("let a{k}=t+{k}\nif a{k}%3==0{{\nt+=a{k}\n}}\n")).collect();
+    let src = format!("use std.task\nfn main(){{\nlet _u=task.start(||1)\ntask.scope(|s|{{\nlet _h=s.spawn(||2)\nvar t=0\n{body}print(\"{{t}}\")\n}})\n}}\n");
+    let o = run("quad-locals-task", &["check", "--brief"], &src, 10);
+    answers("many locals beside a task", &o, 10);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+}
+
+#[test]
+fn many_operators_beside_many_operator_impls_take_linear_time() {
+    // One impl whose result is not of the type of its left operand (`M - Int` is an `Int`) makes the checker look at the impls at each operator.
+    let n = 8000;
+    let impls: String = (0..n).map(|k| format!("struct A{k}{{\nx:Int\n}}\nimpl Add for A{k}{{\nfn add(self,o:A{k})->A{k}{{\nA{k}{{x:self.x+o.x}}\n}}\n}}\n")).collect();
+    let src = format!(
+        "struct M{{\nx:Int\n}}\nimpl Sub[Int,Int] for M{{\nfn sub(self,o:Int)->Int{{\nself.x-o\n}}\n}}\n{impls}fn main(){{\nvar t=0\n{}print(\"{{t}}\")\n}}\n",
+        "t=t+1\n".repeat(4 * n)
+    );
+    let o = run("quad-operator-impls", &["check", "--brief"], &src, 10);
+    answers("many operators and impls", &o, 10);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
 }
