@@ -441,6 +441,49 @@ fn run_and_test_stop_at_the_time_limit() {
     c.finish();
 }
 
+/// What a program left running through a parent that has ended goes with it at the time limit: it is below the program in no list of processes any
+/// more (`taskkill /T` and a walk over the parents, which the server used, do not find it).
+#[test]
+fn the_time_limit_ends_what_has_lost_its_parent() {
+    let dir = common::scratch("mcp-orphan");
+    let trail = dir.join("orphan.txt");
+    let start = if cfg!(windows) {
+        let bat = dir.join("orphan.cmd");
+        std::fs::write(&bat, format!("@echo off\r\n:again\r\necho x>>\"{}\"\r\ngoto again\r\n", trail.display())).unwrap();
+        format!("proc.run(\"cmd\",[\"/d\",\"/c\",\"start\",\"/b\",\"cmd\",\"/d\",\"/c\",{}])", json::str(&bat.to_string_lossy()))
+    } else {
+        format!("proc.run(\"sh\",[\"-c\",{}])", json::str(&format!("(while :; do echo x >> '{}'; done) &", trail.display())))
+    };
+    // The program goes on when the orphan is seen to write.
+    let source = format!("use std.fs\nuse std.proc\nlet _r={start}\nwhile not fs.exists({}){{\n}}\nprint(\"started\")\nwhile true{{\n}}", json::str(&trail.to_string_lossy()));
+    let mut c = Client::start(None);
+    let mut started = false;
+    // (a busy machine may take longer than the first limits to start the program)
+    for limit in [4u64, 16, 64, 240] {
+        let _ = std::fs::remove_file(&trail);
+        c.send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"tools/call\",\"params\":{{\"name\":\"run\",\"arguments\":{{\"source\":{},\"timeout_secs\":{limit}}}}}}}", c.next_id, json::str(&source)));
+        c.next_id += 1;
+        let reply = c.read_within(limit + 120).unwrap();
+        assert!(reply.contains(&format!("[timed out after {limit} s")), "{reply}");
+        let before = std::fs::metadata(&trail).map(|m| m.len()).unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(1500));
+        let after = std::fs::metadata(&trail).map(|m| m.len()).unwrap_or(0);
+        if before != after {
+            // End it: it stops when its file cannot be written, and the batch file is gone.
+            let _ = std::fs::remove_file(dir.join("orphan.cmd"));
+            #[cfg(unix)]
+            let _ = Command::new("pkill").args(["-KILL", "-f", &trail.to_string_lossy()]).status();
+        }
+        assert_eq!(before, after, "a process whose parent had ended ran on after the time limit");
+        if reply.contains("started") {
+            started = true;
+            break;
+        }
+    }
+    assert!(started, "the program never saw what it started");
+    c.finish();
+}
+
 /// What the command line prints for `siq ARGS` run in `dir`, put together as the server puts a command's answer
 /// together: standard output, then standard error, then `[exit status N]` when it is not 0.
 fn command_line(dir: &Path, args: &[&str]) -> String {
