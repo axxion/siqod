@@ -767,6 +767,9 @@ pub buf_copy:Int
 pub trap_fmt:Int
 // 9.895 (`emit_try_helpers`).
 pub try_list:Int
+pub room:Int
+pub room_upto:Int
+pub trim:Int
 pub list_room:Int
 }
 // The templates of the traps that name their values; the same words as the interpreter's (`interp.sq`).
@@ -779,7 +782,7 @@ pub fn trap_text(mut a:x64.Asm,mut st:Strings)->TrapText{
 TrapText{index:str_label(mut a,mut st,"index %1 out of bounds for length %2"),slice:str_label(mut a,mut st,"slice %1..%2 out of bounds for length %3"),bytes:str_label(mut a,mut st,"byte range %1..%2 is not within a text of %3 bytes at character boundaries")}
 }
 pub fn new_helpers(mut a:x64.Asm)->Helpers{
-Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),str_append:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),str_word:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),fl_unique:a.new_label(),fl_push:a.new_label(),fl_insert:a.new_label(),fl_insert_at:a.new_label(),fl_remove:a.new_label(),fl_drop_at:a.new_label(),fl_set:a.new_label(),fl_slice:a.new_label(),fs_unique:a.new_label(),fs_push:a.new_label(),fs_insert:a.new_label(),fs_insert_at:a.new_label(),fs_remove:a.new_label(),fs_drop_at:a.new_label(),fs_set:a.new_label(),fs_swap:a.new_label(),fs_slice:a.new_label(),fs_dup:a.new_label(),fs_drop:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),sha_hw:a.new_label(),sha256_ni:a.new_label(),aes_hw:a.new_label(),aes_keys:a.new_label(),gcm_ni:a.new_label(),bits_pc:a.new_label(),bits_clz:a.new_label(),bits_bswap:a.new_label(),bits_rbit:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label(),trap_fmt:a.new_label(),try_list:a.new_label(),list_room:a.new_label()}
+Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),str_append:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),str_word:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),fl_unique:a.new_label(),fl_push:a.new_label(),fl_insert:a.new_label(),fl_insert_at:a.new_label(),fl_remove:a.new_label(),fl_drop_at:a.new_label(),fl_set:a.new_label(),fl_slice:a.new_label(),fs_unique:a.new_label(),fs_push:a.new_label(),fs_insert:a.new_label(),fs_insert_at:a.new_label(),fs_remove:a.new_label(),fs_drop_at:a.new_label(),fs_set:a.new_label(),fs_swap:a.new_label(),fs_slice:a.new_label(),fs_dup:a.new_label(),fs_drop:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),sha_hw:a.new_label(),sha256_ni:a.new_label(),aes_hw:a.new_label(),aes_keys:a.new_label(),gcm_ni:a.new_label(),bits_pc:a.new_label(),bits_clz:a.new_label(),bits_bswap:a.new_label(),bits_rbit:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label(),trap_fmt:a.new_label(),try_list:a.new_label(),room:a.new_label(),room_upto:a.new_label(),trim:a.new_label(),list_room:a.new_label()}
 }
 // Static string objects, laid out like heap strings: `[rc = -1 | len | bytes]`.
 pub struct Strings{
@@ -3537,13 +3540,47 @@ a.jmp(tail)
 a.bind(done)
 }
 // A list with one owner (rdi) that is full and needs room for rcx rows: rcx = twice its capacity, or what it needs when that is more. The capacity is doubled and not the need,
-// as `list_push` does: 4, 10, 22 rows and on make lists of 2^k rows half empty and their blocks a size of their own. Clobbers rax.
+// as `list_push` does: 4, 10, 22 rows and on make lists of 2^k rows half empty and their blocks a size of their own. A small block is one of a size class (2^k bytes), so the capacity is what
+// fits in it: a power of two of rows and the two headers are just more than a class, and half of the block was never used. And a list goes from 4 KiB to 16 and to 64 at once: what it does not
+// use of those is pages nobody has written, while the blocks a growing list leaves behind have been (a hundred groups that grow side by side left as much as they held). rsi: the words of a
+// row. Clobbers rax and rdx.
 fn double_rows(mut a:x64.Asm){
 a.load(B64,RAX,x64.mem_base(RDI,16))
 a.alu_rr(x64.ALU_ADD,B64,RAX,RAX)
 a.alu_rr(x64.ALU_CMP,B64,RCX,RAX)
 a.cmov(x64.CC_B,B64,RCX,RAX)
+let large=a.new_label()
+let top=a.new_label()
+let found=a.new_label()
+a.mov_ri(RDX,4)
+a.alu_rr(x64.ALU_CMP,B64,RCX,RDX)
+a.cmov(x64.CC_B,B64,RCX,RDX)
+a.mov_rr(B64,RAX,RCX)
+a.imul_rr(B64,RAX,RSI)
+a.alu_ri(x64.ALU_CMP,B64,RAX,(CLASS_MOST-40)/8)
+a.jcc(x64.CC_A,large)
+a.shift_ri(x64.SH_SHL,B64,RAX,3)
+a.alu_ri(x64.ALU_ADD,B64,RAX,40)
+a.mov_ri(RDX,64)
+a.bind(top)
+a.alu_rr(x64.ALU_CMP,B64,RDX,RAX)
+a.jcc(x64.CC_AE,found)
+a.shift_ri(x64.SH_SHL,B64,RDX,1)
+a.jmp(top)
+a.bind(found)
+// (8 KiB and 32 KiB become the next)
+a.mov_rr(B64,RAX,RDX)
+a.alu_ri(x64.ALU_AND,B64,RAX,8192+32768)
+a.alu_rr(x64.ALU_ADD,B64,RAX,RDX)
+a.alu_ri(x64.ALU_SUB,B64,RAX,40)
+a.shift_ri(x64.SH_SHR,B64,RAX,3)
+a.cqo()
+a.unary(x64.UN_IDIV,B64,RSI)
+a.mov_rr(B64,RCX,RAX)
+a.bind(large)
 }
+// The largest block of a size class, with its header.
+const CLASS_MOST=16<<(D_CLASSES-1)
 pub fn emit_flat_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,tt:TrapText){
 // fl_unique (rdi: list, rsi: n, rdx: extra rows) -> the list when it is the only owner and has room, else a copy with spare capacity.
 a.align(16,0xCC)
@@ -4016,6 +4053,7 @@ a.shift_ri(x64.SH_SHR,B64,RDX,2)
 a.alu_rr(x64.ALU_ADD,B64,RCX,RDX)
 a.jmp(copy_alloc)
 a.bind(copy_grow)
+row_words(mut a,RSI,x64.mem_base(RSP,8))
 double_rows(mut a)
 a.bind(copy_alloc)
 a.mov_ri(RDX,4)
@@ -6005,6 +6043,119 @@ LAST_ROOM*(if threads{MAX_THREADS+1}else{1})
 //
 // ready() -> rax: 1 when the thread's chunk has that room, or got it from a new chunk; 0 when there is no memory for one. A thread with next to no chunk then gets its `LAST_ROOM`.
 // (An ordinary small object that would end the program gets it too: `alloc_failed`.)
+/// The most bytes that `List.room` asks for at once, and `List.room_upto` (which does not know that they are used: never more than a sixteenth of what the heap may hold either). A list that
+/// needs more grows as it is filled.
+pub const ROOM_MOST=1<<30
+pub const UPTO_MOST=1<<28
+/// `List.room_upto` and `List.trim` leave lists alone whose block is smaller than this: it is one of a size class, whose pages are not its own.
+pub const UPTO_LEAST=1<<16
+// 9.20 S2j. room(rdi: elements, rsi: the words of an element) -> rax: an empty list with room for them, or the static empty list when the number is 0 or less, over the limit, or there is no
+// memory: the list grows as it is filled then. room_upto: the same where the number is only the most there will be. trim(rdi: list, rsi: words) -> rax: the list, in a block of its size
+// when it has one owner and fills less than half of a large one.
+pub fn emit_room_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,mut strings:Strings){
+let nil=nil_label(mut a,mut strings)
+let ask=a.new_label()
+let no=a.new_label()
+let upto=if rt.limit>0 and rt.limit/16<UPTO_MOST{rt.limit/16}else{UPTO_MOST}
+for k in 0..2{
+a.align(16,0xCC)
+a.bind(if k==0{h.room}else{h.room_upto})
+a.alu_ri(x64.ALU_SUB,B64,RSP,24)
+// (the number is one without a sign here: one below 0 is over the limit)
+a.mov_ri(RAX,ROOM_MOST/8)
+a.alu_rr(x64.ALU_CMP,B64,RDI,RAX)
+a.jcc(x64.CC_A,no)
+a.store(B64,x64.mem_base(RSP,0),RDI)
+a.imul_rr(B64,RDI,RSI)
+a.shift_ri(x64.SH_SHL,B64,RDI,3)
+if k==0{
+a.test_rr(B64,RDI,RDI)
+a.jcc(x64.CC_E,no)
+a.mov_ri(RAX,ROOM_MOST)
+}else{
+a.mov_ri(RAX,UPTO_LEAST)
+a.alu_rr(x64.ALU_CMP,B64,RDI,RAX)
+a.jcc(x64.CC_B,no)
+a.mov_ri(RAX,upto)
+}
+a.alu_rr(x64.ALU_CMP,B64,RDI,RAX)
+a.jcc(x64.CC_A,no)
+if k==0{
+a.jmp(ask)
+}
+}
+a.bind(ask)
+a.alu_ri(x64.ALU_ADD,B64,RDI,24)
+a.call(rt.try_alloc)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,no)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.store_imm(B64,x64.mem_base(RAX,8),0)
+a.load(B64,RCX,x64.mem_base(RSP,0))
+a.store(B64,x64.mem_base(RAX,16),RCX)
+a.alu_ri(x64.ALU_ADD,B64,RSP,24)
+a.ret()
+a.bind(no)
+a.lea(RAX,x64.Mem.MLabel(nil))
+a.alu_ri(x64.ALU_ADD,B64,RSP,24)
+a.ret()
+a.align(16,0xCC)
+a.bind(h.trim)
+{
+// Frame: [rsp] the list, [rsp+8] the words of its elements.
+let keep=a.new_label()
+let same=a.new_label()
+let empty=a.new_label()
+a.alu_ri(x64.ALU_SUB,B64,RSP,24)
+a.store(B64,x64.mem_base(RSP,0),RDI)
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RDI,0),1)
+a.jcc(x64.CC_NE,same)
+a.load(B64,RAX,x64.mem_base(RDI,16))
+a.load(B64,RCX,x64.mem_base(RDI,8))
+a.mov_rr(B64,RDX,RAX)
+a.imul_rr(B64,RDX,RSI)
+a.alu_ri(x64.ALU_CMP,B64,RDX,UPTO_LEAST/8)
+a.jcc(x64.CC_B,same)
+a.alu_rr(x64.ALU_ADD,B64,RCX,RCX)
+a.alu_rr(x64.ALU_CMP,B64,RCX,RAX)
+a.jcc(x64.CC_AE,same)
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_E,empty)
+a.load(B64,RDI,x64.mem_base(RDI,8))
+a.imul_rr(B64,RDI,RSI)
+a.store(B64,x64.mem_base(RSP,8),RDI)
+a.shift_ri(x64.SH_SHL,B64,RDI,3)
+a.alu_ri(x64.ALU_ADD,B64,RDI,24)
+a.call(rt.try_alloc)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,keep)
+a.load(B64,RDI,x64.mem_base(RSP,0))
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.load(B64,RCX,x64.mem_base(RDI,8))
+a.store(B64,x64.mem_base(RAX,8),RCX)
+a.store(B64,x64.mem_base(RAX,16),RCX)
+a.load(B64,RCX,x64.mem_base(RSP,8))
+a.lea(R9,x64.mem_base(RDI,24))
+a.lea(R10,x64.mem_base(RAX,24))
+copy_words(mut a,R10,R9)
+a.store(B64,x64.mem_base(RSP,8),RAX)
+a.load(B64,RDI,x64.mem_base(RSP,0))
+a.call(rt.free)
+a.load(B64,RAX,x64.mem_base(RSP,8))
+a.alu_ri(x64.ALU_ADD,B64,RSP,24)
+a.ret()
+a.bind(empty)
+a.call(rt.free)
+a.lea(RAX,x64.Mem.MLabel(nil))
+a.alu_ri(x64.ALU_ADD,B64,RSP,24)
+a.ret()
+a.bind(keep)
+a.bind(same)
+a.load(B64,RAX,x64.mem_base(RSP,0))
+a.alu_ri(x64.ALU_ADD,B64,RSP,24)
+a.ret()
+}
+}
 // try_list(rdi: capacity, 1 or more, rsi: the words of an element) -> rax: a new list, or the static empty list when there is no memory for it.
 // list_room(rdi: list, rsi: 1 when its elements are objects) -> rax: how many elements can be added without memory: 0 when the list has another owner, and, where the elements
 // are objects, when no small object can be made.

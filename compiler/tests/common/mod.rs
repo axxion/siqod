@@ -355,6 +355,11 @@ pub fn siq_in_env(dir: &Path, args: &[&str], key: &str, value: &std::ffi::OsStr)
     out_of(output_within(Command::new(siq()).current_dir(dir).args(args).env("SIQ_CACHE_DIR", cache_dir()).env(key, value)).unwrap())
 }
 
+/// The same with several environment variables.
+pub fn siq_in_envs(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Out {
+    out_of(output_within(Command::new(siq()).current_dir(dir).args(args).env("SIQ_CACHE_DIR", cache_dir()).envs(envs.iter().copied())).unwrap())
+}
+
 /// The seconds a program the tests start may run (`SIQ_TEST_LIMIT`, else an hour: the longest, the tests of the compiler on its own interpreter, take
 /// over half an hour on a slow machine).
 fn limit() -> u64 {

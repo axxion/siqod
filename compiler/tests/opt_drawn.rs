@@ -100,7 +100,7 @@ fn drawn_programs_do_natively_what_the_interpreter_says() {
     let builds: [(&str, &[&str]); 4] = [
         ("noopt", &["--no-opt", "--check-leaks"]),
         ("opt", &["--check-leaks"]),
-        ("optional", &["--opt=all,vecx,iv,tail,gvn", "--check-leaks"]),
+        ("optional", &["--opt=all,vecx,iv,tail,gvn,room", "--check-leaks"]),
         ("flat", &["--flat-lists", "--check-leaks"]),
     ];
     let bad: Vec<String> = common::parallel(&builds, |(name, flags)| {

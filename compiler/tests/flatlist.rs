@@ -20,7 +20,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 35] = [
+const PROGRAMS: [(&str, &str, &str); 38] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
@@ -56,6 +56,9 @@ const PROGRAMS: [(&str, &str, &str); 35] = [
     ("waits", include_str!("flatlist/waits.sq"), include_str!("flatlist/waits.out")),
     ("big_texts", include_str!("flatlist/big_texts.sq"), include_str!("flatlist/big_texts.out")),
     ("frames", include_str!("flatlist/frames.sq"), include_str!("flatlist/frames.out")),
+    ("trap_frame", include_str!("flatlist/trap_frame.sq"), include_str!("flatlist/trap_frame.out")),
+    ("taken", include_str!("flatlist/taken.sq"), include_str!("flatlist/taken.out")),
+    ("room", include_str!("flatlist/room.sq"), include_str!("flatlist/room.out")),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
@@ -367,6 +370,68 @@ fn what_noalloc_code_may_do_with_an_element() {
     }
 }
 
+/// 9.20 S2j: which loops get room for the list they fill, and which kind. The room is asked for before the loop, and only the list that may have too much is looked at afterwards.
+#[test]
+fn a_loop_whose_rounds_are_counted_gets_room_for_its_list() {
+    let shapes = [
+        ("every round", "for i in 0..n {\n        xs.push(i)\n    }", (1, 0)),
+        ("either way", "for i in 0..n {\n        if i % 3 == 0 {\n            xs.push(i)\n        } else {\n            xs.push(-i)\n        }\n    }", (1, 0)),
+        ("some rounds", "for i in 0..n {\n        if i % 3 == 0 {\n            xs.push(i)\n        }\n    }", (0, 1)),
+        ("two a round", "for i in 0..n {\n        xs.push(i)\n        xs.push(-i)\n    }", (0, 0)),
+        ("a way out", "for i in 0..n {\n        if i > 9 {\n            break\n        }\n        xs.push(i)\n    }", (0, 0)),
+        ("an inner loop", "for i in 0..n {\n        for j in 0..i {\n            xs.push(j * i)\n        }\n    }", (0, 0)),
+        ("not empty before", "xs.push(7)\n    for i in 0..n {\n        xs.push(i)\n    }", (0, 0)),
+        ("steps of two", "var i = 0\n    while i < n {\n        xs.push(i)\n        i += 2\n    }", (0, 0)),
+        ("emptied inside", "for i in 0..n {\n        if i == 4 {\n            xs = []\n        }\n        xs.push(i)\n    }", (0, 0)),
+    ];
+    for (name, body, want) in shapes {
+        let src = format!("@inline(never)\nfn f(n: Int) -> List[Int] {{\n    var xs: List[Int] = []\n    {body}\n    xs\n}}\n\nfn main() {{\n    let xs = f(12)\n    print(\"{{xs}}\")\n}}\n");
+        let dir = common::program("r.sq", &src);
+        let sir = |opt: &str| {
+            let o = common::siq_in(&dir, &["sir", "r.sq", opt]);
+            assert_eq!(o.status, 0, "{name}: {}{}", o.stdout, o.stderr);
+            o.stdout
+        };
+        let with = sir("--opt=all,room");
+        let f = &with[with.find("fn f").unwrap_or_else(|| panic!("{name}: {with}"))..];
+        let f = &f[..f.find("\n}").unwrap_or(f.len())];
+        let upto = f.matches("List.room_upto").count();
+        assert_eq!((f.matches("List.room").count() - upto, upto), want, "{name}: {f}");
+        assert_eq!(f.matches("List.trim").count(), upto, "{name}: {f}");
+        assert!(!sir("--opt=all").contains("List.room"), "{name}: the default build has no room before loops");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// 9.20 S2j: what the room does to the memory of a program, at a heap limit of 32 MiB. A list of 24 MB is filled where growth would need the old and the new block at once; lists that keep little
+/// of what they had room for are held side by side (`List.trim`), more than the limit without it; and a loop with far too many rounds that ends in a trap ends in the same trap.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn room_before_a_loop_lowers_the_most_memory_and_is_given_back() {
+    let fill = "fn fill(n: Int) -> List[Int] {\n    var xs: List[Int] = []\n    for i in 0..n {\n        xs.push(i)\n    }\n    xs\n}\n\nfn main() {\n    let xs = fill(3000000)\n    print(\"{xs.len()} {xs[2999999]}\")\n}\n";
+    let hold = "fn few(n: Int, k: Int) -> List[Int] {\n    var xs: List[Int] = []\n    for i in 0..n {\n        if i % 1000 == k {\n            xs.push(i)\n        }\n    }\n    xs\n}\n\nfn main() {\n    var held: List[List[Int]] = []\n    for k in 0..200 {\n        held.push(few(100000, k))\n    }\n    print(\"{held.map(|h| h.len()).sum()} {held[199][99]}\")\n}\n";
+    let traps = "fn f(n: Int, xs: List[Int]) -> List[Int] {\n    var ys: List[Int] = []\n    for i in 0..n {\n        ys.push(xs[i])\n    }\n    ys\n}\n\nfn main() {\n    print(\"{f(9223372036854775807, [1, 2, 3]).len()}\")\n}\n";
+    // (program, room, what it prints or None for the end of the memory)
+    let cases = [("fill", fill, "0", None), ("fill", fill, "1", Some("3000000 2999999\n")), ("hold", hold, "0", Some("20000 99199\n")), ("hold", hold, "1", Some("20000 99199\n"))];
+    let dir = common::scratch("flat_room");
+    let build = |name: &str, src: &str, room: &str| {
+        std::fs::write(dir.join("p.sq"), src).unwrap();
+        let o = common::siq_in_envs(&dir, &["build", "p.sq", "--no-flat-lists", "--check-leaks", "-o", "p.exe"], &[("SIQ_HEAP_LIMIT", "33554432"), ("SIQ_ROOM", room)]);
+        assert_eq!(o.status, 0, "{name}: {}{}", o.stdout, o.stderr);
+        common::run_exe_env(&dir.join("p.exe"), &[], &[])
+    };
+    for (name, src, room, want) in cases {
+        let out = build(name, src, room);
+        let (stdout, stderr) = (lf(&String::from_utf8_lossy(&out.stdout)), String::from_utf8_lossy(&out.stderr).into_owned());
+        match want {
+            Some(w) => assert_eq!((out.status.code(), stdout.as_str()), (Some(0), w), "{name}, room {room}: {stderr}"),
+            None => assert!(out.status.code() != Some(0) && stderr.contains("out of memory"), "{name}, room {room}: {stdout} {stderr}"),
+        }
+    }
+    let ends: Vec<String> = ["0", "1"].iter().map(|r| common::trap_message(&String::from_utf8_lossy(&build("traps", traps, r).stderr))).collect();
+    assert!(ends[0] == ends[1] && ends[0].contains("index"), "{ends:?}");
+}
+
 /// Every edit of `flat_mutants.py` still matches the sources in one place (nothing is built here).
 #[test]
 fn the_mutants_of_the_flat_lists_still_match_the_sources() {
@@ -464,7 +529,7 @@ fn native_code_with_flat_lists_prints_the_same() {
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn flat_lists_of_tasks_on_several_threads() {
-    for name in ["last_owner", "text_tasks", "evict"] {
+    for name in ["last_owner", "text_tasks", "evict", "taken"] {
         let (_, src, want) = PROGRAMS.iter().find(|p| p.0 == name).unwrap();
         let exe = common::build_exe(name, &lf(src), &["--flat-lists", "--check-leaks"]).unwrap_or_else(|e| panic!("{name}: {e}"));
         for round in 0..4 {

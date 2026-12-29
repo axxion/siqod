@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutation test of `--flat-lists` (docs/performance.md, 9.20 S2h and S2i): each mutant is a copy of `selfhost/` with a few characters of one
+"""Mutation test of `--flat-lists` (docs/performance.md, 9.20 S2h to S2j): each mutant is a copy of `selfhost/` with a few characters of one
 rule changed, built with a seed compiler; the programs of `compiler/tests/flatlist/` must notice. A mutant is caught when one of them does not
 build with `--flat-lists` or prints something else than its `.out` file (which the interpreter prints as well), on one thread and on six.
 
@@ -41,9 +41,26 @@ MUTANTS = [
     ("insshift", "an inserted row starts a word early", "codegen.sq", "d=d|runtime.ROW_OWNED\nfor j in 0..fw{\nself.into(RCX,fs[j])\nself.a.store(B64,x64.mem_base(RSP,16+8*j),RCX)",
      "d=d|runtime.ROW_OWNED\nfor j in 0..fw{\nself.into(RCX,fs[j])\nself.a.store(B64,x64.mem_base(RSP,8+8*j),RCX)"),
     ("block", "the texts of a block of rows are counted for its first row", "runtime.sq", "a.bind(block_end)\na.imul_rr(B64,RSI,RCX)", "a.bind(block_end)"),
+    ("room_count", "a list with room says it holds that many", "runtime.sq", "a.store_imm(B64,x64.mem_base(RAX,8),0)\na.load(B64,RCX,x64.mem_base(RSP,0))\na.store(B64,x64.mem_base(RAX,16),RCX)\na.alu_ri(x64.ALU_ADD,B64,RSP,24)\na.ret()\na.bind(no)",
+     "a.load(B64,RCX,x64.mem_base(RSP,0))\na.store(B64,x64.mem_base(RAX,8),RCX)\na.store(B64,x64.mem_base(RAX,16),RCX)\na.alu_ri(x64.ALU_ADD,B64,RSP,24)\na.ret()\na.bind(no)"),
+    ("room_start", "a list that is not empty before the loop loses what it holds", "opt_room.sq", "if n!=\"list\"or not xs.is_empty(){\ncontinue", "if n!=\"list\"{\ncontinue"),
+    ("room_words", "room for rows of one word", "codegen.sq", 'self.call_rt_imm(if name=="List.room"{h.room}else{h.room_upto},[args[0]],if fw>0{fw}else{1})', 'self.call_rt_imm(if name=="List.room"{h.room}else{h.room_upto},[args[0]],1)'),
+    ("trim_shared", "a list that others hold is freed when it is made smaller", "runtime.sq", "a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RDI,0),1)\na.jcc(x64.CC_NE,same)\na.load(B64,RAX,x64.mem_base(RDI,16))", "a.load(B64,RAX,x64.mem_base(RDI,16))"),
+    ("trim_room", "a list that was made smaller says it has its old room", "runtime.sq", "a.store(B64,x64.mem_base(RAX,8),RCX)\na.store(B64,x64.mem_base(RAX,16),RCX)\na.load(B64,RCX,x64.mem_base(RSP,8))",
+     "a.store(B64,x64.mem_base(RAX,8),RCX)\na.load(B64,RCX,x64.mem_base(RDI,16))\na.store(B64,x64.mem_base(RAX,16),RCX)\na.load(B64,RCX,x64.mem_base(RSP,8))"),
+    ("trim_words", "a word of each row is copied when a list is made smaller", "codegen.sq", "self.call_rt_imm(h.trim,[args[0]],if fw>0{fw}else{1})", "self.call_rt_imm(h.trim,[args[0]],1)"),
+    ("trim_twice", "what comes after the loop uses the list from before it was made smaller", "opt_room.sq", "m.push(if v==p{trimmed}else{v})", "m.push(v)"),
 ]
 # `fs_drop` loads its registers again after the release of a text; what a release changes depends on the system (rdi, r9 and rdx on Windows, rdi, r9 and rsi on Linux).
 SYSTEMS = {"lastreg_rdi": "both", "lastreg_r9": "both", "lastreg_rdx": "windows", "lastreg_rsi": "linux"}
+
+
+# Edits that change no result, each with the reason: nothing can notice them, and the run only shows that this is still so.
+EQUIVALENT = {
+    "lent": "the counts of the texts are put in afterwards from this flag, in the function and at its calls, so a field that is given up instead of lent costs a count and no more",
+    "row_type": "the types of the fields are those of the row in their order, so the two rows are the same words",
+    "trim_twice": "the list has two owners then and stays in its large block: memory only, which the heap limit of `room_before_a_loop_lowers_the_most_memory_and_is_given_back` sees",
+}
 
 
 def edits():
@@ -70,19 +87,23 @@ def check():
         if n != 1 or old == new:
             print("%s: the text occurs %d times in %s" % (name, n, file))
             bad += 1
+    for p in programs():
+        if not os.path.exists(p + ".sq"):
+            print("%s has no program" % p)
+            bad += 1
     return bad
 
 
 def programs():
     d = os.path.join(ROOT, "compiler", "tests", "flatlist")
-    return [os.path.join(d, n[:-3]) for n in sorted(os.listdir(d)) if n.endswith(".out")]
+    return [os.path.join(d, n[:-4]) for n in sorted(os.listdir(d)) if n.endswith(".out")]
 
 
 def caught(siq, work, wsl):
     """What the first program that notices says, or None."""
     exe = os.path.join(work, "p.elf" if wsl else "p.exe")
     # The programs that noticed most of the mutants go first.
-    first = ["frames", "rowargs", "moves", "big_texts", "texts"]
+    first = ["frames", "trap_frame", "room", "rowargs", "moves", "big_texts", "texts"]
     for p in sorted(programs(), key=lambda q: first.index(os.path.basename(q)) if os.path.basename(q) in first else 9):
         name = os.path.basename(p)
         cmd = [siq, "build", p + ".sq", "-o", exe, "--flat-lists", "--check-leaks"] + (["--target", "linux"] if wsl else [])
@@ -112,6 +133,11 @@ def caught(siq, work, wsl):
                 got += err
             if got != want:
                 return "%s on %s threads (exit %d)" % (name, threads, r.returncode)
+    # What no program shows may still be what the verifier refuses: `flatlist` builds with it as well.
+    for p in programs():
+        o = subprocess.run([siq, "build", p + ".sq", "-o", exe, "--flat-lists", "--verify"] + (["--target", "linux"] if wsl else []), capture_output=True)
+        if o.returncode != 0:
+            return os.path.basename(p) + " with --verify: does not build"
     return None
 
 
@@ -138,18 +164,23 @@ def main():
                 with open(os.path.join(tree, "src", file), "w", encoding="utf-8", newline="") as f:
                     f.write(source(file).replace(old, new))
             siq = os.path.join(work, "siq.exe")
+            if os.path.exists(siq):
+                os.remove(siq)
             o = subprocess.run([seed, "build", tree, "-o", siq], capture_output=True, text=True, encoding="utf-8", errors="replace")
             if o.returncode != 0:
                 print("%-12s does not build: %s" % (name, o.stderr[:300]), flush=True)
                 survived.append(name)
                 continue
             by = caught(siq, work, wsl)
-            print("%-12s %-9s %s (%s)" % (name, "caught" if by else "SURVIVED" if file else "clean", by or "", what), flush=True)
-            if (by is None) == bool(file):
+            same = name in EQUIVALENT
+            print("%-12s %-9s %s (%s)" % (name, "caught" if by else "same" if same else "SURVIVED" if file else "clean", by or EQUIVALENT.get(name, ""), what), flush=True)
+            if (by is None) == (bool(file) and not same):
                 survived.append(name)
+                if not file:
+                    break
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print("all caught" if not survived else "not as expected: " + ", ".join(survived))
+    print("all as expected" if not survived else "not as expected: " + ", ".join(survived))
     return 1 if survived else 0
 
 

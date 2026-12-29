@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Random operation sequences on `List[Struct]` for the flat layout (9.20 S1b): the interpreter (boxed elements) is the oracle,
-native code built with `--flat-lists` (rows and pairs of rows in the list) and without the optimizer, and with `--no-flat-lists` (boxed elements), must print the same.
+native code built with `--flat-lists` (rows and pairs of rows in the list) and without the optimizer, and with `--no-flat-lists` (boxed elements, also with `SIQ_ROOM=1`), must print the same.
 
     python flatops.py --siq PATH --work DIR [--seeds FIRST COUNT] [--jobs 4]
 
@@ -10,7 +10,8 @@ element read from a list, insert, remove, pop, set, a field update, a compound u
 `extend`-like loops, `reverse`, `sort_by` on one field, `clear`, a list handed to a function that changes its copy, a list captured by
 a closure, `List.with_capacity`; lists of pairs `(Int, S)` and `(S, S)` that are kept (the flat tuples: `enumerate`, `zip`, a push, a store, a remove, an alias, a
 slice); lists of tuples with a scalar behind a struct, `(S, Int)`, `(Int, S, Float)` and `(S, Bool, S)`, whose scalar parts are also read alone (the word of such
-a part in the row is not its number) and whose parts are updated one by one (`xs[i].1 = ..`, `xs[i].0.f = ..`, `xs[i].0 = ..`); an element that only some branches use; and an element handed to functions that are not inlined, which read it, store it, or change and empty its list first. After every few steps every list is printed. Operations that would trap are guarded by length tests,
+a part in the row is not its number) and whose parts are updated one by one (`xs[i].1 = ..`, `xs[i].0.f = ..`, `xs[i].0 = ..`); an element that only some branches use; loops that fill one or two lists on every way round or on some, up to
+9,000 times, whose room is made before the loop where the rounds are counted; and an element handed to functions that are not inlined, which read it, store it, or change and empty its list first. After every few steps every list is printed. Operations that would trap are guarded by length tests,
 so a program ends normally (a trap would end the comparison at the same place on both sides and prints the message).
 """
 import argparse
@@ -104,9 +105,45 @@ class Gen:
             f, t = self.r.choice(fields)
             low = name.lower()
             out.append(f"fn read_{low}(n: Int, e: {name}, d: {name}) -> Str {{\n    if n <= 0 {{ {text} + \"|{{d.{f}}}\" }} else {{ read_{low}(n - 1, d, e) + \"{{e.{f}}}\" }}\n}}\n")
+            # a recursion that takes a new element at each level and reads the one it had afterwards
+            out.append(f"fn next_{low}(xs: List[{name}], e: {name}, n: Int) -> Str {{\n    if n <= 0 {{\n        return {text}\n    }}\n    let s = next_{low}(xs, xs[(n * 5) % xs.len()], n - 1)\n    s + \"{{e.{f}}}\" + {text}\n}}\n")
+            out.append(self.fill(low, name, fields))
             out.append(f"fn store_{low}(mut xs: List[{name}], e: {name}, n: Int) {{\n    if n > 0 {{\n        store_{low}(mut xs, e, n - 1)\n    }} else if xs.len() < 14 {{\n        xs.push(e)\n    }} else {{\n        xs[n + 1] = e\n    }}\n}}\n")
             out.append(f"fn spoil_{low}(mut xs: List[{name}], e: {name}, n: Int) -> Str {{\n    if n > 0 {{\n        xs[xs.len() - 1] = xs[0]\n        xs[0].{f} = {t[1](self.r)}\n        return spoil_{low}(mut xs, e, n - 1)\n    }}\n    xs.clear()\n    for i in 0..5 {{\n        xs.push({self.lit((name, fields))})\n    }}\n    {text}\n}}\n")
         return "\n".join(out)
+
+    def fill(self, low, name, fields):
+        """A function that fills lists in a loop whose number of rounds may be known: the room for them is made before it (`opt_room`), and wrong room must not show."""
+        r = self.r
+        start = r.choice(['0', '0', '1', 'k', '-2'])
+        end = r.choice(['n', 'n', 'n - k', 'xs.len()', '2 * k'])
+        head = r.choice([f"for i in {start}..{end}", f"for i in {start}..{end}", f"var i = {start}\n    while i < {end}"])
+        step = "            i += 1\n" if head.startswith('var') else ""
+        test = r.choice(['i % 3 != 0', 'i % 50 == 7', 'i > 5', 'i < 0', 'true'])
+        way = r.choice(['all', 'some', 'two', 'two', 'both', 'twice', 'inner', 'stop', 'reads', 'later', 'keeps'])
+        e = "xs[(i.abs() * 7 + i.abs() / 5) % xs.len()]"
+        body = {
+            'all': f"a.push({e})\n",
+            'some': f"if {test} {{\n            a.push({e})\n        }}\n",
+            'two': f"if {test} {{\n            a.push({e})\n        }} else {{\n            b.push({e})\n        }}\n",
+            'both': f"a.push({e})\n        if {test} {{\n            b.push(xs[0])\n        }}\n",
+            'twice': f"a.push({e})\n        if {test} {{\n            a.push(xs[0])\n        }}\n",
+            'inner': f"for j in 0..i % 3 {{\n            a.push(xs[j % xs.len()])\n        }}\n        b.push({e})\n",
+            'stop': f"if {test} {{\n            a.push({e})\n        }}\n        if a.len() > 9 + k {{\n            break\n        }}\n",
+            'reads': f"if {test} {{\n            a.push({e})\n        }}\n        if a.len() > 1 {{\n            b.push(a[a.len() - 2])\n        }}\n",
+            'later': f"let e = {e}\n        if not ({test}) {{\n            continue\n        }}\n        a.push(e)\n",
+            'keeps': f"a.push({e})\n        if i % 700 == 3 {{\n            b = a\n        }}\n",
+        }[way]
+        if step:
+            body = body.replace("continue", "i += 1\n            continue").replace("break", "break") + "        i += 1\n"
+        f = fields[-1][0]
+        outer = r.random() < 0.3
+        loop = f"    {head} {{\n        {body}    }}\n"
+        if outer:
+            loop = "    for turn in 0..2 {\n        a = []\n" + loop.replace("\n    ", "\n        ").replace("    " + head, "        " + head, 1).rstrip() + "\n        s += \"{turn} {a.len()};\"\n    }\n"
+        return (f"fn fill_{low}(xs: List[{name}], n: Int, k: Int) -> Str {{\n    var s = \"\"\n    var a: List[{name}] = {r.choice(['[]', '[]', '[xs[0]]'])}\n    var b: List[{name}] = {r.choice(['[]', '[]', '[xs[0], xs[xs.len() - 1]]'])}\n{loop}"
+                f"    let c = a\n    if k % 2 == 0 {{\n        a.push(xs[0])\n        b.push(xs[xs.len() - 1])\n    }}\n"
+                f"    for l in [a, b, c] {{\n        s += \"{{l.len()}}:\"\n        for i in 0..l.len() {{\n            if i < 3 or i % 611 == 5 or i + 2 >= l.len() {{\n                s += \"{{l[i].{f}}},{{l[i].{fields[0][0]}}} \"\n            }}\n        }}\n    }}\n    s\n}}\n")
 
     def program(self):
         r = self.r
@@ -132,7 +169,7 @@ class Gen:
             x = r.choice(L)
             y = r.choice(L)
             name, fields = st
-            op = r.randint(0, 45)
+            op = r.randint(0, 47)
             P, Q = f"{n.lower()}p", f"{n.lower()}q"
             U, V, W = (f"{n.lower()}{x}" for x in 'uvw')
             k = r.randint(0, 7)
@@ -247,6 +284,8 @@ class Gen:
                 body.append(f"    if {x}.len() > 0 {{\n        let e{step} = {x}.remove({k} % {x}.len())\n        {x}.insert({r.randint(0, 7)} % ({x}.len() + 1), e{step})\n    }}")
             elif op == 44:
                 body.append(f"    if {x}.len() > 0 {{\n        {x}.insert({k} % ({x}.len() + 1), {x}[{r.randint(0, 7)} % {x}.len()])\n        {y} = {x}\n        if {x}.len() > 9 {{\n            let e{step} = {x}.remove(1)\n            {x} = [e{step}]\n        }}\n    }}")
+            elif op >= 46:
+                body.append(f"    if {x}.len() > 0 {{\n        print(\"fl \" + fill_{n.lower()}({x}, {r.choice([0, 1, 5, 40, 900, 3000, 9000])}, {r.randint(0, 5)}))\n        print(\"nx \" + next_{n.lower()}({x}, {x}[{k} % {x}.len()], {r.randint(0, 4)}))\n    }}")
             elif op == 45:
                 # two elements change places, each time round in a list of its own or a shared one
                 body.append(f"    var o{step} = {x}\n    for i in 0..{x}.len() / 2 {{\n        let t = {x}[i]\n        {x}[i] = {x}[{x}.len() - 1 - i]\n        {x}[{x}.len() - 1 - i] = t\n    }}\n    {y} = o{step}")
@@ -265,9 +304,9 @@ class Gen:
         return self.decl() + "\nfn main() {\n" + "\n".join(body) + "\n}\n"
 
 
-def sh(cmd, cwd, timeout=120):
+def sh(cmd, cwd, timeout=120, env={}):
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout)
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout, env={**os.environ, **env})
         return p.returncode, p.stdout.decode('utf-8', 'replace').replace('\r\n', '\n'), p.stderr.decode('utf-8', 'replace').replace('\r\n', '\n')
     except subprocess.TimeoutExpired:
         return 'timeout', '', ''
@@ -289,9 +328,9 @@ def one(siq, work, seed):
     if st == 'timeout' or 'error[' in err:
         return seed, 'bad-program', (out + err)[:500], src
     problems = []
-    for name, flags in [('flat', ['--flat-lists', '--check-leaks']), ('flat-noopt', ['--flat-lists', '--no-opt', '--check-leaks']), ('plain', ['--no-flat-lists', '--check-leaks'])]:
+    for name, flags in [('flat', ['--flat-lists', '--check-leaks']), ('flat-noopt', ['--flat-lists', '--no-opt', '--check-leaks']), ('scalars', ['--flat-lists=scalars', '--check-leaks', '--verify']), ('plain', ['--no-flat-lists', '--check-leaks']), ('plain-room', ['--no-flat-lists', '--check-leaks'])]:
         exe = os.path.join(wd, name + ('.exe' if IS_WIN else ''))
-        b = sh([siq, 'build', src, '-o', exe] + flags, wd, 300)
+        b = sh([siq, 'build', src, '-o', exe] + flags, wd, 300, {'SIQ_ROOM': '1'} if name == 'plain-room' else {})
         if b[0] != 0:
             problems.append((name, 'build failed: ' + (b[1] + b[2])[:300]))
             continue
