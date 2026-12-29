@@ -10,6 +10,7 @@
 //! - `pair_fuse`: `zip`/`enumerate` lengths (0..8)x(0..8) + `pairmut_len`/`pairmut_idx` mutant checks
 //! - Unit-stride `vector_loops`: lengths 0..18 + `vecmut_tail`/`vecmut_len` mutant checks
 //! - The passes one by one, the whole pipeline and the claims of `ranges.facts` on drawn functions with loops (parts 10 to 17, `selfhost/src/passcheck.sq`)
+//! - The passes over several functions and over aggregates, on drawn programs (parts 18 to 21, `selfhost/src/progcheck.sq`; natively: `opt_drawn.rs`)
 //! - Special floating-point values: 40 special values (±0, subnormals, ±inf, NaN, powers of 2, extremes)
 
 mod common;
@@ -18,7 +19,7 @@ use std::process::Command;
 use std::time::Instant;
 
 /// The parts of the check (`optcheck.parts()`).
-const PARTS: usize = 18;
+const PARTS: usize = 22;
 
 /// The lines of `siq selfcheck-opt part K` for each of the parts, run as so many processes at the same time. A part that ends with a trap
 /// (a rule under test that overflows or shifts out of range inside the check) gives a `FAIL part K ended ...` line with the first line
@@ -37,7 +38,8 @@ fn selfcheck_parts() -> Vec<String> {
                         0..=7 => "an integer type",
                         8 => "the floats",
                         9 => "the intervals",
-                        _ => "the passes on loops",
+                        10..=17 => "the passes on loops",
+                        _ => "the passes on drawn programs",
                     };
                     lines.insert(0, format!("FAIL part {k} ({what}) ended with {}: {}", out.status, err.lines().next().unwrap_or("")));
                 }
@@ -66,7 +68,7 @@ fn the_rules_of_the_optimizer_agree_with_the_model() {
     // one is sound and so no `FAIL`, but it makes loops slower: it shows in this line, which is then updated on purpose.
     let ranges = lines.iter().find(|l| l.contains("interval pairs")).expect("no interval line");
     assert!(ranges.ends_with("range_add: 0 wider than exact, 0 none though it fits; range_mul: 0 wider than exact, 0 none though it fits"), "{ranges}");
-    // The parts (the eight integer types, the floats, the intervals, eight of the passes), each ending with the number of its cases.
+    // The parts (the eight integer types, the floats, the intervals, twelve of the passes), each ending with the number of its cases.
     let counts: Vec<u64> = lines.iter().filter_map(|l| l.strip_prefix("info: ").and_then(|r| r.strip_suffix(" cases")).and_then(|n| n.parse().ok())).collect();
     assert_eq!(counts.len(), PARTS, "{lines:?}");
     let cases: u64 = counts.iter().sum();

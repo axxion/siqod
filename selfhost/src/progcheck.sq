@@ -1,0 +1,1414 @@
+// The passes over several functions and over aggregates, checked on drawn programs (6.9b, `docs/verification.md`): a generator writes the text of small programs (two to four functions
+// each, with recursion, `mut` and `own` parameters, closures, early returns, prints and traps), many of them in one source file; the file is lowered once and each pass runs
+// alone, in the order of the pipeline, through the driver of a build (`opt.run_checked` with every other pass disabled). After each pass every program must print the same lines and
+// give the same result or the same trap at the same place of the text. `passcheck.sq` does it for the passes of one function on functions made as SIR.
+//
+// The same text is a program (`siq selfcheck-opt drawn SEED COUNT`): `compiler/tests/opt_drawn.rs` runs it natively, with and without the optimizer, against what the
+// interpreter gives here (`siq selfcheck-opt drawn-want SEED COUNT`), which shows what the interpreter cannot: a list written in place while another name holds it, a leak, the SIMD code.
+use pkg.interp
+use pkg.lower
+use pkg.opt
+use pkg.optdbg
+use pkg.sir
+use pkg.tyctx
+use pkg.verify
+const MAXI=9223372036854775807
+const MINI=-9223372036854775807-1
+const OVERFLOW="integer overflow: does not fit in Int"
+const FUEL=60000
+const FUEL_AFTER=200000
+/// The kinds of programs that are drawn.
+pub const KINDS=18
+// Inputs every program can be given, and how many of them each is.
+const POOL=24
+const RUNS=6
+struct Gen{
+s:Int
+// The number of the program that is being written, which its functions carry in their names.
+k:Int
+out:List[Str]
+}
+impl Gen{
+fn below(mut self,n:Int)->Int{
+self.s=self.s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+((self.s>>33)&2147483647)%n
+}
+fn rare(mut self,n:Int)->Bool{
+self.below(n)==0
+}
+fn pick(mut self,xs:List[Str])->Str{
+xs[self.below(xs.len())]
+}
+// A line of the program: `#` is its number, `<<` and `>>` are braces, `@@` is a shift to the right.
+fn put(mut self,line:Str){
+self.out.push(line.replace("#","{self.k}").replace("<<","\{").replace(">>","\}").replace("@@",">>"))
+}
+fn lit(mut self)->Str{
+self.pick(["0","1","2","3","5","7","-1","-2","9223372036854775807","9223372036854775806","(-9223372036854775807)","4611686018427387904"])
+}
+fn low(mut self)->Str{
+self.pick(["0","1","2","3","4","-1"])
+}
+// An `Int` made of the variables and lists: most of the time it fits.
+fn ex(mut self,vars:List[Str],lists:List[Str],d:Int)->Str{
+if d<=0{
+if self.rare(4){
+return self.low()
+}
+return self.pick(vars)
+}
+let a=self.ex(vars,lists,d-1)
+let b=self.ex(vars,lists,d-1)
+match self.below(16){
+0|1|2=>"({a}+{b})"
+3|4=>"({a}-{b})"
+5=>"({a}*{b})"
+6=>"({a}/{b})"
+7=>"({a}%{b})"
+8=>"{self.pick(vars)}.wrap_add({b})"
+9=>"{self.pick(vars)}.wrap_mul({b})"
+10=>"({a}+{self.lit()})"
+11=>"({a}&{b})"
+12|13=>if lists.is_empty(){"({a}^{b})"}else{"{self.pick(lists)}[{b}]"}
+14=>if lists.is_empty(){"({a}|{b})"}else{"({a}+{self.pick(lists)}.len())"}
+_=>a
+}
+}
+// An `Int` that never traps.
+fn calm(mut self,vars:List[Str],d:Int)->Str{
+if d<=0{
+return if self.rare(4){self.low()}else{self.pick(vars)}
+}
+let a=self.pick(vars)
+let b=self.calm(vars,d-1)
+let op=self.pick(["wrap_add","wrap_sub","wrap_mul"])
+if self.rare(4){"({a}&{b})"}else if self.rare(4){"({a}^{b})"}else{"{a}.{op}({b})"}
+}
+fn cond(mut self,vars:List[Str],lists:List[Str])->Str{
+let a=self.ex(vars,lists,1)
+let op=self.pick(["<","<=",">",">=","==","!="])
+let b=if self.rare(2){self.low()}else{self.ex(vars,lists,0)}
+"{a}{op}{b}"
+}
+// The statement that leaves a function early, on some of the calls.
+fn leave(mut self,vars:List[Str],lists:List[Str]){
+if self.rare(2){
+let c=self.cond(vars,lists)
+let e=self.ex(vars,lists,1)
+self.put("if {c}<<")
+self.put("return {e}")
+self.put(">>")
+}
+}
+// `s OP= e`.
+fn grow(mut self,s:Str,e:Str)->Str{
+match self.below(5){
+0|1=>"{s}+={e}"
+2=>"{s}={s}.wrap_mul(31).wrap_add({e})"
+3=>"{s}-={e}"
+_=>"{s}={s}^({e})"
+}
+}
+fn program(mut self,k:Int,kind:Int){
+self.k=k
+match kind{
+0=>self.calls()
+1=>self.changes()
+2=>self.closures()
+3=>self.chosen()
+4=>self.pipeline()
+5=>self.pairs()
+6=>self.twice()
+7=>self.tails()
+8=>self.constants()
+9=>self.structs()
+10=>self.arrays()
+11=>self.variants()
+12=>self.small_lists()
+13=>self.rows()
+14=>self.trees()
+15=>self.names()
+16=>self.movers()
+_=>self.readers()
+}
+}
+fn head(mut self){
+self.put("fn e#(n:Int,m:Int,xs:List[Int],ys:List[Int],fs:List[Float])->Str<<")
+}
+// Calls whose order is seen by the trap that comes first and by what is printed.
+fn calls(mut self){
+let says=self.rare(2)
+self.put("fn a#(x:Int,y:Int)->Int<<")
+self.leave(["x","y"],[])
+self.put("let t={self.ex(["x","y"],[],2)}")
+self.put("{self.ex(["t","x","y"],[],1)}")
+self.put(">>")
+self.put("fn b#(x:Int,xs:List[Int])->Int<<")
+if says{
+self.put("print(\"b# <<x>>\")")
+}
+self.leave(["x"],["xs"])
+self.put("a#({self.ex(["x"],["xs"],1)},{self.ex(["x"],["xs"],1)})+{self.ex(["x"],["xs"],1)}")
+self.put(">>")
+if self.rare(2){
+self.put("fn c#(x:Int,y:Int)->Bool<<")
+self.leave_bool()
+self.put("{self.cond(["x","y"],[])}")
+self.put(">>")
+}else{
+self.put("fn c#(x:Int,y:Int)->Bool<<")
+self.put("{self.cond(["x","y"],[])} {self.pick(["and","or"])} a#(x,y)>{self.low()}")
+self.put(">>")
+}
+self.head()
+self.put("let p=a#({self.ex(["n","m"],["xs"],1)},{self.ex(["n","m"],["ys"],1)}){self.pick(["+","-","*"])}b#({self.ex(["n","m"],[],1)},{self.pick(["xs","ys"])})")
+self.put("var q=0")
+self.put("if c#({self.ex(["n","m"],[],1)},m)<<")
+self.put("q=b#({self.ex(["n","m","p"],["ys"],1)},ys)")
+self.put(">>")
+self.put("for i in 0..{self.pick(["2","3","xs.len()"])}<<")
+self.put(self.grow("q","a#(i,{self.ex(["n","i"],["xs"],1)})"))
+self.put(">>")
+self.put("\"<<p>> <<q>> <<a#({self.low()},{self.low()})>>\"")
+self.put(">>")
+}
+fn leave_bool(mut self){
+let c=self.cond(["x","y"],[])
+self.put("if {c}<<")
+self.put("return {self.pick(["true","false"])}")
+self.put(">>")
+}
+// `mut` and `own` parameters, with another name for the value that changes.
+fn changes(mut self){
+self.put("struct S#<<")
+self.put("a:Int")
+self.put("v:List[Int]")
+self.put(">>")
+self.put("fn a#(mut s:S#,x:Int)->Int<<")
+self.put("s.a+={self.ex(["x"],[],1)}")
+self.leave(["x","s.a"],["s.v"])
+self.put(self.pick(["s.v.push(x)","s.v[{self.ex(["x"],[],0)}]=x","s.v=s.v+[x]","s.a=s.v.len()"]))
+self.put("{self.ex(["s.a","x"],["s.v"],1)}")
+self.put(">>")
+self.put("fn b#(own xs:List[Int],mut c:Int,x:Int)->List[Int]<<")
+self.put("var ys=xs")
+self.put("if x<{self.low()}<<")
+self.put("return ys")
+self.put(">>")
+self.put("c+={self.ex(["x"],["ys"],1)}")
+self.put(self.pick(["ys.push(c)","ys[{self.ex(["x"],["ys"],0)}]=c"]))
+self.put("ys")
+self.put(">>")
+self.put("fn d#(mut p:Int,mut q:Int)->Int<<")
+self.put("let t=p")
+self.put("p={self.ex(["q","t"],[],1)}")
+self.put("q={self.ex(["p","t"],[],1)}")
+self.put("t")
+self.put(">>")
+self.head()
+self.put("var s=S#<<a:n,v:xs>>")
+self.put("let k=s")
+self.put("var c=m")
+self.put("var j=n")
+self.put("let r=a#(mut s,{self.ex(["n","m"],[],0)})")
+self.put("let w=b#(own s.v.clone(),mut c,{self.ex(["n","m"],[],0)})")
+self.put("let z=d#(mut c,mut j)")
+if self.rare(2){
+self.put("let u=a#(mut s,a#(mut s,z))")
+}else{
+self.put("let u=a#(mut s,c)")
+}
+self.put("\"<<r>> <<s.a>> <<s.v>> <<k.a>> <<k.v>> <<c>> <<j>> <<w>> <<z>> <<u>> <<xs>>\"")
+self.put(">>")
+}
+// A function with a loop that is given a closure made at the call.
+fn closures(mut self){
+self.put("fn a#(xs:List[Int],f:|Int|->Int,k:Int)->Int<<")
+self.put("var s=k")
+self.put("for x in xs<<")
+if self.rare(2){
+self.put("if {self.cond(["x","s"],[])}<<")
+self.put(self.pick(["return f(s)","break","continue"]))
+self.put(">>")
+}
+self.put(self.grow("s","f({self.pick(["x","x","s","(x+k)"])})"))
+self.put(">>")
+self.put("s")
+self.put(">>")
+self.put("fn b#(xs:List[Int],f:|Int|->Int,g:|Int,Int|->Bool)->Int<<")
+self.put("var i=0")
+self.put("while i<xs.len() and g(xs[i],i)<<")
+self.put("i+=1")
+self.put(">>")
+self.put("i+a#(xs,|x|f(x){self.pick(["+1","*2","-i",""])},i)")
+self.put(">>")
+self.head()
+self.put("let c={self.ex(["n","m"],["xs"],1)}")
+self.put("let p=a#(xs,|x|{self.ex(["x","c","n"],["ys"],2)},m)")
+self.put("let q=b#({self.pick(["xs","ys"])},|x|{self.ex(["x","m"],[],2)},|x,i|{self.cond(["x","i","c"],[])})")
+self.put("let h=|x|{self.ex(["x","c"],[],1)}")
+self.put("\"<<p>> <<q>> <<h(n)>> <<a#(ys,h,{self.low()})>>\"")
+self.put(">>")
+}
+// A closure that only the run chooses, called in a loop.
+fn chosen(mut self){
+let more=self.rare(2)
+self.put("fn a#(w:Int,c:Int)->|Int,I16|->Int<<")
+self.put("if w%3==0<<")
+self.put("return |x,_y|{self.ex(["x","c","w"],[],2)}")
+self.put(">>")
+if more{
+self.put("if w%3==1<<")
+self.put("return |x,y|{self.ex(["x","y.to[Int]()"],[],1)}+w*c")
+self.put(">>")
+}
+self.put("|x,_y|{self.ex(["x"],[],1)}")
+self.put(">>")
+self.put("fn b#(xs:List[Int],f:|Int,I16|->Int,g:|Int,I16|->Int)->Int<<")
+self.put("var s=0")
+self.put("for i in 0..xs.len()<<")
+self.put(self.grow("s","f(xs[i],{self.pick(["3","-2"])})"))
+self.put("if {self.cond(["s","i"],[])}<<")
+self.put("s=g({self.pick(["s","i"])},1)")
+self.put(">>")
+self.put(">>")
+self.put("s")
+self.put(">>")
+self.head()
+self.put("let f=a#(xs.len(),m)")
+self.put("let g=a#(ys.len()+1,{self.pick(["n","m"])})")
+self.put("let r=b#(xs,f,g)")
+self.put("\"<<r>> <<b#(ys,g,f)>>\"")
+self.put(">>")
+}
+// Pipelines over one list.
+fn pipeline(mut self){
+self.head()
+let quiet=self.rare(2)
+for r in 0..2{
+var t=self.pick(["xs","ys"])
+for _s in 0..1+self.below(3){
+let e=if quiet{self.calm(["x","n","m"],1)}else{self.ex(["x","n","m"],[],1)}
+let c="{if quiet{self.calm(["x","n"],1)}else{self.ex(["x","n"],[],1)}}{self.pick(["<",">","!="])}{self.low()}"
+let one=match self.below(5){
+0|1=>".map(|x|{e})"
+2|3=>".filter(|x|{c})"
+_=>".flat_map(|x|[x,{e}])"
+}
+t="{t}{one}"
+}
+// Two stages that trap in different ways, each on elements of its own: the order of the stages is seen by the message.
+if self.rare(3){
+let one=self.pick([".map(|x|n/(x-{self.low()}))",".filter(|x|m%(x-{self.low()})<3)",".map(|x|x+9223372036854775804)"])
+let two=self.pick([".map(|x|x+9223372036854775805)",".map(|x|m/(x-{self.low()}))",".filter(|x|x*4611686018427387904>=0)"])
+t="{self.pick(["xs","ys"])}{one}{two}"
+}
+if self.rare(4){
+t="{self.pick(["xs","ys"])}.map(|x|{self.pick(["n/(x-{self.low()})","x*4611686018427387904"])}).{self.pick(["any(|x|x>=0)","all(|x|x<0)","any(|x|x<2)"])}"
+self.put("let r{r}={t}")
+continue
+}
+let e=if quiet{self.calm(["x","a","m"],1)}else{self.ex(["x","a","m"],[],1)}
+let c=if quiet{"{self.calm(["x"],1)}>{self.low()}"}else{self.cond(["x","n"],[])}
+let last=match self.below(7){
+0|1=>".sum()"
+2=>".fold({self.pick(["n","0","m"])},|a,x|{e})"
+3=>".any(|x|{c})"
+4=>".all(|x|{c})"
+5=>".count(|x|{c})"
+_=>""
+}
+self.put("let r{r}={t}{last}")
+}
+self.put("let q0=xs.map(|x|{self.calm(["x","n"],1)})")
+self.put("let q1=q0.{self.pick(["sum()","filter(|x|x>1).len()","count(|x|x<m)"])}")
+self.put("let q2={self.pick(["q0.len()","q0.map(|x|x^1).len()","q0.any(|x|x==n)"])}")
+self.put("let r2=fs.map(|x|x*{self.pick(["0.5","3.0"])}).filter(|x|x{self.pick(["<",">"])}{self.pick(["0.0","1.0"])}).sum()")
+self.put("\"<<r0>> <<r1>> <<q1>> <<q2>> <<if r2!=r2<<0>>else<<r2.bits()>>>>\"")
+self.put(">>")
+}
+// Lists of pairs that a loop or a combinator reads.
+fn pairs(mut self){
+self.head()
+self.put("var s=m")
+let l=self.pick(["ys","xs","ys.map(|x|x^1)"])
+self.put("for (a,b) in xs.zip({l})<<")
+self.put(self.grow("s",self.ex(["a","b","n"],[],1)))
+if self.rare(3){
+self.put("if {self.cond(["a","s"],[])}<<")
+self.put(self.pick(["break","continue"]))
+self.put(">>")
+}
+self.put(">>")
+self.put("var t=0")
+self.put("for (i,a) in {self.pick(["xs","ys"])}.enumerate()<<")
+self.put(self.grow("t",self.ex(["i","a","n"],["ys"],1)))
+self.put(">>")
+self.put("let u=xs.zip(ys){self.pick([".map(|(a,b)|{self.ex(["a","b"],[],1)}).sum()",".filter(|(a,b)|a<b).len()",".fold(0,|c,p|c+p.0*p.1)",".any(|(a,b)|{self.cond(["a","b"],[])})",".count(|(a,b)|a>=b)"])}")
+self.put("let w=ys.enumerate(){self.pick([".map(|(i,a)|{self.ex(["i","a"],[],1)}).sum()",".filter(|(i,a)|i<a).len()",".all(|(i,a)|{self.cond(["i","a"],[])})",".fold(n,|c,p|c.wrap_mul(3)+p.0-p.1)"])}")
+// (A source that is changed later is not read in place of the pairs, so that is drawn now and then only.)
+self.put("var v=xs")
+if self.rare(3){
+self.put("for (a,b) in {self.pick(["v.zip(ys)","v.enumerate()","ys.zip(v)","v.zip(v)"])}<<")
+self.put(self.pick(["v[0]=a.wrap_add(b)","v.push(a^b)","v[v.len()-1]=b"]))
+self.put(self.grow("s",self.pick(["v[0]","a","(b^v.len())"])))
+self.put(">>")
+}
+if self.rare(2){
+self.put("var ps=xs.zip(ys)")
+self.put("ps.push((n,m))")
+self.put("for (a,b) in ps<<")
+self.put("t=t.wrap_add(a.wrap_mul(b))")
+self.put(">>")
+}
+self.put("\"<<s>> <<t>> <<u>> <<w>> <<v>>\"")
+self.put(">>")
+}
+// A function that calls itself twice, a function that prints and traps, and calls that are made twice.
+fn twice(mut self){
+let two=self.rare(2)
+let says=self.rare(3)
+self.put("fn a#(x:Int,y:Int)->Int<<")
+if says{
+self.put("print(\"a# <<x>>\")")
+}
+self.put("if x<{self.pick(["1","2"])}<<")
+self.put("return {self.ex(["x","y"],[],1)}")
+self.put(">>")
+if two{
+self.put("a#(x-1,{self.pick(["y","y+1","x","(y^x)"])}){self.pick(["+","-","^","*"])}a#({self.pick(["x-2","x-1","x/2"])},{self.pick(["y","y-1","x"])})")
+}else{
+self.put("a#(x-1,a#({self.pick(["x-2","x/2","x-1"])},{self.pick(["y","y-1"])}))+{self.pick(["1","y","x"])}")
+}
+self.put(">>")
+self.put("fn b#(x:Int,y:Int)->Int<<")
+if self.rare(2){
+self.put("print(\"b# <<x>> <<y>>\")")
+}
+self.put("var s=0")
+self.put("for i in 0..{self.pick(["3","y&7"])}<<")
+self.put(self.grow("s",self.ex(["x","y","i"],[],1)))
+self.put(">>")
+self.put("s+{self.ex(["x","y"],[],1)}")
+self.put(">>")
+self.head()
+self.put("let d=n&7")
+self.put("let p=a#(d,m)")
+let c="b#({self.pick(["m","d","n"])},{self.pick(["d","n"])})"
+self.put("let q={c}{self.pick(["+","-","^"])}{c}")
+self.put("let t=a#({self.pick(["d","n&3"])},7)^a#(d,7)")
+self.put("let r=b#(m,{self.pick(["d","1"])})+b#({self.pick(["m","d"])},d)")
+self.put("\"<<p>> <<q>> <<r>> <<t>> <<a#({self.pick(["6","3","5"])},{self.pick(["2","9223372036854775807","0"])})>> <<b#({self.lit()},{self.low()})>>\"")
+self.put(">>")
+}
+// Functions that end in a call of themselves.
+fn tails(mut self){
+self.put("fn a#(x:Int,s:Int,u:Int,f:Float)->Int<<")
+self.put("if x<={self.pick(["0","1"])}<<")
+self.put("return {self.pick(["s","s^u","s.wrap_add(x)"])}")
+self.put(">>")
+self.put("if x&{self.pick(["1","2","4"])}==0<<")
+self.put("return a#({self.pick(["x@@1","x.wrap_sub(1)"])},{self.calm(["s","x"],1)},{self.pick(["u","s","x"])},f)")
+self.put(">>")
+self.put("a#(x.wrap_sub({self.pick(["1","2"])}),{self.calm(["s","x","u"],2)},{self.pick(["u","s","u.wrap_add(x)"])},f)")
+self.put(">>")
+self.put("fn b#(x:Int,u:Int)->Int<<")
+let base=self.pick(["x","1","0","3","4611686018427387904","9223372036854775800","9223372036854775800"])
+let k=self.pick(["1","2","3"])
+self.put("if x<{k}<<")
+self.put(if base=="x"{"return x"}else{"return {base}"})
+self.put(">>")
+match self.below(6){
+0=>self.put("b#(x-1,u)+b#(x-{self.pick(["2","1","3"])},u)")
+1|4|5=>self.put("{self.pick(["1","1","3","x","u"])}+b#(x-1,u)")
+2=>self.put("b#(x-{self.pick(["2","3"])},u)+b#(x-1,u)")
+_=>self.put("b#(x-1,u+{self.pick(["1","0"])})+{self.pick(["1","x"])}")
+}
+self.put(">>")
+self.put("fn c#(x:Int,s:Int)->Int<<")
+self.put("if x==0<<")
+self.put("return s")
+self.put(">>")
+self.put("c#(x-1,{self.ex(["s","x"],[],1)})")
+self.put(">>")
+self.head()
+self.put("let d=n&15")
+self.put("let p=a#(d,m,{self.pick(["7","n"])},1.5)")
+self.put("let q=b#({self.pick(["d","n&7","n%9"])},{self.pick(["m&3","1","d"])})")
+self.put("\"<<p>> <<q>> <<c#(n&3,m)>>\"")
+self.put(">>")
+}
+// Constant, equal and unused arguments.
+fn constants(mut self){
+self.put("fn a#(xs:List[Int],k:Int,up:Bool,u:Int,w:Str)->Int<<")
+self.put("var s={self.pick(["0","k"])}")
+self.put("for x in xs<<")
+self.put("if up<<")
+self.put(self.grow("s",self.pick(["x*k","x+k","x%k"])))
+self.put(">>else if k{self.pick(["==2",">1","<3"])}<<")
+self.put(self.grow("s",self.pick(["x","x&k"])))
+self.put(">>")
+self.put(">>")
+self.put("s")
+self.put(">>")
+self.put("fn b#(x:Int,k:Int,u:Int,w:Str)->Int<<")
+self.put("if x<=0<<")
+self.put("return k")
+self.put(">>")
+self.put("if k{self.pick([">2","==1","<2"])}<<")
+self.put("return b#(x-1,k,u,w)+{self.pick(["k","x"])}")
+self.put(">>")
+self.put("b#(x-{self.pick(["1","2"])},{self.pick(["k","k","k+1"])},{self.pick(["u","u+1"])},w)*{self.pick(["1","2","k"])}")
+self.put(">>")
+self.head()
+let same=self.pick(["true","false"])
+let c=self.pick(["1","2","3"])
+self.put("let p=a#(xs,{c},{same},{self.ex(["n","m"],["xs"],1)},\"a\")")
+self.put("let q=a#(ys,{self.pick([c,"2","0"])},{self.pick([same,"true"])},{self.ex(["n","m"],[],1)},\"b\")")
+self.put("let r=b#(n&7,{c},{self.ex(["m"],[],1)},\"c\")")
+self.put("let t=b#(m&7,{self.pick([c,c,"m&3"])},n,\"<<n>>\")")
+self.put("\"<<p>> <<q>> <<r>> <<t>> <<a#(xs+ys,{self.pick(["3","n"])},{self.pick(["n<m","true"])},0,\"\")>>\"")
+self.put(">>")
+}
+// Structs and tuples that a loop carries or a branch chooses.
+fn structs(mut self){
+self.put("struct P#<<")
+self.put("a:Int")
+self.put("b:Int")
+self.put(">>")
+self.put("struct Q#<<")
+self.put("p:P#")
+self.put("c:Int")
+self.put(">>")
+self.put("fn a#(p:P#,x:Int)->P#<<")
+self.put("P#<<a:{self.ex(["p.a","p.b","x"],[],1)},b:{self.ex(["p.a","p.b","x"],[],1)}>>")
+self.put(">>")
+self.put("fn b#(x:Int,y:Int)->(Int,Int)<<")
+self.put("if {self.cond(["x","y"],[])}<<")
+self.put("return (y,x)")
+self.put(">>")
+self.put("({self.ex(["x","y"],[],1)},{self.ex(["x","y"],[],1)})")
+self.put(">>")
+self.head()
+self.put("var p=P#<<a:n,b:m>>")
+self.put("var q=Q#<<p:p,c:1>>")
+self.put("var t=(m,n)")
+self.put("for x in xs<<")
+self.put("p={self.pick(["a#(p,x)","P#<<a:p.b,b:p.a>>","P#<<a:x,b:p.a>>"])}")
+self.put("if {self.cond(["x","p.a","q.c"],[])}<<")
+self.put(self.pick(["q.p=p","q=Q#<<p:p,c:q.c+1>>","q.p.b=x"]))
+self.put(">>else<<")
+self.put(self.pick(["q.c+=p.b","t=(t.1,p.a)","p.a=q.p.b"]))
+self.put(">>")
+self.put("t={self.pick(["b#(t.0,x)","(t.1,t.0)","b#(x,t.1)"])}")
+self.put(">>")
+self.put("let (u,w)=if n<m<<t>>else<<b#(p.a,p.b)>>")
+self.put("(p.a,p.b)=(p.b,p.a)")
+self.put("\"<<p.a>> <<p.b>> <<q.p.a>> <<q.p.b>> <<q.c>> <<t.0>> <<u>> <<w>>\"")
+self.put(">>")
+}
+// Small arrays, read and written at an index of the run.
+fn arrays(mut self){
+let big=self.rare(3)
+let len=if big{"5"}else{self.pick(["2","3","4"])}
+let all=["n","m","3","n^m","1"]
+let vals=all[0..len.int()].join(",")
+self.put("fn a#(i:Int)->Int<<")
+self.put("let t:Array[Int,4]=[7,1,9223372036854775807,-3]")
+self.put("t[i{self.pick(["","&3","%4"])}]")
+self.put(">>")
+self.head()
+self.put("var c:Array[Int,{len}]=[{vals}]")
+self.put("let k=c")
+self.put("for x in xs<<")
+self.put("c[{self.pick(["x&1","x&1","x","1"])}]{self.pick(["+=1","=x","+=x"])}")
+self.put(">>")
+self.put("let w=if {self.cond(["n","m"],[])}<<c>>else<<k>>")
+self.put("\"<<w[{self.pick(["n&1","m","n&3","0"])}]>> <<c[1]>> <<k[{self.pick(["m&1","n"])}]>> <<a#({self.pick(["n","m","xs.len()"])})>> <<c>>\"")
+self.put(">>")
+}
+// Values of enums that a branch makes and a `match` takes apart.
+fn variants(mut self){
+self.put("enum E#<<")
+self.put("A")
+self.put("B(Int)")
+self.put("C(Int,Int)")
+self.put("D(Str)")
+self.put(">>")
+self.put("fn a#(x:Int,y:Int)->E#<<")
+self.put("if {self.cond(["x","y"],[])}<<")
+self.put("return E#.{self.pick(["A","B(y)"])}")
+self.put(">>")
+self.put("if x&1==0<<E#.B({self.ex(["x","y"],[],1)})>>else if x&2==0<<E#.C(y,x)>>else<<E#.D(\"<<x>>\")>>")
+self.put(">>")
+self.put("fn b#(e:E#,x:Int)->Int<<")
+self.put("match e<<")
+self.put("A=>{self.pick(["x","0"])}")
+self.put("B(p)=>{self.ex(["p","x"],[],1)}")
+self.put("C(p,q)=>{self.ex(["p","q"],[],1)}")
+self.put("D(s)=>s.len()")
+self.put(">>")
+self.put(">>")
+self.put("fn c#(xs:List[Int],x:Int)->Opt[Int]<<")
+self.put("for (i,v) in xs.enumerate()<<")
+self.put("if v==x<<")
+self.put("return some(i)")
+self.put(">>")
+self.put(">>")
+self.put("none")
+self.put(">>")
+self.put("fn d#(x:Int,y:Int)->Res[Int,Str]<<")
+self.put("if y==0<<err(\"z<<x>>\")>>else<<ok({self.ex(["x","y"],[],1)})>>")
+self.put(">>")
+self.head()
+self.put("var s=0")
+self.put("var last=E#.A")
+self.put("for x in xs<<")
+self.put("let e={self.pick(["a#(x,m)","if x<m<<E#.B(x)>>else<<a#(m,x)>>","if x&1==0<<E#.C(x,s)>>else<<E#.A>>"])}")
+self.put(self.grow("s","b#(e,x)"))
+self.put("let h=if x<{self.pick(["m","2"])}<<E#.B({self.calm(["x","m"],1)})>>else if x&1==0<<E#.C(x,{self.pick(["m","n","7"])})>>else<<E#.C({self.pick(["m","n"])},x)>>")
+self.put("s=s^match h<<")
+self.put("A=>1")
+self.put("B(p)=>p")
+self.put("C(p,q)=>{self.calm(["p","q"],1)}.wrap_sub(q)")
+self.put("D(_)=>2")
+self.put(">>")
+self.put("if x&1==0<<")
+self.put("last=e")
+self.put(">>")
+self.put(">>")
+self.put("let o=match c#({self.pick(["xs","ys"])},{self.pick(["n","m","3"])})<<")
+self.put("some(i)=>i+{self.ex(["n","i"],[],1)}")
+self.put("none=>{self.low()}")
+self.put(">>")
+self.put("let g=match d#(n,m)<<")
+self.put("ok(v)=>\"<<v>>\"")
+self.put("err(t)=>t")
+self.put(">>")
+self.put("\"<<s>> <<b#(last,n)>> <<o>> <<g>>\"")
+self.put(">>")
+}
+// Lists that are written out, read and changed here only.
+fn small_lists(mut self){
+self.put("fn a#(i:Int,x:Int)->Int<<")
+self.put("[x,{self.pick(["x^1","i","7"])},{self.low()}][{self.pick(["i","i&1","1","i%3"])}]")
+self.put(">>")
+self.head()
+let len=2+self.below(3)
+let some_=["n","m","1","n^3"]
+let vals=some_[0..len].join(",")
+self.put("var l=[{vals}]")
+self.put("let k=l")
+self.put("for x in xs<<")
+let i=self.below(len+(if self.rare(4){1}else{0}))
+let j=self.below(len)
+self.put("l[{i}]={self.pick(["l[{j}]+x","l[{j}]^x","x","l[{j}]"])}")
+if self.rare(2){
+self.put("if {self.cond(["x","l[{j}]"],[])}<<")
+self.put("l[{j}]=l[0]")
+self.put(">>")
+}
+self.put(">>")
+self.put("var s=0")
+self.put("for q in [n,{self.ex(["n","m"],[],1)},m]<<")
+self.put(self.grow("s","q"))
+self.put(">>")
+if self.rare(2){
+self.put("for r in 0..l.len()<<")
+self.put(self.grow("s","l[r]"))
+self.put(">>")
+}else{
+self.put("s=s^l[1]")
+}
+self.put("\"<<l[0]>> <<l[{j}]>> <<k[{i%len}]>> <<s>> <<a#({self.pick(["n","1","m","0"])},m)>> <<a#({self.pick(["2","3","0"])},n)>>\"")
+self.put(">>")
+}
+// A list of structs that is popped, removed from and read by field.
+fn rows(mut self){
+self.put("struct R#<<")
+self.put("a:Int")
+self.put("b:Int")
+self.put(">>")
+self.put("fn a#(mut l:List[R#],x:Int)->Int<<")
+self.put("let r=l.remove({self.pick(["0","x&1","x"])})")
+self.put("{self.pick(["r.a","r.b","r.a-r.b"])}")
+self.put(">>")
+self.head()
+self.put("var l:List[R#]=[]")
+self.put("for x in xs<<")
+self.put("l.push(R#<<a:x,b:{self.ex(["x","n"],[],1)}>>)")
+self.put(">>")
+self.put("let k=l")
+self.put("var s=0")
+self.put("while l.len()>{self.pick(["0","1","2"])}<<")
+self.put("let r=l.pop().unwrap()")
+self.put(self.grow("s",self.pick(["r.a","r.b","r.a^r.b"])))
+if self.rare(2){
+self.put("if {self.cond(["r.a","s"],[])}<<")
+self.put(self.pick(["l.push(R#<<a:0,b:s>>)\nbreak","break"]))
+self.put(">>")
+}
+self.put(">>")
+self.put("if l.len()>0<<")
+self.put("l[{self.pick(["0","m&1","m"])}].{self.pick(["a","b"])}=n")
+self.put("let r=l.remove({self.pick(["0","m"])})")
+self.put("s=s^r.{self.pick(["a","b"])}")
+self.put(">>")
+self.put("var g=k")
+self.put("let t=if g.len()>0<<a#(mut g,m)>>else<<0>>")
+// A loop that stores fields of a list that `k` holds too.
+self.put("var w=k")
+self.put("for i in 0..{self.pick(["w.len()","w.len()","w.len()-1"])}<<")
+self.put("w[i].a={self.pick(["w[i].b^i","w[i].a.wrap_add(w[i].b)","i"])}")
+self.put("w[i].b={self.pick(["w[i].a.wrap_mul(3)","w[i].b^n","w[0].a"])}")
+self.put(">>")
+self.put("var h=0")
+self.put("for r in w<<")
+self.put("h=h.wrap_mul(31).wrap_add(r.a^r.b)")
+self.put(">>")
+self.put("for r in k<<")
+self.put("h=h.wrap_mul(31).wrap_add(r.a^r.b)")
+self.put(">>")
+self.put("\"<<s>> <<t>> <<h>> <<k.len()>> <<g.len()>> <<l.len()>>\"")
+self.put(">>")
+}
+// Sums of floats whose bits depend on the order of the additions.
+fn trees(mut self){
+self.put("fn a#(x:Float)->Str<<")
+self.put("if x!=x<<\"nan\">>else<<\"<<x.bits()>>\">>")
+self.put(">>")
+self.put("fn b#(a:List[Float],b:List[Float],k:Float)->Float<<")
+self.put("var s={self.pick(["0.0","k"])}")
+self.put("for i in 0..a.len()<<")
+self.put("s+={self.pick(["a[i]*b[i]","a[i]*k+b[i]","a[i]","(a[i]-b[i])*(a[i]-b[i])"])}")
+self.put(">>")
+self.put("s")
+self.put(">>")
+self.put("fn c#(own a:List[Float],b:List[Float],k:Float)->List[Float]<<")
+self.put("var o=a")
+self.put("for i in 0..{self.pick(["b.len()","o.len()"])}<<")
+self.put("o[i]={self.pick(["o[i]+b[i]*k","b[i]*k","o[i]-b[i]","b[i]"])}")
+self.put(">>")
+self.put("o")
+self.put(">>")
+self.head()
+self.put("let gs=fs.map(|x|x*{self.pick(["3.0","0.1","-1.0"])})")
+self.put("var hs=fs")
+self.put("hs.{self.pick(["reverse()","push(1.5)","reverse()"])}")
+self.put("let o=c#(own gs.clone(),{self.pick(["fs","hs"])},{self.pick(["0.1","3.0","-0.0"])})")
+self.put("let t=a#(o.sum_tree())")
+self.put("let d=if n!=1<<a#(fs.dot({self.pick(["gs","o","hs","fs"])}))>>else<<\"-\">>")
+self.put("\"<<a#(fs.sum_tree())>> <<a#(fs.sum())>> <<t>> <<d>> <<a#(b#(fs,gs,0.3))>> <<fs.map(a#).join(\",\")>> <<gs.map(a#).join(\",\")>> <<o.map(a#).join(\",\")>>\"")
+self.put(">>")
+}
+// Several names for one list, a row or a struct that holds it, and writes through one of them.
+fn names(mut self){
+self.put("struct H#<<")
+self.put("v:List[Int]")
+self.put("w:List[List[Int]]")
+self.put(">>")
+self.put("fn a#(mut a:List[Int],b:List[Int],i:Int,x:Int)->Int<<")
+self.put("a[i]=x")
+self.put("{self.pick(["b[i]","a[i]+b[0]","b.len()+b[i]"])}")
+self.put(">>")
+self.put("fn b#(mut g:List[List[Int]],r:Int,n:Int)<<")
+self.put("for j in 0..n<<")
+self.put("g[r][j]{self.pick(["+=g[0][j]","=j","-=1","+=g[r][0]"])}")
+self.put(">>")
+self.put(">>")
+self.head()
+self.put("var v=xs")
+self.put("let k=v")
+self.put("var g=[xs,ys,xs]")
+self.put("let row=g[{self.pick(["0","1","2"])}]")
+self.put("let h=g")
+for _k in 0..2+self.below(4){
+self.put(self.pick(["v.push(m)","v.reverse()","g[1]=v","g.push(row)","b#(mut g,{self.pick(["0","1","2"])},{self.pick(["2","3","g[0].len()"])})","if v.len()>0<<\nv[0]=n\n>>","if v.len()>1<<\n(v[0],v[1])=(v[1],v[0])\n>>","if g[0].len()>0<<\ng[0][0]=m\n>>","g[0]=g[2]"]))
+}
+self.put("let p=if v.len()>0<<a#(mut v,{self.pick(["v.clone()","k","row","g[0]"])},{self.pick(["0","v.len()-1","n&1"])},m)>>else<<0>>")
+self.put("var s=H#<<v:v,w:g>>")
+self.put("let t=s")
+self.put("s.v.push(p)")
+self.put("if s.w[0].len()>0<<")
+self.put("s.w[0][0]=s.w[0][0]^{self.pick(["1","m"])}")
+self.put(">>")
+self.put("let f=|x|s.v.len()+x")
+self.put("s.v=[]")
+self.put("\"<<v>> <<k>> <<g>> <<row>> <<h>> <<p>> <<s.v>> <<s.w>> <<t.v>> <<t.w>> <<f(1)>> <<xs>> <<ys>>\"")
+self.put(">>")
+}
+// Rows of a list that change places, go to another list and come back, while a second name holds the list.
+fn movers(mut self){
+let texts=self.rare(2)
+self.put("struct R#<<")
+self.put("a:Int")
+if texts{
+self.put("t:Str")
+}
+self.put("b:Int")
+self.put(">>")
+let new=|a:Str,b:Str|if texts{"R#<<a:{a},t:\"t<<{b}>>\",b:{b}>>"}else{"R#<<a:{a},b:{b}>>"}
+self.put("fn a#(mut l:List[R#],i:Int,j:Int)<<")
+self.put("let t=l[i]")
+self.put(self.pick(["l[i]=l[j]\nl[j]=t","l[i]=l[j]\nl[j]=t\nl[0].a+=1"]))
+if self.rare(2){
+// A function that is not inlined gets the list from a caller that holds it under another name.
+self.put("if i+1<j-1<<\na#(mut l,i+1,j-1)\n>>")
+}
+self.put(">>")
+self.put("fn b#(mut l:List[R#],mut o:List[R#],i:Int,x:Int)->Int<<")
+self.put("let r=l.remove(i)")
+self.put(self.pick(["o.push(r)","o.insert(0,r)","o.insert(x,r)","l.insert(x,r)","if r.a>x<<\no.push(r)\n>>else<<\nl.push(r)\n>>"]))
+self.put(self.pick(["r.b","l.len()","r.a+x"]))
+self.put(">>")
+self.put("fn c#(l:List[R#])->Str<<")
+self.put("var s=\"\"")
+self.put("for r in l<<")
+self.put("s+=\"<<r.a>>:{if texts{"<<r.t>>:"}else{""}}<<r.b>> \"")
+self.put(">>")
+self.put("s")
+self.put(">>")
+self.head()
+self.put("var l:List[R#]=[]")
+self.put("for i in 0..xs.len()<<")
+self.put("l.push({new("xs[i]",self.pick(["i","n","xs[0]"]))})")
+self.put(">>")
+self.put("var o:List[R#]=[]")
+self.put("let k=l")
+self.put("var s=0")
+if self.rare(2){
+// The first change of a list that `k` holds too is a store of a row.
+self.put("if l.len()>1<<\na#(mut l,0,{self.pick(["1","l.len()-1"])})\n>>")
+}
+for _k in 0..2+self.below(3){
+self.put(self.pick(["if l.len()>1<<\na#(mut l,{self.pick(["0","1","n&1"])},{self.pick(["l.len()-1","1","m&1"])})\n>>","a#(mut l,{self.pick(["0","n"])},{self.pick(["0","m","1"])})","if l.len()>0<<\ns=s^b#(mut l,mut o,{self.pick(["0","l.len()-1","n&1"])},{self.pick(["0","m&1"])})\n>>","s=s^b#(mut o,mut l,{self.pick(["0","m"])},0)","l.insert({self.pick(["0","l.len()","n"])},{new("m","n")})","if l.len()>0<<\nlet r=l[0]\nl.insert(l.len(),r)\n>>","o=l"]))
+}
+self.put("\"<<c#(l)>>|<<c#(o)>>|<<c#(k)>>|<<s>>\"")
+self.put(">>")
+}
+// Structs that functions only read, some passed on by a recursion, and tuples with a struct in them.
+fn readers(mut self){
+let texts=self.rare(2)
+self.put("struct P#<<")
+self.put("a:Int")
+self.put("b:Int")
+if texts{
+self.put("t:Str")
+}
+self.put(">>")
+self.put("struct Q#<<")
+self.put("a:Int")
+self.put("b:Int")
+self.put(">>")
+let len=if texts{"p.t.len()"}else{"p.b"}
+self.put("fn a#(p:P#,x:Int)->Int<<")
+self.leave(["x","p.a"],[])
+self.put("{self.pick([len,"p.b","p.a"])}{self.pick(["+","-","^"])}{self.ex(["x","p.b","p.a"],[],1)}")
+self.put(">>")
+self.put("fn b#(p:P#,q:P#,l:List[P#],i:Int)->Int<<")
+self.put("if i>=l.len()<<")
+self.put("return p.a-q.b")
+self.put(">>")
+self.put("b#({self.pick(["l[i],p","p,l[i]","q,p","l[i],q"])},l,i+1){self.pick(["+","^"])}a#({self.pick(["p","q","l[i]"])},i)")
+self.put(">>")
+self.put("fn c#(p:P#,mut o:List[P#],i:Int)->Int<<")
+self.put(self.pick(["o.push(p)","o[i]=p","o[0]=p","o[0]=p\no.push(p)","o[0]=p\no.push(p)","o=[]"]))
+self.put("p.a-p.b+o.len()")
+self.put(">>")
+self.put("fn d#(t:(Int,Q#,Int),x:Int)->Int<<")
+self.put("if x>{self.low()}<<")
+self.put("return t.1.b{self.pick(["-t.0","^t.2","+t.1.a"])}")
+self.put(">>")
+self.put(self.pick(["t.2","t.1.a","t.0-t.1.b"]))
+self.put(">>")
+self.head()
+self.put("var l:List[P#]=[]")
+self.put("var ps:List[(Int,Q#,Int)]=[]")
+self.put("for i in 0..xs.len()<<")
+self.put("l.push(P#<<a:xs[i],b:{self.pick(["i","n","m"])}{if texts{",t:\"<<xs[i]>>\""}else{""}}>>)")
+self.put("ps.push((i,Q#<<a:xs[i],b:n>>,{self.pick(["m","xs[0]","i"])}))")
+self.put(">>")
+self.put("let k=l")
+self.put("var s=0")
+self.put("for i in 0..{self.pick(["l.len()","l.len()","ys.len()"])}<<")
+self.put(self.grow("s",self.pick(["a#(l[i],n)","a#(l[i],i)","c#(l[i],mut l,i)"])))
+self.put(self.grow("s",self.pick(["ps[i].1.b","ps[i].2","d#(ps[i],i)","ps[i].1.a-ps[i].0"])))
+if self.rare(2){
+self.put("ps[i].{self.pick(["2","1.b","0"])}=s")
+}
+self.put(">>")
+self.put("let u=if l.len()>1<<b#(l[0],l[{self.pick(["1","n"])}],l,{self.pick(["0","1"])})>>else<<0>>")
+self.put("let w=if ps.len()>0<<\nlet t=ps[{self.pick(["0","m&1","n"])}]\nt.1.a^t.1.b^d#(t,m)\n>>else<<0>>")
+self.put("var h=0")
+self.put("for e in ps<<")
+self.put("h=h.wrap_mul(31).wrap_add(e.0^e.1.a^e.1.b).wrap_mul(7).wrap_add(e.2)")
+self.put(">>")
+self.put("for p in l<<")
+self.put("h=h.wrap_mul(31).wrap_add(p.a).wrap_mul(7).wrap_add(p.b)")
+self.put(">>")
+self.put("\"<<s>> <<u>> <<w>> <<h>> <<l.len()>> <<k.len()>>\"")
+self.put(">>")
+}
+}
+/// What a program is given.
+struct Input{
+n:Int
+m:Int
+xs:List[Int]
+ys:List[Int]
+fs:List[Float]
+}
+// The inputs, the same for every program of a file.
+fn pool(seed:Int)->List[Input]{
+var g=Gen{s:seed.wrap_mul(7919).wrap_add(17),k:0,out:[]}
+let ends=[0,1,2,3,5,-1,-2,7,MAXI,MINI,MAXI-1,4611686018427387904]
+let sizes=[0,1,2,3,3,4,5,8]
+let third=1.0/3.0
+let floats=[1e16,1.0,-1e16,0.1,third,-0.0,1.0,3.5,-0.1,2.5e-308,5e-324,1e308,0.7,-third,0.0]
+let odd=[Float.from_bits(9218868437227405312),Float.from_bits(-4503599627370496),Float.from_bits(9221120237041090560)]
+var out:List[Input]=[]
+for k in 0..POOL{
+let calm=k%3!=2
+let one=|mut g:Gen|if calm or g.rare(3){g.below(9)-1}else{ends[g.below(ends.len())]}
+let n=one(mut g)
+let m=one(mut g)
+var xs:List[Int]=[]
+var ys:List[Int]=[]
+let nx=sizes[g.below(sizes.len())]
+let ny=if g.rare(2){nx}else{sizes[g.below(sizes.len())]}
+for _i in 0..nx{
+xs.push(one(mut g))
+}
+for _i in 0..ny{
+ys.push(one(mut g))
+}
+var fs:List[Float]=[]
+let nf=if k<19{k}else{g.below(19)}
+for _i in 0..nf{
+fs.push(if k%6==5 and g.rare(5){odd[g.below(3)]}else{floats[g.below(floats.len())]})
+}
+out.push(Input{n:n,m:m,xs:xs,ys:ys,fs:fs})
+}
+out
+}
+fn int_text(n:Int)->Str{
+if n==MINI{"(-9223372036854775807-1)"}else{"{n}"}
+}
+/// The text of `count` programs of each kind, with a `main` that runs those its arguments name: pairs of a program and of an input.
+pub fn text(seed:Int,count:Int)->Str{
+var g=Gen{s:seed.wrap_mul(1000003).wrap_add(5),k:0,out:[]}
+for k in 0..count*KINDS{
+g.program(k,k%KINDS)
+}
+g.k=0
+g.put("fn one(k:Int,n:Int,m:Int,xs:List[Int],ys:List[Int],fs:List[Float])->Str<<")
+g.put("match k<<")
+for k in 0..count*KINDS{
+g.put("{k}=>e{k}(n,m,xs,ys,fs)")
+}
+g.put("_=>\"\"")
+g.put(">>")
+g.put(">>")
+g.put("fn main()<<")
+g.put("var ns:List[Int]=[]")
+g.put("var ms:List[Int]=[]")
+g.put("var xss:List[List[Int]]=[]")
+g.put("var yss:List[List[Int]]=[]")
+g.put("var fss:List[List[Float]]=[]")
+for p in pool(seed){
+g.put("ns.push({int_text(p.n)})")
+g.put("ms.push({int_text(p.m)})")
+g.put("xss.push([{p.xs.map(int_text).join(",")}])")
+g.put("yss.push([{p.ys.map(int_text).join(",")}])")
+g.put("fss.push([{p.fs.map(|x|"Float.from_bits({x.bits()})").join(",")}])")
+}
+g.put("let a=args()")
+g.put("var i=0")
+g.put("while i+1<a.len()<<")
+g.put("let j=a[i+1].int()")
+g.put("print(\"= <<a[i]>> <<j>>\")")
+g.put("print(one(a[i].int(),ns[j],ms[j],xss[j],yss[j],fss[j]))")
+g.put("i+=2")
+g.put(">>")
+g.put(">>")
+"{g.out.join("\n")}\n"
+}
+// ------------------------------------------------------------------------------ running them
+struct Out{
+// What was printed and the result, or the message of the trap.
+text:Str
+trap:Bool
+// The places of the text the trap passed through, innermost first.
+at:List[Int]
+// The instruction left its test out and failed.
+bare:Str
+spent:Bool
+}
+// The room for the values of one function in the number of a place.
+const STRIDE=65536
+// The functions with each value's own number as its place.
+// `List.fld.K` and `Tuple.fld.K` of a flat tuple count the words of the row; the interpreter, which has no rows, gets the part and the field in it.
+fn tuple_word(cx:tyctx.Cx,f:sir.Func,name:Str,x:Int)->Str{
+let w=name.split(".")
+if w.len()!=3 or not(w[0]=="List"or w[0]=="Tuple")or not w[1].starts_with("fld"){
+return name
+}
+let t=if w[0]=="Tuple"{f.ty(x)}else{match f.ty(x){
+TBuiltin(_,a)=>a[0]
+_=>return name
+}}
+match cx.flat_tuple_parts(t){
+some(ps)=>{
+let k=w[2].int()
+for i in 0..ps.len(){
+if k>=ps[i].0 and k<ps[i].0+ps[i].1{
+return if ps[i].2{"{w[0]}.part.{i}.{k-ps[i].0}"}else{"{w[0]}.part.{i}"}
+}
+}
+name
+}
+none=>name
+}
+}
+fn numbered(funcs:List[sir.Func],cx:tyctx.Cx)->List[sir.Func]{
+var out:List[sir.Func]=[]
+for k in 0..funcs.len(){
+var g=funcs[k]
+// (A trace hides the functions the optimizer makes, and with them the places of what was inlined there.)
+g.name=g.name.replace("$","_")
+for v in 0..g.values.len(){
+g.values[v].at=k*STRIDE+v+1
+if cx.flat_tuples{
+match g.values[v].def{
+DInst(IBuiltin(n,xs))=>{
+if n.contains(".fld"){
+g.values[v].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(tuple_word(cx,funcs[k],n,xs[0]),xs))
+}
+}
+DInst(_)|DParam(_,_)=>{}
+}
+}
+}
+for b in 0..g.blocks.len(){
+match g.blocks[b].term{
+some(TTrap(m,_))=>g.blocks[b].term=some(sir.Term.TTrap(m,k*STRIDE+g.values.len()+b+1))
+_=>{}
+}
+}
+out.push(g)
+}
+out
+}
+// The places of the program's text behind the position `at` of `f`, innermost first.
+fn places(f:sir.Func,at:Int,end:Int,mut out:List[Int]){
+if at>=sir.INLINED{
+let e=f.inlined[at-sir.INLINED]
+places(f,e.at,end,mut out)
+places(f,e.call,end,mut out)
+}else if at>0 and at<=end{
+out.push(at)
+}
+}
+fn no_test(f:sir.Func,v:Int)->Bool{
+match f.values[v].def{
+DInst(IBuiltin(n,_))=>n.contains("_unchecked")or n.contains("store_unique")or n.starts_with("List.fldu")or n.starts_with("List.setfldu")or n=="List.put2u"
+DInst(_)|DParam(_,_)=>false
+}
+}
+fn run(funcs:List[sir.Func],mut it:interp.Interp,log:Shared[List[Str]],fid:Int,p:Input,fuel:Int,end:Int)->Out{
+it.reset()
+it.fuel=fuel
+log.update(|_l|[])
+let int=|x:Int|interp.Rv.RInt(x)
+let args=[int(p.n),int(p.m),interp.Rv.RList(p.xs.map(int)),interp.Rv.RList(p.ys.map(int)),interp.Rv.RList(p.fs.map(|x|interp.Rv.RFloat(x)))]
+let r=it.call(fid,own args)
+let said=log.read(|l|l).join("\n")
+match r{
+ok(v)=>{
+let t=match v{
+RStr(s)=>s
+_=>"?"
+}
+Out{text:"{said}\n{t}",trap:false,at:[],bare:"",spent:false}
+}
+err(m)=>{
+var at:List[Int]=[]
+var bare=""
+for k in 0..it.frame_at.len(){
+let w=it.frame_at[k]-1
+if w<0{
+continue
+}
+let f=funcs[w/STRIDE]
+let v=w%STRIDE
+if v>=f.values.len(){
+match f.blocks[v-f.values.len()].term{
+some(TTrap(_,a))=>places(f,a,end,mut at)
+_=>{}
+}
+}else{
+if k==0 and no_test(f,v){
+bare="{f.name} v{v}"
+}
+places(f,f.values[v].at,end,mut at)
+}
+}
+Out{text:"{said}\n{m}",trap:true,at:at,bare:bare,spent:m=="evaluation budget exhausted"or m.starts_with("stack overflow")}
+}
+}
+}
+fn runner(funcs:List[sir.Func],cx:tyctx.Cx,log:Shared[List[Str]])->interp.Interp{
+interp.new_runner(numbered(funcs,cx),cx,|name,args|{
+let t=if args.is_empty(){""}else{match args[0]{
+RStr(s)=>s
+_=>"?"
+}}
+log.update(|l0|{
+var l=l0
+l.push(if name.contains("print"){t}else{"{name}({t})"})
+l
+})
+ok(interp.Rv.RUnit)
+})
+}
+// The calls in the functions, and the tables of `memoize` among their instructions.
+fn count_calls(funcs:List[sir.Func])->(Int,Int){
+var calls=0
+var tables=0
+for f in funcs{
+for b in f.blocks{
+for v in b.insts{
+match f.values[v].def{
+DInst(ICall(_,_))=>calls+=1
+DInst(IBuiltin("memo.load",_))=>tables+=1
+_=>{}
+}
+}
+}
+}
+(calls,tables)
+}
+// A step of the check: the passes that may work, and the flags they need.
+struct Step{
+name:Str
+only:List[Str]
+flags:Int
+}
+fn clean()->Step{
+Step{name:"clean",only:["fold","params","branch","cfg","dce"],flags:0}
+}
+fn alone(name:Str)->Step{
+Step{name:name,only:[name],flags:if name=="tail"{opt.TAIL}else if name=="flat_pops"{opt.FLAT}else{0}}
+}
+fn plan()->List[Step]{
+var out:List[Step]=[Step{name:"compact",only:[],flags:0}]
+for p in["fuse","","inline","","specialize","","array_expand","","sroa","","vsplit","","list_sroa","","lit_list","","pair_inline","","unchecked_indexing","","pair_fuse","","sroa","","inline","","sroa","","unroll","","lit_list","","list_sroa","","guard_calls","","inline","","fold_pure_calls","","clone_args","","memoize","","tail","","flat_pops","","sroa","","array_expand","","vsplit",""]{
+out.push(if p==""{clean()}else{alone(p)})
+}
+out
+}
+// The kinds with lists of structs, and the passes that work on rows (`--flat-lists`): most of them only for a call or an element that is still there, so before `inline`.
+const FLAT_KINDS:List[Int]=[13,16,17]
+fn flat_plan()->List[Step]{
+var out:List[Step]=[]
+for p in["flat_swaps","","flat_pops","","flat_tuples","","flatrows","","row_args","","clone_args","","inline","","flat_tuples","","flatrows","","elemfld","","sroa",""]{
+let s=if p==""{clean()}else{alone(p)}
+out.push(Step{name:s.name,only:s.only,flags:opt.FLAT|opt.FLAT_TUPLES})
+}
+out
+}
+/// The passes that must have changed a program in a run of the check.
+pub fn watched()->List[Str]{
+["fuse","inline","specialize","array_expand","sroa","vsplit","list_sroa","lit_list","pair_inline","pair_fuse","guard_calls","fold_pure_calls","clone_args","memoize","same_calls","tail","flat_pops","flat_swaps","flat_tuples","flatrows","row_args","compact"]
+}
+fn only(names:List[Str])->optdbg.Session{
+var c=optdbg.empty_cfg()
+c.active=true
+c.stats=true
+for p in optdbg.all_passes(){
+if not names.contains(p){
+c.disabled.push(p)
+}
+}
+c.disabled.push("sums")
+optdbg.session(c)
+}
+struct Case{
+fid:Int
+kind:Int
+inputs:List[Int]
+want:List[Out]
+dead:Bool
+}
+struct Tally{
+fails:List[Str]
+fired:Map[Str,Int]
+runs:Int
+ended:Int
+traps:Int
+}
+// Whether the programs give what they gave: the first difference of each is a failure of `step`. `fused`: the lists of pipelines may have been fused since.
+fn compare(step:Str,fused:Bool,funcs:List[sir.Func],cx:tyctx.Cx,ins:List[Input],end:Int,seed:Int,mut cases:List[Case],mut t:Tally){
+let log:Shared[List[Str]]=Shared.new([])
+var it=runner(funcs,cx,log)
+for c in 0..cases.len(){
+if cases[c].dead{
+continue
+}
+let one=cases[c]
+for k in 0..one.inputs.len(){
+let w=one.want[k]
+if w.spent{
+continue
+}
+let o=run(funcs,mut it,log,one.fid,ins[one.inputs[k]],FUEL_AFTER,end)
+var bad=""
+if o.bare!=""{
+bad="{o.bare} left its test out and fails"
+}else if o.text!=w.text or o.trap!=w.trap{
+bad="`{o.text.trim().replace("\n","|")}`, was `{w.text.trim().replace("\n","|")}`"
+}else if o.at!=w.at and fused and(one.kind==4 or one.kind==5)and o.text.ends_with(OVERFLOW){
+// Two stages of a pipeline that can both overflow: `fuse` promises the text of the trap, not which of the two it is in (9.322). The passes after it are held to the new place.
+cases[c].want[k].at=o.at
+}else if o.at!=w.at{
+bad="`{o.text.trim().replace("\n","|")}` at {o.at}, was at {w.at}"
+}
+if bad!=""{
+t.fails.push("FAIL {step}, program {c} of seed {seed} (kind {one.kind}), input {one.inputs[k]}: {bad}")
+cases[c].dead=true
+break
+}
+}
+}
+}
+// The functions with those that `roots` do not reach left without a body: the passes and the interpreter would spend most of their time on the rest of the library.
+fn reached(funcs:List[sir.Func],roots:List[Int])->List[sir.Func]{
+var seen=funcs.map(|_f|false)
+var work=roots
+while not work.is_empty(){
+let k=work.pop().unwrap()
+if seen[k]{
+continue
+}
+seen[k]=true
+for b in funcs[k].blocks{
+for v in b.insts{
+match funcs[k].values[v].def{
+DInst(ICall(g,_)|IClosure(g,_))=>work.push(g)
+_=>{}
+}
+}
+}
+}
+var out=funcs
+for k in 0..out.len(){
+if seen[k]or out[k].blocks.is_empty(){
+continue
+}
+var g=out[k]
+g.values=g.blocks[0].params.map(|p|g.values[p])
+var ps:List[Int]=[]
+for i in 0..g.values.len(){
+ps.push(i)
+}
+g.blocks=[sir.Blk{params:ps,insts:[],term:some(sir.Term.TUnreachable)}]
+out[k]=g
+}
+out
+}
+// Each program of a file with the inputs it is given.
+fn draw_cases(base:List[sir.Func],count:Int,mut g:Gen)->List[Case]{
+var cases:List[Case]=[]
+for k in 0..count*KINDS{
+var fid=-1
+for i in 0..base.len(){
+if base[i].name=="e{k}"{
+fid=i
+}
+}
+var inputs:List[Int]=[]
+for _i in 0..RUNS{
+let j=g.below(POOL)
+if not inputs.contains(j){
+inputs.push(j)
+}
+}
+cases.push(Case{fid:fid,kind:k%KINDS,inputs:inputs,want:[],dead:false})
+}
+cases
+}
+/// What the programs of `text(seed, count)` do, on the interpreter that never writes in place: `= PROGRAM INPUT` and what is printed for a run that ends, `! PROGRAM INPUT LINE MESSAGE` and what is
+/// printed before for one that traps (`LINE` is the innermost line of the text). A run that takes too long is left out.
+pub fn wanted(seed:Int,count:Int,stddir:Str)->List[Str]!fs{
+let src=text(seed,count)
+let low=match lower.program_libs(src,stddir,false,true,0,optdbg.no_session()){
+ok(l)=>l
+err(m)=>return ["FAIL the programs of seed {seed} do not compile: {m}"]
+}
+let end=src.byte_len()
+let ins=pool(seed)
+var g=Gen{s:seed.wrap_mul(31).wrap_add(3),k:0,out:[]}
+let log:Shared[List[Str]]=Shared.new([])
+var it=runner(low.0,low.1,log)
+it.copy_all=true
+let cases=draw_cases(low.0,count,mut g)
+var out:List[Str]=[]
+for c in 0..cases.len(){
+for j in cases[c].inputs{
+let o=run(low.0,mut it,log,cases[c].fid,ins[j],FUEL,end)
+if o.spent{
+continue
+}
+if o.trap{
+let line=if o.at.is_empty(){0}else{src.byte_slice(0,o.at[0]).split("\n").len()}
+let said=o.text.split("\n")
+out.push("! {c} {j} {line} {said[said.len()-1]}")
+for l in said[0..said.len()-1]{
+if l!=""{
+out.push(l)
+}
+}
+}else{
+out.push("= {c} {j}")
+for l in o.text.split("\n"){
+if l!=""{
+out.push(l)
+}
+}
+}
+}
+}
+out
+}
+fn check_file(seed:Int,count:Int,stddir:Str,mut t:Tally)!fs{
+let src=text(seed,count)
+let low=match lower.program_libs(src,stddir,false,true,0,optdbg.no_session()){
+ok(l)=>l
+err(m)=>{
+t.fails.push("FAIL the programs of seed {seed} do not compile: {m}")
+return
+}
+}
+let cx=low.1
+let end=src.byte_len()
+let ins=pool(seed)
+var g=Gen{s:seed.wrap_mul(31).wrap_add(3),k:0,out:[]}
+var cases=draw_cases(low.0,count,mut g)
+var roots=cases.map(|c|c.fid)
+match low.2{
+some(m)=>roots.push(m)
+none=>{}
+}
+let base=reached(low.0,roots)
+let log:Shared[List[Str]]=Shared.new([])
+var it=runner(base,cx,log)
+for c in 0..cases.len(){
+for j in cases[c].inputs{
+let o=run(base,mut it,log,cases[c].fid,ins[j],FUEL,end)
+t.runs+=1
+if not o.spent{
+t.ended+=1
+}
+if o.trap{
+t.traps+=1
+}
+cases[c].want.push(o)
+}
+}
+run_plan(plan(),0,base,cx,roots,ins,end,seed,mut g,mut cases,mut t)
+var fcx=cx
+fcx.flat_tuples=true
+var froots:List[Int]=[]
+for c in 0..cases.len(){
+if FLAT_KINDS.contains(cases[c].kind){
+froots.push(cases[c].fid)
+}else{
+cases[c].dead=true
+}
+}
+run_plan(flat_plan(),opt.FLAT|opt.FLAT_TUPLES,reached(base,froots),fcx,froots,ins,end,seed,mut g,mut cases,mut t)
+}
+// The steps one after the other, and then the pipeline of a build, with the passes that are off by default and without them. `flat`: the flags of flat lists.
+fn run_plan(steps:List[Step],flat:Int,base:List[sir.Func],cx:tyctx.Cx,roots:List[Int],ins:List[Input],end:Int,seed:Int,mut g:Gen,mut cases:List[Case],mut t:Tally){
+var now=base
+for step in steps{
+if step.name!="clean"and(g.rare(8)or step.name=="memoize"and seed%2==1){
+continue
+}
+let ses=only(step.only)
+var found:List[Str]=[]
+let given=now
+let next=opt.run_checked(own given,cx,opt.ALL|opt.VERIFY|step.flags,roots,mut found,ses)
+if not found.is_empty(){
+t.fails.push("FAIL {step.name}, seed {seed}: {found[0]}")
+return
+}
+var fired=false
+for l in ses.log.read(|l|l){
+let w=l.split(" ")
+if w.len()==3 and w[1].starts_with("pass:")and w[2]!="0"{
+let p=w[1].byte_slice(5,w[1].byte_len())
+if step.name!="memoize"or p=="memoize"{
+t.fired[p]=t.fired.get(p).unwrap_or(0)+1
+}
+fired=true
+}
+}
+if next.len()>now.len()and not fired{
+t.fired[step.name]=t.fired.get(step.name).unwrap_or(0)+1
+fired=true
+}
+if step.name=="memoize"{
+let c0=count_calls(now)
+let c1=count_calls(next)
+if c1.0<c0.0{
+t.fired["same_calls"]=t.fired.get("same_calls").unwrap_or(0)+1
+}
+if c1.1==c0.1{
+t.fired["memoize"]=t.fired.get("memoize").unwrap_or(0)-1
+}
+}
+if step.name=="compact"{
+var a=0
+var b=0
+for f in now{
+a+=f.values.len()
+}
+for f in next{
+b+=f.values.len()
+}
+if b<a{
+fired=true
+t.fired["compact"]=t.fired.get("compact").unwrap_or(0)+1
+}
+}
+if fired{
+compare(step.name,step.name=="fuse",next,cx,ins,end,seed,mut cases,mut t)
+}
+now=next
+}
+// The pipeline of a build.
+for optional in[0,opt.VEC|opt.SUMS|opt.TAIL|opt.IV|opt.GVN|opt.VECX]{
+var found:List[Str]=[]
+let given=base
+let all=opt.run_checked(own given,cx,opt.ALL|flat|optional,roots,mut found,optdbg.no_session())
+compare("the pipeline{if flat==0{""}else{" with flat lists"}}{if optional==0{""}else{" with the optional passes"}}",true,all,cx,ins,end,seed,mut cases,mut t)
+}
+}
+/// `files` files of one program of each kind, from the state `seed`.
+pub fn check(seed:Int,files:Int,stddir:Str)->List[Str]!fs{
+var t=Tally{fails:[],fired:Map.new(),runs:0,ended:0,traps:0}
+for k in 0..files{
+check_file(seed*1000+k,1,stddir,mut t)
+}
+var out=t.fails
+for p in watched(){
+if t.fired.get(p).unwrap_or(0)==0{
+out.push("FAIL {p} changed none of the programs")
+}
+}
+out.push("info: passes {t.fired.entries().map(|e|"{e.0} {e.1}").join(", ")}")
+out.push("info: {t.ended} of {t.runs} runs ended, {t.traps} of them with a trap")
+out.push("info: {t.runs} cases")
+out
+}
