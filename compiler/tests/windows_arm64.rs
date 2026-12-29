@@ -228,6 +228,29 @@ fn programs_run_natively_and_print_what_the_interpreter_prints() {
     assert!(s.stderr.starts_with("error: stack overflow: recursion too deep\n"), "{}", s.stderr);
 }
 
+/// The monotonic clock is the performance counter in nanoseconds. It went back to 0 every 31 minutes on ARM64 (the high half of a product of 128 bits was dropped), and a wait
+/// that had begun before that never came to its time limit. A machine that has run for less than that shows nothing; that the translation refuses such a division is shown by
+/// every image the tests of this file build.
+#[test]
+fn the_monotonic_clock_is_the_counter_of_the_system() {
+    let dir = common::scratch("winarm64-clock");
+    let src = source("compiler/tests/winarm64/clock.sq");
+    if cfg!(windows) {
+        let exe = dir.join("clock.exe");
+        std::fs::write(&exe, build(&dir, &src, "windows", &[]).unwrap()).unwrap();
+        let o = common::run_limited(Command::new(&exe), 60);
+        assert_eq!((o.status, o.stdout.as_str()), (0, "one clock\n"), "x86-64: {}", o.stderr);
+    }
+    let Some(h) = host() else {
+        eprintln!("no Windows on ARM64 machine (this host is not one, SIQ_WINARM_SSH and SIQ_WINARM_DIR are not set): the run test is skipped");
+        return;
+    };
+    let exe = dir.join("wclock.exe");
+    std::fs::write(&exe, build(&dir, &src, "windows-arm64", &[]).unwrap()).unwrap();
+    let o = run_there(&h, &exe, "");
+    assert_eq!((o.status, o.stdout.as_str()), (0, "one clock\n"), "{}", o.stderr);
+}
+
 /// `siq build --lib --target windows-arm64`: a DLL whose exports are called by code of the system and not of Siqod (`winarm64/callers.ps1`): .NET with integers and floats mixed, more arguments than
 /// registers, structs in registers and in memory, traps, threads that .NET and the system started, `qsort` with an export as its comparison, and 200 loads; then by a Siqod program (`dll/host.sq`).
 #[test]
