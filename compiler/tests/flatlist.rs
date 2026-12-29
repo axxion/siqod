@@ -20,7 +20,7 @@ fn lf(s: &str) -> String {
 }
 
 /// name, source, recorded output
-const PROGRAMS: [(&str, &str, &str); 33] = [
+const PROGRAMS: [(&str, &str, &str); 34] = [
     ("alias", include_str!("flatlist/alias.sq"), include_str!("flatlist/alias.out")),
     ("order", include_str!("flatlist/order.sq"), include_str!("flatlist/order.out")),
     ("floats", include_str!("flatlist/floats.sq"), include_str!("flatlist/floats.out")),
@@ -54,6 +54,7 @@ const PROGRAMS: [(&str, &str, &str); 33] = [
     ("trap_swap_late", include_str!("flatlist/trap_swap_late.sq"), include_str!("flatlist/trap_swap_late.out")),
     ("chain", include_str!("flatlist/chain.sq"), include_str!("flatlist/chain.out")),
     ("waits", include_str!("flatlist/waits.sq"), include_str!("flatlist/waits.out")),
+    ("big_texts", include_str!("flatlist/big_texts.sq"), include_str!("flatlist/big_texts.out")),
 ];
 
 /// What a run printed: stdout, then `trap: MESSAGE` when it ended with a trap.
@@ -85,8 +86,8 @@ fn the_interpreter_prints_the_recorded_lines() {
 fn the_interpreter_prints_the_same_without_the_optimizer_and_with_every_update_a_copy() {
     for (name, src, want) in PROGRAMS {
         for flags in [vec!["--no-opt"], vec!["--always-copy"], vec!["--always-copy", "--no-opt"]] {
-            // `lcache` and `evict` make lists of millions of words: a copy for every update is not a test of anything there.
-            if (name == "lcache" || name == "evict") && flags.contains(&"--always-copy") {
+            // `lcache` and `evict` make lists of millions of words, `big_texts` texts of 70,000 bytes: a copy for every update is not a test of anything there.
+            if ["lcache", "evict", "big_texts"].contains(&name) && flags.contains(&"--always-copy") {
                 continue;
             }
             assert_eq!(interp(name, &lf(src), &flags), lf(want), "{name} {flags:?}");
