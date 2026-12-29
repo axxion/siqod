@@ -100,6 +100,10 @@ pub origin:MethodOrigin
 pub clash:List[Str]
 }
 // One of them: where its error and its call are, what it can have left out, what was taken, and the patch for each choice.
+struct OpenConst{
+told:Bool
+uses:List[types.Ty]
+}
 struct ShortCall{
 at:Int
 group:Str
@@ -234,6 +238,17 @@ pub closure_calls:List[ast.Expr]
 pub lent_calls:List[(Str,Int)]
 // The calls of a declared function that lack one argument (`settle_short_calls`).
 short_calls:List[ShortCall]
+// Constants without a written type (`const_type`), by the number of their item: those that were checked, those being checked now (a constant that names another has it
+// checked first, wherever it stands) with the lowest place in that list that each reaches, and those on a circle with the one the circle was entered by.
+const_done:Set[Int]
+const_stack:List[Int]
+const_low:List[Int]
+const_root:Map[Int,Int]
+const_circle:List[Int]
+// The constants whose type has an open part after their own check: (item, whether it is told, the type each reading of it was given).
+open_consts:Map[Int,OpenConst]
+// The constants that read one of those.
+const_after:Set[Int]
 pub copy_params:Set[Str]
 pub byref:Map[Int,List[Int]]
 // The closures (offsets of their bodies) that change an outer variable and are given to a parameter the callee hands to the
@@ -612,7 +627,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),bound_uses:[],through:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),qualified:[],prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],lent_calls:[],short_calls:[],copy_params:Set.new(),byref:Map.new(),scoped_changes:[],other_ops:other_ops,mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false,fakes:false}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),flows:Map.new(),bound_uses:[],through:Map.new(),lent:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),qualified:[],prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],outside:Set.new(),defer_at:-1,char_lits:Map.new(),opaque:[],checked:[],origin:none,pkg:"",bare:r.bare,bare_ok:Map.new(),never_vars:[],late_obl:[],late_b:Map.new(),int_lits:[],neg_lits:Map.new(),src:r.text,lin_pending:[],lin_oblig:[],consts_in_scope:[],call_ints:Map.new(),assume:[],sig_end:-1,has_where:false,verify_proofs:false,proofs_checked:0,proofs_bad:[],at_lo:0,at_hi:0,call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],lent_calls:[],short_calls:[],const_done:Set.new(),const_stack:[],const_low:[],const_root:Map.new(),const_circle:[],open_consts:Map.new(),const_after:Set.new(),copy_params:Set.new(),byref:Map.new(),scoped_changes:[],other_ops:other_ops,mixed_ops:cx.impls.any(|im|mixed_impl(im)),bound_ops:Map.new(),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning),type_base:-1,in_test:false,fakes:false}
 }
 // Whether the type mentions a type parameter: what it is depends on the instance.
 /// Whether the method `name` of a `Ptr[T]` needs a `T` with a form in raw memory.
@@ -626,6 +641,17 @@ TTuple(ts)=>ts.any(|x|holds_param(x))
 TAdt(_,ts)=>ts.any(|x|holds_param(x))
 TBuiltin(_,ts)=>ts.any(|x|holds_param(x))
 TFn(ps,r,_)=>ps.any(|x|holds_param(x))or holds_param(r)
+_=>false
+}
+}
+// Whether the type names a struct, an enum (other than `Opt` and `Res`) or a trait.
+fn names_adt(t:types.Ty)->Bool{
+match t{
+TAdt(id,ts)=>id>1 or ts.any(|x|names_adt(x))
+TTuple(ts)=>ts.any(|x|names_adt(x))
+TBuiltin(_,ts)=>ts.any(|x|names_adt(x))
+TFn(ps,r,_)=>ps.any(|x|names_adt(x))or names_adt(r)
+TDyn(_)=>true
 _=>false
 }
 }
@@ -743,8 +769,10 @@ none=>{}
 }
 if not self.proves_where(l,o.1,r){
 var d=diag.error("E0521",o.3,o.4,"cannot prove the bound `{self.show(l)} {o.1} {self.show(r)}`")
+if self.sig_end<0{
+d.note("nothing states it here: only a function has a `where`")
+}else{
 d.note("the function must state it: add `where {self.show(l)} {o.1} {self.show(r)}` to its signature")
-if self.sig_end>=0{
 let text=if self.has_where{", {self.show(l)} {o.1} {self.show(r)}"}else{" where {self.show(l)} {o.1} {self.show(r)}"}
 d.guess_fix(self.sig_end,self.sig_end,text)
 }
@@ -1200,6 +1228,9 @@ let fsh=self.show(found)
 var d=diag.error("E0400",e.span.lo,e.span.hi,"mismatched types: expected `{es}`, found `{fsh}`")
 if self.shallow(found)==types.Ty.TUnit{
 self.sort_value_note(mut d,e)
+}
+if fsh.contains("[")or fsh.starts_with("("){
+self.const_note(mut d,e,es)
 }
 match self.int_arg_diff(self.zonk(expected),self.zonk(found)){
 some(n)=>d.note(n)
@@ -3495,17 +3526,7 @@ some(Item(i))=>{
 match self.cx.items[i].kind{
 Fn(_)=>self.named_fn(name,span)
 Extern(_)=>self.named_fn(name,span)
-Const(_)=>{
-match self.cx.consts.get(name){
-some(c)=>{
-match c{
-some(t)=>t
-none=>self.fresh()
-}
-}
-none=>self.fresh()
-}
-}
+Const(_)=>self.const_type(i,name)
 _=>{
 var d=diag.error("E0411",span.lo,span.hi,"`{name}` is a type, not a value")
 match self.cx.items[i].kind{
@@ -5365,10 +5386,7 @@ none=>return types.Ty.TError
 }
 }
 Const(k)=>{
-return match self.cx.consts.get(k.name.name){
-some(c)=>c.unwrap_or(types.Ty.TError)
-none=>types.Ty.TError
-}
+return self.const_type(i,k.name.name)
 }
 Trait(_)=>{
 // `greet.Open.go(x)`: a trait is no value, and its methods are called on a value (the same refusal as for a trait of this package).
@@ -6816,6 +6834,15 @@ self.pkg=self.pkg_at(o.2.lo)
 }
 self.judge_obl_in(o)
 self.pkg=saved
+}
+// Whether an error stands in the item that holds the place.
+fn item_failed(self,at:Int)->Bool{
+for item in self.cx.items{
+if item.span.lo<=at and at<item.span.hi{
+return self.cx.findings.any(|f|not f.warning and item.span.lo<=f.lo and f.lo<item.span.hi)
+}
+}
+false
 }
 // The package of the item that holds the source position `at`.
 fn pkg_at(self,at:Int)->Str{
@@ -9423,9 +9450,11 @@ let _p=self.fcx.pop()
 fn enum_default_note(mut self,mut d:diag.Diag,name:Str){
 d.note("choose the variant: `impl Default for {name} \{ fn default() -> {name} \{ {name}.SomeVariant } }` in place of `Default` in `@derive`")
 }
-fn check_patterns(mut self){
-let pending=self.pending
-self.pending=[]
+// The deferred checks from the one at `from` on. `failed`: an error stands already that may be why a type is not known. One found here is the reason for its own item only: the
+// items are judged one after another, and what one of them has must not hide what the next one has.
+fn check_patterns(mut self,from:Int,failed:Bool){
+let pending=self.pending[from..]
+self.pending=self.pending[0..from]
 for p in pending{
 match p{
 PTry(inner,ret,span)=>self.check_try(inner,ret,span)
@@ -9450,7 +9479,7 @@ untyped=true
 }
 }
 }
-if not untyped and not self.cx.findings.any(|f|not f.warning){
+if not untyped and not failed and not self.item_failed(name.span.lo){
 var d=diag.error("E0480",name.span.lo,name.span.hi,"the type of the value `.{name.name}` is called on is not known here")
 d.note("give the variable or the closure parameter a type: `let xs: List[Str] = ...`, `|k: Str| ...`")
 self.cx.findings.push(d)
@@ -9841,11 +9870,9 @@ d.note("a bit pattern is written in hexadecimal, binary or octal: `0xFFFFFFFFFFF
 self.cx.findings.push(d)
 }
 }
-pub fn finish(mut self){
-self.settle_short_calls()
-self.flatten_vars()
-// Default literal variables.
-for v in 0..self.vars.len(){
+// The variables of literals from `from` on that nothing gave a type: `Int`, `Float`.
+fn default_literals(mut self,from:Int){
+for v in from..self.vars.len(){
 if self.vars[v].is_none(){
 if self.kinds[v]==1 or self.kinds[v]==3{
 self.vars.set(v,some(t_int()))
@@ -9854,7 +9881,81 @@ self.vars.set(v,some(t_float()))
 }
 }
 }
-self.check_patterns()
+}
+// The constants whose type is open (E0489), with the type to write when every place that reads one agrees on it. What the readings leave open is their consequence.
+fn tell_open_consts(mut self,mut seen:List[Int]){
+for i in self.open_consts.keys().sorted(){
+let oc=self.open_consts.get(i).unwrap_or(OpenConst{told:false,uses:[]})
+let c=match self.cx.items[i].kind{
+Const(c)=>c
+_=>continue
+}
+let t=self.zonk(self.cx.consts.get(c.name.name).unwrap_or(none).unwrap_or(types.Ty.TError))
+self.open_vars(t,mut seen)
+var wanted:List[Str]=[]
+var generic=false
+var named=false
+for u in oc.uses{
+let z=self.zonk(u)
+if needs_zonk(z)and self.open_var(z).is_some(){
+self.open_vars(z,mut seen)
+}else{
+let text=self.cx.show(z)
+if not text.contains("\{unknown}")and not wanted.contains(text){
+wanted.push(text)
+}
+generic=generic or holds_param(z)
+named=named or names_adt(z)
+}
+}
+if not oc.told{
+continue
+}
+var d=diag.error("E0489",c.value.span.lo,c.value.span.hi,"cannot infer the type of this expression: `{self.show(t)}`")
+let plain=resolver.plain_name(c.name.name)
+// (a type of another module may need a `use` here or have no name here at all, and a type parameter has none)
+if wanted.len()==1 and not generic and not wanted[0].contains(".")and(self.cx.items[i].origin.is_none()or not named){
+d.fix(c.name.span.hi,c.name.span.hi,":{wanted[0]}")
+d.note("a constant has one type for all that read it, fixed where it is written")
+}else if wanted.len()>1 and not generic{
+d.note("a constant has one type for all that read it, fixed where it is written, and its readers want {wanted.map(|w|"`{w}`").join(" and ")}: write one constant for each, with its type")
+}else if wanted.len()==1 and not generic{
+d.note("a constant has one type for all that read it, fixed where it is written; its readers want `{wanted[0]}`")
+}else{
+d.note("a constant has one type for all that read it, fixed where it is written: `const {plain}: List[Int] = []`, `const {plain}: Opt[Str] = none`")
+}
+self.cx.findings.push(d)
+}
+}
+fn open_vars(self,t0:types.Ty,mut out:List[Int]){
+let t=self.shallow(t0)
+match t{
+TVar(v)=>if not out.contains(v){
+out.push(v)
+}
+TTuple(ts)=>for x in ts{
+self.open_vars(x,mut out)
+}
+TAdt(_,ts)=>for x in ts{
+self.open_vars(x,mut out)
+}
+TBuiltin(_,ts)=>for x in ts{
+self.open_vars(x,mut out)
+}
+TFn(ps,r,_)=>{
+for x in ps{
+self.open_vars(x,mut out)
+}
+self.open_vars(r,mut out)
+}
+_=>{}
+}
+}
+pub fn finish(mut self){
+self.settle_short_calls()
+self.flatten_vars()
+self.default_literals(0)
+self.check_patterns(0,self.resolve_errors or self.cx.findings.any(|f|not f.warning))
 let late=self.late_obl
 self.late_obl=[]
 for lo in late{
@@ -9882,6 +9983,7 @@ var reported:List[types.Ty]=[]
 var open_seen:List[Int]=[]
 // After another error the open variables are its consequence.
 let had_errors=self.resolve_errors or self.cx.findings.any(|f|not f.warning)
+self.tell_open_consts(mut open_seen)
 var flows:Map[Int,types.Ty]=Map.new()
 for en in self.flows.entries(){
 let z=if needs_zonk(en.1){self.zonk(en.1)}else{en.1}
@@ -10013,49 +10115,218 @@ tyctx.Env{generics:[],consts:[],effect_params:[],self_ty:none}
 fn push_fcx(mut self,ret:types.Ty,self_ty:Opt[types.Ty],self_mutable:Bool,env:tyctx.Env,bounds:Map[Str,List[Str]]){
 self.fcx.push(FnCtx{ret:ret,loops:[],self_ty:self_ty,self_mutable:self_mutable,env:env,bounds:bounds,obligations:[],cap_from:-1,ckey:-1})
 }
-fn check_const(mut self,c:ast.ConstDecl,env:Opt[tyctx.Env]){
-var declared:Opt[types.Ty]=none
-var use_env=self.no_env()
-match env{
-some(en)=>{
-use_env=en
-match c.ty{
-some(t)=>declared=some(self.cx.lower(t,en))
+// A constant without a written type that is read as another one: the numbers of `const XS = [1, 2]` are `Int` for every reader.
+fn const_note(self,mut d:diag.Diag,e:ast.Expr,want:Str){
+let at=match e.kind{
+Ident(_)=>e.span.lo
+Field{name,..}=>name.span.lo
+_=>return
+}
+match self.uses.get(at){
+some(Item(i))=>match self.cx.items[i].kind{
+Const(c)=>if c.ty.is_none()and not want.contains("_")and not want.contains("\{"){
+d.note("a constant has one type for all that read it: the numbers of `{resolver.plain_name(c.name.name)}` are `Int` or `Float` as they are written, unless its own line gives the type (`const {resolver.plain_name(c.name.name)}: {want} = ..`)")
+}
+_=>{}
+}
+_=>{}
+}
+}
+// The type of a constant where it is read. It is fixed when the constant is checked, by its value alone: one that was not reached yet is checked now, so that the order of the
+// items decides nothing. A type with an open part (`const E = []`, an error of its own) is a new one for every reader, for one of them must not type it for the others.
+fn const_type(mut self,i:Int,name:Str)->types.Ty{
+let known=match self.cx.consts.get(name){
+some(k)=>k
+none=>return self.fresh()
+}
+if known.is_none()and not self.const_done.contains(i){
+match self.const_stack.index_of(i){
+some(at)=>{
+self.on_circle(at)
+return types.Ty.TError
+}
+none=>self.check_const_at(i)
+}
+}
+// A constant on a circle that is not closed yet: the ones between are on it too.
+var r=i
+while self.const_root.contains(r){
+r=self.const_root.get(r).unwrap_or(r)
+match self.const_stack.index_of(r){
+some(at)=>{
+self.on_circle(at)
+break
+}
 none=>{}
 }
 }
-none=>{
-match self.cx.consts.get(c.name.name){
-some(d)=>declared=d
-none=>{}
+let t=self.cx.consts.get(name).unwrap_or(none).unwrap_or(types.Ty.TError)
+match self.open_consts.get(i){
+some(oc)=>{
+if not self.const_stack.is_empty(){
+let _new=self.const_after.insert(self.const_stack[self.const_stack.len()-1])
+}
+var vs:List[Int]=[]
+self.open_vars(t,mut vs)
+var map:Map[Int,types.Ty]=Map.new()
+for v in vs{
+let _p=map.insert(v,self.fresh_kind(self.kinds[v]))
+}
+let mine=self.renewed(t,map)
+self.open_consts.insert(i,OpenConst{told:oc.told,uses:oc.uses+[mine]})
+mine
+}
+none=>t
+}
+}
+fn on_circle(mut self,at:Int){
+for k in at..self.const_low.len(){
+if self.const_low[k]>at{
+self.const_low[k]=at
 }
 }
 }
-self.push_fcx(types.Ty.TUnit,none,false,use_env,Map.new())
+fn renewed(self,t0:types.Ty,map:Map[Int,types.Ty])->types.Ty{
+let t=self.shallow(t0)
+match t{
+TVar(v)=>map.get(v).unwrap_or(t)
+TTuple(ts)=>types.Ty.TTuple(ts.map(|x|self.renewed(x,map)))
+TAdt(a,ts)=>types.Ty.TAdt(a,ts.map(|x|self.renewed(x,map)))
+TBuiltin(b,ts)=>types.Ty.TBuiltin(b,ts.map(|x|self.renewed(x,map)))
+TFn(ps,r,effects)=>types.Ty.TFn(ps.map(|x|self.renewed(x,map)),self.renewed(r,map),effects)
+_=>t
+}
+}
+// The constant of item `i`, once, in a state of its own: it may be asked for in the middle of another one's value.
+fn check_const_at(mut self,i:Int){
+let item=self.cx.items[i]
+let c=match item.kind{
+Const(c)=>c
+_=>return
+}
+if self.const_done.contains(i){
+return
+}
+let origin=self.origin
+let pkg=self.pkg
+let cur=self.cx.cur
+let fcx=self.fcx
+let callee=self.callee
+let type_base=self.type_base
+let at_lo=self.at_lo
+let at_hi=self.at_hi
+let want=self.call_want
+let as_bytes=self.call_bytes
+let cmp=self.call_cmp
+let discard=self.discard_call
+let defer_at=self.defer_at
+let pending=self.lin_pending
+let oblig=self.lin_oblig
+self.origin=item.origin
+self.pkg=ast.item_pkg(item)
+self.cx.cur=item.origin
+self.fcx=[]
+self.callee=none
+self.type_base=-1
+self.call_want=none
+self.call_bytes=false
+self.call_cmp=none
+self.discard_call=-1
+self.defer_at=-1
+self.lin_pending=[]
+self.lin_oblig=[]
+let place=self.const_stack.len()
+let circle=self.const_circle.len()
+self.const_stack.push(i)
+self.const_low.push(place+1)
+let snap=self.snapshot()
+self.check_const(i,c)
+self.commit(snap,item.span)
+let _i=self.const_stack.pop()
+let low=self.const_low.pop().unwrap_or(place+1)
+let _new=self.const_done.insert(i)
+if low<=place{
+self.cx.consts.insert(c.name.name,some(types.Ty.TError))
+self.open_consts.remove(i)
+self.const_circle.push(i)
+if low<place{
+self.const_root.insert(i,self.const_stack[low])
+}else{
+self.tell_circle(self.const_circle[circle..].sorted())
+self.const_circle=self.const_circle[0..circle]
+}
+}
+self.origin=origin
+self.pkg=pkg
+self.cx.cur=cur
+self.fcx=fcx
+self.callee=callee
+self.type_base=type_base
+self.at_lo=at_lo
+self.at_hi=at_hi
+self.call_want=want
+self.call_bytes=as_bytes
+self.call_cmp=cmp
+self.discard_call=discard
+self.defer_at=defer_at
+self.lin_pending=pending
+self.lin_oblig=oblig
+}
+// Constants whose types need each other: no value and no type (the circles of those with a written type are `check_constants` of `lower.sq`).
+fn tell_circle(mut self,on:List[Int]){
+var names:List[Str]=[]
+var span=ast.Span{lo:0,hi:0}
+for i in on{
+match self.cx.items[i].kind{
+Const(c)=>{
+if names.is_empty(){
+span=c.name.span
+}
+names.push(c.name.name)
+}
+_=>{}
+}
+}
+var d=diag.error("E0444",span.lo,span.hi,"constant `{names[0]}` depends on itself")
+if names.len()>1{
+d.note("through {names[1..].map(|n|"`{n}`").join(", ")}")
+}
+self.cx.findings.push(d)
+}
+fn check_const(mut self,i:Int,c:ast.ConstDecl){
+let vars=self.vars.len()
+let deferred=self.pending.len()
+let never=self.never_vars.len()
+let declared=if c.ty.is_some(){self.cx.consts.get(c.name.name).unwrap_or(none)}else{none}
+self.push_fcx(types.Ty.TUnit,none,false,self.no_env(),Map.new())
 let t=self.check_expr(c.value,declared)
+self.solve_lin()
 self.pop_fcx()
+if declared.is_none(){
+// Nothing outside the value gives it a type: what is open in it is settled here as `finish` settles a function, literals at every depth first.
+self.default_literals(vars)
+self.check_patterns(deferred,self.resolve_errors or self.item_failed(c.name.span.lo))
+self.default_literals(vars)
+for v in self.never_vars[never..]{
+if self.vars[v].is_none(){
+self.vars.set(v,some(types.Ty.TUnit))
+}
+}
+}
+let ty=self.zonk(t)
 // A constant is evaluated again at each use: a cell in it would be a new one every time (design 15).
-if holds_cell(self.cx,self.zonk(t),0){
+if holds_cell(self.cx,ty,0){
 var d=diag.error("E0479",c.name.span.lo,c.name.span.hi,"constant `{c.name.name}` holds a `Shared`, `Atomic` or `Ref` cell, and each use of a constant makes a new value, so nothing would be shared")
 d.note("create the cell once in `main` and pass it to the functions that use it")
 self.cx.findings.push(d)
 }
-if env.is_none()and declared.is_none(){
-// Inferred constant type: default literals now so functions see a concrete type.
-var ty=self.shallow(t)
-match ty{
-TVar(v)=>{
-if self.kinds[v]==1 or self.kinds[v]==3{
-ty=t_int()
-}else if self.kinds[v]==2{
-ty=t_float()
-}else{
-ty=self.zonk(ty)
+if declared.is_none(){
+if self.open_var(ty).is_some(){
+// Told unless something else is the reason: an error of its own line, or a constant with an open type in it.
+let told=not self.resolve_errors and not self.item_failed(c.name.span.lo)and not self.const_after.contains(i)
+self.open_consts.insert(i,OpenConst{told:told,uses:[]})
 }
-}
-_=>ty=self.zonk(ty)
-}
-let _p=self.cx.consts.insert(c.name.name,some(ty))
+self.cx.consts.insert(c.name.name,some(ty))
 }
 }
 // The types of a foreign function (`E0476`): what a C convention passes, and `Opt[Ptr[T]]`, a pointer that may be null.
@@ -10834,14 +11105,7 @@ fn run_items(mut self,nuser:Int){
 for i in 0..nuser{
 let item=self.cx.items[i]
 match item.kind{
-Const(c)=>{
-self.origin=item.origin
-self.pkg=ast.item_pkg(item)
-self.cx.cur=item.origin
-let snap=self.snapshot()
-self.check_const(c,none)
-self.commit(snap,item.span)
-}
+Const(_)=>self.check_const_at(i)
 _=>{}
 }
 }
@@ -10921,6 +11185,7 @@ for inv in sd.invariants{
 self.bind_field_locals(inv,fields)
 let _t=self.check_expr(inv,some(types.Ty.TBool))
 }
+self.solve_lin()
 self.pop_fcx()
 }
 }
@@ -10948,6 +11213,7 @@ self.set_local(p.name,ty)
 self.in_test=true
 let _b=self.check_block(t.body,some(types.Ty.TUnit))
 self.in_test=false
+self.solve_lin()
 self.pop_fcx()
 self.commit(snap,item.span)
 }
@@ -10997,11 +11263,6 @@ self.err("E0541",r.span.lo,r.span.hi,"`{f.name.name}` implements a method of the
 let snap=self.snapshot()
 let sig=self.cx.fn_sig(f,env,it.vis!=ast.Vis.Private,false)
 self.check_fn(f,sig,env,some(self_ty),impl_bounds)
-self.commit(snap,it.span)
-}
-Const(c)=>{
-let snap=self.snapshot()
-self.check_const(c,some(env))
 self.commit(snap,it.span)
 }
 _=>{}

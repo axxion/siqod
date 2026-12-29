@@ -138,7 +138,7 @@ if a>b{a}else{b}
 
 ## Compile-time values
 
-`const F=comptime fib(20)`: computed while compiling; pure, no locals; numbers, booleans, characters, text. A `const` that panics is `E0444`. Reflection (`comptime for` over `type_info[T]`): `siq topic collections`.
+`const F=comptime fib(20)`: computed while compiling; pure, no locals; numbers, booleans, characters, text. A `const` that panics is `E0444`. Its type comes from its own line, not from its readers: `const XS=[1,2]` is a `List[Int]`; write `const XS: List[Float]=[1,2]`, `const E: List[Str]=[]` (`[]`, `none` alone: `E0489`). Reflection (`comptime for` over `type_info[T]`): `siq topic collections`.
 
 ## Errors
 
