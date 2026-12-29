@@ -208,7 +208,8 @@ fn programs_run_on_linux_riscv64_like_on_the_interpreter() {
         let expected = path.with_extension("out");
         if expected.exists() {
             assert_eq!(stdout, std::fs::read_to_string(&expected).unwrap().replace("\r\n", "\n"), "{name}: output");
-            assert_eq!(native.status.code(), Some(0), "{name}: {stderr}");
+            // (`wide_reads` ends in a trap on purpose, as `range_programs.rs` says)
+            assert_eq!(native.status.code(), Some(if name == "wide_reads" { 101 } else { 0 }), "{name}: {stderr}");
         } else {
             let (out, trap, status) = common::interp_status(&text, &[]).unwrap_or_else(|| panic!("the interpreter does not run {}", path.display()));
             assert_eq!(stdout, out, "{name}: output");

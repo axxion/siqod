@@ -234,10 +234,12 @@ fn linux_arm64_and_riscv64_wait_with_epoll() {
         let dir = common::program("unused.sq", "");
         let exe = dir.join(format!("idle-{target}"));
         std::fs::write(&exe, image).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let mut cmd = std::process::Command::new(qemu);
         let o = common::output_within(cmd.arg("-strace").arg(&exe).args(["conns", "300", "200"])).unwrap();
         let trace = common::text(&o.stderr);
-        assert!(o.status.success(), "{target}: {}", common::text(&o.stdout));
+        assert!(o.status.success(), "{target}: {} {}", common::text(&o.stdout), trace.lines().rev().take(5).collect::<Vec<_>>().join(" | "));
         let most = trace.lines().filter_map(|l| l.split_once(" ppoll(")?.1.split(',').nth(1)?.trim().parse::<usize>().ok()).max();
         assert!(most.is_some_and(|m| m < 100), "{target}: a `ppoll` over {most:?} sockets");
         let waits = trace.lines().filter(|l| l.contains(" epoll_pwait(")).count();
