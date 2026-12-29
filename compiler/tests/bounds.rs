@@ -58,6 +58,113 @@ fn each_way_to_allocate_is_refused() {
     }
 }
 
+/// A constant that is not data of the program is computed at each read, so a read of it allocates when its initialiser does: directly, through another
+/// constant, a private function, a closure, a block or a function the read is an argument of, and for a freestanding target too.
+#[test]
+fn a_read_of_a_constant_that_is_built_is_refused() {
+    let head = "fn squares(n: Int) -> List[Int] {\n    var out: List[Int] = []\n    for i in 0..n {\n        out.push(i * i)\n    }\n    out\n}\nfn total(n: Int) -> Int {\n    var s = 0\n    for i in 0..n {\n        s += i\n    }\n    s\n}\nstruct P {\n    x: Int\n}\n";
+    let refused = [
+        ("texts", "const W: List[Str] = [\"ab\", \"cde\"]", "W[k & 1].byte_len()"),
+        ("the length of texts", "const W: List[Str] = [\"ab\", \"cde\"]", "W.len()"),
+        ("structs", "const W: List[P] = [P { x: 1 }, P { x: 3 }]", "W[k & 1].x"),
+        ("lists", "const W: List[List[Int]] = [[1, 2], [3]]", "W[k & 1][0]"),
+        ("tuples", "const W: List[(Int, Int)] = [(1, 2), (3, 4)]", "W[k & 1].0"),
+        ("optionals", "const W: List[Opt[Int]] = [some(1), none]", "W[k & 1].unwrap_or(0)"),
+        ("a long computed list", "const W: List[Int] = squares(30000)", "W[k & 7]"),
+        ("a computed text", "const W: Str = \"ab\".repeat(20)", "W.byte_at(k & 1)"),
+        ("a text with a value in it", "const N: Int = 4\nconst W: Str = \"a{N}\"", "W.byte_at(k & 1)"),
+        ("a number that a list gives", "const W: Int = squares(10).len()", "W + k"),
+        ("a constant that reads another", "const V: List[Str] = [\"a\"]\nconst W: Int = V.len()", "W + k"),
+        ("a buffer", "const W: Buf[Int] = Buf.new(4)", "W[k & 3]"),
+        ("through a private function", "const W: List[Str] = [\"a\"]\nfn g(k: Int) -> Int {\n    W.len() + k\n}", "g(k)"),
+        ("in a block", "const W: List[Str] = [\"a\"]\nfn g(k: Int) -> Int {\n    noalloc {\n        W.len() + k\n    }\n}", "k"),
+        ("in a closure", "const W: List[Str] = [\"a\"]\nfn t(f: |Int| -> Int !noalloc) -> Int {\n    f(1)\n}\nfn g() -> Int {\n    t(|x| W.len() + x)\n}", "k"),
+    ];
+    let program = |decl: &str, read: &str| format!("{head}{decl}\nfn at(k: Int) -> Int !noalloc {{\n    {read}\n}}\nfn main() {{\n    print(at(1))\n}}\n");
+    for (what, decl, read) in refused {
+        let src = program(decl, read);
+        let got = codes(&src);
+        assert!(got.iter().any(|c| c == "E0511" || c == "E0513") && got.iter().all(|c| c == "E0511" || c == "E0513" || c.starts_with('W')), "{what}: {got:?}");
+    }
+    // A target with no allocator of its own goes by the same rule.
+    let dir = common::program("t.sq", &program(refused[0].1, refused[0].2));
+    for target in ["freestanding", "freestanding-riscv64", "uefi-x86_64", "wasm"] {
+        let o = common::siq_in(&dir, &["build", "t.sq", "--target", target, "-o", "t.out"]);
+        assert!(o.status != 0 && o.stderr.contains("error[E0511]") && o.stderr.contains("the constant `W` is built each time it is read"), "{target}: {}{}", o.stdout, o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let free = [
+        ("a written list", "const W: List[Int] = [3, 1, 4, 1]", "W[k & 3]"),
+        ("a computed list", "const W: List[Int] = squares(5000)", "W[k & 7]"),
+        ("a list with nothing in it", "const W: List[Int] = []", "W.len()"),
+        ("a written text", "const W: Str = \"abc\"", "W.byte_at(k & 1)"),
+        ("a text of `comptime`", "const W: Str = comptime \"ab\".repeat(20)", "W.byte_at(k & 1)"),
+        ("a computed number", "const W: Int = total(10)", "W + k"),
+        ("a number of `comptime`", "const W: Int = comptime squares(10).len()", "W + k"),
+        ("a struct the optimizer removes", "const W: P = P { x: 1 }", "W.x + k"),
+    ];
+    for (what, decl, read) in free {
+        let src = program(decl, read);
+        let got = codes(&src);
+        assert!(!got.iter().any(|c| c.starts_with('E')), "{what}: {got:?}");
+        let dir = common::program("t.sq", &src);
+        let o = common::siq_in(&dir, &["sir", "t.sq"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = o.stdout.split("fn at -> Int {").nth(1).and_then(|t| t.split("\n}\n").next()).unwrap_or_else(|| panic!("{what}: {}{}", o.stdout, o.stderr));
+        // (`list()` is the one empty list of the program)
+        let at = at.replace("builtin list()", "");
+        assert!(!at.contains("builtin list") && !at.contains("tuple(") && !at.contains("call "), "{what}: {at}");
+    }
+}
+
+/// A constant that is a function, or holds functions: a call of it needs the bound in its type and reads the constant, and what is written there is held to
+/// the bounds of the type, in a list too.
+#[test]
+fn a_constant_that_is_a_function_is_held_to_its_type() {
+    let f = "pub fn f(x: Int) -> Int {\n    \"a{x}\".byte_len()\n}\nfn g(x: Int) -> Int !noalloc !nopanic {\n    x\n}\n";
+    let at = |call: &str| format!("fn at(k: Int) -> Int !noalloc {{\n    {call}\n}}\nfn main() {{\n    print(at(1))\n}}\n");
+    let refused = [
+        ("no bound in the type", format!("const F: |Int| -> Int = |x| \"a{{x}}\".byte_len()\n{}", at("F(k)")), "E0513"),
+        ("no bound in the type of a list", format!("const F: List[|Int| -> Int] = [|x| \"a{{x}}\".byte_len()]\n{}", at("F[0](k)")), "E0513"),
+        ("a list of functions", format!("const F: List[|Int| -> Int !noalloc] = [g]\n{}", at("F[0](k)")), "E0511"),
+        ("built by its initialiser", format!("const F: |Int| -> Int !noalloc = {{\n    let s = \"ab\".repeat(20)\n    if s.byte_len() > 3 {{ g }} else {{ g }}\n}}\n{}", at("F(k)")), "E0511"),
+        ("a closure that allocates", format!("const F: |Int| -> Int !noalloc = |x| \"a{{x}}\".byte_len()\n{}", at("F(k)")), "E0511"),
+        ("a function that allocates", format!("const F: |Int| -> Int !noalloc = f\n{}", at("F(k)")), "E0513"),
+        ("a list with a function that allocates", format!("const F: List[|Int| -> Int !noalloc] = [f]\nfn main() {{\n    print(F[0](1))\n}}\n"), "E0513"),
+        ("a variable with such a list", "fn main() {\n    let xs: List[|Int| -> Int !noalloc] = [f]\n    print(xs[0](1))\n}\n".to_string(), "E0513"),
+    ];
+    for (what, src, code) in refused {
+        let got = codes(&format!("{f}{src}"));
+        assert!(got.iter().any(|c| c == code), "{what}: {code} expected, got {got:?}");
+    }
+    let free = [
+        ("a function", format!("const F: |Int| -> Int !noalloc !nopanic = g\n{}", at("F(k)"))),
+        ("a list outside", "const F: List[|Int| -> Int !noalloc !nopanic] = [g, |x| x]\nfn main() {\n    print(F[0](1))\n}\n".to_string()),
+    ];
+    for (what, src) in free {
+        let got = codes(&format!("{f}{src}"));
+        assert!(!got.iter().any(|c| c.starts_with('E')), "{what}: {got:?}");
+    }
+}
+
+/// Each constant list has a budget of its own: what others cost to compute does not turn one that `!noalloc` reads into a call.
+#[test]
+fn many_computed_lists_are_all_data() {
+    let mut src = String::from("fn total(n: Int) -> Int {\n    var s = 0\n    for i in 0..n {\n        s += i\n    }\n    s\n}\nfn sums(n: Int) -> List[Int] {\n    var out: List[Int] = []\n    for i in 0..n {\n        out.push(total(40) + i)\n    }\n    out\n}\n");
+    for k in 0..40 {
+        src.push_str(&format!("const L{k}: List[Int] = sums({})\n", 1000 + k));
+    }
+    let sum = (0..40).map(|k| format!("L{k}[k & 7]")).collect::<Vec<_>>().join(" + ");
+    src.push_str(&format!("fn at(k: Int) -> Int !noalloc {{\n    {sum}\n}}\nfn main() {{\n    print(at(3))\n}}\n"));
+    let dir = common::program("t.sq", &src);
+    let o = common::siq_in(&dir, &["sir", "t.sq"]);
+    let run = common::siq_in(&dir, &["run", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    assert!(!o.stdout.contains("call const "), "a list is built where it is read");
+    assert_eq!(run.stdout.trim(), "31320", "{}", run.stderr);
+}
+
 /// Every way to panic under `!nopanic`.
 #[test]
 fn each_way_to_panic_is_refused() {

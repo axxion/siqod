@@ -27,12 +27,24 @@ _=>none
 fn contains_text(s:Str,part:Str)->Bool{
 s.contains(part)
 }
-// Steps the initialiser of a list constant may take here, all of them together, and the elements a list that is computed may have (one that is
-// written out has as many as the program wrote).
-const LIST_FUEL=200000
-const LIST_TOTAL=2000000
-const LIST_COMPUTED=4096
-fn scalar_list(t:types.Ty)->Bool{
+/// Steps the initialiser of a list constant may take before it is left to run where it is read. A build gives it eight times what the check does: the
+/// same initialiser takes more steps with other switches (coverage, races), and what `!noalloc` took as data must be data in every build.
+pub const LIST_STEPS=2000000
+// The elements a list that is computed may have (one that is written out has as many as the program wrote).
+const LIST_COMPUTED=16384
+/// Whether the function of a constant is only its value, which is in the program's data or in the code that reads it: a read builds nothing.
+pub fn is_data(f:sir.Func)->Bool{
+match f.blocks[0].term{
+some(TReturn(r))=>f.blocks[0].insts.len()==1 and match f.values[r].def{
+DInst(IConst(_))=>true
+// (`[]` is the one empty list of the program)
+DInst(IBuiltin("list",xs))=>xs.is_empty()
+_=>false
+}
+_=>false
+}
+}
+pub fn scalar_list(t:types.Ty)->Bool{
 match t{
 TBuiltin(b,a)=>b==types.BuiltinTy.List and a.len()==1 and match a[0]{
 TInt(_)|TFloat(_)|TBool|TChar=>true
@@ -43,9 +55,7 @@ _=>false
 }
 // The elements of the list that `f` writes out, when they are all constants and it does nothing else.
 fn written_list(f:sir.Func)->Opt[List[sir.Const]]{
-if f.blocks.len()!=1{
-return none
-}
+// (a block after the return is what the lowering left open: nothing runs it)
 let r=match f.blocks[0].term{
 some(TReturn(r))=>r
 _=>return none
@@ -75,14 +85,14 @@ some(out)
 _=>none
 }
 }
-/// The constants (functions of no arguments, `consts`) that are lists of numbers, booleans or characters become static data: each is computed here, once, and
-/// a read of it is the immortal list instead of a call that builds a new one. One that traps, takes too many steps or computes more than `LIST_COMPUTED`
-/// elements stays a call.
-pub fn static_lists(funcs:List[sir.Func],cx:tyctx.Cx,consts:List[Int])->List[sir.Func]{
+/// The constants (functions of no arguments, `consts`) that are lists of numbers, booleans or characters become static data: each is computed here, once,
+/// and a read of it is the immortal list instead of a call that builds a new one. One that traps, takes more than `steps` or computes more than
+/// `LIST_COMPUTED` elements stays a call. What becomes of a constant does not depend on the others.
+pub fn static_lists(funcs:List[sir.Func],cx:tyctx.Cx,consts:List[Int],steps:Int)->List[sir.Func]{
 var values:Map[Int,sir.Const]=Map.new()
 var todo:List[Int]=[]
 for c in consts{
-if not scalar_list(funcs[c].ret){
+if not scalar_list(funcs[c].ret)or is_data(funcs[c]){
 continue
 }
 match written_list(funcs[c]){
@@ -97,13 +107,9 @@ none=>todo.push(c)
 if not todo.is_empty(){
 var it=interp.new_interp(funcs,cx)
 it.max_depth=100
-var left=LIST_TOTAL
 for c in todo{
-it.fuel=min(left,LIST_FUEL)
-let before=it.fuel
-let r=it.call(c,own[])
-left-=before-it.fuel
-match r{
+it.fuel=steps
+match it.call(c,own[]){
 ok(RList(xs))=>{
 if not xs.is_empty()and xs.len()<=LIST_COMPUTED{
 values.insert(c,sir.Const.KList(xs.map(|x|constant(x).unwrap_or(sir.Const.KUnit))))

@@ -16,6 +16,7 @@ use pkg.tyctx
 use pkg.typeck
 use pkg.types
 use pkg.contracts
+use pkg.ctfe
 use pkg.invsites
 struct Site{
 span:ast.Span
@@ -248,6 +249,10 @@ fn default_key(item:Int,name:Str)->Str{
 }
 fn invariant_key(name:Str,k:Int)->Str{
 "inv:{name}:{k}"
+}
+// A constant that is computed where it is read, as a function of no parameters.
+fn const_key(name:Str)->Str{
+"const:{name}"
 }
 fn show_fn_type(effs:List[Str])->Str{
 let es=effs.map(|x|" !{x}").join("")
@@ -1306,6 +1311,7 @@ self.site_open(e.span,"`{name}` is not known")
 }
 }
 Extern(_)=>self.site_open(e.span,"the foreign call `{name}` is not bounded")
+Const(_)=>self.const_call(e,callee0)
 _=>{}
 }
 }
@@ -1347,6 +1353,7 @@ self.calls.push(call_ref(key,name.name,e.span,targs))
 self.site_open(e.span,"`{name.name}` is not known")
 }
 }
+Const(_)=>self.const_call(e,callee0)
 _=>{}
 }
 }
@@ -1566,6 +1573,14 @@ self.sig_call(e.span,"this function value",effs)
 _=>self.site_open(e.span,"the callee is not known")
 }
 }
+// A call of the function a constant is (`F(x)`) or holds (`F[i](x)`): the constant is read, and what is called says its bounds by its type.
+fn const_call(mut self,e:ast.Expr,callee:ast.Expr){
+self.value_call(e,callee)
+match callee.kind{
+Index{..}=>self.expr(callee)
+_=>self.const_read(callee)
+}
+}
 // The arguments: a closure written where the parameter's function type has bounds is a root of its own; a function value given there
 // must carry them.
 fn walk_args(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],sig:Opt[tyctx.FnSig],poly:Bool){
@@ -1748,7 +1763,8 @@ self.tested(span,lv.name,k)
 }
 }
 }
-// A constant is computed where it is read. The check has run the initialisers and reported those that trap; one it could not run to its end may.
+// A constant that is not data of the program is computed where it is read: the read allocates when the initialiser does (`const_key`). The check has run
+// the initialisers and reported those that trap; one it could not run to its end may.
 fn const_read(mut self,e:ast.Expr){
 let at=match e.kind{
 Ident(_)=>e.span.lo
@@ -1759,6 +1775,8 @@ match self.ck.uses.get(at){
 some(Item(i))=>match self.ck.cx.items[i].kind{
 Const(c)=>if self.ck.cx.open_consts.contains(c.name.name){
 self.site_panic(e.span,"the constant `{c.name.name}` takes too long to compute while checking, so whether it panics is not known")
+}else if self.recs.contains(const_key(c.name.name)){
+self.calls.push(call_ref(const_key(c.name.name),c.name.name,e.span,Map.new()))
 }
 _=>{}
 }
@@ -1766,7 +1784,7 @@ _=>{}
 }
 }
 fn expr(mut self,e:ast.Expr){
-if not self.ck.cx.open_consts.is_empty(){
+if not self.ck.cx.open_consts.is_empty()or not self.ck.cx.built_consts.is_empty(){
 self.const_read(e)
 }
 if not self.invs.is_empty(){
@@ -1808,6 +1826,16 @@ self.site_alloc(e.span,"text with `\{value\}` builds a new `Str`")
 TupleLit(es)=>self.exprs(es)
 ListLit(es)=>{
 self.exprs(es)
+// (an element whose place says a bound is held to it, like an argument)
+match self.ty_of(e){
+some(TBuiltin(_,a))=>{
+let want=self.want_of(a.first())
+for x in es{
+self.flow(x,want)
+}
+}
+_=>{}
+}
 if not self.is_array(self.ty_of(e)){
 self.site_alloc(e.span,"a list literal builds a `List`")
 }
@@ -2161,7 +2189,7 @@ proved:Map[Int,Bool]
 // The invariants of the structs, and those proved at their literal (`contracts.lit_key`).
 invs:Map[Str,List[ast.Expr]]
 built:Map[Int,Bool]
-// The expression of each invariant, by its `invariant_key`.
+// The expression of each invariant, by its `invariant_key`, and of each constant that is built, by its `const_key`.
 inv_exprs:Map[Str,ast.Expr]
 }
 impl Checker{
@@ -2313,7 +2341,7 @@ let f=self.facts_of(key)
 for c in f.calls{
 if not self.settled(prop,c.key,good){
 let _g=good.insert(key,false)
-let what=if c.via.is_empty(){"it calls `{c.name}`"}else{"it runs `{c.name}` of `{c.ran}` through {c.via.map(|x|named(x)).join(\" and \")}"}
+let what=if c.key.starts_with("const:"){"it reads the constant `{c.name}`"}else if c.via.is_empty(){"it calls `{c.name}`"}else{"it runs `{c.name}` of `{c.ran}` through {c.via.map(|x|named(x)).join(\" and \")}"}
 let _w=self.why.insert("{prop}:{key}","{what}, which is not `!{prop}`")
 changed=true
 break
@@ -2531,6 +2559,10 @@ if missing.is_empty(){
 return
 }
 let list=missing.map(|m|"`!{m}`").join(" ")
+if c.via.is_empty()and c.key.starts_with("const:"){
+self.fail_call(c,missing,"the constant `{c.name}` is built each time it is read, which allocates, in {named(fname)}{extra}, which is `!noalloc`")
+return
+}
 if c.via.is_empty(){
 let what=if c.key.starts_with("inv:"){"{c.name} is tested here"}else{"`{c.name}` is called here"}
 self.fail_call(c,missing,"{what} and is not {list}, in {named(fname)}{extra}")
@@ -2605,7 +2637,11 @@ return
 self.shown.push((c.span.lo,"E0513"))
 let p=missing[0]
 let all=missing.map(|m|" !{m}").join("")
-var d=diag.error("E0513",c.span.lo,c.span.hi,msg)
+let constant=c.key.starts_with("const:")
+var d=diag.error(if constant{"E0511"}else{"E0513"},c.span.lo,c.span.hi,msg)
+if constant{
+d.note("a constant is data of the program when it is a number, a `Bool`, a `Char`, a written text, a `comptime` value or a list of numbers, `Bool`s or `Char`s (at most 16,384 when they are computed); another one is built at each read: read it outside and pass it in, or keep the data in such a list or in one text")
+}
 match self.why.get("{p}:{c.key}"){
 some(w)=>d.note("{named(c.name)}: {w}")
 none=>{
@@ -2845,6 +2881,20 @@ let _q=inv_exprs.insert(key,list[k])
 _=>{}
 }
 }
+// So is the initialiser of a constant that is computed where it is read (one that panics is an error of its own, E0444).
+if not ck.cx.built_consts.is_empty(){
+for i in 0..ck.cx.items.len(){
+let item=ck.cx.items[i]
+match item.kind{
+Const(k)=>if ck.cx.built_consts.contains(k.name.name){
+let decl=ast.FnDecl{name:k.name,generics:[],params:[],variadic:false,ret:none,effects:[],reqs:[],ens:[],wheres:[],body:none,sig_end:0}
+let _p=recs.insert(const_key(k.name.name),Rec{decl:decl,item:i,name:k.name.name,declared:["nopanic"],inferable:true,has_body:true,lib:is_lib(item)})
+let _q=inv_exprs.insert(const_key(k.name.name),k.value)
+}
+_=>{}
+}
+}
+}
 var by_lo:Map[Int,Int]=Map.new()
 for i in 0..ck.rlocals.len(){
 let lo=ck.rlocals[i].lo
@@ -2885,6 +2935,7 @@ nodes.push("blk:{key}:{i}")
 }
 }
 // The blocks in what is not a function with a signature: a `test`, `bench` or `prop`, a constant.
+var inits:List[(Int,Str)]=[]
 for i in 0..nuser{
 let item=ck.cx.items[i]
 if is_lib(item){
@@ -2892,7 +2943,24 @@ continue
 }
 match item.kind{
 Test(t)=>push_block_root(mut roots,ast.expr(ast.ExprKind.BlockExpr(t.body),t.body.span.lo,t.body.span.hi),"the test `{t.name}`")
-Const(k)=>push_block_root(mut roots,k.value,"the constant `{k.name.name}`")
+Const(k)=>{
+push_block_root(mut roots,k.value,"the constant `{k.name.name}`")
+let t=ck.cx.consts.get(k.name.name).unwrap_or(none).unwrap_or(types.Ty.TError)
+if types.has_fn(t){
+// The functions it holds are held to the bounds of its type, as where a variable is made.
+var w=new_w(ck,c.recs,c.by_lo,c.invs,c.built)
+w.expr(k.value)
+let want=w.want_of(some(t))
+w.flow(k.value,want)
+let f=finish(w)
+let _f=c.facts.insert("init:{i}",f)
+nodes.push("init:{i}")
+inits.push((i,k.name.name))
+for x in f.roots{
+roots.push(x)
+}
+}
+}
 _=>{}
 }
 }
@@ -2943,6 +3011,9 @@ if not r.declared.is_empty(){
 c.verify(r.name,r.declared,f,"")
 }
 }
+for x in inits{
+c.verify_args(x.1,c.facts_of("init:{x.0}"))
+}
 for k in 0..roots.len(){
 let x=roots[k]
 let key="root:{k}"
@@ -2987,6 +3058,15 @@ let cx=tyctx.collect(pp.0.items,items)
 var ck=typeck.new_ck(cx,r)
 ck.run(items.len())
 ck.finish()
+// (The library's computed lists of numbers are data; what another constant costs to read is its initialiser.)
+for item in items{
+match item.kind{
+Const(c)=>if not ctfe.scalar_list(ck.cx.consts.get(c.name.name).unwrap_or(none).unwrap_or(types.Ty.TError)){
+ck.cx.built_consts.push(c.name.name)
+}
+_=>{}
+}
+}
 var out:List[Str]=[]
 for f in check(ck,items.len(),true,true){
 match stdlink.module_at(linked.ranges,f.lo){

@@ -1,6 +1,6 @@
 # Topic: bounds (no allocation, no panic: `!noalloc`, `!nopanic`)
 
-For code that must not wait for the allocator or panic: an audio callback, a frame loop, an interrupt handler. A function, or a function type, says `!noalloc` and `!nopanic` after its return type, like an effect, and the compiler checks it: its body and every function it calls. They are promises, not effects: a caller declares nothing and needs no capability, and a bounded function fits where an unbounded one is expected. Stack and memory may still run out.
+For code that must not wait for the allocator or panic: an audio callback, a frame loop, an interrupt handler. A function, or a function type, says `!noalloc` and `!nopanic` after its return type, like an effect, and the compiler checks it: its body and every function it calls. They are promises, not effects: a caller declares nothing and needs no capability, and a bounded function fits where an unbounded one is expected.
 
 ```siqod run
 /// The buffers of a callback: one `mut` parameter, so nothing is built to give them back.
@@ -48,7 +48,7 @@ fn main() {
 
 ## A block
 
-`noalloc { .. }`, `nopanic { .. }` and `noalloc nopanic { .. }` bound the code inside the braces in a function that is not bounded itself: a frame loop that also prints, a callback body. The block is checked like a bounded function (a proof outside, `for i in 0..xs.len()`, holds inside) and, for `noalloc`, so is the code the optimizer leaves of it and of what it calls. The code around it is free. `return`, `?`, `break` and `continue` leave it as any block; a `defer` inside is part of it. A function with a block is bounded only if its whole body is. The words are names where no `{` follows.
+`noalloc { .. }`, `nopanic { .. }` and `noalloc nopanic { .. }` bound the code inside the braces in a function that is not bounded itself: a frame loop that also prints, a callback body. The block is checked like a bounded function (a proof outside, `for i in 0..xs.len()`, holds inside) and, for `noalloc`, so is the code the optimizer leaves of it and of what it calls. `return`, `?`, `break` and `continue` leave it as any block; a `defer` inside is part of it. A function with a block is bounded only if its whole body is.
 
 ## Through a function type
 
@@ -58,15 +58,17 @@ A private or library function with an effect parameter (`fn fold[U, e](self, ini
 
 A generic is judged per type it is used with: what it runs on a type parameter (`==` in `contains`, `<` in `math.min`, `a[k]`) is that type's impl, which must be bounded (`E0513` at your call). A bound a generic says holds for all its types.
 
-- A private function, a method without `pub`, and every function of the library: **inferred** from the body, through recursion. Nothing to write.
+- A private function, a method without `pub`, and every function of the library: **inferred** from the body, through recursion.
 - A `pub` function, a method of a trait, a function value and a method of the library that has no body (an intrinsic): only if the signature or type says it (`E0513`; a fix adds it). A trait method's body is held to it. Calling a function value takes the bound of its type. `par_map`, tasks, `with` blocks, a `for` over a `Map` or a type of your own, `?` that converts the error through `From` or into text, `print`, text formatting and every `Str`, `List`, `Map` and `Set` method that builds or grows are not bounded.
-- The library says it for the part that serves such code: `Buf` and `Array` (`len`, `get`, `at(i, fallback)`, `put(i, x)`, `fill`), `List.len/get/at`, `Bytes.len/get`, `Opt` and `Res` (`is_some`, `unwrap_or`), `Char` tests, integer and float arithmetic (`min`, `max`, `clamp`, `abs`, `wrap_add`, `wrap_sub`, `wrap_mul`, `to_int_or`, `sqrt_or`), `math` (`sin`, `exp`, `log`, ...) and the `Float`/`F32` methods that call it. `siq api std.core` lists them (`!noalloc !nopanic` after the signature).
+- The library says it for the part that serves such code: `Buf` and `Array` (`len`, `get`, `at(i, fallback)`, `put(i, x)`, `fill`), `List.len/get/at`, `Bytes.len/get`, `Opt` and `Res` (`is_some`, `unwrap_or`), `Char` tests, integer and float arithmetic (`min`, `max`, `clamp`, `abs`, `wrap_add`, `wrap_sub`, `wrap_mul`, `to_int_or`, `sqrt_or`), `math` (`sin`, `exp`, `log`, ...) and the `Float`/`F32` methods that call it. `siq api std.core` lists them.
 
 ## `!noalloc`: what counts
 
-Two checks, both in `siq check` and every build. The typed tree: a list literal, text with `{value}`, `+` or `*` on `Str`, a slice, a write into a `List`, `Buf.new`, `push`, `insert`, anything that builds or grows a collection or text. Then the code the optimizer leaves (7.9b), in the function and in every function it still calls: each object that code builds is `E0511`, with its place. Those objects are a closure made inside (one given in costs nothing), an `Array` made inside, a struct, a tuple, an `Opt` or `Res` with a value in it, a field updated in a struct the caller still holds (the update copies it), and the values a function gives back with `mut` parameters. They cost nothing where the optimizer removes them: the function that makes them is inlined and they do not cross a call or a loop (a small helper that returns a struct, `xs.get(i)` matched in a loop, a tuple in locals); an `Opt` given back, or a struct returned by a helper too large to inline, stays and costs one block of the allocator each time (`siq bench`: allocs/op).
+Two checks, both in `siq check` and every build. The typed tree: a list literal, text with `{value}`, `+` or `*` on `Str`, a slice, a write into a `List`, `Buf.new`, `push`, `insert`, anything that builds or grows a collection or text. Then the code the optimizer leaves, in the function and in every function it still calls: each object that code builds is `E0511`, with its place. Those objects are a closure made inside (one given in costs nothing), an `Array` made inside, a struct, a tuple, an `Opt` or `Res` with a value in it, a field updated in a struct the caller still holds (the update copies it), and the values a function gives back with `mut` parameters. They are free where the optimizer removes them: their function is inlined and they do not cross a call or a loop (a small helper that returns a struct, `xs.get(i)` matched in a loop, a tuple in locals); an `Opt` given back, or a struct returned by a helper too large to inline, stays and costs one block of the allocator each time (`siq bench`: allocs/op).
 
 Giving values back: one (a result, or one `mut` parameter) is free. Two values in all (a result and a `mut` parameter, or two `mut` parameters and no result) go in two registers when both are integers, `Buf`s or structs and every call takes them apart; a `Float` part, or three values (a result and two `mut` parameters), travel in a tuple built at each call: take one `mut` struct that holds them, and keep results in a `Buf`.
+
+Reading a `const` is free when it is data of the program: a number, `Bool`, `Char`, a written or `comptime` text, a list of numbers, `Bool`s or `Char`s (at most 16,384 when computed). Any other list, or a text computed without `comptime`, is built at each read: `E0511`.
 
 The count is for the native targets (x86-64, AArch64, RISC-V) and the optimizer on, in any build (`siq run`, `siq bench`, `siq test`). `--target wasm` has no register pair and `--no-opt` removes nothing: both allocate more than the check says. Not counted: a struct that another variable of the caller holds when a `mut` parameter is updated (one copy), a generic function nobody instantiates, a closure given in, out of memory and stack depth.
 
@@ -94,6 +96,6 @@ A proof holds while the variables in it are not assigned in the function. A libr
 | `E0514` | a function value without the bound where one is wanted | give its signature or type the bound |
 | `E0515` | a bound and the effect it forbids | remove one |
 
-`unsafe` does not switch the check off. Not covered: recursion depth, a closure body passed somewhere that is not a bounded type, an `extern` call (`E0513`). A closure written where a bounded type is expected is proved as a function of its own.
+`unsafe` does not switch the check off. Not covered: recursion depth, a closure body passed somewhere that is not a bounded type, an `extern` call (`E0513`).
 
 `!alloc` as a positive effect is not enforced.
