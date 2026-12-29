@@ -1,6 +1,6 @@
 //! 9.272, cancellation and deadlines in `std.task`: `task.scope_fail_fast` (the first failure of a task cancels the others, the scope answers it), `task.with_deadline`
 //! (the result or `TimedOut` by the clock of the scheduler, the virtual one under `--sim`), `net.Group` (the connections a cancelled task would leave open). `tests/cancel/`:
-//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `after_pad.sq` waits after the end of a `with`; `endless.sq` waits in loops without an end; `skipped_var.sq` a `defer` that is skipped and changes a variable; `mut_params.sq` a cancel inside functions with `mut` parameters; `many_waits.sq` a cancel at each wait of a function inlined under a `defer`; `lent_place.sq` one in a call that was lent an element; `folded_defer.sq` a program whose only `defer` is folded away; `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
+//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `after_pad.sq` waits after the end of a `with`; `endless.sq` waits in loops without an end; `skipped_var.sq` a `defer` that is skipped and changes a variable; `mut_params.sq` a cancel inside functions with `mut` parameters; `many_waits.sq` a cancel at each wait of a function inlined under a `defer`; `lent_place.sq` one in a call that was lent an element; `captured_var.sq` one in a closure that changes a variable around it; `folded_defer.sq` a program whose only `defer` is folded away; `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
 //! cancelled task, or one that ends, closes what a `defer` closes on a cancel (9.344) and else nothing); `fanout.sq` runs on every backend.
 
 mod common;
@@ -169,6 +169,37 @@ fn a_defer_reads_a_variable_that_the_call_changes_over_many_waits() {
 #[test]
 fn a_defer_finds_what_a_lent_element_held() {
     on_both("lent_place");
+}
+
+/// A cancelled closure gave up the value of a variable that it had taken out of the variable's cell, and the cell, which still held the old word, gave it up again.
+/// A block freed twice shows in the lines of a program only now and then, so it is built with `SIQ_QUARANTINE`.
+#[test]
+fn a_cancelled_closure_gives_up_a_captured_variable_once() {
+    on_both("captured_var");
+    let dir = common::program("t.sq", &program("captured_var"));
+    let exe = dir.join(format!("t{}", std::env::consts::EXE_SUFFIX));
+    for flags in [&[][..], &["--no-opt"][..]] {
+        let b = Command::new(common::siq()).current_dir(&dir).env("SIQ_QUARANTINE", "1").args(["build", "t.sq", "--check-leaks", "-o"]).arg(&exe).args(flags).output().unwrap();
+        assert!(b.status.success(), "{}", common::text(&b.stderr));
+        for threads in ["1", "2", "8"] {
+            let mut c = Command::new(&exe);
+            c.env("SIQ_THREADS", threads);
+            let o = common::run_limited(c, 60);
+            assert_eq!(o.status, 0, "{flags:?} on {threads}: {}{}", o.stdout, o.stderr);
+        }
+    }
+    // (there the double release ended this program with `index 78384 out of bounds for length 3`)
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let b = common::siq_in(&dir, &["build", "t.sq", "--target", "wasm", "--check-leaks", "-o", "t.wasm"]);
+        assert_eq!(b.status, 0, "wasm: {}{}", b.stdout, b.stderr);
+        let mut c = Command::new("node");
+        c.arg("--no-warnings").arg(common::root().join("compiler/tests/wasm_node.mjs")).arg(dir.join("t.wasm"));
+        let o = common::run_limited(c, 60);
+        assert_eq!((o.status, lf(&o.stdout)), (0, expected("captured_var")), "wasm: {}", o.stderr);
+    } else {
+        eprintln!("node is not here: the wasm part is skipped");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Whether a program has pads was asked twice, before the optimizer for the scheduler and after it for the frames. With the only `defer` behind a condition that folds to false
