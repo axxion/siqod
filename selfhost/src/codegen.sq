@@ -211,6 +211,25 @@ k
 fn overflow_text(t:types.IntTy)->Str{
 "integer overflow: does not fit in {types.int_name(t)}"
 }
+// The place of each of `n` blocks in `order`, -1 for one that is not in it.
+fn places(n:Int,order:List[Int])->List[Int]{
+var pos:List[Int]=[]
+for _b in 0..n{
+pos.push(-1)
+}
+for i in 0..order.len(){
+pos.set(order[i],i)
+}
+pos
+}
+// `args` passed from the block at place `from` to the one at place `to`: on a back edge they join `out`.
+fn back_args(to:Int,from:Int,args:List[Int],mut out:Set[Int]){
+if to>=0 and to<=from{
+for a in args{
+let _p=out.insert(a)
+}
+}
+}
 // The integer type of the lanes of a vector.
 fn lane_int(l:types.Lane)->types.IntTy{
 match l{
@@ -1545,6 +1564,8 @@ ranges:Map[Int,RangeTest]
 // 9.17: blocks that end in a diamond of two arms without code, made into conditional moves (`select_plan`).
 select:Map[Int,SelectPlan]
 cold:List[(Int,Cold)]
+// The trap stubs in `cold`: message, file, line and inlined call, to the label.
+cold_traps:Map[Str,Int]
 // With the runtime: its entry points and helpers, and the code shared between functions.
 use_rt:Bool
 rt:runtime.Runtime
@@ -2825,14 +2846,10 @@ order.push(b)
 }
 // Targets of back edges start on a 16-byte boundary.
 var headers:List[Int]=[]
+let pos=places(self.f.blocks.len(),order)
 for i in 0..order.len(){
 for s in sir.term_successors(self.f.blocks[order[i]].term.unwrap_or(sir.Term.TUnreachable)){
-var j=-1
-for k in 0..order.len(){
-if j<0 and order[k]==s{
-j=k
-}
-}
+let j=pos[s]
 if j>=0 and j<=i and not headers.contains(s){
 headers.push(s)
 }
@@ -2862,6 +2879,9 @@ self.a.arm_consts=[]
 // Out-of-line failure paths.
 let cold=self.cold
 self.cold=[]
+if not self.cold_traps.is_empty(){
+self.cold_traps=Map.new()
+}
 for k in cold{
 self.a.bind(k.0)
 match self.cold_at.get(k.0){
@@ -3384,54 +3404,31 @@ u&1!=0 and msg.starts_with("index ")and msg.contains("out of bounds")
 // The out-of-line trap with `msg` at the current position.
 fn trap_label(mut self,msg:Str)->Int{
 // One stub per message and source line, so that the trace names the line.
-let cur=self.at
-let here=self.position(cur)
-var l=-1
-for k in self.cold{
-match k.1{
-CoTrap(m,at)=>{
-if l<0 and m==msg and self.position(at)==here{
-l=k.0
+let at=self.at
+let here=self.position(at)
+let key="{here.0} {here.1} {here.2} {msg}"
+match self.cold_traps.get(key){
+some(l)=>return l
+none=>{}
 }
-}
-CoTrapV(_,_,_)=>{}
-CoCall(_,_,_,_,_)=>{}
-CoDrop(_,_,_)=>{}
-CoCallKeep(_,_,_,_,_)=>{}
-CoSetFld(_,_,_,_,_,_,_)=>{}
-CoPut2(_,_,_)=>{}
-CoDup(_,_)=>{}
-CoStack(_)=>{}
-CoFenv(_)=>{}
-CoFused(_,_,_,_,_,_)=>{}
-}
-}
-if l<0{
-l=self.a.new_label()
+let l=self.a.new_label()
 self.cold.push((l,Cold.CoTrap(msg,self.at)))
-}
+let _p=self.cold_traps.insert(key,l)
 l
 }
 // The out-of-line trap of the template `tpl` with the values `vals` at the current position.
 fn trap_vals_label(mut self,tpl:Str,vals:List[TArg])->Int{
-let cur=self.at
-let here=self.position(cur)
-let key=targs_key(vals)
-var l=-1
-for k in self.cold{
-match k.1{
-CoTrapV(m,at,vs)=>{
-if l<0 and m==tpl and self.position(at)==here and targs_key(vs)==key{
-l=k.0
+let at=self.at
+let here=self.position(at)
+// (`v`: no key of `trap_label` starts with it)
+let key="v{here.0} {here.1} {here.2} {targs_key(vals)} {tpl}"
+match self.cold_traps.get(key){
+some(l)=>return l
+none=>{}
 }
-}
-_=>{}
-}
-}
-if l<0{
-l=self.a.new_label()
+let l=self.a.new_label()
 self.cold.push((l,Cold.CoTrapV(tpl,self.at,vals)))
-}
+let _p=self.cold_traps.insert(key,l)
 l
 }
 fn trap_vals_if(mut self,c:Int,tpl:Str,vals:List[TArg]){
@@ -3824,33 +3821,22 @@ some(TJump(j,args))=>some((j,args,x))
 _=>some((x,xa,-1))
 }
 }
-// Is the value `p` passed on a back edge (to a block at or before the edge's own block in the code)? A selected value that is carried round a
+// Which values are passed on a back edge (to a block at or before the edge's own block in the code; `pos`: the place of each block in it, -1 for one that is not)? A selected value that is carried round a
 // loop makes the next test wait for the `cmov`: a branch that is predicted (a running maximum, a clamp of the position of an interpreter) costs
 // nothing on that chain and a `cmov` costs two cycles an iteration (`dispatch` in `bench/perf/scaled` ran 19% slower), so these stay branches.
-fn carried(self,p:Int,order:List[Int])->Bool{
-var pos:Map[Int,Int]=Map.new()
+fn carried(self,order:List[Int],pos:List[Int])->Set[Int]{
+var out:Set[Int]=Set.new()
 for i in 0..order.len(){
-let _q=pos.insert(order[i],i)
-}
-for blk in order{
-match self.f.blocks[blk].term{
-some(TJump(t,args))=>{
-if args.contains(p)and pos.get(t).unwrap_or(1000000000)<=pos.get(blk).unwrap_or(0){
-return true
-}
-}
+match self.f.blocks[order[i]].term{
+some(TJump(t,args))=>back_args(pos[t],i,args,mut out)
 some(TBranch(_,t,ta,e,ea))=>{
-if ta.contains(p)and pos.get(t).unwrap_or(1000000000)<=pos.get(blk).unwrap_or(0){
-return true
-}
-if ea.contains(p)and pos.get(e).unwrap_or(1000000000)<=pos.get(blk).unwrap_or(0){
-return true
-}
+back_args(pos[t],i,ta,mut out)
+back_args(pos[e],i,ea,mut out)
 }
 _=>{}
 }
 }
-false
+out
 }
 fn select_plan(mut self,order:List[Int],headers:List[Int])->List[Int]{
 self.select=Map.new()
@@ -3867,6 +3853,8 @@ var gone:List[Bool]=[]
 for _b in 0..self.f.blocks.len(){
 gone.push(false)
 }
+var pos:List[Int]=[]
+var carried:Set[Int]=Set.new()
 var any=false
 for b in order{
 if gone[b]or self.ranges.contains(b)or headers.contains(b)or(b==0 and self.leaf.is_some()){
@@ -3902,17 +3890,12 @@ continue
 }
 let j=sa.0
 // The edge to the join is a back edge (the join is a loop header at or before this block): the select is the loop-carried value itself.
-var jpos=-1
-var bpos=-1
-for i in 0..order.len(){
-if order[i]==j{
-jpos=i
+// (both tables are made once, for a function with a diamond)
+if pos.is_empty(){
+pos=places(self.f.blocks.len(),order)
+carried=self.carried(order,pos)
 }
-if order[i]==b{
-bpos=i
-}
-}
-if jpos>=0 and jpos<=bpos{
+if pos[j]>=0 and pos[j]<=pos[b]{
 continue
 }
 let pa=sa.1
@@ -3968,7 +3951,7 @@ _=>ok=false
 }
 if ok and ret_k<0{
 for i in diff{
-if self.carried(params[i],order){
+if carried.contains(params[i]){
 ok=false
 }
 }
@@ -14557,7 +14540,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0,overflow:0,overflow_big:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,late:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,uses:[],known:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),row_drop:-1,tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
+var g=Gen{cold_traps:Map.new(),caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0,overflow:0,overflow_big:0},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,late:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,uses:[],known:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),row_drop:-1,tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.

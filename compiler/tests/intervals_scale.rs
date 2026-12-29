@@ -36,30 +36,30 @@ fn program_with_loop(n: usize) -> String {
     s
 }
 
-/// Milliseconds of the `codegen: intervals` row.
-fn intervals_ms(tag: &str, src: &str) -> f64 {
+/// Milliseconds of the row `step` of the table.
+fn step_ms(step: &str, tag: &str, src: &str) -> f64 {
     let dir = common::scratch(tag);
     std::fs::write(dir.join("m.sq"), src).unwrap();
     let o = common::output_within(Command::new(common::siq()).current_dir(&dir).args(["build", "--time-passes", "-o", "m.exe", "m.sq"])).unwrap();
     let out = format!("{}{}", common::text(&o.stdout), common::text(&o.stderr));
     assert!(o.status.success(), "{out}");
-    let row = out.lines().find(|l| l.trim_start().starts_with("codegen: intervals")).unwrap_or_else(|| panic!("no row:\n{out}"));
+    let row = out.lines().find(|l| l.trim_start().starts_with(step)).unwrap_or_else(|| panic!("no row:\n{out}"));
     row.split_whitespace().rev().skip_while(|w| *w != "ms").nth(1).unwrap().parse().unwrap()
 }
 
-/// The step at 800 groups takes less than 11 times what it takes at 200 (the floor of half a millisecond is for the tenths the table is printed in).
-fn grows_linearly(what: &str, tag: &str, program: fn(usize) -> String) {
+/// The step at 800 groups takes less than `most` times what it takes at 200 (the floor of half a millisecond is for the tenths the table is printed in).
+fn grows_linearly(what: &str, step: &str, tag: &str, most: f64, program: fn(usize) -> String) {
     let (mut small, mut large) = (f64::MAX, f64::MAX);
     for _ in 0..7 {
-        small = small.min(intervals_ms(&format!("{tag}-1"), &program(200)));
-        large = large.min(intervals_ms(&format!("{tag}-2"), &program(800)));
+        small = small.min(step_ms(step, &format!("{tag}-1"), &program(200)));
+        large = large.min(step_ms(step, &format!("{tag}-2"), &program(800)));
     }
-    assert!(large < 11.0 * small.max(0.5), "{what}: {small} ms at 200, {large} ms at 800");
+    assert!(large < most * small.max(0.5), "{what}: {small} ms at 200, {large} ms at 800");
 }
 
 #[test]
 fn liveness_grows_with_the_size_of_the_function() {
-    grows_linearly("intervals", "intervals-scale", program);
+    grows_linearly("intervals", "codegen: intervals", "intervals-scale", 11.0, program);
 }
 
 /// The same with a loop: the sets of the values that are live around it were blocks times values (a factor of 3.6 for each doubling, 9.421), and
@@ -67,5 +67,12 @@ fn liveness_grows_with_the_size_of_the_function() {
 /// the cut of that search the factor here was 21 on a loaded machine, with it 7.
 #[test]
 fn liveness_with_a_loop_grows_with_the_size_of_the_function() {
-    grows_linearly("intervals with a loop", "intervals-scale-loop", program_with_loop);
+    grows_linearly("intervals with a loop", "codegen: intervals", "intervals-scale-loop", 11.0, program_with_loop);
+}
+
+/// The step that writes the code (9.1158): each trap looked for its stub among all the stubs of the function, each `if` that selects a value read every block
+/// of it, and each edge searched the order of the blocks for its target. At 800 groups it took 50 times what it took at 200; at 3,200 it takes 0.05 s in place of 5.7.
+#[test]
+fn the_code_is_written_in_time_that_grows_with_the_size_of_the_function() {
+    grows_linearly("emit", "codegen: emit", "emit-scale", 25.0, program);
 }
