@@ -225,10 +225,10 @@
   local.get $old i32.const 16 i32.shl
 )
 
-;; New room for small blocks, up to the chunk end it sets: 1 MiB of new memory, else of a freed large block (the whole of it when it is no larger), else 64 KiB (0 for `try_alloc`
-;; when there is none).
-(func $chunk (result i32)
-  (local $b i32) (local $n i32)
+;; New room for small blocks, up to the chunk end it sets: 1 MiB of new memory, else of a freed large block (the whole of it when it is no larger), else the
+;; largest free small block of `cs` bytes or more, else 64 KiB (0 for `try_alloc` when there is none).
+(func $chunk (param $cs i32) (result i32)
+  (local $b i32) (local $n i32) (local $slot i32)
   i32.const 16 memory.grow local.tee $b
   i32.const -1 i32.ne
   if
@@ -252,6 +252,20 @@
     i32.const 128 local.get $b local.get $n i32.add i32.store
     local.get $b
     return
+  end
+  i32.const 65536 local.set $n
+  i32.const 112 local.set $slot
+  loop $class
+    local.get $slot i32.load local.tee $b
+    if
+      local.get $slot local.get $b i32.load offset=8 i32.store
+      i32.const 128 local.get $b local.get $n i32.add i32.store
+      local.get $b
+      return
+    end
+    local.get $slot i32.const 8 i32.sub local.set $slot
+    local.get $n i32.const 1 i32.shr_u local.tee $n
+    local.get $cs i32.ge_u br_if $class
   end
   i32.const 65536 call $grow local.tee $b
   if
@@ -339,7 +353,7 @@
     i32.or
     if
       ;; The rest of the old chunk is abandoned; small blocks never span chunks.
-      call $chunk local.tee $b
+      local.get $cs call $chunk local.tee $b
       i32.eqz
       if
         i32.const 8 i32.const 8 i64.load i64.const 1 i64.sub i64.store

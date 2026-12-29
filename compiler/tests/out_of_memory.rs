@@ -77,6 +77,29 @@ fn texts() -> Int {
     }
     xs.len()
 }
+fn blocks(words: Int) -> Int {
+    var keep: List[List[Int]] = List.with_capacity(8000)
+    while true {
+        let r: Res[List[Int], AllocErr] = List.try_with_capacity(words)
+        match r {
+            ok(x) => keep.push(x)
+            err(_) => return keep.len()
+        }
+    }
+    0
+}
+// `n` times 400 texts, all alive together; no list of them is longer than the blocks that were given back.
+fn names(n: Int) -> Int {
+    if n == 0 {
+        return 0
+    }
+    var xs: List[Str] = List.with_capacity(400)
+    for i in 0..400 {
+        xs.push("item {i}")
+    }
+    let more = names(n - 1)
+    xs.len() + more
+}
 fn afterwards() -> Str {
     var xs: List[Str] = []
     for i in 0..10000 {
@@ -189,6 +212,15 @@ pub fn main() !io !env !async {
             xs.push("item {i}")
         }
         io.print("{k} {xs.len()}")
+    } else if what == "classes" {
+        // All the memory in blocks of 8 KiB that were given back: small objects get their place.
+        let k = blocks(1000)
+        io.print("{k > 1000} {names(n)}")
+    } else if what == "given" {
+        // The same on other threads: the blocks that one gave back are there for all.
+        let k = blocks(1000)
+        let r = [1, 2, 3, 4, 5, 6, 7, 8].par_map(|i| names(n) + i - i)
+        io.print("{k > 1000} {r}")
     } else if what == "threads" {
         // The eight threads start together, each with a chunk of its own: what a thread needs to begin is an ordinary allocation.
         let here: Atomic[Int] = Atomic.new(0)
@@ -235,7 +267,7 @@ fn keep_until(xs: List[List[Int]]) {
 const TOO_MUCH: &str = "error: out of memory";
 
 /// `what`, its number, and what the program prints; or the trap it ends with.
-const CASES: [(&str, i64, Result<&str, &str>); 17] = [
+const CASES: [(&str, i64, Result<&str, &str>); 19] = [
     ("refused", 1 << 35, Ok("1000 ok(0) 10000 item 9999")),
     ("refused", 1 << 39, Ok("1000 ok(0) 10000 item 9999")),
     ("refused", (1 << 40) - 1, Ok("1000 ok(0) 10000 item 9999")),
@@ -251,6 +283,8 @@ const CASES: [(&str, i64, Result<&str, &str>); 17] = [
     ("large", 0, Err(TOO_MUCH)),
     ("cached", 3_400_000, Ok("true")),
     ("reuse", 200_000, Ok("2500000 200000")),
+    ("classes", 400, Ok("true 160000")),
+    ("given", 40, Ok("true [16000, 16000, 16000, 16000, 16000, 16000, 16000, 16000]")),
     ("beside", 1 << 22, Ok("true")),
     ("par", 0, Err(TOO_MUCH)),
 ];
@@ -290,7 +324,7 @@ fn check(who: &str, what: &str, n: i64, want: Result<&str, &str>, o: common::Out
 /// Every case, and all threads running out at the same time, again and again.
 fn all(who: &str, threads: bool, run: impl Fn(&str, i64) -> Command) {
     for (what, n, want) in CASES {
-        if threads || !matches!(what, "beside" | "par") {
+        if threads || !matches!(what, "beside" | "par" | "given") {
             expect(who, what, n, want, run(what, n));
         }
     }
@@ -434,6 +468,10 @@ mod job {
         let dir = common::scratch("oom_job");
         let exe = build(&dir, common::host_target(), "oom.exe", None, &[]);
         for (what, n, want) in CASES {
+            // Its threads start when the memory is gone, and here the system has none for their stacks either: `cannot start a thread` is right then.
+            if what == "given" {
+                continue;
+            }
             // `cmd` waits for a line, so the job is there before the program starts; a child is in the job of its parent.
             let mut c = Command::new("cmd");
             c.args(["/d", "/c", "set /p go= & .\\oom.exe", what, &n.to_string()]).current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -541,6 +579,22 @@ fn a_contained_trap_without_memory() {
             err(t) => io.print("contained: {t.message}")
         }
         keep_until(kept)
+    } else if what == "sup_many" {
+        // A few traps one after the other while there is no memory (each leaves what its task held, so not any number).
+        let xs = [1, 2, 3]
+        let kept = exhaust()
+        var good = 0
+        for i in 0..n {
+            let r = task.supervise(|s| s.spawn(|| xs[i + 3]).try_join())
+            match r {
+                ok(_) => {}
+                err(t) => if t.message == "index {i + 3} out of bounds for length 3" {
+                    good += 1
+                }
+            }
+        }
+        io.print("{good}")
+        keep_until(kept)
     } else if what == "par" {"#,
     );
     let dir = common::program("sup.sq", &main);
@@ -549,7 +603,17 @@ fn a_contained_trap_without_memory() {
     let exe = dir.join("sup.exe");
     expect("contain", "sup_trap", 7, Ok("contained: index 7 out of bounds for length 3"), command(&exe, "sup_trap", 7));
     expect("contain", "sup_texts", 0, Err(TOO_MUCH), command(&exe, "sup_texts", 0));
-    expect("contain", "sup_full", 7, Ok("contained: index 7 out of bounds for length 3"), command(&exe, "sup_full", 7));
+    // Whatever thread the task runs on: one that starts when the memory is gone has never had any.
+    for threads in ["1", "2", "3", "8", "64"] {
+        for _ in 0..20 {
+            let mut c = command(&exe, "sup_full", 7);
+            c.env("SIQ_THREADS", threads);
+            expect(&format!("contain, {threads} threads"), "sup_full", 7, Ok("contained: index 7 out of bounds for length 3"), c);
+        }
+        let mut c = command(&exe, "sup_many", 5);
+        c.env("SIQ_THREADS", threads);
+        expect(&format!("contain, {threads} threads"), "sup_many", 5, Ok("5"), c);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
