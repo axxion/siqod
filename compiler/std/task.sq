@@ -1385,6 +1385,10 @@ const POOL_DEADLOCK="deadlock: every thread of the job pool waits in `join` for 
 /// How many times an idle thread gives the processor away looking at the wake count before it sleeps on it (not by the clock: a program for
 /// `freestanding` has none, and the scheduler's code is in it too).
 const SPIN=100
+/// Beside other threads, the last milliseconds of a wait for a time, which no wake ends, and the longest wait of the system for one that a wake ends
+/// (it counts milliseconds in 32 bits on Windows): `sys_wake_io`.
+const SLEEP_END=20
+const SLEEP_MOST=3600000
 /// The socket numbers `Sched.fdh` and the counts keep.
 const FD_TABLE=1048576
 /// With how many tasks waiting for sockets they are waited for with epoll, and below how many they are polled again.
@@ -2162,6 +2166,8 @@ tasks.push(st.io[i])
 if others{
 st.polled=st.polled+sockets
 }
+// Read while the scheduler is held: a wake that comes after the word is let go is not missed.
+let gen=task.sys_wake_gen()
 st.running+=1
 st.sleepers+=1
 task.sys_put(own st)
@@ -2174,6 +2180,15 @@ ready_tasks.push(tasks[i])
 ready_socks.push(sockets[i])
 }
 task.waited(w0)
+}else if ms>task.SLEEP_END and others and time.faked().is_none(){
+// Another thread may make a task ready before the time comes (`Channel.post` of a job) or end the program, and nothing ends a `pause`: a
+// wait that such a wake ends, up to the last milliseconds (`pause` keeps the time better).
+if task.sys_can_wait()>0{
+let most=if ms>task.SLEEP_MOST{task.SLEEP_MOST}else{ms}
+task.sys_wait(gen,(most-task.SLEEP_END)*1000000)
+}else{
+task.pause(10000000)
+}
 }else if ms>0{
 task.pause(ms*1000000)
 }
@@ -3480,13 +3495,19 @@ task.sys_notify()
 }
 /// Cancels task `id` that waits only for a time (a clock task of `with_deadline`: it holds no scope and no list but the ready queue and the heap of timers),
 /// without the scans of every channel, task and scope that `sys_cancel` makes: its cost does not grow with the number of tasks the program has made.
+/// One whose step runs now on another thread (it is about to wait for its time) ends at the end of that step (`sys_run`, with those scans): it is
+/// marked here, or it would go to sleep and the scope would wait for the whole time.
 fn sys_cancel_sleeper(id:Int){
 var st=task.sys_state()
-if id==0 or st.done[id]or st.cancelled[id]or st.active[id]{
+if id==0 or st.done[id]or st.cancelled[id]{
 task.sys_put(own st)
 return
 }
 st.cancelled[id]=true
+if st.active[id]{
+task.sys_put(own st)
+return
+}
 if st.head<st.ready.len(){
 var rest:List[Int]=[]
 for i in st.head..st.ready.len(){

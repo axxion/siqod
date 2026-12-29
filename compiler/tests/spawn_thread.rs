@@ -42,6 +42,25 @@ fn poll_never_waits_for_a_running_job() {
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
 }
 
+/// A value posted by a job ends the wait of the scheduler for a deadline that is two minutes away, for the task and for the end of the program. (The
+/// limits are a minute apart from what is measured, so a busy machine does not matter.)
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn a_value_posted_by_a_job_ends_a_wait_for_a_time() {
+    let exe = native("post_timed", &source("post_timed"));
+    for threads in [None, Some("1"), Some("2"), Some("8")] {
+        let mut c = Command::new(&exe);
+        if let Some(t) = threads {
+            c.env("SIQ_THREADS", t);
+        }
+        let began = std::time::Instant::now();
+        let o = common::run_limited(c, 300);
+        assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, "true true\n", ""), "threads {threads:?}");
+        assert!(began.elapsed().as_secs() < 90, "threads {threads:?}: the program ended {:?} after its start", began.elapsed());
+    }
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}
+
 /// Two jobs trap: one `error:` report, the first trap's message, status 101, on the interpreter (the job runs at the call: the first trap
 /// ends the program there) and natively (whichever job traps first).
 #[test]

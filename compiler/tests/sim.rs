@@ -708,7 +708,10 @@ fn race_mutations() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
         "task.sys_set_cancel_flag(task.sys_worker()+1)\ntask.sys_race_point()\nlet _r=e()\ntask.sys_race_point()\ntask.sys_set_cancel_flag(0)",
         "task.sys_set_cancel_flag(task.sys_worker()+1)\nlet _r=e()\ntask.sys_set_cancel_flag(0)",
     );
+    // The clock task of a deadline that is cancelled in the middle of its step is not marked.
+    let noclock = ("st.cancelled[id]=true\nif st.active[id]{\ntask.sys_put(own st)\nreturn\n}\n", "if st.active[id]{\ntask.sys_put(own st)\nreturn\n}\nst.cancelled[id]=true\n");
     vec![
+        ("a deadline whose body ended waits for its whole time", vec![noclock]),
         ("a task cancelled in the middle of its step stays in a waiting list (9.632, 1)", vec![nodetach]),
         ("a deadline leaves its sender in the list of senders (9.632, 2)", vec![nosenders]),
         ("the end of a cancelled step and its note are two holds: a false deadlock (9.632, 3)", vec![gap1, gap2, norace]),
@@ -757,7 +760,7 @@ fn a_simulation_with_overlapping_steps_finds_the_races_native_threads_found() {
     let current_s = current.to_string_lossy().into_owned();
     let o = siq_in(&dir, &["test", "race_tasks.sq", "--sim", "--sim-race", "--sim-runs", "300", "--std", &current_s]);
     assert_eq!(o.status, 0, "the fixed code fails under --sim-race:\n{}{}", o.stdout, o.stderr);
-    assert!(o.stdout.contains("17 passed, 0 failed") && o.stdout.contains("(300 seeds,"), "{}", o.stdout);
+    assert!(o.stdout.contains("18 passed, 0 failed") && o.stdout.contains("(300 seeds,"), "{}", o.stdout);
     let o = siq_in(&dir, &["test", "race_tasks.sq", "--sim", "--sim-race", "--verify", "--sim-runs", "60", "--std", &current_s]);
     assert_eq!(o.status, 0, "--verify under --sim-race:\n{}{}", o.stdout, o.stderr);
     assert!(!o.stdout.contains("not reproducible"), "{}", o.stdout);
