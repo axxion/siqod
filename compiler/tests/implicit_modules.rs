@@ -153,6 +153,33 @@ print((v+v).max_lane())
 }
 "#, 0, r#"6
 "#),
+    ("names the checker asks for", r#"struct P{
+x:Int
+n:Str
+}
+fn size(b:Bytes)->Int{
+b.len()
+}
+fn main(){
+var ps=[P{x:2,n:"b"},P{x:1,n:"c"},P{x:3,n:"a"}]
+ps.sort_by(|p,q|q.x.cmp(p.x))
+print(ps.map(|p|p.x))
+let qs=ps.sorted_by(|p|p.n)
+print(qs.map(|p|p.n))
+print(size("hey".bytes()))
+var xs=[3,1,2]
+xs.reverse()
+print(xs)
+print(xs.sorted())
+print("[{"ab".pad_left(5)}] [{"ab".pad_right(4)}]")
+}
+"#, 0, r#"[3, 2, 1]
+["a", "b", "c"]
+3
+[2, 1, 3]
+[1, 2, 3]
+[   ab] [ab  ]
+"#),
     ("trap", r#"fn at(xs:List[Int],i:Int)->Int{
 xs[i]
 }
@@ -243,8 +270,11 @@ fn what_the_compiler_needs_is_linked_without_a_word_of_the_program() {
     for (kind, src, status, want) in KINDS {
         let dir = common::scratch("implicit-modules");
         std::fs::write(dir.join("m.sq"), src).unwrap();
-        let c = siq(&dir, &["check", "m.sq"]);
+        let c = siq(&dir, &["check", "--stats", "m.sq"]);
         assert_eq!(c.0, 0, "{kind}: {}", c.1);
+        // Once: a name that `CHECK_ROOTS` lacks makes an error, and then the check starts again with the whole library, which hides it.
+        let linked = c.1.lines().find(|l| l.trim().starts_with("link library text")).unwrap_or_else(|| panic!("{kind}: no row in\n{}", c.1));
+        assert!(linked.contains(" 1 marks"), "{kind}: the library was linked again: {linked}");
         let b = siq(&dir, &["build", "m.sq", "-o", "m.exe"]);
         assert_eq!(b.0, 0, "{kind}: {}", b.1);
         let o = common::output_within(Command::new(dir.join("m.exe")).current_dir(&dir)).unwrap();
@@ -296,6 +326,7 @@ fn a_library_function_that_is_not_there_is_named() {
     // A method the lowering asks for by its own name, and a function of a module.
     for (module, head, name, src) in [
         ("core.sq", "pub fn of_struct[", "Str.of_struct", "@derive(Show)\nstruct P{\nx:Int\n}\nfn main(){\nprint(P{x:1})\n}\n"),
+        ("task.sq", "fn sys_run_main(", "task.sys_run_main", "use std.task\nfn main()!time!async{\ntask.sleep(1)\nprint(1)\n}\n"),
         ("task.sq", "fn sys_exit_check(", "task.sys_exit_check", "use std.task\nfn f()->Res[Int,Str]{\nerr(\"x\")\n}\nfn main(){\nlet t=task.start(||f())\nprint(t.join().is_err())\n}\n"),
     ] {
         let dir = common::scratch("implicit-modules-lost");
