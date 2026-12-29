@@ -40,3 +40,60 @@ fn a_zip_map_sum_makes_no_list() {
     assert!(!body.contains("List.push") && !body.contains("builtin list") && !body.contains("with_capacity") && !body.contains("List.zip") && !body.contains("tuple "), "{body}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The census: a loop that takes the pairs of `zip` or `enumerate` apart makes no list of them, whatever the parts are and whichever of them the loop reads. The parts of a pair of numbers are read
+/// one by one (`List.fldu.K`, by `elemfld`) before `pair_fuse` looks, those of a pair with a text as one element. A loop that reads only the number of a pair with a struct
+/// (`pq.1`) reads the word behind that struct.
+#[test]
+fn a_loop_over_pairs_makes_no_list_of_them() {
+    let of = |t: &str| match t {
+        "Int" => "[1, 2, 3]",
+        "Float" => "[1.5, 2.5]",
+        "Bool" => "[true, false, true]",
+        "Char" => "['a', 'b']",
+        "Str" => "[\"x\", \"y\", \"z\"]",
+        _ => "[P { a: 1, b: 2.5 }, P { a: 3, b: 4.5 }]",
+    };
+    let types = ["Int", "Float", "Bool", "Char", "Str", "P"];
+    let mut src = String::from("struct P {\n    a: Int\n    b: Float\n}\n\n");
+    let mut main = String::new();
+    let mut n = 0;
+    let show = |v: &str, t: &str| if t == "P" { format!("{{{v}.a}}/{{{v}.b}}") } else { format!("{{{v}}}") };
+    for a in types {
+        for b in types {
+            for (pat, text) in [("(p, q)", format!("{}{}", show("p", a), show("q", b))), ("(p, _q)", show("p", a)), ("(_p, q)", show("q", b)), ("pq", show("pq.0", a)), ("pq", show("pq.1", b))] {
+                src += &format!("fn f{n}(xs: List[{a}], ys: List[{b}]) -> Str {{\n    var s = \"\"\n    for {pat} in xs.zip(ys) {{\n        s += \"{text}\"\n    }}\n    s\n}}\n\n");
+                main += &format!("    print(f{n}({}, {}))\n", of(a), of(b));
+                n += 1;
+            }
+        }
+        for (pat, text) in [("(i, p)", format!("{{i}}{}", show("p", a))), ("(i, _p)", "{i}".to_string()), ("(_i, p)", show("p", a)), ("ip", show("ip.1", a))] {
+            src += &format!("fn f{n}(xs: List[{a}]) -> Str {{\n    var s = \"\"\n    for {pat} in xs.enumerate() {{\n        s += \"{text}\"\n    }}\n    s\n}}\n\n");
+            main += &format!("    print(f{n}({}))\n", of(a));
+            n += 1;
+        }
+    }
+    let src = format!("{src}fn main() {{\n{main}}}\n");
+    let dir = common::program("census.sq", &src);
+    let calls = |flag: &str| {
+        let o = common::siq_in(&dir, &["sir", "census.sq", flag]);
+        assert_eq!(o.status, 0, "{flag}: {}{}", o.stdout, o.stderr);
+        o.stdout.matches("call List.zip[").count() + o.stdout.matches("call List.enumerate[").count()
+    };
+    for flag in ["--opt=all", "--opt=all,flat", "--opt=all,flat,flattup"] {
+        assert_eq!(calls(flag), 0, "{flag}");
+    }
+    assert_eq!(calls("--opt=all,nofuse"), n);
+    let _ = std::fs::remove_dir_all(&dir);
+    let want = common::interp_named("census.sq", &src, &[], &["--no-opt"]).unwrap();
+    assert_eq!(want.lines().count(), n);
+    assert_eq!(common::interp_named("census.sq", &src, &[], &[]).unwrap(), want);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    for flags in [vec!["--check-leaks"], vec!["--check-leaks", "--flat-lists"]] {
+        let exe = common::build_exe("census", &src, &flags).unwrap_or_else(|e| panic!("{e}"));
+        let out = common::run_exe(&exe, &[]);
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""), "{flags:?}");
+        assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), want, "{flags:?}");
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}
