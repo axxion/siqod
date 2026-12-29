@@ -152,6 +152,8 @@ LocXmm(Int)
 LocXmmS(Int)
 // Spill slot index (8 bytes each, below the saved registers).
 LocStack(Int)
+// An elided value has no register or stack location; any unguarded read or write must fail loudly.
+LocNone
 }
 // A path that runs rarely and so sits after the function's code: a trap with a message (one per
 // message), or a call of a target with arguments and extra arguments, the result (or -1) stored
@@ -1430,6 +1432,64 @@ _=>{}
 }
 Facts{has_imm:has_imm,imm:imm,elided:elided}
 }
+// Design B / B+C (SIQ_SPLIT=b|1): float values elided at def and rematerialized at use (or folded as direct memory operands).
+enum Remat{
+RematRow(Int,Int)
+RematConst(Int)
+}
+fn remat_use_ok(f:sir.Func,v:Int,u:Int)->Bool{
+match f.values[v].def{
+DInst(i)=>{
+match i{
+IBin(_,x,y)=>f.ty(x)==types.Ty.TFloat(types.FloatTy.F64)and f.ty(y)==types.Ty.TFloat(types.FloatTy.F64)and(u==x or u==y)
+IUn(Neg,x)=>f.ty(x)==types.Ty.TFloat(types.FloatTy.F64)and u==x
+IBuiltin(name,args)=>name=="math.sqrt"and args.len()==1 and u==args[0]and f.ty(u)==types.Ty.TFloat(types.FloatTy.F64)
+_=>false
+}
+}
+DParam(_,_)=>false
+}
+}
+fn remat_pure(i:sir.Inst)->Bool{
+match i{
+IConst(_)=>true
+IBin(_,_,_)=>true
+IUn(_,_)=>true
+ITupleGet(_,_)=>true
+IField(_,_)=>true
+ITag(_)=>true
+IVariantField(_,_,_)=>true
+IDup(_)=>true
+IBuiltin(name,_)=>name=="index"or name=="index_unchecked"or name.starts_with("index_unchecked.")or name=="len"or name=="List.len"or name=="List.is_empty"or name=="math.sqrt"or name=="F32.sqrt"or name=="F32.round"or name=="List.row_ok"or name=="List.row_fits"or name=="List.row_len"or name.starts_with("List.fld")
+_=>false
+}
+}
+fn keeps_put2u_rdx(f:sir.Func,i:sir.Inst)->Bool{
+match i{
+IConst(KFloat(_))=>true
+IBin(op,x,y)=>{
+let ok_op=match op{
+Add=>true
+Sub=>true
+Mul=>true
+Div=>true
+_=>false
+}
+ok_op and f.ty(x)==types.Ty.TFloat(types.FloatTy.F64)and f.ty(y)==types.Ty.TFloat(types.FloatTy.F64)
+}
+IUn(Neg,x)=>f.ty(x)==types.Ty.TFloat(types.FloatTy.F64)
+IBuiltin(name,args)=>{
+if name=="List.put2u"{
+true
+}else if name=="math.sqrt"and args.len()==1 and f.ty(args[0])==types.Ty.TFloat(types.FloatTy.F64){
+true
+}else{
+false
+}
+}
+_=>false
+}
+}
 // The register allocation checker's view of a location, and of a move.
 fn rc_move(dst:Loc,src:Loc,wide:Bool)->regcheck.Move{
 let d=rc_kind(dst)
@@ -1442,6 +1502,7 @@ LocReg(r)=>(0,r)
 LocXmm(x)=>(1,x)
 LocXmmS(x)=>(1,x)
 LocStack(i)=>(2,i)
+LocNone=>panic("internal error: codegen: rc_kind on elided LocNone")
 }
 }
 // Are the two locations the same register (an `F32` in an xmm register is a single there, any other float a double)?
@@ -1704,7 +1765,15 @@ park_used:Int
 park_fn:Str
 park_mut:Int
 park_at_call:Map[Int,List[(Int,Int)]]
+split_on:Bool
+split_old_check:Bool
+split_mut:Int
+remat:Map[Int,Remat]
+put2u_row:Map[Int,Int]
+put2u_rdx_val:Int
+put2u_rdx_row:Int
 rc_plan_pending:Opt[regcheck.Plan]
+rc_split_pending:Opt[regcheck.SplitPlan]
 rc_call_steps:Map[Int,List[regcheck.CallStep]]
 // The (list, index) pairs of the `index` operations of the block so far: the list value has this length for good, so a
 // `List.set` of the same pair needs no bounds check.
@@ -2023,6 +2092,7 @@ self.a.movaps_rr(x,s)
 LocStack(i)=>self.a.movdqu_load(x,self.vmem(i))
 LocReg(_)=>{}
 LocXmmS(_)=>{}
+LocNone=>panic("internal error: codegen: vload of elided value v{v} in {self.f.name}")
 }
 }
 fn vstore(mut self,v:Int,x:Int){
@@ -2035,6 +2105,7 @@ self.a.movaps_rr(d,x)
 LocStack(i)=>self.a.movdqu_store(self.vmem(i),x)
 LocReg(_)=>{}
 LocXmmS(_)=>{}
+LocNone=>panic("internal error: codegen: vstore to elided value v{v} in {self.f.name}")
 }
 }
 fn mem(self,slot:Int)->x64.Mem{
@@ -2261,10 +2332,35 @@ self.rc_kind=kind
 self.rc_idx=idx
 self.rc_wide=wide
 self.rc_call_steps=Map.new()
+var remat_row:List[(Int,Int,Int)]=[]
+var remat_const:List[(Int,Int)]=[]
+var put2u_row_l:List[(Int,Int)]=[]
+if self.split_on and not self.a.rv{
+for v in 0..nv{
+match self.remat.get(v){
+some(RematRow(row,disp))=>remat_row.push((v,row,disp))
+some(RematConst(bits))=>remat_const.push((v,bits))
+none=>{}
+}
+match self.put2u_row.get(v){
+some(rv)=>put2u_row_l.push((v,rv))
+none=>{}
+}
+}
+}
 self.rc_plan_pending=some(regcheck.Plan{f:f,order:self.order,elided:self.elided,extra:extra,call:call,inside:inside,kind:kind,idx:idx,flt:flt,wide:wide,arm:self.a.arm,rv:self.a.rv,fscratch:self.fs(),slots:al.slots,saved:al.saved,saved_f:al.saved_f,keep_g:self.keep_g,keep_x:self.keep_x,reserve:if self.ec_on{[R8,R9]}else{[]},consts:consts,park:al.park,call_steps:Map.new()})
+self.rc_split_pending=if self.split_on and not self.a.rv{some(regcheck.SplitPlan{remat_row:remat_row,remat_const:remat_const,put2u_row:put2u_row_l})}else{none}
 }
 // Open a function: allocate registers and emit the prologue.
-fn begin(mut self,f:sir.Func){
+fn begin(mut self,f_in:sir.Func){
+let f_regs=if self.a.arm{19}else if self.a.rv{11}else{12}
+let f=if self.split_on{regalloc.schedule_blocks_ex(f_in,self.split_mut,f_regs)}else{f_in}
+if self.rc_on and self.split_on{
+let sm=if self.split_old_check{regcheck.check_schedule_legacy(f_in,f,self.split_mut)}else{regcheck.check_schedule(f_in,f)}
+for m in sm{
+self.rc_errs.push(m)
+}
+}
 self.f=f
 self.caps=Map.new()
 self.ret_done=false
@@ -2334,16 +2430,22 @@ extra.insert(z.1,tf.1)
 _=>{}
 }
 }
+self.remat=Map.new()
+self.put2u_row=Map.new()
+let remat_active=self.split_on and not self.a.rv
+if remat_active{
+self.analyze_remat(f,mut elided,mut extra)
+}
 self.elided=elided
 self.tm.lap(timing.CG_ANALYZE)
 let ci=call_info(self.cx,f)
 let fn_park=self.park_on and(self.park_fn==""or self.park_fn==f.name)
 let rem_limit=if self.park_limit<0{-1}else if self.park_used>=self.park_limit{0}else{self.park_limit-self.park_used}
-let ivr=regalloc.intervals_ex(ci,f,self.order,self.elided,extra,fn_park)
+let ivr=regalloc.intervals_ex(ci,f,self.order,self.elided,extra,fn_park,remat_active)
 self.tm.lap(timing.CG_INTERVALS)
 if self.rc_on{
 // The checker also makes the intervals the old way and compares: they must be the same.
-let ref=regalloc.intervals_scan(ci,f,self.order,self.elided,extra)
+let ref=regalloc.intervals_scan_ex(ci,f,self.order,self.elided,extra,remat_active)
 let d=regalloc.intervals_differ(ivr.ivs,ref.0)
 if d!=""{
 self.rc_errs.push("internal error: register allocation: the intervals of `{f.name}` differ from the reference ones: {d}")
@@ -2418,6 +2520,9 @@ self.uses=use_counts(f,self.order)
 self.known=ranges.facts(f)
 var loc:List[Loc]=[]
 for v in 0..nv{
+if self.elided[v]{
+loc.push(Loc.LocNone)
+}else{
 // 9.720: an `F32` in an xmm register is a single there (the register check above and the save of live registers read `al.loc`, which does not say so).
 match al.loc[v]{
 LocReg(r)=>loc.push(Loc.LocReg(r))
@@ -2430,6 +2535,7 @@ loc.push(Loc.LocXmm(x))
 }
 LocXmmS(x)=>loc.push(Loc.LocXmmS(x))
 LocStack(s)=>loc.push(Loc.LocStack(s))
+}
 }
 }
 self.loc=loc
@@ -2965,10 +3071,19 @@ pl.call_steps=self.rc_call_steps
 for m in regcheck.check(pl){
 self.rc_errs.push(m)
 }
+match self.rc_split_pending{
+some(sp)=>{
+for m in regcheck.check_split_plan(pl,sp){
+self.rc_errs.push(m)
+}
+}
+none=>{}
+}
 }
 none=>{}
 }
 self.rc_plan_pending=none
+self.rc_split_pending=none
 let msg=regcheck.check_frame(self.f.name,self.saved,self.frameless,self.rc_pro,self.rc_epi,RBP)
 if msg!=""{
 self.rc_errs.push(msg)
@@ -3013,6 +3128,7 @@ LocXmmS(x)=>{
 self.cvt_d(14,x)
 self.a.movq_rx(r,14)
 }
+LocNone=>panic("internal error: codegen: load of elided value v{v} in {self.f.name}")
 }
 }
 fn store(mut self,v:Int,r:Int){
@@ -3028,6 +3144,7 @@ LocXmmS(x)=>{
 self.a.movq_xr(14,r)
 self.cvt_s(x,14)
 }
+LocNone=>panic("internal error: codegen: store to elided value v{v} in {self.f.name}")
 }
 }
 // 9.424: the xmm register the code uses as its scratch for floats (a float in memory on its way to somewhere, a stack argument, the temporary of a cycle of
@@ -3063,7 +3180,430 @@ self.a.xorps_zero(d)
 }
 self.a.cvtss2sd(d,s)
 }
+fn analyze_remat(mut self,f:sir.Func,mut elided:List[Bool],mut extra:Map[Int,List[Int]]){
+// Only `Float` values are made again and only `List.put2u` takes a row pointer over: a function with neither needs no list of uses.
+var wanted=false
+for b in self.order{
+for v in f.blocks[b].insts{
+if f.ty(v)==types.Ty.TFloat(types.FloatTy.F64){
+wanted=true
+}else{
+match f.values[v].def{
+DInst(IBuiltin(name,_))=>{
+if name=="List.put2u"{
+wanted=true
+}
+}
+_=>{}
+}
+}
+if wanted{
+break
+}
+}
+if wanted{
+break
+}
+}
+if not wanted{
+return
+}
+let nv=f.values.len()
+var bad_use:List[Bool]=[]
+var use_list:List[List[(Int,Int,Int)]]=[]
+var put2u_root:List[Int]=[]
+for v in 0..nv{
+bad_use.push(false)
+use_list.push([])
+put2u_root.push(v)
+}
+for b in self.order{
+let blk=f.blocks[b]
+for k in 0..blk.insts.len(){
+let v=blk.insts[k]
+match f.values[v].def{
+DInst(i)=>{
+match i{
+IBuiltin(name,args)=>{
+if name=="List.put2u"and args.len()==4{
+put2u_root.set(v,put2u_root[args[0]])
+}
+}
+_=>{}
+}
+for u in sir.inst_uses(i){
+if f.ty(u)==types.Ty.TFloat(types.FloatTy.F64){
+use_list[u].push((b,k,v))
+}
+if elided[v]or not remat_use_ok(f,v,u){
+bad_use.set(u,true)
+}
+}
+match extra.get(v){
+some(xs)=>{
+for u in xs{
+bad_use.set(u,true)
+}
+}
+none=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+let tm=blk.term.unwrap_or(sir.Term.TUnreachable)
+for u in sir.term_uses(tm){
+bad_use.set(u,true)
+}
+}
+var mut1_done=false
+var mut3_done=false
+var mut5_done=false
+let f_regs=if self.a.arm{19}else{12}
+for b in self.order{
+let blk=f.blocks[b]
+let bn=blk.insts.len()
+// Multi-use RematRow candidates: (v, row, disp, def_k, max_uk, use_count).
+var row_cands:List[(Int,Int,Int,Int,Int,Int)]=[]
+for k in 0..bn{
+let v=blk.insts[k]
+let force_mut5=self.split_mut==5 and not mut5_done and bad_use[v]and not elided[v]and not use_list[v].is_empty()and f.ty(v)==types.Ty.TFloat(types.FloatTy.F64)
+if elided[v]or(bad_use[v]and not force_mut5)or use_list[v].is_empty()or f.ty(v)!=types.Ty.TFloat(types.FloatTy.F64){
+continue
+}
+match f.values[v].def{
+DInst(IConst(KFloat(x)))=>{
+var bits=x.bits()
+if self.split_mut==1 and not mut1_done{
+bits=bits^1
+mut1_done=true
+}
+if force_mut5{
+mut5_done=true
+}
+self.remat.insert(v,Remat.RematConst(bits))
+elided.set(v,true)
+}
+DInst(IBuiltin(name,args))=>{
+if name=="index_unchecked"and args.len()>=2{
+let row=args[0]
+let ix=args[1]
+if not elided[row]and types.buf_elem(f.ty(row)).is_none()and is_list_ty(f.ty(row))and self.elem_flat(row)==0 and self.has_imm[ix]and self.imm[ix]>=0 and self.imm[ix]<512{
+let col_c=self.imm[ix]
+var base_list=-1
+var row_c=-1
+match f.values[row].def{
+DInst(IBuiltin(rn,rargs))=>{
+if rn=="index_unchecked"and rargs.len()>=2 and self.has_imm[rargs[1]]and self.imm[rargs[1]]>=0 and self.imm[rargs[1]]<512{
+base_list=put2u_root[rargs[0]]
+row_c=self.imm[rargs[1]]
+}
+}
+_=>{}
+}
+var local_ok=true
+var max_uk=-1
+for u in use_list[v]{
+if u.0!=b or u.1<=k{
+local_ok=false
+}else if u.1>max_uk{
+max_uk=u.1
+}
+}
+if local_ok and max_uk>k{
+var pure_ok=true
+var j=k+1
+while j<max_uk and pure_ok and self.split_mut!=4{
+let w=blk.insts[j]
+if not elided[w]{
+match f.values[w].def{
+DInst(wi)=>{
+if not remat_pure(wi){
+var put_ok=false
+if base_list>=0{
+match wi{
+IBuiltin(wn,wargs)=>{
+if wn=="List.put2u"and wargs.len()==4 and put2u_root[wargs[0]]==base_list and self.has_imm[wargs[1]]and self.has_imm[wargs[2]]{
+if self.imm[wargs[1]]!=row_c or self.imm[wargs[2]]!=col_c or self.split_mut==4{
+put_ok=true
+}
+}
+}
+_=>{}
+}
+}
+if not put_ok{
+pure_ok=false
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+j+=1
+}
+if pure_ok{
+var disp=24+8*col_c
+if self.split_mut==3 and not mut3_done{
+disp=disp+8
+mut3_done=true
+}
+if use_list[v].len()==1 or self.split_mut==2 or self.split_mut==3 or self.split_mut==4{
+self.remat.insert(v,Remat.RematRow(row,disp))
+elided.set(v,true)
+if self.split_mut!=2{
+for u in use_list[v]{
+let uv=u.2
+var cur=extra.get(uv).unwrap_or([])
+if not cur.contains(row){
+cur.push(row)
+extra.insert(uv,cur)
+}
+}
+}
+}else{
+row_cands.push((v,row,disp,k,max_uk,use_list[v].len()))
+}
+}
+}
+}
+}
+}
+_=>{}
+}
+}
+// Pressure-driven multi-use RematRow: only rematerialize multi-use row loads when doing so is
+// cheaper than spilling:
+// - `uses <= 3` (`uses - 1 <= 2` extra loads, <= 1-use spill cost of 1 store + 1 reload): when `live_f > f_regs`.
+// - `uses >= 4` (`uses - 1 >= 3` extra loads): only when `hard_live_f > f_regs` (even spilling all 1-use values leaves pressure > f_regs).
+if not row_cands.is_empty(){
+var live_f:List[Int]=[]
+var hard_f:List[Int]=[]
+for _i in 0..bn{
+live_f.push(0)
+hard_f.push(0)
+}
+var in_blk:Map[Int,Int]=Map.new()
+for k in 0..bn{
+in_blk.insert(blk.insts[k],k)
+}
+var ext_last:Map[Int,Int]=Map.new()
+let tm=blk.term.unwrap_or(sir.Term.TUnreachable)
+let tuses=sir.term_uses(tm)
+for k in 0..bn{
+let v=blk.insts[k]
+if not elided[v]and f.ty(v)==types.Ty.TFloat(types.FloatTy.F64){
+var is_c=false
+match f.values[v].def{
+DInst(IConst(_))=>is_c=true
+_=>{}
+}
+if not is_c{
+var last_k=k
+var live_out=tuses.contains(v)
+var local_uses=0
+for u in use_list[v]{
+if u.0!=b{
+live_out=true
+}else{
+local_uses+=1
+if u.1>last_k{
+last_k=u.1
+}
+}
+}
+if live_out{
+last_k=bn
+}
+let is_cheap=not live_out and local_uses<=1
+for j in k..last_k{
+live_f.set(j,live_f[j]+1)
+if not is_cheap{
+hard_f.set(j,hard_f[j]+1)
+}
+}
+}
+}
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+if not in_blk.contains(u)and not elided[u]and f.ty(u)==types.Ty.TFloat(types.FloatTy.F64){
+var is_c=false
+match f.values[u].def{
+DInst(IConst(_))=>is_c=true
+_=>{}
+}
+if not is_c{
+let cur=ext_last.get(u).unwrap_or(0)
+if k>cur{
+ext_last.insert(u,k)
+}
+}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in tuses{
+if not in_blk.contains(u)and not elided[u]and f.ty(u)==types.Ty.TFloat(types.FloatTy.F64){
+ext_last.insert(u,bn)
+}
+}
+for kv in ext_last.entries(){
+let lk=kv.1
+for j in 0..lk{
+live_f.set(j,live_f[j]+1)
+hard_f.set(j,hard_f[j]+1)
+}
+}
+var picked:List[Bool]=[]
+for _c in 0..row_cands.len(){
+picked.push(false)
+}
+var done_cands=false
+while not done_cands{
+var best=-1
+var best_uses=999999
+var best_span=-1
+var best_k=999999
+for ci in 0..row_cands.len(){
+if picked[ci]{
+continue
+}
+let c=row_cands[ci]
+var sp_peak=0
+var sp_hard=0
+for j in c.3..c.4{
+if live_f[j]>sp_peak{
+sp_peak=live_f[j]
+}
+if hard_f[j]>sp_hard{
+sp_hard=hard_f[j]
+}
+}
+let needed=if c.5<=3{sp_peak>f_regs}else{sp_hard>f_regs}
+if not needed{
+picked.set(ci,true)
+continue
+}
+let span=c.4-c.3
+var better=false
+if c.5<best_uses{
+better=true
+}else if c.5==best_uses{
+if span>best_span{
+better=true
+}else if span==best_span and c.3<best_k{
+better=true
+}
+}
+if better{
+best=ci
+best_uses=c.5
+best_span=span
+best_k=c.3
+}
+}
+if best<0{
+done_cands=true
+}else{
+picked.set(best,true)
+let c=row_cands[best]
+let v=c.0
+let row=c.1
+let disp=c.2
+self.remat.insert(v,Remat.RematRow(row,disp))
+elided.set(v,true)
+for u in use_list[v]{
+let uv=u.2
+var cur=extra.get(uv).unwrap_or([])
+if not cur.contains(row){
+cur.push(row)
+extra.insert(uv,cur)
+}
+}
+for j in c.3..c.4{
+live_f.set(j,live_f[j]-1)
+hard_f.set(j,hard_f[j]-1)
+}
+}
+}
+}
+// Reuse already-defined row pointers `(base_list, row_c) -> row_val` for `List.put2u` in the same block.
+var row_ptrs:List[(Int,Int,Int)]=[]
+for k in 0..blk.insts.len(){
+let v=blk.insts[k]
+if elided[v]{
+continue
+}
+match f.values[v].def{
+DInst(IBuiltin(bn,bargs))=>{
+if bn=="index_unchecked"and bargs.len()>=2 and is_list_ty(f.ty(v))and self.has_imm[bargs[1]]and self.imm[bargs[1]]>=0 and self.imm[bargs[1]]<512{
+let bl=put2u_root[bargs[0]]
+let rc=self.imm[bargs[1]]
+var seen=false
+for rp in row_ptrs{
+if rp.0==bl and rp.1==rc{
+seen=true
+}
+}
+if not seen{
+row_ptrs.push((bl,rc,v))
+}
+}else if bn=="List.put2u"and bargs.len()==4 and self.has_imm[bargs[1]]and self.imm[bargs[1]]>=0 and self.imm[bargs[1]]<512{
+let bl=put2u_root[bargs[0]]
+let rc=self.imm[bargs[1]]
+var found_rv=-1
+for rp in row_ptrs{
+if rp.0==bl and(rp.1==rc)!=(self.split_mut==8){
+found_rv=rp.2
+}
+}
+if found_rv>=0 and not elided[found_rv]{
+self.put2u_row.insert(v,found_rv)
+if self.split_mut!=6{
+var cur=extra.get(v).unwrap_or([])
+if not cur.contains(found_rv){
+cur.push(found_rv)
+extra.insert(v,cur)
+}
+}
+}
+}
+}
+_=>{}
+}
+}
+}
+}
 fn fload(mut self,x:Int,v:Int){
+match self.remat.get(v){
+some(RematRow(row,disp))=>{
+let rr=self.src(row,SCRATCH)
+self.a.movsd_load(x,x64.mem_base(rr,disp))
+return
+}
+some(RematConst(bits))=>{
+if not self.a.arm and not self.a.rv{
+if bits==0{
+self.a.xorps_zero(x)
+}else{
+let l=runtime.pool_label(mut self.a,mut self.st,bits)
+self.a.movsd_load(x,x64.Mem.MLabel(l))
+}
+}else if self.a.arm{
+if bits==0 or a64.fmov_imm(0,bits)>=0{
+self.a.movsd_const(x,bits)
+}else{
+let l=runtime.pool_label(mut self.a,mut self.st,bits)
+self.a.movsd_load(x,x64.Mem.MLabel(l))
+}
+}
+return
+}
+none=>{}
+}
 match self.loc[v]{
 LocXmm(s)=>{
 if s!=x{
@@ -3073,6 +3613,7 @@ self.fmov(x,s)
 LocStack(i)=>self.a.movsd_load(x,self.mem(i))
 LocReg(r)=>self.a.movq_xr(x,r)
 LocXmmS(s)=>self.cvt_d(x,s)
+LocNone=>panic("internal error: codegen: fload of elided value v{v} in {self.f.name}")
 }
 }
 fn fstore(mut self,v:Int,x:Int){
@@ -3085,6 +3626,7 @@ self.fmov(d,x)
 LocStack(i)=>self.a.movsd_store(self.mem(i),x)
 LocReg(r)=>self.a.movq_rx(r,x)
 LocXmmS(d)=>self.cvt_s(d,x)
+LocNone=>panic("internal error: codegen: fstore to elided value v{v} in {self.f.name}")
 }
 }
 // 9.720: the single-precision form of the `F32` value `v` in `x` (a register of its own is `x` itself, else the value is converted into `x`).
@@ -3124,6 +3666,7 @@ LocXmmS(s)=>{
 self.cvt_d(14,s)
 self.a.movq_rx(d,14)
 }
+LocNone=>panic("internal error: codegen: mov_loc from elided value in {self.f.name}")
 }
 }
 LocStack(i)=>{
@@ -3143,6 +3686,7 @@ LocXmmS(s)=>{
 self.cvt_d(14,s)
 self.a.movsd_store(self.mem(i),14)
 }
+LocNone=>panic("internal error: codegen: mov_loc from elided value in {self.f.name}")
 }
 }
 LocXmm(d)=>{
@@ -3151,6 +3695,7 @@ LocXmm(s)=>self.fmov(d,s)
 LocStack(i)=>self.a.movsd_load(d,self.mem(i))
 LocReg(s)=>self.a.movq_xr(d,s)
 LocXmmS(s)=>self.cvt_d(d,s)
+LocNone=>panic("internal error: codegen: mov_loc from elided value in {self.f.name}")
 }
 }
 LocXmmS(d)=>{
@@ -3165,8 +3710,10 @@ LocReg(s)=>{
 self.a.movq_xr(d,s)
 self.a.cvtsd2ss(d,d)
 }
+LocNone=>panic("internal error: codegen: mov_loc from elided value in {self.f.name}")
 }
 }
+LocNone=>panic("internal error: codegen: mov_loc to elided value in {self.f.name}")
 }
 }
 // Perform simultaneous moves `dst <- src` of integers (or floats, with `true`).
@@ -3189,6 +3736,7 @@ LocXmm(s)=>self.a.movaps_rr(d,s)
 LocStack(i)=>self.a.movdqu_load(d,self.vmem(i))
 LocReg(_)=>{}
 LocXmmS(_)=>{}
+LocNone=>panic("internal error: codegen: mov_kind from elided value in {self.f.name}")
 }
 }
 LocStack(i)=>{
@@ -3200,10 +3748,12 @@ self.a.movdqu_store(self.vmem(i),14)
 }
 LocReg(_)=>{}
 LocXmmS(_)=>{}
+LocNone=>panic("internal error: codegen: mov_kind from elided value in {self.f.name}")
 }
 }
 LocReg(_)=>{}
 LocXmmS(_)=>{}
+LocNone=>panic("internal error: codegen: mov_kind to elided value in {self.f.name}")
 }
 }
 // Perform simultaneous moves `dst <- src`. With the register allocation checker on, the moves `mov_kind` made are replayed against the ones asked for.
@@ -3500,6 +4050,8 @@ fn block(mut self,b:Int,next:Int){
 self.done.push(b)
 self.checked=[]
 self.ec=[]
+self.put2u_rdx_val=-1
+self.put2u_rdx_row=-1
 self.last_acc=Map.new()
 var at=0
 if self.ec_on{
@@ -3529,6 +4081,9 @@ match self.f.values[v].def{
 DInst(i)=>{
 if not self.ec.is_empty()and not keeps_elem_ptrs(i){
 self.ec=[]
+}
+if self.put2u_rdx_val>=0 and not keeps_put2u_rdx(self.f,i){
+self.put2u_rdx_val=-1
 }
 match self.park_at_call.get(v){
 some(pks)=>{
@@ -4383,6 +4938,7 @@ LocReg(r)=>r
 LocXmm(_)=>RAX
 LocXmmS(_)=>RAX
 LocStack(_)=>RAX
+LocNone=>panic("internal error: codegen: dest of elided value v{v} in {self.f.name}")
 }
 }
 // Put the integer value `x` into `r`.
@@ -4403,6 +4959,7 @@ return r
 LocXmm(_)=>{}
 LocXmmS(_)=>{}
 LocStack(_)=>{}
+LocNone=>panic("internal error: codegen: src of elided value v{x} in {self.f.name}")
 }
 }
 let k=self.const_reg(x)
@@ -4449,6 +5006,7 @@ LocXmmS(_)=>{
 self.load(scratch,y)
 Opd.OpR(scratch)
 }
+LocNone=>panic("internal error: codegen: operand of elided value v{y} in {self.f.name}")
 }
 }
 fn alu(mut self,op:Int,d:Int,y:Opd){
@@ -5225,11 +5783,53 @@ if arith>=0 and not self.a.arm and not self.a.rv{
 var w=self.xmm_of(v)
 let xr=self.xmm_of(x)
 let yr=self.xmm_of(y)
+// SIQ_SPLIT=1: for commutative `Add`/`Mul`, when `x` is a finite non-zero float constant and `y` is in a register,
+// compute in `w` from `y` and fold `x` as a RIP-relative memory operand (bit-for-bit identical in IEEE-754).
+if self.split_on and(op==sir.SBin.Add or op==sir.SBin.Mul)and xr<0 and yr>=0{
+match self.remat.get(x){
+some(RematConst(bits))=>{
+if bits!=0 and(bits&9218868437227405312)!=9218868437227405312{
+var w2=w
+if w2<0{
+w2=0
+}
+self.fload(w2,y)
+let l=runtime.pool_label(mut self.a,mut self.st,bits)
+self.a.sse_sd_m(arith,w2,x64.Mem.MLabel(l))
+self.fstore(v,w2)
+return
+}
+}
+_=>{}
+}
+}
 if w<0 or(w==yr and w!=xr){
 w=0
 }
 self.fload(w,x)
 if yr<0{
+match self.remat.get(y){
+some(RematRow(row,disp))=>{
+let rr=self.src(row,SCRATCH)
+self.a.sse_sd_m(arith,w,x64.mem_base(rr,disp))
+self.fstore(v,w)
+return
+}
+some(RematConst(bits))=>{
+if self.split_mut!=9{
+if bits!=0{
+let l=runtime.pool_label(mut self.a,mut self.st,bits)
+self.a.sse_sd_m(arith,w,x64.Mem.MLabel(l))
+}else{
+self.a.xorps_zero(1)
+self.a.sse_sd(arith,w,1)
+}
+self.fstore(v,w)
+return
+}
+}
+none=>{}
+}
 // `y` is on the stack: the operation reads it there.
 match self.loc[y]{
 LocStack(i)=>{
@@ -5237,6 +5837,7 @@ self.a.sse_sd_m(arith,w,self.mem(i))
 self.fstore(v,w)
 return
 }
+LocNone=>panic("internal error: codegen: fbin read elided value v{y} in {self.f.name}")
 _=>{}
 }
 }
@@ -7361,6 +7962,7 @@ LocReg(r)=>self.a.load(B64,r,m)
 LocXmm(x)=>self.a.movsd_load(x,m)
 LocXmmS(_)=>{}
 LocStack(_)=>{}
+LocNone=>panic("internal error: codegen: closure trampoline target is elided")
 }
 }
 self.a.jmp_fn(self.labels[fid])
@@ -7459,6 +8061,7 @@ self.a.cvtsd2ss(r,r)
 return
 }
 LocStack(_)=>{}
+LocNone=>panic("internal error: codegen: load_field to elided value v{v} in {self.f.name}")
 }
 }
 self.load(RCX,obj)
@@ -11165,18 +11768,33 @@ self.later(slow,Cold.CoPut2(args,v,back))
 // `v = xs` with `xs[i][k] = y` where `opt.version_loop` has proved both indexes in range and the list and the row unique (`List.put2u`): the store, no test.
 fn list_put2u(mut self,v:Int,args:List[Int]){
 let lr=self.src(args[0],RAX)
+var r_imm=-1
+var row_r=RDX
+var used_cached=false
+match self.put2u_row.get(v){
+some(rv)=>{
+row_r=self.src(rv,RDX)
+used_cached=true
+}
+none=>{
 if self.has_imm[args[1]]and self.imm[args[1]]>=0 and self.imm[args[1]]<512{
-self.a.load(B64,RDX,x64.mem_base(lr,24+8*self.imm[args[1]]))
+r_imm=self.imm[args[1]]
+if self.split_on and not self.a.arm and not self.a.rv and args[0]==self.put2u_rdx_val and r_imm==self.put2u_rdx_row{
+}else{
+self.a.load(B64,RDX,x64.mem_base(lr,24+8*r_imm))
+}
 }else{
 let ir=self.src(args[1],RCX)
 self.a.load(B64,RDX,x64.mem_indexed(lr,ir,8,24))
 }
-var at=x64.mem_base(RDX,0)
+}
+}
+var at=x64.mem_base(row_r,0)
 if self.has_imm[args[2]]and self.imm[args[2]]>=0 and self.imm[args[2]]<512{
-at=x64.mem_base(RDX,24+8*self.imm[args[2]])
+at=x64.mem_base(row_r,24+8*self.imm[args[2]])
 }else{
 let kr=self.src(args[2],R10)
-at=x64.mem_indexed(RDX,kr,8,24)
+at=x64.mem_indexed(row_r,kr,8,24)
 }
 if self.is_float(args[3]){
 var xr=self.xmm_of(args[3])
@@ -11190,6 +11808,12 @@ let er=self.src(args[3],R11)
 self.a.store(B64,at,er)
 }
 self.store(v,lr)
+if not used_cached and self.split_on and not self.a.arm and not self.a.rv and r_imm>=0{
+self.put2u_rdx_val=v
+self.put2u_rdx_row=r_imm
+}else if not used_cached{
+self.put2u_rdx_val=-1
+}
 }
 // The tests before a versioned loop that reads and stores rows (`opt.version_loop`). `List.row_ok(xs, i, a, b)`: `i` is an index of `xs`, the list has no other owner
 // and neither has its row `xs[i]`, and the row has at least `a` and at least `b` elements; `List.row_fits` leaves the owners out (rows that are only read). Neither
@@ -14638,7 +15262,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cold_traps:Map.new(),caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0,overflow:0,overflow_big:0,try_alloc:0,try_ret:0,ready:0,lend:0,last_at:-1,text_at:-1,limit:runtime.HEAP_LIMIT},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,late:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_try:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,uses:[],known:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),rc_plan_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),row_drop:-1,tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
+var g=Gen{cold_traps:Map.new(),caps:Map.new(),ret_done:false,cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],ranges:Map.new(),select:Map.new(),cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0,fatal:0,contained:0,carea:0,hold:0,unhold:0,sched:0,note:0,sim_init:0,sim_draw:0,sim_monotonic:0,sim_wall:0,sim_sleep:0,sim_random:0,sim_note_print:0,sim_report:0,overflow:0,overflow_big:0,try_alloc:0,try_ret:0,ready:0,lend:0,last_at:-1,text_at:-1,limit:runtime.HEAP_LIMIT},h:hl,funcs:funcs,drops:[],pending_drops:[],cyc_of:[],pushes:[],drain:-1,queuing:false,shares:[],pending_shares:[],spushes:[],sdrain:-1,squeuing:false,threads:false,late:false,th:th,uses_threads:false,waits:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_try:false,uses_sha:false,uses_aes:false,uses_bits:false,uses_word:false,uses_fakes:false,uses_web_fake:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],tr_clines:[],files:[],index:0,at:0,uses:[],known:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none,keep_g:[],keep_x:[],keep_wide:false,rc_on:false,rc_errs:[],rc_rec:false,rc_prims:[],rc_pro:[],rc_epi:[],rc_kind:[],rc_idx:[],rc_wide:[],park_on:false,park_limit:-1,park_used:0,park_fn:"",park_mut:0,park_at_call:Map.new(),split_on:false,split_old_check:false,split_mut:0,remat:Map.new(),put2u_row:Map.new(),put2u_rdx_val:-1,put2u_rdx_row:-1,rc_plan_pending:none,rc_split_pending:none,rc_call_steps:Map.new(),checked:[],ec:[],done:[],ec_on:false,last_acc:Map.new(),pos:0,fuse:Map.new(),row_drop:-1,tm:timing.off(),stubs:Map.new(),cold_at:Map.new(),below:0}
 return g
 }
 // Bit of the `passes` of `siq build` that turns on the register allocation checker (`--verify-regs`); `build.sq` takes it out before the passes see it.
@@ -15174,6 +15798,10 @@ g.tm=tm
 g.rc_on=regs
 g.a.trace=regs
 g.park_on=env.get("SIQ_PARK").unwrap_or("")=="1"
+g.split_on=env.get("SIQ_SPLIT").unwrap_or("")=="1"
+g.split_old_check=env.get("SIQ_SPLIT_OLD_CHECK").unwrap_or("")=="1"
+let smut=env.get("SIQ_SPLIT_MUTANT").unwrap_or("")
+g.split_mut=if smut=="1"{1}else if smut=="2"{2}else if smut=="3"{3}else if smut=="4"{4}else if smut=="5"{5}else if smut=="6"{6}else if smut=="7"{7}else if smut=="8"{8}else if smut=="9"{9}else if smut=="10"{10}else if smut=="11"{11}else if smut=="12"{12}else if smut=="13"{13}else if smut=="14"{14}else{0}
 let plim=env.get("SIQ_PARK_LIMIT").unwrap_or("")
 if plim!=""{
 var acc=0

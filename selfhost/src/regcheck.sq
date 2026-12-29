@@ -30,7 +30,9 @@
 //
 // What it does not check: the emitted instruction bytes (that an instruction that is not a call leaves the allocatable registers
 // alone is a property of the emitter, which the differential tests exercise), and the table of calls it is given.
+use std.math
 use pkg.sir
+use pkg.types
 /// A move the code generator made or asked for: `dst <- src`, a location is (kind, index) with kind 0 a general register, 1 an
 /// xmm register and 2 a frame slot; `wide` moves 16 bytes (two slots).
 pub struct Move{
@@ -87,6 +89,12 @@ pub consts:List[(Int,Int)]
 pub park:List[(Int,Int)]
 // Per call instruction value id: ordered steps emitted around the call (saves, arg moves, call, result move, reloads).
 pub call_steps:Map[Int,List[CallStep]]
+}
+/// Separate plan payload for SIQ_SPLIT=1 verification so `Plan` stays backward-compatible.
+pub struct SplitPlan{
+pub remat_row:List[(Int,Int,Int)]
+pub remat_const:List[(Int,Int)]
+pub put2u_row:List[(Int,Int)]
 }
 const GP=0
 const XMM=1
@@ -195,18 +203,27 @@ return false
 }
 ["add","sub","mul","div","wrap_add","wrap_sub","and","or","xor","min","max"].contains(op)
 }
+fn is_finite_nonzero_f64(f:sir.Func,v:Int)->Bool{
+match f.values[v].def{
+DInst(IConst(KFloat(c)))=>{
+let bits=c.bits()
+bits!=0 and(bits&9218868437227405312)!=9218868437227405312
+}
+_=>false
+}
+}
 // May the result of `v` take the location of the operand `u` that dies at `v`?
 fn reuse_ok(p:Plan,v:Int,u:Int)->Bool{
 if p.flt[v]{
-// A float or a vector: the first operand of an arithmetic operation (`fbin`, `vbin`).
+// A float or a vector: the first operand of an arithmetic operation (`fbin`, `vbin`), or the second operand of commutative `Add`/`Mul` when the first is a finite non-zero float constant.
 match p.f.values[v].def{
 DInst(i)=>{
 match i{
-IBin(op,x,_)=>{
+IBin(op,x,y)=>{
 match op{
-Add=>return u==x
+Add=>return u==x or(u==y and is_finite_nonzero_f64(p.f,x))
 Sub=>return u==x
-Mul=>return u==x
+Mul=>return u==x or(u==y and is_finite_nonzero_f64(p.f,x))
 Div=>return u==x
 _=>return false
 }
@@ -439,6 +456,1612 @@ rep.add("internal error: register allocation: fn {name}: block b{b}: call result
 }
 }
 }
+fn remat_consumer_ok(f:sir.Func,v:Int,u:Int)->Bool{
+match f.values[v].def{
+DInst(i)=>{
+match i{
+IBin(_,x,y)=>u==x or u==y
+IUn(Neg,x)=>u==x
+IBuiltin(name,args)=>name=="math.sqrt"and args.len()==1 and u==args[0]
+_=>false
+}
+}
+DParam(_,_)=>false
+}
+}
+fn remat_safe_inst(i:sir.Inst)->Bool{
+match i{
+IConst(_)=>true
+IBin(_,_,_)=>true
+IUn(_,_)=>true
+ITupleGet(_,_)=>true
+IField(_,_)=>true
+ITag(_)=>true
+IVariantField(_,_,_)=>true
+IDup(_)=>true
+IBuiltin(name,_)=>name=="index"or name=="index_unchecked"or name.starts_with("index_unchecked.")or name=="len"or name=="List.len"or name=="List.is_empty"or name=="math.sqrt"or name=="F32.sqrt"or name=="F32.round"or name=="List.row_ok"or name=="List.row_fits"or name=="List.row_len"or name.starts_with("List.fld")
+_=>false
+}
+}
+fn const_int_of(f:sir.Func,v:Int)->Opt[Int]{
+if v<0 or v>=f.values.len(){
+return none
+}
+match f.values[v].def{
+DInst(IConst(KInt(k)))=>some(k)
+_=>none
+}
+}
+// Independent verification of SIQ_SPLIT=1 rematerialized row loads, float constants, and `List.put2u` row-pointer reuse.
+pub fn check_split_plan(p:Plan,sp:SplitPlan)->List[Str]{
+var rep=Rep{out:[],total:0}
+check_split(p,sp,mut rep)
+if rep.total>rep.out.len(){
+rep.out.push("internal error: register allocation: fn {p.f.name}: {rep.total-rep.out.len()} more violations")
+}
+rep.out
+}
+fn check_split(p:Plan,sp:SplitPlan,mut rep:Rep){
+let f=p.f
+let name=f.name
+let nv=f.values.len()
+if sp.remat_row.is_empty()and sp.remat_const.is_empty()and sp.put2u_row.is_empty(){
+return
+}
+var def_blk:List[Int]=[]
+var def_pos:List[Int]=[]
+var use_list:List[List[(Int,Int,Int)]]=[]
+var term_used:List[Bool]=[]
+var put2u_root:List[Int]=[]
+for v in 0..nv{
+def_blk.push(-1)
+def_pos.push(-1)
+use_list.push([])
+term_used.push(false)
+put2u_root.push(v)
+}
+for b in p.order{
+let blk=f.blocks[b]
+for k in 0..blk.insts.len(){
+let v=blk.insts[k]
+def_blk.set(v,b)
+def_pos.set(v,k)
+match f.values[v].def{
+DInst(i)=>{
+match i{
+IBuiltin(bn,bargs)=>{
+if bn=="List.put2u"and bargs.len()==4{
+put2u_root.set(v,put2u_root[bargs[0]])
+}
+}
+_=>{}
+}
+for u in sir.inst_uses(i){
+use_list[u].push((b,k,v))
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in sir.term_uses(blk.term.unwrap_or(sir.Term.TUnreachable)){
+term_used.set(u,true)
+}
+}
+for rr in sp.remat_row{
+let v=rr.0
+let row=rr.1
+let disp=rr.2
+if v<0 or v>=nv{
+rep.add("internal error: register allocation: fn {name}: remat_row names invalid value v{v}")
+continue
+}
+if not p.elided[v]{
+rep.add("internal error: register allocation: fn {name}: remat_row {show_val(f,v)} is not marked elided")
+}
+if not p.flt[v]or p.wide[v]{
+rep.add("internal error: register allocation: fn {name}: remat_row {show_val(f,v)} is not a scalar float")
+}
+if row<0 or row>=nv or p.elided[row]or p.flt[row]{
+rep.add("internal error: register allocation: fn {name}: remat_row {show_val(f,v)} references invalid or non-GP row v{row}")
+continue
+}
+if disp<24 or(disp-24)%8!=0 or(disp-24)/8>=512{
+rep.add("internal error: register allocation: fn {name}: remat_row {show_val(f,v)} has out-of-bounds displacement {disp}")
+}
+let col_c=(disp-24)/8
+var def_ok=false
+match f.values[v].def{
+DInst(IBuiltin(bn,bargs))=>{
+if bn=="index_unchecked"and bargs.len()>=2 and bargs[0]==row{
+match const_int_of(f,bargs[1]){
+some(c)=>{
+if c==col_c{
+def_ok=true
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+if not def_ok{
+rep.add("internal error: register allocation: fn {name}: remat_row {show_val(f,v)} does not match index_unchecked(v{row}, {col_c})")
+}
+if term_used[v]{
+rep.add("internal error: register allocation: fn {name}: remat_row {show_val(f,v)} is used in a block terminator")
+}
+let db=def_blk[v]
+let dk=def_pos[v]
+if db<0 or dk<0{
+rep.add("internal error: register allocation: fn {name}: remat_row {show_val(f,v)} has no defining block")
+continue
+}
+var base_list=-1
+var row_c=-1
+match f.values[row].def{
+DInst(IBuiltin(rn,rargs))=>{
+if rn=="index_unchecked"and rargs.len()>=2{
+match const_int_of(f,rargs[1]){
+some(rc)=>{
+if rc>=0 and rc<512{
+base_list=put2u_root[rargs[0]]
+row_c=rc
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+var max_uk=dk
+for u in use_list[v]{
+let ub=u.0
+let uk=u.1
+let uv=u.2
+if ub!=db or uk<=dk{
+rep.add("internal error: register allocation: fn {name}: remat_row {show_val(f,v)} used in b{ub} at {uk}, outside defining block b{db} after {dk}")
+}else if uk>max_uk{
+max_uk=uk
+}
+if not remat_consumer_ok(f,uv,v){
+rep.add("internal error: register allocation: fn {name}: remat_row {show_val(f,v)} used by unsupported consumer {show_val(f,uv)}")
+}
+if not operands(p,uv).contains(row){
+rep.add("internal error: register allocation: fn {name}: remat_row {show_val(f,v)} base row v{row} is not kept live at user {show_val(f,uv)}")
+}
+}
+let blk=f.blocks[db]
+var j=dk+1
+while j<max_uk{
+let w=blk.insts[j]
+if not p.elided[w]{
+match f.values[w].def{
+DInst(wi)=>{
+if not remat_safe_inst(wi){
+var put_ok=false
+if base_list>=0{
+match wi{
+IBuiltin(wn,wargs)=>{
+if wn=="List.put2u"and wargs.len()==4 and put2u_root[wargs[0]]==base_list{
+match const_int_of(f,wargs[1]){
+some(wr)=>{
+match const_int_of(f,wargs[2]){
+some(wc)=>{
+if wr!=row_c or wc!=col_c{
+put_ok=true
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+if not put_ok{
+rep.add("internal error: register allocation: fn {name}: block b{db}: remat_row {show_val(f,v)} is invalidated by intervening instruction {show_val(f,w)}")
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+j+=1
+}
+}
+for rc in sp.remat_const{
+let v=rc.0
+let bits=rc.1
+if v<0 or v>=nv{
+rep.add("internal error: register allocation: fn {name}: remat_const names invalid value v{v}")
+continue
+}
+if def_blk[v]<0{
+rep.add("internal error: register allocation: fn {name}: remat_const {show_val(f,v)} has no defining block")
+}
+if not p.elided[v]{
+rep.add("internal error: register allocation: fn {name}: remat_const {show_val(f,v)} is not marked elided")
+}
+if not p.flt[v]or p.wide[v]{
+rep.add("internal error: register allocation: fn {name}: remat_const {show_val(f,v)} is not a scalar float")
+}
+var const_ok=false
+match f.values[v].def{
+DInst(IConst(KFloat(c)))=>{
+if c.bits()==bits{
+const_ok=true
+}
+}
+_=>{}
+}
+if not const_ok{
+rep.add("internal error: register allocation: fn {name}: remat_const {show_val(f,v)} does not match float constant bits {bits}")
+}
+if term_used[v]{
+rep.add("internal error: register allocation: fn {name}: remat_const {show_val(f,v)} is used in a block terminator")
+}
+for u in use_list[v]{
+if not remat_consumer_ok(f,u.2,v){
+rep.add("internal error: register allocation: fn {name}: remat_const {show_val(f,v)} used by unsupported consumer {show_val(f,u.2)}")
+}
+}
+}
+for pr in sp.put2u_row{
+let pv=pr.0
+let rv=pr.1
+if pv<0 or pv>=nv or rv<0 or rv>=nv{
+rep.add("internal error: register allocation: fn {name}: put2u_row names invalid value ({pv}, {rv})")
+continue
+}
+if p.elided[rv]or p.flt[rv]{
+rep.add("internal error: register allocation: fn {name}: put2u_row for {show_val(f,pv)} references elided or non-GP row v{rv}")
+}
+if not operands(p,pv).contains(rv){
+rep.add("internal error: register allocation: fn {name}: put2u_row for {show_val(f,pv)} does not keep row v{rv} live")
+}
+if def_blk[pv]<0 or def_blk[rv]!=def_blk[pv]or def_pos[rv]>=def_pos[pv]{
+rep.add("internal error: register allocation: fn {name}: put2u_row for {show_val(f,pv)} references row v{rv} not defined earlier in the same block")
+}
+var put_list=-1
+var put_rc=-1
+match f.values[pv].def{
+DInst(IBuiltin(bn,bargs))=>{
+if bn=="List.put2u"and bargs.len()==4{
+match const_int_of(f,bargs[1]){
+some(c)=>{
+if c>=0 and c<512{
+put_list=put2u_root[bargs[0]]
+put_rc=c
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+var row_list=-1
+var row_rc=-1
+match f.values[rv].def{
+DInst(IBuiltin(rn,rargs))=>{
+if rn=="index_unchecked"and rargs.len()>=2{
+match const_int_of(f,rargs[1]){
+some(c)=>{
+if c>=0 and c<512{
+row_list=put2u_root[rargs[0]]
+row_rc=c
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+if put_list<0 or row_list<0 or put_list!=row_list or put_rc!=row_rc{
+rep.add("internal error: register allocation: fn {name}: put2u_row for {show_val(f,pv)} (root v{put_list}, row {put_rc}) does not match row v{rv} (root v{row_list}, row {row_rc})")
+}
+}
+}
+fn sched_chk_is_f64(f:sir.Func,v:Int)->Bool{
+v>=0 and v<f.values.len()and f.ty(v)==types.Ty.TFloat(types.FloatTy.F64)
+}
+fn sched_chk_row_def(f:sir.Func,v:Int)->Opt[(Int,Int)]{
+if v<0 or v>=f.values.len(){
+return none
+}
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if name=="index_unchecked"and args.len()>=2{
+match const_int_of(f,args[1]){
+some(c)=>{
+if c>=0 and c<512{
+return some((args[0],c))
+}
+}
+none=>{}
+}
+}
+none
+}
+_=>none
+}
+}
+fn sched_chk_map(v:Int,rm:Map[Int,Int])->Int{
+rm.get(v).unwrap_or(v)
+}
+fn sched_chk_map_list(xs:List[Int],ys:List[Int],rm:Map[Int,Int])->Bool{
+if xs.len()!=ys.len(){
+return false
+}
+for i in 0..xs.len(){
+if sched_chk_map(xs[i],rm)!=ys[i]{
+return false
+}
+}
+true
+}
+fn sched_chk_same_const(a:sir.Const,b:sir.Const)->Bool{
+match a{
+KInt(x)=>{match b{KInt(y)=>x==y,_=>false}}
+KFloat(x)=>{match b{KFloat(y)=>x.bits()==y.bits(),_=>false}}
+KBool(x)=>{match b{KBool(y)=>x==y,_=>false}}
+KChar(x)=>{match b{KChar(y)=>x==y,_=>false}}
+KStr(x)=>{match b{KStr(y)=>x==y,_=>false}}
+KUnit=>{match b{KUnit=>true,_=>false}}
+KList(xs)=>{match b{
+KList(ys)=>{
+if xs.len()!=ys.len(){
+return false
+}
+for i in 0..xs.len(){
+if not sched_chk_same_const(xs[i],ys[i]){
+return false
+}
+}
+true
+}
+_=>false
+}}
+}
+}
+fn sched_chk_inst_equiv(a:sir.Inst,b:sir.Inst,rm:Map[Int,Int])->Bool{
+match a{
+IConst(ca)=>{match b{IConst(cb)=>sched_chk_same_const(ca,cb),_=>false}}
+IBin(oa,x1,y1)=>{match b{IBin(ob,x2,y2)=>oa==ob and sched_chk_map(x1,rm)==x2 and sched_chk_map(y1,rm)==y2,_=>false}}
+IUn(oa,x1)=>{match b{IUn(ob,x2)=>oa==ob and sched_chk_map(x1,rm)==x2,_=>false}}
+ICall(fa,xa)=>{match b{ICall(fb,xb)=>fa==fb and sched_chk_map_list(xa,xb,rm),_=>false}}
+ICallIndirect(fa,xa)=>{match b{ICallIndirect(fb,xb)=>sched_chk_map(fa,rm)==fb and sched_chk_map_list(xa,xb,rm),_=>false}}
+ICallExtern(na,xa)=>{match b{ICallExtern(nb,xb)=>na==nb and sched_chk_map_list(xa,xb,rm),_=>false}}
+IBuiltin(na,xa)=>{match b{IBuiltin(nb,xb)=>na==nb and sched_chk_map_list(xa,xb,rm),_=>false}}
+ITuple(xa)=>{match b{ITuple(xb)=>sched_chk_map_list(xa,xb,rm),_=>false}}
+ITupleGet(xa,ka)=>{match b{ITupleGet(xb,kb)=>sched_chk_map(xa,rm)==xb and ka==kb,_=>false}}
+IStruct(ta,xa)=>{match b{IStruct(tb,xb)=>ta==tb and sched_chk_map_list(xa,xb,rm),_=>false}}
+IField(xa,ka)=>{match b{IField(xb,kb)=>sched_chk_map(xa,rm)==xb and ka==kb,_=>false}}
+ISetField(xa,ka,va)=>{match b{ISetField(xb,kb,vb)=>sched_chk_map(xa,rm)==xb and ka==kb and sched_chk_map(va,rm)==vb,_=>false}}
+ITakeField(xa,ka)=>{match b{ITakeField(xb,kb)=>sched_chk_map(xa,rm)==xb and ka==kb,_=>false}}
+IPutField(xa,ka,va)=>{match b{IPutField(xb,kb,vb)=>sched_chk_map(xa,rm)==xb and ka==kb and sched_chk_map(va,rm)==vb,_=>false}}
+IVariant(ta,ga,xa)=>{match b{IVariant(tb,gb,xb)=>ta==tb and ga==gb and sched_chk_map_list(xa,xb,rm),_=>false}}
+ITag(xa)=>{match b{ITag(xb)=>sched_chk_map(xa,rm)==xb,_=>false}}
+IVariantField(xa,va,ka)=>{match b{IVariantField(xb,vb,kb)=>sched_chk_map(xa,rm)==xb and va==vb and ka==kb,_=>false}}
+ITakeVariantField(xa,va,ka)=>{match b{ITakeVariantField(xb,vb,kb)=>sched_chk_map(xa,rm)==xb and va==vb and ka==kb,_=>false}}
+IReuse(oa,ta,ga,xa)=>{match b{IReuse(ob,tb,gb,xb)=>sched_chk_map(oa,rm)==ob and ta==tb and ga==gb and sched_chk_map_list(xa,xb,rm),_=>false}}
+IClosure(fa,xa)=>{match b{IClosure(fb,xb)=>fa==fb and sched_chk_map_list(xa,xb,rm),_=>false}}
+IAsm(sa,xa)=>{match b{IAsm(sb,xb)=>sa==sb and sched_chk_map_list(xa,xb,rm),_=>false}}
+IDup(xa)=>{match b{IDup(xb)=>sched_chk_map(xa,rm)==xb,_=>false}}
+IDrop(xa)=>{match b{IDrop(xb)=>sched_chk_map(xa,rm)==xb,_=>false}}
+IDropReuse(xa)=>{match b{IDropReuse(xb)=>sched_chk_map(xa,rm)==xb,_=>false}}
+IDropCell(xa)=>{match b{IDropCell(xb)=>sched_chk_map(xa,rm)==xb,_=>false}}
+}
+}
+fn sched_chk_term_equiv(a:sir.Term,b:sir.Term,rm:Map[Int,Int])->Bool{
+match a{
+TJump(ba,xa)=>{match b{TJump(bb,xb)=>ba==bb and sched_chk_map_list(xa,xb,rm),_=>false}}
+TBranch(ca,ta,taa,ea,eaa)=>{match b{TBranch(cb,tb,tab,eb,eab)=>sched_chk_map(ca,rm)==cb and ta==tb and ea==eb and sched_chk_map_list(taa,tab,rm)and sched_chk_map_list(eaa,eab,rm),_=>false}}
+TSwitch(va,ca,da)=>{match b{TSwitch(vb,cb,db)=>sched_chk_map(va,rm)==vb and ca==cb and da==db,_=>false}}
+TReturn(va)=>{match b{TReturn(vb)=>sched_chk_map(va,rm)==vb,_=>false}}
+TTrap(ma,la)=>{match b{TTrap(mb,lb)=>ma==mb and la==lb,_=>false}}
+TUnreachable=>{match b{TUnreachable=>true,_=>false}}
+}
+}
+/// Legacy rule-copying schedule checker kept ONLY for the paired-mutant independence test (`SIQ_SPLIT_OLD_CHECK=1`).
+/// Supports the same 4 paired bug injections (`split_mut` 11=WAR, 12=RAW, 13=WAW, 14=misclassification) as `schedule_blocks_ex`.
+pub fn check_schedule_legacy(before:sir.Func,after:sir.Func,split_mut:Int)->List[Str]{
+var rep=Rep{out:[],total:0}
+let name=before.name
+if before.blocks.len()!=after.blocks.len()or before.values.len()!=after.values.len(){
+rep.add("internal error: register allocation: fn {name}: schedule changed block or value count")
+return rep.out
+}
+let nv=before.values.len()
+var total_uses:List[Int]=[]
+for _v in 0..nv{
+total_uses.push(0)
+}
+for blk in before.blocks{
+for v in blk.insts{
+match before.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+total_uses.set(u,total_uses[u]+1)
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in sir.term_uses(blk.term.unwrap_or(sir.Term.TUnreachable)){
+total_uses.set(u,total_uses[u]+1)
+}
+}
+for b in 0..before.blocks.len(){
+let b0=before.blocks[b]
+let b1=after.blocks[b]
+if b0.params!=b1.params{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule changed block parameters")
+continue
+}
+let n=b0.insts.len()
+if b1.insts.len()!=n{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule changed instruction count ({n} -> {b1.insts.len()})")
+continue
+}
+var same_order=true
+for i in 0..n{
+if b0.insts[i]!=b1.insts[i]{
+same_order=false
+}
+}
+if same_order{
+continue
+}
+// 1. Permutation check: map value -> before_pos and after_pos.
+var pos0:Map[Int,Int]=Map.new()
+var pos1:Map[Int,Int]=Map.new()
+var perm_ok=true
+for i in 0..n{
+let v0=b0.insts[i]
+let v1=b1.insts[i]
+if pos0.contains(v0){
+rep.add("internal error: register allocation: fn {name}: block b{b}: duplicate instruction v{v0} before schedule")
+perm_ok=false
+}
+pos0.insert(v0,i)
+if pos1.contains(v1){
+rep.add("internal error: register allocation: fn {name}: block b{b}: duplicate instruction v{v1} after schedule")
+perm_ok=false
+}
+pos1.insert(v1,i)
+}
+var after_pos:List[Int]=[]
+for i in 0..n{
+let v=b0.insts[i]
+match pos1.get(v){
+some(p)=>after_pos.push(p)
+none=>{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule dropped instruction v{v}")
+after_pos.push(-1)
+perm_ok=false
+}
+}
+}
+if not perm_ok{
+continue
+}
+// 2. Independently classify instructions in `before`: 0=Barrier, 1=Pure, 2=Read, 3=Put2u.
+var kind:List[Int]=[]
+var read_list:List[Int]=[]
+var read_base:List[Int]=[]
+var read_row:List[Int]=[]
+var read_col:List[Int]=[]
+var put_list:List[Int]=[]
+var put_row:List[Int]=[]
+var put_col:List[Int]=[]
+var blk_uses:List[Int]=[]
+for _i in 0..n{
+blk_uses.push(0)
+}
+for i in 0..n{
+match before.values[b0.insts[i]].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+match pos0.get(u){
+some(p)=>blk_uses.set(p,blk_uses[p]+1)
+none=>{}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in sir.term_uses(b0.term.unwrap_or(sir.Term.TUnreachable)){
+match pos0.get(u){
+some(p)=>blk_uses.set(p,blk_uses[p]+1)
+none=>{}
+}
+}
+for i in 0..n{
+let v=b0.insts[i]
+var k=0
+var rl=-1
+var rb=-1
+var rr=-1
+var rc=-1
+var pl=-1
+var pr=-1
+var pc=-1
+match before.values[v].def{
+DInst(inst)=>{
+match inst{
+IConst(_)=>{k=1}
+IBin(op,x,y)=>{
+if sched_chk_is_f64(before,x)and sched_chk_is_f64(before,y){
+k=1
+}else if split_mut==14 and op==sir.SBin.Add{
+k=1
+}
+}
+IUn(Neg,x)=>{
+if sched_chk_is_f64(before,x){
+k=1
+}
+}
+IBuiltin(bn,args)=>{
+if bn=="math.sqrt"and args.len()==1 and sched_chk_is_f64(before,args[0]){
+k=1
+}else if bn=="index_unchecked"and args.len()>=2{
+match const_int_of(before,args[1]){
+some(c)=>{
+if c>=0 and c<512{
+k=2
+rl=args[0]
+rc=c
+match sched_chk_row_def(before,args[0]){
+some(rd)=>{
+rb=rd.0
+rr=rd.1
+}
+none=>{}
+}
+}
+}
+none=>{}
+}
+}else if bn=="List.put2u"and args.len()==4{
+match const_int_of(before,args[1]){
+some(r_c)=>{
+match const_int_of(before,args[2]){
+some(c_c)=>{
+if r_c>=0 and r_c<512 and c_c>=0 and c_c<512{
+k=3
+pl=args[0]
+pr=r_c
+pc=c_c
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+kind.push(k)
+read_list.push(rl)
+read_base.push(rb)
+read_row.push(rr)
+read_col.push(rc)
+put_list.push(pl)
+put_row.push(pr)
+put_col.push(pc)
+}
+// 3. Independently trace maximal re-linkable Put2u chains in `before` and validate their re-linking in `after`.
+var pos_bar:List[Int]=[]
+var last_bar=-1
+for i in 0..n{
+if kind[i]==0{
+last_bar=i
+}
+pos_bar.push(last_bar)
+}
+var chain_id:List[Int]=[]
+for _i in 0..n{
+chain_id.push(-1)
+}
+var chain_base:List[Int]=[]
+var chain_members:List[List[Int]]=[]
+var chain_old_last:List[Int]=[]
+for i in 0..n{
+if kind[i]!=3{
+continue
+}
+var joined=-1
+match pos0.get(put_list[i]){
+some(p)=>{
+if kind[p]==3 and chain_id[p]>=0 and pos_bar[p]==pos_bar[i]and total_uses[b0.insts[p]]==1{
+let cid=chain_id[p]
+let mems=chain_members[cid]
+if mems[mems.len()-1]==p{
+joined=cid
+}
+}
+}
+none=>{}
+}
+if joined>=0{
+chain_id.set(i,joined)
+chain_members[joined].push(i)
+chain_old_last.set(joined,i)
+}else{
+let cid=chain_base.len()
+chain_id.set(i,cid)
+chain_base.push(put_list[i])
+chain_members.push([i])
+chain_old_last.push(i)
+}
+}
+var remap:Map[Int,Int]=Map.new()
+for cid in 0..chain_base.len(){
+let mems=chain_members[cid]
+var ok=mems.len()>=2
+if ok{
+let lp=chain_old_last[cid]
+if total_uses[b0.insts[lp]]!=blk_uses[lp]{
+ok=false
+}
+}
+if ok{
+var seen:List[Int]=[]
+for p in mems{
+let key=put_row[p]*512+put_col[p]
+if seen.contains(key){
+ok=false
+}else{
+seen.push(key)
+}
+}
+}
+if not ok{
+for p in mems{
+chain_id.set(p,-1)
+kind.set(p,0)
+}
+continue
+}
+// Collect members in their `after` order and verify chain re-linking.
+var q:List[Int]=[]
+for ai in 0..n{
+let v=b1.insts[ai]
+let bp=pos0.get(v).unwrap_or(-1)
+if bp>=0 and chain_id[bp]==cid{
+q.push(bp)
+}
+}
+var prev_list=chain_base[cid]
+for qi in 0..q.len(){
+let bp=q[qi]
+let pv=b0.insts[bp]
+var link_ok=false
+match before.values[pv].def{
+DInst(IBuiltin(nm0,a0))=>{
+match after.values[pv].def{
+DInst(IBuiltin(nm1,a1))=>{
+if nm0==nm1 and a0.len()==4 and a1.len()==4 and a1[0]==prev_list and a1[1]==a0[1]and a1[2]==a0[2]and a1[3]==a0[3]{
+link_ok=true
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+if not link_ok{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule corrupted Put2u chain link at {show_val(before,pv)}")
+}
+prev_list=pv
+}
+let old_last_v=b0.insts[chain_old_last[cid]]
+if old_last_v!=prev_list{
+remap.insert(old_last_v,prev_list)
+}
+}
+// 4. Verify non-chain instruction defs and terminator match `before` modulo `remap`.
+for i in 0..n{
+if kind[i]==3 and chain_id[i]>=0{
+continue
+}
+let v=b0.insts[i]
+match before.values[v].def{
+DInst(i0)=>{
+match after.values[v].def{
+DInst(i1)=>{
+if not sched_chk_inst_equiv(i0,i1,remap){
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule mutated instruction {show_val(before,v)}")
+}
+}
+DParam(_,_)=>rep.add("internal error: register allocation: fn {name}: block b{b}: schedule turned {show_val(before,v)} into param")
+}
+}
+DParam(_,_)=>{}
+}
+}
+let t0=b0.term.unwrap_or(sir.Term.TUnreachable)
+let t1=b1.term.unwrap_or(sir.Term.TUnreachable)
+if not sched_chk_term_equiv(t0,t1,remap){
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule mutated terminator")
+}
+// 5. Verify SSA def-use ordering in `after`.
+for ai in 0..n{
+let v=b1.insts[ai]
+match after.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+match pos1.get(u){
+some(up)=>{
+if up>=ai{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule placed {show_val(after,v)} before its operand {show_val(after,u)}")
+}
+}
+none=>{}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+// 6. Verify barrier/effect/trap order and memory dependences (WAR, RAW, WAW).
+for i in 0..n{
+for j in(i+1)..n{
+if after_pos[i]<after_pos[j]{
+continue
+}
+// `i` was before `j` in `before`, but `j` moved before `i` in `after`. Check if this swap is legal!
+if kind[i]==0 or kind[j]==0{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule reordered across barrier ({show_val(before,b0.insts[i])} vs {show_val(before,b0.insts[j])})")
+continue
+}
+// WAR: Read `i` before Put2u `j`
+if kind[i]==2 and kind[j]==3 and chain_id[j]>=0{
+let base_v=chain_base[chain_id[j]]
+let alias=if read_base[i]==base_v{read_row[i]==put_row[j]and(if split_mut==11{read_col[i]==put_row[j]}else{read_col[i]==put_col[j]})}else if read_list[i]==base_v{false}else{true}
+if alias{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule violated WAR memory dependence ({show_val(before,b0.insts[i])} vs {show_val(before,b0.insts[j])})")
+}
+}
+// RAW: Put2u `i` before Read `j`
+if kind[i]==3 and chain_id[i]>=0 and kind[j]==2{
+let base_v=chain_base[chain_id[i]]
+let alias=if read_base[j]==base_v{read_row[j]==put_row[i]and read_col[j]==put_col[i]}else if read_list[j]==base_v{false}else{split_mut!=12}
+if alias{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule violated RAW memory dependence ({show_val(before,b0.insts[i])} vs {show_val(before,b0.insts[j])})")
+}
+}
+// WAW: Put2u `i` before Put2u `j` across distinct chains (or same cell)
+if kind[i]==3 and kind[j]==3{
+if split_mut!=13{
+if chain_id[i]<0 or chain_id[i]!=chain_id[j]or(put_row[i]==put_row[j]and put_col[i]==put_col[j]){
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule violated WAW memory dependence ({show_val(before,b0.insts[i])} vs {show_val(before,b0.insts[j])})")
+}
+}
+}
+}
+}
+}
+if rep.total>rep.out.len(){
+rep.out.push("internal error: register allocation: fn {name}: {rep.total-rep.out.len()} more violations")
+}
+rep.out
+}
+// -----------------------------------------------------------------------------
+// Independent concrete-memory block equivalence checker for `schedule_blocks` (Task B).
+// Shares NO alias rules, NO Put2u chain-finding logic, and NO scheduler classification table.
+// -----------------------------------------------------------------------------
+enum CVal{
+CInt(Int)
+CFloat(Int)
+CBool(Bool)
+CObj(Int)
+COpaque(Int)
+}
+struct CObjData{
+rc:Int
+elems:List[CVal]
+}
+struct CEvalRes{
+trapped:Bool
+trap_msg:Str
+trace:List[Int]
+term_tag:Int
+term_args:List[CVal]
+env:Map[Int,CVal]
+heap:List[CObjData]
+}
+fn c_max(a:Int,b:Int)->Int{
+if a>b{a}else{b}
+}
+// The place that a read at index `i` of `n` elements uses: a computed index is an invented value here, so one out of range wraps instead of ending the run.
+fn c_wrap(i:Int,n:Int)->Int{
+if n<=0{0}else{((i%n)+n)%n}
+}
+fn c_mix(a:Int,b:Int)->Int{
+a.wrap_mul(6364136223846793005).wrap_add(b).wrap_add(1442695040888963407)
+}
+fn c_val_hash(v:CVal,heap:List[CObjData],depth:Int)->Int{
+match v{
+CInt(x)=>c_mix(1,x)
+CFloat(b)=>c_mix(2,b)
+CBool(b)=>c_mix(3,if b{1}else{0})
+COpaque(x)=>c_mix(4,x)
+CObj(oid)=>{
+if oid<0 or oid>=heap.len()or depth<=0{
+c_mix(5,oid)
+}else{
+let obj=heap[oid]
+var h=c_mix(6,obj.elems.len())
+for e in obj.elems{
+h=c_mix(h,c_val_hash(e,heap,depth-1))
+}
+h
+}
+}
+}
+}
+fn c_heap_hash(heap:List[CObjData],roots:List[Int])->Int{
+var h=c_mix(101,roots.len())
+for roid in roots{
+h=c_mix(h,c_val_hash(CVal.CObj(roid),heap,3))
+}
+h
+}
+fn c_val_eq(a:CVal,b:CVal,h0:List[CObjData],h1:List[CObjData],depth:Int)->Bool{
+match a{
+CInt(x)=>{match b{CInt(y)=>x==y,_=>false}}
+CFloat(x)=>{match b{CFloat(y)=>x==y,_=>false}}
+CBool(x)=>{match b{CBool(y)=>x==y,_=>false}}
+COpaque(x)=>{match b{COpaque(y)=>x==y,_=>false}}
+CObj(id0)=>{
+match b{
+CObj(id1)=>{
+if id0<0 or id0>=h0.len()or id1<0 or id1>=h1.len(){
+return id0==id1
+}
+if depth<=0{
+return true
+}
+let o0=h0[id0]
+let o1=h1[id1]
+if o0.elems.len()!=o1.elems.len(){
+return false
+}
+for i in 0..o0.elems.len(){
+if not c_val_eq(o0.elems[i],o1.elems[i],h0,h1,depth-1){
+return false
+}
+}
+true
+}
+_=>false
+}
+}
+}
+}
+fn c_make_float(world:Int,seed:Int)->CVal{
+if world==5{
+let idx=seed&7
+let f=if idx==0{0.0}else if idx==1{-0.0}else if idx==2{0.0/0.0}else if idx==3{1.0/0.0}else if idx==4{-1.0/0.0}else if idx==5{5e-324}else if idx==6{1.0}else{-2.5}
+return CVal.CFloat(f.bits())
+}
+let k=(seed&511)-256
+let f=k.to[Float]()*0.125+1.0625
+CVal.CFloat(f.bits())
+}
+fn c_make_elem(t:types.Ty,world:Int,seed:Int)->CVal{
+match t{
+TFloat(_)=>c_make_float(world,seed)
+TInt(_)=>CVal.CInt(seed&3)
+TBool=>CVal.CBool((seed&1)==1)
+_=>CVal.COpaque(seed)
+}
+}
+fn c_alloc_row(mut heap:List[CObjData],elem_ty:types.Ty,len:Int,rc:Int,world:Int,seed:Int)->Int{
+var elems:List[CVal]=[]
+var s=seed
+for i in 0..len{
+s=c_mix(s,i.wrap_add(17))
+elems.push(c_make_elem(elem_ty,world,s))
+}
+let id=heap.len()
+heap.push(CObjData{rc:rc,elems:elems})
+id
+}
+fn c_list_elem(t:types.Ty)->Opt[types.Ty]{
+match t{
+TBuiltin(b,args)=>{
+if b==types.BuiltinTy.List and args.len()>=1{
+some(args[0])
+}else{
+none
+}
+}
+_=>none
+}
+}
+fn c_build_world(f:sir.Func,ext_vals:List[Int],n_rows:Int,n_cols:Int,world:Int)->(Map[Int,CVal],List[CObjData],List[Int]){
+var env:Map[Int,CVal]=Map.new()
+var heap:List[CObjData]=[]
+var root_objs:List[Int]=[]
+var seed=c_mix(20261229,world)
+var shared_2d=-1
+var shared_1d=-1
+// Pass 1: allocate 2D lists first so in World 1 any external 1D row aliases `shared_2d[0]` regardless of `ext_vals` order.
+for u in ext_vals{
+seed=c_mix(seed,u)
+match c_list_elem(f.ty(u)){
+some(inner)=>{
+match c_list_elem(inner){
+some(elem_ty)=>{
+if (world==1 or world==6)and shared_2d>=0{
+env.insert(u,CVal.CObj(shared_2d))
+}else{
+var rows:List[CVal]=[]
+var r=0
+while r<n_rows{
+seed=c_mix(seed,r.wrap_add(31))
+let rlen=if world==3{n_cols+(r%5)}else{n_cols}
+if world==2 and r+1<n_rows{
+// Two distinct rows pointing to the same shared row object (rc = 2).
+let rid=c_alloc_row(mut heap,elem_ty,rlen,2,world,seed)
+rows.push(CVal.CObj(rid))
+rows.push(CVal.CObj(rid))
+r+=2
+}else{
+let rrc=if world==6{2}else{1}
+let rid=c_alloc_row(mut heap,elem_ty,rlen,rrc,world,seed)
+rows.push(CVal.CObj(rid))
+r+=1
+}
+}
+let oid=heap.len()
+heap.push(CObjData{rc:1,elems:rows})
+root_objs.push(oid)
+if (world==1 or world==6)and shared_2d<0{
+shared_2d=oid
+match rows[0]{
+CObj(r0)=>shared_1d=r0
+_=>{}
+}
+}
+env.insert(u,CVal.CObj(oid))
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+// Pass 2: allocate 1D lists and scalars.
+for u in ext_vals{
+if env.contains(u){
+continue
+}
+seed=c_mix(seed,u)
+let ty=f.ty(u)
+match c_list_elem(ty){
+some(inner)=>{
+if (world==1 or world==6)and shared_1d>=0{
+env.insert(u,CVal.CObj(shared_1d))
+}else{
+let rrc=if world==2 or world==6{2}else{1}
+let rid=c_alloc_row(mut heap,inner,n_cols,rrc,world,seed)
+root_objs.push(rid)
+if (world==1 or world==6)and shared_1d<0{
+shared_1d=rid
+}
+env.insert(u,CVal.CObj(rid))
+}
+}
+none=>{
+match ty{
+TFloat(_)=>env.insert(u,c_make_float(world,seed))
+TInt(_)=>env.insert(u,CVal.CInt(seed&3))
+TBool=>env.insert(u,CVal.CBool((seed&1)==1))
+_=>env.insert(u,CVal.COpaque(seed))
+}
+}
+}
+}
+(env,heap,root_objs)
+}
+fn c_clone_heap(heap:List[CObjData])->List[CObjData]{
+var out:List[CObjData]=[]
+for obj in heap{
+var es:List[CVal]=[]
+for e in obj.elems{
+es.push(e)
+}
+out.push(CObjData{rc:obj.rc,elems:es})
+}
+out
+}
+fn c_mutate_heap(mut heap:List[CObjData],step:Int){
+for oi in 0..heap.len(){
+for ei in 0..heap[oi].elems.len(){
+match heap[oi].elems[ei]{
+CFloat(bits)=>{
+let x=Float.from_bits(bits)
+let nx=if x==x{x+0.125}else{1.5}
+heap[oi].elems.set(ei,CVal.CFloat(nx.bits()))
+}
+CInt(x)=>heap[oi].elems.set(ei,CVal.CInt(x.wrap_add(1)))
+_=>{}
+}
+}
+}
+}
+fn c_const_val(c:sir.Const)->CVal{
+match c{
+KInt(x)=>CVal.CInt(x)
+KFloat(x)=>CVal.CFloat(x.bits())
+KBool(b)=>CVal.CBool(b)
+KChar(ch)=>CVal.CInt(ch)
+KUnit=>CVal.COpaque(0)
+KStr(s)=>CVal.COpaque(c_mix(77,s.byte_len()))
+KList(xs)=>CVal.COpaque(c_mix(88,xs.len()))
+}
+}
+fn c_lookup(env:Map[Int,CVal],v:Int)->CVal{
+env.get(v).unwrap_or(CVal.COpaque(c_mix(999,v)))
+}
+fn c_barrier_result(ty:types.Ty,v:Int,h:Int,world:Int)->CVal{
+let s=c_mix(v,h)
+match ty{
+TFloat(_)=>c_make_float(world,s)
+TInt(_)=>CVal.CInt(s&15)
+TBool=>CVal.CBool((s&1)==1)
+_=>CVal.COpaque(s)
+}
+}
+fn c_eval_block(f:sir.Func,blk_id:Int,init_env:Map[Int,CVal],init_heap:List[CObjData],roots:List[Int],world:Int)->CEvalRes{
+let blk=f.blocks[blk_id]
+var env:Map[Int,CVal]=Map.new()
+for kv in init_env.entries(){
+env.insert(kv.0,kv.1)
+}
+var heap=c_clone_heap(init_heap)
+var trace:List[Int]=[]
+for v in blk.insts{
+match f.values[v].def{
+DInst(inst)=>{
+var handled=false
+var res=CVal.COpaque(0)
+match inst{
+IConst(c)=>{
+res=c_const_val(c)
+handled=true
+}
+IBin(op,x,y)=>{
+let vx=c_lookup(env,x)
+let vy=c_lookup(env,y)
+match vx{
+CFloat(bx)=>{
+match vy{
+CFloat(by)=>{
+let fx=Float.from_bits(bx)
+let fy=Float.from_bits(by)
+match op{
+Add=>{
+res=CVal.CFloat((fx+fy).bits())
+handled=true
+}
+Sub=>{
+res=CVal.CFloat((fx-fy).bits())
+handled=true
+}
+Mul=>{
+res=CVal.CFloat((fx*fy).bits())
+handled=true
+}
+Div=>{
+res=CVal.CFloat((fx/fy).bits())
+handled=true
+}
+Eq=>{
+res=CVal.CBool(fx==fy)
+handled=true
+}
+Ne=>{
+res=CVal.CBool(fx!=fy)
+handled=true
+}
+Lt=>{
+res=CVal.CBool(fx<fy)
+handled=true
+}
+Le=>{
+res=CVal.CBool(fx<=fy)
+handled=true
+}
+Gt=>{
+res=CVal.CBool(fx>fy)
+handled=true
+}
+Ge=>{
+res=CVal.CBool(fx>=fy)
+handled=true
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+IUn(Neg,x)=>{
+match c_lookup(env,x){
+CFloat(bx)=>{
+res=CVal.CFloat((-Float.from_bits(bx)).bits())
+handled=true
+}
+_=>{}
+}
+}
+IBuiltin(bn,args)=>{
+if bn=="math.sqrt"and args.len()==1{
+match c_lookup(env,args[0]){
+CFloat(bx)=>{
+let fx=Float.from_bits(bx)
+let r=if fx>=0.0{math.sqrt(fx)}else{0.0/0.0}
+res=CVal.CFloat(r.bits())
+handled=true
+}
+_=>{}
+}
+}else if bn=="index_unchecked"and args.len()>=2{
+match c_lookup(env,args[0]){
+CObj(oid)=>{
+match c_lookup(env,args[1]){
+CInt(idx0)=>{
+let idx=if oid>=0 and oid<heap.len(){c_wrap(idx0,heap[oid].elems.len())}else{idx0}
+if oid<0 or oid>=heap.len()or idx>=heap[oid].elems.len(){
+return CEvalRes{trapped:true,trap_msg:"index out of bounds",trace:trace,term_tag:0,term_args:[],env:env,heap:heap}
+}
+res=heap[oid].elems[idx]
+handled=true
+}
+_=>{}
+}
+}
+_=>{}
+}
+}else if bn=="List.put2u"and args.len()==4{
+match c_lookup(env,args[0]){
+CObj(oid0)=>{
+match c_lookup(env,args[1]){
+CInt(r1)=>{
+match c_lookup(env,args[2]){
+CInt(c1)=>{
+let r=if oid0>=0 and oid0<heap.len(){c_wrap(r1,heap[oid0].elems.len())}else{r1}
+if oid0<0 or oid0>=heap.len()or r>=heap[oid0].elems.len(){
+return CEvalRes{trapped:true,trap_msg:"put2u row out of bounds",trace:trace,term_tag:0,term_args:[],env:env,heap:heap}
+}
+var oid=oid0
+if heap[oid].rc>1{
+var cp:List[CVal]=[]
+for e in heap[oid].elems{
+cp.push(e)
+}
+oid=heap.len()
+heap.push(CObjData{rc:1,elems:cp})
+}
+match heap[oid].elems[r]{
+CObj(rid0)=>{
+let c=if rid0>=0 and rid0<heap.len(){c_wrap(c1,heap[rid0].elems.len())}else{c1}
+if rid0<0 or rid0>=heap.len()or c>=heap[rid0].elems.len(){
+return CEvalRes{trapped:true,trap_msg:"put2u col out of bounds",trace:trace,term_tag:0,term_args:[],env:env,heap:heap}
+}
+var rid=rid0
+if heap[rid].rc>1{
+var rcp:List[CVal]=[]
+for e in heap[rid].elems{
+rcp.push(e)
+}
+rid=heap.len()
+heap.push(CObjData{rc:1,elems:rcp})
+heap[oid].elems.set(r,CVal.CObj(rid))
+}
+let nv=c_lookup(env,args[3])
+heap[rid].elems.set(c,nv)
+res=CVal.CObj(oid)
+handled=true
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+if not handled{
+// Fail-closed barrier for every unrecognized, effectful, trapping, or non-modeled instruction:
+// record (v, evaluated operands, heap hash) in the trace, and mutate heap in World 4.
+var ev=c_mix(v,c_heap_hash(heap,roots))
+for u in sir.inst_uses(inst){
+ev=c_mix(ev,c_val_hash(c_lookup(env,u),heap,2))
+}
+trace.push(ev)
+if world==4{
+c_mutate_heap(mut heap,trace.len())
+}
+res=c_barrier_result(f.ty(v),v,ev,world)
+}
+env.insert(v,res)
+}
+DParam(_,_)=>{}
+}
+}
+let tm=blk.term.unwrap_or(sir.Term.TUnreachable)
+var ttag=0
+var targs:List[CVal]=[]
+match tm{
+TJump(tb,xs)=>{
+ttag=c_mix(1,tb)
+for u in xs{
+targs.push(c_lookup(env,u))
+}
+}
+TBranch(c,tb,ta,eb,ea)=>{
+let cv=c_lookup(env,c)
+let taken=match cv{CBool(b)=>b,_=>false}
+if taken{
+ttag=c_mix(2,tb)
+for u in ta{
+targs.push(c_lookup(env,u))
+}
+}else{
+ttag=c_mix(3,eb)
+for u in ea{
+targs.push(c_lookup(env,u))
+}
+}
+}
+TSwitch(v,cases,d)=>{
+let cv=c_lookup(env,v)
+let iv=match cv{CInt(x)=>x,_=>-999999}
+var tgt=d
+for cs in cases{
+if cs.0==iv{
+tgt=cs.1
+}
+}
+ttag=c_mix(4,tgt)
+targs.push(cv)
+}
+TReturn(v)=>{
+ttag=5
+targs.push(c_lookup(env,v))
+}
+TTrap(msg,line)=>{
+return CEvalRes{trapped:true,trap_msg:"{msg}:{line}",trace:trace,term_tag:0,term_args:[],env:env,heap:heap}
+}
+TUnreachable=>{
+ttag=6
+}
+}
+CEvalRes{trapped:false,trap_msg:"",trace:trace,term_tag:ttag,term_args:targs,env:env,heap:heap}
+}
+/// Independent translation validation of `regalloc.schedule_blocks` via concrete-memory block
+/// interpretation across 7 adversarial worlds (distinct unique, aliased outer lists/rows, shared
+/// `rc=2` rows with two rows pointing to the same object, varying row lengths, barrier-mutating
+/// heap, and IEEE-754 special floats). Shares NO alias or classification rules with the scheduler.
+pub fn check_schedule(before:sir.Func,after:sir.Func)->List[Str]{
+var rep=Rep{out:[],total:0}
+let name=before.name
+if before.blocks.len()!=after.blocks.len()or before.values.len()!=after.values.len(){
+rep.add("internal error: register allocation: fn {name}: schedule changed block or value count")
+return rep.out
+}
+let nv=before.values.len()
+let empty_rm:Map[Int,Int]=Map.new()
+// Track which values are used in each block so we know live-out values defined in a reordered block.
+var def_blk:List[Int]=[]
+for _v in 0..nv{
+def_blk.push(-1)
+}
+for b in 0..before.blocks.len(){
+for v in before.blocks[b].insts{
+def_blk.set(v,b)
+}
+}
+var used_other_blk:List[Bool]=[]
+for _v in 0..nv{
+used_other_blk.push(false)
+}
+for b in 0..before.blocks.len(){
+let blk=before.blocks[b]
+for v in blk.insts{
+match before.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+if def_blk[u]>=0 and def_blk[u]!=b{
+used_other_blk.set(u,true)
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in sir.term_uses(blk.term.unwrap_or(sir.Term.TUnreachable)){
+if def_blk[u]>=0 and def_blk[u]!=b{
+used_other_blk.set(u,true)
+}
+}
+}
+for b in 0..before.blocks.len(){
+let b0=before.blocks[b]
+let b1=after.blocks[b]
+if b0.params!=b1.params{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule changed block parameters")
+continue
+}
+let n=b0.insts.len()
+if b1.insts.len()!=n{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule changed instruction count ({n} -> {b1.insts.len()})")
+continue
+}
+var same_order=true
+for i in 0..n{
+if b0.insts[i]!=b1.insts[i]{
+same_order=false
+}
+}
+if same_order{
+// Even when instruction order is unchanged, verify no instruction definition or terminator was mutated.
+for i in 0..n{
+let v=b0.insts[i]
+match before.values[v].def{
+DInst(i0)=>{
+match after.values[v].def{
+DInst(i1)=>{
+if not sched_chk_inst_equiv(i0,i1,empty_rm){
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule mutated instruction {show_val(before,v)} in unchanged-order block")
+}
+}
+DParam(_,_)=>rep.add("internal error: register allocation: fn {name}: block b{b}: schedule turned {show_val(before,v)} into param")
+}
+}
+DParam(_,_)=>{}
+}
+}
+let t0=b0.term.unwrap_or(sir.Term.TUnreachable)
+let t1=b1.term.unwrap_or(sir.Term.TUnreachable)
+if not sched_chk_term_equiv(t0,t1,empty_rm){
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule mutated terminator in unchanged-order block")
+}
+continue
+}
+// 1. Structural permutation + SSA dominance + type preservation check.
+var pos0:Map[Int,Int]=Map.new()
+var pos1:Map[Int,Int]=Map.new()
+var perm_ok=true
+for i in 0..n{
+let v0=b0.insts[i]
+let v1=b1.insts[i]
+if pos0.contains(v0){
+rep.add("internal error: register allocation: fn {name}: block b{b}: duplicate instruction v{v0} before schedule")
+perm_ok=false
+}
+pos0.insert(v0,i)
+if pos1.contains(v1){
+rep.add("internal error: register allocation: fn {name}: block b{b}: duplicate instruction v{v1} after schedule")
+perm_ok=false
+}
+pos1.insert(v1,i)
+}
+for i in 0..n{
+let v=b0.insts[i]
+if not pos1.contains(v){
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule dropped instruction v{v}")
+perm_ok=false
+}
+if before.ty(v)!=after.ty(v){
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule changed type of v{v}")
+perm_ok=false
+}
+}
+if not perm_ok{
+continue
+}
+var ssa_ok=true
+for ai in 0..n{
+let v=b1.insts[ai]
+match after.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+match pos1.get(u){
+some(up)=>{
+if up>=ai{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule placed {show_val(after,v)} before its operand {show_val(after,u)}")
+ssa_ok=false
+}
+}
+none=>{}
+}
+}
+}
+DParam(_,_)=>{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule turned {show_val(before,v)} into param")
+ssa_ok=false
+}
+}
+}
+if not ssa_ok{
+continue
+}
+// 2. Collect external inputs, live-out values, and accessed constant index bounds.
+var ext_vals:List[Int]=[]
+var ext_seen:Map[Int,Bool]=Map.new()
+for i in 0..n{
+let v=b0.insts[i]
+match before.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+if not pos0.contains(u)and not ext_seen.contains(u){
+ext_seen.insert(u,true)
+ext_vals.push(u)
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in sir.term_uses(b0.term.unwrap_or(sir.Term.TUnreachable)){
+if not pos0.contains(u)and not ext_seen.contains(u){
+ext_seen.insert(u,true)
+ext_vals.push(u)
+}
+}
+for i in 0..n{
+let v=b1.insts[i]
+match after.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+if not pos1.contains(u)and not ext_seen.contains(u){
+ext_seen.insert(u,true)
+ext_vals.push(u)
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in sir.term_uses(b1.term.unwrap_or(sir.Term.TUnreachable)){
+if not pos1.contains(u)and not ext_seen.contains(u){
+ext_seen.insert(u,true)
+ext_vals.push(u)
+}
+}
+var live_outs:List[Int]=[]
+for v in b0.insts{
+if used_other_blk[v]{
+live_outs.push(v)
+}
+}
+// The lists hold every constant index of the block (the scheduler moves accesses up to index 511): a world too small for the block
+// would leave both runs at the same missing element and compare nothing.
+var max_row=2
+var max_col=2
+for i in 0..n{
+match before.values[b0.insts[i]].def{
+DInst(IBuiltin(bn,xs))=>{
+if bn=="index_unchecked"and xs.len()>=2{
+let c=const_int_of(before,xs[1]).unwrap_or(0)
+let of_rows=match c_list_elem(before.ty(xs[0])){
+some(e)=>not c_list_elem(e).is_none()
+none=>false
+}
+if of_rows{
+max_row=c_max(max_row,c)
+}else{
+max_col=c_max(max_col,c)
+}
+}else if bn=="List.put2u"and xs.len()==4{
+max_row=c_max(max_row,const_int_of(before,xs[1]).unwrap_or(0))
+max_col=c_max(max_col,const_int_of(before,xs[2]).unwrap_or(0))
+}
+}
+_=>{}
+}
+}
+let n_rows=if max_row>511{513}else{max_row+2}
+let n_cols=if max_col>511{513}else{max_col+2}
+// 3. Execute before and after blocks on 7 independent concrete heap worlds and compare
+// traps, barrier traces, terminator results, live-out values, and final heaps.
+var bad_world=-1
+var bad_reason=""
+for world in 0..7{
+if bad_world>=0{
+break
+}
+let built=c_build_world(before,ext_vals,n_rows,n_cols,world)
+let init_env=built.0
+let init_heap=built.1
+let roots=built.2
+let r0=c_eval_block(before,b,init_env,init_heap,roots,world)
+let r1=c_eval_block(after,b,init_env,init_heap,roots,world)
+if r0.trapped!=r1.trapped or r0.trap_msg!=r1.trap_msg{
+bad_world=world
+bad_reason="trap mismatch (before={r0.trapped}:{r0.trap_msg}, after={r1.trapped}:{r1.trap_msg})"
+continue
+}
+if r0.trace!=r1.trace{
+bad_world=world
+bad_reason="barrier/effect trace mismatch"
+continue
+}
+if not r0.trapped{
+if r0.term_tag!=r1.term_tag or r0.term_args.len()!=r1.term_args.len(){
+bad_world=world
+bad_reason="terminator mismatch"
+continue
+}
+for ai in 0..r0.term_args.len(){
+if not c_val_eq(r0.term_args[ai],r1.term_args[ai],r0.heap,r1.heap,3){
+bad_world=world
+bad_reason="terminator argument {ai} differs"
+break
+}
+}
+if bad_world>=0{
+continue
+}
+for lv in live_outs{
+if not c_val_eq(c_lookup(r0.env,lv),c_lookup(r1.env,lv),r0.heap,r1.heap,3){
+bad_world=world
+bad_reason="live-out value v{lv} differs"
+break
+}
+}
+if bad_world>=0{
+continue
+}
+for roid in roots{
+if not c_val_eq(CVal.CObj(roid),CVal.CObj(roid),r0.heap,r1.heap,3){
+bad_world=world
+bad_reason="final concrete heap object {roid} differs"
+break
+}
+}
+}
+}
+if bad_world>=0{
+rep.add("internal error: register allocation: fn {name}: block b{b}: schedule concrete check failed in world {bad_world}: {bad_reason}")
+}
+}
+if rep.total>rep.out.len(){
+rep.out.push("internal error: register allocation: fn {name}: {rep.total-rep.out.len()} more violations")
+}
+rep.out
+}
 /// The violations of the allocation of `p.f`, each one a message that starts with `internal error`; empty when the answer holds.
 pub fn check(p:Plan)->List[Str]{
 let f=p.f
@@ -446,6 +2069,10 @@ let nv=f.values.len()
 let nb=f.blocks.len()
 var rep=Rep{out:[],total:0}
 let name=f.name
+if p.slots<0 or p.slots>=HIGH-SBASE{
+rep.add("internal error: register allocation: fn {name}: frame slot count {p.slots} is out of bounds")
+return rep.out
+}
 // The domain.
 var in_reg:List[List[Int]]=[]
 for _r in 0..32{

@@ -459,9 +459,21 @@ HReuse(Int)
 HReg(Int)
 HLike(Int)
 }
+fn is_finite_nonzero_f64_const(f:sir.Func,v:Int)->Bool{
+match f.values[v].def{
+DInst(IConst(KFloat(c)))=>{
+let bits=c.bits()
+bits!=0 and(bits&9218868437227405312)!=9218868437227405312
+}
+_=>false
+}
+}
 // Register preferences per value: operands that die in two-address instructions, argument registers of
 // the calling convention, and block parameters with the arguments that flow into them.
 pub fn hints(f:sir.Func,order:List[Int])->List[List[Hint]]{
+hints_ex(f,order,false)
+}
+pub fn hints_ex(f:sir.Func,order:List[Int],split_on:Bool)->List[List[Hint]]{
 let nv=f.values.len()
 var reuse:List[List[Hint]]=[]
 var abi:List[List[Hint]]=[]
@@ -501,8 +513,12 @@ reuse[v].push(Hint.HReuse(y))
 }
 }
 // 9.422: a float result is made in the register of the first operand (`fbin` computes in the result's register).
+// When SIQ_SPLIT=1, commutative `Add`/`Mul` with a finite non-zero F64 constant as `x` can compute in `y`'s register using `[rip+pool]`.
 if is_float_ty(f.ty(x))and is_float_ty(f.ty(v))and(op==sir.SBin.Add or op==sir.SBin.Sub or op==sir.SBin.Mul or op==sir.SBin.Div){
 reuse[v].push(Hint.HReuse(x))
+if split_on and(op==sir.SBin.Add or op==sir.SBin.Mul)and f.ty(v)==types.Ty.TFloat(types.FloatTy.F64)and is_finite_nonzero_f64_const(f,x){
+reuse[v].push(Hint.HReuse(y))
+}
 }
 }
 IUn(_,x)=>{
@@ -889,17 +905,17 @@ pub call_vals:List[Int]
 pub call_wt:List[Int]
 }
 pub fn intervals(ci:CallInfo,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]])->(List[Interval],List[Int]){
-let r=intervals_ex(ci,f,order,elided,extra,false)
+let r=intervals_ex(ci,f,order,elided,extra,false,false)
 (r.ivs,r.calls)
 }
-pub fn intervals_ex(ci:CallInfo,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]],want_park:Bool)->IntervalsResult{
+pub fn intervals_ex(ci:CallInfo,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]],want_park:Bool,split_on:Bool)->IntervalsResult{
 let nv=f.values.len()
 let hl=live.hulls(f,order,ci.is_call,ci.after,extra)
 let calls=hl.calls
 let def_pos=hl.def_pos
 let start_of=hl.start_of
 let stop_of=hl.stop_of
-let hs=hints(f,order)
+let hs=hints_ex(f,order,split_on)
 let none_iv=Interval{value:0,start:0,stop:0,is_float:false,wide:false,crosses_call:false,hints:[],cross:[],wt:0,can_park:false}
 let ex=exact_crossing_ex(ci,f,order,elided,extra,start_of,stop_of,want_park)
 let exact=ex.crosses
@@ -954,6 +970,9 @@ return"the interval of v{x.value} ({x.start}..{x.stop}) against v{y.value} ({y.s
 // The live intervals as they were made before 9.333: a list of `Bool` for each block, compared whole. Kept to check `intervals` (`--verify-regs`).
 // The live intervals, sorted by start, and the positions of calls.
 pub fn intervals_scan(ci:CallInfo,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]])->(List[Interval],List[Int]){
+intervals_scan_ex(ci,f,order,elided,extra,false)
+}
+pub fn intervals_scan_ex(ci:CallInfo,f:sir.Func,order:List[Int],elided:List[Bool],extra:Map[Int,List[Int]],split_on:Bool)->(List[Interval],List[Int]){
 let nv=f.values.len()
 let nb=f.blocks.len()
 var pos_start:List[Int]=[]
@@ -1078,7 +1097,7 @@ changed=true
 }
 }
 }
-let hs=hints(f,order)
+let hs=hints_ex(f,order,split_on)
 var keys:List[Int]=[]
 var made:Map[Int,Interval]=Map.new()
 var starts:List[Int]=[]
@@ -1478,4 +1497,799 @@ loc.set(iv.value,l)
 active.push((iv.stop,iv.value,l,iv.crosses_call,iv.wide))
 }
 Alloc{loc:loc,saved:used_callee.sorted(),slots:slots,saved_f:used_f.sorted(),park:park_list}
+}
+// -----------------------------------------------------------------------------
+// Design C (SIQ_SPLIT=c / SIQ_SPLIT=1): Pressure-reducing intra-block scheduler
+// -----------------------------------------------------------------------------
+fn sched_const_int(f:sir.Func,v:Int)->Opt[Int]{
+match f.values[v].def{
+DInst(IConst(KInt(c)))=>some(c)
+_=>none
+}
+}
+fn sched_is_f64(f:sir.Func,v:Int)->Bool{
+f.ty(v)==types.Ty.TFloat(types.FloatTy.F64)
+}
+fn sched_remap_v(x:Int,old_v:Int,new_v:Int)->Int{
+if x==old_v{new_v}else{x}
+}
+fn sched_remap_list(xs:List[Int],old_v:Int,new_v:Int)->List[Int]{
+var out:List[Int]=[]
+for x in xs{
+out.push(if x==old_v{new_v}else{x})
+}
+out
+}
+fn sched_remap_inst(i:sir.Inst,old_v:Int,new_v:Int)->sir.Inst{
+match i{
+IConst(_)=>i
+IBin(op,a,b)=>sir.Inst.IBin(op,sched_remap_v(a,old_v,new_v),sched_remap_v(b,old_v,new_v))
+IUn(op,a)=>sir.Inst.IUn(op,sched_remap_v(a,old_v,new_v))
+ICall(fid,xs)=>sir.Inst.ICall(fid,sched_remap_list(xs,old_v,new_v))
+ICallIndirect(fv,xs)=>sir.Inst.ICallIndirect(sched_remap_v(fv,old_v,new_v),sched_remap_list(xs,old_v,new_v))
+ICallExtern(nm,xs)=>sir.Inst.ICallExtern(nm,sched_remap_list(xs,old_v,new_v))
+IBuiltin(nm,xs)=>sir.Inst.IBuiltin(nm,sched_remap_list(xs,old_v,new_v))
+ITuple(xs)=>sir.Inst.ITuple(sched_remap_list(xs,old_v,new_v))
+ITupleGet(a,k)=>sir.Inst.ITupleGet(sched_remap_v(a,old_v,new_v),k)
+IStruct(tid,xs)=>sir.Inst.IStruct(tid,sched_remap_list(xs,old_v,new_v))
+IField(a,k)=>sir.Inst.IField(sched_remap_v(a,old_v,new_v),k)
+ISetField(a,k,b)=>sir.Inst.ISetField(sched_remap_v(a,old_v,new_v),k,sched_remap_v(b,old_v,new_v))
+ITakeField(a,k)=>sir.Inst.ITakeField(sched_remap_v(a,old_v,new_v),k)
+IPutField(a,k,b)=>sir.Inst.IPutField(sched_remap_v(a,old_v,new_v),k,sched_remap_v(b,old_v,new_v))
+IVariant(tid,tag,xs)=>sir.Inst.IVariant(tid,tag,sched_remap_list(xs,old_v,new_v))
+ITag(a)=>sir.Inst.ITag(sched_remap_v(a,old_v,new_v))
+IVariantField(a,vv,k)=>sir.Inst.IVariantField(sched_remap_v(a,old_v,new_v),vv,k)
+ITakeVariantField(a,vv,k)=>sir.Inst.ITakeVariantField(sched_remap_v(a,old_v,new_v),vv,k)
+IReuse(old,tid,tag,xs)=>sir.Inst.IReuse(sched_remap_v(old,old_v,new_v),tid,tag,sched_remap_list(xs,old_v,new_v))
+IClosure(fid,xs)=>sir.Inst.IClosure(fid,sched_remap_list(xs,old_v,new_v))
+IAsm(s,xs)=>sir.Inst.IAsm(s,sched_remap_list(xs,old_v,new_v))
+IDup(a)=>sir.Inst.IDup(sched_remap_v(a,old_v,new_v))
+IDrop(a)=>sir.Inst.IDrop(sched_remap_v(a,old_v,new_v))
+IDropReuse(a)=>sir.Inst.IDropReuse(sched_remap_v(a,old_v,new_v))
+IDropCell(a)=>sir.Inst.IDropCell(sched_remap_v(a,old_v,new_v))
+}
+}
+fn sched_remap_term(t:sir.Term,old_v:Int,new_v:Int)->sir.Term{
+match t{
+TJump(b,xs)=>sir.Term.TJump(b,sched_remap_list(xs,old_v,new_v))
+TBranch(c,tb,ta,eb,ea)=>sir.Term.TBranch(sched_remap_v(c,old_v,new_v),tb,sched_remap_list(ta,old_v,new_v),eb,sched_remap_list(ea,old_v,new_v))
+TSwitch(v,cases,d)=>sir.Term.TSwitch(sched_remap_v(v,old_v,new_v),cases,d)
+TReturn(v)=>sir.Term.TReturn(sched_remap_v(v,old_v,new_v))
+TTrap(_,_)=>t
+TUnreachable=>t
+}
+}
+fn sched_row_def(f:sir.Func,v:Int)->Opt[(Int,Int)]{
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if name=="index_unchecked"and args.len()>=2{
+match sched_const_int(f,args[1]){
+some(c)=>{
+if c>=0 and c<512{
+return some((args[0],c))
+}
+}
+none=>{}
+}
+}
+none
+}
+_=>none
+}
+}
+fn sched_add_edge(mut succs:List[List[Int]],mut rem_preds:List[Int],a:Int,b:Int){
+if a<0 or a>=b{
+return
+}
+if not succs[a].contains(b){
+succs[a].push(b)
+rem_preds.set(b,rem_preds[b]+1)
+}
+}
+fn sched_is_f64_nonconst(f:sir.Func,v:Int)->Bool{
+if not sched_is_f64(f,v){
+return false
+}
+match f.values[v].def{
+DInst(IConst(_))=>false
+_=>true
+}
+}
+// Returns (peak_live_f, hard_peak_live_f, excess_area) for a schedule `seq`.
+// `hard_live_f` excludes single-use block-local floats (whose spill cost is only 1 store + 1 reload).
+fn sched_pressure_f(n:Int,seq:List[Int],is_f64_nc:List[Bool],is_cheap_spill:List[Bool],def_ops:List[List[Int]],used_out:List[Bool],n_ext:Int,ext_ops:List[List[Int]],ext_out:List[Bool],f_regs:Int)->(Int,Int,Int){
+var pos:List[Int]=[]
+var last_s:List[Int]=[]
+for _i in 0..n{
+pos.push(0)
+last_s.push(0)
+}
+for s in 0..n{
+pos.set(seq[s],s)
+}
+for i in 0..n{
+last_s.set(i,if used_out[i]{n}else{pos[i]})
+}
+var ext_last:List[Int]=[]
+for e in 0..n_ext{
+ext_last.push(if ext_out[e]{n}else{0})
+}
+for s in 0..n{
+let i=seq[s]
+for p in def_ops[i]{
+if is_f64_nc[p]and s>last_s[p]{
+last_s.set(p,s)
+}
+}
+for e in ext_ops[i]{
+if s>ext_last[e]{
+ext_last.set(e,s)
+}
+}
+}
+var diff:List[Int]=[]
+var hdiff:List[Int]=[]
+for _i in 0..(n+1){
+diff.push(0)
+hdiff.push(0)
+}
+for i in 0..n{
+if is_f64_nc[i]and last_s[i]>pos[i]{
+diff.set(pos[i],diff[pos[i]]+1)
+diff.set(last_s[i],diff[last_s[i]]-1)
+if not is_cheap_spill[i]{
+hdiff.set(pos[i],hdiff[pos[i]]+1)
+hdiff.set(last_s[i],hdiff[last_s[i]]-1)
+}
+}
+}
+for e in 0..n_ext{
+if ext_last[e]>0{
+diff.set(0,diff[0]+1)
+diff.set(ext_last[e],diff[ext_last[e]]-1)
+hdiff.set(0,hdiff[0]+1)
+hdiff.set(ext_last[e],hdiff[ext_last[e]]-1)
+}
+}
+var cur=0
+var hcur=0
+var peak=0
+var hpeak=0
+var area=0
+for s in 0..n{
+cur+=diff[s]
+hcur+=hdiff[s]
+if cur>peak{
+peak=cur
+}
+if hcur>hpeak{
+hpeak=hcur
+}
+if cur>f_regs{
+area+=cur-f_regs
+}
+}
+(peak,hpeak,area)
+}
+pub fn schedule_blocks(f:sir.Func)->sir.Func{
+schedule_blocks_ex(f,0,12)
+}
+pub fn schedule_blocks_ex(f:sir.Func,split_mut:Int,f_regs:Int)->sir.Func{
+// Quick check whether any block qualifies (16..=2048 insts and >f_regs non-const Float defs or enough defs to exceed f_regs).
+var any_cand=false
+for blk in f.blocks{
+let n=blk.insts.len()
+if n>=16 and n<=2048{
+var fdefs=0
+for v in blk.insts{
+if sched_is_f64(f,v){
+fdefs+=1
+}
+}
+if fdefs>f_regs{
+any_cand=true
+}
+}
+}
+if not any_cand{
+return f
+}
+let nv=f.values.len()
+var total_uses:List[Int]=[]
+for _v in 0..nv{
+total_uses.push(0)
+}
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+total_uses.set(u,total_uses[u]+1)
+}
+}
+DParam(_,_)=>{}
+}
+}
+let tm=blk.term.unwrap_or(sir.Term.TUnreachable)
+for u in sir.term_uses(tm){
+total_uses.set(u,total_uses[u]+1)
+}
+}
+var out=f
+for b in 0..out.blocks.len(){
+let blk=out.blocks[b]
+let n=blk.insts.len()
+if n<16 or n>2048{
+continue
+}
+var fdefs=0
+for v in blk.insts{
+if sched_is_f64(out,v){
+fdefs+=1
+}
+}
+if fdefs<=f_regs{
+continue
+}
+let insts=blk.insts
+var val_pos:Map[Int,Int]=Map.new()
+for i in 0..n{
+val_pos.insert(insts[i],i)
+}
+// Count raw uses inside this block's instructions and terminator.
+var blk_iuses:List[Int]=[]
+var blk_tuses:List[Int]=[]
+for _i in 0..n{
+blk_iuses.push(0)
+blk_tuses.push(0)
+}
+for i in 0..n{
+match out.values[insts[i]].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+match val_pos.get(u){
+some(p)=>blk_iuses.set(p,blk_iuses[p]+1)
+none=>{}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+let tm=blk.term.unwrap_or(sir.Term.TUnreachable)
+for u in sir.term_uses(tm){
+match val_pos.get(u){
+some(p)=>blk_tuses.set(p,blk_tuses[p]+1)
+none=>{}
+}
+}
+// Classify each instruction: 0=Barrier, 1=Pure, 2=Read, 3=Put2u. A `drop` is a barrier: `codegen.native_form` has already taken out those of borrowed rows.
+var kind:List[Int]=[]
+var is_f64_def:List[Bool]=[]
+var read_list:List[Int]=[]
+var read_base:List[Int]=[]
+var read_row:List[Int]=[]
+var read_col:List[Int]=[]
+var put_list:List[Int]=[]
+var put_row:List[Int]=[]
+var put_col:List[Int]=[]
+for i in 0..n{
+let v=insts[i]
+is_f64_def.push(sched_is_f64(out,v))
+var k=0
+var rl=-1
+var rb=-1
+var rr=-1
+var rc=-1
+var pl=-1
+var pr=-1
+var pc=-1
+match out.values[v].def{
+DInst(inst)=>{
+match inst{
+IConst(_)=>{k=1}
+IBin(op,x,y)=>{
+if sched_is_f64(out,x)and sched_is_f64(out,y){
+k=1
+}else if split_mut==14 and op==sir.SBin.Add{
+k=1
+}
+}
+IUn(Neg,x)=>{
+if sched_is_f64(out,x){
+k=1
+}
+}
+IBuiltin(name,args)=>{
+if name=="math.sqrt"and args.len()==1 and sched_is_f64(out,args[0]){
+k=1
+}else if name=="index_unchecked"and args.len()>=2{
+match sched_const_int(out,args[1]){
+some(c)=>{
+if c>=0 and c<512{
+k=2
+rl=args[0]
+rc=c
+match sched_row_def(out,args[0]){
+some(rd)=>{
+rb=rd.0
+rr=rd.1
+}
+none=>{}
+}
+}
+}
+none=>{}
+}
+}else if name=="List.put2u"and args.len()==4{
+match sched_const_int(out,args[1]){
+some(r_c)=>{
+match sched_const_int(out,args[2]){
+some(c_c)=>{
+if r_c>=0 and r_c<512 and c_c>=0 and c_c<512{
+k=3
+pl=args[0]
+pr=r_c
+pc=c_c
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+kind.push(k)
+read_list.push(rl)
+read_base.push(rb)
+read_row.push(rr)
+read_col.push(rc)
+put_list.push(pl)
+put_row.push(pr)
+put_col.push(pc)
+}
+// Identify re-linkable Put2u chains (all writing distinct (row, col) cells of the same base_list).
+var chain_id:List[Int]=[]
+for _i in 0..n{
+chain_id.push(-1)
+}
+var chain_base:List[Int]=[]
+var chain_members:List[List[Int]]=[]
+var chain_old_last:List[Int]=[]
+var last_bar=-1
+var pos_bar:List[Int]=[]
+for i in 0..n{
+if kind[i]==0{
+last_bar=i
+}
+pos_bar.push(last_bar)
+}
+for i in 0..n{
+if kind[i]!=3{
+continue
+}
+var joined=-1
+match val_pos.get(put_list[i]){
+some(p)=>{
+if kind[p]==3 and chain_id[p]>=0 and pos_bar[p]==pos_bar[i]and total_uses[insts[p]]==1{
+let cid=chain_id[p]
+let mems=chain_members[cid]
+if mems[mems.len()-1]==p{
+joined=cid
+}
+}
+}
+none=>{}
+}
+if joined>=0{
+chain_id.set(i,joined)
+chain_members[joined].push(i)
+chain_old_last.set(joined,i)
+}else{
+let cid=chain_base.len()
+chain_id.set(i,cid)
+chain_base.push(put_list[i])
+chain_members.push([i])
+chain_old_last.push(i)
+}
+}
+// Validate each chain: len >= 2, distinct (row, col), old_last has no uses outside block b.
+var chain_ok:List[Bool]=[]
+for cid in 0..chain_base.len(){
+let mems=chain_members[cid]
+var ok=mems.len()>=2
+if ok{
+let lp=chain_old_last[cid]
+if total_uses[insts[lp]]!=blk_iuses[lp]+blk_tuses[lp]{
+ok=false
+}
+}
+if ok{
+var seen:List[Int]=[]
+for p in mems{
+let key=put_row[p]*512+put_col[p]
+if seen.contains(key){
+ok=false
+}else{
+seen.push(key)
+}
+}
+}
+chain_ok.push(ok)
+if not ok{
+for p in mems{
+chain_id.set(p,-1)
+kind.set(p,0)
+}
+}
+}
+// Collect per-position SSA users (distinct instruction positions in b) and Float operands.
+var ssa_users:List[List[Int]]=[]
+var float_ops:List[List[Int]]=[]
+var def_ops:List[List[Int]]=[]
+var used_outside_insts:List[Bool]=[]
+var is_f64_nc:List[Bool]=[]
+var ext_ops:List[List[Int]]=[]
+var ext_idx:Map[Int,Int]=Map.new()
+var ext_out:List[Bool]=[]
+for i in 0..n{
+ssa_users.push([])
+float_ops.push([])
+def_ops.push([])
+ext_ops.push([])
+used_outside_insts.push(total_uses[insts[i]]>blk_iuses[i])
+is_f64_nc.push(sched_is_f64_nonconst(out,insts[i]))
+}
+var ext_iuses:List[Int]=[]
+for i in 0..n{
+match out.values[insts[i]].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+match val_pos.get(u){
+some(p)=>{
+let is_chain_edge=kind[i]==3 and chain_id[i]>=0 and u==put_list[i]
+if not is_chain_edge{
+if not ssa_users[p].contains(i){
+ssa_users[p].push(i)
+}
+if not def_ops[i].contains(p){
+def_ops[i].push(p)
+}
+if is_f64_def[p]and not float_ops[i].contains(p){
+float_ops[i].push(p)
+}
+}
+}
+none=>{
+if sched_is_f64_nonconst(out,u){
+var eid=ext_idx.get(u).unwrap_or(-1)
+if eid<0{
+eid=ext_out.len()
+ext_idx.insert(u,eid)
+ext_out.push(false)
+ext_iuses.push(0)
+}
+ext_iuses.set(eid,ext_iuses[eid]+1)
+if not ext_ops[i].contains(eid){
+ext_ops[i].push(eid)
+}
+}
+}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in sir.term_uses(tm){
+match ext_idx.get(u){
+some(eid)=>ext_out.set(eid,true)
+none=>{}
+}
+}
+for kv in ext_idx.entries(){
+let u=kv.0
+let eid=kv.1
+if total_uses[u]>ext_iuses[eid]{
+ext_out.set(eid,true)
+}
+}
+var is_cheap_spill:List[Bool]=[]
+for i in 0..n{
+is_cheap_spill.push(is_f64_nc[i]and not used_outside_insts[i]and blk_iuses[i]<=1)
+}
+var id_seq:List[Int]=[]
+for i in 0..n{
+id_seq.push(i)
+}
+let pr_before=sched_pressure_f(n,id_seq,is_f64_nc,is_cheap_spill,def_ops,used_outside_insts,ext_out.len(),ext_ops,ext_out,f_regs)
+let peak_before=pr_before.0
+let hpeak_before=pr_before.1
+let area_before=pr_before.2
+if split_mut==0 and peak_before<=f_regs{
+continue
+}
+// Build DAG edges (every edge a -> b satisfies a < b, guaranteeing acyclicity).
+var succs:List[List[Int]]=[]
+var rem_preds:List[Int]=[]
+for _i in 0..n{
+succs.push([])
+rem_preds.push(0)
+}
+var prev_bar=-1
+for i in 0..n{
+if kind[i]==0{
+if prev_bar>=0{
+sched_add_edge(mut succs,mut rem_preds,prev_bar,i)
+}
+if split_mut!=10{
+for j in(prev_bar+1)..i{
+sched_add_edge(mut succs,mut rem_preds,j,i)
+}
+}
+prev_bar=i
+}else{
+if prev_bar>=0 and split_mut!=10{
+sched_add_edge(mut succs,mut rem_preds,prev_bar,i)
+}
+}
+}
+// SSA def-use edges + chain base/consumer edges.
+for i in 0..n{
+if kind[i]==0{
+continue
+}
+if kind[i]==3 and chain_id[i]>=0{
+let base_v=chain_base[chain_id[i]]
+match val_pos.get(base_v){
+some(bp)=>sched_add_edge(mut succs,mut rem_preds,bp,i)
+none=>{}
+}
+}
+match out.values[insts[i]].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+match val_pos.get(u){
+some(p)=>{
+if kind[i]==3 and chain_id[i]>=0 and u==put_list[i]{
+continue
+}
+if kind[p]==3 and chain_id[p]>=0 and p==chain_old_last[chain_id[p]]{
+for mp in chain_members[chain_id[p]]{
+sched_add_edge(mut succs,mut rem_preds,mp,i)
+}
+}else{
+sched_add_edge(mut succs,mut rem_preds,p,i)
+}
+}
+none=>{}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+// Memory / RematRow safety edges for Put2u nodes in re-linkable chains.
+for i in 0..n{
+if kind[i]==3 and chain_id[i]>=0{
+let base_v=chain_base[chain_id[i]]
+let pr=put_row[i]
+let pc=put_col[i]
+for j in 0..i{
+if kind[j]!=2{
+continue
+}
+var alias=false
+if read_base[j]==base_v{
+if read_row[j]==pr and(if split_mut==11{read_col[j]==pr}else{read_col[j]==pc}){
+alias=true
+}
+}else if read_list[j]==base_v{
+alias=false
+}else{
+alias=true
+}
+if alias{
+sched_add_edge(mut succs,mut rem_preds,j,i)
+for u_pos in ssa_users[j]{
+if u_pos<i{
+sched_add_edge(mut succs,mut rem_preds,u_pos,i)
+}
+}
+}
+}
+// RAW (write-before-read): a later read of the same cell (or an aliasing list) must stay after this Put2u.
+if split_mut!=7{
+for j in(i+1)..n{
+if kind[j]!=2{
+continue
+}
+var alias=false
+if read_base[j]==base_v{
+if read_row[j]==pr and read_col[j]==pc{
+alias=true
+}
+}else if read_list[j]==base_v{
+alias=false
+}else{
+alias=split_mut!=12
+}
+if alias{
+sched_add_edge(mut succs,mut rem_preds,i,j)
+}
+}
+}
+// WAW across distinct Put2u chains: preserve relative order of writes to different chains.
+if split_mut!=13{
+for j in(i+1)..n{
+if kind[j]==3 and chain_id[j]>=0 and chain_id[j]!=chain_id[i]{
+sched_add_edge(mut succs,mut rem_preds,i,j)
+}
+}
+}
+}
+}
+// List schedule with strict-reduction + 1-step lookahead priority.
+var rem_uses:List[Int]=[]
+for i in 0..n{
+rem_uses.push(ssa_users[i].len()+(if used_outside_insts[i]{1}else{0}))
+}
+var ready:List[Int]=[]
+for i in 0..n{
+if rem_preds[i]==0{
+ready.push(i)
+}
+}
+var sched:List[Int]=[]
+while not ready.is_empty(){
+var best_k=0
+var best_i=ready[0]
+var best_red=2
+var best_look=2
+var best_delta=999999
+for k in 0..ready.len(){
+let i=ready[k]
+let is_sink=kind[i]==3
+var kills=0
+for p in float_ops[i]{
+if rem_uses[p]==1{
+kills+=1
+}
+}
+let creates=if is_f64_def[i]and rem_uses[i]>0{1}else{0}
+let red=if is_sink or kills>creates{0}else{1}
+var look=1
+if red==1 and is_f64_def[i]and ssa_users[i].len()==1 and not used_outside_insts[i]{
+let s0=ssa_users[i][0]
+if kind[s0]==3{
+look=0
+}else if is_f64_def[s0]and ssa_users[s0].len()==1 and not used_outside_insts[s0]{
+let s1=ssa_users[s0][0]
+if kind[s1]==3{
+look=0
+}
+}
+}
+let delta=creates-kills
+var better=false
+if red<best_red{
+better=true
+}else if red==best_red{
+if look<best_look{
+better=true
+}else if look==best_look{
+if delta<best_delta{
+better=true
+}else if delta==best_delta and i<best_i{
+better=true
+}
+}
+}
+if better{
+best_k=k
+best_i=i
+best_red=red
+best_look=look
+best_delta=delta
+}
+}
+let last_idx=ready.len()-1
+if best_k!=last_idx{
+ready.set(best_k,ready[last_idx])
+}
+let _popped=ready.pop()
+sched.push(best_i)
+for p in def_ops[best_i]{
+rem_uses.set(p,rem_uses[p]-1)
+}
+for s in succs[best_i]{
+let nr=rem_preds[s]-1
+rem_preds.set(s,nr)
+if nr==0{
+ready.push(s)
+}
+}
+}
+if sched.len()!=n{
+continue
+}
+// Check if order actually changed.
+var changed=false
+for idx in 0..n{
+if sched[idx]!=idx{
+changed=true
+}
+}
+if not changed{
+continue
+}
+if split_mut==0{
+let pr_after=sched_pressure_f(n,sched,is_f64_nc,is_cheap_spill,def_ops,used_outside_insts,ext_out.len(),ext_ops,ext_out,f_regs)
+let peak_after=pr_after.0
+let area_after=pr_after.2
+let elim_all=peak_after<=f_regs
+let helps_hard=hpeak_before>f_regs and area_after<area_before
+if not elim_all and not helps_hard{
+continue
+}
+}
+var new_insts:List[Int]=[]
+for pos in sched{
+new_insts.push(insts[pos])
+}
+var new_term=blk.term
+// Re-link re-linkable Put2u chains in the new scheduled order.
+for cid in 0..chain_base.len(){
+if not chain_ok[cid]{
+continue
+}
+var q:List[Int]=[]
+for pos in sched{
+if chain_id[pos]==cid{
+q.push(pos)
+}
+}
+var prev_list=chain_base[cid]
+for qi in 0..q.len(){
+let pv=insts[q[qi]]
+match out.values[pv].def{
+DInst(IBuiltin(nm,args))=>{
+let nargs=[prev_list,args[1],args[2],args[3]]
+out.values[pv].def=sir.ValueDef.DInst(sir.Inst.IBuiltin(nm,nargs))
+}
+_=>{}
+}
+prev_list=pv
+}
+let old_last_v=insts[chain_old_last[cid]]
+let new_last_v=prev_list
+if old_last_v!=new_last_v{
+for pos in sched{
+if chain_id[pos]==cid{
+continue
+}
+let v=insts[pos]
+match out.values[v].def{
+DInst(inst)=>{
+out.values[v].def=sir.ValueDef.DInst(sched_remap_inst(inst,old_last_v,new_last_v))
+}
+DParam(_,_)=>{}
+}
+}
+match new_term{
+some(t)=>new_term=some(sched_remap_term(t,old_last_v,new_last_v))
+none=>{}
+}
+}
+}
+out.blocks[b].insts=new_insts
+out.blocks[b].term=new_term
+}
+out
 }
