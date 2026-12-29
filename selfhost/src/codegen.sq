@@ -178,6 +178,9 @@ CoCallKeep(Int,List[Int],List[RtArg],Int,Int)
 CoSetFld(List[Int],Int,Int,Int,Int,Int,List[(Int,Int)])
 // `List.put2` that cannot be done in place (the list or the row is shared): the operands (list, row index, index, element), the result and the jump back.
 CoPut2(List[Int],Int,Int)
+// `put_field` of a struct that was shared when the field was taken: the struct, the field, the value, the result, the
+// store in place (the struct in rax) and the jump back.
+CoPutField(Int,Int,Int,Int,Int,Int)
 // One more reference to an object with a negative count (the register holding it, the jump back): an
 // atomic increment when the object is shared between threads, nothing when it is immortal.
 CoDup(Int,Int)
@@ -3006,12 +3009,19 @@ self.block(b,next)
 }
 self.a.arm_consts=[]
 // Out-of-line failure paths.
-let cold=self.cold
-self.cold=[]
 if not self.cold_traps.is_empty(){
 self.cold_traps=Map.new()
 }
-for k in cold{
+var cold:List[(Int,Cold)]=[]
+var done=0
+while done<cold.len()or not self.cold.is_empty(){
+// (a path can ask for another: the copy of a struct takes references to its fields)
+if not self.cold.is_empty(){
+cold+=self.cold
+self.cold=[]
+}
+let k=cold[done]
+done+=1
 self.a.bind(k.0)
 match self.cold_at.get(k.0){
 some(at)=>self.locate(at)
@@ -3067,6 +3077,22 @@ self.a.jmp(back)
 }
 CoSetFld(args,fk,n,result,drop,back,ents)=>self.setfld_slow(args,fk,n,result,drop,back,ents)
 CoPut2(args,result,back)=>self.put2_slow(args,result,back)
+CoPutField(x,i,y,result,fast,back)=>{
+let copy=self.a.new_label()
+let l=self.drop_label(self.f.ty(y))
+self.load(RCX,x)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),1)
+self.a.jcc(x64.CC_NE,copy)
+// The other references went in between: the field still holds its own.
+self.a.load(B64,RDI,x64.mem_base(RCX,8+8*i))
+self.a.call(l)
+self.load(RAX,x)
+self.a.jmp(fast)
+self.a.bind(copy)
+self.copy_with(x,i,y)
+self.store(result,RAX)
+self.a.jmp(back)
+}
 CoDup(r,back)=>{
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(r,0),runtime.IMMORTAL_MIN)
 self.a.jcc(x64.CC_GE,back)
@@ -6914,7 +6940,7 @@ false
 }
 // The `take_field`s, `put_field`s and `set_field`s whose struct is unique without a test: it was made
 // earlier in the block by a struct literal or a field update (either leaves a struct of one reference),
-// and nothing but field reads used it since.
+// and nothing but field reads used it since. A take only together with its put: alone (a wait came between) it leaves its mark.
 fn unique_updates(f:sir.Func,order:List[Int])->List[Bool]{
 var out:List[Bool]=[]
 for _v in 0..f.values.len(){
@@ -6922,6 +6948,7 @@ out.push(false)
 }
 for b in order{
 var fresh:List[Int]=[]
+var takes:List[(Int,Int)]=[]
 for v in f.blocks[b].insts{
 match f.values[v].def{
 DInst(i)=>{
@@ -6930,12 +6957,19 @@ var reader=false
 var made=false
 match i{
 ITakeField(x,_)=>{
-s=x
+if fresh.contains(x){
+takes.push((x,v))
+}
 reader=true
 }
 IPutField(x,_,_)=>{
 s=x
 made=true
+for t in takes{
+if t.0==x and fresh.contains(x){
+out.set(t.1,true)
+}
+}
 }
 ISetField(x,_,_)=>{
 s=x
@@ -8254,10 +8288,10 @@ none=>self.load_field(v,x,8+8*k)
 }
 }
 IVariantField(x,_,k)=>self.load_field(v,x,16+8*k)
-ITakeVariantField(x,_,k)=>self.take_field(v,x,16+8*k)
-ISetField(x,k,y)=>self.set_field(v,x,k,y,false)
-IPutField(x,k,y)=>self.set_field(v,x,k,y,true)
-ITakeField(x,k)=>self.take_field(v,x,8+8*k)
+ITakeVariantField(x,_,k)=>self.take_field(v,x,16+8*k,false)
+ISetField(x,k,y)=>self.set_field(v,x,k,y)
+IPutField(x,k,y)=>self.put_field(v,x,k,y)
+ITakeField(x,k)=>self.take_field(v,x,8+8*k,true)
 IClosure(fid,caps)=>{
 let th=self.thunk(fid,caps.len())
 self.alloc_obj(24+8*caps.len())
@@ -8373,23 +8407,64 @@ self.store_field(8+8*k,xs[k])
 }
 self.store(v,RAX)
 }
-// `Field` that leaves the reference in the struct when it is unique (see `Inst::TakeField`).
-fn take_field(mut self,v:Int,obj:Int,off:Int){
+// A field load that takes the reference over when the object is unique, else one of its own. With `mark` (`ITakeField`), a unique struct
+// holds a static object in the field from then on (`sir.TAKEN`): it is how `put_field` knows the answer, however many references the struct has by
+// then, and it keeps the struct whole for whoever releases or shares it in between (the frame of a function that waits and is cancelled).
+fn take_field(mut self,v:Int,obj:Int,off:Int,mark:Bool){
 self.load(RCX,obj)
 self.a.load(B64,RAX,x64.mem_base(RCX,off))
 if self.is_heap(self.f.ty(v))and not self.unique[v]{
 let unique=self.a.new_label()
+let done=self.a.new_label()
 self.a.load(B64,RDX,x64.mem_base(RCX,0))
 self.a.alu_ri(x64.ALU_CMP,B64,RDX,1)
 self.a.jcc(x64.CC_E,unique)
 self.dup_inline(RAX)
+if mark{
+self.a.jmp(done)
+}
 self.a.bind(unique)
+if mark{
+let l=self.unit_variant(sir.TAKEN)
+self.a.lea(RDX,x64.Mem.MLabel(l))
+self.a.store(B64,x64.mem_base(RCX,off),RDX)
+}
+self.a.bind(done)
 }
 self.store(v,RAX)
 }
-// Copy-on-write field update: in place when the object is unique, else on a copy. `steal`: the
-// old field was taken by `take_field`, so a unique struct does not release it.
-fn set_field(mut self,v:Int,x:Int,i:Int,y:Int,steal:Bool){
+// The store that gives back what `take_field` took: in place when the take found the struct unique, else an ordinary `set_field`, which looks
+// at the count of now and at the reference the field still holds.
+// (A struct that lacks a field has one reference, that of the function it is in: nobody else can take another or share it, since the frames of
+// functions that wait are kept in words that `share_T` does not walk.)
+fn put_field(mut self,v:Int,x:Int,i:Int,y:Int){
+let off=8+8*i
+if self.unique[v]or not self.is_heap(self.f.ty(y)){
+if not self.unique[v]{
+self.set_field(v,x,i,y)
+return
+}
+self.load(RAX,x)
+self.store_field(off,y)
+self.store(v,RAX)
+return
+}
+let slow=self.a.new_label()
+let fast=self.a.new_label()
+let back=self.a.new_label()
+let l=self.unit_variant(sir.TAKEN)
+self.load(RAX,x)
+self.a.lea(RCX,x64.Mem.MLabel(l))
+self.a.alu_rm(x64.ALU_CMP,B64,RCX,x64.mem_base(RAX,off))
+self.a.jcc(x64.CC_NE,slow)
+self.later(slow,Cold.CoPutField(x,i,y,v,fast,back))
+self.a.bind(fast)
+self.store_field(off,y)
+self.store(v,RAX)
+self.a.bind(back)
+}
+// Copy-on-write field update: in place when the object is unique, else on a copy.
+fn set_field(mut self,v:Int,x:Int,i:Int,y:Int){
 let fields=field_types(self.cx,self.f.ty(x))
 let off=8+8*i
 let copy=self.a.new_label()
@@ -8402,7 +8477,7 @@ self.a.alu_ri(x64.ALU_CMP,B64,RAX,1)
 self.a.jcc(x64.CC_NE,copy)
 }
 // Unique: release the old field, store the new one.
-if i<fields.len()and self.is_heap(fields[i])and not steal{
+if i<fields.len()and self.is_heap(fields[i]){
 let l=self.drop_label(fields[i])
 self.a.load(B64,RDI,x64.mem_base(RCX,off))
 self.a.call(l)
@@ -8414,8 +8489,15 @@ self.store(v,RAX)
 return
 }
 self.a.jmp(done)
-// Shared: copy, with new references to the fields that are kept.
 self.a.bind(copy)
+self.copy_with(x,i,y)
+self.a.bind(done)
+self.store(v,RAX)
+}
+// rax = a copy of the shared struct `x` with `y` in the field `i`, and new references to the fields that are kept.
+fn copy_with(mut self,x:Int,i:Int,y:Int){
+let fields=field_types(self.cx,self.f.ty(x))
+let done=self.a.new_label()
 self.alloc_obj(8+8*fields.len())
 for k in 0..fields.len(){
 let o=8+8*k
@@ -8451,7 +8533,6 @@ self.a.call(l)
 self.a.pop(RAX)
 self.a.pop(RAX)
 self.a.bind(done)
-self.store(v,RAX)
 }
 }
 // Trailing runtime-call arguments that are not SIR values.

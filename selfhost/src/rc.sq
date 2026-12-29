@@ -425,7 +425,7 @@ for i in 0..out.len(){
 var f=out[i]
 out[i]=sir.new_func("",[],types.Ty.TUnit,[])
 split_edges(mut f)
-take_fields(mut f,cx,borrowed)
+take_fields(mut f,borrowed)
 insert_func(mut f,cx,borrowed)
 out[i]=f
 }
@@ -436,67 +436,29 @@ out
 // (`s.items.push(v)`, or a call that takes it as a `mut` or `own` argument: `s.asm.emit(b)`), and turn them into `take_field`/`put_field`, which update a unique
 // struct's field in place instead of copying a field that looks shared only because the
 // struct still points at it.
-// Whether a value of type `t` can hold neither a closure nor (a part of) a struct of the ADT `avoid`:
-// so a function returning it cannot have kept a reference to that struct.
-fn plain_data(cx:tyctx.Cx,t:types.Ty,avoid:Opt[Int],mut seen:List[Int])->Bool{
-match t{
-TTuple(ts)=>return all_plain(cx,ts,avoid,mut seen)
-TBuiltin(_,ts)=>return all_plain(cx,ts,avoid,mut seen)
-TAdt(id,ts)=>{
-if avoid==some(id){
-return false
-}
-if not all_plain(cx,ts,avoid,mut seen){
-return false
-}
-if seen.contains(id){
-return true
-}
-seen.push(id)
-match cx.adts[id].kind{
-StructKind(fs)=>{
-for fd in fs{
-if not plain_data(cx,fd.ty,avoid,mut seen){
-return false
-}
-}
-}
-EnumKind(vs)=>{
-for v in vs{
-for fd in v.fields{
-if not plain_data(cx,fd.ty,avoid,mut seen){
-return false
-}
-}
-}
-}
-}
-return true
-}
-TFn(_,_,_)=>return false
-TDyn(_)=>return false
-TVar(_)=>return false
-TError=>return false
-_=>return true
-}
-}
-fn all_plain(cx:tyctx.Cx,ts:List[types.Ty],avoid:Opt[Int],mut seen:List[Int])->Bool{
-for x in ts{
-if not plain_data(cx,x,avoid,mut seen){
-return false
-}
-}
-true
-}
+// The take stands right before the instruction that uses the field up, wherever the field was read: what comes earlier (the other arguments,
+// `s.items.push(size(s))`) sees the whole struct and may keep a reference to it, which the take then finds. Between the take and the put the
+// struct lacks the field, so only its other fields are read there. The instruction in between can still end the last other reference to the
+// struct, or wait: the take leaves its answer in the field (`codegen.take_field`), and the put goes by that.
 // A store through a chain of fields (`self.image.px[i]=x`) is a pair for each level, the inner one first: the
 // pass runs until no pair is left to turn, and a field that an inner pair has taken counts as consumed.
-fn take_fields(mut f:sir.Func,cx:tyctx.Cx,borrowed:List[List[Bool]]){
+fn take_fields(mut f:sir.Func,borrowed:List[List[Bool]]){
 var more=true
 while more{
-more=take_fields_pass(mut f,cx,borrowed)
+more=take_fields_pass(mut f,borrowed)
 }
 }
-fn take_fields_pass(mut f:sir.Func,cx:tyctx.Cx,borrowed:List[List[Bool]])->Bool{
+// A pair to turn: the value of the field, the store, the struct, the field's index, and the instruction the take goes before.
+struct Pair{
+take:Int
+put:Int
+s:Int
+i:Int
+user:Int
+// The reads of fields of the field before `user` (`s.a.n += 1`): they read the struct as it is.
+reads:List[Int]
+}
+fn take_fields_pass(mut f:sir.Func,borrowed:List[List[Bool]])->Bool{
 let nb=f.blocks.len()
 let max=1000000000
 // Where each value is defined, and every use of it as (block, position; `max` for the terminator).
@@ -539,9 +501,12 @@ if i<f.borrowed.len()and f.borrowed[i]{
 let _p=entry_borrowed.insert(ep[i])
 }
 }
-var rewrites:List[(Int,Int,Int,Int)]=[]
+var turned=false
 for b in 0..nb{
 let insts=f.blocks[b].insts
+var pairs:List[Pair]=[]
+// The stores of this block that are pairs, turned now or later: a pair around one of them waits for a later pass.
+var inner:Set[Int]=Set.new()
 for p in 0..insts.len(){
 let put=insts[p]
 var s=0
@@ -574,101 +539,50 @@ if q<0{
 continue
 }
 let take=insts[q]
-// Between the two, nothing else touches the struct, except observers: reads of its other
-// fields and calls that only borrow it and return plain data (the arguments of
-// `s.asm.emit(s.frame, s.mem(i))`). Those cannot keep a reference to the struct.
-let all=uses.get(s).unwrap_or([])
-var s_adt:Opt[Int]=none
-match f.values[s].ty{
-TAdt(id,_)=>s_adt=some(id)
-_=>{}
-}
-var busy=false
-for u in all{
-if u.0==b and u.1>q and u.1<p{
-var observer=false
-let v=insts[u.1]
-match inst_of(f,v){
-some(IField(s2,j))=>{
-observer=s2==s and j!=i
-}
-some(ICall(fid,args))=>{
-let modes=borrowed[fid]
-var all_borrowed=true
-for j in 0..args.len(){
-if j<modes.len()and not modes[j]{
-all_borrowed=false
-}
-}
-if all_borrowed{
-var seen:List[Int]=[]
-observer=plain_data(cx,f.values[v].ty,s_adt,mut seen)
-}
-}
-_=>{}
-}
-if not observer{
-busy=true
-}
-}
-}
-if busy{
+let taken=uses.get(take).unwrap_or([])
+if taken.is_empty()or not taken.all(|u|u.0==b and u.1>q and u.1<p){
 continue
 }
-// The taken field is used once: consumed by an update between the two.
-var taken=uses.get(take).unwrap_or([])
-var nested=false
-if taken.len()==2 and taken[0].0==b and taken[1].0==b and taken[0].1>q and taken[1].1<p and taken[0].1<taken[1].1{
-// The field is a struct whose own field an inner pair took out and puts back: the whole is updated in place.
-match inst_of(f,insts[taken[0].1]){
-some(ITakeField(t1,j1))=>{
-match inst_of(f,insts[taken[1].1]){
-some(IPutField(t2,j2,_))=>nested=t1==take and t2==take and j1==j2
-_=>{}
-}
-}
-_=>{}
-}
-}
-if taken.len()>1 and not nested{
-// Reads of fields of the taken struct, then the change that consumes it (`s.a.n += 1`): the reads see the struct as it is, nothing else changes it.
-var rest:List[(Int,Int)]=[]
+// Reads of fields of the field, then the one instruction that uses it up, or the take and the put of an inner pair.
+var reads:List[Int]=[]
+var rest:List[Int]=[]
 for u in taken{
+let v=insts[u.1]
 var is_read=false
-if u.0==b and u.1>q and u.1<p{
-match inst_of(f,insts[u.1]){
-some(IField(s3,_))=>is_read=s3==take
+match inst_of(f,v){
+some(IField(_,_))=>is_read=rest.is_empty()
 _=>{}
 }
-}
-if not is_read{
-rest.push(u)
-}
-}
-if rest.len()==1 and rest[0].0==b and rest[0].1>q and rest[0].1<p and taken.all(|u|u.0==b and u.1>q and u.1<p){
-match inst_of(f,insts[rest[0].1]){
-some(ISetField(t0,_,_))=>{
-if t0==take and taken.all(|u|u.1<=rest[0].1){
-taken=rest
+if is_read{
+reads.push(v)
+}else{
+rest.push(u.1)
 }
 }
-_=>{}
-}
-}
-}
-if taken.len()!=1 and not nested{
+if rest.is_empty(){
 continue
 }
-let tb=taken[0].0
-let tk=taken[0].1
-var consumed=nested
-if not nested and tb==b and tk>q and tk<p{
+let tk=rest[0]
+var consumed=false
 match inst_of(f,insts[tk]){
-some(IBuiltin(n,args))=>{
-consumed=args.first()==some(take)and builtin_consumes(n,0)
-}
+some(IBuiltin(n,args))=>consumed=rest.len()==1 and args.first()==some(take)and builtin_consumes(n,0)
 // A change of a field of the taken struct (`s.a.b = x`): in place when nothing else holds it, else the copy `set_field` makes.
-some(ISetField(t0,_,y))=>consumed=t0==take and y!=take
+some(ISetField(t0,_,y))=>consumed=rest.len()==1 and t0==take and y!=take
+// The field is a struct whose own field an inner pair took out and puts back: the whole is updated in place.
+some(ITakeField(_,j1))=>{
+match inst_of(f,insts[rest[rest.len()-1]]){
+some(IPutField(t2,j2,y))=>{
+consumed=t2==take and j1==j2 and y!=take
+for k in 1..rest.len()-1{
+match inst_of(f,insts[rest[k]]){
+some(IField(_,_))=>{}
+_=>consumed=false
+}
+}
+}
+_=>{}
+}
+}
 // A user function that takes the field over (a `mut` or `own` parameter), exactly once.
 some(ICall(fid,args))=>{
 let modes=borrowed[fid]
@@ -682,12 +596,29 @@ owned=true
 }
 }
 }
-consumed=times==1 and owned
+consumed=rest.len()==1 and times==1 and owned
 }
 _=>{}
 }
-}
 if not consumed{
+continue
+}
+// From the take on, the struct is only asked for its other fields.
+let all=uses.get(s).unwrap_or([])
+var busy=false
+for u in all{
+if u.0==b and u.1>=tk and u.1<p{
+match inst_of(f,insts[u.1]){
+some(IField(_,j))=>{
+if j==i{
+busy=true
+}
+}
+_=>busy=true
+}
+}
+}
+if busy{
 continue
 }
 // The struct is dead after the second: not used later in the block, and not
@@ -728,19 +659,60 @@ none=>{}
 if live{
 continue
 }
-rewrites.push((take,put,s,i))
+let _i=inner.insert(put)
+if not inner.contains(insts[tk]){
+pairs.push(Pair{take:take,put:put,s:s,i:i,user:insts[tk],reads:reads})
 }
 }
-for r in rewrites{
-match inst_of(f,r.1){
-some(ISetField(_,_,y))=>{
-f.values[r.0].def=sir.ValueDef.DInst(sir.Inst.ITakeField(r.2,r.3))
-f.values[r.1].def=sir.ValueDef.DInst(sir.Inst.IPutField(r.2,r.3,y))
+if pairs.is_empty(){
+continue
 }
+turned=true
+// The takes to place, by the instruction each stands before.
+var before:Map[Int,List[Int]]=Map.new()
+var moved:Set[Int]=Set.new()
+var kept:Map[Int,Int]=Map.new()
+for r in pairs{
+if r.reads.is_empty(){
+let _m=moved.insert(r.take)
+}else{
+// The reads keep a load of their own, where it was.
+let w=f_push(mut f,sir.Inst.IField(r.s,r.i),f.values[r.take].ty)
+f.values[w].at=f.values[r.take].at
+for x in r.reads{
+match inst_of(f,x){
+some(IField(_,k))=>f.values[x].def=sir.ValueDef.DInst(sir.Inst.IField(w,k))
 _=>{}
 }
 }
-not rewrites.is_empty()
+let _k=kept.insert(r.take,w)
+}
+f.values[r.take].def=sir.ValueDef.DInst(sir.Inst.ITakeField(r.s,r.i))
+match inst_of(f,r.put){
+some(ISetField(_,_,y))=>f.values[r.put].def=sir.ValueDef.DInst(sir.Inst.IPutField(r.s,r.i,y))
+_=>{}
+}
+var l=before.get(r.user).unwrap_or([])
+l.push(r.take)
+let _b=before.insert(r.user,l)
+}
+var out:List[Int]=[]
+for v in insts{
+for t in before.get(v).unwrap_or([]){
+out.push(t)
+}
+match kept.get(v){
+some(w)=>out.push(w)
+none=>{
+if not moved.contains(v){
+out.push(v)
+}
+}
+}
+}
+f.blocks[b].insts=out
+}
+turned
 }
 // Split critical edges and move branch arguments onto trampoline blocks, so that every edge
 // into a block with several predecessors comes from a block with a single successor, and
