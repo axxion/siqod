@@ -53,46 +53,59 @@ _=>false
 none=>false
 }
 }
-pub fn analyze(funcs:List[sir.Func])->Analysis{
-var a=Analysis{suspends:[false]*funcs.len(),shapes:[]}
-loop{
-var changed=false
-for i in 0..funcs.len(){
-if not a.suspends[i]{
-let f=funcs[i]
-var found=false
+// What `analyze` asks of a function in every round: whether it waits itself, the functions it calls, the shapes of the closures it calls, and each closure it makes
+// with the shape of its type, in the order of the code.
+struct Asked{
+waits:Bool
+calls:List[Int]
+indirect:List[Shape]
+makes:List[(Int,Shape)]
+}
+fn asked(f:sir.Func)->Asked{
+var a=Asked{waits:false,calls:[],indirect:[],makes:[]}
 for b in f.blocks{
 for v in b.insts{
-if not found and is_point(f,v,a){
-found=true
+match f.values[v].def{
+DInst(ICall(g,_))=>a.calls.push(g)
+DInst(ICallIndirect(c,_))=>{
+match shape(f.values[c].ty){
+some(s)=>a.indirect.push(s)
+none=>{}
+}
+}
+DInst(IClosure(g,_))=>{
+match shape(f.values[v].ty){
+some(s)=>a.makes.push((g,s))
+none=>{}
+}
+}
+DInst(i)=>{
+if waits(i){
+a.waits=true
+}
+}
+DParam(_,_)=>{}
 }
 }
 }
-if found{
+a
+}
+pub fn analyze(funcs:List[sir.Func])->Analysis{
+var a=Analysis{suspends:[false]*funcs.len(),shapes:[]}
+let ask=funcs.map(|f|asked(f))
+loop{
+var changed=false
+for i in 0..ask.len(){
+if not a.suspends[i]and(ask[i].waits or ask[i].calls.any(|g|a.suspends[g])or ask[i].indirect.any(|s|a.shapes.contains(s))){
 a.suspends[i]=true
 changed=true
 }
 }
-}
-for f in funcs{
-for b in f.blocks{
-for v in b.insts{
-match inst_of(f,v){
-some(IClosure(g,_))=>{
-if a.suspends[g]{
-match shape(f.values[v].ty){
-some(s)=>{
-if not a.shapes.contains(s){
-a.shapes.push(s)
+for q in ask{
+for m in q.makes{
+if a.suspends[m.0]and not a.shapes.contains(m.1){
+a.shapes.push(m.1)
 changed=true
-}
-}
-none=>{}
-}
-}
-}
-_=>{}
-}
 }
 }
 }
@@ -663,15 +676,29 @@ var frames_built=false
 let per_thread=has_builtin(funcs,"task.sys_unwind_mark")
 // The program can cancel tasks: frames get a way to release what they hold.
 var cancelling=false
-for f in funcs{
-for b in f.blocks{
+// The functions with a marker, and those that make a closure or a frame: the others are left as they are.
+var marked=[false]*n
+var makes=[false]*n
+for i in 0..n{
+for x in funcs[i].values{
+match x.def{
+DInst(IBuiltin(name,_))=>{
+if is_marker(name){
+marked[i]=true
+}
+}
+_=>{}
+}
+}
+for b in funcs[i].blocks{
 for v in b.insts{
-match inst_of(f,v){
-some(IBuiltin(name,_))=>{
+match funcs[i].values[v].def{
+DInst(IClosure(_,_))=>makes[i]=true
+DInst(IBuiltin(name,_))=>{
 if name=="task.sys_frame"{
 frames_built=true
-}
-if name=="task.sys_set_cancel_flag"{
+makes[i]=true
+}else if name=="task.sys_set_cancel_flag"{
 cancelling=true
 }
 }
@@ -681,8 +708,10 @@ _=>{}
 }
 }
 if not a.suspends.any(|s|s)and not frames_built{
-for i in 0..funcs.len(){
+for i in 0..n{
+if marked[i]{
 scrub(mut funcs[i])
+}
 }
 return(funcs,cx,main,tests)
 }
@@ -785,7 +814,7 @@ next_id+=1
 }
 }
 for i in 0..n{
-if not a.suspends[i]{
+if marked[i]and not a.suspends[i]{
 var f=funcs[i]
 funcs[i]=sir.new_func("",[],types.Ty.TUnit,[])
 for b in 0..f.blocks.len(){
@@ -835,6 +864,9 @@ cancel_info.push(info)
 }
 // Closures of frame shapes start frames; the body of a task is a frame.
 for i in 0..n{
+if not makes[i]and not a.suspends[i]{
+continue
+}
 var f=funcs[i]
 funcs[i]=sir.new_func("",[],types.Ty.TUnit,[])
 rewrite_closures(mut f,a,start,task_lazies)
@@ -879,19 +911,24 @@ funcs.push(cancel_fn(ty,i,i,cancel_info[i],cancel_fns,funcs[i].name,funcs[i].pos
 }
 }
 for i in 0..funcs.len(){
+if i>=n or marked[i]or a.suspends[i]{
 scrub(mut funcs[i])
+}
 if per_thread{
 thread_flags(mut funcs[i])
 }
 }
 (funcs,cx,main,tests)
 }
+fn is_marker(name:Str)->Bool{
+name=="task.sys_unwind_mark"or name=="task.sys_unwind_end"or name=="task.sys_seg_begin"or name=="task.sys_abandoned"
+}
 // No marker outlives this pass, placed in a block or not (the backends look at every value).
 fn scrub(mut f:sir.Func){
 for v in 0..f.values.len(){
 match inst_of(f,v){
 some(IBuiltin(n,_))=>{
-if n=="task.sys_unwind_mark"or n=="task.sys_unwind_end"or n=="task.sys_seg_begin"or n=="task.sys_abandoned"{
+if is_marker(n){
 f.values[v].def=sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit))
 }
 }
@@ -943,6 +980,9 @@ out
 }
 // The first suspension point with a vector alive across it, and those vectors.
 fn vector_across(f:sir.Func,a:Analysis)->Opt[((Int,Int),List[Int])]{
+if not f.values.any(|x|types.vector_lane(x.ty).is_some()){
+return none
+}
 var at:List[(Int,Int)]=[]
 for b in 0..f.blocks.len(){
 let insts=f.blocks[b].insts
