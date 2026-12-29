@@ -1,0 +1,1315 @@
+// `siq selfcheck-opt part K` for the parts after the rules (`optcheck.sq`): the passes that need a whole function, see `docs/verification.md`.
+// Small functions of SIR with loops are drawn (`Gen`: a family for each pass, the shape it looks for and the shapes next to it that it must
+// leave alone), and
+//   - each pass is run on them, one after the other in the order of the pipeline with some left out, and what the function gives for a few
+//     inputs from the edges of the types is compared with what it gave before any pass: the value, or the trap with its message and place;
+//   - what `ranges.facts` says of an instruction is compared with what happens there.
+// The interpreter tests the bounds of the operations without tests as well (`index_unchecked`), so a trap at one of these is a failure of its own.
+// It copies lists, so it does not see a list changed in place that something else still holds. Nothing in this file is used by an ordinary compilation.
+use pkg.sir
+use pkg.types
+use pkg.tyctx
+use pkg.opt
+use pkg.interp
+use pkg.ranges
+use pkg.verify
+const MAXI=9223372036854775807
+const MINI=-9223372036854775807-1
+// Steps of the function as drawn, and of the function after a pass.
+const FUEL=4000
+const FUEL_AFTER=20000
+// The variables of a drawn function; those before `S` are its parameters.
+const N=0
+const M=1
+const XS=2
+const YS=3
+const G=4
+const FS=5
+const HS=6
+const W=7
+const U=8
+const A=9
+const PS=10
+const S=11
+const T=12
+const I=13
+const J=14
+const B=15
+// The comparison of a header, kept for after the loop.
+const KEPT=16
+const NVAR=17
+enum Ex{
+K(Int)
+V(Int)
+Len(Int)
+At(Int,Ex)
+Row(Ex,Ex)
+// A field of an element of the list of structs.
+Fld(Ex,Int)
+Op(sir.SBin,Ex,Ex)
+// The narrow variable or the `U64` as an `Int`.
+Wide(Int)
+}
+struct Cmp{
+op:sir.SBin
+a:Ex
+b:Ex
+}
+struct Lp{
+i:Int
+start:Ex
+c:Cmp
+// The comparison is made before the loop as far as its second operand goes.
+early:Bool
+step:Int
+// The counter is changed before the body.
+first:Bool
+// `step + i` for `i + step`.
+turned:Bool
+body:List[St]
+// After the loop the comparison of the header is used again.
+again:Bool
+// The parameters of the header in the other order.
+back:Bool
+}
+enum St{
+Let(Int,Ex)
+Set(Int,Ex,Ex)
+// `g[r][k] = e`; the index of the element is made after the row was read (a store through a `mut` row), or before.
+Put(Ex,Ex,Ex,Bool)
+SetFld(Ex,Int,Ex)
+// `ps[i] = ps[j]` with one field changed.
+Move(Ex,Ex,Int,Ex)
+FSet(Int,Ex,Int,Ex,Int,Ex,sir.SBin)
+Push(Int,Ex)
+Swap(Int,Int)
+If(Cmp,List[St],List[St])
+// `if c and d` (or `or`, when the flag is set): a block that branches on its parameter.
+Both(Cmp,Cmp,Bool,List[St],List[St])
+Loop(Lp)
+Next
+Stop
+}
+fn int64()->types.Ty{
+types.Ty.TInt(types.IntTy.I64)
+}
+fn list_of(t:types.Ty)->types.Ty{
+types.Ty.TBuiltin(types.BuiltinTy.List,[t])
+}
+fn float()->types.Ty{
+types.Ty.TFloat(types.FloatTy.F64)
+}
+// The struct of two numbers that `context` declares.
+fn pair()->types.Ty{
+types.Ty.TAdt(2,[])
+}
+fn context()->tyctx.Cx{
+var cx=tyctx.new_cx()
+let field=|n:Str|types.FieldDef{name:n,ty:int64(),public:false}
+cx.adts.push(types.AdtDef{name:"P",generics:[],kind:types.AdtKind.StructKind([field("a"),field("b")]),item:none,public:false,c_layout:none,by_name:Map.new()})
+cx
+}
+fn ends(t:types.IntTy)->(Int,Int){
+match t{
+I8=>(-128,127)
+I16=>(-32768,32767)
+I32=>(-2147483648,2147483647)
+I64=>(MINI,MAXI)
+U8=>(0,255)
+U16=>(0,65535)
+U32=>(0,4294967295)
+U64=>(0,MAXI)
+}
+}
+// ------------------------------------------------------------------------------ from statements to SIR
+// Where a loop goes on and where it ends: its header, the block after it, the variables they take.
+struct Around{
+head:Int
+exit:Int
+vars:List[Int]
+i:Int
+step:Int
+turned:Bool
+first:Bool
+}
+struct Build{
+f:sir.Func
+b:Int
+env:List[Int]
+wt:types.IntTy
+loops:List[Around]
+}
+fn assigned(body:List[St],mut out:List[Int]){
+for s in body{
+var vs:List[Int]=[]
+match s{
+Let(v,_)=>vs=[v]
+Set(v,_,_)=>vs=[v]
+Put(_,_,_,_)=>vs=[G]
+SetFld(_,_,_)=>vs=[PS]
+Move(_,_,_,_)=>vs=[PS]
+FSet(v,_,_,_,_,_,_)=>vs=[v]
+Push(v,_)=>vs=[v]
+Swap(a,b)=>vs=[a,b]
+If(_,x,y)|Both(_,_,_,x,y)=>{
+assigned(x,mut out)
+assigned(y,mut out)
+}
+Loop(l)=>{
+vs=if l.again{[l.i,T,KEPT]}else{[l.i]}
+assigned(l.body,mut out)
+}
+Next|Stop=>{}
+}
+for v in vs{
+if not out.contains(v){
+out.push(v)
+}
+}
+}
+}
+fn has_stop(body:List[St])->Bool{
+body.any(|s|match s{
+Stop=>true
+If(_,x,y)|Both(_,_,_,x,y)=>has_stop(x)or has_stop(y)
+_=>false
+})
+}
+impl Build{
+fn var_int(self,v:Int)->types.IntTy{
+if v==W{self.wt}else if v==U{types.IntTy.U64}else{types.IntTy.I64}
+}
+fn int_of(self,e:Ex)->types.IntTy{
+match e{
+V(v)=>self.var_int(v)
+Op(_,a,b)=>{
+match a{
+K(_)=>self.int_of(b)
+_=>self.int_of(a)
+}
+}
+_=>types.IntTy.I64
+}
+}
+// Each instruction has a place of its own, so that two traps with one message differ.
+fn put(mut self,inst:sir.Inst,t:types.Ty)->Int{
+self.f.pos=self.f.values.len()+1
+self.f.push(self.b,inst,t)
+}
+fn ex(mut self,e:Ex,t:types.IntTy)->Int{
+match e{
+K(k)=>self.put(sir.Inst.IConst(sir.Const.KInt(k)),types.Ty.TInt(t))
+V(v)=>self.env[v]
+Len(v)=>self.put(sir.Inst.IBuiltin("List.len",[self.env[v]]),int64())
+At(v,i)=>{
+let x=self.ex(i,types.IntTy.I64)
+self.put(sir.Inst.IBuiltin("index",[self.env[v],x]),int64())
+}
+Row(r,k)=>{
+let x=self.ex(r,types.IntTy.I64)
+let row=self.put(sir.Inst.IBuiltin("index",[self.env[G],x]),list_of(int64()))
+let y=self.ex(k,types.IntTy.I64)
+self.put(sir.Inst.IBuiltin("index",[row,y]),int64())
+}
+Fld(i,k)=>{
+let x=self.ex(i,types.IntTy.I64)
+let e=self.put(sir.Inst.IBuiltin("index",[self.env[PS],x]),pair())
+self.put(sir.Inst.IField(e,k),int64())
+}
+Op(op,a,b)=>{
+let x=self.ex(a,t)
+let y=self.ex(b,t)
+self.put(sir.Inst.IBin(op,x,y),types.Ty.TInt(t))
+}
+Wide(v)=>self.put(sir.Inst.IBuiltin("{types.int_name(self.var_int(v))}.to",[self.env[v]]),int64())
+}
+}
+fn cond(mut self,c:Cmp)->Int{
+let t=match c.a{
+K(_)=>self.int_of(c.b)
+_=>self.int_of(c.a)
+}
+let x=self.ex(c.a,t)
+let y=self.ex(c.b,t)
+self.put(sir.Inst.IBin(c.op,x,y),types.Ty.TBool)
+}
+fn args(self,vars:List[Int])->List[Int]{
+vars.map(|v|self.env[v])
+}
+// The parameters of a new block, one for each variable of `vars`, which they are from there on.
+fn enter(mut self,b:Int,vars:List[Int]){
+self.b=b
+for v in vars{
+let t=self.f.ty(self.env[v])
+self.f.pos=0
+self.env[v]=self.f.add_param(b,t)
+}
+}
+fn end(mut self,t:sir.Term){
+self.f.blocks[self.b].term=some(t)
+}
+fn count(mut self,a:Around){
+let k=self.put(sir.Inst.IConst(sir.Const.KInt(a.step)),int64())
+let i=self.env[a.i]
+self.env[a.i]=self.put(sir.Inst.IBin(sir.SBin.Add,if a.turned{k}else{i},if a.turned{i}else{k}),int64())
+}
+// The statements; whether the end is reached.
+fn all(mut self,body:List[St])->Bool{
+for s in body{
+if not self.one(s){
+return false
+}
+}
+true
+}
+// The two ways of a branch on `k` and what comes after them; whether that is reached.
+fn split(mut self,k:Int,x:List[St],y:List[St])->Bool{
+var vars:List[Int]=[]
+assigned(x,mut vars)
+assigned(y,mut vars)
+let bt=self.f.new_block()
+let be=self.f.new_block()
+let join=self.f.new_block()
+self.end(sir.Term.TBranch(k,bt,[],be,[]))
+let before=self.env
+var reached=false
+self.b=bt
+if self.all(x){
+reached=true
+self.end(sir.Term.TJump(join,self.args(vars)))
+}
+self.env=before
+self.b=be
+if self.all(y){
+reached=true
+self.end(sir.Term.TJump(join,self.args(vars)))
+}
+if not reached{
+self.f.blocks[join].term=some(sir.Term.TUnreachable)
+return false
+}
+self.enter(join,vars)
+true
+}
+fn one(mut self,s:St)->Bool{
+match s{
+Let(v,e)=>{
+let t=self.var_int(v)
+self.env[v]=self.ex(e,t)
+}
+Set(v,i,e)=>{
+let x=self.ex(i,types.IntTy.I64)
+let y=self.ex(e,types.IntTy.I64)
+let l=self.env[v]
+self.env[v]=self.put(sir.Inst.IBuiltin("List.set",[l,x,y]),self.f.ty(l))
+}
+Put(r,k,e,late)=>{
+// `g[r][k] = e`, as `lower.sq` writes it.
+let y=self.ex(e,types.IntTy.I64)
+var z=-1
+if not late{
+z=self.ex(k,types.IntTy.I64)
+}
+let x=self.ex(r,types.IntTy.I64)
+let g=self.env[G]
+let row=self.put(sir.Inst.IBuiltin("index",[g,x]),list_of(int64()))
+let place=self.f.values[row].at
+let none_=self.put(sir.Inst.IBuiltin("list",[]),list_of(int64()))
+let g2=self.put(sir.Inst.IBuiltin("List.set",[g,x,none_]),self.f.ty(g))
+if late{
+z=self.ex(k,types.IntTy.I64)
+}
+let row2=self.put(sir.Inst.IBuiltin("List.set",[row,z,y]),list_of(int64()))
+let g3=self.put(sir.Inst.IBuiltin("List.set",[g2,x,row2]),self.f.ty(g))
+self.env[G]=g3
+// (One assignment of the program is one place.)
+for v in[g2,row2,g3]{
+self.f.values[v].at=place
+}
+}
+SetFld(i,k,e)=>{
+let y=self.ex(e,types.IntTy.I64)
+let x=self.ex(i,types.IntTy.I64)
+let l=self.env[PS]
+let old=self.put(sir.Inst.IBuiltin("index",[l,x]),pair())
+let made=self.put(sir.Inst.ISetField(old,k,y),pair())
+let l2=self.put(sir.Inst.IBuiltin("List.set",[l,x,made]),self.f.ty(l))
+self.f.values[l2].at=self.f.values[old].at
+self.env[PS]=l2
+}
+Move(i,j,k,e)=>{
+let y=self.ex(e,types.IntTy.I64)
+let z=self.ex(i,types.IntTy.I64)
+let x=self.ex(j,types.IntTy.I64)
+let l=self.env[PS]
+let old=self.put(sir.Inst.IBuiltin("index",[l,x]),pair())
+let made=self.put(sir.Inst.ISetField(old,k,y),pair())
+self.env[PS]=self.put(sir.Inst.IBuiltin("List.set",[l,z,made]),self.f.ty(l))
+}
+FSet(v,i,p,j,q,k,op)=>{
+let a=self.env[A]
+let x=self.ex(j,types.IntTy.I64)
+let l=self.put(sir.Inst.IBuiltin("index",[self.env[p],x]),float())
+let m=self.put(sir.Inst.IBin(sir.SBin.Mul,a,l),float())
+let y=self.ex(k,types.IntTy.I64)
+let r=self.put(sir.Inst.IBuiltin("index",[self.env[q],y]),float())
+let e=self.put(sir.Inst.IBin(op,m,r),float())
+let z=self.ex(i,types.IntTy.I64)
+let o=self.env[v]
+self.env[v]=self.put(sir.Inst.IBuiltin("List.set",[o,z,e]),self.f.ty(o))
+}
+Push(v,e)=>{
+let y=self.ex(e,types.IntTy.I64)
+let l=self.env[v]
+self.env[v]=self.put(sir.Inst.IBuiltin("List.push",[l,y]),self.f.ty(l))
+}
+Swap(a,b)=>{
+let x=self.env[a]
+self.env[a]=self.env[b]
+self.env[b]=x
+}
+If(c,x,y)=>{
+let k=self.cond(c)
+if not self.split(k,x,y){
+return false
+}
+}
+Both(c,d,either,x,y)=>{
+let known=self.put(sir.Inst.IConst(sir.Const.KBool(either)),types.Ty.TBool)
+let k=self.cond(c)
+let next=self.f.new_block()
+let join=self.f.new_block()
+self.end(if either{sir.Term.TBranch(k,join,[known],next,[])}else{sir.Term.TBranch(k,next,[],join,[known])})
+self.b=next
+let k2=self.cond(d)
+self.end(sir.Term.TJump(join,[k2]))
+self.b=join
+self.f.pos=0
+let p=self.f.add_param(join,types.Ty.TBool)
+if not self.split(p,x,y){
+return false
+}
+}
+Loop(l)=>{
+self.env[l.i]=self.ex(l.start,types.IntTy.I64)
+var c=l.c
+var early=-1
+if l.early{
+early=self.ex(c.b,types.IntTy.I64)
+}
+var vars:List[Int]=[l.i]
+assigned(l.body,mut vars)
+if l.back{
+vars.reverse()
+}
+let h=self.f.new_block()
+let body=self.f.new_block()
+let exit=self.f.new_block()
+self.end(sir.Term.TJump(h,self.args(vars)))
+self.enter(h,vars)
+let x=self.ex(c.a,types.IntTy.I64)
+let y=if l.early{early}else{self.ex(c.b,types.IntTy.I64)}
+let k=self.put(sir.Inst.IBin(c.op,x,y),types.Ty.TBool)
+let stop=has_stop(l.body)
+let out=if stop{self.args(vars)}else{[]}
+self.end(sir.Term.TBranch(k,body,[],exit,out))
+let at_head=self.env
+let around=Around{head:h,exit:exit,vars:vars,i:l.i,step:l.step,turned:l.turned,first:l.first}
+self.loops.push(around)
+self.b=body
+if l.first{
+self.count(around)
+}
+if self.all(l.body){
+if not l.first{
+self.count(around)
+}
+self.end(sir.Term.TJump(h,self.args(vars)))
+}
+let _p=self.loops.pop()
+self.env=at_head
+if stop{
+self.enter(exit,vars)
+}else{
+self.b=exit
+}
+if l.again{
+self.env[KEPT]=k
+// `if c { t = 1 }` with the comparison the header made.
+let one=self.put(sir.Inst.IConst(sir.Const.KInt(1)),int64())
+let bt=self.f.new_block()
+let join=self.f.new_block()
+self.end(sir.Term.TBranch(k,bt,[],join,[self.env[T]]))
+self.b=bt
+self.end(sir.Term.TJump(join,[one]))
+self.enter(join,[T])
+}
+}
+Next=>{
+let a=self.loops[self.loops.len()-1]
+if not a.first{
+self.count(a)
+}
+self.end(sir.Term.TJump(a.head,self.args(a.vars)))
+return false
+}
+Stop=>{
+let a=self.loops[self.loops.len()-1]
+self.end(sir.Term.TJump(a.exit,self.args(a.vars)))
+return false
+}
+}
+true
+}
+}
+// ------------------------------------------------------------------------------ the functions drawn
+struct Gen{
+s:Int
+wt:types.IntTy
+}
+struct Made{
+body:List[St]
+gives:List[Int]
+wt:types.IntTy
+}
+const FAMILIES=15
+impl Gen{
+fn below(mut self,n:Int)->Int{
+self.s=self.s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+((self.s>>33)&2147483647)%n
+}
+// One in `n`.
+fn rare(mut self,n:Int)->Bool{
+self.below(n)==0
+}
+fn pick(mut self,xs:List[Int])->Int{
+xs[self.below(xs.len())]
+}
+fn small(mut self)->Ex{
+Ex.K(self.pick([0,0,1,1,2,3,5,-1]))
+}
+fn edge(mut self)->Int{
+self.pick([0,1,-1,2,3,7,-7,63,64,255,2147483647,-2147483648,4294967296,MAXI,MAXI-1,MAXI-2,MINI,MINI+1,MINI+2,MAXI/2,MAXI/2+1])
+}
+fn compare(mut self)->sir.SBin{
+match self.below(6){
+0=>sir.SBin.Eq
+1=>sir.SBin.Ne
+2=>sir.SBin.Lt
+3=>sir.SBin.Le
+4=>sir.SBin.Gt
+_=>sir.SBin.Ge
+}
+}
+fn compute(mut self)->sir.SBin{
+match self.below(6){
+0=>sir.SBin.Add
+1|2=>sir.SBin.Sub
+3=>sir.SBin.Mul
+4=>sir.SBin.Div
+_=>sir.SBin.Rem
+}
+}
+fn list(mut self)->Int{
+if self.rare(4){YS}else{XS}
+}
+fn start(mut self)->Ex{
+match self.below(12){
+0|1|2|3|4|5=>Ex.K(0)
+6=>self.small()
+7=>Ex.V(M)
+8=>Ex.Len(self.list())
+9=>Ex.Op(sir.SBin.Add,Ex.Len(self.list()),Ex.K(self.below(3)))
+10=>Ex.Op(sir.SBin.Sub,Ex.Len(XS),Ex.K(2))
+_=>Ex.K(1+self.below(3))
+}
+}
+fn bound(mut self,l:Int)->Ex{
+match self.below(10){
+0|1|2|3|4=>Ex.Len(l)
+5|6=>Ex.V(N)
+7=>Ex.Len(if l==XS{YS}else{XS})
+8=>Ex.Op(if self.rare(2){sir.SBin.Sub}else{sir.SBin.Add},Ex.Len(l),Ex.K(1))
+_=>Ex.K(self.pick([0,1,2,3,4,8,100]))
+}
+}
+fn step(mut self)->Int{
+self.pick([1,1,1,1,1,1,1,2,2,2,3,4,0,-1])
+}
+// `for` over `i`, nearly always the plain one.
+fn loop_(mut self,i:Int,start:Ex,bound:Ex,body:List[St])->St{
+var c=Cmp{op:sir.SBin.Lt,a:Ex.V(i),b:bound}
+var early=not self.rare(4)
+match self.below(16){
+0=>c.op=sir.SBin.Le
+1=>c.op=sir.SBin.Ne
+2=>c=Cmp{op:sir.SBin.Gt,a:bound,b:Ex.V(i)}
+3=>c=Cmp{op:sir.SBin.Lt,a:bound,b:Ex.V(i)}
+_=>{}
+}
+if c.op==sir.SBin.Gt or(match c.b{
+V(v)=>v==i
+_=>false
+}){
+early=false
+}
+St.Loop(Lp{i:i,start:start,c:c,early:early,step:self.step(),first:self.rare(10),turned:self.rare(6),body:body,again:self.rare(5),back:self.rare(3)})
+}
+fn place(mut self,i:Int)->Ex{
+match self.below(14){
+0|1|2|3|4=>Ex.V(i)
+5|6=>Ex.Op(sir.SBin.Add,Ex.V(i),Ex.K(1+self.below(3)))
+7=>Ex.Op(sir.SBin.Add,Ex.V(M),Ex.V(i))
+8=>Ex.Op(sir.SBin.Add,Ex.Op(sir.SBin.Add,Ex.V(i),Ex.V(M)),Ex.K(self.below(3)))
+9=>Ex.Op(sir.SBin.Sub,Ex.V(i),Ex.K(1))
+10=>Ex.Op(sir.SBin.Rem,Ex.V(i),if self.rare(2){Ex.Len(self.list())}else{Ex.K(1+self.below(3))})
+11=>Ex.Op(sir.SBin.Sub,Ex.Len(self.list()),Ex.V(i))
+12=>Ex.V(M)
+_=>self.small()
+}
+}
+fn value(mut self,i:Int)->Ex{
+match self.below(9){
+0|1|2=>Ex.At(self.list(),self.place(i))
+3=>Ex.V(i)
+4=>Ex.V(S)
+5=>Ex.K(self.edge())
+6=>Ex.Op(sir.SBin.Mul,Ex.V(i),Ex.K(self.pick([2,3,-1,8])))
+7=>Ex.Row(self.small(),self.place(i))
+_=>Ex.V(M)
+}
+}
+fn sum(mut self,v:Int,e:Ex)->St{
+if self.rare(4){St.Let(v,Ex.Op(sir.SBin.Add,e,Ex.V(v)))}else{St.Let(v,Ex.Op(sir.SBin.Add,Ex.V(v),e))}
+}
+fn test(mut self,i:Int)->Cmp{
+Cmp{op:self.compare(),a:if self.rare(2){Ex.V(i)}else{self.value(i)},b:if self.rare(2){self.small()}else{self.value(i)}}
+}
+fn soup(mut self,i:Int,depth:Int)->List[St]{
+var out:List[St]=[]
+for _k in 0..1+self.below(3){
+let s=match self.below(12){
+0|1|2=>self.sum(S,self.value(i))
+3=>St.Let(T,self.value(i))
+4=>St.Set(self.list(),self.place(i),self.value(i))
+5=>St.If(self.test(i),self.soup(i,depth+2),if self.rare(2){[]}else{self.soup(i,depth+2)})
+6=>St.If(self.test(i),[if self.rare(3){St.Stop}else{St.Next}],[])
+7=>if depth==0{self.loop_(J,self.start(),self.bound(XS),self.soup(J,depth+1))}else{self.sum(T,Ex.K(1))}
+8=>St.Let(S,Ex.Op(if self.rare(2){sir.SBin.Div}else{sir.SBin.Rem},Ex.V(S),self.value(i)))
+9=>if self.rare(3){St.Swap(XS,YS)}else{self.sum(S,Ex.V(i))}
+10=>if self.rare(4){St.Push(self.list(),Ex.V(i))}else{self.sum(T,self.value(i))}
+_=>St.Put(self.small(),self.place(i),self.value(i),self.rare(2))
+}
+out.push(s)
+}
+out
+}
+// `var b = 0; for _ in 0..62 { b = b + b + 1 }`: a number near `Int.max` that is seen to be 0 or more, and no constant.
+fn far(mut self,body:List[St],i:Int,n:Int,rest:List[St])->List[St]{
+var out=body
+out.push(St.Let(B,Ex.K(0)))
+out.push(St.Loop(Lp{i:J,start:Ex.K(0),c:Cmp{op:sir.SBin.Lt,a:Ex.V(J),b:Ex.V(N)},early:true,step:1,first:false,turned:false,body:[St.Let(B,Ex.Op(sir.SBin.Add,Ex.Op(sir.SBin.Add,Ex.V(B),Ex.V(B)),Ex.K(1)))],again:false,back:false}))
+out.push(St.Loop(Lp{i:i,start:Ex.Op(sir.SBin.Add,Ex.V(B),Ex.V(B)),c:Cmp{op:sir.SBin.Lt,a:Ex.V(i),b:Ex.V(M)},early:true,step:n,first:false,turned:false,body:rest,again:false,back:false}))
+out
+}
+fn narrow(mut self,v:Int,depth:Int)->Ex{
+let r=ends(if v==W{self.wt}else{types.IntTy.U64})
+let ks=[0,1,2,3,7,8,r.1,r.1-1,r.0,r.0+1,r.1/2,r.1/2+1]
+if depth>1 or self.rare(3){
+return if self.rare(2){Ex.V(v)}else{Ex.K(self.pick(ks))}
+}
+let op=match self.below(10){
+0|1=>sir.SBin.Add
+2|3=>sir.SBin.Sub
+4=>sir.SBin.Mul
+5=>sir.SBin.Div
+6=>sir.SBin.Rem
+7=>sir.SBin.And
+8=>sir.SBin.Or
+_=>sir.SBin.Shr
+}
+if op==sir.SBin.Shr{
+return Ex.Op(op,Ex.V(v),Ex.K(self.below(8)))
+}
+// (Two constants would be an operation of its own type.)
+Ex.Op(op,Ex.V(v),self.narrow(v,depth+1))
+}
+fn make(mut self,family:Int)->Made{
+self.wt=match self.below(7){
+0=>types.IntTy.I8
+1=>types.IntTy.U8
+2=>types.IntTy.I16
+3=>types.IntTy.U16
+4=>types.IntTy.I32
+5=>types.IntTy.U32
+_=>types.IntTy.I64
+}
+var body:List[St]=[]
+var gives:List[Int]=[]
+if self.rare(2){
+body.push(St.Let(S,if self.rare(2){Ex.V(M)}else{Ex.K(self.edge())}))
+}
+if family==0{
+for v in[T,XS,G,I]{
+if self.rare(2){
+gives.push(v)
+}
+}
+body.push(self.loop_(I,self.start(),self.bound(XS),self.soup(I,0)))
+}else if family==1{
+// The sum of a list.
+let l=self.list()
+var b=[self.sum(S,Ex.At(l,if self.rare(6){self.place(I)}else{Ex.V(I)}))]
+if self.rare(8){
+b.push(self.sum(S,Ex.V(I)))
+}
+body.push(self.loop_(I,self.start(),if self.rare(4){self.bound(l)}else{Ex.Len(l)},b))
+if self.rare(6){
+gives.push(I)
+}
+}else if family==2{
+// The count of the elements that pass a test.
+let l=self.list()
+let x=Ex.At(l,Ex.V(I))
+let y=match self.below(6){
+0|1=>self.small()
+2|3=>Ex.V(M)
+4=>if self.rare(2){Ex.V(I)}else{Ex.V(S)}
+_=>Ex.K(self.edge())
+}
+let c=if self.rare(3){Cmp{op:self.compare(),a:y,b:x}}else{Cmp{op:self.compare(),a:x,b:y}}
+let one=[self.sum(S,Ex.K(if self.rare(8){2}else{1}))]
+let st=if self.rare(3){St.If(c,[],one)}else{St.If(c,one,[])}
+body.push(self.loop_(I,self.start(),if self.rare(6){self.bound(l)}else{Ex.Len(l)},[st]))
+if self.rare(6){
+gives.push(I)
+}
+}else if family==3{
+// `t[h & (t.len() - k)]` under a test of the length, and the probe that goes on from there.
+let l=self.list()
+let k=self.pick([0,1,2,2,2,3,4])
+let mask=Ex.Op(sir.SBin.Sub,Ex.Len(l),Ex.K(self.pick([0,1,1,2,2,3,k,k])))
+let h=if self.rare(2){Ex.V(N)}else{Ex.V(S)}
+let at=Ex.Op(sir.SBin.And,if self.rare(4){mask}else{h},if self.rare(4){h}else{mask})
+let off=self.below(4)
+let read=|p:Ex|Ex.At(l,if off==0{p}else{Ex.Op(sir.SBin.Add,p,Ex.K(off))})
+var b:List[St]=[]
+if self.rare(2){
+b.push(self.sum(T,read(at)))
+}else{
+b.push(St.Let(B,at))
+let next=if self.rare(4){Ex.Op(sir.SBin.Add,Ex.V(B),Ex.K(1))}else{Ex.Op(sir.SBin.And,Ex.Op(sir.SBin.Add,Ex.V(B),Ex.K(2)),mask)}
+b.push(self.loop_(I,Ex.K(0),Ex.K(3),[self.sum(T,read(Ex.V(B))),St.Let(B,next)]))
+}
+let c=if self.rare(2){Cmp{op:self.compare(),a:Ex.Len(if self.rare(6){YS}else{l}),b:Ex.K(k)}}else{Cmp{op:self.compare(),a:Ex.K(k),b:Ex.Len(l)}}
+body.push(if self.rare(3){St.If(c,[],b)}else{St.If(c,b,[])})
+gives.push(T)
+}else if family==4{
+// Reads and stores at the counter with something added, up to a number that is no length.
+var b:List[St]=[]
+for _k in 0..2+self.below(2){
+if self.rare(3){
+b.push(St.Set(self.list(),self.place(I),self.value(I)))
+}else{
+b.push(self.sum(S,Ex.At(self.list(),self.place(I))))
+}
+}
+if self.rare(4){
+b.push(St.If(self.test(I),[if self.rare(2){St.Next}else{self.sum(S,Ex.At(XS,self.place(I)))}],[]))
+}
+body.push(self.loop_(I,self.start(),if self.rare(3){self.bound(XS)}else{Ex.V(N)},b))
+if self.rare(2){
+gives.push(XS)
+}
+if self.rare(6){
+gives.push(I)
+}
+}else if family==5{
+// Rows of a list of lists.
+var b:List[St]=[]
+let r=if self.rare(3){Ex.V(M)}else{Ex.K(self.below(3))}
+for _k in 0..2+self.below(2){
+if self.rare(3){
+b.push(St.Put(r,self.place(I),self.value(I),self.rare(2)))
+}else{
+b.push(self.sum(S,Ex.Row(if self.rare(3){self.small()}else{r},self.place(I))))
+}
+}
+body.push(self.loop_(I,self.start(),if self.rare(2){self.bound(XS)}else{Ex.V(N)},b))
+if self.rare(2){
+gives.push(G)
+}
+}else if family==6{
+// A counter that starts near the end of the numbers.
+let r=Ex.K(self.below(2))
+let step=self.pick([1,2,2,3,1048576])
+let b=match self.below(4){
+0=>[self.sum(S,Ex.Row(r,Ex.K(0))),self.sum(T,Ex.Row(r,Ex.K(1)))]
+1=>[self.sum(S,Ex.At(XS,Ex.V(N))),self.sum(T,Ex.At(XS,Ex.V(I)))]
+2=>[self.sum(S,Ex.Row(r,Ex.Op(sir.SBin.Rem,Ex.V(I),Ex.K(2)))),self.sum(T,Ex.Row(r,Ex.K(1)))]
+_=>[self.sum(T,Ex.K(1)),self.sum(S,Ex.Op(sir.SBin.Add,Ex.V(I),Ex.K(1)))]
+}
+body=self.far(body,I,step,b)
+gives.push(T)
+}else if family==7{
+// The elementwise loops of floats.
+let q=if self.rare(3){HS}else{FS}
+let p=if self.rare(4){FS}else{HS}
+let at=if self.rare(3){self.place(I)}else{Ex.V(I)}
+let op=match self.below(4){
+0=>sir.SBin.Sub
+1=>sir.SBin.Div
+_=>sir.SBin.Add
+}
+var b=[St.FSet(FS,at,p,if self.rare(4){self.place(I)}else{at},q,at,op)]
+if self.rare(4){
+b.push(St.FSet(HS,Ex.V(I),HS,Ex.V(I),HS,Ex.V(I),sir.SBin.Add))
+gives.push(HS)
+}
+body.push(self.loop_(I,self.start(),if self.rare(2){Ex.V(N)}else{Ex.Len(p)},b))
+gives.push(FS)
+}else if family==8{
+// Arithmetic of a type under comparisons.
+let v=if self.rare(3){U}else{W}
+let r=ends(if v==W{self.wt}else{types.IntTy.U64})
+var b:List[St]=[St.Let(v,self.narrow(v,0))]
+if self.rare(2){
+// A sum or a difference that a comparison only just keeps inside the type, or only just does not.
+let k=1+self.below(3)
+let up=self.rare(2)
+b=[St.Let(v,Ex.Op(if up{sir.SBin.Add}else{sir.SBin.Sub},Ex.V(v),Ex.K(k)))]
+let end=Ex.K(if up{r.1-k+self.pick([-1,0,0,1])}else{r.0+k+self.pick([-1,0,0,1])})
+if self.rare(3){
+let c=if self.rare(2){Cmp{op:self.compare(),a:end,b:Ex.V(v)}}else{Cmp{op:self.compare(),a:Ex.V(v),b:end}}
+b=if self.rare(2){[St.If(c,[],b)]}else{[St.If(c,b,[])]}
+}else{
+let op=if up{if self.rare(2){sir.SBin.Lt}else{sir.SBin.Le}}else if self.rare(2){sir.SBin.Gt}else{sir.SBin.Ge}
+b=[St.If(Cmp{op:op,a:Ex.V(v),b:end},b,[])]
+}
+}else if self.rare(2){
+// A quotient by -1 next to the least number, or by a number next to 0.
+let op=if self.rare(3){sir.SBin.Rem}else{sir.SBin.Div}
+let low=r.0<0 and self.rare(2)
+b=[St.Let(v,if low{Ex.Op(op,Ex.V(v),Ex.K(-1))}else{Ex.Op(op,Ex.K(100),Ex.V(v))})]
+let c=Cmp{op:self.compare(),a:Ex.V(v),b:Ex.K((if low{r.0}else{0})+self.pick([0,0,1]))}
+b=if self.rare(3){[St.If(c,[],b)]}else{[St.If(c,b,[])]}
+}
+for _k in 0..1+self.below(3){
+let c=Cmp{op:self.compare(),a:Ex.V(v),b:self.narrow(v,2)}
+b=if self.rare(3){[St.If(c,[],b)]}else{[St.If(c,b,[])]}
+if self.rare(2){
+b.push(St.Let(v,self.narrow(v,0)))
+}
+}
+if self.rare(2){
+body.push(self.loop_(I,Ex.K(0),Ex.K(3),b))
+}else{
+for s in b{
+body.push(s)
+}
+}
+gives.push(v)
+}else if family==9{
+// Reads under comparisons with a length: what `ranges.facts` calls inside.
+let l=self.list()
+var b=[self.sum(S,Ex.At(l,self.place(M)))]
+for _k in 0..1+self.below(3){
+let o=match self.below(5){
+0=>Ex.K(0)
+1=>Ex.Op(sir.SBin.Sub,Ex.Len(l),Ex.K(self.below(3)))
+2=>Ex.V(N)
+_=>Ex.Len(l)
+}
+let c=Cmp{op:self.compare(),a:if self.rare(4){Ex.V(N)}else{Ex.V(M)},b:o}
+b=if self.rare(3){[St.If(c,[],b)]}else{[St.If(c,b,[])]}
+}
+for s in b{
+body.push(s)
+}
+}else if family==10{
+// Straight code over a few rows.
+for _k in 0..5+self.below(4){
+let r=Ex.K(self.below(2))
+let k=Ex.K(self.below(3))
+if self.rare(3){
+body.push(St.Put(r,k,Ex.V(S),true))
+}else{
+body.push(self.sum(S,Ex.Row(r,k)))
+}
+}
+gives.push(G)
+}else if family==12{
+// Fields of the elements of a list of structs.
+let at=|mut g:Gen|if g.rare(3){g.place(I)}else{Ex.V(I)}
+var b:List[St]=[]
+for _k in 0..2+self.below(3){
+let k=self.below(2)
+if self.rare(8){
+b.push(St.Move(at(mut self),self.place(I),k,self.value(I)))
+}else if self.rare(2){
+b.push(St.SetFld(at(mut self),k,if self.rare(2){self.value(I)}else{Ex.Op(sir.SBin.Add,Ex.Fld(at(mut self),self.below(2)),self.small())}))
+}else{
+b.push(self.sum(S,Ex.Fld(at(mut self),k)))
+}
+}
+let n=if self.rare(4){self.bound(XS)}else{Ex.Len(PS)}
+body.push(self.loop_(I,self.start(),n,b))
+gives.push(PS)
+}else if family==13{
+// A loop that changes a few cells of the rows and cannot trap.
+var b:List[St]=[]
+let cell=|mut g:Gen|Ex.Row(Ex.K(g.below(2)),Ex.K(g.below(2)))
+for _k in 0..2+self.below(3){
+let op=if self.rare(2){sir.SBin.Xor}else if self.rare(2){sir.SBin.And}else{sir.SBin.Or}
+b.push(St.Put(Ex.K(self.below(2)),Ex.K(self.below(2)),Ex.Op(op,cell(mut self),if self.rare(3){Ex.V(I)}else{cell(mut self)}),true))
+}
+if self.rare(3){
+for s in b{
+body.push(s)
+}
+}else{
+let step=self.pick([1,1,1,2,3])
+body.push(St.Loop(Lp{i:I,start:Ex.K(0),c:Cmp{op:sir.SBin.Lt,a:Ex.V(I),b:Ex.V(N)},early:true,step:step,first:false,turned:false,body:b,again:self.rare(6),back:self.rare(3)}))
+}
+gives.push(G)
+}else if family==14{
+// Branches on what does not change in the loop, chains of tests of one value, tests of the low bits.
+var b:List[St]=[]
+if self.rare(2){
+let c=Cmp{op:self.compare(),a:Ex.V(M),b:self.small()}
+b.push(St.If(c,[self.sum(S,Ex.V(I))],if self.rare(2){[]}else{[self.sum(T,Ex.K(1))]}))
+}
+if self.rare(2){
+let k=self.pick([1,2,2,4,8,3])
+let c=Cmp{op:if self.rare(2){sir.SBin.Eq}else{sir.SBin.Ne},a:Ex.Op(sir.SBin.Rem,if self.rare(2){Ex.V(M)}else{Ex.V(I)},Ex.K(k)),b:Ex.K(if self.rare(4){1}else{0})}
+b.push(St.If(c,[self.sum(T,Ex.K(3))],[]))
+}
+if self.rare(3){
+b.push(St.Both(self.test(I),self.test(I),self.rare(2),[self.sum(S,Ex.K(5))],if self.rare(2){[]}else{[self.sum(T,Ex.K(7))]}))
+}
+if self.rare(3){
+// A division by a power of two next to 0.
+let x=if self.rare(2){Ex.V(M)}else{Ex.V(I)}
+let op=if self.rare(2){sir.SBin.Div}else{sir.SBin.Rem}
+b.push(St.If(Cmp{op:if self.rare(2){sir.SBin.Ge}else{sir.SBin.Gt},a:x,b:Ex.K(self.pick([0,-1,-1,-2]))},[self.sum(S,Ex.Op(op,x,Ex.K(self.pick([2,4,8]))))],[]))
+}
+if self.rare(3){
+// One operation twice, and the other way round.
+let op=self.compute()
+b.push(self.sum(S,Ex.Op(op,Ex.V(M),Ex.V(I))))
+b.push(self.sum(T,if self.rare(2){Ex.Op(op,Ex.V(M),Ex.V(I))}else{Ex.Op(op,Ex.V(I),Ex.V(M))}))
+}
+if b.is_empty()or self.rare(3){
+var chain:List[St]=[St.Let(T,Ex.K(9))]
+let x=if self.rare(2){Ex.V(M)}else{Ex.V(I)}
+for k in 0..3+self.below(4){
+chain=[St.If(Cmp{op:sir.SBin.Eq,a:x,b:Ex.K(if self.rare(6){self.below(4)}else{k})},[St.Let(T,Ex.K(self.below(20)))],chain)]
+}
+b.push(chain[0])
+b.push(self.sum(S,Ex.V(T)))
+}
+if self.rare(4){
+for s in b{
+body.push(s)
+}
+}else{
+body.push(self.loop_(I,self.start(),Ex.V(N),b))
+}
+gives.push(T)
+}else{
+// Lists that change places or grow while the loop runs.
+let l=self.list()
+var b=[self.sum(S,Ex.At(l,self.place(I)))]
+b.push(match self.below(4){
+0=>St.Swap(XS,YS)
+1=>St.If(self.test(I),[St.Swap(XS,YS)],[])
+2=>St.Push(self.list(),Ex.V(I))
+_=>St.Set(self.list(),Ex.V(I),Ex.V(S))
+})
+if self.rare(2){
+b.push(self.sum(S,Ex.At(self.list(),Ex.V(I))))
+}
+body.push(self.loop_(I,self.start(),self.bound(l),b))
+}
+// What is made of a comparison after the loop is seen.
+if body.any(|s|match s{
+Loop(l)=>l.again
+_=>false
+}){
+gives.push(KEPT)
+if not gives.contains(T){
+gives.push(T)
+}
+}
+Made{body:body,gives:gives,wt:self.wt}
+}
+}
+fn build(m:Made)->sir.Func{
+let i=int64()
+let li=list_of(i)
+let lf=list_of(float())
+let params=[i,i,li,li,list_of(li),lf,lf,types.Ty.TInt(m.wt),types.Ty.TInt(types.IntTy.U64),float(),list_of(pair())]
+var tys=[i]
+for v in m.gives{
+tys.push(if v==XS or v==YS{li}else if v==G{list_of(li)}else if v==PS{list_of(pair())}else if v==FS or v==HS{lf}else if v==W{types.Ty.TInt(m.wt)}else if v==U{types.Ty.TInt(types.IntTy.U64)}else if v==KEPT{types.Ty.TBool}else{i})
+}
+let ret=types.Ty.TTuple(tys)
+var b=Build{f:sir.new_func("t",params,ret,[]),b:0,env:[],wt:m.wt,loops:[]}
+b.env=b.f.blocks[0].params
+while b.env.len()<KEPT{
+b.env.push(b.put(sir.Inst.IConst(sir.Const.KInt(0)),i))
+}
+b.env.push(b.put(sir.Inst.IConst(sir.Const.KBool(false)),types.Ty.TBool))
+if b.all(m.body){
+var out=[b.env[S]]
+for v in m.gives{
+out.push(b.env[v])
+}
+let r=b.put(sir.Inst.ITuple(out),ret)
+b.end(sir.Term.TReturn(r))
+}
+b.f
+}
+// ------------------------------------------------------------------------------ running them
+fn rv_text(v:interp.Rv)->Str{
+match v{
+RInt(x)=>"{x}"
+RBig(_)=>interp.num_text(v)
+RFloat(x)=>"f{x.bits()}"
+RBool(x)=>"{x}"
+RAgg(xs)=>"({xs.map(rv_text).join(",")})"
+RList(xs)=>"[{xs.map(rv_text).join(",")}]"
+_=>"?"
+}
+}
+fn ints(xs:List[Int])->interp.Rv{
+interp.Rv.RList(xs.map(|x|interp.Rv.RInt(x)))
+}
+fn input(mut g:Gen,family:Int,wt:types.IntTy)->List[interp.Rv]{
+let row=|n:Int,mut g:Gen|{
+var out:List[Int]=[]
+for _k in 0..n{
+out.push(if g.rare(6){g.edge()}else{g.below(5)-1})
+}
+out
+}
+let sizes=[0,1,2,3,3,4,5,8]
+let nx=g.pick(sizes)
+let ny=if g.rare(2){nx}else{g.pick(sizes)}
+var n=g.pick([nx,nx,nx,nx-1,nx+1,ny,0,1,2,3,-1,MAXI,MINI])
+var m=g.pick([0,0,1,1,2,3,-1,nx,nx-1,nx+1,MAXI,MAXI-1,MINI,MAXI-nx])
+if family==6{
+n=g.pick([62,62,62,61,1,0])
+m=g.pick([MAXI,MAXI,MAXI-1,5])
+}
+let xs=row(nx,mut g)
+let ys=row(ny,mut g)
+var rows:List[interp.Rv]=[]
+for _k in 0..g.pick([0,1,2,2,3,3]){
+let len=g.pick([0,1,2,3,3,4,5])
+rows.push(ints(row(len,mut g)))
+}
+let floats=|n:Int,mut g:Gen|{
+var out:List[interp.Rv]=[]
+for _k in 0..n{
+out.push(interp.Rv.RFloat(g.pick([0,1,3,-5,7]).to[Float]()*0.375))
+}
+interp.Rv.RList(out)
+}
+let nf=g.pick(sizes)
+let fs=floats(nx,mut g)
+let hs=floats(if g.rare(2){nx}else{nf},mut g)
+var ps:List[interp.Rv]=[]
+for _k in 0..g.pick(sizes){
+ps.push(interp.Rv.RAgg(row(2,mut g).map(|x|interp.Rv.RInt(x))))
+}
+let r=ends(wt)
+let w=g.pick([r.0,r.0+1,r.0+2,r.0+3,r.1,r.1-1,r.1-2,r.1-3,r.1/2,r.1/2+1,0,1,2,3,7,8,if r.0<0{-1}else{9},if r.0<0{-2}else{10}])
+let u=g.pick([0,1,2,3,7,8,MAXI-1,MAXI,MINI,MINI+1,-1,-2])
+[interp.Rv.RInt(n),interp.Rv.RInt(m),ints(xs),ints(ys),interp.Rv.RList(rows),fs,hs,interp.Rv.RInt(w),interp.mk_unsigned(u),interp.Rv.RFloat(-1.5),interp.Rv.RList(ps)]
+}
+struct Out{
+// The value, or the message of the trap.
+text:Str
+// The value (of the function) where the trap was, -1 when there was none.
+at:Int
+spent:Bool
+}
+// `f` with each value's own number as its place.
+fn numbered(f:sir.Func)->sir.Func{
+var g=f
+for v in 0..g.values.len(){
+g.values[v].at=v+1
+}
+g
+}
+fn run(mut it:interp.Interp,args:List[interp.Rv],fuel:Int)->Out{
+it.reset()
+it.fuel=fuel
+var own_=args
+match it.call(0,own own_){
+ok(v)=>Out{text:rv_text(v),at:-1,spent:false}
+err(m)=>Out{text:m,at:it.lost_at-1,spent:m=="evaluation budget exhausted"}
+}
+}
+// Whether the instruction leaves a test out.
+fn no_test(f:sir.Func,v:Int)->Bool{
+match f.values[v].def{
+DInst(IBuiltin(n,_))=>n.starts_with("index_unchecked")or n.contains("_unchecked")or n.contains("store_unique")or n.starts_with("List.fldu")or n.starts_with("List.setfldu")or n.starts_with("List.setfldr")or n=="List.put2u"
+_=>false
+}
+}
+fn call_text(args:List[interp.Rv])->Str{
+args.map(rv_text).join(" ")
+}
+// What is wrong with `g`, made from a function that gave `want` (with places as `at` says): the empty text when nothing is.
+fn differs(g:sir.Func,cx:tyctx.Cx,inputs:List[List[interp.Rv]],want:List[Out],want_at:List[Int])->Str{
+let h=numbered(g)
+var it=interp.new_interp([h],cx)
+for k in 0..inputs.len(){
+if want[k].spent{
+continue
+}
+let o=run(mut it,inputs[k],FUEL_AFTER)
+if o.at>=0 and o.at<h.values.len()and no_test(h,o.at){
+return"v{o.at} left its test out and fails ({o.text}) for {call_text(inputs[k])}"
+}
+let at=if o.at>=0 and o.at<h.values.len(){g.values[o.at].at}else{-1}
+if o.text!=want[k].text or at!=want_at[k]{
+return"{o.text} at {at}, was {want[k].text} at {want_at[k]}, for {call_text(inputs[k])}"
+}
+}
+""
+}
+// What `ranges.facts` says of `f` against what happens.
+fn facts_wrong(f:sir.Func,cx:tyctx.Cx,inputs:List[List[interp.Rv]],mut seen:List[Int])->Str{
+let known=ranges.facts(f)
+var h=f
+// `1 << (x >> 63)` before each division whose dividend is said to be 0 or more: a shift by -1 is a trap.
+var signs:List[Int]=[]
+for b in 0..h.blocks.len(){
+var out:List[Int]=[]
+for v in f.blocks[b].insts{
+for k in 0..5{
+if known[v]&(1<<k)!=0{
+seen[k]+=1
+}
+}
+match f.values[v].def{
+DInst(IBin(_,x,_))=>{
+match f.ty(x){
+TInt(t)=>{
+if known[v]&ranges.POS!=0 and t!=types.IntTy.U64 and ends(t).0<0{
+let ty=f.ty(x)
+let n=h.values.len()
+h.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KInt(types.int_bits(t)-1))),at:0})
+h.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(sir.Inst.IBin(sir.SBin.Shr,x,n)),at:0})
+h.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KInt(1))),at:0})
+h.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(sir.Inst.IBin(sir.SBin.Shl,n+2,n+1)),at:0})
+out.push(n)
+out.push(n+1)
+out.push(n+2)
+out.push(n+3)
+signs.push(n+3)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+out.push(v)
+}
+h.blocks[b].insts=out
+}
+let g=numbered(h)
+var it=interp.new_interp([g],cx)
+for args in inputs{
+let o=run(mut it,args,FUEL_AFTER)
+if o.spent or o.at<0 or o.at>=g.values.len(){
+continue
+}
+let v=o.at
+if signs.contains(v){
+return"a dividend said to be 0 or more is negative (v{v}) for {call_text(args)}"
+}
+let k=if v<known.len(){known[v]}else{0}
+let zero=o.text=="division by zero"
+let over=o.text.starts_with("integer overflow")
+var bad=""
+match g.values[v].def{
+DInst(IBin(Div,_,_))|DInst(IBin(Rem,_,_))=>{
+if zero and k&ranges.NONZERO!=0{
+bad="NONZERO"
+}else if over and k&ranges.QUOT!=0{
+bad="QUOT"
+}
+}
+DInst(IBin(_,_,_))=>{
+if over and k&ranges.FITS!=0{
+bad="FITS"
+}
+}
+DInst(IBuiltin(n,_))=>{
+if n=="index"and k&ranges.INSIDE!=0{
+bad="INSIDE"
+}
+}
+_=>{}
+}
+if bad!=""{
+return"v{v} is said to be {bad} and fails ({o.text}) for {call_text(args)}"
+}
+}
+""
+}
+// The passes in the order of the pipeline (`opt.optimize_core`), the first round, the stage of the versioning and a round after it.
+fn plan()->List[Str]{
+let round=["fold","rem_test","params","branch","dispatch","cfg","thread_cond","cse","elemfld","nested_sets","elem_cse","cell_fwd","cell_sink","cell_promote","unroll","hoist","unchecked_indexing","masked_indexing","sum_loop","count_loop","dce"]
+var out=round
+for p in round{
+out.push(p)
+}
+out.push("iv")
+out.push("gvn")
+for p in["unswitch","version_loops","version_blocks"]{
+out.push(p)
+}
+for p in round{
+out.push(p)
+}
+for p in["vector_loops","vector_loops_x","iv","gvn","sums","cfg","dce","switch_table"]{
+out.push(p)
+}
+out
+}
+/// The passes that must have changed a function in a run of the check.
+pub fn watched()->List[Str]{
+["hoist","unchecked_indexing","masked_indexing","sum_loop","count_loop","unswitch","version_loops","version_blocks","vector_loops","vector_loops_x","unroll","cse","elemfld","elem_cse","nested_sets","cell_fwd","cell_sink","cell_promote","iv","gvn","sums","thread_cond","rem_test","dispatch","switch_table"]
+}
+struct Tally{
+fails:List[Str]
+fired:Map[Str,Int]
+facts:List[Int]
+runs:Int
+ended:Int
+}
+fn check_one(mut g:Gen,family:Int,cx:tyctx.Cx,plan:List[Str],mut t:Tally){
+let from=g.s
+let m=g.make(family)
+let f=build(m)
+let name="function {from} of family {family}"
+let sound=verify.check_fn([f],f,cx,verify.PLAIN)
+if not sound.is_empty(){
+t.fails.push("FAIL {name}: not a function: {sound[0]}")
+return
+}
+var inputs:List[List[interp.Rv]]=[]
+for _k in 0..6{
+inputs.push(input(mut g,family,m.wt))
+}
+let h=numbered(f)
+var it=interp.new_interp([h],cx)
+var want:List[Out]=[]
+var want_at:List[Int]=[]
+for args in inputs{
+let o=run(mut it,args,FUEL)
+want_at.push(if o.at>=0 and o.at<f.values.len(){f.values[o.at].at}else{-1})
+t.runs+=1
+if not o.spent{
+t.ended+=1
+}
+want.push(o)
+}
+let wrong=facts_wrong(f,cx,inputs,mut t.facts)
+if wrong!=""{
+t.fails.push("FAIL ranges.facts, {name}: {wrong}")
+return
+}
+var now=f
+for p in plan{
+if g.rare(6){
+continue
+}
+var next=now
+if not opt.one_pass(mut next,cx,p){
+continue
+}
+t.fired[p]=t.fired.get(p).unwrap_or(0)+1
+let broken=verify.check_fn([next],next,cx,verify.PLAIN)
+if not broken.is_empty(){
+t.fails.push("FAIL {p}, {name}: {broken[0]}")
+return
+}
+let d=differs(next,cx,inputs,want,want_at)
+if d!=""{
+t.fails.push("FAIL {p}, {name}: {d}")
+return
+}
+now=next
+}
+let late=facts_wrong(now,cx,inputs,mut t.facts)
+if late!=""{
+t.fails.push("FAIL ranges.facts after the passes, {name}: {late}")
+}
+// The pipeline itself.
+var all=f
+opt.optimize(mut all,cx,opt.ALL|opt.VEC|opt.SUMS)
+let d=differs(all,cx,inputs,want,want_at)
+if d!=""{
+t.fails.push("FAIL the pipeline, {name}: {d}")
+}
+}
+/// `count` functions of each family, from the state `seed`.
+pub fn check(seed:Int,count:Int)->List[Str]{
+let cx=context()
+let order=plan()
+var t=Tally{fails:[],fired:Map.new(),facts:[0,0,0,0,0],runs:0,ended:0}
+for family in 0..FAMILIES{
+var g=Gen{s:seed.wrap_mul(1000003).wrap_add(family),wt:types.IntTy.I64}
+// (Where few functions have the shape that a pass takes, or few values make it go wrong.)
+for _k in 0..if family==8{8*count}else if family==3 or family==7{3*count}else{count}{
+check_one(mut g,family,cx,order,mut t)
+}
+}
+var out=t.fails
+for p in watched(){
+if t.fired.get(p).unwrap_or(0)==0{
+out.push("FAIL {p} changed none of the functions")
+}
+}
+let names=["POS","NONZERO","QUOT","INSIDE","FITS"]
+for k in 0..5{
+if t.facts[k]==0{
+out.push("FAIL ranges.facts never said {names[k]}")
+}
+}
+out.push("info: passes {t.fired.entries().map(|e|"{e.0} {e.1}").join(", ")}")
+out.push("info: facts {(0..5).map(|k|"{names[k]} {t.facts[k]}").join(", ")}; {t.ended} of {t.runs} runs ended")
+out.push("info: {t.runs} cases")
+out
+}
+/// The function `seed` (its state) of a family as text, with its inputs, and after each pass that changes it.
+pub fn show(seed:Int,family:Int)->List[Str]{
+let cx=context()
+var g=Gen{s:seed,wt:types.IntTy.I64}
+let m=g.make(family)
+let f=build(m)
+var out=[sir.print_func(cx,["t"],f)]
+for _k in 0..6{
+out.push(call_text(input(mut g,family,m.wt)))
+}
+var now=f
+for p in plan(){
+if g.rare(6){
+continue
+}
+var next=now
+if opt.one_pass(mut next,cx,p){
+out.push("---- {p}")
+out.push(sir.print_func(cx,["t"],next))
+now=next
+}
+}
+out
+}

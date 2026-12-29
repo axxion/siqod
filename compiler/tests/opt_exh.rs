@@ -9,6 +9,7 @@
 //! - `flat_pops`: struct list lengths 0..16 under `--flat-lists`
 //! - `pair_fuse`: `zip`/`enumerate` lengths (0..8)x(0..8) + `pairmut_len`/`pairmut_idx` mutant checks
 //! - Unit-stride `vector_loops`: lengths 0..18 + `vecmut_tail`/`vecmut_len` mutant checks
+//! - The passes one by one, the whole pipeline and the claims of `ranges.facts` on drawn functions with loops (parts 10 to 17, `selfhost/src/passcheck.sq`)
 //! - Special floating-point values: 40 special values (±0, subnormals, ±inf, NaN, powers of 2, extremes)
 
 mod common;
@@ -16,11 +17,14 @@ mod common;
 use std::process::Command;
 use std::time::Instant;
 
-/// The lines of `siq selfcheck-opt part K` for each of the ten parts, run as ten processes at the same time. A part that ends with a trap
+/// The parts of the check (`optcheck.parts()`).
+const PARTS: usize = 18;
+
+/// The lines of `siq selfcheck-opt part K` for each of the parts, run as so many processes at the same time. A part that ends with a trap
 /// (a rule under test that overflows or shifts out of range inside the check) gives a `FAIL part K ended ...` line with the first line
 /// of what it printed on standard error, so that a crash is a failure like any other.
 fn selfcheck_parts() -> Vec<String> {
-    let handles: Vec<_> = (0..10)
+    let handles: Vec<_> = (0..PARTS)
         .map(|k| {
             std::thread::spawn(move || {
                 let mut cmd = Command::new(common::siq());
@@ -29,7 +33,12 @@ fn selfcheck_parts() -> Vec<String> {
                 let mut lines: Vec<String> = common::text(&out.stdout).lines().map(String::from).collect();
                 if !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr);
-                    let what = if k < 8 { "an integer type" } else if k == 8 { "the floats" } else { "the intervals" };
+                    let what = match k {
+                        0..=7 => "an integer type",
+                        8 => "the floats",
+                        9 => "the intervals",
+                        _ => "the passes on loops",
+                    };
                     lines.insert(0, format!("FAIL part {k} ({what}) ended with {}: {}", out.status, err.lines().next().unwrap_or("")));
                 }
                 lines
@@ -45,7 +54,8 @@ fn python() -> Option<&'static str> {
 
 /// Every integer `SBin` and `SUn` rule of `simplify` against a separate model of the language: constants (all pairs of the
 /// 8-bit types, boundary and drawn pairs of the others), identities with an unknown operand, which operations `is_pure` lets
-/// the optimizer drop, the absence of float rules, and the intervals of `ranges.result` against exact arithmetic.
+/// the optimizer drop, the absence of float rules, and the intervals of `ranges.result` against exact arithmetic. Then the passes
+/// and `ranges.facts` on drawn functions with loops, before against after: a pass that changed none of them is a failure too.
 #[test]
 fn the_rules_of_the_optimizer_agree_with_the_model() {
     let start = Instant::now();
@@ -56,12 +66,24 @@ fn the_rules_of_the_optimizer_agree_with_the_model() {
     // one is sound and so no `FAIL`, but it makes loops slower: it shows in this line, which is then updated on purpose.
     let ranges = lines.iter().find(|l| l.contains("interval pairs")).expect("no interval line");
     assert!(ranges.ends_with("range_add: 0 wider than exact, 0 none though it fits; range_mul: 0 wider than exact, 0 none though it fits"), "{ranges}");
-    // Ten parts (the eight integer types, the floats, the intervals), each ending with the number of its cases.
+    // The parts (the eight integer types, the floats, the intervals, eight of the passes), each ending with the number of its cases.
     let counts: Vec<u64> = lines.iter().filter_map(|l| l.strip_prefix("info: ").and_then(|r| r.strip_suffix(" cases")).and_then(|n| n.parse().ok())).collect();
-    assert_eq!(counts.len(), 10, "{lines:?}");
+    assert_eq!(counts.len(), PARTS, "{lines:?}");
     let cases: u64 = counts.iter().sum();
     assert!(cases > 4_000_000, "only {cases} cases were tried");
     assert!(start.elapsed().as_secs() < 60, "took {:?}", start.elapsed());
+}
+
+/// Every edit of `opt_mutants.py` still matches the sources in one place (nothing is built here): a mutant whose text is gone tests nothing.
+#[test]
+fn the_mutants_still_match_the_sources() {
+    let Some(python) = python() else {
+        eprintln!("skipped: no Python");
+        return;
+    };
+    let script = common::root().join("compiler/tests/tools/opt_mutants.py");
+    let out = common::output_within(Command::new(python).arg("-I").arg(&script).arg("--check")).unwrap();
+    assert!(out.status.success(), "{}{}", common::text(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
 fn oracle(args: &[&str]) {

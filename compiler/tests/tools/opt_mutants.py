@@ -6,10 +6,11 @@ characters of one rule changed, built with a seed compiler; the check must notic
 oracle (`opt_oracle.py --quick`) fails; otherwise it survived, which is a gap in the check.
 
     python opt_mutants.py --seed PATH --work DIR [--jobs N] [--only m01,m02]
+    python opt_mutants.py --check
 
 PATH is a compiler that can build `selfhost/` (the pinned seed), DIR a scratch directory (deleted at the end).
-Nothing in the repository is changed. A new rule in `opt.sq`, `ranges.sq`, `opt_sum.sq`, `codegen.sq` (`magic`) or
-`interp.sq` should come with a mutant here. Standard library only.
+Nothing in the repository is changed. `--check` builds nothing: it says which edits no longer match the sources. A new rule in
+`opt.sq`, `ranges.sq`, `opt_sum.sq`, `codegen.sq` (`magic`) or `interp.sq`, and a new pass, should come with a mutant here. Standard library only.
 """
 import concurrent.futures
 import os
@@ -20,17 +21,20 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 
+# The parts of `siq selfcheck-opt part K` (`optcheck.parts()`).
+PARTS = 18
+
 # (name, what, [(file, old, new)]): `old` must occur exactly once in the file (lines are joined with \n).
 MUTANTS = [
     ("m01", "x <= x folded to false (x < x stays false)",
-     [("opt.sq", "if op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge{\nreturn Fold.FConst(sir.Const.KBool(true))",
-       "if op==sir.SBin.Eq or op==sir.SBin.Ge{\nreturn Fold.FConst(sir.Const.KBool(true))"),
-      ("opt.sq", "if op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Gt{\nreturn Fold.FConst(sir.Const.KBool(false))",
-       "if op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Gt or op==sir.SBin.Le{\nreturn Fold.FConst(sir.Const.KBool(false))")]),
+     [("opt.sq", "if op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge{\nreturn(Fold.FConst(sir.Const.KBool(true))",
+       "if op==sir.SBin.Eq or op==sir.SBin.Ge{\nreturn(Fold.FConst(sir.Const.KBool(true))"),
+      ("opt.sq", "if op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Gt{\nreturn(Fold.FConst(sir.Const.KBool(false))",
+       "if op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Gt or op==sir.SBin.Le{\nreturn(Fold.FConst(sir.Const.KBool(false))")]),
     ("m02", "a shift by the width folded", [("opt.sq", "y<types.int_bits(t)and y<=31", "y<=types.int_bits(t)and y<=31")]),
     ("m03", "0 - x rewritten to x",
-     [("opt.sq", "}else if op==sir.SBin.Sub or op==sir.SBin.Shl or op==sir.SBin.Shr{\nif ky==some(0){",
-       "}else if op==sir.SBin.Sub or op==sir.SBin.Shl or op==sir.SBin.Shr{\nif kx==some(0)and op==sir.SBin.Sub{\nreturn Fold.FCopy(b)\n}\nif ky==some(0){")]),
+     [("opt.sq", "}else if op==sir.SBin.Sub or op==sir.SBin.Shl or op==sir.SBin.Shr{\nlet rn=",
+       "}else if op==sir.SBin.Sub or op==sir.SBin.Shl or op==sir.SBin.Shr{\nif kx==some(0)and op==sir.SBin.Sub{\nreturn(Fold.FCopy(b),\"mutant\")\n}\nlet rn=")]),
     ("m04", "x % 2 folded to 0", [("opt.sq", "}else if op==sir.SBin.Rem{\nif ky==some(1){", "}else if op==sir.SBin.Rem{\nif ky==some(2){")]),
     ("m05", "1 / x rewritten to x",
      [("opt.sq", "}else if op==sir.SBin.Div{\nif ky==some(1){", "}else if op==sir.SBin.Div{\nif kx==some(1){\nreturn Fold.FCopy(b)\n}\nif ky==some(1){")]),
@@ -39,20 +43,20 @@ MUTANTS = [
     ("m07", "x % x folded to 0 (the trap at 0 is dropped)",
      [("opt.sq", "if a==b{\nif op==sir.SBin.Sub or op==sir.SBin.Xor{", "if a==b{\nif op==sir.SBin.Rem{\nreturn Fold.FConst(sir.Const.KInt(0))\n}\nif op==sir.SBin.Sub or op==sir.SBin.Xor{")]),
     ("m08", "x < x folded to true",
-     [("opt.sq", "if op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge{\nreturn Fold.FConst(sir.Const.KBool(true))",
-       "if op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge or op==sir.SBin.Lt{\nreturn Fold.FConst(sir.Const.KBool(true))")]),
+     [("opt.sq", "if op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge{\nreturn(Fold.FConst(sir.Const.KBool(true))",
+       "if op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge or op==sir.SBin.Lt{\nreturn(Fold.FConst(sir.Const.KBool(true))")]),
     ("m09", "negation folded one value past the range", [("opt.sq", "if-x>=r.0 and-x<=r.1{", "if-x>=r.0 and-x<=r.1+1{")]),
     ("m10", "unsigned ~x off by one", [("opt.sq", "(1<<types.int_bits(t))-1-x", "(1<<types.int_bits(t))-2-x")]),
     ("m11", "x == x folded to true on floats",
-     [("opt.sq", "TChar=>return Fold.FConst(sir.Const.KBool(op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge))\n_=>{}",
-       "TChar=>return Fold.FConst(sir.Const.KBool(op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge))\nTFloat(_)=>return Fold.FConst(sir.Const.KBool(op==sir.SBin.Eq))\n_=>{}")]),
+     [("opt.sq", "TChar=>return(Fold.FConst(sir.Const.KBool(op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge)),",
+       "TFloat(_)=>return(Fold.FConst(sir.Const.KBool(op==sir.SBin.Eq)),\"mutant\")\nTChar=>return(Fold.FConst(sir.Const.KBool(op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge)),")]),
     ("m12", "x - x folded to 0 on floats",
      [("opt.sq", "// Booleans and characters compared with themselves.\nif a==b and is_cmp(op){",
        "// Booleans and characters compared with themselves.\nif a==b and op==sir.SBin.Sub{\nreturn Fold.FConst(sir.Const.KInt(0))\n}\nif a==b and is_cmp(op){")]),
-    ("m13", "a fold result one past the type's range accepted", [("opt.sq", "if v>=r.0 and v<=r.1{\nreturn Fold.FConst(sir.Const.KInt(v))", "if v>=r.0 and v<=r.1+1{\nreturn Fold.FConst(sir.Const.KInt(v))")]),
+    ("m13", "a fold result one past the type's range accepted", [("opt.sq", "if v>=r.0 and v<=r.1{\nreturn(Fold.FConst(sir.Const.KInt(v))", "if v>=r.0 and v<=r.1+1{\nreturn(Fold.FConst(sir.Const.KInt(v))")]),
     ("m14", "is_pure: x / 0 droppable", [("opt.sq", "some(KInt(i))=>return i>0 and i<LIM", "some(KInt(i))=>return i>=0 and i<LIM")]),
     ("m15", "is_pure: a shift by the width droppable", [("opt.sq", "some(KInt(i))=>return i>=0 and i<types.int_bits(t)", "some(KInt(i))=>return i>=0 and i<=types.int_bits(t)")]),
-    ("m16", "1 * x rewritten to the wrong operand", [("opt.sq", "if kx==some(1){\nreturn Fold.FCopy(b)", "if kx==some(1){\nreturn Fold.FCopy(a)")]),
+    ("m16", "1 * x rewritten to the wrong operand", [("opt.sq", "if kx==some(1){\nreturn(Fold.FCopy(b)", "if kx==some(1){\nreturn(Fold.FCopy(a)")]),
     ("m17", "3-way compare says less for equal", [("opt.sq", "fn cmp3(x:Int,y:Int)->Int{\nif x<y{", "fn cmp3(x:Int,y:Int)->Int{\nif x<=y{")]),
     ("m18", "ranges.result, sum: upper test one too weak (the sum overflows)", [("ranges.sq", "not((b>0 and a>TOP-b)", "not((b>1 and a>TOP-b+1)")]),
     ("m19", "ranges.result, sum: gives up one value early (sound, less precise)", [("ranges.sq", "not((b>0 and a>TOP-b)", "not((b>0 and a>=TOP-b)")]),
@@ -85,7 +89,7 @@ MUTANTS = [
      [("opt.sq", "let mm=if passes&PMUT_LEN!=0{", "let mm=if true{")],
      "pair_fuse_exhaustive_and_mutants"),
     ("m34", "vector_loops: skips scalar tail element",
-     [("opt.sq", "if passes&VMUT_TAIL!=0{", "if true{")],
+     [("vecloop.sq", "if passes&VMUT_TAIL!=0{", "if true{")],
      "vector_loops_unit_stride_sweep_and_mutants"),
     # Caught by programs whose output is recorded (`BINARY::TEST`):
     ("m35", "sums: one sum given to two variables keeps the second one's number where the condition is false",
@@ -114,6 +118,91 @@ MUTANTS = [
       ("opt.sq", "if h>=funcs.len()or not funcs[h].library or not(funcs[h].name", "if h>=funcs.len()or not(funcs[h].name")], "range_programs::native_code_prints_the_same"),
     ("m45", "ranges: a read of 4 bytes is said to have 31 bits", [("ranges.sq", "return((0,(1<<(8*w.size))-1),false)", "return((0,(1<<(8*w.size-1))-1),false)")],
      "range_programs::native_code_prints_the_same"),
+    # The passes on functions with loops (`passcheck.sq`, parts 10 to 17).
+    ("m46", "sum_loop: the comparison may be used after the loop",
+     [("opt.sq", "if uses[i]!=3 or uses[c]!=1 or uses[x]!=1 or uses[nt]!=1 or", "if uses[i]!=3 or uses[x]!=1 or uses[nt]!=1 or")]),
+    ("m47", "count_loop: the comparison may be used after the loop",
+     [("opt.sq", "if uses[i]!=3 or uses[c]!=1 or uses[x]!=1 or uses[cond]!=1 or", "if uses[i]!=3 or uses[x]!=1 or uses[cond]!=1 or")]),
+    ("m48", "version_loops: nothing bounds the counter of a loop that reads by constants",
+     [("opt.sq", "if most>1 and pairs.is_empty()and", "if most<0 and pairs.is_empty()and")]),
+    ("m49", "nested_sets: the test of the row comes after a trap in the index of the element",
+     [("opt.sq", "if traps or not reads.is_empty(){", "if not reads.is_empty(){")]),
+    ("m50", "ranges: x <= y leaves x below y",
+     [("ranges.sq", "Le=>hi=min2(hi,y.1)", "Le=>hi=min2(hi,if y.1==BOT{BOT}else{y.1-1})")]),
+    ("m51", "ranges: an index at most the length is in the list",
+     [("ranges.sq", "good=true\nneed=false\n}\nLe=>good=true", "good=true\nneed=false\n}\nLe=>{\ngood=true\nneed=false\n}")]),
+    ("m52", "ranges: a read says of its index what is only true after it",
+     [("ranges.sq", "if h==b{self.place[r]<at}else", "if h==b{true}else")]),
+    ("m53", "ranges: a branch says something of a block that others lead to too",
+     [("ranges.sq", "if entries[to]==1 and to!=0{", "if to!=0{")]),
+    ("m54", "ranges: U64, x >= k says that x - (k + 1) fits",
+     [("ranges.sq", "Ge=>op==sir.SBin.Sub and e>=k\n", "Ge=>op==sir.SBin.Sub and e>=k-1\n")]),
+    ("m55", "ranges: a quotient fits whatever the divisor is",
+     [("ranges.sq", "if q.0> -1 or q.1< -1 or p.0>tlo[x]{", "if q.0> -1 or q.1< -1 or p.1>tlo[x]{")]),
+    ("m56", "ranges: a parameter that falls keeps its lower end",
+     [("ranges.sq", "if lo<s.lo[p]{\n", "if lo<s.lo[p]and lo>=0{\n")]),
+    ("m57", "nonneg: a difference of two numbers from 0 up is from 0 up",
+     [("opt.sq", "if op==sir.SBin.Add{\nreturn nonneg(", "if op==sir.SBin.Add or op==sir.SBin.Sub{\nreturn nonneg(")]),
+    ("m58", "unchecked_indexing: the counter may fall",
+     [("opt.sq", "some(s)=>{\nif s<1{\nreturn false\n}\n}\nnone=>return false", "some(_)=>{}\nnone=>return false")]),
+    ("m59", "unchecked_indexing: another list than the one whose length is the bound",
+     [("opt.sq", "if name==\"index\"and len_root(f,args[0],[],mut fuel3)==lroot{", "if name==\"index\"and len_root(f,args[0],[],mut fuel3)>=0{")]),
+    ("m60", "len_root: a parameter that gets two lists has the length of the first",
+     [("opt.sq", "root=r\n}else if root!=r{\nreturn v\n}", "root=r\n}")]),
+    ("m61", "masked_indexing: t[p + j] with j one too many",
+     [("opt.sq", "if below_len(f,i,list,j+1,floors,", "if below_len(f,i,list,j,floors,")]),
+    ("m62", "masked_indexing: len > k is taken for len > k + 1",
+     [("opt.sq", "Gt=>{\nat=t\nmin=k+1\n}", "Gt=>{\nat=t\nmin=k+2\n}")]),
+    ("m63", "hoist: an operation that can trap moves out of the loop",
+     [("opt.sq", "fn hoistable(f:sir.Func,inst:sir.Inst)->Bool{\nmatch inst{\nIBin(_,_,_)=>is_pure(f,inst)", "fn hoistable(f:sir.Func,inst:sir.Inst)->Bool{\nmatch inst{\nIBin(_,_,_)=>true")]),
+    ("m64", "version_loops: the test asks for one element too few",
+     [("opt.sq", "let kend=sh.1+(if name==\"F64x2.load\"or name==\"F64x2.store\"{2}else{1})", "let kend=sh.1+(if name==\"F64x2.load\"or name==\"F64x2.store\"{1}else{0})")]),
+    ("m65", "version_loops, version_blocks: a row may be one shorter than its constant indexes need",
+     [("opt.sq", "if pr.2==-3 and pr.3>kb{\nkb=pr.3\n}", "if pr.2==-3 and pr.3>kb{\nkb=pr.3-1\n}")]),
+    ("m66", "version_blocks: no test before the block",
+     [("opt.sq", "let cur=nest_guards(mut f,nest,b,slow,zero,-1,it,at)", "let cur=b")]),
+    ("m67", "unswitch: both loops take the first way",
+     [("opt.sq", "some(TBranch(_,_,_,e1,ea1))=>f.blocks[bmap[bb]].term=some(sir.Term.TJump(e1,ea1))", "some(TBranch(_,e1,ea1,_,_))=>f.blocks[bmap[bb]].term=some(sir.Term.TJump(e1,ea1))")]),
+    ("m68", "unroll: x <= k taken for x < k",
+     [("opt.sq", "}else if op==sir.SBin.Le{\nt=x<=bound", "}else if op==sir.SBin.Le{\nt=x<bound")]),
+    ("m69", "cse: two reads of one list at two indexes are one",
+     [("opt.sq", "key=((21*2+1)*nv+find(rep,args[0]))*nv+first_const(f,mut ints,find(rep,args[1]))", "key=((21*2+1)*nv+find(rep,args[0]))*nv")]),
+    ("m70", "elemfld: a store to another element than the one that was read",
+     [("opt.sq", "if n3!=\"List.set\"or x3.len()!=3 or x3[0]!=x1[0]or x3[1]!=x1[1]or x3[2]!=s{\ncontinue\n}\nlet et", "if n3!=\"List.set\"or x3.len()!=3 or x3[0]!=x1[0]or x3[2]!=s{\ncontinue\n}\nlet et")]),
+    ("m71", "elem_cse: a read of one field stands for the other",
+     [("opt.sq", "if e.0==r.0 and e.1==j and e.2==k{", "if e.0==r.0 and e.1==j{")]),
+    ("m72", "cell_fwd: a store to another column gives the read its value",
+     [("opt.sq", "if rr==r and cc==c{\nreturn(l,", "if rr==r{\nreturn(l,")]),
+    ("m73", "dispatch: the last of two equal cases wins",
+     [("opt.sq", "if not dup{\ncases.push((l.k,l.ok))\n}", "cases.insert(0,(l.k,l.ok))")]),
+    ("m74", "switch_table: a value below the least case is not tested for",
+     [("opt.sq", "var nonneg=ch\nmatch inst_of(f,x){", "var nonneg=ch or lo==0\nmatch inst_of(f,x){")]),
+    ("m75", "rem_test: the mask is the power of two",
+     [("opt.sq", "sir.Const.KInt(m0-1)", "sir.Const.KInt(m0)")]),
+    ("m76", "vector_loops: nothing says that a stored list is as long as the loop",
+     [("vecloop.sq", "let ok=f.push(cur,sir.Inst.IBin(sir.SBin.Le,n,room),types.Ty.TBool)", "let ok=f.push(cur,sir.Inst.IBin(sir.SBin.Le,zero,room),types.Ty.TBool)")]),
+    ("m77", "cell_sink: of two stores to one row the last stays",
+     [("opt.sq", "if cells[j]==cells[k]{\nlater=true", "if cells[j].0==cells[k].0{\nlater=true")]),
+    ("m78", "cell_promote: a cell that the body stores goes on with its old value",
+     [("opt.sq", "if cells[j]==keys[k]{\nv=stv[j]\n}", "if cells[j]==keys[k]and j>0{\nv=stv[j]\n}")]),
+    ("m79", "params: a parameter that gets two values is the first",
+     [("opt.sq", "if s!=a{\ntrivial=false\nbreak\n}", "if s!=a{\nbreak\n}")]),
+    ("m80", "branch: a branch to one block with two lists of arguments passes the first",
+     [("opt.sq", "if t1==t2 and a1==a2{\nnew=some(sir.Term.TJump(t1,a1))", "if t1==t2{\nnew=some(sir.Term.TJump(t1,a1))")]),
+    ("m81", "cfg: an empty block that branches is passed on its other edge",
+     [("opt.sq", "let pick=if bv{t1}else{t2}\nif pick==t{\nreturn none\n}\ntc=pick\ntargs=if bv{a1}else{a2}", "let pick=if bv{t2}else{t1}\nif pick==t{\nreturn none\n}\ntc=pick\ntargs=if bv{a2}else{a1}")]),
+    ("m82", "iv: a negative dividend is shifted",
+     [("opt_iv.sq", "let nonneg=fa.lo>=0\nif mut_bug or nonneg or exact{", "let nonneg=fa.lo>=-1\nif mut_bug or nonneg or exact{")]),
+    ("m83", "gvn: a - b and b - a are one",
+     [("opt_gvn.sq", "Sub=>mutant", "Sub=>true")]),
+    ("m84", "sums: x < y taken for x <= y",
+     [("opt_sum.sq", "Lt=>if taken{\"lt\"}else{\"ge\"}", "Lt=>if taken{\"le\"}else{\"ge\"}")]),
+    ("m85", "thread_cond: an edge goes to the other target",
+     [("opt.sq", "let pick=if passes&TMUT!=0{not j.2}else{j.2}", "let pick=not j.2")]),
+    ("m86", "dce: an operation that can trap goes when nothing uses it",
+     [("opt.sq", "if not is_pure(f,i){\nmark(v,mut live,mut work)\n}\n}\nDParam(_,_)=>{}\n}\n}\nmatch f.blocks[b].term{\nsome(TBranch(c,_,_,_,_))=>mark(c", "if not is_pure(f,i)and int_ty(f,v).is_none(){\nmark(v,mut live,mut work)\n}\n}\nDParam(_,_)=>{}\n}\n}\nmatch f.blocks[b].term{\nsome(TBranch(c,_,_,_,_))=>mark(c")]),
+    ("m87", "ranges: a dividend that may be 0 or more is never negative",
+     [("ranges.sq", "if p.0>=0{\nk=k|POS", "if p.1>=0{\nk=k|POS")]),
 ]
 
 
@@ -156,7 +245,7 @@ def mutant(seed, work, m):
         shutil.rmtree(dst, ignore_errors=True)
         return name, what, verdict, detail
     fails, crashed, loose = [], [], ""
-    for k in range(10):
+    for k in range(PARTS):
         code, out, err = run([exe, "selfcheck-opt", "part", str(k)], timeout=300)
         lines = out.splitlines()
         fails += [l for l in lines if l.startswith("FAIL")]
@@ -183,7 +272,21 @@ def mutant(seed, work, m):
     return name, what, verdict, "; ".join(result)
 
 
+def check():
+    bad = 0
+    for m in MUTANTS:
+        for file, old, _ in m[2]:
+            n = open(os.path.join(ROOT, "selfhost", "src", file), "rb").read().decode("utf-8").count(old)
+            if n != 1:
+                bad += 1
+                print(f"{m[0]}: the edit of {file} matches {n} times: {old[:60]!r}")
+    print(f"{len(MUTANTS)} mutants, {bad} edits that do not match once")
+    return 1 if bad else 0
+
+
 def main(argv):
+    if argv == ["--check"]:
+        return check()
     seed = work = None
     jobs = 3
     only = None
