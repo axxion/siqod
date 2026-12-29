@@ -53,3 +53,14 @@ fn a_branch_that_does_not_come_back_leaves_nothing_behind() {
 fn a_closure_that_captures_self_is_followed() {
     refused("a method returns a closure over self", "use std.task\nstruct K {\n    p: Ptr[Int]\n}\nimpl K {\n    fn reader(self) -> || -> Int {\n        || unsafe { self.p.read() }\n    }\n}\nfn main() {\n    let f = K { p: unsafe { Ptr.alloc(1) } }.reader()\n    task.scope(|s| {\n        print(s.spawn(f).join())\n    })\n}\n");
 }
+
+/// What a closure over a pointer gives back is judged by its own type: an `Opt[Int]` holds no closure, and an `Opt` or a struct with one in it does.
+#[test]
+fn a_generic_type_holds_a_closure_when_its_argument_does() {
+    let ask = "fn ask[T](f: || -> T) -> T {\n    f()\n}\nstruct Cell[T] {\n    v: T\n}\n";
+    let src = format!("{HEAD}{ask}fn main() {{\n    let p: Ptr[Int] = unsafe {{ Ptr.alloc(1) }}\n    unsafe {{ p.write(7) }}\n    let a = ask(|| some(unsafe {{ p.read() }}))\n    let b = ask(|| Cell {{ v: unsafe {{ p.read() }} }})\n    task.scope(|s| {{\n        print(s.spawn(|| a.unwrap_or(0) + b.v).join())\n    }})\n}}\n");
+    assert_eq!(common::interp(&src), Ok("14\n".to_string()));
+    refused("in an option", &spawned("    let f = some(mk())\n", "s.spawn(|| (f.unwrap_or(clean()))())"));
+    refused("in a generic struct", &spawned("    let c = Cell { v: mk() }\n", "s.spawn(|| (c.v)())").replacen(HEAD, &format!("{HEAD}{ask}"), 1));
+    refused("in an option in a generic struct", &spawned("    let c = Cell { v: some(mk()) }\n", "s.spawn(|| (c.v.unwrap_or(clean()))())").replacen(HEAD, &format!("{HEAD}{ask}"), 1));
+}
