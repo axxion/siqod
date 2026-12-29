@@ -131,6 +131,17 @@ fn a_crash_found_natively_is_the_interpreters_crash() {
     assert!(t.stdout.contains("magic reached"), "{}", t.stdout);
 }
 
+/// A run that fails once and not again (a file, a race of threads) is told as it failed, not with the status 0 of the run that was made to confirm it.
+#[test]
+fn a_failure_that_does_not_come_again_is_told_as_it_was() {
+    let dir = project("use std.fs\nfuzz \"once\"(data: Bytes) {\n    if not fs.exists(\"mark.txt\") {\n        let _w = fs.write_text(\"mark.txt\", \"x\")\n        panic(\"only the first time\")\n    }\n    assert data.len() >= 0\n}\n");
+    let o = fuzz(&dir, &["--native", "--runs", "50", "--no-save"]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("only the first time") && o.stdout.contains("(once: "), "{}{}", o.stdout, o.stderr);
+    assert!(!o.stdout.contains("status 0"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_input_that_runs_too_long_is_a_crash_natively_too() {
     let dir = project("fn spin(data: Bytes) {\n    if data.len() > 1 and data.byte_at(0) == 1 {\n        while true {\n        }\n    }\n}\n\nfuzz \"spin\" (data: Bytes) {\n    spin(data)\n}\n");
