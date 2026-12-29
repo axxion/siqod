@@ -161,8 +161,9 @@ match http.get_within(url,60000){
 ok(r)=>print("{r.body.len()}")
 err(e)=>print("{e}")
 }
-})
+// (Closed first: when a connection could not be made, the server does not wait for it for ever.)
 l.close()
+})
 }
 "#;
 

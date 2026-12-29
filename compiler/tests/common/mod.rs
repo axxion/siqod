@@ -372,7 +372,7 @@ pub fn output_within(cmd: &mut Command) -> std::io::Result<Output> {
 pub fn output_within_input(cmd: &mut Command, input: Option<&[u8]>) -> std::io::Result<Output> {
     let r = run_watched(cmd, input)?;
     if r.timed_out {
-        panic!("{:?} was killed after running for {} s (SIQ_TEST_LIMIT)", cmd, limit());
+        panic!("{cmd:?} did not end: {}", r.describe());
     }
     Ok(r.output)
 }

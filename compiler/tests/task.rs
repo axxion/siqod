@@ -232,6 +232,31 @@ fn idle_sockets_cost_nothing_per_scheduling_turn() {
     assert!(many * 4.0 > few, "100 idle connections: {few:.0} round trips a second, 2000: {many:.0}: the cost of a turn grows with the sockets");
 }
 
+/// The connections of `idle.sq` hold no port of the client's side once they are closed. Windows has 16,384 ports for all connections of the machine and keeps the one of
+/// the side that closed first for two minutes: when that was the client, two runs of the test above within that time left no port for any other program (`connect`: `InUse`),
+/// and programs whose own server waited for that connection never ended. The table of the system is asked, so the load of the machine does not matter.
+#[cfg(windows)]
+#[test]
+fn closed_idle_sockets_hold_no_client_port() {
+    let exe = common::build_exe("idle_ports", include_str!("../../bench/tasks/idle.sq"), &[]).unwrap_or_else(|e| panic!("{e}"));
+    let o = common::output_within(std::process::Command::new(&exe).args(["conns", "300", "10"])).unwrap();
+    let text = common::text(&o.stdout);
+    assert!(o.status.success(), "{text} {}", common::text(&o.stderr));
+    let port = text.lines().find_map(|l| l.trim().strip_prefix("listener on port ")).unwrap_or_else(|| panic!("no port in: {text}"));
+    let table = common::output_within(std::process::Command::new("netstat").args(["-an", "-p", "tcp"])).unwrap();
+    let end = format!(":{port}");
+    let (mut server, mut client) = (0, 0);
+    for line in common::text(&table.stdout).lines() {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if w.len() == 4 && w[3] == "TIME_WAIT" {
+            server += usize::from(w[1].ends_with(&end));
+            client += usize::from(w[2].ends_with(&end));
+        }
+    }
+    assert!(server + client >= 250, "{server} and {client} closed connections of the listener in the table: nothing was looked at");
+    assert!(client < 10, "{client} of 301 closed connections hold a port of the client's side ({server} the listener's)");
+}
+
 /// The Linux runtimes of AArch64 and RISC-V wait with epoll as the x86-64 one does: the system calls of 300 idle connections and 200 round trips, as
 /// `qemu -strace` lists them. No `ppoll` is given more sockets than the scheduler polls before it goes over to epoll, and the round trips are waits of `epoll_pwait`.
 #[cfg(target_os = "linux")]
