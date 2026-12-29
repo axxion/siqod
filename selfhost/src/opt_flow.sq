@@ -1,0 +1,228 @@
+// What several passes of the optimizer ask of the blocks of a function, computed once: which block is on every way to another (the dominators), the
+// arguments that come into a block, and who uses the values of a block. A pass that walked the whole function for each loop or each branch took time that grew with the
+// square of the function (9.1178).
+use pkg.sir
+/// The dominator tree as an interval for each block: `a` is on every way from the entry to `b` when the interval of `b` lies in that of `a`.
+pub struct Dom{
+first:List[Int]
+last:List[Int]
+}
+pub fn dominators(f:sir.Func)->Dom{
+let nb=f.blocks.len()
+let order=f.rpo()
+var num=[-1]*nb
+for i in 0..order.len(){
+num[order[i]]=i
+}
+var preds:List[List[Int]]=[[]]*nb
+for b in order{
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+preds[s].push(b)
+}
+}
+none=>{}
+}
+}
+// Over the numbers in `order`: the nearest common dominator of the predecessors, until nothing changes (Cooper, Harvey, Kennedy).
+var up=[-1]*order.len()
+up[0]=0
+var changed=true
+while changed{
+changed=false
+for i in 1..order.len(){
+var new=-1
+for p in preds[order[i]]{
+var x=num[p]
+if up[x]<0{
+continue
+}
+if new<0{
+new=x
+continue
+}
+while x!=new{
+if x>new{
+x=up[x]
+}else{
+new=up[new]
+}
+}
+}
+if up[i]!=new{
+up[i]=new
+changed=true
+}
+}
+}
+// A dominator stands before what it dominates: the sizes of the subtrees are summed from the end, and each child then takes its part of its parent's interval.
+var size=[1]*order.len()
+var i=order.len()-1
+while i>0{
+size[up[i]]=size[up[i]]+size[i]
+i-=1
+}
+var d=Dom{first:[-1]*nb,last:[-1]*nb}
+var free=[0]*order.len()
+for k in 0..order.len(){
+let at=if k==0{0}else{free[up[k]]}
+if k>0{
+free[up[k]]=at+size[k]
+}
+free[k]=at+1
+d.first[order[k]]=at
+d.last[order[k]]=at+size[k]-1
+}
+d
+}
+impl Dom{
+/// Is block `b` reached from the entry?
+pub fn reached(self,b:Int)->Bool{
+self.first[b]>=0
+}
+/// Is `b` reached, and only through `a` (or `a` itself)?
+pub fn over(self,a:Int,b:Int)->Bool{
+self.first[a]>=0 and self.first[b]>=self.first[a]and self.first[b]<=self.last[a]
+}
+}
+/// The arguments of each edge into each block, in the order of the blocks the edges leave.
+pub fn arrivals(f:sir.Func)->List[List[List[Int]]]{
+var out:List[List[List[Int]]]=[[]]*f.blocks.len()
+for b in f.blocks{
+match b.term{
+some(TJump(x,a))=>out[x].push(a)
+some(TBranch(_,x,a,y,c))=>{
+out[x].push(a)
+out[y].push(c)
+}
+some(TSwitch(_,cs,d))=>{
+for c in cs{
+out[c.1].push([])
+}
+out[d].push([])
+}
+_=>{}
+}
+}
+out
+}
+/// The block each value is made in (-1: none), a parameter in the block that has it.
+pub fn made_in(f:sir.Func)->List[Int]{
+var out=[-1]*f.values.len()
+for b in 0..f.blocks.len(){
+for p in f.blocks[b].params{
+out[p]=b
+}
+for v in f.blocks[b].insts{
+out[v]=b
+}
+}
+out
+}
+/// For each block, the other blocks that use a value made in it, in order.
+pub fn readers(f:sir.Func,made:List[Int])->List[List[Int]]{
+var out:List[List[Int]]=[[]]*f.blocks.len()
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+note_reader(mut out,made[u],b)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+for u in sir.term_uses(t){
+note_reader(mut out,made[u],b)
+}
+}
+none=>{}
+}
+}
+out
+}
+fn note_reader(mut out:List[List[Int]],d:Int,b:Int){
+if d>=0 and d!=b and out[d].last()!=some(b){
+out[d].push(b)
+}
+}
+// What a function holds that a pass of `opt.sq` cannot do without: a function without it is not looked at by the pass, which would make its tables and find nothing.
+/// `Array.at`.
+pub const ARRAY=1
+/// A read of a part of a struct or tuple.
+pub const PART=2
+/// A read of a tag or of a field of a variant.
+pub const VARIANT=4
+/// `index`.
+pub const INDEX=8
+/// `List.set`.
+pub const SET=16
+/// `List.fld`, `List.setfld` and their unchecked forms.
+pub const FLD=32
+/// `index_unchecked`.
+pub const UNCHECKED=64
+/// `List.put2u`.
+pub const PUT=128
+/// A list written out.
+pub const LIST=256
+/// `%`.
+pub const REM=512
+/// An edge to a block that does not stand later: every loop has one.
+pub const BACK=1024
+fn kinds(f:sir.Func)->Int{
+var k=0
+for b in 0..f.blocks.len(){
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,_))=>k=k|name_kind(name)
+DInst(IConst(KList(_)))=>k=k|LIST
+DInst(IBin(Rem,_,_))=>k=k|REM
+DInst(IField(_,_))=>k=k|PART
+DInst(ITupleGet(_,_))=>k=k|PART
+DInst(ITag(_))=>k=k|VARIANT
+DInst(IVariantField(_,_,_))=>k=k|VARIANT
+_=>{}
+}
+}
+let back=match f.blocks[b].term{
+some(TJump(x,_))=>x<=b
+some(TBranch(_,x,_,y,_))=>x<=b or y<=b
+some(TSwitch(_,cs,d))=>d<=b or cs.any(|c|c.1<=b)
+_=>false
+}
+if back{
+k=k|BACK
+}
+}
+k
+}
+fn name_kind(name:Str)->Int{
+if name=="index"{
+INDEX
+}else if name=="list"{
+LIST
+}else if name=="index_unchecked"{
+UNCHECKED
+}else if name=="Array.at"{
+ARRAY
+}else if name=="List.set"{
+SET
+}else if name=="List.put2u"{
+PUT
+}else if name.starts_with("List.fld")or name.starts_with("List.setfld"){
+FLD
+}else{
+0
+}
+}
+/// Does `f` hold all of `need`? `known` is what `kinds` found last (-1: ask again).
+pub fn holds(f:sir.Func,mut known:Int,need:Int)->Bool{
+if known<0{
+known=kinds(f)
+}
+known&need==need
+}
