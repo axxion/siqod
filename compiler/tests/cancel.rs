@@ -1,6 +1,6 @@
 //! 9.272, cancellation and deadlines in `std.task`: `task.scope_fail_fast` (the first failure of a task cancels the others, the scope answers it), `task.with_deadline`
 //! (the result or `TimedOut` by the clock of the scheduler, the virtual one under `--sim`), `net.Group` (the connections a cancelled task would leave open). `tests/cancel/`:
-//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `after_pad.sq` waits after the end of a `with`; `endless.sq` waits in loops without an end; `skipped_var.sq` a `defer` that is skipped and changes a variable; `mut_params.sq` a cancel inside functions with `mut` parameters; `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
+//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `after_pad.sq` waits after the end of a `with`; `endless.sq` waits in loops without an end; `skipped_var.sq` a `defer` that is skipped and changes a variable; `mut_params.sq` a cancel inside functions with `mut` parameters; `many_waits.sq` a cancel at each wait of a function inlined under a `defer`; `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
 //! cancelled task, or one that ends, closes what a `defer` closes on a cancel (9.344) and else nothing); `fanout.sq` runs on every backend.
 
 mod common;
@@ -155,6 +155,13 @@ fn a_skipped_defer_leaves_the_variables_as_they_were() {
 #[test]
 fn a_cancel_ends_a_function_with_mut_parameters() {
     on_both("mut_params");
+}
+
+/// A variable that the call under a `defer` takes and changes gets a reference for the pad; it was taken once and given up after each wait, right only for a call that
+/// waits once on every way through it: with a function inlined there that waits twice or behind a condition the optimized build refused the program with E0900.
+#[test]
+fn a_defer_reads_a_variable_that_the_call_changes_over_many_waits() {
+    on_both("many_waits");
 }
 
 /// A task whose step was running when it was cancelled joined a task it had started, which was cancelled with it, and the program ended with `a task that was cancelled
