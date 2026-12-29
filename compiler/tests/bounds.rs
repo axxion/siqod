@@ -71,6 +71,7 @@ fn a_read_of_a_constant_that_is_built_is_refused() {
         ("tuples", "const W: List[(Int, Int)] = [(1, 2), (3, 4)]", "W[k & 1].0"),
         ("optionals", "const W: List[Opt[Int]] = [some(1), none]", "W[k & 1].unwrap_or(0)"),
         ("a long computed list", "const W: List[Int] = squares(30000)", "W[k & 7]"),
+        ("a list that takes too long to compute", "fn slow() -> List[Int] {\n    var x = [1, 2]\n    for i in 0..3000000 {\n        x.set(i & 1, (x[0] * 3 + i) % 1000)\n    }\n    x\n}\nconst W: List[Int] = slow()", "W[k & 1]"),
         ("a computed text", "const W: Str = \"ab\".repeat(20)", "W.byte_at(k & 1)"),
         ("a text with a value in it", "const N: Int = 4\nconst W: Str = \"a{N}\"", "W.byte_at(k & 1)"),
         ("a number that a list gives", "const W: Int = squares(10).len()", "W + k"),
