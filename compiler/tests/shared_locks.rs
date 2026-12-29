@@ -52,11 +52,12 @@ mod native {
         }
     }
 
-    /// Two, three and forty threads, each holding what the one before it wants: one report, whichever thread sees the circle first.
+    /// Two and more threads, up to as many as can run (64 and the main one, so every row of the table of waiting threads is used), each holding what the
+    /// one before it wants: one report, whichever thread sees the circle first.
     #[test]
     fn threads_that_wait_for_each_other() {
         let exe = build("circle");
-        for n in ["2", "3", "40"] {
+        for n in ["2", "3", "40", "65"] {
             for _ in 0..5 {
                 let o = run(&exe, &[n], None);
                 assert_eq!((o.status, o.stdout.as_str()), (101, ""), "{n}: {}", o.stderr);
