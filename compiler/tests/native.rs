@@ -1543,7 +1543,8 @@ fn network_options_backlog_and_write_parts() {
         return;
     }
     let out = same("net-options", include_str!("lib/net_options.sq"));
-    assert_eq!(out, "connections kept in the backlog 300 failed 0
+    assert_eq!(out, "connections kept in the default backlog 300 failed 0
+connections kept in the backlog 300 failed 0
 the parts arrived together head:body:123 and 300 connections were served
 second listener without the option InUse
 second listener with reuse_port answered true
