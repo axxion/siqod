@@ -1621,7 +1621,7 @@ The last version (below) on Linux, one run each, `conns` 10 / 100 / 1,000 / 10,0
 
 **The order of wake-ups and `--sim`.** Unchanged: ready sockets first, in the order the tasks waited, then times, in the order of the times, those of one time in the order they waited. The tests `net_idle.sq` and `task_timers.sq` check it (300 sockets written to in the reverse order; sleepers started in turn; 40 waits given the very same moment), equal on the interpreter, which polls, and natively, which uses epoll on Linux. `sim.draw` and the clock are read as before (the clock is read when there are timers, at the same places).
 
-**What it does not do.** Windows: `WSAPoll` stays and is linear in the sockets (the table above: 113 round trips a second with 3,000 idle connections, which is the system call; IOCP, or the `AFD` poll that `wepoll` uses, is not done). macOS: `kqueue` is not done (no Mac seed here: nothing was run). Linux on arm64 and riscv64, Android: `poll` (`epoll_wait` is not in the table of those system calls, `epoll_pwait` is). With other threads the scheduler still copies the waiting sockets before it polls (epoll: nothing to copy). The `fdh` table has an entry for every socket number below 1,048,576 that was waited for.
+**What it did not do then** (macOS, the other Linux targets and Windows came later: "The Windows runtime waits with socket notifications" at the end of this file). Windows: `WSAPoll` stays and is linear in the sockets (the table above: 113 round trips a second with 3,000 idle connections, which is the system call; IOCP, or the `AFD` poll that `wepoll` uses, is not done). macOS: `kqueue` is not done (no Mac seed here: nothing was run). Linux on arm64 and riscv64, Android: `poll` (`epoll_wait` is not in the table of those system calls, `epoll_pwait` is). With other threads the scheduler still copies the waiting sockets before it polls (epoll: nothing to copy). The `fdh` table has an entry for every socket number below 1,048,576 that was waited for.
 
 **One-shot numbers do not move** (R.4g, R.4o; `bench/tasks/http.sq`, requests a second, medians, before and after interleaved; Windows 3 runs, Linux 3 runs and, for the two kept-connection lines, 8): Windows 1 x 1,000 1,736 / 1,722; 4 x 250 2,232 / 2,207; 16 x 100 2,065 / 2,162; kept 4 x 250 22,773 / 22,254; kept 16 x 100 22,183 / 21,601. Linux 1 x 1,000 8,139 / 8,509; 4 x 250 9,541 / 8,969; 16 x 100 9,834 / 9,991; kept 4 x 250 (8 runs) 38,342 / 37,629; kept 16 x 100 (8 runs) 39,568 / 40,230. A first run with epoll for every wait was 6 to 14% slower on the kept lines; that is what the threshold of 64 is for.
 
@@ -3804,7 +3804,7 @@ P.16 gave the scheduler epoll on x86-64 Linux and left the other systems with a 
 
 Linux: Snapdragon 7c, WSL 2. macOS: Apple M1; with 20 connections (below the threshold, `poll` in both) 31,749 and 31,665.
 
-**Windows, measured only.** `WSAPoll`, the same program: 5,726, 482 and 79 round trips a second with 100, 1,000 and 3,000 connections on x86-64 (a machine with other work), 4,645, 260 and 37 on ARM64; with 10,000 the connections were not all made in a minute. It is linear in the sockets, 12 to 27 ms a turn at 3,000: a server with more than about 1,000 connections there needs completion ports.
+**Windows, measured only.** `WSAPoll`, the same program: 5,726, 482 and 79 round trips a second with 100, 1,000 and 3,000 connections on x86-64 (a machine with other work), 4,645, 260 and 37 on ARM64; with 10,000 the connections were not all made in a minute. It is linear in the sockets, 12 to 27 ms a turn at 3,000: a server with more than about 1,000 connections there needed something else: the next but one section.
 
 **Tests.** `task.rs`: the round trips beside 2,000 idle connections against those beside 100, on Linux and macOS, and the system calls of both Linux targets under `qemu -strace` (no `ppoll` over more sockets than the scheduler polls before it goes over to epoll). `net_many.sq`: thousands of sockets whose waits end with data, with the other end closed, with a close by another task, with a cancelled task and at a time limit, in rounds that use the numbers of the sockets again.
 
@@ -3821,3 +3821,34 @@ A block went to the free list of the thread that freed it and stayed there, so a
 | the same, 8 threads | 123 to 144 MB | 66 to 68 MB |
 
 The price, programs that do nothing but allocate and free (medians of 11 interleaved runs): trees of small nodes +2.1 % on one thread and +1.7 % on eight, lists of short texts +2.7 % and +2.8 %, blocks of 20 KB -0.2 % and +0.1 %. A program without threads has the allocator it had before.
+
+## The Windows runtime waits with socket notifications
+
+With `WSAPoll` a turn of the scheduler cost the more the more connections waited, and so did setting them up, a turn for each connection that is accepted: 10,000 were not made in a minute. From 64 waits on the scheduler waits as it does on Linux and macOS now, behind the same three intrinsics.
+
+**The three ways**, compared in one program outside the language (one busy connection beside N idle ones, round trips a second; the three were armed on the same sockets at the same time):
+
+| way | 100 | 1,000 | 3,000 | 10,000 | who may write to our memory after a close | documented |
+|---|---:|---:|---:|---:|---|---|
+| `WSAPoll` | 13,227 | 1,195 | 108 | 10 | nobody | yes |
+| receives of zero bytes on a completion port | 26,095 | 28,038 | 32,145 | 30,858 | the system, until the receive has ended | yes |
+| polls of the `AFD` device on a completion port | 25,778 | 27,926 | 25,921 | 26,583 | the system, until the poll has ended | no |
+| `ProcessSocketNotifications` on a completion port | 25,513 | 28,428 | 36,950 | 33,196 | nobody | yes |
+
+(The columns are from different runs on a machine with other work.) A receive of zero bytes says that there is something to read and nothing else: writing, `accept` and `connect` would each need a way of their own. The device tells all of it, but is not documented, and both need buffers that outlive the socket and a cancelled wait. Socket notifications are readiness, once a registration, for all four, and the only thing left after a close is a number in the queue of the port. So that is what the runtime uses.
+
+**What to know of them.** They exist from build 20348 on (Windows 11, Server 2022): the runtime asks `ws2_32.dll` for the function and polls as before when it is not there, on Windows 10 in particular. Only sockets of the system's own provider can be registered; the first refusal of another one sends the scheduler back to polling for the rest of the run (never into a loop of waking and asking again). The end of what a peer sends is no event to read but a "hangup": it is asked for with every wait to read and never with a wait to write alone, which it would wake for nothing for ever. A socket is known to the port by its number and how often that number was closed, so an answer that was still in the queue is not taken for the next socket of the same number (a connection that is being made would have looked made). A socket is taken off the port before it is closed.
+
+`bench/tasks/idle.sq conns N R`, before and after, medians of three alternating runs (one for 3,000 and 10,000), Windows 11 x86-64 on a machine with other work:
+
+| idle connections | before | after |
+|---|---:|---:|
+| 20 (polled in both) | 13,146 | 14,171 |
+| 100 | 7,628 | 20,108 |
+| 1,000 | 613 | 20,141 |
+| 3,000 | 65 | 20,779 |
+| 10,000 | not set up in a minute | 21,600 (20 s with the set-up) |
+
+Windows 11 on ARM64 (Snapdragon 7c, nothing else running): 7,660 and 7,826 with 20, 4,615 and 9,923 with 100, 262 and 9,927 with 1,000, 46 and 9,621 with 3,000, and 9,917 with 10,000 (22 s with the set-up).
+
+**Tests.** `task.rs`: 2,000 idle connections against 100 on Windows too, after a round of connections whose numbers are used again; `net_many.sq` with 1,000 sockets there instead of 500. The two ways back to polling were tried with compilers changed for it (the function missing, every registration refused): the results, the rate and the processor time of before.

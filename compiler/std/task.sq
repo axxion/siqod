@@ -1349,6 +1349,11 @@ told:List[Int]
 /// and the call to wait), from `EP_ENTER` waits until fewer than `EP_LEAVE` are left.
 ep:Int
 epmode:Bool
+/// Windows, per socket number: twice how many sockets of that number were closed (modulo 2^28), plus 1 while the completion port knows the socket. The port is told the
+/// socket as `sys_key`, so an answer about a closed socket that is still in its queue says nothing about the next one with the same number.
+keys:List[Int]
+/// The descriptor that was made, kept when `ep` is given up.
+ep_port:Int
 /// Tasks waiting until a time (of `sys_now`), maybe for a socket too: a binary heap of (time, number of the wait, task),
 /// the first to wake at the top. Per task: its place in the heap (-1: no time).
 hu:List[Int]
@@ -1386,7 +1391,7 @@ const FD_TABLE=1048576
 const EP_ENTER=64
 const EP_LEAVE=24
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,sleepers:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,passed:0,round:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],discarded:[false],waiting:[false],permit:[false],parked:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[],jobs:[],jobs_max:16,gone:[],looked:0}
+task.Sched{current:task.sys_zeros(65),running:0,sleepers:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,passed:0,round:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],discarded:[false],waiting:[false],permit:[false],parked:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,keys:[],ep_port:-1,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[],jobs:[],jobs_max:16,gone:[],looked:0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -2198,7 +2203,7 @@ events.push(e)
 st.told=[]
 // The waits the events are for (a socket that told when nobody waits for it any more, or for the other direction, is nothing).
 for e in events{
-let fd=e/4
+let fd=task.sys_key_socket(st,e/4)
 let flags=e%4
 if fd>=0 and fd<st.fdh.len(){
 var t=st.fdh[fd]
@@ -2233,7 +2238,7 @@ woke.push(t)
 }
 // A socket that told is not told again until it is armed: the tasks that still wait for it need it.
 for e in events{
-task.sys_io_arm(mut st,e/4)
+task.sys_io_arm(mut st,task.sys_key_socket(st,e/4))
 }
 if timed{
 let clock=st.clock
@@ -2423,13 +2428,67 @@ all.push(e)
 }
 all
 }
+/// The name of socket `fd` for the epoll descriptor and in its answers: the number, on Windows with how many of that number were closed above the low 32 bits.
+fn sys_key(st:task.Sched,fd:Int)->Int{
+if Int.os_windows(){
+if fd<st.keys.len(){
+return fd+(st.keys[fd]/2<<32)
+}
+}
+fd
+}
+/// The socket named `key`, or -1 when that one was closed.
+fn sys_key_socket(st:task.Sched,key:Int)->Int{
+if Int.os_windows(){
+let fd=key&4294967295
+return if task.sys_key(st,fd)==key{fd}else{-1}
+}
+key
+}
+/// Windows: ends what the completion port knows of socket `fd`, which is about to be closed (the system asks for it).
+fn sys_key_close(mut st:task.Sched,fd:Int){
+if fd<0 or fd>=st.keys.len()or st.keys[fd]%2==0{
+return
+}
+let _r=task.sys_epoll_arm(st.ep_port,task.sys_key(st,fd),0)
+st.keys.set(fd,(st.keys[fd]+1)%536870912)
+// The end is an answer too. Nobody takes the answers while the sockets are polled.
+if not st.epmode{
+let _old=task.sys_epoll_drain(st.ep_port,0)
+}
+}
 /// Has the epoll descriptor tell once when socket `fd` can be read or written, as the tasks waiting for it need (none: nothing).
 fn sys_io_arm(mut st:task.Sched,fd:Int){
-if st.ep<0 or fd<0 or fd>=st.fdh.len(){
+if st.ep<0 or fd<0{
+return
+}
+if fd>=st.fdh.len(){
+// A number past the tables: its task could not be found by it. (Windows gives handles that are multiples of 4; Linux and macOS never come here.)
+if Int.os_windows(){
+st.ep=-1
+st.epmode=false
+}
 return
 }
 let events=(if st.fdr[fd]>0{1}else{0})+(if st.fdw[fd]>0{4}else{0})
 if events>0{
+if Int.os_windows(){
+while st.keys.len()<=fd{
+st.keys.push(0)
+}
+let r=task.sys_epoll_arm(st.ep,task.sys_key(st,fd),events)
+if r==0{
+st.keys.set(fd,st.keys[fd]/2*2+1)
+}else if r==-10038{
+// Not a socket (any more).
+st.told.push(task.sys_key(st,fd)*4+3)
+}else{
+// A socket of another provider than the system's own cannot be waited for this way: from here on all are polled.
+st.ep=-1
+st.epmode=false
+}
+return
+}
 if task.sys_epoll_arm(st.ep,fd,events)<0{
 st.told.push(fd*4+3)
 }
@@ -2454,6 +2513,7 @@ st.ep=task.sys_epoll_new()
 if st.ep<0{
 st.ep=-1
 }
+st.ep_port=st.ep
 }
 if st.ep>=0{
 // Every wait there is gets armed once.
@@ -2494,6 +2554,9 @@ return false
 st.shut.set(fd,true)
 }
 st=task.sys_wake_waiters(own st,fd)
+if Int.os_windows(){
+task.sys_key_close(mut st,fd)
+}
 while st.polled.contains(fd*2)or st.polled.contains(fd*2+1){
 task.sys_put(own st)
 task.sys_idle()
@@ -4069,11 +4132,12 @@ places.push(i)
 }
 places
 }
-/// An epoll descriptor for the scheduler's waits for sockets, or -1 where there is none (only native programs for Linux have it, and for macOS,
-/// where it is a kqueue behind the same three functions: the scheduler polls elsewhere, and under the interpreter).
+/// An epoll descriptor for the scheduler's waits for sockets, or -1 where there is none (only native programs for Linux have it, and behind the same three functions those for macOS,
+/// a kqueue, and for Windows 11 and Server 2022, a completion port with socket notifications: the scheduler polls elsewhere, and under the interpreter).
 @intrinsic
 fn sys_epoll_new()->Int
-/// Has descriptor `ep` tell once (`EPOLLONESHOT`, `EV_ONESHOT`) when socket `fd` has one of `events` (1 to read, 4 to write): 0, or -errno.
+/// Has descriptor `ep` tell once (`EPOLLONESHOT`, `EV_ONESHOT`) when socket `fd` has one of `events` (1 to read, 4 to write): 0, or -errno. On
+/// Windows `fd` is a `sys_key`, and no events end the registration.
 @intrinsic
 fn sys_epoll_arm(ep:Int,fd:Int,events:Int)->Int
 /// The sockets of `ep` that told, after at most `ms` milliseconds (-1: no limit): `socket * 4`, plus 1 when it can be read (or failed,

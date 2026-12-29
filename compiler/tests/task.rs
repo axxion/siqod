@@ -209,13 +209,25 @@ fn idle_timers_cost_nothing_per_scheduling_turn_natively() {
     assert!(many * 4.0 > few, "300 sleepers: {few:.0} round trips a second, 30000 sleepers: {many:.0}: the cost of a turn grows with the timers");
 }
 
-/// 9.58, Linux (epoll) and macOS (a kqueue); Windows' `WSAPoll` is linear in the sockets: 2,000 idle connections, each with a task waiting with a
+/// 9.58, Linux (epoll), macOS (a kqueue) and Windows (socket notifications, from build 20348 on; an older one polls and is left out): 2,000 idle connections, each with a task waiting with a
 /// time limit, slow the round trips of one busy connection by at most a factor of four against 100 (polling every socket made it 40).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn idle_sockets_cost_nothing_per_scheduling_turn_on_linux_and_macos() {
+fn idle_sockets_cost_nothing_per_scheduling_turn() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryA(name: *const u8) -> *mut std::ffi::c_void;
+            fn GetProcAddress(library: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+        }
+        if unsafe { GetProcAddress(LoadLibraryA(c"ws2_32.dll".as_ptr().cast()), c"ProcessSocketNotifications".as_ptr().cast()) }.is_null() {
+            eprintln!("skipped: this Windows has no socket notifications");
+            return;
+        }
+    }
     let exe = common::build_exe("idle_conns", include_str!("../../bench/tasks/idle.sq"), &[]).unwrap_or_else(|e| panic!("{e}"));
-    let best = |n: usize| (0..3).map(|_| idle_rate(&exe, "conns", n, 3000)).fold(0.0, f64::max);
+    // `again`: the numbers of the sockets were used before (on Windows a socket is known to the completion port by its number and how often that was closed).
+    let best = |n: usize| (0..3).map(|_| idle_rate(&exe, "again", n, 3000)).fold(0.0, f64::max);
     let (few, many) = (best(100), best(2000));
     assert!(many * 4.0 > few, "100 idle connections: {few:.0} round trips a second, 2000: {many:.0}: the cost of a turn grows with the sockets");
 }

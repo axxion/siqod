@@ -1413,6 +1413,21 @@ index=im.names.len()-1
 }
 a.call_m(x64.Mem.MSym(runtime.windows_imports().len()+index))
 }
+// A call of the kernel32 function `name`, imported on first use.
+fn k32(mut a:x64.Asm,mut im:Imports,name:Str){
+var index=-1
+for k in 0..im.names.len(){
+if index<0 and im.names[k]==name{
+index=k
+}
+}
+if index<0{
+im.names.push(name)
+im.libs.insert(name,"kernel32")
+index=im.names.len()-1
+}
+a.call_m(x64.Mem.MSym(runtime.windows_imports().len()+index))
+}
 // A call of the iphlpapi function `name`, imported on first use.
 fn iphlp(mut a:x64.Asm,mut im:Imports,name:Str){
 var index=-1
@@ -1472,7 +1487,152 @@ a.jcc(x64.CC_NE,v4)
 a.store_imm(x64.Size.B16,x64.mem_base(RSP,64),23)
 a.bind(v4)
 }
-pub fn emit_windows(mut a:x64.Asm,rt:runtime.Runtime,s:sys.Sys,n:Net,mut strings:runtime.Strings,mut im:Imports,sim:Bool){
+// The three routines behind `task.sys_epoll_new`, `_arm` and `_wait` on Windows: socket notifications (`ProcessSocketNotifications` of Winsock) on a completion port. It is the
+// documented way to be told of readiness, once a registration (`SOCK_NOTIFY_TRIGGER_ONESHOT`, level-triggered), for reading, writing, accepting and connecting alike, and the system
+// keeps no address of ours: an answer that comes after the socket was closed is a number in the queue of the port. Windows has it from build 20348 on (Windows 11, Server 2022), so
+// its address is asked for (`notify`, a word of the data) and there is no descriptor where it is missing: the scheduler polls then.
+fn emit_notify(mut a:x64.Asm,rt:runtime.Runtime,s:sys.Sys,n:Net,mut im:Imports,notify:Int){
+let lib=a.new_label()
+let function=a.new_label()
+runtime.c_string(mut a,lib,"ws2_32.dll")
+runtime.c_string(mut a,function,"ProcessSocketNotifications")
+// epnew: a completion port, or -1.
+sys.start(mut a,n.epnew)
+if true{
+let missing=a.new_label()
+sys.enter(mut a,W_FRAME)
+a.lea(RCX,x64.Mem.MLabel(lib))
+k32(mut a,mut im,"GetModuleHandleA")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,missing)
+a.mov_rr(B64,RCX,RAX)
+a.lea(RDX,x64.Mem.MLabel(function))
+k32(mut a,mut im,"GetProcAddress")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,missing)
+a.store(B64,x64.mem_data(notify),RAX)
+a.mov_ri(RCX,-1)
+a.mov_ri(RDX,0)
+a.mov_ri(R8,0)
+a.mov_ri(R9,0)
+k32(mut a,mut im,"CreateIoCompletionPort")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,missing)
+sys.leave(mut a,W_FRAME)
+a.bind(missing)
+a.mov_ri(RAX,-1)
+sys.leave(mut a,W_FRAME)
+}
+// eparm: has the port rdi told once when the socket in the low 32 bits of rsi, the key of its answers, has one of the events rdx (1 to read, 4 to write); without an event the
+// registration ends. 0, or -error (of the call, or of the registration: `WSAEINVAL` for a socket of another provider). The end of what the peer sends is no event to read but a
+// "hangup", which is asked for by those who read only: a wait to write would be told of it again and again.
+sys.start(mut a,n.eparm)
+if true{
+let remove=a.new_label()
+let writes=a.new_label()
+let go=a.new_label()
+let failed=a.new_label()
+sys.enter(mut a,W_FRAME)
+a.store(B64,x64.mem_base(RSP,72),RSI)
+a.mov_rr(B32,RAX,RSI)
+a.store(B64,x64.mem_base(RSP,64),RAX)
+a.test_rr(B64,RDX,RDX)
+a.jcc(x64.CC_E,remove)
+// SOCK_NOTIFY_OP_ENABLE, one-shot and level-triggered; the filter IN | HANGUP, OUT.
+a.mov_ri(RAX,0x05010000)
+a.mov_rr(B64,RCX,RDX)
+a.alu_ri(x64.ALU_AND,B64,RCX,1)
+a.jcc(x64.CC_E,writes)
+a.alu_ri(x64.ALU_OR,B64,RAX,5)
+a.bind(writes)
+a.alu_ri(x64.ALU_AND,B64,RDX,4)
+a.jcc(x64.CC_E,go)
+a.alu_ri(x64.ALU_OR,B64,RAX,2)
+a.jmp(go)
+a.bind(remove)
+a.mov_ri(RAX,0x00040000)
+a.bind(go)
+a.store(B64,x64.mem_base(RSP,80),RAX)
+a.mov_rr(B64,RCX,RDI)
+a.mov_ri(RDX,1)
+a.lea(R8,x64.mem_base(RSP,64))
+a.mov_ri(R9,0)
+a.store_imm(B64,sys.stack_arg(0),0)
+a.store_imm(B64,sys.stack_arg(1),0)
+a.store_imm(B64,sys.stack_arg(2),0)
+a.call_win(x64.mem_data(notify))
+a.mov_rr(B32,RAX,RAX)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,failed)
+a.load(B32,RAX,x64.mem_base(RSP,84))
+a.bind(failed)
+a.unary(x64.UN_NEG,B64,RAX)
+sys.leave(mut a,W_FRAME)
+}
+// epwait: waits at most rsi milliseconds (-1: for ever) at the port rdi; a list with `key * 4`, plus 1 for a socket that can be read (or failed, or whose peer is done) and 2 for
+// one that can be written (or failed). The answer to the end of a registration has neither; it is in the list, as a full answer (256) is the sign that there is more.
+sys.start(mut a,n.epwait)
+if true{
+let scan=a.new_label()
+let done=a.new_label()
+sys.enter(mut a,W_FRAME)
+a.mov_rr(B64,R12,RDI)
+a.mov_rr(B64,R13,RSI)
+// 256 `OVERLAPPED_ENTRY`: the key at 0, the events at 24.
+a.mov_ri(RDI,256*32)
+a.call(rt.alloc)
+a.mov_rr(B64,R14,RAX)
+a.store_imm(B64,x64.mem_base(RSP,80),0)
+a.mov_rr(B64,RCX,R12)
+a.mov_rr(B64,RDX,R14)
+a.mov_ri(R8,256)
+a.lea(R9,x64.mem_base(RSP,80))
+a.store(B64,sys.stack_arg(0),R13)
+a.store_imm(B64,sys.stack_arg(1),0)
+k32(mut a,mut im,"GetQueuedCompletionStatusEx")
+a.load(B32,RBX,x64.mem_base(RSP,80))
+a.mov_rr(B32,RAX,RAX)
+a.mov_ri(R11,0)
+a.test_rr(B64,RAX,RAX)
+a.cmov(x64.CC_E,B64,RBX,R11)
+a.call(s.empty_list)
+a.mov_rr(B64,R15,RAX)
+a.mov_ri(R12,0)
+a.bind(scan)
+a.alu_rr(x64.ALU_CMP,B64,R12,RBX)
+a.jcc(x64.CC_AE,done)
+a.mov_rr(B64,R9,R12)
+a.shift_ri(x64.SH_SHL,B64,R9,5)
+a.load(B64,RDX,x64.mem_indexed(R14,R9,1,0))
+a.load(B32,RAX,x64.mem_indexed(R14,R9,1,24))
+a.shift_ri(x64.SH_SHL,B64,RDX,2)
+// IN 1, OUT 2, HANGUP 4, ERR 0x40.
+a.mov_rr(B64,RCX,RAX)
+a.alu_ri(x64.ALU_AND,B64,RCX,0x45)
+a.mov_ri(R10,0)
+a.mov_ri(R11,1)
+a.test_rr(B64,RCX,RCX)
+a.cmov(x64.CC_NE,B64,R10,R11)
+a.alu_rr(x64.ALU_OR,B64,RDX,R10)
+a.alu_ri(x64.ALU_AND,B64,RAX,0x42)
+a.mov_ri(R10,0)
+a.mov_ri(R11,2)
+a.test_rr(B64,RAX,RAX)
+a.cmov(x64.CC_NE,B64,R10,R11)
+a.alu_rr(x64.ALU_OR,B64,RDX,R10)
+a.mov_rr(B64,RDI,R15)
+a.mov_rr(B64,RSI,RDX)
+a.call(s.append)
+a.mov_rr(B64,R15,RAX)
+a.alu_ri(x64.ALU_ADD,B64,R12,1)
+a.jmp(scan)
+a.bind(done)
+sys.free(mut a,rt,R14)
+a.mov_rr(B64,RAX,R15)
+sys.leave(mut a,W_FRAME)
+}
+}
+pub fn emit_windows(mut a:x64.Asm,rt:runtime.Runtime,s:sys.Sys,n:Net,mut strings:runtime.Strings,mut im:Imports,notify:Int,sim:Bool){
 let empty=runtime.str_label(mut a,mut strings,"")
 emit_status(mut a,n,windows_codes())
 // startup: WSAStartup(2.2, data); the data (408 bytes) is not kept.
@@ -1840,6 +2000,7 @@ a.mov_rr(B64,R8,R12)
 ws(mut a,mut im,"WSAPoll")
 a.movsx_rr(B32,RAX,RAX)
 poll_ready(mut a,rt,s,W_FRAME,4,B64)
+emit_notify(mut a,rt,s,n,mut im,notify)
 // udp_open: a non-blocking datagram socket bound to the address (rdi), its address reusable when rsi is not 0.
 sys.start(mut a,n.ubind)
 if true{
