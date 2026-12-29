@@ -1,6 +1,6 @@
 //! 9.272, cancellation and deadlines in `std.task`: `task.scope_fail_fast` (the first failure of a task cancels the others, the scope answers it), `task.with_deadline`
 //! (the result or `TimedOut` by the clock of the scheduler, the virtual one under `--sim`), `net.Group` (the connections a cancelled task would leave open). `tests/cancel/`:
-//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `after_pad.sq` waits after the end of a `with`; `endless.sq` waits in loops without an end; `skipped_var.sq` a `defer` that is skipped and changes a variable; `mut_params.sq` a cancel inside functions with `mut` parameters; `many_waits.sq` a cancel at each wait of a function inlined under a `defer`; `folded_defer.sq` a program whose only `defer` is folded away; `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
+//! `defer_cancel.sq` the `defer`s of cancelled tasks (9.344); `after_pad.sq` waits after the end of a `with`; `endless.sq` waits in loops without an end; `skipped_var.sq` a `defer` that is skipped and changes a variable; `mut_params.sq` a cancel inside functions with `mut` parameters; `many_waits.sq` a cancel at each wait of a function inlined under a `defer`; `lent_place.sq` one in a call that was lent an element; `folded_defer.sq` a program whose only `defer` is folded away; `sim_cancel.sq` is `test` blocks over `net.fake` run by `siq test` and by `--sim` with 100 seeds; `probe_cancel.sq` is step 1 of the item on the network for tests (a
 //! cancelled task, or one that ends, closes what a `defer` closes on a cancel (9.344) and else nothing); `fanout.sq` runs on every backend.
 
 mod common;
@@ -162,6 +162,13 @@ fn a_cancel_ends_a_function_with_mut_parameters() {
 #[test]
 fn a_defer_reads_a_variable_that_the_call_changes_over_many_waits() {
     on_both("many_waits");
+}
+
+/// An element lent to a call (`f(mut w.ns[0])`) is out of its container, with an empty value in its place: a `defer` that a cancel ran read that one, or an empty
+/// container (the list of `f(mut w.ns[1])` had no element at all: `index out of bounds`).
+#[test]
+fn a_defer_finds_what_a_lent_element_held() {
+    on_both("lent_place");
 }
 
 /// Whether a program has pads was asked twice, before the optimizer for the scheduler and after it for the frames. With the only `defer` behind a condition that folds to false
