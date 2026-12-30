@@ -1944,25 +1944,24 @@ fn the_methods_of_a_private_trait_are_private_to_its_module() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 
+/// A source that is embedded too (`comptime embed("lib.sq")`) is one file of the archive. One file under two spellings stays refused: on a system that tells them apart the
+/// unpacked package would miss one of them.
 #[test]
-fn pkg_pack_deduplicates_embedded_files_by_case_key() {
-    let dir = scratch("embed-case");
+fn a_source_that_is_embedded_too_is_packed_once() {
+    let dir = scratch("embed-source");
     std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"embed_case\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(dir.join("siq.toml"), "[package]\nname = \"embed_source\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
     std::fs::write(dir.join("src/data.bin"), b"hello").unwrap();
-    // On case-insensitive filesystems (Windows/macOS), "data.bin" and "DATA.BIN" resolve to the same file.
-    // Embedding both, or embedding an already-included source file ("lib.sq"), must check AND pack cleanly.
-    let lib_src = if cfg!(any(windows, target_os = "macos")) {
-        "pub const A: Bytes = comptime embed(\"data.bin\")\npub const B: Bytes = comptime embed(\"DATA.BIN\")\npub const C: Bytes = comptime embed(\"lib.sq\")\n"
-    } else {
-        "pub const A: Bytes = comptime embed(\"data.bin\")\npub const C: Bytes = comptime embed(\"lib.sq\")\n"
-    };
-    std::fs::write(dir.join("src/lib.sq"), lib_src).unwrap();
+    std::fs::write(dir.join("src/lib.sq"), "pub const A: Bytes = comptime embed(\"data.bin\")\npub const C: Bytes = comptime embed(\"lib.sq\")\n").unwrap();
     let chk = siq(&dir, &["check"]);
     assert!(chk.status.success(), "check: {}{}", text(&chk.stdout), text(&chk.stderr));
-    let out_pkg = dir.join("out.siqpkg");
-    let pack = siq(&dir, &["pkg", "pack", ".", "-o", out_pkg.to_str().unwrap()]);
+    let pack = siq(&dir, &["pkg", "pack", ".", "-o", "out.siqpkg"]);
     assert!(pack.status.success(), "pack: {}{}", text(&pack.stdout), text(&pack.stderr));
-    assert!(out_pkg.is_file());
+    if cfg!(any(windows, target_os = "macos")) {
+        std::fs::write(dir.join("src/lib.sq"), "pub const A: Bytes = comptime embed(\"data.bin\")\npub const B: Bytes = comptime embed(\"DATA.BIN\")\n").unwrap();
+        let pack = siq(&dir, &["pkg", "pack", ".", "-o", "two.siqpkg"]);
+        assert!(!pack.status.success(), "one file under two spellings was packed");
+        assert!(text(&pack.stderr).contains("differ only by case"), "{}", text(&pack.stderr));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
