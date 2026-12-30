@@ -234,3 +234,21 @@ fn many_constants_that_never_end_share_what_a_build_gives_them() {
     let reads: String = (0..n).map(|i| format!("print(C{i}[0])\n")).collect();
     builds("constants that never end", "quad-consts", &format!("{consts}fn main(){{\n{reads}}}\n"), 30);
 }
+
+#[test]
+fn a_very_long_integer_literal_is_rejected_in_linear_time() {
+    let big_dec = format!("fn main(){{\nlet _x={}\n}}\n", "9".repeat(300_000));
+    let o = run("quad-bigint-dec", &["check", "--brief"], &big_dec, 5);
+    answers("300k decimal digits", &o, 5);
+    assert!(o.stderr.contains("E0004"), "{}", o.stderr);
+
+    let big_hex = format!("fn main(){{\nlet _x=0x{}\n}}\n", "f".repeat(300_000));
+    let o = run("quad-bigint-hex", &["check", "--brief"], &big_hex, 5);
+    answers("300k hex digits", &o, 5);
+    assert!(o.stderr.contains("E0004"), "{}", o.stderr);
+
+    let big_zeros = format!("fn main(){{\nlet _x={}1\n}}\n", "0".repeat(300_000));
+    let o = run("quad-bigint-zeros", &["check", "--brief"], &big_zeros, 5);
+    answers("300k leading zeros", &o, 5);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+}
