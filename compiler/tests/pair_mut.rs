@@ -88,3 +88,73 @@ fn main() {
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
 }
+
+/// Places beside each other in one variable: a field and an element, a receiver and an argument, three places, a part of a tuple; a copy of the variable keeps its value.
+#[test]
+fn mut_places_beside_each_other_all_keep_their_change() {
+    let src = r#"struct P {
+    xs: List[List[Int]]
+    n: Int
+    l: List[Int]
+}
+impl P {
+    fn eat(mut self, mut o: List[Int]) {
+        self.l.push(o.len())
+        o.push(self.n)
+    }
+}
+struct W {
+    p: P
+    ps: List[P]
+    m: Map[Str, List[List[Int]]]
+    t: (List[List[Int]], P)
+}
+fn li(mut a: List[Int], mut b: Int) {
+    a.push(b)
+    b += a.len()
+}
+fn il(mut b: Int, mut a: List[Int]) {
+    a.push(b)
+    b += a.len()
+}
+fn ii(mut a: Int, mut b: Int) {
+    a += 1
+    b += 100
+}
+fn three(mut a: List[Int], mut b: List[Int], mut c: List[Int]) {
+    a.push(1)
+    b.push(a.len())
+    c.push(b.len())
+}
+fn mk(k: Int) -> P {
+    P { xs: [[k], [k + 1]], n: k, l: [k] }
+}
+fn main() {
+    var w = W { p: mk(1), ps: [mk(10), mk(20)], m: Map.new(), t: ([[7], [8]], mk(30)) }
+    w.m["a"] = [[1], [2]]
+    let keep = w
+    li(mut w.p.xs[0], mut w.p.n)
+    il(mut w.p.n, mut w.p.l)
+    print("{w.p.xs} {w.p.n} {w.p.l}")
+    ii(mut w.t.1.n, mut w.t.1.xs[0][0])
+    ii(mut w.p.n, mut w.p.xs[1][0])
+    print("{w.t.1.n} {w.t.1.xs} {w.p.n} {w.p.xs}")
+    three(mut w.ps[0].l, mut w.ps[1].xs[0], mut w.m["a"][1])
+    three(mut w.t.0[1], mut w.t.1.l, mut w.t.0[0])
+    print("{w.ps[0].l} {w.ps[1].xs} {w.m["a"]} {w.t.0} {w.t.1.l}")
+    w.ps[0].eat(mut w.ps[1].l)
+    w.p.eat(mut w.t.1.xs[1])
+    print("{w.ps[0].l} {w.ps[1].l} {w.p.l} {w.t.1.xs}")
+    print("{keep.p.xs} {keep.p.n} {keep.ps[0].l} {keep.m["a"]} {keep.t.0} {keep.t.1.n}")
+}
+"#;
+    let want = "[[1, 1], [2]] 5 [1, 3]\n31 [[130], [31]] 6 [[1, 1], [102]]\n[10, 1] [[20, 2], [21]] [[1], [2, 2]] [[7, 2], [8, 1]] [30, 2]\n[10, 1, 1] [20, 10] [1, 3, 1] [[130], [31, 6]]\n[[1], [2]] 1 [10] [[1], [2]] [[7], [8]] 30\n";
+    assert_eq!(common::interp(src).unwrap(), want, "interpreter");
+    for flags in [&["--check-leaks"][..], &["--check-leaks", "--no-opt"][..]] {
+        let exe = common::build_exe("pm_beside", src, flags).unwrap();
+        let o = common::run_exe(&exe, &[]);
+        assert!(o.status.success(), "{flags:?}: {}", common::text(&o.stderr));
+        assert_eq!(common::text(&o.stdout), want, "{flags:?}");
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}

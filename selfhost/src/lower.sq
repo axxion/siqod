@@ -134,6 +134,8 @@ pub reflect_index:Map[Int,Int]
 pub pcache:Map[Int,Int]
 // The deep places (7.19) taken out of their containers and not yet put back, by the span of the place.
 pub ptake:Map[Int,TakeChain]
+// The `mut` places (the receiver of a changing method too) of the call whose places are being taken.
+pub places:List[ast.Expr]
 // The value of each index of the place of the assignment being lowered, by the span of the index: evaluated once, before the right-hand side.
 pub icache:Map[Int,Int]
 // The `noalloc { .. }` blocks (7.9a) written in this function, by the span of their braces; the function gets a mark for each.
@@ -158,6 +160,8 @@ pub ety:types.Ty
 }
 pub struct TakeChain{
 pub root:ast.Expr
+// Another `mut` place of the same call starts at the same variable: the variable kept its containers, with a placeholder for the place alone.
+pub beside:Bool
 pub levels:List[TakeLevel]
 // What was taken out: a cancel during the call puts it back for the `defer`s that run then (`unwind_pad`).
 pub was:Int
@@ -385,7 +389,7 @@ fn empty_func()->sir.Func{
 sir.new_func("",[],types.Ty.TUnit,[])
 }
 fn new_fs(f:sir.Func,subst:Map[Str,types.Ty],ret_ty:types.Ty)->Fs{
-Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:[true],incomplete:[[]],preds:[[]],unsealed:0,single_val:Map.new(),write_epoch:0,var_epoch:Map.new(),join_dom:[(-1,-1)],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],tc:none,temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),icache:Map.new(),nablocks:[],roots:[],whole:Map.new(),held:[],in_pad:false}
+Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:[true],incomplete:[[]],preds:[[]],unsealed:0,single_val:Map.new(),write_epoch:0,var_epoch:Map.new(),join_dom:[(-1,-1)],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],tc:none,temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),places:[],icache:Map.new(),nablocks:[],roots:[],whole:Map.new(),held:[],in_pad:false}
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
@@ -2260,20 +2264,60 @@ cur=e
 _=>{}
 }
 }
-// Rebuild the path with the placeholder only at the leaf so the root keeps all intermediate containers intact
-// when a second `mut` place of the same root is taken for the same call (`f(mut s.xs[0], mut s.xs[1])`).
-var back=levels[levels.len()-1].cont
+// The variable holds the outermost container, with its placeholder, from here to the store back. Another place of the same variable taken for the
+// same call (`f(mut s.xs[0], mut s.xs[1])`) goes through the same containers: they are put back then, with a placeholder for this place alone.
+let beside=levels.len()>1 and self.is_beside(nodes[0])
+var back=levels[0].cont
+if beside{
+back=levels[levels.len()-1].cont
 var rk=levels.len()-1
 while rk>0{
 rk-=1
 back=self.put_level(levels[rk],levels[rk].cont,back)
 }
+}
 self.assign(nodes[0],back)
-let _p=self.fs.ptake.insert(span_key(place),TakeChain{root:nodes[0],levels:levels,was:cur})
+let _p=self.fs.ptake.insert(span_key(place),TakeChain{root:nodes[0],beside:beside,levels:levels,was:cur})
 cur
 }
 }
 }
+// The places of the call are read. What was kept of a container (`pcache`) is of before the first of several places goes back: the next one would put it back with the old value
+// of the first (`f(mut w.p.a, mut w.p.b)`).
+fn places_read(mut self){
+if self.fs.places.len()>1{
+self.fs.pcache=Map.new()
+}
+self.fs.places=[]
+}
+// Whether two or more of the places of the call start at the variable `root`.
+fn is_beside(self,root:ast.Expr)->Bool{
+if self.fs.places.len()<2{
+return false
+}
+var n=0
+for p in self.fs.places{
+var at=p
+loop{
+match at.kind{
+Field{base,..}=>at=base
+TupleField{base,..}=>at=base
+Index{base,..}=>at=base
+_=>break
+}
+}
+let same=match(at.kind,root.kind){
+(SelfValue,SelfValue)=>true
+(Ident(_),Ident(_))=>self.local_of(at.span.lo)==self.local_of(root.span.lo)
+_=>false
+}
+if same{
+n+=1
+}
+}
+n>1
+}
+// The container of level `lv`, `cont`, with `val` in its place.
 fn put_level(mut self,lv:TakeLevel,cont:Int,val:Int)->Int{
 match lv.kind{
 0=>self.emit(sir.Inst.IBuiltin("List.set",[cont,lv.sel,val]),lv.cty)
@@ -2310,13 +2354,49 @@ true
 none=>false
 }
 }
+// `v` in the place that `ch`, the only one of its variable, was taken out of.
+fn put_alone(mut self,ch:TakeChain,v:Int){
+var cur=v
+var k=ch.levels.len()
+while k>0{
+k-=1
+let lv=ch.levels[k]
+// The outermost container is the variable as it is now (see `expr_mut`).
+let cont=if k==0{self.expr(ch.root)}else{lv.cont}
+match lv.kind{
+0=>cur=self.emit(sir.Inst.IBuiltin("List.set",[cont,lv.sel,cur]),lv.cty)
+3=>{
+let r=self.call_inherent(lv.cty,"put",[cont,lv.sel,cur],types.Ty.TTuple([types.Ty.TUnit,lv.cty]))
+cur=self.emit(sir.Inst.ITupleGet(r,1),lv.cty)
+}
+1=>cur=self.emit(sir.Inst.ISetField(cont,lv.sel,cur),lv.cty)
+_=>{
+var parts:List[Int]=[]
+match lv.cty{
+TTuple(ts)=>{
+for j in 0..ts.len(){
+if j==lv.sel{
+parts.push(cur)
+}else{
+parts.push(self.emit(sir.Inst.ITupleGet(cont,j),ts[j]))
+}
+}
+}
+_=>{}
+}
+cur=self.emit(sir.Inst.ITuple(parts),lv.cty)
+}
+}
+}
+self.assign(ch.root,cur)
+}
 // `v` in the place that `ch` was taken out of.
 fn put_chain(mut self,ch:TakeChain,v:Int){
-if ch.levels.len()==1{
-let cur=self.put_level(ch.levels[0],self.expr(ch.root),v)
-self.assign(ch.root,cur)
+if not ch.beside{
+self.put_alone(ch,v)
 return
 }
+// The containers are in the variable, as the places that went back before left them: down to the place, and out again.
 var cur=self.expr(ch.root)
 var conts:List[Int]=[]
 for k in 0..ch.levels.len()-1{
@@ -6065,14 +6145,15 @@ cv
 // ------------------------------------------------------------ calls
 // Argument values and the places that `mut` arguments are written back to.
 fn args(mut self,args:List[ast.Arg])->(List[Int],List[ast.Expr]){
-self.args_with(args,false)
+self.args_with(args,false,[])
 }
 // `args` for a call that stores the `mut` places back (`finish_call`, `finish_indirect`): a `mut` place deep in a list is taken out
 // of its containers, so the callee changes it in place (7.19).
 fn args_take(mut self,args:List[ast.Arg])->(List[Int],List[ast.Expr]){
-self.args_with(args,true)
+self.args_with(args,true,[])
 }
-fn args_with(mut self,args:List[ast.Arg],take:Bool)->(List[Int],List[ast.Expr]){
+// (`beside`: the receiver, which is taken after the arguments)
+fn args_with(mut self,args:List[ast.Arg],take:Bool,beside:List[ast.Expr])->(List[Int],List[ast.Expr]){
 var vals:List[Int]=[]
 var wb:List[ast.Expr]=[]
 // A `mut` place is read after the other arguments, so that what they change in it is kept (`f(mut m, m.next())`).
@@ -6084,6 +6165,7 @@ wb.push(a.expr)
 vals.push(self.expr(a.expr))
 }
 }
+self.fs.places=wb+beside
 var k=0
 for a in args{
 if a.mode==ast.ParamMode.Mut{
@@ -6096,6 +6178,7 @@ vals[k]=self.expr(a.expr)
 }
 k+=1
 }
+self.places_read()
 (vals,wb)
 }
 // Emit a call returning `ret`; with write-backs the callee returns `(ret, muts...)`.
@@ -6804,7 +6887,9 @@ ab=self.args(args)
 if self_mode.is_some(){
 if late{
 self.hold(base)
+self.fs.places=ab.1+[base]
 vals.push(self.expr_mut(base,true))
+self.places_read()
 }else{
 vals.push(self.expr(base))
 }
@@ -7092,12 +7177,14 @@ var wb:List[ast.Expr]=[]
 let late=self_mode==some(ast.ParamMode.Mut)
 var ab:(List[Int],List[ast.Expr])=([],[])
 if late{
-ab=self.args_take(args)
+ab=self.args_with(args,true,[base])
 }
 if self_mode.is_some(){
 if late{
 self.hold(base)
+self.fs.places=ab.1+[base]
 vals.push(self.expr_mut(base,true))
+self.places_read()
 }else{
 vals.push(self.expr(base))
 }
