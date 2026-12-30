@@ -1329,3 +1329,24 @@ fn a_library_method_lists_its_calls_and_keeps_its_name() {
     assert!(r.get("error").is_some(), "{r:?}");
     finish(c);
 }
+
+#[test]
+fn completion_of_own_package_module_members() {
+    let util = "pub fn who() -> Str {\n    \"ok\"\n}\npub(pkg) fn helper() -> Int {\n    1\n}\nfn hidden() -> Int {\n    2\n}\npub const ANSWER: Int = 42\n";
+    let main = "use pkg.util\nuse pkg.util as u\nfn main() {\n    print(util.)\n}\n";
+    let (_scratch, mut c, uris) = open_package("lsp_pkg_mod_comp", &[("src/main.sq", main), ("src/util.sq", util)]);
+    let mut got = labels(&locate(&mut c, "textDocument/completion", &uris[0], 3, 15));
+    got.sort();
+    assert_eq!(got, ["ANSWER", "helper", "who"], "util. completions: {got:?}");
+
+    let with_prefix = main.replace("util.", "util.w");
+    change(&mut c, &uris[0], &with_prefix);
+    let got_w = labels(&locate(&mut c, "textDocument/completion", &uris[0], 3, 16));
+    assert_eq!(got_w, ["who"], "util.w completions: {got_w:?}");
+
+    let with_alias = main.replace("util.", "u.h");
+    change(&mut c, &uris[0], &with_alias);
+    let got_u = labels(&locate(&mut c, "textDocument/completion", &uris[0], 3, 13));
+    assert_eq!(got_u, ["helper"], "u.h completions: {got_u:?}");
+    finish(c);
+}
