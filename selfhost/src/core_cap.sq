@@ -33,9 +33,6 @@ span:core_ir.Span
 handler:Str
 sites:List[(Str,core_ir.Span)]
 calls:List[(Str,core_ir.Span)]
-full_calls:List[(Str,core_ir.Span,Bool)]
-fs_sites:List[(Str,core_ir.Span)]
-reach:List[Str]
 // What of it may read the standard input (`BodyFacts.input`).
 input:List[Str]
 }
@@ -1180,16 +1177,10 @@ inner:false,later:false,deep:false,told:false,owned:self.owned,called:self.calle
 fn candidate(mut self,sp:core_ir.Span,w:Walker){
 self.memo=w.memo
 var cs:List[(Str,core_ir.Span)]=[]
-var fcs:List[(Str,core_ir.Span,Bool)]=[]
 for c in w.facts.calls{
 cs.push((c.0,c.1))
-fcs.push((c.0,c.1,c.3))
 }
-var rs:List[Str]=[]
-for r in w.facts.reach{
-rs.push(r.0)
-}
-self.cands.push(Unfaked{span:sp,handler:"",sites:w.facts.sites,calls:cs,full_calls:fcs,fs_sites:w.facts.fs_sites,reach:rs,input:w.facts.input})
+self.cands.push(Unfaked{span:sp,handler:"",sites:w.facts.sites,calls:cs,input:w.facts.input})
 }
 
 fn holds_handle(self,t:types.Ty,depth:Int)->Bool{
@@ -1210,16 +1201,46 @@ fn may_hold(self,e:core_ir.CoreExpr)->Bool{
 holds_fn(self.prog,e.ty,0)or self.holds_handle(e.ty,0)
 }
 
+// Whether `e` is another name for a `Shared`, a scope, a channel or a handle that was made outside the block (`s` has the locals made in it): what is kept in that is kept outside.
+fn outer_cell(self,e:core_ir.CoreExpr,s:Set[Int])->Bool{
+match e.kind{
+CVar{local_id,..}=>local_id>=0 and not s.contains(local_id)and self.holds_cell(e.ty,0)
+CSeq{items,..}=>self.holds_cell(e.ty,0)and items.any(|it|self.outer_cell(it,s))
+_=>false
+}
+}
+
+fn holds_cell(self,t:types.Ty,depth:Int)->Bool{
+if depth>3{ return false }
+match t{
+TBuiltin(b,xs)=>b==types.BuiltinTy.Shared or xs.any(|x|self.holds_cell(x,depth+1))
+TAdt(i,xs)=>self.prog.handle_adts.contains(i)or self.prog.cell_adts.contains(i)or xs.any(|x|self.holds_cell(x,depth+1))
+TTuple(xs)=>xs.any(|x|self.holds_cell(x,depth+1))
+_=>false
+}
+}
+
+// The locals made in the block `e` that name nothing made outside it, into `s`.
 fn collect_in_block(self,e:core_ir.CoreExpr,mut s:Set[Int]){
 match e.kind{
 CLit|CVar{..}|CFnRef{..}=>{}
 CLet{local_id,init,is_assign,..}=>{
-if not is_assign and local_id>=0{ s.insert(local_id) }
+if local_id>=0{
+if self.outer_cell(init,s){
+let _=s.remove(local_id)
+}else if not is_assign{
+s.insert(local_id)
+}
+}
 self.collect_in_block(init,mut s)
 }
 CSeq{items,kind}=>{
 match kind{
-SMatch(_,locals)|SFor(locals)|SBind(locals)=>{ for l in locals{ s.insert(l) } }
+SMatch(_,locals)|SFor(locals)|SBind(locals)=>{
+if items.is_empty()or not self.outer_cell(items[0],s){
+for l in locals{ s.insert(l) }
+}
+}
 _=>{}
 }
 for it in items{ self.collect_in_block(it,mut s) }
@@ -1682,41 +1703,16 @@ if mark>=self.cands.len(){ return }
 var in_block:Set[Int]=Set.new()
 self.collect_in_block(user,mut in_block)
 var escaped_spans:List[core_ir.Span]=[]
-let covered=if handler=="io"{[]}else{manifest.expand_effects([handler])}
 for k in mark..self.cands.len(){
 let c=self.cands[k]
 var f=Flow{target:c.span.lo,in_block:in_block,holds:[],handles:[],out:false,inner:0,handler:handler,call_end:-1,how:""}
 if self.flows_out(mut f,user,user){
 f.out=true
 }
-let escaped_sound=f.out or not f.handles.is_empty()
-if escaped_sound{
-self.facts.outside.push(c.span)
-if handler=="io"{
-if self.io_input==0{
-for x in c.input{
-if not self.facts.input.contains(x){ self.facts.input.push(x) }
-}
-}
-}else{
-for s in c.sites{
-if s.0!="async"and covered.contains(s.0)and not self.handled.contains(s.0){
-self.facts.sites.push(s)
-}
-}
-for fc in c.full_calls{
-self.facts.calls.push((fc.0,fc.1,self.handled,fc.2))
-}
-if handler=="fs"and not self.handled.contains("fs"){
-for fs_s in c.fs_sites{ self.facts.fs_sites.push(fs_s) }
-for r in c.reach{ self.facts.reach.push((r,false)) }
-}
-}
-}
 let escaped_warn=f.out or f.handles.any(|h|not self.expr_joined(user,h))
 if escaped_warn and not escaped_spans.any(|s|s.lo<=c.span.lo and c.span.hi<=s.hi){
 escaped_spans.push(c.span)
-self.facts.escaped.push(Unfaked{span:c.span,handler:handler,sites:c.sites,calls:c.calls,full_calls:c.full_calls,fs_sites:c.fs_sites,reach:c.reach,input:c.input})
+self.facts.escaped.push(Unfaked{span:c.span,handler:handler,sites:c.sites,calls:c.calls,input:c.input})
 }
 }
 }
@@ -2489,6 +2485,7 @@ _=>false
 }
 }
 
+// Whether `lid` is the scope of a `task.scope` opened in the innermost `with` block: the parameter of its closure, no other name of it.
 fn scope_in_with(self,lid:Int)->Bool{
 for i in self.scope_mark..self.scopes.len(){
 if self.scopes[i]==lid{ return true }
@@ -2496,6 +2493,7 @@ if self.scopes[i]==lid{ return true }
 false
 }
 
+// Whether every closure given to this call has run when the innermost `with` block ends, on whatever thread: the call waits for it, or its scope does, which that block opened.
 fn waits_in_with(self,target:core_ir.CallTarget,args:List[core_ir.CoreExpr])->Bool{
 match target{
 CFn(id)=>{
@@ -2541,7 +2539,8 @@ CBuiltin{..}|CInvariant{..}=>([],[],[],"",false)
 let off=match target{ CImplMethod(_)|CTraitMethod(_)=>if args.len()>ptys.len(){1}else{0}, _=>0 }
 // (a call that writes its type arguments is not followed into the function: it may keep what it is given)
 let waits_here=self.waits_in_with(target,args)
-let can_dir=(not self.handled.is_empty()or self.io_input>0)and not explicit and(not runs_elsewhere(self.prog,target)or waits_here)and not hands_back(self.prog,ret_ty,target,args)
+// (what a task of a scope of the block runs has run when the block ends, whatever it gives back: a closure in its result is a value of its own)
+let can_dir=(not self.handled.is_empty()or self.io_input>0)and(waits_here or not explicit and not runs_elsewhere(self.prog,target)and not hands_back(self.prog,ret_ty,target,args))
 let is_scope_call=match target{
 CFn(id)=>{
 let info=self.prog.fn_targets[id]
@@ -2754,10 +2753,13 @@ if not is_dir{ self.enter_value(e) }
 if not is_dir and(not sh.is_empty()or sio>0 or not self.with_handled.is_empty()or self.with_io>0){
 let kept=sh.filter(|h|h=="async")
 if kept.len()<sh.len()or sio>0 or self.with_handled.any(|h|h!="async")or self.with_io>0{
+self.facts.outside.push(e.span)
 var w=self.child_unfaked()
 w.check_target(target,e.span,false,true)
 self.candidate(e.span,w)
 }
+self.handled=kept
+self.io_input=0
 }
 self.check_target(target,e.span,false,true)
 // Private function with written effect list taken as a value: hold it to its written list.
@@ -2780,6 +2782,7 @@ self.deep=sd
 self.told=st
 }
 CLet{local_id,name,init,is_assign,is_typed,is_fixed}=>{
+var in_place=false
 if is_assign{
 if name=="*"{
 self.changed.push(local_id)
@@ -2794,7 +2797,11 @@ CClosure{..}|CFnRef{..}=>true
 _=>false
 }
 // (a function value with a name that the body only calls)
-if named and self.prog.has_fake and not expr_escapes(self.prog,mut self.memo,self.root,local_id,false,[]){ self.called.insert(init.span.lo) }
+if named and self.prog.has_fake and not expr_escapes(self.prog,mut self.memo,self.root,local_id,false,[]){
+self.called.insert(init.span.lo)
+// Its name ends with the block it is made in and is only called there: a `with` block around it covers every run.
+in_place=not self.handled.is_empty()or self.io_input>0
+}
 }
 if not is_assign and not is_typed{
 let _=self.srcs.insert(local_id,[init])
@@ -2802,7 +2809,7 @@ if is_fixed{
 self.fixed.push(local_id)
 }
 }
-self.walk_expr(init,false)
+self.walk_expr(init,in_place)
 }
 CSeq{items,..}=>{ for it in items{ self.walk_expr(it,false) } }
 CCall{target,args,mut_args,explicit}=>{
@@ -2853,14 +2860,13 @@ self.inner=true
 if not is_dir and(not sh.is_empty()or sio>0 or not self.with_handled.is_empty()or self.with_io>0){
 let kept=sh.filter(|h|h=="async")
 if kept.len()<sh.len()or sio>0 or self.with_handled.any(|h|h!="async")or self.with_io>0{
+self.facts.outside.push(e.span)
 var w=self.child_unfaked()
 w.walk_expr(body,false)
 self.candidate(e.span,w)
 }
-if is_returned and not self.ret_effects.is_empty(){
 self.handled=kept
 self.io_input=0
-}
 }
 if is_returned and not self.ret_effects.is_empty(){
 let allowed=self.ret_effects

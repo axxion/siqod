@@ -278,3 +278,35 @@ fn main() { let _ = bad() }
     assert_ne!(o.status, 0, "{text}");
     assert!(text.contains("E0440"), "{text}");
 }
+
+/// A closure that may outlive the block under another name, by a loop, through the value of a task or by `?` is charged: `E0440`, never silence.
+#[test]
+fn a_closure_that_leaves_the_block_by_another_name_is_charged() {
+    const F: &str = "let f=||fs.write_text(\"x.txt\",\"x\").is_ok()\n";
+    const SHARED: &str = "let sh=Shared.new(||false)";
+    const OUT: &str = "var o:||->Bool=||false";
+    let shared = |body: &str| (SHARED.to_string(), format!("{F}{body}"), "print(sh.get()())");
+    let cases = [
+        ("a second name", shared("let s2=sh\ns2.set(f)")),
+        ("a tuple", shared("let s2=(sh,1)\ns2.0.set(f)")),
+        ("a match", shared("match some(sh){ some(q)=>q.set(f)\nnone=>{} }")),
+        ("a loop over a list", shared("for q in [sh]{ q.set(f) }")),
+        ("an element of a list", shared("let s2=[sh]\ns2[0].update(|_x|f)")),
+        ("a variable set later", shared("var s2:Shared[||->Bool]=Shared.new(||false)\ns2=sh\ns2.update(|_x|f)")),
+        ("a while loop", (OUT.to_string(), "var a:||->Bool=||false\nvar b:||->Bool=||false\nvar c:||->Bool=||false\nvar n=0\nwhile n<5{ o=c\nc=b\nb=a\na=||fs.write_text(\"x.txt\",\"x\").is_ok()\nn+=1 }".to_string(), "print(o())")),
+        ("the value of a task", (OUT.to_string(), "task.scope(|s|{ let h=s.spawn(||{ ||fs.write_text(\"x.txt\",\"x\").is_ok() })\no=h.join() })".to_string(), "print(o())")),
+    ];
+    let mut srcs: Vec<(String, String)> =
+        cases.into_iter().map(|(what, (before, body, after))| (what.to_string(), format!("pub fn leak()!stdio!async{{\n{before}\nwith fs=fs.memory(){{\n{body}\n}}\n{after}\n}}\n"))).collect();
+    let scope = |inner: &str| format!("pub fn leak()!async{{\ntask.scope(|o|{{\nwith fs=fs.memory(){{\n{inner}\n}}\n}})\n}}\n");
+    let w = "fs.write_text(\"x.txt\",\"x\").is_ok()";
+    srcs.push(("another name of an outer scope".into(), scope(&format!("let s2=o\nlet _h=s2.spawn(||{w})"))));
+    srcs.push(("an outer scope in a variable".into(), scope(&format!("task.scope(|s|{{ var t=s\nt=o\nlet _h=t.spawn(||{w}) }})"))));
+    srcs.push(("an outer scope under the name of the inner".into(), scope(&format!("task.scope(|s|{{ let s=o\nlet _h=s.spawn(||{w}) }})"))));
+    srcs.push(("a question mark".into(), format!("pub fn leak()->Res[Int,||->Bool]{{\nwith fs=fs.memory(){{\n{F}let r:Res[Int,||->Bool]=err(f)\nlet v=r?\nok(v)\n}}\n}}\n")));
+    for (what, src) in srcs {
+        let src = format!("use std.fs\nuse std.task\n{src}");
+        let got = common::codes(&src);
+        assert!(got.contains(&"E0440".to_string()), "{what}: E0440 expected, got {got:?}\n{src}");
+    }
+}
