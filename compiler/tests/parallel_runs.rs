@@ -151,3 +151,28 @@ fn adds_side_by_side_keep_every_dependency() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `siq run` of a program that uses files builds it in `target/`, which goes again when the run made it: but only when it is empty. (It took away the program that a
+/// `siq test --native` of the same folder was about to run.)
+#[test]
+fn a_run_that_ends_takes_nothing_of_another_away() {
+    if !NATIVE {
+        return;
+    }
+    let dir = common::scratch("parallel-target");
+    std::fs::write(dir.join("p.sq"), "fn main() {\n    let _f = fs.open(\"p.sq\")\n    let _w = fs.write_text(\"started\", \"\")\n    while not fs.exists(\"go\") {\n        time.sleep(time.Duration.from_millis(5))\n    }\n}\n").unwrap();
+    let mut child = siq_at(&dir, &["run", "p.sq"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for(&dir.join("started"));
+    let other = dir.join("target/siq-exe/run-other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("program"), "x").unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(other.join("program").exists(), "the run removed what another one made");
+    std::fs::remove_dir_all(dir.join("target")).unwrap();
+    // Alone it leaves nothing.
+    let o = common::out_of(common::output_within(&mut siq_at(&dir, &["run", "p.sq"])).unwrap());
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(!dir.join("target").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
