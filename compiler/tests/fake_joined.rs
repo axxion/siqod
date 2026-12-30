@@ -117,3 +117,54 @@ fn main() {
     let lines: Vec<&str> = text.split("warning[").filter(|w| w.starts_with("W0019")).filter_map(|w| w.split("--> t.sq:").nth(1)?.split(':').next()).collect();
     assert_eq!(lines, ["5", "12", "19", "26"], "{text}");
 }
+
+#[test]
+fn nested_closure_escaping_through_shared_reports_w0019() {
+    let dir = common::scratch("w19_nested_closure");
+    let src = r#"use std.fs
+pub fn leak_nested() !fs !stdio {
+    let sh = Shared.new(|| false)
+    with fs = fs.memory() {
+        let make = || {
+            sh.set(|| fs.write_text("n.txt", "x").is_ok())
+            true
+        }
+        let _ = make()
+    }
+    print(sh.get()())
+}
+pub fn leak_deep() !fs !stdio {
+    let sh = Shared.new(|| false)
+    with fs = fs.memory() {
+        let outer = || {
+            let mid = || {
+                sh.update(|_x| || fs.write_text("d.txt", "x").is_ok())
+            }
+            mid()
+        }
+        outer()
+    }
+    print(sh.get()())
+}
+pub fn nested_inside_ok() !fs !stdio {
+    with fs = fs.memory() {
+        let outer = || {
+            let inner = || fs.exists("ok")
+            inner()
+        }
+        print(outer())
+    }
+}
+fn main() {
+    leak_nested()
+    leak_deep()
+    nested_inside_ok()
+}
+"#;
+    std::fs::write(dir.join("t.sq"), src).unwrap();
+    let o = common::siq_in(&dir, &["check", "t.sq"]);
+    let text = format!("{}{}", o.stdout, o.stderr).replace("\r\n", "\n");
+    assert_eq!(o.status, 0, "{text}");
+    let lines: Vec<&str> = text.split("warning[").filter(|w| w.starts_with("W0019")).filter_map(|w| w.split("--> t.sq:").nth(1)?.split(':').next()).collect();
+    assert_eq!(lines, ["6", "18"], "{text}");
+}
