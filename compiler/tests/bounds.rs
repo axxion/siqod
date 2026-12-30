@@ -893,3 +893,30 @@ fn main() {}
 "#;
     assert_eq!(codes(ok_other), Vec::<String>::new(), "unrelated field write must keep proof");
 }
+
+/// Destructuring `let` type annotations (tuples, wildcards, structs, slices, nested patterns) and `test` blocks enforce bounds.
+#[test]
+fn destructuring_let_and_test_annotations_check_bounds() {
+    let head = r#"fn g(x: Int) -> Int {
+    var xs: List[Int] = []
+    for i in 0..x { xs.push(i) }
+    xs.len()
+}
+fn good(x: Int) -> Int !noalloc !nopanic { x }
+struct S { f: |Int| -> Int !noalloc !nopanic }
+"#;
+    let refused = [
+        ("tuple let", "pub fn k(x: Int) -> Int !noalloc !nopanic {\n    let (a, b): (|Int| -> Int !noalloc !nopanic, Int) = (g, 0)\n    a(x).wrap_add(b)\n}"),
+        ("wildcard tuple let", "pub fn k() {\n    let (_, _): (Int, |Int| -> Int !noalloc) = (0, g)\n}"),
+        ("wildcard let", "pub fn k() {\n    let _: |Int| -> Int !noalloc = g\n}"),
+        ("nested tuple let", "pub fn k() {\n    let (x, (f, _)): (Int, (|Int| -> Int !noalloc, Int)) = (1, (g, 2))\n    let _ = f(x)\n}"),
+        ("struct pattern let", "pub fn k() {\n    let S { f }: S = S { f: g }\n    let _ = f(1)\n}"),
+        ("inside test block", "test \"bounds in test\" {\n    let (a, _): (|Int| -> Int !noalloc, Int) = (g, 0)\n    assert(a(1) >= 0)\n}"),
+    ];
+    for (what, body) in refused {
+        let got = codes(&format!("{head}{body}\nfn main() {{}}\n"));
+        assert!(!got.is_empty() && got.iter().all(|c| ["E0511", "E0513", "E0514"].contains(&c.as_str())), "{what}: refusal expected, got {got:?}");
+    }
+    let ok = format!("{head}pub fn k(x: Int) -> Int !noalloc !nopanic {{\n    let (a, b): (|Int| -> Int !noalloc !nopanic, Int) = (good, 0)\n    a(x).wrap_add(b)\n}}\nfn main() {{}}\n");
+    assert_eq!(codes(&ok), Vec::<String>::new(), "bounded tuple let must pass");
+}
