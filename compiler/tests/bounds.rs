@@ -809,3 +809,87 @@ fn main() {
 "#;
     assert_eq!(codes(ok_contra), Vec::<String>::new(), "contravariant strengthening must be allowed");
 }
+
+/// A `mut self` method call, a `mut` argument, or a closure mutating the receiver/owner invalidates loop index proofs on its fields.
+#[test]
+fn mut_self_and_owner_mutations_invalidate_field_index_proofs() {
+    let cases = [
+        ("mut self method on self", r#"struct H { b: Buf[Int] }
+impl H {
+    fn shrink(mut self, z: Buf[Int]) !nopanic { self.b = z }
+    fn poke(mut self, z: Buf[Int]) !nopanic {
+        for i in 0..self.b.len() {
+            self.shrink(z)
+            self.b[i] = 1
+        }
+    }
+}
+fn main() {}
+"#),
+        ("mut self method on local", r#"struct H { b: Buf[Int] }
+impl H {
+    fn shrink(mut self, z: Buf[Int]) !nopanic { self.b = z }
+}
+fn poke(mut h: H, z: Buf[Int]) !nopanic {
+    for i in 0..h.b.len() {
+        h.shrink(z)
+        h.b[i] = 1
+    }
+}
+fn main() {}
+"#),
+        ("mut arg to free fn on self", r#"struct H { b: Buf[Int] }
+fn shrink_free(mut h: H, z: Buf[Int]) !nopanic { h.b = z }
+impl H {
+    fn poke(mut self, z: Buf[Int]) !nopanic {
+        for i in 0..self.b.len() {
+            shrink_free(mut self, z)
+            self.b[i] = 1
+        }
+    }
+}
+fn main() {}
+"#),
+        ("mut self method on nested field", r#"struct Inner { b: Buf[Int] }
+impl Inner {
+    fn shrink(mut self, z: Buf[Int]) !nopanic { self.b = z }
+}
+struct Outer { inner: Inner }
+impl Outer {
+    fn poke(mut self, z: Buf[Int]) !nopanic {
+        for i in 0..self.inner.b.len() {
+            self.inner.shrink(z)
+            self.inner.b[i] = 1
+        }
+    }
+}
+fn main() {}
+"#),
+        ("closure byref mutates buffer", r#"fn run(f: || -> () !nopanic) !nopanic { f() }
+fn poke(mut b: Buf[Int], z: Buf[Int]) !nopanic {
+    for i in 0..b.len() {
+        run(|| { b = z })
+        b[i] = 1
+    }
+}
+fn main() {}
+"#),
+    ];
+    for (what, src) in cases {
+        let got = codes(src);
+        assert!(got.contains(&"E0512".to_string()), "{what}: E0512 expected, got {got:?}");
+    }
+    // Unrelated field mutation must NOT invalidate the proof on `self.b`.
+    let ok_other = r#"struct H { b: Buf[Int], n: Int }
+impl H {
+    fn poke(mut self) !nopanic {
+        for i in 0..self.b.len() {
+            self.n = i
+            self.b[i] = 1
+        }
+    }
+}
+fn main() {}
+"#;
+    assert_eq!(codes(ok_other), Vec::<String>::new(), "unrelated field write must keep proof");
+}
