@@ -370,3 +370,67 @@ fn a_function_that_wraps_a_scope_or_a_task_is_seen_through() {
         "1\n2\n0\n5\n",
     );
 }
+
+/// A handle from a scheduler that shut down (`task.run_hosted`) must not match or free a live task slot in the next scheduler.
+#[test]
+fn stale_handle_across_scheduler_shutdown_does_not_corrupt_live_task() {
+    let src = r#"use std.task
+fn main() {
+    let box: Shared[Opt[task.Handle[Int]]] = Shared.new(none)
+    task.run_hosted(|| {
+        let h = task.start(|| 2)
+        h.cancel()
+        box.set(some(h))
+    })
+    let oldh = box.get().unwrap()
+    let job = task.start(|| {
+        task.supervise(|s| {
+            let vh = s.spawn(|| {
+                task.sleep(20)
+                print("v woke")
+                5
+            })
+            let _ph = s.spawn(|| {
+                let _r = oldh.poll()
+                false
+            })
+            task.yield_now()
+            task.sleep(1)
+            let w1 = s.spawn(|| 11)
+            let w2 = s.spawn(|| 22)
+            let _ = w1.join()
+            let _ = w2.join()
+            let _ = vh
+        })
+        0
+    })
+    loop {
+        let d = task.sys_drive()
+        match job.poll() {
+            some(v) => {
+                print("job {v}")
+                break
+            }
+            none => {}
+        }
+        if not d.ready {
+            task.sys_host_wait(d)
+        }
+    }
+    print("end")
+}
+"#;
+    let want = "v woke\njob 0\nend\n";
+    assert_eq!(common::interp(src).unwrap(), want, "interpreter");
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    {
+        let exe = common::build_exe("stale_handle_shutdown", src, &["--contain-traps"]).expect("build failed");
+        for threads in ["1", "4"] {
+            let mut c = Command::new(&exe);
+            c.env("SIQ_THREADS", threads);
+            let o = common::run_limited(c, 60);
+            assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str(), o.stderr.as_str()), (0, want, ""), "native threads={threads}");
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}
