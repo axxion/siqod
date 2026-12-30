@@ -144,11 +144,12 @@ fn main() {
     print("{w.ps[0].l} {w.ps[1].xs} {w.m["a"]} {w.t.0} {w.t.1.l}")
     w.ps[0].eat(mut w.ps[1].l)
     w.p.eat(mut w.t.1.xs[1])
+    w.ps[w.t.0.len() - 2].eat(mut w.ps[1].l)
     print("{w.ps[0].l} {w.ps[1].l} {w.p.l} {w.t.1.xs}")
     print("{keep.p.xs} {keep.p.n} {keep.ps[0].l} {keep.m["a"]} {keep.t.0} {keep.t.1.n}")
 }
 "#;
-    let want = "[[1, 1], [2]] 5 [1, 3]\n31 [[130], [31]] 6 [[1, 1], [102]]\n[10, 1] [[20, 2], [21]] [[1], [2, 2]] [[7, 2], [8, 1]] [30, 2]\n[10, 1, 1] [20, 10] [1, 3, 1] [[130], [31, 6]]\n[[1], [2]] 1 [10] [[1], [2]] [[7], [8]] 30\n";
+    let want = "[[1, 1], [2]] 5 [1, 3]\n31 [[130], [31]] 6 [[1, 1], [102]]\n[10, 1] [[20, 2], [21]] [[1], [2, 2]] [[7, 2], [8, 1]] [30, 2]\n[10, 1, 1, 2] [20, 10, 10] [1, 3, 1] [[130], [31, 6]]\n[[1], [2]] 1 [10] [[1], [2]] [[7], [8]] 30\n";
     assert_eq!(common::interp(src).unwrap(), want, "interpreter");
     for flags in [&["--check-leaks"][..], &["--check-leaks", "--no-opt"][..]] {
         let exe = common::build_exe("pm_beside", src, flags).unwrap();
