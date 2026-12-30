@@ -366,7 +366,7 @@ fn a_closure_that_the_callee_only_calls_is_still_covered() {
         ("fn via(o: Opt[Int], f: || -> Int) -> Int {\n  o.unwrap_or_else(|| f())\n}\n", "let _r = via(none, || if fs.exists(\"x\") { 1 } else { 0 })", "main: none"),
         ("", "let _r = [\"a\"].map(|x| fs.exists(x))", "main: none"),
         ("", "let _r = some(1).map(|v| if fs.exists(\"x\") { v } else { 0 })", "main: none"),
-        ("", "let g = || fs.exists(\"x\")\n    let _r = g()", "main: fs"),
+        ("", "let g = || fs.exists(\"x\")\n    let _r = g()", "main: none"),
     ];
     for (decls, body, want) in cases {
         let src = format!("use std.fs\nuse std.task\n{decls}fn main() {{\n  with fs = fs.memory() {{\n    {body}\n  }}\n}}\n");
@@ -605,7 +605,7 @@ fn a_private_helper_is_answered_by_the_fake_like_a_public_one() {
         ("fn a() -> Bool {\n  b()\n}\nfn b() -> Bool {\n  fs.exists(\"x\")\n}\n", "let _r = a()", "main: none"),
         ("struct S {\n  n: Int\n}\nimpl S {\n  fn go(self) -> Bool {\n    fs.exists(\"x\")\n  }\n}\n", "let _r = S{n: 1}.go()", "main: none"),
         ("fn b() -> Bool {\n  fs.exists(\"x\")\n}\n", "let _r = [1].map(|_v| b())", "main: none"),
-        ("fn b() -> Bool {\n  fs.exists(\"x\")\n}\n", "let f = || b()\n    let _r = f()", "main: fs"),
+        ("fn b() -> Bool {\n  fs.exists(\"x\")\n}\n", "let f = || b()\n    let _r = f()", "main: none"),
         ("fn b() -> Bool {\n  print(\"x\")\n  fs.exists(\"x\")\n}\n", "let _r = b()", "main: stdio"),
         ("fn b() -> Bool !fs !time {\n  let _ = time.now()\n  fs.exists(\"x\")\n}\n", "let _r = b()", "main: time"),
     ];

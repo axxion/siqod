@@ -33,6 +33,9 @@ span:core_ir.Span
 handler:Str
 sites:List[(Str,core_ir.Span)]
 calls:List[(Str,core_ir.Span)]
+full_calls:List[(Str,core_ir.Span,Bool)]
+fs_sites:List[(Str,core_ir.Span)]
+reach:List[Str]
 // What of it may read the standard input (`BodyFacts.input`).
 input:List[Str]
 }
@@ -1096,6 +1099,7 @@ owned:Str
 // Where the function values start that have run, if at all, when the function returns; the scopes of `task.scope` that it opens; its body.
 called:Set[Int]
 scopes:List[Int]
+scope_mark:Int
 root:core_ir.CoreExpr
 }
 
@@ -1108,7 +1112,7 @@ facts:empty_facts(),found:[],handled:[],io_input:0,with_handled:[],with_io:0,uns
 ret_effects:ret_effects,direct_los:[],limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
 cands:[],
-inner:false,later:false,deep:false,told:false,owned:"",called:Set.new(),scopes:[],root:core_ir.unit(0,0),
+inner:false,later:false,deep:false,told:false,owned:"",called:Set.new(),scopes:[],scope_mark:0,root:core_ir.unit(0,0),
 }
 }
 
@@ -1156,7 +1160,7 @@ facts:empty_facts(),found:[],handled:self.handled,io_input:self.io_input,with_ha
 ret_effects:[],direct_los:self.direct_los,limit:limit,
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
 cands:[],
-inner:false,later:false,deep:false,told:false,owned:self.owned,called:self.called,scopes:self.scopes,root:self.root,
+inner:false,later:false,deep:false,told:false,owned:self.owned,called:self.called,scopes:self.scopes,scope_mark:self.scope_mark,root:self.root,
 }
 }
 
@@ -1169,17 +1173,23 @@ facts:empty_facts(),found:[],handled:[],io_input:0,with_handled:[],with_io:0,uns
 ret_effects:[],direct_los:self.direct_los,limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
 cands:[],
-inner:false,later:false,deep:false,told:false,owned:self.owned,called:self.called,scopes:self.scopes,root:self.root,
+inner:false,later:false,deep:false,told:false,owned:self.owned,called:self.called,scopes:self.scopes,scope_mark:0,root:self.root,
 }
 }
 
 fn candidate(mut self,sp:core_ir.Span,w:Walker){
 self.memo=w.memo
 var cs:List[(Str,core_ir.Span)]=[]
+var fcs:List[(Str,core_ir.Span,Bool)]=[]
 for c in w.facts.calls{
 cs.push((c.0,c.1))
+fcs.push((c.0,c.1,c.3))
 }
-self.cands.push(Unfaked{span:sp,handler:"",sites:w.facts.sites,calls:cs,input:w.facts.input})
+var rs:List[Str]=[]
+for r in w.facts.reach{
+rs.push(r.0)
+}
+self.cands.push(Unfaked{span:sp,handler:"",sites:w.facts.sites,calls:cs,full_calls:fcs,fs_sites:w.facts.fs_sites,reach:rs,input:w.facts.input})
 }
 
 fn holds_handle(self,t:types.Ty,depth:Int)->Bool{
@@ -1561,12 +1571,22 @@ f.out=true
 false
 }
 SLoop=>{
+loop{
+let bh=f.holds.len()
+let bha=f.handles.len()
 for it in items{ let _=self.flows_out(mut f,user,it) }
+if f.out or(f.holds.len()==bh and f.handles.len()==bha){ break }
+}
 false
 }
 SFor(locals)=>{
+loop{
+let bh=f.holds.len()
+let bha=f.handles.len()
 for k in 0..items.len(){
 if self.flows_out(mut f,user,items[k])and k==0{ bind_locals(mut f,locals,false) }
+}
+if f.out or(f.holds.len()==bh and f.handles.len()==bha){ break }
 }
 false
 }
@@ -1662,19 +1682,41 @@ if mark>=self.cands.len(){ return }
 var in_block:Set[Int]=Set.new()
 self.collect_in_block(user,mut in_block)
 var escaped_spans:List[core_ir.Span]=[]
+let covered=if handler=="io"{[]}else{manifest.expand_effects([handler])}
 for k in mark..self.cands.len(){
 let c=self.cands[k]
-if escaped_spans.any(|s|s.lo<=c.span.lo and c.span.hi<=s.hi){ continue }
 var f=Flow{target:c.span.lo,in_block:in_block,holds:[],handles:[],out:false,inner:0,handler:handler,call_end:-1,how:""}
 if self.flows_out(mut f,user,user){
 f.out=true
 }
-if not f.out{
-f.out=f.handles.any(|h|not self.expr_joined(user,h))
+let escaped_sound=f.out or not f.handles.is_empty()
+if escaped_sound{
+self.facts.outside.push(c.span)
+if handler=="io"{
+if self.io_input==0{
+for x in c.input{
+if not self.facts.input.contains(x){ self.facts.input.push(x) }
 }
-if f.out{
+}
+}else{
+for s in c.sites{
+if s.0!="async"and covered.contains(s.0)and not self.handled.contains(s.0){
+self.facts.sites.push(s)
+}
+}
+for fc in c.full_calls{
+self.facts.calls.push((fc.0,fc.1,self.handled,fc.2))
+}
+if handler=="fs"and not self.handled.contains("fs"){
+for fs_s in c.fs_sites{ self.facts.fs_sites.push(fs_s) }
+for r in c.reach{ self.facts.reach.push((r,false)) }
+}
+}
+}
+let escaped_warn=f.out or f.handles.any(|h|not self.expr_joined(user,h))
+if escaped_warn and not escaped_spans.any(|s|s.lo<=c.span.lo and c.span.hi<=s.hi){
 escaped_spans.push(c.span)
-self.facts.escaped.push(Unfaked{span:c.span,handler:handler,sites:c.sites,calls:c.calls,input:c.input})
+self.facts.escaped.push(Unfaked{span:c.span,handler:handler,sites:c.sites,calls:c.calls,full_calls:c.full_calls,fs_sites:c.fs_sites,reach:c.reach,input:c.input})
 }
 }
 }
@@ -2447,6 +2489,38 @@ _=>false
 }
 }
 
+fn scope_in_with(self,lid:Int)->Bool{
+for i in self.scope_mark..self.scopes.len(){
+if self.scopes[i]==lid{ return true }
+}
+false
+}
+
+fn waits_in_with(self,target:core_ir.CallTarget,args:List[core_ir.CoreExpr])->Bool{
+match target{
+CFn(id)=>{
+let info=self.prog.fn_targets[id]
+let name=info.name.strip_prefix("task.").unwrap_or(info.name)
+info.origin==some("task")and info.pkg=="std"and(is_scope_name(info.name)or name=="with_deadline"or name.starts_with("par_")or name.starts_with("parallel_"))
+}
+CImplMethod(id)=>{
+let info=self.prog.impl_targets[id]
+if info.pkg!="std"or args.is_empty(){ return false }
+if info.method=="spawn"and(info.target_ty=="task.Scope"or info.target_ty=="task.FailScope"){
+return match args[0].kind{
+CVar{local_id,..}=>self.scope_in_with(local_id)
+_=>false
+}
+}
+match args[0].ty{
+TBuiltin(_,_)=>info.method.starts_with("par_")
+_=>false
+}
+}
+_=>false
+}
+}
+
 fn check_call_args(mut self,target:core_ir.CallTarget,ret_ty:types.Ty,args:List[core_ir.CoreExpr],explicit:Bool){
 let (ptys,decl,eparams,spawn_what,is_lock)=match target{
 CFn(id)=>{
@@ -2466,10 +2540,18 @@ CBuiltin{..}|CInvariant{..}=>([],[],[],"",false)
 }
 let off=match target{ CImplMethod(_)|CTraitMethod(_)=>if args.len()>ptys.len(){1}else{0}, _=>0 }
 // (a call that writes its type arguments is not followed into the function: it may keep what it is given)
-let can_dir=(not self.handled.is_empty()or self.io_input>0)and not explicit and not runs_elsewhere(self.prog,target)and not hands_back(self.prog,ret_ty,target,args)
+let waits_here=self.waits_in_with(target,args)
+let can_dir=(not self.handled.is_empty()or self.io_input>0)and not explicit and(not runs_elsewhere(self.prog,target)or waits_here)and not hands_back(self.prog,ret_ty,target,args)
+let is_scope_call=match target{
+CFn(id)=>{
+let info=self.prog.fn_targets[id]
+info.origin==some("task")and info.pkg=="std"and is_scope_name(info.name)
+}
+_=>false
+}
 for i in 0..args.len(){
 let a=args[i]
-let is_dir=can_dir and not target_keeps_arg(self.prog,mut self.memo,target,i,args.len(),[])
+let is_dir=can_dir and(waits_here or not target_keeps_arg(self.prog,mut self.memo,target,i,args.len(),[]))
 if self.prog.has_fake and not is_dir and self.runs_now(target,args,explicit,i){ self.called.insert(a.span.lo) }
 let pi=i-off
 var sched=false
@@ -2517,7 +2599,11 @@ _=>{}
 }
 }
 match a.kind{
-CClosure{is_scoped_mut,..}=>{
+CClosure{params,is_scoped_mut,..}=>{
+let sbefore=self.scopes.len()
+if is_scope_call{
+for p in params{ self.scopes.push(p.0) }
+}
 if is_scoped_mut{
 // (a wait that a `with` block replaces is a wait here too)
 var sub=self.child_unfaked()
@@ -2541,6 +2627,7 @@ let _=self.handled.pop()
 }else{
 self.walk_expr(a,is_dir)
 }
+while self.scopes.len()>sbefore{ let _=self.scopes.pop() }
 }
 _=>self.walk_expr(a,is_dir)
 }
@@ -2667,13 +2754,10 @@ if not is_dir{ self.enter_value(e) }
 if not is_dir and(not sh.is_empty()or sio>0 or not self.with_handled.is_empty()or self.with_io>0){
 let kept=sh.filter(|h|h=="async")
 if kept.len()<sh.len()or sio>0 or self.with_handled.any(|h|h!="async")or self.with_io>0{
-if kept.len()<sh.len()or sio>0{ self.facts.outside.push(e.span) }
 var w=self.child_unfaked()
 w.check_target(target,e.span,false,true)
 self.candidate(e.span,w)
 }
-self.handled=kept
-self.io_input=0
 }
 self.check_target(target,e.span,false,true)
 // Private function with written effect list taken as a value: hold it to its written list.
@@ -2769,13 +2853,14 @@ self.inner=true
 if not is_dir and(not sh.is_empty()or sio>0 or not self.with_handled.is_empty()or self.with_io>0){
 let kept=sh.filter(|h|h=="async")
 if kept.len()<sh.len()or sio>0 or self.with_handled.any(|h|h!="async")or self.with_io>0{
-if kept.len()<sh.len()or sio>0{ self.facts.outside.push(e.span) }
 var w=self.child_unfaked()
 w.walk_expr(body,false)
 self.candidate(e.span,w)
 }
+if is_returned and not self.ret_effects.is_empty(){
 self.handled=kept
 self.io_input=0
+}
 }
 if is_returned and not self.ret_effects.is_empty(){
 let allowed=self.ret_effects
@@ -2807,6 +2892,8 @@ self.walk_expr(setup,false)
 }
 let before=self.handled.len()
 let wbefore=self.with_handled.len()
+let prev_scope_mark=self.scope_mark
+self.scope_mark=self.scopes.len()
 if handler=="io"{
 self.io_input+=1
 self.with_io+=1
@@ -2819,6 +2906,7 @@ self.with_handled.push(h)
 let mark=self.cands.len()
 let gmark=self.facts.given.len()
 self.walk_expr(body,false)
+self.scope_mark=prev_scope_mark
 if handler=="io"{
 self.io_input-=1
 self.with_io-=1
