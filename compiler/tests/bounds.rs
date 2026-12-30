@@ -769,3 +769,43 @@ fn a_function_taken_from_a_list_is_called_with_a_proved_index() {
         assert_eq!(codes(&format!("{head}{body}\nfn main() {{}}\n")), vec!["E0512".to_string()], "{what}");
     }
 }
+
+/// Bounds in function-type parameters are contravariant and checked everywhere (including when the outer type is unbounded,
+/// in generic structs, in `List.set`/`Shared.set`, and inside unbounded closures).
+#[test]
+fn fn_param_bounds_and_generic_containers_are_checked() {
+    let head = r#"fn h(f: |Int| -> Int !noalloc !nopanic, x: Int) -> Int !noalloc !nopanic {
+    f(x)
+}
+fn g(x: Int) -> Int {
+    var xs: List[Int] = []
+    for i in 0..x { xs.push(i) }
+    xs.len()
+}
+fn good(x: Int) -> Int !noalloc !nopanic {
+    x
+}
+struct Box[T] { val: T }
+"#;
+    let refused = [
+        ("fn param bound weakened (outer bounded)", "pub fn k(x: Int) -> Int !noalloc !nopanic {\n    let v: |(|Int| -> Int), Int| -> Int !noalloc !nopanic = h\n    v(g, x)\n}"),
+        ("fn param bound weakened (outer unbounded)", "pub fn k(x: Int) -> Int {\n    let v: |(|Int| -> Int), Int| -> Int = h\n    v(g, x)\n}"),
+        ("fn param bound in tuple", "pub fn k() {\n    let _p: (|(|Int| -> Int), Int| -> Int, Int) = (h, 0)\n}"),
+        ("closure param bound weakened", "pub fn k() {\n    let _v: |(|Int| -> Int), Int| -> Int = |f: |Int| -> Int !noalloc, x: Int| f(x)\n}"),
+        ("generic struct literal", "pub fn k() {\n    let _b: Box[|Int| -> Int !noalloc] = Box { val: g }\n}"),
+        ("list set", "pub fn k() {\n    var xs: List[|Int| -> Int !noalloc] = [good]\n    xs.set(0, g)\n}"),
+        ("shared set", "pub fn k() {\n    let sh: Shared[|Int| -> Int !noalloc] = Shared.new(good)\n    sh.set(g)\n}"),
+        ("inside unbounded closure", "pub fn k() {\n    let c = || {\n        let f: |Int| -> Int !noalloc = g\n        f(1)\n    }\n    let _ = c()\n}"),
+    ];
+    for (what, body) in refused {
+        let got = codes(&format!("{head}{body}\nfn main() {{}}\n"));
+        assert!(!got.is_empty() && got.iter().all(|c| ["E0511", "E0513", "E0514"].contains(&c.as_str())), "{what}: refusal expected, got {got:?}");
+    }
+    // Strengthening a parameter bound is valid (contravariance): an unbounded-param fn fits where a bounded-param fn is expected.
+    let ok_contra = r#"fn takes_any(f: |Int| -> Int, x: Int) -> Int { f(x) }
+fn main() {
+    let _v: |(|Int| -> Int !noalloc), Int| -> Int = takes_any
+}
+"#;
+    assert_eq!(codes(ok_contra), Vec::<String>::new(), "contravariant strengthening must be allowed");
+}

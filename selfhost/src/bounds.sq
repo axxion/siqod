@@ -227,10 +227,10 @@ out=bind(a[i],b[i],out)
 out
 }
 // Whether a type states a bound on a function it holds: in a tuple, an argument of an optional, a result, a list, a struct or an enum,
-// or the result of a function type.
+// or the parameters or result of a function type.
 fn has_bound(t:types.Ty)->Bool{
 match t{
-TFn(_,r,effs)=>not bounds_of(effs).is_empty()or has_bound(r)
+TFn(ps,r,effs)=>not bounds_of(effs).is_empty()or has_bound(r)or ps.any(has_bound(_))
 TTuple(a)=>a.any(has_bound(_))
 TBuiltin(_,a)=>a.any(has_bound(_))
 TAdt(_,a)=>a.any(has_bound(_))
@@ -238,13 +238,18 @@ _=>false
 }
 }
 // A bound that `want` states and `src`, the type of a value that goes there, does not.
+// Function parameters are contravariant: `want`'s parameter must satisfy any bound `src`'s parameter requires.
 fn lacks(src:types.Ty,want:types.Ty)->Opt[Str]{
 match(types.unmut(src),types.unmut(want)){
-(TFn(_,r1,have),TFn(_,r2,need))=>{
+(TFn(p1,r1,have),TFn(p2,r2,need))=>{
 for p in bounds_of(need){
 if not have.contains(p){
 return some(p)
 }
+}
+match lacks_any(p2,p1){
+some(p)=>return some(p)
+none=>{}
 }
 lacks(r1,r2)
 }
@@ -1722,7 +1727,16 @@ self.flow(a.expr,want)
 match sig{
 some(s)=>{
 if at<s.params.len(){
-self.flow_into(a.expr,s.params[at].ty)
+var pty=s.params[at].ty
+match self.ty_of(callee){
+some(TFn(inst_ps,_,_))=>{
+if at<inst_ps.len(){
+pty=inst_ps[at]
+}
+}
+_=>{}
+}
+self.flow_into(a.expr,pty)
 }
 }
 none=>{}
@@ -1813,7 +1827,11 @@ _=>{}
 // value (a tuple, a list, a struct, a variant, the arms of an `if` or a `match`) is followed to what goes into it; any other value
 // must say the bounds in its own type.
 fn flow_into(mut self,x:ast.Expr,want0:types.Ty){
-if not has_bound(want0){
+let src_has=match self.ty_of(x){
+some(st)=>has_bound(st)
+none=>false
+}
+if not has_bound(want0)and not src_has{
 return
 }
 let want=types.unmut(want0)
@@ -1845,9 +1863,22 @@ Break(_)=>return
 Continue=>return
 Closure{body,..}=>{
 match want{
-TFn(_,r,effs)=>{
+TFn(ps,r,effs)=>{
 self.flow(x,bounds_of(effs))
 self.flow_into(body,r)
+match self.ty_of(x){
+some(TFn(src_ps,_,_))=>{
+match lacks_any(ps,src_ps){
+some(p)=>{
+if self.flowed.insert("{x.span.lo}:{x.span.hi}:{p}"){
+self.argreqs.push(site(x.span,"E0514","this value holds a function that does not say `!{p}`, and it is used where `!{p}` is required"))
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
 return
 }
 _=>{}
@@ -1914,11 +1945,29 @@ _=>{}
 _=>{}
 }
 match want{
-TFn(_,r,effs)=>{
+TFn(ps,r,effs)=>{
 let need=bounds_of(effs)
 self.flow(x,need)
-if need.is_empty()or has_bound(r){
+if need.is_empty(){
 self.require(x,want)
+}else{
+match self.ty_of(x){
+some(TFn(src_ps,src_r,_))=>{
+let bad=match lacks_any(ps,src_ps){
+some(p)=>some(p)
+none=>lacks(src_r,r)
+}
+match bad{
+some(p)=>{
+if self.flowed.insert("{x.span.lo}:{x.span.hi}:{p}"){
+self.argreqs.push(site(x.span,"E0514","this value holds a function that does not say `!{p}`, and it is used where `!{p}` is required"))
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
 }
 }
 _=>self.require(x,want)
@@ -1953,13 +2002,13 @@ fn flow_field(mut self,f:ast.FieldInit,want:types.Ty){
 match f.value{
 some(v)=>self.flow_into(v,want)
 none=>{
-if not has_bound(want){
-return
-}
 match self.uses.get(f.name.span.lo){
 some(Local(id))=>{
 match self.local_type_at(self.rlocals[id].lo){
 some(t)=>{
+if not has_bound(want)and not has_bound(t){
+return
+}
 match lacks(t,want){
 some(p)=>self.argreqs.push(site(f.name.span,"E0514","this value holds a function that does not say `!{p}`, and it is used where `!{p}` is required"))
 none=>{}
@@ -2029,13 +2078,12 @@ StructKind(_)=>none
 // element a method of a `List` or a `Map` adds.
 fn built_args(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg]){
 match self.ty_of(e){
-some(TAdt(id,_))=>{
+some(TAdt(id,a))=>{
 let d=self.cx.adts[id]
 match self.variant_of(d,callee){
 some(v)=>{
-// (the types the variant declares: what its type arguments say is judged where the value goes)
 for i in 0..min(args.len(),v.fields.len()){
-self.flow_into(args[i].expr,v.fields[i].ty)
+self.flow_into(args[i].expr,types.subst(v.fields[i].ty,d.generics,a))
 }
 return
 }
@@ -2052,16 +2100,20 @@ let t=types.unmut(t0)
 match t{
 TBuiltin(b,a)=>{
 if b==types.BuiltinTy.List and a.len()==1 and args.len()>0{
-if name.name=="push"or name.name=="insert"{
+if name.name=="push"or name.name=="insert"or name.name=="set"{
 self.flow_into(args[args.len()-1].expr,a[0])
 }else if name.name=="extend"{
 self.flow_into(args[0].expr,t)
 }
+}else if b==types.BuiltinTy.Shared and a.len()==1 and args.len()==1 and name.name=="set"{
+self.flow_into(args[0].expr,a[0])
 }
 }
 TAdt(id,a)=>{
 if self.cx.adts[id].name=="Map"and a.len()==2 and args.len()==2 and name.name=="insert"{
 self.flow_into(args[1].expr,a[1])
+}else if self.cx.adts[id].name=="Deque"and a.len()==1 and args.len()==1 and(name.name=="push_back"or name.name=="push_front"){
+self.flow_into(args[0].expr,a[0])
 }
 }
 _=>{}
@@ -2238,8 +2290,12 @@ self.site_alloc(e.span,"a list literal builds a `List`")
 }
 StructLit{ty,fields}=>{
 var def:Opt[types.AdtDef]=none
+var targs:List[types.Ty]=[]
 match self.ty_of(e){
-some(TAdt(id,_))=>def=some(self.cx.adts[id])
+some(TAdt(id,a))=>{
+def=some(self.cx.adts[id])
+targs=a
+}
 _=>{}
 }
 // Building the struct runs its invariants; one the prover proved at this literal has no test.
@@ -2269,7 +2325,7 @@ match def{
 some(d)=>{
 for fd in self.fields_of(d,ty){
 if fd.name==f.name.name{
-self.flow_field(f,fd.ty)
+self.flow_field(f,types.subst(fd.ty,d.generics,targs))
 }
 }
 }
@@ -2418,8 +2474,8 @@ match self.captures(e){
 some(n)=>self.site_alloc(e.span,"this closure captures `{n}`, so it is built on the heap")
 none=>{}
 }
-// A bounded block inside the closure is checked whatever the closure is wanted for.
-if ast.walk(body,[]).any(|x|has_bounded_block(x)){
+// Check argument bounds and any bounded blocks inside the closure even when the closure itself is unbounded.
+if not self.roots.any(|r|r.body.span.lo==body.span.lo){
 self.roots.push(ClosureRoot{body:body,bounds:[],what:"a closure",owner:""})
 }
 }
