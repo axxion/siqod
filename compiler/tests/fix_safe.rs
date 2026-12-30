@@ -82,6 +82,9 @@ fn a_safe_fix_of_a_warning_keeps_the_output() {
         let check = common::siq_in(&dir, &["check", "--json", "p.sq"]);
         assert!(codes_of(&check.stdout).contains(&code.to_string()), "{code}: the program does not give the warning:\n{}{}", check.stdout, check.stderr);
         assert!(check.stdout.contains("\"safe\":true"), "{code}: the patch is not safe (a safe one is in this table)\n{}", check.stdout);
+        let human = common::siq_in(&dir, &["check", "p.sq"]);
+        assert!(human.stderr.contains("= fix:"), "{code}: safe fix should render as `= fix:`:\n{}", human.stderr);
+        assert!(!human.stderr.contains("= fix (guess):"), "{code}: safe fix should not render as guess:\n{}", human.stderr);
         let before = run(&dir, "p.sq");
         assert_eq!(before.0, 0, "{code}: {}", before.1);
         let fixed = common::siq_in(&dir, &["fix", "p.sq"]);
@@ -103,6 +106,9 @@ fn a_fix_that_may_change_the_meaning_is_a_guess() {
         let check = common::siq_in(&dir, &["check", "--json", "p.sq"]);
         assert!(codes_of(&check.stdout).contains(&code.to_string()), "{code}: {}{}", check.stdout, check.stderr);
         assert!(!check.stdout.contains("\"safe\":true"), "{code}: the patch is safe, and it {why}");
+        let human = common::siq_in(&dir, &["check", "p.sq"]);
+        assert!(human.stderr.contains("= fix (guess):"), "{code}: guess fix should render as `= fix (guess):`:\n{}", human.stderr);
+        assert!(!human.stderr.contains("= fix:"), "{code}: guess fix should not render as `= fix:`:\n{}", human.stderr);
         let before = run(&dir, "p.sq");
         assert_eq!(before.0, 0, "{code}: {}", before.1);
         // `siq fix` leaves a program that compiles and has only this warning as it is, byte by byte.
