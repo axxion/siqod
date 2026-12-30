@@ -140,3 +140,30 @@ fn vector_loads_and_stores_are_bounds_checked() {
         let _ = k;
     }
 }
+
+/// `mut` SIMD vector parameters and >8 float/SIMD parameters are rejected at check time with `E0456`
+/// instead of passing `siq check` and failing native builds with `E0481`.
+#[test]
+fn mut_and_over_eight_simd_params_are_rejected_with_e0456() {
+    let cases = [
+        ("mut simd param", "fn swap_v(mut a: F32x4, mut b: F32x4) {\n    let t = a\n    a = b\n    b = t\n}\nfn main() {\n    var x = F32x4.splat(1.0)\n    var y = F32x4.splat(2.0)\n    swap_v(mut x, mut y)\n    print(x[0])\n}\n"),
+        ("generic mut simd param", "fn swap[T](mut a: T, mut b: T) {\n    let t = a\n    a = b\n    b = t\n}\nfn main() {\n    var x = F32x4.splat(1.0)\n    var y = F32x4.splat(2.0)\n    swap(mut x, mut y)\n    print(x[0])\n}\n"),
+        ("9 simd params", "fn nine(a0: F32x4, a1: F32x4, a2: F32x4, a3: F32x4, a4: F32x4, a5: F32x4, a6: F32x4, a7: F32x4, a8: F32x4) -> F32x4 {\n    a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8\n}\nfn main() {\n    let v = F32x4.splat(1.0)\n    print(nine(v, v, v, v, v, v, v, v, v)[0])\n}\n"),
+        ("8 floats then 1 simd param", "fn mix(f0: Float, f1: Float, f2: Float, f3: Float, f4: Float, f5: Float, f6: Float, f7: Float, v: F32x4) -> Float {\n    f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + v[0].to[Float]()\n}\nfn main() {\n    print(mix(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, F32x4.splat(1.0)))\n}\n"),
+    ];
+    for (what, src) in cases {
+        let got = common::codes(src);
+        assert!(got.contains(&"E0456".to_string()), "{what}: E0456 expected, got {got:?}");
+    }
+    // 8 SIMD vector parameters must still pass `check` and build natively even with `--no-opt`.
+    let ok8 = "fn eight(a0: F32x4, a1: F32x4, a2: F32x4, a3: F32x4, a4: F32x4, a5: F32x4, a6: F32x4, a7: F32x4) -> F32x4 {\n    a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7\n}\nfn main() {\n    let v = F32x4.splat(1.0)\n    print(eight(v, v, v, v, v, v, v, v)[0])\n}\n";
+    assert_eq!(common::codes(ok8), Vec::<String>::new(), "8 simd params must check clean");
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    {
+        let path = common::build_exe("simd-eight", ok8, &["--no-opt"]).unwrap_or_else(|e| panic!("{e}"));
+        let o = common::run_exe(&path, &[]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(o.status.success());
+        assert_eq!(common::text(&o.stdout), "8.0\n");
+    }
+}
