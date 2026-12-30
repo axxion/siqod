@@ -78,4 +78,68 @@ mod native {
         }
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
+
+    /// Closures passed to `Shared.lock` and `Shared.read` may mutate an outer `var`,
+    /// and heap values shared between the cell and the outer `var` are marked shared
+    /// before the lock is released (no data race or leak across threads).
+    #[test]
+    fn shared_lock_and_read_may_mutate_outer_var_safely() {
+        let src = r#"use std.task
+fn main() {
+    let s = Shared.new([1, 2, 3])
+    var snap: List[List[Int]] = []
+    s.lock(|mut v| {
+        v.push(4)
+        snap.push(v)
+    })
+    var total = 0
+    s.read(|v| {
+        total += v.len()
+    })
+    // Concurrent threads mutating outer vars while sharing heap lists with `s`.
+    let shared = Shared.new([10, 20])
+    task.scope(|sc| {
+        for t in 0..4 {
+            let _h = sc.spawn(|| {
+                var local_snaps: List[List[Int]] = []
+                for i in 0..200 {
+                    shared.lock(|mut v| {
+                        v.push(t * 1000 + i)
+                        if i % 10 == 0 {
+                            local_snaps.push(v)
+                        }
+                    })
+                    var n = 0
+                    shared.read(|v| {
+                        n = v.len()
+                    })
+                    assert(n > 0)
+                }
+                assert(local_snaps.len() == 20)
+            })
+        }
+    })
+    print("{snap[0].len()} {total} {shared.read(|v| v.len())}")
+}
+"#;
+        let exe = common::build_exe("shared_outer_var", src, &["--check-leaks"]).expect("build failed");
+        for threads in [Some("1"), Some("4"), Some("4")] {
+            let o = run(&exe, &[], threads);
+            assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str(), o.stderr.as_str()), (0, "4 4 802\n", ""), "threads {threads:?}");
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}
+
+#[test]
+fn shared_lock_still_rejects_mutating_receiver_with_e0484() {
+    let src = r#"fn main() {
+    var s = Shared.new(10)
+    s.lock(|mut v| {
+        s = Shared.new(v + 1)
+    })
+}
+"#;
+    let codes = common::codes(src);
+    assert!(codes.contains(&"E0484".to_string()), "{codes:?}");
 }
