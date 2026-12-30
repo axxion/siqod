@@ -45,3 +45,46 @@ fn two_mut_functions_in_the_parts_of_par_map_on_1_2_and_8_threads() {
 fn a_last_expression_with_a_value_gives_back_unit_as_the_first_part() {
     same_everywhere("opt/pair_mut_tail.sq", &["1"]);
 }
+
+#[test]
+fn two_mut_places_under_same_root_preserve_containers_and_updates() {
+    let src = r#"struct S {
+    xs: List[List[Int]]
+}
+struct M {
+    m: Map[Int, List[Int]]
+}
+fn add_both(mut x: List[Int], mut y: List[Int]) {
+    x.push(1)
+    y.push(2)
+}
+fn main() {
+    var w = S { xs: [[3], [4]] }
+    add_both(mut w.xs[0], mut w.xs[1])
+    print("list {w.xs}")
+
+    var mm = M { m: Map.new() }
+    mm.m[0] = [10]
+    mm.m[1] = [20]
+    add_both(mut mm.m[0], mut mm.m[1])
+    print("map {mm.m[0]} {mm.m[1]}")
+
+    var deep = [[[5], [6]], [[7]]]
+    add_both(mut deep[0][0], mut deep[0][1])
+    print("deep {deep}")
+
+    var tup = ([[8], [9]], 0)
+    add_both(mut tup.0[0], mut tup.0[1])
+    print("tup {tup.0}")
+}
+"#;
+    let want = "list [[3, 1], [4, 2]]\nmap [10, 1] [20, 2]\ndeep [[[5, 1], [6, 2]], [[7]]]\ntup [[8, 1], [9, 2]]\n";
+    assert_eq!(common::interp(src).unwrap(), want, "interpreter");
+    for flags in [&["--check-leaks"][..], &["--check-leaks", "--no-opt"][..]] {
+        let exe = common::build_exe("pm_same_root", src, flags).unwrap();
+        let o = common::run_exe(&exe, &[]);
+        assert!(o.status.success(), "{flags:?}: {}", common::text(&o.stderr));
+        assert_eq!(common::text(&o.stdout), want, "{flags:?}");
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}

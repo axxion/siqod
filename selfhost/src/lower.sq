@@ -154,6 +154,7 @@ pub kind:Int
 pub cont:Int
 pub sel:Int
 pub cty:types.Ty
+pub ety:types.Ty
 }
 pub struct TakeChain{
 pub root:ast.Expr
@@ -2215,7 +2216,7 @@ let e=self.emit(sir.Inst.ICall(fid,[cur,iv]),et)
 let ph=self.default_value(et)
 let r=self.call_inherent(ct,"put",[cur,iv,ph],types.Ty.TTuple([types.Ty.TUnit,ct]))
 let nc=self.emit(sir.Inst.ITupleGet(r,1),ct)
-levels.push(TakeLevel{kind:3,cont:nc,sel:iv,cty:ct})
+levels.push(TakeLevel{kind:3,cont:nc,sel:iv,cty:ct,ety:et})
 cur=e
 }
 none=>{}
@@ -2224,7 +2225,7 @@ none=>{}
 let e=self.emit(sir.Inst.IBuiltin("index",[cur,iv]),et)
 let ph=self.default_value(et)
 let nc=self.emit(sir.Inst.IBuiltin("List.set",[cur,iv,ph]),ct)
-levels.push(TakeLevel{kind:0,cont:nc,sel:iv,cty:ct})
+levels.push(TakeLevel{kind:0,cont:nc,sel:iv,cty:ct,ety:et})
 cur=e
 }
 }
@@ -2233,7 +2234,7 @@ let fi=self.field_index(ct,name.name)
 let e=self.emit(sir.Inst.IField(cur,fi),et)
 let ph=self.default_value(et)
 let nc=self.emit(sir.Inst.ISetField(cur,fi,ph),ct)
-levels.push(TakeLevel{kind:1,cont:nc,sel:fi,cty:ct})
+levels.push(TakeLevel{kind:1,cont:nc,sel:fi,cty:ct,ety:et})
 cur=e
 }
 TupleField{index:ti,..}=>{
@@ -2253,17 +2254,49 @@ parts.push(self.emit(sir.Inst.ITupleGet(cur,j),ts[j]))
 _=>{}
 }
 let nc=self.emit(sir.Inst.ITuple(parts),ct)
-levels.push(TakeLevel{kind:2,cont:nc,sel:ti,cty:ct})
+levels.push(TakeLevel{kind:2,cont:nc,sel:ti,cty:ct,ety:et})
 cur=e
 }
 _=>{}
 }
 }
-// The variable holds the outermost container, with its placeholder, from here to the store back: a second place of the
-// same variable taken for the same call (`f(mut s.a[i], mut s.b[j])`) starts from it.
-self.assign(nodes[0],levels[0].cont)
+// Rebuild the path with the placeholder only at the leaf so the root keeps all intermediate containers intact
+// when a second `mut` place of the same root is taken for the same call (`f(mut s.xs[0], mut s.xs[1])`).
+var back=levels[levels.len()-1].cont
+var rk=levels.len()-1
+while rk>0{
+rk-=1
+back=self.put_level(levels[rk],levels[rk].cont,back)
+}
+self.assign(nodes[0],back)
 let _p=self.fs.ptake.insert(span_key(place),TakeChain{root:nodes[0],levels:levels,was:cur})
 cur
+}
+}
+}
+fn put_level(mut self,lv:TakeLevel,cont:Int,val:Int)->Int{
+match lv.kind{
+0=>self.emit(sir.Inst.IBuiltin("List.set",[cont,lv.sel,val]),lv.cty)
+3=>{
+let r=self.call_inherent(lv.cty,"put",[cont,lv.sel,val],types.Ty.TTuple([types.Ty.TUnit,lv.cty]))
+self.emit(sir.Inst.ITupleGet(r,1),lv.cty)
+}
+1=>self.emit(sir.Inst.ISetField(cont,lv.sel,val),lv.cty)
+_=>{
+var parts:List[Int]=[]
+match lv.cty{
+TTuple(ts)=>{
+for j in 0..ts.len(){
+if j==lv.sel{
+parts.push(val)
+}else{
+parts.push(self.emit(sir.Inst.ITupleGet(cont,j),ts[j]))
+}
+}
+}
+_=>{}
+}
+self.emit(sir.Inst.ITuple(parts),lv.cty)
 }
 }
 }
@@ -2279,37 +2312,70 @@ none=>false
 }
 // `v` in the place that `ch` was taken out of.
 fn put_chain(mut self,ch:TakeChain,v:Int){
-var cur=v
-var k=ch.levels.len()
-while k>0{
-k-=1
-let lv=ch.levels[k]
-// The outermost container is the variable as it is now (see `expr_mut`).
-let cont=if k==0{self.expr(ch.root)}else{lv.cont}
-match lv.kind{
-0=>cur=self.emit(sir.Inst.IBuiltin("List.set",[cont,lv.sel,cur]),lv.cty)
-3=>{
-let r=self.call_inherent(lv.cty,"put",[cont,lv.sel,cur],types.Ty.TTuple([types.Ty.TUnit,lv.cty]))
-cur=self.emit(sir.Inst.ITupleGet(r,1),lv.cty)
+if ch.levels.len()==1{
+let cur=self.put_level(ch.levels[0],self.expr(ch.root),v)
+self.assign(ch.root,cur)
+return
 }
-1=>cur=self.emit(sir.Inst.ISetField(cont,lv.sel,cur),lv.cty)
+var cur=self.expr(ch.root)
+var conts:List[Int]=[]
+for k in 0..ch.levels.len()-1{
+let lv=ch.levels[k]
+let ph=self.default_value(lv.ety)
+match lv.kind{
+0=>{
+let e=self.emit(sir.Inst.IBuiltin("index",[cur,lv.sel]),lv.ety)
+let nc=self.emit(sir.Inst.IBuiltin("List.set",[cur,lv.sel,ph]),lv.cty)
+conts.push(nc)
+cur=e
+}
+3=>{
+match self.find_impl(lv.cty,"Index","index"){
+some(fi)=>{
+let fid=self.request(FnRef.FImpl(fi.0,"index"),fi.1)
+let e=self.emit(sir.Inst.ICall(fid,[cur,lv.sel]),lv.ety)
+let r=self.call_inherent(lv.cty,"put",[cur,lv.sel,ph],types.Ty.TTuple([types.Ty.TUnit,lv.cty]))
+let nc=self.emit(sir.Inst.ITupleGet(r,1),lv.cty)
+conts.push(nc)
+cur=e
+}
+none=>{
+conts.push(cur)
+}
+}
+}
+1=>{
+let e=self.emit(sir.Inst.IField(cur,lv.sel),lv.ety)
+let nc=self.emit(sir.Inst.ISetField(cur,lv.sel,ph),lv.cty)
+conts.push(nc)
+cur=e
+}
 _=>{
+let e=self.emit(sir.Inst.ITupleGet(cur,lv.sel),lv.ety)
 var parts:List[Int]=[]
 match lv.cty{
 TTuple(ts)=>{
 for j in 0..ts.len(){
 if j==lv.sel{
-parts.push(cur)
+parts.push(ph)
 }else{
-parts.push(self.emit(sir.Inst.ITupleGet(cont,j),ts[j]))
+parts.push(self.emit(sir.Inst.ITupleGet(cur,j),ts[j]))
 }
 }
 }
 _=>{}
 }
-cur=self.emit(sir.Inst.ITuple(parts),lv.cty)
+let nc=self.emit(sir.Inst.ITuple(parts),lv.cty)
+conts.push(nc)
+cur=e
 }
 }
+}
+cur=self.put_level(ch.levels[ch.levels.len()-1],cur,v)
+var rk=ch.levels.len()-1
+while rk>0{
+rk-=1
+cur=self.put_level(ch.levels[rk],conts[rk],cur)
 }
 self.assign(ch.root,cur)
 }
