@@ -202,3 +202,91 @@ fn a_constant_of_another_module_has_the_type_of_its_own_line() {
     assert_eq!(codes("floats(m.ROWS[0]) + floats(m.ROWS[1]) + floats(n.NONE_YET)"), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A constant without a type in the places that are compiled apart: behind a wait, in a closure, in a task, in a loop that waits, from another module. When the type travelled open, the pass that
+/// takes a waiting function apart met `List[?3]` where the value was a `List[Int]` (E0900).
+#[test]
+fn a_constant_has_its_type_behind_a_wait_in_closures_tasks_and_other_modules() {
+    let consts = "const XS = [1, 2, 3]\nconst FS = [1.5]\nconst T = (1, \"a\")\nconst O = some(2)\nconst M = [(1, \"x\"), (2, \"y\")]\nconst D = Map.of([(\"k\", 4)])\n";
+    let uses = "fn direct() -> Int !async {
+    task.yield_now()
+    XS[1] + M[1].0 + T.0 + @O.unwrap_or(0) + @D.get(\"k\").unwrap_or(0)
+}
+
+fn looped() -> Int !async {
+    var s = 0
+    for x in XS {
+        task.yield_now()
+        s += x
+    }
+    s
+}
+
+fn closures() -> List[Int] !async {
+    let f = |n: Int| XS.map(|x| x * n)
+    task.yield_now()
+    f(2) + XS.filter(|x| x > 1)
+}
+
+fn tasks() -> Int !async {
+    task.scope(|s| {
+        let a = s.spawn(|| XS.sum())
+        let b = s.spawn(|| {
+            task.yield_now()
+            XS[0] + M[1].0
+        })
+        a.join() + b.join()
+    })
+}
+
+fn picked(i: Int) -> List[Int] !async {
+    task.yield_now()
+    let v = if i > 0 { XS } else { [7] }
+    task.yield_now()
+    v
+}
+
+fn shown() -> Str !async {
+    task.yield_now()
+    \"{XS} {FS} {T} {M} {XS == [1, 2, 3]}\"
+}
+";
+    let main = "fn main() !async {\n    print(direct())\n    print(looped())\n    print(closures())\n    print(tasks())\n    print(picked(1))\n    print(shown())\n}\n";
+    let want = "11\n6\n[2, 4, 6, 2, 3]\n9\n[1, 2, 3]\n[1, 2, 3] [1.5] (1, \"a\") [(1, \"x\"), (2, \"y\")] true\n";
+    let dir = common::scratch("const_wait");
+    std::fs::create_dir_all(dir.join("pkg/src")).unwrap();
+    std::fs::write(dir.join("pkg/siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    let here = uses.replace('@', "");
+    std::fs::write(dir.join("first.sq"), format!("use std.task\n{consts}{here}{main}")).unwrap();
+    std::fs::write(dir.join("last.sq"), format!("use std.task\n{main}{here}{consts}")).unwrap();
+    std::fs::write(dir.join("pkg/src/m.sq"), consts.replace("const ", "pub const ")).unwrap();
+    let mut away = uses.replace('@', "m.");
+    for n in ["XS", "FS", "T.", "T}", "M[", "M}"] {
+        away = away.replace(n, &format!("m.{n}"));
+    }
+    std::fs::write(dir.join("pkg/src/main.sq"), format!("use std.task\nuse pkg.m\n{away}{main}")).unwrap();
+    for file in ["first.sq", "last.sq", "pkg"] {
+        for flags in [vec!["--opt=none", "--verify"], vec!["--opt=all", "--verify"]] {
+            let source = if file == "pkg" { "pkg/src/main.sq" } else { file };
+            let o = common::siq_in(&dir, &[vec!["sir", source], flags.clone()].concat());
+            assert_eq!(o.status, 0, "{file} {flags:?}: {}{}", o.stdout, o.stderr);
+            assert!(!common::has_open_type(&o.stdout), "{file} {flags:?}: {}", o.stdout);
+        }
+        let o = common::siq_in(&dir, &["run", file]);
+        assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str()), (0, want), "{file}: {}", o.stderr);
+        for flag in ["--verify", "--no-opt"] {
+            let o = common::siq_in(&dir, &["build", file, flag, "-o", "made.exe"]);
+            assert_eq!(o.status, 0, "{file} {flag}: {}{}", o.stdout, o.stderr);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A long chain of constants, each of which needs the next, is checked without a call for each (4000 of them overflowed the stack), and one that closes to a circle is still refused.
+#[test]
+fn a_long_chain_of_constants_in_reverse_order_is_checked() {
+    let chain = |n: usize, last: &str| (0..n - 1).map(|i| format!("const C{i} = C{}\n", i + 1)).collect::<String>() + &format!("const C{} = {last}\nfn main() {{\n    print(C0 + 1)\n}}\n", n - 1);
+    assert_eq!(errors(&chain(5000, "1")), []);
+    let e = errors(&chain(50, "C7"));
+    assert_eq!(e.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["E0444"], "{e:?}");
+}

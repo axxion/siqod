@@ -141,9 +141,12 @@ fn drawn(r: &mut Rng) -> Vec<String> {
             out.push(format!("const C{k} = {text}\n"));
             let read = ["C# + 1", "ints(C#)", "floats(C#)", "maybe(C#)", "C#(2)"][kind].replace('#', &k.to_string());
             out.push(format!("fn r{k}() -> Int {{\n    {read}\n}}\n"));
+            // (a function that waits is taken apart by a pass that holds the constant to the type its value has)
+            out.push(format!("fn w{k}() -> Int !async {{\n    task.yield_now()\n    let f = || {read}\n    task.scope(|s| s.spawn(|| {read}).join()) + f()\n}}\n"));
             kinds.push(kind);
         }
-        out.push("fn main() {\n    print(r0())\n}\n".to_string());
+        out.push(format!("fn main() !async {{\n    print(r0() + {})\n}}\n", (0..n).map(|k| format!("w{k}()")).collect::<Vec<_>>().join(" + ")));
+        out.insert(0, "use std.task\n".to_string());
         return out;
     }
     for k in 0..n {
@@ -323,5 +326,19 @@ fn the_order_of_the_items_of_drawn_programs_changes_nothing() {
     let (differ, accepted, refused) = compare("order_drawn", &programs, 3, &mut r);
     assert!(differ.is_empty(), "{} differ:\n{}", differ.len(), differ[..differ.len().min(5)].join("\n"));
     println!("{accepted} accepted, {refused} refused");
+    // No type is left open in what an accepted program is made into.
+    let dir = common::scratch("order_sir");
+    let mut made = 0;
+    for (name, its) in &programs {
+        std::fs::write(dir.join("p.sq"), its.concat()).unwrap();
+        let o = common::siq_in(&dir, &["sir", "p.sq", "--opt=none", "--verify"]);
+        assert!(!format!("{}{}", o.stdout, o.stderr).contains("E0900"), "{name}: {}{}\n{}", o.stdout, o.stderr, its.concat());
+        if o.status == 0 {
+            made += 1;
+            assert!(!common::has_open_type(&o.stdout), "{name}: {}\n{}", o.stdout, its.concat());
+        }
+    }
+    assert_eq!(made, accepted);
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(accepted * 4 > count && refused * 4 > count, "{accepted} accepted, {refused} refused");
 }

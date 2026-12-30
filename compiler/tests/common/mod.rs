@@ -606,6 +606,11 @@ pub fn run_exe_env(path: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)])
     }
 }
 
+/// Whether a dump of `siq sir` has a type in it that was never settled (`List[?3]`).
+pub fn has_open_type(dump: &str) -> bool {
+    dump.split('?').skip(1).any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// `siq check --json` of `src` (as `t.sq`): the code of each finding, in order.
 pub fn codes(src: &str) -> Vec<String> {
     findings(src).into_iter().map(|f| f.0).collect()
