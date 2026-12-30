@@ -58,7 +58,6 @@ Run on the real system, by the author's tests:
 - **Linux arm64 seed**: the compiler of the current tree runs on AArch64 hardware (above), but the published `siq-linux-arm64` seed executables have not all been run there (see `bootstrap/seeds.sha256`).
 - **Android arm64**: the APK is run on an x86-64 emulator, which translates the arm64 code; no arm64 phone.
 - **macos x86-64**: there is no target for it.
-- GPU work was tried on one NVIDIA card (GTX 1050 Ti) and on lavapipe; other GPUs, game controllers with force feedback and other audio devices are not tested.
 
 ## Quick start
 
