@@ -18,6 +18,7 @@ priv id:Int
 /// A started task. `join` waits for its result.
 pub struct Handle[T]{
 priv id:Int
+priv fate:Shared[task.Fate[T]]
 }
 /// A queue between tasks (unbounded, or bounded by `task.channel_bounded`); values arrive in the order sent.
 pub struct Channel[T]{
@@ -37,7 +38,8 @@ came:List[T]
 out:List[T]
 n:Int
 closed:Bool
-/// The tasks that wait to receive: the first (-1: none), and those after it. One that was cancelled meanwhile stays until the next look (`sys_waits`).
+/// The waits of the tasks that wait to receive (`Sched.waits`): the first (-1: none), and those after it. One of a task that was cancelled meanwhile stays until the next look
+/// (`sys_waits`).
 taker:Int
 takers:List[Int]
 /// The same for those that wait for room.
@@ -74,6 +76,43 @@ self.out.reverse()
 }
 self.out.remove(self.out.len()-1)
 }
+}
+/// How a task ended, shared by its handles and the scheduler, which lets go of it when the task has ended: a result that nobody takes is released with the last handle, and
+/// nothing of a task that is over stays in the scheduler. The hold of the scheduler is its lock.
+struct Fate[T]{
+/// The number of the scope (`sys_open_scope`).
+scope:Int
+/// 0: the task has not ended, 1: it returned, 2: it was cancelled, 3: it trapped (under `task.supervise`).
+state:Int
+/// 0: nobody took the result, 1: `join` or `poll` did, 2: `detach` gave it up.
+taken:Int
+/// The result holds an `err` that nobody took yet: `Sched.unheard` of the scope counts it.
+lost:Bool
+value:Opt[T]
+/// The trap: `(message, where, trace, file, line)`.
+trap:Opt[(Str,Str,List[Str],Str,Int)]
+}
+impl[T]task.Fate[T]{
+fn take(mut self)->Opt[T]{
+let v=self.value
+self.value=none
+v
+}
+fn take_trap(mut self)->Opt[(Str,Str,List[Str],Str,Int)]{
+let t=self.trap
+self.trap=none
+t
+}
+}
+/// What the scheduler tells a `Fate` (`Sched.settle`): the task was cancelled, or trapped. `Kept` and `Buried` (a `defer` of a cancelled task trapped) are of a scope that fails with the
+/// trap when nobody joins the task: the word is given back, the scheduler keeps it. `Fault` gives out the trap. `Dropped`: nothing, the word goes.
+enum End{
+Cancelled
+Trapped
+Kept
+Buried
+Fault
+Dropped
 }
 /// Runs `body` with a new scope, then waits for every task started in it. A task that answered `err` and was not joined traps the scope then: the
 /// failure does not vanish (also when the body left early with `ok`). Not when the body itself answers `err`, as by `a.join()?` with both tasks
@@ -140,7 +179,7 @@ task.sys_wait_until(until)
 task.sys_suspend()
 task.sys_cancel(id)
 })
-match task.sys_join_opt[T](id){
+match task.sys_join(id,work.fate){
 some(v)=>{
 task.sys_cancel_sleeper(clock.id)
 ok(v)
@@ -154,11 +193,11 @@ none=>err(task.TimedOut{ms:ms})
 pub struct FailScope[E]{
 priv s:task.Scope
 priv errs:Shared[List[E]]
-priv ids:Shared[List[Int]]
 }
 /// A task started by `FailScope.spawn`.
 pub struct FailHandle[U]{
 priv id:Int
+priv fate:Shared[task.Fate[Opt[U]]]
 }
 /// Like `task.scope`, but for tasks that fail with a value: the body gets a `FailScope`, and when a task started with its `spawn` answers `err(x)` the other
 /// tasks of the scope are cancelled (where they wait: see `Handle.cancel`) and the scope answers `err(x)`, the first failure, once every task has ended;
@@ -168,9 +207,8 @@ priv id:Int
 /// asks `failed()` rather than waiting for a message. Works on every target.
 pub fn scope_fail_fast[T,E:Send,e](body:|task.FailScope[E]|->T!e)->Res[T,E]!e!async{
 let errs:Shared[List[E]]=Shared.new([])
-let ids:Shared[List[Int]]=Shared.new([])
 let out=task.scope(|s|{
-body(task.FailScope{s:s,errs:errs,ids:ids})
+body(task.FailScope{s:s,errs:errs})
 })
 let found=errs.get()
 if found.is_empty(){
@@ -184,27 +222,21 @@ impl[E:Send]task.FailScope[E]{
 /// cancelled at once when the scope has failed already.
 pub fn spawn[U:Send,e](self,f:||->Res[U,E]!e)->task.FailHandle[U]!e!async{
 let errs=self.errs
-let ids=self.ids
+let scope=self.s.id
 let h=self.s.spawn(||{
 match f(){
 ok(v)=>some(v)
 err(x)=>{
 errs.lock(|mut v|v.push(x))
-let mine=task.sys_task_id()
-for id in ids.get(){
-if id!=mine{
-task.sys_cancel(id)
-}
-}
+task.sys_cancel_others(scope)
 none
 }
 }
 })
-ids.lock(|mut v|v.push(h.id))
 if not errs.read(|v|v.is_empty()){
 task.sys_cancel(h.id)
 }
-task.FailHandle{id:h.id}
+task.FailHandle{id:h.id,fate:h.fate}
 }
 /// Whether a task of the scope has failed.
 pub fn failed(self)->Bool{
@@ -215,7 +247,7 @@ not self.errs.read(|v|v.is_empty())
 impl[U]task.FailHandle[U]{
 /// Waits for the task: its result, or `none` when it answered `err` or was cancelled because another task failed (or the scope was cancelled).
 pub fn join(self)->Opt[U]!async{
-match task.sys_join_opt[Opt[U]](self.id){
+match task.sys_join(self.id,self.fate){
 some(r)=>r
 none=>none
 }
@@ -226,12 +258,13 @@ impl task.Scope{
 /// `task.supervise` counts a task that answered `err` too, joined or not.
 pub fn failures(self)->Int{
 let st=task.sys_state()
-if st.open[self.id]<0{
+let sc=task.sys_scope(st,self.id)
+if sc<0{
 task.sys_put(own st)
 task.sys_fail("a scope that has ended was used: a task.Scope cannot be used after its task.scope returned")
 return 0
 }
-let n=st.lost[self.id]
+let n=st.scopes[sc+task.LOST]
 task.sys_put(own st)
 n
 }
@@ -241,7 +274,7 @@ pub fn spawn[T:Send,e](self,f:||->T!e)->task.Handle[T]!e!async{
 // it is shared first, as the spawner keeps `f`.
 task.sys_share_all(f)
 let origin=task.sys_spawn_site()
-task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)),false,origin)}
+task.sys_start(self.id,task.sys_send_box(task.sys_frame(f)),false,origin,false)
 }
 /// Stops every task started in this scope (see `Handle.cancel`).
 pub fn cancel(self){
@@ -251,18 +284,24 @@ task.sys_cancel_scope(self.id)
 fn spawn_part[T:Send,e](self,f:||->T!e)->task.Handle[T]!e!async{
 task.sys_share_all(f)
 let origin=task.sys_spawn_site()
-task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)),true,origin)}
+task.sys_start(self.id,task.sys_send_box(task.sys_frame(f)),true,origin,false)
 }
 }
 impl[T]task.Handle[T]{
 /// Waits for the task and returns its result. Joining a cancelled task fails.
 pub fn join(self)->T!async{
-task.sys_join(self.id)
+match task.sys_join(self.id,self.fate){
+some(v)=>v
+none=>{
+task.sys_fail("a task that was cancelled was joined")
+task.sys_unbox(0)
+}
+}
 }
 /// Waits for the task like `join`, but a trap of the task is a value: `err(Trap)`. Joining twice, or a cancelled task, still fails.
 /// A task that trapped under no `task.supervise` ended the program before. Interpreter only, like `task.supervise`.
 pub fn try_join(self)->Res[T,task.Trap]!async{
-task.sys_try_join(self.id)
+task.sys_try_join(self.id,self.fate)
 }
 /// Stops the task where it waits: its frame is released (what it holds with it), the tasks it started in the
 /// scopes it opened are cancelled too, and whoever joins it fails. A task cancelling itself ends at its next
@@ -272,22 +311,18 @@ task.sys_try_join(self.id)
 /// Only a wait is a place where a task
 /// is stopped: one that computes and never waits runs on (`SIQ_THREADS` above 1 lets another task's timer fire meanwhile).
 pub fn cancel(self){
-task.sys_cancel(self.id)
+task.sys_cancel_live(self.id,self.fate)
 }
 /// The result of a task that is done (`none` while it runs), without waiting: for the host loop of
 /// `sys_drive`, which cannot wait. Fails like `join` when the task failed or was cancelled; the result is
 /// given once.
 pub fn poll(self)->Opt[T]{
-if task.sys_is_done(self.id){
-some(task.sys_join_done[T](self.id))
-}else{
-none
-}
+task.sys_poll_done(self.id,self.fate)
 }
 /// Gives the result up, an `err` too: the task runs on (a scope still waits for it), its result is released and nothing traps for it. Joining or
 /// polling it afterwards fails. Nothing happens when the result was taken already. A trap in the task still ends the program.
 pub fn detach(self){
-task.sys_discard(self.id)
+task.sys_discard(self.id,self.fate)
 }
 }
 /// A new channel.
@@ -324,9 +359,9 @@ if self.cap==0 or q.n<self.cap{
 q.put(own v)
 if q.taker>=0{
 if q.takers.is_empty(){
-st=task.sys_wake_one(own st,q.taker,task.sys_home(cell))
+st=task.sys_wake_one(own st,q.taker)
 }else{
-st=task.sys_wake_line(own st,q.taker,q.takers,task.sys_home(cell))
+st=task.sys_wake_line(own st,q.taker,q.takers)
 q.takers=[]
 }
 q.taker=-1
@@ -341,15 +376,16 @@ task.sys_put(own st)
 task.sys_fail(task.DEADLOCK)
 return
 }
-let home=task.sys_home(cell)
 let me=task.sys_me(st)
-if q.giver<0 or not task.sys_waits(st,q.giver,home){
-q.giver=me
+st.waits=(st.waits+task.AGAIN)&task.WAITS
+let wait=st.waits+me
+if q.giver<0 or not task.sys_waits(st,q.giver){
+q.giver=wait
 }else{
-q.givers=task.sys_line_up(st,q.givers,me,home)
+q.givers=task.sys_line_up(st,q.givers,wait)
 }
 cell.sys_put(own q)
-st.next[me]=home
+st.next[me]=-2-wait
 st.waiting[me]=true
 task.sys_note(6,0)
 task.sys_put(own st)
@@ -377,9 +413,9 @@ if q.n>0{
 let v=q.take()
 if q.giver>=0{
 if q.givers.is_empty(){
-st=task.sys_wake_one(own st,q.giver,task.sys_home(cell))
+st=task.sys_wake_one(own st,q.giver)
 }else{
-st=task.sys_wake_line(own st,q.giver,q.givers,task.sys_home(cell))
+st=task.sys_wake_line(own st,q.giver,q.givers)
 q.givers=[]
 }
 q.giver=-1
@@ -401,15 +437,16 @@ task.sys_put(own st)
 task.sys_fail(task.DEADLOCK)
 return none
 }
-let home=task.sys_home(cell)
 let me=task.sys_me(st)
-if q.taker<0 or not task.sys_waits(st,q.taker,home){
-q.taker=me
+st.waits=(st.waits+task.AGAIN)&task.WAITS
+let wait=st.waits+me
+if q.taker<0 or not task.sys_waits(st,q.taker){
+q.taker=wait
 }else{
-q.takers=task.sys_line_up(st,q.takers,me,home)
+q.takers=task.sys_line_up(st,q.takers,wait)
 }
 cell.sys_put(own q)
-st.next[me]=home
+st.next[me]=-2-wait
 st.waiting[me]=true
 task.sys_note(6,0)
 task.sys_put(own st)
@@ -466,9 +503,9 @@ if has and pick<=0{
 let v=q.take().unwrap()
 if q.giver>=0{
 if q.givers.is_empty(){
-st=task.sys_wake_one(own st,q.giver,task.sys_home(cell))
+st=task.sys_wake_one(own st,q.giver)
 }else{
-st=task.sys_wake_line(own st,q.giver,q.givers,task.sys_home(cell))
+st=task.sys_wake_line(own st,q.giver,q.givers)
 q.givers=[]
 }
 q.giver=-1
@@ -1416,8 +1453,9 @@ Again
 pub enum Turn{
 Step
 }
-/// The scheduler. Tasks and scopes are numbers indexing the lists; task 0 is `main`
-/// (or a test). Lists of waiting tasks are chained through `next`. Threads take it out of its word
+/// The scheduler. Tasks and scopes are places in the lists (a slot); task 0 is `main`
+/// (or a test). A slot is taken again when its task or scope has ended (`idle`), so the lists are as long as the most that were alive at once. What leaves the scheduler is not a slot but
+/// a number (`NUMBER`, `S_NUMBER`): the slot, and above it how often it was taken before, so that a number of a task that is over names no other one. Lists of waiting tasks are chained through `next`. Threads take it out of its word
 /// in turn (`sys_take_word` waits while another thread has it).
 struct Sched{
 /// The task each thread runs (`sys_worker`), and how many run now.
@@ -1446,17 +1484,27 @@ hard:Bool
 /// The idle thread that looks at the sockets every few milliseconds while others sleep (-1: none).
 watcher:Int
 pooled:List[Bool]
-/// Per task: whether it was cancelled, and how to release its frame; per scope the task that opened it
-/// (-1: the host).
+/// Per slot of a task a row of `ROW` numbers, from `slot * ROW` on:
+/// `NUMBER`: the number of the task (`sys_live`; another one as soon as it has ended), `BORN`: how many tasks were started before it (what is woken together is woken in that order),
+/// `SCOPE`: the slot of its scope, `OLDER` and `YOUNGER`: the tasks of the scope that were started before and after it (-1: none), `JOINERS`: the first task waiting to join it,
+/// `INNER`: the innermost scope it opened that has not ended (-1: none).
+links:List[Int]
+/// Per scope a row, which the slot of the scope is the place of:
+/// `S_NUMBER`: its number (`sys_scope`), `OWNER`: the task that opened it (-1: the host, -2: a task that has ended, whose scope goes with its last task), `OUTER`: the scope of the
+/// same task around it, `SUPERVISES`: 1 for one of `task.supervise`, `LOST`: how many of its tasks failed, `UNHEARD`: how many answered with an `err` that nobody took, `OPEN`: how many
+/// have not ended (-1: the slot is idle), `CLOSERS`: the first task waiting for it to end, `OLDEST` and `NEWEST`: its first and last task that have not ended (or failed and are
+/// kept: `End.Kept`).
+scopes:List[Int]
+/// The first slot of a task that has ended (the others follow through `next`) and of a scope (through `OUTER`), -1: none; how many tasks were started.
+idle:Int
+idle_scope:Int
+starts:Int
+/// Per task: whether it was cancelled, and how to release its frame.
 cancelled:List[Bool]
 drop:List[|Int,task.Turn|->()]
-owner:List[Int]
-/// Per task: whether its failure is a value for someone (a supervising scope is its scope or above it: `task.supervise`); per scope:
-/// whether it supervises, and how many of its tasks failed.
+/// Per task: whether its failure is a value for someone (a supervising scope is its scope or above it: `task.supervise`).
 contained:List[Bool]
-supervised:List[Bool]
-lost:List[Int]
-/// Per task that failed under a supervisor: the failure, a boxed `(message, where, trace)` (0: none, or it was taken).
+/// Per task that failed under a supervisor: the failure, a boxed `(message, where, trace)`, on its way to `fate`; 0: none, `MAY_ERR`: a task of `start` that has not ended and may answer `err`.
 trap:List[Int]
 /// Per task: the native trace-table code offset where the task was spawned (0 for `main` or non-native).
 spawn_site:List[Int]
@@ -1482,17 +1530,13 @@ over:Int
 /// Steps put in between two cell operations of the program (`sys_cell_point`), against a budget of their own.
 cells:Int
 // Per task: its frame (a boxed `||->task.Next[T]`; 0 while it runs or once done), how to
-// run a step of it and how to release its result, the result (boxed), its scope, the next
-// task in the list it waits in, the first task waiting to join it, the next task of its scope.
+// run a step of it, what it shares with its handles (a boxed `Shared[task.Fate[T]]`; 0 for `main` and once the outcome is in it) and how to
+// tell it how the task ended (`sys_settle`), the next task in the list it waits in.
 frame:List[Int]
 step:List[|Int,task.Turn|->Int]
-release:List[|Int,task.Turn|->()]
-result:List[Int]
+fate:List[Int]
+settle:List[|Int,Int,task.End|->Int]
 done:List[Bool]
-failed:List[Bool]
-joined:List[Bool]
-/// Whether `Handle.detach` gave its result up: nobody may join it, and an `err` of it is not lost.
-discarded:List[Bool]
 waiting:List[Bool]
 // Per task: a `sys_unpark` came while the task's step still ran and it had not yet parked (`sys_park` is the next call after the waker's list was
 // filled): the next `sys_park` of the task returns at once, so that the wake is not lost.
@@ -1502,17 +1546,10 @@ permit:List[Bool]
 // dropped. It used to end that wait: a `sleep` returned at once, and a task that waits in a list was ready while it still stood in the list, so it was made ready a second time
 // and stepped after its end.
 parked:List[Bool]
-scope:List[Int]
 next:List[Int]
-joiners:List[Int]
-sibling:List[Int]
-/// How many channels were made: the number of the next.
+/// How many channels were made: the number of the next. The count of the waits at channels, above the bits of a slot: with the slot of the task it is the wait.
 channels:Int
-// Per scope: its unfinished tasks, the first task waiting for it to end, its first and last task.
-open:List[Int]
-closers:List[Int]
-oldest:List[Int]
-newest:List[Int]
+waits:Int
 /// The first task waiting for a send or a close on any channel.
 activity:Int
 /// Tasks waiting for a socket, with what they wait for (`socket * 2 + 1 to write`), and the number of each wait (the
@@ -1577,13 +1614,41 @@ const SPIN=100
 /// (it counts milliseconds in 32 bits on Windows): `sys_wake_io`.
 const SLEEP_END=20
 const SLEEP_MOST=3600000
+/// The part of the number of a task or a scope that is its slot, what one more use of the slot adds, and the number from which on it is not used again (a number and a small factor
+/// fit in an `Int`: `sys_note`).
+const SLOT=4294967295
+const AGAIN=4294967296
+const WORN=1<<57
+/// The bits of `Sched.waits`. (Where the count comes round, a wait of a task that is long gone could be taken for one that lasts: that task looks again and waits on.)
+const WAITS=9223372032559808512
+/// The rows of `Sched.links` and `Sched.scopes`.
+const ROW=7
+const NUMBER=0
+const BORN=1
+const SCOPE=2
+const OLDER=3
+const YOUNGER=4
+const JOINERS=5
+const INNER=6
+const SCOPE_ROW=10
+const S_NUMBER=0
+const OWNER=1
+const OUTER=2
+const SUPERVISES=3
+const LOST=4
+const UNHEARD=5
+const OPEN=6
+const CLOSERS=7
+const OLDEST=8
+const NEWEST=9
+const MAY_ERR=-1
 /// The socket numbers `Sched.fdh` and the counts keep.
 const FD_TABLE=1048576
 /// With how many tasks waiting for sockets they are waited for with epoll, and below how many they are polled again.
 const EP_ENTER=64
 const EP_LEAVE=24
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,sleepers:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,passed:0,round:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],discarded:[false],waiting:[false],permit:[false],parked:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],channels:0,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,keys:[],ep_port:-1,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[],jobs:[],jobs_max:16,gone:[],looked:0}
+task.Sched{current:task.sys_zeros(65),running:0,sleepers:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],links:[0,0,-1,-1,-1,-1,-1],scopes:[],idle:-1,idle_scope:-1,starts:1,contained:[false],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,passed:0,round:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],fate:[0],settle:[|_w,_t,_e|0],done:[false],waiting:[false],permit:[false],parked:[false],next:[-1],channels:0,waits:0,activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,keys:[],ep_port:-1,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[],jobs:[],jobs_max:16,gone:[],looked:0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -2088,19 +2153,13 @@ t.ready.push(next)
 // every task waiting (a deadlock) while the end of this one is still to be noted.
 t=task.sys_detach(own t,next)
 let drop=t.drop[next]
-let release=t.release[next]
-let result=t.result[next]
 // The step may have started tasks after the cancel: they are cancelled with it.
 t=task.sys_cancel_owned(own t,next)
-t.result[next]=0
 if r>0{
 drop(r,task.Turn.Step)
 }
 if r<-1{
 let _gone:(Str,Str,List[Str],Str,Int)=task.sys_unbox(-2-r)
-}
-if result!=0{
-release(result,task.Turn.Step)
 }
 t=task.sys_finish_cancelled(own t,next)
 }else if r<=0{
@@ -2144,11 +2203,11 @@ return
 }
 // (a task it spawned while the cancel found it running is cancelled now)
 s=task.sys_cancel_owned(own s,id)
-for sc in 0..s.owner.len(){
-if s.owner[sc]==id and s.open[sc]>0{
+for sc in task.sys_scopes_of(s,id){
+if s.scopes[sc+task.OPEN]>0{
 // Woken by the end of a task of the scope, as `sys_close_scope` is.
-s.next[id]=s.closers[sc]
-s.closers[sc]=id
+s.next[id]=s.scopes[sc+task.CLOSERS]
+s.scopes[sc+task.CLOSERS]=id
 s.waiting[id]=true
 task.sys_put(own s)
 return
@@ -2194,31 +2253,177 @@ task.sys_put(own t)
 /// are woken.
 fn sys_finish(own from:task.Sched,id:Int,failed:Bool)->task.Sched{
 var t=from
+let sc=t.links[id*task.ROW+task.SCOPE]
 t.done[id]=true
-t.failed[id]=failed
-if t.trap[id]==-3{
-// ("may answer `err`": no trap that anybody kept)
+let trap=t.trap[id]
+if trap!=0{
 t.trap[id]=0
 }
-let j=t.joiners[id]
-t.joiners[id]=-1
-t=task.sys_wake_tasks(own t,j)
-let sc=t.scope[id]
-if sc>=0{
-if failed{
-t.lost[sc]+=1
+// One that returned has told its handles (`sys_step`).
+var keep=false
+let w=t.fate[id]
+if w!=0{
+keep=failed and t.scopes[sc+task.SUPERVISES]==0
+let settle=t.settle[id]
+let how=if not failed{task.End.Cancelled}else if t.cancelled[id]{if keep{task.End.Buried}else{task.End.Cancelled}}else if keep{task.End.Kept}else{task.End.Trapped}
+t.fate[id]=settle(w,trap,how)
 }
-t.open[sc]-=1
-let c=t.closers[sc]
-t.closers[sc]=-1
+let j=t.links[id*task.ROW+task.JOINERS]
+if j>=0{
+t.links[id*task.ROW+task.JOINERS]=-1
+t=task.sys_wake_tasks(own t,j)
+}
+if sc>=0{
+// (What the task did is over before the scope is, and before who joins it goes on: they take what is passed on here.)
+task.sys_note(0,id)
+task.sys_note(4,task.ENDS+t.scopes[sc+task.S_NUMBER]*2)
+task.sys_note(4,task.ENDS+1+t.links[id*task.ROW+task.NUMBER]*2)
+task.sys_note(1,id)
+var scopes=t.scopes
+t.scopes=[]
+if failed{
+scopes[sc+task.LOST]+=1
+}
+let left=scopes[sc+task.OPEN]-1
+scopes[sc+task.OPEN]=left
+let c=scopes[sc+task.CLOSERS]
+scopes[sc+task.CLOSERS]=-1
+let o=scopes[sc+task.OWNER]
+t.scopes=scopes
 t=task.sys_wake_tasks(own t,c)
+if not keep{
+t=task.sys_free(own t,id)
+}
+if left==0{
+if o==-2{
+t=task.sys_end_scope(own t,sc)
+}else if o>0 and t.cancelled[o]and not t.active[o]and t.frame[o]==0{
 // The last task of a scope whose cancelled owner waits for it to stop (its frame is released, `sys_cancel_task`).
-let o=t.owner[sc]
-if t.open[sc]==0 and o>0 and t.cancelled[o]and not t.active[o]and t.frame[o]==0{
 t=task.sys_finish_cancelled(own t,o)
 }
 }
+}
+// The scopes it opened and did not leave, being cancelled or having failed.
+var s=t.links[id*task.ROW+task.INNER]
+if s>=0{
+t.links[id*task.ROW+task.INNER]=-1
+}
+while s>=0{
+let around=t.scopes[s+task.OUTER]
+t.scopes[s+task.OWNER]=-2
+if t.scopes[s+task.OPEN]==0{
+t=task.sys_end_scope(own t,s)
+}
+s=around
+}
 t
+}
+/// The first of the channel ends by which `sys_note` names what has ended, above those of the channels: twice the number of a scope, and one more than twice that of a task.
+const ENDS=1<<41
+/// Gives the slot of task `id` back, which has ended: its number names it no longer. What the slot says of it stays until the next task takes it (`sys_spawn`), which no code
+/// that holds the scheduler now can meet.
+fn sys_free(own from:task.Sched,id:Int)->task.Sched{
+var t=from
+var links=t.links
+t.links=[]
+let at=id*task.ROW
+let sc=links[at+task.SCOPE]
+let a=links[at+task.OLDER]
+let b=links[at+task.YOUNGER]
+let number=links[at+task.NUMBER]+task.AGAIN
+links[at+task.NUMBER]=number
+if a>=0{
+links[a*task.ROW+task.YOUNGER]=b
+}
+if b>=0{
+links[b*task.ROW+task.OLDER]=a
+}
+t.links=links
+if a<0 or b<0{
+var scopes=t.scopes
+t.scopes=[]
+if a<0{
+scopes[sc+task.OLDEST]=b
+}
+if b<0{
+scopes[sc+task.NEWEST]=a
+}
+t.scopes=scopes
+}
+if number<task.WORN{
+t.next[id]=t.idle
+t.idle=id
+}
+t
+}
+/// Ends the scope `sc`, all of whose tasks have ended: the failed ones that were kept go too.
+fn sys_end_scope(own from:task.Sched,sc:Int)->task.Sched{
+var t=from
+var k=t.scopes[sc+task.OLDEST]
+while k>=0{
+let n=t.links[k*task.ROW+task.YOUNGER]
+let w=t.fate[k]
+if w!=0{
+t.fate[k]=0
+let settle=t.settle[k]
+let _none=settle(w,0,task.End.Dropped)
+}
+t=task.sys_free(own t,k)
+k=n
+}
+var scopes=t.scopes
+t.scopes=[]
+let o=scopes[sc+task.OWNER]
+let around=scopes[sc+task.OUTER]
+if o>=0{
+// The innermost one of its task, unless a closure took another way out.
+var s=t.links[o*task.ROW+task.INNER]
+if s==sc{
+t.links[o*task.ROW+task.INNER]=around
+}else{
+while s>=0{
+let n=scopes[s+task.OUTER]
+if n==sc{
+scopes[s+task.OUTER]=around
+break
+}
+s=n
+}
+}
+}
+let number=scopes[sc+task.S_NUMBER]+task.AGAIN
+scopes[sc+task.S_NUMBER]=number
+scopes[sc+task.OWNER]=-2
+scopes[sc+task.OPEN]=-1
+if number<task.WORN{
+scopes[sc+task.OUTER]=t.idle_scope
+t.idle_scope=sc
+}
+t.scopes=scopes
+t
+}
+/// The slot of the task with the number `full`, -1 when it has ended.
+@inline
+fn sys_live(st:task.Sched,full:Int)->Int{
+let k=full&task.SLOT
+if full>=0 and k*task.ROW<st.links.len()and st.links[k*task.ROW+task.NUMBER]==full{k}else{-1}
+}
+/// The slot of the scope with the number `full` (its place in `Sched.scopes`), -1 when it has ended.
+@inline
+fn sys_scope(st:task.Sched,full:Int)->Int{
+let k=full&task.SLOT
+if k<st.scopes.len()and st.scopes[k+task.S_NUMBER]==full{k}else{-1}
+}
+/// The scopes that task `id` opened and that have not ended, the outermost first.
+fn sys_scopes_of(st:task.Sched,id:Int)->List[Int]{
+var all:List[Int]=[]
+var s=st.links[id*task.ROW+task.INNER]
+while s>=0{
+all.push(s)
+s=st.scopes[s+task.OUTER]
+}
+all.reverse()
+all
 }
 /// Runs a step of a task whose result is a `T`: 0 when it finished (its result is stored),
 /// otherwise its next frame.
@@ -2230,21 +2435,26 @@ let bad=task.sys_is_err(v)
 let lost=task.sys_holds_err(v)
 var st=task.sys_state()
 let me=task.sys_me(st)
+let sc=st.links[me*task.ROW+task.SCOPE]
+let w=st.fate[me]
+if w!=0 and not st.cancelled[me]{
+let fate:Shared[task.Fate[T]]=task.sys_unbox(w)
+st.fate[me]=0
+var q=fate.sys_take_in_place(fate)
+q.state=1
 // (a detached task: the result goes with `v`)
-if not st.discarded[me]{
-st.result[me]=task.sys_send_box(v)
-}
+if q.taken==0{
+q.value=some(fate.sys_out(own v))
 if lost{
-// An `err` nobody may look at: marked in the word a trap is kept in (a task that returned has none), and one that is the result itself is counted as a trap is under `task.supervise`.
-st.trap[me]=-1
-}else if st.trap[me]==-3{
-st.trap[me]=0
+q.lost=true
+st.scopes[sc+task.UNHEARD]+=1
 }
-if bad{
-let sc=st.scope[me]
-if sc>=0 and st.supervised[sc]{
-st.lost[sc]+=1
 }
+fate.sys_put(own q)
+}
+// An `err` that is the result itself is counted as a trap is under `task.supervise`.
+if bad and sc>=0 and st.scopes[sc+task.SUPERVISES]!=0{
+st.scopes[sc+task.LOST]+=1
 }
 task.sys_put(own st)
 0
@@ -2292,9 +2502,38 @@ task.sys_list_err(m.values())
 fn sys_ordmap_err[K:Ord,V](m:OrdMap[K,V])->Bool{
 task.sys_list_err(m.values())
 }
-/// Releases a result nobody joined.
-fn sys_release[T](w:Int){
-let _v:T=task.sys_unbox(w)
+/// Tells what task and handles share (the word of `Sched.fate`) how a task ended that did not return, with the boxed trap or 0; gives the word back (`Kept`, `Buried`), the trap (`Fault`) or 0.
+fn sys_settle[T](w:Int,trap:Int,how:task.End)->Int{
+let fate:Shared[task.Fate[T]]=task.sys_unbox(w)
+let what:Opt[(Str,Str,List[Str],Str,Int)]=if trap>0{some(task.sys_unbox(trap))}else{none}
+var out=0
+var q=fate.sys_take_in_place(fate)
+match how{
+Cancelled=>q.state=2
+Trapped=>{
+q.state=3
+q.trap=fate.sys_out(own what)
+}
+Kept=>{
+q.state=3
+q.trap=fate.sys_out(own what)
+out=task.sys_box(fate)
+}
+Buried=>{
+q.state=2
+q.trap=fate.sys_out(own what)
+out=task.sys_box(fate)
+}
+Fault=>{
+match q.take_trap(){
+some(f)=>out=task.sys_box(f)
+none=>{}
+}
+}
+Dropped=>{}
+}
+fate.sys_put(own q)
+out
 }
 /// Asks the system which sockets of the waiting tasks are ready and which times have come
 /// (waiting for the first of them when `block`), and makes their tasks ready: those of sockets
@@ -2843,7 +3082,7 @@ task.sys_put(own st)
 /// The id of the running task (`sys_park` and `sys_unpark` name tasks by it).
 pub fn sys_task_id()->Int{
 let st=task.sys_state()
-let me=task.sys_me(st)
+let me=st.links[task.sys_me(st)*task.ROW+task.NUMBER]
 task.sys_put(own st)
 me
 }
@@ -2878,7 +3117,8 @@ task.sys_fail(task.DEADLOCK)
 /// Makes task `id` ready if it is parked (`sys_park`), and drops its timer. A task that waits for anything else is left alone: the wake came after the wait it was for.
 pub fn sys_unpark(id:Int){
 var st=task.sys_state()
-if id<0 or id>=st.waiting.len(){
+let id=task.sys_live(st,id)
+if id<0{
 task.sys_put(own st)
 return
 }
@@ -2952,7 +3192,7 @@ some(_)=>time.advance(nanos)
 none=>task.sys_pause(nanos)
 }
 }
-/// Makes the tasks of the list starting at `first` ready, in the order of their numbers. The
+/// Makes the tasks of the list starting at `first` ready, in the order they were started. The
 /// helpers that update the scheduler take it and give it back (`own`), as a `mut` parameter
 /// would return it in a new tuple.
 fn sys_wake_tasks(own from:task.Sched,first:Int)->task.Sched{
@@ -2976,8 +3216,7 @@ st.next[t]=-1
 st.waiting[t]=false
 t=n
 }
-ids.sort()
-for id in ids{
+for id in task.sys_by_age(st,ids){
 if not st.active[id]{
 st.ready.push(id)
 }
@@ -2998,28 +3237,57 @@ task.sys_fail(task.DEADLOCK)
 fn sys_open_supervised()->Int{
 let id=task.sys_open_scope()
 var st=task.sys_state()
-st.supervised[id]=true
+st.scopes[(id&task.SLOT)+task.SUPERVISES]=1
 task.sys_put(own st)
 id
 }
 fn sys_open_scope()->Int{
 var st=task.sys_state()
-let id=st.open.len()
-st.owner.push(task.sys_me(st))
-st.supervised.push(false)
-st.lost.push(0)
-st.open.push(0)
-st.closers.push(-1)
-st.oldest.push(-1)
-st.newest.push(-1)
+let me=task.sys_me(st)
+st=task.sys_new_scope(own st,me)
+let sc=st.links[me*task.ROW+task.INNER]
+let number=st.scopes[sc+task.S_NUMBER]
 task.sys_put(own st)
-id
+number
+}
+/// A new scope of the task `owner` (-1: the host, whose scope is `Sched.host_scope`).
+fn sys_new_scope(own from:task.Sched,owner:Int)->task.Sched{
+var st=from
+var scopes=st.scopes
+st.scopes=[]
+var sc=st.idle_scope
+if sc>=0{
+st.idle_scope=scopes[sc+task.OUTER]
+}else{
+sc=scopes.len()
+scopes.push(sc)
+for _k in 1..task.SCOPE_ROW{
+scopes.push(0)
+}
+}
+scopes[sc+task.OWNER]=owner
+scopes[sc+task.SUPERVISES]=0
+scopes[sc+task.LOST]=0
+scopes[sc+task.UNHEARD]=0
+scopes[sc+task.OPEN]=0
+scopes[sc+task.CLOSERS]=-1
+scopes[sc+task.OLDEST]=-1
+scopes[sc+task.NEWEST]=-1
+if owner>=0{
+scopes[sc+task.OUTER]=st.links[owner*task.ROW+task.INNER]
+st.links[owner*task.ROW+task.INNER]=sc
+}else{
+scopes[sc+task.OUTER]=-1
+st.host_scope=sc
+}
+st.scopes=scopes
+st
 }
 /// Waits for the tasks of `scope`. A failure nobody joined fails the scope; results nobody
 /// joined are released.
 fn sys_used_scope(scope:Int){
-var st=task.sys_state()
-let ended=st.open[scope]<0
+let st=task.sys_state()
+let ended=task.sys_scope(st,scope)<0
 task.sys_put(own st)
 if ended{
 task.sys_fail("a scope that has ended was used: a task.Scope cannot be used after its task.scope returned")
@@ -3027,67 +3295,46 @@ task.sys_fail("a scope that has ended was used: a task.Scope cannot be used afte
 }
 /// `answers_err`: the body answered `err`, so an `err` of a task is not what vanishes.
 fn sys_close_scope(scope:Int,answers_err:Bool)!async{
+let sc=scope&task.SLOT
 loop{
 var st=task.sys_state()
-if st.open[scope]==0{
-// -1: closed. A `Scope` or a handle that outlived `task.scope` is told so (`sys_spawn`, the joins).
-st.open[scope]=-1
+if st.scopes[sc+task.OPEN]==0{
+task.sys_note(5,task.ENDS+st.scopes[sc+task.S_NUMBER]*2)
+// The first task that failed and that nobody joined (the scope supervises none).
+let first=st.scopes[sc+task.OLDEST]
+var fault=0
+if first>=0{
+let w=st.fate[first]
+let settle=st.settle[first]
+st.fate[first]=0
+fault=settle(w,0,task.End.Fault)
+}
+let unheard=st.scopes[sc+task.UNHEARD]>0 and not answers_err and st.scopes[sc+task.SUPERVISES]==0
+// A `Scope` or a handle that outlived `task.scope` is told so (`sys_spawn`, the joins).
+st=task.sys_end_scope(own st,sc)
 task.sys_put(own st)
-break
+if first>=0{
+task.sys_rethrow(fault)
+}
+if unheard{
+task.sys_fail("a task returned `err` and nobody joined it: join it and handle the result, or handle the `Res` inside the task, or `detach` it")
+}
+return
 }
 let me=task.sys_me(st)
-st.next[me]=st.closers[scope]
-st.closers[scope]=me
+st.next[me]=st.scopes[sc+task.CLOSERS]
+st.scopes[sc+task.CLOSERS]=me
 st.waiting[me]=true
 task.sys_note(6,0)
 task.sys_put(own st)
 task.sys_block()
 }
-var all=task.sys_state()
-var t=all.oldest[scope]
-while t>=0{
-if not all.joined[t]{
-all.joined[t]=true
-task.sys_note(3,t)
-if all.failed[t]{
-if all.supervised[scope]{
-// A failure nobody asked for is counted (`lost`) and dropped.
-let w=all.trap[t]
-all.trap[t]=0
-let next=all.sibling[t]
-task.sys_put(own all)
-if w!=0{
-let _gone:(Str,Str,List[Str],Str,Int)=task.sys_unbox(w)
-}
-all=task.sys_state()
-t=next
-continue
-}
-let w=all.trap[t]
-all.trap[t]=0
-task.sys_put(own all)
-task.sys_rethrow(w)
-return
-}
-if all.trap[t]==-1 and not answers_err and not all.discarded[t]and not all.cancelled[t]and not all.supervised[scope]{
-task.sys_put(own all)
-task.sys_fail("a task returned `err` and nobody joined it: join it and handle the result, or handle the `Res` inside the task, or `detach` it")
-return
-}
-let w=all.result[t]
-all.result[t]=0
-let release=all.release[t]
-if not all.cancelled[t]and not all.discarded[t]{
-release(w,task.Turn.Step)
-}
-}
-t=all.sibling[t]
-}
-task.sys_put(own all)
 }
 /// Starts the task whose frame is `frame`, with the steps of its result type.
-fn sys_start[T](scope:Int,frame:Int,pooled:Bool,origin:Int)->Int{
-task.sys_spawn(scope,frame,own|w,_k|task.sys_step[T](w),own|w,_k|task.sys_release[T](w),own|w,_k|task.sys_release_frame[T](w),pooled,origin)
+fn sys_start[T](scope:Int,frame:Int,pooled:Bool,origin:Int,may:Bool)->task.Handle[T]{
+let fate:Shared[task.Fate[T]]=Shared.new(task.Fate{scope:scope,state:0,taken:0,lost:false,value:none,trap:none})
+let id=task.sys_spawn(scope,frame,task.sys_box(fate),own|w,_k|task.sys_step[T](w),own|w,t,e|task.sys_settle[T](w,t,e),own|w,_k|task.sys_release_frame[T](w),pooled,origin,may)
+task.Handle{id:id,fate:fate}
 }
 /// A simulated thread that runs on the stack of this one has a cancel flag of its own where the flag is a word of the thread: it starts clear, and this
 /// thread's is put back afterwards.
@@ -3122,221 +3369,211 @@ let st=task.sys_state()
 task.sys_put(own st)
 }
 }
-fn sys_spawn(scope:Int,frame:Int,own step:|Int,task.Turn|->Int,own release:|Int,task.Turn|->(),own drop:|Int,task.Turn|->(),pooled:Bool,origin:Int)->Int{
+fn sys_spawn(scope:Int,frame:Int,fate:Int,own step:|Int,task.Turn|->Int,own settle:|Int,Int,task.End|->Int,own drop:|Int,task.Turn|->(),pooled:Bool,origin:Int,may:Bool)->Int{
 var st=task.sys_state()
-if st.open[scope]<0{
+let sc=task.sys_scope(st,scope)
+if sc<0{
 task.sys_put(own st)
 task.sys_fail("a task was spawned on a scope that has ended: a task.Scope cannot be used after its task.scope returned")
 return 0
 }
-let id=st.frame.len()
-task.sys_note(2,id)
+var scopes=st.scopes
+st.scopes=[]
+let owner=scopes[sc+task.OWNER]
+let before=scopes[sc+task.NEWEST]
+let contained=scopes[sc+task.SUPERVISES]!=0 or(owner>=0 and st.contained[owner])
+var links=st.links
+st.links=[]
+var id=st.idle
+if id>=0{
+st.idle=st.next[id]
+st.frame[id]=frame
+st.step[id]=step
+st.fate[id]=fate
+st.settle[id]=settle
+st.drop[id]=drop
+st.done[id]=false
+st.permit[id]=false
+st.parked[id]=false
+st.next[id]=-1
+st.pooled[id]=pooled
+st.cancelled[id]=false
+st.contained[id]=contained
+st.spawn_site[id]=origin
+if may{
+st.trap[id]=task.MAY_ERR
+}
+}else{
+id=st.frame.len()
 st.frame.push(frame)
 st.step.push(step)
-st.release.push(release)
-st.result.push(0)
+st.fate.push(fate)
+st.settle.push(settle)
+st.drop.push(drop)
 st.done.push(false)
-st.failed.push(false)
-st.joined.push(false)
-st.discarded.push(false)
-st.waiting.push(false)
 st.permit.push(false)
 st.parked.push(false)
+st.next.push(-1)
+st.pooled.push(pooled)
+st.cancelled.push(false)
+st.contained.push(contained)
+st.trap.push(if may{task.MAY_ERR}else{0})
+st.spawn_site.push(origin)
+// (The end of a task leaves these as they are here.)
+st.waiting.push(false)
+st.active.push(false)
 st.ipos.push(-1)
 st.inx.push(-1)
 st.tpos.push(-1)
-st.scope.push(scope)
-st.next.push(-1)
-st.joiners.push(-1)
-st.sibling.push(-1)
-st.active.push(false)
-st.pooled.push(pooled)
-st.cancelled.push(false)
-st.drop.push(drop)
-st.contained.push(scope>=0 and(st.supervised[scope]or(st.owner[scope]>=0 and st.contained[st.owner[scope]])))
-st.trap.push(0)
-st.spawn_site.push(origin)
-if st.newest[scope]<0{
-st.oldest[scope]=id
-}else{
-st.sibling[st.newest[scope]]=id
+links.push(id)
+for _k in 1..task.ROW{
+links.push(-1)
 }
-st.newest[scope]=id
-st.open[scope]+=1
+}
+let at=id*task.ROW
+let number=links[at+task.NUMBER]
+links[at+task.BORN]=st.starts
+links[at+task.SCOPE]=sc
+links[at+task.OLDER]=before
+links[at+task.YOUNGER]=-1
+if before<0{
+scopes[sc+task.OLDEST]=id
+}else{
+links[before*task.ROW+task.YOUNGER]=id
+}
+st.links=links
+scopes[sc+task.NEWEST]=id
+scopes[sc+task.OPEN]+=1
+st.scopes=scopes
+st.starts+=1
+task.sys_note(2,id)
 st.ready.push(id)
 task.sys_put(own st)
-id
+number
 }
 const DETACHED_JOIN="a task was joined after `detach`, which gave its result up"
 const ENDED_JOIN="a task was joined after its scope ended: the scope releases the results nobody joined, so join inside task.scope"
-/// Whether the scope task `id` was started in has been closed.
-fn sys_ended(st:task.Sched,id:Int)->Bool{
-let sc=st.scope[id]
-sc>=0 and st.open[sc]<0
+const TWICE="a task was joined twice"
+/// What a handle finds: 0: the task has not ended, 1: its result, 2: it was cancelled, 3: it trapped, 4: its result was given up, 5: its scope has ended, 6: its result was taken.
+@inline
+fn sys_outcome[T](st:task.Sched,q:task.Fate[T])->Int{
+if q.taken==2{4}else if q.state==0{0}else if task.sys_scope(st,q.scope)<0{5}else if q.taken!=0{6}else{q.state}
 }
-/// The result of task `id`, waited for. A task that was cancelled while its step runs (on another thread, or by itself) ends at its next wait, and the tasks it started
+/// Stops the program for an outcome from 4 on.
+fn sys_no_outcome(how:Int){
+task.sys_fail(if how==4{task.DETACHED_JOIN}else if how==5{task.ENDED_JOIN}else{task.TWICE})
+}
+/// Makes the running task wait for the end of the task with the number `id`; it suspends next.
+fn sys_wait_end(own from:task.Sched,id:Int){
+var st=from
+let me=task.sys_me(st)
+let t=id&task.SLOT
+st.next[me]=st.links[t*task.ROW+task.JOINERS]
+st.links[t*task.ROW+task.JOINERS]=me
+st.waiting[me]=true
+task.sys_note(6,0)
+task.sys_put(own st)
+}
+/// Lets a failed task go that its scope kept (`End.Kept`), as somebody joined it.
+fn sys_unkeep[T](own from:task.Sched,id:Int,_of:Shared[task.Fate[T]])->task.Sched{
+let t=task.sys_live(from,id)
+if t<0{
+return from
+}
+var st=from
+let _mine:Shared[task.Fate[T]]=task.sys_unbox(st.fate[t])
+st.fate[t]=0
+task.sys_free(own st,t)
+}
+/// The result of the task, waited for; `none` when it was cancelled. A task that was cancelled while its step runs (on another thread, or by itself) ends at its next wait, and the tasks it started
 /// were cancelled with it: where one of those is joined the step ends here (`sys_suspend`: the frame is released then), and it does not fail for the task it joined.
-fn sys_join[T](id:Int)->T!async{
+fn sys_join[T](id:Int,fate:Shared[task.Fate[T]])->Opt[T]!async{
 loop{
 var st=task.sys_state()
-if st.discarded[id]{
-task.sys_put(own st)
-task.sys_fail(task.DETACHED_JOIN)
-return task.sys_unbox(0)
+var q=fate.sys_take_in_place(fate)
+let how=task.sys_outcome(st,q)
+if how==1{
+q.taken=1
+let v=q.take()
+if q.lost{
+q.lost=false
+st.scopes[(q.scope&task.SLOT)+task.UNHEARD]-=1
 }
-if st.done[id]{
-if task.sys_ended(st,id){
+fate.sys_put(own q)
+task.sys_note(5,task.ENDS+1+id*2)
 task.sys_put(own st)
-task.sys_fail(task.ENDED_JOIN)
-return task.sys_unbox(0)
+return v
 }
-if st.joined[id]{
-task.sys_put(own st)
-task.sys_fail("a task was joined twice")
-return task.sys_unbox(0)
-}
-if st.cancelled[id]{
-if st.cancelled[task.sys_me(st)]{
-task.sys_put(own st)
-task.sys_suspend()
-continue
-}
-st.joined[id]=true
-task.sys_note(3,id)
-task.sys_put(own st)
-task.sys_fail("a task that was cancelled was joined")
-return task.sys_unbox(0)
-}
-st.joined[id]=true
-task.sys_note(3,id)
-let failed=st.failed[id]
-let w=st.result[id]
-st.result[id]=0
-task.sys_put(own st)
-if failed{
-task.sys_rethrow(task.sys_take_trap(id))
-}
-return task.sys_unbox(w)
-}
-let me=task.sys_me(st)
-st.next[me]=st.joiners[id]
-st.joiners[id]=me
-st.waiting[me]=true
-task.sys_note(6,0)
-task.sys_put(own st)
+if how==0{
+fate.sys_put(own q)
+task.sys_wait_end(own st,id)
 task.sys_block()
+continue
 }
-}
-/// `sys_join`, except that a task that was cancelled gives `none` (and is joined) where `sys_join` fails the program.
-fn sys_join_opt[T](id:Int)->Opt[T]!async{
-loop{
-var st=task.sys_state()
-if st.discarded[id]{
-task.sys_put(own st)
-task.sys_fail(task.DETACHED_JOIN)
-return none
-}
-if st.done[id]{
-if task.sys_ended(st,id){
-task.sys_put(own st)
-task.sys_fail(task.ENDED_JOIN)
-return none
-}
-if st.joined[id]{
-task.sys_put(own st)
-task.sys_fail("a task was joined twice")
-return none
-}
-if st.cancelled[id]{
-if st.cancelled[task.sys_me(st)]{
+if how==2 and st.cancelled[task.sys_me(st)]{
+fate.sys_put(own q)
 task.sys_put(own st)
 task.sys_suspend()
 continue
 }
-st.joined[id]=true
-task.sys_note(3,id)
+var trap:Opt[(Str,Str,List[Str],Str,Int)]=none
+if how<=3{
+q.taken=1
+if how==3{
+trap=q.take_trap()
+}
+st=task.sys_unkeep(own st,id,fate)
+}
+fate.sys_put(own q)
+if how<=3{
+task.sys_note(5,task.ENDS+1+id*2)
+}
 task.sys_put(own st)
+if how==2{
 return none
 }
-st.joined[id]=true
-task.sys_note(3,id)
-let failed=st.failed[id]
-let w=st.result[id]
-st.result[id]=0
-task.sys_put(own st)
-if failed{
-task.sys_rethrow(task.sys_take_trap(id))
+if how==3{
+task.sys_rethrow(match trap{
+some(f)=>task.sys_box(f)
+none=>0
+})
 }
-return some(task.sys_unbox(w))
+task.sys_no_outcome(how)
+return none
 }
-let me=task.sys_me(st)
-st.next[me]=st.joiners[id]
-st.joiners[id]=me
-st.waiting[me]=true
-task.sys_note(6,0)
-task.sys_put(own st)
+}
+/// `sys_join` with the failure of the task as a value.
+fn sys_try_join[T](id:Int,fate:Shared[task.Fate[T]])->Res[T,task.Trap]!async{
+loop{
+var st=task.sys_state()
+var q=fate.sys_take_in_place(fate)
+let how=task.sys_outcome(st,q)
+if how==0{
+fate.sys_put(own q)
+task.sys_wait_end(own st,id)
 task.sys_block()
-}
-}
-/// The failure kept for task `id` (once).
-fn sys_take_trap(id:Int)->Int{
-var st=task.sys_state()
-let w=st.trap[id]
-st.trap[id]=0
-task.sys_put(own st)
-w
-}
-/// `join` with the failure of the task as a value.
-fn sys_try_join[T](id:Int)->Res[T,task.Trap]!async{
-loop{
-var st=task.sys_state()
-if st.discarded[id]{
-task.sys_put(own st)
-task.sys_fail(task.DETACHED_JOIN)
-return err(task.Trap{message:"",where:"",at:""})
-}
-if st.done[id]{
-if task.sys_ended(st,id){
-task.sys_put(own st)
-task.sys_fail(task.ENDED_JOIN)
-return err(task.Trap{message:"",where:"",at:""})
-}
-if st.joined[id]{
-task.sys_put(own st)
-task.sys_fail("a task was joined twice")
-return err(task.Trap{message:"",where:"",at:""})
-}
-if st.cancelled[id]{
-if st.cancelled[task.sys_me(st)]{
-task.sys_put(own st)
-task.sys_suspend()
 continue
 }
-st.joined[id]=true
-task.sys_note(3,id)
+if how!=3{
+// (nothing was taken, and what has ended stays so: `sys_join` takes it or says what is wrong)
+fate.sys_put(own q)
 task.sys_put(own st)
+return match task.sys_join(id,fate){
+some(v)=>ok(v)
+none=>{
 task.sys_fail("a task that was cancelled was joined")
-return err(task.Trap{message:"",where:"",at:""})
+err(task.Trap{message:"",where:"",at:""})
 }
-st.joined[id]=true
-task.sys_note(3,id)
-let failed=st.failed[id]
-let w=st.result[id]
-st.result[id]=0
+}
+}
+q.taken=1
+let trap=q.take_trap()
+st=task.sys_unkeep(own st,id,fate)
+fate.sys_put(own q)
+task.sys_note(5,task.ENDS+1+id*2)
 task.sys_put(own st)
-if failed{
-let f:(Str,Str,List[Str],Str,Int)=task.sys_unbox(task.sys_take_trap(id))
+let f=trap.unwrap()
 return err(task.Trap{message:f.0.split("\n")[0],where:f.1,at:if f.4>0{"{f.3}:{f.4}"}else{""}})
-}
-return ok(task.sys_unbox(w))
-}
-let me=task.sys_me(st)
-st.next[me]=st.joiners[id]
-st.joiners[id]=me
-st.waiting[me]=true
-task.sys_note(6,0)
-task.sys_put(own st)
-task.sys_block()
 }
 }
 fn sys_channel[T](cap:Int)->task.Channel[T]{
@@ -3346,32 +3583,29 @@ st.channels+=1
 task.sys_put(own st)
 task.Channel{id:id,cap:cap,line:Shared.new(task.Line{first:none,came:[],out:[],n:0,closed:false,taker:-1,takers:[],giver:-1,givers:[]})}
 }
-// What `Sched.next` says of a task that waits at a channel with the cell `cell`: below -1, so that it is no task and not the end of a chain.
+// Whether the wait `wait` at a channel lasts, which `Sched.next` of its task says as `-2-wait` (it is no task and not the end of a chain): a cancel takes the task out of
+// the scheduler (`sys_detach`) and not out of the line, which it cannot reach, and another task may have the slot by now.
 @inline
-fn sys_home[T](cell:Shared[task.Line[T]])->Int{
--2-task.sys_cell_id(cell)
+fn sys_waits(st:task.Sched,wait:Int)->Bool{
+let t=wait&task.SLOT
+st.waiting[t]and st.next[t]==-2-wait
 }
-// Whether task `t`, which is in the line of the channel `home`, still waits there: a cancel takes the task out of the scheduler (`sys_detach`) and not out of the line, which
-// it cannot reach.
-@inline
-fn sys_waits(st:task.Sched,t:Int,home:Int)->Bool{
-st.waiting[t]and st.next[t]==home
-}
-// `line` with the task `me` at its end. Each time the line has doubled, those that wait no longer leave it: tasks that are cancelled at a channel nobody sends to do not add up.
-fn sys_line_up(st:task.Sched,line:List[Int],me:Int,home:Int)->List[Int]{
+// `line` with `wait` at its end. Each time the line has doubled, the waits that are over leave it: tasks that are cancelled at a channel nobody sends to do not add up.
+fn sys_line_up(st:task.Sched,line:List[Int],wait:Int)->List[Int]{
 var all=line
 let n=all.len()
 if n>=8 and n&(n-1)==0{
-all.retain(|t|task.sys_waits(st,t,home))
+all.retain(|w|task.sys_waits(st,w))
 }
-all.push(me)
+all.push(wait)
 all
 }
-// Makes the task `t` ready if it still waits at `home`.
+// Makes the task of `wait` ready if that wait lasts.
 @inline
-fn sys_wake_one(own from:task.Sched,t:Int,home:Int)->task.Sched{
+fn sys_wake_one(own from:task.Sched,wait:Int)->task.Sched{
 var st=from
-if task.sys_waits(st,t,home){
+if task.sys_waits(st,wait){
+let t=wait&task.SLOT
 st.waiting[t]=false
 if not st.active[t]{
 st.ready.push(t)
@@ -3379,16 +3613,41 @@ st.ready.push(t)
 }
 st
 }
-// Makes the tasks of a line that still wait at `home` ready, in the order of their numbers.
-fn sys_wake_line(own from:task.Sched,first:Int,line:List[Int],home:Int)->task.Sched{
+// Makes the tasks of a line that still wait ready, in the order they were started.
+fn sys_wake_line(own from:task.Sched,first:Int,line:List[Int])->task.Sched{
 var st=from
-var ids=line
-ids.push(first)
-ids.sort()
-for id in ids{
-st=task.sys_wake_one(own st,id,home)
+var ids:List[Int]=[]
+if task.sys_waits(st,first){
+ids.push(first&task.SLOT)
+}
+for w in line{
+if task.sys_waits(st,w){
+ids.push(w&task.SLOT)
+}
+}
+for t in task.sys_by_age(st,ids){
+st.waiting[t]=false
+if not st.active[t]{
+st.ready.push(t)
+}
 }
 st
+}
+// The tasks in the slots `ids` in the order they were started.
+fn sys_by_age(st:task.Sched,ids:List[Int])->List[Int]{
+if ids.len()<2{
+return ids
+}
+var all:List[(Int,Int)]=[]
+for t in ids{
+all.push((st.links[t*task.ROW+task.BORN],t))
+}
+all=all.sort_by(|x|x.0)
+var out:List[Int]=[]
+for x in all{
+out.push(x.1)
+}
+out
 }
 fn sys_is_closed[T](c:task.Channel[T])->Bool{
 let st=task.sys_state()
@@ -3417,9 +3676,9 @@ return false
 q.put(own given)
 if q.taker>=0{
 if q.takers.is_empty(){
-st=task.sys_wake_one(own st,q.taker,task.sys_home(cell))
+st=task.sys_wake_one(own st,q.taker)
 }else{
-st=task.sys_wake_line(own st,q.taker,q.takers,task.sys_home(cell))
+st=task.sys_wake_line(own st,q.taker,q.takers)
 q.takers=[]
 }
 q.taker=-1
@@ -3450,18 +3709,18 @@ var q=cell.sys_take_in_place(cell)
 q.closed=true
 if q.giver>=0{
 if q.givers.is_empty(){
-st=task.sys_wake_one(own st,q.giver,task.sys_home(cell))
+st=task.sys_wake_one(own st,q.giver)
 }else{
-st=task.sys_wake_line(own st,q.giver,q.givers,task.sys_home(cell))
+st=task.sys_wake_line(own st,q.giver,q.givers)
 q.givers=[]
 }
 q.giver=-1
 }
 if q.taker>=0{
 if q.takers.is_empty(){
-st=task.sys_wake_one(own st,q.taker,task.sys_home(cell))
+st=task.sys_wake_one(own st,q.taker)
 }else{
-st=task.sys_wake_line(own st,q.taker,q.takers,task.sys_home(cell))
+st=task.sys_wake_line(own st,q.taker,q.takers)
 q.takers=[]
 }
 q.taker=-1
@@ -3517,21 +3776,56 @@ task.sys_suspend()
 // ---------------------------------------------------------------- cancelling tasks
 fn sys_cancel(id:Int){
 var st=task.sys_state()
-st=task.sys_cancel_task(own st,id)
+let t=task.sys_live(st,id)
+if t>=0{
+st=task.sys_cancel_task(own st,t)
+}
+task.sys_put(own st)
+task.sys_notify()
+}
+/// `Handle.cancel`: the handle may be older than the scheduler (`sys_shutdown`), so what it shares with its task says whether there is one.
+fn sys_cancel_live[T](id:Int,fate:Shared[task.Fate[T]]){
+var st=task.sys_state()
+let q=fate.sys_take_in_place(fate)
+let runs=q.state==0
+fate.sys_put(own q)
+if runs{
+let t=task.sys_live(st,id)
+if t>=0{
+st=task.sys_cancel_task(own st,t)
+}
+}
+task.sys_put(own st)
+task.sys_notify()
+}
+/// Cancels the tasks of the scope `scope` but the running one (`FailScope`).
+fn sys_cancel_others(scope:Int){
+var st=task.sys_state()
+let sc=task.sys_scope(st,scope)
+let me=task.sys_me(st)
+var t=if sc<0{-1}else{st.scopes[sc+task.OLDEST]}
+while t>=0{
+if t!=me{
+st=task.sys_cancel_task(own st,t)
+}
+t=st.links[t*task.ROW+task.YOUNGER]
+}
 task.sys_put(own st)
 task.sys_notify()
 }
 fn sys_cancel_scope(scope:Int){
 var st=task.sys_state()
-if st.open[scope]<0{
+let sc=task.sys_scope(st,scope)
+if sc<0{
 task.sys_put(own st)
 task.sys_fail("a scope that has ended was used: a task.Scope cannot be used after its task.scope returned")
 return
 }
-var t=st.oldest[scope]
+// (a task that ended meanwhile still says which was next)
+var t=st.scopes[sc+task.OLDEST]
 while t>=0{
 st=task.sys_cancel_task(own st,t)
-t=st.sibling[t]
+t=st.links[t*task.ROW+task.YOUNGER]
 }
 task.sys_put(own st)
 task.sys_notify()
@@ -3540,9 +3834,10 @@ task.sys_notify()
 /// without the scans of every channel, task and scope that `sys_cancel` makes: its cost does not grow with the number of tasks the program has made.
 /// One whose step runs now on another thread (it is about to wait for its time) ends at the end of that step (`sys_run`, with those scans): it is
 /// marked here, or it would go to sleep and the scope would wait for the whole time.
-fn sys_cancel_sleeper(id:Int){
+fn sys_cancel_sleeper(number:Int){
 var st=task.sys_state()
-if id==0 or st.done[id]or st.cancelled[id]{
+let id=task.sys_live(st,number)
+if id<=0 or st.done[id]or st.cancelled[id]{
 task.sys_put(own st)
 return
 }
@@ -3611,23 +3906,26 @@ var st=from
 if st.done[id]{
 return st
 }
-for sc in 0..st.owner.len(){
-if st.owner[sc]==id and st.open[sc]>0{
+var sc=st.links[id*task.ROW+task.INNER]
+while sc>=0{
+if st.scopes[sc+task.OPEN]>0{
 return st
 }
+sc=st.scopes[sc+task.OUTER]
 }
 task.sys_finish(own st,id,false)
 }
 /// Cancels the tasks of the scopes that task `id` opened (a task that failed leaves none running behind it).
 fn sys_cancel_owned(own from:task.Sched,id:Int)->task.Sched{
 var st=from
-for sc in 0..st.owner.len(){
-if st.owner[sc]==id{
-var t=st.oldest[sc]
+if st.links[id*task.ROW+task.INNER]<0{
+return st
+}
+for sc in task.sys_scopes_of(st,id){
+var t=st.scopes[sc+task.OLDEST]
 while t>=0{
 st=task.sys_cancel_task(own st,t)
-t=st.sibling[t]
-}
+t=st.links[t*task.ROW+task.YOUNGER]
 }
 }
 st
@@ -3648,15 +3946,17 @@ st.head=0
 st.passed=0
 st.round=0
 }
-for t in 0..st.joiners.len(){
-let first=st.joiners[t]
+for t in 0..st.next.len(){
+let first=st.links[t*task.ROW+task.JOINERS]
 let h=task.sys_unlink(mut st,first,id)
-st.joiners[t]=h
+st.links[t*task.ROW+task.JOINERS]=h
 }
-for sc in 0..st.closers.len(){
-let first=st.closers[sc]
+var sc=0
+while sc<st.scopes.len(){
+let first=st.scopes[sc+task.CLOSERS]
 let h=task.sys_unlink(mut st,first,id)
-st.closers[sc]=h
+st.scopes[sc+task.CLOSERS]=h
+sc+=task.SCOPE_ROW
 }
 let first=st.activity
 let a=task.sys_unlink(mut st,first,id)
@@ -3685,60 +3985,65 @@ t=n
 }
 head
 }
-fn sys_is_done(id:Int)->Bool{
-let st=task.sys_state()
-let d=st.done[id]
-let discarded=st.discarded[id]
-task.sys_put(own st)
-if discarded{
-task.sys_fail(task.DETACHED_JOIN)
-}
-d
-}
 /// `Handle.detach`: the result is released now when the task is done, else when it ends (`sys_step`).
-fn sys_discard(id:Int){
+fn sys_discard[T](id:Int,fate:Shared[task.Fate[T]]){
 var st=task.sys_state()
-if st.joined[id]or st.discarded[id]{
+var q=fate.sys_take_in_place(fate)
+if q.taken!=0 or(q.state!=0 and task.sys_outcome(st,q)==5){
+fate.sys_put(own q)
 task.sys_put(own st)
 return
 }
-st.discarded[id]=true
-let w=st.result[id]
-st.result[id]=0
-let release=st.release[id]
+q.taken=2
+let _gone=q.take()
+if q.lost{
+q.lost=false
+st.scopes[(q.scope&task.SLOT)+task.UNHEARD]-=1
+}
+let t=task.sys_live(st,id)
+if t>=0 and q.state==0{
+st.trap[t]=0
+}
+fate.sys_put(own q)
 task.sys_put(own st)
-if w!=0{
-release(w,task.Turn.Step)
 }
-}
-/// The result of task `id`, which is done, without waiting.
-fn sys_join_done[T](id:Int)->T{
+/// The result of the task without waiting: `none` while it runs.
+fn sys_poll_done[T](id:Int,fate:Shared[task.Fate[T]])->Opt[T]{
 var st=task.sys_state()
-if task.sys_ended(st,id){
-task.sys_put(own st)
-task.sys_fail(task.ENDED_JOIN)
-return task.sys_unbox(0)
+var q=fate.sys_take_in_place(fate)
+let how=task.sys_outcome(st,q)
+var v:Opt[T]=none
+var trap:Opt[(Str,Str,List[Str],Str,Int)]=none
+if how>=1 and how<=3{
+q.taken=1
+v=q.take()
+trap=q.take_trap()
+if q.lost{
+q.lost=false
+st.scopes[(q.scope&task.SLOT)+task.UNHEARD]-=1
 }
-if st.joined[id]{
-task.sys_put(own st)
-task.sys_fail("a task was joined twice")
-return task.sys_unbox(0)
+if how>=2{
+st=task.sys_unkeep(own st,id,fate)
 }
-st.joined[id]=true
-task.sys_note(3,id)
-if st.cancelled[id]{
+}
+fate.sys_put(own q)
+if how>=1 and how<=3{
+task.sys_note(5,task.ENDS+1+id*2)
+}
 task.sys_put(own st)
+if how==2{
 task.sys_fail("a task that was cancelled was joined")
-return task.sys_unbox(0)
 }
-let failed=st.failed[id]
-let w=st.result[id]
-st.result[id]=0
-task.sys_put(own st)
-if failed{
-task.sys_rethrow(task.sys_take_trap(id))
+if how==3{
+task.sys_rethrow(match trap{
+some(f)=>task.sys_box(f)
+none=>0
+})
 }
-task.sys_unbox(w)
+if how>=4{
+task.sys_no_outcome(how)
+}
+v
 }
 // ---------------------------------------------------------------- a host loop drives the scheduler
 // A program that has a loop of its own (a window's, the page's, a test's) does not hand `main` to the scheduler:
@@ -3769,33 +4074,18 @@ task.sys_share_all(f)
 let origin=task.sys_spawn_site()
 let scope=task.sys_host_scope()
 let may=task.sys_may_err(f)
-let id=task.sys_start[T](scope,task.sys_send_box(task.sys_frame(f)),false,origin)
-if may{
-// Marked as one that may answer `err` and is not done (`sys_host_has`); a thread may have run it by now. No place for the simulation to put another thread in.
-var st=task.sys_state_raw()
-if st.trap[id]==0 and not st.done[id]{
-st.trap[id]=-3
-}
-task.sys_put_idle(own st)
-}
+let h=task.sys_start(scope,task.sys_send_box(task.sys_frame(f)),false,origin,may)
 task.sys_notify()
-task.Handle{id:id}
+h
 }
 /// The scope of the tasks of `start`, made at the first.
 fn sys_host_scope()->Int{
 var st=task.sys_state()
 if st.host_scope<0{
-st.host_scope=st.open.len()
-st.owner.push(-1)
-st.supervised.push(false)
-st.lost.push(0)
-st.open.push(0)
-st.closers.push(-1)
-st.oldest.push(-1)
-st.newest.push(-1)
+st=task.sys_new_scope(own st,-1)
 }
 st.guest=true
-let id=st.host_scope
+let id=st.scopes[st.host_scope+task.S_NUMBER]
 task.sys_put(own st)
 id
 }
@@ -3831,7 +4121,7 @@ var s=task.sys_state()
 s.driving=false
 s.current[me]=outer
 let deadline=if s.hu.len()>0{s.hu[0]}else{-1}
-let live=if s.host_scope>=0{s.open[s.host_scope]}else{0}
+let live=if s.host_scope>=0{s.scopes[s.host_scope+task.OPEN]}else{0}
 // A copy: the host loop keeps it after the scheduler is let go, and the list the scheduler holds is changed by other threads (a count that two threads touch is atomic, or the object is not shared).
 var sockets:List[Int]=[]
 for x in s.sockets{
@@ -3960,7 +4250,7 @@ task.sys_host_wait(d)
 pub fn sys_shutdown(){
 var st=task.sys_state()
 let inside=st.active[st.current[task.sys_worker()]]
-let bad=not inside and task.sys_host_has(st,-1)
+let bad=not inside and task.sys_host_lost(st)
 task.sys_put(own st)
 if bad{
 // (an `err` of a task of `start` would go with the scheduler)
@@ -3972,17 +4262,21 @@ task.sys_end(true)
 }
 const LOST_ERR="a task or job started outside a scope returned `err` and nobody took its result: `join` or `poll` it and handle the result, or give it up with `detach`"
 const LOST_RUN="a task or job started outside a scope was still running when the program ended, and its result may hold an `err`: `join` it before the end, or give it up with `cancel` or `detach`"
-/// Whether a task of `start` is marked with `mark` (-1: it answered `err`, -3: it may and has not ended) and nobody took it, cancelled it or detached it.
-fn sys_host_has(st:task.Sched,mark:Int)->Bool{
+/// Whether a task of `start` answered `err` and nobody took it or gave it up.
+fn sys_host_lost(st:task.Sched)->Bool{
+st.host_scope>=0 and st.scopes[st.host_scope+task.UNHEARD]>0
+}
+/// Whether a task of `start` that may answer `err` has not ended, and nobody cancelled it or gave its result up.
+fn sys_host_runs(st:task.Sched)->Bool{
 if st.host_scope<0{
 return false
 }
-var t=st.oldest[st.host_scope]
+var t=st.scopes[st.host_scope+task.OLDEST]
 while t>=0{
-if st.trap[t]==mark and st.done[t]==(mark==-1)and not st.joined[t]and not st.discarded[t]and not st.cancelled[t]{
+if st.trap[t]==task.MAY_ERR and not st.cancelled[t]{
 return true
 }
-t=st.sibling[t]
+t=st.links[t*task.ROW+task.YOUNGER]
 }
 false
 }
@@ -3991,12 +4285,12 @@ fn sys_host_steps(st:task.Sched)->Bool{
 if st.host_scope<0{
 return false
 }
-var t=st.oldest[st.host_scope]
+var t=st.scopes[st.host_scope+task.OLDEST]
 while t>=0{
-if st.active[t]and st.trap[t]==-3 and not st.joined[t]and not st.discarded[t]and not st.cancelled[t]{
+if st.active[t]and st.trap[t]==task.MAY_ERR and not st.cancelled[t]{
 return true
 }
-t=st.sibling[t]
+t=st.links[t*task.ROW+task.YOUNGER]
 }
 false
 }
@@ -4010,9 +4304,9 @@ return
 task.sys_reap_ended()
 let ended=answers_err or task.sys_linger()
 var st=task.sys_state_raw()
-let bad=not answers_err and(task.sys_host_has(st,-1)or st.jobs.any(|j|j.0.load()==0 and j.1.load()==2))
-let runs=not answers_err and(not ended or task.sys_host_has(st,-3))
-if not st.active[0]and st.open.is_empty()and st.channels==0{
+let bad=not answers_err and(task.sys_host_lost(st)or st.jobs.any(|j|j.0.load()==0 and j.1.load()==2))
+let runs=not answers_err and(not ended or task.sys_host_runs(st))
+if not st.active[0]and st.scopes.is_empty()and st.channels==0{
 // No scheduler runs: the word only held the notes of the jobs.
 task.sys_put_word(0)
 }else{
@@ -4023,6 +4317,19 @@ task.sys_fail(task.LOST_ERR)
 }
 if runs{
 task.sys_fail(task.LOST_RUN)
+}
+}
+/// The end of a `main` or a test that never waits (`coro.sq` puts the call before each return when it can reach the scheduler): what it left there is released. One that runs as a task
+/// does so in `sys_run_main`, and a page's `main` returns while its tasks go on.
+fn sys_leave(){
+if task.sys_hosted()>0 or task.sys_global()==0{
+return
+}
+let st=task.sys_state_raw()
+let runs=st.active[0]
+task.sys_put_idle(own st)
+if not runs{
+task.sys_end(false)
 }
 }
 /// Stops the scheduler and releases it. With `more` the program goes on (`sys_shutdown`): what is noted about jobs is kept, as their handles live.
@@ -4076,11 +4383,12 @@ left.frame[id]=0
 let drop=left.drop[id]
 drop(w,task.Turn.Step)
 }
-if left.done[id]and not left.joined[id]and not left.cancelled[id]and left.result[id]!=0{
-let w2=left.result[id]
-left.result[id]=0
-let release=left.release[id]
-release(w2,task.Turn.Step)
+// A handle that outlives the scheduler finds a cancelled task.
+let w2=left.fate[id]
+if w2!=0{
+left.fate[id]=0
+let settle=left.settle[id]
+let _none=settle(w2,0,if left.done[id]{task.End.Dropped}else{task.End.Cancelled})
 }
 }
 // The word is let go: once threads have run, taking it is a lock, and one never put back hangs whoever takes it next.

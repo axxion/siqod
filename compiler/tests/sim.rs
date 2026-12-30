@@ -696,16 +696,16 @@ fn race_mutations() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     // (A cancelled task stays in the line of a channel, and the next look knows it by `sys_waits`.)
     let nosenders = (
         "let v=q.take()\nif q.giver>=0{\n",
-        "let v=q.take()\nif q.giver>=0{\nst.next[q.giver]=task.sys_home(cell)\nst.waiting[q.giver]=true\n",
+        "let v=q.take()\nif q.giver>=0{\nst.next[q.giver&task.SLOT]=-2-q.giver\nst.waiting[q.giver&task.SLOT]=true\n",
     );
-    let gap1 = ("t.result[next]=0\nif r>0{\ndrop(r,task.Turn.Step)", "t.result[next]=0\ntask.sys_put(own t)\nif r>0{\ndrop(r,task.Turn.Step)");
-    let gap2 = ("release(result,task.Turn.Step)\n}\nt=task.sys_finish_cancelled(own t,next)", "release(result,task.Turn.Step)\n}\nt=task.sys_state()\nt=task.sys_finish_cancelled(own t,next)");
+    let gap1 = ("t=task.sys_cancel_owned(own t,next)\nif r>0{\ndrop(r,task.Turn.Step)", "t=task.sys_cancel_owned(own t,next)\ntask.sys_put(own t)\nif r>0{\ndrop(r,task.Turn.Step)");
+    let gap2 = ("=task.sys_unbox(-2-r)\n}\nt=task.sys_finish_cancelled(own t,next)", "=task.sys_unbox(-2-r)\n}\nt=task.sys_state()\nt=task.sys_finish_cancelled(own t,next)");
     let twohold = (
         "if self.cap==0 or q.n<self.cap{\nq.put(own v)\n",
         "if self.cap==0 or q.n<self.cap{\ncell.sys_put(own q)\ntask.sys_put(own st)\nst=task.sys_state()\nq=cell.sys_take_in_place(cell)\nq.put(own v)\n",
     );
     // The step that ends is no longer counted as running when its frame is released outside the scheduler: no false deadlock, only the shared cancel flag.
-    let flag2 = ("release(result,task.Turn.Step)\n}\nt=task.sys_finish_cancelled(own t,next)", "release(result,task.Turn.Step)\n}\nt=task.sys_state()\nt.running-=1\nt=task.sys_finish_cancelled(own t,next)");
+    let flag2 = ("=task.sys_unbox(-2-r)\n}\nt=task.sys_finish_cancelled(own t,next)", "=task.sys_unbox(-2-r)\n}\nt=task.sys_state()\nt.running-=1\nt=task.sys_finish_cancelled(own t,next)");
     let flag3 = ("t.running-=1\nt.active[next]=false", "if not t.cancelled[next]{\nt.running-=1\n}\nt.active[next]=false");
     // Without the place at the cancel flag only the false deadlock of the release outside the scheduler is left.
     let norace = (

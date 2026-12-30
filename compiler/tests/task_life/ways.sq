@@ -1,0 +1,240 @@
+// Every way a task ends, COUNT times: what is left of it must not depend on COUNT. The program runs with a small heap (`SIQ_HEAP_LIMIT`), prints `ok`, and leaks nothing.
+use std.env
+use std.net
+use std.task
+enum Bad{
+No
+}
+fn fail(k:Int)->Res[Int,Bad]{
+if k>=0{err(Bad.No)}else{ok(k)}
+}
+fn tick(){
+task.yield_now()
+}
+fn note(x:Shared[Int]){
+x.update(|n|n+1)
+}
+fn with_defer(x:Shared[Int],c:task.Channel[Int]){
+defer note(x)
+let _v=c.recv()
+}
+fn main(){
+let a=env.args()
+let kind=a[0]
+let count=a[1].parse_int().unwrap_or(0)
+var sum=0
+if kind=="joined"{
+task.scope(|s|{
+for i in 0..count{
+sum+=s.spawn(||i).join()
+}
+})
+}else if kind=="scopes"{
+for i in 0..count{
+sum+=task.scope(|s|s.spawn(||i).join())
+}
+}else if kind=="untaken"{
+task.scope(|s|{
+for i in 0..count{
+let _h=s.spawn(||"result {i}")
+if i%16==15{tick()}
+}
+})
+}else if kind=="detached"{
+task.scope(|s|{
+for i in 0..count{
+s.spawn(||"result {i}").detach()
+if i%16==15{tick()}
+}
+})
+}else if kind=="sleep"{
+task.scope(|s|{
+for i in 0..count{
+let h=s.spawn(||{task.sleep(100000)
+i})
+if i%16!=0{tick()}
+h.cancel()
+}
+})
+}else if kind=="recv"{
+let c:task.Channel[Int]=task.channel()
+task.scope(|s|{
+for _i in 0..count{
+let h=s.spawn(||{let _v=c.recv()})
+tick()
+h.cancel()
+}
+})
+}else if kind=="send"{
+let c:task.Channel[Int]=task.channel_bounded(1)
+c.send(0)
+task.scope(|s|{
+for i in 0..count{
+let h=s.spawn(||{c.send(i)})
+tick()
+h.cancel()
+}
+})
+}else if kind=="join"{
+task.scope(|s|{
+let long=s.spawn(||{task.sleep(100000)
+1})
+for _i in 0..count{
+let h=s.spawn(||{let _v=long.join()})
+tick()
+h.cancel()
+}
+long.cancel()
+})
+}else if kind=="inner"{
+task.scope(|s|{
+for _i in 0..count{
+let h=s.spawn(||{
+task.scope(|t|{
+let _a=t.spawn(||task.sleep(100000))
+let _b=t.spawn(||task.sleep(100000))
+})
+})
+tick()
+tick()
+h.cancel()
+}
+})
+}else if kind=="intime"{
+for i in 0..count{
+match task.with_deadline(100000,||i){
+ok(v)=>{sum+=v}
+err(_)=>{sum-=1}
+}
+}
+}else if kind=="late"{
+let c:task.Channel[Int]=task.channel()
+for _i in 0..count{
+match task.with_deadline(0,||{let _v=c.recv()}){
+ok(_)=>{}
+err(_)=>{sum+=1}
+}
+}
+}else if kind=="errs"{
+task.scope(|s|{
+for i in 0..count{
+match s.spawn(||fail(i)).join(){
+ok(_)=>{}
+err(_)=>{sum+=1}
+}
+}
+})
+}else if kind=="failscope"{
+for i in 0..count{
+let r:Res[Int,Bad]=task.scope_fail_fast(|s|{
+let _x=s.spawn(||->Res[Int,Bad]{task.sleep(100000)
+ok(1)})
+let _y=s.spawn(||fail(i))
+1
+})
+if r.is_err(){sum+=1}
+}
+}else if kind=="failmany"{
+let r:Res[Int,Bad]=task.scope_fail_fast(|s|{
+var n=0
+for i in 0..count{
+n+=s.spawn(||fail(-1-i)).join().unwrap_or(0)
+}
+n
+})
+sum=-r.unwrap_or(0)
+}else if kind=="started"{
+for i in 0..count{
+let h=task.start(||i)
+sum+=h.join()
+}
+}else if kind=="parts"{
+let xs=[1,2,3,4,5,6,7,8]
+for _i in 0..count{
+sum+=task.par_map(xs,|x|x+1)[7]
+}
+}else if kind=="live"{
+// Many at once, then the same number again and again.
+for _r in 0..count/1000{
+task.scope(|s|{
+for i in 0..1000{let _h=s.spawn(||{tick()
+i})}
+})
+}
+}else if kind=="ready"{
+// Cancelled before the first step.
+task.scope(|s|{
+for i in 0..count{
+s.spawn(||"never {i}").cancel()
+if i%16==15{tick()}
+}
+})
+}else if kind=="itself"{
+task.scope(|s|{
+let c:task.Channel[task.Handle[Int]]=task.channel()
+for i in 0..count{
+let h=s.spawn(||{
+c.recv().unwrap().cancel()
+tick()
+i
+})
+c.send(h)
+tick()
+}
+})
+}else if kind=="stopped"{
+for i in 0..count{
+task.scope(|s|{
+let _a=s.spawn(||task.sleep(100000))
+let _b=s.spawn(||"result {i}")
+if i%2==0{tick()}
+s.cancel()
+})
+}
+}else if kind=="defers"{
+let c:task.Channel[Int]=task.channel()
+let x=Shared.new(0)
+task.scope(|s|{
+for _i in 0..count{
+let h=s.spawn(||with_defer(x,c))
+tick()
+h.cancel()
+}
+})
+if x.get()!=count{
+panic("a `defer` did not run")
+}
+}else if kind=="select"{
+let c:task.Channel[Int]=task.channel()
+task.scope(|s|{
+for i in 0..count{
+let d:task.Channel[Int]=task.channel()
+let h=s.spawn(||{let _v=task.select([c,d])})
+tick()
+if i%2==0{d.send(i)}else{h.cancel()}
+}
+})
+}else if kind=="accept"{
+let l=net.listen("127.0.0.1",0).unwrap()
+task.scope(|s|{
+for _i in 0..count{
+let h=s.spawn(||{let _c=l.accept()})
+tick()
+h.cancel()
+}
+})
+l.close()
+}else if kind=="jobs"{
+let p=task.job_pool(2)
+for i in 0..count{
+let a=p.submit(||"result {i}")
+p.submit(||"given up {i}").detach()
+let _left=p.submit(||"left {i}")
+sum+=a.join().byte_len()
+}
+p.close()
+}else{
+panic("no such way: {kind}")
+}
+print(if sum>=0{"ok"}else{"{sum}"})
+}
