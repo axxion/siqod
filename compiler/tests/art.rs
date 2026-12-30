@@ -1224,7 +1224,7 @@ pub fn main() !io !env !fs {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---- `glyph.Text` and the Turkish text (5.12v, game id C12). `src/text_main.sq` prints the lines of `src/text_lines.sq` (the Turkish letters in the atlas, the case rules of
+// ---- `glyph.Text` and the Turkish text (5.12v). `src/text_main.sq` prints the lines of `src/text_lines.sq` (the Turkish letters in the atlas, the case rules of
 // `std.i18n`, `glyph.compose`, a `glyph.Text` of runs in three boxes: sizes, lines, carets, selections, hit tests, and the fingerprints of two scenes), recorded from the native
 // run in `expected_text.txt`; the same on the interpreter, natively for every number of threads and on `wasm`. The properties are in `src/text_props.sq`, the pictures
 // (`src/text_png.sq`) are `golden/text_*`.

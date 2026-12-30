@@ -19,7 +19,7 @@ Runs `siq test` of `os/libs/sched` (the scheduler and IPC STATE MACHINE, item 9.
 ```sh
 bash os/tools/phase17_host_model_test.sh
 ```
-SiqodOS has no preemptive kernel scheduler or context switch yet (item 9.776 is open); a pass of this script says nothing about kernel scheduling.
+A pass of this script says nothing about kernel scheduling: the kernel scheduler has its own harness, `phase17_test.sh`.
 
 ## `repro_image_test.sh`, `pe_check.sq`, `pe_check_test.sh` (reproducible images, PE compliance)
 `bash os/tools/repro_image_test.sh` builds the ESP image, the GPT disk image and the GPT test disks twice from two copies of `os/` under different directory names, working directories, TMPDIR, TZ, locale, user, umask, `SOURCE_DATE_EPOCH` and wall clock, and requires equal SHA-256 for the kernel image, every ELF, the FAT32 ESP partition and the disk images (`OS_IMAGE_REPRODUCIBLE_OK`; slow, about 5 minutes). With a Windows compiler the copies go to the Windows temp directory (`SIQ_REPRO_TMP` names another one).

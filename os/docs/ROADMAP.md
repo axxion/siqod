@@ -1,6 +1,6 @@
 # SiqodOS — Phased Engineering Roadmap & Verification Gates
 
-> **Status:** **Phases 0–2 are accepted and active.** Phases 4–5 (built-in local LLM engine, AI-first intent shell) are explicitly **deferred** until Phases 0–2 pass all gates and the Siqod language/SIMD stack matures.
+> **Status:** **This is the original plan, with its own phase numbering; what is built today is described in [../README.md](../README.md).** Phases 4–5 (built-in local LLM engine, AI-first intent shell) are explicitly **deferred** until Phases 0–2 pass all gates and the Siqod language/SIMD stack matures.
 > **Boundary Rule:** All OS work stays strictly under `os/`. Compiler changes (`selfhost/`, `compiler/`, `spec/`; items 9.566+) are owned by the main Siqod compiler track and coordinated via [../REQUESTS.md](../REQUESTS.md).
 
 ---

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Phase 17 HOST MODEL harness. It runs the host tests of the scheduler STATE MACHINE (os/libs/sched, item 9.775) and then the
-# Phase 14b display-server harness as a regression run. It does NOT test a kernel scheduler: SiqodOS has no preemptive
-# scheduler or context switch yet (item 9.776 is open), so nothing here may be read as "Phase 17 kernel scheduling passes".
+# Phase 14b display-server harness as a regression run. It does NOT test the kernel scheduler; phase17_test.sh does.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"

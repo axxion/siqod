@@ -24,9 +24,12 @@ A non-exhaustive `match`, as reported by `siq check --json` (abridged):
   "msg": "non-exhaustive match on `Shape`: `Rect { .. }` not covered",
   "at": { "line": 8, "col": 9, "end_line": 8, "end_col": 34, "offset": 117, "len": 25 },
   "fix": [{ "line": 8, "col": 34, "offset": 142, "len": 0, "with": "\nRect { .. } => todo()" }],
+  "safe": false,
   "explain": "siq explain E0430"
 }
 ```
+
+This fix leaves a `todo()` to fill in, so it is marked unsafe: `siq fix` applies only safe fixes, and `siq fix --all` applies this one too.
 
 ## Status
 

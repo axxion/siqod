@@ -1,4 +1,4 @@
-//! `std.steam`, the real backend (5.12f, game id C4), against a stand-in for the Steam library: `steam_lib/fake_steam_api.c` exports the flat functions the module
+//! `std.steam`, the real backend (5.12f), against a stand-in for the Steam library: `steam_lib/fake_steam_api.c` exports the flat functions the module
 //! calls, with the structures laid out as the public documentation describes them (a C compiler lays them out, so an offset the module reads wrong shows here),
 //! raises a session request that the module must accept, and sends every message back. The library is built by the C compiler of the host; without one
 //! the test is skipped. Linux on x86-64 and macOS on Apple Silicon (both run by hand with the cross-built program); Windows differs in the library name and the export macro only and was not run.

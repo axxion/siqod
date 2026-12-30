@@ -1,6 +1,6 @@
 # Art in Siqod: code-made pictures
 
-What Siqod must be able to do for the pictures of a game to be made and drawn in Siqod, with no model files and no painted images. The motivating client is the game Ergenekon; everything below is stated in Siqod's terms, with Siqod-owned tests. It rests on `docs/design.md`, `docs/ui-design.md` (§4) and items 5.6 and 5.9; the GPU half is `docs/gpu-design.md`. The tasks are 5.11a to 5.11k.
+What Siqod must be able to do for the pictures of a game to be made and drawn in Siqod, with no model files and no painted images. The motivating case is a 3D game with many animated characters; everything below is stated in Siqod's terms, with Siqod-owned tests. It rests on `docs/design.md`, `docs/ui-design.md` (§4) and items 5.6 and 5.9; the GPU half is `docs/gpu-design.md`. The tasks are 5.11a to 5.11k.
 
 Markers as in `docs/design.md`: **[open]**, **[measure]**. Planned, not built; it does not preempt the language and measurement work of 6.1.
 
@@ -15,7 +15,7 @@ Every picture is made by code:
 5. **Look.** Either pixel art (render at 2x, a 2x2 block votes for one palette colour chosen in OKLab with a hue penalty, a rim pixel takes a darker shade of its own colour), or gouache (a five-tone ramp per material leaning violet in shadow and warm in light, band edges broken by brush strokes laid in world space, three edge rules, paper and a chalky finish).
 6. **Detail.** Each object carries layers of detail: form, surface, wear, story, true form, structure and light.
 
-Both methods were measured by the client as browser demos at 2 to 9 ms per frame on a GTX 1050 Ti with 64 animated characters, snow and shadows. They need a GPU, which Siqod has not yet (5.9g*). Hence two tracks.
+Both methods were measured as browser demos at 2 to 9 ms per frame on a mid-range GPU with 64 animated characters, snow and shadows. They need a GPU, which Siqod has not yet (5.9g*). Hence two tracks.
 
 ## 1. The two tracks
 
@@ -42,7 +42,7 @@ Both tracks share everything up to the baked data. Track A is the first delivera
 
 ## 4. Track A: capabilities in dependency order
 
-The scenes the exits use are Siqod's own, in `compiler/tests/art/`: a **forge-like scene** (about a dozen SDF objects: a hut, a hearth, an anvil, bellows, a bearded head, props; about 240,000 surfels) and a **reference character** (a skeleton of SDF primitives with a few clothing layers). The client's own objects are an external check against a Siqod release, never a Siqod test.
+The scenes the exits use are Siqod's own, in `compiler/tests/art/`: a **forge-like scene** (about a dozen SDF objects: a hut, a hearth, an anvil, bellows, a bearded head, props; about 240,000 surfels) and a **reference character** (a skeleton of SDF primitives with a few clothing layers). Objects made outside the project are an external check against a Siqod release, never a Siqod test.
 
 ### A1. Float vectors and deterministic float functions — `std.vec`, `std.math` (5.11a)
 - `Vec2`, `Vec3` and `Vec4` over `F32` and `Float`; `Mat3` and `Mat4` in column-major order; `Quat`. Operations: dot, cross, normalize, length, lerp, `smoothstep`, clamp, min and max, mix, transform, inverse, orthographic and look-at matrices. The `F32` forms run on `F32x4`. This is P8 of `docs/gpu-design.md`.
@@ -74,7 +74,7 @@ The scenes the exits use are Siqod's own, in `compiler/tests/art/`: a **forge-li
 - **Status (2026-11-20): done** (5.11d). `std.surf` (flat std layout: not `std.sdf.surf`): `surf.surfels(obj, cell, seed)`, `surf.mesh(obj, cell)`, `s.bake(scene)` with a `surf.Scene` of objects, up to four point lights and a sky direction, one record of 20 `F64` numbers per surfel or vertex (position, normal, curvature, radius, material and blend, object, AO, sky, up, four lights, kind); the sampler, the mesher and the bake are `par_map` stages of a fixed cut put together in order, so the bytes are those of the serial forms. A Python mirror (`tools/proto_surf.py`) writes the 12 golden lines of a ball, a slab with a ball over it (the AO has a closed form) and the forge scene at a coarse cell, equal on the first run on the interpreter and natively; the fine forge scene is held equal natively at 1, 2 and 8 threads and on `wasm`. The scene of 257,000 surfels (or 279,000 mesh vertices) samples and bakes in 1.3 s on 8 threads and 4.3 s on one (`docs/performance.md`). `examples/art/forge_surfels` draws it. Open: the `F32` records (after 5.9g0a).
 
 ### A5. The offline renderer, the baker — `std.art.bake` (5.11e)
-- Orthographic camera at a fixed pitch (50° for the first client), 8 directions. Hard discs (surfels) or triangles with a z-buffer, rendered at twice the art resolution. The raster code can be the same as `gpu.soft`'s (`docs/gpu-design.md` G1).
+- Orthographic camera at a fixed pitch (50° for the first use), 8 directions. Hard discs (surfels) or triangles with a z-buffer, rendered at twice the art resolution. The raster code can be the same as `gpu.soft`'s (`docs/gpu-design.md` G1).
 - Output per pixel, as separate planes: albedo after the palette or ramp; a normal (octahedral, 2 x 8 bits); depth or height (16 bits); AO and sky openness (8 bits each); emissive; material id; coverage.
 - The two looks (pixel and gouache, §0) as library functions. The gouache brush is laid on the object in world space, so a sprite rendered from another direction keeps the same strokes.
 - Animation: for each character pose (bones and angles), render the frames of each direction.

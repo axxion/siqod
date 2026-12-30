@@ -47,30 +47,30 @@ Rule: Every new entry must be verified with a minimal probe on the current `bin/
 
 ---
 
-## 3. tur bulgulari durumu
+## Status of the third-round findings
 
-| Bulgu | Konu | Durum | Dosya ve Reddetme Testi |
+| Finding | Subject | State | File and rejecting test |
 |---|---|---|---|
-| **F-006** | IPv4 birleştirme boşluk/örtüşme (RFC 5722 + RFC 791 `(src, dst, id, proto)`) | **DUZELTILDI** | `os/libs/net_stack/src/ipv4_icmp.sq` — `"F-006: IPv4 reassembly rejects duplicate/overlapping fragments and never completes with gaps"` |
-| **F-007** | ARP önbellek zehirleme (isteksiz yanıt, hedef IP uyumsuzluğu, statik kayıt koruması) | **DUZELTILDI** | `os/libs/net_stack/src/eth_arp.sq` — `"F-007: ARP cache blocks unsolicited replies, wrong-target packets, and static entry overwrites"` |
-| **F-008** | TCP kaynak port / 4-lü eşleştirme ve RFC 5961 RST/ACK | **DUZELTILDI** | `os/libs/net_stack/src/tcp.sq` & `os/kernel/src/net_live.sq` — `"F-008: TCP enforces 4-tuple matching and RFC 5961 RST/ACK validation"` |
-| **F-009 / F-010** | `cas_fs` format (eski slot B temizliği) ve süperblok A/B (ilk commit tek geçerli süperbloku ezmez; bozuk kök indekste geri dönüş) | **DUZELTILDI** | `os/libs/fs/src/cas_fs.sq` — `"F-009, F-010, U-3: format wipes stale slot B, first commit survives power cut, corrupt root index falls back"` |
-| **F-011** | Virtqueue used-ring doğrulama (sınır dışı head, döngüsel zincir, in-flight olmayan veya zincir başı olmayan iç tanımlayıcı) | **DUZELTILDI** | `os/libs/hw_model/src/virtqueue.sq` — `"F-011: virtqueue pop_used rejects cyclic chains, out-of-range heads, and non-in-flight descriptors"` |
-| **F-013** | ELF64 yükleyici `p_align` kongrüansı, 4 KiB sayfa örtüşmesi ve sıfır sayfa (`0 < vaddr < 4096`) eşleme reddi (sıfır sayfa açığı Faz 8'de kırmızı testle doğrulanıp kapatıldı) | **DUZELTILDI** | `os/libs/kernel_core/src/elf_loader.sq` — `"F-013: ELF64 rejects page-rounded segment overlap, invalid p_align, and zero-page mapping"` |
-| **F-014** | `spawn_from_elf` sayfa hizalı aralık ve sayfa-içi ofset kopyalama | **DUZELTILDI** | `os/libs/proc_vm/src/proc.sq` & `os/kernel/src/elf_disk.sq` — `"F-014: spawn_from_elf copies segment bytes and maps all pages for cross-boundary unaligned segments"` |
-| **F-015** | Tek kaynaklı sistem çağrısı doğrulama tablosu (`validate_raw_syscall` == `decode_syscall`) | **DUZELTILDI** | `os/libs/kernel_core/src/syscall.sq` & `os/kernel/src/main.sq` — `"F-015: validate_raw_syscall and decode_syscall agree on every defined syscall"` |
-| **F-021** | DHCP sunucu kimliği (Option 54/`siaddr`, `yiaddr`, `chaddr`, `op == 2` doğrulaması) | **DUZELTILDI** | `os/libs/net_stack/src/udp_dhcp.sq` — `"F-021: DHCP client rejects ACK from wrong server, wrong address, wrong MAC, or op=1"` |
+| **F-006** | IPv4 reassembly gaps and overlaps (RFC 5722 and RFC 791 `(src, dst, id, proto)`) | **FIXED** | `os/libs/net_stack/src/ipv4_icmp.sq` — `"F-006: IPv4 reassembly rejects duplicate/overlapping fragments and never completes with gaps"` |
+| **F-007** | ARP cache poisoning (unsolicited reply, wrong target IP, protection of static entries) | **FIXED** | `os/libs/net_stack/src/eth_arp.sq` — `"F-007: ARP cache blocks unsolicited replies, wrong-target packets, and static entry overwrites"` |
+| **F-008** | TCP source port, 4-tuple matching and RFC 5961 RST/ACK | **FIXED** | `os/libs/net_stack/src/tcp.sq` & `os/kernel/src/net_live.sq` — `"F-008: TCP enforces 4-tuple matching and RFC 5961 RST/ACK validation"` |
+| **F-009 / F-010** | `cas_fs` format (stale slot B wiped) and superblocks A/B (the first commit never overwrites the only valid one; fall back on a corrupt root index) | **FIXED** | `os/libs/fs/src/cas_fs.sq` — `"F-009, F-010, U-3: format wipes stale slot B, first commit survives power cut, corrupt root index falls back"` |
+| **F-011** | Virtqueue used-ring checks (head out of range, cyclic chain, descriptor not in flight or not the head of a chain) | **FIXED** | `os/libs/hw_model/src/virtqueue.sq` — `"F-011: virtqueue pop_used rejects cyclic chains, out-of-range heads, and non-in-flight descriptors"` |
+| **F-013** | ELF64 loader: `p_align` congruence, 4 KiB page overlap and refusal to map the zero page (`0 < vaddr < 4096`; closed in phase 8 with a failing test first) | **FIXED** | `os/libs/kernel_core/src/elf_loader.sq` — `"F-013: ELF64 rejects page-rounded segment overlap, invalid p_align, and zero-page mapping"` |
+| **F-014** | `spawn_from_elf`: page-aligned range and copy at the offset inside the page | **FIXED** | `os/libs/proc_vm/src/proc.sq` & `os/kernel/src/elf_disk.sq` — `"F-014: spawn_from_elf copies segment bytes and maps all pages for cross-boundary unaligned segments"` |
+| **F-015** | One table for system call validation (`validate_raw_syscall` == `decode_syscall`) | **FIXED** | `os/libs/kernel_core/src/syscall.sq` & `os/kernel/src/main.sq` — `"F-015: validate_raw_syscall and decode_syscall agree on every defined syscall"` |
+| **F-021** | DHCP server identity (checks of option 54/`siaddr`, `yiaddr`, `chaddr`, `op == 2`) | **FIXED** | `os/libs/net_stack/src/udp_dhcp.sq` — `"F-021: DHCP client rejects ACK from wrong server, wrong address, wrong MAC, or op=1"` |
 
-## 4. Tur Bulguları Durumu (R4-F-011..F-019 — Faz 12)
+## Status of the fourth-round findings (R4-F-011..F-019, phase 12)
 
-| Bulgu | Konu | Durum | Dosya ve Reddetme / Doğrulama Testi |
+| Finding | Subject | State | File and rejecting / verifying test |
 |---|---|---|---|
-| **R4-F-011** | IPC sayfasına sınırsız çekirdek yazımı (ops 1, 2, 5, 7, 9) | **DUZELTILDI** | `os/libs/kernel_core/src/syscall.sq` (`clamp_ipc_out` + prop), `os/kernel/src/phase6_ipc.sq` (`write_ipc_clamped`), `os/user/sec_bad.sq` (`SEC_BAD_IPC_CLAMP_OK`) |
-| **R4-F-012** | ELF yükleyici tek pencere / `pml4[0]` ezilmesi | **DUZELTILDI** | `os/libs/kernel_core/src/elf_loader.sq` (`plan_elf_mappings` + test), `os/kernel/src/elf_disk.sq` |
-| **R4-F-013** | VirtIO kuyruk boyutuna kör güven | **DUZELTILDI** | `os/libs/hw_model/src/virtqueue.sq` (`virtq_layout` + test/prop), `os/kernel/src/elf_disk.sq`, `os/kernel/src/net_live.sq`, `phase12_test.sh` (`queue-size=1024` reddi) |
-| **R4-F-014** | Kapı zilinde yetenek denetimi yok / `load_cspace_from_policy` etkileri düşürüyor | **DUZELTILDI** | `os/libs/cap/src/{cspace,policy}.sq` (`op_required`, `cap_kind_to_kernel`, `derive_child_caps`), `os/kernel/src/main.sq` (süreç başına CSpace), `os/user/sec_nocap.sq` (`SEC_NOCAP_DENIED_OK`, `PER_PROC_CSPACE_OK`) |
-| **R4-F-015** | `SYS_IPC_SEND` ABI uyuşmazlığı (uzunluktan hak devri) ve kanal üstüne yazma | **DUZELTILDI** | `os/libs/kernel_core/src/syscall.sq` (`syscall_abi_spec`, `ERR_EAGAIN`), `os/kernel/src/main.sq` (gerçek nesil tutamacı + `EAGAIN` geri basınç, `HANDLE_GEN_CHECK_OK`, `IPC_NOOVERWRITE_OK`) |
-| **R4-F-016** | Başarısız `exec` ve ağ işlemlerinde 2 MiB dilim sızıntısı | **DUZELTILDI** | `os/libs/mm/src/slice.sq` (`alloc_slice_bit`/`free_slice_bit` + prop), `os/kernel/src/main.sq`, `os/user/sec_bad.sq` (`SLICE_CONSERVED_OK`) |
-| **R4-F-017** | `SYS_DMA_ALLOC`/`INFO` boyutu yok sayıyor / çekirdek DMA paylaşımı | **DUZELTILDI** | `os/kernel/src/main.sq` (ayrık 64-sayfa DMA havuzu + opak tutamaç) |
-| **R4-F-018** | `cas_fs` süperblok nesil taşması ve `decode_index` sınır denetimi | **DUZELTILDI** | `os/libs/fs/src/cas_fs.sq` — `"R4-F-018: mount rejects Int.max superblock generation and out-of-bounds/oversized index entries"` |
-| **R4-F-019** | Kabuk `exit` taşması + ELF `PF_R` salt-okunur bayrağının yok sayılması | **DUZELTILDI** | `os/user/shell.sq` (`parse_small_uint` 0..255 sınırı), `os/libs/arch_x86/src/pml4.sq` (`user_ro`), `os/kernel/src/elf_disk.sq`, `os/user/sec_ro.sq` (`ELF_RO_ENFORCED_OK`) |
+| **R4-F-011** | Unbounded kernel write to the IPC page (ops 1, 2, 5, 7, 9) | **FIXED** | `os/libs/kernel_core/src/syscall.sq` (`clamp_ipc_out` + prop), `os/kernel/src/phase6_ipc.sq` (`write_ipc_clamped`), `os/user/sec_bad.sq` (`SEC_BAD_IPC_CLAMP_OK`) |
+| **R4-F-012** | ELF loader: single window, `pml4[0]` overwritten | **FIXED** | `os/libs/kernel_core/src/elf_loader.sq` (`plan_elf_mappings` + test), `os/kernel/src/elf_disk.sq` |
+| **R4-F-013** | Blind trust in the VirtIO queue size | **FIXED** | `os/libs/hw_model/src/virtqueue.sq` (`virtq_layout` + test/prop), `os/kernel/src/elf_disk.sq`, `os/kernel/src/net_live.sq`, `phase12_test.sh` (refusal of `queue-size=1024`) |
+| **R4-F-014** | No capability check on the doorbell; `load_cspace_from_policy` drops effects | **FIXED** | `os/libs/cap/src/{cspace,policy}.sq` (`op_required`, `cap_kind_to_kernel`, `derive_child_caps`), `os/kernel/src/main.sq` (a CSpace per process), `os/user/sec_nocap.sq` (`SEC_NOCAP_DENIED_OK`, `PER_PROC_CSPACE_OK`) |
+| **R4-F-015** | `SYS_IPC_SEND` ABI mismatch (rights passed through the length) and overwrite of a channel | **FIXED** | `os/libs/kernel_core/src/syscall.sq` (`syscall_abi_spec`, `ERR_EAGAIN`), `os/kernel/src/main.sq` (real generation handle and `EAGAIN` backpressure, `HANDLE_GEN_CHECK_OK`, `IPC_NOOVERWRITE_OK`) |
+| **R4-F-016** | 2 MiB slice leaked on a failed `exec` and on network operations | **FIXED** | `os/libs/mm/src/slice.sq` (`alloc_slice_bit`/`free_slice_bit` + prop), `os/kernel/src/main.sq`, `os/user/sec_bad.sq` (`SLICE_CONSERVED_OK`) |
+| **R4-F-017** | `SYS_DMA_ALLOC`/`INFO` ignore the size; kernel DMA shared | **FIXED** | `os/kernel/src/main.sq` (separate pool of 64 DMA pages and an opaque handle) |
+| **R4-F-018** | `cas_fs` superblock generation overflow and bounds checks of `decode_index` | **FIXED** | `os/libs/fs/src/cas_fs.sq` — `"R4-F-018: mount rejects Int.max superblock generation and out-of-bounds/oversized index entries"` |
+| **R4-F-019** | Shell `exit` overflow; the read-only flag of ELF (`PF_R`) ignored | **FIXED** | `os/user/shell.sq` (`parse_small_uint` 0..255 limit), `os/libs/arch_x86/src/pml4.sq` (`user_ro`), `os/kernel/src/elf_disk.sq`, `os/user/sec_ro.sq` (`ELF_RO_ENFORCED_OK`) |

@@ -2118,7 +2118,7 @@ def scene_sh_forms():
     return full_pass('sh_forms', 32, 32, forms_fs, Binds({}))
 
 
-# ---------------------------------------------------------------- frag_depth and float render targets (5.12j and 5.12k, game ids C19 and C20)
+# ---------------------------------------------------------------- frag_depth and float render targets (5.12j and 5.12k)
 def ball_fs(f, b):
     dx = f['frag_coord'][0] - b.f32(0, 0, 0)
     dy = f['frag_coord'][1] - b.f32(0, 0, 1)

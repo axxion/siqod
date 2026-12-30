@@ -1,6 +1,6 @@
 # Topic: steam (Steam peer-to-peer as a netplay transport)
 
-`std.steam` (task 5.12f, game id C4): `std.netplay` over Steam's networking messages (`ISteamNetworkingMessages`), with no compile-time dependency on the Steamworks SDK. The SDK is not in the repository and nothing of it is copied: `steam_api64.dll`, `libsteam_api.so` or `libsteam_api.dylib` is opened when the program runs, so a machine without Steam gets an `Err`, never a failed start. Native only for the real Steam (the interpreter cannot call C); the fake Steam runs on the interpreter, natively and in wasm. The effect is `!net` (the module stands for the C calls, as `std.window` stands for `!ui`).
+`std.steam` (task 5.12f): `std.netplay` over Steam's networking messages (`ISteamNetworkingMessages`), with no compile-time dependency on the Steamworks SDK. The SDK is not in the repository and nothing of it is copied: `steam_api64.dll`, `libsteam_api.so` or `libsteam_api.dylib` is opened when the program runs, so a machine without Steam gets an `Err`, never a failed start. Native only for the real Steam (the interpreter cannot call C); the fake Steam runs on the interpreter, natively and in wasm. The effect is `!net` (the module stands for the C calls, as `std.window` stands for `!ui`).
 
 ```siqod
 use std.netplay

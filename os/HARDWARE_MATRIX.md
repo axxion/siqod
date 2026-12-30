@@ -1,102 +1,102 @@
-# SiqodOS QEMU+OVMF Donanım Matrisi (`HARDWARE_MATRIX.md`)
+# SiqodOS QEMU+OVMF Hardware Matrix (`HARDWARE_MATRIX.md`)
 
-Bu belge, gerçek x86-64 UEFI PC çeşitliliğini QEMU+OVMF altında **ağsız (`-nic none`)** taklit eden `os/tools/matrix_test.sh` harness'inin kapsadığı kombinasyonları, beklenen işaretçileri, gözlemlenen sonuçları ve gerçek-PC hazırlık bulgularını kaydeder.
-
----
-
-## 1. Kapsanan Donanım Eksenleri
-
-- **Makine / Yonga Seti:** `q35` (ICH9/PCIe), `pc` (`i440fx`/PIIX4), `hpet=off`, `i8042=off`, `smm=off`, `max-ram-below-4g=3G`
-- **CPU Modelleri:** `qemu64,+smep,+smap`, `Haswell`, `Skylake-Client`, `EPYC`, `Nehalem` (AVX/SMEP/SMAP yok), `Conroe` (SSE4.1/SSE4.2/AVX/x2APIC/SMEP/SMAP yok — SSE2 tabanı), `-x2apic`, `+x2apic`
-- **SMP Topolojisi:** `1..8` çekirdek, tek soket (`sockets=1,cores=8`), çok soketli (`sockets=2,cores=4`, `sockets=2,cores=3`), seyrek/hotplug MADT (`cpus=4,sockets=4,cores=2,maxcpus=8`)
-- **Bellek:** `256M`, `512M`, `1024M`, `2048M`, `3584M` (3–4 GiB PCI deliği bölünmesi), `4096M`, `8192M`, `16384M` (16 GiB)
-- **UEFI GOP Çözünürlük ve Kipleri:** `640x480`, `800x600`, `1024x768`, `1280x800`, `1920x1080`, `2560x1600` (`vgamem_mb=64`, OVMF `QemuVideoDxe` doğrusal GOP üst sınırı), `bochs-display,edid=off` (az GOP kipi)
-- **Depolama ve Yabancı Disk Koruması:** `esp-only`, `esp-virtio`, `esp-nvme-empty`, `esp-nvme-foreign`, `esp-ahci-foreign`, `esp-virtio-foreign` (her boş/yabancı diskin SHA-256 özeti QEMU öncesi ve sonrası karşılaştırılır; tek bayt değişiminde `hash_ok=0` ile anında düşer)
-- **Girdi / USB Topolojileri:** `ps2`, `xhci` (`usb-kbd`), `xhci-kbd-mouse` (port 1 fare + port 2 klavye), `xhci-tablet-kbd` (port 1 tablet + port 2 klavye), `xhci-hub-kbd` (`usb-hub` arkasında klavye), `headless-nokbd` (`i8042=off`, klavyesiz açılış)
-- **Ağ:** `-nic none` (çevrimdışı, `NET_NONE` yumuşak devam)
+This document records the combinations covered by the `os/tools/matrix_test.sh` harness, which imitates the variety of real x86-64 UEFI PCs under QEMU+OVMF **with no network (`-nic none`)**: the expected markers, the observed results and the findings about readiness for real PCs.
 
 ---
 
-## 2. Gerçek-PC Hazırlık Matrisi (`--suite realpc`, `M13`–`M40`, 28 Yeni Satır)
+## 1. Hardware axes covered
 
-Her satırda beklenen temel ölçütler:
-- Açılış: `[1 INFO] SiqodOS Phase 13 kernel up`
-- Kabuk & `std.ui`: `SHELL_READY`, `echo mat_ok`, `run desktop_srv` (`CLIENT_RED_OK`, `UI_DESK_FOCUS_NOTEPAD`, `UI_NOTEPAD_READY`, `esc` ile kapanış, `exit 24` -> `rc=49`); hub-arkası satırda (`M35`) `SHELL_READY` + temiz monitor `quit` (`rc=0`); klavyesiz satırda (`M36`) kabuk girdi bulamayıp kendi yoklama bütçesini bitirince `exit 80` ile kapanır (`rc=161`), `screendump` bu yüzden `KBD_NONE` görülür görülmez alınır
-- SMP: tek çekirdekte `SMP_SKIPPED single_cpu`, çok çekirdekte `SMP_NCORE_ATOMIC_OK cpus=<N>`
-- Yabancı diskler (`M23`, `M37`, `M38`): SHA-256 önce == sonra (`hash=1`) ve `NVME_RO_PROBE_OK ... gate=none`
+- **Machine / chipset:** `q35` (ICH9/PCIe), `pc` (`i440fx`/PIIX4), `hpet=off`, `i8042=off`, `smm=off`, `max-ram-below-4g=3G`
+- **CPU models:** `qemu64,+smep,+smap`, `Haswell`, `Skylake-Client`, `EPYC`, `Nehalem` (no AVX/SMEP/SMAP), `Conroe` (no SSE4.1/SSE4.2/AVX/x2APIC/SMEP/SMAP: the SSE2 floor), `-x2apic`, `+x2apic`
+- **SMP topology:** `1..8` cores, one socket (`sockets=1,cores=8`), several sockets (`sockets=2,cores=4`, `sockets=2,cores=3`), sparse/hotplug MADT (`cpus=4,sockets=4,cores=2,maxcpus=8`)
+- **Memory:** `256M`, `512M`, `1024M`, `2048M`, `3584M` (split at the 3 to 4 GiB PCI hole), `4096M`, `8192M`, `16384M` (16 GiB)
+- **UEFI GOP resolutions and modes:** `640x480`, `800x600`, `1024x768`, `1280x800`, `1920x1080`, `2560x1600` (`vgamem_mb=64`, the upper bound of a linear GOP in OVMF `QemuVideoDxe`), `bochs-display,edid=off` (few GOP modes)
+- **Storage and protection of foreign disks:** `esp-only`, `esp-virtio`, `esp-nvme-empty`, `esp-nvme-foreign`, `esp-ahci-foreign`, `esp-virtio-foreign` (the SHA-256 of every empty or foreign disk is compared before and after QEMU; one changed byte fails with `hash_ok=0`)
+- **Input / USB topologies:** `ps2`, `xhci` (`usb-kbd`), `xhci-kbd-mouse` (mouse on port 1, keyboard on port 2), `xhci-tablet-kbd` (tablet on port 1, keyboard on port 2), `xhci-hub-kbd` (keyboard behind a `usb-hub`), `headless-nokbd` (`i8042=off`, boot without a keyboard)
+- **Network:** `-nic none` (offline, soft continue with `NET_NONE`)
 
-| ID | Makine | CPU Modeli | RAM | SMP | GOP (İstenen / Gerçek) | Depolama | Girdi | Beklenen Özel İşaretçi | Durum |
+---
+
+## 2. Real-PC readiness matrix (`--suite realpc`, `M13`–`M40`, 28 rows)
+
+What every row has to show:
+- Boot: `[1 INFO] SiqodOS Phase 13 kernel up`
+- Shell and `std.ui`: `SHELL_READY`, `echo mat_ok`, `run desktop_srv` (`CLIENT_RED_OK`, `UI_DESK_FOCUS_NOTEPAD`, `UI_NOTEPAD_READY`, closed by `esc`, `exit 24` -> `rc=49`); in the row behind a hub (`M35`) `SHELL_READY` and a clean monitor `quit` (`rc=0`); in the row without a keyboard (`M36`) the shell finds no input, uses up its polling budget and ends with `exit 80` (`rc=161`), so the `screendump` is taken as soon as `KBD_NONE` appears
+- SMP: on one core `SMP_SKIPPED single_cpu`, on several `SMP_NCORE_ATOMIC_OK cpus=<N>`
+- Foreign disks (`M23`, `M37`, `M38`): SHA-256 before == after (`hash=1`) and `NVME_RO_PROBE_OK ... gate=none`
+
+| ID | Machine | CPU model | RAM | SMP | GOP (asked / actual) | Storage | Input | Marker expected of this row | State |
 |---|---|---|---|---|---|---|---|---|---|
 | M13 | `q35` | `Haswell` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | AVX2/SMEP CPU + `std.ui` | **PASS** |
 | M14 | `q35` | `Skylake-Client` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | SMEP/SMAP CPU + `std.ui` | **PASS** |
 | M15 | `q35` | `EPYC` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | AMD EPYC + `std.ui` | **PASS** |
-| M16 | `q35` | `Nehalem` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | AVX/SMEP/SMAP yok + `std.ui` | **PASS** |
-| M17 | `pc` | `Conroe` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | SSE4/AVX/SMEP/SMAP yok + FADT Rev 1 | **PASS** |
+| M16 | `q35` | `Nehalem` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | no AVX/SMEP/SMAP + `std.ui` | **PASS** |
+| M17 | `pc` | `Conroe` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | SSE4/no AVX/SMEP/SMAP + FADT Rev 1 | **PASS** |
 | M18 | `q35` | `qemu64,+smep,+smap` | `2048M` | `8` (`1x8x1`) | `1024x768` / `1024x768` | `esp-only` | `ps2` | `SMP_NCORE_ATOMIC_OK cpus=8` | **PASS** |
-| M19 | `q35` | `qemu64,+smep,+smap` | `2048M` | `8` (`2x4x1`) | `1024x768` / `1024x768` | `esp-only` | `ps2` | Çok soketli 2x4 `cpus=8` | **PASS** |
-| M20 | `pc` | `qemu64,+smep,+smap` | `2048M` | `6` (`2x3x1`) | `1024x768` / `1024x768` | `esp-only` | `ps2` | Çok soketli 2x3 `cpus=6` (`pc`) | **PASS** |
-| M21 | `q35` | `qemu64,+smep,+smap` | `256M` | `1` | `800x600` / `800x600` | `esp-only` | `ps2` | Düşük RAM (`256M`) + `std.ui` | **PASS** |
-| M22 | `q35,max-ram-below-4g=3G` | `qemu64,+smep,+smap` | `3584M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | 3–4 GiB PCI deliği (`above4g_pages>0`) | **PASS** |
+| M19 | `q35` | `qemu64,+smep,+smap` | `2048M` | `8` (`2x4x1`) | `1024x768` / `1024x768` | `esp-only` | `ps2` | several sockets, 2x4, `cpus=8` | **PASS** |
+| M20 | `pc` | `qemu64,+smep,+smap` | `2048M` | `6` (`2x3x1`) | `1024x768` / `1024x768` | `esp-only` | `ps2` | several sockets, 2x3, `cpus=6` (`pc`) | **PASS** |
+| M21 | `q35` | `qemu64,+smep,+smap` | `256M` | `1` | `800x600` / `800x600` | `esp-only` | `ps2` | little RAM (`256M`) + `std.ui` | **PASS** |
+| M22 | `q35,max-ram-below-4g=3G` | `qemu64,+smep,+smap` | `3584M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | the 3–4 GiB PCI hole (`above4g_pages>0`) | **PASS** |
 | M23 | `q35` | `qemu64,+smep,+smap` | `16384M` | `4` | `1280x800` / `1280x800` | `esp-nvme-empty` | `ps2` | 16 GiB RAM + NVMe RO + SHA-256 | **PASS** |
-| M24 | `q35,hpet=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | `ACPI_HPET_BASE=0x0` + PM Timer + `LAPIC_CALIB_OK` | **PASS** |
-| M25 | `pc,hpet=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | `pc` HPET yok + `-rtc clock=vm,driftfix=none` | **PASS** |
+| M24 | `q35,hpet=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | `ACPI_HPET_BASE=0x0` + PM timer + `LAPIC_CALIB_OK` | **PASS** |
+| M25 | `pc,hpet=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | `pc` without HPET + `-rtc clock=vm,driftfix=none` | **PASS** |
 | M26 | `q35,i8042=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci` | `I8042_ABSENT_ACPI` + `XHCI_HID_KBD_OK` | **PASS** |
 | M27 | `q35` | `qemu64,-x2apic,+smep,+smap` | `1024M` | `4` | `1024x768` / `1024x768` | `esp-only` | `ps2` | `XAPIC_OK` + MMIO LAPIC SMP-4 | **PASS** |
-| M28 | `q35` | `qemu64,+x2apic,+smep,+smap` | `1024M` | `4` (`4x2x1,max=8`) | `1024x768` / `1024x768` | `esp-only` | `ps2` | Seyrek çok soketli MADT `ACPI_MADT_CPUS=4` | **PASS** |
-| M29 | `pc,smm=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | SMM kapalı `pc` + FADT Rev 1 | **PASS** |
-| M30 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `640x480` / `640x480` | `esp-only` | `ps2` | En küçük GOP çözünürlüğü `640x480` | **PASS** |
-| M31 | `q35` | `qemu64,+smep,+smap` | `2048M` | `2` | `2560x1600` / `2560x1600` | `esp-only` | `ps2` | Yüksek çözünürlüklü GOP (`vgamem_mb=64`) | **PASS** |
-| M32 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `bochs-display` / `1280x800` | `esp-only` | `ps2` | Az GOP kipli (`edid=off`) GPU | **PASS** |
-| M33 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci-kbd-mouse` | Port 1 fare, Port 2 klavye (`XHCI_HID_KBD_OK`) | **PASS** |
-| M34 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci-tablet-kbd` | Port 1 tablet, Port 2 klavye (`XHCI_HID_KBD_OK`) | **PASS** |
-| M35 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci-hub-kbd` | USB hub arkasında klavye (`XHCI_HID_KBD_OK` + sıfırdan farklı `route=`, `hubs=1`) | **PASS** |
+| M28 | `q35` | `qemu64,+x2apic,+smep,+smap` | `1024M` | `4` (`4x2x1,max=8`) | `1024x768` / `1024x768` | `esp-only` | `ps2` | sparse multi-socket MADT `ACPI_MADT_CPUS=4` | **PASS** |
+| M29 | `pc,smm=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `ps2` | `pc` with SMM off + FADT Rev 1 | **PASS** |
+| M30 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `640x480` / `640x480` | `esp-only` | `ps2` | smallest GOP resolution `640x480` | **PASS** |
+| M31 | `q35` | `qemu64,+smep,+smap` | `2048M` | `2` | `2560x1600` / `2560x1600` | `esp-only` | `ps2` | high resolution GOP (`vgamem_mb=64`) | **PASS** |
+| M32 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `bochs-display` / `1280x800` | `esp-only` | `ps2` | GPU with few GOP modes (`edid=off`) | **PASS** |
+| M33 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci-kbd-mouse` | mouse on port 1, keyboard on port 2 (`XHCI_HID_KBD_OK`) | **PASS** |
+| M34 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci-tablet-kbd` | tablet on port 1, keyboard on port 2 (`XHCI_HID_KBD_OK`) | **PASS** |
+| M35 | `q35` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci-hub-kbd` | keyboard behind a USB hub (`XHCI_HID_KBD_OK` + a non-zero `route=`, `hubs=1`) | **PASS** |
 | M36 | `q35,i8042=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `headless-nokbd` | `I8042_ABSENT_ACPI` + `[WARN] KBD_NONE` + `SHELL_READY` | **PASS** |
-| M37 | `q35` | `qemu64,+smep,+smap` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-virtio-foreign` | `ps2` | Yabancı GPT VirtIO diski: SHA-256 değişmez | **PASS** |
-| M38 | `q35` | `qemu64,+smep,+smap` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-nvme-foreign` | `ps2` | Yabancı GPT NVMe diski: `NVME_RO_PROBE_OK`, SHA-256 değişmez | **PASS** |
+| M37 | `q35` | `qemu64,+smep,+smap` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-virtio-foreign` | `ps2` | foreign GPT VirtIO disk: SHA-256 unchanged | **PASS** |
+| M38 | `q35` | `qemu64,+smep,+smap` | `2048M` | `2` | `1024x768` / `1024x768` | `esp-nvme-foreign` | `ps2` | foreign GPT NVMe disk: `NVME_RO_PROBE_OK`, SHA-256 unchanged | **PASS** |
 | M39 | `q35,i8042=off` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci2-kbd2` | Two xHCI controllers, mouse on the first, keyboard on the SECOND: `XHCI_CTRL 2/2` + `XHCI_HID_KBD_OK ... ctrl=2` (no flag file, no PS/2) | **PASS** |
 | M40 | `pc` | `qemu64,+smep,+smap` | `1024M` | `2` | `1024x768` / `1024x768` | `esp-only` | `xhci2-kbd2` | Same two controllers on a PS/2 machine (FADT rev 1): `ctrl=2` | **PASS** |
 
-> **QEMU/OVMF Sınırlamaları (dürüstlük notu):**
-> - **x2APIC MSR kipi (`M28`):** QEMU TCG (KVM olmadan) `CPUID.01H:ECX[21]` (`x2apic`) bitini öykünmez; `M28` QEMU TCG altında seyrek çok soketli MADT + xAPIC SMP-4'ü doğrular. x2APIC MADT girdi ayrıştırması ve geçersiz yayın ID (`0xFF` / `0xFFFFFFFF`) filtrelemesi `os/libs/boot_parse/src/acpi.sq` birim testleriyle doğrulanmıştır.
-> - **4K (`3840x2160`) doğrusal GOP (`M31`):** Ubuntu 24.04 OVMF 4M (`QemuVideoDxe`) doğrusal GOP tablosu en yüksek `2560x1600` çözünürlüğünü destekler (`3840x2160` EDID verildiğinde OVMF `1280x800`'e düşer; çekirdek her iki durumda da sorunsuz açılır). `M31` gerçek `2560x1600` (16 MiB tampon) GOP kipini `screendump` PPM ile doğrular.
-> - **ACPI RSDP v0 / XSDT yokluğu:** OVMF her zaman ACPI 2.0 RSDP+XSDT üretir; çekirdekteki `RSDT` yedeği (`acpi_live.sq`) ve `parse_rsdt` / `parse_rsdp(rev=0)` ayrıştırıcısı `boot_parse` birim testleriyle doğrulanmıştır.
-> - **USB Hub arkasında klavye (`M35`):** xHCI sürücüsü hub'ları numaralandırır (route string, TT bilgisi); `M35` hub arkasındaki klavyenin `XHCI_HID_KBD_OK ... route=0x<sıfırdan farklı>` ile bağlandığını ve `hubs=1` raporlandığını doğrular.
+> **Limits of QEMU/OVMF (to be exact):**
+> - **x2APIC MSR mode (`M28`):** QEMU TCG (without KVM) does not emulate the `x2apic` bit of `CPUID.01H:ECX[21]`; under TCG `M28` verifies a sparse multi-socket MADT with xAPIC SMP-4. The parsing of x2APIC MADT entries and the filtering of invalid broadcast IDs (`0xFF` / `0xFFFFFFFF`) are verified by the unit tests of `os/libs/boot_parse/src/acpi.sq`.
+> - **4K (`3840x2160`) linear GOP (`M31`):** the linear GOP table of the Ubuntu 24.04 OVMF 4M (`QemuVideoDxe`) goes up to `2560x1600` (given a `3840x2160` EDID, OVMF falls back to `1280x800`; the kernel boots either way). `M31` verifies the real `2560x1600` mode (16 MiB buffer) with a `screendump` PPM.
+> - **ACPI RSDP v0 / no XSDT:** OVMF always produces an ACPI 2.0 RSDP and XSDT; the kernel's `RSDT` fallback (`acpi_live.sq`) and `parse_rsdt` / `parse_rsdp(rev=0)` are verified by the unit tests of `boot_parse`.
+> - **Keyboard behind a USB hub (`M35`):** the xHCI driver enumerates hubs (route string, TT information); `M35` verifies that the keyboard behind the hub is bound with `XHCI_HID_KBD_OK ... route=0x<non-zero>` and that `hubs=1` is reported.
 
 ---
 
-## 3. Çekirdekte Bulunan ve Düzeltilen Gerçek-PC Hataları (G7)
+## 3. Real-PC errors found in the kernel and fixed (G7)
 
-1. **[P0] ACPI 1.0 FADT Revizyon 1 (`IAPC_BOOT_ARCH = 0`) Üzerinde PS/2 Klavyenin Kapanması (`M17`, `M20`, `M25`, `M29`):**
-   - **Kök neden:** `IAPC_BOOT_ARCH` alanı (ACPI 6.5 §5.2.9.3, Tablo 5.9 ofset 109) FADT Revizyon 1 ve 2'de tanımlı değildir (0 okunur); 6.5 metni bu revizyon kuralını yazmaz, kural ACPICA (`FADT2_REVISION_ID = 3`) ve Linux uygulamasını izler. `pc` (`i440fx` PIIX4) ve eski BIOS'lu gerçek PC'ler FADT Rev 1 ürettiğinden, `i8042_acpi_allows_probe` bit 1 = 0 görünce `I8042_ABSENT_ACPI` döndürüp `ui_live` PS/2 klavye okumasını kapatıyordu.
-   - **Düzeltme:** `boot_parse/src/acpi.sq` (`FadtInfo.fadt_revision`), `hw_model/src/xhci.sq` (`i8042_acpi_allows_probe_rev`), `acpi_live.sq` ve `ui_live.sq` güncellendi: `fadt_revision >= 3` ise `IAPC_BOOT_ARCH` bit 1 bağlayıcıdır (`q35,i8042=off` hâlâ `0x64`'e hiç dokunmadan `I8042_ABSENT_ACPI` döner); `fadt_revision < 3` ise yalnızca kayan veriyolu (`0xFF`) korumasıyla güvenli yoklama yapılır.
-2. **[P0] xHCI Çoklu Port Taraması Eksikliği (`M33`, `M34`):**
-   - **Kök neden:** `xhci_live.sq` yalnızca ilk bağlı kök-hub portunu yoklayıp klavye değilse `kbd=none` diyerek çıkıyordu; port 1'de fare (`usb-mouse`) veya tablet (`usb-tablet`) varsa port 2'deki `usb-kbd` bulunamıyordu.
-   - **Düzeltme:** `xhci_live.sq` tüm bağlı kök-hub portlarını sırayla tarar, klavye olmayan aygıtların slotunu `Disable Slot` (TRB 10) ile serbest bırakır, USB hub (`bDeviceClass == 9`) sayısını (`hubs=N`) raporlar ve sonraki porttaki `usb-kbd`'yi bağlar.
-3. **[P1] Klavyesiz Açılışta Yanıltıcı `KBD_PS2_FALLBACK_OK` Mesajı (`M36`):**
-   - **Kök neden:** `main.sq`, `ps2_present == false` ve `xhci_kbd_state_pa == 0` iken bile `KBD_PS2_FALLBACK_OK` yazdırıyordu.
-   - **Düzeltme:** `main.sq` artık PS/2 yokken ve hiçbir xHCI klavye bağlanmamışken (xHCI denetleyici yok, yoklama hatası, ya da denetleyici var ama klavye yok) açıkça `[WARN] KBD_NONE (no PS/2 i8042 and no xHCI HID keyboard detected)` yazdırır.
-4. **[P1] Eski CPU'larda `CPUID(7,0)` Korunmasız Okuması (`main.sq`) ve RSDP v0 / XSDT Yokluğu (`acpi_live.sq`, `boot_parse`):**
-   - `CPUID(0,0).eax >= 7` kontrolü eklendi; `walk_acpi` artık `rsdp.revision == 0` veya `xsdt_addr == 0` olduğunda `parse_rsdt` ile 32-bit `RSDT` tablosuna düşer; `parse_madt` geçersiz yayın APIC kimliklerini (`0xFF` ve `0xFFFFFFFF`) yoksayar.
-
----
-
-## 4. Temel 12 Kombinasyon (`--suite 12`, `M01`–`M12`) ve Köşe Kombinasyonları (`E01`–`E08`)
-
-- `--suite 12` (`M01`–`M12`): Kapı alt kümesi `M01,M03,M06,M11,M12` dahil xHCI (`M06`, `M11`, `M12`) ve PS/2 satırları aktif çekirdekte yeşil geçer.
-- `--suite expanded` (`E01`–`E08`): Ek düşük RAM / yüksek RAM / `pc` / `q35` köşe kombinasyonları.
+1. **[P0] PS/2 keyboard switched off on an ACPI 1.0 FADT revision 1 (`IAPC_BOOT_ARCH = 0`) (`M17`, `M20`, `M25`, `M29`):**
+   - **Cause:** the `IAPC_BOOT_ARCH` field (ACPI 6.5 §5.2.9.3, table 5.9, offset 109) is not defined in FADT revisions 1 and 2 (it reads 0); the text of 6.5 does not state this revision rule, the rule follows ACPICA (`FADT2_REVISION_ID = 3`) and Linux. `pc` (`i440fx` PIIX4) and real PCs with an old BIOS produce FADT revision 1, so `i8042_acpi_allows_probe` saw bit 1 = 0, returned `I8042_ABSENT_ACPI`, and `ui_live` stopped reading the PS/2 keyboard.
+   - **Fix:** `boot_parse/src/acpi.sq` (`FadtInfo.fadt_revision`), `hw_model/src/xhci.sq` (`i8042_acpi_allows_probe_rev`), `acpi_live.sq` and `ui_live.sq`: if `fadt_revision >= 3`, bit 1 of `IAPC_BOOT_ARCH` is binding (`q35,i8042=off` still returns `I8042_ABSENT_ACPI` without touching `0x64`); if `fadt_revision < 3`, the probe is made safe by the floating-bus (`0xFF`) guard alone.
+2. **[P0] xHCI scanned only one port (`M33`, `M34`):**
+   - **Cause:** `xhci_live.sq` probed only the first connected root-hub port and reported `kbd=none` if it was no keyboard; with a mouse (`usb-mouse`) or tablet (`usb-tablet`) on port 1, the `usb-kbd` on port 2 was not found.
+   - **Fix:** `xhci_live.sq` scans all connected root-hub ports in order, frees the slot of a device that is no keyboard with `Disable Slot` (TRB 10), reports the number of USB hubs (`bDeviceClass == 9`, `hubs=N`) and binds the `usb-kbd` of a later port.
+3. **[P1] Misleading `KBD_PS2_FALLBACK_OK` on a boot without a keyboard (`M36`):**
+   - **Cause:** `main.sq` printed `KBD_PS2_FALLBACK_OK` even with `ps2_present == false` and `xhci_kbd_state_pa == 0`.
+   - **Fix:** with no PS/2 and no xHCI keyboard bound (no xHCI controller, a probe error, or a controller without a keyboard), `main.sq` now prints `[WARN] KBD_NONE (no PS/2 i8042 and no xHCI HID keyboard detected)`.
+4. **[P1] `CPUID(7,0)` read without a guard on old CPUs (`main.sq`), and RSDP v0 without XSDT (`acpi_live.sq`, `boot_parse`):**
+   - The check `CPUID(0,0).eax >= 7` was added; `walk_acpi` falls back to the 32-bit `RSDT` with `parse_rsdt` when `rsdp.revision == 0` or `xsdt_addr == 0`; `parse_madt` ignores invalid broadcast APIC IDs (`0xFF` and `0xFFFFFFFF`).
 
 ---
 
-## 5. Yeniden Çalıştırma Komutları
+## 4. The 12 basic combinations (`--suite 12`, `M01`–`M12`) and the corner cases (`E01`–`E08`)
+
+- `--suite 12` (`M01`–`M12`): the gate subset `M01,M03,M06,M11,M12`, with the xHCI rows (`M06`, `M11`, `M12`) and the PS/2 rows, passes on the current kernel.
+- `--suite expanded` (`E01`–`E08`): more corner combinations of little RAM, much RAM, `pc` and `q35`.
+
+---
+
+## 5. Commands to run it again
 
 ```sh
-# Kapı donanım matrisi (5 çekirdek satır):
+# The gate matrix (5 core rows):
 bash os/tools/matrix_test.sh --suite 12 --only M01,M03,M06,M11,M12 --work-dir "$(mktemp -d)"
 
-# Gerçek-PC hazırlık matrisi (28 yeni satır: M13..M40):
+# The real-PC readiness matrix (28 rows: M13..M40):
 bash os/tools/matrix_test.sh --suite realpc --work-dir "$(mktemp -d)"
 
-# Tekil veya grup koşusu (örnek: USB ve yabancı diskler):
+# Single rows or a group (here: USB and foreign disks):
 bash os/tools/matrix_test.sh --suite realpc --only M33,M34,M35,M36,M37,M38 --work-dir "$(mktemp -d)"
 ```
 
