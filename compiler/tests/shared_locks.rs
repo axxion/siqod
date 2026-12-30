@@ -79,55 +79,71 @@ mod native {
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
 
-    /// Closures passed to `Shared.lock` and `Shared.read` may mutate an outer `var`,
-    /// and heap values shared between the cell and the outer `var` are marked shared
-    /// before the lock is released (no data race or leak across threads).
+    /// A closure that runs under the lock may change an outer variable that is a number, a `Bool` or a `Char`, on several threads too.
     #[test]
-    fn shared_lock_and_read_may_mutate_outer_var_safely() {
+    fn a_closure_under_the_lock_changes_an_outer_number() {
         let src = r#"use std.task
+fn under[T](s: Shared[T], f: |T| -> ()) -> Int {
+    s.read(|v| f(v))
+    1
+}
 fn main() {
     let s = Shared.new([1, 2, 3])
-    var snap: List[List[Int]] = []
+    var total = 0
+    var ratio = 0.0
+    var long = false
     s.lock(|mut v| {
         v.push(4)
-        snap.push(v)
-    })
-    var total = 0
-    s.read(|v| {
         total += v.len()
     })
-    // Concurrent threads mutating outer vars while sharing heap lists with `s`.
+    s.read(|v| {
+        ratio = 1.5
+        long = v.len() > 3
+    })
+    let _u = under(s, |v| total += v.len())
     let shared = Shared.new([10, 20])
     task.scope(|sc| {
         for t in 0..4 {
             let _h = sc.spawn(|| {
-                var local_snaps: List[List[Int]] = []
+                var seen = 0
                 for i in 0..200 {
                     shared.lock(|mut v| {
                         v.push(t * 1000 + i)
-                        if i % 10 == 0 {
-                            local_snaps.push(v)
-                        }
+                        seen += 1
                     })
                     var n = 0
-                    shared.read(|v| {
-                        n = v.len()
-                    })
-                    assert(n > 0)
+                    shared.read(|v| n = v.len())
+                    assert(n > seen)
                 }
-                assert(local_snaps.len() == 20)
+                assert(seen == 200)
             })
         }
     })
-    print("{snap[0].len()} {total} {shared.read(|v| v.len())}")
+    print("{total} {ratio} {long} {shared.read(|v| v.len())}")
 }
 "#;
         let exe = common::build_exe("shared_outer_var", src, &["--check-leaks"]).expect("build failed");
         for threads in [Some("1"), Some("4"), Some("4")] {
             let o = run(&exe, &[], threads);
-            assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str(), o.stderr.as_str()), (0, "4 4 802\n", ""), "threads {threads:?}");
+            assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str(), o.stderr.as_str()), (0, "8 1.5 true 802\n", ""), "threads {threads:?}");
         }
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+}
+
+/// What holds memory could leave the lock inside an outer variable while another thread changes its count: refused, through a helper and an inner closure too.
+#[test]
+fn a_closure_under_the_lock_may_not_change_an_outer_value_with_memory() {
+    let head = "struct P{ a:Int }\nfn under[T](s:Shared[T],f:|T|->())->Int{ s.read(|v|f(v))\n1 }\nfn main(){\nlet s=Shared.new([1,2])\nvar out:List[List[Int]]=[]\nvar t=\"a\"\nvar p=P{a:1}\n";
+    for body in [
+        "s.lock(|mut v|out.push(v))",
+        "s.read(|v|t=\"{v}\")",
+        "s.read(|v|p.a=v.len())",
+        "let _u=under(s,|v|out.push(v))",
+        "s.read(|v|{ [1].for_each(|_i|out.push(v)) })",
+    ] {
+        let codes = common::codes(&format!("{head}{body}\nprint(\"{{out}}{{t}}{{p.a}}\")\n}}\n"));
+        assert!(codes.contains(&"E0483".to_string()), "{body}: {codes:?}");
     }
 }
 
