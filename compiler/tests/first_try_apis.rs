@@ -26,7 +26,7 @@ fn hint(tag: &str, src: &str, want: &[&str], unwanted: &[&str]) {
 
 #[test]
 fn a_regex_function_of_another_library() {
-    hint("ft_captures", "fn f(s:Str)->Opt[Str]{\nlet g=regex.captures(\"a\",s)?\nsome(g)\n}\nprint(f(\"a\").show())\n", &["E0209", "regex.compile(pat).unwrap().find(text)", "m.group(1)"], &["fix: replace"]);
+    hint("ft_captures", "fn f(s:Str)->Opt[Str]{\nlet g=regex.captures(\"a\",s)?\nsome(g)\n}\nprint(f(\"a\").show())\n", &["E0209", "regex.compile(pat).unwrap().find(text)", "m.group(1)"], &["fix (guess): replace"]);
 }
 
 #[test]

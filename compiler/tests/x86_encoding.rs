@@ -244,10 +244,10 @@ fn group_b_instructions_are_barriers_too() {
 fn the_effect_and_the_unsafe_block_are_checked() {
     // The instruction outside `unsafe { }`: E0441 with the fix that wraps it.
     let (ok, err) = common::check("use std.x86\n\nfn f() !ring0 !unsafe {\nx86.cli()\n}\n\nfn main() !ring0 !unsafe {\nf()\n}\n");
-    assert!(!ok && err.contains("E0441") && err.contains("x86.cli") && err.contains("fix: insert `unsafe { `"), "{err}");
+    assert!(!ok && err.contains("E0441") && err.contains("x86.cli") && err.contains("fix (guess): insert `unsafe { `"), "{err}");
     // A public function that performs `!ring0` without naming it: E0440 and the fix that adds it.
     let (ok, err) = common::check("use std.x86\n\npub fn f() !unsafe {\nunsafe {\nx86.cli()\n}\n}\n\nfn main() !ring0 !unsafe {\nf()\n}\n");
-    assert!(!ok && err.contains("E0440") && err.contains("`!ring0`") && err.contains("fix: insert ` !ring0`"), "{err}");
+    assert!(!ok && err.contains("E0440") && err.contains("`!ring0`") && err.contains("fix (guess): insert ` !ring0`"), "{err}");
     // Both named, and `!noalloc !nopanic` are accepted.
     let (ok, err) = common::check("use std.x86\n\npub fn f() !ring0 !unsafe !noalloc !nopanic {\nunsafe {\nx86.cli()\nx86.out8(0xE9, 65)\n}\n}\n\nfn main() !ring0 !unsafe {\nf()\n}\n");
     assert!(ok, "{err}");

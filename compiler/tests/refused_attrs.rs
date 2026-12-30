@@ -15,7 +15,7 @@ fn each_attribute_is_refused_with_a_fix_that_removes_it() {
         let src = format!("{attr}\npub fn start() -> Int {{\n    1\n}}\n\nfn main() {{\n    print(\"{{start()}}\")\n}}\n");
         let (ok, err) = common::check(&src);
         assert!(!ok && err.contains("E0531") && err.contains(head) && err.contains(text), "{attr}: {err}");
-        assert!(err.contains("fix: replace"), "{attr}: a fix line: {err}");
+        assert!(err.contains("fix (guess): replace"), "{attr}: a fix line: {err}");
         // The fix is the removal: with the attribute gone the program checks.
         let findings = common::check_json(&src);
         let d = findings.iter().find(|d| d.get("code").and_then(|c| c.as_str()) == Some("E0531")).expect("E0531");

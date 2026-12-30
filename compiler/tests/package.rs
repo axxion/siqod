@@ -1333,7 +1333,7 @@ fn a_module_with_the_name_of_a_function_says_so() {
     let err = text(&out.stderr);
     assert!(!out.status.success());
     assert_eq!(err.matches("error[").count(), 1, "{err}");
-    assert!(err.contains("error[E0416]: `hashes` is the module here, not a function") && err.contains("fix: replace `hashes` at 4:13 with `hashes.hashes`"), "{err}");
+    assert!(err.contains("error[E0416]: `hashes` is the module here, not a function") && err.contains("fix (guess): replace `hashes` at 4:13 with `hashes.hashes`"), "{err}");
     // A guess: only `--all` applies it, and then the program runs.
     siq(&pkg, &["fix"]);
     assert!(!std::fs::read_to_string(pkg.join("src/main.sq")).unwrap().contains("hashes.hashes"));
