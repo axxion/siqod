@@ -1,6 +1,6 @@
 # Topic: scope
 
-`with v { .. }` and `with x = v { .. }` call `v.exit()` (trait `Scope`: `fn exit(mut self)`) on every way out of the block: its end, `return`, `break`, `continue`, `?`. A trap runs no `exit`, and a cancelled task runs only the ones that cannot wait (W0026). Write `impl Scope for T` for a type of yours.
+`with v { .. }` and `with x = v { .. }` call `v.exit()` (trait `Scope`: `fn exit(mut self)`) on every way out of the block: its end, `return`, `break`, `continue`, `?`. A trap runs no `exit`, and a cancelled task runs only the ones that cannot wait (W0026). Where a cancel stops a call that was lent a variable or a place (`mut`), they find there what it held before the call. Write `impl Scope for T` for a type of yours.
 
 `exit` is the same on every way out. A type that must end differently after a failure also writes `fn exit_err(mut self)`: it runs just before `exit` when `return`, `?`, `break` or the block itself gives an `err`, or a cancel stops the task (not for `none`, nor for an `err` handled in the block). It has only effects that `exit` has. It notes the failure in `self`, or ends the value at once: when `exit` can wait, a cancel runs `exit_err` alone.
 

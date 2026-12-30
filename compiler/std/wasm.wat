@@ -1984,7 +1984,7 @@
 ;;@sim local.get $acc i64.const -7046029254386353131 i64.mul i64.const 2463534242 i64.xor call $sim_finish
 ;;@sim i64.store
 ;;@sim i32.const 376 i64.const 0 i64.store
-;;@sim i32.const 384 i64.const -5808594256549268794 i64.store
+;;@sim i32.const 384 i64.const -5808582161921358473 i64.store
 ;;@sim i32.const 392 i64.const 0 i64.store
 ;;@sim i32.const 360 i64.const 2 i64.store
 ;;@sim end

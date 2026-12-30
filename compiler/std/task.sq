@@ -22,6 +22,58 @@ priv id:Int
 /// A queue between tasks (unbounded, or bounded by `task.channel_bounded`); values arrive in the order sent.
 pub struct Channel[T]{
 priv id:Int
+/// The most values it holds (0: any number).
+priv cap:Int
+priv line:Shared[task.Line[T]]
+}
+// What a channel holds. It belongs to the channel and not to the scheduler: with the last copy of the channel (a variable, a frame, a closure, a value in a queue) go
+// the values nobody took. That may happen anywhere, also while the scheduler is held (a cancel releases frames then), so it must not need the scheduler.
+// The scheduler's word is the lock of the cell (`sys_take_in_place` of the cell by itself takes none): only who holds it takes the line out, and nothing between that and `sys_put` waits, traps or runs code of the program.
+struct Line[T]{
+/// The values in the order sent, `n` in all: `first`, then those of `out` from its end on, then those of `came`. A value that finds the channel empty is `first`, as the
+/// answer that `recv` gives: most are taken before the next one comes, and such a one passes through no list.
+first:Opt[T]
+came:List[T]
+out:List[T]
+n:Int
+closed:Bool
+/// The tasks that wait to receive: the first (-1: none), and those after it. One that was cancelled meanwhile stays until the next look (`sys_waits`).
+taker:Int
+takers:List[Int]
+/// The same for those that wait for room.
+giver:Int
+givers:List[Int]
+}
+impl[T]task.Line[T]{
+@inline
+fn put(mut self,own value:T){
+if self.n==0{
+self.first=some(value)
+}else{
+self.came.push(value)
+}
+self.n+=1
+}
+/// The next value; there is one.
+@inline
+fn take(mut self)->Opt[T]{
+self.n-=1
+let v=self.first
+if v.is_some(){
+self.first=none
+return v
+}
+some(self.take_next())
+}
+fn take_next(mut self)->T{
+if self.out.is_empty(){
+let all=self.came
+self.came=self.out
+self.out=all
+self.out.reverse()
+}
+self.out.remove(self.out.len()-1)
+}
 }
 /// Runs `body` with a new scope, then waits for every task started in it. A task that answered `err` and was not joined traps the scope then: the
 /// failure does not vanish (also when the body left early with `ok`). Not when the body itself answers `err`, as by `a.join()?` with both tasks
@@ -240,61 +292,141 @@ task.sys_discard(self.id)
 }
 /// A new channel.
 pub fn channel[T:Send]()->task.Channel[T]{
-task.Channel{id:task.sys_channel(0)}
+task.sys_channel(0)
 }
 /// A new channel that holds at most `n` values (at least 1): `send` waits while it is full, so a fast producer
 /// cannot run ahead of a slow consumer.
 pub fn channel_bounded[T:Send](n:Int)->task.Channel[T]
 requires n>=1
 {
-task.Channel{id:task.sys_channel(n)}
+task.sys_channel(n)
 }
 impl[T]task.Channel[T]{
 /// Queues `value`, first waiting while a bounded channel is full. Sending on a closed channel panics.
 pub fn send(self,value:T)!async{
-// `sys_send_wait` holds a place of a bounded channel for this send (one hold of the scheduler checks that there is room and takes it), so that `sys_send` queues the value
-// into a place that is its own, giving the place up in the hold that queues: two senders on two threads never both see the one free place.
-let held=task.sys_send_wait(self.id)
-task.sys_send(self.id,task.sys_send_box(value),held)
+// Looking, queueing and registering as a sender are one hold of the scheduler (two senders on two threads never both see the one free place), and the hold is written out
+// here and in `recv` and `select`: a function of its own would have to give back a block of memory for its three answers.
+// A task that is resumed looks again; the one that nobody can wake any more (`Sched.deadlock`) is resumed to fail here.
+let cell=self.line
+var v=value
+loop{
+// A task on another thread may take it: what it holds is shared first.
+v=cell.sys_out(own v)
+var st=task.sys_state()
+var q=cell.sys_take_in_place(cell)
+if q.closed{
+cell.sys_put(own q)
+task.sys_put(own st)
+task.sys_fail("send on a closed channel")
+return
+}
+if self.cap==0 or q.n<self.cap{
+q.put(own v)
+if q.taker>=0{
+if q.takers.is_empty(){
+st=task.sys_wake_one(own st,q.taker,task.sys_home(cell))
+}else{
+st=task.sys_wake_line(own st,q.taker,q.takers,task.sys_home(cell))
+q.takers=[]
+}
+q.taker=-1
+}
+cell.sys_put(own q)
+task.sys_sent(own st,self.id,self.cap)
+return
+}
+if st.deadlock{
+cell.sys_put(own q)
+task.sys_put(own st)
+task.sys_fail(task.DEADLOCK)
+return
+}
+let home=task.sys_home(cell)
+let me=task.sys_me(st)
+if q.giver<0 or not task.sys_waits(st,q.giver,home){
+q.giver=me
+}else{
+q.givers=task.sys_line_up(st,q.givers,me,home)
+}
+cell.sys_put(own q)
+st.next[me]=home
+st.waiting[me]=true
+task.sys_note(6,0)
+task.sys_put(own st)
+task.sys_suspend()
+}
 }
 /// Like `send`, but it never waits and a closed channel is an answer and not a trap: `true` when the value was queued, `false` (the value is dropped) when the channel is closed or, for a bounded channel, full. For a broadcast to members that
 /// may have left or fallen behind.
 pub fn try_send(self,value:T)->Bool{
-let w=task.sys_send_box(value)
-if task.sys_try_send(self.id,w,true,false){
-return true
-}
-let _dropped:T=task.sys_unbox(w)
-false
+task.sys_offer(self,value,true)
 }
 /// Whether `close` was called on the channel (values sent before it may still be received: `recv` answers `none` only once they are gone).
 pub fn is_closed(self)->Bool{
-task.sys_is_closed(self.id)
+task.sys_is_closed(self)
 }
 /// The next value, waiting for one; `none` once the channel is closed and empty.
 pub fn recv(self)->Opt[T]!async{
 loop{
 // Looking, taking and registering as a receiver are one hold of the scheduler: with several receivers on
 // several threads, a value seen by one must not be taken by another before it takes it.
-let r=task.sys_recv_step(self.id)
-if r.0==1{
-return some(task.sys_unbox(r.1))
+var st=task.sys_state()
+let cell=self.line
+var q=cell.sys_take_in_place(cell)
+if q.n>0{
+let v=q.take()
+if q.giver>=0{
+if q.givers.is_empty(){
+st=task.sys_wake_one(own st,q.giver,task.sys_home(cell))
+}else{
+st=task.sys_wake_line(own st,q.giver,q.givers,task.sys_home(cell))
+q.givers=[]
 }
-if r.0==0{
+q.giver=-1
+}
+cell.sys_put(own q)
+task.sys_note_received(self.id,self.cap>0)
+task.sys_put(own st)
+return v
+}
+if q.closed{
+cell.sys_put(own q)
+task.sys_note(5,self.id*2)
+task.sys_put(own st)
 return none
 }
-task.sys_block()
+if st.deadlock{
+cell.sys_put(own q)
+task.sys_put(own st)
+task.sys_fail(task.DEADLOCK)
+return none
+}
+let home=task.sys_home(cell)
+let me=task.sys_me(st)
+if q.taker<0 or not task.sys_waits(st,q.taker,home){
+q.taker=me
+}else{
+q.takers=task.sys_line_up(st,q.takers,me,home)
+}
+cell.sys_put(own q)
+st.next[me]=home
+st.waiting[me]=true
+task.sys_note(6,0)
+task.sys_put(own st)
+task.sys_suspend()
 }
 }
 /// Queues `value` from outside the tasks: a callback of the system, another thread, the host loop. Unlike
 /// `send` it does not wait and may be called anywhere; the host loop is told that a task may be ready.
 pub fn post(self,value:T){
-task.sys_send(self.id,task.sys_send_box(value),false)
+if not task.sys_offer(self,value,false){
+task.sys_fail("send on a closed channel")
+}
 task.sys_notify()
 }
 /// No more values will be sent.
 pub fn close(self){
-task.sys_close(self.id)
+task.sys_close(self)
 task.sys_notify()
 }
 }
@@ -303,19 +435,76 @@ task.sys_notify()
 /// seed picks one: a program must not rely on this order). `none` once every channel is closed and empty. All channels carry the same type: use an
 /// enum to select over different kinds of messages.
 pub fn select[T:Send](channels:List[task.Channel[T]])->Opt[(Int,T)]!async{
-var ids:List[Int]=[]
-for c in channels{
-ids.push(c.id)
-}
 loop{
-let r=task.sys_select_step(ids)
-if r.0==1{
-return some((r.1,task.sys_unbox(r.2)))
+// Looking at the channels and registering are one hold of the scheduler: a send must not slip between them.
+var st=task.sys_state()
+var open=false
+// Under `siq test --sim` and with two or more ready channels the seed picks which one is taken (`pick` counts the ready ones passed over; -1:
+// the first ready one, as natively and in the interpreter); a program must not rely on the order in which ready channels are taken.
+var pick=-1
+if sim.active(){
+var ready=0
+for c in channels{
+let cell=c.line
+let q=cell.sys_take_in_place(cell)
+if q.n>0{
+ready+=1
 }
-if r.0==0{
+cell.sys_put(own q)
+}
+if ready>1{
+pick=sim.draw(ready)
+let _none=sim.draw(-9)
+}
+}
+for i in 0..channels.len(){
+let c=channels[i]
+let cell=c.line
+var q=cell.sys_take_in_place(cell)
+let has=q.n>0
+if has and pick<=0{
+let v=q.take().unwrap()
+if q.giver>=0{
+if q.givers.is_empty(){
+st=task.sys_wake_one(own st,q.giver,task.sys_home(cell))
+}else{
+st=task.sys_wake_line(own st,q.giver,q.givers,task.sys_home(cell))
+q.givers=[]
+}
+q.giver=-1
+}
+cell.sys_put(own q)
+task.sys_note_received(c.id,c.cap>0)
+task.sys_put(own st)
+return some((i,v))
+}
+if has{
+pick-=1
+}
+if not q.closed{
+open=true
+}
+cell.sys_put(own q)
+}
+if not open{
+for c in channels{
+task.sys_note(5,c.id*2)
+}
+task.sys_put(own st)
 return none
 }
-task.sys_block()
+if st.deadlock{
+task.sys_put(own st)
+task.sys_fail(task.DEADLOCK)
+return none
+}
+let me=task.sys_me(st)
+st.next[me]=st.activity
+st.activity=me
+st.waiting[me]=true
+task.sys_note(6,0)
+task.sys_put(own st)
+task.sys_suspend()
 }
 }
 /// `f` applied to every element, on all the threads tasks run on: the list is cut in parts (`par_chunk(n)` elements, whatever the
@@ -1227,7 +1416,7 @@ Again
 pub enum Turn{
 Step
 }
-/// The scheduler. Tasks, channels and scopes are numbers indexing the lists; task 0 is `main`
+/// The scheduler. Tasks and scopes are numbers indexing the lists; task 0 is `main`
 /// (or a test). Lists of waiting tasks are chained through `next`. Threads take it out of its word
 /// in turn (`sys_take_word` waits while another thread has it).
 struct Sched{
@@ -1317,21 +1506,8 @@ scope:List[Int]
 next:List[Int]
 joiners:List[Int]
 sibling:List[Int]
-// Per channel: its queue (nodes `first` to `last`, chained through `link`), the number of
-// values in it, whether it is closed, the first task waiting to receive.
-first:List[Int]
-last:List[Int]
-count:List[Int]
-closed:List[Bool]
-receivers:List[Int]
-// Per channel: its bound (0: none), the places taken by senders that have not queued yet (a bounded channel never holds more than `cap` values and places) and the first task waiting to send (the channel is full).
-cap:List[Int]
-held:List[Int]
-senders:List[Int]
-// Queue nodes: a boxed value and the next node; `free` chains the unused ones.
-value:List[Int]
-link:List[Int]
-free:Int
+/// How many channels were made: the number of the next.
+channels:Int
 // Per scope: its unfinished tasks, the first task waiting for it to end, its first and last task.
 open:List[Int]
 closers:List[Int]
@@ -1407,7 +1583,7 @@ const FD_TABLE=1048576
 const EP_ENTER=64
 const EP_LEAVE=24
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,sleepers:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,passed:0,round:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],discarded:[false],waiting:[false],permit:[false],parked:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],held:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,keys:[],ep_port:-1,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[],jobs:[],jobs_max:16,gone:[],looked:0}
+task.Sched{current:task.sys_zeros(65),running:0,sleepers:0,deadlock:false,started:0,helpers:[],everywhere:task.sys_race(),pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],contained:[false],supervised:[],lost:[],trap:[0],spawn_site:[0],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,passed:0,round:0,active:[false],race:task.sys_race(),inrun:0,nest:0,over:0,cells:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],discarded:[false],waiting:[false],permit:[false],parked:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],channels:0,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],iseq:[],ipos:[-1],iwait:0,fdr:[],fdw:[],fdh:[],inx:[-1],told:[],ep:-2,epmode:false,keys:[],ep_port:-1,hu:[],hq:[],ht:[],tpos:[-1],tseq:0,clock:|_k,_ms|0,polled:[],shut:[],jobs:[],jobs_max:16,gone:[],looked:0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -3163,281 +3339,136 @@ task.sys_put(own st)
 task.sys_block()
 }
 }
-fn sys_channel(cap:Int)->Int{
+fn sys_channel[T](cap:Int)->task.Channel[T]{
 var st=task.sys_state()
-let id=st.first.len()
-st.first.push(-1)
-st.last.push(-1)
-st.count.push(0)
-st.closed.push(false)
-st.receivers.push(-1)
-st.cap.push(cap)
-st.held.push(0)
-st.senders.push(-1)
+let id=st.channels
+st.channels+=1
 task.sys_put(own st)
-id
+task.Channel{id:id,cap:cap,line:Shared.new(task.Line{first:none,came:[],out:[],n:0,closed:false,taker:-1,takers:[],giver:-1,givers:[]})}
 }
-/// Waits while the channel is bounded and full (and open), then takes a place for the value, in the same hold of the scheduler that saw it free: whether a place was taken (an unbounded or a closed channel has none to take).
-fn sys_send_wait(channel:Int)->Bool!async{
-loop{
-var st=task.sys_state()
-if st.cap[channel]==0 or st.closed[channel]{
-task.sys_put(own st)
-return false
+// What `Sched.next` says of a task that waits at a channel with the cell `cell`: below -1, so that it is no task and not the end of a chain.
+@inline
+fn sys_home[T](cell:Shared[task.Line[T]])->Int{
+-2-task.sys_cell_id(cell)
 }
-if st.count[channel]+st.held[channel]<st.cap[channel]{
-st.held[channel]+=1
-task.sys_put(own st)
-return true
+// Whether task `t`, which is in the line of the channel `home`, still waits there: a cancel takes the task out of the scheduler (`sys_detach`) and not out of the line, which
+// it cannot reach.
+@inline
+fn sys_waits(st:task.Sched,t:Int,home:Int)->Bool{
+st.waiting[t]and st.next[t]==home
 }
-let me=task.sys_me(st)
-st.next[me]=st.senders[channel]
-st.senders[channel]=me
-st.waiting[me]=true
-task.sys_note(6,0)
-task.sys_put(own st)
-task.sys_block()
+// `line` with the task `me` at its end. Each time the line has doubled, those that wait no longer leave it: tasks that are cancelled at a channel nobody sends to do not add up.
+fn sys_line_up(st:task.Sched,line:List[Int],me:Int,home:Int)->List[Int]{
+var all=line
+let n=all.len()
+if n>=8 and n&(n-1)==0{
+all.retain(|t|task.sys_waits(st,t,home))
+}
+all.push(me)
+all
+}
+// Makes the task `t` ready if it still waits at `home`.
+@inline
+fn sys_wake_one(own from:task.Sched,t:Int,home:Int)->task.Sched{
+var st=from
+if task.sys_waits(st,t,home){
+st.waiting[t]=false
+if not st.active[t]{
+st.ready.push(t)
 }
 }
-fn sys_is_closed(channel:Int)->Bool{
+st
+}
+// Makes the tasks of a line that still wait at `home` ready, in the order of their numbers.
+fn sys_wake_line(own from:task.Sched,first:Int,line:List[Int],home:Int)->task.Sched{
+var st=from
+var ids=line
+ids.push(first)
+ids.sort()
+for id in ids{
+st=task.sys_wake_one(own st,id,home)
+}
+st
+}
+fn sys_is_closed[T](c:task.Channel[T])->Bool{
 let st=task.sys_state()
-let c=st.closed[channel]
+let cell=c.line
+let q=cell.sys_take_in_place(cell)
+let closed=q.closed
+cell.sys_put(own q)
 task.sys_put(own st)
-if c{
-task.sys_note(5,channel*2)
+if closed{
+task.sys_note(5,c.id*2)
 }
-c
+closed
 }
-/// Queues the word `w`; `held`: the sender took a place with `sys_send_wait`, which becomes the value (given up and filled in one hold of the scheduler).
-fn sys_send(channel:Int,w:Int,held:Bool){
-if not task.sys_try_send(channel,w,false,held){
-task.sys_fail("send on a closed channel")
-}
-}
-/// Queues the word `w` unless the channel is closed, or full when `full_is_no` (checked and queued in one hold of the scheduler): whether it was queued.
-fn sys_try_send(channel:Int,w:Int,full_is_no:Bool,held:Bool)->Bool{
+/// Queues `value` unless the channel is closed, or full when `full_is_no` (one hold of the scheduler): whether it was queued.
+fn sys_offer[T](c:task.Channel[T],value:T,full_is_no:Bool)->Bool{
+let cell=c.line
+let copy=value
+let given=cell.sys_out(own copy)
 var st=task.sys_state()
-if held{
-st.held[channel]-=1
-}
-if st.closed[channel]or(full_is_no and st.cap[channel]>0 and st.count[channel]+st.held[channel]>=st.cap[channel]){
+var q=cell.sys_take_in_place(cell)
+if q.closed or(full_is_no and c.cap>0 and q.n>=c.cap){
+cell.sys_put(own q)
 task.sys_put(own st)
 return false
 }
-var node=st.free
-if node<0{
-node=st.value.len()
-st.value.push(w)
-st.link.push(-1)
+q.put(own given)
+if q.taker>=0{
+if q.takers.is_empty(){
+st=task.sys_wake_one(own st,q.taker,task.sys_home(cell))
 }else{
-st.free=st.link[node]
-st.value[node]=w
-st.link[node]=-1
+st=task.sys_wake_line(own st,q.taker,q.takers,task.sys_home(cell))
+q.takers=[]
 }
-if st.last[channel]<0{
-st.first[channel]=node
-}else{
-st.link[st.last[channel]]=node
+q.taker=-1
 }
-st.last[channel]=node
-st.count[channel]+=1
-task.sys_note_sent(channel,st.cap[channel]>0)
-task.sys_put(own task.sys_wake_all(own st,channel))
+cell.sys_put(own q)
+task.sys_sent(own st,c.id,c.cap)
 true
 }
-/// Wakes the receivers of `channel`, then the tasks waiting for any activity.
-fn sys_wake_all(own from:task.Sched,channel:Int)->task.Sched{
+/// After a value was queued: wakes the tasks waiting for any activity (`select`), and lets the scheduler go.
+fn sys_sent(own from:task.Sched,id:Int,cap:Int){
 var st=from
-let r=st.receivers[channel]
-st.receivers[channel]=-1
-st=task.sys_wake_tasks(own st,r)
+task.sys_note_sent(id,cap>0)
+if st.activity>=0{
+st=task.sys_wake_any(own st)
+}
+task.sys_put(own st)
+}
+fn sys_wake_any(own from:task.Sched)->task.Sched{
+var st=from
 let a=st.activity
 st.activity=-1
 task.sys_wake_tasks(own st,a)
 }
-/// Under one hold of the scheduler: takes the next value of the channel (`(1, its word)`), or finds it closed and
-/// empty (`(0, 0)`), or makes the running task wait for a send (`(2, 0)`; the caller blocks).
-fn sys_recv_step(channel:Int)->(Int,Int){
+fn sys_close[T](c:task.Channel[T]){
 var st=task.sys_state()
-if st.count[channel]>0{
-let w=task.sys_pop(mut st,channel)
-task.sys_note_received(channel,st.cap[channel]>0)
-let sender=st.senders[channel]
-st.senders[channel]=-1
-st=task.sys_wake_tasks(own st,sender)
-task.sys_put(own st)
-return(1,w)
+let cell=c.line
+var q=cell.sys_take_in_place(cell)
+q.closed=true
+if q.giver>=0{
+if q.givers.is_empty(){
+st=task.sys_wake_one(own st,q.giver,task.sys_home(cell))
+}else{
+st=task.sys_wake_line(own st,q.giver,q.givers,task.sys_home(cell))
+q.givers=[]
 }
-if st.closed[channel]{
-task.sys_note(5,channel*2)
-task.sys_put(own st)
-return(0,0)
+q.giver=-1
 }
-let me=task.sys_me(st)
-st.next[me]=st.receivers[channel]
-st.receivers[channel]=me
-st.waiting[me]=true
-task.sys_note(6,0)
-task.sys_put(own st)
-(2,0)
+if q.taker>=0{
+if q.takers.is_empty(){
+st=task.sys_wake_one(own st,q.taker,task.sys_home(cell))
+}else{
+st=task.sys_wake_line(own st,q.taker,q.takers,task.sys_home(cell))
+q.takers=[]
 }
-/// `select` under one hold of the scheduler: takes from the first channel that has a value (`(1, its place, the
-/// word)`), or finds every channel closed and empty (`(0, 0, 0)`), or makes the running task wait for any activity
-/// (`(2, 0, 0)`; the caller blocks): looking and registering must not let a send slip between them.
-/// Under `--sim` the channel taken among several ready ones is a draw; elsewhere it is the first in list order.
-fn sys_select_step(ids:List[Int])->(Int,Int,Int){
-var st=task.sys_state()
-var open=false
-// Under `siq test --sim` and with two or more ready channels the seed picks which one is taken (`pick` counts the ready ones passed over; -1:
-// the first ready one, as natively and in the interpreter); a program must not rely on the order in which ready channels are taken.
-var pick=-1
-if sim.active(){
-var ready=0
-for c in ids{
-if st.count[c]>0{
-ready+=1
+q.taker=-1
 }
-}
-if ready>1{
-pick=sim.draw(ready)
-let _none=sim.draw(-9)
-}
-}
-for i in 0..ids.len(){
-let c=ids[i]
-if st.count[c]>0 and pick>0{
-pick-=1
-}else if st.count[c]>0{
-let w=task.sys_pop(mut st,c)
-task.sys_note_received(c,st.cap[c]>0)
-let sender=st.senders[c]
-st.senders[c]=-1
-st=task.sys_wake_tasks(own st,sender)
-task.sys_put(own st)
-return(1,i,w)
-}
-if not st.closed[c]{
-open=true
-}
-}
-if not open{
-for c in ids{
-task.sys_note(5,c*2)
-}
-task.sys_put(own st)
-return(0,0,0)
-}
-let me=task.sys_me(st)
-st.next[me]=st.activity
-st.activity=me
-st.waiting[me]=true
-task.sys_note(6,0)
-task.sys_put(own st)
-(2,0,0)
-}
-/// Takes the next value if there is one (`(1, word)`), else `(0, 0)` when the channel is closed and empty, `(2, 0)`
-/// when it is open and empty; one hold of the scheduler.
-fn sys_try_take(channel:Int)->(Int,Int){
-var st=task.sys_state()
-if st.count[channel]>0{
-let w=task.sys_pop(mut st,channel)
-task.sys_note_received(channel,st.cap[channel]>0)
-let sender=st.senders[channel]
-st.senders[channel]=-1
-st=task.sys_wake_tasks(own st,sender)
-task.sys_put(own st)
-return(1,w)
-}
-let r=if st.closed[channel]{0}else{2}
-if r==0{
-task.sys_note(5,channel*2)
-}
-task.sys_put(own st)
-(r,0)
-}
-/// The first value of the channel (it has one), its word.
-fn sys_pop(mut st:task.Sched,channel:Int)->Int{
-let node=st.first[channel]
-let w=st.value[node]
-st.first[channel]=st.link[node]
-if st.first[channel]<0{
-st.last[channel]=-1
-}
-st.count[channel]-=1
-st.link[node]=st.free
-st.free=node
-w
-}
-/// Waits until the channel has a value (true) or is closed and empty (false).
-fn sys_recv_wait(channel:Int)->Bool!async{
-loop{
-var st=task.sys_state()
-if st.count[channel]>0 or st.closed[channel]{
-let has=st.count[channel]>0
-if not has{
-task.sys_note(5,channel*2)
-}
-task.sys_put(own st)
-return has
-}
-let me=task.sys_me(st)
-st.next[me]=st.receivers[channel]
-st.receivers[channel]=me
-st.waiting[me]=true
-task.sys_note(6,0)
-task.sys_put(own st)
-task.sys_block()
-}
-}
-/// Takes the next value; the channel has one.
-fn sys_take[T](channel:Int)->T{
-var st=task.sys_state()
-if st.count[channel]==0{
-task.sys_put(own st)
-task.sys_fail("take from an empty channel")
-return task.sys_unbox(0)
-}
-let node=st.first[channel]
-let w=st.value[node]
-st.first[channel]=st.link[node]
-if st.first[channel]<0{
-st.last[channel]=-1
-}
-st.count[channel]-=1
-st.link[node]=st.free
-st.free=node
-task.sys_note_received(channel,st.cap[channel]>0)
-let sender=st.senders[channel]
-st.senders[channel]=-1
-task.sys_put(own task.sys_wake_tasks(own st,sender))
-task.sys_unbox(w)
-}
-/// 1 when the channel has a value, 2 when it is open and empty, 0 when closed and empty.
-fn sys_ready(channel:Int)->Int{
-let st=task.sys_state()
-let r=if st.count[channel]>0{1}else if st.closed[channel]{0}else{2}
-task.sys_put(own st)
-r
-}
-/// Waits until some task sends on or closes a channel.
-fn sys_wait_activity()!async{
-var st=task.sys_state()
-let me=task.sys_me(st)
-st.next[me]=st.activity
-st.activity=me
-st.waiting[me]=true
-task.sys_note(6,0)
-task.sys_put(own st)
-task.sys_block()
-}
-fn sys_close(channel:Int){
-var st=task.sys_state()
-st.closed[channel]=true
-task.sys_note(4,channel*2)
-let sender=st.senders[channel]
-st.senders[channel]=-1
-st=task.sys_wake_tasks(own st,sender)
-task.sys_put(own task.sys_wake_all(own st,channel))
+cell.sys_put(own q)
+task.sys_note(4,c.id*2)
+task.sys_put(own task.sys_wake_any(own st))
 }
 // A task that yields, alone or beside others that keep the ready list from emptying, must not keep due timers and ready sockets
 // waiting: it looks at them without waiting, at most once a millisecond of real time. Under an installed clock and in the simulation,
@@ -3616,14 +3647,6 @@ st.ready=rest
 st.head=0
 st.passed=0
 st.round=0
-}
-for c in 0..st.receivers.len(){
-let first=st.receivers[c]
-let h=task.sys_unlink(mut st,first,id)
-st.receivers[c]=h
-let sfirst=st.senders[c]
-let sh=task.sys_unlink(mut st,sfirst,id)
-st.senders[c]=sh
 }
 for t in 0..st.joiners.len(){
 let first=st.joiners[t]
@@ -3989,7 +4012,7 @@ let ended=answers_err or task.sys_linger()
 var st=task.sys_state_raw()
 let bad=not answers_err and(task.sys_host_has(st,-1)or st.jobs.any(|j|j.0.load()==0 and j.1.load()==2))
 let runs=not answers_err and(not ended or task.sys_host_has(st,-3))
-if not st.active[0]and st.open.is_empty()and st.first.is_empty(){
+if not st.active[0]and st.open.is_empty()and st.channels==0{
 // No scheduler runs: the word only held the notes of the jobs.
 task.sys_put_word(0)
 }else{

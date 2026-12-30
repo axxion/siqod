@@ -693,12 +693,16 @@ fn gossiping_replicas_converge_and_a_join_that_loses_the_tie_rule_is_found() {
 /// the five races found natively (9.632: 1 to 4, 9.650: 5), and the two files before those fixes (`old`: before 9.632 and 9.650, `twohold`: before 9.650).
 fn race_mutations() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     let nodetach = ("t=task.sys_detach(own t,next)\nlet drop=t.drop[next]", "let drop=t.drop[next]");
-    let nosenders = ("let sfirst=st.senders[c]\nlet sh=task.sys_unlink(mut st,sfirst,id)\nst.senders[c]=sh\n", "");
+    // (A cancelled task stays in the line of a channel, and the next look knows it by `sys_waits`.)
+    let nosenders = (
+        "let v=q.take()\nif q.giver>=0{\n",
+        "let v=q.take()\nif q.giver>=0{\nst.next[q.giver]=task.sys_home(cell)\nst.waiting[q.giver]=true\n",
+    );
     let gap1 = ("t.result[next]=0\nif r>0{\ndrop(r,task.Turn.Step)", "t.result[next]=0\ntask.sys_put(own t)\nif r>0{\ndrop(r,task.Turn.Step)");
     let gap2 = ("release(result,task.Turn.Step)\n}\nt=task.sys_finish_cancelled(own t,next)", "release(result,task.Turn.Step)\n}\nt=task.sys_state()\nt=task.sys_finish_cancelled(own t,next)");
     let twohold = (
-        "if st.count[channel]+st.held[channel]<st.cap[channel]{\nst.held[channel]+=1\ntask.sys_put(own st)\nreturn true\n}",
-        "if st.count[channel]<st.cap[channel]{\ntask.sys_put(own st)\nreturn false\n}",
+        "if self.cap==0 or q.n<self.cap{\nq.put(own v)\n",
+        "if self.cap==0 or q.n<self.cap{\ncell.sys_put(own q)\ntask.sys_put(own st)\nst=task.sys_state()\nq=cell.sys_take_in_place(cell)\nq.put(own v)\n",
     );
     // The step that ends is no longer counted as running when its frame is released outside the scheduler: no false deadlock, only the shared cancel flag.
     let flag2 = ("release(result,task.Turn.Step)\n}\nt=task.sys_finish_cancelled(own t,next)", "release(result,task.Turn.Step)\n}\nt=task.sys_state()\nt.running-=1\nt=task.sys_finish_cancelled(own t,next)");
@@ -784,7 +788,8 @@ fn a_simulation_with_overlapping_steps_finds_the_races_native_threads_found() {
 }
 
 /// A wake that comes when the wait it was for is over (`task.sys_unpark` after the time of an `accept` ran out) ends no other wait of the task: a `sleep` lasts, and a task that waits
-/// in a list is made ready once. `std.task` without the rule fails each of the six tests on a seed.
+/// in a list is made ready once. `std.task` without the rule fails four of the tests on a seed; the two that wait at a channel pass, since a task that was woken wrongly looks again and
+/// is not in the line twice (`sys_waits`).
 #[test]
 fn a_wake_that_comes_too_late_ends_no_other_wait() {
     let run = |std: &str, extra: &[&str]| {
@@ -802,7 +807,7 @@ fn a_wake_that_comes_too_late_ends_no_other_wait() {
     let o = run(&old.to_string_lossy(), &["--sim-race", "--sim-runs", "300"]);
     let _ = std::fs::remove_dir_all(&old);
     assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
-    assert!(o.stdout.contains("1 passed, 6 failed"), "{}", o.stdout);
+    assert!(o.stdout.contains("3 passed, 4 failed"), "{}", o.stdout);
 }
 
 /// 9.664: a program that does not ask for `--sim-race` runs as before (the flag needs `--sim`), and the trace of a seed with it is another run, the same on every host.
