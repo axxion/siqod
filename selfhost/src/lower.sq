@@ -222,6 +222,9 @@ pub checks:List[Int]
 pub fs:Fs
 // Set when something the port does not handle yet was met.
 pub unsupported:Bool
+// The rules on a type that an instance broke (a SIMD vector inside a value, `Atomic` and `Buf` of what they cannot hold): every instance
+// is made here, however it is reached.
+pub refused:List[diag.Diag]
 // Where the first instance was asked for whose type is more than `polyrec.MAX_TYPE_LEVELS` deep (a generic function that calls itself with a larger type), else -1.
 pub too_deep_at:Int
 // The functions of the library that the lowering asked for by a name of its own and the program does not link (`miss`): each is a bug of the compiler, told as E0900.
@@ -397,7 +400,7 @@ Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),va
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{missing:[],ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],naked_item:-1,tests_itself:false,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),show_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],checks:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,too_deep_at:-1,many_name:"",inst_counts:Map.new(),no_simd:false,proved:Map.new(),built:Map.new(),invs:contracts.invariants_of(ck),os_windows:false,os_macos:false,os_linux:false,hosted:false,cover_all:false,prove_all:false,skip_tests:false,cell_points:false,check_ptr:false,noalloc_closures:[],skipped:[],pads:false,saw_defer:false,src:"",parts:[],nl:[],nl_done:false,cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
+Lw{missing:[],ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],naked_item:-1,tests_itself:false,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),show_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],checks:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,refused:[],too_deep_at:-1,many_name:"",inst_counts:Map.new(),no_simd:false,proved:Map.new(),built:Map.new(),invs:contracts.invariants_of(ck),os_windows:false,os_macos:false,os_linux:false,hosted:false,cover_all:false,prove_all:false,skip_tests:false,cell_points:false,check_ptr:false,noalloc_closures:[],skipped:[],pads:false,saw_defer:false,src:"",parts:[],nl:[],nl_done:false,cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
 }
 // Expressions nested in `e`, pre-order (`ast.walk`).
 fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
@@ -937,6 +940,37 @@ self.too_deep_at=self.fs.f.pos
 }
 true
 }
+fn judge_types(mut self,key:InstKey){
+if key.subst.is_empty(){
+return
+}
+let d=match self.decl(key.f){
+some(x)=>x
+none=>return
+}
+let item=match key.f{
+FItem(i)=>i
+FImpl(i,_)=>self.ck.cx.impls[i].item
+FTraitDefault(tr,_)=>match self.ck.cx.traits.get(tr){
+some(def)=>def.item.unwrap_or(-1)
+none=>-1
+}
+FExtern(_,_)=>-1
+}
+if item>=0 and ast.item_pkg(self.ck.cx.items[item])=="std"{
+return
+}
+match polyrec.judge_instance(self.ck,d.0.name.name,d.0,d.1,key.subst.map(|p|p.0),key.subst.map(|p|p.1)){
+some(found)=>{
+// At the generic function itself: what reaches it may be a line of the library (`contains` calling `eq`).
+let at=d.0.name.span.lo
+if not self.refused.any(|x|x.msg==found.1){
+self.refused.push(diag.error(found.0,at,at+1,found.1))
+}
+}
+none=>{}
+}
+}
 fn request(mut self,f:FnRef,subst:Map[Str,types.Ty])->Int{
 let key=InstKey{f:f,subst:sort_subst(subst)}
 let text=inst_key_text(key)
@@ -947,6 +981,7 @@ none=>{}
 let id=self.reserve("")
 let _p=self.instances.insert(text,id)
 let _q=self.inst_keys.insert(id,key)
+self.judge_types(key)
 // A function with integer parameters made too often, or with an argument out of range (8.7): `f[N + 1]` in `f[N]`.
 var numbered=false
 var broken=false
@@ -9449,12 +9484,13 @@ check_items_timed(user,src,stddir,prior,verify,timing.off(),stdlink.WHOLE)
 /// `LOWERED` for what makes code; `CHECKED` for a check, which links for the lowering all the same when the check itself lowers a part of the program).
 pub fn check_items_timed(user:List[ast.Item],src:Str,stddir:Str,prior:List[diag.Diag],verify:Bool,tm:timing.Timer,roots:Int)->Res[Checked,Str]!fs{
 // A program that did not parse has errors to tell already: no use in leaving the library out for it.
+let building=roots==stdlink.LOWERED
 let roots=if diag.has_errors(prior){stdlink.WHOLE}else if roots==stdlink.CHECKED and check_lowers(user,src){stdlink.LOWERED}else{roots}
-let c=check_items_with(user,src,stddir,prior,verify,tm,roots)?
+let c=check_items_with(user,src,stddir,prior,verify,tm,roots,building)?
 // A program with errors is checked again against the whole library: what the errors say (the near names of a missing one, the
 // methods a type has) is told from what the library holds, not from what the program reaches.
 if roots!=stdlink.WHOLE and diag.has_errors(c.found){
-return check_items_with(user,src,stddir,prior,verify,tm,stdlink.WHOLE)
+return check_items_with(user,src,stddir,prior,verify,tm,stdlink.WHOLE,building)
 }
 ok(c)
 }
@@ -9464,12 +9500,16 @@ fn check_lowers(user:List[ast.Item],src:Str)->Bool{
 if codetext.says(src,"noalloc")or cancelwarn.may(src)and cancelwarn.may(codetext.code_of(src)){
 return true
 }
+// `instance_refusals`: a program that says `Atomic`, `Buf` or a vector type, and has an `impl` to dispatch to.
+if src.contains("impl")and(src.contains("Atomic")or src.contains("Buf")or src.contains("x16")or src.contains("x4")or src.contains("x2")){
+return true
+}
 user.any(|i|match i.kind{
 Const(c)=>not plain_value(c.value)
 _=>false
 })
 }
-fn check_items_with(user:List[ast.Item],src:Str,stddir:Str,prior:List[diag.Diag],verify:Bool,tm:timing.Timer,roots:Int)->Res[Checked,Str]!fs{
+fn check_items_with(user:List[ast.Item],src:Str,stddir:Str,prior:List[diag.Diag],verify:Bool,tm:timing.Timer,roots:Int,building:Bool)->Res[Checked,Str]!fs{
 tm.lap(timing.LOAD)
 let linked=stdlink.link_shaken(user,src,stddir,roots)?
 let items=linked.items
@@ -9609,7 +9649,7 @@ for f in polyrec.check_instances(ck,items.len()){
 all.push(f)
 }
 // (a build says this itself, at the call that makes the instance)
-if roots!=stdlink.LOWERED{
+if not building{
 for f in polyrec.check_numbers(ck,items.len()){
 all.push(f)
 }
@@ -9642,6 +9682,13 @@ for f in skipped_defers(ck,src,bc.1){
 all.push(f)
 }
 tm.lap(timing.SKIPPED)
+}
+// The instances that only the lowering knows of (a build finds them as it makes them).
+if not building and roots!=stdlink.CHECKED and not all.any(|f|not f.warning)and polyrec.needs_instances(ck,items.len()){
+tm.count(timing.C_LOWERINGS,1)
+for f in instance_refusals(ck,src,bc.1){
+all.push(f)
+}
 }
 all=without_incomplete(all,items,src)
 // An unknown receiver (E0480) is often unknown only because of another error: that one is the report.
@@ -9918,6 +9965,13 @@ _=>diag.error("E0444",c.value.span.lo,c.value.span.hi,"constant `{c.name.name}` 
 }
 /// The program lowered and optimized as a build does it (all passes, `comptime` evaluated), and the proof of `noalloc.sq` over the functions that
 /// say `!noalloc`.
+fn instance_refusals(ck:typeck.Ck,src:Str,bounded:List[Int])->List[diag.Diag]{
+var lw=new_lw(ck)
+lw.src=src
+lw.noalloc_closures=bounded
+lw.lower_program()
+lw.refused
+}
 fn skipped_defers(ck:typeck.Ck,src:Str,bounded:List[Int])->List[diag.Diag]{
 var lw=new_lw(ck)
 lw.src=src
@@ -10163,6 +10217,12 @@ lw.lower_program()
 }
 let libs=extern_libs(c.items)
 tm.lap(timing.LOWER)
+if not lw.refused.is_empty(){
+for d in lw.refused{
+mine.push(d)
+}
+return err(diag.sorted(mine))
+}
 if not lw.missing.is_empty()and lw.too_deep_at<0{
 return err(missing_diags(lw.missing))
 }

@@ -457,6 +457,87 @@ calls:Map[Str,List[CallTo]]
 words:Map[Str,Bool]
 seen:Set[Str]
 }
+// A type written so that two types never read the same (a name may be the name of two).
+fn id_key(t:types.Ty)->Str{
+match t{
+TTuple(ts)=>"({ts.map(|x|id_key(x)).join(",")})"
+TAdt(a,ts)=>"a{a}[{ts.map(|x|id_key(x)).join(",")}]"
+TBuiltin(b,ts)=>"{types.builtin_name(b)}[{ts.map(|x|id_key(x)).join(",")}]"
+TFn(ps,r,effs)=>"|{ps.map(|x|id_key(x)).join(",")}|{id_key(r)}!{effs.join("!")}"
+TInt(i)=>types.int_name(i)
+TFloat(f)=>match f{
+F32=>"f32"
+F64=>"f64"
+}
+TConst(n)=>"k{n}"
+TParam(n)=>"p{n}"
+TDyn(n)=>"d{n}"
+TBool=>"bool"
+TChar=>"char"
+TStr=>"str"
+TBytes=>"bytes"
+TUnit=>"unit"
+TNever=>"never"
+TVar(v)=>"v{v}"
+TError=>"error"
+}
+}
+/// Whether instances of the program's generic code may be made where no call by name shows them (through a bound of a trait, `dyn`, an
+/// operator): the check then asks the lowering, which makes them all.
+pub fn needs_instances(ck:typeck.Ck,nuser:Int)->Bool{
+// The spans of the program's own code, and whether each is generic.
+var own_code:List[(Int,Int,Bool)]=[]
+var dispatch=false
+for i in 0..nuser{
+if ast.item_pkg(ck.cx.items[i])=="std"{
+continue
+}
+let at=ck.cx.items[i].span
+var generic=false
+match ck.cx.items[i].kind{
+Fn(f)=>generic=not f.generics.is_empty()
+Impl(im)=>{
+dispatch=true
+generic=not im.generics.is_empty()or im.items.any(|it|match it.kind{
+Fn(f)=>not f.generics.is_empty()
+_=>false
+})
+}
+Trait(t)=>{
+dispatch=true
+generic=t.items.any(|it|match it.kind{
+Fn(f)=>f.body.is_some()
+_=>false
+})
+}
+_=>{}
+}
+own_code.push((at.lo,at.hi,generic))
+}
+if not dispatch or not own_code.any(|c|c.2){
+return false
+}
+// A vector anywhere in the program's code may be what a generic function is given; `Atomic[T]` and `Buf[T]` count only where generic
+// code of the program holds one.
+for k in ck.expr_types.keys(){
+let t=ck.expr_types.get(k).unwrap_or(types.Ty.TError)
+let vector=has_vector(t)
+if not vector and not open_word(t){
+continue
+}
+let lo=k/4294967296
+if own_code.any(|c|lo>=c.0 and lo<c.1 and(vector or c.2)){
+return true
+}
+}
+false
+}
+/// The first rule on a type that the function broke when it is made with the types `subst`.
+pub fn judge_instance(ck:typeck.Ck,name:Str,decl:ast.FnDecl,sig:tyctx.FnSig,names:List[Str],tys:List[types.Ty])->Opt[(Str,Str)]{
+let w=Inst{ck:ck,gens:Map.new(),calls:Map.new(),words:Map.new(),seen:Set.new()}
+let found=w.judge(Gen{name:name,decl:decl,sig:some(sig)},names,tys)?
+some((found.0,"`{name}[{tys.map(|t|ck.cx.show(t)).join(", ")}]`: {found.1}"))
+}
 fn has_vector(t:types.Ty)->Bool{
 types.vector_lane(t).is_some()or types.nests_vector(t)
 }
@@ -599,7 +680,7 @@ names.push(p.0)
 given.push(t)
 shown.push(ck.cx.show(t))
 }
-let key="{c.to}[{shown.join(", ")}]"
+let key="{c.to}[{given.map(|t|id_key(t)).join(", ")}]"
 if w.seen.contains(key){
 continue
 }
@@ -748,7 +829,7 @@ if not vector and not(concrete and self.needs_words(c.to,g)){
 return none
 }
 let label="{g.name}[{shown.join(", ")}]"
-let key="{c.to} {label}"
+let key="{c.to} {given.map(|t|id_key(t)).join(", ")}"
 // (the limits of the instances themselves are E0114)
 if path.len()>64 or self.seen.len()>MAX_INSTANCES or self.seen.contains(key){
 return none

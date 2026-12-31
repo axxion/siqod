@@ -980,3 +980,36 @@ fn functions_inside_values_and_exits_are_held_to_the_bound() {
         assert!(got.iter().any(|c| ["E0512", "E0513", "E0514"].contains(&c.as_str())), "{what}: refusal expected, got {got:?}");
     }
 }
+
+/// Two paths of fields are two places: an index proved below the length of one is not proved for the other. (`an` and `c0` had
+/// the same number when a path was known by a hash of its text.)
+#[test]
+fn a_field_of_one_name_proves_nothing_of_another() {
+    for (a, b) in [("an", "c0"), ("an", "zz")] {
+        let read = format!("struct S {{ {a}: Buf[Int], {b}: Buf[Int] }}\nfn h(s: S) -> Int !nopanic {{\n    var t = 0\n    for i in 0..s.{a}.len() {{ t = t.wrap_add(s.{b}[i]) }}\n    t\n}}\nfn main() {{}}\n");
+        assert!(codes(&read).iter().any(|c| c == "E0512"), "read of `{b}` under the length of `{a}`: {:?}", codes(&read));
+        let write = format!("struct S {{ {a}: Buf[Int], {b}: Buf[Int] }}\nfn h(s: mut S, v: Int) !nopanic {{\n    for i in 0..s.{a}.len() {{ s.{b}[i] = v }}\n}}\nfn main() {{}}\n");
+        assert!(codes(&write).iter().any(|c| c == "E0512"), "write of `{b}` under the length of `{a}`: {:?}", codes(&write));
+    }
+}
+
+/// A function written into a `let` is charged, where the variable is passed on, with what was proved where it was written.
+#[test]
+fn a_proved_closure_kept_in_a_variable_is_accepted() {
+    let head = "fn tup[e](p: (|Int| -> Int !e, Int)) -> Int !e {\n    let (f, x) = p\n    f(x)\n}\n";
+    let index = "fn h(b: Buf[Int], i: Int) -> Int !nopanic {\n    if i >= 0 and i < b.len() {\n        let p = (|_x: Int| b[i], 1)\n        return tup(p)\n    }\n    0\n}\nfn main() {}\n";
+    let divide = "fn h(d: Int) -> Int !nopanic {\n    if d != 0 and d != -1 {\n        let p = (|x: Int| x / d, 1)\n        return tup(p)\n    }\n    0\n}\nfn main() {}\n";
+    let unproved = "fn h(d: Int) -> Int !nopanic {\n    let p = (|x: Int| x / d, 1)\n    tup(p)\n}\nfn main() {}\n";
+    assert_eq!(codes(&format!("{head}{index}")), Vec::<String>::new(), "index proved where the closure is written");
+    assert_eq!(codes(&format!("{head}{divide}")), Vec::<String>::new(), "divisor proved where the closure is written");
+    assert!(codes(&format!("{head}{unproved}")).iter().any(|c| c == "E0512"), "nothing proves the divisor");
+    // The divisor changes before or after the closure is written, or the test comes after it: nothing is proved.
+    for body in [
+        "var d = z\n    if d != 0 and d != -1 {\n        d = 0\n        let p = (|x: Int| x / d, 1)\n        return tup(p)\n    }",
+        "var d = z\n    if d != 0 and d != -1 {\n        let p = (|x: Int| x / d, 1)\n        d = 0\n        return tup(p)\n    }",
+        "let d = z\n    let p = (|x: Int| x / d, 1)\n    if d != 0 and d != -1 {\n        return tup(p)\n    }",
+    ] {
+        let src = format!("{head}fn h(z: Int) -> Int !nopanic {{\n    {body}\n    0\n}}\nfn main() {{}}\n");
+        assert!(codes(&src).iter().any(|c| c == "E0512"), "{body}: {:?}", codes(&src));
+    }
+}
