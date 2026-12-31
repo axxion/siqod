@@ -213,11 +213,18 @@ fn posix_run(program:Str,args:List[Str])->Res[Int,Str]!proc{
 if args.any(|a|a.contains("\0")){
 return err("an argument holds a NUL")
 }
+// The search of `posix_start` and not that of `execvp`, which takes an empty entry of `PATH` as the working directory. (Without a `PATH` the
+// directories are those `execvp` would take.)
+let found=proc.posix_find(program,proc.posix_path("/bin:/usr/bin"))
+if found==""{
+return err("cannot start `{program}`: not found or not executable")
+}
 unsafe{
 // argv: the program, the arguments, NULL; every string a C copy.
 let argv:Ptr[Ptr[U8]]=Ptr.alloc(args.len()+2)
-let file=program.to_c()
-argv.write(file)
+// (a name with a `/`: `execvp` does not search for it)
+let file=found.to_c()
+argv.write(program.to_c())
 for i in 0..args.len(){
 argv.offset(i+1).write(args[i].to_c())
 }
@@ -273,6 +280,7 @@ for i in 0..args.len()+1{
 argv.offset(i).read().free()
 }
 argv.free()
+file.free()
 result
 }
 }
@@ -838,17 +846,29 @@ fn prq_poll(fds:Ptr[I32],n:U64,ms:I32)->I32
 @symbol("open")
 fn prq_open(path:Ptr[U8],flags:I32,...)->I32
 }
-// The first `dir/program` of `path` that can be run, or "" (empty directories are skipped: no search of the working directory).
+// `PATH` of this program, or `unset` where there is none.
+fn posix_path(unset:Str)->Str{
+unsafe{
+let pn="PATH".to_c()
+let p=prq_getenv(pn)
+pn.free()
+// (the bytes as they are: a directory of the PATH need not have a UTF-8 name)
+if p.is_null(){unset}else{Bytes.from_c(p).text_unchecked()}
+}
+}
+// The first `dir/program` of `path` that can be run, or "". Only an absolute directory is searched: an empty or a relative one would be a search of
+// the working directory.
 fn posix_find(program:Str,path:Str)->Str{
 if program.contains("/"){
 return if proc.can_exec(program){program}else{""}
 }
 for dir in path.split(":"){
-if dir==""{
+if not dir.starts_with("/"){
 continue
 }
 let cand="{dir}/{program}"
-if proc.can_exec(cand){
+// (a directory may be "executable" too: only it can be entered as `cand/`)
+if proc.can_exec(cand)and not proc.can_exec("{cand}/"){
 return cand
 }
 }
@@ -1057,15 +1077,7 @@ unsafe{
 // Where the program is: in the `PATH` of this program (a `PATH` set for the child is not used: the grant of a dependency names
 // the program, and what it finds must not depend on what the dependency sets). A relative path is made absolute now, for the
 // child changes its directory before it starts the program.
-var path=""
-let pn="PATH".to_c()
-let p=prq_getenv(pn)
-pn.free()
-if not p.is_null(){
-// (the bytes as they are: a directory of the PATH need not have a UTF-8 name)
-path=Bytes.from_c(p).text_unchecked()
-}
-var found=proc.posix_find(c.program,path)
+var found=proc.posix_find(c.program,proc.posix_path(""))
 if found!="" and not found.starts_with("/"){
 let cwd:Ptr[U8]=Ptr.alloc(4096)
 if not prq_getcwd(cwd,4096.to[U64]()).is_null(){
@@ -1494,7 +1506,8 @@ let var_name="PATH".to_utf16_c()
 let path:Ptr[U16]=Ptr.alloc(32768)
 let n=prw_getenv(var_name,path,32768).to[Int]()
 var_name.free()
-if n>0 and n<32768{
+// (no list, or an empty one, would be the search of the system, which the list kept here must never become)
+if n>0 and n<32768 and proc.win_path_keep(path,n)>0{
 found=prw_search(path,name,dll,32768,found_buf,Ptr.from_addr(0)).to[Int]()
 }
 path.free()
@@ -1508,6 +1521,41 @@ full=Str.from_utf16_c(found_buf)
 found_buf.free()
 full
 }
+}
+// Keeps, in place, the directories of the `;`-separated list `path` (`n` units, then a NUL) that are not found by way of the working directory:
+// `X:\..`, and what starts with a separator (`\\host\share`, `\dir`). Windows takes an empty entry, and a relative one, as the working
+// directory. The length that is left.
+fn win_path_keep(path:Ptr[U16],n:Int)->Int{
+unsafe{
+var out=0
+var start=0
+for i in 0..n+1{
+if i<n and path.offset(i).read().to[Int]()!=59{
+continue
+}
+let len=i-start
+var full=len>0 and proc.win_sep(path.offset(start).read().to[Int]())
+if len>=3{
+full=full or(path.offset(start+1).read().to[Int]()==58 and proc.win_sep(path.offset(start+2).read().to[Int]()))
+}
+if full{
+if out>0{
+path.offset(out).write(59.to[U16]())
+out+=1
+}
+for k in start..i{
+path.offset(out).write(path.offset(k).read())
+out+=1
+}
+}
+start=i+1
+}
+path.offset(out).write(0.to[U16]())
+out
+}
+}
+fn win_sep(u:Int)->Bool{
+u==47 or u==92
 }
 // The environment block of a program that does not take this program's as it is: `name=value` entries, sorted, each ending in
 // a NUL, then one more NUL. Null when it does.

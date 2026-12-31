@@ -462,15 +462,12 @@ fs.fill_temp(f,tmp,data,want)?
 made=true
 }
 err(e)=>{
-match e{
-Exists(_)=>{}
-_=>{
+if not fs.name_taken(tmp,e){
 if not fs.no_handles(e){
 return err(e)
 }
 handles=false
 tries-=1
-}
 }
 }
 }
@@ -632,16 +629,39 @@ i-=1
 }
 0
 }
+// Whether the exclusive create of a temporary name failed because the name is taken (a file, a directory or a link is there), so that the next
+// name is to be tried: the one rule of `temp_file` and `write_atomic`. (Windows and the memory file system call a directory "is a directory".)
+fn name_taken(name:Str,e:fs.Err)->Bool!fs{
+match e{
+Exists(_)=>true
+_=>e.kind()==fs.Kind.IsDir or match fs.is_link(name){
+ok(l)=>l
+err(_)=>false
+}
+}
+}
 // `write_atomic` in a memory file system: a name of its own for each call (a counter of the memory file system, so that tasks writing one path never share
-// a temporary file), the mode of the file it replaces (or 0644), and the rename is the memory's.
+// a temporary file) that nothing has yet (100 tries), the mode of the file it replaces (or 0644), and the rename is the memory's.
 fn write_atomic_memory(path:Str,data:Bytes)->Res[(),fs.Err]!fs{
+let at=fs.name_start(path)
+let dir=path.byte_slice(0,at)
+let base=path.byte_slice(at,path.byte_len())
 var m=fs.taken()
+var tmp=""
+var tries=0
+var made=false
+while not made and tries<100{
 m.seq+=1
-let n=m.seq
+tmp="{dir}.{base}.{m.seq}.tmp"
+let name=fs.plain(tmp)
+made=not(m.files.contains(name)or m.has_dir(name))
+tries+=1
+}
 let want=m.modes.get_or(fs.plain(path),420)
 fs.put(own m)
-let at=fs.name_start(path)
-let tmp="{path.byte_slice(0,at)}.{path.byte_slice(at,path.byte_len())}.{n}.tmp"
+if not made{
+return err(fs.Err.Other(path,"no unused temporary name beside it after 100 tries"))
+}
 match fs.write_bytes(tmp,data){
 ok(_)=>{}
 err(e)=>{
@@ -707,7 +727,14 @@ return "/tmp"
 }
 var dir=""
 if Int.os_windows(){
-dir=env.get("TEMP").unwrap_or(env.get("TMP").unwrap_or("C:/Windows/Temp"))
+// (an empty `TEMP` or `TMP` is no directory)
+dir=env.get("TEMP").unwrap_or("")
+if dir==""{
+dir=env.get("TMP").unwrap_or("")
+}
+if dir==""{
+dir="C:/Windows/Temp"
+}
 }else{
 dir=env.get("TMPDIR").unwrap_or("/tmp")
 }
@@ -745,9 +772,8 @@ tries+=1
 let o=fs.OpenOptions{read:true,write:true,append:false,create:false,truncate:false,create_new:true,private:true}
 match fs.open_with(name,o){
 ok(f)=>return ok(fs.TempFile{file:f,path:name})
-err(e)=>match e{
-Exists(_)=>{}
-_=>return err(e)
+err(e)=>if not fs.name_taken(name,e){
+return err(e)
 }
 }
 }
@@ -771,7 +797,12 @@ ok(true)=>continue
 _=>{}
 }
 }
-fs.create_dir(name)?
+match fs.create_dir(name){
+ok(_)=>{}
+// a file took the name since the look at it
+err(fs.Err.Exists(_))=>continue
+err(e)=>return err(e)
+}
 if fs.sys_fake()==0{
 match fs.is_link(name){
 ok(true)=>continue
@@ -795,14 +826,18 @@ err(fs.Err.Other(root,"no unused temporary name after 100 tries"))
 pub fn write_text_atomic(path:Str,text:Str)->Res[(),fs.Err]!fs{
 fs.write_atomic(path,text.to_bytes())
 }
-/// Copies a file (a directory is not copied); `to` is replaced.
+/// Copies a file (a directory is not copied); `to` is replaced. A file copied onto itself, under any spelling of its name (the case of the
+/// letters, a junction, a link), stays as it was. A copy that fails leaves `to` partly written.
 pub fn copy(from:Str,to:Str)->Res[(),fs.Err]!fs{
 if fs.sys_fake()!=0{
 let data=fs.read_bytes(from)?
+if fs.plain(from)==fs.plain(to){
+return ok(())
+}
 return fs.write_bytes(to,data)
 }
 // A file system with handles copies in pieces of 1 MiB: a file of any size takes that much memory.
-if fs.plain(from)==fs.plain(to){
+if from==to{
 let _there=fs.metadata(from)?
 return ok(())
 }
@@ -817,7 +852,10 @@ return fs.write_bytes(to,data)
 return err(e)
 }
 }
-let dst=match fs.create(to){
+// `to` is not emptied at the open: it may be `from` under another name, and nothing tells that on every system. The bytes are written over
+// it, each where it was read, and what is left beyond them is cut off at the end.
+let keep=fs.OpenOptions{read:false,write:true,append:false,create:true,truncate:false,create_new:false,private:false}
+let dst=match fs.open_with(to,keep){
 ok(f)=>f
 err(e)=>{
 let _c=src.close()
@@ -845,6 +883,20 @@ err(e)=>{
 failure=some(e)
 break
 }
+}
+}
+if failure.is_none(){
+match dst.len(){
+ok(size)=>{
+if size>at{
+match dst.set_len(at){
+ok(_)=>{}
+err(e)=>failure=some(e)
+}
+}
+}
+// (a device has no length and nothing to cut off)
+err(_)=>{}
 }
 }
 let _a=src.close()
@@ -941,8 +993,9 @@ fs.done(done,path)
 /// Whether `path` itself is a symbolic link, or on Windows a junction: the last name is looked at and not followed (`metadata`,
 /// `exists` and `read_bytes` follow it), so a link to a missing file is a link. A name before the last one that is a link is
 /// followed, as for every call: test each prefix of a path to know that no part of it is one. Other reparse points of
-/// Windows (a cloud file) are not links. `NotFound` for a path that is not there. In a memory file system (`fs.memory()`)
-/// nothing is a link; the interpreter does not tell (`Other`, system error 38).
+/// Windows (a cloud file) are not links. `NotFound` for a path that is not there. A `/` at the end does not make the link
+/// followed: `link/` is a link, and a name that is not one must then be a directory. In a memory file system (`fs.memory()`)
+/// nothing is a link.
 pub fn is_link(path:Str)->Res[Bool,fs.Err]!fs{
 if fs.has_nul(path){
 return err(fs.nul_name(path))
@@ -954,11 +1007,61 @@ let there=m.files.contains(name)or m.has_dir(name)
 fs.put(own m)
 return if there{ok(false)}else{err(fs.absent(path))}
 }
-let linked=fs.sys_stat(path,2)
-if linked<0{
+var name=path
+while name.byte_len()>1 and fs.is_sep(name.byte_at(name.byte_len()-1)){
+name=name.byte_slice(0,name.byte_len()-1)
+}
+// Windows: the call that looks at a link takes `*`, `?` and their like as a pattern and would answer for another name.
+if Int.os_windows(){
+if fs.is_pattern(name){
+let no=fs.sys_stat(path,0)
+return err(fs.failure(if no<0{-no}else{1123},path))
+}
+}
+let linked=fs.sys_stat(name,2)
+if linked==1{
+return ok(true)
+}
+// The call knows no root (`C:/`, a share): a root is there or not, and is no link.
+if linked<0 and not fs.is_root(name){
 return err(fs.failure(-linked,path))
 }
-ok(linked==1)
+if linked<0 or name!=path{
+let there=fs.sys_stat(path,0)
+if there<0{
+return err(fs.failure(-there,path))
+}
+}
+ok(false)
+}
+fn is_sep(b:Int)->Bool{
+if Int.os_windows(){
+if b==92{
+return true
+}
+}
+b==47
+}
+// Whether the last name of `path` holds a character that Windows reads as a pattern (`* ? < > "`).
+fn is_pattern(path:Str)->Bool{
+for i in fs.name_start(path)..path.byte_len(){
+let b=path.byte_at(i)
+if b==42 or b==63 or b==60 or b==62 or b==34{
+return true
+}
+}
+false
+}
+// Whether `name` (without separators at its end) is a root: `/`, and on Windows `\`, `C:` or a share `//host/share`.
+fn is_root(name:Str)->Bool{
+if name=="/"{
+return true
+}
+if Int.os_windows(){
+let n=name.replace("\\","/")
+return n=="/"or n.ends_with(":")or(n.starts_with("//")and n.byte_slice(2,n.byte_len()).split("/").len()<=2)
+}
+false
 }
 /// Removes a directory and everything in it. A link to a directory is followed, so its target's files go too: do not
 /// call it on a tree you did not make.
