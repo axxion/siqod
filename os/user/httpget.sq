@@ -331,6 +331,9 @@ if pos>=end or pos+1>=end{
 return err("der:eof")
 }
 let tag=b.byte_at(pos)
+if(tag&31)==31{
+return err("der:tag")
+}
 let l0=b.byte_at(pos+1)
 var vs=pos+2
 var vl=0
@@ -347,6 +350,9 @@ vl=(vl<<8)|b.byte_at(pos+2+i)
 i+=1
 }
 vs=pos+2+nb
+if b.byte_at(pos+2)==0 or vl<128{
+return err("der:len")
+}
 }
 if vs+vl>end{
 return err("der:bounds")
@@ -476,7 +482,336 @@ pos=rdn.next
 }
 ""
 }
+// ---- Strict DER of a certificate (X.690, RFC 5280): the whole of it is read before any part is used ----
+// The element at `pos` of tag `tag`, which ends at `end` exactly.
+fn der_only(b:Bytes,pos:Int,end:Int,tag:Int)->Res[DerEl,Str]{
+let el=der_read(b,pos,end)?
+if el.tag!=tag or el.next!=end{
+return err("x509:der")
+}
+ok(el)
+}
+// An INTEGER that is not empty and has no byte at the front that says nothing.
+fn x509_int(b:Bytes,el:DerEl)->Bool{
+if el.tag!=0x02 or el.vlen==0{
+return false
+}
+if el.vlen==1{
+return true
+}
+let a=b.byte_at(el.vstart)
+let c=b.byte_at(el.vstart+1)
+not((a==0 and c<128)or(a==255 and c>=128))
+}
+fn x509_oid(b:Bytes,el:DerEl)->Bool{
+if el.tag!=0x06 or el.vlen==0 or b.byte_at(el.next-1)>=128{
+return false
+}
+var first=true
+var k=el.vstart
+while k<el.next{
+if first and b.byte_at(k)==128{
+return false
+}
+first=b.byte_at(k)<128
+k+=1
+}
+true
+}
+// Elements one after another from `pos` to `end`, the contents of the constructed ones too.
+fn x509_all(b:Bytes,pos:Int,end:Int,depth:Int)->Res[(),Str]{
+var p=pos
+while p<end{
+let el=der_read(b,p,end)?
+if(el.tag&32)!=0{
+if depth<=0{
+return err("x509:depth")
+}
+x509_all(b,el.vstart,el.next,depth-1)?
+}
+p=el.next
+}
+ok(())
+}
+// SEQUENCE contents that are an OBJECT IDENTIFIER and one value.
+fn x509_pair(b:Bytes,pos:Int,end:Int)->Res[(),Str]{
+let o=der_read(b,pos,end)?
+if not x509_oid(b,o){
+return err("x509:oid")
+}
+let v=der_read(b,o.next,end)?
+if v.next!=end{
+return err("x509:der")
+}
+if(v.tag&32)!=0{
+x509_all(b,v.vstart,v.next,8)?
+}
+ok(())
+}
+// A Name: SETs, none empty, of attributes.
+fn x509_name(b:Bytes,el:DerEl)->Res[(),Str]{
+if el.tag!=0x30{
+return err("x509:name")
+}
+var p=el.vstart
+while p<el.next{
+let set=der_read(b,p,el.next)?
+if set.tag!=0x31 or set.vlen==0{
+return err("x509:name")
+}
+var q=set.vstart
+while q<set.next{
+let atv=der_read(b,q,set.next)?
+if atv.tag!=0x30{
+return err("x509:name")
+}
+x509_pair(b,atv.vstart,atv.next)?
+q=atv.next
+}
+p=set.next
+}
+ok(())
+}
+fn x509_general_name(b:Bytes,g:DerEl)->Res[(),Str]{
+if g.tag==0x81 or g.tag==0x82 or g.tag==0x86{
+var k=g.vstart
+while k<g.next{
+if b.byte_at(k)>=128{
+return err("x509:san")
+}
+k+=1
+}
+}else if g.tag==0x87{
+if g.vlen!=4 and g.vlen!=16{
+return err("x509:san")
+}
+}else if g.tag==0x88{
+let o=DerEl{tag:0x06,vstart:g.vstart,vlen:g.vlen,next:g.next}
+if not x509_oid(b,o){
+return err("x509:san")
+}
+}else if g.tag==0xA4{
+x509_name(b,der_only(b,g.vstart,g.next,0x30)?)?
+}else if g.tag==0xA0{
+let o=der_read(b,g.vstart,g.next)?
+if not x509_oid(b,o){
+return err("x509:san")
+}
+let v=der_only(b,o.next,g.next,0xA0)?
+let inner=der_read(b,v.vstart,v.next)?
+if inner.next!=v.next{
+return err("x509:san")
+}
+x509_all(b,v.vstart,v.next,8)?
+}else if g.tag==0xA3 or g.tag==0xA5{
+x509_all(b,g.vstart,g.next,8)?
+}else{
+return err("x509:san")
+}
+ok(())
+}
+// The value of an extension, `v` the OCTET STRING: the four this code reads are read whole, and another one must not be critical.
+fn x509_value(b:Bytes,oid:Bytes,v:DerEl,critical:Bool)->Res[(),Str]{
+if bytes_eq(oid,oid_basic_constraints()){
+let s=der_only(b,v.vstart,v.next,0x30)?
+var p=s.vstart
+if p<s.next and b.byte_at(p)==0x01{
+let f=der_read(b,p,s.next)?
+if f.vlen!=1 or(b.byte_at(f.vstart)!=0 and b.byte_at(f.vstart)!=255){
+return err("x509:basic")
+}
+p=f.next
+}
+if p<s.next and b.byte_at(p)==0x02{
+let n=der_read(b,p,s.next)?
+if not x509_int(b,n)or b.byte_at(n.vstart)>=128{
+return err("x509:pathlen")
+}
+p=n.next
+}
+if p!=s.next{
+return err("x509:basic")
+}
+}else if bytes_eq(oid,oid_key_usage()){
+let s=der_only(b,v.vstart,v.next,0x03)?
+if s.vlen==0{
+return err("x509:keyusage")
+}
+let unused=b.byte_at(s.vstart)
+if unused>7 or(s.vlen==1 and unused!=0)or(s.vlen>1 and(b.byte_at(s.next-1)&((1<<unused)-1))!=0){
+return err("x509:keyusage")
+}
+}else if bytes_eq(oid,oid_ext_key_usage()){
+let s=der_only(b,v.vstart,v.next,0x30)?
+if s.vlen==0{
+return err("x509:eku")
+}
+var p=s.vstart
+while p<s.next{
+let o=der_read(b,p,s.next)?
+if not x509_oid(b,o){
+return err("x509:eku")
+}
+p=o.next
+}
+}else if bytes_eq(oid,oid_san()){
+let s=der_only(b,v.vstart,v.next,0x30)?
+if s.vlen==0{
+return err("x509:san")
+}
+var p=s.vstart
+while p<s.next{
+let g=der_read(b,p,s.next)?
+x509_general_name(b,g)?
+p=g.next
+}
+}else if critical{
+return err("x509:critical")
+}
+ok(())
+}
+fn x509_extensions(b:Bytes,pos:Int,end:Int)->Res[(),Str]{
+let list=der_only(b,pos,end,0x30)?
+if list.vlen==0{
+return err("x509:ext")
+}
+var seen:List[Bytes]=[]
+var p=list.vstart
+while p<list.next{
+let ext=der_read(b,p,list.next)?
+if ext.tag!=0x30{
+return err("x509:ext")
+}
+let o=der_read(b,ext.vstart,ext.next)?
+if not x509_oid(b,o){
+return err("x509:ext")
+}
+let oid=bytes_slice(b,o.vstart,o.vlen)
+for s in seen{
+if bytes_eq(s,oid){
+return err("x509:ext twice")
+}
+}
+seen.push(oid)
+var v=der_read(b,o.next,ext.next)?
+var critical=false
+if v.tag==0x01{
+if v.vlen!=1 or(b.byte_at(v.vstart)!=0 and b.byte_at(v.vstart)!=255){
+return err("x509:critical flag")
+}
+critical=b.byte_at(v.vstart)!=0
+v=der_read(b,v.next,ext.next)?
+}
+if v.tag!=0x04 or v.next!=ext.next{
+return err("x509:ext")
+}
+x509_value(b,oid,v,critical)?
+p=ext.next
+}
+ok(())
+}
+fn x509_alg(b:Bytes,el:DerEl)->Res[(),Str]{
+if el.tag!=0x30{
+return err("x509:alg")
+}
+let o=der_read(b,el.vstart,el.next)?
+if not x509_oid(b,o){
+return err("x509:alg")
+}
+if o.next<el.next{
+let params=der_read(b,o.next,el.next)?
+if params.next!=el.next{
+return err("x509:alg")
+}
+}
+ok(())
+}
+fn x509_strict(der:Bytes)->Res[(),Str]{
+let root=der_only(der,0,der.len(),0x30)?
+let tbs=der_read(der,root.vstart,root.next)?
+if tbs.tag!=0x30{
+return err("x509:tbs")
+}
+let alg=der_read(der,tbs.next,root.next)?
+x509_alg(der,alg)?
+let sig=der_only(der,alg.next,root.next,0x03)?
+if sig.vlen<2 or der.byte_at(sig.vstart)!=0{
+return err("x509:sigbits")
+}
+var pos=tbs.vstart
+var version=0
+let first=der_read(der,pos,tbs.next)?
+if first.tag==0xA0{
+let n=der_only(der,first.vstart,first.next,0x02)?
+if n.vlen!=1 or der.byte_at(n.vstart)>2{
+return err("x509:version")
+}
+version=der.byte_at(n.vstart)
+pos=first.next
+}
+let serial=der_read(der,pos,tbs.next)?
+if not x509_int(der,serial){
+return err("x509:serial")
+}
+let inner=der_read(der,serial.next,tbs.next)?
+if not bytes_eq(bytes_slice(der,serial.next,inner.next-serial.next),bytes_slice(der,tbs.next,alg.next-tbs.next)){
+return err("x509:alg differs")
+}
+let issuer=der_read(der,inner.next,tbs.next)?
+x509_name(der,issuer)?
+let validity=der_read(der,issuer.next,tbs.next)?
+if validity.tag!=0x30{
+return err("x509:validity")
+}
+let from=der_read(der,validity.vstart,validity.next)?
+let to=der_read(der,from.next,validity.next)?
+if to.next!=validity.next{
+return err("x509:validity")
+}
+let subject=der_read(der,validity.next,tbs.next)?
+x509_name(der,subject)?
+let spki=der_read(der,subject.next,tbs.next)?
+if spki.tag!=0x30{
+return err("x509:key")
+}
+let pk_alg=der_read(der,spki.vstart,spki.next)?
+x509_alg(der,pk_alg)?
+let bits=der_only(der,pk_alg.next,spki.next,0x03)?
+if bits.vlen<2 or der.byte_at(bits.vstart)!=0{
+return err("x509:pkbits")
+}
+let kind=der_read(der,pk_alg.vstart,pk_alg.next)?
+if bytes_eq(bytes_slice(der,kind.vstart,kind.vlen),oid_rsa()){
+let rs=der_only(der,bits.vstart+1,bits.next,0x30)?
+let n=der_read(der,rs.vstart,rs.next)?
+let e=der_only(der,n.next,rs.next,0x02)?
+if not x509_int(der,n)or not x509_int(der,e)or der.byte_at(n.vstart)>=128 or der.byte_at(e.vstart)>=128{
+return err("x509:rsa")
+}
+}
+// issuerUniqueID [1], subjectUniqueID [2] and extensions [3], each once, in this order.
+var p=spki.next
+var last=0
+while p<tbs.next{
+let f=der_read(der,p,tbs.next)?
+if f.tag<=last or(f.tag!=0x81 and f.tag!=0x82 and f.tag!=0xA3){
+return err("x509:field")
+}
+last=f.tag
+if f.tag==0xA3{
+if version!=2{
+return err("x509:version")
+}
+x509_extensions(der,f.vstart,f.next)?
+}else if version==0 or f.vlen==0 or der.byte_at(f.vstart)>7{
+return err("x509:field")
+}
+p=f.next
+}
+ok(())
+}
 fn parse_x509(der:Bytes)->Res[CertInfo,Str]{
+x509_strict(der)?
 let root=der_read(der,0,der.len())?
 if root.tag!=0x30{
 return err("x509:seq")
@@ -1199,6 +1534,11 @@ let _=ipc_call(89,2,0)
 return err("tls_exp_cert")
 }
 let cl=body.byte_at(0)
+// A server's Certificate has an empty certificate_request_context (RFC 8446 4.4.2).
+if cl!=0{
+let _=ipc_call(89,2,0)
+return err("tls_cert_context")
+}
 var pos=1+cl
 if pos+3>body.len(){
 let _=ipc_call(89,2,0)
@@ -1207,7 +1547,7 @@ return err("tls_cert_len")
 let llen=(body.byte_at(pos)<<16)|(body.byte_at(pos+1)<<8)|body.byte_at(pos+2)
 pos+=3
 let lend=pos+llen
-if lend>body.len(){
+if lend!=body.len(){
 let _=ipc_call(89,2,0)
 return err("tls_cert_ovf")
 }
@@ -1215,7 +1555,7 @@ var ders:List[Bytes]=[]
 while pos+3<=lend{
 let dlen=(body.byte_at(pos)<<16)|(body.byte_at(pos+1)<<8)|body.byte_at(pos+2)
 pos+=3
-if pos+dlen+2>lend{
+if dlen==0 or pos+dlen+2>lend{
 let _=ipc_call(89,2,0)
 return err("tls_cert_entry")
 }
@@ -1223,6 +1563,10 @@ ders.push(bytes_slice(body,pos,dlen))
 pos+=dlen
 let exl=body.u16_be(pos).unwrap()
 pos+=2+exl
+}
+if pos!=lend{
+let _=ipc_call(89,2,0)
+return err("tls_cert_entry")
 }
 match verify_chain(ders,roots,verify_host,now,insecure_time){
 ok(lc)=>leaf_opt=some(lc)
@@ -1674,4 +2018,23 @@ s
 }
 test"T12-02: a root with a pathLenConstraint of 0 allows no intermediate, of 1 allows one, and both copies give the same verdicts"{
 assert verdict_table()==VERDICT_TABLE
+}
+test"a certificate is read strictly: critical flag, basicConstraints, iPAddress and unknown critical extensions"{
+let b0=fx_hex_to_bytes("3011300f0603551d130101ff040530030101ff")
+assert x509_extensions(b0,0,b0.len())==ok(())
+let b1=fx_hex_to_bytes("300e300c06032a030401010004020500")
+assert x509_extensions(b1,0,b1.len())==ok(())
+let b2=fx_hex_to_bytes("300e300c06032a03040101ff04020500")
+assert x509_extensions(b2,0,b2.len())==err("x509:critical")
+let b3=fx_hex_to_bytes("300f300d06032a03040102ffff04020500")
+assert x509_extensions(b3,0,b3.len())==err("x509:critical flag")
+let b4=fx_hex_to_bytes("3011300f0603551d13040830060101ff040100")
+assert x509_extensions(b4,0,b4.len())==err("x509:basic")
+let b5=fx_hex_to_bytes("300f300d0603551d11040630048702aabb")
+assert x509_extensions(b5,0,b5.len())==err("x509:san")
+let b6=fx_hex_to_bytes("3010300e06032a0304010100040205000500")
+assert x509_extensions(b6,0,b6.len())==err("x509:ext")
+// a length of the long form that the short form holds
+let long=fx_hex_to_bytes("30810e300c06032a030401010004020500")
+assert x509_extensions(long,0,long.len()).is_err()
 }
