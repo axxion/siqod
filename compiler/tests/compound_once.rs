@@ -2,7 +2,8 @@
 //! evaluate each part of their place once, left to right, before the right-hand side. The program in `tests/lib` runs a table of
 //! shapes of place and operators and prints each call it makes; it must print its `.out` on every backend. So must
 //! `recv_once`: the receiver of a changing method evaluates its indexes and keys once. What such a receiver would write over is
-//! refused (E0452).
+//! refused (E0452). `recv_temp` has temporaries as receivers: the value and then its indexes come once, before a `mut`
+//! argument is taken.
 
 mod common;
 
@@ -31,7 +32,7 @@ fn wasm_runtime() -> Option<Vec<String>> {
     None
 }
 
-const PROGRAMS: &[(&str, &str, &str)] = &[("compound_once", include_str!("lib/compound_once.sq"), include_str!("lib/compound_once.out")), ("recv_once", include_str!("lib/recv_once.sq"), include_str!("lib/recv_once.out"))];
+const PROGRAMS: &[(&str, &str, &str)] = &[("compound_once", include_str!("lib/compound_once.sq"), include_str!("lib/compound_once.out")), ("recv_once", include_str!("lib/recv_once.sq"), include_str!("lib/recv_once.out")), ("recv_temp", include_str!("lib/recv_temp.sq"), include_str!("lib/recv_temp.out"))];
 
 /// Every program prints its recorded output on the interpreter (optimized or not), natively (optimized or not, with the
 /// leak check and the SIR verifier, on 1, 2 and 8 threads) and on wasm.
