@@ -1,0 +1,31 @@
+# Changelog
+
+## 0.1.0 (preview)
+
+The first public preview. The language, the library and the tools can still change. Read the [known limits](docs/limits.md).
+
+### Language
+
+- A statically typed systems language meant to be written by code generators: types, errors and effects are in the signature.
+- Memory safety in safe code without a garbage collector or lifetimes (value semantics with reference counting).
+- Generics, traits, exhaustive `match`, `Opt` and `Res`, contracts, structured concurrency and channels.
+- Effect checking and package capabilities, checked at compile time.
+
+### Compiler and tools
+
+- `siq` is one executable with its own backend and linker. The compiler is written in Siqod and builds itself.
+- Interpreter (`run`), native and wasm builds (`build`), tests, property tests, fuzzing, benchmarks and a profiler.
+- Diagnostics with stable codes and fixes (`check`, `fix`, `explain`), formatter, language server and an MCP server for agents (`mcp`).
+- Packages with lock files and capabilities; a registry that is a directory.
+
+### Standard library
+
+- Collections, text and Unicode, numbers, dates, common data formats, compression, images and audio.
+- Files, processes, networking, HTTP, WebSocket, TLS, SQLite files and a PostgreSQL client.
+- Cryptography, including ML-KEM, ML-DSA and SLH-DSA (no independent audit).
+- Graphics, windows, input and a UI toolkit that is not yet connected to a system window.
+
+### Platforms
+
+- Supported: Windows x86-64 and Linux x86-64.
+- Experimental: macOS on Apple Silicon, ARM64 Windows and Linux, Android, iOS, wasm, RISC-V, UEFI and bare-metal x86-64.

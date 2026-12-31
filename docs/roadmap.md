@@ -15,7 +15,7 @@ Real programs compile to native executables, and the machine-facing toolchain wo
 | 1.3 | Name resolution, modules | Unknown names, duplicates, naming rules, import cycles | Done |
 | 1.4 | Type checker | Inference, generics, traits, methods, exhaustive `match` | Done |
 | 1.5 | `Opt`, `Res`, `?`, contracts | Checked at compile time where possible, at run time otherwise | Done |
-| 1.6 | Effect checking | A function cannot perform an effect it does not declare | Done; holes found and closed are listed in [verification.md](verification.md) |
+| 1.6 | Effect checking | The checker refuses a function that performs an effect it does not declare | Done as a compile-time check, not a sandbox ([limits.md](limits.md)); holes found and closed are listed in [verification.md](verification.md) |
 | 1.7 | SIR and interpreter | `comptime` evaluation and `siq test` run on SIR | Done |
 | 1.8 | Native backend: x86-64, PE and ELF linker | `siq build` produces an executable with no external tools | Done |
 | 1.9 | Memory model | Value semantics, reference counting, copy-on-write; leak tests clean | Done |
@@ -24,7 +24,7 @@ Real programs compile to native executables, and the machine-facing toolchain wo
 | 1.12 | Formatter | One canonical output; `fmt(fmt(x)) == fmt(x)` | Done |
 | 1.13 | Compiler as a service | `check --json`, `fix`, `explain`, `ctx`, `api`, `query` | Done |
 | 1.14 | C interop | A real C library (SQLite) is callable | Done ([examples/sqlite.sq](../examples/sqlite.sq)) |
-| 1.15 | Generation benchmark | 100 tasks written by language models in Python, Rust, Go and Siqod; first-try compile rate, test pass rate, tokens | Partly: run in five languages (TypeScript added) on 22 of the 100 tasks and on a set of 30 larger ones; the run of all 100 is not in the results ([protocol](../bench/gen/eval61/PROTOCOL.md), [results](../bench/gen/eval61/results/), [token analysis](token-economy.md)) |
+| 1.15 | Generation benchmark | 100 tasks written by language models in Python, Rust, Go and Siqod; first-try compile rate, test pass rate, tokens | Partly: run in five languages (TypeScript added) on 22 of the 100 tasks and on a set of 30 larger ones; the run of all 100 has not been made and no results are published ([protocol](../bench/gen/eval61/PROTOCOL.md)) |
 
 1.15 is the most important package: claims about the language are measured, and the design is corrected by the results. It is repeated as the language changes.
 

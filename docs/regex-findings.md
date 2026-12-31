@@ -61,11 +61,11 @@ Found by the 40,000-case run of seed 8 after 9.801 (3 cases; the 100,000 of seed
 
 ## Resource safety (`limits.py`, 33 cases, Windows and Linux with a 2 GiB address-space cap)
 
-The budget used by the test: a compile and a first match on a 4-byte text in at most 30 seconds and 1 GiB. Every case answers well inside it (the slowest, 100,000 classes `[ab]`, compiles in 0.2 s and 85 MiB). The limits that do the work: 100,000 ops (`the pattern is too large`: `(?:a{1000}){1000}`, 100,000 alternatives, a 1 MB literal, 100,000 groups), 200 nested groups and 600 nested quantifiers (`the pattern is nested too deeply`: 10,000 nested groups, `a` followed by 10,000 `*`), a count of at most 1000. Nothing hangs, crashes or grows memory past 100 MiB; a list of 10,000 keywords compiles in 21 to 40 ms and matches.
+The budget used by the test: a compile and a first match on a 4-byte text in at most 30 seconds and 1 GiB. Every case answers well inside it. The limits that do the work: 100,000 ops (`the pattern is too large`: `(?:a{1000}){1000}`, 100,000 alternatives, a 1 MB literal, 100,000 groups), 200 nested groups and 600 nested quantifiers (`the pattern is nested too deeply`: 10,000 nested groups, `a` followed by 10,000 `*`), a count of at most 1000. Nothing hangs, crashes or grows memory without bound.
 
 ## Speed and memory the baseline shows
 
-`bench/regex/baseline.json` (Windows, 24 logical CPUs, taken while other work kept the machine at full load, so an idle machine is faster: retake it with `bench.py --full --update-baseline` before judging a change by it). Minimum of three runs, matching only, MB/s on a 1 MB haystack unless noted:
+`bench/regex/baseline.json` (Windows, 24 logical CPUs, taken while other work kept the machine at full load: retake it with `bench.py --full --update-baseline` before judging a change by it). Minimum of three runs, matching only, MB/s on a 1 MB haystack unless noted:
 
 | row | MB/s | peak MiB |
 |---|---|---|
@@ -83,4 +83,4 @@ The budget used by the test: a compile and a first match on a 4-byte text in at 
 
 A 50 MB haystack costs its own size in memory and about 1 MiB more, whichever pattern. A `Match` costs about 160 bytes with its text and its list of spans. These are the numbers a change to the engine's memory (9.793) or speed (9.802) is judged by.
 
-Since 9.802 the loop rows run at 69 to 85 MB/s (a lazy DFA on bytes), the nine regex-redux patterns at 640 to 680 MB/s and `replace` of every word peaks at 7.7 MiB; the table above is the engine before that change (`docs/performance.md` has both).
+Since 9.802 the loop rows run on a lazy DFA; the table above is the engine before that change. The measurements are not published.

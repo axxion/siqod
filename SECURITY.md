@@ -22,4 +22,4 @@ Include what you can: the version or commit, the system, a minimal program or in
 
 ## Supported versions
 
-There is no stable release yet; fixes go into the `main` branch.
+0.1.0 is a preview, not a stable release. Fixes go into the `main` branch; no older version receives them separately. Release binaries are not signed: compare their SHA-256 with the one published with the release. The [known limits](docs/limits.md) of the preview are not vulnerabilities to report.

@@ -52,7 +52,7 @@ The design follows from the language, so the facts first. Those marked *missing*
 | Slint | A separate language compiled ahead of time; logic in a host language [15]. | A second language to learn and to keep in step. | Rejected: one language, and its MCU renderer is the lesson taken for embedded (§8.7). |
 | Fine-grained signals (Solid, Dioxus signals), Makepad's DSL | Mutable cells with subscriber lists; a DSL with live reload. | Signals are shared mutable cells. | Not expressible without `Ref`; rejected. |
 
-**Evidence about models writing UI code.** No published benchmark compares models across native toolkits; the nearest are web-only (Design2Code: models fail mostly at layout [34]; Web-Bench: the best model passed 25.1% first try on sequential web tasks [35]). So nothing external decides D1, and the plan measures it (5.6b) before the library is built on it.
+**Evidence about models writing UI code.** No published benchmark compares models across native toolkits; the nearest are web-only (Design2Code [34], Web-Bench [35]). So nothing external decides D1, and the plan measures it (5.6b) before the library is built on it.
 
 ### 2.2 Rendering
 

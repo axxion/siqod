@@ -1,6 +1,6 @@
 # Differential compiler fuzzing
 
-Siqod promises the same result (standard output, exit status, the text of a trap) on every backend: the interpreter, x86-64
+Siqod is meant to give the same result (standard output, exit status, the text of a trap) on every backend: the interpreter, x86-64
 native code (Windows and Linux), macOS arm64, AArch64 and RISC-V Linux, and wasm. The tests of the repository check that with
 programs somebody wrote. `compiler/tests/fuzz/` checks it with programs nobody wrote: a generator makes a valid,
 terminating, deterministic program from an integer seed, a driver runs it everywhere, and any backend that differs from the
