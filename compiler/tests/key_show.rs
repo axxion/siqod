@@ -12,9 +12,9 @@ use std::collections::BTreeSet;
 const KEY_MODULES: [&str; 11] = ["crypto", "h2", "hpack", "mldsa", "mlkem", "netplay", "pg", "save", "sha3", "slhdsa", "tls"];
 
 /// Public structs of those modules (and others the scan picks up by a field name) that hold nothing to hide.
-const PLAIN: [&str; 17] = [
-    // Parameters, limits and results with no key in them.
-    "crypto.ParamError", "crypto.PasswordLimits", "h2.Err", "h2.Frame", "h2.Options", "hpack.Field", "netplay.SimConfig", "netplay.Stats",
+const PLAIN: [&str; 18] = [
+    // Parameters, limits, tables and results with no key in them.
+    "crypto.ParamError", "crypto.PasswordLimits", "h2.Err", "h2.Frame", "h2.Options", "hpack.Field", "hpack.Huff", "netplay.SimConfig", "netplay.Stats",
     "pg.DbError", "pg.Stmt", "pg.Col", "pg.Rows", "pg.Notification", "save.Decoded", "save.Loaded", "save.Info",
     // Holds a `save.Format`, whose `Show` hides the key.
     "save.Store",
@@ -27,11 +27,18 @@ const COVERED: [&str; 7] = ["netplay.SimNet", "netplay.SimTransport", "netplay.U
 /// Public structs that hold nothing secret but are of a key module.
 const PUBLIC_ONLY: [&str; 1] = ["tls.Options"];
 
+/// Public enums of those modules with a payload that is not a secret (numbers, what failed, data the program asked for).
+const PLAIN_ENUMS: [&str; 6] = ["crypto.PasswordParams", "netplay.Event", "pg.Err", "pg.Value", "save.Err", "tls.Err"];
+
 /// Field names that say a secret is inside, for the modules outside `KEY_MODULES`.
 const NAMES: [&str; 14] = ["key", "sk", "dk", "psk", "secret", "password", "passwd", "token", "cookie", "priv_key", "private_key", "headers", "hdrs", "vars"];
 
-/// Structs outside the key modules that have such a field and hide nothing: the field is not a credential.
-const NAMED_PLAIN: [&str; 8] = ["fs.Dir", "fs.Metadata", "ui_node.Node", "ui_node.Ev", "uefi.Key", "web.Event", "web_fake.Req", "web_fake.Answer"];
+/// Structs outside the key modules that have such a field and hide nothing: the field is not a credential (the key of a
+/// keyboard or of a memory map, a skeleton, the number that says which fake is installed).
+const NAMED_PLAIN: [&str; 15] = [
+    "anim.Machine", "fs.File", "fs.Installed", "fs.Memory", "net.Fake", "net.Installed", "uefi.MemoryMap", "ui_node.Act", "ui_node.Activation",
+    "ui_node.Event", "ui_node.Style", "web.Event", "web_fake.Answer", "web_fake.Req", "window.Event",
+];
 
 struct Found {
     name: String,
@@ -82,6 +89,30 @@ fn unlisted(module: &str, text: &str) -> Vec<String> {
             out.push(s.name);
         }
     }
+    if KEY_MODULES.contains(&module) {
+        for name in payload_enums(module, text) {
+            if !has_show(text, &name) && !PLAIN_ENUMS.contains(&name.as_str()) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// The public enums of a module that have a variant with fields.
+fn payload_enums(module: &str, text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut open: Option<String> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("pub enum ") {
+            let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            open = (!line.trim_end().ends_with('}')).then(|| format!("{module}.{name}"));
+        } else if line.starts_with('}') {
+            open = None;
+        } else if line.split("//").next().is_some_and(|l| l.contains(['(', '{'])) {
+            out.extend(open.take());
+        }
+    }
     out
 }
 
@@ -105,6 +136,7 @@ fn the_scan_catches_a_new_key_type() {
     assert_eq!(unlisted("tls", new), ["tls.SessionKey"]);
     assert_eq!(unlisted("oauth", "pub struct Grant{\npub token:Str\n}\n"), ["oauth.Grant"]);
     assert!(unlisted("tls", &format!("{new}impl Show for tls.SessionKey{{\n}}\n")).is_empty());
+    assert_eq!(unlisted("tls", "pub enum Ticket{\nResume(Bytes)\nNone\n}\n"), ["tls.Ticket"]);
 }
 
 const PROGRAM: &str = r#"
@@ -210,14 +242,22 @@ fn main() -> () !stdio !net !env {
     hidden("ws.Options", w, ["hunter2"])
     let id = tls.identity(CERTS, KEY).unwrap()
     hidden("tls.Identity", id, ["78, 67, 242, 68"])
-    log.info("logged {kem} {dsa} {slh} {enc} {id}")
+    log.info("logged {enc}")
+    log.info("logged {kem}")
+    log.info("logged {dsa}")
+    log.info("logged {slh}")
+    log.info("logged {id}")
     print("{http.Request { method: "GET", path: "/", query: "", headers: heads, body: Bytes.of([]) }.headers.len()}")
 }
 
-test "the text of a failed assertion" {
-    let kem = mlkem.keygen(mlkem.Param.Mlkem512, Bytes.of([1] * 32), Bytes.of([2] * 32)).unwrap()
+test "the text of a failed assertion with an AEAD key" {
     let a = crypto.aead(crypto.Cipher.ChaCha20Poly1305, Bytes.of([171] * 32))
-    assert false, "{kem} {Holder { v: a }}"
+    assert false, "{Holder { v: a }}"
+}
+
+test "the text of a failed assertion with a key pair" {
+    let kem = mlkem.keygen(mlkem.Param.Mlkem512, Bytes.of([1] * 32), Bytes.of([2] * 32)).unwrap()
+    assert false, "{Holder { v: kem }}"
 }
 "#;
 
@@ -237,7 +277,15 @@ fn check(stdout: &str, stderr: &str) {
     let got: Vec<&str> = stdout.lines().collect();
     let want: Vec<String> = NAMES_OF_CASES.iter().map(|n| if *n == "4" { n.to_string() } else { format!("{n} 0") }).collect();
     assert_eq!(got, want, "a number above 0 counts the texts that showed a secret or had no marker\n{stderr}");
-    assert!(stderr.contains("logged mlkem.KeyPair") && stderr.contains("dk: <redacted>") && stderr.contains("key: <redacted>, alpn"), "{stderr}");
+    let logged: Vec<&str> = stderr.lines().filter(|l| l.contains(" logged ")).collect();
+    assert_eq!(logged.len(), 5, "{stderr}");
+    // A line of the log is cut when it is long; the secret comes after the public part, so ask for the marker only
+    // where the line holds it, and never for the bytes of a key.
+    for l in &logged {
+        assert!(l.contains("<redacted>") || l.contains("bytes dropped)"), "{l}");
+    }
+    assert!(logged[0].contains("secret: <redacted>") && logged[4].contains("tls.Identity"), "{stderr}");
+    assert!(!stderr.contains("78, 67, 242, 68"), "{stderr}");
 }
 
 #[test]
@@ -255,7 +303,7 @@ fn no_text_of_a_key_holding_value_has_the_secret() {
     let t = common::siq_in(&dir, &["test", "keys.sq"]);
     let text = format!("{}{}", t.stdout, t.stderr);
     assert_ne!(t.status, 0, "{text}");
-    assert!(text.contains("dk: <redacted>") && text.contains("key: <redacted>") && !text.contains("171, 171, 171"), "{text}");
+    assert!(text.contains("key: <redacted>") && text.contains("mlkem.KeyPair") && !text.contains("171, 171, 171"), "{text}");
 }
 
 #[test]
