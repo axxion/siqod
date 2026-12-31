@@ -46,6 +46,8 @@ fn main() {
 
 `fn f() -> T !noalloc !nopanic` (either, or both; with effects: `!fs !noalloc`), and in a function type: `f: |Int| -> Int !noalloc`. A trait method that says it binds every `impl`; a call through `[T: Trait]` or `dyn Trait` takes the bound the trait's method declares. A closure written where a function type has a bound is checked as a bounded function; a function name or a variable given there must have the bound in its own signature or type (`E0514`) wherever a type states it, inside a tuple, `Opt`, list or variant too. A bounded function that also declares the effect it forbids (`!alloc`, `!panic`) is `E0515`.
 
+A function type takes the words that follow its result, so after a result that is a function type they belong to that type, not to the function: `fn f() -> |Int| -> Int !noalloc` bounds the closure `f` gives back and says nothing about `f`, which may build it. Put the result in parentheses to bound the function: `fn f() -> (|Int| -> Int) !noalloc`, or both, `fn f() -> (|Int| -> Int !noalloc) !noalloc`. Effects (`!fs`) are read the same way.
+
 ## A block
 
 `noalloc { .. }`, `nopanic { .. }` and `noalloc nopanic { .. }` bound the code inside the braces in a function that is not bounded itself: a frame loop that also prints, a callback body. The block is checked like a bounded function (a proof outside, `for i in 0..xs.len()`, holds inside) and, for `noalloc`, so is the code the optimizer leaves of it and of what it calls. `return`, `?`, `break` and `continue` leave it as any block; a `defer` inside is part of it. A function with a block is bounded only if its whole body is.

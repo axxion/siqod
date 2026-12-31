@@ -1013,3 +1013,60 @@ fn a_proved_closure_kept_in_a_variable_is_accepted() {
         assert!(codes(&src).iter().any(|c| c == "E0512"), "{body}: {:?}", codes(&src));
     }
 }
+
+/// A function type takes the words after its result, so `-> |Int| -> Int !noalloc` bounds the closure that is given back and not the
+/// function. The function is bounded by `-> (|Int| -> Int) !noalloc`, and then the closure it builds is counted wherever it goes.
+#[test]
+fn the_closure_a_bounded_function_gives_back_is_counted() {
+    let refused = [
+        ("the body's value", "pub fn f(x: Int, y: Int) -> (|Int| -> Int) !noalloc { |z| z + x + y }"),
+        ("`return` in an `if`", "pub fn f(x: Int, c: Bool) -> (|Int| -> Int) !noalloc {\n    if c {\n        return |z| z + x\n    }\n    |z| z\n}"),
+        ("a `match` arm", "pub fn f(o: Opt[Int]) -> (|Int| -> Int) !noalloc {\n    match o {\n        some(y) => |z| z + y\n        none => |z| z\n    }\n}"),
+        ("a block", "pub fn f(x: Int) -> (|Int| -> Int) !noalloc {\n    let g = {\n        let k = x\n        |z| z + k\n    }\n    g\n}"),
+        ("`some(..)`", "pub fn f(x: Int) -> Opt[|Int| -> Int] !noalloc { some(|z| z + x) }"),
+        ("`ok(..)`", "pub fn f(x: Int) -> Res[|Int| -> Int, Str] !noalloc { ok(|z| z + x) }"),
+        ("a variant", "enum K {\n    A(|Int| -> Int)\n    B\n}\npub fn f(x: Int) -> K !noalloc { K.A(|z| z + x) }"),
+        ("a tuple", "pub fn f(x: Int) -> (|Int| -> Int, Int) !noalloc { (|z| z + x, 1) }"),
+        ("a field assigned through a `mut` parameter", "struct H {\n    cb: |Int| -> Int\n}\npub fn f(mut h: H, x: Int) !noalloc {\n    h.cb = |z| z + x\n}"),
+        ("a `mut` parameter of a function type", "pub fn f(mut g: |Int| -> Int, x: Int) !noalloc {\n    g = |z| z + x\n}"),
+        ("a list push", "pub fn f(mut xs: List[|Int| -> Int], x: Int) !noalloc {\n    xs.push(|z| z + x)\n}"),
+        ("a method of a trait", "trait T {\n    fn mk(self) -> (|Int| -> Int) !noalloc\n}\nstruct S {\n    x: Int\n}\nimpl T for S {\n    fn mk(self) -> (|Int| -> Int) !noalloc {\n        let k = self.x\n        |z| z + k\n    }\n}"),
+        ("`self`", "struct S {\n    x: Int\n}\nimpl S {\n    pub fn mk(self) -> (|Int| -> Int) !noalloc { |z| z + self.x }\n}"),
+        ("a `noalloc` block", "pub fn f(x: Int) -> (|Int| -> Int) {\n    noalloc { |z| z + x }\n}"),
+        ("a text", "pub fn f(x: Str) -> (|| -> Str) !noalloc !nopanic { || x }"),
+        ("`_` in a call", "fn add(a: Int, b: Int) -> Int { a + b }\npub fn f(x: Int) -> (|Int| -> Int) !noalloc { add(x, _) }"),
+        // No capture: the optimizer leaves `closure f.closure1()`, which is an object of its own.
+        ("no capture", "pub fn f() -> (|Int| -> Int) !noalloc { |z| z + 1 }"),
+        ("a function by name", "fn inc(z: Int) -> Int { z + 1 }\npub fn f() -> (|Int| -> Int) !noalloc { inc }"),
+        ("no capture, given to a function that is not inlined", "pub fn ap(g: |Int| -> Int !noalloc, x: Int) -> Int !noalloc {\n    if x <= 0 { g(x) } else { ap(g, x.wrap_sub(1)) }\n}\npub fn f(x: Int) -> Int !noalloc { ap(|z| z.wrap_add(1), x) }"),
+    ];
+    for (what, src) in refused {
+        let got = codes(&format!("{src}\nfn main() {{}}\n"));
+        assert!(got.iter().any(|c| c == "E0511"), "{what}: E0511 expected, got {got:?}");
+    }
+    let accepted = [
+        ("the bound of the returned type says nothing of the function", "pub fn f(x: Int, y: Int) -> |Int| -> Int !noalloc { |z| z + x + y }"),
+        ("no capture, removed by the optimizer", "pub fn f(x: Int) -> Int !noalloc {\n    let g: |Int| -> Int !noalloc = |z| z.wrap_add(1)\n    g(x)\n}"),
+        ("no capture, given to a function that is inlined", "pub fn ap(g: |Int| -> Int !noalloc, x: Int) -> Int !noalloc { g(x) }\npub fn f(x: Int) -> Int !noalloc { ap(|z| z.wrap_add(1), x) }"),
+    ];
+    for (what, src) in accepted {
+        assert_eq!(codes(&format!("{src}\nfn main() {{}}\n")), Vec::<String>::new(), "{what}");
+    }
+    let caller = "pub fn f(x: Int) -> |Int| -> Int !noalloc { |z| z + x }\npub fn g() -> Int !noalloc { f(1)(3) }\nfn main() {}\n";
+    assert!(has(caller, "E0513"), "a bounded function cannot call one that only bounds what it gives back: {:?}", codes(caller));
+}
+
+/// `P{x}` in a closure captures `x`. A generic nobody instantiates has no code for the second check, so the first one must see it.
+#[test]
+fn a_field_written_as_a_variable_is_a_capture() {
+    let src = "struct P {\n    x: Int\n}\npub fn f[T](t: T, x: Int) -> (|| -> P) !noalloc { || P { x } }\nfn main() {}\n";
+    assert!(has(src, "E0511"), "{:?}", codes(src));
+}
+
+/// The fix of `E0513` for a function whose result is a function type puts the result in parentheses: a bound written after it would be the type's.
+#[test]
+fn the_fix_bounds_the_function_and_not_the_type_it_gives_back() {
+    let src = "pub fn mk() -> |Int| -> Int { |z| z }\npub fn f() -> Int !noalloc {\n    let g = mk()\n    0\n}\nfn main() {}\n";
+    let (ok, out) = common::check(src);
+    assert!(!ok && out.contains("insert `(` at 1:16") && out.contains("insert `) !noalloc` at 1:28"), "{out}");
+}
