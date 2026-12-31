@@ -4,6 +4,7 @@ use std.h2
 use std.http
 use std.net
 use std.pg
+use std.secret
 use std.task
 use std.ws
 
@@ -93,6 +94,20 @@ let _b=w.end()
 }
 err(e)=>print("start {p}: {e}")
 }
+}else if p=="/invalid"{
+print("invalid header refused: {x.send(http.reply(200,"no").set("X-A","a\r\nb")).is_err()}")
+}else if p=="/switch"{
+print("101 refused: {x.send(http.switching([])).is_err()}")
+}else if p=="/short"or p=="/dropped"{
+match x.start(200,[("Content-Length","9")]){
+ok(w)=>{
+let _a=w.write_text("hi")
+if p=="/short"{
+let _b=w.end()
+}
+}
+err(e)=>print("start {p}: {e}")
+}
 }else if p=="/badlen"{
 print("a length that is none: {x.start(200,[("Content-Length","x")]).is_err()}")
 let _s=x.send(http.reply(200,"ok"))
@@ -154,6 +169,10 @@ for path in ["/204","/304","/205","/100","/w204","/w205","/w304","/trail"]{
 let out=raw(sport,[get(path,false)+get("/x",true)])
 print("{path}: {out}")
 }
+for path in ["/invalid","/switch"]{
+let out=raw(sport,[get(path,true)])
+print("{path}: {out}")
+}
 let head=raw(sport,["HEAD /whead HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"])
 print("HEAD writer: {head}")
 st.shutdown(100)
@@ -180,8 +199,8 @@ print("{path}: {show(r)} {tr}")
 print("HEAD writer: {show(c.send("HEAD","{base}/whead",[],Bytes.of([])))}")
 print("request length: {show(c.send("POST","{base}/x",[("Content-Length","100")],"hi".to_bytes()))}")
 print("request length, no body: {show(c.send("GET","{base}/x",[("Content-Length","100")],Bytes.of([])))}")
-// A response that cannot be sent ends its stream; the connection goes on.
-for path in ["/big","/bigstart","/bigtrail"]{
+// A response that cannot be sent or completed ends its stream; the connection goes on.
+for path in ["/big","/bigstart","/bigtrail","/short","/dropped"]{
 let calls=[http.Call{method:"GET",url:"{base}{path}",headers:[],body:Bytes.of([])},http.Call{method:"GET",url:"{base}/x",headers:[],body:Bytes.of([])}]
 for r in c.send_all(calls){
 print("{path}: {show(r)}")
@@ -325,6 +344,56 @@ let req=http.Request{method:"GET",path:"/",query:"",headers:[("Upgrade","websock
 print("two origins: {ws.answer(req,o).status}")
 }
 
+// The same over HTTP/2, against a server of this library that answers the handshake twice over.
+fn handshakes_h2()!net!async!io{
+for extra in [[("Sec-WebSocket-Protocol","chat")],[("Sec-WebSocket-Protocol","chat"),("Sec-WebSocket-Protocol","other")]]{
+let s=http.listen("127.0.0.1",0).unwrap().h2()
+let port=s.port()
+task.scope(|sc|{
+let _served=sc.spawn(||s.serve_upgrade(|_r|http.switching(extra),|_r,up|{
+// The client says when it is done: the stream stays open until then.
+task.sleep(500)
+var u=up
+u.close()
+}).text())
+var o=ws.options()
+o.protocols=["chat"]
+o.h2=http.H2Mode.Only
+o.timeout=5000
+match ws.connect_with("ws://127.0.0.1:{port}/",o){
+ok(w)=>print("h2 connected [{w.protocol()}]")
+err(e)=>print("h2 {e}")
+}
+s.shutdown(100)
+})
+}
+var o=ws.options()
+o.origins=["http://a"]
+let req=http.Request{method:"CONNECT",path:"/",query:"",headers:[(":protocol","websocket"),("sec-websocket-version","13"),("origin","http://a"),("origin","http://b")],body:Bytes.of([])}
+print("h2 two origins: {ws.answer(req,o).status}")
+}
+
+// `pg.connect` refuses an entry of `params` before it says a word to the server, which here never answers (were it asked, the
+// error would be a timeout).
+fn refused_at_connect()!net!io{
+let l=net.listen("127.0.0.1",0).unwrap()
+var o=pg.options()
+o.host="127.0.0.1"
+o.port=l.port()
+o.user="u"
+o.timeout=20000
+o.params=[("replication","true")]
+match pg.connect(o){
+ok(_)=>print("connected")
+err(e)=>print(e.text())
+}
+match pg.connect_url(secret.Secret.new("postgres://u@127.0.0.1:{l.port()}/d?replication=true")){
+ok(_)=>print("connected")
+err(e)=>print(e.text())
+}
+l.close()
+}
+
 fn startup(){
 print("== pg")
 for(k,v)in [("application_name","app"),("replication","true"),("Replication","database"),("user","u"),("database","d"),("client_encoding","LATIN1"),("datestyle","German"),("client_encoding","utf8"),("DateStyle","ISO, MDY"),("","x")]{
@@ -354,5 +423,7 @@ limits(100000,[70000,100000,100001])
 limits(0,[200000])
 long_response()
 handshakes()
+handshakes_h2()
 startup()
+refused_at_connect()
 }

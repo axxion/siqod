@@ -2017,6 +2017,7 @@ var lines=["HTTP/1.1 {status} {http.reason(status)}\r\n"]
 var sized=false
 var close=false
 var said=false
+self.left=-1
 for(k,v)in headers{
 if k.starts_with(":"){
 continue
@@ -2235,6 +2236,16 @@ return err(http.Err.Bad("the response was started already"))
 if resp.status>=100 and resp.status<200 and resp.status!=101{
 return err(http.Err.Bad("the response of a handler has a final status"))
 }
+// HTTP/1.1: what cannot be sent leaves the exchange open, so that another answer (or the server's 500) goes out. (HTTP/2 answers 500.)
+if self.tun.is_none(){
+if resp.status==101{
+return err(http.Err.Bad("a streaming handler cannot switch protocols"))
+}
+match http.check_headers(resp.headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
+}
+}
 self.st.store(2)
 match self.tun{
 some(t)=>t.reply_all(resp,self.head_only)
@@ -2349,7 +2360,16 @@ err(why)=>return err(http.Err.Bad(why))
 }
 self.x.st.store(2)
 match self.x.tun{
-some(t)=>t.end_with(if self.x.left.load()==-2{[]}else{trailers})
+some(t)=>{
+let left=self.x.left.load()
+if left>0{
+// Fewer bytes than the `Content-Length` said: the stream is reset, not ended as if it were whole.
+t.abort()
+ok(())
+}else{
+t.end_with(if left==-2{[]}else{trailers})
+}
+}
 none=>{
 var h=match self.x.lend(){
 some(v)=>v
@@ -3618,6 +3638,19 @@ hc.drop_tun(self.sid)
 self.give(hc)
 r
 }
+// Resets the stream of a server: its response cannot be completed.
+fn abort(self)!net{
+match self.lend(){
+some(h)=>{
+var hc=h
+hc.core.reset(self.sid,h2.INTERNAL_ERROR)
+let _f=hc.flush()
+hc.drop_tun(self.sid)
+self.give(hc)
+}
+none=>{}
+}
+}
 // The trailers of a streamed request that has ended.
 fn after(self)->List[(Str,Str)]{
 match self.lend(){
@@ -4354,7 +4387,11 @@ if state==0{
 let status=if x.why.load()>0{x.why.load()}else{500}
 let _sent=http.h2_reply(mut hc.core,r.id,http.reply(status,""),false)
 }else if state==1{
+if x.left.load()>0{
+hc.core.reset(r.id,h2.INTERNAL_ERROR)
+}else{
 let _d=hc.core.data(r.id,Bytes.of([]),true)
+}
 }
 // A request body the handler left unread: the client is told to stop sending it. An answer the client did not take in time is given up.
 if hc.core.is_open(r.id){
