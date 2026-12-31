@@ -168,3 +168,34 @@ fn mut_and_over_eight_simd_params_are_rejected_with_e0456() {
         assert_eq!(common::text(&o.stdout), "8.0\n");
     }
 }
+
+/// The rules on a type that the body of a generic function cannot be judged by: they are judged for each set of types it is
+/// called with (`polyrec.check_instances`), so `siq check` refuses what a build could not make.
+#[test]
+fn a_generic_function_is_judged_with_the_types_it_is_given() {
+    let vector = "fn main() {\n    let v = F32x4.splat(1.0)\n    print(f(v))\n}\n";
+    let refused = [
+        ("a ninth vector parameter", "fn nine[T](a0: T, a1: T, a2: T, a3: T, a4: T, a5: T, a6: T, a7: T, a8: T) -> T { a8 }\nfn f[T](a: T) -> T { nine(a, a, a, a, a, a, a, a, a) }\n"),
+        ("a `mut` parameter", "fn swap[T](mut a: T, mut b: T) {\n    let t = a\n    a = b\n    b = t\n}\nfn f[T](p: T) -> T {\n    var a = p\n    var b = p\n    swap(mut a, mut b)\n    b\n}\n"),
+        ("a list", "fn f[T](x: T) -> Int {\n    let xs = [x]\n    xs.len()\n}\n"),
+        ("a tuple, two calls down", "fn g[U](x: U) -> Int {\n    let t = (x, 1)\n    t.1\n}\nfn f[T](x: T) -> Int { g(x) }\n"),
+        ("an optional", "fn f[T](x: T) -> Int {\n    let o = some(x)\n    1\n}\n"),
+        ("a closure that captures it", "fn f[T](x: T) -> Int {\n    let c = || {\n        let y = x\n        1\n    }\n    c()\n}\n"),
+        ("a method", "struct B { n: Int }\nimpl B {\n    fn keep[T](self, x: T) -> Int {\n        let xs = [x]\n        xs.len()\n    }\n}\nfn f[T](x: T) -> Int { B { n: 1 }.keep(x) }\n"),
+    ];
+    for (what, body) in refused {
+        let got = common::codes(&format!("{body}{vector}"));
+        assert!(got.iter().any(|c| c == "E0456"), "{what}: E0456 expected, got {got:?}");
+    }
+    let buf = "fn f[T](x: T) -> Int {\n    let b: Buf[T] = Buf.new(3)\n    b.len()\n}\nfn main() { print(f(\"s\")) }\n";
+    assert!(common::codes(buf).iter().any(|c| c == "E0470"), "a `Buf` of text");
+    let atomic = "fn g[T](x: T) -> Int {\n    let a = Atomic.new(x)\n    1\n}\nfn f[T](x: T) -> Int { g(x) }\nfn main() { print(f(\"s\")) }\n";
+    assert!(common::codes(atomic).iter().any(|c| c == "E0464"), "an `Atomic` of text");
+    let ok = "fn id[T](x: T) -> T { x }\n\
+              fn eight[T](a0: T, a1: T, a2: T, a3: T, a4: T, a5: T, a6: T, a7: T) -> T { a7 }\n\
+              fn go[T](a: T, b: T) -> T { eight(a, b, a, b, a, b, a, id(b)) }\n\
+              fn words[T](x: T) -> Int {\n    let b: Buf[T] = Buf.new(3)\n    b.len()\n}\n\
+              fn main() {\n    print(go(F32x4.splat(3.0), id(F32x4.splat(7.0))))\n    print(\"{words(1.0)} {words(2)}\")\n}\n";
+    assert_eq!(common::codes(ok), Vec::<String>::new(), "vectors through generic parameters and results must check clean");
+    assert_eq!(common::interp(ok).unwrap(), "[7.0, 7.0, 7.0, 7.0]\n3 3\n");
+}

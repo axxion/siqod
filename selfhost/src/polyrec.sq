@@ -8,6 +8,7 @@
 use pkg.ast
 use pkg.diag
 use pkg.resolver
+use pkg.tyctx
 use pkg.typeck
 use pkg.types
 // A call of a function with type parameters, as the body of another says it.
@@ -425,4 +426,341 @@ diag.error("E0114",at,at+1,"this generic function or type is instantiated with e
 /// Whether an instance with the key `key` is within the limits of a type.
 pub fn fits(key:Str)->Bool{
 key.byte_len()<=MAX_TYPE_TEXT and type_levels(key)<=MAX_TYPE_LEVELS
+}
+
+// The rules on a type that are judged where it is known (a SIMD vector inside a value, a `mut` or ninth vector parameter: E0456; `Atomic`
+// and `Buf` of what they cannot hold: E0464, E0470) see only the type parameter in the body of a generic function, so they are judged here
+// for each set of types such a function is called with.
+struct Gen{
+name:Str
+decl:ast.FnDecl
+sig:Opt[tyctx.FnSig]
+}
+struct Inst{
+ck:typeck.Ck
+gens:Map[Str,Gen]
+calls:Map[Str,List[CallTo]]
+// Whether a function, or one it calls, has a `Buf` or an `Atomic` of a type parameter.
+words:Map[Str,Bool]
+seen:Set[Str]
+}
+fn has_vector(t:types.Ty)->Bool{
+types.vector_lane(t).is_some()or types.nests_vector(t)
+}
+fn has_param(t:types.Ty)->Bool{
+match t{
+TParam(_)=>true
+TTuple(ts)=>ts.any(has_param(_))
+TAdt(_,ts)=>ts.any(has_param(_))
+TBuiltin(_,ts)=>ts.any(has_param(_))
+TFn(ps,r,_)=>ps.any(has_param(_))or has_param(r)
+_=>false
+}
+}
+// A `Buf` or an `Atomic` whose element is not known yet.
+fn open_word(t:types.Ty)->Bool{
+match t{
+TBuiltin(b,ts)=>((b==types.BuiltinTy.Buf or b==types.BuiltinTy.Atomic)and ts.any(has_param(_)))or ts.any(open_word(_))
+TTuple(ts)=>ts.any(open_word(_))
+TAdt(_,ts)=>ts.any(open_word(_))
+TFn(ps,r,_)=>ps.any(open_word(_))or open_word(r)
+_=>false
+}
+}
+/// The findings over the instances of the generic functions that the first `nuser` items of the program ask for.
+pub fn check_instances(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+var vectors=false
+var words=false
+for t in ck.expr_types.values(){
+if not vectors and has_vector(t){
+vectors=true
+}
+if not words and open_word(t){
+words=true
+}
+}
+if not vectors and not words{
+return[]
+}
+var w=Inst{ck:ck,gens:generics_of(ck),calls:Map.new(),words:Map.new(),seen:Set.new()}
+var out:List[diag.Diag]=[]
+for i in 0..nuser{
+if ast.item_pkg(ck.cx.items[i])=="std"{
+continue
+}
+var roots:List[CallTo]=[]
+match ck.cx.items[i].kind{
+Fn(f)=>roots=fn_calls(ck,f)
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>roots=roots+fn_calls(ck,f)
+_=>{}
+}
+}
+}
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>roots=roots+fn_calls(ck,f)
+_=>{}
+}
+}
+}
+Test(t)=>roots=calls_of(ck,t.body)
+_=>{}
+}
+for c in roots{
+match w.visit(c,[],[],[]){
+some(found)=>{
+var d=diag.error(found.0,c.lo,c.hi,found.1)
+d.note(found.2)
+out.push(d)
+}
+none=>{}
+}
+}
+}
+out
+}
+fn generics_of(ck:typeck.Ck)->Map[Str,Gen]{
+var out:Map[Str,Gen]=Map.new()
+for i in 0..ck.cx.items.len(){
+match ck.cx.items[i].kind{
+Fn(f)=>{
+if not f.generics.is_empty(){
+let _p=out.insert("I{i}",Gen{name:f.name.name,decl:f,sig:ck.cx.fns.get(f.name.name)})
+}
+}
+Impl(im)=>{
+let k=impl_of(ck,i)
+if k<0{
+continue
+}
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+if not f.generics.is_empty()or not im.generics.is_empty(){
+var sig:Opt[tyctx.FnSig]=none
+for m in ck.cx.impls[k].methods{
+if m.name==f.name.name{
+sig=some(m)
+}
+}
+let _p=out.insert("M{k}.{f.name.name}",Gen{name:f.name.name,decl:f,sig:sig})
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+out
+}
+impl Inst{
+fn calls_in(mut self,key:Str,g:Gen)->List[CallTo]{
+match self.calls.get(key){
+some(c)=>return c
+none=>{}
+}
+let c=fn_calls(self.ck,g.decl)
+let _p=self.calls.insert(key,c)
+c
+}
+fn needs_words(mut self,key:Str,g:Gen)->Bool{
+match self.words.get(key){
+some(b)=>return b
+none=>{}
+}
+// (`false` while it is asked: a recursion adds nothing)
+let _p=self.words.insert(key,false)
+var found=false
+match g.decl.body{
+some(b)=>{
+for e in ast.walk_block(b,[]){
+match type_at(self.ck,e.span){
+some(t)=>{
+if open_word(t){
+found=true
+}
+}
+none=>{}
+}
+}
+}
+none=>{}
+}
+if not found{
+for c in self.calls_in(key,g){
+match self.gens.get(c.to){
+some(next)=>{
+if self.needs_words(c.to,next){
+found=true
+}
+}
+none=>{}
+}
+}
+}
+let _q=self.words.insert(key,found)
+found
+}
+// The first rule broken by the instance that the call `c` asks for, made in an instance with the types `tys` for `names`.
+fn visit(mut self,c:CallTo,names:List[Str],tys:List[types.Ty],path:List[Str])->Opt[(Str,Str,Str)]{
+let g=self.gens.get(c.to)?
+var inner:List[Str]=[]
+var given:List[types.Ty]=[]
+var shown:List[Str]=[]
+var vector=false
+var concrete=false
+for p in c.given{
+let t=types.subst(p.1,names,tys)
+inner.push(p.0)
+given.push(t)
+shown.push(self.ck.cx.show(t))
+if has_vector(t){
+vector=true
+}
+if not has_param(t){
+concrete=true
+}
+}
+if not vector and not(concrete and self.needs_words(c.to,g)){
+return none
+}
+let label="{g.name}[{shown.join(", ")}]"
+let key="{c.to} {label}"
+// (the limits of the instances themselves are E0114)
+if path.len()>64 or self.seen.len()>MAX_INSTANCES or self.seen.contains(key){
+return none
+}
+self.seen.insert(key)
+var here=path
+here.push("`{label}`")
+match self.judge(g,inner,given){
+some(found)=>return some((found.0,"`{label}`: {found.1}","the types of a generic function are checked for each call: in {here.join(", which calls ")}"))
+none=>{}
+}
+for n in self.calls_in(c.to,g){
+match self.visit(n,inner,given,here){
+some(found)=>return some(found)
+none=>{}
+}
+}
+none
+}
+fn held(self,t:types.Ty,closure:Bool)->Opt[(Str,Str)]{
+match types.bad_atomic(t){
+some(x)=>return some(("E0464","`Atomic` holds a word, not `{self.ck.cx.show(x)}`"))
+none=>{}
+}
+match types.bad_buf(t){
+some(x)=>return some(("E0470","`Buf` holds numbers of a fixed size, not `{self.ck.cx.show(x)}`"))
+none=>{}
+}
+let is_fn=match t{
+TFn(_,_,_)=>true
+_=>false
+}
+if types.nests_vector(t)and(not is_fn or closure){
+return some(("E0456","`{self.ck.cx.show(t)}` holds a SIMD vector, which cannot be part of another value"))
+}
+match t{
+TFn(ps,_,_)=>self.params_of(ps)
+_=>none
+}
+}
+fn params_of(self,ps:List[types.Ty])->Opt[(Str,Str)]{
+let(bad_mut,bad_regs)=types.vector_params(ps)
+if bad_mut{
+return some(("E0456","a `mut` parameter cannot have a SIMD vector type"))
+}
+if bad_regs{
+return some(("E0456","SIMD vector parameters must fit in the first 8 float or vector parameter positions"))
+}
+none
+}
+fn judge(self,g:Gen,names:List[Str],tys:List[types.Ty])->Opt[(Str,Str)]{
+match g.sig{
+some(sig)=>{
+var ps:List[types.Ty]=[]
+for p in sig.params{
+let t=types.subst(p.ty,names,tys)
+ps.push(if p.mode==ast.ParamMode.Mut{types.mut_arg(t)}else{t})
+if has_param(p.ty){
+match self.held(t,false){
+some(found)=>return some(found)
+none=>{}
+}
+}
+}
+match self.params_of(ps){
+some(found)=>return some(found)
+none=>{}
+}
+if has_param(sig.ret){
+match self.held(types.subst(sig.ret,names,tys),false){
+some(found)=>return some(found)
+none=>{}
+}
+}
+}
+none=>{}
+}
+let body=g.decl.body?
+let exprs=ast.walk_block(body,[])
+for e in exprs{
+let closure=match e.kind{
+Closure{..}=>true
+_=>false
+}
+match type_at(self.ck,e.span){
+some(t)=>{
+if has_param(t){
+match self.held(types.subst(t,names,tys),closure){
+some(found)=>return some(found)
+none=>{}
+}
+}
+}
+none=>{}
+}
+if closure{
+match self.captured(e,names,tys){
+some(found)=>return some(found)
+none=>{}
+}
+}
+}
+none
+}
+// A closure cannot capture a vector (`ownership` says so where the type is written).
+fn captured(self,closure:ast.Expr,names:List[Str],tys:List[types.Ty])->Opt[(Str,Str)]{
+for x in ast.walk(closure,[]){
+match x.kind{
+Ident(n)=>{
+match self.ck.uses.get(x.span.lo){
+some(Local(id))=>{
+let at=self.ck.rlocals[id].lo
+if at<closure.span.lo or at>=closure.span.hi{
+match type_at(self.ck,x.span){
+some(t)=>{
+if has_param(t)and types.vector_lane(types.subst(t,names,tys)).is_some(){
+return some(("E0456","`{n}` is a SIMD vector and cannot be captured by a closure"))
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+none
+}
 }
