@@ -91,6 +91,20 @@ fn a_change_through_a_slice_or_a_user_index_is_refused() {
 }
 
 #[test]
+fn a_change_through_a_slice_is_refused_in_every_kind_of_body() {
+    let cases = [
+        "fn f[T](mut xs: List[T], v: T) {\n    xs[0..2][0] = v\n}",
+        "struct H {\n    a: List[Int]\n}\nimpl H {\n    fn f(mut self) {\n        self.a[0..2] = [1]\n    }\n}",
+        "fn f() {\n    let g = || {\n        var xs = [1, 2]\n        xs[0..1][0] = 2\n    }\n    g()\n}",
+        "test \"t\" {\n    var b: Buf[Int] = Buf.new(4)\n    b[0..2].fill(1)\n}",
+    ];
+    for (k, case) in cases.iter().enumerate() {
+        let (status, all) = check(&format!("slice-body-{k}"), &format!("{case}\nfn main() {{}}\n"));
+        assert!(status == 1 && all.contains("E0451"), "{case}: {status} {all}");
+    }
+}
+
+#[test]
 fn reading_a_slice_and_changing_a_copy_are_accepted() {
     let cases = [
         "let y = xs[0..2][1]\n    print(\"{y} {xs[0..2].len()} {b[0..2][1]}\")",
