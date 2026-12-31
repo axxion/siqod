@@ -4,6 +4,14 @@
 
 The first public preview. The language, the library and the tools can still change. Read the [known limits](docs/limits.md).
 
+### Behaviour changes since earlier source builds
+
+- Changing something through a slice (`xs[a..b]`) is now an error (`E0451`): there is nowhere to store the change.
+- Changing what a user-defined `Index` returns is now an error (`E0451`), for the same reason.
+- A temporary receiver of a changing method (`make().items[0].bump()`) is evaluated once.
+- `ps[i].hit(mut ps[j])` is refused (`E0452`): the two indexes may be equal. Indexes through a receiver are evaluated once.
+- Some certificates that are not strict DER are now refused.
+
 ### Language
 
 - A statically typed systems language meant to be written by code generators: types, errors and effects are in the signature.

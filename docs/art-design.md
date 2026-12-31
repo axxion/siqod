@@ -1,6 +1,6 @@
 # Art in Siqod: code-made pictures
 
-What Siqod must be able to do for the pictures of a game to be made and drawn in Siqod, with no model files and no painted images. The motivating case is a 3D game with many animated characters; everything below is stated in Siqod's terms, with Siqod-owned tests. It rests on `docs/design.md`, `docs/ui-design.md` (§4) and items 5.6 and 5.9; the GPU half is `docs/gpu-design.md`. The tasks are 5.11a to 5.11k.
+What Siqod must be able to do for the pictures of a game to be made and drawn in Siqod, with no model files and no painted images. Games are the case in mind (3D scenes with many animated characters are common in them); everything below is stated in Siqod's terms, with Siqod-owned tests. It rests on `docs/design.md`, `docs/ui-design.md` (§4) and items 5.6 and 5.9; the GPU half is `docs/gpu-design.md`. The tasks are 5.11a to 5.11k.
 
 Markers as in `docs/design.md`: **[open]**, **[measure]**. Planned, not built; it does not preempt the language and measurement work of 6.1.
 
@@ -15,7 +15,7 @@ Every picture is made by code:
 5. **Look.** Either pixel art (render at 2x, a 2x2 block votes for one palette colour chosen in OKLab with a hue penalty, a rim pixel takes a darker shade of its own colour), or gouache (a five-tone ramp per material leaning violet in shadow and warm in light, band edges broken by brush strokes laid in world space, three edge rules, paper and a chalky finish).
 6. **Detail.** Each object carries layers of detail: form, surface, wear, story, true form, structure and light.
 
-Both methods were tried as browser demos with many animated characters, snow and shadows. They need a GPU, which Siqod has not yet (5.9g*). Hence two tracks.
+A scene of this kind, with many animated characters, snow and shadows, calls for a GPU in either method, and Siqod has none yet (5.9g*). Hence two tracks.
 
 ## 1. The two tracks
 
@@ -80,7 +80,7 @@ The scenes the exits use are Siqod's own, in `compiler/tests/art/`: a **forge-li
 - Animation: for each character pose (bones and angles), render the frames of each direction.
 - Exit: the 8-direction sheets of the reference character and of the forge-like scene are byte-identical PNGs on every target, golden under `compiler/tests/art/`; any change to the baker fails the test.
 - **Status (2026-11-20): done** (5.11e). `std.art` (flat std layout: not `std.art.bake`): `art.camera(pitch, dir, dirs, scale)` and `art.fit`, `art.render` (surfels as tilted hard discs) and `art.render_mesh` (triangles, z-buffer) at twice the art resolution on all cores in a fixed order, the planes of a `art.Sprite` (albedo, octahedral normal, 16-bit depth, AO, sky, emissive, material id, coverage; `art.PlaneU8` and `art.PlaneU16` stand in for `gfx.Plane[T]` until A6), `art.pixel(palette)` (OKLab vote with a hue penalty, a darker rim) and `art.gouache()` (five-tone ramps, world-space brush strokes, three edge rules, paper), `art.sheet(obj_fn, poses, cam, look, mats, cell)` for the frames of every direction of every pose. The OKLab, palette and octahedral arithmetic is mirrored in Python (`tools/golden_art.py`), the planes are hashed (equal on the interpreter, native at 1, 2 and 8 threads and `wasm`), and the four contact sheets of the forge scene and the reference character (2 poses by 8 directions) in both looks are golden PNGs `compiler/tests/art/golden/bake_*.png` made by `examples/art/bake_sheet`. Nothing is optimized yet. Open: `F32` records, bones (A10).
-- **Status (2026-11-29): the game's four needs C30 to C33** (5.12o to 5.12r, see the Log). Free yaw is an exact re-bake (`art.camera_yaw`, `art.bake_yaw`, `art.fit_yaw`), and `sprite.view_dir` picks the nearest of N baked directions (no blend: depth, normals and ids do not blend); sub-pixel placement is `sprite.draw_at` (a quarter pixel, a hard silhouette, the planes kept apart) or `Camera.nudge` and a re-bake; `art.render_batch` and `art.bake_batch` bake many jobs in one parallel pass; the gouache brush is `art.Brush` on the look (the defaults give the bytes the look always had), read by the baker and by `std.light`.
+- **Status (2026-11-29): four needs of games, C30 to C33** (5.12o to 5.12r, see the Log). Free yaw is an exact re-bake (`art.camera_yaw`, `art.bake_yaw`, `art.fit_yaw`), and `sprite.view_dir` picks the nearest of N baked directions (no blend: depth, normals and ids do not blend); sub-pixel placement is `sprite.draw_at` (a quarter pixel, a hard silhouette, the planes kept apart) or `Camera.nudge` and a re-bake; `art.render_batch` and `art.bake_batch` bake many jobs in one parallel pass; the gouache brush is `art.Brush` on the look (the defaults give the bytes the look always had), read by the baker and by `std.light`.
 
 ### A6. Typed image planes, atlases and the asset container — `std.plane`, `std.atlas`, `std.asset` (5.11f)
 - `plane.Plane[T]` for `U8`, `U16` and `F32` (it was planned as `gfx.Plane[T]`), cutting rows into bands as `gfx` does.
