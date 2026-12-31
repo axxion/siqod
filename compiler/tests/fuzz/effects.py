@@ -1105,7 +1105,7 @@ def cmd_main(a):
 
 # (name, old text, new text): one edit of `selfhost/src/core_cap.sq`; the compiler built from it must be caught by the oracle
 _SITE = 'if bypass or not self.handled.contains(e){\nself.facts.sites.push((e,sp))'
-_WITH = 'else if handler!=""{ for h in manifest.expand_effects([handler]){ self.handled.push(h) } }'
+_WITH = 'for h in manifest.expand_effects([handler]){\nself.handled.push(h)\nself.with_handled.push(h)\n}\n}'
 _HOLDS = 'if method and i==0{\nif holds_fn(prog,a.ty,0){ return true }'
 _EFFECT_MUTANTS = [
     ('drop-time', _SITE, _SITE.replace('){\nself', ')and e!="time"{\nself')),
@@ -1114,13 +1114,13 @@ _EFFECT_MUTANTS = [
     ('drop-env', _SITE, _SITE.replace('){\nself', ')and e!="env"{\nself')),
     ('closure-escapes-with', 'self.candidate(e.span,w)\n}\nself.handled=kept\nself.io_input=0\n}\nif is_returned', 'self.candidate(e.span,w)\n}\n}\nif is_returned'),
     ('private-call-loses-fs', 'if mask.is_empty()and not quiet_async{ return es }', 'if mask.is_empty()and not quiet_async{ return es.filter(|e|e!="fs") }'),
-    ('with-discharges-stdio', _WITH, _WITH.replace('self.handled.push(h) } }', 'self.handled.push(h) }\nself.handled.push("stdio") }')),
+    ('with-discharges-stdio', _WITH, _WITH + '\nif handler!=""{ self.handled.push("stdio") }'),
     # 9.280: the effect variables (the places t_var_*)
     ('variable-shadows-effect', 'if not is_eff(eff){\nif not manifest', 'if not is_eff(eff)or eff=="fs"or eff=="stdio"{\nif not manifest'),
     ('argument-holding-function-ignored', 'TFn(_,_,_)=>{}\n_=>if holds_fn(prog,a.ty,0){ return true }', 'TFn(_,_,_)=>{}\n_=>{}'),
     ('receiver-holding-function-ignored', _HOLDS, _HOLDS.replace('if holds_fn(prog,a.ty,0)', 'if false')),
     ('kept-closure-discharged-by-with', 'if holds_fn(prog,ret_ty,0){ return true }', 'if false{ return true }'),
-    ('with-discharges-everything', _WITH, _WITH.replace('self.handled.push(h) } }', 'self.handled.push(h) }\nself.handled.push("fs")\nself.handled.push("time") }')),
+    ('with-discharges-everything', _WITH, _WITH + '\nif handler!=""{\nself.handled.push("fs")\nself.handled.push("time")\n}'),
 ]
 
 
@@ -1142,9 +1142,9 @@ MUTANTS = [(n, 'core_cap.sq', o, w, _EFFECTS) for n, o, w in _EFFECT_MUTANTS] + 
     _m('core_cap.sq', 'what-a-call-leaves-for-later-is-replaced', 'let left=if mask.is_empty(){[]}else{all.later.get(key).unwrap_or([])}', 'let left:List[Str]=[]', ['oracle', 'effect_values']),
     _m('core_cap.sq', 'a-value-leaves-nothing-of-what-it-gives', 'if self.inner{ self.deep=true }', '', ['oracle', 'effect_values']),
     _m('core_cap.sq', 'unsafe-block-not-charged', 'CUnsafe{body}=>{\nself.perform("unsafe",e.span,false)\n', 'CUnsafe{body}=>{\n', ['effect_ceiling', 'ceiling']),
-    _m('core_cap.sq', 'with-io-discharges-everything', 'if handler=="io"{ self.io_input+=1 }', 'if false{ self.io_input+=1 }', _EFFECTS),
+    _m('core_cap.sq', 'with-io-discharges-everything', 'if handler=="io"{\nself.io_input+=1\n', 'if handler=="io"{\n', _EFFECTS),
     _m('core_cap.sq', 'comptime-may-perform', 'CComptime{body}=>self.walk_pure(body,"E0443","`comptime` code")', 'CComptime{..}=>{}', _EFFECTS + ['effect_ceiling']),
-    _m('core_cap.sq', 'every-argument-is-kept-by-no-one', 'let is_dir=can_dir and not target_keeps_arg(self.prog,mut self.memo,target,i,args.len(),[])', 'let is_dir=true', _EFFECTS),
+    _m('core_cap.sq', 'every-argument-is-kept-by-no-one', 'let is_dir=can_dir and(waits_here or not target_keeps_arg(self.prog,mut self.memo,target,i,args.len(),[]))', 'let is_dir=true', _EFFECTS),
     _m('core_cap.sq', 'what-a-callee-does-with-its-parameter-is-not-read', 'let esc=pid<0 or expr_escapes(prog,mut memo,f.body,pid,false,nb)', 'let esc=pid<0', _EFFECTS),
     _m('core_cap.sq', 'function-argument-of-effect-variable-ignored', 'if poly and not is_clos{', 'if false{', _EFFECTS),
     _m('core_cap.sq', 'primitive-as-value-not-charged', 'if not is_lib or(is_pub_pkg and not self.is_lib){ self.perform("unsafe",e.span,false) }', '', ['ceiling', 'effect_ceiling', 'primitives']),
