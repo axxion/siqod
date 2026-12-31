@@ -430,7 +430,7 @@ def b_list(g):
                 g.w(f"{acc} = {acc}.wrap_mul({g.pick(['31', '3', '7'])}).wrap_add({xs}[{j}])")
             g.ind -= 1
             g.w("}")
-            g.w(f'print("{acc}={{{acc}}}")')
+            g.w(f'print("acc={{{acc}}}")')
         elif k == 'show':
             g.w(f'print("{{{xs}.show()}}")')
         elif k == 'struct':
