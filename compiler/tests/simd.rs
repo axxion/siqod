@@ -209,3 +209,40 @@ fn a_generic_function_is_judged_with_the_types_it_is_given() {
     assert_eq!(common::codes(ok), Vec::<String>::new(), "vectors through generic parameters and results must check clean");
     assert_eq!(common::interp(ok).unwrap(), "[7.0, 7.0, 7.0, 7.0]\n3 3\n");
 }
+
+/// An instance that no call by name shows (a bound of a trait, `dyn`, `Eq` inside `contains`, a trait default method) is judged
+/// as any other: the lowering makes it, so the lowering judges it, in `siq check` and in a build.
+#[test]
+fn an_instance_reached_through_a_trait_is_judged() {
+    let head = "trait Make {\n    fn go(self) -> Int\n}\nstruct W[T] {\n    x: T\n}\n\
+                impl[T] Make for W[T] {\n    fn go(self) -> Int {\n        var b: Buf[T] = Buf.new(2)\n        b.put(0, self.x)\n        b.len()\n    }\n}\n\
+                fn run[M: Make](m: M) -> Int { m.go() }\n";
+    let atomic = "trait Make {\n    fn go(self) -> Int\n}\nstruct W[T] {\n    x: T\n}\n\
+                  impl[T] Make for W[T] {\n    fn go(self) -> Int {\n        let a = Atomic.new(self.x)\n        let _b = a.load()\n        1\n    }\n}\n\
+                  fn run[M: Make](m: M) -> Int { m.go() }\n";
+    let eq = "struct V[T] {\n    x: T\n}\nimpl[T] Eq for V[T] {\n    fn eq(self, o: V[T]) -> Bool {\n        var b: Buf[T] = Buf.new(2)\n        b.put(0, o.x)\n        true\n    }\n}\n\
+              fn main() { print([V { x: \"a\" }].contains(V { x: \"b\" })) }\n";
+    let vector = "trait Keep {\n    fn keep(self) -> Int {\n        let xs = [self]\n        xs.len()\n    }\n}\nimpl Keep for F32x4 {}\nfn main() { print(F32x4.splat(1.0).keep()) }\n";
+    let cases = [
+        ("a bound", format!("{head}fn main() {{ print(run(W {{ x: \"abc\" }})) }}\n"), "E0470"),
+        ("dyn", format!("{head}fn main() {{\n    let d = W {{ x: \"abc\" }}.to[dyn Make]()\n    print(d.go())\n}}\n"), "E0470"),
+        ("Eq through contains", eq.to_string(), "E0470"),
+        ("an Atomic through a bound", format!("{atomic}fn main() {{ print(run(W {{ x: \"abc\" }})) }}\n"), "E0464"),
+        ("an Atomic through dyn", format!("{atomic}fn main() {{\n    let d = W {{ x: \"abc\" }}.to[dyn Make]()\n    print(d.go())\n}}\n"), "E0464"),
+        ("a trait default method on a vector", vector.to_string(), "E0456"),
+    ];
+    for (what, src, code) in cases {
+        let got = common::codes(&src);
+        assert!(got.iter().any(|c| c == code), "{what}: {code} expected, got {got:?}");
+    }
+    // A build refuses it too: it read freed memory when only the check of named calls judged `Atomic`.
+    for (what, main) in [
+        ("atomic-bound", "fn main() { print(run(W { x: \"abc\" })) }\n"),
+        ("atomic-dyn", "fn main() {\n    let d = W { x: \"abc\" }.to[dyn Make]()\n    print(d.go())\n}\n"),
+    ] {
+        let built = common::build_exe(what, &format!("{atomic}{main}"), &[]);
+        assert!(built.as_ref().is_err_and(|e| e.contains("E0464")), "{what}: {built:?}");
+    }
+    let ok = format!("{head}fn main() {{ print(run(W {{ x: 1.5 }})) }}\n");
+    assert_eq!(common::codes(&ok), Vec::<String>::new(), "a `Buf` of numbers through a bound");
+}
