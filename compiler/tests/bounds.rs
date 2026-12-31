@@ -544,11 +544,11 @@ fn literal_arithmetic_that_overflows_is_not_nopanic() {
 fn compound_assignment_is_checked_like_the_operator() {
     for ty in ["U8x16", "I32x4", "I64x2"] {
         for op in ["+=", "-=", "*="] {
-            let src = format!("pub fn f(mut v: {ty}, w: {ty}) !nopanic {{\n    v {op} w\n}}\nfn main() {{}}\n");
+            let src = format!("pub fn f(a: {ty}, w: {ty}) -> {ty} !nopanic {{\n    var v = a\n    v {op} w\n    v\n}}\nfn main() {{}}\n");
             assert!(has(&src, "E0512"), "{ty} {op}: {:?}", codes(&src));
         }
     }
-    let float = "pub fn f(mut v: F32x4, w: F32x4) !nopanic {\n    v += w\n    v /= w\n}\nfn main() {}\n";
+    let float = "pub fn f(a: F32x4, w: F32x4) -> F32x4 !nopanic {\n    var v = a\n    v += w\n    v /= w\n    v\n}\nfn main() {}\n";
     assert_eq!(codes(float), Vec::<String>::new());
     // A method of a trait says its bounds: without `!nopanic` on it `p += q` is refused, as `p + q` is.
     let own = |bound: &str, body: &str| {
