@@ -948,6 +948,9 @@ fn functions_inside_values_and_exits_are_held_to_the_bound() {
         ("break", "pub fn h(c: Bool) -> Int !nopanic {\n    let g = loop {\n        if c { break fine }\n        break bad\n    }\n    g(1)\n}"),
         ("if arm", "pub fn h(c: Bool) -> Int !nopanic {\n    (if c { fine } else { bad })(1)\n}"),
         ("match arm", "pub fn h(c: Bool) -> Int !nopanic {\n    (match c {\n        true => fine\n        false => bad\n    })(1)\n}"),
+        ("field of a struct chosen by if", "pub fn h(c: Bool) -> Int !nopanic { (if c { Pair { f: fine, n: 1 } } else { Pair { f: bad, n: 1 } }).f(1) }"),
+        ("match on a value chosen by if", "pub fn h(c: Bool) -> Int !nopanic {\n    match (if c { fine } else { bad }) {\n        f => f(1)\n    }\n}"),
+        ("tuple taken apart where it is built", "pub fn h() -> Int !nopanic { (if true { fine } else { bad }, 1).0(1) }"),
         ("tuple", "pub fn h() -> Int !nopanic { in_tuple((|x| bad(x), 1)) }"),
         ("tuple in a variable", "pub fn h() -> Int !nopanic {\n    let held = (bad, 1)\n    in_tuple(held)\n}"),
         ("tuple chosen by if", "pub fn h(c: Bool) -> Int !nopanic { in_tuple(if c { (fine, 1) } else { (bad, 1) }) }"),
@@ -960,6 +963,18 @@ fn functions_inside_values_and_exits_are_held_to_the_bound() {
         ("a value of the callee's own effect parameter", "fn held[e](f: |Int| -> Int !e) -> Int !e {\n    var g = f\n    g = bad\n    g(1)\n}\npub fn h() -> Int !nopanic { held(fine) }"),
         ("a closure of the callee's own effect parameter", "fn held[e](f: |Int| -> Int !e) -> Int !e {\n    let p: (|Int| -> Int !e, Int) = (|x| x / (x - x), 1)\n    let (g, n) = p\n    f(g(n))\n}\npub fn h() -> Int !nopanic { held(fine) }"),
     ];
+    // Where nothing asks for a bound, a value chosen between functions with and without one goes anywhere.
+    let free = "fn call(f: |Int| -> Int) -> Int { f(1) }\nfn main() {\n    let c = true\n    print(call(if c { fine } else { bad }))\n    print((if c { fine } else { bad })(1))\n    print(call(match c {\n        true => fine\n        false => bad\n    }))\n}\n";
+    assert_eq!(codes(&format!("{head}{free}")).into_iter().filter(|c| c != "W0006").collect::<Vec<_>>(), Vec::<String>::new(), "unbounded uses must check clean");
+    let noalloc = "fn grow(x: Int) -> Str { \"{x}\" }\nfn apply[e](p: (|Int| -> Str !e, Int)) -> Str !e {\n    let (f, x) = p\n    f(x)\n}\n";
+    let allocating = [
+        ("return of a closure", "pub fn h() -> Str !noalloc {\n    let make: || -> (|Int| -> Str !noalloc) !noalloc = || {\n        return |x| grow(x)\n    }\n    make()(1)\n}"),
+        ("tuple", "pub fn h() -> Str !noalloc { apply((|x| grow(x), 1)) }"),
+    ];
+    for (what, body) in allocating {
+        let got = codes(&format!("{noalloc}{body}\nfn main() {{}}\n"));
+        assert!(got.iter().any(|c| ["E0511", "E0513", "E0514"].contains(&c.as_str())), "{what}: refusal expected, got {got:?}");
+    }
     for (what, body) in refused {
         let got = codes(&format!("{head}{body}\nfn main() {{}}\n"));
         assert!(got.iter().any(|c| ["E0512", "E0513", "E0514"].contains(&c.as_str())), "{what}: refusal expected, got {got:?}");
