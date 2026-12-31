@@ -4,7 +4,7 @@
 //! (`try_join`), and the program goes on; a trap the step cannot give away ends the program as without the switch (`Shared.lock` and `update_owned`, a variable's cell that
 //! a closure changes in place, the scheduler's word held, a callback that C called, a stack overflow, out of memory). The rows: the supervised programs of `tests/traps`
 //! (`s*`) and the isolated servers of `tests/isolate` (`i*`) run natively with 1, 4 and 8 threads and say what the interpreter says, the programs of `tests/contain`
-//! (`k*`: 1,000 traps in `modify` against readers, a handler that allocates, a lock held by another thread, 10,000 traps from the bottom of a recursion), the `--check-leaks`
+//! (`k*`: 1,000 traps in `modify` against readers, `Shared` values left whole and released, a handler that allocates, a lock held by another thread, 10,000 traps from the bottom of a recursion), the `--check-leaks`
 //! note, and the refusals.
 
 mod common;
@@ -116,6 +116,57 @@ fn what_always_ends_the_program_still_ends_it() {
             assert_eq!(want.status, 101, "{name} on the interpreter");
             assert_eq!(first_error(&got.stderr), first_error(&want.stderr), "{name} with {threads} threads");
             assert_eq!(got.stderr.matches("error: ").count(), 1, "{name}: one report: {}", got.stderr);
+        }
+    }
+}
+
+/// A closure of `read`, `update`, `modify`, `get` or `set` that changed a copy of the value and then trapped leaves the cell as it was, natively as on the interpreter,
+/// with and without the optimizer (which inlines the closure).
+#[test]
+fn a_trap_leaves_a_shared_value_as_it_was() {
+    if !here() {
+        return;
+    }
+    let want = "list 0 4\nlist after [3, 1, 2, 7, 5]\nstruct [3, 1, 2] a2\nnested [[1], [2, 3]] 1 3\nothers 1 [1] ab2 ([1, 2], \"x3\") 2\nmany 101\n";
+    let o = interp(&contain_dir(), "k07_shared_rollback");
+    assert_eq!(lf(&o.stdout), want, "{}", o.stderr);
+    for flags in [&[][..], &["--no-opt"]] {
+        row("k07_shared_rollback", want, &["1", "8"], flags);
+    }
+}
+
+/// With no trap, what the cells and the frames hold is released: no leak is reported, and a build that never uses a freed block again says the same.
+#[test]
+fn a_shared_value_under_containment_is_released() {
+    if !here() {
+        return;
+    }
+    let want = "3 [\"y3\"]\n[[9]]\n[1] [0, 1, 2]\n201\n";
+    for flags in [&["--check-leaks"][..], &["--check-leaks", "--no-opt"]] {
+        row("k08_shared_released", want, &["1", "8"], flags);
+    }
+    let scratch = common::scratch("contain-quarantine");
+    std::fs::copy(contain_dir().join("k08_shared_released.sq"), scratch.join("p.sq")).unwrap();
+    let exe = scratch.join(if cfg!(windows) { "p.exe" } else { "p.bin" });
+    let out = exe.to_string_lossy().into_owned();
+    let o = common::siq_in_env(&scratch, &["build", "p.sq", "--contain-traps", "-o", &out], "SIQ_QUARANTINE", "1".as_ref());
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let o = run_exe(&exe, "8");
+    assert_eq!((o.status, lf(&o.stdout).as_str()), (0, want), "{}", o.stderr);
+}
+
+/// A trap while the cell of an outer `var` with a heap value is changed in place, or with more locks held than the runtime notes, ends the program.
+#[test]
+fn a_captured_list_or_too_many_locks_end_the_program() {
+    if !here() {
+        return;
+    }
+    for name in ["k09_captured_list", "k10_eight_locks"] {
+        for flags in [&[][..], &["--no-opt"]] {
+            let (_scratch, exe) = build(&contain_dir(), name, flags);
+            let o = run_exe(&exe, "1");
+            assert_eq!((o.status, o.stdout.as_str()), (101, ""), "{name}: {}", o.stderr);
+            assert_eq!(o.stderr.matches("error: ").count(), 1, "{name}: one report: {}", o.stderr);
         }
     }
 }
