@@ -52,6 +52,8 @@ secret.REDACTED                        "<redacted>", what Show writes
 
 Built in the same way: the value sits behind a closure, which has no JSON form, no equality and no order, so the compiler's own rules refuse what a library function would otherwise have to remember to refuse. `siq fix` never offers `reveal` (no fix of any diagnostic writes a name of the table of releases in `selfhost/src/releases.sq`, tested); the fix of a refusal is to leave the value in its wrapper.
 
+The library's own values that hold a key, a password or a session secret (the key pairs of `mlkem`, `mldsa` and `slhdsa`, `crypto.Aead`, the hashers, `tls.Identity`, `pg.Core`, `netplay`, `save.Format`, `proc.Command`, the hpack and h2 state) have a `Show` of their own that writes `<redacted>`; `http`, `ws` and `web` write it for the values of the authorization, cookie and API key headers. A field that is plain `Bytes` or `Str` (`kp.dk`, a header list, a URL with a token in its query) prints as any other.
+
 ## `reveal`, the count, `--sim`
 
 `reveal` is the one release. Every call adds one to `secret.releases()`. Under `siq test --sim` it also draws one number (bound 2) from the seed's stream, so a release shows as `draw 2 -> n` in the `--trace` file and changes the trace hash: a test can pin the number of releases. `equal` and `equal_text` read both values without counting a release (only the one bit of the answer leaves; see the oracle below). The counter is one word per program, added to with one atomic step: exact on every thread, `par_map` and `task.pool` included (9.749; before, a load and a store lost about a fifth of the releases of 1000 parallel calls).

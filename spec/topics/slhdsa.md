@@ -43,7 +43,7 @@ sign(p, sk, msg, ctx, addrnd)->Res[Bytes, Err]   addrnd: n bytes; sign_determini
 verify(p, pk, msg, sig, ctx)->Bool               false for every bad input (sizes, a context over 255 bytes), never a trap
 sign_prehash(p, sk, msg, ctx, ph, addrnd)  sign_prehash_hedged(p, sk, msg, ctx, ph)  verify_prehash(p, pk, msg, sig, ctx, ph)   HashSLH-DSA, ph: mldsa.Prehash
 sign_internal(p, sk, mp, addrnd)  verify_internal(p, pk, mp, sig)    the standard's internal functions (M' built by the caller)
-check_pk(p, pk)->Res[(), Err]  check_sk(p, sk)  KeyPair { pk, sk }  (no Show and no Eq)   Err: SeedLength PkLength SkLength SigLength CtxLength
+check_pk(p, pk)->Res[(), Err]  check_sk(p, sk)  KeyPair { pk, sk }  (Show hides sk; no Eq; sk is plain Bytes: do not print it)   Err: SeedLength PkLength SkLength SigLength CtxLength
 tweakable_hash(pk_seed, adrs, m)->Bytes          SHAKE256(PK.seed, ADRS, M) of n bytes, the function the signing code does on lanes: for tests
 ```
 
