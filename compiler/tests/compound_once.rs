@@ -97,6 +97,10 @@ fn a_receiver_through_an_index_is_compared_with_the_places_of_the_call() {
         let (ok, text) = common::check(&main(body));
         assert!(ok, "{body}: {text}");
     }
+    for body in ["var l=[3,1]\nl[0..2].sort()", "var l=[[1]]\nl[0..1].push([2])"] {
+        let (ok, text) = common::check(&main(body));
+        assert!(!ok && text.contains("error[E0451]"), "{body}: {text}");
+    }
     let method = |body: &str| format!("{}fn main(){{\nvar h=H{{rows:[P{{n:1,xs:[]}}],g:[0],cur:0}}\nh.two()\nprint(\"{{h.cur}}\")\n}}\n", RECV.replace("BODY", body));
     let (ok, text) = common::check(&method("self.rows[self.cur].add(mut self.rows[0].n)"));
     assert!(!ok && text.contains("error[E0452]"), "{text}");
