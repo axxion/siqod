@@ -334,6 +334,40 @@ fn every_kind_of_trap_says_the_same_words_on_every_backend() {
     assert!(findings.is_empty(), "{}", findings.join("\n"));
 }
 
+/// An index or a bound of a slice of type `U64` past every length traps with the value as the `U64` it is, not as the `Int` its bits are, in the same
+/// words on every backend; a `U64` index inside the bounds reads and writes as any other.
+#[test]
+fn an_index_of_type_u64_says_its_value_on_every_backend() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("list-get", "let xs=[10,20]\nprint(xs[i])", "index 9223372036854775808 out of bounds for length 2"),
+        ("list-set", "var xs=[10,20]\nxs[i]=1\nprint(xs)", "index 9223372036854775808 out of bounds for length 2"),
+        ("list-add", "var xs=[10,20]\nxs[i]+=1\nprint(xs)", "index 9223372036854775808 out of bounds for length 2"),
+        ("nested", "var g=[[1],[2]]\ng[0][i]=1\nprint(g)", "index 9223372036854775808 out of bounds for length 1"),
+        ("array-get", "let a:Array[Int,3]=[1,2,3]\nprint(a[i])", "index 9223372036854775808 out of bounds for length 3"),
+        ("array-set", "var a:Array[Int,3]=[1,2,3]\na[i]=4\nprint(a[0])", "index 9223372036854775808 out of bounds for length 3"),
+        ("text", "let s=\"h\\u{e9}y\"\nprint(s[i])", "index 9223372036854775808 out of bounds for length 3"),
+        ("bytes", "let b=\"ab\".to_bytes()\nprint(b[i])", "index 9223372036854775808 out of bounds for length 2"),
+        ("buf", "let b:Buf[U8]=Buf.new(2)\nprint(b[i])", "index 9223372036854775808 out of bounds for length 2"),
+        ("slice", "let xs=[10,20]\nprint(xs[0..i])", "slice 0..9223372036854775808 out of bounds for length 2"),
+        ("slice-from", "let xs=[10,20]\nprint(xs[i..])", "slice 9223372036854775808..2 out of bounds for length 2"),
+        ("slice-to", "let xs=[10,20]\nprint(xs[..=i])", "slice 0..9223372036854775808 out of bounds for length 2"),
+        ("text-slice", "let s=\"ab\"\nprint(s[i..i])", "slice 9223372036854775808..9223372036854775808 out of bounds for length 2"),
+        ("inside", "var xs=[10,20,30]\nlet j=i>>63\nxs[j]+=1\nprint(\"{xs[j]} {xs[j..]} {xs[..=j]} {\"abc\"[j]} {\"abc\"[j..]}\")", ""),
+    ];
+    let wasm = wasm_runtime();
+    let arm = qemu_aarch64();
+    for (kind, body, words) in cases {
+        let dir = common::scratch(&format!("u64index-{kind}"));
+        std::fs::write(dir.join("p.sq"), format!("fn top()->U64{{\n9223372036854775808\n}}\nfn main(){{\nlet i=top()\nprint(\"before\")\n{body}\n}}\n")).unwrap();
+        for (name, r) in run_all(&dir, &wasm, arm) {
+            let o = r.unwrap_or_else(|e| panic!("{kind}: {name}: {e}"));
+            let out = o.stdout.replace("\r\n", "\n");
+            let want = if words.is_empty() { (0, "before\n21 [21, 30] [10, 21] b bc\n") } else { (101, "before\n") };
+            assert_eq!((o.status, out.as_str(), o.trap.as_str()), (want.0, want.1, *words), "{kind}: {name}");
+        }
+    }
+}
+
 /// `s[i]` of a text is the character `i` (code points, as `s[a..b]` counts them) on every backend (6.3b2a: natively it
 /// was `E0481`), and a message with an interpolation of `assert` is printed like a literal one.
 #[test]
