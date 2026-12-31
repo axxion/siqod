@@ -584,6 +584,47 @@ fn a_malicious_archive_is_refused_at_unpack_and_writes_nothing_outside_the_targe
     done(&dir);
 }
 
+/// An archive file longer than any archive may be is refused by its size, before anything of it is judged; one of exactly
+/// that size is read.
+#[test]
+fn an_archive_file_over_the_limit_is_not_read_whole() {
+    let dir = scratch("toolong");
+    let most = 16_777_216 + 8;
+    for (len, words) in [(most, "no `SIQPKG` header"), (most + 1, "the archive file is over 16777224 bytes")] {
+        let file = dir.join("big.siqpkg");
+        std::fs::write(&file, vec![b'x'; len]).unwrap();
+        let o = siq(&dir, &["pkg", "unpack", file.to_str().unwrap()]);
+        assert_ne!(o.status, 0, "{len}: {}", o.out);
+        assert!(o.err.contains(words), "{len}: wanted `{words}` in {}", o.err);
+    }
+    done(&dir);
+}
+
+/// "12 directories deep" counts directories, not the name of the file: `pack` and `unpack` agree on both sides of it.
+#[test]
+fn twelve_directories_pack_and_unpack_and_thirteen_are_refused() {
+    let dir = scratch("depth");
+    for (dirs, fits) in [(12, true), (13, false)] {
+        let inner = format!("src{}", "/a".repeat(dirs - 1));
+        let name = format!("{inner}/f.sq");
+        let file = dir.join(format!("deep{dirs}.siqpkg"));
+        std::fs::write(&file, archive(0, &[("siq.toml", TOML.len(), TOML), (&name, 3, b"//\n")])).unwrap();
+        let p = lib(&dir, &format!("deep{dirs}"), "0.1.0", "", "", PURE);
+        std::fs::create_dir_all(p.join(&inner)).unwrap();
+        std::fs::write(p.join(&name), "// nothing\n").unwrap();
+        let unpacked = siq(&dir, &["pkg", "unpack", file.to_str().unwrap()]);
+        let packed = siq(&p, &["pkg", "pack"]);
+        if fits {
+            assert_eq!(unpacked.status, 0, "{dirs}: {}", unpacked.err);
+            assert_eq!(packed.status, 0, "{dirs}: {}", packed.err);
+        } else {
+            assert!(unpacked.status != 0 && unpacked.err.contains("13 directories deep"), "{}", unpacked.err);
+            assert!(packed.status != 0 && packed.err.contains("deeper than 12 directories"), "{}", packed.err);
+        }
+    }
+    done(&dir);
+}
+
 #[test]
 fn a_malicious_release_in_a_registry_places_nothing_outside_the_package_directory() {
     let dir = scratch("evilreg");
