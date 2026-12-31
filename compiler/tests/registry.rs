@@ -584,6 +584,31 @@ fn a_malicious_archive_is_refused_at_unpack_and_writes_nothing_outside_the_targe
     done(&dir);
 }
 
+/// "12 directories deep" counts directories, not the name of the file: `pack` and `unpack` agree on both sides of it.
+#[test]
+fn twelve_directories_pack_and_unpack_and_thirteen_are_refused() {
+    let dir = scratch("depth");
+    for (dirs, fits) in [(12, true), (13, false)] {
+        let inner = format!("src{}", "/a".repeat(dirs - 1));
+        let name = format!("{inner}/f.sq");
+        let file = dir.join(format!("deep{dirs}.siqpkg"));
+        std::fs::write(&file, archive(0, &[("siq.toml", TOML.len(), TOML), (&name, 3, b"//\n")])).unwrap();
+        let p = lib(&dir, &format!("deep{dirs}"), "0.1.0", "", "", PURE);
+        std::fs::create_dir_all(p.join(&inner)).unwrap();
+        std::fs::write(p.join(&name), "// nothing\n").unwrap();
+        let unpacked = siq(&dir, &["pkg", "unpack", file.to_str().unwrap()]);
+        let packed = siq(&p, &["pkg", "pack"]);
+        if fits {
+            assert_eq!(unpacked.status, 0, "{dirs}: {}", unpacked.err);
+            assert_eq!(packed.status, 0, "{dirs}: {}", packed.err);
+        } else {
+            assert!(unpacked.status != 0 && unpacked.err.contains("13 directories deep"), "{}", unpacked.err);
+            assert!(packed.status != 0 && packed.err.contains("deeper than 12 directories"), "{}", packed.err);
+        }
+    }
+    done(&dir);
+}
+
 #[test]
 fn a_malicious_release_in_a_registry_places_nothing_outside_the_package_directory() {
     let dir = scratch("evilreg");
