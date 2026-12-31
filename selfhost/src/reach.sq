@@ -187,6 +187,10 @@ out
 /// The names of the links (symbolic links and, on Windows, junctions) in the directory `dir`: one listing by the system's own shell, written to `tmp` (removed again).
 /// Empty when `dir` has none or is not there.
 pub fn links_in(dir:Str,tmp:Str)->List[Str]!fs!env!unsafe!ffi{
+// A name too long for a line of the shell is looked at here, one entry at a time.
+if weight(quoted(dir))>MAX_ITEMS{
+return links_listed(dir)
+}
 let _gone=fs.remove(tmp)
 if windows(){
 let _r=spawn.run("dir /AL /B {quoted(dir)} > {quoted(tmp)} 2>nul")
@@ -209,6 +213,77 @@ err(_)=>{}
 }
 let _gone2=fs.remove(tmp)
 names
+}
+// What one line of the shell is given of quoted names (bytes, a `%` counted twice as the batch file doubles it). Well below what `cmd` reads
+// (`spawn.MAX_BATCH_LINE`): a line it refused would read as "no link".
+const MAX_ITEMS:Int=6000
+fn weight(item:Str)->Int{
+var n=item.byte_len()+1
+for b in item.bytes(){
+if b==37{
+n+=1
+}
+}
+n
+}
+// The quoted names in groups that each fit one line, or `none` when one of them alone does not.
+fn grouped(paths:List[Str])->Opt[List[List[Str]]]!env{
+var out:List[List[Str]]=[]
+var group:List[Str]=[]
+var used=0
+for p in paths{
+let item=quoted(p)
+let w=weight(item)
+if w>MAX_ITEMS{
+return none
+}
+if group.len()==32 or used+w>MAX_ITEMS{
+out.push(group)
+group=[]
+used=0
+}
+group.push(item)
+used+=w
+}
+if not group.is_empty(){
+out.push(group)
+}
+some(out)
+}
+fn links_listed(dir:Str)->List[Str]!fs{
+var names:List[Str]=[]
+match fs.list_dir(dir){
+ok(all)=>{
+for n in all{
+if manifest.linked("{dir}/{n}"){
+names.push(n)
+}
+}
+}
+err(_)=>{}
+}
+names
+}
+// `link_inside` without the shell, for a name too long for it: a tree deeper than the walk looks counts as having a link.
+fn link_walk(dir:Str,depth:Int)->Bool!fs{
+if depth>64{
+return true
+}
+match fs.list_dir(dir){
+ok(names)=>{
+for n in names{
+if n==".git"{
+continue
+}
+let at="{dir}/{n}"
+if manifest.linked(at)or link_walk(at,depth+1){
+return true
+}
+}
+}
+err(_)=>{}
+}
+false
 }
 fn trust_names()->List[Str]{
 [".git",".claude",".cursor",".vscode",".mcp.json","agents.md","claude.md","siq.toml","siq.lock"]
@@ -281,41 +356,43 @@ if windows(){
 // the attributes `cmd` prints for a name is `l`). The last name is looked at, not followed.
 fn any_link(paths:List[Str])->Bool!fs!env!unsafe!ffi{
 // A command line is bounded (8191 characters in `cmd`): many paths go in groups.
-if paths.len()>32{
-var at=0
-while at<paths.len(){
-let to=if at+32<paths.len(){at+32}else{paths.len()}
-if any_link(part(paths,at,to)){
+let groups=match grouped(paths){
+some(g)=>g
+none=>{
+for p in paths{
+if manifest.linked(p){
 return true
 }
-at=to
 }
 return false
 }
-if paths.is_empty(){
-return false
 }
-let items=paths.map(|x|quoted(x))
-if windows(){
+for items in groups{
+let found=if windows(){
 spawn.run("(for %I in ({items.join(" ")}) do @echo %~aI) | findstr /R \"^........l\" >nul")==0
 }else{
 spawn.run("for p in {items.join(" ")}; do [ -L \"$p\" ] && exit 3; done; exit 0")==3
 }
+if found{
+return true
 }
-// The items `from` to `to` (not including) of a list.
-fn part(xs:List[Str],from:Int,to:Int)->List[Str]{
-var out:List[Str]=[]
-for i in from..to{
-out.push(xs[i])
 }
-out
+false
 }
 // Whether a link is anywhere below one of the directories `dirs`, asked of the system in groups.
 fn link_inside_any(dirs:List[Str])->Bool!fs!env!unsafe!ffi{
-var at=0
-while at<dirs.len(){
-let to=if at+32<dirs.len(){at+32}else{dirs.len()}
-let items=part(dirs,at,to).map(|x|quoted(x))
+let groups=match grouped(dirs){
+some(g)=>g
+none=>{
+for d in dirs{
+if link_walk(d,0){
+return true
+}
+}
+return false
+}
+}
+for items in groups{
 let found=if windows(){
 spawn.run("dir /AL /S /B {items.join(" ")} 2>nul | findstr /R \".\" >nul")==0
 }else{
@@ -324,17 +401,12 @@ spawn.run("find {items.join(" ")} -name .git -prune -o -type l -print 2>/dev/nul
 if found{
 return true
 }
-at=to
 }
 false
 }
 // Whether a link is anywhere below the directory `dir` (the contents of `.git` are not looked at).
 fn link_inside(dir:Str)->Bool!fs!env!unsafe!ffi{
-if windows(){
-spawn.run("dir /AL /S /B {quoted(dir)} 2>nul | findstr /R \".\" >nul")==0
-}else{
-spawn.run("find {quoted(dir)} -name .git -prune -o -type l -print 2>/dev/null | grep -q .")==0
-}
+link_inside_any([dir])
 }
 /// The path `p` as a child process gets it (`root` is absolute, with `/` and no trailing `/`),
 /// or the refusal that names the rule. `write` is for a path the tool rewrites or creates. A path in a package whose `siq.toml` names a `path` dependency that is not
