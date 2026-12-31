@@ -582,3 +582,31 @@ fn a_ceiling_is_never_taken_and_not_held() {
     let o = run(&dir, &["build", "-o", "p.bin", "--", "args.sq"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
 }
+
+/// Programs that tell the checker apart from a copy of it with one wrong edit (`fuzz/effects.py mutants`): what `check --effects` says of `main`, and the lines
+/// of its W0019 (no effects: the program is refused with `E0440`).
+const TOLD_APART: &[(&str, &str, &str, &[&str])] = &[
+    // a function argument that only holds a function value is still followed: the closure given next to it is not kept
+    ("an argument that holds a function", "fn p(x:List[||->()],f:||->Bool){}\nfn main(){\nwith fs=fs.memory(){\np([],||fs.exists(\"a\"))\n}\n}\n", "fs", &["4"]),
+    ("a receiver that holds a function", "fn main(){\nlet l:List[||->()]=[]\nwith fs=fs.memory(){\nl.map(|_|fs.exists(\"a\"))\n}\n}\n", "fs", &["4"]),
+    ("a closure the call may give back", "fn h(g:||->Bool)->||->(){||{}}\nfn main(){\nwith fs=fs.memory(){\nh(||fs.exists(\"a\"))\n}\n}\n", "fs", &["4"]),
+    ("a function argument of an effect variable", "fn ap[e](f:||->()!e)!e{}\nfn fw[e](g:||->()!e)!fs{ap(g)}\nfn main(){\nfw(||{})\n}\n", "", &[]),
+];
+
+#[test]
+fn the_programs_that_tell_the_checker_from_a_mutant_of_it() {
+    let dir = common::scratch("ceiling-told-apart");
+    for (name, src, effects, lines) in TOLD_APART {
+        write(&dir, "p.sq", src);
+        let o = run(&dir, &["check", "--effects", "p.sq"]);
+        let text = format!("{}{}", o.stdout, o.stderr).replace("\r\n", "\n");
+        if effects.is_empty() {
+            assert!(o.status != 0 && text.contains("error[E0440]"), "{name}: {text}");
+        } else {
+            assert_eq!(o.status, 0, "{name}: {text}");
+            assert!(text.lines().any(|l| l == format!("main: {effects}")), "{name}: {text}");
+        }
+        let warned: Vec<&str> = text.split("warning[").filter(|w| w.starts_with("W0019")).filter_map(|w| w.split("--> p.sq:").nth(1)?.split(':').next()).collect();
+        assert_eq!(&warned, lines, "{name}: {text}");
+    }
+}

@@ -1051,6 +1051,14 @@ fn new_flow(target:Int,m:Marks,handler:Str,call_end:Int)->Flow{
 Flow{target:target,in_block:m.made,holds:[],marked:m.outer,births:[],pools:[],out:false,inner:0,handler:handler,call_end:call_end,how:""}
 }
 
+// Whether an argument but `but` holds the value that is followed.
+fn other_holds(held:List[Bool],but:Int)->Bool{
+for i in 0..held.len(){
+if i!=but and held[i]{ return true }
+}
+false
+}
+
 const TO_A_CALL:Str="into a function that may keep it"
 
 fn go_out(mut f:Flow,how:Str){
@@ -1101,6 +1109,8 @@ cont:List[List[Int]]
 ret:List[List[Int]]
 // Whether a `return` of the function value looked at gives such a handle.
 gives:Bool
+// Every call that gives a handle starts a task: the body of a function that gives one is looked at (`hands_over`).
+all:Bool
 }
 const KEEPS_HANDLES:List[Str]=["push","push_back","push_front","extend","insert","reverse","reserve","len","is_empty","is_some","is_none","contains_key","keys","map","for_each","flat_map","any","all","is_done","poll","cancel"]
 const SEVERAL:Int=0-(1<<40)
@@ -1136,6 +1146,14 @@ STail=>if items.len()==1{all_of(prog,items[0])}else{e}
 _=>e
 }
 _=>e
+}
+}
+
+// Whether the value chosen on is an index: the parts of a `SBranch` are then the elements of a list, not the arms of an `if`.
+fn is_index(e:core_ir.CoreExpr)->Bool{
+match e.ty{
+TBool=>false
+_=>true
 }
 }
 
@@ -1177,6 +1195,8 @@ fixed:List[Int]
 done:Map[Str,Bool]
 judged:Map[Str,Bool]
 cands:List[Unfaked]
+// What `hands_over` found, by the key of the function.
+handed:Map[Str,Bool]
 // What `marks_of` found, by the place of the block.
 blocks:Map[Int,Marks]
 // Where the walk is: inside a function value, in what may run after the function, in what may run after a function value inside it was called, in a closure whose type lists its effects.
@@ -1201,7 +1221,7 @@ fn_pkg:pkg,is_lib:is_lib,in_test:in_test,
 facts:empty_facts(),found:[],handled:[],io_input:0,with_handled:[],with_io:0,unsafe_depth:0,
 ret_effects:ret_effects,direct_los:[],limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
-cands:[],blocks:Map.new(),
+cands:[],handed:Map.new(),blocks:Map.new(),
 inner:false,later:false,deep:false,told:false,owned:"",called:Set.new(),scopes:[],scope_mark:0,root:core_ir.unit(0,0),
 }
 }
@@ -1249,7 +1269,7 @@ fn_pkg:self.fn_pkg,is_lib:self.is_lib,in_test:self.in_test,
 facts:empty_facts(),found:[],handled:self.handled,io_input:self.io_input,with_handled:self.with_handled,with_io:self.with_io,unsafe_depth:self.unsafe_depth,
 ret_effects:[],direct_los:self.direct_los,limit:limit,
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
-cands:[],blocks:Map.new(),
+cands:[],handed:Map.new(),blocks:Map.new(),
 inner:false,later:false,deep:false,told:false,owned:self.owned,called:self.called,scopes:self.scopes,scope_mark:self.scope_mark,root:self.root,
 }
 }
@@ -1262,7 +1282,7 @@ fn_pkg:self.fn_pkg,is_lib:self.is_lib,in_test:self.in_test,
 facts:empty_facts(),found:[],handled:[],io_input:0,with_handled:[],with_io:0,unsafe_depth:self.unsafe_depth,
 ret_effects:[],direct_los:self.direct_los,limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
-cands:[],blocks:Map.new(),
+cands:[],handed:Map.new(),blocks:Map.new(),
 inner:false,later:false,deep:false,told:false,owned:self.owned,called:self.called,scopes:self.scopes,scope_mark:0,root:self.root,
 }
 }
@@ -1471,7 +1491,7 @@ if pools.len()==births.len()and pools[0]>=0 and pools.all(|p|p==pools[0]){ ways.
 var started:Set[Int]=Set.new()
 for b in births{ started.insert(b) }
 for pool in ways{
-var w=Waits{births:started,pool:pool,handles:m.handles,filled:m.filled,live:[],makers:[],kept:[],lost:false,dead:false,fuel:m.nodes*32+1000,brk:[],cont:[],ret:[],gives:false}
+var w=Waits{births:started,pool:pool,handles:m.handles,filled:m.filled,live:[],makers:[],kept:[],lost:false,dead:false,fuel:m.nodes*32+1000,brk:[],cont:[],ret:[],gives:false,all:false}
 let v=self.pend(user,mut w)
 if v==NONE_HELD and not w.lost and w.live.is_empty(){ return true }
 }
@@ -1662,6 +1682,8 @@ var v=NONE_HELD
 for x in items{
 let o=self.pend(x,mut w)
 if o==HANDLE and not self.is_handle(e)and self.root_local(x).is_none(){ w.lost=true }
+// (one handle taken out of a temporary that may have had several: `[a,b][0]`, `(a,b).0`)
+if o==HANDLE and self.at_most_one(e.ty)and not self.at_most_one(x.ty)and self.root_local(x).is_none(){ w.lost=true }
 v=more_of(v,o)
 }
 if kind==core_ir.SeqKind.STry{ self.leave_body(mut w) }
@@ -1757,6 +1779,15 @@ NONE_HELD
 }
 SMatch(n,locals)=>self.pend_match(items,n,locals,mut w)
 SBranch(n)=>{
+// An element picked out of a list written in place (`[a,b][0]`): every element runs, one is kept.
+if n==1 and items.len()>1 and is_index(items[0]){
+let _=self.pend(items[0],mut w)
+var v=NONE_HELD
+for k in 1..items.len(){ v=more_of(v,self.pend_moved(items[k],mut w)) }
+// (which of them is picked is not known here)
+if v!=NONE_HELD and items.len()>2{ w.lost=true }
+return v
+}
 for k in 0..n{ if k<items.len(){ let _=self.pend(items[k],mut w) } }
 if w.dead{ return NONE_HELD }
 self.pend_arms(items,n,items.len()<n+2,mut w)
@@ -1863,6 +1894,53 @@ _=>false
 }
 }
 
+// Whether a value of the type `t` holds one handle at most: a handle, or an `Opt` or `Res` of one.
+fn at_most_one(self,t:types.Ty)->Bool{
+if self.one_handle(t){ return true }
+match t{
+TAdt(i,xs)=>i<2 and not xs.is_empty()and self.one_handle(xs[0])and(xs.len()<2 or not self.holds_handle(xs[1],0))
+_=>false
+}
+}
+
+// Whether the handle a call gives stands for every task the function called has started and every handle it was given: the library's functions, and a function of the
+// program whose body waits for all of them but what it gives back. `got` are the arguments that have a handle. A trait method and a function value are not looked into.
+fn hands_over(mut self,target:core_ir.CallTarget,got:List[Int])->Bool{
+let (key,std)=match target{
+CFn(id)=>(self.prog.fn_targets[id].key,self.prog.fn_targets[id].pkg=="std")
+CImplMethod(id)=>(self.prog.impl_targets[id].key,self.prog.impl_targets[id].pkg=="std")
+CBuiltin{..}=>("",false)
+CTraitMethod(_)|CFnVal{..}|CInvariant{..}=>("",false)
+}
+if std{ return true }
+if key==""{ return false }
+let seen="{key}|{got}"
+match self.handed.get(seen){
+some(x)=>return x
+none=>{}
+}
+let fi=match self.memo.fn_idx.get(key){
+some(i)=>i
+none=>return false
+}
+// (a function that calls itself is not followed)
+let _=self.handed.insert(seen,false)
+let f=self.prog.fns[fi]
+let m=self.marks_of(f.body)
+var given:List[Int]=[]
+for i in got{
+// (a handle in a parameter that has no name cannot be followed)
+if i>=f.params.len()or f.params[i].0<0{ return false }
+given.push(f.params[i].0)
+}
+var w=Waits{births:Set.new(),pool:-1,handles:m.handles,filled:m.filled,live:[],makers:[],kept:[],lost:false,dead:false,fuel:m.nodes*32+1000,brk:[],cont:[],ret:[],gives:false,all:true}
+for p in given{ w.handles.insert(p) }
+let v=self.pend_closure(f.body,given,mut w)
+let ok=v!=-1 and not w.lost
+let _=self.handed.insert(seen,ok)
+ok
+}
+
 fn pend_call(mut self,e:core_ir.CoreExpr,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],mut w:Waits)->Int{
 let gives_handle=self.is_handle(e)
 var called=NONE_HELD
@@ -1942,16 +2020,21 @@ if v==HANDLE and is_std and args.len()==1 and(name=="pop"or name=="pop_front"or 
 let l=bare(args[0])
 if l>=0 and w.filled.get(l)==some(1)and not w.live.contains(SEVERAL-l){ let_go(mut w,l) }
 }
+// (`[a,b].first()`, `l.map(..).take(1)`: what is not named by a local and not given back is gone)
+if v==HANDLE and gives_handle and self.root_local(args[0]).is_none()and not self.at_most_one(args[0].ty)and not(is_std and(name=="enumerate"or name=="reversed"or name=="map"or name=="push"or name=="push_back"or name=="push_front")){ w.lost=true }
 if v==HANDLE and not gives_handle{
 if self.root_local(args[0]).is_none(){ w.lost=true }
 // (`clear`, `truncate`, .. drop handles: any method of the library but those known to keep them)
 if is_std and not KEEPS_HANDLES.contains(name){ w.lost=true }
 }
 }
+// The arguments that have a handle, which the function called is asked about.
+var got:List[Int]=if is_method and v==HANDLE{[0]}else{[]}
 let stores=is_method and is_std and(name=="push"or name=="push_back"or name=="push_front"or name=="extend"or name=="insert")
 for k in(if is_method{1}else{0})..args.len(){
 let o=self.pend_moved(args[k],mut w)
 if o==NONE_HELD{ continue }
+if o==HANDLE{ got.push(k) }
 if stores and o==HANDLE{
 match self.root_local(args[0]){
 some(d)=>if name=="insert"and w.live.contains(d){
@@ -1964,11 +2047,20 @@ none=>w.lost=true
 }else if is_value{
 v=more_of(v,o)
 }else if gives_handle{
+// The handle given back need not be the one that was given: `unwrap_or(h)` and `zip` of the library drop one, a function of the program is asked.
+if o==HANDLE and is_std or o==MAKER and not is_std{ w.lost=true }
 v=HANDLE
 }else{ w.lost=true }
 }
 if w.lost or w.dead{ return NONE_HELD }
+if gives_handle and not is_std and not is_value and not got.is_empty()and not self.hands_over(target,got){ w.lost=true }
+if w.all and gives_handle and v==NONE_HELD and not is_value{
+if not self.hands_over(target,got){ w.lost=true }
+return HANDLE
+}
 if w.births.contains(core_ir.span_key(e.span)){
+// (the call that is waited for may have started more than the task whose handle it gives)
+if gives_handle and not self.hands_over(target,got){ w.lost=true }
 if w.pool>=0{
 if not w.kept.contains(w.pool)and not w.live.contains(w.pool){ w.live.push(w.pool) }
 return NONE_HELD
@@ -2102,6 +2194,15 @@ _=>{}
 }
 }
 let arg_start=if has_recv{1}else{0}
+// Which arguments hold the value. A function called with it may hand it to a function it is given: the parameters of a closure written there receive it.
+var held:List[Bool]=[]
+var any_held=holds
+for i in 0..args.len(){
+let h=i>=arg_start and self.flows_out(mut f,user,args[i])
+held.push(h)
+if h{ any_held=true }
+}
+if any_held{ self.hand_to_closures(mut f,user,target,args,holds,held) }
 if has_recv and mname=="join"and args.len()==1{
 return holds and self.may_hold(e)
 }
@@ -2120,9 +2221,27 @@ if self.may_hold(args[0]){ shared_mut=true }else{ waits=true }
 _=>{}
 }
 }
+// A function value that may keep what it is called with, and that is not written here, is given the value: `apply(f,keep)`, `keep(f)`.
+if any_held{
+for i in arg_start..args.len(){
+if(holds or other_holds(held,i))and self.is_sink(f,args[i]){ go_out(mut f,TO_A_CALL) }
+}
+match target{
+CFnVal{callee,..}=>if other_holds(held,-1)and held_by.is_none()and self.is_sink(f,callee){ go_out(mut f,TO_A_CALL) }
+_=>{}
+}
+}
+// A method of the program whose receiver holds the value may put it into what else it is given, or start a task with it.
+if has_recv and holds and owner==""and not waits and may_keep(self.prog,mut self.memo,e.ty,target,args,explicit,0,[]){
+if self.outer_cell_among(f,args,0){ go_out(mut f,TO_A_CALL) }
+if self.is_handle(e){
+self.born(mut f,e,-1)
+result=true
+}
+}
 for i in arg_start..args.len(){
 let a=args[i]
-if not self.flows_out(mut f,user,a){ continue }
+if not held[i]{ continue }
 if shared_mut{
 self.flow_into(mut f,args[0],false)
 if self.may_hold(e){ result=true }
@@ -2138,6 +2257,8 @@ some(d)=>f.in_block.contains(d)and not f.marked.contains(d)
 none=>false
 }
 }else{ false }
+// (a function or a method that is given something made outside the block may put it there)
+if owner==""and self.outer_cell_among(f,args,i){ go_out(mut f,TO_A_CALL) }
 if owner=="task.Scope"or owner=="task.FailScope"or owner=="task.JobPool"{
 let is_pool=owner=="task.JobPool"
 if inside and not is_pool{
@@ -2168,17 +2289,6 @@ self.flow_into(mut f,args[mi],false)
 kept=true
 }
 }
-// (a function that is given something made outside the block may put it there)
-if not has_recv{
-for j in 0..args.len(){
-if j==i or mut_args.contains(j)or not self.holds_cell(args[j].ty,0){ continue }
-let is_outer=match self.root_local(args[j]){
-some(d)=>not f.in_block.contains(d)or f.marked.contains(d)
-none=>true
-}
-if is_outer{ go_out(mut f,TO_A_CALL) }
-}
-}
 if self.may_hold(e){
 result=true
 }else if not kept{
@@ -2186,6 +2296,71 @@ go_out(mut f,TO_A_CALL)
 }
 }
 result
+}
+
+// Whether one of the arguments but `but` (and the receiver of a method, which `held_by` stands for) is a cell made outside the block, or leads to one.
+fn outer_cell_among(self,f:Flow,args:List[core_ir.CoreExpr],but:Int)->Bool{
+for j in 0..args.len(){
+if j==but or not self.holds_cell(args[j].ty,0){ continue }
+let is_outer=match self.root_local(args[j]){
+some(d)=>not f.in_block.contains(d)or f.marked.contains(d)
+none=>true
+}
+if is_outer{ return true }
+}
+false
+}
+
+// Whether calling the function value `e` may put a function value or a handle it is given outside the block: it is not written here (a closure here is walked with its
+// parameters, a function of the program captures nothing), takes such a value, and comes from outside the block or reaches something that does.
+fn is_sink(self,f:Flow,e:core_ir.CoreExpr)->Bool{
+match e.kind{
+CClosure{..}|CFnRef{..}=>return false
+_=>{}
+}
+let takes=match e.ty{
+TFn(ps,_,_)=>ps.any(|p|holds_fn(self.prog,p,0)or self.holds_handle(p,0))
+_=>false
+}
+takes and match self.root_local(e){
+some(d)=>not f.in_block.contains(d)or f.marked.contains(d)
+none=>true
+}
+}
+
+// The parameters of the closures written in the call take the value when something else in the call has it (`holds`: the receiver or the function called, `held`: the
+// arguments), and their bodies are walked again with it, until nothing new holds it.
+fn hand_to_closures(mut self,mut f:Flow,user:core_ir.CoreExpr,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],holds:Bool,held:List[Bool]){
+var here:List[core_ir.CoreExpr]=[]
+for i in 0..args.len(){
+if holds or other_holds(held,i){ here.push(args[i]) }
+}
+match target{
+CFnVal{callee,..}=>if other_holds(held,-1){ here.push(callee) }
+_=>{}
+}
+loop{
+let before=f.holds.len()
+for a in here{
+match a.kind{
+CClosure{params,..}=>for p in params{
+if p.0>=0 and(holds_fn(self.prog,p.1,0)or self.holds_handle(p.1,0))and not f.holds.contains(p.0){ f.holds.push(p.0) }
+}
+_=>{}
+}
+}
+if f.holds.len()==before{ return }
+for a in here{
+match a.kind{
+CClosure{body,..}=>{
+f.inner+=1
+let _=self.flows_out(mut f,user,body)
+f.inner-=1
+}
+_=>{}
+}
+}
+}
 }
 
 fn born(self,mut f:Flow,e:core_ir.CoreExpr,pool:Int){

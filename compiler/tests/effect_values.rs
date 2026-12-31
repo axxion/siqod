@@ -204,3 +204,13 @@ fn the_message_says_what_leaves_the_block_and_how() {
         assert!(!fixed.lines().any(|l| l.starts_with("pub fn go(") && l.contains("!fs")), "{name}: `siq fix` widened the signature\n{fixed}");
     }
 }
+
+/// What a function value given inside another gives is left for later: the `with` block does not discharge it.
+#[test]
+fn a_value_left_by_a_value_is_not_discharged_by_the_block() {
+    let src = "fn _g(){let _=|| ||fs.exists(\"\")}\nfn p(x:||->()!fs){}\nfn f()!fs{}\nfn main(){\nwith fs=fs.memory(){\np(f)\n}\n}\n";
+    let dir = common::program("left_by_a_value.sq", src);
+    let o = common::siq_in(&dir, &["check", "--effects", "left_by_a_value.sq"]);
+    let text = format!("{}{}", o.stdout, o.stderr).replace("\r\n", "\n");
+    assert!(text.lines().any(|l| l == "main: fs"), "{text}");
+}
