@@ -1,5 +1,5 @@
 //! Damaged and hostile files for the readers of the standard library that take numbers or lists from them: a stored glyph atlas
-//! (`glyph.Atlas.from_parts`) and the `GPOS` table of a font (`gfx.Font.parse`). Each case of `tests/lib/hostile_data.sq` answers `err` (or `ok`), never
+//! (`glyph.Atlas.from_parts`), the `GPOS` table of a font (`gfx.Font.parse`) and the schema of a database (`sqlite.from_bytes`). Each case of `tests/lib/hostile_data.sq` answers `err` (or `ok`), never
 //! traps, and ends within a limit that a quadratic scan would pass, natively and, for a few, on the interpreter.
 
 mod common;
@@ -26,6 +26,8 @@ const CASES: &[(&str, &str)] = &[
     ("gpos_many_subtables", "err `GPOS` has more subtables"),
     ("gpos_many_pairs", "err `GPOS` has more pair-kerning subtables"),
     ("gpos_some_pairs", "ok 1 0"),
+    ("sqlite_table", "ok true 5"),
+    ("sqlite_wide_table", "ok false 0"),
 ];
 
 #[test]
@@ -39,5 +41,11 @@ fn damaged_and_hostile_files_are_answered_without_a_trap_and_in_time() {
         cmd.arg(case);
         let o = common::run_limited(cmd, LIMIT_SECS);
         assert!(o.status == 0 && o.stdout.starts_with(want), "{case}: status {} `{}` {}, wanted `{want}`", o.status, o.stdout, o.stderr);
+    }
+    // one reader of each on the interpreter too
+    for case in ["atlas_wide_advance", "gpos_shared_bytes"] {
+        let want = CASES.iter().find(|c| c.0 == case).unwrap().1;
+        let o = common::siq_in(&dir, &["run", "hostile_data.sq", "--", case]);
+        assert!(o.status == 0 && o.stdout.starts_with(want), "{case} on the interpreter: status {} `{}` {}", o.status, o.stdout, o.stderr);
     }
 }
