@@ -279,6 +279,17 @@ _=>none
 pub fn pairs(map:Map[Str,types.Ty])->List[(Str,types.Ty)]{
 map.keys().sorted().map(|k|(k,map.get(k).unwrap()))
 }
+// The integer arguments the checker recorded for the call written at `at` (8.7).
+fn integers(ck:typeck.Ck,at:ast.Span,mut map:Map[Str,types.Ty]){
+match ck.call_ints.get(typeck.key(at.lo,at.hi)){
+some(ints)=>{
+for it in ints{
+let _p=map.insert(it.0,ck.zonk(it.1))
+}
+}
+none=>{}
+}
+}
 // The call of a generic function that a name of a function is: its parameters from the type it is used with.
 fn reference(ck:typeck.Ck,e:ast.Expr,explicit:List[ast.Expr])->Opt[CallTo]{
 let found=fn_item(ck,e)?
@@ -304,6 +315,7 @@ bind(sig.ret,ret,mut map)
 }
 _=>{}
 }
+integers(ck,e.span,mut map)
 some(CallTo{to:"I{found.0}",given:pairs(map),lo:e.span.lo,hi:e.span.hi})
 }
 // A call of a method of an `impl`.
@@ -339,6 +351,7 @@ bind(m.ret,ret,mut map)
 _=>{}
 }
 let _r=map.remove("Self")
+integers(ck,callee.span,mut map)
 some(CallTo{to:"M{i}.{target.name}",given:pairs(map),lo:callee.span.lo,hi:callee.span.hi})
 }
 fn fn_calls(ck:typeck.Ck,f:ast.FnDecl)->List[CallTo]{
@@ -523,6 +536,94 @@ none=>{}
 }
 }
 out
+}
+// The calls that lead on from an item of the program that has no type parameters: a build makes instances for those alone.
+fn entry_calls(ck:typeck.Ck,i:Int)->List[CallTo]{
+match ck.cx.items[i].kind{
+Fn(f)=>if f.generics.is_empty(){fn_calls(ck,f)+contract_calls(ck,f)}else{[]}
+Const(k)=>expr_calls(ck,k.value)
+Test(t)=>calls_of(ck,t.body)
+Impl(im)=>{
+var out:List[CallTo]=[]
+if im.generics.is_empty(){
+for it in im.items{
+match it.kind{
+Fn(f)=>if f.generics.is_empty(){
+out=out+fn_calls(ck,f)+contract_calls(ck,f)
+}
+_=>{}
+}
+}
+}
+out
+}
+_=>[]
+}
+}
+/// `E0522` as a build says it: a function with an integer parameter that the calls of the program make more than 1000 instances of, or
+/// give an argument beyond 2^40 (`f[N + 1]` in `f[N]`). No branch is left out on the way, as in a build.
+pub fn check_numbers(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+let numbered=ck.cx.fns.values().any(|s|s.generics.any(|g|g.is_const))
+if not numbered{
+return[]
+}
+var w=Inst{ck:ck,gens:generics_of(ck),calls:Map.new(),words:Map.new(),seen:Set.new()}
+var made:Map[Str,Int]=Map.new()
+for i in 0..nuser{
+if ast.item_pkg(ck.cx.items[i])=="std"{
+continue
+}
+for root in entry_calls(ck,i){
+var todo:List[(CallTo,List[Str],List[types.Ty])]=[(root,[],[])]
+while not todo.is_empty(){
+let next=todo.pop().unwrap()
+let c=next.0
+let g=match w.gens.get(c.to){
+some(g)=>g
+none=>continue
+}
+var names:List[Str]=[]
+var given:List[types.Ty]=[]
+var shown:List[Str]=[]
+var broken=false
+for p in c.given{
+let t=types.subst(p.1,next.1,next.2)
+match t{
+TError=>broken=true
+TConst(n)=>if n>1099511627776 or n< -1099511627776{
+broken=true
+}
+_=>{}
+}
+names.push(p.0)
+given.push(t)
+shown.push(ck.cx.show(t))
+}
+let key="{c.to}[{shown.join(", ")}]"
+if w.seen.contains(key){
+continue
+}
+w.seen.insert(key)
+let count=made.get(c.to).unwrap_or(0)+1
+let _p=made.insert(c.to,count)
+let is_numbered=match g.sig{
+some(sig)=>sig.generics.any(|x|x.is_const)
+none=>false
+}
+if is_numbered and(broken or count>1000){
+return[diag.error("E0522",root.lo,root.hi,"`{g.name}` is instantiated too often (more than 1000 instances) or with an integer argument beyond 2^40: a call such as `f[N + 1]` inside `f[N]` makes a new instance for ever")]
+}
+// (the other limits of instances are E0114)
+if w.seen.len()>MAX_INSTANCES*4{
+return[]
+}
+for n in w.calls_in(c.to,g){
+todo.push((n,names,given))
+}
+}
+}
+}
+[]
 }
 fn expr_calls(ck:typeck.Ck,e:ast.Expr)->List[CallTo]{
 calls_of(ck,ast.block([ast.stmt(ast.StmtKind.ExprStmt(e),e.span.lo,e.span.hi)],e.span.lo,e.span.hi))

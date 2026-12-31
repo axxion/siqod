@@ -197,6 +197,10 @@ fn a_generic_function_is_judged_with_the_types_it_is_given() {
     assert!(common::codes(&cycle).iter().any(|c| c == "E0470"), "a `Buf` of text through a recursion");
     let constant = format!("{words}const N: Int = w(\"s\")\nfn main() {{ print(N) }}\n");
     assert!(common::codes(&constant).iter().any(|c| c == "E0470"), "a `Buf` of text in a constant");
+    let grows = "fn rec[const N: Int](b: Bool) -> Int {\n    if b { rec[N + 1](false) } else { N }\n}\nfn main() { print(rec[0](false)) }\n";
+    assert!(common::codes(grows).iter().any(|c| c == "E0522"), "an integer parameter that grows for ever");
+    let steps = "fn three[const N: Int]() -> Int { N }\nfn two[const N: Int]() -> Int { three[N + 1]() }\nfn main() { print(two[2]()) }\n";
+    assert_eq!(common::codes(steps), Vec::<String>::new(), "a finite chain of integer arguments");
     let ok = "fn id[T](x: T) -> T { x }\n\
               fn eight[T](a0: T, a1: T, a2: T, a3: T, a4: T, a5: T, a6: T, a7: T) -> T { a7 }\n\
               fn go[T](a: T, b: T) -> T { eight(a, b, a, b, a, b, a, id(b)) }\n\
