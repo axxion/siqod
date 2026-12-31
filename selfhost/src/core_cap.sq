@@ -1779,18 +1779,12 @@ NONE_HELD
 }
 SMatch(n,locals)=>self.pend_match(items,n,locals,mut w)
 SBranch(n)=>{
-// An element picked out of a list written in place (`[a,b][0]`): every element runs, one is kept.
-if n==1 and items.len()>1 and is_index(items[0]){
-let _=self.pend(items[0],mut w)
-var v=NONE_HELD
-for k in 1..items.len(){ v=more_of(v,self.pend_moved(items[k],mut w)) }
-// (which of them is picked is not known here)
-if v!=NONE_HELD and items.len()>2{ w.lost=true }
-return v
-}
 for k in 0..n{ if k<items.len(){ let _=self.pend(items[k],mut w) } }
 if w.dead{ return NONE_HELD }
-self.pend_arms(items,n,items.len()<n+2,mut w)
+let v=self.pend_arms(items,n,items.len()<n+2,mut w)
+// (an element picked out of a list written in place, `[a,b][0]`: every element has run, and which one is kept is not known here)
+if v!=NONE_HELD and n==1 and items.len()>2 and is_index(items[0]){ w.lost=true }
+v
 }
 SDefer=>{
 if items.is_empty(){ return NONE_HELD }
@@ -2054,6 +2048,24 @@ v=HANDLE
 }
 if w.lost or w.dead{ return NONE_HELD }
 if gives_handle and not is_std and not is_value and not got.is_empty()and not self.hands_over(target,got){ w.lost=true }
+if w.all{
+// (a function called there that drops a task it starts, or keeps a function value that may start one)
+match target{
+CFn(_)|CImplMethod(_)=>if not is_std and not gives_handle and not self.hands_over(target,got){ w.lost=true }
+CTraitMethod(_)|CFnVal{..}=>if not gives_handle{
+for i in 0..args.len(){
+if holds_fn(self.prog,args[i].ty,0){ w.lost=true }
+}
+}
+CBuiltin{..}|CInvariant{..}=>{}
+}
+for i in 0..args.len(){
+match args[i].kind{
+CFnRef{target:named,..}=>if not self.hands_over(named,[]){ w.lost=true }
+_=>{}
+}
+}
+}
 if w.all and gives_handle and v==NONE_HELD and not is_value{
 if not self.hands_over(target,got){ w.lost=true }
 return HANDLE
@@ -2196,13 +2208,18 @@ _=>{}
 let arg_start=if has_recv{1}else{0}
 // Which arguments hold the value. A function called with it may hand it to a function it is given: the parameters of a closure written there receive it.
 var held:List[Bool]=[]
-var any_held=holds
+// (an object of the library that is made of no type parameter, a server or a listener, does not hand what it was given to the callback of a later call)
+let from_holds=holds and not(has_recv and owner!=""and match args[0].ty{
+TAdt(_,xs)=>xs.is_empty()
+_=>false
+})
+var any_held=from_holds
 for i in 0..args.len(){
 let h=i>=arg_start and self.flows_out(mut f,user,args[i])
 held.push(h)
 if h{ any_held=true }
 }
-if any_held{ self.hand_to_closures(mut f,user,target,args,holds,held) }
+if any_held{ self.hand_to_closures(mut f,user,target,args,from_holds,held) }
 if has_recv and mname=="join"and args.len()==1{
 return holds and self.may_hold(e)
 }
@@ -2224,10 +2241,10 @@ _=>{}
 // A function value that may keep what it is called with, and that is not written here, is given the value: `apply(f,keep)`, `keep(f)`.
 if any_held{
 for i in arg_start..args.len(){
-if(holds or other_holds(held,i))and self.is_sink(f,args[i]){ go_out(mut f,TO_A_CALL) }
+if(from_holds or other_holds(held,i))and self.is_sink(f,user,args[i]){ go_out(mut f,TO_A_CALL) }
 }
 match target{
-CFnVal{callee,..}=>if other_holds(held,-1)and held_by.is_none()and self.is_sink(f,callee){ go_out(mut f,TO_A_CALL) }
+CFnVal{callee,..}=>if other_holds(held,-1)and held_by.is_none()and self.is_sink(f,user,callee){ go_out(mut f,TO_A_CALL) }
 _=>{}
 }
 }
@@ -2311,21 +2328,53 @@ if is_outer{ return true }
 false
 }
 
-// Whether calling the function value `e` may put a function value or a handle it is given outside the block: it is not written here (a closure here is walked with its
-// parameters, a function of the program captures nothing), takes such a value, and comes from outside the block or reaches something that does.
-fn is_sink(self,f:Flow,e:core_ir.CoreExpr)->Bool{
+// Whether calling the function value `e` may put a function value or a handle it is given outside the block, or start a task with it: a closure written here is
+// walked with its parameters. A function of the program and a closure named by a local of the block are asked what they do with the parameter; anything else that
+// comes from outside the block or reaches something that does may keep it.
+fn is_sink(mut self,f:Flow,user:core_ir.CoreExpr,e:core_ir.CoreExpr)->Bool{
 match e.kind{
-CClosure{..}|CFnRef{..}=>return false
+CClosure{..}=>return false
 _=>{}
 }
-let takes=match e.ty{
-TFn(ps,_,_)=>ps.any(|p|holds_fn(self.prog,p,0)or self.holds_handle(p,0))
-_=>false
+let ps=match e.ty{
+TFn(ps,_,_)=>ps
+_=>return false
 }
-takes and match self.root_local(e){
-some(d)=>not f.in_block.contains(d)or f.marked.contains(d)
-none=>true
+let takes=ps.map(|p|holds_fn(self.prog,p,0)or self.holds_handle(p,0))
+if not takes.any(|t|t){ return false }
+match e.kind{
+CFnRef{target,..}=>{
+for j in 0..takes.len(){
+if takes[j]and target_keeps_arg(self.prog,mut self.memo,target,j,takes.len(),[]){ return true }
 }
+return false
+}
+_=>{}
+}
+let d=match self.root_local(e){
+some(d)=>d
+none=>return true
+}
+if not f.in_block.contains(d)or f.marked.contains(d){ return true }
+// (the closures the local is set to; another value may be anything)
+var written=false
+for x in every(user){
+match x.kind{
+CLet{local_id,init,..}=>if local_id==d{
+match init.kind{
+CClosure{params,body,..}=>{
+written=true
+for p in params{
+if p.0>=0 and(holds_fn(self.prog,p.1,0)or self.holds_handle(p.1,0))and expr_escapes(self.prog,mut self.memo,body,p.0,false,[]){ return true }
+}
+}
+_=>return true
+}
+}
+_=>{}
+}
+}
+not written
 }
 
 // The parameters of the closures written in the call take the value when something else in the call has it (`holds`: the receiver or the function called, `held`: the
@@ -2333,7 +2382,20 @@ none=>true
 fn hand_to_closures(mut self,mut f:Flow,user:core_ir.CoreExpr,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],holds:Bool,held:List[Bool]){
 var here:List[core_ir.CoreExpr]=[]
 for i in 0..args.len(){
-if holds or other_holds(held,i){ here.push(args[i]) }
+if holds or other_holds(held,i){
+here.push(args[i])
+}else if held[i]{
+// (what a closure gives may come back to it: the value `fold` passes on)
+match args[i].kind{
+CClosure{body,..}=>if self.may_hold(body){
+f.inner+=1
+let back=self.flows_out(mut f,user,body)
+f.inner-=1
+if back{ here.push(args[i]) }
+}
+_=>{}
+}
+}
 }
 match target{
 CFnVal{callee,..}=>if other_holds(held,-1){ here.push(callee) }
