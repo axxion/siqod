@@ -155,6 +155,22 @@ fn a_shared_value_under_containment_is_released() {
     assert_eq!((o.status, lf(&o.stdout).as_str()), (0, want), "{}", o.stderr);
 }
 
+/// A trap while the cell of an outer `var` with a heap value is changed in place, or with more locks held than the runtime notes, ends the program.
+#[test]
+fn a_captured_list_or_too_many_locks_end_the_program() {
+    if !here() {
+        return;
+    }
+    for name in ["k09_captured_list", "k10_eight_locks"] {
+        for flags in [&[][..], &["--no-opt"]] {
+            let (_scratch, exe) = build(&contain_dir(), name, flags);
+            let o = run_exe(&exe, "1");
+            assert_eq!((o.status, o.stdout.as_str()), (101, ""), "{name}: {}", o.stderr);
+            assert_eq!(o.stderr.matches("error: ").count(), 1, "{name}: one report: {}", o.stderr);
+        }
+    }
+}
+
 /// A trap in a callback that C called ends the program, under a supervisor and with containment on.
 #[test]
 fn a_trap_in_a_callback_that_c_called_ends_the_program() {
