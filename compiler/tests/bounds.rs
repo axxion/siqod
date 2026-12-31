@@ -920,3 +920,48 @@ struct S { f: |Int| -> Int !noalloc !nopanic }
     let ok = format!("{head}pub fn k(x: Int) -> Int !noalloc !nopanic {{\n    let (a, b): (|Int| -> Int !noalloc !nopanic, Int) = (good, 0)\n    a(x).wrap_add(b)\n}}\nfn main() {{}}\n");
     assert_eq!(codes(&ok), Vec::<String>::new(), "bounded tuple let must pass");
 }
+
+/// Functions that reach a bounded place through a `return` of a closure, a `break`, an arm of an `if` or a `match`, or inside a
+/// value given where the type lists an effect parameter (7.9d).
+#[test]
+fn functions_inside_values_and_exits_are_held_to_the_bound() {
+    let dir = common::root().join("compiler/tests/bounds");
+    let src = std::fs::read_to_string(dir.join("ok_nested.sq")).unwrap().replace("\r\n", "\n");
+    let want = std::fs::read_to_string(dir.join("ok_nested.expected")).unwrap().replace("\r\n", "\n");
+    // (W0006: a function that only hands its values on does not perform `!e` itself)
+    let got: Vec<String> = codes(&src).into_iter().filter(|c| c != "W0006").collect();
+    assert_eq!(got, Vec::<String>::new(), "the program must check clean");
+    assert_eq!(common::interp(&src).unwrap(), want, "interpreter");
+
+    let head = "fn bad(x: Int) -> Int { x / (x - x) }\nfn fine(x: Int) -> Int !nopanic { 0 }\n\
+                enum One[F] { Held(F), Empty }\nstruct Pair[F] { f: F, n: Int }\n\
+                fn in_tuple[e](p: (|Int| -> Int !e, Int)) -> Int !e {\n    let (f, x) = p\n    f(x)\n}\n\
+                fn in_opt[e](o: Opt[|Int| -> Int !e]) -> Int !e {\n    match o {\n        some(f) => f(1)\n        none => 0\n    }\n}\n\
+                fn in_list[e](fs: List[|Int| -> Int !e]) -> Int !e {\n    var t = 0\n    for f in fs { t = t.wrap_add(f(1)) }\n    t\n}\n\
+                fn in_variant[e](v: One[|Int| -> Int !e]) -> Int !e {\n    match v {\n        Held(f) => f(1)\n        Empty => 0\n    }\n}\n\
+                fn in_struct[e](p: Pair[|Int| -> Int !e]) -> Int !e {\n    let f = p.f\n    f(p.n)\n}\n\
+                fn in_result[e](make: || -> (|Int| -> Int !e) !nopanic) -> Int !e !nopanic {\n    let f = make()\n    f(1)\n}\n";
+    let refused = [
+        ("return of a closure", "pub fn h() -> Int !nopanic {\n    let make: || -> (|Int| -> Int !nopanic) !nopanic = || {\n        return |x| bad(x)\n    }\n    make()(1)\n}"),
+        ("early return of a closure", "pub fn h(c: Bool) -> Int !nopanic {\n    let make: || -> (|Int| -> Int !nopanic) !nopanic = || {\n        if c { return bad }\n        fine\n    }\n    make()(1)\n}"),
+        ("tail of a closure called where it is written", "pub fn h() -> Int !nopanic {\n    (|| -> (|Int| -> Int !nopanic) { |x| bad(x) })()(1)\n}"),
+        ("break", "pub fn h(c: Bool) -> Int !nopanic {\n    let g = loop {\n        if c { break fine }\n        break bad\n    }\n    g(1)\n}"),
+        ("if arm", "pub fn h(c: Bool) -> Int !nopanic {\n    (if c { fine } else { bad })(1)\n}"),
+        ("match arm", "pub fn h(c: Bool) -> Int !nopanic {\n    (match c {\n        true => fine\n        false => bad\n    })(1)\n}"),
+        ("tuple", "pub fn h() -> Int !nopanic { in_tuple((|x| bad(x), 1)) }"),
+        ("tuple in a variable", "pub fn h() -> Int !nopanic {\n    let held = (bad, 1)\n    in_tuple(held)\n}"),
+        ("tuple chosen by if", "pub fn h(c: Bool) -> Int !nopanic { in_tuple(if c { (fine, 1) } else { (bad, 1) }) }"),
+        ("Opt", "pub fn h() -> Int !nopanic { in_opt(some(bad)) }"),
+        ("list", "pub fn h() -> Int !nopanic { in_list([fine, |x| bad(x)]) }"),
+        ("variant", "pub fn h() -> Int !nopanic { in_variant(Held(bad)) }"),
+        ("struct", "pub fn h() -> Int !nopanic { in_struct(Pair { f: bad, n: 1 }) }"),
+        ("struct field by name", "pub fn h() -> Int !nopanic {\n    let f = bad\n    in_struct(Pair { f, n: 1 })\n}"),
+        ("result of a function", "pub fn h() -> Int !nopanic {\n    in_result(|| {\n        return |x| bad(x)\n    })\n}"),
+        ("a value of the callee's own effect parameter", "fn held[e](f: |Int| -> Int !e) -> Int !e {\n    var g = f\n    g = bad\n    g(1)\n}\npub fn h() -> Int !nopanic { held(fine) }"),
+        ("a closure of the callee's own effect parameter", "fn held[e](f: |Int| -> Int !e) -> Int !e {\n    let p: (|Int| -> Int !e, Int) = (|x| x / (x - x), 1)\n    let (g, n) = p\n    f(g(n))\n}\npub fn h() -> Int !nopanic { held(fine) }"),
+    ];
+    for (what, body) in refused {
+        let got = codes(&format!("{head}{body}\nfn main() {{}}\n"));
+        assert!(got.iter().any(|c| ["E0512", "E0513", "E0514"].contains(&c.as_str())), "{what}: refusal expected, got {got:?}");
+    }
+}
