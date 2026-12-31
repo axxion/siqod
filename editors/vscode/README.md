@@ -33,9 +33,9 @@ A matcher is not a task: this extension has no JavaScript task provider, so it c
 
 A `.vsix` package cannot be built without the packaging tool, which has to be fetched from the network, so install the folder itself:
 
-1. Copy this whole folder (`editors/vscode`) to the extensions folder of VS Code, under the name `siqod.siqod-0.0.1`:
-   - Windows: `%USERPROFILE%\.vscode\extensions\siqod.siqod-0.0.1`
-   - Linux and macOS: `~/.vscode/extensions/siqod.siqod-0.0.1`
+1. Copy this whole folder (`editors/vscode`) to the extensions folder of VS Code, under the name `siqod.siqod-0.1.0`:
+   - Windows: `%USERPROFILE%\.vscode\extensions\siqod.siqod-0.1.0`
+   - Linux and macOS: `~/.vscode/extensions/siqod.siqod-0.1.0`
 2. Restart VS Code. Open a `.sq` file: the language mode in the status bar says `Siqod`.
 
 To try it without copying, start VS Code with `code --extensionDevelopmentPath=<path of this folder>` (a development host, closed with its window).
@@ -53,7 +53,7 @@ What this does not prove: the extension was never loaded in VS Code in this repo
 1. A `package.json` with `"main": "./out/extension.js"`, `"activationEvents": ["onLanguage:siqod"]`, and the dependency `vscode-languageclient` (an npm package, to be fetched with `npm install`).
 2. An `extension.ts` that starts the server with `new LanguageClient("siqod", { command: "siq", args: ["lsp"] }, { documentSelector: [{ language: "siqod" }] })` and calls `start()`; a setting for the path of `siq`.
 3. The TypeScript compiler (`npm install --save-dev typescript @types/vscode`) to build `out/extension.js`.
-4. The packaging tool `vsce` (`npm install --save-dev @vscode/vsce`), then `npx vsce package` to produce `siqod-0.0.1.vsix`, installed with `code --install-extension siqod-0.0.1.vsix`.
+4. The packaging tool `vsce` (`npm install --save-dev @vscode/vsce`), then `npx vsce package` to produce `siqod-0.1.0.vsix`, installed with `code --install-extension siqod-0.1.0.vsix`.
 5. A publisher account to publish to a marketplace under the name `siqod` (the `publisher` in `package.json` is a placeholder).
 
 These steps need network access and a decision by the maintainer, so they are still open.

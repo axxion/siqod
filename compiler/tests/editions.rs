@@ -486,6 +486,6 @@ fn the_second_rule_is_explained_and_marked_and_the_lock_records_the_edition() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     // `siq version` names the editions this compiler knows; the first line is what it was.
     let v = text(&siq(&dir, &["version"]).stdout);
-    assert_eq!(v, "siq 0.0.1\neditions: 2027, 2028 (siq new: 2027)\n");
+    assert_eq!(v, "siq 0.1.0\neditions: 2027, 2028 (siq new: 2027)\n");
     let _ = std::fs::remove_dir_all(&dir);
 }

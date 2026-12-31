@@ -19,7 +19,7 @@ Text, ASCII, one entry per line, written by the compiler and read by a compiler 
 
 ```text
 SIQ-JOURNAL 1
-H compiler=0.0.1 program=<32 hex> line-cap=16777216 file-cap=134217728
+H compiler=0.1.0 program=<32 hex> line-cap=16777216 file-cap=134217728
 C 7 time.sys_sleep 1 4f1c9ab R u
 C 8 net.sys_read_bytes 2 9d02e17 R(i4,y70696e67)
 S 9 1 12

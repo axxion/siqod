@@ -1,6 +1,6 @@
 # Siqod Language Design
 
-Version 0.3. This document is the specification the compiler is built against. Every rule states its reason.
+This document is the specification the compiler is built against. Every rule states its reason.
 
 Siqod is written primarily by machines. The design optimizes, in order, for: correctness of generated code, local reasoning (a function is understood from its signature), predictable performance, and token economy. Human readability is not a goal: people are not expected to read or write Siqod.
 
