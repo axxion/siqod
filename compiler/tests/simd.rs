@@ -191,6 +191,12 @@ fn a_generic_function_is_judged_with_the_types_it_is_given() {
     assert!(common::codes(buf).iter().any(|c| c == "E0470"), "a `Buf` of text");
     let atomic = "fn g[T](x: T) -> Int {\n    let a = Atomic.new(x)\n    1\n}\nfn f[T](x: T) -> Int { g(x) }\nfn main() { print(f(\"s\")) }\n";
     assert!(common::codes(atomic).iter().any(|c| c == "E0464"), "an `Atomic` of text");
+    let words = "fn w[T](x: T) -> Int {\n    let b: Buf[T] = Buf.new(3)\n    b.len()\n}\n";
+    // (a recursion answers the same wherever it is entered)
+    let cycle = format!("{words}fn a[T](x: T, n: Int) -> Int {{\n    if n > 0 {{ b(x, n - 1) }} else {{ w(x) }}\n}}\nfn b[T](x: T, n: Int) -> Int {{ a(x, n) }}\nfn main() {{\n    print(a(1, 1))\n    print(b(\"s\", 1))\n}}\n");
+    assert!(common::codes(&cycle).iter().any(|c| c == "E0470"), "a `Buf` of text through a recursion");
+    let constant = format!("{words}const N: Int = w(\"s\")\nfn main() {{ print(N) }}\n");
+    assert!(common::codes(&constant).iter().any(|c| c == "E0470"), "a `Buf` of text in a constant");
     let ok = "fn id[T](x: T) -> T { x }\n\
               fn eight[T](a0: T, a1: T, a2: T, a3: T, a4: T, a5: T, a6: T, a7: T) -> T { a7 }\n\
               fn go[T](a: T, b: T) -> T { eight(a, b, a, b, a, b, a, id(b)) }\n\
