@@ -1,6 +1,8 @@
 //! A compound assignment (`xs[f()] += g()`, `g[f()][h()] -= 1`, `m[k()] *= 2`, `b.rows[i()].tags[j()] %= 3`) and a plain assignment
 //! evaluate each part of their place once, left to right, before the right-hand side. The program in `tests/lib` runs a table of
-//! shapes of place and operators and prints each call it makes; it must print its `.out` on every backend.
+//! shapes of place and operators and prints each call it makes; it must print its `.out` on every backend. So must
+//! `recv_once`: the receiver of a changing method evaluates its indexes and keys once. What such a receiver would write over is
+//! refused (E0452).
 
 mod common;
 
@@ -29,7 +31,7 @@ fn wasm_runtime() -> Option<Vec<String>> {
     None
 }
 
-const PROGRAMS: &[(&str, &str, &str)] = &[("compound_once", include_str!("lib/compound_once.sq"), include_str!("lib/compound_once.out"))];
+const PROGRAMS: &[(&str, &str, &str)] = &[("compound_once", include_str!("lib/compound_once.sq"), include_str!("lib/compound_once.out")), ("recv_once", include_str!("lib/recv_once.sq"), include_str!("lib/recv_once.out"))];
 
 /// Every program prints its recorded output on the interpreter (optimized or not), natively (optimized or not, with the
 /// leak check and the SIR verifier, on 1, 2 and 8 threads) and on wasm.
@@ -61,5 +63,45 @@ fn a_compound_assignment_evaluates_its_place_once_on_every_backend() {
             let _ = std::fs::remove_dir_all(&dir);
             assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), want, "{name}: wasm: {}", String::from_utf8_lossy(&out.stderr));
         }
+    }
+}
+
+/// The declarations of the programs below.
+const RECV: &str = "struct P{\nn:Int\nxs:List[Int]\n}\nstruct H{\nrows:List[P]\ng:List[Int]\ncur:Int\n}\nimpl P{\nfn add(mut self,mut o:Int){\nself.n+=1\no+=10\n}\nfn eat(mut self,own o:List[P]){\nself.n+=o.len()\n}\nfn put(mut self,v:Int){\nself.n+=v\n}\nfn eat_int(mut self,own v:Int){\nself.n+=v\n}\n}\nimpl H{\nfn two(mut self){\nBODY\n}\n}\n";
+
+/// A `mut` argument (or a variable given away) that the receiver is stored over is refused; what is read, or lies beside it, is not.
+#[test]
+fn a_receiver_through_an_index_is_compared_with_the_places_of_the_call() {
+    let main = |body: &str| format!("{}fn ix()->Int{{\n0\n}}\nfn main(){{\nvar w=[P{{n:1,xs:[]}},P{{n:2,xs:[]}}]\nvar m:Map[Int,P]=Map.new()\nm[1]=w[0]\nvar i=0\n{body}\nprint(\"{{w[0].n}} {{m[1].n}} {{i}}\")\n}}\n", RECV.replace("BODY", "self.cur+=1"));
+    for body in [
+        "w[0].add(mut w[0].n)",
+        "w[i].add(mut w[i].n)",
+        "w[i].add(mut w[1].n)",
+        "w[ix()].add(mut w[0].n)",
+        "w[0].add(mut w[i].n)",
+        "m[1].add(mut m[1].n)",
+        "w[0].eat(own w)",
+    ] {
+        let (ok, text) = common::check(&main(body));
+        assert!(!ok && text.contains("error[E0452]"), "{body}: {text}");
+    }
+    for body in [
+        "w[0].add(mut w[1].n)",
+        "w[i].add(mut i)",
+        "w[ix()].add(mut i)",
+        "w[0].put(w[0].n)",
+        "w[i].put(w[1].n+i)",
+        "w[0].eat_int(own w[0].n)",
+        "m[1].add(mut w[0].n)",
+    ] {
+        let (ok, text) = common::check(&main(body));
+        assert!(ok, "{body}: {text}");
+    }
+    let method = |body: &str| format!("{}fn main(){{\nvar h=H{{rows:[P{{n:1,xs:[]}}],g:[0],cur:0}}\nh.two()\nprint(\"{{h.cur}}\")\n}}\n", RECV.replace("BODY", body));
+    let (ok, text) = common::check(&method("self.rows[self.cur].add(mut self.rows[0].n)"));
+    assert!(!ok && text.contains("error[E0452]"), "{text}");
+    for body in ["self.rows[self.cur].add(mut self.cur)", "self.rows[self.g[0]].add(mut self.g[0])"] {
+        let (ok, text) = common::check(&method(body));
+        assert!(ok, "{body}: {text}");
     }
 }
