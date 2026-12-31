@@ -684,19 +684,22 @@ let two=|n:Int|if n<10{"0{n}"}else{"{n}"}
 "{y}{two(m)}{two(d)}{two(rem/3600)}{two(rem/60%60)}{two(rem%60)}"
 }
 // ------------------------------------------------------------------ DER and X.509
-// The tag, then the start and end of the contents, of the DER element at `at` (before `end`).
+// The tag, then the start and end of the contents, of the DER element at `at` (before `end`): a tag of one byte and a length in its shortest form (X.690 10.1).
 fn tlv(b:Bytes,at:Int,end:Int)->Opt[(Int,Int,Int)]{
 if at+2>end{
 return none
 }
 let tag=b[at]
 let first=b[at+1]
+if(tag&31)==31{
+return none
+}
 if first<128{
 let to=at+2+first
 return if to<=end{some((tag,at+2,to))}else{none}
 }
 let n=first-128
-if n<1 or n>3 or at+2+n>end{
+if n<1 or n>3 or at+2+n>end or b[at+2]==0{
 return none
 }
 var len=0
@@ -704,10 +707,139 @@ for k in 0..n{
 len=len*256+b[at+2+k]
 }
 let from=at+2+n
-if from+len>end{
+if len<128 or from+len>end{
 return none
 }
 some((tag,from,from+len))
+}
+// The contents of the one element of tag `tag` that fills `a` to `e`, or none when there is not one, it has another tag or something follows it.
+fn only(b:Bytes,a:Int,e:Int,tag:Int)->Opt[(Int,Int)]{
+let(t,from,to)=tls.tlv(b,a,e)?
+if t!=tag or to!=e{
+return none
+}
+some((from,to))
+}
+// A BOOLEAN's contents: one byte, 00 or FF (X.690 11.1).
+fn bool_ok(b:Bytes,a:Int,e:Int)->Bool{
+e-a==1 and(b[a]==0 or b[a]==255)
+}
+// An INTEGER's contents: not empty, and with no byte at the front that says nothing (X.690 8.3.2).
+fn int_ok(b:Bytes,a:Int,e:Int)->Bool{
+if e-a<2{
+return e-a==1
+}
+not((b[a]==0 and b[a+1]<128)or(b[a]==255 and b[a+1]>=128))
+}
+// An OBJECT IDENTIFIER's contents: not empty, the last subidentifier ended, none with a leading 0x80 (X.690 8.19).
+fn oid_ok(b:Bytes,a:Int,e:Int)->Bool{
+if e<=a or b[e-1]>=128{
+return false
+}
+var first=true
+for k in a..e{
+if first and b[k]==128{
+return false
+}
+first=b[k]<128
+}
+true
+}
+// Whether `a` to `e` is elements one after another, the contents of the constructed ones too (at most `depth` deep).
+fn der_all(b:Bytes,a:Int,e:Int,depth:Int)->Bool{
+var p=a
+while p<e{
+let(t,from,to)=match tls.tlv(b,p,e){
+some(x)=>x
+none=>return false
+}
+if(t&32)!=0 and(depth<=0 or not tls.der_all(b,from,to,depth-1)){
+return false
+}
+p=to
+}
+true
+}
+// An attribute or qualifier that fills `a` to `e`: SEQUENCE contents that are an OBJECT IDENTIFIER and one value.
+fn oid_value_ok(b:Bytes,a:Int,e:Int)->Bool{
+let(ot,oa,oe)=match tls.tlv(b,a,e){
+some(x)=>x
+none=>return false
+}
+if ot!=6 or not tls.oid_ok(b,oa,oe){
+return false
+}
+let(vt,va,ve)=match tls.tlv(b,oe,e){
+some(x)=>x
+none=>return false
+}
+ve==e and((vt&32)==0 or tls.der_all(b,va,ve,8))
+}
+// The contents of a Name (RFC 5280 4.1.2.4): SETs, none empty, of attributes.
+fn name_ok(b:Bytes,a:Int,e:Int)->Bool{
+var p=a
+while p<e{
+let(st,sa,se)=match tls.tlv(b,p,e){
+some(x)=>x
+none=>return false
+}
+if st!=49 or sa==se{
+return false
+}
+var q=sa
+while q<se{
+let(at,aa,ae)=match tls.tlv(b,q,se){
+some(x)=>x
+none=>return false
+}
+if at!=48 or not tls.oid_value_ok(b,aa,ae){
+return false
+}
+q=ae
+}
+p=se
+}
+true
+}
+// Whether the contents `a` to `e` are those of a GeneralName of tag `t` (RFC 5280 4.2.1.6). The length of an address depends on where the name is, so the caller checks it.
+fn general_name_ok(b:Bytes,t:Int,a:Int,e:Int)->Bool{
+match t{
+129|130|134=>{
+for k in a..e{
+if b[k]>=128{
+return false
+}
+}
+true
+}
+135=>true
+136=>tls.oid_ok(b,a,e)
+160=>{
+// otherName: an OBJECT IDENTIFIER and [0] with one value.
+let(ot,oa,oe)=match tls.tlv(b,a,e){
+some(x)=>x
+none=>return false
+}
+if ot!=6 or not tls.oid_ok(b,oa,oe){
+return false
+}
+let(va,ve)=match tls.only(b,oe,e,160){
+some(x)=>x
+none=>return false
+}
+let(_t,_from,to)=match tls.tlv(b,va,ve){
+some(x)=>x
+none=>return false
+}
+to==ve and tls.der_all(b,va,ve,8)
+}
+163|165=>tls.der_all(b,a,e,8)
+164=>match tls.only(b,a,e,48){
+some((na,ne))=>tls.name_ok(b,na,ne)
+none=>false
+}
+_=>false
+}
 }
 // A certificate's parts that the checks need.
 struct Cert{
@@ -774,8 +906,8 @@ return err(bad("tbs"))
 let tbs=der[a0..te]
 let(sa,sp)=tls.alg_id(der,te,e0).ok_or(bad("signature algorithm"))?
 let(_st,_sa0,se0)=tls.tlv(der,te,e0).ok_or(bad("signature algorithm"))?
-let(bt,ba,be)=tls.tlv(der,se0,e0).ok_or(bad("signature"))?
-if bt!=3 or be<=ba or der[ba]!=0{
+let(ba,be)=tls.only(der,se0,e0,3).ok_or(bad("signature"))?
+if be<=ba or der[ba]!=0{
 return err(bad("signature"))
 }
 let sig=der[ba+1..be]
@@ -785,21 +917,24 @@ let(vt,va,ve)=tls.tlv(der,at,te).ok_or(bad("version"))?
 // The version (0, 1 or 2 for 1 to 3): absent is 1; extensions belong to version 3 only (RFC 5280 4.1.2.9).
 var version=0
 if vt==160{
-let(nt,na,ne)=tls.tlv(der,va,ve).ok_or(bad("version"))?
-if nt!=2 or ne!=na+1 or der[na]>2{
+let(na,ne)=tls.only(der,va,ve,2).ok_or(bad("version"))?
+if ne!=na+1 or der[na]>2{
 return err(bad("version"))
 }
 version=der[na]
 at=ve
 }
-let(_serial_t,_sa,serial_end)=tls.tlv(der,at,te).ok_or(bad("serial"))?
+let(serial_t,serial_a,serial_end)=tls.tlv(der,at,te).ok_or(bad("serial"))?
+if serial_t!=2 or not tls.int_ok(der,serial_a,serial_end){
+return err(bad("serial"))
+}
 let(_at0,_aa0,inner_alg_end)=tls.tlv(der,serial_end,te).ok_or(bad("algorithm"))?
 // RFC 5280 4.1.1.2: the algorithm inside the signed part is the one outside it.
 if der[serial_end..inner_alg_end]!=der[te..se0]{
 return err(bad("the two signature algorithms differ"))
 }
-let(it,_ia,ie)=tls.tlv(der,inner_alg_end,te).ok_or(bad("issuer"))?
-if it!=48{
+let(it,ia,ie)=tls.tlv(der,inner_alg_end,te).ok_or(bad("issuer"))?
+if it!=48 or not tls.name_ok(der,ia,ie){
 return err(bad("issuer"))
 }
 let issuer=der[inner_alg_end..ie]
@@ -809,10 +944,13 @@ return err(bad("validity"))
 }
 let(nb_t,nb_a,nb_e)=tls.tlv(der,da,de).ok_or(bad("notBefore"))?
 let(na_t,na_a,na_e)=tls.tlv(der,nb_e,de).ok_or(bad("notAfter"))?
+if na_e!=de{
+return err(bad("validity"))
+}
 let not_before=tls.cert_time(nb_t,der[nb_a..nb_e]).ok_or(bad("notBefore"))?
 let not_after=tls.cert_time(na_t,der[na_a..na_e]).ok_or(bad("notAfter"))?
-let(jt,_ja,je)=tls.tlv(der,de,te).ok_or(bad("subject"))?
-if jt!=48{
+let(jt,ja,je)=tls.tlv(der,de,te).ok_or(bad("subject"))?
+if jt!=48 or not tls.name_ok(der,ja,je){
 return err(bad("subject"))
 }
 let subject=der[de..je]
@@ -822,21 +960,35 @@ return err(bad("key"))
 }
 let key=tls.parse_key(der,ka,ke).ok_or("an unsupported public key (only RSA with a modulus of up to 16384 bits and an odd exponent of 3 or more in at most 8 bytes, P-256 and P-384 are)")?
 var c=tls.Cert{tbs:tbs,sig_alg:sa,sig_params:sp,sig:sig,issuer:issuer,subject:subject,not_before:not_before,not_after:not_after,key:key,ca:false,basic_seen:false,path_len:-1,usage:-1,eku:[],dns:[],ips:[],cn:tls.common_name(der[de..je]),names:[],san_critical:false,self_issued:issuer==subject,permitted:[],excluded:[],has_policies:false,policies:[],mappings:[],require_explicit:-1,inhibit_mapping:-1,inhibit_any:-1}
-// Extensions: [3] { SEQUENCE OF Extension }
+// After the key: issuerUniqueID [1] and subjectUniqueID [2] (versions 2 and 3), then extensions [3] { SEQUENCE OF Extension } (version 3), each once, in this order.
 at=ke
+var last=0
 var seen:List[Str]=[]
 while at<te{
 let(xt,xa,xe)=tls.tlv(der,at,te).ok_or(bad("extensions"))?
-if xt==163{
+if xt<=last or(xt!=129 and xt!=130 and xt!=163){
+return err(bad("a field after the key that does not belong there"))
+}
+last=xt
+at=xe
+if xt!=163{
+if version==0 or xe<=xa or der[xa]>7{
+return err(bad("unique identifier"))
+}
+continue
+}
 if version!=2{
 return err(bad("extensions in a certificate that is not version 3"))
 }
-let(_lt,la,le)=tls.tlv(der,xa,xe).ok_or(bad("extensions"))?
+let(la,le)=tls.only(der,xa,xe,48).ok_or(bad("extensions"))?
+if la==le{
+return err(bad("extensions"))
+}
 var p=la
 while p<le{
-let(_et,ea,ee)=tls.tlv(der,p,le).ok_or(bad("extension"))?
+let(et,ea,ee)=tls.tlv(der,p,le).ok_or(bad("extension"))?
 let(ot,oa,oe)=tls.tlv(der,ea,ee).ok_or(bad("extension"))?
-if ot!=6{
+if et!=48 or ot!=6 or not tls.oid_ok(der,oa,oe){
 return err(bad("extension"))
 }
 let oid=der[oa..oe]
@@ -844,13 +996,13 @@ var q=oe
 var critical=false
 let(ct,ca,ce)=tls.tlv(der,q,ee).ok_or(bad("extension"))?
 if ct==1{
-critical=ce==ca+1 and der[ca]!=0
+if not tls.bool_ok(der,ca,ce){
+return err(bad("the critical flag of an extension"))
+}
+critical=der[ca]!=0
 q=ce
 }
-let(vt2,va2,ve2)=tls.tlv(der,q,ee).ok_or(bad("extension"))?
-if vt2!=4{
-return err(bad("extension"))
-}
+let(va2,ve2)=tls.only(der,q,ee,4).ok_or(bad("extension"))?
 let oid_hex=tls.hex(oid)
 if seen.contains(oid_hex){
 return err(bad("extension {oid_hex} twice"))
@@ -866,8 +1018,6 @@ return err("an unknown critical extension {tls.hex(oid)}")
 p=ee
 }
 }
-at=xe
-}
 ok(c)
 }
 fn hex(b:Bytes)->Str{
@@ -880,8 +1030,15 @@ if t!=48{
 return none
 }
 let(ot,oa,oe)=tls.tlv(b,a,e)?
-if ot!=6{
+if ot!=6 or not tls.oid_ok(b,oa,oe){
 return none
+}
+// The parameters are one element or nothing.
+if oe<e{
+let(_pt,_pa,pe)=tls.tlv(b,oe,e)?
+if pe!=e{
+return none
+}
 }
 some((b[oa..oe],b[oe..e]))
 }
@@ -959,20 +1116,22 @@ el>1 or e[e.len()-1]>=3
 fn parse_key(b:Bytes,a:Int,e:Int)->Opt[tls.PubKey]{
 let(alg,params)=tls.alg_id(b,a,e)?
 let(_at,_aa,ae)=tls.tlv(b,a,e)?
-let(bt,ba,be)=tls.tlv(b,ae,e)?
-if bt!=3 or be<=ba or b[ba]!=0{
+let(ba,be)=tls.only(b,ae,e,3)?
+if be<=ba or b[ba]!=0{
 return none
 }
 let bits=b[ba+1..be]
 let id=tls.hex(alg)
 if id=="2a864886f70d010101"{
-let(st,sa,se)=tls.tlv(bits,0,bits.len())?
-if st!=48{
+// The parameters are NULL (RFC 3279 2.3.1); a certificate that leaves them out is read too.
+if not params.is_empty()and tls.hex(params)!="0500"{
 return none
 }
+let(sa,se)=tls.only(bits,0,bits.len(),48)?
 let(nt,na,ne)=tls.tlv(bits,sa,se)?
-let(et,ea,ee)=tls.tlv(bits,ne,se)?
-if nt!=2 or et!=2 or not tls.rsa_shape_ok(bits[na..ne],bits[ea..ee]){
+let(ea,ee)=tls.only(bits,ne,se,2)?
+// Both are positive integers in their shortest form.
+if nt!=2 or not tls.int_ok(bits,na,ne)or not tls.int_ok(bits,ea,ee)or bits[na]>=128 or bits[ea]>=128 or not tls.rsa_shape_ok(bits[na..ne],bits[ea..ee]){
 return none
 }
 return some(tls.PubKey{rsa:true,n:bits[na..ne],e:bits[ea..ee],curve:0,point:Bytes.of([])})
@@ -993,31 +1152,34 @@ let bad=|what:Str|"a malformed certificate ({what})"
 match oid{
 "551d13"=>{
 // basicConstraints: SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
-let(t,a,e)=tls.tlv(v,0,v.len()).ok_or(bad("basicConstraints"))?
-if t!=48{
-return err(bad("basicConstraints"))
-}
+let(a,e)=tls.only(v,0,v.len(),48).ok_or(bad("basicConstraints"))?
 c.basic_seen=true
 var p=a
-match tls.tlv(v,p,e){
-some((1,ba,be))=>{
-c.ca=be==ba+1 and v[ba]!=0
+if p<e and v[p]==1{
+let(_bt,ba,be)=tls.tlv(v,p,e).ok_or(bad("basicConstraints"))?
+if not tls.bool_ok(v,ba,be){
+return err(bad("basicConstraints"))
+}
+c.ca=v[ba]!=0
 p=be
 }
-_=>{}
-}
-match tls.tlv(v,p,e){
-some((2,ia,ie))=>{
+if p<e and v[p]==2{
+let(_it,ia,ie)=tls.tlv(v,p,e).ok_or(bad("basicConstraints"))?
 c.path_len=tls.der_uint(v,ia,ie).ok_or(bad("basicConstraints"))?
+p=ie
 }
-_=>{}
+if p!=e{
+return err(bad("basicConstraints"))
 }
 ok(true)
 }
 "551d0f"=>{
 // keyUsage: a BIT STRING; bit 0 is the top bit of the first byte.
-match tls.tlv(v,0,v.len()){
-some((3,a,e))=>{
+let(a,e)=tls.only(v,0,v.len(),3).ok_or(bad("keyUsage"))?
+// The first byte counts the unused bits of the last one: at most 7, none without a byte, and they are zero (X.690 11.2.1).
+if a==e or v[a]>7 or(e==a+1 and v[a]!=0)or(e>a+1 and(v[e-1]&((1<<v[a])-1))!=0){
+return err(bad("keyUsage"))
+}
 var u=0
 for k in a+1..e.min(a+3){
 let byte=v[k]
@@ -1028,23 +1190,17 @@ u=u|(1<<(8*(k-a-1)+j))
 }
 }
 c.usage=u
-}
-_=>return err(bad("keyUsage"))
-}
 ok(true)
 }
 "551d25"=>{
-let(t,a,e)=tls.tlv(v,0,v.len()).ok_or(bad("extKeyUsage"))?
-if t!=48{
-return err(bad("extKeyUsage"))
-}
+let(a,e)=tls.only(v,0,v.len(),48).ok_or(bad("extKeyUsage"))?
 if a==e{
 return err(bad("extKeyUsage"))
 }
 var p=a
 while p<e{
 let(ot,oa,oe)=tls.tlv(v,p,e).ok_or(bad("extKeyUsage"))?
-if ot!=6{
+if ot!=6 or not tls.oid_ok(v,oa,oe){
 return err(bad("extKeyUsage"))
 }
 c.eku.push(v[oa..oe])
@@ -1053,10 +1209,7 @@ p=oe
 ok(true)
 }
 "551d11"=>{
-let(t,a,e)=tls.tlv(v,0,v.len()).ok_or(bad("subjectAltName"))?
-if t!=48{
-return err(bad("subjectAltName"))
-}
+let(a,e)=tls.only(v,0,v.len(),48).ok_or(bad("subjectAltName"))?
 if a==e{
 return err(bad("subjectAltName"))
 }
@@ -1070,7 +1223,12 @@ if not tls.dns_syntax(name){
 return err(bad("a dNSName of subjectAltName that is not a host name"))
 }
 c.dns.push(name)
+}else if not tls.general_name_ok(v,gt,ga,ge){
+return err(bad("subjectAltName"))
 }else if gt==135{
+if ge-ga!=4 and ge-ga!=16{
+return err(bad("subjectAltName address"))
+}
 c.ips.push(v[ga..ge])
 }
 p=ge
@@ -1079,8 +1237,8 @@ ok(true)
 }
 "551d1e"=>{
 // nameConstraints: SEQUENCE { permittedSubtrees [0], excludedSubtrees [1] }, each a SEQUENCE OF GeneralSubtree { base, minimum [0] DEFAULT 0, maximum [1] OPTIONAL }.
-let(t,a,e)=tls.tlv(v,0,v.len()).ok_or(bad("nameConstraints"))?
-if t!=48 or a==e{
+let(a,e)=tls.only(v,0,v.len(),48).ok_or(bad("nameConstraints"))?
+if a==e{
 return err(bad("nameConstraints"))
 }
 var p=a
@@ -1098,13 +1256,13 @@ if gt!=48{
 return err(bad("nameConstraints"))
 }
 let(bt,ba,be)=tls.tlv(v,ga,ge).ok_or(bad("nameConstraints"))?
-var r=be
-while r<ge{
+if not tls.general_name_ok(v,bt,ba,be){
+return err(bad("nameConstraints"))
+}
+if be<ge{
 // A minimum of zero is the default; a maximum, or a minimum above zero, is not allowed (RFC 5280 4.2.1.10).
-let(mt,ma,me)=tls.tlv(v,r,ge).ok_or(bad("nameConstraints"))?
-if mt==128 and me==ma+1 and v[ma]==0{
-r=me
-}else{
+let(ma,me)=tls.only(v,be,ge,128).ok_or(bad("nameConstraints with a minimum or a maximum"))?
+if me!=ma+1 or v[ma]!=0{
 return err(bad("nameConstraints with a minimum or a maximum"))
 }
 }
@@ -1127,8 +1285,8 @@ ok(true)
 }
 "551d20"=>{
 // certificatePolicies: SEQUENCE OF PolicyInformation { policyIdentifier, qualifiers OPTIONAL } (the qualifiers do not change the result).
-let(t,a,e)=tls.tlv(v,0,v.len()).ok_or(bad("certificatePolicies"))?
-if t!=48 or a==e{
+let(a,e)=tls.only(v,0,v.len(),48).ok_or(bad("certificatePolicies"))?
+if a==e{
 return err(bad("certificatePolicies"))
 }
 c.has_policies=true
@@ -1136,8 +1294,23 @@ var p=a
 while p<e{
 let(it,ia,ie)=tls.tlv(v,p,e).ok_or(bad("certificatePolicies"))?
 let(ot,oa,oe)=tls.tlv(v,ia,ie).ok_or(bad("certificatePolicies"))?
-if it!=48 or ot!=6{
+if it!=48 or ot!=6 or not tls.oid_ok(v,oa,oe){
 return err(bad("certificatePolicies"))
+}
+// policyQualifiers: one SEQUENCE, not empty, of qualifiers.
+if oe<ie{
+let(qa,qe)=tls.only(v,oe,ie,48).ok_or(bad("certificatePolicies"))?
+if qa==qe{
+return err(bad("certificatePolicies"))
+}
+var q=qa
+while q<qe{
+let(qt,xa,xe)=tls.tlv(v,q,qe).ok_or(bad("certificatePolicies"))?
+if qt!=48 or not tls.oid_value_ok(v,xa,xe){
+return err(bad("certificatePolicies"))
+}
+q=xe
+}
 }
 let id=tls.hex(v[oa..oe])
 if c.policies.contains(id){
@@ -1150,8 +1323,8 @@ ok(true)
 }
 "551d21"=>{
 // policyMappings: SEQUENCE OF SEQUENCE { issuerDomainPolicy, subjectDomainPolicy }; anyPolicy is in neither.
-let(t,a,e)=tls.tlv(v,0,v.len()).ok_or(bad("policyMappings"))?
-if t!=48 or a==e{
+let(a,e)=tls.only(v,0,v.len(),48).ok_or(bad("policyMappings"))?
+if a==e{
 return err(bad("policyMappings"))
 }
 var p=a
@@ -1159,7 +1332,7 @@ while p<e{
 let(mt,ma,me)=tls.tlv(v,p,e).ok_or(bad("policyMappings"))?
 let(it,ia,ie)=tls.tlv(v,ma,me).ok_or(bad("policyMappings"))?
 let(st,sa,se)=tls.tlv(v,ie,me).ok_or(bad("policyMappings"))?
-if mt!=48 or it!=6 or st!=6 or se!=me{
+if mt!=48 or it!=6 or st!=6 or se!=me or not tls.oid_ok(v,ia,ie)or not tls.oid_ok(v,sa,se){
 return err(bad("policyMappings"))
 }
 let from=tls.hex(v[ia..ie])
@@ -1174,8 +1347,8 @@ ok(true)
 }
 "551d24"=>{
 // policyConstraints: SEQUENCE { requireExplicitPolicy [0] INTEGER OPTIONAL, inhibitPolicyMapping [1] INTEGER OPTIONAL }.
-let(t,a,e)=tls.tlv(v,0,v.len()).ok_or(bad("policyConstraints"))?
-if t!=48 or a==e{
+let(a,e)=tls.only(v,0,v.len(),48).ok_or(bad("policyConstraints"))?
+if a==e{
 return err(bad("policyConstraints"))
 }
 var p=a
@@ -1197,10 +1370,7 @@ p=fe
 ok(true)
 }
 "551d36"=>{
-let(t,a,e)=tls.tlv(v,0,v.len()).ok_or(bad("inhibitAnyPolicy"))?
-if t!=2{
-return err(bad("inhibitAnyPolicy"))
-}
+let(a,e)=tls.only(v,0,v.len(),2).ok_or(bad("inhibitAnyPolicy"))?
 c.inhibit_any=tls.der_uint(v,a,e).ok_or(bad("inhibitAnyPolicy"))?
 ok(true)
 }
@@ -1209,7 +1379,7 @@ _=>ok(false)
 }
 // The value of a DER INTEGER's contents (`a` to `e`) that is not negative and fits in four bytes.
 fn der_uint(v:Bytes,a:Int,e:Int)->Opt[Int]{
-if e<=a or e-a>4 or v[a]>=128{
+if not tls.int_ok(v,a,e)or e-a>4 or v[a]>=128{
 return none
 }
 var n=0
@@ -2236,7 +2406,6 @@ verify:Bool
 now:Str
 certs:List[Bytes]
 asked:Bool
-ask_context:Bytes
 // Server: the identity.
 chain:List[Bytes]
 key:Bytes
@@ -2259,7 +2428,7 @@ pub protocol:Str
 fn blank_session(server:Bool,state:Int,random:Bytes)->tls.Session{
 let none_key=crypto.aead(crypto.Cipher.ChaCha20Poly1305,Bytes.of([0]*32))
 let empty=Bytes.of([])
-tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,cut:false,early:0,ended:false,failure:none,bye:false,record_limit:0,epoch:0,exhausted:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],x_pub:empty,p_key:empty,group:0,sent:[],pq:0,kem_seed:tls.kem_seed_of(random),kem_dk:empty,hrr_group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,exporter:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
+tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,cut:false,early:0,ended:false,failure:none,bye:false,record_limit:0,epoch:0,exhausted:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],x_pub:empty,p_key:empty,group:0,sent:[],pq:0,kem_seed:tls.kem_seed_of(random),kem_dk:empty,hrr_group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,chain:[],key:empty,hs_secret:empty,master:empty,exporter:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
 }
 // A client session for `host`: `secret` gives the random (32 bytes), the X25519 key (32) and, when there are 128 bytes of it, the seeds of the ML-KEM key (64: not derivable from
 // the X25519 key); `session` the legacy session id; its ClientHello is in `out`. The hybrid group is offered first (`start_client_with` can switch it off or require it).
@@ -2881,6 +3050,10 @@ none=>return self.bad(50,"CertificateRequest")
 if not r.done(){
 return self.bad(50,"CertificateRequest")
 }
+// During the handshake the context is empty (RFC 8446 4.3.2).
+if not context.is_empty(){
+return self.bad(47,"a CertificateRequest with a certificate_request_context")
+}
 // A request, not an answer: a type that is not known is ignored, one that belongs in other messages is not, and signature_algorithms must be there (RFC 8446 4.2, 4.3.2).
 for(k,_b)in exts{
 if tls.known_ext(k)and k!=13{
@@ -2893,18 +3066,25 @@ return self.bad(50,"the signature_algorithms of a CertificateRequest")
 }
 none=>return self.bad(109,"a CertificateRequest without signature_algorithms")
 }
-self.ask_context=context
 self.asked=true
 self.add(msg)
 ok(())
 }
 (2,11)=>{
 var r=tls.reader(body)
-let _context=r.vec(1)
+// A server's Certificate has an empty certificate_request_context (RFC 8446 4.4.2).
+let context=r.vec(1)
+if r.ok and not context.is_empty(){
+return self.bad(47,"a server's Certificate with a certificate_request_context")
+}
 var list=tls.reader(r.vec(3))
 var certs:List[Bytes]=[]
 while list.left()>0 and list.ok{
-certs.push(list.vec(3))
+let cert=list.vec(3)
+if list.ok and cert.is_empty(){
+return self.bad(50,"an empty certificate in a Certificate")
+}
+certs.push(cert)
 let exts=match tls.extensions(list.vec(2)){
 some(x)=>x
 none=>return self.bad(50,"Certificate")
@@ -2964,7 +3144,7 @@ if not self.session.is_empty(){
 self.out.push(tls.unhex("140303000101"))
 }
 if self.asked{
-let none_certs=tls.message(11,tls.vec8(self.ask_context).plus(tls.vec24(Bytes.of([]))))
+let none_certs=tls.message(11,Bytes.of([0]).plus(tls.vec24(Bytes.of([]))))
 self.add(none_certs)
 self.send(tls.HANDSHAKE,none_certs)
 }
@@ -4008,8 +4188,17 @@ assert tls.ss_ipv6("1:2:3:4:5:6:7:8::").is_none()
 assert tls.ss_ipv6(":::").is_none()and tls.ss_ipv6("1:2").is_none()and tls.ss_ipv6("::g").is_none()
 assert tls.ss_ipv4("1.2.3.4").unwrap()==Bytes.of([1,2,3,4])and tls.ss_ipv4("1.2.3").is_none()and tls.ss_ipv4("1.2.3.256").is_none()
 }
+// An INTEGER that is not negative, in its shortest form, of the bytes `b`.
+fn der_int(b:Bytes)->Bytes{
+var i=0
+while i+1<b.len()and b[i]==0{
+i+=1
+}
+let v=b[i..b.len()]
+tls.der_tlv(2,if v.len()>0 and v[0]>=128{Bytes.of([0]).plus(v)}else{v})
+}
 fn rsa_spki_body(n:Bytes,e:Bytes)->Bytes{
-Bytes.join_all([tls.der_seq([tls.der_oid("2a864886f70d010101"),Bytes.of([5,0])]),tls.der_bits(tls.der_seq([tls.der_tlv(2,n),tls.der_tlv(2,e)]))])
+Bytes.join_all([tls.der_seq([tls.der_oid("2a864886f70d010101"),Bytes.of([5,0])]),tls.der_bits(tls.der_seq([tls.der_int(n),tls.der_int(e)]))])
 }
 test"an RSA key with an exponent that is long, even or under 3, or a modulus over 16,384 bits, is not read (the work of a verification is one squaring for each bit of the exponent)"{
 let n=Bytes.of([128]+[0]*254+[1])

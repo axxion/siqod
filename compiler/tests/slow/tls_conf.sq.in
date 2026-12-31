@@ -1036,3 +1036,102 @@ let part=|b:Bytes|tls.unhex("160303").plus(tls.vec16(b))
 assert tls.conf_outcome(r,part(msg[0..9]).plus(early(100)).plus(part(msg[9..msg.len()])))==before
 assert tls.conf_outcome(start(base+[none_yet]),early(100))==before
 }
+// ------------------------------------------------------------------ the strict reading of a certificate (X.690, RFC 5280)
+// A certificate of the key `secret`, signed by `by`, with the extensions `exts` (each the DER of a whole Extension).
+fn conf_cert(subject:Str,issuer:Str,secret:Bytes,by:Bytes,exts:List[Bytes])->Bytes{
+let alg=tls.der_seq([tls.der_oid("2a8648ce3d040302")])
+let point=crypto.ecdsa_public(crypto.Curve.P256,secret)
+let spki=tls.der_seq([tls.der_seq([tls.der_oid("2a8648ce3d0201"),tls.der_oid("2a8648ce3d030107")]),tls.der_bits(point)])
+let validity=tls.der_seq([tls.der_tlv(23,"250101000000Z".to_bytes()),tls.der_tlv(23,"350101000000Z".to_bytes())])
+let tbs=tls.der_seq([tls.der_tlv(160,tls.der_tlv(2,Bytes.of([2]))),tls.der_tlv(2,Bytes.of([1])),alg,tls.der_name(issuer),validity,tls.der_name(subject),spki,tls.der_tlv(163,tls.der_seq(exts))])
+let sig=crypto.ecdsa_sign(crypto.Curve.P256,crypto.Hash.Sha256,by,crypto.sha256(tbs))
+tls.der_seq([tbs,alg,tls.der_bits(sig)])
+}
+// An Extension of the OID `oid`: `flag` is what comes between the OID and the value (the critical BOOLEAN, or nothing), `value` the contents of the OCTET STRING.
+fn conf_ext(oid:Str,flag:Str,value:Str)->Bytes{
+tls.der_seq([tls.der_oid(oid),tls.unhex(flag),tls.der_tlv(4,tls.unhex(value))])
+}
+// The verdict on the chain leaf, `second` (a CA with the extensions of `second`), `first` (a CA with those of `first`), root.
+fn conf_path(first:List[Bytes],second:List[Bytes])->Str{
+let root_key=Bytes.of([1]*32)
+let first_key=Bytes.of([2]*32)
+let second_key=Bytes.of([3]*32)
+let ca=tls.conf_ext("551d13","0101ff","30030101ff")
+let root=tls.conf_cert("root","root",root_key,root_key,[ca])
+let one=tls.conf_cert("first","root",first_key,root_key,first)
+let two=tls.conf_cert("second","first",second_key,first_key,second)
+// subjectAltName: the dNSName localhost
+let leaf=tls.conf_cert("localhost","second",Bytes.of([4]*32),second_key,[tls.conf_ext("551d11","","300b82096c6f63616c686f7374")])
+match tls.verify_chain([leaf,two,one],[root],"localhost","20300101000000"){
+ok(_)=>"accepted"
+err(why)=>why
+}
+}
+// The verdict on the reading of a certificate with the one extension `e`.
+fn conf_read(e:Bytes)->Str{
+let key=Bytes.of([5]*32)
+match tls.parse_cert(tls.conf_cert("x","x",key,key,[e])){
+ok(_)=>"read"
+err(why)=>why
+}
+}
+test"a path length limit is not lost when something else stands in its place"{
+let ca=tls.conf_ext("551d13","0101ff","30030101ff")
+assert tls.conf_path([ca],[ca])=="accepted"
+assert tls.conf_path([tls.conf_ext("551d13","0101ff","30060101ff020101")],[ca])=="accepted"
+assert tls.conf_path([tls.conf_ext("551d13","0101ff","30060101ff020100")],[ca])=="the chain below first is too long"
+// an OCTET STRING, a NULL or a second INTEGER where pathLenConstraint is, and bytes after the SEQUENCE
+for value in["30060101ff040100","30050101ff0500","30090101ff020100020105","30030101ff020100","30060101ff0201"]{
+assert tls.conf_path([tls.conf_ext("551d13","0101ff",value)],[ca])=="a malformed certificate (basicConstraints)"
+}
+}
+test"a critical flag or a cA of another form than one byte 00 or FF is refused"{
+let unknown="2a0304"
+assert tls.conf_read(tls.conf_ext(unknown,"","0500"))=="read"
+assert tls.conf_read(tls.conf_ext(unknown,"010100","0500"))=="read"
+assert tls.conf_read(tls.conf_ext(unknown,"0101ff","0500"))=="an unknown critical extension 2a0304"
+for flag in["0102ffff","01020000","0100","010101"]{
+assert tls.conf_read(tls.conf_ext(unknown,flag,"0500"))=="a malformed certificate (the critical flag of an extension)"
+}
+assert tls.conf_read(tls.conf_ext("551d13","","30030101ff"))=="read"
+for value in["30040102ffff","300401020000","3003010101","30020100"]{
+assert tls.conf_read(tls.conf_ext("551d13","",value))=="a malformed certificate (basicConstraints)"
+}
+}
+test"the integers of an RSA key are positive and in their shortest form"{
+let read=|n:Bytes,e:Bytes|->Bool{
+let body=Bytes.join_all([tls.der_seq([tls.der_oid("2a864886f70d010101"),Bytes.of([5,0])]),tls.der_bits(tls.der_seq([tls.der_tlv(2,n),tls.der_tlv(2,e)]))])
+tls.parse_key(body,0,body.len()).is_some()
+}
+let n=Bytes.of([0,128]+[0]*253+[1])
+let e=Bytes.of([1,0,1])
+assert read(n,e)
+assert not read(n[1..n.len()],e)and not read(Bytes.of([0]).plus(n),e)and not read(n,Bytes.of([0,1,0,1]))
+}
+test"an extension is read to its end"{
+let good=tls.conf_ext("551d13","","3000")
+assert tls.conf_read(good)=="read"
+// a NULL after the value inside the Extension, another tag than SEQUENCE, a length in the long form and one with a leading zero
+let body=good[2..good.len()]
+assert tls.conf_read(tls.der_tlv(48,body.plus(Bytes.of([5,0]))))=="a malformed certificate (extension)"
+assert tls.conf_read(tls.der_tlv(49,body))=="a malformed certificate (extension)"
+assert tls.conf_read(Bytes.of([48,129,body.len()]).plus(body))=="a malformed certificate (extension)"
+assert tls.conf_read(Bytes.of([48,130,0,body.len()]).plus(body))=="a malformed certificate (extension)"
+// the values: each known extension with a good one, then one with something left over or out of shape
+for(oid,value,bad,name)in[("551d0f","03020780","030207800500","keyUsage"),("551d0f","03020780","03020781","keyUsage"),("551d25","300a06082b06010505070301","300a06082b060105050703010500","extKeyUsage"),("551d11","3006870401020304","30048702aabb","subjectAltName address"),("551d11","3003820161","30038201610500","subjectAltName"),("551d11","3003820161","300380016100","subjectAltName"),("551d1e","3007a0053003820161","3007a00530038201610500","nameConstraints"),("551d1e","300aa0083006820161800100","300da00b3009820161800100800100","nameConstraints with a minimum or a maximum"),("551d20","3006300406022a03","3008300606022a030500","certificatePolicies"),("551d21","300a3008060229010602290 2".split(" ").join(""),"300a30080602290106022902 0500".split(" ").join(""),"policyMappings"),("551d24","3003800100","30038001000500","policyConstraints"),("551d36","020100","0201000500","inhibitAnyPolicy"),("551d36","020100","02020000","inhibitAnyPolicy")]{
+assert tls.conf_read(tls.conf_ext(oid,"",value))=="read"
+assert tls.conf_read(tls.conf_ext(oid,"",bad))=="a malformed certificate ({name})"
+}
+}
+test"a server's Certificate and a CertificateRequest of the handshake have no certificate_request_context (client)"{
+let t=tls.conf_after_hello()
+let say=|messages:List[Bytes]|->Str{
+tls.conf_outcome(t,tls.conf_seal(t,t.s_secret,0,22,Bytes.join_all(messages)))
+}
+let ee=tls.conf_ee(Bytes.of([]))
+assert say([ee,tls.message(11,tls.unhex("00000006000001aa0000"))])=="ok 3"
+assert say([ee,tls.message(11,tls.unhex("01bb000006000001aa0000"))])=="47 a server's Certificate with a certificate_request_context"
+assert say([ee,tls.message(11,tls.unhex("000000050000000000"))])=="50 an empty certificate in a Certificate"
+assert say([ee,tls.message(13,tls.unhex("000008000d000400020403"))])=="ok 2"
+assert say([ee,tls.message(13,tls.unhex("01bb0008000d000400020403"))])=="47 a CertificateRequest with a certificate_request_context"
+}
