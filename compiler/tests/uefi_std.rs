@@ -1527,10 +1527,13 @@ fn the_heap_can_come_from_allocate_pages_and_the_default_stays_the_arena_of_the_
     let src = "use std.uefi
 @arena(0)
 fn main()!unsafe{
+// (known before the first allocation, when the heap has no region yet)
+let at_the_start=uefi.heap_is_pool()
 var xs:List[Int]=[]
 for i in 0..1000{
 xs.push(i)
 }
+io.print(\"at the start {at_the_start}\")
 io.print(\"sum {xs.sum()} pool {uefi.heap_is_pool()} regions {uefi.heap_regions().len()}\")
 let first=uefi.heap_regions()[0]
 io.print(\"first {first.1>=1024} {first.0%4096}\")
@@ -1559,10 +1562,11 @@ io.print(\"nonzero {z}\")
     let run = boot_image(&img, &mut setup);
     assert_eq!(run.status, 0, "{}", run.err);
     let lines: Vec<&str> = run.out.lines().collect();
-    assert_eq!(lines[0], "sum 499500 pool true regions 1");
-    assert_eq!(lines[1], "first true 0");
-    assert_eq!(lines[2], "big 700000 699999 regions true");
-    assert_eq!(lines[3], "nonzero 0");
+    assert_eq!(lines[0], "at the start true");
+    assert_eq!(lines[1], "sum 499500 pool true regions 1");
+    assert_eq!(lines[2], "first true 0");
+    assert_eq!(lines[3], "big 700000 699999 regions true");
+    assert_eq!(lines[4], "nonzero 0");
     // AllocatePages(AllocateAnyPages, EfiLoaderData, pages, ..): at least 4 MiB each time, and what the heap took is cleared (the fake fills new pages with 0xAA).
     assert!(run.state.allocs.len() >= 2);
     for (kind, mem, pages, addr) in &run.state.allocs {

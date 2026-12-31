@@ -42,6 +42,7 @@ use pkg.rename
 use pkg.resolver
 use pkg.sir
 use pkg.stdlink
+use pkg.wide
 use pkg.tyctx
 use pkg.typeck
 use pkg.verify
@@ -1317,6 +1318,49 @@ let _t=self.emit(sir.Inst.IBuiltin("Array.oob",[i,len]),types.Ty.TUnit)
 self.term(sir.Term.TTrap("panic",self.fs.f.pos))
 self.switch_to(ok_b)
 }
+// An index or bound of type `U64` above `Int.MAX` is past every length, but its bits are a negative `Int` to everything after it (the bounds tests trap on them, and would
+// print them so; the library's functions of a text's slice take them as `Int`). It traps here instead, with the words of the bounds test and the values as the `U64` they
+// are: `idx` is the index, or the two bounds of a slice, of the container `cont`.
+fn check_unsigned_index(mut self,idx:List[Int],cont:Int){
+var big:List[Int]=[]
+for v in idx{
+match self.vty(v){
+TInt(it)=>{
+if it==types.IntTy.U64{
+big.push(v)
+}
+}
+_=>{}
+}
+}
+if big.is_empty(){
+return
+}
+let fail=self.new_block()
+var next=0
+for v in big{
+next=self.new_block()
+// (the `U64` whose bits are `Int.MIN`: 2^63)
+let top=self.int_const(wide.MIN_INT,types.Ty.TInt(types.IntTy.U64))
+let fits=self.emit(sir.Inst.IBin(sir.SBin.Lt,v,top),types.Ty.TBool)
+self.term(sir.Term.TBranch(fits,next,[],fail,[]))
+self.seal(next)
+self.switch_to(next)
+}
+self.seal(fail)
+self.switch_to(fail)
+let int=types.Ty.TInt(types.IntTy.I64)
+let t=self.vty(cont)
+let len=match types.array_of(t){
+some(ar)=>self.int_const(ar.1,int)
+none=>self.emit(sir.Inst.IBuiltin(if t==types.Ty.TBytes{"Bytes.len"}else if t==types.Ty.TStr{"Str.len"}else{"len"},[cont]),int)
+}
+var vals=idx
+vals.push(len)
+let _t=self.emit(sir.Inst.IBuiltin("Array.oob",vals),types.Ty.TUnit)
+self.term(sir.Term.TTrap("panic",self.fs.f.pos))
+self.switch_to(next)
+}
 // `leaves`: the value the block is left with, if any (what `return` and `?` give back, or the value of the block).
 fn run_defers(mut self,down_to:Int,leaves:Opt[Int]){
 let saved=self.fs.defers
@@ -1970,6 +2014,7 @@ _=>return false
 let lv=self.expr_take(lb,false,true)
 let lt=self.vty(lv)
 let iv=self.expr(args[0])
+self.check_unsigned_index([iv],lv)
 let et=self.ty_of(base)
 let e=self.emit(sir.Inst.IBuiltin("index",[lv,iv]),et)
 let ne=self.emit(sir.Inst.ISetField(e,self.field_index(et,fname),v),et)
@@ -2079,6 +2124,7 @@ return
 }
 none=>{}
 }
+self.check_unsigned_index([iv],bv)
 match types.array_of(bt){
 some(_)=>{
 let nv=self.array_set(bv,iv,v,bt)
@@ -2311,6 +2357,7 @@ cur=e
 none=>{}
 }
 }else{
+self.check_unsigned_index([iv],cur)
 let e=self.emit(sir.Inst.IBuiltin("index",[cur,iv]),et)
 let ph=self.default_value(et)
 let nc=self.emit(sir.Inst.IBuiltin("List.set",[cur,iv,ph]),ct)
@@ -3240,6 +3287,7 @@ match types.array_of(bt){
 some(ar)=>{
 let av=self.expr(base)
 let iv=self.expr(args[0])
+self.check_unsigned_index([iv],av)
 return self.array_get(av,iv,bt,ar.0)
 }
 none=>{}
@@ -3258,6 +3306,7 @@ none=>lov=self.int_const(0,int)
 }
 // A text's characters are counted by the library (`Str.sys_slice`), eight bytes at a time.
 if bt==types.Ty.TStr and hi.is_none(){
+self.check_unsigned_index([lov],bv)
 return self.call_inherent(bt,"sys_tail",[bv,lov],t)
 }
 var hiv=0
@@ -3265,6 +3314,7 @@ match hi{
 some(x)=>{
 if inclusive{
 let h=self.expr(x)
+self.check_unsigned_index([lov,h],bv)
 let one=self.int_const(1,int)
 hiv=self.emit(sir.Inst.IBin(sir.SBin.Add,h,one),int)
 }else{
@@ -3273,6 +3323,7 @@ hiv=self.expr(x)
 }
 none=>hiv=self.emit(sir.Inst.IBuiltin(if bytes{"Bytes.len"}else{"len"},[bv]),int)
 }
+self.check_unsigned_index([lov,hiv],bv)
 if types.buf_elem(bt).is_some(){
 return self.call_inherent(bt,"slice",[bv,lov,hiv],t)
 }
@@ -3288,11 +3339,15 @@ _=>{}
 // text is only walked up to it (`Str.sys_char_at`), on every target.
 if bt==types.Ty.TStr and args.len()==1{
 let at=self.expr(args[0])
+self.check_unsigned_index([at],bv)
 return self.call_inherent(bt,"sys_char_at",[bv,at],t)
 }
 var vs:List[Int]=[bv]
 for a in args{
 vs.push(self.expr(a))
+}
+if vs.len()==2{
+self.check_unsigned_index([vs[1]],bv)
 }
 self.emit(sir.Inst.IBuiltin(if bytes{"Bytes.byte_at"}else{"index"},vs),t)
 }
