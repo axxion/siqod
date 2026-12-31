@@ -60,7 +60,7 @@ fn both_copies_assert_the_same_verdicts_for_the_same_chains() {
 fn both_copies_have_the_same_named_tests_for_the_review_findings() {
     let lib = read("os/libs/net_stack/src/cert_tests.sq") + &read("os/libs/net_stack/src/http_tls.sq");
     let user = read("os/user/httpget.sq");
-    for name in ["T12-02: with no trusted time the check fails closed unless insecure time is set", "T12-03: chunked sizes that overflow, run past the response or lack the CRLF are errors, never a trap", "a certificate is read strictly: critical flag, basicConstraints, iPAddress and unknown critical extensions"] {
+    for name in ["T12-02: with no trusted time the check fails closed unless insecure time is set", "T12-03: chunked sizes that overflow, run past the response or lack the CRLF are errors, never a trap", "a certificate is read strictly: critical flag, basicConstraints, iPAddress and unknown critical extensions", "a certificate has nothing left over outside its extensions"] {
         let t = format!("test\"{name}\"");
         assert!(lib.contains(&t), "net_stack lacks {name}");
         assert!(user.contains(&t), "httpget lacks {name}");
