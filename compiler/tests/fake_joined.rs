@@ -334,3 +334,75 @@ fn each_way_out_of_the_block_is_followed() {
     let bad: Vec<String> = bad.into_iter().filter(|b| !b.is_empty()).collect();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+// A helper called under `with web`, and one called in the block of a `test`, each keeping a closure in what it is given from outside; the fake page itself
+// is the replacement, so what a helper registers on it is not reported.
+const KEPT: [(&str, usize, &str); 4] = [
+    (
+        "a field of a struct under web",
+        1,
+        r#"use std.web
+struct R{l:Shared[List[||->()]]}
+impl R{ fn add(self){ self.l.update(|v|v+[||web.body().set_text("x")]) } }
+pub fn main()!io!web!audio{
+let pg=web.fake()
+let r=R{l:Shared.new([])}
+with web=pg{ r.add() }
+for g in r.l.get(){ g() }
+}
+"#,
+    ),
+    (
+        "a scope from outside under web",
+        1,
+        r#"use std.web
+use std.task
+fn start(s:task.Scope){ let _h=s.spawn(||web.body().set_text("x")) }
+pub fn main()!io!web!audio!async{
+let pg=web.fake()
+task.scope(|s|{
+with web=pg{ start(s) }
+})
+}
+"#,
+    ),
+    (
+        "the fake page given to a helper",
+        0,
+        r#"use std.web
+fn until(p:web_fake.Page,f:|web_fake.Page|->Bool)->Bool{ f(p) }
+pub fn main()!io!web!audio{
+let pg=web.fake()
+with web=pg{ let _a=until(pg,|_p|true) }
+}
+"#,
+    ),
+    (
+        "a test block",
+        1,
+        r#"use std.fs
+struct Cache{on_flush:Shared[List[||->Bool]]}
+impl Cache{
+fn remember(self,name:Str){ self.on_flush.update(|v|v+[||fs.write_text(name,"x").is_ok()]) }
+}
+test "a fake does not cover what is kept"{
+let c=Cache{on_flush:Shared.new([])}
+with fs=fs.memory(){ c.remember("x.txt") }
+let _c=c
+}
+"#,
+    ),
+];
+
+#[test]
+fn what_a_helper_keeps_outside_the_block_is_reported() {
+    let dir = common::scratch("w19_kept");
+    for (i, (what, warnings, program)) in KEPT.iter().enumerate() {
+        let file = format!("k{i}.sq");
+        std::fs::write(dir.join(&file), program).unwrap();
+        let o = common::siq_in(&dir, &["check", &file]);
+        let text = format!("{}{}", o.stdout, o.stderr);
+        assert_eq!(o.status, 0, "{what}: {text}");
+        assert_eq!(text.matches("warning[W0019]").count(), *warnings, "{what}: {text}");
+    }
+}

@@ -1060,6 +1060,7 @@ false
 }
 
 const TO_A_CALL:Str="into a function that may keep it"
+const KEPT_OUTSIDE:Str="into what it is given from outside the block"
 
 fn go_out(mut f:Flow,how:Str){
 f.out=true
@@ -2222,11 +2223,8 @@ _=>{}
 let arg_start=if has_recv{1}else{0}
 // Which arguments hold the value. A function called with it may hand it to a function it is given: the parameters of a closure written there receive it.
 var held:List[Bool]=[]
-// (an object of the library that is made of no type parameter, a server or a listener, does not hand what it was given to the callback of a later call)
-let from_holds=holds and not(has_recv and owner!=""and match args[0].ty{
-TAdt(_,xs)=>xs.is_empty()
-_=>false
-})
+// (a server of `std.ws` gives its handlers the connection it accepted, nothing of what it holds itself)
+let from_holds=holds and not(has_recv and owner=="ws.Server")
 var any_held=from_holds
 for i in 0..args.len(){
 let h=i>=arg_start and self.flows_out(mut f,user,args[i])
@@ -2327,6 +2325,55 @@ go_out(mut f,TO_A_CALL)
 }
 }
 result
+}
+
+// Whether `t` is the page of `std.web_fake`: what `web.fake()` gives.
+fn is_fake_page(self,t:types.Ty)->Bool{
+let id=match t{
+TAdt(i,_)=>i
+_=>return false
+}
+self.prog.fn_targets.any(|x|x.pkg=="std"and x.origin.unwrap_or("")=="web"and(x.name=="fake"or x.name=="web.fake")and match x.ret_ty{
+TAdt(j,_)=>j==id
+_=>false
+})
+}
+
+// Whether the function `target`, or one of the program that it calls, writes a function value: only such a one has something of its own to keep. What it is
+// not seen into (a trait method, a function value) counts.
+fn writes_fn(self,target:core_ir.CallTarget,seen:List[Str])->Bool{
+let key=match target{
+CFn(id)=>if self.prog.fn_targets[id].pkg=="std"{ return false }else{ self.prog.fn_targets[id].key }
+CImplMethod(id)=>if self.prog.impl_targets[id].pkg=="std"{ return false }else{ self.prog.impl_targets[id].key }
+CBuiltin{..}|CInvariant{..}=>return false
+CTraitMethod(_)|CFnVal{..}=>return true
+}
+if seen.contains(key){ return false }
+if seen.len()>8{ return true }
+let fi=match self.memo.fn_idx.get(key){
+some(i)=>i
+none=>return true
+}
+every(self.prog.fns[fi].body).any(|x|match x.kind{
+CClosure{..}|CFnRef{..}=>true
+// (a function value that gives no function value back adds nothing that could be kept)
+CCall{target:next,..}=>match next{
+CFnVal{ret_ty,..}=>holds_fn(self.prog,ret_ty,0)
+_=>self.writes_fn(next,seen+[key])
+}
+_=>false
+})
+}
+
+// Whether `a` is a closure written here that reaches a cell made outside the block.
+fn captures_outer_cell(self,f:Flow,a:core_ir.CoreExpr)->Bool{
+match a.kind{
+CClosure{body,..}=>every(body).any(|x|match x.kind{
+CVar{local_id,..}=>(not f.in_block.contains(local_id)or f.marked.contains(local_id))and self.holds_cell(x.ty,0)
+_=>false
+})
+_=>false
+}
 }
 
 // Whether one of the arguments but `but` (and the receiver of a method, which `held_by` stands for) is a cell made outside the block, or leads to one.
@@ -2608,7 +2655,28 @@ if self.flows_out(mut f,g.block,g.block){ go_out(mut f,"as the value of the bloc
 if not f.out and self.is_handle(g.call)and not reported.any(|u|g.call.span.lo<=u.span.lo and u.span.hi<=g.call.span.hi)and not self.block_waits(g.block,m,[core_ir.span_key(g.call.span)],[-1]){
 return "in a task that the block does not wait for on every way out"
 }
-if f.out and f.how==""{ "to run later" }else{ f.how }
+if f.out{ return if f.how==""{ "to run later" }else{ f.how } }
+// What a function of the program called here keeps may go where no value of the block tells it: into a cell, a scope or a channel it is given from outside.
+// (What the library keeps of what a block gives it is followed by the value itself.)
+match g.call.kind{
+CCall{target,args,..}=>{
+let library=match target{
+CFn(id)=>self.prog.fn_targets[id].pkg=="std"
+CImplMethod(id)=>self.prog.impl_targets[id].pkg=="std"
+CBuiltin{..}=>true
+_=>false
+}
+// (under `with web` the fake page is what stands for the web: what is registered on it is the replacement's own)
+let given=if f.handler=="web"{args.filter(|a|not self.is_fake_page(a.ty))}else{args}
+let writes=self.writes_fn(target,[])or args.any(|a|match a.kind{
+CFnRef{target:named,..}=>self.writes_fn(named,[])
+_=>false
+})
+if not library and writes and(self.outer_cell_among(f,given,-1)or given.any(|a|self.captures_outer_cell(f,a))){ return KEPT_OUTSIDE }
+}
+_=>{}
+}
+""
 }
 
 fn note_escapes(mut self,user:core_ir.CoreExpr,handler:Str,mark:Int){
@@ -3916,9 +3984,12 @@ let sp=l.given.call.span
 let real=l.effects.filter(|x|every_one or listed.contains(x))
 // (a call that may keep a struct with a function value somewhere in it says too little)
 if l.how==""or l.how==TO_A_CALL or real.is_empty()or seen.contains(sp.lo){ continue }
+// (a closure written in the call that is already reported says it)
+if l.how==KEPT_OUTSIDE and seen.any(|x|x>sp.lo and x<sp.hi){ continue }
 seen.push(sp.lo)
-var d=diag.warning("W0019",sp.lo,sp.hi,"what {l.given.name} gives leaves the `with {l.given.handler}` block {l.how}, and when it runs after the block it reaches the real `!{real[0]}`, not the replacement")
-d.note("call it inside the block, or keep the whole use of it inside the block")
+let kept=l.how==KEPT_OUTSIDE
+var d=diag.warning("W0019",sp.lo,sp.hi,if kept{"{l.given.name} may keep a function value in what it is given from outside the `with {l.given.handler}` block, and when that runs after the block it reaches the real `!{real[0]}`, not the replacement"}else{"what {l.given.name} gives leaves the `with {l.given.handler}` block {l.how}, and when it runs after the block it reaches the real `!{real[0]}`, not the replacement"})
+d.note(if kept{"make what it is given inside the block, or move the call out of the block"}else{"call it inside the block, or keep the whole use of it inside the block"})
 found.push(d)
 }
 }
