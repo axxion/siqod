@@ -1,0 +1,453 @@
+// The effects that function types inside a signature of a dependency name. A closure can leave a package inside a struct, a tuple, a
+// list, an `Opt`, a `Res`, an enum or a trait object as well as on its own, so the check of a grant (`package.check_caps`) and the
+// `uses` lines of `siq.lock` (`lockfile.effects_in`) both walk every type of a signature, the declarations of named types included.
+//
+// What counts is what the package gives: a result, what a function type it takes is called with, and what it can put into a
+// `mut` parameter or a value that two names reach. A function the caller only hands in is the caller's.
+use pkg.ast
+use pkg.manifest
+/// The declarations that a type of the items may name (their names are qualified by their module), and what each import alias stands for.
+pub struct Env{
+types:Map[Str,ast.Item]
+uses:Map[Str,Str]
+// For each parameter of each generic declaration: whether a value of it is given by the side that has the declared value
+// (`.0`), by the other side (`.1`) or by neither.
+sides:Map[Str,List[(Bool,Bool)]]
+}
+/// An effect of a function type and where to report it: at the effect itself when the signature writes it, else at the type of the
+/// signature that leads to it (`via` is then the name of the declared type that holds it, else `""`).
+pub struct Found{
+pub effect:Str
+pub lo:Int
+pub hi:Int
+pub via:Str
+}
+struct Walk{
+env:Env
+// The effect variables of the declaration being walked.
+vars:List[Str]
+// The type that `Self` stands for.
+this:Opt[ast.Type]
+// Each declaration is walked once for each side, so a recursive type ends.
+seen:Set[Str]
+// The span of the signature type and the declared type it led to, once a declaration is entered.
+at:Opt[(ast.Span,Str)]
+found:List[Found]
+}
+pub fn env_of(items:List[ast.Item])->Env{
+var types:Map[Str,ast.Item]=Map.new()
+var uses:Map[Str,Str]=Map.new()
+for item in items{
+match item.kind{
+Struct(s)=>types.insert(s.name.name,item)
+Enum(e)=>types.insert(e.name.name,item)
+Trait(t)=>types.insert(t.name.name,item)
+TypeAlias(t)=>types.insert(t.name.name,item)
+Use(u)=>{
+match u.alias{
+some(a)=>{
+var path=u.path.map(|p|p.name)
+// (before the imports are wired: `pkg.x` is a module of this package and `use NAME` its `lib.sq`)
+if path.len()>0 and path[0]=="pkg"{
+path.set(0,a.name.split(".")[0])
+}
+if path.len()==1{
+path.push("lib")
+}
+uses.insert(a.name,path.join("."))
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+var env=Env{types:types,uses:uses,sides:Map.new()}
+// The sides only grow, and a declaration may use another (or itself) with its parameters swapped around: again until
+// nothing changes.
+var more=true
+while more{
+more=false
+for item in items{
+match item.kind{
+Struct(s)=>more=refine(mut env,s.name.name,s.generics,item)or more
+Enum(e)=>more=refine(mut env,e.name.name,e.generics,item)or more
+Trait(t)=>more=refine(mut env,t.name.name,t.generics,item)or more
+TypeAlias(t)=>more=refine(mut env,t.name.name,t.generics,item)or more
+_=>{}
+}
+}
+}
+env
+}
+// The types a declaration holds, each with whether the holder gives its values (`true`) or is given them.
+fn held(item:ast.Item)->List[(ast.Type,Bool)]{
+var out:List[(ast.Type,Bool)]=[]
+match item.kind{
+Struct(s)=>{
+for f in s.fields{
+out.push((f.ty,true))
+}
+}
+Enum(e)=>{
+for v in e.variants{
+match v.kind{
+Unit=>{}
+Tuple(ts)=>{
+for x in ts{
+out.push((x,true))
+}
+}
+Struct(fields)=>{
+for f in fields{
+out.push((f.ty,true))
+}
+}
+}
+}
+}
+TypeAlias(a)=>out.push((a.ty,true))
+Trait(t)=>{
+for x in t.items{
+match x.kind{
+Fn(f)=>{
+for p in f.params{
+match p.ty{
+some(ty)=>{
+out.push((ty,false))
+if p.mode==ast.ParamMode.Mut{
+out.push((ty,true))
+}
+}
+none=>{}
+}
+}
+match f.ret{
+some(ty)=>out.push((ty,true))
+none=>{}
+}
+}
+_=>{}
+}
+}
+for x in t.supertraits{
+out.push((x,true))
+}
+}
+_=>{}
+}
+out
+}
+// Computes the sides of the parameters of one declaration from what is known of the others; whether one grew.
+fn refine(mut env:Env,name:Str,generics:List[ast.GenericParam],item:ast.Item)->Bool{
+if generics.len()==0{
+return false
+}
+let holds=held(item)
+var out:List[(Bool,Bool)]=[]
+for g in generics{
+var found=(false,false)
+for h in holds{
+found=occurs(env,h.0,g.name.name,h.1,found)
+}
+out.push(found)
+}
+let same=match env.sides.get(name){
+some(old)=>{
+var equal=true
+for i in 0..out.len(){
+if old[i].0!=out[i].0 or old[i].1!=out[i].1{
+equal=false
+}
+}
+equal
+}
+none=>out.all(|x|not x.0 and not x.1)
+}
+env.sides.insert(name,out)
+not same
+}
+// `found` with the sides on which the parameter `param` is met in `t`, whose values are given by the holder if `gives`.
+fn occurs(env:Env,t:ast.Type,param:Str,gives:Bool,found:(Bool,Bool))->(Bool,Bool){
+var out=found
+match t.kind{
+Path{path,args}=>{
+if path.len()==1 and path[0].name==param{
+out=if gives{(true,out.1)}else{(out.0,true)}
+}
+let name=declared_name(env,path)
+let known=env.sides.get(name)
+for i in 0..args.len(){
+match args[i]{
+TypeArgType(x)=>{
+if env.types.contains(name){
+match known{
+some(sides)=>{
+if i<sides.len(){
+if sides[i].0{
+out=occurs(env,x,param,gives,out)
+}
+if sides[i].1{
+out=occurs(env,x,param,not gives,out)
+}
+}
+}
+none=>{}
+}
+}else{
+out=occurs(env,x,param,gives,out)
+if is_shared(path){
+out=occurs(env,x,param,not gives,out)
+}
+}
+}
+TypeArgConst(_)=>{}
+}
+}
+}
+Fn{params,ret,effects:_}=>{
+out=occurs(env,ret,param,gives,out)
+for p in params{
+out=occurs(env,p,param,not gives,out)
+}
+}
+MutParam(x)=>out=occurs(env,x,param,not gives,occurs(env,x,param,gives,out))
+OwnParam(x)=>out=occurs(env,x,param,gives,out)
+Dyn(x)=>out=occurs(env,x,param,gives,out)
+Tuple(ts)=>{
+for x in ts{
+out=occurs(env,x,param,gives,out)
+}
+}
+SelfType=>{}
+Unit=>{}
+Error=>{}
+}
+out
+}
+// The name under which the declaration that `path` names is known: an import alias stands for its module.
+fn declared_name(env:Env,path:List[ast.Ident])->Str{
+if path.len()==2{
+match env.uses.get(path[0].name){
+some(module)=>return"{module}.{path[1].name}"
+none=>{}
+}
+}
+path.map(|p|p.name).join(".")
+}
+/// The effects of the function types that the signature of `f` gives away. `outer` holds the effect variables of the `impl` or
+/// `trait` around it, `this` what `Self` is there.
+pub fn of_fn(env:Env,f:ast.FnDecl,outer:List[Str],this:Opt[ast.Type])->List[Found]{
+var w=Walk{env:env,vars:outer+ast.effect_vars(f.generics),this:this,seen:Set.new(),at:none,found:[]}
+for p in f.params{
+let both=p.mode==ast.ParamMode.Mut
+match p.ty{
+some(t)=>{
+w.walk(t,false)
+if both{
+w.walk(t,true)
+}
+}
+none=>{
+if p.name.name=="self"{
+match this{
+some(t)=>{
+w.walk(t,false)
+if both{
+w.walk(t,true)
+}
+}
+none=>{}
+}
+}
+}
+}
+}
+for g in f.generics{
+for b in g.bounds{
+w.walk(b,false)
+}
+}
+match f.ret{
+some(t)=>w.walk(t,true)
+none=>{}
+}
+w.found
+}
+/// The same for a value of type `t` that the package gives away (a `const`).
+pub fn of_value(env:Env,t:ast.Type,outer:List[Str])->List[Found]{
+var w=Walk{env:env,vars:outer,this:none,seen:Set.new(),at:none,found:[]}
+w.walk(t,true)
+w.found
+}
+// A value of these types of the language and of `std.task` is one that two names reach: what either side puts in, the other gets.
+fn is_shared(path:List[ast.Ident])->Bool{
+["Shared","Weak","Channel"].contains(path[path.len()-1].name)
+}
+impl Walk{
+// `gives`: the package is the side that makes the value of this type.
+fn walk(mut self,t:ast.Type,gives:Bool){
+match t.kind{
+Fn{params,ret,effects}=>{
+if gives{
+for e in effects{
+self.add(e)
+}
+}
+self.walk(ret,gives)
+for p in params{
+self.walk(p,not gives)
+}
+}
+// The other side may change what is lent to it.
+MutParam(x)=>{
+self.walk(x,gives)
+self.walk(x,not gives)
+}
+OwnParam(x)=>self.walk(x,gives)
+Dyn(x)=>self.walk(x,gives)
+Tuple(ts)=>{
+for x in ts{
+self.walk(x,gives)
+}
+}
+Path{path,args}=>{
+let name=declared_name(self.env,path)
+let known=self.env.types.contains(name)
+let shared=not known and is_shared(path)
+for i in 0..args.len(){
+match args[i]{
+TypeArgType(x)=>{
+// A declared type says on which side its parameter is; a parameter it does not hold goes with it.
+var sides=(true,shared)
+match self.env.sides.get(name){
+some(of)=>if i<of.len()and(of[i].0 or of[i].1){
+sides=of[i]
+}
+none=>{}
+}
+if sides.0{
+self.walk(x,gives)
+}
+if sides.1{
+self.walk(x,not gives)
+}
+}
+TypeArgConst(_)=>{}
+}
+}
+self.named(t.span,name,gives)
+}
+SelfType=>{
+match self.this{
+some(x)=>{
+let this=self.this
+self.this=none
+self.walk(x,gives)
+self.this=this
+}
+none=>{}
+}
+}
+Unit=>{}
+Error=>{}
+}
+}
+fn add(mut self,e:ast.Ident){
+if e.name=="panic"or manifest.is_bound(e.name)or manifest.is_var(self.vars,e.name){
+return
+}
+let found=match self.at{
+some(at)=>Found{effect:e.name,lo:at.0.lo,hi:at.0.hi,via:at.1}
+none=>Found{effect:e.name,lo:e.span.lo,hi:e.span.hi,via:""}
+}
+if not self.found.any(|f|f.effect==found.effect and f.lo==found.lo){
+self.found.push(found)
+}
+}
+// The declaration called `name`, walked. A name of the library or a generic parameter has none here.
+fn named(mut self,span:ast.Span,name:Str,gives:Bool){
+let item=match self.env.types.get(name){
+some(i)=>i
+none=>return
+}
+if not self.seen.insert("{gives} {name}"){
+return
+}
+let vars=self.vars
+let this=self.this
+let at=self.at
+if at.is_none(){
+self.at=some((span,name))
+}
+self.declared(item,gives)
+self.vars=vars
+self.this=this
+self.at=at
+}
+fn declared(mut self,item:ast.Item,gives:Bool){
+self.this=none
+match item.kind{
+Struct(s)=>{
+self.vars=ast.effect_vars(s.generics)
+for f in s.fields{
+self.walk(f.ty,gives)
+}
+}
+Enum(e)=>{
+self.vars=ast.effect_vars(e.generics)
+for v in e.variants{
+match v.kind{
+Unit=>{}
+Tuple(ts)=>{
+for x in ts{
+self.walk(x,gives)
+}
+}
+Struct(fields)=>{
+for f in fields{
+self.walk(f.ty,gives)
+}
+}
+}
+}
+}
+TypeAlias(a)=>{
+self.vars=ast.effect_vars(a.generics)
+self.walk(a.ty,gives)
+}
+// A method of a trait object is a function of the side that made the object.
+Trait(t)=>{
+let outer=ast.effect_vars(t.generics)
+for x in t.items{
+match x.kind{
+Fn(f)=>{
+self.vars=outer+ast.effect_vars(f.generics)
+for p in f.params{
+match p.ty{
+some(ty)=>{
+self.walk(ty,not gives)
+if p.mode==ast.ParamMode.Mut{
+self.walk(ty,gives)
+}
+}
+none=>{}
+}
+}
+match f.ret{
+some(ty)=>self.walk(ty,gives)
+none=>{}
+}
+}
+_=>{}
+}
+}
+self.vars=outer
+for s in t.supertraits{
+self.walk(s,gives)
+}
+}
+_=>{}
+}
+}
+}

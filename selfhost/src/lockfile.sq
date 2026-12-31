@@ -14,6 +14,8 @@ use std.io
 use pkg.ast
 use pkg.manifest
 use pkg.parser
+use pkg.qualify
+use pkg.typecaps
 use pkg.srcread
 use std.hash
 pub const LOCK="siq.lock"
@@ -275,9 +277,9 @@ ok(_)=>ok(())
 err(_)=>err("cannot write `{file}`")
 }
 }
-// The effects the signatures of `items` declare, `extern` blocks and intrinsics as `ffi` and `unsafe` (what the check of a
-// dependency's grant reads, see `package.check_caps`).
-fn declared(items:List[ast.Item],outer:List[Str],mut out:List[Str]){
+// The effects the signatures of `items` declare, those of the function types they give away (`typecaps.sq`), `extern` blocks and
+// intrinsics as `ffi` and `unsafe` (what the check of a dependency's grant reads, see `package.check_caps`).
+fn declared(env:typecaps.Env,items:List[ast.Item],outer:List[Str],this:Opt[ast.Type],mut out:List[Str]){
 for item in items{
 match item.kind{
 Fn(f)=>{
@@ -291,9 +293,22 @@ if e.name!="panic"and not manifest.is_bound(e.name)and not manifest.is_var(mine,
 out.push(e.name)
 }
 }
+for c in typecaps.of_fn(env,f,outer,this){
+out.push(c.effect)
 }
-Impl(i)=>declared(i.items,outer+ast.effect_vars(i.generics),mut out)
-Trait(t)=>declared(t.items,outer+ast.effect_vars(t.generics),mut out)
+}
+Const(c)=>{
+match c.ty{
+some(t)=>{
+for x in typecaps.of_value(env,t,outer){
+out.push(x.effect)
+}
+}
+none=>{}
+}
+}
+Impl(i)=>declared(env,i.items,outer+ast.effect_vars(i.generics),some(i.target),mut out)
+Trait(t)=>declared(env,t.items,outer+ast.effect_vars(t.generics),none,mut out)
 Extern(_)=>{
 out.push("ffi")
 out.push("unsafe")
@@ -302,25 +317,34 @@ _=>{}
 }
 }
 }
+/// The module id of the source `file` (`src/a/b.sq`) of the package `name`.
+pub fn module_id(name:Str,file:Str)->Str{
+let rel=file.byte_slice(4,file.byte_len()-3)
+"{name}.{rel.replace("/",".")}"
+}
 /// The effects a package's code declares, over every module of its `src/` (not only the ones a build imports, so that the set is
 /// the same for every program that uses the package), sorted and each once.
 pub fn used_effects(p:manifest.Package)->List[Str]!fs{
-var texts:List[Str]=[]
+var modules:List[(Str,Str)]=[]
 for f in manifest.sources(p){
 match srcread.text(f){
-ok(t)=>texts.push(t)
+ok(t)=>modules.push((module_id(p.manifest.name,f.byte_slice(p.root.byte_len()+1,f.byte_len())),t))
 err(_)=>{}
 }
 }
-effects_in(texts)
+effects_in(modules)
 }
-/// `used_effects` of sources that are texts already (the ones in an archive).
-pub fn effects_in(texts:List[Str])->List[Str]{
+/// `used_effects` of sources that are texts already (the ones in an archive), each with its module id.
+pub fn effects_in(modules:List[(Str,Str)])->List[Str]{
+var items:List[ast.Item]=[]
+for m in modules{
+let parsed=parser.parse_embedding(m.1,0,m.1.byte_len(),[],[])
+for item in qualify.qualify_module(parsed.0.items,m.0).0{
+items.push(item)
+}
+}
 var all:List[Str]=[]
-for text in texts{
-let parsed=parser.parse_embedding(text,0,text.byte_len(),[],[])
-declared(parsed.0.items,[],mut all)
-}
+declared(typecaps.env_of(items),items,[],none,mut all)
 all.sort()
 var out:List[Str]=[]
 for e in all{
