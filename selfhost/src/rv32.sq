@@ -46,8 +46,17 @@ const T5=30
 const T6=31
 // Where the image is loaded and starts (the RAM of the `virt` machine), where its stack starts (2 MiB above, growing down to a limit 1 MiB above the base, which the code never reaches: the reach of `jal` caps it at 1 MiB), the test finisher and the UART.
 pub const BASE=2147483648
+// The stack of an image whose end is below `STACK_LIMIT` less `STACK_GAP` is the MiB from there to `STACK_TOP`; the stack of a larger image is the MiB above its end
+// and that gap (`stack_limit`). The gap is free memory for what the runtime writes under the limit (a trap with numbers, the number writer).
 const STACK_TOP=2149580800
 const STACK_LIMIT=2148532224
+const STACK_GAP=4096
+// The end of the RAM of the `virt` machine of QEMU (128 MiB from `BASE`, what it has unless `-m` says otherwise).
+const RAM_END=2281701376
+fn stack_limit(image_end:Int)->Int{
+let above=(image_end+STACK_GAP+4095)/4096*4096
+if above>STACK_LIMIT{above}else{STACK_LIMIT}
+}
 const MAX_REACH=1048574
 const MSG_OVERFLOW="integer overflow: does not fit in Int"
 // What a value is made of: two words (`Int`), one (`Bool`), none (`()`), or something this slice does not have.
@@ -169,6 +178,8 @@ scratch:Int
 bnext:Int
 // The functions and helpers with the words where they start and end, for the symbol table.
 syms:List[(Str,Int,Int)]
+// The words of the prologues that hold the stack limit, written when the size of the image is known.
+limit_at:List[Int]
 }
 impl Gen{
 fn p(mut self,word:Int){
@@ -1851,7 +1862,9 @@ self.bind(self.flabel[fid])
 self.sp_add(-frame)
 // The stack has its own region: below its limit the program traps instead of writing over its code.
 let so=self.trap("stack overflow: recursion too deep for the stack of the image")
-self.p(rv64.lui(T6,STACK_LIMIT>>12))
+// (the limit is known when the whole image is: `module` writes it over this word)
+self.limit_at.push(self.w.len())
+self.p(rv64.lui(T6,0))
 self.br(rv64.BLTU,SP,T6,so)
 self.mem(true,RA,frame-4)
 for k in 0..self.saved.len(){
@@ -2951,7 +2964,7 @@ out
 }
 pub fn module(cx:tyctx.Cx,all:List[sir.Func],main:Int)->Res[bytes.ByteVec,List[Str]]{
 let funcs=without_values(all)
-var g=Gen{cx:cx,funcs:funcs,w:[],labels:[],fix:[],flabel:[],msgs:[],mstub:[],ntmpl:[],nstub:[],texts:[],tlab:[],l_exit:0,l_trapmsg:0,l_puts:0,l_putdec:0,l_mul:0,l_div:0,l_shl:0,l_sar:0,fl:[],errs:[],used:[false,false,false,false,false,false,false,false,false,false,false,false,false],cur:0,off:[],kind:[],isc:[],cv:[],strl:[],blab:[],rg:[],rg2:[],uses:[],fused:[],saved:[],savoff:0,ist:[],ien:[],noregs:false,outb:0,frame:0,scratch:0,bnext:0,syms:[]}
+var g=Gen{cx:cx,funcs:funcs,w:[],labels:[],fix:[],flabel:[],msgs:[],mstub:[],ntmpl:[],nstub:[],texts:[],tlab:[],l_exit:0,l_trapmsg:0,l_puts:0,l_putdec:0,l_mul:0,l_div:0,l_shl:0,l_sar:0,fl:[],errs:[],used:[false,false,false,false,false,false,false,false,false,false,false,false,false],cur:0,off:[],kind:[],isc:[],cv:[],strl:[],blab:[],rg:[],rg2:[],uses:[],fused:[],saved:[],savoff:0,ist:[],ien:[],noregs:false,outb:0,frame:0,scratch:0,bnext:0,syms:[],limit_at:[]}
 match sir.raw_system_call(funcs){
 some(e)=>return err([e])
 none=>{}
@@ -2974,7 +2987,8 @@ let l=g.label()
 g.fl.push(l)
 }
 // The entry: the stack, `main`, then the end of the machine with status 0. (No global pointer, no `.data` to copy and no `.bss` to clear: the language has no variable outside a function, so a program has no static memory but its texts, which are read-only.)
-g.p(rv64.lui(SP,STACK_TOP>>12))
+// (the first word of the image; written over when the size of the image is known)
+g.p(rv64.lui(SP,0))
 let fm=g.flabel[main]
 g.call(fm)
 // `main` ends the machine with its status: 0 for `main()`, the low word of what `main() -> Int` returned.
@@ -3144,6 +3158,16 @@ return err(["error: the image is larger than the reach of `jal` (1 MiB): `--targ
 }
 g.w.set(at,rv64.jal(if f.2==0{X0}else{RA},off))
 }
+}
+// The stack goes above all of the image, texts included.
+let limit=stack_limit(BASE+g.w.len()*4)
+let top=limit+(STACK_TOP-STACK_LIMIT)
+if top>RAM_END{
+return err(["error: the image of {g.w.len() * 4} bytes leaves no room for the stack in the 128 MiB of RAM of the `virt` machine (`--target freestanding-riscv32`)"])
+}
+g.w.set(0,rv64.lui(SP,top>>12))
+for at in g.limit_at{
+g.w.set(at,rv64.lui(T6,limit>>12))
 }
 ok(elf32(g.w,ro_at,g.syms))
 }

@@ -454,3 +454,45 @@ fn what_the_target_lacks_is_refused() {
     let e = refused("fn main()->Int{\nlet a:F32=1.5\nprint(\"a is {a}\")\n0\n}\n");
     assert!(e.contains("E0218") && e.contains("`concat`"), "{e}");
 }
+
+/// A program whose text is `text` bytes and whose recursion is `depth` calls of a frame of some 300 bytes: status 0 when the text is the same before and after it.
+fn large_text(text: usize, depth: usize) -> String {
+    let mut body = String::from("var a0=n+1\n");
+    let mut sum = String::from("a0");
+    for k in 1..32 {
+        body.push_str(&format!("var a{k}=a{}+2\n", k - 1));
+        sum.push_str(&format!("+a{k}"));
+    }
+    format!(
+        "const BIG=\"{}\"\nfn sum_bytes(s:Str)->Int{{\nvar i=0\nvar h=0\nwhile i<s.byte_len(){{\nh=(h*31+s.byte_at(i))%1000003\ni+=1\n}}\nh\n}}\nfn fill(n:Int)->Int{{\n{body}if n<=0{{\nreturn 0\n}}\nlet r=fill(n-1)\n{sum}+r\n}}\nfn main()->Int{{\nlet before=sum_bytes(BIG)\nlet _r=fill({depth})\nif before==sum_bytes(BIG){{0}}else{{1}}\n}}\n",
+        "A".repeat(text)
+    )
+}
+
+/// The stack of an image is above all of it: an image that reaches into the MiB under 0x80200000 gets its stack higher, so that no frame lies in its texts, and
+/// recursion past that stack still traps. An image that leaves no room in the RAM of the machine is refused.
+#[test]
+fn the_stack_is_above_the_image_whatever_its_size() {
+    for text in [1_000, 1_040_000, 1_048_576, 1_100_000, 3_000_000] {
+        let image = build(&large_text(text, 10));
+        let ro = 52 + 32;
+        let end = word(&image, ro + 8, 4) + word(&image, ro + 20, 4);
+        let entry = word(&image, word(&image, 52 + 4, 4) as usize, 4);
+        assert_eq!(entry & 0xfff, 0x137, "`_start` begins with `lui sp`");
+        let top = entry & 0xffff_f000;
+        assert!(top >= 0x8020_0000 && top - 0x10_0000 >= end + 4096, "{text}: stack top {top:#x}, image end {end:#x}");
+        if end + 4096 <= 0x8010_0000 {
+            assert_eq!(top, 0x8020_0000, "{text}");
+        }
+    }
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv32 (the image checks above ran)");
+        return;
+    }
+    for (text, depth) in [(1_040_000, 3000), (1_100_000, 3300)] {
+        let (status, uart) = boot(&build(&large_text(text, depth)));
+        assert_eq!((status, uart.as_str()), (0, ""), "{text}");
+    }
+    let (status, uart) = boot(&build(&large_text(1_100_000, 100_000)));
+    assert_eq!((status, uart.as_str()), (101, "error: stack overflow: recursion too deep for the stack of the image\n"));
+}
