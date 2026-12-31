@@ -77,3 +77,26 @@ fn a_module_is_compiled_only_under_the_name_it_is_listed_by() {
         assert!(o.stderr.contains("refused (source name)"), "{}", o.stderr);
     }
 }
+
+/// The directory is part of the name a module is listed by.
+#[test]
+fn a_module_directory_in_another_case_is_refused() {
+    if !cfg!(windows) {
+        return;
+    }
+    let dir = common::scratch("source-dir");
+    write(&dir, "siq.toml", &manifest("demo", ""));
+    write(&dir, "src/main.sq", "use pkg.net.wire\nfn main(){\nprint(wire.val())\n}\n");
+    write(&dir, "src/Net/wire.sq", "pub fn val()->Int{\n1\n}\n");
+    refused(&dir, &["build"]);
+}
+
+#[test]
+fn such_a_file_is_not_published() {
+    let dir = common::scratch("source-pack");
+    write(&dir, "pkg/siq.toml", &manifest("demo", ""));
+    write(&dir, "pkg/src/lib.sq", "pub fn one()->Int{\n1\n}\n");
+    write(&dir, "pkg/src/extra.SQ", "pub fn two()->Int{\n2\n}\n");
+    let o = common::siq_in(&dir.join("pkg"), &["pkg", "publish", "--registry", "../reg"]);
+    assert!(o.status != 0 && o.stderr.contains("refused (source name)"), "{} {}{}", o.status, o.stdout, o.stderr);
+}

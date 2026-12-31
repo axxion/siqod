@@ -3279,3 +3279,32 @@ fn a_long_argument_stays_an_argument() {
     assert!(!failed && text == "12000\na&b|c<d>e^f!g\n", "{text}");
     c.finish();
 }
+
+/// The system is asked about many paths in one line of its shell. Lines longer than it reads made the question fail, which read as
+/// "no link": a package with many long `path` dependencies, one of them a link, is refused like any other.
+#[test]
+fn a_link_among_many_long_dependency_paths_is_found() {
+    let dir = common::scratch("mcp-many");
+    let outside = common::scratch("mcp-many-out");
+    let package = |name: &str, more: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{more}");
+    let mut deps = String::from("[deps]\n");
+    for i in 0..24 {
+        // the linked one has a short name: the others make the line long
+        let folder = if i == 5 { "linked".to_string() } else { format!("{}/d{i:02}{}", "e".repeat(200), "x".repeat(200)) };
+        deps.push_str(&format!("d{i:02} = {{ path = \"../{folder}\" }}\n"));
+        let at = if i == 5 { outside.clone() } else { dir.join(&folder) };
+        std::fs::create_dir_all(at.join("src")).unwrap();
+        std::fs::write(at.join("siq.toml"), package(&format!("d{i:02}"), "")).unwrap();
+        std::fs::write(at.join("src/lib.sq"), "pub fn one()->Int{\n1\n}\n").unwrap();
+        if i == 5 && !make_dir_link(&dir.join(&folder), &outside) {
+            return;
+        }
+    }
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    std::fs::write(dir.join("app/siq.toml"), package("app", &deps)).unwrap();
+    std::fs::write(dir.join("app/src/main.sq"), "fn main(){\n}\n").unwrap();
+    let mut c = Client::start_rooted(&dir);
+    let (text, failed) = c.tool("check", "{\"path\":\"app\"}");
+    assert!(failed && text.contains("refused (link)"), "a linked dependency among many: {text}");
+    c.finish();
+}
