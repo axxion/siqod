@@ -237,10 +237,17 @@ def diff_text(a, b):
     return 'equal'
 
 
+def unnumbered(run):
+    """A run whose failed assertion, quoted from the source, names the variables without the counter of the generator (a variant counts on)."""
+    if run and str(run[2]).startswith('assertion failed'):
+        return run[0], run[1], re.sub(r'\b([a-z]+)\d+\b', r'\1', run[2])
+    return run
+
+
 def compare(ctx, name, first, last, got, oracle, emi=False):
     for s in range(first, last + 1):
         bump(f'compared:{name}')
-        if got.get(s) != oracle.get(s):
+        if got.get(s) != oracle.get(s) and not (emi and unnumbered(got.get(s)) == unnumbered(oracle.get(s))):
             g, o = got.get(s, ('', 'missing', '')), oracle.get(s, ('', 'missing', ''))
             detail = f"status {g[1]} vs {o[1]}, trap {g[2]!r} vs {o[2]!r}; " + diff_text(g[0], o[0])
             record(ctx, s, name, 'emi-mismatch' if emi else 'mismatch', detail, emi)
