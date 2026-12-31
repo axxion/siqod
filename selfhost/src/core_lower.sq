@@ -1036,7 +1036,9 @@ push_flat(mut out,cval)
 }
 Defer(e)=>{
 let ce=self.lower_expr(e)
-if keep{ if not is_pure_lit(ce){ out.push(ce) } }else{ push_flat(mut out,ce) }
+if self.in_with>0{
+out.push(self.mk(core_ir.CoreExprKind.CSeq{items:[ce],kind:core_ir.SeqKind.SDefer},types.Ty.TUnit,s.span.lo,s.span.hi))
+}else if keep{ if not is_pure_lit(ce){ out.push(ce) } }else{ push_flat(mut out,ce) }
 }
 Assert{cond,msg}=>{
 var args:List[core_ir.CoreExpr]=[self.lower_expr(cond)]
@@ -1261,7 +1263,7 @@ CharLit(_)=>self.unit_lit
 BoolLit(_)=>self.unit_lit
 Unit=>self.unit_lit
 SelfType=>self.unit_lit
-Continue=>self.unit_lit
+Continue=>if self.in_with>0{ self.mk(core_ir.CoreExprKind.CSeq{items:[],kind:core_ir.SeqKind.SContinue},types.Ty.TUnit,lo,hi) }else{ self.unit_lit }
 Error=>self.unit_lit
 SelfValue=>{
 if not self.need_vars(){ return self.unit_lit }
@@ -1379,6 +1381,13 @@ if is_pure_lit(cl){ return cr }
 if is_pure_lit(cr){ return cl }
 }
 let ty=if self.need_vars(){self.expr_ty(e)}else{types.Ty.TUnit}
+// (the right side of `and` and `or` may not run)
+if self.in_with>0{
+match op{
+Or|And=>return self.mk(core_ir.CoreExprKind.CSeq{items:[cl,cr],kind:core_ir.SeqKind.SBranch(1)},ty,lo,hi)
+_=>{}
+}
+}
 self.mk_seq([cl,cr],core_ir.SeqKind.SPlain,ty,lo,hi)
 }
 Range{lo:rlo,hi:rhi,..}=>{
@@ -1397,7 +1406,7 @@ if not is_pure_lit(cx){ items.push(cx) }
 }
 none=>{}
 }
-self.mk_seq(items,core_ir.SeqKind.SPlain,types.Ty.TUnit,lo,hi)
+self.mk_seq(items,core_ir.SeqKind.SPlain,if self.need_vars(){self.expr_ty(e)}else{types.Ty.TUnit},lo,hi)
 }
 Call{callee,args}=>{
 let call=self.lower_call(e,callee,args)
@@ -1551,7 +1560,7 @@ let ci=self.lower_expr(inner)
 if not self.need_vars(){
 return ci
 }
-self.mk(core_ir.CoreExprKind.CSeq{items:if is_pure_lit(ci){[]}else{[ci]},kind:core_ir.SeqKind.SPlain},self.expr_ty(e),lo,hi)
+self.mk(core_ir.CoreExprKind.CSeq{items:if is_pure_lit(ci){[]}else{[ci]},kind:if self.in_with>0{core_ir.SeqKind.STry}else{core_ir.SeqKind.SPlain}},self.expr_ty(e),lo,hi)
 }
 If{cond,then,else_}=>{
 let ccond=self.lower_expr(cond)
@@ -1623,11 +1632,18 @@ self.mk_seq(items,kind,types.Ty.TUnit,lo,hi)
 While{cond,body}=>{
 var items:List[core_ir.CoreExpr]=[]
 let cc=self.lower_expr(cond)
+if self.in_with>0{
+let forever=match cond.kind{
+BoolLit(b)=>b
+_=>false
+}
+let cb=self.lower_block(body)
+return if forever{ self.mk(core_ir.CoreExprKind.CSeq{items:[cb],kind:core_ir.SeqKind.SLoop},types.Ty.TUnit,lo,hi) }else{ self.mk(core_ir.CoreExprKind.CSeq{items:[cc,cb],kind:core_ir.SeqKind.SWhile},types.Ty.TUnit,lo,hi) }
+}
 if not is_pure_lit(cc){ items.push(cc) }
 let cb=self.lower_block(body)
 if not is_pure_lit(cb){ items.push(cb) }
-let again=self.in_with>0 or self.follows
-self.mk_seq(items,if again{core_ir.SeqKind.SFor([])}else{core_ir.SeqKind.SPlain},types.Ty.TUnit,lo,hi)
+self.mk_seq(items,if self.follows{core_ir.SeqKind.SFor([])}else{core_ir.SeqKind.SPlain},types.Ty.TUnit,lo,hi)
 }
 Loop(b)=>{
 let cb=self.lower_block(b)
@@ -1674,7 +1690,7 @@ return self.mk(core_ir.CoreExprKind.CSeq{items:[cx],kind:core_ir.SeqKind.SReturn
 }
 cx
 }
-none=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+none=>if self.in_with>0{ self.mk(core_ir.CoreExprKind.CSeq{items:[],kind:core_ir.SeqKind.SReturn},types.Ty.TUnit,lo,hi) }else{ self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi) }
 }
 }
 Break(v)=>{
@@ -1686,7 +1702,7 @@ return self.mk(core_ir.CoreExprKind.CSeq{items:[cx],kind:core_ir.SeqKind.SBreak}
 }
 cx
 }
-none=>self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi)
+none=>if self.in_with>0{ self.mk(core_ir.CoreExprKind.CSeq{items:[],kind:core_ir.SeqKind.SBreak},types.Ty.TUnit,lo,hi) }else{ self.mk(core_ir.CoreExprKind.CLit,types.Ty.TUnit,lo,hi) }
 }
 }
 Comptime(inner)=>{
@@ -2107,6 +2123,93 @@ fn is_handle_name(n:Str)->Bool{
 n=="task.Handle"or n=="task.Thread"or n=="task.Job"or n=="task.FailHandle"
 }
 
+// Whether a value of the type `t` holds a place that another name reaches too and that can keep a function value, or a scope that can run one: 2 it does, 1 it does when a type parameter stands
+// for a function value, 0 it does not. (`hard` and `soft`: the structs and enums known to be 2 and 1.)
+fn cell_of(cx:tyctx.Cx,yes:List[Int],t:types.Ty,hard:Set[Int],soft:Set[Int])->Int{
+match t{
+TBuiltin(b,xs)=>{
+var most=0
+for x in xs{
+let n=if types.is_alias(b){kept_of(cx,yes,x,hard,soft)}else{cell_of(cx,yes,x,hard,soft)}
+if n>most{ most=n }
+}
+most
+}
+TTuple(xs)=>{
+var most=0
+for x in xs{
+let n=cell_of(cx,yes,x,hard,soft)
+if n>most{ most=n }
+}
+most
+}
+TAdt(i,xs)=>{
+if hard.contains(i){ return 2 }
+let through=soft.contains(i)
+var most=0
+for x in xs{
+let n=if through{kept_of(cx,yes,x,hard,soft)}else{cell_of(cx,yes,x,hard,soft)}
+if n>most{ most=n }
+}
+most
+}
+_=>0
+}
+}
+
+// The same for what stands in such a place.
+fn kept_of(cx:tyctx.Cx,yes:List[Int],t:types.Ty,hard:Set[Int],soft:Set[Int])->Int{
+match t{
+TFn(_,_,_)|TDyn(_)|TError=>2
+TParam(_)=>1
+TBuiltin(_,xs)|TTuple(xs)=>{
+var most=0
+for x in xs{
+let n=kept_of(cx,yes,x,hard,soft)
+if n>most{ most=n }
+}
+most
+}
+TAdt(i,xs)=>{
+if hard.contains(i)or yes[i]<5 or is_handle_name(cx.adts[i].name){ return 2 }
+var most=if soft.contains(i){1}else{0}
+for x in xs{
+let n=kept_of(cx,yes,x,hard,soft)
+if n>most{ most=n }
+}
+most
+}
+_=>0
+}
+}
+
+fn cells_of(cx:tyctx.Cx,yes:List[Int])->(Set[Int],Set[Int]){
+var hard:Set[Int]=Set.new()
+var soft:Set[Int]=Set.new()
+for i in 0..cx.adts.len(){
+let n=cx.adts[i].name
+if n=="task.Scope"or n=="task.FailScope"or n=="task.JobPool"{ hard.insert(i) }
+if n=="task.Channel"or n=="task.Queue"or n=="task.Hub"or n=="task.Sub"{ soft.insert(i) }
+}
+loop{
+var changed=false
+for i in 0..cx.adts.len(){
+if hard.contains(i)or is_handle_name(cx.adts[i].name){ continue }
+var most=0
+for t in field_types(cx.adts[i]){
+let n=cell_of(cx,yes,t,hard,soft)
+if n>most{ most=n }
+}
+if most==2{
+hard.insert(i)
+changed=true
+}else if most==1 and soft.insert(i){ changed=true }
+}
+if not changed{ break }
+}
+(hard,soft)
+}
+
 fn field_types(a:types.AdtDef)->List[types.Ty]{
 match a.kind{
 StructKind(fields)=>fields.map(|f|f.ty)
@@ -2387,7 +2490,6 @@ low.lower_item(i,ck.cx.items[i])
 }
 
 var handle_adts:Set[Int]=Set.new()
-var cell_adts:Set[Int]=Set.new()
 var fn_adts:Map[Int,Int]=Map.new()
 var carried:Map[Int,List[Str]]=Map.new()
 var lent_methods:Set[Str]=Set.new()
@@ -2424,14 +2526,13 @@ let n=ck.cx.adts[i].name
 if is_handle_name(n){
 handle_adts.insert(i)
 }
-if n=="task.Scope"or n=="task.FailScope"or n=="task.JobPool"or n=="task.Channel"{
-cell_adts.insert(i)
-}
 if yes[i]<5{
 let _=fn_adts.insert(i,yes[i])
 }
 }
 }
+
+let cells=if low.n_withs>0{cells_of(ck.cx,yes)}else{((Set.new()),Set.new())}
 
 core_ir.CoreProgram{
 fns:low.fns,
@@ -2447,7 +2548,8 @@ ways:ways(ck.cx),
 command_adts:command_adts(ck.cx,if pkg_deps.is_empty(){-1}else{command}),
 command_id:command,
 handle_adts:handle_adts,
-cell_adts:cell_adts,
+cell_adts:cells.0,
+cell_generics:cells.1,
 fn_adts:fn_adts,
 carried:carried,
 lent_methods:lent_methods,

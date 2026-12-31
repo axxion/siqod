@@ -40,7 +40,11 @@ struct Flow{
 target:Int
 in_block:Set[Int]
 holds:List[Int]
-handles:List[Int]
+// The locals of the block that may be another name for a `Shared`, a scope or a channel made outside it (`Marks`).
+marked:Set[Int]
+// The calls, by `span_key`, whose handle stands for a task, a thread or a job that runs the value and that nothing but the handle waits for; and the pool of the block a job was given to.
+births:List[Int]
+pools:List[Int]
 out:Bool
 inner:Int
 handler:Str
@@ -1043,6 +1047,10 @@ CUnsafe{body}|CComptime{body}=>expr_escapes(prog,mut memo,body,pid,in_clos,busy)
 }
 }
 
+fn new_flow(target:Int,m:Marks,handler:Str,call_end:Int)->Flow{
+Flow{target:target,in_block:m.made,holds:[],marked:m.outer,births:[],pools:[],out:false,inner:0,handler:handler,call_end:call_end,how:""}
+}
+
 const TO_A_CALL:Str="into a function that may keep it"
 
 fn go_out(mut f:Flow,how:Str){
@@ -1051,11 +1059,94 @@ if f.how==""{ f.how=how }
 }
 
 // The parts of a value that holds the closure go into the locals of a pattern.
-fn bind_locals(mut f:Flow,locals:List[Int],handle:Bool){
-if locals.is_empty()and handle{ f.out=true }
-for l in locals{
-if not f.holds.contains(l){ f.holds.push(l) }
-if handle and not f.handles.contains(l){ f.handles.push(l) }
+fn bind_locals(mut f:Flow,locals:List[Int]){
+for l in locals{ if not f.holds.contains(l){ f.holds.push(l) } }
+}
+
+// What a `with` block says about its locals, for every value followed through it.
+struct Marks{
+made:Set[Int]
+// Those that may be another name for a cell, a scope or a channel made outside the block, or hold one.
+outer:Set[Int]
+// Those whose type has a handle in it, as the block uses them.
+handles:Set[Int]
+// The lists that start empty and are filled by one `push` in the whole block: how many (-1: another way).
+filled:Map[Int,Int]
+nodes:Int
+// How many times the walk has met one of `outer` or a local made outside the block that may reach such a cell.
+met:Int
+}
+
+// What the block waits for: where the handle of one task may be while the block runs (`Walker.pend`).
+struct Waits{
+births:Set[Int]
+// The pool of the block that waits for the job when it is closed (-1: no pool is looked at).
+pool:Int
+handles:Set[Int]
+filled:Map[Int,Int]
+// The locals that may have the handle of a task nobody has waited for (and `SEVERAL-l` when the local `l` may have more than one).
+live:List[Int]
+// Those that hold a function value which gives such a handle.
+makers:List[Int]
+// Those that a `defer` waits for.
+kept:List[Int]
+// A handle is gone, or the block can be left, before the task has been waited for.
+lost:Bool
+// Nothing runs here (after a `return`).
+dead:Bool
+fuel:Int
+// The states at the ways out of the loops and of the bodies of `task.scope` around the walk.
+brk:List[List[Int]]
+cont:List[List[Int]]
+ret:List[List[Int]]
+// Whether a `return` of the function value looked at gives such a handle.
+gives:Bool
+}
+const KEEPS_HANDLES:List[Str]=["push","push_back","push_front","extend","insert","reverse","reserve","len","is_empty","is_some","is_none","contains_key","keys","map","for_each","flat_map","any","all","is_done","poll","cancel"]
+const SEVERAL:Int=0-(1<<40)
+const NONE_HELD:Int=0
+const HANDLE:Int=1
+const MAKER:Int=2
+
+fn add_all(mut to:List[Int],xs:List[Int]){
+for x in xs{ if not to.contains(x){ to.push(x) } }
+}
+
+// `l` has no handle any more.
+fn let_go(mut w:Waits,l:Int){
+if l>=0{ w.live=w.live.filter(|x|x!=l and x!=SEVERAL-l) }
+}
+
+fn more_of(a:Int,b:Int)->Int{
+if a==NONE_HELD{b}else if b==NONE_HELD or a==b{a}else{HANDLE}
+}
+
+// The local whose elements a loop or `map` goes through when it goes through all of `e` (`hs`, `hs.enumerate()`).
+fn all_of(prog:core_ir.CoreProgram,e:core_ir.CoreExpr)->core_ir.CoreExpr{
+match e.kind{
+CCall{target,args,..}=>match target{
+CImplMethod(id)=>{
+let info=prog.impl_targets[id]
+if info.pkg=="std"and args.len()==1 and(info.method=="enumerate"or info.method=="reversed"){all_of(prog,args[0])}else{e}
+}
+_=>e
+}
+CSeq{items,kind}=>match kind{
+STail=>if items.len()==1{all_of(prog,items[0])}else{e}
+_=>e
+}
+_=>e
+}
+}
+
+fn bare(e:core_ir.CoreExpr)->Int{
+match e.kind{
+CVar{local_id,..}=>local_id
+CSeq{items,kind}=>match kind{
+STail=>if items.len()==1{bare(items[0])}else{-1}
+_=>-1
+}
+_=>-1
 }
 }
 
@@ -1086,6 +1177,8 @@ fixed:List[Int]
 done:Map[Str,Bool]
 judged:Map[Str,Bool]
 cands:List[Unfaked]
+// What `marks_of` found, by the place of the block.
+blocks:Map[Int,Marks]
 // Where the walk is: inside a function value, in what may run after the function, in what may run after a function value inside it was called, in a closure whose type lists its effects.
 inner:Bool
 later:Bool
@@ -1108,7 +1201,7 @@ fn_pkg:pkg,is_lib:is_lib,in_test:in_test,
 facts:empty_facts(),found:[],handled:[],io_input:0,with_handled:[],with_io:0,unsafe_depth:0,
 ret_effects:ret_effects,direct_los:[],limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
-cands:[],
+cands:[],blocks:Map.new(),
 inner:false,later:false,deep:false,told:false,owned:"",called:Set.new(),scopes:[],scope_mark:0,root:core_ir.unit(0,0),
 }
 }
@@ -1118,7 +1211,7 @@ match e.kind{
 CClosure{..}|CFnRef{..}|CLit=>false
 // (a constant, or an element of one: it was held to be pure where it is declared)
 CSeq{items,kind}=>match kind{
-SPlain=>not items.is_empty()
+SPlain|STry=>not items.is_empty()
 SMethod=>false
 _=>true
 }
@@ -1156,7 +1249,7 @@ fn_pkg:self.fn_pkg,is_lib:self.is_lib,in_test:self.in_test,
 facts:empty_facts(),found:[],handled:self.handled,io_input:self.io_input,with_handled:self.with_handled,with_io:self.with_io,unsafe_depth:self.unsafe_depth,
 ret_effects:[],direct_los:self.direct_los,limit:limit,
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
-cands:[],
+cands:[],blocks:Map.new(),
 inner:false,later:false,deep:false,told:false,owned:self.owned,called:self.called,scopes:self.scopes,scope_mark:self.scope_mark,root:self.root,
 }
 }
@@ -1169,7 +1262,7 @@ fn_pkg:self.fn_pkg,is_lib:self.is_lib,in_test:self.in_test,
 facts:empty_facts(),found:[],handled:[],io_input:0,with_handled:[],with_io:0,unsafe_depth:self.unsafe_depth,
 ret_effects:[],direct_los:self.direct_los,limit:[],
 obs:[],srcs:Map.new(),changed:[],fixed:[],done:Map.new(),judged:Map.new(),
-cands:[],
+cands:[],blocks:Map.new(),
 inner:false,later:false,deep:false,told:false,owned:self.owned,called:self.called,scopes:self.scopes,scope_mark:0,root:self.root,
 }
 }
@@ -1184,7 +1277,7 @@ self.cands.push(Unfaked{span:sp,handler:"",sites:w.facts.sites,calls:cs,input:w.
 }
 
 fn holds_handle(self,t:types.Ty,depth:Int)->Bool{
-if depth>3{ return false }
+if depth>8{ return true }
 match t{
 TAdt(i,xs)=>self.prog.handle_adts.contains(i)or xs.any(|x|self.holds_handle(x,depth+1))
 TBuiltin(_,xs)=>xs.any(|x|self.holds_handle(x,depth+1))
@@ -1201,67 +1294,694 @@ fn may_hold(self,e:core_ir.CoreExpr)->Bool{
 holds_fn(self.prog,e.ty,0)or self.holds_handle(e.ty,0)
 }
 
-// Whether `e` is another name for a `Shared`, a scope, a channel or a handle that was made outside the block (`s` has the locals made in it): what is kept in that is kept outside.
-fn outer_cell(self,e:core_ir.CoreExpr,s:Set[Int])->Bool{
-match e.kind{
-CVar{local_id,..}=>local_id>=0 and not s.contains(local_id)and self.holds_cell(e.ty,0)
-CSeq{items,..}=>self.holds_cell(e.ty,0)and items.any(|it|self.outer_cell(it,s))
-_=>false
-}
-}
-
+// Whether a value of the type `t` holds a place outside itself that can keep a function value or run one: a `Shared` of one, a scope, a pool, a channel.
 fn holds_cell(self,t:types.Ty,depth:Int)->Bool{
-if depth>3{ return false }
+if depth>8{ return true }
 match t{
-TBuiltin(b,xs)=>b==types.BuiltinTy.Shared or xs.any(|x|self.holds_cell(x,depth+1))
-TAdt(i,xs)=>self.prog.handle_adts.contains(i)or self.prog.cell_adts.contains(i)or xs.any(|x|self.holds_cell(x,depth+1))
+TBuiltin(b,xs)=>if types.is_alias(b){xs.any(|x|self.may_keep_in(x,depth+1))}else{xs.any(|x|self.holds_cell(x,depth+1))}
+TAdt(i,xs)=>self.prog.cell_adts.contains(i)or(if self.prog.cell_generics.contains(i){xs.any(|x|self.may_keep_in(x,depth+1))}else{xs.any(|x|self.holds_cell(x,depth+1))})
 TTuple(xs)=>xs.any(|x|self.holds_cell(x,depth+1))
 _=>false
 }
 }
 
-// The locals made in the block `e` that name nothing made outside it, into `s`.
-fn collect_in_block(self,e:core_ir.CoreExpr,mut s:Set[Int]){
+fn may_keep_in(self,t:types.Ty,depth:Int)->Bool{
+holds_fn(self.prog,t,0)or self.holds_handle(t,0)or self.holds_cell(t,depth)
+}
+
+// Whether such a place may be reached through a value of the type `t`: a function value has what it captures.
+fn reaches_cell(self,t:types.Ty)->Bool{
+self.holds_cell(t,0)or holds_fn(self.prog,t,0)
+}
+
+// What the block `e` says about its locals: walked again while a name found late (in a loop) makes another one a name for something outside.
+fn marks_of(mut self,e:core_ir.CoreExpr)->Marks{
+let key=core_ir.span_key(e.span)
+match self.blocks.get(key){
+some(m)=>return m
+none=>{}
+}
+var m=Marks{made:Set.new(),outer:Set.new(),handles:Set.new(),filled:Map.new(),nodes:0,met:0}
+self.note_made(e,mut m)
+var again=0
+loop{
+let before=m.outer.len()
+let _=self.mark(e,mut m)
+if m.outer.len()==before{ break }
+again+=1
+// (a chain of names written backwards in a loop: all of them, instead of a walk for each)
+if again>8{
+m.outer=m.made
+break
+}
+}
+let _=self.blocks.insert(key,m)
+m
+}
+
+fn note_made(self,e:core_ir.CoreExpr,mut m:Marks){
+for x in every(e){
+m.nodes+=1
+match x.kind{
+CVar{local_id,..}=>if local_id>=0 and self.is_handle(x){ m.handles.insert(local_id) }
+CLet{local_id,init,is_assign,..}=>if local_id>=0{
+if not is_assign{ m.made.insert(local_id) }
+let is_empty=match init.kind{
+CLit=>true
+CSeq{items,..}=>items.is_empty()
+_=>false
+}
+if is_assign or not is_empty{ let _=m.filled.insert(local_id,-1) }
+}
+CCall{target,args,mut_args,..}=>{
+let name=match target{
+CImplMethod(id)=>if self.prog.impl_targets[id].pkg=="std"{self.prog.impl_targets[id].method}else{""}
+_=>""
+}
+for k in 0..args.len(){
+if not self.is_handle(args[k]){ continue }
+let d=bare(args[k])
+if d<0{ continue }
+let had=m.filled.get(d).unwrap_or(0)
+if k==0 and(name=="push"or name=="push_back"or name=="push_front")and had==0{
+let _=m.filled.insert(d,1)
+}else if mut_args.contains(k)or(k==0 and name!="pop"and name!="pop_back"and name!="pop_front"and name!="len"and name!="is_empty"){
+let _=m.filled.insert(d,-1)
+}
+}
+}
+CSeq{kind,..}=>match kind{
+SMatch(_,locals)|SFor(locals)|SBind(locals)=>for l in locals{ m.made.insert(l) }
+_=>{}
+}
+CClosure{params,..}=>for p in params{ if p.0>=0{ m.made.insert(p.0) } }
+_=>{}
+}
+}
+}
+
+// Whether the value of `e` may be, or lead to, a cell made outside the block; the locals given such a value go into `m.outer`.
+fn mark(self,e:core_ir.CoreExpr,mut m:Marks)->Bool{
 match e.kind{
-CLit|CVar{..}|CFnRef{..}=>{}
-CLet{local_id,init,is_assign,..}=>{
-if local_id>=0{
-if self.outer_cell(init,s){
-let _=s.remove(local_id)
-}else if not is_assign{
-s.insert(local_id)
+CLit|CFnRef{..}=>false
+CVar{local_id,..}=>{
+let is_outer=if local_id>=0 and m.made.contains(local_id){m.outer.contains(local_id)}else{self.reaches_cell(e.ty)}
+if is_outer{ m.met+=1 }
+is_outer
 }
-}
-self.collect_in_block(init,mut s)
+CLet{local_id,name,init,..}=>{
+if(self.mark(init,mut m)and self.reaches_cell(init.ty)or name=="*")and local_id>=0{ m.outer.insert(local_id) }
+false
 }
 CSeq{items,kind}=>{
+let met=m.met
+var any=false
+var last=false
+for k in 0..items.len(){
+last=self.mark(items[k],mut m)
+if last{ any=true }
+if k==0 and last and self.reaches_cell(items[0].ty){
 match kind{
-SMatch(_,locals)|SFor(locals)|SBind(locals)=>{
-if items.is_empty()or not self.outer_cell(items[0],s){
-for l in locals{ s.insert(l) }
-}
-}
+SMatch(_,locals)|SFor(locals)|SBind(locals)=>for l in locals{ m.outer.insert(l) }
 _=>{}
 }
-for it in items{ self.collect_in_block(it,mut s) }
 }
-CCall{target,args,..}=>{
-match target{
-CFnVal{callee,..}=>self.collect_in_block(callee,mut s)
-_=>{}
 }
-for a in args{ self.collect_in_block(a,mut s) }
+match kind{
+STail=>last
+SStmts|SBind(_)|SFor(_)|SWhile|SDefer=>false
+SLoop=>m.met>met
+_=>any
 }
-CClosure{params,body,..}=>{
-for p in params{ if p.0>=0{ s.insert(p.0) } }
-self.collect_in_block(body,mut s)
+}
+CCall{target,args,mut_args,..}=>{
+var from=match target{
+CFnVal{callee,..}=>if self.mark(callee,mut m){1}else{0}
+_=>0
+}
+var given:List[Bool]=[]
+for a in args{
+let o=self.mark(a,mut m)and self.reaches_cell(a.ty)
+if o{ from+=1 }
+given.push(o)
+}
+if from==0{ return false }
+let (is_method,owner)=match target{
+CImplMethod(id)=>(true,if self.prog.impl_targets[id].pkg=="std"{self.prog.impl_targets[id].target_ty}else{""})
+CTraitMethod(_)=>(true,"")
+_=>((false),"")
+}
+// (a scope or a pool gives nothing back of what it runs)
+let runs=owner=="task.Scope"or owner=="task.FailScope"or owner=="task.JobPool"
+for k in 0..args.len(){
+let others=from-(if given[k]{1}else{0})
+if others==0{ continue }
+match args[k].kind{
+CClosure{params,..}=>if not runs{ for p in params{ if p.0>=0 and self.reaches_cell(p.1){ m.outer.insert(p.0) } } }
+_=>if not runs and(mut_args.contains(k)or(is_method and k==0)or self.holds_cell(args[k].ty,0))and self.reaches_cell(args[k].ty){
+match self.root_local(args[k]){
+some(d)=>if m.made.contains(d){ m.outer.insert(d) }
+none=>{}
+}
+}
+}
+}
+true
+}
+CClosure{body,..}=>{
+let met=m.met
+let _=self.mark(body,mut m)
+m.met>met
 }
 CWith{setup,body,..}=>{
-self.collect_in_block(setup,mut s)
-self.collect_in_block(body,mut s)
+let _=self.mark(setup,mut m)
+self.mark(body,mut m)
 }
-CUnsafe{body}|CComptime{body}=>self.collect_in_block(body,mut s)
+CUnsafe{body}|CComptime{body}=>self.mark(body,mut m)
 }
+}
+
+// --- What a `with` block waits for ---
+// Whether every task, thread or job that the calls `births` of the block start has ended on each way out of it: the handle, wherever the block puts it, is joined there, or the pool is
+// closed. Joined under an `if`, in one arm, after a `return`, by `poll` or `cancel` is not joined.
+fn block_waits(mut self,user:core_ir.CoreExpr,m:Marks,births:List[Int],pools:List[Int])->Bool{
+if births.is_empty(){ return true }
+var ways=[-1]
+if pools.len()==births.len()and pools[0]>=0 and pools.all(|p|p==pools[0]){ ways.push(pools[0]) }
+var started:Set[Int]=Set.new()
+for b in births{ started.insert(b) }
+for pool in ways{
+var w=Waits{births:started,pool:pool,handles:m.handles,filled:m.filled,live:[],makers:[],kept:[],lost:false,dead:false,fuel:m.nodes*32+1000,brk:[],cont:[],ret:[],gives:false}
+let v=self.pend(user,mut w)
+if v==NONE_HELD and not w.lost and w.live.is_empty(){ return true }
+}
+false
+}
+
+// As `pend`, for a value that goes to a new place: a local that is read whole has it no more.
+fn pend_moved(mut self,e:core_ir.CoreExpr,mut w:Waits)->Int{
+let v=self.pend(e,mut w)
+let l=bare(e)
+if v==HANDLE{ let_go(mut w,l) }
+v
+}
+
+// A `return` or `?` leaves here, with the tasks of `w.live` running.
+fn leave_body(self,mut w:Waits){
+if w.ret.is_empty(){
+if not w.live.is_empty(){ w.lost=true }
+}else{
+let k=w.ret.len()-1
+var to=w.ret[k]
+add_all(mut to,w.live)
+w.ret[k]=to
+}
+}
+
+// The parts of `items` from `from` on, of which one runs (or none, when `may_skip`).
+fn pend_arms(mut self,items:List[core_ir.CoreExpr],from:Int,may_skip:Bool,mut w:Waits)->Int{
+let start=w.live
+let kept=w.kept
+var out:List[Int]=if may_skip{start}else{[]}
+var dead=not may_skip
+var v=NONE_HELD
+for k in from..items.len(){
+w.live=start
+w.kept=kept
+w.dead=false
+v=more_of(v,self.pend_moved(items[k],mut w))
+if not w.dead{
+add_all(mut out,w.live)
+dead=false
+}
+}
+w.live=out
+w.kept=kept
+w.dead=dead
+v
+}
+
+// A loop: `cond` before each round, `body` with `bound` live at its start. `rest` stands for the elements not reached yet.
+fn pend_loop(mut self,cond:Opt[core_ir.CoreExpr],body:core_ir.CoreExpr,bound:List[Int],ends:Bool,mut w:Waits){
+let kept=w.kept
+let rest=-2-body.span.lo
+var head=w.live
+var out:List[Int]=[]
+var left=false
+loop{
+w.live=head
+w.dead=false
+match cond{
+some(c)=>{ let _=self.pend(c,mut w) }
+none=>{}
+}
+if ends{
+add_all(mut out,w.live)
+left=true
+}
+if not bound.is_empty(){
+if bound.any(|b|w.live.contains(b)){ w.lost=true }
+add_all(mut w.live,bound)
+w.live.push(rest)
+}
+w.brk.push([])
+w.cont.push([])
+let v=self.pend(body,mut w)
+if v==HANDLE and bare(body)<0{ w.lost=true }
+var end=if w.dead{[]}else{w.live}
+add_all(mut end,w.cont.pop().unwrap_or([]))
+let br=w.brk.pop().unwrap_or([])
+if br.contains(-1){ left=true }
+add_all(mut out,br.filter(|x|x!=-1))
+if bound.any(|b|end.contains(b)){ w.lost=true }
+end=end.filter(|x|x!=rest)
+var next=head
+add_all(mut next,end)
+if w.lost or next.len()==head.len(){ break }
+head=next
+}
+w.live=out
+w.kept=kept
+w.dead=not left
+}
+
+// What the function value `body` gives when it is called: a handle, or nothing. Handles it starts and keeps to itself are lost.
+fn pend_closure(mut self,body:core_ir.CoreExpr,params:List[Int],mut w:Waits)->Int{
+let live=w.live
+let kept=w.kept
+let gives=w.gives
+let (brk,cont,ret,dead)=(w.brk,w.cont,w.ret,w.dead)
+w.live=params
+w.kept=[]
+w.brk=[]
+w.cont=[]
+w.ret=[[]]
+w.gives=false
+w.dead=false
+var v=self.pend_moved(body,mut w)
+var end=if w.dead{[]}else{w.live}
+add_all(mut end,w.ret.pop().unwrap_or([]))
+if end.any(|x|not params.contains(x)){ w.lost=true }
+if v==NONE_HELD and w.gives{ v=HANDLE }
+// (a parameter that is left as it was)
+if end.any(|x|params.contains(x)){ v=-1 }
+w.live=live
+w.kept=kept
+w.gives=gives
+w.brk=brk
+w.cont=cont
+w.ret=ret
+w.dead=dead
+v
+}
+
+// Runs `e` over the state `w`: whether its value is, or holds, the handle of a task that nobody has waited for, or a function value that gives one.
+fn pend(mut self,e:core_ir.CoreExpr,mut w:Waits)->Int{
+if w.dead or w.lost{ return NONE_HELD }
+w.fuel-=1
+if w.fuel<0{
+w.lost=true
+return NONE_HELD
+}
+match e.kind{
+CLit|CFnRef{..}=>NONE_HELD
+CVar{local_id,..}=>if w.live.contains(local_id)or w.kept.contains(local_id){HANDLE}else if w.makers.contains(local_id){MAKER}else{NONE_HELD}
+CLet{local_id,init,is_assign,..}=>{
+let v=self.pend_moved(init,mut w)
+if w.dead{ return NONE_HELD }
+// (`hs = hs + [h]` keeps what `hs` had)
+let grows=v==HANDLE and match init.kind{
+CSeq{items,kind}=>match kind{
+SPlain=>items.any(|x|bare(x)==local_id)
+_=>false
+}
+_=>false
+}
+if local_id>=0 and not grows and(w.live.contains(local_id)or(is_assign and w.kept.contains(local_id))){ w.lost=true }
+if v==HANDLE{
+if local_id<0{ w.lost=true }else if not w.kept.contains(local_id){
+add_all(mut w.live,if self.one_handle(init.ty){[local_id]}else{[local_id,SEVERAL-local_id]})
+}
+}else if v==MAKER{
+if local_id<0{ w.lost=true }else if not w.makers.contains(local_id){ w.makers.push(local_id) }
+}
+NONE_HELD
+}
+CSeq{items,kind}=>self.pend_seq(e,items,kind,mut w)
+CCall{target,args,..}=>self.pend_call(e,target,args,mut w)
+CClosure{body,..}=>{
+let v=self.pend_closure(body,[],mut w)
+if v==NONE_HELD{NONE_HELD}else{MAKER}
+}
+CWith{setup,body,..}=>{
+let _=self.pend(setup,mut w)
+self.pend_moved(body,mut w)
+}
+CUnsafe{body}|CComptime{body}=>self.pend_moved(body,mut w)
+}
+}
+
+fn pend_seq(mut self,e:core_ir.CoreExpr,items:List[core_ir.CoreExpr],kind:core_ir.SeqKind,mut w:Waits)->Int{
+match kind{
+STail|SStmts=>{
+let kept=w.kept
+var v=NONE_HELD
+for k in 0..items.len(){
+let last=k==items.len()-1 and kind==core_ir.SeqKind.STail
+v=if last{self.pend_moved(items[k],mut w)}else{self.pend(items[k],mut w)}
+if not last{
+if v==HANDLE and bare(items[k])<0{ w.lost=true }
+v=NONE_HELD
+}
+}
+w.kept=kept
+v
+}
+SPlain|SField|SMethod|STry=>{
+var v=NONE_HELD
+for x in items{
+let o=self.pend(x,mut w)
+if o==HANDLE and not self.is_handle(e)and self.root_local(x).is_none(){ w.lost=true }
+v=more_of(v,o)
+}
+if kind==core_ir.SeqKind.STry{ self.leave_body(mut w) }
+if v==HANDLE and not self.is_handle(e)or v==MAKER and not holds_fn(self.prog,e.ty,0){NONE_HELD}else{v}
+}
+SList|STuple|SStruct(_,_)=>{
+var v=NONE_HELD
+for x in items{
+let o=self.pend_moved(x,mut w)
+if v!=NONE_HELD and o!=NONE_HELD and o!=v{ w.lost=true }
+v=more_of(v,o)
+}
+v
+}
+SReturn=>{
+if not items.is_empty(){
+let v=self.pend_moved(items[0],mut w)
+if v==HANDLE and not w.ret.is_empty(){ w.gives=true }else if v!=NONE_HELD{ w.lost=true }
+}
+if not w.dead{ self.leave_body(mut w) }
+w.dead=true
+NONE_HELD
+}
+SBreak|SContinue=>{
+for x in items{ if self.pend_moved(x,mut w)!=NONE_HELD{ w.lost=true } }
+if w.dead{ return NONE_HELD }
+if w.brk.is_empty(){
+if not w.live.is_empty(){ w.lost=true }
+}else{
+let k=w.brk.len()-1
+if kind==core_ir.SeqKind.SBreak{
+var to=w.brk[k]
+add_all(mut to,w.live)
+add_all(mut to,[-1])
+w.brk[k]=to
+}else{
+var to=w.cont[k]
+add_all(mut to,w.live)
+w.cont[k]=to
+}
+}
+w.dead=true
+NONE_HELD
+}
+SLoop=>{
+for x in items{ self.pend_loop(none,x,[],false,mut w) }
+NONE_HELD
+}
+SWhile=>{
+self.pend_loop(some(items[0]),items[1],[],true,mut w)
+NONE_HELD
+}
+SFor(locals)=>{
+if items.is_empty(){ return NONE_HELD }
+var bound:List[Int]=[]
+let from=all_of(self.prog,items[0])
+let v=self.pend(from,mut w)
+if v==HANDLE{
+bound=locals.filter(|l|w.handles.contains(l))
+if bound.is_empty(){ w.lost=true }
+let_go(mut w,bare(from))
+}else if v==MAKER{ w.lost=true }
+for k in 1..items.len()-1{ let _=self.pend(items[k],mut w) }
+if items.len()>1{ self.pend_loop(none,items[items.len()-1],bound,true,mut w) }
+NONE_HELD
+}
+SBind(locals)=>{
+match items[0].kind{
+CSeq{items:parts,kind:pk}=>if pk==core_ir.SeqKind.STuple and parts.len()==locals.len(){
+for k in 0..parts.len(){
+let v=self.pend_moved(parts[k],mut w)
+if v!=NONE_HELD{ self.give(locals[k],v,mut w) }
+}
+return NONE_HELD
+}
+_=>{}
+}
+let v=self.pend_moved(items[0],mut w)
+if v==HANDLE{
+let bound=locals.filter(|l|w.handles.contains(l))
+let parts=match items[0].ty{
+TTuple(ts)=>{
+var n=0
+for t in ts{ if self.holds_handle(t,0){ n+=1 } }
+n
+}
+_=>locals.len()
+}
+if bound.len()<parts or bound.is_empty(){ w.lost=true }
+for l in bound{ self.give(l,v,mut w) }
+}else if v==MAKER{ for l in locals{ self.give(l,v,mut w) } }
+NONE_HELD
+}
+SMatch(n,locals)=>self.pend_match(items,n,locals,mut w)
+SBranch(n)=>{
+for k in 0..n{ if k<items.len(){ let _=self.pend(items[k],mut w) } }
+if w.dead{ return NONE_HELD }
+self.pend_arms(items,n,items.len()<n+2,mut w)
+}
+SDefer=>{
+if items.is_empty(){ return NONE_HELD }
+// What it waits for if it is there when the `defer` runs: each local named in it, tried by itself.
+var names=if w.pool>=0{[w.pool]}else{[]}
+if w.pool<0{ for l in locals_in(items[0]){ if w.handles.contains(l)and not names.contains(l){ names.push(l) } } }
+for l in names{
+var t=w
+t.live=[l]
+t.kept=[]
+t.brk=[]
+t.cont=[]
+t.ret=[[]]
+let _=self.pend(items[0],mut t)
+w.fuel=t.fuel
+if not t.lost and not t.dead and t.live.is_empty()and t.ret[0].is_empty(){
+let_go(mut w,l)
+if not w.kept.contains(l){ w.kept.push(l) }
+}
+}
+// (what it starts itself)
+var t=w
+t.live=[]
+t.kept=[]
+t.brk=[]
+t.cont=[]
+t.ret=[[]]
+if self.pend(items[0],mut t)==HANDLE or t.lost or not t.live.is_empty(){ w.lost=true }
+w.fuel=t.fuel
+NONE_HELD
+}
+}
+}
+
+fn give(self,l:Int,v:Int,mut w:Waits){
+if l<0{
+w.lost=true
+}else if v==HANDLE{
+if w.live.contains(l){ w.lost=true }
+if not w.kept.contains(l){ add_all(mut w.live,[l,SEVERAL-l]) }
+}else if not w.makers.contains(l){ w.makers.push(l) }
+}
+
+fn pend_match(mut self,items:List[core_ir.CoreExpr],n:Int,locals:List[Int],mut w:Waits)->Int{
+let v=self.pend_moved(items[0],mut w)
+for k in 1..n{ let _=self.pend(items[k],mut w) }
+if w.dead{ return NONE_HELD }
+if v==MAKER{ for l in locals{ self.give(l,v,mut w) } }
+if v!=HANDLE{ return self.pend_arms(items,n,false,mut w) }
+// An `Opt` or `Res` of one handle, looked at with two arms and no guard: the arm that does not name it is the one of `none` or `err`.
+let one=match items[0].ty{
+TAdt(i,xs)=>i<2 and not xs.is_empty()and self.one_handle(xs[0])
+_=>false
+}
+let bound=locals.filter(|l|w.handles.contains(l))
+var named:List[List[Int]]=[]
+for k in n..items.len(){ named.push(bound.filter(|l|self.expr_mentions_lid(items[k],l))) }
+if not one or n!=1 or items.len()!=3 or named.all(|l|l.is_empty()){
+w.lost=true
+return NONE_HELD
+}
+// (`none` from `hs.pop()`: `hs` is empty)
+let drained=match items[0].kind{
+CCall{target,args,..}=>match target{
+CImplMethod(id)=>{
+let info=self.prog.impl_targets[id]
+if info.pkg=="std"and args.len()==1 and(info.method=="pop"or info.method=="pop_front"or info.method=="pop_back"){bare(args[0])}else{-1}
+}
+_=>-1
+}
+_=>-1
+}
+let start=w.live
+let kept=w.kept
+var out:List[Int]=[]
+var dead=true
+var gives=NONE_HELD
+for k in 0..2{
+w.live=start
+if named[k].is_empty(){ let_go(mut w,drained) }
+w.kept=kept
+w.dead=false
+for l in named[k]{ self.give(l,HANDLE,mut w) }
+gives=more_of(gives,self.pend_moved(items[n+k],mut w))
+if not w.dead{
+if named[k].any(|l|w.live.contains(l)){ w.lost=true }
+add_all(mut out,w.live)
+dead=false
+}
+}
+w.live=out
+w.kept=kept
+w.dead=dead
+gives
+}
+
+fn one_handle(self,t:types.Ty)->Bool{
+match t{
+TAdt(i,_)=>self.prog.handle_adts.contains(i)
+_=>false
+}
+}
+
+fn pend_call(mut self,e:core_ir.CoreExpr,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],mut w:Waits)->Int{
+let gives_handle=self.is_handle(e)
+var called=NONE_HELD
+var is_method=false
+var name=""
+var is_std=false
+var is_value=false
+match target{
+CFnVal{callee,..}=>called=self.pend(callee,mut w)
+CFn(id)=>{
+let info=self.prog.fn_targets[id]
+is_std=info.pkg=="std"
+name=info.name
+}
+CImplMethod(id)=>{
+let info=self.prog.impl_targets[id]
+is_std=info.pkg=="std"
+name=info.method
+is_method=not args.is_empty()
+}
+CTraitMethod(_)=>is_method=not args.is_empty()
+CBuiltin{name:b}=>is_value=b=="some"or b=="ok"or b=="err"
+CInvariant{..}=>{}
+}
+// The body of `task.scope` runs here, once.
+if is_std and name=="task.scope"and args.len()==1{
+match args[0].kind{
+CClosure{body,..}=>{
+let (brk,cont,kept,gives)=(w.brk,w.cont,w.kept,w.gives)
+w.brk=[]
+w.cont=[]
+w.gives=false
+w.ret.push([])
+var v=self.pend_moved(body,mut w)
+var end=if w.dead{[]}else{w.live}
+add_all(mut end,w.ret.pop().unwrap_or([]))
+if v==NONE_HELD and w.gives{ v=HANDLE }
+w.live=end
+w.dead=false
+w.brk=brk
+w.cont=cont
+w.kept=kept
+w.gives=gives
+return v
+}
+_=>{}
+}
+}
+if is_method and is_std and w.pool>=0 and(name=="close"or name=="exit")and bare(args[0])==w.pool{
+let pool=w.pool
+let_go(mut w,pool)
+return NONE_HELD
+}
+var v=NONE_HELD
+if is_method{
+v=self.pend(args[0],mut w)
+if is_std and name=="join"and args.len()==1 and self.one_handle(args[0].ty){
+let_go(mut w,bare(args[0]))
+return if v==HANDLE and gives_handle{HANDLE}else{NONE_HELD}
+}
+// `hs.map(|h| h.join())`: each of them.
+if v==HANDLE and is_std and args.len()==2 and(name=="map"or name=="for_each"or name=="flat_map"){
+let from=all_of(self.prog,args[0])
+match args[1].kind{
+CClosure{params,body,..}=>if params.len()==1 and self.holds_handle(params[0].1,0)and params[0].0>=0{
+let r=self.pend_closure(body,[params[0].0],mut w)
+if r==NONE_HELD or r==HANDLE{
+let_go(mut w,bare(from))
+return r
+}
+}
+_=>{}
+}
+}
+// (`hs.pop()` takes the only one there is)
+if v==HANDLE and is_std and args.len()==1 and(name=="pop"or name=="pop_front"or name=="pop_back"){
+let l=bare(args[0])
+if l>=0 and w.filled.get(l)==some(1)and not w.live.contains(SEVERAL-l){ let_go(mut w,l) }
+}
+if v==HANDLE and not gives_handle{
+if self.root_local(args[0]).is_none(){ w.lost=true }
+// (`clear`, `truncate`, .. drop handles: any method of the library but those known to keep them)
+if is_std and not KEEPS_HANDLES.contains(name){ w.lost=true }
+}
+}
+let stores=is_method and is_std and(name=="push"or name=="push_back"or name=="push_front"or name=="extend"or name=="insert")
+for k in(if is_method{1}else{0})..args.len(){
+let o=self.pend_moved(args[k],mut w)
+if o==NONE_HELD{ continue }
+if stores and o==HANDLE{
+match self.root_local(args[0]){
+some(d)=>if name=="insert"and w.live.contains(d){
+w.lost=true
+}else if not w.kept.contains(d){
+add_all(mut w.live,if w.live.contains(d)or not self.one_handle(args[k].ty){[d,SEVERAL-d]}else{[d]})
+}
+none=>w.lost=true
+}
+}else if is_value{
+v=more_of(v,o)
+}else if gives_handle{
+v=HANDLE
+}else{ w.lost=true }
+}
+if w.lost or w.dead{ return NONE_HELD }
+if w.births.contains(core_ir.span_key(e.span)){
+if w.pool>=0{
+if not w.kept.contains(w.pool)and not w.live.contains(w.pool){ w.live.push(w.pool) }
+return NONE_HELD
+}
+return HANDLE
+}
+if called==MAKER{
+if gives_handle{ return HANDLE }
+if holds_fn(self.prog,e.ty,0){ return MAKER }
+w.lost=true
+}
+if is_value{ return v }
+if v!=NONE_HELD and gives_handle{HANDLE}else if v==MAKER and holds_fn(self.prog,e.ty,0){MAKER}else{NONE_HELD}
 }
 
 fn expr_mentions_lid(self,e:core_ir.CoreExpr,lid:Int)->Bool{
@@ -1301,119 +2021,13 @@ CWith{setup,body,..}=>self.expr_mentions_target_or_holds(setup,target,holds)or s
 }
 }
 
-fn expr_has_wait_method(self,e:core_ir.CoreExpr)->Bool{
-match e.kind{
-CLit|CVar{..}|CFnRef{..}=>false
-CLet{init,..}=>self.expr_has_wait_method(init)
-CSeq{items,..}=>items.any(|it|self.expr_has_wait_method(it))
-CCall{target,args,..}=>{
-let m=match target{
-CImplMethod(id)=>self.prog.impl_targets[id].method
-CTraitMethod(id)=>self.prog.trait_targets[id].method
-_=>""
-}
-if m=="join"or m=="poll"or m=="cancel"{ return true }
-let c=match target{
-CFnVal{callee,..}=>self.expr_has_wait_method(callee)
-_=>false
-}
-c or args.any(|a|self.expr_has_wait_method(a))
-}
-CClosure{body,..}|CUnsafe{body}|CComptime{body}=>self.expr_has_wait_method(body)
-CWith{setup,body,..}=>self.expr_has_wait_method(setup)or self.expr_has_wait_method(body)
-}
-}
-
-fn expr_joined(self,e:core_ir.CoreExpr,lid:Int)->Bool{
-match e.kind{
-CLit|CVar{..}|CFnRef{..}=>false
-CLet{init,..}=>self.expr_joined(init,lid)
-CSeq{items,kind}=>{
-match kind{
-SFor(_)=>{
-if items.len()>=2 and self.expr_mentions_lid(items[0],lid)and self.expr_has_wait_method(items[items.len()-1]){
-return true
-}
-}
-SMatch(n,_)=>{
-if n>0 and self.expr_mentions_lid(items[0],lid)and self.expr_has_wait_method(e){
-return true
-}
-}
-_=>{}
-}
-items.any(|it|self.expr_joined(it,lid))
-}
-CCall{target,args,..}=>{
-let (is_method,m)=match target{
-CImplMethod(id)=>(true,self.prog.impl_targets[id].method)
-CTraitMethod(id)=>(true,self.prog.trait_targets[id].method)
-_=>((false),"")
-}
-if is_method and not args.is_empty(){
-if self.expr_mentions_lid(args[0],lid)and(m=="join"or m=="poll"or m=="cancel"or m=="pop"or m=="remove"or m=="swap_remove"or self.expr_has_wait_method(e)){
-return true
-}
-for k in 1..args.len(){
-match args[k].kind{
-CVar{local_id,..}=>{ if local_id==lid{ return true } }
-_=>{}
-}
-}
-}else{
-for a in args{
-match a.kind{
-CVar{local_id,..}=>{ if local_id==lid{ return true } }
-_=>{}
-}
-}
-}
-let c=match target{
-CFnVal{callee,..}=>self.expr_joined(callee,lid)
-_=>false
-}
-c or args.any(|a|self.expr_joined(a,lid))
-}
-CClosure{body,..}|CUnsafe{body}|CComptime{body}=>self.expr_joined(body,lid)
-CWith{setup,body,..}=>self.expr_joined(setup,lid)or self.expr_joined(body,lid)
-}
-}
-
-fn expr_closes_pool(self,e:core_ir.CoreExpr,lid:Int)->Bool{
-match e.kind{
-CLit|CVar{..}|CFnRef{..}=>false
-CLet{init,..}=>self.expr_closes_pool(init,lid)
-CSeq{items,..}=>items.any(|it|self.expr_closes_pool(it,lid))
-CCall{target,args,..}=>{
-let m=match target{
-CImplMethod(id)=>self.prog.impl_targets[id].method
-CTraitMethod(id)=>self.prog.trait_targets[id].method
-_=>""
-}
-if(m=="exit"or m=="close")and not args.is_empty(){
-match args[0].kind{
-CVar{local_id,..}=>{ if local_id==lid{ return true } }
-_=>{}
-}
-}
-let c=match target{
-CFnVal{callee,..}=>self.expr_closes_pool(callee,lid)
-_=>false
-}
-c or args.any(|a|self.expr_closes_pool(a,lid))
-}
-CClosure{body,..}|CUnsafe{body}|CComptime{body}=>self.expr_closes_pool(body,lid)
-CWith{setup,body,..}=>self.expr_closes_pool(setup,lid)or self.expr_closes_pool(body,lid)
-}
-}
-
 fn root_local(self,e:core_ir.CoreExpr)->Opt[Int]{
 match e.kind{
 CVar{local_id,..}=>if local_id>=0{some(local_id)}else{none}
 CSeq{items,kind}=>{
 match kind{
 // (`x.f`, `x[i]`: the place is in `x`)
-SPlain|SField|SMethod=>if items.is_empty(){ none }else{ self.root_local(items[0]) }
+SPlain|SField|SMethod|STry=>if items.is_empty(){ none }else{ self.root_local(items[0]) }
 STail=>if items.len()==1{ self.root_local(items[0]) }else{ none }
 _=>none
 }
@@ -1422,18 +2036,28 @@ _=>none
 }
 }
 
-fn flow_store(self,mut f:Flow,lid:Opt[Int],handle:Bool){
+// The value goes into the local `lid`.
+fn flow_store(self,mut f:Flow,lid:Opt[Int]){
 match lid{
 some(d)=>{
 if f.in_block.contains(d){
 if not f.holds.contains(d){ f.holds.push(d) }
-if handle and not f.handles.contains(d){ f.handles.push(d) }
 }else{
 go_out(mut f,"in a variable outside it")
 }
 }
 none=>go_out(mut f,"in a place that is not a variable of it")
 }
+}
+
+// The value goes into what `place` names, which may be something that has been made outside the block (`match some(sh) { some(q) => q.set(f) .. }`).
+fn flow_into(self,mut f:Flow,place:core_ir.CoreExpr,inside:Bool){
+let root=self.root_local(place)
+match root{
+some(d)=>if not inside and f.marked.contains(d)and self.reaches_cell(place.ty){ go_out(mut f,"in something that was made outside it") }
+none=>{}
+}
+self.flow_store(mut f,root)
 }
 
 fn call_out(mut self,mut f:Flow,user:core_ir.CoreExpr,e:core_ir.CoreExpr,target:core_ir.CallTarget,args:List[core_ir.CoreExpr],mut_args:List[Int],explicit:Bool)->Bool{
@@ -1444,11 +2068,11 @@ let loc=match info.origin{
 some(o)=>info.name.strip_prefix("{o}.").unwrap_or(info.name)
 none=>info.name
 }
-(false,loc,info.origin.unwrap_or(""),"")
+(false,loc,if info.pkg=="std"{info.origin.unwrap_or("")}else{""},"")
 }
 CImplMethod(id)=>{
 let info=self.prog.impl_targets[id]
-(not args.is_empty(),info.method,"",info.target_ty)
+(not args.is_empty(),info.method,"",if info.pkg=="std"{info.target_ty}else{""})
 }
 CTraitMethod(id)=>{
 let info=self.prog.trait_targets[id]
@@ -1458,17 +2082,17 @@ CFnVal{..}|CBuiltin{..}|CInvariant{..}=>(false,"","","")
 }
 var holds=false
 // The local that has the function called as a field: it may keep what it is given.
-var held_by:Opt[Opt[Int]]=none
+var held_by:Opt[core_ir.CoreExpr]=none
 if has_recv{
 holds=self.flows_out(mut f,user,args[0])
-held_by=some(self.root_local(args[0]))
+held_by=some(args[0])
 }else{
 match target{
 CFnVal{callee,..}=>{
 holds=self.flows_out(mut f,user,callee)
 match callee.kind{
 CSeq{kind,..}=>match kind{
-SField=>held_by=some(self.root_local(callee))
+SField=>held_by=some(callee)
 _=>{}
 }
 _=>{}
@@ -1487,7 +2111,7 @@ var shared_mut=false
 if has_recv{
 match args[0].ty{
 TBuiltin(b,_)=>{
-if mname.starts_with("par_")or(b==types.BuiltinTy.Shared and mname=="read"){
+if(owner!=""and mname.starts_with("par_"))or(b==types.BuiltinTy.Shared and mname=="read"){
 waits=true
 }else if b==types.BuiltinTy.Shared and(mname=="update"or mname=="modify"or mname=="lock"or mname=="update_owned"){
 if self.may_hold(args[0]){ shared_mut=true }else{ waits=true }
@@ -1500,7 +2124,7 @@ for i in arg_start..args.len(){
 let a=args[i]
 if not self.flows_out(mut f,user,a){ continue }
 if shared_mut{
-self.flow_store(mut f,self.root_local(args[0]),self.is_handle(a)or self.is_handle(args[0]))
+self.flow_into(mut f,args[0],false)
 if self.may_hold(e){ result=true }
 continue
 }
@@ -1510,39 +2134,49 @@ continue
 }
 let inside=if has_recv{
 match self.root_local(args[0]){
-some(d)=>f.in_block.contains(d)
+some(d)=>f.in_block.contains(d)and not f.marked.contains(d)
 none=>false
 }
 }else{ false }
 if owner=="task.Scope"or owner=="task.FailScope"or owner=="task.JobPool"{
-var waited=inside
-if waited and owner=="task.JobPool"{
-waited=match self.root_local(args[0]){
-some(d)=>self.expr_closes_pool(user,d)
-none=>false
-}
-}
-if not waited{
-if self.is_handle(e){ result=true }else{ f.out=true }
-}
+let is_pool=owner=="task.JobPool"
+if inside and not is_pool{
+// (the block waits for the task; what it gives back is another matter)
+if holds_fn(self.prog,e.ty,0){ result=true }
+}else if self.is_handle(e){
+self.born(mut f,e,if is_pool and inside{self.root_local(args[0]).unwrap_or(-1)}else{-1})
+result=true
+}else{ f.out=true }
 continue
 }
 if self.is_handle(e){
+self.born(mut f,e,-1)
 result=true
 continue
 }
 var kept=false
 match held_by{
-some(root)=>{
-self.flow_store(mut f,root,self.is_handle(a))
+some(place)=>{
+self.flow_into(mut f,place,self.keeps_itself(target,place))
 kept=true
 }
 none=>{}
 }
 for mi in mut_args{
 if mi!=i and mi>=0 and mi<args.len(){
-self.flow_store(mut f,self.root_local(args[mi]),false)
+self.flow_into(mut f,args[mi],false)
 kept=true
+}
+}
+// (a function that is given something made outside the block may put it there)
+if not has_recv{
+for j in 0..args.len(){
+if j==i or mut_args.contains(j)or not self.holds_cell(args[j].ty,0){ continue }
+let is_outer=match self.root_local(args[j]){
+some(d)=>not f.in_block.contains(d)or f.marked.contains(d)
+none=>true
+}
+if is_outer{ go_out(mut f,TO_A_CALL) }
 }
 }
 if self.may_hold(e){
@@ -1554,13 +2188,36 @@ go_out(mut f,TO_A_CALL)
 result
 }
 
+fn born(self,mut f:Flow,e:core_ir.CoreExpr,pool:Int){
+let k=core_ir.span_key(e.span)
+if not f.births.contains(k){
+f.births.push(k)
+f.pools.push(pool)
+}
+}
+
+// Whether a method keeps what it is given in the receiver itself, not in a place the receiver leads to: a list, a map and the like of the library.
+fn keeps_itself(self,target:core_ir.CallTarget,place:core_ir.CoreExpr)->Bool{
+match target{
+CImplMethod(id)=>self.prog.impl_targets[id].pkg=="std"and match place.ty{
+TBuiltin(b,_)=>not types.is_alias(b)
+TAdt(i,_)=>not self.prog.cell_adts.contains(i)and not self.prog.cell_generics.contains(i)
+_=>false
+}
+_=>false
+}
+}
+
 fn flows_out(mut self,mut f:Flow,user:core_ir.CoreExpr,e:core_ir.CoreExpr)->Bool{
 if e.span.lo==f.target and(f.call_end<0 or f.call_end==e.span.hi){
 match e.kind{
 CClosure{..}|CFnRef{..}=>if f.call_end<0{ return true }
 CCall{args,mut_args,..}=>if f.call_end>=0{
 for i in mut_args{
-if i>=0 and i<args.len()and holds_fn(self.prog,args[i].ty,0){ self.flow_store(mut f,self.root_local(args[i]),false) }
+if i>=0 and i<args.len()and holds_fn(self.prog,args[i].ty,0){ self.flow_into(mut f,args[i],self.keeps_itself(match e.kind{
+CCall{target,..}=>target
+_=>core_ir.CallTarget.CBuiltin{name:""}
+},args[i])) }
 }
 return self.may_hold(e)
 }
@@ -1573,7 +2230,7 @@ CVar{local_id,..}=>f.holds.contains(local_id)
 CFnRef{..}=>false
 CLet{local_id,init,..}=>{
 if self.flows_out(mut f,user,init){
-self.flow_store(mut f,if local_id>=0{some(local_id)}else{none},self.is_handle(init))
+self.flow_store(mut f,if local_id>=0{some(local_id)}else{none})
 }
 false
 }
@@ -1591,38 +2248,44 @@ f.out=true
 }
 false
 }
-SLoop=>{
+SLoop|SWhile=>{
 loop{
 let bh=f.holds.len()
-let bha=f.handles.len()
 for it in items{ let _=self.flows_out(mut f,user,it) }
-if f.out or(f.holds.len()==bh and f.handles.len()==bha){ break }
+if f.out or f.holds.len()==bh{ break }
 }
 false
 }
 SFor(locals)=>{
 loop{
 let bh=f.holds.len()
-let bha=f.handles.len()
 for k in 0..items.len(){
-if self.flows_out(mut f,user,items[k])and k==0{ bind_locals(mut f,locals,false) }
+if self.flows_out(mut f,user,items[k])and k==0{ bind_locals(mut f,locals) }
 }
-if f.out or(f.holds.len()==bh and f.handles.len()==bha){ break }
+if f.out or f.holds.len()==bh{ break }
 }
 false
 }
 SBind(locals)=>{
-if self.flows_out(mut f,user,items[0]){ bind_locals(mut f,locals,self.is_handle(items[0])) }
+if self.flows_out(mut f,user,items[0]){ bind_locals(mut f,locals) }
 false
 }
-SStmts=>{
-for it in items{
-if self.flows_out(mut f,user,it)and self.is_handle(it){ f.out=true }
-}
+SStmts|SDefer|SContinue=>{
+for it in items{ let _=self.flows_out(mut f,user,it) }
 false
+}
+// `x?` leaves the function with the error when there is one.
+STry=>{
+if items.is_empty()or not self.flows_out(mut f,user,items[0]){ return false }
+let in_error=match items[0].ty{
+TAdt(i,xs)=>i>=2 or xs.len()>1 and(holds_fn(self.prog,xs[1],0)or self.holds_handle(xs[1],0))
+_=>true
+}
+if in_error and f.inner==0{ go_out(mut f,"by `?`") }
+self.may_hold(e)
 }
 SMatch(n,locals)=>{
-if self.flows_out(mut f,user,items[0]){ bind_locals(mut f,locals,false) }
+if self.flows_out(mut f,user,items[0]){ bind_locals(mut f,locals) }
 for k in 1..n{ let _=self.flows_out(mut f,user,items[k]) }
 var c=false
 for k in n..items.len(){
@@ -1652,11 +2315,7 @@ var last=false
 for k in 0..items.len(){
 let it=items[k]
 let c=self.flows_out(mut f,user,it)
-if k==items.len()-1{
-last=c
-}else if c and self.is_handle(it){
-f.out=true
-}
+if k==items.len()-1{ last=c }
 }
 last
 }
@@ -1690,26 +2349,39 @@ false
 }
 
 // How what the call `g` gives leaves its block ("": it is not seen to leave).
-fn way_out(mut self,g:Given)->Str{
-var in_block:Set[Int]=Set.new()
-self.collect_in_block(g.block,mut in_block)
-var f=Flow{target:g.call.span.lo,in_block:in_block,holds:[],handles:[],out:false,inner:0,handler:g.handler,call_end:g.call.span.hi,how:""}
+fn way_out(mut self,g:Given,reported:List[Unfaked])->Str{
+let m=self.marks_of(g.block)
+var f=new_flow(g.call.span.lo,m,g.handler,g.call.span.hi)
 if self.flows_out(mut f,g.block,g.block){ go_out(mut f,"as the value of the block") }
+// (a function value given to the call that is reported says it already)
+if not f.out and self.is_handle(g.call)and not reported.any(|u|g.call.span.lo<=u.span.lo and u.span.hi<=g.call.span.hi)and not self.block_waits(g.block,m,[core_ir.span_key(g.call.span)],[-1]){
+return "in a task that the block does not wait for on every way out"
+}
 if f.out and f.how==""{ "to run later" }else{ f.how }
 }
 
 fn note_escapes(mut self,user:core_ir.CoreExpr,handler:Str,mark:Int){
 if mark>=self.cands.len(){ return }
-var in_block:Set[Int]=Set.new()
-self.collect_in_block(user,mut in_block)
-var escaped_spans:List[core_ir.Span]=[]
+let m=self.marks_of(user)
+var flows:List[Flow]=[]
+var births:List[Int]=[]
+var pools:List[Int]=[]
 for k in mark..self.cands.len(){
-let c=self.cands[k]
-var f=Flow{target:c.span.lo,in_block:in_block,holds:[],handles:[],out:false,inner:0,handler:handler,call_end:-1,how:""}
-if self.flows_out(mut f,user,user){
-f.out=true
+var f=new_flow(self.cands[k].span.lo,m,handler,-1)
+if self.flows_out(mut f,user,user){ f.out=true }
+if not f.out{
+for b in f.births{ births.push(b) }
+for p in f.pools{ pools.push(p) }
 }
-let escaped_warn=f.out or f.handles.any(|h|not self.expr_joined(user,h))
+flows.push(f)
+}
+// (all of them at once: a block that waits for every task needs one walk, not one for each)
+let all_wait=self.block_waits(user,m,births,pools)
+var escaped_spans:List[core_ir.Span]=[]
+for k in 0..flows.len(){
+let c=self.cands[mark+k]
+let f=flows[k]
+let escaped_warn=f.out or(not all_wait and not self.block_waits(user,m,f.births,f.pools))
 if escaped_warn and not escaped_spans.any(|s|s.lo<=c.span.lo and c.span.hi<=s.hi){
 escaped_spans.push(c.span)
 self.facts.escaped.push(Unfaked{span:c.span,handler:handler,sites:c.sites,calls:c.calls,input:c.input})
@@ -2175,7 +2847,7 @@ _=>{}
 SLoop=>{
 self.judge_breaks(e,want,mut seen)
 }
-SPlain|SField|SMethod|SReturn|SBreak|SFor(_)|SBind(_)|SStmts=>self.leaf(e,want)
+SPlain|SField|SMethod|SReturn|SBreak|SContinue|SWhile|STry|SDefer|SFor(_)|SBind(_)|SStmts=>self.leaf(e,want)
 }
 }
 CUnsafe{body}|CComptime{body}=>self.judge(body,want,mut seen)
@@ -3278,6 +3950,11 @@ if holds==0{
 // (a node with no type of its own says nothing, a literal is one)
 return e.ty!=types.Ty.TUnit or match e.kind{
 CLit=>true
+// (a `return`, a `break` or a `continue` without a value gives none)
+CSeq{items,kind}=>items.is_empty()and match kind{
+SReturn|SBreak|SContinue=>true
+_=>false
+}
 _=>false
 }
 }
@@ -3300,7 +3977,7 @@ items.len()>n
 }
 SList|STuple=>self.all_made(items,pkg,vars,seen)
 // (a part of the first: `x?`, `xs[i]`, `t.0`; or `xs + ys`. A constant is left out, so that the first is an index then)
-SPlain=>not items.is_empty()and wraps(self.prog,items[0].ty)==1 and self.all_made(items,pkg,vars,seen)
+SPlain|STry=>not items.is_empty()and wraps(self.prog,items[0].ty)==1 and self.all_made(items,pkg,vars,seen)
 // (the value goes out of the function there, and is judged there)
 SReturn=>true
 _=>false
@@ -3584,7 +4261,7 @@ var es:List[Str]=[]
 for l in g.leads{ for x in left_by(all,l){ if not es.contains(x){ es.push(x) } } }
 let covered=manifest.expand_effects([if g.handler=="io"{"stdio"}else{g.handler}])
 es=es.filter(|x|covered.contains(x))
-if not es.is_empty(){ here.push(Left{given:g,effects:es,how:w.way_out(g)}) }
+if not es.is_empty(){ here.push(Left{given:g,effects:es,how:w.way_out(g,fw.facts.escaped)}) }
 }
 left.push(here)
 }

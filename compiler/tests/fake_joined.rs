@@ -310,3 +310,27 @@ fn a_closure_that_leaves_the_block_by_another_name_is_charged() {
         assert!(got.contains(&"E0440".to_string()), "{what}: E0440 expected, got {got:?}\n{src}");
     }
 }
+
+/// Every way out of a block with a task, a thread, a job or a closure that may still reach the real file system is told: `W0019` when the function declares `!fs`, `E0440` when it does
+/// not. What the block has waited for on every way is not told; what is known to be covered needs no effect either.
+#[test]
+fn each_way_out_of_the_block_is_followed() {
+    let text = include_str!("fake_joined/ways.txt").replace("\r\n", "\n");
+    let programs: Vec<(String, String)> = text.split("//# ").skip(1).map(|p| p.split_once('\n').unwrap()).map(|(a, b)| (a.to_string(), format!("{b}fn main() {{}}\n"))).collect();
+    assert!(programs.len() > 150, "{}", programs.len());
+    let bad: Vec<String> = common::parallel(&programs, |(name, src)| {
+        let kind = name.split(' ').next().unwrap();
+        let listed = common::codes(src);
+        let silent = common::codes(&src.replacen("!fs", "", 1));
+        let told = listed.iter().any(|c| c == "W0019");
+        let refused = silent.iter().any(|c| c == "E0440");
+        let right = match kind {
+            "bad" => told && refused,
+            "good" => !told,
+            _ => !told && !refused,
+        };
+        if right && !listed.iter().any(|c| c.starts_with('E')) { String::new() } else { format!("{name}: {listed:?}, without `!fs` {silent:?}\n{src}") }
+    });
+    let bad: Vec<String> = bad.into_iter().filter(|b| !b.is_empty()).collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
