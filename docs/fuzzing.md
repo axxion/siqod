@@ -1,6 +1,6 @@
 # Differential compiler fuzzing
 
-Siqod promises the same result (standard output, exit status, the text of a trap) on every backend: the interpreter, x86-64
+Siqod is meant to give the same result (standard output, exit status, the text of a trap) on every backend: the interpreter, x86-64
 native code (Windows and Linux), macOS arm64, AArch64 and RISC-V Linux, and wasm. The tests of the repository check that with
 programs somebody wrote. `compiler/tests/fuzz/` checks it with programs nobody wrote: a generator makes a valid,
 terminating, deterministic program from an integer seed, a driver runs it everywhere, and any backend that differs from the
@@ -278,7 +278,7 @@ Measured (Windows, interpreter, a machine shared with many jobs: 8 to 12 executi
 So the guided run reaches 5 percent more edges of the lexer and parser, and the guided run needed one process where the black box used four. The margin
 is small because the black box mutates the same seeds with the same dictionary, and the load cut the guided run to a tenth of its speed. A fault planted
 in a scratch copy of `selfhost/src/parser.sq` (an index one past the end when a function type has three parameters or more, no seed has one) was found at
-execution 131, 15 seconds (8 execs/s), and cut down to 17 bytes (`fn\0g(f:|I,t,t|->I`). Two other plants did not fall within the time: a lookahead past
+execution 131, and cut down to 17 bytes (`fn\0g(f:|I,t,t|->I`). Two other plants did not fall within the time: a lookahead past
 the end in `kind_at` (the parser never looks ahead at the end: an equivalent fault) and a `\u` at the end of a string in the lexer (61,344 executions, 2 minutes).
 No real crash was found in 10 minutes of `parser`, nothing was changed in `selfhost/`.
 

@@ -2,12 +2,12 @@
 
 What a model reaches for first when it writes Siqod is the name it knows from Python, Go or Rust. This sheet lists 421 common functions of the three standard libraries and what Siqod has for each, as measured against `siq api` and the specification (`spec/core.md`, `spec/siqod.llms.md`, `spec/topics`). The 307 functions that exist were compiled and run in `compiler/tests/lib/apigap_*.sq` (42 tests, interpreter and native); 15 of the missing ones have a working replacement in `apigap_workarounds.sq`. The numbers are those of the compiler of 2026-12-21; the table is a snapshot, not a contract: when a row is closed, the test of its family keeps the evidence.
 
-| Language | Functions | SAME-NAME | OTHER-NAME | MISSING-EASY | MISSING-HARD | Right on the first try |
-|---|---:|---:|---:|---:|---:|---:|
-| Python | 201 | 50 | 88 | 58 | 5 | 24.9 percent |
-| Go | 101 | 17 | 61 | 22 | 1 | 16.8 percent |
-| Rust | 119 | 69 | 22 | 28 | 0 | 58.0 percent |
-| All | 421 | 136 | 171 | 108 | 6 | 32.3 percent |
+| Language | Functions | SAME-NAME | OTHER-NAME | MISSING-EASY | MISSING-HARD |
+|---|---:|---:|---:|---:|---:|
+| Python | 201 | 50 | 88 | 58 | 5 |
+| Go | 101 | 17 | 61 | 22 | 1 |
+| Rust | 119 | 69 | 22 | 28 | 0 |
+| All | 421 | 136 | 171 | 108 | 6 |
 
 `MISSING-EASY` (108 of the 114 real gaps) means a few lines of plain Siqod; `MISSING-HARD` is `strftime` and `strptime` (a date format language), `permutations`, `combinations` and `lru_cache`. Rust is the closest (`Opt`, `Res`, `trim*`, `strip_*`, `map`, `filter`, `fold`, `chunks`, `windows` carry over); the surprises are `append` for `push`, `items` for `entries`, `strip` for `trim`, `dumps` for `encode`, `split_whitespace` for `split("")`, `math.pow` on a `Float` for `powf`, and `randint` (closed range) for `rand.int` (half open).
 

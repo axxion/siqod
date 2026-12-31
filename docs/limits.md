@@ -1,0 +1,12 @@
+# Known limits of the 0.1.0 preview
+
+- **Not stable.** The language, the standard library and the tools can change. A later version may not compile a program written for this one.
+- **Effect and grant checks are not a sandbox.** Effect annotations, package capabilities and the effect ceiling are checks the compiler makes before a program runs. A program that runs does so with your privileges. Run only programs you trust, or use a virtual machine or a container ([SECURITY.md](../SECURITY.md)).
+- **`with` replacements are a testing aid.** Replacing a library module with a fake in a `with` block does not cover every way a call can reach the real resource. Do not use it to keep code away from the real file system, network or clock.
+- **`!noalloc` is checked for optimized native builds only.** A build with `--no-opt` and a wasm build can allocate where the check says there is no allocation.
+- **Secrets are ordinary memory.** The library's key types print a marker in place of the key, but the key material in their fields is plain bytes: a program that reads a field can print it, and the memory is not overwritten after use.
+- **No independent audit.** The cryptography and TLS of the standard library have not had one. Do not rely on them for anything that matters without one.
+- **Platforms.** Only Windows x86-64 and Linux x86-64 are supported; the other targets are experimental ([README](../README.md#verified-on)).
+- **No stable ABI.** Do not expect compiled libraries from different compiler versions to work together.
+- **No public package registry.** A registry is a directory that you publish into and add from.
+- **Unsigned binaries.** Windows or macOS may warn before running them. Compare the SHA-256 of a download with the one published with the release.

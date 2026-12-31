@@ -10,10 +10,10 @@ Details and the reason for each rule are in [docs/design.md](docs/design.md). Th
 
 - **The signature is the contract.** Types, errors and effects (`!fs`, `!net`, `!async`, ...) are visible without reading the body.
 - **One way to write things.** No null, no exceptions, no macros, no overloading, no implicit conversions. Naming conventions are enforced by the compiler.
-- **Memory safety without a garbage collector or lifetimes.** Mutable value semantics; the compiler inserts reference counting and removes most of it (borrowed parameters, copy-on-write, in-place update at count 1).
-- **Deterministic.** The same sources, flags and compiler give the same bytes on every host. The interpreter, native executables and wasm are tested against each other; floating-point operations use fixed in-tree algorithms (no system libm, no multiply-add fused unless the program asks for it), so they give the same bits on every target.
+- **Memory safety without a garbage collector or lifetimes.** Mutable value semantics; the compiler inserts reference counting and removes much of it (borrowed parameters, copy-on-write, in-place update at count 1). This is about safe code: `unsafe` code and calls into C are outside it.
+- **Deterministic.** The same sources, flags and compiler are meant to give the same bytes on every host (an Android APK also depends on its signing key). The interpreter, native executables and wasm are tested against each other. Floating-point operations use fixed in-tree algorithms (no system libm, no multiply-add fused unless the program asks for it), so that results do not depend on the target.
 - **Diagnostics are patches.** Every error has a stable code, an exact span and, where possible, a fix that can be applied mechanically (`siq fix`).
-- **Capabilities.** Packages declare the effects they may use; a dependency that reaches for more fails the build.
+- **Capabilities.** Packages declare the effects they may use; a dependency that the checker sees reaching for more fails the build. This is a check at compile time, not a sandbox ([known limits](docs/limits.md)).
 
 A non-exhaustive `match`, as reported by `siq check --json` (abridged):
 
@@ -33,36 +33,62 @@ This fix leaves a `todo()` to fill in, so it is marked unsafe: `siq fix` applies
 
 ## Status
 
-Siqod is under active development and has not had a stable release; the language and the library can still change. What exists today:
+This is the **0.1.0 preview**. It is not a stable release: the language, the standard library and the tools can still change, and a later version may not compile a program written for this one. Read the [known limits](docs/limits.md) before you rely on it. What changed is in [CHANGELOG.md](CHANGELOG.md).
+
+What is in it:
 
 - **The compiler is written in Siqod** (`selfhost/`) and builds itself; stage 2 and stage 3 must be the same bytes.
-- **Targets** (`siq build --target ...`): `windows`, `windows-arm64`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` (Apple Silicon), `android-arm64`, `android-x64`, `android` (an APK with both), `ios-sim`, `ios-arm64`, `wasm` (WASI preview 1), `freestanding` and `freestanding-riscv64` (a QEMU `virt` kernel), `uefi-x86_64` (a UEFI application) and `x86_64-none` (a program for your own kernel). See [spec/topics/targets.md](spec/topics/targets.md). How far each is verified is in "Verified on" below.
+- **Targets** (`siq build --target ...`): `windows`, `windows-arm64`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` (Apple Silicon), `android-arm64`, `android-x64`, `android` (an APK with both), `ios-sim`, `ios-arm64`, `wasm` (WASI preview 1), `freestanding` and `freestanding-riscv64` (a QEMU `virt` kernel), `uefi-x86_64` (a UEFI application) and `x86_64-none` (a program for your own kernel). See [spec/topics/targets.md](spec/topics/targets.md). That the compiler can build for a target does not make the target supported: see [Verified on](#verified-on).
 - **Standard library** (`compiler/std`, inside the executable): collections, strings and Unicode (normalisation, segmentation, case folding), numbers (`BigInt`, `Decimal`, `std.math`), dates and time zones, JSON, TOML, CBOR, CSV, regular expressions, hashing and cryptography (with the post-quantum ML-KEM, ML-DSA and SLH-DSA), compression (`zstd`, deflate), PNG, JPEG and glTF models, texture compression (BC1, BC5 and BC7 encoders and decoders), Ogg Vorbis, files and processes, a C header reader (`siq bind`), tasks and channels with structured concurrency, TCP, UDP, TLS, HTTP/1.1, HTTP/2 and WebSocket, SQLite files (read and written) and a PostgreSQL client, both in Siqod, tensors and quantised model files (GGUF, safetensors), and for graphics and games a software renderer (`std.gfx`) and a software and a Vulkan `std.gpu`, windows and input, audio, sprites, animation and a deterministic simulation and netplay kit; a UI toolkit (`std.ui`: layout, widgets, text fields, light, dark and high-contrast themes) that draws and is tested, but is not yet connected to a system window. Each module with a topic sheet is listed by `siq topic list`.
 - **Tools**, all subcommands of `siq`: `run` (interpreter), `build`, `check`, `fmt`, `fix`, `test` (tests and property tests), `fuzz` (coverage-guided, with crash minimisation), `ctx`, `api` and `query` (signatures and types for a model), `rename`, `explain`, `bench` and `profile`, `new`, `add`, `lock` and `semver` (packages and lock files), `audit` and `sbom` (dependencies), `migrate` (editions), `bind` (a C header into declarations), `lsp` (language server) and `mcp` (a Model Context Protocol server). `siq help` lists them.
-- **Tests**: the suite in `compiler/tests` drives the built compiler. Documentation examples are checked by the suite, and `corpus/` holds 142 programs with their expected output.
+- **Tests**: the suite in `compiler/tests` drives the built compiler. Documentation examples are checked by the suite, and `corpus/` holds programs with their expected output.
 
 Not done, or not claimed: a public package registry (today a registry is a directory that `siq pkg publish` writes and `siq add` reads) and a stable language version. The cryptography in `std.crypto` and `std.tls` has not had an independent audit; do not rely on it for anything that matters without one (see [SECURITY.md](SECURITY.md)).
 
 ### Verified on
 
-Run on the real system, by the author's tests:
+**Supported in this preview: Windows x86-64 and Linux x86-64.** The test suite runs programs on these two, and the CI workflow (started by hand) builds the compiler and runs a part of the suite on both.
 
-- **Windows x86-64**: native, the main development system (interpreter, native, GPU with a Vulkan driver, audio).
-- **Linux x86-64**: natively under WSL (Ubuntu), including the software Vulkan driver (lavapipe).
-- **macOS on Apple Silicon**: on a Mac with an M-series chip, and the iOS simulator on it.
-- **Windows on ARM64** (`windows-arm64`): natively on an ARM64 Windows laptop: the examples and benchmarks, `siq test --native`, and the compiler itself, built there to the same bytes as built elsewhere.
-- **Linux arm64** (`linux-arm64`): natively on the same laptop under WSL2 (Ubuntu): the compiler cross-built from Windows builds itself to the same bytes, and the runtime and code-generation tests run there.
-- **iOS arm64 device**: the test programs, on one iPhone.
-- **wasm**: run under a WASI runtime (`wasmtime` or Node.js) when one is installed.
+**Experimental: everything else.** The CI workflow does not cover these, and the suite skips their run tests on a machine that lacks the hardware, the device or the emulator. The author has run programs on them by hand:
 
-### Built but not verified on hardware
+- **macOS on Apple Silicon**, and the iOS simulator on it.
+- **Windows on ARM64** (`windows-arm64`) and **Linux arm64** (`linux-arm64`, under WSL2), on an ARM64 laptop.
+- **iOS arm64**: test programs on one iPhone.
+- **Android**: on an x86-64 emulator only (it translates the arm64 code); no arm64 phone.
+- **wasm**: under a WASI runtime (`wasmtime` or Node.js).
+- **RISC-V** (`linux-riscv64`, `freestanding-riscv64`), UEFI and bare-metal x86-64: under QEMU only.
 
-- **RISC-V** (`linux-riscv64`, `freestanding-riscv64`): only under QEMU.
-- **Linux arm64 seed**: the compiler of the current tree runs on AArch64 hardware (above), but the published `siq-linux-arm64` seed executables have not all been run there (see `bootstrap/seeds.sha256`).
-- **Android arm64**: the APK is run on an x86-64 emulator, which translates the arm64 code; no arm64 phone.
-- **macos x86-64**: there is no target for it.
+There is no target for macOS on x86-64.
 
-## Quick start
+## Install
+
+1. Open the release page of this version, [v0.1.0](https://github.com/axxion/siqod/releases/tag/v0.1.0), and download the archive for your system. If there is none for your system, [build from source](#build-from-source).
+2. Check that the SHA-256 of the file you downloaded is the one published with the release (put the file's name for `ARCHIVE`):
+
+   ```
+   Get-FileHash -Algorithm SHA256 ARCHIVE     # Windows (PowerShell)
+   sha256sum ARCHIVE                          # Linux
+   shasum -a 256 ARCHIVE                      # macOS
+   ```
+
+   If it differs, do not use the file.
+3. Unpack it and put `siq` (`siq.exe` on Windows) in a directory on your `PATH`. The binaries are not signed, so Windows or macOS may warn before they run.
+4. Make a package and try it:
+
+   ```
+   siq version
+   siq new hello
+   cd hello
+   siq run
+   siq test
+   ```
+
+   `siq new` writes a manifest and a program that prints a greeting, so `siq run` prints `Hello, world!`. It writes no tests: `siq test` says `0 passed, 0 failed` until your agent adds some.
+5. Connect your coding agent to the compiler with `siq mcp` (see [For agents](#for-agents)) and describe the program you want. Siqod code is meant to be written by a model, not by hand: the model writes it and uses the compiler's `check`, `fix`, `test`, `run` and `build` tools to get it right.
+
+Programs written this way are in [examples/](examples/) (`platformer/`, `breakout/`, `snake/`, a web server, a SQLite example, a Vulkan cube, ...) and in `corpus/`.
+
+## Build from source
 
 The compiler is written in Siqod, so a fresh clone needs a seed: a `siq` executable that compiles it the first time. Seeds are assets of the repository's GitHub releases (the `seed-*` prereleases); the SHA-256 of each is pinned in `bootstrap/seeds.sha256` and checked before the seed runs.
 
@@ -80,10 +106,6 @@ powershell -File bootstrap\bootstrap.ps1     # Windows (x86-64): installs bin\si
 
 The seed compiles the compiler (stage 1), which compiles itself (stage 2) and again (stage 3); stage 2 and stage 3 must be the same bytes, and the SHA-256 of each stage is printed. The download uses GitHub's command line (`gh`) when it is installed, else a plain HTTPS request. `SIQ_SEED=path` uses a `siq` you already have as the seed. Without network, or with `SIQ_SEED=rust`, the seed is the frozen Rust compiler in `bootstrap/rust/`, built with cargo (a recent stable Rust toolchain, no other dependencies); it is slower and starts from the old language, but needs no download.
 
-Siqod code is meant to be written by a model, not by hand. After installing, connect your coding agent to the compiler (see "For agents" below: `siq mcp`) and describe the program you want; the model writes it and uses the compiler's `check`, `fix`, `test`, `run` and `build` tools to get it right. `siq new NAME` starts a package for it to work in.
-
-Programs written this way are in [examples/](examples/) (`platformer/`, `breakout/`, `snake/`, a web server, a SQLite example, a Vulkan cube, ...) and in `corpus/`.
-
 ## Tests
 
 ```
@@ -94,7 +116,7 @@ Cargo only runs the tests. They build the compiler from `selfhost/` with `bin/si
 
 ## For agents
 
-Models that have never seen Siqod learn it in layers: `siq topic` prints the core in about 1,500 tokens, then topic sheets (`siq topic collections`); [llms.txt](llms.txt) points at them and at `corpus/`. A model uses the compiler as a tool through `siq mcp`, a Model Context Protocol server over standard input and output or Streamable HTTP. Its tools are `check`, `fix`, `ctx`, `api`, `query`, `rename`, `explain`, `topic`, `run`, `test`, `fmt` and `build`; long output is cut at `max_chars` (default 8,000) with the `offset` that continues. Programs may be given as `path` or as `source` text.
+Models that have never seen Siqod learn it in layers: `siq topic` prints the core, then topic sheets (`siq topic collections`); [llms.txt](llms.txt) points at them and at `corpus/`. A model uses the compiler as a tool through `siq mcp`, a Model Context Protocol server over standard input and output or Streamable HTTP. Its tools are `check`, `fix`, `ctx`, `api`, `query`, `rename`, `explain`, `topic`, `run`, `test`, `fmt` and `build`; long output is cut at `max_chars` (default 8,000) with the `offset` that continues. Programs may be given as `path` or as `source` text.
 
 To use it from an MCP client, register the command (`.mcp.json` or the client's own settings):
 
@@ -113,6 +135,7 @@ To use it from an MCP client, register the command (`.mcp.json` or the client's 
 - [Language design](docs/design.md): the rules and the reason for each.
 - [Reference for code generation](spec/siqod.llms.md): the language on one page; every example is checked by the test suite.
 - [The core](spec/core.md) and the [topic sheets](spec/topics/) (`siq topic list`): the same reference in layers.
+- [Known limits](docs/limits.md) and [CHANGELOG](CHANGELOG.md).
 - [Roadmap](docs/roadmap.md): what is planned.
 - [Examples](examples/) and [corpus](corpus/INDEX.md).
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [NOTICE](NOTICE).

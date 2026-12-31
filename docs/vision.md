@@ -29,7 +29,7 @@ Three commitments follow:
 - **Explicit authority.** Effects such as file, network and process access are part of a function's public signature. A package or tool should not be able to do more than it has been granted.
 - **Failures are visible.** An expected failure is a value in the signature. A violated assumption stops the program at a known position.
 - **Contracts beside tests.** Preconditions, postconditions and invariants are proved where possible and checked at run time otherwise, and the tools report which of the two applies.
-- **Checked resource bounds.** Real-time and embedded code can require that a function neither allocates nor panics, and the compiler enforces it.
+- **Checked resource bounds.** Real-time and embedded code can require that a function neither allocates nor panics, and the compiler checks it (the allocation check holds for optimized native builds only; see [limits.md](limits.md)).
 
 ### Working with models
 
@@ -62,7 +62,7 @@ Siqod builds on decades of work in other languages. The table lists recurring pr
 | Unpredictable allocation and pauses | Memory is managed without a tracing garbage collector, and allocation can be ruled out where it matters. |
 | Floating-point results that vary by platform | Arithmetic is reproducible by default, and reordering is explicit. |
 | Input that triggers worst-case behaviour | Hash tables and pattern matching are designed to resist it. |
-| Supply-chain attacks | Packages have verified contents and declared effects, and run no install scripts. |
+| Supply-chain attacks | Packages are pinned by hash, declare their effects and run no install scripts. This lowers the risk and does not remove it. |
 | Deserialisation that executes code | Decoders produce plain data of a known type. |
 | Costly language upgrades | Changes are grouped into editions with automated migration. |
 
