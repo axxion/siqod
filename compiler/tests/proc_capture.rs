@@ -162,3 +162,46 @@ fn the_interpreter_answers_unsupported() {
     assert_eq!(o.status, 0, "{}", o.stderr);
     assert!(!o.stdout.starts_with("unsupported"), "{}", o.stdout);
 }
+
+/// A name with no directory is looked up in the directories of `PATH` that are named in full, never by way of the working directory:
+/// an entry that is empty or relative is passed over.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_search_of_path_stays_out_of_the_working_directory() {
+    let dir = common::scratch("proc-path");
+    std::fs::write(dir.join("here.sq"), "fn main() !io {\n    print(\"ran\")\n}\n").unwrap();
+    std::fs::write(
+        dir.join("seek.sq"),
+        "use std.proc\n\nfn main() !io !proc {\n    match proc.command(\"here\").output() {\n        ok(o) => print(o.stdout.text().unwrap_or(\"?\").trim())\n        err(NotFound(_)) => print(\"not found\")\n        err(e) => print(e.message())\n    }\n    match proc.run(\"here\", []) {\n        ok(s) => print(\"status {s}\")\n        err(_) => print(\"not run\")\n    }\n}\n",
+    )
+    .unwrap();
+    build(&dir, "here");
+    let seek = build(&dir, "seek");
+    let full = dir.to_string_lossy().to_string();
+    let other = common::scratch("proc-path-other").to_string_lossy().to_string();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let run = |path: String| {
+        let mut cmd = Command::new(&seek);
+        cmd.current_dir(&dir).env("PATH", path);
+        common::run_limited(cmd, 60).stdout.replace("\r\n", "\n")
+    };
+    let mut hidden = vec![String::new(), ".".to_string(), "./".to_string(), " ".to_string(), "sub".to_string()];
+    if cfg!(windows) {
+        let drive = &full[..2];
+        hidden.extend([".\\".to_string(), drive.to_string(), "\"\"".to_string()]);
+    }
+    for entry in &hidden {
+        for path in [format!("{entry}{sep}{other}"), format!("{other}{sep}{entry}{sep}{other}"), format!("{other}{sep}{entry}")] {
+            assert_eq!(run(path.clone()), "not found\nnot run\n", "PATH={path:?}");
+        }
+    }
+    assert_eq!(run(sep.to_string()), "not found\nnot run\n");
+    // A directory named in full is searched, also after entries that are passed over.
+    assert_eq!(run(format!("{sep}.{sep}{full}")), "ran\nran\nstatus 0\n");
+    // A directory of the program's name is not the program: the search goes on.
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(Path::new(&other).join("here")).unwrap();
+        assert_eq!(run(format!("{other}{sep}{full}")), "ran\nran\nstatus 0\n");
+    }
+}
