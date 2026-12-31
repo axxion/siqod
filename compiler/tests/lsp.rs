@@ -1350,3 +1350,60 @@ fn completion_of_own_package_module_members() {
     assert_eq!(got_u, ["helper"], "u.h completions: {got_u:?}");
     finish(c);
 }
+
+/// Neither `workspace/symbol` nor completion reads through a link below a package: not a `src` that is one, not a linked directory in
+/// it (and, where a file can be linked without a privilege, not a linked file). What is there may lie outside the workspace.
+#[test]
+fn nothing_is_read_through_a_link_below_a_package() {
+    let scratch = ScratchDir::new("lsp_outside");
+    let outside = scratch.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.sq"), "pub fn hidden_name() {}\n").unwrap();
+    let complete = |c: &mut Client, ws: &std::path::Path, module: &str| {
+        let uri = path_to_uri(&ws.join(format!("app_{}.sq", module.replace('.', "_"))));
+        let name = module.rsplit('.').next().unwrap();
+        c.open(&uri, &format!("use pkg.{module}\nfn main() {{\n    {name}.\n}}\n"));
+        let r = locate(c, "textDocument/completion", &uri, 2, name.len() as u32 + 5);
+        assert!(!labels(&r).iter().any(|l| l == "hidden_name"), "{module}: {r:?}");
+    };
+    let link_dir = |link: &std::path::Path| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, link).unwrap();
+        #[cfg(windows)]
+        {
+            let win = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\");
+            assert!(Command::new("cmd").args(["/C", "mklink", "/J", &win(link), &win(&outside)]).stdout(Stdio::null()).status().unwrap().success());
+        }
+    };
+    let unlink = |link: &std::path::Path| {
+        #[cfg(unix)]
+        std::fs::remove_file(link).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
+    };
+    for (i, whole) in [true, false].into_iter().enumerate() {
+        let ws = scratch.0.join(format!("ws{i}"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("siq.toml"), "[package]\nname = \"links\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+        let link = if whole { ws.join("src") } else { ws.join("src").join("secret") };
+        if !whole {
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+        }
+        link_dir(&link);
+        let mut c = Client::start();
+        c.request("initialize", &format!("{{\"rootUri\":{},\"capabilities\":{{}}}}", json::str(&path_to_uri(&ws))));
+        let found = c.request("workspace/symbol", "{\"query\":\"hidden\"}");
+        assert!(found.get("result").unwrap().as_array().unwrap().is_empty(), "{found:?}");
+        // `src/secret.sq` and `src/secret/secret.sq`, both outside
+        complete(&mut c, &ws, if whole { "secret" } else { "secret.secret" });
+        #[cfg(unix)]
+        if !whole {
+            std::os::unix::fs::symlink(outside.join("secret.sq"), ws.join("src").join("file.sq")).unwrap();
+            let found = c.request("workspace/symbol", "{\"query\":\"hidden\"}");
+            assert!(found.get("result").unwrap().as_array().unwrap().is_empty(), "{found:?}");
+            complete(&mut c, &ws, "file");
+        }
+        finish(c);
+        unlink(&link);
+    }
+}

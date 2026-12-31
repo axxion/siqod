@@ -3256,3 +3256,55 @@ fn the_handshake_and_start_task_carry_version_editions_and_spec_hash() {
     assert!(skill.trim_end().ends_with(tail.trim()), "SKILL.md does not end as the start-task prompt does");
     c.finish();
 }
+
+/// An argument longer than a line of the Windows command shell reaches the child as one argument, whatever characters it holds: nothing
+/// of it is read as a command. Lengths on both sides of what `cmd` reads (8,191) and of what a command line holds (32,767).
+#[test]
+fn a_long_argument_stays_an_argument() {
+    let dir = common::scratch("mcp-long");
+    let marker = dir.join("written.txt");
+    std::fs::write(dir.join("a.sq"), "fn main(){\nprint(1)\n}\n").unwrap();
+    let mut c = Client::start_rooted(&dir);
+    let tail = format!("&echo x>{}&rem", slash(&marker));
+    for n in [100usize, 7_000, 8_000, 8_191, 8_300, 12_000, 33_000] {
+        let word = format!("{}{tail}", "A".repeat(n));
+        let _ = c.tool("fix", &format!("{{\"path\":\"a.sq\",\"only\":{}}}", json::str(&word)));
+        let _ = c.tool("test", &format!("{{\"path\":\"a.sq\",\"filter\":{}}}", json::str(&word)));
+        let _ = c.tool("run", &format!("{{\"source\":{},\"args\":[{}]}}", json::str("print(1)"), json::str(&word)));
+        assert!(!marker.exists(), "a command ran for an argument of {} bytes", word.len());
+    }
+    let program = "use std.env\nprint(env.args()[0].len())\nprint(env.args()[1])";
+    let long = "A".repeat(12_000);
+    let (text, failed) = c.tool("run", &format!("{{\"source\":{},\"args\":[{},\"a&b|c<d>e^f!g\"]}}", json::str(program), json::str(&long)));
+    assert!(!failed && text == "12000\na&b|c<d>e^f!g\n", "{text}");
+    c.finish();
+}
+
+/// The system is asked about many paths in one line of its shell. Lines longer than it reads made the question fail, which read as
+/// "no link": a package with many long `path` dependencies, one of them a link, is refused like any other.
+#[test]
+fn a_link_among_many_long_dependency_paths_is_found() {
+    let dir = common::scratch("mcp-many");
+    let outside = common::scratch("mcp-many-out");
+    let package = |name: &str, more: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{more}");
+    let mut deps = String::from("[deps]\n");
+    for i in 0..24 {
+        // the linked one has a short name: the others make the line long
+        let folder = if i == 5 { "linked".to_string() } else { format!("{}/d{i:02}{}", "e".repeat(200), "x".repeat(200)) };
+        deps.push_str(&format!("d{i:02} = {{ path = \"../{folder}\" }}\n"));
+        let at = if i == 5 { outside.clone() } else { dir.join(&folder) };
+        std::fs::create_dir_all(at.join("src")).unwrap();
+        std::fs::write(at.join("siq.toml"), package(&format!("d{i:02}"), "")).unwrap();
+        std::fs::write(at.join("src/lib.sq"), "pub fn one()->Int{\n1\n}\n").unwrap();
+        if i == 5 && !make_dir_link(&dir.join(&folder), &outside) {
+            return;
+        }
+    }
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    std::fs::write(dir.join("app/siq.toml"), package("app", &deps)).unwrap();
+    std::fs::write(dir.join("app/src/main.sq"), "fn main(){\n}\n").unwrap();
+    let mut c = Client::start_rooted(&dir);
+    let (text, failed) = c.tool("check", "{\"path\":\"app\"}");
+    assert!(failed && text.contains("refused (link)"), "a linked dependency among many: {text}");
+    c.finish();
+}
