@@ -484,7 +484,7 @@ return err(http.Err.Bad(http.NO_CONNECT))
 var f=[(":method","CONNECT"),(":protocol",protocol),(":scheme",u.scheme),(":path",u.target()),(":authority",key[u.scheme.len()+3..key.len()])]
 for(n,v)in headers{
 let l=n.lower()
-if http.h1_only(l){
+if http.h1_only(l)or l=="content-length"{
 continue
 }
 f.push((l,v))
@@ -871,6 +871,37 @@ return start.plus("0\r\n\r\n".to_bytes())
 }
 Bytes.join_all([start,"{body.len().hex()}\r\n".to_bytes(),body,"\r\n0\r\n\r\n".to_bytes()])
 }
+// Whether an answer with this status has no content (RFC 9110 6.4.1, 15.3.6).
+fn no_content(status:Int)->Bool{
+status==204 or status==205 or status==304 or(status>=100 and status<200)
+}
+// The number of the last `Content-Length` among `headers`: -1 when there is none, -2 when it is not a length.
+fn said_length(headers:List[(Str,Str)])->Int{
+var said=-1
+for(k,v)in headers{
+if k.lower()=="content-length"{
+let n=v.trim().int_or(-1)
+said=if n>=0{n}else{-2}
+}
+}
+said
+}
+// The message of an answer of a server: `head` (the status line first), the headers and the body. A status without content has no body and no
+// `Transfer-Encoding`; 1xx and 204 have no `Content-Length`, 205 says 0 and 304 keeps the number of the handler.
+fn encode_reply(head:List[Str],status:Int,headers:List[(Str,Str)],body:Bytes,head_only:Bool)->Bytes{
+if not http.no_content(status){
+return http.encode(head,headers,body,true,head_only)
+}
+var lines=head
+let said=http.said_length(headers)
+if status==205{
+lines.push("Content-Length: 0\r\n")
+}else if status==304 and said>=0{
+lines.push("Content-Length: {said}\r\n")
+}
+let others=headers.filter(|h|h.0.lower()!="content-length"and h.0.lower()!="transfer-encoding")
+http.encode(lines,others,Bytes.of([]),false,false)
+}
 // Sends a request and reads the response: the response, and whether the connection may carry
 // another request.
 // The result, and whether a byte of the response had arrived when it ended (a request that failed before that may be sent again).
@@ -907,7 +938,7 @@ let again=framed and version=="HTTP/1.1"and not http.says_close(headers)
 ok((http.Response{status:status,headers:headers+after,body:body},again))
 }
 fn says_close(headers:List[(Str,Str)])->Bool{
-http.find_header(headers,"Connection").unwrap_or("").lower().contains("close")
+headers.any(|h|h.0.lower()=="connection"and h.1.lower().contains("close"))
 }
 // Whether a byte may be in a header name or a method (an RFC 9110 `tchar`): letters, digits and the characters of `http.check_headers`.
 fn token_byte(b:Int)->Bool{
@@ -971,6 +1002,10 @@ http.check_headers(headers)
 // What a server sends for `resp`: itself, or when its headers cannot be written a 500 that says nothing of them (the library cannot log; a handler that
 // wants to know calls `http.check_headers` itself).
 fn answer_or_500(resp:http.Response)->http.Response{
+// A handler gives the final answer: after an interim one (1xx) the client would go on waiting.
+if resp.status>=100 and resp.status<200 and resp.status!=101{
+return http.reply(500,"internal server error")
+}
 match http.check_headers(resp.headers){
 ok(_)=>resp
 err(_)=>http.reply(500,"internal server error")
@@ -1490,8 +1525,7 @@ match http.check_headers(resp.headers){
 ok(_)=>{}
 err(why)=>return err(http.Err.Bad(why))
 }
-let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
-self.st.write_bytes(http.encode(["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"],resp.headers,if bodiless{Bytes.of([])}else{resp.body},not bodiless,false))
+self.st.write_bytes(http.encode_reply(["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"],resp.status,resp.headers,resp.body,false))
 }
 /// Closes the connection (a tunnel of an HTTP/2 connection: resets its stream, the connection goes on).
 pub fn close(mut self)!net{
@@ -1861,8 +1895,9 @@ self.close()
 fn answer[e](mut r:http.Reader,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,sh:Opt[|http.Request,http.Exchange|->()!e],keep:Bool,peer:Str,lim:http.Limits,ctl:http.Ctl)->Res[Int,http.Err]!net!e{
 r.strict=true
 r.stop=some(ctl.mode)
-r.limit=lim.max_head
-r.maxh=lim.max_headers
+// (A limit of 0 is none: the reader's own 64 KiB a line is for what has no head limit.)
+r.limit=if lim.max_head>0{lim.max_head}else{http.NO_LIMIT}
+r.maxh=if lim.max_headers>0{lim.max_headers}else{http.NO_LIMIT}
 r.used=0
 r.idle=lim.idle_ms
 r.by=if lim.head_ms>0{task.now()+lim.head_ms*1000000}else{0}
@@ -1899,7 +1934,7 @@ if version!="HTTP/1.1"{
 let _=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 return ok(0)
 }
-r.c.write_bytes(http.encode(["HTTP/1.1 101 Switching Protocols\r\n"],resp.headers,Bytes.of([]),false,false))?
+r.c.write_bytes(http.encode_reply(["HTTP/1.1 101 Switching Protocols\r\n"],101,resp.headers,Bytes.of([]),false))?
 takeover(req,http.Upgraded{st:r.c,rest:Shared.new(r.buf[r.pos..r.buf.len()]),version:version,line:line,tun:none,stop:some(ctl.mode)})
 return ok(2)
 }
@@ -1908,8 +1943,7 @@ var head=["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"]
 if not open{
 head.push("Connection: close\r\n")
 }
-let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
-r.c.write_bytes(http.encode(head,resp.headers,resp.body,not bodiless,req.method=="HEAD"))?
+r.c.write_bytes(http.encode_reply(head,resp.status,resp.headers,resp.body,req.method=="HEAD"))?
 ok(if open{1}else{0})
 }
 // The next request, its HTTP version and its request line.
@@ -1932,6 +1966,8 @@ priv got:Atomic[Int]
 priv cap:Atomic[Int]
 // The status to answer with when the handler returns without answering: what went wrong while reading (0: none, 500).
 priv why:Atomic[Int]
+// HTTP/2, a response written in pieces: the bytes its `Content-Length` still lets through (-1: any number), -2 when it has no body.
+priv left:Atomic[Int]
 priv head_only:Bool
 // The trailers of the request, once its body was read to the end.
 priv after:Shared[List[(Str,Str)]]
@@ -1984,9 +2020,8 @@ var head=["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"]
 if not open{
 head.push("Connection: close\r\n")
 }
-let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
 self.keep=open
-self.r.c.write_bytes(http.encode(head,resp.headers,resp.body,not bodiless,self.head_only))
+self.r.c.write_bytes(http.encode_reply(head,resp.status,resp.headers,resp.body,self.head_only))
 }
 // The head of a response that is written in pieces: chunked, or sized by a `Content-Length` of the handler's, or (HTTP/1.0) up to the end of the connection.
 fn start_head(mut self,status:Int,headers:List[(Str,Str)])->Res[(),http.Err]!net{
@@ -2001,6 +2036,7 @@ var lines=["HTTP/1.1 {status} {http.reason(status)}\r\n"]
 var sized=false
 var close=false
 var said=false
+self.left=-1
 for(k,v)in headers{
 if k.starts_with(":"){
 continue
@@ -2010,10 +2046,16 @@ if l=="transfer-encoding"{
 continue
 }
 if l=="content-length"{
-sized=true
-self.left=v.trim().int_or(-1)
-if self.left<0{
+let n=v.trim().int_or(-1)
+if n<0 or(sized and n!=self.left){
 return err(http.Err.Bad("Content-Length `{v}`"))
+}
+let again=sized
+sized=true
+self.left=n
+// Written once; not at all for 204, and 205 has its own below.
+if again or status==204 or status==205{
+continue
 }
 }
 if l=="connection"and v.lower().contains("close"){
@@ -2022,7 +2064,15 @@ said=true
 }
 lines.push("{k}: {v}\r\n")
 }
-let bodiless=status==204 or status==304
+let bodiless=http.no_content(status)
+if status==205{
+lines.push("Content-Length: 0\r\n")
+}
+if bodiless{
+// What the handler writes is dropped, as for HEAD.
+self.head_only=true
+self.left=-1
+}
 if not sized and not bodiless{
 if self.version=="HTTP/1.1"{
 self.chunked=true
@@ -2069,10 +2119,8 @@ return ok(())
 }
 if self.chunked{
 var lines=["0\r\n"]
-for(k,v)in trailers{
-if not k.starts_with(":"){
+for(k,v)in http.sendable_trailers(trailers){
 lines.push("{k}: {v}\r\n")
-}
 }
 lines.push("\r\n")
 match self.r.c.write(Str.join_all(lines)){
@@ -2204,6 +2252,19 @@ pub fn send(self,resp:http.Response)->Res[(),http.Err]!net{
 if self.st.load()!=0{
 return err(http.Err.Bad("the response was started already"))
 }
+if resp.status>=100 and resp.status<200 and resp.status!=101{
+return err(http.Err.Bad("the response of a handler has a final status"))
+}
+// HTTP/1.1: what cannot be sent leaves the exchange open, so that another answer (or the server's 500) goes out. (HTTP/2 answers 500.)
+if self.tun.is_none(){
+if resp.status==101{
+return err(http.Err.Bad("a streaming handler cannot switch protocols"))
+}
+match http.check_headers(resp.headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
+}
+}
 self.st.store(2)
 match self.tun{
 some(t)=>t.reply_all(resp,self.head_only)
@@ -2223,8 +2284,19 @@ pub fn start(self,status:Int,headers:List[(Str,Str)])->Res[http.Writer,http.Err]
 if self.st.load()!=0{
 return err(http.Err.Bad("the response was started already"))
 }
+if status<200{
+return err(http.Err.Bad("a response that is written in pieces has a final status"))
+}
 match self.tun{
-some(t)=>t.reply_head(status,headers)?
+some(t)=>{
+match http.check_headers(headers){
+ok(_)=>{}
+err(why)=>return err(http.Err.Bad(why))
+}
+t.reply_head(status,headers)?
+// -2: what is written is dropped, as HTTP/1.1 does; else the bytes still to write (-1: any number).
+self.left.store(if self.head_only or http.no_content(status){-2}else{http.said_length(headers)})
+}
 none=>{
 var h=match self.lend(){
 some(x)=>x
@@ -2255,7 +2327,20 @@ if self.x.st.load()!=1{
 return err(http.Err.Bad("the response is not open"))
 }
 match self.x.tun{
-some(t)=>t.write(data)
+some(t)=>{
+let left=self.x.left.load()
+if left==-2{
+return ok(())
+}
+if left>=0 and data.len()>left{
+return err(http.Err.Bad("more bytes than the Content-Length says"))
+}
+t.write(data)?
+if left>=0{
+self.x.left.store(left-data.len())
+}
+ok(())
+}
 none=>{
 var h=match self.x.lend(){
 some(v)=>v
@@ -2294,7 +2379,16 @@ err(why)=>return err(http.Err.Bad(why))
 }
 self.x.st.store(2)
 match self.x.tun{
-some(t)=>t.end_with(trailers)
+some(t)=>{
+let left=self.x.left.load()
+if left>0{
+// Fewer bytes than the `Content-Length` said: the stream is reset, not ended as if it were whole.
+t.abort()
+ok(())
+}else{
+t.end_with(if left==-2{[]}else{trailers})
+}
+}
 none=>{
 var h=match self.x.lend(){
 some(v)=>v
@@ -2333,7 +2427,7 @@ fn answer_stream[e](mut r:http.Reader,req:http.Request,version:Str,fr:http.Frami
 let head_only=req.method=="HEAD"
 let hx=http.H1X{r:r,body:http.BodyState{kind:fr.kind,left:fr.len,total:0,done:false,trailers:[]},expect:fr.expect and fr.kind>0,version:version,keep:keep and version=="HTTP/1.1"and not http.says_close(req.headers),chunked:false,left:-1,dead:false,head_only:head_only,mode:ctl.mode}
 let cell=Shared.new(some(hx))
-let x=http.Exchange{h1:cell,tun:none,st:Atomic.new(0),got:Atomic.new(0),cap:Atomic.new(lim.max_body),why:Atomic.new(0),head_only:head_only,after:Shared.new([])}
+let x=http.Exchange{h1:cell,tun:none,st:Atomic.new(0),got:Atomic.new(0),cap:Atomic.new(lim.max_body),why:Atomic.new(0),left:Atomic.new(-1),head_only:head_only,after:Shared.new([])}
 f(req,x)
 var h=match cell.modify(|v|(none,v)){
 some(v)=>v
@@ -2359,6 +2453,7 @@ fn timed_out(e:http.Err)->Bool{
 e==http.Err.Net(net.Err.Timeout)or e==http.Err.Tls(tls.Err.Net(net.Err.Timeout))
 }
 // What a server's reader says when a limit is passed (`error_status` turns each into the status of the answer).
+const NO_LIMIT:Int=4611686018427387904
 const E_HEAD_TIME:Str="the HTTP request did not arrive in time"
 const E_BODY_TIME:Str="the request body stopped arriving"
 const E_HEAD_BIG:Str="the request head is too large"
@@ -2727,6 +2822,9 @@ return err(http.Err.Bad("a CR inside a line"))
 k+=1
 }
 }
+if self.limit==0 and end-self.pos>65536{
+return err(http.Err.Bad("a line longer than 64 KiB"))
+}
 let line=match self.buf[self.pos..end].text(){
 some(t)=>t
 none=>return err(http.Err.Bad("a line that is not UTF-8"))
@@ -2740,7 +2838,8 @@ return ok(line)
 }
 i+=1
 }
-if n-self.pos>65536{
+// (One byte more may be the CR of the line end.)
+if self.limit==0 and n-self.pos>65537{
 return err(http.Err.Bad("a line longer than 64 KiB"))
 }
 if self.limit>0 and self.used+n-self.pos>self.limit{
@@ -3416,6 +3515,10 @@ err(http.Err.Net(net.Err.Reset))
 const AFTER_PREFIX:Str=":sent-after-"
 // The fields that may not be trailers (RFC 9110 6.5.1): message framing, routing, request modifiers, authentication, response control data and what the content is, and those of one connection.
 const NOT_TRAILERS:List[Str]=["transfer-encoding","content-length","host","trailer","te","connection","keep-alive","proxy-connection","upgrade","cache-control","expect","max-forwards","pragma","range","if-match","if-none-match","if-modified-since","if-unmodified-since","if-range","authorization","proxy-authorization","proxy-authenticate","www-authenticate","authentication-info","proxy-authentication-info","cookie","set-cookie","age","date","expires","location","retry-after","vary","warning","content-encoding","content-type","content-range"]
+// The trailers that may be sent: a field that may not be a trailer is dropped, as the side that receives it would.
+fn sendable_trailers(fields:List[(Str,Str)])->List[(Str,Str)]{
+fields.filter(|f|not f.0.starts_with(":")and not http.NOT_TRAILERS.contains(f.0.lower()))
+}
 // The trailers of a request as they are kept in `Request.headers`, when they may be trailers: one rule for HTTP/1.1 and HTTP/2.
 fn trailers_of(fields:List[(Str,Str)])->Res[List[(Str,Str)],Str]{
 var out:List[(Str,Str)]=[]
@@ -3511,11 +3614,17 @@ var hc=match self.lend(){
 some(h)=>h
 none=>return err(http.Err.Net(net.Err.Reset))
 }
-let(fields,_tr,_sized)=http.h2_head(status,headers)
-let queued=hc.core.headers(self.sid,fields,false)
+let(fields0,_tr,said)=http.h2_head(status,headers)
+var fields=fields0
+// A handler's length is the body's promise (and what HEAD and 304 announce); 204 has none and 205 says 0.
+let length=if status==205{0}else if status==204{-1}else{said}
+if length>=0{
+fields.push(("content-length","{length}"))
+}
+let queued=if said==-2{err(h2.Err{code:h2.PROTOCOL_ERROR,why:"the Content-Length is not a length"})}else{hc.core.headers(self.sid,fields,false)}
 let r=match queued{
 ok(_)=>hc.flush()
-err(_)=>err(http.Err.Net(net.Err.Reset))
+err(e)=>err(if e.code==h2.STREAM_CLOSED{http.Err.Net(net.Err.Reset)}else{http.Err.Bad("HTTP/2: {e.why}")})
 }
 self.give(hc)
 r
@@ -3526,8 +3635,14 @@ var hc=match self.lend(){
 some(h)=>h
 none=>return err(http.Err.Net(net.Err.Reset))
 }
-http.h2_reply(mut hc.core,self.sid,resp,head_only)
-let r=self.settle(mut hc,none)
+let sent=http.h2_reply(mut hc.core,self.sid,resp,head_only)
+var r=self.settle(mut hc,none)
+match sent{
+ok(_)=>{}
+err(why)=>{
+r=err(http.Err.Bad("HTTP/2: {why}"))
+}
+}
 self.give(hc)
 r
 }
@@ -3537,15 +3652,33 @@ var hc=match self.lend(){
 some(h)=>h
 none=>return err(http.Err.Net(net.Err.Reset))
 }
-let fields=trailers.filter(|f|not f.0.starts_with(":")).map(|f|(f.0.lower(),f.1))
+let fields=http.sendable_trailers(trailers).map(|f|(f.0.lower(),f.1))
 let queued=if fields.is_empty(){hc.core.data(self.sid,Bytes.of([]),true)}else{hc.core.trailers(self.sid,fields)}
 let r=match queued{
 ok(_)=>self.settle(mut hc,none)
-err(_)=>err(http.Err.Net(net.Err.Reset))
+err(e)=>{
+// The stream has an end even so.
+hc.core.reset(self.sid,h2.INTERNAL_ERROR)
+let _f=hc.flush()
+err(if e.code==h2.STREAM_CLOSED{http.Err.Net(net.Err.Reset)}else{http.Err.Bad("HTTP/2: {e.why}")})
+}
 }
 hc.drop_tun(self.sid)
 self.give(hc)
 r
+}
+// Resets the stream of a server: its response cannot be completed.
+fn abort(self)!net{
+match self.lend(){
+some(h)=>{
+var hc=h
+hc.core.reset(self.sid,h2.INTERNAL_ERROR)
+let _f=hc.flush()
+hc.drop_tun(self.sid)
+self.give(hc)
+}
+none=>{}
+}
 }
 // The trailers of a streamed request that has ended.
 fn after(self)->List[(Str,Str)]{
@@ -3866,24 +3999,21 @@ fn h2_fields(method:Str,u:url.Url,headers:List[(Str,Str)],body:Bytes)->List[(Str
 let secure=u.scheme=="https"
 var f=[(":method",method),(":scheme",u.scheme),(":path",u.target()),(":authority",if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"})]
 var seen_agent=false
-var sized=false
 for(k,v)in headers{
 let l=k.lower()
-if http.h1_only(l)or l.starts_with(":"){
+// The framing is the library's, as in HTTP/1.1: a `Content-Length` of the caller is not sent.
+if http.h1_only(l)or l.starts_with(":")or l=="content-length"{
 continue
 }
 if l=="user-agent"{
 seen_agent=true
-}
-if l=="content-length"{
-sized=true
 }
 f.push((l,v))
 }
 if not seen_agent{
 f.push(("user-agent","siqod"))
 }
-if not sized and(body.len()>0 or method=="POST"or method=="PUT"or method=="PATCH"){
+if body.len()>0 or method=="POST"or method=="PUT"or method=="PATCH"{
 f.push(("content-length","{body.len()}"))
 }
 f
@@ -4123,11 +4253,11 @@ headers.push((":remote-addr",peer))
 headers.extend(trailers)
 http.Request{method:method,path:path,query:query,headers:headers,body:body}
 }
-// The fields of the head of a response in HTTP/2: `:status` and the headers in lowercase (without those of one HTTP/1 connection), the trailers that `with_trailers` put among them, and whether there is a `content-length`.
-fn h2_head(status:Int,headers:List[(Str,Str)])->(List[(Str,Str)],List[(Str,Str)],Bool){
+// The fields of the head of a response in HTTP/2: `:status` and the headers in lowercase (without those of one HTTP/1 connection, `te`
+// and `content-length`), the trailers that `with_trailers` put among them, and the number of a `content-length` (`said_length`).
+fn h2_head(status:Int,headers:List[(Str,Str)])->(List[(Str,Str)],List[(Str,Str)],Int){
 var fields=[(":status","{status}")]
 var tr:List[(Str,Str)]=[]
-var sized=false
 for(k,v)in headers{
 if k.starts_with(http.TRAILER_PREFIX){
 tr.push((k[http.TRAILER_PREFIX.len()..k.len()].lower(),v))
@@ -4135,47 +4265,49 @@ continue
 }
 let l=k.lower()
 // (a name that starts with a colon is the library's own: a handler may answer with the headers of its request)
-if http.h1_only(l)or k.starts_with(":"){
+if http.h1_only(l)or k.starts_with(":")or l=="te"or l=="content-length"{
 continue
-}
-if l=="content-length"{
-sized=true
 }
 fields.push((l,v))
 }
-(fields,tr,sized)
+(fields,http.sendable_trailers(tr),http.said_length(headers))
 }
-// Queues the answer for a stream.
-fn h2_reply(mut core:h2.Core,sid:Int,answer:http.Response,head_only:Bool){
+// Queues the answer for a stream. When a part of it cannot be sent (the client takes no header list that large) the stream is reset,
+// so that it has an end, and the error says why.
+fn h2_reply(mut core:h2.Core,sid:Int,answer:http.Response,head_only:Bool)->Res[(),Str]{
 // HTTP/2 has no 101: a handler that switches protocols gets an error here (a request for a tunnel is answered by `h2_grant`).
 let resp=if answer.status==101{http.reply(500,"HTTP/2 cannot switch protocols")}else{http.answer_or_500(answer)}
-let(fields0,tr,sized)=http.h2_head(resp.status,resp.headers)
+let(fields0,tr,said)=http.h2_head(resp.status,resp.headers)
 var fields=fields0
-let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
-if not sized and not bodiless{
-fields.push(("content-length","{resp.body.len()}"))
+let bodiless=http.no_content(resp.status)
+// The length is that of the body; HEAD and 304 say the handler's number, 205 says 0, 204 says nothing.
+let length=if resp.status==205{0}else if(head_only and not bodiless or resp.status==304)and said>=0{said}else if bodiless{-1}else{resp.body.len()}
+if length>=0{
+fields.push(("content-length","{length}"))
 }
 let send_body=not head_only and not bodiless and resp.body.len()>0
 let with_tr=not tr.is_empty()and not head_only and not bodiless
-if with_tr{
-let _h=core.headers(sid,fields,false)
-if send_body{
-let _d=core.data(sid,resp.body,false)
+var sent=core.headers(sid,fields,not send_body and not with_tr)
+if sent.is_ok()and send_body{
+sent=core.data(sid,resp.body,not with_tr)
 }
-let _t=core.trailers(sid,tr)
-return
+if sent.is_ok()and with_tr{
+sent=core.trailers(sid,tr)
 }
-let _h=core.headers(sid,fields,not send_body)
-if send_body{
-let _d=core.data(sid,resp.body,true)
+match sent{
+ok(_)=>ok(())
+err(e)=>{
+core.reset(sid,h2.INTERNAL_ERROR)
+err(e.why)
+}
 }
 }
 // The answer that grants a tunnel: status 200 with the fields of the handler's 101 that HTTP/2 has (the stream stays open both ways).
-fn h2_grant(mut core:h2.Core,sid:Int,resp:http.Response){
+fn h2_grant(mut core:h2.Core,sid:Int,resp:http.Response)->Bool{
 var fields=[(":status","200")]
 for(k,v)in resp.headers{
 let l=k.lower()
-if http.h1_only(l)or l=="content-length"or k.starts_with(":"){
+if http.h1_only(l)or l=="te"or l=="content-length"or k.starts_with(":"){
 continue
 }
 // A field that cannot be written is left out (`http.check_headers` says which).
@@ -4184,7 +4316,11 @@ ok(_)=>fields.push((l,v))
 err(_)=>{}
 }
 }
-let _h=core.headers(sid,fields,false)
+if core.headers(sid,fields,false).is_err(){
+core.reset(sid,h2.INTERNAL_ERROR)
+return false
+}
+true
 }
 // A server: answers the ordinary requests that are whole, with `serve` (those for a tunnel wait, and all of them while too many answers do).
 fn h2_answer_ready(mut hc:http.H2Conn,serve:|http.Request|->http.Response!net)!net{
@@ -4197,7 +4333,8 @@ continue
 let r=hc.ready.remove(at)
 if hc.core.is_open(r.id){
 let resp=serve(r.req)
-http.h2_reply(mut hc.core,r.id,resp,r.req.method=="HEAD")
+// (What could not be sent has reset its stream.)
+let _sent=http.h2_reply(mut hc.core,r.id,resp,r.req.method=="HEAD")
 }
 hc.promised-=r.need
 hc.admit()
@@ -4260,7 +4397,7 @@ hc.st=hc.st.with_timeout(lim.idle_ms)
 hc.stall_ms=lim.idle_ms
 let cell=Shared.new(some(hc))
 let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",made:none,status:0,fields:[],sock:stream.c,stop:none,stop_at:0}
-let x=http.Exchange{h1:Shared.new(none),tun:some(tun),st:Atomic.new(0),got:Atomic.new(0),cap:Atomic.new(lim.max_body),why:Atomic.new(0),head_only:r.req.method=="HEAD",after:Shared.new([])}
+let x=http.Exchange{h1:Shared.new(none),tun:some(tun),st:Atomic.new(0),got:Atomic.new(0),cap:Atomic.new(lim.max_body),why:Atomic.new(0),left:Atomic.new(-1),head_only:r.req.method=="HEAD",after:Shared.new([])}
 f(r.req,x)
 match cell.modify(|v|(none,v)){
 some(h)=>{
@@ -4277,9 +4414,13 @@ break
 let state=x.st.load()
 if state==0{
 let status=if x.why.load()>0{x.why.load()}else{500}
-http.h2_reply(mut hc.core,r.id,http.reply(status,""),false)
+let _sent=http.h2_reply(mut hc.core,r.id,http.reply(status,""),false)
 }else if state==1{
+if x.left.load()>0{
+hc.core.reset(r.id,h2.INTERNAL_ERROR)
+}else{
 let _d=hc.core.data(r.id,Bytes.of([]),true)
+}
 }
 // A request body the handler left unread: the client is told to stop sending it. An answer the client did not take in time is given up.
 if hc.core.is_open(r.id){
@@ -4294,7 +4435,7 @@ continue
 }
 let resp=handler(r.req)
 if r.tunnel and resp.status==101{
-http.h2_grant(mut hc.core,r.id,resp)
+if http.h2_grant(mut hc.core,r.id,resp){
 let cell=Shared.new(some(hc))
 let tun=http.H2Tunnel{cell:cell,sid:r.id,solo:false,key:"",made:none,status:200,fields:[],sock:stream.c,stop:none,stop_at:0}
 takeover(r.req,http.Upgraded{st:stream,rest:Shared.new(Bytes.of([])),version:"HTTP/2",line:"",tun:some(tun),stop:some(ctl.mode)})
@@ -4310,12 +4451,13 @@ live=false
 break
 }
 }
+}
 hc.drop_tun(r.id)
 }else{
 if r.tunnel{
 hc.drop_tun(r.id)
 }
-http.h2_reply(mut hc.core,r.id,resp,r.req.method=="HEAD")
+let _sent=http.h2_reply(mut hc.core,r.id,resp,r.req.method=="HEAD")
 served+=1
 }
 hc.busy+=task.now()-began

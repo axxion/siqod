@@ -249,9 +249,9 @@ def main():
     for name, first in [('zero window update', frame(8, 0, 0, struct.pack('>I', 0))), ('data on stream 0', frame(0, 0, 0, b'x'))]:
         got = keeps_sending(port, PREFACE + settings([]) + first, frame(0, 0, 1, b'x' * 16000), Conn.goaway_code, 1)
         print(f'flood after {name}: goaway {got}')
-    # The same for HTTP/1: a head that is too long is answered with 400 and the connection closed, and the rest of what the client sends is not read as a request.
+    # The same for HTTP/1: a head that is too long is answered with 431 and the connection closed, and the rest of what the client sends is not read as a request.
     head = b'GET /hello HTTP/1.1\r\nHost: peer.test\r\nX-Long: ' + b'a' * 20000
-    print('http/1 refused: ' + keeps_sending(port, head, b'a' * 16000, status_line, 'HTTP/1.1 400 Bad Request'))
+    print('http/1 refused: ' + keeps_sending(port, head, b'a' * 16000, status_line, 'HTTP/1.1 431 Request Header Fields Too Large'))
     # More streams than the server allows (100): the 101st is refused with REFUSED_STREAM (7), the others are served.
     c = Conn(port)
     c.start()

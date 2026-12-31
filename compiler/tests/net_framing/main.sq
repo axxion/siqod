@@ -1,0 +1,448 @@
+// Framing and handshake rules of `std.http`, `std.ws` and `std.pg`, checked against the bytes on the wire where the library's own
+// client would hide them. Everything is on 127.0.0.1. The expected output is `main.out`.
+use std.h2
+use std.http
+use std.net
+use std.pg
+use std.secret
+use std.task
+use std.ws
+
+fn show(r:Res[http.Response,http.Err])->Str{
+match r{
+ok(resp)=>"ok {resp.status} [{resp.text()}] cl={resp.header("content-length").unwrap_or("-")}"
+err(e)=>"err {e}"
+}
+}
+
+// Sends `pieces` one after the other and returns what comes back until the peer closes, CR LF written as `|`.
+fn raw(port:Int,pieces:List[Str])->Str!net!async{
+let c=match net.connect("127.0.0.1",port){
+ok(c)=>c.with_timeout(5000)
+err(e)=>return "connect {e}"
+}
+for p in pieces{
+let _w=c.write_bytes(p.to_bytes())
+if pieces.len()>1{
+task.sleep(20)
+}
+}
+var all:List[Bytes]=[]
+loop{
+match c.read_bytes(){
+ok(b)=>{
+if b.is_empty(){
+break
+}
+all.push(b)
+}
+err(_)=>break
+}
+}
+c.close()
+Bytes.join_all(all).text().unwrap_or("?").replace("\r\n","|")
+}
+
+fn get(path:Str,last:Bool)->Str{
+"GET {path} HTTP/1.1\r\nHost: x\r\n{if last{"Connection: close\r\n"}else{""}}\r\n"
+}
+
+// One handler for both versions of the protocol.
+fn handle(req:http.Request,x:http.Exchange)!net!io{
+let p=req.path
+if p=="/204"{
+let _s=x.send(http.reply(204,"hello").set("Content-Length","5").set("Transfer-Encoding","chunked"))
+}else if p=="/304"{
+let _s=x.send(http.reply(304,"hello").set("Content-Length","9"))
+}else if p=="/205"{
+let _s=x.send(http.reply(205,"hello"))
+}else if p=="/100"{
+print("send 1xx: {x.send(http.reply(100,"")).is_err()}")
+print("start 1xx: {x.start(100,[]).is_err()}")
+let _s=x.send(http.reply(200,"after"))
+}else if p=="/w204"or p=="/w205"or p=="/w304"or p=="/whead"{
+let status=if p=="/w204"{204}else if p=="/w205"{205}else if p=="/w304"{304}else{200}
+let hs=if p=="/w304"or p=="/whead"{[("Content-Length","9")]}else{[]}
+match x.start(status,hs){
+ok(w)=>{
+let wrote=w.write_text("hello")
+let ended=w.end_with([("x-sum","1")])
+if wrote.is_err()or ended.is_err(){
+print("writer {p}: {wrote.is_err()} {ended.is_err()}")
+}
+}
+err(e)=>print("start {p}: {e}")
+}
+}else if p=="/trail"{
+match x.start(200,[]){
+ok(w)=>{
+let _a=w.write_text("hi")
+let _b=w.end_with([("connection","keep-alive"),("te","gzip"),("x-sum","4")])
+}
+err(e)=>print("start {p}: {e}")
+}
+}else if p=="/trail-none"{
+let _s=x.send(http.reply(200,"hi").with_trailers([("connection","keep-alive")]))
+}else if p=="/len"{
+let _s=x.send(http.reply(200,"hi").set("Content-Length","100").set("content-length","7"))
+}else if p=="/over"{
+match x.start(200,[("Content-Length","2")]){
+ok(w)=>{
+print("over the length: {w.write_text("abc").is_err()}")
+let _a=w.write_text("hi")
+let _b=w.end()
+}
+err(e)=>print("start {p}: {e}")
+}
+}else if p=="/invalid"{
+print("invalid header refused: {x.send(http.reply(200,"no").set("X-A","a\r\nb")).is_err()}")
+}else if p=="/switch"{
+print("101 refused: {x.send(http.switching([])).is_err()}")
+}else if p=="/short"or p=="/dropped"{
+match x.start(200,[("Content-Length","9")]){
+ok(w)=>{
+let _a=w.write_text("hi")
+if p=="/short"{
+let _b=w.end()
+}
+}
+err(e)=>print("start {p}: {e}")
+}
+}else if p=="/badlen"{
+print("a length that is none: {x.start(200,[("Content-Length","x")]).is_err()}")
+let _s=x.send(http.reply(200,"ok"))
+}else if p=="/big"{
+let sent=x.send(http.reply(200,"hi").set("X-Big","a".repeat(70000)))
+print("big head: {sent.is_err()}")
+}else if p=="/bigstart"{
+match x.start(200,[("X-Big","a".repeat(70000))]){
+ok(_)=>print("start {p}: ok")
+err(_)=>print("big head refused at start")
+}
+}else if p=="/bigtrail"{
+match x.start(200,[]){
+ok(w)=>{
+let _a=w.write_text("hi")
+print("big trailers: {w.end_with([("x-big","a".repeat(70000))]).is_err()}")
+}
+err(e)=>print("start {p}: {e}")
+}
+}else{
+let _s=x.send(http.reply(200,"len {req.body.len()} cl {req.header("content-length").unwrap_or("-")}"))
+}
+}
+
+fn plain(req:http.Request)->http.Response{
+let p=req.path
+if p=="/204"{
+http.reply(204,"hello").set("Content-Length","5")
+}else if p=="/304"{
+http.reply(304,"hello").set("Content-Length","9")
+}else if p=="/205"{
+http.reply(205,"hello")
+}else if p=="/100"{
+http.reply(100,"")
+}else if p=="/empty"{
+http.reply(200,"")
+}else{
+http.reply(200,"hi").with_trailers([("te","gzip"),("x-sum","4")])
+}
+}
+
+fn framing_h1()!net!async!io{
+print("== HTTP/1.1")
+let s=http.listen("127.0.0.1",0).unwrap()
+let port=s.port()
+task.scope(|sc|{
+let _served=sc.spawn(||s.serve(plain).text())
+for path in ["/204","/304","/205","/100"]{
+let out=raw(port,[get(path,false)+get("/empty",true)])
+print("{path}: {out}")
+}
+s.shutdown(100)
+})
+let st=http.listen("127.0.0.1",0).unwrap()
+let sport=st.port()
+task.scope(|sc|{
+let _served=sc.spawn(||st.serve_stream(handle).text())
+for path in ["/204","/304","/205","/100","/w204","/w205","/w304","/trail"]{
+let out=raw(sport,[get(path,false)+get("/x",true)])
+print("{path}: {out}")
+}
+for path in ["/invalid","/switch"]{
+let out=raw(sport,[get(path,true)])
+print("{path}: {out}")
+}
+let head=raw(sport,["HEAD /whead HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"])
+print("HEAD writer: {head}")
+let empty=raw(sport,["HEAD /204 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"])
+print("HEAD of a 204: {empty}")
+st.shutdown(100)
+})
+}
+
+fn framing_h2()!net!async!io{
+print("== HTTP/2")
+let s=http.listen("127.0.0.1",0).unwrap().h2()
+let base="http://127.0.0.1:{s.port()}"
+task.scope(|sc|{
+let _served=sc.spawn(||s.serve_stream(handle).text())
+var c=http.client()
+c.h2=http.H2Mode.Only
+c.timeout=5000
+for path in ["/204","/304","/205","/100","/w204","/w205","/w304","/len","/over","/badlen","/trail","/trail-none"]{
+let r=c.get("{base}{path}")
+let tr=match r{
+ok(resp)=>"{resp.trailers()}"
+err(_)=>""
+}
+print("{path}: {show(r)} {tr}")
+}
+print("HEAD writer: {show(c.send("HEAD","{base}/whead",[],Bytes.of([])))}")
+print("HEAD of a 204: {show(c.send("HEAD","{base}/204",[],Bytes.of([])))}")
+print("request length: {show(c.send("POST","{base}/x",[("Content-Length","100")],"hi".to_bytes()))}")
+print("request length, no body: {show(c.send("GET","{base}/x",[("Content-Length","100")],Bytes.of([])))}")
+// A response that cannot be sent or completed ends its stream; the connection goes on.
+for path in ["/big","/bigstart","/bigtrail","/short","/dropped"]{
+let calls=[http.Call{method:"GET",url:"{base}{path}",headers:[],body:Bytes.of([])},http.Call{method:"GET",url:"{base}/x",headers:[],body:Bytes.of([])}]
+for r in c.send_all(calls){
+print("{path}: {show(r)}")
+}
+}
+var small=http.client()
+small.h2=http.H2Mode.Only
+small.timeout=5000
+small.h2_options.max_list=10
+print("small list: {show(small.get("{base}/x"))}")
+print("small list, no body: {show(small.get("{base}/w204"))}")
+small.close()
+c.close()
+s.shutdown(100)
+})
+}
+
+// The core: a head that is too large for the peer leaves the stream as it was.
+fn core(){
+print("== h2.Core")
+var o=h2.options()
+o.max_list=200
+var client=h2.client(o)
+var server=h2.server(h2.options())
+let _a=server.feed(client.take())
+let _b=client.feed(server.take())
+let _c=server.feed(client.take())
+let sid=client.open([(":method","GET"),(":scheme","http"),(":path","/"),(":authority","x")],true).unwrap()
+let _d=server.feed(client.take())
+let big=server.headers(sid,[(":status","200"),("x-big","a".repeat(300))],true)
+print("too large: {big.is_err()}, still open: {server.is_open(sid)}")
+let small=server.headers(sid,[(":status","200")],false)
+print("then a head that fits: {small.is_ok()}, data: {server.data(sid,"ok".to_bytes(),true).is_ok()}")
+for ev in client.feed(server.take()).unwrap(){
+match ev{
+h2.Event.Data(_,d,end)=>print("client got {d.len()} bytes, end {end}")
+h2.Event.Reset(_,code)=>print("reset {code}")
+_=>{}
+}
+}
+var tiny=h2.options()
+tiny.max_list=10
+var asks=h2.client(h2.options())
+var answers=h2.server(tiny)
+let _e=answers.feed(asks.take())
+let _f=asks.feed(answers.take())
+let refused=asks.open([(":method","GET"),(":scheme","http"),(":path","/"),(":authority","x")],true)
+print("a request too large: {refused.is_err()}, streams left open: {asks.open_streams()}")
+}
+
+fn status(port:Int,pieces:List[Str])->Str!net!async{
+let got=raw(port,pieces)
+got.split("|")[0]
+}
+
+// The request line or the head is `n` bytes, sent whole and in pieces.
+fn limits(max_head:Int,sizes:List[Int])!net!async!io{
+var l=http.limits()
+l.max_head=max_head
+let s=http.listen("127.0.0.1",0).unwrap().with_limits(l)
+let port=s.port()
+task.scope(|sc|{
+let _served=sc.spawn(||s.serve(|_r|http.reply(200,"ok")).text())
+for n in sizes{
+// `GET /` and ` HTTP/1.1` CR LF are 16 bytes.
+let line="GET /{"a".repeat(n-16)} HTTP/1.1\r\n"
+let rest="Host: x\r\nConnection: close\r\n\r\n"
+let whole=status(port,[line+rest])
+let parts=status(port,[line[0..line.len()/2],line[line.len()/2..line.len()-1],line[line.len()-1..line.len()]+rest])
+print("max_head {max_head}, request line {n}: {whole} / {parts}")
+// Request line, headers and the empty line are `n` bytes together.
+let head="GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX: {"a".repeat(n-51)}\r\n"
+let whole2=status(port,[head+"\r\n"])
+let parts2=status(port,[head[0..head.len()/2],head[head.len()/2..head.len()-1],head[head.len()-1..head.len()]+"\r\n"])
+print("max_head {max_head}, head {n}: {whole2} / {parts2}")
+}
+s.shutdown(100)
+})
+}
+
+// 250 short headers: past the 100 of the default, and a limit of 0 is none.
+fn many_headers(max_headers:Int)!net!async!io{
+var l=http.limits()
+l.max_headers=max_headers
+let s=http.listen("127.0.0.1",0).unwrap().with_limits(l)
+let port=s.port()
+task.scope(|sc|{
+let _served=sc.spawn(||s.serve(|_r|http.reply(200,"ok")).text())
+let got=status(port,["GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{"X: 1\r\n".repeat(250)}\r\n"])
+print("max_headers {max_headers}, 252 headers: {got}")
+s.shutdown(100)
+})
+}
+
+fn long_response()!net!async!io{
+let l=net.listen("127.0.0.1",0).unwrap()
+let port=l.port()
+task.scope(|sc|{
+let _srv=sc.spawn(||{
+match l.accept(){
+ok(c)=>{
+let _r=c.read_bytes()
+let _w=c.write_bytes("HTTP/1.1 200 OK\r\nX: {"a".repeat(70000)}\r\nContent-Length: 0\r\n\r\n".to_bytes())
+c.close()
+}
+err(_)=>{}
+}
+})
+let r=http.get("http://127.0.0.1:{port}/")
+print("client, a response line over 64 KiB: {r.is_err()}")
+l.close()
+})
+}
+
+// A server that answers one WebSocket handshake with `extra` header lines.
+fn answer_ws(l:net.Listener,extra:Str)!net!async!io{
+match l.accept(){
+ok(c)=>{
+match http.read_request(c,none,5000){
+ok((req,taken))=>{
+var up=taken
+let key=req.header("Sec-WebSocket-Key").unwrap_or("")
+let resp="HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {ws.accept_key(key)}\r\n{extra}\r\n"
+let _w=up.write_bytes(resp.to_bytes())
+task.sleep(200)
+up.close()
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+}
+
+fn handshakes()!net!async!io{
+print("== WebSocket")
+for extra in ["Sec-WebSocket-Protocol: chat\r\n","Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: other\r\n","Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: chat\r\n","Sec-WebSocket-Protocol: \r\n"]{
+let l=net.listen("127.0.0.1",0).unwrap()
+let port=l.port()
+task.scope(|sc|{
+let _srv=sc.spawn(||answer_ws(l,extra))
+var o=ws.options()
+o.protocols=["chat"]
+o.timeout=5000
+match ws.connect_with("ws://127.0.0.1:{port}/",o){
+ok(w)=>print("connected [{w.protocol()}]")
+err(e)=>print("{e}")
+}
+l.close()
+})
+}
+var o=ws.options()
+o.origins=["http://a"]
+let req=http.Request{method:"GET",path:"/",query:"",headers:[("Upgrade","websocket"),("Connection","Upgrade"),("Sec-WebSocket-Version","13"),("Sec-WebSocket-Key","AAAAAAAAAAAAAAAAAAAAAA=="),("Origin","http://a"),("Origin","http://b")],body:Bytes.of([])}
+print("two origins: {ws.answer(req,o).status}")
+}
+
+// The same over HTTP/2, against a server of this library that answers the handshake twice over.
+fn handshakes_h2()!net!async!io{
+for extra in [[("Sec-WebSocket-Protocol","chat")],[("Sec-WebSocket-Protocol","chat"),("Sec-WebSocket-Protocol","other")]]{
+let s=http.listen("127.0.0.1",0).unwrap().h2()
+let port=s.port()
+task.scope(|sc|{
+let _served=sc.spawn(||s.serve_upgrade(|_r|http.switching(extra),|_r,up|{
+// The client says when it is done: the stream stays open until then.
+task.sleep(500)
+var u=up
+u.close()
+}).text())
+var o=ws.options()
+o.protocols=["chat"]
+o.h2=http.H2Mode.Only
+o.timeout=5000
+match ws.connect_with("ws://127.0.0.1:{port}/",o){
+ok(w)=>print("h2 connected [{w.protocol()}]")
+err(e)=>print("h2 {e}")
+}
+s.shutdown(100)
+})
+}
+var o=ws.options()
+o.origins=["http://a"]
+let req=http.Request{method:"CONNECT",path:"/",query:"",headers:[(":protocol","websocket"),("sec-websocket-version","13"),("origin","http://a"),("origin","http://b")],body:Bytes.of([])}
+print("h2 two origins: {ws.answer(req,o).status}")
+}
+
+// `pg.connect` refuses an entry of `params` before it says a word to the server, which here never answers (were it asked, the
+// error would be a timeout).
+fn refused_at_connect()!net!io{
+let l=net.listen("127.0.0.1",0).unwrap()
+var o=pg.options()
+o.host="127.0.0.1"
+o.port=l.port()
+o.user="u"
+o.timeout=20000
+o.params=[("replication","true")]
+match pg.connect(o){
+ok(_)=>print("connected")
+err(e)=>print(e.text())
+}
+match pg.connect_url(secret.Secret.new("postgres://u@127.0.0.1:{l.port()}/d?replication=true")){
+ok(_)=>print("connected")
+err(e)=>print(e.text())
+}
+l.close()
+}
+
+fn startup(){
+print("== pg")
+for(k,v)in [("application_name","app"),("replication","true"),("Replication","database"),("user","u"),("database","d"),("client_encoding","LATIN1"),("datestyle","German"),("client_encoding","utf8"),("DateStyle","ISO, MDY"),("","x")]{
+var o=pg.options()
+o.params=[(k,v)]
+var c=pg.core(o,Bytes.of([1,2,3,4,5,6,7,8,9,10,11,12]))
+c.start()
+let sent=c.take()
+let why=match c.finish(){
+some(got)=>match got{
+ok(_)=>"sent"
+err(e)=>e.text()
+}
+none=>"sent"
+}
+print("[{k}={v}] {sent.len()>0}: {why}")
+}
+}
+
+fn main()!net!async!io!panic{
+framing_h1()
+framing_h2()
+core()
+print("== limits")
+limits(65536,[65535,65536,65537,200000])
+limits(100000,[70000,100000,100001])
+limits(0,[200000])
+many_headers(100)
+many_headers(0)
+long_response()
+handshakes()
+handshakes_h2()
+startup()
+refused_at_connect()
+}
