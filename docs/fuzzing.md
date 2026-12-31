@@ -278,7 +278,7 @@ Measured (Windows, interpreter, a machine shared with many jobs: 8 to 12 executi
 So the guided run reaches 5 percent more edges of the lexer and parser, and the guided run needed one process where the black box used four. The margin
 is small because the black box mutates the same seeds with the same dictionary, and the load cut the guided run to a tenth of its speed. A fault planted
 in a scratch copy of `selfhost/src/parser.sq` (an index one past the end when a function type has three parameters or more, no seed has one) was found at
-execution 131, 15 seconds (8 execs/s), and cut down to 17 bytes (`fn\0g(f:|I,t,t|->I`). Two other plants did not fall within the time: a lookahead past
+execution 131, and cut down to 17 bytes (`fn\0g(f:|I,t,t|->I`). Two other plants did not fall within the time: a lookahead past
 the end in `kind_at` (the parser never looks ahead at the end: an equivalent fault) and a `\u` at the end of a string in the lexer (61,344 executions, 2 minutes).
 No real crash was found in 10 minutes of `parser`, nothing was changed in `selfhost/`.
 

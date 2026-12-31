@@ -24,7 +24,7 @@ Real programs compile to native executables, and the machine-facing toolchain wo
 | 1.12 | Formatter | One canonical output; `fmt(fmt(x)) == fmt(x)` | Done |
 | 1.13 | Compiler as a service | `check --json`, `fix`, `explain`, `ctx`, `api`, `query` | Done |
 | 1.14 | C interop | A real C library (SQLite) is callable | Done ([examples/sqlite.sq](../examples/sqlite.sq)) |
-| 1.15 | Generation benchmark | 100 tasks written by language models in Python, Rust, Go and Siqod; first-try compile rate, test pass rate, tokens | Partly: run in five languages (TypeScript added) on 22 of the 100 tasks and on a set of 30 larger ones; the run of all 100 has not been made and no results are published ([protocol](../bench/gen/eval61/PROTOCOL.md)) |
+| 1.15 | Generation benchmark | 100 tasks written by language models in Python, Rust, Go and Siqod; first-try compile rate, test pass rate, tokens | Partly: run in five languages (TypeScript added) on 22 of the 100 tasks and on a set of 30 larger ones; the run of all 100 is not complete ([protocol](../bench/gen/eval61/PROTOCOL.md)) |
 
 1.15 is the most important package: claims about the language are measured, and the design is corrected by the results. It is repeated as the language changes.
 
