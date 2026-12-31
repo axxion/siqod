@@ -584,6 +584,22 @@ fn a_malicious_archive_is_refused_at_unpack_and_writes_nothing_outside_the_targe
     done(&dir);
 }
 
+/// An archive file longer than any archive may be is refused by its size, before anything of it is judged; one of exactly
+/// that size is read.
+#[test]
+fn an_archive_file_over_the_limit_is_not_read_whole() {
+    let dir = scratch("toolong");
+    let most = 16_777_216 + 8;
+    for (len, words) in [(most, "no `SIQPKG` header"), (most + 1, "the archive file is over 16777224 bytes")] {
+        let file = dir.join("big.siqpkg");
+        std::fs::write(&file, vec![b'x'; len]).unwrap();
+        let o = siq(&dir, &["pkg", "unpack", file.to_str().unwrap()]);
+        assert_ne!(o.status, 0, "{len}: {}", o.out);
+        assert!(o.err.contains(words), "{len}: wanted `{words}` in {}", o.err);
+    }
+    done(&dir);
+}
+
 /// "12 directories deep" counts directories, not the name of the file: `pack` and `unpack` agree on both sides of it.
 #[test]
 fn twelve_directories_pack_and_unpack_and_thirteen_are_refused() {
