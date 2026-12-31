@@ -146,6 +146,10 @@ pub roots:List[invsites.Root]
 pub whole:Map[Int,Bool]
 // The index expressions held in `icache` for the tests after a call.
 pub held:List[Int]
+// The index expressions of the receivers of changing methods held in `icache` until their call ends (`keep_index`).
+pub kept:List[Int]
+// The receivers of changing methods that are temporaries (`make().items[0].bump()`), by span: nothing is stored back.
+pub discard:Map[Int,Bool]
 // The defers of an unwind pad are being lowered (no pad inside a pad).
 pub in_pad:Bool
 }
@@ -389,7 +393,7 @@ fn empty_func()->sir.Func{
 sir.new_func("",[],types.Ty.TUnit,[])
 }
 fn new_fs(f:sir.Func,subst:Map[Str,types.Ty],ret_ty:types.Ty)->Fs{
-Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:[true],incomplete:[[]],preds:[[]],unsealed:0,single_val:Map.new(),write_epoch:0,var_epoch:Map.new(),join_dom:[(-1,-1)],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],tc:none,temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),places:[],icache:Map.new(),nablocks:[],roots:[],whole:Map.new(),held:[],in_pad:false}
+Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:[true],incomplete:[[]],preds:[[]],unsealed:0,single_val:Map.new(),write_epoch:0,var_epoch:Map.new(),join_dom:[(-1,-1)],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],tc:none,temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),places:[],icache:Map.new(),kept:[],discard:Map.new(),nablocks:[],roots:[],whole:Map.new(),held:[],in_pad:false}
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
@@ -1600,9 +1604,15 @@ for a in args{
 var lit=false
 match a.kind{
 IntLit(_)=>lit=true
-StrLit(_)=>lit=true
+// A text that interpolates is computed (`m["k{next()}"]`).
+StrLit(parts)=>lit=parts.all(|p|match p{
+PartText(_)=>true
+PartExpr(_)=>false
+})
 CharLit(_)=>lit=true
 BoolLit(_)=>lit=true
+// The bounds of a slice are read where the slice is made.
+Range{..}=>lit=true
 _=>{}
 }
 let k=span_key(a)
@@ -1625,6 +1635,43 @@ keys.push(k)
 _=>{}
 }
 keys
+}
+// The receiver of a changing method is read and then stored back: each of its indexes and keys is evaluated once for both (7.19).
+// A temporary has nowhere to be stored back to: it is evaluated once, where it is read, and its change is dropped. An element of a
+// buffer is memory wherever the buffer came from, so it is stored.
+fn keep_index(mut self,place:ast.Expr){
+var at=place
+var buffer=false
+loop{
+match at.kind{
+Field{base,..}=>{
+if self.ck.prop_calls.contains(typeck.key(at.span.lo,at.span.hi)){
+break
+}
+at=base
+}
+TupleField{base,..}=>at=base
+Index{base,..}=>{
+if types.buf_elem(self.ty_of(base)).is_some(){
+buffer=true
+}
+at=base
+}
+_=>break
+}
+}
+let variable=match at.kind{
+SelfValue=>true
+Ident(_)=>self.local_of(at.span.lo).is_some()
+_=>false
+}
+if variable or buffer{
+for k in self.pre_index(place){
+self.fs.kept.push(k)
+}
+}else{
+let _d=self.fs.discard.insert(span_key(place),true)
+}
 }
 fn assign_stmt(mut self,op:ast.AssignOp,place:ast.Expr,value:ast.Expr){
 {
@@ -1897,6 +1944,9 @@ true
 }
 // Store `v` into a place expression (`x`, `self`, `a.b`, `t.0`, `xs[i]`).
 fn assign(mut self,place:ast.Expr,v:Int){
+if not self.fs.discard.is_empty()and self.fs.discard.contains(span_key(place)){
+return
+}
 // A place that `expr_mut` took out of its containers goes back through the containers it was taken from.
 if self.put_take(place,v){
 return
@@ -6168,6 +6218,10 @@ vals.push(self.expr(a.expr))
 }
 let outer=self.fs.places
 self.fs.places=wb+beside
+// The indexes of the receiver come before any place is taken: what they read is whole then.
+for b in beside{
+self.keep_index(b)
+}
 var k=0
 for a in args{
 if a.mode==ast.ParamMode.Mut{
@@ -6203,6 +6257,7 @@ out
 fn call(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],t:types.Ty)->Int{
 let mark=self.fs.pcells.len()
 let held=self.fs.held.len()
+let kept=self.fs.kept.len()
 let r=self.call_inner(e,callee,args,t)
 // The variables a closure of this call changed take their values back from the cells.
 while self.fs.pcells.len()>mark{
@@ -6216,6 +6271,14 @@ none=>{}
 }
 }
 self.check_call(e,held)
+while self.fs.kept.len()>kept{
+match self.fs.kept.pop(){
+some(k)=>{
+let _r=self.fs.icache.remove(k)
+}
+none=>{}
+}
+}
 r
 }
 fn call_inner(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],t:types.Ty)->Int{
@@ -6888,6 +6951,7 @@ ab=self.args(args)
 }
 if self_mode.is_some(){
 if late{
+self.keep_index(base)
 self.hold(base)
 let outer=self.fs.places
 self.fs.places=ab.1+[base]

@@ -678,6 +678,65 @@ _=>{}
 fn place(self,e:ast.Expr)->Opt[Place]{
 self.place_in(e,false)
 }
+// The place of the receiver of a changing method: as `place_in`, but through an index of any form. Its indexes are evaluated once,
+// so only the step matters here, not what the index reads.
+fn recv_place(self,e:ast.Expr)->Opt[Place]{
+match e.kind{
+Index{base,args}=>{
+var p=self.recv_place(base)?
+var key="[]"
+var shown=".."
+if args.len()==1{
+match args[0].kind{
+IntLit(t)=>{
+key="[{t}]"
+shown=t
+}
+Ident(n)=>shown=n
+_=>{}
+}
+}
+p.path.push(key)
+some(Place{root:p.root,path:p.path,span:e.span,name:"{p.name}[{shown}]",idx:p.idx})
+}
+Field{base,name}=>{
+var p=self.recv_place(base)?
+p.path.push(name.name)
+some(Place{root:p.root,path:p.path,span:e.span,name:"{p.name}.{name.name}",idx:p.idx})
+}
+TupleField{base,index}=>{
+var p=self.recv_place(base)?
+p.path.push("{index}")
+some(Place{root:p.root,path:p.path,span:e.span,name:"{p.name}.{index}",idx:p.idx})
+}
+_=>self.place_in(e,false)
+}
+}
+fn through_slice(self,e:ast.Expr)->Bool{
+match e.kind{
+Index{base,args}=>{
+if args.len()==1{
+match args[0].kind{
+Range{..}=>{
+match self.etypes.get(typeck.key(base.span.lo,base.span.hi)){
+some(TBuiltin(b,_))=>{
+if b==types.BuiltinTy.List{
+return true
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+self.through_slice(base)
+}
+Field{base,..}=>self.through_slice(base)
+TupleField{base,..}=>self.through_slice(base)
+_=>false
+}
+}
 // The roots read by an index expression that is evaluated twice (to read the element and to store it back): a
 // variable, a literal, a field of one, and arithmetic on them; none for anything else (a call).
 fn has_index(self,e:ast.Expr)->Bool{
@@ -1535,6 +1594,10 @@ self.body_leak=leak
 }
 self.check_call_escape(callee,args,has_receiver,recv,recv_mode)
 self.note_filled(args,has_receiver,recv,recv_mode,callee)
+// A slice of a list is a copy: there is nowhere to store its change back to.
+if has_receiver and recv_mode==ast.ParamMode.Mut and self.through_slice(recv){
+self.err("E0451",recv.span,"a changing method on a slice of a list would be discarded; copy the slice into a `var` first")
+}
 // `mut` arguments must be mutable places.
 for a in args{
 if a.mode==ast.ParamMode.Mut{
@@ -1601,19 +1664,7 @@ if exclusive and not read_of_base and overlaps(a,b){
 let other=if am!=ast.ParamMode.Borrow{b}else{a}
 let strong=if am!=ast.ParamMode.Borrow{a}else{b}
 let mode=if am!=ast.ParamMode.Borrow{am}else{bm}
-let kw=if mode==ast.ParamMode.Mut{"mut"}else{"own"}
-var d=diag.error("E0452",other.span.lo,other.span.hi,"`{other.name}` is also passed as `{kw} {strong.name}` in the same call")
-d.note("a value lent as `mut` or moved with `own` cannot be accessed any other way during the call; pass a copy with `.clone()`")
-// The usual case, a field read as an argument of a call that changes its owner (`self.fetch(self.pc)`): the exact patch.
-if other.name.contains(".")and other.name!=strong.name and not other.name.contains("[")and not other.name.contains("("){
-var last=other.name
-match other.name.find("."){
-some(_)=>last=plain_tail(other.name)
-none=>{}
-}
-d.note("read it into a local before the call, and pass the local: `let {last} = {other.name}`, then `{last}` in place of `{other.name}`")
-}
-self.found.push(d)
+self.passed_twice(other,strong,mode)
 done=true
 }
 }
@@ -1636,6 +1687,27 @@ done=true
 }
 }
 }
+// A changing receiver that goes through an index is not among `places`: it is taken after the other arguments were read, so only
+// what is written back besides it can be lost (a `mut` argument inside it, or around it), or a variable that was given away.
+if not done and has_receiver and recv_mode==ast.ParamMode.Mut and self.place(recv).is_none(){
+match self.recv_place(recv){
+some(r)=>{
+for a in args{
+match self.place_in(a.expr,true){
+some(p)=>{
+let lost=a.mode==ast.ParamMode.Mut or(a.mode==ast.ParamMode.Own and p.path.is_empty())
+if not done and lost and overlaps(r,p){
+self.passed_twice(p,r,ast.ParamMode.Mut)
+done=true
+}
+}
+none=>{}
+}
+}
+}
+none=>{}
+}
+}
 // Moves.
 if has_receiver and recv_mode==ast.ParamMode.Own{
 self.mov(recv)
@@ -1645,6 +1717,22 @@ if a.mode==ast.ParamMode.Own{
 self.mov(a.expr)
 }
 }
+}
+// E0452 at `other`, which is passed besides `strong`, lent or given as `mode`.
+fn passed_twice(mut self,other:Place,strong:Place,mode:ast.ParamMode){
+let kw=if mode==ast.ParamMode.Mut{"mut"}else{"own"}
+var d=diag.error("E0452",other.span.lo,other.span.hi,"`{other.name}` is also passed as `{kw} {strong.name}` in the same call")
+d.note("a value lent as `mut` or moved with `own` cannot be accessed any other way during the call; pass a copy with `.clone()`")
+// The usual case, a field read as an argument of a call that changes its owner (`self.fetch(self.pc)`): the exact patch.
+if other.name.contains(".")and other.name!=strong.name and not other.name.contains("[")and not other.name.contains("("){
+var last=other.name
+match other.name.find("."){
+some(_)=>last=plain_tail(other.name)
+none=>{}
+}
+d.note("read it into a local before the call, and pass the local: `let {last} = {other.name}`, then `{last}` in place of `{other.name}`")
+}
+self.found.push(d)
 }
 // Calls whose closures run on other tasks: `s.spawn` of a `task.Scope`, and the functions of `std.task` that
 // hand a closure to tasks or threads.
