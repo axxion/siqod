@@ -745,7 +745,66 @@ first=b[k]<128
 }
 true
 }
-// Whether `a` to `e` is elements one after another, the contents of the constructed ones too (at most `depth` deep).
+// Whether `a` to `e` are the contents of a value of the tag byte `t` as DER writes it (X.690 8, 10 and 11). A value of the universal class has one form, primitive but for SEQUENCE and SET.
+// The constructed values are read to their end (at most `depth` deep).
+fn value_ok(b:Bytes,t:Int,a:Int,e:Int,depth:Int)->Bool{
+if t==48 or t==49 or((t&192)!=0 and(t&32)!=0){
+return depth>0 and tls.der_all(b,a,e,depth-1)
+}
+if(t&192)!=0{
+return true
+}
+match t{
+1=>tls.bool_ok(b,a,e)
+2|10=>tls.int_ok(b,a,e)
+3=>a<e and b[a]<8 and(e>a+1 or b[a]==0)and(b[e-1]&((1<<b[a])-1))==0
+5=>a==e
+6=>tls.oid_ok(b,a,e)
+16|17=>false
+_=>(t&32)==0
+}
+}
+// Whether `a` to `e` are the characters of a text of the tag byte `t` in a name: no NUL character, a UTF8String that is UTF-8, a PrintableString of its characters. (Outside the names
+// a text is not read: a real root has a NUL at the end of an address of its certificate policy.)
+fn text_ok(b:Bytes,t:Int,a:Int,e:Int)->Bool{
+match t{
+12=>not b[a..e].to_list().contains(0)and b[a..e].text().is_some()
+19=>{
+for k in a..e{
+let c=b[k]
+if not((c>=97 and c<=122)or(c>=65 and c<=90)or(c>=48 and c<=57)or c==32 or c==39 or c==40 or c==41 or(c>=43 and c<=47)or c==58 or c==61 or c==63){
+return false
+}
+}
+true
+}
+18|22|26=>{
+for k in a..e{
+if b[k]==0 or b[k]>=128{
+return false
+}
+}
+true
+}
+20=>not b[a..e].to_list().contains(0)
+28=>(e-a)%4==0
+30=>{
+if(e-a)%2!=0{
+return false
+}
+var k=a
+while k<e{
+if b[k]==0 and b[k+1]==0{
+return false
+}
+k+=2
+}
+true
+}
+_=>true
+}
+}
+// Whether `a` to `e` is elements one after another, each a value as DER writes it.
 fn der_all(b:Bytes,a:Int,e:Int,depth:Int)->Bool{
 var p=a
 while p<e{
@@ -753,7 +812,7 @@ let(t,from,to)=match tls.tlv(b,p,e){
 some(x)=>x
 none=>return false
 }
-if(t&32)!=0 and(depth<=0 or not tls.der_all(b,from,to,depth-1)){
+if not tls.value_ok(b,t,from,to,depth){
 return false
 }
 p=to
@@ -773,7 +832,7 @@ let(vt,va,ve)=match tls.tlv(b,oe,e){
 some(x)=>x
 none=>return false
 }
-ve==e and((vt&32)==0 or tls.der_all(b,va,ve,8))
+ve==e and tls.value_ok(b,vt,va,ve,8)
 }
 // The contents of a Name (RFC 5280 4.1.2.4): SETs, none empty, of attributes.
 fn name_ok(b:Bytes,a:Int,e:Int)->Bool{
@@ -795,6 +854,17 @@ none=>return false
 if at!=48 or not tls.oid_value_ok(b,aa,ae){
 return false
 }
+let(_ot,_oa,oe)=match tls.tlv(b,aa,ae){
+some(x)=>x
+none=>return false
+}
+let(vt,va,ve)=match tls.tlv(b,oe,ae){
+some(x)=>x
+none=>return false
+}
+if not tls.text_ok(b,vt,va,ve){
+return false
+}
 q=ae
 }
 p=se
@@ -806,7 +876,7 @@ fn general_name_ok(b:Bytes,t:Int,a:Int,e:Int)->Bool{
 match t{
 129|130|134=>{
 for k in a..e{
-if b[k]>=128{
+if b[k]==0 or b[k]>=128{
 return false
 }
 }
@@ -907,7 +977,7 @@ let tbs=der[a0..te]
 let(sa,sp)=tls.alg_id(der,te,e0).ok_or(bad("signature algorithm"))?
 let(_st,_sa0,se0)=tls.tlv(der,te,e0).ok_or(bad("signature algorithm"))?
 let(ba,be)=tls.only(der,se0,e0,3).ok_or(bad("signature"))?
-if be<=ba or der[ba]!=0{
+if be<=ba+1 or der[ba]!=0{
 return err(bad("signature"))
 }
 let sig=der[ba+1..be]
@@ -918,7 +988,8 @@ let(vt,va,ve)=tls.tlv(der,at,te).ok_or(bad("version"))?
 var version=0
 if vt==160{
 let(na,ne)=tls.only(der,va,ve,2).ok_or(bad("version"))?
-if ne!=na+1 or der[na]>2{
+// Version 1 is the DEFAULT, which DER leaves out (X.690 11.5).
+if ne!=na+1 or der[na]<1 or der[na]>2{
 return err(bad("version"))
 }
 version=der[na]
@@ -972,7 +1043,8 @@ return err(bad("a field after the key that does not belong there"))
 last=xt
 at=xe
 if xt!=163{
-if version==0 or xe<=xa or der[xa]>7{
+// An IMPLICIT BIT STRING, its unused bits zero.
+if version==0 or xe<=xa or not tls.value_ok(der,3,xa,xe,0){
 return err(bad("unique identifier"))
 }
 continue
@@ -996,7 +1068,8 @@ var q=oe
 var critical=false
 let(ct,ca,ce)=tls.tlv(der,q,ee).ok_or(bad("extension"))?
 if ct==1{
-if not tls.bool_ok(der,ca,ce){
+// FALSE is the DEFAULT, which DER leaves out.
+if not tls.bool_ok(der,ca,ce)or der[ca]==0{
 return err(bad("the critical flag of an extension"))
 }
 critical=der[ca]!=0
@@ -1035,8 +1108,8 @@ return none
 }
 // The parameters are one element or nothing.
 if oe<e{
-let(_pt,_pa,pe)=tls.tlv(b,oe,e)?
-if pe!=e{
+let(pt,pa,pe)=tls.tlv(b,oe,e)?
+if pe!=e or not tls.value_ok(b,pt,pa,pe,8){
 return none
 }
 }
@@ -1056,12 +1129,27 @@ fn cert_time(tag:Int,v:Bytes)->Opt[Str]{
 let t=v.text()?
 if tag==23 and t.len()==13 and t.ends_with("Z")and tls.cert_digits(t[0..12]){
 let yy=t[0..2].int()
-return some("{if yy>=50{19}else{20}}{t[0..12]}")
+let full="{if yy>=50{19}else{20}}{t[0..12]}"
+return if tls.date_ok(full){some(full)}else{none}
 }
 if tag==24 and t.len()==15 and t.ends_with("Z")and tls.cert_digits(t[0..14]){
-return some(t[0..14])
+return if tls.date_ok(t[0..14]){some(t[0..14])}else{none}
 }
 none
+}
+// Whether the digits `YYYYMMDDHHMMSS` are a date and a time of day that exist.
+fn date_ok(s:Str)->Bool{
+let y=s[0..4].int()
+let m=s[4..6].int()
+let d=s[6..8].int()
+let leap=y%4==0 and(y%100!=0 or y%400==0)
+let days=match m{
+2=>if leap{29}else{28}
+4|6|9|11=>30
+1|3|5|7|8|10|12=>31
+_=>0
+}
+d>=1 and d<=days and s[8..10].int()<=23 and s[10..12].int()<=59 and s[12..14].int()<=59
 }
 // The commonName of a Name, or `""`.
 fn common_name(name:Bytes)->Str{
@@ -1117,7 +1205,7 @@ fn parse_key(b:Bytes,a:Int,e:Int)->Opt[tls.PubKey]{
 let(alg,params)=tls.alg_id(b,a,e)?
 let(_at,_aa,ae)=tls.tlv(b,a,e)?
 let(ba,be)=tls.only(b,ae,e,3)?
-if be<=ba or b[ba]!=0{
+if be<=ba+1 or b[ba]!=0{
 return none
 }
 let bits=b[ba+1..be]
@@ -1157,10 +1245,11 @@ c.basic_seen=true
 var p=a
 if p<e and v[p]==1{
 let(_bt,ba,be)=tls.tlv(v,p,e).ok_or(bad("basicConstraints"))?
-if not tls.bool_ok(v,ba,be){
+// cA FALSE is the DEFAULT, which DER leaves out.
+if not tls.bool_ok(v,ba,be)or v[ba]==0{
 return err(bad("basicConstraints"))
 }
-c.ca=v[ba]!=0
+c.ca=true
 p=be
 }
 if p<e and v[p]==2{
@@ -1176,8 +1265,8 @@ ok(true)
 "551d0f"=>{
 // keyUsage: a BIT STRING; bit 0 is the top bit of the first byte.
 let(a,e)=tls.only(v,0,v.len(),3).ok_or(bad("keyUsage"))?
-// The first byte counts the unused bits of the last one: at most 7, none without a byte, and they are zero (X.690 11.2.1).
-if a==e or v[a]>7 or(e==a+1 and v[a]!=0)or(e>a+1 and(v[e-1]&((1<<v[a])-1))!=0){
+// The unused bits are zero, and a list of named bits ends at its last bit that is set (X.690 11.2).
+if not tls.value_ok(v,3,a,e,0)or(e>a+1 and((v[e-1]>>v[a])&1)==0){
 return err(bad("keyUsage"))
 }
 var u=0
@@ -1218,6 +1307,9 @@ while p<e{
 let(gt,ga,ge)=tls.tlv(v,p,e).ok_or(bad("subjectAltName"))?
 c.names.push((gt,v[ga..ge]))
 if gt==130{
+if not tls.general_name_ok(v,gt,ga,ge){
+return err(bad("a dNSName of subjectAltName that is not a host name"))
+}
 let name=v[ga..ge].text().unwrap_or("").lower()
 if not tls.dns_syntax(name){
 return err(bad("a dNSName of subjectAltName that is not a host name"))
@@ -1259,12 +1351,9 @@ let(bt,ba,be)=tls.tlv(v,ga,ge).ok_or(bad("nameConstraints"))?
 if not tls.general_name_ok(v,bt,ba,be){
 return err(bad("nameConstraints"))
 }
+// A minimum of zero is the DEFAULT, which DER leaves out; a maximum, or a minimum above zero, is not allowed (RFC 5280 4.2.1.10).
 if be<ge{
-// A minimum of zero is the default; a maximum, or a minimum above zero, is not allowed (RFC 5280 4.2.1.10).
-let(ma,me)=tls.only(v,be,ge,128).ok_or(bad("nameConstraints with a minimum or a maximum"))?
-if me!=ma+1 or v[ma]!=0{
 return err(bad("nameConstraints with a minimum or a maximum"))
-}
 }
 if bt==130 and be>ba and v[ba]==46{
 return err(bad("nameConstraints dNSName with a leading dot"))

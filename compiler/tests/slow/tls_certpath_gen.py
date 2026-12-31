@@ -762,7 +762,7 @@ def names():
         ic = make("NC Inter", r, exts=ca_exts(extra=[raw_ext("2.5.29.30", val, True)]))
         case("reject: name constraints with %s" % nm, cat, "malformed certificate (nameConstraints", [r], [leaf(ic), ic])
     ic = make("NC Inter", r, exts=ca_exts(extra=[raw_ext("2.5.29.30", der(48, der(160, der(48, base + der(128, b"\x00")))), True)]))
-    case("ok: a minimum of zero is the default", cat, "ok", [r], [leaf(ic, sans=[D("a.example.test")]), ic], "a.example.test")
+    case("reject: a minimum of zero written out (DER leaves a DEFAULT out)", cat, "malformed certificate (nameConstraints", [r], [leaf(ic, sans=[D("a.example.test")]), ic], "a.example.test")
 
 
 def policy():

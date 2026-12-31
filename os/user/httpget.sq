@@ -483,6 +483,7 @@ pos=rdn.next
 ""
 }
 // ---- Strict DER of a certificate (X.690, RFC 5280): the whole of it is read before any part is used ----
+// The same rules as `std.tls`: what one refuses as a certificate that cannot be read, the others refuse.
 // The element at `pos` of tag `tag`, which ends at `end` exactly.
 fn der_only(b:Bytes,pos:Int,end:Int,tag:Int)->Res[DerEl,Str]{
 let el=der_read(b,pos,end)?
@@ -493,7 +494,7 @@ ok(el)
 }
 // An INTEGER that is not empty and has no byte at the front that says nothing.
 fn x509_int(b:Bytes,el:DerEl)->Bool{
-if el.tag!=0x02 or el.vlen==0{
+if el.vlen==0{
 return false
 }
 if el.vlen==1{
@@ -503,8 +504,22 @@ let a=b.byte_at(el.vstart)
 let c=b.byte_at(el.vstart+1)
 not((a==0 and c<128)or(a==255 and c>=128))
 }
+// The value of an INTEGER that is not negative and fits in four bytes, else -1.
+fn x509_uint(b:Bytes,el:DerEl)->Int{
+if el.tag!=0x02 or not x509_int(b,el)or el.vlen>4 or b.byte_at(el.vstart)>=128{
+return -1
+}
+var n=0
+var k=el.vstart
+while k<el.next{
+n=(n<<8)|b.byte_at(k)
+k+=1
+}
+n
+}
+// An OBJECT IDENTIFIER's contents.
 fn x509_oid(b:Bytes,el:DerEl)->Bool{
-if el.tag!=0x06 or el.vlen==0 or b.byte_at(el.next-1)>=128{
+if el.vlen==0 or b.byte_at(el.next-1)>=128{
 return false
 }
 var first=true
@@ -518,17 +533,104 @@ k+=1
 }
 true
 }
-// Elements one after another from `pos` to `end`, the contents of the constructed ones too.
+fn x509_obj(b:Bytes,el:DerEl)->Bool{
+el.tag==0x06 and x509_oid(b,el)
+}
+// The contents of a BIT STRING: the count of unused bits, at most 7, none without a byte, and the unused bits zero.
+fn x509_bits(b:Bytes,el:DerEl)->Bool{
+if el.vlen==0{
+return false
+}
+let unused=b.byte_at(el.vstart)
+unused<8 and(el.vlen>1 or unused==0)and(b.byte_at(el.next-1)&((1<<unused)-1))==0
+}
+// Whether no byte of the contents is zero, and with `ascii` none is over 127.
+fn x509_text(b:Bytes,el:DerEl,ascii:Bool)->Bool{
+var k=el.vstart
+while k<el.next{
+let c=b.byte_at(k)
+if c==0 or(ascii and c>=128){
+return false
+}
+k+=1
+}
+true
+}
+fn x509_printable(c:Int)->Bool{
+(c>=97 and c<=122)or(c>=65 and c<=90)or(c>=48 and c<=57)or c==32 or c==39 or c==40 or c==41 or(c>=43 and c<=47)or c==58 or c==61 or c==63
+}
+// The characters of a text in a name: no NUL character, a UTF8String that is UTF-8, a PrintableString of its characters. (Outside the names a
+// text is not read: a real root has a NUL at the end of an address of its certificate policy.)
+fn x509_name_text(b:Bytes,el:DerEl)->Bool{
+let t=el.tag
+if t==12{
+return x509_text(b,el,false)and bytes_slice(b,el.vstart,el.vlen).text().is_some()
+}else if t==19{
+var k=el.vstart
+while k<el.next{
+if not x509_printable(b.byte_at(k)){
+return false
+}
+k+=1
+}
+}else if t==18 or t==22 or t==26{
+return x509_text(b,el,true)
+}else if t==20{
+return x509_text(b,el,false)
+}else if t==28{
+return el.vlen%4==0
+}else if t==30{
+if el.vlen%2!=0{
+return false
+}
+var k=el.vstart
+while k<el.next{
+if b.byte_at(k)==0 and b.byte_at(k+1)==0{
+return false
+}
+k+=2
+}
+}
+true
+}
+// A value as DER writes it: one form for a value of the universal class (primitive but for SEQUENCE and SET); the constructed values are read to
+// their end.
+fn x509_one(b:Bytes,el:DerEl,depth:Int)->Res[(),Str]{
+let t=el.tag
+if t==0x30 or t==0x31 or((t&192)!=0 and(t&32)!=0){
+if depth<=0{
+return err("x509:depth")
+}
+return x509_all(b,el.vstart,el.next,depth-1)
+}
+if(t&192)!=0{
+return ok(())
+}
+var good=(t&32)==0
+if t==1{
+good=el.vlen==1 and(b.byte_at(el.vstart)==0 or b.byte_at(el.vstart)==255)
+}else if t==2 or t==10{
+good=x509_int(b,el)
+}else if t==3{
+good=x509_bits(b,el)
+}else if t==5{
+good=el.vlen==0
+}else if t==6{
+good=x509_oid(b,el)
+}else if t==16 or t==17{
+good=false
+}
+if not good{
+return err("x509:value")
+}
+ok(())
+}
+// Values one after another from `pos` to `end`.
 fn x509_all(b:Bytes,pos:Int,end:Int,depth:Int)->Res[(),Str]{
 var p=pos
 while p<end{
 let el=der_read(b,p,end)?
-if(el.tag&32)!=0{
-if depth<=0{
-return err("x509:depth")
-}
-x509_all(b,el.vstart,el.next,depth-1)?
-}
+x509_one(b,el,depth)?
 p=el.next
 }
 ok(())
@@ -536,17 +638,14 @@ ok(())
 // SEQUENCE contents that are an OBJECT IDENTIFIER and one value.
 fn x509_pair(b:Bytes,pos:Int,end:Int)->Res[(),Str]{
 let o=der_read(b,pos,end)?
-if not x509_oid(b,o){
+if not x509_obj(b,o){
 return err("x509:oid")
 }
 let v=der_read(b,o.next,end)?
 if v.next!=end{
 return err("x509:der")
 }
-if(v.tag&32)!=0{
-x509_all(b,v.vstart,v.next,8)?
-}
-ok(())
+x509_one(b,v,8)
 }
 // A Name: SETs, none empty, of attributes.
 fn x509_name(b:Bytes,el:DerEl)->Res[(),Str]{
@@ -566,35 +665,63 @@ if atv.tag!=0x30{
 return err("x509:name")
 }
 x509_pair(b,atv.vstart,atv.next)?
+let o=der_read(b,atv.vstart,atv.next)?
+if not x509_name_text(b,der_read(b,o.next,atv.next)?){
+return err("x509:value")
+}
 q=atv.next
 }
 p=set.next
 }
 ok(())
 }
-fn x509_general_name(b:Bytes,g:DerEl)->Res[(),Str]{
-if g.tag==0x81 or g.tag==0x82 or g.tag==0x86{
-var k=g.vstart
-while k<g.next{
-if b.byte_at(k)>=128{
-return err("x509:san")
+// A dNSName as `std.tls` reads one: labels of letters, digits, `-` and `*`, none empty, over 63 bytes or with `-` at an end; at most 253 bytes.
+fn x509_dns(b:Bytes,el:DerEl)->Bool{
+if el.vlen==0 or el.vlen>253{
+return false
 }
+var run=0
+var prev=46
+var k=el.vstart
+while k<el.next{
+let ch=b.byte_at(k)
+if ch==46{
+if run==0 or prev==45{
+return false
+}
+run=0
+}else{
+let letter=(ch>=97 and ch<=122)or(ch>=65 and ch<=90)or(ch>=48 and ch<=57)or ch==45 or ch==42
+if not letter or(run==0 and ch==45){
+return false
+}
+run+=1
+if run>63{
+return false
+}
+}
+prev=ch
 k+=1
 }
-}else if g.tag==0x87{
-if g.vlen!=4 and g.vlen!=16{
+run>0 and prev!=45
+}
+// A GeneralName; the length of an address depends on where the name is, so the caller checks it.
+fn x509_general_name(b:Bytes,g:DerEl)->Res[(),Str]{
+if g.tag==0x81 or g.tag==0x82 or g.tag==0x86{
+if not x509_text(b,g,true){
 return err("x509:san")
 }
+}else if g.tag==0x87{
+return ok(())
 }else if g.tag==0x88{
-let o=DerEl{tag:0x06,vstart:g.vstart,vlen:g.vlen,next:g.next}
-if not x509_oid(b,o){
+if not x509_oid(b,g){
 return err("x509:san")
 }
 }else if g.tag==0xA4{
 x509_name(b,der_only(b,g.vstart,g.next,0x30)?)?
 }else if g.tag==0xA0{
 let o=der_read(b,g.vstart,g.next)?
-if not x509_oid(b,o){
+if not x509_obj(b,o){
 return err("x509:san")
 }
 let v=der_only(b,o.next,g.next,0xA0)?
@@ -610,21 +737,135 @@ return err("x509:san")
 }
 ok(())
 }
-// The value of an extension, `v` the OCTET STRING: the four this code reads are read whole, and another one must not be critical.
+// A SEQUENCE, not empty, that fills the value `v`.
+fn x509_list(b:Bytes,v:DerEl)->Res[DerEl,Str]{
+let s=der_only(b,v.vstart,v.next,0x30)?
+if s.vlen==0{
+return err("x509:ext")
+}
+ok(s)
+}
+fn x509_name_constraints(b:Bytes,v:DerEl)->Res[(),Str]{
+let s=x509_list(b,v)?
+var p=s.vstart
+var last=0
+while p<s.next{
+let tree=der_read(b,p,s.next)?
+if(tree.tag!=0xA0 and tree.tag!=0xA1)or tree.tag<=last or tree.vlen==0{
+return err("x509:nc")
+}
+last=tree.tag
+var q=tree.vstart
+while q<tree.next{
+let sub=der_read(b,q,tree.next)?
+if sub.tag!=0x30{
+return err("x509:nc")
+}
+// The base and nothing else: a minimum of zero is the DEFAULT, another one and a maximum are not allowed.
+let base=der_read(b,sub.vstart,sub.next)?
+if base.next!=sub.next{
+return err("x509:nc")
+}
+x509_general_name(b,base)?
+if base.tag==0x82 and base.vlen>0 and b.byte_at(base.vstart)==46{
+return err("x509:nc")
+}
+if base.tag==0x87 and base.vlen!=8 and base.vlen!=32{
+return err("x509:nc")
+}
+q=sub.next
+}
+p=tree.next
+}
+ok(())
+}
+fn x509_policies(b:Bytes,v:DerEl)->Res[(),Str]{
+let s=x509_list(b,v)?
+var seen:List[Bytes]=[]
+var p=s.vstart
+while p<s.next{
+let info=der_read(b,p,s.next)?
+let o=der_read(b,info.vstart,info.next)?
+if info.tag!=0x30 or not x509_obj(b,o){
+return err("x509:policy")
+}
+let id=bytes_slice(b,o.vstart,o.vlen)
+for x in seen{
+if bytes_eq(x,id){
+return err("x509:policy")
+}
+}
+seen.push(id)
+if o.next<info.next{
+let quals=der_only(b,o.next,info.next,0x30)?
+if quals.vlen==0{
+return err("x509:policy")
+}
+var q=quals.vstart
+while q<quals.next{
+let one=der_read(b,q,quals.next)?
+if one.tag!=0x30{
+return err("x509:policy")
+}
+x509_pair(b,one.vstart,one.next)?
+q=one.next
+}
+}
+p=info.next
+}
+ok(())
+}
+fn x509_mappings(b:Bytes,v:DerEl)->Res[(),Str]{
+let s=x509_list(b,v)?
+var p=s.vstart
+while p<s.next{
+let m=der_read(b,p,s.next)?
+let from=der_read(b,m.vstart,m.next)?
+let to=der_only(b,from.next,m.next,0x06)?
+if m.tag!=0x30 or not x509_obj(b,from)or not x509_oid(b,to){
+return err("x509:mapping")
+}
+// anyPolicy is mapped neither way.
+for x in [from,to]{
+if x.vlen==4 and b.byte_at(x.vstart)==0x55 and b.byte_at(x.vstart+1)==0x1D and b.byte_at(x.vstart+2)==0x20 and b.byte_at(x.vstart+3)==0{
+return err("x509:mapping")
+}
+}
+p=m.next
+}
+ok(())
+}
+fn x509_constraints(b:Bytes,v:DerEl)->Res[(),Str]{
+let s=x509_list(b,v)?
+var p=s.vstart
+var last=0
+while p<s.next{
+let f=der_read(b,p,s.next)?
+let as_int=DerEl{tag:0x02,vstart:f.vstart,vlen:f.vlen,next:f.next}
+if x509_uint(b,as_int)<0 or(f.tag!=0x80 and f.tag!=0x81)or f.tag<=last{
+return err("x509:constraints")
+}
+last=f.tag
+p=f.next
+}
+ok(())
+}
+// The value of an extension, `v` the OCTET STRING: each one `std.tls` knows is read whole; a critical one that this code does not use is refused.
 fn x509_value(b:Bytes,oid:Bytes,v:DerEl,critical:Bool)->Res[(),Str]{
 if bytes_eq(oid,oid_basic_constraints()){
 let s=der_only(b,v.vstart,v.next,0x30)?
 var p=s.vstart
 if p<s.next and b.byte_at(p)==0x01{
 let f=der_read(b,p,s.next)?
-if f.vlen!=1 or(b.byte_at(f.vstart)!=0 and b.byte_at(f.vstart)!=255){
+// cA FALSE is the DEFAULT, which DER leaves out.
+if f.vlen!=1 or b.byte_at(f.vstart)!=255{
 return err("x509:basic")
 }
 p=f.next
 }
 if p<s.next and b.byte_at(p)==0x02{
 let n=der_read(b,p,s.next)?
-if not x509_int(b,n)or b.byte_at(n.vstart)>=128{
+if x509_uint(b,n)<0{
 return err("x509:pathlen")
 }
 p=n.next
@@ -634,45 +875,50 @@ return err("x509:basic")
 }
 }else if bytes_eq(oid,oid_key_usage()){
 let s=der_only(b,v.vstart,v.next,0x03)?
-if s.vlen==0{
-return err("x509:keyusage")
-}
-let unused=b.byte_at(s.vstart)
-if unused>7 or(s.vlen==1 and unused!=0)or(s.vlen>1 and(b.byte_at(s.next-1)&((1<<unused)-1))!=0){
+// A list of named bits ends at its last bit that is set.
+if not x509_bits(b,s)or(s.vlen>1 and((b.byte_at(s.next-1)>>b.byte_at(s.vstart))&1)==0){
 return err("x509:keyusage")
 }
 }else if bytes_eq(oid,oid_ext_key_usage()){
-let s=der_only(b,v.vstart,v.next,0x30)?
-if s.vlen==0{
-return err("x509:eku")
-}
+let s=x509_list(b,v)?
 var p=s.vstart
 while p<s.next{
 let o=der_read(b,p,s.next)?
-if not x509_oid(b,o){
+if not x509_obj(b,o){
 return err("x509:eku")
 }
 p=o.next
 }
 }else if bytes_eq(oid,oid_san()){
-let s=der_only(b,v.vstart,v.next,0x30)?
-if s.vlen==0{
-return err("x509:san")
-}
+let s=x509_list(b,v)?
 var p=s.vstart
 while p<s.next{
 let g=der_read(b,p,s.next)?
+if g.tag==0x82{
+if not x509_dns(b,g){
+return err("x509:san")
+}
+}else{
 x509_general_name(b,g)?
+if g.tag==0x87 and g.vlen!=4 and g.vlen!=16{
+return err("x509:san")
+}
+}
 p=g.next
 }
 }else{
-// Name constraints and the policy extensions are not used here: each is still one element that fills the value (RFC 5280 4.2).
+// Name constraints and the policy extensions are not used here: each is read as `std.tls` reads it all the same.
 let tail=if oid.len()==3 and oid.byte_at(0)==0x55 and oid.byte_at(1)==0x1D{oid.byte_at(2)}else{0}
-if tail==0x1E or tail==0x20 or tail==0x21 or tail==0x24{
-let s=der_only(b,v.vstart,v.next,0x30)?
-x509_all(b,s.vstart,s.next,8)?
+if tail==0x1E{
+x509_name_constraints(b,v)?
+}else if tail==0x20{
+x509_policies(b,v)?
+}else if tail==0x21{
+x509_mappings(b,v)?
+}else if tail==0x24{
+x509_constraints(b,v)?
 }else if tail==0x36{
-if not x509_int(b,der_only(b,v.vstart,v.next,0x02)?){
+if x509_uint(b,der_only(b,v.vstart,v.next,0x02)?)<0{
 return err("x509:ext")
 }
 }
@@ -695,7 +941,7 @@ if ext.tag!=0x30{
 return err("x509:ext")
 }
 let o=der_read(b,ext.vstart,ext.next)?
-if not x509_oid(b,o){
+if not x509_obj(b,o){
 return err("x509:ext")
 }
 let oid=bytes_slice(b,o.vstart,o.vlen)
@@ -708,10 +954,11 @@ seen.push(oid)
 var v=der_read(b,o.next,ext.next)?
 var critical=false
 if v.tag==0x01{
-if v.vlen!=1 or(b.byte_at(v.vstart)!=0 and b.byte_at(v.vstart)!=255){
+// FALSE is the DEFAULT, which DER leaves out.
+if v.vlen!=1 or b.byte_at(v.vstart)!=255{
 return err("x509:critical flag")
 }
-critical=b.byte_at(v.vstart)!=0
+critical=true
 v=der_read(b,v.next,ext.next)?
 }
 if v.tag!=0x04 or v.next!=ext.next{
@@ -727,7 +974,7 @@ if el.tag!=0x30{
 return err("x509:alg")
 }
 let o=der_read(b,el.vstart,el.next)?
-if not x509_oid(b,o){
+if not x509_obj(b,o){
 return err("x509:alg")
 }
 if o.next<el.next{
@@ -735,8 +982,53 @@ let params=der_read(b,o.next,el.next)?
 if params.next!=el.next{
 return err("x509:alg")
 }
+x509_one(b,params,8)?
 }
 ok(())
+}
+// The digits of a Time that are a date and a time of day that exist: a UTCTime or a GeneralizedTime in UTC.
+fn x509_time(b:Bytes,el:DerEl)->Bool{
+var at=el.vstart
+var year=0
+if el.tag==0x17 and el.vlen==13{
+let yy=digits_at(b,at,2)
+if yy<0{
+return false
+}
+year=if yy>=50{1900+yy}else{2000+yy}
+at+=2
+}else if el.tag==0x18 and el.vlen==15{
+year=digits_at(b,at,4)
+at+=4
+}else{
+return false
+}
+let mo=digits_at(b,at,2)
+let dd=digits_at(b,at+2,2)
+let hh=digits_at(b,at+4,2)
+let mi=digits_at(b,at+6,2)
+let ss=digits_at(b,at+8,2)
+let leap=year%4==0 and(year%100!=0 or year%400==0)
+var days=31
+if mo==2{
+days=if leap{29}else{28}
+}else if mo==4 or mo==6 or mo==9 or mo==11{
+days=30
+}
+year>=0 and mo>=1 and mo<=12 and dd>=1 and dd<=days and hh>=0 and hh<=23 and mi>=0 and mi<=59 and ss>=0 and ss<=59 and b.byte_at(el.next-1)==90
+}
+// An RSA key of a shape a verification is bounded for: as `std.tls`.
+fn x509_rsa(b:Bytes,n:DerEl,e:DerEl)->Bool{
+if n.tag!=0x02 or not x509_int(b,n)or not x509_int(b,e)or b.byte_at(n.vstart)>=128 or b.byte_at(e.vstart)>=128{
+return false
+}
+let nl=if b.byte_at(n.vstart)==0{n.vlen-1}else{n.vlen}
+let skip=if b.byte_at(e.vstart)==0{1}else{0}
+let el=e.vlen-skip
+if nl>2048 or el<1 or el>8 or(b.byte_at(e.next-1)&1)==0{
+return false
+}
+el>1 or b.byte_at(e.next-1)>=3
 }
 fn x509_strict(der:Bytes)->Res[(),Str]{
 let root=der_only(der,0,der.len(),0x30)?
@@ -754,15 +1046,16 @@ var pos=tbs.vstart
 var version=0
 let first=der_read(der,pos,tbs.next)?
 if first.tag==0xA0{
+// Version 1 is the DEFAULT, which DER leaves out.
 let n=der_only(der,first.vstart,first.next,0x02)?
-if n.vlen!=1 or der.byte_at(n.vstart)>2{
+if n.vlen!=1 or der.byte_at(n.vstart)<1 or der.byte_at(n.vstart)>2{
 return err("x509:version")
 }
 version=der.byte_at(n.vstart)
 pos=first.next
 }
 let serial=der_read(der,pos,tbs.next)?
-if not x509_int(der,serial){
+if serial.tag!=0x02 or not x509_int(der,serial){
 return err("x509:serial")
 }
 let inner=der_read(der,serial.next,tbs.next)?
@@ -777,7 +1070,7 @@ return err("x509:validity")
 }
 let from=der_read(der,validity.vstart,validity.next)?
 let to=der_read(der,from.next,validity.next)?
-if to.next!=validity.next{
+if to.next!=validity.next or not x509_time(der,from)or not x509_time(der,to){
 return err("x509:validity")
 }
 let subject=der_read(der,validity.next,tbs.next)?
@@ -794,10 +1087,15 @@ return err("x509:pkbits")
 }
 let kind=der_read(der,pk_alg.vstart,pk_alg.next)?
 if bytes_eq(bytes_slice(der,kind.vstart,kind.vlen),oid_rsa()){
+// The parameters are NULL or left out.
+let params=bytes_slice(der,kind.next,pk_alg.next-kind.next)
+if params.len()!=0 and not bytes_eq(params,Bytes.of([5,0])){
+return err("x509:rsa")
+}
 let rs=der_only(der,bits.vstart+1,bits.next,0x30)?
 let n=der_read(der,rs.vstart,rs.next)?
 let e=der_only(der,n.next,rs.next,0x02)?
-if not x509_int(der,n)or not x509_int(der,e)or der.byte_at(n.vstart)>=128 or der.byte_at(e.vstart)>=128{
+if not x509_rsa(der,n,e){
 return err("x509:rsa")
 }
 }
@@ -815,7 +1113,7 @@ if version!=2{
 return err("x509:version")
 }
 x509_extensions(der,f.vstart,f.next)?
-}else if version==0 or f.vlen==0 or der.byte_at(f.vstart)>7{
+}else if version==0 or not x509_bits(der,f){
 return err("x509:field")
 }
 p=f.next
@@ -951,7 +1249,7 @@ bp=b1.next
 }
 if bp<bc_end{
 let b2=der_read(der,bp,bc_end)?
-if b2.tag!=0x02 or b2.vlen<1 or b2.vlen>3 or der.byte_at(b2.vstart)>=0x80{
+if b2.tag!=0x02 or b2.vlen<1 or b2.vlen>4 or der.byte_at(b2.vstart)>=0x80{
 return err("x509:pathlen")
 }
 var pl=0
@@ -2035,7 +2333,7 @@ test"a certificate is read strictly: critical flag, basicConstraints, iPAddress 
 let b0=fx_hex_to_bytes("3011300f0603551d130101ff040530030101ff")
 assert x509_extensions(b0,0,b0.len())==ok(())
 let b1=fx_hex_to_bytes("300e300c06032a030401010004020500")
-assert x509_extensions(b1,0,b1.len())==ok(())
+assert x509_extensions(b1,0,b1.len())==err("x509:critical flag")
 let b2=fx_hex_to_bytes("300e300c06032a03040101ff04020500")
 assert x509_extensions(b2,0,b2.len())==err("x509:critical")
 let b3=fx_hex_to_bytes("300f300d06032a03040102ffff04020500")
@@ -2044,10 +2342,10 @@ let b4=fx_hex_to_bytes("3011300f0603551d13040830060101ff040100")
 assert x509_extensions(b4,0,b4.len())==err("x509:basic")
 let b5=fx_hex_to_bytes("300f300d0603551d11040630048702aabb")
 assert x509_extensions(b5,0,b5.len())==err("x509:san")
-let b6=fx_hex_to_bytes("3010300e06032a0304010100040205000500")
+let b6=fx_hex_to_bytes("300d300b06032a0304040205000500")
 assert x509_extensions(b6,0,b6.len())==err("x509:ext")
 // a length of the long form that the short form holds
-let long=fx_hex_to_bytes("30810e300c06032a030401010004020500")
+let long=fx_hex_to_bytes("30810b300906032a030404020500")
 assert x509_extensions(long,0,long.len()).is_err()
 }
 test"a certificate has nothing left over outside its extensions"{
@@ -2084,10 +2382,18 @@ let u10=fx_hex_to_bytes("300e300c0603551d360405020100babe")
 assert x509_extensions(u10,0,u10.len()).is_err()
 let u11=fx_hex_to_bytes("300f300d0603551d360101ff0403020100")
 assert x509_extensions(u11,0,u11.len())==err("x509:critical")
-let u12=fx_hex_to_bytes("300b30090603551d1e04023000")
+let u12=fx_hex_to_bytes("301230100603551d1e04093007a0053003820161")
 assert x509_extensions(u12,0,u12.len())==ok(())
-let u13=fx_hex_to_bytes("300d300b0603551d1e04043000dead")
+let u13=fx_hex_to_bytes("301430120603551d1e040b3007a0053003820161dead")
 assert x509_extensions(u13,0,u13.len()).is_err()
-let u14=fx_hex_to_bytes("300e300c0603551d1e0101ff04023000")
+let u14=fx_hex_to_bytes("301530130603551d1e0101ff04093007a0053003820161")
 assert x509_extensions(u14,0,u14.len())==err("x509:critical")
+}
+test"the three parsers read the same certificates and refuse the same ones"{
+for(what,h)in[("control","3081d43081c0a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("leap day","3081d43081c0a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3238303232393233353935395a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("named bits","3081d33081bfa003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3123010300e0603551d0f0101ff040403020106300a06082a8648ce3d0403020303000102"),("unique id","3081d83081c4a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d030107034200040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040481020780a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("dns","3081d93081c5a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a318301630140603551d11040d300b8209486f73742e74657374300a06082a8648ce3d0403020303000102"),("constraint","3081d83081c4a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a317301530130603551d1e040c300aa0083006820474657374300a06082a8648ce3d0403020303000102"),("printable","3081e13081cda003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a3019311730150603550403130e412d31202728292b2c2e2f3a3d3f3059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102")]{
+assert parse_x509(fx_hex_to_bytes(h)).is_ok(),what
+}
+for(what,h)in[("month 13","3081d43081c0a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235313330313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("31 February","3081d43081c0a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303233313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("29 February 2025","3081d43081c0a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303232393030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("hour 25","3081d43081c0a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313235303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("minute 60","3081d43081c0a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030363030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("second 60","3081d43081c0a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303036305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("version 1 written out","3081bf3081aba003020100020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404300a06082a8648ce3d0403020303000102"),("critical FALSE written out","3081d13081bda003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a310300e300c06032a030401010004020500300a06082a8648ce3d0403020303000102"),("cA FALSE written out","3081d13081bda003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a310300e300c0603551d1304053003010100300a06082a8648ce3d0403020303000102"),("minimum 0 written out","3081db3081c7a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a31a301830160603551d1e040f300da00b3009820474657374800100300a06082a8648ce3d0403020303000102"),("keyUsage zero byte","3081d43081c0a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d0f0101ff04050303008600300a06082a8648ce3d0403020303000102"),("keyUsage zero bit","3081d33081bfa003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3123010300e0603551d0f0101ff040403020086300a06082a8648ce3d0403020303000102"),("unique id padding","3081d83081c4a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404810207ffa3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("BOOLEAN in a name","3081d53081c1a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300d310b30090603550403010201023059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("NUL in a name","3081d63081c2a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300e310c300a06035504030c036100623059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("bad UTF-8","3081d53081c1a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300d310b300906035504030c02fffe3059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("bad PrintableString","3081d43081c0a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504031301403059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("constructed string","3081d63081c2a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300e310c300a06035504032c030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("empty signature","3081d23081c0a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d040302030100"),("empty key","308192307fa003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783018301306072a8648ce3d020106082a8648ce3d030107030100a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020303000102"),("Kelvin sign in a dNSName","3081d83081c4a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a317301530130603551d11040c300a8208e284aa2e74657374300a06082a8648ce3d0403020303000102"),("underscore in a dNSName","3081d83081c4a003020102020101300a06082a8648ce3d040302300c310a300806035504030c0178301e170d3235303130313030303030305a170d3335303130313030303030305a300c310a300806035504030c01783059301306072a8648ce3d020106082a8648ce3d0301070342000404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404a317301530130603551d11040c300a8208615f622e74657374300a06082a8648ce3d0403020303000102")]{
+assert parse_x509(fx_hex_to_bytes(h)).is_err(),what
+}
 }
