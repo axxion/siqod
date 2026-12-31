@@ -237,6 +237,78 @@ TAdt(_,a)=>a.any(has_bound(_))
 _=>false
 }
 }
+// Whether a type lists one of the effect parameters `eps` on a function it holds or gives back (not on one it takes).
+fn names_effect(t:types.Ty,eps:List[Str])->Bool{
+match t{
+TFn(_,r,effs)=>effs.any(|x|eps.contains(x))or names_effect(r,eps)
+TTuple(a)=>a.any(|x|names_effect(x,eps))
+TBuiltin(_,a)=>a.any(|x|names_effect(x,eps))
+TAdt(_,a)=>a.any(|x|names_effect(x,eps))
+_=>false
+}
+}
+fn tail_of(b:ast.Block)->Opt[ast.Expr]{
+if b.stmts.is_empty(){
+return none
+}
+match b.stmts[b.stmts.len()-1].kind{
+ExprStmt(y)=>some(y)
+_=>none
+}
+}
+// The values that the `break`s of the loop `x` give it: not those of a loop or a closure inside it.
+fn break_values(x:ast.Expr)->List[ast.Expr]{
+let all=ast.walk(x,[])
+let inner=all.filter(|y|match y.kind{
+Loop(_)=>y.span.lo!=x.span.lo
+While{..}=>true
+For{..}=>true
+Closure{..}=>true
+_=>false
+})
+var out:List[ast.Expr]=[]
+for y in all{
+match y.kind{
+Break(v)=>{
+match v{
+some(z)=>{
+if not inner.any(|l|l.span.lo<=y.span.lo and y.span.hi<=l.span.hi){
+out.push(z)
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+out
+}
+// The values that the `return`s of a closure's body give: not those of a closure inside it.
+fn return_values(body:ast.Expr)->List[ast.Expr]{
+let all=ast.walk(body,[])
+let inner=all.filter(|y|match y.kind{
+Closure{..}=>true
+_=>false
+})
+var out:List[ast.Expr]=[]
+for y in all{
+match y.kind{
+Return(v)=>{
+match v{
+some(z)=>{
+if not inner.any(|l|l.span.lo<=y.span.lo and y.span.hi<=l.span.hi){
+out.push(z)
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+out
+}
 // A bound that `want` states and `src`, the type of a value that goes there, does not.
 // Function parameters are contravariant: `want`'s parameter must satisfy any bound `src`'s parameter requires.
 fn lacks(src:types.Ty,want:types.Ty)->Opt[Str]{
@@ -1735,14 +1807,12 @@ fn walk_args(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],sig:Opt[tyct
 var at=0
 for a in args{
 var want:List[Str]=[]
-var through=false
 match sig{
 some(s)=>{
 if at<s.params.len(){
 match s.params[at].ty{
 TFn(_,_,effs)=>{
 want=bounds_of(effs)
-through=poly and effs.any(|x|s.effect_params.contains(x))
 }
 _=>{}
 }
@@ -1772,8 +1842,15 @@ self.flow_into(a.expr,pty)
 }
 none=>{}
 }
-if through{
-self.poly_arg(a.expr)
+if poly{
+match sig{
+some(s)=>{
+if at<s.params.len(){
+self.charge(a.expr,s.params[at].ty,s.effect_params)
+}
+}
+none=>{}
+}
 }
 at+=1
 }
@@ -1784,7 +1861,12 @@ at+=1
 fn poly_arg(mut self,x:ast.Expr){
 match x.kind{
 Closure{body,..}=>{
+// (a `return` in it leaves the closure, not this function)
+let outer=self.ret_want
+self.ret_want=none
 self.expr(body)
+self.ret_want=outer
+self.closure_exits(x)
 return
 }
 Ident(n)=>{
@@ -1858,6 +1940,11 @@ _=>{}
 // value (a tuple, a list, a struct, a variant, the arms of an `if` or a `match`) is followed to what goes into it; any other value
 // must say the bounds in its own type.
 fn flow_into(mut self,x:ast.Expr,want0:types.Ty){
+// What goes into a place typed with an effect parameter of this function is run by whoever runs that place.
+if not self.epar.is_empty(){
+let mine=self.epar
+self.charge(x,want0,mine)
+}
 let src_has=match self.ty_of(x){
 some(st)=>has_bound(st)
 none=>false
@@ -1866,37 +1953,21 @@ if not has_bound(want0)and not src_has{
 return
 }
 let want=types.unmut(want0)
-match x.kind{
-If{then,else_,..}=>{
-self.flow_tail(then,want)
-match else_{
-some(y)=>self.flow_into(y,want)
+match self.parts(x,want){
+some(inner)=>{
+for p in inner{
+self.flow_into(p.0,p.1)
+}
+return
+}
 none=>{}
 }
-return
-}
-Match{arms,..}=>{
-for a in arms{
-self.flow_into(a.body,want)
-}
-return
-}
-BlockExpr(b)=>{
-self.flow_tail(b,want)
-return
-}
-Unsafe(b)=>{
-self.flow_tail(b,want)
-return
-}
-Return(_)=>return
-Break(_)=>return
-Continue=>return
+match x.kind{
 Closure{body,..}=>{
 match want{
 TFn(ps,r,effs)=>{
 self.flow(x,bounds_of(effs))
-self.flow_into(body,r)
+self.closure_result(body,r)
 match self.ty_of(x){
 some(TFn(src_ps,_,_))=>{
 match lacks_any(ps,src_ps){
@@ -1915,30 +1986,6 @@ return
 _=>{}
 }
 }
-TupleLit(es)=>{
-match want{
-TTuple(ts)=>{
-for i in 0..min(es.len(),ts.len()){
-self.flow_into(es[i],ts[i])
-}
-return
-}
-_=>{}
-}
-}
-ListLit(es)=>{
-match want{
-TBuiltin(_,a)=>{
-if a.len()==1{
-for y in es{
-self.flow_into(y,a[0])
-}
-return
-}
-}
-_=>{}
-}
-}
 StructLit{ty,fields}=>{
 match want{
 TAdt(id,a)=>{
@@ -1952,23 +1999,6 @@ self.flow_field(f,types.subst(fd.ty,d.generics,a))
 }
 }
 return
-}
-_=>{}
-}
-}
-Call{callee,args}=>{
-match want{
-TAdt(id,a)=>{
-let d=self.cx.adts[id]
-match self.variant_of(d,callee){
-some(v)=>{
-for i in 0..min(args.len(),v.fields.len()){
-self.flow_into(args[i].expr,types.subst(v.fields[i].ty,d.generics,a))
-}
-return
-}
-none=>{}
-}
 }
 _=>{}
 }
@@ -2004,13 +2034,237 @@ _=>{}
 _=>self.require(x,want)
 }
 }
-fn flow_tail(mut self,b:ast.Block,want:types.Ty){
-if b.stmts.is_empty(){
+// What the value `x` is built from, each with the type it has in the type `want`; `none` when `x` is not followed.
+fn parts(self,x:ast.Expr,want:types.Ty)->Opt[List[(ast.Expr,types.Ty)]]{
+var out:List[(ast.Expr,types.Ty)]=[]
+var tails:List[ast.Block]=[]
+match x.kind{
+If{then,else_,..}=>{
+tails.push(then)
+match else_{
+some(y)=>out.push((y,want))
+none=>{}
+}
+}
+Match{arms,..}=>{
+for a in arms{
+out.push((a.body,want))
+}
+}
+BlockExpr(b)=>tails.push(b)
+Unsafe(b)=>tails.push(b)
+With{body,..}=>tails.push(body)
+Comptime(y)=>out.push((y,want))
+Loop(_)=>{
+for y in break_values(x){
+out.push((y,want))
+}
+}
+Return(_)=>{}
+Break(_)=>{}
+Continue=>{}
+TupleLit(es)=>{
+match want{
+TTuple(ts)=>{
+for i in 0..min(es.len(),ts.len()){
+out.push((es[i],ts[i]))
+}
+}
+_=>return none
+}
+}
+ListLit(es)=>{
+match want{
+TBuiltin(_,a)=>{
+if a.len()!=1{
+return none
+}
+for y in es{
+out.push((y,a[0]))
+}
+}
+_=>return none
+}
+}
+Call{callee,args}=>{
+match want{
+TAdt(id,a)=>{
+let d=self.cx.adts[id]
+match self.variant_of(d,callee){
+some(v)=>{
+for i in 0..min(args.len(),v.fields.len()){
+out.push((args[i].expr,types.subst(v.fields[i].ty,d.generics,a)))
+}
+}
+none=>return none
+}
+}
+_=>return none
+}
+}
+_=>return none
+}
+for b in tails{
+match tail_of(b){
+some(y)=>out.push((y,want))
+none=>{}
+}
+}
+some(out)
+}
+// The values a closure gives: its body's and those of its `return`s.
+fn closure_result(mut self,body:ast.Expr,want:types.Ty){
+self.flow_into(body,want)
+for y in return_values(body){
+self.flow_into(y,want)
+}
+}
+// The same for the result type the closure itself has.
+fn closure_exits(mut self,x:ast.Expr){
+match x.kind{
+Closure{body,..}=>{
+match self.ty_of(x){
+some(t)=>{
+match types.unmut(t){
+TFn(_,r,_)=>{
+if has_bound(r)or names_effect(r,self.epar){
+self.closure_result(body,r)
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+// A value that goes where the type `want` lists an effect parameter of `eps` (7.9d), in a function, a tuple, a list, a struct, an enum
+// or a result: each such function is one this function has run, so it is charged here.
+fn charge(mut self,x:ast.Expr,want0:types.Ty,eps:List[Str]){
+if not names_effect(want0,eps){
 return
 }
-match b.stmts[b.stmts.len()-1].kind{
-ExprStmt(y)=>self.flow_into(y,want)
+if not self.flowed.insert("e:{x.span.lo}:{x.span.hi}:{eps.join(",")}"){
+return
+}
+let want=types.unmut(want0)
+match self.parts(x,want){
+some(inner)=>{
+for p in inner{
+self.charge(p.0,p.1,eps)
+}
+return
+}
+none=>{}
+}
+match x.kind{
+Closure{body,..}=>{
+match want{
+TFn(_,r,effs)=>{
+if effs.any(|y|eps.contains(y)){
+self.poly_arg(x)
+}
+for y in return_values(body){
+self.charge(y,r,eps)
+}
+self.charge(body,r,eps)
+return
+}
 _=>{}
+}
+}
+StructLit{ty,fields}=>{
+match want{
+TAdt(id,a)=>{
+let d=self.cx.adts[id]
+let defs=self.fields_of(d,ty)
+for f in fields{
+for fd in defs{
+if fd.name==f.name.name{
+let t=types.subst(fd.ty,d.generics,a)
+match f.value{
+some(v)=>self.charge(v,t,eps)
+none=>{
+match self.uses.get(f.name.span.lo){
+some(Local(at))=>{
+match self.local_type_at(self.rlocals[at].lo){
+some(have)=>self.charge_type(f.name.span,have,t,eps)
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+}
+}
+}
+return
+}
+_=>{}
+}
+}
+Ident(_)=>{
+// (a variant that holds nothing, `none`)
+match want{
+TAdt(id,_)=>{
+match self.variant_of(self.cx.adts[id],x){
+some(v)=>{
+if v.fields.is_empty(){
+return
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+match want{
+TFn(_,r,effs)=>{
+if effs.any(|y|eps.contains(y)){
+self.poly_arg(x)
+}
+match self.ty_of(x){
+some(t)=>{
+match types.unmut(t){
+TFn(_,have,_)=>self.charge_type(x.span,have,r,eps)
+_=>{}
+}
+}
+none=>{}
+}
+}
+_=>{
+match self.ty_of(x){
+some(have)=>self.charge_type(x.span,have,want,eps)
+none=>{}
+}
+}
+}
+}
+// A value that is not built here: its own type says what each function in it does.
+fn charge_type(mut self,span:ast.Span,have:types.Ty,want:types.Ty,eps:List[Str]){
+match(types.unmut(have),types.unmut(want)){
+(TFn(_,r1,effs),TFn(_,r2,listed))=>{
+if listed.any(|y|eps.contains(y))and not effs.any(|y|self.epar.contains(y)){
+self.sig_call(span,"this function value",effs)
+}
+self.charge_type(span,r1,r2,eps)
+}
+(TTuple(a),TTuple(b))=>self.charge_types(span,a,b,eps)
+(TBuiltin(_,a),TBuiltin(_,b))=>self.charge_types(span,a,b,eps)
+(TAdt(_,a),TAdt(_,b))=>self.charge_types(span,a,b,eps)
+_=>{}
+}
+}
+fn charge_types(mut self,span:ast.Span,have:List[types.Ty],want:List[types.Ty],eps:List[Str]){
+for i in 0..min(have.len(),want.len()){
+self.charge_type(span,have[i],want[i],eps)
 }
 }
 fn require(mut self,x:ast.Expr,want:types.Ty){
@@ -2279,7 +2533,10 @@ _=>{}
 }
 match inner.kind{
 Ident(_)=>{}
-_=>self.expr(inner)
+_=>{
+self.expr(inner)
+self.consumed(inner)
+}
 }
 }
 StrLit(parts)=>{
@@ -2411,12 +2668,16 @@ none=>{}
 }
 Field{base,..}=>{
 self.expr(base)
+self.consumed(base)
 // A method written without `()` that the checker made a call.
 if self.prop_calls.contains(typeck.key(e.span.lo,e.span.hi)){
 self.call(e,e,[])
 }
 }
-TupleField{base,..}=>self.expr(base)
+TupleField{base,..}=>{
+self.expr(base)
+self.consumed(base)
+}
 Binary{op,lhs,rhs}=>{
 self.expr(lhs)
 self.expr(rhs)
@@ -2434,6 +2695,7 @@ none=>{}
 }
 Index{base,args}=>{
 self.expr(base)
+self.consumed(base)
 self.exprs(args)
 self.index_site(e,base,args,false)
 }
@@ -2454,6 +2716,7 @@ none=>{}
 }
 Match{scrutinee,arms}=>{
 self.expr(scrutinee)
+self.consumed(scrutinee)
 for a in arms{
 self.rest_copies(a.pat)
 match a.guard{
@@ -2466,6 +2729,7 @@ self.expr(a.body)
 For{pat,iter,body}=>{
 self.rest_copies(pat)
 self.expr(iter)
+self.consumed(iter)
 self.loop_source(iter)
 let before=self.proofs.len()
 self.loop_proof(pat,iter)
@@ -2532,6 +2796,32 @@ none=>{}
 }
 }
 _=>{}
+}
+match e.kind{
+Closure{..}=>self.closure_exits(e)
+_=>{}
+}
+}
+// A value that is used at its own type (called, matched, looped over, taken apart): that type may be the one of a single value it was built
+// or chosen from, so a call through it runs what each of them runs. (A value that goes to a place is judged there, `flow_into`.)
+fn consumed(mut self,x:ast.Expr){
+let t=match self.ty_of(x){
+some(t)=>t
+none=>return
+}
+var names=self.epar
+if has_bound(t){
+names=names+bound_names()
+}
+if not names_effect(t,names){
+return
+}
+let followed=match x.kind{
+StructLit{..}=>true
+_=>self.parts(x,types.unmut(t)).is_some()
+}
+if followed{
+self.charge(x,t,names)
 }
 }
 // What a `for` goes over: a range, a list, an array or a buffer is walked in place; anything else calls its iterator.
@@ -2711,7 +3001,12 @@ match r.decl.body{
 some(b)=>{
 w.block(b)
 match w.ret_want{
-some(t)=>w.flow_tail(b,t)
+some(t)=>{
+match tail_of(b){
+some(y)=>w.flow_into(y,t)
+none=>{}
+}
+}
 none=>{}
 }
 }
