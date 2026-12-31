@@ -40,7 +40,7 @@ sign_prehash(sk, msg, ctx, ph, rnd)  sign_prehash_hedged(sk, msg, ctx, ph)  veri
 Prehash: Sha256 Sha384 Sha512 Sha3x224 Sha3x256 Sha3x384 Sha3x512 Shake128 Shake256   name() from_name(s) oid_last() digest(m)
 sign_internal(sk, mp, rnd)  verify_internal(pk, mp, sig)  sign_mu(sk, mu, rnd)  verify_mu(pk, mu, sig)   the standard's internal functions, for protocols that build M' or mu
 check_pk(pk)->Res[Param, Err]  check_sk(sk)->Res[Param, Err]  param_for_pk(pk) param_for_sk(sk)->Opt[Param]
-KeyPair { pk, sk }   (no Show and no Eq: a key is not printed or compared by accident)
+KeyPair { pk, sk }   (Show writes <redacted> for the secrets; no Eq; the fields are plain Bytes: do not print them)
 Err: SeedLength PkLength SkLength SkRange SigLength CtxLength MuLength Rounds        (Show, Eq, text())
 ntt inv_ntt mul_ntt reduce power2round decompose make_hint use_hint rej_ntt_poly rej_bounded_poly sample_challenge expand_mask_for   the algorithms of FIPS 204, for tests
 ```
