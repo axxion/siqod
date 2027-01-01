@@ -16,6 +16,7 @@ Fixed since 0.1.0:
 - `png.decode` refuses `PLTE` and `tRNS` chunks where the PNG specification allows none, or of a wrong length.
 - An `@arena` size that is not 0 or a literal of at least 65536 is an error (`E0207`); it was ignored.
 - `7//2` is an error (`E0115`): `//` starts a comment, so it silently gave 7. A comment after a value needs a space before it. `(a + b) // 2` and `f(n // 2)` warn (`W0032`).
+- One error with a fix for `->!fs`, `!io+fs`, `!fs:args`, `x as Float`, `xor`, `shl`, `shr`, `mod`, `div`, `List.new()`, `std.io.lines()`, `[]: List[Str]`, `f(name: x)` and a `{` on a line of its own.
 
 ## 0.1.0 (preview)
 

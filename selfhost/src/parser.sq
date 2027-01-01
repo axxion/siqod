@@ -57,6 +57,7 @@ pub fn max_depth()->Int{
 }
 // What a loop adds to the depth beyond what its block adds: about 100 loops inside each other are the limit.
 const LOOP_STEPS=12
+const TYPED_VALUE="a value carries no type: the type stands after the name, `let xs: List[Str] = []`, or in the signature that takes the value"
 fn is_upper(s:Str)->Bool{
 s.byte_len()>0 and s.byte_at(0)>=65 and s.byte_at(0)<=90
 }
@@ -298,6 +299,9 @@ if self.at(k){
 ok(self.bump())
 }else{
 let found=self.describe()
+if k=="LBrace"and self.brace_on_next_line(){
+return ok(self.bump())
+}
 if k=="LBrace"{
 // What precedes: the block belongs to the `if`, `for`, `fn` ... on the line before, whose line ends with that token.
 var b=self.pos-1
@@ -327,6 +331,24 @@ return err("")
 self.error_here("E0100","expected `{lexer.kind_text(k)}`, found {found}")
 err("")
 }
+}
+// `if x` and the `{` on a line of its own (Allman style): one error, and the block is read as if the brace stood at the end of the line.
+fn brace_on_next_line(mut self)->Bool{
+if not self.at("Newline")or self.pos==0 or not self.at_after_nl("LBrace"){
+return false
+}
+let before=self.toks[self.pos-1]
+self.skip_nl()
+let n=self.diags.len()
+self.error_here("E0100","the `\{` stands at the end of the line before, not on a line of its own")
+if self.diags.len()>n{
+var d=self.diags[n]
+d.fix(before.hi,before.hi," \{")
+d.fix(self.lo(),self.hi(),"")
+d.note("a line end ends a statement, so the block opens on the line of its `if`, `for`, `while`, `match`, `struct` ..: `{self.src.byte_slice(before.lo,before.hi)} \{`")
+self.diags.set(n,d)
+}
+true
 }
 // Whether an `if` or `while` is on this line before the current token.
 fn in_condition(self)->Bool{
@@ -543,7 +565,13 @@ if self.arrow_lambda(){
 return err("")
 }
 let found=self.describe()
+let n=self.diags.len()
 self.error_here("E0102","expected end of line, found {found}")
+if self.at("Colon")and self.diags.len()>n{
+var d=self.diags[n]
+d.note(TYPED_VALUE)
+self.diags.set(n,d)
+}
 err("")
 }
 // `x => x + 1` and `(x, y) => x + y` (JavaScript, C#, Scala): the closure of Siqod is `|x| x + 1`. At the `=>`; the patch when the
@@ -1239,9 +1267,56 @@ break
 self.expect("RParen")?
 ok((ps,variadic))
 }
-fn effects(mut self)->Res[List[ast.Ident],Str]{
+// `-> !fs`: there is no type between the arrow and the effects. `unit`: what the patch leaves (a function needs no arrow, a function type does).
+fn arrow_before_effect(mut self,unit:Bool)->Bool{
+if not self.at("Bang")or not(self.kind_at(1)=="Ident"or self.kind_at(1)=="Unsafe"){
+return false
+}
+let arrow=self.toks[self.pos-1]
+let effect=self.toks[self.pos+1]
+let name=self.src.byte_slice(effect.lo,effect.hi)
+let n=self.diags.len()
+self.error("E0108",arrow.lo,effect.hi,if unit{"`->` needs a type before the effects: `-> () !{name}`"}else{"a function that returns nothing has no `->`: the effects stand right after the parameters, `() !{name}`"})
+if self.diags.len()>n{
+var d=self.diags[n]
+if unit{
+d.fix(arrow.hi,self.lo()," () ")
+}else{
+d.fix(arrow.lo,self.lo()," ")
+}
+d.note("the result type comes first and the effects after it: `fn f() -> Int !fs !net`")
+self.diags.set(n,d)
+}
+true
+}
+// `!io+fs`, `!io, fs`, `!io|fs`: every effect has its own `!`. One error for each sign, and the next effect is read.
+fn effect_sign(mut self,comma:Bool)->Bool{
+let sign=self.toks[self.pos]
+if not(sign.kind=="Plus"or sign.kind=="Pipe"or sign.kind=="Amp"or(comma and sign.kind=="Comma")){
+return false
+}
+let next=if self.kind_at(1)=="Bang"{2}else{1}
+if not(self.kind_at(next)=="Ident"or self.kind_at(next)=="Unsafe"){
+return false
+}
+let n=self.diags.len()
+self.error_here("E0100","effects are not joined with `{self.src.byte_slice(sign.lo,sign.hi)}`: each one has its own `!`, as in `!fs !net`")
+if self.diags.len()>n{
+var d=self.diags[n]
+d.fix(sign.lo,self.toks[self.pos+next].lo," !")
+d.note("the effects follow the result type: `fn f() -> Int !fs !net` (`siq topic errors` has the effects of common calls)")
+self.diags.set(n,d)
+}
+let _sign=self.bump()
+if self.at("Bang"){
+let _bang=self.bump()
+}
+true
+}
+// `comma`: a `,` after an effect cannot belong to anything else (the signature of a function, not a function type in a list).
+fn effects(mut self,comma:Bool)->Res[List[ast.Ident],Str]{
 var es:List[ast.Ident]=[]
-while self.eat("Bang"){
+while self.eat("Bang")or(not es.is_empty()and self.effect_sign(comma)){
 // `unsafe` is a keyword but also an effect name.
 if self.at("Unsafe"){
 let sp=self.bump()
@@ -1254,6 +1329,21 @@ if id.name=="env"and self.at("Colon")and self.kind_at(1)=="Ident"and self.toks[s
 let _colon=self.bump()
 let sp=self.bump()
 es.push(ast.ident("env:args",tk.lo,sp.1))
+}else if self.at("Colon")and self.kind_at(1)=="Ident"and self.lo()==tk.hi and self.toks[self.pos+1].lo==self.hi(){
+// `!fs:args`, `!fs:read`: the one effect with a part is `env:args`.
+let part=self.toks[self.pos+1]
+let args=part.text=="args"
+let n=self.diags.len()
+self.error("E0100",tk.lo,part.hi,"there is no effect `{id.name}:{part.text}`: the only one with a part is `env:args`")
+if self.diags.len()>n{
+var d=self.diags[n]
+d.guess_fix(tk.lo,part.hi,if args{"env:args"}else{id.name})
+d.note(if args{"`env.args()` and `args()` perform `!env:args`"}else{"`!{id.name}` covers everything `{id.name}` can do; which files or hosts are meant is not part of an effect"})
+self.diags.set(n,d)
+}
+let _colon=self.bump()
+let _part=self.bump()
+es.push(if args{ast.ident("env:args",tk.lo,part.hi)}else{id})
 }else{
 es.push(id)
 }
@@ -1269,10 +1359,10 @@ let generics=self.generics()?
 let pv=self.params_variadic()?
 let params=pv.0
 var ret:Opt[ast.Type]=none
-if self.eat("Arrow"){
+if self.eat("Arrow")and not self.arrow_before_effect(false){
 ret=some(self.ty()?)
 }
-let effects=self.effects()?
+let effects=self.effects(true)?
 var wheres:List[ast.Expr]=[]
 // `where V >= W, V <= 64` (8.7): a contextual word, a name everywhere else.
 if self.at_where_word(){
@@ -1640,8 +1730,9 @@ self.error_here("E0111","function type needs a return type: `|A| -> R` (use `-> 
 return err("")
 }
 let _arrow=self.bump()
-let ret=self.ty()?
-let effects=self.effects()?
+let alo=self.lo()
+let ret=if self.arrow_before_effect(true){ast.ty(ast.TypeKind.Unit,alo,alo)}else{self.ty()?}
+let effects=self.effects(false)?
 kind=ast.TypeKind.Fn{params:params,ret:ret,effects:effects}
 }else if k=="Dyn"{
 let _kw=self.bump()
@@ -1799,6 +1890,31 @@ d.fix(rhi,rhi,")")
 self.diags.push(d)
 some(ast.StmtKind.Assign{op:ast.AssignOp.Set,place:ast.expr(ast.ExprKind.TupleLit(lhs),llo,lhi),value:ast.expr(ast.ExprKind.TupleLit(rhs),rlo,rhi)})
 }
+// `let xs = []: List[Str]`: the type belongs to the name. Read as `let xs: List[Str] = []`, which the patch writes.
+fn type_after_value(mut self,name:ast.Ident,init:ast.Expr)->Opt[ast.Type]{
+let k=self.kind_at(1)
+if not self.at("Colon")or not(k=="Ident"or k=="LParen"or k=="Pipe"){
+return none
+}
+let colon=self.bump()
+let n=self.diags.len()
+let ty=match self.ty(){
+ok(t)=>t
+err(_)=>return none
+}
+if self.diags.len()>n{
+return some(ty)
+}
+let shown=self.src.byte_slice(ty.span.lo,ty.span.hi)
+self.error("E0100",colon.0,ty.span.hi,"the type stands after the name, not after the value: `{name.name}: {shown} = ...`")
+if self.diags.len()>n{
+var d=self.diags[n]
+d.fix(name.span.hi,name.span.hi,": {shown}")
+d.fix(init.span.hi,ty.span.hi,"")
+self.diags.set(n,d)
+}
+some(ty)
+}
 fn stmt(mut self)->Res[ast.Stmt,Str]{
 let lo=self.lo()
 let k=self.kind()
@@ -1854,6 +1970,12 @@ ty=some(self.ty()?)
 }
 self.expect_init("let",tylo,ty.is_some())?
 let init=self.expr()
+if ty.is_none(){
+match pat.kind{
+Bind(id)=>ty=self.type_after_value(id,init)
+_=>{}
+}
+}
 kind=ast.StmtKind.Let{pat:pat,ty:ty,init:init}
 }else if k=="Var"{
 let _kw=self.bump()
@@ -1866,6 +1988,9 @@ ty=some(self.ty()?)
 }
 self.expect_init("var",tylo,ty.is_some())?
 let init=self.expr()
+if ty.is_none(){
+ty=self.type_after_value(name,init)
+}
 kind=ast.StmtKind.Var{name:name,ty:ty,init:init}
 }else if k=="Defer"{
 let _kw=self.bump()
@@ -1962,6 +2087,90 @@ return true
 }
 self.src.byte_slice(self.toks[self.pos+1].hi,self.toks[self.pos+2].lo).contains("\n")
 }
+// `x as Float` (Rust): a conversion is a method, `x.to[Float]()`. It binds as tight as there, so `a + b as Float` converts `b`.
+fn as_cast(mut self,e:ast.Expr)->Bool{
+if self.kind_at(1)!="Ident"{
+return false
+}
+let kw=self.bump()
+let n=self.diags.len()
+let ty=match self.ty(){
+ok(t)=>t
+err(_)=>return false
+}
+if self.diags.len()>n{
+return true
+}
+let shown=self.src.byte_slice(ty.span.lo,ty.span.hi)
+let to=match builtins.foreign_type(shown){
+some(t)=>t
+none=>shown
+}
+let wide=to=="Float"or to=="F64"
+let number=wide or["Int","I8","I16","I32","I64","U8","U16","U32","U64","F32"].contains(to)
+self.error("E0100",kw.0,ty.span.hi,if number{"`as` does not convert: write `.to[{to}]()`"}else{"`as` does not convert a value: it names an import (`use std.fs as files`)"})
+if self.diags.len()==n{
+return true
+}
+var d=self.diags[n]
+if number{
+let whole=match e.kind{
+Unary{..}=>true
+Binary{..}=>true
+_=>false
+}
+if whole{
+d.fix(e.span.lo,e.span.lo,"(")
+}
+d.fix(e.span.hi,ty.span.hi,"{if whole{")"}else{""}}.to[{to}]()")
+// A cast of another language wraps what does not fit: only to `Float` is the conversion the same for every value.
+if not wide{
+d.guess=true
+}
+d.note("`.to[T]()` panics on a value that does not fit, where a cast would wrap")
+}else{
+d.note("`.to[T]()` converts between numbers; a value becomes a text with `\"\{x}\"`, and a text a number with `s.int()` or `s.float()` (an `Opt`)")
+}
+self.diags.set(n,d)
+true
+}
+// The binary operator at the current token. `xor`, `shl`, `shr`, `mod` and `div` (Kotlin, Pascal) are read as the signs they stand for, with one error.
+fn binary_operator(mut self,lhs:ast.Expr)->Opt[(ast.BinOp,Int)]{
+if not self.at("Ident")or lhs.span.hi<=lhs.span.lo{
+return binop(self.kind())
+}
+let word=self.toks[self.pos].text
+let sign=match word{
+"xor"=>("Caret","^")
+"shl"=>("Shl","<<")
+"shr"=>("Shr",">>")
+"mod"=>("Percent","%")
+"div"=>("Slash","/")
+_=>return none
+}
+let next=self.kind_at(1)
+if not(next=="Ident"or next=="Int"or next=="Float"or next=="LParen"or next=="SelfValue"or next=="Minus"or next=="Tilde"or next=="True"or next=="False"or next=="Not"){
+return none
+}
+let n=self.diags.len()
+self.error_here("E0100","`{word}` is no operator: write `{sign.1}`")
+if self.diags.len()>n{
+var d=self.diags[n]
+if word=="xor"{
+// (of two `Bool` it is `!=`)
+d.guess_fix(self.lo(),self.hi(),sign.1)
+d.note("`^` takes two integers; of two `Bool` the same is `a != b`")
+}else{
+d.fix(self.lo(),self.hi(),sign.1)
+}
+d.note("the bit operators are `& | ^ ~ << >>`, the remainder is `%` (its sign is that of the left side); the words `and`, `or`, `not` are for `Bool`")
+self.diags.set(n,d)
+}
+var t=self.toks[self.pos]
+t.kind=sign.0
+self.toks.set(self.pos,t)
+binop(sign.0)
+}
 fn binary_at(mut self,min:Int)->ast.Expr{
 let lo=self.lo()
 var lhs=ast.expr(ast.ExprKind.Unit,lo,lo)
@@ -1971,9 +2180,10 @@ let e=self.binary(4)
 lhs=self.mk(ast.ExprKind.Unary{op:ast.UnOp.Not,expr:e},lo)
 }else{
 lhs=self.unary()
+while self.at("As")and self.as_cast(lhs){}
 }
 while true{
-match binop(self.kind()){
+match self.binary_operator(lhs){
 some(found)=>{
 let op=found.0
 let prec=found.1
@@ -2234,6 +2444,35 @@ value=some(self.expr())
 }
 ok(ast.FieldInit{name:name,value:value})
 }
+// `f([]: List[Int])`: the type is read and dropped. After a name (`f(width: 3)`) it is an argument by name, which there is not.
+fn typed_argument(mut self,e:ast.Expr){
+let named=match e.kind{
+Ident(_)=>true
+_=>false
+}
+let colon=self.bump()
+let n=self.diags.len()
+if named{
+let value=self.expr()
+self.error("E0100",colon.0,colon.1,"arguments have no names: they stand in the order of the parameters")
+if self.diags.len()>n and self.diags[n].lo==colon.0{
+var d=self.diags[n]
+d.guess_fix(e.span.lo,value.span.lo,"")
+self.diags.set(n,d)
+}
+return
+}
+let ty=self.ty()
+if ty.is_err()or self.diags.len()>n{
+return
+}
+self.error("E0100",colon.0,self.prev_hi(),"a value carries no type here: the parameter says it")
+if self.diags.len()>n{
+var d=self.diags[n]
+d.fix(e.span.hi,self.prev_hi(),"")
+self.diags.set(n,d)
+}
+}
 fn call_args(mut self)->List[ast.Arg]{
 var args:List[ast.Arg]=[]
 var bare:List[ast.Ident]=[]
@@ -2264,6 +2503,9 @@ params.push(ast.ClosureParam{name:n,ty:none,mode:ast.ParamMode.Borrow})
 e=ast.expr(ast.ExprKind.Closure{params:params,ret:none,body:e},at,at)
 }
 args.push(ast.Arg{mode:mode,expr:e})
+if self.at("Colon"){
+self.typed_argument(e)
+}
 if self.at("FatArrow")and self.arrow_lambda(){
 // the body is read so that the one error stands alone
 let _body=self.expr()
