@@ -368,10 +368,23 @@ fn a_top_level_statement_may_start_with_a_literal() {
 #[test]
 fn an_arena_size_that_would_be_ignored_is_refused() {
     let main = |attr: &str| format!("const N=100000\n{attr}\nfn main() {{\n    print(N)\n}}\n");
-    for bad in ["@arena(-1)", "@arena(8192)", "@arena(65535)", "@arena(N)", "@arena(65536, 1)", "@arena"] {
+    for bad in ["@arena(-1)", "@arena(8192)", "@arena(65535)", "@arena(N)", "@arena(65536, 1)", "@arena", "@arena(9223372036854775808)", "@arena(18446744073709551615)"] {
         assert_eq!(common::codes(&main(bad)), ["E0207"], "{bad}");
     }
     for good in ["@arena(0)", "@arena(65536)", "@arena(1048576)"] {
         assert_eq!(common::codes(&main(good)), [] as [&str; 0], "{good}");
+    }
+}
+
+/// `s[i]` and slices of a text with characters of one to four bytes: the same in the interpreter, which finds the byte of a character by itself, as
+/// natively; past the end both trap.
+#[test]
+fn indexing_a_text_by_characters() {
+    let src = "fn main() {\n    let s = \"a\u{e9}\u{20ac}\u{1f600}\".repeat(9)\n    var t = 0\n    for i in 0..s.len() {\n        t = t * 31 % 1000003 + s[i].to[Int]()\n    }\n    print(\"{s.len()} {t} {s[35]}\")\n    for (a, b) in [(0, 0), (1, 4), (17, 36), (36, 36)] {\n        print(s[a..b])\n    }\n    print(s[33..])\n    print(s[36..].len())\n}\n";
+    let out = same("text-by-characters", src);
+    assert!(out.starts_with("36 "), "{out}");
+    for bad in ["s[3]", "s[-1]", "s[0..4]", "s[2..1]", "s[4..]"] {
+        let src = format!("fn main() {{\n    let s = \"a\u{e9}\u{20ac}\"\n    let k = arg(0).len()\n    print(k)\n    print({bad})\n}}\n");
+        assert!(common::interp(&src).is_err(), "{bad}");
     }
 }
