@@ -11,6 +11,7 @@ The first public preview. The language, the library and the tools can still chan
 - A temporary receiver of a changing method (`make().items[0].bump()`) is evaluated once.
 - `ps[i].hit(mut ps[j])` is refused (`E0452`): the two indexes may be equal. Indexes through a receiver are evaluated once.
 - Some certificates that are not strict DER are now refused.
+- The HTTP servers check requests more strictly (request line, `Host` and `:authority`, chunk sizes, HTTP/2 pseudo-header values); a handler sees exactly one `host` over HTTP/2.
 
 ### Language
 

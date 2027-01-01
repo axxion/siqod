@@ -308,7 +308,215 @@ fn response_trailers() -> List[Str] !net !async {
     })
 }
 
+// The request rules, in both directions: what is refused and what is still taken.
+fn head_of(line: Str, host: Str) -> Str {
+    "{line}\r\nHost: {host}\r\n\r\n"
+}
+
+fn chunked_of(size: Str) -> Str {
+    "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nhi\r\n0\r\n\r\n"
+}
+
+// The status line of the answer of a server to one chunked request (`read_request` takes no chunked body).
+fn chunk_rules() -> Str !net !async {
+    let s = match http.listen("127.0.0.1", 0) {
+        ok(s) => s
+        err(e) => return "listen {e.text()}"
+    }
+    let port = s.port()
+    task.scope(|sc| {
+        let _served = sc.spawn(|| s.serve(|req| http.reply(200, "{req.body.len()}")).text())
+        var wrong: List[Str] = []
+        let refused = [" 2", "2 ", "\t2", "  2;x", "2 x", "", ";x", "+2", "0x2"]
+        let accepted = ["2", "02;x=1", "2 ;x", "2\t; x = \"y z\""]
+        for size in refused {
+            if h1_status(port, chunked_of(size)) != "400" {
+                wrong.push("taken: `{size}`")
+            }
+        }
+        for size in accepted {
+            if h1_status(port, chunked_of(size)) != "200" {
+                wrong.push("refused: `{size}`")
+            }
+        }
+        s.shutdown(100)
+        "chunk sizes: {refused.len()} refused, {accepted.len()} accepted, {wrong.len()} wrong{wrong.join("; ")}"
+    })
+}
+
+fn h1_status(port: Int, request: Str) -> Str !net {
+    let c = match net.connect("127.0.0.1", port) {
+        ok(c) => c.with_timeout(3000)
+        err(_) => return "connect"
+    }
+    let _a = c.write(request)
+    let out = match c.read_bytes() {
+        ok(b) => if b.len() >= 12 { b[9..12].text().unwrap_or("?") } else { "closed" }
+        err(_) => "nothing"
+    }
+    c.close()
+    out
+}
+
+fn h1_rules() -> List[Str] !net !async {
+    var refused = [
+        head_of("GET /a\u{0}b HTTP/1.1", "x"), head_of("G\u{0}T /a HTTP/1.1", "x"), head_of("GET\u{1} /a HTTP/1.1", "x"),
+        head_of("GET /a\u{7f} HTTP/1.1", "x"), head_of("GET /a\tb HTTP/1.1", "x"), head_of("G(T /a HTTP/1.1", "x"),
+        "GET /a HTTP/1.0\r\nHost: a\r\nHost: a\r\n\r\n", head_of("GET /a HTTP/1.0", "a@b"),
+        head_of("GET http://a/ HTTP/1.1", ""), head_of("OPTIONS * HTTP/1.1", ""), head_of("GET urn://a/b HTTP/1.1", "")
+    ]
+    for host in ["x:80:90", "x:abc", "x:", "x:65536", "x:000080", ":80", "[::1", "::1", "[]", "[::1]x", "x[::1]", "[1::2::3]", "[1:2:3:4:5:6:7]", "[::1.2.3.256]", "[gg::]", "%", "%4", "%zz", ".", "..", "a..b", ".a", "-", "a.-", "a,b", "a b", "a/b", ""] {
+        refused.push(head_of("GET /a HTTP/1.1", host))
+    }
+    var accepted = [
+        head_of("OPTIONS * HTTP/1.1", "x"), head_of("M-SEARCH /a?b=%20 HTTP/1.1", "x"), head_of("GET urn:x HTTP/1.1", ""),
+        "GET /a HTTP/1.0\r\n\r\n"
+    ]
+    for host in ["x", "a_b.example", "_srv.example", "xn--bcher-kva.example", "example.com.", "%41.example", "a-.example", "127.0.0.1:1", "999.1.1.1", "example.com:65535", "example.com:00080", "[::1]", "[::1]:8080", "[::]", "[1:2:3:4:5:6:7:8]", "[::ffff:192.0.2.1]", "[fe80::1%25eth0]", "[v1.a:b]"] {
+        accepted.push(head_of("GET /a HTTP/1.1", host))
+    }
+    var out: List[Str] = []
+    var wrong = 0
+    for head in refused {
+        if not taken(head).starts_with("err ") {
+            wrong += 1
+            out.push("taken: {head.replace("\r\n", " | ")}")
+        }
+    }
+    for head in accepted {
+        if not taken(head).starts_with("ok ") {
+            wrong += 1
+            out.push("refused: {head.replace("\r\n", " | ")}")
+        }
+    }
+    out.push("h1 rules: {refused.len()} refused, {accepted.len()} accepted, {wrong} wrong")
+    out
+}
+
+fn literal(name: Str, value: Str) -> List[Int] {
+    var out = [0, name.byte_len()]
+    for b in name.to_bytes() {
+        out.push(b)
+    }
+    out.push(value.byte_len())
+    for b in value.to_bytes() {
+        out.push(b)
+    }
+    out
+}
+
+// One request of one stream: `reset`, or the body of the answer.
+fn h2_say(port: Int, fields: List[(Str, Str)]) -> Str !net {
+    let c = match net.connect("127.0.0.1", port) {
+        ok(c) => c.with_timeout(3000)
+        err(_) => return "connect"
+    }
+    var block: List[Int] = []
+    for f in fields {
+        block.extend(literal(f.0, f.1))
+    }
+    let _a = c.write_bytes(h2.preface().plus(frame(4, 0, 0, [])).plus(frame(1, 5, 1, block)))
+    var got = Bytes.of([])
+    var out = "nothing"
+    while out == "nothing" {
+        match c.read_bytes() {
+            ok(b) => {
+                if b.is_empty() {
+                    break
+                }
+                got = got.plus(b)
+            }
+            err(_) => break
+        }
+        var i = 0
+        while i + 9 <= got.len() {
+            let n = got[i] * 65536 + got[i + 1] * 256 + got[i + 2]
+            if i + 9 + n > got.len() {
+                break
+            }
+            if got[i + 8] == 1 and got[i + 3] == 3 {
+                out = "reset"
+            }
+            if got[i + 8] == 1 and got[i + 3] == 0 and n > 0 {
+                out = got[i + 9..i + 9 + n].text().unwrap_or("?")
+            }
+            i += 9 + n
+        }
+    }
+    c.close()
+    out
+}
+
+fn request_of(method: Str, scheme: Str, path: Str, more: List[(Str, Str)]) -> List[(Str, Str)] {
+    var f = [(":method", method), (":scheme", scheme), (":path", path)]
+    f.extend(more)
+    f
+}
+
+fn get_with(more: List[(Str, Str)]) -> List[(Str, Str)] {
+    request_of("GET", "http", "/a", more)
+}
+
+fn h2_rules() -> List[Str] !net !async {
+    let s = match http.listen("127.0.0.1", 0) {
+        ok(s) => s
+        err(e) => return ["listen {e.text()}"]
+    }
+    let server = s.h2()
+    let port = server.port()
+    let a = (":authority", "a.example")
+    task.scope(|sc| {
+        let _served = sc.spawn(|| server.serve(|req| {
+            let hosts = req.headers.filter(|h| h.0 == "host").map(|h| h.1)
+            http.reply(200, "{hosts.len()} {hosts.join(",")}")
+        }).text())
+        var refused = [
+            get_with([a, ("host", "b.example")]), get_with([a, ("host", "a.example:81")]), get_with([a, ("host", "a.example:443")]),
+            get_with([("host", "a.example"), ("host", "a.example")]), get_with([]), get_with([(":authority", "a/b")]),
+            get_with([(":authority", "")]), get_with([("host", "x:80:90")]), get_with([a, ("host", "")]), get_with([(":authority", "u@a")]),
+            request_of("GET POST", "http", "/a", [a]), request_of("GET\tX", "http", "/a", [a]), request_of("", "http", "/a", [a]),
+            request_of("GET", "http", "/a b", [a]), request_of("GET", "http", "/a\tb", [a]), request_of("GET", "http", "a", [a]),
+            request_of("GET", "http", "*", [a]), request_of("GET", "", "/a", [a]), request_of("GET", "1x", "/a", [a]),
+            request_of("CONNECT", "http", "/a", [(":authority", "a.example:443")]),
+            [(":method", "CONNECT"), a], [(":method", "CONNECT"), (":authority", "[::1]")], [(":method", "CONNECT"), ("host", "a.example:443")]
+        ]
+        let accepted = [
+            (get_with([a]), "1 a.example"), (get_with([("host", "h.example")]), "1 h.example"),
+            (get_with([(":authority", "A.Example:80"), ("host", "a.example")]), "1 A.Example:80"),
+            (request_of("GET", "https", "/a", [a, ("host", "a.example:443")]), "1 a.example"),
+            (request_of("OPTIONS", "http", "*", [a]), "1 a.example"), (get_with([(":authority", "[::1]:8080")]), "1 [::1]:8080"),
+            ([(":method", "CONNECT"), (":authority", "a.example:443")], "1 a.example:443")
+        ]
+        var out: List[Str] = []
+        var wrong = 0
+        for fields in refused {
+            let said = h2_say(port, fields)
+            if said != "reset" {
+                wrong += 1
+                out.push("not reset: {fields} {said}")
+            }
+        }
+        for (fields, body) in accepted {
+            let said = h2_say(port, fields)
+            if said != body {
+                wrong += 1
+                out.push("not taken: {fields} {said}")
+            }
+        }
+        out.push("h2 rules: {refused.len()} refused, {accepted.len()} accepted, {wrong} wrong")
+        server.shutdown(100)
+        out
+    })
+}
+
 fn main() !net !async !stdio {
+    for line in h1_rules() {
+        print(line)
+    }
+    print(chunk_rules())
+    for line in h2_rules() {
+        print(line)
+    }
     for line in response_trailers() {
         print(line)
     }
