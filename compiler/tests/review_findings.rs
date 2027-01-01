@@ -46,6 +46,11 @@ fn a_type_held_twice_at_every_level_is_walked_once() {
         assert_eq!(o.status == 0, ok, "{body}{}{}", o.stdout, o.stderr);
         assert!(start.elapsed().as_secs() < 60, "{body}: {:?}", start.elapsed());
     }
+    let dir = common::program("t.sq", &format!("{types}fn f(x: S30) {{ print(x) }}\n"));
+    let start = Instant::now();
+    let o = common::siq_in(&dir, &["build", "t.sq"]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }
 
 #[test]
@@ -56,6 +61,14 @@ fn fix_does_not_change_the_signature_of_a_function_unasked() {
     assert_eq!(std::fs::read_to_string(dir.join("t.sq")).unwrap().replace("\r\n", "\n"), src, "{}{}", o.stdout, o.stderr);
     let j = common::siq_in(&dir, &["check", "--json", "t.sq"]);
     assert!(j.stdout.contains("\"safe\":false") && j.stdout.contains("\"applicability\":\"guess\""), "{}", j.stdout);
+    // A method of a trait is one signature too; a private function is repaired with its calls, as before.
+    let dir = common::program("t.sq", "trait T{\nfn f(self,n:Int){\nn+=1\nprint(n)\n}\n}\nfn main(){}\n");
+    let o = common::siq_in(&dir, &["check", "--json", "t.sq"]);
+    assert!(o.stdout.contains("\"safe\":false"), "{}", o.stdout);
+    let dir = common::program("t.sq", "fn bump(n:Int){\nn+=1\nprint(n)\n}\nvar x=1\nbump(x)\n");
+    let o = common::siq_in(&dir, &["fix", "t.sq"]);
+    let text = std::fs::read_to_string(dir.join("t.sq")).unwrap();
+    assert!(text.contains("fn bump(mut n:Int)") && text.contains("bump(mut x)"), "{text}{}{}", o.stdout, o.stderr);
 }
 
 #[test]
