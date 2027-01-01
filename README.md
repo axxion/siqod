@@ -47,9 +47,9 @@ Not done, or not claimed: a public package registry (today a registry is a direc
 
 ### Verified on
 
-**Supported in this preview: Windows x86-64 and Linux x86-64.** The test suite runs programs on these two, and the CI workflow (started by hand) builds the compiler and runs a part of the suite on both.
+**Supported in this preview: Windows x86-64 and Linux x86-64.** The test suite runs programs on these two. There are no automated CI runs for this preview.
 
-**Experimental: everything else.** The CI workflow does not cover these, and the suite skips their run tests on a machine that lacks the hardware, the device or the emulator. The author has run programs on them by hand:
+**Experimental: everything else.** The suite skips their run tests on a machine that lacks the hardware, the device or the emulator. The author has run programs on them by hand:
 
 - **macOS on Apple Silicon**, and the iOS simulator on it.
 - **Windows on ARM64** (`windows-arm64`) and **Linux arm64** (`linux-arm64`, under WSL2), on an ARM64 laptop.

@@ -2,7 +2,7 @@
 
 ## 0.1.0 (preview)
 
-The first public preview. The language, the library and the tools can still change. Read the [known limits](docs/limits.md).
+The first public preview. The language, the library and the tools can still change. Read the [known limits](docs/limits.md) and the [known issues](docs/limits.md#known-issues).
 
 ### Behaviour changes since earlier source builds
 

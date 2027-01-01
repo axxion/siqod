@@ -11,3 +11,30 @@
 - **No public package registry.** A registry is a directory that you publish into and add from.
 - **Unsigned binaries.** Windows or macOS may warn before running them. Compare the SHA-256 of a download with the one published with the release.
 - **`net.fake` UDP is not macOS.** It does not mirror macOS in the size limit of a datagram (9216 bytes by default there), in sends to port 0, `0.0.0.0` or across IPv4 and IPv6, in binding `127.0.0.2`, or in which datagrams a full queue keeps.
+
+## Known issues
+
+Open defects of 0.1.0 that did not hold back the preview.
+
+Compiler and language:
+
+- A top-level statement that starts with a literal, `[`, `-` or `not` is refused (`E0101`). Workaround: put it in `fn main`.
+- A native x86-64 build refuses a call of a closure value with more than 5 integer or 8 float arguments (`E0481`), though `siq run` accepts it. Workaround: pass a struct, or call a plain `fn`.
+- In the interpreter, `--opt=all,tail` can let deep self-recursion finish that would otherwise stop with a stack overflow, and `--opt=all` can lose the source position of a trap. Workaround: keep the default options.
+- `@arena` on `main` ignores a size below 65536 or a negative one without a diagnostic. Workaround: give at least 65536.
+
+Running programs:
+
+- The interpreter walks the text for each `s[i]`, so indexing a long text in a loop is much slower than in a native build. Workaround: build natively.
+- When the interpreter runs out of memory, the trace shows the compiler's own source positions, not only the program's.
+- `--target wasm`: a runtime may refuse an exit status of 126 or more. Workaround: keep it below 126.
+- A stack overflow on `freestanding-riscv64` prints a longer message than the other targets.
+- `std.png` accepts some files that the PNG specification forbids (a `PLTE` or `tRNS` chunk where none may be, or one of the wrong length). Workaround: do not use `png.decode` as a format validator.
+
+Tools:
+
+- `siq check` ignores `--max`, `--offset` and `--max-chars` in its default output. Workaround: use `--brief` or `--json`.
+- `siq check --brief` can print a multi-line fix over several lines. Workaround: read `--json`.
+- `E0430` on a `match` with no arms points at line 1, column 1, and a hole of its fix can show an internal type name such as `?4`.
+- `siq bind` skips the first declaration of a header that starts with a UTF-8 byte order mark. Workaround: save the header without it.
+- `siq help` does not list the `--root` and `--token` options of `siq mcp` (see [For agents](../README.md#for-agents)).

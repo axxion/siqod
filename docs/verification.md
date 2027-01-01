@@ -39,7 +39,7 @@ python compiler/tests/tools/opt_oracle.py --siq PATH --quick      # the oracle, 
 python compiler/tests/tools/opt_oracle.py --siq PATH magic        # the oracle, full division check (about 5 minutes)
 python compiler/tests/tools/opt_mutants.py --seed SEED --work DIR # the mutants (about a minute of build each)
 cargo test --release --test opt_drawn               # the drawn programs natively (about 20 s; SIQ_DRAWN_SEED and SIQ_DRAWN_COUNT for others)
-cargo test --release --test opt_exh                 # the same and the float builtins, in CI (about 35 s)
+cargo test --release --test opt_exh                 # the same and the float builtins (about 35 s)
 cargo test --release --test opt_exh -- --ignored    # the full division check (about 5 minutes; the limit of a test is 10)
 ```
 
