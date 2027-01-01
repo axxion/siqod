@@ -9,6 +9,7 @@ Top-level statements are the body of `main` (then no `fn main`); items may come 
 - A file is a module. `main` needs no `pub` or effect list. `siq run f.sq -- args`, `siq build f.sq` (wasm, devices: `siq topic targets`).
 - In scope: `print(x)` (any `Show`), `dbg(x)` (trace, gives `x`; `siq topic dbg`), `args()`, `arg(i)` (`""` if absent), `min(a,b)`, `max`, `abs(n)`, `gcd`, `pow(n,e)`; locals may reuse these names. Modules need no `use` (`fs.read_text(p)`); where one does, `E0200` adds it. Packages: `siq topic packages`.
 - A newline ends a statement; a line continues after an operator, `,`, `=`, `->` or `=>`, or before a `.`. No indentation or blank lines, a space only where two tokens would merge (`a+b==c`, `}else{`).
+- A comment runs from `//` to the end of the line (a space before it), `///` before an item documents it; no block comments. `//` never divides: `7//2` is E0115, write `7/2`.
 
 ## Names
 
@@ -26,7 +27,8 @@ Not usable as names: `fn let var const type struct enum trait impl pub use as if
 - No implicit conversions: `x.to[Float]()` (floats truncate; a value that does not fit panics). `2.0`, not `2`, for a float. Overflow, division by zero and bad indexes panic; `/` and `%` truncate (`-7%3` is `-1`; `div_euclid`, `rem_euclid` round down); `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap.
 - `a+b` joins two `Str` or two lists, `s*n` and `n*xs` repeat, `a**n` is the power (`-2**2` is `-4`; `siq topic errors`).
 - Strings interpolate: `"total: {a+b}"`; `\{` is a literal brace (`"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`. Escapes `\n \r \t \0 \\ \" \'`; `"\\n"` is a backslash and an `n`.
-- `let` binds; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`; indexes run once, then the right side).
+- `let` binds; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`; indexes run once, then the right side). A plain `let x=..` that its own function changes (`x+=1`, `x.push(y)`, `f(mut x)`) is a `var`, no error; a parameter needs `mut`, a `for`, `match` or `let (a,b)` name cannot change.
+- Values copy: `let o=xs[0]` then `o.n=1` changes `o` alone, `m.get(k).unwrap().push(x)` nothing (W0024); write `xs[0].n=1`, `m[k].push(x)`.
 - Tuple assignment changes several places at once: `(a,b)=(b,a+b)`, `(xs[i],xs[j])=(xs[j],xs[i])`.
 - `var xs=[]`, `Map.new()`, `Set.new()` take their types from later use.
 
