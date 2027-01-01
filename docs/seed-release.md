@@ -4,14 +4,14 @@ A fresh clone builds the compiler from a **seed**: the executable of an older Si
 
 ## What is pinned today
 
-The newest release is `seed-2027-01-01-8615541`: stage 3 of the commit `86155417c098ee118ed65d6bc9d6ac4a2bbba26e`, one file for each system. `bootstrap/seeds.sha256` is the authority; the table is checked against it by `the_chain_manifest_agrees_with_the_pins_and_the_history` (`compiler/tests/repro.rs`).
+The newest release is `seed-2027-01-01-8615541`: stage 3 of the commit `86155417c098ee118ed65d6bc9d6ac4a2bbba26e`. It holds one file for each system except macOS, whose file is recorded but not yet attached. `bootstrap/seeds.sha256` is the authority; the table is checked against it by `the_chain_manifest_agrees_with_the_pins_and_the_history` (`compiler/tests/repro.rs`).
 
 | System | File | SHA-256 |
 |---|---|---|
 | Windows x86-64 | `siq-windows-x64.exe` | `f9463df7151566656ca70019d0d7c430743db28bb74d97ab8d9977ea26cef3ae` |
 | Linux x86-64 | `siq-linux-x64` | `1e64738c4fea08810f74a9ea4586b525afd81138c1808dd0e5b1449f23c9dd1b` |
 | Linux AArch64 | `siq-linux-arm64` | `d7b24cdc31b6b1d2a2f952fbdd68b761131e22c7df29205c710b82d88747d373` |
-| macOS Apple Silicon | `siq-macos-arm64` | `fb6fce21d0b66ed4513200bb2c17eb203fa9bff9ab19ac8422c4453740a3d3d2` (attached to the release, cross-built, not pinned in `seeds.sha256` until it has run on a Mac) |
+| macOS Apple Silicon | `siq-macos-arm64` | `fb6fce21d0b66ed4513200bb2c17eb203fa9bff9ab19ac8422c4453740a3d3d2` (cross-built and not yet run on a Mac: not attached to the release and not pinned in `seeds.sha256` until it has) |
 
 `bootstrap/chain.sha256` holds the same hashes for every earlier release and for the commits in between that the chain needs (bridges), one line per commit and file, with the commit each is stage 3 of.
 
