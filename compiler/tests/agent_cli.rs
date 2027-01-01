@@ -97,6 +97,13 @@ fn check_brief_ends_with_the_count_left_out() {
     assert_eq!(got[5], "... 55 more (offset 5)");
     let rest = common::siq_in(&dir, &["check", "--brief", "--max", "100", "--offset", "5", "t.sq"]);
     assert_eq!(rest.stderr.lines().collect::<Vec<_>>(), lines[5..].to_vec());
+    // An offset at or past the end leaves no finding to show: the count line says so, and the exit status stays that of the errors.
+    for past in ["60", "61", "1000"] {
+        let end = common::siq_in(&dir, &["check", "--brief", "--offset", past, "t.sq"]);
+        assert_eq!((end.stderr.lines().collect::<Vec<_>>(), end.status), (vec!["... 0 more (offset 60)"], 1), "--offset {past}");
+        let chars = common::siq_in(&dir, &["check", "--brief", "--max-chars", "1", "--offset", past, "t.sq"]);
+        assert_eq!(chars.stderr, end.stderr, "--offset {past}");
+    }
     // A limit that is not reached changes nothing, byte for byte.
     let roomy = common::siq_in(&dir, &["check", "--brief", "--max", "1000", "--max-chars", "1000000", "t.sq"]);
     assert_eq!(roomy.stderr, plain.stderr);
