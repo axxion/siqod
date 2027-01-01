@@ -186,3 +186,20 @@ fn a_failing_contract_says_both_sides() {
         assert_eq!(err.trim_end(), want, "{flags:?}");
     }
 }
+
+/// The interpreter with its inliner on names a call that was inlined, with its line, as the run without the inliner does
+/// and as a native build does: one inlined call, two nested ones and a function of the library.
+#[test]
+fn the_interpreter_keeps_the_frames_of_inlined_calls() {
+    let src = "fn last(xs: List[Int], i: Int) -> Int {\n    xs[i]\n}\nfn middle(xs: List[Int], i: Int) -> Int {\n    last(xs, i) + 1\n}\nfn main() {\n    let which = arg(0)\n    let o: Opt[Int] = none\n    if which == \"index\" {\n        print(middle([1], which.len()))\n    } else {\n        print(o.unwrap())\n    }\n}\n";
+    for which in ["index", "unwrap"] {
+        let dir = common::program("inl.sq", src);
+        let plain = common::siq_in(&dir, &["run", "--no-opt", "inl.sq", "--", which]);
+        let inlined = common::siq_in(&dir, &["run", "--opt=all", "inl.sq", "--", which]);
+        assert_eq!((plain.status, inlined.status), (101, 101), "{}{}", plain.stderr, inlined.stderr);
+        assert!(frames(&plain.stderr).len() >= 2, "{}", plain.stderr);
+        assert_eq!(frames(&inlined.stderr), frames(&plain.stderr), "{which}\n{}", inlined.stderr);
+        assert_eq!(message(&inlined.stderr), message(&plain.stderr), "{which}");
+        same_trace(&format!("inlined_{which}"), src, &[which], BOTH);
+    }
+}
