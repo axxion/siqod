@@ -18,18 +18,13 @@ Open defects of 0.1.0 that did not hold back the preview.
 
 Compiler and language:
 
-- A top-level statement that starts with a literal, `[`, `-` or `not` is refused (`E0101`). Workaround: put it in `fn main`.
 - A native x86-64 build refuses a call of a closure value with more than 5 integer or 8 float arguments (`E0481`), though `siq run` accepts it. Workaround: pass a struct, or call a plain `fn`.
-- In the interpreter, `--opt=all,tail` can let deep self-recursion finish that would otherwise stop with a stack overflow, and `--opt=all` can lose the source position of a trap. Workaround: keep the default options.
-- `@arena` on `main` ignores a size below 65536 or a negative one without a diagnostic (`@arena(0)` on `uefi-x86_64` is meant, and works). Workaround: give at least 65536.
 
 Running programs:
 
 - The interpreter walks the text for each `s[i]`, so indexing a long text in a loop is much slower than in a native build. Workaround: build natively.
 - When the interpreter runs out of memory, the trace shows the compiler's own source positions, not only the program's.
 - `--target wasm`: a runtime may refuse an exit status of 126 or more. Workaround: keep it below 126.
-- A stack overflow on `freestanding-riscv64` prints a longer message than `docs/semantics.md` describes.
-- `std.png` accepts some files that the PNG specification forbids (a `PLTE` or `tRNS` chunk where none may be, or a `tRNS` of the wrong length). Workaround: do not use `png.decode` as a format validator.
 
 Tools:
 

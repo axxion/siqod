@@ -1,6 +1,6 @@
 # Topic: stack
 
-The stack of the x86-64 images without an operating system (`freestanding`, `x86_64-none`, `uefi-x86_64`). No page under it faults, so the compiler checks it: every function that calls something compares its frame with a **limit**, one word of the image, and traps with `stack overflow: recursion too deep for the stack of the image` (`... for the firmware's stack` under UEFI), the trace and status 101, before it writes below. A large frame is compared before it is taken. (`freestanding-riscv64` has a guard region, `freestanding-riscv32` the same check.)
+The stack of the x86-64 images without an operating system (`freestanding`, `x86_64-none`, `uefi-x86_64`). No page under it faults, so the compiler checks it: every function that calls something compares its frame with a **limit**, one word of the image, and traps with `stack overflow: recursion too deep for the stack of the image` (`... for the firmware's stack` under UEFI), the trace and status 101, before it writes below. A large frame is compared before it is taken. (`freestanding-riscv32` has the same check; `freestanding-riscv64` has a guard region and traps with the same words.)
 
 | target | the stack | its size |
 |---|---|---|
