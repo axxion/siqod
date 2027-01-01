@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Fixed since 0.1.0:
+
+- `siq check` honours `--max`, `--offset` and `--max-chars` in its default output too.
+- `siq check --brief` writes a line break inside a fix as `\n`, so that each finding is one line.
+- `E0430` on a `match` with no arms points at the `match`, and the types of the holes of a fix are the resolved ones.
+- `siq bind` reads a header that starts with a UTF-8 byte order mark.
+- `siq help` lists the `--root` and `--token` options of `siq mcp`.
+- One request for more memory than there is (a long `repeat` or padding, a large `Buf`) under `siq run` is `out of memory` with the program's own trace.
 - A top-level statement may start with a number, a text, a character, `true`, `false`, `[`, `-` or `not`.
 - `siq run` indexes and slices a long text by characters far faster.
 - The interpreter's trace keeps the frames of inlined calls (`--opt=all`).
