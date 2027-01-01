@@ -299,6 +299,21 @@ const HELLO: &str = "use std.io\npub fn main() !io {\n    io.print(\"hello from 
 /// and an APK Signature Scheme v2 block whose content digest is the archive's and whose signer's key is the one of
 /// its certificate; the same program gives the same bytes. Where the SDK's build tools are, `apksigner verify`
 /// accepts it and `aapt` reads the package, the activity and the native code.
+/// A debug key file whose number is no P-256 private key (0, or the order of the curve or more) is an error of the build, not a panic.
+#[test]
+fn a_debug_key_out_of_range_is_an_error() {
+    let dir = common::program("hello.sq", HELLO);
+    let key = dir.join("debug-key");
+    for digits in ["0".repeat(64), "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551".to_string(), "f".repeat(64)] {
+        std::fs::write(&key, digits).unwrap();
+        let args = ["build", "hello.sq", "--target", "android", "-o", "image.out"];
+        let o = Command::new(common::siq()).current_dir(&dir).args(args).env("SIQ_ANDROID_KEY", &key).output().unwrap();
+        let stderr = common::text(&o.stderr);
+        assert!(!o.status.success() && stderr.contains("does not hold a debug key (0, or not below the order of P-256)"), "{stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn apks_are_signed_zip_archives() {
     let apk = build("hello.sq", HELLO, "android", &[]).unwrap().unwrap();
