@@ -1,4 +1,4 @@
-"""Tests of the pure parts of versus.py against a recorded sample: python3 bench/versus/tests/test_versus.py"""
+"""Tests of the pure parts of versus.py against a sample with made-up figures: python3 bench/versus/tests/test_versus.py"""
 import importlib.util
 import json
 import os

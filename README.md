@@ -13,7 +13,7 @@ Details and the reason for each rule are in [docs/design.md](docs/design.md). Th
 - **Memory safety without a garbage collector or lifetimes.** Mutable value semantics; the compiler inserts reference counting and removes much of it (borrowed parameters, copy-on-write, in-place update at count 1). This is about safe code: `unsafe` code and calls into C are outside it.
 - **Deterministic.** The same sources, flags and compiler are meant to give the same bytes on every host (an Android APK also depends on its signing key). The interpreter, native executables and wasm are tested against each other. Floating-point operations use fixed in-tree algorithms (no system libm, no multiply-add fused unless the program asks for it), so that results do not depend on the target.
 - **Diagnostics are patches.** Every error has a stable code, an exact span and, where possible, a fix that can be applied mechanically (`siq fix`).
-- **Capabilities.** Packages declare the effects they may use; a dependency that the checker sees reaching for more fails the build. This is a check at compile time, not a sandbox ([known limits](docs/limits.md)).
+- **Capabilities.** A package grants each dependency the effects it may use; a dependency that the checker sees reaching for more fails the build. The root package's own effects are not checked against its `[caps]`. This is a check at compile time, not a sandbox ([known limits](docs/limits.md)).
 
 A non-exhaustive `match`, as reported by `siq check --json` (abridged):
 

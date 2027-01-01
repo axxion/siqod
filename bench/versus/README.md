@@ -61,4 +61,4 @@ type, printer and parser (std-only Rust has no JSON).
 ## Test
 
 `python3 bench/versus/tests/test_versus.py` checks the table parser, the output comparison, the statistics and the Markdown writer
-against a recorded sample (`tests/sample_run.json`, `tests/sample_table.md`).
+against a sample run whose figures are made up, not measured (`tests/sample_run.json`, `tests/sample_table.md`).
