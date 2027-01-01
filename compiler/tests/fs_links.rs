@@ -146,6 +146,16 @@ fn is_link_tells_a_link_from_what_it_points_to() {
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
 }
 
+/// `siq topic files`: in a memory file system a leading `/` stays, as on a disk: `/a` and `a` are two names, and `//a` is `/a`.
+#[test]
+fn a_memory_name_keeps_its_leading_slash() {
+    let sheet = std::fs::read_to_string(common::root().join("spec/topics/files.md")).unwrap();
+    assert!(sheet.contains("a leading `/` stays: `/a` is not `a`"));
+    let src = "use std.fs\n\npub fn main() !fs !stdio {\n    with fs = fs.memory().file(\"a.txt\", \"rel\").file(\"/b.txt\", \"top\") {\n        for p in [\"a.txt\", \"/a.txt\", \"//a.txt\", \"b.txt\", \"/b.txt\", \"//b.txt\", \"./a.txt\", \".//a.txt\"] {\n            print(\"{p} {fs.read_text(p).unwrap_or(\"-\")}\")\n        }\n    }\n}\n";
+    let want = "a.txt rel\n/a.txt -\n//a.txt -\nb.txt -\n/b.txt top\n//b.txt top\n./a.txt rel\n.//a.txt rel\n";
+    assert_eq!(common::interp(src).unwrap(), want);
+}
+
 #[test]
 fn a_memory_file_system_has_no_links() {
     let mem = "use std.fs\nuse std.io\n\npub fn main() !fs !io {\n    with fs = fs.memory().file(\"a.txt\", \"x\") {\n        for p in [\"a.txt\", \"b.txt\"] {\n            match fs.is_link(p) {\n                ok(l) => io.print(\"{p} {l}\")\n                err(fs.Err.NotFound(_)) => io.print(\"{p} missing\")\n                err(_) => io.print(\"{p} error\")\n            }\n        }\n    }\n}\n";
