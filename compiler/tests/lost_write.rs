@@ -110,8 +110,8 @@ fn a_copy_of_an_element_that_is_meant_is_quiet() {
         // The result of the changing method is what is wanted.
         "    var os = [make()]\n    print(os.get(0).unwrap().xs.pop().unwrap_or(0))",
         "    let last = make().xs.pop()\n    print(last.unwrap_or(0))",
-        // A slice and a list made by a call are no elements.
-        "    var ns = [3, 1, 2]\n    let part = ns[0..2].to_list()\n    part.push(1)\n    print(ns.len())",
+        // A part of a list is no element.
+        "    var ns = [3, 1, 2]\n    var part = ns[0..2]\n    part.push(1)\n    print(ns.len())",
     ] {
         assert_eq!(w0024(body), 0, "{body}");
     }
