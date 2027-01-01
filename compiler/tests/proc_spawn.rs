@@ -145,3 +145,55 @@ fn siq_run_builds_a_program_that_spawns() {
     let o = common::siq_in_env(&dir, &["run", "t.sq"], "SIQ_RUN_INTERPRETER", std::ffi::OsStr::new("1"));
     assert!(o.status == 0 && o.stdout.starts_with("err: starting a program needs a native build"), "{}{}", o.stdout, o.stderr);
 }
+
+/// A program on Windows is made inside its job. Made suspended, put into the job and then resumed it would stay suspended for ever when the
+/// program that starts it ends in between; here that program is killed at many different moments while it starts one child after another, and
+/// nothing may be left. The children have a name of their own (a copy of the program), so that only they are counted and, should the test fail, ended.
+#[cfg(windows)]
+#[test]
+fn a_killed_starter_leaves_no_child_behind() {
+    use std::time::{Duration, Instant};
+    let source = asset("../std/proc.sq");
+    for gone in ["AssignProcessToJobObject", "ResumeThread"] {
+        assert!(!source.contains(gone), "std.proc calls {gone}: a child is made outside its job again");
+    }
+    let dir = common::scratch("proc-left");
+    let src = "use std.env\nuse std.proc\nuse std.task\n\nfn main() !proc !env !stdio !async {\n    let a = env.args()\n    if a.len() == 1 and a[0] == \"nap\" {\n        task.sleep(20000)\n        return\n    }\n    if a.len() == 1 and a[0] == \"end\" {\n        return\n    }\n    loop {\n        let _o = proc.command(a[0]).args([\"end\"]).env(\"SIQ_DIE_WITH_PARENT\", \"1\").output()\n        let _t = proc.command(a[0]).args([\"nap\"]).env(\"SIQ_DIE_WITH_PARENT\", \"1\").timeout(30).output()\n    }\n}\n";
+    std::fs::write(dir.join("main.sq"), src).unwrap();
+    let exe = dir.join("main.exe");
+    let o = common::siq_in(&dir, &["build", "main.sq", "-o", exe.to_str().unwrap()]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let name = format!("siqleft{}.exe", std::process::id());
+    let child = dir.join(&name);
+    std::fs::copy(&exe, &child).unwrap();
+    let left = || {
+        let o = Command::new("tasklist").args(["/NH", "/FI", &format!("IMAGENAME eq {name}")]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.starts_with("siqleft")).count()
+    };
+    let mut seen = 0;
+    for turn in 0..40u64 {
+        let mut starter = Command::new(&exe).arg(&child).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(60 + turn * 7 % 90));
+        if turn == 0 {
+            // The program does start children: without one the test would show nothing.
+            let until = Instant::now() + Duration::from_secs(20);
+            while seen == 0 && Instant::now() < until {
+                seen = left();
+            }
+        }
+        assert!(starter.try_wait().unwrap().is_none(), "the starter ended by itself");
+        starter.kill().unwrap();
+        let _ = starter.wait();
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut rest = left();
+    while rest > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+        rest = left();
+    }
+    if rest > 0 {
+        let _ = Command::new("taskkill").args(["/F", "/IM", &name]).output();
+    }
+    assert!(seen > 0, "no child was seen");
+    assert_eq!(rest, 0, "{rest} children are left of killed programs");
+}

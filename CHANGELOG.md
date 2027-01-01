@@ -19,6 +19,7 @@ Fixed since 0.1.0:
 - `W0024` also reports a lost change to a copy of an element (`let o = xs[0]` then `o.q -= 5`, with `xs` used on) and to a value no variable holds (`m.get(k).unwrap().push(x)`).
 - One error with a fix for `->!fs`, `!io+fs`, `!fs:args`, `x as Float`, `xor`, `shl`, `shr`, `mod`, `div`, `List.new()`, `std.io.lines()`, `[]: List[Str]`, `f(name: x)` and a `{` on a line of its own.
 - The fix for a parameter that the function changes and a call gives a literal is a local copy (`var n=n`), not `mut`, which the call could not satisfy.
+- Windows: a program started with a time limit, or tied to the life of the one that starts it, is created inside its job; it stayed suspended when the starter was killed at the wrong moment.
 
 ## 0.1.0 (preview)
 

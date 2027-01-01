@@ -161,7 +161,7 @@ pi.offset(i).write(0.to[U8]())
 let s_in=prw_std_handle(4294967286.to[U32]())
 let s_out=prw_std_handle(4294967285.to[U32]())
 let s_err=prw_std_handle(4294967284.to[U32]())
-let(attrs,arr,count)=proc.win_inherit(s_in,s_out,s_err)
+let(attrs,arr,count)=proc.win_inherit(s_in,s_out,s_err,Ptr.from_addr(0))
 if count<0{
 pi.free()
 si.free()
@@ -184,7 +184,7 @@ let list:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+104.to[U64]())
 list.write(attrs)
 }
 let ok=prw_create_process(mut_buf,cmd,Ptr.from_addr(0),Ptr.from_addr(0),if count>0{1}else{0},(if count>0{524288}else{0}).to[U32](),Ptr.from_addr(0),Ptr.from_addr(0),si,pi)
-proc.win_inherit_free(attrs,arr,count)
+proc.win_inherit_free(attrs,arr)
 cmd.free()
 si.free()
 if ok==0{
@@ -1446,16 +1446,12 @@ fn prv_last_error()->U32
 fn prv_job(sa:Ptr[U8],name:Ptr[U16])->Ptr[U8]
 @symbol("SetInformationJobObject")
 fn prv_job_limits(job:Ptr[U8],class:I32,info:Ptr[U8],len:U32)->I32
-@symbol("AssignProcessToJobObject")
-fn prv_assign(job:Ptr[U8],p:Ptr[U8])->I32
 @symbol("TerminateJobObject")
 fn prv_kill_job(job:Ptr[U8],code:U32)->I32
 @symbol("QueryInformationJobObject")
 fn prv_job_query(job:Ptr[U8],class:I32,info:Ptr[U8],len:U32,got:Ptr[U32])->I32
 @symbol("TerminateProcess")
 fn prv_kill(p:Ptr[U8],code:U32)->I32
-@symbol("ResumeThread")
-fn prv_resume(h:Ptr[U8])->U32
 @symbol("GetCurrentProcessId")
 fn prv_pid()->U32
 @symbol("GetCurrentThreadId")
@@ -1813,8 +1809,10 @@ s.open=false
 // 9.292: the handles a child inherits are the ones named, and no others (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`): a socket or a file of this
 // program that is inheritable is not in the child, so a listening socket closed here is closed. `win_inherit` takes the handles of the
 // three standard streams (a null or invalid one is left out, a repeated one counts once), makes them inheritable, and returns the attribute
-// list, the array it points into and the number of handles (0: none, nothing to free; -1: the system refused).
-fn win_inherit(h0:Ptr[U8],h1:Ptr[U8],h2:Ptr[U8])->(Ptr[U8],Ptr[U8],Int){
+// list (null: there is none, nothing to free), the array it points into and the number of handles (-1: the system refused). A `job` that is
+// not null is in the list too (`PROC_THREAD_ATTRIBUTE_JOB_LIST`): the child is made inside it. A child that is made suspended, put into the
+// job and then resumed would stay suspended for ever when this program ends in between.
+fn win_inherit(h0:Ptr[U8],h1:Ptr[U8],h2:Ptr[U8],job:Ptr[U8])->(Ptr[U8],Ptr[U8],Int){
 unsafe{
 let nothing:Ptr[U8]=Ptr.from_addr(0)
 var picked:List[Int]=[]
@@ -1829,10 +1827,15 @@ handles.push(h)
 }
 }
 let n=handles.len()
-if n==0{
+let in_job=not job.is_null()
+if n==0 and not in_job{
 return(nothing,nothing,0)
 }
-let arr:Ptr[U8]=Ptr.alloc(8*n)
+let parts=(if n>0{1}else{0})+(if in_job{1}else{0})
+// The handles, and after them the job.
+let arr:Ptr[U8]=Ptr.alloc(8*(n+1))
+let job_slot:Ptr[Ptr[U8]]=Ptr.from_addr(arr.addr()+(8*n).to[U64]())
+job_slot.write(job)
 for i in 0..n{
 let _set=prw_set_info(handles[i],1.to[U32](),1.to[U32]())
 let slot:Ptr[Ptr[U8]]=Ptr.from_addr(arr.addr()+(8*i).to[U64]())
@@ -1840,16 +1843,17 @@ slot.write(handles[i])
 }
 let size:Ptr[U64]=Ptr.alloc(1)
 size.write(0.to[U64]())
-let _probe=prw_attr_init(nothing,1.to[U32](),0.to[U32](),size)
+let _probe=prw_attr_init(nothing,parts.to[U32](),0.to[U32](),size)
 let attrs:Ptr[U8]=Ptr.alloc(size.read().to[Int]())
-if prw_attr_init(attrs,1.to[U32](),0.to[U32](),size)==0{
+if prw_attr_init(attrs,parts.to[U32](),0.to[U32](),size)==0{
 attrs.free()
 arr.free()
 size.free()
 return(nothing,nothing,-1)
 }
 size.free()
-if prw_attr_update(attrs,0.to[U32](),131074.to[U64](),arr,(8*n).to[U64](),nothing,nothing)==0{
+let refused=(n>0 and prw_attr_update(attrs,0.to[U32](),131074.to[U64](),arr,(8*n).to[U64](),nothing,nothing)==0)or(in_job and prw_attr_update(attrs,0.to[U32](),131085.to[U64](),Ptr.from_addr(job_slot.addr()),8.to[U64](),nothing,nothing)==0)
+if refused{
 prw_attr_delete(attrs)
 attrs.free()
 arr.free()
@@ -1858,9 +1862,9 @@ return(nothing,nothing,-1)
 (attrs,arr,n)
 }
 }
-fn win_inherit_free(attrs:Ptr[U8],arr:Ptr[U8],n:Int){
+fn win_inherit_free(attrs:Ptr[U8],arr:Ptr[U8]){
 unsafe{
-if n>0{
+if not attrs.is_null(){
 prw_attr_delete(attrs)
 attrs.free()
 arr.free()
@@ -1983,9 +1987,21 @@ si.offset(i).write(0.to[U8]())
 for i in 0..24{
 pi.offset(i).write(0.to[U8]())
 }
-let(attrs,arr,count)=proc.win_inherit(in_child,out_child,err_child)
+// In a job when there is a time limit, so that nothing it starts escapes the kill.
+let tie=proc.bound(c)
+let job=if job_wanted or tie{prv_job(Ptr.from_addr(0),Ptr.from_addr(0))}else{Ptr.from_addr(0)}
+if tie and not job.is_null(){
+// Killed when the last handle to the job is closed, which the system does for a program that ends in any way (the handle is
+// not inherited). `win_job_close` takes the limit off before it closes the handle of a program that ended by itself.
+proc.win_job_limit(job,8192)
+}
 let w32:Ptr[U32]=Ptr.from_addr(si.addr())
 w32.write(112.to[U32]())
+var in_job=not job.is_null()
+var created=0.to[I32]()
+var code=0
+loop{
+let(attrs,arr,count)=proc.win_inherit(in_child,out_child,err_child,if in_job{job}else{Ptr.from_addr(0)})
 if count>0{
 let sflags:Ptr[U32]=Ptr.from_addr(si.addr()+60.to[U64]())
 sflags.write(256.to[U32]())
@@ -1995,27 +2011,22 @@ let h_out:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+88.to[U64]())
 h_out.write(if out_child.addr()==18446744073709551615{Ptr.from_addr(0)}else{out_child})
 let h_err:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+96.to[U64]())
 h_err.write(if err_child.addr()==18446744073709551615{Ptr.from_addr(0)}else{err_child})
+}
 let list:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+104.to[U64]())
 list.write(attrs)
+let cflags=if attrs.is_null(){1024}else{525312}
+if count>=0{
+created=prw_create_process(app,cmd,Ptr.from_addr(0),Ptr.from_addr(0),if count>0{1}else{0},cflags.to[U32](),envb,dirw,si,pi)
 }
-// Created suspended into a job when there is a time limit, so that nothing it starts escapes the kill.
-let tie=proc.bound(c)
-let job=if job_wanted or tie{prv_job(Ptr.from_addr(0),Ptr.from_addr(0))}else{Ptr.from_addr(0)}
-if tie and not job.is_null(){
-// Killed when the last handle to the job is closed, which the system does for a program that ends in any way (the handle is
-// not inherited). `win_job_close` takes the limit off before it closes the handle of a program that ended by itself.
-proc.win_job_limit(job,8192)
+code=if created==0{prv_last_error().to[Int]()}else{0}
+proc.win_inherit_free(attrs,arr)
+// A system that refuses a job here (one this program is in does not allow another inside it: access denied, not supported) starts the
+// program without: a time limit then ends the program alone.
+if created!=0 or not in_job or not(count<0 or code==5 or code==50){
+break
 }
-let suspended=not job.is_null()
-var cflags=1024
-if suspended{
-cflags+=4
+in_job=false
 }
-if count>0{
-cflags+=524288
-}
-let created=if count<0{0}else{prw_create_process(app,cmd,Ptr.from_addr(0),Ptr.from_addr(0),if count>0{1}else{0},cflags.to[U32](),envb,dirw,si,pi)}
-proc.win_inherit_free(attrs,arr,count)
 si.free()
 if own_out{
 proc.win_close(out_child)
@@ -2027,7 +2038,6 @@ if own_in{
 proc.win_close(in_child)
 }
 if created==0{
-let code=prv_last_error().to[Int]()
 result=err(proc.Err.Failed("cannot start `{c.program}` (system error {code})"))
 proc.win_close(out_mine)
 proc.win_close(err_mine)
@@ -2038,11 +2048,6 @@ let hproc:Ptr[Ptr[U8]]=Ptr.from_addr(pi.addr())
 let hthread:Ptr[Ptr[U8]]=Ptr.from_addr(pi.addr()+8.to[U64]())
 let process=hproc.read()
 let thread=hthread.read()
-var in_job=false
-if suspended{
-in_job=prv_assign(job,process)!=0
-let _r=prv_resume(thread)
-}
 let id:Ptr[U32]=Ptr.from_addr(pi.addr()+16.to[U64]())
 result=ok(proc.WStarted{pid:id.read().to[Int](),process:process,thread:thread,job:job,in_job:in_job,out_mine:out_mine,err_mine:err_mine,in_mine:in_mine})
 }
