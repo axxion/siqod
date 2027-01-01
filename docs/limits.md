@@ -26,7 +26,7 @@ Compiler and language:
 Running programs:
 
 - The interpreter walks the text for each `s[i]`, so indexing a long text in a loop is much slower than in a native build. Workaround: build natively.
-- When the interpreter runs out of memory, the trace shows the compiler's own source positions, not only the program's.
+- When the interpreter runs out of memory in many small steps (not by one large `repeat`, padding or `Buf.new`), the trace shows the compiler's own source positions, not only the program's.
 - `--target wasm`: a runtime may refuse an exit status of 126 or more. Workaround: keep it below 126.
 - A stack overflow on `freestanding-riscv64` prints a longer message than `docs/semantics.md` describes.
 - `std.png` accepts some files that the PNG specification forbids (a `PLTE` or `tRNS` chunk where none may be, or a `tRNS` of the wrong length). Workaround: do not use `png.decode` as a format validator.

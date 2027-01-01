@@ -209,3 +209,23 @@ fn help_lists_the_root_and_the_token_of_mcp() {
     let o = common::siq_in(&dir, &["mcp", "--help"]);
     assert!(o.stdout.contains("[--root DIR]") && o.stdout.contains("[--token TOKEN]"), "{}{}", o.stdout, o.stderr);
 }
+
+#[test]
+fn one_request_over_the_memory_there_is_has_the_programs_trace_in_the_interpreter() {
+    for src in [
+        "print(\"a\".repeat(1000000000000).len())\n",
+        "print(\"a\".pad_left(1000000000000).len())\n",
+        "let b: Buf[U8] = Buf.new(100000000000)\nprint(b.len())\n",
+    ] {
+        let dir = common::program("t.sq", src);
+        let o = common::siq_in(&dir, &["run", "t.sq"]);
+        assert!(o.status == 101 && o.stderr.contains("out of memory") && o.stderr.contains("t.sq:1") && !o.stderr.contains("interp.sq"), "{src}{}{}", o.stdout, o.stderr);
+    }
+}
+
+#[test]
+fn a_match_on_a_type_not_known_yet_shows_no_inference_variable() {
+    let o = checked("let o = none\nmatch o {\n    some(x) => print(x)\n}\n");
+    let all = format!("{}{}", o.stdout, o.stderr);
+    assert!(all.contains("E0430") && all.contains("`Opt[_]`") && !all.contains("Opt[?"), "{all}");
+}
