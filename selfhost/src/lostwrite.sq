@@ -4,6 +4,12 @@
 // not hold the declaration, and any mention in a `defer` or in a closure the local is declared outside of keep it quiet, as does
 // a place that goes through something shared (`Ref`, `Shared`, `Ptr`, a slice ..). The warning has no patch: whether the value is
 // to be stored back or the assignment removed is not known.
+//
+// Two forms need no silence after a use, because what they change is a copy of an element that the program goes on with:
+// - a local that holds an element of something that can change (`let o=xs[0]`, `m.get(k).unwrap()`) whose change reaches nothing but a
+//   comparison (`o.q-=n` then `if o.q==0`), while the list or map is used again. A local that is passed on, stored or returned as
+//   a whole, or whose changed part is read for anything else, is a copy that was meant.
+// - a changing method of a list, map or set on a value no variable holds: `m.get(k).unwrap().push(x)`.
 use pkg.ast
 use pkg.diag
 use pkg.resolver
@@ -15,6 +21,17 @@ lo:Int
 hi:Int
 after:Int
 element:Bool
+// The first step from the local to what is written: the name of a field, its number in a tuple, `[]` for an element.
+step:Str
+// The name of the changing method (`push`), "" for an assignment.
+method:Str
+}
+// An element that a local is a copy of.
+struct Origin{
+// The local that holds the list or map, -1 for `self`.
+root:Int
+lo:Int
+hi:Int
 }
 /// The findings over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
@@ -38,7 +55,7 @@ _=>{}
 }
 }
 }
-Test(t)=>body(ck,t.body,mut found)
+Test(t)=>body(ck,t.body,false,mut found)
 _=>{}
 }
 }
@@ -46,7 +63,7 @@ found
 }
 fn function(ck:typeck.Ck,f:ast.FnDecl,mut found:List[diag.Diag]){
 match f.body{
-some(b)=>body(ck,b,mut found)
+some(b)=>body(ck,b,f.params.any(|p|p.name.name=="self"and p.mode==ast.ParamMode.Mut),mut found)
 none=>{}
 }
 }
@@ -72,7 +89,8 @@ bound_names(q,mut out)
 _=>{}
 }
 }
-fn body(ck:typeck.Ck,b:ast.Block,mut found:List[diag.Diag]){
+// `own_self`: the body may change `self`.
+fn body(ck:typeck.Ck,b:ast.Block,own_self:Bool,mut found:List[diag.Diag]){
 let exprs=ast.walk_block(b,[])
 var blocks:List[ast.Block]=[b]
 var loops:List[ast.Span]=[]
@@ -105,22 +123,47 @@ var declared:Map[Int,Int]=Map.new()
 var writes:List[Write]=[]
 // The places where a local is named without being read: its declaration and the target of an assignment.
 var unread:Map[Int,Bool]=Map.new()
+var copies:Map[Int,Origin]=Map.new()
+// The calls whose value nobody takes, by where they start and end.
+var dropped:Set[Int]=Set.new()
 for bl in blocks{
-for s in bl.stmts{
+for i in 0..bl.stmts.len(){
+let s=bl.stmts[i]
 match s.kind{
-Let{pat,..}=>{
+Let{pat,init,..}=>{
+match pat.kind{
+Bind(id)=>note_copy(ck,id,init,mut copies)
+_=>{}
+}
 var ids:List[ast.Ident]=[]
 bound_names(pat,mut ids)
 for id in ids{
 declare(ck,id,mut declared,mut unread)
 }
 }
-Var{name,..}=>declare(ck,name,mut declared,mut unread)
+Var{name,init,..}=>{
+note_copy(ck,name,init,mut copies)
+declare(ck,name,mut declared,mut unread)
+}
 Assign{place,..}=>assigned(ck,place,s.span,mut writes,mut unread)
 Defer(_)=>later.push(s.span)
 Assert{..}=>{}
-ExprStmt(_)=>{}
+ExprStmt(x)=>{
+if i+1<bl.stmts.len(){
+dropped.insert(typeck.key(x.span.lo,x.span.hi))
 }
+}
+}
+}
+}
+for e in exprs{
+match e.kind{
+Call{callee,..}=>{
+if dropped.contains(typeck.key(e.span.lo,e.span.hi))or is_unit(ck,e){
+changed(ck,e,callee,copies,mut writes,mut unread,mut found)
+}
+}
+_=>{}
 }
 }
 if not writes.any(|w|declared.contains(w.local)){
@@ -128,6 +171,12 @@ return
 }
 var reads:Map[Int,List[Int]]=Map.new()
 var quiet:Map[Int,Bool]=Map.new()
+// For each name of a local: the first step taken from it, and whether what is reached is only compared. A name in neither is the whole value.
+var steps:Map[Int,Str]=Map.new()
+var compared:Set[Int]=Set.new()
+if not copies.is_empty(){
+look(ck,exprs,mut steps,mut compared)
+}
 for e in exprs{
 match e.kind{
 Ident(_)=>mention(ck,e.span.lo,declared,unread,later,mut reads,mut quiet)
@@ -149,8 +198,18 @@ continue
 }
 let at=declared.get(w.local).unwrap_or(0)
 let uses=reads.get(w.local).unwrap_or([])
-if uses.any(|u|u>=w.after or loops.any(|l|within(l,w.lo)and not within(l,at)and within(l,u))){
+let live=uses.filter(|u|u>=w.after or loops.any(|l|within(l,w.lo)and not within(l,at)and within(l,u)))
+if not live.is_empty(){
+let from=match copies.get(w.local){
+some(o)=>o
+none=>continue
+}
+if not goes_on(ck,from,at,own_self,loops,exprs)or live.any(|u|match steps.get(u){
+some(st)=>st==w.step and not compared.contains(u)
+none=>true
+}){
 continue
+}
 }
 match first.get(w.local){
 some(o)=>{
@@ -164,10 +223,246 @@ let _p=first.insert(w.local,w)
 }
 for w in first.values(){
 let name=ck.rlocals[w.local].name
+match copies.get(w.local){
+some(o)=>{
+let source=ck.text_of(o.lo,o.hi)
+let did=if w.method!=""{"`{w.method}` changes `{name}`"}else{"{if w.element{"an element"}else{"a field"}} of `{name}` is assigned"}
+var d=diag.warning("W0024",w.lo,w.hi,"{did}, but `{name}` is a copy of `{source}`: the change is lost")
+d.note("a change to `{name}` does not reach `{source}`: change the element in its place (`xs[i].n -= 1`, `m[k].push(x)`), store `{name}` back after the change, or remove it")
+found.push(d)
+}
+none=>{
 let what=if w.element{"an element"}else{"a field"}
 var d=diag.warning("W0024",w.lo,w.hi,"{what} of `{name}` is assigned and `{name}` is not used after it: the change is lost")
 d.note("`{name}` is a value of its own: a change to it does not reach what it was copied from; store it back, return it or pass it on, or remove the assignment")
 found.push(d)
+}
+}
+}
+}
+fn is_unit(ck:typeck.Ck,e:ast.Expr)->Bool{
+match ck.expr_types.get(typeck.key(e.span.lo,e.span.hi)){
+some(TUnit)=>true
+_=>false
+}
+}
+fn note_copy(ck:typeck.Ck,id:ast.Ident,init:ast.Expr,mut copies:Map[Int,Origin]){
+let l=local_at(ck,id.span.lo)
+if l<0{
+return
+}
+match element_of(ck,init){
+some(o)=>{
+let _p=copies.insert(l,o)
+}
+none=>{}
+}
+}
+// The element that `e` gives a copy of: `xs[i]`, `m.get(k).unwrap()`, `xs.last()?`, and a field of one; none for any other expression.
+fn element_of(ck:typeck.Ck,e:ast.Expr)->Opt[Origin]{
+var at=e
+var element=false
+// (the `Opt` of `get`, `first`, `last` is to be opened on the way)
+var opened=false
+loop{
+match at.kind{
+Field{base,..}=>{
+if opened or not value_step(ck,base,false){
+return none
+}
+at=base
+}
+TupleField{base,..}=>{
+if opened or not value_step(ck,base,false){
+return none
+}
+at=base
+}
+Index{base,args}=>{
+if opened or not value_step(ck,base,true)or args.any(|a|is_range(a)){
+return none
+}
+element=true
+at=base
+}
+Try(x)=>{
+opened=true
+at=x
+}
+Call{callee,..}=>{
+match callee.kind{
+Field{base,name}=>{
+if name.name=="unwrap"or name.name=="expect"{
+opened=true
+}else if opened and(name.name=="get"or name.name=="first"or name.name=="last")and value_step(ck,base,true){
+opened=false
+element=true
+}else{
+return none
+}
+at=base
+}
+_=>return none
+}
+}
+SelfValue=>{
+return if element and not opened{some(Origin{root:-1,lo:e.span.lo,hi:e.span.hi})}else{none}
+}
+Ident(_)=>{
+let l=local_at(ck,at.span.lo)
+return if element and not opened and l>=0{some(Origin{root:l,lo:e.span.lo,hi:e.span.hi})}else{none}
+}
+_=>return none
+}
+}
+none
+}
+fn is_range(e:ast.Expr)->Bool{
+match e.kind{
+Range{..}=>true
+_=>false
+}
+}
+// Whether the program goes on with what the element was copied from: it can change, and it belongs to the caller or is named again after the
+// copy (or in a loop that holds the copy). The copy of an element of something fixed is a value to work on.
+fn goes_on(ck:typeck.Ck,o:Origin,at:Int,own_self:Bool,loops:List[ast.Span],exprs:List[ast.Expr])->Bool{
+if o.root<0{
+return own_self
+}
+let r=ck.rlocals[o.root]
+if not r.mutable{
+return false
+}
+r.param or exprs.any(|e|match e.kind{
+Ident(_)=>local_at(ck,e.span.lo)==o.root and not(e.span.lo>=o.lo and e.span.lo<o.hi)and(e.span.lo>at or loops.any(|l|within(l,at)and within(l,e.span.lo)and not within(l,r.lo)))
+_=>false
+})
+}
+// The name a chain of fields and indexes starts at, by its offset; -1 when it starts at something else.
+fn chain_root(e:ast.Expr)->Int{
+var at=e
+loop{
+match at.kind{
+Field{base,..}=>at=base
+TupleField{base,..}=>at=base
+Index{base,..}=>at=base
+Ident(_)=>return at.span.lo
+_=>return-1
+}
+}
+-1
+}
+fn look(ck:typeck.Ck,exprs:List[ast.Expr],mut steps:Map[Int,Str],mut compared:Set[Int]){
+// A method of the value itself is a use of the whole: `o.total()`, also written `o.total`.
+var methods:Set[Int]=Set.new()
+for e in exprs{
+match e.kind{
+Call{callee,..}=>methods.insert(typeck.key(callee.span.lo,callee.span.hi))
+Binary{op,lhs,rhs}=>{
+if compares(op){
+compared.insert(chain_root(lhs))
+compared.insert(chain_root(rhs))
+}
+}
+_=>{}
+}
+}
+for e in exprs{
+let k=typeck.key(e.span.lo,e.span.hi)
+let found=match e.kind{
+Field{base,name}=>if methods.contains(k)or ck.prop_calls.contains(k){(base,"")}else{(base,name.name)}
+TupleField{base,index}=>(base,"{index}")
+Index{base,..}=>(base,"[]")
+_=>continue
+}
+match found.0.kind{
+Ident(_)=>{
+if found.1!=""{
+let _p=steps.insert(found.0.span.lo,found.1)
+}
+}
+_=>{}
+}
+}
+}
+fn compares(op:ast.BinOp)->Bool{
+match op{
+Eq=>true
+Ne=>true
+Lt=>true
+Le=>true
+Gt=>true
+Ge=>true
+_=>false
+}
+}
+// A call `callee(..)` that changes what it is called on and whose value nobody takes, for the collections of the library: on a local that is a
+// copy of an element it is a write like an assignment; on a value that no variable holds (`m.get(k).unwrap().push(x)`) the change is lost at once.
+fn changed(ck:typeck.Ck,call:ast.Expr,callee:ast.Expr,copies:Map[Int,Origin],mut writes:List[Write],mut unread:Map[Int,Bool],mut found:List[diag.Diag]){
+let(recv,name)=match callee.kind{
+Field{base,name}=>(base,name)
+_=>return
+}
+match ck.self_modes.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(Mut)=>{}
+_=>return
+}
+if not is_collection(ck,recv){
+return
+}
+var at=recv
+var step=""
+loop{
+match at.kind{
+Field{base,name:f}=>{
+if not value_step(ck,base,false){
+return
+}
+step=f.name
+at=base
+}
+TupleField{base,index}=>{
+if not value_step(ck,base,false){
+return
+}
+step="{index}"
+at=base
+}
+Index{base,..}=>{
+if not value_step(ck,base,true){
+return
+}
+step="[]"
+at=base
+}
+Ident(_)=>{
+let l=local_at(ck,at.span.lo)
+if l>=0 and copies.contains(l){
+let _p=unread.insert(at.span.lo,true)
+writes.push(Write{local:l,lo:recv.span.lo,hi:name.span.hi,after:call.span.hi,element:false,step:if step==""{"[]"}else{step},method:name.name})
+}
+return
+}
+Call{..}=>break
+Try(_)=>break
+_=>return
+}
+}
+var d=diag.warning("W0024",recv.span.lo,name.span.hi,"`{name.name}` changes a value that no variable holds: the change is lost")
+match element_of(ck,at){
+some(_)=>d.note("`{ck.text_of(at.span.lo,at.span.hi)}` gives a copy of the element: change it in its place with an index, `m[k].{name.name}(..)`")
+none=>d.note("bind the value first (`var v=..`), change it and use it")
+}
+found.push(d)
+}
+fn is_collection(ck:typeck.Ck,e:ast.Expr)->Bool{
+match ck.expr_types.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>match t{
+TBuiltin(b,_)=>b==types.BuiltinTy.List
+TAdt(id,_)=>["Map","OrdMap","Set"].contains(ck.cx.adts[id].name)
+_=>false
+}
+none=>false
 }
 }
 fn within(s:ast.Span,at:Int)->Bool{
@@ -201,14 +496,17 @@ var at=place
 var plain=true
 var steps=0
 var element=false
+var step=""
 loop{
 match at.kind{
-Field{base,..}=>{
+Field{base,name}=>{
 plain=plain and value_step(ck,base,false)
+step=name.name
 at=base
 }
-TupleField{base,..}=>{
+TupleField{base,index}=>{
 plain=plain and value_step(ck,base,false)
+step="{index}"
 at=base
 }
 Index{base,..}=>{
@@ -216,6 +514,7 @@ plain=plain and value_step(ck,base,true)
 if steps==0{
 element=true
 }
+step="[]"
 at=base
 }
 _=>break
@@ -243,7 +542,7 @@ return
 }
 none=>return
 }
-writes.push(Write{local:l,lo:place.span.lo,hi:place.span.hi,after:stmt.hi,element:element})
+writes.push(Write{local:l,lo:place.span.lo,hi:place.span.hi,after:stmt.hi,element:element,step:step,method:""})
 }
 // Whether writing a part of `base` changes `base` alone.
 fn value_step(ck:typeck.Ck,base:ast.Expr,indexed:Bool)->Bool{

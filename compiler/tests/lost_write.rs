@@ -68,3 +68,51 @@ fn a_parameter_and_a_shorthand_field_are_quiet() {
     let src = "struct O {\n    n: Int\n}\n\nstruct W {\n    o: O\n}\n\nfn set(mut o: O) {\n    o.n = 1\n}\n\nfn wrap() -> W {\n    var o = O { n: 0 }\n    o.n = 2\n    W { o }\n}\n\nfn main() {\n    var a = O { n: 0 }\n    set(mut a)\n    print(a.n + wrap().o.n)\n}\n";
     assert!(!common::codes(src).contains(&"W0024".to_string()), "{:?}", common::codes(src));
 }
+
+/// The element of a list or map that goes on being used: a copy of it is changed, and the change reaches nothing but a comparison.
+#[test]
+fn a_change_to_a_copy_of_an_element_warns() {
+    for body in [
+        "    var os = [make()]\n    let o = os[0]\n    o.n -= 5\n    if o.n == 0 {\n        os.reverse()\n    }",
+        "    var os = [make()]\n    while os.len() > 0 {\n        var o = os[0]\n        o.n -= 1\n        if o.n < 0 {\n            break\n        }\n    }",
+        // Another field of the copy may be read: it does not carry the change.
+        "    var os = [make()]\n    let o = os.first().unwrap()\n    o.n = 5\n    print(o.m)\n    print(os.len())",
+        "    var m: Map[Str, O] = Map.new()\n    m[\"a\"] = make()\n    let o = m.get(\"a\").unwrap()\n    o.n = 5\n    print(m.len())",
+        "    var m: Map[Str, List[Int]] = Map.new()\n    m[\"a\"] = []\n    let xs = m[\"a\"]\n    xs.push(1)\n    print(m.len())",
+        "    var os = [make()]\n    let xs = os[0].xs\n    xs.push(1)\n    print(os.len())",
+        // No variable holds what is changed.
+        "    var m: Map[Str, List[Int]] = Map.new()\n    m[\"a\"] = []\n    m.get(\"a\").unwrap().push(1)",
+        "    var os = [make()]\n    os.last().unwrap().xs.push(1)",
+        "    var os = [make()]\n    os.get(0).unwrap().xs.pop()\n    print(os.len())",
+        "    make().xs.push(1)",
+    ] {
+        assert_eq!(w0024(body), 1, "{body}");
+    }
+}
+
+#[test]
+fn a_copy_of_an_element_that_is_meant_is_quiet() {
+    for body in [
+        // In its place.
+        "    var os = [make()]\n    os[0].n -= 5\n    os[0].xs.push(1)\n    print(os.len())",
+        "    var m: Map[Str, List[Int]] = Map.new()\n    m[\"a\"] = []\n    m[\"a\"].push(1)\n    print(m.len())",
+        // Stored back, passed on, lent, returned from a closure.
+        "    var os = [make()]\n    let o = os[0]\n    o.n -= 5\n    os[0] = o\n    print(os.len())",
+        "    var os = [make()]\n    let o = os[0]\n    o.n -= 5\n    take(o)\n    print(os.len())",
+        "    var os = [make()]\n    let o = os[0]\n    o.n -= 5\n    bump(mut o)\n    print(os.len())",
+        "    var os = [make()]\n    let xs = os[0].xs\n    xs.push(1)\n    os[0].xs = xs\n    print(os.len())",
+        // The changed part is read for more than a comparison.
+        "    var os = [make()]\n    let o = os[0]\n    o.n -= 5\n    print(o.n)\n    print(os.len())",
+        "    var os = [make()]\n    let xs = os[0].xs\n    xs.push(1)\n    print(xs.len())\n    print(os.len())",
+        // The list is fixed, or not used again: the copy is a value to work on.
+        "    let os = [make()]\n    let o = os[0]\n    o.n -= 5\n    print(o.n == 0)",
+        "    var os = [make()]\n    os.push(make())\n    let o = os[0]\n    o.n -= 5\n    print(o.n == 0)",
+        // The result of the changing method is what is wanted.
+        "    var os = [make()]\n    print(os.get(0).unwrap().xs.pop().unwrap_or(0))",
+        "    let last = make().xs.pop()\n    print(last.unwrap_or(0))",
+        // A slice and a list made by a call are no elements.
+        "    var ns = [3, 1, 2]\n    let part = ns[0..2].to_list()\n    part.push(1)\n    print(ns.len())",
+    ] {
+        assert_eq!(w0024(body), 0, "{body}");
+    }
+}
