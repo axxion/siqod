@@ -156,3 +156,56 @@ fn the_fix_for_a_missing_dyn_conversion_writes_the_trait_as_the_file_does() {
     let o2 = common::siq_in(&dir, &["run"]);
     assert_eq!((o2.status, o2.stdout.as_str()), (0, "1\n"), "{}{}{}", o.stdout, o.stderr, o2.stderr);
 }
+
+#[test]
+fn check_keeps_to_max_and_offset_in_its_default_output() {
+    let dir = common::program("t.sq", "let a = unknown_1\nlet b = unknown_2\nlet c = unknown_3\nprint(\"{a} {b} {c}\")\n");
+    let o = common::siq_in(&dir, &["check", "--max", "1", "--offset", "1", "t.sq"]);
+    let all = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status == 1 && all.matches("error[E0200]").count() == 1 && all.contains("unknown name `unknown_2`") && all.contains("... 1 more (offset 2)"), "{all}");
+    let o = common::siq_in(&dir, &["check", "--max-chars", "1", "t.sq"]);
+    let all = format!("{}{}", o.stdout, o.stderr);
+    assert!(all.matches("error[E0200]").count() == 1 && all.contains("... 2 more (offset 1)"), "{all}");
+    // At or past the end there is nothing to show, and the errors still decide the status.
+    let o = common::siq_in(&dir, &["check", "--offset", "9", "t.sq"]);
+    let all = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status == 1 && !all.contains("error[") && all.contains("... 0 more (offset 3)"), "{all}");
+}
+
+#[test]
+fn a_brief_finding_is_one_line() {
+    let dir = common::program("t.sq", "let a = 1; let b = 2\nprint(\"{a} {b}\")\n");
+    let o = common::siq_in(&dir, &["check", "--brief", "t.sq"]);
+    let all = format!("{}{}", o.stdout, o.stderr);
+    let lines: Vec<&str> = all.lines().collect();
+    assert!(lines.len() == 2 && lines[0].contains("W0030") && lines[0].contains("\\n") && lines[1] == "ok", "{all}");
+}
+
+#[test]
+fn a_match_with_no_arms_is_reported_where_it_stands() {
+    let o = checked("enum E {\n    A\n    B\n}\nlet e = E.A\nlet x = match e {\n}\nprint(\"{x}\")\n");
+    let all = format!("{}{}", o.stdout, o.stderr);
+    assert!(all.contains("E0430") && all.contains("t.sq:6:9"), "{all}");
+}
+
+#[test]
+fn the_holes_of_a_match_fix_name_the_type_of_the_arms() {
+    let dir = common::program("t.sq", "enum C {\n    R\n    G\n}\nlet c = C.R\nlet s = match c {\n    R => \"r\"\n}\nprint(s)\n");
+    let o = common::siq_in(&dir, &["check", "--json", "t.sq"]);
+    assert!(o.stdout.contains("\"name\":\"G\",\"ty\":\"Str\""), "{}", o.stdout);
+}
+
+#[test]
+fn bind_reads_a_header_that_starts_with_a_byte_order_mark() {
+    let dir = common::program("t.h", "\u{feff}int c_add(int a, int b);\n");
+    let o = common::siq_in(&dir, &["bind", "t.h", "-o", "t.sq"]);
+    let text = std::fs::read_to_string(dir.join("t.sq")).unwrap();
+    assert!(o.status == 0 && text.contains("pub fn c_add(") && !text.contains("skipped:"), "{text}{}{}", o.stdout, o.stderr);
+}
+
+#[test]
+fn help_lists_the_root_and_the_token_of_mcp() {
+    let dir = common::program("t.sq", "");
+    let o = common::siq_in(&dir, &["mcp", "--help"]);
+    assert!(o.stdout.contains("[--root DIR]") && o.stdout.contains("[--token TOKEN]"), "{}{}", o.stdout, o.stderr);
+}

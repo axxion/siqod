@@ -14,7 +14,7 @@
 
 ## Known issues
 
-Open defects of 0.1.0 that did not hold back the preview.
+Open defects of 0.1.0 that did not hold back the preview. Those fixed since are listed in the [changelog](../CHANGELOG.md).
 
 Compiler and language:
 
@@ -30,11 +30,3 @@ Running programs:
 - `--target wasm`: a runtime may refuse an exit status of 126 or more. Workaround: keep it below 126.
 - A stack overflow on `freestanding-riscv64` prints a longer message than `docs/semantics.md` describes.
 - `std.png` accepts some files that the PNG specification forbids (a `PLTE` or `tRNS` chunk where none may be, or a `tRNS` of the wrong length). Workaround: do not use `png.decode` as a format validator.
-
-Tools:
-
-- `siq check` ignores `--max`, `--offset` and `--max-chars` in its default output. Workaround: use `--brief` or `--json`.
-- `siq check --brief` can print a multi-line fix over several lines. Workaround: read `--json`.
-- `E0430` on a `match` with no arms points at line 1, column 1, and a hole of its fix can show an internal type name such as `?4`.
-- `siq bind` skips the first declaration of a header that starts with a UTF-8 byte order mark. Workaround: save the header without it.
-- `siq help` does not list the `--root` and `--token` options of `siq mcp` (see [For agents](../README.md#for-agents)).

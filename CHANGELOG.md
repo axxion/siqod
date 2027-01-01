@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Fixed since 0.1.0:
+
+- `siq check` honours `--max`, `--offset` and `--max-chars` in its default output too.
+- `siq check --brief` writes a line break inside a fix as `\n`, so that each finding is one line.
+- `E0430` on a `match` with no arms points at the `match`, and the types of the holes of a fix are the resolved ones.
+- `siq bind` reads a header that starts with a UTF-8 byte order mark.
+- `siq help` lists the `--root` and `--token` options of `siq mcp`.
+
 ## 0.1.0 (preview)
 
 The first public preview. The language, the library and the tools can still change. Read the [known limits](docs/limits.md) and the [known issues](docs/limits.md#known-issues).
