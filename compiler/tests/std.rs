@@ -78,6 +78,95 @@ fn png_reads_the_suite_and_writes_what_it_reads() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+/// `png.decode` refuses the `PLTE` and `tRNS` chunks that the PNG specification forbids: a palette in a gray image or
+/// after `tRNS` or `IDAT`, and `tRNS` beside an alpha channel, of a wrong length, twice or after `IDAT`. A suggested
+/// palette in an RGB or RGBA image is allowed.
+#[test]
+fn png_refuses_chunks_where_none_may_be() {
+    const SRC: &str = r#"use std.png
+use std.hash
+use std.compress
+
+fn be(n: Int) -> Bytes {
+    Bytes.of([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255])
+}
+
+fn chunk(tag: Str, body: Bytes) -> Bytes {
+    let named = tag.to_bytes().plus(body)
+    Bytes.join_all([be(body.len()), named, be(hash.crc32_bytes(named))])
+}
+
+fn zeros(n: Int) -> Bytes {
+    var b: List[Int] = []
+    for _ in 0..n {
+        b.push(0)
+    }
+    Bytes.of(b)
+}
+
+// A 1 by 1 image of the colour type `kind`, `before` ahead of the pixels and `after` behind them.
+fn try_one(name: Str, kind: Int, before: List[(Str, Int)], after: List[(Str, Int)]) {
+    let row = match kind {
+        2 => 4
+        4 => 3
+        6 => 5
+        _ => 2
+    }
+    var parts = [Bytes.of([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", Bytes.join_all([be(1), be(1), Bytes.of([8, kind, 0, 0, 0])]))]
+    for (tag, n) in before {
+        parts.push(chunk(tag, zeros(n)))
+    }
+    parts.push(chunk("IDAT", compress.zlib(zeros(row))))
+    for (tag, n) in after {
+        parts.push(chunk(tag, zeros(n)))
+    }
+    parts.push(chunk("IEND", zeros(0)))
+    match png.decode(Bytes.join_all(parts)) {
+        ok(_) => print("{name}: ok")
+        err(e) => print("{name}: {e.text()}")
+    }
+}
+
+fn main() {
+    try_one("rgb with a suggested palette", 2, [("PLTE", 3), ("tRNS", 6)], [])
+    try_one("rgba with a suggested palette", 6, [("PLTE", 3)], [])
+    try_one("gray with tRNS", 0, [("tRNS", 2)], [])
+    try_one("palette with tRNS", 3, [("PLTE", 6), ("tRNS", 1)], [])
+    try_one("palette in gray", 0, [("PLTE", 3)], [])
+    try_one("palette in gray with alpha", 4, [("PLTE", 3)], [])
+    try_one("two palettes", 2, [("PLTE", 3), ("PLTE", 3)], [])
+    try_one("palette after tRNS", 2, [("tRNS", 6), ("PLTE", 3)], [])
+    try_one("palette after IDAT", 2, [], [("PLTE", 3)])
+    try_one("tRNS in rgba", 6, [("tRNS", 2)], [])
+    try_one("tRNS in gray with alpha", 4, [("tRNS", 2)], [])
+    try_one("gray tRNS of 1 byte", 0, [("tRNS", 1)], [])
+    try_one("rgb tRNS of 2 bytes", 2, [("tRNS", 2)], [])
+    try_one("more alphas than colours", 3, [("PLTE", 3), ("tRNS", 2)], [])
+    try_one("tRNS before the palette", 3, [("tRNS", 1), ("PLTE", 3)], [])
+    try_one("two tRNS", 0, [("tRNS", 2), ("tRNS", 2)], [])
+    try_one("tRNS after IDAT", 0, [], [("tRNS", 2)])
+}
+"#;
+    let want = "rgb with a suggested palette: ok\n\
+rgba with a suggested palette: ok\n\
+gray with tRNS: ok\n\
+palette with tRNS: ok\n\
+palette in gray: PNG: a `PLTE` chunk in a gray image\n\
+palette in gray with alpha: PNG: a `PLTE` chunk in a gray image\n\
+two palettes: PNG: a `PLTE` chunk after another `PLTE`, `tRNS` or `IDAT` chunk\n\
+palette after tRNS: PNG: a `PLTE` chunk after another `PLTE`, `tRNS` or `IDAT` chunk\n\
+palette after IDAT: PNG: a `PLTE` chunk after another `PLTE`, `tRNS` or `IDAT` chunk\n\
+tRNS in rgba: PNG: a `tRNS` chunk in an image with an alpha channel\n\
+tRNS in gray with alpha: PNG: a `tRNS` chunk in an image with an alpha channel\n\
+gray tRNS of 1 byte: PNG: a `tRNS` chunk of 1 bytes\n\
+rgb tRNS of 2 bytes: PNG: a `tRNS` chunk of 2 bytes\n\
+more alphas than colours: PNG: a `tRNS` chunk of 2 bytes\n\
+tRNS before the palette: PNG: a `tRNS` chunk of 1 bytes\n\
+two tRNS: PNG: a `tRNS` chunk after another `tRNS` or `IDAT` chunk\n\
+tRNS after IDAT: PNG: a `tRNS` chunk after another `tRNS` or `IDAT` chunk\n";
+    assert_eq!(interp(SRC).unwrap(), want);
+}
+
 const MATH: &str = "use std.io\nuse std.math\npub fn main() !io !panic {\n    io.print(\"{math.min(3, 9)} {math.max(3, 9)} {math.min(\"b\", \"a\")} {math.clamp(15, 0, 10)}\")\n    io.print(\"{math.gcd(-1071, 462)} {math.pow(3, 13)} {math.abs(-7)}\")\n    let r = math.sqrt(2.0)\n    io.print(\"{r > 1.414 and r < 1.415} {math.PI > 3.14}\")\n}\n";
 
 #[test]
