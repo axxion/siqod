@@ -25,7 +25,7 @@ fn an_immutable_binding_that_is_changed_becomes_a_var() {
     assert!(codes.is_empty(), "6.1n: a `let` a closure changes is a `var` with no report: {codes:?}");
     assert_eq!(common::interp(src).unwrap(), "5
 ");
-    // A parameter has no `let` to change: the patch is `mut` before its name.
+    // A parameter has no `let` to change: the patch is a copy, or `mut` before its name.
     let param = "fn bump(n:Int)->Int{\nn+=1\nn\n}\nprint(bump(1))\n";
     let d = common::check_json(param);
     assert!(d.iter().any(|d| d.get("code").and_then(|c| c.as_str()) == Some("E0408") && d.get("fix").and_then(|f| f.as_array()).is_some_and(|f| !f.is_empty())), "{d:?}");
@@ -188,6 +188,25 @@ fn mut_parameters_and_call_sites() {
     let dropped = "fn bump(n:Int){\nn+=1\nprint(n)\n}\nvar x=1\nbump(mut x)\nprint(x)\n";
     let (text, said) = fixed(dropped, false);
     assert!(text.contains("fn bump(mut n:Int)") && text.contains("bump(mut x)"), "{text}\n{said}");
+}
+
+/// A parameter that the body changes and that a call gives a literal cannot be `mut` (the call would be E0405): the safe patch is a local
+/// copy, and the program is right after it. A function that is called with a variable too, or used as a value, gets the same patch as a guess,
+/// because the caller's variable may have been meant.
+#[test]
+fn a_changed_parameter_with_a_literal_argument_becomes_a_copy() {
+    let src = "fn bump(n:Int)->Int{\nn+=1\nn\n}\nprint(bump(1))\n";
+    let (text, said) = fixed(src, false);
+    assert!(text.contains("var n=n") && !text.contains("mut n"), "{text}\n{said}");
+    assert!(common::codes(&text).is_empty(), "{text}\n{:?}", common::codes(&text));
+    assert_eq!(common::interp(&text).unwrap(), "2\n");
+    for src in ["fn bump(n:Int)->Int{\nn+=1\nn\n}\nvar x=1\nprint(bump(x)+bump(1))\n", "fn bump(n:Int)->Int{\nn+=1\nn\n}\nprint([1,2].map(bump).len())\n"] {
+        let (text, said) = fixed(src, false);
+        assert_eq!(text, src, "a guess was applied by the safe fix\n{said}");
+        let (text, said) = fixed(src, true);
+        assert!(text.contains("var n=n"), "{text}\n{said}");
+        assert!(common::codes(&text).iter().all(|c| !c.starts_with('E')), "{text}\n{:?}", common::codes(&text));
+    }
 }
 
 /// C35: an enum variant written where a type goes (`Shape.Circle`, `json.Value.Null`) is E0202 with the guessed fix to the
