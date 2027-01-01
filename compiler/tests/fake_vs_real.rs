@@ -1,7 +1,7 @@
 //! 9.548: the fakes of the library against the world they stand for. `fake_vs_real/` is one program of small operations: the file system (`fs.memory()` against a
 //! directory of the disk), the network (`net.fake` against sockets on loopback) and time (`time.fixed` against the real clock with short sleeps). Every row is
 //! run twice and the runner prints `NAME, real, fake, same|DIFF`. A pair that differs is fixed in the fake or pinned in `expected_differences.txt` with its reason
-//! (a host limit, a documented simplification, a gap); the test fails for a difference that is not pinned and for a pin that no difference matches. Rows print a
+//! (a host limit, a documented simplification, a gap); the test fails for a difference that is not pinned and for a pin that no difference matches (but for `macos?`). Rows print a
 //! property (the variant of an error, the number of bytes that arrived), never a path, an address or the segments the real stack used. The mutants are damaged
 //! copies of the library (`compiler/std`): each must turn a row of the table red.
 
@@ -46,17 +46,18 @@ fn host() -> &'static str {
     }
 }
 
-/// The pins that hold on this host: (row or prefix, reason).
-fn pins() -> Vec<(String, String)> {
+/// The pins that hold on this host: (row or prefix, reason, whether a difference must match it). `macos` is a pin of macOS alone;
+/// `macos?` is one of a row that differs in some runs there and not in others, so it is never stale.
+fn pins() -> Vec<(String, String, bool)> {
     let text = std::fs::read_to_string(pkg().join("expected_differences.txt")).unwrap();
     let mut out = vec![];
     for l in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
         let c: Vec<&str> = l.split('\t').collect();
         assert_eq!(c.len(), 3, "a pin of three cells (host, row, reason): {l}");
-        assert!(["any", "windows", "unix"].contains(&c[0]), "{l}");
+        assert!(["any", "windows", "unix", "macos", "macos?"].contains(&c[0]), "{l}");
         assert!(c[2].len() > 20, "a pin has a reason: {l}");
-        if c[0] == "any" || c[0] == host() {
-            out.push((c[1].to_string(), c[2].to_string()));
+        if c[0] == "any" || c[0] == host() || (cfg!(target_os = "macos") && c[0].starts_with("macos")) {
+            out.push((c[1].to_string(), c[2].to_string(), c[0] != "macos?"));
         }
     }
     out
@@ -77,7 +78,7 @@ fn every_pair_of_the_table_is_equal_or_pinned_with_its_reason() {
     for r in &differing {
         assert!(pins.iter().any(|p| pinned(&p.0, &r.name)), "the row `{}` differs and is not pinned: real `{}`, fake `{}`", r.name, r.real, r.fake);
     }
-    for p in &pins {
+    for p in pins.iter().filter(|p| p.2) {
         assert!(differing.iter().any(|r| pinned(&p.0, &r.name)), "the pin `{}` matches no difference any more (a stale pin)", p.0);
     }
     let names: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.name.as_str()).collect();

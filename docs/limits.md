@@ -10,3 +10,4 @@
 - **No stable ABI.** Do not expect compiled libraries from different compiler versions to work together.
 - **No public package registry.** A registry is a directory that you publish into and add from.
 - **Unsigned binaries.** Windows or macOS may warn before running them. Compare the SHA-256 of a download with the one published with the release.
+- **`net.fake` UDP is not macOS.** It does not mirror macOS in the size limit of a datagram (9216 bytes by default there), in sends to port 0, `0.0.0.0` or across IPv4 and IPv6, in binding `127.0.0.2`, or in which datagrams a full queue keeps.

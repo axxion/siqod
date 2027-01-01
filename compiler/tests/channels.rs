@@ -1,5 +1,5 @@
 //! A channel owns what is queued in it: with its last copy go the values nobody took, and the scheduler remembers nothing about it. The programs of `channels/` run on 1, 2 and 8
-//! threads, with and without the optimizer, under `--contain-traps`, on the interpreter, and built with `SIQ_QUARANTINE=1`, where a freed block is never used again.
+//! threads, with and without the optimizer, under `--contain-traps` (where the target has it), on the interpreter, and built with `SIQ_QUARANTINE=1`, where a freed block is never used again.
 
 #![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
 
@@ -33,7 +33,12 @@ fn run(exe: &Path, args: &[&str], threads: &str) -> (Option<i32>, String) {
 
 fn everywhere(name: &str, args: &[&str]) {
     let dir = common::scratch(&format!("channels-{}", name.trim_end_matches(".sq")));
+    // `--contain-traps` is for x86-64 Windows and Linux only (E0526).
+    let contains = cfg!(all(target_arch = "x86_64", any(windows, target_os = "linux")));
     for flags in [&["--check-leaks"][..], &["--check-leaks", "--no-opt"], &["--check-leaks", "--contain-traps"]] {
+        if !contains && flags.contains(&"--contain-traps") {
+            continue;
+        }
         let exe = build(&dir, name, flags, &[]);
         for threads in ["1", "2", "8"] {
             assert_eq!(run(&exe, args, threads), (Some(0), "ok\n".to_string()), "{name} {flags:?}, {threads} threads");

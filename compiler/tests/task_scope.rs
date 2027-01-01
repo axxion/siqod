@@ -422,7 +422,8 @@ fn main() {
 "#;
     let want = "v woke\njob 0\nend\n";
     assert_eq!(common::interp(src).unwrap(), want, "interpreter");
-    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    // `task.supervise` in a native program needs `--contain-traps`, which is for x86-64 Windows and Linux only (E0526).
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     {
         let exe = common::build_exe("stale_handle_shutdown", src, &["--contain-traps"]).expect("build failed");
         for threads in ["1", "4"] {
