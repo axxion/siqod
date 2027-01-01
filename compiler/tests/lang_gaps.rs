@@ -363,3 +363,15 @@ fn a_top_level_statement_may_start_with_a_literal() {
     assert_eq!(common::codes("=\n"), ["E0101"]);
     assert!(common::codes("[1]\nfn main() {\n}\n").contains(&"E0102".to_string()));
 }
+
+/// An `@arena` size that no target would take is refused; it was dropped without a word.
+#[test]
+fn an_arena_size_that_would_be_ignored_is_refused() {
+    let main = |attr: &str| format!("const N=100000\n{attr}\nfn main() {{\n    print(N)\n}}\n");
+    for bad in ["@arena(-1)", "@arena(8192)", "@arena(65535)", "@arena(N)", "@arena(65536, 1)", "@arena"] {
+        assert_eq!(common::codes(&main(bad)), ["E0207"], "{bad}");
+    }
+    for good in ["@arena(0)", "@arena(65536)", "@arena(1048576)"] {
+        assert_eq!(common::codes(&main(good)), [] as [&str; 0], "{good}");
+    }
+}
