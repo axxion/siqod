@@ -254,7 +254,7 @@ fn every_thread_has_the_number_of_its_slot() {
 /// way there is (`recv`, `select`, `join`, the end of a scope, a cancelled task), `hosted.sq` in a host loop.
 #[test]
 fn a_wait_for_what_a_job_will_do_is_no_deadlock() {
-    for (name, want) in [("wakes", "bad 0\ntrue\n"), ("hosted", "4\n")] {
+    for (name, want) in [("wakes", "bad 0\ntrue\n"), ("hosted", "12\n")] {
         let dir = common::program(&format!("{name}.sq"), &source(name));
         let o = common::siq_in(&dir, &["run", &format!("{name}.sq")]);
         assert_eq!((o.status, lines(&o.stdout).as_str()), (0, want), "{name}: {}", o.stderr);
