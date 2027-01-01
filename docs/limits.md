@@ -22,7 +22,6 @@ Compiler and language:
 
 Running programs:
 
-- The interpreter walks the text for each `s[i]`, so indexing a long text in a loop is much slower than in a native build. Workaround: build natively.
 - When the interpreter runs out of memory, the trace shows the compiler's own source positions, not only the program's.
 - `--target wasm`: a runtime may refuse an exit status of 126 or more. Workaround: keep it below 126.
 

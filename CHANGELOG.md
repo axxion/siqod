@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A top-level statement may start with a number, a text, a character, `true`, `false`, `[`, `-` or `not`.
+- `siq run` indexes and slices a long text by characters far faster.
 - The interpreter's trace keeps the frames of inlined calls (`--opt=all`).
 - `png.decode` refuses `PLTE` and `tRNS` chunks where the PNG specification allows none, or of a wrong length.
 - An `@arena` size that is not 0 or a literal of at least 65536 is an error (`E0207`); it was ignored.
