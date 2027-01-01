@@ -28,6 +28,19 @@ fn variant_with_named_fields_is_not_a_value() {
     assert!(common::codes(src).contains(&"E0418".to_string()));
 }
 
+/// A field of a nested tuple is written `t.0.0` (read and store); a float stays a float, and `siq fmt` keeps the text.
+#[test]
+fn a_nested_tuple_field_needs_no_parentheses() {
+    let src = "struct P { t: (Int, (Int, Int)) }\n\npub fn main() !stdio {\n    var t = ((1, 2), 3)\n    print(t.0.0)\n    t.0.1 = 9\n    t.0.0 += 4\n    print(\"{t.0.0} {t.0.1} {t.1}\")\n    let deep = (((5, 6), 7), 8)\n    print(deep.0.0.1)\n    let xs = [((1.5, 2), 3)]\n    print(xs[0].0.0)\n    let p = P { t: (1, (2, 3)) }\n    print(p.t.1.0)\n    for i in 0..2 {\n        print(i.to[Float]() + 0.25)\n    }\n}\n";
+    let out = same("nested-tuple-field", src);
+    assert_eq!(out, "1\n5 9 3\n6\n1.5\n2\n0.25\n1.25\n");
+    let dir = common::program("t.sq", src);
+    let o = common::siq_in(&dir, &["fmt", "t.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let formatted = std::fs::read_to_string(dir.join("t.sq")).unwrap();
+    assert!(formatted.contains("deep.0.0.1") && formatted.contains("t.0.1=9"), "{formatted}");
+}
+
 /// 5.6b3e: a closure held in a field is called as `(a.view)(m)` and as `a.view(m)`, in generic structs and nested fields too.
 #[test]
 fn a_function_field_can_be_called_in_place() {
