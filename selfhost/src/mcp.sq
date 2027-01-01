@@ -4,7 +4,7 @@
 // `topic`, `explain` and `api std.NAME` are answered in this process by the functions the command line itself uses
 // (`run` of their modules): their input is a name the server knows, never a program, so what an agent reads is exactly
 // what the command prints and it arrives in under a millisecond. Every other tool runs the `siq` command of the same
-// name in a child process (the executable is `--exe PATH`, else `SIQ_EXE`, else `siq` from the path; no shell on
+// name in a child process (the executable is `--exe PATH`, else `SIQ_EXE`, else the running compiler; no shell on
 // Windows): `check`, `fix`, `ctx`, `query` and `api PATH` read a program an agent wrote, and the language has no
 // way to catch a trap (a panic, a stack that ran out), so a compiler that trapped in this process would end the
 // server. A child that trapped is answered as an error ("stopped with status N") and the server goes on. Giving up
@@ -27,6 +27,7 @@ use std.io
 use std.time
 use pkg.package
 use pkg.ceiling
+use pkg.selfid
 use pkg.direct
 use pkg.docpin
 use pkg.explain
@@ -318,7 +319,10 @@ let out=read_capped(out_file)
 let errors=read_capped(err_file)
 let _a=fs.remove(out_file)
 let _b=fs.remove(err_file)
-Ran{status:ended.status,out:out.replace("\r\n","\n"),errs:errors.replace("\r\n","\n"),cut:if ended.timed_out{secs}else{0}}
+// (the shell's own word for an executable it did not find or could not run)
+let unstarted=(ended.status==127 or ended.status==126)and out.is_empty()and errors.contains(c.exe)
+let said=if unstarted{"cannot start `{c.exe}`: {errors}"}else{errors}
+Ran{status:ended.status,out:out.replace("\r\n","\n"),errs:said.replace("\r\n","\n"),cut:if ended.timed_out{secs}else{0}}
 }
 // The child of `launch` on Windows. `CreateProcessW` takes at most 32,767 characters of command line (bytes are never fewer than characters,
 // and a backslash may be doubled by the quoting): a longer one is refused here, before anything starts.
@@ -337,7 +341,7 @@ return Ran{status:2,out:"",errs:"refused (argument): the arguments are longer th
 }
 match direct.capture_raw(c.exe,args,vars,dir,true,secs,MAX_READ+1){
 ok(r)=>Ran{status:r.status,out:capped(r.out).replace("\r\n","\n"),errs:capped(r.err).replace("\r\n","\n"),cut:if r.late{secs}else{0}}
-err(why)=>Ran{status:127,out:"",errs:"cannot start `{c.exe}`: {why}",cut:0}
+err(why)=>Ran{status:127,out:"",errs:if why.starts_with("cannot start"){why}else{"cannot start `{c.exe}`: {why}"},cut:0}
 }
 }
 // The tools answered in this process: `topic`, `explain` and `api` of a library module (`std.NAME`). Their input is a
@@ -446,8 +450,21 @@ s
 // The answer of a front-end command: `body` when it ended as the command line does, else an error that says it stopped
 // (what it wrote before is kept) and that the server is still there.
 fn front_answer(r:Ran,body:Str)->Answer{
-if stopped(r){
+if unstarted(r){
+bad(report(r))
+}else if stopped(r){
 bad(joined(joined(r.out,r.errs),"[the compiler stopped with status {r.status} on this input (a trap, which a finding never is): it ended in a child process and the server is still running]"))
+}else{
+good(body)
+}
+}
+// Whether no command ran at all: the call failed, whatever the tool.
+fn unstarted(r:Ran)->Bool{
+(r.status==126 or r.status==127)and r.errs.starts_with("cannot start ")
+}
+fn ran_answer(r:Ran,body:Str)->Answer{
+if unstarted(r){
+bad(report(r))
 }else{
 good(body)
 }
@@ -758,7 +775,7 @@ args.push(x)
 let r=launch(c,args,dir,limit(a))
 match refused_effects(c,r){
 some(answer)=>answer
-none=>good(report(r))
+none=>ran_answer(r,report(r))
 }
 })
 }else if name=="test"{
@@ -790,7 +807,7 @@ args.push(c.ceiling)
 let r=launch(c,args,dir,limit(a))
 match refused_effects(c,r){
 some(answer)=>answer
-none=>good(test_report(r))
+none=>ran_answer(r,test_report(r))
 }
 })
 }else if name=="fmt"{
@@ -806,7 +823,7 @@ let r=launch(c,args,dir,0)
 if given and not check and r.status==0{
 good(fs.read_text("{dir}/{file}").unwrap_or(report(r)))
 }else{
-good(report(r))
+ran_answer(r,report(r))
 }
 })
 }else if name=="build"{
@@ -840,7 +857,8 @@ err(why)=>return bad(why)
 }
 none=>{}
 }
-good(report(launch(c,args,"",0)))
+let r=launch(c,args,"",0)
+ran_answer(r,report(r))
 }
 none=>bad("`build` needs `path`")
 }
@@ -1435,7 +1453,14 @@ io.eprint("note: the ceiling allows `env` with `net`: a program can send the var
 /// narrows it (both given: what both allow); neither: no ceiling, the default. Only these two set it: no tool argument and no package
 /// manifest does.
 pub fn cli(args:List[Str])!fs!env!io!time!net!unsafe!ffi!async{
-var exe=env.get("SIQ_EXE").unwrap_or("siq")
+var exe=match env.get("SIQ_EXE"){
+some(p)=>p
+// The compiler that serves, so that a client that starts it by its full path needs nothing on `PATH`.
+none=>{
+let me=selfid.exe_to_start()
+if me.is_empty(){"siq"}else{me}
+}
+}
 var corpus=env.get("SIQ_CORPUS").unwrap_or("")
 var http_port=-1
 var host="127.0.0.1"
