@@ -1077,9 +1077,11 @@ let flag=done
 if task.sys_may_err(f){
 task.sys_note_job(taken,done)
 }
+let _n=task.sys_jobs(1)
 let h=task.sys_thread(own|_t|{
 let r=task.sys_run_frame(f)
 flag.store(if task.sys_holds_err(r){2}else{1})
+task.sys_job_over()
 r
 })
 task.Thread{h:h,done:done,taken:taken}
@@ -1116,6 +1118,13 @@ if not self.taken.compare_exchange(0,1){
 panic(if self.taken.load()==2{"thread: the job was detached, which gave its result up"}else{"thread: the result was taken already"})
 }
 task.sys_thread_join(self.h)
+}
+}
+/// The last thing a job of `spawn_thread` or of a job pool does (`sys_jobs` counted it before it could run): from here on it makes no task ready. The
+/// threads that sleep are woken by the last one, as every task may wait for what no job will do any more (`sys_pick`).
+fn sys_job_over(){
+if task.sys_jobs(-1)==0{
+task.sys_wake_idle(true)
 }
 }
 /// Notes a job whose result may hold an `err`, before it starts, by the words that say whether its result was taken and how it ended (0: it runs, 1: done, 2: done
@@ -1293,6 +1302,7 @@ if mine.load()!=2{
 into.set(some(r))
 }
 flag.store(if bad{2}else{1})
+task.sys_job_over()
 }
 let n=self.n
 let ended:Atomic[Int]=Atomic.new(0)
@@ -1305,6 +1315,8 @@ let made=self.st.lock(|mut s|{
 if s.closed{
 panic("job pool: submit after close")
 }
+// (counted before a worker can see it; an idle worker counts for nothing)
+let _n=task.sys_jobs(1)
 s.jobs.push(some(run))
 var old:List[Int]=[]
 var go=false
@@ -1958,13 +1970,14 @@ task.sys_put(own s)
 continue
 }
 }
+// The wake count is read while the scheduler is held, so a wake that comes after the word is let go is not missed (`sys_wait` returns at once
+// when the count moved), and before `sys_pick` reads how many jobs run: the last one counts itself out without the word, then wakes.
+let gen=task.sys_wake_gen()
 let picked=task.sys_pick(me,own s)
 s=picked.0
 let next=picked.1
 if next<0{
-// The tasks that can run run on other threads: wait for one of them to make another ready. The wake count is read while the scheduler
-// is held, so a wake that comes after the word is let go is not missed (`sys_wait` returns at once when the count moved).
-let gen=task.sys_wake_gen()
+// The tasks that can run run on other threads, or a job may make one ready: wait for that.
 // How long to sleep at most. Nothing to watch: a second, for safety only (no wake is known to be lost). Times only: until the first
 // one, when this thread wakes the task. Sockets cannot be waited for with the wake count: one idle thread looks every 4 ms, the others
 // every 16 (a thread that runs a long step does not look, and they must not wait for it).
@@ -2063,7 +2076,7 @@ fn sys_every_round()->Bool{
 sim.draw(-12)>0
 }
 /// The first task `me` may take off the ready queue (under `--sim`, the one the seed picks), taken off it; -1 when there is none. When every task waits and
-/// none runs, task 0 is resumed to fail (`deadlock`).
+/// none runs, nor a job that may still wake one (`post`, `close`, `cancel`, `start`), task 0 is resumed to fail (`deadlock`).
 fn sys_pick(me:Int,own from:task.Sched)->(task.Sched,Int){
 var s=from
 var next=-1
@@ -2105,8 +2118,9 @@ break
 }
 at+=1
 }
-if next<0 and any and mine and s.head>=s.ready.len()and s.running==0{
-// Every task waits: task 0 is resumed to fail.
+if next<0 and any and mine and s.head>=s.ready.len()and s.running==0 and task.sys_jobs(0)==0{
+// Every task waits: task 0 is resumed to fail. (A job takes the scheduler to make a task ready and counts itself out after that, so with the scheduler
+// held and no job left, whatever the jobs made ready is in the list looked at here.)
 s.deadlock=true
 next=0
 }
@@ -4188,12 +4202,13 @@ if d.deadline<=now{0}else{(d.deadline-now+999999)/1000000}
 }
 /// The wait of a host loop written in Siqod (the tests', `run_hosted`): until a socket is ready, the time comes
 /// or a thread calls `sys_wake` (looked at every 5 ms: a real host waits in its own loop's call). A loop
-/// with nothing to wait for and no `sys_external` source is a deadlock, which fails as the scheduler's does.
+/// with nothing to wait for, no `sys_external` source and no job of `spawn_thread` or a job pool that runs is a deadlock, which fails as the scheduler's does.
 pub fn sys_host_wait(d:task.Drive){
 loop{
 let st=task.sys_state()
 let told=st.poked
-let others=st.externals
+// (read while the scheduler is held, as in `sys_pick`: what a job that is over made ready has poked the loop)
+let others=st.externals+task.sys_jobs(0)
 task.sys_put(own st)
 if told{
 return
@@ -4562,6 +4577,10 @@ pub(pkg) fn sys_threads()->Int
 /// 1 once any thread of the operating system was started (a pool, a job of `spawn_thread`), else 0.
 @intrinsic
 fn sys_any_thread()->Int
+/// Adds `n` to the number of jobs (`spawn_thread`, `JobPool.submit`) that are queued or run, in one step, and gives the new number. Always 0 where a job
+/// runs at the call (the interpreter, the simulation, `wasm`, `freestanding`). The threads of the scheduler itself and an idle pool are no jobs.
+@intrinsic
+fn sys_jobs(n:Int)->Int
 /// The running thread: 0 for the main one, else the thread's slot plus 1 (at most 64).
 @intrinsic
 fn sys_worker()->Int
