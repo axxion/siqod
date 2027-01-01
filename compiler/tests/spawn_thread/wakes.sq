@@ -1,0 +1,142 @@
+// Every way a job of a thread or a pool ends the wait of a program whose tasks all wait: none of them is a deadlock. Each job pauses first, so that the
+// tasks wait when it comes to the wake. `wakes ROUNDS` runs the whole list that many times with pauses from 0 on, then a long run of wakes in a row.
+use std.env
+use std.task
+use std.time
+fn nap(ms:Int)!time{
+if ms>0{
+time.sleep(time.Duration.from_millis(ms))
+}
+}
+// A value for the main task, from a thread; then the end of the channel.
+fn received(ms:Int)->Int!time!async{
+let ch:task.Channel[Int]=task.channel()
+let h=task.spawn_thread(||{
+nap(ms)
+ch.post(1)
+nap(ms)
+ch.close()
+0
+})
+var sum=0
+loop{
+match ch.recv(){
+some(x)=>sum+=x
+none=>break
+}
+}
+sum+h.join()
+}
+// From a job of a pool, one queued behind another, and one that a job submits.
+fn pooled(ms:Int)->Int!time!async{
+let ch:task.Channel[Int]=task.channel()
+let p=task.job_pool(1)
+let a=p.submit(||{
+nap(ms)
+let _inner=p.submit(||{
+nap(ms)
+ch.post(100)
+0
+})
+0
+})
+let b=p.submit(||{
+nap(ms)
+ch.post(10)
+0
+})
+let x=ch.recv().unwrap_or(0)
+let y=ch.recv().unwrap_or(0)
+let r=x+y+a.join()+b.join()
+p.close()
+r
+}
+// A thread that starts the one that wakes and ends before it; both given up.
+fn detached(ms:Int)->Int!time!async{
+let ch:task.Channel[Int]=task.channel()
+let h=task.spawn_thread(||{
+let inner=task.spawn_thread(||{
+nap(ms)
+ch.post(5)
+0
+})
+inner.detach()
+0
+})
+h.detach()
+ch.recv().unwrap_or(0)
+}
+// The end of a scope, a `join`, a `select` and a full channel wait for tasks that wait for a job.
+fn in_tasks(ms:Int)->Int!time!async{
+let ch:task.Channel[Int]=task.channel()
+let other:task.Channel[Int]=task.channel()
+let h=task.spawn_thread(||{
+nap(ms)
+ch.post(1)
+ch.post(2)
+nap(ms)
+other.post(3)
+0
+})
+let sum=Shared.new(0)
+task.scope(|s|{
+let _left=s.spawn(||{
+let x=ch.recv().unwrap_or(0)
+sum.update(|v|v+x)
+0
+})
+let j=s.spawn(||ch.recv().unwrap_or(0))
+let k=s.spawn(||match task.select([other]){
+some(x)=>x.1
+none=>0
+})
+let got=j.join()+k.join()
+sum.update(|v|v+got)
+0
+})
+sum.get()+h.join()
+}
+// A task whose only way on is to be cancelled by a job.
+fn cancelled(ms:Int)->Int!time!async{
+let never:task.Channel[Int]=task.channel()
+let t=task.start(||never.recv().unwrap_or(0))
+let go:task.Channel[Int]=task.channel()
+let h=task.spawn_thread(||{
+nap(ms)
+t.cancel()
+go.close()
+7
+})
+let _none=go.recv()
+h.join()
+}
+fn all(ms:Int)->Int!time!async{
+received(ms)+pooled(ms)+detached(ms)+in_tasks(ms)+cancelled(ms)
+}
+// A wait for each value: the thread that posts is at every place of its job when the tasks come to wait, its end among them.
+fn storm(n:Int)->Int!async{
+let pool=task.job_pool(2)
+var sum=0
+for i in 0..n{
+let ch:task.Channel[Int]=task.channel()
+let j=pool.submit(||{
+ch.post(i)
+0
+})
+sum+=ch.recv().unwrap_or(0)+j.join()
+}
+pool.close()
+sum
+}
+fn main()!async{
+let args=env.args()
+let rounds=if args.is_empty(){1}else{args[args.len()-1].parse_int().unwrap_or(1)}
+var bad=0
+for r in 0..rounds{
+if all(r%4*5)!=1+110+5+6+7{
+bad+=1
+}
+}
+print("bad {bad}")
+print(storm(rounds*200)==rounds*200*(rounds*200-1)/2)
+}

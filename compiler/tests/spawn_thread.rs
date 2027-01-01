@@ -248,3 +248,78 @@ fn every_thread_has_the_number_of_its_slot() {
     assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, "64 0 wrong 0\n", ""));
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
 }
+
+/// A program whose tasks all wait while a job of a thread or a pool runs is no deadlock: the job may `post`, `close`, `cancel` or start the job that
+/// does. It ended in `deadlock: every task is waiting` natively, where the interpreter (the job runs at the call) goes on. `wakes.sq` waits in every
+/// way there is (`recv`, `select`, `join`, the end of a scope, a cancelled task), `hosted.sq` in a host loop.
+#[test]
+fn a_wait_for_what_a_job_will_do_is_no_deadlock() {
+    for (name, want) in [("wakes", "bad 0\ntrue\n"), ("hosted", "12\n")] {
+        let dir = common::program(&format!("{name}.sq"), &source(name));
+        let o = common::siq_in(&dir, &["run", &format!("{name}.sq")]);
+        assert_eq!((o.status, lines(&o.stdout).as_str()), (0, want), "{name}: {}", o.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+        {
+            let exe = native(name, &source(name));
+            for threads in [None, Some("1"), Some("2"), Some("8")] {
+                for run in 0..10 {
+                    let mut c = Command::new(&exe);
+                    if name == "wakes" {
+                        c.arg("8");
+                    }
+                    if let Some(t) = threads {
+                        c.env("SIQ_THREADS", t);
+                    }
+                    let o = common::run_limited(c, 120);
+                    assert_eq!((o.status, lines(&o.stdout).as_str(), o.stderr.as_str()), (0, want, ""), "{name}, threads {threads:?}, run {run}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        }
+    }
+}
+
+/// The other side: when no job is left that could wake a task, the program is in a deadlock and says so, also beside an idle pool, a thread nobody joined,
+/// one given up and the threads of `par_map` and `task.pool`; and it says so when the last job ends, not at the next look of a thread that sleeps
+/// (a second later: the fastest run of a kind is compared, so a busy machine does not matter).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+#[test]
+fn a_deadlock_is_found_when_the_last_job_is_over() {
+    let kinds = ["joined", "unjoined", "detached", "idle_pool", "pool_late", "helpers", "threads", "scope", "join", "woken_once"];
+    let (stuck, hosted) = (native("stuck", &source("stuck")), native("hosted", &source("hosted")));
+    for (exe, kind) in kinds.iter().map(|k| (&stuck, *k)).chain([(&hosted, "stuck")]) {
+        for threads in [None, Some("1"), Some("2"), Some("8")] {
+            let mut fastest = std::time::Duration::MAX;
+            for run in 0..5 {
+                let mut c = Command::new(exe);
+                c.arg(kind);
+                if let Some(t) = threads {
+                    c.env("SIQ_THREADS", t);
+                }
+                let began = std::time::Instant::now();
+                let o = common::run_limited(c, 60);
+                fastest = fastest.min(began.elapsed());
+                assert_eq!((o.status, lines(&o.stdout).as_str()), (101, "over\n"), "{kind}, threads {threads:?}, run {run}: {}", o.stderr);
+                assert!(o.stderr.starts_with("error: deadlock: every task is waiting\n"), "{kind}, threads {threads:?}, run {run}: {}", o.stderr);
+            }
+            assert!(fastest.as_millis() < 900, "{kind}, threads {threads:?}: the fastest run took {fastest:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(stuck.parent().unwrap());
+    let _ = std::fs::remove_dir_all(hosted.parent().unwrap());
+}
+
+/// A job that traps while every task waits ends the program with its own message, with `--contain-traps` too (a job is no task of a supervised scope).
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn a_job_that_traps_while_every_task_waits_ends_the_program() {
+    let src = "use std.task\nuse std.time\nfn main() !async {\n    let ch: task.Channel[Int] = task.channel()\n    let r = task.supervise(|s| {\n        let t = s.spawn(|| {\n            let _h = task.spawn_thread(|| {\n                time.sleep(time.Duration.from_millis(30))\n                let xs = [1, 2]\n                xs[if ch.try_send(1) { 5 } else { 4 }]\n            })\n            let _first = ch.recv()\n            ch.recv().unwrap_or(0)\n        })\n        t.try_join()\n    })\n    print(r.is_ok())\n}\n";
+    let exe = common::build_exe("job_trap_waits", &src, &["--contain-traps"]).unwrap();
+    for run in 0..10 {
+        let o = common::run_limited(Command::new(&exe), 60);
+        assert_eq!((o.status, o.stdout.as_str()), (101, ""), "run {run}: {}", o.stderr);
+        assert!(o.stderr.starts_with("error: index 5 out of bounds for length 2"), "run {run}: {}", o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+}
