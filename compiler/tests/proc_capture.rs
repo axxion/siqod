@@ -56,7 +56,7 @@ fn a_program_reads_what_another_writes() {
     let failed: Vec<&&str> = lines.iter().filter(|l| !l.starts_with("ok ")).collect();
     assert!(failed.is_empty() && out.status == 0, "{failed:?}\n{}\n{}", out.stdout, out.stderr);
     // Every case ran (the signal case is only on Unix).
-    assert!(lines.len() >= if cfg!(windows) { 32 } else { 34 }, "{} cases:\n{}", lines.len(), out.stdout);
+    assert!(lines.len() >= if cfg!(windows) { 34 } else { 36 }, "{} cases:\n{}", lines.len(), out.stdout);
     // Nothing is left of the tree the time limit killed: the grandchild beat a file, and stopped.
     let beat = dir.join("beat.txt");
     let n1 = std::fs::metadata(&beat).unwrap().len();
