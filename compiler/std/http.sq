@@ -940,20 +940,9 @@ ok((http.Response{status:status,headers:headers+after,body:body},again))
 fn says_close(headers:List[(Str,Str)])->Bool{
 headers.any(|h|h.0.lower()=="connection"and h.1.lower().contains("close"))
 }
-// Whether a byte may be in a header name or a method (an RFC 9110 `tchar`): letters, digits and the characters of `http.check_headers`.
-fn token_byte(b:Int)->Bool{
-(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==33 or(b>=35 and b<=39)or b==42 or b==43 or b==45 or b==46 or b==94 or b==95 or b==96 or b==124 or b==126
-}
+// Whether `s` may be a header name or a method (an RFC 9110 token): letters, digits and the characters of `http.check_headers`.
 fn is_token(s:Str)->Bool{
-if s.byte_len()==0{
-return false
-}
-for i in 0..s.byte_len(){
-if not http.token_byte(s.byte_at(i)){
-return false
-}
-}
-true
+h2.is_token(s)
 }
 // `s` for a message about it: a control byte is a `?`, so that the message is one line whatever `s` holds.
 fn shown(s:Str)->Str{
@@ -2514,28 +2503,45 @@ return false
 }
 true
 }
-// A `Host` value is a host and an optional port (RFC 9110 7.2): no space, no `/`, `@`, `?`, `#` or `,` (a `,` is how two values merge into one).
-fn host_value_ok(v:Str)->Bool{
+// A request target has no control character, no space and no DEL (RFC 9112 3.2).
+fn target_ok(v:Str)->Bool{
 for b in v.bytes(){
-let good=(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==45 or b==46 or b==95 or b==126 or b==37 or b==58 or b==91 or b==93 or b==33 or b==36 or b==38 or b==39 or b==40 or b==41 or b==42 or b==43 or b==59 or b==61
-if not good{
+if b<=32 or b==127{
 return false
 }
 }
 true
 }
+// Whether the URI a request names has no authority (RFC 9112 3.2), so that its `Host` is empty: an absolute form of another scheme than those of the web, with no
+// `//` after it (`urn:x`). An origin form or `*` takes its authority from `Host`, and an http URI never has an empty one (RFC 9110 4.2.1).
+fn no_authority(method:Str,target:Str)->Bool{
+match target.find(":"){
+some(i)=>{
+let scheme=target[0..i].lower()
+method!="CONNECT"and h2.is_scheme(scheme)and not["http","https","ws","wss"].contains(scheme)and not target[i+1..target.len()].starts_with("//")
+}
+none=>false
+}
+}
 // The size of a chunk from its line (hexadecimal digits, then an extension of at most 1,024 bytes that is ignored).
 fn chunk_len_of(line:Str)->Res[Int,http.Err]{
 let first=line.split(";")[0]
-let digits=first.trim()
+// RFC 9112 7.1: `1*HEXDIG`, and white space only before the `;` of an extension.
+var end=first.byte_len()
+if end<line.byte_len(){
+while end>0 and(first.byte_at(end-1)==32 or first.byte_at(end-1)==9){
+end-=1
+}
+}
 var size=0
-if digits==""{
+if end==0{
 return err(http.Err.Bad("chunk size `{line}`"))
 }
-if line.byte_len()-first.byte_len()>1025{
+if line.byte_len()-end>1025{
 return err(http.Err.Bad("a chunk extension longer than 1,024 bytes"))
 }
-for c in digits.bytes(){
+for i in 0..end{
+let c=line.byte_at(i)
 let d=if c>=48 and c<=57{c-48}else if c>=97 and c<=102{c-87}else if c>=65 and c<=70{c-55}else{-1}
 if d<0 or size>1<<40{
 return err(http.Err.Bad("chunk size `{line}`"))
@@ -2544,16 +2550,21 @@ size=size*16+d
 }
 ok(size)
 }
-// RFC 9112 3.2: a request of HTTP/1.1 has exactly one `Host`, with a value that is a host (a client that sends two lets a proxy and this server read two different ones). Every reader of a request head (`serve_head`, `request` for `ws.serve_http`) asks it.
-fn check_host(headers:List[(Str,Str)],version:Str)->Res[(),http.Err]{
-if version=="HTTP/1.1"{
+// RFC 9112 3.2: a request of HTTP/1.1 has a `Host`, and no request has two or one that is not a host (a client that sends two lets a proxy and this server read two different ones). It is empty only when the URI of the request has no authority. Every reader of a request head (`serve_head`, `request` for `ws.serve_http`) asks it.
+fn check_host(headers:List[(Str,Str)],method:Str,target:Str,version:Str)->Res[(),http.Err]{
 let hosts=headers.filter(|h|h.0.lower()=="host")
-if hosts.len()!=1{
-return err(http.Err.Bad(if hosts.len()==0{"a request of HTTP/1.1 with no Host"}else{"Host given twice"}))
+if hosts.len()>1{
+return err(http.Err.Bad("Host given twice"))
 }
-if not http.host_value_ok(hosts[0].1){
-return err(http.Err.Bad("the Host `{hosts[0].1}` is not a host"))
+if hosts.len()==0{
+if version=="HTTP/1.1"{
+return err(http.Err.Bad("a request of HTTP/1.1 with no Host"))
 }
+return ok(())
+}
+let host=hosts[0].1
+if not(h2.host_ok(host)or(host==""and http.no_authority(method,target))){
+return err(http.Err.Bad("the Host `{host}` is not a host"))
 }
 ok(())
 }
@@ -2603,10 +2614,13 @@ return err(e)
 }
 let words=line.split(" ")
 if words.len()!=3 or(words[2]!="HTTP/1.1"and words[2]!="HTTP/1.0")or words[0]==""or words[1]==""{
-return err(http.Err.Bad("request line `{line}`"))
+return err(http.Err.Bad("request line `{http.shown(line)}`"))
+}
+if not http.is_token(words[0])or not http.target_ok(words[1]){
+return err(http.Err.Bad("request line `{http.shown(line)}`"))
 }
 var headers=r.headers()?
-http.check_host(headers,words[2])?
+http.check_host(headers,words[0],words[1],words[2])?
 var fr=http.Framing{kind:0,len:0,expect:http.find_header(headers,"Expect").unwrap_or("").lower()=="100-continue"}
 let(kind,len)=http.framing_of(headers)?
 fr.kind=kind
@@ -4230,7 +4244,12 @@ fn h2_request(fields:List[(Str,Str)],body:Bytes,peer:Str,trailers:List[(Str,Str)
 var method=""
 var target="/"
 var headers:List[(Str,Str)]=[]
+// One `host`: `:authority`, else the field (the core refused two that differ).
+let named=fields.any(_.0==":authority")
 for(k,v)in fields{
+if k=="host"and named{
+continue
+}
 if k==":method"{
 method=v
 }else if k==":path"{
