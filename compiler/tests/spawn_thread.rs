@@ -314,7 +314,7 @@ fn a_deadlock_is_found_when_the_last_job_is_over() {
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[test]
 fn a_job_that_traps_while_every_task_waits_ends_the_program() {
-    let src = "use std.task\nuse std.time\nfn main() !async {\n    let ch: task.Channel[Int] = task.channel()\n    let r = task.supervise(|s| {\n        let t = s.spawn(|| {\n            let _h = task.spawn_thread(|| {\n                time.sleep(time.Duration.from_millis(30))\n                let xs = [1, 2]\n                xs[if ch.try_send(1) { 5 } else { 4 }]\n            })\n            let _first = ch.recv()\n            ch.recv().unwrap_or(0)\n        })\n        t.try_join()\n    })\n    print(r)\n}\n";
+    let src = "use std.task\nuse std.time\nfn main() !async {\n    let ch: task.Channel[Int] = task.channel()\n    let r = task.supervise(|s| {\n        let t = s.spawn(|| {\n            let _h = task.spawn_thread(|| {\n                time.sleep(time.Duration.from_millis(30))\n                let xs = [1, 2]\n                xs[if ch.try_send(1) { 5 } else { 4 }]\n            })\n            let _first = ch.recv()\n            ch.recv().unwrap_or(0)\n        })\n        t.try_join()\n    })\n    print(r.is_ok())\n}\n";
     let exe = common::build_exe("job_trap_waits", &src, &["--contain-traps"]).unwrap();
     for run in 0..10 {
         let o = common::run_limited(Command::new(&exe), 60);
