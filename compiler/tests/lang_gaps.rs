@@ -352,3 +352,14 @@ fn a_type_of_the_largest_size_is_allowed() {
     assert_eq!(common::codes(&program(1)), [] as [&str; 0]);
     assert!(common::codes(&program(2)).contains(&"E0114".to_string()));
 }
+
+/// A statement at the top of a file is part of `main` whatever expression it starts with; a stray token is still refused.
+#[test]
+fn a_top_level_statement_may_start_with_a_literal() {
+    let src = "[1, 2].for_each(|x| print(x))\n1 + 2\nprint(\"a\")\n\"abc\".len()\n'a'.to[Int]()\n1.5\ntrue\nlet x = 1\n-x\nnot false\n-x.to[Float]()\n\"{x}\".len()\nprint(x)\n";
+    let out = same("top-level-literals", src);
+    assert_eq!(out, "1\n2\na\n1\n");
+    assert_eq!(common::codes("]\n"), ["E0005"]);
+    assert_eq!(common::codes("=\n"), ["E0101"]);
+    assert!(common::codes("[1]\nfn main() {\n}\n").contains(&"E0102".to_string()));
+}
