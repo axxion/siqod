@@ -62,7 +62,7 @@ There is no target for macOS on x86-64.
 
 ## Install
 
-1. Open the release page of this version, [v0.1.0](https://github.com/axxion/siqod/releases/tag/v0.1.0), and download the archive for your system. If there is none for your system, [build from source](#build-from-source).
+1. Open the release page of this version, [v0.1.0](https://github.com/axxion/siqod/releases/tag/v0.1.0), and download the archive for your system. If there is none for your system, [build from source](#build-from-source). macOS downloads are coming soon.
 2. Check that the SHA-256 of the file you downloaded is the one published with the release (put the file's name for `ARCHIVE`):
 
    ```
